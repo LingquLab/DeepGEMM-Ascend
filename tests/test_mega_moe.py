@@ -10,6 +10,7 @@ import torch.distributed as dist
 import torch.multiprocessing
 
 import deep_gemm
+from deep_gemm.mega.timer import allocate_timer, export_trace
 from deep_gemm.testing import bench_msprof
 from deep_gemm.testing.envs import dist_print, init_dist
 from utils import calc_diff
@@ -50,15 +51,32 @@ def make_npu_fp4(shape: tuple[int, int, int], seed: int) -> tuple[torch.Tensor, 
     return data, sf_exponent.view(torch.int16)
 
 
+def balanced_route_ids(num_tokens, num_topk, num_experts, num_ranks, rank_idx):
+    if not (0 <= rank_idx < num_ranks and num_experts > 0 and num_experts % num_ranks == 0 and
+            0 < num_topk <= num_experts):
+        raise ValueError('Balanced routing needs a valid rank, equal expert ownership and valid topk')
+    local_experts = num_experts // num_ranks
+    start = rank_idx * num_tokens * num_topk
+    return [[(route % num_ranks) * local_experts + (route // num_ranks) % local_experts
+             for route in range(token, token + num_topk)]
+            for token in range(start, start + num_tokens * num_topk, num_topk)]
+
+
 def make_topk(num_tokens: int,
               num_topk: int,
               num_experts: int,
               seed: int,
               routing: str = 'uniform',
               routing_seed: int = 0,
-              num_ranks: int = 1) -> tuple[torch.Tensor, torch.Tensor]:
+              num_ranks: int = 1,
+              rank_idx: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
     generator = torch.Generator(device='npu').manual_seed(seed)
-    if routing == 'uniform':
+    if routing == 'balanced':
+        ids = balanced_route_ids(num_tokens, num_topk, num_experts, num_ranks, rank_idx)
+        topk_idx = torch.tensor(ids, dtype=torch.int64, device='npu').reshape(num_tokens, num_topk)
+        topk_scores = torch.randn((num_tokens, num_topk), dtype=torch.float32, device='npu', generator=generator)
+        return topk_idx, torch.softmax(topk_scores, dim=-1)
+    elif routing == 'uniform':
         scores = torch.randn((num_tokens, num_experts), dtype=torch.float32,
                              device='npu', generator=generator)
     elif routing == 'skew':
@@ -153,14 +171,14 @@ class MegaMoECase:
         self.x = make_npu_fp8((num_tokens, buffer.hidden), 22000 + seed_offset + rank_idx)
         self.topk_idx, self.topk_weights = make_topk(
             num_tokens, buffer.num_topk, buffer.num_experts, 23000 + seed_offset + rank_idx,
-            routing=self.routing, routing_seed=seed_offset, num_ranks=buffer.group.size())
+            routing=self.routing, routing_seed=seed_offset, num_ranks=buffer.group.size(), rank_idx=rank_idx)
         buffer.x[:num_tokens].copy_(self.x[0])
         buffer.x_sf[:num_tokens].copy_(self.x[1])
         buffer.topk_idx[:num_tokens].copy_(self.topk_idx)
         buffer.topk_weights[:num_tokens].copy_(self.topk_weights)
         self.y = torch.empty((num_tokens, buffer.hidden), dtype=self.out_dtype, device='npu')
 
-    def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None):
+    def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None, timer=None):
         out = self.y if out is None else out
         rms_weight = self.rms_weight if use_rms_norm else None
         deep_gemm.fp8_fp4_mega_moe(
@@ -169,7 +187,7 @@ class MegaMoECase:
             shared_l2_weights=self.transformed_shared_l2_weights,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats, activation_clamp=self.activation_clamp,
             rms_weight=rms_weight, rms_eps=self.rms_eps if rms_weight is not None else None,
-            low_latency=low_latency)
+            low_latency=low_latency, timer=timer)
         return out
 
     def run_baseline(self, synchronize_compile=False):
@@ -327,7 +345,7 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None):
 
 
 def test(local_rank, args):
-    _, num_ranks, group = init_dist(local_rank, args.num_processes)
+    rank, num_ranks, group = init_dist(local_rank, args.num_processes)
 
     def buffer_key(config):
         (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = config
@@ -340,6 +358,7 @@ def test(local_rank, args):
     (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = max(args.configs, key=buffer_key)
     base = deep_gemm.SymmBuffer(group, experts, max(tokens, 1) if capacity is None else capacity,
                                 topk, hidden, intermediate, num_shared_experts=shared)
+    timer = allocate_timer(base.buffer.device) if args.timer_dir is not None else None
     case_width = len(str(len(args.configs)))
     case_idx = 0
     for model, configs in groupby(args.configs, key=lambda config: config[:3] + config[4:]):
@@ -365,6 +384,9 @@ def test(local_rank, args):
                 for config in configs[local_rank::args.num_processes]:
                     prepare(config[3])
                     case.run_fused(low_latency=args.low_latency)
+                    if timer is not None:
+                        # Compile timer-on before any rank enters the collective kernel.
+                        case.run_fused(low_latency=args.low_latency, timer=timer)
                     if args.rms_norm:
                         case.run_fused(use_rms_norm=False, low_latency=args.low_latency)
                     if not args.skip_correctness and args.low_latency is None and config[3] <= 4096:
@@ -389,6 +411,15 @@ def test(local_rank, args):
                     dist_print(benchmark(case, args.skip_baseline_timing, low_latency=args.low_latency), once_in_node=True)
                 else:
                     dist_print('SKIP' if args.skip_correctness else 'PASS', once_in_node=True)
+                if timer is not None:
+                    timer.zero_()
+                    dist.barrier(group)
+                    case.run_fused(low_latency=args.low_latency, timer=timer)
+                    # The copy waits for the kernel on this worker's current stream.
+                    trace_dir = args.timer_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}'
+                    count = export_trace(timer.cpu().numpy(), trace_dir, rank=rank)
+                    print(f'rank {rank}: {count} timer events in {trace_dir}', flush=True)
+                    dist.barrier(group)
         finally:
             case.destroy()
             del case
@@ -419,13 +450,15 @@ if __name__ == '__main__':
     parser.add_argument('--out-dtype', choices=('bfloat16', 'float32'), default='bfloat16')
 
     # Test settings
-    parser.add_argument('--routing', choices=['uniform', 'skew'], default='uniform',
-                        help='routing distribution: uniform (default) or skew')
+    parser.add_argument('--routing', choices=['uniform', 'skew', 'balanced'], default='uniform',
+                        help='routing distribution: uniform (default), skew, or exact balanced routing')
     parser.add_argument('--low-latency', choices=('auto', '0', '1'), default='auto',
                         help='override low_latency mode (default: auto)')
     parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
+    parser.add_argument('--timer-dir', type=Path,
+                        help='collect a separate timer-on invocation per case; write rank-local CSV and JSON here')
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     args = parser.parse_args()

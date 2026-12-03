@@ -1,6 +1,6 @@
 # X 区：只跑 Dispatch-pair 候选，EP64 一次出耗时和 v4 JSON
 
-一套 8 节点 × 8 卡，同一个 EP64 session 依次跑 **BS32 balanced、BS1024 balanced、BS1024 skew**；均为每 rank BS、Flash (H5120 / I2304 / E384 / TopK6)、1 个 FP8 共享专家、`low_latency=True`。**不跑官方组，不跑 BS4096，不跑 Golden**。
+一套 8 节点 × 8 卡，同一个 EP64 session 依次跑 **balanced：BS32、64、96、128、256、512、1024**，最后追加 **BS1024 skew** 检查双行命中。均为每 rank BS、Flash (H5120 / I2304 / E384 / TopK6)、1 个 FP8 共享专家、`low_latency=True`。**不跑官方组，不跑 BS4096，不跑 Golden**。
 
 每个 case：前 10 次真实 forward 热身，再做 20 次 **timer-off** 整核 profiler 采样。后 10 轮逐轮算 64 rank 的 min/max，再各自平均。第 **31** 次真实 forward 打开 v4 timer，只采这一次，不计性能；提前做 JIT dry-run，不发真实 kernel。性能是完整 MegaMoE 融合 kernel 的 `Duration`，不是主机墙钟或整网时间。
 
@@ -21,7 +21,7 @@ ART="$SHARE/artifacts-timer/dispatch-pair-$(git rev-parse --short=12 HEAD)"
 bash scripts/build_dispatch_pair_ep64_x.sh "$BUILD_PY" "$ART" "$DONOR"
 ```
 
-如果同一提交已成功构建，复用该 `ART`，不用再调构建脚本。它不会改 checkout，也不会给 8 台分别 pip install。首轮各节点只解包一次到本地，8 个 rank 共享本节点的 JIT 缓存。
+如果同一提交已成功构建，复用该 `ART`。若 `ab5cfd5` 的候选 wheel 已成功构建，也可直接把 `ART` 指向那个产物目录；`prepare` 会核对提交间仅 runner/文档变更、wheel 回执与 v4 头文件，不需要为了改矩阵重编。它不会改 checkout，也不会给 8 台分别 pip install。首轮各节点只解包一次到本地，8 个 rank 共享本节点的 JIT 缓存。旧 `RUN` 封存的是旧矩阵，换新目录 `prepare`，不要复用旧 `RUN`。
 
 ## 2. 协调容器：封存本轮参数（不跑 NPU）
 
@@ -60,6 +60,6 @@ set -o pipefail
 "$PY" -I -B "$RUN/run_dispatch_pair_ep64.py" audit "$RUN" | tee "$RUN/summary.json"
 ```
 
-看三组的 `rank_min_mean_us`、`rank_max_mean_us`，每组应有 **64 份 JSON + 64 份 cycle CSV**。例如 `$RUN/nodes/node_0/bs1024_skew/rank0000_timer.json`。原始 profiler CSV 留在节点本地（见各节点 `receipt.json`）。
+看七档 balanced 和一档 skew 的 `rank_min_mean_us`、`rank_max_mean_us`。每组应有 **64 份 JSON + 64 份 cycle CSV**，共 512 份 JSON 和 512 份 cycle CSV。例如 `$RUN/nodes/node_0/bs96_balanced/rank0000_timer.json`。原始 profiler CSV 留在节点本地（见各节点 `receipt.json`）。
 
-`tagged_dispatch_pairs` 是 trace 中带 `dispatch_rows=2` 的事件数，不是所有行的命中率。两组 balanced 即使 0 也正常；skew 只有实际出现了双行记录才算验证覆盖。没有官方对照，不报“比官方快多少”。trace 只用于看 issue/等待，不用来算整核成绩。
+`tagged_dispatch_pairs` 是 trace 中带 `dispatch_rows=2` 的事件数，不是所有行的命中率。balanced 有 0 命中的档位时照实报告；skew 只有实际出现了双行记录才算验证覆盖。没有官方对照，不报“比官方快多少”。trace 只用于看 issue/等待，不用来算整核成绩。

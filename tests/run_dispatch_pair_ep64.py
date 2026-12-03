@@ -19,7 +19,8 @@ import time
 from zipfile import ZipFile
 
 
-MATRIX = ((32, "balanced"), (1024, "balanced"), (1024, "skew"))
+BALANCED_BS = (32, 64, 96, 128, 256, 512, 1024)
+MATRIX = tuple((bs, "balanced") for bs in BALANCED_BS) + ((1024, "skew"),)
 WARMUP, SAMPLES, TIMER = 10, 20, 4
 NODES, LOCAL = 8, 8
 FILES = ("run_dispatch_pair_ep64.py", "test_mega_moe.py", "utils.py")
@@ -63,9 +64,19 @@ def prepare(args):
     need(not run.exists(), f"Run exists: {run}")
     head = sp.check_output(["git", "-C", str(tests), "rev-parse", "HEAD"], text=True).strip()
     wheel_hash = sha(wheel)
-    need((wheel.parent / "commit.txt").read_text().strip() == head and
+    built = (wheel.parent / "commit.txt").read_text().strip()
+    need(len(built) == 40 and all(c in "0123456789abcdef" for c in built) and
          (wheel.parent / "wheel.sha256").read_text().split() == [wheel_hash, wheel.name],
-         "Wheel receipt must match this runner commit and the v4 build artifact")
+         "Invalid v4 wheel build receipt")
+    if built != head:
+        git = ["git", "-C", str(tests.parent)]
+        # A matrix-only runner update doesn't require recompiling the same kernel.
+        runner_files = ("README.md", "tests/dispatch_pair_ep64_x.md",
+                        "tests/run_dispatch_pair_ep64.py", "tests/test_dispatch_pair_run_cpu.py")
+        need(sp.run([*git, "merge-base", "--is-ancestor", built, head]).returncode == 0 and
+             sp.run([*git, "diff", "--quiet", built, head, "--", ".",
+                     *(f":(exclude){name}" for name in runner_files)]).returncode == 0,
+             "The wheel came from different build/kernel sources; rebuild the v4 candidate")
     with ZipFile(wheel) as archive:
         members = {f"deep_gemm/{name}": sha(tests.parent / "deep_gemm" / name) for name in SOURCE_PATHS}
         native, = [name for name in archive.namelist()
@@ -78,7 +89,7 @@ def prepare(args):
         shutil.copyfile(tests / name, run / name)
     for name in ("control", "nodes"):
         (run / name).mkdir()
-    save(run / "manifest.json", dict(commit=head, hosts=hosts, port=args.port, timeout=args.timeout,
+    save(run / "manifest.json", dict(commit=head, wheel_commit=built, hosts=hosts, port=args.port, timeout=args.timeout,
                                     wheel=str(wheel), wheel_sha=wheel_hash, members=members, native=native,
                                     files={name: sha(run / name) for name in FILES}))
     print(f"Prepared {run}; no NPU work started")
@@ -338,7 +349,8 @@ def audit(run):
                             rank_max_mean_us=statistics.mean(map(max, columns)),
                             ranks=64, traces=64, tagged_dispatch_pairs=pair_count,
                             paired_path_observed=bool(pair_count))
-    print(json.dumps(dict(commit=cfg["commit"], warmups=10, samples=20, retained_samples=10,
+    print(json.dumps(dict(commit=cfg["commit"], wheel_commit=cfg.get("wheel_commit", cfg["commit"]),
+                          warmups=10, samples=20, retained_samples=10,
                           metric="MegaMoE fused kernel Duration; timer off; last 10, per-iteration rank extrema",
                           timer_round=31, cases=result), indent=2))
     return result

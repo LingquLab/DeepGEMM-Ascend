@@ -12,6 +12,12 @@ import run_dispatch_pair_ep64 as runner
 
 
 class TestDispatchPairRun(unittest.TestCase):
+    def test_requested_matrix(self):
+        self.assertEqual(runner.MATRIX, (
+            (32, "balanced"), (64, "balanced"), (96, "balanced"), (128, "balanced"),
+            (256, "balanced"), (512, "balanced"), (1024, "balanced"), (1024, "skew"),
+        ))
+
     def test_duration_filters_and_sorts(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "kernel_details.csv"

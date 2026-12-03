@@ -217,9 +217,9 @@ export_trace(timer.cpu().numpy(), "traces/my_run", rank=global_rank)
 
 `*_ISSUE` 标的是 Scalar 发出指令的区间，不是 DMA、向量或 FIX 完成。v4 不解码旧版 raw；已经导出的 v3 JSON 不受影响。
 
-#### 区域 X：真实 Flash EP64，先测 BS32 和 BS1024
+#### 区域 X：真实 Flash EP64
 
-只跑 Dispatch-pair 候选（不跑官方、无 BS4096），并在一次启动里收齐整核耗时和 v4 timer JSON：
+只跑 Dispatch-pair 候选（balanced BS32/64/96/128/256/512/1024，另跑 BS1024 skew；不跑官方、无 BS4096），并在一次启动里收齐整核耗时和 v4 timer JSON：
 用 [区域 X 候选运行手册](tests/dispatch_pair_ep64_x.md)。下面的 OFF/ON 命令保留给独立 timer 开销实验。
 
 按原来的共享盘 runbook 构建、校验并分发候选 wheel。继续用同一批 8 台节点、同一个 CANN/驱动与 host 兼容补丁；

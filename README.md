@@ -219,6 +219,9 @@ export_trace(timer.cpu().numpy(), "traces/my_run", rank=global_rank)
 
 #### 区域 X：真实 Flash EP64，先测 BS32 和 BS1024
 
+只跑 Dispatch-pair 候选（不跑官方、无 BS4096），并在一次启动里收齐整核耗时和 v4 timer JSON：
+用 [区域 X 候选运行手册](tests/dispatch_pair_ep64_x.md)。下面的 OFF/ON 命令保留给独立 timer 开销实验。
+
 按原来的共享盘 runbook 构建、校验并分发候选 wheel。继续用同一批 8 台节点、同一个 CANN/驱动与 host 兼容补丁；
 每台用同一候选 wheel、独立 venv/JIT cache。每次 8 台一起启动，不要套一层 torchrun。
 `WORLD_SIZE=8`、`RANK=0..7`（节点编号）、相同 `MASTER_ADDR` 和本次独占的 `MASTER_PORT`，网卡和 8 张可见设备沿用已验证配置。

@@ -295,10 +295,10 @@ def check_correctness(case, num_runs, low_latency=None):
         assert torch.equal(stats, expected_stats), 'cumulative expert counts differ'
 
 
-def benchmark(case, skip_baseline_timing=False, low_latency=None):
+def benchmark(case, skip_baseline_timing=False, low_latency=None, timer=None):
     profile = partial(bench_msprof, kernel_names='mega_moe_impl', barrier_comm_profiling=True, backend='fast')
-    prof = profile(partial(case.run_fused, use_rms_norm=False, low_latency=low_latency))
-    on_us = profile(partial(case.run_fused, low_latency=low_latency)).dur_us if case.rms_weight is not None else 0.0
+    prof = profile(partial(case.run_fused, use_rms_norm=False, low_latency=low_latency, timer=timer))
+    on_us = profile(partial(case.run_fused, low_latency=low_latency, timer=timer)).dur_us if case.rms_weight is not None else 0.0
     baseline_us = 0.0
     if case.ep_buffer is not None and not skip_baseline_timing:
         kernel_names = ['dispatch_impl', 'dispatch_copy_epilogue_impl',
@@ -339,7 +339,8 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None):
     on_us = rank_stats[:, 5].amax().item()
     rms_prefix = 'OFF ' if case.rms_weight is not None else ''
     rms_perf = f' | ON {on_us:.2f} us | ON/OFF {100 * (on_us / fused_us - 1):+.2f}%' if case.rms_weight is not None else ''
-    return (f'{rms_prefix}{fused_us:8.2f} us | speedup {speedup:>6} | {averages[2] / fused_us / 1e6:5.1f} TFLOPS/rank | '
+    return (f'timer={"on" if timer is not None else "off"} | '
+            f'{rms_prefix}{fused_us:8.2f} us | speedup {speedup:>6} | {averages[2] / fused_us / 1e6:5.1f} TFLOPS/rank | '
             f'HBM {averages[3] / fused_us / 1e3:6.1f} GB/s/rank | '
             f'Comm {averages[4] / fused_us / 1e3:5.1f} GB/s/rank{rms_perf}')
 
@@ -358,7 +359,7 @@ def test(local_rank, args):
     (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = max(args.configs, key=buffer_key)
     base = deep_gemm.SymmBuffer(group, experts, max(tokens, 1) if capacity is None else capacity,
                                 topk, hidden, intermediate, num_shared_experts=shared)
-    timer = allocate_timer(base.buffer.device) if args.timer_dir is not None else None
+    timer = allocate_timer(base.buffer.device) if args.profile_timer or args.timer_dir is not None else None
     case_width = len(str(len(args.configs)))
     case_idx = 0
     for model, configs in groupby(args.configs, key=lambda config: config[:3] + config[4:]):
@@ -408,11 +409,16 @@ def test(local_rank, args):
                         check_rms_api(case)
                     check_correctness(case, args.num_correctness_tests, low_latency=args.low_latency)
                 if not args.skip_prof:
-                    dist_print(benchmark(case, args.skip_baseline_timing, low_latency=args.low_latency), once_in_node=True)
+                    dist_print(benchmark(case, args.skip_baseline_timing, low_latency=args.low_latency,
+                                         timer=timer if args.profile_timer else None), once_in_node=True)
                 else:
                     dist_print('SKIP' if args.skip_correctness else 'PASS', once_in_node=True)
-                if timer is not None:
+                if args.timer_dir is not None:
+                    # Dry-run compiles but does not execute. Avoid tracing the first real collective.
+                    for _ in range(args.timer_warmups):
+                        case.run_fused(low_latency=args.low_latency, timer=timer)
                     timer.zero_()
+                    torch.npu.synchronize()
                     dist.barrier(group)
                     case.run_fused(low_latency=args.low_latency, timer=timer)
                     # The copy waits for the kernel on this worker's current stream.
@@ -459,9 +465,17 @@ if __name__ == '__main__':
     parser.add_argument('--skip-prof', action='store_true')
     parser.add_argument('--timer-dir', type=Path,
                         help='collect a separate timer-on invocation per case; write rank-local CSV and JSON here')
+    parser.add_argument('--timer-warmups', type=int, default=3,
+                        help='timer-on warmups before the separate trace capture (default: 3)')
+    parser.add_argument('--profile-timer', action='store_true',
+                        help='enable device timer for every fused profiling sample; --timer-dir alone only exports a trace')
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     args = parser.parse_args()
+    if args.profile_timer and args.skip_prof:
+        parser.error('--profile-timer requires profiling (omit --skip-prof)')
+    if args.timer_warmups < 0:
+        parser.error('--timer-warmups must be non-negative')
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'
     if args.rms_norm and args.rms_eps is None:
         parser.error('--rms-eps is required when --rms-norm=1')

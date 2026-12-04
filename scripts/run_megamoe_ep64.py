@@ -13,12 +13,14 @@ import time
 
 HOSTS = ['141.61.54.180', '141.61.54.176', '141.61.54.172', '141.61.54.168',
          '141.61.54.220', '141.61.54.216', '141.61.54.212', '141.61.54.208']
+SSH_OPTIONS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+               '-o', 'StrictHostKeyChecking=accept-new']
 
 
 def shell(host, command, *, local):
     if local:
         return ['bash', '-lc', command]
-    return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', host,
+    return ['ssh', *SSH_OPTIONS, host,
             shlex.join(['bash', '-lc', command])]
 
 
@@ -64,12 +66,12 @@ def launch(args, output):
                 rc = jobs[node].poll()
                 if rc is not None:
                     if rc:
-                        raise RuntimeError(f'node {node} exited {rc}; see {output}/node{node:02d}.log')
+                        raise RuntimeError(f'node {node} ({args.hosts[node]}) exited {rc}; see {output}/node{node:02d}.log')
                     pending.remove(node)
             if pending:
                 time.sleep(1)
         for node, host in enumerate(args.hosts[1:], 1):
-            subprocess.run(['scp', '-r', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+            subprocess.run(['scp', '-r', *SSH_OPTIONS,
                             f'{host}:{stages[node]}', str(output / f'node{node:02d}')], check=True)
     finally:
         for node, job in jobs.items():

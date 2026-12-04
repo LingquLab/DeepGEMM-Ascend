@@ -75,14 +75,21 @@ class TimerTests(unittest.TestCase):
             stem = Path(directory) / 'rank0012_timer'
             result = json.loads(stem.with_suffix('.json').read_text())
             self.assertEqual(result['metadata']['timer_protocol'], timer.TIMER_PROTOCOL_VERSION)
-            by_name = {event['name']: event for event in result['traceEvents'] if event['ph'] == 'X'}
+            tracks = [event for event in result['traceEvents'] if event['name'] == 'thread_name']
+            self.assertEqual([event['tid'] for event in tracks], list(range(timer.N_CORE_COUNT)))
+            self.assertEqual([event['args']['name'] for event in tracks[:3]],
+                             ['group_00_AIC_0', 'group_00_AIV_0', 'group_00_AIV_1'])
+            track_order = [event for event in result['traceEvents'] if event['name'] == 'thread_sort_index']
+            self.assertEqual([event['args']['sort_index'] for event in track_order], list(range(timer.N_CORE_COUNT)))
+            self.assertEqual(result['metadata']['kernel_span_us'], 5)
+            by_name = {event['name']: event for event in result['traceEvents'] if event['ph'] in ('X', 'i')}
             wait = by_name['AIV_SHARED_GMM2_WAIT_0']
             self.assertEqual((wait['cat'], wait['tid'], wait['ts'], wait['dur']), ('native_wait', 2, 3.5, .5))
             self.assertEqual(by_name['AIC_SHARED_GMM1_ISSUE_0']['cat'], 'issue')
             self.assertEqual(by_name['AIV_DISPATCH_ISSUE_0']['args'], {'routed_tile': 7, 'dispatch_rows': 2})
             poll = by_name['AIV1_SCHED_POLL_0']
-            self.assertEqual((poll['cat'], poll['tid'], poll['ts'], poll['dur']),
-                             ('poll_envelope', timer.N_CORE_COUNT + 2, 1.15, 0.9))
+            self.assertEqual((poll['ph'], poll['s'], poll['cat'], poll['tid'], poll['ts'], poll['args']['duration_us']),
+                             ('i', 't', 'poll_envelope', 2, 1.15, 0.9))
             with stem.with_suffix('.csv').open(newline='') as stream:
                 rows = list(csv.DictReader(stream))
             self.assertIn(('AIV0', '2000', '3200'),

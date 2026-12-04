@@ -390,7 +390,7 @@ def audit(run):
                  validation["ctp_bytes"] == expected * ROW_BYTES, f"Invalid CTP receipt: {case} rank {rank}")
             ctp_rows += sum(owner_rows)
             trace = read(root / f"{name}_timer.json")
-            events = [e for e in trace["traceEvents"] if e["ph"] == "X"]
+            events = [e for e in trace["traceEvents"] if e["ph"] in ("X", "i")]
             need(trace["metadata"]["timer_protocol"] == TIMER and len(events) == perf["trace_events"] >= 96 and
                  all(e["pid"] == rank for e in events), f"Invalid trace: {case} rank {rank}")
             with (root / f"{name}_timer.csv").open(encoding="utf-8", newline="") as stream:

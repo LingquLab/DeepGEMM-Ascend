@@ -136,26 +136,36 @@ def export_trace(raw, directory, rank=0):
         out.write('{"traceEvents":[')
         for lane in range(N_CORE_COUNT):
             core, lane_idx = divmod(lane, len(LANES))
-            for extra, suffix in ((0, ''), (N_CORE_COUNT, ' context')):
-                json.dump(dict(ph='M', name='thread_name', pid=rank, tid=lane + extra,
-                               args={'name': f'{LANES[lane_idx]} {core:02d}{suffix}'}), out, separators=(',', ':'))
+            label = ('AIC_0', 'AIV_0', 'AIV_1')[lane_idx]
+            for name, args in (('thread_name', {'name': f'group_{core:02d}_{label}'}),
+                               ('thread_sort_index', {'sort_index': lane})):
+                json.dump(dict(ph='M', name=name, pid=rank, tid=lane, args=args), out, separators=(',', ':'))
                 out.write(',')
         for i, (_, core, lane, family, index, start, end, tile, rows) in enumerate(events):
             if i:
                 out.write(',')
             name = family if index < 0 else f'{family}_{index}'
             tid = core * len(LANES) + LANES.index(lane)
-            event = dict(ph='X', name=name, cat=category(family), pid=rank,
-                         tid=tid + (N_CORE_COUNT if family in ENVELOPES else 0),
-                         ts=(start - origin) / CYCLES_PER_US, dur=(end - start) / CYCLES_PER_US)
+            duration = (end - start) / CYCLES_PER_US
+            event = dict(ph='X', name=name, cat=category(family), pid=rank, tid=tid,
+                         ts=(start - origin) / CYCLES_PER_US)
+            if family in ENVELOPES:
+                # 包络与实际工作重叠，用同轨标记保留区间，避免查看器再堆一层泳道。
+                event.update(ph='i', s='t', args={'duration_us': duration})
+            else:
+                event['dur'] = duration
             if tile is not None:
-                event['args'] = {'routed_tile': tile}
+                event.setdefault('args', {})['routed_tile'] = tile
                 if rows is not None:
                     event['args']['dispatch_rows'] = rows
             json.dump(event, out, separators=(',', ':'))
         out.write('],"metadata":')
         json.dump(dict(timer_protocol=TIMER_PROTOCOL_VERSION, cycles_per_us=CYCLES_PER_US,
-                       origin_cycle=origin, clock='rank-relative; not synchronized across ranks',
+                       origin_cycle=origin,
+                       kernel_span_us=(max(event[6] for event in events if event[3] == 'KERNEL_TIMING') -
+                                       min(event[5] for event in events if event[3] == 'KERNEL_TIMING')) / CYCLES_PER_US,
+                       envelopes='Thread markers carry the full interval in args.duration_us',
+                       clock='rank-relative; not synchronized across ranks',
                        issue='Scalar command issue, not hardware completion',
                        poll='Scalar polling envelopes can include useful work; gaps are not proof of idle hardware',
                        dispatch_sync='payload drain and progress submission; GMM1 issue marks consumer observation',

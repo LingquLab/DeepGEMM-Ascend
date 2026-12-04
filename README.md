@@ -250,10 +250,13 @@ BS32 每核最多一行；BS1024 首波的 172032 对相邻候选里同源行对
 
 怎么看 v4 图：
 
+- JSON 按物理组排列。每组依次显示 AIC、AIV0、AIV1，每个物理核只有一个泳道。
+  整核和轮询包络显示为同轨标记，区间长度在 args.duration_us，CSV 仍保存原始起止 cycle。
+  metadata.kernel_span_us 是本 rank 最晚整核标记结束减最早开始，profiler Duration 还覆盖打点边界之外的时间。
 - `AIV_METADATA` 和 `AIC_METADATA_WAIT` 保留原来的真实等待。BS32 的旧 rank1 样本两处都约 4.2 ms；
   目前不能判断是冷首跑、某个 peer 迟到，还是 metadata 自身的哪一步慢。用热样本重看。
 - `AIV_FINAL_REDUCE_POLL` 包含归约前的轮询、预取和穿插的归约发射。`AIV1_SCHED_POLL` 从一次未推进的轮转到首次观察到推进；
-  它们放在 context 轨道，不算纯硬件等待，也不算 compute。BS1024 旧图 AIV0 00 在最后权重发射和首次归约之间有约 176.5 µs 未标注。
+  两个包络都可能包含有用工作。BS1024 旧图 AIV0 00 在最后权重发射和首次归约之间有约 176.5 µs 未标注。
 - 在同一 rank 内用 `routed_tile` 对齐该 tile 各 AIV1 的 `AIV_DISPATCH_WAIT/SYNC` 和 AIC 的 `AIC_GMM1_ISSUE`。
   `AIV_DISPATCH_SYNC` 包含 payload drain 和 progress 提交，不是对端已看见的时间；GMM1 开始才是消费端观测。
   两行合搬时第二行只读一次 arrival bit，不另造一个 WAIT 事件；在 `AIV_DISPATCH_ISSUE` 看 `dispatch_rows=2`。

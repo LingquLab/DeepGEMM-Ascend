@@ -6,8 +6,8 @@ from pathlib import Path
 import statistics
 
 
-ROWS = (1, 16)
-WINDOWS = ("mte", "urma", "urma", "mte")
+ROWS = (1, 16, 64)
+WINDOWS = ("mte", "urma_auto", "urma_batch", "urma_batch", "urma_auto", "mte")
 WORLD = 8
 SAMPLES = 20
 DISCARD = 10
@@ -41,7 +41,7 @@ def summarize(lines):
 
     result = []
     for case, rows in enumerate(ROWS):
-        values = {"mte": [], "urma": []}
+        values = {backend: [] for backend in dict.fromkeys(WINDOWS)}
         for window, backend in enumerate(WINDOWS):
             begin = (case * len(WINDOWS) + window) * SAMPLES
             rank_max = [max(cycles[begin + i] for cycles in samples_by_rank.values()) / CYCLES_PER_US
@@ -52,7 +52,9 @@ def summarize(lines):
             usec = statistics.mean(means)
             record[backend] = {"rank_max_window_us": means, "rank_max_mean_us": usec,
                                "effective_per_rank_gb_s": rows * ROW_BYTES / (1000 * usec)}
-        record["urma_relative_pct"] = 100 * (record["urma"]["rank_max_mean_us"] / record["mte"]["rank_max_mean_us"] - 1)
+        for backend in ("urma_auto", "urma_batch"):
+            record[f"{backend}_relative_pct"] = 100 * (
+                record[backend]["rank_max_mean_us"] / record["mte"]["rank_max_mean_us"] - 1)
         result.append(record)
     return {"ep": WORLD, "scope": "single_host_one_aiv_per_rank_transport_completion",
             "windows": WINDOWS, "cold_samples_discarded_per_window": DISCARD, "cases": result}

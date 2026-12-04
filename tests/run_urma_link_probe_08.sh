@@ -24,8 +24,8 @@ g++ -std=c++17 -Wall -Wextra -O2 -fPIC -shared -I"$(dirname "$(dirname "$include
 sha256sum urma_combine_link_probe.so
 args=()
 if [[ $mode != graph ]]; then
-    # Same DS headers as the previous 08 v3 build; this standalone probe is not a fused kernel.
-    ds_include=/home/codex-deepep/ds-timer-ep8-1204-jcl6qrfl-trace-lead-in/source/deep_gemm/include
+    # Use the exact v4 source package staged with this probe.
+    ds_include="$PWD/deep_gemm/include"
     test -f "$ds_include/deep_gemm/ascend.hpp"
     device_source=urma_combine_litmus.asc
     host_flags=()
@@ -48,6 +48,17 @@ if [[ $mode != graph ]]; then
     args=(--litmus-host ./urma_combine_litmus_host.so --litmus-object ./litmus.o "${perf_flags[@]}")
 fi
 
+if [[ ${DS_URMA_IDLE_WAIT:-0} =~ ^[0-9]+$ && ${DS_URMA_IDLE_WAIT:-0} -gt 0 ]]; then
+    # 编译完再等空窗，抢到锁后仍做一次完整准入。
+    deadline=$((SECONDS + DS_URMA_IDLE_WAIT))
+    while (( SECONDS < deadline )); do
+        snapshot=$(npu-smi info)
+        if [[ $(grep -c 'No running processes found in NPU' <<< "$snapshot") -eq 8 ]]; then
+            break
+        fi
+        sleep 2
+    done
+fi
 exec 8</home/codex-deepep
 flock -n 8 || exit 75
 for lock in /tmp/megamoe-eight-npu.lock /tmp/megamoe-npu-{0..7}.lock; do

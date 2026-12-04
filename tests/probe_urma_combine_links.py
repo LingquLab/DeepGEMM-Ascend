@@ -11,6 +11,8 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch_npu  # noqa: F401: register the HCCL backend in each spawned rank
 
+from summarize_urma_ep8_perf import ROWS, SAMPLES, WINDOWS
+
 
 WORLD = 8
 
@@ -47,7 +49,7 @@ def worker(rank, library, litmus_host, litmus_object, transport_perf):
             host.ds_urma_result_words.argtypes = []
             host.ds_urma_result_words.restype = C.c_uint32
             result_words = host.ds_urma_result_words()
-            expected_words = 162 if transport_perf else 2
+            expected_words = 2 + len(ROWS) * len(WINDOWS) * SAMPLES if transport_perf else 2
             if result_words != expected_words:
                 raise RuntimeError(f"rank={rank}, stage=host_schema: expected {expected_words}, got {result_words}")
             result = (C.c_uint32 * result_words)()

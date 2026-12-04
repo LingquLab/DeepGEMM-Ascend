@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <map>
 #include <set>
 #include <string>
 #include <thread>
@@ -37,6 +38,25 @@ struct UrmaChannels {
                  const std::vector<uint32_t>& rank_hosts): rank_hosts(rank_hosts) {
         if (num_ranks == 1)
             return;
+
+        std::vector<uint32_t> rank_slots(num_ranks);
+        uint32_t ranks_per_host = 0;
+        if (not rank_hosts.empty()) {
+            DJ_HOST_ASSERT(rank_hosts.size() == num_ranks, "Expected {} Combine URMA host IDs", num_ranks);
+            std::map<uint32_t, std::vector<uint32_t>> hosts;
+            for (uint32_t rank = 0; rank < num_ranks; ++ rank)
+                hosts[rank_hosts[rank]].push_back(rank);
+            DJ_HOST_ASSERT(hosts.size() > 1, "Combine URMA host IDs must describe at least two hosts");
+            ranks_per_host = static_cast<uint32_t>(hosts.begin()->second.size());
+            DJ_HOST_ASSERT((ranks_per_host & (ranks_per_host - 1)) == 0);
+            uint32_t slot = 0;
+            for (const auto& [host, ranks]: hosts) {
+                DJ_HOST_ASSERT(ranks.size() == ranks_per_host,
+                               "Combine URMA host {} has {} ranks, expected {}", host, ranks.size(), ranks_per_host);
+                for (const auto rank: ranks)
+                    rank_slots[rank] = slot ++;
+            }
+        }
         uint32_t* layers = nullptr;
         uint32_t num_layers = 0;
         DG_HCOMM_CHECK(HcclRankGraphGetLayers(comm, &layers, &num_layers));
@@ -91,8 +111,6 @@ struct UrmaChannels {
         DJ_ACL_CHECK(aclrtFree(device_ports));
 
         const uint32_t num_peers = peer_ranks.size();
-        DJ_HOST_ASSERT(rank_hosts.empty() or num_peers >= num_jetties,
-                       "Rank {} has only {} CTP peers for {} owners", rank_idx, num_peers, num_jetties);
         const uint32_t num_channels = std::max(num_jetties, num_peers);
         // Paired peers must create matching channels; avoid allocating an unused full group
         const uint32_t num_extra_channels = num_channels % num_peers;
@@ -106,11 +124,19 @@ struct UrmaChannels {
         for (uint32_t group_idx = 0; group_idx < num_groups; ++ group_idx) {
             for (uint32_t peer_slot = 0; peer_slot < num_peers; ++ peer_slot) {
                 const uint32_t peer_idx = peer_ranks[peer_slot];
-                const uint32_t distance = (peer_idx + num_ranks - rank_idx) % num_ranks;
-                if (group_idx + 1 == num_groups and num_extra_channels != 0 and
-                    std::min(distance, num_ranks - distance) > num_extra_channels / 2 and
-                    not (num_extra_channels % 2 != 0 and distance == num_ranks / 2))
-                    continue;
+                if (group_idx + 1 == num_groups and num_extra_channels != 0) {
+                    if (rank_hosts.empty()) {
+                        const uint32_t distance = (peer_idx + num_ranks - rank_idx) % num_ranks;
+                        if (std::min(distance, num_ranks - distance) > num_extra_channels / 2 and
+                            not (num_extra_channels % 2 != 0 and distance == num_ranks / 2))
+                            continue;
+                    } else {
+                        // 按 host 排成等长块，跨机 XOR 从 ranks_per_host 开始，两端选择一致。
+                        const uint32_t peer_delta = rank_slots[rank_idx] ^ rank_slots[peer_idx];
+                        if (peer_delta >= ranks_per_host + num_extra_channels)
+                            continue;
+                    }
+                }
                 names[channel_idx] = buffer_name + "/" + std::to_string(std::min(rank_idx, peer_idx)) + "-" +
                                      std::to_string(std::max(rank_idx, peer_idx)) + "/" + std::to_string(group_idx);
                 DJ_HOST_ASSERT(names[channel_idx].size() <= HCOMM_CHANNEL_NAME_MAX_LEN);

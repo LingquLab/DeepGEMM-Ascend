@@ -864,7 +864,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     const auto routed_output = kWorkspace.routed.output.get_ptr(buffer);
 #if DEEP_GEMM_COMBINE_URMA
-    static_assert(kLowLatency and (kConfig.num_ranks == 8 or kConfig.num_ranks == 64));
+    static_assert(kLowLatency and layout::supports_combine_urma(kConfig.num_ranks));
     using JettyState = urma::State<kConfig.num_ranks>;
     constexpr uint32_t jetty_state_addr = aligned(ub_push_token.offset(num_push_stages), uint32_t{32});
     constexpr uint32_t wqe_addr = aligned(jetty_state_addr + static_cast<uint32_t>(sizeof(JettyState)), uint32_t{64});

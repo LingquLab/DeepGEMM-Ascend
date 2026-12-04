@@ -81,7 +81,10 @@ class SymmBuffer:
         return self._expert_recv_count
 
     def prepare_combine_urma(self, rank_hosts: list[int] | None = None) -> torch.Tensor:
-        """Collectively prepare Combine CTP channels. EP64 requires ordered rank host IDs."""
+        """Collectively prepare LL Combine channels. For multi-host EP, pass the same host-ID list on all ranks.
+
+        Hosts must have equal rank counts. Local EP8 may omit the list to use the intra-host CTP path.
+        """
         assert self.handle is not None
         rows = self.handle.prepare_combine_urma([] if rank_hosts is None else rank_hosts)
         dist.barrier(self.group)
@@ -188,7 +191,7 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
     Pass a rank-local buffer from `deep_gemm.mega.timer.allocate_timer(y.device)`
     to record a pipeline trace. Keep it alive until stream completion.
-    Experimental EP8/EP64 LL calls can select `combine_urma=True` after collectively
+    Experimental EP8/16/32/64 LL calls can select `combine_urma=True` after collectively
     preparing channels on the buffer. All ranks must use the same backend.
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None

@@ -67,9 +67,10 @@ struct SymmBuffer {
     }
 
     torch::Tensor prepare_combine_urma(const std::vector<uint32_t>& rank_hosts) {
-        DJ_HOST_ASSERT((buffer_ptrs.size() == 8 and rank_hosts.empty()) or
-                       (buffer_ptrs.size() == 64 and rank_hosts.size() == 64),
-                       "Combine URMA requires EP8 or EP64 with 64 rank host IDs");
+        const auto num_ranks = static_cast<uint32_t>(buffer_ptrs.size());
+        DJ_HOST_ASSERT(layout::supports_combine_urma(num_ranks), "Combine URMA does not support EP{}", num_ranks);
+        DJ_HOST_ASSERT((num_ranks == 8 and rank_hosts.empty()) or rank_hosts.size() == num_ranks,
+                       "EP{} Combine URMA requires one host ID per rank", num_ranks);
         const c10::DeviceGuard guard(buffer.device());
         allocation->init_urma(kNumAICores, rank_hosts);
         if (!combine_urma_rows.defined()) {
@@ -191,9 +192,9 @@ static void fp8_fp4_mega_moe(
     DJ_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == (num_shared_experts > 0) and
                    shared_l2_weights_tuple_opt.has_value() == (num_shared_experts > 0));
     const auto num_tokens = static_cast<uint32_t>(y.size(0));
-    DJ_HOST_ASSERT(!combine_urma or ((num_ranks == 8 or num_ranks == 64) and
+    DJ_HOST_ASSERT(!combine_urma or (layout::supports_combine_urma(num_ranks) and
                    low_latency.value_or(false) and handle.combine_urma_rows.defined()),
-                   "Combine URMA requires prepared EP8/EP64 channels and explicit low_latency=True (rank={})", rank_idx);
+                   "Combine URMA requires prepared EP8/16/32/64 channels and explicit low_latency=True (rank={})", rank_idx);
     DJ_HOST_ASSERT(runtime->get_num_sms() == kNumAICores);
 
     // Registered allocations must remain valid until completion

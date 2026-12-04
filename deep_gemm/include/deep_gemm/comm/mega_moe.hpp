@@ -291,4 +291,10 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
 
 #undef DG_SIMT_WAIT_UNTIL
 
+// The first wave can pull as soon as advance_to observes the required expert prefixes.
+__aicore__ __forceinline__ bool can_attempt_dispatch_pull(bool pull_finished, bool metadata_ready,
+                                                         uint32_t pool_block_idx, uint32_t num_first_wave_blocks) {
+    return not pull_finished and (metadata_ready or pool_block_idx < num_first_wave_blocks);
+}
+
 } // namespace deep_gemm::mega_moe::comm

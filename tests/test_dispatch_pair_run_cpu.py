@@ -1,4 +1,4 @@
-"""CPU checks for the candidate-only launcher audit and profiler sample selection."""
+"""CPU checks for the EP64 Combine URMA audit and profiler sample selection."""
 
 import contextlib
 import csv
@@ -13,10 +13,7 @@ import run_dispatch_pair_ep64 as runner
 
 class TestDispatchPairRun(unittest.TestCase):
     def test_requested_matrix(self):
-        self.assertEqual(runner.MATRIX, (
-            (32, "balanced"), (64, "balanced"), (96, "balanced"), (128, "balanced"),
-            (256, "balanced"), (512, "balanced"), (1024, "balanced"), (1024, "skew"),
-        ))
+        self.assertEqual(runner.MATRIX, ((1024, "balanced"),))
 
     def test_duration_filters_and_sorts(self):
         with TemporaryDirectory() as tmp:
@@ -35,16 +32,21 @@ class TestDispatchPairRun(unittest.TestCase):
     def test_full_archive_required_and_reports_only_observed_pairs(self):
         with TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
             root = Path(tmp)
-            runner.save(root / "manifest.json", {"commit": "candidate"})
+            runner.save(root / "manifest.json", {"commit": "candidate", "wheel_sha": "fixture"})
             for bs, routing in runner.MATRIX:
                 for rank in range(64):
                     case = root / "nodes" / f"node_{rank // 8}" / runner.case_name(bs, routing)
                     case.mkdir(parents=True, exist_ok=True)
                     prefix = case / f"rank{rank:04d}"
                     runner.save(Path(f"{prefix}_perf.json"), dict(rank=rank, bs=bs, routing=routing,
-                        commit="candidate", timer=False, trace_round=31, warmup_output_matches_timer=True,
+                        commit="candidate", backend="urma", timer=False, trace_round=35, trace_lead_in=4,
+                        warmup_output_matches_timer=True,
                         duration_us=[999] * 10 + [100 + rank] * 10, trace_events=97))
-                    rows = 2 if routing == "skew" and rank == 1 else 1
+                    validation = Path(f"{prefix}_validation.json")
+                    runner.save(validation, dict(rank=rank, bf16_equal=True,
+                        mte_expert_counts=[1024] * 6, expert_counts=[1024] * 6,
+                        ctp_rows=[168] * 32, expected_ctp_rows=5376, ctp_bytes=5376 * runner.ROW_BYTES))
+                    rows = 2 if rank == 1 else 1
                     runner.save(Path(f"{prefix}_timer.json"), dict(metadata={"timer_protocol": 4},
                         traceEvents=[{"ph": "X", "name": "KERNEL_TIMING", "pid": rank}] * 96 +
                         [{"ph": "X", "name": "AIV_DISPATCH_ISSUE_0", "pid": rank,
@@ -53,9 +55,16 @@ class TestDispatchPairRun(unittest.TestCase):
                     trace_csv.write_text("family,dispatch_rows\n" + "KERNEL_TIMING,\n" * 96 +
                                          f"AIV_DISPATCH_ISSUE,{rows}\n")
             result = runner.audit(root)
-            self.assertEqual(result["bs32_balanced"]["rank_max_mean_us"], 163)
-            self.assertFalse(result["bs1024_balanced"]["paired_path_observed"])
-            self.assertEqual(result["bs1024_skew"]["tagged_dispatch_pairs"], 1)
+            self.assertEqual(result["bs1024_balanced"]["rank_max_mean_us"], 163)
+            self.assertEqual(result["bs1024_balanced"]["tagged_dispatch_pairs"], 1)
+            self.assertEqual(result["bs1024_balanced"]["ctp_rows"], 344064)
+            receipt = runner.read(validation)
+            receipt["ctp_rows"][0] -= 1
+            validation.write_text(json.dumps(receipt))
+            with self.assertRaisesRegex(RuntimeError, "Invalid CTP receipt"):
+                runner.audit(root)
+            receipt["ctp_rows"][0] += 1
+            validation.write_text(json.dumps(receipt))
             trace_csv.unlink()
             with self.assertRaises(FileNotFoundError):
                 runner.audit(root)

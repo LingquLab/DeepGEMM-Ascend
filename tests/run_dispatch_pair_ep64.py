@@ -1,4 +1,4 @@
-"""Region X: candidate-only Flash EP64, full-kernel timing and native v4 traces."""
+"""Region X: Flash EP64 Combine URMA with a BF16 check and one v4 performance window."""
 
 import argparse
 import csv
@@ -19,13 +19,15 @@ import time
 from zipfile import ZipFile
 
 
-BALANCED_BS = (32, 64, 96, 128, 256, 512, 1024)
-MATRIX = tuple((bs, "balanced") for bs in BALANCED_BS) + ((1024, "skew"),)
+MATRIX = ((1024, "balanced"),)
 WARMUP, SAMPLES, TIMER = 10, 20, 4
+RETAINED, TRACE_LEAD_IN = 10, 4
+TRACE_ROUND = WARMUP + SAMPLES + TRACE_LEAD_IN + 1
 NODES, LOCAL = 8, 8
+ROW_BYTES = 5120 * 2
 FILES = ("run_dispatch_pair_ep64.py", "test_mega_moe.py", "utils.py")
 SOURCE_PATHS = ("mega/timer.py", "mega/inference.py", *(f"include/deep_gemm/{name}.hpp" for name in
-                 ("dispatch_pair", "mega_moe", "mega_moe_timer", "mega_moe_timer_device")))
+                 ("dispatch_pair", "mega_moe", "mega_moe_timer", "mega_moe_timer_device", "comm/urma")))
 
 
 def need(ok, msg):
@@ -54,14 +56,7 @@ def case_name(bs, routing):
     return f"bs{bs}_{routing}"
 
 
-def prepare(args):
-    run, wheel = args.run.resolve(), args.wheel.resolve()
-    tests = Path(__file__).resolve().parent
-    hosts = [str(ipaddress.IPv4Address(line.strip())) for line in
-             args.hosts.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
-    need(len(hosts) == len(set(hosts)) == NODES, "Need 8 distinct ordered host IPv4 addresses")
-    need(1024 <= args.port <= 65535 and args.timeout >= 60, "Bad port or timeout")
-    need(not run.exists(), f"Run exists: {run}")
+def checked_wheel(tests, wheel):
     head = sp.check_output(["git", "-C", str(tests), "rev-parse", "HEAD"], text=True).strip()
     wheel_hash = sha(wheel)
     built = (wheel.parent / "commit.txt").read_text().strip()
@@ -70,9 +65,9 @@ def prepare(args):
          "Invalid v4 wheel build receipt")
     if built != head:
         git = ["git", "-C", str(tests.parent)]
-        # A matrix-only runner update doesn't require recompiling the same kernel.
         runner_files = ("README.md", "tests/dispatch_pair_ep64_x.md",
-                        "tests/run_dispatch_pair_ep64.py", "tests/test_dispatch_pair_run_cpu.py")
+                        "tests/run_dispatch_pair_ep64.py", "tests/test_dispatch_pair_run_cpu.py",
+                        "tests/test_region_x_urma_package_cpu.py", "scripts/region_x_urma")
         need(sp.run([*git, "merge-base", "--is-ancestor", built, head]).returncode == 0 and
              sp.run([*git, "diff", "--quiet", built, head, "--", ".",
                      *(f":(exclude){name}" for name in runner_files)]).returncode == 0,
@@ -84,13 +79,25 @@ def prepare(args):
         for path, expected in members.items():
             need(hashlib.sha256(archive.read(path)).hexdigest() == expected, f"Candidate wheel mismatch: {path}")
         members[native] = hashlib.sha256(archive.read(native)).hexdigest()
+    return dict(commit=head, wheel_commit=built, wheel_name=wheel.name,
+                wheel_sha=wheel_hash, members=members, native=native)
+
+
+def prepare(args):
+    run, wheel = args.run.resolve(), args.wheel.resolve()
+    tests = Path(__file__).resolve().parent
+    hosts = [str(ipaddress.IPv4Address(line.strip())) for line in
+             args.hosts.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
+    need(len(hosts) == len(set(hosts)) == NODES, "Need 8 distinct ordered host IPv4 addresses")
+    need(1024 <= args.port <= 65535 and args.timeout >= 60, "Bad port or timeout")
+    receipt = checked_wheel(tests, wheel)
     run.mkdir()
     for name in FILES:
         shutil.copyfile(tests / name, run / name)
     for name in ("control", "nodes"):
         (run / name).mkdir()
-    save(run / "manifest.json", dict(commit=head, wheel_commit=built, hosts=hosts, port=args.port, timeout=args.timeout,
-                                    wheel=str(wheel), wheel_sha=wheel_hash, members=members, native=native,
+    save(run / "manifest.json", dict(**receipt, hosts=hosts, port=args.port, timeout=args.timeout,
+                                    wheel=str(wheel), allow_alarm_node=None,
                                     files={name: sha(run / name) for name in FILES}))
     print(f"Prepared {run}; no NPU work started")
 
@@ -150,8 +157,10 @@ def node(args):
                     if any(addr.get("local") == cfg["hosts"][n] for addr in a["addr_info"])]
             health = sp.check_output(["npu-smi", "info"], text=True, timeout=20)
             (local / "npu-smi.txt").write_text(health, encoding="utf-8")
-            need(len(re.findall(r"Ascend950DT[\s|]+OK(?:[\s|]|$)", health)) == LOCAL and
-                 health.count("No running processes found in NPU") == LOCAL, "Expected 8 healthy idle 950DTs")
+            healthy = len(re.findall(r"Ascend950DT[\s|]+OK(?:[\s|]|$)", health))
+            minimum = LOCAL - int(n == cfg.get("allow_alarm_node"))
+            need(minimum <= healthy <= LOCAL and health.count("No running processes found in NPU") == LOCAL,
+                 f"Node {n}: expected at least {minimum} healthy and {LOCAL} idle 950DTs")
             if n == 0:
                 need(not sp.check_output(["ss", "-Hlt", f"sport = :{cfg['port']}"], timeout=10).strip(),
                      "Master port busy")
@@ -204,7 +213,7 @@ def node(args):
                 tmp = out / case
                 tmp.mkdir()
                 for rank in range(n * LOCAL, (n + 1) * LOCAL):
-                    for suffix in ("perf.json", "timer.json", "timer.csv"):
+                    for suffix in ("perf.json", "timer.json", "timer.csv", "validation.json"):
                         name = f"rank{rank:04d}_{suffix}"
                         shutil.copyfile(local / case / name, tmp / name)
             shutil.copyfile(local / "worker.log", out / "worker.log")
@@ -248,6 +257,10 @@ def rank_worker(local_rank, run, package, out):
     torch.set_num_threads(1)
     rank, world, group = init_dist(local_rank, LOCAL)
     need(world == NODES * LOCAL, f"Expected EP64, got EP{world}")
+    node_rank = int(os.environ["RANK"])
+    need(rank == node_rank * LOCAL + local_rank, f"Rank {rank} does not match the verified node ordering")
+    # READY verifies eight different boot IDs before these contiguous rank groups are used.
+    rank_hosts = [r // LOCAL for r in range(world)]
     model = dict(hidden=5120, intermediate_hidden=2304, num_experts=384, num_topk=6, num_shared_experts=1)
     try:
         with torch.inference_mode():
@@ -266,20 +279,51 @@ def rank_worker(local_rank, run, package, out):
                 case.buffer = ds.SymmBuffer(group, num_max_tokens_per_rank=bs, base=base, **model)
                 case.routing = routing
                 case.create_inputs(bs)
+                local_experts = model["num_experts"] // world
+                peers = case.topk_idx.cpu().view(-1) // local_experts
+                expected = torch.bincount(peers, minlength=world)
+                expected[node_rank * LOCAL:(node_rank + 1) * LOCAL] = 0
+                expected = expected.to(device=case.y.device, dtype=torch.int32)
+                dist.all_reduce(expected, group=group)
+                expected_rows = int(expected[rank].item())
+                stats = torch.zeros(local_experts, dtype=torch.int32, device=case.y.device)
+
+                case.run_fused(low_latency=True, cumulative_local_expert_recv_stats=stats)
+                torch.npu.synchronize()
+                before = case.y.view(torch.int16).cpu().clone()
+                expected_counts = stats.cpu().tolist()
+                print(f"Rank {rank}: MTE reference ready; preparing CTP channels", flush=True)
+                ctp_rows = base.prepare_combine_urma(rank_hosts)
                 if local_rank == 0:
                     ds._C.set_dry_run(True)
                     try:
-                        case.run_fused(low_latency=True)
-                        case.run_fused(low_latency=True, timer=timer)
+                        case.run_fused(low_latency=True, combine_urma=True)
+                        case.run_fused(low_latency=True, timer=timer, combine_urma=True)
                     finally:
                         ds._C.set_dry_run(False)
                 torch.npu.synchronize()
                 dist.barrier()
+                print(f"Rank {rank}: starting URMA correctness", flush=True)
+                stats.zero_()
+                ctp_rows.fill_(-1)
+                case.run_fused(low_latency=True, combine_urma=True, cumulative_local_expert_recv_stats=stats)
+                torch.npu.synchronize()
+                rows_by_owner = ctp_rows.cpu().tolist()
+                counts = stats.cpu().tolist()
+                need(torch.equal(before, case.y.view(torch.int16).cpu()) and torch.isfinite(case.y).all().item(),
+                     f"Rank {rank}: MTE/URMA BF16 mismatch or nonfinite output")
+                need(counts == expected_counts == [bs] * local_experts,
+                     f"Rank {rank}: expert counts {counts}, MTE counts {expected_counts}")
+                need(expected_rows > 0 and min(rows_by_owner) >= 0 and sum(rows_by_owner) == expected_rows,
+                     f"Rank {rank}: CTP owner rows {rows_by_owner}, expected {expected_rows}")
+                save(dest / f"rank{rank:04d}_validation.json",
+                     dict(rank=rank, bf16_equal=True, expert_counts=counts, mte_expert_counts=expected_counts,
+                          ctp_rows=rows_by_owner, expected_ctp_rows=expected_rows, ctp_bytes=expected_rows * ROW_BYTES))
+                dist.barrier()
                 for _ in range(WARMUP):
-                    case.run_fused(low_latency=True)
+                    case.run_fused(low_latency=True, combine_urma=True)
                 torch.npu.synchronize()
                 dist.barrier()
-                before = case.y.view(torch.int16).cpu().clone()
                 with profiler.profile(
                     activities=[profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.NPU],
                     schedule=profiler.schedule(wait=0, warmup=0, active=1, repeat=1),
@@ -290,7 +334,7 @@ def rank_worker(local_rank, run, package, out):
                 ) as ctx:
                     dist.barrier()
                     for _ in range(SAMPLES):
-                        case.run_fused(low_latency=True)
+                        case.run_fused(low_latency=True, combine_urma=True)
                     torch.npu.synchronize()
                     dist.barrier()
                     ctx.step()
@@ -298,14 +342,17 @@ def rank_worker(local_rank, run, package, out):
                 timer.zero_()
                 torch.npu.synchronize()
                 dist.barrier()
-                case.run_fused(low_latency=True, timer=timer)
+                for _ in range(TRACE_LEAD_IN):
+                    case.run_fused(low_latency=True, combine_urma=True)
+                case.run_fused(low_latency=True, timer=timer, combine_urma=True)
                 torch.npu.synchronize()
                 need(torch.isfinite(case.y).all().item() and
                      torch.equal(before, case.y.view(torch.int16).cpu()),
                      f"{dest.name}: rank {rank} timer output differed or was nonfinite")
                 count = export_trace(timer.cpu().numpy(), dest, rank=rank)
                 save(dest / f"rank{rank:04d}_perf.json", dict(rank=rank, commit=cfg["commit"],
-                     bs=bs, routing=routing, timer=False, duration_us=samples, trace_round=WARMUP + SAMPLES + 1,
+                     bs=bs, routing=routing, backend="urma", timer=False, duration_us=samples,
+                     trace_round=TRACE_ROUND, trace_lead_in=TRACE_LEAD_IN,
                      trace_events=count, warmup_output_matches_timer=True))
                 dist.barrier()
             case.destroy()
@@ -321,17 +368,27 @@ def audit(run):
     result = {}
     for bs, routing in MATRIX:
         case = case_name(bs, routing)
-        rows, pair_count = [], 0
+        rows, pair_count, ctp_rows = [], 0, 0
         for rank in range(NODES * LOCAL):
             root = run / "nodes" / f"node_{rank // LOCAL}" / case
             name = f"rank{rank:04d}"
             perf = read(root / f"{name}_perf.json")
             samples = perf["duration_us"]
-            need((perf["rank"], perf["bs"], perf["routing"], perf["commit"], perf["timer"],
-                  perf["trace_round"]) == (rank, bs, routing, cfg["commit"], False, 31) and
+            need((perf["rank"], perf["bs"], perf["routing"], perf["commit"], perf["backend"], perf["timer"],
+                  perf["trace_round"], perf["trace_lead_in"]) ==
+                 (rank, bs, routing, cfg["commit"], "urma", False, TRACE_ROUND, TRACE_LEAD_IN) and
                  len(samples) == SAMPLES and all(math.isfinite(x) and x > 0 for x in samples) and
                  perf["warmup_output_matches_timer"], f"Invalid performance sample: {case} rank {rank}")
-            rows.append(samples[10:])
+            rows.append(samples[-RETAINED:])
+            validation = read(root / f"{name}_validation.json")
+            owner_rows = validation["ctp_rows"]
+            expected = bs * (NODES - 1) * LOCAL * 6 // (NODES * LOCAL)
+            need(validation["rank"] == rank and validation["bf16_equal"] is True and
+                 validation["mte_expert_counts"] == validation["expert_counts"] == [bs] * 6 and
+                 len(owner_rows) == 32 and all(type(x) is int and x >= 0 for x in owner_rows) and
+                 sum(owner_rows) == validation["expected_ctp_rows"] == expected and
+                 validation["ctp_bytes"] == expected * ROW_BYTES, f"Invalid CTP receipt: {case} rank {rank}")
+            ctp_rows += sum(owner_rows)
             trace = read(root / f"{name}_timer.json")
             events = [e for e in trace["traceEvents"] if e["ph"] == "X"]
             need(trace["metadata"]["timer_protocol"] == TIMER and len(events) == perf["trace_events"] >= 96 and
@@ -347,12 +404,14 @@ def audit(run):
         columns = list(zip(*rows))
         result[case] = dict(rank_min_mean_us=statistics.mean(map(min, columns)),
                             rank_max_mean_us=statistics.mean(map(max, columns)),
-                            ranks=64, traces=64, tagged_dispatch_pairs=pair_count,
+                            ranks=64, traces=64, ctp_rows=ctp_rows, ctp_bytes=ctp_rows * ROW_BYTES,
+                            tagged_dispatch_pairs=pair_count,
                             paired_path_observed=bool(pair_count))
     print(json.dumps(dict(commit=cfg["commit"], wheel_commit=cfg.get("wheel_commit", cfg["commit"]),
-                          warmups=10, samples=20, retained_samples=10,
+                          wheel_sha=cfg["wheel_sha"], backend="urma", mte_reference="correctness only",
+                          warmups=WARMUP, samples=SAMPLES, retained_samples=RETAINED,
                           metric="MegaMoE fused kernel Duration; timer off; last 10, per-iteration rank extrema",
-                          timer_round=31, cases=result), indent=2))
+                          timer_round=TRACE_ROUND, trace_lead_in=TRACE_LEAD_IN, cases=result), indent=2))
     return result
 
 

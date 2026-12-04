@@ -66,11 +66,13 @@ struct SymmBuffer {
         }, torch::TensorOptions().dtype(torch::kInt8).device(device));
     }
 
-    torch::Tensor prepare_combine_urma() {
-        DJ_HOST_ASSERT(buffer_ptrs.size() == 8, "Combine URMA currently requires the explicit EP8 experimental mode");
+    torch::Tensor prepare_combine_urma(const std::vector<uint32_t>& rank_hosts) {
+        DJ_HOST_ASSERT((buffer_ptrs.size() == 8 and rank_hosts.empty()) or
+                       (buffer_ptrs.size() == 64 and rank_hosts.size() == 64),
+                       "Combine URMA requires EP8 or EP64 with 64 rank host IDs");
         const c10::DeviceGuard guard(buffer.device());
+        allocation->init_urma(kNumAICores, rank_hosts);
         if (!combine_urma_rows.defined()) {
-            allocation->init_urma(kNumAICores);
             combine_urma_rows = torch::empty({kNumAICores}, buffer.options().dtype(torch::kInt32));
         }
         return combine_urma_rows;
@@ -189,8 +191,9 @@ static void fp8_fp4_mega_moe(
     DJ_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == (num_shared_experts > 0) and
                    shared_l2_weights_tuple_opt.has_value() == (num_shared_experts > 0));
     const auto num_tokens = static_cast<uint32_t>(y.size(0));
-    DJ_HOST_ASSERT(!combine_urma or (num_ranks == 8 and low_latency.value_or(false) and handle.combine_urma_rows.defined()),
-                   "Combine URMA requires prepared EP8 channels and explicit low_latency=True (rank={})", rank_idx);
+    DJ_HOST_ASSERT(!combine_urma or ((num_ranks == 8 or num_ranks == 64) and
+                   low_latency.value_or(false) and handle.combine_urma_rows.defined()),
+                   "Combine URMA requires prepared EP8/EP64 channels and explicit low_latency=True (rank={})", rank_idx);
     DJ_HOST_ASSERT(runtime->get_num_sms() == kNumAICores);
 
     // Registered allocations must remain valid until completion
@@ -266,7 +269,8 @@ static void register_apis(py::module_& m) {
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
         .def_readonly("buffer", &SymmBuffer::buffer)
-        .def("prepare_combine_urma", &SymmBuffer::prepare_combine_urma)
+        .def("prepare_combine_urma", &SymmBuffer::prepare_combine_urma,
+             py::arg("rank_hosts") = std::vector<uint32_t>{})
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),

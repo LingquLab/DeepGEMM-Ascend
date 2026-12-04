@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 test "$(hostname -s)" = rack08os3
 test ! -e start-once.txt
 mode=${1:-graph}
-[[ $mode == graph || $mode == litmus ]]
+[[ $mode == graph || $mode == litmus || $mode == perf ]]
 sdk=/home/l30088483/Ascend930/cann-9.3.0
 venv=/root/miniconda3/envs/deepep_ep8
 unset PYTHONHOME PYTHONPATH ASCEND_LAUNCH_BLOCKING LD_PRELOAD HCCL_IF_IP
@@ -23,21 +23,29 @@ g++ -std=c++17 -Wall -Wextra -O2 -fPIC -shared -I"$(dirname "$(dirname "$include
     urma_combine_link_probe.cpp -L"$(dirname "$lib")" -lhccl_fwk -lhccl -lhcomm -Wl,-z,defs -o urma_combine_link_probe.so
 sha256sum urma_combine_link_probe.so
 args=()
-if [[ $mode == litmus ]]; then
+if [[ $mode != graph ]]; then
     # Same DS headers as the previous 08 v3 build; this standalone probe is not a fused kernel.
     ds_include=/home/codex-deepep/ds-timer-ep8-1204-jcl6qrfl-trace-lead-in/source/deep_gemm/include
     test -f "$ds_include/deep_gemm/ascend.hpp"
+    device_source=urma_combine_litmus.asc
+    host_flags=()
+    perf_flags=()
+    if [[ $mode == perf ]]; then
+        device_source=urma_ep8_perf.asc
+        host_flags=(-DDS_URMA_TRANSPORT_PERF)
+        perf_flags=(--transport-perf)
+    fi
     nice -n 12 "$sdk/bin/bisheng" -O2 --npu-arch=dav-3510 --cce-aicore-only \
         -mllvm -enable-hiipu-vf-loop-unroll -mllvm -cce-aicore-dcpreload-args=false \
         --cce-disable-vf-stack-reserved-ubuf -std=c++17 -I"$ds_include" \
         -I"$sdk/aarch64-linux/asc/include/adv_api" -I"$sdk/aarch64-linux/include/ascendc/include/adv_api" \
-        urma_combine_litmus.asc -o litmus.rel.o
+        "$device_source" -o litmus.rel.o
     "$sdk/bin/ld.lld" -m aicorelinux -Ttext 0 --no-mmap-output-file -o litmus.o litmus.rel.o
     g++ -std=c++17 -Wall -Wextra -O2 -fPIC -shared -I"$(dirname "$(dirname "$include")")" \
-        urma_combine_litmus_host.cpp -L"$(dirname "$lib")" -lascendcl -lhccl_fwk -lhccl -lhcomm \
+        "${host_flags[@]}" urma_combine_litmus_host.cpp -L"$(dirname "$lib")" -lascendcl -lhccl_fwk -lhccl -lhcomm \
         -lc_sec -Wl,-z,defs -o urma_combine_litmus_host.so
     sha256sum litmus.o urma_combine_litmus_host.so
-    args=(--litmus-host ./urma_combine_litmus_host.so --litmus-object ./litmus.o)
+    args=(--litmus-host ./urma_combine_litmus_host.so --litmus-object ./litmus.o "${perf_flags[@]}")
 fi
 
 exec 8</home/codex-deepep

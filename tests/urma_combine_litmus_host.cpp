@@ -12,16 +12,31 @@
 #include <hccl/hccl_res.h>
 #include <hcomm/hcomm_res.h>
 
+#ifdef DS_URMA_TRANSPORT_PERF
+#include "urma_ep8_perf_layout.hpp"
+#endif
+
 #ifndef DS_URMA_LITMUS_ENTRY
+#ifdef DS_URMA_TRANSPORT_PERF
+#define DS_URMA_LITMUS_ENTRY "ds_urma_ep8_perf"
+#else
 #define DS_URMA_LITMUS_ENTRY "ds_urma_combine_litmus"
+#endif
 #endif
 
 namespace {
 
 constexpr std::size_t kRegionBytes = 2 * 1024 * 1024;
+#ifdef DS_URMA_TRANSPORT_PERF
+constexpr uint32_t kResultWord = kPerfResultWord;
+constexpr uint32_t kResultWords = kPerfResultWords;
+#else
 constexpr uint32_t kResultWord = 2592; // 同步 urma_combine_litmus.asc 的诊断结果偏移。
+constexpr uint32_t kResultWords = 2;
+#endif
 constexpr uint32_t kPassed = 0x600d;
 constexpr char kMemoryTag[] = "deepgemm_urma_combine_litmus_v1";
+static_assert((kResultWord + kResultWords + 2) * sizeof(uint32_t) < kRegionBytes);
 
 enum Status : int {
     kInvalidArgs = 10, kRepeatCall, kGetComm, kGetLayers, kGraphTooShallow,
@@ -40,7 +55,7 @@ int failed(uint32_t rank, int stage, int code) {
 template <typename Protocol>
 int acquire_next(HcclComm comm, uint32_t layer, uint32_t rank, uint32_t next, uint32_t prev,
                  HcclMemHandle& region, Protocol protocol, int stage, ChannelHandle& next_channel,
-                 void*& next_address) {
+                 void*& next_address, void** prev_address = nullptr) {
     // 每 rank 仅为相邻 peer 取得对称通道；两个 peer 相同时只申请一个。
     const std::array<uint32_t, 2> peers{next < prev ? next : prev, next < prev ? prev : next};
     const uint32_t num_peers = next == prev ? 1u : 2u;
@@ -85,43 +100,62 @@ int acquire_next(HcclComm comm, uint32_t layer, uint32_t rank, uint32_t next, ui
     if (rc != HCCL_SUCCESS)
         return failed(rank, stage + 3, static_cast<int>(rc));
     next_channel = channels[next_slot];
-    uint32_t count = 0;
-    CommMem* remote_memory = nullptr;
-    char** tags = nullptr;
-    rc = HcclChannelGetRemoteMems(comm, next_channel, &count, &remote_memory, &tags);
-    if (rc != HCCL_SUCCESS)
-        return failed(rank, stage + 4, static_cast<int>(rc));
-    for (uint32_t i = 0; remote_memory != nullptr && tags != nullptr && i < count; ++i) {
-        if (tags[i] != nullptr && std::strcmp(tags[i], kMemoryTag) == 0) {
-            if (next_address != nullptr || remote_memory[i].addr == nullptr || remote_memory[i].size != kRegionBytes)
-                return failed(rank, stage + 5, static_cast<int>(next));
-            next_address = remote_memory[i].addr;
+    for (uint32_t slot = 0; slot < num_peers; ++slot) {
+        if (slot != next_slot && prev_address == nullptr)
+            continue;
+        auto& address = slot == next_slot ? next_address : *prev_address;
+        uint32_t count = 0;
+        CommMem* remote_memory = nullptr;
+        char** tags = nullptr;
+        rc = HcclChannelGetRemoteMems(comm, channels[slot], &count, &remote_memory, &tags);
+        if (rc != HCCL_SUCCESS)
+            return failed(rank, stage + 4, static_cast<int>(rc));
+        for (uint32_t i = 0; remote_memory != nullptr && tags != nullptr && i < count; ++i) {
+            if (tags[i] != nullptr && std::strcmp(tags[i], kMemoryTag) == 0) {
+                if (address != nullptr || remote_memory[i].addr == nullptr || remote_memory[i].size != kRegionBytes)
+                    return failed(rank, stage + 5, static_cast<int>(peers[slot]));
+                address = remote_memory[i].addr;
+            }
         }
+        if (address == nullptr)
+            return failed(rank, stage + 5, static_cast<int>(peers[slot]));
     }
-    return next_address != nullptr ? 0 : failed(rank, stage + 5, static_cast<int>(next));
+    if (prev_address != nullptr && next == prev)
+        *prev_address = next_address;
+    return 0;
 }
 
 struct KernelArgs {
     void* local;
     void* next_ctp;
     void* next_ubmem;
+#ifdef DS_URMA_TRANSPORT_PERF
+    void* prev_ubmem;
+#endif
     ChannelHandle ctp_channel;
     uint32_t rank;
     uint32_t incoming_rank;
 };
 
 static_assert(sizeof(ChannelHandle) == sizeof(uint64_t));
+#ifdef DS_URMA_TRANSPORT_PERF
+static_assert(sizeof(KernelArgs) == 48 && offsetof(KernelArgs, ctp_channel) == 32 &&
+              offsetof(KernelArgs, rank) == 40 && offsetof(KernelArgs, incoming_rank) == 44);
+#else
 static_assert(sizeof(KernelArgs) == 40 && offsetof(KernelArgs, ctp_channel) == 24 &&
               offsetof(KernelArgs, rank) == 32 && offsetof(KernelArgs, incoming_rank) == 36);
+#endif
 
 } // namespace
+
+extern "C" uint32_t ds_urma_result_words() { return kResultWords; }
 
 extern "C" int ds_urma_litmus(const char* group, uint32_t rank, uint32_t world,
                              const char* object_path, uint64_t stream, uint32_t* result) {
     if (group == nullptr || *group == '\0' || object_path == nullptr || *object_path == '\0' ||
         result == nullptr || world < 2 || world > 254 || rank >= world)
         return failed(rank, kInvalidArgs, 0);
-    result[0] = result[1] = 0;
+    std::memset(result, 0, kResultWords * sizeof(uint32_t));
     // 专用进程一次性探针：HCCL 登记和通道存活至进程退出，无重复注册/过早释放。
     static std::atomic_flag called = ATOMIC_FLAG_INIT;
     if (called.test_and_set())
@@ -160,10 +194,17 @@ extern "C" int ds_urma_litmus(const char* group, uint32_t rank, uint32_t world,
 
     const uint32_t next = (rank + 1) % world;
     const uint32_t prev = (rank + world - 1) % world;
-    KernelArgs args{local, nullptr, nullptr, {}, rank, prev};
+    KernelArgs args{};
+    args.local = local;
+    args.rank = rank;
+    args.incoming_rank = prev;
     ChannelHandle ub_channel{};
     int rc = acquire_next(comm, layer, rank, next, prev, region, COMM_PROTOCOL_UB_MEM,
-                          kUbGetLinks, ub_channel, args.next_ubmem);
+                          kUbGetLinks, ub_channel, args.next_ubmem
+#ifdef DS_URMA_TRANSPORT_PERF
+                          , &args.prev_ubmem
+#endif
+    );
     if (rc != 0)
         return rc;
     rc = acquire_next(comm, layer, rank, next, prev, region, COMM_PROTOCOL_UBC_CTP,
@@ -199,8 +240,9 @@ extern "C" int ds_urma_litmus(const char* group, uint32_t rank, uint32_t world,
     acl_code = aclrtSynchronizeStream(npu_stream);
     if (acl_code != ACL_SUCCESS)
         return failed(rank, kWait, acl_code);
-    acl_code = aclrtMemcpy(result, 2 * sizeof(uint32_t), static_cast<uint32_t*>(local) + kResultWord,
-                           2 * sizeof(uint32_t), ACL_MEMCPY_DEVICE_TO_HOST);
+    const std::size_t result_bytes = kResultWords * sizeof(uint32_t);
+    acl_code = aclrtMemcpy(result, result_bytes, static_cast<uint32_t*>(local) + kResultWord,
+                           result_bytes, ACL_MEMCPY_DEVICE_TO_HOST);
     const auto unload = aclrtBinaryUnLoad(binary);
     if (acl_code != ACL_SUCCESS)
         return failed(rank, kReadResult, acl_code);

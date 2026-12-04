@@ -15,7 +15,7 @@ import torch_npu  # noqa: F401: register the HCCL backend in each spawned rank
 WORLD = 8
 
 
-def worker(rank, library, litmus_host, litmus_object):
+def worker(rank, library, litmus_host, litmus_object, transport_perf):
     torch.set_num_threads(1)
     torch.npu.set_device(rank)
     dist.init_process_group("hccl", rank=rank, world_size=WORLD, timeout=timedelta(seconds=45))
@@ -40,14 +40,25 @@ def worker(rank, library, litmus_host, litmus_object):
             dist.all_reduce(admitted, op=dist.ReduceOp.MIN)
             if admitted.item() != 1:
                 raise RuntimeError(f"rank={rank}, stage=litmus_admission: missing CTP/UBMEM peer")
-            launch = C.CDLL(litmus_host).ds_urma_litmus
+            host = C.CDLL(litmus_host)
+            launch = host.ds_urma_litmus
             launch.argtypes = [C.c_char_p, C.c_uint32, C.c_uint32, C.c_char_p, C.c_uint64, C.POINTER(C.c_uint32)]
             launch.restype = C.c_int
-            result = (C.c_uint32 * 2)()
+            host.ds_urma_result_words.argtypes = []
+            host.ds_urma_result_words.restype = C.c_uint32
+            result_words = host.ds_urma_result_words()
+            expected_words = 162 if transport_perf else 2
+            if result_words != expected_words:
+                raise RuntimeError(f"rank={rank}, stage=host_schema: expected {expected_words}, got {result_words}")
+            result = (C.c_uint32 * result_words)()
             stream = torch.npu.current_stream(rank).npu_stream
             status = launch(name, rank, WORLD, litmus_object.encode(), stream, result)
-            print(json.dumps({"rank": rank, "stage": "ctp_visibility_litmus", "host_rc": status,
-                              "device_status": result[0], "bad_word": result[1]}), flush=True)
+            receipt = {"rank": rank, "stage": "transport_perf" if transport_perf else "ctp_visibility_litmus",
+                       "host_rc": status, "device_status": result[0],
+                       ("detail" if transport_perf else "bad_word"): result[1]}
+            if transport_perf:
+                receipt["cycles"] = list(result)[2:]
+            print(json.dumps(receipt), flush=True)
             if status or result[0] != 0x600D:
                 raise RuntimeError(f"rank={rank}, stage=litmus: host={status}, device={result[0]}")
             dist.barrier()
@@ -60,9 +71,12 @@ if __name__ == "__main__":
     parser.add_argument("library", type=Path)
     parser.add_argument("--litmus-host", type=Path)
     parser.add_argument("--litmus-object", type=Path)
+    parser.add_argument("--transport-perf", action="store_true")
     args = parser.parse_args()
     if (args.litmus_host is None) != (args.litmus_object is None):
         parser.error("supply both --litmus-host and --litmus-object")
+    if args.transport_perf and args.litmus_object is None:
+        parser.error("--transport-perf needs its native host and device objects")
     files = tuple(str(item.resolve(strict=True)) if item is not None else None
                   for item in (args.library, args.litmus_host, args.litmus_object))
-    mp.spawn(worker, args=files, nprocs=WORLD)
+    mp.spawn(worker, args=(*files, args.transport_perf), nprocs=WORLD)

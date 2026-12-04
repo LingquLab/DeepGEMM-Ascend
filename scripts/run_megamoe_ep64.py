@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import csv
 import json
 import math
+import os
 from pathlib import Path
 import shlex
 import signal
@@ -23,6 +24,12 @@ def shell(host, command, *, local):
         return ['bash', '-lc', command]
     return ['ssh', *SSH_OPTIONS, host,
             shlex.join(['bash', '-lc', command])]
+
+
+def code_shell(host, command, action, snapshot, *, local=False):
+    if not local and os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') == '1':
+        return ['ssh', *SSH_OPTIONS, host, shlex.join([f'ep64-code-{action}', snapshot.name])]
+    return shell(host, command, local=local)
 
 
 def prepare_code(args, output):
@@ -45,7 +52,7 @@ def prepare_code(args, output):
 
     def sync(host):
         target = shlex.quote(str(snapshot))
-        probe = subprocess.run(shell(host, f'test -d {target}', local=False)).returncode
+        probe = subprocess.run(code_shell(host, f'test -d {target}', 'exists', snapshot)).returncode
         if probe == 0:
             return host, 'cached'
         if probe != 1:
@@ -56,7 +63,7 @@ def prepare_code(args, output):
                              """trap 'rm -rf -- "$tmp"' EXIT""", 'tar -xzf - -C "$tmp"',
                              f'mv -T "$tmp" {target} || test -d {target}'])
         with archive.open('rb') as f:
-            subprocess.run(shell(host, install, local=False), stdin=f, check=True)
+            subprocess.run(code_shell(host, install, 'receive', snapshot), stdin=f, check=True)
         return host, 'synced'
 
     with ThreadPoolExecutor(max_workers=len(args.hosts)) as pool:
@@ -73,7 +80,8 @@ def prepare_code(args, output):
             node, host = item
             log = output / f'node{node:02d}_import.log'
             with log.open('w') as f:
-                rc = subprocess.run(shell(host, check, local=node == 0), stdout=f, stderr=subprocess.STDOUT).returncode
+                rc = subprocess.run(code_shell(host, check, 'import', snapshot, local=node == 0),
+                                    stdout=f, stderr=subprocess.STDOUT).returncode
             if rc:
                 raise RuntimeError(f'{host} could not import packaged DeepGEMM; see {log}')
         list(pool.map(verify_node, enumerate(args.hosts)))

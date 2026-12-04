@@ -872,6 +872,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     auto jetty_state = reinterpret_cast<__ubuf__ JettyState*>(static_cast<uint64_t>(jetty_state_addr));
     urma::Jetty<kConfig.num_ranks, 1, kCombineWqeRows + 1, kCombineWqeDone> jetty(
         jetty_state, ub_ptr<uint64_t>(1, 1, wqe_addr).ptr(), urma_channels, rank_idx, core_idx);
+    const uint32_t batch_rows = num_tokens > 256 ? 32u : kCombineWqeRows;
+    const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
     uint32_t num_urma_rows = 0;
     const auto retire_urma = [&]() __aicore__ {
         comm::wait_until([&]() __aicore__ { return jetty.poll() == jetty_state->completions; },
@@ -1241,7 +1243,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 kConfig.get_num_linear2_n_blocks())) {
 #if DEEP_GEMM_COMBINE_URMA
             // 等下一块 GMM2 时先发已有行，避免把链路工作堆到 sentinel 前。
-            if (jetty.num_written_wqes >= (num_tokens <= 256 ? 4u : 16u))
+            if (jetty.num_written_wqes >= overlap_rows)
                 submit_urma();
 #endif
             return;
@@ -1267,7 +1269,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #if DEEP_GEMM_COMBINE_URMA
             if (dst_rank_idx != rank_idx) {
                 if (jetty.num_written_wqes == 0) {
-                    if (jetty_state->head - jetty_state->start_head + kCombineWqeRows + 4 >= jetty_state->sq_depth or
+                    if (jetty_state->head - jetty_state->start_head + batch_rows + 4 >= jetty_state->sq_depth or
                         jetty_state->completions - jetty_state->completed + 1 >= jetty_state->cq_depth)
                         retire_urma();
                     jetty.begin_stage(jetty_state->head);
@@ -1277,7 +1279,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 jetty_state->head = jetty.write_at(jetty_state->head, dst_rank_idx, dst_offset, src,
                                                   kConfig.hidden * sizeof(bfloat16_t));
                 ++num_urma_rows;
-                if (jetty.num_written_wqes == min(kCombineWqeRows, jetty_state->sq_depth - 4))
+                if (jetty.num_written_wqes == min(batch_rows, jetty_state->sq_depth - 4))
                     submit_urma();
                 continue;
             }

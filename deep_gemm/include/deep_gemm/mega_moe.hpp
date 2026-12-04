@@ -336,8 +336,12 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
     return true;
 }
 
+struct NoPendingEpilogue {
+    __aicore__ __forceinline__ bool operator()() const { return true; }
+};
+
 template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, typename rmsnorm_type, bool kTimer,
-          typename epilogue_fn_t = decltype([]() __aicore__ { return true; })>
+          typename epilogue_fn_t = NoPendingEpilogue>
 __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                                uint32_t num_tokens, uint32_t rank_idx, uint32_t aiv_idx,
                                                CombineReduceState<kWorkspace>& reduce, __gm__ rmsnorm_type* rms_weight,

@@ -130,7 +130,7 @@ def verify(args, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--timer', type=int, choices=[0, 1], default=0,
-                        help='0: 30 uninstrumented msprof launches; 1: one device trace per case')
+                        help='0: 30 uninstrumented msprof launches; 1: trace the 11th timer-on launch per case')
     parser.add_argument('--hosts', nargs='+', default=HOSTS, help='node 0 (this machine) first, then SSH hosts')
     parser.add_argument('--num-processes', type=int, default=8, help='NPUs per node')
     parser.add_argument('--num-tokens', nargs='+', type=int, default=[32, 64, 128, 256, 512, 1024])

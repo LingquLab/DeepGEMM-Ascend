@@ -192,7 +192,7 @@ python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
 该文件在每台机器上分别 source。`--hosts` 可覆盖节点列表，第一项为当前主节点及 rendezvous 地址。`--port` 可覆盖默认端口 8361。
 
 - `--timer 0` 使用无算子内打点的特化。每个 case 预热 10 次，msprof 正式采 30 次。预热前执行 AllReduce，正式每轮按清 L2、NPU sleep、单元素 FP32 AllReduce、MegaMoE 的顺序执行。每个 rank 的 `*_msprof.csv` 保留 30 个按设备时间排序的 kernel 主记录，含迭代编号、task ID、起止时间和耗时。`rank_max_percentiles.csv` 先按每轮取最慢 rank，再对 30 个值计算 P50/P95/P99（线性插值）。
-- `--timer 1` 每个 case 先将计时器缓冲区清零，再执行 AllReduce 和一次开启设备打点的 forward，导出所有 rank 的原始 cycle CSV 和 trace JSON。此路径跳过常规 msprof 和 baseline。
+- `--timer 1` 每个 BS 先做 AllReduce，再用同一输入、同一 timer-on 算子预热 10 轮。随后清零计时器缓冲区，做 AllReduce，执行第 11 轮，仅导出该轮所有 rank 的原始 cycle CSV 和 trace JSON。
 - 每次启动在主节点当前目录按本地时间（月日时分，24 小时制）创建归档。例如 8 月 3 日 06:05 开启打点会生成 `megamoe_ep64_timer1_08030605`，同一分钟再次启动同一模式会生成 `megamoe_ep64_timer1_run2_08030605`。目录内含参数、每节点日志及 `nodeNN/caseNNN_bs*_shared1/rankNNNN_*`。远端节点的副本保存在 checkout 下的 `.megamoe-runs/<本次目录名>/nodeNN`。启动器在收齐并检查全部结果后返回成功。
 
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
@@ -220,7 +220,7 @@ python tests/test_mega_moe.py "${COMMON[@]}" --num-tokens 4096 --timer-dir "$TRA
 ```
 
 4096 单独启动，避免将常规组的注册容量从 1024 拉大到 4096。4096 是强制 low-latency 的边界；两版使用相同模式，
-覆盖优化版的 UB 双槽交错路径。`--timer-dir` 每个 case 采一次 timer-on forward，只采流水，不作精度或性能验收。
+覆盖优化版的 UB 双槽交错路径。`--timer-dir` 每个 case 预热 10 轮 timer-on forward，再导出第 11 轮的流水。
 每个 case 每 rank 各有一份 `rank0000_timer.json` / `rank0000_timer.csv`（以 rank 为文件名）；CSV 保留原始 cycle，
 跨 rank 时钟**没有对齐**。GMM 的 ISSUE 不等于 FIX 完成，不能用它推算硬件忙时或 timer 开销。
 

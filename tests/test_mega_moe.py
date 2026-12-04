@@ -423,9 +423,13 @@ def test(local_rank, args):
                 else:
                     dist_print('SKIP' if args.skip_correctness else 'PASS', once_in_node=True)
                 if timer is not None:
+                    run_timed = partial(case.run_fused, low_latency=args.low_latency, timer=timer)
+                    sync_before_forward(group)
+                    for _ in range(10):
+                        run_timed()
                     timer.zero_()
                     sync_before_forward(group)
-                    case.run_fused(low_latency=args.low_latency, timer=timer)
+                    run_timed()
                     # The copy waits for the kernel on this worker's current stream.
                     trace_dir = args.timer_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}'
                     count = export_trace(timer.cpu().numpy(), trace_dir, rank=rank)
@@ -470,7 +474,7 @@ if __name__ == '__main__':
     parser.add_argument('--skip-prof', action='store_true')
     parser.add_argument('--samples-dir', type=Path, help='write one msprof kernel duration per measured launch and rank')
     parser.add_argument('--timer-dir', type=Path,
-                        help='collect a separate timer-on invocation per case; write rank-local CSV and JSON here')
+                        help='warm up 10 timer-on forwards per case, then export the 11th to rank-local CSV and JSON')
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     args = parser.parse_args()

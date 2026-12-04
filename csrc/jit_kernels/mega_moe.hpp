@@ -58,11 +58,15 @@ static void __instantiate() {{
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
         args.rms_weight != nullptr, args.timer != nullptr);
+    deep_jit::ascend::CompilerOptions options;
+    // CANN 9.3 的 Hcomm 设备头在 Bisheng C++20 下与系统 libstdc++ 冲突。
+    if (args.urma_channels != nullptr)
+        options.extra_bisheng_flags.emplace_back("-std=c++17");
     if (runtime->get_dry_run()) {
-        jit->compile_without_load("mega_moe", code);
+        jit->compile_without_load("mega_moe", code, options);
         return;
     }
-    const auto kernel = jit->compile("mega_moe", code);
+    const auto kernel = jit->compile("mega_moe", code, options);
 
     const auto stream = get_current_npu_stream();
     if (args.urma_channels != nullptr) {

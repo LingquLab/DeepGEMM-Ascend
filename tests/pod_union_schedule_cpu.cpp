@@ -8,8 +8,14 @@ namespace layout = deep_gemm::mega_moe::layout;
 namespace sched = deep_gemm::mega_moe::sched;
 using deep_gemm::kNumAICores;
 
-constexpr layout::Config kConfig{64, 384, 1, 2304, 6, 5120, 2304, true};
+constexpr layout::Config kConfig{64, 384, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV3};
+constexpr layout::Config kV2Config{64, 384, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV2};
 constexpr layout::Workspace kWorkspace{kConfig};
+constexpr layout::Workspace kV2Workspace{kV2Config};
+static_assert(kV2Workspace.num_max_progress_blocks == kWorkspace.num_max_progress_blocks);
+static_assert(kV2Workspace.pod_phase0_blocks.offset == kWorkspace.pod_phase0_blocks.offset);
+static_assert(kV2Workspace.progress.blocks.offset == kV2Workspace.pod_phase0_drained.offset);
+static_assert(kWorkspace.progress.blocks.offset == kWorkspace.pod_phase0_drained.offset + deep_gemm::kL2SectorBytes);
 constexpr uint32_t kLocalExperts = kConfig.num_experts / kConfig.num_ranks;
 
 static void test_source_groups(uint32_t rank, bool empty_own_group) {

@@ -787,6 +787,8 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         asc_store_dev(routed_m_block_count_ptr, uint32_t{0});
         if constexpr (kConfig.pod_union_phases)
             asc_store_dev(kWorkspace.pod_phase0_blocks.get_ptr(buffer), uint32_t{0});
+        if constexpr (kConfig.pod_union_sync == layout::PodUnionSync::kV3)
+            asc_store_dev(kWorkspace.pod_phase0_drained.get_ptr(buffer), uint32_t{0});
         const uint64_t epoch = asc_load_dev(kWorkspace.dispatch_epoch.get_ptr(buffer));
         const auto retired = kWorkspace.retired.get_ptr(buffer);
         // Publish the epoch after recording the preceding metadata extent.
@@ -1368,43 +1370,25 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         submit_urma();
         retire_urma();
 #endif
-        // 收完本核 MTE 写和 URMA CQ，才能让其他 rank 进入跨组数据相位。
+        // Dispatch 的 MTE2 读通过 MTE3 写入 ring。这里收完该核的 MTE3 和 URMA CQ。
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
         wait<PIPE_MTE3, PIPE_S>(kCommDone);
         asc_sync_data_barrier(DSB_DDR);
-        const uint64_t epoch = asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1;
-        const auto wait_epoch = [&](__gm__ uint64_t* flag, uint32_t peer, uint32_t step) __aicore__ {
+        if constexpr (kConfig.pod_union_sync == layout::PodUnionSync::kV3) {
+            // 每个 AIV1 到达一次，零行 owner 也参与。AIC 在所有本地读者退出后清零。
+            const auto arrived = kWorkspace.pod_phase0_drained.get_ptr(buffer);
+            asc_atomic_add(arrived, uint32_t{1});
             comm::wait_until([&]() __aicore__ {
-                if (asc_load_dev(flag) >= epoch)
+                if (asc_load_dev(arrived) == kNumAICores)
                     return true;
                 comm::backoff();
                 return false;
             }, [&]() __aicore__ {
-                __asc_aicore::printf("POD Union phase0 wait timeout: rank=%u core=%u step=%u peer=%u epoch=%llu current=%llu\n",
-                                     rank_idx, core_idx, step, peer, epoch, asc_load_dev(flag));
+                __asc_aicore::printf("POD Union v3 phase0 wait timeout: rank=%u core=%u arrived=%u expected=%u\n",
+                                     rank_idx, core_idx, asc_load_dev(arrived), kNumAICores);
             });
-        };
-        asc_store_dev(kWorkspace.pod_core_drained.get_ptr(buffer, core_idx), epoch);
-
-        if (core_idx == 0) {
-            for (uint32_t core = 0; core < kNumAICores; ++core)
-                wait_epoch(kWorkspace.pod_core_drained.get_ptr(buffer, core), core, 0);
             asc_sync_data_barrier(DSB_DDR);
-            const auto coordinator = layout::SymBuffer::map(buffer, 0, ub_offsets.ptr());
-            asc_store_dev(kWorkspace.pod_rank_drained.get_ptr(coordinator, rank_idx), epoch);
-            if (rank_idx == 0) {
-                for (uint32_t rank = 0; rank < layout::kPodUnionRanks; ++rank)
-                    wait_epoch(kWorkspace.pod_rank_drained.get_ptr(buffer, rank), rank, 1);
-                asc_sync_data_barrier(DSB_DDR);
-                // 先放行远端，再放行 rank 0，避免本 rank 的大流量拖住通知。
-                for (uint32_t step = 1; step <= layout::kPodUnionRanks; ++step) {
-                    const auto peer = layout::SymBuffer::map(buffer, step % layout::kPodUnionRanks, ub_offsets.ptr());
-                    asc_store_dev(kWorkspace.pod_phase_release.get_ptr(peer), epoch);
-                }
-            }
         }
-        wait_epoch(kWorkspace.pod_phase_release.get_ptr(buffer), 0, 2);
-        asc_sync_data_barrier(DSB_DDR);
     };
     comm::wait_until([&]() __aicore__ {
         const uint32_t prev_pull_blk = pull.pool_block_idx, prev_pull_m = pull.m_idx_in_block;
@@ -1486,7 +1470,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           uint32_t kNumMaxTokensPerRank, uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           bool kLowLatency, uint32_t kNumMaxProgressBlocks = 0, typename rmsnorm_type = bfloat16_t,
-          bool kRMSNorm = false, bool kTimer = false, bool kPodUnionPhases = false>
+          bool kRMSNorm = false, bool kTimer = false, uint32_t kPodUnionSync = 0>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
                                             layout::SymBuffer sym_buffer,
@@ -1496,11 +1480,13 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
 #endif
                                             ) {
     static constexpr layout::Workspace kWorkspace{
-        {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden, kPodUnionPhases},
+        {kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden,
+         static_cast<layout::PodUnionSync>(kPodUnionSync)},
         kNumMaxProgressBlocks};
     constexpr auto& kConfig = kWorkspace.config;
     static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
-    static_assert(!kPodUnionPhases or (kLowLatency and kNumRanks == layout::kPodUnionRanks));
+    static_assert(kPodUnionSync == 0 or kPodUnionSync == 2 or kPodUnionSync == 3);
+    static_assert(!kConfig.pod_union_phases or (kLowLatency and kNumRanks == layout::kPodUnionRanks));
 
     static_assert(kConfig.get_num_max_m_blocks() < 0x00ffffffu);
     static_assert(kConfig.get_num_ring_blocks() >= kNumCompletionMBlocks or
@@ -1572,7 +1558,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         notify_intra_block<PIPE_S, 0>(kMetadataFull);
 
         uint32_t phase0_blocks = 0;
-        if constexpr (kPodUnionPhases)
+        if constexpr (kConfig.pod_union_phases)
             phase0_blocks = asc_load_dev(kWorkspace.pod_phase0_blocks.get_ptr(buffer));
         aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm>(
             buffer, output, num_tokens, rank_idx, reduce, num_routed_m_blocks, phase0_blocks, weights, core_idx, rms_weight, rms_eps, timer);

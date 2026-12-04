@@ -51,6 +51,8 @@ static constexpr __aicore__ auto ceil_div(lhs_t value, rhs_t divisor) -> decltyp
 constexpr uint32_t kPodUnionRanks = 64;
 constexpr uint32_t kPodUnionGroupRanks = 32;
 
+enum class PodUnionSync : uint32_t {kOff = 0, kV2 = 2, kV3 = 3};
+
 // Fixed shape and registered token capacity
 struct Config {
     uint32_t num_ranks;
@@ -60,7 +62,9 @@ struct Config {
     uint32_t num_topk;
     uint32_t hidden;
     uint32_t intermediate_hidden;
-    bool pod_union_phases = false;
+    PodUnionSync pod_union_sync = PodUnionSync::kOff;
+
+    const bool pod_union_phases = pod_union_sync != PodUnionSync::kOff;
 
     const uint32_t shared_intermediate_hidden = num_shared_experts * intermediate_hidden;
     const uint32_t num_input_sf_pairs = hidden / MX_SF_DIVISOR;
@@ -225,11 +229,9 @@ public:
     Buffer<uint32_t> expert_recv_stats{next_offset, kNumMaxExperts};
     Buffer<uint64_t> fast_src_metadata{next_offset, static_cast<uint64_t>(kNumMaxExperts) * kNumFastSrcSlotsPerExpert, kNumBufferAlignmentBytes};
     Buffer<uint32_t> routed_m_block_count{next_offset, 1, kL2SectorBytes};
-    // 相位控制地址与视图 shape 无关。epoch 标志跨连续调用保留。
+    // v3 的本 rank 到达计数每轮由 AIC 清零，与当前视图的 shape 无关。
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_blocks{next_offset, config.pod_union_phases ? 1u : 0u};
-    Buffer<uint64_t, kL2SectorBytes> pod_core_drained{next_offset, config.pod_union_phases ? kNumAICores : 0u};
-    Buffer<uint64_t, kL2SectorBytes> pod_rank_drained{next_offset, config.pod_union_phases ? kPodUnionRanks : 0u};
-    Buffer<uint64_t, kL2SectorBytes> pod_phase_release{next_offset, config.pod_union_phases ? 1u : 0u};
+    Buffer<uint32_t, kL2SectorBytes> pod_phase0_drained{next_offset, config.pod_union_sync == PodUnionSync::kV3 ? 1u : 0u};
 
     // Reserved by the base; only active counters are reset by the kernel.
     struct {

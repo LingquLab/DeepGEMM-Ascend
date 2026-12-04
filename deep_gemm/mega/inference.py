@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from typing import Literal
 
 import torch
 import torch.distributed as dist
@@ -20,7 +21,8 @@ class SymmBuffer:
     Allocation order and buffer/handle owner lifetimes must match across ranks.
     Use base to share one allocation across sequential configurations.
     Opt in to POD Union 4x4 with the physical Union port ID of each process-group rank.
-    All ranks must use the same mapping. Views inherit the base mapping.
+    Use union_sync='v2' for an AIV1 drain or 'v3' for a rank-local barrier (default with a mapping).
+    All ranks must use the same mapping and mode. Views inherit both from their base.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
     Views become invalid when the last owner releases its lease, even if the views are retained
     """
@@ -33,7 +35,8 @@ class SymmBuffer:
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None,
-                 *, union_port_ids: Sequence[int] | None = None):
+                 *, union_port_ids: Sequence[int] | None = None,
+                 union_sync: Literal['v2', 'v3'] | None = None):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         self.group = group
@@ -47,20 +50,31 @@ class SymmBuffer:
         self.activation = activation
 
         port_ids = None if union_port_ids is None else tuple(union_port_ids)
+        if union_sync not in (None, 'v2', 'v3'):
+            raise ValueError("union_sync must be 'v2' or 'v3'")
+        sync_mode = {None: 0, 'v2': 2, 'v3': 3}[union_sync]
         if base is not None:
             if port_ids is not None and port_ids != base._union_port_ids:
                 raise ValueError('POD Union port mapping must match the base buffer')
+            if sync_mode and sync_mode != base._union_sync_mode:
+                raise ValueError('POD Union sync mode must match the base buffer')
             port_ids = base._union_port_ids
+            sync_mode = base._union_sync_mode
+        elif port_ids is not None and union_sync is None:
+            sync_mode = 3
+        if port_ids is None and sync_mode:
+            raise ValueError('union_sync requires the physical port mapping in union_port_ids')
         if port_ids is not None:
             ports = port_ids[::8]
             if (group.size() != 64 or len(port_ids) != 64 or len(set(ports)) != 8
                     or tuple(port for port in ports for _ in range(8)) != port_ids):
                 raise ValueError('POD Union 4x4 requires EP64 with eight distinct consecutive blocks of eight ranks per port')
         self._union_port_ids = port_ids
+        self._union_sync_mode = sync_mode
 
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
-            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, port_ids is not None)
+            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, sync_mode)
         if base is None:
             rank_idx = group.rank()
             self.handle = _C.SymmBuffer(rank_idx, group.size(),
@@ -226,5 +240,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_port_ids is not None
+        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_sync_mode
     )

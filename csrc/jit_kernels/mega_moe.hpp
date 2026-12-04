@@ -22,6 +22,8 @@ struct MegaMoEArgs {
     float rms_eps;
     std::optional<bool> low_latency;
     int64_t* timer;
+    void* urma_channels = nullptr;
+    int32_t* urma_rows = nullptr;
 };
 
 static void launch_mega_moe(const MegaMoEArgs& args) {
@@ -42,6 +44,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
     }
     const auto code = std::format(R"(
+#define DEEP_GEMM_COMBINE_URMA {}
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
@@ -49,6 +52,7 @@ static void __instantiate() {{
 }}
 
 )",
+        args.urma_channels != nullptr ? 1 : 0,
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
@@ -61,6 +65,12 @@ static void __instantiate() {{
     const auto kernel = jit->compile("mega_moe", code);
 
     const auto stream = get_current_npu_stream();
+    if (args.urma_channels != nullptr) {
+        jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
+                    args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
+                    args.sym_buffer, args.rms_weight, args.rms_eps, args.timer, args.urma_channels, args.urma_rows);
+        return;
+    }
     jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
                 args.y.data_ptr(), args.cumulative_local_expert_recv_stats, args.weights, args.num_tokens, args.activation_clamp,
                 args.sym_buffer, args.rms_weight, args.rms_eps, args.timer);

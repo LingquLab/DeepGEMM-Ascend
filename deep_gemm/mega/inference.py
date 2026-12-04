@@ -80,6 +80,13 @@ class SymmBuffer:
     def expert_recv_count(self) -> torch.Tensor:
         return self._expert_recv_count
 
+    def prepare_combine_urma(self) -> torch.Tensor:
+        """Collectively prepare EP8 Combine CTP channels. Returns per-AIV row counts."""
+        assert self.handle is not None
+        rows = self.handle.prepare_combine_urma()
+        self.group.barrier().wait()
+        return rows
+
     @property
     def num_bytes(self) -> int:
         return self.buffer.nbytes
@@ -173,13 +180,16 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      rms_weight: torch.Tensor | None = None,
                      *, rms_eps: float | None = None,
                      low_latency: bool | None = None,
-                     timer: torch.Tensor | None = None) -> None:
+                     timer: torch.Tensor | None = None,
+                     combine_urma: bool = False) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
     If `low_latency` is specified, all ranks in the group must pass the same value;
     `low_latency=True` requires `y.size(0) <= 4096` with unique experts per token.
     Pass a rank-local buffer from `deep_gemm.mega.timer.allocate_timer(y.device)`
     to record a pipeline trace. Keep it alive until stream completion.
+    Experimental EP8 LL calls can select `combine_urma=True` after collectively
+    preparing channels on the buffer. All ranks must use the same backend.
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
     _C.fp8_fp4_mega_moe(
@@ -195,5 +205,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, timer
+        rms_weight, rms_eps, low_latency, timer, combine_urma
     )

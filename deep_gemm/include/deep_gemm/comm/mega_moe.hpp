@@ -217,7 +217,12 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 prefix &= layout::kCountValueMask;
                 *kWorkspace.expert_recv_stats.get_ptr(buffer, src_rank_idx * kNumExpertsPerRank + local_expert_idx) = prefix;
             }
-            num_src_ranks += asc_reduce_add(static_cast<uint32_t>(prefix != 0));
+            const uint32_t nonempty = prefix != 0;
+            num_src_ranks += asc_reduce_add(nonempty);
+            if constexpr (kConfig.pod_union_phases and kConfig.get_pod_union_group_ranks() < kNumThreadsPerWarp) {
+                // EP32 的组边界在 warp 中间，独立计数前半 warp 的非空来源。
+                first_group_src_ranks = asc_reduce_add(thread_idx < kConfig.get_pod_union_group_ranks() ? nonempty : 0u);
+            }
             #pragma unroll
             for (uint32_t lane_offset = 1; lane_offset < kNumThreadsPerWarp; lane_offset *= 2) {
                 const uint32_t previous = asc_shfl_up(prefix, lane_offset);
@@ -227,8 +232,10 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             prefix += carry;
             carry = asc_shfl(prefix, kNumThreadsPerWarp - 1);
             if constexpr (kConfig.pod_union_phases) {
-                static_assert(layout::kPodUnionGroupRanks % kNumThreadsPerWarp == 0);
-                if (src_rank_begin + kNumThreadsPerWarp == layout::kPodUnionGroupRanks) {
+                constexpr uint32_t kGroupRanks = kConfig.get_pod_union_group_ranks();
+                if constexpr (kGroupRanks < kNumThreadsPerWarp) {
+                    first_group_tokens = asc_shfl(prefix, kGroupRanks - 1);
+                } else if (src_rank_begin + kNumThreadsPerWarp == kGroupRanks) {
                     first_group_tokens = carry;
                     first_group_src_ranks = num_src_ranks;
                 }
@@ -238,7 +245,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         }
         if (thread_idx == 0) {
             if constexpr (kConfig.pod_union_phases) {
-                const bool own_first_group = rank_idx < layout::kPodUnionGroupRanks;
+                const bool own_first_group = rank_idx < kConfig.get_pod_union_group_ranks();
                 const uint32_t phase0_tokens = own_first_group ? first_group_tokens : carry - first_group_tokens;
                 const uint32_t phase0_sources = own_first_group ? first_group_src_ranks : num_src_ranks - first_group_src_ranks;
                 *kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx) = get_src_m_stride(phase0_tokens, phase0_sources);

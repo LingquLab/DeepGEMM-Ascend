@@ -1486,7 +1486,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     constexpr auto& kConfig = kWorkspace.config;
     static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
     static_assert(kPodUnionSync == 0 or kPodUnionSync == 2 or kPodUnionSync == 3);
-    static_assert(!kConfig.pod_union_phases or (kLowLatency and kNumRanks == layout::kPodUnionRanks));
+    static_assert(!kConfig.pod_union_phases or (kLowLatency and layout::supports_pod_union(kNumRanks)));
 
     static_assert(kConfig.get_num_max_m_blocks() < 0x00ffffffu);
     static_assert(kConfig.get_num_ring_blocks() >= kNumCompletionMBlocks or

@@ -66,9 +66,10 @@ class SymmBuffer:
             raise ValueError('union_sync requires the physical port mapping in union_port_ids')
         if port_ids is not None:
             ports = port_ids[::8]
-            if (group.size() != 64 or len(port_ids) != 64 or len(set(ports)) != 8
+            size = group.size()
+            if (size not in (32, 64) or len(port_ids) != size or len(set(ports)) != size // 8
                     or tuple(port for port in ports for _ in range(8)) != port_ids):
-                raise ValueError('POD Union 4x4 requires EP64 with eight distinct consecutive blocks of eight ranks per port')
+                raise ValueError('POD Union phases require EP32 or EP64 with distinct consecutive blocks of eight ranks per port')
         self._union_port_ids = port_ids
         self._union_sync_mode = sync_mode
 

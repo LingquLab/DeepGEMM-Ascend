@@ -12,30 +12,35 @@ constexpr layout::Config kConfig{64, 384, 1, 2304, 6, 5120, 2304, layout::PodUni
 constexpr layout::Config kV2Config{64, 384, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV2};
 constexpr layout::Workspace kWorkspace{kConfig};
 constexpr layout::Workspace kV2Workspace{kV2Config};
+constexpr layout::Workspace kEP32Workspace{
+    {32, 192, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV3}};
 static_assert(kV2Workspace.num_max_progress_blocks == kWorkspace.num_max_progress_blocks);
 static_assert(kV2Workspace.pod_phase0_blocks.offset == kWorkspace.pod_phase0_blocks.offset);
 static_assert(kV2Workspace.progress.blocks.offset == kV2Workspace.pod_phase0_drained.offset);
 static_assert(kWorkspace.progress.blocks.offset == kWorkspace.pod_phase0_drained.offset + deep_gemm::kL2SectorBytes);
 constexpr uint32_t kLocalExperts = kConfig.num_experts / kConfig.num_ranks;
 
+template <const auto& kTestWorkspace>
 static void test_source_groups(uint32_t rank, bool empty_own_group) {
+    constexpr auto& config = kTestWorkspace.config;
+    constexpr uint32_t kGroupRanks = config.get_pod_union_group_ranks();
     // The cursor needs only the source prefix region, not the full payload allocation.
-    std::vector<uint8_t> gm(kWorkspace.expert_src_m_stride.offset);
+    std::vector<uint8_t> gm(kTestWorkspace.expert_src_m_stride.offset);
     std::array<std::array<uint32_t, kLocalExperts>, 2> rows{{
         {0, 259, 0, 9, 768, 0}, {17, 0, 257, 12, 0, 8}
     }};
-    const uint32_t own_group = rank / layout::kPodUnionGroupRanks;
+    const uint32_t own_group = rank / kGroupRanks;
     if (empty_own_group)
         rows[own_group].fill(0);
     for (uint32_t expert = 0; expert < kLocalExperts; ++expert) {
-        auto* prefix = kWorkspace.expert_src_m_end.get_ptr(gm.data(), expert * kConfig.src_m_end_gm_stride);
-        for (uint32_t source = 0; source < kConfig.num_ranks; ++source) {
-            const uint32_t group = source / layout::kPodUnionGroupRanks;
+        auto* prefix = kTestWorkspace.expert_src_m_end.get_ptr(gm.data(), expert * config.src_m_end_gm_stride);
+        for (uint32_t source = 0; source < config.num_ranks; ++source) {
+            const uint32_t group = source / kGroupRanks;
             prefix[source] = group == 0 ? rows[0][expert] : rows[0][expert] + rows[1][expert];
         }
     }
 
-    sched::ExpertCursor<kWorkspace, true> cursor{.rank_idx = rank};
+    sched::ExpertCursor<kTestWorkspace, true> cursor{.rank_idx = rank};
     uint32_t block = 0;
     for (uint32_t phase = 0; phase < 2; ++phase) {
         const uint32_t group = own_group ^ phase;
@@ -46,7 +51,7 @@ static void test_source_groups(uint32_t rank, bool empty_own_group) {
                 const uint32_t n = cursor.advance_to(gm.data(), block++, &begin);
                 assert(cursor.local_expert_idx == expert);
                 assert(cursor.expert_visit == phase * kLocalExperts + expert);
-                assert(cursor.first_src_rank == group * layout::kPodUnionGroupRanks);
+                assert(cursor.first_src_rank == group * kGroupRanks);
                 assert(cursor.src_m_begin == (group == 0 ? 0 : rows[0][expert]));
                 assert(begin == seen_rows && n > 0 && n <= layout::BLOCK_M);
                 seen_rows += n;
@@ -115,8 +120,12 @@ static void test_completion_windows() {
 
 int main() {
     for (uint32_t rank : {0u, 31u, 32u, 63u}) {
-        test_source_groups(rank, false);
-        test_source_groups(rank, true);
+        test_source_groups<kWorkspace>(rank, false);
+        test_source_groups<kWorkspace>(rank, true);
+    }
+    for (uint32_t rank : {0u, 15u, 16u, 31u}) {
+        test_source_groups<kEP32Workspace>(rank, false);
+        test_source_groups<kEP32Workspace>(rank, true);
     }
     for (const auto& [phase0, total] : {std::array{0u, 0u}, std::array{0u, 7u}, std::array{7u, 7u},
                                        std::array{1u, 2u}, std::array{12u, 24u}, std::array{27u, 54u}}) {

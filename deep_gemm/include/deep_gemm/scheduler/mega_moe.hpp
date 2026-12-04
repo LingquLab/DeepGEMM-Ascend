@@ -43,9 +43,10 @@ struct ExpertCursor {
             const auto src_m_end_ptr = kWorkspace.expert_src_m_end.get_ptr(buffer, local_expert_idx * kConfig.src_m_end_gm_stride);
             uint32_t last_src_rank = kConfig.num_ranks - 1;
             if constexpr (kConfig.pod_union_phases) {
-                const uint32_t source_group = (rank_idx / layout::kPodUnionGroupRanks) ^ (expert_visit / kNumLocalExperts);
-                first_src_rank = source_group * layout::kPodUnionGroupRanks;
-                last_src_rank = first_src_rank + layout::kPodUnionGroupRanks - 1;
+                constexpr uint32_t kGroupRanks = kConfig.get_pod_union_group_ranks();
+                const uint32_t source_group = (rank_idx / kGroupRanks) ^ (expert_visit / kNumLocalExperts);
+                first_src_rank = source_group * kGroupRanks;
+                last_src_rank = first_src_rank + kGroupRanks - 1;
                 src_m_begin = first_src_rank ? asc_load_dev(src_m_end_ptr + first_src_rank - 1) & layout::kCountValueMask : 0;
             }
             num_expert_tokens = (asc_load_dev(src_m_end_ptr + last_src_rank) & layout::kCountValueMask) - src_m_begin;

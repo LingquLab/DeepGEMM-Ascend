@@ -48,8 +48,7 @@ static constexpr __aicore__ auto ceil_div(lhs_t value, rhs_t divisor) -> decltyp
     return (value + divisor - 1) / divisor;
 }
 
-constexpr uint32_t kPodUnionRanks = 64;
-constexpr uint32_t kPodUnionGroupRanks = 32;
+constexpr __aicore__ bool supports_pod_union(uint32_t num_ranks) { return num_ranks == 32 or num_ranks == 64; }
 
 enum class PodUnionSync : uint32_t {kOff = 0, kV2 = 2, kV3 = 3};
 
@@ -83,6 +82,8 @@ struct Config {
     // Source-prefix row strides in uint32_t elements, for UB and GM respectively
     const uint64_t src_m_end_ub_stride = aligned(num_ranks, 32 / sizeof(uint32_t));
     const uint64_t src_m_end_gm_stride = aligned(src_m_end_ub_stride, kL2SectorBytes / sizeof(uint32_t));
+
+    constexpr __aicore__ uint32_t get_pod_union_group_ranks() const { return num_ranks / 2; }
 
     // N-block counts used by all three pipelines
     constexpr __aicore__ uint32_t get_num_linear1_n_blocks() const { return intermediate_hidden / (BLOCK_N / 2); }

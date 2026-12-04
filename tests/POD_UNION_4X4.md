@@ -1,6 +1,6 @@
 # POD Union EP64 两阶段 MegaMoE
 
-适用前提是 EP64 经过 8 个 Union 物理口，每口对应连续的 8 个进程组 rank。进程组 rank 0–31 为第一组，32–63 为第二组。端口映射请从 POD 部署拓扑取得。HCCL host ID 用于建立 URMA 通道，两份映射按同一进程组 rank 顺序传入。
+适用前提是 EP64 经过 8 个 Union 物理口，每口对应连续的 8 个进程组 rank。进程组 rank 0–31 为第一组，32–63 为第二组。端口映射请从 POD 部署拓扑取得。EP32 可用于两种同步模式的功能和耗时对照，按 0–15 与 16–31 分组，映射为每组两个物理口。HCCL host ID 用于建立 URMA 通道，两份映射按同一进程组 rank 顺序传入。
 
 | 阶段 | Dispatch | Combine |
 | --- | --- | --- |
@@ -18,7 +18,7 @@
 
 ## 启用
 
-在每个 rank 用同一份端口映射和模式构造 buffer，派生视图可从 base buffer 继承。端口 ID 允许任意编号，连续的每 8 个 rank 必须使用同一 ID，8 个区段的 ID 必须互异。提供端口映射时，`union_sync` 默认选择 `v3`。
+在每个 rank 用同一份端口映射和模式构造 buffer，派生视图可从 base buffer 继承。端口 ID 允许任意编号，连续的每 8 个 rank 必须使用同一 ID，各区段的 ID 必须互异。提供端口映射时，`union_sync` 默认选择 `v3`。
 
 ```python
 sym = deep_gemm.SymmBuffer(

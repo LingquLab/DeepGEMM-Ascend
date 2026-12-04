@@ -164,6 +164,16 @@ struct Jetty {
         return head + 1;
     }
 
+    // Last WRITE fences prior WRITEs and produces the batch CQE itself.
+    __aicore__ void checkpoint_last_write() {
+        assert(num_written_wqes > 0 and not has_nop);
+        const auto wqe = wqe_stages +
+            (static_cast<uint64_t>(stage_idx) * kNumWQEPerStage + num_written_wqes - 1) *
+            kNumWQEBBBytes / sizeof(uint64_t);
+        wqe[0] |= (4ULL << 16) | (1ULL << 19) | (1ULL << 21);
+        ++state->completions;
+    }
+
     // Copy WRITEs across at most one SQ wrap, then copy the optional NOP separately.
     __aicore__ void flush_stage() {
         const uint32_t num_wqes = num_written_wqes + has_nop;

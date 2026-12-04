@@ -883,8 +883,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     const auto submit_urma = [&]() __aicore__ {
         if (jetty.num_written_wqes == 0)
             return;
-        jetty.append_checkpoint(jetty_state->head);
-        jetty.advance_checkpoint();
+        jetty.checkpoint_last_write();
         jetty.flush_stage();
         // 等 WQE DMA 完成，再敲 doorbell。单独的槽信用留给下一批 begin_stage。
         notify<PIPE_MTE3, PIPE_S>(kCommDone);

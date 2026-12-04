@@ -14,11 +14,15 @@ flock 9
 toolchain=${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}}/tools/hcc/bin/$(uname -m)-target-linux-gnu
 if [[ -z ${CXX:-} && -x "$toolchain-g++" ]] && ! c++ -std=c++20 -E -x c++ - >/dev/null 2>&1 <<< '#include <format>'; then
     export CXX="$toolchain-g++" CC="${CC:-$toolchain-gcc}"
+    # CANN's compiler sysroot does not include the host elfutils headers used by deep-jit.
+    if [[ -f /usr/include/elfutils/libdwfl.h ]]; then
+        export CPATH="${CPATH:+$CPATH:}/usr/include"
+    fi
 fi
 abi=$("$python" -c 'import os, platform, sysconfig, torch, torch_npu
 print(sysconfig.get_config_var("SOABI"), platform.machine(), torch.__version__, torch_npu.__version__,
       torch.compiled_with_cxx11_abi(), os.getenv("ASCEND_HOME_PATH"), os.getenv("ASCEND_TOOLKIT_HOME"),
-      os.getenv("CC"), os.getenv("CXX"), os.getenv("CXXFLAGS"))')
+      os.getenv("CC"), os.getenv("CXX"), os.getenv("CXXFLAGS"), os.getenv("CPATH"))')
 native=$( { echo "$abi"; git rev-parse "$revision:csrc" "$revision:deep_gemm/include" "$revision:setup.py" \
     "$revision:scripts/generate_pyi.py" "$revision:third-party/deep-jit" "$revision:third-party/magic_enum"; } | sha256sum | cut -c1-64 )
 snapshot="$cache/$revision-$native"

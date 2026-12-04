@@ -1,8 +1,8 @@
 #pragma once
 
 namespace AscendTimer {
-// Protocol v3: November DS pipeline; v2 event layouts are incompatible.
-constexpr int TIMER_PROTOCOL_VERSION = 3;
+// Protocol v5 adds diagnostic waits and vector completions for combine.
+constexpr int TIMER_PROTOCOL_VERSION = 5;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,
@@ -30,6 +30,16 @@ enum DynamicTimingType {
     AIV_SHARED_GMM2_WAIT,
     AIV_COMBINE_ISSUE,
     AIV_REDUCE_ISSUE,
+    AIV_COMBINE_LOAD_ISSUE,
+    AIV_COMBINE_QUANT_ISSUE,
+    AIV_COMBINE_PUSH_ISSUE,
+    AIV_COMBINE_RECV_ISSUE,
+    AIV_COMBINE_DEQUANT_REDUCE_ISSUE,
+    AIV_COMBINE_WRITEBACK_ISSUE,
+    AIV_COMBINE_QUANT_READY_WAIT,
+    AIV_COMBINE_QUANT_VECTOR,
+    AIV_COMBINE_REDUCE_READY_WAIT,
+    AIV_COMBINE_REDUCE_VECTOR,
     DYNAMIC_TYPE_COUNT_ENUM
 };
 // Per-lane, per-family capacity for tile/stage/row/chunk events. Keep actual

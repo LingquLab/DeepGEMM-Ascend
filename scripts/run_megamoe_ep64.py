@@ -3,6 +3,7 @@ import argparse
 import csv
 import json
 import math
+import os
 from pathlib import Path
 import shlex
 import signal
@@ -15,6 +16,7 @@ HOSTS = ['141.61.54.180', '141.61.54.176', '141.61.54.172', '141.61.54.168',
          '141.61.54.220', '141.61.54.216', '141.61.54.212', '141.61.54.208']
 SSH_OPTIONS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
                '-o', 'StrictHostKeyChecking=accept-new']
+COMBINE_ENV = ('DG_MEGA_MOE_LL_COMBINE', 'DG_LL_FP8_COMBINE', 'DG_LL_COMBINE_PROFILE_SYNC')
 
 
 def shell(host, command, *, local):
@@ -26,6 +28,7 @@ def shell(host, command, *, local):
 
 def launch(args, output):
     # Stage by node even on shared filesystems. Pull from successful workers over SSH.
+    combine_env = [f'{name}={os.environ[name]}' for name in COMBINE_ENV if name in os.environ]
     jobs = {}
     stages = {}
     logs = []
@@ -44,7 +47,7 @@ def launch(args, output):
             else:
                 test += ['--samples-dir', str(stage)]
             env = ['env', f'MASTER_ADDR={args.hosts[0]}', f'MASTER_PORT={args.port}',
-                   f'WORLD_SIZE={len(args.hosts)}', f'RANK={node}', 'EP_DISABLE_BARRIER_PROFILING=0']
+                   f'WORLD_SIZE={len(args.hosts)}', f'RANK={node}', 'EP_DISABLE_BARRIER_PROFILING=0', *combine_env]
             setup = []
             if args.env_file:
                 setup.append(f'source {shlex.quote(args.env_file)}')

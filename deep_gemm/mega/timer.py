@@ -9,7 +9,7 @@ import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 3
+TIMER_PROTOCOL_VERSION = 5
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC',
@@ -20,6 +20,10 @@ DYNAMIC_NAMES = [
     'AIC_GMM2_WAIT', 'AIC_GMM1_ISSUE', 'AIC_GMM2_ISSUE', 'AIC_SHARED_GMM1_ISSUE',
     'AIC_SHARED_GMM2_ISSUE', 'AIV_SWIGLU_ISSUE', 'AIV_SHARED_SWIGLU_ISSUE',
     'AIV_COMBINE_WAIT', 'AIV_SHARED_GMM2_WAIT', 'AIV_COMBINE_ISSUE', 'AIV_REDUCE_ISSUE',
+    'AIV_COMBINE_LOAD_ISSUE', 'AIV_COMBINE_QUANT_ISSUE', 'AIV_COMBINE_PUSH_ISSUE',
+    'AIV_COMBINE_RECV_ISSUE', 'AIV_COMBINE_DEQUANT_REDUCE_ISSUE', 'AIV_COMBINE_WRITEBACK_ISSUE',
+    'AIV_COMBINE_QUANT_READY_WAIT', 'AIV_COMBINE_QUANT_VECTOR',
+    'AIV_COMBINE_REDUCE_READY_WAIT', 'AIV_COMBINE_REDUCE_VECTOR',
 ]
 MAX_DYNAMIC_ITER = 8192
 N_CORE_COUNT = 96
@@ -32,7 +36,23 @@ CYCLES_PER_US = 1000  # asc_get_system_cycle uses the 1 GHz system counter.
 
 LANES = ('AIC', 'AIV0', 'AIV1')
 AIV0_ONLY = {'AIV_METADATA', 'AIV_GMM1_PROLOGUE_ISSUE', 'AIV_GMM2_PROLOGUE_ISSUE'}
-AIV_BOTH = {'AIV_REDUCE_ISSUE', 'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC'}
+AIV_BOTH = {
+    'AIV_REDUCE_ISSUE', 'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC',
+    'AIV_COMBINE_RECV_ISSUE', 'AIV_COMBINE_DEQUANT_REDUCE_ISSUE', 'AIV_COMBINE_WRITEBACK_ISSUE',
+    'AIV_COMBINE_REDUCE_READY_WAIT', 'AIV_COMBINE_REDUCE_VECTOR',
+}
+COMBINE_TRACKS = {
+    'AIV_COMBINE_LOAD_ISSUE': (1, 'sender load'),
+    'AIV_COMBINE_QUANT_READY_WAIT': (2, 'sender readiness'),
+    'AIV_COMBINE_QUANT_ISSUE': (3, 'quantize issue'),
+    'AIV_COMBINE_QUANT_VECTOR': (4, 'quantize completion'),
+    'AIV_COMBINE_PUSH_ISSUE': (5, 'matrix-row send'),
+    'AIV_COMBINE_RECV_ISSUE': (6, 'receiver load'),
+    'AIV_COMBINE_REDUCE_READY_WAIT': (7, 'receiver readiness'),
+    'AIV_COMBINE_DEQUANT_REDUCE_ISSUE': (8, 'dequantize/reduce issue'),
+    'AIV_COMBINE_REDUCE_VECTOR': (9, 'reduce completion'),
+    'AIV_COMBINE_WRITEBACK_ISSUE': (10, 'output writeback'),
+}
 
 
 def allocate_timer(device):
@@ -42,6 +62,8 @@ def allocate_timer(device):
 
 
 def category(family):
+    if family.endswith('_VECTOR'):
+        return 'diagnostic_vector_completion'
     if family.endswith('_ISSUE'):
         return 'issue'
     if family.endswith('_WAIT'):
@@ -121,18 +143,28 @@ def export_trace(raw, directory, rank=0):
             json.dump(dict(ph='M', name='thread_name', pid=rank, tid=lane,
                            args={'name': f'{LANES[lane_idx]} {core:02d}'}), out, separators=(',', ':'))
             out.write(',')
+        tracks = sorted({(core * len(LANES) + LANES.index(lane), *COMBINE_TRACKS[family])
+                         for _, core, lane, family, *_ in events if family in COMBINE_TRACKS})
+        for lane, slot, label in tracks:
+            core, lane_index = divmod(lane, len(LANES))
+            json.dump(dict(ph='M', name='thread_name', pid=rank, tid=lane + slot * N_CORE_COUNT,
+                           args={'name': f'{LANES[lane_index]} {core:02d} · {label}'}), out, separators=(',', ':'))
+            out.write(',')
         for i, (_, core, lane, family, index, start, end) in enumerate(events):
             if i:
                 out.write(',')
             name = family if index < 0 else f'{family}_{index}'
+            track = COMBINE_TRACKS.get(family, (0, ''))[0]
             json.dump(dict(ph='X', name=name, cat=category(family), pid=rank,
-                           tid=core * len(LANES) + LANES.index(lane),
+                           tid=core * len(LANES) + LANES.index(lane) + track * N_CORE_COUNT,
+                           args=dict(event_family=family, lane_iteration=index) if track else {},
                            ts=(start - origin) / CYCLES_PER_US,
                            dur=(end - start) / CYCLES_PER_US), out, separators=(',', ':'))
         out.write('],"metadata":')
         json.dump(dict(timer_protocol=TIMER_PROTOCOL_VERSION, cycles_per_us=CYCLES_PER_US,
                        origin_cycle=origin, clock='rank-relative; not synchronized across ranks',
                        issue='Scalar command issue, not hardware completion',
+                       vector_completion='Diagnostic PIPE_V -> PIPE_S wait after draining dependencies; serializes overlap',
                        index='sequence within this lane and event family, not a global tile ID'),
                   out, separators=(',', ':'))
         out.write('}\n')

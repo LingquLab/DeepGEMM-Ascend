@@ -10,6 +10,7 @@ template <bool Enabled>
 class PipelineTimer {
     __gm__ int64_t* data_;
     uint32_t lane_;
+    bool vector_completion_;
     uint32_t counts_[DYNAMIC_TYPE_COUNT_ENUM]{};
 
     __aicore__ void write(uint32_t slot, bool end) {
@@ -18,7 +19,9 @@ class PipelineTimer {
     }
 
 public:
-    __aicore__ PipelineTimer(__gm__ int64_t* data, uint32_t lane) : data_(data), lane_(lane) {}
+    __aicore__ PipelineTimer(__gm__ int64_t* data, uint32_t lane, bool vector_completion = false)
+        : data_(data), lane_(lane), vector_completion_(vector_completion) {}
+    __aicore__ bool vector_completion() const { return vector_completion_; }
     __aicore__ void start(FixedTiming type) {
         if (data_ != nullptr and lane_ < N_CORE_COUNT and static_cast<uint32_t>(type) < FIXED_TIMING_COUNT)
             write(type, false);
@@ -53,7 +56,8 @@ public:
 template <>
 class PipelineTimer<false> {
 public:
-    __aicore__ PipelineTimer(__gm__ int64_t*, uint32_t) {}
+    __aicore__ PipelineTimer(__gm__ int64_t*, uint32_t, bool = false) {}
+    __aicore__ constexpr bool vector_completion() const { return false; }
     __aicore__ void start(FixedTiming) {}
     __aicore__ void end(FixedTiming) {}
     __aicore__ uint32_t begin(DynamicTimingType) { return 0; }

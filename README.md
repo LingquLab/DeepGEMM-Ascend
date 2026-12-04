@@ -195,10 +195,19 @@ python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
 - `--timer 1` 每个 BS 先做 AllReduce，再用同一输入、同一 timer-on 算子预热 10 轮。随后清零计时器缓冲区，做 AllReduce，执行第 11 轮，仅导出该轮所有 rank 的原始 cycle CSV 和 trace JSON。
 - 每次启动在主节点当前目录按本地时间（月日时分，24 小时制）创建归档。例如 8 月 3 日 06:05 开启打点会生成 `megamoe_ep64_timer1_08030605`，同一分钟再次启动同一模式会生成 `megamoe_ep64_timer1_run2_08030605`。目录内含参数、每节点日志及 `nodeNN/caseNNN_bs*_shared1/rankNNNN_*`。远端节点的副本保存在 checkout 下的 `.megamoe-runs/<本次目录名>/nodeNN`。启动器在收齐并检查全部结果后返回成功。
 
+#### LL MegaMoE 的 MXFP8 combine
+
+LL 模式默认将路由专家输出按 E4M3FN 量化，每 32 个通道使用一个 E8M0 scale。H=5120 时每条路由记录发送 5,280 B，含 5,120 B 数据和 160 B scale。共享专家走本地 BF16 路径。
+
+- `DG_LL_FP8_COMBINE=1` 启用 UB 原地量化和倒序向量归约。默认使用基础 MXFP8 路径。
+- `DG_MEGA_MOE_LL_COMBINE=bf16` 选择 BF16 对照。`half_bf16` 只发送 BF16 行的前半部分，供流量实验使用，输出不可用。
+- 传入 `timer=` 或使用 `--timer-dir` 时，按阶段记录 combine 的读入、量化、发送、接收、反量化归约和写回指令发出区间。设 `DG_LL_COMBINE_PROFILE_SYNC=1` 可额外采集向量完成与依赖等待。该诊断会插入 V→S 同步，测端到端性能时关闭打点。
+
+EP64 启动器将主节点显式设置的这三个变量传给所有 worker。同一 EP 组应统一使用相同的 combine 格式。
+
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
 
-设备源码基于官方 `main` 的 `fd5d22d`，未带批量反量化与 UB 交错优化。
-两版用同一套 v3 协议。从各自分支在隔离环境重新编译、安装 DeepGEMM（Python、C++ 扩展和 JIT 头文件用同一个版本）。
+设备源码基于官方 `main` 的 `fd5d22d`。此分支使用 v5 协议，采集和解码须使用同版本的 Python、C++ 扩展和 JIT 头文件。
 真实 EP64 共 384 个 routed experts，每 rank 6 个。这里用实际 EP8、48 个 routed experts 保持每 rank 6 个，
 H5120 / I2304 / TopK6；exact balanced 路由下每专家收 BS 条。`shared=1` 是 Flash 配置，`shared=0` 只是附加对照。
 这是单机算量模拟，不是 EP64 通信、拓扑或端到端实测。用 8 张健康独占卡；两版各用独立 JIT 缓存和输出目录。
@@ -219,8 +228,8 @@ python tests/test_mega_moe.py "${COMMON[@]}" --num-tokens 32 64 94 128 256 512 1
 python tests/test_mega_moe.py "${COMMON[@]}" --num-tokens 4096 --timer-dir "$TRACE_ROOT/bs4096"
 ```
 
-4096 单独启动，避免将常规组的注册容量从 1024 拉大到 4096。4096 是强制 low-latency 的边界；两版使用相同模式，
-覆盖优化版的 UB 双槽交错路径。`--timer-dir` 每个 case 预热 10 轮 timer-on forward，再导出第 11 轮的流水。
+4096 单独启动，避免将常规组的注册容量从 1024 拉大到 4096。4096 是强制 low-latency 的边界。
+`--timer-dir` 每个 case 预热 10 轮 timer-on forward，再导出第 11 轮的流水。
 每个 case 每 rank 各有一份 `rank0000_timer.json` / `rank0000_timer.csv`（以 rank 为文件名）；CSV 保留原始 cycle，
 跨 rank 时钟**没有对齐**。GMM 的 ISSUE 不等于 FIX 完成，不能用它推算硬件忙时或 timer 开销。
 
@@ -234,9 +243,9 @@ deep_gemm.fp8_fp4_mega_moe(y, l1_weights, l2_weights, sym_buffer, timer=timer)
 export_trace(timer.cpu().numpy(), "traces/my_run", rank=global_rank)
 ```
 
-每次采集使用新 buffer 或在同一 stream 中先清零；在 kernel 完成前不要释放或复用。单 rank 的设备 buffer 约 204 MiB；每个逻辑核、每类动态事件上限 8192 条，超限会报错，不输出截断结果。默认 `timer=None`，JIT 使用关闭打点的特化。
+每次采集使用新 buffer 或在同一 stream 中先清零；在 kernel 完成前不要释放或复用。单 rank 的设备 buffer 约 324 MiB；每个逻辑核、每类动态事件上限 8192 条，超限会报错，不输出截断结果。默认 `timer=None`，JIT 使用关闭打点的特化。
 
-`*_ISSUE` 标的是 Scalar 发出指令的区间，不是 DMA、向量或 FIX 完成。GMM1/GMM2 的 ISSUE 从首块输入就绪后开始（若有原生 Scalar 等待），到发布 issued 计数为止；共享专家的 GMM、SwiGLU 和 GMM2 等待单独命名。AIV0 权重预处理在低延时模式按 tile 记，流式模式按会让出执行权的 K block 记。`AIV_METADATA` 包含原生 metadata 完成等待；没有把它当成单独的 AllGather 带宽测量。v3 不兼容旧版 DS v2 raw。
+`*_ISSUE` 标的是 Scalar 发出指令的区间，不是 DMA、向量或 FIX 完成。GMM1/GMM2 的 ISSUE 从首块输入就绪后开始（若有原生 Scalar 等待），到发布 issued 计数为止；共享专家的 GMM、SwiGLU 和 GMM2 等待单独命名。AIV0 权重预处理在低延时模式按 tile 记，流式模式按会让出执行权的 K block 记。`AIV_METADATA` 包含原生 metadata 完成等待。旧的 v2–v4 原始缓冲需用各自版本的解码器。
 
 ### HC Prenorm GEMM
 

@@ -64,7 +64,7 @@ def prepare_code(args, output):
         # Catch a worker ABI/environment mismatch before any rank enters the collective.
         check_import = ('import pathlib, deep_gemm; '
                         'assert pathlib.Path(deep_gemm._C.__file__).resolve().parent == pathlib.Path.cwd() / "deep_gemm"')
-        check = (f'cd {shlex.quote(str(snapshot))} && export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" && '
+        check = (f'cd {shlex.quote(str(snapshot))} && ' + 'export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" && '
                  + shlex.join([args.python, '-c', check_import]))
         if args.env_file:
             check = f'source {shlex.quote(args.env_file)} && {check}'

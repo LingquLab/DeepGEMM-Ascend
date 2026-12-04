@@ -1,3 +1,5 @@
+from collections.abc import Sequence
+
 import torch
 import torch.distributed as dist
 
@@ -17,6 +19,8 @@ class SymmBuffer:
     Registered allocations stay in the pool until process exit; destroy() does not free HBM.
     Allocation order and buffer/handle owner lifetimes must match across ranks.
     Use base to share one allocation across sequential configurations.
+    Opt in to POD Union 4x4 with the physical Union port ID of each process-group rank.
+    All ranks must use the same mapping. Views inherit the base mapping.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
     Views become invalid when the last owner releases its lease, even if the views are retained
     """
@@ -28,7 +32,8 @@ class SymmBuffer:
                  num_shared_experts: int = 0,
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu',
-                 base: 'SymmBuffer | None' = None):
+                 base: 'SymmBuffer | None' = None,
+                 *, union_port_ids: Sequence[int] | None = None):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         self.group = group
@@ -41,9 +46,21 @@ class SymmBuffer:
         self.mma_type = mma_type
         self.activation = activation
 
+        port_ids = None if union_port_ids is None else tuple(union_port_ids)
+        if base is not None:
+            if port_ids is not None and port_ids != base._union_port_ids:
+                raise ValueError('POD Union port mapping must match the base buffer')
+            port_ids = base._union_port_ids
+        if port_ids is not None:
+            ports = port_ids[::8]
+            if (group.size() != 64 or len(port_ids) != 64 or len(set(ports)) != 8
+                    or tuple(port for port in ports for _ in range(8)) != port_ids):
+                raise ValueError('POD Union 4x4 requires EP64 with eight distinct consecutive blocks of eight ranks per port')
+        self._union_port_ids = port_ids
+
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
-            hidden, intermediate_hidden, mma_type, activation, num_shared_experts)
+            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, port_ids is not None)
         if base is None:
             rank_idx = group.rank()
             self.handle = _C.SymmBuffer(rank_idx, group.size(),
@@ -193,6 +210,7 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     to record a pipeline trace. Keep it alive until stream completion.
     Experimental EP8/16/32/64 LL calls can select `combine_urma=True` after collectively
     preparing channels on the buffer. All ranks must use the same backend.
+    Buffers configured with union_port_ids require explicit low_latency=True.
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
     _C.fp8_fp4_mega_moe(
@@ -208,5 +226,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, timer, combine_urma
+        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_port_ids is not None
     )

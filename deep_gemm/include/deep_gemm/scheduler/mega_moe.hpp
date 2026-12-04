@@ -10,13 +10,18 @@ enum class BlockPhase : uint32_t {kNone, kLinear1, kLinear2, kSharedLinear1, kSh
 
 struct LinearTaskState {
     uint32_t task_base[static_cast<uint32_t>(BlockPhase::kDone) - 1]{};  // BlockPhase order: routed Linear1/2, then shared Linear1/2
+    bool phase1 = false;
 };
 
 // Map logical M-blocks to nonempty local experts
 template <const auto& kWorkspace, bool kLowLatency>
 struct ExpertCursor {
     uint32_t pool_block_end = 0;  // Exclusive M-block end
-    uint32_t local_expert_idx = ~uint32_t{0};  // First increment wraps to expert 0
+    uint32_t rank_idx = 0;
+    uint32_t expert_visit = ~uint32_t{0};  // First increment wraps to expert 0
+    uint32_t local_expert_idx = 0;
+    uint32_t first_src_rank = 0;
+    uint32_t src_m_begin = 0;
     uint32_t num_expert_tokens = 0;
     uint32_t num_expert_m_blocks = 0;
 
@@ -26,15 +31,24 @@ struct ExpertCursor {
         constexpr auto& kConfig = kWorkspace.config;
         constexpr uint32_t kNumLocalExperts = kConfig.num_experts / kConfig.num_ranks;
         while (pool_block_idx >= pool_block_end) {
-            const uint32_t next_expert = local_expert_idx + 1u;
+            const uint32_t next_visit = expert_visit + 1u;
+            const uint32_t next_expert = kConfig.pod_union_phases ? next_visit % kNumLocalExperts : next_visit;
             // Zero means pending when checking metadata; real M-blocks always have valid rows.
             if (check_metadata and (next_expert >= kNumLocalExperts or asc_load_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, next_expert % kNumAICores)) == 0))
                 return 0;
             if (check_metadata)
                 asc_sync_data_barrier(DSB_DDR);
+            expert_visit = next_visit;
             local_expert_idx = next_expert;
             const auto src_m_end_ptr = kWorkspace.expert_src_m_end.get_ptr(buffer, local_expert_idx * kConfig.src_m_end_gm_stride);
-            num_expert_tokens = asc_load_dev(src_m_end_ptr + kConfig.num_ranks - 1) & layout::kCountValueMask;
+            uint32_t last_src_rank = kConfig.num_ranks - 1;
+            if constexpr (kConfig.pod_union_phases) {
+                const uint32_t source_group = (rank_idx / layout::kPodUnionGroupRanks) ^ (expert_visit / kNumLocalExperts);
+                first_src_rank = source_group * layout::kPodUnionGroupRanks;
+                last_src_rank = first_src_rank + layout::kPodUnionGroupRanks - 1;
+                src_m_begin = first_src_rank ? asc_load_dev(src_m_end_ptr + first_src_rank - 1) & layout::kCountValueMask : 0;
+            }
+            num_expert_tokens = (asc_load_dev(src_m_end_ptr + last_src_rank) & layout::kCountValueMask) - src_m_begin;
             num_expert_m_blocks = kConfig.template get_routed_m_blocks<kLowLatency>(num_expert_tokens);
             pool_block_end += num_expert_m_blocks;
         }
@@ -56,7 +70,8 @@ struct ExpertCursor {
 template <const auto& kWorkspace, bool kLowLatency>
 __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t num_routed_m_blocks,
                                             LinearTaskState& state, uint32_t core_idx,
-                                            BlockPhase& block_phase, bool metadata_ready = true) {
+                                            BlockPhase& block_phase, bool metadata_ready = true,
+                                            uint32_t phase0_blocks = 0) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr uint32_t num_local_n_blocks[]{
         kConfig.get_num_linear1_n_blocks() / kNumLocalityDomains,
@@ -64,25 +79,36 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
         kConfig.get_num_shared_linear1_n_blocks() / kNumLocalityDomains,
         kConfig.get_num_linear2_n_blocks() / kNumLocalityDomains};
     const uint32_t num_shared_m_blocks = kConfig.num_shared_experts > 0 ? ceil_div(num_shared_tokens, layout::BLOCK_M) : 0;
-    const uint32_t num_tasks[]{
-        num_routed_m_blocks * num_local_n_blocks[0],
-        num_routed_m_blocks * num_local_n_blocks[1],
-        num_shared_m_blocks * num_local_n_blocks[2],
-        num_shared_m_blocks * num_local_n_blocks[3]};
-    const auto& [num_l1_tasks, num_l2_tasks, num_shared_l1_tasks, num_shared_l2_tasks] = num_tasks;
     auto& [l1_base, l2_base, shared_l1_base, shared_l2_base] = state.task_base;
     const uint32_t domain_idx = core_idx / kNumAICoresPerDomain;
     const uint32_t local_core_idx = core_idx % kNumAICoresPerDomain;
 
     while (true) {
+        const uint32_t routed_begin = kConfig.pod_union_phases and state.phase1 ? phase0_blocks : 0;
+        const uint32_t routed_end = kConfig.pod_union_phases and not state.phase1 ? phase0_blocks : num_routed_m_blocks;
+        const uint32_t num_tasks[]{
+            (routed_end - routed_begin) * num_local_n_blocks[0],
+            (routed_end - routed_begin) * num_local_n_blocks[1],
+            num_shared_m_blocks * num_local_n_blocks[2],
+            num_shared_m_blocks * num_local_n_blocks[3]};
+        const auto& [num_l1_tasks, num_l2_tasks, num_shared_l1_tasks, num_shared_l2_tasks] = num_tasks;
+        const bool routed_done = l1_base >= num_l1_tasks and l2_base >= num_l2_tasks;
+        if constexpr (kConfig.pod_union_phases) {
+            // 按相位重新铺满 N 方向的发射波，不能跳过上一相位最后一个不满的 wave。
+            if (metadata_ready and not state.phase1 and routed_done and shared_l1_base >= num_shared_l1_tasks) {
+                l1_base = l2_base = 0;
+                state.phase1 = true;
+                continue;
+            }
+        }
         BlockPhase phase;
         if (shared_l1_base < num_shared_l1_tasks) {
             phase = BlockPhase::kSharedLinear1;
-        } else if (metadata_ready and shared_l2_base < num_shared_l2_tasks and (not kLowLatency or (l1_base >= num_l1_tasks and l2_base >= num_l2_tasks))) {
+        } else if (metadata_ready and shared_l2_base < num_shared_l2_tasks and (not kLowLatency or routed_done)) {
             phase = BlockPhase::kSharedLinear2;
         } else {
             block_phase = metadata_ready ? BlockPhase::kDone : BlockPhase::kNone;
-            if (not metadata_ready or (l1_base >= num_l1_tasks and l2_base >= num_l2_tasks))
+            if (not metadata_ready or routed_done)
                 return ~uint32_t{0};
 
             // Prepare the next Linear2 wave with Linear1 lookahead
@@ -104,7 +130,7 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
         if (local_task_idx < num_tasks[phase_idx]) {
             block_phase = phase;
             const uint32_t local_n = num_local_n_blocks[phase_idx];
-            const uint32_t pool_block_idx = local_task_idx / local_n;
+            const uint32_t pool_block_idx = local_task_idx / local_n + (phase_idx < 2 ? routed_begin : 0);
             const uint32_t n_block_idx = domain_idx * local_n + local_task_idx % local_n;
             return pool_block_idx * (local_n * kNumLocalityDomains) + n_block_idx;
         }

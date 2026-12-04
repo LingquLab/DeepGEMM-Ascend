@@ -48,6 +48,9 @@ static constexpr __aicore__ auto ceil_div(lhs_t value, rhs_t divisor) -> decltyp
     return (value + divisor - 1) / divisor;
 }
 
+constexpr uint32_t kPodUnionRanks = 64;
+constexpr uint32_t kPodUnionGroupRanks = 32;
+
 // Fixed shape and registered token capacity
 struct Config {
     uint32_t num_ranks;
@@ -57,6 +60,7 @@ struct Config {
     uint32_t num_topk;
     uint32_t hidden;
     uint32_t intermediate_hidden;
+    bool pod_union_phases = false;
 
     const uint32_t shared_intermediate_hidden = num_shared_experts * intermediate_hidden;
     const uint32_t num_input_sf_pairs = hidden / MX_SF_DIVISOR;
@@ -86,7 +90,7 @@ struct Config {
         const uint64_t normal_blocks = ceil_div(static_cast<uint64_t>(num_ranks) * num_max_tokens_per_rank * num_topk, BLOCK_M);
         const uint32_t ll_tokens = num_max_tokens_per_rank < kNumFastSrcSlotsPerExpert ? num_max_tokens_per_rank : kNumFastSrcSlotsPerExpert;
         const uint64_t ll_blocks = ceil_div(static_cast<uint64_t>(num_ranks) * ll_tokens * num_topk, BLOCK_M / 2);
-        return (normal_blocks > ll_blocks ? normal_blocks : ll_blocks) + num_experts / num_ranks;
+        return (normal_blocks > ll_blocks ? normal_blocks : ll_blocks) + (pod_union_phases ? 2 : 1) * (num_experts / num_ranks);
     }
 
     template <bool kLowLatency>
@@ -125,6 +129,17 @@ struct Config {
 
     constexpr __aicore__ __attribute__((always_inline)) uint64_t get_combine_m_idx(uint64_t slot_idx, uint64_t token_idx) const {
         return slot_idx * num_max_tokens_per_rank + token_idx;
+    }
+
+    template <bool kLowLatency>
+    constexpr __aicore__ uint32_t get_combine_window_end(uint32_t block, uint32_t total_blocks, uint32_t phase0_blocks) const {
+        const uint32_t end = aligned(block + 1, kNumCompletionMBlocks);
+        // AIC 回绕和 AIV1 归还源槽共用结束点。相位内的尾窗可以提前收口。
+        if (pod_union_phases or not kLowLatency) {
+            const uint32_t limit = pod_union_phases and block < phase0_blocks ? phase0_blocks : total_blocks;
+            return end < limit ? end : limit;
+        }
+        return end;
     }
 
     constexpr __aicore__ uint32_t get_ring_block_idx(uint32_t pool_block_idx) const {
@@ -210,6 +225,11 @@ public:
     Buffer<uint32_t> expert_recv_stats{next_offset, kNumMaxExperts};
     Buffer<uint64_t> fast_src_metadata{next_offset, static_cast<uint64_t>(kNumMaxExperts) * kNumFastSrcSlotsPerExpert, kNumBufferAlignmentBytes};
     Buffer<uint32_t> routed_m_block_count{next_offset, 1, kL2SectorBytes};
+    // 相位控制地址与视图 shape 无关。epoch 标志跨连续调用保留。
+    Buffer<uint32_t, kL2SectorBytes> pod_phase0_blocks{next_offset, config.pod_union_phases ? 1u : 0u};
+    Buffer<uint64_t, kL2SectorBytes> pod_core_drained{next_offset, config.pod_union_phases ? kNumAICores : 0u};
+    Buffer<uint64_t, kL2SectorBytes> pod_rank_drained{next_offset, config.pod_union_phases ? kPodUnionRanks : 0u};
+    Buffer<uint64_t, kL2SectorBytes> pod_phase_release{next_offset, config.pod_union_phases ? 1u : 0u};
 
     // Reserved by the base; only active counters are reset by the kernel.
     struct {
@@ -223,7 +243,7 @@ public:
     };
 
     Buffer<uint32_t> expert_src_m_end{next_offset, (config.num_experts / config.num_ranks) * config.src_m_end_gm_stride, kNumBufferAlignmentBytes};
-    Buffer<uint32_t> expert_src_m_stride{next_offset, config.num_experts / config.num_ranks, kL2SectorBytes};
+    Buffer<uint32_t> expert_src_m_stride{next_offset, (config.pod_union_phases ? 2 : 1) * (config.num_experts / config.num_ranks), kL2SectorBytes};
     // Per expert/source/slot: weight bits [63:32], source token-topk index [31:0]
     Buffer<uint64_t> src_token_metadata{next_offset, config.num_src_indices, kNumBufferAlignmentBytes};
     Buffer<uint32_t> expert_token_topk_idx{next_offset, config.num_src_indices, kNumBufferAlignmentBytes};

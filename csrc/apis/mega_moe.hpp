@@ -59,7 +59,7 @@ struct SymmBuffer {
         const c10::Device device(c10::DeviceType::PrivateUse1, device_idx);
         buffer_ptrs.assign(allocation->peer_ptrs.begin(), allocation->peer_ptrs.end());
         buffer_offsets = torch::tensor(buffer_ptrs, torch::TensorOptions().dtype(torch::kInt64)).sub_(buffer_ptrs[rank_idx]).to(device);
-        buffer = torch::from_blob(allocation->buffer, {num_bytes}, [allocation, device, offsets = buffer_offsets](void*) {
+        buffer = torch::from_blob(allocation->buffer, {num_bytes}, [lease = allocation, device, offsets = buffer_offsets](void*) {
             // Wait for device work before the last owner returns the lease to the pool
             const c10::DeviceGuard guard(device);
             DJ_ACL_CHECK(aclrtSynchronizeDevice());

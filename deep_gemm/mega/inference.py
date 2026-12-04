@@ -84,7 +84,7 @@ class SymmBuffer:
         """Collectively prepare EP8 Combine CTP channels. Returns per-AIV row counts."""
         assert self.handle is not None
         rows = self.handle.prepare_combine_urma()
-        self.group.barrier().wait()
+        dist.barrier(self.group)
         return rows
 
     @property

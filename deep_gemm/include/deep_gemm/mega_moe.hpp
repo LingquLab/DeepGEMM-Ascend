@@ -1240,8 +1240,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 buffer, layout::kLinear2Ready, num_shared_m_blocks + push.pool_block_idx,
                 kConfig.get_num_linear2_n_blocks())) {
 #if DEEP_GEMM_COMBINE_URMA
-            // 小批在等下一块 GMM2 时先发已有行，避免把链路工作堆到 sentinel 前。
-            if (num_tokens <= 256 and jetty.num_written_wqes >= 4)
+            // 等下一块 GMM2 时先发已有行，避免把链路工作堆到 sentinel 前。
+            if (jetty.num_written_wqes >= (num_tokens <= 256 ? 4u : 16u))
                 submit_urma();
 #endif
             return;

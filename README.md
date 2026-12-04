@@ -190,6 +190,8 @@ python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 0
 python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
 ```
 
+在 `.180` 上用 `bash scripts/pull_and_run_megamoe_ep64.sh --timer 1` 可以先快进更新脚本所在仓库的当前分支，再用新版启动器运行；`--timer 0` 同样适用。主仓 HTTPS 拉取、子模块初始化和补取提交默认使用 HTTP 代理 `http://141.1.171.5:55667`。可用 `MEGAMOE_GIT_PROXY` 指定其他代理，设为空字符串可直连。代理仅在执行 Git 的子进程中生效。
+
 各节点的非交互 shell 若需加载 CANN/Python，追加 `--env-file /absolute/path/to/env.sh`。
 该文件在每台机器上分别 source。`--hosts` 可覆盖节点列表，第一项为当前主节点及 rendezvous 地址。`--port` 可覆盖默认端口 8361。
 

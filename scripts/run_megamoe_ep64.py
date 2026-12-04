@@ -1,5 +1,6 @@
 """Launch the Flash LL benchmark from node 0 and collect every rank's results there."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import json
 import math
@@ -24,7 +25,66 @@ def shell(host, command, *, local):
             shlex.join(['bash', '-lc', command])]
 
 
-def launch(args, output):
+def prepare_code(args, output):
+    repo = Path(args.repo)
+    revision = subprocess.check_output(['git', '-C', args.repo, 'rev-parse', '--verify', 'HEAD^{commit}'],
+                                       text=True).strip()
+    package = shlex.join(['bash', str(repo / 'scripts/package_megamoe_run.sh'), args.repo, revision, args.python])
+    if args.env_file:
+        package = f'source {shlex.quote(args.env_file)} && {package}'
+    log = output / 'package.log'
+    print(f'Preparing {revision[:12]} on node 0; build log: {log}', flush=True)
+    with log.open('w') as f:
+        rc = subprocess.run(shell(args.hosts[0], package, local=True), stdout=f, stderr=subprocess.STDOUT).returncode
+    if rc:
+        raise RuntimeError(f'Could not package {revision} on node 0; see {log}')
+    snapshot = Path(log.read_text().splitlines()[-1])
+    archive = Path(f'{snapshot}.tar.gz')
+    if snapshot.parent != repo / '.megamoe-runs/code' or not archive.is_file():
+        raise RuntimeError(f'Missing packaged snapshot for {revision}; see {log}')
+
+    def sync(host):
+        target = shlex.quote(str(snapshot))
+        probe = subprocess.run(shell(host, f'test -d {target}', local=False)).returncode
+        if probe == 0:
+            return host, 'cached'
+        if probe != 1:
+            raise RuntimeError(f'Could not check code on {host} (SSH exit {probe})')
+        # Publish only a complete archive. Concurrent controllers may share this filesystem.
+        install = '\n'.join(['set -eu', f'mkdir -p {shlex.quote(str(snapshot.parent))}',
+                             f'tmp=$(mktemp -d {shlex.quote(str(snapshot.parent / ".receive.XXXXXXXX"))})',
+                             """trap 'rm -rf -- "$tmp"' EXIT""", 'tar -xzf - -C "$tmp"',
+                             f'mv -T "$tmp" {target} || test -d {target}'])
+        with archive.open('rb') as f:
+            subprocess.run(shell(host, install, local=False), stdin=f, check=True)
+        return host, 'synced'
+
+    with ThreadPoolExecutor(max_workers=len(args.hosts)) as pool:
+        states = dict(pool.map(sync, args.hosts[1:]))
+        # Catch a worker ABI/environment mismatch before any rank enters the collective.
+        check_import = ('import pathlib, deep_gemm; '
+                        'assert pathlib.Path(deep_gemm._C.__file__).resolve().parent == pathlib.Path.cwd() / "deep_gemm"')
+        check = (f'cd {shlex.quote(str(snapshot))} && export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" && '
+                 + shlex.join([args.python, '-c', check_import]))
+        if args.env_file:
+            check = f'source {shlex.quote(args.env_file)} && {check}'
+
+        def verify_node(item):
+            node, host = item
+            log = output / f'node{node:02d}_import.log'
+            with log.open('w') as f:
+                rc = subprocess.run(shell(host, check, local=node == 0), stdout=f, stderr=subprocess.STDOUT).returncode
+            if rc:
+                raise RuntimeError(f'{host} could not import packaged DeepGEMM; see {log}')
+        list(pool.map(verify_node, enumerate(args.hosts)))
+    (output / 'code_sync.json').write_text(json.dumps(
+        dict(commit=revision, snapshot=snapshot.name, nodes={args.hosts[0]: 'source', **states}), indent=2) + '\n')
+    for host, state in states.items():
+        print(f'{host}: {state} {revision[:12]}', flush=True)
+    return snapshot
+
+
+def launch(args, output, code):
     # Stage by node even on shared filesystems. Pull from successful workers over SSH.
     jobs = {}
     stages = {}
@@ -48,7 +108,7 @@ def launch(args, output):
             setup = []
             if args.env_file:
                 setup.append(f'source {shlex.quote(args.env_file)}')
-            setup += [f'cd {shlex.quote(args.repo)}',
+            setup += [f'cd {shlex.quote(str(code))}',
                       'if compgen -G "deep_gemm/_C*.so" >/dev/null; then export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"; fi',
                       'mkdir -p ' + shlex.quote(str(stage.parent)),
                       'mkdir ' + shlex.quote(str(stage))]
@@ -160,7 +220,8 @@ def main():
             attempt += 1
     (output / 'config.json').write_text(json.dumps(vars(args), indent=2) + '\n')
     print(output, flush=True)
-    launch(args, output)
+    code = prepare_code(args, output) if len(args.hosts) > 1 else Path(args.repo)
+    launch(args, output, code)
     verify(args, output)
     print(f'All rank results verified in {output}', flush=True)
 

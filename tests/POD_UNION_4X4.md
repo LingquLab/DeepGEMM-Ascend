@@ -36,6 +36,22 @@ deep_gemm.fp8_fp4_mega_moe(
 
 开启两阶段但使用 MTE Combine 时，省略 `prepare_combine_urma` 并传 `combine_urma=False`。全互拉基线使用单独构造的 buffer，省略 `union_port_ids`。所有组合使用同一组输入、权重、物理 rank 映射和 timer v4。阶段切换等待记入 AIV1 lane 的 `AIV1_SCHED_POLL`。
 
+## 从 EP64 runner 切换
+
+v2 和 v3 共用支持两种模式的 wheel。JIT 按模式分别编译并缓存 kernel。在协调节点上用同一个 `$WHEEL` 生成两个 run 目录。`$HOSTS` 是按 rank 顺序排列的 8 台主机地址，`PORT_ORDER` 是同一顺序下的 8 个物理 Union 端口 ID。每一项对应主机上的连续 8 个 rank。
+
+```bash
+python tests/run_dispatch_pair_ep64.py prepare "$RUN_V2" \
+  --hosts "$HOSTS" --wheel "$WHEEL" --port "$PORT_V2" \
+  --union-sync v2 --union-port-order "${PORT_ORDER[@]}"
+
+python tests/run_dispatch_pair_ep64.py prepare "$RUN_V3" \
+  --hosts "$HOSTS" --wheel "$WHEEL" --port "$PORT_V3" \
+  --union-sync v3 --union-port-order "${PORT_ORDER[@]}"
+```
+
+按现有 EP64 流程在 8 台节点启动对应的 run。所有节点使用同一个 run 目录，节点编号依然是 0–7。模式和端口映射写入 run 的 manifest，`audit` 会核对各 rank 记录的模式。省略两项 Union 参数可准备全互拉基线。
+
 ## 验证
 
 - CPU 检查运行实际的专家游标、任务调度器和完成窗口计算。从仓库根目录执行。

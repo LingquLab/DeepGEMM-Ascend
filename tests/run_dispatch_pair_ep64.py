@@ -65,7 +65,7 @@ def checked_wheel(tests, wheel):
          "Invalid v4 wheel build receipt")
     if built != head:
         git = ["git", "-C", str(tests.parent)]
-        runner_files = ("README.md", "tests/dispatch_pair_ep64_x.md",
+        runner_files = ("README.md", "tests/dispatch_pair_ep64_x.md", "tests/POD_UNION_4X4.md",
                         "tests/run_dispatch_pair_ep64.py", "tests/test_dispatch_pair_run_cpu.py",
                         "tests/test_region_x_urma_package_cpu.py", "scripts/region_x_urma")
         need(sp.run([*git, "merge-base", "--is-ancestor", built, head]).returncode == 0 and
@@ -83,6 +83,14 @@ def checked_wheel(tests, wheel):
                 wheel_sha=wheel_hash, members=members, native=native)
 
 
+def union_options(sync, ports):
+    if sync is None and ports is None:
+        return {}
+    need(sync in ("v2", "v3") and ports is not None and len(ports) == len(set(ports)) == NODES,
+         "Provide --union-sync v2/v3 and eight distinct --union-port-order IDs in --hosts order")
+    return dict(union_sync=sync, union_port_ids=[port for port in ports for _ in range(LOCAL)])
+
+
 def prepare(args):
     run, wheel = args.run.resolve(), args.wheel.resolve()
     tests = Path(__file__).resolve().parent
@@ -90,13 +98,14 @@ def prepare(args):
              args.hosts.read_text(encoding="utf-8-sig").splitlines() if line.strip()]
     need(len(hosts) == len(set(hosts)) == NODES, "Need 8 distinct ordered host IPv4 addresses")
     need(1024 <= args.port <= 65535 and args.timeout >= 60, "Bad port or timeout")
+    union = union_options(args.union_sync, args.union_port_order)
     receipt = checked_wheel(tests, wheel)
     run.mkdir()
     for name in FILES:
         shutil.copyfile(tests / name, run / name)
     for name in ("control", "nodes"):
         (run / name).mkdir()
-    save(run / "manifest.json", dict(**receipt, hosts=hosts, port=args.port, timeout=args.timeout,
+    save(run / "manifest.json", dict(**receipt, **union, hosts=hosts, port=args.port, timeout=args.timeout,
                                     wheel=str(wheel), allow_alarm_node=None,
                                     files={name: sha(run / name) for name in FILES}))
     print(f"Prepared {run}; no NPU work started")
@@ -262,16 +271,19 @@ def rank_worker(local_rank, run, package, out):
     # READY verifies eight different boot IDs before these contiguous rank groups are used.
     rank_hosts = [r // LOCAL for r in range(world)]
     model = dict(hidden=5120, intermediate_hidden=2304, num_experts=384, num_topk=6, num_shared_experts=1)
+    union_sync = cfg.get("union_sync")
+    union = dict(union_sync=union_sync, union_port_ids=cfg["union_port_ids"]) if union_sync else {}
     try:
         with torch.inference_mode():
-            base = ds.SymmBuffer(group, num_max_tokens_per_rank=1024, **model)
+            base = ds.SymmBuffer(group, num_max_tokens_per_rank=1024, **model, **union)
             timer = allocate_timer(base.buffer.device)
             case = MegaMoECase(group, num_max_tokens_per_rank=1024, activation_clamp=10.0,
                                with_baseline=False, base=base, **model)
             for bs, routing in MATRIX:
                 dest = out / case_name(bs, routing)
                 if rank == 0:
-                    print(f"{dest.name}: warmup={WARMUP}, perf={SAMPLES} timer-off, single v4 trace after perf",
+                    print(f"{dest.name}: union_sync={union_sync or 'off'}, warmup={WARMUP}, "
+                          f"perf={SAMPLES} timer-off, single v4 trace after perf",
                           flush=True)
                 profile = dest / f"profile_{rank:04d}"
                 profile.mkdir(parents=True)
@@ -351,7 +363,7 @@ def rank_worker(local_rank, run, package, out):
                      f"{dest.name}: rank {rank} timer output differed or was nonfinite")
                 count = export_trace(timer.cpu().numpy(), dest, rank=rank)
                 save(dest / f"rank{rank:04d}_perf.json", dict(rank=rank, commit=cfg["commit"],
-                     bs=bs, routing=routing, backend="urma", timer=False, duration_us=samples,
+                     bs=bs, routing=routing, backend="urma", union_sync=union_sync, timer=False, duration_us=samples,
                      trace_round=TRACE_ROUND, trace_lead_in=TRACE_LEAD_IN,
                      trace_events=count, warmup_output_matches_timer=True))
                 dist.barrier()
@@ -377,6 +389,7 @@ def audit(run):
             need((perf["rank"], perf["bs"], perf["routing"], perf["commit"], perf["backend"], perf["timer"],
                   perf["trace_round"], perf["trace_lead_in"]) ==
                  (rank, bs, routing, cfg["commit"], "urma", False, TRACE_ROUND, TRACE_LEAD_IN) and
+                 perf.get("union_sync") == cfg.get("union_sync") and
                  len(samples) == SAMPLES and all(math.isfinite(x) and x > 0 for x in samples) and
                  perf["warmup_output_matches_timer"], f"Invalid performance sample: {case} rank {rank}")
             rows.append(samples[-RETAINED:])
@@ -408,7 +421,8 @@ def audit(run):
                             tagged_dispatch_pairs=pair_count,
                             paired_path_observed=bool(pair_count))
     print(json.dumps(dict(commit=cfg["commit"], wheel_commit=cfg.get("wheel_commit", cfg["commit"]),
-                          wheel_sha=cfg["wheel_sha"], backend="urma", mte_reference="correctness only",
+                          wheel_sha=cfg["wheel_sha"], backend="urma", union_sync=cfg.get("union_sync"),
+                          mte_reference="correctness only",
                           warmups=WARMUP, samples=SAMPLES, retained_samples=RETAINED,
                           metric="MegaMoE fused kernel Duration; timer off; last 10, per-iteration rank extrema",
                           timer_round=TRACE_ROUND, trace_lead_in=TRACE_LEAD_IN, cases=result), indent=2))
@@ -425,6 +439,9 @@ def main():
     init.add_argument("--wheel", type=Path, required=True)
     init.add_argument("--port", type=int, required=True)
     init.add_argument("--timeout", type=int, default=2400)
+    init.add_argument("--union-sync", choices=("v2", "v3"), help="POD Union 4x4 synchronization mode")
+    init.add_argument("--union-port-order", type=int, nargs=NODES, metavar="PORT_ID",
+                      help="eight physical Union port IDs in --hosts order")
     launch.add_argument("node", type=int, choices=range(NODES))
     launch.add_argument("--python", type=Path, required=True)
     launch.add_argument("--local-root", type=Path, required=True)

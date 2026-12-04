@@ -1,5 +1,6 @@
 """CPU checks for the EP64 Combine URMA audit and profiler sample selection."""
 
+from argparse import Namespace
 import contextlib
 import csv
 import io
@@ -7,6 +8,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import run_dispatch_pair_ep64 as runner
 
@@ -14,6 +16,31 @@ import run_dispatch_pair_ep64 as runner
 class TestDispatchPairRun(unittest.TestCase):
     def test_requested_matrix(self):
         self.assertEqual(runner.MATRIX, ((1024, "balanced"),))
+
+    def test_union_modes_share_wheel_and_seal_distinct_configs(self):
+        with TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            hosts = root / "hosts.txt"
+            hosts.write_text("".join(f"192.0.2.{host}\n" for host in range(1, 9)))
+            ports = [42, 51, 73, 82, 16, 24, 5, 11]
+            wheel = root / "candidate.whl"
+            with patch.object(runner, "checked_wheel", return_value={"wheel_sha": "shared"}) as check:
+                for i, sync in enumerate(("v2", "v3")):
+                    args = Namespace(run=root / sync, wheel=wheel, hosts=hosts, port=29930 + i,
+                                     timeout=60, union_sync=sync, union_port_order=ports)
+                    runner.prepare(args)
+                    manifest = runner.read(args.run / "manifest.json")
+                    self.assertEqual(manifest["wheel"], str(wheel))
+                    self.assertEqual(manifest["wheel_sha"], "shared")
+                    self.assertEqual(manifest["union_sync"], sync)
+                    self.assertEqual(manifest["union_port_ids"], [p for p in ports for _ in range(8)])
+                self.assertEqual(check.call_count, 2)
+
+    def test_union_mode_requires_physical_port_order(self):
+        self.assertEqual(runner.union_options(None, None), {})
+        for sync, ports in (("v2", None), (None, list(range(8))), ("v3", [1] * 8)):
+            with self.subTest(sync=sync, ports=ports), self.assertRaisesRegex(RuntimeError, "eight distinct"):
+                runner.union_options(sync, ports)
 
     def test_duration_filters_and_sorts(self):
         with TemporaryDirectory() as tmp:

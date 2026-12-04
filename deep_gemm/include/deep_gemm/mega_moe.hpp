@@ -1234,11 +1234,18 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     // Send BF16 rows
     const auto advance_combine_push = [&]() __aicore__ {
-        if (push.pool_block_idx == num_routed_m_blocks or (push.m_idx_in_block == core_idx and
-                not comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready,
-                                                    num_shared_m_blocks + push.pool_block_idx,
-                                                    kConfig.get_num_linear2_n_blocks())))
+        if (push.pool_block_idx == num_routed_m_blocks)
             return;
+        if (push.m_idx_in_block == core_idx and not comm::is_block_ready<kWorkspace>(
+                buffer, layout::kLinear2Ready, num_shared_m_blocks + push.pool_block_idx,
+                kConfig.get_num_linear2_n_blocks())) {
+#if DEEP_GEMM_COMBINE_URMA
+            // 小批在等下一块 GMM2 时先发已有行，避免把链路工作堆到 sentinel 前。
+            if (num_tokens <= 256 and jetty.num_written_wqes >= 4)
+                submit_urma();
+#endif
+            return;
+        }
 
         const uint32_t pool_block_idx = push.pool_block_idx;
         if (push.m_idx_in_block == core_idx)

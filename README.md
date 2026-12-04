@@ -177,7 +177,9 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 #### 在主节点一键测真实 EP64 MegaMoE
 
 在第一台机器 `141.61.54.180` 上启动。其余七台按脚本中的 IP 顺序分配节点 rank。
-每台使用 8 张卡、同一绝对路径的代码及本分支编译的 DeepGEMM。主节点使用 SSH 非交互登录其余节点并通过 SCP 收集文件。启动器首次连接时自动将新节点的主机密钥记入当前用户的 `known_hosts`；已记录的密钥发生变化时，连接会停止，需与节点管理员核对指纹。
+每台使用 8 张卡，节点间使用兼容的 CPU 架构、Python、PyTorch 和 CANN 环境。多机运行只需在主节点拉取要测的分支。主节点通过 SSH 非交互登录其余节点，结束后通过 SCP 收集结果。首次连接会将主机密钥写入当前用户的 `known_hosts`。
+启动器取主节点当前 Git 提交，在 `<repo>/.megamoe-runs/code/` 下准备只包含已提交源码和本次使用的 `_C` 扩展的运行副本。首次用主节点的开发环境编译扩展，按需初始化 DeepJIT 和 magic_enum 子模块。仅修改测试脚本时复用扩展。远端需对相同绝对路径有写权限，可直接通过 SSH 接收运行副本，无需 GitHub 访问或切换自己的工作分支。同一版本再次运行会命中缓存。
+每次归档里的 `code_sync.json` 记录提交和各节点的 `source`、`synced` 或 `cached` 状态。`package.log` 保存主节点打包和编译日志。
 默认走 LL，使用 FP8 激活、FP4 路由专家权重、一个 FP8 共享专家、384 个路由专家、Top-6、H=5120、I=2304、clamp=10。
 默认输入按专家严格均衡，每 rank 的 token 数依次为 32、64、128、256、512、1024。`--routing uniform` 可改用随机路由。
 
@@ -187,6 +189,8 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 0
 python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
 ```
+
+在 `.180` 上用 `bash scripts/pull_and_run_megamoe_ep64.sh --timer 1` 可以先快进更新脚本所在仓库的当前分支，再用新版启动器运行；`--timer 0` 同样适用。主仓 HTTPS 拉取、子模块初始化和补取提交默认使用 HTTP 代理 `http://141.1.171.5:55667`。可用 `MEGAMOE_GIT_PROXY` 指定其他代理，设为空字符串可直连。代理仅在执行 Git 的子进程中生效。
 
 各节点的非交互 shell 若需加载 CANN/Python，追加 `--env-file /absolute/path/to/env.sh`。
 该文件在每台机器上分别 source。`--hosts` 可覆盖节点列表，第一项为当前主节点及 rendezvous 地址。`--port` 可覆盖默认端口 8361。

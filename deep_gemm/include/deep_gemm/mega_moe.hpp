@@ -1684,8 +1684,9 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
                     comm::backoff();
                     return false;
                 }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
-                asc_sync_data_barrier(DSB_DDR);
             }
+            // 核 0 也要等调度标志可见，再唤醒自己的 AIV1 和 AIC。
+            asc_sync_data_barrier(DSB_DDR);
         }
         timer.end(AIV_METADATA);
         const uint32_t num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;

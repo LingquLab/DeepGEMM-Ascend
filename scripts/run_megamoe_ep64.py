@@ -113,15 +113,14 @@ def launch(args, output, code):
                     '--hidden', '5120', '--intermediate-hidden', '2304', '--num-experts', '384',
                     '--num-topk', '6', '--num-shared-experts', '1', '--activation-clamp', '10',
                     '--routing', args.routing, '--low-latency', str(args.low_latency), '--skip-baseline',
+                    '--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us),
                     '--num-tokens', *map(str, args.num_tokens)]
+            if args.measure_timer:
+                test.append('--measure-timer')
             if args.timer or args.measure_timer:
-                test += ['--skip-prof', '--timer-dir' if args.timer else '--samples-dir', str(stage)]
-                if args.measure_timer:
-                    test += ['--measure-timer']
-            else:
-                test += ['--samples-dir', str(stage)]
-            test += ['--clock-align', str(args.clock_align),
-                     '--clock-align-lead-us', str(args.clock_align_lead_us)]
+                test.append('--skip-prof')
+            # The deployed SSH wrapper checks the final worker argument as the output directory.
+            test += ['--timer-dir' if args.timer else '--samples-dir', str(stage)]
             env = ['env', f'MASTER_ADDR={args.hosts[0]}', f'MASTER_PORT={args.port}',
                    f'WORLD_SIZE={len(args.hosts)}', f'RANK={node}', 'EP_DISABLE_BARRIER_PROFILING=0']
             setup = []

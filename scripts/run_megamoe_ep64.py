@@ -114,10 +114,14 @@ def launch(args, output, code):
                     '--num-topk', '6', '--num-shared-experts', '1', '--activation-clamp', '10',
                     '--routing', args.routing, '--low-latency', str(args.low_latency), '--skip-baseline',
                     '--num-tokens', *map(str, args.num_tokens)]
-            if args.timer:
-                test += ['--skip-prof', '--timer-dir', str(stage)]
-            else:
-                test += ['--samples-dir', str(stage)]
+            if os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
+                test += ['--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us)]
+            if args.measure_timer:
+                test.append('--measure-timer')
+            if args.timer or args.measure_timer:
+                test.append('--skip-prof')
+            # The deployed SSH wrapper checks the final worker argument as the output directory.
+            test += ['--timer-dir' if args.timer else '--samples-dir', str(stage)]
             env = ['env', f'MASTER_ADDR={args.hosts[0]}', f'MASTER_PORT={args.port}',
                    f'WORLD_SIZE={len(args.hosts)}', f'RANK={node}', 'EP_DISABLE_BARRIER_PROFILING=0']
             setup = []
@@ -165,14 +169,37 @@ def launch(args, output, code):
             log.close()
 
 
+def distribution(values):
+    ordered = sorted(values)
+    def percentile(q):
+        x = q * (len(ordered) - 1)
+        return ordered[math.floor(x)] + (x % 1) * (ordered[math.ceil(x)] - ordered[math.floor(x)])
+    return dict(min=ordered[0], p50=percentile(.5), p95=percentile(.95), max=ordered[-1])
+
+
+def summarize_rank_samples(samples):
+    """按相同 iteration 计算 rank 极差，不能用 pooled 全局 max-min 代替。"""
+    iterations = []
+    for index, durations in enumerate(zip(*samples), 1):
+        fastest, slowest = min(durations), max(durations)
+        iterations.append(dict(iteration=index, min_us=fastest, max_us=slowest,
+                               range_us=slowest-fastest,
+                               fastest_rank=durations.index(fastest), slowest_rank=durations.index(slowest)))
+    return dict(iterations=iterations, rank_range_us=distribution([r['range_us'] for r in iterations]),
+                slowest_rank_us=distribution([r['max_us'] for r in iterations]),
+                all_rank_duration_us=distribution([x for row in samples for x in row]))
+
+
 def verify(args, output):
     world = len(args.hosts) * args.num_processes
-    summary = []
+    summary, timings, percentiles = [], [], []
     print(f'EP{world}  LL={args.low_latency}  timer={args.timer}  routing={args.routing}', flush=True)
-    if not args.timer:
+    if not args.timer and not args.measure_timer:
         print(' BS/rank   ranks   rounds     P50(us)     P95(us)     P99(us)', flush=True)
     for case, bs in enumerate(args.num_tokens, 1):
         maxima = [0.] * 30
+        measured_ranks = []
+        references = None
         for rank in range(world):
             directory = output / f'node{rank // args.num_processes:02d}' / f'case{case:03d}_bs{bs}_shared1'
             if args.timer:
@@ -180,38 +207,68 @@ def verify(args, output):
                     path = directory / f'rank{rank:04d}_timer.{ext}'
                     if path.stat().st_size == 0:
                         raise RuntimeError(f'Empty trace: {path}')
-                continue
-            path = directory / f'rank{rank:04d}_msprof.csv'
-            with path.open(newline='') as f:
-                rows = list(csv.DictReader(f))
-            if [int(row['iteration']) for row in rows] != list(range(1, 31)):
-                raise RuntimeError(f'Expected 30 ordered launches in {path}')
-            exported = path.with_suffix('')
-            if not any(f.stat().st_size > 2 for f in exported.rglob('msprof_*.json')):
-                raise RuntimeError(f'Missing msprof timeline in {exported}')
-            target = output / 'msprof_json' / directory.name / f'rank{rank:04d}'
-            target.parent.mkdir(parents=True, exist_ok=True)
-            exported.rename(target)
-            for i, row in enumerate(rows):
-                us = float(row['duration_us'])
-                if not math.isfinite(us) or us <= 0:
-                    raise RuntimeError(f'Invalid duration in {path}, iteration {i+1}')
-                maxima[i] = max(maxima[i], us)
+                with (directory / f'rank{rank:04d}_timer.json').open() as f:
+                    trace = json.load(f)
+                metadata = trace['metadata']
+                if metadata['timer_protocol'] != 3:
+                    raise RuntimeError(f'Expected native timer protocol 3: {directory}, rank {rank}')
+                alignment = metadata.get('clock_alignment')
+                if args.clock_align and (not alignment or 'release_skew_cycles' not in alignment):
+                    raise RuntimeError(f'Missing verified clock alignment: {directory}, rank {rank}')
+                summary.append(dict(tokens_per_rank=bs, rank=rank,
+                                    kernel_us=max(e['dur'] for e in trace['traceEvents']
+                                                  if e['ph'] == 'X' and e['name'] == 'KERNEL_TIMING'),
+                                    clock_alignment=alignment))
+            if args.measure_timer or not args.timer:
+                path = directory / f'rank{rank:04d}_msprof.csv'
+                with path.open(newline='') as f:
+                    rows = list(csv.DictReader(f))
+                if [int(r['iteration']) for r in rows] != list(range(1, 31)):
+                    raise RuntimeError(f'Expected 30 ordered PMU samples: {path}')
+                exported = path.with_suffix('')
+                if not any(f.stat().st_size > 2 for f in exported.rglob('msprof_*.json')):
+                    raise RuntimeError(f'Missing msprof timeline in {exported}')
+                target = output / 'msprof_json' / directory.name / f'rank{rank:04d}'
+                target.parent.mkdir(parents=True, exist_ok=True)
+                exported.rename(target)
+                durations = [float(r['duration_us']) for r in rows]
+                if any(not math.isfinite(x) or x <= 0 for x in durations):
+                    raise RuntimeError(f'Invalid PMU duration: {path}')
+                if args.measure_timer:
+                    measured_ranks.append(durations)
+                    clocks = json.loads((directory / f'rank{rank:04d}_clock_samples.json').read_text())
+                    if clocks['timer'] != args.timer or clocks['clock_align'] != bool(args.clock_align) or len(clocks['samples']) != 30:
+                        raise RuntimeError(f'Measurement configuration mismatch: {directory}, rank {rank}')
+                    if args.clock_align:
+                        local = [r['reference_cycle'] for r in clocks['samples']]
+                        if references is not None and references != local:
+                            raise RuntimeError(f'Cross-rank clock reference mismatch: {directory}, rank {rank}')
+                        references = local
+                else:
+                    maxima = [max(a, b) for a, b in zip(maxima, durations)]
         if args.timer:
             print(f'BS={bs}: {world}/{world} ranks exported timer CSV and JSON', flush=True)
-        else:
+        if args.measure_timer:
+            timings.append(dict(tokens_per_rank=bs, ranks=world, samples_per_rank=30,
+                                clock_align=bool(args.clock_align), timer=args.timer,
+                                **summarize_rank_samples(measured_ranks)))
+        elif not args.timer:
+            values = distribution(maxima)
+            # 保留原 timer=0 输出的 P99 列。
             ordered = sorted(maxima)
-            # Linear interpolation over the 30 per-iteration slowest ranks.
-            def percentile(q):
-                x = q * (len(ordered) - 1)
-                return ordered[math.floor(x)] + (x % 1) * (ordered[math.ceil(x)] - ordered[math.floor(x)])
-            summary.append([bs, world, len(maxima), *(percentile(q) for q in (.50, .95, .99))])
-            print('{:8d} {:7d} {:8d} {:11.3f} {:11.3f} {:11.3f}'.format(*summary[-1]), flush=True)
-    if summary:
+            x = .99 * (len(ordered) - 1)
+            p99 = ordered[math.floor(x)] + (x % 1) * (ordered[math.ceil(x)] - ordered[math.floor(x)])
+            percentiles.append([bs, world, len(maxima), values['p50'], values['p95'], p99])
+            print('{:8d} {:7d} {:8d} {:11.3f} {:11.3f} {:11.3f}'.format(*percentiles[-1]), flush=True)
+    if timings:
+        (output / 'kernel_distributions.json').write_text(json.dumps(timings, indent=2) + '\n')
+    if args.timer:
+        (output / 'timer_summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+    elif percentiles:
         with (output / 'rank_max_percentiles.csv').open('w', newline='') as f:
             writer = csv.writer(f)
             writer.writerow(['tokens_per_rank', 'ranks', 'iterations', 'p50_us', 'p95_us', 'p99_us'])
-            writer.writerows(summary)
+            writer.writerows(percentiles)
 
 
 def main():
@@ -227,6 +284,11 @@ def main():
     parser.add_argument('--repo', default=str(Path(__file__).resolve().parents[1]), help='same absolute checkout path on every node')
     parser.add_argument('--env-file', help='absolute shell environment file available on every node')
     parser.add_argument('--python', default='python3', help='worker interpreter after environment setup')
+    parser.add_argument('--clock-align', type=int, choices=[0, 1], default=0,
+                        help='融合算子前 sleep-until-tick，覆盖性能采样和timer trace；默认0关闭，传1开启')
+    parser.add_argument('--clock-align-lead-us', type=int, default=200000, help='对齐预留时间，默认 200000 us')
+    parser.add_argument('--measure-timer', action='store_true',
+                        help='额外采集 30 轮融合 task PMU 耗时与每轮 rank 极差，支持 timer=0/1，默认关闭')
     parser.add_argument('--port', type=int, default=8361)
     parser.add_argument('--timeout', type=int, default=3600, help='worker timeout in seconds')
     deployed_env = DEPLOYMENT / 'etc/worker-env.sh'
@@ -234,7 +296,19 @@ def main():
                 and os.access(DEPLOYED_PYTHON, os.X_OK))
     if deployed:
         parser.set_defaults(hosts=DEPLOYED_HOSTS, python=DEPLOYED_PYTHON, env_file=str(deployed_env), port=47731)
+    restricted = os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') == '1'
+    if restricted:
+        # The installed workers accept only the original benchmark CLI. Select the
+        # clock experiment by its tracked test revision on every rank, including rank 0.
+        clock_file = Path(__file__).resolve().parents[1] / 'tests/ep64-clock-align.default'
+        default_clock = int(clock_file.read_text().strip())
+        parser.set_defaults(clock_align=default_clock)
     args = parser.parse_args()
+    if restricted:
+        if args.clock_align != default_clock or args.clock_align_lead_us != 200000 or args.measure_timer or args.low_latency != 1:
+            parser.error(f'This restricted EP64 snapshot runs LL=1, clock-align={default_clock}, '
+                         'lead=200000 us, without --measure-timer. Select the matching clock-on/off checkout.')
+        print(f'Restricted EP64 test snapshot: clock-align={default_clock}, lead=200000 us', flush=True)
     if (len(set(args.hosts)) != len(args.hosts) or args.num_processes < 1 or args.timeout <= 0 or
             not 0 < args.port < 65536 or any(bs <= 0 or (args.low_latency and bs > 4096) for bs in args.num_tokens) or
             384 % (len(args.hosts) * args.num_processes) or not Path(args.repo).is_absolute()):

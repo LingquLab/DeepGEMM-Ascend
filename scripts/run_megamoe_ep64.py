@@ -15,6 +15,11 @@ import time
 
 HOSTS = ['141.61.54.180', '141.61.54.176', '141.61.54.172', '141.61.54.168',
          '141.61.54.220', '141.61.54.216', '141.61.54.212', '141.61.54.208']
+DEPLOYMENT = Path('/opt/deepgemm-ep64')
+DEPLOYED_HOSTS = ['172.27.13.180', *HOSTS[1:]]
+DEPLOYED_PYTHON = '/usr/local/python3.12.13/bin/python3.12'
+# The deployed SSH handlers resolve snapshot names relative to this directory.
+DEPLOYED_RUN_DIR = Path('/workspace/zzy/DeepGEMM-Ascend-public/.megamoe-runs')
 SSH_OPTIONS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
                '-o', 'StrictHostKeyChecking=accept-new']
 
@@ -36,7 +41,9 @@ def prepare_code(args, output):
     repo = Path(args.repo)
     revision = subprocess.check_output(['git', '-C', args.repo, 'rev-parse', '--verify', 'HEAD^{commit}'],
                                        text=True).strip()
-    package = shlex.join(['bash', str(repo / 'scripts/package_megamoe_run.sh'), args.repo, revision, args.python])
+    cache = Path(args.run_dir) / 'code'
+    package = shlex.join(['bash', str(repo / 'scripts/package_megamoe_run.sh'), args.repo, revision,
+                          args.python, str(cache)])
     if args.env_file:
         package = f'source {shlex.quote(args.env_file)} && {package}'
     log = output / 'package.log'
@@ -47,7 +54,7 @@ def prepare_code(args, output):
         raise RuntimeError(f'Could not package {revision} on node 0; see {log}')
     snapshot = Path(log.read_text().splitlines()[-1])
     archive = Path(f'{snapshot}.tar.gz')
-    if snapshot.parent != repo / '.megamoe-runs/code' or not archive.is_file():
+    if snapshot.parent != cache or not archive.is_file():
         raise RuntimeError(f'Missing packaged snapshot for {revision}; see {log}')
 
     def sync(host):
@@ -100,12 +107,12 @@ def launch(args, output, code):
     try:
         for node, host in enumerate(args.hosts):
             stage = (output / f'node{node:02d}' if node == 0 else
-                     Path(args.repo) / '.megamoe-runs' / output.name / f'node{node:02d}')
+                     Path(args.run_dir) / output.name / f'node{node:02d}')
             stages[node] = stage
             test = [args.python, 'tests/test_mega_moe.py', '--num-processes', str(args.num_processes),
                     '--hidden', '5120', '--intermediate-hidden', '2304', '--num-experts', '384',
                     '--num-topk', '6', '--num-shared-experts', '1', '--activation-clamp', '10',
-                    '--routing', args.routing, '--low-latency', '1', '--skip-baseline',
+                    '--routing', args.routing, '--low-latency', str(args.low_latency), '--skip-baseline',
                     '--num-tokens', *map(str, args.num_tokens)]
             if args.timer:
                 test += ['--skip-prof', '--timer-dir', str(stage)]
@@ -161,6 +168,9 @@ def launch(args, output, code):
 def verify(args, output):
     world = len(args.hosts) * args.num_processes
     summary = []
+    print(f'EP{world}  LL={args.low_latency}  timer={args.timer}  routing={args.routing}', flush=True)
+    if not args.timer:
+        print(' BS/rank   ranks   rounds     P50(us)     P95(us)     P99(us)', flush=True)
     for case, bs in enumerate(args.num_tokens, 1):
         maxima = [0.] * 30
         for rank in range(world):
@@ -176,18 +186,27 @@ def verify(args, output):
                 rows = list(csv.DictReader(f))
             if [int(row['iteration']) for row in rows] != list(range(1, 31)):
                 raise RuntimeError(f'Expected 30 ordered launches in {path}')
+            exported = path.with_suffix('')
+            if not any(f.stat().st_size > 2 for f in exported.rglob('msprof_*.json')):
+                raise RuntimeError(f'Missing msprof timeline in {exported}')
+            target = output / 'msprof_json' / directory.name / f'rank{rank:04d}'
+            target.parent.mkdir(parents=True, exist_ok=True)
+            exported.rename(target)
             for i, row in enumerate(rows):
                 us = float(row['duration_us'])
                 if not math.isfinite(us) or us <= 0:
                     raise RuntimeError(f'Invalid duration in {path}, iteration {i+1}')
                 maxima[i] = max(maxima[i], us)
-        if not args.timer:
+        if args.timer:
+            print(f'BS={bs}: {world}/{world} ranks exported timer CSV and JSON', flush=True)
+        else:
             ordered = sorted(maxima)
             # Linear interpolation over the 30 per-iteration slowest ranks.
             def percentile(q):
                 x = q * (len(ordered) - 1)
                 return ordered[math.floor(x)] + (x % 1) * (ordered[math.ceil(x)] - ordered[math.floor(x)])
             summary.append([bs, world, len(maxima), *(percentile(q) for q in (.50, .95, .99))])
+            print('{:8d} {:7d} {:8d} {:11.3f} {:11.3f} {:11.3f}'.format(*summary[-1]), flush=True)
     if summary:
         with (output / 'rank_max_percentiles.csv').open('w', newline='') as f:
             writer = csv.writer(f)
@@ -201,18 +220,28 @@ def main():
                         help='0: 30 uninstrumented msprof launches; 1: trace the 11th timer-on launch per case')
     parser.add_argument('--hosts', nargs='+', default=HOSTS, help='node 0 (this machine) first, then SSH hosts')
     parser.add_argument('--num-processes', type=int, default=8, help='NPUs per node')
-    parser.add_argument('--num-tokens', nargs='+', type=int, default=[32, 64, 128, 256, 512, 1024])
+    parser.add_argument('--LL', dest='low_latency', type=int, choices=(0, 1), default=1,
+                        help='1: low-latency (default); 0: regular path')
+    parser.add_argument('--num-tokens', '--bs', nargs='+', type=int, default=[32, 64, 128, 256, 512, 1024])
     parser.add_argument('--routing', choices=['balanced', 'uniform', 'skew'], default='balanced')
     parser.add_argument('--repo', default=str(Path(__file__).resolve().parents[1]), help='same absolute checkout path on every node')
     parser.add_argument('--env-file', help='absolute shell environment file available on every node')
     parser.add_argument('--python', default='python3', help='worker interpreter after environment setup')
     parser.add_argument('--port', type=int, default=8361)
     parser.add_argument('--timeout', type=int, default=3600, help='worker timeout in seconds')
+    deployed_env = DEPLOYMENT / 'etc/worker-env.sh'
+    deployed = (deployed_env.is_file() and os.access(DEPLOYMENT / 'bin/python3', os.X_OK)
+                and os.access(DEPLOYED_PYTHON, os.X_OK))
+    if deployed:
+        parser.set_defaults(hosts=DEPLOYED_HOSTS, python=DEPLOYED_PYTHON, env_file=str(deployed_env), port=47731)
     args = parser.parse_args()
     if (len(set(args.hosts)) != len(args.hosts) or args.num_processes < 1 or args.timeout <= 0 or
-            not 0 < args.port < 65536 or any(not 0 < bs <= 4096 for bs in args.num_tokens) or
+            not 0 < args.port < 65536 or any(bs <= 0 or (args.low_latency and bs > 4096) for bs in args.num_tokens) or
             384 % (len(args.hosts) * args.num_processes) or not Path(args.repo).is_absolute()):
         parser.error('check host list, EP size, token count, port, timeout and absolute repo path')
+    args.run_dir = str(Path(args.repo) / '.megamoe-runs')
+    if deployed and os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') == '1':
+        args.run_dir = str(DEPLOYED_RUN_DIR)
     # Stop peer workers if the controller receives SIGTERM as well as Ctrl-C.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     prefix = f'megamoe_ep{len(args.hosts) * args.num_processes}_timer{args.timer}'

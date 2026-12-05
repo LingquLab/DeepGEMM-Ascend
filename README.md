@@ -190,13 +190,18 @@ python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 0
 python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
 ```
 
-在 `.180` 上用 `bash scripts/pull_and_run_megamoe_ep64.sh --timer 1` 可以先快进更新脚本所在仓库的当前分支，再用新版启动器运行；`--timer 0` 同样适用。主仓 HTTPS 拉取、子模块初始化和补取提交默认使用 HTTP 代理 `http://141.1.171.5:55667`。可用 `MEGAMOE_GIT_PROXY` 指定其他代理，设为空字符串可直连。代理仅在执行 Git 的子进程中生效。
+在主节点运行 `bash scripts/pull_and_run_megamoe_ep64.sh --timer 0 --LL 0 --bs 256 1024` 可更新当前分支，再测普通路径的两个 BS。省略 `--LL` 时默认走低延迟路径，`--bs` 与 `--num-tokens` 等价。低延迟路径支持每卡最多 4096 tokens。
+
+主节点的 Git 代理地址为 `http://141.4.159.218:9600`。使用认证代理时，将带 URL 编码凭据的完整 URL 单独写入 `~/.config/megamoe/git-proxy`（权限 600）。Git 子进程会用同一 URL 设置 `http_proxy` 和 `https_proxy`。显式设置的 `MEGAMOE_GIT_PROXY` 优先，设为空字符串可直连。
 
 各节点的非交互 shell 若需加载 CANN/Python，追加 `--env-file /absolute/path/to/env.sh`。
 该文件在每台机器上分别 source。`--hosts` 可覆盖节点列表，第一项为当前主节点及 rendezvous 地址。`--port` 可覆盖默认端口 8361。
 
+已安装 `/opt/deepgemm-ep64` 的容器可从任意 checkout 运行一键脚本。入口复用容器部署的运行锁、空闲卡预检、worker 环境和 SSH 包装器。源码取自当前 checkout，快照使用部署的运行缓存。未安装该容器部署时，入口使用常规的 SSH 启动方式。`config.json` 记录源码目录和运行缓存目录，`code_sync.json` 记录实际分发的提交。
+
 - `--timer 0` 使用无算子内打点的特化。每个 case 预热 10 次，msprof 正式采 30 次。预热前执行 AllReduce，正式每轮按清 L2、NPU sleep、单元素 FP32 AllReduce、MegaMoE 的顺序执行。每个 rank 的 `*_msprof.csv` 保留 30 个按设备时间排序的 kernel 主记录，含迭代编号、task ID、起止时间和耗时。`rank_max_percentiles.csv` 先按每轮取最慢 rank，再对 30 个值计算 P50/P95/P99（线性插值）。
 - `--timer 1` 每个 BS 先做 AllReduce，再用同一输入、同一 timer-on 算子预热 10 轮。随后清零计时器缓冲区，做 AllReduce，执行第 11 轮，仅导出该轮所有 rank 的原始 cycle CSV 和 trace JSON。
+- `--timer 0` 同时从每个 rank 的同一份原始采集执行 `msprof --export=on`，将原生 JSON 归档到主节点的 `msprof_json/caseNNN_bs*_shared1/rankNNNN/`。终端按 BS 显示轮数和最慢 rank 的 P50/P95/P99。`--timer 1` 显示各 BS 已收齐的 rank 数。
 - 每次启动在主节点当前目录按本地时间（月日时分，24 小时制）创建归档。例如 8 月 3 日 06:05 开启打点会生成 `megamoe_ep64_timer1_08030605`，同一分钟再次启动同一模式会生成 `megamoe_ep64_timer1_run2_08030605`。目录内含参数、每节点日志及 `nodeNN/caseNNN_bs*_shared1/rankNNNN_*`。远端节点的副本保存在 checkout 下的 `.megamoe-runs/<本次目录名>/nodeNN`。启动器在收齐并检查全部结果后返回成功。
 
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer

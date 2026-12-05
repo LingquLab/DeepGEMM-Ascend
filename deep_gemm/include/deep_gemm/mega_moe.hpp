@@ -789,7 +789,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
             asc_store_dev(kWorkspace.pod_phase0_blocks.get_ptr(buffer), uint32_t{0});
         if constexpr (kConfig.pod_union_sync == layout::PodUnionSync::kV3)
             asc_store_dev(kWorkspace.pod_phase0_drained.get_ptr(buffer), uint32_t{0});
-        if constexpr (kConfig.pod_union_v4)
+        if constexpr (kConfig.pod_union_fixed_m)
             asc_store_dev(kWorkspace.pod_v4_schedule_ready.get_ptr(buffer), uint32_t{0});
         const uint64_t epoch = asc_load_dev(kWorkspace.dispatch_epoch.get_ptr(buffer));
         const auto retired = kWorkspace.retired.get_ptr(buffer);
@@ -885,7 +885,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         jetty_state, ub_ptr<uint64_t>(1, 1, wqe_addr).ptr(), urma_channels, rank_idx, core_idx);
     const uint32_t batch_rows = num_tokens > 256 ? 32u : kCombineWqeRows;
     const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
-    uint32_t num_urma_rows = 0;
+    const uint32_t initial_urma_head = jetty_state->head;
     const auto retire_urma = [&]() __aicore__ {
         comm::wait_until([&]() __aicore__ { return jetty.poll() == jetty_state->completions; },
                          [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
@@ -909,6 +909,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     // 混合段三遍：组内只拉；跨组拉和写；最后补组内写。
     uint32_t v4_begin = 0, v4_end = 0, v4_group = 0, v4_pass = 0;
     bool v4_mixed = false;
+    bool lag_enabled = false;
+    uint32_t lag_split = 0;
+    auto lag_phase = layout::PodLagPhase::kD1;
     bool metadata_ready = false;
     const auto routed_m_block_count_ptr = kWorkspace.routed_m_block_count.get_ptr(buffer);
 
@@ -978,12 +981,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             pull.valid_m = pull.expert.advance_to(buffer, pull.pool_block_idx, &expert_m_begin, not metadata_ready);
             if (pull.valid_m == 0)
                 return;
-            if (expert_m_begin == 0 or kConfig.pod_union_v4) {
+            if (expert_m_begin == 0 or (kConfig.pod_union_fixed_m and not lag_enabled)) {
                 pull.src_m_end = kWorkspace.expert_src_m_end.get_ptr(buffer, pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
                 for (uint32_t src_rank_idx = 0; src_rank_idx < kConfig.num_ranks; src_rank_idx += kDCacheLineBytes / sizeof(uint32_t))
                     __asc_aicore::asc_dcci_single(pull.src_m_end + src_rank_idx);
             }
-            if constexpr (kConfig.pod_union_v4) {
+            if (kConfig.pod_union_fixed_m and not lag_enabled) {
                 const auto rows = sched::get_pod_v4_rows(buffer, pull.expert, expert_m_begin, pull.valid_m, v4_group);
                 pull.valid_m = rows.end;
                 pull.m_idx_in_block = sched::get_owner_first_row(rows.begin, core_idx);
@@ -1003,9 +1006,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 pull.src_prefix = pull.expert.src_m_begin;
                 pull.src_first_rank = pull.expert.first_src_rank;
                 if (expert_m_begin == 0) {
-                    const uint32_t stride_idx = kConfig.pod_union_phases ? pull.expert.expert_visit : pull.expert.local_expert_idx;
+                    const uint32_t stride_idx = pull.expert.phase_major ? pull.expert.expert_visit : pull.expert.local_expert_idx;
                     pull.src_m_stride = asc_load_dev(kWorkspace.expert_src_m_stride.get_ptr(buffer, stride_idx));
-                    if constexpr (kConfig.pod_union_phases)
+                    if (pull.expert.phase_major)
                         pull.src_rank_idx = pull.src_first_rank;
                     pull.src_m_step = kNumAICores * pull.src_m_stride % pull.src_count;
                 }
@@ -1127,7 +1130,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
 
         if (pull.m_idx_in_block >= pull.valid_m) {
-            if (not kConfig.pod_union_v4 or not v4_mixed or v4_pass == 1) {
+            if (not kConfig.pod_union_fixed_m or not v4_mixed or v4_pass == 1) {
                 const auto trace = timer.begin(AIV_DISPATCH_SYNC);
                 publish_block_progress(layout::kDispatched, num_shared_m_blocks + pull.pool_block_idx);
                 timer.finish(AIV_DISPATCH_SYNC, trace);
@@ -1162,12 +1165,18 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
             if constexpr (kConfig.pod_union_phases)
                 phase0_blocks = asc_load_dev(kWorkspace.pod_phase0_blocks.get_ptr(buffer));
+            if constexpr (kConfig.pod_union_sync == layout::PodUnionSync::kV5) {
+                lag_enabled = asc_load_dev(kWorkspace.pod_v4_schedule_ready.get_ptr(buffer)) == layout::kPodLagSchedule;
+                if (lag_enabled)
+                    lag_split = asc_load_dev(kWorkspace.pod_v4_segments.get_ptr(buffer, 0)) & layout::kCountValueMask;
+            }
             metadata_ready = true;
         }
         if (epi.phase == sched::BlockPhase::kNone or epi.phase == sched::BlockPhase::kDone)
             return;
         // Prioritize initial pull and routed pushes over shared epilogue in low-latency mode.
-        const uint32_t active_routed_blocks = kConfig.pod_union_v4 ? v4_end : (phase0_released ? num_routed_m_blocks : phase0_blocks);
+        const uint32_t active_routed_blocks = lag_enabled ? lag_split :
+            (kConfig.pod_union_fixed_m ? v4_end : (phase0_released ? num_routed_m_blocks : phase0_blocks));
         const uint32_t first_pull_end = metadata_ready ? min(num_first_wave_blocks, active_routed_blocks) : num_first_wave_blocks;
         if (kLowLatency and ((epi.phase == sched::BlockPhase::kSharedLinear1 and pull.pool_block_idx < first_pull_end) or
                            (epi.phase == sched::BlockPhase::kSharedLinear2 and not routed_push_submitted)))
@@ -1299,7 +1308,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if (push.m_idx_in_block == core_idx) {
             uint32_t expert_m_begin;
             push.valid_m = push.expert.advance_to(buffer, pool_block_idx, &expert_m_begin);
-            if constexpr (kConfig.pod_union_v4) {
+            if (kConfig.pod_union_fixed_m and not lag_enabled) {
                 const auto rows = sched::get_pod_v4_rows(buffer, push.expert, expert_m_begin, push.valid_m, v4_group);
                 push.valid_m = rows.end;
                 push.m_idx_in_block = sched::get_owner_first_row(rows.begin, core_idx);
@@ -1331,7 +1340,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     static_cast<uint64_t>(combine_m_idx) * kConfig.hidden * sizeof(bfloat16_t);
                 jetty_state->head = jetty.write_at(jetty_state->head, dst_rank_idx, dst_offset, src,
                                                   kConfig.hidden * sizeof(bfloat16_t));
-                ++num_urma_rows;
                 if (jetty.num_written_wqes == min(batch_rows, jetty_state->sq_depth - 4))
                     submit_urma();
                 continue;
@@ -1360,7 +1368,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             ++ push.pool_block_idx;
 
             // Enqueue completion publication after this batch's stores, including empty row owners
-            if ((not kConfig.pod_union_v4 or not v4_mixed or v4_pass == 2) and
+            if ((not kConfig.pod_union_fixed_m or not v4_mixed or v4_pass == 2) and
                 (not kLowLatency or num_routed_m_blocks > kConfig.get_num_ring_blocks()) and
                 push.pool_block_idx == sched::combine_window_end<kWorkspace, kLowLatency>(
                     buffer, pool_block_idx, num_routed_m_blocks, phase0_blocks)) {
@@ -1426,6 +1434,23 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             asc_sync_data_barrier(DSB_DDR);
         }
     };
+    const auto advance_lag_phase = [&]() __aicore__ {
+        using layout::PodLagPhase;
+        if (lag_phase == PodLagPhase::kC2)
+            return;
+        const auto limits = layout::get_pod_lag_limits(lag_phase, lag_split, num_routed_m_blocks);
+        const bool finished = lag_phase == PodLagPhase::kC1 ?
+            push.pool_block_idx >= limits.push : pull.pool_block_idx >= limits.pull;
+        if (not finished)
+            return;
+
+        // 沿用 V2 的单 AIV1 排空。其他 AIV1 的阶段独立推进。
+        close_sched_poll();
+        TimerScope<kTimer> trace(timer, AIV1_SCHED_POLL);
+        drain_group();
+        lag_phase = static_cast<PodLagPhase>(static_cast<uint32_t>(lag_phase) + 1);
+    };
+
     sched::ExpertCursor<kWorkspace, kLowLatency> v4_pull_begin, v4_push_begin;
     const auto advance_v4_segment = [&]() __aicore__ {
         if (v4_begin == v4_end) {
@@ -1476,13 +1501,20 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 phase0_released = true;
             }
         }
-        if constexpr (kConfig.pod_union_v4) {
-            if (metadata_ready and v4_begin < num_routed_m_blocks)
+        if constexpr (kConfig.pod_union_sync == layout::PodUnionSync::kV5) {
+            if (lag_enabled)
+                advance_lag_phase();
+        }
+        if constexpr (kConfig.pod_union_fixed_m) {
+            if (metadata_ready and not lag_enabled and v4_begin < num_routed_m_blocks)
                 advance_v4_segment();
         }
         const uint32_t phase_limit = phase0_released ? num_routed_m_blocks : phase0_blocks;
-        const uint32_t pull_limit = kConfig.pod_union_v4 ? v4_end : phase_limit;
-        const uint32_t push_limit = kConfig.pod_union_v4 ? (v4_mixed and v4_pass == 0 ? v4_begin : v4_end) : phase_limit;
+        const auto lag_limits = layout::get_pod_lag_limits(lag_phase, lag_split, num_routed_m_blocks);
+        const uint32_t pull_limit = lag_enabled ? lag_limits.pull :
+            (kConfig.pod_union_fixed_m ? v4_end : phase_limit);
+        const uint32_t push_limit = lag_enabled ? lag_limits.push :
+            (kConfig.pod_union_fixed_m ? (v4_mixed and v4_pass == 0 ? v4_begin : v4_end) : phase_limit);
         const bool pull_finished = phase0_released and metadata_ready and pull.pool_block_idx == num_routed_m_blocks;
         if (pull_finished and (epi.phase == sched::BlockPhase::kDone or (kLowLatency and epi.phase == sched::BlockPhase::kSharedLinear2)) and
             (kLowLatency or published_prefix == ~uint64_t{0}) and push.pool_block_idx == num_routed_m_blocks) {
@@ -1493,9 +1525,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         // Advance pull and push independently of epilogue readiness
         // Prefix-ready experts can fill the first compute wave before metadata fully retires.
         if ((metadata_ready and pull.pool_block_idx < pull_limit) or
-            (not kConfig.pod_union_phases and not kConfig.pod_union_v4 and not metadata_ready and kLowLatency and pull.pool_block_idx < num_first_wave_blocks))
+            (not kConfig.pod_union_phases and not kConfig.pod_union_fixed_m and not metadata_ready and kLowLatency and pull.pool_block_idx < num_first_wave_blocks))
             advance_dispatch_pull();
-        if (metadata_ready and push.pool_block_idx < push_limit)
+        // D1 的最后一笔 pull 提交后立刻冻结 C1，先排空再进入 D2。
+        if (metadata_ready and push.pool_block_idx < push_limit and
+            (not lag_enabled or lag_phase != layout::PodLagPhase::kD1 or pull.pool_block_idx < lag_split))
             advance_combine_push();
         // Return epilogue credits and submit sends before spending the remaining turn on reduction
         if (not kLowLatency and pull_finished and epi.m_idx_in_block == 0)
@@ -1522,7 +1556,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         submit_urma();
         retire_urma();
         wait<PIPE_MTE3, PIPE_S>(kCombineWqeDone);
-        asc_store_dev(urma_rows + core_idx, num_urma_rows);
+        // 这里每个 WQE 都是 WRITE，checkpoint 复用最后一笔，不额外占槽。
+        asc_store_dev(urma_rows + core_idx, jetty_state->committed_head - initial_urma_head);
         asc_sync_data_barrier(DSB_DDR);
 #endif
         if constexpr (not kRMSNorm)
@@ -1560,8 +1595,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         kNumMaxProgressBlocks};
     constexpr auto& kConfig = kWorkspace.config;
     static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
-    static_assert(kPodUnionSync == 0 or kPodUnionSync == 2 or kPodUnionSync == 3 or kPodUnionSync == 4);
-    static_assert(!(kConfig.pod_union_phases or kConfig.pod_union_v4) or (kLowLatency and layout::supports_pod_union(kNumRanks)));
+    static_assert(kPodUnionSync == 0 or (kPodUnionSync >= 2 and kPodUnionSync <= 5));
+    static_assert(!(kConfig.pod_union_phases or kConfig.pod_union_fixed_m) or (kLowLatency and layout::supports_pod_union(kNumRanks)));
 
     static_assert(kConfig.get_num_max_m_blocks() < 0x00ffffffu);
     static_assert(kConfig.get_num_ring_blocks() >= kNumCompletionMBlocks or
@@ -1625,13 +1660,14 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     if (subblock_idx == 0) {
         notify<PIPE_V, PIPE_S>(kMetadataDone);
         wait<PIPE_V, PIPE_S>(kMetadataDone);
-        if constexpr (kConfig.pod_union_v4) {
+        if constexpr (kConfig.pod_union_fixed_m) {
             const auto ready = kWorkspace.pod_v4_schedule_ready.get_ptr(buffer);
             if (core_idx == 0) {
                 asc_sync_data_barrier(DSB_DDR);
-                comm::build_pod_v4_schedule<kWorkspace, kLowLatency>(buffer, rank_idx);
+                const uint32_t blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
+                const uint32_t schedule = comm::build_pod_v4_schedule<kWorkspace, kLowLatency>(buffer, rank_idx, blocks);
                 asc_sync_data_barrier(DSB_DDR);
-                asc_store_dev(ready, 1u);
+                asc_store_dev(ready, schedule);
             } else {
                 comm::wait_until([&]() __aicore__ {
                     if (asc_load_dev(ready) != 0)

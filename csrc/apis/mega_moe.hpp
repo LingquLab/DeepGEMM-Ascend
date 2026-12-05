@@ -32,7 +32,8 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
     DJ_HOST_ASSERT(num_ranks > 0 and num_ranks < 256);
     const auto union_sync = static_cast<layout::PodUnionSync>(pod_union_sync);
     DJ_HOST_ASSERT(union_sync == layout::PodUnionSync::kOff or union_sync == layout::PodUnionSync::kV2 or
-                   union_sync == layout::PodUnionSync::kV3 or union_sync == layout::PodUnionSync::kV4,
+                   union_sync == layout::PodUnionSync::kV3 or union_sync == layout::PodUnionSync::kV4 or
+                   union_sync == layout::PodUnionSync::kV5,
                    "Invalid POD Union sync mode {}", pod_union_sync);
     DJ_HOST_ASSERT(union_sync == layout::PodUnionSync::kOff or layout::supports_pod_union(num_ranks),
                    "POD Union phases require EP32 or EP64");

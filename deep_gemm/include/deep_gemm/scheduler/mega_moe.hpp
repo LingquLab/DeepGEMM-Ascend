@@ -25,15 +25,20 @@ struct ExpertCursor {
     uint32_t src_m_begin = 0;
     uint32_t num_expert_tokens = 0;
     uint32_t num_expert_m_blocks = 0;
+    bool phase_major = kWorkspace.config.pod_union_phases;
 
     // Advance the expert cursor and balance its M fracs between M-blocks
     // Return valid rows and optionally write the expert-relative M start
     __aicore__ uint32_t advance_to(__gm__ uint8_t* buffer, uint32_t pool_block_idx, uint32_t* expert_m_begin = nullptr, bool check_metadata = false) {
         constexpr auto& kConfig = kWorkspace.config;
         constexpr uint32_t kNumLocalExperts = kConfig.num_experts / kConfig.num_ranks;
+        if constexpr (kConfig.pod_union_sync == layout::PodUnionSync::kV5) {
+            if (expert_visit == ~uint32_t{0})
+                phase_major = asc_load_dev(kWorkspace.pod_v4_schedule_ready.get_ptr(buffer)) == layout::kPodLagSchedule;
+        }
         while (pool_block_idx >= pool_block_end) {
             const uint32_t next_visit = expert_visit + 1u;
-            const uint32_t next_expert = kConfig.pod_union_phases ? next_visit % kNumLocalExperts : next_visit;
+            const uint32_t next_expert = phase_major ? next_visit % kNumLocalExperts : next_visit;
             // Zero means pending when checking metadata; real M-blocks always have valid rows.
             if (check_metadata and (next_expert >= kNumLocalExperts or asc_load_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, next_expert % kNumAICores)) == 0))
                 return 0;
@@ -43,7 +48,7 @@ struct ExpertCursor {
             local_expert_idx = next_expert;
             const auto src_m_end_ptr = kWorkspace.expert_src_m_end.get_ptr(buffer, local_expert_idx * kConfig.src_m_end_gm_stride);
             uint32_t last_src_rank = kConfig.num_ranks - 1;
-            if constexpr (kConfig.pod_union_phases) {
+            if (phase_major) {
                 constexpr uint32_t kGroupRanks = kConfig.get_pod_union_group_ranks();
                 const uint32_t source_group = (rank_idx / kGroupRanks) ^ (expert_visit / kNumLocalExperts);
                 first_src_rank = source_group * kGroupRanks;
@@ -91,7 +96,7 @@ __aicore__ inline uint32_t get_owner_first_row(uint32_t begin, uint32_t core_idx
 template <const auto& kWorkspace, bool kLowLatency>
 __aicore__ inline uint32_t combine_window_end(__gm__ uint8_t* buffer, uint32_t block, uint32_t total, uint32_t phase0) {
     constexpr auto& config = kWorkspace.config;
-    if constexpr (config.pod_union_v4) {
+    if constexpr (config.pod_union_fixed_m) {
         const uint32_t segment = asc_load_dev(kWorkspace.pod_v4_segments.get_ptr(buffer, block));
         const uint32_t end = segment & layout::kCountValueMask;
         return segment >> 24 == layout::kPodUnionMixed ? end : min(end, aligned(block + 1, layout::kNumCompletionMBlocks));
@@ -119,13 +124,13 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
     const uint32_t local_core_idx = core_idx % kNumAICoresPerDomain;
 
     while (true) {
-        if constexpr (kConfig.pod_union_v4) {
+        if constexpr (kConfig.pod_union_fixed_m) {
             if (metadata_ready and state.segment_begin == state.segment_end and state.segment_begin < num_routed_m_blocks)
                 state.segment_end = asc_load_dev(kWorkspace.pod_v4_segments.get_ptr(buffer, state.segment_begin)) & layout::kCountValueMask;
         }
-        const uint32_t routed_begin = kConfig.pod_union_v4 ? state.segment_begin :
+        const uint32_t routed_begin = kConfig.pod_union_fixed_m ? state.segment_begin :
             (kConfig.pod_union_phases and state.phase1 ? phase0_blocks : 0);
-        const uint32_t routed_end = kConfig.pod_union_v4 ? state.segment_end :
+        const uint32_t routed_end = kConfig.pod_union_fixed_m ? state.segment_end :
             (kConfig.pod_union_phases and not state.phase1 ? phase0_blocks : num_routed_m_blocks);
         const uint32_t num_tasks[]{
             (routed_end - routed_begin) * num_local_n_blocks[0],
@@ -134,7 +139,7 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
             num_shared_m_blocks * num_local_n_blocks[3]};
         const auto& [num_l1_tasks, num_l2_tasks, num_shared_l1_tasks, num_shared_l2_tasks] = num_tasks;
         const bool routed_done = l1_base >= num_l1_tasks and l2_base >= num_l2_tasks;
-        if constexpr (kConfig.pod_union_v4) {
+        if constexpr (kConfig.pod_union_fixed_m) {
             if (metadata_ready and routed_done and shared_l1_base >= num_shared_l1_tasks and routed_end < num_routed_m_blocks) {
                 l1_base = l2_base = 0;
                 state.segment_begin = routed_end;

@@ -31,6 +31,12 @@
 
 混合段只在跨组行也写入后发布 `kDispatched`。跨组 Dispatch 和跨组 Combine 可按块重叠。跨组排空后补组内 Combine，两个组都写完才发布 `kCombineSent`。长混合段最多留一个 16-block 完成窗口，纯块保留原来的窗口回绕。V4 的跨组放行仍然以当前 AIV1 为单位。
 
+## V5 延后组内 Combine
+
+`union_sync='v5'` 复用 V4 的 workspace。两组来源都能填成整块、两组都非空、所有 routed M-block 能放入现有 48 槽 ring 时启用延后写回。BS512、1024 的 balanced 用例符合这些条件。每个 rank 先拉完本组 D1，期间允许同组 C1。D1 发完后暂停 C1，排空换到 D2。D2 发完后排空，再补 C1。C1 发完后排空，最后发 C2。每个 AIV1 排空自己的 MTE 和 URMA 后即可换组，不同 AIV1 可以错相。
+
+BS32、256 的 balanced 用例沿用 V4 混合块，保留原块大小和有效行数，顺序为 D1 → D2/C2 → C1。两组边界不对齐或总块数超过 ring 时也沿用 V4 有界调度。
+
 ## 启用
 
 在每个 rank 用同一份端口映射和模式构造 buffer，派生视图可从 base buffer 继承。端口 ID 允许任意编号，连续的每 8 个 rank 必须使用同一 ID，各区段的 ID 必须互异。提供端口映射时，`union_sync` 默认选择 `v3`。
@@ -53,7 +59,7 @@ deep_gemm.fp8_fp4_mega_moe(
 
 ## 从 EP64 runner 切换
 
-v2、v3 和 v4 共用支持这些模式的 wheel。JIT 按模式分别编译并缓存 kernel。在协调节点上用同一个 `$WHEEL` 生成两个 run 目录。`$HOSTS` 是按 rank 顺序排列的 8 台主机地址，`PORT_ORDER` 是同一顺序下的 8 个物理 Union 端口 ID。每一项对应主机上的连续 8 个 rank。
+v2、v3、v4 和 v5 共用支持这些模式的 wheel。JIT 按模式分别编译并缓存 kernel。在协调节点上用同一个 `$WHEEL` 生成两个 run 目录。`$HOSTS` 是按 rank 顺序排列的 8 台主机地址，`PORT_ORDER` 是同一顺序下的 8 个物理 Union 端口 ID。每一项对应主机上的连续 8 个 rank。
 
 ```bash
 python tests/run_dispatch_pair_ep64.py prepare "$RUN_V2" \

@@ -13,6 +13,8 @@ constexpr layout::Config kV2Config{64, 384, 1, 2304, 6, 5120, 2304, layout::PodU
 constexpr layout::Workspace kWorkspace{kConfig};
 constexpr layout::Workspace kV2Workspace{kV2Config};
 constexpr layout::Workspace kV4Workspace{{64, 384, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV4}};
+constexpr layout::Workspace kV5Workspace{{64, 384, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV5}};
+static_assert(kV5Workspace.progress.blocks.offset == kV4Workspace.progress.blocks.offset);
 constexpr layout::Workspace kDefaultWorkspace{{64, 384, 1, 2304, 6, 5120, 2304}};
 constexpr layout::Workspace kEP32Workspace{
     {32, 192, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV3}};
@@ -180,7 +182,38 @@ static void test_v4_original_block_sizes(uint32_t bs, bool skew) {
     test_task_order<kV4Workspace>(0, expected.size(), gm.data());
 }
 
+static void test_v5_lag() {
+    constexpr uint32_t split = 12, total = 24;
+    std::vector<uint8_t> gm(kV5Workspace.expert_src_m_stride.offset);
+    *kV5Workspace.pod_v4_schedule_ready.get_ptr(gm.data()) = layout::kPodLagSchedule;
+    for (uint32_t expert = 0; expert < kLocalExperts; ++expert) {
+        auto* prefix = kV5Workspace.expert_src_m_end.get_ptr(gm.data(), expert * kConfig.src_m_end_gm_stride);
+        for (uint32_t src = 0; src < kConfig.num_ranks; ++src)
+            prefix[src] = (src + 1) * 16;
+    }
+    for (uint32_t block = 0; block < total; ++block)
+        *kV5Workspace.pod_v4_segments.get_ptr(gm.data(), block) = block < split ? split : (1u << 24) | total;
+
+    for (uint32_t rank : {0u, 32u}) {
+        sched::ExpertCursor<kV5Workspace, true> cursor{.rank_idx = rank};
+        for (uint32_t block = 0; block < total; ++block) {
+            assert(cursor.advance_to(gm.data(), block) == layout::BLOCK_M);
+            assert(cursor.local_expert_idx == block / 2 % kLocalExperts);
+            assert(cursor.first_src_rank == ((rank / 32) ^ (block / split)) * 32);
+        }
+    }
+    test_task_order<kV5Workspace>(split, total, gm.data());
+
+    using layout::PodLagPhase;
+    const std::array<std::array<uint32_t, 2>, 4> expected{{{split, split}, {total, 0}, {total, split}, {total, total}}};
+    for (uint32_t phase = 0; phase < expected.size(); ++phase) {
+        const auto limits = layout::get_pod_lag_limits(static_cast<PodLagPhase>(phase), split, total);
+        assert(limits.pull == expected[phase][0] && limits.push == expected[phase][1]);
+    }
+}
+
 int main() {
+    test_v5_lag();
     for (uint32_t rank : {0u, 31u, 32u, 63u}) {
         test_source_groups<kWorkspace>(rank, false);
         test_source_groups<kWorkspace>(rank, true);

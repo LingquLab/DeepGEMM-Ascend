@@ -50,7 +50,25 @@ static constexpr __aicore__ auto ceil_div(lhs_t value, rhs_t divisor) -> decltyp
 
 constexpr __aicore__ bool supports_pod_union(uint32_t num_ranks) { return num_ranks == 32 or num_ranks == 64; }
 
-enum class PodUnionSync : uint32_t {kOff = 0, kV2 = 2, kV3 = 3};
+enum class PodUnionSync : uint32_t {kOff = 0, kV2 = 2, kV3 = 3, kV4 = 4};
+
+// V4 按原来的 FRAC_MN 均分方式计算 M 行区间，通信分组只在区间上取交集。
+struct ExpertBlockRows { uint32_t begin, end; };
+static constexpr __aicore__ __attribute__((always_inline)) ExpertBlockRows get_expert_block_rows(
+    uint32_t tokens, uint32_t blocks, uint32_t block) {
+    const uint32_t fracs = (tokens + FRAC_MN - 1) / FRAC_MN;
+    const uint32_t per_block = fracs / blocks;
+    const uint32_t larger = fracs % blocks;
+    const uint32_t begin = (block * per_block + (block < larger ? block : larger)) * FRAC_MN;
+    const uint32_t end = begin + (per_block + (block < larger)) * FRAC_MN;
+    return {begin, end < tokens ? end : tokens};
+}
+
+constexpr uint32_t kPodUnionMixed = 2;
+static constexpr __aicore__ __attribute__((always_inline)) uint32_t get_pod_union_traffic(
+    ExpertBlockRows rows, uint32_t split, uint32_t first_group) {
+    return rows.end <= split ? first_group : (rows.begin >= split ? first_group ^ 1u : kPodUnionMixed);
+}
 
 // Fixed shape and registered token capacity
 struct Config {
@@ -63,7 +81,8 @@ struct Config {
     uint32_t intermediate_hidden;
     PodUnionSync pod_union_sync = PodUnionSync::kOff;
 
-    const bool pod_union_phases = pod_union_sync != PodUnionSync::kOff;
+    const bool pod_union_phases = pod_union_sync == PodUnionSync::kV2 or pod_union_sync == PodUnionSync::kV3;
+    const bool pod_union_v4 = pod_union_sync == PodUnionSync::kV4;
 
     const uint32_t shared_intermediate_hidden = num_shared_experts * intermediate_hidden;
     const uint32_t num_input_sf_pairs = hidden / MX_SF_DIVISOR;
@@ -233,6 +252,9 @@ public:
     // v3 的本 rank 到达计数每轮由 AIC 清零，与当前视图的 shape 无关。
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_blocks{next_offset, config.pod_union_phases ? 1u : 0u};
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_drained{next_offset, config.pod_union_sync == PodUnionSync::kV3 ? 1u : 0u};
+    Buffer<uint32_t, kL2SectorBytes> pod_v4_schedule_ready{next_offset, config.pod_union_v4 ? 1u : 0u};
+    // 高位为流量组，低 24 位为当前连续段的结束 block。
+    Buffer<uint32_t> pod_v4_segments{next_offset, config.pod_union_v4 ? num_max_progress_blocks : 0u, kL2SectorBytes};
 
     // Reserved by the base; only active counters are reset by the kernel.
     struct {
@@ -246,7 +268,7 @@ public:
     };
 
     Buffer<uint32_t> expert_src_m_end{next_offset, (config.num_experts / config.num_ranks) * config.src_m_end_gm_stride, kNumBufferAlignmentBytes};
-    Buffer<uint32_t> expert_src_m_stride{next_offset, (config.pod_union_phases ? 2 : 1) * (config.num_experts / config.num_ranks), kL2SectorBytes};
+    Buffer<uint32_t> expert_src_m_stride{next_offset, ((config.pod_union_phases or config.pod_union_v4) ? 2 : 1) * (config.num_experts / config.num_ranks), kL2SectorBytes};
     // Per expert/source/slot: weight bits [63:32], source token-topk index [31:0]
     Buffer<uint64_t> src_token_metadata{next_offset, config.num_src_indices, kNumBufferAlignmentBytes};
     Buffer<uint32_t> expert_token_topk_idx{next_offset, config.num_src_indices, kNumBufferAlignmentBytes};

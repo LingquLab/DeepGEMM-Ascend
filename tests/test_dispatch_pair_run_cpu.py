@@ -25,7 +25,7 @@ class TestDispatchPairRun(unittest.TestCase):
             ports = [42, 51, 73, 82, 16, 24, 5, 11]
             wheel = root / "candidate.whl"
             with patch.object(runner, "checked_wheel", return_value={"wheel_sha": "shared"}) as check:
-                for i, sync in enumerate(("v2", "v3")):
+                for i, sync in enumerate(("v2", "v3", "v4")):
                     args = Namespace(run=root / sync, wheel=wheel, hosts=hosts, port=29930 + i,
                                      timeout=60, union_sync=sync, union_port_order=ports)
                     runner.prepare(args)
@@ -34,7 +34,7 @@ class TestDispatchPairRun(unittest.TestCase):
                     self.assertEqual(manifest["wheel_sha"], "shared")
                     self.assertEqual(manifest["union_sync"], sync)
                     self.assertEqual(manifest["union_port_ids"], [p for p in ports for _ in range(8)])
-                self.assertEqual(check.call_count, 2)
+                self.assertEqual(check.call_count, 3)
 
     def test_union_mode_requires_physical_port_order(self):
         self.assertEqual(runner.union_options(None, None), {})

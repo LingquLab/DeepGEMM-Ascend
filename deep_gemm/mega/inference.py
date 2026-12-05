@@ -21,7 +21,7 @@ class SymmBuffer:
     Allocation order and buffer/handle owner lifetimes must match across ranks.
     Use base to share one allocation across sequential configurations.
     Opt in to POD Union 4x4 with the physical Union port ID of each process-group rank.
-    Use union_sync='v2' for an AIV1 drain or 'v3' for a rank-local barrier (default with a mapping).
+    Use union_sync='v2' for an AIV1 drain, 'v3' for a rank-local barrier (default), or 'v4' for fixed M-blocks.
     All ranks must use the same mapping and mode. Views inherit both from their base.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
     Views become invalid when the last owner releases its lease, even if the views are retained
@@ -36,7 +36,7 @@ class SymmBuffer:
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None,
                  *, union_port_ids: Sequence[int] | None = None,
-                 union_sync: Literal['v2', 'v3'] | None = None):
+                 union_sync: Literal['v2', 'v3', 'v4'] | None = None):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         self.group = group
@@ -50,9 +50,9 @@ class SymmBuffer:
         self.activation = activation
 
         port_ids = None if union_port_ids is None else tuple(union_port_ids)
-        if union_sync not in (None, 'v2', 'v3'):
-            raise ValueError("union_sync must be 'v2' or 'v3'")
-        sync_mode = {None: 0, 'v2': 2, 'v3': 3}[union_sync]
+        if union_sync not in (None, 'v2', 'v3', 'v4'):
+            raise ValueError("union_sync must be 'v2', 'v3' or 'v4'")
+        sync_mode = {None: 0, 'v2': 2, 'v3': 3, 'v4': 4}[union_sync]
         if base is not None:
             if port_ids is not None and port_ids != base._union_port_ids:
                 raise ValueError('POD Union port mapping must match the base buffer')

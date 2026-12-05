@@ -11,6 +11,7 @@ enum class BlockPhase : uint32_t {kNone, kLinear1, kLinear2, kSharedLinear1, kSh
 struct LinearTaskState {
     uint32_t task_base[static_cast<uint32_t>(BlockPhase::kDone) - 1]{};  // BlockPhase order: routed Linear1/2, then shared Linear1/2
     bool phase1 = false;
+    uint32_t segment_begin = 0, segment_end = 0;
 };
 
 // Map logical M-blocks to nonempty local experts
@@ -54,17 +55,50 @@ struct ExpertCursor {
             pool_block_end += num_expert_m_blocks;
         }
         const uint32_t expert_m_block_idx = pool_block_idx + num_expert_m_blocks - pool_block_end;
-        const uint32_t num_m_fracs = ceil_div(num_expert_tokens, FRAC_MN);
-        const uint32_t num_m_fracs_per_block = num_m_fracs / num_expert_m_blocks;
-        const uint32_t num_larger_m_blocks = num_m_fracs % num_expert_m_blocks;
-
-        const uint32_t m_begin = (expert_m_block_idx * num_m_fracs_per_block + min(expert_m_block_idx, num_larger_m_blocks)) * FRAC_MN;
+        const auto rows = layout::get_expert_block_rows(num_expert_tokens, num_expert_m_blocks, expert_m_block_idx);
         if (expert_m_begin != nullptr)
-            *expert_m_begin = m_begin;
-        const uint32_t aligned_valid_m = (num_m_fracs_per_block + (expert_m_block_idx < num_larger_m_blocks)) * FRAC_MN;
-        return min(aligned_valid_m, num_expert_tokens - m_begin);
+            *expert_m_begin = rows.begin;
+        return rows.end - rows.begin;
     }
 };
+
+struct PodV4Rows {
+    uint32_t begin, end;  // 当前 block 内的行区间
+    uint32_t expert_group_begin, group_tokens;
+    uint32_t first_src_rank, src_prefix;
+};
+
+template <const auto& kWorkspace, bool kLowLatency>
+__aicore__ inline PodV4Rows get_pod_v4_rows(__gm__ uint8_t* buffer, const ExpertCursor<kWorkspace, kLowLatency>& expert,
+                                           uint32_t block_begin, uint32_t valid_m, uint32_t group) {
+    constexpr auto& config = kWorkspace.config;
+    constexpr uint32_t kGroupRanks = config.get_pod_union_group_ranks();
+    const uint32_t physical_group = (expert.rank_idx / kGroupRanks) ^ group;
+    const auto prefix = kWorkspace.expert_src_m_end.get_ptr(buffer, expert.local_expert_idx * config.src_m_end_gm_stride);
+    const uint32_t lower_group_tokens = asc_load_dev(prefix + kGroupRanks - 1);
+    const uint32_t group_tokens = physical_group == 0 ? lower_group_tokens : expert.num_expert_tokens - lower_group_tokens;
+    const uint32_t group_begin = group == (expert.local_expert_idx & 1) ? 0 : expert.num_expert_tokens - group_tokens;
+    const uint32_t begin = block_begin > group_begin ? block_begin : group_begin;
+    const uint32_t end = min(block_begin + valid_m, group_begin + group_tokens);
+    return {begin < end ? begin - block_begin : 0, begin < end ? end - block_begin : 0,
+            group_begin, group_tokens, physical_group * kGroupRanks, physical_group == 0 ? 0 : lower_group_tokens};
+}
+
+__aicore__ inline uint32_t get_owner_first_row(uint32_t begin, uint32_t core_idx) {
+    return begin <= core_idx ? core_idx : core_idx + ceil_div(begin - core_idx, kNumAICores) * kNumAICores;
+}
+
+template <const auto& kWorkspace, bool kLowLatency>
+__aicore__ inline uint32_t combine_window_end(__gm__ uint8_t* buffer, uint32_t block, uint32_t total, uint32_t phase0) {
+    constexpr auto& config = kWorkspace.config;
+    if constexpr (config.pod_union_v4) {
+        const uint32_t segment = asc_load_dev(kWorkspace.pod_v4_segments.get_ptr(buffer, block));
+        const uint32_t end = segment & layout::kCountValueMask;
+        return segment >> 24 == layout::kPodUnionMixed ? end : min(end, aligned(block + 1, layout::kNumCompletionMBlocks));
+    } else {
+        return config.template get_combine_window_end<kLowLatency>(block, total, phase0);
+    }
+}
 
 // Replay the same routed task order on AIC and AIVs
 // Set block_phase to kNone when routed metadata is pending, or kDone when all tasks are exhausted
@@ -72,7 +106,7 @@ template <const auto& kWorkspace, bool kLowLatency>
 __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t num_routed_m_blocks,
                                             LinearTaskState& state, uint32_t core_idx,
                                             BlockPhase& block_phase, bool metadata_ready = true,
-                                            uint32_t phase0_blocks = 0) {
+                                            uint32_t phase0_blocks = 0, __gm__ uint8_t* buffer = nullptr) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr uint32_t num_local_n_blocks[]{
         kConfig.get_num_linear1_n_blocks() / kNumLocalityDomains,
@@ -85,8 +119,14 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
     const uint32_t local_core_idx = core_idx % kNumAICoresPerDomain;
 
     while (true) {
-        const uint32_t routed_begin = kConfig.pod_union_phases and state.phase1 ? phase0_blocks : 0;
-        const uint32_t routed_end = kConfig.pod_union_phases and not state.phase1 ? phase0_blocks : num_routed_m_blocks;
+        if constexpr (kConfig.pod_union_v4) {
+            if (metadata_ready and state.segment_begin == state.segment_end and state.segment_begin < num_routed_m_blocks)
+                state.segment_end = asc_load_dev(kWorkspace.pod_v4_segments.get_ptr(buffer, state.segment_begin)) & layout::kCountValueMask;
+        }
+        const uint32_t routed_begin = kConfig.pod_union_v4 ? state.segment_begin :
+            (kConfig.pod_union_phases and state.phase1 ? phase0_blocks : 0);
+        const uint32_t routed_end = kConfig.pod_union_v4 ? state.segment_end :
+            (kConfig.pod_union_phases and not state.phase1 ? phase0_blocks : num_routed_m_blocks);
         const uint32_t num_tasks[]{
             (routed_end - routed_begin) * num_local_n_blocks[0],
             (routed_end - routed_begin) * num_local_n_blocks[1],
@@ -94,6 +134,13 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
             num_shared_m_blocks * num_local_n_blocks[3]};
         const auto& [num_l1_tasks, num_l2_tasks, num_shared_l1_tasks, num_shared_l2_tasks] = num_tasks;
         const bool routed_done = l1_base >= num_l1_tasks and l2_base >= num_l2_tasks;
+        if constexpr (kConfig.pod_union_v4) {
+            if (metadata_ready and routed_done and shared_l1_base >= num_shared_l1_tasks and routed_end < num_routed_m_blocks) {
+                l1_base = l2_base = 0;
+                state.segment_begin = routed_end;
+                continue;
+            }
+        }
         if constexpr (kConfig.pod_union_phases) {
             // 按相位重新铺满 N 方向的发射波，不能跳过上一相位最后一个不满的 wave。
             if (metadata_ready and not state.phase1 and routed_done and shared_l1_base >= num_shared_l1_tasks) {

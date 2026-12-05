@@ -86,8 +86,8 @@ def checked_wheel(tests, wheel):
 def union_options(sync, ports):
     if sync is None and ports is None:
         return {}
-    need(sync in ("v2", "v3") and ports is not None and len(ports) == len(set(ports)) == NODES,
-         "Provide --union-sync v2/v3 and eight distinct --union-port-order IDs in --hosts order")
+    need(sync in ("v2", "v3", "v4") and ports is not None and len(ports) == len(set(ports)) == NODES,
+         "Provide --union-sync v2/v3/v4 and eight distinct --union-port-order IDs in --hosts order")
     return dict(union_sync=sync, union_port_ids=[port for port in ports for _ in range(LOCAL)])
 
 
@@ -439,7 +439,7 @@ def main():
     init.add_argument("--wheel", type=Path, required=True)
     init.add_argument("--port", type=int, required=True)
     init.add_argument("--timeout", type=int, default=2400)
-    init.add_argument("--union-sync", choices=("v2", "v3"), help="POD Union 4x4 synchronization mode")
+    init.add_argument("--union-sync", choices=("v2", "v3", "v4"), help="POD Union 4x4 execution mode")
     init.add_argument("--union-port-order", type=int, nargs=NODES, metavar="PORT_ID",
                       help="eight physical Union port IDs in --hosts order")
     launch.add_argument("node", type=int, choices=range(NODES))

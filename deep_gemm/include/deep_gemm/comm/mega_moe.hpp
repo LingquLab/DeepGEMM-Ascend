@@ -92,6 +92,37 @@ __aicore__ inline void wait_for_block(__gm__ uint8_t* buffer, uint32_t rank_idx,
     } \
 } while (false)
 
+// 枚举原版 M-block，连续同组的块共用一段，混合块必须限制在 ring 容量内。
+template <const auto& kWorkspace, bool kLowLatency>
+__aicore__ inline void build_pod_v4_schedule(__gm__ uint8_t* buffer, uint32_t rank_idx) {
+    constexpr auto& kConfig = kWorkspace.config;
+    constexpr uint32_t kLocalExperts = kConfig.num_experts / kConfig.num_ranks;
+    constexpr uint32_t kGroupRanks = kConfig.get_pod_union_group_ranks();
+    constexpr uint32_t kMixedLimit = kConfig.get_num_ring_blocks() < layout::kNumCompletionMBlocks ?
+        kConfig.get_num_ring_blocks() : layout::kNumCompletionMBlocks;
+    const auto segments = kWorkspace.pod_v4_segments.get_ptr(buffer);
+    uint32_t block = 0, begin = 0, traffic = layout::kPodUnionMixed;
+    for (uint32_t expert = 0; expert < kLocalExperts; ++expert) {
+        const auto prefix = kWorkspace.expert_src_m_end.get_ptr(buffer, expert * kConfig.src_m_end_gm_stride);
+        const uint32_t total = asc_load_dev(prefix + kConfig.num_ranks - 1);
+        const uint32_t lower_group_tokens = asc_load_dev(prefix + kGroupRanks - 1);
+        const uint32_t first = expert & 1;
+        const uint32_t split = ((rank_idx / kGroupRanks) ^ first) == 0 ? lower_group_tokens : total - lower_group_tokens;
+        const uint32_t blocks = kConfig.template get_routed_m_blocks<kLowLatency>(total);
+        for (uint32_t local_block = 0; local_block < blocks; ++local_block, ++block) {
+            const auto rows = layout::get_expert_block_rows(total, blocks, local_block);
+            const uint32_t kind = layout::get_pod_union_traffic(rows, split, first);
+            if (kind != traffic or (traffic == layout::kPodUnionMixed and block - begin == kMixedLimit)) {
+                for (; begin < block; ++begin)
+                    asc_store_dev(segments + begin, (traffic << 24) | block);
+                traffic = kind;
+            }
+        }
+    }
+    for (; begin < block; ++begin)
+        asc_store_dev(segments + begin, (traffic << 24) | block);
+}
+
 // Dispatch, source prefixes, and optional reverse mapping share one VF lifetime
 template <const auto& kWorkspace, bool kLowLatency>
 __simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
@@ -219,7 +250,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             }
             const uint32_t nonempty = prefix != 0;
             num_src_ranks += asc_reduce_add(nonempty);
-            if constexpr (kConfig.pod_union_phases and kConfig.get_pod_union_group_ranks() < kNumThreadsPerWarp) {
+            if constexpr ((kConfig.pod_union_phases or kConfig.pod_union_v4) and kConfig.get_pod_union_group_ranks() < kNumThreadsPerWarp) {
                 // EP32 的组边界在 warp 中间，独立计数前半 warp 的非空来源。
                 first_group_src_ranks = asc_reduce_add(thread_idx < kConfig.get_pod_union_group_ranks() ? nonempty : 0u);
             }
@@ -231,7 +262,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             }
             prefix += carry;
             carry = asc_shfl(prefix, kNumThreadsPerWarp - 1);
-            if constexpr (kConfig.pod_union_phases) {
+            if constexpr (kConfig.pod_union_phases or kConfig.pod_union_v4) {
                 constexpr uint32_t kGroupRanks = kConfig.get_pod_union_group_ranks();
                 if constexpr (kGroupRanks < kNumThreadsPerWarp) {
                     first_group_tokens = asc_shfl(prefix, kGroupRanks - 1);
@@ -244,16 +275,20 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 src_m_end_ptr[src_rank_idx] = prefix;
         }
         if (thread_idx == 0) {
-            if constexpr (kConfig.pod_union_phases) {
+            if constexpr (kConfig.pod_union_phases or kConfig.pod_union_v4) {
                 const bool own_first_group = rank_idx < kConfig.get_pod_union_group_ranks();
                 const uint32_t phase0_tokens = own_first_group ? first_group_tokens : carry - first_group_tokens;
                 const uint32_t phase0_sources = own_first_group ? first_group_src_ranks : num_src_ranks - first_group_src_ranks;
                 *kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx) = get_src_m_stride(phase0_tokens, phase0_sources);
                 *kWorkspace.expert_src_m_stride.get_ptr(buffer, kNumExpertsPerRank + local_expert_idx) =
                     get_src_m_stride(carry - phase0_tokens, num_src_ranks - phase0_sources);
-                const uint32_t phase0_blocks = kConfig.template get_routed_m_blocks<kLowLatency>(phase0_tokens);
-                contributed_phase0_blocks += phase0_blocks;
-                num_contributed_m_blocks += phase0_blocks + kConfig.template get_routed_m_blocks<kLowLatency>(carry - phase0_tokens);
+                if constexpr (kConfig.pod_union_phases) {
+                    const uint32_t phase0_blocks = kConfig.template get_routed_m_blocks<kLowLatency>(phase0_tokens);
+                    contributed_phase0_blocks += phase0_blocks;
+                    num_contributed_m_blocks += phase0_blocks + kConfig.template get_routed_m_blocks<kLowLatency>(carry - phase0_tokens);
+                } else {
+                    num_contributed_m_blocks += kConfig.template get_routed_m_blocks<kLowLatency>(carry);
+                }
             } else {
                 *kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx) = get_src_m_stride(carry, num_src_ranks);
                 num_contributed_m_blocks += kConfig.template get_routed_m_blocks<kLowLatency>(carry);

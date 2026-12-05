@@ -14,7 +14,22 @@
 | `v2` | 当前 AIV1 排空即可开始 |
 | `v3` | 同一 rank 的 32 个 AIV1 都排空才开始，零行 AIV1 也参与 |
 
-两版都允许不同 rank 的阶段交错。GMM2 ring 回绕等 `kCombineSent` 放行，阶段 0 的最后一个窗口可以在不足 16 blocks 时收口。路由元数据和小控制消息可以跨组，最终仍通过 Combine sentinel 发布全量结果，并按 top-k 槽顺序归约。
+各版都允许不同 rank 的阶段交错。GMM2 ring 回绕等 `kCombineSent` 放行，阶段 0 的最后一个窗口可以在不足 16 blocks 时收口。路由元数据和小控制消息可以跨组，最终仍通过 Combine sentinel 发布全量结果，并按 top-k 槽顺序归约。
+
+## V4 固定 M-block
+
+`union_sync='v4'` 保留全互拉时每个专家的 M-block 数量和每块有效行数。偶数专家按组内、跨组排源行，奇数专家反过来。相邻同组的纯块共用一个通信段，当前 AIV1 排空后切组。任意路由下，两个来源组的边界落在块内时，该块只分通信、不分 GEMM。
+
+以 EP64 balanced 的 rank 0 为例，表里的纯块序列用 V2 的旧块号对照。V4 timer 里的块号沿专家顺序重新编号。
+
+| BS | 每专家的原版块 | V4 通信顺序 |
+| --- | --- | --- |
+| 32 | 一块，有效 32 行 | 各块先填本组 16 行，再填跨组 16 行。凑齐块后算一次，跨组写回后补组内写回 |
+| 256 | 一块，有效 256 行 | 各块先填本组 128 行，再填跨组 128 行。凑齐块后算一次，跨组写回后补组内写回 |
+| 512 | 两块，各 256 行 | `M0 / M6 M7 / M1 M2 / M8 M9 / M3 M4 / M10 M11 / M5` |
+| 1024 | 四块，各 256 行 | `M0 M1 / M12…M15 / M2…M5 / M16…M19 / M6…M9 / M20…M23 / M10 M11` |
+
+混合段只在跨组行也写入后发布 `kDispatched`。跨组 Dispatch 和跨组 Combine 可按块重叠。跨组排空后补组内 Combine，两个组都写完才发布 `kCombineSent`。长混合段最多留一个 16-block 完成窗口，纯块保留原来的窗口回绕。V4 的跨组放行仍然以当前 AIV1 为单位。
 
 ## 启用
 
@@ -24,7 +39,7 @@
 sym = deep_gemm.SymmBuffer(
     group, num_experts, capacity, num_topk, hidden, intermediate_hidden,
     num_shared_experts=num_shared_experts, union_port_ids=rank_union_ports,
-    union_sync='v2',  # v3 等本 rank 的全部 AIV1
+    union_sync='v4',  # 保留原版 M-block，按相邻同组的块切换
 )
 sym.prepare_combine_urma(rank_hosts)
 deep_gemm.fp8_fp4_mega_moe(
@@ -38,7 +53,7 @@ deep_gemm.fp8_fp4_mega_moe(
 
 ## 从 EP64 runner 切换
 
-v2 和 v3 共用支持两种模式的 wheel。JIT 按模式分别编译并缓存 kernel。在协调节点上用同一个 `$WHEEL` 生成两个 run 目录。`$HOSTS` 是按 rank 顺序排列的 8 台主机地址，`PORT_ORDER` 是同一顺序下的 8 个物理 Union 端口 ID。每一项对应主机上的连续 8 个 rank。
+v2、v3 和 v4 共用支持这些模式的 wheel。JIT 按模式分别编译并缓存 kernel。在协调节点上用同一个 `$WHEEL` 生成两个 run 目录。`$HOSTS` 是按 rank 顺序排列的 8 台主机地址，`PORT_ORDER` 是同一顺序下的 8 个物理 Union 端口 ID。每一项对应主机上的连续 8 个 rank。
 
 ```bash
 python tests/run_dispatch_pair_ep64.py prepare "$RUN_V2" \

@@ -874,6 +874,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
 
     const auto routed_output = kWorkspace.routed.output.get_ptr(buffer);
+    bool lag_enabled = false;
 #if DEEP_GEMM_COMBINE_URMA
     static_assert(kLowLatency and layout::supports_combine_urma(kConfig.num_ranks));
     using JettyState = urma::State<kConfig.num_ranks>;
@@ -886,6 +887,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     const uint32_t batch_rows = num_tokens > 256 ? 32u : kCombineWqeRows;
     const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
     const uint32_t initial_urma_head = jetty_state->head;
+    const uint32_t initial_urma_completions = jetty_state->completions;
     const auto retire_urma = [&]() __aicore__ {
         comm::wait_until([&]() __aicore__ { return jetty.poll() == jetty_state->completions; },
                          [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
@@ -894,7 +896,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     const auto submit_urma = [&]() __aicore__ {
         if (jetty.num_written_wqes == 0)
             return;
-        jetty.checkpoint_last_write();
+        // 验证 V5 Lag 的多目标写回是否需要独立的 SQ completion 边界。
+        if (lag_enabled) {
+            jetty.append_checkpoint(jetty_state->head);
+            jetty.advance_checkpoint();
+        } else {
+            jetty.checkpoint_last_write();
+        }
         jetty.flush_stage();
         // 等 WQE DMA 完成，再敲 doorbell。单独的槽信用留给下一批 begin_stage。
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
@@ -909,7 +917,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     // 混合段三遍：组内只拉；跨组拉和写；最后补组内写。
     uint32_t v4_begin = 0, v4_end = 0, v4_group = 0, v4_pass = 0;
     bool v4_mixed = false;
-    bool lag_enabled = false;
     uint32_t lag_split = 0;
     auto lag_phase = layout::PodLagPhase::kD1;
     bool metadata_ready = false;
@@ -1556,8 +1563,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         submit_urma();
         retire_urma();
         wait<PIPE_MTE3, PIPE_S>(kCombineWqeDone);
-        // 这里每个 WQE 都是 WRITE，checkpoint 复用最后一笔，不额外占槽。
-        asc_store_dev(urma_rows + core_idx, jetty_state->committed_head - initial_urma_head);
+        uint32_t num_urma_rows = jetty_state->committed_head - initial_urma_head;
+        if (lag_enabled)
+            num_urma_rows -= jetty_state->completions - initial_urma_completions;
+        asc_store_dev(urma_rows + core_idx, num_urma_rows);
         asc_sync_data_barrier(DSB_DDR);
 #endif
         if constexpr (not kRMSNorm)

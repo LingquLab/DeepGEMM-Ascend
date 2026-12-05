@@ -113,8 +113,9 @@ def launch(args, output, code):
                     '--hidden', '5120', '--intermediate-hidden', '2304', '--num-experts', '384',
                     '--num-topk', '6', '--num-shared-experts', '1', '--activation-clamp', '10',
                     '--routing', args.routing, '--low-latency', str(args.low_latency), '--skip-baseline',
-                    '--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us),
                     '--num-tokens', *map(str, args.num_tokens)]
+            if os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
+                test += ['--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us)]
             if args.measure_timer:
                 test.append('--measure-timer')
             if args.timer or args.measure_timer:
@@ -295,7 +296,19 @@ def main():
                 and os.access(DEPLOYED_PYTHON, os.X_OK))
     if deployed:
         parser.set_defaults(hosts=DEPLOYED_HOSTS, python=DEPLOYED_PYTHON, env_file=str(deployed_env), port=47731)
+    restricted = os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') == '1'
+    if restricted:
+        # The installed workers accept only the original benchmark CLI. Select the
+        # clock experiment by its tracked test revision on every rank, including rank 0.
+        clock_file = Path(__file__).resolve().parents[1] / 'tests/ep64-clock-align.default'
+        default_clock = int(clock_file.read_text().strip())
+        parser.set_defaults(clock_align=default_clock)
     args = parser.parse_args()
+    if restricted:
+        if args.clock_align != default_clock or args.clock_align_lead_us != 200000 or args.measure_timer or args.low_latency != 1:
+            parser.error(f'This restricted EP64 snapshot runs LL=1, clock-align={default_clock}, '
+                         'lead=200000 us, without --measure-timer. Select the matching clock-on/off checkout.')
+        print(f'Restricted EP64 test snapshot: clock-align={default_clock}, lead=200000 us', flush=True)
     if (len(set(args.hosts)) != len(args.hosts) or args.num_processes < 1 or args.timeout <= 0 or
             not 0 < args.port < 65536 or any(bs <= 0 or (args.low_latency and bs > 4096) for bs in args.num_tokens) or
             384 % (len(args.hosts) * args.num_processes) or not Path(args.repo).is_absolute()):

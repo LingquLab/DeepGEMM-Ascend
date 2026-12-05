@@ -511,8 +511,9 @@ if __name__ == '__main__':
     parser.add_argument('--samples-dir', type=Path, help='write one msprof kernel duration per measured launch and rank')
     parser.add_argument('--measure-timer', action='store_true',
                         help='额外采集 10 轮预热、30 轮融合 task PMU 耗时，支持 timer 开关，默认关闭')
-    parser.add_argument('--clock-align', type=int, choices=[0, 1], default=0,
-                        help='算子前在当前 stream 调用 sleep-until-tick，默认关闭')
+    default_clock = int(Path(__file__).with_name('ep64-clock-align.default').read_text().strip())
+    parser.add_argument('--clock-align', type=int, choices=[0, 1], default=default_clock,
+                        help='算子前在当前 stream 调用 sleep-until-tick；默认值来自本测试快照')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000,
                         help='时钟对齐预留时间，默认 200000 us')
     parser.add_argument('--timer-dir', type=Path,

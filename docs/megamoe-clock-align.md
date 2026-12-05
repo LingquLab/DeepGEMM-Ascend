@@ -35,4 +35,4 @@ bash scripts/pull_and_run_megamoe_ep64.sh \
 
 ## EP64 部署
 
-本集成分支使用 develop/ep64-prof 的容器入口。运行 `bash scripts/launch_megamoe_ep64.sh --timer 1 --routing balanced --clock-align 1` 可在当前 checkout 上采集对齐打点。
+180 部署对远端 worker 使用固定命令格式。选择 `develop/ep64-prof-pr4` 测开启时钟对齐，选择 `develop/ep64-prof-pr4-clock-off` 测关闭。两个版本只在 `tests/ep64-clock-align.default` 中有差异，所有 rank 从各自的 Git 快照读取该值。在测试 checkout 运行 `bash scripts/launch_megamoe_ep64.sh --timer 1 --routing balanced` 即可。该部署使用 LL 模式、200000 微秒提前量和原生 timer；自定义提前量与额外的 `--measure-timer` 采样需使用支持这些参数的部署。

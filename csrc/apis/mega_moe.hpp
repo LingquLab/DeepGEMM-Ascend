@@ -158,7 +158,8 @@ static void fp8_fp4_mega_moe(
     const bool& fast_math,
     const std::optional<torch::Tensor>& rms_weight,
     const std::optional<float>& rms_eps,
-    const std::optional<bool>& low_latency
+    const std::optional<bool>& low_latency,
+    const std::optional<torch::Tensor>& timer
 ) {
     // Config checks
     const auto [rm, rn, rk] = recipe;
@@ -186,6 +187,16 @@ static void fp8_fp4_mega_moe(
                    sym_buffer_ptrs[rank_idx] == reinterpret_cast<int64_t>(sym_buffer.data_ptr()));
     DJ_HOST_ASSERT((y.scalar_type() == torch::kBFloat16 or y.scalar_type() == torch::kFloat32) and y.is_contiguous());
     DJ_HOST_ASSERT(y.device().type() == c10::DeviceType::PrivateUse1);
+
+    if (timer.has_value()) {
+        TORCH_CHECK(timer->dim() == 1 and timer->scalar_type() == torch::kInt64 and
+                    timer->numel() == AscendTimer::TOTAL_BUFFER_SIZE and timer->is_contiguous() and
+                    timer->device() == y.device() and reinterpret_cast<uintptr_t>(timer->data_ptr()) % 128 == 0,
+                    "MegaMoE timer requires an aligned contiguous int64 buffer of ",
+                    AscendTimer::TOTAL_BUFFER_SIZE, " elements on ", y.device(),
+                    " (rank=", rank_idx, ", protocol=", AscendTimer::TIMER_PROTOCOL_VERSION,
+                    "); allocate with deep_gemm.mega.timer.allocate_timer");
+    }
 
     if (rms_weight.has_value()) {
         DJ_HOST_ASSERT(rms_weight->dim() == 1 and rms_weight->size(0) == hidden);
@@ -228,6 +239,7 @@ static void fp8_fp4_mega_moe(
         .rms_weight = rms_weight.has_value() ? rms_weight->data_ptr() : nullptr,
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
+        .timer = timer.has_value() ? timer->data_ptr<int64_t>() : nullptr,
     });
 }
 
@@ -250,7 +262,8 @@ static void register_apis(py::module_& m) {
           py::arg("num_experts"), py::arg("num_topk"), py::arg("hidden"),
           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
-          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none());
+          py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
+          py::arg("timer") = py::none());
 }
 
 } // namespace deep_gemm::mega_moe

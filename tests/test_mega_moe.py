@@ -30,11 +30,14 @@ def check_output(output, combined, rms_weight=None, rms_eps=None):
     if rms_weight is not None and combined.dtype == output.dtype == torch.float32:
         torch.testing.assert_close(actual, ref, rtol=1e-5, atol=1e-6)
     diff = calc_diff(actual, ref)
-    assert diff < REFERENCE_DIFF_THRESHOLD, f'end-to-end output: diff={diff:.2e}'
+    if not diff < REFERENCE_DIFF_THRESHOLD:
+        raise AssertionError(f'end-to-end output: diff={diff:.2e}')
     token_diff = ((actual - ref).square().sum(dim=1) /
                   (actual.square() + ref.square()).sum(dim=1).clamp_min(1e-30))
     max_token_diff = token_diff.max().item() if output.size(0) else 0.0
-    assert max_token_diff < REFERENCE_DIFF_THRESHOLD, f'per-token output: max_diff={max_token_diff:.2e}'
+    if not max_token_diff < REFERENCE_DIFF_THRESHOLD:
+        raise AssertionError(f'per-token output: max_diff={max_token_diff:.2e}')
+    return diff, max_token_diff
 
 
 def make_npu_fp8(shape: tuple[int, ...], seed: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -305,6 +308,26 @@ def check_correctness(case, num_runs, low_latency=None):
         assert torch.equal(stats, expected_stats), 'cumulative expert counts differ'
 
 
+def check_once(case, args, rank, case_idx):
+    """Compare one fused forward with one reference forward on identical inputs."""
+    sync_before_forward(case.buffer.group)
+    case.y.fill_(float('nan'))
+    output = case.run_fused(low_latency=args.low_latency)
+    reference = case.run_baseline(synchronize_compile=True)
+    error = None
+    try:
+        diff, token_diff = check_output(output, reference, case.rms_weight, case.rms_eps)
+    except AssertionError as exc:
+        error = exc
+        print(f'Accuracy failure: rank={rank}, BS={output.size(0)}, {exc}', flush=True)
+    failed = torch.tensor([int(error is not None)], dtype=torch.int32, device=output.device)
+    dist.all_reduce(failed, group=case.buffer.group)
+    if failed.item():
+        raise AssertionError(f'BS={output.size(0)}: accuracy failed on {failed.item()} rank(s)') from error
+    report = dict(rank=rank, tokens_per_rank=output.size(0), diff=diff, max_token_diff=token_diff)
+    (args.samples_dir / f'case{case_idx:03d}_rank{rank:04d}_accuracy.json').write_text(json.dumps(report) + '\n')
+
+
 def sync_before_forward(group):
     if not int(os.getenv('EP_DISABLE_BARRIER_PROFILING', '0')):
         dist.all_reduce(torch.ones(1, device='npu', dtype=torch.float32), group=group)
@@ -366,9 +389,13 @@ def test(local_rank, args):
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
     if args.samples_dir is not None and num_ranks > 1:
         # The launcher supplies the option on node 0. Agree once before warmup.
-        policy = torch.tensor([args.flush_l2], dtype=torch.int32, device='npu')
+        policy = torch.tensor([args.flush_l2, int(args.check_once)], dtype=torch.int32, device='npu')
         dist.broadcast(policy, src=0, group=group)
-        args.flush_l2 = policy.item()
+        args.flush_l2, args.check_once = policy.cpu().tolist()
+    if args.check_once:
+        if num_ranks < 2:
+            raise ValueError('Single-round accuracy requires at least two ranks for the DeepEP reference')
+        args.samples_dir.mkdir(parents=True, exist_ok=True)
 
     def buffer_key(config):
         (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = config
@@ -391,7 +418,7 @@ def test(local_rank, args):
         num_max_tokens = capacity if capacity is not None else max(1, max(config[3] for config in configs))
         # Reuse weights and the reference communicator; rebuild fused views for each token count
         case = MegaMoECase(group, hidden, intermediate_hidden, num_experts, num_topk, num_max_tokens, shared,
-                           activation_clamp=clamp, with_baseline=not args.skip_baseline and num_ranks > 1,
+                           activation_clamp=clamp, with_baseline=(args.check_once or not args.skip_baseline) and num_ranks > 1,
                            base=base, routing=args.routing, rms_norm=args.rms_norm, rms_eps=args.rms_eps,
                            out_dtype=getattr(torch, args.out_dtype))
         def prepare(num_tokens):
@@ -428,6 +455,11 @@ def test(local_rank, args):
                 if local_rank == 0:
                     print(f'{config} | ', end='', flush=True)
                 prepare(num_tokens)
+                if args.check_once:
+                    check_once(case, args, rank, case_idx)
+                    if local_rank == 0:
+                        print('PASS', flush=True)
+                    continue
                 if not args.skip_correctness:
                     sync_before_forward(group)
                     if case_idx == 1 and case.rms_weight is not None:
@@ -515,6 +547,7 @@ if __name__ == '__main__':
                         help='default: low-latency path; use auto or 0 for other paths')
     parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
     parser.add_argument('--skip-correctness', action='store_true')
+    parser.add_argument('--check-once', action='store_true', help='compare one fused and one reference forward per case')
     parser.add_argument('--skip-prof', action='store_true')
     parser.add_argument('--samples-dir', type=Path, help='write one msprof kernel duration per measured launch and rank')
     parser.add_argument('--flush-l2', type=int, choices=(0, 1), default=1,
@@ -531,6 +564,8 @@ if __name__ == '__main__':
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     args = parser.parse_args()
+    if args.check_once and (args.samples_dir is None or args.timer_dir or args.measure_timer):
+        parser.error('--check-once requires --samples-dir and runs separately from timer profiling')
     if args.measure_timer and args.timer_dir is None and args.samples_dir is None:
         parser.error('--measure-timer requires --timer-dir or --samples-dir')
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'

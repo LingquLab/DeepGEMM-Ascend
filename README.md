@@ -183,6 +183,8 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 默认走 LL，使用 FP8 激活、FP4 路由专家权重、一个 FP8 共享专家、384 个路由专家、Top-6、H=5120、I=2304、clamp=10。
 一键脚本用 `--routing` 选择负载，支持 `balanced`（默认，按专家轮询）、`uniform`（均匀随机）和 `skew`（偏斜随机）。每 rank 的 token 数默认依次为 32、64、128、256、512、1024。
 
+用 `bash scripts/pull_and_run_megamoe_ep64.sh --check-once --routing uniform --bs 32 1024` 单独验证精度。每个 BS 在所有 rank 上使用相同的一组输入分别执行一次融合算子和一次仓内参考实现（含共享专家）。各节点的环境需要安装参考路径使用的 DeepEP 和 TileLang。输出整体 diff 和最大逐 token diff 均须小于 `5e-6`。全部通过后，主节点在 `accuracy.json` 中归档每个 BS、每个 rank 的结果。
+
 在希望归档结果的目录运行，脚本路径替换为实际 checkout 的绝对路径：
 
 ```bash

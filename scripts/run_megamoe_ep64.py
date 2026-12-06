@@ -116,7 +116,9 @@ def launch(args, output, code):
                     '--num-tokens', *map(str, args.num_tokens)]
             # Rank 0 broadcasts the sampling policy during setup. Deployed peers
             # accept the original worker CLI and need no additional arguments.
-            if node == 0 and args.timer == 0:
+            if node == 0 and args.check_once:
+                test.append('--check-once')
+            elif node == 0 and args.timer == 0:
                 test += ['--flush-l2', str(args.flush_l2)]
             if os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
                 test += ['--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us)]
@@ -196,6 +198,22 @@ def summarize_rank_samples(samples):
 
 def verify(args, output):
     world = len(args.hosts) * args.num_processes
+    if args.check_once:
+        rows = []
+        for case, bs in enumerate(args.num_tokens, 1):
+            local = []
+            for rank in range(world):
+                path = output / f'node{rank // args.num_processes:02d}' / f'case{case:03d}_rank{rank:04d}_accuracy.json'
+                report = json.loads(path.read_text())
+                if report['rank'] != rank or report['tokens_per_rank'] != bs:
+                    raise RuntimeError(f'Unexpected accuracy result in {path}')
+                local.append(report)
+            rows.extend(local)
+            print(f'BS={bs} routing={args.routing}: PASS {world}/{world} ranks, '
+                  f'max diff={max(r["diff"] for r in local):.2e}, '
+                  f'max token diff={max(r["max_token_diff"] for r in local):.2e}', flush=True)
+        (output / 'accuracy.json').write_text(json.dumps(rows, indent=2) + '\n')
+        return
     summary, timings, percentiles = [], [], []
     cache = f'  flush_l2={args.flush_l2}' if args.timer == 0 else ''
     print(f'EP{world}  LL={args.low_latency}  timer={args.timer}  routing={args.routing}{cache}', flush=True)
@@ -286,6 +304,8 @@ def main():
                         help='1: low-latency (default); 0: regular path')
     parser.add_argument('--num-tokens', '--bs', nargs='+', type=int, default=[32, 64, 128, 256, 512, 1024])
     parser.add_argument('--routing', choices=['balanced', 'uniform', 'skew'], default='balanced')
+    parser.add_argument('--check-once', action='store_true',
+                        help='run one accuracy comparison per BS instead of collecting performance')
     parser.add_argument('--flush-l2', type=int, choices=(0, 1),
                         help='timer 0: flush device L2 before every measured launch (default: 1)')
     parser.add_argument('--repo', default=str(Path(__file__).resolve().parents[1]), help='same absolute checkout path on every node')
@@ -311,7 +331,12 @@ def main():
         default_clock = int(clock_file.read_text().strip())
         parser.set_defaults(clock_align=default_clock)
     args = parser.parse_args()
-    if args.timer == 0 and args.flush_l2 is None:
+    if args.check_once:
+        if args.timer or args.measure_timer or args.flush_l2 is not None:
+            parser.error('--check-once runs separately from --timer 1, --measure-timer and --flush-l2')
+        if len(args.hosts) * args.num_processes < 2:
+            parser.error('--check-once requires at least two ranks for the DeepEP reference')
+    elif args.timer == 0 and args.flush_l2 is None:
         args.flush_l2 = 1
     elif args.timer == 1 and args.flush_l2 is not None:
         parser.error('--flush-l2 is only used with --timer 0')

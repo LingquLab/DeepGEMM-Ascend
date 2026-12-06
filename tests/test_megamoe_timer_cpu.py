@@ -3,6 +3,7 @@ from collections import Counter
 import csv
 import importlib.util
 import json
+import shutil
 from pathlib import Path
 import unittest
 from tempfile import TemporaryDirectory
@@ -49,12 +50,16 @@ class TimerTests(unittest.TestCase):
         runner = importlib.util.module_from_spec(runner_spec)
         runner_spec.loader.exec_module(runner)
         args = SimpleNamespace(hosts=['node0'], num_processes=2, num_tokens=[32],
-                               timer=0, measure_timer=True, clock_align=1)
+                               timer=0, measure_timer=True, clock_align=1, check_once=False,
+                               low_latency=1, routing='balanced', flush_l2=1)
         with TemporaryDirectory() as directory:
             output = Path(directory)
             case = output / 'node00/case001_bs32_shared1'
             case.mkdir(parents=True)
             for rank in range(2):
+                timeline = case / f'rank{rank:04d}_msprof'
+                timeline.mkdir()
+                (timeline / 'msprof_test.json').write_text('[{}]')
                 with (case / f'rank{rank:04d}_msprof.csv').open('w', newline='') as f:
                     writer = csv.writer(f)
                     writer.writerow(['iteration', 'duration_us'])
@@ -62,20 +67,25 @@ class TimerTests(unittest.TestCase):
                 clocks = dict(timer=0, clock_align=True,
                               samples=[dict(reference_cycle=1000+i) for i in range(30)])
                 (case / f'rank{rank:04d}_clock_samples.json').write_text(json.dumps(clocks))
-            runner.verify(args, output)
-            measured = json.loads((output / 'kernel_distributions.json').read_text())[0]
+            def verify_run(name):
+                run = output / name
+                shutil.copytree(output / 'node00', run / 'node00')
+                runner.verify(args, run)
+                return run
+
+            measured = json.loads((verify_run('valid') / 'kernel_distributions.json').read_text())[0]
             self.assertEqual(measured['timer'], 0)
             self.assertEqual(measured['rank_range_us']['p50'], 1.)
             path = case / 'rank0001_clock_samples.json'
             clocks['timer'] = 1
             path.write_text(json.dumps(clocks))
             with self.assertRaisesRegex(RuntimeError, 'configuration mismatch'):
-                runner.verify(args, output)
+                verify_run('wrong_mode')
             clocks['timer'] = 0
             clocks['samples'][0]['reference_cycle'] += 1
             path.write_text(json.dumps(clocks))
             with self.assertRaisesRegex(RuntimeError, 'clock reference mismatch'):
-                runner.verify(args, output)
+                verify_run('wrong_clock')
 
 
     def test_rank_range_uses_matching_iterations(self):

@@ -112,7 +112,8 @@ def launch(args, output, code):
             test = [args.python, 'tests/test_mega_moe.py', '--num-processes', str(args.num_processes),
                     '--hidden', '5120', '--intermediate-hidden', '2304', '--num-experts', '384',
                     '--num-topk', '6', '--num-shared-experts', '1', '--activation-clamp', '10',
-                    '--routing', args.routing, '--low-latency', str(args.low_latency), '--skip-baseline',
+                    '--routing', args.routing, '--low-latency', str(args.low_latency),
+                    '--combine-policy', args.combine_policy, '--skip-baseline',
                     '--num-tokens', *map(str, args.num_tokens)]
             if os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
                 test += ['--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us)]
@@ -280,6 +281,8 @@ def main():
                         help='1: low-latency (default); 0: regular path')
     parser.add_argument('--num-tokens', '--bs', nargs='+', type=int, default=[32, 64, 128, 256, 512, 1024])
     parser.add_argument('--routing', choices=['balanced', 'uniform', 'skew'], default='balanced')
+    parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
+                        help='select the EP64 Flash Combine backend automatically, or force MTE')
     parser.add_argument('--repo', default=str(Path(__file__).resolve().parents[1]), help='same absolute checkout path on every node')
     parser.add_argument('--env-file', help='absolute shell environment file available on every node')
     parser.add_argument('--python', default='python3', help='worker interpreter after environment setup')

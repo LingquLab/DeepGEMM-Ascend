@@ -126,7 +126,7 @@ class TimerTests(unittest.TestCase):
         case = SimpleNamespace(clock_align=Clock(), y=object(), rms_weight=None, rms_eps=None,
                                transformed_l1_weights=None, transformed_l2_weights=None,
                                transformed_shared_l1_weights=None, transformed_shared_l2_weights=None,
-                               buffer=None, activation_clamp=10)
+                               buffer=None, activation_clamp=10, combine_urma=False)
         case.run_fused = MethodType(scope['run_fused'], case)
         buffer = SimpleNamespace(zero_=lambda: events.append('zero'))
         self.assertIs(case.run_fused(timer=buffer, combine_urma=True), case.y)

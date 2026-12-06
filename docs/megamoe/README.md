@@ -1,0 +1,216 @@
+# MegaMoE 分步测试、时钟对齐与性能数据
+
+这组脚本用于运行完整 fused MegaMoE、单独观察 DeepEP dispatch/combine，以及分析每轮各 rank 的耗时分布。默认执行完整融合路径，时钟对齐默认关闭。
+
+本页记录已测的 **32p、BS32/rank** 数据：full 内部 combine 包络与独立 combine 各有960个正式样本。两组使用不同输入内容、就绪条件、计时边界和缓存策略，不能据此计算融合加速比。64p 已尝试但在基础通信初始化阶段失败，没有有效性能数据。
+
+## 环境与启动条件
+
+以下命令在已载入 CANN 环境的 **Linux 测试主机**上执行。先按[仓库安装说明](../../README.md#quick-start)编译安装当前版本的 DeepGEMM，保留匹配的源码、kernel 头文件与 `_C` 扩展。
+
+- 已验证的栈为 Ascend 950/A5、CANN 9.3.0、驱动25.1.rc5、Python3.12、torch2.12.0、torch_npu2.12.0.post2。
+- `dispatch/combine/dispatch-combine/baseline` 需要提供 `EPBuffer` 的 [DeepEP-Ascend](https://github.com/deepseek-ai/DeepEP-Ascend)。本次依赖固定 `4dfccac4fc345519427e1019557301c9e59e9c76`；只有包名为 `deep_ep` 不代表接口兼容。`baseline` 还需要兼容的 TileLang。
+- 多机入口由 `--hosts` 的第一台机器执行；每台默认使用八张卡。主节点需可非交互 SSH 登录其余节点，并可通过 SCP 收集文件；各节点须有兼容的环境，以及相同绝对路径的可写运行缓存。脚本分发主节点已提交的源码快照和扩展，远端无需另行切换 Git 分支。
+- 开始前确认所有参与卡空闲并取得约定的资源锁；单次空闲查询不代表持续独占。设置有界超时，失败后只清理本轮进程。
+- 下列示例针对普通宿主机入口。自动检测到 `/opt/deepgemm-ep64` 固定部署时会复用其 wrapper；旧的受限 wrapper 不接受新增分步参数。容器模式尚未建立本页性能结论。
+
+## 多机脚本使用方法
+
+在四台主机各使用八卡，即32p。将主机、仓库、环境文件和结果目录占位符替换为实际值；环境文件在各节点分别 source。
+
+```bash
+repo='/absolute/path/to/DeepGEMM-Ascend'
+env_file='/absolute/path/to/env.sh'
+results='/absolute/path/to/results'
+hosts=('<node0-ip>' '<node1-ip>' '<node2-ip>' '<node3-ip>')
+common=(--hosts "${hosts[@]}" --num-processes 8 --repo "$repo"
+        --env-file "$env_file" --python python3 --bs 32 --LL 1)
+entry="$repo/scripts/pull_and_run_megamoe_ep64.sh"
+mkdir -p "$results"
+cd "$results"
+
+# 完整融合链路，关闭时钟对齐，采集原有 PMU 耗时。
+bash "$entry" "${common[@]}" --op-mode full --timer 0 --clock-align 0
+
+# full：每轮开始前对齐，额外记录内部 combine 的30轮原生时间包络。
+bash "$entry" "${common[@]}" \
+  --op-mode full --timer 1 --measure-timer --measure-combine \
+  --clock-align 1 --align-mode at-first
+
+# 仅 dispatch；输入准备不计入该 API 区间。
+bash "$entry" "${common[@]}" \
+  --op-mode dispatch --clock-align 1 --align-mode dispatch
+
+# 仅 combine；在采样外先准备 dispatch handle 与 BF16 模拟专家输出。
+bash "$entry" "${common[@]}" \
+  --op-mode combine --clock-align 1 --align-mode combine
+
+# dispatch -> combine；两个通信 API 分别对齐，不执行专家 GEMM/SwiGLU。
+bash "$entry" "${common[@]}" \
+  --op-mode dispatch-combine --clock-align 1 --align-mode dispatch-combine
+
+# 原非融合链路，每个 API step 前都对齐。
+bash "$entry" "${common[@]}" \
+  --op-mode baseline --clock-align 1 --align-mode every
+```
+
+`pull_and_run_megamoe_ep64.sh` 会先执行 `git pull --ff-only`，再进入 launcher。需要固定提交复现时，先检出指定版本，将 `entry` 改为 `scripts/launch_megamoe_ep64.sh`，它使用同一 runner 而不主动拉取。运行前后记录 HEAD；多机打包只包括已提交文件。
+
+`--bs` 与 `--num-tokens` 等价。不传时，默认每 rank 依次运行32/64/128/256/512/1024六档。EP规模由 `主机数 × --num-processes` 决定，脚本名中的 ep64 不会强制使用64卡。`--port` 指定空闲的 rendezvous 端口，`--timeout` 控制每节点 worker 的秒级超时。
+
+### 本次32p数据的逐节点启动方式
+
+本次数据由编排器在四台主机并发启动下面的 worker 入口，模型和采样逻辑与集群脚本透传到的入口相同。每台的 `RANK` 分别为0～3；**这里 `WORLD_SIZE=4` 表示节点数**，脚本在每节点生成八个进程，形成32个全局 rank。
+
+```bash
+source '/absolute/path/to/env.sh'
+repo='/absolute/path/to/DeepGEMM-Ascend'
+results='/absolute/path/to/results'
+export MASTER_ADDR='<node0-ip>'
+export MASTER_PORT=49301
+export WORLD_SIZE=4
+export RANK=0  # 其余三台分别改为1、2、3。
+node=$(printf 'node%02d' "$RANK")
+worker_common=(--num-processes 8 --hidden 5120 --intermediate-hidden 2304
+               --num-experts 384 --num-topk 6 --num-tokens 32
+               --num-shared-experts 1 --activation-clamp 10 --routing balanced)
+
+python3 "$repo/tests/test_mega_moe.py" "${worker_common[@]}" \
+  --op-mode full --clock-align 1 --align-mode at-first \
+  --skip-baseline --skip-prof --timer-dir "$results/full/$node" \
+  --measure-timer --measure-combine
+
+# 上一组在所有节点结束后，再同步启动本组，并使用另一空闲端口。
+export MASTER_PORT=49311
+python3 "$repo/tests/test_mega_moe.py" "${worker_common[@]}" \
+  --op-mode combine --clock-align 1 --align-mode combine \
+  --samples-dir "$results/combine/$node"
+```
+
+多机 runner 会自动收集和汇总。直接启动 worker 时，先将四台机器的输出收集到同一个结果根目录，保持上述 `full/nodeNN`、`combine/nodeNN` 结构，再在主节点执行一次：
+
+```bash
+python3 - "$repo" "$results" <<'PY'
+import importlib.util
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+repo, results = map(Path, sys.argv[1:])
+spec = importlib.util.spec_from_file_location('megamoe_report', repo / 'scripts/run_megamoe_ep64.py')
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
+args = SimpleNamespace(hosts=['node0', 'node1', 'node2', 'node3'], num_processes=8,
+    num_tokens=[32], clock_align=1, low_latency=1, routing='balanced',
+    op_mode='full', align_mode='at-first', timer=1, measure_timer=True, measure_combine=True)
+runner.verify(args, results / 'full')
+args.op_mode, args.align_mode = 'combine', 'combine'
+args.timer, args.measure_timer, args.measure_combine = 0, False, False
+runner.verify_steps(args, results / 'combine')
+PY
+```
+
+此处 `hosts` 的四个标签只用于汇总时确定节点数，不会发起 SSH。full 核对会将 PMU timeline 归档到 `msprof_json`，因此不要重复执行同一次归档核对。下文提交的CSV和JSON为本次已经核对的结果。
+
+## 模式与开关
+
+| 参数 | 默认值 | 行为 |
+| --- | --- | --- |
+| `--op-mode` | `full` | 选择完整融合、非融合或通信 API 路径，见下表 |
+| `--clock-align` | `0` | 只接受0/1；0关闭所有对齐，1按 align-mode 校准并定时放行 |
+| `--align-mode` | `at-first` | 选择每轮调用链内的对齐位置，见下表 |
+| `--clock-align-lead-us` | `200000` | 跨 rank 校准后，为排队定时放行预留的微秒数 |
+| `--timer` | `0` | full 的原生打点开关；1导出第11次准备调用的 trace |
+| `--measure-timer` | 关闭 | full 额外做10轮预热与30轮正式 PMU 采样，支持 timer=0/1 |
+| `--measure-combine` | 关闭 | 记录 full 的30轮原生 combine 包络；必须同时指定 full、timer=1、measure-timer |
+
+| `--op-mode` | 正式采样内容 |
+| --- | --- |
+| `full` | 原始 `mega_moe_impl`：dispatch、routed/shared GEMM、SwiGLU/量化、combine 在同一 kernel 中流水执行 |
+| `dispatch` | DeepEP dispatch；采样外进行数据准备与校验 |
+| `combine` | DeepEP combine；采样外执行一次 dispatch，准备可复用 handle 与模拟输出 |
+| `dispatch-combine` | DeepEP dispatch、combine；两步之间按新接收布局准备模拟 BF16 输出，这段准备不计入两个 API 区间 |
+| `baseline` | dispatch → routed Linear1 → SwiGLU/量化 → Linear2 → shared Linear1 → SwiGLU/量化 → Linear2 → combine |
+
+shared 分支只在模型配置启用时存在。非融合模式当前使用 BF16 输出，不支持融合 timer/measure-timer、RMSNorm 或 FP32 输出。通信模式检查源 token、expert 归属、数据通道和归并；baseline 只采样，结果标为 `NOT_CHECKED`。
+
+| `--align-mode` | 每轮对齐位置 |
+| --- | --- |
+| `dispatch` | 仅 dispatch 前 |
+| `combine` | 仅 combine 前 |
+| `dispatch-combine` | dispatch、combine 各自之前 |
+| `every` | 每个被测 API step 前 |
+| `at-first` | 首个被测 step 前一次，每轮重新计数 |
+
+`--clock-align 0` 时以上位置均不产生校准或 sleep。目标 step 不存在时，不自动改为其他位置。例如 combine-only 的 at-first 对齐 combine，而 `--op-mode combine --align-mode dispatch` 没有匹配目标。full 只有一个 launch 边界，开启对齐时只接受 at-first/every，两者都在该 launch 前对齐；不能通过 Python 参数在融合 kernel 内插入阶段屏障。校准不等于普通 barrier，release 验证失败会报错。
+
+## 输入和计时边界
+
+本次 full 使用上游 DeepGEMM 的 SymmBuffer/HCCL 注册和 UBMEM peer 读写；独立 combine 使用 DeepEP，均未使用 TileXR 通信域。
+
+| 项目 | full 内部 combine | 独立 combine |
+| --- | --- | --- |
+| routed 数据 | 真实 Linear2 结果，包含此前在激活阶段施加的路由权重 | dispatch 收到的源 token 编码数据直接转换为 BF16，没有专家计算 |
+| shared 数据 | 真实 shared Linear2 结果 | 同形状全零 bias |
+| 输入就绪 | tile 随流水逐步产生，后续 tile/shared 结果可能仍在计算 | 全部提前准备，之后重复使用 |
+| 布局 | MegaMoE 内部 ring/combine_input 布局 | DeepEP expanded 布局 |
+| 计时 | 原生 timer：最早 push/reduce issue 至最晚 AIV output-sync 结束的包络 | 当前 stream 的 API event：起始 event 在对齐 sleep 之后 |
+| timer与缓存 | timer=1；PMU采样沿用默认逐轮 L2 flush/同步配置 | timer=0；分步路径不额外 flush L2 |
+
+逻辑形状、BF16数据类型、balanced路由配置和有效传输量相同，真实输入数值与就绪条件不同。full 包络包含等待、归并、输出排空及可能的重叠计算；独立 API 区间包含其内部操作和可能的 Host 提交间隙。两者均不是纯网络时间，也不能将并行 AIV 的耗时相加。更小的独立读数尚不能归因于数据数值，当前也没有拆分各因素的贡献。
+
+## 已测32p数据
+
+采样代码版本：`e4013a6`；运行时三个 Python 文件已与该提交核对。32p使用四台主机各设备0～7，模型 H/I=5120/2304、E384、top-k6、shared1、balanced、clamp10、BF16输出，BS32/rank，共1024个原始token。两组均开启 clock-align，lead=200000微秒；每组10轮预热、30轮正式采样，共32×30=960个正式样本，保留所有慢样本。采样期间按10秒配置保持占用轮询。
+
+full 在正式测量流程前另有10次准备和第11次原生 trace 导出；本页统计只取后续 PMU 测量流程的30轮正式样本。
+
+| 通信字段 | 本次口径 |
+| --- | --- |
+| 模型input/token | FP8数据5120B＋scale160B，共5280B；路由索引/权重另72B |
+| combine有效数据/route | BF16专家输出10240B，不含协议元数据；shared结果留在本rank |
+| peer与方向 | 每rank31个远端peer；496个无向卡对、992个有向逻辑传输方向 |
+| 并发 | 同轮各rank并发，包含双向传输；同时在途方向数未采集 |
+| 每peer数据 | 按路由配置计算每方向6行，即61440B/forward；不是抓包结果 |
+| AIV/卡 | full启动64个AIV lane；timer观测push活跃16、reduce活跃32，角色有重叠，不能相加；独立算子实际AIV数量未采集 |
+| CCU payload、Loop、MS、bank | 被测combine数据路径不直接使用CCU，均不适用 |
+| 每peer带宽 | 未采集，不由本地计时推算逐peer带宽 |
+
+全部 rank/iteration 样本的耗时分布，单位为微秒：
+
+| 指标 | Min | P50 | P95 | Max |
+| --- | ---: | ---: | ---: | ---: |
+| full / at-first：内部combine原生包络 | 61.545 | 63.361 | 64.492 | 67.206 |
+| combine / combine：DeepEP API event | 42.109 | 45.691 | 48.402 | 50.440 |
+| full整kernel PMU，含原生timer开销 | 108.388 | 110.287 | 112.134 | 114.663 |
+
+按组内相同 iteration 计算的跨rank `max-min` 极差，单位为微秒：
+
+| 指标 | Min | P50 | P95 | Max |
+| --- | ---: | ---: | ---: | ---: |
+| full内部combine | 1.344 | 2.105 | 2.571 | 2.738 |
+| 独立combine | 1.885 | 3.679 | 4.425 | 4.474 |
+
+两组独立运行，不能按跨组 iteration 编号配成同一批调用。P50读数相差约17.67微秒，但输入、就绪时刻、实现、timer和L2条件不同，不构成同条件性能回退或加速结论。
+
+原始数据：[1920行样本CSV](results/32p-bs32-samples.csv)、[完整摘要JSON](results/32p-bs32-summary.json)、[运行文件版本核对](results/32p-source.json)。CSV的 `full` 行表示原生combine包络，`combine` 行表示独立API event；duration_us单位为微秒。
+
+## 结果文件与验证范围
+
+多机 runner 在启动目录创建 `megamoe_ep<实际rank数>_timer<0或1>_...`，并保存：
+
+| 文件 | 内容 |
+| --- | --- |
+| `config.json`、`code_sync.json`、`package.log` | 参数、实际提交/分发状态、扩展准备日志 |
+| `nodeNN.log`、`nodeNN/case.../rankXXXX_msprof.csv` | 节点日志及每rank正式PMU样本 |
+| `rankXXXX_timer.csv/.json` | full原生v3打点和可选共同参考时钟 |
+| `rankXXXX_clock_samples.json` | full正式采样的逐轮clock记录 |
+| `rankXXXX_combine_samples.json`、`combine_distributions.json` | full内部combine的逐轮包络与跨rank分布 |
+| `rankXXXX_steps.json`、`step_distributions.json` | 非融合/通信API逐轮event耗时与对齐位置、分布 |
+| `kernel_distributions.json`、`rank_max_percentiles.csv` | full测量模式的kernel分布，或默认timer=0的逐轮最慢rank分位数 |
+
+已完成的硬件验证：16p的8组分步/对齐矩阵；原脚本16p通信组合六档；32p BS32的上述两组。32p各节点退出0、时钟记录核对通过，独立combine通过数据与归并校验；full默认skip-baseline，没有建立32p完整数学参考对照。日志中的 `SKIP` 对应旧correctness/常规prof开关，timer/measure-timer仍实际运行。
+
+64p尝试在SymmBuffer/HCCL barrier阶段失败；官方64p AIV-only基线的通信域创建返回retcode4并超时。没有64p耗时数据，32p通过不能唯一归因或解释该故障。32p数据也不覆盖本轮六档容量、RMSNorm、FP32、容器或TileXR后端。
+
+校准协议与原生打点细节见[时钟对齐说明](../megamoe-clock-align.md)。

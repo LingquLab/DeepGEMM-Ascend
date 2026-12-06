@@ -162,6 +162,8 @@ MQA scoring for the DeepSeek Lightning Indexer. The kernel is FIX-pipe bound rat
 
 推理模型可以从本分支安装 `deep_gemm_pod`，并保留已有的 `deep_gemm`。路由专家的 A8W4/A4W4 选择、mHC 输出和 LL Combine 配置见[推理模型替换 MegaMoE 指南](docs/megamoe-pod-inference.md)。
 
+通信分步测试、五种时钟对齐位置、32p使用示例与性能原始样本，见 [MegaMoE 使用及性能 README](docs/megamoe/README.md)。
+
 Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked over EP8 with top-k=6 (each token routed to 6 experts) and one shared expert; all values are averaged across 8 ranks.
 
 | #Experts | Hidden | Intermediate | Tokens | Latency (us) | Computation (TFLOPS) | Memory bandwidth (GB/s) | Communication bandwidth (GB/s) |

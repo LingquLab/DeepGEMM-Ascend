@@ -1,3 +1,5 @@
+# Copyright (c) 2026, DeepGEMM Ascend contributors.
+# 构造 MegaMoE 输入并验证融合/非融合路径；各 rank 在退出时释放自己的通信 buffer。
 import argparse
 from functools import partial
 import importlib.util
@@ -18,6 +20,7 @@ from deep_gemm.mega.clock_align import ClockAlign
 from deep_gemm.testing import bench_msprof
 from deep_gemm.testing.envs import dist_print, init_dist
 from utils import calc_diff
+from megamoe_steps import ALIGN_MODES, OP_MODES
 
 
 # DeepEP rounds rank partials to BF16; MegaMoE keeps the full sum in FP32
@@ -207,21 +210,22 @@ class MegaMoECase:
             low_latency=low_latency, timer=timer, combine_urma=combine_urma, before_launch=before_launch)
         return out
 
-    def run_baseline(self, synchronize_compile=False):
+    def run_baseline(self, synchronize_compile=False, step_runner=None):
         buffer = self.buffer
+        step = step_runner.run if step_runner is not None else lambda name, fn, *a, **kw: fn(*a, **kw)
         # Dispatch -> Linear1 -> SwiGLU -> Linear2 -> combine, without communication overlap
         # Allocate actual padded receive rows instead of the EP-scaled worst-case capacity
-        recv_x, _, recv_topk_weights, handle, _ = self.ep_buffer.dispatch(
+        recv_x, _, recv_topk_weights, handle, _ = step('dispatch', self.ep_buffer.dispatch,
             self.x, topk_idx=self.topk_idx, topk_weights=self.topk_weights,
             num_experts=buffer.num_experts, expert_alignment=self.alignment,
             do_cpu_sync=True, do_expand=True, do_zero_padding=True, use_tma_aligned_col_major_sf=True)
         layout = handle.psum_num_recv_tokens_per_expert
         l1_y = torch.empty((recv_x[0].size(0), 2 * buffer.intermediate_hidden), dtype=torch.bfloat16, device='npu')
-        deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
+        step('routed-linear1', deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous,
             recv_x, self.l1_weights, l1_y, layout, recipe=(1, 1, 32), use_psum_layout=True)
-        l2_x = self.swiglu(l1_y, psum_num_tokens_per_expert=layout, topk_weights=recv_topk_weights)
+        l2_x = step('routed-swiglu', self.swiglu, l1_y, psum_num_tokens_per_expert=layout, topk_weights=recv_topk_weights)
         l2_y = torch.empty((recv_x[0].size(0), buffer.hidden), dtype=torch.bfloat16, device='npu')
-        deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
+        step('routed-linear2', deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous,
             l2_x, self.l2_weights, l2_y, layout, recipe=(1, 1, 32), use_psum_layout=True)
 
         shared_y = None
@@ -229,15 +233,15 @@ class MegaMoECase:
             shared_l1_y = torch.empty((self.y.size(0), 2 * buffer.num_shared_experts * buffer.intermediate_hidden),
                                       dtype=torch.bfloat16, device='npu')
             shared_y = torch.empty_like(self.y, dtype=torch.bfloat16)
-            deep_gemm.fp8_gemm_nt(self.x, self.shared_l1_weights, shared_l1_y, recipe=(1, 1, 32))
-            shared_l2_x = self.swiglu(shared_l1_y)
-            deep_gemm.fp8_gemm_nt(shared_l2_x, self.shared_l2_weights, shared_y, recipe=(1, 1, 32))
+            step('shared-linear1', deep_gemm.fp8_gemm_nt, self.x, self.shared_l1_weights, shared_l1_y, recipe=(1, 1, 32))
+            shared_l2_x = step('shared-swiglu', self.swiglu, shared_l1_y)
+            step('shared-linear2', deep_gemm.fp8_gemm_nt, shared_l2_x, self.shared_l2_weights, shared_y, recipe=(1, 1, 32))
         # Join ranks after cold compilation before DeepEP combine
         if synchronize_compile:
             torch.npu.synchronize()
             dist.barrier(self.reference_group)
         # DeepEP adds shared output during its FP32 combine accumulation
-        return self.ep_buffer.combine(l2_y, handle=handle, bias=shared_y)[0]
+        return step('combine', self.ep_buffer.combine, l2_y, handle=handle, bias=shared_y)[0]
 
     def destroy(self):
         if self.ep_buffer is not None:
@@ -370,6 +374,9 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, timer=None, sa
 
 def test(local_rank, args):
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
+    if args.op_mode != 'full':
+        from megamoe_communication import test_steps
+        return test_steps(rank, num_ranks, group, args, MegaMoECase, make_topk)
 
     def select_policy(config):
         (hidden, intermediate), experts, topk, tokens, shared, _, _ = config
@@ -552,6 +559,10 @@ if __name__ == '__main__':
     default_clock = int(Path(__file__).with_name('ep64-clock-align.default').read_text().strip())
     parser.add_argument('--clock-align', type=int, choices=[0, 1], default=default_clock,
                         help='算子前在当前 stream 调用 sleep-until-tick；默认值来自本测试快照')
+    parser.add_argument('--align-mode', choices=ALIGN_MODES, default='at-first',
+                        help='对齐位置：dispatch/combine/dispatch-combine/every/at-first；默认每轮首次 step，clock-align=0 时不对齐')
+    parser.add_argument('--op-mode', choices=OP_MODES, default='full',
+                        help='full 为原融合链路；baseline 为非融合八步；其他模式仅测指定通信 API，默认 full')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000,
                         help='时钟对齐预留时间，默认 200000 us')
     parser.add_argument('--timer-dir', type=Path,
@@ -563,6 +574,12 @@ if __name__ == '__main__':
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     args = parser.parse_args()
+    if args.op_mode == 'full' and args.clock_align and args.align_mode not in ('at-first', 'every'):
+        parser.error('融合 kernel 没有独立 dispatch/combine 边界；请使用 baseline 或通信 op-mode')
+    if args.op_mode != 'full' and (args.timer_dir or args.measure_timer):
+        parser.error('分步模式使用 stream event 计时，不支持融合 kernel 的 timer/measure-timer')
+    if args.op_mode != 'full' and (args.rms_norm or args.out_dtype != 'bfloat16'):
+        parser.error('分步模式当前仅支持 BF16 输出，且不执行 RMSNorm')
     if args.measure_timer and args.timer_dir is None and args.samples_dir is None:
         parser.error('--measure-timer requires --timer-dir or --samples-dir')
     if args.profile_timer and args.skip_prof:

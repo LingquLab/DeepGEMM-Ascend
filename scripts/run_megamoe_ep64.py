@@ -1,4 +1,5 @@
-"""Launch the Flash LL benchmark from node 0 and collect every rank's results there."""
+# Copyright (c) 2026, DeepGEMM Ascend contributors.
+"""从首节点启动 MegaMoE 融合或分步测试，汇总各 rank 的耗时与对齐记录。"""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import csv
@@ -11,6 +12,9 @@ import signal
 import subprocess
 import sys
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
+from megamoe_steps import ALIGN_MODES, OP_MODES
 
 
 HOSTS = ['141.61.54.180', '141.61.54.176', '141.61.54.172', '141.61.54.168',
@@ -78,6 +82,8 @@ def prepare_code(args, output):
         # Catch a worker ABI/environment mismatch before any rank enters the collective.
         check_import = ('import pathlib, deep_gemm; '
                         'assert pathlib.Path(deep_gemm._C.__file__).resolve().parent == pathlib.Path.cwd() / "deep_gemm"')
+        if args.op_mode != 'full':
+            check_import += '; import deep_ep; assert hasattr(deep_ep, "EPBuffer"), "需要提供 EPBuffer 的 DeepEP-Ascend"'
         check = (f'cd {shlex.quote(str(snapshot))} && ' + 'export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" && '
                  + shlex.join([args.python, '-c', check_import]))
         if args.env_file:
@@ -118,7 +124,8 @@ def launch(args, output, code):
             if args.combine_policy != 'auto':
                 test += ['--combine-policy', args.combine_policy]
             if os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
-                test += ['--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us)]
+                test += ['--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us),
+                         '--align-mode', args.align_mode, '--op-mode', args.op_mode]
             if args.measure_timer:
                 test.append('--measure-timer')
             if args.timer or args.measure_timer:
@@ -194,6 +201,8 @@ def summarize_rank_samples(samples):
 
 
 def verify(args, output):
+    if getattr(args, 'op_mode', 'full') != 'full':
+        return verify_steps(args, output)
     world = len(args.hosts) * args.num_processes
     summary, timings, percentiles = [], [], []
     print(f'EP{world}  LL={args.low_latency}  timer={args.timer}  routing={args.routing}', flush=True)
@@ -273,6 +282,72 @@ def verify(args, output):
             writer.writerows(percentiles)
 
 
+def verify_steps(args, output):
+    world = len(args.hosts) * args.num_processes
+    summaries = []
+    for case, bs in enumerate(args.num_tokens, 1):
+        by_step = {}
+        references = None
+        for rank in range(world):
+            path = (output / f'node{rank // args.num_processes:02d}' /
+                    f'case{case:03d}_bs{bs}_shared1' / f'rank{rank:04d}_steps.json')
+            data = json.loads(path.read_text())
+            if (data['rank'] != rank or data['world_size'] != world or data['op_mode'] != args.op_mode or
+                    data['align_mode'] != args.align_mode or data['clock_align'] != bool(args.clock_align) or
+                    data['timing'] != 'npu_stream_event' or data['tokens_per_rank'] != bs or
+                    data['warmups'] != 10 or data['measured'] != 30):
+                raise RuntimeError(f'Step measurement configuration mismatch: {path}')
+            if args.op_mode != 'baseline' and data['correctness'] != 'PASS':
+                raise RuntimeError(f'Communication correctness failed: {path}')
+            if args.op_mode == 'baseline':
+                names = ['dispatch', 'routed-linear1', 'routed-swiglu', 'routed-linear2',
+                         'shared-linear1', 'shared-swiglu', 'shared-linear2', 'combine']
+            elif args.op_mode == 'dispatch-combine':
+                names = ['dispatch', 'combine']
+            else:
+                names = [args.op_mode]
+            samples = data['samples']
+            if [row['iteration'] for row in samples] != list(range(1, 31)):
+                raise RuntimeError(f'Expected 30 ordered step samples: {path}')
+            rank_refs = []
+            rank_steps = {name: [] for name in names + ['selected-step-sum']}
+            for row in samples:
+                if [step['step'] for step in row['steps']] != names:
+                    raise RuntimeError(f'Step order mismatch: {path}')
+                refs = []
+                for index, step in enumerate(row['steps']):
+                    name = step['step']
+                    aligned = bool(args.clock_align) and (args.align_mode == 'every' or
+                        args.align_mode == 'at-first' and index == 0 or args.align_mode == name or
+                        args.align_mode == 'dispatch-combine' and name in ('dispatch', 'combine'))
+                    info = step['clock_alignment']
+                    if aligned:
+                        if not info or 'release_skew_cycles' not in info:
+                            raise RuntimeError(f'Missing step clock alignment: {path}, {name}')
+                        refs.append((name, info['reference_cycle']))
+                    elif info is not None:
+                        raise RuntimeError(f'Unexpected step clock alignment: {path}, {name}')
+                    duration = step['duration_us']
+                    if not math.isfinite(duration) or duration <= 0:
+                        raise RuntimeError(f'Invalid step duration: {path}, {name}')
+                    rank_steps[name].append(duration)
+                total = row['selected_step_sum_us']
+                if not math.isclose(total, sum(step['duration_us'] for step in row['steps']), rel_tol=1e-9):
+                    raise RuntimeError(f'Step sum mismatch: {path}')
+                rank_steps['selected-step-sum'].append(total)
+                rank_refs.append(refs)
+            if references is not None and references != rank_refs:
+                raise RuntimeError(f'Cross-rank step clock reference mismatch: {path}')
+            references = rank_refs
+            for name, durations in rank_steps.items():
+                by_step.setdefault(name, []).append(durations)
+        summaries.append(dict(tokens_per_rank=bs, ranks=world, timing='npu_stream_event',
+            op_mode=args.op_mode, clock_align=bool(args.clock_align), align_mode=args.align_mode,
+            steps={name: summarize_rank_samples(values) for name, values in by_step.items()}))
+        print(f'{args.op_mode}: BS={bs}, {world}/{world} rank 的 30 轮分步结果核对通过', flush=True)
+    (output / 'step_distributions.json').write_text(json.dumps(summaries, indent=2) + '\n')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--timer', type=int, choices=[0, 1], default=0,
@@ -288,10 +363,12 @@ def main():
     parser.add_argument('--repo', default=str(Path(__file__).resolve().parents[1]), help='same absolute checkout path on every node')
     parser.add_argument('--env-file', help='absolute shell environment file available on every node')
     parser.add_argument('--python', default='python3', help='worker interpreter after environment setup')
-    clock_file = Path(__file__).resolve().parents[1] / 'tests/ep64-clock-align.default'
-    default_clock = int(clock_file.read_text().strip())
-    parser.add_argument('--clock-align', type=int, choices=[0, 1], default=default_clock,
-                        help=f'融合算子前对齐设备时钟，覆盖性能采样和 timer trace，默认 {default_clock}')
+    parser.add_argument('--clock-align', type=int, choices=[0, 1], default=0,
+                        help='融合算子前 sleep-until-tick，覆盖性能采样和timer trace；默认0关闭，传1开启')
+    parser.add_argument('--align-mode', choices=ALIGN_MODES, default='at-first',
+                        help='对齐位置；at-first 每轮调用链首次 step 前一次；clock-align=0 时全部关闭')
+    parser.add_argument('--op-mode', choices=OP_MODES, default='full',
+                        help='full 原融合链路（默认）；baseline 非融合八步；dispatch/combine/dispatch-combine 仅测通信 API')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000, help='对齐预留时间，默认 200000 us')
     parser.add_argument('--measure-timer', action='store_true',
                         help='额外采集 30 轮融合 task PMU 耗时与每轮 rank 极差，支持 timer=0/1，默认关闭')
@@ -303,10 +380,18 @@ def main():
     if deployed:
         parser.set_defaults(hosts=DEPLOYED_HOSTS, python=DEPLOYED_PYTHON, env_file=str(deployed_env), port=47731)
     restricted = os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') == '1'
-    args = parser.parse_args()
     if restricted:
-        # 受限 SSH 的 worker 从打包快照读取时钟默认值。
-        if args.clock_align != default_clock or args.clock_align_lead_us != 200000 or args.measure_timer or args.low_latency != 1:
+        clock_file = Path(__file__).resolve().parents[1] / 'tests/ep64-clock-align.default'
+        default_clock = int(clock_file.read_text().strip())
+        parser.set_defaults(clock_align=default_clock)
+    args = parser.parse_args()
+    if args.op_mode == 'full' and args.clock_align and args.align_mode not in ('at-first', 'every'):
+        parser.error('融合 kernel 没有独立 dispatch/combine 边界；请使用 baseline 或通信 op-mode')
+    if args.op_mode != 'full' and (args.timer or args.measure_timer):
+        parser.error('分步模式使用 stream event 计时，不支持融合 timer/measure-timer')
+    if restricted:
+        if (args.clock_align != default_clock or args.clock_align_lead_us != 200000 or args.measure_timer or
+                args.low_latency != 1 or args.op_mode != 'full' or args.align_mode != 'at-first'):
             parser.error(f'This restricted EP64 snapshot runs LL=1, clock-align={default_clock}, '
                          'lead=200000 us, without --measure-timer. Select the matching clock-on/off checkout.')
         print(f'Restricted EP64 test snapshot: clock-align={default_clock}, lead=200000 us', flush=True)

@@ -30,7 +30,7 @@ class TestDispatchPairRun(unittest.TestCase):
                                      timeout=60, union_sync=sync, union_port_order=ports)
                     runner.prepare(args)
                     manifest = runner.read(args.run / "manifest.json")
-                    self.assertEqual(manifest["wheel"], str(wheel))
+                    self.assertEqual(manifest["wheel"], str(wheel.resolve()))
                     self.assertEqual(manifest["wheel_sha"], "shared")
                     self.assertEqual(manifest["union_sync"], sync)
                     self.assertEqual(manifest["union_port_ids"], [p for p in ports for _ in range(8)])

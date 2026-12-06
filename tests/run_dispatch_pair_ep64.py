@@ -27,7 +27,8 @@ NODES, LOCAL = 8, 8
 ROW_BYTES = 5120 * 2
 FILES = ("run_dispatch_pair_ep64.py", "test_mega_moe.py", "utils.py")
 SOURCE_PATHS = ("mega/timer.py", "mega/inference.py", *(f"include/deep_gemm/{name}.hpp" for name in
-                 ("dispatch_pair", "mega_moe", "mega_moe_timer", "mega_moe_timer_device", "comm/urma")))
+                 ("dispatch_pair", "mega_moe", "mega_moe_timer", "mega_moe_timer_device", "simd/mega_moe",
+                  "comm/urma", "comm/combine_qp_layout")))
 
 
 def need(ok, msg):

@@ -35,7 +35,7 @@ class FlashCombinePolicyTests(unittest.TestCase):
                 else:
                     assert base.capacity >= capacity
 
-            def prepare_combine_urma(self, hosts):
+            def prepare_combine_urma(self, hosts, *, ports='auto'):
                 prepared.append((self.sync, tuple(hosts)))
                 if self.sync:
                     assert self.port_ids == hosts
@@ -72,7 +72,7 @@ class FlashCombinePolicyTests(unittest.TestCase):
                 (case.tokens, case.buffer.sync, case.combine_urma)))
         exec(compile(ast.Module(body=[main], type_ignores=[]), 'test_mega_moe.py', 'exec'), scope)
         args = SimpleNamespace(
-            num_processes=8, low_latency=True, combine_policy='auto', profile_timer=False, timer_dir=None, op_mode='full',
+            num_processes=8, low_latency=True, combine_policy='auto', urma_ports='auto', profile_timer=False, timer_dir=None, op_mode='full',
             clock_align=False, skip_baseline=True, routing='uniform', rms_norm=False, rms_eps=None,
             out_dtype='bf16', skip_correctness=True, skip_prof=False, samples_dir=None,
             skip_baseline_timing=True, measure_timer=False,

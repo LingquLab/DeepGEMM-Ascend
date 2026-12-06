@@ -413,7 +413,8 @@ def test(local_rank, args):
             num_shared_experts=shared, union_sync=union_sync,
             union_port_ids=rank_hosts if union_sync else None)
         if any(policies[config].combine_urma for config in layout_configs):
-            urma_counters[union_sync] = base.prepare_combine_urma(None if num_ranks == args.num_processes else rank_hosts)
+            urma_counters[union_sync] = base.prepare_combine_urma(
+                None if num_ranks == args.num_processes else rank_hosts, ports=args.urma_ports)
         bases[union_sync] = base
     timer = allocate_timer(next(iter(bases.values())).buffer.device) if args.profile_timer or args.timer_dir is not None else None
     clock_align = ClockAlign(group, args.clock_align_lead_us) if args.clock_align else None
@@ -510,6 +511,8 @@ def test(local_rank, args):
                             rank=rank, world_size=num_ranks, tokens_per_rank=num_tokens,
                             routed_blocks=case.buffer._no_dispatch.blocks,
                             combine_backend=policies[case_config].backend,
+                            urma_ports=args.urma_ports,
+                            urma_info=case.buffer.handle.combine_urma_info if rows is not None else None,
                             clock_align=bool(clock_align), align_mode=args.align_mode,
                             urma_expected_rows=expected_rows if rows is not None else None,
                             full_urma_rows=reference_urma_rows, no_dispatch_urma_rows=urma_samples,
@@ -562,7 +565,10 @@ def test(local_rank, args):
                                 measured_clocks.append(None)
                             if args.measure_combine and len(measured_clocks) > 10:
                                 combine_samples.append(dict(iteration=len(measured_clocks) - 10,
-                                    clock_alignment=measured_clocks[-1], **collect_combine_sample(timer, rank)))
+                                    clock_alignment=measured_clocks[-1],
+                                    urma_rows=urma_counters[policies[case_config].union_sync].cpu().tolist()
+                                        if case.combine_urma else None,
+                                    **collect_combine_sample(timer, rank)))
 
                         # 同名融合 task 的主 PMU duration 包括尾部 flush，排除 sleep/校准。
                         sample = trace_dir / f'rank{rank:04d}_msprof.csv'
@@ -614,6 +620,8 @@ if __name__ == '__main__':
                         help='default: low-latency path; use auto or 0 for other paths')
     parser.add_argument('--combine-policy', choices=('auto', 'mte', 'urma-v0'), default='auto',
                         help='auto按EP64/BS选后端（默认）；mte固定MTE；urma-v0显式选择无POD的URMA，要求EP8/16/32/64且LL=1或auto')
+    parser.add_argument('--urma-ports', choices=('auto', '6', '6+2'), default='auto',
+                        help='auto保留上游端点策略（默认）；6仅使用6口；6+2将AIV按3:1分配给6口与2口；仅用于URMA')
     parser.add_argument('--num-correctness-tests', type=int, default=10,
                         help='full重复校验次数，0跳过；no-dispatch在同一输入上重复，默认10且至少3轮')
     parser.add_argument('--skip-correctness', action='store_true')
@@ -641,6 +649,8 @@ if __name__ == '__main__':
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     args = parser.parse_args()
+    if args.urma_ports != 'auto' and (args.combine_policy != 'urma-v0' or args.op_mode not in FUSED_MODES):
+        parser.error('--urma-ports 6/6+2 需要 full/no-dispatch 与 --combine-policy urma-v0')
     if args.combine_policy == 'urma-v0' and args.op_mode not in FUSED_MODES:
         parser.error('--combine-policy urma-v0 仅用于 full/no-dispatch 融合路径')
     if args.measure_combine and (args.op_mode not in FUSED_MODES or not args.timer_dir or not args.measure_timer):

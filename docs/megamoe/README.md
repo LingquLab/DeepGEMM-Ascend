@@ -122,6 +122,7 @@ PY
 | 参数 | 默认值 | 行为 |
 | --- | --- | --- |
 | `--op-mode` | `full` | 选择完整融合、非融合或通信 API 路径，见下表 |
+| `--urma-ports` | `auto` | auto保留上游端点选择；6固定6口端点；6+2固定两端点并按3:1分配AIV，需urma-v0 |
 | `--combine-policy` | `auto` | auto沿用上游EP64/BS策略；mte固定MTE；urma-v0固定无POD的URMA v0 |
 | `--clock-align` | `0` | 只接受0/1；0关闭所有对齐，1按 align-mode 校准并定时放行 |
 | `--align-mode` | `at-first` | 选择每轮调用链内的对齐位置，见下表 |
@@ -198,6 +199,28 @@ Python API先集体调用 `sym_buffer.prepare_combine_urma(rank_hosts)`，使用
 公共配置为H5120/I2304、E384、topk6、shared1、clamp10、balanced、LL1、BF16、RMSNorm关闭、CANN9.3.0/驱动25.1.rc5/torch2.12.0。每rank的BS32跨主机URMA写回为96行，BS1024为3072行；每行10240B，均为正确性诊断，未测本轮带宽或正式性能。合计3376次rank重放全部通过。[3536行逐lane原始计数CSV](results/16p-no-dispatch-urma-v0-rows.csv)包含full准备调用，[验证摘要JSON](results/16p-no-dispatch-urma-v0-validation.json)保留矩阵、版本哈希和范围。
 
 本轮34项Python CPU测试及CANN host构建通过；EP16/EP64的no-dispatch URMA v0 kernel离线编译通过。两节点本轮测试退出0、资源锁释放、16卡占用后查为空。EP8单机、32p/64p尚未实测；128轮复用通过不单独证明SQ/CQ恰好在某个位置回绕。POD Union/V5仍未适配，输出一致性参考为同后端full，未建立独立数学参考。
+
+### 选择URMA v0的6口或6+2口
+
+将 `--urma-ports 6` 或 `--urma-ports 6+2` 与 `--op-mode no-dispatch --combine-policy urma-v0` 组合使用。`auto` 为默认值，保留上游策略：EP32/64双端点，EP8/16选首个CTP端点。显式6口按HCCL rank graph的 `ENDPOINT_ATTR_BW_COEFF=6` 选择，6+2分别选择6和2；缺少匹配链路时直接报错。显式模式会交换对端实际选中的端点及监听端口。
+
+```bash
+# 固定相同机器、BS和时钟配置，仅替换最后一项做对照。
+bash "$entry" "${common[@]}" --op-mode no-dispatch --combine-policy urma-v0 \
+  --clock-align 1 --align-mode at-first --timer 1 --measure-timer --measure-combine \
+  --urma-ports 6
+bash "$entry" "${common[@]}" --op-mode no-dispatch --combine-policy urma-v0 \
+  --clock-align 1 --align-mode at-first --timer 1 --measure-timer --measure-combine \
+  --urma-ports 6+2
+```
+
+6口模式让32个AIV1的发送队列都使用6口端点。6+2模式沿用上游的rank交错规则：每rank24个AIV1分配给6口、8个分配给2口；具体生效的发送lane数量受token数限制。该划分不增加AIV，GEMM、reduce、数据内容和WQE协议保持相同。
+
+`rankXXXX_no_dispatch.json` 保存实际 `urma_info.endpoint_widths`（应分别为 `[6]` 和 `[6,2]`）及逐lane发送行数；正式 `rankXXXX_combine_samples.json` 中的每轮 `urma_rows` 也保留32个发送lane的原生计数。对比时核对两路实际写回行数，不能只根据参数名声称端口已使用。相同活动buffer不支持中途改端口配置；每组实验重启worker建链。
+
+combine主指标仍为原生timer包络，从最早push/reduce issue至最晚output-sync；包含等待、归并、排空及重叠计算，不是纯URMA传输时间。各模式保留每rank10轮预热、30轮正式样本；推荐按6、6+2、6+2、6的顺序交叉运行并分别保留各批次结果。
+
+16p四组交叉采样结果见[6口与6+2口对比](urma-ports.md)：大三档combine包络在两次对照中均缩短，小三档基本持平；该报告包含具体参数、计时边界与原始样本。
 
 ## 同步后的通信后端
 

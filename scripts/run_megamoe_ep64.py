@@ -123,6 +123,8 @@ def launch(args, output, code):
                     '--num-tokens', *map(str, args.num_tokens)]
             if args.combine_policy != 'auto':
                 test += ['--combine-policy', args.combine_policy]
+            if args.urma_ports != 'auto':
+                test += ['--urma-ports', args.urma_ports]
             if os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
                 test += ['--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us),
                          '--align-mode', args.align_mode, '--op-mode', args.op_mode]
@@ -226,6 +228,10 @@ def verify(args, output):
                     raise RuntimeError(f'Invalid no-dispatch correctness record: {directory}, rank {rank}')
                 if args.combine_policy == 'urma-v0' and record['combine_backend'] != 'v0':
                     raise RuntimeError(f'Expected URMA v0: {directory}, rank {rank}')
+                if args.urma_ports != 'auto':
+                    expected_widths = [6] if args.urma_ports == '6' else [6, 2]
+                    if record['urma_ports'] != args.urma_ports or record['urma_info']['endpoint_widths'] != expected_widths:
+                        raise RuntimeError(f'URMA endpoint width mismatch: {directory}, rank {rank}')
                 if record['combine_backend'] == 'v0':
                     expected = record['urma_expected_rows']
                     rows = [record['full_urma_rows'], *record['no_dispatch_urma_rows']]
@@ -296,10 +302,12 @@ def verify(args, output):
             print(f'BS={bs}: {world}/{world} ranks exported timer CSV and JSON', flush=True)
         if args.measure_timer:
             timings.append(dict(tokens_per_rank=bs, ranks=world, samples_per_rank=30, op_mode=op_mode,
+                                urma_ports=getattr(args, 'urma_ports', 'auto'),
                                 clock_align=bool(args.clock_align), timer=args.timer,
                                 **summarize_rank_samples(measured_ranks)))
             if combine_ranks:
                 combine_timings.append(dict(tokens_per_rank=bs, ranks=world, samples_per_rank=30,
+                    urma_ports=getattr(args, 'urma_ports', 'auto'),
                     timing='native_combine_envelope', timer=1, clock_align=bool(args.clock_align),
                     **summarize_rank_samples(combine_ranks)))
         elif not args.timer:
@@ -401,6 +409,8 @@ def main():
     parser.add_argument('--routing', choices=['balanced', 'uniform', 'skew'], default='balanced')
     parser.add_argument('--combine-policy', choices=('auto', 'mte', 'urma-v0'), default='auto',
                         help='auto按EP64/BS选后端（默认）；mte固定MTE；urma-v0选择无POD的URMA，要求EP8/16/32/64、LL=1')
+    parser.add_argument('--urma-ports', choices=('auto', '6', '6+2'), default='auto',
+                        help='auto保持原策略（默认）；6仅用6口；6+2按3:1分配6口和2口，需urma-v0')
     parser.add_argument('--repo', default=str(Path(__file__).resolve().parents[1]), help='same absolute checkout path on every node')
     parser.add_argument('--env-file', help='absolute shell environment file available on every node')
     parser.add_argument('--python', default='python3', help='worker interpreter after environment setup')
@@ -428,6 +438,8 @@ def main():
         default_clock = int(clock_file.read_text().strip())
         parser.set_defaults(clock_align=default_clock)
     args = parser.parse_args()
+    if args.urma_ports != 'auto' and (args.combine_policy != 'urma-v0' or args.op_mode not in FUSED_MODES):
+        parser.error('--urma-ports 6/6+2 需要 full/no-dispatch 与 --combine-policy urma-v0')
     if args.combine_policy == 'urma-v0' and (args.op_mode not in FUSED_MODES or args.low_latency != 1):
         parser.error('--combine-policy urma-v0 要求 full/no-dispatch 和 --LL 1')
     if args.measure_combine and (args.op_mode not in FUSED_MODES or args.timer != 1 or not args.measure_timer):

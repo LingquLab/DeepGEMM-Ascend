@@ -40,7 +40,7 @@ static void test_lanes_and_tables() {
 }
 
 // The two previously analysed balanced cases retain the same row ownership.
-static void test_balanced_rows(uint32_t world, uint32_t tokens) {
+static void test_balanced_rows(uint32_t world, uint32_t tokens, uint32_t mode = 0) {
     const uint32_t source_rows = tokens * 6 / 384;
     const uint32_t expert_rows = source_rows * world;
     uint32_t stride = (expert_rows + world - 1) / world;
@@ -55,7 +55,7 @@ static void test_balanced_rows(uint32_t world, uint32_t tokens) {
                     ++deliveries[row];
                     const uint32_t peer = ((begin + row) * stride % expert_rows) / source_rows;
                     if (peer / 8 != rank / 8)
-                        ++sent[peer][combine_lane(core, rank, world)];
+                        ++sent[peer][combine_lane(core, rank, world, mode)];
                 }
             for (const auto count : deliveries)
                 assert(count == 1);
@@ -64,14 +64,29 @@ static void test_balanced_rows(uint32_t world, uint32_t tokens) {
             if (peer / 8 == rank / 8) {
                 assert(sent[peer][0] == 0 && sent[peer][1] == 0);
             } else {
-                assert(sent[peer][1] == source_rows / 4);
-                assert(sent[peer][0] == source_rows * 3 / 4);
+                const auto two_port_rows = mode == 6 ? 0 : source_rows / 4;
+                assert(sent[peer][1] == two_port_rows);
+                assert(sent[peer][0] == source_rows - two_port_rows);
             }
     }
 }
 
 int main() {
     test_lanes_and_tables();
+    for (uint32_t world: {8u, 16u, 32u, 64u}) {
+        assert(combine_num_lanes(world, 6) == 1);
+        assert(combine_num_lanes(world, 8) == 2);
+        for (uint32_t rank = 0; rank < world; ++rank) {
+            uint32_t two_port = 0;
+            for (uint32_t core = 0; core < kNumAICores; ++core) {
+                assert(combine_lane(core, rank, world, 6) == 0);
+                two_port += combine_lane(core, rank, world, 8);
+            }
+            assert(two_port == 8);
+        }
+    }
+    test_balanced_rows(16, 1024, 6);
+    test_balanced_rows(16, 1024, 8);
     test_balanced_rows(32, 1024);
     test_balanced_rows(64, 256);
 }

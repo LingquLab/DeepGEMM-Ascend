@@ -75,13 +75,13 @@ struct SymmBuffer {
         }, torch::TensorOptions().dtype(torch::kInt8).device(device));
     }
 
-    torch::Tensor prepare_combine_urma(const std::vector<uint32_t>& rank_hosts) {
+    torch::Tensor prepare_combine_urma(const std::vector<uint32_t>& rank_hosts, uint32_t port_mode = 0) {
         const auto num_ranks = static_cast<uint32_t>(buffer_ptrs.size());
         DJ_HOST_ASSERT(layout::supports_combine_urma(num_ranks), "Combine URMA does not support EP{}", num_ranks);
         DJ_HOST_ASSERT((num_ranks == 8 and rank_hosts.empty()) or rank_hosts.size() == num_ranks,
                        "EP{} Combine URMA requires one host ID per rank", num_ranks);
         const c10::DeviceGuard guard(buffer.device());
-        allocation->init_urma(kNumAICores, rank_hosts);
+        allocation->init_urma(kNumAICores, rank_hosts, port_mode);
         if (!combine_urma_rows.defined()) {
             combine_urma_rows = torch::empty({kNumAICores}, buffer.options().dtype(torch::kInt32));
         }
@@ -280,6 +280,7 @@ static void fp8_fp4_mega_moe(
         .timer = timer.has_value() ? timer->data_ptr<int64_t>() : nullptr,
         .urma_channels = combine_urma ? handle.allocation->urma->device_channels : nullptr,
         .urma_rows = combine_urma ? handle.combine_urma_rows.data_ptr<int32_t>() : nullptr,
+        .urma_port_mode = combine_urma ? handle.allocation->urma->port_mode : 0,
         .before_launch = before_launch,
         .no_dispatch = no_dispatch,
     });
@@ -292,7 +293,14 @@ static void register_apis(py::module_& m) {
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
         .def_readonly("buffer", &SymmBuffer::buffer)
         .def("prepare_combine_urma", &SymmBuffer::prepare_combine_urma,
-             py::arg("rank_hosts") = std::vector<uint32_t>{})
+             py::arg("rank_hosts") = std::vector<uint32_t>{}, py::arg("port_mode") = 0)
+        .def_property_readonly("combine_urma_info", [](const SymmBuffer& handle) {
+            TORCH_CHECK(handle.allocation->urma != nullptr, "Combine URMA channels are not prepared");
+            py::dict info;
+            info["port_mode"] = handle.allocation->urma->port_mode;
+            info["endpoint_widths"] = handle.allocation->urma->endpoint_widths;
+            return info;
+        })
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);
     m.attr("_clock_align_mailbox_bytes") = sizeof(clock_align::Mailbox);
     m.attr("_clock_align_samples") = clock_align::kSamples;

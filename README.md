@@ -192,6 +192,7 @@ EP64 Flash 一键测和 `tests/test_mega_moe.py` 默认按实际每卡 BS 选择
 | 512、1024 | V5 Lag |
 
 其他档位和模型形状沿用 MTE。`--combine-policy mte` 可强制使用 MTE 对照。
+EP64 启动默认开启时钟对齐。普通启动可用 `--clock-align 0` 关闭，受限 SSH 从 Git 快照读取默认值。
 V5 按启动器的节点顺序将前四台、后四台分组。POD 上应按实际 Union 端口分组排列 `--hosts`。
 Mixed M-block 的路由会进入 V5 内的固定 M-block 分段路径。
 

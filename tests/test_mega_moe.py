@@ -20,7 +20,7 @@ from deep_gemm.mega.clock_align import ClockAlign
 from deep_gemm.testing import bench_msprof
 from deep_gemm.testing.envs import dist_print, init_dist
 from utils import calc_diff
-from megamoe_steps import ALIGN_MODES, OP_MODES
+from megamoe_steps import ALIGN_MODES, OP_MODES, FUSED_MODES
 
 
 # DeepEP rounds rank partials to BF16; MegaMoE keeps the full sum in FP32
@@ -121,6 +121,7 @@ class MegaMoECase:
         self.routing = routing
         self.combine_urma = False
         self.clock_align = None
+        self.no_dispatch = False
         rank_idx, num_ranks = group.rank(), group.size()
         num_experts_per_rank = num_experts // num_ranks
         self.buffer = deep_gemm.SymmBuffer(
@@ -188,7 +189,8 @@ class MegaMoECase:
         self.y = torch.empty((num_tokens, buffer.hidden), dtype=self.out_dtype, device='npu')
 
     def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None, timer=None,
-                  combine_urma=None, before_launch=None):
+                  combine_urma=None, before_launch=None, no_dispatch=None):
+        no_dispatch = self.no_dispatch if no_dispatch is None else no_dispatch
         if combine_urma is None:
             combine_urma = self.combine_urma
         if combine_urma and low_latency is None:
@@ -196,7 +198,7 @@ class MegaMoECase:
         if self.clock_align is not None and before_launch is None:
             with self.clock_align.launch('MegaMoE') as (_, aligned_launch):
                 return self.run_fused(cumulative_local_expert_recv_stats, out, use_rms_norm,
-                                      low_latency, timer, combine_urma=combine_urma, before_launch=aligned_launch)
+                                      low_latency, timer, combine_urma=combine_urma, before_launch=aligned_launch, no_dispatch=no_dispatch)
         if timer is not None:
             timer.zero_()
         out = self.y if out is None else out
@@ -207,7 +209,7 @@ class MegaMoECase:
             shared_l2_weights=self.transformed_shared_l2_weights,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats, activation_clamp=self.activation_clamp,
             rms_weight=rms_weight, rms_eps=self.rms_eps if rms_weight is not None else None,
-            low_latency=low_latency, timer=timer, combine_urma=combine_urma, before_launch=before_launch)
+            low_latency=low_latency, timer=timer, combine_urma=combine_urma, before_launch=before_launch, no_dispatch=no_dispatch)
         return out
 
     def run_baseline(self, synchronize_compile=False, step_runner=None):
@@ -374,7 +376,7 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, timer=None, sa
 
 def test(local_rank, args):
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
-    if args.op_mode != 'full':
+    if args.op_mode not in FUSED_MODES:
         from megamoe_communication import test_steps
         return test_steps(rank, num_ranks, group, args, MegaMoECase, make_topk)
 
@@ -394,6 +396,8 @@ def test(local_rank, args):
         return num_bytes, capacity, experts, topk, shared
 
     policies = {config: select_policy(config) for config in args.configs}
+    if args.op_mode == 'no-dispatch' and any(policy.combine_urma for policy in policies.values()):
+        raise ValueError('no-dispatch 当前仅支持原MTE路径；请显式使用 --combine-policy mte，full对照也使用相同配置')
     rank_hosts = [r // args.num_processes for r in range(num_ranks)]
     bases = {}
     # 两种布局分别复用一块 GM。URMA 在分片 JIT 前由全 rank 一起建链。
@@ -420,13 +424,14 @@ def test(local_rank, args):
         initial_config = max(configs, key=buffer_key)
         # Reuse weights and the reference communicator; rebuild fused views for each token count
         case = MegaMoECase(group, hidden, intermediate_hidden, num_experts, num_topk, num_max_tokens, shared,
-                           activation_clamp=clamp, with_baseline=not args.skip_baseline and num_ranks > 1,
+                           activation_clamp=clamp, with_baseline=args.op_mode == 'full' and not args.skip_baseline and num_ranks > 1,
                            base=bases[policies[initial_config].union_sync], routing=args.routing,
                            rms_norm=args.rms_norm, rms_eps=args.rms_eps,
                            out_dtype=getattr(torch, args.out_dtype))
         def prepare(config):
             num_tokens = config[3]
             policy = policies[config]
+            case.no_dispatch = False
             case.buffer.destroy()
             case.combine_urma = policy.combine_urma
             case.buffer = deep_gemm.SymmBuffer(
@@ -441,6 +446,8 @@ def test(local_rank, args):
                 for config in configs[local_rank::args.num_processes]:
                     prepare(config)
                     case.run_fused(low_latency=args.low_latency)
+                    if args.op_mode == 'no-dispatch':
+                        case.run_fused(low_latency=args.low_latency, no_dispatch=True, timer=timer)
                     if timer is not None:
                         # Compile timer-on before any rank enters the collective kernel.
                         case.run_fused(low_latency=args.low_latency, timer=timer)
@@ -463,7 +470,27 @@ def test(local_rank, args):
                 prepare(case_config)
                 if local_rank == 0:
                     print(f'{config} | Combine={policies[case_config].backend} | ', end='', flush=True)
-                if not args.skip_correctness:
+                if args.op_mode == 'no-dispatch':
+                    sync_before_forward(group)
+                    reference = case.run_fused(low_latency=args.low_latency).clone()
+                    case.buffer.prepare_no_dispatch()
+                    case.no_dispatch = True
+                    stats = torch.zeros(num_experts // num_ranks, dtype=torch.int32, device=case.y.device)
+                    for _ in range(3):
+                        actual = case.run_fused(stats, low_latency=args.low_latency)
+                        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+                    torch.testing.assert_close(stats, case.buffer.expert_recv_count.sum(0).to(torch.int32) * 3,
+                                               rtol=0, atol=0)
+                    if args.samples_dir or args.timer_dir:
+                        result_root = args.timer_dir if args.timer_dir is not None else args.samples_dir
+                        result_dir = result_root / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}'
+                        result_dir.mkdir(parents=True, exist_ok=True)
+                        (result_dir / f'rank{rank:04d}_no_dispatch.json').write_text(json.dumps(dict(
+                            op_mode=args.op_mode, correctness='PASS', reference='full', repeated=3,
+                            rank=rank, world_size=num_ranks, tokens_per_rank=num_tokens,
+                            routed_blocks=case.buffer._no_dispatch.blocks,
+                            preparation='full_outside_measurement'), indent=2) + '\n')
+                elif not args.skip_correctness:
                     sync_before_forward(group)
                     if case_idx == 1 and case.rms_weight is not None:
                         check_rms_api(case)
@@ -471,10 +498,11 @@ def test(local_rank, args):
                 if not args.skip_prof:
                     sample_csv = (args.samples_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}' /
                                   f'rank{rank:04d}_msprof.csv') if args.samples_dir else None
-                    dist_print(benchmark(case, args.skip_baseline_timing, low_latency=args.low_latency,
+                    dist_print(benchmark(case, args.skip_baseline_timing or args.op_mode == 'no-dispatch', low_latency=args.low_latency,
                                          timer=timer if args.profile_timer else None, sample_csv=sample_csv), once_in_node=True)
                 else:
-                    dist_print('SKIP' if args.skip_correctness else 'PASS', once_in_node=True)
+                    dist_print('PASS (full一致)' if args.op_mode == 'no-dispatch' else
+                               ('SKIP' if args.skip_correctness else 'PASS'), once_in_node=True)
                 if args.timer_dir is not None or args.measure_timer:
                     run_timed = partial(case.run_fused, low_latency=args.low_latency, timer=timer)
                     sync_before_forward(group)
@@ -490,6 +518,10 @@ def test(local_rank, args):
                     if timer is not None:
                         # copy 等待当前 stream 完成后解码原生 timer。
                         count = export_trace(timer.cpu().numpy(), trace_dir, rank=rank, clock_alignment=alignment)
+                        if args.op_mode == 'no-dispatch':
+                            trace = json.loads((trace_dir / f'rank{rank:04d}_timer.json').read_text())
+                            assert not any(e['name'].startswith(('AIV_METADATA', 'AIV_DISPATCH_'))
+                                           for e in trace['traceEvents']), 'no-dispatch 出现dispatch事件'
                         print(f'rank {rank}: {count} timer events in {trace_dir}', flush=True)
                     if args.measure_timer:
                         measured_clocks = []
@@ -572,7 +604,7 @@ if __name__ == '__main__':
     parser.add_argument('--align-mode', choices=ALIGN_MODES, default='at-first',
                         help='dispatch/combine 仅在对应 API 前，dispatch-combine 两处分别对齐，every 每步，at-first 每轮首步（默认）；clock-align=0 时不对齐')
     parser.add_argument('--op-mode', choices=OP_MODES, default='full',
-                        help='full 为原融合链路；baseline 为非融合八步；其他模式仅测指定通信 API，默认 full')
+                        help='full 原融合链路；no-dispatch 仅去掉融合dispatch；baseline 非融合八步；其他模式仅通信，默认 full')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000,
                         help='时钟对齐预留时间，默认 200000 us')
     parser.add_argument('--timer-dir', type=Path,
@@ -584,13 +616,13 @@ if __name__ == '__main__':
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     args = parser.parse_args()
-    if args.measure_combine and (args.op_mode != 'full' or not args.timer_dir or not args.measure_timer):
-        parser.error('--measure-combine requires full mode, --timer-dir and --measure-timer')
-    if args.op_mode == 'full' and args.clock_align and args.align_mode not in ('at-first', 'every'):
+    if args.measure_combine and (args.op_mode not in FUSED_MODES or not args.timer_dir or not args.measure_timer):
+        parser.error('--measure-combine requires full/no-dispatch, --timer-dir and --measure-timer')
+    if args.op_mode in FUSED_MODES and args.clock_align and args.align_mode not in ('at-first', 'every'):
         parser.error('融合 kernel 没有独立 dispatch/combine 边界；请使用 baseline 或通信 op-mode')
-    if args.op_mode != 'full' and (args.timer_dir or args.measure_timer):
+    if args.op_mode not in FUSED_MODES and (args.timer_dir or args.measure_timer):
         parser.error('分步模式使用 stream event 计时，不支持融合 kernel 的 timer/measure-timer')
-    if args.op_mode != 'full' and (args.rms_norm or args.out_dtype != 'bfloat16'):
+    if args.op_mode not in FUSED_MODES and (args.rms_norm or args.out_dtype != 'bfloat16'):
         parser.error('分步模式当前仅支持 BF16 输出，且不执行 RMSNorm')
     if args.measure_timer and args.timer_dir is None and args.samples_dir is None:
         parser.error('--measure-timer requires --timer-dir or --samples-dir')

@@ -13,8 +13,8 @@ spec.loader.exec_module(timer)
 
 class CombineTests(unittest.TestCase):
     def test_envelope_uses_first_issue_and_final_output_completion(self):
-        rows = [[3, 1000, 8000, 7000, 7500, 3, 2000, 4000, 2, 4100, 6000, 2, 1500, 2200],
-                [3, 1100, 8100, 7600, 8000, 2, 1900, 4200, 1, 4300, 6500, 0, 0, 0]]
+        rows = [[timer.TIMER_PROTOCOL_VERSION, 1000, 8000, 7000, 7500, 3, 2000, 4000, 2, 4100, 6000, 2, 1500, 2200],
+                [timer.TIMER_PROTOCOL_VERSION, 1100, 8100, 7600, 8000, 2, 1900, 4200, 1, 4300, 6500, 0, 0, 0]]
         result = timer.summarize_combine_rows(rows, 7)
         self.assertEqual(result['rank'], 7)
         self.assertEqual(result['combine_envelope_us'], 6.1)
@@ -24,9 +24,9 @@ class CombineTests(unittest.TestCase):
 
     def test_incomplete_or_overflowed_native_timers_are_rejected(self):
         for row in ([0, 1000, 8000, 7000, 7500, 1, 2000, 4000, 0, 0, 0, 0, 0, 0],
-                    [3, 1000, 8000, 7000, 7500, 9000, 2000, 4000, 0, 0, 0, 0, 0, 0],
-                    [3, 1000, 8000, 7000, 8500, 1, 2000, 4000, 0, 0, 0, 0, 0, 0],
-                    [3, 1000, 8000, 7000, 7500, 0, 0, 0, 0, 0, 0, 0, 0, 0]):
+                    [timer.TIMER_PROTOCOL_VERSION, 1000, 8000, 7000, 7500, 9000, 2000, 4000, 0, 0, 0, 0, 0, 0],
+                    [timer.TIMER_PROTOCOL_VERSION, 1000, 8000, 7000, 8500, 1, 2000, 4000, 0, 0, 0, 0, 0, 0],
+                    [timer.TIMER_PROTOCOL_VERSION, 1000, 8000, 7000, 7500, 0, 0, 0, 0, 0, 0, 0, 0, 0]):
             with self.subTest(row=row), self.assertRaises(ValueError):
                 timer.summarize_combine_rows([row])
 

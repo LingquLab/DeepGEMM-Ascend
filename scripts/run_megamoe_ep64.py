@@ -14,7 +14,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
-from megamoe_steps import ALIGN_MODES, OP_MODES
+from megamoe_steps import ALIGN_MODES, OP_MODES, FUSED_MODES
 
 
 HOSTS = ['141.61.54.180', '141.61.54.176', '141.61.54.172', '141.61.54.168',
@@ -82,7 +82,7 @@ def prepare_code(args, output):
         # Catch a worker ABI/environment mismatch before any rank enters the collective.
         check_import = ('import pathlib, deep_gemm; '
                         'assert pathlib.Path(deep_gemm._C.__file__).resolve().parent == pathlib.Path.cwd() / "deep_gemm"')
-        if args.op_mode != 'full':
+        if args.op_mode not in FUSED_MODES:
             check_import += '; import deep_ep; assert hasattr(deep_ep, "EPBuffer"), "需要提供 EPBuffer 的 DeepEP-Ascend"'
         check = (f'cd {shlex.quote(str(snapshot))} && ' + 'export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" && '
                  + shlex.join([args.python, '-c', check_import]))
@@ -203,7 +203,8 @@ def summarize_rank_samples(samples):
 
 
 def verify(args, output):
-    if getattr(args, 'op_mode', 'full') != 'full':
+    op_mode = getattr(args, 'op_mode', 'full')
+    if op_mode not in FUSED_MODES:
         return verify_steps(args, output)
     world = len(args.hosts) * args.num_processes
     summary, timings, percentiles, combine_timings = [], [], [], []
@@ -217,6 +218,12 @@ def verify(args, output):
         references = None
         for rank in range(world):
             directory = output / f'node{rank // args.num_processes:02d}' / f'case{case:03d}_bs{bs}_shared1'
+            if op_mode == 'no-dispatch':
+                record = json.loads((directory / f'rank{rank:04d}_no_dispatch.json').read_text())
+                if (record['op_mode'] != op_mode or record['correctness'] != 'PASS' or
+                        record['rank'] != rank or record['world_size'] != world or
+                        record['tokens_per_rank'] != bs or record['reference'] != 'full' or record['repeated'] < 3):
+                    raise RuntimeError(f'Invalid no-dispatch correctness record: {directory}, rank {rank}')
             if args.timer:
                 for ext in ('csv', 'json'):
                     path = directory / f'rank{rank:04d}_timer.{ext}'
@@ -225,6 +232,9 @@ def verify(args, output):
                 with (directory / f'rank{rank:04d}_timer.json').open() as f:
                     trace = json.load(f)
                 metadata = trace['metadata']
+                if op_mode == 'no-dispatch' and any(e['name'].startswith(('AIV_METADATA', 'AIV_DISPATCH_'))
+                                                       for e in trace['traceEvents']):
+                    raise RuntimeError(f'Unexpected dispatch in no-dispatch trace: {directory}, rank {rank}')
                 if metadata['timer_protocol'] != 4:
                     raise RuntimeError(f'Expected native timer protocol 4: {directory}, rank {rank}')
                 alignment = metadata.get('clock_alignment')
@@ -277,7 +287,7 @@ def verify(args, output):
         if args.timer:
             print(f'BS={bs}: {world}/{world} ranks exported timer CSV and JSON', flush=True)
         if args.measure_timer:
-            timings.append(dict(tokens_per_rank=bs, ranks=world, samples_per_rank=30,
+            timings.append(dict(tokens_per_rank=bs, ranks=world, samples_per_rank=30, op_mode=op_mode,
                                 clock_align=bool(args.clock_align), timer=args.timer,
                                 **summarize_rank_samples(measured_ranks)))
             if combine_ranks:
@@ -391,12 +401,12 @@ def main():
     parser.add_argument('--align-mode', choices=ALIGN_MODES, default='at-first',
                         help='dispatch/combine 仅在对应 API 前，dispatch-combine 两处分别对齐，every 每步，at-first 每轮首步（默认）；clock-align=0 时全部关闭')
     parser.add_argument('--op-mode', choices=OP_MODES, default='full',
-                        help='full 原融合链路（默认）；baseline 非融合八步；dispatch/combine/dispatch-combine 仅测通信 API')
+                        help='full 原融合链路（默认）；no-dispatch 仅去掉融合dispatch；baseline 非融合八步；dispatch/combine/dispatch-combine 仅通信')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000, help='对齐预留时间，默认 200000 us')
     parser.add_argument('--measure-timer', action='store_true',
                         help='额外采集 30 轮融合 task PMU 耗时与每轮 rank 极差，支持 timer=0/1，默认关闭')
     parser.add_argument('--measure-combine', action='store_true',
-                        help='记录融合combine的30轮原生timer包络；需 full、timer=1、measure-timer，默认关闭')
+                        help='记录融合combine的30轮原生timer包络；需 full/no-dispatch、timer=1、measure-timer，默认关闭')
     parser.add_argument('--port', type=int, default=8361)
     parser.add_argument('--timeout', type=int, default=3600, help='worker timeout in seconds')
     deployed_env = DEPLOYMENT / 'etc/worker-env.sh'
@@ -410,11 +420,11 @@ def main():
         default_clock = int(clock_file.read_text().strip())
         parser.set_defaults(clock_align=default_clock)
     args = parser.parse_args()
-    if args.measure_combine and (args.op_mode != 'full' or args.timer != 1 or not args.measure_timer):
-        parser.error('--measure-combine requires --op-mode full --timer 1 --measure-timer')
-    if args.op_mode == 'full' and args.clock_align and args.align_mode not in ('at-first', 'every'):
+    if args.measure_combine and (args.op_mode not in FUSED_MODES or args.timer != 1 or not args.measure_timer):
+        parser.error('--measure-combine requires full/no-dispatch, --timer 1 and --measure-timer')
+    if args.op_mode in FUSED_MODES and args.clock_align and args.align_mode not in ('at-first', 'every'):
         parser.error('融合 kernel 没有独立 dispatch/combine 边界；请使用 baseline 或通信 op-mode')
-    if args.op_mode != 'full' and (args.timer or args.measure_timer):
+    if args.op_mode not in FUSED_MODES and (args.timer or args.measure_timer):
         parser.error('分步模式使用 stream event 计时，不支持融合 timer/measure-timer')
     if restricted:
         if (args.clock_align != default_clock or args.clock_align_lead_us != 200000 or args.measure_timer or

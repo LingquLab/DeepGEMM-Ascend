@@ -189,9 +189,12 @@ static void fp8_fp4_mega_moe(
     const std::optional<bool>& low_latency,
     const std::optional<torch::Tensor>& timer,
     bool combine_urma, uint32_t pod_union_sync,
-    const std::function<void()>& before_launch
+    const std::function<void()>& before_launch,
+    bool no_dispatch
 ) {
     // Config checks
+    TORCH_CHECK(!no_dispatch || (!combine_urma && pod_union_sync == 0),
+                "no-dispatch currently requires the MTE backend without POD Union; use --combine-policy mte");
     const auto [rm, rn, rk] = recipe;
     DJ_HOST_ASSERT(rm == 1 and rn == 1 and rk == 32);
     DJ_HOST_ASSERT(activation == "swiglu" and fast_math);
@@ -278,6 +281,7 @@ static void fp8_fp4_mega_moe(
         .urma_channels = combine_urma ? handle.allocation->urma->device_channels : nullptr,
         .urma_rows = combine_urma ? handle.combine_urma_rows.data_ptr<int32_t>() : nullptr,
         .before_launch = before_launch,
+        .no_dispatch = no_dispatch,
     });
 }
 
@@ -322,6 +326,19 @@ static void register_apis(py::module_& m) {
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
           py::arg("num_shared_experts") = 0, py::arg("pod_union_sync") = 0);
+    // Borrowed views: keep the handle and its registered layout alive throughout replay.
+    m.def("_mega_moe_no_dispatch_views", [](SymmBuffer& handle, uint32_t experts, uint32_t capacity,
+            uint32_t topk, uint32_t hidden, uint32_t intermediate, uint32_t shared) {
+        const auto world = static_cast<uint32_t>(handle.buffer_ptrs.size());
+        const auto w = handle.get_workspace(get_workspace(world, experts, capacity, topk, hidden, intermediate, shared).config);
+        const auto& b = handle.buffer;
+        return py::make_tuple(
+            slice_buffer(b, w.expert_src_m_end.offset, {experts / world, w.config.src_m_end_gm_stride}, torch::kInt32),
+            slice_buffer(b, w.routed_m_block_count.offset, {1}, torch::kInt32),
+            slice_buffer(b, w.progress.blocks.offset,
+                {w.num_max_progress_blocks, layout::kNumProgressShards, kL2SectorBytes / sizeof(int32_t)}, torch::kInt32),
+            w.config.get_num_ring_blocks());
+    });
     m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe,
           py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
           py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),
@@ -332,7 +349,7 @@ static void register_apis(py::module_& m) {
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
           py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
           py::arg("timer") = py::none(), py::arg("combine_urma") = false, py::arg("pod_union_sync") = 0,
-          py::arg("before_launch") = nullptr);
+          py::arg("before_launch") = nullptr, py::arg("no_dispatch") = false);
 }
 
 } // namespace deep_gemm::mega_moe

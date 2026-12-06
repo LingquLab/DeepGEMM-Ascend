@@ -37,6 +37,11 @@ bash "$entry" "${common[@]}" \
   --op-mode full --timer 1 --measure-timer --measure-combine \
   --clock-align 1 --align-mode at-first
 
+# 仅去掉 dispatch，保留 full 融合计算和 combine；输入由计时外一次真实 full 准备。
+bash "$entry" "${common[@]}" \
+  --op-mode no-dispatch --combine-policy mte --timer 1 --measure-timer --measure-combine \
+  --clock-align 1 --align-mode at-first
+
 # 仅 dispatch；输入准备不计入该 API 区间。
 bash "$entry" "${common[@]}" \
   --op-mode dispatch --clock-align 1 --align-mode dispatch
@@ -120,13 +125,14 @@ PY
 | `--clock-align` | `0` | 只接受0/1；0关闭所有对齐，1按 align-mode 校准并定时放行 |
 | `--align-mode` | `at-first` | 选择每轮调用链内的对齐位置，见下表 |
 | `--clock-align-lead-us` | `200000` | 跨 rank 校准后，为排队定时放行预留的微秒数 |
-| `--timer` | `0` | full 的原生打点开关；1导出第11次准备调用的 trace |
-| `--measure-timer` | 关闭 | full 额外做10轮预热与30轮正式 PMU 采样，支持 timer=0/1 |
-| `--measure-combine` | 关闭 | 记录 full 的30轮原生 combine 包络；必须同时指定 full、timer=1、measure-timer |
+| `--timer` | `0` | full/no-dispatch 的原生打点开关；1导出第11次准备调用的 trace |
+| `--measure-timer` | 关闭 | full/no-dispatch 额外做10轮预热与30轮正式 PMU 采样，支持 timer=0/1 |
+| `--measure-combine` | 关闭 | 记录融合 combine 包络；必须同时指定 full或no-dispatch、timer=1、measure-timer |
 
 | `--op-mode` | 正式采样内容 |
 | --- | --- |
 | `full` | 原始 `mega_moe_impl`：dispatch、routed/shared GEMM、SwiGLU/量化、combine 在同一 kernel 中流水执行 |
+| `no-dispatch` | 计时外一次真实 full 准备 routed 输入和 metadata，正式运行同一融合 kernel 的无 dispatch 特化，保留 routed/shared 计算和 combine |
 | `dispatch` | DeepEP dispatch；采样外进行数据准备与校验 |
 | `combine` | DeepEP combine；采样外执行一次 dispatch，准备可复用 handle 与模拟输出 |
 | `dispatch-combine` | DeepEP dispatch、combine；两步之间按新接收布局准备模拟 BF16 输出，这段准备不计入两个 API 区间 |
@@ -142,7 +148,21 @@ shared 分支只在模型配置启用时存在。非融合模式当前使用 BF1
 | `every` | 每个被测 API step 前 |
 | `at-first` | 首个被测 step 前一次，每轮重新计数 |
 
-`--clock-align 0` 时以上位置均不产生校准或 sleep。目标 step 不存在时，不自动改为其他位置。例如 combine-only 的 at-first 对齐 combine，而 `--op-mode combine --align-mode dispatch` 没有匹配目标。full 只有一个 launch 边界，开启对齐时只接受 at-first/every，两者都在该 launch 前对齐；不能通过 Python 参数在融合 kernel 内插入阶段屏障。校准不等于普通 barrier，release 验证失败会报错。
+`--clock-align 0` 时以上位置均不产生校准或 sleep。目标 step 不存在时，不自动改为其他位置。例如 combine-only 的 at-first 对齐 combine，而 `--op-mode combine --align-mode dispatch` 没有匹配目标。full/no-dispatch 只有一个 launch 边界，开启对齐时只接受 at-first/every，两者都在该 launch 前对齐；不能通过 Python 参数在融合 kernel 内插入阶段屏障。校准不等于普通 barrier，release 验证失败会报错。
+
+### no-dispatch 的准备与限制
+
+同步后的上游为 `baimangmang3/DeepGEMM-Ascend-public@c69b0da`，当前使用timer v4；本页16p/32p数据仍是rebase前MTE/v3的历史实测，不能当作新基线的实机验证。
+
+上游 `--combine-policy auto` 在标准EP64 Flash配置的BS256选择URMA v0、BS512/1024选择URMA V5，其余默认档位走MTE。`no-dispatch` 当前保留原MTE实现，尚未适配URMA/POD Union的同步状态；请显式传 `--combine-policy mte`，full对照也用相同参数。选择到未支持的后端时在分配和建链前报错，不自动改后端。
+
+该模式不会拆成七个独立 API。每个输入先在采样外完成一次真实 full，保留原生 dispatch 产生的 routed FP8 输入、scale、route weight、来源与目的地 metadata；随后三次连续运行 no-dispatch，逐元素比较 full 输出，并核对累计 expert 统计。校验不随 `--skip-baseline` 或 `--skip-correctness` 关闭。每个 rank 保存 `rankXXXX_no_dispatch.json`。
+
+每轮正式 launch 前等待上一轮完成、执行全组 barrier，并恢复 routed block 数与分片输入就绪计数。上述操作、一次性 full 准备、JIT 编译和 clock-align 都不计入融合 task 的 PMU/native timer 区间。原生 trace 中不应包含 `AIV_METADATA` 或 `AIV_DISPATCH_*`，导出时会检查。
+
+输入采用原环形缓冲区复用，**实际 routed blocks 不得超过 ring capacity**；否则全组报错，不切换 baseline，也不读取被覆盖的输入。默认 H5120/I2304、EP16/32/64、balanced 六档满足此容量条件，偏斜路由或其他配置需以实际计数为准。改变输入、路由、token 数、low_latency 或共享 scratch 布局后必须重新 full 并准备。Python API 为 `sym_buffer.prepare_no_dispatch()` 后调用 `fp8_fp4_mega_moe(..., no_dispatch=True)`；该调用要求各 rank 顺序一致。
+
+该模式改变了输入就绪时间和缓存状态，且保留融合流水重叠。full 与 no-dispatch 的总耗时差不能直接解释为独立 dispatch 的耗时。对齐仍仅接受 `at-first/every`，均在每轮融合 launch 前一次，默认关闭。
 
 ## 输入和计时边界
 
@@ -195,6 +215,31 @@ full 在正式测量流程前另有10次准备和第11次原生 trace 导出；�
 
 原始数据：[1920行样本CSV](results/32p-bs32-samples.csv)、[完整摘要JSON](results/32p-bs32-summary.json)、[运行文件版本核对](results/32p-source.json)。CSV的 `full` 行表示原生combine包络，`combine` 行表示独立API event；duration_us单位为微秒。
 
+## no-dispatch 的16p验证
+
+两台宿主机各八卡，H5120/I2304、E384、topk6、shared1、clamp10、balanced、BS32/rank、LL1、BF16、RMSNorm关闭，CANN9.3.0/驱动25.1.rc5/torch2.12.0。`timer=1, clock-align=0`；每rank10轮采样预热、30轮正式采样，共480个样本。此前另有full准备、三轮输出/累计expert校验及11次timer准备调用，均不属于这30轮。
+
+| 通信配置 | 口径 |
+| --- | --- |
+| input/份 | 原始FP8数据和scale为5280B/token；route元数据另72B/token |
+| combine有效数据 | 10240B/route；每远端peer每forward12行，即122880B；不含协议元数据，shared留本rank |
+| 参与卡、对端与方向 | 16rank、每rank15个远端peer、120个无向卡对、240个有向逻辑方向；同轮双向并发，实际同时在途方向数未采集 |
+| AIV | 每卡64个lane；本配置push活跃8、reduce活跃32，角色有重叠，不能相加 |
+| CCU payload、Loop、MS、bank | 原生UBMEM路径，不直接使用CCU，均不适用 |
+| 每peer带宽 | 未采集，不从本地耗时推算 |
+| 计时 | 整kernel为PMU task，含timer开销；combine为原生首末事件包络，包含流水等待和重叠；均排除计时外full准备、每轮同步/状态恢复与对齐 |
+
+单位为微秒，统计全部rank和正式iteration：
+
+| 指标 | Min | P50 | P95 | Max |
+| --- | ---: | ---: | ---: | ---: |
+| no-dispatch整kernel PMU | 187.500 | 222.251 | 339.156 | 788.306 |
+| no-dispatch内部combine包络 | 139.867 | 175.137 | 292.444 | 741.532 |
+
+上述16p数据与本页32p数据的规模、对齐条件不同，不能直接相减归因。原始结果见[480行样本CSV](results/16p-no-dispatch-bs32-samples.csv)和[配置、输出校验与分布JSON](results/16p-no-dispatch-bs32-summary.json)。16rank连续三轮输出与准备它的full逐元素一致，累计expert计数一致，16份timer均无metadata/dispatch事件，两个节点退出0，runner核对通过。
+
+另在16p上开启 `clock-align=1, align-mode=at-first`，验证默认六档及0、17token：128份rank/用例输出和累计expert校验全部通过。该结果是同输入full一致性回归，不替代独立数学参考验证。 LL0下再以0/17token、shared0/1、RMSNorm开启、FP32输出、clock1/every核对64份rank/用例结果，全部通过；[验证矩阵与记录](results/16p-no-dispatch-validation.json)保留具体边界。
+
 ## 结果文件与验证范围
 
 多机 runner 在启动目录创建 `megamoe_ep<实际rank数>_timer<0或1>_...`，并保存：
@@ -203,7 +248,8 @@ full 在正式测量流程前另有10次准备和第11次原生 trace 导出；�
 | --- | --- |
 | `config.json`、`code_sync.json`、`package.log` | 参数、实际提交/分发状态、扩展准备日志 |
 | `nodeNN.log`、`nodeNN/case.../rankXXXX_msprof.csv` | 节点日志及每rank正式PMU样本 |
-| `rankXXXX_timer.csv/.json` | full原生v3打点和可选共同参考时钟 |
+| `rankXXXX_no_dispatch.json` | no-dispatch与同输入full的重复输出/统计校验、routed block数 |
+| `rankXXXX_timer.csv/.json` | full/no-dispatch原生v4打点（归档实测为旧基线v3）和可选共同参考时钟 |
 | `rankXXXX_clock_samples.json` | full正式采样的逐轮clock记录 |
 | `rankXXXX_combine_samples.json`、`combine_distributions.json` | full内部combine的逐轮包络与跨rank分布 |
 | `rankXXXX_steps.json`、`step_distributions.json` | 非融合/通信API逐轮event耗时与对齐位置、分布 |

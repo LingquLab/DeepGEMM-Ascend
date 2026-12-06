@@ -92,7 +92,7 @@ bash scripts/pull_and_run_megamoe_ep64.sh \
 
 ### 融合 combine 的时间分布
 
-显式追加 `--measure-combine` 可保存原生 timer 的逐轮 combine 记录；它默认关闭，只支持 `--op-mode full --timer 1 --measure-timer`。原生 kernel、打点和 v3 缓冲布局保持不变。采样只读取每个 lane 的少量首末计数，避免每轮将完整约204MiB的timer缓冲复制到Host。
+显式追加 `--measure-combine` 可保存原生 timer 的逐轮 combine 记录；它默认关闭，支持 `--op-mode full` 或 `no-dispatch`，均需 `--timer 1 --measure-timer`。原生 kernel、打点和当前 v4 缓冲布局保持不变。采样只读取每个 lane 的少量首末计数，避免每轮将完整约204MiB的timer缓冲复制到Host。
 
 ```bash
 bash scripts/pull_and_run_megamoe_ep64.sh \
@@ -106,7 +106,9 @@ bash scripts/pull_and_run_megamoe_ep64.sh \
 
 ## EP64 部署
 
-180 部署对远端 worker 使用固定命令格式。所有 rank 从同一 Git 快照的 `tests/ep64-clock-align.default` 读取默认值，当前为 `1`。需要关闭对齐做对照时，使用将该文件设为 `0` 的测试快照。在测试 checkout 运行 `bash scripts/launch_megamoe_ep64.sh --timer 1 --routing balanced` 即可。该部署使用 LL 模式、200000 微秒提前量和原生 timer；自定义提前量与额外的 `--measure-timer` 采样需使用支持这些参数的部署。
+180 部署对远端 worker 使用固定命令格式。所有 rank 从同一 Git 快照的 `tests/ep64-clock-align.default` 读取默认值，本PR当前为 `0`，保留默认关闭约定；开启对齐需使用匹配的 `1` 测试快照。在测试 checkout 运行 `bash scripts/launch_megamoe_ep64.sh --timer 1 --routing balanced` 即可。该部署使用 LL 模式、200000 微秒提前量和原生 timer；自定义提前量与额外的 `--measure-timer` 采样需使用支持这些参数的部署。
 
 本分支保留 URMA V5 的 timer v4、tile tag 和物理核轨道；校准只改变 JSON 的时间坐标，CSV 仍保留本地 cycle。
 历史 v3 部署与本分支不能混用 timer buffer 或解码器，更新时须使用同版本的扩展、JIT 头文件和 Python 模块。
+
+`--op-mode no-dispatch` 保留 full 融合实现，计时外准备真实 routed 输入并恢复每轮就绪状态，仅去掉 metadata dispatch 和远端输入 pull。容量、输出校验及计时边界见 [no-dispatch 说明](megamoe/README.md#no-dispatch-的准备与限制)。

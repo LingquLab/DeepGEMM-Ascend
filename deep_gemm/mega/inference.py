@@ -49,6 +49,8 @@ class SymmBuffer:
         self.num_shared_experts = num_shared_experts
         self.mma_type = mma_type
         self.activation = activation
+        self._last_full = None
+        self._no_dispatch = None
 
         port_ids = None if union_port_ids is None else tuple(union_port_ids)
         if union_sync not in (None, 'v2', 'v3', 'v4', 'v5'):
@@ -98,6 +100,8 @@ class SymmBuffer:
 
     def destroy(self) -> None:
         """Drop this owner's references; views require another live owner of the allocation."""
+        self._no_dispatch = None
+        self._last_full = None
         self.handle = None
         self.buffer = None
         self.group = None
@@ -126,6 +130,15 @@ class SymmBuffer:
     @property
     def num_bytes(self) -> int:
         return self.buffer.nbytes
+
+    def prepare_no_dispatch(self) -> None:
+        """一次真实 full 完成后冻结 routed 输入及metadata，供融合 no-dispatch 重复运行。
+
+        各rank必须共同调用。输入、路由、容量、low_latency及共享scratch布局不得改变；
+        routed blocks 超出ring容量时全组报错。改变输入后须重新 full 并准备。
+        """
+        from .no_dispatch import PreparedNoDispatch
+        self._no_dispatch = PreparedNoDispatch(self)
 
 
 def _transform_weight_nz(t: torch.Tensor) -> torch.Tensor:
@@ -218,7 +231,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      low_latency: bool | None = None,
                      timer: torch.Tensor | None = None,
                      combine_urma: bool = False,
-                     before_launch=None) -> None:
+                     before_launch=None,
+                     no_dispatch: bool = False) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
     If `low_latency` is specified, all ranks in the group must pass the same value;
@@ -230,8 +244,20 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     Buffers configured with union_port_ids require explicit low_latency=True.
     `before_launch` runs after JIT compilation and immediately before the fused
     launch, allowing a caller to enqueue clock alignment on the current stream.
+    `no_dispatch=True` 复用 prepare_no_dispatch 冻结的输入；每轮在launch/对齐前
+    同步上一轮并恢复本地就绪状态，不执行metadata dispatch或远端输入pull。
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
+    signature = (y.size(0), low_latency, combine_urma)
+    if no_dispatch and (combine_urma or sym_buffer._union_sync_mode):
+        raise ValueError('no-dispatch 当前仅支持原MTE路径；请显式使用 --combine-policy mte')
+    if no_dispatch and not _C.get_dry_run():
+        if sym_buffer._no_dispatch is None:
+            raise RuntimeError('no-dispatch 需要先运行 full，再调用 SymmBuffer.prepare_no_dispatch()')
+        sym_buffer._no_dispatch.restore(sym_buffer, signature)
+    elif not no_dispatch and not _C.get_dry_run():
+        sym_buffer._no_dispatch = None
+        sym_buffer._last_full = signature
     _C.fp8_fp4_mega_moe(
         y,
         l1_weights, l2_weights,
@@ -245,5 +271,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_sync_mode, before_launch
+        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_sync_mode, before_launch, no_dispatch
     )

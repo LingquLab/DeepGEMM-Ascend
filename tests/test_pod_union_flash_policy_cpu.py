@@ -61,6 +61,7 @@ class FlashCombinePolicyTests(unittest.TestCase):
             get_symm_buffer_size_for_mega_moe=lambda _ep, _experts, capacity, *args: (capacity, None),
             set_dry_run=lambda _: None)
         scope = dict(
+            FUSED_MODES=('full', 'no-dispatch'),
             select_pod_union_flash_policy=policy.select_pod_union_flash_policy,
             init_dist=lambda *_: (0, 64, group),
             deep_gemm=SimpleNamespace(_C=native, SymmBuffer=Buffer),
@@ -71,7 +72,7 @@ class FlashCombinePolicyTests(unittest.TestCase):
                 (case.tokens, case.buffer.sync, case.combine_urma)))
         exec(compile(ast.Module(body=[main], type_ignores=[]), 'test_mega_moe.py', 'exec'), scope)
         args = SimpleNamespace(
-            num_processes=8, low_latency=True, combine_policy='auto', profile_timer=False, timer_dir=None,
+            num_processes=8, low_latency=True, combine_policy='auto', profile_timer=False, timer_dir=None, op_mode='full',
             clock_align=False, skip_baseline=True, routing='uniform', rms_norm=False, rms_eps=None,
             out_dtype='bf16', skip_correctness=True, skip_prof=False, samples_dir=None,
             skip_baseline_timing=True, measure_timer=False,
@@ -84,6 +85,9 @@ class FlashCombinePolicyTests(unittest.TestCase):
         self.assertEqual(prepared, [(None, hosts), ('v5', hosts)])
         self.assertEqual(observed, [(32, None, False), (64, None, False), (128, None, False),
                                     (256, None, True), (512, 'v5', True), (1024, 'v5', True)])
+        args.op_mode = 'no-dispatch'
+        with self.assertRaisesRegex(ValueError, '--combine-policy mte'):
+            scope['test'](0, args)
 
     def test_default_is_limited_to_the_supported_shape(self):
         flash = dict(ep=64, local_ranks=8, hidden=5120, intermediate_hidden=2304,

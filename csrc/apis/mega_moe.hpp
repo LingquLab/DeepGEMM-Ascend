@@ -330,7 +330,7 @@ static void register_apis(py::module_& m) {
     m.def("_mega_moe_no_dispatch_views", [](SymmBuffer& handle, uint32_t experts, uint32_t capacity,
             uint32_t topk, uint32_t hidden, uint32_t intermediate, uint32_t shared) {
         const auto world = static_cast<uint32_t>(handle.buffer_ptrs.size());
-        const auto w = handle.get_workspace(get_workspace(world, experts, capacity, topk, hidden, intermediate, shared).config);
+        const auto w = handle.get_workspace(get_workspace(world, experts, capacity, topk, hidden, intermediate, shared, 0).config);
         const auto& b = handle.buffer;
         return py::make_tuple(
             slice_buffer(b, w.expert_src_m_end.offset, {experts / world, w.config.src_m_end_gm_stride}, torch::kInt32),

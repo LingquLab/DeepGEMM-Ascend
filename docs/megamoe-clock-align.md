@@ -90,6 +90,20 @@ bash scripts/pull_and_run_megamoe_ep64.sh \
 
 每rank原始数据写入 `rankXXXX_msprof.csv`，正式采样的clock元数据写入 `rankXXXX_clock_samples.json`。`kernel_distributions.json` 保存同轮所有rank的max-min极差、最慢rank及全rank样本分布，包含min/max/P50/P95。开启clock时逐轮核对所有rank的reference一致。BS是每rank token数，总BS为其乘实际EP数。
 
+### 融合 combine 的时间分布
+
+显式追加 `--measure-combine` 可保存原生 timer 的逐轮 combine 记录；它默认关闭，只支持 `--op-mode full --timer 1 --measure-timer`。原生 kernel、打点和 v3 缓冲布局保持不变。采样只读取每个 lane 的少量首末计数，避免每轮将完整约204MiB的timer缓冲复制到Host。
+
+```bash
+bash scripts/pull_and_run_megamoe_ep64.sh \
+  --op-mode full --timer 1 --measure-timer --measure-combine \
+  --clock-align 1 --align-mode at-first
+```
+
+`rankXXXX_combine_samples.json` 保存30轮正式记录及对齐信息。主指标 `combine_envelope_us` 从本 rank 最早的 combine push/reduce issue 开始，到最晚的 AIV output-sync 结束；它覆盖流水中等待、归并和输出排空，也可能包含重叠计算。各事件族另存首末跨度和活跃 lane 数，不将并行 AIV 耗时相加。计时版本、计数溢出、缺失事件或非法时间范围会报错。
+
+集群 `combine_distributions.json` 按相同 iteration 汇总各 rank 的极差、最慢 rank 和全部样本分布。这是融合路径中的时间包络，不能等同于独立 DeepEP combine API 的 stream-event 区间或纯网络传输时间。full 的 PMU 采样沿用 `bench_msprof` 的默认 L2 flush/同步配置，分步模式当前不额外 flush L2；跨模式比较时应同时注明 timer、缓存和计时边界，不能直接据此计算加速比。
+
 ## EP64 部署
 
 180 部署对远端 worker 使用固定命令格式。所有 rank 从同一 Git 快照的 `tests/ep64-clock-align.default` 读取默认值，当前为 `1`。需要关闭对齐做对照时，使用将该文件设为 `0` 的测试快照。在测试 checkout 运行 `bash scripts/launch_megamoe_ep64.sh --timer 1 --routing balanced` 即可。该部署使用 LL 模式、200000 微秒提前量和原生 timer；自定义提前量与额外的 `--measure-timer` 采样需使用支持这些参数的部署。

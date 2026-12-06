@@ -114,6 +114,10 @@ def launch(args, output, code):
                     '--num-topk', '6', '--num-shared-experts', '1', '--activation-clamp', '10',
                     '--routing', args.routing, '--low-latency', str(args.low_latency), '--skip-baseline',
                     '--num-tokens', *map(str, args.num_tokens)]
+            # Rank 0 broadcasts the sampling policy during setup. Deployed peers
+            # accept the original worker CLI and need no additional arguments.
+            if node == 0 and args.timer == 0:
+                test += ['--flush-l2', str(args.flush_l2)]
             if os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
                 test += ['--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us)]
             if args.measure_timer:
@@ -193,7 +197,8 @@ def summarize_rank_samples(samples):
 def verify(args, output):
     world = len(args.hosts) * args.num_processes
     summary, timings, percentiles = [], [], []
-    print(f'EP{world}  LL={args.low_latency}  timer={args.timer}  routing={args.routing}', flush=True)
+    cache = f'  flush_l2={args.flush_l2}' if args.timer == 0 else ''
+    print(f'EP{world}  LL={args.low_latency}  timer={args.timer}  routing={args.routing}{cache}', flush=True)
     if not args.timer and not args.measure_timer:
         print(' BS/rank   ranks   rounds     P50(us)     P95(us)     P99(us)', flush=True)
     for case, bs in enumerate(args.num_tokens, 1):
@@ -281,6 +286,8 @@ def main():
                         help='1: low-latency (default); 0: regular path')
     parser.add_argument('--num-tokens', '--bs', nargs='+', type=int, default=[32, 64, 128, 256, 512, 1024])
     parser.add_argument('--routing', choices=['balanced', 'uniform', 'skew'], default='balanced')
+    parser.add_argument('--flush-l2', type=int, choices=(0, 1),
+                        help='timer 0: flush device L2 before every measured launch (default: 1)')
     parser.add_argument('--repo', default=str(Path(__file__).resolve().parents[1]), help='same absolute checkout path on every node')
     parser.add_argument('--env-file', help='absolute shell environment file available on every node')
     parser.add_argument('--python', default='python3', help='worker interpreter after environment setup')
@@ -304,6 +311,10 @@ def main():
         default_clock = int(clock_file.read_text().strip())
         parser.set_defaults(clock_align=default_clock)
     args = parser.parse_args()
+    if args.timer == 0 and args.flush_l2 is None:
+        args.flush_l2 = 1
+    elif args.timer == 1 and args.flush_l2 is not None:
+        parser.error('--flush-l2 is only used with --timer 0')
     if restricted:
         if args.clock_align != default_clock or args.clock_align_lead_us != 200000 or args.measure_timer or args.low_latency != 1:
             parser.error(f'This restricted EP64 snapshot runs LL=1, clock-align={default_clock}, '

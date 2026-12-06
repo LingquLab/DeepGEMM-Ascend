@@ -302,6 +302,7 @@ def bench_msprof(
         suppress_verbose_output: bool = True,
         backend: Literal['slow', 'fast', 'persistent'] = 'persistent',
         sample_csv: Path | None = None,
+        sync_before_sample: bool = False,
     ) -> KernelProfile | list[KernelProfile | None] | dict[str, KernelProfile]:
     """Profile kernel(s) with pipe utilization from a selected PMU backend.
 
@@ -309,6 +310,7 @@ def bench_msprof(
         kernel_names: str  -> match one kernel by substring, return KernelProfile
                       list[str] -> return each kernel in list (or None if not found)
         flush_l2: If True, flush L2 cache between iterations.
+        sync_before_sample: Synchronize the local device even when L2 flushing is disabled.
         barrier_comm_profiling: If True, call barrier() before each iteration.
         barrier: Optional callable to synchronize across ranks (e.g. dist.barrier).
         return_all_kernels: If True, return dict[str, KernelProfile] of every kernel
@@ -354,6 +356,8 @@ def bench_msprof(
         for _ in range(num_tests):
             if flush_l2:
                 flush_l2_cache()
+            elif sync_before_sample:
+                torch.npu.synchronize()
             if profile_barrier is not None:
                 # 20ms, keep the device busy so the barrier dominates instead
                 # of kernel launch gaps.

@@ -310,9 +310,10 @@ def sync_before_forward(group):
         dist.all_reduce(torch.ones(1, device='npu', dtype=torch.float32), group=group)
 
 
-def benchmark(case, skip_baseline_timing=False, low_latency=None, sample_csv=None):
+def benchmark(case, skip_baseline_timing=False, low_latency=None, sample_csv=None, flush_l2=True):
     sync_before_forward(case.buffer.group)
-    profile = partial(bench_msprof, kernel_names='mega_moe_impl', barrier_comm_profiling=True, backend='fast')
+    profile = partial(bench_msprof, kernel_names='mega_moe_impl', barrier_comm_profiling=True,
+                      backend='fast', flush_l2=flush_l2, sync_before_sample=True)
     prof = profile(partial(case.run_fused, use_rms_norm=False, low_latency=low_latency), sample_csv=sample_csv)
     on_us = profile(partial(case.run_fused, low_latency=low_latency)).dur_us if case.rms_weight is not None else 0.0
     baseline_us = 0.0
@@ -321,7 +322,8 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, sample_csv=Non
                         'fp8_dequant_gemm_impl', 'fp8_gemm_impl', 'swiglu_forward_kernel',
                         'combine_impl', 'combine_reduce_epilogue_impl']
         # Keep every GEMM specialization; list queries in bench_msprof select only the first match
-        profiles = bench_msprof(case.run_baseline, return_all_kernels=True, barrier_comm_profiling=True, backend='fast')
+        profiles = bench_msprof(case.run_baseline, return_all_kernels=True, barrier_comm_profiling=True,
+                                backend='fast', flush_l2=flush_l2, sync_before_sample=True)
         num_swiglu_calls = 1 + (case.buffer.num_shared_experts > 0 and case.y.size(0) > 0)
         baseline_us = sum(profile.dur_us * (num_swiglu_calls if 'swiglu' in name else 1)
                           for name, profile in profiles.items() if any(kernel in name for kernel in kernel_names))
@@ -362,6 +364,11 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, sample_csv=Non
 
 def test(local_rank, args):
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
+    if args.samples_dir is not None and num_ranks > 1:
+        # The launcher supplies the option on node 0. Agree once before warmup.
+        policy = torch.tensor([args.flush_l2], dtype=torch.int32, device='npu')
+        dist.broadcast(policy, src=0, group=group)
+        args.flush_l2 = policy.item()
 
     def buffer_key(config):
         (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = config
@@ -430,7 +437,7 @@ def test(local_rank, args):
                     sample_csv = (args.samples_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}' /
                                   f'rank{rank:04d}_msprof.csv') if args.samples_dir else None
                     dist_print(benchmark(case, args.skip_baseline_timing, low_latency=args.low_latency,
-                                         sample_csv=sample_csv), once_in_node=True)
+                                         sample_csv=sample_csv, flush_l2=bool(args.flush_l2)), once_in_node=True)
                 else:
                     dist_print('SKIP' if args.skip_correctness else 'PASS', once_in_node=True)
                 if timer is not None or args.measure_timer:
@@ -466,7 +473,8 @@ def test(local_rank, args):
                         sample = trace_dir / f'rank{rank:04d}_msprof.csv'
                         bench_msprof(measured_forward, kernel_names='mega_moe_impl',
                                      num_warmups=10, num_tests=30, backend='fast',
-                                     barrier_comm_profiling=True, sample_csv=sample)
+                                     barrier_comm_profiling=True, sample_csv=sample,
+                                     flush_l2=bool(args.flush_l2), sync_before_sample=True)
                         (trace_dir / f'rank{rank:04d}_clock_samples.json').write_text(json.dumps(
                             dict(clock_align=bool(clock_align), timer=int(timer is not None), warmups=10,
                                  measured=30, samples=measured_clocks[-30:]), indent=2) + '\n')
@@ -509,6 +517,8 @@ if __name__ == '__main__':
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
     parser.add_argument('--samples-dir', type=Path, help='write one msprof kernel duration per measured launch and rank')
+    parser.add_argument('--flush-l2', type=int, choices=(0, 1), default=1,
+                        help='flush device L2 before each msprof sample (default: 1)')
     parser.add_argument('--measure-timer', action='store_true',
                         help='额外采集 10 轮预热、30 轮融合 task PMU 耗时，支持 timer 开关，默认关闭')
     default_clock = int(Path(__file__).with_name('ep64-clock-align.default').read_text().strip())

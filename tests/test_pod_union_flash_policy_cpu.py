@@ -82,7 +82,7 @@ class FlashCombinePolicyTests(unittest.TestCase):
         self.assertEqual(roots, [(None, 256), ('v5', 1024)])
         hosts = tuple(rank // 8 for rank in range(64))
         self.assertEqual(prepared, [(None, hosts), ('v5', hosts)])
-        self.assertEqual(observed, [(32, None, False), (64, None, False), (128, None, True),
+        self.assertEqual(observed, [(32, None, False), (64, None, False), (128, None, False),
                                     (256, None, True), (512, 'v5', True), (1024, 'v5', True)])
 
     def test_default_is_limited_to_the_supported_shape(self):

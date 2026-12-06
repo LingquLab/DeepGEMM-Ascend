@@ -128,6 +128,8 @@ def launch(args, output, code):
                          '--align-mode', args.align_mode, '--op-mode', args.op_mode]
             if args.measure_timer:
                 test.append('--measure-timer')
+            if args.measure_combine:
+                test.append('--measure-combine')
             if args.timer or args.measure_timer:
                 test.append('--skip-prof')
             # The deployed SSH wrapper checks the final worker argument as the output directory.
@@ -204,13 +206,14 @@ def verify(args, output):
     if getattr(args, 'op_mode', 'full') != 'full':
         return verify_steps(args, output)
     world = len(args.hosts) * args.num_processes
-    summary, timings, percentiles = [], [], []
+    summary, timings, percentiles, combine_timings = [], [], [], []
     print(f'EP{world}  LL={args.low_latency}  timer={args.timer}  routing={args.routing}', flush=True)
     if not args.timer and not args.measure_timer:
         print(' BS/rank   ranks   rounds     P50(us)     P95(us)     P99(us)', flush=True)
     for case, bs in enumerate(args.num_tokens, 1):
         maxima = [0.] * 30
         measured_ranks = []
+        combine_ranks = []
         references = None
         for rank in range(world):
             directory = output / f'node{rank // args.num_processes:02d}' / f'case{case:03d}_bs{bs}_shared1'
@@ -255,6 +258,20 @@ def verify(args, output):
                         if references is not None and references != local:
                             raise RuntimeError(f'Cross-rank clock reference mismatch: {directory}, rank {rank}')
                         references = local
+                    if getattr(args, 'measure_combine', False):
+                        records = json.loads((directory / f'rank{rank:04d}_combine_samples.json').read_text())
+                        samples = records['samples']
+                        if (records['rank'] != rank or records['world_size'] != world or
+                                records['tokens_per_rank'] != bs or records['timer'] != 1 or
+                                records['timing'] != 'native_combine_envelope' or
+                                [x['iteration'] for x in samples] != list(range(1, 31))):
+                            raise RuntimeError(f'Invalid combine samples: {directory}, rank {rank}')
+                        combine_durations = [x['combine_envelope_us'] for x in samples]
+                        if any(not math.isfinite(x) or x <= 0 for x in combine_durations):
+                            raise RuntimeError(f'Invalid combine duration: {directory}, rank {rank}')
+                        if [x['clock_alignment'] for x in samples] != clocks['samples']:
+                            raise RuntimeError(f'Combine clock references differ: {directory}, rank {rank}')
+                        combine_ranks.append(combine_durations)
                 else:
                     maxima = [max(a, b) for a, b in zip(maxima, durations)]
         if args.timer:
@@ -263,6 +280,10 @@ def verify(args, output):
             timings.append(dict(tokens_per_rank=bs, ranks=world, samples_per_rank=30,
                                 clock_align=bool(args.clock_align), timer=args.timer,
                                 **summarize_rank_samples(measured_ranks)))
+            if combine_ranks:
+                combine_timings.append(dict(tokens_per_rank=bs, ranks=world, samples_per_rank=30,
+                    timing='native_combine_envelope', timer=1, clock_align=bool(args.clock_align),
+                    **summarize_rank_samples(combine_ranks)))
         elif not args.timer:
             values = distribution(maxima)
             # 保留原 timer=0 输出的 P99 列。
@@ -273,6 +294,8 @@ def verify(args, output):
             print('{:8d} {:7d} {:8d} {:11.3f} {:11.3f} {:11.3f}'.format(*percentiles[-1]), flush=True)
     if timings:
         (output / 'kernel_distributions.json').write_text(json.dumps(timings, indent=2) + '\n')
+    if combine_timings:
+        (output / 'combine_distributions.json').write_text(json.dumps(combine_timings, indent=2) + '\n')
     if args.timer:
         (output / 'timer_summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     elif percentiles:
@@ -372,6 +395,8 @@ def main():
     parser.add_argument('--clock-align-lead-us', type=int, default=200000, help='对齐预留时间，默认 200000 us')
     parser.add_argument('--measure-timer', action='store_true',
                         help='额外采集 30 轮融合 task PMU 耗时与每轮 rank 极差，支持 timer=0/1，默认关闭')
+    parser.add_argument('--measure-combine', action='store_true',
+                        help='记录融合combine的30轮原生timer包络；需 full、timer=1、measure-timer，默认关闭')
     parser.add_argument('--port', type=int, default=8361)
     parser.add_argument('--timeout', type=int, default=3600, help='worker timeout in seconds')
     deployed_env = DEPLOYMENT / 'etc/worker-env.sh'
@@ -385,13 +410,15 @@ def main():
         default_clock = int(clock_file.read_text().strip())
         parser.set_defaults(clock_align=default_clock)
     args = parser.parse_args()
+    if args.measure_combine and (args.op_mode != 'full' or args.timer != 1 or not args.measure_timer):
+        parser.error('--measure-combine requires --op-mode full --timer 1 --measure-timer')
     if args.op_mode == 'full' and args.clock_align and args.align_mode not in ('at-first', 'every'):
         parser.error('融合 kernel 没有独立 dispatch/combine 边界；请使用 baseline 或通信 op-mode')
     if args.op_mode != 'full' and (args.timer or args.measure_timer):
         parser.error('分步模式使用 stream event 计时，不支持融合 timer/measure-timer')
     if restricted:
         if (args.clock_align != default_clock or args.clock_align_lead_us != 200000 or args.measure_timer or
-                args.low_latency != 1 or args.op_mode != 'full' or args.align_mode != 'at-first'):
+                args.low_latency != 1 or args.op_mode != 'full' or args.align_mode != 'at-first' or args.measure_combine):
             parser.error(f'This restricted EP64 snapshot runs LL=1, clock-align={default_clock}, '
                          'lead=200000 us, without --measure-timer. Select the matching clock-on/off checkout.')
         print(f'Restricted EP64 test snapshot: clock-align={default_clock}, lead=200000 us', flush=True)

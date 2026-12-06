@@ -15,7 +15,7 @@ import torch.multiprocessing
 
 import deep_gemm
 from deep_gemm.mega.pod_union_policy import select_pod_union_flash_policy
-from deep_gemm.mega.timer import allocate_timer, export_trace
+from deep_gemm.mega.timer import allocate_timer, export_trace, collect_combine_sample
 from deep_gemm.mega.clock_align import ClockAlign
 from deep_gemm.testing import bench_msprof
 from deep_gemm.testing.envs import dist_print, init_dist
@@ -493,6 +493,7 @@ def test(local_rank, args):
                         print(f'rank {rank}: {count} timer events in {trace_dir}', flush=True)
                     if args.measure_timer:
                         measured_clocks = []
+                        combine_samples = []
 
                         def measured_forward():
                             sync_before_forward(group)
@@ -503,6 +504,9 @@ def test(local_rank, args):
                             else:
                                 run_timed()
                                 measured_clocks.append(None)
+                            if args.measure_combine and len(measured_clocks) > 10:
+                                combine_samples.append(dict(iteration=len(measured_clocks) - 10,
+                                    clock_alignment=measured_clocks[-1], **collect_combine_sample(timer, rank)))
 
                         # 同名融合 task 的主 PMU duration 包括尾部 flush，排除 sleep/校准。
                         sample = trace_dir / f'rank{rank:04d}_msprof.csv'
@@ -512,6 +516,10 @@ def test(local_rank, args):
                         (trace_dir / f'rank{rank:04d}_clock_samples.json').write_text(json.dumps(
                             dict(clock_align=bool(clock_align), timer=int(timer is not None), warmups=10,
                                  measured=30, samples=measured_clocks[-30:]), indent=2) + '\n')
+                        if args.measure_combine:
+                            (trace_dir / f'rank{rank:04d}_combine_samples.json').write_text(json.dumps(
+                                dict(rank=rank, world_size=num_ranks, tokens_per_rank=num_tokens,
+                                     timing='native_combine_envelope', timer=1, samples=combine_samples), indent=2) + '\n')
                     dist.barrier(group)
         finally:
             case.destroy()
@@ -556,6 +564,8 @@ if __name__ == '__main__':
     parser.add_argument('--samples-dir', type=Path, help='write one msprof kernel duration per measured launch and rank')
     parser.add_argument('--measure-timer', action='store_true',
                         help='额外采集 10 轮预热、30 轮融合 task PMU 耗时，支持 timer 开关，默认关闭')
+    parser.add_argument('--measure-combine', action='store_true',
+                        help='记录融合 combine 的30轮原生timer包络；需 timer-dir 与 measure-timer，默认关闭')
     default_clock = int(Path(__file__).with_name('ep64-clock-align.default').read_text().strip())
     parser.add_argument('--clock-align', type=int, choices=[0, 1], default=default_clock,
                         help='算子前在当前 stream 调用 sleep-until-tick；默认值来自本测试快照')
@@ -574,6 +584,8 @@ if __name__ == '__main__':
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     args = parser.parse_args()
+    if args.measure_combine and (args.op_mode != 'full' or not args.timer_dir or not args.measure_timer):
+        parser.error('--measure-combine requires full mode, --timer-dir and --measure-timer')
     if args.op_mode == 'full' and args.clock_align and args.align_mode not in ('at-first', 'every'):
         parser.error('融合 kernel 没有独立 dispatch/combine 边界；请使用 baseline 或通信 op-mode')
     if args.op_mode != 'full' and (args.timer_dir or args.measure_timer):

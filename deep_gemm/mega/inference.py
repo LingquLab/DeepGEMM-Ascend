@@ -139,6 +139,20 @@ class SymmBuffer:
         """Prepare routed or shared weights for the dtype of this buffer."""
         return transform_weights_for_mega_moe(l1_weights, l2_weights, input_dtype=self.input_dtype)
 
+    def prepare_combine_urma(self, rank_hosts: list[int] | None = None, *, ports: str = 'auto') -> torch.Tensor:
+        """Collectively prepare LL Combine channels. For multi-host EP, pass the same host-ID list on all ranks.
+
+        Hosts must have equal rank counts. Local EP8 may omit the list to use the intra-host CTP path.
+        ports为auto（原选择）、6或6+2；同一活动buffer不能改端口配置。
+        """
+        assert self.handle is not None
+        if ports not in ('auto', '6', '6+2'):
+            raise ValueError('URMA ports 必须是 auto、6 或 6+2')
+        rows = self.handle.prepare_combine_urma([] if rank_hosts is None else rank_hosts,
+                                               {'auto': 0, '6': 6, '6+2': 8}[ports])
+        dist.barrier(self.group)
+        return rows
+
     @property
     def num_bytes(self) -> int:
         return self.buffer.nbytes

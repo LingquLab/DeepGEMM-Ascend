@@ -1,9 +1,9 @@
 # MegaMoE 算子前时钟对齐
 
-保持原生 MegaMoE kernel、打点位置和 v4 timer，仅为融合算子增加可选的设备时钟校准和定时放行。EP64 默认开启。
+保持原生 MegaMoE kernel、打点位置和 v4 timer，提供可选的设备时钟校准和定时放行。分步脚本的完整用法、32p性能和原始样本见 [MegaMoE 使用及性能 README](megamoe/README.md)。本PR保留默认关闭，需要显式开启：
 
 ```bash
-bash scripts/pull_and_run_megamoe_ep64.sh --timer 1
+bash scripts/pull_and_run_megamoe_ep64.sh --timer 1 --clock-align 1
 ```
 
 调用路径为入口脚本 → 集群 runner → `tests/test_mega_moe.py` → `fp8_fp4_mega_moe`。时钟对齐覆盖融合算子的性能采样、正确性主调用和 timer 采集。普通启动可用 `--clock-align 0` 关闭对齐。默认测试配置仍为 H/I=5120/2304、E384、top6、共享专家1、balanced、low-latency、FP8输入/FP4 routed权重/BF16输出。

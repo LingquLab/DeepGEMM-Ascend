@@ -161,6 +161,8 @@ MQA scoring for the DeepSeek Lightning Indexer. The kernel is FIX-pipe bound rat
 
 ### MegaMoE
 
+通信分步测试、五种时钟对齐位置、32p使用示例与性能原始样本，见 [MegaMoE 使用及性能 README](docs/megamoe/README.md)。
+
 Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked over EP8 with top-k=6 (each token routed to 6 experts) and one shared expert; all values are averaged across 8 ranks.
 
 | #Experts | Hidden | Intermediate | Tokens | Latency (us) | Computation (TFLOPS) | Memory bandwidth (GB/s) | Communication bandwidth (GB/s) |

@@ -86,7 +86,7 @@ class FlashCombinePolicyTests(unittest.TestCase):
         self.assertEqual(observed, [(32, None, False), (64, None, False), (128, None, False),
                                     (256, None, True), (512, 'v5', True), (1024, 'v5', True)])
         args.op_mode = 'no-dispatch'
-        with self.assertRaisesRegex(ValueError, '--combine-policy mte'):
+        with self.assertRaisesRegex(ValueError, 'POD Union/V5'):
             scope['test'](0, args)
 
     def test_default_is_limited_to_the_supported_shape(self):
@@ -101,6 +101,22 @@ class FlashCombinePolicyTests(unittest.TestCase):
         for bs in (0, 192, 768, 4096):
             with self.subTest(bs=bs):
                 self.assertEqual(select(bs, **flash).backend, 'mte')
+
+    def test_explicit_urma_v0_does_not_enable_pod_union(self):
+        for ep in (8, 16, 32, 64):
+            for tokens in (0, 17, 32, 256, 512, 1024, 4096):
+                selected = policy.select_pod_union_flash_policy(tokens, ep=ep, local_ranks=8,
+                    hidden=5120, intermediate_hidden=2304, experts=384, topk=6, shared=1,
+                    low_latency=True, force_urma_v0=True)
+                self.assertTrue(selected.combine_urma)
+                self.assertIsNone(selected.union_sync)
+
+    def test_explicit_urma_v0_rejects_unsupported_calls(self):
+        config = dict(ep=16, local_ranks=8, hidden=5120, intermediate_hidden=2304,
+                      experts=384, topk=6, shared=1, low_latency=True, force_urma_v0=True)
+        for changes, tokens in (({'ep': 4}, 32), ({'low_latency': False}, 32), ({}, 4097)):
+            with self.subTest(changes=changes, tokens=tokens), self.assertRaises(ValueError):
+                policy.select_pod_union_flash_policy(tokens, **(config | changes))
 
 
 if __name__ == '__main__':

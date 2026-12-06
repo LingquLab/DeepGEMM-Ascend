@@ -16,8 +16,8 @@ class PreparedNoDispatch:
 
         if buffer._last_full is None:
             raise RuntimeError('prepare_no_dispatch 必须紧接同一输入和布局的一次 full 调用')
-        if buffer._union_sync_mode or buffer._last_full[2]:
-            raise ValueError('no-dispatch 当前仅支持原MTE路径；请显式使用 --combine-policy mte，full对照也使用相同配置')
+        if buffer._union_sync_mode:
+            raise ValueError('no-dispatch 不支持POD Union/V5；请显式使用 --combine-policy mte 或 urma-v0，full对照使用相同配置')
         torch.npu.synchronize()
         dist.barrier(buffer.group)
         prefixes, self.count, progress, ring = _C._mega_moe_no_dispatch_views(
@@ -41,7 +41,7 @@ class PreparedNoDispatch:
         import torch.distributed as dist
 
         if signature != self.signature:
-            raise ValueError('no-dispatch 的 token 数与 low_latency 必须与准备它的 full 一致')
+            raise ValueError('no-dispatch 的 token数、low_latency 和 combine后端必须与准备它的 full 一致')
         # 本地 cleanup 完成、所有rank的上一轮 combine 退休后再发布下一轮输入。
         torch.npu.synchronize()
         dist.barrier(buffer.group)

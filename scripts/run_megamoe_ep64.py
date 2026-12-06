@@ -224,6 +224,14 @@ def verify(args, output):
                         record['rank'] != rank or record['world_size'] != world or
                         record['tokens_per_rank'] != bs or record['reference'] != 'full' or record['repeated'] < 3):
                     raise RuntimeError(f'Invalid no-dispatch correctness record: {directory}, rank {rank}')
+                if args.combine_policy == 'urma-v0' and record['combine_backend'] != 'v0':
+                    raise RuntimeError(f'Expected URMA v0: {directory}, rank {rank}')
+                if record['combine_backend'] == 'v0':
+                    expected = record['urma_expected_rows']
+                    rows = [record['full_urma_rows'], *record['no_dispatch_urma_rows']]
+                    if (len(rows) != record['repeated'] + 1 or expected < 0 or
+                            any(len(row) != 32 or min(row) < 0 or sum(row) != expected for row in rows)):
+                        raise RuntimeError(f'URMA row count mismatch: {directory}, rank {rank}')
             if args.timer:
                 for ext in ('csv', 'json'):
                     path = directory / f'rank{rank:04d}_timer.{ext}'
@@ -391,8 +399,8 @@ def main():
                         help='1: low-latency (default); 0: regular path')
     parser.add_argument('--num-tokens', '--bs', nargs='+', type=int, default=[32, 64, 128, 256, 512, 1024])
     parser.add_argument('--routing', choices=['balanced', 'uniform', 'skew'], default='balanced')
-    parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
-                        help='select the EP64 Flash Combine backend automatically, or force MTE')
+    parser.add_argument('--combine-policy', choices=('auto', 'mte', 'urma-v0'), default='auto',
+                        help='auto按EP64/BS选后端（默认）；mte固定MTE；urma-v0选择无POD的URMA，要求EP8/16/32/64、LL=1')
     parser.add_argument('--repo', default=str(Path(__file__).resolve().parents[1]), help='same absolute checkout path on every node')
     parser.add_argument('--env-file', help='absolute shell environment file available on every node')
     parser.add_argument('--python', default='python3', help='worker interpreter after environment setup')
@@ -420,6 +428,8 @@ def main():
         default_clock = int(clock_file.read_text().strip())
         parser.set_defaults(clock_align=default_clock)
     args = parser.parse_args()
+    if args.combine_policy == 'urma-v0' and (args.op_mode not in FUSED_MODES or args.low_latency != 1):
+        parser.error('--combine-policy urma-v0 要求 full/no-dispatch 和 --LL 1')
     if args.measure_combine and (args.op_mode not in FUSED_MODES or args.timer != 1 or not args.measure_timer):
         parser.error('--measure-combine requires full/no-dispatch, --timer 1 and --measure-timer')
     if args.op_mode in FUSED_MODES and args.clock_align and args.align_mode not in ('at-first', 'every'):

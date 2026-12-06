@@ -385,7 +385,8 @@ def test(local_rank, args):
         return select_pod_union_flash_policy(
             tokens, ep=num_ranks, local_ranks=args.num_processes, hidden=hidden,
             intermediate_hidden=intermediate, experts=experts, topk=topk, shared=shared,
-            low_latency=args.low_latency, force_mte=args.combine_policy == 'mte')
+            low_latency=args.low_latency, force_mte=args.combine_policy == 'mte',
+            force_urma_v0=args.combine_policy == 'urma-v0')
 
     def buffer_key(config):
         (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = config
@@ -396,10 +397,11 @@ def test(local_rank, args):
         return num_bytes, capacity, experts, topk, shared
 
     policies = {config: select_policy(config) for config in args.configs}
-    if args.op_mode == 'no-dispatch' and any(policy.combine_urma for policy in policies.values()):
-        raise ValueError('no-dispatch 当前仅支持原MTE路径；请显式使用 --combine-policy mte，full对照也使用相同配置')
+    if args.op_mode == 'no-dispatch' and any(policy.union_sync for policy in policies.values()):
+        raise ValueError('no-dispatch 不支持POD Union/V5；请显式使用 --combine-policy mte 或 urma-v0，full对照使用相同配置')
     rank_hosts = [r // args.num_processes for r in range(num_ranks)]
     bases = {}
+    urma_counters = {}
     # 两种布局分别复用一块 GM。URMA 在分片 JIT 前由全 rank 一起建链。
     for union_sync in (None, 'v5'):
         layout_configs = [config for config in args.configs if policies[config].union_sync == union_sync]
@@ -411,7 +413,7 @@ def test(local_rank, args):
             num_shared_experts=shared, union_sync=union_sync,
             union_port_ids=rank_hosts if union_sync else None)
         if any(policies[config].combine_urma for config in layout_configs):
-            base.prepare_combine_urma(rank_hosts)
+            urma_counters[union_sync] = base.prepare_combine_urma(None if num_ranks == args.num_processes else rank_hosts)
         bases[union_sync] = base
     timer = allocate_timer(next(iter(bases.values())).buffer.device) if args.profile_timer or args.timer_dir is not None else None
     clock_align = ClockAlign(group, args.clock_align_lead_us) if args.clock_align else None
@@ -472,23 +474,45 @@ def test(local_rank, args):
                     print(f'{config} | Combine={policies[case_config].backend} | ', end='', flush=True)
                 if args.op_mode == 'no-dispatch':
                     sync_before_forward(group)
+                    rows = urma_counters.get(policies[case_config].union_sync) if case.combine_urma else None
+                    if rows is not None:
+                        rows.fill_(-1)
                     reference = case.run_fused(low_latency=args.low_latency).clone()
+                    reference_urma_rows = rows.cpu().tolist() if rows is not None else None
                     case.buffer.prepare_no_dispatch()
                     case.no_dispatch = True
                     stats = torch.zeros(num_experts // num_ranks, dtype=torch.int32, device=case.y.device)
-                    for _ in range(3):
+                    repeats = max(3, args.num_correctness_tests)
+                    urma_samples = []
+                    if rows is not None:
+                        counts = case.buffer.expert_recv_count.cpu()
+                        remote = [i for i in range(num_ranks) if
+                                  (i != rank if num_ranks == args.num_processes else rank_hosts[i] != rank_hosts[rank])]
+                        expected_rows = int(counts[remote].sum())
+                        assert min(reference_urma_rows) >= 0 and sum(reference_urma_rows) == expected_rows
+                    for _ in range(repeats):
+                        if rows is not None:
+                            rows.fill_(-1)
                         actual = case.run_fused(stats, low_latency=args.low_latency)
                         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
-                    torch.testing.assert_close(stats, case.buffer.expert_recv_count.sum(0).to(torch.int32) * 3,
+                        if rows is not None:
+                            sent = rows.cpu().tolist()
+                            assert min(sent) >= 0 and sum(sent) == expected_rows, (rank, sent, expected_rows)
+                            urma_samples.append(sent)
+                    torch.testing.assert_close(stats, case.buffer.expert_recv_count.sum(0).to(torch.int32) * repeats,
                                                rtol=0, atol=0)
                     if args.samples_dir or args.timer_dir:
                         result_root = args.timer_dir if args.timer_dir is not None else args.samples_dir
                         result_dir = result_root / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}'
                         result_dir.mkdir(parents=True, exist_ok=True)
                         (result_dir / f'rank{rank:04d}_no_dispatch.json').write_text(json.dumps(dict(
-                            op_mode=args.op_mode, correctness='PASS', reference='full', repeated=3,
+                            op_mode=args.op_mode, correctness='PASS', reference='full', repeated=repeats,
                             rank=rank, world_size=num_ranks, tokens_per_rank=num_tokens,
                             routed_blocks=case.buffer._no_dispatch.blocks,
+                            combine_backend=policies[case_config].backend,
+                            clock_align=bool(clock_align), align_mode=args.align_mode,
+                            urma_expected_rows=expected_rows if rows is not None else None,
+                            full_urma_rows=reference_urma_rows, no_dispatch_urma_rows=urma_samples,
                             preparation='full_outside_measurement'), indent=2) + '\n')
                 elif not args.skip_correctness:
                     sync_before_forward(group)
@@ -588,9 +612,10 @@ if __name__ == '__main__':
                         help='routing distribution: uniform (default), skew, or exact balanced routing')
     parser.add_argument('--low-latency', choices=('auto', '0', '1'), default='1',
                         help='default: low-latency path; use auto or 0 for other paths')
-    parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
-                        help='select the EP64 Flash Combine backend automatically, or force MTE')
-    parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
+    parser.add_argument('--combine-policy', choices=('auto', 'mte', 'urma-v0'), default='auto',
+                        help='auto按EP64/BS选后端（默认）；mte固定MTE；urma-v0显式选择无POD的URMA，要求EP8/16/32/64且LL=1或auto')
+    parser.add_argument('--num-correctness-tests', type=int, default=10,
+                        help='full重复校验次数，0跳过；no-dispatch在同一输入上重复，默认10且至少3轮')
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
     parser.add_argument('--samples-dir', type=Path, help='write one msprof kernel duration per measured launch and rank')
@@ -616,6 +641,8 @@ if __name__ == '__main__':
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     args = parser.parse_args()
+    if args.combine_policy == 'urma-v0' and args.op_mode not in FUSED_MODES:
+        parser.error('--combine-policy urma-v0 仅用于 full/no-dispatch 融合路径')
     if args.measure_combine and (args.op_mode not in FUSED_MODES or not args.timer_dir or not args.measure_timer):
         parser.error('--measure-combine requires full/no-dispatch, --timer-dir and --measure-timer')
     if args.op_mode in FUSED_MODES and args.clock_align and args.align_mode not in ('at-first', 'every'):

@@ -246,11 +246,12 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     launch, allowing a caller to enqueue clock alignment on the current stream.
     `no_dispatch=True` 复用 prepare_no_dispatch 冻结的输入；每轮在launch/对齐前
     同步上一轮并恢复本地就绪状态，不执行metadata dispatch或远端输入pull。
+    可与combine_urma=True组合使用URMA v0，但不支持POD Union/V5；准备full与重放后端须一致。
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
     signature = (y.size(0), low_latency, combine_urma)
-    if no_dispatch and (combine_urma or sym_buffer._union_sync_mode):
-        raise ValueError('no-dispatch 当前仅支持原MTE路径；请显式使用 --combine-policy mte')
+    if no_dispatch and sym_buffer._union_sync_mode:
+        raise ValueError('no-dispatch 不支持POD Union/V5；请显式使用 --combine-policy mte 或 urma-v0')
     if no_dispatch and not _C.get_dry_run():
         if sym_buffer._no_dispatch is None:
             raise RuntimeError('no-dispatch 需要先运行 full，再调用 SymmBuffer.prepare_no_dispatch()')

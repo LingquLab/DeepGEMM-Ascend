@@ -193,8 +193,8 @@ static void fp8_fp4_mega_moe(
     bool no_dispatch
 ) {
     // Config checks
-    TORCH_CHECK(!no_dispatch || (!combine_urma && pod_union_sync == 0),
-                "no-dispatch currently requires the MTE backend without POD Union; use --combine-policy mte");
+    TORCH_CHECK(!no_dispatch || pod_union_sync == 0,
+                "no-dispatch requires MTE or URMA v0 without POD Union; use --combine-policy mte/urma-v0");
     const auto [rm, rn, rk] = recipe;
     DJ_HOST_ASSERT(rm == 1 and rn == 1 and rk == 32);
     DJ_HOST_ASSERT(activation == "swiglu" and fast_math);

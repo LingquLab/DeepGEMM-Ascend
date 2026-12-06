@@ -5,7 +5,8 @@ from contextlib import nullcontext
 
 
 ALIGN_MODES = ('dispatch', 'combine', 'dispatch-combine', 'every', 'at-first')
-OP_MODES = ('full', 'baseline', 'dispatch', 'combine', 'dispatch-combine')
+OP_MODES = ('full', 'no-dispatch', 'baseline', 'dispatch', 'combine', 'dispatch-combine')
+FUSED_MODES = ('full', 'no-dispatch')
 
 
 class StepRunner:

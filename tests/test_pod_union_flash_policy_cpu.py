@@ -62,6 +62,7 @@ class FlashCombinePolicyTests(unittest.TestCase):
             get_symm_buffer_size_for_mega_moe=lambda _ep, _experts, capacity, *args: (capacity, None),
             set_dry_run=lambda _: None)
         scope = dict(
+            FUSED_MODES=('full', 'no-dispatch'),
             init_dist=lambda *_: (0, 64, group),
             deep_gemm=SimpleNamespace(_C=native, SymmBuffer=Buffer),
             dist=SimpleNamespace(barrier=lambda _: None, destroy_process_group=lambda: None),
@@ -71,7 +72,7 @@ class FlashCombinePolicyTests(unittest.TestCase):
                 (case.tokens, case.buffer.sync, kwargs["low_latency"])))
         exec(compile(ast.Module(body=[main], type_ignores=[]), 'test_mega_moe.py', 'exec'), scope)
         args = SimpleNamespace(
-            num_processes=8, low_latency=True, profile_timer=False, timer_dir=None,
+            num_processes=8, low_latency=True, combine_policy='auto', profile_timer=False, timer_dir=None, op_mode='full',
             clock_align=False, skip_baseline=True, routing='uniform', rms_norm=False, rms_eps=None,
             out_dtype='bf16', skip_correctness=True, skip_prof=False, samples_dir=None,
             skip_baseline_timing=True, measure_timer=False,

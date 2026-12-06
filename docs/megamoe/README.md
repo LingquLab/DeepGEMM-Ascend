@@ -122,6 +122,7 @@ PY
 | 参数 | 默认值 | 行为 |
 | --- | --- | --- |
 | `--op-mode` | `full` | 选择完整融合、非融合或通信 API 路径，见下表 |
+| `--combine-policy` | `auto` | auto沿用上游EP64/BS策略；mte固定MTE；urma-v0固定无POD的URMA v0 |
 | `--clock-align` | `0` | 只接受0/1；0关闭所有对齐，1按 align-mode 校准并定时放行 |
 | `--align-mode` | `at-first` | 选择每轮调用链内的对齐位置，见下表 |
 | `--clock-align-lead-us` | `200000` | 跨 rank 校准后，为排队定时放行预留的微秒数 |
@@ -152,17 +153,51 @@ shared 分支只在模型配置启用时存在。非融合模式当前使用 BF1
 
 ### no-dispatch 的准备与限制
 
-同步后的上游为 `baimangmang3/DeepGEMM-Ascend-public@c69b0da`，当前使用timer v4；本页16p/32p数据仍是rebase前MTE/v3的历史实测，不能当作新基线的实机验证。
+同步后的上游为 `baimangmang3/DeepGEMM-Ascend-public@c69b0da`，当前使用timer v4；本页归档的MTE/v3版16p/32p数据是rebase前历史实测；下面另列当前基线URMA v0的16p功能验证，不混用两批证据。
 
-上游 `--combine-policy auto` 在标准EP64 Flash配置的BS256选择URMA v0、BS512/1024选择URMA V5，其余默认档位走MTE。`no-dispatch` 当前保留原MTE实现，尚未适配URMA/POD Union的同步状态；请显式传 `--combine-policy mte`，full对照也用相同参数。选择到未支持的后端时在分配和建链前报错，不自动改后端。
+上游 `--combine-policy auto` 在标准EP64 Flash配置的BS256选择URMA v0、BS512/1024选择URMA V5，其余默认档位走MTE。`no-dispatch` 支持MTE和无POD调度的URMA v0，显式使用 `--combine-policy mte` 或 `--combine-policy urma-v0`；full对照使用相同参数。POD Union/V5仍不支持，选择到该组合时在分配和建链前报错，不自动切换后端。
 
-该模式不会拆成七个独立 API。每个输入先在采样外完成一次真实 full，保留原生 dispatch 产生的 routed FP8 输入、scale、route weight、来源与目的地 metadata；随后三次连续运行 no-dispatch，逐元素比较 full 输出，并核对累计 expert 统计。校验不随 `--skip-baseline` 或 `--skip-correctness` 关闭。每个 rank 保存 `rankXXXX_no_dispatch.json`。
+该模式不会拆成七个独立 API。每个输入先在采样外完成一次真实 full，保留原生 dispatch 产生的 routed FP8 输入、scale、route weight、来源与目的地 metadata；随后连续运行 no-dispatch，逐元素比较同后端full输出，并核对累计expert统计；次数由worker参数 `--num-correctness-tests` 指定，默认10且至少执行3轮。校验不随 `--skip-baseline` 或 `--skip-correctness` 关闭。每个 rank 保存 `rankXXXX_no_dispatch.json`。
 
 每轮正式 launch 前等待上一轮完成、执行全组 barrier，并恢复 routed block 数与分片输入就绪计数。上述操作、一次性 full 准备、JIT 编译和 clock-align 都不计入融合 task 的 PMU/native timer 区间。原生 trace 中不应包含 `AIV_METADATA` 或 `AIV_DISPATCH_*`，导出时会检查。
 
-输入采用原环形缓冲区复用，**实际 routed blocks 不得超过 ring capacity**；否则全组报错，不切换 baseline，也不读取被覆盖的输入。默认 H5120/I2304、EP16/32/64、balanced 六档满足此容量条件，偏斜路由或其他配置需以实际计数为准。改变输入、路由、token 数、low_latency 或共享 scratch 布局后必须重新 full 并准备。Python API 为 `sym_buffer.prepare_no_dispatch()` 后调用 `fp8_fp4_mega_moe(..., no_dispatch=True)`；该调用要求各 rank 顺序一致。
+输入采用原环形缓冲区复用，**实际 routed blocks 不得超过 ring capacity**；否则全组报错，不切换 baseline，也不读取被覆盖的输入。默认 H5120/I2304、EP16/32/64、balanced 六档满足此容量条件，偏斜路由或其他配置需以实际计数为准。改变输入、路由、token数、low_latency、combine后端或共享scratch布局后必须重新full并准备。Python API 为 `sym_buffer.prepare_no_dispatch()` 后调用 `fp8_fp4_mega_moe(..., no_dispatch=True)`；该调用要求各 rank 顺序一致。
 
 该模式改变了输入就绪时间和缓存状态，且保留融合流水重叠。full 与 no-dispatch 的总耗时差不能直接解释为独立 dispatch 的耗时。对齐仍仅接受 `at-first/every`，均在每轮融合 launch 前一次，默认关闭。
+
+### no-dispatch 使用URMA v0
+
+在普通宿主机入口显式选择 `--combine-policy urma-v0`，即可让full和no-dispatch使用相同的URMA v0 combine。支持EP8/16/32/64、LL=1（worker也接受auto并在该后端使用LL），每rank最多4096 token，并保留上述ring容量限制。auto策略不变，不会为no-dispatch自动避开V5。
+
+```bash
+# 首节点执行，两个节点各8卡；其余路径参数同前面的common示例。
+bash "$entry" "${common[@]}" --op-mode no-dispatch \
+  --combine-policy urma-v0 --clock-align 1 --align-mode at-first \
+  --timer 1 --measure-timer --measure-combine
+
+# 使用相同URMA后端的完整融合对照。
+bash "$entry" "${common[@]}" --op-mode full \
+  --combine-policy urma-v0 --clock-align 1 --align-mode at-first \
+  --timer 1 --measure-timer --measure-combine
+```
+
+URMA通道在分片JIT前由各rank共同建立。一次计时外full产生真实routed输入；每轮no-dispatch仍使用原有Jetty的SQ head/tail、doorbell及CQ退休协议，不重置通道、不跳过完成等待。输入metadata/progress的恢复仍位于计时和时钟放行之前。
+
+每rank的 `rankXXXX_no_dispatch.json` 额外记录 `combine_backend`、`urma_expected_rows`、`full_urma_rows` 及逐轮 `no_dispatch_urma_rows`。验证将原生32个AIV1 lane的URMA WRITE行数求和，并与来源位于其他主机的路由数比较；单机EP8则计算所有非本rank的路由。各lane在调用前写为-1，缺失写回、错误行数或后端不匹配均报错。行数检查在采样外，不加入正式kernel耗时。
+
+Python API先集体调用 `sym_buffer.prepare_combine_urma(rank_hosts)`，使用 `combine_urma=True` 跑full，然后 `sym_buffer.prepare_no_dispatch()`，再以相同后端和LL配置传入 `no_dispatch=True`。共享buffer与通道的生命周期继续由原句柄管理。
+
+本轮在两台宿主机各8卡验证URMA v0：
+
+| 测试 | 每rank token数 | 时钟对齐 | 连续重放/用例 | rank/用例数 | 结果 |
+| --- | --- | --- | ---: | ---: | --- |
+| BS32原生trace | 32 | 关闭 | 3 | 16 | 输出、累计expert及URMA行数一致；16份v4 trace无dispatch事件 |
+| 默认六档及边界 | 0、17、32、64、128、256、512、1024 | 开启，at-first | 10 | 128 | 每轮输出与同URMA后端full逐元素一致，URMA行数一致 |
+| 连续复用 | 1024 | 关闭 | 128 | 16 | 每轮输出与同后端full一致，发送行数一致，正常退出 |
+
+公共配置为H5120/I2304、E384、topk6、shared1、clamp10、balanced、LL1、BF16、RMSNorm关闭、CANN9.3.0/驱动25.1.rc5/torch2.12.0。每rank的BS32跨主机URMA写回为96行，BS1024为3072行；每行10240B，均为正确性诊断，未测本轮带宽或正式性能。合计3376次rank重放全部通过。[3536行逐lane原始计数CSV](results/16p-no-dispatch-urma-v0-rows.csv)包含full准备调用，[验证摘要JSON](results/16p-no-dispatch-urma-v0-validation.json)保留矩阵、版本哈希和范围。
+
+本轮34项Python CPU测试及CANN host构建通过；EP16/EP64的no-dispatch URMA v0 kernel离线编译通过。两节点本轮测试退出0、资源锁释放、16卡占用后查为空。EP8单机、32p/64p尚未实测；128轮复用通过不单独证明SQ/CQ恰好在某个位置回绕。POD Union/V5仍未适配，输出一致性参考为同后端full，未建立独立数学参考。
 
 ## 同步后的通信后端
 
@@ -175,7 +210,7 @@ shared 分支只在模型配置启用时存在。非融合模式当前使用 BF1
 | `full` 的URMA combine | AIV构造WRITE WQE，写入SQ并更新doorbell，以CQE确认完成，随后仍由原融合reduce汇总；同机/未配置CTP的peer使用原MTE分支 |
 | `--op-mode dispatch/combine/dispatch-combine` | 调用外部DeepEP-Ascend的`EPBuffer`；已固定依赖`4dfccac`的dispatch/combine都有URMA SQE/Jetty路径，与融合combine的后端开关无关 |
 
-标准Flash配置要求EP64、每节点8rank、H5120/I2304、E384、topk6、shared1，且LL不为0。在此条件下，`--combine-policy auto` 对BS256选择URMA v0，对BS512/1024选择URMA V5，对BS32/64/128选择MTE；其他形状或LL0选择MTE。`--combine-policy mte` 显式固定原MTE后端。Python API还可以集体调用 `SymmBuffer.prepare_combine_urma(rank_hosts)` 后传 `combine_urma=True`，底层支持EP8/16/32/64的LL调用。
+标准Flash配置要求EP64、每节点8rank、H5120/I2304、E384、topk6、shared1，且LL不为0。在此条件下，`--combine-policy auto` 对BS256选择URMA v0，对BS512/1024选择URMA V5，对BS32/64/128选择MTE；其他形状或LL0选择MTE。`--combine-policy mte` 显式固定原MTE后端；`--combine-policy urma-v0` 对full/no-dispatch固定无POD的URMA v0，不受标准EP64自动策略的BS门槛限制。Python API还可以集体调用 `SymmBuffer.prepare_combine_urma(rank_hosts)` 后传 `combine_urma=True`，底层支持EP8/16/32/64的LL调用。
 
 URMA host路径通过HCCL rank graph选择 `COMM_PROTOCOL_UBC_CTP`，由Hcomm创建endpoint、注册内存并建立通道；不使用TileXR通信域。即使combine payload选择URMA，metadata、ready控制及同机传输仍有UBMEM/MTE路径，不能据此绕过SymmBuffer/HCCL初始化。
 

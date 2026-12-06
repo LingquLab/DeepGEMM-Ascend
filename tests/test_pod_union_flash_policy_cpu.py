@@ -83,6 +83,22 @@ class FlashCombinePolicyTests(unittest.TestCase):
         self.assertEqual(roots, [(None, 1024)])
         self.assertEqual(observed, [(bs, None, True) for bs in (32, 64, 128, 256, 512, 1024)])
 
+    def test_explicit_urma_v0_does_not_enable_pod_union(self):
+        for ep in (8, 16, 32, 64):
+            for tokens in (0, 17, 32, 256, 512, 1024, 4096):
+                selected = policy.select_pod_union_flash_policy(tokens, ep=ep, local_ranks=8,
+                    hidden=5120, intermediate_hidden=2304, experts=384, topk=6, shared=1,
+                    low_latency=True, force_urma_v0=True)
+                self.assertTrue(selected.combine_urma)
+                self.assertIsNone(selected.union_sync)
+
+    def test_explicit_urma_v0_rejects_unsupported_calls(self):
+        config = dict(ep=16, local_ranks=8, hidden=5120, intermediate_hidden=2304,
+                      experts=384, topk=6, shared=1, low_latency=True, force_urma_v0=True)
+        for changes, tokens in (({'ep': 4}, 32), ({'low_latency': False}, 32), ({}, 4097)):
+            with self.subTest(changes=changes, tokens=tokens), self.assertRaises(ValueError):
+                policy.select_pod_union_flash_policy(tokens, **(config | changes))
+
 
 if __name__ == '__main__':
     unittest.main()

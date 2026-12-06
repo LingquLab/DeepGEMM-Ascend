@@ -560,7 +560,7 @@ if __name__ == '__main__':
     parser.add_argument('--clock-align', type=int, choices=[0, 1], default=default_clock,
                         help='算子前在当前 stream 调用 sleep-until-tick；默认值来自本测试快照')
     parser.add_argument('--align-mode', choices=ALIGN_MODES, default='at-first',
-                        help='对齐位置：dispatch/combine/dispatch-combine/every/at-first；默认每轮首次 step，clock-align=0 时不对齐')
+                        help='dispatch/combine 仅在对应 API 前，dispatch-combine 两处分别对齐，every 每步，at-first 每轮首步（默认）；clock-align=0 时不对齐')
     parser.add_argument('--op-mode', choices=OP_MODES, default='full',
                         help='full 为原融合链路；baseline 为非融合八步；其他模式仅测指定通信 API，默认 full')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000,

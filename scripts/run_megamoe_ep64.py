@@ -364,9 +364,9 @@ def main():
     parser.add_argument('--env-file', help='absolute shell environment file available on every node')
     parser.add_argument('--python', default='python3', help='worker interpreter after environment setup')
     parser.add_argument('--clock-align', type=int, choices=[0, 1], default=0,
-                        help='融合算子前 sleep-until-tick，覆盖性能采样和timer trace；默认0关闭，传1开启')
+                        help='0 关闭（默认）；1 按 align-mode 校准设备时钟并用 sleep-until-tick 定时放行')
     parser.add_argument('--align-mode', choices=ALIGN_MODES, default='at-first',
-                        help='对齐位置；at-first 每轮调用链首次 step 前一次；clock-align=0 时全部关闭')
+                        help='dispatch/combine 仅在对应 API 前，dispatch-combine 两处分别对齐，every 每步，at-first 每轮首步（默认）；clock-align=0 时全部关闭')
     parser.add_argument('--op-mode', choices=OP_MODES, default='full',
                         help='full 原融合链路（默认）；baseline 非融合八步；dispatch/combine/dispatch-combine 仅测通信 API')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000, help='对齐预留时间，默认 200000 us')

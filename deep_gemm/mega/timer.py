@@ -117,10 +117,11 @@ def decode(raw, rank=0):
     return events
 
 
-def export_trace(raw, directory, rank=0):
+def export_trace(raw, directory, rank=0, clock_alignment=None):
     """Write a lossless cycle CSV and compact Chrome/Perfetto JSON for one rank."""
     events = decode(raw, rank)
-    origin = min(event[5] for event in events)
+    offset = clock_alignment['offset_cycles'] if clock_alignment else 0
+    origin = clock_alignment['reference_cycle'] if clock_alignment else min(event[5] for event in events)
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     stem = f'rank{rank:04d}_timer'
@@ -148,7 +149,7 @@ def export_trace(raw, directory, rank=0):
             tid = core * len(LANES) + LANES.index(lane)
             duration = (end - start) / CYCLES_PER_US
             event = dict(ph='X', name=name, cat=category(family), pid=rank, tid=tid,
-                         ts=(start - origin) / CYCLES_PER_US)
+                         ts=(start + offset - origin) / CYCLES_PER_US)
             if family in ENVELOPES:
                 # 包络与实际工作重叠，用同轨标记保留区间，避免查看器再堆一层泳道。
                 event.update(ph='i', s='t', args={'duration_us': duration})
@@ -161,11 +162,11 @@ def export_trace(raw, directory, rank=0):
             json.dump(event, out, separators=(',', ':'))
         out.write('],"metadata":')
         json.dump(dict(timer_protocol=TIMER_PROTOCOL_VERSION, cycles_per_us=CYCLES_PER_US,
-                       origin_cycle=origin,
+                       origin_cycle=origin, clock_alignment=clock_alignment,
                        kernel_span_us=(max(event[6] for event in events if event[3] == 'KERNEL_TIMING') -
                                        min(event[5] for event in events if event[3] == 'KERNEL_TIMING')) / CYCLES_PER_US,
                        envelopes='Thread markers carry the full interval in args.duration_us',
-                       clock='rank-relative; not synchronized across ranks',
+                       clock='rank0-calibrated' if clock_alignment else 'rank-relative; not synchronized across ranks',
                        issue='Scalar command issue, not hardware completion',
                        poll='Scalar polling envelopes can include useful work; gaps are not proof of idle hardware',
                        dispatch_sync='payload drain and progress submission; GMM1 issue marks consumer observation',

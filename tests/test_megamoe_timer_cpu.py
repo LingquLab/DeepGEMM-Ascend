@@ -45,6 +45,140 @@ class Raw:
 
 
 class TimerTests(unittest.TestCase):
+    def test_timer_off_measurement_requires_correct_mode_and_common_clock(self):
+        import shutil
+        from types import SimpleNamespace
+        runner_path = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
+        runner_spec = importlib.util.spec_from_file_location('ep64_timer_off', runner_path)
+        runner = importlib.util.module_from_spec(runner_spec)
+        runner_spec.loader.exec_module(runner)
+        args = SimpleNamespace(hosts=['node0'], num_processes=2, num_tokens=[32],
+                               timer=0, measure_timer=True, clock_align=1, low_latency=1, routing='balanced')
+        with TemporaryDirectory() as directory:
+            output = Path(directory)
+            case = output / 'node00/case001_bs32_shared1'
+            case.mkdir(parents=True)
+            for rank in range(2):
+                with (case / f'rank{rank:04d}_msprof.csv').open('w', newline='') as f:
+                    writer = csv.writer(f)
+                    writer.writerow(['iteration', 'duration_us'])
+                    writer.writerows((i, 10. + i + rank) for i in range(1, 31))
+                clocks = dict(timer=0, clock_align=True,
+                              samples=[dict(reference_cycle=1000+i) for i in range(30)])
+                (case / f'rank{rank:04d}_clock_samples.json').write_text(json.dumps(clocks))
+            def verify():
+                archived = output / 'msprof_json'
+                if archived.exists():
+                    shutil.rmtree(archived)
+                for rank in range(2):
+                    exported = case / f'rank{rank:04d}_msprof'
+                    exported.mkdir(exist_ok=True)
+                    (exported / 'msprof_fixture.json').write_text('{"traceEvents": []}')
+                runner.verify(args, output)
+
+            verify()
+            measured = json.loads((output / 'kernel_distributions.json').read_text())[0]
+            self.assertEqual(measured['timer'], 0)
+            self.assertEqual(measured['rank_range_us']['p50'], 1.)
+            path = case / 'rank0001_clock_samples.json'
+            clocks['timer'] = 1
+            path.write_text(json.dumps(clocks))
+            with self.assertRaisesRegex(RuntimeError, 'configuration mismatch'):
+                verify()
+            clocks['timer'] = 0
+            clocks['samples'][0]['reference_cycle'] += 1
+            path.write_text(json.dumps(clocks))
+            with self.assertRaisesRegex(RuntimeError, 'clock reference mismatch'):
+                verify()
+
+    def test_rank_range_uses_matching_iterations(self):
+        runner_path = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
+        runner_spec = importlib.util.spec_from_file_location('ep64_runner', runner_path)
+        runner = importlib.util.module_from_spec(runner_spec)
+        runner_spec.loader.exec_module(runner)
+        result = runner.summarize_rank_samples([[10., 100.], [20., 102.], [13., 99.]])
+        self.assertEqual([r['range_us'] for r in result['iterations']], [10., 3.])
+        self.assertEqual(result['rank_range_us']['p50'], 6.5)
+        self.assertEqual(result['slowest_rank_us']['p50'], 61.)
+        self.assertEqual([r['slowest_rank'] for r in result['iterations']], [1, 1])
+
+    def test_fused_clock_callback_follows_timer_reset_without_double_alignment(self):
+        from contextlib import contextmanager
+        from types import MethodType, SimpleNamespace
+        source = Path(__file__).with_name('test_mega_moe.py').read_text(encoding='utf-8')
+        cls = next(n for n in ast.parse(source).body if isinstance(n, ast.ClassDef) and n.name == 'MegaMoECase')
+        method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == 'run_fused')
+        events = []
+        backends = []
+        class Clock:
+            @contextmanager
+            def launch(self, _operation):
+                events.append('context')
+                yield {}, lambda: events.append('sleep')
+                events.append('validated')
+        def native(*_args, **kwargs):
+            backends.append(kwargs['combine_urma'])
+            if kwargs['before_launch'] is not None:
+                kwargs['before_launch']()
+            events.append('kernel')
+        scope = dict(deep_gemm=SimpleNamespace(fp8_fp4_mega_moe=native))
+        exec(compile(ast.Module(body=[method], type_ignores=[]), 'run_fused', 'exec'), scope)
+        case = SimpleNamespace(clock_align=Clock(), y=object(), rms_weight=None, rms_eps=None,
+                               transformed_l1_weights=None, transformed_l2_weights=None,
+                               transformed_shared_l1_weights=None, transformed_shared_l2_weights=None,
+                               buffer=None, activation_clamp=10)
+        case.run_fused = MethodType(scope['run_fused'], case)
+        buffer = SimpleNamespace(zero_=lambda: events.append('zero'))
+        self.assertIs(case.run_fused(timer=buffer, combine_urma=True), case.y)
+        self.assertEqual(events, ['context', 'zero', 'sleep', 'kernel', 'validated'])
+        events.clear()
+        case.run_fused(before_launch=lambda: events.append('supplied'))
+        self.assertEqual(events, ['supplied', 'kernel'])
+        events.clear()
+        case.clock_align = None
+        case.run_fused()
+        self.assertEqual(events, ['kernel'])
+        self.assertEqual(backends, [True, False, False])
+
+    def test_clock_offset_uses_minimum_valid_rtt(self):
+        source = TIMER_MODULE.with_name('clock_align.py').read_text(encoding='utf-8')
+        function = next(n for n in ast.parse(source).body
+                        if isinstance(n, ast.FunctionDef) and n.name == 'estimate_offset')
+        scope = {}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), 'estimate_offset', 'exec'), scope)
+        self.assertEqual(scope['estimate_offset']([(100, 220, 230, 120), (200, 306, 308, 210)]), (102, 4))
+        self.assertEqual(scope['estimate_offset']([(200, 100, 104, 210)]), (-103, 3))
+        self.assertIsNone(scope['estimate_offset']([(100, 200, 210, 120), (0, 0, 0, 0)]))
+
+    def test_native_trace_supports_shared_clock_reference(self):
+        alignment = dict(reference_cycle=900, offset_cycles=100, release_skew_cycles=1)
+        with TemporaryDirectory() as directory:
+            self.assertEqual(timer.export_trace(Raw(), directory, clock_alignment=alignment), 96)
+            trace = json.loads((Path(directory) / 'rank0000_timer.json').read_text())
+        self.assertEqual(trace['metadata']['timer_protocol'], 4)
+        self.assertEqual(trace['metadata']['clock_alignment'], alignment)
+        first = next(e for e in trace['traceEvents'] if e['ph'] in ('X', 'i'))
+        self.assertEqual((first['ts'], first['args']['duration_us']), (.2, 5.))
+
+    def test_runner_accepts_v4_trace_with_clock_alignment(self):
+        from types import SimpleNamespace
+        runner_path = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
+        runner_spec = importlib.util.spec_from_file_location('ep64_v4', runner_path)
+        runner = importlib.util.module_from_spec(runner_spec)
+        runner_spec.loader.exec_module(runner)
+        args = SimpleNamespace(hosts=['node0'], num_processes=2, num_tokens=[32],
+                               timer=1, measure_timer=False, clock_align=1, low_latency=1, routing='balanced')
+        alignment = dict(reference_cycle=900, offset_cycles=100, release_skew_cycles=1)
+        with TemporaryDirectory() as directory:
+            output = Path(directory)
+            case = output / 'node00/case001_bs32_shared1'
+            for rank in range(2):
+                timer.export_trace(Raw(), case, rank=rank, clock_alignment=alignment)
+            runner.verify(args, output)
+            summary = json.loads((output / 'timer_summary.json').read_text())
+            self.assertEqual([row['kernel_us'] for row in summary], [5., 5.])
+            self.assertTrue(all(row['clock_alignment'] == alignment for row in summary))
+
     def test_flash_ep64_simulation_routes_balance_across_ep8(self):
         # Load just the pure routing function; the benchmark module imports torch_npu.
         source = Path(__file__).with_name('test_mega_moe.py').read_text(encoding='utf-8')

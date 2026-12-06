@@ -1,6 +1,7 @@
 #pragma once
 
 #include <torch/types.h>
+#include <functional>
 
 #include <deep_gemm/layout/mega_moe.hpp>
 #include <deep_gemm/mega_moe_timer.hpp>
@@ -24,6 +25,7 @@ struct MegaMoEArgs {
     int64_t* timer;
     void* urma_channels = nullptr;
     int32_t* urma_rows = nullptr;
+    std::function<void()> before_launch;
 };
 
 static void launch_mega_moe(const MegaMoEArgs& args) {
@@ -68,6 +70,9 @@ static void __instantiate() {{
     }
     const auto kernel = jit->compile("mega_moe", code, options);
 
+    // 编译完成后排队时钟对齐，紧接融合 kernel。
+    if (args.before_launch)
+        args.before_launch();
     const auto stream = get_current_npu_stream();
     if (args.urma_channels != nullptr) {
         jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},

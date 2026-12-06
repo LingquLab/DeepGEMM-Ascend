@@ -164,6 +164,23 @@ shared 分支只在模型配置启用时存在。非融合模式当前使用 BF1
 
 该模式改变了输入就绪时间和缓存状态，且保留融合流水重叠。full 与 no-dispatch 的总耗时差不能直接解释为独立 dispatch 的耗时。对齐仍仅接受 `at-first/every`，均在每轮融合 launch 前一次，默认关闭。
 
+## 同步后的通信后端
+
+当前基线为 fork 上游 `baimangmang3/DeepGEMM-Ascend-public` 的 `develop/main@c69b0da`。融合 MegaMoE 和独立 DeepEP API 是两套实现，不能只根据算子名字判断传输方式。
+
+| 路径 | token payload 传输 |
+| --- | --- |
+| `full` 的 dispatch | `advance_dispatch_pull` 用MTE2从映射的远端UBMEM读取FP8数据/scale，再用MTE3写本地routed ring；没有显式URMA WRITE/SQ提交 |
+| `full` 的MTE combine | MTE2读取本地BF16专家输出，MTE3写回来源rank的UBMEM combine槽 |
+| `full` 的URMA combine | AIV构造WRITE WQE，写入SQ并更新doorbell，以CQE确认完成，随后仍由原融合reduce汇总；同机/未配置CTP的peer使用原MTE分支 |
+| `--op-mode dispatch/combine/dispatch-combine` | 调用外部DeepEP-Ascend的`EPBuffer`；已固定依赖`4dfccac`的dispatch/combine都有URMA SQE/Jetty路径，与融合combine的后端开关无关 |
+
+标准Flash配置要求EP64、每节点8rank、H5120/I2304、E384、topk6、shared1，且LL不为0。在此条件下，`--combine-policy auto` 对BS256选择URMA v0，对BS512/1024选择URMA V5，对BS32/64/128选择MTE；其他形状或LL0选择MTE。`--combine-policy mte` 显式固定原MTE后端。Python API还可以集体调用 `SymmBuffer.prepare_combine_urma(rank_hosts)` 后传 `combine_urma=True`，底层支持EP8/16/32/64的LL调用。
+
+URMA host路径通过HCCL rank graph选择 `COMM_PROTOCOL_UBC_CTP`，由Hcomm创建endpoint、注册内存并建立通道；不使用TileXR通信域。即使combine payload选择URMA，metadata、ready控制及同机传输仍有UBMEM/MTE路径，不能据此绕过SymmBuffer/HCCL初始化。
+
+关键代码：[后端选择策略](../../deep_gemm/mega/pod_union_policy.py)、[Python入口](../../deep_gemm/mega/inference.py)、[host建链](../../csrc/backends/urma.hpp)、[融合dispatch/combine](../../deep_gemm/include/deep_gemm/mega_moe.hpp)、[URMA WQE/SQ/CQ](../../deep_gemm/include/deep_gemm/comm/urma.hpp)。
+
 ## 输入和计时边界
 
 本次 full 使用上游 DeepGEMM 的 SymmBuffer/HCCL 注册和 UBMEM peer 读写；独立 combine 使用 DeepEP，均未使用 TileXR 通信域。

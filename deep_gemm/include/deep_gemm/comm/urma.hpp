@@ -1,6 +1,7 @@
 #pragma once
 
 #include <deep_gemm/ascend.hpp>
+#include <deep_gemm/comm/combine_qp_layout.hpp>
 #include <hcomm/hcomm.h>
 #include <utils/debug/asc_assert.h>
 
@@ -65,7 +66,9 @@ struct Jetty {
                 nop[word_idx] = 0;
         }
         assert(channels != nullptr);
-        const auto table = static_cast<__gm__ uint64_t*>(channels);
+        const auto lane = combine_lane(core_idx, rank_idx, kNumRanks);
+        const auto table = static_cast<__gm__ uint64_t*>(channels) +
+                           combine_lane_table_offset(lane, kNumAICores, kNumRanks);
         const auto channel = reinterpret_cast<__gm__ AscendC::ChannelEntity*>(asc_load_dev(table + core_idx));
         assert(channel->sqNum > 0 and channel->cqNum > 0);
         const auto sq = channel->sqContextAddr[AscendC::HCOMM_URMA_DEFAULT_QP_IDX].contextInfo.ubJfs;

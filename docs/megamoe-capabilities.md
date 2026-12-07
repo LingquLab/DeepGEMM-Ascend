@@ -37,7 +37,8 @@
 | `--measure-timer` 10预热＋30轮task PMU | 已测试：原生full/no-dispatch | 不支持 | 不支持 |
 | `--measure-combine`原生combine包络 | 已测试：需timer1＋measure-timer | 不支持 | 不支持 |
 | 原生v4 timer CSV/JSON | 已测试：原生路径；旧归档版本另标 | 不支持 | 不支持 |
-| 原生GM timer与Recorder | 已测试：沿用原生GM timer；本PR不引入Recorder | 不支持 | 不支持 |
+| 原生逐事件GM timer | 已测试：沿用原生GM timer | 不支持 | 不支持 |
+| Recorder新打点 | 不支持：本PR不引入Recorder | 不支持 | 不支持 |
 | `--clock-align 0`关闭对齐 | 已测试 | 已测试 | 已测试：full |
 | `--clock-align 1`校准＋sleep-until-tick | 已测试：原生16p/32p/64p历史记录 | 不支持 | 不支持 |
 | `--align-mode at-first/every` | 已测试：融合launch前；不是kernel内部阶段屏障 | 不支持 | 不支持 |
@@ -56,7 +57,7 @@
 | 能力/参数 | 原生旧入口 | PR2 TileXR MTE | PR3 TileXR URMA |
 | --- | --- | --- | --- |
 | EP16双机各8卡 | 已测试 | 已测试 | 已测试：full |
-| EP8/32/64 | 已测试：相应原生路径，非任意组合 | 不支持：本安装/记录仅EP16 | 不支持：Dispatch实验明确限制双机EP16 |
+| EP8/32/64 | 已测试：相应原生路径，非任意组合 | 没测试已实现：需构建匹配的离线variant，现有记录仅EP16 | 不支持：Dispatch实验明确限制双机EP16 |
 | BS32 | 已测试 | 已测试 | 已测试：full |
 | BS64/128/256/512/1024 | 已测试：对应原生报告 | 已测试：六档full | 没测试已实现：有参数/布局；裁剪须满足ring容量 |
 | H5120/I2304、E384/topk6/shared1 | 已测试 | 已测试 | 已测试：full |
@@ -92,7 +93,7 @@
 | `/opt/deepgemm-ep64`受限wrapper/容器执行 | 已测试：历史原生部署 | 不支持：走普通SSH入口 | 不支持：TileXR入口绕开该wrapper |
 | 公共Python `SymmBuffer`高层API直接选新TileXR模式 | 不支持 | 不支持：独立TileXR adapter | 不支持：本轮通过专用worker及私有_C桥接 |
 | `--skip-baseline` / DeepEP参考开关 | 已测试：原生路径 | 不支持：不调用DeepEP baseline | 不支持：不调用DeepEP baseline，full的MTE对拍仍执行 |
-| `--skip-correctness/--num-correctness-tests`控制TileXR轮数 | 不支持：原生有其自身语义 | 不支持：用tilexr-rounds且强制校验 | 不支持：用tilexr-rounds且强制校验 |
+| `--skip-correctness/--num-correctness-tests` | 已测试：原生语义；no-dispatch仍强制至少3轮 | 不支持：不控制TileXR轮数，用tilexr-rounds且强制校验 | 不支持：不控制TileXR轮数，用tilexr-rounds且强制校验 |
 
 ## 证据与当前进度
 

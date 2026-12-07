@@ -6,6 +6,9 @@
 #include <deep_gemm/ep64_dispatch/layout.hpp>
 #include <deep_gemm/ep64_dispatch/phase_trace.hpp>
 #include <deep_gemm/ep64_dispatch/scheduler.hpp>
+#if DEEP_GEMM_COMBINE_TILEXR
+#include <deep_gemm/ep64_dispatch/combine_tilexr.hpp>
+#endif
 #include <deep_gemm/simd/mega_moe.hpp>
 
 #include <c_api/asc_simd.h>
@@ -1610,7 +1613,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     if constexpr (not kLowLatency and kRMSNorm)
         static_assert(ub_reduce_inputs.addr + kConfig.hidden * (2 * sizeof(rmsnorm_type)) + sizeof(vector_float) <= UBSizeBytes);
     constexpr uint32_t num_push_stages_in_ub = (ub_ready_sentinel.addr - ub_push_token.addr) / ub_push_token.size_per_stage();
-    constexpr uint32_t num_push_stages = kLowLatency ? (num_push_stages_in_ub < kNumPushStages ? num_push_stages_in_ub : kNumPushStages) : kNumPushStagesWithEarlyReduce;
+    constexpr uint32_t num_push_stages =
+#if DEEP_GEMM_COMBINE_TILEXR
+        3;
+#else
+        kLowLatency ? (num_push_stages_in_ub < kNumPushStages ? num_push_stages_in_ub : kNumPushStages) : kNumPushStagesWithEarlyReduce;
+#endif
 
     static_assert(kLowLatency or (ub_reduce_inputs.offset(kNumReduceStages) <= UBSizeBytes and ub_reduce_inputs.shape_n > 0), "AIV1 UB overflow");
 
@@ -1623,6 +1631,33 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
 
     const auto routed_output = kWorkspace.routed.output.get_ptr(buffer);
+
+#if DEEP_GEMM_COMBINE_TILEXR
+    // 沿用PR2 URMA v0的batch/overlap和发送窗口，底层队列由TileXR持有。
+    static_assert(kLowLatency);
+    constexpr uint32_t state_addr = aligned(ub_push_token.offset(num_push_stages), uint32_t{32});
+    constexpr uint32_t wqe_addr = aligned(state_addr + uint32_t{sizeof(tilexr_combine::State)}, uint32_t{64});
+    static_assert(wqe_addr + tilexr_combine::kBatchRows * tilexr_combine::kWqeBytes <= ub_ready_sentinel.addr);
+    auto jetty_state = reinterpret_cast<__ubuf__ tilexr_combine::State*>(uint64_t{state_addr});
+    tilexr_combine::Jetty jetty(jetty_state, reinterpret_cast<__ubuf__ uint8_t*>(uint64_t{wqe_addr}),
+        reinterpret_cast<__gm__ TileXRChannel*>(sym_buffer.combine_urma_channels), rank_idx, core_idx);
+    const uint32_t batch_rows = num_tokens > 256 ? 32u : tilexr_combine::kBatchRows;
+    const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
+    const uint32_t initial_urma_head = jetty_state->head;
+    const auto retire_urma = [&]() __aicore__ {
+        comm::wait_until([&]() __aicore__ { return jetty.poll() == jetty_state->completions; },
+                         [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+        jetty_state->start_head = jetty_state->head;
+    };
+    const auto submit_urma = [&]() __aicore__ {
+        if (jetty.num_written_wqes == 0) return;
+        jetty.checkpoint_last_write();
+        jetty.flush_stage();
+        notify<PIPE_MTE3, PIPE_S>(kCommDone);
+        wait<PIPE_MTE3, PIPE_S>(kCommDone);
+        jetty.commit();
+    };
+#endif
 
     uint32_t num_routed_m_blocks = 0;  // Routed pool only; shared blocks are separate
     bool metadata_ready = false;
@@ -2488,11 +2523,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     // Send BF16 rows
     const auto advance_combine_push = [&]() __aicore__ {
-        if (push.pool_block_idx == num_routed_m_blocks or (push.m_idx_in_block == core_idx and
-                not comm::is_block_ready<kWorkspace>(buffer, layout::kLinear2Ready,
-                                                    num_shared_m_blocks + push.pool_block_idx,
-                                                    kConfig.get_num_linear2_n_blocks())))
+        if (push.pool_block_idx == num_routed_m_blocks)
             return;
+        if (push.m_idx_in_block == core_idx and not comm::is_block_ready<kWorkspace>(
+                buffer, layout::kLinear2Ready, num_shared_m_blocks + push.pool_block_idx,
+                kConfig.get_num_linear2_n_blocks())) {
+#if DEEP_GEMM_COMBINE_TILEXR
+            if (jetty.num_written_wqes >= overlap_rows) submit_urma();
+#endif
+            return;
+        }
 
         const uint32_t pool_block_idx = push.pool_block_idx;
         if (push.m_idx_in_block == core_idx)
@@ -2512,13 +2552,29 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t combine_m_idx = combine_metadata & 0x00ffffffu;
             const auto src = src_block + m_idx_in_block * kConfig.hidden;
 
+            const uint32_t dst_rank_idx = combine_metadata >> 24;
+#if DEEP_GEMM_COMBINE_TILEXR
+            if (jetty.has_peer(dst_rank_idx)) {
+                if (jetty.num_written_wqes == 0) {
+                    if (jetty_state->head - jetty_state->start_head + batch_rows + 4 >= jetty_state->sq_depth or
+                        jetty_state->completions - jetty_state->completed + batch_rows >= jetty_state->cq_depth)
+                        retire_urma();
+                    jetty.begin_stage(jetty_state->head);
+                }
+                const uint64_t dst_offset = kWorkspace.combine_input.offset +
+                    uint64_t{combine_m_idx} * kConfig.hidden * sizeof(bfloat16_t);
+                jetty_state->head = jetty.write_at(jetty_state->head, dst_rank_idx, dst_offset, src,
+                                                  kConfig.hidden * sizeof(bfloat16_t));
+                if (jetty.num_written_wqes == min(batch_rows, jetty_state->sq_depth - 4)) submit_urma();
+                continue;
+            }
+#endif
             // Load a BF16 output row
             asc_lock(PIPE_MTE2, stage_idx);
             copy_gm_to_ub(ub_push_token[stage_idx], src,
                           kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
             asc_unlock(PIPE_MTE2, stage_idx);
 
-            const uint32_t dst_rank_idx = combine_metadata >> 24;
             const auto dst = layout::SymBuffer::map(
                 kWorkspace.combine_input.get_ptr(buffer, static_cast<uint64_t>(combine_m_idx) * kConfig.hidden),
                 dst_rank_idx, ub_offsets.ptr());
@@ -2541,6 +2597,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if ((not kLowLatency or num_routed_m_blocks > kConfig.get_num_ring_blocks()) and
                 (push.pool_block_idx % kNumCompletionMBlocks == 0 or (not kLowLatency and push.pool_block_idx == num_routed_m_blocks))) {
                 const uint64_t sync_begin = trace.now();
+#if DEEP_GEMM_COMBINE_TILEXR
+                submit_urma();
+                retire_urma();
+#endif
                 publish_block_progress(layout::kCombineSent, num_shared_m_blocks + push.pool_block_idx - 1);
                 trace.end(PhaseEvent::CombineSync, sync_begin, pool_block_idx, UINT32_MAX, push.pool_block_idx);
             }
@@ -2766,6 +2826,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         // before the local barrier lets any lane advertise final completion.
         drain_deferred_dispatch();
     }
+#if DEEP_GEMM_COMBINE_TILEXR
+    submit_urma();
+    retire_urma();
+    jetty.close();
+    asc_store_dev(sym_buffer.combine_urma_rows + core_idx, jetty_state->committed_head - initial_urma_head);
+#endif
     if constexpr (kLowLatency) {
         const uint64_t publish_begin = trace.now();
         if constexpr (not kRMSNorm)

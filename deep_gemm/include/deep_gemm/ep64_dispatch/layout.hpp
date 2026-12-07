@@ -19,6 +19,8 @@ struct SymBuffer {
     uint32_t rank_idx;
     __gm__ int64_t* offsets;
     __gm__ uint64_t* dispatch_batched_write_channels = nullptr;
+    __gm__ void* combine_urma_channels = nullptr;
+    __gm__ int32_t* combine_urma_rows = nullptr;
 
 #if defined(__CCE__) || defined(__CLION_IDE__)
     // Map through the caller's UB copy of the peer offsets

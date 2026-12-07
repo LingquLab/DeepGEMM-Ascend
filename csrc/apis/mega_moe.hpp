@@ -367,6 +367,8 @@ static void fp8_fp4_mega_moe(
             check_no_overlap(*cumulative_local_expert_recv_stats);
         if (rms_weight)
             check_no_overlap(*rms_weight);
+        if (timer)
+            check_no_overlap(*timer);
         trace_ptr = reinterpret_cast<uint64_t*>(trace.data_ptr<int64_t>());
         trace_capacity = static_cast<uint32_t>(geometry[1] - 2);
     }

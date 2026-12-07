@@ -40,14 +40,19 @@ class TokenWriter {
             TileXR::UDMAGetRemoteMemInfo(info(channel), d->peer, d->qp), head, flag);
         TileXR::UDMAFillSgeCtx(reinterpret_cast<__ubuf__ TileXR::UDMASgeCtx*>(scratch_ + sizeof(TileXR::UDMASqeCtx)),
                              bytes, local, queue->localTokenId);
-        // scalar device stores不依赖AscendC动态事件池；提交前后排空当前pipeline。
+        // WQE在UB组装，经MTE3发布；事件7与融合kernel的kCommDone(3)隔离。
         asc_sync_data_barrier(DSB_UB);
-        const auto destination = reinterpret_cast<__gm__ uint64_t*>(queue->bufAddr +
+        const auto destination = reinterpret_cast<__gm__ uint8_t*>(queue->bufAddr +
             static_cast<uint64_t>(head % queue->depth) * TileXR::TILEXR_UDMA_WQE_BB_BYTES);
-        const auto words = reinterpret_cast<__ubuf__ uint64_t*>(scratch_);
-        for (uint32_t word = 0; word < TileXR::TILEXR_UDMA_WQE_BB_BYTES / sizeof(uint64_t); ++word)
-            asc_store_dev(destination + word, words[word]);
-        asc_sync_data_barrier(DSB_DDR);
+        constexpr PipeEvent<PIPE_S, PIPE_MTE3> prepared{7};
+        constexpr PipeEvent<PIPE_MTE3, PIPE_S> published{7};
+        notify<PIPE_S, PIPE_MTE3>(prepared);
+        wait<PIPE_S, PIPE_MTE3>(prepared);
+        constexpr auto wqe_bytes = TileXR::TILEXR_UDMA_WQE_BB_BYTES;
+        asc_copy_ub2gm_align(destination, scratch_, 1, wqe_bytes,
+                            static_cast<asc_store_l2_cache_mode>(12), wqe_bytes, wqe_bytes);
+        notify<PIPE_MTE3, PIPE_S>(published);
+        wait<PIPE_MTE3, PIPE_S>(published);
         state.Store(queue->headAddr, head + 1);
         state.Store(queue->wqeCntAddr, state.Load(queue->wqeCntAddr) + 1);
         TileXR::UDMARingDoorbell(head + 1, queue);

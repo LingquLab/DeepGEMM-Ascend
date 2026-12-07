@@ -164,7 +164,7 @@ def verify_dispatch_modes(args, output):
         cases = json.loads(path.read_text())
         if len(cases) != len(args.num_tokens):
             raise RuntimeError(f'TileXR裁剪配置数不完整: {path}')
-        for record, tokens in zip(cases, args.num_tokens):
+        for case_index, (record, tokens) in enumerate(zip(cases, args.num_tokens)):
             if (record['rank'] != rank or record['world_size'] != world or record['tokens_per_rank'] != tokens or
                     record['op_mode'] != args.op_mode or record['rounds'] != args.tilexr_rounds or not record['cleanup_completed']):
                 raise RuntimeError(f'TileXR裁剪结果来源不一致: {path}')
@@ -179,6 +179,16 @@ def verify_dispatch_modes(args, output):
                     row['correctness'] == 'PASS' and row['duration_us'] >= 0 for row in samples)
             if not valid:
                 raise RuntimeError(f'TileXR阶段校验失败: {path}')
+            if getattr(args, 'dispatch_phase_trace', False):
+                trace = record.get('phase_trace') or {}
+                trace_path = path.parent / 'phase-trace' / f'case{case_index:03d}_bs{tokens}' / f'rank{rank:04d}_dispatch_phase.npy'
+                if (trace.get('op_mode') != args.op_mode or trace.get('stage_exclusion') != 'PASS' or
+                        trace.get('complete') is not True or trace.get('dropped') != 0 or
+                        trace.get('lanes') != 96 or trace.get('records', 0) <= 0 or
+                        trace.get('file') != trace_path.name or not trace_path.is_file() or
+                        not trace_path.with_suffix('.json').is_file() or
+                        json.loads(trace_path.with_suffix('.json').read_text()) != trace):
+                    raise RuntimeError(f'TileXR phase trace产物缺失、不完整或来源不一致: {path}')
         records.extend(cases)
     summary = dict(comm_backend='tilexr', control_backend='gloo', dispatch='tilexr-udma-write',
                    combine='mte' if args.combine_policy == 'mte' else 'tilexr-urma-v0',

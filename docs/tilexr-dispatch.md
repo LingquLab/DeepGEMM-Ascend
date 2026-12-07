@@ -49,18 +49,37 @@ Dispatch 使用 QP0–14；Combine 每个 AIV 独占 QP16–47。Combine 保留 
 
 三轮输入种子依次为0、1、0，检查输出有限值、重复输入输出一致性和独立汇总的 expert counts。URMA Combine 每轮额外运行相同输入、权重、路由及同一Dispatch实现的 MTE Combine，并进行逐元素精确对拍；同时用各source路由推导跨机发送行数，与实际WQE行数精确比较。该对照验证Combine，不是Dispatch独立数学参考。
 
-该入口仅支持双机各8卡的 EP16、低延迟模式、BF16 输出，不支持原生GM timer、clock或正式性能测量。phase trace已接通：launcher显式添加 `--dispatch-phase-trace`，直接worker使用 `--dispatch-phase-dir <path>`。默认关闭；额外执行一次独立trace调用，导出96lane的NPY及JSON，核对容量、丢失记录和被裁剪阶段的事件缺席；坐标仍是rank-local，不表示跨rank时钟对齐。Host桥临时镜像TileXR的通信参数与注册信息布局，必须配合匹配版本使用；这不是稳定的跨版本ABI。
+该入口仅支持双机各8卡的 EP16、低延迟模式、BF16 输出。timer、clock和正式event采样已接通，具体实测组合见能力矩阵。phase trace使用launcher的 `--dispatch-phase-trace` 或直接worker的 `--dispatch-phase-dir <path>`，默认关闭；额外调用导出96lane NPY及JSON，核对容量、丢失记录和被裁剪阶段的事件缺席。原始cycle保留rank-local；clock开启时附带rank0坐标映射。Host桥临时镜像TileXR的通信参数与注册信息布局，必须配合匹配版本使用；这不是稳定的跨版本ABI。
+
+### 独立开启timer、clock和正式采样
+
+统一launcher新增能力沿用现有开关，无需环境变量功能开关：
+
+```bash
+scripts/launch_megamoe_ep64.sh \
+  --comm-backend tilexr --dispatch-urma-write --op-mode full \
+  --hosts <node0> <node1> --repo <absolute-repo> \
+  --env-file <absolute-env-file> --python <absolute-python> \
+  --tilexr-source <absolute-tilexr-source> --tilexr-install <absolute-tilexr-install> \
+  --num-tokens 32 --LL 1 --combine-policy auto \
+  --timer 1 --clock-align 1 --align-mode at-first \
+  --dispatch-phase-trace --measure-timer --measure-combine
+```
+
+`auto`保留原策略，EP16选MTE；要单独验证URMA队列时显式传`urma-v0`。`--timer 1`预热10次并导出第11次原生v4 GM timer；`--measure-timer`另外执行10次预热和30次正式采样，TileXR明确使用stream event，不是task PMU。准备full、工作区恢复、JIT、clock校准和sleep等待均在event之前，结果核对在event之后。`--measure-combine`仅full/no-dispatch，要求timer开启，其包络包含等待及流水重叠，不是纯网络传输时间。phase可独立开启，也可与timer共用第11次捕获；`--profile-timer`及msprof kernel CSV仍未接入。
+
+原生timer直接写v4 GM布局，沿用解码器与CSV/Perfetto JSON。各事件边界依迁移kernel的实际阶段，不能视为旧kernel逐事件时长等价；尚未覆盖细分scheduler/final-reduce poll槽，Dispatch wait沿用已接入的早波观察点。Clock只借用TileXR注册区尾部的独立mailbox，Gloo交换CPU控制数据，不创建HCCL域。六种模式各只有一次融合launch，因此at-first/every均在这次launch之前执行，不提供kernel内部dispatch/combine屏障。
 
 ## 未支持能力的可行性
 
 | 能力 | 可行性与改造点 | 当前状态 |
 | --- | --- | --- |
 | phase trace | 高：沿用迁移kernel已有的trace模板，补CLI、独立采集与产物/阶段校验 | 已接入；各模式实测范围见能力矩阵 |
-| clock-align | 较高：在TileXR注册区尾部保留独立mailbox，借用peer映射；ClockAlign接收外部owner，Gloo使用CPU gather。需核对mailbox隔离、生命周期及跨机设备时间戳 | 不支持，尚未接入；不得回退新建HCCL域 |
-| 原生逐事件GM timer | 中：向迁移kernel补原timer协议、参数及各阶段打点，再验证关闭开销、容量与导出；不能把现有phase trace重命名为timer | 不支持 |
+| clock-align | TileXR尾部独立mailbox、借用peer映射、Gloo CPU gather；需验证隔离、生命周期及跨机时间戳 | 已实现，上机范围见矩阵；不新建HCCL域 |
+| 原生逐事件GM timer | 原生v4设备GM写者、参数和阶段打点；关闭开销及导出需实测，不能用phase改名替代 | 已实现，上机范围见矩阵；部分poll细分槽未覆盖 |
 | 6/6+2端点 | 中：需要TileXR明确提供端点选择及匹配的队列/注册资源，不能直接套用Hcomm端点参数 | 不支持 |
 | EP32/64 | 中：移除16p限制前，须扩Dispatch peer-owner/QP分配并避开Combine QP区，核对TileXR资源预算及多机拓扑 | 不支持 |
-| 正式耗时分布 | 较高：先确定stream-event或task PMU口径，独立预热/采样、逐轮rank配对、报告极差；功能测试三轮不能替代 | 不支持 |
+| 正式耗时分布 | stream event、独立10预热/30正式、逐轮rank配对、极差及最慢rank分布；三轮功能测试不能替代 | 已实现，上机范围见矩阵；不冒充task PMU |
 
 `no-combine`调试中发现full结束后的routed/shared源工作区快照与实际消费值不一致。已保留失败与诊断记录，快照差异原因尚未确定；不宣称已定位为ring覆盖或缓存问题。正式校验使用full实际逐route送达数据和最终输出，仍保持零容差，不把内部临时区末态当作结果契约。
 

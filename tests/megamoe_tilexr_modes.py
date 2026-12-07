@@ -60,7 +60,7 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens):
         expected_x = inputs[8].cpu().view(torch.uint8)[indices][expected_order]
         expected_sf = inputs[9].cpu()[indices][expected_order]
         expected_output = state['routed_output'].cpu()[indices][expected_order] if run_gmm and not run_combine else None
-        shared_output = state['combine_input'][k * capacity:]
+        shared_output = state['combine_input'][k * capacity:k * capacity + (tokens if shared else 0)]
         expected_shared = shared_output.cpu().clone() if run_gmm and not run_combine else None
         # 清毒避免被测阶段漏写时误用准备full留下的数据。
         if run_dispatch:

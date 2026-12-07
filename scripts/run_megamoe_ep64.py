@@ -429,7 +429,7 @@ def main():
     parser.add_argument('--align-mode', choices=ALIGN_MODES, default='at-first',
                         help='dispatch/combine 仅在对应 API 前，dispatch-combine 两处分别对齐，every 每步，at-first 每轮首步（默认）；clock-align=0 时全部关闭')
     parser.add_argument('--op-mode', choices=OP_MODES, default='full',
-                        help='full 原融合链路（默认）；no-dispatch 仅去掉融合dispatch；baseline 非融合八步；dispatch/combine/dispatch-combine 仅通信')
+                        help='默认full；TileXR Dispatch支持dispatch/combine/no-combine/no-dispatch/dispatch-combine；原生通信模式调用DeepEP，baseline为非融合八步')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000, help='对齐预留时间，默认 200000 us')
     parser.add_argument('--measure-timer', action='store_true',
                         help='额外采集 30 轮融合 task PMU 耗时与每轮 rank 极差，支持 timer=0/1，默认关闭')

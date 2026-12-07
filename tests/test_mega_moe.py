@@ -701,7 +701,7 @@ if __name__ == '__main__':
                         help='save rank-local raw URMA Dispatch phase records from a separate launch')
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
-    parser.add_argument('--samples-dir', type=Path, help='write one msprof kernel duration per measured launch and rank')
+    parser.add_argument('--samples-dir', type=Path, help='原生记录msprof逐launch耗时；TileXR记录逐rank功能校验与裁剪模式event样本')
     parser.add_argument('--measure-timer', action='store_true',
                         help='额外采集 10 轮预热、30 轮融合 task PMU 耗时，支持 timer 开关，默认关闭')
     parser.add_argument('--measure-combine', action='store_true',
@@ -712,7 +712,7 @@ if __name__ == '__main__':
     parser.add_argument('--align-mode', choices=ALIGN_MODES, default='at-first',
                         help='dispatch/combine 仅在对应 API 前，dispatch-combine 两处分别对齐，every 每步，at-first 每轮首步（默认）；clock-align=0 时不对齐')
     parser.add_argument('--op-mode', choices=OP_MODES, default='full',
-                        help='full 原融合链路；no-dispatch 仅去掉融合dispatch；baseline 非融合八步；其他模式仅通信，默认 full')
+                        help='默认full；TileXR Dispatch支持dispatch/combine/no-combine/no-dispatch/dispatch-combine；原生通信模式调用DeepEP，baseline为非融合八步')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000,
                         help='时钟对齐预留时间，默认 200000 us')
     parser.add_argument('--timer-dir', type=Path,

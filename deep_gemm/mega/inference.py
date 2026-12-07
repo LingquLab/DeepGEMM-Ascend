@@ -81,6 +81,12 @@ class SymmBuffer:
             hidden, intermediate_hidden, mma_type, activation, num_shared_experts, sync_mode)
         if base is None:
             rank_idx = group.rank()
+            # Finish lazy HCCL/AICPU initialization before registering peer memory.
+            # The first collective must not race with UBMEM channel setup on EP64.
+            if group.size() > 1:
+                ready = torch.zeros(1, dtype=torch.int32, device=torch.device('npu', torch.npu.current_device()))
+                dist.all_reduce(ready, group=group)
+                torch.npu.synchronize()
             self.handle = _C.SymmBuffer(rank_idx, group.size(),
                                         group._get_backend(torch.device('npu')).get_hccl_comm_name(rank_idx), num_bytes)
             self.buffer = self.handle.buffer

@@ -122,6 +122,8 @@ def validate(args, parser):
         parser.error('TileXR 当前支持 full、MTE、BF16，timer/clock/RMSNorm 默认关闭且不支持开启')
     if args.low_latency == 'auto' or args.tilexr_rounds < 3 or not args.samples_dir:
         parser.error('TileXR 需要显式 low-latency 0/1、至少3轮和 --samples-dir')
+    if args.dispatch_urma_write and (args.low_latency != '1' or args.dispatch_phase_dir):
+        parser.error('临时TileXR Dispatch入口需要LL1，暂不支持phase trace')
     if not 1 <= args.tilexr_domain <= 65535:
         parser.error('--tilexr-domain 必须在1..65535，避免与Gloo控制端口冲突')
 

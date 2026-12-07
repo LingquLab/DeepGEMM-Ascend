@@ -52,7 +52,8 @@ class SymmBuffer:
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None,
-                 *, input_dtype: torch.dtype | None = None, urma_ports: str = 'auto'):
+                 *, input_dtype: torch.dtype | None = None, urma_ports: str = 'auto',
+                 union_port_ids=None, union_sync=None, dispatch_urma_write: bool | None = None):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         if input_dtype is None:
@@ -81,10 +82,20 @@ class SymmBuffer:
 
         if base is not None and (base.x is None or base.input_dtype != input_dtype):
             raise ValueError("A view must use the activation dtype of its base buffer")
-
+        if union_sync is not None or union_port_ids is not None:
+            raise ValueError('当前上游仅支持无 POD Union 的工作区')
+        self._union_port_ids = None
+        if base is not None:
+            if dispatch_urma_write is not None and dispatch_urma_write != base.dispatch_urma_write:
+                raise ValueError('Dispatch mode must match the base buffer')
+            dispatch_urma_write = base.dispatch_urma_write
+        self._dispatch_urma_write = bool(dispatch_urma_write)
+        if self._dispatch_urma_write and (group.size() != 64 or input_dtype == torch.int8):
+            raise ValueError('Dispatch URMA requires EP64 with MXFP8 inputs')
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
-            hidden, intermediate_hidden, mma_type, activation, num_shared_experts)
+            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, 0,
+            self._dispatch_urma_write)
         if base is None:
             rank_idx = group.rank()
             # Finish lazy HCCL/AICPU initialization before registering peer memory.
@@ -94,7 +105,8 @@ class SymmBuffer:
                 dist.all_reduce(ready, group=group)
                 torch.npu.synchronize()
             self.handle = _C.SymmBuffer(rank_idx, group.size(),
-                                        group._get_backend(torch.device('npu')).get_hccl_comm_name(rank_idx), num_bytes)
+                                        group._get_backend(torch.device('npu')).get_hccl_comm_name(rank_idx),
+                                        num_bytes, self._dispatch_urma_write)
             self.buffer = self.handle.buffer
         else:
             assert base.buffer is not None and base.handle is not None and base.group is group, 'Cannot reuse an invalid symmetric buffer'
@@ -109,7 +121,7 @@ class SymmBuffer:
          self._expert_recv_count, self.x_A4, self.x_A4_sf) = slice_input_buffers(self.handle)
         self._combine_urma_rows = None if base is None else base._combine_urma_rows
         if base is None:
-            if group.size() in (8, 16, 32, 64):
+            if group.size() in (8, 16, 32, 64) and not self._dispatch_urma_write:
                 # A kernel boot ID identifies the host even with per-container hostnames.
                 hosts = [None] * group.size()
                 dist.all_gather_object(hosts, Path('/proc/sys/kernel/random/boot_id').read_text().strip(), group=group)
@@ -137,6 +149,10 @@ class SymmBuffer:
         self._expert_recv_count = None
 
     @property
+    def dispatch_urma_write(self) -> bool:
+        return self._dispatch_urma_write
+
+    @property
     def expert_recv_count(self) -> torch.Tensor:
         return self._expert_recv_count
 
@@ -159,6 +175,8 @@ class SymmBuffer:
         ports为auto（原选择）、6或6+2；同一活动buffer不能改端口配置。
         """
         assert self.handle is not None
+        if self.dispatch_urma_write:
+            raise ValueError('Dispatch URMA WRITE requires Combine MTE')
         if ports not in ('auto', '6', '6+2'):
             raise ValueError('URMA ports 必须是 auto、6 或 6+2')
         if ports == 'auto':
@@ -277,7 +295,7 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      timer: torch.Tensor | None = None,
                      combine_urma: bool | None = None,
                      before_launch=None,
-                     no_dispatch: bool = False,
+                     no_dispatch: bool = False, dispatch_phase_trace: torch.Tensor | None = None,
                      y_fp4: torch.Tensor | None = None) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
@@ -302,6 +320,17 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
     if combine_urma is None:
         combine_urma = low_latency is not False and sym_buffer._combine_urma_rows is not None
+    if no_dispatch and sym_buffer.dispatch_urma_write:
+        raise ValueError("no-dispatch 不支持 Dispatch URMA WRITE")
+    if sym_buffer.dispatch_urma_write:
+        if low_latency is not True:
+            raise ValueError('Dispatch URMA WRITE requires low_latency=True')
+        if combine_urma:
+            raise ValueError('Dispatch URMA WRITE requires Combine MTE')
+        if timer is not None:
+            raise ValueError('Dispatch URMA WRITE uses dispatch_phase_trace in place of timer')
+    elif dispatch_phase_trace is not None:
+        raise ValueError('dispatch_phase_trace requires Dispatch URMA WRITE')
     signature = (y.size(0), low_latency, combine_urma)
     if no_dispatch and sym_buffer._union_sync_mode:
         raise ValueError('no-dispatch 不支持POD Union/V5；请显式使用 --combine-policy mte 或 urma-v0')
@@ -325,5 +354,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_sync_mode, before_launch, no_dispatch, y_fp4
+        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_sync_mode, before_launch, no_dispatch, dispatch_phase_trace, y_fp4
     )

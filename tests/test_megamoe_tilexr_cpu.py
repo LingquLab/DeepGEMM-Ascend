@@ -13,6 +13,25 @@ from megamoe_tilexr import check_install, verify_dispatch_modes
 
 
 class TileXRContract(unittest.TestCase):
+    def test_phase_trace_rejects_events_from_an_excluded_stage(self):
+        import numpy as np
+        from megamoe_tilexr_trace import export_trace
+        class Trace:
+            def __init__(self, array): self.array = array
+            def cpu(self): return self
+            def numpy(self): return self.array
+        array = np.zeros((2, 6, 8), dtype=np.int64)
+        array[:, 0, :6] = (1, 0, 100, 200, 1, 0x44474D4D54524333)
+        array[:, 1, :3] = (110, 120, 13)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            record = export_trace(Trace(array), root / 'combine.npy', 'combine')
+            self.assertTrue(record['complete'])
+            self.assertEqual(record['stage_exclusion'], 'PASS')
+            array[0, 1, 2] = 5
+            with self.assertRaisesRegex(AssertionError, '被裁剪阶段'):
+                export_trace(Trace(array), root / 'invalid.npy', 'combine')
+
     def test_mode_results_cannot_claim_a_different_stage_or_skip_a_rank(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -517,6 +517,8 @@ static void register_apis(py::module_& m) {
             {(topk + (shared > 0)) * capacity, hidden}, torch::kBFloat16);
         views["source_metadata"] = slice_buffer(b, w.routed.src_metadata.offset,
             {w.config.num_full_pool_rows}, torch::kInt32);
+        views["route_weights"] = slice_buffer(b, w.routed.topk_weights.offset,
+            {w.config.num_full_pool_rows}, torch::kFloat32);
         views["ring_blocks"] = w.config.get_num_ring_blocks();
         return views;
     });

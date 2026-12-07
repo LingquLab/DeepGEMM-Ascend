@@ -3004,14 +3004,16 @@ __aicore__ __forceinline__ void mega_moe_body(__gm__ rmsnorm_type* output, __gm_
             wait<PIPE_V, PIPE_S>(kMetadataDone);
         }
         const uint64_t metadata_end = trace.now();
-        trace.record(PhaseEvent::MetadataBuild, metadata_begin, metadata_end, core_idx);
+        if constexpr (kRunDispatch)
+            trace.record(PhaseEvent::MetadataBuild, metadata_begin, metadata_end, core_idx);
         const uint64_t metadata_ready_begin = trace.now();
         const uint32_t num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
 
         // Publish this core's metadata completion to AIV1 via GM and AIC via event
         asc_store_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx), layout::kMetadataComplete);
         notify_intra_block<PIPE_S, 0>(kMetadataFull);
-        trace.end(PhaseEvent::MetadataReady, metadata_ready_begin, num_routed_m_blocks);
+        if constexpr (kRunDispatch)
+            trace.end(PhaseEvent::MetadataReady, metadata_ready_begin, num_routed_m_blocks);
 
         if constexpr (kRunGmm)
             aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kTrace>(

@@ -24,8 +24,9 @@ def estimate_offset(rows):
 class ClockAlign:
     """组内所有 rank 以相同顺序调用 launch，操作在当前 stream 上排队。"""
 
-    def __init__(self, group, lead_us):
+    def __init__(self, group, lead_us, *, mailboxes=None):
         import torch
+        import torch.distributed as dist
         from .. import _C
 
         if not 1_000 <= lead_us <= 10_000_000:
@@ -33,8 +34,19 @@ class ClockAlign:
         self.group, self.lead_us = group, lead_us
         self.rank, self.world = group.rank(), group.size()
         device = torch.device('npu', torch.npu.current_device())
-        comm = group._get_backend(device).get_hccl_comm_name(self.rank)
-        self.mailboxes = _C.SymmBuffer(self.rank, self.world, comm, self.world * _C._clock_align_mailbox_bytes)
+        self.cpu_control = mailboxes is not None
+        if self.cpu_control:
+            if dist.get_backend(group) != 'gloo':
+                raise ValueError('borrowed clock mailboxes require a Gloo control group')
+            if (mailboxes.buffer.device != device or
+                    mailboxes.buffer.numel() != self.world * _C._clock_align_mailbox_bytes or
+                    len(mailboxes.buffer_ptrs) != self.world or
+                    mailboxes.buffer.data_ptr() != mailboxes.buffer_ptrs[self.rank]):
+                raise ValueError('borrowed clock mailboxes do not match the local rank and device')
+            self.mailboxes = mailboxes
+        else:
+            comm = group._get_backend(device).get_hccl_comm_name(self.rank)
+            self.mailboxes = _C.SymmBuffer(self.rank, self.world, comm, self.world * _C._clock_align_mailbox_bytes)
         self.samples = torch.empty((_C._clock_align_samples, 4), dtype=torch.int64, device=device)
         self.release = torch.empty(2, dtype=torch.int64, device=device)
         _C._clock_align_warmup()
@@ -43,7 +55,8 @@ class ClockAlign:
         import torch
         import torch.distributed as dist
 
-        local = torch.tensor(values, dtype=torch.int64, device=self.samples.device)
+        device = 'cpu' if self.cpu_control else self.samples.device
+        local = torch.tensor(values, dtype=torch.int64, device=device)
         peers = torch.empty((self.world * len(values),), dtype=local.dtype, device=local.device)
         dist.all_gather_into_tensor(peers, local, group=self.group)
         return peers.view(self.world, len(values)).cpu().tolist()

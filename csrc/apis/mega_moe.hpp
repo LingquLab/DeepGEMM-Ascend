@@ -154,6 +154,8 @@ private:
     layout::PodUnionSync pod_union_sync = layout::PodUnionSync::kOff;
 };
 
+#include "tilexr_clock.hpp"
+
 static torch::Tensor slice_buffer(const torch::Tensor& buffer, uint64_t offset,
                                   torch::IntArrayRef shape, torch::ScalarType dtype) {
     const auto num_bytes = c10::multiply_integers(shape) * c10::elementSize(dtype);
@@ -301,8 +303,8 @@ static void fp8_fp4_mega_moe(
     TORCH_CHECK(mode_index == 0 or (dispatch and handle.tilexr_channels != nullptr),
                 "裁剪模式需要TileXR Dispatch工作区");
     DJ_HOST_ASSERT(not dispatch or (low_latency.value_or(false) and (not use_urma or handle.tilexr_combine_channels != nullptr) and
-                                   pod_union_sync == 0 and not timer.has_value() and not native_a4),
-                   "Dispatch URMA requires LL1, prepared TileXR URMA or MTE Combine, no POD Union and no timer");
+                                   pod_union_sync == 0 and not native_a4 and (not timer.has_value() or handle.tilexr_channels != nullptr)),
+                   "Dispatch URMA requires LL1, prepared TileXR URMA or MTE Combine, no POD Union; timer needs TileXR");
     DJ_HOST_ASSERT(dispatch or not dispatch_phase_trace.has_value(), "dispatch_phase_trace requires Dispatch URMA");
     const auto workspace = dispatch ? requested : handle.get_workspace(requested.config);
     const auto dispatch_workspace = dispatch ? std::optional{handle.get_dispatch_workspace(requested.config)} : std::nullopt;
@@ -479,6 +481,7 @@ static void register_apis(py::module_& m) {
             return info;
         })
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);
+    register_tilexr_clock(m);
     m.attr("_clock_align_mailbox_bytes") = sizeof(clock_align::Mailbox);
     m.attr("_clock_align_samples") = clock_align::kSamples;
     m.def("_clock_align_warmup", [] {

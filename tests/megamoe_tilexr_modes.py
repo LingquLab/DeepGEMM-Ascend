@@ -11,7 +11,9 @@ MODES = {
 }
 
 
-def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase_trace=None):
+def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase_trace=None,
+             *, native_timer=None, clock=None, warmup=True, measure_combine=False):
+    from contextlib import nullcontext
     import torch
     import torch.distributed as dist
     import deep_gemm
@@ -29,12 +31,13 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
     def launch(which, output, stats, urma):
         deep_gemm._C.fp8_fp4_mega_moe(output, *weights, *shared_weights, stats, domain.handle,
             domain.handle.buffer_ptrs, rank, capacity, e, k, h, i, shared,
-            (1, 1, 32), 'swiglu', clamp, True, None, None, True, None, urma, 0, None, False,
+            (1, 1, 32), 'swiglu', clamp, True, None, None, True,
+            native_timer if which == mode else None, urma, 0, None, False,
             phase_trace if which == mode else None, which)
 
     result = None
     # 第一遍触发被选模式JIT；第二遍才记录event，两个准备full都在event之外。
-    for measured in (False, True):
+    for measured in ((False, True) if warmup else (True,)):
         reference = torch.empty((tokens, h), dtype=torch.bfloat16, device='npu')
         launch('full', reference, torch.zeros(e // world, dtype=torch.int32, device='npu'), use_urma)
         torch.npu.synchronize()
@@ -94,15 +97,19 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
         stats = torch.zeros(e // world, dtype=torch.int32, device='npu')
         if phase_trace is not None:
             phase_trace.zero_()
+        if native_timer is not None:
+            native_timer.zero_()
         output = torch.full_like(reference, float('nan'))
         torch.npu.synchronize()
         dist.barrier(group)
         start = torch.npu.Event(enable_timing=True) if measured else None
         end = torch.npu.Event(enable_timing=True) if measured else None
-        if measured: start.record()
-        launch(mode, output, stats, use_urma and run_combine)
-        if measured: end.record()
-        torch.npu.synchronize()
+        with (clock.launch(mode) if clock else nullcontext(({}, lambda: None))) as (alignment, before):
+            before()
+            if measured: start.record()
+            launch(mode, output, stats, use_urma and run_combine)
+            if measured: end.record()
+            torch.npu.synchronize()
         metadata, order = state['source_metadata'].cpu()[indices].sort()
         torch.testing.assert_close(metadata, expected_metadata, rtol=0, atol=0)
         torch.testing.assert_close(state['route_weights'].cpu()[indices][order], expected_route_weights, rtol=0, atol=0)
@@ -152,4 +159,8 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
                           preparation='full-outside-measurement', duration_us=start.elapsed_time(end) * 1000,
                           urma_rows=rows, output_reference=(
                               'full-route-delivery' if expected_output is not None else 'full') if run_gmm else 'per-route-ones')
+            result['clock_alignment'] = alignment or None
+            if measure_combine:
+                from deep_gemm.mega.timer import collect_combine_sample
+                result['combine'] = collect_combine_sample(native_timer, rank)
     return result

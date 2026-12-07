@@ -121,9 +121,14 @@ def validate(args, parser):
     policies = ('auto', 'mte', 'urma-v0') if args.dispatch_urma_write else ('auto', 'mte')
     modes = ('full', 'dispatch', 'combine', 'no-combine', 'no-dispatch', 'dispatch-combine') if args.dispatch_urma_write else ('full',)
     if (args.op_mode not in modes or args.combine_policy not in policies or
-            args.urma_ports != 'auto' or args.clock_align or args.timer_dir or args.profile_timer or
-            args.measure_timer or args.rms_norm or args.out_dtype != 'bfloat16'):
-        parser.error('TileXR需要支持的op-mode/BF16；Dispatch实验可选urma-v0 Combine，timer/clock/RMSNorm不支持开启')
+            args.urma_ports != 'auto' or args.profile_timer or args.rms_norm or args.out_dtype != 'bfloat16'):
+        parser.error('TileXR需要支持的op-mode/BF16；不支持profile-timer、端点选择或RMSNorm')
+    if not args.dispatch_urma_write and (args.clock_align or args.timer_dir or args.measure_timer):
+        parser.error('TileXR普通MTE adapter尚未接入timer/clock/正式计时；请显式使用Dispatch后端')
+    if args.dispatch_urma_write and args.align_mode not in ('at-first', 'every'):
+        parser.error('TileXR各op-mode是单次融合launch，clock仅支持at-first/every')
+    if args.samples_dir is None:
+        args.samples_dir = args.timer_dir
     if args.low_latency == 'auto' or args.tilexr_rounds < 3 or not args.samples_dir:
         parser.error('TileXR 需要显式 low-latency 0/1、至少3轮和 --samples-dir')
     if args.dispatch_urma_write and args.low_latency != '1':
@@ -205,6 +210,24 @@ def verify_dispatch_modes(args, output):
                     row['correctness'] == 'PASS' and row['duration_us'] >= 0 for row in samples)
             if not valid:
                 raise RuntimeError(f'TileXR阶段校验失败: {path}')
+            if bool(record.get('clock_align')) != bool(getattr(args, 'clock_align', False)):
+                raise RuntimeError(f'TileXR clock开关来源不一致: {path}')
+            if getattr(args, 'clock_align', False):
+                alignments = record.get('clock_alignment', [])
+                if not alignments or any(not (row['reference_cycle'] > 0 and
+                        row['release_cycle'] >= row['reference_cycle'] and row['error_bound_cycles'] >= 0 and
+                        row['release_skew_cycles'] >= 0) for row in alignments):
+                    raise RuntimeError(f'TileXR clock校准或放行记录不完整: {path}')
+            if getattr(args, 'timer', False):
+                timer = record.get('timer') or {}
+                directory = path.parent / f'case{case_index:03d}_bs{tokens}'
+                if (timer.get('protocol') != 4 or timer.get('events', 0) < 96 or
+                        timer.get('warmups') != 10 or timer.get('trace_launch') != 11 or
+                        timer.get('directory') != directory.name or
+                        timer.get('csv') != f'rank{rank:04d}_timer.csv' or
+                        timer.get('json') != f'rank{rank:04d}_timer.json' or
+                        not (directory / timer['csv']).is_file() or not (directory / timer['json']).is_file()):
+                    raise RuntimeError(f'TileXR原生GM timer产物不完整: {path}')
             if getattr(args, 'dispatch_phase_trace', False):
                 trace = record.get('phase_trace') or {}
                 trace_path = path.parent / 'phase-trace' / f'case{case_index:03d}_bs{tokens}' / f'rank{rank:04d}_dispatch_phase.npy'
@@ -222,4 +245,27 @@ def verify_dispatch_modes(args, output):
                    op_mode=args.op_mode, executed_stages=list(MODES[args.op_mode]), ranks=world,
                    tokens=args.num_tokens, rounds=args.tilexr_rounds, records=records)
     (output / 'tilexr_summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+    if getattr(args, 'measure_timer', False):
+        from megamoe_tilexr_measure import summarize_rank_samples
+        distributions = []
+        for tokens in args.num_tokens:
+            selected = {row['rank']: row for row in records if row['tokens_per_rank'] == tokens}
+            measured = {rank: row['measurement'] for rank, row in selected.items()}
+            stats = summarize_rank_samples(measured, world)
+            if any(row.get('timer') != bool(args.timer) or row.get('clock_align') != bool(args.clock_align)
+                   for row in measured.values()):
+                raise RuntimeError('TileXR正式计时timer/clock开关来源不一致')
+            stats.update(tokens_per_rank=tokens, op_mode=args.op_mode, timer=bool(args.timer), clock_align=bool(args.clock_align))
+            if getattr(args, 'measure_combine', False):
+                stats['combine'] = summarize_rank_samples(
+                    {rank: row['combine_measurement'] for rank, row in selected.items()}, world,
+                    timing='native_gm_timer_combine_envelope')
+            distributions.append(stats)
+        (output / 'tilexr_distributions.json').write_text(json.dumps(distributions, indent=2) + '\n')
+    if getattr(args, 'clock_align', False):
+        for tokens in args.num_tokens:
+            selected = [row for row in records if row['tokens_per_rank'] == tokens]
+            reference = [row['reference_cycle'] for row in selected[0]['clock_alignment']]
+            if any([v['reference_cycle'] for v in row['clock_alignment']] != reference for row in selected):
+                raise RuntimeError('TileXR clock各rank共同参考时间或校准次数不一致')
     print(f'TileXR {args.op_mode}: {world} ranks × {len(args.num_tokens)} configs verified; {output}', flush=True)

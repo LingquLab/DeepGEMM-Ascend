@@ -2909,7 +2909,7 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
 __aicore__ __forceinline__ void mega_moe_body(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                               const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
                                               layout::SymBuffer sym_buffer, __gm__ rmsnorm_type* rms_weight, float rms_eps,
-                                              __gm__ uint64_t* phase_trace, uint32_t phase_trace_capacity) {
+                                              __gm__ uint64_t* phase_trace, uint32_t phase_trace_capacity, __gm__ int64_t* native_timer) {
     static_assert(not kDispatchUrmaWritePeerOwner or
         (kDispatchUrmaWriteBatched and kNumRanks <= kNumAICores * (kDispatchUrmaPrioritizeEpilogue ? 2 : 1)));
     static_assert(kDispatchUrmaWindow <= 3);
@@ -2962,6 +2962,7 @@ __aicore__ __forceinline__ void mega_moe_body(__gm__ rmsnorm_type* output, __gm_
     // AIC clears controls while AIV finishes vector computation and output stores.
     if ASCEND_IS_AIC {
         trace.open(phase_trace, 3 * core_idx, phase_trace_capacity);
+        trace.open_timer(native_timer, 3 * core_idx);
         aic_gemm_pipeline<kWorkspace, kLowLatency, kTrace>(buffer, num_tokens, rank_idx, weights, core_idx, trace);
         trace.template close<kLowLatency>();
         return;
@@ -2971,6 +2972,7 @@ __aicore__ __forceinline__ void mega_moe_body(__gm__ rmsnorm_type* output, __gm_
     const uint32_t subblock_idx = static_cast<uint32_t>(asc_get_sub_block_id());
     const uint32_t aiv_idx = 2 * core_idx + subblock_idx;
     trace.open(phase_trace, 3 * core_idx + subblock_idx + 1, phase_trace_capacity);
+    trace.open_timer(native_timer, 3 * core_idx + subblock_idx + 1);
 
     // Launch metadata before initializing the later reduction state.
     uint64_t metadata_begin = 0;
@@ -3058,14 +3060,14 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
           bool kDispatchUrmaPackAfterRecvCounts = false>
 __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                             const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
-                                            layout::SymBuffer sym_buffer, __gm__ rmsnorm_type* rms_weight, float rms_eps) {
+                                            layout::SymBuffer sym_buffer, __gm__ rmsnorm_type* rms_weight, float rms_eps, __gm__ int64_t* native_timer) {
     mega_moe_body<kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden,
                   kLowLatency, kNumMaxProgressBlocks, rmsnorm_type, kRMSNorm, false, kDispatchUrmaWriteBatched,
                   kDispatchUrmaWritePeerOwner, kDispatchUrmaWindow, kDispatchUrmaRouteCache, kDispatchUrmaFirstBlock,
                   kDispatchUrmaReclaimBatches, kDispatchUrmaDirectFirstX, kDispatchUrmaPostOnly,
                   kDispatchUrmaFirstBlockMte, kDispatchUrmaMergePayload, kDispatchUrmaExpertSegments,
                   kDispatchUrmaInterleavePull, kDispatchUrmaPrioritizeEpilogue, kDispatchUrmaPackAfterRecvCounts>(
-        output, cumulative_local_expert_recv_stats, weights, num_tokens, activation_clamp, sym_buffer, rms_weight, rms_eps, nullptr, 0);
+        output, cumulative_local_expert_recv_stats, weights, num_tokens, activation_clamp, sym_buffer, rms_weight, rms_eps, nullptr, 0, native_timer);
 }
 
 template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
@@ -3081,7 +3083,7 @@ template <uint32_t kNumRanks, uint32_t kNumExperts, uint32_t kNumSharedExperts,
 __global__ __mix__(1, 2) void mega_moe_impl_trace(__gm__ rmsnorm_type* output, __gm__ int32_t* cumulative_local_expert_recv_stats,
                                                   const layout::Weights weights, uint32_t num_tokens, float activation_clamp,
                                                   layout::SymBuffer sym_buffer, __gm__ rmsnorm_type* rms_weight, float rms_eps,
-                                                  __gm__ uint64_t* phase_trace, uint32_t phase_trace_capacity) {
+                                                  __gm__ uint64_t* phase_trace, uint32_t phase_trace_capacity, __gm__ int64_t* native_timer) {
     mega_moe_body<kNumRanks, kNumExperts, kNumSharedExperts, kNumMaxTokensPerRank, kNumTopk, kHidden, kIntermediateHidden,
                   kLowLatency, kNumMaxProgressBlocks, rmsnorm_type, kRMSNorm, true, kDispatchUrmaWriteBatched,
                   kDispatchUrmaWritePeerOwner, kDispatchUrmaWindow, kDispatchUrmaRouteCache, kDispatchUrmaFirstBlock,
@@ -3089,7 +3091,7 @@ __global__ __mix__(1, 2) void mega_moe_impl_trace(__gm__ rmsnorm_type* output, _
                   kDispatchUrmaFirstBlockMte, kDispatchUrmaMergePayload, kDispatchUrmaExpertSegments,
                   kDispatchUrmaInterleavePull, kDispatchUrmaPrioritizeEpilogue, kDispatchUrmaPackAfterRecvCounts>(
         output, cumulative_local_expert_recv_stats, weights, num_tokens, activation_clamp, sym_buffer, rms_weight, rms_eps,
-        phase_trace, phase_trace_capacity);
+        phase_trace, phase_trace_capacity, native_timer);
 }
 
 } // namespace deep_gemm::ep64_dispatch

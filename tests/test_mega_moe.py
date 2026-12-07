@@ -9,6 +9,7 @@ from itertools import groupby, product
 from pathlib import Path
 import sys
 
+import numpy as np
 import torch
 import torch.distributed as dist
 import torch.multiprocessing
@@ -182,14 +183,18 @@ class MegaMoECase:
         self.topk_idx, self.topk_weights = make_topk(
             num_tokens, buffer.num_topk, buffer.num_experts, 23000 + seed_offset + rank_idx,
             routing=self.routing, routing_seed=seed_offset, num_ranks=buffer.group.size(), rank_idx=rank_idx)
+        self.copy_inputs_to(buffer)
+        self.y = torch.empty((num_tokens, buffer.hidden), dtype=self.out_dtype, device='npu')
+
+    def copy_inputs_to(self, buffer):
+        num_tokens = self.x[0].size(0)
         buffer.x[:num_tokens].copy_(self.x[0])
         buffer.x_sf[:num_tokens].copy_(self.x[1])
         buffer.topk_idx[:num_tokens].copy_(self.topk_idx)
         buffer.topk_weights[:num_tokens].copy_(self.topk_weights)
-        self.y = torch.empty((num_tokens, buffer.hidden), dtype=self.out_dtype, device='npu')
 
     def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None, timer=None,
-                  combine_urma=None, before_launch=None, no_dispatch=None):
+                  combine_urma=None, before_launch=None, no_dispatch=None, *, buffer=None, dispatch_phase_trace=None):
         no_dispatch = self.no_dispatch if no_dispatch is None else no_dispatch
         if combine_urma is None:
             combine_urma = self.combine_urma
@@ -198,18 +203,20 @@ class MegaMoECase:
         if self.clock_align is not None and before_launch is None:
             with self.clock_align.launch('MegaMoE') as (_, aligned_launch):
                 return self.run_fused(cumulative_local_expert_recv_stats, out, use_rms_norm,
-                                      low_latency, timer, combine_urma=combine_urma, before_launch=aligned_launch, no_dispatch=no_dispatch)
+                                      low_latency, timer, combine_urma=combine_urma, before_launch=aligned_launch,
+                                      buffer=buffer, dispatch_phase_trace=dispatch_phase_trace, no_dispatch=no_dispatch)
         if timer is not None:
             timer.zero_()
         out = self.y if out is None else out
+        buffer = self.buffer if buffer is None else buffer
         rms_weight = self.rms_weight if use_rms_norm else None
         deep_gemm.fp8_fp4_mega_moe(
-            out, self.transformed_l1_weights, self.transformed_l2_weights, self.buffer,
+            out, self.transformed_l1_weights, self.transformed_l2_weights, buffer,
             shared_l1_weights=self.transformed_shared_l1_weights,
             shared_l2_weights=self.transformed_shared_l2_weights,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats, activation_clamp=self.activation_clamp,
             rms_weight=rms_weight, rms_eps=self.rms_eps if rms_weight is not None else None,
-            low_latency=low_latency, timer=timer, combine_urma=combine_urma, before_launch=before_launch, no_dispatch=no_dispatch)
+            low_latency=low_latency, timer=timer, combine_urma=combine_urma, before_launch=before_launch, no_dispatch=no_dispatch, dispatch_phase_trace=dispatch_phase_trace)
         return out
 
     def run_baseline(self, synchronize_compile=False, step_runner=None):
@@ -273,7 +280,7 @@ def check_rms_api(case):
             raise AssertionError(f'Expected RuntimeError for invalid {name}')
 
 
-def check_correctness(case, num_runs, low_latency=None):
+def check_correctness(case, num_runs, low_latency=None, *, mte_reference=None):
     buffer = case.buffer
     stats = torch.arange(buffer.num_experts // buffer.group.size(), device=case.y.device, dtype=torch.int32) + 17
     expected_stats = stats.clone()
@@ -285,6 +292,15 @@ def check_correctness(case, num_runs, low_latency=None):
         case.y.fill_(float('nan'))
         output = case.run_fused(stats, low_latency=low_latency)
         if seed_offset not in references:
+            if mte_reference is not None:
+                case.copy_inputs_to(mte_reference)
+                mte_stats = torch.zeros_like(stats)
+                mte_output = case.run_fused(
+                    mte_stats, out=torch.full_like(output, float('nan')),
+                    low_latency=True, combine_urma=False, buffer=mte_reference)
+                assert torch.isfinite(output).all().item(), f'non-finite output for seed {seed_offset}'
+                assert torch.equal(output.view(torch.int16), mte_output.view(torch.int16)), (
+                    f'Dispatch URMA WRITE differs bitwise from MTE for seed {seed_offset}')
             if case.rms_weight is not None:
                 unnormalized = case.run_fused(out=torch.full_like(output, float('nan')), use_rms_norm=False,
                                               low_latency=low_latency)
@@ -310,6 +326,8 @@ def check_correctness(case, num_runs, low_latency=None):
             recv_counts = torch.bincount(topk_idx, minlength=buffer.num_experts).to(device=output.device, dtype=torch.int32)
             dist.all_reduce(recv_counts, group=buffer.group)
             recv_counts = recv_counts.reshape(buffer.group.size(), -1)[buffer.group.rank()]
+            if mte_reference is not None:
+                assert torch.equal(mte_stats, recv_counts), f'MTE expert counts differ for seed {seed_offset}'
             references[seed_offset] = output.view(torch.int16).clone(), recv_counts
 
         expected_bits, recv_counts = references[seed_offset]
@@ -376,29 +394,37 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, timer=None, sa
 
 def test(local_rank, args):
     if args.comm_backend == 'tilexr':
+        if args.dispatch_urma_write:
+            from megamoe_tilexr_dispatch import test as test_tilexr
+            return test_tilexr(local_rank, args)
         from megamoe_tilexr import test as test_tilexr
         return test_tilexr(local_rank, args)
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
     if args.op_mode not in FUSED_MODES:
         from megamoe_communication import test_steps
         return test_steps(rank, num_ranks, group, args, MegaMoECase, make_topk)
+    dispatch_urma_write = getattr(args, 'dispatch_urma_write', False)
+    dispatch_phase_dir = getattr(args, 'dispatch_phase_dir', None)
+    dispatch_options = {'dispatch_urma_write': True} if dispatch_urma_write else {}
 
     def select_policy(config):
         (hidden, intermediate), experts, topk, tokens, shared, _, _ = config
         return select_pod_union_flash_policy(
             tokens, ep=num_ranks, local_ranks=args.num_processes, hidden=hidden,
             intermediate_hidden=intermediate, experts=experts, topk=topk, shared=shared,
-            low_latency=args.low_latency, force_mte=args.combine_policy == 'mte',
+            low_latency=args.low_latency, force_mte=args.combine_policy == 'mte' or dispatch_urma_write,
             force_urma_v0=args.combine_policy == 'urma-v0')
 
-    def buffer_key(config):
+    def buffer_key(config, *, use_dispatch=True):
         (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = config
         capacity = max(tokens, 1) if capacity is None else capacity
         num_bytes = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
             num_ranks, experts, capacity, topk, hidden, intermediate, 'fp8xfp4', 'swiglu', shared,
-            5 if policies[config].union_sync == 'v5' else 0)[0]
+            5 if policies[config].union_sync == 'v5' else 0, **(dispatch_options if use_dispatch else {}))[0]
         return num_bytes, capacity, experts, topk, shared
 
+    if dispatch_urma_write and num_ranks != 64:
+        raise ValueError('--dispatch-urma-write requires EP64')
     policies = {config: select_policy(config) for config in args.configs}
     if args.op_mode == 'no-dispatch' and any(policy.union_sync for policy in policies.values()):
         raise ValueError('no-dispatch 不支持POD Union/V5；请显式使用 --combine-policy mte 或 urma-v0，full对照使用相同配置')
@@ -414,12 +440,24 @@ def test(local_rank, args):
         base = deep_gemm.SymmBuffer(
             group, experts, max(tokens, 1) if capacity is None else capacity, topk, hidden, intermediate,
             num_shared_experts=shared, union_sync=union_sync,
-            union_port_ids=rank_hosts if union_sync else None)
+            union_port_ids=rank_hosts if union_sync else None, **dispatch_options)
         if any(policies[config].combine_urma for config in layout_configs):
             urma_counters[union_sync] = base.prepare_combine_urma(
                 None if num_ranks == args.num_processes else rank_hosts, ports=args.urma_ports)
         bases[union_sync] = base
+    mte_base = None
+    if dispatch_urma_write and not args.skip_correctness:
+        config = max(args.configs, key=lambda cfg: buffer_key(cfg, use_dispatch=False))
+        (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = config
+        mte_base = deep_gemm.SymmBuffer(
+            group, experts, max(tokens, 1) if capacity is None else capacity, topk, hidden, intermediate,
+            num_shared_experts=shared)
     timer = allocate_timer(next(iter(bases.values())).buffer.device) if args.profile_timer or args.timer_dir is not None else None
+    dispatch_phase_trace = None
+    if dispatch_phase_dir is not None:
+        device = next(iter(bases.values())).buffer.device
+        dispatch_phase_trace = torch.zeros(
+            deep_gemm._C.get_dispatch_phase_trace_shape(4096), dtype=torch.int64, device=device)
     clock_align = ClockAlign(group, args.clock_align_lead_us) if args.clock_align else None
     case_width = len(str(len(args.configs)))
     case_idx = 0
@@ -434,6 +472,11 @@ def test(local_rank, args):
                            base=bases[policies[initial_config].union_sync], routing=args.routing,
                            rms_norm=args.rms_norm, rms_eps=args.rms_eps,
                            out_dtype=getattr(torch, args.out_dtype))
+        def make_mte_reference(num_tokens):
+            return deep_gemm.SymmBuffer(
+                group, num_experts, max(num_tokens, 1) if capacity is None else capacity, num_topk,
+                hidden, intermediate_hidden, num_shared_experts=shared, base=mte_base)
+
         def prepare(config):
             num_tokens = config[3]
             policy = policies[config]
@@ -454,6 +497,14 @@ def test(local_rank, args):
                     case.run_fused(low_latency=args.low_latency)
                     if args.op_mode == 'no-dispatch':
                         case.run_fused(low_latency=args.low_latency, no_dispatch=True, timer=timer)
+                    if mte_base is not None:
+                        reference = make_mte_reference(config[3])
+                        try:
+                            case.run_fused(low_latency=True, combine_urma=False, buffer=reference)
+                        finally:
+                            reference.destroy()
+                    if dispatch_phase_trace is not None:
+                        case.run_fused(low_latency=True, dispatch_phase_trace=dispatch_phase_trace)
                     if timer is not None:
                         # Compile timer-on before any rank enters the collective kernel.
                         case.run_fused(low_latency=args.low_latency, timer=timer)
@@ -475,7 +526,7 @@ def test(local_rank, args):
                           f'topk={num_topk:2} | shared={shared} | tokens={num_tokens:5} | RMSNorm={args.rms_norm}{routing_tag}')
                 prepare(case_config)
                 if local_rank == 0:
-                    print(f'{config} | Combine={policies[case_config].backend} | ', end='', flush=True)
+                    print(f'{config}' + (' | Dispatch=URMA-WRITE' if dispatch_urma_write else '') + f' | Combine={policies[case_config].backend} | ', end='', flush=True)
                 if args.op_mode == 'no-dispatch':
                     sync_before_forward(group)
                     rows = urma_counters.get(policies[case_config].union_sync) if case.combine_urma else None
@@ -524,7 +575,14 @@ def test(local_rank, args):
                     sync_before_forward(group)
                     if case_idx == 1 and case.rms_weight is not None:
                         check_rms_api(case)
-                    check_correctness(case, args.num_correctness_tests, low_latency=args.low_latency)
+                    reference = make_mte_reference(num_tokens) if mte_base is not None else None
+                    try:
+                        check_correctness(case, args.num_correctness_tests, low_latency=args.low_latency, mte_reference=reference)
+                    finally:
+                        if reference is not None:
+                            reference.destroy()
+                    if mte_base is not None and local_rank == 0:
+                        print('MTE parity=PASS | ', end='', flush=True)
                 if not args.skip_prof:
                     sample_csv = (args.samples_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}' /
                                   f'rank{rank:04d}_msprof.csv') if args.samples_dir else None
@@ -533,6 +591,14 @@ def test(local_rank, args):
                 else:
                     dist_print('PASS (full一致)' if args.op_mode == 'no-dispatch' else
                                ('SKIP' if args.skip_correctness else 'PASS'), once_in_node=True)
+                if dispatch_phase_trace is not None:
+                    trace_dir = dispatch_phase_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}'
+                    trace_dir.mkdir(parents=True, exist_ok=True)
+                    dispatch_phase_trace.zero_()
+                    sync_before_forward(group)
+                    case.run_fused(low_latency=True, dispatch_phase_trace=dispatch_phase_trace)
+                    with (trace_dir / f'rank{rank:04d}_dispatch_phase.npy').open('xb') as stream:
+                        np.save(stream, dispatch_phase_trace.cpu().numpy(), allow_pickle=False)
                 if args.timer_dir is not None or args.measure_timer:
                     run_timed = partial(case.run_fused, low_latency=args.low_latency, timer=timer)
                     sync_before_forward(group)
@@ -593,6 +659,8 @@ def test(local_rank, args):
             torch.npu.empty_cache()
     for base in bases.values():
         base.destroy()
+    if mte_base is not None:
+        mte_base.destroy()
     dist.destroy_process_group()
 
 
@@ -627,6 +695,10 @@ if __name__ == '__main__':
                         help='auto保留上游端点策略（默认）；6仅使用6口；6+2将AIV按3:1分配给6口与2口；仅用于URMA')
     parser.add_argument('--num-correctness-tests', type=int, default=10,
                         help='full重复校验次数，0跳过；no-dispatch在同一输入上重复，默认10且至少3轮')
+    parser.add_argument('--dispatch-urma-write', action='store_true',
+                        help='启用URMA WRITE Dispatch，默认关闭；原生EP64或TileXR EP16，Combine固定MTE')
+    parser.add_argument('--dispatch-phase-dir', type=Path,
+                        help='save rank-local raw URMA Dispatch phase records from a separate launch')
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
     parser.add_argument('--samples-dir', type=Path, help='write one msprof kernel duration per measured launch and rank')
@@ -680,10 +752,18 @@ if __name__ == '__main__':
     if args.timer_warmups < 0:
         parser.error('--timer-warmups must be non-negative')
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'
+    if args.dispatch_urma_write:
+        if args.low_latency is not True:
+            parser.error('--dispatch-urma-write requires --low-latency 1')
+        if args.profile_timer or args.timer_dir is not None:
+            parser.error('--dispatch-urma-write uses --dispatch-phase-dir in place of the native timer')
+    elif args.dispatch_phase_dir is not None:
+        parser.error('--dispatch-phase-dir requires --dispatch-urma-write')
     if args.rms_norm and args.rms_eps is None:
         parser.error('--rms-eps is required when --rms-norm=1')
 
-    args.skip_correctness |= args.num_correctness_tests == 0 or ((args.skip_baseline or args.num_processes == 1) and not args.rms_norm)
+    args.skip_correctness |= args.num_correctness_tests == 0 or (
+        (args.skip_baseline or args.num_processes == 1) and not args.rms_norm and not args.dispatch_urma_write)
     hidden, intermediate_hidden = args.hidden, args.intermediate_hidden
     num_shapes = max(len(hidden), len(intermediate_hidden))
     assert len(hidden) in (1, num_shapes) and len(intermediate_hidden) in (1, num_shapes), \

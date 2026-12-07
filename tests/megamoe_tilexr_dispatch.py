@@ -1,0 +1,124 @@
+# Copyright (c) 2026, DeepGEMM Ascend contributors.
+# 临时PR16迁移验证：TileXR域分配/UDMA，原dispatch调度，MTE combine。
+import ctypes as ct
+from pathlib import Path
+import os
+
+
+class DispatchDomain:
+    def __init__(self, group, prefix, include, config, domain):
+        import deep_gemm
+        import torch
+        self.comm = ct.c_void_p()
+        self.library = ct.CDLL(str(prefix / 'lib64/libtile-comm.so'), mode=ct.RTLD_GLOBAL)
+        self.library.TileXRCommDestroy.argtypes = [ct.c_void_p]
+        self.library.TileXRCommInitRankWithSharedQpDomain.argtypes = [ct.c_int, ct.c_int, ct.c_int, ct.POINTER(ct.c_void_p)]
+        self.group, self.handle = group, None
+        self.descriptors = self.channels = None
+        self._closed = False
+        e, t, k, h, i, shared = config
+        self.bytes, self.slice_inputs = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
+            group.size(), e, t, k, h, i, 'fp8xfp4', 'swiglu', shared, 0, True)
+        # 此独立入口固定15个peer owner，使用不同shared QP，关闭无关transport。
+        os.environ['TILEXR_ENABLE_UDMA'] = '1'
+        os.environ['TILEXR_UDMA_SHARED_QP_COUNT'] = '48'
+        try:
+            status = self.library.TileXRCommInitRankWithSharedQpDomain(domain, group.size(), group.rank(), ct.byref(self.comm))
+            if status: raise RuntimeError(f'TileXR shared QP domain init failed: {status}')
+            bridge = deep_gemm._C._tilexr_dispatch_domain(self.library._handle, self.comm.value, self.bytes, group.rank())
+            self.descriptors, self.channels = bridge['descriptors'], bridge['channels']
+            self.handle = deep_gemm._C._tilexr_dispatch_buffer(
+                group.rank(), bridge['peers'], self.bytes, self.channels.data_ptr(), str(include))
+            self.buffer = self.handle.buffer
+            torch.npu.synchronize()
+            import torch.distributed as dist
+            dist.barrier(group)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if self._closed: return
+        import torch
+        torch.npu.synchronize()
+        self.handle = None
+        self.buffer = None
+        self.descriptors = self.channels = None
+        if self.comm.value:
+            status = self.library.TileXRCommDestroy(self.comm)
+            if status: raise RuntimeError(f'TileXR domain destroy failed: {status}')
+            self.comm = ct.c_void_p()
+        self._closed = True
+
+    def __enter__(self): return self
+    def __exit__(self, kind, error, traceback):
+        self.close()
+        return False
+
+
+def test(local_rank, args):
+    from datetime import timedelta
+    import json
+    import socket
+    import torch
+    import torch.distributed as dist
+    import deep_gemm
+    from test_mega_moe import make_npu_fp4, make_npu_fp8, make_topk, check_output
+
+    world = int(os.environ.get('WORLD_SIZE', '1')) * args.num_processes
+    rank = int(os.environ.get('RANK', '0')) * args.num_processes + local_rank
+    if world != 16: raise ValueError('临时TileXR Dispatch入口仅验证EP16')
+    torch.npu.set_device(local_rank)
+    address, port = socket.gethostbyname(os.environ['MASTER_ADDR']), int(os.environ['MASTER_PORT'])
+    os.environ['TILEXR_COMM_ID'] = f'{address}:{port}'
+    dist.init_process_group('gloo', init_method=f'tcp://{address}:{port}', rank=rank, world_size=world,
+                            timeout=timedelta(seconds=180))
+    group = dist.group.WORLD
+    records = []
+    try:
+        for index, original in enumerate(args.configs):
+            (h, i), e, k, tokens, shared, capacity, clamp = original
+            capacity = max(tokens, 1) if capacity is None else capacity
+            weights = deep_gemm.transform_weights_for_mega_moe(
+                make_npu_fp4((e // world, 2 * i, h), 20000 + rank),
+                make_npu_fp4((e // world, h, i), 21000 + rank))
+            shared_weights = (None, None)
+            if shared:
+                shared_weights = deep_gemm.transform_weights_for_mega_moe(
+                    make_npu_fp8((2 * shared * i, h), 24000), make_npu_fp8((h, shared * i), 25000))
+            with DispatchDomain(group, args.tilexr_install, args.tilexr_source / 'include',
+                                (e, capacity, k, h, i, shared), args.tilexr_domain + index) as domain:
+                views = domain.slice_inputs(domain.handle)
+                stats = torch.zeros(e // world, dtype=torch.int32, device='npu')
+                counts = torch.zeros(e, dtype=torch.int32)
+                references = {}
+                for iteration in range(args.tilexr_rounds):
+                    seed = iteration % 2
+                    x, sf = make_npu_fp8((tokens, h), 22000 + seed + rank)
+                    routes, scores = make_topk(tokens, k, e, 23000 + seed + rank,
+                        routing=args.routing, routing_seed=seed, num_ranks=world, rank_idx=rank)
+                    for destination, value in zip(views[:4], (x, sf, routes, scores)): destination[:tokens].copy_(value)
+                    y = torch.empty((tokens, h), dtype=torch.bfloat16, device='npu')
+                    deep_gemm._C.fp8_fp4_mega_moe(y, *weights, *shared_weights, stats, domain.handle,
+                        domain.handle.buffer_ptrs, rank, capacity, e, k, h, i, shared,
+                        (1, 1, 32), 'swiglu', clamp, True, None, None, True, None, False, 0, None, False, None)
+                    torch.npu.synchronize()
+                    actual = y.cpu()
+                    assert torch.isfinite(actual.float()).all()
+                    if seed in references: check_output(actual, references[seed])
+                    else: references[seed] = actual
+                    local_counts = torch.bincount(routes.cpu().flatten(), minlength=e).to(torch.int32)
+                    dist.all_reduce(local_counts, group=group)
+                    counts += local_counts
+                    torch.testing.assert_close(stats.cpu(), counts.reshape(world, -1)[rank], rtol=0, atol=0)
+                # borrowed views必须在销毁TileXR owner前释放。
+                views = None
+            record = dict(rank=rank, world_size=world, tokens_per_rank=tokens,
+                          dispatch='tilexr-udma-write', combine='mte', rounds=args.tilexr_rounds,
+                          finite_output='PASS', repeated_output='PASS', expert_counts='PASS', cleanup_completed=True)
+            records.append(record)
+            print(json.dumps(record), flush=True)
+        args.samples_dir.mkdir(parents=True, exist_ok=True)
+        (args.samples_dir / f'rank{rank:04d}_tilexr_dispatch.json').write_text(json.dumps(records, indent=2))
+    finally:
+        dist.destroy_process_group(group)

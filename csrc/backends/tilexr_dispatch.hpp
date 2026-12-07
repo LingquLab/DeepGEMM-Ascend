@@ -1,0 +1,53 @@
+#pragma once
+// Copyright (c) 2026, DeepGEMM Ascend contributors.
+// 临时Dispatch适配桥：只查询TileXR持有的域和UDMA信息，不创建HCCL域。
+#include <dlfcn.h>
+#include <deep_gemm/ep64_dispatch/tilexr_channel.hpp>
+namespace deep_gemm {
+static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, uint64_t bytes, uint32_t rank) {
+    struct CommPrefix {
+        int rank, local_rank, ranks, local_ranks;
+        uint32_t flags;
+        uint8_t* peers[256];
+        uint8_t* credits[256];
+        int64_t counts[256 * 256];
+        int64_t dfx[50];
+        uint8_t* dump;
+        int32_t magics[256];
+        uint64_t ffts;
+        uint8_t* udma;
+    };
+    using Query = int(*)(void*, void**);
+    const auto query = reinterpret_cast<Query>(dlsym(reinterpret_cast<void*>(library), "TileXRGetCommArgsHost"));
+    DJ_HOST_ASSERT(query != nullptr);
+    void* raw = nullptr;
+    DJ_HOST_ASSERT(query(reinterpret_cast<void*>(communicator), &raw) == 0 and raw != nullptr);
+    const auto args = static_cast<CommPrefix*>(raw);
+    DJ_HOST_ASSERT(args->rank == rank and args->ranks == 16 and args->udma != nullptr,
+                   "TileXR Dispatch needs EP16 and initialized UDMA queues");
+    constexpr int64_t payload_offset = 4 * 1024 * 1024;
+    std::vector<int64_t> peers;
+    for (uint32_t r = 0; r < 16; ++r) peers.push_back(reinterpret_cast<int64_t>(args->peers[r]) + payload_offset);
+    std::vector<ep64_dispatch::TileXRChannel> descriptions;
+    for (uint32_t peer = 0; peer < 16; ++peer) {
+        if (peer == rank) continue;
+        descriptions.push_back({reinterpret_cast<uint64_t>(args->udma), static_cast<uint64_t>(peers[peer]),
+                                bytes, peer, static_cast<uint32_t>(descriptions.size())});
+    }
+    int32_t device_idx;
+    DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
+    const auto options = torch::TensorOptions().dtype(torch::kInt8).device(c10::Device(c10::DeviceType::PrivateUse1, device_idx));
+    auto descriptors = torch::empty({static_cast<int64_t>(descriptions.size() * sizeof(ep64_dispatch::TileXRChannel))}, options);
+    DJ_ACL_CHECK(aclrtMemcpy(descriptors.data_ptr(), descriptors.nbytes(), descriptions.data(), descriptors.nbytes(), ACL_MEMCPY_HOST_TO_DEVICE));
+    std::vector<int64_t> pointers;
+    for (uint32_t i = 0; i < descriptions.size(); ++i)
+        pointers.push_back(reinterpret_cast<int64_t>(descriptors.data_ptr()) + i * sizeof(ep64_dispatch::TileXRChannel));
+    auto channels = torch::tensor(pointers, torch::TensorOptions().dtype(torch::kInt64)).to(c10::Device(c10::DeviceType::PrivateUse1, device_idx));
+    DJ_ACL_CHECK(aclrtMemset(reinterpret_cast<void*>(peers[rank]), bytes, 0, bytes));
+    py::dict result;
+    result["peers"] = peers;
+    result["descriptors"] = descriptors;
+    result["channels"] = channels;
+    return result;
+}
+}

@@ -11,7 +11,7 @@ MODES = {
 }
 
 
-def run_mode(domain, group, args, config, weights, shared_weights, tokens):
+def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase_trace=None):
     import torch
     import torch.distributed as dist
     import deep_gemm
@@ -29,7 +29,8 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens):
     def launch(which, output, stats, urma):
         deep_gemm._C.fp8_fp4_mega_moe(output, *weights, *shared_weights, stats, domain.handle,
             domain.handle.buffer_ptrs, rank, capacity, e, k, h, i, shared,
-            (1, 1, 32), 'swiglu', clamp, True, None, None, True, None, urma, 0, None, False, None, which)
+            (1, 1, 32), 'swiglu', clamp, True, None, None, True, None, urma, 0, None, False,
+            phase_trace if which == mode else None, which)
 
     result = None
     # 第一遍触发被选模式JIT；第二遍才记录event，两个准备full都在event之外。
@@ -57,9 +58,18 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens):
             block_base += nblocks
         indices = torch.tensor(valid_rows, dtype=torch.int64)
         expected_metadata, expected_order = state['source_metadata'].cpu()[indices].sort()
+        assert expected_metadata.unique().numel() == len(indices), '准备数据的源route不唯一'
         expected_x = inputs[8].cpu().view(torch.uint8)[indices][expected_order]
         expected_sf = inputs[9].cpu()[indices][expected_order]
+        expected_route_weights = state['route_weights'].cpu()[indices][expected_order]
         expected_output = state['routed_output'].cpu()[indices][expected_order] if run_gmm and not run_combine else None
+        delivered_output = None
+        if expected_output is not None:
+            local_delivery = state['combine_input'].cpu().float()
+            deliveries = [torch.empty_like(local_delivery) for _ in range(world)]
+            dist.all_gather(deliveries, local_delivery, group=group)
+            delivered_output = torch.stack([deliveries[int(meta) >> 24][int(meta) & 0xFFFFFF]
+                                             for meta in expected_metadata]).to(torch.bfloat16) if len(indices) else expected_output
         shared_output = state['combine_input'][k * capacity:k * capacity + (tokens if shared else 0)]
         expected_shared = shared_output.cpu().clone() if run_gmm and not run_combine else None
         # 清毒避免被测阶段漏写时误用准备full留下的数据。
@@ -79,6 +89,8 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens):
             state['count'].fill_(min(e // world, 32) * (1 << 24) + blocks)
             state['progress'][0, shared_blocks:shared_blocks + blocks, :, 0].fill_(8)
         stats = torch.zeros(e // world, dtype=torch.int32, device='npu')
+        if phase_trace is not None:
+            phase_trace.zero_()
         output = torch.full_like(reference, float('nan'))
         torch.npu.synchronize()
         dist.barrier(group)
@@ -90,6 +102,7 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens):
         torch.npu.synchronize()
         metadata, order = state['source_metadata'].cpu()[indices].sort()
         torch.testing.assert_close(metadata, expected_metadata, rtol=0, atol=0)
+        torch.testing.assert_close(state['route_weights'].cpu()[indices][order], expected_route_weights, rtol=0, atol=0)
         torch.testing.assert_close(inputs[8].cpu().view(torch.uint8)[indices][order], expected_x, rtol=0, atol=0)
         torch.testing.assert_close(inputs[9].cpu()[indices][order], expected_sf, rtol=0, atol=0)
         torch.testing.assert_close(stats.cpu(), torch.tensor(counts if run_dispatch else [0] * (e // world), dtype=torch.int32))
@@ -99,7 +112,18 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens):
         else:
             assert torch.isnan(output.float()).all(), 'no-combine不得执行最终Combine reduction'
             if expected_output is not None:
-                torch.testing.assert_close(state['routed_output'].cpu()[indices][order], expected_output, rtol=0, atol=0)
+                produced = state['routed_output'].cpu()[indices][order]
+                if not torch.equal(produced, expected_output):
+                    import json
+                    bad_rows = (produced != expected_output).any(dim=1)
+                    diagnostic = dict(rank=rank, mode=mode,
+                        actual_vs_routed=int((produced != expected_output).sum()),
+                        actual_vs_delivered=int((produced != delivered_output).sum()),
+                        reference_vs_delivered=int((expected_output != delivered_output).sum()),
+                        bad_route_ids=metadata[bad_rows].tolist()[:20])
+                    args.samples_dir.mkdir(parents=True, exist_ok=True)
+                    (args.samples_dir / f'rank{rank:04d}_no_combine_diagnostic.json').write_text(json.dumps(diagnostic))
+                torch.testing.assert_close(produced, expected_output, rtol=0, atol=0)
                 torch.testing.assert_close(shared_output.cpu(), expected_shared, rtol=0, atol=0)
         rows = domain.handle.combine_urma_rows.cpu().tolist() if use_urma and run_combine else None
         if rows is not None:

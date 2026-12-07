@@ -146,12 +146,32 @@ def test(local_rank, args):
                     dist.all_reduce(local_counts, group=group)
                     counts += local_counts
                     torch.testing.assert_close(stats.cpu(), counts.reshape(world, -1)[rank], rtol=0, atol=0)
+                phase_record = None
+                if args.dispatch_phase_dir is not None:
+                    from megamoe_tilexr_trace import export_trace
+                    phase = torch.zeros(deep_gemm._C.get_dispatch_phase_trace_shape(4096), dtype=torch.int64, device='npu')
+                    if args.op_mode == 'full':
+                        captured = torch.empty_like(y)
+                        deep_gemm._C.fp8_fp4_mega_moe(captured, *weights, *shared_weights,
+                            torch.zeros_like(stats), domain.handle, domain.handle.buffer_ptrs, rank,
+                            capacity, e, k, h, i, shared, (1, 1, 32), 'swiglu', clamp, True,
+                            None, None, True, None, combine_urma, 0, None, False, phase, 'full')
+                        torch.npu.synchronize()
+                        torch.testing.assert_close(captured.cpu(), actual, rtol=0, atol=0)
+                    else:
+                        from megamoe_tilexr_modes import run_mode
+                        run_mode(domain, group, args, (e, capacity, k, h, i, shared, clamp),
+                                 weights, shared_weights, tokens, phase_trace=phase)
+                    phase_record = export_trace(phase,
+                        args.dispatch_phase_dir / f'case{index:03d}_bs{tokens}' / f'rank{rank:04d}_dispatch_phase.npy', args.op_mode)
+                    phase = None
                 # borrowed views必须在销毁TileXR owner前释放。
                 views = destination = None
             if mode_records:
                 record = dict(rank=rank, world_size=world, tokens_per_rank=tokens, op_mode=args.op_mode,
                     dispatch='tilexr-udma-write', combine='tilexr-urma-v0' if combine_urma else 'mte',
                     rounds=args.tilexr_rounds, samples=mode_records, correctness='PASS', cleanup_completed=True)
+                record['phase_trace'] = phase_record
                 records.append(record)
                 print(json.dumps(record), flush=True)
                 continue
@@ -159,6 +179,7 @@ def test(local_rank, args):
                           dispatch='tilexr-udma-write', combine='tilexr-urma-v0' if combine_urma else 'mte', rounds=args.tilexr_rounds,
                           mte_combine_reference='PASS' if combine_urma else 'NOT_RUN', urma_rows=sent_rows,
                           finite_output='PASS', repeated_output='PASS', expert_counts='PASS', cleanup_completed=True)
+            record['phase_trace'] = phase_record
             records.append(record)
             print(json.dumps(record), flush=True)
         args.samples_dir.mkdir(parents=True, exist_ok=True)

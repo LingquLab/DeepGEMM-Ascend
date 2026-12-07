@@ -52,7 +52,12 @@ class DispatchDomain:
 
     def __enter__(self): return self
     def __exit__(self, kind, error, traceback):
-        self.close()
+        try:
+            self.close()
+        except BaseException as cleanup_error:
+            if error is None: raise
+            error.add_note(f'TileXR Dispatch收尾失败，保留原错误与资源: {cleanup_error}')
+            error.resources = self
         return False
 
 

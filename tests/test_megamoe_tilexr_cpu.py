@@ -1,18 +1,40 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
 # 无 NPU 的来源校验与入口拒绝测试，防止静默运行错误后端或旧 kernel。
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 
-from megamoe_tilexr import check_install, verify_dispatch_modes
+from megamoe_tilexr import check_install, verify_dispatch_modes, dispatch_combine_policy
 
 
 class TileXRContract(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location('policy_cpu',
+            Path(__file__).resolve().parents[1] / 'deep_gemm/mega/pod_union_policy.py')
+        policy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(policy)
+        modules = patch.dict(sys.modules, {'deep_gemm.mega.pod_union_policy': policy})
+        modules.start()
+        self.addCleanup(modules.stop)
+
+    def test_auto_uses_the_original_shape_policy_and_never_forces_urma_v0(self):
+        args = SimpleNamespace(num_processes=8, low_latency=True, combine_policy='auto')
+        for tokens in (32, 64, 128, 256, 512, 1024):
+            config = ((5120, 2304), 384, 6, tokens, 1, None, 10)
+            self.assertFalse(dispatch_combine_policy(args, config, 16))
+        config = ((5120, 2304), 384, 6, 256, 1, None, 10)
+        self.assertTrue(dispatch_combine_policy(args, config, 64))
+        with self.assertRaisesRegex(ValueError, 'POD Union/V5'):
+            dispatch_combine_policy(args, ((5120, 2304), 384, 6, 512, 1, None, 10), 64)
+        args.combine_policy = 'urma-v0'
+        self.assertTrue(dispatch_combine_policy(args, config, 16))
     def test_phase_trace_rejects_events_from_an_excluded_stage(self):
         import numpy as np
         from megamoe_tilexr_trace import export_trace
@@ -36,12 +58,12 @@ class TileXRContract(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             args = SimpleNamespace(hosts=['node0', 'node1'], num_processes=1, num_tokens=[32],
-                                   tilexr_rounds=3, op_mode='dispatch', combine_policy='urma-v0')
+                                   tilexr_rounds=3, op_mode='dispatch', combine_policy='mte', low_latency=True)
             for rank in range(2):
                 folder = root / f'node{rank:02d}'
                 folder.mkdir()
                 record = dict(rank=rank, world_size=2, tokens_per_rank=32, op_mode='dispatch',
-                              rounds=3, cleanup_completed=True, correctness='PASS', samples=[
+                              rounds=3, cleanup_completed=True, correctness='PASS', combine='mte', samples=[
                                   dict(op_mode='dispatch', executed_stages=['dispatch'], correctness='PASS', duration_us=1)
                                   for _ in range(3)])
                 (folder / f'rank{rank:04d}_tilexr_dispatch.json').write_text(json.dumps([record]))
@@ -89,11 +111,11 @@ class TileXRContract(unittest.TestCase):
             node = root / 'node00'
             node.mkdir()
             args = SimpleNamespace(hosts=['node0'], num_processes=1, num_tokens=[32], tilexr_rounds=1,
-                                   op_mode='dispatch', combine_policy='urma-v0', dispatch_phase_trace=True)
+                                   op_mode='dispatch', combine_policy='mte', low_latency=True, dispatch_phase_trace=True)
             trace = dict(op_mode='dispatch', stage_exclusion='PASS', complete=True, dropped=0,
                          lanes=96, records=1, file='rank0000_dispatch_phase.npy')
             record = dict(rank=0, world_size=1, tokens_per_rank=32, op_mode='dispatch', rounds=1,
-                          cleanup_completed=True, correctness='PASS', phase_trace=trace, samples=[
+                          cleanup_completed=True, correctness='PASS', combine='mte', phase_trace=trace, samples=[
                               dict(op_mode='dispatch', executed_stages=['dispatch'], correctness='PASS', duration_us=1)])
             path = node / 'rank0000_tilexr_dispatch.json'
             path.write_text(json.dumps([record]))

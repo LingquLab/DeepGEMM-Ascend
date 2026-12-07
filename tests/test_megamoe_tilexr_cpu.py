@@ -7,11 +7,36 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from types import SimpleNamespace
 
-from megamoe_tilexr import check_install
+from megamoe_tilexr import check_install, verify_dispatch_modes
 
 
 class TileXRContract(unittest.TestCase):
+    def test_mode_results_cannot_claim_a_different_stage_or_skip_a_rank(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = SimpleNamespace(hosts=['node0', 'node1'], num_processes=1, num_tokens=[32],
+                                   tilexr_rounds=3, op_mode='dispatch', combine_policy='urma-v0')
+            for rank in range(2):
+                folder = root / f'node{rank:02d}'
+                folder.mkdir()
+                record = dict(rank=rank, world_size=2, tokens_per_rank=32, op_mode='dispatch',
+                              rounds=3, cleanup_completed=True, correctness='PASS', samples=[
+                                  dict(op_mode='dispatch', executed_stages=['dispatch'], correctness='PASS', duration_us=1)
+                                  for _ in range(3)])
+                (folder / f'rank{rank:04d}_tilexr_dispatch.json').write_text(json.dumps([record]))
+            verify_dispatch_modes(args, root)
+            target = root / 'node01/rank0001_tilexr_dispatch.json'
+            records = json.loads(target.read_text())
+            records[0]['samples'][0]['executed_stages'] = ['dispatch', 'gmm']
+            target.write_text(json.dumps(records))
+            with self.assertRaisesRegex(RuntimeError, '阶段校验失败'):
+                verify_dispatch_modes(args, root)
+            target.unlink()
+            with self.assertRaises(FileNotFoundError):
+                verify_dispatch_modes(args, root)
+
     def test_source_config_and_binary_must_all_match(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

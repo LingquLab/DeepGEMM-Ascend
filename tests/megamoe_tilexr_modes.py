@@ -44,9 +44,22 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens):
         if overflow.item():
             raise ValueError('裁剪模式准备数据超过ring容量，不能重放已被覆盖的输入；需增大ring后再验证')
         # 对拍以同一Dispatch/GMM产生的有效工作区为参考；不冒充独立数学参考。
-        expected_x, expected_sf = inputs[8].clone(), inputs[9].clone()
-        expected_output = state['routed_output'].clone() if run_gmm and not run_combine else None
-        expected_metadata = state['source_metadata'].clone()
+        # metadata VF的原子slot顺序可变化；只比较有效行，并按源rank/route排序。
+        valid_rows = []
+        block_base = 0
+        for count in counts:
+            nblocks, fracs = (count + 255) // 256, (count + 15) // 16
+            remaining = count
+            for block in range(nblocks):
+                rows = min(remaining, (fracs // nblocks + int(block < fracs % nblocks)) * 16)
+                valid_rows.extend(range((block_base + block) * 256, (block_base + block) * 256 + rows))
+                remaining -= rows
+            block_base += nblocks
+        indices = torch.tensor(valid_rows, dtype=torch.int64)
+        expected_metadata, expected_order = state['source_metadata'].cpu()[indices].sort()
+        expected_x = inputs[8].cpu().view(torch.uint8)[indices][expected_order]
+        expected_sf = inputs[9].cpu()[indices][expected_order]
+        expected_output = state['routed_output'].cpu()[indices][expected_order] if run_gmm and not run_combine else None
         if not run_gmm:
             state['routed_output'].fill_(1)
             state['combine_input'].zero_()  # 模拟专家返回每route全1，shared输出为0。
@@ -65,9 +78,10 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens):
         launch(mode, output, stats, use_urma and run_combine)
         if measured: end.record()
         torch.npu.synchronize()
-        torch.testing.assert_close(inputs[8].view(torch.uint8), expected_x.view(torch.uint8), rtol=0, atol=0)
-        torch.testing.assert_close(inputs[9], expected_sf, rtol=0, atol=0)
-        torch.testing.assert_close(state['source_metadata'], expected_metadata, rtol=0, atol=0)
+        metadata, order = state['source_metadata'].cpu()[indices].sort()
+        torch.testing.assert_close(metadata, expected_metadata, rtol=0, atol=0)
+        torch.testing.assert_close(inputs[8].cpu().view(torch.uint8)[indices][order], expected_x, rtol=0, atol=0)
+        torch.testing.assert_close(inputs[9].cpu()[indices][order], expected_sf, rtol=0, atol=0)
         torch.testing.assert_close(stats.cpu(), torch.tensor(counts if run_dispatch else [0] * (e // world), dtype=torch.int32))
         if run_combine:
             expected = reference if run_gmm else torch.full_like(output, k)
@@ -75,7 +89,7 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens):
         else:
             assert torch.isnan(output.float()).all(), 'no-combine不得执行最终Combine reduction'
             if expected_output is not None:
-                torch.testing.assert_close(state['routed_output'], expected_output, rtol=0, atol=0)
+                torch.testing.assert_close(state['routed_output'].cpu()[indices][order], expected_output, rtol=0, atol=0)
         rows = domain.handle.combine_urma_rows.cpu().tolist() if use_urma and run_combine else None
         if rows is not None:
             routes = inputs[2][:tokens].cpu()

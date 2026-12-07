@@ -1,29 +1,18 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
 # 无 NPU 的来源校验与入口拒绝测试，防止静默运行错误后端或旧 kernel。
 import hashlib
-import importlib.util
 import json
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
 from types import SimpleNamespace
 
 from megamoe_tilexr import check_install, verify_dispatch_modes, dispatch_combine_policy
 
 
 class TileXRContract(unittest.TestCase):
-    def setUp(self):
-        spec = importlib.util.spec_from_file_location('policy_cpu',
-            Path(__file__).resolve().parents[1] / 'deep_gemm/mega/pod_union_policy.py')
-        policy = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(policy)
-        modules = patch.dict(sys.modules, {'deep_gemm.mega.pod_union_policy': policy})
-        modules.start()
-        self.addCleanup(modules.stop)
-
     def test_auto_uses_the_original_shape_policy_and_never_forces_urma_v0(self):
         args = SimpleNamespace(num_processes=8, low_latency=True, combine_policy='auto')
         for tokens in (32, 64, 128, 256, 512, 1024):

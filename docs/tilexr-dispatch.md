@@ -1,6 +1,6 @@
 # TileXR 通信域下的实验性 URMA WRITE Dispatch
 
-该入口在双机16卡上使用 TileXR 的 shared-QP 通信域、注册内存和 UDMA 队列运行 DeepGEMM Dispatch kernel。沿用原 Dispatch 打包、调度与融合计算，Combine 复用 PR2 的 URMA v0 调度，队列也由 TileXR 提供。功能默认关闭；此前 BS32 的通过记录使用 MTE Combine，新增 URMA Combine 尚待16p实测。
+该入口在双机16卡上使用 TileXR 的 shared-QP 通信域、注册内存和 UDMA 队列运行 DeepGEMM Dispatch kernel。沿用原 Dispatch 打包、调度与融合计算，Combine 复用 PR2 的 URMA v0 调度，队列也由 TileXR 提供。功能默认关闭；BS32 的 TileXR URMA Dispatch＋URMA Combine 已完成16p实测。
 
 ## 启动入口
 
@@ -41,6 +41,7 @@ Dispatch实验中 `--combine-policy auto` 也选用 URMA v0，显式 `mte` 用�
 - 修正远端注册 VA，并将 SQ 发布改为 UB→MTE3，保留原始错误与收尾错误。随后 Host 的注册范围检查发现尚未启用 TileXR peer-memory 注册，已补齐该配置。
 - 相同双机16卡的官方 HCCL Test（`aiv_only`，4096B，1轮预热、2轮正式、`-c 2`）退出0并输出 `check_result: success`。前一次失败由试验脚本把 `HCCL_CONNECT_TIMEOUT` 错设为30秒引起；按当前 CANN 的合法下限改为120秒后检查通过，不把参数错误归因于机器通信故障。
 - 先前MTE Combine版本的 BS32、H5120/I2304、E384/topk6/shared1、balanced、LL1、BF16、clock关闭：两节点退出0，16份rank结果均完成三轮，有限值、重复一致性、expert counts和正常收尾检查通过；前后16卡空闲，未触发外层超时强杀。
-- 新增URMA Combine的16p验证在启动前因其他任务持锁退出，未启动新rank，尚未完成运行与MTE对拍。不能将此前MTE Combine的通过记录套用到新路径；无性能结论，PR保持草稿。
+- 新URMA Combine候选 `0076e67` 在双机16p、BS32完成3轮：两节点退出0，16份rank结果均通过MTE Combine逐元素精确对拍、有限值、重复一致性和expert counts检查。每rank跨机URMA发送96行，与路由推导精确一致；前后16卡空闲，无外层强杀。运行标识 `dispatch16-20261207-145357`，紧凑核对结果保存为该运行的 `validated-full.json`。这是功能验证，无性能结论。
+- 其余五种裁剪模式正在补充，尚不宣称通过；PR保持草稿。
 
 迁移来源为原 fork PR16 的独立 Dispatch 提交；原生 EP64 Hcomm 路径说明见 [URMA WRITE Dispatch](ep64-urma-dispatch.md)。

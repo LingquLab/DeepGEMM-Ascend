@@ -1,6 +1,6 @@
 #pragma once
 // Copyright (c) 2026, DeepGEMM Ascend contributors.
-// 复用TileXR队列描述和CQ协议；ASC C提交路径不创建TPipe或分配额外事件。
+// 复用TileXR队列描述和CQ协议；ASC C提交路径使用固定事件7，不创建TPipe。
 #include <deep_gemm/ep64_dispatch/tilexr_channel.hpp>
 #include <tilexr/comm/udma/device/api.h>
 

@@ -1,5 +1,7 @@
 # EP64 URMA WRITE Dispatch
 
+TileXR 双机16卡实验的中文主说明、启动方式和未通过状态见 [TileXR 通信域 Dispatch](tilexr-dispatch.md)。下文保留原迁移来源的原生 EP64 Hcomm 使用说明，不代表 TileXR 路径已经通过验证。
+
 `SymmBuffer(..., dispatch_urma_write=True)` enables source-initiated writes for the Dispatch stage of low-latency MegaMoE. Create the owner collectively on all 64 ranks. Views created with `base=owner` inherit its Dispatch mode. Use `low_latency=True`, Combine MTE and no POD Union mapping for this mode. The default buffer still uses the regular MTE Dispatch path.
 
 ## Run the balanced Flash case

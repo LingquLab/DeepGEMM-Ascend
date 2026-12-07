@@ -48,6 +48,8 @@ bash scripts/launch_megamoe_ep64.sh \
 
 ## 已完成的双机16p验证
 
+当前PR2已rebase到PR1最新提交 `727d369c4f47727694b3af98afc8296c82044e9b`，保留原生HCCL SymmBuffer首次分配前的预热修正。TileXR分支不构造该SymmBuffer；kernel头文件、C++扩展及权重转换函数未变化。rebase后CPU契约、原分步和no-dispatch/HCCL预热顺序回归通过，未为这次仅涉及原生HCCL构造路径的同步重复运行NPU；下文保留实际执行候选与证据。
+
 实测候选为 `7a9f0819d065fe1f2aa6f5e0350e8c81eb53a761`，基于 PR1 的 `c1b661a189ce4d8fdd9d7ad542db71b13a30dea5`。使用蓝区 `a5-8-24` 与 `a5-8-27`，每机设备0–7，Ascend950DT、CANN 9.3、Python 3.12、torch 2.12.0+cpu、torch_npu 2.12.0.post2。TileXR 从 PR268 的 `cf134137aee4a939c26b5d60aa4cb4ac647bf9c2` 适配，子模块固定 PR1；解析测试扩展支持16p，设备端计算与通信 kernel 未改写。
 
 | 验证 | 配置 | 结果 |

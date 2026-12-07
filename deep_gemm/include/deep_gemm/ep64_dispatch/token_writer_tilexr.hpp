@@ -41,13 +41,13 @@ class TokenWriter {
         TileXR::UDMAFillSgeCtx(reinterpret_cast<__ubuf__ TileXR::UDMASgeCtx*>(scratch_ + sizeof(TileXR::UDMASqeCtx)),
                              bytes, local, queue->localTokenId);
         // scalar device stores不依赖AscendC动态事件池；提交前后排空当前pipeline。
-        asc_data_barrier(PIPE_ALL);
+        asc_sync_data_barrier(DSB_UB);
         const auto destination = reinterpret_cast<__gm__ uint64_t*>(queue->bufAddr +
             static_cast<uint64_t>(head % queue->depth) * TileXR::TILEXR_UDMA_WQE_BB_BYTES);
         const auto words = reinterpret_cast<__ubuf__ uint64_t*>(scratch_);
         for (uint32_t word = 0; word < TileXR::TILEXR_UDMA_WQE_BB_BYTES / sizeof(uint64_t); ++word)
             asc_store_dev(destination + word, words[word]);
-        asc_data_barrier(PIPE_ALL);
+        asc_sync_data_barrier(DSB_DDR);
         state.Store(queue->headAddr, head + 1);
         state.Store(queue->wqeCntAddr, state.Load(queue->wqeCntAddr) + 1);
         TileXR::UDMARingDoorbell(head + 1, queue);

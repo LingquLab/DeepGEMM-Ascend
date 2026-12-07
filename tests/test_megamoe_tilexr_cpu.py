@@ -131,6 +131,18 @@ class TileXRContract(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn('TileXR', result.stderr)
 
+    def test_six_dispatch_modes_accept_independent_timing_flags_before_resource_checks(self):
+        runner = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
+        for mode in ('full', 'dispatch', 'combine', 'no-combine', 'no-dispatch', 'dispatch-combine'):
+            with self.subTest(mode=mode):
+                result = subprocess.run([sys.executable, str(runner), '--comm-backend', 'tilexr',
+                    '--dispatch-urma-write', '--op-mode', mode, '--timer', '1', '--clock-align', '1',
+                    '--measure-timer', '--dispatch-phase-trace', '--num-tokens', '32',
+                    '--tilexr-source', str(runner.parent.resolve()), '--tilexr-install', str(runner.parent.resolve()),
+                    '--hosts', 'same-node', 'same-node'], text=True, capture_output=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('check host list', result.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

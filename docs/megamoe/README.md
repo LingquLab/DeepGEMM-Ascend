@@ -2,7 +2,7 @@
 
 这组脚本用于运行完整 fused MegaMoE、单独观察 DeepEP dispatch/combine，以及分析每轮各 rank 的耗时分布。默认执行完整融合路径，时钟对齐默认关闭。
 
-本页记录已测的 **32p、BS32/rank** 数据：full 内部 combine 包络与独立 combine 各有960个正式样本。两组使用不同输入内容、就绪条件、计时边界和缓存策略，不能据此计算融合加速比。64p 已尝试但在基础通信初始化阶段失败，没有有效性能数据。
+本页记录已测的 **32p、BS32/rank** 数据：full 内部 combine 包络与独立 combine 各有960个正式样本。两组使用不同输入内容、就绪条件、计时边界和缓存策略，不能据此计算融合加速比。早期64p初始化失败后，本次已完成URMA v0的64p六口/6+2口对比，见[64p报告](urma-ports-64p.md)。
 
 ## 环境与启动条件
 
@@ -222,6 +222,8 @@ combine主指标仍为原生timer包络，从最早push/reduce issue至最晚out
 
 16p四组交叉采样结果见[6口与6+2口对比](urma-ports.md)：大三档combine包络在两次对照中均缩短，小三档基本持平；该报告包含具体参数、计时边界与原始样本。
 
+最新64p对比见[64p六口与6+2口报告](urma-ports-64p.md)：四组均正常完成，完整分位数、同轮极差、初始化顺序与共享环境边界单独记录。
+
 ## 同步后的通信后端
 
 当前基线为 fork 上游 `baimangmang3/DeepGEMM-Ascend-public` 的 `develop/main@c69b0da`。融合 MegaMoE 和独立 DeepEP API 是两套实现，不能只根据算子名字判断传输方式。
@@ -332,6 +334,6 @@ full 在正式测量流程前另有10次准备和第11次原生 trace 导出；�
 
 已完成的硬件验证：16p的8组分步/对齐矩阵；原脚本16p通信组合六档；32p BS32的上述两组。32p各节点退出0、时钟记录核对通过，独立combine通过数据与归并校验；full默认skip-baseline，没有建立32p完整数学参考对照。日志中的 `SKIP` 对应旧correctness/常规prof开关，timer/measure-timer仍实际运行。
 
-64p尝试在SymmBuffer/HCCL barrier阶段失败；官方64p AIV-only基线的通信域创建返回retcode4并超时。没有64p耗时数据，32p通过不能唯一归因或解释该故障。32p数据也不覆盖本轮六档容量、RMSNorm、FP32、容器或TileXR后端。
+早期64p尝试曾在SymmBuffer/HCCL barrier失败，官方基线也曾返回retcode4并超时；这是历史诊断，不是当前64p结果。当前已完成统一初始化版本的64p URMA v0端口对比，见[64p报告](urma-ports-64p.md)，仍不把32p通过当作早期故障的归因依据。32p数据也不覆盖本轮六档容量、RMSNorm、FP32、容器或TileXR后端。
 
 校准协议与原生打点细节见[时钟对齐说明](../megamoe-clock-align.md)。

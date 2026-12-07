@@ -10,7 +10,7 @@ ITERATIONS = 30
 
 
 def sample_launch(launch, *, prepare=None, before_launch=None, after_launch=None, synchronize=None,
-                  event_factory=None, warmups=WARMUPS, iterations=ITERATIONS):
+                  event_factory=None, warmups=WARMUPS, iterations=ITERATIONS, defer_ready=False):
     """采样当前 NPU stream 中 launch(context) 提交的工作，返回微秒结果。
 
     每轮先执行 prepare()，其返回值作为 context 传给 before_launch 和 launch。
@@ -32,13 +32,29 @@ def sample_launch(launch, *, prepare=None, before_launch=None, after_launch=None
     samples = []
     for index in range(warmups + iterations):
         context = prepare() if prepare is not None else None
-        if before_launch is not None:
-            before_launch(context)
         measured = index >= warmups
         if measured:
             start, end = event_factory(), event_factory()
-            start.record()
-        result = launch(context)
+        ready_calls = 0
+
+        def ready():
+            nonlocal ready_calls
+            ready_calls += 1
+            if ready_calls != 1:
+                raise RuntimeError('每轮必须恰好调用一次计时ready callback')
+            if before_launch is not None:
+                before_launch(context)
+            if measured:
+                start.record()
+
+        if defer_ready:
+            # native JIT入口在编译后、提交kernel前调用ready，clock及event不计入编译。
+            result = launch(context, ready)
+        else:
+            ready()
+            result = launch(context)
+        if ready_calls != 1:
+            raise RuntimeError('native入口未调用计时ready callback')
         if measured:
             end.record()
         synchronize()

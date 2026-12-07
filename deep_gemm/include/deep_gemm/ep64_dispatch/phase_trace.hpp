@@ -2,7 +2,7 @@
 
 #include <cstdint>
 #include <c_api/asc_simd.h>
-#include "native_timer.hpp"
+#include <deep_gemm/ep64_dispatch/native_timer.hpp>
 
 namespace deep_gemm::ep64_dispatch {
 

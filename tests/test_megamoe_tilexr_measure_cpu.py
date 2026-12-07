@@ -6,6 +6,22 @@ from megamoe_tilexr_measure import sample_launch, summarize_rank_samples, TIMING
 
 
 class MeasurementContract(unittest.TestCase):
+    def test_native_ready_excludes_first_jit_from_clock_and_event(self):
+        operations = []
+        class Event:
+            def record(self): operations.append('event')
+            def elapsed_time(self, other): return .001
+        def launch(context, ready):
+            operations.append('jit')
+            ready()
+            operations.append('kernel')
+        sample_launch(launch, before_launch=lambda _: operations.append('clock'), defer_ready=True,
+                      warmups=0, iterations=1, event_factory=Event, synchronize=lambda: operations.append('sync'))
+        self.assertEqual(operations, ['jit', 'clock', 'event', 'kernel', 'event', 'sync'])
+        with self.assertRaisesRegex(RuntimeError, '未调用'):
+            sample_launch(lambda context, ready: None, defer_ready=True, warmups=0, iterations=1,
+                          event_factory=Event, synchronize=lambda: None)
+
     def test_preparation_and_clock_are_outside_event_interval(self):
         operations = []
 

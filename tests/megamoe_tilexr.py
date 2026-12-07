@@ -121,7 +121,7 @@ def validate(args, parser):
     if (args.op_mode not in modes or args.combine_policy not in policies or
             args.urma_ports != 'auto' or args.clock_align or args.timer_dir or args.profile_timer or
             args.measure_timer or args.rms_norm or args.out_dtype != 'bfloat16'):
-        parser.error('TileXR支持full/BF16；Dispatch实验可选urma-v0 Combine，timer/clock/RMSNorm不支持开启')
+        parser.error('TileXR需要支持的op-mode/BF16；Dispatch实验可选urma-v0 Combine，timer/clock/RMSNorm不支持开启')
     if args.low_latency == 'auto' or args.tilexr_rounds < 3 or not args.samples_dir:
         parser.error('TileXR 需要显式 low-latency 0/1、至少3轮和 --samples-dir')
     if args.dispatch_urma_write and (args.low_latency != '1' or args.dispatch_phase_dir):

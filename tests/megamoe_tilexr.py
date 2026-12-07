@@ -37,7 +37,7 @@ def test(local_rank, args):
     import torch
     import torch.distributed as dist
     import deep_gemm
-    from test_mega_moe import make_npu_fp4, make_npu_fp8, make_topk
+    from test_mega_moe import check_output, make_npu_fp4, make_npu_fp8, make_topk
 
     sys.path.insert(0, str(args.tilexr_source / 'integrations/mega_moe_torch'))
     from tilexr_mega_moe import Config, MegaMoE
@@ -92,7 +92,6 @@ def test(local_rank, args):
                     if not torch.isfinite(actual.float()).all().item():
                         raise AssertionError('TileXR 完整输出含 NaN/Inf')
                     if seed in outputs:
-                        from test_mega_moe import check_output
                         check_output(actual, outputs[seed])
                     else:
                         outputs[seed] = actual

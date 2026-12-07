@@ -519,7 +519,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
                 advance_combine_reduce<kWorkspace, kRMSNorm, kTrace>(buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, trace, rms_weight, 1);
         }
         trace.end(PhaseEvent::RoutedWeightIssue, weight_begin, task_idx, pool_block_idx,
-                  phase_task_detail(expert_cursors[layer_idx].local_expert_idx, n_block_idx));
+                  phase_task_detail(expert_cursors[layer_idx].local_expert_idx, n_block_idx), layer_idx);
     }
 }
 
@@ -1849,7 +1849,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             __gm__ uint64_t* metadata_ptr = nullptr;
             uint64_t token_metadata = 0;
             uint64_t record_begin = 0, record_end = 0;
-            const bool trace_first_wave = kTrace and kLowLatency and pull.pool_block_idx < num_first_wave_blocks;
+            const bool trace_first_wave = (kTrace or PhaseTrace<kTrace>::kTimer) and kLowLatency and pull.pool_block_idx < num_first_wave_blocks;
             if constexpr (kLowLatency) {
                 metadata_ptr = kWorkspace.fast_src_metadata.get_ptr(buffer,
                     kConfig.get_src_metadata_idx(pull.expert.local_expert_idx, src_rank_idx, src_slot_idx, layout::kNumFastSrcSlotsPerExpert));
@@ -2618,7 +2618,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                           kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
             asc_unlock(PIPE_MTE3, stage_idx);
         }
-        if (kTrace and push.m_idx_in_block != push_m_begin)
+        if ((kTrace or PhaseTrace<kTrace>::kTimer) and push.m_idx_in_block != push_m_begin)
             trace.end(PhaseEvent::CombineIssue, push_begin, pool_block_idx, push.expert.local_expert_idx,
                       (push.m_idx_in_block - push_m_begin) / kNumAICores);
 

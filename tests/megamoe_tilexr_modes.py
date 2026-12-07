@@ -28,11 +28,11 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
     rank, world = group.rank(), group.size()
     shared_blocks = (tokens + 255) // 256 if shared else 0
 
-    def launch(which, output, stats, urma):
+    def launch(which, output, stats, urma, before=None):
         deep_gemm._C.fp8_fp4_mega_moe(output, *weights, *shared_weights, stats, domain.handle,
             domain.handle.buffer_ptrs, rank, capacity, e, k, h, i, shared,
             (1, 1, 32), 'swiglu', clamp, True, None, None, True,
-            native_timer if which == mode else None, urma, 0, None, False,
+            native_timer if which == mode else None, urma, 0, before, False,
             phase_trace if which == mode else None, which)
 
     result = None
@@ -105,9 +105,11 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
         start = torch.npu.Event(enable_timing=True) if measured else None
         end = torch.npu.Event(enable_timing=True) if measured else None
         with (clock.launch(mode) if clock else nullcontext(({}, lambda: None))) as (alignment, before):
-            before()
-            if measured: start.record()
-            launch(mode, output, stats, use_urma and run_combine)
+            # native callback在JIT之后执行，避免首次编译耗尽clock放行窗口或进入event区间。
+            def ready():
+                before()
+                if measured: start.record()
+            launch(mode, output, stats, use_urma and run_combine, before=ready)
             if measured: end.record()
             torch.npu.synchronize()
         metadata, order = state['source_metadata'].cpu()[indices].sort()

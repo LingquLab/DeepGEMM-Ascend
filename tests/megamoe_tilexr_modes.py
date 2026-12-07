@@ -60,6 +60,16 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens):
         expected_x = inputs[8].cpu().view(torch.uint8)[indices][expected_order]
         expected_sf = inputs[9].cpu()[indices][expected_order]
         expected_output = state['routed_output'].cpu()[indices][expected_order] if run_gmm and not run_combine else None
+        shared_output = state['combine_input'][k * capacity:]
+        expected_shared = shared_output.cpu().clone() if run_gmm and not run_combine else None
+        # 清毒避免被测阶段漏写时误用准备full留下的数据。
+        if run_dispatch:
+            inputs[8].view(torch.uint8).fill_(255)
+            inputs[9].fill_(1234)
+            state['source_metadata'].fill_(-1)
+        if run_gmm:
+            state['routed_output'].fill_(float('nan'))
+            shared_output.fill_(float('nan'))
         if not run_gmm:
             state['routed_output'].fill_(1)
             state['combine_input'].zero_()  # 模拟专家返回每route全1，shared输出为0。
@@ -90,6 +100,7 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens):
             assert torch.isnan(output.float()).all(), 'no-combine不得执行最终Combine reduction'
             if expected_output is not None:
                 torch.testing.assert_close(state['routed_output'].cpu()[indices][order], expected_output, rtol=0, atol=0)
+                torch.testing.assert_close(shared_output.cpu(), expected_shared, rtol=0, atol=0)
         rows = domain.handle.combine_urma_rows.cpu().tolist() if use_urma and run_combine else None
         if rows is not None:
             routes = inputs[2][:tokens].cpu()

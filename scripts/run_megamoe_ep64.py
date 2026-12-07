@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
 from megamoe_steps import ALIGN_MODES, OP_MODES, FUSED_MODES
@@ -507,6 +508,9 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     prefix = f'megamoe_ep{len(args.hosts) * args.num_processes}_timer{args.timer}'
     timestamp = time.strftime('%m%d%H%M')
+    if args.comm_backend == 'tilexr':
+        # 多控制器可在不同cwd并行启动；远端stage共用run_dir，必须有全局独立的运行名。
+        timestamp += '_' + uuid.uuid4().hex[:12]
     attempt = 1
     while True:
         repeat = '' if attempt == 1 else f'_run{attempt}'

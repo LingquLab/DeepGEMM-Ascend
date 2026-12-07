@@ -14,6 +14,7 @@ class DispatchDomain:
         self.library.TileXRCommDestroy.argtypes = [ct.c_void_p]
         self.library.TileXRCommInitRankWithSharedQpDomain.argtypes = [ct.c_int, ct.c_int, ct.c_int, ct.POINTER(ct.c_void_p)]
         self.group, self.handle = group, None
+        self.combine_urma = combine_urma
         self.descriptors = self.channels = None
         self.combine_descriptors = None
         self._closed = False
@@ -86,9 +87,10 @@ def test(local_rank, args):
                             timeout=timedelta(seconds=180))
     group = dist.group.WORLD
     records = []
-    combine_urma = args.combine_policy != 'mte'
     try:
         for index, original in enumerate(args.configs):
+            from megamoe_tilexr import dispatch_combine_policy
+            combine_urma = dispatch_combine_policy(args, original, world)
             (h, i), e, k, tokens, shared, capacity, clamp = original
             capacity = max(tokens, 1) if capacity is None else capacity
             weights = deep_gemm.transform_weights_for_mega_moe(

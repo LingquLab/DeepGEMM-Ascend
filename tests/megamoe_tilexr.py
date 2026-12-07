@@ -155,6 +155,19 @@ def verify(args, output):
     print(f'TileXR full: {world} ranks × {len(args.num_tokens)} configs verified; {output}', flush=True)
 
 
+def dispatch_combine_policy(args, config, world):
+    from deep_gemm.mega.pod_union_policy import select_pod_union_flash_policy
+    (hidden, intermediate), experts, topk, tokens, shared, _, _ = config
+    policy = select_pod_union_flash_policy(
+        tokens, ep=world, local_ranks=args.num_processes, hidden=hidden,
+        intermediate_hidden=intermediate, experts=experts, topk=topk, shared=shared,
+        low_latency=args.low_latency, force_mte=args.combine_policy == 'mte',
+        force_urma_v0=args.combine_policy == 'urma-v0')
+    if policy.union_sync is not None:
+        raise ValueError('TileXR Dispatch尚未支持原策略选中的POD Union/V5，不能静默改成URMA v0')
+    return policy.combine_urma
+
+
 def verify_dispatch_modes(args, output):
     from megamoe_tilexr_modes import MODES
     world = len(args.hosts) * args.num_processes
@@ -165,12 +178,14 @@ def verify_dispatch_modes(args, output):
         if len(cases) != len(args.num_tokens):
             raise RuntimeError(f'TileXR裁剪配置数不完整: {path}')
         for case_index, (record, tokens) in enumerate(zip(cases, args.num_tokens)):
+            use_urma = dispatch_combine_policy(args, ((5120, 2304), 384, 6, tokens, 1, None, 10), world)
             if (record['rank'] != rank or record['world_size'] != world or record['tokens_per_rank'] != tokens or
-                    record['op_mode'] != args.op_mode or record['rounds'] != args.tilexr_rounds or not record['cleanup_completed']):
+                    record['op_mode'] != args.op_mode or record['rounds'] != args.tilexr_rounds or not record['cleanup_completed'] or
+                    record.get('combine') != ('tilexr-urma-v0' if use_urma else 'mte')):
                 raise RuntimeError(f'TileXR裁剪结果来源不一致: {path}')
             if args.op_mode == 'full':
                 valid = all(record[k] == 'PASS' for k in ('finite_output', 'repeated_output', 'expert_counts'))
-                if args.combine_policy != 'mte':
+                if use_urma:
                     valid &= record['mte_combine_reference'] == 'PASS'
             else:
                 samples = record['samples']
@@ -191,7 +206,8 @@ def verify_dispatch_modes(args, output):
                     raise RuntimeError(f'TileXR phase trace产物缺失、不完整或来源不一致: {path}')
         records.extend(cases)
     summary = dict(comm_backend='tilexr', control_backend='gloo', dispatch='tilexr-udma-write',
-                   combine='mte' if args.combine_policy == 'mte' else 'tilexr-urma-v0',
+                   combine_policy=args.combine_policy,
+                   combine_backends=sorted({r['combine'] for r in records}),
                    op_mode=args.op_mode, executed_stages=list(MODES[args.op_mode]), ranks=world,
                    tokens=args.num_tokens, rounds=args.tilexr_rounds, records=records)
     (output / 'tilexr_summary.json').write_text(json.dumps(summary, indent=2) + '\n')

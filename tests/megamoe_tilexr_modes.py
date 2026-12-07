@@ -19,7 +19,7 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
     e, capacity, k, h, i, shared, clamp = config
     mode = args.op_mode
     phases = MODES[mode]
-    use_urma = args.combine_policy != 'mte'
+    use_urma = domain.combine_urma
     run_dispatch, run_gmm, run_combine = (name in phases for name in ('dispatch', 'gmm', 'combine'))
     state = deep_gemm._C._tilexr_stage_views(domain.handle, e, capacity, k, h, i, shared)
     inputs = domain.slice_inputs(domain.handle)
@@ -127,7 +127,16 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
                     args.samples_dir.mkdir(parents=True, exist_ok=True)
                     (args.samples_dir / f'rank{rank:04d}_no_combine_diagnostic.json').write_text(json.dumps(diagnostic))
                 torch.testing.assert_close(produced, delivered_output, rtol=0, atol=0)
-                torch.testing.assert_close(shared_output.cpu(), expected_shared, rtol=0, atol=0)
+                # shared源区末态快照也不能代表full消费值。以full最终输出核对：
+                # 按原归约顺序累加full真实逐route数据和本次shared产出，BF16结果必须精确相同。
+                actual_shared = shared_output.cpu().float()
+                assert torch.isfinite(actual_shared).all(), 'shared GMM输出必须全部有限'
+                reconstructed = torch.zeros((tokens, h), dtype=torch.float32)
+                for route in range(k):
+                    reconstructed.add_(local_delivery[route * capacity:route * capacity + tokens])
+                if shared:
+                    reconstructed.add_(actual_shared)
+                torch.testing.assert_close(reconstructed.to(reference.dtype), reference.cpu(), rtol=0, atol=0)
         rows = domain.handle.combine_urma_rows.cpu().tolist() if use_urma and run_combine else None
         if rows is not None:
             routes = inputs[2][:tokens].cpu()

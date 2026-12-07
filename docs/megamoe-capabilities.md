@@ -10,7 +10,7 @@ PR3列字体：**已支持且测试通过**，*已支持但未测试*；不支�
 
 | 能力/参数 | 原生旧入口 | PR2 TileXR MTE | PR3 TileXR URMA |
 | --- | --- | --- | --- |
-| `full` | 已测试：历史16p/32p/64p，见原生报告 | 已测试：16p六档 | **已测试：16p BS32×3轮，候选0076e67** |
+| `full` | 已测试：历史16p/32p/64p，见原生报告 | 已测试：16p六档 | **已测试：16p BS32×3轮；a5-8候选0076e67，a5-31-22/23候选df91146** |
 | `dispatch` | 已测试：DeepEP API，非PR3 Dispatch | 不支持 | **已测试：16p BS32，候选2208004** |
 | `combine` | 已测试：DeepEP API | 不支持 | **已测试：16p BS32，PR2 URMA v0调度＋TileXR队列** |
 | `no-combine` | 不支持 | 不支持 | **已测试：5e18c35，16p BS32，真实送达参考及重建输出零容差**；源快照差异未归因 |
@@ -98,6 +98,8 @@ PR3列字体：**已支持且测试通过**，*已支持但未测试*；不支�
 | `--skip-correctness/--num-correctness-tests` | 已测试：原生语义；no-dispatch仍强制至少3轮 | 不支持：不控制TileXR轮数，用tilexr-rounds且强制校验 | 不支持：不控制TileXR轮数，用tilexr-rounds且强制校验 |
 
 ## 证据与当前进度
+
+- **a5-31-22/23新环境full通过**：`df91146`、`full16-bind-20261208-031913`，TileXR URMA Dispatch＋URMA v0 Combine，16rank×3轮、BS32、timer0/clock0、无phase trace/正式采样；launcher与两节点退出0、精确MTE对拍/计数/发送行数通过、前后16卡idle、无本轮残留、两机锁已释放。[使用README](pr3/README.md)和[实测归档](megamoe/results/tilexr-a531-full16-validation.json)包含共享工具链、Gloo接口、各主机RootInfo和失败历史。本机对其余模式及计时开关组合未测试。
 
 - 原生历史范围：[使用与数据](megamoe/README.md)、[64p端口报告](megamoe/urma-ports-64p.md)。
 - PR2 MTE路径：[16p解析及六档验证](megamoe-tilexr.md)。

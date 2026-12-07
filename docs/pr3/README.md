@@ -2,6 +2,8 @@
 
 本指南用于双机各8卡、EP16的实验路径：TileXR负责通信域、peer-memory注册和SQ/CQ，DeepGEMM运行迁移的URMA WRITE Dispatch、GMM及Combine。建议先运行关闭打点和时钟对齐的BS32 `full`，确认正确性和收尾后再开启其他能力。
 
+**a5-31-22/23的16p full已跑通**：2026-12-08，BS32、URMA Dispatch＋URMA Combine、三轮功能校验、timer0/clock0，16rank全部通过且前后空闲。已部署的主机可直接使用“首次运行”中的命令和现成`env-bind.sh`，无需重新clone、构建或覆盖环境文件。
+
 完整支持范围见[能力矩阵](../megamoe-capabilities.md)，实现和正确性口径见[TileXR Dispatch说明](../tilexr-dispatch.md)。本路径不修改PR2和TileXR PR268的稳定子模块固定。
 
 ## 依赖与准备
@@ -9,6 +11,7 @@
 - 两台Ascend950/A5主机，各使用设备0–7；当前仅支持EP16、LL1、BF16。两端须有相互可达的SSH、控制网络及可用的跨机UDMA链路。
 - 两端准备兼容的CANN 9.3开发环境、驱动、Python、PyTorch和torch_npu。Host扩展构建需要支持C++20和`<format>`的编译器、pybind11及Deep-JIT所需的elfutils开发文件。
 - 使用匹配的[TileXR PR268](https://github.com/LingquLab/TileXR/pull/268)源码和通信库；本轮部署沿用固定源码`365cb557d05ffa9d94e5d04b41596d08a3df0385`。适配镜像了内部通信布局，不保证任意TileXR版本兼容。
+- CANN版本名相同不代表shared-QP接口齐全；实际加载的`libra.so`必须提供`RaCtxQpBind`和`RaCtxQpUnbind`（或对应小写符号）。本机对P257缺少这两个接口，TileXR域创建返回`-7`，即使普通HCCL测试通过，也不能据此判断shared-QP可用。应选择完整且匹配的工具链重新构建，不单独替换`libra.so`。
 - DeepGEMM包声明了TileLang依赖，`import deep_gemm`会加载HC prenorm的TileLang实现；即使不跑baseline，也需要兼容的TileLang Ascend包。本路径的融合kernel使用Ascend C＋Deep-JIT，TileXR通信域本身不要求TileLang。
 - 正式启动前确认16卡空闲，并取得两端约定的设备资源锁；不终止其他任务。已有匹配环境的官方HCCL Test资格记录应复用，不能将其他机器上的通过当成本机资格。
 
@@ -28,36 +31,48 @@ git -C "$WORK/TileXR" checkout 365cb557d05ffa9d94e5d04b41596d08a3df0385
 git -C "$WORK/TileXR" submodule update --init 3rdparty/spdlog
 ```
 
-创建`$WORK/env.sh`，在两端分别校验其中的路径。它只配置工具链、库和缓存，timer/clock等功能仍由命令行开关控制：
+创建`$WORK/env-bind.sh`，在两端分别校验其中的路径。它只配置工具链、库和缓存，timer/clock等功能仍由命令行开关控制：
 
 ```bash
-# env.sh示例；替换为两端实际可用的CANN和Python环境。
-source /opt/dsv41/cann93/cann-9.3.0.P257/set_env.sh
-export PATH=/root/miniconda3/envs/lbx/bin:$PATH
-export LD_LIBRARY_PATH=/mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/install/lib64:$ASCEND_HOME_PATH/tools/hcc/aarch64-target-linux-gnu/lib64:$ASCEND_HOME_PATH/lib64:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:/root/miniconda3/envs/lbx/lib
+# env-bind.sh示例；替换为两端实际可用的CANN和Python环境。
+source /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/cann-bind/cann-9.3.0/set_env.sh
+export PATH=/mnt/weight/c00996840/ai/tmp/megamoe-ep64-combine-20261206/python/bin:$PATH
+export LD_LIBRARY_PATH=/mnt/weight/c00996840/ai/tmp/megamoe-ep64-combine-20261206/python/lib:/mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/install-bind/lib64:$ASCEND_HOME_PATH/tools/hcc/aarch64-target-linux-gnu/lib64:$ASCEND_HOME_PATH/lib64:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver/lib64/common:/mnt/weight/c00996840/ai/tmp/megamoe-ep64-combine-20261206/python/lib
 export OMP_NUM_THREADS=1
 export USE_LIBUV=0
 export MAX_JOBS=2
+# 本机对的177.31.x.x控制网络接口；其他环境按实际路由选择。
+export GLOO_SOCKET_IFNAME=enp35s0f2
+export TILEXR_UDMA_ROOTINFO_PATH=/mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/rootinfo/$(hostname).json
 ```
 
 构建TileXR核心通信库即可，不需要启用TileRelay、MoonEP或普通MegaMoE离线adapter：
 
 ```bash
-source "$WORK/env.sh"
-cmake -S "$WORK/TileXR" -B "$WORK/build" \
-  -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$WORK/install" \
+source "$WORK/env-bind.sh"
+/usr/bin/cmake -S "$WORK/TileXR" -B "$WORK/build" \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$WORK/install-bind" \
   -DTILEXR_BUILD_UNITEST=OFF -DTILEXR_BUILD_EP=OFF \
   -DTILEXR_BUILD_MEGA_MOE=OFF -DBUILD_TESTING=OFF
-cmake --build "$WORK/build" -j4
-cmake --install "$WORK/build"
+/usr/bin/cmake --build "$WORK/build" -j4
+/usr/bin/cmake --install "$WORK/build"
 
 REPO="$WORK/DeepGEMM-Ascend"
-PYTHON=/root/miniconda3/envs/lbx/bin/python3
+PYTHON=/mnt/weight/c00996840/ai/tmp/megamoe-ep64-combine-20261206/python/bin/python3
 bash "$REPO/scripts/package_megamoe_run.sh" \
   "$REPO" "$(git -C "$REPO" rev-parse HEAD)" "$PYTHON"
 ```
 
 如Host编译器缺少`<format>`，应在环境文件中指定具备完整C++20标准库的`CXX`，并配置该工具链与elfutils的头文件/链接路径；不要直接复用另一台主机上不存在的工具链绝对路径。
+
+两端必须使用同一解释器路径及匹配版本的torch/torch_npu，不能只检查node0。本机对的可运行环境位于共享盘`megamoe-ep64-combine-20261206/python`，22号没有23号原先的`/root/miniconda3/envs/lbx`。`GLOO_SOCKET_IFNAME`是Gloo要求的网络配置；不配置时22号的hostname同时解析到IPv6及IPv4，本轮曾在控制组初始化报`ss_family 10 vs 2`。这里指定两端IPv4管理接口，不修改系统地址或hostname，也不改变TileXR的UDMA数据通路。
+
+两台主机各生成一次自己的RootInfo，不能将一台的EID配置复制给另一台。现有系统默认RootInfo缺失时，使用已有`mindcluster-tools`生成到实验目录，并通过上面的TileXR路径配置加载，无需恢复或覆盖`/etc`中的备份文件：
+
+```bash
+mkdir -p "$WORK/rootinfo"
+mindcluster-tools rootinfo --output "$WORK/rootinfo/$(hostname).json"
+```
 
 ## 首次运行：full、URMA Dispatch＋URMA Combine
 
@@ -66,16 +81,16 @@ bash "$REPO/scripts/package_megamoe_run.sh" \
 ```bash
 WORK=/mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207
 REPO="$WORK/DeepGEMM-Ascend"
-PYTHON=/root/miniconda3/envs/lbx/bin/python3
-source "$WORK/env.sh"
+PYTHON=/mnt/weight/c00996840/ai/tmp/megamoe-ep64-combine-20261206/python/bin/python3
+source "$WORK/env-bind.sh"
 mkdir -p "$WORK/a5/full"
 cd "$WORK/a5/full"
 set -o pipefail
 bash "$REPO/scripts/launch_megamoe_ep64.sh" \
-  --hosts a5-31-22 a5-31-23 --num-processes 8 \
-  --repo "$REPO" --env-file "$WORK/env.sh" --python "$PYTHON" \
+  --hosts 177.31.22.1 177.31.23.1 --num-processes 8 \
+  --repo "$REPO" --env-file "$WORK/env-bind.sh" --python "$PYTHON" \
   --comm-backend tilexr --dispatch-urma-write --op-mode full \
-  --tilexr-source "$WORK/TileXR" --tilexr-install "$WORK/install" \
+  --tilexr-source "$WORK/TileXR" --tilexr-install "$WORK/install-bind" \
   --tilexr-domain 60 --tilexr-rounds 3 \
   --num-tokens 32 --routing balanced --LL 1 \
   --combine-policy urma-v0 --timer 0 --clock-align 0 \
@@ -120,10 +135,33 @@ launcher在当前目录创建带唯一后缀的`megamoe_ep16_timer*`目录，包
 
 ## a5-31-22/23部署记录
 
+### 当前通过记录（2026-12-08）
+
+- 固定源码`df91146b6902d8a935a526bc92b9ac836d1ee646`；TileXR源码仍为上述`365cb557`，未修改通信算法或kernel来绕过环境问题。
+- 环境：两端共享Python3.12.14、torch2.12.0+cpu、torch_npu2.12.0.post2、TileLang0.1.15；整套CANN9.3.0（toolkit innerversion `V100R001C13B036`）位于`$WORK/cann-bind/cann-9.3.0`。该副本来自23号既有`/home/tyf/env_1028/cann-9.3.0`，只修正实验副本的安装前缀和内部绝对链接，没有修改原工具链或系统配置。
+- 运行环境文件为`$WORK/env-bind.sh`，TileXR安装目录为`$WORK/install-bind`。共享Python的lib路径优先，Host编译器使用`$WORK/host-cxx-bind`；在23号使用`/usr/bin/cmake`构建，避免共享Python中旧shebang脚本的干扰。
+- 官方HCCL资格：`hccl16-bind-20261208-031052`，同两机设备0–7、AIV-only、4096B、1轮预热＋2轮正式、`-c 2`，退出0且`check_result: success`，前后16卡空闲。该记录后续直接复用，不重复执行。
+- 算子运行：`full16-bind-20261208-031913`，两节点及launcher均退出0，16rank×3轮；H5120/I2304、E384/topk6/shared1、balanced、LL1、BF16。URMA Combine与同输入MTE Combine逐元素零容差对拍、expert counts、重复一致性、有限值及每rank跨机96行核对通过。
+- 本轮timer、clock、phase trace和正式采样均关闭，只有功能结论；不能将此前a5-8的计时组合通过范围视为本机对已测试。
+- 前后16卡均idle，无强杀；最终两端无本轮worker/lease，`/tmp/megamoe-eight-npu.lock`均可获取。
+
+日志和结果位于：
+
+```text
+$WORK/full16-bind-20261208-031913/launcher.log
+$WORK/full16-bind-20261208-031913/summary.json
+$WORK/full16-bind-20261208-031913/megamoe_ep16_timer0_12080318_8dcc98e4e57c/
+$WORK/validated-full16.json
+```
+
+[16p实测归档](../megamoe/results/tilexr-a531-full16-validation.json)包含16份rank记录、完整入口、前后检查、环境及已解决的失败边界。实验目录实际分配约15.31GiB（含完整CANN副本、源码、构建与日志），共享盘剩余约283.68TiB；共享目录只统计一次。
+
+### 前期准备与失败历史（2026-12-07起）
+
 2026-12-07，候选`df91146`：a5-31-23可SSH连接、设备0–7无运行进程，Python3.12／torch2.10.0+cpu／torch_npu2.10.0.post7／TileLang0.1.15导入通过；使用CANN9.3.0.P257构建独立TileXR通信库及PR3 Host扩展成功，打包快照的`deep_gemm`导入和`libtile-comm.so`动态加载均退出0。未修改所引用的既有Python环境。
 
 实验目录为上述`WORK`；`$WORK/TileXR`软链接到已有固定源码归档`/mnt/weight/c00996840/ai/tmp/tilexr-pr268-pr1-20261207/source`。部署使用独立`env.sh`、Host编译器wrapper、`install/`和`code/`，不覆盖此前a5-8的部署目录。构建日志为`tilexr-build.log`、`deepgemm-build.log`，准备回执为`prepare-result.json`；目录实际分配约67.5MiB，共享盘剩余约283.7TiB（准备回执时快照）。
 
-a5-31-22（177.31.22.1）直连曾短暂返回主机名`rack08os2`，但后续检查再次断连；直连及经a5-jump、a5-31-23跳转的其他尝试均超时，23号到22号的三次有界重试也超时。**本机对的16p尚未启动、尚未验证通过**。此前a5-8双机的功能与计时结果仅证明能力矩阵中列明的环境，不能代替本次验证。SSH稳定恢复后还需核对22号的CANN/Python路径、双向连接、16卡实时占用和资源锁，随后执行上述full命令；本次Host构建成功不代表设备JIT或跨机通信通过。
+a5-31-22（177.31.22.1）前期SSH超时/断连，准备阶段未启动16p；12月8日双向连接恢复。随后依次遇到Python路径不一致、Gloo IPv4/IPv6混选、P257缺少shared-QP符号、默认RootInfo缺失；分别通过共享解释器、固定Gloo管理接口、整套匹配CANN副本、任务目录内各主机RootInfo解决。原始失败目录均保留，不将旧候选Host导入成功当成设备验证。
 
-[准备回执](../megamoe/results/tilexr-a531-prepare.json)保留候选、快照、构建/导入状态与空间占用；本次仅完成Host准备，无本轮NPU worker或持有中的设备锁。入口相关12项CPU检查及launcher `--help`检查通过。
+[旧准备回执](../megamoe/results/tilexr-a531-prepare.json)保留当时的候选、快照、Host构建/导入状态与空间占用，仅代表前期准备；当前实机结论以上述新归档为准。入口相关12项CPU检查及launcher `--help`检查通过。

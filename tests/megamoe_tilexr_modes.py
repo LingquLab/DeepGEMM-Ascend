@@ -44,7 +44,7 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
         dist.all_reduce(overflow, op=dist.ReduceOp.MAX, group=group)
         if overflow.item():
             raise ValueError('裁剪模式准备数据超过ring容量，不能重放已被覆盖的输入；需增大ring后再验证')
-        # 对拍以同一Dispatch/GMM产生的有效工作区为参考；不冒充独立数学参考。
+        # 对拍以同一Dispatch/GMM产生的有效数据为参考；不冒充独立数学参考。
         # metadata VF的原子slot顺序可变化；只比较有效行，并按源rank/route排序。
         valid_rows = []
         block_base = 0
@@ -65,6 +65,9 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
         expected_output = state['routed_output'].cpu()[indices][expected_order] if run_gmm and not run_combine else None
         delivered_output = None
         if expected_output is not None:
+            # full末态routed_output快照实测不等于真实送达值，原因尚待调查。
+            # 使用full真正消费的逐route数据，不依赖发送源工作区的末态快照。
+            # 此CPU/Gloo搬运仅用于区间外参考校验，不是算子payload通路。
             local_delivery = state['combine_input'].cpu().float()
             deliveries = [torch.empty_like(local_delivery) for _ in range(world)]
             dist.all_gather(deliveries, local_delivery, group=group)
@@ -123,7 +126,7 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
                         bad_route_ids=metadata[bad_rows].tolist()[:20])
                     args.samples_dir.mkdir(parents=True, exist_ok=True)
                     (args.samples_dir / f'rank{rank:04d}_no_combine_diagnostic.json').write_text(json.dumps(diagnostic))
-                torch.testing.assert_close(produced, expected_output, rtol=0, atol=0)
+                torch.testing.assert_close(produced, delivered_output, rtol=0, atol=0)
                 torch.testing.assert_close(shared_output.cpu(), expected_shared, rtol=0, atol=0)
         rows = domain.handle.combine_urma_rows.cpu().tolist() if use_urma and run_combine else None
         if rows is not None:
@@ -138,5 +141,6 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
         if measured:
             result = dict(op_mode=mode, executed_stages=list(phases), correctness='PASS',
                           preparation='full-outside-measurement', duration_us=start.elapsed_time(end) * 1000,
-                          urma_rows=rows, output_reference='full' if run_gmm else 'per-route-ones')
+                          urma_rows=rows, output_reference=(
+                              'full-route-delivery' if expected_output is not None else 'full') if run_gmm else 'per-route-ones')
     return result

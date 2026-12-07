@@ -83,6 +83,33 @@ class TileXRContract(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'include'):
                 check_install(root / 'source', root / 'install', [config])
 
+    def test_requested_phase_trace_cannot_be_missing_or_dropped(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            node = root / 'node00'
+            node.mkdir()
+            args = SimpleNamespace(hosts=['node0'], num_processes=1, num_tokens=[32], tilexr_rounds=1,
+                                   op_mode='dispatch', combine_policy='urma-v0', dispatch_phase_trace=True)
+            trace = dict(op_mode='dispatch', stage_exclusion='PASS', complete=True, dropped=0,
+                         lanes=96, records=1, file='rank0000_dispatch_phase.npy')
+            record = dict(rank=0, world_size=1, tokens_per_rank=32, op_mode='dispatch', rounds=1,
+                          cleanup_completed=True, correctness='PASS', phase_trace=trace, samples=[
+                              dict(op_mode='dispatch', executed_stages=['dispatch'], correctness='PASS', duration_us=1)])
+            path = node / 'rank0000_tilexr_dispatch.json'
+            path.write_text(json.dumps([record]))
+            with self.assertRaisesRegex(RuntimeError, 'phase trace'):
+                verify_dispatch_modes(args, root)
+            destination = node / 'phase-trace/case000_bs32' / trace['file']
+            destination.parent.mkdir(parents=True)
+            destination.write_bytes(b'raw-trace')
+            destination.with_suffix('.json').write_text(json.dumps(trace))
+            verify_dispatch_modes(args, root)
+            trace.update(dropped=1, complete=False)
+            path.write_text(json.dumps([record]))
+            destination.with_suffix('.json').write_text(json.dumps(trace))
+            with self.assertRaisesRegex(RuntimeError, 'phase trace'):
+                verify_dispatch_modes(args, root)
+
     def test_incompatible_options_fail_before_packaging_or_launch(self):
         runner = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
         for extra in (['--timer', '1'], ['--clock-align', '1'], ['--op-mode', 'no-dispatch'],

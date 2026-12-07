@@ -375,6 +375,9 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, timer=None, sa
 
 
 def test(local_rank, args):
+    if args.comm_backend == 'tilexr':
+        from megamoe_tilexr import test as test_tilexr
+        return test_tilexr(local_rank, args)
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
     if args.op_mode not in FUSED_MODES:
         from megamoe_communication import test_steps
@@ -648,7 +651,16 @@ if __name__ == '__main__':
                         help='enable device timer for every fused profiling sample; --timer-dir alone only exports a trace')
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
+    parser.add_argument('--comm-backend', choices=('hccl', 'tilexr'), default='hccl',
+                        help='通信域后端，默认 hccl；tilexr 执行完整融合算子')
+    parser.add_argument('--tilexr-source', type=Path, help='TileXR PR268 源码目录，所有节点路径一致')
+    parser.add_argument('--tilexr-install', type=Path, help='与当前 DeepGEMM 头文件匹配的 TileXR 安装目录')
+    parser.add_argument('--tilexr-domain', type=int, default=40, help='TileXR 起始通信域，默认40，各配置递增')
+    parser.add_argument('--tilexr-rounds', type=int, default=3, help='TileXR 复用校验轮数，默认3，至少3')
     args = parser.parse_args()
+    if args.comm_backend == 'tilexr':
+        from megamoe_tilexr import validate
+        validate(args, parser)
     if args.urma_ports != 'auto' and (args.combine_policy != 'urma-v0' or args.op_mode not in FUSED_MODES):
         parser.error('--urma-ports 6/6+2 需要 full/no-dispatch 与 --combine-policy urma-v0')
     if args.combine_policy == 'urma-v0' and args.op_mode not in FUSED_MODES:
@@ -682,6 +694,10 @@ if __name__ == '__main__':
                     for shared, shape, experts, topk, tokens, capacity, clamp in product(
                         args.num_shared_experts, shapes, args.num_experts, args.num_topk, args.num_tokens,
                         args.num_max_tokens_per_rank, args.activation_clamp)]
+
+    if (args.comm_backend == 'tilexr' and
+            int(os.environ.get('MASTER_PORT', '8361')) + args.tilexr_domain + len(args.configs) > 65536):
+        parser.error('TileXR bootstrap 端口加通信域及配置索引后不能超过65535')
 
     print(f'Initializing {args.num_processes} ranks; {len(args.configs)} cases', flush=True)
     torch.multiprocessing.spawn(test, args=(args,), nprocs=args.num_processes)

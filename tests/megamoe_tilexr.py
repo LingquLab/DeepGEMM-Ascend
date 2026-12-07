@@ -1,0 +1,150 @@
+# Copyright (c) 2026, DeepGEMM Ascend contributors.
+# 使用 TileXR memory domain 执行完整 MegaMoE；Gloo 仅负责 CPU 控制与计数校验。
+from datetime import timedelta
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+
+
+def check_install(source, prefix, configs):
+    """拒绝拿旧版本 kernel 或不匹配配置冒充当前候选。"""
+    digest = hashlib.sha256()
+    include = source / 'deep_gemm/include'
+    for path in sorted(include.rglob('*.hpp')):
+        digest.update(path.relative_to(include).as_posix().encode() + b'\0')
+        digest.update(path.read_bytes())
+    matches = [prefix / lib / 'tilexr/kernels/mega_moe_manifest.json' for lib in ('lib64', 'lib')]
+    manifest_path = next((p for p in matches if p.is_file()), None)
+    if manifest_path is None:
+        raise RuntimeError('TileXR 安装目录缺少 MegaMoE manifest')
+    manifest = json.loads(manifest_path.read_text())
+    if manifest['upstream']['include_sha256'] != digest.hexdigest():
+        raise RuntimeError('TileXR 离线 kernel 与当前 DeepGEMM 全部 include 哈希不一致')
+    for config in configs:
+        record = next((r for r in manifest['variants'] if r['config'] == config), None)
+        if record is None:
+            raise RuntimeError(f'TileXR 未安装所需配置: {config}')
+        binary = manifest_path.parent / record['file_name']
+        if hashlib.sha256(binary.read_bytes()).hexdigest() != record['sha256']:
+            raise RuntimeError(f'TileXR ELF 哈希不一致: {binary}')
+    return manifest['upstream']
+
+
+def test(local_rank, args):
+    import torch
+    import torch.distributed as dist
+    import deep_gemm
+    from test_mega_moe import make_npu_fp4, make_npu_fp8, make_topk
+
+    sys.path.insert(0, str(args.tilexr_source / 'integrations/mega_moe_torch'))
+    from tilexr_mega_moe import Config, MegaMoE
+
+    world = int(os.environ.get('WORLD_SIZE', '1')) * args.num_processes
+    rank = int(os.environ.get('RANK', '0')) * args.num_processes + local_rank
+    torch.npu.set_device(local_rank)
+    os.environ['TILEXR_COMM_ID'] = (f'{socket.gethostbyname(os.environ.get("MASTER_ADDR", "127.0.0.1"))}:'
+                                   f'{os.environ.get("MASTER_PORT", "8361")}')
+    configs = []
+    for (hidden, intermediate), experts, topk, tokens, shared, capacity, _ in args.configs:
+        config = Config(world, experts, max(tokens, 1) if capacity is None else capacity,
+                        topk, hidden, intermediate, num_shared_experts=shared,
+                        low_latency=args.low_latency)
+        configs.append(config)
+    provenance = check_install(Path(__file__).resolve().parents[1], args.tilexr_install,
+                               [vars(c) for c in configs])
+    dist.init_process_group('gloo', init_method=f'tcp://{os.environ.get("MASTER_ADDR", "127.0.0.1")}:'
+                            f'{os.environ.get("MASTER_PORT", "8361")}',
+                            rank=rank, world_size=world, timeout=timedelta(seconds=180))
+    group = dist.group.WORLD
+    records = []
+    try:
+        for index, (config, original) in enumerate(zip(configs, args.configs)):
+            tokens, clamp = original[3], original[6]
+            h, i, local_experts = config.hidden, config.intermediate_hidden, config.num_experts // world
+            linear1, linear2 = deep_gemm.transform_weights_for_mega_moe(
+                make_npu_fp4((local_experts, 2 * i, h), 20000 + rank),
+                make_npu_fp4((local_experts, h, i), 21000 + rank))
+            shared1 = shared2 = None
+            if config.num_shared_experts:
+                shared1, shared2 = deep_gemm.transform_weights_for_mega_moe(
+                    make_npu_fp8((2 * config.num_shared_experts * i, h), 24000),
+                    make_npu_fp8((h, config.num_shared_experts * i), 25000))
+            stats = torch.zeros(local_experts, dtype=torch.int32, device='npu')
+            expected_stats = torch.zeros(config.num_experts, dtype=torch.int32, device='cpu')
+            # 同种子输入重复出现；中间更换输入，检查复用和陈旧数据污染。
+            outputs = {}
+            with MegaMoE(config, args.tilexr_install, group=group,
+                         comm_domain=args.tilexr_domain + index) as operator:
+                for iteration in range(args.tilexr_rounds):
+                    seed = iteration % 2
+                    x, sf = make_npu_fp8((tokens, h), 22000 + seed + rank)
+                    indices, weights = make_topk(tokens, config.top_k, config.num_experts,
+                        23000 + seed + rank, routing=args.routing, routing_seed=seed,
+                        num_ranks=world, rank_idx=rank)
+                    result = operator.run(x, sf, indices, weights, linear1, linear2,
+                        shared_linear1=shared1, shared_linear2=shared2,
+                        cumulative_expert_stats=stats, activation_clamp=clamp)
+                    operator.synchronize()
+                    actual = result.cpu()
+                    if not torch.isfinite(actual.float()).all().item():
+                        raise AssertionError('TileXR 完整输出含 NaN/Inf')
+                    if seed in outputs:
+                        from test_mega_moe import check_output
+                        check_output(actual, outputs[seed])
+                    else:
+                        outputs[seed] = actual
+                    counts = torch.bincount(indices.cpu().flatten(), minlength=config.num_experts).to(torch.int32)
+                    dist.all_reduce(counts, group=group)
+                    expected_stats += counts
+                    torch.testing.assert_close(stats.cpu(), expected_stats.reshape(world, -1)[rank], rtol=0, atol=0)
+            record = dict(rank=rank, world_size=world, config=vars(config), tokens_per_rank=tokens,
+                          comm_backend='tilexr', control_backend='gloo', data_backend='peer-memory-mte',
+                          op_mode='full', rounds=args.tilexr_rounds, finite_output='PASS',
+                          repeated_output='PASS', expert_counts='PASS', cleanup_completed=True,
+                          reference='repeated_identical_input', numerical_reference=False,
+                          upstream=provenance)
+            records.append(record)
+            print(json.dumps(record), flush=True)
+        args.samples_dir.mkdir(parents=True, exist_ok=True)
+        (args.samples_dir / f'rank{rank:04d}_tilexr.json').write_text(json.dumps(records, indent=2) + '\n')
+    finally:
+        dist.destroy_process_group(group)
+
+
+def validate(args, parser):
+    if not args.tilexr_source or not args.tilexr_install:
+        parser.error('TileXR 后端需要 --tilexr-source 和 --tilexr-install')
+    if (args.op_mode != 'full' or args.combine_policy not in ('auto', 'mte') or
+            args.urma_ports != 'auto' or args.clock_align or args.timer_dir or args.profile_timer or
+            args.measure_timer or args.rms_norm or args.out_dtype != 'bfloat16'):
+        parser.error('TileXR 当前支持 full、MTE、BF16，timer/clock/RMSNorm 默认关闭且不支持开启')
+    if args.low_latency == 'auto' or args.tilexr_rounds < 3 or not args.samples_dir:
+        parser.error('TileXR 需要显式 low-latency 0/1、至少3轮和 --samples-dir')
+    if not 1 <= args.tilexr_domain <= 65535:
+        parser.error('--tilexr-domain 必须在1..65535，避免与Gloo控制端口冲突')
+
+
+def verify(args, output):
+    world = len(args.hosts) * args.num_processes
+    records = []
+    for rank in range(world):
+        path = output / f'node{rank // args.num_processes:02d}' / f'rank{rank:04d}_tilexr.json'
+        cases = json.loads(path.read_text())
+        if len(cases) != len(args.num_tokens):
+            raise RuntimeError(f'TileXR配置数不完整: {path}')
+        for record, tokens in zip(cases, args.num_tokens):
+            if (record['rank'] != rank or record['world_size'] != world or
+                    record['tokens_per_rank'] != tokens or record['comm_backend'] != 'tilexr' or
+                    record['rounds'] != args.tilexr_rounds or not record['cleanup_completed'] or
+                    any(record[k] != 'PASS' for k in ('finite_output', 'repeated_output', 'expert_counts'))):
+                raise RuntimeError(f'TileXR校验记录不一致: {path}')
+        records.extend(cases)
+    (output / 'tilexr_summary.json').write_text(json.dumps(dict(
+        comm_backend='tilexr', control_backend='gloo', data_backend='peer-memory-mte',
+        op_mode='full', ranks=world, tokens=args.num_tokens, rounds=args.tilexr_rounds,
+        checks='finite_output/repeated_output/expert_counts', numerical_reference=False,
+        records=records), indent=2) + '\n')
+    print(f'TileXR full: {world} ranks × {len(args.num_tokens)} configs verified; {output}', flush=True)

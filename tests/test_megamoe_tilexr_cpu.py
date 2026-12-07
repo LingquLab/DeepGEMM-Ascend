@@ -1,18 +1,48 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
 # 无 NPU 的来源校验与入口拒绝测试，防止静默运行错误后端或旧 kernel。
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 
 from megamoe_tilexr import check_install, verify_dispatch_modes, dispatch_combine_policy
 
 
 class TileXRContract(unittest.TestCase):
+    def test_parallel_controllers_do_not_share_a_remote_stage_name(self):
+        import os
+        runner = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
+        spec = importlib.util.spec_from_file_location('tilexr_runner_cpu', runner)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            argv = [str(runner), '--comm-backend', 'tilexr', '--dispatch-urma-write',
+                    '--hosts', 'node0', 'node1', '--num-tokens', '32',
+                    '--tilexr-source', str(root), '--tilexr-install', str(root)]
+            previous = Path.cwd()
+            names = []
+            try:
+                with patch.object(sys, 'argv', argv), patch.object(module.time, 'strftime', return_value='01011234'), \
+                        patch.object(module.signal, 'signal'), patch.object(module, 'prepare_code', return_value=root), \
+                        patch.object(module, 'launch'), patch.object(module, 'verify'), \
+                        patch.dict(os.environ, {'MEGAMOE_EP64_RESTRICTED_SSH': '0'}):
+                    for name in ('controller0', 'controller1'):
+                        cwd = root / name
+                        cwd.mkdir()
+                        os.chdir(cwd)
+                        module.main()
+                        names.append(next(cwd.glob('megamoe*')).name)
+            finally:
+                os.chdir(previous)
+            self.assertNotEqual(names[0], names[1])
+
     def test_auto_uses_the_original_shape_policy_and_never_forces_urma_v0(self):
         args = SimpleNamespace(num_processes=8, low_latency=True, combine_policy='auto')
         for tokens in (32, 64, 128, 256, 512, 1024):

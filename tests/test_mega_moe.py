@@ -393,7 +393,7 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, timer=None, sa
 
 
 def test(local_rank, args):
-    if args.comm_backend == 'tilexr':
+    if getattr(args, 'comm_backend', 'hccl') == 'tilexr':
         if args.dispatch_urma_write:
             from megamoe_tilexr_dispatch import test as test_tilexr
             return test_tilexr(local_rank, args)

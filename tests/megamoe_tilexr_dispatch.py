@@ -22,6 +22,7 @@ class DispatchDomain:
         # 此独立入口固定15个peer owner，使用不同shared QP，关闭无关transport。
         os.environ['TILEXR_ENABLE_UDMA'] = '1'
         os.environ['TILEXR_UDMA_SHARED_QP_COUNT'] = '48'
+        os.environ['TILEXR_UDMA_USE_PEER_MEM'] = '1'
         try:
             status = self.library.TileXRCommInitRankWithSharedQpDomain(domain, group.size(), group.rank(), ct.byref(self.comm))
             if status: raise RuntimeError(f'TileXR shared QP domain init failed: {status}')

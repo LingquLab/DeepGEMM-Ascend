@@ -80,6 +80,8 @@ struct PhaseTrace {
             switch (event) {
                 case PhaseEvent::MetadataBuild: timer.fixed(AIV_METADATA, begin, stop); break;
                 case PhaseEvent::MetadataWait: timer.fixed(AIC_METADATA_WAIT, begin, stop); break;
+                case PhaseEvent::RoutedWeightIssue:
+                    timer.dynamic(flags ? AIV_GMM2_PROLOGUE_ISSUE : AIV_GMM1_PROLOGUE_ISSUE, begin, stop); break;
                 case PhaseEvent::CombineExitWait:
                     if (timer.lane % 3 == 0) timer.fixed(AIC_END_SYNC, begin, stop);
                     else timer.fixed(AIV_FINAL_CROSS_RANK_WAIT, begin, stop);

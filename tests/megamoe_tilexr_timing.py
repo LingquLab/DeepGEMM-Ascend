@@ -80,7 +80,8 @@ class TileXRTiming:
             if phase is not None:
                 from megamoe_tilexr_trace import export_trace
                 result['phase_trace'] = export_trace(phase,
-                    args.dispatch_phase_dir / case / f'rank{rank:04d}_dispatch_phase.npy', args.op_mode)
+                    args.dispatch_phase_dir / case / f'rank{rank:04d}_dispatch_phase.npy', args.op_mode,
+                    clock_alignment=self.alignments[-1] if self.domain.clock else None)
 
         if args.measure_timer:
             combine_samples = []

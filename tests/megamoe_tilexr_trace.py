@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 
-def export_trace(trace, path, mode):
+def export_trace(trace, path, mode, clock_alignment=None):
     import numpy as np
     array = trace.cpu().numpy()
     capacity = array.shape[1] - 2
@@ -35,6 +35,8 @@ def export_trace(trace, path, mode):
         np.save(output, array, allow_pickle=False)
     result = dict(op_mode=mode, file=path.name, lanes=len(array), capacity=capacity,
                   records=int(array[:, 0, 0].sum()), dropped=dropped, events=sorted(events),
-                  stage_exclusion='PASS', complete=dropped == 0, clock_coordinates='rank-local')
+                  stage_exclusion='PASS', complete=dropped == 0, clock_coordinates='rank-local',
+                  clock_alignment=clock_alignment,
+                  aligned_clock_coordinates='rank0' if clock_alignment else None)
     path.with_suffix('.json').write_text(json.dumps(result, indent=2))
     return result

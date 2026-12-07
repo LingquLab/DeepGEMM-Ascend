@@ -412,7 +412,7 @@ def verify_steps(args, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--timer', type=int, choices=[0, 1], default=0,
-                        help='0: 30 uninstrumented msprof launches; 1: trace the 11th timer-on launch per case')
+                        help='0关闭原生GM timer（默认）；1每档预热10次后导出第11次timer，TileXR六模式同样支持')
     parser.add_argument('--hosts', nargs='+', default=HOSTS, help='node 0 (this machine) first, then SSH hosts')
     parser.add_argument('--num-processes', type=int, default=8, help='NPUs per node')
     parser.add_argument('--LL', dest='low_latency', type=int, choices=(0, 1), default=1,
@@ -434,7 +434,7 @@ def main():
                         help='默认full；TileXR Dispatch支持dispatch/combine/no-combine/no-dispatch/dispatch-combine；原生通信模式调用DeepEP，baseline为非融合八步')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000, help='对齐预留时间，默认 200000 us')
     parser.add_argument('--measure-timer', action='store_true',
-                        help='额外采集 30 轮融合 task PMU 耗时与每轮 rank 极差，支持 timer=0/1，默认关闭')
+                        help='默认关闭；10预热+30轮，原生采task PMU，TileXR六模式采stream event，汇总同轮rank极差，支持timer=0/1')
     parser.add_argument('--measure-combine', action='store_true',
                         help='记录融合combine的30轮原生timer包络；需 full/no-dispatch、timer=1、measure-timer，默认关闭')
     parser.add_argument('--port', type=int, default=8361)

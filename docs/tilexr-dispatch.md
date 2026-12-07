@@ -20,7 +20,24 @@ python tests/test_mega_moe.py \
   --samples-dir <results>
 ```
 
-这里的入口是 `tests/test_mega_moe.py`；`scripts/launch_megamoe_ep64.sh` 尚未透传这个实验性 Dispatch 开关。原有普通 TileXR MTE Dispatch 路径的通过记录不能验证本入口。
+也可使用统一入口 `scripts/launch_megamoe_ep64.sh --comm-backend tilexr --dispatch-urma-write --op-mode <mode>`，附上 `--hosts`、TileXR源码/安装路径与原入口要求的模型参数；使用 `--LL 1`、`--timer 0`、`--clock-align 0`。原有普通 TileXR MTE Dispatch 路径的通过记录不能验证本入口。
+
+## 六种模式
+
+`--op-mode` 默认 `full`；其他五种必须同时显式传 `--comm-backend tilexr --dispatch-urma-write`。阶段选择进入 JIT 编译参数，跳过阶段的生产者、消费者、等待和完成通知一并调整。
+
+| 模式 | 被测阶段 | 区间外准备与结果核对 |
+| --- | --- | --- |
+| `dispatch` | URMA Dispatch | full准备参考；按源rank/route排序，比较有效Dispatch数据、scale、元数据及expert counts；不执行GMM和Combine |
+| `combine` | URMA Combine | full准备路由与元数据，模拟每route输出全1、shared输出0；结果必须为topk，精确检查发送行数 |
+| `no-combine` | Dispatch＋GMM | full准备参考；比较有效routed输出；最终输出保持NaN，确认未做归并 |
+| `no-dispatch` | GMM＋Combine | full准备冻结的routed输入，区间外恢复count和Dispatched控制字；结果与full逐元素一致；Dispatch统计必须不增加 |
+| `dispatch-combine` | URMA Dispatch＋URMA Combine | 模拟专家返回全1、shared输出0；同时校验Dispatch数据及Combine结果/发送行数 |
+| `full` | Dispatch＋GMM＋Combine | 同输入MTE Combine精确对拍、expert counts、重复一致性、有限值及发送行数 |
+
+裁剪模式在每次正式调用前完成准备与JIT预热，再对被选模式单次launch记录stream event；准备full、工作区恢复、数据拷贝、控制barrier和正确性核对都在该event区间外。三轮记录用于功能调试，不作为正式性能统计。纯通信模式中的全1专家结果不代表真实GMM输出。
+
+裁剪模式当前要求所有有效routed块都能保存在ring中；任何rank超出容量会集体明确拒绝，避免把已覆盖的数据当作有效重放输入。普通full不受这项重放限制。
 
 测试使用 Gloo 交换控制信息与汇总 expert counts，不创建 HCCL SymmBuffer。适配内部启用 TileXR communicator-owned peer-memory 注册模式，TileXR 持有底层分配与注册，DeepGEMM 借用 payload 工作区；每个 peer owner 使用独立 QP。WQE 在 UB 组装后经 MTE3 写入 SQ，等待发布完成后敲门铃，再按实际 SQ head 回收 CQ。
 
@@ -42,6 +59,6 @@ Dispatch实验中 `--combine-policy auto` 也选用 URMA v0，显式 `mte` 用�
 - 相同双机16卡的官方 HCCL Test（`aiv_only`，4096B，1轮预热、2轮正式、`-c 2`）退出0并输出 `check_result: success`。前一次失败由试验脚本把 `HCCL_CONNECT_TIMEOUT` 错设为30秒引起；按当前 CANN 的合法下限改为120秒后检查通过，不把参数错误归因于机器通信故障。
 - 先前MTE Combine版本的 BS32、H5120/I2304、E384/topk6/shared1、balanced、LL1、BF16、clock关闭：两节点退出0，16份rank结果均完成三轮，有限值、重复一致性、expert counts和正常收尾检查通过；前后16卡空闲，未触发外层超时强杀。
 - 新URMA Combine候选 `0076e67` 在双机16p、BS32完成3轮：两节点退出0，16份rank结果均通过MTE Combine逐元素精确对拍、有限值、重复一致性和expert counts检查。每rank跨机URMA发送96行，与路由推导精确一致；前后16卡空闲，无外层强杀。运行标识 `dispatch16-20261207-145357`，紧凑核对结果保存为该运行的 `validated-full.json`。这是功能验证，无性能结论。
-- 其余五种裁剪模式正在补充，尚不宣称通过；PR保持草稿。
+- 其余五种裁剪模式的实现、CLI透传、准备/对拍和结果汇总已接通；六种模式的CANN kernel均编译通过。新模式的三组双机并行调试在启动前因占用超时退出，未启动新rank；尚不宣称这些模式实机通过，PR保持草稿。
 
 迁移来源为原 fork PR16 的独立 Dispatch 提交；原生 EP64 Hcomm 路径说明见 [URMA WRITE Dispatch](ep64-urma-dispatch.md)。

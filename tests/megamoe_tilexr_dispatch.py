@@ -178,5 +178,10 @@ def test(local_rank, args):
             print(json.dumps(record), flush=True)
         args.samples_dir.mkdir(parents=True, exist_ok=True)
         (args.samples_dir / f'rank{rank:04d}_tilexr_dispatch.json').write_text(json.dumps(records, indent=2))
+    except BaseException:
+        # 先保留本rank首错；随后PG销毁/对端断连可能产生次生Gloo错误。
+        import traceback
+        traceback.print_exc()
+        raise
     finally:
         dist.destroy_process_group(group)

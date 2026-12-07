@@ -1,0 +1,814 @@
+{
+  "ranks": 32,
+  "tokens_per_rank": 32,
+  "samples_per_rank": 30,
+  "full_combine": {
+    "tokens_per_rank": 32,
+    "ranks": 32,
+    "samples_per_rank": 30,
+    "timing": "native_combine_envelope",
+    "timer": 1,
+    "clock_align": true,
+    "iterations": [
+      {
+        "iteration": 1,
+        "min_us": 64.916,
+        "max_us": 67.206,
+        "range_us": 2.2900000000000063,
+        "fastest_rank": 23,
+        "slowest_rank": 10
+      },
+      {
+        "iteration": 2,
+        "min_us": 63.238,
+        "max_us": 64.726,
+        "range_us": 1.4879999999999995,
+        "fastest_rank": 4,
+        "slowest_rank": 6
+      },
+      {
+        "iteration": 3,
+        "min_us": 61.854,
+        "max_us": 64.484,
+        "range_us": 2.6299999999999955,
+        "fastest_rank": 29,
+        "slowest_rank": 15
+      },
+      {
+        "iteration": 4,
+        "min_us": 61.775,
+        "max_us": 64.095,
+        "range_us": 2.3200000000000003,
+        "fastest_rank": 19,
+        "slowest_rank": 7
+      },
+      {
+        "iteration": 5,
+        "min_us": 62.108,
+        "max_us": 64.113,
+        "range_us": 2.0050000000000026,
+        "fastest_rank": 0,
+        "slowest_rank": 31
+      },
+      {
+        "iteration": 6,
+        "min_us": 62.269,
+        "max_us": 64.019,
+        "range_us": 1.750000000000007,
+        "fastest_rank": 4,
+        "slowest_rank": 14
+      },
+      {
+        "iteration": 7,
+        "min_us": 62.08,
+        "max_us": 64.282,
+        "range_us": 2.201999999999998,
+        "fastest_rank": 22,
+        "slowest_rank": 11
+      },
+      {
+        "iteration": 8,
+        "min_us": 62.271,
+        "max_us": 64.344,
+        "range_us": 2.0729999999999933,
+        "fastest_rank": 22,
+        "slowest_rank": 27
+      },
+      {
+        "iteration": 9,
+        "min_us": 62.497,
+        "max_us": 64.459,
+        "range_us": 1.9620000000000033,
+        "fastest_rank": 26,
+        "slowest_rank": 15
+      },
+      {
+        "iteration": 10,
+        "min_us": 62.474,
+        "max_us": 64.704,
+        "range_us": 2.229999999999997,
+        "fastest_rank": 29,
+        "slowest_rank": 4
+      },
+      {
+        "iteration": 11,
+        "min_us": 61.73,
+        "max_us": 63.88,
+        "range_us": 2.1500000000000057,
+        "fastest_rank": 1,
+        "slowest_rank": 18
+      },
+      {
+        "iteration": 12,
+        "min_us": 62.408,
+        "max_us": 64.64,
+        "range_us": 2.2319999999999993,
+        "fastest_rank": 23,
+        "slowest_rank": 15
+      },
+      {
+        "iteration": 13,
+        "min_us": 62.125,
+        "max_us": 64.003,
+        "range_us": 1.8780000000000001,
+        "fastest_rank": 3,
+        "slowest_rank": 9
+      },
+      {
+        "iteration": 14,
+        "min_us": 62.254,
+        "max_us": 64.451,
+        "range_us": 2.1969999999999956,
+        "fastest_rank": 2,
+        "slowest_rank": 11
+      },
+      {
+        "iteration": 15,
+        "min_us": 62.253,
+        "max_us": 64.309,
+        "range_us": 2.0559999999999974,
+        "fastest_rank": 0,
+        "slowest_rank": 16
+      },
+      {
+        "iteration": 16,
+        "min_us": 62.813,
+        "max_us": 64.398,
+        "range_us": 1.5849999999999937,
+        "fastest_rank": 19,
+        "slowest_rank": 31
+      },
+      {
+        "iteration": 17,
+        "min_us": 61.792,
+        "max_us": 64.53,
+        "range_us": 2.7379999999999995,
+        "fastest_rank": 26,
+        "slowest_rank": 12
+      },
+      {
+        "iteration": 18,
+        "min_us": 62.083,
+        "max_us": 64.006,
+        "range_us": 1.9230000000000018,
+        "fastest_rank": 0,
+        "slowest_rank": 29
+      },
+      {
+        "iteration": 19,
+        "min_us": 62.907,
+        "max_us": 65.001,
+        "range_us": 2.0940000000000083,
+        "fastest_rank": 23,
+        "slowest_rank": 13
+      },
+      {
+        "iteration": 20,
+        "min_us": 62.178,
+        "max_us": 64.677,
+        "range_us": 2.4990000000000094,
+        "fastest_rank": 3,
+        "slowest_rank": 16
+      },
+      {
+        "iteration": 21,
+        "min_us": 62.258,
+        "max_us": 64.59,
+        "range_us": 2.3320000000000007,
+        "fastest_rank": 28,
+        "slowest_rank": 8
+      },
+      {
+        "iteration": 22,
+        "min_us": 62.569,
+        "max_us": 63.913,
+        "range_us": 1.343999999999994,
+        "fastest_rank": 1,
+        "slowest_rank": 31
+      },
+      {
+        "iteration": 23,
+        "min_us": 62.564,
+        "max_us": 64.38,
+        "range_us": 1.8159999999999954,
+        "fastest_rank": 19,
+        "slowest_rank": 28
+      },
+      {
+        "iteration": 24,
+        "min_us": 62.25,
+        "max_us": 64.676,
+        "range_us": 2.426000000000002,
+        "fastest_rank": 21,
+        "slowest_rank": 6
+      },
+      {
+        "iteration": 25,
+        "min_us": 61.545,
+        "max_us": 63.989,
+        "range_us": 2.4439999999999955,
+        "fastest_rank": 15,
+        "slowest_rank": 24
+      },
+      {
+        "iteration": 26,
+        "min_us": 62.003,
+        "max_us": 64.098,
+        "range_us": 2.094999999999999,
+        "fastest_rank": 19,
+        "slowest_rank": 29
+      },
+      {
+        "iteration": 27,
+        "min_us": 62.128,
+        "max_us": 64.243,
+        "range_us": 2.114999999999995,
+        "fastest_rank": 0,
+        "slowest_rank": 22
+      },
+      {
+        "iteration": 28,
+        "min_us": 61.924,
+        "max_us": 64.348,
+        "range_us": 2.4239999999999995,
+        "fastest_rank": 1,
+        "slowest_rank": 28
+      },
+      {
+        "iteration": 29,
+        "min_us": 62.212,
+        "max_us": 64.138,
+        "range_us": 1.926000000000002,
+        "fastest_rank": 26,
+        "slowest_rank": 27
+      },
+      {
+        "iteration": 30,
+        "min_us": 62.512,
+        "max_us": 64.495,
+        "range_us": 1.983000000000004,
+        "fastest_rank": 17,
+        "slowest_rank": 2
+      }
+    ],
+    "rank_range_us": {
+      "min": 1.343999999999994,
+      "p50": 2.104999999999997,
+      "p95": 2.5710500000000014,
+      "max": 2.7379999999999995
+    },
+    "slowest_rank_us": {
+      "min": 63.88,
+      "p50": 64.364,
+      "p95": 64.87725,
+      "max": 67.206
+    },
+    "all_rank_duration_us": {
+      "min": 61.545,
+      "p50": 63.3605,
+      "p95": 64.49215000000001,
+      "max": 67.206
+    }
+  },
+  "standalone_combine": {
+    "iterations": [
+      {
+        "iteration": 1,
+        "min_us": 46.95900157094002,
+        "max_us": 48.843998461961746,
+        "range_us": 1.8849968910217285,
+        "fastest_rank": 29,
+        "slowest_rank": 3
+      },
+      {
+        "iteration": 2,
+        "min_us": 43.5510016977787,
+        "max_us": 46.19000107049942,
+        "range_us": 2.6389993727207184,
+        "fastest_rank": 22,
+        "slowest_rank": 30
+      },
+      {
+        "iteration": 3,
+        "min_us": 44.422999024391174,
+        "max_us": 47.92400076985359,
+        "range_us": 3.5010017454624176,
+        "fastest_rank": 8,
+        "slowest_rank": 0
+      },
+      {
+        "iteration": 4,
+        "min_us": 44.23699900507927,
+        "max_us": 47.297000885009766,
+        "range_us": 3.060001879930496,
+        "fastest_rank": 21,
+        "slowest_rank": 6
+      },
+      {
+        "iteration": 5,
+        "min_us": 46.32699862122536,
+        "max_us": 48.65200072526932,
+        "range_us": 2.3250021040439606,
+        "fastest_rank": 12,
+        "slowest_rank": 21
+      },
+      {
+        "iteration": 6,
+        "min_us": 46.91699892282486,
+        "max_us": 50.439998507499695,
+        "range_us": 3.522999584674835,
+        "fastest_rank": 26,
+        "slowest_rank": 23
+      },
+      {
+        "iteration": 7,
+        "min_us": 43.83600130677223,
+        "max_us": 46.81999981403351,
+        "range_us": 2.9839985072612762,
+        "fastest_rank": 31,
+        "slowest_rank": 2
+      },
+      {
+        "iteration": 8,
+        "min_us": 45.35900056362152,
+        "max_us": 48.562999814748764,
+        "range_us": 3.203999251127243,
+        "fastest_rank": 11,
+        "slowest_rank": 4
+      },
+      {
+        "iteration": 9,
+        "min_us": 44.12899911403656,
+        "max_us": 48.22700098156929,
+        "range_us": 4.09800186753273,
+        "fastest_rank": 12,
+        "slowest_rank": 17
+      },
+      {
+        "iteration": 10,
+        "min_us": 42.10900142788887,
+        "max_us": 45.80799862742424,
+        "range_us": 3.69899719953537,
+        "fastest_rank": 31,
+        "slowest_rank": 12
+      },
+      {
+        "iteration": 11,
+        "min_us": 43.219998478889465,
+        "max_us": 47.242000699043274,
+        "range_us": 4.022002220153809,
+        "fastest_rank": 11,
+        "slowest_rank": 16
+      },
+      {
+        "iteration": 12,
+        "min_us": 45.01400142908096,
+        "max_us": 48.673998564481735,
+        "range_us": 3.659997135400772,
+        "fastest_rank": 9,
+        "slowest_rank": 6
+      },
+      {
+        "iteration": 13,
+        "min_us": 43.47600042819977,
+        "max_us": 46.78900167346001,
+        "range_us": 3.3130012452602386,
+        "fastest_rank": 6,
+        "slowest_rank": 11
+      },
+      {
+        "iteration": 14,
+        "min_us": 43.76000165939331,
+        "max_us": 47.974999994039536,
+        "range_us": 4.214998334646225,
+        "fastest_rank": 13,
+        "slowest_rank": 5
+      },
+      {
+        "iteration": 15,
+        "min_us": 43.05199906229973,
+        "max_us": 47.46999964118004,
+        "range_us": 4.41800057888031,
+        "fastest_rank": 12,
+        "slowest_rank": 19
+      },
+      {
+        "iteration": 16,
+        "min_us": 43.91299933195114,
+        "max_us": 47.26799950003624,
+        "range_us": 3.3550001680850983,
+        "fastest_rank": 12,
+        "slowest_rank": 6
+      },
+      {
+        "iteration": 17,
+        "min_us": 44.01500150561333,
+        "max_us": 48.273999243974686,
+        "range_us": 4.258997738361359,
+        "fastest_rank": 26,
+        "slowest_rank": 3
+      },
+      {
+        "iteration": 18,
+        "min_us": 44.874001294374466,
+        "max_us": 48.79600182175636,
+        "range_us": 3.922000527381897,
+        "fastest_rank": 15,
+        "slowest_rank": 27
+      },
+      {
+        "iteration": 19,
+        "min_us": 42.83599928021431,
+        "max_us": 46.60499840974808,
+        "range_us": 3.7689991295337677,
+        "fastest_rank": 14,
+        "slowest_rank": 21
+      },
+      {
+        "iteration": 20,
+        "min_us": 44.66800019145012,
+        "max_us": 47.76399955153465,
+        "range_us": 3.0959993600845337,
+        "fastest_rank": 28,
+        "slowest_rank": 25
+      },
+      {
+        "iteration": 21,
+        "min_us": 43.92100125551224,
+        "max_us": 48.01600053906441,
+        "range_us": 4.09499928355217,
+        "fastest_rank": 13,
+        "slowest_rank": 1
+      },
+      {
+        "iteration": 22,
+        "min_us": 43.189000338315964,
+        "max_us": 47.66299948096275,
+        "range_us": 4.4739991426467896,
+        "fastest_rank": 23,
+        "slowest_rank": 6
+      },
+      {
+        "iteration": 23,
+        "min_us": 43.80600154399872,
+        "max_us": 47.912999987602234,
+        "range_us": 4.106998443603516,
+        "fastest_rank": 14,
+        "slowest_rank": 3
+      },
+      {
+        "iteration": 24,
+        "min_us": 43.21099817752838,
+        "max_us": 46.39099910855293,
+        "range_us": 3.1800009310245514,
+        "fastest_rank": 11,
+        "slowest_rank": 7
+      },
+      {
+        "iteration": 25,
+        "min_us": 43.912000954151154,
+        "max_us": 48.34200069308281,
+        "range_us": 4.429999738931656,
+        "fastest_rank": 23,
+        "slowest_rank": 3
+      },
+      {
+        "iteration": 26,
+        "min_us": 42.21300035715103,
+        "max_us": 46.250998973846436,
+        "range_us": 4.037998616695404,
+        "fastest_rank": 10,
+        "slowest_rank": 7
+      },
+      {
+        "iteration": 27,
+        "min_us": 45.249998569488525,
+        "max_us": 48.51499944925308,
+        "range_us": 3.265000879764557,
+        "fastest_rank": 26,
+        "slowest_rank": 8
+      },
+      {
+        "iteration": 28,
+        "min_us": 43.94099861383438,
+        "max_us": 48.28299954533577,
+        "range_us": 4.3420009315013885,
+        "fastest_rank": 31,
+        "slowest_rank": 12
+      },
+      {
+        "iteration": 29,
+        "min_us": 42.167000472545624,
+        "max_us": 46.39200121164322,
+        "range_us": 4.225000739097595,
+        "fastest_rank": 23,
+        "slowest_rank": 1
+      },
+      {
+        "iteration": 30,
+        "min_us": 43.209999799728394,
+        "max_us": 45.99900171160698,
+        "range_us": 2.789001911878586,
+        "fastest_rank": 11,
+        "slowest_rank": 24
+      }
+    ],
+    "rank_range_us": {
+      "min": 1.8849968910217285,
+      "p50": 3.679497167468071,
+      "p95": 4.42460011690855,
+      "max": 4.4739991426467896
+    },
+    "slowest_rank_us": {
+      "min": 45.80799862742424,
+      "p50": 47.83849976956844,
+      "p95": 48.822399973869324,
+      "max": 50.439998507499695
+    },
+    "all_rank_duration_us": {
+      "min": 42.10900142788887,
+      "p50": 45.691000297665596,
+      "p95": 48.40175174176693,
+      "max": 50.439998507499695
+    }
+  },
+  "full_kernel": {
+    "tokens_per_rank": 32,
+    "ranks": 32,
+    "samples_per_rank": 30,
+    "clock_align": true,
+    "timer": 1,
+    "iterations": [
+      {
+        "iteration": 1,
+        "min_us": 111.981,
+        "max_us": 114.663,
+        "range_us": 2.682000000000002,
+        "fastest_rank": 15,
+        "slowest_rank": 10
+      },
+      {
+        "iteration": 2,
+        "min_us": 110.975,
+        "max_us": 113.503,
+        "range_us": 2.528000000000006,
+        "fastest_rank": 22,
+        "slowest_rank": 29
+      },
+      {
+        "iteration": 3,
+        "min_us": 109.149,
+        "max_us": 110.631,
+        "range_us": 1.4819999999999993,
+        "fastest_rank": 2,
+        "slowest_rank": 28
+      },
+      {
+        "iteration": 4,
+        "min_us": 108.388,
+        "max_us": 110.703,
+        "range_us": 2.3149999999999977,
+        "fastest_rank": 11,
+        "slowest_rank": 16
+      },
+      {
+        "iteration": 5,
+        "min_us": 108.95,
+        "max_us": 111.962,
+        "range_us": 3.0120000000000005,
+        "fastest_rank": 30,
+        "slowest_rank": 28
+      },
+      {
+        "iteration": 6,
+        "min_us": 109.727,
+        "max_us": 112.0,
+        "range_us": 2.272999999999996,
+        "fastest_rank": 19,
+        "slowest_rank": 2
+      },
+      {
+        "iteration": 7,
+        "min_us": 108.63,
+        "max_us": 111.42,
+        "range_us": 2.7900000000000063,
+        "fastest_rank": 15,
+        "slowest_rank": 21
+      },
+      {
+        "iteration": 8,
+        "min_us": 109.47,
+        "max_us": 111.698,
+        "range_us": 2.2279999999999944,
+        "fastest_rank": 22,
+        "slowest_rank": 24
+      },
+      {
+        "iteration": 9,
+        "min_us": 109.199,
+        "max_us": 110.436,
+        "range_us": 1.237000000000009,
+        "fastest_rank": 10,
+        "slowest_rank": 21
+      },
+      {
+        "iteration": 10,
+        "min_us": 109.491,
+        "max_us": 112.263,
+        "range_us": 2.7720000000000056,
+        "fastest_rank": 12,
+        "slowest_rank": 24
+      },
+      {
+        "iteration": 11,
+        "min_us": 108.444,
+        "max_us": 110.584,
+        "range_us": 2.1400000000000006,
+        "fastest_rank": 12,
+        "slowest_rank": 20
+      },
+      {
+        "iteration": 12,
+        "min_us": 109.59,
+        "max_us": 111.673,
+        "range_us": 2.0829999999999984,
+        "fastest_rank": 13,
+        "slowest_rank": 20
+      },
+      {
+        "iteration": 13,
+        "min_us": 108.834,
+        "max_us": 111.728,
+        "range_us": 2.8939999999999912,
+        "fastest_rank": 15,
+        "slowest_rank": 0
+      },
+      {
+        "iteration": 14,
+        "min_us": 109.379,
+        "max_us": 111.941,
+        "range_us": 2.5619999999999976,
+        "fastest_rank": 15,
+        "slowest_rank": 23
+      },
+      {
+        "iteration": 15,
+        "min_us": 109.824,
+        "max_us": 111.766,
+        "range_us": 1.9420000000000073,
+        "fastest_rank": 29,
+        "slowest_rank": 16
+      },
+      {
+        "iteration": 16,
+        "min_us": 109.781,
+        "max_us": 112.157,
+        "range_us": 2.3759999999999906,
+        "fastest_rank": 13,
+        "slowest_rank": 24
+      },
+      {
+        "iteration": 17,
+        "min_us": 108.734,
+        "max_us": 111.276,
+        "range_us": 2.5420000000000016,
+        "fastest_rank": 13,
+        "slowest_rank": 28
+      },
+      {
+        "iteration": 18,
+        "min_us": 109.504,
+        "max_us": 111.306,
+        "range_us": 1.8019999999999925,
+        "fastest_rank": 20,
+        "slowest_rank": 10
+      },
+      {
+        "iteration": 19,
+        "min_us": 109.704,
+        "max_us": 112.379,
+        "range_us": 2.6750000000000114,
+        "fastest_rank": 18,
+        "slowest_rank": 20
+      },
+      {
+        "iteration": 20,
+        "min_us": 108.875,
+        "max_us": 111.011,
+        "range_us": 2.1359999999999957,
+        "fastest_rank": 15,
+        "slowest_rank": 18
+      },
+      {
+        "iteration": 21,
+        "min_us": 109.719,
+        "max_us": 111.416,
+        "range_us": 1.6970000000000027,
+        "fastest_rank": 11,
+        "slowest_rank": 20
+      },
+      {
+        "iteration": 22,
+        "min_us": 109.614,
+        "max_us": 112.072,
+        "range_us": 2.4579999999999984,
+        "fastest_rank": 30,
+        "slowest_rank": 0
+      },
+      {
+        "iteration": 23,
+        "min_us": 109.141,
+        "max_us": 111.418,
+        "range_us": 2.277000000000001,
+        "fastest_rank": 8,
+        "slowest_rank": 25
+      },
+      {
+        "iteration": 24,
+        "min_us": 109.806,
+        "max_us": 111.144,
+        "range_us": 1.338000000000008,
+        "fastest_rank": 16,
+        "slowest_rank": 24
+      },
+      {
+        "iteration": 25,
+        "min_us": 109.098,
+        "max_us": 111.269,
+        "range_us": 2.1710000000000065,
+        "fastest_rank": 15,
+        "slowest_rank": 24
+      },
+      {
+        "iteration": 26,
+        "min_us": 109.193,
+        "max_us": 111.935,
+        "range_us": 2.7420000000000044,
+        "fastest_rank": 12,
+        "slowest_rank": 24
+      },
+      {
+        "iteration": 27,
+        "min_us": 108.981,
+        "max_us": 111.177,
+        "range_us": 2.196000000000012,
+        "fastest_rank": 3,
+        "slowest_rank": 25
+      },
+      {
+        "iteration": 28,
+        "min_us": 109.45,
+        "max_us": 111.597,
+        "range_us": 2.1469999999999914,
+        "fastest_rank": 18,
+        "slowest_rank": 19
+      },
+      {
+        "iteration": 29,
+        "min_us": 108.914,
+        "max_us": 111.195,
+        "range_us": 2.2809999999999917,
+        "fastest_rank": 18,
+        "slowest_rank": 27
+      },
+      {
+        "iteration": 30,
+        "min_us": 109.716,
+        "max_us": 112.272,
+        "range_us": 2.5560000000000116,
+        "fastest_rank": 6,
+        "slowest_rank": 28
+      }
+    ],
+    "rank_range_us": {
+      "min": 1.237000000000009,
+      "p50": 2.2789999999999964,
+      "p95": 2.8471999999999977,
+      "max": 3.0120000000000005
+    },
+    "slowest_rank_us": {
+      "min": 110.436,
+      "p50": 111.63499999999999,
+      "p95": 112.99719999999999,
+      "max": 114.663
+    },
+    "all_rank_duration_us": {
+      "min": 108.388,
+      "p50": 110.2865,
+      "p95": 112.1342,
+      "max": 114.663
+    }
+  },
+  "full_combine_active_lanes": {
+    "AIV_COMBINE_ISSUE": [
+      16
+    ],
+    "AIV_REDUCE_ISSUE": [
+      32
+    ],
+    "AIV_COMBINE_WAIT": [
+      32
+    ]
+  },
+  "records": 1920
+}

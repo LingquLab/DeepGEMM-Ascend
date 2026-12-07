@@ -5,6 +5,10 @@
 #include <hcomm/hcomm.h>
 #include <utils/debug/asc_assert.h>
 
+#ifndef DEEP_GEMM_COMBINE_URMA_PORT_MODE
+#define DEEP_GEMM_COMBINE_URMA_PORT_MODE 0
+#endif
+
 namespace deep_gemm::urma {
 
 // CANN 9.2 UBC_CTP descriptors, matching the validated DeepEP WRITE/NOP path
@@ -66,7 +70,7 @@ struct Jetty {
                 nop[word_idx] = 0;
         }
         assert(channels != nullptr);
-        const auto lane = combine_lane(core_idx, rank_idx, kNumRanks);
+        const auto lane = combine_lane(core_idx, rank_idx, kNumRanks, DEEP_GEMM_COMBINE_URMA_PORT_MODE);
         const auto table = static_cast<__gm__ uint64_t*>(channels) +
                            combine_lane_table_offset(lane, kNumAICores, kNumRanks);
         const auto channel = reinterpret_cast<__gm__ AscendC::ChannelEntity*>(asc_load_dev(table + core_idx));

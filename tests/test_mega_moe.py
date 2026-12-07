@@ -1,3 +1,5 @@
+# Copyright (c) 2026, DeepGEMM Ascend contributors.
+# 构造 MegaMoE 输入并验证融合/非融合路径；各 rank 在退出时释放自己的通信 buffer。
 import argparse
 from functools import partial
 import importlib.util
@@ -13,11 +15,12 @@ import torch.multiprocessing
 
 import deep_gemm
 from deep_gemm.mega.pod_union_policy import select_pod_union_flash_policy
-from deep_gemm.mega.timer import allocate_timer, export_trace
+from deep_gemm.mega.timer import allocate_timer, export_trace, collect_combine_sample
 from deep_gemm.mega.clock_align import ClockAlign
 from deep_gemm.testing import bench_msprof
 from deep_gemm.testing.envs import dist_print, init_dist
 from utils import calc_diff
+from megamoe_steps import ALIGN_MODES, OP_MODES, FUSED_MODES
 
 
 # DeepEP rounds rank partials to BF16; MegaMoE keeps the full sum in FP32
@@ -118,6 +121,7 @@ class MegaMoECase:
         self.routing = routing
         self.combine_urma = False
         self.clock_align = None
+        self.no_dispatch = False
         rank_idx, num_ranks = group.rank(), group.size()
         num_experts_per_rank = num_experts // num_ranks
         self.buffer = deep_gemm.SymmBuffer(
@@ -185,7 +189,8 @@ class MegaMoECase:
         self.y = torch.empty((num_tokens, buffer.hidden), dtype=self.out_dtype, device='npu')
 
     def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None, timer=None,
-                  combine_urma=None, before_launch=None):
+                  combine_urma=None, before_launch=None, no_dispatch=None):
+        no_dispatch = self.no_dispatch if no_dispatch is None else no_dispatch
         if combine_urma is None:
             combine_urma = self.combine_urma
         if combine_urma and low_latency is None:
@@ -193,7 +198,7 @@ class MegaMoECase:
         if self.clock_align is not None and before_launch is None:
             with self.clock_align.launch('MegaMoE') as (_, aligned_launch):
                 return self.run_fused(cumulative_local_expert_recv_stats, out, use_rms_norm,
-                                      low_latency, timer, combine_urma=combine_urma, before_launch=aligned_launch)
+                                      low_latency, timer, combine_urma=combine_urma, before_launch=aligned_launch, no_dispatch=no_dispatch)
         if timer is not None:
             timer.zero_()
         out = self.y if out is None else out
@@ -204,24 +209,25 @@ class MegaMoECase:
             shared_l2_weights=self.transformed_shared_l2_weights,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats, activation_clamp=self.activation_clamp,
             rms_weight=rms_weight, rms_eps=self.rms_eps if rms_weight is not None else None,
-            low_latency=low_latency, timer=timer, combine_urma=combine_urma, before_launch=before_launch)
+            low_latency=low_latency, timer=timer, combine_urma=combine_urma, before_launch=before_launch, no_dispatch=no_dispatch)
         return out
 
-    def run_baseline(self, synchronize_compile=False):
+    def run_baseline(self, synchronize_compile=False, step_runner=None):
         buffer = self.buffer
+        step = step_runner.run if step_runner is not None else lambda name, fn, *a, **kw: fn(*a, **kw)
         # Dispatch -> Linear1 -> SwiGLU -> Linear2 -> combine, without communication overlap
         # Allocate actual padded receive rows instead of the EP-scaled worst-case capacity
-        recv_x, _, recv_topk_weights, handle, _ = self.ep_buffer.dispatch(
+        recv_x, _, recv_topk_weights, handle, _ = step('dispatch', self.ep_buffer.dispatch,
             self.x, topk_idx=self.topk_idx, topk_weights=self.topk_weights,
             num_experts=buffer.num_experts, expert_alignment=self.alignment,
             do_cpu_sync=True, do_expand=True, do_zero_padding=True, use_tma_aligned_col_major_sf=True)
         layout = handle.psum_num_recv_tokens_per_expert
         l1_y = torch.empty((recv_x[0].size(0), 2 * buffer.intermediate_hidden), dtype=torch.bfloat16, device='npu')
-        deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
+        step('routed-linear1', deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous,
             recv_x, self.l1_weights, l1_y, layout, recipe=(1, 1, 32), use_psum_layout=True)
-        l2_x = self.swiglu(l1_y, psum_num_tokens_per_expert=layout, topk_weights=recv_topk_weights)
+        l2_x = step('routed-swiglu', self.swiglu, l1_y, psum_num_tokens_per_expert=layout, topk_weights=recv_topk_weights)
         l2_y = torch.empty((recv_x[0].size(0), buffer.hidden), dtype=torch.bfloat16, device='npu')
-        deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous(
+        step('routed-linear2', deep_gemm.m_grouped_fp8_fp4_gemm_nt_contiguous,
             l2_x, self.l2_weights, l2_y, layout, recipe=(1, 1, 32), use_psum_layout=True)
 
         shared_y = None
@@ -229,15 +235,15 @@ class MegaMoECase:
             shared_l1_y = torch.empty((self.y.size(0), 2 * buffer.num_shared_experts * buffer.intermediate_hidden),
                                       dtype=torch.bfloat16, device='npu')
             shared_y = torch.empty_like(self.y, dtype=torch.bfloat16)
-            deep_gemm.fp8_gemm_nt(self.x, self.shared_l1_weights, shared_l1_y, recipe=(1, 1, 32))
-            shared_l2_x = self.swiglu(shared_l1_y)
-            deep_gemm.fp8_gemm_nt(shared_l2_x, self.shared_l2_weights, shared_y, recipe=(1, 1, 32))
+            step('shared-linear1', deep_gemm.fp8_gemm_nt, self.x, self.shared_l1_weights, shared_l1_y, recipe=(1, 1, 32))
+            shared_l2_x = step('shared-swiglu', self.swiglu, shared_l1_y)
+            step('shared-linear2', deep_gemm.fp8_gemm_nt, shared_l2_x, self.shared_l2_weights, shared_y, recipe=(1, 1, 32))
         # Join ranks after cold compilation before DeepEP combine
         if synchronize_compile:
             torch.npu.synchronize()
             dist.barrier(self.reference_group)
         # DeepEP adds shared output during its FP32 combine accumulation
-        return self.ep_buffer.combine(l2_y, handle=handle, bias=shared_y)[0]
+        return step('combine', self.ep_buffer.combine, l2_y, handle=handle, bias=shared_y)[0]
 
     def destroy(self):
         if self.ep_buffer is not None:
@@ -370,13 +376,17 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, timer=None, sa
 
 def test(local_rank, args):
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
+    if args.op_mode not in FUSED_MODES:
+        from megamoe_communication import test_steps
+        return test_steps(rank, num_ranks, group, args, MegaMoECase, make_topk)
 
     def select_policy(config):
         (hidden, intermediate), experts, topk, tokens, shared, _, _ = config
         return select_pod_union_flash_policy(
             tokens, ep=num_ranks, local_ranks=args.num_processes, hidden=hidden,
             intermediate_hidden=intermediate, experts=experts, topk=topk, shared=shared,
-            low_latency=args.low_latency, force_mte=args.combine_policy == 'mte')
+            low_latency=args.low_latency, force_mte=args.combine_policy == 'mte',
+            force_urma_v0=args.combine_policy == 'urma-v0')
 
     def buffer_key(config):
         (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = config
@@ -387,8 +397,11 @@ def test(local_rank, args):
         return num_bytes, capacity, experts, topk, shared
 
     policies = {config: select_policy(config) for config in args.configs}
+    if args.op_mode == 'no-dispatch' and any(policy.union_sync for policy in policies.values()):
+        raise ValueError('no-dispatch 不支持POD Union/V5；请显式使用 --combine-policy mte 或 urma-v0，full对照使用相同配置')
     rank_hosts = [r // args.num_processes for r in range(num_ranks)]
     bases = {}
+    urma_counters = {}
     # 两种布局分别复用一块 GM。URMA 在分片 JIT 前由全 rank 一起建链。
     for union_sync in (None, 'v5'):
         layout_configs = [config for config in args.configs if policies[config].union_sync == union_sync]
@@ -400,7 +413,8 @@ def test(local_rank, args):
             num_shared_experts=shared, union_sync=union_sync,
             union_port_ids=rank_hosts if union_sync else None)
         if any(policies[config].combine_urma for config in layout_configs):
-            base.prepare_combine_urma(rank_hosts)
+            urma_counters[union_sync] = base.prepare_combine_urma(
+                None if num_ranks == args.num_processes else rank_hosts, ports=args.urma_ports)
         bases[union_sync] = base
     timer = allocate_timer(next(iter(bases.values())).buffer.device) if args.profile_timer or args.timer_dir is not None else None
     clock_align = ClockAlign(group, args.clock_align_lead_us) if args.clock_align else None
@@ -413,13 +427,14 @@ def test(local_rank, args):
         initial_config = max(configs, key=buffer_key)
         # Reuse weights and the reference communicator; rebuild fused views for each token count
         case = MegaMoECase(group, hidden, intermediate_hidden, num_experts, num_topk, num_max_tokens, shared,
-                           activation_clamp=clamp, with_baseline=not args.skip_baseline and num_ranks > 1,
+                           activation_clamp=clamp, with_baseline=args.op_mode == 'full' and not args.skip_baseline and num_ranks > 1,
                            base=bases[policies[initial_config].union_sync], routing=args.routing,
                            rms_norm=args.rms_norm, rms_eps=args.rms_eps,
                            out_dtype=getattr(torch, args.out_dtype))
         def prepare(config):
             num_tokens = config[3]
             policy = policies[config]
+            case.no_dispatch = False
             case.buffer.destroy()
             case.combine_urma = policy.combine_urma
             case.buffer = deep_gemm.SymmBuffer(
@@ -434,6 +449,8 @@ def test(local_rank, args):
                 for config in configs[local_rank::args.num_processes]:
                     prepare(config)
                     case.run_fused(low_latency=args.low_latency)
+                    if args.op_mode == 'no-dispatch':
+                        case.run_fused(low_latency=args.low_latency, no_dispatch=True, timer=timer)
                     if timer is not None:
                         # Compile timer-on before any rank enters the collective kernel.
                         case.run_fused(low_latency=args.low_latency, timer=timer)
@@ -456,7 +473,51 @@ def test(local_rank, args):
                 prepare(case_config)
                 if local_rank == 0:
                     print(f'{config} | Combine={policies[case_config].backend} | ', end='', flush=True)
-                if not args.skip_correctness:
+                if args.op_mode == 'no-dispatch':
+                    sync_before_forward(group)
+                    rows = urma_counters.get(policies[case_config].union_sync) if case.combine_urma else None
+                    if rows is not None:
+                        rows.fill_(-1)
+                    reference = case.run_fused(low_latency=args.low_latency).clone()
+                    reference_urma_rows = rows.cpu().tolist() if rows is not None else None
+                    case.buffer.prepare_no_dispatch()
+                    case.no_dispatch = True
+                    stats = torch.zeros(num_experts // num_ranks, dtype=torch.int32, device=case.y.device)
+                    repeats = max(3, args.num_correctness_tests)
+                    urma_samples = []
+                    if rows is not None:
+                        counts = case.buffer.expert_recv_count.cpu()
+                        remote = [i for i in range(num_ranks) if
+                                  (i != rank if num_ranks == args.num_processes else rank_hosts[i] != rank_hosts[rank])]
+                        expected_rows = int(counts[remote].sum())
+                        assert min(reference_urma_rows) >= 0 and sum(reference_urma_rows) == expected_rows
+                    for _ in range(repeats):
+                        if rows is not None:
+                            rows.fill_(-1)
+                        actual = case.run_fused(stats, low_latency=args.low_latency)
+                        torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+                        if rows is not None:
+                            sent = rows.cpu().tolist()
+                            assert min(sent) >= 0 and sum(sent) == expected_rows, (rank, sent, expected_rows)
+                            urma_samples.append(sent)
+                    torch.testing.assert_close(stats, case.buffer.expert_recv_count.sum(0).to(torch.int32) * repeats,
+                                               rtol=0, atol=0)
+                    if args.samples_dir or args.timer_dir:
+                        result_root = args.timer_dir if args.timer_dir is not None else args.samples_dir
+                        result_dir = result_root / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}'
+                        result_dir.mkdir(parents=True, exist_ok=True)
+                        (result_dir / f'rank{rank:04d}_no_dispatch.json').write_text(json.dumps(dict(
+                            op_mode=args.op_mode, correctness='PASS', reference='full', repeated=repeats,
+                            rank=rank, world_size=num_ranks, tokens_per_rank=num_tokens,
+                            routed_blocks=case.buffer._no_dispatch.blocks,
+                            combine_backend=policies[case_config].backend,
+                            urma_ports=args.urma_ports,
+                            urma_info=case.buffer.handle.combine_urma_info if rows is not None else None,
+                            clock_align=bool(clock_align), align_mode=args.align_mode,
+                            urma_expected_rows=expected_rows if rows is not None else None,
+                            full_urma_rows=reference_urma_rows, no_dispatch_urma_rows=urma_samples,
+                            preparation='full_outside_measurement'), indent=2) + '\n')
+                elif not args.skip_correctness:
                     sync_before_forward(group)
                     if case_idx == 1 and case.rms_weight is not None:
                         check_rms_api(case)
@@ -464,10 +525,11 @@ def test(local_rank, args):
                 if not args.skip_prof:
                     sample_csv = (args.samples_dir / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}' /
                                   f'rank{rank:04d}_msprof.csv') if args.samples_dir else None
-                    dist_print(benchmark(case, args.skip_baseline_timing, low_latency=args.low_latency,
+                    dist_print(benchmark(case, args.skip_baseline_timing or args.op_mode == 'no-dispatch', low_latency=args.low_latency,
                                          timer=timer if args.profile_timer else None, sample_csv=sample_csv), once_in_node=True)
                 else:
-                    dist_print('SKIP' if args.skip_correctness else 'PASS', once_in_node=True)
+                    dist_print('PASS (full一致)' if args.op_mode == 'no-dispatch' else
+                               ('SKIP' if args.skip_correctness else 'PASS'), once_in_node=True)
                 if args.timer_dir is not None or args.measure_timer:
                     run_timed = partial(case.run_fused, low_latency=args.low_latency, timer=timer)
                     sync_before_forward(group)
@@ -483,9 +545,14 @@ def test(local_rank, args):
                     if timer is not None:
                         # copy 等待当前 stream 完成后解码原生 timer。
                         count = export_trace(timer.cpu().numpy(), trace_dir, rank=rank, clock_alignment=alignment)
+                        if args.op_mode == 'no-dispatch':
+                            trace = json.loads((trace_dir / f'rank{rank:04d}_timer.json').read_text())
+                            assert not any(e['name'].startswith(('AIV_METADATA', 'AIV_DISPATCH_'))
+                                           for e in trace['traceEvents']), 'no-dispatch 出现dispatch事件'
                         print(f'rank {rank}: {count} timer events in {trace_dir}', flush=True)
                     if args.measure_timer:
                         measured_clocks = []
+                        combine_samples = []
 
                         def measured_forward():
                             sync_before_forward(group)
@@ -496,6 +563,12 @@ def test(local_rank, args):
                             else:
                                 run_timed()
                                 measured_clocks.append(None)
+                            if args.measure_combine and len(measured_clocks) > 10:
+                                combine_samples.append(dict(iteration=len(measured_clocks) - 10,
+                                    clock_alignment=measured_clocks[-1],
+                                    urma_rows=urma_counters[policies[case_config].union_sync].cpu().tolist()
+                                        if case.combine_urma else None,
+                                    **collect_combine_sample(timer, rank)))
 
                         # 同名融合 task 的主 PMU duration 包括尾部 flush，排除 sleep/校准。
                         sample = trace_dir / f'rank{rank:04d}_msprof.csv'
@@ -505,6 +578,10 @@ def test(local_rank, args):
                         (trace_dir / f'rank{rank:04d}_clock_samples.json').write_text(json.dumps(
                             dict(clock_align=bool(clock_align), timer=int(timer is not None), warmups=10,
                                  measured=30, samples=measured_clocks[-30:]), indent=2) + '\n')
+                        if args.measure_combine:
+                            (trace_dir / f'rank{rank:04d}_combine_samples.json').write_text(json.dumps(
+                                dict(rank=rank, world_size=num_ranks, tokens_per_rank=num_tokens,
+                                     timing='native_combine_envelope', timer=1, samples=combine_samples), indent=2) + '\n')
                     dist.barrier(group)
         finally:
             case.destroy()
@@ -541,17 +618,26 @@ if __name__ == '__main__':
                         help='routing distribution: uniform (default), skew, or exact balanced routing')
     parser.add_argument('--low-latency', choices=('auto', '0', '1'), default='1',
                         help='default: low-latency path; use auto or 0 for other paths')
-    parser.add_argument('--combine-policy', choices=('auto', 'mte'), default='auto',
-                        help='select the EP64 Flash Combine backend automatically, or force MTE')
-    parser.add_argument('--num-correctness-tests', type=int, default=10, help='repeated runs across two inputs; 0 skips correctness')
+    parser.add_argument('--combine-policy', choices=('auto', 'mte', 'urma-v0'), default='auto',
+                        help='auto按EP64/BS选后端（默认）；mte固定MTE；urma-v0显式选择无POD的URMA，要求EP8/16/32/64且LL=1或auto')
+    parser.add_argument('--urma-ports', choices=('auto', '6', '6+2'), default='auto',
+                        help='auto保留上游端点策略（默认）；6仅使用6口；6+2将AIV按3:1分配给6口与2口；仅用于URMA')
+    parser.add_argument('--num-correctness-tests', type=int, default=10,
+                        help='full重复校验次数，0跳过；no-dispatch在同一输入上重复，默认10且至少3轮')
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
     parser.add_argument('--samples-dir', type=Path, help='write one msprof kernel duration per measured launch and rank')
     parser.add_argument('--measure-timer', action='store_true',
                         help='额外采集 10 轮预热、30 轮融合 task PMU 耗时，支持 timer 开关，默认关闭')
+    parser.add_argument('--measure-combine', action='store_true',
+                        help='记录融合 combine 的30轮原生timer包络；需 timer-dir 与 measure-timer，默认关闭')
     default_clock = int(Path(__file__).with_name('ep64-clock-align.default').read_text().strip())
     parser.add_argument('--clock-align', type=int, choices=[0, 1], default=default_clock,
                         help='算子前在当前 stream 调用 sleep-until-tick；默认值来自本测试快照')
+    parser.add_argument('--align-mode', choices=ALIGN_MODES, default='at-first',
+                        help='dispatch/combine 仅在对应 API 前，dispatch-combine 两处分别对齐，every 每步，at-first 每轮首步（默认）；clock-align=0 时不对齐')
+    parser.add_argument('--op-mode', choices=OP_MODES, default='full',
+                        help='full 原融合链路；no-dispatch 仅去掉融合dispatch；baseline 非融合八步；其他模式仅通信，默认 full')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000,
                         help='时钟对齐预留时间，默认 200000 us')
     parser.add_argument('--timer-dir', type=Path,
@@ -563,6 +649,18 @@ if __name__ == '__main__':
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     args = parser.parse_args()
+    if args.urma_ports != 'auto' and (args.combine_policy != 'urma-v0' or args.op_mode not in FUSED_MODES):
+        parser.error('--urma-ports 6/6+2 需要 full/no-dispatch 与 --combine-policy urma-v0')
+    if args.combine_policy == 'urma-v0' and args.op_mode not in FUSED_MODES:
+        parser.error('--combine-policy urma-v0 仅用于 full/no-dispatch 融合路径')
+    if args.measure_combine and (args.op_mode not in FUSED_MODES or not args.timer_dir or not args.measure_timer):
+        parser.error('--measure-combine requires full/no-dispatch, --timer-dir and --measure-timer')
+    if args.op_mode in FUSED_MODES and args.clock_align and args.align_mode not in ('at-first', 'every'):
+        parser.error('融合 kernel 没有独立 dispatch/combine 边界；请使用 baseline 或通信 op-mode')
+    if args.op_mode not in FUSED_MODES and (args.timer_dir or args.measure_timer):
+        parser.error('分步模式使用 stream event 计时，不支持融合 kernel 的 timer/measure-timer')
+    if args.op_mode not in FUSED_MODES and (args.rms_norm or args.out_dtype != 'bfloat16'):
+        parser.error('分步模式当前仅支持 BF16 输出，且不执行 RMSNorm')
     if args.measure_timer and args.timer_dir is None and args.samples_dir is None:
         parser.error('--measure-timer requires --timer-dir or --samples-dir')
     if args.profile_timer and args.skip_prof:

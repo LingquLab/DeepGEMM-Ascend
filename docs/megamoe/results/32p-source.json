@@ -1,0 +1,8 @@
+{
+  "commit": "e4013a6e3177e9f2c3f889fa7fd76c9b36213f61",
+  "sha256": {
+    "deep_gemm/mega/timer.py": "550ee734fece9a7babd8119fb293a947eefaea97347e03988514aa93b855fbca",
+    "tests/test_mega_moe.py": "ce15aa952fa66d8f7c3555bf872b83f9219acade3406c7b9912268787de4cb6b",
+    "scripts/run_megamoe_ep64.py": "7ab3b6d79934d743fa2ac58111ba441d071733bb0d7e1f319ee9a5715b732e12"
+  }
+}

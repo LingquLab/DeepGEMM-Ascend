@@ -53,7 +53,8 @@ class TimerTests(unittest.TestCase):
         runner = importlib.util.module_from_spec(runner_spec)
         runner_spec.loader.exec_module(runner)
         args = SimpleNamespace(hosts=['node0'], num_processes=2, num_tokens=[32],
-                               timer=0, measure_timer=True, clock_align=1, low_latency=1, routing='balanced')
+                               timer=0, measure_timer=True, clock_align=1,
+                               low_latency=1, routing='balanced', op_mode='full')
         with TemporaryDirectory() as directory:
             output = Path(directory)
             case = output / 'node00/case001_bs32_shared1'
@@ -126,7 +127,7 @@ class TimerTests(unittest.TestCase):
         case = SimpleNamespace(clock_align=Clock(), y=object(), rms_weight=None, rms_eps=None,
                                transformed_l1_weights=None, transformed_l2_weights=None,
                                transformed_shared_l1_weights=None, transformed_shared_l2_weights=None,
-                               buffer=None, activation_clamp=10, combine_urma=False)
+                               buffer=None, activation_clamp=10, combine_urma=False, no_dispatch=False)
         case.run_fused = MethodType(scope['run_fused'], case)
         buffer = SimpleNamespace(zero_=lambda: events.append('zero'))
         self.assertIs(case.run_fused(timer=buffer, combine_urma=True), case.y)

@@ -1,0 +1,770 @@
+{
+  "records": [
+    {
+      "op_mode": "no-dispatch",
+      "correctness": "PASS",
+      "reference": "full",
+      "repeated": 3,
+      "rank": 0,
+      "world_size": 16,
+      "tokens_per_rank": 32,
+      "routed_blocks": 24,
+      "preparation": "full_outside_measurement"
+    },
+    {
+      "op_mode": "no-dispatch",
+      "correctness": "PASS",
+      "reference": "full",
+      "repeated": 3,
+      "rank": 1,
+      "world_size": 16,
+      "tokens_per_rank": 32,
+      "routed_blocks": 24,
+      "preparation": "full_outside_measurement"
+    },
+    {
+      "op_mode": "no-dispatch",
+      "correctness": "PASS",
+      "reference": "full",
+      "repeated": 3,
+      "rank": 2,
+      "world_size": 16,
+      "tokens_per_rank": 32,
+      "routed_blocks": 24,
+      "preparation": "full_outside_measurement"
+    },
+    {
+      "op_mode": "no-dispatch",
+      "correctness": "PASS",
+      "reference": "full",
+      "repeated": 3,
+      "rank": 3,
+      "world_size": 16,
+      "tokens_per_rank": 32,
+      "routed_blocks": 24,
+      "preparation": "full_outside_measurement"
+    },
+    {
+      "op_mode": "no-dispatch",
+      "correctness": "PASS",
+      "reference": "full",
+      "repeated": 3,
+      "rank": 4,
+      "world_size": 16,
+      "tokens_per_rank": 32,
+      "routed_blocks": 24,
+      "preparation": "full_outside_measurement"
+    },
+    {
+      "op_mode": "no-dispatch",
+      "correctness": "PASS",
+      "reference": "full",
+      "repeated": 3,
+      "rank": 5,
+      "world_size": 16,
+      "tokens_per_rank": 32,
+      "routed_blocks": 24,
+      "preparation": "full_outside_measurement"
+    },
+    {
+      "op_mode": "no-dispatch",
+      "correctness": "PASS",
+      "reference": "full",
+      "repeated": 3,
+      "rank": 6,
+      "world_size": 16,
+      "tokens_per_rank": 32,
+      "routed_blocks": 24,
+      "preparation": "full_outside_measurement"
+    },
+    {
+      "op_mode": "no-dispatch",
+      "correctness": "PASS",
+      "reference": "full",
+      "repeated": 3,
+      "rank": 7,
+      "world_size": 16,
+      "tokens_per_rank": 32,
+      "routed_blocks": 24,
+      "preparation": "full_outside_measurement"
+    },
+    {
+      "op_mode": "no-dispatch",
+      "correctness": "PASS",
+      "reference": "full",
+      "repeated": 3,
+      "rank": 8,
+      "world_size": 16,
+      "tokens_per_rank": 32,
+      "routed_blocks": 24,
+      "preparation": "full_outside_measurement"
+    },
+    {
+      "op_mode": "no-dispatch",
+      "correctness": "PASS",
+      "reference": "full",
+      "repeated": 3,
+      "rank": 9,
+      "world_size": 16,
+      "tokens_per_rank": 32,
+      "routed_blocks": 24,
+      "preparation": "full_outside_measurement"
+    },
+    {
+      "op_mode": "no-dispatch",
+      "correctness": "PASS",
+      "reference": "full",
+      "repeated": 3,
+      "rank": 10,
+      "world_size": 16,
+      "tokens_per_rank": 32,
+      "routed_blocks": 24,
+      "preparation": "full_outside_measurement"
+    },
+    {
+      "op_mode": "no-dispatch",
+      "correctness": "PASS",
+      "reference": "full",
+      "repeated": 3,
+      "rank": 11,
+      "world_size": 16,
+      "tokens_per_rank": 32,
+      "routed_blocks": 24,
+      "preparation": "full_outside_measurement"
+    },
+    {
+      "op_mode": "no-dispatch",
+      "correctness": "PASS",
+      "reference": "full",
+      "repeated": 3,
+      "rank": 12,
+      "world_size": 16,
+      "tokens_per_rank": 32,
+      "routed_blocks": 24,
+      "preparation": "full_outside_measurement"
+    },
+    {
+      "op_mode": "no-dispatch",
+      "correctness": "PASS",
+      "reference": "full",
+      "repeated": 3,
+      "rank": 13,
+      "world_size": 16,
+      "tokens_per_rank": 32,
+      "routed_blocks": 24,
+      "preparation": "full_outside_measurement"
+    },
+    {
+      "op_mode": "no-dispatch",
+      "correctness": "PASS",
+      "reference": "full",
+      "repeated": 3,
+      "rank": 14,
+      "world_size": 16,
+      "tokens_per_rank": 32,
+      "routed_blocks": 24,
+      "preparation": "full_outside_measurement"
+    },
+    {
+      "op_mode": "no-dispatch",
+      "correctness": "PASS",
+      "reference": "full",
+      "repeated": 3,
+      "rank": 15,
+      "world_size": 16,
+      "tokens_per_rank": 32,
+      "routed_blocks": 24,
+      "preparation": "full_outside_measurement"
+    }
+  ],
+  "kernel": [
+    {
+      "tokens_per_rank": 32,
+      "ranks": 16,
+      "samples_per_rank": 30,
+      "op_mode": "no-dispatch",
+      "clock_align": false,
+      "timer": 1,
+      "iterations": [
+        {
+          "iteration": 1,
+          "min_us": 187.523,
+          "max_us": 262.754,
+          "range_us": 75.23100000000002,
+          "fastest_rank": 1,
+          "slowest_rank": 3
+        },
+        {
+          "iteration": 2,
+          "min_us": 187.963,
+          "max_us": 247.556,
+          "range_us": 59.59300000000002,
+          "fastest_rank": 1,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 3,
+          "min_us": 187.666,
+          "max_us": 278.347,
+          "range_us": 90.68099999999998,
+          "fastest_rank": 10,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 4,
+          "min_us": 187.8,
+          "max_us": 258.066,
+          "range_us": 70.26599999999996,
+          "fastest_rank": 13,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 5,
+          "min_us": 188.677,
+          "max_us": 265.43,
+          "range_us": 76.75300000000001,
+          "fastest_rank": 15,
+          "slowest_rank": 3
+        },
+        {
+          "iteration": 6,
+          "min_us": 188.118,
+          "max_us": 283.951,
+          "range_us": 95.83300000000003,
+          "fastest_rank": 10,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 7,
+          "min_us": 187.504,
+          "max_us": 270.487,
+          "range_us": 82.98300000000003,
+          "fastest_rank": 6,
+          "slowest_rank": 3
+        },
+        {
+          "iteration": 8,
+          "min_us": 187.749,
+          "max_us": 230.483,
+          "range_us": 42.73400000000001,
+          "fastest_rank": 11,
+          "slowest_rank": 3
+        },
+        {
+          "iteration": 9,
+          "min_us": 187.898,
+          "max_us": 229.248,
+          "range_us": 41.349999999999994,
+          "fastest_rank": 10,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 10,
+          "min_us": 188.791,
+          "max_us": 231.014,
+          "range_us": 42.22300000000001,
+          "fastest_rank": 12,
+          "slowest_rank": 3
+        },
+        {
+          "iteration": 11,
+          "min_us": 188.41,
+          "max_us": 233.814,
+          "range_us": 45.403999999999996,
+          "fastest_rank": 11,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 12,
+          "min_us": 188.751,
+          "max_us": 224.598,
+          "range_us": 35.84700000000001,
+          "fastest_rank": 1,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 13,
+          "min_us": 188.592,
+          "max_us": 356.32,
+          "range_us": 167.72799999999998,
+          "fastest_rank": 15,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 14,
+          "min_us": 188.291,
+          "max_us": 241.709,
+          "range_us": 53.418000000000006,
+          "fastest_rank": 8,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 15,
+          "min_us": 187.775,
+          "max_us": 233.898,
+          "range_us": 46.12299999999999,
+          "fastest_rank": 12,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 16,
+          "min_us": 187.951,
+          "max_us": 230.385,
+          "range_us": 42.434,
+          "fastest_rank": 8,
+          "slowest_rank": 4
+        },
+        {
+          "iteration": 17,
+          "min_us": 189.062,
+          "max_us": 230.959,
+          "range_us": 41.89699999999999,
+          "fastest_rank": 1,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 18,
+          "min_us": 187.589,
+          "max_us": 229.858,
+          "range_us": 42.269000000000005,
+          "fastest_rank": 12,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 19,
+          "min_us": 187.848,
+          "max_us": 279.485,
+          "range_us": 91.637,
+          "fastest_rank": 1,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 20,
+          "min_us": 187.5,
+          "max_us": 235.593,
+          "range_us": 48.09299999999999,
+          "fastest_rank": 12,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 21,
+          "min_us": 188.187,
+          "max_us": 227.535,
+          "range_us": 39.347999999999985,
+          "fastest_rank": 12,
+          "slowest_rank": 7
+        },
+        {
+          "iteration": 22,
+          "min_us": 188.56,
+          "max_us": 264.661,
+          "range_us": 76.101,
+          "fastest_rank": 11,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 23,
+          "min_us": 188.175,
+          "max_us": 788.306,
+          "range_us": 600.1310000000001,
+          "fastest_rank": 4,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 24,
+          "min_us": 188.639,
+          "max_us": 249.008,
+          "range_us": 60.369,
+          "fastest_rank": 8,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 25,
+          "min_us": 187.85,
+          "max_us": 234.841,
+          "range_us": 46.991000000000014,
+          "fastest_rank": 8,
+          "slowest_rank": 3
+        },
+        {
+          "iteration": 26,
+          "min_us": 189.057,
+          "max_us": 272.512,
+          "range_us": 83.45500000000001,
+          "fastest_rank": 8,
+          "slowest_rank": 3
+        },
+        {
+          "iteration": 27,
+          "min_us": 187.832,
+          "max_us": 228.014,
+          "range_us": 40.182000000000016,
+          "fastest_rank": 12,
+          "slowest_rank": 3
+        },
+        {
+          "iteration": 28,
+          "min_us": 187.936,
+          "max_us": 228.642,
+          "range_us": 40.70599999999999,
+          "fastest_rank": 12,
+          "slowest_rank": 3
+        },
+        {
+          "iteration": 29,
+          "min_us": 188.14,
+          "max_us": 229.107,
+          "range_us": 40.96700000000001,
+          "fastest_rank": 12,
+          "slowest_rank": 3
+        },
+        {
+          "iteration": 30,
+          "min_us": 192.504,
+          "max_us": 223.707,
+          "range_us": 31.203000000000003,
+          "fastest_rank": 12,
+          "slowest_rank": 3
+        }
+      ],
+      "rank_range_us": {
+        "min": 31.203000000000003,
+        "p50": 47.542,
+        "p95": 135.3752499999998,
+        "max": 600.1310000000001
+      },
+      "slowest_rank_us": {
+        "min": 223.707,
+        "p50": 235.21699999999998,
+        "p95": 323.7539499999998,
+        "max": 788.306
+      },
+      "all_rank_duration_us": {
+        "min": 187.5,
+        "p50": 222.25099999999998,
+        "p95": 339.15639999999996,
+        "max": 788.306
+      }
+    }
+  ],
+  "combine": [
+    {
+      "tokens_per_rank": 32,
+      "ranks": 16,
+      "samples_per_rank": 30,
+      "timing": "native_combine_envelope",
+      "timer": 1,
+      "clock_align": false,
+      "iterations": [
+        {
+          "iteration": 1,
+          "min_us": 140.177,
+          "max_us": 215.128,
+          "range_us": 74.951,
+          "fastest_rank": 1,
+          "slowest_rank": 3
+        },
+        {
+          "iteration": 2,
+          "min_us": 140.625,
+          "max_us": 199.94,
+          "range_us": 59.315,
+          "fastest_rank": 1,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 3,
+          "min_us": 140.391,
+          "max_us": 231.786,
+          "range_us": 91.39500000000001,
+          "fastest_rank": 10,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 4,
+          "min_us": 140.728,
+          "max_us": 211.111,
+          "range_us": 70.38299999999998,
+          "fastest_rank": 13,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 5,
+          "min_us": 141.709,
+          "max_us": 217.921,
+          "range_us": 76.21199999999999,
+          "fastest_rank": 15,
+          "slowest_rank": 3
+        },
+        {
+          "iteration": 6,
+          "min_us": 141.23,
+          "max_us": 235.631,
+          "range_us": 94.40100000000001,
+          "fastest_rank": 10,
+          "slowest_rank": 3
+        },
+        {
+          "iteration": 7,
+          "min_us": 140.312,
+          "max_us": 223.423,
+          "range_us": 83.11099999999999,
+          "fastest_rank": 6,
+          "slowest_rank": 3
+        },
+        {
+          "iteration": 8,
+          "min_us": 140.377,
+          "max_us": 182.672,
+          "range_us": 42.29499999999999,
+          "fastest_rank": 11,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 9,
+          "min_us": 140.832,
+          "max_us": 181.466,
+          "range_us": 40.634000000000015,
+          "fastest_rank": 10,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 10,
+          "min_us": 141.772,
+          "max_us": 184.28,
+          "range_us": 42.50800000000001,
+          "fastest_rank": 12,
+          "slowest_rank": 3
+        },
+        {
+          "iteration": 11,
+          "min_us": 141.505,
+          "max_us": 186.564,
+          "range_us": 45.059,
+          "fastest_rank": 12,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 12,
+          "min_us": 141.708,
+          "max_us": 177.29,
+          "range_us": 35.581999999999994,
+          "fastest_rank": 1,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 13,
+          "min_us": 140.714,
+          "max_us": 308.981,
+          "range_us": 168.267,
+          "fastest_rank": 15,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 14,
+          "min_us": 140.954,
+          "max_us": 195.053,
+          "range_us": 54.09899999999999,
+          "fastest_rank": 8,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 15,
+          "min_us": 140.936,
+          "max_us": 186.691,
+          "range_us": 45.754999999999995,
+          "fastest_rank": 12,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 16,
+          "min_us": 140.837,
+          "max_us": 182.749,
+          "range_us": 41.912000000000006,
+          "fastest_rank": 8,
+          "slowest_rank": 0
+        },
+        {
+          "iteration": 17,
+          "min_us": 141.878,
+          "max_us": 183.927,
+          "range_us": 42.04900000000001,
+          "fastest_rank": 1,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 18,
+          "min_us": 139.894,
+          "max_us": 182.538,
+          "range_us": 42.644000000000005,
+          "fastest_rank": 12,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 19,
+          "min_us": 140.892,
+          "max_us": 232.317,
+          "range_us": 91.42500000000001,
+          "fastest_rank": 1,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 20,
+          "min_us": 140.232,
+          "max_us": 188.442,
+          "range_us": 48.21000000000001,
+          "fastest_rank": 12,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 21,
+          "min_us": 141.572,
+          "max_us": 180.397,
+          "range_us": 38.82499999999999,
+          "fastest_rank": 12,
+          "slowest_rank": 7
+        },
+        {
+          "iteration": 22,
+          "min_us": 140.592,
+          "max_us": 217.765,
+          "range_us": 77.17299999999997,
+          "fastest_rank": 8,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 23,
+          "min_us": 141.282,
+          "max_us": 741.532,
+          "range_us": 600.25,
+          "fastest_rank": 4,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 24,
+          "min_us": 141.084,
+          "max_us": 201.676,
+          "range_us": 60.591999999999985,
+          "fastest_rank": 8,
+          "slowest_rank": 2
+        },
+        {
+          "iteration": 25,
+          "min_us": 140.1,
+          "max_us": 187.973,
+          "range_us": 47.87300000000002,
+          "fastest_rank": 8,
+          "slowest_rank": 3
+        },
+        {
+          "iteration": 26,
+          "min_us": 141.131,
+          "max_us": 224.583,
+          "range_us": 83.452,
+          "fastest_rank": 8,
+          "slowest_rank": 3
+        },
+        {
+          "iteration": 27,
+          "min_us": 140.395,
+          "max_us": 181.208,
+          "range_us": 40.81299999999999,
+          "fastest_rank": 12,
+          "slowest_rank": 3
+        },
+        {
+          "iteration": 28,
+          "min_us": 139.867,
+          "max_us": 180.698,
+          "range_us": 40.83100000000002,
+          "fastest_rank": 12,
+          "slowest_rank": 3
+        },
+        {
+          "iteration": 29,
+          "min_us": 141.361,
+          "max_us": 182.064,
+          "range_us": 40.703,
+          "fastest_rank": 12,
+          "slowest_rank": 3
+        },
+        {
+          "iteration": 30,
+          "min_us": 145.499,
+          "max_us": 176.091,
+          "range_us": 30.592000000000013,
+          "fastest_rank": 12,
+          "slowest_rank": 3
+        }
+      ],
+      "rank_range_us": {
+        "min": 30.592000000000013,
+        "p50": 48.04150000000001,
+        "p95": 135.0272999999998,
+        "max": 600.25
+      },
+      "slowest_rank_us": {
+        "min": 176.091,
+        "p50": 188.2075,
+        "p95": 275.9734999999998,
+        "max": 741.532
+      },
+      "all_rank_duration_us": {
+        "min": 139.867,
+        "p50": 175.137,
+        "p95": 292.44415,
+        "max": 741.532
+      }
+    }
+  ],
+  "combine_active_lanes": 8,
+  "source_sha256": {
+    "csrc/apis/mega_moe.hpp": "5507ca7735de29eef5f74bf90abff573ce6089104f2b62204453c2403e356a03",
+    "csrc/jit_kernels/mega_moe.hpp": "cd480cab0fd4a5b46fbbe51dd9f81aaee229a2806d753e7414d82d1757406375",
+    "deep_gemm/include/deep_gemm/mega_moe.hpp": "b2e1f139cd065c8e520e3675b268dd8819a5269f0e08fc3e410f58f2a04d1bb8",
+    "deep_gemm/mega/inference.py": "8488e5c378b5d673c402a5811b664641cc7ccc583afdd87a17a31e30811fc886",
+    "deep_gemm/mega/no_dispatch.py": "2bc73c0d5f9785e77449cc371d4b0f1f6828414efc6bd18184cc17e8e24fd052",
+    "tests/test_mega_moe.py": "aebe65bab6d385fdd272b31e22585c6cbe0f5bb66a6cdb629bde73b8792d6fb5"
+  },
+  "configuration": {
+    "num_ranks": 16,
+    "devices_per_node": 8,
+    "hidden": 5120,
+    "intermediate_hidden": 2304,
+    "num_experts": 384,
+    "num_topk": 6,
+    "shared_experts": 1,
+    "tokens_per_rank": 32,
+    "activation_clamp": 10,
+    "routing": "balanced",
+    "low_latency": 1,
+    "timer": 1,
+    "clock_align": 0,
+    "align_mode": "at-first",
+    "warmups": 10,
+    "measured": 30,
+    "correctness_repeats": 3,
+    "comparison": "exact_full_output",
+    "cann": "9.3.0",
+    "driver": "25.1.rc5",
+    "python": "3.12",
+    "torch": "2.12.0",
+    "torch_npu": "2.12.0.post2",
+    "timing": "PMU full task; native combine envelope; excludes prepare/restore/alignment",
+    "input_bytes_per_token": 5280,
+    "route_metadata_bytes_per_token": 72,
+    "combine_bytes_per_route": 10240,
+    "remote_peers_per_rank": 15,
+    "logical_undirected_pairs": 120,
+    "logical_directed_edges": 240,
+    "concurrency": "same-round bidirectional; actual in-flight directions not captured",
+    "per_remote_peer_bytes_per_forward": 122880,
+    "aiv_lanes_per_rank": 64,
+    "combine_push_active_lanes_per_rank": 8,
+    "reduce_active_lanes_per_rank": 32,
+    "ccu_payload_loop_ms_bank": "not applicable; direct UBMEM path",
+    "per_peer_bandwidth": "not captured",
+    "tilexr_domain": false,
+    "source_note": "哈希在实测后采集；首轮采样后仅修改了测试日志的PASS标签，kernel和API内容相同。"
+  }
+}

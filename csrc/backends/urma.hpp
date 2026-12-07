@@ -33,11 +33,14 @@ struct UrmaChannels {
     std::vector<ChannelHandle> channels;
     std::vector<std::string> names;
     const std::vector<uint32_t> rank_hosts;
+    const uint32_t port_mode;
+    std::vector<uint32_t> endpoint_widths;
     void* device_channels = nullptr;
 
     UrmaChannels(HcclComm comm, void* buffer, uint64_t num_bytes, uint32_t rank_idx,
                  uint32_t num_ranks, uint32_t num_jetties, const std::string& buffer_name,
-                 const std::vector<uint32_t>& rank_hosts): rank_hosts(rank_hosts) {
+                 const std::vector<uint32_t>& rank_hosts, uint32_t port_mode = 0): rank_hosts(rank_hosts), port_mode(port_mode) {
+        DJ_HOST_ASSERT(port_mode == 0 or port_mode == 6 or port_mode == 8);
         if (num_ranks == 1)
             return;
 
@@ -64,7 +67,7 @@ struct UrmaChannels {
         DG_HCOMM_CHECK(HcclRankGraphGetLayers(comm, &layers, &num_layers));
         DJ_HOST_ASSERT(num_layers >= 2);
         const auto layer = layers[1];
-        const uint32_t num_lanes = urma::combine_num_lanes(num_ranks);
+        const uint32_t num_lanes = urma::combine_num_lanes(num_ranks, port_mode);
         std::array<std::vector<CommLink>, urma::kCombineNumLanes> peers;
         std::vector<uint32_t> peer_ranks;
         for (uint32_t peer_idx = 0; peer_idx < num_ranks; ++ peer_idx) {
@@ -79,7 +82,7 @@ struct UrmaChannels {
                 for (; link_idx < num_links; ++link_idx) {
                     if (links[link_idx].linkAttr.linkProtocol != COMM_PROTOCOL_UBC_CTP)
                         continue;
-                    if (num_lanes == 1)
+                    if (num_lanes == 1 and port_mode == 0)
                         break;
                     EndpointAttrBwCoeff width = 0;
                     DG_HCOMM_CHECK(HcclRankGraphGetEndpointInfo(comm, rank_idx, &links[link_idx].srcEndpointDesc,
@@ -100,6 +103,10 @@ struct UrmaChannels {
         std::vector<Bootstrap> local(num_lanes), remote;
         for (uint32_t lane = 0; lane < num_lanes; ++lane) {
             const auto& descriptor = peers[lane].front().srcEndpointDesc;
+            EndpointAttrBwCoeff width = 0;
+            DG_HCOMM_CHECK(HcclRankGraphGetEndpointInfo(comm, rank_idx, &descriptor,
+                                                      ENDPOINT_ATTR_BW_COEFF, sizeof(width), &width));
+            endpoint_widths.push_back(width);
             for (const auto& peer: peers[lane]) {
                 DJ_HOST_ASSERT(peer.srcEndpointDesc.protocol == descriptor.protocol and
                                peer.srcEndpointDesc.commAddr.type == descriptor.commAddr.type and
@@ -119,7 +126,8 @@ struct UrmaChannels {
         }
 
         std::vector<uint16_t> ports(num_ranks);
-        if (num_lanes == 1) {
+        const bool exchange_endpoints = num_lanes > 1 or port_mode != 0;
+        if (not exchange_endpoints) {
             // Preserve the original single-endpoint bootstrap for EP8/EP16.
             void* device_ports = nullptr;
             const size_t num_port_bytes = num_ranks * sizeof(uint16_t);
@@ -183,13 +191,13 @@ struct UrmaChannels {
                         name += "/lane" + std::to_string(lane);
                     DJ_HOST_ASSERT(name.size() <= HCOMM_CHANNEL_NAME_MAX_LEN);
                     auto& desc = descs[channel_idx];
-                    desc.remoteEndpoint = num_lanes == 1 ? peers[0][peer_slot].dstEndpointDesc :
+                    desc.remoteEndpoint = not exchange_endpoints ? peers[0][peer_slot].dstEndpointDesc :
                         remote[peer_idx * num_lanes + lane].descriptor;
                     desc.notifyNum = 3;
                     desc.memHandles = &memories[lane];
                     desc.memHandleNum = 1;
                     desc.role = rank_idx < peer_idx ? HCOMM_SOCKET_ROLE_SERVER : HCOMM_SOCKET_ROLE_CLIENT;
-                    desc.port = num_lanes == 1 ? ports[std::min(rank_idx, peer_idx)] :
+                    desc.port = not exchange_endpoints ? ports[std::min(rank_idx, peer_idx)] :
                         (rank_idx < peer_idx ? local[lane].port : remote[peer_idx * num_lanes + lane].port);
                     desc.channelName = name.c_str();
                     ++ channel_idx;

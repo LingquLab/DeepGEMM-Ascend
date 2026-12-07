@@ -1,4 +1,5 @@
-"""Allocate and decode native MegaMoE traces. The decoder does not require torch."""
+# Copyright (c) 2026, DeepGEMM Ascend contributors.
+"""分配、解码原生 MegaMoE timer，并提取融合 combine 的逐轮时间包络。"""
 
 import argparse
 from array import array
@@ -39,6 +40,57 @@ LANES = ('AIC', 'AIV0', 'AIV1')
 AIV0_ONLY = {'AIV_METADATA', 'AIV_GMM1_PROLOGUE_ISSUE', 'AIV_GMM2_PROLOGUE_ISSUE'}
 AIV_BOTH = {'AIV_REDUCE_ISSUE', 'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL'}
 ENVELOPES = {'KERNEL_TIMING', 'AIV1_SCHED_POLL', 'AIV_FINAL_REDUCE_POLL'}
+COMBINE_FAMILIES = ('AIV_COMBINE_ISSUE', 'AIV_REDUCE_ISSUE', 'AIV_COMBINE_WAIT')
+
+
+def summarize_combine_rows(rows, rank=0):
+    """汇总各 lane 的首/末事件；时间包络包含流水重叠，不将 AIV 时间相加。"""
+    starts, outputs = [], []
+    families = {name: [] for name in COMBINE_FAMILIES}
+    for lane, row in enumerate(rows):
+        version, first, last, output_start, output_end, *dynamic = row
+        if version != TIMER_PROTOCOL_VERSION or not 0 < first <= last:
+            raise ValueError(f'rank {rank} lane {lane}: invalid native combine timer')
+        if output_start or output_end:
+            if not first <= output_start <= output_end <= last:
+                raise ValueError(f'rank {rank} lane {lane}: invalid output sync range')
+            outputs.append(output_end)
+        for index, name in enumerate(COMBINE_FAMILIES):
+            count, begin, end = dynamic[3 * index:3 * index + 3]
+            if not 0 <= count <= MAX_DYNAMIC_ITER:
+                raise ValueError(f'rank {rank} lane {lane}: invalid {name} count')
+            if count:
+                if not first <= begin <= end <= last:
+                    raise ValueError(f'rank {rank} lane {lane}: invalid {name} range')
+                families[name].append((count, begin, end))
+                if name != 'AIV_COMBINE_WAIT':
+                    starts.append(begin)
+    if not starts or not outputs or max(outputs) < min(starts):
+        raise ValueError(f'rank {rank}: missing combine issue/reduction/output completion')
+    return dict(rank=rank, timer_protocol=TIMER_PROTOCOL_VERSION,
+        combine_envelope_us=(max(outputs) - min(starts)) / CYCLES_PER_US,
+        first_cycle=min(starts), last_cycle=max(outputs),
+        families={name: dict(active_lanes=len(values), events=sum(v[0] for v in values),
+            span_us=(max(v[2] for v in values) - min(v[1] for v in values)) / CYCLES_PER_US
+            if values else None) for name, values in families.items()})
+
+
+def collect_combine_sample(timer, rank=0):
+    """只复制少量首/末计数，避免每轮将完整约204MiB的timer复制到Host。"""
+    import torch
+
+    lanes = torch.arange(N_CORE_COUNT, dtype=torch.int64, device=timer.device)
+    bases = lanes * COUNTERS_PER_CORE
+    fixed = FIXED_NAMES.index('AIV_OUTPUT_SYNC') * 2
+    columns = [timer.index_select(0, bases + offset) for offset in
+               (VERSION_OFFSET, 0, 1, fixed, fixed + 1)]
+    for name in COMBINE_FAMILIES:
+        event_type = DYNAMIC_NAMES.index(name)
+        count = timer.index_select(0, N_TIMING_COUNTER + lanes * DYNAMIC_ITER_PER_CORE + event_type)
+        begin = bases + 2 * (len(FIXED_NAMES) + event_type * MAX_DYNAMIC_ITER)
+        columns.extend((count, timer.index_select(0, begin),
+                        timer.index_select(0, begin + 2 * (count - 1).clamp(min=0, max=MAX_DYNAMIC_ITER - 1) + 1)))
+    return summarize_combine_rows(torch.stack(columns, dim=1).cpu().tolist(), rank)
 
 
 def allocate_timer(device):

@@ -25,7 +25,9 @@ struct MegaMoEArgs {
     int64_t* timer;
     void* urma_channels = nullptr;
     int32_t* urma_rows = nullptr;
+    uint32_t urma_port_mode = 0;
     std::function<void()> before_launch;
+    bool no_dispatch = false;
 };
 
 static void launch_mega_moe(const MegaMoEArgs& args) {
@@ -47,19 +49,21 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     }
     const auto code = std::format(R"(
 #define DEEP_GEMM_COMBINE_URMA {}
+#define DEEP_GEMM_COMBINE_URMA_PORT_MODE {}
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
         args.urma_channels != nullptr ? 1 : 0,
+        args.urma_port_mode,
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
-        args.rms_weight != nullptr, args.timer != nullptr, static_cast<uint32_t>(config.pod_union_sync));
+        args.rms_weight != nullptr, args.timer != nullptr, static_cast<uint32_t>(config.pod_union_sync), args.no_dispatch);
     deep_jit::ascend::CompilerOptions options;
     // CANN 9.3 的 Hcomm 设备头在 Bisheng C++20 下与系统 libstdc++ 冲突。
     if (args.urma_channels != nullptr)

@@ -6,7 +6,7 @@ import os
 
 
 class DispatchDomain:
-    def __init__(self, group, prefix, include, config, domain, combine_urma):
+    def __init__(self, group, prefix, include, config, domain, combine_urma, *, clock_align=False, lead_us=200000):
         import deep_gemm
         import torch
         self.comm = ct.c_void_p()
@@ -17,10 +17,16 @@ class DispatchDomain:
         self.combine_urma = combine_urma
         self.descriptors = self.channels = None
         self.combine_descriptors = None
+        self.clock = self.mailboxes = None
         self._closed = False
         e, t, k, h, i, shared = config
         self.bytes, self.slice_inputs = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
             group.size(), e, t, k, h, i, 'fp8xfp4', 'swiglu', shared, 0, True)
+        sector = deep_gemm._C._clock_align_mailbox_bytes
+        mailbox_offset = (self.bytes + sector - 1) // sector * sector
+        mailbox_bytes = group.size() * sector
+        if clock_align:
+            self.bytes = mailbox_offset + mailbox_bytes
         # 此独立入口固定15个peer owner，使用不同shared QP，关闭无关transport。
         os.environ['TILEXR_ENABLE_UDMA'] = '1'
         os.environ['TILEXR_UDMA_SHARED_QP_COUNT'] = '48'
@@ -35,6 +41,10 @@ class DispatchDomain:
                 group.rank(), bridge['peers'], self.bytes, self.channels.data_ptr(), str(include),
                 self.combine_descriptors.data_ptr() if combine_urma else 0)
             self.buffer = self.handle.buffer
+            if clock_align:
+                from deep_gemm.mega.clock_align import ClockAlign
+                self.mailboxes = deep_gemm._C._tilexr_clock_mailboxes(self.handle, mailbox_offset, mailbox_bytes)
+                self.clock = ClockAlign(group, lead_us, mailboxes=self.mailboxes)
             torch.npu.synchronize()
             import torch.distributed as dist
             dist.barrier(group)
@@ -46,6 +56,7 @@ class DispatchDomain:
         if self._closed: return
         import torch
         torch.npu.synchronize()
+        self.clock = self.mailboxes = None
         self.handle = None
         self.buffer = None
         self.descriptors = self.channels = None
@@ -101,7 +112,10 @@ def test(local_rank, args):
                 shared_weights = deep_gemm.transform_weights_for_mega_moe(
                     make_npu_fp8((2 * shared * i, h), 24000), make_npu_fp8((h, shared * i), 25000))
             with DispatchDomain(group, args.tilexr_install, args.tilexr_source / 'include',
-                                (e, capacity, k, h, i, shared), args.tilexr_domain + index, combine_urma) as domain:
+                                (e, capacity, k, h, i, shared), args.tilexr_domain + index, combine_urma,
+                                clock_align=args.clock_align, lead_us=args.clock_align_lead_us) as domain:
+                from megamoe_tilexr_timing import TileXRTiming
+                timing = TileXRTiming(domain, args, rank, (e, capacity, k, h, i, shared, clamp), weights, shared_weights, tokens)
                 views = domain.slice_inputs(domain.handle)
                 stats = torch.zeros(e // world, dtype=torch.int32, device='npu')
                 reference_stats = torch.zeros_like(stats)
@@ -115,14 +129,10 @@ def test(local_rank, args):
                         routing=args.routing, routing_seed=seed, num_ranks=world, rank_idx=rank)
                     for destination, value in zip(views[:4], (x, sf, routes, scores)): destination[:tokens].copy_(value)
                     if args.op_mode != 'full':
-                        from megamoe_tilexr_modes import run_mode
-                        mode_records.append(run_mode(domain, group, args,
-                            (e, capacity, k, h, i, shared, clamp), weights, shared_weights, tokens))
+                        mode_records.append(timing.partial(warmup=True))
                         continue
                     y = torch.empty((tokens, h), dtype=torch.bfloat16, device='npu')
-                    deep_gemm._C.fp8_fp4_mega_moe(y, *weights, *shared_weights, stats, domain.handle,
-                        domain.handle.buffer_ptrs, rank, capacity, e, k, h, i, shared,
-                        (1, 1, 32), 'swiglu', clamp, True, None, None, True, None, combine_urma, 0, None, False, None)
+                    timing.full(y, stats, combine_urma)
                     torch.npu.synchronize()
                     actual = y.cpu()
                     sent_rows = domain.handle.combine_urma_rows.cpu().tolist() if combine_urma else None
@@ -148,32 +158,14 @@ def test(local_rank, args):
                     dist.all_reduce(local_counts, group=group)
                     counts += local_counts
                     torch.testing.assert_close(stats.cpu(), counts.reshape(world, -1)[rank], rtol=0, atol=0)
-                phase_record = None
-                if args.dispatch_phase_dir is not None:
-                    from megamoe_tilexr_trace import export_trace
-                    phase = torch.zeros(deep_gemm._C.get_dispatch_phase_trace_shape(4096), dtype=torch.int64, device='npu')
-                    if args.op_mode == 'full':
-                        captured = torch.empty_like(y)
-                        deep_gemm._C.fp8_fp4_mega_moe(captured, *weights, *shared_weights,
-                            torch.zeros_like(stats), domain.handle, domain.handle.buffer_ptrs, rank,
-                            capacity, e, k, h, i, shared, (1, 1, 32), 'swiglu', clamp, True,
-                            None, None, True, None, combine_urma, 0, None, False, phase, 'full')
-                        torch.npu.synchronize()
-                        torch.testing.assert_close(captured.cpu(), actual, rtol=0, atol=0)
-                    else:
-                        from megamoe_tilexr_modes import run_mode
-                        run_mode(domain, group, args, (e, capacity, k, h, i, shared, clamp),
-                                 weights, shared_weights, tokens, phase_trace=phase)
-                    phase_record = export_trace(phase,
-                        args.dispatch_phase_dir / f'case{index:03d}_bs{tokens}' / f'rank{rank:04d}_dispatch_phase.npy', args.op_mode)
-                    phase = None
+                instrumentation = timing.collect(index, actual if args.op_mode == 'full' else None)
                 # borrowed views必须在销毁TileXR owner前释放。
                 views = destination = None
             if mode_records:
                 record = dict(rank=rank, world_size=world, tokens_per_rank=tokens, op_mode=args.op_mode,
                     dispatch='tilexr-udma-write', combine='tilexr-urma-v0' if combine_urma else 'mte',
                     rounds=args.tilexr_rounds, samples=mode_records, correctness='PASS', cleanup_completed=True)
-                record['phase_trace'] = phase_record
+                record.update(instrumentation)
                 records.append(record)
                 print(json.dumps(record), flush=True)
                 continue
@@ -181,7 +173,7 @@ def test(local_rank, args):
                           dispatch='tilexr-udma-write', combine='tilexr-urma-v0' if combine_urma else 'mte', rounds=args.tilexr_rounds,
                           mte_combine_reference='PASS' if combine_urma else 'NOT_RUN', urma_rows=sent_rows,
                           finite_output='PASS', repeated_output='PASS', expert_counts='PASS', cleanup_completed=True)
-            record['phase_trace'] = phase_record
+            record.update(instrumentation)
             records.append(record)
             print(json.dumps(record), flush=True)
         args.samples_dir.mkdir(parents=True, exist_ok=True)

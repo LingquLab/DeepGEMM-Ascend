@@ -116,6 +116,8 @@ static void __instantiate() {{
         workspace.dispatch_urma_post_only, workspace.dispatch_urma_first_block_mte, workspace.dispatch_urma_merge_payload,
         workspace.dispatch_urma_expert_segments, workspace.dispatch_urma_interleave_pull, workspace.dispatch_urma_prioritize_epilogue,
         workspace.dispatch_urma_pack_after_recv_counts);
+    if (args.timer != nullptr)
+        code = "#define DEEP_GEMM_DISPATCH_TIMER 1\n" + code;
     deep_jit::ascend::CompilerOptions options;
     options.extra_bisheng_flags.emplace_back("-std=c++17");
     if (not tilexr_include.empty()) {
@@ -146,11 +148,11 @@ static void __instantiate() {{
     if (trace_enabled) {
         jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
                     args.y.data_ptr(), args.cumulative_local_expert_recv_stats, weights, args.num_tokens,
-                    args.activation_clamp, sym_buffer, args.rms_weight, args.rms_eps, phase_trace, phase_trace_capacity);
+                    args.activation_clamp, sym_buffer, args.rms_weight, args.rms_eps, phase_trace, phase_trace_capacity, args.timer);
     } else {
         jit->launch(kernel, {.stream = stream, .num_blocks = kNumAICores},
                     args.y.data_ptr(), args.cumulative_local_expert_recv_stats, weights, args.num_tokens,
-                    args.activation_clamp, sym_buffer, args.rms_weight, args.rms_eps);
+                    args.activation_clamp, sym_buffer, args.rms_weight, args.rms_eps, args.timer);
     }
 }
 

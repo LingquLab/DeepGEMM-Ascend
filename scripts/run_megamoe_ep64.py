@@ -467,9 +467,12 @@ def main():
     if args.comm_backend == 'tilexr':
         modes = ('full', 'dispatch', 'combine', 'no-combine', 'no-dispatch', 'dispatch-combine') if args.dispatch_urma_write else ('full',)
         policies = ('auto', 'mte', 'urma-v0') if args.dispatch_urma_write else ('auto', 'mte')
-        if (restricted or args.op_mode not in modes or args.timer or args.clock_align or args.measure_timer or
-                args.measure_combine or args.combine_policy not in policies or args.urma_ports != 'auto'):
-            parser.error('TileXR后端需要普通SSH入口、支持的op-mode，timer和clock关闭')
+        if (restricted or args.op_mode not in modes or args.combine_policy not in policies or args.urma_ports != 'auto'):
+            parser.error('TileXR后端需要普通SSH入口、支持的op-mode和Combine策略')
+        if not args.dispatch_urma_write and (args.timer or args.clock_align or args.measure_timer or args.measure_combine):
+            parser.error('TileXR普通MTE adapter尚未接入timer/clock/正式计时，请显式使用Dispatch后端')
+        if args.dispatch_urma_write and args.align_mode not in ('at-first', 'every'):
+            parser.error('TileXR六模式都是单次融合launch，clock仅支持at-first/every')
         if args.dispatch_urma_write and args.low_latency != 1:
             parser.error('TileXR Dispatch六模式需要--LL 1')
         if (not args.tilexr_source or not args.tilexr_install or not args.tilexr_source.is_absolute() or
@@ -485,7 +488,7 @@ def main():
         parser.error('--measure-combine requires full/no-dispatch, --timer 1 and --measure-timer')
     if args.op_mode in FUSED_MODES and args.clock_align and args.align_mode not in ('at-first', 'every'):
         parser.error('融合 kernel 没有独立 dispatch/combine 边界；请使用 baseline 或通信 op-mode')
-    if args.op_mode not in FUSED_MODES and (args.timer or args.measure_timer):
+    if args.op_mode not in FUSED_MODES and (args.timer or args.measure_timer) and not (args.comm_backend == 'tilexr' and args.dispatch_urma_write):
         parser.error('分步模式使用 stream event 计时，不支持融合 timer/measure-timer')
     if restricted:
         if (args.clock_align != default_clock or args.clock_align_lead_us != 200000 or args.measure_timer or

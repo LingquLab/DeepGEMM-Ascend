@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <c_api/asc_simd.h>
+#include "native_timer.hpp"
 
 namespace deep_gemm::ep64_dispatch {
 
@@ -45,12 +46,18 @@ __aicore__ inline uint64_t phase_task_detail(uint32_t expert, uint32_t n_block) 
 // Each lane has one writer. The host reads the header and records after the kernel completes.
 template <bool kEnabled>
 struct PhaseTrace {
+    static constexpr bool kTimer = DEEP_GEMM_DISPATCH_TIMER;
+    NativeTimer<kTimer> timer;
     __gm__ uint64_t* lane = nullptr;
     uint64_t start = 0;
     uint32_t capacity = 0;
     uint32_t limit = 0;
     uint32_t count = 0;
     uint64_t dropped = 0;
+
+    __aicore__ inline void open_timer(__gm__ int64_t* buffer, uint32_t lane_idx) {
+        timer.open(buffer, lane_idx);
+    }
 
     __aicore__ inline void open(__gm__ uint64_t* buffer, uint32_t lane_idx, uint32_t lane_capacity) {
         if constexpr (kEnabled) {
@@ -61,13 +68,44 @@ struct PhaseTrace {
     }
 
     __aicore__ inline uint64_t now() const {
-        if constexpr (kEnabled)
+        if constexpr (kEnabled or kTimer)
             return static_cast<uint64_t>(asc_get_system_cycle());
         return 0;
     }
 
     __aicore__ inline void record(PhaseEvent event, uint64_t begin, uint64_t stop, uint64_t task = 0,
                                   uint64_t detail0 = 0, uint64_t detail1 = 0, uint64_t flags = 0) {
+        if constexpr (kTimer) {
+            using namespace AscendTimer;
+            switch (event) {
+                case PhaseEvent::MetadataBuild: timer.fixed(AIV_METADATA, begin, stop); break;
+                case PhaseEvent::MetadataWait: timer.fixed(AIC_METADATA_WAIT, begin, stop); break;
+                case PhaseEvent::CombineExitWait:
+                    if (timer.lane % 3 == 0) timer.fixed(AIC_END_SYNC, begin, stop);
+                    else timer.fixed(AIV_FINAL_CROSS_RANK_WAIT, begin, stop);
+                    break;
+                case PhaseEvent::CommDrain:
+                    if (timer.lane % 3 != 0) timer.fixed(AIV_OUTPUT_SYNC, begin, stop);
+                    break;
+                case PhaseEvent::Gmm1Issue: timer.dynamic(AIC_GMM1_ISSUE, begin, stop, detail0); break;
+                case PhaseEvent::Gmm2Issue: timer.dynamic(AIC_GMM2_ISSUE, begin, stop); break;
+                case PhaseEvent::SharedGmm1Issue: timer.dynamic(AIC_SHARED_GMM1_ISSUE, begin, stop); break;
+                case PhaseEvent::SharedGmm2Issue: timer.dynamic(AIC_SHARED_GMM2_ISSUE, begin, stop); break;
+                case PhaseEvent::DispatchWait: timer.dynamic(AIC_GMM1_WAIT, begin, stop); break;
+                case PhaseEvent::SwigluWait: timer.dynamic(AIC_GMM2_WAIT, begin, stop); break;
+                case PhaseEvent::DispatchRecordWait: timer.dynamic(AIV_DISPATCH_WAIT, begin, stop, task); break;
+                case PhaseEvent::DispatchIssue: timer.dynamic(AIV_DISPATCH_ISSUE, begin, stop, task, detail1); break;
+                case PhaseEvent::DispatchSync: timer.dynamic(AIV_DISPATCH_SYNC, begin, stop, task); break;
+                case PhaseEvent::SwigluIssue:
+                    timer.dynamic(flags ? AIV_SHARED_SWIGLU_ISSUE : AIV_SWIGLU_ISSUE, begin, stop); break;
+                case PhaseEvent::Gmm2FixSync:
+                    timer.dynamic(flags ? AIV_SHARED_GMM2_WAIT : AIV_COMBINE_WAIT, begin, stop); break;
+                case PhaseEvent::CombineIssue: timer.dynamic(AIV_COMBINE_ISSUE, begin, stop); break;
+                case PhaseEvent::ReduceOverlap:
+                case PhaseEvent::ReduceTail: timer.dynamic(AIV_REDUCE_ISSUE, begin, stop); break;
+                default: break;
+            }
+        }
         if constexpr (kEnabled) {
             if (count >= limit) {
                 ++ dropped;
@@ -132,7 +170,8 @@ struct PhaseTrace {
     }
 
     template <bool kLowLatency>
-    __aicore__ inline void close() const {
+    __aicore__ inline void close() {
+        timer.close();
         if constexpr (kEnabled) {
             const uint64_t stop = now();
             lane[0] = count;

@@ -741,7 +741,7 @@ if __name__ == '__main__':
         parser.error('--measure-combine requires full/no-dispatch, --timer-dir and --measure-timer')
     if args.op_mode in FUSED_MODES and args.clock_align and args.align_mode not in ('at-first', 'every'):
         parser.error('融合 kernel 没有独立 dispatch/combine 边界；请使用 baseline 或通信 op-mode')
-    if args.op_mode not in FUSED_MODES and (args.timer_dir or args.measure_timer):
+    if args.op_mode not in FUSED_MODES and (args.timer_dir or args.measure_timer) and not (args.comm_backend == 'tilexr' and args.dispatch_urma_write):
         parser.error('分步模式使用 stream event 计时，不支持融合 kernel 的 timer/measure-timer')
     if args.op_mode not in FUSED_MODES and (args.rms_norm or args.out_dtype != 'bfloat16'):
         parser.error('分步模式当前仅支持 BF16 输出，且不执行 RMSNorm')
@@ -757,7 +757,7 @@ if __name__ == '__main__':
     if args.dispatch_urma_write:
         if args.low_latency is not True:
             parser.error('--dispatch-urma-write requires --low-latency 1')
-        if args.profile_timer or args.timer_dir is not None:
+        if args.profile_timer or (args.timer_dir is not None and args.comm_backend != 'tilexr'):
             parser.error('--dispatch-urma-write uses --dispatch-phase-dir in place of the native timer')
     elif args.dispatch_phase_dir is not None:
         parser.error('--dispatch-phase-dir requires --dispatch-urma-write')

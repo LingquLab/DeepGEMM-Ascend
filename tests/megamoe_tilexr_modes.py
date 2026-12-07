@@ -1,0 +1,93 @@
+# Copyright (c) 2026, DeepGEMM Ascend contributors.
+"""裁剪模式的输入准备、单次被测调用和独立结果核对；准备不计入event区间。"""
+
+MODES = {
+    'dispatch': ('dispatch',),
+    'combine': ('combine',),
+    'no-combine': ('dispatch', 'gmm'),
+    'no-dispatch': ('gmm', 'combine'),
+    'dispatch-combine': ('dispatch', 'combine'),
+    'full': ('dispatch', 'gmm', 'combine'),
+}
+
+
+def run_mode(domain, group, args, config, weights, shared_weights, tokens):
+    import torch
+    import torch.distributed as dist
+    import deep_gemm
+
+    e, capacity, k, h, i, shared, clamp = config
+    mode = args.op_mode
+    phases = MODES[mode]
+    use_urma = args.combine_policy != 'mte'
+    run_dispatch, run_gmm, run_combine = (name in phases for name in ('dispatch', 'gmm', 'combine'))
+    state = deep_gemm._C._tilexr_stage_views(domain.handle, e, capacity, k, h, i, shared)
+    inputs = domain.slice_inputs(domain.handle)
+    rank, world = group.rank(), group.size()
+    shared_blocks = (tokens + 255) // 256 if shared else 0
+
+    def launch(which, output, stats, urma):
+        deep_gemm._C.fp8_fp4_mega_moe(output, *weights, *shared_weights, stats, domain.handle,
+            domain.handle.buffer_ptrs, rank, capacity, e, k, h, i, shared,
+            (1, 1, 32), 'swiglu', clamp, True, None, None, True, None, urma, 0, None, False, None, which)
+
+    result = None
+    # 第一遍触发被选模式JIT；第二遍才记录event，两个准备full都在event之外。
+    for measured in (False, True):
+        reference = torch.empty((tokens, h), dtype=torch.bfloat16, device='npu')
+        launch('full', reference, torch.zeros(e // world, dtype=torch.int32, device='npu'), use_urma)
+        torch.npu.synchronize()
+        counts = state['prefixes'][:, world - 1].cpu().tolist()
+        blocks = sum((count + 255) // 256 for count in counts)
+        overflow = torch.tensor([int(blocks > state['ring_blocks'])], dtype=torch.int32)
+        dist.all_reduce(overflow, op=dist.ReduceOp.MAX, group=group)
+        if overflow.item():
+            raise ValueError('裁剪模式准备数据超过ring容量，不能重放已被覆盖的输入；需增大ring后再验证')
+        # 对拍以同一Dispatch/GMM产生的有效工作区为参考；不冒充独立数学参考。
+        expected_x, expected_sf = inputs[8].clone(), inputs[9].clone()
+        expected_output = state['routed_output'].clone() if run_gmm and not run_combine else None
+        expected_metadata = state['source_metadata'].clone()
+        if not run_gmm:
+            state['routed_output'].fill_(1)
+            state['combine_input'].zero_()  # 模拟专家返回每route全1，shared输出为0。
+            if shared:
+                state['progress'][2, 0, 0, 0] = min(shared_blocks * (h // 256), 32)
+        if not run_dispatch:
+            state['count'].fill_(min(e // world, 32) * (1 << 24) + blocks)
+            state['progress'][0, shared_blocks:shared_blocks + blocks, :, 0].fill_(8)
+        stats = torch.zeros(e // world, dtype=torch.int32, device='npu')
+        output = torch.full_like(reference, float('nan'))
+        torch.npu.synchronize()
+        dist.barrier(group)
+        start = torch.npu.Event(enable_timing=True) if measured else None
+        end = torch.npu.Event(enable_timing=True) if measured else None
+        if measured: start.record()
+        launch(mode, output, stats, use_urma and run_combine)
+        if measured: end.record()
+        torch.npu.synchronize()
+        torch.testing.assert_close(inputs[8].view(torch.uint8), expected_x.view(torch.uint8), rtol=0, atol=0)
+        torch.testing.assert_close(inputs[9], expected_sf, rtol=0, atol=0)
+        torch.testing.assert_close(state['source_metadata'], expected_metadata, rtol=0, atol=0)
+        torch.testing.assert_close(stats.cpu(), torch.tensor(counts if run_dispatch else [0] * (e // world), dtype=torch.int32))
+        if run_combine:
+            expected = reference if run_gmm else torch.full_like(output, k)
+            torch.testing.assert_close(output, expected, rtol=0, atol=0)
+        else:
+            assert torch.isnan(output.float()).all(), 'no-combine不得执行最终Combine reduction'
+            if expected_output is not None:
+                torch.testing.assert_close(state['routed_output'], expected_output, rtol=0, atol=0)
+        rows = domain.handle.combine_urma_rows.cpu().tolist() if use_urma and run_combine else None
+        if rows is not None:
+            routes = inputs[2][:tokens].cpu()
+            local_counts = torch.bincount(routes.flatten(), minlength=e).to(torch.int32)
+            all_counts = [torch.empty_like(local_counts) for _ in range(world)]
+            dist.all_gather(all_counts, local_counts, group=group)
+            selection = slice(rank * (e // world), (rank + 1) * (e // world))
+            expected_rows = sum(int(row[selection].sum()) for source, row in enumerate(all_counts)
+                                if source // 8 != rank // 8)
+            assert sum(rows) == expected_rows, (rank, rows, expected_rows)
+        if measured:
+            result = dict(op_mode=mode, executed_stages=list(phases), correctness='PASS',
+                          preparation='full-outside-measurement', duration_us=start.elapsed_time(end) * 1000,
+                          urma_rows=rows, output_reference='full' if run_gmm else 'per-route-ones')
+    return result

@@ -735,7 +735,7 @@ if __name__ == '__main__':
         validate(args, parser)
     if args.urma_ports != 'auto' and (args.combine_policy != 'urma-v0' or args.op_mode not in FUSED_MODES):
         parser.error('--urma-ports 6/6+2 需要 full/no-dispatch 与 --combine-policy urma-v0')
-    if args.combine_policy == 'urma-v0' and args.op_mode not in FUSED_MODES:
+    if args.combine_policy == 'urma-v0' and args.op_mode not in FUSED_MODES and args.comm_backend != 'tilexr':
         parser.error('--combine-policy urma-v0 仅用于 full/no-dispatch 融合路径')
     if args.measure_combine and (args.op_mode not in FUSED_MODES or not args.timer_dir or not args.measure_timer):
         parser.error('--measure-combine requires full/no-dispatch, --timer-dir and --measure-timer')
@@ -752,6 +752,8 @@ if __name__ == '__main__':
     if args.timer_warmups < 0:
         parser.error('--timer-warmups must be non-negative')
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'
+    if args.op_mode == 'no-combine' and not (args.comm_backend == 'tilexr' and args.dispatch_urma_write):
+        parser.error('no-combine需要TileXR Dispatch后端')
     if args.dispatch_urma_write:
         if args.low_latency is not True:
             parser.error('--dispatch-urma-write requires --low-latency 1')

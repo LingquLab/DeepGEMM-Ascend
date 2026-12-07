@@ -82,7 +82,7 @@ def prepare_code(args, output):
         # Catch a worker ABI/environment mismatch before any rank enters the collective.
         check_import = ('import pathlib, deep_gemm; '
                         'assert pathlib.Path(deep_gemm._C.__file__).resolve().parent == pathlib.Path.cwd() / "deep_gemm"')
-        if args.op_mode not in FUSED_MODES:
+        if args.comm_backend != 'tilexr' and args.op_mode not in FUSED_MODES:
             check_import += '; import deep_ep; assert hasattr(deep_ep, "EPBuffer"), "需要提供 EPBuffer 的 DeepEP-Ascend"'
         check = (f'cd {shlex.quote(str(snapshot))} && ' + 'export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" && '
                  + shlex.join([args.python, '-c', check_import]))
@@ -128,6 +128,8 @@ def launch(args, output, code):
                          '--tilexr-install', str(args.tilexr_install),
                          '--tilexr-domain', str(args.tilexr_domain),
                          '--tilexr-rounds', str(args.tilexr_rounds), '--skip-prof']
+                if args.dispatch_urma_write:
+                    test.append('--dispatch-urma-write')
             if args.urma_ports != 'auto':
                 test += ['--urma-ports', args.urma_ports]
             if os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
@@ -447,22 +449,31 @@ def main():
         parser.set_defaults(clock_align=default_clock)
     parser.add_argument('--comm-backend', choices=('hccl', 'tilexr'), default='hccl',
                         help='通信域后端，默认hccl；tilexr使用TileXR memory domain运行完整融合算子')
+    parser.add_argument('--dispatch-urma-write', action='store_true',
+                        help='默认关闭；TileXR使用PR3 URMA WRITE Dispatch，并支持六种op-mode')
     parser.add_argument('--tilexr-source', type=Path, help='所有节点一致的TileXR PR268源码绝对路径')
     parser.add_argument('--tilexr-install', type=Path, help='与当前候选头文件匹配的TileXR安装绝对路径')
     parser.add_argument('--tilexr-domain', type=int, default=40, help='TileXR起始通信域，默认40')
     parser.add_argument('--tilexr-rounds', type=int, default=3, help='TileXR复用校验轮数，默认3，至少3')
     args = parser.parse_args()
+    if args.dispatch_urma_write and args.comm_backend != 'tilexr':
+        parser.error('此launcher的--dispatch-urma-write仅支持TileXR')
     if args.comm_backend == 'tilexr':
-        if (restricted or args.op_mode != 'full' or args.timer or args.clock_align or args.measure_timer or
-                args.measure_combine or args.combine_policy not in ('auto', 'mte') or args.urma_ports != 'auto'):
-            parser.error('TileXR后端只支持普通SSH入口、full/MTE，timer和clock关闭')
+        modes = ('full', 'dispatch', 'combine', 'no-combine', 'no-dispatch', 'dispatch-combine') if args.dispatch_urma_write else ('full',)
+        policies = ('auto', 'mte', 'urma-v0') if args.dispatch_urma_write else ('auto', 'mte')
+        if (restricted or args.op_mode not in modes or args.timer or args.clock_align or args.measure_timer or
+                args.measure_combine or args.combine_policy not in policies or args.urma_ports != 'auto'):
+            parser.error('TileXR后端需要普通SSH入口、支持的op-mode，timer和clock关闭')
+        if args.dispatch_urma_write and args.low_latency != 1:
+            parser.error('TileXR Dispatch六模式需要--LL 1')
         if (not args.tilexr_source or not args.tilexr_install or not args.tilexr_source.is_absolute() or
                 not args.tilexr_install.is_absolute() or args.tilexr_rounds < 3 or
                 not 1 <= args.tilexr_domain <= 65536 - len(args.num_tokens) - args.port):
             parser.error('TileXR需要源码/安装绝对路径、至少3轮和有效通信域')
     if args.urma_ports != 'auto' and (args.combine_policy != 'urma-v0' or args.op_mode not in FUSED_MODES):
         parser.error('--urma-ports 6/6+2 需要 full/no-dispatch 与 --combine-policy urma-v0')
-    if args.combine_policy == 'urma-v0' and (args.op_mode not in FUSED_MODES or args.low_latency != 1):
+    if args.combine_policy == 'urma-v0' and (args.low_latency != 1 or
+            (args.op_mode not in FUSED_MODES and not (args.comm_backend == 'tilexr' and args.dispatch_urma_write))):
         parser.error('--combine-policy urma-v0 要求 full/no-dispatch 和 --LL 1')
     if args.measure_combine and (args.op_mode not in FUSED_MODES or args.timer != 1 or not args.measure_timer):
         parser.error('--measure-combine requires full/no-dispatch, --timer 1 and --measure-timer')

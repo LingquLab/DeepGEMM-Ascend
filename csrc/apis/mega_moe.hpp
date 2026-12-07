@@ -257,7 +257,8 @@ static void fp8_fp4_mega_moe(
     bool combine_urma, uint32_t pod_union_sync,
     const std::function<void()>& before_launch,
     bool no_dispatch,
-    const std::optional<torch::Tensor>& dispatch_phase_trace
+    const std::optional<torch::Tensor>& dispatch_phase_trace,
+    const std::string& tilexr_op_mode
 ) {
     // Config checks
     TORCH_CHECK(!no_dispatch || pod_union_sync == 0,
@@ -274,6 +275,12 @@ static void fp8_fp4_mega_moe(
     const auto requested = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
                                          hidden, intermediate_hidden, num_shared_experts, pod_union_sync);
     const bool dispatch = handle.dispatch_urma_write;
+    const std::vector<std::string> modes{"full", "dispatch", "combine", "no-combine", "no-dispatch", "dispatch-combine"};
+    const auto mode = std::find(modes.begin(), modes.end(), tilexr_op_mode);
+    TORCH_CHECK(mode != modes.end(), "Unknown TileXR op-mode");
+    const auto mode_index = static_cast<uint32_t>(mode - modes.begin());
+    TORCH_CHECK(mode_index == 0 or (dispatch and handle.tilexr_channels != nullptr),
+                "裁剪模式需要TileXR Dispatch工作区");
     DJ_HOST_ASSERT(not dispatch or (low_latency.value_or(false) and (not combine_urma or handle.tilexr_combine_channels != nullptr) and
                                    pod_union_sync == 0 and not timer.has_value()),
                    "Dispatch URMA requires LL1, prepared TileXR URMA or MTE Combine, no POD Union and no timer");
@@ -403,6 +410,7 @@ static void fp8_fp4_mega_moe(
         .urma_port_mode = combine_urma and handle.tilexr_combine_channels == nullptr ? handle.allocation->urma->port_mode : 0,
         .before_launch = before_launch,
         .no_dispatch = no_dispatch,
+        .tilexr_op_mode = mode_index,
     };
     if (dispatch) {
         if (handle.tilexr_channels != nullptr) {
@@ -490,6 +498,28 @@ static void register_apis(py::module_& m) {
             w.config.get_num_ring_blocks());
     });
     m.def("get_dispatch_phase_trace_shape", &get_dispatch_phase_trace_shape, py::arg("record_capacity") = 4096);
+    m.def("_tilexr_stage_views", [](SymmBuffer& handle, uint32_t experts, uint32_t capacity,
+            uint32_t topk, uint32_t hidden, uint32_t intermediate, uint32_t shared) {
+        TORCH_CHECK(handle.tilexr_channels != nullptr, "需要TileXR Dispatch工作区");
+        const auto ranks = static_cast<uint32_t>(handle.buffer_ptrs.size());
+        const auto w = handle.get_dispatch_workspace(get_workspace(ranks, experts, capacity, topk, hidden, intermediate, shared, 0).config);
+        const auto& b = handle.buffer;
+        py::dict views;
+        views["prefixes"] = slice_buffer(b, w.expert_src_m_end.offset,
+            {experts / ranks, w.config.src_m_end_gm_stride}, torch::kInt32);
+        views["count"] = slice_buffer(b, w.routed_m_block_count.offset, {1}, torch::kInt32);
+        views["progress"] = slice_buffer(b, w.progress.blocks.offset,
+            {ep64_dispatch::layout::kNumProgressStages, w.num_max_progress_blocks,
+             ep64_dispatch::layout::kNumProgressShards, kL2SectorBytes / sizeof(uint32_t)}, torch::kInt32);
+        views["routed_output"] = slice_buffer(b, w.routed.output.offset,
+            {w.config.num_ring_rows, hidden}, torch::kBFloat16);
+        views["combine_input"] = slice_buffer(b, w.combine_input.offset,
+            {(topk + (shared > 0)) * capacity, hidden}, torch::kBFloat16);
+        views["source_metadata"] = slice_buffer(b, w.routed.src_metadata.offset,
+            {w.config.num_full_pool_rows}, torch::kInt32);
+        views["ring_blocks"] = w.config.get_num_ring_blocks();
+        return views;
+    });
     m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe,
           py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
           py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),
@@ -500,7 +530,8 @@ static void register_apis(py::module_& m) {
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
           py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
           py::arg("timer") = py::none(), py::arg("combine_urma") = false, py::arg("pod_union_sync") = 0,
-          py::arg("before_launch") = nullptr, py::arg("no_dispatch") = false, py::arg("dispatch_phase_trace") = py::none());
+          py::arg("before_launch") = nullptr, py::arg("no_dispatch") = false, py::arg("dispatch_phase_trace") = py::none(),
+          py::arg("tilexr_op_mode") = "full");
 }
 
 } // namespace deep_gemm::mega_moe

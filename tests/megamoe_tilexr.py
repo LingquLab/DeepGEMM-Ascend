@@ -1,7 +1,9 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
 # 使用 TileXR memory domain 执行完整 MegaMoE；Gloo 仅负责 CPU 控制与计数校验。
 from datetime import timedelta
+from functools import cache
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -155,10 +157,19 @@ def verify(args, output):
     print(f'TileXR full: {world} ranks × {len(args.num_tokens)} configs verified; {output}', flush=True)
 
 
+@cache
+def _original_combine_policy():
+    # 控制器可用无torch/_C的Python；直接加载当前仓库的纯策略文件，不触发包初始化。
+    path = Path(__file__).resolve().parents[1] / 'deep_gemm/mega/pod_union_policy.py'
+    spec = importlib.util.spec_from_file_location('_tilexr_original_combine_policy', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.select_pod_union_flash_policy
+
+
 def dispatch_combine_policy(args, config, world):
-    from deep_gemm.mega.pod_union_policy import select_pod_union_flash_policy
     (hidden, intermediate), experts, topk, tokens, shared, _, _ = config
-    policy = select_pod_union_flash_policy(
+    policy = _original_combine_policy()(
         tokens, ep=world, local_ranks=args.num_processes, hidden=hidden,
         intermediate_hidden=intermediate, experts=experts, topk=topk, shared=shared,
         low_latency=args.low_latency, force_mte=args.combine_policy == 'mte',

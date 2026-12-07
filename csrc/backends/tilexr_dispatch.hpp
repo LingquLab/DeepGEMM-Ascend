@@ -29,9 +29,20 @@ static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, 
     std::vector<int64_t> peers;
     for (uint32_t r = 0; r < 16; ++r) peers.push_back(reinterpret_cast<int64_t>(args->peers[r]) + payload_offset);
     std::vector<ep64_dispatch::TileXRChannel> descriptions;
+    struct Info { uint32_t count; uint64_t sq, rq, scq, rcq, mem; };
+    struct RemoteMemory { bool valid; uint32_t jetty:2; uint8_t hint; uint32_t tpn, tid, token, len; uint64_t addr, eid; };
+    Info info{};
+    DJ_ACL_CHECK(aclrtMemcpy(&info, sizeof(info), args->udma, sizeof(info), ACL_MEMCPY_DEVICE_TO_HOST));
+    DJ_HOST_ASSERT(info.count >= 15 and info.mem != 0);
     for (uint32_t peer = 0; peer < 16; ++peer) {
         if (peer == rank) continue;
-        descriptions.push_back({reinterpret_cast<uint64_t>(args->udma), static_cast<uint64_t>(peers[peer]),
+        const auto qp = static_cast<uint32_t>(descriptions.size());
+        RemoteMemory remote{};
+        const auto remote_ptr = reinterpret_cast<void*>(info.mem + (peer * info.count + qp) * sizeof(RemoteMemory));
+        DJ_ACL_CHECK(aclrtMemcpy(&remote, sizeof(remote), remote_ptr, sizeof(remote), ACL_MEMCPY_DEVICE_TO_HOST));
+        DJ_HOST_ASSERT(remote.addr != 0 and bytes + payload_offset <= remote.len,
+                       "TileXR remote registration does not cover Dispatch workspace");
+        descriptions.push_back({reinterpret_cast<uint64_t>(args->udma), remote.addr + payload_offset,
                                 bytes, peer, static_cast<uint32_t>(descriptions.size())});
     }
     int32_t device_idx;

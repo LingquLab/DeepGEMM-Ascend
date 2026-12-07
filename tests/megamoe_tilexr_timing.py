@@ -96,8 +96,8 @@ class TileXRTiming:
                     alignment, before = cm.__enter__()
                     return output, stats, cm, alignment, before
 
-                def launch(context):
-                    self.raw_full(context[0], context[1], self.domain.combine_urma, timer=self.timer)
+                def launch(context, ready):
+                    self.raw_full(context[0], context[1], self.domain.combine_urma, timer=self.timer, before=ready)
 
                 def after(context, _):
                     context[2].__exit__(None, None, None)
@@ -109,7 +109,7 @@ class TileXRTiming:
                         combine_samples.append(collect_combine_sample(self.timer, rank))
 
                 measurement = sample_launch(launch, prepare=prepare, before_launch=lambda context: context[4](),
-                                            after_launch=after)
+                                            after_launch=after, defer_ready=True)
                 if args.measure_combine:
                     combine_samples = combine_samples[WARMUPS:]
             else:

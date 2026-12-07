@@ -31,25 +31,25 @@
 | 能力/参数 | 原生旧入口 | PR2 TileXR MTE | PR3 TileXR URMA |
 | --- | --- | --- | --- |
 | `--timer 0`关闭原生打点 | 已测试；普通full仍可做PMU采样 | 已测试：仅功能测试 | 已测试：full；不等于30轮PMU采样 |
-| `--timer 1` / worker `--timer-dir` | 已测试：原生timer v4接口；部分归档为旧v3数据 | 不支持 | 不支持 |
-| `--timer-warmups`及第11次trace导出 | 已测试：原生默认10次准备 | 不支持 | 不支持 |
+| `--timer 1` / worker `--timer-dir` | 已测试：原生timer v4接口；部分归档为旧v3数据 | 不支持 | 已测试：full timer-only及三开；dispatch三开已测试未通过clock deadline；其余四模式没测试已实现 |
+| `--timer-warmups`及第11次trace导出 | 已测试：原生默认10次准备 | 不支持 | 已测试：full默认10预热＋第11次导出；其余模式/非默认预热没测试已实现 |
 | worker `--profile-timer`每个profiling sample打点 | 没测试已实现：原生普通kernel | 不支持 | 不支持 |
-| `--measure-timer` 10预热＋30轮task PMU | 已测试：原生full/no-dispatch | 不支持 | 不支持 |
-| `--measure-combine`原生combine包络 | 已测试：需timer1＋measure-timer | 不支持 | 不支持 |
-| 原生v4 timer CSV/JSON | 已测试：原生路径；旧归档版本另标 | 不支持 | 不支持 |
-| 原生逐事件GM timer | 已测试：沿用原生GM timer | 不支持 | 不支持 |
+| `--measure-timer` 10预热＋30轮 | 已测试：原生full/no-dispatch，task PMU | 不支持 | 已测试：full四种timer/clock组合，stream event；五裁剪模式没测试已实现，不等于task PMU |
+| `--measure-combine`原生combine包络 | 已测试：需timer1＋measure-timer | 不支持 | 已测试：full timer-only与三开；no-dispatch没测试已实现；均要求timer1＋measure-timer |
+| 原生v4 timer CSV/JSON | 已测试：原生路径；旧归档版本另标 | 不支持 | 已测试：full timer-only 16rank原解码器、CSV/Perfetto JSON；其余组合见上 |
+| 原生逐事件GM timer | 已测试：沿用原生GM timer | 不支持 | 已测试：full timer-only直接GM写入；其他模式没测试已实现；尚缺细分sched/final-reduce poll槽 |
 | Recorder新打点 | 不支持：本PR不引入Recorder | 不支持 | 不支持 |
 | `--clock-align 0`关闭对齐 | 已测试 | 已测试 | 已测试：full |
-| `--clock-align 1`校准＋sleep-until-tick | 已测试：原生16p/32p/64p历史记录 | 不支持 | 不支持 |
-| `--align-mode at-first/every` | 已测试：融合launch前；不是kernel内部阶段屏障 | 不支持 | 不支持 |
+| `--clock-align 1`校准＋sleep-until-tick | 已测试：原生16p/32p/64p历史记录 | 不支持 | 已测试：full timer0及timer1三开、30轮；TileXR尾部mailbox＋Gloo CPU、不建HCCL；dispatch三开已测试未通过deadline，其余四模式没测试已实现 |
+| `--align-mode at-first/every` | 已测试：融合launch前；不是kernel内部阶段屏障 | 不支持 | 已测试：full at-first及every三开；其余模式没测试已实现，不提供内部阶段屏障 |
 | `--align-mode dispatch/combine/dispatch-combine` | 已测试：DeepEP分步API边界 | 不支持 | 不支持 |
-| `--clock-align-lead-us`非默认值 | 没测试已实现：默认200000us已有测试 | 不支持 | 不支持 |
-| 共同rank0时间坐标、offset/release校验 | 已测试：原生clock路径 | 不支持 | 不支持 |
+| `--clock-align-lead-us`非默认值 | 没测试已实现：默认200000us已有测试 | 不支持 | 没测试已实现：复用1000～10000000us约束，默认200000us |
+| 共同rank0时间坐标、offset/release校验 | 已测试：原生clock路径 | 不支持 | 已测试：full含native timer＋clock＋phase共同导出；原始cycle保留rank本地值，另附rank0映射 |
 | worker `--dispatch-phase-dir`原始阶段NPY | 没测试已实现：仅原生Hcomm URMA Dispatch EP64实验；不同于timer | 不支持 | 已测试：六模式，每模式16份NPY/JSON，无丢失 |
 | TileXR六模式设备phase trace / `--dispatch-phase-trace` | 不支持 | 不支持 | 已测试：六模式原始launcher端到端，默认关闭/显式开启 |
 | 常规msprof kernel CSV采样 | 已测试：原生路径 | 不支持：adapter功能测试不采集 | 不支持：当前不采集 |
 | 每step stream-event计时 | 已测试：原生DeepEP分步 | 不支持 | 已测试：五种裁剪模式，准备与JIT在event外；仅功能轮次 |
-| 30轮逐rank极差、最慢rank、P50/P95/P99 | 已测试：原生PMU/分步汇总 | 不支持 | 不支持：当前仅功能轮次/event原始值，无正式分布 |
+| 30轮逐rank极差、最慢rank、P50/P95/P99 | 已测试：原生PMU/分步汇总 | 不支持 | 已测试：full四种timer/clock组合的10+30配对，tilexr_distributions.json；五裁剪模式没测试已实现 |
 | 独立每peer带宽、并发链路测量 | 不支持 | 不支持 | 不支持 |
 
 ## 配置范围、正确性和生命周期
@@ -101,9 +101,15 @@
 - PR2 MTE路径：[16p解析及六档验证](megamoe-tilexr.md)。
 - PR3 URMA full：候选 `0076e67`；运行 `dispatch16-20261207-145357`，16rank×3轮，两节点exit0，MTE Combine精确对拍、每rank96行、前后16卡idle。仅BS32功能结论，无本轮性能数值。
 - 五裁剪模式首轮并行实测：固定候选 `2208004`，运行 `mode-matrix-20261207-161514`。24/27测dispatch与no-combine，21/22测combine与no-dispatch，23/28测dispatch-combine；各模式16rank×3轮。dispatch、combine、no-dispatch、dispatch-combine两端exit0、48份sample/模式；no-combine两端exit1，routed_output精确对拍约25%不一致。所有组后查idle。
-- phase trace候选 `3ef3b5b`：六个trace kernel编译通过；`mode-matrix-20261207-162942`与`mode-matrix-20261207-163302`的full、dispatch、combine、no-dispatch、dispatch-combine各16rank×3轮及额外trace通过，合计80份原始NPY与JSON、无丢失记录、后查idle。no-combine完整入口另由下述5e18c35通过。原生GM timer和clock仍不支持，phase trace不代替timer。
+- phase trace候选 `3ef3b5b`：六个trace kernel编译通过；`mode-matrix-20261207-162942`与`mode-matrix-20261207-163302`的full、dispatch、combine、no-dispatch、dispatch-combine各16rank×3轮及额外trace通过，合计80份原始NPY与JSON、无丢失记录、后查idle。no-combine完整入口另由下述5e18c35通过。该历史候选不支持原生GM timer和clock，后续已另行接通；phase trace不代替timer。
 - 配置扩展候选 `9f3ab4a`：`mode-matrix-20261207-163720`，23/28双机full的balanced BS64/128/256/512/1024、uniform/skew BS32均两端exit0、每档16rank×3轮，精确MTE对照、计数及发送行数通过，各次后查idle。没有裁剪模式大BS或正式性能结论。
 - `no-combine`诊断：旧参考full末态routed/shared源区快照与真实消费值不一致，原因未确定；`3f9d5f8`改用full实际逐route送达值及最终输出零容差核对，worker16rank×3轮与trace通过，但控制器汇总因错误导入运行环境失败。`5e18c35`已修正纯策略导入并完成以下完整入口回归；失败记录保留，不将源快照差异描述为已归因。
 - 原始launcher复测：`5e18c35`、`mode-matrix-20261207-165141/24-27`，显式urma-v0的no-combine/full均exit0，rank结果16/16、每rank3轮、trace16/16且complete、实际backend为tilexr-urma-v0、前后16卡idle。另一组23/28启动前发现占用，未启动新rank，不算该组通过。
 - auto六模式：`5e18c35`、`mode-matrix-20261207-165553/24-27`，全部通过原始launcher、16rank×3轮及额外trace；每模式汇总均为 `combine_policy=auto`、`combine_backends=[mte]`，前后16卡idle、无超时强杀。测试结束后本轮lease退出；随后发现其他PR16任务接续占用，未干预。
 - [紧凑验证结果](megamoe/results/tilexr-op-modes-16p-validation.json)：包含上述16组成功运行、320份rank/config记录及208份完整trace对应的固定候选、入口和远端路径，不包含正式性能数值。最新相关CPU检查20项通过，独立审阅通过。
+- 新计时适配：`8823e63`、`timing-matrix-20261207-174528`，24/27 full timer1/clock0/phase0与21/22 full timer0/clock1/phase1均原始launcher exit0、16rank×3轮及额外捕获通过，前后16卡idle。timer导出16份CSV/JSON；phase导出16份NPY/JSON并有rank0映射。Host扩展和六模式timer-only/timer＋phase共12份设备产物编译通过。
+- 正式计时候选 `3c103a0`：`timing-matrix-20261207-175132/21-22/full-c1t0`的10预热＋30正式、480样本、放行及配对汇总通过，前后16卡idle；24/27 full-c0t0主体通过，但后查发现其他64p任务占用，整项收尾不通过，不用作性能结论。
+- 同候选full timer1/clock1/phase1/every/measure-combine曾失败：Gloo报`8 vs 0` collective size mismatch，其他rank的TileXR socket随之断开；设备后查idle，原因未定位，不能归因为资源冲突。真实ClockAlign CPU gather的16rank/54次相同collective序列检查通过（不使用NPU）。后续`5572aee`的`timing-matrix-20261207-182036/21-22/all-diagnostic`及无诊断hook的`timing-matrix-20261207-182447/21-22/full-all`均通过；历史错误仍未归因，不宣称已修复。
+- `5572aee`、`timing-matrix-20261207-182447`：24/27的full-c0t0、full-c0t1和21/22的full-c1t0、full-all均exit0、每组16rank×30正式轮（480样本）、前后idle；timer1两组包含原生Combine包络。其后dispatch-all与full-auto在启动worker前因远端stage目录同分钟重名失败，未作为算子失败；`2d4de92`增加TileXR运行UUID并以双控制器CPU回归覆盖该碰撞。后续补测结果见下。
+- `2d4de92`、`timing-matrix-20261207-183700`：dispatch三开在捕获阶段报rank6错过clock deadline，退出1且后查idle，未进入30轮通过统计；JIT已在clock callback之前，尚无证据将此次deadline归因于编译或占用。full-auto（MTE、lead300000）主体和16rank汇总退出0，但后查两机busy、归属未确认，整项不计通过。其余四裁剪模式未启动新计时实测。
+- 按用户要求暂停后续NPU测试，先交付代码与CPU检查；实际使用的21/22/24/27已只读确认没有本轮worker或lease进程。最新37项CPU检查通过；[计时验证归档](megamoe/results/tilexr-timing-validation.json)含6组完整成功记录、其中4组正式采样共1920个rank样本，以及失败/不完整运行边界。正式分布由逐rank数据独立重算并与launcher汇总逐项一致；本轮不是性能收益对比。已归档运行目录约1.17GiB，共享盘剩余约283.7TiB（回收时快照）。

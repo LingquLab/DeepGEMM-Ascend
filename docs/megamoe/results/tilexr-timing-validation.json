@@ -1,0 +1,1543 @@
+{
+  "purpose": "timing capability validation; not a controlled performance comparison",
+  "complete": false,
+  "model": {
+    "ep": 16,
+    "local_ranks": 8,
+    "tokens_per_rank": 32,
+    "hidden": 5120,
+    "intermediate": 2304,
+    "experts": 384,
+    "topk": 6,
+    "shared": 1,
+    "routing": "balanced",
+    "output": "bf16",
+    "low_latency": 1
+  },
+  "communication": {
+    "input_bytes_per_token": 5280,
+    "combine_bytes_per_route": 10240,
+    "metadata": "separate; not counted as input payload",
+    "ccu_payload": "not applicable",
+    "aiv_launched_per_rank": 64,
+    "aic_launched_per_rank": 32,
+    "combine_sender_lanes": 32,
+    "dispatch_peer_owners": 15,
+    "active_lane_counts": "not collected; roles overlap",
+    "ccu_loop_ms_bank": "not applicable",
+    "per_peer_bandwidth": "not collected",
+    "route_topology": "balanced routing implies 15 peers/rank including 8 cross-host; 120 unordered pairs/240 directions, cross-host 64 pairs/128 directions; per-peer counters and instantaneous concurrency not collected",
+    "direction": "both sides issue in the same iteration; not an isolated unidirectional bandwidth test"
+  },
+  "runs": [
+    {
+      "candidate": "8823e6376cb7a40c67686c58adc3548b872a127c",
+      "hosts": [
+        24,
+        27
+      ],
+      "case": "timer-only",
+      "flags": {
+        "timer": 1,
+        "clock": 0,
+        "phase": 0,
+        "measure": 0,
+        "combine": 0
+      },
+      "ranks": 16,
+      "exit_code": 0,
+      "postflight_idle": true,
+      "evidence_path": "/mnt/weight/c00996840/ai/tmp/tilexr-pr268-pr1-20261207/timing-matrix-20261207-174528/24-27/timer-only/megamoe_ep16_timer1_12071746",
+      "timer_records": 16,
+      "phase_records": 0,
+      "clock_records": 0,
+      "timer_families": [
+        "AIC_END_SYNC",
+        "AIC_GMM1_ISSUE",
+        "AIC_GMM1_WAIT",
+        "AIC_GMM2_ISSUE",
+        "AIC_GMM2_WAIT",
+        "AIC_METADATA_WAIT",
+        "AIC_SHARED_GMM1_ISSUE",
+        "AIC_SHARED_GMM2_ISSUE",
+        "AIV_COMBINE_ISSUE",
+        "AIV_COMBINE_WAIT",
+        "AIV_DISPATCH_ISSUE",
+        "AIV_DISPATCH_SYNC",
+        "AIV_DISPATCH_WAIT",
+        "AIV_GMM1_PROLOGUE_ISSUE",
+        "AIV_GMM2_PROLOGUE_ISSUE",
+        "AIV_METADATA",
+        "AIV_OUTPUT_SYNC",
+        "AIV_REDUCE_ISSUE",
+        "AIV_SHARED_GMM2_WAIT",
+        "AIV_SHARED_SWIGLU_ISSUE",
+        "AIV_SWIGLU_ISSUE",
+        "KERNEL_TIMING"
+      ]
+    },
+    {
+      "candidate": "8823e6376cb7a40c67686c58adc3548b872a127c",
+      "hosts": [
+        21,
+        22
+      ],
+      "case": "clock-phase",
+      "flags": {
+        "timer": 0,
+        "clock": 1,
+        "phase": 1,
+        "measure": 0,
+        "combine": 0
+      },
+      "ranks": 16,
+      "exit_code": 0,
+      "postflight_idle": true,
+      "evidence_path": "/mnt/weight/c00996840/ai/tmp/tilexr-pr268-pr1-20261207/timing-matrix-20261207-174528/21-22/clock-phase/megamoe_ep16_timer0_12071745",
+      "timer_records": 0,
+      "phase_records": 16,
+      "clock_records": 16
+    },
+    {
+      "candidate": "5572aeebf951374f5df32d1e50fc278d44b27266",
+      "hosts": [
+        24,
+        27
+      ],
+      "case": "full-c0t0",
+      "flags": {
+        "timer": 0,
+        "clock": 0,
+        "phase": 0,
+        "measure": 1,
+        "combine": 0
+      },
+      "ranks": 16,
+      "exit_code": 0,
+      "postflight_idle": true,
+      "evidence_path": "/mnt/weight/c00996840/ai/tmp/tilexr-pr268-pr1-20261207/timing-matrix-20261207-182447/24-27/full-c0t0/megamoe_ep16_timer0_12071826",
+      "timer_records": 0,
+      "phase_records": 0,
+      "clock_records": 0,
+      "distribution": {
+        "timing": "npu_stream_event",
+        "ranks": 16,
+        "warmups": 10,
+        "measured": 30,
+        "iterations": [
+          {
+            "iteration": 1,
+            "min_us": 328.29099893569946,
+            "max_us": 544.7250008583069,
+            "range_us": 216.43400192260742,
+            "fastest_rank": 1,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 2,
+            "min_us": 334.09398794174194,
+            "max_us": 736.0649704933167,
+            "range_us": 401.9709825515747,
+            "fastest_rank": 2,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 3,
+            "min_us": 320.3279972076416,
+            "max_us": 501.151978969574,
+            "range_us": 180.82398176193237,
+            "fastest_rank": 4,
+            "slowest_rank": 6
+          },
+          {
+            "iteration": 4,
+            "min_us": 340.76300263404846,
+            "max_us": 689.4389986991882,
+            "range_us": 348.67599606513977,
+            "fastest_rank": 7,
+            "slowest_rank": 14
+          },
+          {
+            "iteration": 5,
+            "min_us": 359.2199981212616,
+            "max_us": 560.4010224342346,
+            "range_us": 201.18102431297302,
+            "fastest_rank": 7,
+            "slowest_rank": 11
+          },
+          {
+            "iteration": 6,
+            "min_us": 325.39498805999756,
+            "max_us": 580.3200006484985,
+            "range_us": 254.92501258850098,
+            "fastest_rank": 3,
+            "slowest_rank": 13
+          },
+          {
+            "iteration": 7,
+            "min_us": 320.2489912509918,
+            "max_us": 545.7670092582703,
+            "range_us": 225.51801800727844,
+            "fastest_rank": 1,
+            "slowest_rank": 6
+          },
+          {
+            "iteration": 8,
+            "min_us": 328.86600494384766,
+            "max_us": 578.935980796814,
+            "range_us": 250.0699758529663,
+            "fastest_rank": 1,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 9,
+            "min_us": 338.94601464271545,
+            "max_us": 665.1780009269714,
+            "range_us": 326.231986284256,
+            "fastest_rank": 1,
+            "slowest_rank": 6
+          },
+          {
+            "iteration": 10,
+            "min_us": 320.85999846458435,
+            "max_us": 545.6010103225708,
+            "range_us": 224.74101185798645,
+            "fastest_rank": 0,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 11,
+            "min_us": 317.4450099468231,
+            "max_us": 519.2710161209106,
+            "range_us": 201.82600617408752,
+            "fastest_rank": 1,
+            "slowest_rank": 14
+          },
+          {
+            "iteration": 12,
+            "min_us": 328.3720016479492,
+            "max_us": 559.8120093345642,
+            "range_us": 231.440007686615,
+            "fastest_rank": 2,
+            "slowest_rank": 12
+          },
+          {
+            "iteration": 13,
+            "min_us": 333.96100997924805,
+            "max_us": 600.458025932312,
+            "range_us": 266.49701595306396,
+            "fastest_rank": 3,
+            "slowest_rank": 14
+          },
+          {
+            "iteration": 14,
+            "min_us": 347.51299023628235,
+            "max_us": 605.0570011138916,
+            "range_us": 257.54401087760925,
+            "fastest_rank": 3,
+            "slowest_rank": 12
+          },
+          {
+            "iteration": 15,
+            "min_us": 332.5969874858856,
+            "max_us": 609.3530058860779,
+            "range_us": 276.75601840019226,
+            "fastest_rank": 3,
+            "slowest_rank": 6
+          },
+          {
+            "iteration": 16,
+            "min_us": 316.0800039768219,
+            "max_us": 631.3830018043518,
+            "range_us": 315.3029978275299,
+            "fastest_rank": 8,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 17,
+            "min_us": 326.7369866371155,
+            "max_us": 618.8650131225586,
+            "range_us": 292.1280264854431,
+            "fastest_rank": 3,
+            "slowest_rank": 4
+          },
+          {
+            "iteration": 18,
+            "min_us": 327.10298895835876,
+            "max_us": 667.9229736328125,
+            "range_us": 340.81998467445374,
+            "fastest_rank": 2,
+            "slowest_rank": 7
+          },
+          {
+            "iteration": 19,
+            "min_us": 319.29001212120056,
+            "max_us": 492.48600006103516,
+            "range_us": 173.1959879398346,
+            "fastest_rank": 7,
+            "slowest_rank": 6
+          },
+          {
+            "iteration": 20,
+            "min_us": 326.9740045070648,
+            "max_us": 607.384979724884,
+            "range_us": 280.4109752178192,
+            "fastest_rank": 2,
+            "slowest_rank": 12
+          },
+          {
+            "iteration": 21,
+            "min_us": 325.8489966392517,
+            "max_us": 546.4940071105957,
+            "range_us": 220.645010471344,
+            "fastest_rank": 3,
+            "slowest_rank": 7
+          },
+          {
+            "iteration": 22,
+            "min_us": 315.3969943523407,
+            "max_us": 567.8650140762329,
+            "range_us": 252.4680197238922,
+            "fastest_rank": 2,
+            "slowest_rank": 7
+          },
+          {
+            "iteration": 23,
+            "min_us": 332.74099230766296,
+            "max_us": 596.593976020813,
+            "range_us": 263.85298371315,
+            "fastest_rank": 10,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 24,
+            "min_us": 350.08499026298523,
+            "max_us": 542.493999004364,
+            "range_us": 192.40900874137878,
+            "fastest_rank": 4,
+            "slowest_rank": 14
+          },
+          {
+            "iteration": 25,
+            "min_us": 321.03100419044495,
+            "max_us": 615.0360107421875,
+            "range_us": 294.00500655174255,
+            "fastest_rank": 11,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 26,
+            "min_us": 346.96298837661743,
+            "max_us": 532.6619744300842,
+            "range_us": 185.6989860534668,
+            "fastest_rank": 5,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 27,
+            "min_us": 330.7439982891083,
+            "max_us": 593.1239724159241,
+            "range_us": 262.3799741268158,
+            "fastest_rank": 8,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 28,
+            "min_us": 332.59299397468567,
+            "max_us": 597.0169901847839,
+            "range_us": 264.42399621009827,
+            "fastest_rank": 1,
+            "slowest_rank": 14
+          },
+          {
+            "iteration": 29,
+            "min_us": 317.62099266052246,
+            "max_us": 487.2100055217743,
+            "range_us": 169.58901286125183,
+            "fastest_rank": 4,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 30,
+            "min_us": 325.4320025444031,
+            "max_us": 515.4839754104614,
+            "range_us": 190.05197286605835,
+            "fastest_rank": 8,
+            "slowest_rank": 5
+          }
+        ],
+        "all_rank_duration_us": {
+          "count": 480,
+          "min": 315.3969943523407,
+          "max": 736.0649704933167,
+          "range": 420.66797614097595,
+          "p50": 460.44500172138214,
+          "p95": 606.631749868393,
+          "p99": 670.8671790361401
+        },
+        "rank_range_us": {
+          "count": 30,
+          "min": 169.58901286125183,
+          "max": 401.9709825515747,
+          "range": 232.38196969032288,
+          "p50": 253.6965161561966,
+          "p95": 345.14079093933105,
+          "p99": 386.51543647050863
+        },
+        "slowest_rank_us": {
+          "count": 30,
+          "min": 487.2100055217743,
+          "max": 736.0649704933167,
+          "range": 248.85496497154236,
+          "p50": 579.6279907226562,
+          "p95": 679.756787419319,
+          "p99": 722.5434386730194
+        }
+      }
+    },
+    {
+      "candidate": "5572aeebf951374f5df32d1e50fc278d44b27266",
+      "hosts": [
+        24,
+        27
+      ],
+      "case": "full-c0t1",
+      "flags": {
+        "timer": 1,
+        "clock": 0,
+        "phase": 0,
+        "measure": 1,
+        "combine": 1
+      },
+      "ranks": 16,
+      "exit_code": 0,
+      "postflight_idle": true,
+      "evidence_path": "/mnt/weight/c00996840/ai/tmp/tilexr-pr268-pr1-20261207/timing-matrix-20261207-182447/24-27/full-c0t1/megamoe_ep16_timer1_12071827",
+      "timer_records": 16,
+      "phase_records": 0,
+      "clock_records": 0,
+      "timer_families": [
+        "AIC_END_SYNC",
+        "AIC_GMM1_ISSUE",
+        "AIC_GMM1_WAIT",
+        "AIC_GMM2_ISSUE",
+        "AIC_GMM2_WAIT",
+        "AIC_METADATA_WAIT",
+        "AIC_SHARED_GMM1_ISSUE",
+        "AIC_SHARED_GMM2_ISSUE",
+        "AIV_COMBINE_ISSUE",
+        "AIV_COMBINE_WAIT",
+        "AIV_DISPATCH_ISSUE",
+        "AIV_DISPATCH_SYNC",
+        "AIV_DISPATCH_WAIT",
+        "AIV_GMM1_PROLOGUE_ISSUE",
+        "AIV_GMM2_PROLOGUE_ISSUE",
+        "AIV_METADATA",
+        "AIV_OUTPUT_SYNC",
+        "AIV_REDUCE_ISSUE",
+        "AIV_SHARED_GMM2_WAIT",
+        "AIV_SHARED_SWIGLU_ISSUE",
+        "AIV_SWIGLU_ISSUE",
+        "KERNEL_TIMING"
+      ],
+      "distribution": {
+        "timing": "npu_stream_event",
+        "ranks": 16,
+        "warmups": 10,
+        "measured": 30,
+        "iterations": [
+          {
+            "iteration": 1,
+            "min_us": 348.63099455833435,
+            "max_us": 765.6409740447998,
+            "range_us": 417.00997948646545,
+            "fastest_rank": 5,
+            "slowest_rank": 14
+          },
+          {
+            "iteration": 2,
+            "min_us": 341.2649929523468,
+            "max_us": 572.8909969329834,
+            "range_us": 231.6260039806366,
+            "fastest_rank": 0,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 3,
+            "min_us": 331.9759964942932,
+            "max_us": 558.6979985237122,
+            "range_us": 226.72200202941895,
+            "fastest_rank": 1,
+            "slowest_rank": 7
+          },
+          {
+            "iteration": 4,
+            "min_us": 399.8680114746094,
+            "max_us": 688.5610222816467,
+            "range_us": 288.69301080703735,
+            "fastest_rank": 2,
+            "slowest_rank": 14
+          },
+          {
+            "iteration": 5,
+            "min_us": 336.3510072231293,
+            "max_us": 701.0380029678345,
+            "range_us": 364.6869957447052,
+            "fastest_rank": 8,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 6,
+            "min_us": 329.65999841690063,
+            "max_us": 544.2020297050476,
+            "range_us": 214.54203128814697,
+            "fastest_rank": 3,
+            "slowest_rank": 7
+          },
+          {
+            "iteration": 7,
+            "min_us": 374.55999851226807,
+            "max_us": 641.601026058197,
+            "range_us": 267.04102754592896,
+            "fastest_rank": 4,
+            "slowest_rank": 14
+          },
+          {
+            "iteration": 8,
+            "min_us": 324.9090015888214,
+            "max_us": 509.9310278892517,
+            "range_us": 185.0220263004303,
+            "fastest_rank": 1,
+            "slowest_rank": 14
+          },
+          {
+            "iteration": 9,
+            "min_us": 331.3930034637451,
+            "max_us": 633.1679821014404,
+            "range_us": 301.7749786376953,
+            "fastest_rank": 8,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 10,
+            "min_us": 334.7510099411011,
+            "max_us": 535.614013671875,
+            "range_us": 200.86300373077393,
+            "fastest_rank": 1,
+            "slowest_rank": 10
+          },
+          {
+            "iteration": 11,
+            "min_us": 368.4290051460266,
+            "max_us": 593.9450263977051,
+            "range_us": 225.51602125167847,
+            "fastest_rank": 8,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 12,
+            "min_us": 351.12398862838745,
+            "max_us": 610.2669835090637,
+            "range_us": 259.14299488067627,
+            "fastest_rank": 12,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 13,
+            "min_us": 348.51598739624023,
+            "max_us": 580.5619955062866,
+            "range_us": 232.0460081100464,
+            "fastest_rank": 1,
+            "slowest_rank": 14
+          },
+          {
+            "iteration": 14,
+            "min_us": 335.985004901886,
+            "max_us": 631.1389803886414,
+            "range_us": 295.15397548675537,
+            "fastest_rank": 8,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 15,
+            "min_us": 319.9769854545593,
+            "max_us": 652.4119973182678,
+            "range_us": 332.4350118637085,
+            "fastest_rank": 9,
+            "slowest_rank": 7
+          },
+          {
+            "iteration": 16,
+            "min_us": 334.58900451660156,
+            "max_us": 604.7130227088928,
+            "range_us": 270.12401819229126,
+            "fastest_rank": 1,
+            "slowest_rank": 14
+          },
+          {
+            "iteration": 17,
+            "min_us": 356.26500844955444,
+            "max_us": 593.7569737434387,
+            "range_us": 237.49196529388428,
+            "fastest_rank": 2,
+            "slowest_rank": 14
+          },
+          {
+            "iteration": 18,
+            "min_us": 331.2999904155731,
+            "max_us": 598.0759859085083,
+            "range_us": 266.7759954929352,
+            "fastest_rank": 8,
+            "slowest_rank": 14
+          },
+          {
+            "iteration": 19,
+            "min_us": 328.4739851951599,
+            "max_us": 633.8790059089661,
+            "range_us": 305.40502071380615,
+            "fastest_rank": 10,
+            "slowest_rank": 14
+          },
+          {
+            "iteration": 20,
+            "min_us": 325.9809911251068,
+            "max_us": 641.0509943962097,
+            "range_us": 315.0700032711029,
+            "fastest_rank": 5,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 21,
+            "min_us": 341.4030075073242,
+            "max_us": 520.5060243606567,
+            "range_us": 179.10301685333252,
+            "fastest_rank": 1,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 22,
+            "min_us": 336.42399311065674,
+            "max_us": 574.4349956512451,
+            "range_us": 238.01100254058838,
+            "fastest_rank": 1,
+            "slowest_rank": 12
+          },
+          {
+            "iteration": 23,
+            "min_us": 361.8980050086975,
+            "max_us": 583.1570029258728,
+            "range_us": 221.2589979171753,
+            "fastest_rank": 3,
+            "slowest_rank": 14
+          },
+          {
+            "iteration": 24,
+            "min_us": 349.4519889354706,
+            "max_us": 656.3230156898499,
+            "range_us": 306.8710267543793,
+            "fastest_rank": 2,
+            "slowest_rank": 4
+          },
+          {
+            "iteration": 25,
+            "min_us": 345.29298543930054,
+            "max_us": 596.4909791946411,
+            "range_us": 251.19799375534058,
+            "fastest_rank": 1,
+            "slowest_rank": 6
+          },
+          {
+            "iteration": 26,
+            "min_us": 344.8379933834076,
+            "max_us": 577.2550106048584,
+            "range_us": 232.4170172214508,
+            "fastest_rank": 10,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 27,
+            "min_us": 349.15798902511597,
+            "max_us": 562.4790191650391,
+            "range_us": 213.3210301399231,
+            "fastest_rank": 13,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 28,
+            "min_us": 356.8029999732971,
+            "max_us": 635.7880234718323,
+            "range_us": 278.98502349853516,
+            "fastest_rank": 11,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 29,
+            "min_us": 325.4140019416809,
+            "max_us": 603.8079857826233,
+            "range_us": 278.3939838409424,
+            "fastest_rank": 10,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 30,
+            "min_us": 331.5509855747223,
+            "max_us": 707.273006439209,
+            "range_us": 375.7220208644867,
+            "fastest_rank": 11,
+            "slowest_rank": 6
+          }
+        ],
+        "all_rank_duration_us": {
+          "count": 480,
+          "min": 319.9769854545593,
+          "max": 765.6409740447998,
+          "range": 445.6639885902405,
+          "p50": 456.6339999437332,
+          "p95": 623.3388900756834,
+          "p99": 689.4900572299956
+        },
+        "rank_range_us": {
+          "count": 30,
+          "min": 179.10301685333252,
+          "max": 417.00997948646545,
+          "range": 237.90696263313293,
+          "p50": 262.9594951868057,
+          "p95": 370.75625956058497,
+          "p99": 405.03647148609167
+        },
+        "slowest_rank_us": {
+          "count": 30,
+          "min": 509.9310278892517,
+          "max": 765.6409740447998,
+          "range": 255.7099461555481,
+          "p50": 600.9419858455658,
+          "p95": 704.4672548770905,
+          "p99": 748.7142634391785
+        }
+      }
+    },
+    {
+      "candidate": "5572aeebf951374f5df32d1e50fc278d44b27266",
+      "hosts": [
+        21,
+        22
+      ],
+      "case": "full-c1t0",
+      "flags": {
+        "timer": 0,
+        "clock": 1,
+        "phase": 1,
+        "measure": 1,
+        "combine": 0
+      },
+      "ranks": 16,
+      "exit_code": 0,
+      "postflight_idle": true,
+      "evidence_path": "/mnt/weight/c00996840/ai/tmp/tilexr-pr268-pr1-20261207/timing-matrix-20261207-182447/21-22/full-c1t0/megamoe_ep16_timer0_12071825",
+      "timer_records": 0,
+      "phase_records": 16,
+      "clock_records": 16,
+      "distribution": {
+        "timing": "npu_stream_event",
+        "ranks": 16,
+        "warmups": 10,
+        "measured": 30,
+        "iterations": [
+          {
+            "iteration": 1,
+            "min_us": 299.8110055923462,
+            "max_us": 303.09799313545227,
+            "range_us": 3.286987543106079,
+            "fastest_rank": 13,
+            "slowest_rank": 11
+          },
+          {
+            "iteration": 2,
+            "min_us": 314.7970139980316,
+            "max_us": 318.3690011501312,
+            "range_us": 3.5719871520996094,
+            "fastest_rank": 14,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 3,
+            "min_us": 308.38799476623535,
+            "max_us": 311.54099106788635,
+            "range_us": 3.152996301651001,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 4,
+            "min_us": 297.98999428749084,
+            "max_us": 301.11199617385864,
+            "range_us": 3.122001886367798,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 5,
+            "min_us": 317.1660006046295,
+            "max_us": 320.51798701286316,
+            "range_us": 3.3519864082336426,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 6,
+            "min_us": 302.3959994316101,
+            "max_us": 306.0089945793152,
+            "range_us": 3.612995147705078,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 7,
+            "min_us": 333.80600810050964,
+            "max_us": 337.56500482559204,
+            "range_us": 3.7589967250823975,
+            "fastest_rank": 14,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 8,
+            "min_us": 338.0190134048462,
+            "max_us": 341.14500880241394,
+            "range_us": 3.125995397567749,
+            "fastest_rank": 15,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 9,
+            "min_us": 303.8800060749054,
+            "max_us": 308.353990316391,
+            "range_us": 4.473984241485596,
+            "fastest_rank": 14,
+            "slowest_rank": 11
+          },
+          {
+            "iteration": 10,
+            "min_us": 302.9949963092804,
+            "max_us": 306.3470125198364,
+            "range_us": 3.3520162105560303,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 11,
+            "min_us": 300.5180060863495,
+            "max_us": 303.46500873565674,
+            "range_us": 2.947002649307251,
+            "fastest_rank": 14,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 12,
+            "min_us": 328.220009803772,
+            "max_us": 331.7149877548218,
+            "range_us": 3.4949779510498047,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 13,
+            "min_us": 306.1619997024536,
+            "max_us": 309.05500054359436,
+            "range_us": 2.893000841140747,
+            "fastest_rank": 15,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 14,
+            "min_us": 336.0249996185303,
+            "max_us": 339.13999795913696,
+            "range_us": 3.1149983406066895,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 15,
+            "min_us": 327.52901315689087,
+            "max_us": 331.369012594223,
+            "range_us": 3.8399994373321533,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 16,
+            "min_us": 301.8859922885895,
+            "max_us": 304.8189878463745,
+            "range_us": 2.932995557785034,
+            "fastest_rank": 15,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 17,
+            "min_us": 301.3179898262024,
+            "max_us": 304.52999472618103,
+            "range_us": 3.2120048999786377,
+            "fastest_rank": 5,
+            "slowest_rank": 7
+          },
+          {
+            "iteration": 18,
+            "min_us": 297.64699935913086,
+            "max_us": 300.5569875240326,
+            "range_us": 2.9099881649017334,
+            "fastest_rank": 12,
+            "slowest_rank": 11
+          },
+          {
+            "iteration": 19,
+            "min_us": 313.3539855480194,
+            "max_us": 317.38200783729553,
+            "range_us": 4.028022289276123,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 20,
+            "min_us": 320.8549916744232,
+            "max_us": 324.0000009536743,
+            "range_us": 3.1450092792510986,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 21,
+            "min_us": 306.0759902000427,
+            "max_us": 309.3309998512268,
+            "range_us": 3.255009651184082,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 22,
+            "min_us": 336.83300018310547,
+            "max_us": 340.0129973888397,
+            "range_us": 3.179997205734253,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 23,
+            "min_us": 310.820996761322,
+            "max_us": 315.2399957180023,
+            "range_us": 4.418998956680298,
+            "fastest_rank": 14,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 24,
+            "min_us": 308.5629940032959,
+            "max_us": 312.2960031032562,
+            "range_us": 3.733009099960327,
+            "fastest_rank": 15,
+            "slowest_rank": 7
+          },
+          {
+            "iteration": 25,
+            "min_us": 307.1889877319336,
+            "max_us": 310.9770119190216,
+            "range_us": 3.7880241870880127,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 26,
+            "min_us": 299.3209958076477,
+            "max_us": 303.29298973083496,
+            "range_us": 3.971993923187256,
+            "fastest_rank": 14,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 27,
+            "min_us": 322.9840099811554,
+            "max_us": 327.0399868488312,
+            "range_us": 4.055976867675781,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 28,
+            "min_us": 303.3680021762848,
+            "max_us": 306.6050112247467,
+            "range_us": 3.237009048461914,
+            "fastest_rank": 15,
+            "slowest_rank": 7
+          },
+          {
+            "iteration": 29,
+            "min_us": 302.89700627326965,
+            "max_us": 306.410014629364,
+            "range_us": 3.5130083560943604,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 30,
+            "min_us": 315.7860040664673,
+            "max_us": 318.9240097999573,
+            "range_us": 3.1380057334899902,
+            "fastest_rank": 12,
+            "slowest_rank": 8
+          }
+        ],
+        "all_rank_duration_us": {
+          "count": 480,
+          "min": 297.64699935913086,
+          "max": 341.14500880241394,
+          "range": 43.49800944328308,
+          "p50": 308.8400065898895,
+          "p95": 338.3374944329262,
+          "p99": 340.10121017694473
+        },
+        "rank_range_us": {
+          "count": 30,
+          "min": 2.893000841140747,
+          "max": 4.473984241485596,
+          "range": 1.5809834003448486,
+          "p50": 3.319486975669861,
+          "p95": 4.2556390166282645,
+          "p99": 4.458038508892059
+        },
+        "slowest_rank_us": {
+          "count": 30,
+          "min": 300.5569875240326,
+          "max": 341.14500880241394,
+          "range": 40.58802127838135,
+          "p50": 311.259001493454,
+          "p95": 339.6201476454735,
+          "p99": 340.8167254924774
+        }
+      }
+    },
+    {
+      "candidate": "5572aeebf951374f5df32d1e50fc278d44b27266",
+      "hosts": [
+        21,
+        22
+      ],
+      "case": "full-all",
+      "flags": {
+        "timer": 1,
+        "clock": 1,
+        "phase": 1,
+        "measure": 1,
+        "combine": 1
+      },
+      "ranks": 16,
+      "exit_code": 0,
+      "postflight_idle": true,
+      "evidence_path": "/mnt/weight/c00996840/ai/tmp/tilexr-pr268-pr1-20261207/timing-matrix-20261207-182447/21-22/full-all/megamoe_ep16_timer1_12071826",
+      "timer_records": 16,
+      "phase_records": 16,
+      "clock_records": 16,
+      "timer_families": [
+        "AIC_END_SYNC",
+        "AIC_GMM1_ISSUE",
+        "AIC_GMM1_WAIT",
+        "AIC_GMM2_ISSUE",
+        "AIC_GMM2_WAIT",
+        "AIC_METADATA_WAIT",
+        "AIC_SHARED_GMM1_ISSUE",
+        "AIC_SHARED_GMM2_ISSUE",
+        "AIV_COMBINE_ISSUE",
+        "AIV_COMBINE_WAIT",
+        "AIV_DISPATCH_ISSUE",
+        "AIV_DISPATCH_SYNC",
+        "AIV_DISPATCH_WAIT",
+        "AIV_GMM1_PROLOGUE_ISSUE",
+        "AIV_GMM2_PROLOGUE_ISSUE",
+        "AIV_METADATA",
+        "AIV_OUTPUT_SYNC",
+        "AIV_REDUCE_ISSUE",
+        "AIV_SHARED_GMM2_WAIT",
+        "AIV_SHARED_SWIGLU_ISSUE",
+        "AIV_SWIGLU_ISSUE",
+        "KERNEL_TIMING"
+      ],
+      "distribution": {
+        "timing": "npu_stream_event",
+        "ranks": 16,
+        "warmups": 10,
+        "measured": 30,
+        "iterations": [
+          {
+            "iteration": 1,
+            "min_us": 321.57599925994873,
+            "max_us": 324.96100664138794,
+            "range_us": 3.385007381439209,
+            "fastest_rank": 12,
+            "slowest_rank": 11
+          },
+          {
+            "iteration": 2,
+            "min_us": 313.0359947681427,
+            "max_us": 316.103994846344,
+            "range_us": 3.068000078201294,
+            "fastest_rank": 15,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 3,
+            "min_us": 308.8879883289337,
+            "max_us": 311.47700548171997,
+            "range_us": 2.589017152786255,
+            "fastest_rank": 12,
+            "slowest_rank": 11
+          },
+          {
+            "iteration": 4,
+            "min_us": 310.74899435043335,
+            "max_us": 314.9769902229309,
+            "range_us": 4.227995872497559,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 5,
+            "min_us": 309.73100662231445,
+            "max_us": 314.4350051879883,
+            "range_us": 4.703998565673828,
+            "fastest_rank": 14,
+            "slowest_rank": 11
+          },
+          {
+            "iteration": 6,
+            "min_us": 336.0469937324524,
+            "max_us": 340.0450050830841,
+            "range_us": 3.998011350631714,
+            "fastest_rank": 14,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 7,
+            "min_us": 340.1139974594116,
+            "max_us": 343.10999512672424,
+            "range_us": 2.995997667312622,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 8,
+            "min_us": 313.5780096054077,
+            "max_us": 317.3240125179291,
+            "range_us": 3.7460029125213623,
+            "fastest_rank": 15,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 9,
+            "min_us": 320.38599252700806,
+            "max_us": 323.9690065383911,
+            "range_us": 3.5830140113830566,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 10,
+            "min_us": 336.1549973487854,
+            "max_us": 339.3790125846863,
+            "range_us": 3.224015235900879,
+            "fastest_rank": 15,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 11,
+            "min_us": 316.1050081253052,
+            "max_us": 319.6600079536438,
+            "range_us": 3.554999828338623,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 12,
+            "min_us": 326.82299613952637,
+            "max_us": 329.9199938774109,
+            "range_us": 3.0969977378845215,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 13,
+            "min_us": 325.3600001335144,
+            "max_us": 327.83299684524536,
+            "range_us": 2.472996711730957,
+            "fastest_rank": 12,
+            "slowest_rank": 0
+          },
+          {
+            "iteration": 14,
+            "min_us": 319.0009891986847,
+            "max_us": 322.6659893989563,
+            "range_us": 3.6650002002716064,
+            "fastest_rank": 15,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 15,
+            "min_us": 322.13500142097473,
+            "max_us": 325.6230056285858,
+            "range_us": 3.488004207611084,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 16,
+            "min_us": 346.8460142612457,
+            "max_us": 349.90400075912476,
+            "range_us": 3.0579864978790283,
+            "fastest_rank": 14,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 17,
+            "min_us": 318.67098808288574,
+            "max_us": 322.39699363708496,
+            "range_us": 3.7260055541992188,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 18,
+            "min_us": 315.9070014953613,
+            "max_us": 318.9769983291626,
+            "range_us": 3.0699968338012695,
+            "fastest_rank": 15,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 19,
+            "min_us": 323.6500024795532,
+            "max_us": 327.3339867591858,
+            "range_us": 3.6839842796325684,
+            "fastest_rank": 15,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 20,
+            "min_us": 327.78701186180115,
+            "max_us": 332.00201392173767,
+            "range_us": 4.215002059936523,
+            "fastest_rank": 14,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 21,
+            "min_us": 336.05799078941345,
+            "max_us": 340.29799699783325,
+            "range_us": 4.2400062084198,
+            "fastest_rank": 14,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 22,
+            "min_us": 332.9730033874512,
+            "max_us": 337.1649980545044,
+            "range_us": 4.191994667053223,
+            "fastest_rank": 14,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 23,
+            "min_us": 310.83399057388306,
+            "max_us": 313.946008682251,
+            "range_us": 3.11201810836792,
+            "fastest_rank": 13,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 24,
+            "min_us": 314.6420121192932,
+            "max_us": 318.4739947319031,
+            "range_us": 3.8319826126098633,
+            "fastest_rank": 14,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 25,
+            "min_us": 342.80699491500854,
+            "max_us": 346.2109863758087,
+            "range_us": 3.403991460800171,
+            "fastest_rank": 14,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 26,
+            "min_us": 362.63298988342285,
+            "max_us": 366.0700023174286,
+            "range_us": 3.4370124340057373,
+            "fastest_rank": 10,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 27,
+            "min_us": 308.1139922142029,
+            "max_us": 311.29899621009827,
+            "range_us": 3.1850039958953857,
+            "fastest_rank": 12,
+            "slowest_rank": 15
+          },
+          {
+            "iteration": 28,
+            "min_us": 317.8490102291107,
+            "max_us": 320.8709955215454,
+            "range_us": 3.0219852924346924,
+            "fastest_rank": 14,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 29,
+            "min_us": 312.35000491142273,
+            "max_us": 315.92100858688354,
+            "range_us": 3.5710036754608154,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          },
+          {
+            "iteration": 30,
+            "min_us": 318.41498613357544,
+            "max_us": 321.5619921684265,
+            "range_us": 3.147006034851074,
+            "fastest_rank": 13,
+            "slowest_rank": 8
+          }
+        ],
+        "all_rank_duration_us": {
+          "count": 480,
+          "min": 308.1139922142029,
+          "max": 366.0700023174286,
+          "range": 57.95601010322571,
+          "p50": 320.96849381923676,
+          "p95": 348.28975945711136,
+          "p99": 363.93135100603104
+        },
+        "rank_range_us": {
+          "count": 30,
+          "min": 2.472996711730957,
+          "max": 4.703998565673828,
+          "range": 2.231001853942871,
+          "p50": 3.4625083208084106,
+          "p95": 4.234601557254791,
+          "p99": 4.56944078207016
+        },
+        "slowest_rank_us": {
+          "count": 30,
+          "min": 311.29899621009827,
+          "max": 366.0700023174286,
+          "range": 54.77100610733032,
+          "p50": 323.3174979686737,
+          "p95": 348.24214428663254,
+          "p99": 361.3818618655205
+        }
+      }
+    }
+  ],
+  "failures": [
+    {
+      "candidate": "43cbdbf",
+      "trial": "timing-matrix-20261207-174016",
+      "reason": "DeepJit rejected relative include; fixed in 8823e63"
+    },
+    {
+      "candidate": "3c103a0",
+      "trial": "timing-matrix-20261207-175132/21-22/full-all",
+      "reason": "Gloo 8 vs 0 mismatch, root cause not established; later diagnostic and no-hook full-all passed, not claimed fixed"
+    },
+    {
+      "candidate": "3c103a0",
+      "trial": "timing-matrix-20261207-175132/24-27/full-c0t0",
+      "reason": "body passed 30 iterations but postflight occupied by unrelated tasks; no performance conclusion"
+    }
+  ],
+  "latest_incomplete_runs": [
+    {
+      "candidate": "2d4de92933ee72b2043ad6b30ce33629532e000e",
+      "hosts": [
+        24,
+        27
+      ],
+      "name": "dispatch-all",
+      "mode": "dispatch",
+      "timer": 1,
+      "clock": 1,
+      "phase": 1,
+      "measure": 1,
+      "combine": 0,
+      "results": [
+        {
+          "state": "finished",
+          "exit": 1,
+          "forced_kill": false,
+          "log": "/mnt/weight/c00996840/ai/tmp/tilexr-pr268-pr1-20261207/timing-matrix-20261207-183700/24-27/dispatch-all/launcher.log"
+        }
+      ],
+      "postflight": [
+        {
+          "host": "a5-8-24",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [],
+            "idle": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "safe": true
+          }
+        },
+        {
+          "host": "a5-8-27",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [],
+            "idle": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "safe": true
+          }
+        }
+      ],
+      "reason": "dispatch missed clock-align deadline on rank 6 during capture; preparation/JIT is already before clock callback, root cause not established; no rerun per user instruction"
+    },
+    {
+      "candidate": "2d4de92933ee72b2043ad6b30ce33629532e000e",
+      "hosts": [
+        21,
+        22
+      ],
+      "name": "full-auto",
+      "mode": "full",
+      "timer": 1,
+      "clock": 1,
+      "phase": 1,
+      "measure": 1,
+      "combine": 1,
+      "results": [
+        {
+          "state": "finished",
+          "exit": 0,
+          "forced_kill": false,
+          "log": "/mnt/weight/c00996840/ai/tmp/tilexr-pr268-pr1-20261207/timing-matrix-20261207-183700/21-22/full-auto/launcher.log"
+        }
+      ],
+      "postflight": [
+        {
+          "host": "a5-8-21",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [
+              [
+                "0",
+                "1449960"
+              ],
+              [
+                "1",
+                "1449961"
+              ],
+              [
+                "2",
+                "1449962"
+              ],
+              [
+                "3",
+                "1449963"
+              ],
+              [
+                "4",
+                "1449964"
+              ],
+              [
+                "5",
+                "1449965"
+              ],
+              [
+                "6",
+                "1449966"
+              ],
+              [
+                "7",
+                "1449967"
+              ]
+            ],
+            "idle": [],
+            "safe": false
+          }
+        },
+        {
+          "host": "a5-8-22",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [
+              [
+                "0",
+                "3323140"
+              ],
+              [
+                "1",
+                "3323143"
+              ],
+              [
+                "2",
+                "3323144"
+              ],
+              [
+                "3",
+                "3323145"
+              ],
+              [
+                "4",
+                "3323146"
+              ],
+              [
+                "5",
+                "3323147"
+              ],
+              [
+                "6",
+                "3323148"
+              ],
+              [
+                "7",
+                "3323149"
+              ]
+            ],
+            "idle": [],
+            "safe": false
+          }
+        }
+      ],
+      "reason": "full-auto body and 16-rank verifier exited zero; postflight busy, ownership unconfirmed, not counted as complete pass"
+    }
+  ],
+  "entrypoint": "scripts/launch_megamoe_ep64.sh --comm-backend tilexr --dispatch-urma-write --LL 1 --num-processes 8 --num-tokens 32 --routing balanced --tilexr-rounds 3; per-case flags in runs; full-auto used auto and lead 300000, others urma-v0 and default lead 200000",
+  "paused_hardware": true,
+  "disk": {
+    "result_bytes": 1256902598,
+    "free_bytes": 311921362862080
+  },
+  "cpu_control_sequence": {
+    "ranks": 16,
+    "clock_calls": 54,
+    "passed": true,
+    "npu_tests_run": false
+  }
+}

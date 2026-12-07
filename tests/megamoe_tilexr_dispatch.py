@@ -69,6 +69,10 @@ class DispatchDomain:
 
     def __enter__(self): return self
     def __exit__(self, kind, error, traceback):
+        if error is not None:
+            # 原始Python错误必须早于TileXR/Gloo收尾输出，避免对端断连掩盖首错。
+            import traceback as traceback_module
+            traceback_module.print_exception(kind, error, traceback)
         try:
             self.close()
         except BaseException as cleanup_error:

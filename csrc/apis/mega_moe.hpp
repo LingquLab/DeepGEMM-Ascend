@@ -76,12 +76,14 @@ struct SymmBuffer {
     torch::Tensor combine_urma_rows;
     const bool dispatch_urma_write;
     uint64_t* tilexr_channels = nullptr;
+    uint64_t* tilexr_combine_channels = nullptr;
     std::string tilexr_include;
 
     // 借用TileXR域和队列表；Python owner必须持有到同步和所有Tensor视图释放之后。
     SymmBuffer(uint32_t rank, const std::vector<int64_t>& peers, int64_t bytes,
-               uint64_t channels, const std::string& include): dispatch_urma_write(true),
-               tilexr_channels(reinterpret_cast<uint64_t*>(channels)), tilexr_include(include) {
+               uint64_t channels, const std::string& include, uint64_t combine_channels): dispatch_urma_write(true),
+               tilexr_channels(reinterpret_cast<uint64_t*>(channels)),
+               tilexr_combine_channels(reinterpret_cast<uint64_t*>(combine_channels)), tilexr_include(include) {
         DJ_HOST_ASSERT(rank < peers.size() and peers.size() == 16 and bytes > 0 and channels != 0);
         int32_t device_idx;
         DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
@@ -90,6 +92,8 @@ struct SymmBuffer {
         buffer_offsets = torch::tensor(peers, torch::TensorOptions().dtype(torch::kInt64)).sub_(peers[rank]).to(device);
         buffer = torch::from_blob(reinterpret_cast<void*>(peers[rank]), {bytes},
                                   torch::TensorOptions().dtype(torch::kInt8).device(device));
+        if (combine_channels != 0)
+            combine_urma_rows = torch::empty({kNumAICores}, buffer.options().dtype(torch::kInt32));
     }
 
     SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes,
@@ -270,9 +274,9 @@ static void fp8_fp4_mega_moe(
     const auto requested = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
                                          hidden, intermediate_hidden, num_shared_experts, pod_union_sync);
     const bool dispatch = handle.dispatch_urma_write;
-    DJ_HOST_ASSERT(not dispatch or (low_latency.value_or(false) and not combine_urma and
+    DJ_HOST_ASSERT(not dispatch or (low_latency.value_or(false) and (not combine_urma or handle.tilexr_combine_channels != nullptr) and
                                    pod_union_sync == 0 and not timer.has_value()),
-                   "Dispatch URMA requires explicit low_latency=True, MTE Combine, POD Union disabled, and no MegaMoE timer");
+                   "Dispatch URMA requires LL1, prepared TileXR URMA or MTE Combine, no POD Union and no timer");
     DJ_HOST_ASSERT(dispatch or not dispatch_phase_trace.has_value(), "dispatch_phase_trace requires Dispatch URMA");
     const auto workspace = dispatch ? requested : handle.get_workspace(requested.config);
     const auto dispatch_workspace = dispatch ? std::optional{handle.get_dispatch_workspace(requested.config)} : std::nullopt;
@@ -393,9 +397,10 @@ static void fp8_fp4_mega_moe(
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
         .timer = timer.has_value() ? timer->data_ptr<int64_t>() : nullptr,
-        .urma_channels = combine_urma ? handle.allocation->urma->device_channels : nullptr,
+        .urma_channels = combine_urma ? (handle.tilexr_combine_channels != nullptr ?
+            handle.tilexr_combine_channels : handle.allocation->urma->device_channels) : nullptr,
         .urma_rows = combine_urma ? handle.combine_urma_rows.data_ptr<int32_t>() : nullptr,
-        .urma_port_mode = combine_urma ? handle.allocation->urma->port_mode : 0,
+        .urma_port_mode = combine_urma and handle.tilexr_combine_channels == nullptr ? handle.allocation->urma->port_mode : 0,
         .before_launch = before_launch,
         .no_dispatch = no_dispatch,
     };
@@ -419,14 +424,15 @@ static void register_apis(py::module_& m) {
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
     m.def("_tilexr_dispatch_domain", &deep_gemm::tilexr_dispatch_domain);
     m.def("_tilexr_dispatch_buffer", [](uint32_t rank, const std::vector<int64_t>& peers, int64_t bytes,
-                                        uint64_t channels, const std::string& include) {
-        return std::make_unique<SymmBuffer>(rank, peers, bytes, channels, include);
+                                        uint64_t channels, const std::string& include, uint64_t combine_channels) {
+        return std::make_unique<SymmBuffer>(rank, peers, bytes, channels, include, combine_channels);
     });
     py::class_<SymmBuffer>(m, "SymmBuffer")
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t, bool>(),
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"),
              py::arg("dispatch_urma_write") = false)
         .def_readonly("buffer", &SymmBuffer::buffer)
+        .def_readonly("combine_urma_rows", &SymmBuffer::combine_urma_rows)
         .def_readonly("dispatch_urma_write", &SymmBuffer::dispatch_urma_write)
         .def("prepare_combine_urma", &SymmBuffer::prepare_combine_urma,
              py::arg("rank_hosts") = std::vector<uint32_t>{}, py::arg("port_mode") = 0)

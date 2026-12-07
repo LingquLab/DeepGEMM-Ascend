@@ -116,10 +116,11 @@ def test(local_rank, args):
 def validate(args, parser):
     if not args.tilexr_source or not args.tilexr_install:
         parser.error('TileXR 后端需要 --tilexr-source 和 --tilexr-install')
-    if (args.op_mode != 'full' or args.combine_policy not in ('auto', 'mte') or
+    policies = ('auto', 'mte', 'urma-v0') if args.dispatch_urma_write else ('auto', 'mte')
+    if (args.op_mode != 'full' or args.combine_policy not in policies or
             args.urma_ports != 'auto' or args.clock_align or args.timer_dir or args.profile_timer or
             args.measure_timer or args.rms_norm or args.out_dtype != 'bfloat16'):
-        parser.error('TileXR 当前支持 full、MTE、BF16，timer/clock/RMSNorm 默认关闭且不支持开启')
+        parser.error('TileXR支持full/BF16；Dispatch实验可选urma-v0 Combine，timer/clock/RMSNorm不支持开启')
     if args.low_latency == 'auto' or args.tilexr_rounds < 3 or not args.samples_dir:
         parser.error('TileXR 需要显式 low-latency 0/1、至少3轮和 --samples-dir')
     if args.dispatch_urma_write and (args.low_latency != '1' or args.dispatch_phase_dir):

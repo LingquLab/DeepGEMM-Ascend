@@ -59,6 +59,22 @@ static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, 
     result["peers"] = peers;
     result["descriptors"] = descriptors;
     result["channels"] = channels;
+    // Combine每AIV独占一个shared QP，QP16..47与Dispatch的0..14隔离。
+    DJ_HOST_ASSERT(info.count >= 48);
+    std::vector<ep64_dispatch::TileXRChannel> combine;
+    for (uint32_t peer = 0; peer < 16; ++peer) {
+        RemoteMemory remote{};
+        if (peer != rank) {
+            const auto ptr = reinterpret_cast<void*>(info.mem + (peer * info.count + 16) * sizeof(RemoteMemory));
+            DJ_ACL_CHECK(aclrtMemcpy(&remote, sizeof(remote), ptr, sizeof(remote), ACL_MEMCPY_DEVICE_TO_HOST));
+            DJ_HOST_ASSERT(remote.addr != 0 and bytes + payload_offset <= remote.len);
+        }
+        combine.push_back({reinterpret_cast<uint64_t>(args->udma), remote.addr + payload_offset, bytes, peer, 16});
+    }
+    auto combine_descriptors = torch::empty({static_cast<int64_t>(combine.size() * sizeof(ep64_dispatch::TileXRChannel))}, options);
+    DJ_ACL_CHECK(aclrtMemcpy(combine_descriptors.data_ptr(), combine_descriptors.nbytes(), combine.data(),
+                            combine_descriptors.nbytes(), ACL_MEMCPY_HOST_TO_DEVICE));
+    result["combine_descriptors"] = combine_descriptors;
     return result;
 }
 }

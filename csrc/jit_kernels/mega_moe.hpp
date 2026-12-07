@@ -119,6 +119,8 @@ static void __instantiate() {{
     options.extra_bisheng_flags.emplace_back("-std=c++17");
     if (not tilexr_include.empty()) {
         code = "#define DEEP_GEMM_DISPATCH_TILEXR 1\n" + code;
+        if (args.urma_channels != nullptr)
+            code = "#define DEEP_GEMM_COMBINE_TILEXR 1\n" + code;
         options.extra_bisheng_flags.emplace_back("-I" + tilexr_include);
     }
     if (runtime->get_dry_run()) {
@@ -130,7 +132,8 @@ static void __instantiate() {{
         args.before_launch();
 
     const ep64_dispatch::layout::SymBuffer sym_buffer{
-        args.sym_buffer.base, args.sym_buffer.rank_idx, args.sym_buffer.offsets, channels};
+        args.sym_buffer.base, args.sym_buffer.rank_idx, args.sym_buffer.offsets, channels,
+        args.urma_channels, args.urma_rows};
     const auto as_dispatch_weight = [](mega_moe::layout::LinearWeights weight) {
         return ep64_dispatch::layout::LinearWeights{weight.data, weight.sf};
     };

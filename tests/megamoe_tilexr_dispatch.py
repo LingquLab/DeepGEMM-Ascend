@@ -1,12 +1,12 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-# 临时PR16迁移验证：TileXR域分配/UDMA，原dispatch调度，MTE combine。
+# 临时PR16迁移验证：TileXR域分配/UDMA，原Dispatch与PR2 URMA v0 Combine调度。
 import ctypes as ct
 from pathlib import Path
 import os
 
 
 class DispatchDomain:
-    def __init__(self, group, prefix, include, config, domain):
+    def __init__(self, group, prefix, include, config, domain, combine_urma):
         import deep_gemm
         import torch
         self.comm = ct.c_void_p()
@@ -15,6 +15,7 @@ class DispatchDomain:
         self.library.TileXRCommInitRankWithSharedQpDomain.argtypes = [ct.c_int, ct.c_int, ct.c_int, ct.POINTER(ct.c_void_p)]
         self.group, self.handle = group, None
         self.descriptors = self.channels = None
+        self.combine_descriptors = None
         self._closed = False
         e, t, k, h, i, shared = config
         self.bytes, self.slice_inputs = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
@@ -28,8 +29,10 @@ class DispatchDomain:
             if status: raise RuntimeError(f'TileXR shared QP domain init failed: {status}')
             bridge = deep_gemm._C._tilexr_dispatch_domain(self.library._handle, self.comm.value, self.bytes, group.rank())
             self.descriptors, self.channels = bridge['descriptors'], bridge['channels']
+            self.combine_descriptors = bridge['combine_descriptors']
             self.handle = deep_gemm._C._tilexr_dispatch_buffer(
-                group.rank(), bridge['peers'], self.bytes, self.channels.data_ptr(), str(include))
+                group.rank(), bridge['peers'], self.bytes, self.channels.data_ptr(), str(include),
+                self.combine_descriptors.data_ptr() if combine_urma else 0)
             self.buffer = self.handle.buffer
             torch.npu.synchronize()
             import torch.distributed as dist
@@ -45,6 +48,7 @@ class DispatchDomain:
         self.handle = None
         self.buffer = None
         self.descriptors = self.channels = None
+        self.combine_descriptors = None
         if self.comm.value:
             status = self.library.TileXRCommDestroy(self.comm)
             if status: raise RuntimeError(f'TileXR domain destroy failed: {status}')
@@ -81,6 +85,7 @@ def test(local_rank, args):
                             timeout=timedelta(seconds=180))
     group = dist.group.WORLD
     records = []
+    combine_urma = args.combine_policy != 'mte'
     try:
         for index, original in enumerate(args.configs):
             (h, i), e, k, tokens, shared, capacity, clamp = original
@@ -93,9 +98,10 @@ def test(local_rank, args):
                 shared_weights = deep_gemm.transform_weights_for_mega_moe(
                     make_npu_fp8((2 * shared * i, h), 24000), make_npu_fp8((h, shared * i), 25000))
             with DispatchDomain(group, args.tilexr_install, args.tilexr_source / 'include',
-                                (e, capacity, k, h, i, shared), args.tilexr_domain + index) as domain:
+                                (e, capacity, k, h, i, shared), args.tilexr_domain + index, combine_urma) as domain:
                 views = domain.slice_inputs(domain.handle)
                 stats = torch.zeros(e // world, dtype=torch.int32, device='npu')
+                reference_stats = torch.zeros_like(stats)
                 counts = torch.zeros(e, dtype=torch.int32)
                 references = {}
                 for iteration in range(args.tilexr_rounds):
@@ -107,9 +113,18 @@ def test(local_rank, args):
                     y = torch.empty((tokens, h), dtype=torch.bfloat16, device='npu')
                     deep_gemm._C.fp8_fp4_mega_moe(y, *weights, *shared_weights, stats, domain.handle,
                         domain.handle.buffer_ptrs, rank, capacity, e, k, h, i, shared,
-                        (1, 1, 32), 'swiglu', clamp, True, None, None, True, None, False, 0, None, False, None)
+                        (1, 1, 32), 'swiglu', clamp, True, None, None, True, None, combine_urma, 0, None, False, None)
                     torch.npu.synchronize()
                     actual = y.cpu()
+                    sent_rows = domain.handle.combine_urma_rows.cpu().tolist() if combine_urma else None
+                    if combine_urma:
+                        expected = torch.empty_like(y)
+                        deep_gemm._C.fp8_fp4_mega_moe(expected, *weights, *shared_weights, reference_stats, domain.handle,
+                            domain.handle.buffer_ptrs, rank, capacity, e, k, h, i, shared,
+                            (1, 1, 32), 'swiglu', clamp, True, None, None, True, None, False, 0, None, False, None)
+                        torch.npu.synchronize()
+                        check_output(actual, expected.cpu())
+                        assert min(sent_rows) >= 0 and sum(sent_rows) > 0
                     assert torch.isfinite(actual.float()).all()
                     if seed in references: check_output(actual, references[seed])
                     else: references[seed] = actual
@@ -118,9 +133,10 @@ def test(local_rank, args):
                     counts += local_counts
                     torch.testing.assert_close(stats.cpu(), counts.reshape(world, -1)[rank], rtol=0, atol=0)
                 # borrowed views必须在销毁TileXR owner前释放。
-                views = None
+                views = destination = None
             record = dict(rank=rank, world_size=world, tokens_per_rank=tokens,
-                          dispatch='tilexr-udma-write', combine='mte', rounds=args.tilexr_rounds,
+                          dispatch='tilexr-udma-write', combine='tilexr-urma-v0' if combine_urma else 'mte', rounds=args.tilexr_rounds,
+                          mte_combine_reference='PASS' if combine_urma else 'NOT_RUN', urma_rows=sent_rows,
                           finite_output='PASS', repeated_output='PASS', expert_counts='PASS', cleanup_completed=True)
             records.append(record)
             print(json.dumps(record), flush=True)

@@ -30,7 +30,7 @@ python tests/test_mega_moe.py \
 | --- | --- | --- |
 | `dispatch` | URMA Dispatch | full准备参考；按源rank/route排序，比较有效Dispatch数据、scale、元数据及expert counts；不执行GMM和Combine |
 | `combine` | URMA Combine | full准备路由与元数据，模拟每route输出全1、shared输出0；结果必须为topk，精确检查发送行数 |
-| `no-combine` | Dispatch＋GMM | full准备参考；比较有效routed输出；最终输出保持NaN，确认未做归并 |
+| `no-combine` | Dispatch＋GMM | full真实送达的逐route数据作精确参考；本次shared输出与逐route参考按原顺序重建最终输出，BF16精确对拍；最终输出区仍保持NaN |
 | `no-dispatch` | GMM＋Combine | full准备冻结的routed输入，区间外恢复count和Dispatched控制字；结果与full逐元素一致；Dispatch统计必须不增加 |
 | `dispatch-combine` | URMA Dispatch＋URMA Combine | 模拟专家返回全1、shared输出0；同时校验Dispatch数据及Combine结果/发送行数 |
 | `full` | Dispatch＋GMM＋Combine | 同输入MTE Combine精确对拍、expert counts、重复一致性、有限值及发送行数 |
@@ -39,17 +39,30 @@ python tests/test_mega_moe.py \
 
 裁剪模式当前要求所有有效routed块都能保存在ring中；任何rank超出容量会集体明确拒绝，避免把已覆盖的数据当作有效重放输入。普通full不受这项重放限制。
 
-测试使用 Gloo 交换控制信息与汇总 expert counts，不创建 HCCL SymmBuffer。适配内部启用 TileXR communicator-owned peer-memory 注册模式，TileXR 持有底层分配与注册，DeepGEMM 借用 payload 工作区；每个 peer owner 使用独立 QP。WQE 在 UB 组装后经 MTE3 写入 SQ，等待发布完成后敲门铃，再按实际 SQ head 回收 CQ。
+算子使用TileXR传输payload，不创建 HCCL SymmBuffer。Gloo用于控制、expert counts及区间外CPU参考校验；no-combine参考会通过Gloo收集full的实际送达数据，不计入被测launch。适配内部启用 TileXR communicator-owned peer-memory 注册模式，TileXR 持有底层分配与注册，DeepGEMM 借用 payload 工作区；每个 peer owner 使用独立 QP。WQE 在 UB 组装后经 MTE3 写入 SQ，等待发布完成后敲门铃，再按实际 SQ head 回收 CQ。
 
 Dispatch 使用 QP0–14；Combine 每个 AIV 独占 QP16–47。Combine 保留 PR2 的 batch/overlap 与窗口回收逻辑：BS≤256 时 batch为64行，较大BS为32行；overlap按BS取1/4/16行。同机仍使用 MTE，跨机使用 TileXR URMA WRITE。TileXR CQ协议要求每行独立CQE，适配据此计数和回收；不套用原Hcomm末行checkpoint的CQE数量推导。当前CQ回收采用有界等待，不据此宣称与原生版本性能一致。
 
-Dispatch实验中 `--combine-policy auto` 也选用 URMA v0，显式 `mte` 用于回归对照。`--urma-ports` 暂只支持默认 `auto`，不提供PR2原生端点的6/6+2选择。
+`--combine-policy auto` 调用原有 `select_pod_union_flash_policy`，保留原来按EP/模型/BS选择的逻辑，当前EP16自动选择MTE。显式 `urma-v0` 才强制URMA v0，显式 `mte` 强制MTE。原策略选中尚未适配的POD Union/V5时明确拒绝，不能静默替换成URMA v0。`--urma-ports` 暂只支持默认 `auto`，不提供PR2原生端点的6/6+2选择。
 
 ## 检查范围与限制
 
 三轮输入种子依次为0、1、0，检查输出有限值、重复输入输出一致性和独立汇总的 expert counts。URMA Combine 每轮额外运行相同输入、权重、路由及同一Dispatch实现的 MTE Combine，并进行逐元素精确对拍；同时用各source路由推导跨机发送行数，与实际WQE行数精确比较。该对照验证Combine，不是Dispatch独立数学参考。
 
-该入口仅支持双机各8卡的 EP16、低延迟模式、BF16 输出，不支持 timer、clock、phase trace 或正式性能测量。Host 桥临时镜像 TileXR 的通信参数与注册信息布局，必须配合匹配版本使用；这不是稳定的跨版本 ABI。
+该入口仅支持双机各8卡的 EP16、低延迟模式、BF16 输出，不支持原生GM timer、clock或正式性能测量。phase trace已接通：launcher显式添加 `--dispatch-phase-trace`，直接worker使用 `--dispatch-phase-dir <path>`。默认关闭；额外执行一次独立trace调用，导出96lane的NPY及JSON，核对容量、丢失记录和被裁剪阶段的事件缺席；坐标仍是rank-local，不表示跨rank时钟对齐。Host桥临时镜像TileXR的通信参数与注册信息布局，必须配合匹配版本使用；这不是稳定的跨版本ABI。
+
+## 未支持能力的可行性
+
+| 能力 | 可行性与改造点 | 当前状态 |
+| --- | --- | --- |
+| phase trace | 高：沿用迁移kernel已有的trace模板，补CLI、独立采集与产物/阶段校验 | 已接入；各模式实测范围见能力矩阵 |
+| clock-align | 较高：在TileXR注册区尾部保留独立mailbox，借用peer映射；ClockAlign接收外部owner，Gloo使用CPU gather。需核对mailbox隔离、生命周期及跨机设备时间戳 | 不支持，尚未接入；不得回退新建HCCL域 |
+| 原生逐事件GM timer | 中：向迁移kernel补原timer协议、参数及各阶段打点，再验证关闭开销、容量与导出；不能把现有phase trace重命名为timer | 不支持 |
+| 6/6+2端点 | 中：需要TileXR明确提供端点选择及匹配的队列/注册资源，不能直接套用Hcomm端点参数 | 不支持 |
+| EP32/64 | 中：移除16p限制前，须扩Dispatch peer-owner/QP分配并避开Combine QP区，核对TileXR资源预算及多机拓扑 | 不支持 |
+| 正式耗时分布 | 较高：先确定stream-event或task PMU口径，独立预热/采样、逐轮rank配对、报告极差；功能测试三轮不能替代 | 不支持 |
+
+`no-combine`调试中发现full结束后的routed/shared源工作区快照与实际消费值不一致。已保留失败与诊断记录，快照差异原因尚未确定；不宣称已定位为ring覆盖或缓存问题。正式校验使用full实际逐route送达数据和最终输出，仍保持零容差，不把内部临时区末态当作结果契约。
 
 ## 当前验证状态
 
@@ -59,6 +72,9 @@ Dispatch实验中 `--combine-policy auto` 也选用 URMA v0，显式 `mte` 用�
 - 相同双机16卡的官方 HCCL Test（`aiv_only`，4096B，1轮预热、2轮正式、`-c 2`）退出0并输出 `check_result: success`。前一次失败由试验脚本把 `HCCL_CONNECT_TIMEOUT` 错设为30秒引起；按当前 CANN 的合法下限改为120秒后检查通过，不把参数错误归因于机器通信故障。
 - 先前MTE Combine版本的 BS32、H5120/I2304、E384/topk6/shared1、balanced、LL1、BF16、clock关闭：两节点退出0，16份rank结果均完成三轮，有限值、重复一致性、expert counts和正常收尾检查通过；前后16卡空闲，未触发外层超时强杀。
 - 新URMA Combine候选 `0076e67` 在双机16p、BS32完成3轮：两节点退出0，16份rank结果均通过MTE Combine逐元素精确对拍、有限值、重复一致性和expert counts检查。每rank跨机URMA发送96行，与路由推导精确一致；前后16卡空闲，无外层强杀。运行标识 `dispatch16-20261207-145357`，紧凑核对结果保存为该运行的 `validated-full.json`。这是功能验证，无性能结论。
-- 其余五种裁剪模式的实现、CLI透传、准备/对拍和结果汇总已接通；六种模式的CANN kernel均编译通过。新模式的三组双机并行调试在启动前因占用超时退出，未启动新rank；尚不宣称这些模式实机通过，PR保持草稿。
+- 五裁剪模式均已完成16p功能验证，六模式trace kernel编译通过，五模式phase trace由候选 `3ef3b5b` 实测通过；no-combine及full由 `5e18c35` 通过原始launcher、16rank×3轮及额外phase trace，前后16卡idle。此前占用、对拍及控制器导入失败记录保留在能力矩阵，不据此宣称任意模型/BS组合都已测试。
+- `9f3ab4a` 的URMA full已补测balanced BS64/128/256/512/1024及uniform/skew BS32，各16rank×3轮、MTE精确对照和发送行数核对通过、后查idle。大BS裁剪模式尚未测试。
+- `5e18c35` 在24/27补测原始launcher的六模式auto：每模式16rank×3轮及额外phase trace均通过，汇总实际Combine后端均为MTE，未固定URMA v0；各次前后16卡idle，本轮lease已退出。独立20项CPU回归和审阅通过。固定候选、入口与远端产物路径见[紧凑验证记录](megamoe/results/tilexr-op-modes-16p-validation.json)。
+- 完整状态与固定候选见[能力矩阵](megamoe-capabilities.md)。PR保持草稿，内部源区末态快照差异仍未归因；当前只有功能验证，无正式性能结论。
 
 迁移来源为原 fork PR16 的独立 Dispatch 提交；原生 EP64 Hcomm 路径说明见 [URMA WRITE Dispatch](ep64-urma-dispatch.md)。

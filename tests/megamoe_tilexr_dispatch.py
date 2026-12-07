@@ -77,7 +77,8 @@ def test(local_rank, args):
 
     world = int(os.environ.get('WORLD_SIZE', '1')) * args.num_processes
     rank = int(os.environ.get('RANK', '0')) * args.num_processes + local_rank
-    if world != 16: raise ValueError('临时TileXR Dispatch入口仅验证EP16')
+    if world != 16 or args.num_processes != 8:
+        raise ValueError('临时TileXR Dispatch入口仅支持双机各8卡的EP16')
     torch.npu.set_device(local_rank)
     address, port = socket.gethostbyname(os.environ['MASTER_ADDR']), int(os.environ['MASTER_PORT'])
     os.environ['TILEXR_COMM_ID'] = f'{address}:{port}'
@@ -123,12 +124,19 @@ def test(local_rank, args):
                             domain.handle.buffer_ptrs, rank, capacity, e, k, h, i, shared,
                             (1, 1, 32), 'swiglu', clamp, True, None, None, True, None, False, 0, None, False, None)
                         torch.npu.synchronize()
-                        check_output(actual, expected.cpu())
-                        assert min(sent_rows) >= 0 and sum(sent_rows) > 0
+                        torch.testing.assert_close(actual, expected.cpu(), rtol=0, atol=0)
+                        assert min(sent_rows) >= 0
                     assert torch.isfinite(actual.float()).all()
                     if seed in references: check_output(actual, references[seed])
                     else: references[seed] = actual
                     local_counts = torch.bincount(routes.cpu().flatten(), minlength=e).to(torch.int32)
+                    if combine_urma:
+                        source_counts = [torch.empty_like(local_counts) for _ in range(world)]
+                        dist.all_gather(source_counts, local_counts, group=group)
+                        local_experts = slice(rank * (e // world), (rank + 1) * (e // world))
+                        expected_sent = sum(int(row[local_experts].sum()) for source, row in enumerate(source_counts)
+                                            if source // args.num_processes != rank // args.num_processes)
+                        assert sum(sent_rows) == expected_sent, (rank, sent_rows, expected_sent)
                     dist.all_reduce(local_counts, group=group)
                     counts += local_counts
                     torch.testing.assert_close(stats.cpu(), counts.reshape(world, -1)[rank], rtol=0, atol=0)

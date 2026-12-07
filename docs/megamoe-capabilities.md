@@ -4,92 +4,94 @@
 
 本表比较三条不同路径：原生HCCL/DeepEP入口；PR2 TileXR普通MTE离线adapter；PR3显式 `--comm-backend tilexr --dispatch-urma-write`。PR3的Dispatch使用迁移的URMA实现；Combine按原策略选择MTE或PR2 URMA v0调度，未替换为DeepEP。当前EP16的auto选MTE，显式urma-v0的队列也由TileXR提供。
 
+PR3列字体：**已支持且测试通过**，*已支持但未测试*；不支持或测试未通过保持普通字体。同一单元格含多个范围时分别标注。
+
 ## 算子模式与通信
 
 | 能力/参数 | 原生旧入口 | PR2 TileXR MTE | PR3 TileXR URMA |
 | --- | --- | --- | --- |
-| `full` | 已测试：历史16p/32p/64p，见原生报告 | 已测试：16p六档 | 已测试：16p BS32×3轮，候选0076e67 |
-| `dispatch` | 已测试：DeepEP API，非PR3 Dispatch | 不支持 | 已测试：16p BS32，候选2208004 |
-| `combine` | 已测试：DeepEP API | 不支持 | 已测试：16p BS32，PR2 URMA v0调度＋TileXR队列 |
-| `no-combine` | 不支持 | 不支持 | 已测试：5e18c35，16p BS32，真实送达参考及重建输出零容差；源快照差异未归因 |
-| `no-dispatch` | 已测试：16p，MTE/URMA v0 | 不支持 | 已测试：16p BS32，准备数据恢复后GMM＋Combine |
-| `dispatch-combine` | 已测试：DeepEP两API | 不支持 | 已测试：16p BS32，跳过GMM，区间外模拟专家输出 |
+| `full` | 已测试：历史16p/32p/64p，见原生报告 | 已测试：16p六档 | **已测试：16p BS32×3轮，候选0076e67** |
+| `dispatch` | 已测试：DeepEP API，非PR3 Dispatch | 不支持 | **已测试：16p BS32，候选2208004** |
+| `combine` | 已测试：DeepEP API | 不支持 | **已测试：16p BS32，PR2 URMA v0调度＋TileXR队列** |
+| `no-combine` | 不支持 | 不支持 | **已测试：5e18c35，16p BS32，真实送达参考及重建输出零容差**；源快照差异未归因 |
+| `no-dispatch` | 已测试：16p，MTE/URMA v0 | 不支持 | **已测试：16p BS32，准备数据恢复后GMM＋Combine** |
+| `dispatch-combine` | 已测试：DeepEP两API | 不支持 | **已测试：16p BS32，跳过GMM，区间外模拟专家输出** |
 | `baseline`非融合八步 | 已测试：历史运行；输出标NOT_CHECKED | 不支持 | 不支持 |
-| URMA WRITE Dispatch | 没测试已实现：迁移的原生Hcomm EP64 worker实验路径 | 不支持 | 已测试：16p BS32 full |
-| MTE Combine对照 | 已测试 | 已测试 | 已测试：full同输入精确对拍 |
-| URMA v0 Combine | 已测试：原生16p/64p等历史记录 | 不支持 | 已测试：16p BS32 full |
-| `--combine-policy auto` | 已测试：原生形状策略 | 已测试：MTE | 已测试：5e18c35六模式EP16均选MTE，复用原策略；不静默降级V5 |
-| `--combine-policy mte` | 已测试 | 已测试 | 已测试：旧PR3 full BS32对照路径 |
-| `--combine-policy urma-v0` | 已测试 | 不支持 | 已测试：六模式，BS32；候选及入口见下方证据 |
+| URMA WRITE Dispatch | 没测试已实现：迁移的原生Hcomm EP64 worker实验路径 | 不支持 | **已测试：16p BS32 full** |
+| MTE Combine对照 | 已测试 | 已测试 | **已测试：full同输入精确对拍** |
+| URMA v0 Combine | 已测试：原生16p/64p等历史记录 | 不支持 | **已测试：16p BS32 full** |
+| `--combine-policy auto` | 已测试：原生形状策略 | 已测试：MTE | **已测试：5e18c35六模式EP16均选MTE，复用原策略**；不静默降级V5 |
+| `--combine-policy mte` | 已测试 | 已测试 | **已测试：旧PR3 full BS32对照路径** |
+| `--combine-policy urma-v0` | 已测试 | 不支持 | **已测试：六模式，BS32**；候选及入口见下方证据 |
 | `--urma-ports 6/6+2` | 已测试：原生16p/64p端点对比 | 不支持 | 不支持；仅接受auto |
 | POD Union/URMA V5 | 没测试已实现：原生full特定形状；no-dispatch不支持 | 不支持 | 不支持 |
-| TileXR owns通信域、peer-memory、注册和SQ/CQ | 不支持：由原生HCCL/Hcomm持有 | 已测试：memory domain，无UDMA队列 | 已测试：full，shared-QP域 |
-| 算子payload通过TileXR，Gloo仅作控制及区间外校验 | 不支持：不是原生数据通路约定 | 已测试 | 已测试：full；no-combine逐route参考另外通过CPU/Gloo收集，不计入算子 |
+| TileXR owns通信域、peer-memory、注册和SQ/CQ | 不支持：由原生HCCL/Hcomm持有 | 已测试：memory domain，无UDMA队列 | **已测试：full，shared-QP域** |
+| 算子payload通过TileXR，Gloo仅作控制及区间外校验 | 不支持：不是原生数据通路约定 | 已测试 | **已测试：full**；no-combine逐route参考另外通过CPU/Gloo收集，不计入算子 |
 
 ## timer、clock、phase trace与计时
 
 | 能力/参数 | 原生旧入口 | PR2 TileXR MTE | PR3 TileXR URMA |
 | --- | --- | --- | --- |
-| `--timer 0`关闭原生打点 | 已测试；普通full仍可做PMU采样 | 已测试：仅功能测试 | 已测试：full；不等于30轮PMU采样 |
-| `--timer 1` / worker `--timer-dir` | 已测试：原生timer v4接口；部分归档为旧v3数据 | 不支持 | 已测试：full timer-only及三开；dispatch三开已测试未通过clock deadline；其余四模式没测试已实现 |
-| `--timer-warmups`及第11次trace导出 | 已测试：原生默认10次准备 | 不支持 | 已测试：full默认10预热＋第11次导出；其余模式/非默认预热没测试已实现 |
+| `--timer 0`关闭原生打点 | 已测试；普通full仍可做PMU采样 | 已测试：仅功能测试 | **已测试：full**；不等于30轮PMU采样 |
+| `--timer 1` / worker `--timer-dir` | 已测试：原生timer v4接口；部分归档为旧v3数据 | 不支持 | **已测试：full timer-only及三开**；dispatch三开已测试未通过clock deadline；*其余四模式没测试已实现* |
+| `--timer-warmups`及第11次trace导出 | 已测试：原生默认10次准备 | 不支持 | **已测试：full默认10预热＋第11次导出**；*其余模式/非默认预热没测试已实现* |
 | worker `--profile-timer`每个profiling sample打点 | 没测试已实现：原生普通kernel | 不支持 | 不支持 |
-| `--measure-timer` 10预热＋30轮 | 已测试：原生full/no-dispatch，task PMU | 不支持 | 已测试：full四种timer/clock组合，stream event；五裁剪模式没测试已实现，不等于task PMU |
-| `--measure-combine`原生combine包络 | 已测试：需timer1＋measure-timer | 不支持 | 已测试：full timer-only与三开；no-dispatch没测试已实现；均要求timer1＋measure-timer |
-| 原生v4 timer CSV/JSON | 已测试：原生路径；旧归档版本另标 | 不支持 | 已测试：full timer-only 16rank原解码器、CSV/Perfetto JSON；其余组合见上 |
-| 原生逐事件GM timer | 已测试：沿用原生GM timer | 不支持 | 已测试：full timer-only直接GM写入；其他模式没测试已实现；尚缺细分sched/final-reduce poll槽 |
+| `--measure-timer` 10预热＋30轮 | 已测试：原生full/no-dispatch，task PMU | 不支持 | **已测试：full四种timer/clock组合，stream event**；*五裁剪模式没测试已实现，不等于task PMU* |
+| `--measure-combine`原生combine包络 | 已测试：需timer1＋measure-timer | 不支持 | **已测试：full timer-only与三开**；*no-dispatch没测试已实现*；均要求timer1＋measure-timer |
+| 原生v4 timer CSV/JSON | 已测试：原生路径；旧归档版本另标 | 不支持 | **已测试：full timer-only 16rank原解码器、CSV/Perfetto JSON**；其余组合见上 |
+| 原生逐事件GM timer | 已测试：沿用原生GM timer | 不支持 | **已测试：full timer-only直接GM写入**；*其他模式没测试已实现*；尚缺细分sched/final-reduce poll槽 |
 | Recorder新打点 | 不支持：本PR不引入Recorder | 不支持 | 不支持 |
-| `--clock-align 0`关闭对齐 | 已测试 | 已测试 | 已测试：full |
-| `--clock-align 1`校准＋sleep-until-tick | 已测试：原生16p/32p/64p历史记录 | 不支持 | 已测试：full timer0及timer1三开、30轮；TileXR尾部mailbox＋Gloo CPU、不建HCCL；dispatch三开已测试未通过deadline，其余四模式没测试已实现 |
-| `--align-mode at-first/every` | 已测试：融合launch前；不是kernel内部阶段屏障 | 不支持 | 已测试：full at-first及every三开；其余模式没测试已实现，不提供内部阶段屏障 |
+| `--clock-align 0`关闭对齐 | 已测试 | 已测试 | **已测试：full** |
+| `--clock-align 1`校准＋sleep-until-tick | 已测试：原生16p/32p/64p历史记录 | 不支持 | **已测试：full timer0及timer1三开、30轮**；TileXR尾部mailbox＋Gloo CPU、不建HCCL；dispatch三开已测试未通过deadline，*其余四模式没测试已实现* |
+| `--align-mode at-first/every` | 已测试：融合launch前；不是kernel内部阶段屏障 | 不支持 | **已测试：full at-first及every三开**；*其余模式没测试已实现，不提供内部阶段屏障* |
 | `--align-mode dispatch/combine/dispatch-combine` | 已测试：DeepEP分步API边界 | 不支持 | 不支持 |
-| `--clock-align-lead-us`非默认值 | 没测试已实现：默认200000us已有测试 | 不支持 | 没测试已实现：复用1000～10000000us约束，默认200000us |
-| 共同rank0时间坐标、offset/release校验 | 已测试：原生clock路径 | 不支持 | 已测试：full含native timer＋clock＋phase共同导出；原始cycle保留rank本地值，另附rank0映射 |
-| worker `--dispatch-phase-dir`原始阶段NPY | 没测试已实现：仅原生Hcomm URMA Dispatch EP64实验；不同于timer | 不支持 | 已测试：六模式，每模式16份NPY/JSON，无丢失 |
-| TileXR六模式设备phase trace / `--dispatch-phase-trace` | 不支持 | 不支持 | 已测试：六模式原始launcher端到端，默认关闭/显式开启 |
+| `--clock-align-lead-us`非默认值 | 没测试已实现：默认200000us已有测试 | 不支持 | *没测试已实现：复用1000～10000000us约束，默认200000us* |
+| 共同rank0时间坐标、offset/release校验 | 已测试：原生clock路径 | 不支持 | **已测试：full含native timer＋clock＋phase共同导出**；原始cycle保留rank本地值，另附rank0映射 |
+| worker `--dispatch-phase-dir`原始阶段NPY | 没测试已实现：仅原生Hcomm URMA Dispatch EP64实验；不同于timer | 不支持 | **已测试：六模式，每模式16份NPY/JSON，无丢失** |
+| TileXR六模式设备phase trace / `--dispatch-phase-trace` | 不支持 | 不支持 | **已测试：六模式原始launcher端到端，默认关闭/显式开启** |
 | 常规msprof kernel CSV采样 | 已测试：原生路径 | 不支持：adapter功能测试不采集 | 不支持：当前不采集 |
-| 每step stream-event计时 | 已测试：原生DeepEP分步 | 不支持 | 已测试：五种裁剪模式，准备与JIT在event外；仅功能轮次 |
-| 30轮逐rank极差、最慢rank、P50/P95/P99 | 已测试：原生PMU/分步汇总 | 不支持 | 已测试：full四种timer/clock组合的10+30配对，tilexr_distributions.json；五裁剪模式没测试已实现 |
+| 每step stream-event计时 | 已测试：原生DeepEP分步 | 不支持 | **已测试：五种裁剪模式，准备与JIT在event外**；仅功能轮次 |
+| 30轮逐rank极差、最慢rank、P50/P95/P99 | 已测试：原生PMU/分步汇总 | 不支持 | **已测试：full四种timer/clock组合的10+30配对，tilexr_distributions.json**；*五裁剪模式没测试已实现* |
 | 独立每peer带宽、并发链路测量 | 不支持 | 不支持 | 不支持 |
 
 ## 配置范围、正确性和生命周期
 
 | 能力/参数 | 原生旧入口 | PR2 TileXR MTE | PR3 TileXR URMA |
 | --- | --- | --- | --- |
-| EP16双机各8卡 | 已测试 | 已测试 | 已测试：full |
+| EP16双机各8卡 | 已测试 | 已测试 | **已测试：full** |
 | EP8/32/64 | 已测试：相应原生路径，非任意组合 | 没测试已实现：需构建匹配的离线variant，现有记录仅EP16 | 不支持：Dispatch实验明确限制双机EP16 |
-| BS32 | 已测试 | 已测试 | 已测试：full |
-| BS64/128/256/512/1024 | 已测试：对应原生报告 | 已测试：六档full | 已测试：URMA full，9f3ab4a，16rank×3轮/档；裁剪模式没测试已实现，须满足ring容量 |
-| H5120/I2304、E384/topk6/shared1 | 已测试 | 已测试 | 已测试：full |
-| 其他H/I/E/topk/shared模型参数 | 没测试已实现：具体历史边界见原生报告 | 已测试：小形状解析用例；任意新variant须重建 | 没测试已实现：worker参数及约束，不代表任意形状均可用 |
-| `--routing balanced` | 已测试 | 已测试 | 已测试：full |
-| `--routing uniform/skew` | 没测试已实现：具体历史记录未逐组合确认 | 没测试已实现 | 已测试：full BS32、9f3ab4a，16rank×3轮；裁剪模式没测试已实现 |
-| `--LL 1` | 已测试 | 已测试 | 已测试：full |
+| BS32 | 已测试 | 已测试 | **已测试：full** |
+| BS64/128/256/512/1024 | 已测试：对应原生报告 | 已测试：六档full | **已测试：URMA full，9f3ab4a，16rank×3轮/档**；*裁剪模式没测试已实现，须满足ring容量* |
+| H5120/I2304、E384/topk6/shared1 | 已测试 | 已测试 | **已测试：full** |
+| 其他H/I/E/topk/shared模型参数 | 没测试已实现：具体历史边界见原生报告 | 已测试：小形状解析用例；任意新variant须重建 | *没测试已实现：worker参数及约束，不代表任意形状均可用* |
+| `--routing balanced` | 已测试 | 已测试 | **已测试：full** |
+| `--routing uniform/skew` | 没测试已实现：具体历史记录未逐组合确认 | 没测试已实现 | **已测试：full BS32、9f3ab4a，16rank×3轮**；*裁剪模式没测试已实现* |
+| `--LL 1` | 已测试 | 已测试 | **已测试：full** |
 | `--LL 0` / low-latency auto | 已测试：部分原生边界 | 已测试：LL0解析用例；auto不支持 | 不支持：要求显式LL1 |
-| BF16输出 | 已测试 | 已测试 | 已测试：full |
+| BF16输出 | 已测试 | 已测试 | **已测试：full** |
 | FP32输出 / RMSNorm | 已测试：原生部分LL0边界 | 不支持 | 不支持 |
-| 空rank / tokens=0 | 已测试：原生worker边界 | 已测试：解析用例；launcher不接受0 | 没测试已实现：worker可传0；launcher不接受0 |
-| 输出有限值、0/1/0重复一致性、expert counts | 已测试 | 已测试 | 已测试：full |
-| 同输入MTE Combine逐元素精确对拍 | 已测试：原生对照的对应路径 | 不支持：当前adapter仅重复一致性/解析参考 | 已测试：full，16rank×3轮 |
+| 空rank / tokens=0 | 已测试：原生worker边界 | 已测试：解析用例；launcher不接受0 | *没测试已实现：worker可传0*；launcher不接受0 |
+| 输出有限值、0/1/0重复一致性、expert counts | 已测试 | 已测试 | **已测试：full** |
+| 同输入MTE Combine逐元素精确对拍 | 已测试：原生对照的对应路径 | 不支持：当前adapter仅重复一致性/解析参考 | **已测试：full，16rank×3轮** |
 | 独立数学参考 | 已测试：相应原生baseline配置；不覆盖任意形状 | 已测试：小形状解析用例，非生产shared配置 | 不支持：当前full参考只隔离Combine，不验证Dispatch数学独立性 |
-| 裁剪模式有效行/元数据/scale对拍 | 不支持：原生分步为不同DeepEP协议 | 不支持 | 已测试：五种裁剪，按源rank/route排序，目标区清毒；no-combine核对真实送达值及最终输出 |
-| URMA发送行数对路由精确核对 | 已测试：原生对应记录 | 不支持 | 已测试：full、combine、no-dispatch、dispatch-combine；BS32每rank跨机96行 |
-| ring容量溢出拒绝与区间外恢复 | 已测试：原生no-dispatch | 不支持 | 没测试已实现：五裁剪模式集体拒绝，不读覆盖数据 |
-| 同步、销毁、无本轮PID、前后设备idle | 已测试：对应原生记录 | 已测试 | 已测试：六模式，各次后查16卡idle，本轮lease退出；后续其他任务占用不算本轮残留 |
+| 裁剪模式有效行/元数据/scale对拍 | 不支持：原生分步为不同DeepEP协议 | 不支持 | **已测试：五种裁剪，按源rank/route排序，目标区清毒**；no-combine核对真实送达值及最终输出 |
+| URMA发送行数对路由精确核对 | 已测试：原生对应记录 | 不支持 | **已测试：full、combine、no-dispatch、dispatch-combine**；BS32每rank跨机96行 |
+| ring容量溢出拒绝与区间外恢复 | 已测试：原生no-dispatch | 不支持 | *没测试已实现：五裁剪模式集体拒绝，不读覆盖数据* |
+| 同步、销毁、无本轮PID、前后设备idle | 已测试：对应原生记录 | 已测试 | **已测试：六模式，各次后查16卡idle，本轮lease退出**；后续其他任务占用不算本轮残留 |
 
 ## 入口和产物
 
 | 能力/参数 | 原生旧入口 | PR2 TileXR MTE | PR3 TileXR URMA |
 | --- | --- | --- | --- |
-| `tests/test_mega_moe.py`直接worker | 已测试 | 已测试 | 已测试：六模式，BS32、16p |
-| `scripts/launch_megamoe_ep64.sh`统一多机入口 | 已测试：对应原生部署 | 已测试：16p六档 | 已测试：5e18c35六模式auto＋phase trace；full/no-combine另测显式urma-v0 |
-| `pull_and_run_megamoe_ep64.sh`先git pull再launch | 已测试：历史入口 | 没测试已实现 | 没测试已实现；固定候选复现应使用不pull的launch入口 |
-| `--hosts/--num-processes/--port/--timeout` | 已测试 | 已测试 | 已测试：原始launcher六模式，EP16双机各8卡 |
-| `--repo/--env-file/--python`与固定commit打包分发 | 已测试 | 已测试 | 已测试：原始launcher六模式，固定候选打包及两机导入 |
-| `--tilexr-source/--tilexr-install/--tilexr-domain` | 不支持 | 已测试 | 已测试：六模式 |
-| `--tilexr-rounds`默认3 | 不支持 | 已测试：3轮 | 已测试：full 3轮；其他轮数没测试已实现 |
-| `--samples-dir`逐rank JSON | 已测试 | 已测试 | 已测试：六模式，裁剪模式每rank三份sample |
-| 六模式stage记录与缺rank/错stage拒绝 | 不支持 | 不支持 | 已测试：NPU六模式正向汇总；缺rank/错stage拒绝仅CPU已测试，未做NPU故障注入 |
+| `tests/test_mega_moe.py`直接worker | 已测试 | 已测试 | **已测试：六模式，BS32、16p** |
+| `scripts/launch_megamoe_ep64.sh`统一多机入口 | 已测试：对应原生部署 | 已测试：16p六档 | **已测试：5e18c35六模式auto＋phase trace**；full/no-combine另测显式urma-v0 |
+| `pull_and_run_megamoe_ep64.sh`先git pull再launch | 已测试：历史入口 | 没测试已实现 | *没测试已实现*；固定候选复现应使用不pull的launch入口 |
+| `--hosts/--num-processes/--port/--timeout` | 已测试 | 已测试 | **已测试：原始launcher六模式，EP16双机各8卡** |
+| `--repo/--env-file/--python`与固定commit打包分发 | 已测试 | 已测试 | **已测试：原始launcher六模式，固定候选打包及两机导入** |
+| `--tilexr-source/--tilexr-install/--tilexr-domain` | 不支持 | 已测试 | **已测试：六模式** |
+| `--tilexr-rounds`默认3 | 不支持 | 已测试：3轮 | **已测试：full 3轮**；*其他轮数没测试已实现* |
+| `--samples-dir`逐rank JSON | 已测试 | 已测试 | **已测试：六模式，裁剪模式每rank三份sample** |
+| 六模式stage记录与缺rank/错stage拒绝 | 不支持 | 不支持 | **已测试：NPU六模式正向汇总**；缺rank/错stage拒绝仅CPU已测试，未做NPU故障注入 |
 | `/opt/deepgemm-ep64`受限wrapper/容器执行 | 已测试：历史原生部署 | 不支持：走普通SSH入口 | 不支持：TileXR入口绕开该wrapper |
 | 公共Python `SymmBuffer`高层API直接选新TileXR模式 | 不支持 | 不支持：独立TileXR adapter | 不支持：本轮通过专用worker及私有_C桥接 |
 | `--skip-baseline` / DeepEP参考开关 | 已测试：原生路径 | 不支持：不调用DeepEP baseline | 不支持：不调用DeepEP baseline，full的MTE对拍仍执行 |

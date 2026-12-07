@@ -117,7 +117,8 @@ def validate(args, parser):
     if not args.tilexr_source or not args.tilexr_install:
         parser.error('TileXR 后端需要 --tilexr-source 和 --tilexr-install')
     policies = ('auto', 'mte', 'urma-v0') if args.dispatch_urma_write else ('auto', 'mte')
-    if (args.op_mode != 'full' or args.combine_policy not in policies or
+    modes = ('full', 'dispatch', 'combine', 'no-combine', 'no-dispatch', 'dispatch-combine') if args.dispatch_urma_write else ('full',)
+    if (args.op_mode not in modes or args.combine_policy not in policies or
             args.urma_ports != 'auto' or args.clock_align or args.timer_dir or args.profile_timer or
             args.measure_timer or args.rms_norm or args.out_dtype != 'bfloat16'):
         parser.error('TileXR支持full/BF16；Dispatch实验可选urma-v0 Combine，timer/clock/RMSNorm不支持开启')
@@ -130,6 +131,8 @@ def validate(args, parser):
 
 
 def verify(args, output):
+    if getattr(args, 'dispatch_urma_write', False):
+        return verify_dispatch_modes(args, output)
     world = len(args.hosts) * args.num_processes
     records = []
     for rank in range(world):
@@ -150,3 +153,36 @@ def verify(args, output):
         checks='finite_output/repeated_output/expert_counts', numerical_reference=False,
         records=records), indent=2) + '\n')
     print(f'TileXR full: {world} ranks × {len(args.num_tokens)} configs verified; {output}', flush=True)
+
+
+def verify_dispatch_modes(args, output):
+    from megamoe_tilexr_modes import MODES
+    world = len(args.hosts) * args.num_processes
+    records = []
+    for rank in range(world):
+        path = output / f'node{rank // args.num_processes:02d}' / f'rank{rank:04d}_tilexr_dispatch.json'
+        cases = json.loads(path.read_text())
+        if len(cases) != len(args.num_tokens):
+            raise RuntimeError(f'TileXR裁剪配置数不完整: {path}')
+        for record, tokens in zip(cases, args.num_tokens):
+            if (record['rank'] != rank or record['world_size'] != world or record['tokens_per_rank'] != tokens or
+                    record['op_mode'] != args.op_mode or record['rounds'] != args.tilexr_rounds or not record['cleanup_completed']):
+                raise RuntimeError(f'TileXR裁剪结果来源不一致: {path}')
+            if args.op_mode == 'full':
+                valid = all(record[k] == 'PASS' for k in ('finite_output', 'repeated_output', 'expert_counts'))
+                if args.combine_policy != 'mte':
+                    valid &= record['mte_combine_reference'] == 'PASS'
+            else:
+                samples = record['samples']
+                valid = record['correctness'] == 'PASS' and len(samples) == args.tilexr_rounds and all(
+                    row['op_mode'] == args.op_mode and row['executed_stages'] == list(MODES[args.op_mode]) and
+                    row['correctness'] == 'PASS' and row['duration_us'] >= 0 for row in samples)
+            if not valid:
+                raise RuntimeError(f'TileXR阶段校验失败: {path}')
+        records.extend(cases)
+    summary = dict(comm_backend='tilexr', control_backend='gloo', dispatch='tilexr-udma-write',
+                   combine='mte' if args.combine_policy == 'mte' else 'tilexr-urma-v0',
+                   op_mode=args.op_mode, executed_stages=list(MODES[args.op_mode]), ranks=world,
+                   tokens=args.num_tokens, rounds=args.tilexr_rounds, records=records)
+    (output / 'tilexr_summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+    print(f'TileXR {args.op_mode}: {world} ranks × {len(args.num_tokens)} configs verified; {output}', flush=True)

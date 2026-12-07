@@ -105,12 +105,18 @@ def test(local_rank, args):
                 reference_stats = torch.zeros_like(stats)
                 counts = torch.zeros(e, dtype=torch.int32)
                 references = {}
+                mode_records = []
                 for iteration in range(args.tilexr_rounds):
                     seed = iteration % 2
                     x, sf = make_npu_fp8((tokens, h), 22000 + seed + rank)
                     routes, scores = make_topk(tokens, k, e, 23000 + seed + rank,
                         routing=args.routing, routing_seed=seed, num_ranks=world, rank_idx=rank)
                     for destination, value in zip(views[:4], (x, sf, routes, scores)): destination[:tokens].copy_(value)
+                    if args.op_mode != 'full':
+                        from megamoe_tilexr_modes import run_mode
+                        mode_records.append(run_mode(domain, group, args,
+                            (e, capacity, k, h, i, shared, clamp), weights, shared_weights, tokens))
+                        continue
                     y = torch.empty((tokens, h), dtype=torch.bfloat16, device='npu')
                     deep_gemm._C.fp8_fp4_mega_moe(y, *weights, *shared_weights, stats, domain.handle,
                         domain.handle.buffer_ptrs, rank, capacity, e, k, h, i, shared,
@@ -142,7 +148,14 @@ def test(local_rank, args):
                     torch.testing.assert_close(stats.cpu(), counts.reshape(world, -1)[rank], rtol=0, atol=0)
                 # borrowed views必须在销毁TileXR owner前释放。
                 views = destination = None
-            record = dict(rank=rank, world_size=world, tokens_per_rank=tokens,
+            if mode_records:
+                record = dict(rank=rank, world_size=world, tokens_per_rank=tokens, op_mode=args.op_mode,
+                    dispatch='tilexr-udma-write', combine='tilexr-urma-v0' if combine_urma else 'mte',
+                    rounds=args.tilexr_rounds, samples=mode_records, correctness='PASS', cleanup_completed=True)
+                records.append(record)
+                print(json.dumps(record), flush=True)
+                continue
+            record = dict(rank=rank, world_size=world, tokens_per_rank=tokens, op_mode='full',
                           dispatch='tilexr-udma-write', combine='tilexr-urma-v0' if combine_urma else 'mte', rounds=args.tilexr_rounds,
                           mte_combine_reference='PASS' if combine_urma else 'NOT_RUN', urma_rows=sent_rows,
                           finite_output='PASS', repeated_output='PASS', expert_counts='PASS', cleanup_completed=True)

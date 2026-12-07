@@ -1,0 +1,16 @@
+{
+  "host": "a5-31-23",
+  "candidate": "df91146b6902d8a935a526bc92b9ac836d1ee646",
+  "tilexr_source": "365cb557d05ffa9d94e5d04b41596d08a3df0385",
+  "snapshot": "/mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/code/df91146b6902d8a935a526bc92b9ac836d1ee646-ffc6b096e13c4cf2079134854f9d4e6510200223706a2b42bf0de26364fd260d",
+  "host_extension_built": true,
+  "tilexr_built": true,
+  "import_exit": 0,
+  "output": "{\"deep_gemm\": \"/mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/code/df91146b6902d8a935a526bc92b9ac836d1ee646-ffc6b096e13c4cf2079134854f9d4e6510200223706a2b42bf0de26364fd260d/deep_gemm/__init__.py\", \"timer\": true}\n",
+  "error": "",
+  "npu_tests_run": false,
+  "blocked_host": "a5-31-22",
+  "blocker": "SSH timeout on direct and two jump routes",
+  "disk_allocated_bytes": 70729728,
+  "free_bytes": 311921228382208
+}

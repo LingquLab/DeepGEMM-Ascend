@@ -1,6 +1,7 @@
 # DeepGEMM Ascend
 
 **本分支的 POD wheel：** `setup.py` 构建 `deep_gemm_pod`，只包含 MegaMHC、MegaMoE 及其运行必需的源码和依赖，保留运行时 JIT。构建和模型接入方法见 [POD 使用指南](docs/megamoe-pod-inference.md)。下文介绍的完整算子源码仍在仓库中，其他算子不随此 wheel 发布。
+PR3实验入口：[使用TileXR通信域运行MegaMoE（中文README）](docs/pr3/README.md)，包含双机16p部署、六种op-mode、timer/clock/phase trace、结果检查与a5-31-22/23部署状态。
 
 DeepGEMM Ascend is a port of DeepGEMM to the HUAWEI Ascend platform. It is fully API-compatible with DeepGEMM and supports BF16, FP8, FP4 GEMM, MQA logits, and MegaMoE. On Ascend platforms, users can simply install the package and use the same APIs and development workflow as DeepGEMM on other supported platforms.
 

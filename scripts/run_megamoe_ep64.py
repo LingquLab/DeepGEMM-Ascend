@@ -144,6 +144,8 @@ def launch(args, output, code):
                 test.append('--measure-combine')
             if args.timer or args.measure_timer:
                 test.append('--skip-prof')
+            if args.timer and args.timer_warmups != 10:
+                test += ['--timer-warmups', str(args.timer_warmups)]
             # The deployed SSH wrapper checks the final worker argument as the output directory.
             test += ['--timer-dir' if args.timer else '--samples-dir', str(stage)]
             env = ['env', f'MASTER_ADDR={args.hosts[0]}', f'MASTER_PORT={args.port}',
@@ -416,7 +418,9 @@ def verify_steps(args, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--timer', type=int, choices=[0, 1], default=0,
-                        help='0关闭原生GM timer（默认）；1每档预热10次后导出第11次timer，TileXR六模式同样支持')
+                        help='0关闭原生GM timer（默认）；1按timer-warmups预热后独立导出trace，TileXR七模式同样支持')
+    parser.add_argument('--timer-warmups', type=int, default=10,
+                        help='独立timer trace前的预热次数，默认10；不改变正式性能采样的10预热＋30轮')
     parser.add_argument('--hosts', nargs='+', default=HOSTS, help='node 0 (this machine) first, then SSH hosts')
     parser.add_argument('--num-processes', type=int, default=8, help='NPUs per node')
     parser.add_argument('--LL', dest='low_latency', type=int, choices=(0, 1), default=1,
@@ -464,6 +468,8 @@ def main():
     parser.add_argument('--tilexr-domain', type=int, default=40, help='TileXR起始通信域，默认40')
     parser.add_argument('--tilexr-rounds', type=int, default=3, help='TileXR复用校验轮数，默认3，至少3')
     args = parser.parse_args()
+    if args.timer_warmups < 0:
+        parser.error('--timer-warmups必须非负')
     if args.dispatch_urma_write and args.comm_backend != 'tilexr':
         parser.error('此launcher的--dispatch-urma-write仅支持TileXR')
     if args.dispatch_phase_trace and args.comm_backend != 'tilexr':
@@ -495,7 +501,8 @@ def main():
         parser.error('分步模式使用 stream event 计时，不支持融合 timer/measure-timer')
     if restricted:
         if (args.clock_align != default_clock or args.clock_align_lead_us != 200000 or args.measure_timer or
-                args.low_latency != 1 or args.op_mode != 'full' or args.align_mode != 'at-first' or args.measure_combine):
+                args.low_latency != 1 or args.op_mode != 'full' or args.align_mode != 'at-first' or
+                args.measure_combine or args.timer_warmups != 10):
             parser.error(f'This restricted EP64 snapshot runs LL=1, clock-align={default_clock}, '
                          'lead=200000 us, without --measure-timer. Select the matching clock-on/off checkout.')
         print(f'Restricted EP64 test snapshot: clock-align={default_clock}, lead=200000 us', flush=True)

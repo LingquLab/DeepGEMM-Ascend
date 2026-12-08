@@ -7,13 +7,15 @@ MODES = {
     'no-combine': ('dispatch', 'gmm'),
     'no-dispatch': ('gmm', 'combine'),
     'dispatch-combine': ('dispatch', 'combine'),
+    'no-dispatch-combine': ('gmm',),
     'full': ('dispatch', 'gmm', 'combine'),
 }
 
 
 def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase_trace=None,
-             *, native_timer=None, clock=None, warmup=True, measure_combine=False):
+             *, native_timer=None, clock=None, warmup=True, measure_combine=False, replay=None):
     from contextlib import nullcontext
+    import hashlib
     import torch
     import torch.distributed as dist
     import deep_gemm
@@ -35,49 +37,57 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
             native_timer if which == mode else None, urma, 0, before, False,
             phase_trace if which == mode else None, which)
 
+    # collect窗口内输入不变；共享参考避免每个正式轮次重做full和大规模Gloo回收。
+    # 正确性三轮更换输入时不传replay，仍分别准备并精确校验。
     result = None
-    # 第一遍触发被选模式JIT；第二遍才记录event，两个准备full都在event之外。
+    # 独立正确性调用先触发JIT，再记录event；full准备始终在event之外。
     for measured in ((False, True) if warmup else (True,)):
-        reference = torch.empty((tokens, h), dtype=torch.bfloat16, device='npu')
-        launch('full', reference, torch.zeros(e // world, dtype=torch.int32, device='npu'), use_urma)
-        torch.npu.synchronize()
-        counts = state['prefixes'][:, world - 1].cpu().tolist()
-        blocks = sum((count + 255) // 256 for count in counts)
-        overflow = torch.tensor([int(blocks > state['ring_blocks'])], dtype=torch.int32)
-        dist.all_reduce(overflow, op=dist.ReduceOp.MAX, group=group)
-        if overflow.item():
-            raise ValueError('裁剪模式准备数据超过ring容量，不能重放已被覆盖的输入；需增大ring后再验证')
-        # 对拍以同一Dispatch/GMM产生的有效数据为参考；不冒充独立数学参考。
-        # metadata VF的原子slot顺序可变化；只比较有效行，并按源rank/route排序。
-        valid_rows = []
-        block_base = 0
-        for count in counts:
-            nblocks, fracs = (count + 255) // 256, (count + 15) // 16
-            remaining = count
-            for block in range(nblocks):
-                rows = min(remaining, (fracs // nblocks + int(block < fracs % nblocks)) * 16)
-                valid_rows.extend(range((block_base + block) * 256, (block_base + block) * 256 + rows))
-                remaining -= rows
-            block_base += nblocks
-        indices = torch.tensor(valid_rows, dtype=torch.int64)
-        expected_metadata, expected_order = state['source_metadata'].cpu()[indices].sort()
-        assert expected_metadata.unique().numel() == len(indices), '准备数据的源route不唯一'
-        expected_x = inputs[8].cpu().view(torch.uint8)[indices][expected_order]
-        expected_sf = inputs[9].cpu()[indices][expected_order]
-        expected_route_weights = state['route_weights'].cpu()[indices][expected_order]
-        expected_output = state['routed_output'].cpu()[indices][expected_order] if run_gmm and not run_combine else None
-        delivered_output = None
-        if expected_output is not None:
-            # full末态routed_output快照实测不等于真实送达值，原因尚待调查。
-            # 使用full真正消费的逐route数据，不依赖发送源工作区的末态快照。
-            # 此CPU/Gloo搬运仅用于区间外参考校验，不是算子payload通路。
-            local_delivery = state['combine_input'].cpu().float()
-            deliveries = [torch.empty_like(local_delivery) for _ in range(world)]
-            dist.all_gather(deliveries, local_delivery, group=group)
-            delivered_output = torch.stack([deliveries[int(meta) >> 24][int(meta) & 0xFFFFFF]
-                                             for meta in expected_metadata]).to(torch.bfloat16) if len(indices) else expected_output
+        if replay:
+            (reference, counts, blocks, indices, expected_metadata, expected_x, expected_sf,
+             expected_route_weights, expected_output, delivered_output, local_delivery) = replay['prepared']
+        else:
+            reference = torch.empty((tokens, h), dtype=torch.bfloat16, device='npu')
+            launch('full', reference, torch.zeros(e // world, dtype=torch.int32, device='npu'), use_urma)
+            torch.npu.synchronize()
+            counts = state['prefixes'][:, world - 1].cpu().tolist()
+            blocks = sum((count + 255) // 256 for count in counts)
+            overflow = torch.tensor([int(blocks > state['ring_blocks'])], dtype=torch.int32)
+            dist.all_reduce(overflow, op=dist.ReduceOp.MAX, group=group)
+            if overflow.item():
+                raise ValueError('裁剪模式准备数据超过ring容量，不能重放已被覆盖的输入；需增大ring后再验证')
+            # 对拍以同一Dispatch/GMM产生的有效数据为参考；不冒充独立数学参考。
+            # metadata VF的原子slot顺序可变化；只比较有效行，并按源rank/route排序。
+            valid_rows = []
+            block_base = 0
+            for count in counts:
+                nblocks, fracs = (count + 255) // 256, (count + 15) // 16
+                remaining = count
+                for block in range(nblocks):
+                    rows = min(remaining, (fracs // nblocks + int(block < fracs % nblocks)) * 16)
+                    valid_rows.extend(range((block_base + block) * 256, (block_base + block) * 256 + rows))
+                    remaining -= rows
+                block_base += nblocks
+            indices = torch.tensor(valid_rows, dtype=torch.int64)
+            expected_metadata, expected_order = state['source_metadata'].cpu()[indices].sort()
+            assert expected_metadata.unique().numel() == len(indices), '准备数据的源route不唯一'
+            expected_x = inputs[8].cpu().view(torch.uint8)[indices][expected_order]
+            expected_sf = inputs[9].cpu()[indices][expected_order]
+            expected_route_weights = state['route_weights'].cpu()[indices][expected_order]
+            expected_output = state['routed_output'].cpu()[indices][expected_order] if run_gmm and not run_combine else None
+            delivered_output = local_delivery = None
+            if expected_output is not None:
+                # full末态routed_output快照实测不等于真实送达值，原因尚待调查。
+                # 使用full真正消费的逐route数据，不依赖发送源工作区的末态快照。
+                # 此CPU/Gloo搬运仅用于区间外参考校验，不是算子payload通路。
+                local_delivery = state['combine_input'].cpu().float()
+                deliveries = [torch.empty_like(local_delivery) for _ in range(world)]
+                dist.all_gather(deliveries, local_delivery, group=group)
+                delivered_output = torch.stack([deliveries[int(meta) >> 24][int(meta) & 0xFFFFFF]
+                                                 for meta in expected_metadata]).to(torch.bfloat16) if len(indices) else expected_output
+            if replay is not None:
+                replay['prepared'] = (reference, counts, blocks, indices, expected_metadata, expected_x, expected_sf,
+                                      expected_route_weights, expected_output, delivered_output, local_delivery)
         shared_output = state['combine_input'][k * capacity:k * capacity + (tokens if shared else 0)]
-        expected_shared = shared_output.cpu().clone() if run_gmm and not run_combine else None
         # 清毒避免被测阶段漏写时误用准备full留下的数据。
         if run_dispatch:
             inputs[8].view(torch.uint8).fill_(255)
@@ -162,6 +172,9 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
                           urma_rows=rows, output_reference=(
                               'full-route-delivery' if expected_output is not None else 'full') if run_gmm else 'per-route-ones')
             result['clock_alignment'] = alignment or None
+            if run_gmm:
+                result['reference_output_sha256'] = hashlib.sha256(
+                    reference.cpu().view(torch.int16).numpy().tobytes()).hexdigest()
             if measure_combine:
                 from deep_gemm.mega.timer import collect_combine_sample
                 result['combine'] = collect_combine_sample(native_timer, rank)

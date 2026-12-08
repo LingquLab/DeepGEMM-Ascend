@@ -5,7 +5,7 @@ from contextlib import nullcontext
 
 
 ALIGN_MODES = ('dispatch', 'combine', 'dispatch-combine', 'every', 'at-first')
-OP_MODES = ('full', 'no-dispatch', 'no-combine', 'baseline', 'dispatch', 'combine', 'dispatch-combine')
+OP_MODES = ('full', 'no-dispatch', 'no-combine', 'no-dispatch-combine', 'baseline', 'dispatch', 'combine', 'dispatch-combine')
 FUSED_MODES = ('full', 'no-dispatch')
 
 

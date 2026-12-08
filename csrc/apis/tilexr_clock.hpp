@@ -5,7 +5,7 @@
 static void register_tilexr_clock(py::module_& m) {
     m.def("_tilexr_clock_mailboxes", [](const SymmBuffer& owner, uint64_t offset, uint64_t bytes) {
         const auto world = owner.buffer_ptrs.size();
-        TORCH_CHECK(owner.tilexr_channels != nullptr && owner.allocation == nullptr,
+        TORCH_CHECK(owner.allocation == nullptr,
                     "clock mailbox borrowing requires a TileXR-owned buffer");
         TORCH_CHECK(world == 16 && offset % alignof(clock_align::Mailbox) == 0 &&
                     bytes == world * sizeof(clock_align::Mailbox) &&

@@ -119,26 +119,25 @@ def validate(args, parser):
     if not args.tilexr_source or not args.tilexr_install:
         parser.error('TileXR 后端需要 --tilexr-source 和 --tilexr-install')
     policies = ('auto', 'mte', 'urma-v0') if args.dispatch_urma_write else ('auto', 'mte')
-    modes = ('full', 'dispatch', 'combine', 'no-combine', 'no-dispatch', 'dispatch-combine') if args.dispatch_urma_write else ('full',)
+    from megamoe_tilexr_modes import MODES
+    modes = MODES
     if (args.op_mode not in modes or args.combine_policy not in policies or
             args.urma_ports != 'auto' or args.profile_timer or args.rms_norm or args.out_dtype != 'bfloat16'):
         parser.error('TileXR需要支持的op-mode/BF16；不支持profile-timer、端点选择或RMSNorm')
-    if not args.dispatch_urma_write and (args.clock_align or args.timer_dir or args.measure_timer):
-        parser.error('TileXR普通MTE adapter尚未接入timer/clock/正式计时；请显式使用Dispatch后端')
-    if args.dispatch_urma_write and args.align_mode not in ('at-first', 'every'):
+    if args.align_mode not in ('at-first', 'every'):
         parser.error('TileXR各op-mode是单次融合launch，clock仅支持at-first/every')
     if args.samples_dir is None:
         args.samples_dir = args.timer_dir
     if args.low_latency == 'auto' or args.tilexr_rounds < 3 or not args.samples_dir:
         parser.error('TileXR 需要显式 low-latency 0/1、至少3轮和 --samples-dir')
-    if args.dispatch_urma_write and args.low_latency != '1':
-        parser.error('临时TileXR Dispatch入口需要LL1')
+    if args.low_latency != '1':
+        parser.error('统一阶段入口当前需要LL1')
     if not 1 <= args.tilexr_domain <= 65535:
         parser.error('--tilexr-domain 必须在1..65535，避免与Gloo控制端口冲突')
 
 
 def verify(args, output):
-    if getattr(args, 'dispatch_urma_write', False):
+    if args.comm_backend == 'tilexr':
         return verify_dispatch_modes(args, output)
     world = len(args.hosts) * args.num_processes
     records = []
@@ -197,7 +196,7 @@ def verify_dispatch_modes(args, output):
             use_urma = dispatch_combine_policy(args, ((5120, 2304), 384, 6, tokens, 1, None, 10), world)
             if (record['rank'] != rank or record['world_size'] != world or record['tokens_per_rank'] != tokens or
                     record['op_mode'] != args.op_mode or record['rounds'] != args.tilexr_rounds or not record['cleanup_completed'] or
-                    record.get('combine') != ('tilexr-urma-v0' if use_urma else 'mte')):
+                    record.get('combine') != (('native-urma-v0' if args.comm_backend == 'hccl' else 'tilexr-urma-v0') if use_urma else 'mte')):
                 raise RuntimeError(f'TileXR裁剪结果来源不一致: {path}')
             if args.op_mode == 'full':
                 valid = all(record[k] == 'PASS' for k in ('finite_output', 'repeated_output', 'expert_counts'))
@@ -239,7 +238,8 @@ def verify_dispatch_modes(args, output):
                         json.loads(trace_path.with_suffix('.json').read_text()) != trace):
                     raise RuntimeError(f'TileXR phase trace产物缺失、不完整或来源不一致: {path}')
         records.extend(cases)
-    summary = dict(comm_backend='tilexr', control_backend='gloo', dispatch='tilexr-udma-write',
+    summary = dict(comm_backend=args.comm_backend, control_backend='gloo',
+                   dispatch=records[0]['dispatch'],
                    combine_policy=args.combine_policy,
                    combine_backends=sorted({r['combine'] for r in records}),
                    op_mode=args.op_mode, executed_stages=list(MODES[args.op_mode]), ranks=world,

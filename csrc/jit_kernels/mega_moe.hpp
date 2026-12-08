@@ -46,7 +46,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     DJ_HOST_ASSERT(!use_urma or (mega_moe::layout::supports_combine_urma(config.num_ranks) and args.urma_rows != nullptr),
                    "URMA Combine requires prepared channels on EP8/16/32/64");
     const bool interleave_nz = is_low_latency and args.num_tokens <= 32;
-    const auto code = std::format(R"(
+    const auto code = std::format("#define DEEP_GEMM_OP_MODE {}\n", args.tilexr_op_mode) + std::format(R"(
 #define DEEP_GEMM_NATIVE_A4 {}
 #define DEEP_GEMM_COMBINE_URMA {}
 #define DEEP_GEMM_COMBINE_URMA_PORT_MODE {}

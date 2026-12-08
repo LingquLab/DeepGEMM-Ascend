@@ -15,6 +15,17 @@ from megamoe_tilexr import check_install, verify_dispatch_modes, dispatch_combin
 
 
 class TileXRContract(unittest.TestCase):
+    def test_cleanup_failure_keeps_the_primary_error(self):
+        from megamoe_domains import close_after_error
+        class Domain:
+            def close(self):
+                raise RuntimeError('cleanup failed')
+        domain = Domain()
+        primary = ValueError('launch failed')
+        close_after_error(domain, primary)
+        self.assertIs(primary.resources, domain)
+        self.assertIn('cleanup failed', primary.__notes__[0])
+
     def test_parallel_controllers_do_not_share_a_remote_stage_name(self):
         import os
         runner = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
@@ -76,13 +87,13 @@ class TileXRContract(unittest.TestCase):
     def test_mode_results_cannot_claim_a_different_stage_or_skip_a_rank(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            args = SimpleNamespace(hosts=['node0', 'node1'], num_processes=1, num_tokens=[32],
+            args = SimpleNamespace(comm_backend='tilexr', hosts=['node0', 'node1'], num_processes=1, num_tokens=[32],
                                    tilexr_rounds=3, op_mode='dispatch', combine_policy='mte', low_latency=True)
             for rank in range(2):
                 folder = root / f'node{rank:02d}'
                 folder.mkdir()
                 record = dict(rank=rank, world_size=2, tokens_per_rank=32, op_mode='dispatch',
-                              rounds=3, cleanup_completed=True, correctness='PASS', combine='mte', samples=[
+                              rounds=3, cleanup_completed=True, correctness='PASS', dispatch='tilexr-udma-write', combine='mte', samples=[
                                   dict(op_mode='dispatch', executed_stages=['dispatch'], correctness='PASS', duration_us=1)
                                   for _ in range(3)])
                 (folder / f'rank{rank:04d}_tilexr_dispatch.json').write_text(json.dumps([record]))
@@ -129,12 +140,12 @@ class TileXRContract(unittest.TestCase):
             root = Path(tmp)
             node = root / 'node00'
             node.mkdir()
-            args = SimpleNamespace(hosts=['node0'], num_processes=1, num_tokens=[32], tilexr_rounds=1,
+            args = SimpleNamespace(comm_backend='tilexr', hosts=['node0'], num_processes=1, num_tokens=[32], tilexr_rounds=1,
                                    op_mode='dispatch', combine_policy='mte', low_latency=True, dispatch_phase_trace=True)
             trace = dict(op_mode='dispatch', stage_exclusion='PASS', complete=True, dropped=0,
                          lanes=96, records=1, file='rank0000_dispatch_phase.npy')
             record = dict(rank=0, world_size=1, tokens_per_rank=32, op_mode='dispatch', rounds=1,
-                          cleanup_completed=True, correctness='PASS', combine='mte', phase_trace=trace, samples=[
+                          cleanup_completed=True, correctness='PASS', dispatch='tilexr-udma-write', combine='mte', phase_trace=trace, samples=[
                               dict(op_mode='dispatch', executed_stages=['dispatch'], correctness='PASS', duration_us=1)])
             path = node / 'rank0000_tilexr_dispatch.json'
             path.write_text(json.dumps([record]))
@@ -163,7 +174,7 @@ class TileXRContract(unittest.TestCase):
 
     def test_six_dispatch_modes_accept_independent_timing_flags_before_resource_checks(self):
         runner = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
-        for mode in ('full', 'dispatch', 'combine', 'no-combine', 'no-dispatch', 'dispatch-combine'):
+        for mode in ('full', 'dispatch', 'combine', 'no-combine', 'no-dispatch', 'dispatch-combine', 'no-dispatch-combine'):
             with self.subTest(mode=mode):
                 result = subprocess.run([sys.executable, str(runner), '--comm-backend', 'tilexr',
                     '--dispatch-urma-write', '--op-mode', mode, '--timer', '1', '--clock-align', '1',

@@ -22,9 +22,9 @@ namespace deep_gemm::ep64_dispatch {
 #define DEEP_GEMM_TILEXR_OP_MODE 0
 #endif
 // full=0, dispatch=1, combine=2, no-combine=3, no-dispatch=4, dispatch-combine=5。
-inline constexpr bool kRunDispatch = DEEP_GEMM_TILEXR_OP_MODE != 2 && DEEP_GEMM_TILEXR_OP_MODE != 4;
-inline constexpr bool kRunGmm = DEEP_GEMM_TILEXR_OP_MODE == 0 || DEEP_GEMM_TILEXR_OP_MODE == 3 || DEEP_GEMM_TILEXR_OP_MODE == 4;
-inline constexpr bool kRunCombine = DEEP_GEMM_TILEXR_OP_MODE != 1 && DEEP_GEMM_TILEXR_OP_MODE != 3;
+inline constexpr bool kRunDispatch = DEEP_GEMM_TILEXR_OP_MODE != 2 && DEEP_GEMM_TILEXR_OP_MODE != 4 && DEEP_GEMM_TILEXR_OP_MODE != 6;
+inline constexpr bool kRunGmm = DEEP_GEMM_TILEXR_OP_MODE == 0 || DEEP_GEMM_TILEXR_OP_MODE == 3 || DEEP_GEMM_TILEXR_OP_MODE == 4 || DEEP_GEMM_TILEXR_OP_MODE == 6;
+inline constexpr bool kRunCombine = DEEP_GEMM_TILEXR_OP_MODE != 1 && DEEP_GEMM_TILEXR_OP_MODE != 3 && DEEP_GEMM_TILEXR_OP_MODE != 6;
 
 // The SIMD math is shared with the base MegaMoE kernel.
 using deep_gemm::mega_moe::vf_cast_fp4_to_fp8_scaled;

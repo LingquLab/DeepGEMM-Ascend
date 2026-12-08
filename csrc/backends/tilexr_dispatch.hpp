@@ -4,6 +4,29 @@
 #include <dlfcn.h>
 #include <deep_gemm/ep64_dispatch/tilexr_channel.hpp>
 namespace deep_gemm {
+// PR2的memory-domain/MTE内存映射；不创建UDMA队列或HCCL域。
+static std::vector<int64_t> tilexr_mte_domain(uint64_t library, uint64_t communicator,
+                                             uint64_t bytes, uint32_t rank) {
+    struct MemoryPrefix {
+        int rank, local_rank, ranks, local_ranks;
+        uint32_t flags;
+        uint8_t* peers[256];
+    };
+    using Query = int(*)(void*, void**);
+    const auto query = reinterpret_cast<Query>(dlsym(reinterpret_cast<void*>(library), "TileXRGetCommArgsHost"));
+    DJ_HOST_ASSERT(query != nullptr);
+    void* raw = nullptr;
+    DJ_HOST_ASSERT(query(reinterpret_cast<void*>(communicator), &raw) == 0 and raw != nullptr);
+    const auto args = static_cast<MemoryPrefix*>(raw);
+    DJ_HOST_ASSERT(args->rank == rank and args->ranks == 16);
+    std::vector<int64_t> peers;
+    for (uint32_t peer = 0; peer < 16; ++peer) {
+        DJ_HOST_ASSERT(args->peers[peer] != nullptr);
+        peers.push_back(reinterpret_cast<int64_t>(args->peers[peer]) + 4 * 1024 * 1024);
+    }
+    DJ_ACL_CHECK(aclrtMemset(reinterpret_cast<void*>(peers[rank]), bytes, 0, bytes));
+    return peers;
+}
 static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, uint64_t bytes, uint32_t rank) {
     struct CommPrefix {
         int rank, local_rank, ranks, local_ranks;

@@ -1,12 +1,14 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
 # 临时PR16迁移验证：TileXR域分配/UDMA，原Dispatch与PR2 URMA v0 Combine调度。
 import ctypes as ct
+import hashlib
 from pathlib import Path
 import os
 
 
 class DispatchDomain:
-    def __init__(self, group, prefix, include, config, domain, combine_urma, *, clock_align=False, lead_us=200000):
+    def __init__(self, group, prefix, include, config, domain, combine_urma, *, clock_align=False, lead_us=200000,
+                 allocation_capacity=0):
         import deep_gemm
         import torch
         self.comm = ct.c_void_p()
@@ -18,10 +20,11 @@ class DispatchDomain:
         self.descriptors = self.channels = None
         self.combine_descriptors = None
         self.clock = self.mailboxes = None
+        self.clock_group = None
         self._closed = False
-        e, t, k, h, i, shared = config
-        self.bytes, self.slice_inputs = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
-            group.size(), e, t, k, h, i, 'fp8xfp4', 'swiglu', shared, 0, True)
+        from megamoe_domains import workspace_layout, close_after_error
+        self.bytes, self.slice_inputs, prime, self.allocation_capacity = workspace_layout(
+            group, config, allocation_capacity, dispatch=True)
         sector = deep_gemm._C._clock_align_mailbox_bytes
         mailbox_offset = (self.bytes + sector - 1) // sector * sector
         mailbox_bytes = group.size() * sector
@@ -40,23 +43,30 @@ class DispatchDomain:
             self.handle = deep_gemm._C._tilexr_dispatch_buffer(
                 group.rank(), bridge['peers'], self.bytes, self.channels.data_ptr(), str(include),
                 self.combine_descriptors.data_ptr() if combine_urma else 0)
+            prime(self.handle)
             self.buffer = self.handle.buffer
             if clock_align:
                 from deep_gemm.mega.clock_align import ClockAlign
                 self.mailboxes = deep_gemm._C._tilexr_clock_mailboxes(self.handle, mailbox_offset, mailbox_bytes)
-                self.clock = ClockAlign(group, lead_us, mailboxes=self.mailboxes)
+                import torch.distributed as dist
+                self.clock_group = dist.new_group(backend='gloo')
+                self.clock = ClockAlign(self.clock_group, lead_us, mailboxes=self.mailboxes)
             torch.npu.synchronize()
             import torch.distributed as dist
             dist.barrier(group)
-        except BaseException:
-            self.close()
+        except BaseException as error:
+            close_after_error(self, error)
             raise
 
     def close(self):
         if self._closed: return
         import torch
+        import torch.distributed as dist
         torch.npu.synchronize()
         self.clock = self.mailboxes = None
+        if self.clock_group is not None:
+            dist.destroy_process_group(self.clock_group)
+            self.clock_group = None
         self.handle = None
         self.buffer = None
         self.descriptors = self.channels = None
@@ -82,7 +92,7 @@ class DispatchDomain:
         return False
 
 
-def test(local_rank, args):
+def test(local_rank, args, *, control_group=None, native_group=None):
     from datetime import timedelta
     import json
     import socket
@@ -91,18 +101,36 @@ def test(local_rank, args):
     import deep_gemm
     from test_mega_moe import make_npu_fp4, make_npu_fp8, make_topk, check_output
 
+    if args.samples_dir is None:
+        args.samples_dir = args.timer_dir
+
     world = int(os.environ.get('WORLD_SIZE', '1')) * args.num_processes
     rank = int(os.environ.get('RANK', '0')) * args.num_processes + local_rank
     if world != 16 or args.num_processes != 8:
-        raise ValueError('临时TileXR Dispatch入口仅支持双机各8卡的EP16')
+        raise ValueError('统一阶段验证入口当前支持双机各8卡的EP16')
     torch.npu.set_device(local_rank)
     address, port = socket.gethostbyname(os.environ['MASTER_ADDR']), int(os.environ['MASTER_PORT'])
     os.environ['TILEXR_COMM_ID'] = f'{address}:{port}'
-    dist.init_process_group('gloo', init_method=f'tcp://{address}:{port}', rank=rank, world_size=world,
-                            timeout=timedelta(seconds=180))
-    group = dist.group.WORLD
+    owns_group = control_group is None
+    if owns_group:
+        dist.init_process_group('gloo', init_method=f'tcp://{address}:{port}', rank=rank, world_size=world,
+                                timeout=timedelta(seconds=180))
+    group = dist.group.WORLD if owns_group else control_group
     records = []
+    native = args.comm_backend == 'hccl'
+    owns_native_group = native and native_group is None
+    if native:
+        from megamoe_domains import NativeDomain as Domain
+    elif args.dispatch_urma_write:
+        Domain = DispatchDomain
+    else:
+        from megamoe_domains import MteDomain as Domain
+    dispatch_backend = 'native-mte' if native else ('tilexr-udma-write' if args.dispatch_urma_write else 'tilexr-mte')
+    allocation_capacity = max(getattr(args, 'allocation_capacity', 0),
+        *(max(config[3], 1) if config[5] is None else config[5] for config in args.configs))
     try:
+        if owns_native_group:
+            native_group = dist.new_group(backend='hccl')
         for index, original in enumerate(args.configs):
             from megamoe_tilexr import dispatch_combine_policy
             combine_urma = dispatch_combine_policy(args, original, world)
@@ -115,12 +143,16 @@ def test(local_rank, args):
             if shared:
                 shared_weights = deep_gemm.transform_weights_for_mega_moe(
                     make_npu_fp8((2 * shared * i, h), 24000), make_npu_fp8((h, shared * i), 25000))
-            with DispatchDomain(group, args.tilexr_install, args.tilexr_source / 'include',
+            with Domain(group, args.tilexr_install, args.tilexr_source / 'include' if args.tilexr_source else None,
                                 (e, capacity, k, h, i, shared), args.tilexr_domain + index, combine_urma,
-                                clock_align=args.clock_align, lead_us=args.clock_align_lead_us) as domain:
+                                clock_align=args.clock_align, lead_us=args.clock_align_lead_us,
+                                allocation_capacity=allocation_capacity,
+                                **({'hccl_group': native_group} if native else {})) as domain:
                 from megamoe_tilexr_timing import TileXRTiming
                 timing = TileXRTiming(domain, args, rank, (e, capacity, k, h, i, shared, clamp), weights, shared_weights, tokens)
                 views = domain.slice_inputs(domain.handle)
+                progress_blocks = deep_gemm._C._tilexr_stage_views(
+                    domain.handle, e, capacity, k, h, i, shared)['progress'].shape[1]
                 stats = torch.zeros(e // world, dtype=torch.int32, device='npu')
                 reference_stats = torch.zeros_like(stats)
                 counts = torch.zeros(e, dtype=torch.int32)
@@ -167,17 +199,22 @@ def test(local_rank, args):
                 views = destination = None
             if mode_records:
                 record = dict(rank=rank, world_size=world, tokens_per_rank=tokens, op_mode=args.op_mode,
-                    dispatch='tilexr-udma-write', combine='tilexr-urma-v0' if combine_urma else 'mte',
+                    dispatch=dispatch_backend, combine=('native-urma-v0' if native else 'tilexr-urma-v0') if combine_urma else 'mte',
                     rounds=args.tilexr_rounds, samples=mode_records, correctness='PASS', cleanup_completed=True)
                 record.update(instrumentation)
+                record['allocation_capacity'] = allocation_capacity
+                record['workspace_progress_blocks'] = progress_blocks
                 records.append(record)
                 print(json.dumps(record), flush=True)
                 continue
             record = dict(rank=rank, world_size=world, tokens_per_rank=tokens, op_mode='full',
-                          dispatch='tilexr-udma-write', combine='tilexr-urma-v0' if combine_urma else 'mte', rounds=args.tilexr_rounds,
+                          dispatch=dispatch_backend, combine=('native-urma-v0' if native else 'tilexr-urma-v0') if combine_urma else 'mte', rounds=args.tilexr_rounds,
                           mte_combine_reference='PASS' if combine_urma else 'NOT_RUN', urma_rows=sent_rows,
                           finite_output='PASS', repeated_output='PASS', expert_counts='PASS', cleanup_completed=True)
+            record['output_sha256'] = hashlib.sha256(actual.view(torch.int16).numpy().tobytes()).hexdigest()
             record.update(instrumentation)
+            record['allocation_capacity'] = allocation_capacity
+            record['workspace_progress_blocks'] = progress_blocks
             records.append(record)
             print(json.dumps(record), flush=True)
         args.samples_dir.mkdir(parents=True, exist_ok=True)
@@ -188,4 +225,7 @@ def test(local_rank, args):
         traceback.print_exc()
         raise
     finally:
-        dist.destroy_process_group(group)
+        if owns_native_group and native_group is not None:
+            dist.destroy_process_group(native_group)
+        if owns_group:
+            dist.destroy_process_group(group)

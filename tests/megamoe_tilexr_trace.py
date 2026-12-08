@@ -22,10 +22,10 @@ def export_trace(trace, path, mode, clock_alignment=None):
     forbidden = set()
     if mode in ('dispatch', 'combine', 'dispatch-combine'):
         forbidden.update((4, 5, 6, 18, 19, 21))
-    if mode in ('combine', 'no-dispatch'):
+    if mode in ('combine', 'no-dispatch', 'no-dispatch-combine'):
         forbidden.update((2, 3, 9, 10, 25, *range(27, 37), 37, 38, 41, 42, 44, 45, 46, 47,
                           52, 53, 54, 55, 56, 57, 58, 59, 61))
-    if mode in ('dispatch', 'no-combine'):
+    if mode in ('dispatch', 'no-combine', 'no-dispatch-combine'):
         forbidden.update((13, 14, 15, 16, 17, 26))
     if events & forbidden:
         raise AssertionError(f'phase trace含被裁剪阶段事件: {sorted(events & forbidden)}')

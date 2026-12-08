@@ -458,7 +458,7 @@ def main():
     parser.add_argument('--dispatch-urma-write', action='store_true',
                         help='默认关闭；TileXR改用URMA WRITE Dispatch；不传时使用原生MTE kernel与TileXR memory domain')
     parser.add_argument('--dispatch-phase-trace', action='store_true',
-                        help='默认关闭；TileXR Dispatch六模式额外采集一次独立phase trace，保存在各node结果目录')
+                        help='默认关闭；TileXR七模式独立phase捕获：URMA为设备细分事件，MTE为原生GM timer投影；不计入正式采样')
     parser.add_argument('--tilexr-source', type=Path, help='所有节点一致的TileXR PR268源码绝对路径')
     parser.add_argument('--tilexr-install', type=Path, help='与当前候选头文件匹配的TileXR安装绝对路径')
     parser.add_argument('--tilexr-domain', type=int, default=40, help='TileXR起始通信域，默认40')
@@ -466,8 +466,8 @@ def main():
     args = parser.parse_args()
     if args.dispatch_urma_write and args.comm_backend != 'tilexr':
         parser.error('此launcher的--dispatch-urma-write仅支持TileXR')
-    if args.dispatch_phase_trace and not (args.comm_backend == 'tilexr' and args.dispatch_urma_write):
-        parser.error('--dispatch-phase-trace需要TileXR Dispatch后端')
+    if args.dispatch_phase_trace and args.comm_backend != 'tilexr':
+        parser.error('--dispatch-phase-trace需要TileXR后端')
     if args.comm_backend == 'tilexr':
         from megamoe_tilexr_modes import MODES
         modes = MODES
@@ -475,7 +475,7 @@ def main():
         if (restricted or args.op_mode not in modes or args.combine_policy not in policies or args.urma_ports != 'auto'):
             parser.error('TileXR后端需要普通SSH入口、支持的op-mode和Combine策略')
         if args.align_mode not in ('at-first', 'every'):
-            parser.error('TileXR六模式都是单次融合launch，clock仅支持at-first/every')
+            parser.error('TileXR七模式都是单次融合launch，clock仅支持at-first/every')
         if args.low_latency != 1:
             parser.error('TileXR统一阶段入口需要--LL 1')
         if (not args.tilexr_source or not args.tilexr_install or not args.tilexr_source.is_absolute() or

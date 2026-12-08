@@ -1,5 +1,5 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-"""TileXR六模式的独立clock、原生GM timer、phase trace与正式event采样。"""
+"""TileXR七模式的独立clock、原生GM timer、phase trace与正式event采样。"""
 from contextlib import nullcontext
 
 
@@ -50,8 +50,15 @@ class TileXRTiming:
         case = f'case{index:03d}_bs{self.tokens}'
         result = dict(clock_align=bool(self.domain.clock), clock_alignment=self.alignments,
                       timer=None, phase_trace=None, measurement=None)
+        want_phase = args.dispatch_phase_dir is not None
+        project_native_phase = want_phase and not args.dispatch_urma_write
         phase = (torch.zeros(deep_gemm._C.get_dispatch_phase_trace_shape(4096), dtype=torch.int64, device='npu')
-                 if args.dispatch_phase_dir is not None else None)
+                 if want_phase and not project_native_phase else None)
+        capture_timer = self.timer
+        if project_native_phase and capture_timer is None:
+            from deep_gemm.mega.timer import allocate_timer
+            # 仅用于独立trace launch；正式timer0采样始终传self.timer=None。
+            capture_timer = allocate_timer('npu')
 
         def capture(native, trace):
             if native is not None:
@@ -65,11 +72,11 @@ class TileXRTiming:
             torch.testing.assert_close(output.cpu(), reference, rtol=0, atol=0)
             return None
 
-        if self.timer is not None or phase is not None:
+        if capture_timer is not None or phase is not None:
             if self.timer is not None:
                 for _ in range(args.timer_warmups):
                     capture(self.timer, None)
-            capture(self.timer, phase)
+            capture(capture_timer, phase)
             if self.timer is not None:
                 from deep_gemm.mega.timer import export_trace, TIMER_PROTOCOL_VERSION
                 directory = args.timer_dir / case
@@ -78,11 +85,14 @@ class TileXRTiming:
                 result['timer'] = dict(protocol=TIMER_PROTOCOL_VERSION, events=events,
                     warmups=args.timer_warmups, trace_launch=args.timer_warmups + 1,
                     directory=case, csv=f'rank{rank:04d}_timer.csv', json=f'rank{rank:04d}_timer.json')
-            if phase is not None:
-                from megamoe_tilexr_trace import export_trace
-                result['phase_trace'] = export_trace(phase,
-                    args.dispatch_phase_dir / case / f'rank{rank:04d}_dispatch_phase.npy', args.op_mode,
-                    clock_alignment=self.alignments[-1] if self.domain.clock else None)
+            if want_phase:
+                from megamoe_tilexr_trace import export_trace, export_native_trace
+                destination = args.dispatch_phase_dir / case / f'rank{rank:04d}_dispatch_phase.npy'
+                alignment = self.alignments[-1] if self.domain.clock else None
+                result['phase_trace'] = (export_native_trace(capture_timer.cpu().numpy(), destination,
+                    args.op_mode, rank, clock_alignment=alignment) if project_native_phase else
+                    export_trace(phase, destination, args.op_mode, clock_alignment=alignment))
+        capture_timer = phase = None
 
         if args.measure_timer:
             combine_samples = []

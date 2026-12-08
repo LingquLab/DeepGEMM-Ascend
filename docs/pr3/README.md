@@ -137,13 +137,15 @@ bash "$REPO/scripts/launch_megamoe_ep64.sh" \
 | `--timer 1` | 原生v4 GM逐事件timer；默认10次预热后导出第11次CSV/Perfetto JSON。部分poll细分槽未移植，非旧kernel逐事件等价测量 |
 | `--clock-align 1 --align-mode at-first` | 借用TileXR尾部mailbox校准并定时放行；Gloo仅交换CPU控制数据，不新建HCCL域 |
 | `--clock-align-lead-us 200000` | 放行提前量，范围1000～10000000us；不会自动重试错过deadline的调用 |
-| `--dispatch-phase-trace` | 额外设备阶段NPY/JSON；与timer缓冲区独立，可同时开启 |
+| `--dispatch-phase-trace` | 独立捕获阶段NPY/JSON。URMA为设备细分事件；MTE为原生GM timer真实事件投影，并附事件字典。两者source及ID不同，不能直接按ID比较。可与timer0/1同时使用，MTE新路径待实机验证 |
 | `--measure-timer` | 额外10次预热＋30轮正式stream-event采样，导出逐轮rank极差和最慢rank分布；不是task PMU |
 | `--measure-combine` | 仅full/no-dispatch，要求timer1及measure-timer；原生GM包络包含等待与流水重叠，不是纯传输时间 |
 
 `at-first/every`都只在选中融合launch前执行对齐，不提供kernel内部阶段屏障。`--profile-timer`、msprof kernel CSV、EP32/64和6/6+2端点选择尚不支持。裁剪模式的新timer/clock组合存在未测试与未通过项，开启前请查能力矩阵。
 
-裁剪模式在event之外生成full参考并冻结输入；同一采样窗口逐轮恢复控制字、清毒、执行选中kernel及精确校验。`no-dispatch-combine`的被测kernel不进行Dispatch/Combine，准备参考和clock校准仍可在区间外通信。批量对比统一最大容量和实际progress跨度，避免布局差异影响结果。普通MTE的独立phase trace尚未接入。
+裁剪模式在event之外生成full参考并冻结输入；同一采样窗口逐轮恢复控制字、清毒、执行选中kernel及精确校验。`no-dispatch-combine`的被测kernel不进行Dispatch/Combine，准备参考和clock校准仍可在区间外通信。批量对比统一最大容量和实际progress跨度，避免布局差异影响结果。
+
+MTE phase使用原生v4 timer捕获真实cycle，文件标记`native_gm_timer_projection`，事件ID从1000起并附`event_names`；按实际记录数分配，不截断。timer0时仅独立phase launch临时启用GM timer，正式性能轮次仍关闭；timer1时复用正常第11次trace捕获。ISSUE与轮询包络反映标量指令提交或等待，不能当作硬件完成时间，且只有部分早期事件带tile tag。公共收尾同步及GMM2/FIX等待不代表执行了Combine通信。该新能力已完成CPU校验，尚未完成16p实机验证；旧DeepEP三个通信API不因此获得设备phase能力。
 
 ## 日志、结果与通过条件
 

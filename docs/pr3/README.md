@@ -15,6 +15,7 @@
 - 两台Ascend950/A5主机，各使用设备0–7；当前仅支持EP16、LL1、BF16。两端须有相互可达的SSH、控制网络及可用的跨机UDMA链路。
 - 两端准备兼容的CANN 9.3开发环境、驱动、Python、PyTorch和torch_npu。Host扩展构建需要支持C++20和`<format>`的编译器、pybind11及Deep-JIT所需的elfutils开发文件。
 - 使用匹配的[TileXR PR268](https://github.com/LingquLab/TileXR/pull/268)源码和通信库；本轮部署沿用固定源码`365cb557d05ffa9d94e5d04b41596d08a3df0385`。适配镜像了内部通信布局，不保证任意TileXR版本兼容。
+- clock控制复用该SDK的`HostAllGatherTimeout`；365cb尚未在公共头声明此入口，当前Linux AArch64适配绑定其已验证C++导出符号。升级SDK时须核对原型与导出，缺失会明确报错。各rank须同序交换1/2/2个int64；传输异常后的资源清理仍由有界运行器记录并收尾，不能据进程退出宣称SDK已正常销毁。
 - CANN版本名相同不代表shared-QP接口齐全；实际加载的`libra.so`必须提供`RaCtxQpBind`和`RaCtxQpUnbind`（或对应小写符号）。本机对P257缺少这两个接口，TileXR域创建返回`-7`，即使普通HCCL测试通过，也不能据此判断shared-QP可用。应选择完整且匹配的工具链重新构建，不单独替换`libra.so`。
 - DeepGEMM包声明了TileLang依赖，`import deep_gemm`会加载HC prenorm的TileLang实现；即使不跑baseline，也需要兼容的TileLang Ascend包。本路径的融合kernel使用Ascend C＋Deep-JIT，TileXR通信域本身不要求TileLang。
 - 正式启动前确认16卡空闲，并取得两端约定的设备资源锁；不终止其他任务。已有匹配环境的官方HCCL Test资格记录应复用，不能将其他机器上的通过当成本机资格。
@@ -136,7 +137,7 @@ bash "$REPO/scripts/launch_megamoe_ep64.sh" \
 | --- | --- |
 | `--timer 1` | 原生v4 GM逐事件timer；默认10次预热后导出第11次CSV/Perfetto JSON。部分poll细分槽未移植，非旧kernel逐事件等价测量 |
 | `--timer-warmups 10` | 独立timer trace前的预热次数，可设非负整数；默认10已测，非默认值待实机验证。不改变正式性能采样的10预热＋30轮 |
-| `--clock-align 1 --align-mode at-first` | 借用TileXR尾部mailbox校准并定时放行；TCPStore交换时钟标量，Gloo用于测试准备/参考，不新建HCCL域 |
+| `--clock-align 1 --align-mode at-first` | 借用TileXR尾部mailbox校准并定时放行；复用TileXR Host bootstrap交换时钟标量，Gloo用于测试准备/参考 |
 | `--clock-align-lead-us 200000` | 放行提前量，范围1000～10000000us；不会自动重试错过deadline的调用 |
 | `--dispatch-phase-trace` | 独立捕获阶段NPY/JSON。URMA为设备细分事件；MTE为原生GM timer真实事件投影，并附事件字典。两者source及ID不同，不能直接按ID比较。可与timer0/1同时使用，MTE新路径待实机验证 |
 | `--measure-timer` | 额外10次预热＋30轮正式stream-event采样，导出逐轮rank极差和最慢rank分布；不是task PMU |

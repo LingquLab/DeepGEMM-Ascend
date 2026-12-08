@@ -53,8 +53,10 @@ class MteDomain:
             self.buffer = self.handle.buffer
             if clock_align:
                 from deep_gemm.mega.clock_align import ClockAlign
+                from megamoe_tilexr_control import clock_host_all_gather
                 self.mailboxes = deep_gemm._C._tilexr_clock_mailboxes(self.handle, offset, group.size() * sector)
-                self.clock = ClockAlign(group, lead_us, mailboxes=self.mailboxes)
+                self.clock = ClockAlign(group, lead_us, mailboxes=self.mailboxes,
+                                        host_all_gather=clock_host_all_gather(self))
             torch.npu.synchronize()
             dist.barrier(group)
         except BaseException as error:

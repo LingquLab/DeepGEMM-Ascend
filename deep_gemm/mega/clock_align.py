@@ -1,7 +1,6 @@
 """校准 Ascend 950 设备时钟，并在当前 NPU stream 上定时放行。"""
 
 from contextlib import contextmanager
-import json
 
 from .timer import CYCLES_PER_US
 
@@ -23,13 +22,10 @@ def estimate_offset(rows):
 
 
 class ClockAlign:
-    """组内所有 rank 以相同顺序调用 launch，操作在当前 stream 上排队。"""
+    """各rank同序调用launch；借用mailbox时由所有者提供Host all-gather。"""
 
-    _cpu_instances = {}
-
-    def __init__(self, group, lead_us, *, mailboxes=None):
+    def __init__(self, group, lead_us, *, mailboxes=None, host_all_gather=None):
         import torch
-        import torch.distributed as dist
         from .. import _C
 
         if not 1_000 <= lead_us <= 10_000_000:
@@ -38,21 +34,18 @@ class ClockAlign:
         self.rank, self.world = group.rank(), group.size()
         device = torch.device('npu', torch.npu.current_device())
         self.cpu_control = mailboxes is not None
+        self.host_all_gather = host_all_gather
+        if host_all_gather is not None and not self.cpu_control:
+            raise ValueError('Host clock gather requires borrowed mailboxes')
         if self.cpu_control:
-            if dist.get_backend(group) != 'gloo':
-                raise ValueError('borrowed clock mailboxes require a Gloo control group')
+            if host_all_gather is None:
+                raise ValueError('borrowed clock mailboxes require Host all-gather')
             if (mailboxes.buffer.device != device or
                     mailboxes.buffer.numel() != self.world * _C._clock_align_mailbox_bytes or
                     len(mailboxes.buffer_ptrs) != self.world or
                     mailboxes.buffer.data_ptr() != mailboxes.buffer_ptrs[self.rank]):
                 raise ValueError('borrowed clock mailboxes do not match the local rank and device')
             self.mailboxes = mailboxes
-            self.control_store = dist.distributed_c10d._get_default_store()
-            group_name = dist.distributed_c10d._get_process_group_name(group)
-            instance = self._cpu_instances.get(group_name, 0)
-            self._cpu_instances[group_name] = instance + 1
-            self.control_prefix = f'deep_gemm_clock/{group_name}/{instance}'
-            self.control_sequence = 0
         else:
             comm = group._get_backend(device).get_hccl_comm_name(self.rank)
             self.mailboxes = _C.SymmBuffer(self.rank, self.world, comm, self.world * _C._clock_align_mailbox_bytes)
@@ -61,23 +54,10 @@ class ClockAlign:
         _C._clock_align_warmup()
 
     def _gather(self, values):
+        if self.cpu_control:
+            return self.host_all_gather(values)
         import torch
         import torch.distributed as dist
-
-        if self.cpu_control:
-            sequence = self.control_sequence
-            self.control_sequence += 1
-            prefix = f'{self.control_prefix}/{sequence}/'
-            keys = [prefix + str(rank) for rank in range(self.world)]
-            self.control_store.set(keys[self.rank], json.dumps(values))
-            result = [json.loads(value) for value in self.control_store.multi_get(keys)]
-            acks = [key + '/read' for key in keys]
-            self.control_store.set(acks[self.rank], '1')
-            if self.rank == 0:
-                self.control_store.wait(acks)
-                for key in keys + acks:
-                    self.control_store.delete_key(key)
-            return result
         device = self.samples.device
         local = torch.tensor(values, dtype=torch.int64, device=device)
         peers = torch.empty((self.world * len(values),), dtype=local.dtype, device=local.device)
@@ -119,7 +99,8 @@ class ClockAlign:
             # 对齐到 rank0 的整毫秒 tick，避免各 rank 单独选择 deadline。
             tick = 1000 * CYCLES_PER_US
             reference_cycle = ((ranks[0][1] + self.lead_us * CYCLES_PER_US + tick - 1) // tick) * tick
-            info.update(reference_cycle=reference_cycle, offset_cycles=offset, error_bound_cycles=error_bound,
+            control = 'tilexr-bootstrap' if self.cpu_control else 'hccl'
+            info.update(control_backend=control, reference_cycle=reference_cycle, offset_cycles=offset, error_bound_cycles=error_bound,
                         tick_cycles=tick)
             _C._clock_align_sleep_until(reference_cycle - offset, self.release)
 

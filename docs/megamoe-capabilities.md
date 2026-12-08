@@ -56,7 +56,9 @@ MTE的phase捕获额外运行一次带原生v4 GM timer的kernel，按真实事�
 
 同一采样窗口输入不变时，裁剪模式只在区间外准备一次full参考，随后恢复控制字、清毒并逐轮校验；三轮变更种子的正确性检查仍分别准备。批量比较使用与原生入口一致的最大容量及progress跨度，并记录实际跨度。上述新的采样准备和几何统一正在实测，不用基础三轮结果代替正式性能结论。
 
-现版Clock用既有TCPStore收集时钟标量，以实例及序列键隔离，所有rank读完ACK后回收；不再反复创建clock Gloo组，不增加HCCL域。设备校准仍用TileXR peer-memory，准备与参考仍可使用world Gloo。旧控制方案出现过接收长度异常及控制组重建连接关闭，底层根因尚未完全归因；失败保留，不计入性能数据。现版MTE full/no-dispatch六档、timer0/1、clock1各30轮整组通过。
+现版Clock复用TileXR域的Host bootstrap交换int64时钟标量，设备校准仍用该域尾部peer-memory mailbox；Gloo保留用于测试准备与参考检查。原生入口继续使用HCCL。已完成四组控制替换验证，共14个case：URMA full/timer0和no-dispatch/timer1各六档BS，MTE full/BS32/timer0与no-dispatch/BS1024/timer1；全部clock1、16rank、10预热＋30正式、正确性与正常收尾通过，记录均标记`control_backend=tilexr-bootstrap`。
+
+原Gloo／Store混合控制曾间歇出现接收长度异常；固定模式、唯一端口及进程清理均未根治。带诊断的一次通过未观测到序列分歧或Store键跨端口传输，不能据此解释原abort。失败与诊断记录保留；新控制替换的通过也不等于已定位旧路径根因。右侧现有MTE百分比来自旧控制版本，正在按统一的新控制候选重新采样，不将替换probe和旧组拼成同一版正式数据。
 
 ## 模型与其他参数
 
@@ -78,7 +80,7 @@ MTE的phase捕获额外运行一次带原生v4 GM timer的kernel，按真实事�
 - 基础候选Host扩展SHA256：`677def3c5757f37702b26d9b8c6226c031ab7d76a75e6d61e2abb6b3988aba39`。首轮纯combine漏关闭Dispatch生产者，已修正并强制重建；失败记录保留，不能计为通过。
 - 新控制版本：`probe-store-clock-full-20261209-042542`（full六档）、`probe-store-nogroup-nodp-20261209-044702`（no-dispatch六档），各timer0/1、16rank×30轮，通过前后空闲与正常退出。
 - `ablation-nodp-c1-separated-20261209-033153`：MTE no-dispatch的timer0/1＋clock1、BS32、最大容量1024、实际progress跨度796；各16rank×30轮，正常退出及16卡前后空闲。
-- 本轮48项相关CPU检查通过。MTE full/no-dispatch四组数据已齐，每侧60轮，四组输出指纹一致；B2原运行器回执保留收尾超时失败，采用独立进程、端口、16卡占用与锁后查补证。分组P50、排障间隔及补证边界见[性能对比口径与结果](megamoe/pr1-pr3-16p-comparison.md)。URMA及新增裁剪仍在复测。
+- Host控制候选的50项相关CPU检查通过。旧控制版本MTE full/no-dispatch四组数据已齐，每侧60轮，四组输出指纹一致；B2原运行器回执保留收尾超时失败，采用独立进程、端口、16卡占用与锁后查补证。分组P50、排障间隔及补证边界见[性能对比口径与结果](megamoe/pr1-pr3-16p-comparison.md)。统一Host控制的正式对照及新增裁剪仍在复测。
 - [双机16p使用说明](pr3/README.md)、[URMA实现及限制](tilexr-dispatch.md)。旧六模式timer/clock/phase证据见[此前22/23归档](megamoe/results/tilexr-a531-capabilities-validation.json)，不代替本轮新能力验证。
 
 保留原有边界：生产full的重复一致性及expert counts不是独立数学参考；URMA Combine与同Dispatch下的MTE Combine精确对拍只验证Combine。no-combine使用full真正送达的逐route数据，源临时区末态快照差异仍未归因。

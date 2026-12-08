@@ -9,9 +9,9 @@
 | 能力/参数 | 原生旧入口 | TileXR | 相对原生旧入口性能 |
 | --- | --- | --- | --- |
 | `full` | 保留PR1完整融合API；本轮原生kernel的MTE/URMA Combine均通过16p基础验证 | **MTE Dispatch＋MTE Combine、URMA Dispatch＋MTE/URMA Combine：16p BS32，各3轮通过** | MTE（各侧60轮）：<br>BS32：T0 -0.29% / T1 -0.30%<br>BS64：T0 -0.09% / T1 +0.06%<br>BS128：T0 -0.10% / T1 -0.02%<br>BS256：T0 -0.09% / T1 +0.38%<br>BS512：T0 -0.41% / T1 -0.14%<br>BS1024：T0 -1.41% / T1 -1.52%<br>URMA：待匹配复测；原PR1旧入口对照；正数更慢 |
-| `dispatch` | 保留原DeepEP API；匹配依赖已重新构建，本轮BS32、clock1、30轮event通过。另有原生kernel裁剪对照 | **MTE/URMA Dispatch：16p BS32，各3轮，接收数据、scale、元数据与计数通过** | 原DeepEP API与融合裁剪的实现、布局不同；暂未选入主性能表 |
+| `dispatch` | 保留原DeepEP API；匹配依赖已重新构建，本轮BS32、clock1、30轮event通过。另有原生kernel裁剪对照 | **修正前MTE/URMA Dispatch：16p BS32，各3轮，接收数据、scale、元数据与计数通过**；*当前跨轮退休修正待匹配复测* | 原DeepEP API与融合裁剪的实现、布局不同；暂未选入主性能表 |
 | `combine` | 保留原DeepEP API，本轮BS32、clock1、30轮event通过；原生kernel裁剪对照已通过 | **MTE/URMA Combine：16p BS32，各3轮，模拟逐route全1、shared全0，输出精确等于topk** | 暂未选入主性能表 |
-| `no-combine` | PR1没有该旧入口；新增原生kernel阶段裁剪，16p BS32基础通过 | **MTE/URMA Dispatch＋GMM：16p BS32，各3轮，通过真实送达参考及重建输出零容差检查** | MTE：待匹配复测<br>URMA：待匹配复测；新增原生裁剪对照；正数更慢 |
+| `no-combine` | PR1没有该旧入口；新增原生kernel阶段裁剪，16p BS32基础通过 | **修正前MTE/URMA Dispatch＋GMM：16p BS32，各3轮，通过真实送达参考及重建输出零容差检查**；*当前跨轮退休修正待匹配复测* | MTE：待匹配复测<br>URMA：待匹配复测；新增原生裁剪对照；正数更慢 |
 | `no-dispatch` | 保留PR1冻结输入及重放API；本轮原生kernel的MTE/URMA Combine基础通过 | **GMM＋MTE/URMA Combine：16p BS32，各3轮，与full输出一致** | MTE（各侧60轮）：<br>BS32：T0 +0.56% / T1 -0.42%<br>BS64：T0 +0.97% / T1 -0.23%<br>BS128：T0 +1.10% / T1 -0.17%<br>BS256：T0 -0.42% / T1 +2.40%<br>BS512：T0 -0.06% / T1 -0.07%<br>BS1024：T0 -0.22% / T1 -0.19%<br>URMA：待匹配复测；原PR1旧入口对照；正数更慢 |
 | `dispatch-combine` | 保留原DeepEP两API，本轮BS32、clock1、30轮event通过；原生kernel裁剪对照已通过 | **MTE/URMA：16p BS32，各3轮；跳过GMM，在区间外准备模拟专家输出** | 暂未选入主性能表 |
 | `no-dispatch-combine` | 新增原生kernel阶段裁剪，16p BS32基础通过 | **新增：仅GMM（Linear1、SwiGLU、Linear2和shared expert），16p BS32，各3轮通过；最终输出区保持NaN，并用真实逐route数据重建结果对拍** | MTE：待匹配复测<br>URMA：待匹配复测；新增原生裁剪对照；正数更慢 |
@@ -37,11 +37,11 @@
 
 | 能力/参数 | 原生旧入口 | TileXR |
 | --- | --- | --- |
-| `--timer 0` | 原full/no-dispatch及新裁剪可关闭；DeepEP通信API没有原生融合GM timer | **七模式基础验证均关闭timer通过** |
+| `--timer 0` | 原full/no-dispatch及新裁剪可关闭；DeepEP通信API没有原生融合GM timer | **修正前七模式基础验证均关闭timer通过**；*dispatch/no-combine的跨轮退休修正待匹配复测* |
 | `--timer 1` | full/no-dispatch沿用原GM timer；新裁剪代码已接通，待本轮验证。DeepEP通信API不支持该融合timer | **MTE full/no-dispatch：六档BS、clock1、每侧两组各30轮通过；URMA原六模式有历史16p记录**；*其余MTE组合、新增仅GMM已实现，匹配实测进行中* |
 | timer CSV/Perfetto JSON | 原v4协议及解码器保留 | **MTE full/no-dispatch六档及URMA原六模式历史已测试**；*新增仅GMM等其余路径已接通，未完成本轮导出验证* |
 | `--timer-warmups` | 普通launcher和worker均可配置，默认10次后导出第11次；受限快照只接受默认值 | **MTE full/no-dispatch及URMA六模式历史默认值已测试**；*launcher已补透传，其他模式与非默认值未完成实机验证*；不改变正式采样的10预热＋30轮 |
-| `--clock-align 0` | 保留 | **五组参数的七模式基础验证均通过** |
+| `--clock-align 0` | 保留 | **修正前五组参数的七模式基础验证均通过**；*dispatch/no-combine的跨轮退休修正待匹配复测* |
 | `--clock-align 1` | 原full/no-dispatch保留；本轮旧DeepEP三个通信模式的at-first通过 | **MTE full/no-dispatch：六档BS、timer0/1每侧两组各30轮通过；URMA原六模式历史已测试**；*其余MTE组合及新增仅GMM已实现，匹配实测进行中* |
 | `--align-mode at-first/every` | 原融合API保留；DeepEP分步API另支持按step对齐 | **URMA原六模式有历史实测**；*其余七模式组合均已接入at-first/every，匹配实测进行中* |
 | `--dispatch-phase-trace` | 原生普通MTE旧入口不提供此开关；原生EP64 Dispatch实验路径另计 | **URMA原六模式历史已测试，96lane原始cycle及阶段缺席检查通过**；*新增仅GMM及MTE七模式已实现，未完成实机验证。MTE使用原生GM timer投影，非URMA同粒度事件* |

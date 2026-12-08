@@ -33,7 +33,6 @@ class MteDomain:
             raise ValueError('普通TileXR MTE域不提供URMA队列，请使用 --dispatch-urma-write')
         self.group, self.combine_urma = group, False
         self.handle = self.buffer = self.clock = self.mailboxes = None
-        self.clock_group = None
         self.comm = ct.c_void_p()
         self.library = ct.CDLL(str(prefix / 'lib64/libtile-comm.so'), mode=ct.RTLD_GLOBAL)
         self.library.TileXRCommInitRankMemoryDomainWithSize.argtypes = [ct.c_int] * 4 + [ct.POINTER(ct.c_void_p)]
@@ -55,8 +54,7 @@ class MteDomain:
             if clock_align:
                 from deep_gemm.mega.clock_align import ClockAlign
                 self.mailboxes = deep_gemm._C._tilexr_clock_mailboxes(self.handle, offset, group.size() * sector)
-                self.clock_group = dist.new_group(backend='gloo')
-                self.clock = ClockAlign(self.clock_group, lead_us, mailboxes=self.mailboxes)
+                self.clock = ClockAlign(group, lead_us, mailboxes=self.mailboxes)
             torch.npu.synchronize()
             dist.barrier(group)
         except BaseException as error:
@@ -65,12 +63,8 @@ class MteDomain:
 
     def close(self):
         import torch
-        import torch.distributed as dist
         torch.npu.synchronize()
         self.clock = self.mailboxes = self.handle = self.buffer = None
-        if self.clock_group is not None:
-            dist.destroy_process_group(self.clock_group)
-            self.clock_group = None
         if self.comm.value:
             status = self.library.TileXRCommDestroy(self.comm)
             if status:

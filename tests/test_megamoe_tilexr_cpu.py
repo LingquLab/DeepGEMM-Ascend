@@ -2,6 +2,7 @@
 # 无 NPU 的来源校验与入口拒绝测试，防止静默运行错误后端或旧 kernel。
 import hashlib
 import importlib.util
+import importlib
 import json
 from pathlib import Path
 import subprocess
@@ -10,11 +11,43 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
+from types import ModuleType
 
 from megamoe_tilexr import check_install, verify_dispatch_modes, dispatch_combine_policy
 
 
 class TileXRContract(unittest.TestCase):
+    def test_clock_store_gather_orders_ranks_and_reclaims_only_completed_keys(self):
+        package = ModuleType('clock_control_unit_pkg')
+        package.__path__ = [str(Path(__file__).resolve().parents[1] / 'deep_gemm/mega')]
+        fake_torch = ModuleType('torch')
+        fake_torch.__path__ = []
+        fake_dist = ModuleType('torch.distributed')
+        fake_torch.distributed = fake_dist
+        class Store:
+            def __init__(self):
+                self.data = {'unit/0/1': b'[2,20]', 'unit/0/1/read': b'1',
+                             'unit/1/1': b'[4,40]', 'unit/1/1/read': b'1'}
+            def set(self, key, value):
+                self.data[key] = value.encode()
+            def multi_get(self, keys):
+                return [self.data[key] for key in keys]
+            def wait(self, keys):
+                if not all(key in self.data for key in keys):
+                    raise RuntimeError('peer has not read the result')
+            def delete_key(self, key):
+                del self.data[key]
+        with patch.dict(sys.modules, {'clock_control_unit_pkg': package, 'torch': fake_torch,
+                                      'torch.distributed': fake_dist}):
+            clock_type = importlib.import_module('clock_control_unit_pkg.clock_align').ClockAlign
+            clock = clock_type.__new__(clock_type)
+            clock.cpu_control, clock.rank, clock.world = True, 0, 2
+            clock.control_store, clock.control_prefix, clock.control_sequence = Store(), 'unit', 0
+            self.assertEqual(clock._gather((1,10)), [[1,10],[2,20]])
+            self.assertEqual(set(clock.control_store.data), {'unit/1/1','unit/1/1/read'})
+            self.assertEqual(clock._gather((3,30)), [[3,30],[4,40]])
+            self.assertEqual(clock.control_store.data, {})
+
     def test_cleanup_failure_keeps_the_primary_error(self):
         from megamoe_domains import close_after_error
         class Domain:

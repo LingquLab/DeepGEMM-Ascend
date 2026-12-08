@@ -1,6 +1,7 @@
 """校准 Ascend 950 设备时钟，并在当前 NPU stream 上定时放行。"""
 
 from contextlib import contextmanager
+import json
 
 from .timer import CYCLES_PER_US
 
@@ -24,6 +25,8 @@ def estimate_offset(rows):
 class ClockAlign:
     """组内所有 rank 以相同顺序调用 launch，操作在当前 stream 上排队。"""
 
+    _cpu_instances = {}
+
     def __init__(self, group, lead_us, *, mailboxes=None):
         import torch
         import torch.distributed as dist
@@ -44,6 +47,12 @@ class ClockAlign:
                     mailboxes.buffer.data_ptr() != mailboxes.buffer_ptrs[self.rank]):
                 raise ValueError('borrowed clock mailboxes do not match the local rank and device')
             self.mailboxes = mailboxes
+            self.control_store = dist.distributed_c10d._get_default_store()
+            group_name = dist.distributed_c10d._get_process_group_name(group)
+            instance = self._cpu_instances.get(group_name, 0)
+            self._cpu_instances[group_name] = instance + 1
+            self.control_prefix = f'deep_gemm_clock/{group_name}/{instance}'
+            self.control_sequence = 0
         else:
             comm = group._get_backend(device).get_hccl_comm_name(self.rank)
             self.mailboxes = _C.SymmBuffer(self.rank, self.world, comm, self.world * _C._clock_align_mailbox_bytes)
@@ -55,7 +64,21 @@ class ClockAlign:
         import torch
         import torch.distributed as dist
 
-        device = 'cpu' if self.cpu_control else self.samples.device
+        if self.cpu_control:
+            sequence = self.control_sequence
+            self.control_sequence += 1
+            prefix = f'{self.control_prefix}/{sequence}/'
+            keys = [prefix + str(rank) for rank in range(self.world)]
+            self.control_store.set(keys[self.rank], json.dumps(values))
+            result = [json.loads(value) for value in self.control_store.multi_get(keys)]
+            acks = [key + '/read' for key in keys]
+            self.control_store.set(acks[self.rank], '1')
+            if self.rank == 0:
+                self.control_store.wait(acks)
+                for key in keys + acks:
+                    self.control_store.delete_key(key)
+            return result
+        device = self.samples.device
         local = torch.tensor(values, dtype=torch.int64, device=device)
         peers = torch.empty((self.world * len(values),), dtype=local.dtype, device=local.device)
         dist.all_gather_into_tensor(peers, local, group=self.group)
@@ -78,7 +101,10 @@ class ClockAlign:
             self.mailboxes.buffer.zero_()
             self.samples.zero_()
             torch.npu.current_stream().synchronize()
-            dist.barrier(self.group)
+            if self.cpu_control:
+                self._gather((0,))
+            else:
+                dist.barrier(self.group)
             _C._clock_align_sample(self.mailboxes, self.rank, self.samples)
             rows = self.samples.cpu().tolist()
             model = estimate_offset(rows)

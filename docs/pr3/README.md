@@ -4,7 +4,7 @@
 
 **a5-31-22/23的16p full已跑通**：2026-12-08，BS32、URMA Dispatch＋URMA Combine、三轮功能校验、timer0/clock0，16rank全部通过且前后空闲。已部署的主机可直接使用“首次运行”中的命令和现成`env-bind.sh`，无需重新clone、构建或覆盖环境文件。
 
-最新补测：22/23的full timer1＋clock1＋phase trace＋30轮正式采样及Combine包络组合已通过（align every、lead1000000us）；四种裁剪模式的timer0/clock0基础功能已通过。其余计时组合仍在补测，实测边界及产物见[最新能力验证归档](../megamoe/results/tilexr-a531-capabilities-validation.json)和能力矩阵。PR1/PR3性能对比尚未开始。
+最新补测：22/23的六种op-mode均通过timer1＋clock1＋phase trace＋30轮正式采样（full为every，五裁剪为at-first，lead1000000us）；full/no-dispatch的Combine包络也通过。共2880个正式rank样本、96份timer CSV及96份完整phase NPY，实测边界及产物见[最新能力验证归档](../megamoe/results/tilexr-a531-capabilities-validation.json)和能力矩阵。其他参数组合仍按矩阵区分；PR1/PR3性能对比尚未开始。
 
 完整支持范围见[能力矩阵](../megamoe-capabilities.md)，实现和正确性口径见[TileXR Dispatch说明](../tilexr-dispatch.md)。本路径不修改PR2和TileXR PR268的稳定子模块固定。
 

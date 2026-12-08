@@ -135,6 +135,7 @@ bash "$REPO/scripts/launch_megamoe_ep64.sh" \
 | 参数 | 用途与边界 |
 | --- | --- |
 | `--timer 1` | 原生v4 GM逐事件timer；默认10次预热后导出第11次CSV/Perfetto JSON。部分poll细分槽未移植，非旧kernel逐事件等价测量 |
+| `--timer-warmups 10` | 独立timer trace前的预热次数，可设非负整数；默认10已测，非默认值待实机验证。不改变正式性能采样的10预热＋30轮 |
 | `--clock-align 1 --align-mode at-first` | 借用TileXR尾部mailbox校准并定时放行；Gloo仅交换CPU控制数据，不新建HCCL域 |
 | `--clock-align-lead-us 200000` | 放行提前量，范围1000～10000000us；不会自动重试错过deadline的调用 |
 | `--dispatch-phase-trace` | 独立捕获阶段NPY/JSON。URMA为设备细分事件；MTE为原生GM timer真实事件投影，并附事件字典。两者source及ID不同，不能直接按ID比较。可与timer0/1同时使用，MTE新路径待实机验证 |

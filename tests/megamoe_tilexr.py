@@ -219,9 +219,10 @@ def verify_dispatch_modes(args, output):
                     raise RuntimeError(f'TileXR clock校准或放行记录不完整: {path}')
             if getattr(args, 'timer', False):
                 timer = record.get('timer') or {}
+                warmups = getattr(args, 'timer_warmups', 10)
                 directory = path.parent / f'case{case_index:03d}_bs{tokens}'
                 if (timer.get('protocol') != 4 or timer.get('events', 0) < 96 or
-                        timer.get('warmups') != 10 or timer.get('trace_launch') != 11 or
+                        timer.get('warmups') != warmups or timer.get('trace_launch') != warmups + 1 or
                         timer.get('directory') != directory.name or
                         timer.get('csv') != f'rank{rank:04d}_timer.csv' or
                         timer.get('json') != f'rank{rank:04d}_timer.json' or

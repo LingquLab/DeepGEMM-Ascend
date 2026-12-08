@@ -178,4 +178,8 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
             if measure_combine:
                 from deep_gemm.mega.timer import collect_combine_sample
                 result['combine'] = collect_combine_sample(native_timer, rank)
+        if run_dispatch and not run_combine:
+            # 裁掉Combine也裁掉了全peer退休等待；完成本轮检查后才能让其他rank
+            # 准备下一轮full、改写源输入或重用fast metadata。汇合不计入event。
+            dist.barrier(group)
     return result

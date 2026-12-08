@@ -9,5 +9,6 @@
 - `--timer-warmups`：独立timer trace前的预热次数，默认10、随后导出第11次，可显式改为非负整数；普通launcher透传到worker，受限快照只接受默认值。不改变正式性能采样的轮数。
 - 正式计时：沿用`--measure-timer`，七模式10预热+30正式，明确标记`npu_stream_event`，不冒充task PMU。准备full、恢复/清毒、JIT预热、clock校准和放行等待在event之外；逐轮配对统计rank极差与最慢rank分布。
 - Combine包络：`--measure-combine`仅full/no-dispatch，要求timer开启，复用原生GM timer包络；不解释为纯传输时间。
+- 裁剪重放：dispatch/no-combine在本轮kernel及结果检查完成后、计时区间外汇合，随后才能准备下一轮full或更新源输入。关闭Combine也关闭了原全peer退休等待，不能仅凭本卡stream完成便复用对端仍可能读取的源payload与fast metadata；clock0同样需要该边界。
 
 验收先覆盖full的timer/clock开关组合与phase独立/共同开启，再覆盖其他六模式的timer+clock+phase及正式采样；MTE域、URMA Dispatch＋MTE Combine、URMA Dispatch＋URMA Combine分别记录。固定候选、实时空闲准入、持标准锁、有界超时、正常收尾；没测试的组合明确标注。ISSUE/轮询包络不代表硬件完成时间，公共收尾及GMM2/FIX等待不属于Combine传输。原DeepEP通信API没有融合GM timer，不能借新增裁剪的通过声称旧API具备该能力。`--profile-timer`/msprof采样仍未接入TileXR，入口继续拒绝。

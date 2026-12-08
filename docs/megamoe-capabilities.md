@@ -44,13 +44,15 @@
 | `--clock-align 0` | 保留 | **五组参数的七模式基础验证均通过** |
 | `--clock-align 1` | 原full/no-dispatch保留；本轮旧DeepEP三个通信模式的at-first通过 | **MTE full/no-dispatch：六档BS、timer0/1各30轮通过；URMA原六模式历史已测试**；*其余MTE组合及新增仅GMM已实现，匹配实测进行中* |
 | `--align-mode at-first/every` | 原融合API保留；DeepEP分步API另支持按step对齐 | **URMA原六模式有历史实测**；*其余七模式组合均已接入at-first/every，匹配实测进行中* |
-| `--dispatch-phase-trace` | 原生普通MTE融合kernel不支持；原生EP64 Dispatch实验路径另计 | **URMA原六模式历史已测试，96lane原始cycle及阶段缺席检查通过**；*新增仅GMM已实现未测试*；普通MTE域不支持 |
+| `--dispatch-phase-trace` | 原生普通MTE旧入口不提供此开关；原生EP64 Dispatch实验路径另计 | **URMA原六模式历史已测试，96lane原始cycle及阶段缺席检查通过**；*新增仅GMM及MTE七模式已实现，未完成实机验证。MTE使用原生GM timer投影，非URMA同粒度事件* |
 | clock开启后的trace坐标 | 原timer支持rank0坐标 | **URMA原六模式历史已测试**；*新路径已接入未完成本轮验证*；关闭clock时保留rank-local坐标 |
 | `--measure-timer` | 原full/no-dispatch为task PMU；新增裁剪为stream event；DeepEP通信API保留30轮step event | **URMA原六模式历史已测试**；*MTE七模式及新增仅GMM已实现未完成本轮正式验证* |
 | `--measure-combine` | 需full/no-dispatch、timer1及measure-timer | **URMA full/no-dispatch历史已测试**；*MTE已实现未测试*；该包络含等待与流水重叠，不是纯网络时间 |
 | `--profile-timer`、msprof kernel CSV | 原生已有profiling入口，未作为本轮对比口径 | 不支持 |
 
 本轮性能对照统一使用stream event、10轮预热、30轮正式采样，按同轮最慢rank及rank极差统计，不能与task PMU直接混合。完整输入准备、JIT、参考计算、clock校准/sleep及正确性核对在event之外；event仍包含最终Host提交间隙，不能当作纯指令执行时间。
+
+MTE的phase捕获额外运行一次带原生v4 GM timer的kernel，按真实事件数生成96lane NPY/JSON，标记`source=native_gm_timer_projection`，使用1000起的独立事件ID并附名称字典；不构造URMA的细分阶段。timer0时该临时缓冲只用于独立捕获，正式采样仍传空timer；timer1时共享正常的第11次trace捕获。保留rank-local原始cycle，clock开启时附rank0映射。原timer溢出直接拒绝导出，投影不截断；无通信模式允许公共收尾及GMM2/FIX等待，但拒绝真正被裁剪的发送/归并事件。以上CPU检查通过，待实机验证。
 
 同一采样窗口输入不变时，裁剪模式只在区间外准备一次full参考，随后恢复控制字、清毒并逐轮校验；三轮变更种子的正确性检查仍分别准备。批量比较使用与原生入口一致的最大容量及progress跨度，并记录实际跨度。上述新的采样准备和几何统一正在实测，不用基础三轮结果代替正式性能结论。
 

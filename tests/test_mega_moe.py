@@ -698,7 +698,7 @@ if __name__ == '__main__':
     parser.add_argument('--dispatch-urma-write', action='store_true',
                         help='启用URMA WRITE Dispatch，默认关闭；原生EP64固定MTE Combine，TileXR EP16支持urma-v0')
     parser.add_argument('--dispatch-phase-dir', type=Path,
-                        help='save rank-local raw URMA Dispatch phase records from a separate launch')
+                        help='独立捕获phase：URMA设备细分事件；TileXR MTE投影原生GM timer，不改变正式timer开关')
     parser.add_argument('--skip-correctness', action='store_true')
     parser.add_argument('--skip-prof', action='store_true')
     parser.add_argument('--samples-dir', type=Path, help='原生记录msprof逐launch耗时；TileXR记录逐rank功能校验与裁剪模式event样本')
@@ -762,8 +762,8 @@ if __name__ == '__main__':
             parser.error('--dispatch-urma-write requires --low-latency 1')
         if args.profile_timer or (args.timer_dir is not None and args.comm_backend != 'tilexr'):
             parser.error('--dispatch-urma-write uses --dispatch-phase-dir in place of the native timer')
-    elif args.dispatch_phase_dir is not None:
-        parser.error('--dispatch-phase-dir requires --dispatch-urma-write')
+    elif args.dispatch_phase_dir is not None and args.comm_backend != 'tilexr':
+        parser.error('--dispatch-phase-dir requires --dispatch-urma-write or --comm-backend tilexr')
     if args.rms_norm and args.rms_eps is None:
         parser.error('--rms-eps is required when --rms-norm=1')
 

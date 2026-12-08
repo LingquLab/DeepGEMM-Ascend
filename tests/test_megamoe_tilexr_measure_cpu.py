@@ -1,11 +1,48 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
 """不访问NPU，核对区间边界、轮数与跨rank配对统计。"""
 import unittest
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from types import ModuleType, SimpleNamespace
+from unittest.mock import patch
 
 from megamoe_tilexr_measure import sample_launch, summarize_rank_samples, TIMING
 
 
 class MeasurementContract(unittest.TestCase):
+    def test_mte_phase_capture_does_not_enable_formal_timer_zero(self):
+        from megamoe_tilexr_timing import TileXRTiming
+        temporary = SimpleNamespace(zero_=lambda: None)
+        temporary.cpu = lambda: temporary
+        temporary.numpy = lambda: 'raw-trace'
+        torch = ModuleType('torch')
+        torch.distributed = ModuleType('torch.distributed')
+        deep_gemm = ModuleType('deep_gemm')
+        timer = ModuleType('deep_gemm.mega.timer')
+        timer.allocate_timer = lambda device: temporary
+        launches = []
+        timing = TileXRTiming.__new__(TileXRTiming)
+        timing.timer, timing.tokens, timing.rank, timing.alignments = None, 32, 0, []
+        timing.domain = SimpleNamespace(clock=None)
+        timing.config = (384, 32, 6, 5120, 2304, 1, 10)
+        def partial(**kwargs):
+            launches.append(kwargs['timer'])
+            return dict(duration_us=10, clock_alignment={})
+        timing.partial = partial
+        with TemporaryDirectory() as tmp, patch.dict(sys.modules, {
+                'torch': torch, 'torch.distributed': torch.distributed, 'deep_gemm': deep_gemm,
+                'deep_gemm.mega.timer': timer}):
+            timing.args = SimpleNamespace(op_mode='no-dispatch-combine', dispatch_phase_dir=Path(tmp),
+                dispatch_urma_write=False, timer_warmups=10, measure_timer=True, measure_combine=False)
+            with patch('megamoe_tilexr_trace.export_native_trace', return_value={'source': 'native_gm_timer_projection'}):
+                result = timing.collect(0, None)
+        self.assertIs(launches[0], temporary)
+        self.assertEqual(launches[1:], [None] * 40)
+        self.assertIsNone(timing.timer)
+        self.assertFalse(result['measurement']['timer'])
+        self.assertIsNone(result['timer'])
+
     def test_native_ready_excludes_first_jit_from_clock_and_event(self):
         operations = []
         class Event:

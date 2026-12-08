@@ -1,7 +1,75 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-"""导出原生Dispatch phase trace，核对头部、容量及被裁剪阶段的事件缺席。"""
+"""导出URMA原始phase或MTE原生GM timer投影，分别验证被裁剪阶段缺席。"""
 import json
 from pathlib import Path
+
+MAGIC = 0x44474D4D54524333
+
+
+def export_native_events(events, path, mode, clock_alignment=None):
+    """保留原生timer的真实事件与cycle，不伪造URMA细分事件或截断记录。"""
+    import numpy as np
+    from megamoe_tilexr_modes import MODES
+    stages = MODES[mode]
+    names = sorted({row[3] for row in events})
+    forbidden = set()
+    if 'dispatch' not in stages:
+        forbidden.update(('AIV_METADATA', 'AIV_DISPATCH_WAIT', 'AIV_DISPATCH_ISSUE', 'AIV_DISPATCH_SYNC'))
+    if 'gmm' not in stages:
+        forbidden.update(name for name in names if 'GMM' in name or 'SWIGLU' in name)
+        forbidden.update(('AIC_METADATA_WAIT', 'AIV_COMBINE_WAIT'))
+    if 'combine' not in stages:
+        # COMBINE_WAIT是GMM2/FIX等待，END/OUTPUT_SYNC属于公共收尾，不能禁用。
+        forbidden.update(('AIV_COMBINE_ISSUE', 'AIV_REDUCE_ISSUE',
+                          'AIV_FINAL_REDUCE_POLL', 'AIV_FINAL_CROSS_RANK_WAIT'))
+    if set(names) & forbidden:
+        raise AssertionError(f'phase trace含被裁剪阶段事件: {sorted(set(names) & forbidden)}')
+    if not events:
+        raise AssertionError('原生timer没有事件')
+    # 使用独立命名空间；ID由名称确定，不能随某次捕获缺席的事件变化。
+    from deep_gemm.mega.timer import FIXED_NAMES, DYNAMIC_NAMES, LANES, N_CORE_COUNT
+    event_names = {str(1000 + index): name for index, name in enumerate(FIXED_NAMES + DYNAMIC_NAMES)}
+    ids = {name: int(event_id) for event_id, name in event_names.items()}
+    per_lane = [[] for _ in range(N_CORE_COUNT)]
+    for _, core, lane, family, index, begin, end, tile, rows in events:
+        per_lane[core * len(LANES) + LANES.index(lane)].append(
+            (begin, end, ids[family], index, -1 if tile is None else tile, -1 if rows is None else rows, 0, 0))
+    capacity = max(map(len, per_lane))
+    array = np.zeros((N_CORE_COUNT, capacity + 2, 8), dtype=np.int64)
+    for lane, records in enumerate(per_lane):
+        envelopes = [row for row in records if row[2] == ids['KERNEL_TIMING']]
+        if len(envelopes) != 1:
+            raise AssertionError(f'原生timer lane {lane} 缺少唯一kernel包络')
+        begin, end = envelopes[0][:2]
+        array[lane, 0, :6] = (len(records), 0, begin, end, 1, MAGIC)
+        array[lane, 1:len(records) + 1] = records
+    return _write_trace(array, path, mode, clock_alignment,
+                        source='native_gm_timer_projection', event_names=event_names,
+                        timing_semantics='scalar issue/poll envelopes; not hardware completion',
+                        tile_tags='native bounded sidecar; missing tags use -1',
+                        record_columns=['start_cycle', 'end_cycle', 'event_id', 'local_index',
+                                        'routed_tile', 'dispatch_rows', 'reserved0', 'reserved1'])
+
+
+def export_native_trace(raw, path, mode, rank=0, clock_alignment=None):
+    from deep_gemm.mega.timer import decode
+    return export_native_events(decode(raw, rank), path, mode, clock_alignment)
+
+
+def _write_trace(array, path, mode, clock_alignment, **metadata):
+    import numpy as np
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('xb') as output:
+        np.save(output, array, allow_pickle=False)
+    result = dict(op_mode=mode, file=path.name, lanes=len(array), capacity=array.shape[1] - 2,
+                  records=int(array[:, 0, 0].sum()), dropped=int(array[:, 0, 1].sum()),
+                  events=sorted({int(row[2]) for lane in array for row in lane[1:int(lane[0, 0]) + 1]}),
+                  stage_exclusion='PASS', complete=not bool(array[:, 0, 1].sum()),
+                  clock_coordinates='rank-local', clock_alignment=clock_alignment,
+                  aligned_clock_coordinates='rank0' if clock_alignment else None, **metadata)
+    path.with_suffix('.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+    return result
 
 
 def export_trace(trace, path, mode, clock_alignment=None):
@@ -9,16 +77,14 @@ def export_trace(trace, path, mode, clock_alignment=None):
     array = trace.cpu().numpy()
     capacity = array.shape[1] - 2
     events = set()
-    dropped = 0
     for lane in array:
         count, lost, start, stop, _, magic = map(int, lane[0, :6])
-        if magic != 0x44474D4D54524333 or not 0 <= count <= capacity or stop < start or lost < 0:
+        if magic != MAGIC or not 0 <= count <= capacity or stop < start or lost < 0:
             raise AssertionError('phase trace头部或计数无效')
         rows = lane[1:count + 1]
         if np.any(rows[:, 1] < rows[:, 0]):
             raise AssertionError('phase trace结束cycle早于开始cycle')
         events.update(map(int, rows[:, 2]))
-        dropped += lost
     forbidden = set()
     if mode in ('dispatch', 'combine', 'dispatch-combine'):
         forbidden.update((4, 5, 6, 18, 19, 21))
@@ -29,14 +95,4 @@ def export_trace(trace, path, mode, clock_alignment=None):
         forbidden.update((13, 14, 15, 16, 17, 26))
     if events & forbidden:
         raise AssertionError(f'phase trace含被裁剪阶段事件: {sorted(events & forbidden)}')
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open('xb') as output:
-        np.save(output, array, allow_pickle=False)
-    result = dict(op_mode=mode, file=path.name, lanes=len(array), capacity=capacity,
-                  records=int(array[:, 0, 0].sum()), dropped=dropped, events=sorted(events),
-                  stage_exclusion='PASS', complete=dropped == 0, clock_coordinates='rank-local',
-                  clock_alignment=clock_alignment,
-                  aligned_clock_coordinates='rank0' if clock_alignment else None)
-    path.with_suffix('.json').write_text(json.dumps(result, indent=2))
-    return result
+    return _write_trace(array, path, mode, clock_alignment, source='urma_device_phase')

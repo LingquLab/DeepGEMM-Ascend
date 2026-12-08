@@ -229,8 +229,10 @@ def verify_dispatch_modes(args, output):
                     raise RuntimeError(f'TileXR原生GM timer产物不完整: {path}')
             if getattr(args, 'dispatch_phase_trace', False):
                 trace = record.get('phase_trace') or {}
+                source = ('urma_device_phase' if args.dispatch_urma_write else 'native_gm_timer_projection')
                 trace_path = path.parent / 'phase-trace' / f'case{case_index:03d}_bs{tokens}' / f'rank{rank:04d}_dispatch_phase.npy'
                 if (trace.get('op_mode') != args.op_mode or trace.get('stage_exclusion') != 'PASS' or
+                        trace.get('source') != source or
                         trace.get('complete') is not True or trace.get('dropped') != 0 or
                         trace.get('lanes') != 96 or trace.get('records', 0) <= 0 or
                         trace.get('file') != trace_path.name or not trace_path.is_file() or

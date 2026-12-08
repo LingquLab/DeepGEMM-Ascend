@@ -174,9 +174,10 @@ class TileXRContract(unittest.TestCase):
             node = root / 'node00'
             node.mkdir()
             args = SimpleNamespace(comm_backend='tilexr', hosts=['node0'], num_processes=1, num_tokens=[32], tilexr_rounds=1,
-                                   op_mode='dispatch', combine_policy='mte', low_latency=True, dispatch_phase_trace=True)
+                                   op_mode='dispatch', combine_policy='mte', low_latency=True, dispatch_phase_trace=True,
+                                   dispatch_urma_write=True)
             trace = dict(op_mode='dispatch', stage_exclusion='PASS', complete=True, dropped=0,
-                         lanes=96, records=1, file='rank0000_dispatch_phase.npy')
+                         lanes=96, records=1, file='rank0000_dispatch_phase.npy', source='urma_device_phase')
             record = dict(rank=0, world_size=1, tokens_per_rank=32, op_mode='dispatch', rounds=1,
                           cleanup_completed=True, correctness='PASS', dispatch='tilexr-udma-write', combine='mte', phase_trace=trace, samples=[
                               dict(op_mode='dispatch', executed_stages=['dispatch'], correctness='PASS', duration_us=1)])
@@ -205,17 +206,56 @@ class TileXRContract(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertIn('TileXR', result.stderr)
 
-    def test_six_dispatch_modes_accept_independent_timing_flags_before_resource_checks(self):
+    def test_seven_modes_accept_mte_and_urma_phase_before_resource_checks(self):
         runner = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
         for mode in ('full', 'dispatch', 'combine', 'no-combine', 'no-dispatch', 'dispatch-combine', 'no-dispatch-combine'):
-            with self.subTest(mode=mode):
-                result = subprocess.run([sys.executable, str(runner), '--comm-backend', 'tilexr',
-                    '--dispatch-urma-write', '--op-mode', mode, '--timer', '1', '--clock-align', '1',
-                    '--measure-timer', '--dispatch-phase-trace', '--num-tokens', '32',
-                    '--tilexr-source', str(runner.parent.resolve()), '--tilexr-install', str(runner.parent.resolve()),
-                    '--hosts', 'same-node', 'same-node'], text=True, capture_output=True)
-                self.assertEqual(result.returncode, 2)
-                self.assertIn('check host list', result.stderr)
+            for dispatch in ([], ['--dispatch-urma-write']):
+                with self.subTest(mode=mode, dispatch=dispatch):
+                    result = subprocess.run([sys.executable, str(runner), '--comm-backend', 'tilexr',
+                        *dispatch, '--op-mode', mode, '--timer', '1', '--clock-align', '1',
+                        '--measure-timer', '--dispatch-phase-trace', '--num-tokens', '32',
+                        '--tilexr-source', str(runner.parent.resolve()), '--tilexr-install', str(runner.parent.resolve()),
+                        '--hosts', 'same-node', 'same-node'], text=True, capture_output=True)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn('check host list', result.stderr)
+
+    def test_native_phase_preserves_cycles_names_and_stage_exclusion(self):
+        import numpy as np
+        from test_megamoe_timer_cpu import Raw, timer
+        from megamoe_tilexr_trace import export_native_trace, export_native_events
+        raw = Raw()
+        raw.event(2, 'AIV_COMBINE_WAIT', 2000, 3000)
+        raw.event(2, 'AIV_SWIGLU_ISSUE', 3200, 3300)
+        # 公共收尾即使仅GMM也存在；不能当作Combine通信。
+        raw.data[2 * timer.COUNTERS_PER_CORE + timer.FIXED_NAMES.index('AIV_OUTPUT_SYNC') * 2] = 4000
+        raw.data[2 * timer.COUNTERS_PER_CORE + timer.FIXED_NAMES.index('AIV_OUTPUT_SYNC') * 2 + 1] = 5000
+        with patch.dict(sys.modules, {'deep_gemm.mega.timer': timer}), TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            record = export_native_trace(raw, root / 'gmm.npy', 'no-dispatch-combine',
+                                         clock_alignment={'offset_cycles': 20, 'reference_cycle': 1000})
+            array = np.load(root / 'gmm.npy', allow_pickle=False)
+            self.assertEqual(record['source'], 'native_gm_timer_projection')
+            self.assertEqual(record['records'], 99)
+            self.assertEqual(record['aligned_clock_coordinates'], 'rank0')
+            self.assertEqual(list(array[2, 2, :2]), [4000, 5000])
+            self.assertEqual(record, json.loads((root / 'gmm.json').read_text()))
+            wait_only = Raw()
+            wait_only.event(2, 'AIV_COMBINE_WAIT', 2000, 3000)
+            with self.assertRaisesRegex(AssertionError, 'AIV_COMBINE_WAIT'):
+                export_native_trace(wait_only, root / 'not-gmm.npy', 'combine')
+            raw.event(2, 'AIV_COMBINE_ISSUE', 3500, 3700)
+            with self.assertRaisesRegex(AssertionError, '被裁剪阶段'):
+                export_native_trace(raw, root / 'bad.npy', 'no-dispatch-combine')
+            raw.event(2, 'AIV_COMBINE_ISSUE', 3500, 3700, count=timer.MAX_DYNAMIC_ITER + 1)
+            with self.assertRaisesRegex(ValueError, 'capacity'):
+                export_native_trace(raw, root / 'overflow.npy', 'full')
+            events = timer.decode(Raw())
+            events += [(0, 0, 'AIV1', 'AIV_SWIGLU_ISSUE', i, 2000, 3000, None, None)
+                       for i in range(5000)]
+            large = export_native_events(events, root / 'large.npy', 'no-dispatch-combine')
+            self.assertEqual(large['capacity'], 5001)
+            self.assertEqual(large['records'], 5096)
+            self.assertTrue(large['complete'])
 
 
 if __name__ == '__main__':

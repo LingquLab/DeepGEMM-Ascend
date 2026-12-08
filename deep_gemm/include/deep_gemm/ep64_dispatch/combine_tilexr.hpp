@@ -1,7 +1,7 @@
 #pragma once
 // Copyright (c) 2026, DeepGEMM Ascend contributors.
 // PR2 Combine批次接口的TileXR队列适配；每个AIV独占QP16..47。
-// 与Dispatch使用不同QP，WQE经MTE3发布，每行使用TileXR要求的独立CQE。
+// 与Dispatch使用不同QP，WQE经MTE3发布；当前适配选择逐行CQE及按完成数回收。
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/ep64_dispatch/tilexr_channel.hpp>
 #include <tilexr/comm/udma/device/api.h>
@@ -55,7 +55,7 @@ public:
         ++num_written_wqes;
         return head + 1;
     }
-    // TileXR每行独立CQE，不能沿用Hcomm的末行checkpoint数量推导。
+    // 当前写者逐行请求CQE，因此完成数按行累加；批次checkpoint须另配SQ frontier回收。
     __aicore__ void checkpoint_last_write() { state->completions += num_written_wqes; }
     __aicore__ void flush_stage() {
         asc_sync_data_barrier(DSB_UB);

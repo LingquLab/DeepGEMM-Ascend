@@ -83,7 +83,7 @@ def prepare_code(args, output):
         # Catch a worker ABI/environment mismatch before any rank enters the collective.
         check_import = ('import pathlib, deep_gemm; '
                         'assert pathlib.Path(deep_gemm._C.__file__).resolve().parent == pathlib.Path.cwd() / "deep_gemm"')
-        if args.comm_backend != 'tilexr' and args.op_mode not in FUSED_MODES:
+        if args.comm_backend != 'tilexr' and args.op_mode in ('baseline', 'dispatch', 'combine', 'dispatch-combine'):
             check_import += '; import deep_ep; assert hasattr(deep_ep, "EPBuffer"), "需要提供 EPBuffer 的 DeepEP-Ascend"'
         check = (f'cd {shlex.quote(str(snapshot))} && ' + 'export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" && '
                  + shlex.join([args.python, '-c', check_import]))
@@ -219,6 +219,9 @@ def verify(args, output):
         from megamoe_tilexr import verify
         return verify(args, output)
     op_mode = getattr(args, 'op_mode', 'full')
+    if op_mode in ('no-combine', 'no-dispatch-combine'):
+        from megamoe_tilexr import verify_dispatch_modes
+        return verify_dispatch_modes(args, output)
     if op_mode not in FUSED_MODES:
         return verify_steps(args, output)
     world = len(args.hosts) * args.num_processes
@@ -432,10 +435,10 @@ def main():
     parser.add_argument('--align-mode', choices=ALIGN_MODES, default='at-first',
                         help='dispatch/combine 仅在对应 API 前，dispatch-combine 两处分别对齐，every 每步，at-first 每轮首步（默认）；clock-align=0 时全部关闭')
     parser.add_argument('--op-mode', choices=OP_MODES, default='full',
-                        help='默认full；TileXR Dispatch支持dispatch/combine/no-combine/no-dispatch/dispatch-combine；原生通信模式调用DeepEP，baseline为非融合八步')
+                        help='默认full；新增no-dispatch-combine仅GMM；原生dispatch/combine/dispatch-combine保留DeepEP API；TileXR七模式为融合kernel的阶段裁剪')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000, help='对齐预留时间，默认 200000 us')
     parser.add_argument('--measure-timer', action='store_true',
-                        help='默认关闭；10预热+30轮，原生采task PMU，TileXR六模式采stream event，汇总同轮rank极差，支持timer=0/1')
+                        help='默认关闭；10预热+30轮，原生full/no-dispatch采task PMU，新增裁剪及TileXR采stream event；支持timer=0/1')
     parser.add_argument('--measure-combine', action='store_true',
                         help='记录融合combine的30轮原生timer包络；需 full/no-dispatch、timer=1、measure-timer，默认关闭')
     parser.add_argument('--port', type=int, default=8361)
@@ -453,7 +456,7 @@ def main():
     parser.add_argument('--comm-backend', choices=('hccl', 'tilexr'), default='hccl',
                         help='通信域后端，默认hccl；tilexr使用TileXR memory domain运行完整融合算子')
     parser.add_argument('--dispatch-urma-write', action='store_true',
-                        help='默认关闭；TileXR使用PR3 URMA WRITE Dispatch，并支持六种op-mode')
+                        help='默认关闭；TileXR改用URMA WRITE Dispatch；不传时使用原生MTE kernel与TileXR memory domain')
     parser.add_argument('--dispatch-phase-trace', action='store_true',
                         help='默认关闭；TileXR Dispatch六模式额外采集一次独立phase trace，保存在各node结果目录')
     parser.add_argument('--tilexr-source', type=Path, help='所有节点一致的TileXR PR268源码绝对路径')
@@ -466,16 +469,15 @@ def main():
     if args.dispatch_phase_trace and not (args.comm_backend == 'tilexr' and args.dispatch_urma_write):
         parser.error('--dispatch-phase-trace需要TileXR Dispatch后端')
     if args.comm_backend == 'tilexr':
-        modes = ('full', 'dispatch', 'combine', 'no-combine', 'no-dispatch', 'dispatch-combine') if args.dispatch_urma_write else ('full',)
+        from megamoe_tilexr_modes import MODES
+        modes = MODES
         policies = ('auto', 'mte', 'urma-v0') if args.dispatch_urma_write else ('auto', 'mte')
         if (restricted or args.op_mode not in modes or args.combine_policy not in policies or args.urma_ports != 'auto'):
             parser.error('TileXR后端需要普通SSH入口、支持的op-mode和Combine策略')
-        if not args.dispatch_urma_write and (args.timer or args.clock_align or args.measure_timer or args.measure_combine):
-            parser.error('TileXR普通MTE adapter尚未接入timer/clock/正式计时，请显式使用Dispatch后端')
-        if args.dispatch_urma_write and args.align_mode not in ('at-first', 'every'):
+        if args.align_mode not in ('at-first', 'every'):
             parser.error('TileXR六模式都是单次融合launch，clock仅支持at-first/every')
-        if args.dispatch_urma_write and args.low_latency != 1:
-            parser.error('TileXR Dispatch六模式需要--LL 1')
+        if args.low_latency != 1:
+            parser.error('TileXR统一阶段入口需要--LL 1')
         if (not args.tilexr_source or not args.tilexr_install or not args.tilexr_source.is_absolute() or
                 not args.tilexr_install.is_absolute() or args.tilexr_rounds < 3 or
                 not 1 <= args.tilexr_domain <= 65536 - len(args.num_tokens) - args.port):
@@ -483,13 +485,13 @@ def main():
     if args.urma_ports != 'auto' and (args.combine_policy != 'urma-v0' or args.op_mode not in FUSED_MODES):
         parser.error('--urma-ports 6/6+2 需要 full/no-dispatch 与 --combine-policy urma-v0')
     if args.combine_policy == 'urma-v0' and (args.low_latency != 1 or
-            (args.op_mode not in FUSED_MODES and not (args.comm_backend == 'tilexr' and args.dispatch_urma_write))):
+            (args.comm_backend != 'tilexr' and args.op_mode in ('baseline', 'dispatch', 'combine', 'dispatch-combine'))):
         parser.error('--combine-policy urma-v0 要求 full/no-dispatch 和 --LL 1')
     if args.measure_combine and (args.op_mode not in FUSED_MODES or args.timer != 1 or not args.measure_timer):
         parser.error('--measure-combine requires full/no-dispatch, --timer 1 and --measure-timer')
     if args.op_mode in FUSED_MODES and args.clock_align and args.align_mode not in ('at-first', 'every'):
         parser.error('融合 kernel 没有独立 dispatch/combine 边界；请使用 baseline 或通信 op-mode')
-    if args.op_mode not in FUSED_MODES and (args.timer or args.measure_timer) and not (args.comm_backend == 'tilexr' and args.dispatch_urma_write):
+    if args.op_mode in ('baseline', 'dispatch', 'combine', 'dispatch-combine') and (args.timer or args.measure_timer) and args.comm_backend != 'tilexr':
         parser.error('分步模式使用 stream event 计时，不支持融合 timer/measure-timer')
     if restricted:
         if (args.clock_align != default_clock or args.clock_align_lead_us != 200000 or args.measure_timer or

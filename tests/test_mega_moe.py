@@ -394,11 +394,11 @@ def benchmark(case, skip_baseline_timing=False, low_latency=None, timer=None, sa
 
 def test(local_rank, args):
     if getattr(args, 'comm_backend', 'hccl') == 'tilexr':
-        if args.dispatch_urma_write:
-            from megamoe_tilexr_dispatch import test as test_tilexr
-            return test_tilexr(local_rank, args)
-        from megamoe_tilexr import test as test_tilexr
+        from megamoe_tilexr_dispatch import test as test_tilexr
         return test_tilexr(local_rank, args)
+    if args.op_mode in ('no-combine', 'no-dispatch-combine'):
+        from megamoe_tilexr_dispatch import test as test_staged
+        return test_staged(local_rank, args)
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
     if args.op_mode not in FUSED_MODES:
         from megamoe_communication import test_steps
@@ -724,7 +724,7 @@ if __name__ == '__main__':
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     parser.add_argument('--comm-backend', choices=('hccl', 'tilexr'), default='hccl',
-                        help='通信域后端，默认 hccl；tilexr 执行完整融合算子')
+                        help='通信域后端，默认 hccl；tilexr 支持完整与阶段裁剪的融合算子')
     parser.add_argument('--tilexr-source', type=Path, help='TileXR PR268 源码目录，所有节点路径一致')
     parser.add_argument('--tilexr-install', type=Path, help='与当前 DeepGEMM 头文件匹配的 TileXR 安装目录')
     parser.add_argument('--tilexr-domain', type=int, default=40, help='TileXR 起始通信域，默认40，各配置递增')
@@ -735,13 +735,14 @@ if __name__ == '__main__':
         validate(args, parser)
     if args.urma_ports != 'auto' and (args.combine_policy != 'urma-v0' or args.op_mode not in FUSED_MODES):
         parser.error('--urma-ports 6/6+2 需要 full/no-dispatch 与 --combine-policy urma-v0')
-    if args.combine_policy == 'urma-v0' and args.op_mode not in FUSED_MODES and args.comm_backend != 'tilexr':
-        parser.error('--combine-policy urma-v0 仅用于 full/no-dispatch 融合路径')
+    if (args.combine_policy == 'urma-v0' and args.comm_backend != 'tilexr' and
+            args.op_mode in ('baseline', 'dispatch', 'combine', 'dispatch-combine')):
+        parser.error('原DeepEP分步API不使用融合kernel的--combine-policy urma-v0')
     if args.measure_combine and (args.op_mode not in FUSED_MODES or not args.timer_dir or not args.measure_timer):
         parser.error('--measure-combine requires full/no-dispatch, --timer-dir and --measure-timer')
     if args.op_mode in FUSED_MODES and args.clock_align and args.align_mode not in ('at-first', 'every'):
         parser.error('融合 kernel 没有独立 dispatch/combine 边界；请使用 baseline 或通信 op-mode')
-    if args.op_mode not in FUSED_MODES and (args.timer_dir or args.measure_timer) and not (args.comm_backend == 'tilexr' and args.dispatch_urma_write):
+    if args.op_mode in ('baseline', 'dispatch', 'combine', 'dispatch-combine') and (args.timer_dir or args.measure_timer) and args.comm_backend != 'tilexr':
         parser.error('分步模式使用 stream event 计时，不支持融合 kernel 的 timer/measure-timer')
     if args.op_mode not in FUSED_MODES and (args.rms_norm or args.out_dtype != 'bfloat16'):
         parser.error('分步模式当前仅支持 BF16 输出，且不执行 RMSNorm')
@@ -752,8 +753,10 @@ if __name__ == '__main__':
     if args.timer_warmups < 0:
         parser.error('--timer-warmups must be non-negative')
     args.low_latency = None if args.low_latency == 'auto' else args.low_latency == '1'
-    if args.op_mode == 'no-combine' and not (args.comm_backend == 'tilexr' and args.dispatch_urma_write):
-        parser.error('no-combine需要TileXR Dispatch后端')
+    if args.op_mode in ('no-combine', 'no-dispatch-combine') and args.low_latency is not True:
+        parser.error('新增原生裁剪模式当前要求 --low-latency 1')
+    if args.comm_backend != 'tilexr' and args.dispatch_urma_write and args.op_mode in ('no-combine', 'no-dispatch-combine'):
+        parser.error('新增原生裁剪采用原MTE Dispatch；URMA Dispatch请显式选择TileXR后端')
     if args.dispatch_urma_write:
         if args.low_latency is not True:
             parser.error('--dispatch-urma-write requires --low-latency 1')

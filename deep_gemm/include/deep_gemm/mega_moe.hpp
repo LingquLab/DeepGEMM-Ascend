@@ -19,6 +19,14 @@
 
 namespace deep_gemm::mega_moe {
 
+#ifndef DEEP_GEMM_OP_MODE
+#define DEEP_GEMM_OP_MODE 0
+#endif
+// 0 full; 1 dispatch; 2 combine; 3 no-combine; 4 no-dispatch;
+// 5 dispatch-combine; 6 no-dispatch-combine. 默认路径由编译器完全折叠。
+inline constexpr bool kRunGmm = DEEP_GEMM_OP_MODE == 0 || DEEP_GEMM_OP_MODE == 3 || DEEP_GEMM_OP_MODE == 4 || DEEP_GEMM_OP_MODE == 6;
+inline constexpr bool kRunCombine = DEEP_GEMM_OP_MODE != 1 && DEEP_GEMM_OP_MODE != 3 && DEEP_GEMM_OP_MODE != 6;
+
 using layout::BLOCK_M;
 using layout::BLOCK_N;
 using layout::kNumCompletionMBlocks;
@@ -156,6 +164,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                                               const ub_ptr<bfloat16_t>& ub_reduce_inputs, float rms_eps, PipelineTimer<kTimer>& timer,
                                               __gm__ rmsnorm_type* rms_weight = nullptr, uint32_t num_steps = ~0u,
                                               slot_t* slots = nullptr) {
+    if constexpr (not kRunCombine) return true;
     constexpr auto& kConfig = kWorkspace.config;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
     constexpr uint32_t kNumInputs = kConfig.num_topk + kHasSharedExperts;
@@ -346,6 +355,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                                                uint32_t num_tokens, uint32_t rank_idx, uint32_t aiv_idx,
                                                CombineReduceState<kWorkspace>& reduce, __gm__ rmsnorm_type* rms_weight,
                                                float rms_eps, PipelineTimer<kTimer>& timer, const epilogue_fn_t& poll_epilogue = {}) {
+    if constexpr (not kRunCombine) return;
     constexpr auto& kConfig = kWorkspace.config;
     if constexpr (not kLowLatency or kRMSNorm) {
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
@@ -444,7 +454,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
     uint32_t fp4_stage_idx = 0, nz_stage_idx = 0;
     uint32_t l1b_stage_idx = 0;
 
-    while (true) {
+    while (kRunGmm) {
         sched::BlockPhase block_phase;
         const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency>(num_tokens, num_routed_m_blocks, schedule, core_idx, block_phase, true, phase0_blocks, buffer);
         if (block_phase == sched::BlockPhase::kDone)
@@ -552,7 +562,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     bool metadata_ready = false;
     const auto routed_m_block_count_ptr = kWorkspace.routed_m_block_count.get_ptr(buffer);
 
-    while (true) {
+    while (kRunGmm) {
         sched::BlockPhase block_phase;
         const auto task_idx = sched::take_linear_task<kWorkspace, kLowLatency>(
             num_tokens, num_routed_m_blocks, schedule, core_idx, block_phase, metadata_ready, phase0_blocks, buffer);
@@ -776,6 +786,8 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     asc_sync_inter_arrive(PIPE_MTE2, kPayloadRetiredID);
     asc_sync_inter_wait(PIPE_S, kPayloadRetiredID);
     timer.end(AIC_END_SYNC);
+    if constexpr (not kRunGmm)
+        num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
     for (uint32_t stage_idx = 0; stage_idx < layout::kNumProgressStages; ++ stage_idx)
         for (uint32_t counter_idx = core_idx; counter_idx < (num_shared_m_blocks + num_routed_m_blocks) * layout::kNumProgressShards; counter_idx += kNumAICores)
             asc_store_dev(kWorkspace.progress.blocks.get_ptr(buffer, stage_idx * kWorkspace.num_max_progress_blocks * layout::kNumProgressShards + counter_idx), uint32_t{0});
@@ -1179,6 +1191,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }
             metadata_ready = true;
         }
+        if constexpr (not kRunGmm) {
+            epi.phase = sched::BlockPhase::kDone;
+            return;
+        }
         if (epi.phase == sched::BlockPhase::kNone or epi.phase == sched::BlockPhase::kDone)
             return;
         // Prioritize initial pull and routed pushes over shared epilogue in low-latency mode.
@@ -1298,11 +1314,20 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     // Send BF16 rows
     const auto advance_combine_push = [&]() __aicore__ {
+        if constexpr (not kRunCombine) {
+            if (push.pool_block_idx < num_routed_m_blocks and comm::is_block_ready<kWorkspace>(
+                    buffer, kRunGmm ? layout::kLinear2Ready : layout::kDispatched, num_shared_m_blocks + push.pool_block_idx,
+                    kRunGmm ? kConfig.get_num_linear2_n_blocks() : kNumAICores)) {
+                ++push.pool_block_idx;
+                publish_block_progress(layout::kCombineSent, num_shared_m_blocks + push.pool_block_idx - 1);
+            }
+            return;
+        }
         if (push.pool_block_idx == num_routed_m_blocks)
             return;
         if (push.m_idx_in_block == core_idx and not comm::is_block_ready<kWorkspace>(
-                buffer, layout::kLinear2Ready, num_shared_m_blocks + push.pool_block_idx,
-                kConfig.get_num_linear2_n_blocks())) {
+                buffer, kRunGmm ? layout::kLinear2Ready : layout::kDispatched, num_shared_m_blocks + push.pool_block_idx,
+                kRunGmm ? kConfig.get_num_linear2_n_blocks() : kNumAICores)) {
 #if DEEP_GEMM_COMBINE_URMA
             // 等下一块 GMM2 时先发已有行，避免把链路工作堆到 sentinel 前。
             if (jetty.num_written_wqes >= overlap_rows)
@@ -1571,6 +1596,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         asc_store_dev(urma_rows + core_idx, num_urma_rows);
         asc_sync_data_barrier(DSB_DDR);
 #endif
+        if constexpr (not kRunCombine) {
+            comm::wait_until([&]() __aicore__ {
+                advance_epilogue(true);
+                return epi.phase == sched::BlockPhase::kDone;
+            }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+            return;
+        }
         if constexpr (not kRMSNorm)
             notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);
         asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
@@ -1656,7 +1688,7 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency>>(
             dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
             core_idx, ub_offsets, cumulative_local_expert_recv_stats);
-      } else if (cumulative_local_expert_recv_stats != nullptr) {
+      } else if (DEEP_GEMM_OP_MODE == 0 and cumulative_local_expert_recv_stats != nullptr) {
         for (uint32_t expert = core_idx; expert < kNumExperts / kNumRanks; expert += kNumAICores) {
             const auto count = asc_load_dev(kWorkspace.expert_src_m_end.get_ptr(buffer,
                 expert * kConfig.src_m_end_gm_stride + kNumRanks - 1));
@@ -1712,13 +1744,13 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             phase0_blocks = asc_load_dev(kWorkspace.pod_phase0_blocks.get_ptr(buffer));
         aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm>(
             buffer, output, num_tokens, rank_idx, reduce, num_routed_m_blocks, phase0_blocks, weights, core_idx, rms_weight, rms_eps, timer);
-        if constexpr (kLowLatency) {
+        if constexpr (kLowLatency and kRunCombine) {
             if constexpr (not kRMSNorm)
                 notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);
             asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
         }
         combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, aiv_idx, reduce, rms_weight, rms_eps, timer);
-        if constexpr (kLowLatency)
+        if constexpr (kLowLatency and kRunCombine)
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
     } else {
         // AIV1: epilogue, communication, and early reduction

@@ -1,10 +1,12 @@
 # PR3：使用 TileXR 通信域运行 MegaMoE
 
-本指南用于双机各8卡、EP16的实验路径：TileXR负责通信域、peer-memory注册和SQ/CQ，DeepGEMM运行迁移的URMA WRITE Dispatch、GMM及Combine。建议先运行关闭打点和时钟对齐的BS32 `full`，确认正确性和收尾后再开启其他能力。
+本指南用于双机各8卡、EP16：TileXR负责通信域和peer-memory，选择URMA时也持有SQ/CQ；DeepGEMM执行MTE或迁移的URMA Dispatch、GMM及Combine。支持七种阶段组合，包括仅运行非通信计算的`no-dispatch-combine`。建议先以BS32、timer0/clock0确认正确性，再按能力矩阵开启打点。
 
 **a5-31-22/23的16p full已跑通**：2026-12-08，BS32、URMA Dispatch＋URMA Combine、三轮功能校验、timer0/clock0，16rank全部通过且前后空闲。已部署的主机可直接使用“首次运行”中的命令和现成`env-bind.sh`，无需重新clone、构建或覆盖环境文件。
 
-最新补测：22/23的六种op-mode均通过timer1＋clock1＋phase trace＋30轮正式采样（full为every，五裁剪为at-first，lead1000000us）；full/no-dispatch的Combine包络也通过。共2880个正式rank样本、96份timer CSV及96份完整phase NPY，实测边界及产物见[最新能力验证归档](../megamoe/results/tilexr-a531-capabilities-validation.json)和能力矩阵。其他参数组合仍按矩阵区分；PR1/PR3性能对比尚未开始。
+本轮基础验证：原生kernel的MTE/URMA Combine、TileXR MTE Dispatch＋MTE Combine、TileXR URMA Dispatch＋MTE/URMA Combine，共五组参数，各七模式、16rank×3轮通过，均正常退出及后查空闲。原生旧DeepEP的三个通信API也完成BS32、clock1、30轮event验证。timer/clock的正式连续采样仍在补测，不能把基础三轮或历史候选的结果扩大到全部组合。
+
+历史六模式的timer1＋clock1＋phase trace记录见[此前归档](../megamoe/results/tilexr-a531-capabilities-validation.json)；最新状态与原生对比以[能力矩阵](../megamoe-capabilities.md)及[性能报告](../megamoe/pr1-pr3-16p-comparison.md)为准。
 
 完整支持范围见[能力矩阵](../megamoe-capabilities.md)，实现和正确性口径见[TileXR Dispatch说明](../tilexr-dispatch.md)。本路径不修改PR2和TileXR PR268的稳定子模块固定。
 
@@ -105,12 +107,24 @@ bash "$REPO/scripts/launch_megamoe_ep64.sh" \
 
 ## 切换模式和打点
 
+数据通路是参数组合，不按PR另分后端：
+
+| 参数 | Dispatch | Combine |
+| --- | --- | --- |
+| `--comm-backend tilexr --combine-policy mte` | 原生MTE kernel＋TileXR memory domain | MTE |
+| 再加`--dispatch-urma-write` | 迁移的URMA WRITE（含同机/首块MTE路径） | MTE |
+| `--comm-backend tilexr --dispatch-urma-write --combine-policy urma-v0` | 同上 | 原URMA v0调度＋TileXR队列 |
+| `--combine-policy auto` | 由是否传Dispatch开关决定 | 保留原形状策略，当前EP16选择MTE |
+
+普通memory-only MTE域尚不提供URMA队列。被裁剪的通信阶段不传输payload，policy只影响区间外的full准备。
+
 | `--op-mode` | 被测阶段 |
 | --- | --- |
 | `dispatch` | 仅Dispatch |
 | `combine` | 仅Combine |
 | `no-combine` | Dispatch＋GMM |
 | `no-dispatch` | GMM＋Combine |
+| `no-dispatch-combine` | 仅GMM：Linear1、SwiGLU、Linear2及shared expert |
 | `dispatch-combine` | Dispatch＋Combine |
 | `full` | Dispatch＋GMM＋Combine |
 
@@ -129,6 +143,8 @@ bash "$REPO/scripts/launch_megamoe_ep64.sh" \
 
 `at-first/every`都只在选中融合launch前执行对齐，不提供kernel内部阶段屏障。`--profile-timer`、msprof kernel CSV、EP32/64和6/6+2端点选择尚不支持。裁剪模式的新timer/clock组合存在未测试与未通过项，开启前请查能力矩阵。
 
+裁剪模式在event之外生成full参考并冻结输入；同一采样窗口逐轮恢复控制字、清毒、执行选中kernel及精确校验。`no-dispatch-combine`的被测kernel不进行Dispatch/Combine，准备参考和clock校准仍可在区间外通信。批量对比统一最大容量和实际progress跨度，避免布局差异影响结果。普通MTE的独立phase trace尚未接入。
+
 ## 日志、结果与通过条件
 
 launcher在当前目录创建带唯一后缀的`megamoe_ep16_timer*`目录，包含打包日志、各node日志、rank结果及`tilexr_summary.json`；正式采样另有`tilexr_distributions.json`，timer和phase产物位于各node/case子目录。远端stage位于源码的`.megamoe-runs/`，日志与结果回收后再做清理。
@@ -137,7 +153,7 @@ launcher在当前目录创建带唯一后缀的`megamoe_ep16_timer*`目录，包
 
 ## a5-31-22/23部署记录
 
-### 当前通过记录（2026-12-08）
+### 历史通过记录（2026-12-08）
 
 - 固定源码`df91146b6902d8a935a526bc92b9ac836d1ee646`；TileXR源码仍为上述`365cb557`，未修改通信算法或kernel来绕过环境问题。
 - 环境：两端共享Python3.12.14、torch2.12.0+cpu、torch_npu2.12.0.post2、TileLang0.1.15；整套CANN9.3.0（toolkit innerversion `V100R001C13B036`）位于`$WORK/cann-bind/cann-9.3.0`。该副本来自23号既有`/home/tyf/env_1028/cann-9.3.0`，只修正实验副本的安装前缀和内部绝对链接，没有修改原工具链或系统配置。

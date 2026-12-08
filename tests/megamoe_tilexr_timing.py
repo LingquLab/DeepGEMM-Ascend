@@ -30,11 +30,11 @@ class TileXRTiming:
         if alignment:
             self.alignments.append(alignment)
 
-    def partial(self, *, timer=None, phase=None, warmup=False, combine=False):
+    def partial(self, *, timer=None, phase=None, warmup=False, combine=False, replay=None):
         from megamoe_tilexr_modes import run_mode
         result = run_mode(self.domain, self.domain.group, self.args, self.config, self.weights,
                           self.shared_weights, self.tokens, phase_trace=phase, native_timer=timer,
-                          clock=self.domain.clock, warmup=warmup, measure_combine=combine)
+                          clock=self.domain.clock, warmup=warmup, measure_combine=combine, replay=replay)
         if result['clock_alignment']:
             self.alignments.append(result['clock_alignment'])
         return result
@@ -46,6 +46,7 @@ class TileXRTiming:
         from megamoe_tilexr_measure import sample_launch, WARMUPS, ITERATIONS, TIMING
         e, capacity, k, h, i, shared, clamp = self.config
         args, rank = self.args, self.rank
+        replay = {} if args.op_mode != 'full' else None
         case = f'case{index:03d}_bs{self.tokens}'
         result = dict(clock_align=bool(self.domain.clock), clock_alignment=self.alignments,
                       timer=None, phase_trace=None, measurement=None)
@@ -56,7 +57,7 @@ class TileXRTiming:
             if native is not None:
                 native.zero_()
             if args.op_mode != 'full':
-                return self.partial(timer=native, phase=trace)
+                return self.partial(timer=native, phase=trace, replay=replay)
             output = torch.empty((self.tokens, h), dtype=torch.bfloat16, device='npu')
             stats = torch.zeros(e // self.domain.group.size(), dtype=torch.int32, device='npu')
             self.full(output, stats, self.domain.combine_urma, timer=native, phase=trace)
@@ -90,7 +91,8 @@ class TileXRTiming:
                     if self.timer is not None:
                         self.timer.zero_()
                     output = torch.empty((self.tokens, h), dtype=torch.bfloat16, device='npu')
-                    stats = torch.zeros(e // self.domain.group.size(), dtype=torch.int32, device='npu')
+                    # 与原生性能入口一致：正式采样不更新可选累计统计。
+                    stats = None
                     dist.barrier(self.domain.group)
                     cm = self.clock_context()
                     alignment, before = cm.__enter__()
@@ -115,7 +117,7 @@ class TileXRTiming:
             else:
                 samples = []
                 for iteration in range(WARMUPS + ITERATIONS):
-                    row = self.partial(timer=self.timer, combine=args.measure_combine)
+                    row = self.partial(timer=self.timer, combine=args.measure_combine, replay=replay)
                     if iteration >= WARMUPS:
                         samples.append(dict(iteration=iteration - WARMUPS + 1, duration_us=row['duration_us']))
                         if args.measure_combine:

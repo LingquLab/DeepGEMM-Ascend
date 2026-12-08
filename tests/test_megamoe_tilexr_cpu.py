@@ -17,36 +17,67 @@ from megamoe_tilexr import check_install, verify_dispatch_modes, dispatch_combin
 
 
 class TileXRContract(unittest.TestCase):
-    def test_clock_store_gather_orders_ranks_and_reclaims_only_completed_keys(self):
-        package = ModuleType('clock_control_unit_pkg')
+    def test_clock_host_gather_preserves_signed_values_and_domain_lifetime(self):
+        import ctypes as ct
+        from megamoe_tilexr_control import clock_host_all_gather
+        class Gather:
+            status = 0
+            calls = 0
+            def __call__(self, comm, send, size, received, timeout):
+                self.calls += 1
+                self_values = list(send)
+                self.last = (comm.value, size, timeout)
+                for index, value in enumerate(self_values + [value + 1 for value in self_values]):
+                    received[index] = value
+                return self.status
+        for symbol in ('TileXRCommHostAllGatherTimeout', '_Z30TileXRCommHostAllGatherTimeoutPvPKvmS_j'):
+            with self.subTest(symbol=symbol):
+                function = Gather()
+                domain = SimpleNamespace(library=SimpleNamespace(**{symbol: function}),
+                                         comm=ct.c_void_p(11), group=SimpleNamespace(size=lambda: 2))
+                gather = clock_host_all_gather(domain)
+                self.assertEqual(gather((2**48, -7)), [[2**48, -7], [2**48 + 1, -6]])
+                self.assertEqual(function.last, (11, 16, 180000))
+                function.status = 9
+                with self.assertRaisesRegex(RuntimeError, '9'):
+                    gather((1,))
+                domain.comm = ct.c_void_p()
+                with self.assertRaisesRegex(RuntimeError, '已关闭'):
+                    gather((1,))
+                self.assertEqual(function.calls, 2)
+        with self.assertRaisesRegex(RuntimeError, '缺少'):
+            clock_host_all_gather(SimpleNamespace(library=SimpleNamespace()))
+
+    def test_clock_host_gather_does_not_enter_default_store(self):
+        package = ModuleType('clock_host_unit_pkg')
         package.__path__ = [str(Path(__file__).resolve().parents[1] / 'deep_gemm/mega')]
         fake_torch = ModuleType('torch')
         fake_torch.__path__ = []
         fake_dist = ModuleType('torch.distributed')
         fake_torch.distributed = fake_dist
-        class Store:
-            def __init__(self):
-                self.data = {'unit/0/1': b'[2,20]', 'unit/0/1/read': b'1',
-                             'unit/1/1': b'[4,40]', 'unit/1/1/read': b'1'}
-            def set(self, key, value):
-                self.data[key] = value.encode()
-            def multi_get(self, keys):
-                return [self.data[key] for key in keys]
-            def wait(self, keys):
-                if not all(key in self.data for key in keys):
-                    raise RuntimeError('peer has not read the result')
-            def delete_key(self, key):
-                del self.data[key]
-        with patch.dict(sys.modules, {'clock_control_unit_pkg': package, 'torch': fake_torch,
+        with patch.dict(sys.modules, {'clock_host_unit_pkg': package, 'torch': fake_torch,
                                       'torch.distributed': fake_dist}):
-            clock_type = importlib.import_module('clock_control_unit_pkg.clock_align').ClockAlign
-            clock = clock_type.__new__(clock_type)
-            clock.cpu_control, clock.rank, clock.world = True, 0, 2
-            clock.control_store, clock.control_prefix, clock.control_sequence = Store(), 'unit', 0
-            self.assertEqual(clock._gather((1,10)), [[1,10],[2,20]])
-            self.assertEqual(set(clock.control_store.data), {'unit/1/1','unit/1/1/read'})
-            self.assertEqual(clock._gather((3,30)), [[3,30],[4,40]])
-            self.assertEqual(clock.control_store.data, {})
+            cls = importlib.import_module('clock_host_unit_pkg.clock_align').ClockAlign
+            clock = cls.__new__(cls)
+            clock.cpu_control = True
+            clock.host_all_gather = lambda values: [list(values), [3, 4]]
+            self.assertEqual(clock._gather((1, 2)), [[1, 2], [3, 4]])
+
+    def test_borrowed_clock_requires_explicit_host_control(self):
+        root = Path(__file__).resolve().parents[1] / 'deep_gemm'
+        package = ModuleType('clock_control_unit_pkg')
+        package.__path__ = [str(root)]
+        package._C = SimpleNamespace()
+        mega = ModuleType('clock_control_unit_pkg.mega')
+        mega.__path__ = [str(root / 'mega')]
+        fake_torch = ModuleType('torch')
+        fake_torch.device = lambda *args: None
+        fake_torch.npu = SimpleNamespace(current_device=lambda: 0)
+        with patch.dict(sys.modules, {'clock_control_unit_pkg': package, 'clock_control_unit_pkg.mega': mega,
+                                      'torch': fake_torch}):
+            cls = importlib.import_module('clock_control_unit_pkg.mega.clock_align').ClockAlign
+            with self.assertRaisesRegex(ValueError, 'Host all-gather'):
+                cls(SimpleNamespace(rank=lambda: 0, size=lambda: 2), 200000, mailboxes=object())
 
     def test_cleanup_failure_keeps_the_primary_error(self):
         from megamoe_domains import close_after_error

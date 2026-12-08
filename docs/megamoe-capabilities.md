@@ -82,3 +82,5 @@ MTE的phase捕获额外运行一次带原生v4 GM timer的kernel，按真实事�
 - [双机16p使用说明](pr3/README.md)、[URMA实现及限制](tilexr-dispatch.md)。旧六模式timer/clock/phase证据见[此前22/23归档](megamoe/results/tilexr-a531-capabilities-validation.json)，不代替本轮新能力验证。
 
 保留原有边界：生产full的重复一致性及expert counts不是独立数学参考；URMA Combine与同Dispatch下的MTE Combine精确对拍只验证Combine。no-combine使用full真正送达的逐route数据，源临时区末态快照差异仍未归因。
+
+独立审查补充了dispatch/no-combine的跨轮生命周期边界：在结果检查后、event区间外汇合，防止clock0快rank提前改写慢rank仍读取的源输入或fast metadata。该检查适配修正尚待匹配实机复测；此前基础三轮通过不能证明不存在跨轮竞态。full/no-dispatch的性能代码不受此修正影响。

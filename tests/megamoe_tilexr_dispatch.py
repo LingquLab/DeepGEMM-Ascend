@@ -20,7 +20,6 @@ class DispatchDomain:
         self.descriptors = self.channels = None
         self.combine_descriptors = None
         self.clock = self.mailboxes = None
-        self.clock_group = None
         self._closed = False
         from megamoe_domains import workspace_layout, close_after_error
         self.bytes, self.slice_inputs, prime, self.allocation_capacity = workspace_layout(
@@ -48,9 +47,7 @@ class DispatchDomain:
             if clock_align:
                 from deep_gemm.mega.clock_align import ClockAlign
                 self.mailboxes = deep_gemm._C._tilexr_clock_mailboxes(self.handle, mailbox_offset, mailbox_bytes)
-                import torch.distributed as dist
-                self.clock_group = dist.new_group(backend='gloo')
-                self.clock = ClockAlign(self.clock_group, lead_us, mailboxes=self.mailboxes)
+                self.clock = ClockAlign(group, lead_us, mailboxes=self.mailboxes)
             torch.npu.synchronize()
             import torch.distributed as dist
             dist.barrier(group)
@@ -61,12 +58,8 @@ class DispatchDomain:
     def close(self):
         if self._closed: return
         import torch
-        import torch.distributed as dist
         torch.npu.synchronize()
         self.clock = self.mailboxes = None
-        if self.clock_group is not None:
-            dist.destroy_process_group(self.clock_group)
-            self.clock_group = None
         self.handle = None
         self.buffer = None
         self.descriptors = self.channels = None

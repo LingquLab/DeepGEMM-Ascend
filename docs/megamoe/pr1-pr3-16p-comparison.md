@@ -1,6 +1,6 @@
 # 原生旧API与TileXR：22/23双机16p性能对比
 
-当前表保留`cb9daf4`旧控制版本的MTE四组数据。`d513d45`已将时钟标量交换改为TileXR Host bootstrap，14个替换验证case通过；统一新控制的正式MTE/URMA对照正在重采，尚未将probe或失败组拼入表中。
+当前表仅保留`cb9daf4`旧控制版本的MTE四组历史数据。本次统一验证入口将TileXR的计数、barrier及参考也隔离到同域Host bootstrap，不创建Torch process group；原生验证使用HCCL。七项控制/组合参考用例已完成数值验收，按用户要求停止后续测试，完整新版本性能对照未完成。没有将probe或失败组拼入本表，见[本组验证及资源边界](../pr3/validation-16p-control.md)。
 
 差异＝（TileXR同轮最慢rank耗时P50／原生同口径P50−1）×100%；正数表示TileXR更慢。full/no-dispatch以未修改PR1为基线；no-combine和仅GMM以新增原生裁剪为对照，不冒充PR1既有入口。
 

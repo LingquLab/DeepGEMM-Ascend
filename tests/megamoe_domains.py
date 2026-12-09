@@ -28,11 +28,10 @@ class MteDomain:
                  allocation_capacity=0):
         import torch
         import deep_gemm
-        import torch.distributed as dist
         if combine_urma:
             raise ValueError('普通TileXR MTE域不提供URMA队列，请使用 --dispatch-urma-write')
         self.group, self.combine_urma = group, False
-        self.handle = self.buffer = self.clock = self.mailboxes = None
+        self.handle = self.buffer = self.clock = self.mailboxes = self.control = None
         self.comm = ct.c_void_p()
         self.library = ct.CDLL(str(prefix / 'lib64/libtile-comm.so'), mode=ct.RTLD_GLOBAL)
         self.library.TileXRCommInitRankMemoryDomainWithSize.argtypes = [ct.c_int] * 4 + [ct.POINTER(ct.c_void_p)]
@@ -47,18 +46,19 @@ class MteDomain:
                 domain, (self.bytes + (1 << 20) - 1) // (1 << 20), group.size(), group.rank(), ct.byref(self.comm))
             if status:
                 raise RuntimeError(f'TileXR memory domain init failed: {status}')
+            from megamoe_tilexr_control import TileXRHostControl
+            self.control = TileXRHostControl(self)
             peers = deep_gemm._C._tilexr_mte_domain(self.library._handle, self.comm.value, self.bytes, group.rank())
             self.handle = deep_gemm._C._tilexr_dispatch_buffer(group.rank(), peers, self.bytes, 0, '', 0)
             prime(self.handle)
             self.buffer = self.handle.buffer
             if clock_align:
                 from deep_gemm.mega.clock_align import ClockAlign
-                from megamoe_tilexr_control import clock_host_all_gather
                 self.mailboxes = deep_gemm._C._tilexr_clock_mailboxes(self.handle, offset, group.size() * sector)
                 self.clock = ClockAlign(group, lead_us, mailboxes=self.mailboxes,
-                                        host_all_gather=clock_host_all_gather(self))
+                                        host_all_gather=self.control.gather_ints)
             torch.npu.synchronize()
-            dist.barrier(group)
+            self.control.barrier()
         except BaseException as error:
             close_after_error(self, error)
             raise
@@ -66,7 +66,7 @@ class MteDomain:
     def close(self):
         import torch
         torch.npu.synchronize()
-        self.clock = self.mailboxes = self.handle = self.buffer = None
+        self.clock = self.mailboxes = self.control = self.handle = self.buffer = None
         if self.comm.value:
             status = self.library.TileXRCommDestroy(self.comm)
             if status:
@@ -96,6 +96,8 @@ class NativeDomain:
         self.group, self.combine_urma = group, combine_urma
         self.owns_hccl = hccl_group is None
         self.hccl = dist.new_group(backend='hccl') if self.owns_hccl else hccl_group
+        from megamoe_tilexr_control import NativeControl
+        self.control = NativeControl(self.hccl)
         self.handle = self.buffer = self.clock = None
         try:
             # 与PR1保持相同的首次SymmBuffer分配前HCCL预热。
@@ -113,7 +115,7 @@ class NativeDomain:
                 from deep_gemm.mega.clock_align import ClockAlign
                 self.clock = ClockAlign(self.hccl, lead_us)
             torch.npu.synchronize()
-            dist.barrier(group)
+            self.control.barrier()
         except BaseException as error:
             close_after_error(self, error)
             raise
@@ -122,7 +124,7 @@ class NativeDomain:
         import torch
         import torch.distributed as dist
         torch.npu.synchronize()
-        self.clock = self.handle = self.buffer = None
+        self.clock = self.control = self.handle = self.buffer = None
         if self.hccl is not None and self.owns_hccl:
             dist.destroy_process_group(self.hccl)
         self.hccl = None

@@ -17,18 +17,33 @@ from megamoe_tilexr import check_install, verify_dispatch_modes, dispatch_combin
 
 
 class TileXRContract(unittest.TestCase):
+    def test_host_reference_exchange_uses_exact_byte_length(self):
+        import ctypes as ct
+        from megamoe_tilexr_control import TileXRHostControl
+        class Gather:
+            def __call__(self, comm, send, size, received, timeout):
+                payload = send.raw[:size] * 2
+                ct.memmove(received, payload, len(payload))
+                return 0
+        domain = SimpleNamespace(library=SimpleNamespace(TileXRCommHostAllGatherTimeout=Gather()),
+                                 comm=ct.c_void_p(11), group=SimpleNamespace(size=lambda: 2))
+        control = TileXRHostControl(domain)
+        self.assertEqual(control.gather_bytes(b'\0\xff\x01'), b'\0\xff\x01\0\xff\x01')
+
     def test_clock_host_gather_preserves_signed_values_and_domain_lifetime(self):
         import ctypes as ct
+        import struct
         from megamoe_tilexr_control import clock_host_all_gather
         class Gather:
             status = 0
             calls = 0
             def __call__(self, comm, send, size, received, timeout):
                 self.calls += 1
-                self_values = list(send)
+                self_values = list(struct.unpack('<' + 'q' * (size // 8), send.raw[:size]))
                 self.last = (comm.value, size, timeout)
-                for index, value in enumerate(self_values + [value + 1 for value in self_values]):
-                    received[index] = value
+                values = self_values + [value + 1 for value in self_values]
+                encoded = struct.pack('<' + 'q' * len(values), *values)
+                ct.memmove(received, encoded, len(encoded))
                 return self.status
         for symbol in ('TileXRCommHostAllGatherTimeout', '_Z30TileXRCommHostAllGatherTimeoutPvPKvmS_j'):
             with self.subTest(symbol=symbol):
@@ -157,13 +172,19 @@ class TileXRContract(unittest.TestCase):
                 folder = root / f'node{rank:02d}'
                 folder.mkdir()
                 record = dict(rank=rank, world_size=2, tokens_per_rank=32, op_mode='dispatch',
-                              rounds=3, cleanup_completed=True, correctness='PASS', dispatch='tilexr-udma-write', combine='mte', samples=[
+                              rounds=3, cleanup_completed=True, correctness='PASS', dispatch='tilexr-udma-write', combine='mte',
+                              validation_control='tilexr-bootstrap', samples=[
                                   dict(op_mode='dispatch', executed_stages=['dispatch'], correctness='PASS', duration_us=1)
                                   for _ in range(3)])
                 (folder / f'rank{rank:04d}_tilexr_dispatch.json').write_text(json.dumps([record]))
             verify_dispatch_modes(args, root)
             target = root / 'node01/rank0001_tilexr_dispatch.json'
             records = json.loads(target.read_text())
+            records[0]['validation_control'] = 'gloo'
+            target.write_text(json.dumps(records))
+            with self.assertRaisesRegex(RuntimeError, '来源不一致'):
+                verify_dispatch_modes(args, root)
+            records[0]['validation_control'] = 'tilexr-bootstrap'
             records[0]['samples'][0]['executed_stages'] = ['dispatch', 'gmm']
             target.write_text(json.dumps(records))
             with self.assertRaisesRegex(RuntimeError, '阶段校验失败'):
@@ -210,7 +231,8 @@ class TileXRContract(unittest.TestCase):
             trace = dict(op_mode='dispatch', stage_exclusion='PASS', complete=True, dropped=0,
                          lanes=96, records=1, file='rank0000_dispatch_phase.npy', source='urma_device_phase')
             record = dict(rank=0, world_size=1, tokens_per_rank=32, op_mode='dispatch', rounds=1,
-                          cleanup_completed=True, correctness='PASS', dispatch='tilexr-udma-write', combine='mte', phase_trace=trace, samples=[
+                          cleanup_completed=True, correctness='PASS', dispatch='tilexr-udma-write', combine='mte', phase_trace=trace,
+                          validation_control='tilexr-bootstrap', samples=[
                               dict(op_mode='dispatch', executed_stages=['dispatch'], correctness='PASS', duration_us=1)])
             path = node / 'rank0000_tilexr_dispatch.json'
             path.write_text(json.dumps([record]))

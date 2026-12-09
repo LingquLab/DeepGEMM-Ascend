@@ -22,26 +22,29 @@ python tests/test_mega_moe.py \
 
 也可使用统一入口 `scripts/launch_megamoe_ep64.sh --comm-backend tilexr --dispatch-urma-write --op-mode <mode>`，附上 `--hosts`、TileXR源码/安装路径与原入口要求的模型参数；使用 `--LL 1`、`--timer 0`、`--clock-align 0`。原有普通 TileXR MTE Dispatch 路径的通过记录不能验证本入口。
 
-## 六种模式
+## 七种模式
 
-`--op-mode` 默认 `full`；其他五种必须同时显式传 `--comm-backend tilexr --dispatch-urma-write`。阶段选择进入 JIT 编译参数，跳过阶段的生产者、消费者、等待和完成通知一并调整。
+`--op-mode` 默认 `full`；本文URMA路径同时显式传 `--comm-backend tilexr --dispatch-urma-write`。普通MTE路径省略Dispatch开关，见[使用说明](pr3/README.md)。阶段选择进入JIT编译参数，跳过阶段的生产者、消费者、等待和完成通知一并调整。
 
 | 模式 | 被测阶段 | 区间外准备与结果核对 |
 | --- | --- | --- |
 | `dispatch` | URMA Dispatch | full准备参考；按源rank/route排序，比较有效Dispatch数据、scale、元数据及expert counts；不执行GMM和Combine |
 | `combine` | URMA Combine | full准备路由与元数据，模拟每route输出全1、shared输出0；结果必须为topk，精确检查发送行数 |
-| `no-combine` | Dispatch＋GMM | full真实送达的逐route数据作精确参考；本次shared输出与逐route参考按原顺序重建最终输出，BF16精确对拍；最终输出区仍保持NaN |
+| `no-combine` | Dispatch＋GMM | 选中kernel输出区保持NaN；区间外首次组合MTE Combine，逐route送达值与最终输出精确对full，随后缓存已验证canonical参考 |
 | `no-dispatch` | GMM＋Combine | full准备冻结的routed输入，区间外恢复count和Dispatched控制字；结果与full逐元素一致；Dispatch统计必须不增加 |
 | `dispatch-combine` | URMA Dispatch＋URMA Combine | 模拟专家返回全1、shared输出0；同时校验Dispatch数据及Combine结果/发送行数 |
 | `full` | Dispatch＋GMM＋Combine | 同输入MTE Combine精确对拍、expert counts、重复一致性、有限值及发送行数 |
+| `no-dispatch-combine` | 仅GMM | 区间外准备routed输入，选中kernel跳过两种通信阶段；采用与no-combine相同的组合参考及逐轮精确比对 |
 
 裁剪模式在每次正式调用前完成准备与JIT预热，再对被选模式单次launch记录stream event；准备full、工作区恢复、数据拷贝、控制barrier和正确性核对都在该event区间外。三轮记录用于功能调试，不作为正式性能统计。纯通信模式中的全1专家结果不代表真实GMM输出。
 
 裁剪模式当前要求所有有效routed块都能保存在ring中；任何rank超出容量会集体明确拒绝，避免把已覆盖的数据当作有效重放输入。普通full不受这项重放限制。
 
-算子使用TileXR传输payload，不创建 HCCL SymmBuffer。Gloo用于控制、expert counts及区间外CPU参考校验；no-combine参考会通过Gloo收集full的实际送达数据，不计入被测launch。适配内部启用 TileXR communicator-owned peer-memory 注册模式，TileXR 持有底层分配与注册，DeepGEMM 借用 payload 工作区；每个 peer owner 使用独立 QP。WQE 在 UB 组装后经 MTE3 写入 SQ，等待发布完成后敲门铃，再按实际 SQ head 回收 CQ。
+统一七模式入口中，TileXR使用独立rank信息和同域Host bootstrap完成控制、expert counts与校验交换，不初始化Torch process group。原生裁剪使用已有HCCL处理验证计数。算子payload仍由选中的MTE或TileXR UDMA执行；适配内部启用communicator-owned peer-memory注册模式，TileXR持有底层分配与注册，DeepGEMM借用payload工作区。WQE在UB组装后经MTE3写入SQ，等待发布完成后敲门铃，再回收CQ。
 
-Dispatch 使用 QP0–14；Combine 每个 AIV 独占 QP16–47。Combine 保留 PR2 的 batch/overlap 与窗口回收逻辑：BS≤256 时 batch为64行，较大BS为32行；overlap按BS取1/4/16行。同机仍使用 MTE，跨机使用 TileXR URMA WRITE。TileXR CQ协议要求每行独立CQE，适配据此计数和回收；不套用原Hcomm末行checkpoint的CQE数量推导。当前CQ回收采用有界等待，不据此宣称与原生版本性能一致。
+no-combine和仅GMM不在CPU间收集所有rank的大型delivery矩阵。full准备只保留本rank真实送达参考；选中launch的event结束后，首次恢复combine-only控制、清NaN于route接收区并保留本次shared产出，再通过MTE Combine实际交付本次GMM结果。逐route数据与最终输出都零容差对拍后，才缓存按route排序的routed/shared参考供冻结窗口后续每轮清毒、精确比较。变更种子的功能调用分别准备并验证；额外Combine不属于被测阶段，也不覆盖选中kernel的timer/phase缓冲。
+
+Dispatch使用QP0–14；Combine的AIV1角色分别使用QP16–47。Combine保留PR2的batch/overlap与窗口回收逻辑：BS≤256时batch为64行，较大BS为32行；overlap按BS取1/4/16行。同机仍使用MTE，跨机使用TileXR URMA WRITE。当前适配逐行请求ordered CQE，并据此计数和回收；这是本适配的选择，所用SDK低层接口并非强制每行CQE。批末checkpoint与SQ frontier回收是尚未实施、需要独立多peer/回绕验证的优化候选；本PR不据此宣称与原生版本性能一致。
 
 `--combine-policy auto` 调用原有 `select_pod_union_flash_policy`，保留原来按EP/模型/BS选择的逻辑，当前EP16自动选择MTE。显式 `urma-v0` 才强制URMA v0，显式 `mte` 强制MTE。原策略选中尚未适配的POD Union/V5时明确拒绝，不能静默替换成URMA v0。`--urma-ports` 暂只支持默认 `auto`，不提供PR2原生端点的6/6+2选择。
 
@@ -68,14 +71,14 @@ scripts/launch_megamoe_ep64.sh \
 
 `auto`保留原策略，EP16选MTE；要单独验证URMA队列时显式传`urma-v0`。`--timer 1`预热10次并导出第11次原生v4 GM timer；`--measure-timer`另外执行10次预热和30次正式采样，TileXR明确使用stream event，不是task PMU。准备full、工作区恢复、JIT、clock校准和sleep等待均在event之前，结果核对在event之后。`--measure-combine`仅full/no-dispatch，要求timer开启，其包络包含等待及流水重叠，不是纯网络传输时间。phase可独立开启，也可与timer共用第11次捕获；`--profile-timer`及msprof kernel CSV仍未接入。
 
-原生timer直接写v4 GM布局，沿用解码器与CSV/Perfetto JSON。各事件边界依迁移kernel的实际阶段，不能视为旧kernel逐事件时长等价；尚未覆盖细分scheduler/final-reduce poll槽，Dispatch wait沿用已接入的早波观察点。Clock只借用TileXR注册区尾部的独立mailbox，Gloo交换CPU控制数据，不创建HCCL域。六种模式各只有一次融合launch，因此at-first/every均在这次launch之前执行，不提供kernel内部dispatch/combine屏障。
+原生timer直接写v4 GM布局，沿用解码器与CSV/Perfetto JSON。各事件边界依迁移kernel的实际阶段，不能视为旧kernel逐事件时长等价；尚未覆盖细分scheduler/final-reduce poll槽，Dispatch wait沿用已接入的早波观察点。Clock借用TileXR注册区尾部mailbox，由同域Host bootstrap交换标量。七种模式的被测阶段均为一次融合launch，at-first/every都在该launch之前执行，不提供kernel内部阶段屏障。
 
 ## 未支持能力的可行性
 
 | 能力 | 可行性与改造点 | 当前状态 |
 | --- | --- | --- |
 | phase trace | 高：沿用迁移kernel已有的trace模板，补CLI、独立采集与产物/阶段校验 | 已接入；各模式实测范围见能力矩阵 |
-| clock-align | TileXR尾部独立mailbox、借用peer映射、Gloo CPU gather；需验证隔离、生命周期及跨机时间戳 | 已实现，上机范围见矩阵；不新建HCCL域 |
+| clock-align | TileXR尾部独立mailbox、借用peer映射及同域Host gather；需验证生命周期与跨机时间戳 | 已实现，上机范围见矩阵 |
 | 原生逐事件GM timer | 原生v4设备GM写者、参数和阶段打点；关闭开销及导出需实测，不能用phase改名替代 | 已实现，上机范围见矩阵；部分poll细分槽未覆盖 |
 | 6/6+2端点 | 中：需要TileXR明确提供端点选择及匹配的队列/注册资源，不能直接套用Hcomm端点参数 | 不支持 |
 | EP32/64 | 中：移除16p限制前，须扩Dispatch peer-owner/QP分配并避开Combine QP区，核对TileXR资源预算及多机拓扑 | 不支持 |

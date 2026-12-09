@@ -41,7 +41,6 @@ class TileXRTiming:
 
     def collect(self, index, reference):
         import torch
-        import torch.distributed as dist
         import deep_gemm
         from megamoe_tilexr_measure import sample_launch, WARMUPS, ITERATIONS, TIMING
         e, capacity, k, h, i, shared, clamp = self.config
@@ -103,7 +102,7 @@ class TileXRTiming:
                     output = torch.empty((self.tokens, h), dtype=torch.bfloat16, device='npu')
                     # 与原生性能入口一致：正式采样不更新可选累计统计。
                     stats = None
-                    dist.barrier(self.domain.group)
+                    self.domain.control.barrier()
                     cm = self.clock_context()
                     alignment, before = cm.__enter__()
                     return output, stats, cm, alignment, before

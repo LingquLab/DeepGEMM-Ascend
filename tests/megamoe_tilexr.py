@@ -196,6 +196,7 @@ def verify_dispatch_modes(args, output):
             use_urma = dispatch_combine_policy(args, ((5120, 2304), 384, 6, tokens, 1, None, 10), world)
             if (record['rank'] != rank or record['world_size'] != world or record['tokens_per_rank'] != tokens or
                     record['op_mode'] != args.op_mode or record['rounds'] != args.tilexr_rounds or not record['cleanup_completed'] or
+                    record.get('validation_control') != ('hccl' if args.comm_backend == 'hccl' else 'tilexr-bootstrap') or
                     record.get('combine') != (('native-urma-v0' if args.comm_backend == 'hccl' else 'tilexr-urma-v0') if use_urma else 'mte')):
                 raise RuntimeError(f'TileXR裁剪结果来源不一致: {path}')
             if args.op_mode == 'full':
@@ -241,7 +242,7 @@ def verify_dispatch_modes(args, output):
                         json.loads(trace_path.with_suffix('.json').read_text()) != trace):
                     raise RuntimeError(f'TileXR phase trace产物缺失、不完整或来源不一致: {path}')
         records.extend(cases)
-    summary = dict(comm_backend=args.comm_backend, control_backend='gloo',
+    summary = dict(comm_backend=args.comm_backend, control_backend=records[0]['validation_control'],
                    dispatch=records[0]['dispatch'],
                    combine_policy=args.combine_policy,
                    combine_backends=sorted({r['combine'] for r in records}),

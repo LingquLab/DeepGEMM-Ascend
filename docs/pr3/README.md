@@ -4,7 +4,9 @@
 
 **a5-31-22/23的16p full已跑通**：2026-12-08，BS32、URMA Dispatch＋URMA Combine、三轮功能校验、timer0/clock0，16rank全部通过且前后空闲。已部署的主机可直接使用“首次运行”中的命令和现成`env-bind.sh`，无需重新clone、构建或覆盖环境文件。
 
-本轮基础验证：原生kernel的MTE/URMA Combine、TileXR MTE Dispatch＋MTE Combine、TileXR URMA Dispatch＋MTE/URMA Combine，共五组参数，各七模式、16rank×3轮通过，均正常退出及后查空闲。原生旧DeepEP的三个通信API也完成BS32、clock1、30轮event验证。timer/clock的正式连续采样仍在补测，不能把基础三轮或历史候选的结果扩大到全部组合。
+历史基础验证覆盖五组参数、每组七模式、16rank×3轮；原生旧DeepEP的三个通信API另有BS32、clock1、30轮event记录。当前统一验证入口中，TileXR只使用rank信息和同域Host bootstrap，不初始化Torch process group；原生裁剪使用HCCL完成计数与验证。最新验证范围与收尾状态见[能力矩阵](../megamoe-capabilities.md)，不能把历史候选的结果扩大到新控制入口或全部组合。
+
+本次收尾完成七项16p控制与参考验证，112份rank记录数值/控制检查通过。六项原控制器通过；原生仅GMM1024测试体通过，但即时资源后查出现归属未确认PID，原失败回执保留，后续独立检查16卡idle、锁释放。按用户要求停止后续测试，完整性能矩阵与phase等未测组合保留原标记，见[本组验证记录](validation-16p-control.md)。
 
 历史六模式的timer1＋clock1＋phase trace记录见[此前归档](../megamoe/results/tilexr-a531-capabilities-validation.json)；最新状态与原生对比以[能力矩阵](../megamoe-capabilities.md)及[性能报告](../megamoe/pr1-pr3-16p-comparison.md)为准。
 
@@ -15,7 +17,7 @@
 - 两台Ascend950/A5主机，各使用设备0–7；当前仅支持EP16、LL1、BF16。两端须有相互可达的SSH、控制网络及可用的跨机UDMA链路。
 - 两端准备兼容的CANN 9.3开发环境、驱动、Python、PyTorch和torch_npu。Host扩展构建需要支持C++20和`<format>`的编译器、pybind11及Deep-JIT所需的elfutils开发文件。
 - 使用匹配的[TileXR PR268](https://github.com/LingquLab/TileXR/pull/268)源码和通信库；本轮部署沿用固定源码`365cb557d05ffa9d94e5d04b41596d08a3df0385`。适配镜像了内部通信布局，不保证任意TileXR版本兼容。
-- clock控制复用该SDK的`HostAllGatherTimeout`；365cb尚未在公共头声明此入口，当前Linux AArch64适配绑定其已验证C++导出符号。升级SDK时须核对原型与导出，缺失会明确报错。各rank须同序交换1/2/2个int64；传输异常后的资源清理仍由有界运行器记录并收尾，不能据进程退出宣称SDK已正常销毁。
+- 统一验证控制复用该SDK的`HostAllGatherTimeout`；365cb尚未在公共头声明此入口，当前Linux AArch64适配绑定其已验证C++导出符号。升级SDK时须核对原型与导出，缺失会明确报错。各rank须同序交换相同宽度的数据；clock为1/2/2个int64，计数为固定形状CPU tensor。传输异常后的资源清理仍由有界运行器记录并收尾，不能据进程退出宣称SDK已正常销毁。
 - CANN版本名相同不代表shared-QP接口齐全；实际加载的`libra.so`必须提供`RaCtxQpBind`和`RaCtxQpUnbind`（或对应小写符号）。本机对P257缺少这两个接口，TileXR域创建返回`-7`，即使普通HCCL测试通过，也不能据此判断shared-QP可用。应选择完整且匹配的工具链重新构建，不单独替换`libra.so`。
 - DeepGEMM包声明了TileLang依赖，`import deep_gemm`会加载HC prenorm的TileLang实现；即使不跑baseline，也需要兼容的TileLang Ascend包。本路径的融合kernel使用Ascend C＋Deep-JIT，TileXR通信域本身不要求TileLang。
 - 正式启动前确认16卡空闲，并取得两端约定的设备资源锁；不终止其他任务。已有匹配环境的官方HCCL Test资格记录应复用，不能将其他机器上的通过当成本机资格。
@@ -47,7 +49,7 @@ export OMP_NUM_THREADS=1
 export USE_LIBUV=0
 export MAX_JOBS=2
 # 本机对的177.31.x.x控制网络接口；其他环境按实际路由选择。
-export GLOO_SOCKET_IFNAME=enp35s0f2
+export HCCL_SOCKET_IFNAME=enp35s0f2
 export TILEXR_UDMA_ROOTINFO_PATH=/mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/rootinfo/$(hostname).json
 ```
 
@@ -70,7 +72,7 @@ bash "$REPO/scripts/package_megamoe_run.sh" \
 
 如Host编译器缺少`<format>`，应在环境文件中指定具备完整C++20标准库的`CXX`，并配置该工具链与elfutils的头文件/链接路径；不要直接复用另一台主机上不存在的工具链绝对路径。
 
-两端必须使用同一解释器路径及匹配版本的torch/torch_npu，不能只检查node0。本机对的可运行环境位于共享盘`megamoe-ep64-combine-20261206/python`，22号没有23号原先的`/root/miniconda3/envs/lbx`。`GLOO_SOCKET_IFNAME`是Gloo要求的网络配置；不配置时22号的hostname同时解析到IPv6及IPv4，本轮曾在控制组初始化报`ss_family 10 vs 2`。这里指定两端IPv4管理接口，不修改系统地址或hostname，也不改变TileXR的UDMA数据通路。
+两端必须使用同一解释器路径及匹配版本的torch/torch_npu，不能只检查node0。当前统一TileXR入口不需要Gloo进程组；原生入口按实际管理网络配置`HCCL_SOCKET_IFNAME`。本轮为避免NFS运行时读取阻塞，实际使用两端缓存`/tmp/c00996840/pr1-pr3-perf-0e590ce`中的Python/CANN/SDK，并将重要日志和results回收共享目录。上述环境文件仅为示例，须替换为两端实际路径；归档源码若不带Git元数据，不能直接用于launcher的Git打包，应使用完整checkout。
 
 两台主机各生成一次自己的RootInfo，不能将一台的EID配置复制给另一台。现有系统默认RootInfo缺失时，使用已有`mindcluster-tools`生成到实验目录，并通过上面的TileXR路径配置加载，无需恢复或覆盖`/etc`中的备份文件：
 
@@ -137,7 +139,7 @@ bash "$REPO/scripts/launch_megamoe_ep64.sh" \
 | --- | --- |
 | `--timer 1` | 原生v4 GM逐事件timer；默认10次预热后导出第11次CSV/Perfetto JSON。部分poll细分槽未移植，非旧kernel逐事件等价测量 |
 | `--timer-warmups 10` | 独立timer trace前的预热次数，可设非负整数；默认10已测，非默认值待实机验证。不改变正式性能采样的10预热＋30轮 |
-| `--clock-align 1 --align-mode at-first` | 借用TileXR尾部mailbox校准并定时放行；复用TileXR Host bootstrap交换时钟标量，Gloo用于测试准备/参考 |
+| `--clock-align 1 --align-mode at-first` | 借用TileXR尾部mailbox校准并定时放行；时钟标量、计数及验证barrier复用同域Host bootstrap，TileXR统一入口不创建Torch process group |
 | `--clock-align-lead-us 200000` | 放行提前量，范围1000～10000000us；不会自动重试错过deadline的调用 |
 | `--dispatch-phase-trace` | 独立捕获阶段NPY/JSON。URMA为设备细分事件；MTE为原生GM timer真实事件投影，并附事件字典。两者source及ID不同，不能直接按ID比较。可与timer0/1同时使用，MTE新路径待实机验证 |
 | `--measure-timer` | 额外10次预热＋30轮正式stream-event采样，导出逐轮rank极差和最慢rank分布；不是task PMU |
@@ -145,7 +147,7 @@ bash "$REPO/scripts/launch_megamoe_ep64.sh" \
 
 `at-first/every`都只在选中融合launch前执行对齐，不提供kernel内部阶段屏障。`--profile-timer`、msprof kernel CSV、EP32/64和6/6+2端点选择尚不支持。裁剪模式的新timer/clock组合存在未测试与未通过项，开启前请查能力矩阵。
 
-裁剪模式在event之外生成full参考并冻结输入；同一采样窗口逐轮恢复控制字、清毒、执行选中kernel及精确校验。`no-dispatch-combine`的被测kernel不进行Dispatch/Combine，准备参考和clock校准仍可在区间外通信。批量对比统一最大容量和实际progress跨度，避免布局差异影响结果。
+裁剪模式在event之外生成full参考并冻结输入；同一采样窗口逐轮恢复控制字、清毒、执行选中kernel及精确校验。no-combine及仅GMM的首次产出还在event外组合一次MTE Combine，清毒后的逐route交付与最终输出精确对full，通过后缓存已验证的canonical参考，后续每轮仍精确核对；变更种子的功能调用分别准备。`no-dispatch-combine`的被测kernel不进行Dispatch/Combine，准备、验证和clock校准仍可在区间外通信。批量对比统一最大容量和实际progress跨度，避免布局差异影响结果。
 
 MTE phase使用原生v4 timer捕获真实cycle，文件标记`native_gm_timer_projection`，事件ID从1000起并附`event_names`；按实际记录数分配，不截断。timer0时仅独立phase launch临时启用GM timer，正式性能轮次仍关闭；timer1时复用正常第11次trace捕获。ISSUE与轮询包络反映标量指令提交或等待，不能当作硬件完成时间，且只有部分早期事件带tile tag。公共收尾同步及GMM2/FIX等待不代表执行了Combine通信。该新能力已完成CPU校验，尚未完成16p实机验证；旧DeepEP三个通信API不因此获得设备phase能力。
 

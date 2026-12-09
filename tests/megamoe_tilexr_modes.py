@@ -17,7 +17,6 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
     from contextlib import nullcontext
     import hashlib
     import torch
-    import torch.distributed as dist
     import deep_gemm
 
     e, capacity, k, h, i, shared, clamp = config
@@ -25,6 +24,8 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
     phases = MODES[mode]
     use_urma = domain.combine_urma
     run_dispatch, run_gmm, run_combine = (name in phases for name in ('dispatch', 'gmm', 'combine'))
+    control = domain.control
+    validate_routed = run_gmm and not run_combine
     state = deep_gemm._C._tilexr_stage_views(domain.handle, e, capacity, k, h, i, shared)
     inputs = domain.slice_inputs(domain.handle)
     rank, world = group.rank(), group.size()
@@ -44,7 +45,7 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
     for measured in ((False, True) if warmup else (True,)):
         if replay:
             (reference, counts, blocks, indices, expected_metadata, expected_x, expected_sf,
-             expected_route_weights, expected_output, delivered_output, local_delivery) = replay['prepared']
+             expected_route_weights, local_delivery) = replay['prepared']
         else:
             reference = torch.empty((tokens, h), dtype=torch.bfloat16, device='npu')
             launch('full', reference, torch.zeros(e // world, dtype=torch.int32, device='npu'), use_urma)
@@ -52,7 +53,7 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
             counts = state['prefixes'][:, world - 1].cpu().tolist()
             blocks = sum((count + 255) // 256 for count in counts)
             overflow = torch.tensor([int(blocks > state['ring_blocks'])], dtype=torch.int32)
-            dist.all_reduce(overflow, op=dist.ReduceOp.MAX, group=group)
+            control.all_reduce(overflow, 'max')
             if overflow.item():
                 raise ValueError('裁剪模式准备数据超过ring容量，不能重放已被覆盖的输入；需增大ring后再验证')
             # 对拍以同一Dispatch/GMM产生的有效数据为参考；不冒充独立数学参考。
@@ -73,20 +74,12 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
             expected_x = inputs[8].cpu().view(torch.uint8)[indices][expected_order]
             expected_sf = inputs[9].cpu()[indices][expected_order]
             expected_route_weights = state['route_weights'].cpu()[indices][expected_order]
-            expected_output = state['routed_output'].cpu()[indices][expected_order] if run_gmm and not run_combine else None
-            delivered_output = local_delivery = None
-            if expected_output is not None:
-                # full末态routed_output快照实测不等于真实送达值，原因尚待调查。
-                # 使用full真正消费的逐route数据，不依赖发送源工作区的末态快照。
-                # 此CPU/Gloo搬运仅用于区间外参考校验，不是算子payload通路。
-                local_delivery = state['combine_input'].cpu().float()
-                deliveries = [torch.empty_like(local_delivery) for _ in range(world)]
-                dist.all_gather(deliveries, local_delivery, group=group)
-                delivered_output = torch.stack([deliveries[int(meta) >> 24][int(meta) & 0xFFFFFF]
-                                                 for meta in expected_metadata]).to(torch.bfloat16) if len(indices) else expected_output
+            # 仅保留本rank的真实送达参考；区间外组合MTE Combine验证生产结果，
+            # 不经CPU tensor all-gather收集所有rank的大矩阵。
+            local_delivery = state['combine_input'].cpu() if validate_routed else None
             if replay is not None:
                 replay['prepared'] = (reference, counts, blocks, indices, expected_metadata, expected_x, expected_sf,
-                                      expected_route_weights, expected_output, delivered_output, local_delivery)
+                                      expected_route_weights, local_delivery)
         shared_output = state['combine_input'][k * capacity:k * capacity + (tokens if shared else 0)]
         # 清毒避免被测阶段漏写时误用准备full留下的数据。
         if run_dispatch:
@@ -111,7 +104,7 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
             native_timer.zero_()
         output = torch.full_like(reference, float('nan'))
         torch.npu.synchronize()
-        dist.barrier(group)
+        control.barrier()
         start = torch.npu.Event(enable_timing=True) if measured else None
         end = torch.npu.Event(enable_timing=True) if measured else None
         with (clock.launch(mode) if clock else nullcontext(({}, lambda: None))) as (alignment, before):
@@ -133,35 +126,43 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
             torch.testing.assert_close(output, expected, rtol=0, atol=0)
         else:
             assert torch.isnan(output.float()).all(), 'no-combine不得执行最终Combine reduction'
-            if expected_output is not None:
+            if validate_routed:
                 produced = state['routed_output'].cpu()[indices][order]
-                if not torch.equal(produced, expected_output):
-                    import json
-                    bad_rows = (produced != expected_output).any(dim=1)
-                    diagnostic = dict(rank=rank, mode=mode,
-                        actual_vs_routed=int((produced != expected_output).sum()),
-                        actual_vs_delivered=int((produced != delivered_output).sum()),
-                        reference_vs_delivered=int((expected_output != delivered_output).sum()),
-                        bad_route_ids=metadata[bad_rows].tolist()[:20])
-                    args.samples_dir.mkdir(parents=True, exist_ok=True)
-                    (args.samples_dir / f'rank{rank:04d}_no_combine_diagnostic.json').write_text(json.dumps(diagnostic))
-                torch.testing.assert_close(produced, delivered_output, rtol=0, atol=0)
-                # shared源区末态快照也不能代表full消费值。以full最终输出核对：
-                # 按原归约顺序累加full真实逐route数据和本次shared产出，BF16结果必须精确相同。
-                actual_shared = shared_output.cpu().float()
-                assert torch.isfinite(actual_shared).all(), 'shared GMM输出必须全部有限'
-                reconstructed = torch.zeros((tokens, h), dtype=torch.float32)
-                for route in range(k):
-                    reconstructed.add_(local_delivery[route * capacity:route * capacity + tokens])
-                if shared:
-                    reconstructed.add_(actual_shared)
-                torch.testing.assert_close(reconstructed.to(reference.dtype), reference.cpu(), rtol=0, atol=0)
+                actual_shared = shared_output.cpu()
+                verified = replay.get('verified') if replay is not None else None
+                if verified is None:
+                    # 首次结果经独立MTE Combine真实送达；先汇合，避免其他rank
+                    # 仍在Dispatch/GMM时准备新控制。所有验证调用均在event之后。
+                    control.barrier()
+                    state['count'].fill_(min(e // world, 32) * (1 << 24) + blocks)
+                    state['progress'][0, shared_blocks:shared_blocks + blocks, :, 0].fill_(8)
+                    if shared:
+                        state['progress'][2, 0, 0, 0] = min(shared_blocks * (h // 256), 32)
+                    for route in range(k):
+                        state['combine_input'][route * capacity:route * capacity + tokens].fill_(float('nan'))
+                    composed = torch.full_like(reference, float('nan'))
+                    torch.npu.synchronize()
+                    control.barrier()
+                    launch('combine', composed, torch.zeros_like(stats), False)
+                    torch.npu.synchronize()
+                    delivery = state['combine_input'].cpu()
+                    for route in range(k):
+                        selected = slice(route * capacity, route * capacity + tokens)
+                        torch.testing.assert_close(delivery[selected], local_delivery[selected], rtol=0, atol=0)
+                    torch.testing.assert_close(composed.cpu(), reference.cpu(), rtol=0, atol=0)
+                    # 冻结窗口首次建立已验证的逐route/shared参考，后续每轮仍
+                    # 清毒并逐项精确比对，不在每轮额外执行Combine。
+                    if replay is not None:
+                        replay['verified'] = (produced, actual_shared)
+                else:
+                    torch.testing.assert_close(produced, verified[0], rtol=0, atol=0)
+                    torch.testing.assert_close(actual_shared, verified[1], rtol=0, atol=0)
+                assert torch.isfinite(actual_shared.float()).all(), 'shared GMM输出必须全部有限'
         rows = domain.handle.combine_urma_rows.cpu().tolist() if use_urma and run_combine else None
         if rows is not None:
             routes = inputs[2][:tokens].cpu()
             local_counts = torch.bincount(routes.flatten(), minlength=e).to(torch.int32)
-            all_counts = [torch.empty_like(local_counts) for _ in range(world)]
-            dist.all_gather(all_counts, local_counts, group=group)
+            all_counts = control.all_gather(local_counts)
             selection = slice(rank * (e // world), (rank + 1) * (e // world))
             expected_rows = sum(int(row[selection].sum()) for source, row in enumerate(all_counts)
                                 if source // 8 != rank // 8)
@@ -170,7 +171,7 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
             result = dict(op_mode=mode, executed_stages=list(phases), correctness='PASS',
                           preparation='full-outside-measurement', duration_us=start.elapsed_time(end) * 1000,
                           urma_rows=rows, output_reference=(
-                              'full-route-delivery' if expected_output is not None else 'full') if run_gmm else 'per-route-ones')
+                              'full-route-delivery-via-mte-combine' if validate_routed else 'full') if run_gmm else 'per-route-ones')
             result['clock_alignment'] = alignment or None
             if run_gmm:
                 result['reference_output_sha256'] = hashlib.sha256(
@@ -178,8 +179,8 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
             if measure_combine:
                 from deep_gemm.mega.timer import collect_combine_sample
                 result['combine'] = collect_combine_sample(native_timer, rank)
-        if run_dispatch and not run_combine:
+        if not run_combine:
             # 裁掉Combine也裁掉了全peer退休等待；完成本轮检查后才能让其他rank
             # 准备下一轮full、改写源输入或重用fast metadata。汇合不计入event。
-            dist.barrier(group)
+            control.barrier()
     return result

@@ -19,7 +19,7 @@ class DispatchDomain:
         self.combine_urma = combine_urma
         self.descriptors = self.channels = None
         self.combine_descriptors = None
-        self.clock = self.mailboxes = None
+        self.clock = self.mailboxes = self.control = None
         self._closed = False
         from megamoe_domains import workspace_layout, close_after_error
         self.bytes, self.slice_inputs, prime, self.allocation_capacity = workspace_layout(
@@ -36,6 +36,8 @@ class DispatchDomain:
         try:
             status = self.library.TileXRCommInitRankWithSharedQpDomain(domain, group.size(), group.rank(), ct.byref(self.comm))
             if status: raise RuntimeError(f'TileXR shared QP domain init failed: {status}')
+            from megamoe_tilexr_control import TileXRHostControl
+            self.control = TileXRHostControl(self)
             bridge = deep_gemm._C._tilexr_dispatch_domain(self.library._handle, self.comm.value, self.bytes, group.rank())
             self.descriptors, self.channels = bridge['descriptors'], bridge['channels']
             self.combine_descriptors = bridge['combine_descriptors']
@@ -46,13 +48,11 @@ class DispatchDomain:
             self.buffer = self.handle.buffer
             if clock_align:
                 from deep_gemm.mega.clock_align import ClockAlign
-                from megamoe_tilexr_control import clock_host_all_gather
                 self.mailboxes = deep_gemm._C._tilexr_clock_mailboxes(self.handle, mailbox_offset, mailbox_bytes)
                 self.clock = ClockAlign(group, lead_us, mailboxes=self.mailboxes,
-                                        host_all_gather=clock_host_all_gather(self))
+                                        host_all_gather=self.control.gather_ints)
             torch.npu.synchronize()
-            import torch.distributed as dist
-            dist.barrier(group)
+            self.control.barrier()
         except BaseException as error:
             close_after_error(self, error)
             raise
@@ -61,7 +61,7 @@ class DispatchDomain:
         if self._closed: return
         import torch
         torch.npu.synchronize()
-        self.clock = self.mailboxes = None
+        self.clock = self.mailboxes = self.control = None
         self.handle = None
         self.buffer = None
         self.descriptors = self.channels = None
@@ -106,13 +106,19 @@ def test(local_rank, args, *, control_group=None, native_group=None):
     torch.npu.set_device(local_rank)
     address, port = socket.gethostbyname(os.environ['MASTER_ADDR']), int(os.environ['MASTER_PORT'])
     os.environ['TILEXR_COMM_ID'] = f'{address}:{port}'
-    owns_group = control_group is None
-    if owns_group:
-        dist.init_process_group('gloo', init_method=f'tcp://{address}:{port}', rank=rank, world_size=world,
-                                timeout=timedelta(seconds=180))
-    group = dist.group.WORLD if owns_group else control_group
-    records = []
     native = args.comm_backend == 'hccl'
+    owns_group = control_group is None and native
+    if control_group is None:
+        if native:
+            dist.init_process_group('hccl', init_method=f'tcp://{address}:{port}', rank=rank, world_size=world,
+                                    timeout=timedelta(seconds=180))
+            group = native_group = dist.group.WORLD
+        else:
+            from megamoe_tilexr_control import RankInfo
+            group = RankInfo(rank, world)
+    else:
+        group = control_group
+    records = []
     owns_native_group = native and native_group is None
     if native:
         from megamoe_domains import NativeDomain as Domain
@@ -143,6 +149,7 @@ def test(local_rank, args, *, control_group=None, native_group=None):
                                 clock_align=args.clock_align, lead_us=args.clock_align_lead_us,
                                 allocation_capacity=allocation_capacity,
                                 **({'hccl_group': native_group} if native else {})) as domain:
+                validation_control = domain.control.backend
                 from megamoe_tilexr_timing import TileXRTiming
                 timing = TileXRTiming(domain, args, rank, (e, capacity, k, h, i, shared, clamp), weights, shared_weights, tokens)
                 views = domain.slice_inputs(domain.handle)
@@ -180,13 +187,12 @@ def test(local_rank, args, *, control_group=None, native_group=None):
                     else: references[seed] = actual
                     local_counts = torch.bincount(routes.cpu().flatten(), minlength=e).to(torch.int32)
                     if combine_urma:
-                        source_counts = [torch.empty_like(local_counts) for _ in range(world)]
-                        dist.all_gather(source_counts, local_counts, group=group)
+                        source_counts = domain.control.all_gather(local_counts)
                         local_experts = slice(rank * (e // world), (rank + 1) * (e // world))
                         expected_sent = sum(int(row[local_experts].sum()) for source, row in enumerate(source_counts)
                                             if source // args.num_processes != rank // args.num_processes)
                         assert sum(sent_rows) == expected_sent, (rank, sent_rows, expected_sent)
-                    dist.all_reduce(local_counts, group=group)
+                    domain.control.all_reduce(local_counts)
                     counts += local_counts
                     torch.testing.assert_close(stats.cpu(), counts.reshape(world, -1)[rank], rtol=0, atol=0)
                 instrumentation = timing.collect(index, actual if args.op_mode == 'full' else None)
@@ -196,6 +202,8 @@ def test(local_rank, args, *, control_group=None, native_group=None):
                 record = dict(rank=rank, world_size=world, tokens_per_rank=tokens, op_mode=args.op_mode,
                     dispatch=dispatch_backend, combine=('native-urma-v0' if native else 'tilexr-urma-v0') if combine_urma else 'mte',
                     rounds=args.tilexr_rounds, samples=mode_records, correctness='PASS', cleanup_completed=True)
+                record['validation_control'] = validation_control
+                record['torch_process_group_initialized'] = dist.is_initialized()
                 record.update(instrumentation)
                 record['allocation_capacity'] = allocation_capacity
                 record['workspace_progress_blocks'] = progress_blocks
@@ -207,6 +215,8 @@ def test(local_rank, args, *, control_group=None, native_group=None):
                           mte_combine_reference='PASS' if combine_urma else 'NOT_RUN', urma_rows=sent_rows,
                           finite_output='PASS', repeated_output='PASS', expert_counts='PASS', cleanup_completed=True)
             record['output_sha256'] = hashlib.sha256(actual.view(torch.int16).numpy().tobytes()).hexdigest()
+            record['validation_control'] = validation_control
+            record['torch_process_group_initialized'] = dist.is_initialized()
             record.update(instrumentation)
             record['allocation_capacity'] = allocation_capacity
             record['workspace_progress_blocks'] = progress_blocks

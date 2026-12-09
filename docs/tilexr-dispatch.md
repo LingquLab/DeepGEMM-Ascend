@@ -44,7 +44,7 @@ python tests/test_mega_moe.py \
 
 no-combine和仅GMM不在CPU间收集所有rank的大型delivery矩阵。full准备只保留本rank真实送达参考；选中launch的event结束后，首次恢复combine-only控制、清NaN于route接收区并保留本次shared产出，再通过MTE Combine实际交付本次GMM结果。逐route数据与最终输出都零容差对拍后，才缓存按route排序的routed/shared参考供冻结窗口后续每轮清毒、精确比较。变更种子的功能调用分别准备并验证；额外Combine不属于被测阶段，也不覆盖选中kernel的timer/phase缓冲。
 
-Dispatch使用QP0–14；Combine的AIV1角色分别使用QP16–47。Combine保留PR2的batch/overlap与窗口回收逻辑：BS≤256时batch为64行，较大BS为32行；overlap按BS取1/4/16行。同机仍使用MTE，跨机使用TileXR URMA WRITE。当前适配逐行请求ordered CQE，并据此计数和回收；这是本适配的选择，所用SDK低层接口并非强制每行CQE。批末checkpoint与SQ frontier回收是尚未实施、需要独立多peer/回绕验证的优化候选；本PR不据此宣称与原生版本性能一致。
+Dispatch使用QP `0..world-2`；Combine的AIV1角色分别使用QP `world..world+31`，基址由Host描述符传入。EP16仍为Dispatch的0–14和Combine的16–47；EP64为0–62和64–95，后者尚未完成设备编译与实机验证。Combine保留PR2的batch/overlap与窗口回收逻辑：BS≤256时batch为64行，较大BS为32行；overlap按BS取1/4/16行。同机仍使用MTE，跨机使用TileXR URMA WRITE。当前适配逐行请求ordered CQE，并据此计数和回收；这是本适配的选择，所用SDK低层接口并非强制每行CQE。批末checkpoint与SQ frontier回收是尚未实施、需要独立多peer/回绕验证的优化候选；本PR不据此宣称与原生版本性能一致。
 
 `--combine-policy auto` 调用原有 `select_pod_union_flash_policy`，保留原来按EP/模型/BS选择的逻辑，当前EP16自动选择MTE。显式 `urma-v0` 才强制URMA v0，显式 `mte` 强制MTE。原策略选中尚未适配的POD Union/V5时明确拒绝，不能静默替换成URMA v0。`--urma-ports` 暂只支持默认 `auto`，不提供PR2原生端点的6/6+2选择。
 
@@ -52,7 +52,7 @@ Dispatch使用QP0–14；Combine的AIV1角色分别使用QP16–47。Combine保�
 
 三轮输入种子依次为0、1、0，检查输出有限值、重复输入输出一致性和独立汇总的 expert counts。URMA Combine 每轮额外运行相同输入、权重、路由及同一Dispatch实现的 MTE Combine，并进行逐元素精确对拍；同时用各source路由推导跨机发送行数，与实际WQE行数精确比较。该对照验证Combine，不是Dispatch独立数学参考。
 
-该入口仅支持双机各8卡的 EP16、低延迟模式、BF16 输出。timer、clock和正式event采样已接通，具体实测组合见能力矩阵。phase trace使用launcher的 `--dispatch-phase-trace` 或直接worker的 `--dispatch-phase-dir <path>`，默认关闭；额外调用导出96lane NPY及JSON，核对容量、丢失记录和被裁剪阶段的事件缺席。原始cycle保留rank-local；clock开启时附带rank0坐标映射。Host桥临时镜像TileXR的通信参数与注册信息布局，必须配合匹配版本使用；这不是稳定的跨版本ABI。
+该入口按每机8卡接受EP8/16/64、低延迟模式、BF16输出；EP8使用MTE，URMA Dispatch仍只接受EP16/64。新增EP8/64仅完成CPU检查，C++/设备编译与实机未测；既有设备证据仍仅覆盖相应EP16组合。timer、clock和正式event采样已接通，具体实测组合见能力矩阵。phase trace使用launcher的 `--dispatch-phase-trace` 或直接worker的 `--dispatch-phase-dir <path>`，默认关闭；额外调用导出96lane NPY及JSON，核对容量、丢失记录和被裁剪阶段的事件缺席。原始cycle保留rank-local；clock开启时附带rank0坐标映射。Host桥临时镜像TileXR的通信参数与注册信息布局，必须配合匹配版本使用；这不是稳定的跨版本ABI。
 
 ### 独立开启timer、clock和正式采样
 

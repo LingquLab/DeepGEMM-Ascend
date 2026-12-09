@@ -29,9 +29,9 @@ class DispatchDomain:
         mailbox_bytes = group.size() * sector
         if clock_align:
             self.bytes = mailbox_offset + mailbox_bytes
-        # 此独立入口固定15个peer owner，使用不同shared QP，关闭无关transport。
+        # Dispatch按peer独占QP；Combine从world起分配32个QP，保持两阶段隔离。
         os.environ['TILEXR_ENABLE_UDMA'] = '1'
-        os.environ['TILEXR_UDMA_SHARED_QP_COUNT'] = '48'
+        os.environ['TILEXR_UDMA_SHARED_QP_COUNT'] = str(group.size() + 32)
         os.environ['TILEXR_UDMA_USE_PEER_MEM'] = '1'
         try:
             status = self.library.TileXRCommInitRankWithSharedQpDomain(domain, group.size(), group.rank(), ct.byref(self.comm))
@@ -101,8 +101,8 @@ def test(local_rank, args, *, control_group=None, native_group=None):
 
     world = int(os.environ.get('WORLD_SIZE', '1')) * args.num_processes
     rank = int(os.environ.get('RANK', '0')) * args.num_processes + local_rank
-    if world != 16 or args.num_processes != 8:
-        raise ValueError('统一阶段验证入口当前支持双机各8卡的EP16')
+    from megamoe_tilexr import validate_topology
+    validate_topology(world, args.num_processes, args.dispatch_urma_write)
     torch.npu.set_device(local_rank)
     address, port = socket.gethostbyname(os.environ['MASTER_ADDR']), int(os.environ['MASTER_PORT'])
     os.environ['TILEXR_COMM_ID'] = f'{address}:{port}'

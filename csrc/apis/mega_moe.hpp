@@ -84,7 +84,8 @@ struct SymmBuffer {
                uint64_t channels, const std::string& include, uint64_t combine_channels): dispatch_urma_write(channels != 0),
                tilexr_channels(reinterpret_cast<uint64_t*>(channels)),
                tilexr_combine_channels(reinterpret_cast<uint64_t*>(combine_channels)), tilexr_include(include) {
-        DJ_HOST_ASSERT(rank < peers.size() and peers.size() == 16 and bytes > 0);
+        DJ_HOST_ASSERT(rank < peers.size() and
+                       (peers.size() == 8 or peers.size() == 16 or peers.size() == 64) and bytes > 0);
         int32_t device_idx;
         DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
         const c10::Device device(c10::DeviceType::PrivateUse1, device_idx);

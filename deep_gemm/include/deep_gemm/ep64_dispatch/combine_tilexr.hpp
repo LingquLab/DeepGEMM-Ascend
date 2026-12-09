@@ -1,6 +1,6 @@
 #pragma once
 // Copyright (c) 2026, DeepGEMM Ascend contributors.
-// PR2 Combine批次接口的TileXR队列适配；每个AIV独占QP16..47。
+// PR2 Combine批次接口的TileXR队列适配；每个AIV独占从描述符基址起的一个QP。
 // 与Dispatch使用不同QP，WQE经MTE3发布；当前适配选择逐行CQE及按完成数回收。
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/ep64_dispatch/tilexr_channel.hpp>
@@ -24,7 +24,7 @@ public:
     __ubuf__ State* state;
     uint32_t num_written_wqes = 0;
     __aicore__ Jetty(__ubuf__ State* s, __ubuf__ uint8_t* scratch, __gm__ TileXRChannel* peers,
-                     uint32_t rank, uint32_t core): peers_(peers), scratch_(scratch), rank_(rank), qp_(16 + core), state(s) {
+                     uint32_t rank, uint32_t core): peers_(peers), scratch_(scratch), rank_(rank), qp_(peers[0].qp + core), state(s) {
         info_ = reinterpret_cast<__gm__ TileXR::UDMAInfo*>(peers[0].info);
         // shared-QP域同一qp的所有peer共享物理SQ/CQ；选任一非self条目读取队列。
         queue_ = TileXR::UDMAGetWQCtx(info_, rank == 0 ? 1 : 0, qp_);

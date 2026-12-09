@@ -168,8 +168,9 @@ struct Config {
         return static_cast<uint64_t>(src_rank_idx) * (kNumMaxExperts / num_ranks) + local_expert_idx;
     }
 
+    // Token-major [bank, token, topk, hidden] keeps a token's routes contiguous for 1D MTE2 loads and MTE3 resets
     constexpr __aicore__ __attribute__((always_inline)) uint64_t get_combine_m_idx(uint64_t slot_idx, uint64_t token_idx) const {
-        return slot_idx * num_max_tokens_per_rank + token_idx;
+        return token_idx * num_topk + slot_idx;
     }
 
     template <bool kLowLatency>

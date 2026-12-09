@@ -34,6 +34,7 @@ struct SymBuffer {
 
 // Align major GM buffer regions to 512 bytes; L2 sectors are 128 bytes
 constexpr uint64_t kNumBufferAlignmentBytes = 512;
+constexpr uint16_t kCombineSentinel = 0x7fc0;
 
 // SIMT threads per metadata VF
 constexpr uint32_t kNumDispatchThreads = 512;
@@ -312,6 +313,7 @@ public:
     bool dispatch_urma_interleave_pull;
     bool dispatch_urma_prioritize_epilogue;
     bool dispatch_urma_pack_after_recv_counts;
+    bool combine_sentinel;
 
     // Control and count snapshots have fixed positions across payload layouts
     uint64_t next_offset = 0;
@@ -417,9 +419,11 @@ public:
         .output = {next_offset, config.num_ring_rows * config.hidden, kNumBufferAlignmentBytes},
     };
 
-    // One BF16 slot per route, plus one combined shared slot
+    // One BF16 slot per route, plus one combined shared slot, in each bank.
+    const uint64_t combine_bank_elems = static_cast<uint64_t>(config.num_topk + (config.num_shared_experts > 0)) *
+                                        config.num_max_tokens_per_rank * config.hidden;
     Buffer<bf16_t> combine_input{
-        next_offset, static_cast<uint64_t>(config.num_topk + (config.num_shared_experts > 0)) * config.num_max_tokens_per_rank * config.hidden,
+        next_offset, (combine_sentinel ? 2 : 1) * combine_bank_elems,
         kNumBufferAlignmentBytes};
 
     // Shared Linear2 inputs; Linear1 reads original tokens
@@ -522,7 +526,7 @@ public:
                                    bool dispatch_urma_post_only = false, bool dispatch_urma_first_block_mte = false,
                                    bool dispatch_urma_merge_payload = false, bool dispatch_urma_expert_segments = false,
                                    bool dispatch_urma_interleave_pull = false, bool dispatch_urma_prioritize_epilogue = false,
-                                   bool dispatch_urma_pack_after_recv_counts = false):
+                                   bool dispatch_urma_pack_after_recv_counts = false, bool combine_sentinel = false):
         config(config), num_max_progress_blocks(num_max_progress_blocks ? num_max_progress_blocks : config.get_num_max_progress_blocks()),
         dispatch_urma_write_batched(dispatch_urma_write_batched or dispatch_urma_write_peer_owner),
         dispatch_urma_write_peer_owner(dispatch_urma_write_peer_owner),
@@ -532,7 +536,7 @@ public:
         dispatch_urma_first_block_mte(dispatch_urma_first_block_mte), dispatch_urma_merge_payload(dispatch_urma_merge_payload),
         dispatch_urma_expert_segments(dispatch_urma_expert_segments), dispatch_urma_interleave_pull(dispatch_urma_interleave_pull),
         dispatch_urma_prioritize_epilogue(dispatch_urma_prioritize_epilogue),
-        dispatch_urma_pack_after_recv_counts(dispatch_urma_pack_after_recv_counts) {}
+        dispatch_urma_pack_after_recv_counts(dispatch_urma_pack_after_recv_counts), combine_sentinel(combine_sentinel) {}
 };
 
 } // namespace deep_gemm::ep64_dispatch::layout

@@ -30,6 +30,7 @@ struct MegaMoEArgs {
     std::function<void()> before_launch;
     bool no_dispatch = false;
     uint32_t tilexr_op_mode = 0;
+    bool combine_sentinel = false;
 };
 
 static void launch_mega_moe(const MegaMoEArgs& args) {
@@ -123,6 +124,8 @@ static void __instantiate() {{
     if (not tilexr_include.empty()) {
         code = "#define DEEP_GEMM_DISPATCH_TILEXR 1\n" + code;
         code = std::format("#define DEEP_GEMM_TILEXR_OP_MODE {}\n", args.tilexr_op_mode) + code;
+        if (args.combine_sentinel)
+            code = "#define DEEP_GEMM_COMBINE_SENTINEL 1\n" + code;
         if (args.urma_channels != nullptr)
             code = "#define DEEP_GEMM_COMBINE_TILEXR 1\n" + code;
         options.extra_bisheng_flags.emplace_back("-I" + tilexr_include);

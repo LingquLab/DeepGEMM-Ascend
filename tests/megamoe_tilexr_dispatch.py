@@ -6,7 +6,8 @@ import os
 
 
 class DispatchDomain:
-    def __init__(self, group, prefix, include, config, domain, combine_urma, *, clock_align=False, lead_us=200000):
+    def __init__(self, group, prefix, include, config, domain, combine_urma, *, clock_align=False, lead_us=200000,
+                 combine_sentinel=False):
         import deep_gemm
         import torch
         self.comm = ct.c_void_p()
@@ -21,7 +22,7 @@ class DispatchDomain:
         self._closed = False
         e, t, k, h, i, shared = config
         self.bytes, self.slice_inputs = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
-            group.size(), e, t, k, h, i, 'fp8xfp4', 'swiglu', shared, 0, True)
+            group.size(), e, t, k, h, i, 'fp8xfp4', 'swiglu', shared, 0, True, combine_sentinel)
         sector = deep_gemm._C._clock_align_mailbox_bytes
         mailbox_offset = (self.bytes + sector - 1) // sector * sector
         mailbox_bytes = group.size() * sector
@@ -41,6 +42,8 @@ class DispatchDomain:
                 group.rank(), bridge['peers'], self.bytes, self.channels.data_ptr(), str(include),
                 self.combine_descriptors.data_ptr() if combine_urma else 0)
             self.buffer = self.handle.buffer
+            if combine_sentinel:
+                deep_gemm._C._tilexr_init_combine_sentinel(self.handle, e, t, k, h, i, shared)
             if clock_align:
                 from deep_gemm.mega.clock_align import ClockAlign
                 self.mailboxes = deep_gemm._C._tilexr_clock_mailboxes(self.handle, mailbox_offset, mailbox_bytes)
@@ -117,7 +120,8 @@ def test(local_rank, args):
                     make_npu_fp8((2 * shared * i, h), 24000), make_npu_fp8((h, shared * i), 25000))
             with DispatchDomain(group, args.tilexr_install, args.tilexr_source / 'include',
                                 (e, capacity, k, h, i, shared), args.tilexr_domain + index, combine_urma,
-                                clock_align=args.clock_align, lead_us=args.clock_align_lead_us) as domain:
+                                clock_align=args.clock_align, lead_us=args.clock_align_lead_us,
+                                combine_sentinel=args.op_mode == 'full') as domain:
                 from megamoe_tilexr_timing import TileXRTiming
                 timing = TileXRTiming(domain, args, rank, (e, capacity, k, h, i, shared, clamp), weights, shared_weights, tokens)
                 views = domain.slice_inputs(domain.handle)

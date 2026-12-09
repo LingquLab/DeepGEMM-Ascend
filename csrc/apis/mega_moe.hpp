@@ -55,7 +55,8 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
 }
 
 static ep64_dispatch::layout::Workspace get_dispatch_workspace(const layout::Config& config,
-                                                              uint32_t num_max_progress_blocks = 0) {
+                                                              uint32_t num_max_progress_blocks = 0,
+                                                              bool combine_sentinel = false) {
     DJ_HOST_ASSERT((config.num_ranks == 16 or config.num_ranks == 2 * kNumAICores) and
                    config.pod_union_sync == layout::PodUnionSync::kOff,
                    "Dispatch URMA requires EP16/64 and POD Union disabled");
@@ -64,7 +65,7 @@ static ep64_dispatch::layout::Workspace get_dispatch_workspace(const layout::Con
             /*batched=*/false, /*peer_owner=*/true, /*window=*/2, /*route_cache=*/true,
             /*first_block=*/false, /*reclaim=*/false, /*direct_first_x=*/false,
             /*post_only=*/true, /*first_block_mte=*/true, /*merge_payload=*/true, /*expert_segments=*/true,
-            /*interleave_pull=*/true, /*prioritize_epilogue=*/true, /*pack_after_recv_counts=*/true};
+            /*interleave_pull=*/true, /*prioritize_epilogue=*/true, /*pack_after_recv_counts=*/true, combine_sentinel};
 }
 
 // The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
@@ -78,6 +79,7 @@ struct SymmBuffer {
     uint64_t* tilexr_channels = nullptr;
     uint64_t* tilexr_combine_channels = nullptr;
     std::string tilexr_include;
+    bool combine_sentinel = false;
 
     // 借用TileXR域和队列表；Python owner必须持有到同步和所有Tensor视图释放之后。
     SymmBuffer(uint32_t rank, const std::vector<int64_t>& peers, int64_t bytes,
@@ -142,7 +144,7 @@ struct SymmBuffer {
     }
 
     ep64_dispatch::layout::Workspace get_dispatch_workspace(const layout::Config& config) {
-        const auto workspace = mega_moe::get_dispatch_workspace(config, num_max_progress_blocks);
+        const auto workspace = mega_moe::get_dispatch_workspace(config, num_max_progress_blocks, combine_sentinel);
         DJ_HOST_ASSERT(workspace.num_max_progress_blocks >= workspace.config.get_num_max_progress_blocks(),
                        "The view requires more progress blocks than its base reserves");
         DJ_HOST_ASSERT(buffer.nbytes() >= workspace.num_aligned_bytes);
@@ -168,7 +170,7 @@ static auto get_symm_buffer_size_for_mega_moe(
     uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
     uint32_t hidden, uint32_t intermediate_hidden, const std::string& mma_type,
     const std::string& activation, uint32_t num_shared_experts = 0, uint32_t pod_union_sync = 0,
-    bool dispatch_urma_write = false) {
+    bool dispatch_urma_write = false, bool combine_sentinel = false) {
     DJ_HOST_ASSERT(mma_type == "fp8xfp4" and activation == "swiglu");
     const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
                                          hidden, intermediate_hidden, num_shared_experts, pod_union_sync);
@@ -201,14 +203,15 @@ static auto get_symm_buffer_size_for_mega_moe(
                                x, shared_l1_acts_sf, shared_l2_acts, shared_l2_acts_sf,
                                l1_acts, l1_acts_sf, l2_acts, l2_acts_sf, expert_recv_count);
     };
-    auto slice_input_buffers = [config = workspace.config, slice_workspace, dispatch_urma_write](SymmBuffer& handle) {
+    auto slice_input_buffers = [config = workspace.config, slice_workspace, dispatch_urma_write, combine_sentinel](SymmBuffer& handle) {
         DJ_HOST_ASSERT(handle.dispatch_urma_write == dispatch_urma_write,
                        "Dispatch mode must match the registered buffer layout");
+        DJ_HOST_ASSERT(handle.combine_sentinel == combine_sentinel, "Sentinel mode must match the registered buffer layout");
         if (dispatch_urma_write)
             return slice_workspace(handle.get_dispatch_workspace(config), handle.buffer);
         return slice_workspace(handle.get_workspace(config), handle.buffer);
     };
-    const auto num_bytes = dispatch_urma_write ? get_dispatch_workspace(workspace.config).num_aligned_bytes
+    const auto num_bytes = dispatch_urma_write ? get_dispatch_workspace(workspace.config, 0, combine_sentinel).num_aligned_bytes
                                                : workspace.num_aligned_bytes;
     return std::make_tuple(num_bytes, std::function(slice_input_buffers));
 }
@@ -289,6 +292,10 @@ static void fp8_fp4_mega_moe(
     DJ_HOST_ASSERT(dispatch or not dispatch_phase_trace.has_value(), "dispatch_phase_trace requires Dispatch URMA");
     const auto workspace = dispatch ? requested : handle.get_workspace(requested.config);
     const auto dispatch_workspace = dispatch ? std::optional{handle.get_dispatch_workspace(requested.config)} : std::nullopt;
+    TORCH_CHECK(not handle.combine_sentinel or (mode_index == 0 and dispatch and low_latency.value_or(false) and
+                y.scalar_type() == torch::kBFloat16 and not rms_weight.has_value() and hidden % 256 == 0 and
+                hidden / 256 <= 128 and num_topk + (num_shared_experts > 0) < 32),
+                "Sentinel Combine requires Full LL1, aligned BF16 rows and no RMSNorm");
     const auto& sym_buffer = handle.buffer;
     DJ_HOST_ASSERT(y.dim() == 2 and y.size(0) <= num_max_tokens_per_rank and y.size(1) == hidden);
     DJ_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == (num_shared_experts > 0) and
@@ -415,6 +422,7 @@ static void fp8_fp4_mega_moe(
         .before_launch = before_launch,
         .no_dispatch = no_dispatch,
         .tilexr_op_mode = mode_index,
+        .combine_sentinel = handle.combine_sentinel,
     };
     if (dispatch) {
         if (handle.tilexr_channels != nullptr) {
@@ -438,6 +446,21 @@ static void register_apis(py::module_& m) {
     m.def("_tilexr_dispatch_buffer", [](uint32_t rank, const std::vector<int64_t>& peers, int64_t bytes,
                                         uint64_t channels, const std::string& include, uint64_t combine_channels) {
         return std::make_unique<SymmBuffer>(rank, peers, bytes, channels, include, combine_channels);
+    });
+    m.def("_tilexr_init_combine_sentinel", [](SymmBuffer& handle, uint32_t experts, uint32_t capacity,
+            uint32_t topk, uint32_t hidden, uint32_t intermediate, uint32_t shared) {
+        TORCH_CHECK(handle.tilexr_channels != nullptr and not handle.combine_sentinel and hidden % 256 == 0,
+                    "Sentinel requires a fresh TileXR workspace with 512B-aligned rows");
+        const auto ranks = static_cast<uint32_t>(handle.buffer_ptrs.size());
+        const auto w = get_dispatch_workspace(get_workspace(ranks, experts, capacity, topk, hidden, intermediate, shared, 0).config, 0, true);
+        TORCH_CHECK(handle.buffer.nbytes() >= w.num_aligned_bytes, "Sentinel workspace is too small");
+        for (const auto address : handle.buffer_ptrs)
+            TORCH_CHECK(address % 512 == 0, "Sentinel peer bases must be 512B aligned");
+        auto banks = slice_buffer(handle.buffer, w.combine_input.offset,
+            {2, static_cast<int64_t>(w.combine_bank_elems)}, torch::kInt16);
+        // Initialize both banks once. Only the last BF16 element of each packet is tested.
+        banks.fill_(ep64_dispatch::layout::kCombineSentinel);
+        handle.combine_sentinel = true;
     });
     py::class_<SymmBuffer>(m, "SymmBuffer")
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t, bool>(),
@@ -488,7 +511,8 @@ static void register_apis(py::module_& m) {
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
-          py::arg("num_shared_experts") = 0, py::arg("pod_union_sync") = 0, py::arg("dispatch_urma_write") = false);
+          py::arg("num_shared_experts") = 0, py::arg("pod_union_sync") = 0, py::arg("dispatch_urma_write") = false,
+          py::arg("combine_sentinel") = false);
     // Borrowed views: keep the handle and its registered layout alive throughout replay.
     m.def("_mega_moe_no_dispatch_views", [](SymmBuffer& handle, uint32_t experts, uint32_t capacity,
             uint32_t topk, uint32_t hidden, uint32_t intermediate, uint32_t shared) {

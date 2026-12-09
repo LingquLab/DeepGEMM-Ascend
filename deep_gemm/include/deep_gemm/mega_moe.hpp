@@ -117,6 +117,7 @@ constexpr PipeEvent<PIPE_V, PIPE_MTE2> kReduceInputsEmpty{5};
 constexpr PipeEvent<PIPE_MTE3, PIPE_V> kOutputRowEmpty{5};
 constexpr PipeEvent<PIPE_V, PIPE_MTE2> kEarlyReduceReadsDone{4};
 constexpr PipeEvent<PIPE_MTE3, PIPE_S> kCommDone{3};
+constexpr PipeEvent<PIPE_FIX, PIPE_S> kLinear2FixDone{0};
 // Both AIVs notify AIC when their local workspace reads have retired
 constexpr uint32_t kCleanupReadyID = 4;
 
@@ -1140,10 +1141,18 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                                 const uint64_t output_m_idx = is_shared ?
                                     static_cast<uint64_t>(pool_block_idx) * BLOCK_M :
                                     kConfig.get_ring_m_idx(pool_block_idx);
-                                copy_l0c_to_gm(output_base + output_m_idx * kConfig.hidden + n_block_idx * BLOCK_N + n_idx, l0c_mad, valid_m, MAD_N, kConfig.hidden, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                                copy_l0c_to_gm(output_base + output_m_idx * kConfig.hidden + n_block_idx * BLOCK_N + n_idx, l0c_mad, valid_m, MAD_N, kConfig.hidden, kWriteThroughShare);
                             }
-                            if (n_idx + MAD_N == BLOCK_N)
-                                notify_intra_block<PIPE_FIX, 1>(is_linear1 ? kLinear1Full : kLinear2Full, fix_stage_idx);
+                            if (n_idx + MAD_N == BLOCK_N) {
+                                if (not is_linear1) {
+                                    notify<PIPE_FIX, PIPE_S>(kLinear2FixDone);
+                                    wait<PIPE_FIX, PIPE_S>(kLinear2FixDone);
+                                    asc_sync_data_barrier(DSB_DDR);
+                                    notify_intra_block<PIPE_S, 1>(kLinear2Full, fix_stage_idx);
+                                } else {
+                                    notify_intra_block<PIPE_FIX, 1>(kLinear1Full, fix_stage_idx);
+                                }
+                            }
                         }
                     }
                     wait_before_l0a_load = BLOCK_N == MAD_N;

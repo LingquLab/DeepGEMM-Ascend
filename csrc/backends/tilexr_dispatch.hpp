@@ -18,9 +18,9 @@ static std::vector<int64_t> tilexr_mte_domain(uint64_t library, uint64_t communi
     void* raw = nullptr;
     DJ_HOST_ASSERT(query(reinterpret_cast<void*>(communicator), &raw) == 0 and raw != nullptr);
     const auto args = static_cast<MemoryPrefix*>(raw);
-    DJ_HOST_ASSERT(args->rank == rank and args->ranks == 16);
+    DJ_HOST_ASSERT(args->rank == rank and (args->ranks == 8 or args->ranks == 16 or args->ranks == 64));
     std::vector<int64_t> peers;
-    for (uint32_t peer = 0; peer < 16; ++peer) {
+    for (uint32_t peer = 0; peer < static_cast<uint32_t>(args->ranks); ++peer) {
         DJ_HOST_ASSERT(args->peers[peer] != nullptr);
         peers.push_back(reinterpret_cast<int64_t>(args->peers[peer]) + 4 * 1024 * 1024);
     }
@@ -46,18 +46,22 @@ static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, 
     void* raw = nullptr;
     DJ_HOST_ASSERT(query(reinterpret_cast<void*>(communicator), &raw) == 0 and raw != nullptr);
     const auto args = static_cast<CommPrefix*>(raw);
-    DJ_HOST_ASSERT(args->rank == rank and args->ranks == 16 and args->udma != nullptr,
-                   "TileXR Dispatch needs EP16 and initialized UDMA queues");
+    DJ_HOST_ASSERT(args->rank == rank and (args->ranks == 16 or args->ranks == 64) and args->udma != nullptr,
+                   "TileXR Dispatch needs EP16/64 and initialized UDMA queues");
+    const auto world = static_cast<uint32_t>(args->ranks);
     constexpr int64_t payload_offset = 4 * 1024 * 1024;
     std::vector<int64_t> peers;
-    for (uint32_t r = 0; r < 16; ++r) peers.push_back(reinterpret_cast<int64_t>(args->peers[r]) + payload_offset);
+    for (uint32_t r = 0; r < world; ++r) {
+        DJ_HOST_ASSERT(args->peers[r] != nullptr);
+        peers.push_back(reinterpret_cast<int64_t>(args->peers[r]) + payload_offset);
+    }
     std::vector<ep64_dispatch::TileXRChannel> descriptions;
     struct Info { uint32_t count; uint64_t sq, rq, scq, rcq, mem; };
     struct RemoteMemory { bool valid; uint32_t jetty:2; uint8_t hint; uint32_t tpn, tid, token, len; uint64_t addr, eid; };
     Info info{};
     DJ_ACL_CHECK(aclrtMemcpy(&info, sizeof(info), args->udma, sizeof(info), ACL_MEMCPY_DEVICE_TO_HOST));
-    DJ_HOST_ASSERT(info.count >= 15 and info.mem != 0);
-    for (uint32_t peer = 0; peer < 16; ++peer) {
+    DJ_HOST_ASSERT(info.count >= world + 32 and info.mem != 0);
+    for (uint32_t peer = 0; peer < world; ++peer) {
         if (peer == rank) continue;
         const auto qp = static_cast<uint32_t>(descriptions.size());
         RemoteMemory remote{};
@@ -82,17 +86,16 @@ static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, 
     result["peers"] = peers;
     result["descriptors"] = descriptors;
     result["channels"] = channels;
-    // Combine每AIV独占一个shared QP，QP16..47与Dispatch的0..14隔离。
-    DJ_HOST_ASSERT(info.count >= 48);
+    // Combine每AIV独占一个shared QP，从world起分配，与Dispatch的0..world-2隔离。
     std::vector<ep64_dispatch::TileXRChannel> combine;
-    for (uint32_t peer = 0; peer < 16; ++peer) {
+    for (uint32_t peer = 0; peer < world; ++peer) {
         RemoteMemory remote{};
         if (peer != rank) {
-            const auto ptr = reinterpret_cast<void*>(info.mem + (peer * info.count + 16) * sizeof(RemoteMemory));
+            const auto ptr = reinterpret_cast<void*>(info.mem + (peer * info.count + world) * sizeof(RemoteMemory));
             DJ_ACL_CHECK(aclrtMemcpy(&remote, sizeof(remote), ptr, sizeof(remote), ACL_MEMCPY_DEVICE_TO_HOST));
             DJ_HOST_ASSERT(remote.addr != 0 and bytes + payload_offset <= remote.len);
         }
-        combine.push_back({reinterpret_cast<uint64_t>(args->udma), remote.addr + payload_offset, bytes, peer, 16});
+        combine.push_back({reinterpret_cast<uint64_t>(args->udma), remote.addr + payload_offset, bytes, peer, world});
     }
     auto combine_descriptors = torch::empty({static_cast<int64_t>(combine.size() * sizeof(ep64_dispatch::TileXRChannel))}, options);
     DJ_ACL_CHECK(aclrtMemcpy(combine_descriptors.data_ptr(), combine_descriptors.nbytes(), combine.data(),

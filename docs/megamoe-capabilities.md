@@ -31,7 +31,8 @@
 | 关闭通信阶段时的policy | 新增裁剪也跳过相应阶段 | **关闭的阶段不在被测kernel发送payload**；准备、验证与clock仍可在event外通信 |
 | `--urma-ports 6/6+2` | 原full/no-dispatch支持 | 不支持；只接受auto |
 | POD Union/V5 | 原full已有范围 | 不支持；不将原策略选中的V5静默降级为v0 |
-| EP32/64、LL0、RMSNorm/FP32输出 | 原full/no-dispatch保留原有支持范围 | 不支持；当前统一阶段入口限定EP16、LL1、BF16 |
+| EP8/16/64 | 原full/no-dispatch保留原有支持范围 | **EP16保留上述有限用例实测**；*EP8 MTE和EP64 MTE/URMA已按实际rank数适配，CPU检查通过，C++/设备编译及实机未测*；不支持EP8 URMA Dispatch |
+| EP32、LL0、RMSNorm/FP32输出 | 原full/no-dispatch保留原有支持范围 | 不支持；统一阶段入口仍限定LL1、BF16 |
 | H5120/I2304、E384/topk6/shared1、clamp10、balanced | 原入口保留 | **本轮七项用例均采用该配置** |
 | BS32～1024 | 原有范围保留 | **本轮匹配范围分别为full32、no-dispatch128、no-combine32/128、仅GMM1024**；*其余组合已实现未测* |
 | uniform/skew及其他合法模型配置 | 原有入口按原约束处理 | *接口已实现，本轮未测；裁剪仍须满足ring容量guard* |

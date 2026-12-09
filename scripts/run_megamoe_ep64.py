@@ -476,6 +476,11 @@ def main():
         parser.error('--dispatch-phase-trace需要TileXR后端')
     if args.comm_backend == 'tilexr':
         from megamoe_tilexr_modes import MODES
+        from megamoe_tilexr import validate_topology
+        try:
+            validate_topology(len(args.hosts) * args.num_processes, args.num_processes, args.dispatch_urma_write)
+        except ValueError as error:
+            parser.error(str(error))
         modes = MODES
         policies = ('auto', 'mte', 'urma-v0') if args.dispatch_urma_write else ('auto', 'mte')
         if (restricted or args.op_mode not in modes or args.combine_policy not in policies or args.urma_ports != 'auto'):

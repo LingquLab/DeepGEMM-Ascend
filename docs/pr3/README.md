@@ -2,6 +2,8 @@
 
 本指南用于双机各8卡、EP16：TileXR负责通信域和peer-memory，选择URMA时也持有SQ/CQ；DeepGEMM执行MTE或迁移的URMA Dispatch、GMM及Combine。支持七种阶段组合，包括仅运行非通信计算的`no-dispatch-combine`。建议先以BS32、timer0/clock0确认正确性，再按能力矩阵开启打点。
 
+入口已补充每机8卡的EP8/16/64拓扑：EP8使用MTE，URMA Dispatch接受EP16/64。peer映射和clock借用区按实际rank数构造；URMA Dispatch使用QP `0..world-2`，Combine使用 `world..world+31`，EP16仍为原来的48个QP，EP64为96个QP。新增EP8/64仅完成CPU检查，尚未完成C++/设备编译或实机验证，不能将下文16p结果扩展到8p/64p。绿区因资源占用已暂停，不能据本文自动恢复测试。
+
 **a5-31-22/23的16p full已跑通**：2026-12-08，BS32、URMA Dispatch＋URMA Combine、三轮功能校验、timer0/clock0，16rank全部通过且前后空闲。已部署的主机可直接使用“首次运行”中的命令和现成`env-bind.sh`，无需重新clone、构建或覆盖环境文件。
 
 历史基础验证覆盖五组参数、每组七模式、16rank×3轮；原生旧DeepEP的三个通信API另有BS32、clock1、30轮event记录。当前统一验证入口中，TileXR只使用rank信息和同域Host bootstrap，不初始化Torch process group；原生裁剪使用HCCL完成计数与验证。最新验证范围与收尾状态见[能力矩阵](../megamoe-capabilities.md)，不能把历史候选的结果扩大到新控制入口或全部组合。
@@ -14,7 +16,7 @@
 
 ## 依赖与准备
 
-- 两台Ascend950/A5主机，各使用设备0–7；当前仅支持EP16、LL1、BF16。两端须有相互可达的SSH、控制网络及可用的跨机UDMA链路。
+- 每台Ascend950/A5主机使用设备0–7，LL1、BF16；本指南命令仍以已验证的EP16为例。EP8/64拓扑已实现未实测；跨机须有相互可达的SSH、控制网络及可用的跨机UDMA链路。
 - 两端准备兼容的CANN 9.3开发环境、驱动、Python、PyTorch和torch_npu。Host扩展构建需要支持C++20和`<format>`的编译器、pybind11及Deep-JIT所需的elfutils开发文件。
 - 使用匹配的[TileXR PR268](https://github.com/LingquLab/TileXR/pull/268)源码和通信库；本轮部署沿用固定源码`365cb557d05ffa9d94e5d04b41596d08a3df0385`。适配镜像了内部通信布局，不保证任意TileXR版本兼容。
 - 统一验证控制复用该SDK的`HostAllGatherTimeout`；365cb尚未在公共头声明此入口，当前Linux AArch64适配绑定其已验证C++导出符号。升级SDK时须核对原型与导出，缺失会明确报错。各rank须同序交换相同宽度的数据；clock为1/2/2个int64，计数为固定形状CPU tensor。传输异常后的资源清理仍由有界运行器记录并收尾，不能据进程退出宣称SDK已正常销毁。

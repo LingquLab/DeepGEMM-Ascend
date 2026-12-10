@@ -384,8 +384,7 @@ def verify_steps(args, output):
                 refs = []
                 for index, step in enumerate(row['steps']):
                     name = step['step']
-                    aligned = bool(args.clock_align) and (args.align_mode == 'every' or
-                        args.align_mode == 'at-first' and index == 0 or args.align_mode == name or
+                    aligned = bool(args.clock_align) and (args.align_mode == 'at-first' and index == 0 or args.align_mode == name or
                         args.align_mode == 'dispatch-combine' and name in ('dispatch', 'combine'))
                     info = step['clock_alignment']
                     if aligned:
@@ -437,7 +436,7 @@ def main():
     parser.add_argument('--clock-align', type=int, choices=[0, 1], default=0,
                         help='0 关闭（默认）；1 按 align-mode 校准设备时钟并用 sleep-until-tick 定时放行')
     parser.add_argument('--align-mode', choices=ALIGN_MODES, default='at-first',
-                        help='dispatch/combine 仅在对应 API 前，dispatch-combine 两处分别对齐，every 每步，at-first 每轮首步（默认）；clock-align=0 时全部关闭')
+                        help='dispatch/combine 仅在对应 API 前，dispatch-combine 两处分别对齐，at-first 每轮首步（默认）；every暂不支持；clock-align=0 时全部关闭')
     parser.add_argument('--op-mode', choices=OP_MODES, default='full',
                         help='默认full；新增no-dispatch-combine仅GMM；原生dispatch/combine/dispatch-combine保留DeepEP API；TileXR七模式为融合kernel的阶段裁剪')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000, help='对齐预留时间，默认 200000 us')
@@ -485,8 +484,8 @@ def main():
         policies = ('auto', 'mte', 'urma-v0') if args.dispatch_urma_write else ('auto', 'mte')
         if (restricted or args.op_mode not in modes or args.combine_policy not in policies or args.urma_ports != 'auto'):
             parser.error('TileXR后端需要普通SSH入口、支持的op-mode和Combine策略')
-        if args.align_mode not in ('at-first', 'every'):
-            parser.error('TileXR七模式都是单次融合launch，clock仅支持at-first/every')
+        if args.align_mode != 'at-first':
+            parser.error('TileXR七模式都是单次融合launch，clock仅支持at-first；every暂不支持')
         if args.low_latency != 1:
             parser.error('TileXR统一阶段入口需要--LL 1')
         if (not args.tilexr_source or not args.tilexr_install or not args.tilexr_source.is_absolute() or
@@ -500,7 +499,7 @@ def main():
         parser.error('--combine-policy urma-v0 要求 full/no-dispatch 和 --LL 1')
     if args.measure_combine and (args.op_mode not in FUSED_MODES or args.timer != 1 or not args.measure_timer):
         parser.error('--measure-combine requires full/no-dispatch, --timer 1 and --measure-timer')
-    if args.op_mode in FUSED_MODES and args.clock_align and args.align_mode not in ('at-first', 'every'):
+    if args.op_mode in FUSED_MODES and args.clock_align and args.align_mode != 'at-first':
         parser.error('融合 kernel 没有独立 dispatch/combine 边界；请使用 baseline 或通信 op-mode')
     if args.op_mode in ('baseline', 'dispatch', 'combine', 'dispatch-combine') and (args.timer or args.measure_timer) and args.comm_backend != 'tilexr':
         parser.error('分步模式使用 stream event 计时，不支持融合 timer/measure-timer')

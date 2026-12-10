@@ -132,8 +132,8 @@ def validate(args, parser):
     if (args.op_mode not in modes or args.combine_policy not in policies or
             args.urma_ports != 'auto' or args.profile_timer or args.rms_norm or args.out_dtype != 'bfloat16'):
         parser.error('TileXR需要支持的op-mode/BF16；不支持profile-timer、端点选择或RMSNorm')
-    if args.align_mode not in ('at-first', 'every'):
-        parser.error('TileXR各op-mode是单次融合launch，clock仅支持at-first/every')
+    if args.align_mode != 'at-first':
+        parser.error('TileXR各op-mode是单次融合launch，clock仅支持at-first；every暂不支持')
     if args.samples_dir is None:
         args.samples_dir = args.timer_dir
     if args.low_latency == 'auto' or args.tilexr_rounds < 3 or not args.samples_dir:

@@ -710,7 +710,7 @@ if __name__ == '__main__':
     parser.add_argument('--clock-align', type=int, choices=[0, 1], default=default_clock,
                         help='算子前在当前 stream 调用 sleep-until-tick；默认值来自本测试快照')
     parser.add_argument('--align-mode', choices=ALIGN_MODES, default='at-first',
-                        help='dispatch/combine 仅在对应 API 前，dispatch-combine 两处分别对齐，every 每步，at-first 每轮首步（默认）；clock-align=0 时不对齐')
+                        help='dispatch/combine 仅在对应 API 前，dispatch-combine 两处分别对齐，at-first 每轮首步（默认）；every暂不支持；clock-align=0 时不对齐')
     parser.add_argument('--op-mode', choices=OP_MODES, default='full',
                         help='默认full；TileXR Dispatch支持dispatch/combine/no-combine/no-dispatch/dispatch-combine；原生通信模式调用DeepEP，baseline为非融合八步')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000,
@@ -740,7 +740,7 @@ if __name__ == '__main__':
         parser.error('原DeepEP分步API不使用融合kernel的--combine-policy urma-v0')
     if args.measure_combine and (args.op_mode not in FUSED_MODES or not args.timer_dir or not args.measure_timer):
         parser.error('--measure-combine requires full/no-dispatch, --timer-dir and --measure-timer')
-    if args.op_mode in FUSED_MODES and args.clock_align and args.align_mode not in ('at-first', 'every'):
+    if args.op_mode in FUSED_MODES and args.clock_align and args.align_mode != 'at-first':
         parser.error('融合 kernel 没有独立 dispatch/combine 边界；请使用 baseline 或通信 op-mode')
     if args.op_mode in ('baseline', 'dispatch', 'combine', 'dispatch-combine') and (args.timer_dir or args.measure_timer) and args.comm_backend != 'tilexr':
         parser.error('分步模式使用 stream event 计时，不支持融合 kernel 的 timer/measure-timer')

@@ -147,7 +147,7 @@ bash "$REPO/scripts/launch_megamoe_ep64.sh" \
 | `--measure-timer` | 额外10次预热＋30轮正式stream-event采样，导出逐轮rank极差和最慢rank分布；不是task PMU |
 | `--measure-combine` | 仅full/no-dispatch，要求timer1及measure-timer；原生GM包络包含等待与流水重叠，不是纯传输时间 |
 
-`at-first/every`都只在选中融合launch前执行对齐，不提供kernel内部阶段屏障。`--profile-timer`、msprof kernel CSV、EP32/64和6/6+2端点选择尚不支持。裁剪模式的新timer/clock组合存在未测试与未通过项，开启前请查能力矩阵。
+TileXR仅接受`--align-mode at-first`，在选中融合launch前执行对齐，不提供kernel内部阶段屏障。`--align-mode every`暂不支持，入口禁用；不启用、不测试，也不列入后续补测计划，等待用户明确开放。`--profile-timer`、msprof kernel CSV、EP32和6/6+2端点选择尚不支持；EP8/64按前文说明属于已适配未完成设备验证。裁剪模式的新timer/clock组合存在未测试与未通过项，开启前请查能力矩阵。
 
 裁剪模式在event之外生成full参考并冻结输入；同一采样窗口逐轮恢复控制字、清毒、执行选中kernel及精确校验。no-combine及仅GMM的首次产出还在event外组合一次MTE Combine，清毒后的逐route交付与最终输出精确对full，通过后缓存已验证的canonical参考，后续每轮仍精确核对；变更种子的功能调用分别准备。`no-dispatch-combine`的被测kernel不进行Dispatch/Combine，准备、验证和clock校准仍可在区间外通信。批量对比统一最大容量和实际progress跨度，避免布局差异影响结果。
 

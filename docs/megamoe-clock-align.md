@@ -17,12 +17,12 @@ bash scripts/pull_and_run_megamoe_ep64.sh --timer 1 --clock-align 1
 | `dispatch` | 仅 dispatch API 之前 |
 | `combine` | 仅 combine API 之前 |
 | `dispatch-combine` | dispatch、combine 各自之前 |
-| `every` | 每个被测 API step 之前 |
+| `every` | 暂不支持，入口禁用；不启用、不测试，等待用户明确开放 |
 | `at-first` | 第一个被测 step 之前一次；下一轮重新计数 |
 
-目标 step 不存在时不会执行对齐，也不会自动改为首步对齐。例如 combine-only 的 `at-first` 对齐 combine，`dispatch` 则没有对齐位置。`--clock-align 0` 时，各种 align-mode 都不产生校准、sleep 或额外对齐事件。
+目标 step 不存在时不会执行对齐，也不会自动改为首步对齐。例如 combine-only 的 `at-first` 对齐 combine，`dispatch` 则没有对齐位置。`--clock-align 0` 时，可用align-mode不产生校准、sleep或额外对齐事件；every仍不接受。
 
-`--op-mode full` 是原有融合链路，默认行为保持不变。它只有一个 `mega_moe_impl` launch 边界，开启对齐时只接受 `at-first/every`，两者均在该 launch 前对齐。不能通过 Python 参数在融合 kernel 内插入 dispatch/combine 阶段屏障。
+`--op-mode full` 是原有融合链路，默认行为保持不变。它只有一个 `mega_moe_impl` launch边界，开启对齐时只接受`at-first`，在该launch前对齐。不能通过Python参数在融合kernel内插入dispatch/combine阶段屏障。
 
 其他 op-mode 使用 DeepEP-Ascend 的独立 `EPBuffer` API，要求当前 `deep_ep` 提供该接口：
 
@@ -53,10 +53,10 @@ bash scripts/pull_and_run_megamoe_ep64.sh \
   --hosts '<node0-ip>' '<node1-ip>' --num-processes 8 \
   --op-mode dispatch-combine --clock-align 1 --align-mode dispatch-combine
 
-# 完整非融合调用链，每个 API step 前对齐。
+# 完整非融合调用链，每轮首个被测step前对齐。
 bash scripts/pull_and_run_megamoe_ep64.sh \
   --hosts '<node0-ip>' '<node1-ip>' --num-processes 8 \
-  --op-mode baseline --clock-align 1 --align-mode every
+  --op-mode baseline --clock-align 1 --align-mode at-first
 ```
 
 分步测试先完成一次不对齐的编译/准备与通信校验，再做10轮预热和30轮正式采样。使用当前 NPU stream 的 event 包围各 API；起始 event 排在 sleep 之后，步骤间的类型转换、校准和等待不计入单步区间。API 内部的分桶、分配、搬运、归并及可能的 Host 提交间隙仍属于该区间；它不等于纯网络传输时间或只包含 kernel 的 PMU 时间。

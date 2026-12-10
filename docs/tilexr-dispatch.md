@@ -71,7 +71,7 @@ scripts/launch_megamoe_ep64.sh \
 
 `auto`保留原策略，EP16选MTE；要单独验证URMA队列时显式传`urma-v0`。`--timer 1`预热10次并导出第11次原生v4 GM timer；`--measure-timer`另外执行10次预热和30次正式采样，TileXR明确使用stream event，不是task PMU。准备full、工作区恢复、JIT、clock校准和sleep等待均在event之前，结果核对在event之后。`--measure-combine`仅full/no-dispatch，要求timer开启，其包络包含等待及流水重叠，不是纯网络传输时间。phase可独立开启，也可与timer共用第11次捕获；`--profile-timer`及msprof kernel CSV仍未接入。
 
-原生timer直接写v4 GM布局，沿用解码器与CSV/Perfetto JSON。各事件边界依迁移kernel的实际阶段，不能视为旧kernel逐事件时长等价；尚未覆盖细分scheduler/final-reduce poll槽，Dispatch wait沿用已接入的早波观察点。Clock借用TileXR注册区尾部mailbox，由同域Host bootstrap交换标量。七种模式的被测阶段均为一次融合launch，at-first/every都在该launch之前执行，不提供kernel内部阶段屏障。
+原生timer直接写v4 GM布局，沿用解码器与CSV/Perfetto JSON。各事件边界依迁移kernel的实际阶段，不能视为旧kernel逐事件时长等价；尚未覆盖细分scheduler/final-reduce poll槽，Dispatch wait沿用已接入的早波观察点。Clock借用TileXR注册区尾部mailbox，由同域Host bootstrap交换标量。七种模式的被测阶段均为一次融合launch，仅接受at-first，在该launch之前执行，不提供kernel内部阶段屏障。every暂不支持，不启用、不测试，等待用户明确开放。
 
 ## 未支持能力的可行性
 

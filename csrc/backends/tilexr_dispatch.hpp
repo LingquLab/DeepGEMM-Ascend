@@ -39,6 +39,13 @@ static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, 
         int32_t magics[256];
         uint64_t ffts;
         uint8_t* udma;
+        uint8_t* registry;
+        uint8_t* sdma;
+        uint8_t* udma_fullmesh;
+        uint64_t registration_generation;
+        uint64_t peer_mem_bytes;
+        int32_t comm_domain;
+        uint32_t reserved0;
     };
     using Query = int(*)(void*, void**);
     const auto query = reinterpret_cast<Query>(dlsym(reinterpret_cast<void*>(library), "TileXRGetCommArgsHost"));
@@ -60,18 +67,54 @@ static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, 
     struct RemoteMemory { bool valid; uint32_t jetty:2; uint8_t hint; uint32_t tpn, tid, token, len; uint64_t addr, eid; };
     Info info{};
     DJ_ACL_CHECK(aclrtMemcpy(&info, sizeof(info), args->udma, sizeof(info), ACL_MEMCPY_DEVICE_TO_HOST));
-    DJ_HOST_ASSERT(info.count >= world + 32 and info.mem != 0);
-    for (uint32_t peer = 0; peer < world; ++peer) {
-        if (peer == rank) continue;
-        const auto qp = static_cast<uint32_t>(descriptions.size());
+    DJ_HOST_ASSERT(info.count >= 64 and info.mem != 0,
+                   "TileXR unified domain needs 64 shared QPs");
+
+    struct FullmeshView {
+        uint32_t magic, version, slot_count, connected_count, local_rank, valid_peer_mask, registration_ready, reserved;
+        uint64_t registration_generation, info;
+    };
+    FullmeshView fullmesh{};
+    DJ_HOST_ASSERT(args->udma_fullmesh != nullptr,
+                   "TileXR unified domain needs the FullMesh view");
+    DJ_ACL_CHECK(aclrtMemcpy(&fullmesh, sizeof(fullmesh), args->udma_fullmesh,
+                             sizeof(fullmesh), ACL_MEMCPY_DEVICE_TO_HOST));
+    DJ_HOST_ASSERT(fullmesh.magic == 0x5458464dU and fullmesh.version == 1U and
+                   fullmesh.info != 0 and fullmesh.slot_count == 8 and
+                   fullmesh.connected_count + 1 == 8 and fullmesh.registration_ready != 0,
+                   "TileXR FullMesh view is incomplete");
+    Info full_info{};
+    DJ_ACL_CHECK(aclrtMemcpy(&full_info, sizeof(full_info), reinterpret_cast<void*>(fullmesh.info),
+                             sizeof(full_info), ACL_MEMCPY_DEVICE_TO_HOST));
+    DJ_HOST_ASSERT(full_info.count >= 8 and full_info.mem != 0,
+                   "TileXR FullMesh metadata is incomplete");
+
+    const auto same_server = [rank](uint32_t peer) {
+        return peer / 8 == rank / 8;
+    };
+    const auto shared_qp = [rank](uint32_t peer) {
+        const uint32_t core = peer % 32;
+        return rank % 4 == core % 4 ? 32U + core : core;
+    };
+    const auto append_channel = [&](std::vector<ep64_dispatch::TileXRChannel>& out, uint32_t peer) {
+        if (peer == rank) {
+            out.push_back({});
+            return;
+        }
         RemoteMemory remote{};
-        const auto remote_ptr = reinterpret_cast<void*>(info.mem + (peer * info.count + qp) * sizeof(RemoteMemory));
+        const bool local = same_server(peer);
+        const uint32_t qp = local ? peer % 8 : shared_qp(peer);
+        const uint64_t base = local ? full_info.mem : info.mem;
+        const uint32_t count = local ? full_info.count : info.count;
+        const uint64_t info_ptr = local ? fullmesh.info : reinterpret_cast<uint64_t>(args->udma);
+        const auto remote_ptr = reinterpret_cast<void*>(base + (peer * count + qp) * sizeof(RemoteMemory));
         DJ_ACL_CHECK(aclrtMemcpy(&remote, sizeof(remote), remote_ptr, sizeof(remote), ACL_MEMCPY_DEVICE_TO_HOST));
         DJ_HOST_ASSERT(remote.addr != 0 and bytes + payload_offset <= remote.len,
-                       "TileXR remote registration does not cover Dispatch workspace");
-        descriptions.push_back({reinterpret_cast<uint64_t>(args->udma), remote.addr + payload_offset,
-                                bytes, peer, static_cast<uint32_t>(descriptions.size())});
-    }
+                       "TileXR remote registration does not cover unified payload workspace");
+        out.push_back({info_ptr, remote.addr + payload_offset, bytes, peer, qp});
+    };
+    for (uint32_t peer = 0; peer < world; ++peer)
+        append_channel(descriptions, peer);
     int32_t device_idx;
     DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
     const auto options = torch::TensorOptions().dtype(torch::kInt8).device(c10::Device(c10::DeviceType::PrivateUse1, device_idx));
@@ -86,17 +129,11 @@ static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, 
     result["peers"] = peers;
     result["descriptors"] = descriptors;
     result["channels"] = channels;
-    // Combine每AIV独占一个shared QP，从world起分配，与Dispatch的0..world-2隔离。
+    // Dispatch and Combine use the same destination routing table. The phase
+    // decides when a descriptor is used; it does not select another QP range.
     std::vector<ep64_dispatch::TileXRChannel> combine;
-    for (uint32_t peer = 0; peer < world; ++peer) {
-        RemoteMemory remote{};
-        if (peer != rank) {
-            const auto ptr = reinterpret_cast<void*>(info.mem + (peer * info.count + world) * sizeof(RemoteMemory));
-            DJ_ACL_CHECK(aclrtMemcpy(&remote, sizeof(remote), ptr, sizeof(remote), ACL_MEMCPY_DEVICE_TO_HOST));
-            DJ_HOST_ASSERT(remote.addr != 0 and bytes + payload_offset <= remote.len);
-        }
-        combine.push_back({reinterpret_cast<uint64_t>(args->udma), remote.addr + payload_offset, bytes, peer, world});
-    }
+    for (uint32_t peer = 0; peer < world; ++peer)
+        append_channel(combine, peer);
     auto combine_descriptors = torch::empty({static_cast<int64_t>(combine.size() * sizeof(ep64_dispatch::TileXRChannel))}, options);
     DJ_ACL_CHECK(aclrtMemcpy(combine_descriptors.data_ptr(), combine_descriptors.nbytes(), combine.data(),
                             combine_descriptors.nbytes(), ACL_MEMCPY_HOST_TO_DEVICE));

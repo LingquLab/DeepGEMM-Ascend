@@ -1196,8 +1196,7 @@ __aicore__ inline void pack_batched_dispatch(
                                          rank_idx, target, static_cast<unsigned long long>(epoch));
                 });
                 const uint32_t peer_slot = target < rank_idx ? target : target - 1;
-                const uint64_t channel = asc_load_dev(sym_buffer.dispatch_batched_write_channels +
-                                                      worker * (config.num_ranks - 1) + peer_slot);
+                const uint64_t channel = layout::SymBuffer::channel_for_peer(sym_buffer, target);
                 const uint64_t post_begin = trace.now();
                 write_dispatch_batch<kWorkspace>(writer, channel, peer_base, rank_idx, core_idx, target,
                     worker, epoch, reinterpret_cast<__gm__ uint8_t*>(send_x), send_sf, send_map, packed_rows, row_count);
@@ -1524,7 +1523,7 @@ __aicore__ inline bool advance_peer_dispatch(
         const auto& maps = first_block ? kWorkspace.dispatch_first_send_map : kWorkspace.dispatch_send_map;
         const auto* map = maps.get_ptr(buffer, map_row + (kWorkspace.dispatch_urma_merge_payload ? layout::kDispatchMapHeaderWords : 0));
         const uint64_t channel = kWorkspace.dispatch_urma_window > 0
-            ? window_channel : asc_load_dev(sym_buffer.dispatch_batched_write_channels + core_idx);
+            ? window_channel : layout::SymBuffer::channel_for_peer(sym_buffer, peer);
         const uint32_t map_rows = ceil_div(num_tokens - worker, workers);
         const uint64_t post_begin = trace.now();
         write_dispatch_batch<kWorkspace>(writer, channel, peer_base, rank_idx, core_idx, peer, worker,
@@ -2207,7 +2206,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             uint64_t window_channel = 0;
             __gm__ const uint64_t* ready_src = nullptr;
             if constexpr (kWorkspace.dispatch_urma_window > 0) {
-                window_channel = asc_load_dev(sym_buffer.dispatch_batched_write_channels + core_idx);
+                window_channel = layout::SymBuffer::channel_for_peer(sym_buffer, peer);
                 if constexpr (kWorkspace.dispatch_urma_reclaim_batches or kWorkspace.dispatch_urma_post_only) {
                     // Chunk producers keep their GM bytes until the tail.
                     // The transport can reclaim CQ entries under SQ pressure.
@@ -2242,8 +2241,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         break;
                     auto& state = priority_peers[i];
                     state.rank = peer_slot < rank_idx ? peer_slot : peer_slot + 1;
-                    state.channel = i == 0 ? window_channel :
-                        asc_load_dev(sym_buffer.dispatch_batched_write_channels + peer_slot);
+                    state.channel = layout::SymBuffer::channel_for_peer(sym_buffer, state.rank);
                     if (i != 0 and not peer_writer.can_track_pending_batches(state.channel, 1)) {
                         __asc_aicore::printf("MegaMoE Dispatch cannot track batches: rank=%u peer=%u\n",
                                              rank_idx, state.rank);
@@ -2271,7 +2269,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     asc_sync_data_barrier(DSB_DDR);
                     const uint32_t previous_count = in_flight;
                     advance_peer_expert_segments<kWorkspace>(peer_writer, buffer, rank_idx, core_idx, target, ub_offsets,
-                        dispatch_epoch, window_channel, next_expert, in_flight, in_flight_bytes, nullptr, 0, trace);
+                        dispatch_epoch, layout::SymBuffer::channel_for_peer(sym_buffer, target), next_expert,
+                        in_flight, in_flight_bytes, nullptr, 0, trace);
                     if (in_flight == previous_count)
                         trap();
 

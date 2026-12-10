@@ -29,9 +29,11 @@ class DispatchDomain:
         mailbox_bytes = group.size() * sector
         if clock_align:
             self.bytes = mailbox_offset + mailbox_bytes
-        # Dispatch按peer独占QP；Combine从world起分配32个QP，保持两阶段隔离。
+        # Both phases use the same destination-indexed route table. TileXR
+        # creates 32 six-port and 32 two-port shared QPs plus FullMesh QPs.
         os.environ['TILEXR_ENABLE_UDMA'] = '1'
-        os.environ['TILEXR_UDMA_SHARED_QP_COUNT'] = str(group.size() + 32)
+        os.environ['TILEXR_UDMA_SHARED_QP_COUNT'] = '64'
+        os.environ['TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT'] = '32'
         os.environ['TILEXR_UDMA_USE_PEER_MEM'] = '1'
         try:
             status = self.library.TileXRCommInitRankWithSharedQpDomain(domain, group.size(), group.rank(), ct.byref(self.comm))

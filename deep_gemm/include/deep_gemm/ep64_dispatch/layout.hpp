@@ -23,6 +23,13 @@ struct SymBuffer {
     __gm__ int32_t* combine_urma_rows = nullptr;
 
 #if defined(__CCE__) || defined(__CLION_IDE__)
+    static __aicore__ __attribute__((always_inline)) uint64_t channel_for_peer(
+            const SymBuffer& buffer, uint32_t peer) {
+        return asc_load_dev(buffer.dispatch_batched_write_channels + peer);
+    }
+#endif
+
+#if defined(__CCE__) || defined(__CLION_IDE__)
     // Map through the caller's UB copy of the peer offsets
     template <typename ptr_t, typename offset_ptr_t>
     static constexpr __aicore__ __attribute__((always_inline)) ptr_t map(ptr_t ptr, uint32_t dst_rank_idx, offset_ptr_t offsets) {

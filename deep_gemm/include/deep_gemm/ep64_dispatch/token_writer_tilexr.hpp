@@ -15,11 +15,18 @@ class TokenWriter {
     static __aicore__ __gm__ TileXR::UDMAInfo* info(uint64_t channel) {
         return reinterpret_cast<__gm__ TileXR::UDMAInfo*>(descriptor(channel)->info);
     }
+    static __aicore__ void publish_control(uint64_t channel, uint64_t dst,
+                                           __gm__ const uint64_t* value) {
+        const auto d = descriptor(channel);
+        asc_sync_data_barrier(DSB_DDR);
+        asc_store_dev(reinterpret_cast<__gm__ uint64_t*>(d->remote_base + dst),
+                      asc_load_dev(value));
+    }
     __aicore__ int32_t post(uint64_t channel, uint64_t offset, __gm__ const void* source, uint64_t bytes) {
         if (scratch_ == nullptr or channel == 0 or source == nullptr) return -1;
         const auto d = descriptor(channel);
         if (bytes == 0 or offset > d->bytes or bytes > d->bytes - offset) return -1;
-        const auto queue = TileXR::UDMAGetWQCtx(info(channel), d->peer, d->qp);
+        const auto queue = unified_wq(info(channel), d->peer, d->qp);
         TileXR::UDMADeviceQueueState state;
         const auto remote = reinterpret_cast<__gm__ uint8_t*>(d->remote_base + offset);
         const auto local = reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ void*>(source));
@@ -27,7 +34,7 @@ class TokenWriter {
         auto status = TileXR::UDMAValidatePostSend<TileXR::UDMAOpcode::WRITE>(
             info(channel), remote, local, d->qp, bytes, flag, queue, state);
         if (status == TileXR::TILEXR_UDMA_STATUS_SQ_FULL) {
-            status = TileXR::UDMAPollCQUntilSqTail(info(channel), d->peer, d->qp, state.Load(queue->headAddr));
+            status = unified_poll_until(info(channel), d->peer, d->qp, state.Load(queue->headAddr));
             if (status != 0) return static_cast<int32_t>(status);
             status = TileXR::UDMAValidatePostSend<TileXR::UDMAOpcode::WRITE>(
                 info(channel), remote, local, d->qp, bytes, flag, queue, state);
@@ -37,7 +44,7 @@ class TokenWriter {
         TileXR::UDMAClearWqeScratch(scratch_, TileXR::TILEXR_UDMA_WQE_BB_BYTES);
         TileXR::UDMAFillSqeCtx<TileXR::UDMAOpcode::WRITE>(
             reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(scratch_), remote,
-            TileXR::UDMAGetRemoteMemInfo(info(channel), d->peer, d->qp), head, flag);
+            unified_remote_mem(info(channel), d->peer, d->qp), head, flag);
         TileXR::UDMAFillSgeCtx(reinterpret_cast<__ubuf__ TileXR::UDMASgeCtx*>(scratch_ + sizeof(TileXR::UDMASqeCtx)),
                              bytes, local, queue->localTokenId);
         // WQE在UB组装，经MTE3发布；事件7与融合kernel的kCommDone(3)隔离。
@@ -69,13 +76,13 @@ public:
     }
     __aicore__ BatchTicket batch_ticket(uint64_t channel) const {
         const auto d = descriptor(channel);
-        const auto q = TileXR::UDMAGetWQCtx(info(channel), d->peer, d->qp);
+        const auto q = unified_wq(info(channel), d->peer, d->qp);
         return {0, asc_load_dev(reinterpret_cast<__gm__ uint32_t*>(q->headAddr))};
     }
     template <bool kMergedPayload = false>
     __aicore__ int32_t poll_batch(uint64_t channel, BatchTicket ticket) const {
         const auto d = descriptor(channel);
-        const auto status = TileXR::UDMAPollCQUntilSqTail(info(channel), d->peer, d->qp, ticket.sq_end);
+        const auto status = unified_poll_until(info(channel), d->peer, d->qp, ticket.sq_end);
         return status == 0 ? 1 : -1;
     }
     __aicore__ int32_t drain_window(uint64_t channel) const {
@@ -84,7 +91,13 @@ public:
     __aicore__ int32_t post_contiguous_batch(uint64_t channel, uint64_t dst, uint64_t ready_dst,
             __gm__ const uint8_t* payload, uint64_t bytes, __gm__ const uint64_t* ready) {
         const auto status = post(channel, dst, payload, bytes);
-        return status == 0 ? post(channel, ready_dst, ready, sizeof(uint64_t)) : status;
+        if (status != 0) return status;
+        const auto ticket = batch_ticket(channel);
+        const auto drained = unified_poll_until(info(channel), descriptor(channel)->peer,
+                                                descriptor(channel)->qp, ticket.sq_end);
+        if (drained != 0) return static_cast<int32_t>(drained);
+        publish_control(channel, ready_dst, ready);
+        return 0;
     }
     __aicore__ int32_t post_merged_batch(uint64_t channel, uint64_t dst, uint64_t ready_dst,
             __gm__ const uint32_t* map, uint64_t map_bytes, __gm__ const uint8_t* tokens, uint64_t token_bytes,
@@ -92,7 +105,13 @@ public:
         auto status = post(channel, dst, map, map_bytes);
         if (status == 0) status = post(channel, dst + map_bytes, tokens, token_bytes);
         if (status == 0) status = post(channel, dst + map_bytes + token_bytes, scales, scale_count * 2);
-        return status == 0 ? post(channel, ready_dst, ready, 8) : status;
+        if (status != 0) return status;
+        const auto ticket = batch_ticket(channel);
+        const auto drained = unified_poll_until(info(channel), descriptor(channel)->peer,
+                                                descriptor(channel)->qp, ticket.sq_end);
+        if (drained != 0) return static_cast<int32_t>(drained);
+        publish_control(channel, ready_dst, ready);
+        return 0;
     }
     __aicore__ int32_t write_batch(uint64_t channel, uint64_t token_dst, uint64_t scale_dst, uint64_t map_dst,
             __gm__ const uint8_t* tokens, uint32_t token_bytes, __gm__ const int16_t* scales, uint32_t scale_count,
@@ -109,7 +128,13 @@ public:
         auto status = post(channel, token_dst, tokens, token_bytes);
         if (status == 0) status = post(channel, scale_dst, scales, scale_count * 2);
         if (status == 0) status = post(channel, map_dst, map, map_count * 4);
-        return status == 0 ? post(channel, ready_dst, ready, 8) : status;
+        if (status != 0) return status;
+        const auto ticket = batch_ticket(channel);
+        const auto drained = unified_poll_until(info(channel), descriptor(channel)->peer,
+                                                descriptor(channel)->qp, ticket.sq_end);
+        if (drained != 0) return static_cast<int32_t>(drained);
+        publish_control(channel, ready_dst, ready);
+        return 0;
     }
 };
 }

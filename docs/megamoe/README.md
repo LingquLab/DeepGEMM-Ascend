@@ -54,9 +54,9 @@ bash "$entry" "${common[@]}" \
 bash "$entry" "${common[@]}" \
   --op-mode dispatch-combine --clock-align 1 --align-mode dispatch-combine
 
-# 原非融合链路，每个 API step 前都对齐。
+# 原非融合链路，每轮首个被测step前对齐。
 bash "$entry" "${common[@]}" \
-  --op-mode baseline --clock-align 1 --align-mode every
+  --op-mode baseline --clock-align 1 --align-mode at-first
 ```
 
 `pull_and_run_megamoe_ep64.sh` 会先执行 `git pull --ff-only`，再进入 launcher。需要固定提交复现时，先检出指定版本，将 `entry` 改为 `scripts/launch_megamoe_ep64.sh`，它使用同一 runner 而不主动拉取。运行前后记录 HEAD；多机打包只包括已提交文件。
@@ -147,10 +147,10 @@ shared 分支只在模型配置启用时存在。非融合模式当前使用 BF1
 | `dispatch` | 仅 dispatch 前 |
 | `combine` | 仅 combine 前 |
 | `dispatch-combine` | dispatch、combine 各自之前 |
-| `every` | 每个被测 API step 前 |
+| `every` | 暂不支持，入口禁用；不启用、不测试，等待用户明确开放 |
 | `at-first` | 首个被测 step 前一次，每轮重新计数 |
 
-`--clock-align 0` 时以上位置均不产生校准或 sleep。目标 step 不存在时，不自动改为其他位置。例如 combine-only 的 at-first 对齐 combine，而 `--op-mode combine --align-mode dispatch` 没有匹配目标。full/no-dispatch 只有一个 launch 边界，开启对齐时只接受 at-first/every，两者都在该 launch 前对齐；不能通过 Python 参数在融合 kernel 内插入阶段屏障。校准不等于普通 barrier，release 验证失败会报错。
+`--clock-align 0`时可用位置不产生校准或sleep，every仍不接受。目标step不存在时，不自动改为其他位置。例如combine-only的at-first对齐combine，而`--op-mode combine --align-mode dispatch`没有匹配目标。full/no-dispatch只有一个launch边界，开启对齐时只接受at-first，在该launch前对齐；不能通过Python参数在融合kernel内插入阶段屏障。校准不等于普通barrier，release验证失败会报错。
 
 ### no-dispatch 的准备与限制
 
@@ -164,7 +164,7 @@ shared 分支只在模型配置启用时存在。非融合模式当前使用 BF1
 
 输入采用原环形缓冲区复用，**实际 routed blocks 不得超过 ring capacity**；否则全组报错，不切换 baseline，也不读取被覆盖的输入。默认 H5120/I2304、EP16/32/64、balanced 六档满足此容量条件，偏斜路由或其他配置需以实际计数为准。改变输入、路由、token数、low_latency、combine后端或共享scratch布局后必须重新full并准备。Python API 为 `sym_buffer.prepare_no_dispatch()` 后调用 `fp8_fp4_mega_moe(..., no_dispatch=True)`；该调用要求各 rank 顺序一致。
 
-该模式改变了输入就绪时间和缓存状态，且保留融合流水重叠。full 与 no-dispatch 的总耗时差不能直接解释为独立 dispatch 的耗时。对齐仍仅接受 `at-first/every`，均在每轮融合 launch 前一次，默认关闭。
+该模式改变了输入就绪时间和缓存状态，且保留融合流水重叠。full与no-dispatch的总耗时差不能直接解释为独立dispatch的耗时。对齐仅接受`at-first`，在每轮融合launch前一次，默认关闭。
 
 ### no-dispatch 使用URMA v0
 
@@ -315,7 +315,7 @@ full 在正式测量流程前另有10次准备和第11次原生 trace 导出；�
 
 上述16p数据与本页32p数据的规模、对齐条件不同，不能直接相减归因。原始结果见[480行样本CSV](results/16p-no-dispatch-bs32-samples.csv)和[配置、输出校验与分布JSON](results/16p-no-dispatch-bs32-summary.json)。16rank连续三轮输出与准备它的full逐元素一致，累计expert计数一致，16份timer均无metadata/dispatch事件，两个节点退出0，runner核对通过。
 
-另在16p上开启 `clock-align=1, align-mode=at-first`，验证默认六档及0、17token：128份rank/用例输出和累计expert校验全部通过。该结果是同输入full一致性回归，不替代独立数学参考验证。 LL0下再以0/17token、shared0/1、RMSNorm开启、FP32输出、clock1/every核对64份rank/用例结果，全部通过；[验证矩阵与记录](results/16p-no-dispatch-validation.json)保留具体边界。
+另在16p上开启 `clock-align=1, align-mode=at-first`，验证默认六档及0、17token：128份rank/用例输出和累计expert校验全部通过。该结果是同输入full一致性回归，不替代独立数学参考验证。历史版本曾在LL0下以0/17token、shared0/1、RMSNorm开启、FP32输出、clock1/every核对64份rank/用例结果，全部通过；every当前已禁用，该历史记录不构成继续启用或复测授权。[验证矩阵与记录](results/16p-no-dispatch-validation.json)保留具体边界。
 
 ## 结果文件与验证范围
 

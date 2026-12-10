@@ -3,7 +3,7 @@
 按能力矩阵中的适配方案扩展PR3；保留原CLI、Combine auto策略及原生后端行为，功能默认关闭。
 
 - 七模式：full、dispatch、combine、no-combine、no-dispatch、dispatch-combine、no-dispatch-combine。最后一种仅运行GMM，参考输入在区间外准备，被测阶段不发送通信payload。
-- Clock：TileXR注册区尾部独立mailbox，借用peer映射；所有者提供同域Host all-gather回调，复用bootstrap交换1/2/2个int64标量。统一七模式入口中TileXR不创建Torch process group，计数及验证barrier也复用同域Host通信；原生验证使用已有HCCL。借用mailbox时须显式提供Host回调，原实验性默认Store交换已移除。沿用四时间戳拟合和设备sleep-until-tick。七模式各是单次融合launch，仅支持at-first/every；不提供kernel内部阶段屏障。
+- Clock：TileXR注册区尾部独立mailbox，借用peer映射；所有者提供同域Host all-gather回调，复用bootstrap交换1/2/2个int64标量。统一七模式入口中TileXR不创建Torch process group，计数及验证barrier也复用同域Host通信；原生验证使用已有HCCL。借用mailbox时须显式提供Host回调，原实验性默认Store交换已移除。沿用四时间戳拟合和设备sleep-until-tick。七模式各是单次融合launch，仅支持at-first；不提供kernel内部阶段屏障。every暂不支持，不启用、不测试，等待用户明确开放。
 - GM timer：设备直接写原生v4 GM缓冲区，沿用分配、容量/版本校验、CSV和Perfetto JSON，不从phase trace文件转换timer。URMA的phase编译开关及设备缓冲区与GM timer独立，可以同时开启。支持kernel/metadata、GMM issue/wait和weight prologue、Dispatch receive issue/wait/sync、SwiGLU、Combine issue、归约和输出收尾。迁移kernel尚未移植的poll细分槽保持为空，不虚构事件；wait覆盖范围及边界依实现，不宣称旧kernel逐事件时长等价。
 - Phase trace：URMA保留设备细分事件，标记`urma_device_phase`；MTE从原生v4 GM timer的真实事件和cycle生成96lane投影，标记`native_gm_timer_projection`，使用1000起的独立ID及名称字典。投影按真实记录数分配，原timer溢出则拒绝，不截断后声称完整。两者不是同粒度测量。timer1时与正常trace共享一次捕获；MTE timer0时单独分配临时timer，仅独立phase launch启用，正式采样仍传空timer。
 - `--timer-warmups`：独立timer trace前的预热次数，默认10、随后导出第11次，可显式改为非负整数；普通launcher透传到worker，受限快照只接受默认值。不改变正式性能采样的轮数。

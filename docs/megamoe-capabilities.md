@@ -47,7 +47,8 @@
 | `--timer-warmups` | 普通launcher/worker可配置，默认10；受限快照仅默认值 | **本轮T1默认10通过**；*非默认值已实现未实测*；不改变正式10预热＋30轮 |
 | `--clock-align 0` | 保留原有行为 | **MTE no-combine32三轮变种子与跨轮退休验证通过**；*其他组合未完成本轮匹配验证* |
 | `--clock-align 1` | 原生HCCL路径保留 | **本轮URMA full32/no-dispatch128/no-combine128、MTE仅GMM1024通过；同域Host bootstrap及借用mailbox校准** |
-| `--align-mode at-first/every` | 原融合及DeepEP分步语义保留 | **本轮融合首launch对齐通过**；*every同单launch实现，未单独实测* |
+| `--align-mode at-first` | 每轮首个被测launch前对齐 | **本轮融合首launch对齐通过** |
+| `--align-mode every` | 暂不支持，入口禁用 | 暂不支持；不启用、不测试，等待用户后续明确开放，不列入补测计划 |
 | `--dispatch-phase-trace` | 普通旧MTE入口不提供；原生URMA实验入口另计 | *已实现，当前七项均phase0，未完成新入口实机验证；URMA细分事件与MTE native_gm_timer_projection分别标识，不能当同粒度* |
 | clock开启后的trace坐标 | 原timer支持rank0映射 | **上述T1/C1用例通过，原始cycle保留rank-local并附rank0映射** |
 | `--measure-timer` | 原full/no-dispatch为task PMU；新增裁剪为event；DeepEP通信API保留step event | **本轮full32/no-dispatch128、仅GMM1024/no-combine128各16rank×30正式样本通过**；*其他组合已实现未测* |

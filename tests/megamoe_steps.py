@@ -4,7 +4,8 @@
 from contextlib import nullcontext
 
 
-ALIGN_MODES = ('dispatch', 'combine', 'dispatch-combine', 'every', 'at-first')
+# every暂不开放；待用户明确开放后再恢复入口及验证。
+ALIGN_MODES = ('dispatch', 'combine', 'dispatch-combine', 'at-first')
 OP_MODES = ('full', 'no-dispatch', 'no-combine', 'no-dispatch-combine', 'baseline', 'dispatch', 'combine', 'dispatch-combine')
 FUSED_MODES = ('full', 'no-dispatch')
 
@@ -23,8 +24,7 @@ class StepRunner:
         self.records = []
 
     def run(self, name, function, *args, **kwargs):
-        selected = (self.align_mode == 'every' or
-                    self.align_mode == 'at-first' and not self.records or
+        selected = (self.align_mode == 'at-first' and not self.records or
                     self.align_mode == name or
                     self.align_mode == 'dispatch-combine' and name in ('dispatch', 'combine'))
         context = self.clock.launch(name) if self.clock is not None and selected else nullcontext((None, None))

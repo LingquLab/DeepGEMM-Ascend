@@ -10,7 +10,7 @@
 | --- | --- |
 | 主机 | a5-31-22=177.31.22.1、a5-31-23=177.31.23.1，各设备0–7、每机8进程、16rank |
 | 版本 | 原生PR1 727d369c4f47727694b3af98afc8296c82044e9b；TileXR 74c0eca077497acf93ff67cce4ffa553195348ec |
-| 模型 | full；H5120/I2304、E384（每rank24专家）、topk6/shared1、clamp10、LL1、balanced、容量1024；BS/rank=32/64/128/256/512/1024 |
+| 模型 | full；H5120/I2304、E384（每rank24专家）、topk6/shared1、clamp10、LL1、balanced、最大分配容量1024、每case布局容量=BS；BS/rank=32/64/128/256/512/1024 |
 | 类型 | FP8输入/SF，routed FP4/shared FP8权重，BF16输出，关闭RMSNorm |
 | 开关 | timer0/1独立，clock1/at-first、lead200000µs，phase0；clock every继续禁用、未测试 |
 | 轮数 | 每组每case10预热＋30正式，各侧合并60轮；A1/B1升序BS、T0→T1，B2/A2倒序BS、T1→T0 |

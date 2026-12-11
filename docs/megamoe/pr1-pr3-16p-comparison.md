@@ -1,6 +1,8 @@
 # 原生旧API与TileXR：22/23双机16p性能对比
 
-2026-12-11已完成[新一轮full六BS×timer0/1四组对照](pr3-16p-urma-full-20261211.md)：原生MTE Dispatch＋URMA Combine，对比TileXR URMA Dispatch＋URMA Combine。正确性及收尾通过，TileXR P50增加约57%～160%；两侧Dispatch与队列配置不同，不是纯后端开销比较。
+最新[相同MTE Dispatch＋URMA Combine的16p四组对照](pr3-16p-mte-urma-full-20261211.md)已完成：BS32～1024、timer0/1、clock1/at-first，两侧各60轮，输出与收尾通过。该报告优先用于比较这组实际后端；仍须注意队列写者、CQE及端点布局差异。
+
+此前2026-12-11已完成[新一轮full六BS×timer0/1四组对照](pr3-16p-urma-full-20261211.md)：原生MTE Dispatch＋URMA Combine，对比TileXR URMA Dispatch＋URMA Combine。正确性及收尾通过，TileXR P50增加约57%～160%；两侧Dispatch与队列配置不同，不是纯后端开销比较。
 
 下表保留`cb9daf4`旧控制版本的MTE四组历史数据。12月9日统一验证入口将TileXR的计数、barrier及参考也隔离到同域Host bootstrap，不创建Torch process group；原生验证使用HCCL。当时七项控制/组合参考用例完成数值验收，随后按用户要求停止，未完成全矩阵性能对照。没有将probe或失败组拼入本表，见[此前验证及资源边界](../pr3/validation-16p-control.md)。
 

@@ -56,4 +56,11 @@ git diff --check
 
 后续在匹配的 A5/CANN 环境先完成 Host 与设备编译，再验证 EP16/64、同 server FullMesh、跨 server 的 2口/6口以及 self Memory，覆盖七模式、重复调用、ring 回绕、空路由和 skew。实测前需重建全部 rank 的 Host 扩展与 kernel，并重新创建 descriptor/workspace；旧 32B descriptor 不能跨版本复用。
 
-PR5 保持 draft，以上 CPU 结果不表示设备验收通过。M128 分支尚未同步本次修复。
+PR5 保持 draft，以上 CPU 结果不表示设备验收通过。M128 的同步与验证状态由 `megamoe-128block-test1.0` 独立分支记录。
+
+
+## 验证行数口径补正
+
+M128 集成审查发现，七模式验证仍只统计跨 server 的 Combine 行数，会把同 server FullMesh 的正确 URMA 发送误报为错误。已改为统计所有非本卡来源，保留 self Memory 排除和本 rank 专家范围筛选，并增加三类来源混合计数的 CPU 回归。修正后 Python CPU 回归为 61 项。
+
+该补正已由独立子 agent 聚焦复核，61 项 Python CPU 测试独立复跑通过，未发现新问题；设备验证缺口不变。

@@ -445,7 +445,7 @@ static void fp8_fp4_mega_moe(
 static void register_apis(py::module_& m) {
     m.def("_native_dispatch_queue_probe", [](const SymmBuffer& handle, uint32_t rank, uint32_t mode) {
         TORCH_CHECK(handle.allocation != nullptr and handle.allocation->dispatch_urma != nullptr and
-                    handle.buffer_ptrs.size() == 8 and rank < 8 and mode <= 2 and handle.buffer.nbytes() >= 256 * 1024,
+                    handle.buffer_ptrs.size() == 8 and rank < 8 and mode <= 3 and handle.buffer.nbytes() >= 256 * 1024,
                     "probe requires prepared native EP8 Dispatch queues");
         auto result = torch::empty({7, 40}, handle.buffer.options().dtype(torch::kInt64));
         deep_jit::ascend::CompilerOptions options;

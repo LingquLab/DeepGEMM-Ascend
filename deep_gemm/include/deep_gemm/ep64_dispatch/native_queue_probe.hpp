@@ -8,7 +8,7 @@ namespace deep_gemm::ep64_dispatch {
 inline constexpr AscendC::UrmaWqeEntry kProbeDataConfig{5U, 0U, 0U, 1U, 0U};
 inline constexpr AscendC::UrmaWqeEntry kProbeReadyConfig{6U, 0U, 0U, 1U, 0U};
 
-// 临时诊断：mode 0仅准备WQE；1/2显式提交单包并分别用批次/通道Drain。
+// 临时诊断：0仅准备；1/2对照批次/通道Drain；3复现full的连续包发送。
 template <int = 0>
 __global__ __mix__(0, 1) void native_queue_probe_impl(__gm__ int64_t* output, __gm__ uint64_t* channels,
                                                    __gm__ uint8_t* local, uint32_t rank, uint32_t mode) {
@@ -45,6 +45,27 @@ __global__ __mix__(0, 1) void native_queue_probe_impl(__gm__ int64_t* output, __
     asc_store_dev(row + 14, static_cast<int64_t>(status));
     asc_store_dev(row + 15, static_cast<int64_t>(writer.can_track_pending_batches(channel, 1)));
     if (status != 0 or entity->remoteBufferNum != 1 or entity->remoteBufferAddr == nullptr) return;
+    if (mode == 3) {
+        const auto peer = index < rank ? index : index + 1;
+        const auto source = local + 16384 + index * 8192;
+        for (uint32_t word = 0; word < 5504 / sizeof(uint32_t); ++word)
+            asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(source) + word,
+                ((rank + 1) << 24) | ((peer + 1) << 16) | (word + 1));
+        asc_store_dev(reinterpret_cast<__gm__ uint64_t*>(source), uint64_t{1});
+        asc_sync_data_barrier(DSB_DDR);
+        const auto post = writer.post_contiguous_batch(channel, 131072 + rank * 8192,
+            131072 + rank * 8192 + 6144, source, 5504,
+            reinterpret_cast<__gm__ const uint64_t*>(source));
+        asc_store_dev(row + 29, static_cast<int64_t>(post));
+        if (post != 0) return;
+        asc_store_dev(row + 30, static_cast<int64_t>(writer.drain_window(channel)));
+        asc_store_dev(row + 31, static_cast<int64_t>(entity->sqHead));
+        asc_store_dev(row + 32, static_cast<int64_t>(entity->sqTail));
+        asc_store_dev(row + 33, static_cast<int64_t>(entity->cqHead));
+        asc_store_dev(row + 34, static_cast<int64_t>(entity->cqTail));
+        asc_store_dev(row + 35, int64_t{3});
+        return;
+    }
     AscendC::TBuffAddr address{};
     address.dataLen = urma::kDispatchWriteWorkspaceBytes;
     address.bufferAddr = 0;

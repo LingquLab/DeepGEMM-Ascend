@@ -4,7 +4,7 @@
 
 本轮URMA6准备配置的dispatch曾在BS256/T0基础正确性的ring容量检查中间歇失败，后续两轮诊断未复现，根因尚未闭环；该失败组排除正式性能，保留原回执并整组重采。详见[失败与复现边界](megamoe/pr3-modes-fixed-16p-20261211.md#dispatch--urma6准备配置的间歇容量检查失败)。单元格通过仅覆盖所列有限用例，不表示已证明长期稳定。
 
-当前修正`20f89ab`针对无GMM调用的块数清理竞态：所有AIC在会合前缓存清理范围，之后core 0才可清零共享块数。**原失败BS512/T0、BS512/T1及full BS128/T0均完成16p三轮基础校验和10预热＋30正式，progress归零、原生参考SHA及前后空闲检查通过**；六BS正式配对已严格验收12/12项，其他项继续采样。下方`74c0eca`的full正式数据和既有局部通过记录保留固定版本范围，不能代替新候选的全矩阵回归。此前输入缓存和发布协议试验均已撤回；不将原生新增裁剪失败等同于PR1已有full旧API失败。
+当前修正`20f89ab`针对无GMM调用的块数清理竞态：所有AIC在会合前缓存清理范围，之后core 0才可清零共享块数。**原失败BS512/T0、BS512/T1及full BS128/T0均完成16p三轮基础校验和10预热＋30正式，progress归零、原生参考SHA及前后空闲检查通过**；六BS正式配对已严格验收12/12项，计划内配对已结束。下方`74c0eca`的full正式数据和既有局部通过记录保留固定版本范围，不能代替新候选的全矩阵回归。此前输入缓存和发布协议试验均已撤回；不将原生新增裁剪失败等同于PR1已有full旧API失败。
 
 性能差距已通过[端口与完成协议两轮16p对照定位](megamoe/pr3-perf-diagnosis-20261211.md)。代码现已接入匹配端口及批次末尾CQE/SQ frontier回收，先发布再做实机回归。28项Python CPU、C++QP排列与4项设备头编译检查通过；74c0eca五项16p full冒烟通过，MTE/MTE、URMA6、URMA6+2三套正式ABBA已完成。full行已更新为三套修复后数据，其他行历史范围不扩为新代码全矩阵通过。
 
@@ -33,10 +33,10 @@
 | --- | --- | --- |
 | 默认MTE Dispatch＋MTE Combine | 原生kernel保留 | **full六BS/T0/T1/C1正式通过**；**非full已完成：no-combine、no-dispatch、no-dispatch-combine、dispatch、combine、dispatch-combine**；其余按模式行标注 |
 | MTE Dispatch＋`--combine-policy urma-v0` | **PR1 full六BS/T0/T1、clock1已测** | **原MTE融合调度＋TileXR shared-QP Combine，EP16 full六BS/T0/T1、clock1已测**；*其他模式与EP64已实现未测* |
-| `--dispatch-urma-write` | 原生EP64实验入口保留，本轮不作EP16旧基线 | **迁移的URMA WRITE Dispatch，队列和注册由TileXR持有；本轮full/no-dispatch/no-combine验证通过** |
-| `--combine-policy mte` | 原逻辑保留 | **MTE域及验证用MTE Combine已运行**；*URMA Dispatch＋MTE Combine独立全模式组合已实现未完成本轮验证* |
-| `--combine-policy urma-v0` | 原full/no-dispatch保留Hcomm队列 | **full MTE/URMA Dispatch六BS/T0/T1/C1通过；MTE Dispatch的非full已完成：no-combine、no-dispatch、no-dispatch-combine、dispatch、combine、dispatch-combine**；关闭Combine的模式只在区间外准备使用policy；*其他模式未测* |
-| `--combine-policy auto` | 原EP/形状策略保留 | *保留原选择逻辑，EP16选MTE，不固定URMA v0；本轮未单独测试auto* |
+| `--dispatch-urma-write` | 原生EP64实验入口保留，本轮不作EP16旧基线 | **TileXR持有队列和注册的URMA WRITE Dispatch：full六BS/T0/T1/C1、七模式BS128/T0/T1/C1/phase1通过**；其他BS的非full URMA Dispatch未测 |
+| `--combine-policy mte` | 原逻辑保留 | **MTE Dispatch七模式六BS/T0/T1/C1配对通过；URMA Dispatch的full六BS/T0/T1/C1通过**；URMA Dispatch其余模式＋MTE Combine组合未测 |
+| `--combine-policy urma-v0` | 原full/no-dispatch保留Hcomm队列；新增裁剪另计 | **MTE Dispatch七模式六BS/T0/T1/C1、URMA Dispatch七模式BS128/T0/T1/C1/phase1通过**；关闭Combine时policy仅在区间外准备使用 |
+| `--combine-policy auto` | 原EP/形状策略保留 | **三profile的full BS32/T0、BS512/T1、C1通过，EP16按原策略选择MTE Combine，不固定URMA** |
 | 关闭通信阶段时的policy | 新增裁剪也跳过相应阶段 | **关闭的阶段不在被测kernel发送payload**；准备、验证与clock仍可在event外通信 |
 | `--urma-ports auto/6/6+2` | **full显式6/6+2六BS/T0/T1/C1正式通过**，原生auto逻辑保留 | **full显式6/6+2六BS/T0/T1/C1正式通过；EP16 auto端口6的BS32/T0冒烟通过**；*no-dispatch显式覆盖、EP64未测；auto后端策略未改* |
 | POD Union/V5 | 原full已有范围 | 不支持；不将原策略选中的V5静默降级为v0 |
@@ -53,20 +53,20 @@
 | `--timer 0` | 原full/no-dispatch及新增融合裁剪可独立开关；原DeepEP通信API不提供融合GM timer | **full五套配置与上述已完成非full配对通过**；*其他组合按模式行继续补测* |
 | `--timer 1` | 原full/no-dispatch及新增融合裁剪可独立开关；原DeepEP通信API不提供融合GM timer | **full五套配置与上述已完成非full配对通过**；*其他组合按模式行继续补测* |
 | timer CSV/Perfetto JSON | 原v4协议保留 | **full五套配置、已完成非full配对的T1逐rank文件已核验非空并解码**；*其他路径未测* |
-| `--timer-warmups` | 普通launcher/worker可配置，默认10；受限快照仅默认值 | **本轮T1默认10通过**；*非默认值已实现未实测*；不改变正式10预热＋30轮 |
-| `--clock-align 0` | 保留原有行为 | **MTE no-combine32三轮变种子与跨轮退休验证通过**；*其他组合未完成本轮匹配验证* |
+| `--timer-warmups` | 普通launcher/worker可配置，默认10；受限快照仅默认值 | **默认10及三profile抽样值3均已测，后者trace_launch=4；正式仍10预热＋30轮** |
+| `--clock-align 0` | 保留原有行为 | **MTE/URMA Dispatch下full、no-dispatch、no-combine、仅GMM，BS32×T0/T1均通过**；其他组合未测 |
 | `--clock-align 1` | 原生HCCL路径保留 | **full五套配置与上述已完成非full配对通过，全rank共同参考已核对；同域Host bootstrap及借用mailbox校准** |
 | `--align-mode at-first` | 每轮首个被测launch前对齐 | **本轮融合首launch对齐通过** |
 | `--align-mode every` | 暂不支持，入口禁用 | 暂不支持；不启用、不测试，等待用户后续明确开放，不列入补测计划 |
-| `--dispatch-phase-trace` | 普通旧MTE入口不提供；原生URMA实验入口另计 | *已实现，当前七项均phase0，未完成新入口实机验证；URMA细分事件与MTE native_gm_timer_projection分别标识，不能当同粒度* |
+| `--dispatch-phase-trace` | **新增原生MTE融合入口七模式BS128/T0/T1/C1通过**；未修改PR1普通旧入口不提供 | **MTE/URMA七模式BS128/T0/T1/C1通过，逐rank96lane、无丢失及阶段排除验收；T0为独立trace捕获**；MTE投影与URMA细分事件不同粒度 |
 | clock开启后的trace坐标 | 原timer支持rank0映射 | **上述T1/C1用例通过，原始cycle保留rank-local并附rank0映射** |
 | `--measure-timer` | 原full/no-dispatch默认为task PMU，本轮使用共同event包装；新增裁剪为event；DeepEP通信API保留step event | **full五套六BS/T0/T1每case60轮，以及已完成非full配对每case30轮event通过**；*其他组合未测* |
-| `--measure-combine` | 原full/no-dispatch需T1和measure-timer | **full六BS/T1的逐轮Combine包络及trace已验证，各侧60轮**；*其他模式未完成当前匹配验证* |
+| `--measure-combine` | **原full/no-dispatch及新增combine/dispatch-combine已测**；需T1和measure-timer | **full、no-dispatch、combine、dispatch-combine的T1逐轮包络已测；MTE/URMA抽样通过**；包含等待和重叠，非纯传输 |
 | `--profile-timer`、msprof kernel CSV | 原入口保留 | 不支持 |
 
 计时区间只包选中的融合launch及最终Host提交间隙；full准备、恢复/清毒、JIT、clock校准/sleep、组合参考和结果核对在event外。stream event不能与task PMU混用。无Combine阶段在每轮检查后经控制通道汇合，随后才允许复用源输入与fast metadata。
 
-MTE phase使用真实v4事件/cycle、1000起的独立ID及名称字典、按记录数分配；原timer溢出拒绝导出。timer0的临时phase缓冲仅用于独立捕获，正式采样仍传空timer；CPU隔离检查通过，实机组合尚未测试。
+MTE phase使用真实v4事件/cycle、1000起的独立ID及名称字典、按记录数分配；原timer溢出拒绝导出。timer0的临时phase缓冲仅用于独立捕获，正式采样仍传空timer；CPU隔离检查通过，七模式BS128/T0/T1/C1实机组合已通过，详见[能力抽样](megamoe/pr3-capabilities-16p-20261212.md)。
 
 ## 验证与停止状态
 
@@ -74,9 +74,11 @@ MTE phase使用真实v4事件/cycle、1000起的独立ID及名称字典、按记
 
 原生旧DeepEP三通信API、历史35个基础组合和旧MTE60轮数据均保留原范围。no-combine跨轮不一致已定位为无GMM调用的progress清理竞态，并由20f89ab修复；当前组合参考使用真实送达值和最终输出，不把临时区末态当作正确结果。
 
-当前继续补测：full五套配置已完成，六种非full模式已验收3/12个模式/通信配置配对，其余按队列推进；每组实时预检并使用资源锁。phase、clock0与非默认timer预热随后独立抽样，未完成项不标已测试；clock every不支持、不测试。
+本轮NPU测试已结束并停止后续启动：六种非full模式12/12配对、三profile共72/72能力抽样均已严格验收。每组退出与收尾通过，最终两机各8卡idle，无本轮PID、监听或持锁；源码、Host产物、两机JIT、SDK头文件/实际库及日志/results已归档。原间歇ring失败继续保留，未宣称根因已关闭或长期稳定。未覆盖参数继续按单元格标注；clock every不支持、不测试。
 
 - [本组16p验证记录](pr3/validation-16p-control.md)
 - [双机16p README](pr3/README.md)
 - [历史性能与本轮边界](megamoe/pr1-pr3-16p-comparison.md)
 - [阶段实现与参考机制](tilexr-dispatch.md)
+
+[本轮能力抽样详细数据与范围](megamoe/pr3-capabilities-16p-20261212.md)。

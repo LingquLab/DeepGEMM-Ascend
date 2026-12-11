@@ -5,7 +5,7 @@
 ## 参数与比较边界
 
 - a5-31-22（177.31.22.1）和a5-31-23（177.31.23.1），各设备0–7，共16rank。
-- 六BS/rank=32/64/128/256/512/1024；H5120/I2304、E384/topk6/shared1、clamp10、LL1、balanced、容量1024，FP8输入/SF、routed FP4/shared FP8权重、BF16输出，无RMSNorm。
+- 六BS/rank=32/64/128/256/512/1024；H5120/I2304、E384/topk6/shared1、clamp10、LL1、balanced、最大分配容量1024、每case布局容量=BS，FP8输入/SF、routed FP4/shared FP8权重、BF16输出，无RMSNorm。
 - MTE配置两侧MTE Dispatch/MTE Combine；URMA6配置两侧MTE Dispatch/URMA v0 Combine（实际端点宽度6，TileXR协议2）；裁掉的阶段不在被测launch通信，但区间外准备仍可能使用通信。
 - 每侧一组，每case10预热＋30正式；原生升序BS，TileXR反序BS；T0/T1独立、clock1/at-first/lead200000µs、phase0。不是full的双侧60轮ABBA，不能混合轮数。
 - 统一stream event：JIT和clock校准/sleep后开始，包围选中融合launch与最终Host提交间隙；full准备、清毒、参考和结果核对均在区间外。每轮取16rank最慢值，跨30轮统计。正差表示TileXR更慢。
@@ -533,7 +533,7 @@ T1的逐轮Combine包络：含等待与流水重叠，不能当作纯传输耗�
 
 共享根：`/mnt/weight/c00996840/ai/tmp/pr3-full-fix-232163e-20261211`。`modes-collected.json`记录严格验收分布和receipt SHA；各组保存plan、双端日志、results和summary。本报告设备源码固定20f89ab，Host库及环境沿用[full归档](pr3-full-fixed-16p-20261211.md)，没有把full的旧源码版本当作本轮代码。本轮原始JSON、CSV、bulk日志未加入Git。空间按共享根只计一次，以`space-current.json`时间快照为准；本报告采样进行期间不把旧快照冒充最终占用。
 
-分配空间快照（2026-12-12T01:02:45.063938+08:00）：共享实验根5.207 GiB；其中full归档3.332 GiB、当前模式归档0.567 GiB、诊断/准备1.288 GiB、根目录文件0.020 GiB。两机专属结果子目录合计分别为a5 2.570 GiB、a5-23 2.564 GiB，已包含在共享总量中，不重复相加。共享盘可用281.961 TiB；运行中尚未镜像的`/tmp`数据/JIT不包含在此快照内。
+分配空间快照（2026-12-12T03:51:19.863412+08:00）：共享实验根16.117 GiB；其中full归档3.332 GiB、当前模式归档3.003 GiB、诊断/准备1.459 GiB、根目录文件0.036 GiB。两机专属结果子目录合计分别为a5 6.945 GiB、a5-23 6.952 GiB，已包含在共享总量中，不重复相加。共享盘可用281.886 TiB；运行中尚未镜像的`/tmp`数据/JIT不包含在此快照内。
 
 ## 历史no-combine故障与清理修正
 

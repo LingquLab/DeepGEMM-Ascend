@@ -231,8 +231,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                     uint32_t targets[kMaskWords]{};
                     const uint64_t token_idx = worker + static_cast<uint64_t>(kWorkers) * (row_begin + thread_idx);
                     for (uint32_t route = 0; route < kConfig.num_topk; ++route) {
-                        const uint32_t expert = asc_ldcg(kWorkspace.input.topk_idx.template get_ptr<uint32_t>(
-                            buffer, token_idx * kConfig.num_topk + route));
+                        const uint32_t expert = *kWorkspace.input.topk_idx.template get_ptr<uint32_t>(
+                            buffer, token_idx * kConfig.num_topk + route);
                         if (expert < kConfig.num_experts) {
                             const uint32_t target = expert / kNumExpertsPerRank;
                             if (target != rank_idx)
@@ -312,7 +312,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             const uint64_t stage_begin = trace.now(kMetadataRouteStagingThread);
             // Count and stage routes within this core's expert range
             for (uint32_t token_topk_idx = thread_idx - kNumThreadsPerWarp; token_topk_idx < num_tokens * kConfig.num_topk; token_topk_idx += layout::kNumDispatchThreads - kNumThreadsPerWarp) {
-                const auto expert_idx = asc_ldcg(kWorkspace.input.topk_idx.template get_ptr<uint32_t>(buffer, token_topk_idx));
+                const auto expert_idx = *kWorkspace.input.topk_idx.template get_ptr<uint32_t>(buffer, token_topk_idx);
                 assert(expert_idx == ~uint32_t{0} or expert_idx < kConfig.num_experts);
                 // Core 0 initializes every route's destination before publishing this epoch
                 if (core_idx == 0)
@@ -375,8 +375,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             // Ship route weights with indices to avoid per-route remote Scalar reads
             for (uint32_t slot_idx = lane_idx; slot_idx < num_send_tokens; slot_idx += kNumThreadsPerWarp) {
                 const uint32_t token_topk_idx = token_topk_idx_ptr[slot_idx];
-                // 输入由VF外的调用者逐轮更新，和控制字段一样使用全局可见的读取。
-                const uint32_t weight_bits = asc_ldcg(kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, token_topk_idx));
+                const uint32_t weight_bits = *kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, token_topk_idx);
                 asc_stcg((kLowLatency ? kWorkspace.fast_src_metadata : kWorkspace.src_token_metadata).get_ptr(
                     remote_base, kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, kLowLatency ? layout::kNumFastSrcSlotsPerExpert : 0)),
                     (static_cast<uint64_t>(weight_bits) << 32) | (kLowLatency ? layout::kRecordArrivalBit : 0) | token_topk_idx);

@@ -22,9 +22,9 @@ def estimate_offset(rows):
 
 
 class ClockAlign:
-    """组内所有 rank 以相同顺序调用 launch，操作在当前 stream 上排队。"""
+    """各rank同序调用launch；借用mailbox时由所有者提供Host all-gather。"""
 
-    def __init__(self, group, lead_us):
+    def __init__(self, group, lead_us, *, mailboxes=None, host_all_gather=None):
         import torch
         from .. import _C
 
@@ -33,17 +33,33 @@ class ClockAlign:
         self.group, self.lead_us = group, lead_us
         self.rank, self.world = group.rank(), group.size()
         device = torch.device('npu', torch.npu.current_device())
-        comm = group._get_backend(device).get_hccl_comm_name(self.rank)
-        self.mailboxes = _C.SymmBuffer(self.rank, self.world, comm, self.world * _C._clock_align_mailbox_bytes)
+        self.cpu_control = mailboxes is not None
+        self.host_all_gather = host_all_gather
+        if host_all_gather is not None and not self.cpu_control:
+            raise ValueError('Host clock gather requires borrowed mailboxes')
+        if self.cpu_control:
+            if host_all_gather is None:
+                raise ValueError('borrowed clock mailboxes require Host all-gather')
+            if (mailboxes.buffer.device != device or
+                    mailboxes.buffer.numel() != self.world * _C._clock_align_mailbox_bytes or
+                    len(mailboxes.buffer_ptrs) != self.world or
+                    mailboxes.buffer.data_ptr() != mailboxes.buffer_ptrs[self.rank]):
+                raise ValueError('borrowed clock mailboxes do not match the local rank and device')
+            self.mailboxes = mailboxes
+        else:
+            comm = group._get_backend(device).get_hccl_comm_name(self.rank)
+            self.mailboxes = _C.SymmBuffer(self.rank, self.world, comm, self.world * _C._clock_align_mailbox_bytes)
         self.samples = torch.empty((_C._clock_align_samples, 4), dtype=torch.int64, device=device)
         self.release = torch.empty(2, dtype=torch.int64, device=device)
         _C._clock_align_warmup()
 
     def _gather(self, values):
+        if self.cpu_control:
+            return self.host_all_gather(values)
         import torch
         import torch.distributed as dist
-
-        local = torch.tensor(values, dtype=torch.int64, device=self.samples.device)
+        device = self.samples.device
+        local = torch.tensor(values, dtype=torch.int64, device=device)
         peers = torch.empty((self.world * len(values),), dtype=local.dtype, device=local.device)
         dist.all_gather_into_tensor(peers, local, group=self.group)
         return peers.view(self.world, len(values)).cpu().tolist()
@@ -65,7 +81,10 @@ class ClockAlign:
             self.mailboxes.buffer.zero_()
             self.samples.zero_()
             torch.npu.current_stream().synchronize()
-            dist.barrier(self.group)
+            if self.cpu_control:
+                self._gather((0,))
+            else:
+                dist.barrier(self.group)
             _C._clock_align_sample(self.mailboxes, self.rank, self.samples)
             rows = self.samples.cpu().tolist()
             model = estimate_offset(rows)
@@ -80,7 +99,8 @@ class ClockAlign:
             # 对齐到 rank0 的整毫秒 tick，避免各 rank 单独选择 deadline。
             tick = 1000 * CYCLES_PER_US
             reference_cycle = ((ranks[0][1] + self.lead_us * CYCLES_PER_US + tick - 1) // tick) * tick
-            info.update(reference_cycle=reference_cycle, offset_cycles=offset, error_bound_cycles=error_bound,
+            control = 'tilexr-bootstrap' if self.cpu_control else 'hccl'
+            info.update(control_backend=control, reference_cycle=reference_cycle, offset_cycles=offset, error_bound_cycles=error_bound,
                         tick_cycles=tick)
             _C._clock_align_sleep_until(reference_cycle - offset, self.release)
 

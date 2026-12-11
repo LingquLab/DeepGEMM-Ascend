@@ -16,7 +16,7 @@ from megamoe_steps import ALIGN_MODES, StepRunner
 NAMES = ['dispatch', 'routed-linear1', 'routed-swiglu', 'routed-linear2',
          'shared-linear1', 'shared-swiglu', 'shared-linear2', 'combine']
 EXPECTED = {'dispatch': ['dispatch'], 'combine': ['combine'],
-            'dispatch-combine': ['dispatch', 'combine'], 'every': NAMES, 'at-first': ['dispatch']}
+            'dispatch-combine': ['dispatch', 'combine'], 'at-first': ['dispatch']}
 
 
 class Clock:

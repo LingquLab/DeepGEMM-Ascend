@@ -4,9 +4,33 @@
 #include <type_traits>
 
 #include <deep_gemm/common.hpp>
-#include <deep_gemm/ep64_dispatch/combine_layout.hpp>
 
 namespace deep_gemm::ep64_dispatch::layout {
+
+// The compact source record keeps bit 31 free for metadata arrival.
+constexpr uint32_t kReturnTokenBits = 12, kReturnRowBits = 17, kReturnBatch = 4;
+constexpr uint32_t kCompactRoute = 1u << (kReturnTokenBits + kReturnRowBits);
+constexpr uint32_t kReturnRowMask = (1u << kReturnRowBits) - 1;
+constexpr uint32_t kGroupedRows = 1u << 31;
+constexpr uint64_t kCombineSentinelU64 = ~uint64_t{0};
+constexpr uint16_t kCombineSentinelBF16 = 0xffffu;
+
+__aicore__ constexpr __attribute__((always_inline)) uint32_t return_batch_width(uint32_t num_tokens) {
+    return num_tokens >= 128 && num_tokens <= 512 ? kReturnBatch : 1u;
+}
+
+__aicore__ constexpr __attribute__((always_inline)) uint32_t pack_return_route(uint32_t token, uint32_t row) {
+    return kCompactRoute | token | (row << kReturnTokenBits);
+}
+
+__aicore__ constexpr __attribute__((always_inline)) uint32_t return_token(uint32_t route) {
+    return route & ((1u << kReturnTokenBits) - 1u);
+}
+
+template <uint32_t Width = kReturnBatch>
+__aicore__ constexpr __attribute__((always_inline)) uint32_t return_batch_rows(uint32_t offset, uint32_t remaining) {
+    return offset % Width ? 0 : (remaining < Width ? remaining : Width);
+}
 
 // Logical blocks keep the GM stride and task count independent of the MAD shape
 constexpr uint32_t BLOCK_M = 256, BLOCK_N = 256;

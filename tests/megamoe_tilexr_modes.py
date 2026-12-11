@@ -30,16 +30,6 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
     rank, world = group.rank(), group.size()
     shared_blocks = (tokens + 255) // 256 if shared else 0
 
-    def returns_for_launch():
-        if 'combine_banks' in state:
-            return state['combine_banks'][(int(state['retired_epoch'].item()) + 1) & 1]
-        return state['combine_input']
-
-    def previous_returns():
-        if 'combine_banks' in state:
-            return state['combine_banks'][int(state['retired_epoch'].item()) & 1]
-        return state['combine_input']
-
     def launch(which, output, urma, before=None):
         deep_gemm._C.fp8_fp4_mega_moe(output, *weights, *shared_weights, None, domain.handle,
             domain.handle.buffer_ptrs, rank, capacity, e, k, h, i, shared,
@@ -66,7 +56,8 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
                 raise ValueError('裁剪模式准备数据超过ring容量，不能重放已被覆盖的输入；需增大ring后再验证')
             if replay is not None:
                 replay['prepared'] = (reference, blocks)
-        returns = returns_for_launch()
+        returns = (state['combine_banks'][(int(state['retired_epoch'].item()) + 1) & 1]
+                   if 'combine_banks' in state else state['combine_input'])
         # Replay has no metadata producer to initialize arrival markers. Keep this outside the event.
         returns[:k * capacity].view(torch.uint8).fill_(255)
         shared_output = returns[k * capacity:k * capacity + (tokens if shared else 0)]
@@ -114,8 +105,11 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
             if shared and run_gmm:
                 state['progress'][2, 0, 0, 0] = min(shared_blocks * (h // 256), 32)
             # 补齐阶段使用下一bank，并保留本次GMM实际生成的shared输出。
-            shared_result = previous_returns()[k * capacity:k * capacity + tokens].clone() if shared and run_gmm else None
-            returns = returns_for_launch()
+            previous = (state['combine_banks'][int(state['retired_epoch'].item()) & 1]
+                        if 'combine_banks' in state else state['combine_input'])
+            shared_result = previous[k * capacity:k * capacity + tokens].clone() if shared and run_gmm else None
+            returns = (state['combine_banks'][(int(state['retired_epoch'].item()) + 1) & 1]
+                       if 'combine_banks' in state else state['combine_input'])
             returns[:k * capacity].view(torch.uint8).fill_(255)
             if shared_result is not None:
                 returns[k * capacity:k * capacity + tokens].copy_(shared_result)

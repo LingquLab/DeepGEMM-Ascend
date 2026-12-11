@@ -206,7 +206,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     const uint32_t thread_idx = threadIdx.x;
 #if defined(DEEP_GEMM_DISPATCH_TILEXR)
     const bool compact_return = kLowLatency && layout::return_batch_width(num_tokens) > 1;
-    const uint64_t return_bank = layout::combine_bank(asc_ldcg(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1);
+    const uint64_t return_bank = (asc_ldcg(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1) & 1ull;
 #else
     constexpr bool compact_return = false;
 #endif
@@ -414,9 +414,9 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                     // Reset this route before its producer can observe the record.
                     auto* returned = reinterpret_cast<__gm__ uint8_t*>(kWorkspace.combine_input.get_ptr(
                         buffer, return_bank * kWorkspace.combine_bank_elems + uint64_t{return_row} * kConfig.hidden));
-                    constexpr uint32_t stride = layout::sentinel_stride_bytes(kConfig.hidden);
+                    constexpr uint32_t stride = (kConfig.hidden * sizeof(uint16_t)) % 512 == 0 ? 512u : 32u;
                     for (uint32_t probe = 0; probe < kConfig.hidden * sizeof(uint16_t) / stride; ++probe)
-                        asc_stcg(reinterpret_cast<__gm__ uint64_t*>(returned + layout::sentinel_word_offset(kConfig.hidden, probe)),
+                        asc_stcg(reinterpret_cast<__gm__ uint64_t*>(returned + (probe + 1) * stride - sizeof(uint64_t)),
                                   layout::kCombineSentinelU64);
                     asc_threadfence();
                 }

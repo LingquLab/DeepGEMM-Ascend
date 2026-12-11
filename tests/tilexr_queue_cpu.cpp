@@ -108,8 +108,7 @@ static void test_sparse_checkpoint_and_nonblocking_drain(uint32_t initial) {
     }
     jetty.flush_stage(); jetty.commit();
     assert(f.shared.count == 1 && jetty.submitted_rows == 28);
-    auto drain = jetty.drain_state();
-    jetty.close();
+    auto drain = jetty.close();
     // Final reduction may overwrite all UB state while the captured drain waits.
     state = {}; scratch.fill(0);
     assert(!drain.poll_ready() && f.shared.tail == initial);
@@ -145,14 +144,13 @@ static void test_unsignaled_doorbells(uint32_t initial) {
         if (batch == 2) jetty.checkpoint_last_write();
         jetty.flush_stage(); jetty.commit();
         assert(f.shared.count == (batch == 2 ? 1u : 0u));
-        assert(jetty.has_uncheckpointed() == (batch != 2));
+        assert((static_cast<int32_t>(state.head - state.sq_end) > 0) == (batch != 2));
         f.shared.complete_to(initial + 2 * (batch + 1));
         assert(f.shared.produced == (batch == 2 ? 8u : 7u));
     }
     assert(jetty.submitted_rows == 24 && f.shared.head == initial + 6);
-    auto drain = jetty.drain_state();
+    auto drain = jetty.close();
     assert(drain.poll_ready() && f.shared.tail == initial + 6);
-    jetty.close();
 }
 static void append(tc::Jetty& jetty, uint32_t peer, const uint64_t* src) {
     jetty.state->head = jetty.write_at(jetty.state->head, peer, 0, src, sizeof(*src));
@@ -170,7 +168,7 @@ static void test_dispatch_retires_unsignaled_combine(uint32_t initial) {
     jetty.select_peer(9); jetty.begin_stage(state.head);
     append(jetty, 9, &value); append(jetty, 41, &value);
     jetty.flush_stage(); jetty.commit();
-    assert(jetty.has_uncheckpointed() && f.shared.count == 0);
+    assert((static_cast<int32_t>(state.head - state.sq_end) > 0) && f.shared.count == 0);
     // The following Dispatch WRITE is the first signaled WQE on the shared SQ.
     f.shared.complete_to(initial + 3);
     assert(writer.post_contiguous_batch(f.channel(9), 0, 128,
@@ -178,7 +176,7 @@ static void test_dispatch_retires_unsignaled_combine(uint32_t initial) {
     assert(f.shared.tail == initial + 3 && f.shared.cq_tail == 8);
     jetty.select_peer(41);
     assert(state.head == initial + 3 && state.sq_end == initial + 3);
-    assert(!jetty.has_uncheckpointed());
+    assert(!(static_cast<int32_t>(state.head - state.sq_end) > 0));
     jetty.begin_stage(state.head); append(jetty, 41, &value); submit(jetty);
     f.shared.complete_to(initial + 4);
     assert(jetty.poll() == initial + 4 && jetty.submitted_rows == 3);

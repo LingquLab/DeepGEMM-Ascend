@@ -56,7 +56,7 @@ public:
         const bool same = queue_ != nullptr && same_queue(peer);
         if (queue_ != nullptr && !same) {
             assert(state->head == state->committed_head);
-            assert(!has_uncheckpointed());
+            assert(static_cast<int32_t>(state->head - state->sq_end) <= 0);
             poll();
         }
         const auto d = &peers_[peer];
@@ -107,12 +107,6 @@ public:
         state->sq_end = state->head;
         stage_signaled_ = true;
     }
-    __aicore__ bool has_uncheckpointed() const {
-        return static_cast<int32_t>(state->head - state->sq_end) > 0;
-    }
-    __aicore__ bool needs_checkpoint(uint32_t reserve) const {
-        return state->head - state->start_head + reserve + 4 >= state->sq_depth;
-    }
     __aicore__ void flush_stage() {
         asc_sync_data_barrier(DSB_UB);
         notify<PIPE_S, PIPE_MTE3>(kWqeReady);
@@ -142,10 +136,6 @@ public:
         stage_signaled_ = false;
         state->committed_head = state->head;
     }
-    __aicore__ DrainState drain_state() const {
-        assert(!has_uncheckpointed());
-        return {info_, peer_, qp_, state->sq_end};
-    }
     __aicore__ uint32_t poll() {
         if (state->sq_completed != state->sq_end) {
             const auto status = unified_poll_until(info_, peer_, qp_, state->sq_end);
@@ -154,6 +144,10 @@ public:
         }
         return state->sq_completed;
     }
-    __aicore__ void close() { wait<PIPE_MTE3, PIPE_S>(kWqeDone); }
+    __aicore__ DrainState close() {
+        wait<PIPE_MTE3, PIPE_S>(kWqeDone);
+        assert(static_cast<int32_t>(state->head - state->sq_end) <= 0);
+        return {info_, peer_, qp_, state->sq_end};
+    }
 };
 }

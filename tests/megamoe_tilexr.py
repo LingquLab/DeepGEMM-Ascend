@@ -123,6 +123,16 @@ def validate_topology(world, local_ranks, dispatch_urma):
         raise ValueError('TileXR URMA Dispatch支持EP16/64；单机EP8使用MTE')
 
 
+def tilexr_combine_port_policy(world, ports='auto'):
+    """共享QP前缀与原生端口/AIV选择一致；不改变Combine后端auto策略。"""
+    if world not in (16, 64) or ports not in ('auto', '6', '6+2'):
+        raise ValueError('TileXR URMA Combine需要EP16/64与auto/6/6+2端口策略')
+    mixed = ports == '6+2' or (ports == 'auto' and world == 64)
+    return dict(requested=ports, port_mode=8 if mixed else 6, qp_count=world + 32,
+                six_port_qps=world + (24 if mixed else 32), two_port_qps=8 if mixed else 0,
+                endpoint_widths=[6, 2] if mixed else [6])
+
+
 def validate(args, parser):
     if not args.tilexr_source or not args.tilexr_install:
         parser.error('TileXR 后端需要 --tilexr-source 和 --tilexr-install')
@@ -130,8 +140,8 @@ def validate(args, parser):
     from megamoe_tilexr_modes import MODES
     modes = MODES
     if (args.op_mode not in modes or args.combine_policy not in policies or
-            args.urma_ports != 'auto' or args.profile_timer or args.rms_norm or args.out_dtype != 'bfloat16'):
-        parser.error('TileXR需要支持的op-mode/BF16；不支持profile-timer、端点选择或RMSNorm')
+            args.profile_timer or args.rms_norm or args.out_dtype != 'bfloat16'):
+        parser.error('TileXR需要支持的op-mode/BF16；不支持profile-timer或RMSNorm')
     if args.align_mode != 'at-first':
         parser.error('TileXR各op-mode是单次融合launch，clock仅支持at-first；every暂不支持')
     if args.samples_dir is None:
@@ -207,6 +217,13 @@ def verify_dispatch_modes(args, output):
                     record.get('validation_control') != ('hccl' if args.comm_backend == 'hccl' else 'tilexr-bootstrap') or
                     record.get('combine') != (('native-urma-v0' if args.comm_backend == 'hccl' else 'tilexr-urma-v0') if use_urma else 'mte')):
                 raise RuntimeError(f'TileXR裁剪结果来源不一致: {path}')
+            if args.comm_backend == 'tilexr' and use_urma:
+                expected = tilexr_combine_port_policy(world, getattr(args, 'urma_ports', 'auto'))
+                transport = record.get('transport_info') or {}
+                if (any(transport.get(k) != value for k, value in expected.items()) or
+                        transport.get('completion_policy') != 'batch-ordered-cqe-sq-frontier' or
+                        transport.get('protocol_version') != 2):
+                    raise RuntimeError(f'TileXR端口或完成协议记录不匹配: {path}')
             if args.op_mode == 'full':
                 valid = all(record[k] == 'PASS' for k in ('finite_output', 'repeated_output', 'expert_counts'))
                 if use_urma:

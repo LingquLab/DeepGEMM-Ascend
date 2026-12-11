@@ -1672,7 +1672,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #if DEEP_GEMM_COMBINE_TILEXR
     ep64_dispatch::tilexr_combine::Jetty jetty(
         jetty_state, ub_ptr<uint8_t>(1, 1, wqe_addr).ptr(),
-        reinterpret_cast<__gm__ ep64_dispatch::TileXRChannel*>(urma_channels), rank_idx, core_idx);
+        reinterpret_cast<__gm__ ep64_dispatch::TileXRChannel*>(urma_channels), rank_idx, core_idx,
+        kConfig.num_ranks, DEEP_GEMM_COMBINE_URMA_PORT_MODE);
 #else
     static_assert(aligned(static_cast<uint32_t>(sizeof(JettyState)), kDataBlockBytes) <= layout::kJettyCacheBytesPerCore);
     const auto jetty_cache_gm = kWorkspace.urma_jetty_cache.get_ptr(buffer, static_cast<uint64_t>(core_idx) * layout::kJettyCacheBytesPerCore);

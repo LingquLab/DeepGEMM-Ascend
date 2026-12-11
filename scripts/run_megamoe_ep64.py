@@ -482,7 +482,7 @@ def main():
             parser.error(str(error))
         modes = MODES
         policies = ('auto', 'mte', 'urma-v0')
-        if (restricted or args.op_mode not in modes or args.combine_policy not in policies or args.urma_ports != 'auto'):
+        if (restricted or args.op_mode not in modes or args.combine_policy not in policies):
             parser.error('TileXR后端需要普通SSH入口、支持的op-mode和Combine策略')
         if args.align_mode != 'at-first':
             parser.error('TileXR七模式都是单次融合launch，clock仅支持at-first；every暂不支持')

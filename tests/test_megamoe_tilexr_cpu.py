@@ -13,10 +13,58 @@ from unittest.mock import patch
 from types import SimpleNamespace
 from types import ModuleType
 
-from megamoe_tilexr import check_install, verify_dispatch_modes, dispatch_combine_policy, validate_topology
+from megamoe_tilexr import check_install, verify_dispatch_modes, dispatch_combine_policy, validate_topology, tilexr_combine_port_policy
 
 
 class TileXRContract(unittest.TestCase):
+    def test_combine_port_policy_preserves_lane_counts_and_explicit_override(self):
+        for world, ports, mode, six, two in ((16,'auto',6,48,0),(16,'6',6,48,0),(16,'6+2',8,40,8),
+                                            (64,'auto',8,88,8),(64,'6',6,96,0),(64,'6+2',8,88,8)):
+            with self.subTest(world=world,ports=ports):
+                policy=tilexr_combine_port_policy(world,ports)
+                self.assertEqual((policy['port_mode'],policy['six_port_qps'],policy['two_port_qps']),(mode,six,two))
+                self.assertEqual(policy['qp_count'],six+two)
+        for world, ports in ((8,'auto'),(32,'auto'),(16,'2')):
+            with self.assertRaises(ValueError):tilexr_combine_port_policy(world,ports)
+
+    def test_old_host_extension_is_rejected_before_creating_a_domain(self):
+        from megamoe_tilexr_dispatch import DispatchDomain
+        group=SimpleNamespace(size=lambda:16)
+        with patch.dict(sys.modules,{'deep_gemm':SimpleNamespace(_C=SimpleNamespace()),'torch':SimpleNamespace()}):
+            with self.assertRaisesRegex(RuntimeError,'重建'):
+                DispatchDomain(group,Path('/missing'),Path('/missing'),(),60,True)
+
+    def test_comparison_rejects_unmatched_transport_configuration(self):
+        args=SimpleNamespace(hosts=['node0','node1'],num_processes=8,num_tokens=[32],low_latency=True,
+            comm_backend='tilexr',combine_policy='urma-v0',urma_ports='6',op_mode='full',tilexr_rounds=3)
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            for rank in range(16):
+                node=root/f'node{rank//8:02d}';node.mkdir(exist_ok=True)
+                transport=dict(tilexr_combine_port_policy(16,'6'),completion_policy='batch-ordered-cqe-sq-frontier',protocol_version=2)
+                row=dict(rank=rank,world_size=16,tokens_per_rank=32,op_mode='full',rounds=3,
+                    cleanup_completed=True,validation_control='tilexr-bootstrap',dispatch='tilexr-mte',
+                    combine='tilexr-urma-v0',finite_output='PASS',repeated_output='PASS',expert_counts='PASS',
+                    mte_combine_reference='PASS',transport_info=transport,clock_align=False)
+                (node/f'rank{rank:04d}_tilexr_dispatch.json').write_text(json.dumps([row]))
+            verify_dispatch_modes(args,root)
+            file=root/'node00/rank0000_tilexr_dispatch.json';[row]=json.loads(file.read_text())
+            row['transport_info']['six_port_qps']=16
+            file.write_text(json.dumps([row]))
+            with self.assertRaisesRegex(RuntimeError,'端口或完成协议'):
+                verify_dispatch_modes(args,root)
+
+    def test_explicit_ports_reach_resource_checks_for_both_dispatch_paths(self):
+        runner=Path(__file__).resolve().parents[1]/'scripts/run_megamoe_ep64.py'
+        for dispatch in ([],['--dispatch-urma-write']):
+            for ports in ('6','6+2'):
+                result=subprocess.run([sys.executable,str(runner),'--comm-backend','tilexr',*dispatch,
+                    '--combine-policy','urma-v0','--urma-ports',ports,'--op-mode','full','--LL','1',
+                    '--tilexr-source',str(runner.parent.resolve()),'--tilexr-install',str(runner.parent.resolve()),
+                    '--hosts','same-node','same-node'],text=True,capture_output=True)
+                self.assertEqual(result.returncode,2)
+                self.assertIn('check host list',result.stderr)
+
     def test_supported_topologies_and_transport_are_checked_before_domain_init(self):
         for world, urma in ((8, False), (16, False), (16, True), (64, False), (64, True)):
             with self.subTest(world=world, urma=urma):

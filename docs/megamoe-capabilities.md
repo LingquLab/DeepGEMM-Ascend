@@ -2,7 +2,7 @@
 
 仅按“原生旧入口 / TileXR”分列，MTE/URMA是参数组合。TileXR列中，**当前候选已实机验证**加粗，*已实现但未完成当前匹配实测*使用斜体；不支持保持普通字体。历史记录单列说明，不能代替新入口的验证。
 
-性能差距已通过[端口与完成协议两轮16p对照定位](megamoe/pr3-perf-diagnosis-20261211.md)：默认Combine落在2口QP且逐WRITE请求有序CQE；6口＋批次末尾CQE/SQ frontier诊断候选已完成四档T1实测。候选尚未替换PR默认实现，下面正式性能表仍保留当前实现结果，不将诊断候选扩为全能力矩阵通过。
+性能差距已通过[端口与完成协议两轮16p对照定位](megamoe/pr3-perf-diagnosis-20261211.md)。代码现已接入匹配端口及批次末尾CQE/SQ frontier回收，先发布再做实机回归。28项Python CPU检查通过；修复版正式实测未完成，下表已测范围和性能数值属于历史候选，不将四档诊断数据扩为新代码全矩阵通过。
 
 本轮又完成相同Dispatch路径的四组对照：**原生与TileXR均为MTE Dispatch＋URMA v0 Combine，16p六BS×timer0/1、clock1/at-first，各侧60轮，输出指纹及收尾通过**。队列写者、CQE策略与端口布局仍有区别，见[同路径性能报告](megamoe/pr3-16p-mte-urma-full-20261211.md)；下方full性能列更新为这组数据。
 
@@ -36,7 +36,7 @@
 | `--combine-policy urma-v0` | 原full/no-dispatch保留Hcomm队列 | **MTE/URMA Dispatch的full六BS/T0/T1，以及此前URMA no-dispatch128通过**；*其他模式未完成匹配验证*；关闭Combine的模式只在区间外准备使用该policy |
 | `--combine-policy auto` | 原EP/形状策略保留 | *保留原选择逻辑，EP16选MTE，不固定URMA v0；本轮未单独测试auto* |
 | 关闭通信阶段时的policy | 新增裁剪也跳过相应阶段 | **关闭的阶段不在被测kernel发送payload**；准备、验证与clock仍可在event外通信 |
-| `--urma-ports 6/6+2` | 原full/no-dispatch支持 | 不支持；只接受auto |
+| `--urma-ports auto/6/6+2` | 原full/no-dispatch支持，原生auto逻辑保留 | *已实现，修复版未测：运行时核对QP配置，EP16 auto为6口、EP64 auto为6+2；显式覆盖用于full/no-dispatch，6+2保留原AIV端口选择* |
 | POD Union/V5 | 原full已有范围 | 不支持；不将原策略选中的V5静默降级为v0 |
 | EP8/16/64 | 原full/no-dispatch保留原有支持范围 | **EP16保留上述有限用例实测**；*EP8 MTE和EP64 MTE/URMA已按实际rank数适配，CPU检查通过，C++/设备编译及实机未测*；不支持EP8 URMA Dispatch |
 | EP32、LL0、RMSNorm/FP32输出 | 原full/no-dispatch保留原有支持范围 | 不支持；统一阶段入口仍限定LL1、BF16 |

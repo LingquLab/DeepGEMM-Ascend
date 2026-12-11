@@ -77,6 +77,7 @@ struct SymmBuffer {
     const bool dispatch_urma_write;
     uint64_t* tilexr_channels = nullptr;
     uint64_t* tilexr_combine_channels = nullptr;
+    uint32_t tilexr_combine_port_mode = 6;
     std::string tilexr_include;
 
     // 借用TileXR域和队列表；Python owner必须持有到同步和所有Tensor视图释放之后。
@@ -414,7 +415,8 @@ static void fp8_fp4_mega_moe(
         .urma_channels = combine_urma ? (handle.tilexr_combine_channels != nullptr ?
             handle.tilexr_combine_channels : handle.allocation->urma->device_channels) : nullptr,
         .urma_rows = combine_urma ? handle.combine_urma_rows.data_ptr<int32_t>() : nullptr,
-        .urma_port_mode = combine_urma and handle.tilexr_combine_channels == nullptr ? handle.allocation->urma->port_mode : 0,
+        .urma_port_mode = combine_urma ? (handle.tilexr_combine_channels != nullptr ?
+            handle.tilexr_combine_port_mode : handle.allocation->urma->port_mode) : 0,
         .before_launch = before_launch,
         .no_dispatch = no_dispatch or mode_index == 2 or mode_index == 4 or mode_index == 6,
         .tilexr_op_mode = mode_index,
@@ -437,6 +439,7 @@ static void fp8_fp4_mega_moe(
 
 static void register_apis(py::module_& m) {
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
+    m.attr("_tilexr_combine_protocol_version") = 2;
     m.def("_tilexr_dispatch_domain", &deep_gemm::tilexr_dispatch_domain);
     m.def("_tilexr_mte_domain", &deep_gemm::tilexr_mte_domain);
     m.def("_tilexr_dispatch_buffer", [](uint32_t rank, const std::vector<int64_t>& peers, int64_t bytes,
@@ -449,6 +452,7 @@ static void register_apis(py::module_& m) {
              py::arg("dispatch_urma_write") = false)
         .def_readonly("buffer", &SymmBuffer::buffer)
         .def_readonly("combine_urma_rows", &SymmBuffer::combine_urma_rows)
+        .def_readwrite("tilexr_combine_port_mode", &SymmBuffer::tilexr_combine_port_mode)
         .def_readonly("dispatch_urma_write", &SymmBuffer::dispatch_urma_write)
         .def("prepare_combine_urma", &SymmBuffer::prepare_combine_urma,
              py::arg("rank_hosts") = std::vector<uint32_t>{}, py::arg("port_mode") = 0)

@@ -39,6 +39,24 @@ static void test_lanes_and_tables() {
     }
 }
 
+static void test_tilexr_owner_qp_permutation() {
+    for (uint32_t world : {16u, 64u})
+        for (uint32_t mode : {0u, 6u, 8u})
+            for (uint32_t rank = 0; rank < world; ++rank) {
+                std::array<bool, 32> used{};
+                uint32_t two_port = 0;
+                for (uint32_t core = 0; core < 32; ++core) {
+                    const auto slot = tilexr_combine_qp_slot(core, rank, world, mode);
+                    assert(slot < 32 && !used[slot]);
+                    used[slot] = true;
+                    const bool mixed = combine_num_lanes(world, mode) == 2;
+                    assert((mixed && slot >= 24) == (combine_lane(core, rank, world, mode) == 1));
+                    two_port += mixed && slot >= 24;
+                }
+                assert(two_port == (combine_num_lanes(world, mode) == 2 ? 8u : 0u));
+            }
+}
+
 // The two previously analysed balanced cases retain the same row ownership.
 static void test_balanced_rows(uint32_t world, uint32_t tokens, uint32_t mode = 0) {
     const uint32_t source_rows = tokens * 6 / 384;
@@ -73,6 +91,7 @@ static void test_balanced_rows(uint32_t world, uint32_t tokens, uint32_t mode = 
 
 int main() {
     test_lanes_and_tables();
+    test_tilexr_owner_qp_permutation();
     for (uint32_t world: {8u, 16u, 32u, 64u}) {
         assert(combine_num_lanes(world, 6) == 1);
         assert(combine_num_lanes(world, 8) == 2);

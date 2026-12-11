@@ -1590,7 +1590,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     // Pull SF             3  align(H/32, 32)
     // Peer offsets        1  num_ranks * 8
     // Progress delta      1  32: [1, 0, ..., 0] for atomic publication
-    // URMA scratch        1  optional batched Dispatch workspace
+    // URMA scratch        1  batched/peer-owner Dispatch workspace
     // Push tokens         3  H * 2
     // Early reduce        2  Remaining UB, rounded down to whole vectors
     // Without early reduction, push expands into available UB up to kNumPushStages
@@ -1615,7 +1615,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr ub_ptr<uint32_t> ub_progress_delta(1, kNumUBAlignmentBytes / sizeof(uint32_t), aligned(ub_offsets.offset(1), kNumUBAlignmentBytes));
     constexpr uint32_t writer_workspace = ub_progress_delta.offset(1);
     constexpr uint32_t comm_workspace_end = writer_workspace +
-        (kWorkspace.dispatch_urma_write_batched ? urma::kDispatchWriteWorkspaceBytes : 0);
+        ((kWorkspace.dispatch_urma_write_batched or kWorkspace.dispatch_urma_write_peer_owner)
+            ? urma::kDispatchWriteWorkspaceBytes : 0);
     constexpr auto priority_pack_token = kCanPackTwoRows ? ub_pull_token[kNumPullStages] :
         ub_ptr<float8_e4m3_t>(1, kConfig.hidden, comm_workspace_end);
     constexpr auto priority_pack_sf = kCanPackTwoRows ? ub_pull_sf[kNumPullStages] :

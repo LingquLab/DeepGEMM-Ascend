@@ -2,6 +2,8 @@
 
 仅按“原生旧入口 / TileXR”分列，MTE/URMA是参数组合。TileXR列中，**当前候选已实机验证**加粗，*已实现但未完成当前匹配实测*使用斜体；不支持保持普通字体。历史记录单列说明，不能代替新入口的验证。
 
+性能差距已通过[端口与完成协议两轮16p对照定位](megamoe/pr3-perf-diagnosis-20261211.md)：默认Combine落在2口QP且逐WRITE请求有序CQE；6口＋批次末尾CQE/SQ frontier诊断候选已完成四档T1实测。候选尚未替换PR默认实现，下面正式性能表仍保留当前实现结果，不将诊断候选扩为全能力矩阵通过。
+
 本轮又完成相同Dispatch路径的四组对照：**原生与TileXR均为MTE Dispatch＋URMA v0 Combine，16p六BS×timer0/1、clock1/at-first，各侧60轮，输出指纹及收尾通过**。队列写者、CQE策略与端口布局仍有区别，见[同路径性能报告](megamoe/pr3-16p-mte-urma-full-20261211.md)；下方full性能列更新为这组数据。
 
 2026-12-11此前新增22/23双机16p full四组正式复测：PR1 MTE Dispatch＋URMA Combine，对比PR3 URMA Dispatch＋URMA Combine；六BS×timer0/1、clock1/at-first均通过，逐rank输出指纹一致。Dispatch及队列配置不同，不能当作纯通信域开销，见[本轮完整参数与性能](megamoe/pr3-16p-urma-full-20261211.md)。其余单元格保留原验证范围。

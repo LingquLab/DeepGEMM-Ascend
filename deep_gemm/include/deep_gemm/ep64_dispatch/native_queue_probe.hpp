@@ -5,9 +5,13 @@
 
 namespace deep_gemm::ep64_dispatch {
 
+inline constexpr AscendC::UrmaWqeEntry kProbeDataConfig{5U, 0U, 0U, 1U, 0U};
+inline constexpr AscendC::UrmaWqeEntry kProbeReadyConfig{6U, 0U, 0U, 1U, 0U};
+
 // 临时只读探针：不提交WQE，正常返回原生writer准入条件。
 template <int = 0>
-__global__ __mix__(0, 1) void native_queue_probe_impl(__gm__ int64_t* output, __gm__ uint64_t* channels) {
+__global__ __mix__(0, 1) void native_queue_probe_impl(__gm__ int64_t* output, __gm__ uint64_t* channels,
+                                                   __gm__ uint8_t* local, uint32_t rank) {
     asc_init();
     const auto index = static_cast<uint32_t>(block_idx);
     auto row = output + index * 24;
@@ -58,6 +62,17 @@ __global__ __mix__(0, 1) void native_queue_probe_impl(__gm__ int64_t* output, __
         reinterpret_cast<__gm__ uint8_t*>(remote.addr));
     asc_store_dev(row + 18, static_cast<int64_t>(explicit_address.channelHandle != 0));
     asc_store_dev(row + 19, static_cast<int64_t>(remote.addr != 0 and remote.size != 0));
+    const auto source = local + 16384 + index * 8192;
+    const auto destination = remote.addr + 131072 + rank * 8192;
+    const AscendC::BufDesc sources[]{{source, 64}, {source + 64, 5120}, {source + 5184, 320}};
+    const auto payload = comm.WriteNbi<kProbeDataConfig>(implicit,
+        reinterpret_cast<__gm__ uint8_t*>(destination), sources, 3);
+    asc_store_dev(row + 21, static_cast<int64_t>(payload));
+    if (payload != 0) return;
+    const auto ready = comm.WriteNbi<kProbeReadyConfig>(implicit,
+        reinterpret_cast<__gm__ uint8_t*>(destination + 6144), source + 5504, uint32_t{8});
+    asc_store_dev(row + 22, static_cast<int64_t>(ready));
+    asc_store_dev(row + 23, static_cast<int64_t>(implicit.cursor.preSqCnt));
 }
 
 } // namespace deep_gemm::ep64_dispatch

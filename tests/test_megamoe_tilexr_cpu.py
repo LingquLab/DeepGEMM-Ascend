@@ -253,9 +253,18 @@ class TileXRContract(unittest.TestCase):
             record = export_trace(Trace(array), root / 'combine.npy', 'combine')
             self.assertTrue(record['complete'])
             self.assertEqual(record['stage_exclusion'], 'PASS')
-            array[0, 1, 2] = 5
-            with self.assertRaisesRegex(AssertionError, '被裁剪阶段'):
-                export_trace(Trace(array), root / 'invalid.npy', 'combine')
+            for mode in ('dispatch', 'combine', 'dispatch-combine'):
+                for event in (4, 5, 6, 7, 8, 11, 12, 18, 19, 21, 22, 24, 48, 49, 50, 51, 60):
+                    with self.subTest(mode=mode, event=event):
+                        array[:, 1, 2] = event
+                        with self.assertRaisesRegex(AssertionError, '被裁剪阶段'):
+                            export_trace(Trace(array), root / 'invalid.npy', mode)
+                for event in (20, 23):
+                    array[:, 1, 2] = event
+                    export_trace(Trace(array), root / f'{mode}-{event}.npy', mode)
+            for event in (7, 60):
+                array[:, 1, 2] = event
+                export_trace(Trace(array), root / f'no-dispatch-{event}.npy', 'no-dispatch')
 
     def test_mode_results_cannot_claim_a_different_stage_or_skip_a_rank(self):
         with TemporaryDirectory() as tmp:

@@ -2,6 +2,8 @@
 
 本指南用于双机各8卡、EP16：TileXR负责通信域和peer-memory，选择URMA时也持有SQ/CQ；DeepGEMM执行MTE或迁移的URMA Dispatch、GMM及Combine。支持七种阶段组合，包括仅运行非通信计算的`no-dispatch-combine`。建议先以BS32、timer0/clock0确认正确性，再按能力矩阵开启打点。
 
+当前统一验证入口只核对最终输出；URMA 行数及 URMA/Memory buffer 等中间产物不参与数据正确性校验。裁剪模式在计时区间外补齐缺失阶段后检查最终输出，具体范围见[校验说明](pr5-queue-fix.md)。
+
 入口已补充每机8卡的EP8/16/64拓扑：EP8使用MTE，URMA Dispatch接受EP16/64。PR3 历史布局将 Dispatch 和 Combine 分到不同 QP 区间；PR5 已改为 64 个 shared QP 加 7 个 FullMesh QP，两阶段按目的 rank 共用发送 owner。PR5 的队列与 ready 地址修复、构建要求和验证范围见[修复记录](pr5-queue-fix.md)。当前 PR5 仅完成 CPU 回归，尚未完成 CANN/设备编译和实机验收；下文历史 16p 结果不适用于 PR5。绿区因资源占用已暂停，不能据本文自动恢复测试。
 
 **a5-31-22/23的16p full已跑通**：2026-12-08，BS32、URMA Dispatch＋URMA Combine、三轮功能校验、timer0/clock0，16rank全部通过且前后空闲。已部署的主机可直接使用“首次运行”中的命令和现成`env-bind.sh`，无需重新clone、构建或覆盖环境文件。

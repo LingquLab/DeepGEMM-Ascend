@@ -729,8 +729,11 @@ if __name__ == '__main__':
     parser.add_argument('--tilexr-source', type=Path, help='TileXR PR268 源码目录，所有节点路径一致')
     parser.add_argument('--tilexr-install', type=Path, help='与当前 DeepGEMM 头文件匹配的 TileXR 安装目录')
     parser.add_argument('--tilexr-domain', type=int, default=40, help='TileXR 起始通信域，默认40，各配置递增')
-    parser.add_argument('--tilexr-rounds', type=int, default=3, help='TileXR 复用校验轮数，默认3，至少3')
+    parser.add_argument('--tilexr-rounds', type=int, default=3, help='TileXR及原生EP8 URMA复用校验轮数，默认3，至少3')
     args = parser.parse_args()
+    if (args.comm_backend == 'hccl' and args.dispatch_urma_write and
+            int(os.environ.get('WORLD_SIZE', '1')) * args.num_processes == 8 and args.tilexr_rounds < 3):
+        parser.error('原生EP8 URMA重复输出校验需要--tilexr-rounds至少3轮')
     if args.comm_backend == 'tilexr':
         from megamoe_tilexr import validate
         validate(args, parser)

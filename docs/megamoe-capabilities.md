@@ -2,6 +2,8 @@
 
 仅按“原生旧入口 / TileXR”分列，MTE/URMA是参数组合。TileXR列中，**当前候选已实机验证**加粗，*已实现但未完成当前匹配实测*使用斜体；不支持保持普通字体。历史记录单列说明，不能代替新入口的验证。
 
+单机EP8专项：`9f82471`加绿区本地CANN兼容补丁，在63号容器设备0–7完成TileXR MTE/MTE、原生URMA/MTE、TileXR和原生双URMA的BS32三轮精确校验。双URMA full完成六BS、timer0/clock0的ABBA对照，TileXR P50高2.5%–10.7%；原生EP8双URMA是本分支新增入口，不属于原生旧API。详细边界见[单机验证](pr3/ep8-green63-validation.md)和[性能报告](megamoe/pr3-ep8-full-20261212.md)；下方16p结果不据此扩大范围。
+
 当前修正`20f89ab`针对无GMM调用的块数清理竞态：所有AIC在会合前缓存清理范围，之后core 0才可清零共享块数。**原失败BS512/T0、BS512/T1及full BS128/T0均完成16p三轮基础校验和10预热＋30正式，progress归零、原生参考SHA及前后空闲检查通过**；六BS正式配对已严格验收4/12项，其他项继续采样。下方`74c0eca`的full正式数据和既有局部通过记录保留固定版本范围，不能代替新候选的全矩阵回归。此前输入缓存和发布协议试验均已撤回；不将原生新增裁剪失败等同于PR1已有full旧API失败。
 
 性能差距已通过[端口与完成协议两轮16p对照定位](megamoe/pr3-perf-diagnosis-20261211.md)。代码现已接入匹配端口及批次末尾CQE/SQ frontier回收，先发布再做实机回归。28项Python CPU、C++QP排列与4项设备头编译检查通过；74c0eca五项16p full冒烟通过，MTE/MTE、URMA6、URMA6+2三套正式ABBA已完成。full行已更新为三套修复后数据，其他行历史范围不扩为新代码全矩阵通过。
@@ -38,7 +40,7 @@
 | 关闭通信阶段时的policy | 新增裁剪也跳过相应阶段 | **关闭的阶段不在被测kernel发送payload**；准备、验证与clock仍可在event外通信 |
 | `--urma-ports auto/6/6+2` | **full显式6/6+2六BS/T0/T1/C1正式通过**，原生auto逻辑保留 | **full显式6/6+2六BS/T0/T1/C1正式通过；EP16 auto端口6的BS32/T0冒烟通过**；*no-dispatch显式覆盖、EP64未测；auto后端策略未改* |
 | POD Union/V5 | 原full已有范围 | 不支持；不将原策略选中的V5静默降级为v0 |
-| EP8/16/64 | 原full/no-dispatch保留原有支持范围 | **EP16保留上述有限用例实测**；*EP8 MTE和EP64 MTE/URMA已按实际rank数适配，CPU检查通过，C++/设备编译及实机未测*；不支持EP8 URMA Dispatch |
+| EP8/16/64 | 原full/no-dispatch保留原有支持范围；新增EP8双URMA full实测见上方专项 | **EP16保留上述有限用例实测；EP8 MTE/MTE及双URMA full通过上述有限用例**；*EP64 MTE/URMA已按实际rank数适配，设备回归未完成* |
 | EP32、LL0、RMSNorm/FP32输出 | 原full/no-dispatch保留原有支持范围 | 不支持；统一阶段入口仍限定LL1、BF16 |
 | H5120/I2304、E384/topk6/shared1、clamp10、balanced | 原入口保留 | **本轮七项用例均采用该配置** |
 | BS32～1024 | 原有范围保留 | **full五套配置及以下非full六BS×T0/T1/C1配对通过：MTE：no-combine、no-dispatch；URMA6：no-combine、no-dispatch**；其他未完成组合不扩大范围 |

@@ -6,7 +6,7 @@
 
 已接入[端口与完成协议修复](../megamoe/pr3-perf-diagnosis-20261211.md)：URMA Combine使用批次末尾有序CQE及SQ frontier回收；端口支持`--urma-ports auto/6/6+2`。TileXR端口auto在EP8/16选择6口、EP64选择6+2，`--combine-policy auto`继续沿用原来的后端选择逻辑。EP8当前仅开放auto/6，6+2尚未验证。
 
-入口支持每机8卡的EP8/16/64拓扑。EP8 的 MTE/MTE 与显式 URMA/URMA 已在绿区63完成BS32、三轮功能验证，每rank的168行URMA传输与路由推导一致，并通过MTE Combine精确对拍，见[单机8p验证记录](ep8-green63-validation.md)。这组实测固定在`6f3c6e2`，早于当前端口与批次完成协议；与最新PR3集成后的设备回归尚未完成，不能将旧结果描述为新协议已通过。
+入口支持每机8卡的EP8/16/64拓扑。绿区63的EP8已在`9f82471`完成当前端口与批次完成协议下的四模式BS32三轮校验，原生Hcomm与TileXR双URMA输出精确一致，每rank实际Combine传输168行，见[单机8p验证记录](ep8-green63-validation.md)。双URMA full另完成BS32–1024、timer0/clock0的ABBA性能对照，TileXR P50高2.5%–10.7%，P95差异及完整边界见[性能报告](../megamoe/pr3-ep8-full-20261212.md)。
 
 本次在实机回归前先发布代码、诊断数据和矩阵状态。28项Python CPU、C++QP排列及4项设备头编译检查通过；74c0eca五项16p full冒烟已通过。MTE Dispatch下MTE/MTE、URMA6、URMA6+2三套六BS/T0/T1/C1正式ABBA已完成，见[新正式报告](../megamoe/pr3-full-fixed-16p-20261211.md)。URMA Dispatch＋MTE/URMA6两套full六BS×T0/T1/C1也已验收通过；非full矩阵继续补测。原生16p无URMA Dispatch旧入口，不同Dispatch对比仅作路径参考，先前诊断数据未替代新候选回归。运行时会查询并核对6口/2口QP数量，结果记录完成协议与端口配置，缺少匹配信息时拒绝验收。
 
@@ -30,7 +30,7 @@ peer映射和clock借用区按实际rank数构造；URMA Dispatch使用QP `0..wo
 
 ## 依赖与准备
 
-- 每台Ascend950/A5主机使用设备0–7，LL1、BF16；本指南命令仍以已验证的EP16为例。EP8/64拓扑已实现未实测；跨机须有相互可达的SSH、控制网络及可用的跨机UDMA链路。
+- 每台Ascend950/A5主机使用设备0–7，LL1、BF16输出；本指南命令仍以已验证的EP16为例。EP8单机full验证见上方专门记录，EP64尚未完成本分支设备验证；跨机须有相互可达的SSH、控制网络及可用的跨机UDMA链路。
 - 两端准备兼容的CANN 9.3开发环境、驱动、Python、PyTorch和torch_npu。Host扩展构建需要支持C++20和`<format>`的编译器、pybind11及Deep-JIT所需的elfutils开发文件。
 - 使用匹配的[TileXR PR268](https://github.com/LingquLab/TileXR/pull/268)源码和通信库；本轮部署沿用固定源码`365cb557d05ffa9d94e5d04b41596d08a3df0385`。适配镜像了内部通信布局，不保证任意TileXR版本兼容。
 - 统一验证控制复用该SDK的`HostAllGatherTimeout`；365cb尚未在公共头声明此入口，当前Linux AArch64适配绑定其已验证C++导出符号。升级SDK时须核对原型与导出，缺失会明确报错。各rank须同序交换相同宽度的数据；clock为1/2/2个int64，计数为固定形状CPU tensor。传输异常后的资源清理仍由有界运行器记录并收尾，不能据进程退出宣称SDK已正常销毁。
@@ -136,7 +136,7 @@ bash "$REPO/scripts/launch_megamoe_ep64.sh" \
 | `--comm-backend tilexr --dispatch-urma-write --combine-policy urma-v0` | 同上 | 原URMA v0调度＋TileXR队列 |
 | `--combine-policy auto` | 由是否传Dispatch开关决定 | 保留原形状策略，当前EP16选择MTE |
 
-MTE Dispatch＋URMA Combine会自动使用shared-QP域，并为原MTE融合kernel接入TileXR队列写者；纯MTE组合仍使用memory-only域。`auto`策略不变。当前shared-QP桥支持EP16/64，EP8使用MTE Combine；实际实测范围以能力矩阵为准。被裁剪的通信阶段不传输payload，policy只影响区间外的full准备。
+MTE Dispatch＋URMA Combine会自动使用shared-QP域，并为原MTE融合kernel接入TileXR队列写者；纯MTE组合仍使用memory-only域。`auto`策略不变。当前shared-QP桥支持EP8/16/64；EP8显式URMA Combine覆盖同机另外七个peer，双URMA full的实测范围见上方专门记录。被裁剪的通信阶段不传输payload，policy只影响区间外的full准备。
 
 URMA端口显式选择沿用原生参数：`--combine-policy urma-v0 --urma-ports 6`或`6+2`。6+2模式保持原生按rank与AIV选择的24个6口/8个2口发送角色，并将其一一映射到TileXR QP；这些是配置角色数，不等于已采集的活跃lane数。当前控制器仅对full/no-dispatch开放显式端口覆盖，其他模式使用auto。
 
@@ -164,7 +164,7 @@ URMA端口显式选择沿用原生参数：`--combine-policy urma-v0 --urma-port
 | `--measure-timer` | 额外10次预热＋30轮正式stream-event采样，导出逐轮rank极差和最慢rank分布；不是task PMU |
 | `--measure-combine` | 仅full/no-dispatch，要求timer1及measure-timer；原生GM包络包含等待与流水重叠，不是纯传输时间 |
 
-TileXR仅接受`--align-mode at-first`，在选中融合launch前执行对齐，不提供kernel内部阶段屏障。`--align-mode every`暂不支持，入口禁用；不启用、不测试，也不列入后续补测计划，等待用户明确开放。`--profile-timer`、msprof kernel CSV、EP32和6/6+2端点选择尚不支持；EP8/64按前文说明属于已适配未完成设备验证。裁剪模式的新timer/clock组合存在未测试与未通过项，开启前请查能力矩阵。
+TileXR仅接受`--align-mode at-first`，在选中融合launch前执行对齐，不提供kernel内部阶段屏障。`--align-mode every`暂不支持，入口禁用；不启用、不测试，也不列入后续补测计划，等待用户明确开放。`--profile-timer`、msprof kernel CSV、EP32尚不支持；EP8本轮只验证full、六端口、timer0/clock0，EP64未完成本分支设备验证。裁剪模式的新timer/clock组合存在未测试与未通过项，开启前请查能力矩阵。
 
 裁剪模式在event之外生成full参考并冻结输入；同一采样窗口逐轮恢复控制字、清毒、执行选中kernel及精确校验。no-combine及仅GMM的首次产出还在event外组合一次MTE Combine，清毒后的逐route交付与最终输出精确对full，通过后缓存已验证的canonical参考，后续每轮仍精确核对；变更种子的功能调用分别准备。`no-dispatch-combine`的被测kernel不进行Dispatch/Combine，准备、验证和clock校准仍可在区间外通信。批量对比统一最大容量和实际progress跨度，避免布局差异影响结果。
 

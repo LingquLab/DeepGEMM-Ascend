@@ -1,43 +1,60 @@
 # PR3：绿区 63 单机 8p 验证
 
-目标是在 `141.62.19.63` 的 `deepep_pr3_8p_63` 容器验证 Dispatch/Combine 的 MTE/MTE 和 URMA/URMA。仅使用设备 0–7，不运行多机测试。
+单机 8 卡的原生 Hcomm 与 TileXR 双 URMA full 均已通过。四种通信组合的 BS32 三轮输出精确一致，双 URMA 另完成 BS32–1024 的 ABBA 正式性能对照。TileXR 的 full P50 比原生高 2.5%–10.7%，不能据此称为性能完全相同。完整参数、P95 和采样边界见[性能报告](../megamoe/pr3-ep8-full-20261212.md)。
 
-## MTE/MTE 基础验证
+## 候选与环境
 
-最终已在 URMA 适配候选 `6f3c6e2666ec88c7445181996acae872a20dc74c` 的同一独立环境中复核 MTE/MTE：BS32、timer0/clock0，8 rank × 3 轮全部通过，前后 8 卡空闲，控制使用 `tilexr-bootstrap`，未初始化 Torch 进程组，通信域和进程正常收尾。最终运行目录为 `/home/c00996840/ai/pr3-green63-runs/mte8-final-20261211-121310-c97c65f7`。因此最终 MTE/MTE 和 URMA/URMA 的设备证据来自同一代码候选及同一容器环境。
+- 设备实测提交：`9f82471ad74823f8d592e51c6ba6b4d38b98ac80`；任务 `green63-ep8-retired-queue-full-perf-20261212`，iteration 1，终态 PASS。
+- 主机：`141.62.19.63`，设备 0–7；按本次要求在 `deepep_pr3_8p_63_rdma` 容器测试，基础镜像为用户提供的 `deepep_test:zzy`。原容器 `deepep_pr3_8p_63` 已停止并保留。
+- 独立环境：`/home/c00996840/ai/pr3-ep8-compare63-20261212-r8`，含 `source/`、`venv/`、`wheels/`、`runtime-rdma.env.sh` 和结果摘要。
+- Python 3.12.16、Torch 2.10.0+cpu、torch_npu、CANN 9.2.1；加载宿主真实驱动，不使用 devlib stub。TileXR 固定源码 `365cb557d05ffa9d94e5d04b41596d08a3df0385`。
+- 设备构建叠加两项绿区本地 CANN 兼容补丁：`csrc/apis/aclnn.hpp` 对可选 SYRK API/绑定加保护，`deep_gemm/__init__.py` 去掉相应导入。两项补丁不在本 PR，设备证据应理解为“上述提交＋本地兼容补丁”。
+- 实测后合入 PR3 至 `bf0ad8142ccf0fd2f4b5d52010600de438240d3e` 的更新只涉及文档及无 GMM 模式 trace 校验；本分支随后仅补充原生 EP8 至少三轮的参数校验、CPU 回归和报告。实测提交之后未修改 full kernel、通信数据面或正式采样实现。
 
-2026-12-11，基础候选 `173bb19e153d69b1e3c2662076869a4f40896c37` 加本地 CANN 兼容补丁完成 MTE/MTE：BS32、H5120/I2304、E384/topk6/shared1、BF16、LL1、balanced、timer0/clock0，8 rank × 3 轮通过有限值、重复输出和 expert counts 校验。控制后端为 `tilexr-bootstrap`，未初始化 Torch 进程组，前后 8 卡均空闲。运行目录为 `/home/c00996840/ai/pr3-green63-runs/mte8-20261211-112233-e49cf4f0`。
+## 实现与故障修复
 
-运行环境为 Python 3.12.16、Torch 2.10.0+cpu、CANN 9.2.1 和宿主真实驱动挂载；TileXR 固定源码 `365cb557d05ffa9d94e5d04b41596d08a3df0385` 在容器内构建，已验证加载及 Host bootstrap 导出。Host 构建和 MTE 通过不代表 UDMA 数据面已通过。
+EP8 显式使用 `--dispatch-urma-write --combine-policy urma-v0` 时，从首块起通过 URMA inbox 接收非自身来源，关闭首块 MTE 捷径；Combine 对同机另外七个 peer 提交 URMA WRITE。TileXR auto/6 使用 40 个六端口 QP，EP8 的 6+2 仍被拒绝。EP16/64 的跨机 peer 规则保持原有语义，本次未做其设备回归。
 
-## URMA/URMA 实机验证
+为完成同路径对照，本分支新增原生 EP8 双 URMA 入口：Dispatch 使用 Hcomm TokenWriter，Combine 使用原生 Jetty，两阶段持有独立队列。原来的原生 URMA Dispatch 入口只允许 EP64 且配 MTE Combine，因此本报告的原生 EP8 基线属于本分支新增适配。
 
-候选 `6f3c6e2666ec88c7445181996acae872a20dc74c` 加相同 CANN 兼容补丁在上述容器完成 BS32、timer0/clock0 的 full 验证，其他模型参数与基础验证相同。8 rank × 3 轮通过有限值、重复输出、expert counts、URMA Combine 与 MTE Combine 的逐元素精确对拍；每个 rank 的实际 URMA 行数均为 168，与本轮路由推导一致。控制使用 `tilexr-bootstrap`，未初始化 Torch 进程组，前后 8 卡空闲，通信域与进程正常收尾。
+原生重复运行此前出现 507015／AIV 异常。隔离探针确认初始化、WQE 准备及实际 payload/ready 传输成功，随后发现 `TokenWriter::can_track_pending_batches` 错误要求 SQ head 与 tail 相等。当前 Hcomm 的 tail 可表示最后完成槽位，而 head 是下一提交位置；本路径每个 WRITE 都请求 CQE，应以 CQ 全部退休判断跨轮重用。修复保留队列指针、深度及容量检查，不改写供应商游标。另为 peer-owner 模式预留独立 512 字节 UB scratch，避免与打包缓冲重叠；多段发送使用公开 `MakeBatchHandle`／`WriteNbi`／`BatchCommit` 接口。
 
-成功运行目录：`/home/c00996840/ai/pr3-green63-runs/urma8-20261211-120913-481aa085`。独立候选环境为 `/home/c00996840/ai/pr3-ep8-urma63-20261211/venv`，环境文件为同目录下的 `runtime.env.sh`，源码保留在 `source/`。该独立环境没有覆盖基础 MTE wheel。
+## 四模式功能验收
 
-首次 shared-QP 初始化返回 -7 的失败目录仍保留：`/home/c00996840/ai/pr3-green63-runs/urma8-20261211-115126-26a3e01a`。SDK 首错为 RootInfo EID 解析失败；所需 22 项 RA 符号和 2 项 TSD 符号均存在，真实驱动库加载正确。新版 `mindcluster-tools` 的输出每卡附带一个 `IPV4` 地址，固定 SDK 将所有 `addr` 项都当作 EID。仅在容器任务副本中移除这 8 个 IPv4 项，72 个合法 EID 的值和顺序均保持不变；原始副本与拓扑文件均保留，没有改写系统配置。
+共同参数：单机 8 rank、BS32/rank、H5120/I2304、E384、topk6、shared1、clamp10、FP8 激活／FP4 权重／BF16 输出、无 RMSNorm、LL1、balanced、full、timer0/clock0，每模式三轮。
 
-转换前后的 RootInfo 通过同一固定 SDK 的原生 CPU 解析器对照：原配置复现失败，转换后 8 个设备、每设备 9 个 EID 和 8 条六端口路由均通过。生效文件为 `rootinfo/host63.json`，SHA-256 为 `47384ada6bbe72e6b9c68ab220e53ec1ad764d74ad359bb2c65a7f30709c3ceb`；重新生成原始 RootInfo 后仍须进行相同的 EID 格式适配。
+| 模式 | 控制与校验 | 结果 |
+| --- | --- | --- |
+| TileXR MTE/MTE | 同域 Host bootstrap | PASS |
+| 原生 URMA/MTE | HCCL | PASS |
+| TileXR URMA/URMA | 同域 Host bootstrap | PASS |
+| 原生 URMA/URMA | HCCL | PASS |
 
-## EP8 URMA 适配与验收
+三轮覆盖有限值、expert counts、重复种子输出及 URMA Combine 对 MTE Combine 的零容差对拍；四模式输出精确一致。两个双 URMA 模式每 rank 的实际 Combine 传输均为 168 行，与路由推导一致。balanced EP8 必须有非零传输，零传输不能验收为 URMA 通过。
 
-显式 `--dispatch-urma-write --combine-policy urma-v0` 时，EP8 从首块起通过 URMA inbox 接收非自身来源，不使用首块 MTE 捷径；Combine 为同机另外七个 peer 提交 URMA WRITE。EP16/64 继续只对跨机 peer 使用 URMA Combine，原生 HCCL 路径的 peer 选择保持不变。
+TileXR 未初始化 Torch process group；原生使用 HCCL，均未创建 Gloo。实际记录核对：TileXR 为 40 个六端口、0 个二端口 QP；原生 Dispatch 7 队列、Combine 32 队列，实际 endpoint widths 均为 `[6]`。每模式和每性能组前后设备 0–7 均为 idle，worker 与通信资源收尾通过。
 
-验收必须同时满足：launcher 退出 0、8 份 rank 记录完整、三轮正确性和资源销毁通过、URMA Combine 与 MTE Combine 精确对拍、实际 URMA 行数与路由推导一致。balanced 的 EP8 用例还要求非零 URMA 行数，零传输不得标为 URMA 通过；控制仍复用 TileXR Host bootstrap，不初始化 Gloo。
+日志根目录为 `/home/c00996840/ai/pr3-green63-runs/`：
 
-45 项 Python CPU 回归与 C++ peer 规则检查通过；本轮设备证据限上述单机 8p、BS32、三轮功能校验。尚未验证其他 BS、timer/clock 组合、性能矩阵、长稳或本次改动在 16p/64p 上的设备回归，不将有限用例通过描述为长期稳定。
+| 模式 | 子目录 |
+| --- | --- |
+| TileXR MTE/MTE | `ep8-compare-smoke-20261211-170458-5c1a45f3/tilexr-mte-mte` |
+| 原生 URMA/MTE | `ep8-compare-smoke-20261211-170522-b277ce36/native-urma-mte` |
+| TileXR URMA/URMA | `ep8-compare-smoke-20261211-170551-eedf389d/tilexr-urma-urma` |
+| 原生 URMA/URMA | `ep8-compare-smoke-20261211-170631-ff45ad41/native-urma-urma` |
 
-## 与 PR3 最新协议集成的边界
+汇总为候选环境下的 `latest-smoke.json`。服务端目录时间保留原始 12 月 11 日时间戳，本报告按用户侧 12 月 12 日日期归档。
 
-提交 PR 时，目标分支已新增 `232163eb3af0d3e532e3f722f3a401eb3bee0c05` 的端口与批次完成协议。独立修复分支同步该基线，保留批次末尾有序 CQE、SQ frontier 回收及运行时端口数量核对；EP8 的 auto/6 使用 40 个六端口 QP，6+2 仍未开放。
+## 环境适配与保留证据
 
-集成后 49 项 Python CPU 回归和 C++ QP/peer 规则检查通过。上述 `6f3c6e2` 的设备实测对应集成前协议，不作为新批次完成协议的设备通过证据；当前集成候选仍需补充单机 8p MTE/MTE 与 URMA/URMA 实机复核，因此以草稿 PR 提交。
+早期 TileXR shared-QP 初始化返回 -7，首错为 RootInfo EID 解析失败。新版 `mindcluster-tools` 每卡附带一个 `IPV4` 项，固定 SDK 将其视作 EID；只在任务副本中移除 8 个 IPv4 项，保留全部 72 个 EID 的值、顺序及拓扑，未改写系统配置。经同一 SDK CPU 解析器对照，原配置失败，适配后 8 设备、每设备 9 EID 和六端口路由通过。
 
-## 单机 8p 原生双 URMA 性能对照（待实机）
+生效文件：`/home/c00996840/ai/pr3-ep8-urma63-20261211/rootinfo/host63.json`，SHA-256 `47384ada6bbe72e6b9c68ab220e53ec1ad764d74ad359bb2c65a7f30709c3ceb`。
 
-冲突合并提交为 `e1d47d1`。为比较真正的 URMA Dispatch/Combine，新增原生 EP8 双阶段入口：Dispatch 沿用 Hcomm TokenWriter，Combine 复用原生 Jetty；两阶段各自持有独立队列。原生 API 原先只允许 EP64 Dispatch URMA + MTE Combine，不能把旧入口称为单机双 URMA 基线。
+原生 HCCL 首次错误 19 与容器缺失 RDMA 设备及 provider 有关。新容器映射 uverbs0–7、rdma_cm，并只读使用宿主 hrn5 provider；任务目录内补齐 `libibv_extend.so.4`，未替换系统库。八个 hrn5 设备均完成枚举与打开/关闭检查。原始失败日志、旧环境和原容器均保留；未重置设备或终止其他任务。
 
-比较使用相同融合调度、EP8 从首块起 URMA inbox、六端口、批次末尾有序 CQE、SQ frontier 回收；分别核对实际端点宽度。原生控制使用 HCCL，TileXR 使用同域 Host bootstrap。正式计时采用 timer0/clock0 的 NPU stream event，每组 10 轮预热 + 30 轮采样，按轮取八个 rank 最大耗时统计 P50/P95；JIT、控制通信和参考校验置于计时区间外。
+## 验证边界
 
-先完成两个后端 full 正确性和非零传输验证，再按 ABBA 顺序采样。当前仅有 CPU 回归证据；原生 EP8 扩展和冲突合并后的功能、性能均待本轮实机验证，不能引用旧 `6f3c6e2` 结果代替。
+PR3 早期候选的 MTE/MTE 已有容器通过记录，不能把本次 EP8 URMA 缺口描述为 PR3 全部模式不可用。当前 r8 的双 URMA 通过依赖本分支修复；最新 PR3 head 未在该容器单独复测。CANN 本地兼容补丁属于环境适配，与 EP8 功能补丁分别记录。
+
+设备证据限上述单机 8p、full、六端口、timer0/clock0、BS32 功能及 BS32–1024 正式性能。没有验证本分支的 16p/64p 设备回归、其他阶段模式、timer1/clock1、EP8 6+2 或长期稳定性。最终交付另通过 56 项 Python CPU 检查及 C++ QP/peer 回归；CPU 结果不能扩大设备通过范围。

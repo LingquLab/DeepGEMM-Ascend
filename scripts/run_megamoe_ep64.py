@@ -467,13 +467,15 @@ def main():
     parser.add_argument('--tilexr-source', type=Path, help='所有节点一致的TileXR PR268源码绝对路径')
     parser.add_argument('--tilexr-install', type=Path, help='与当前候选头文件匹配的TileXR安装绝对路径')
     parser.add_argument('--tilexr-domain', type=int, default=40, help='TileXR起始通信域，默认40')
-    parser.add_argument('--tilexr-rounds', type=int, default=3, help='TileXR复用校验轮数，默认3，至少3')
+    parser.add_argument('--tilexr-rounds', type=int, default=3, help='TileXR及原生EP8 URMA复用校验轮数，默认3，至少3')
     args = parser.parse_args()
     if args.timer_warmups < 0:
         parser.error('--timer-warmups必须非负')
     if args.dispatch_urma_write and args.comm_backend != 'tilexr' and (
             len(args.hosts) != 1 or args.num_processes != 8 or args.op_mode != 'full'):
         parser.error('原生URMA Dispatch对照当前仅支持单机8p full')
+    if args.dispatch_urma_write and args.comm_backend == 'hccl' and args.tilexr_rounds < 3:
+        parser.error('原生EP8 URMA重复输出校验需要--tilexr-rounds至少3轮')
     if args.dispatch_phase_trace and args.comm_backend != 'tilexr':
         parser.error('--dispatch-phase-trace需要TileXR后端')
     if args.comm_backend == 'tilexr':

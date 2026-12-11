@@ -18,6 +18,17 @@ from megamoe_tilexr import (check_install, verify_dispatch_modes, dispatch_combi
 
 
 class TileXRContract(unittest.TestCase):
+    def test_native_ep8_rejects_insufficient_reuse_rounds_before_launch(self):
+        runner = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
+        for rounds in (1, 2):
+            with self.subTest(rounds=rounds):
+                result = subprocess.run([sys.executable, str(runner), '--hosts', 'unused-node',
+                    '--num-processes', '8', '--comm-backend', 'hccl', '--dispatch-urma-write',
+                    '--op-mode', 'full', '--LL', '1', '--tilexr-rounds', str(rounds)],
+                    text=True, capture_output=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('--tilexr-rounds至少3轮', result.stderr)
+
     def test_combine_port_policy_preserves_lane_counts_and_explicit_override(self):
         for world, ports, mode, six, two in ((8,'auto',6,40,0),(8,'6',6,40,0),(16,'auto',6,48,0),(16,'6',6,48,0),(16,'6+2',8,40,8),
                                             (64,'auto',8,88,8),(64,'6',6,96,0),(64,'6+2',8,88,8)):

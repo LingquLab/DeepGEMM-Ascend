@@ -58,3 +58,9 @@ input5280B/token，元数据另72B；Combine10240B/route，均衡时每跨机pee
 失败归档：共享根下`mode-mte-no-combine-B1-20261211-222753`，保留双端日志、summary、取消与原后查回执。后续最小复现单独记录，不覆盖原失败数据；clock every不启用。
 
 后续最小复现已捕获更早的错误：`run_mode`中逐route交付与准备full参考不一致，组合最终输出也出现差异，随后才发生Host交换/设备同步错误。尚未定位到具体kernel或访存原因，不能将Host bootstrap断连认定为首因。参考准备前后添加汇合没有消除差异，该尝试已撤回；临时workspace快照与原生full的已交付输出含义不同，不拿快照差异当作独立正确性结论。当前继续以冻结输入的仅GMM和URMA Dispatch裁剪进行隔离。
+
+进一步隔离中，BS512/T0的仅GMM及URMA Dispatch＋GMM均通过三轮基础校验和10预热＋30正式，前后16卡idle；原生新增MTE裁剪在URMA参考准备配置下也于BS512复现不一致。ACL直接读取和Tensor读取一致：metadata ID集合正确，配套route weights存在差异，排除本次差异来自Tensor读取方式。单纯增加汇合或改变route-weight读取缓存提示均未解决，相关尝试已撤回。
+
+改为分步发布payload/arrival仍未解决原失败，该尝试也已撤回。额外读取原始输入分数后，旧kernel的一次BS512/T0基础三轮验证通过，full准备与裁剪两侧权重均匹配输入；这说明复现受输入访存影响，但该次诊断不替代原测试，也不构成修复结论。
+
+当前候选`a63d34d`让VF通过`asc_ldcg`读取调用者逐轮更新的topk索引与分数，其余发布协议、GMM和校验保持原逻辑。19项CPU通过，独立JIT的原失败用例与full回归待完成。**不提前列为已修复，也不把74c0eca的full数据当作新候选回归。**

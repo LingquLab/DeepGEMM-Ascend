@@ -2,6 +2,8 @@
 
 仅按“原生旧入口 / TileXR”分列，MTE/URMA是参数组合。TileXR列中，**当前候选已实机验证**加粗，*已实现但未完成当前匹配实测*使用斜体；不支持保持普通字体。历史记录单列说明，不能代替新入口的验证。
 
+当前设备候选为`a63d34d`，VF以`asc_ldcg`读取逐轮更新的原始路由输入，设备回归待完成。下方`74c0eca`的full正式数据和既有局部通过记录保留固定版本范围，**不能代替新候选的全矩阵回归**。本轮原生新增裁剪也出现no-combine逐行不一致，不把它等同于PR1已有full旧API失败，也不将后续Host断连认定为首因。
+
 性能差距已通过[端口与完成协议两轮16p对照定位](megamoe/pr3-perf-diagnosis-20261211.md)。代码现已接入匹配端口及批次末尾CQE/SQ frontier回收，先发布再做实机回归。28项Python CPU、C++QP排列与4项设备头编译检查通过；74c0eca五项16p full冒烟通过，MTE/MTE、URMA6、URMA6+2三套正式ABBA已完成。full行已更新为三套修复后数据，其他行历史范围不扩为新代码全矩阵通过。
 
 修复后full已完成三套同算法ABBA对照，以及URMA Dispatch＋MTE/URMA6两套各两组正式采样，均六BS×T0/T1/C1。原生16p无URMA Dispatch，后两套只作不同Dispatch算法参考。此前未修复版本的[同MTE Dispatch诊断](megamoe/pr3-16p-mte-urma-full-20261211.md)与[不同Dispatch诊断](megamoe/pr3-16p-urma-full-20261211.md)保留历史范围，不替代本轮数据。

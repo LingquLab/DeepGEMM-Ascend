@@ -26,6 +26,7 @@ class TokenWriter {
     };
 
     AscendC::Hcomm<AscendC::COMM_PROTOCOL_UB_CTP> comm_;
+    AscendC::LocalTensor<uint8_t> batch_buffer_;
     bool initialized_ = false;
 
     static __aicore__ bool in_write_range(uint64_t offset, uint64_t bytes, uint64_t size) {
@@ -73,6 +74,11 @@ public:
         if (scratch_bytes < kDispatchWriteWorkspaceBytes ||
             reinterpret_cast<uintptr_t>(scratch) % kDispatchWriteWorkspaceAlignment != 0)
             return -1;
+        AscendC::TBuffAddr address{};
+        address.dataLen = kDispatchWriteWorkspaceBytes;
+        address.bufferAddr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(scratch));
+        address.logicPos = static_cast<uint8_t>(AscendC::TPosition::VECCALC);
+        batch_buffer_.SetAddr(address);
         const auto status = comm_.Init(scratch, kDispatchWriteWorkspaceBytes);
         initialized_ = status == 0;
         return status;
@@ -190,10 +196,17 @@ public:
             {const_cast<__gm__ uint8_t*>(token_src), static_cast<uint32_t>(token_bytes)},
             {reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ int16_t*>(scale_src)), static_cast<uint32_t>(scale_bytes)},
         };
-        auto status = comm_.write_nbi<true, PIPE_S, PIPE_MTE3, kWindowDataConfig>(
-            channel, reinterpret_cast<__gm__ uint8_t*>(remote.addr + payload_dst_offset), sources, 3);
+        // 多段源缓冲使用公开批次接口；payload占两个WQEBB，ready占一个。
+        // BatchCommit同步更新ChannelEntity游标，供batch_ticket/poll_batch回收。
+        auto batch = comm_.MakeBatchHandle(channel, batch_buffer_, kDispatchWriteWorkspaceBytes);
+        auto status = comm_.WriteNbi<kWindowDataConfig>(
+            batch, reinterpret_cast<__gm__ uint8_t*>(remote.addr + payload_dst_offset), sources, 3);
         if (status == 0)
-            status = post_window_write<kWindowReadyConfig>(channel, remote.addr + ready_dst_offset, ready_src, sizeof(uint64_t));
+            status = comm_.WriteNbi<kWindowReadyConfig>(batch,
+                reinterpret_cast<__gm__ uint8_t*>(remote.addr + ready_dst_offset),
+                reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ uint64_t*>(ready_src)), uint32_t{sizeof(uint64_t)});
+        if (status == 0)
+            status = comm_.BatchCommit(batch);
         return status == 0 ? 0 : drain_after_posts(channel, status);
     }
 

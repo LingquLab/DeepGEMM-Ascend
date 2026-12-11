@@ -481,7 +481,7 @@ def main():
         except ValueError as error:
             parser.error(str(error))
         modes = MODES
-        policies = ('auto', 'mte', 'urma-v0') if args.dispatch_urma_write else ('auto', 'mte')
+        policies = ('auto', 'mte', 'urma-v0')
         if (restricted or args.op_mode not in modes or args.combine_policy not in policies or args.urma_ports != 'auto'):
             parser.error('TileXR后端需要普通SSH入口、支持的op-mode和Combine策略')
         if args.align_mode != 'at-first':

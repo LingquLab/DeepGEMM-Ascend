@@ -271,10 +271,10 @@ class TileXRContract(unittest.TestCase):
     def test_seven_modes_accept_mte_and_urma_phase_before_resource_checks(self):
         runner = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
         for mode in ('full', 'dispatch', 'combine', 'no-combine', 'no-dispatch', 'dispatch-combine', 'no-dispatch-combine'):
-            for dispatch in ([], ['--dispatch-urma-write']):
-                with self.subTest(mode=mode, dispatch=dispatch):
+            for dispatch, policy in (([], 'mte'), ([], 'urma-v0'), (['--dispatch-urma-write'], 'urma-v0')):
+                with self.subTest(mode=mode, dispatch=dispatch, policy=policy):
                     result = subprocess.run([sys.executable, str(runner), '--comm-backend', 'tilexr',
-                        *dispatch, '--op-mode', mode, '--timer', '1', '--clock-align', '1',
+                        *dispatch, '--combine-policy', policy, '--op-mode', mode, '--timer', '1', '--clock-align', '1',
                         '--measure-timer', '--dispatch-phase-trace', '--num-tokens', '32',
                         '--tilexr-source', str(runner.parent.resolve()), '--tilexr-install', str(runner.parent.resolve()),
                         '--hosts', 'same-node', 'same-node'], text=True, capture_output=True)

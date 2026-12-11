@@ -13,7 +13,9 @@
 #include <simt_api/device_functions.h>
 #include <simt_api/common_functions.h>
 
-#if DEEP_GEMM_COMBINE_URMA
+#if DEEP_GEMM_COMBINE_TILEXR
+#include <deep_gemm/ep64_dispatch/combine_tilexr.hpp>
+#elif DEEP_GEMM_COMBINE_URMA
 #include <deep_gemm/comm/urma.hpp>
 #endif
 
@@ -889,13 +891,26 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     bool lag_enabled = false;
 #if DEEP_GEMM_COMBINE_URMA
     static_assert(kLowLatency and layout::supports_combine_urma(kConfig.num_ranks));
+#if DEEP_GEMM_COMBINE_TILEXR
+    static_assert(kConfig.pod_union_sync == layout::PodUnionSync::kOff);
+    using JettyState = ep64_dispatch::tilexr_combine::State;
+    constexpr uint32_t kWqeBytes = ep64_dispatch::tilexr_combine::kWqeBytes;
+#else
     using JettyState = urma::State<kConfig.num_ranks>;
+    constexpr uint32_t kWqeBytes = urma::kNumWQEBBBytes;
+#endif
     constexpr uint32_t jetty_state_addr = aligned(ub_push_token.offset(num_push_stages), uint32_t{32});
     constexpr uint32_t wqe_addr = aligned(jetty_state_addr + static_cast<uint32_t>(sizeof(JettyState)), uint32_t{64});
-    static_assert(wqe_addr + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes <= ub_ready_sentinel.addr);
+    static_assert(wqe_addr + (kCombineWqeRows + 1) * kWqeBytes <= ub_ready_sentinel.addr);
     auto jetty_state = reinterpret_cast<__ubuf__ JettyState*>(static_cast<uint64_t>(jetty_state_addr));
+#if DEEP_GEMM_COMBINE_TILEXR
+    ep64_dispatch::tilexr_combine::Jetty jetty(
+        jetty_state, ub_ptr<uint8_t>(1, 1, wqe_addr).ptr(),
+        reinterpret_cast<__gm__ ep64_dispatch::TileXRChannel*>(urma_channels), rank_idx, core_idx);
+#else
     urma::Jetty<kConfig.num_ranks, 1, kCombineWqeRows + 1, kCombineWqeDone> jetty(
         jetty_state, ub_ptr<uint64_t>(1, 1, wqe_addr).ptr(), urma_channels, rank_idx, core_idx);
+#endif
     const uint32_t batch_rows = num_tokens > 256 ? 32u : kCombineWqeRows;
     const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
     const uint32_t initial_urma_head = jetty_state->head;
@@ -908,6 +923,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     const auto submit_urma = [&]() __aicore__ {
         if (jetty.num_written_wqes == 0)
             return;
+#if DEEP_GEMM_COMBINE_TILEXR
+        jetty.checkpoint_last_write();
+#else
         // 验证 V5 Lag 的多目标写回是否需要独立的 SQ completion 边界。
         if (lag_enabled) {
             jetty.append_checkpoint(jetty_state->head);
@@ -915,6 +933,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         } else {
             jetty.checkpoint_last_write();
         }
+#endif
         jetty.flush_stage();
         // 等 WQE DMA 完成，再敲 doorbell。单独的槽信用留给下一批 begin_stage。
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
@@ -1589,7 +1608,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #if DEEP_GEMM_COMBINE_URMA
         submit_urma();
         retire_urma();
+#if DEEP_GEMM_COMBINE_TILEXR
+        jetty.close();
+#else
         wait<PIPE_MTE3, PIPE_S>(kCombineWqeDone);
+#endif
         uint32_t num_urma_rows = jetty_state->committed_head - initial_urma_head;
         if (lag_enabled)
             num_urma_rows -= jetty_state->completions - initial_urma_completions;

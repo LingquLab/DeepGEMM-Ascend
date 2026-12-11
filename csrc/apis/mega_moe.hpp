@@ -431,7 +431,7 @@ static void fp8_fp4_mega_moe(
                                  trace_ptr, trace_capacity);
         }
     } else {
-        launch_mega_moe(args);
+        launch_mega_moe(args, handle.tilexr_combine_channels != nullptr ? handle.tilexr_include : "");
     }
 }
 

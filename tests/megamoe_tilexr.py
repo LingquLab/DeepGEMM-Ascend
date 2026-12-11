@@ -126,7 +126,7 @@ def validate_topology(world, local_ranks, dispatch_urma):
 def validate(args, parser):
     if not args.tilexr_source or not args.tilexr_install:
         parser.error('TileXR 后端需要 --tilexr-source 和 --tilexr-install')
-    policies = ('auto', 'mte', 'urma-v0') if args.dispatch_urma_write else ('auto', 'mte')
+    policies = ('auto', 'mte', 'urma-v0')
     from megamoe_tilexr_modes import MODES
     modes = MODES
     if (args.op_mode not in modes or args.combine_policy not in policies or

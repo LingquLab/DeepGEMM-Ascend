@@ -89,7 +89,7 @@ class MteDomain:
 
 class NativeDomain:
     def __init__(self, group, prefix, include, config, domain, combine_urma, *, clock_align=False, lead_us=200000,
-                 hccl_group=None, allocation_capacity=0):
+                 hccl_group=None, allocation_capacity=0, dispatch_urma=False, urma_ports='auto'):
         import torch
         import deep_gemm
         import torch.distributed as dist
@@ -103,14 +103,29 @@ class NativeDomain:
             # 与PR1保持相同的首次SymmBuffer分配前HCCL预热。
             dist.all_reduce(torch.ones(1, dtype=torch.int32, device='npu'), group=self.hccl)
             torch.npu.synchronize()
-            self.bytes, self.slice_inputs, prime, self.allocation_capacity = workspace_layout(group, config, allocation_capacity)
+            self.bytes, self.slice_inputs, prime, self.allocation_capacity = workspace_layout(
+                group, config, allocation_capacity, dispatch=dispatch_urma)
             name = self.hccl._get_backend(torch.device('npu')).get_hccl_comm_name(group.rank())
-            self.handle = deep_gemm._C.SymmBuffer(group.rank(), group.size(), name, self.bytes)
+            self.handle = deep_gemm._C.SymmBuffer(group.rank(), group.size(), name, self.bytes, dispatch_urma)
             prime(self.handle)
             self.buffer = self.handle.buffer
             self.buffer.zero_()
             if combine_urma:
-                self.handle.prepare_combine_urma([rank // 8 for rank in range(group.size())])
+                from megamoe_tilexr import tilexr_combine_port_policy
+                policy = tilexr_combine_port_policy(group.size(), urma_ports)
+                hosts = [] if group.size() == 8 else [rank // 8 for rank in range(group.size())]
+                self.handle.prepare_combine_urma(hosts, policy['port_mode'])
+                info = self.handle.combine_urma_info
+                if info['endpoint_widths'] != policy['endpoint_widths']:
+                    raise RuntimeError(f'原生Combine实际端口不匹配: {info}')
+                self.transport_info = dict(requested=urma_ports, port_mode=policy['port_mode'],
+                    endpoint_widths=info['endpoint_widths'], completion_policy='batch-ordered-cqe-sq-frontier',
+                    protocol_version=2, native_combine=info)
+                if dispatch_urma:
+                    dispatch_info = self.handle.dispatch_urma_info
+                    if dispatch_info['endpoint_widths'] != [6]:
+                        raise RuntimeError(f'原生Dispatch实际端口不匹配: {dispatch_info}')
+                    self.transport_info['native_dispatch'] = dispatch_info
             if clock_align:
                 from deep_gemm.mega.clock_align import ClockAlign
                 self.clock = ClockAlign(self.hccl, lead_us)

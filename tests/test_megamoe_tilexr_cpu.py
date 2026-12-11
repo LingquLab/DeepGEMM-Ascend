@@ -75,11 +75,12 @@ class TileXRContract(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     validate_topology(world, local_ranks, urma)
 
-    def test_ep8_urma_transfers_to_seven_peers_without_changing_native_or_multinode(self):
+    def test_ep8_urma_transfers_to_seven_peers_for_both_backends(self):
         for rank in range(8):
             self.assertEqual([p for p in range(8) if combine_urma_has_peer(8, rank, p)],
                              [p for p in range(8) if p != rank])
-            self.assertFalse(any(combine_urma_has_peer(8, rank, p, native=True) for p in range(8)))
+            self.assertEqual([p for p in range(8) if combine_urma_has_peer(8, rank, p, native=True)],
+                             [p for p in range(8) if p != rank])
         for world in (16, 64):
             for rank in range(world):
                 expected = [p for p in range(world) if p // 8 != rank // 8]

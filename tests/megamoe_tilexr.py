@@ -122,8 +122,8 @@ def validate_topology(world, local_ranks, dispatch_urma):
 
 
 def combine_urma_has_peer(world, rank, peer, *, native=False):
-    """与 TileXR kernel 的实际 URMA peer 选择一致；原生路径仍只选跨机。"""
-    return peer != rank and ((world == 8 and not native) or peer // 8 != rank // 8)
+    """单机原生/TileXR均覆盖非自身peer，多机覆盖跨机peer。"""
+    return peer != rank and (world == 8 or peer // 8 != rank // 8)
 
 
 def tilexr_combine_port_policy(world, ports='auto'):
@@ -229,11 +229,21 @@ def verify_dispatch_modes(args, output):
                         transport.get('completion_policy') != 'batch-ordered-cqe-sq-frontier' or
                         transport.get('protocol_version') != 2):
                     raise RuntimeError(f'TileXR端口或完成协议记录不匹配: {path}')
+            if getattr(args, 'dispatch_urma_write', False):
+                dispatch = 'native-urma-write' if args.comm_backend == 'hccl' else 'tilexr-udma-write'
+                if record.get('dispatch') != dispatch:
+                    raise RuntimeError(f'URMA Dispatch来源不匹配: {path}')
+                if args.comm_backend == 'hccl' and use_urma:
+                    transport = record.get('transport_info') or {}
+                    if (transport.get('port_mode') != 6 or transport.get('endpoint_widths') != [6] or
+                            transport.get('completion_policy') != 'batch-ordered-cqe-sq-frontier' or
+                            transport.get('native_dispatch', {}).get('endpoint_widths') != [6]):
+                        raise RuntimeError(f'原生双URMA端口或完成协议记录不匹配: {path}')
             if args.op_mode == 'full':
                 valid = all(record[k] == 'PASS' for k in ('finite_output', 'repeated_output', 'expert_counts'))
                 if use_urma:
                     valid &= record['mte_combine_reference'] == 'PASS'
-                    if world == 8 and args.comm_backend == 'tilexr':
+                    if world == 8:
                         expected = record.get('urma_expected_rows')
                         rows = record.get('urma_rows', [])
                         valid &= isinstance(expected, int) and expected >= 0 and sum(rows) == expected

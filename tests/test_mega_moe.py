@@ -396,7 +396,8 @@ def test(local_rank, args):
     if getattr(args, 'comm_backend', 'hccl') == 'tilexr':
         from megamoe_tilexr_dispatch import test as test_tilexr
         return test_tilexr(local_rank, args)
-    if args.op_mode in ('no-combine', 'no-dispatch-combine'):
+    world = int(os.environ.get('WORLD_SIZE', '1')) * args.num_processes
+    if args.op_mode in ('no-combine', 'no-dispatch-combine') or (args.dispatch_urma_write and world == 8):
         from megamoe_tilexr_dispatch import test as test_staged
         return test_staged(local_rank, args)
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
@@ -696,7 +697,7 @@ if __name__ == '__main__':
     parser.add_argument('--num-correctness-tests', type=int, default=10,
                         help='full重复校验次数，0跳过；no-dispatch在同一输入上重复，默认10且至少3轮')
     parser.add_argument('--dispatch-urma-write', action='store_true',
-                        help='启用URMA WRITE Dispatch，默认关闭；原生EP64固定MTE Combine，TileXR EP16支持urma-v0')
+                        help='启用URMA WRITE Dispatch，默认关闭；原生EP8支持双URMA，原生EP64仍配MTE Combine')
     parser.add_argument('--dispatch-phase-dir', type=Path,
                         help='独立捕获phase：URMA设备细分事件；TileXR MTE投影原生GM timer，不改变正式timer开关')
     parser.add_argument('--skip-correctness', action='store_true')
@@ -760,7 +761,8 @@ if __name__ == '__main__':
     if args.dispatch_urma_write:
         if args.low_latency is not True:
             parser.error('--dispatch-urma-write requires --low-latency 1')
-        if args.profile_timer or (args.timer_dir is not None and args.comm_backend != 'tilexr'):
+        if args.profile_timer or (args.timer_dir is not None and args.comm_backend != 'tilexr' and
+                                 int(os.environ.get('WORLD_SIZE', '1')) * args.num_processes != 8):
             parser.error('--dispatch-urma-write uses --dispatch-phase-dir in place of the native timer')
     elif args.dispatch_phase_dir is not None and args.comm_backend != 'tilexr':
         parser.error('--dispatch-phase-dir requires --dispatch-urma-write or --comm-backend tilexr')

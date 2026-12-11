@@ -33,3 +33,11 @@
 提交 PR 时，目标分支已新增 `232163eb3af0d3e532e3f722f3a401eb3bee0c05` 的端口与批次完成协议。独立修复分支同步该基线，保留批次末尾有序 CQE、SQ frontier 回收及运行时端口数量核对；EP8 的 auto/6 使用 40 个六端口 QP，6+2 仍未开放。
 
 集成后 49 项 Python CPU 回归和 C++ QP/peer 规则检查通过。上述 `6f3c6e2` 的设备实测对应集成前协议，不作为新批次完成协议的设备通过证据；当前集成候选仍需补充单机 8p MTE/MTE 与 URMA/URMA 实机复核，因此以草稿 PR 提交。
+
+## 单机 8p 原生双 URMA 性能对照（待实机）
+
+冲突合并提交为 `e1d47d1`。为比较真正的 URMA Dispatch/Combine，新增原生 EP8 双阶段入口：Dispatch 沿用 Hcomm TokenWriter，Combine 复用原生 Jetty；两阶段各自持有独立队列。原生 API 原先只允许 EP64 Dispatch URMA + MTE Combine，不能把旧入口称为单机双 URMA 基线。
+
+比较使用相同融合调度、EP8 从首块起 URMA inbox、六端口、批次末尾有序 CQE、SQ frontier 回收；分别核对实际端点宽度。原生控制使用 HCCL，TileXR 使用同域 Host bootstrap。正式计时采用 timer0/clock0 的 NPU stream event，每组 10 轮预热 + 30 轮采样，按轮取八个 rank 最大耗时统计 P50/P95；JIT、控制通信和参考校验置于计时区间外。
+
+先完成两个后端 full 正确性和非零传输验证，再按 ABBA 顺序采样。当前仅有 CPU 回归证据；原生 EP8 扩展和冲突合并后的功能、性能均待本轮实机验证，不能引用旧 `6f3c6e2` 结果代替。

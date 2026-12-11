@@ -102,7 +102,8 @@ struct SymmBuffer {
     SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes,
                bool dispatch_urma_write = false): dispatch_urma_write(dispatch_urma_write) {
         DJ_HOST_ASSERT(num_bytes > 0 and num_ranks > 0 and rank_idx < num_ranks);
-        DJ_HOST_ASSERT(not dispatch_urma_write or num_ranks == 2 * kNumAICores, "Dispatch URMA requires EP64");
+        DJ_HOST_ASSERT(not dispatch_urma_write or num_ranks == 8 or num_ranks == 2 * kNumAICores,
+                       "Native Dispatch URMA requires EP8/64");
         allocation = HCCLSymmetricBuffer::acquire(hccl_group_name, rank_idx, num_ranks, num_bytes);
         if (dispatch_urma_write)
             allocation->init_dispatch_urma();
@@ -119,7 +120,8 @@ struct SymmBuffer {
     }
 
     torch::Tensor prepare_combine_urma(const std::vector<uint32_t>& rank_hosts, uint32_t port_mode = 0) {
-        DJ_HOST_ASSERT(not dispatch_urma_write, "Dispatch URMA requires MTE Combine");
+        DJ_HOST_ASSERT(not dispatch_urma_write or buffer_ptrs.size() == 8,
+                       "Native dual URMA currently requires EP8");
         DJ_HOST_ASSERT(allocation != nullptr, "TileXR memory-only domains do not own native Hcomm queues");
         const auto num_ranks = static_cast<uint32_t>(buffer_ptrs.size());
         DJ_HOST_ASSERT(layout::supports_combine_urma(num_ranks), "Combine URMA does not support EP{}", num_ranks);
@@ -288,9 +290,11 @@ static void fp8_fp4_mega_moe(
     TORCH_CHECK(mode_index == 0 or (low_latency.value_or(false) and pod_union_sync == 0 and
                                    (not dispatch or handle.tilexr_channels != nullptr)),
                 "裁剪模式要求原生MTE或TileXR工作区、LL1且关闭POD Union");
-    DJ_HOST_ASSERT(not dispatch or (low_latency.value_or(false) and (not combine_urma or handle.tilexr_combine_channels != nullptr) and
-                                   pod_union_sync == 0 and (not timer.has_value() or handle.tilexr_channels != nullptr)),
-                   "Dispatch URMA requires LL1, prepared TileXR URMA or MTE Combine, no POD Union; timer needs TileXR");
+    DJ_HOST_ASSERT(not dispatch or (low_latency.value_or(false) and
+                                   (not combine_urma or handle.tilexr_combine_channels != nullptr or num_ranks == 8) and
+                                   pod_union_sync == 0 and
+                                   (not timer.has_value() or handle.tilexr_channels != nullptr or num_ranks == 8)),
+                   "Dispatch URMA requires LL1 and no POD Union; native dual URMA/timer requires EP8");
     DJ_HOST_ASSERT(dispatch or not dispatch_phase_trace.has_value(), "dispatch_phase_trace requires Dispatch URMA");
     const auto workspace = dispatch ? requested : handle.get_workspace(requested.config);
     const auto dispatch_workspace = dispatch ? std::optional{handle.get_dispatch_workspace(requested.config)} : std::nullopt;
@@ -458,10 +462,20 @@ static void register_apis(py::module_& m) {
         .def("prepare_combine_urma", &SymmBuffer::prepare_combine_urma,
              py::arg("rank_hosts") = std::vector<uint32_t>{}, py::arg("port_mode") = 0)
         .def_property_readonly("combine_urma_info", [](const SymmBuffer& handle) {
-            TORCH_CHECK(handle.allocation->urma != nullptr, "Combine URMA channels are not prepared");
+            TORCH_CHECK(handle.allocation != nullptr and handle.allocation->urma != nullptr, "Native Combine URMA channels are not prepared");
             py::dict info;
             info["port_mode"] = handle.allocation->urma->port_mode;
             info["endpoint_widths"] = handle.allocation->urma->endpoint_widths;
+            info["queue_count"] = handle.allocation->urma->channels.size();
+            return info;
+        })
+        .def_property_readonly("dispatch_urma_info", [](const SymmBuffer& handle) {
+            TORCH_CHECK(handle.allocation != nullptr and handle.allocation->dispatch_urma != nullptr,
+                        "Native Dispatch URMA channels are not prepared");
+            py::dict info;
+            info["port_mode"] = handle.allocation->dispatch_urma->port_mode;
+            info["endpoint_widths"] = handle.allocation->dispatch_urma->endpoint_widths;
+            info["queue_count"] = handle.allocation->dispatch_urma->channels.size();
             return info;
         })
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);

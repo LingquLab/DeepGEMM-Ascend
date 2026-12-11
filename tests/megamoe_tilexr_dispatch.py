@@ -144,7 +144,8 @@ def test(local_rank, args, *, control_group=None, native_group=None):
         group = control_group
     records = []
     owns_native_group = native and native_group is None
-    dispatch_backend = 'native-mte' if native else ('tilexr-udma-write' if args.dispatch_urma_write else 'tilexr-mte')
+    dispatch_backend = ('native-urma-write' if args.dispatch_urma_write else 'native-mte') if native else (
+        'tilexr-udma-write' if args.dispatch_urma_write else 'tilexr-mte')
     allocation_capacity = max(getattr(args, 'allocation_capacity', 0),
         *(max(config[3], 1) if config[5] is None else config[5] for config in args.configs))
     try:
@@ -157,6 +158,8 @@ def test(local_rank, args, *, control_group=None, native_group=None):
             if native:
                 from megamoe_domains import NativeDomain as Domain
                 domain_options['hccl_group'] = native_group
+                domain_options['dispatch_urma'] = args.dispatch_urma_write
+                domain_options['urma_ports'] = getattr(args, 'urma_ports', 'auto')
             elif args.dispatch_urma_write or combine_urma:
                 Domain = DispatchDomain
                 domain_options['dispatch_urma'] = args.dispatch_urma_write

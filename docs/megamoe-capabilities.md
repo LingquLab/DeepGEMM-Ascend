@@ -17,7 +17,7 @@
 | `full` | **PR1 MTE Dispatch下MTE/MTE、URMA6、URMA6+2三套六BS/T0/T1/C1各60轮通过** | **修复版同三套配置全部通过，跨后端逐rank SHA一致**；**URMA Dispatch＋MTE/URMA6两套full六BS×T0/T1/C1、每case60轮通过**（原生16p无同Dispatch算法基线） | 新版差异T0/T1：<br>MTE/MTE：<br>BS32：-0.17% / -0.31%<br>BS64：-0.16% / -0.18%<br>BS128：-0.19% / +0.12%<br>BS256：-0.00% / +0.47%<br>BS512：-0.37% / -0.14%<br>BS1024：-1.35% / -1.45%<br>URMA6：<br>BS32：+0.32% / -0.40%<br>BS64：+1.77% / +0.39%<br>BS128：+3.07% / +2.87%<br>BS256：+1.27% / +1.33%<br>BS512：+0.86% / +0.75%<br>BS1024：+0.44% / +0.25%<br>URMA6+2：<br>BS32：+0.65% / -0.39%<br>BS64：+1.51% / +0.17%<br>BS128：+2.40% / +2.23%<br>BS256：+1.30% / +1.11%<br>BS512：+0.94% / +0.94%<br>BS1024：+0.52% / +0.34%<br>[完整正式分布](megamoe/pr3-full-fixed-16p-20261211.md)；正数更慢；BS128残差保留 |
 | `dispatch` | 原DeepEP API保留，历史BS32/C1/30轮event通过；另有新增原生裁剪 | *MTE/URMA独立Dispatch已实现，未完成本轮新入口匹配验证；历史BS32基础通过* | 没有本轮匹配正式性能对照 |
 | `combine` | 原DeepEP API保留，历史BS32/C1/30轮event通过；融合裁剪对照另计 | **MTE combine-only作为NC/仅GMM的区间外参考调用已通过**；*独立MTE/URMA Combine用例未完成本轮匹配验证* | 验证用Combine不计入选中模式event，不冒充独立Combine性能 |
-| `no-combine` | **新增原生融合阶段裁剪；非已有旧API**；已完成MTE配对 | **MTE六BS×T0/T1/C1，每case30轮，正确性、timer/clock及收尾验收通过**；*另一通信配置仍待匹配验证* | MTE：<br>BS32：-0.55% / +0.06%<br>BS64：+0.06% / -0.07%<br>BS128：-0.18% / +0.10%<br>BS256：+0.21% / +0.39%<br>BS512：-0.38% / -0.03%<br>BS1024：-0.29% / -0.30%<br>[完整30轮分布](megamoe/pr3-modes-fixed-16p-20261211.md)；T0/T1，正数更慢 |
+| `no-combine` | **新增原生融合阶段裁剪；非已有旧API**；已完成MTE、URMA6配对 | **MTE、URMA6六BS×T0/T1/C1，每case30轮，正确性、timer/clock及收尾验收通过** | MTE：<br>BS32：-0.55% / +0.06%<br>BS64：+0.06% / -0.07%<br>BS128：-0.18% / +0.10%<br>BS256：+0.21% / +0.39%<br>BS512：-0.38% / -0.03%<br>BS1024：-0.29% / -0.30%<br>URMA6：<br>BS32：-0.14% / -0.04%<br>BS64：-0.18% / -0.09%<br>BS128：-0.39% / +0.02%<br>BS256：-0.24% / +0.25%<br>BS512：-0.30% / -0.19%<br>BS1024：+0.02% / -0.05%<br>[完整30轮分布](megamoe/pr3-modes-fixed-16p-20261211.md)；T0/T1，正数更慢 |
 | `no-dispatch` | **PR1原no-dispatch冻结重放API**；已完成MTE配对 | **MTE六BS×T0/T1/C1，每case30轮，正确性、timer/clock及收尾验收通过**；*另一通信配置仍待匹配验证* | MTE：<br>BS32：-0.63% / -0.28%<br>BS64：+0.94% / -0.09%<br>BS128：+1.21% / -0.02%<br>BS256：-0.26% / +1.97%<br>BS512：-0.10% / +0.03%<br>BS1024：-0.24% / -0.32%<br>[完整30轮分布](megamoe/pr3-modes-fixed-16p-20261211.md)；T0/T1，正数更慢 |
 | `dispatch-combine` | 原DeepEP两个API保留，历史BS32/C1/30轮event通过；融合裁剪另计 | *MTE/URMA已实现，未完成本轮新入口匹配验证；历史BS32基础通过* | 没有本轮匹配正式性能对照 |
 | `no-dispatch-combine` | 新增原生裁剪：BS1024/T1/C1测试体数值与10+30通过；即时资源后查失败，独立后查安全，详见记录 | **MTE仅GMM：BS1024/T1/C1，三轮＋10预热30正式通过，选中输出区保持NaN，组合参考通过**；*URMA路径已实现未完成本轮匹配验证* | 原生配对用例资源首查存在归属未确认PID，不纳正式性能对照 |
@@ -33,7 +33,7 @@
 | MTE Dispatch＋`--combine-policy urma-v0` | **PR1 full六BS/T0/T1、clock1已测** | **原MTE融合调度＋TileXR shared-QP Combine，EP16 full六BS/T0/T1、clock1已测**；*其他模式与EP64已实现未测* |
 | `--dispatch-urma-write` | 原生EP64实验入口保留，本轮不作EP16旧基线 | **迁移的URMA WRITE Dispatch，队列和注册由TileXR持有；本轮full/no-dispatch/no-combine验证通过** |
 | `--combine-policy mte` | 原逻辑保留 | **MTE域及验证用MTE Combine已运行**；*URMA Dispatch＋MTE Combine独立全模式组合已实现未完成本轮验证* |
-| `--combine-policy urma-v0` | 原full/no-dispatch保留Hcomm队列 | **MTE/URMA Dispatch的full六BS/T0/T1，以及此前URMA no-dispatch128通过**；*其他模式未完成匹配验证*；关闭Combine的模式只在区间外准备使用该policy |
+| `--combine-policy urma-v0` | 原full/no-dispatch保留Hcomm队列 | **full MTE/URMA Dispatch六BS/T0/T1/C1通过；MTE Dispatch的非full已完成：no-combine**；关闭Combine的模式只在区间外准备使用policy；*其他模式未测* |
 | `--combine-policy auto` | 原EP/形状策略保留 | *保留原选择逻辑，EP16选MTE，不固定URMA v0；本轮未单独测试auto* |
 | 关闭通信阶段时的policy | 新增裁剪也跳过相应阶段 | **关闭的阶段不在被测kernel发送payload**；准备、验证与clock仍可在event外通信 |
 | `--urma-ports auto/6/6+2` | **full显式6/6+2六BS/T0/T1/C1正式通过**，原生auto逻辑保留 | **full显式6/6+2六BS/T0/T1/C1正式通过；EP16 auto端口6的BS32/T0冒烟通过**；*no-dispatch显式覆盖、EP64未测；auto后端策略未改* |
@@ -41,7 +41,7 @@
 | EP8/16/64 | 原full/no-dispatch保留原有支持范围 | **EP16保留上述有限用例实测**；*EP8 MTE和EP64 MTE/URMA已按实际rank数适配，CPU检查通过，C++/设备编译及实机未测*；不支持EP8 URMA Dispatch |
 | EP32、LL0、RMSNorm/FP32输出 | 原full/no-dispatch保留原有支持范围 | 不支持；统一阶段入口仍限定LL1、BF16 |
 | H5120/I2304、E384/topk6/shared1、clamp10、balanced | 原入口保留 | **本轮七项用例均采用该配置** |
-| BS32～1024 | 原有范围保留 | **full五套配置及以下非full六BS×T0/T1/C1配对通过：MTE：no-combine；URMA6：非full待测**；其他未完成组合不扩大范围 |
+| BS32～1024 | 原有范围保留 | **full五套配置及以下非full六BS×T0/T1/C1配对通过：MTE：no-combine；URMA6：no-combine**；其他未完成组合不扩大范围 |
 | uniform/skew及其他合法模型配置 | 原有入口按原约束处理 | *接口已实现，本轮未测；裁剪仍须满足ring容量guard* |
 
 ## timer、clock、phase trace与计时

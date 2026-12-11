@@ -4,6 +4,9 @@ import ctypes as ct
 
 
 def close_after_error(domain, error):
+    # 先保存首错；通信域销毁也可能等待其他rank，不能等收尾后才打印。
+    import traceback
+    traceback.print_exception(type(error), error, error.__traceback__)
     try:
         domain.close()
     except BaseException as cleanup:
@@ -77,6 +80,9 @@ class MteDomain:
         return self
 
     def __exit__(self, kind, error, traceback):
+        if error is not None:
+            import traceback as traceback_module
+            traceback_module.print_exception(kind, error, traceback)
         try:
             self.close()
         except BaseException as cleanup:

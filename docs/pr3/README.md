@@ -6,6 +6,8 @@
 
 入口支持每机8卡的EP8/16/64拓扑。EP8 的 MTE/MTE 与显式 URMA/URMA 已在绿区63完成BS32、三轮功能验证，每rank的168行URMA传输与路由推导一致，并通过MTE Combine精确对拍，见[单机8p验证记录](ep8-green63-validation.md)。这组实测固定在`6f3c6e2`，早于当前端口与批次完成协议；与最新PR3集成后的设备回归尚未完成，不能将旧结果描述为新协议已通过。
 
+本次在实机回归前先发布代码、诊断数据和矩阵状态。28项Python CPU、C++QP排列及4项设备头编译检查通过；74c0eca五项16p full冒烟已通过。MTE Dispatch下MTE/MTE、URMA6、URMA6+2三套六BS/T0/T1/C1正式ABBA已完成，见[新正式报告](../megamoe/pr3-full-fixed-16p-20261211.md)。URMA Dispatch＋MTE/URMA6两套full六BS×T0/T1/C1也已验收通过；非full矩阵继续补测。原生16p无URMA Dispatch旧入口，不同Dispatch对比仅作路径参考，先前诊断数据未替代新候选回归。运行时会查询并核对6口/2口QP数量，结果记录完成协议与端口配置，缺少匹配信息时拒绝验收。
+
 peer映射和clock借用区按实际rank数构造；URMA Dispatch使用QP `0..world-2`，Combine使用 `world..world+31`，EP8/16/64分别需要40/48/96个QP。运行时查询并核对端口与完成协议记录，缺少匹配信息时拒绝验收。不能将16p结果扩展到8p/64p，也不能据本文自动恢复已暂停的设备任务。
 
 **新增MTE Dispatch＋URMA Combine同路径16p对照已完成**：不传`--dispatch-urma-write`，显式使用`--combine-policy urma-v0`。六BS×timer0/1、clock1/at-first、ABBA四组通过；[完整入参与性能](../megamoe/pr3-16p-mte-urma-full-20261211.md)列出实际差异及队列/端点边界。

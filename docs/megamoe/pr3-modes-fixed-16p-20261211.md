@@ -326,3 +326,11 @@ timer开启相对关闭的分布差，包含独立窗口漂移，不等于单条
 正式驱动无watchdog，两机retirement_worker.py SHA256为055922196d594e4e56a8c4eb4df94772ee6bc77322e92e6fd7f49fb8f88c6862；原生旧no-dispatch使用独立的original_worker.py。先前带诊断watchdog的组保留为功能证据、整组排除出性能，不选择性删样本；清单见共享根diagnostic-functional-groups-excluded-from-performance.json。
 
 增加汇合、改变缓存提示、拆分metadata发布、输入读取/拷贝和去除raw快照的试验均未关闭故障，kernel试验已撤回。额外只读核对曾使旧kernel单次通过，只能说明时序敏感，不能认定缓存维护或额外同步为必要修复。所有原失败及独立后查分别保存，没有用后查改写原状态。
+
+### dispatch / URMA6准备配置的间歇容量检查失败
+
+`mode-urma6-dispatch-B1-20261212-020625`前五个case完成，第六个BS256/T0在基础正确性的full准备后触发全rank容量保护，尚未进入该case的正式采样。两端退出1、无强杀、收尾确认，前后16卡idle；整组不纳入正式性能配对。被测阶段为MTE Dispatch，URMA6仅用于区间外full准备。
+
+本形状ring为48块；均衡路由应为每source→expert 4行、每expert总64行、共24块，不能据异常文字直接认定实际容量不足。原回执未保存触发rank的具体counts，根因尚未闭环。单独BS256/T0六基础轮，以及原失败顺序前六case的诊断均通过，分别保存为`ring-diagnostic-20261212-021343`和`ring-sequence-20261212-021514`；它们是复现证据，全部排除正式性能，不能据此声明已修复。
+
+后续整组重采保持设备源码、ring容量和全部guard。驱动只在Domain退出的ring异常分支保存原counts、二次prefix、接收统计、输入route计数及布局偏移；成功的计时窗口不新增操作，没有周期watchdog。原失败继续保留，后续通过结果不覆盖其状态。

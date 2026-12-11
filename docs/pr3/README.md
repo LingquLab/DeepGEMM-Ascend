@@ -2,11 +2,15 @@
 
 本指南用于双机各8卡、EP16：TileXR负责通信域和peer-memory，选择URMA时也持有SQ/CQ；DeepGEMM执行MTE或迁移的URMA Dispatch、GMM及Combine。支持七种阶段组合，包括仅运行非通信计算的`no-dispatch-combine`。建议先以BS32、timer0/clock0确认正确性，再按能力矩阵开启打点。
 
-入口支持每机8卡的EP8/16/64拓扑。EP8 的 MTE/MTE 与显式 URMA/URMA 已完成绿区 63 单机 BS32、三轮功能验证；URMA 路径每 rank 的 168 行传输与路由推导一致，并通过 MTE Combine 精确对拍，见[单机8p验证记录](ep8-green63-validation.md)。peer映射和clock借用区按实际rank数构造；URMA Dispatch使用QP `0..world-2`，Combine使用 `world..world+31`，EP8/16/64分别需要40/48/96个QP。不能将下文16p结果扩展到8p/64p，也不能据本文自动恢复已暂停的设备任务。
+已接入[端口与完成协议修复](../megamoe/pr3-perf-diagnosis-20261211.md)：URMA Combine使用批次末尾有序CQE及SQ frontier回收；端口支持`--urma-ports auto/6/6+2`。TileXR端口auto在EP8/16选择6口、EP64选择6+2，`--combine-policy auto`继续沿用原来的后端选择逻辑。EP8当前仅开放auto/6，6+2尚未验证。
+
+入口支持每机8卡的EP8/16/64拓扑。EP8 的 MTE/MTE 与显式 URMA/URMA 已在绿区63完成BS32、三轮功能验证，每rank的168行URMA传输与路由推导一致，并通过MTE Combine精确对拍，见[单机8p验证记录](ep8-green63-validation.md)。这组实测固定在`6f3c6e2`，早于当前端口与批次完成协议；与最新PR3集成后的设备回归尚未完成，不能将旧结果描述为新协议已通过。
+
+peer映射和clock借用区按实际rank数构造；URMA Dispatch使用QP `0..world-2`，Combine使用 `world..world+31`，EP8/16/64分别需要40/48/96个QP。运行时查询并核对端口与完成协议记录，缺少匹配信息时拒绝验收。不能将16p结果扩展到8p/64p，也不能据本文自动恢复已暂停的设备任务。
 
 **新增MTE Dispatch＋URMA Combine同路径16p对照已完成**：不传`--dispatch-urma-write`，显式使用`--combine-policy urma-v0`。六BS×timer0/1、clock1/at-first、ABBA四组通过；[完整入参与性能](../megamoe/pr3-16p-mte-urma-full-20261211.md)列出实际差异及队列/端点边界。
 
-该组合需要`b583b25`或后续源码及重新构建的Host扩展，不能仅同步Python后复用此前`173bb19`的Host库。本轮两机实测库SHA和构建路径见报告。
+该组合需要重新构建当前源码的Host扩展，协议版本为2；旧Host库会在创建URMA通信域前被拒绝。不能仅同步Python或复用`b583b25/173bb19`旧库。下方历史报告中的库SHA只对应当时实测版本。
 
 **此前2026-12-11：16p full六BS×timer0/1正式复测已完成**，clock1/at-first，每侧60轮，正确性、trace及收尾均通过。原生MTE Dispatch＋URMA Combine与TileXR URMA Dispatch＋URMA Combine的性能差异较大，完整参数、12case分布和路径边界见[本轮报告](../megamoe/pr3-16p-urma-full-20261211.md)。这次没有补测其他op-mode或clock every。
 
@@ -123,12 +127,14 @@ bash "$REPO/scripts/launch_megamoe_ep64.sh" \
 | 参数 | Dispatch | Combine |
 | --- | --- | --- |
 | `--comm-backend tilexr --combine-policy mte` | 原生MTE kernel＋TileXR memory domain | MTE |
-| `--comm-backend tilexr --combine-policy urma-v0`（不传Dispatch开关） | 原生MTE Dispatch调度＋TileXR shared-QP域 | **URMA v0调度＋TileXR队列，EP16 full六BS/T0/T1已测**；EP64及其他模式未在本轮实测 |
+| `--comm-backend tilexr --combine-policy urma-v0`（不传Dispatch开关） | 原生MTE Dispatch调度＋TileXR shared-QP域 | URMA v0调度＋TileXR批次队列；旧版EP16 full六BS/T0/T1已测，修复版回归待完成 |
 | `--comm-backend tilexr --dispatch-urma-write --combine-policy mte` | 迁移的URMA WRITE（含同机/首块MTE路径） | MTE |
 | `--comm-backend tilexr --dispatch-urma-write --combine-policy urma-v0` | 同上 | 原URMA v0调度＋TileXR队列 |
 | `--combine-policy auto` | 由是否传Dispatch开关决定 | 保留原形状策略，当前EP16选择MTE |
 
 MTE Dispatch＋URMA Combine会自动使用shared-QP域，并为原MTE融合kernel接入TileXR队列写者；纯MTE组合仍使用memory-only域。`auto`策略不变。当前shared-QP桥支持EP16/64，EP8使用MTE Combine；实际实测范围以能力矩阵为准。被裁剪的通信阶段不传输payload，policy只影响区间外的full准备。
+
+URMA端口显式选择沿用原生参数：`--combine-policy urma-v0 --urma-ports 6`或`6+2`。6+2模式保持原生按rank与AIV选择的24个6口/8个2口发送角色，并将其一一映射到TileXR QP；这些是配置角色数，不等于已采集的活跃lane数。当前控制器仅对full/no-dispatch开放显式端口覆盖，其他模式使用auto。
 
 | `--op-mode` | 被测阶段 |
 | --- | --- |

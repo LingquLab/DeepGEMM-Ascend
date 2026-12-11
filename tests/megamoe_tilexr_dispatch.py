@@ -8,15 +8,20 @@ import os
 
 class DispatchDomain:
     def __init__(self, group, prefix, include, config, domain, combine_urma, *, clock_align=False, lead_us=200000,
-                 allocation_capacity=0, dispatch_urma=True):
+                 allocation_capacity=0, dispatch_urma=True, urma_ports='auto'):
         import deep_gemm
         import torch
+        from megamoe_tilexr import tilexr_combine_port_policy
+        policy = tilexr_combine_port_policy(group.size(), urma_ports) if combine_urma else None
+        if combine_urma and getattr(deep_gemm._C, '_tilexr_combine_protocol_version', 0) != 2:
+            raise RuntimeError('TileXR批次Combine需要重建当前源码的Host扩展，不能复用旧Host库')
         self.comm = ct.c_void_p()
         self.library = ct.CDLL(str(prefix / 'lib64/libtile-comm.so'), mode=ct.RTLD_GLOBAL)
         self.library.TileXRCommDestroy.argtypes = [ct.c_void_p]
         self.library.TileXRCommInitRankWithSharedQpDomain.argtypes = [ct.c_int, ct.c_int, ct.c_int, ct.POINTER(ct.c_void_p)]
         self.group, self.handle = group, None
         self.combine_urma = combine_urma
+        self.transport_info = None
         self.descriptors = self.channels = None
         self.combine_descriptors = None
         self.clock = self.mailboxes = self.control = None
@@ -33,17 +38,36 @@ class DispatchDomain:
         os.environ['TILEXR_ENABLE_UDMA'] = '1'
         os.environ['TILEXR_UDMA_SHARED_QP_COUNT'] = str(group.size() + 32)
         os.environ['TILEXR_UDMA_USE_PEER_MEM'] = '1'
+        if policy:
+            if os.environ.get('TILEXR_UDMA_QP_ROUTE_SPEC'):
+                raise ValueError('显式QP_ROUTE_SPEC与--urma-ports冲突，请通过命令行选择端口策略')
+            os.environ['TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT'] = str(policy['six_port_qps'])
+        else:
+            os.environ['TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT'] = str(min(16, group.size() + 32))
         try:
             status = self.library.TileXRCommInitRankWithSharedQpDomain(domain, group.size(), group.rank(), ct.byref(self.comm))
             if status: raise RuntimeError(f'TileXR shared QP domain init failed: {status}')
             from megamoe_tilexr_control import TileXRHostControl
             self.control = TileXRHostControl(self)
+            if policy:
+                query = self.library.TileXRUDMAGetSharedQpPortCounts
+                query.argtypes = [ct.c_void_p, ct.POINTER(ct.c_uint32), ct.POINTER(ct.c_uint32)]
+                query.restype = ct.c_int
+                six, two = ct.c_uint32(), ct.c_uint32()
+                status = query(self.comm, ct.byref(six), ct.byref(two))
+                if status or (six.value, two.value) != (policy['six_port_qps'], policy['two_port_qps']):
+                    raise RuntimeError(f'TileXR端口配置未生效: status={status}, six={six.value}, two={two.value}')
+                self.transport_info = dict(policy, six_port_qps=six.value, two_port_qps=two.value,
+                    completion_policy='batch-ordered-cqe-sq-frontier', protocol_version=2,
+                    combine_qp_begin=group.size(), combine_qp_end=group.size() + 31)
             bridge = deep_gemm._C._tilexr_dispatch_domain(self.library._handle, self.comm.value, self.bytes, group.rank())
             self.descriptors, self.channels = bridge['descriptors'], bridge['channels']
             self.combine_descriptors = bridge['combine_descriptors']
             self.handle = deep_gemm._C._tilexr_dispatch_buffer(
                 group.rank(), bridge['peers'], self.bytes, self.channels.data_ptr() if dispatch_urma else 0, str(include),
                 self.combine_descriptors.data_ptr() if combine_urma else 0)
+            if policy:
+                self.handle.tilexr_combine_port_mode = policy['port_mode']
             prime(self.handle)
             self.buffer = self.handle.buffer
             if clock_align:
@@ -136,6 +160,7 @@ def test(local_rank, args, *, control_group=None, native_group=None):
             elif args.dispatch_urma_write or combine_urma:
                 Domain = DispatchDomain
                 domain_options['dispatch_urma'] = args.dispatch_urma_write
+                domain_options['urma_ports'] = getattr(args, 'urma_ports', 'auto')
                 if world not in (8, 16, 64):
                     raise ValueError('TileXR shared-QP域当前支持EP8/16/64')
             else:
@@ -155,6 +180,7 @@ def test(local_rank, args, *, control_group=None, native_group=None):
                                 allocation_capacity=allocation_capacity,
                                 **domain_options) as domain:
                 validation_control = domain.control.backend
+                transport_info = getattr(domain, 'transport_info', None)
                 from megamoe_tilexr_timing import TileXRTiming
                 timing = TileXRTiming(domain, args, rank, (e, capacity, k, h, i, shared, clamp), weights, shared_weights, tokens)
                 views = domain.slice_inputs(domain.handle)
@@ -211,6 +237,7 @@ def test(local_rank, args, *, control_group=None, native_group=None):
                 record['validation_control'] = validation_control
                 record['torch_process_group_initialized'] = dist.is_initialized()
                 record.update(instrumentation)
+                record['transport_info'] = transport_info
                 record['allocation_capacity'] = allocation_capacity
                 record['workspace_progress_blocks'] = progress_blocks
                 records.append(record)
@@ -225,6 +252,7 @@ def test(local_rank, args, *, control_group=None, native_group=None):
             record['validation_control'] = validation_control
             record['torch_process_group_initialized'] = dist.is_initialized()
             record.update(instrumentation)
+            record['transport_info'] = transport_info
             record['allocation_capacity'] = allocation_capacity
             record['workspace_progress_blocks'] = progress_blocks
             records.append(record)

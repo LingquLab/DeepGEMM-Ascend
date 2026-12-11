@@ -1,7 +1,7 @@
 #pragma once
 // Copyright (c) 2026, DeepGEMM Ascend contributors.
 // PR2 Combine批次接口的TileXR队列适配；每个AIV独占从描述符基址起的一个QP。
-// 与Dispatch使用不同QP，WQE经MTE3发布；当前适配选择逐行CQE及按完成数回收。
+// 与Dispatch使用不同QP，WQE经MTE3发布；批次末尾有序CQE配合SQ frontier回收。
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/comm/combine_qp_layout.hpp>
 #include <deep_gemm/ep64_dispatch/tilexr_channel.hpp>
@@ -25,8 +25,9 @@ public:
     __ubuf__ State* state;
     uint32_t num_written_wqes = 0;
     __aicore__ Jetty(__ubuf__ State* s, __ubuf__ uint8_t* scratch, __gm__ TileXRChannel* peers,
-                     uint32_t rank, uint32_t core, uint32_t num_ranks): peers_(peers), scratch_(scratch),
-                     rank_(rank), num_ranks_(num_ranks), qp_(peers[0].qp + core), state(s) {
+                     uint32_t rank, uint32_t core, uint32_t num_ranks, uint32_t port_mode):
+                     peers_(peers), scratch_(scratch), rank_(rank), num_ranks_(num_ranks),
+                     qp_(peers[0].qp + urma::tilexr_combine_qp_slot(core, rank, num_ranks, port_mode)), state(s) {
         info_ = reinterpret_cast<__gm__ TileXR::UDMAInfo*>(peers[0].info);
         // shared-QP域同一qp的所有peer共享物理SQ/CQ；选任一非self条目读取队列。
         queue_ = TileXR::UDMAGetWQCtx(info_, rank == 0 ? 1 : 0, qp_);
@@ -53,14 +54,19 @@ public:
         TileXR::UDMAClearWqeScratch(wqe, kWqeBytes);
         TileXR::UDMAFillSqeCtx<TileXR::UDMAOpcode::WRITE>(reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe),
             reinterpret_cast<__gm__ uint8_t*>(peers_[peer].remote_base + offset),
-            TileXR::UDMAGetRemoteMemInfo(info_, peer, qp_), head, TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION);
+            TileXR::UDMAGetRemoteMemInfo(info_, peer, qp_), head, 0U);
         TileXR::UDMAFillSgeCtx(reinterpret_cast<__ubuf__ TileXR::UDMASgeCtx*>(wqe + sizeof(TileXR::UDMASqeCtx)),
             bytes, reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ void*>(src)), queue_->localTokenId);
         ++num_written_wqes;
         return head + 1;
     }
-    // 当前写者逐行请求CQE，因此完成数按行累加；批次checkpoint须另配SQ frontier回收。
-    __aicore__ void checkpoint_last_write() { state->completions += num_written_wqes; }
+    // 完成计数按批次递增；最后WRITE的有序完成覆盖该批所有前序WRITE。
+    __aicore__ void checkpoint_last_write() {
+        assert(num_written_wqes > 0);
+        auto last = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(scratch_ + (num_written_wqes - 1) * kWqeBytes);
+        last->flag = TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
+        ++state->completions;
+    }
     __aicore__ void flush_stage() {
         asc_sync_data_barrier(DSB_UB);
         notify<PIPE_S, PIPE_MTE3>(kWqeReady);
@@ -81,13 +87,13 @@ public:
         if (state->head == state->committed_head) return;
         TileXR::UDMADeviceQueueState device;
         device.Store(queue_->headAddr, state->head);
-        device.Store(queue_->wqeCntAddr, device.Load(queue_->wqeCntAddr) + state->head - state->committed_head);
+        device.Store(queue_->wqeCntAddr, state->completions);
         TileXR::UDMARingDoorbell(state->head, queue_);
         state->committed_head = state->head;
     }
     __aicore__ uint32_t poll() {
         if (state->completed != state->completions) {
-            const auto status = TileXR::UDMAPollCQ(info_, rank_ == 0 ? 1 : 0, qp_, state->completions);
+            const auto status = TileXR::UDMAPollCQUntilSqTail(info_, rank_ == 0 ? 1 : 0, qp_, state->head);
             assert(status == 0);
             state->completed = state->completions;
         }

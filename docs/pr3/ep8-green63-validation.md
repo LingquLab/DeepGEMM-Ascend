@@ -27,3 +27,9 @@
 验收必须同时满足：launcher 退出 0、8 份 rank 记录完整、三轮正确性和资源销毁通过、URMA Combine 与 MTE Combine 精确对拍、实际 URMA 行数与路由推导一致。balanced 的 EP8 用例还要求非零 URMA 行数，零传输不得标为 URMA 通过；控制仍复用 TileXR Host bootstrap，不初始化 Gloo。
 
 45 项 Python CPU 回归与 C++ peer 规则检查通过；本轮设备证据限上述单机 8p、BS32、三轮功能校验。尚未验证其他 BS、timer/clock 组合、性能矩阵、长稳或本次改动在 16p/64p 上的设备回归，不将有限用例通过描述为长期稳定。
+
+## 与 PR3 最新协议集成的边界
+
+提交 PR 时，目标分支已新增 `232163eb3af0d3e532e3f722f3a401eb3bee0c05` 的端口与批次完成协议。独立修复分支同步该基线，保留批次末尾有序 CQE、SQ frontier 回收及运行时端口数量核对；EP8 的 auto/6 使用 40 个六端口 QP，6+2 仍未开放。
+
+集成后 49 项 Python CPU 回归和 C++ QP/peer 规则检查通过。上述 `6f3c6e2` 的设备实测对应集成前协议，不作为新批次完成协议的设备通过证据；当前集成候选仍需补充单机 8p MTE/MTE 与 URMA/URMA 实机复核，因此以草稿 PR 提交。

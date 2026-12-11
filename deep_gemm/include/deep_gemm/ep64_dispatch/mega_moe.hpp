@@ -1650,7 +1650,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     static_assert(wqe_addr + tilexr_combine::kBatchRows * tilexr_combine::kWqeBytes <= ub_ready_sentinel.addr);
     auto jetty_state = reinterpret_cast<__ubuf__ tilexr_combine::State*>(uint64_t{state_addr});
     tilexr_combine::Jetty jetty(jetty_state, reinterpret_cast<__ubuf__ uint8_t*>(uint64_t{wqe_addr}),
-        reinterpret_cast<__gm__ TileXRChannel*>(sym_buffer.combine_urma_channels), rank_idx, core_idx, kConfig.num_ranks);
+        reinterpret_cast<__gm__ TileXRChannel*>(sym_buffer.combine_urma_channels), rank_idx, core_idx,
+        kConfig.num_ranks, DEEP_GEMM_COMBINE_URMA_PORT_MODE);
     const uint32_t batch_rows = num_tokens > 256 ? 32u : tilexr_combine::kBatchRows;
     const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
     const uint32_t initial_urma_head = jetty_state->head;

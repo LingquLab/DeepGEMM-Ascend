@@ -21,6 +21,15 @@ __aicore__ constexpr uint32_t combine_lane(uint32_t core, uint32_t rank, uint32_
     return combine_num_lanes(num_ranks, port_mode) == kCombineNumLanes and core % 4 == rank % 4 ? 1 : 0;
 }
 
+// TileXR的6口QP在前、2口QP在后；保留原生每rank八个2口AIV的选择。
+__aicore__ constexpr uint32_t tilexr_combine_qp_slot(uint32_t core, uint32_t rank,
+                                                   uint32_t num_ranks, uint32_t port_mode) {
+    if (combine_num_lanes(num_ranks, port_mode) == 1)
+        return core;
+    const auto selected = rank % 4, offset = core % 4, group = core / 4;
+    return offset == selected ? 24 + group : group * 3 + offset - (offset > selected);
+}
+
 // Every lane retains the original [owner SQs][peer-rank channels] layout.
 __aicore__ constexpr uint32_t combine_lane_table_offset(uint32_t lane, uint32_t num_owners, uint32_t num_ranks) {
     return lane * (num_owners + num_ranks);

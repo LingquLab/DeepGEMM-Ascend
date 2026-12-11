@@ -1081,17 +1081,22 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if constexpr (kLowLatency) {
                 const auto metadata_ptr = kWorkspace.fast_src_metadata.get_ptr(buffer,
                     kConfig.get_src_metadata_idx(pull.expert.local_expert_idx, src_rank_idx, src_slot_idx, layout::kNumFastSrcSlotsPerExpert));
+                const auto record_words = reinterpret_cast<__gm__ uint32_t*>(metadata_ptr);
+                uint32_t ready_metadata = 0;
                 const auto trace = timer.begin(AIV_DISPATCH_WAIT);
                 comm::wait_until([&]() __aicore__ {
-                    if (((token_metadata = asc_load_dev(metadata_ptr)) & layout::kRecordArrivalBit) != 0)
+                    if (((ready_metadata = asc_load_dev(record_words)) & layout::kRecordArrivalBit) != 0)
                         return true;
                     comm::backoff();
                     return false;
                 }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
                 timer.finish(AIV_DISPATCH_WAIT, trace);
                 timer.annotate(AIV_DISPATCH_WAIT, trace, pull.pool_block_idx);
-                asc_store_dev(metadata_ptr, uint64_t{0});
-                token_metadata &= ~uint64_t{layout::kRecordArrivalBit};
+                asc_sync_data_barrier(DSB_DDR);
+                token_metadata = (static_cast<uint64_t>(asc_load_dev(record_words + 1)) << 32) |
+                                 (ready_metadata & ~layout::kRecordArrivalBit);
+                // 只退休ready字，不以64位清零覆盖payload或后续发布。
+                asc_store_dev(record_words, uint32_t{0});
 
                 // 首波只探一次下一行，不轮询；两行分别占用已有的相邻 UB 槽。
                 // scale 行有 padding 的形状不能用下面的紧排 DMA。
@@ -1103,14 +1108,17 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         const auto second_ptr = kWorkspace.fast_src_metadata.get_ptr(buffer,
                             kConfig.get_src_metadata_idx(pull.expert.local_expert_idx, src_rank_idx,
                                 pull.src_m_idx - peer_begin, layout::kNumFastSrcSlotsPerExpert));
-                        const uint64_t candidate = asc_load_dev(second_ptr);
+                        const auto second_words = reinterpret_cast<__gm__ uint32_t*>(second_ptr);
+                        const uint32_t candidate = asc_load_dev(second_words);
                         if ((candidate & layout::kRecordArrivalBit) != 0) {
-                            second_metadata = candidate & ~uint64_t{layout::kRecordArrivalBit};
+                            asc_sync_data_barrier(DSB_DDR);
+                            second_metadata = (static_cast<uint64_t>(asc_load_dev(second_words + 1)) << 32) |
+                                              (candidate & ~layout::kRecordArrivalBit);
                             src_token_stride = dispatch_pair_stride(static_cast<uint32_t>(token_metadata) / kConfig.num_topk,
                                 static_cast<uint32_t>(second_metadata) / kConfig.num_topk, kNumAICores);
                             if (src_token_stride != 0) {
                                 wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx + 1);
-                                asc_store_dev(second_ptr, uint64_t{0});
+                                asc_store_dev(second_words, uint32_t{0});
                                 pull.src_rank_idx = src_rank_idx;
                                 consume_src_row();
                                 pull.m_idx_in_block += kNumAICores;

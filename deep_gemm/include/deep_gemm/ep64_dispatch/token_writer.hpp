@@ -225,10 +225,12 @@ public:
         const auto cq = entity->cqContextAddr[qp].contextInfo.ubJfc;
         constexpr uint32_t sdk_poll_threshold = 10;
         const uint32_t headroom = kWritesPerWindowBatch * max_batches + sdk_poll_threshold;
+        // 本路径每个WRITE都请求CQE，以CQ全部退休判断跨轮重用。
+        // Hcomm的sqTail可能是最后完成槽位，不能与next SQ head作相等比较。
         return sq.sqDepth >= 32 and sq.sqDepth > headroom and (sq.sqDepth & (sq.sqDepth - 1)) == 0 and
                cq.cqDepth >= 32 and cq.cqDepth > headroom and (cq.cqDepth & (cq.cqDepth - 1)) == 0 and
                cq.cqeSize >= sizeof(uint64_t) and cq.cqeSize % sizeof(uint64_t) == 0 and
-               cq.scqVa != 0 and cq.dbVa != 0 and entity->cqHead == entity->cqTail and entity->sqHead == entity->sqTail;
+               cq.scqVa != 0 and cq.dbVa != 0 and entity->cqHead == entity->cqTail;
     }
 
     __aicore__ BatchTicket batch_ticket(uint64_t channel) const {

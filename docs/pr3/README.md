@@ -4,7 +4,11 @@
 
 入口已补充每机8卡的EP8/16/64拓扑：EP8使用MTE，URMA Dispatch接受EP16/64。peer映射和clock借用区按实际rank数构造；URMA Dispatch使用QP `0..world-2`，Combine使用 `world..world+31`，EP16仍为原来的48个QP，EP64为96个QP。新增EP8/64仅完成CPU检查，尚未完成C++/设备编译或实机验证，不能将下文16p结果扩展到8p/64p。绿区因资源占用已暂停，不能据本文自动恢复测试。
 
-**2026-12-11：16p full六BS×timer0/1正式复测已完成**，clock1/at-first，每侧60轮，正确性、trace及收尾均通过。原生MTE Dispatch＋URMA Combine与TileXR URMA Dispatch＋URMA Combine的性能差异较大，完整参数、12case分布和路径边界见[本轮报告](../megamoe/pr3-16p-urma-full-20261211.md)。这次没有补测其他op-mode或clock every。
+**新增MTE Dispatch＋URMA Combine同路径16p对照已完成**：不传`--dispatch-urma-write`，显式使用`--combine-policy urma-v0`。六BS×timer0/1、clock1/at-first、ABBA四组通过；[完整入参与性能](../megamoe/pr3-16p-mte-urma-full-20261211.md)列出实际差异及队列/端点边界。
+
+该组合需要`b583b25`或后续源码及重新构建的Host扩展，不能仅同步Python后复用此前`173bb19`的Host库。本轮两机实测库SHA和构建路径见报告。
+
+**此前2026-12-11：16p full六BS×timer0/1正式复测已完成**，clock1/at-first，每侧60轮，正确性、trace及收尾均通过。原生MTE Dispatch＋URMA Combine与TileXR URMA Dispatch＋URMA Combine的性能差异较大，完整参数、12case分布和路径边界见[本轮报告](../megamoe/pr3-16p-urma-full-20261211.md)。这次没有补测其他op-mode或clock every。
 
 **此前a5-31-22/23的16p full已跑通**：2026-12-08，BS32、URMA Dispatch＋URMA Combine、三轮功能校验、timer0/clock0，16rank全部通过且前后空闲。已部署的主机可直接使用“首次运行”中的命令和现成`env-bind.sh`，无需重新clone、构建或覆盖环境文件。
 
@@ -119,11 +123,12 @@ bash "$REPO/scripts/launch_megamoe_ep64.sh" \
 | 参数 | Dispatch | Combine |
 | --- | --- | --- |
 | `--comm-backend tilexr --combine-policy mte` | 原生MTE kernel＋TileXR memory domain | MTE |
-| 再加`--dispatch-urma-write` | 迁移的URMA WRITE（含同机/首块MTE路径） | MTE |
+| `--comm-backend tilexr --combine-policy urma-v0`（不传Dispatch开关） | 原生MTE Dispatch调度＋TileXR shared-QP域 | **URMA v0调度＋TileXR队列，EP16 full六BS/T0/T1已测**；EP64及其他模式未在本轮实测 |
+| `--comm-backend tilexr --dispatch-urma-write --combine-policy mte` | 迁移的URMA WRITE（含同机/首块MTE路径） | MTE |
 | `--comm-backend tilexr --dispatch-urma-write --combine-policy urma-v0` | 同上 | 原URMA v0调度＋TileXR队列 |
 | `--combine-policy auto` | 由是否传Dispatch开关决定 | 保留原形状策略，当前EP16选择MTE |
 
-普通memory-only MTE域尚不提供URMA队列。被裁剪的通信阶段不传输payload，policy只影响区间外的full准备。
+MTE Dispatch＋URMA Combine会自动使用shared-QP域，并为原MTE融合kernel接入TileXR队列写者；纯MTE组合仍使用memory-only域。`auto`策略不变。当前shared-QP桥支持EP16/64，EP8使用MTE Combine；实际实测范围以能力矩阵为准。被裁剪的通信阶段不传输payload，policy只影响区间外的full准备。
 
 | `--op-mode` | 被测阶段 |
 | --- | --- |

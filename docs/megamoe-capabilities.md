@@ -2,7 +2,9 @@
 
 仅按“原生旧入口 / TileXR”分列，MTE/URMA是参数组合。TileXR列中，**当前候选已实机验证**加粗，*已实现但未完成当前匹配实测*使用斜体；不支持保持普通字体。历史记录单列说明，不能代替新入口的验证。
 
-2026-12-11新增22/23双机16p full四组正式复测：PR1 MTE Dispatch＋URMA Combine，对比PR3 URMA Dispatch＋URMA Combine；六BS×timer0/1、clock1/at-first均通过，逐rank输出指纹一致。Dispatch及队列配置不同，不能当作纯通信域开销，见[本轮完整参数与性能](megamoe/pr3-16p-urma-full-20261211.md)。其余单元格保留原验证范围。
+本轮又完成相同Dispatch路径的四组对照：**原生与TileXR均为MTE Dispatch＋URMA v0 Combine，16p六BS×timer0/1、clock1/at-first，各侧60轮，输出指纹及收尾通过**。队列写者、CQE策略与端口布局仍有区别，见[同路径性能报告](megamoe/pr3-16p-mte-urma-full-20261211.md)；下方full性能列更新为这组数据。
+
+2026-12-11此前新增22/23双机16p full四组正式复测：PR1 MTE Dispatch＋URMA Combine，对比PR3 URMA Dispatch＋URMA Combine；六BS×timer0/1、clock1/at-first均通过，逐rank输出指纹一致。Dispatch及队列配置不同，不能当作纯通信域开销，见[本轮完整参数与性能](megamoe/pr3-16p-urma-full-20261211.md)。其余单元格保留原验证范围。
 
 此前在a5-31-22（177.31.22.1）和a5-31-23（177.31.23.1）各0–7、共16p，完成当前七项控制隔离与参考校验用例后，按用户要求停止测试。七项数值/控制来源验收通过；六项原控制器通过，第七项测试体退出0、独立资源后查安全，但原即时后查失败回执保留。该组用于功能调试，不纳正式性能对照，见[本组验证记录](pr3/validation-16p-control.md)。
 
@@ -10,7 +12,7 @@
 
 | 能力/参数 | 原生旧入口 | TileXR | 相对原生旧入口性能 |
 | --- | --- | --- | --- |
-| `full` | **PR1 MTE Dispatch＋URMA v0 Combine，16p六BS×T0/T1、C1通过**；原生URMA Dispatch仅EP64实验入口，不是本轮基线 | **URMA WRITE Dispatch＋URMA v0 Combine：16p六BS×T0/T1、C1、每侧60轮通过**；*普通MTE及其他参数保留原未测范围* | 2026-12-11：<br>BS32：T0 +56.97% / T1 +57.68%<br>BS64：T0 +94.70% / T1 +99.32%<br>BS128：T0 +99.06% / T1 +99.54%<br>BS256：T0 +160.48% / T1 +147.90%<br>BS512：T0 +142.09% / T1 +142.77%<br>BS1024：T0 +126.33% / T1 +126.61%<br>正数更慢；原生Dispatch为MTE，包含算法及队列差异；[完整分布](megamoe/pr3-16p-urma-full-20261211.md)。旧MTE近似性能仅见历史表 |
+| `full` | **PR1 MTE Dispatch＋URMA v0 Combine，16p六BS×T0/T1、C1通过**；PR1无双URMA16p入口 | **MTE Dispatch＋URMA Combine：16p六BS×T0/T1、C1、各侧60轮通过**；**此前URMA Dispatch＋URMA Combine同范围已通过**；*其他组合保留未测范围* | 两侧MTE Dispatch＋URMA Combine：<br>BS32：T0 +4.98% / T1 +4.11%<br>BS64：T0 +5.50% / T1 +5.03%<br>BS128：T0 +7.64% / T1 +7.28%<br>BS256：T0 +21.62% / T1 +19.94%<br>BS512：T0 +47.04% / T1 +46.23%<br>BS1024：T0 +45.19% / T1 +45.03%<br>正数更慢；队列/CQE/端点仍有差异；[完整分布](megamoe/pr3-16p-mte-urma-full-20261211.md)；[此前Dispatch不同的对照](megamoe/pr3-16p-urma-full-20261211.md) |
 | `dispatch` | 原DeepEP API保留，历史BS32/C1/30轮event通过；另有新增原生裁剪 | *MTE/URMA独立Dispatch已实现，未完成本轮新入口匹配验证；历史BS32基础通过* | 没有本轮匹配正式性能对照 |
 | `combine` | 原DeepEP API保留，历史BS32/C1/30轮event通过；融合裁剪对照另计 | **MTE combine-only作为NC/仅GMM的区间外参考调用已通过**；*独立MTE/URMA Combine用例未完成本轮匹配验证* | 验证用Combine不计入选中模式event，不冒充独立Combine性能 |
 | `no-combine` | PR1无此旧入口；新增原生裁剪，本轮BS32/T0/C0三轮通过 | **MTE BS32/T0/C0三轮、URMA BS128/T1/C1三轮＋10预热30正式通过；逐route交付及full输出零容差校验** | 新增裁剪对照；本轮BS/timer条件未配齐，不给正式差异百分比 |
@@ -26,9 +28,10 @@
 | 能力/参数 | 原生旧入口 | TileXR |
 | --- | --- | --- |
 | 默认MTE Dispatch＋MTE Combine | 原生kernel保留 | **本轮MTE域no-combine与仅GMM验证通过**；*其他模式已实现未完成本轮验证* |
+| MTE Dispatch＋`--combine-policy urma-v0` | **PR1 full六BS/T0/T1、clock1已测** | **原MTE融合调度＋TileXR shared-QP Combine，EP16 full六BS/T0/T1、clock1已测**；*其他模式与EP64已实现未测* |
 | `--dispatch-urma-write` | 原生EP64实验入口保留，本轮不作EP16旧基线 | **迁移的URMA WRITE Dispatch，队列和注册由TileXR持有；本轮full/no-dispatch/no-combine验证通过** |
 | `--combine-policy mte` | 原逻辑保留 | **MTE域及验证用MTE Combine已运行**；*URMA Dispatch＋MTE Combine独立全模式组合已实现未完成本轮验证* |
-| `--combine-policy urma-v0` | 原full/no-dispatch保留Hcomm队列 | **URMA域full/no-dispatch通过；no-combine只在区间外full准备时使用此policy**；普通memory-only域不提供URMA队列 |
+| `--combine-policy urma-v0` | 原full/no-dispatch保留Hcomm队列 | **MTE/URMA Dispatch的full六BS/T0/T1，以及此前URMA no-dispatch128通过**；*其他模式未完成匹配验证*；关闭Combine的模式只在区间外准备使用该policy |
 | `--combine-policy auto` | 原EP/形状策略保留 | *保留原选择逻辑，EP16选MTE，不固定URMA v0；本轮未单独测试auto* |
 | 关闭通信阶段时的policy | 新增裁剪也跳过相应阶段 | **关闭的阶段不在被测kernel发送payload**；准备、验证与clock仍可在event外通信 |
 | `--urma-ports 6/6+2` | 原full/no-dispatch支持 | 不支持；只接受auto |
@@ -67,7 +70,7 @@ MTE phase使用真实v4事件/cycle、1000起的独立ID及名称字典、按记
 
 原生旧DeepEP三通信API、历史35个基础组合和旧MTE60轮数据均保留原范围。no-combine/full源临时区末态快照差异仍未归因；当前组合参考使用真实送达值和最终输出，不把临时区末态当作正确结果。
 
-按用户指令，本组结束后停止全部后续NPU测试。12月11日已完成full六BS×timer0/1的原生MTE Dispatch/URMA Combine与TileXR双URMA四组对照；同算法MTE新入口完整交叉对照、其余模式/phase/路由抽样未完成，明确保留未测标记，不将失败chunk或probe拼成完整正式性能结论。
+按用户指令，本组结束后停止全部后续NPU测试。12月11日已完成full六BS×timer0/1的两侧MTE Dispatch＋URMA Combine四组对照，以及此前原生MTE Dispatch/URMA Combine与TileXR双URMA四组对照；MTE Dispatch＋MTE Combine在新入口的完整交叉对照、其余模式/phase/路由抽样未完成，明确保留未测标记，不将失败chunk或probe拼成完整正式性能结论。
 
 - [本组16p验证记录](pr3/validation-16p-control.md)
 - [双机16p README](pr3/README.md)

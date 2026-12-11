@@ -2,7 +2,7 @@
 
 本指南用于双机各8卡、EP16：TileXR负责通信域和peer-memory，选择URMA时也持有SQ/CQ；DeepGEMM执行MTE或迁移的URMA Dispatch、GMM及Combine。支持七种阶段组合，包括仅运行非通信计算的`no-dispatch-combine`。建议先以BS32、timer0/clock0确认正确性，再按能力矩阵开启打点。
 
-入口已补充每机8卡的EP8/16/64拓扑：EP8使用MTE，URMA Dispatch接受EP16/64。peer映射和clock借用区按实际rank数构造；URMA Dispatch使用QP `0..world-2`，Combine使用 `world..world+31`，EP16仍为原来的48个QP，EP64为96个QP。新增EP8/64仅完成CPU检查，尚未完成C++/设备编译或实机验证，不能将下文16p结果扩展到8p/64p。绿区因资源占用已暂停，不能据本文自动恢复测试。
+入口支持每机8卡的EP8/16/64拓扑。EP8 的 MTE/MTE 已完成绿区 63 单机功能验证；显式 URMA/URMA 的同机 peer 适配与 CPU 检查已完成，设备验证尚待进行，见[单机8p验证记录](ep8-green63-validation.md)。peer映射和clock借用区按实际rank数构造；URMA Dispatch使用QP `0..world-2`，Combine使用 `world..world+31`，EP8/16/64分别需要40/48/96个QP。不能将下文16p结果扩展到8p/64p，也不能据本文自动恢复已暂停的设备任务。
 
 **新增MTE Dispatch＋URMA Combine同路径16p对照已完成**：不传`--dispatch-urma-write`，显式使用`--combine-policy urma-v0`。六BS×timer0/1、clock1/at-first、ABBA四组通过；[完整入参与性能](../megamoe/pr3-16p-mte-urma-full-20261211.md)列出实际差异及队列/端点边界。
 

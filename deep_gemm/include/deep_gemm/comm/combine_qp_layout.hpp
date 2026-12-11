@@ -6,6 +6,11 @@ namespace deep_gemm::urma {
 
 constexpr uint32_t kCombineNumLanes = 2;
 
+// EP8 显式 URMA 模式覆盖同机非自身 peer；多机仍只覆盖跨机 peer。
+__aicore__ constexpr bool tilexr_combine_has_peer(uint32_t num_ranks, uint32_t rank, uint32_t peer) {
+    return peer != rank and (num_ranks == 8 or peer / 8 != rank / 8);
+}
+
 // port_mode: 0 preserves the upstream selection; 6 and 8 force 6 or 6+2 ports.
 __aicore__ constexpr uint32_t combine_num_lanes(uint32_t num_ranks, uint32_t port_mode = 0) {
     return port_mode == 8 or (port_mode == 0 and (num_ranks == 32 or num_ranks == 64)) ? kCombineNumLanes : 1;

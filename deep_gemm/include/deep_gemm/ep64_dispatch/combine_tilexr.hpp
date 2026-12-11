@@ -3,6 +3,7 @@
 // PR2 Combine批次接口的TileXR队列适配；每个AIV独占从描述符基址起的一个QP。
 // 与Dispatch使用不同QP，WQE经MTE3发布；当前适配选择逐行CQE及按完成数回收。
 #include <deep_gemm/ascend.hpp>
+#include <deep_gemm/comm/combine_qp_layout.hpp>
 #include <deep_gemm/ep64_dispatch/tilexr_channel.hpp>
 #include <tilexr/comm/udma/device/api.h>
 
@@ -19,12 +20,13 @@ class Jetty {
     __gm__ TileXR::UDMAInfo* info_;
     __gm__ TileXR::UDMAWQCtx* queue_;
     __ubuf__ uint8_t* scratch_;
-    uint32_t rank_, qp_, stage_head_;
+    uint32_t rank_, num_ranks_, qp_, stage_head_;
 public:
     __ubuf__ State* state;
     uint32_t num_written_wqes = 0;
     __aicore__ Jetty(__ubuf__ State* s, __ubuf__ uint8_t* scratch, __gm__ TileXRChannel* peers,
-                     uint32_t rank, uint32_t core): peers_(peers), scratch_(scratch), rank_(rank), qp_(peers[0].qp + core), state(s) {
+                     uint32_t rank, uint32_t core, uint32_t num_ranks): peers_(peers), scratch_(scratch),
+                     rank_(rank), num_ranks_(num_ranks), qp_(peers[0].qp + core), state(s) {
         info_ = reinterpret_cast<__gm__ TileXR::UDMAInfo*>(peers[0].info);
         // shared-QP域同一qp的所有peer共享物理SQ/CQ；选任一非self条目读取队列。
         queue_ = TileXR::UDMAGetWQCtx(info_, rank == 0 ? 1 : 0, qp_);
@@ -36,7 +38,9 @@ public:
         state->cq_depth = cq->depth;
         notify<PIPE_MTE3, PIPE_S>(kWqeDone);
     }
-    __aicore__ bool has_peer(uint32_t peer) const { return peer / 8 != rank_ / 8 && peers_[peer].bytes != 0; }
+    __aicore__ bool has_peer(uint32_t peer) const {
+        return deep_gemm::urma::tilexr_combine_has_peer(num_ranks_, rank_, peer) && peers_[peer].bytes != 0;
+    }
     __aicore__ void begin_stage(uint32_t head) {
         wait<PIPE_MTE3, PIPE_S>(kWqeDone);
         stage_head_ = head;

@@ -56,14 +56,15 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
 
 static ep64_dispatch::layout::Workspace get_dispatch_workspace(const layout::Config& config,
                                                               uint32_t num_max_progress_blocks = 0) {
-    DJ_HOST_ASSERT((config.num_ranks == 16 or config.num_ranks == 2 * kNumAICores) and
+    DJ_HOST_ASSERT((config.num_ranks == 8 or config.num_ranks == 16 or config.num_ranks == 2 * kNumAICores) and
                    config.pod_union_sync == layout::PodUnionSync::kOff,
-                   "Dispatch URMA requires EP16/64 and POD Union disabled");
+                   "Dispatch URMA requires EP8/16/64 and POD Union disabled");
+    // EP8 的显式 URMA 路径从首块起读取 URMA inbox，不借首块 MTE 绕过数据面。
     return {{config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
              config.num_topk, config.hidden, config.intermediate_hidden}, num_max_progress_blocks,
             /*batched=*/false, /*peer_owner=*/true, /*window=*/2, /*route_cache=*/true,
             /*first_block=*/false, /*reclaim=*/false, /*direct_first_x=*/false,
-            /*post_only=*/true, /*first_block_mte=*/true, /*merge_payload=*/true, /*expert_segments=*/true,
+            /*post_only=*/true, /*first_block_mte=*/config.num_ranks != 8, /*merge_payload=*/true, /*expert_segments=*/true,
             /*interleave_pull=*/true, /*prioritize_epilogue=*/true, /*pack_after_recv_counts=*/true};
 }
 

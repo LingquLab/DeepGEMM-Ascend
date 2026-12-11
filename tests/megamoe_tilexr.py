@@ -119,8 +119,11 @@ def validate_topology(world, local_ranks, dispatch_urma):
     """在创建通信域之前拒绝当前kernel不支持的拓扑。"""
     if world not in (8, 16, 64) or local_ranks != 8:
         raise ValueError('TileXR统一阶段入口支持每机8卡的EP8/16/64')
-    if dispatch_urma and world not in (16, 64):
-        raise ValueError('TileXR URMA Dispatch支持EP16/64；单机EP8使用MTE')
+
+
+def combine_urma_has_peer(world, rank, peer, *, native=False):
+    """与 TileXR kernel 的实际 URMA peer 选择一致；原生路径仍只选跨机。"""
+    return peer != rank and ((world == 8 and not native) or peer // 8 != rank // 8)
 
 
 def validate(args, parser):
@@ -211,6 +214,12 @@ def verify_dispatch_modes(args, output):
                 valid = all(record[k] == 'PASS' for k in ('finite_output', 'repeated_output', 'expert_counts'))
                 if use_urma:
                     valid &= record['mte_combine_reference'] == 'PASS'
+                    if world == 8 and args.comm_backend == 'tilexr':
+                        expected = record.get('urma_expected_rows')
+                        rows = record.get('urma_rows', [])
+                        valid &= isinstance(expected, int) and expected >= 0 and sum(rows) == expected
+                        if args.routing == 'balanced':
+                            valid &= expected is not None and expected > 0
             else:
                 samples = record['samples']
                 valid = record['correctness'] == 'PASS' and len(samples) == args.tilexr_rounds and all(

@@ -46,8 +46,8 @@ static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, 
     void* raw = nullptr;
     DJ_HOST_ASSERT(query(reinterpret_cast<void*>(communicator), &raw) == 0 and raw != nullptr);
     const auto args = static_cast<CommPrefix*>(raw);
-    DJ_HOST_ASSERT(args->rank == rank and (args->ranks == 16 or args->ranks == 64) and args->udma != nullptr,
-                   "TileXR Dispatch needs EP16/64 and initialized UDMA queues");
+    DJ_HOST_ASSERT(args->rank == rank and (args->ranks == 8 or args->ranks == 16 or args->ranks == 64) and args->udma != nullptr,
+                   "TileXR Dispatch needs EP8/16/64 and initialized UDMA queues");
     const auto world = static_cast<uint32_t>(args->ranks);
     constexpr int64_t payload_offset = 4 * 1024 * 1024;
     std::vector<int64_t> peers;

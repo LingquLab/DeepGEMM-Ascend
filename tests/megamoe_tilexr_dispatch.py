@@ -136,8 +136,8 @@ def test(local_rank, args, *, control_group=None, native_group=None):
             elif args.dispatch_urma_write or combine_urma:
                 Domain = DispatchDomain
                 domain_options['dispatch_urma'] = args.dispatch_urma_write
-                if world not in (16, 64):
-                    raise ValueError('TileXR shared-QP域当前支持EP16/64；EP8使用MTE Combine')
+                if world not in (8, 16, 64):
+                    raise ValueError('TileXR shared-QP域当前支持EP8/16/64')
             else:
                 from megamoe_domains import MteDomain as Domain
             (h, i), e, k, tokens, shared, capacity, clamp = original
@@ -194,8 +194,9 @@ def test(local_rank, args, *, control_group=None, native_group=None):
                     if combine_urma:
                         source_counts = domain.control.all_gather(local_counts)
                         local_experts = slice(rank * (e // world), (rank + 1) * (e // world))
+                        from megamoe_tilexr import combine_urma_has_peer
                         expected_sent = sum(int(row[local_experts].sum()) for source, row in enumerate(source_counts)
-                                            if source // args.num_processes != rank // args.num_processes)
+                                            if combine_urma_has_peer(world, rank, source, native=native))
                         assert sum(sent_rows) == expected_sent, (rank, sent_rows, expected_sent)
                     domain.control.all_reduce(local_counts)
                     counts += local_counts
@@ -218,6 +219,7 @@ def test(local_rank, args, *, control_group=None, native_group=None):
             record = dict(rank=rank, world_size=world, tokens_per_rank=tokens, op_mode='full',
                           dispatch=dispatch_backend, combine=('native-urma-v0' if native else 'tilexr-urma-v0') if combine_urma else 'mte', rounds=args.tilexr_rounds,
                           mte_combine_reference='PASS' if combine_urma else 'NOT_RUN', urma_rows=sent_rows,
+                          urma_expected_rows=expected_sent if combine_urma else None,
                           finite_output='PASS', repeated_output='PASS', expert_counts='PASS', cleanup_completed=True)
             record['output_sha256'] = hashlib.sha256(actual.view(torch.int16).numpy().tobytes()).hexdigest()
             record['validation_control'] = validation_control

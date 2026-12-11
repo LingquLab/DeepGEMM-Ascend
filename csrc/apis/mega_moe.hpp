@@ -443,6 +443,22 @@ static void fp8_fp4_mega_moe(
 }
 
 static void register_apis(py::module_& m) {
+    m.def("_native_dispatch_queue_probe", [](const SymmBuffer& handle) {
+        TORCH_CHECK(handle.allocation != nullptr and handle.allocation->dispatch_urma != nullptr and
+                    handle.buffer_ptrs.size() == 8, "probe requires prepared native EP8 Dispatch queues");
+        auto result = torch::empty({7, 24}, handle.buffer.options().dtype(torch::kInt64));
+        deep_jit::ascend::CompilerOptions options;
+        options.extra_bisheng_flags.emplace_back("-std=c++17");
+        const auto kernel = jit->compile("native_dispatch_queue_probe", R"(
+#include <deep_gemm/ep64_dispatch/native_queue_probe.hpp>
+static void __instantiate() {
+    auto p = reinterpret_cast<void*>(&deep_gemm::ep64_dispatch::native_queue_probe_impl<>);
+}
+)", options);
+        jit->launch(kernel, {.stream = get_current_npu_stream(), .num_blocks = 7}, result.data_ptr<int64_t>(),
+                    static_cast<uint64_t*>(handle.allocation->dispatch_urma->device_channels));
+        return result;
+    });
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
     m.attr("_tilexr_combine_protocol_version") = 2;
     m.def("_tilexr_dispatch_domain", &deep_gemm::tilexr_dispatch_domain);

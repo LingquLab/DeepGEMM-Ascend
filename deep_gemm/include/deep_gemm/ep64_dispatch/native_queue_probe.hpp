@@ -1,0 +1,63 @@
+#pragma once
+
+#include <deep_gemm/ascend.hpp>
+#include <deep_gemm/ep64_dispatch/token_writer.hpp>
+
+namespace deep_gemm::ep64_dispatch {
+
+// 临时只读探针：不提交WQE，正常返回原生writer准入条件。
+template <int = 0>
+__global__ __mix__(0, 1) void native_queue_probe_impl(__gm__ int64_t* output, __gm__ uint64_t* channels) {
+    asc_init();
+    const auto index = static_cast<uint32_t>(block_idx);
+    auto row = output + index * 24;
+    for (uint32_t i = 0; i < 24; ++i) asc_store_dev(row + i, int64_t{0});
+    const auto channel = asc_load_dev(channels + index);
+    asc_store_dev(row, static_cast<int64_t>(channel != 0));
+    if (channel == 0) return;
+    const auto entity = reinterpret_cast<__gm__ AscendC::ChannelEntity*>(channel);
+    asc_store_dev(row + 1, static_cast<int64_t>(entity->sqNum));
+    asc_store_dev(row + 2, static_cast<int64_t>(entity->cqNum));
+    asc_store_dev(row + 3, static_cast<int64_t>(entity->remoteBufferNum));
+    constexpr auto qp = AscendC::HCOMM_URMA_DEFAULT_QP_IDX;
+    if (entity->sqNum <= qp or entity->cqNum <= qp or
+        entity->sqContextAddr == nullptr or entity->cqContextAddr == nullptr) return;
+    const auto sq = entity->sqContextAddr[qp].contextInfo.ubJfs;
+    const auto cq = entity->cqContextAddr[qp].contextInfo.ubJfc;
+    asc_store_dev(row + 4, static_cast<int64_t>(sq.sqDepth));
+    asc_store_dev(row + 5, static_cast<int64_t>(cq.cqDepth));
+    asc_store_dev(row + 6, static_cast<int64_t>(cq.cqeSize));
+    asc_store_dev(row + 7, static_cast<int64_t>(sq.wqeSize));
+    asc_store_dev(row + 8, static_cast<int64_t>(cq.scqVa != 0));
+    asc_store_dev(row + 9, static_cast<int64_t>(cq.dbVa != 0));
+    asc_store_dev(row + 10, static_cast<int64_t>(entity->sqHead));
+    asc_store_dev(row + 11, static_cast<int64_t>(entity->sqTail));
+    asc_store_dev(row + 12, static_cast<int64_t>(entity->cqHead));
+    asc_store_dev(row + 13, static_cast<int64_t>(entity->cqTail));
+    constexpr ub_ptr<uint8_t> scratch(1, urma::kDispatchWriteWorkspaceBytes, 0);
+    urma::TokenWriter writer;
+    const auto status = writer.init(scratch.ptr(), urma::kDispatchWriteWorkspaceBytes);
+    asc_store_dev(row + 14, static_cast<int64_t>(status));
+    asc_store_dev(row + 15, static_cast<int64_t>(writer.can_track_pending_batches(channel, 1)));
+    if (status != 0 or entity->remoteBufferNum != 1 or entity->remoteBufferAddr == nullptr) return;
+    AscendC::TBuffAddr address{};
+    address.dataLen = urma::kDispatchWriteWorkspaceBytes;
+    address.bufferAddr = 0;
+    address.logicPos = static_cast<uint8_t>(AscendC::TPosition::VECCALC);
+    AscendC::LocalTensor<uint8_t> buffer;
+    buffer.SetAddr(address);
+    AscendC::Hcomm<AscendC::COMM_PROTOCOL_UB_CTP> comm;
+    const auto init = comm.Init(scratch.ptr(), urma::kDispatchWriteWorkspaceBytes);
+    asc_store_dev(row + 20, static_cast<int64_t>(init));
+    if (init != 0) return;
+    auto implicit = comm.MakeBatchHandle(channel, buffer, urma::kDispatchWriteWorkspaceBytes);
+    asc_store_dev(row + 16, static_cast<int64_t>(implicit.channelHandle != 0));
+    asc_store_dev(row + 17, static_cast<int64_t>(implicit.buffer.bufferCapacity));
+    const auto remote = entity->remoteBufferAddr[0].bufferInfo.rma;
+    auto explicit_address = comm.MakeBatchHandle(channel, buffer, urma::kDispatchWriteWorkspaceBytes,
+        reinterpret_cast<__gm__ uint8_t*>(remote.addr));
+    asc_store_dev(row + 18, static_cast<int64_t>(explicit_address.channelHandle != 0));
+    asc_store_dev(row + 19, static_cast<int64_t>(remote.addr != 0 and remote.size != 0));
+}
+
+} // namespace deep_gemm::ep64_dispatch

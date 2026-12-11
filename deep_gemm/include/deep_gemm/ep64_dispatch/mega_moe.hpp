@@ -3105,7 +3105,7 @@ __aicore__ __forceinline__ void mega_moe_body(__gm__ rmsnorm_type* output, __gm_
 
     const auto buffer = __builtin_bit_cast(__gm__ uint8_t*, static_cast<uint64_t>(sym_buffer.base));
     const uint32_t rank_idx = sym_buffer.rank_idx;
-    static_assert(not kCombineSentinel or (kLowLatency and kRunGmm and kRunDispatch and kRunCombine));
+    static_assert(not kCombineSentinel or (kLowLatency and kRunCombine));
     const uint32_t combine_bank = kCombineSentinel ? asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->epoch) % 2 : 0;
     const auto routed_m_block_count_ptr = kWorkspace.routed_m_block_count.get_ptr(buffer);
     PhaseTrace<kTrace> trace;

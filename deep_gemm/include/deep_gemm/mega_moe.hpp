@@ -16,7 +16,9 @@
 #include <simt_api/device_functions.h>
 #include <simt_api/common_functions.h>
 
-#if DEEP_GEMM_COMBINE_URMA
+#if DEEP_GEMM_COMBINE_TILEXR
+#include <deep_gemm/ep64_dispatch/combine_tilexr.hpp>
+#elif DEEP_GEMM_COMBINE_URMA
 #include <deep_gemm/comm/urma.hpp>
 #endif
 
@@ -1655,15 +1657,28 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
 #if DEEP_GEMM_COMBINE_URMA
     static_assert(kLowLatency and layout::supports_combine_urma(kConfig.num_ranks));
+#if DEEP_GEMM_COMBINE_TILEXR
+    static_assert(kConfig.pod_union_sync == layout::PodUnionSync::kOff);
+    using JettyState = ep64_dispatch::tilexr_combine::State;
+    constexpr uint32_t kWqeBytes = ep64_dispatch::tilexr_combine::kWqeBytes;
+#else
     using JettyState = urma::State<kConfig.num_ranks>;
+    constexpr uint32_t kWqeBytes = urma::kNumWQEBBBytes;
+#endif
     constexpr uint32_t jetty_state_addr = aligned(ub_push_token.offset(num_push_stages), uint32_t{32});
     constexpr uint32_t wqe_addr = aligned(jetty_state_addr + static_cast<uint32_t>(sizeof(JettyState)), uint32_t{64});
-    static_assert(aligned(static_cast<uint32_t>(sizeof(JettyState)), kDataBlockBytes) <= layout::kJettyCacheBytesPerCore);
-    static_assert(wqe_addr + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes <= UBSizeBytes);
+    static_assert(wqe_addr + (kCombineWqeRows + 1) * kWqeBytes <= UBSizeBytes);
     auto jetty_state = reinterpret_cast<__ubuf__ JettyState*>(static_cast<uint64_t>(jetty_state_addr));
+#if DEEP_GEMM_COMBINE_TILEXR
+    ep64_dispatch::tilexr_combine::Jetty jetty(
+        jetty_state, ub_ptr<uint8_t>(1, 1, wqe_addr).ptr(),
+        reinterpret_cast<__gm__ ep64_dispatch::TileXRChannel*>(urma_channels), rank_idx, core_idx);
+#else
+    static_assert(aligned(static_cast<uint32_t>(sizeof(JettyState)), kDataBlockBytes) <= layout::kJettyCacheBytesPerCore);
     const auto jetty_cache_gm = kWorkspace.urma_jetty_cache.get_ptr(buffer, static_cast<uint64_t>(core_idx) * layout::kJettyCacheBytesPerCore);
     urma::Jetty<kConfig.num_ranks, 1, kCombineWqeRows + 1, kCombineWqeDone> jetty(
         jetty_state, ub_ptr<uint64_t>(1, 1, wqe_addr).ptr(), urma_channels, rank_idx, core_idx, jetty_cache_gm);
+#endif
     const uint32_t batch_rows = num_tokens > 256 ? 32u : kCombineWqeRows;
     const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
     const uint32_t initial_urma_head = jetty_state->head;
@@ -1684,6 +1699,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     const auto submit_urma = [&](bool signal = false) __aicore__ {
         if (jetty.num_written_wqes == 0 and (not signal or not has_unsignaled))
             return;
+#if DEEP_GEMM_COMBINE_TILEXR
+        jetty.checkpoint_last_write();
+#else
         // A checkpoint-only batch also constructs a WQE and rings a doorbell.
         if constexpr (kTimer && kConfig.num_ranks > 1)
             if (jetty.num_written_wqes == 0)
@@ -1704,6 +1722,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         } else {
             has_unsignaled = true;
         }
+#endif
         jetty.flush_stage();
         // 等 WQE DMA 完成，再敲 doorbell。单独的槽信用留给下一批 begin_stage。
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
@@ -2464,7 +2483,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
 #if DEEP_GEMM_COMBINE_URMA
     submit_urma(true);
+#if DEEP_GEMM_COMBINE_TILEXR
+    jetty.close();
+#else
     wait<PIPE_MTE3, PIPE_S>(kCombineWqeDone);
+#endif
     const uint32_t num_urma_rows = jetty_state->committed_head - initial_urma_head - num_nop_wqes;
     asc_store_dev(urma_rows + core_idx, num_urma_rows);
     // Drain issued shared Linear2 tasks before MTE3 drain so AIV0 leaves the quiet-phase gate immediately.
@@ -2480,7 +2503,15 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     wait<PIPE_MTE3, PIPE_S>(kCommDone);
     timer.finish(AIV_COMBINE_MTE_DRAIN, drain_trace);
     uint32_t final_cq_trace = ~0u;
+#if DEEP_GEMM_COMBINE_TILEXR
+    retire_urma();
+    struct CompletedDrain {
+        __aicore__ bool done() const { return true; }
+        __aicore__ bool poll_ready() const { return true; }
+    } urma_drain;
+#else
     auto urma_drain = urma::DrainState::capture(jetty_state);
+#endif
     combine_reduce<kWorkspace, kLowLatency, kRMSNorm>(buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, active_bank, prev_tokens, reduce, rms_weight, rms_eps, timer, [&]() __aicore__ {
         while (epi.phase != sched::BlockPhase::kDone and
                (epi.phase == sched::BlockPhase::kNone or asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms))

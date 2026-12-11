@@ -32,7 +32,7 @@ struct MegaMoEArgs {
     uint32_t tilexr_op_mode = 0;
 };
 
-static void launch_mega_moe(const MegaMoEArgs& args) {
+static void launch_mega_moe(const MegaMoEArgs& args, const std::string& tilexr_include = "") {
     const auto& workspace = args.workspace;
     const auto& config = workspace.config;
     // Select one schedule for the entire group, including ranks with zero local tokens.
@@ -46,7 +46,7 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
     DJ_HOST_ASSERT(!use_urma or (mega_moe::layout::supports_combine_urma(config.num_ranks) and args.urma_rows != nullptr),
                    "URMA Combine requires prepared channels on EP8/16/32/64");
     const bool interleave_nz = is_low_latency and args.num_tokens <= 32;
-    const auto code = std::format("#define DEEP_GEMM_OP_MODE {}\n", args.tilexr_op_mode) + std::format(R"(
+    auto code = std::format("#define DEEP_GEMM_OP_MODE {}\n", args.tilexr_op_mode) + std::format(R"(
 #define DEEP_GEMM_NATIVE_A4 {}
 #define DEEP_GEMM_COMBINE_URMA {}
 #define DEEP_GEMM_COMBINE_URMA_PORT_MODE {}
@@ -68,6 +68,11 @@ static void __instantiate() {{
     // CANN 9.3 的 Hcomm 设备头在 Bisheng C++20 下与系统 libstdc++ 冲突。
     if (is_low_latency)
         options.extra_bisheng_flags.emplace_back("-std=c++17");
+    if (not tilexr_include.empty()) {
+        DJ_HOST_ASSERT(args.urma_channels != nullptr);
+        code = "#define DEEP_GEMM_COMBINE_TILEXR 1\n" + code;
+        options.extra_bisheng_flags.emplace_back("-I" + tilexr_include);
+    }
     if (runtime->get_dry_run()) {
         jit->compile_without_load("mega_moe", code, options);
         return;

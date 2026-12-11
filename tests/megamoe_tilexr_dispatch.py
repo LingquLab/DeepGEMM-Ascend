@@ -8,7 +8,7 @@ import os
 
 class DispatchDomain:
     def __init__(self, group, prefix, include, config, domain, combine_urma, *, clock_align=False, lead_us=200000,
-                 allocation_capacity=0):
+                 allocation_capacity=0, dispatch_urma=True):
         import deep_gemm
         import torch
         self.comm = ct.c_void_p()
@@ -23,7 +23,7 @@ class DispatchDomain:
         self._closed = False
         from megamoe_domains import workspace_layout, close_after_error
         self.bytes, self.slice_inputs, prime, self.allocation_capacity = workspace_layout(
-            group, config, allocation_capacity, dispatch=True)
+            group, config, allocation_capacity, dispatch=dispatch_urma)
         sector = deep_gemm._C._clock_align_mailbox_bytes
         mailbox_offset = (self.bytes + sector - 1) // sector * sector
         mailbox_bytes = group.size() * sector
@@ -42,7 +42,7 @@ class DispatchDomain:
             self.descriptors, self.channels = bridge['descriptors'], bridge['channels']
             self.combine_descriptors = bridge['combine_descriptors']
             self.handle = deep_gemm._C._tilexr_dispatch_buffer(
-                group.rank(), bridge['peers'], self.bytes, self.channels.data_ptr(), str(include),
+                group.rank(), bridge['peers'], self.bytes, self.channels.data_ptr() if dispatch_urma else 0, str(include),
                 self.combine_descriptors.data_ptr() if combine_urma else 0)
             prime(self.handle)
             self.buffer = self.handle.buffer
@@ -120,12 +120,6 @@ def test(local_rank, args, *, control_group=None, native_group=None):
         group = control_group
     records = []
     owns_native_group = native and native_group is None
-    if native:
-        from megamoe_domains import NativeDomain as Domain
-    elif args.dispatch_urma_write:
-        Domain = DispatchDomain
-    else:
-        from megamoe_domains import MteDomain as Domain
     dispatch_backend = 'native-mte' if native else ('tilexr-udma-write' if args.dispatch_urma_write else 'tilexr-mte')
     allocation_capacity = max(getattr(args, 'allocation_capacity', 0),
         *(max(config[3], 1) if config[5] is None else config[5] for config in args.configs))
@@ -135,6 +129,17 @@ def test(local_rank, args, *, control_group=None, native_group=None):
         for index, original in enumerate(args.configs):
             from megamoe_tilexr import dispatch_combine_policy
             combine_urma = dispatch_combine_policy(args, original, world)
+            domain_options = {}
+            if native:
+                from megamoe_domains import NativeDomain as Domain
+                domain_options['hccl_group'] = native_group
+            elif args.dispatch_urma_write or combine_urma:
+                Domain = DispatchDomain
+                domain_options['dispatch_urma'] = args.dispatch_urma_write
+                if world not in (16, 64):
+                    raise ValueError('TileXR shared-QP域当前支持EP16/64；EP8使用MTE Combine')
+            else:
+                from megamoe_domains import MteDomain as Domain
             (h, i), e, k, tokens, shared, capacity, clamp = original
             capacity = max(tokens, 1) if capacity is None else capacity
             weights = deep_gemm.transform_weights_for_mega_moe(
@@ -148,7 +153,7 @@ def test(local_rank, args, *, control_group=None, native_group=None):
                                 (e, capacity, k, h, i, shared), args.tilexr_domain + index, combine_urma,
                                 clock_align=args.clock_align, lead_us=args.clock_align_lead_us,
                                 allocation_capacity=allocation_capacity,
-                                **({'hccl_group': native_group} if native else {})) as domain:
+                                **domain_options) as domain:
                 validation_control = domain.control.backend
                 from megamoe_tilexr_timing import TileXRTiming
                 timing = TileXRTiming(domain, args, rank, (e, capacity, k, h, i, shared, clamp), weights, shared_weights, tokens)

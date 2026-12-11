@@ -16,7 +16,7 @@
 | `dispatch` | 原DeepEP API保留，历史BS32/C1/30轮event通过；另有新增原生裁剪 | *MTE/URMA独立Dispatch已实现，未完成本轮新入口匹配验证；历史BS32基础通过* | 没有本轮匹配正式性能对照 |
 | `combine` | 原DeepEP API保留，历史BS32/C1/30轮event通过；融合裁剪对照另计 | **MTE combine-only作为NC/仅GMM的区间外参考调用已通过**；*独立MTE/URMA Combine用例未完成本轮匹配验证* | 验证用Combine不计入选中模式event，不冒充独立Combine性能 |
 | `no-combine` | PR1无此旧入口；新增原生裁剪，本轮BS32/T0/C0三轮通过 | **MTE BS32/T0/C0三轮、URMA BS128/T1/C1三轮＋10预热30正式通过；逐route交付及full输出零容差校验** | 新增裁剪对照；本轮BS/timer条件未配齐，不给正式差异百分比 |
-| `no-dispatch` | PR1冻结输入重放API保留，旧版六BS数据已保存 | **URMA Combine：BS128/T0/C1，三轮＋10预热30正式通过**；*MTE及其他参数已实现，未完成本轮新入口全档验证* | 旧控制MTE（各侧60轮；新版对照已停止）：<br>BS32：T0 +0.56% / T1 -0.42%<br>BS64：T0 +0.97% / T1 -0.23%<br>BS128：T0 +1.10% / T1 -0.17%<br>BS256：T0 -0.42% / T1 +2.40%<br>BS512：T0 -0.06% / T1 -0.07%<br>BS1024：T0 -0.22% / T1 -0.19%<br>URMA：待匹配复测；原PR1旧入口对照；正数更慢 |
+| `no-dispatch` | **PR1原no-dispatch冻结重放API**；已完成MTE配对 | **MTE六BS×T0/T1/C1，每case30轮，正确性、timer/clock及收尾验收通过**；*另一通信配置仍待匹配验证* | MTE：<br>BS32：-0.63% / -0.28%<br>BS64：+0.94% / -0.09%<br>BS128：+1.21% / -0.02%<br>BS256：-0.26% / +1.97%<br>BS512：-0.10% / +0.03%<br>BS1024：-0.24% / -0.32%<br>[完整30轮分布](megamoe/pr3-modes-fixed-16p-20261211.md)；T0/T1，正数更慢 |
 | `dispatch-combine` | 原DeepEP两个API保留，历史BS32/C1/30轮event通过；融合裁剪另计 | *MTE/URMA已实现，未完成本轮新入口匹配验证；历史BS32基础通过* | 没有本轮匹配正式性能对照 |
 | `no-dispatch-combine` | 新增原生裁剪：BS1024/T1/C1测试体数值与10+30通过；即时资源后查失败，独立后查安全，详见记录 | **MTE仅GMM：BS1024/T1/C1，三轮＋10预热30正式通过，选中输出区保持NaN，组合参考通过**；*URMA路径已实现未完成本轮匹配验证* | 原生配对用例资源首查存在归属未确认PID，不纳正式性能对照 |
 | `baseline`非融合八步 | 原有DeepEP/GMM入口保留 | 不支持 | 不适用 |

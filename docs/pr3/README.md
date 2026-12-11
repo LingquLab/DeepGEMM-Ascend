@@ -4,7 +4,7 @@
 
 已接入[端口与完成协议修复](../megamoe/pr3-perf-diagnosis-20261211.md)：URMA Combine使用批次末尾有序CQE及SQ frontier回收；端口支持`--urma-ports auto/6/6+2`。TileXR端口auto在EP16选择6口、EP64选择6+2，`--combine-policy auto`继续沿用原来的后端选择逻辑。
 
-本次在实机回归前先发布代码、诊断数据和矩阵状态。28项Python CPU检查通过，修复后正式实测尚未完成；此前四档诊断数据不能替代新候选的全档验证。运行时会查询并核对6口/2口QP数量，结果记录完成协议与端口配置，缺少匹配信息时拒绝验收。
+本次在实机回归前先发布代码、诊断数据和矩阵状态。28项Python CPU、C++QP排列及4项设备头编译检查通过；74c0eca五项16p full冒烟已通过。首套MTE Dispatch＋URMA Combine 6口六BS/T0/T1/C1正式ABBA已完成，见[新正式报告](../megamoe/pr3-full-fixed-16p-20261211.md)。纯MTE与6+2仍在采样，先前诊断数据未替代新候选回归。运行时会查询并核对6口/2口QP数量，结果记录完成协议与端口配置，缺少匹配信息时拒绝验收。
 
 入口已补充每机8卡的EP8/16/64拓扑：EP8使用MTE，URMA Dispatch接受EP16/64。peer映射和clock借用区按实际rank数构造；URMA Dispatch使用QP `0..world-2`，Combine使用 `world..world+31`，EP16仍为原来的48个QP，EP64为96个QP。新增EP8/64仅完成CPU检查，尚未完成C++/设备编译或实机验证，不能将下文16p结果扩展到8p/64p。绿区因资源占用已暂停，不能据本文自动恢复测试。
 

@@ -48,13 +48,8 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
              expected_route_weights, local_delivery) = replay['prepared']
         else:
             reference = torch.empty((tokens, h), dtype=torch.bfloat16, device='npu')
-            # 参考准备也是集体操作：先提交完所有rank的输入，完成后再允许清毒重放区。
-            # 这些汇合均在被测event之外，不能依赖HCCL/Host bootstrap的偶然延时。
-            torch.npu.synchronize()
-            control.barrier()
             launch('full', reference, torch.zeros(e // world, dtype=torch.int32, device='npu'), use_urma)
             torch.npu.synchronize()
-            control.barrier()
             counts = state['prefixes'][:, world - 1].cpu().tolist()
             blocks = sum((count + 255) // 256 for count in counts)
             overflow = torch.tensor([int(blocks > state['ring_blocks'])], dtype=torch.int32)

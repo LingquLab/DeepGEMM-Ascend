@@ -15,7 +15,7 @@
 | `full` | **PR1 MTE Dispatch下MTE/MTE、URMA6、URMA6+2三套六BS/T0/T1/C1各60轮通过** | **修复版同三套配置全部通过，跨后端逐rank SHA一致**；**URMA Dispatch＋MTE/URMA6两套full六BS×T0/T1/C1、每case60轮通过**（原生16p无同Dispatch算法基线） | 新版差异T0/T1：<br>MTE/MTE：<br>BS32：-0.17% / -0.31%<br>BS64：-0.16% / -0.18%<br>BS128：-0.19% / +0.12%<br>BS256：-0.00% / +0.47%<br>BS512：-0.37% / -0.14%<br>BS1024：-1.35% / -1.45%<br>URMA6：<br>BS32：+0.32% / -0.40%<br>BS64：+1.77% / +0.39%<br>BS128：+3.07% / +2.87%<br>BS256：+1.27% / +1.33%<br>BS512：+0.86% / +0.75%<br>BS1024：+0.44% / +0.25%<br>URMA6+2：<br>BS32：+0.65% / -0.39%<br>BS64：+1.51% / +0.17%<br>BS128：+2.40% / +2.23%<br>BS256：+1.30% / +1.11%<br>BS512：+0.94% / +0.94%<br>BS1024：+0.52% / +0.34%<br>[完整正式分布](megamoe/pr3-full-fixed-16p-20261211.md)；正数更慢；BS128残差保留 |
 | `dispatch` | 原DeepEP API保留，历史BS32/C1/30轮event通过；另有新增原生裁剪 | *MTE/URMA独立Dispatch已实现，未完成本轮新入口匹配验证；历史BS32基础通过* | 没有本轮匹配正式性能对照 |
 | `combine` | 原DeepEP API保留，历史BS32/C1/30轮event通过；融合裁剪对照另计 | **MTE combine-only作为NC/仅GMM的区间外参考调用已通过**；*独立MTE/URMA Combine用例未完成本轮匹配验证* | 验证用Combine不计入选中模式event，不冒充独立Combine性能 |
-| `no-combine` | PR1无此旧入口；新增原生裁剪，本轮BS32/T0/C0三轮通过 | **MTE BS32/T0/C0三轮、URMA BS128/T1/C1三轮＋10预热30正式通过；逐route交付及full输出零容差校验** | 新增裁剪对照；本轮BS/timer条件未配齐，不给正式差异百分比 |
+| `no-combine` | PR1无此旧入口；新增原生裁剪，本轮BS32/T0/C0三轮通过 | **MTE BS32/T0/C0三轮、URMA BS128/T1/C1三轮＋10预热30正式通过；逐route交付及full输出零容差校验** | 新增裁剪对照；本轮MTE六BS配对在TileXR BS512/T0基础校验阶段停滞、Host交换超时，未纳正式性能；[失败边界](megamoe/pr3-modes-fixed-16p-20261211.md#no-combine当前回归失败与诊断边界) |
 | `no-dispatch` | **PR1原no-dispatch冻结重放API**；已完成MTE配对 | **MTE六BS×T0/T1/C1，每case30轮，正确性、timer/clock及收尾验收通过**；*另一通信配置仍待匹配验证* | MTE：<br>BS32：-0.63% / -0.28%<br>BS64：+0.94% / -0.09%<br>BS128：+1.21% / -0.02%<br>BS256：-0.26% / +1.97%<br>BS512：-0.10% / +0.03%<br>BS1024：-0.24% / -0.32%<br>[完整30轮分布](megamoe/pr3-modes-fixed-16p-20261211.md)；T0/T1，正数更慢 |
 | `dispatch-combine` | 原DeepEP两个API保留，历史BS32/C1/30轮event通过；融合裁剪另计 | *MTE/URMA已实现，未完成本轮新入口匹配验证；历史BS32基础通过* | 没有本轮匹配正式性能对照 |
 | `no-dispatch-combine` | 新增原生裁剪：BS1024/T1/C1测试体数值与10+30通过；即时资源后查失败，独立后查安全，详见记录 | **MTE仅GMM：BS1024/T1/C1，三轮＋10预热30正式通过，选中输出区保持NaN，组合参考通过**；*URMA路径已实现未完成本轮匹配验证* | 原生配对用例资源首查存在归属未确认PID，不纳正式性能对照 |
@@ -70,7 +70,7 @@ MTE phase使用真实v4事件/cycle、1000起的独立ID及名称字典、按记
 
 原生旧DeepEP三通信API、历史35个基础组合和旧MTE60轮数据均保留原范围。no-combine/full源临时区末态快照差异仍未归因；当前组合参考使用真实送达值和最终输出，不把临时区末态当作正确结果。
 
-当前依用户最新指令继续补测。修复后full五套配置已完成，六种非full模式的MTE/URMA6、六BS×T0/T1/C1配对正在串行执行；每组均重新预检并使用资源锁。phase、clock0与其他未完成项仍按单元格标注，不将已排队称为已测试；clock every不测试。
+当前依用户最新指令继续补测。修复后full五套配置已完成，MTE no-dispatch配对已完成，no-combine出现上述失败后批量队列已停止，当前先做有界最小复现；每组均重新预检并使用资源锁。phase、clock0与其他未完成项仍按单元格标注，不将已排队称为已测试；clock every不测试。
 
 - [本组16p验证记录](pr3/validation-16p-control.md)
 - [双机16p README](pr3/README.md)

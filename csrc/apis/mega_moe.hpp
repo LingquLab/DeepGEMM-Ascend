@@ -524,6 +524,11 @@ static void register_apis(py::module_& m) {
             {w.config.num_ring_rows, hidden}, torch::kBFloat16);
         views["combine_input"] = slice_buffer(b, w.combine_input.offset,
             {(topk + (shared > 0)) * capacity, hidden}, torch::kBFloat16);
+        if constexpr (std::is_same_v<std::decay_t<decltype(w)>, ep64_dispatch::layout::Workspace>) {
+            views["combine_banks"] = slice_buffer(b, w.combine_input.offset,
+                {2, (topk + (shared > 0)) * capacity, hidden}, torch::kBFloat16);
+            views["retired_epoch"] = slice_buffer(b, w.retired.offset, {1}, torch::kInt64);
+        }
         views["source_metadata"] = slice_buffer(b, w.routed.src_metadata.offset,
             {w.config.num_full_pool_rows}, torch::kInt32);
         views["route_weights"] = slice_buffer(b, w.routed.topk_weights.offset,

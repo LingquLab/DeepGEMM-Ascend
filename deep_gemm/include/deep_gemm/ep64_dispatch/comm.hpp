@@ -204,6 +204,12 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     // Cover destination ranks and one expert per sending thread group, within the core budget.
     const uint32_t num_metadata_cores = min(max(kConfig.num_ranks, simt::ceil_div(kConfig.num_experts, kNumCountsPerSector)), kNumAICores);
     const uint32_t thread_idx = threadIdx.x;
+#if defined(DEEP_GEMM_DISPATCH_TILEXR)
+    const bool compact_return = kLowLatency && layout::return_batch_width(num_tokens) > 1;
+    const uint64_t return_bank = layout::combine_bank(asc_ldcg(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1);
+#else
+    constexpr bool compact_return = false;
+#endif
     MetadataVfTrace<kTrace> trace;
     trace.open(phase_scratch, scalar_tag, thread_idx);
 
@@ -283,6 +289,11 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         __ubuf__ uint32_t ub_expert_send_count[kConfig.num_experts];
         static_assert(sizeof(ub_expert_send_count) + kConfig.num_ranks * sizeof(int64_t) <= UBSizeBytes, "Metadata UB overflow");
 
+        // Reuse the out-of-range expert-0 counter for the preceding-expert prefix.
+        if (compact_return && expert_begin != 0 && thread_idx == 0)
+            ub_expert_send_count[0] = 0;
+        uint32_t earlier = 0;
+
         // Zero this core's expert counters
         for (uint32_t expert_idx = expert_begin + thread_idx; expert_idx < expert_end; expert_idx += layout::kNumDispatchThreads)
             ub_expert_send_count[expert_idx] = 0;
@@ -314,14 +325,22 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             for (uint32_t token_topk_idx = thread_idx - kNumThreadsPerWarp; token_topk_idx < num_tokens * kConfig.num_topk; token_topk_idx += layout::kNumDispatchThreads - kNumThreadsPerWarp) {
                 const auto expert_idx = *kWorkspace.input.topk_idx.template get_ptr<uint32_t>(buffer, token_topk_idx);
                 assert(expert_idx == ~uint32_t{0} or expert_idx < kConfig.num_experts);
+                if (compact_return)
+                    earlier += expert_idx < expert_begin;
                 // Core 0 initializes every route's destination before publishing this epoch
-                if (core_idx == 0)
+                // Compact valid routes are written only by their expert owner.
+                if (core_idx == 0 && (!compact_return || expert_idx == ~uint32_t{0}))
                     *kWorkspace.token_dst_metadata.get_ptr(buffer, token_topk_idx) =
                         expert_idx == ~uint32_t{0} ? ~uint32_t{0} : (expert_idx / kNumExpertsPerRank << 24) | 0x00ffffffu;
                 if (expert_idx < expert_begin or expert_idx >= expert_end)
                     continue;
                 const uint32_t slot_idx = asc_atomic_add(ub_expert_send_count + expert_idx, 1u);
                 expert_token_topk_idx[static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert + slot_idx] = token_topk_idx;
+            }
+            if (compact_return && expert_begin != 0) {
+                const uint32_t warp_earlier = asc_reduce_add(earlier);
+                if (thread_idx % kNumThreadsPerWarp == 0)
+                    asc_atomic_add(ub_expert_send_count, warp_earlier);
             }
             trace.end(PhaseEvent::MetadataStageRoutes, stage_begin);
         }
@@ -372,13 +391,39 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             const auto remote_base = layout::SymBuffer::map(buffer, dst_rank_idx, ub_offsets);
             const auto token_topk_idx_ptr = expert_token_topk_idx + static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert;
 
+            uint32_t return_base = 0;
+            if (compact_return) {
+                return_base = expert_begin == 0 ? 0 : ub_expert_send_count[0];
+                for (uint32_t e = expert_begin; e < expert_idx; ++e)
+                    return_base += ub_expert_send_count[e];
+            }
+
             // Ship route weights with indices to avoid per-route remote Scalar reads
             for (uint32_t slot_idx = lane_idx; slot_idx < num_send_tokens; slot_idx += kNumThreadsPerWarp) {
                 const uint32_t token_topk_idx = token_topk_idx_ptr[slot_idx];
                 const uint32_t weight_bits = *kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, token_topk_idx);
+                const uint32_t return_row = compact_return ? return_base + slot_idx :
+                    kConfig.get_combine_m_idx(token_topk_idx % kConfig.num_topk, token_topk_idx / kConfig.num_topk);
+                uint32_t route = token_topk_idx;
+                if (compact_return) {
+                    asc_stcg(kWorkspace.token_dst_metadata.get_ptr(buffer, token_topk_idx), (dst_rank_idx << 24) | return_row);
+                    route = layout::pack_return_route(token_topk_idx / kConfig.num_topk, return_row);
+                }
+#if defined(DEEP_GEMM_DISPATCH_TILEXR)
+                if constexpr (kLowLatency) {
+                    // Reset this route before its producer can observe the record.
+                    auto* returned = reinterpret_cast<__gm__ uint8_t*>(kWorkspace.combine_input.get_ptr(
+                        buffer, return_bank * kWorkspace.combine_bank_elems + uint64_t{return_row} * kConfig.hidden));
+                    constexpr uint32_t stride = layout::sentinel_stride_bytes(kConfig.hidden);
+                    for (uint32_t probe = 0; probe < kConfig.hidden * sizeof(uint16_t) / stride; ++probe)
+                        asc_stcg(reinterpret_cast<__gm__ uint64_t*>(returned + layout::sentinel_word_offset(kConfig.hidden, probe)),
+                                  layout::kCombineSentinelU64);
+                    asc_threadfence();
+                }
+#endif
                 asc_stcg((kLowLatency ? kWorkspace.fast_src_metadata : kWorkspace.src_token_metadata).get_ptr(
                     remote_base, kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, kLowLatency ? layout::kNumFastSrcSlotsPerExpert : 0)),
-                    (static_cast<uint64_t>(weight_bits) << 32) | (kLowLatency ? layout::kRecordArrivalBit : 0) | token_topk_idx);
+                    (static_cast<uint64_t>(weight_bits) << 32) | (kLowLatency ? layout::kRecordArrivalBit : 0) | route);
             }
         }
         trace.end(PhaseEvent::MetadataSendRecords, records_begin);

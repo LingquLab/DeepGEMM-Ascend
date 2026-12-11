@@ -30,6 +30,16 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
     rank, world = group.rank(), group.size()
     shared_blocks = (tokens + 255) // 256 if shared else 0
 
+    def returns_for_launch():
+        if 'combine_banks' in state:
+            return state['combine_banks'][(int(state['retired_epoch'].item()) + 1) & 1]
+        return state['combine_input']
+
+    def previous_returns():
+        if 'combine_banks' in state:
+            return state['combine_banks'][int(state['retired_epoch'].item()) & 1]
+        return state['combine_input']
+
     def launch(which, output, urma, before=None):
         deep_gemm._C.fp8_fp4_mega_moe(output, *weights, *shared_weights, None, domain.handle,
             domain.handle.buffer_ptrs, rank, capacity, e, k, h, i, shared,
@@ -56,7 +66,10 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
                 raise ValueError('裁剪模式准备数据超过ring容量，不能重放已被覆盖的输入；需增大ring后再验证')
             if replay is not None:
                 replay['prepared'] = (reference, blocks)
-        shared_output = state['combine_input'][k * capacity:k * capacity + (tokens if shared else 0)]
+        returns = returns_for_launch()
+        # Replay has no metadata producer to initialize arrival markers. Keep this outside the event.
+        returns[:k * capacity].view(torch.uint8).fill_(255)
+        shared_output = returns[k * capacity:k * capacity + (tokens if shared else 0)]
         # 清毒避免被测阶段漏写时误用准备full留下的数据。
         if run_dispatch:
             inputs[8].view(torch.uint8).fill_(255)
@@ -67,7 +80,7 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
             shared_output.fill_(float('nan'))
         if not run_gmm:
             state['routed_output'].fill_(1)
-            state['combine_input'].zero_()  # 模拟专家返回每route全1，shared输出为0。
+            shared_output.zero_()  # 模拟专家返回每route全1，shared输出为0。
             if shared:
                 state['progress'][2, 0, 0, 0] = min(shared_blocks * (h // 256), 32)
         if not run_dispatch:
@@ -100,9 +113,12 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
             state['progress'][0, shared_blocks:shared_blocks + blocks, :, 0].fill_(8)
             if shared and run_gmm:
                 state['progress'][2, 0, 0, 0] = min(shared_blocks * (h // 256), 32)
-            # 清除准备 full 的旧返回值，让漏写通过最终输出暴露。
-            for route in range(k):
-                state['combine_input'][route * capacity:route * capacity + tokens].fill_(float('nan'))
+            # 补齐阶段使用下一bank，并保留本次GMM实际生成的shared输出。
+            shared_result = previous_returns()[k * capacity:k * capacity + tokens].clone() if shared and run_gmm else None
+            returns = returns_for_launch()
+            returns[:k * capacity].view(torch.uint8).fill_(255)
+            if shared_result is not None:
+                returns[k * capacity:k * capacity + tokens].copy_(shared_result)
             composed = torch.full_like(reference, float('nan'))
             torch.npu.synchronize()
             control.barrier()

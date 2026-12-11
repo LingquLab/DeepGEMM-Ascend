@@ -44,6 +44,15 @@ struct Queue {
     }
     void complete_to(uint32_t end) {
         while (hardware_head != end) {
+            // Published payloads produce a CQE only at a requested checkpoint.
+            // A future entry represents the synchronous Dispatch call below.
+            const auto sqe = reinterpret_cast<const TileXR::UDMASqeCtx*>(
+                sq.data() + uint64_t{hardware_head % wq.depth} * 64);
+            if (static_cast<int32_t>(head - hardware_head) > 0 &&
+                (sqe->flag & TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION) == 0) {
+                ++hardware_head;
+                continue;
+            }
             auto& cqe = cq[produced % cq.size()];
             cqe = {};
             cqe.owner = ((produced / cq.size()) & 1) == 0;
@@ -81,11 +90,100 @@ struct Fixture {
     uint64_t channel(uint32_t peer) { return address(&peers[peer]); }
 };
 
+static void test_sparse_checkpoint_and_nonblocking_drain(uint32_t initial) {
+    Fixture f(initial);
+    alignas(32) std::array<uint8_t, tc::kBatchRows * tc::kWqeBytes> scratch{};
+    tc::State state{};
+    tc::Jetty jetty(&state, scratch.data(), f.peers.data(), 0, 9);
+    jetty.select_peer(9);
+    jetty.begin_stage(state.head);
+    uint64_t values[4] = {1, 2, 3, 4};
+    for (uint32_t i = 0; i < 7; ++i)
+        state.head = jetty.write_at(state.head, i % 2 ? 41 : 9, 0, values, sizeof(values), 4);
+    jetty.checkpoint_last_write();
+    for (uint32_t i = 0; i < 7; ++i) {
+        const auto wqe = reinterpret_cast<const TileXR::UDMASqeCtx*>(scratch.data() + 64 * i);
+        assert(wqe->flag == (i == 6 ? TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION : 0));
+        assert(wqe->opcode == static_cast<uint32_t>(TileXR::UDMAOpcode::WRITE));
+    }
+    jetty.flush_stage(); jetty.commit();
+    assert(f.shared.count == 1 && jetty.submitted_rows == 28);
+    auto drain = jetty.drain_state();
+    jetty.close();
+    // Final reduction may overwrite all UB state while the captured drain waits.
+    state = {}; scratch.fill(0);
+    assert(!drain.poll_ready() && f.shared.tail == initial);
+    f.shared.complete_to(initial + 7);
+    assert(f.shared.produced == 8);  // One CQE confirms seven payload WQEs.
+    // A checkpoint can cover a requested intermediate SQ position as well.
+    bool ready = false;
+    assert(unified_poll_ready(&f.info, 9, 9, initial + 3, ready) == 0 && ready);
+    assert(drain.poll_ready() && f.shared.tail == initial + 7);
+    assert(f.shared.cq_tail == 8);
+    // Rechecking an older target must not consume another completion.
+    ready = false;
+    assert(unified_poll_ready(&f.info, 9, 9, initial + 3, ready) == 0 && ready);
+    assert(f.shared.cq_tail == 8);
+}
+
 static void submit(tc::Jetty& jetty) {
     jetty.checkpoint_last_write(); jetty.flush_stage(); jetty.commit();
 }
+
+static void test_unsignaled_doorbells(uint32_t initial) {
+    Fixture f(initial);
+    alignas(32) std::array<uint8_t, tc::kBatchRows * tc::kWqeBytes> scratch{};
+    tc::State state{};
+    tc::Jetty jetty(&state, scratch.data(), f.peers.data(), 0, 9);
+    uint64_t values[4] = {1, 2, 3, 4};
+    for (uint32_t batch = 0; batch < 3; ++batch) {
+        jetty.select_peer(batch % 2 ? 41 : 9);
+        assert(state.sq_end == initial);  // Selecting the shared alias does not signal.
+        jetty.begin_stage(state.head);
+        for (uint32_t i = 0; i < 2; ++i)
+            state.head = jetty.write_at(state.head, 9, 0, values, sizeof(values), 4);
+        if (batch == 2) jetty.checkpoint_last_write();
+        jetty.flush_stage(); jetty.commit();
+        assert(f.shared.count == (batch == 2 ? 1u : 0u));
+        assert(jetty.has_uncheckpointed() == (batch != 2));
+        f.shared.complete_to(initial + 2 * (batch + 1));
+        assert(f.shared.produced == (batch == 2 ? 8u : 7u));
+    }
+    assert(jetty.submitted_rows == 24 && f.shared.head == initial + 6);
+    auto drain = jetty.drain_state();
+    assert(drain.poll_ready() && f.shared.tail == initial + 6);
+    jetty.close();
+}
 static void append(tc::Jetty& jetty, uint32_t peer, const uint64_t* src) {
     jetty.state->head = jetty.write_at(jetty.state->head, peer, 0, src, sizeof(*src));
+}
+
+static void test_dispatch_retires_unsignaled_combine(uint32_t initial) {
+    Fixture f(initial);
+    alignas(32) std::array<uint8_t, tc::kBatchRows * tc::kWqeBytes> scratch{};
+    alignas(32) std::array<uint8_t, urma::kDispatchWriteWorkspaceBytes> dispatch_scratch{};
+    tc::State state{};
+    tc::Jetty jetty(&state, scratch.data(), f.peers.data(), 0, 9);
+    urma::TokenWriter writer;
+    assert(writer.init(dispatch_scratch.data(), dispatch_scratch.size()) == 0);
+    uint64_t value = 42;
+    jetty.select_peer(9); jetty.begin_stage(state.head);
+    append(jetty, 9, &value); append(jetty, 41, &value);
+    jetty.flush_stage(); jetty.commit();
+    assert(jetty.has_uncheckpointed() && f.shared.count == 0);
+    // The following Dispatch WRITE is the first signaled WQE on the shared SQ.
+    f.shared.complete_to(initial + 3);
+    assert(writer.post_contiguous_batch(f.channel(9), 0, 128,
+        reinterpret_cast<uint8_t*>(&value), sizeof(value), &value) == 0);
+    assert(f.shared.tail == initial + 3 && f.shared.cq_tail == 8);
+    jetty.select_peer(41);
+    assert(state.head == initial + 3 && state.sq_end == initial + 3);
+    assert(!jetty.has_uncheckpointed());
+    jetty.begin_stage(state.head); append(jetty, 41, &value); submit(jetty);
+    f.shared.complete_to(initial + 4);
+    assert(jetty.poll() == initial + 4 && jetty.submitted_rows == 3);
+    assert(f.shared.count == 2);
+    jetty.close();
 }
 
 static void test_switch_queues_and_nonzero_frontiers() {
@@ -163,4 +261,12 @@ int main() {
     test_aliases_and_dispatch_interleave(100);
     test_aliases_and_dispatch_interleave(std::numeric_limits<uint32_t>::max() - 1);
     test_ready_uses_peer_memory();
+    test_sparse_checkpoint_and_nonblocking_drain(100);
+    test_sparse_checkpoint_and_nonblocking_drain(TileXR::TILEXR_UDMA_SQ_BB_COUNT - 3);
+    test_sparse_checkpoint_and_nonblocking_drain(std::numeric_limits<uint32_t>::max() - 3);
+    test_unsignaled_doorbells(100);
+    test_unsignaled_doorbells(TileXR::TILEXR_UDMA_SQ_BB_COUNT - 3);
+    test_unsignaled_doorbells(std::numeric_limits<uint32_t>::max() - 3);
+    test_dispatch_retires_unsignaled_combine(100);
+    test_dispatch_retires_unsignaled_combine(std::numeric_limits<uint32_t>::max() - 1);
 }

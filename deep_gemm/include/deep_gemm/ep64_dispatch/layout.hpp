@@ -4,6 +4,7 @@
 #include <type_traits>
 
 #include <deep_gemm/common.hpp>
+#include <deep_gemm/ep64_dispatch/combine_layout.hpp>
 
 namespace deep_gemm::ep64_dispatch::layout {
 
@@ -325,6 +326,8 @@ public:
     Buffer<uint64_t, kL2SectorBytes> dispatch_epoch{next_offset, 1};
     Buffer<RetiredState, kL2SectorBytes> retired{next_offset, 1};
     Buffer<uint64_t, kL2SectorBytes> combine_ready_prefix{next_offset, kNumMaxRanks};
+    // Epoch publication survives CQ state reuse by final reduction.
+    Buffer<uint64_t, kL2SectorBytes> combine_owner_done{next_offset, kNumAICores};
     // Zero means absent; kCountArrivalBit | count publishes a record set, including count zero
     Buffer<uint32_t> expert_recv_count{next_offset, kNumMaxExperts};
     Buffer<uint32_t> expert_recv_stats{next_offset, kNumMaxExperts};
@@ -424,9 +427,12 @@ public:
         .output = {next_offset, config.num_ring_rows * config.hidden, kNumBufferAlignmentBytes},
     };
 
-    // One BF16 slot per route, plus one combined shared slot
+    // Fixed capacity stride lets all ranks address either epoch bank identically.
+    const uint64_t combine_bank_elems = static_cast<uint64_t>(config.num_topk + (config.num_shared_experts > 0)) *
+        config.num_max_tokens_per_rank * config.hidden;
+    // One BF16 slot per route, plus one combined shared slot, in each bank.
     Buffer<bf16_t> combine_input{
-        next_offset, static_cast<uint64_t>(config.num_topk + (config.num_shared_experts > 0)) * config.num_max_tokens_per_rank * config.hidden,
+        next_offset, 2 * combine_bank_elems,
         kNumBufferAlignmentBytes};
 
     // Shared Linear2 inputs; Linear1 reads original tokens

@@ -33,8 +33,11 @@ __aicore__ inline __gm__ TileXR::UDMAMemInfo* unified_remote_mem(
         : nullptr;
 }
 
-__aicore__ inline uint32_t unified_poll_until(
-        __gm__ TileXR::UDMAInfo* info, uint32_t peer, uint32_t qp, uint32_t target) {
+// Poll available checkpoint CQEs without occupying the owner while the network
+// is still working. A completion can retire many one-BB payload WRITEs.
+__aicore__ inline uint32_t unified_poll_ready(
+        __gm__ TileXR::UDMAInfo* info, uint32_t peer, uint32_t qp, uint32_t target, bool& ready) {
+    ready = false;
     auto* cq = unified_cq(info, peer, qp);
     auto* wq = unified_wq(info, peer, qp);
     if (cq == nullptr || wq == nullptr || cq->bufAddr == 0 || wq->bufAddr == 0 ||
@@ -49,23 +52,35 @@ __aicore__ inline uint32_t unified_poll_until(
         auto* cqe = reinterpret_cast<__gm__ TileXR::UDMACqeCtx*>(
             cq->bufAddr + (1U << cq->baseBkShift) * (cq_tail & (TileXR::TILEXR_UDMA_CQ_DEPTH - 1U)));
         const bool owner = ((cq_tail / TileXR::TILEXR_UDMA_CQ_DEPTH) & 1U) != 0;
-        uint32_t tries = 0;
-        while ((owner ^ (cqe->owner != 0)) == 0 && tries++ < TileXR::TILEXR_UDMA_MAX_RETRY_TIMES)
+        if ((owner ^ (cqe->owner != 0)) == 0) {
             TileXR::UDMACleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(cqe), sizeof(*cqe));
-        if (tries >= TileXR::TILEXR_UDMA_MAX_RETRY_TIMES)
-            return TileXR::TILEXR_UDMA_STATUS_CQ_TIMEOUT;
+            return TileXR::TILEXR_UDMA_STATUS_SUCCESS;
+        }
         if (cqe->status != 0 || cqe->substatus != 0)
             return (static_cast<uint32_t>(cqe->status) << 8) | cqe->substatus;
         const uint32_t tail_index = sq_tail % wq->depth;
         const uint32_t completed_index = cqe->entryIdx % wq->depth;
         const uint32_t completed_bb =
             (completed_index + wq->depth - tail_index) % wq->depth + 1U;
-        if (completed_bb > TileXR::TILEXR_UDMA_MAX_SQE_BB_NUM)
+        const uint32_t outstanding = ld_dev(reinterpret_cast<__gm__ uint32_t*>(wq->headAddr), 0) - sq_tail;
+        if (outstanding == 0 || outstanding > wq->depth || completed_bb > outstanding)
             return TileXR::TILEXR_UDMA_STATUS_INVALID;
         sq_tail += completed_bb;
         ++cq_tail;
         TileXR::UDMAPollCQUpdateInfo(cq_tail, sq_tail, cq, wq);
     }
+    ready = true;
     return TileXR::TILEXR_UDMA_STATUS_SUCCESS;
+}
+
+__aicore__ inline uint32_t unified_poll_until(
+        __gm__ TileXR::UDMAInfo* info, uint32_t peer, uint32_t qp, uint32_t target) {
+    for (uint32_t tries = 0; tries < TileXR::TILEXR_UDMA_MAX_RETRY_TIMES; ++tries) {
+        bool ready;
+        const uint32_t status = unified_poll_ready(info, peer, qp, target, ready);
+        if (status != TileXR::TILEXR_UDMA_STATUS_SUCCESS || ready)
+            return status;
+    }
+    return TileXR::TILEXR_UDMA_STATUS_CQ_TIMEOUT;
 }
 }

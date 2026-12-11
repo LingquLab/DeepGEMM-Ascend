@@ -443,11 +443,11 @@ static void fp8_fp4_mega_moe(
 }
 
 static void register_apis(py::module_& m) {
-    m.def("_native_dispatch_queue_probe", [](const SymmBuffer& handle, uint32_t rank) {
+    m.def("_native_dispatch_queue_probe", [](const SymmBuffer& handle, uint32_t rank, uint32_t mode) {
         TORCH_CHECK(handle.allocation != nullptr and handle.allocation->dispatch_urma != nullptr and
-                    handle.buffer_ptrs.size() == 8 and rank < 8 and handle.buffer.nbytes() >= 256 * 1024,
+                    handle.buffer_ptrs.size() == 8 and rank < 8 and mode <= 2 and handle.buffer.nbytes() >= 256 * 1024,
                     "probe requires prepared native EP8 Dispatch queues");
-        auto result = torch::empty({7, 32}, handle.buffer.options().dtype(torch::kInt64));
+        auto result = torch::empty({7, 40}, handle.buffer.options().dtype(torch::kInt64));
         deep_jit::ascend::CompilerOptions options;
         options.extra_bisheng_flags.emplace_back("-std=c++17");
         const auto kernel = jit->compile("native_dispatch_queue_probe", R"(
@@ -458,7 +458,7 @@ static void __instantiate() {
 )", options);
         jit->launch(kernel, {.stream = get_current_npu_stream(), .num_blocks = 7}, result.data_ptr<int64_t>(),
                     static_cast<uint64_t*>(handle.allocation->dispatch_urma->device_channels),
-                    static_cast<uint8_t*>(handle.buffer.data_ptr()), rank);
+                    static_cast<uint8_t*>(handle.buffer.data_ptr()), rank, mode);
         return result;
     });
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;

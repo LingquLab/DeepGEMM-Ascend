@@ -23,18 +23,19 @@ static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, 
     void* raw = nullptr;
     DJ_HOST_ASSERT(query(reinterpret_cast<void*>(communicator), &raw) == 0 and raw != nullptr);
     const auto args = static_cast<CommPrefix*>(raw);
-    DJ_HOST_ASSERT(args->rank == rank and args->ranks == 16 and args->udma != nullptr,
-                   "TileXR Dispatch needs EP16 and initialized UDMA queues");
+    DJ_HOST_ASSERT(args->rank == rank and (args->ranks == 8 or args->ranks == 16) and args->udma != nullptr,
+                   "TileXR Combine-only domain needs EP8/16 and initialized UDMA queues");
     constexpr int64_t payload_offset = 4 * 1024 * 1024;
     std::vector<int64_t> peers;
-    for (uint32_t r = 0; r < 16; ++r) peers.push_back(reinterpret_cast<int64_t>(args->peers[r]) + payload_offset);
+    const auto ranks = static_cast<uint32_t>(args->ranks);
+    for (uint32_t r = 0; r < ranks; ++r) peers.push_back(reinterpret_cast<int64_t>(args->peers[r]) + payload_offset);
     std::vector<ep64_dispatch::TileXRChannel> descriptions;
     struct Info { uint32_t count; uint64_t sq, rq, scq, rcq, mem; };
     struct RemoteMemory { bool valid; uint32_t jetty:2; uint8_t hint; uint32_t tpn, tid, token, len; uint64_t addr, eid; };
     Info info{};
     DJ_ACL_CHECK(aclrtMemcpy(&info, sizeof(info), args->udma, sizeof(info), ACL_MEMCPY_DEVICE_TO_HOST));
-    DJ_HOST_ASSERT(info.count >= 15 and info.mem != 0);
-    for (uint32_t peer = 0; peer < 16; ++peer) {
+    DJ_HOST_ASSERT(info.count >= ranks - 1 and info.mem != 0);
+    for (uint32_t peer = 0; peer < ranks; ++peer) {
         if (peer == rank) continue;
         const auto qp = static_cast<uint32_t>(descriptions.size());
         RemoteMemory remote{};
@@ -60,9 +61,9 @@ static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, 
     result["descriptors"] = descriptors;
     result["channels"] = channels;
     // Combine每AIV独占一个shared QP，QP16..47与Dispatch的0..14隔离。
-    DJ_HOST_ASSERT(info.count >= 48);
+    DJ_HOST_ASSERT(info.count >= 17);
     std::vector<ep64_dispatch::TileXRChannel> combine;
-    for (uint32_t peer = 0; peer < 16; ++peer) {
+    for (uint32_t peer = 0; peer < ranks; ++peer) {
         RemoteMemory remote{};
         if (peer != rank) {
             const auto ptr = reinterpret_cast<void*>(info.mem + (peer * info.count + 16) * sizeof(RemoteMemory));

@@ -86,7 +86,6 @@ constexpr PipeEvent<PIPE_MTE3, PIPE_V> kNZEmpty{0};
 
 // AIV0 metadata: V -> S completion, then S -> AIC S flag 2 (reused by routed L1B)
 constexpr uint32_t kCombinePushRetiredID = 13, kPayloadRetiredID = 14;
-constexpr uint32_t kSentinelCleanupID = 15;
 constexpr PipeEvent<PIPE_V, PIPE_S> kMetadataDone{0};
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kOffsetsFull{0};
 constexpr IntraBlockEvent<0> kMetadataFull{2};
@@ -1023,13 +1022,6 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
     if (core_idx == 0) {
         asc_store_dev(routed_m_block_count_ptr, uint32_t{0});
     }
-    if constexpr (kCombineSentinel) {
-        // Dispatch still has single-buffered control/input regions. Publish the existing
-        // retirement epoch only after all local readers and control clears retire.
-        asc_sync_data_barrier(DSB_DDR);
-        asc_sync_inter_arrive(PIPE_MTE2, kSentinelCleanupID);
-        asc_sync_inter_wait(PIPE_S, kSentinelCleanupID);
-    }
     const uint64_t epoch = asc_load_dev(kWorkspace.dispatch_epoch.get_ptr(buffer));
     if (core_idx == 0) {
         const auto retired = kWorkspace.retired.get_ptr(buffer);
@@ -1039,14 +1031,6 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         asc_store_dev(&retired->epoch, epoch);
     }
     asc_sync_data_barrier(DSB_DDR);
-    if constexpr (kCombineSentinel) {
-        for (uint32_t peer = core_idx; peer < kConfig.num_ranks; peer += kNumAICores) {
-            const auto remote_base = __builtin_bit_cast(__gm__ uint8_t*, __builtin_bit_cast(uint64_t, buffer) + asc_load_dev(peer_offsets + peer));
-            const auto remote_epoch = &kWorkspace.retired.get_ptr(remote_base)->epoch;
-            comm::wait_until([&]() __aicore__ { return asc_load_dev(remote_epoch) >= epoch; },
-                [&]() __aicore__ { comm::print_peer_timeout(rank_idx, core_idx, peer, asc_load_dev(remote_epoch), true); });
-        }
-    }
 }
 
 template <const auto& kWorkspace>

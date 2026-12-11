@@ -22,7 +22,7 @@ class DispatchDomain:
         self._closed = False
         e, t, k, h, i, shared = config
         self.bytes, self.slice_inputs = deep_gemm._C.get_symm_buffer_size_for_mega_moe(
-            group.size(), e, t, k, h, i, 'fp8xfp4', 'swiglu', shared, 0, True, combine_sentinel)
+            group.size(), e, t, k, h, i, 'fp8xfp4', 'swiglu', shared, 0, True, combine_sentinel, True)
         sector = deep_gemm._C._clock_align_mailbox_bytes
         mailbox_offset = (self.bytes + sector - 1) // sector * sector
         mailbox_bytes = group.size() * sector

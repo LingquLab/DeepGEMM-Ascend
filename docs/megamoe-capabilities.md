@@ -4,9 +4,7 @@
 
 性能差距已通过[端口与完成协议两轮16p对照定位](megamoe/pr3-perf-diagnosis-20261211.md)。代码现已接入匹配端口及批次末尾CQE/SQ frontier回收，先发布再做实机回归。28项Python CPU、C++QP排列与4项设备头编译检查通过；74c0eca五项16p full冒烟通过，MTE/MTE、URMA6、URMA6+2三套正式ABBA已完成。full行已更新为三套修复后数据，其他行历史范围不扩为新代码全矩阵通过。
 
-本轮又完成相同Dispatch路径的四组对照：**原生与TileXR均为MTE Dispatch＋URMA v0 Combine，16p六BS×timer0/1、clock1/at-first，各侧60轮，输出指纹及收尾通过**。队列写者、CQE策略与端口布局仍有区别，见[同路径性能报告](megamoe/pr3-16p-mte-urma-full-20261211.md)；下方full性能列更新为这组数据。
-
-2026-12-11此前新增22/23双机16p full四组正式复测：PR1 MTE Dispatch＋URMA Combine，对比PR3 URMA Dispatch＋URMA Combine；六BS×timer0/1、clock1/at-first均通过，逐rank输出指纹一致。Dispatch及队列配置不同，不能当作纯通信域开销，见[本轮完整参数与性能](megamoe/pr3-16p-urma-full-20261211.md)。其余单元格保留原验证范围。
+修复后full已完成三套同算法ABBA对照，以及URMA Dispatch＋MTE/URMA6两套各两组正式采样，均六BS×T0/T1/C1。原生16p无URMA Dispatch，后两套只作不同Dispatch算法参考。此前未修复版本的[同MTE Dispatch诊断](megamoe/pr3-16p-mte-urma-full-20261211.md)与[不同Dispatch诊断](megamoe/pr3-16p-urma-full-20261211.md)保留历史范围，不替代本轮数据。
 
 此前在a5-31-22（177.31.22.1）和a5-31-23（177.31.23.1）各0–7、共16p，完成当前七项控制隔离与参考校验用例后，按用户要求停止测试。七项数值/控制来源验收通过；六项原控制器通过，第七项测试体退出0、独立资源后查安全，但原即时后查失败回执保留。该组用于功能调试，不纳正式性能对照，见[本组验证记录](pr3/validation-16p-control.md)。
 
@@ -14,7 +12,7 @@
 
 | 能力/参数 | 原生旧入口 | TileXR | 相对原生旧入口性能 |
 | --- | --- | --- | --- |
-| `full` | **PR1 MTE Dispatch下MTE/MTE、URMA6、URMA6+2三套六BS/T0/T1/C1各60轮通过** | **修复版同三套配置全部通过，跨后端逐rank SHA一致**；*URMA Dispatch两套full六BS性能继续补测* | 新版差异T0/T1：<br>MTE/MTE：<br>BS32：-0.17% / -0.31%<br>BS64：-0.16% / -0.18%<br>BS128：-0.19% / +0.12%<br>BS256：-0.00% / +0.47%<br>BS512：-0.37% / -0.14%<br>BS1024：-1.35% / -1.45%<br>URMA6：<br>BS32：+0.32% / -0.40%<br>BS64：+1.77% / +0.39%<br>BS128：+3.07% / +2.87%<br>BS256：+1.27% / +1.33%<br>BS512：+0.86% / +0.75%<br>BS1024：+0.44% / +0.25%<br>URMA6+2：<br>BS32：+0.65% / -0.39%<br>BS64：+1.51% / +0.17%<br>BS128：+2.40% / +2.23%<br>BS256：+1.30% / +1.11%<br>BS512：+0.94% / +0.94%<br>BS1024：+0.52% / +0.34%<br>[完整正式分布](megamoe/pr3-full-fixed-16p-20261211.md)；正数更慢；BS128残差保留 |
+| `full` | **PR1 MTE Dispatch下MTE/MTE、URMA6、URMA6+2三套六BS/T0/T1/C1各60轮通过** | **修复版同三套配置全部通过，跨后端逐rank SHA一致**；**URMA Dispatch＋MTE/URMA6两套full六BS×T0/T1/C1、每case60轮通过**（原生16p无同Dispatch算法基线） | 新版差异T0/T1：<br>MTE/MTE：<br>BS32：-0.17% / -0.31%<br>BS64：-0.16% / -0.18%<br>BS128：-0.19% / +0.12%<br>BS256：-0.00% / +0.47%<br>BS512：-0.37% / -0.14%<br>BS1024：-1.35% / -1.45%<br>URMA6：<br>BS32：+0.32% / -0.40%<br>BS64：+1.77% / +0.39%<br>BS128：+3.07% / +2.87%<br>BS256：+1.27% / +1.33%<br>BS512：+0.86% / +0.75%<br>BS1024：+0.44% / +0.25%<br>URMA6+2：<br>BS32：+0.65% / -0.39%<br>BS64：+1.51% / +0.17%<br>BS128：+2.40% / +2.23%<br>BS256：+1.30% / +1.11%<br>BS512：+0.94% / +0.94%<br>BS1024：+0.52% / +0.34%<br>[完整正式分布](megamoe/pr3-full-fixed-16p-20261211.md)；正数更慢；BS128残差保留 |
 | `dispatch` | 原DeepEP API保留，历史BS32/C1/30轮event通过；另有新增原生裁剪 | *MTE/URMA独立Dispatch已实现，未完成本轮新入口匹配验证；历史BS32基础通过* | 没有本轮匹配正式性能对照 |
 | `combine` | 原DeepEP API保留，历史BS32/C1/30轮event通过；融合裁剪对照另计 | **MTE combine-only作为NC/仅GMM的区间外参考调用已通过**；*独立MTE/URMA Combine用例未完成本轮匹配验证* | 验证用Combine不计入选中模式event，不冒充独立Combine性能 |
 | `no-combine` | PR1无此旧入口；新增原生裁剪，本轮BS32/T0/C0三轮通过 | **MTE BS32/T0/C0三轮、URMA BS128/T1/C1三轮＋10预热30正式通过；逐route交付及full输出零容差校验** | 新增裁剪对照；本轮BS/timer条件未配齐，不给正式差异百分比 |
@@ -72,7 +70,7 @@ MTE phase使用真实v4事件/cycle、1000起的独立ID及名称字典、按记
 
 原生旧DeepEP三通信API、历史35个基础组合和旧MTE60轮数据均保留原范围。no-combine/full源临时区末态快照差异仍未归因；当前组合参考使用真实送达值和最终输出，不把临时区末态当作正确结果。
 
-按用户指令，本组结束后停止全部后续NPU测试。12月11日已完成full六BS×timer0/1的两侧MTE Dispatch＋URMA Combine四组对照，以及此前原生MTE Dispatch/URMA Combine与TileXR双URMA四组对照；MTE Dispatch＋MTE Combine在新入口的完整交叉对照、其余模式/phase/路由抽样未完成，明确保留未测标记，不将失败chunk或probe拼成完整正式性能结论。
+当前依用户最新指令继续补测。修复后full五套配置已完成，六种非full模式的MTE/URMA6、六BS×T0/T1/C1配对正在串行执行；每组均重新预检并使用资源锁。phase、clock0与其他未完成项仍按单元格标注，不将已排队称为已测试；clock every不测试。
 
 - [本组16p验证记录](pr3/validation-16p-control.md)
 - [双机16p README](pr3/README.md)

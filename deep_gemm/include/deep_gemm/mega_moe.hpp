@@ -1260,8 +1260,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 const auto route_weights = kWorkspace.routed.topk_weights.get_ptr(
                     buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M + stage_m_begin);
                 wait<PIPE_V, PIPE_MTE2>(kTopkEmpty);
+                // 裁剪重放会在同一workspace重排并由Scalar更新route weights。
+                // 不依赖被裁掉的Combine路径驱逐此前的缓存行。
                 copy_gm_to_ub(ub_route_weights.ptr(), route_weights, 1, stage_valid_m,
-                              stage_valid_m * sizeof(float), asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                              stage_valid_m * sizeof(float), kRunCombine ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM :
+                                                                        asc_load_l2_cache_mode::NOTALLOC_DROP);
                 notify<PIPE_MTE2, PIPE_V>(kTopkFull);
             }
             wait_intra_block<PIPE_V, 1>(kLinear1Full, stage_idx);

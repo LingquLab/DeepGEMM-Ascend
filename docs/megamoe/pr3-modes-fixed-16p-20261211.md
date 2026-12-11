@@ -48,3 +48,11 @@ input5280B/token，元数据另72B；Combine10240B/route，均衡时每跨机pee
 ## 证据与空间
 
 共享根：`/mnt/weight/c00996840/ai/tmp/pr3-full-fix-232163e-20261211`。`modes-collected.json`记录严格验收分布和receipt SHA；各组保存plan、双端日志、results和summary。源码/Host库与full固定候选相同，环境版本见[full报告](pr3-full-fixed-16p-20261211.md)。原始JSON、CSV、bulk日志未加入Git。空间按共享根只计一次，以`space-current.json`时间快照为准；本报告采样进行期间不把旧快照冒充最终占用。
+
+## no-combine当前回归失败与诊断边界
+
+74c0eca的MTE no-combine原生新增裁剪组六BS/T0/T1/C1均完成；TileXR反序组完成BS1024/T1、T0和BS512/T1后，在BS512/T0基础正确性阶段停滞，出现HostAllGather -4及recv buffer failed。Host栈可见等待run_mode末尾barrier；尚不能把交换超时认定为首因，普通MTE域原有先收尾再打印异常可能掩盖更早的校验错误。
+
+该组通过控制器有界取消；原即时后查22号卡0仍占用，后续独立复查两机均8/8 idle。原失败状态不改写，未将已完成chunk纳入正式配对，也未启动后续批量组。源码27db0a4补齐普通MTE/原生域收尾前的首错打印，19项CPU检查通过；仅增加诊断，未改kernel及既有full性能数据。
+
+失败归档：共享根下`mode-mte-no-combine-B1-20261211-222753`，保留双端日志、summary、取消与原后查回执。后续最小复现单独记录，不覆盖原失败数据；clock every不启用。

@@ -1,5 +1,7 @@
 # PR3：使用 TileXR 通信域运行 MegaMoE
 
+当前正在回归无GMM调用后的progress清理修正：旧kernel已抓到漏清的routed shard，会使后续full提前放行。下面full正式性能固定于`74c0eca`，不能作为新候选的全矩阵验收；具体状态见[能力矩阵](../megamoe-capabilities.md)。
+
 本指南用于双机各8卡、EP16：TileXR负责通信域和peer-memory，选择URMA时也持有SQ/CQ；DeepGEMM执行MTE或迁移的URMA Dispatch、GMM及Combine。支持七种阶段组合，包括仅运行非通信计算的`no-dispatch-combine`。建议先以BS32、timer0/clock0确认正确性，再按能力矩阵开启打点。
 
 已接入[端口与完成协议修复](../megamoe/pr3-perf-diagnosis-20261211.md)：URMA Combine使用批次末尾有序CQE及SQ frontier回收；端口支持`--urma-ports auto/6/6+2`。TileXR端口auto在EP8/16选择6口、EP64选择6+2，`--combine-policy auto`继续沿用原来的后端选择逻辑。EP8当前仅开放auto/6，6+2尚未验证。

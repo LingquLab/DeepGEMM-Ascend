@@ -56,3 +56,23 @@ input5280B/token，元数据另72B；Combine10240B/route，均衡时每跨机pee
 该组通过控制器有界取消；原即时后查22号卡0仍占用，后续独立复查两机均8/8 idle。原失败状态不改写，未将已完成chunk纳入正式配对，也未启动后续批量组。源码27db0a4补齐普通MTE/原生域收尾前的首错打印，19项CPU检查通过；仅增加诊断，未改kernel及既有full性能数据。
 
 失败归档：共享根下`mode-mte-no-combine-B1-20261211-222753`，保留双端日志、summary、取消与原后查回执。后续最小复现单独记录，不覆盖原失败数据；clock every不启用。
+
+后续最小复现已捕获更早的错误：`run_mode`中逐route交付与准备full参考不一致，组合最终输出也出现差异，随后才发生Host交换/设备同步错误。尚未定位到具体kernel或访存原因，不能将Host bootstrap断连认定为首因。参考准备前后添加汇合没有消除差异，该尝试已撤回；临时workspace快照与原生full的已交付输出含义不同，不拿快照差异当作独立正确性结论。当前继续以冻结输入的仅GMM和URMA Dispatch裁剪进行隔离。
+
+进一步隔离中，BS512/T0的仅GMM及URMA Dispatch＋GMM均通过三轮基础校验和10预热＋30正式，前后16卡idle；原生新增MTE裁剪在URMA参考准备配置下也于BS512复现不一致。ACL直接读取和Tensor读取一致：metadata ID集合正确，配套route weights存在差异，排除本次差异来自Tensor读取方式。单纯增加汇合或改变route-weight读取缓存提示均未解决，相关尝试已撤回。
+
+改为分步发布payload/arrival仍未解决原失败，该尝试也已撤回。额外读取原始输入分数后，旧kernel的一次BS512/T0基础三轮验证通过，full准备与裁剪两侧权重均匹配输入；这说明复现受输入访存影响，但该次诊断不替代原测试，也不构成修复结论。
+
+生产端输入读取、ACL D2D输入拷贝及直接消费者对照均未消除原逐行差异，相关kernel试验已撤回；不将这些诊断候选纳入正式性能。
+
+### 已复现的progress清理竞态
+
+独立审查发现：无GMM路径在全AIC会合之后才读取`routed_m_block_count`，core 0可能先把它清零，其他AIC随后得到0，跳过routed progress清理。下一轮full按shard完成数的`>=`判定就绪，遗留值会使GMM提前读取未完成Dispatch的行。
+
+旧kernel的16p、BS512/T0诊断在验证用Combine返回并同步后抓到：rank14的共享块数已为0，但stage 0的block3/11/19、shard1仍各为8，三个位置均由core13按步长32负责清理。其余rank在同一次检查中为0。该位置模式与漏读块数的路径一致；诊断在下一轮full前统一失败，未放宽原逐route及最终输出的零容差检查。原回执保留于共享根下`repro-progress-20261212-001103`，双端退出1、无强杀，前后16卡idle。
+
+修正将无GMM的块数读取放到全AIC会合之前，并以`DSB_DDR`完成Scalar读取后再发出MTE2 arrival。MTE与URMA Dispatch的同类清理路径同时修改；含GMM的full/no-combine/no-dispatch/仅GMM不增加这条DSB。验证入口新增无GMM调用后的progress/块数归零检查，保留所有数值检查并在统一控制通道传播失败。19项CPU通过，**设备复现及全矩阵回归待完成，不提前宣称修复通过**。
+
+`20f89ab`随后完成16p原失败BS512/T0、BS512/T1及full BS128/T0回归：三项各三轮基础校验及10预热＋30正式，逐rank原生参考SHA、clock共同参考、T1 trace和无GMM progress归零检查通过；双端退出0、无强杀，前后16卡idle。证据：共享根`retirement-repro-20261212-002342`及`retirement-repro-collected.json`。该组用于修复验证，不作正式后端性能配对。
+
+正式六BS配对使用两机一致的无watchdog驱动，SHA256为`055922196d594e4e56a8c4eb4df94772ee6bc77322e92e6fd7f49fb8f88c6862`。先前带诊断watchdog的组保留为功能证据、整组排除出性能比较，未选择性删除样本；排除清单位于共享根`diagnostic-functional-groups-excluded-from-performance.json`。全矩阵回归仍按完成组逐项验收。

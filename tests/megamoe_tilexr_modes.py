@@ -30,6 +30,19 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
     inputs = domain.slice_inputs(domain.handle)
     rank, world = group.rank(), group.size()
     shared_blocks = (tokens + 255) // 256 if shared else 0
+    retirement_checks = 0
+
+    def check_no_gmm_retirement(blocks):
+        nonlocal retirement_checks
+        progress = state['progress'].cpu()[:, :shared_blocks + blocks, :, 0]
+        remaining = (progress != 0).nonzero().tolist()
+        count = int(state['count'].cpu().item())
+        failed = torch.tensor([bool(remaining) or count != 0], dtype=torch.int32)
+        control.all_reduce(failed, 'max')
+        if failed.item():
+            raise RuntimeError(f'无GMM调用未完成progress清理：rank={rank}, count={count}, '
+                               f'本rank残留={remaining[:16]}；空列表表示其他rank失败')
+        retirement_checks += 1
 
     def launch(which, output, stats, urma, before=None):
         deep_gemm._C.fp8_fp4_mega_moe(output, *weights, *shared_weights, stats, domain.handle,
@@ -115,6 +128,8 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
             launch(mode, output, stats, use_urma and run_combine, before=ready)
             if measured: end.record()
             torch.npu.synchronize()
+        if not run_gmm:
+            check_no_gmm_retirement(blocks)
         metadata, order = state['source_metadata'].cpu()[indices].sort()
         torch.testing.assert_close(metadata, expected_metadata, rtol=0, atol=0)
         torch.testing.assert_close(state['route_weights'].cpu()[indices][order], expected_route_weights, rtol=0, atol=0)
@@ -145,6 +160,7 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
                     control.barrier()
                     launch('combine', composed, torch.zeros_like(stats), False)
                     torch.npu.synchronize()
+                    check_no_gmm_retirement(blocks)
                     delivery = state['combine_input'].cpu()
                     for route in range(k):
                         selected = slice(route * capacity, route * capacity + tokens)
@@ -171,6 +187,7 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
         if measured:
             result = dict(op_mode=mode, executed_stages=list(phases), correctness='PASS',
                           preparation='full-outside-measurement', duration_us=start.elapsed_time(end) * 1000,
+                          no_gmm_progress_checks=retirement_checks,
                           urma_rows=rows, output_reference=(
                               'full-route-delivery-via-mte-combine' if validate_routed else 'full') if run_gmm else 'per-route-ones')
             result['clock_alignment'] = alignment or None

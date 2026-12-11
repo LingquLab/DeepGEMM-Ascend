@@ -868,11 +868,14 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         asc_sync_data_barrier(DSB_DDR);
     const uint64_t exit_wait_begin = trace.now();
     asc_sync_block_wait(PIPE_S, kCleanupReadyID);
+    if constexpr (not kRunGmm) {
+        // 每个AIC先缓存清理范围，再允许core 0清零共享块数。
+        num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
+        asc_sync_data_barrier(DSB_DDR);
+    }
     // Each AIC has observed both local readers; join before clearing shared controls.
     asc_sync_inter_arrive(PIPE_MTE2, kPayloadRetiredID);
     asc_sync_inter_wait(PIPE_S, kPayloadRetiredID);
-    if constexpr (not kRunGmm)
-        num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
     trace.end(PhaseEvent::CombineExitWait, exit_wait_begin);
     for (uint32_t stage_idx = 0; stage_idx < layout::kNumProgressStages; ++ stage_idx)
         for (uint32_t counter_idx = core_idx; counter_idx < (num_shared_m_blocks + num_routed_m_blocks) * layout::kNumProgressShards; counter_idx += kNumAICores)

@@ -63,4 +63,12 @@ input5280B/token，元数据另72B；Combine10240B/route，均衡时每跨机pee
 
 改为分步发布payload/arrival仍未解决原失败，该尝试也已撤回。额外读取原始输入分数后，旧kernel的一次BS512/T0基础三轮验证通过，full准备与裁剪两侧权重均匹配输入；这说明复现受输入访存影响，但该次诊断不替代原测试，也不构成修复结论。
 
-当前候选`a63d34d`让VF通过`asc_ldcg`读取调用者逐轮更新的topk索引与分数，其余发布协议、GMM和校验保持原逻辑。19项CPU通过，独立JIT的原失败用例与full回归待完成。**不提前列为已修复，也不把74c0eca的full数据当作新候选回归。**
+生产端输入读取、ACL D2D输入拷贝及直接消费者对照均未消除原逐行差异，相关kernel试验已撤回；不将这些诊断候选纳入正式性能。
+
+### 已复现的progress清理竞态
+
+独立审查发现：无GMM路径在全AIC会合之后才读取`routed_m_block_count`，core 0可能先把它清零，其他AIC随后得到0，跳过routed progress清理。下一轮full按shard完成数的`>=`判定就绪，遗留值会使GMM提前读取未完成Dispatch的行。
+
+旧kernel的16p、BS512/T0诊断在验证用Combine返回并同步后抓到：rank14的共享块数已为0，但stage 0的block3/11/19、shard1仍各为8，三个位置均由core13按步长32负责清理。其余rank在同一次检查中为0。该位置模式与漏读块数的路径一致；诊断在下一轮full前统一失败，未放宽原逐route及最终输出的零容差检查。原回执保留于共享根下`repro-progress-20261212-001103`，双端退出1、无强杀，前后16卡idle。
+
+修正将无GMM的块数读取放到全AIC会合之前，并以`DSB_DDR`完成Scalar读取后再发出MTE2 arrival。MTE与URMA Dispatch的同类清理路径同时修改；含GMM的full/no-combine/no-dispatch/仅GMM不增加这条DSB。验证入口新增无GMM调用后的progress/块数归零检查，保留所有数值检查并在统一控制通道传播失败。19项CPU通过，**设备复现及全矩阵回归待完成，不提前宣称修复通过**。

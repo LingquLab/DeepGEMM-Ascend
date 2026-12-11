@@ -1,30 +1,16 @@
 # PR3：使用 TileXR 通信域运行 MegaMoE
 
-当前正在回归无GMM调用后的progress清理修正：旧kernel已抓到漏清的routed shard，会使后续full提前放行。下面full正式性能固定于`74c0eca`，不能作为新候选的全矩阵验收；具体状态见[能力矩阵](../megamoe-capabilities.md)。
+本指南用于双机各8卡、EP16：TileXR负责通信域、peer-memory及可选的URMA队列，DeepGEMM执行Dispatch、GMM和Combine。支持七种op-mode，包括仅计算的`no-dispatch-combine`；MTE/URMA由参数选择。首次运行可先用BS32、timer0/clock0核对结果，再按[能力矩阵](../megamoe-capabilities.md)启用打点和计时。
 
-本指南用于双机各8卡、EP16：TileXR负责通信域和peer-memory，选择URMA时也持有SQ/CQ；DeepGEMM执行MTE或迁移的URMA Dispatch、GMM及Combine。支持七种阶段组合，包括仅运行非通信计算的`no-dispatch-combine`。建议先以BS32、timer0/clock0确认正确性，再按能力矩阵开启打点。
+本轮已完成三套同算法full ABBA对照、两套URMA Dispatch路径参考、六种非full模式的12项配对，以及三profile共72个能力抽样。full正式分布每侧每case60轮，非full配对每侧30轮；模型、六BS、timer0/1、clock1与全部边界见[full报告](../megamoe/pr3-full-fixed-16p-20261211.md)和[非full报告](../megamoe/pr3-modes-fixed-16p-20261211.md)。原生no-dispatch是PR1原API，其余五个非full模式为新增原生融合裁剪。原生16p没有同算法URMA Dispatch基线，相关数据只作路径参考。
 
-已接入[端口与完成协议修复](../megamoe/pr3-perf-diagnosis-20261211.md)：URMA Combine使用批次末尾有序CQE及SQ frontier回收；端口支持`--urma-ports auto/6/6+2`。TileXR端口auto在EP16选择6口、EP64选择6+2，`--combine-policy auto`继续沿用原来的后端选择逻辑。
+七模式的BS128/timer0/1/clock1/phase trace，四核心模式的BS32/timer0/1/clock0，以及timer-warmups3和full auto两档已实机验收，见[能力抽样报告](../megamoe/pr3-capabilities-16p-20261212.md)。MTE phase是原生GM timer投影，URMA phase为细分设备事件，粒度不同。性能对照统一使用NPU stream-event包装，复测应沿用报告中的固定入口和计时边界。
 
-本次在实机回归前先发布代码、诊断数据和矩阵状态。28项Python CPU、C++QP排列及4项设备头编译检查通过；74c0eca五项16p full冒烟已通过。MTE Dispatch下MTE/MTE、URMA6、URMA6+2三套六BS/T0/T1/C1正式ABBA已完成，见[新正式报告](../megamoe/pr3-full-fixed-16p-20261211.md)。URMA Dispatch＋MTE/URMA6两套full六BS×T0/T1/C1也已验收通过；非full矩阵继续补测。原生16p无URMA Dispatch旧入口，不同Dispatch对比仅作路径参考，先前诊断数据未替代新候选回归。运行时会查询并核对6口/2口QP数量，结果记录完成协议与端口配置，缺少匹配信息时拒绝验收。
+TileXR使用同域Host bootstrap做计数、barrier和校验，不创建Torch process group；原生路径保留HCCL。`--combine-policy auto`保留原策略，EP16选择MTE；`--urma-ports auto/6/6+2`控制URMA端口，实际配置和批次完成协议会写入结果。Host协议版本需为2，旧Host库应重新构建。clock仅开放at-first，**every暂不支持，不启用、不测试**。
 
-入口已补充每机8卡的EP8/16/64拓扑：EP8使用MTE，URMA Dispatch接受EP16/64。peer映射和clock借用区按实际rank数构造；URMA Dispatch使用QP `0..world-2`，Combine使用 `world..world+31`，EP16仍为原来的48个QP，EP64为96个QP。新增EP8/64仅完成CPU检查，尚未完成C++/设备编译或实机验证，不能将下文16p结果扩展到8p/64p。绿区因资源占用已暂停，不能据本文自动恢复测试。
+本轮NPU队列已结束并停止后续启动，最终16卡idle、无本轮进程和持锁，日志/results、源码、Host包、JIT及实际SDK库已归档。曾出现一次dispatch准备阶段的间歇ring保护失败，整组排除性能；最小诊断未复现、整组重采通过，原失败保留且根因未闭环，不能据此宣称长期稳定。EP8 MTE与EP64适配、其他模型/路由及未覆盖组合仍以能力矩阵为准，不由本轮EP16记录替代。
 
-**新增MTE Dispatch＋URMA Combine同路径16p对照已完成**：不传`--dispatch-urma-write`，显式使用`--combine-policy urma-v0`。六BS×timer0/1、clock1/at-first、ABBA四组通过；[完整入参与性能](../megamoe/pr3-16p-mte-urma-full-20261211.md)列出实际差异及队列/端点边界。
-
-该组合需要重新构建当前源码的Host扩展，协议版本为2；旧Host库会在创建URMA通信域前被拒绝。不能仅同步Python或复用`b583b25/173bb19`旧库。下方历史报告中的库SHA只对应当时实测版本。
-
-**此前2026-12-11：16p full六BS×timer0/1正式复测已完成**，clock1/at-first，每侧60轮，正确性、trace及收尾均通过。原生MTE Dispatch＋URMA Combine与TileXR URMA Dispatch＋URMA Combine的性能差异较大，完整参数、12case分布和路径边界见[本轮报告](../megamoe/pr3-16p-urma-full-20261211.md)。这次没有补测其他op-mode或clock every。
-
-**此前a5-31-22/23的16p full已跑通**：2026-12-08，BS32、URMA Dispatch＋URMA Combine、三轮功能校验、timer0/clock0，16rank全部通过且前后空闲。已部署的主机可直接使用“首次运行”中的命令和现成`env-bind.sh`，无需重新clone、构建或覆盖环境文件。
-
-历史基础验证覆盖五组参数、每组七模式、16rank×3轮；原生旧DeepEP的三个通信API另有BS32、clock1、30轮event记录。当前统一验证入口中，TileXR只使用rank信息和同域Host bootstrap，不初始化Torch process group；原生裁剪使用HCCL完成计数与验证。最新验证范围与收尾状态见[能力矩阵](../megamoe-capabilities.md)，不能把历史候选的结果扩大到新控制入口或全部组合。
-
-12月9日此前收尾完成七项16p控制与参考验证，112份rank记录数值/控制检查通过。六项原控制器通过；原生仅GMM1024测试体通过，但即时资源后查出现归属未确认PID，原失败回执保留，后续独立检查16卡idle、锁释放。当时按用户要求停止后续测试；12月11日补充的full结果见上方新报告，其他模式与phase等未测组合保留原标记，见[此前验证记录](validation-16p-control.md)。
-
-历史六模式的timer1＋clock1＋phase trace记录见[此前归档](../megamoe/results/tilexr-a531-capabilities-validation.json)；最新状态与原生对比以[能力矩阵](../megamoe-capabilities.md)及[性能报告](../megamoe/pr1-pr3-16p-comparison.md)为准。
-
-完整支持范围见[能力矩阵](../megamoe-capabilities.md)，实现和正确性口径见[TileXR Dispatch说明](../tilexr-dispatch.md)。本路径不修改PR2和TileXR PR268的稳定子模块固定。
+本路径不修改PR2或TileXR PR268的固定；实现与参考机制见[阶段说明](../tilexr-dispatch.md)。
 
 ## 依赖与准备
 

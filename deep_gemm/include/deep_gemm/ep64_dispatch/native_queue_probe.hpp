@@ -14,8 +14,9 @@ __global__ __mix__(0, 1) void native_queue_probe_impl(__gm__ int64_t* output, __
                                                    __gm__ uint8_t* local, uint32_t rank) {
     asc_init();
     const auto index = static_cast<uint32_t>(block_idx);
-    auto row = output + index * 24;
-    for (uint32_t i = 0; i < 24; ++i) asc_store_dev(row + i, int64_t{0});
+    auto row = output + index * 32;
+    for (uint32_t i = 0; i < 32; ++i) asc_store_dev(row + i, int64_t{0});
+    for (uint32_t i = 21; i <= 26; ++i) asc_store_dev(row + i, int64_t{-99});
     const auto channel = asc_load_dev(channels + index);
     asc_store_dev(row, static_cast<int64_t>(channel != 0));
     if (channel == 0) return;
@@ -68,11 +69,21 @@ __global__ __mix__(0, 1) void native_queue_probe_impl(__gm__ int64_t* output, __
     const auto payload = comm.WriteNbi<kProbeDataConfig>(implicit,
         reinterpret_cast<__gm__ uint8_t*>(destination), sources, 3);
     asc_store_dev(row + 21, static_cast<int64_t>(payload));
-    if (payload != 0) return;
-    const auto ready = comm.WriteNbi<kProbeReadyConfig>(implicit,
-        reinterpret_cast<__gm__ uint8_t*>(destination + 6144), source + 5504, uint32_t{8});
-    asc_store_dev(row + 22, static_cast<int64_t>(ready));
+    if (payload == 0) {
+        const auto ready = comm.WriteNbi<kProbeReadyConfig>(implicit,
+            reinterpret_cast<__gm__ uint8_t*>(destination + 6144), source + 5504, uint32_t{8});
+        asc_store_dev(row + 22, static_cast<int64_t>(ready));
+    }
     asc_store_dev(row + 23, static_cast<int64_t>(implicit.cursor.preSqCnt));
+    const auto explicit_payload = comm.WriteNbi<kProbeDataConfig>(explicit_address,
+        reinterpret_cast<__gm__ uint8_t*>(destination), sources, 3);
+    asc_store_dev(row + 24, static_cast<int64_t>(explicit_payload));
+    if (explicit_payload == 0) {
+        const auto ready = comm.WriteNbi<kProbeReadyConfig>(explicit_address,
+            reinterpret_cast<__gm__ uint8_t*>(destination + 6144), source + 5504, uint32_t{8});
+        asc_store_dev(row + 25, static_cast<int64_t>(ready));
+    }
+    asc_store_dev(row + 26, static_cast<int64_t>(explicit_address.cursor.preSqCnt));
 }
 
 } // namespace deep_gemm::ep64_dispatch

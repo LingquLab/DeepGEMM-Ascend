@@ -447,7 +447,7 @@ static void register_apis(py::module_& m) {
         TORCH_CHECK(handle.allocation != nullptr and handle.allocation->dispatch_urma != nullptr and
                     handle.buffer_ptrs.size() == 8 and rank < 8 and handle.buffer.nbytes() >= 256 * 1024,
                     "probe requires prepared native EP8 Dispatch queues");
-        auto result = torch::empty({7, 24}, handle.buffer.options().dtype(torch::kInt64));
+        auto result = torch::empty({7, 32}, handle.buffer.options().dtype(torch::kInt64));
         deep_jit::ascend::CompilerOptions options;
         options.extra_bisheng_flags.emplace_back("-std=c++17");
         const auto kernel = jit->compile("native_dispatch_queue_probe", R"(

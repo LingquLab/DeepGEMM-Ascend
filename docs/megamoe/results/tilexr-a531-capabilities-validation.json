@@ -1,0 +1,730 @@
+{
+  "candidate": "0e590ce8378f595ebca4d6fbe8146faddc5b5f03",
+  "hosts": [
+    "a5-31-22",
+    "a5-31-23"
+  ],
+  "devices_per_host": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "ep": 16,
+  "tokens_per_rank": 32,
+  "purpose": "capability and correctness validation; no performance comparison",
+  "runs": [
+    {
+      "case": "combine-all",
+      "trial": "/mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/cap16-combine-all-20261208-104056",
+      "flags": {
+        "mode": "combine",
+        "timer": 1,
+        "clock": 1,
+        "phase": 1,
+        "measure": 1,
+        "combine": 0,
+        "align": "at-first",
+        "lead_us": 1000000
+      },
+      "entry": "set -e\nsource /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/env-bind.sh\ncd /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/cap16-combine-all-20261208-104056\nbash /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/DeepGEMM-Ascend/scripts/launch_megamoe_ep64.sh --hosts 177.31.22.1 177.31.23.1 --num-processes 8 --repo /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/DeepGEMM-Ascend --env-file /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/env-bind.sh --python /mnt/weight/c00996840/ai/tmp/megamoe-ep64-combine-20261206/python/bin/python3 --comm-backend tilexr --dispatch-urma-write --op-mode combine --tilexr-source /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/TileXR --tilexr-install /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/install-bind --tilexr-domain 60 --tilexr-rounds 3 --num-tokens 32 --routing balanced --LL 1 --combine-policy urma-v0 --timer 1 --clock-align 1 --dispatch-phase-trace --measure-timer --align-mode at-first --clock-align-lead-us 1000000 --port 60126 --timeout 900",
+      "ranks": 16,
+      "correctness": "PASS",
+      "formal_warmups": 10,
+      "formal_iterations": 30,
+      "formal_samples": 480,
+      "timing": "npu_stream_event",
+      "statistics_independently_recomputed": true,
+      "combine_statistics_verified": false,
+      "timer_csv_count": 16,
+      "phase_npy_count": 16,
+      "timer_families": [
+        "AIC_END_SYNC",
+        "AIV_COMBINE_ISSUE",
+        "AIV_OUTPUT_SYNC",
+        "AIV_REDUCE_ISSUE",
+        "KERNEL_TIMING"
+      ],
+      "native_timer_stage_exclusion": "PASS",
+      "clock_shared_reference_count": 54,
+      "postflight": [
+        {
+          "host": "a5-31-22",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [],
+            "idle": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "safe": true
+          }
+        },
+        {
+          "host": "a5-31-23",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [],
+            "idle": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "safe": true
+          }
+        }
+      ],
+      "source_summary_sha256": "b0048e367dd69100e5d3bf2a7ae06d8a6803357468cb40277a0c42cc39e068ac",
+      "evidence_path": "/mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/cap16-combine-all-20261208-104056/megamoe_ep16_timer1_12081040_7aff1ab1f7cc"
+    },
+    {
+      "case": "dispatch-all",
+      "trial": "/mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/cap16-dispatch-all-20261208-103418",
+      "flags": {
+        "mode": "dispatch",
+        "timer": 1,
+        "clock": 1,
+        "phase": 1,
+        "measure": 1,
+        "combine": 0,
+        "align": "at-first",
+        "lead_us": 1000000
+      },
+      "entry": "set -e\nsource /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/env-bind.sh\ncd /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/cap16-dispatch-all-20261208-103418\nbash /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/DeepGEMM-Ascend/scripts/launch_megamoe_ep64.sh --hosts 177.31.22.1 177.31.23.1 --num-processes 8 --repo /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/DeepGEMM-Ascend --env-file /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/env-bind.sh --python /mnt/weight/c00996840/ai/tmp/megamoe-ep64-combine-20261206/python/bin/python3 --comm-backend tilexr --dispatch-urma-write --op-mode dispatch --tilexr-source /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/TileXR --tilexr-install /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/install-bind --tilexr-domain 60 --tilexr-rounds 3 --num-tokens 32 --routing balanced --LL 1 --combine-policy urma-v0 --timer 1 --clock-align 1 --dispatch-phase-trace --measure-timer --align-mode at-first --clock-align-lead-us 1000000 --port 60124 --timeout 900",
+      "ranks": 16,
+      "correctness": "PASS",
+      "formal_warmups": 10,
+      "formal_iterations": 30,
+      "formal_samples": 480,
+      "timing": "npu_stream_event",
+      "statistics_independently_recomputed": true,
+      "combine_statistics_verified": false,
+      "timer_csv_count": 16,
+      "phase_npy_count": 16,
+      "timer_families": [
+        "AIC_END_SYNC",
+        "AIV_DISPATCH_ISSUE",
+        "AIV_DISPATCH_SYNC",
+        "AIV_DISPATCH_WAIT",
+        "AIV_METADATA",
+        "AIV_OUTPUT_SYNC",
+        "KERNEL_TIMING"
+      ],
+      "native_timer_stage_exclusion": "PASS",
+      "clock_shared_reference_count": 54,
+      "postflight": [
+        {
+          "host": "a5-31-22",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [],
+            "idle": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "safe": true
+          }
+        },
+        {
+          "host": "a5-31-23",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [],
+            "idle": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "safe": true
+          }
+        }
+      ],
+      "source_summary_sha256": "794716d68b660b96e7410fb4625ba002505c1fb2243a742ac1ded239b283012b",
+      "evidence_path": "/mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/cap16-dispatch-all-20261208-103418/megamoe_ep16_timer1_12081033_801ed22e9617"
+    },
+    {
+      "case": "dispatch-combine-all",
+      "trial": "/mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/cap16-dispatch-combine-all-20261208-110426",
+      "flags": {
+        "mode": "dispatch-combine",
+        "timer": 1,
+        "clock": 1,
+        "phase": 1,
+        "measure": 1,
+        "combine": 0,
+        "align": "at-first",
+        "lead_us": 1000000
+      },
+      "entry": "set -e\nsource /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/env-bind.sh\ncd /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/cap16-dispatch-combine-all-20261208-110426\nbash /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/DeepGEMM-Ascend/scripts/launch_megamoe_ep64.sh --hosts 177.31.22.1 177.31.23.1 --num-processes 8 --repo /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/DeepGEMM-Ascend --env-file /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/env-bind.sh --python /mnt/weight/c00996840/ai/tmp/megamoe-ep64-combine-20261206/python/bin/python3 --comm-backend tilexr --dispatch-urma-write --op-mode dispatch-combine --tilexr-source /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/TileXR --tilexr-install /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/install-bind --tilexr-domain 60 --tilexr-rounds 3 --num-tokens 32 --routing balanced --LL 1 --combine-policy urma-v0 --timer 1 --clock-align 1 --dispatch-phase-trace --measure-timer --align-mode at-first --clock-align-lead-us 1000000 --port 60132 --timeout 900",
+      "ranks": 16,
+      "correctness": "PASS",
+      "formal_warmups": 10,
+      "formal_iterations": 30,
+      "formal_samples": 480,
+      "timing": "npu_stream_event",
+      "statistics_independently_recomputed": true,
+      "combine_statistics_verified": false,
+      "timer_csv_count": 16,
+      "phase_npy_count": 16,
+      "timer_families": [
+        "AIC_END_SYNC",
+        "AIV_COMBINE_ISSUE",
+        "AIV_DISPATCH_ISSUE",
+        "AIV_DISPATCH_SYNC",
+        "AIV_DISPATCH_WAIT",
+        "AIV_METADATA",
+        "AIV_OUTPUT_SYNC",
+        "AIV_REDUCE_ISSUE",
+        "KERNEL_TIMING"
+      ],
+      "native_timer_stage_exclusion": "PASS",
+      "clock_shared_reference_count": 54,
+      "postflight": [
+        {
+          "host": "a5-31-22",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [],
+            "idle": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "safe": true
+          }
+        },
+        {
+          "host": "a5-31-23",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [],
+            "idle": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "safe": true
+          }
+        }
+      ],
+      "source_summary_sha256": "22ce8edd54fb6035389ac066954f5216a7ce3c9b98ef8d9aacc0c3e4992ee24a",
+      "evidence_path": "/mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/cap16-dispatch-combine-all-20261208-110426/megamoe_ep16_timer1_12081104_7961aef6fc4f"
+    },
+    {
+      "case": "full-all",
+      "trial": "/mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/cap16-full-all-20261208-102605",
+      "flags": {
+        "mode": "full",
+        "timer": 1,
+        "clock": 1,
+        "phase": 1,
+        "measure": 1,
+        "combine": 1,
+        "align": "every",
+        "lead_us": 1000000
+      },
+      "entry": "set -e\nsource /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/env-bind.sh\ncd /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/cap16-full-all-20261208-102605\nbash /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/DeepGEMM-Ascend/scripts/launch_megamoe_ep64.sh --hosts 177.31.22.1 177.31.23.1 --num-processes 8 --repo /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/DeepGEMM-Ascend --env-file /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/env-bind.sh --python /mnt/weight/c00996840/ai/tmp/megamoe-ep64-combine-20261206/python/bin/python3 --comm-backend tilexr --dispatch-urma-write --op-mode full --tilexr-source /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/TileXR --tilexr-install /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/install-bind --tilexr-domain 60 --tilexr-rounds 3 --num-tokens 32 --routing balanced --LL 1 --combine-policy urma-v0 --timer 1 --clock-align 1 --dispatch-phase-trace --measure-timer --measure-combine --align-mode every --clock-align-lead-us 1000000 --port 60122 --timeout 900",
+      "ranks": 16,
+      "correctness": "PASS",
+      "formal_warmups": 10,
+      "formal_iterations": 30,
+      "formal_samples": 480,
+      "timing": "npu_stream_event",
+      "statistics_independently_recomputed": true,
+      "combine_statistics_verified": true,
+      "timer_csv_count": 16,
+      "phase_npy_count": 16,
+      "timer_families": [
+        "AIC_END_SYNC",
+        "AIC_GMM1_ISSUE",
+        "AIC_GMM1_WAIT",
+        "AIC_GMM2_ISSUE",
+        "AIC_GMM2_WAIT",
+        "AIC_METADATA_WAIT",
+        "AIC_SHARED_GMM1_ISSUE",
+        "AIC_SHARED_GMM2_ISSUE",
+        "AIV_COMBINE_ISSUE",
+        "AIV_COMBINE_WAIT",
+        "AIV_DISPATCH_ISSUE",
+        "AIV_DISPATCH_SYNC",
+        "AIV_DISPATCH_WAIT",
+        "AIV_GMM1_PROLOGUE_ISSUE",
+        "AIV_GMM2_PROLOGUE_ISSUE",
+        "AIV_METADATA",
+        "AIV_OUTPUT_SYNC",
+        "AIV_REDUCE_ISSUE",
+        "AIV_SHARED_GMM2_WAIT",
+        "AIV_SHARED_SWIGLU_ISSUE",
+        "AIV_SWIGLU_ISSUE",
+        "KERNEL_TIMING"
+      ],
+      "native_timer_stage_exclusion": "PASS",
+      "clock_shared_reference_count": 54,
+      "postflight": [
+        {
+          "host": "a5-31-22",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [],
+            "idle": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "safe": true
+          }
+        },
+        {
+          "host": "a5-31-23",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [],
+            "idle": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "safe": true
+          }
+        }
+      ],
+      "source_summary_sha256": "a5ba9efcbf6054e792d03c72ecdc7c6127c9756ff087af39cecab170a32d3347",
+      "evidence_path": "/mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/cap16-full-all-20261208-102605/megamoe_ep16_timer1_12081025_ad2e62fc00b6"
+    },
+    {
+      "case": "no-combine-all",
+      "trial": "/mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/cap16-no-combine-all-20261208-104620",
+      "flags": {
+        "mode": "no-combine",
+        "timer": 1,
+        "clock": 1,
+        "phase": 1,
+        "measure": 1,
+        "combine": 0,
+        "align": "at-first",
+        "lead_us": 1000000
+      },
+      "entry": "set -e\nsource /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/env-bind.sh\ncd /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/cap16-no-combine-all-20261208-104620\nbash /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/DeepGEMM-Ascend/scripts/launch_megamoe_ep64.sh --hosts 177.31.22.1 177.31.23.1 --num-processes 8 --repo /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/DeepGEMM-Ascend --env-file /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/env-bind.sh --python /mnt/weight/c00996840/ai/tmp/megamoe-ep64-combine-20261206/python/bin/python3 --comm-backend tilexr --dispatch-urma-write --op-mode no-combine --tilexr-source /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/TileXR --tilexr-install /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/install-bind --tilexr-domain 60 --tilexr-rounds 3 --num-tokens 32 --routing balanced --LL 1 --combine-policy urma-v0 --timer 1 --clock-align 1 --dispatch-phase-trace --measure-timer --align-mode at-first --clock-align-lead-us 1000000 --port 60128 --timeout 900",
+      "ranks": 16,
+      "correctness": "PASS",
+      "formal_warmups": 10,
+      "formal_iterations": 30,
+      "formal_samples": 480,
+      "timing": "npu_stream_event",
+      "statistics_independently_recomputed": true,
+      "combine_statistics_verified": false,
+      "timer_csv_count": 16,
+      "phase_npy_count": 16,
+      "timer_families": [
+        "AIC_END_SYNC",
+        "AIC_GMM1_ISSUE",
+        "AIC_GMM1_WAIT",
+        "AIC_GMM2_ISSUE",
+        "AIC_GMM2_WAIT",
+        "AIC_METADATA_WAIT",
+        "AIC_SHARED_GMM1_ISSUE",
+        "AIC_SHARED_GMM2_ISSUE",
+        "AIV_COMBINE_WAIT",
+        "AIV_DISPATCH_ISSUE",
+        "AIV_DISPATCH_SYNC",
+        "AIV_DISPATCH_WAIT",
+        "AIV_GMM1_PROLOGUE_ISSUE",
+        "AIV_GMM2_PROLOGUE_ISSUE",
+        "AIV_METADATA",
+        "AIV_OUTPUT_SYNC",
+        "AIV_SHARED_GMM2_WAIT",
+        "AIV_SHARED_SWIGLU_ISSUE",
+        "AIV_SWIGLU_ISSUE",
+        "KERNEL_TIMING"
+      ],
+      "native_timer_stage_exclusion": "PASS",
+      "clock_shared_reference_count": 54,
+      "postflight": [
+        {
+          "host": "a5-31-22",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [],
+            "idle": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "safe": true
+          }
+        },
+        {
+          "host": "a5-31-23",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [],
+            "idle": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "safe": true
+          }
+        }
+      ],
+      "source_summary_sha256": "32d215c59b12f8a4de96372f7ff6414718c5df9ae79c68cd5973d075f51c8bcb",
+      "evidence_path": "/mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/cap16-no-combine-all-20261208-104620/megamoe_ep16_timer1_12081045_f984116f4083"
+    },
+    {
+      "case": "no-dispatch-all",
+      "trial": "/mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/cap16-no-dispatch-all-20261208-105520",
+      "flags": {
+        "mode": "no-dispatch",
+        "timer": 1,
+        "clock": 1,
+        "phase": 1,
+        "measure": 1,
+        "combine": 1,
+        "align": "at-first",
+        "lead_us": 1000000
+      },
+      "entry": "set -e\nsource /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/env-bind.sh\ncd /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/cap16-no-dispatch-all-20261208-105520\nbash /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/DeepGEMM-Ascend/scripts/launch_megamoe_ep64.sh --hosts 177.31.22.1 177.31.23.1 --num-processes 8 --repo /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/DeepGEMM-Ascend --env-file /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/env-bind.sh --python /mnt/weight/c00996840/ai/tmp/megamoe-ep64-combine-20261206/python/bin/python3 --comm-backend tilexr --dispatch-urma-write --op-mode no-dispatch --tilexr-source /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/TileXR --tilexr-install /mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/install-bind --tilexr-domain 60 --tilexr-rounds 3 --num-tokens 32 --routing balanced --LL 1 --combine-policy urma-v0 --timer 1 --clock-align 1 --dispatch-phase-trace --measure-timer --measure-combine --align-mode at-first --clock-align-lead-us 1000000 --port 60130 --timeout 900",
+      "ranks": 16,
+      "correctness": "PASS",
+      "formal_warmups": 10,
+      "formal_iterations": 30,
+      "formal_samples": 480,
+      "timing": "npu_stream_event",
+      "statistics_independently_recomputed": true,
+      "combine_statistics_verified": true,
+      "timer_csv_count": 16,
+      "phase_npy_count": 16,
+      "timer_families": [
+        "AIC_END_SYNC",
+        "AIC_GMM1_ISSUE",
+        "AIC_GMM1_WAIT",
+        "AIC_GMM2_ISSUE",
+        "AIC_GMM2_WAIT",
+        "AIC_METADATA_WAIT",
+        "AIC_SHARED_GMM1_ISSUE",
+        "AIC_SHARED_GMM2_ISSUE",
+        "AIV_COMBINE_ISSUE",
+        "AIV_COMBINE_WAIT",
+        "AIV_GMM1_PROLOGUE_ISSUE",
+        "AIV_GMM2_PROLOGUE_ISSUE",
+        "AIV_OUTPUT_SYNC",
+        "AIV_REDUCE_ISSUE",
+        "AIV_SHARED_GMM2_WAIT",
+        "AIV_SHARED_SWIGLU_ISSUE",
+        "AIV_SWIGLU_ISSUE",
+        "KERNEL_TIMING"
+      ],
+      "native_timer_stage_exclusion": "PASS",
+      "clock_shared_reference_count": 54,
+      "postflight": [
+        {
+          "host": "a5-31-22",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [],
+            "idle": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "safe": true
+          }
+        },
+        {
+          "host": "a5-31-23",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [],
+            "idle": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "safe": true
+          }
+        }
+      ],
+      "source_summary_sha256": "8d05d6bf71ad8b65f01a662fddb8b347160d4160cccb17af60ca1c806396d35b",
+      "evidence_path": "/mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/cap16-no-dispatch-all-20261208-105520/megamoe_ep16_timer1_12081054_4cc3cd4d9796"
+    }
+  ],
+  "incomplete": [],
+  "basic_modes_passed": [
+    {
+      "mode": "dispatch",
+      "candidate": "df91146b6902d8a935a526bc92b9ac836d1ee646",
+      "ranks": 16,
+      "rounds": 3,
+      "validated_samples": 48,
+      "correctness": "PASS",
+      "postflight": [
+        {
+          "host": "a5-31-22",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [],
+            "idle": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "safe": true
+          }
+        },
+        {
+          "host": "a5-31-23",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [],
+            "idle": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "safe": true
+          }
+        }
+      ],
+      "evidence_path": "/mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/modes16-bind-20261208-094056/dispatch/megamoe_ep16_timer0_12080940_fba5bd7e1f64"
+    },
+    {
+      "mode": "combine",
+      "candidate": "df91146b6902d8a935a526bc92b9ac836d1ee646",
+      "ranks": 16,
+      "rounds": 3,
+      "validated_samples": 48,
+      "correctness": "PASS",
+      "postflight": [
+        {
+          "host": "a5-31-22",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [],
+            "idle": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "safe": true
+          }
+        },
+        {
+          "host": "a5-31-23",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [],
+            "idle": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "safe": true
+          }
+        }
+      ],
+      "evidence_path": "/mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/modes16-bind-20261208-094056/combine/megamoe_ep16_timer0_12080943_a39f02e4401b"
+    },
+    {
+      "mode": "no-combine",
+      "candidate": "df91146b6902d8a935a526bc92b9ac836d1ee646",
+      "ranks": 16,
+      "rounds": 3,
+      "validated_samples": 48,
+      "correctness": "PASS",
+      "postflight": [
+        {
+          "host": "a5-31-22",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [],
+            "idle": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "safe": true
+          }
+        },
+        {
+          "host": "a5-31-23",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [],
+            "idle": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "safe": true
+          }
+        }
+      ],
+      "evidence_path": "/mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/modes16-bind-20261208-094056/no-combine/megamoe_ep16_timer0_12080946_b4c55e19c40b"
+    },
+    {
+      "mode": "no-dispatch",
+      "candidate": "df91146b6902d8a935a526bc92b9ac836d1ee646",
+      "ranks": 16,
+      "rounds": 3,
+      "validated_samples": 48,
+      "correctness": "PASS",
+      "postflight": [
+        {
+          "host": "a5-31-22",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [],
+            "idle": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "safe": true
+          }
+        },
+        {
+          "host": "a5-31-23",
+          "state": "probed",
+          "occupancy": {
+            "exit": 0,
+            "busy": [],
+            "idle": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "safe": true
+          }
+        }
+      ],
+      "evidence_path": "/mnt/weight/c00996840/ai/tmp/tilexr-pr3-a531-20261207/modes16-bind-20261208-094056/no-dispatch/megamoe_ep16_timer0_12080951_a12044192761"
+    }
+  ],
+  "earlier_dispatch_combine_clock0_attempt": "interrupted and cancelled; latest timer1/clock1/phase1 run passed",
+  "native_timer_note": "no-combine AIV_COMBINE_WAIT is GMM2 completion waiting; exclusion checks forbid actual Combine issue, not this inherited family name"
+}

@@ -1,0 +1,96 @@
+# Copyright (c) 2026, DeepGEMM Ascend contributors.
+"""验证通信使用已有TileXR Host域或HCCL；不另建Gloo tensor通信域。"""
+import ctypes as ct
+import struct
+
+
+def _host_function(domain):
+    # 当前固定SDK365cb尚未在api.h声明该入口，导出为以下C++符号。
+    # 新SDK若公开相同C接口，优先使用公开名；不改变参数布局。
+    names = ('TileXRCommHostAllGatherTimeout', '_Z30TileXRCommHostAllGatherTimeoutPvPKvmS_j')
+    function = next((getattr(domain.library, name) for name in names if hasattr(domain.library, name)), None)
+    if function is None:
+        raise RuntimeError('TileXR SDK缺少匹配的HostAllGatherTimeout接口')
+    function.argtypes = [ct.c_void_p, ct.c_void_p, ct.c_size_t, ct.c_void_p, ct.c_uint32]
+    function.restype = ct.c_int
+    return function
+
+
+class RankInfo:
+    def __init__(self, rank, world):
+        self._rank, self._world = rank, world
+
+    def rank(self): return self._rank
+    def size(self): return self._world
+
+
+class TileXRHostControl:
+    backend = 'tilexr-bootstrap'
+
+    def __init__(self, domain):
+        self.domain = domain
+        self.function = _host_function(domain)
+        self.world = domain.group.size()
+
+    def gather_bytes(self, payload):
+        if not self.domain.comm.value:
+            raise RuntimeError('TileXR Host控制域已关闭')
+        send = ct.create_string_buffer(payload)
+        received = ct.create_string_buffer(self.world * len(payload))
+        status = self.function(self.domain.comm, send, len(payload), received, 180000)
+        if status:
+            raise RuntimeError(f'TileXR HostAllGather失败: {status}')
+        return received.raw
+
+    def gather_ints(self, values):
+        width = len(values)
+        fmt = '<' + 'q' * width
+        payload = struct.pack(fmt, *values)
+        data = self.gather_bytes(payload)
+        return [list(struct.unpack_from(fmt, data, rank * len(payload))) for rank in range(self.world)]
+
+    def barrier(self):
+        self.gather_ints((0,))
+
+    def all_gather(self, tensor):
+        import torch
+        local = tensor.detach().contiguous()
+        if local.device.type != 'cpu':
+            raise ValueError('Host验证交换需要CPU tensor')
+        data = self.gather_bytes(local.view(torch.uint8).numpy().tobytes())
+        result = torch.frombuffer(bytearray(data), dtype=local.dtype).reshape(self.world, *local.shape)
+        return list(result.unbind(0))
+
+    def all_reduce(self, tensor, reduction='sum'):
+        import torch
+        values = torch.stack(self.all_gather(tensor))
+        tensor.copy_(values.amax(dim=0) if reduction == 'max' else values.sum(dim=0))
+
+
+class NativeControl:
+    backend = 'hccl'
+
+    def __init__(self, group):
+        self.group = group
+
+    def barrier(self):
+        import torch.distributed as dist
+        dist.barrier(self.group)
+
+    def all_gather(self, tensor):
+        import torch
+        import torch.distributed as dist
+        local = tensor.to('npu')
+        result = [torch.empty_like(local) for _ in range(self.group.size())]
+        dist.all_gather(result, local, group=self.group)
+        return [row.cpu() for row in result]
+
+    def all_reduce(self, tensor, reduction='sum'):
+        import torch.distributed as dist
+        local = tensor.to('npu')
+        dist.all_reduce(local, op=dist.ReduceOp.MAX if reduction == 'max' else dist.ReduceOp.SUM, group=self.group)
+        tensor.copy_(local.cpu())
+
+
+def clock_host_all_gather(domain):
+    return TileXRHostControl(domain).gather_ints

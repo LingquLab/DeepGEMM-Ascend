@@ -37,6 +37,7 @@ class NoDispatchTests(unittest.TestCase):
         exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), 'exec'), scope)
         owner = SimpleNamespace()
         scope['__init__'](owner, group, 384, 32, 6, 5120, 2304)
+        owner.dispatch_urma_write = owner._dispatch_urma_write
         self.assertLess(events.index('collective'), events.index('register'))
         self.assertEqual(events[:2], ['collective', 'sync'])
         events.clear()

@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
 from megamoe_steps import ALIGN_MODES, OP_MODES, FUSED_MODES
@@ -82,7 +83,7 @@ def prepare_code(args, output):
         # Catch a worker ABI/environment mismatch before any rank enters the collective.
         check_import = ('import pathlib, deep_gemm; '
                         'assert pathlib.Path(deep_gemm._C.__file__).resolve().parent == pathlib.Path.cwd() / "deep_gemm"')
-        if args.op_mode not in FUSED_MODES:
+        if args.comm_backend != 'tilexr' and args.op_mode in ('baseline', 'dispatch', 'combine', 'dispatch-combine'):
             check_import += '; import deep_ep; assert hasattr(deep_ep, "EPBuffer"), "需要提供 EPBuffer 的 DeepEP-Ascend"'
         check = (f'cd {shlex.quote(str(snapshot))} && ' + 'export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" && '
                  + shlex.join([args.python, '-c', check_import]))
@@ -128,6 +129,10 @@ def launch(args, output, code):
                          '--tilexr-install', str(args.tilexr_install),
                          '--tilexr-domain', str(args.tilexr_domain),
                          '--tilexr-rounds', str(args.tilexr_rounds), '--skip-prof']
+                if args.dispatch_urma_write:
+                    test.append('--dispatch-urma-write')
+                if args.dispatch_phase_trace:
+                    test += ['--dispatch-phase-dir', str(stage / 'phase-trace')]
             if args.urma_ports != 'auto':
                 test += ['--urma-ports', args.urma_ports]
             if os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
@@ -139,6 +144,8 @@ def launch(args, output, code):
                 test.append('--measure-combine')
             if args.timer or args.measure_timer:
                 test.append('--skip-prof')
+            if args.timer and args.timer_warmups != 10:
+                test += ['--timer-warmups', str(args.timer_warmups)]
             # The deployed SSH wrapper checks the final worker argument as the output directory.
             test += ['--timer-dir' if args.timer else '--samples-dir', str(stage)]
             env = ['env', f'MASTER_ADDR={args.hosts[0]}', f'MASTER_PORT={args.port}',
@@ -214,6 +221,9 @@ def verify(args, output):
         from megamoe_tilexr import verify
         return verify(args, output)
     op_mode = getattr(args, 'op_mode', 'full')
+    if op_mode in ('no-combine', 'no-dispatch-combine'):
+        from megamoe_tilexr import verify_dispatch_modes
+        return verify_dispatch_modes(args, output)
     if op_mode not in FUSED_MODES:
         return verify_steps(args, output)
     world = len(args.hosts) * args.num_processes
@@ -374,8 +384,7 @@ def verify_steps(args, output):
                 refs = []
                 for index, step in enumerate(row['steps']):
                     name = step['step']
-                    aligned = bool(args.clock_align) and (args.align_mode == 'every' or
-                        args.align_mode == 'at-first' and index == 0 or args.align_mode == name or
+                    aligned = bool(args.clock_align) and (args.align_mode == 'at-first' and index == 0 or args.align_mode == name or
                         args.align_mode == 'dispatch-combine' and name in ('dispatch', 'combine'))
                     info = step['clock_alignment']
                     if aligned:
@@ -408,7 +417,9 @@ def verify_steps(args, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--timer', type=int, choices=[0, 1], default=0,
-                        help='0: 30 uninstrumented msprof launches; 1: trace the 11th timer-on launch per case')
+                        help='0关闭原生GM timer（默认）；1按timer-warmups预热后独立导出trace，TileXR七模式同样支持')
+    parser.add_argument('--timer-warmups', type=int, default=10,
+                        help='独立timer trace前的预热次数，默认10；不改变正式性能采样的10预热＋30轮')
     parser.add_argument('--hosts', nargs='+', default=HOSTS, help='node 0 (this machine) first, then SSH hosts')
     parser.add_argument('--num-processes', type=int, default=8, help='NPUs per node')
     parser.add_argument('--LL', dest='low_latency', type=int, choices=(0, 1), default=1,
@@ -425,12 +436,12 @@ def main():
     parser.add_argument('--clock-align', type=int, choices=[0, 1], default=0,
                         help='0 关闭（默认）；1 按 align-mode 校准设备时钟并用 sleep-until-tick 定时放行')
     parser.add_argument('--align-mode', choices=ALIGN_MODES, default='at-first',
-                        help='dispatch/combine 仅在对应 API 前，dispatch-combine 两处分别对齐，every 每步，at-first 每轮首步（默认）；clock-align=0 时全部关闭')
+                        help='dispatch/combine 仅在对应 API 前，dispatch-combine 两处分别对齐，at-first 每轮首步（默认）；every暂不支持；clock-align=0 时全部关闭')
     parser.add_argument('--op-mode', choices=OP_MODES, default='full',
-                        help='full 原融合链路（默认）；no-dispatch 仅去掉融合dispatch；baseline 非融合八步；dispatch/combine/dispatch-combine 仅通信')
+                        help='默认full；新增no-dispatch-combine仅GMM；原生dispatch/combine/dispatch-combine保留DeepEP API；TileXR七模式为融合kernel的阶段裁剪')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000, help='对齐预留时间，默认 200000 us')
     parser.add_argument('--measure-timer', action='store_true',
-                        help='额外采集 30 轮融合 task PMU 耗时与每轮 rank 极差，支持 timer=0/1，默认关闭')
+                        help='默认关闭；10预热+30轮，原生full/no-dispatch采task PMU，新增裁剪及TileXR采stream event；支持timer=0/1')
     parser.add_argument('--measure-combine', action='store_true',
                         help='记录融合combine的30轮原生timer包络；需 full/no-dispatch、timer=1、measure-timer，默认关闭')
     parser.add_argument('--port', type=int, default=8361)
@@ -447,32 +458,55 @@ def main():
         parser.set_defaults(clock_align=default_clock)
     parser.add_argument('--comm-backend', choices=('hccl', 'tilexr'), default='hccl',
                         help='通信域后端，默认hccl；tilexr使用TileXR memory domain运行完整融合算子')
+    parser.add_argument('--dispatch-urma-write', action='store_true',
+                        help='默认关闭；TileXR改用URMA WRITE Dispatch；不传时使用原生MTE kernel与TileXR memory domain')
+    parser.add_argument('--dispatch-phase-trace', action='store_true',
+                        help='默认关闭；TileXR七模式独立phase捕获：URMA为设备细分事件，MTE为原生GM timer投影；不计入正式采样')
     parser.add_argument('--tilexr-source', type=Path, help='所有节点一致的TileXR PR268源码绝对路径')
     parser.add_argument('--tilexr-install', type=Path, help='与当前候选头文件匹配的TileXR安装绝对路径')
     parser.add_argument('--tilexr-domain', type=int, default=40, help='TileXR起始通信域，默认40')
     parser.add_argument('--tilexr-rounds', type=int, default=3, help='TileXR复用校验轮数，默认3，至少3')
     args = parser.parse_args()
+    if args.timer_warmups < 0:
+        parser.error('--timer-warmups必须非负')
+    if args.dispatch_urma_write and args.comm_backend != 'tilexr':
+        parser.error('此launcher的--dispatch-urma-write仅支持TileXR')
+    if args.dispatch_phase_trace and args.comm_backend != 'tilexr':
+        parser.error('--dispatch-phase-trace需要TileXR后端')
     if args.comm_backend == 'tilexr':
-        if (restricted or args.op_mode != 'full' or args.timer or args.clock_align or args.measure_timer or
-                args.measure_combine or args.combine_policy not in ('auto', 'mte') or args.urma_ports != 'auto'):
-            parser.error('TileXR后端只支持普通SSH入口、full/MTE，timer和clock关闭')
+        from megamoe_tilexr_modes import MODES
+        from megamoe_tilexr import validate_topology
+        try:
+            validate_topology(len(args.hosts) * args.num_processes, args.num_processes, args.dispatch_urma_write)
+        except ValueError as error:
+            parser.error(str(error))
+        modes = MODES
+        policies = ('auto', 'mte', 'urma-v0')
+        if (restricted or args.op_mode not in modes or args.combine_policy not in policies):
+            parser.error('TileXR后端需要普通SSH入口、支持的op-mode和Combine策略')
+        if args.align_mode != 'at-first':
+            parser.error('TileXR七模式都是单次融合launch，clock仅支持at-first；every暂不支持')
+        if args.low_latency != 1:
+            parser.error('TileXR统一阶段入口需要--LL 1')
         if (not args.tilexr_source or not args.tilexr_install or not args.tilexr_source.is_absolute() or
                 not args.tilexr_install.is_absolute() or args.tilexr_rounds < 3 or
                 not 1 <= args.tilexr_domain <= 65536 - len(args.num_tokens) - args.port):
             parser.error('TileXR需要源码/安装绝对路径、至少3轮和有效通信域')
     if args.urma_ports != 'auto' and (args.combine_policy != 'urma-v0' or args.op_mode not in FUSED_MODES):
         parser.error('--urma-ports 6/6+2 需要 full/no-dispatch 与 --combine-policy urma-v0')
-    if args.combine_policy == 'urma-v0' and (args.op_mode not in FUSED_MODES or args.low_latency != 1):
+    if args.combine_policy == 'urma-v0' and (args.low_latency != 1 or
+            (args.comm_backend != 'tilexr' and args.op_mode in ('baseline', 'dispatch', 'combine', 'dispatch-combine'))):
         parser.error('--combine-policy urma-v0 要求 full/no-dispatch 和 --LL 1')
     if args.measure_combine and (args.op_mode not in FUSED_MODES or args.timer != 1 or not args.measure_timer):
         parser.error('--measure-combine requires full/no-dispatch, --timer 1 and --measure-timer')
-    if args.op_mode in FUSED_MODES and args.clock_align and args.align_mode not in ('at-first', 'every'):
+    if args.op_mode in FUSED_MODES and args.clock_align and args.align_mode != 'at-first':
         parser.error('融合 kernel 没有独立 dispatch/combine 边界；请使用 baseline 或通信 op-mode')
-    if args.op_mode not in FUSED_MODES and (args.timer or args.measure_timer):
+    if args.op_mode in ('baseline', 'dispatch', 'combine', 'dispatch-combine') and (args.timer or args.measure_timer) and args.comm_backend != 'tilexr':
         parser.error('分步模式使用 stream event 计时，不支持融合 timer/measure-timer')
     if restricted:
         if (args.clock_align != default_clock or args.clock_align_lead_us != 200000 or args.measure_timer or
-                args.low_latency != 1 or args.op_mode != 'full' or args.align_mode != 'at-first' or args.measure_combine):
+                args.low_latency != 1 or args.op_mode != 'full' or args.align_mode != 'at-first' or
+                args.measure_combine or args.timer_warmups != 10):
             parser.error(f'This restricted EP64 snapshot runs LL=1, clock-align={default_clock}, '
                          'lead=200000 us, without --measure-timer. Select the matching clock-on/off checkout.')
         print(f'Restricted EP64 test snapshot: clock-align={default_clock}, lead=200000 us', flush=True)
@@ -487,6 +521,9 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     prefix = f'megamoe_ep{len(args.hosts) * args.num_processes}_timer{args.timer}'
     timestamp = time.strftime('%m%d%H%M')
+    if args.comm_backend == 'tilexr':
+        # 多控制器可在不同cwd并行启动；远端stage共用run_dir，必须有全局独立的运行名。
+        timestamp += '_' + uuid.uuid4().hex[:12]
     attempt = 1
     while True:
         repeat = '' if attempt == 1 else f'_run{attempt}'

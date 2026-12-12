@@ -107,6 +107,8 @@ def test_steps(rank, world, group, args, case_type, make_topk):
     try:
         if not hasattr(deep_ep, 'EPBuffer'):
             raise RuntimeError('分步模式需要提供 EPBuffer 的 DeepEP-Ascend；当前 deep_ep 版本不兼容')
+        dist.all_reduce(torch.ones(1, dtype=torch.int32, device='npu'), group=group)
+        torch.npu.synchronize()
         clock = ClockAlign(group, args.clock_align_lead_us) if args.clock_align else None
         for case_index, config in enumerate(args.configs, 1):
             (hidden, intermediate), experts, topk, tokens, shared, capacity, clamp = config

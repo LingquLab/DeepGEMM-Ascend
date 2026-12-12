@@ -33,6 +33,7 @@ public:
     void* buffer = nullptr;
     std::vector<uint64_t> peer_ptrs;
     std::unique_ptr<UrmaChannels> urma;
+    std::unique_ptr<UrmaChannels> dispatch_urma;
 
 private:
     std::string group_name;
@@ -56,6 +57,14 @@ public:
                                                   memory_tag, rank_hosts, port_mode);
         DJ_HOST_ASSERT(urma->rank_hosts == rank_hosts, "Rank {} changed Combine URMA rank topology", rank_idx);
         DJ_HOST_ASSERT(urma->port_mode == port_mode, "Rank {} changed Combine URMA ports within an active lease", rank_idx);
+    }
+
+    void init_dispatch_urma() {
+        if (dispatch_urma == nullptr) {
+            dispatch_urma = std::make_unique<UrmaChannels>(comm, buffer, num_bytes, rank_idx, num_ranks,
+                                                           num_ranks - 1, memory_tag + "-dispatch",
+                                                           std::vector<uint32_t>{}, 0, true);
+        }
     }
 
     static std::shared_ptr<HCCLSymmetricBuffer> acquire(
@@ -92,6 +101,7 @@ public:
             DJ_HOST_ASSERT(symmetric_buffer->leased);
             // Release URMA queues with the lease; keep HCCL registrations and peer mappings
             symmetric_buffer->urma.reset();
+            symmetric_buffer->dispatch_urma.reset();
             symmetric_buffer->leased = false;
         });
     }

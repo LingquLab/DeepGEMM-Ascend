@@ -62,9 +62,16 @@
     "assets_preflight": "PASS",
     "npu_started": true,
     "requires": "auto/phase三组完整验收与cleanup确认",
-    "status": "RUNNING",
+    "status": "FAIL",
     "source_task": "pr3-pod2-full-statistics-diagnostic-20261213/1",
-    "sdk_commit": "11e3d086e1bafee2fa230ad4f28f89c706527b65"
+    "sdk_commit": "11e3d086e1bafee2fa230ad4f28f89c706527b65",
+    "policy": "retained",
+    "failed_bs": 1024,
+    "failed_timer": 0,
+    "error_code": 507015,
+    "none_policy": "NOT_RUN",
+    "cleanup_confirmed": false,
+    "root_cause_closed": false
   },
   "limitations": "通过仅覆盖三组BS32/T0/T1/C1能力补测；phase仅MTE投影的dispatch-combine/no-combine。保留两轮FAIL及Native保存记录重验来源，不扩为全BS、正式ABBA或完整32p能力矩阵通过。",
   "source_task": "pr3-pod2-auto-ports-phase-capability-20261213/3",
@@ -194,5 +201,16 @@
     }
   ],
   "complete_32p_capability_matrix": false,
-  "dispatch_urma_write": false
+  "dispatch_urma_write": false,
+  "next_isolation": {
+    "source_task": "pr3-pod2-sized-dispatch-stage-isolation-20261213/1",
+    "status": "RUNNING",
+    "op_mode": "dispatch",
+    "bs": 1024,
+    "timers": [
+      0,
+      1
+    ],
+    "preparation": "full with statistics enabled outside measurement"
+  }
 }

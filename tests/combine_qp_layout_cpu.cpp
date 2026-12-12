@@ -1,4 +1,5 @@
 #include <deep_gemm/comm/combine_qp_layout.hpp>
+#include "../csrc/backends/tilexr_topology.hpp"
 
 #include <array>
 #include <cassert>
@@ -89,7 +90,17 @@ static void test_balanced_rows(uint32_t world, uint32_t tokens, uint32_t mode = 
     }
 }
 
+static void test_tilexr_world_support() {
+    for (uint32_t bit = 0; bit < 64; ++bit) {
+        assert(tilexr_world_is_power_of_two(uint64_t{1} << bit));
+    }
+    for (uint64_t world : {0u, 3u, 7u, 24u, 48u, 192u, 257u})
+        assert(!tilexr_world_is_power_of_two(world));
+    assert(!tilexr_world_is_power_of_two((uint64_t{1} << 32) | 32));
+}
+
 int main() {
+    test_tilexr_world_support();
     test_lanes_and_tables();
     test_tilexr_owner_qp_permutation();
     for (uint32_t world: {8u, 16u, 32u, 64u}) {

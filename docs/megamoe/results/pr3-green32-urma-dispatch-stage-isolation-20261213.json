@@ -125,14 +125,21 @@
     "op_mode": "full",
     "transport": "urma6",
     "source_task": "pr3-pod2-sized-urma-full-probe-20261213/1",
-    "status": "RUNNING",
+    "status": "PASS",
     "bs": 1024,
     "timers": [
       0,
       1
     ],
-    "statistics_policy": "original stats=None, no diagnostic monkeypatch",
-    "native_mte_output_reference_required": true
+    "native_mte_output_sha256_match": true,
+    "cleanup_confirmed": true,
+    "remaining_batches_preflight": [
+      32,
+      64,
+      128,
+      256,
+      512
+    ]
   },
-  "conclusion": "同一dispatch-combine的MTE Combine路径在BS1024/T0复现507015，URMA6路径的T0/T1通过；策略也影响区间外full准备，有限单窗差异不证明根因或修复。full URMA6单窗正在验证。"
+  "conclusion": "同一dispatch-combine的MTE Combine路径在BS1024/T0复现507015，URMA6路径的T0/T1通过；策略也影响区间外full准备，有限单窗差异不证明根因或修复。full URMA6在BS1024/T0/T1通过并匹配原生MTE输出指纹；其他BS仍待补齐，不改写MTE Combine失败。"
 }

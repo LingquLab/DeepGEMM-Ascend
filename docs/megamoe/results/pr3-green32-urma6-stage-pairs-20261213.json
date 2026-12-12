@@ -1,0 +1,479 @@
+{
+  "status": "PASS",
+  "green_artifact": "urma6-first-stage-performance.json",
+  "world_size": 32,
+  "hosts": [
+    "7.248.102.65",
+    "7.248.102.66",
+    "7.248.102.67",
+    "7.248.102.68"
+  ],
+  "devices_per_host": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "candidate": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
+  "wheel_sha256": "72d1d44a36522a2a115386644c90f4f99a50f17f6554eba6e2643f4d1a6266b5",
+  "test_source_commit": "5823b5e2dfb9c806d015c49d8db3f0d24242cbe1",
+  "sdk_commit": "365cb557d05ffa9d94e5d04b41596d08a3df0385",
+  "worker_sha256": "439e2e37ed93a5a0cea2e63517d50109ec5515904b0c5206b408746ea5f7da53",
+  "clock": 1,
+  "align_mode": "at-first",
+  "lead_us": 200000,
+  "warmups": 10,
+  "iterations_per_side": 30,
+  "window_order": [
+    "native A1",
+    "tilexr B1"
+  ],
+  "statistics": "每轮32rank最慢耗时的P50/P95/Max",
+  "unit": "us",
+  "duration_decimal_places": 3,
+  "percent_decimal_places": 2,
+  "all_windows_cleanup_confirmed": true,
+  "validation_reference_agreement": true,
+  "configuration": {
+    "hidden": 5120,
+    "intermediate_hidden": 2304,
+    "experts": 384,
+    "topk": 6,
+    "shared": 1,
+    "clamp": 10,
+    "low_latency": 1,
+    "routing": "balanced",
+    "allocation_capacity": 1024,
+    "input_bytes_per_token": 5280,
+    "route_metadata_bytes": 72,
+    "combine_bytes_per_route": 10240,
+    "aic_configured": 32,
+    "aiv_configured": 64,
+    "active_lanes": "未采集",
+    "logical_peers_per_rank": 31,
+    "global_undirected_pairs": 496,
+    "global_directed_directions": 992,
+    "cross_host_peers_per_rank": 24,
+    "cross_host_undirected_pairs": 384,
+    "cross_host_directed_directions": 768,
+    "concurrency": "逻辑双向并发；瞬时在途方向数未采集；关闭阶段不执行通信",
+    "bandwidth_per_peer": "未采集",
+    "ccu_payload": "不适用",
+    "ccu_loop": "不适用",
+    "ccu_ms": "不适用",
+    "ccu_bank": "不适用",
+    "timing": "NPU stream event；准备、校验与clock校准位于计时区间外"
+  },
+  "transport": "urma6",
+  "source_task": "pr3-pod2-urma6-first-stage-performance-20261213/1",
+  "source_collected_utc": "2026-12-12T20:38:53.866376+00:00",
+  "full_precision_location": "runs/pr3-pod2-urma-stage-matrix-20261213/1/execution/urma6/<mode>/mode-pair-summary.json（绿区）",
+  "mode_pairs": [
+    {
+      "op_mode": "no-combine",
+      "status": "PASS",
+      "native_entry": "new-native-stage-crop",
+      "windows": [
+        {
+          "backend": "native",
+          "trial": "A1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-combine-urma6-A1-0d82ab92eb"
+        },
+        {
+          "backend": "tilexr",
+          "trial": "B1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-combine-urma6-B1-b12ff9e98b"
+        }
+      ],
+      "cases": [
+        {
+          "bs": 32,
+          "timer": 0,
+          "native": {
+            "p50": 102.984,
+            "p95": 104.124,
+            "max": 104.339
+          },
+          "tilexr": {
+            "p50": 103.826,
+            "p95": 105.682,
+            "max": 106.237
+          },
+          "tilexr_vs_native_percent": 0.82
+        },
+        {
+          "bs": 32,
+          "timer": 1,
+          "native": {
+            "p50": 105.181,
+            "p95": 105.989,
+            "max": 106.125
+          },
+          "tilexr": {
+            "p50": 105.06,
+            "p95": 105.596,
+            "max": 105.792
+          },
+          "tilexr_vs_native_percent": -0.12
+        },
+        {
+          "bs": 64,
+          "timer": 0,
+          "native": {
+            "p50": 106.153,
+            "p95": 107.28,
+            "max": 107.687
+          },
+          "tilexr": {
+            "p50": 106.309,
+            "p95": 107.172,
+            "max": 109.87
+          },
+          "tilexr_vs_native_percent": 0.15
+        },
+        {
+          "bs": 64,
+          "timer": 1,
+          "native": {
+            "p50": 109.012,
+            "p95": 111.894,
+            "max": 112.986
+          },
+          "tilexr": {
+            "p50": 108.785,
+            "p95": 109.609,
+            "max": 109.762
+          },
+          "tilexr_vs_native_percent": -0.21
+        },
+        {
+          "bs": 128,
+          "timer": 0,
+          "native": {
+            "p50": 117.692,
+            "p95": 119.443,
+            "max": 121.309
+          },
+          "tilexr": {
+            "p50": 117.486,
+            "p95": 121.295,
+            "max": 124.116
+          },
+          "tilexr_vs_native_percent": -0.18
+        },
+        {
+          "bs": 128,
+          "timer": 1,
+          "native": {
+            "p50": 121.197,
+            "p95": 122.576,
+            "max": 123.764
+          },
+          "tilexr": {
+            "p50": 120.858,
+            "p95": 123.286,
+            "max": 123.418
+          },
+          "tilexr_vs_native_percent": -0.28
+        },
+        {
+          "bs": 256,
+          "timer": 0,
+          "native": {
+            "p50": 180.195,
+            "p95": 182.785,
+            "max": 184.703
+          },
+          "tilexr": {
+            "p50": 179.41,
+            "p95": 183.015,
+            "max": 183.976
+          },
+          "tilexr_vs_native_percent": -0.44
+        },
+        {
+          "bs": 256,
+          "timer": 1,
+          "native": {
+            "p50": 182.528,
+            "p95": 185.542,
+            "max": 186.31
+          },
+          "tilexr": {
+            "p50": 182.914,
+            "p95": 185.346,
+            "max": 188.251
+          },
+          "tilexr_vs_native_percent": 0.21
+        },
+        {
+          "bs": 512,
+          "timer": 0,
+          "native": {
+            "p50": 332.98,
+            "p95": 336.717,
+            "max": 340.164
+          },
+          "tilexr": {
+            "p50": 334.191,
+            "p95": 337.847,
+            "max": 339.552
+          },
+          "tilexr_vs_native_percent": 0.36
+        },
+        {
+          "bs": 512,
+          "timer": 1,
+          "native": {
+            "p50": 335.856,
+            "p95": 342.032,
+            "max": 343.327
+          },
+          "tilexr": {
+            "p50": 336.508,
+            "p95": 341.039,
+            "max": 341.408
+          },
+          "tilexr_vs_native_percent": 0.19
+        },
+        {
+          "bs": 1024,
+          "timer": 0,
+          "native": {
+            "p50": 657.887,
+            "p95": 663.587,
+            "max": 665.284
+          },
+          "tilexr": {
+            "p50": 655.127,
+            "p95": 660.432,
+            "max": 663.128
+          },
+          "tilexr_vs_native_percent": -0.42
+        },
+        {
+          "bs": 1024,
+          "timer": 1,
+          "native": {
+            "p50": 660.923,
+            "p95": 665.181,
+            "max": 669.279
+          },
+          "tilexr": {
+            "p50": 658.22,
+            "p95": 665.898,
+            "max": 667.62
+          },
+          "tilexr_vs_native_percent": -0.41
+        }
+      ]
+    },
+    {
+      "op_mode": "no-dispatch",
+      "status": "PASS",
+      "native_entry": "existing-native-no-dispatch-api",
+      "windows": [
+        {
+          "backend": "native",
+          "trial": "A1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-dispatch-urma6-A1-d46858392e"
+        },
+        {
+          "backend": "tilexr",
+          "trial": "B1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-dispatch-urma6-B1-24d27dd4b5"
+        }
+      ],
+      "cases": [
+        {
+          "bs": 32,
+          "timer": 0,
+          "native": {
+            "p50": 114.68,
+            "p95": 115.895,
+            "max": 116.646
+          },
+          "tilexr": {
+            "p50": 117.805,
+            "p95": 119.338,
+            "max": 122.237
+          },
+          "tilexr_vs_native_percent": 2.73
+        },
+        {
+          "bs": 32,
+          "timer": 1,
+          "native": {
+            "p50": 118.337,
+            "p95": 120.195,
+            "max": 123.011
+          },
+          "tilexr": {
+            "p50": 120.244,
+            "p95": 121.912,
+            "max": 122.952
+          },
+          "tilexr_vs_native_percent": 1.61
+        },
+        {
+          "bs": 64,
+          "timer": 0,
+          "native": {
+            "p50": 116.911,
+            "p95": 117.463,
+            "max": 117.75
+          },
+          "tilexr": {
+            "p50": 125.259,
+            "p95": 125.938,
+            "max": 129.228
+          },
+          "tilexr_vs_native_percent": 7.14
+        },
+        {
+          "bs": 64,
+          "timer": 1,
+          "native": {
+            "p50": 123.518,
+            "p95": 124.097,
+            "max": 125.047
+          },
+          "tilexr": {
+            "p50": 129.954,
+            "p95": 132.789,
+            "max": 133.525
+          },
+          "tilexr_vs_native_percent": 5.21
+        },
+        {
+          "bs": 128,
+          "timer": 0,
+          "native": {
+            "p50": 132.43,
+            "p95": 133.96,
+            "max": 134.293
+          },
+          "tilexr": {
+            "p50": 139.42,
+            "p95": 141.034,
+            "max": 141.678
+          },
+          "tilexr_vs_native_percent": 5.28
+        },
+        {
+          "bs": 128,
+          "timer": 1,
+          "native": {
+            "p50": 145.158,
+            "p95": 145.951,
+            "max": 147.4
+          },
+          "tilexr": {
+            "p50": 149.94,
+            "p95": 151.049,
+            "max": 151.312
+          },
+          "tilexr_vs_native_percent": 3.29
+        },
+        {
+          "bs": 256,
+          "timer": 0,
+          "native": {
+            "p50": 214.476,
+            "p95": 217.195,
+            "max": 218.28
+          },
+          "tilexr": {
+            "p50": 220.273,
+            "p95": 222.053,
+            "max": 226.109
+          },
+          "tilexr_vs_native_percent": 2.7
+        },
+        {
+          "bs": 256,
+          "timer": 1,
+          "native": {
+            "p50": 221.019,
+            "p95": 223.78,
+            "max": 224.763
+          },
+          "tilexr": {
+            "p50": 222.977,
+            "p95": 226.443,
+            "max": 226.653
+          },
+          "tilexr_vs_native_percent": 0.89
+        },
+        {
+          "bs": 512,
+          "timer": 0,
+          "native": {
+            "p50": 402.229,
+            "p95": 404.732,
+            "max": 405.244
+          },
+          "tilexr": {
+            "p50": 403.932,
+            "p95": 405.724,
+            "max": 406.344
+          },
+          "tilexr_vs_native_percent": 0.42
+        },
+        {
+          "bs": 512,
+          "timer": 1,
+          "native": {
+            "p50": 412.741,
+            "p95": 415.173,
+            "max": 415.742
+          },
+          "tilexr": {
+            "p50": 406.254,
+            "p95": 409.054,
+            "max": 410.324
+          },
+          "tilexr_vs_native_percent": -1.57
+        },
+        {
+          "bs": 1024,
+          "timer": 0,
+          "native": {
+            "p50": 694.355,
+            "p95": 696.325,
+            "max": 696.589
+          },
+          "tilexr": {
+            "p50": 698.695,
+            "p95": 701.115,
+            "max": 701.657
+          },
+          "tilexr_vs_native_percent": 0.63
+        },
+        {
+          "bs": 1024,
+          "timer": 1,
+          "native": {
+            "p50": 698.286,
+            "p95": 700.068,
+            "max": 701.812
+          },
+          "tilexr": {
+            "p50": 702.522,
+            "p95": 705.248,
+            "max": 707.532
+          },
+          "tilexr_vs_native_percent": 0.61
+        }
+      ]
+    }
+  ],
+  "dataset_scope": "只包含no-combine和no-dispatch两组展示精度数据",
+  "main_matrix_completed_pairs_at_source": 4,
+  "main_matrix_requested_pairs": 12,
+  "all_requested_pairs_completed_at_source": false
+}

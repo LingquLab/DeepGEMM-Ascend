@@ -50,3 +50,5 @@ Host扩展来自 `1cc9bfc` 构建，SHA256为 `6c603a6bfe2c3ba4decfbc63197c6b691
 实验根目录：`/mnt/weight/c00996840/ai/tmp/pr6-nativehost-3991363-20261212`。8p日志/results为其下 `host8-smoke-20261212-183640`，16p为 `host-smoke-20261212-184254`；严格汇总分别为 `host8-collected.json`、`host16-collected.json`。实际入口为对应 `/tmp/c00996840/` 实验根目录的 `worker8.py`、`worker.py`，直接调用仓库 `megamoe_tilexr_dispatch.test` 与原生 `_C` 接口。临时驱动额外核对独立参考，并将Python HCCL collective接口设为报错，防止静默回退。
 
 本表是新Host控制路径在每种规模的单组功能及采样验证，不是原生/TileXR正式性能对照；不与旧HCCL控制ABBA合并统计。Host控制下的六BS、其他op-mode、phase trace和长稳未测试。clock every仍不开放。本轮后台任务已完成，没有后续NPU启动队列。
+
+18:49–18:50归档后查：本轮worker/控制器均无残留，整机及八个step锁均可获取；22号已被新外部 `alltoall_matmul.py` 任务重新占用，23号8卡空闲，未干预。原始采样结束时两组后查均空闲，不能将随后外部占用改写成原失败。共享归档分配约117.29MiB，包含源码/Host包、两规模结果、JIT及设备日志；共享剩余约281.75TiB，只统计一次。

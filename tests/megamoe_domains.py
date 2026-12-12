@@ -95,16 +95,19 @@ class MteDomain:
 
 class NativeDomain:
     def __init__(self, group, prefix, include, config, domain, combine_urma, *, clock_align=False, lead_us=200000,
-                 hccl_group=None, allocation_capacity=0):
+                 hccl_group=None, allocation_capacity=0, urma_ports='auto'):
         import torch
         import deep_gemm
         import torch.distributed as dist
+        if urma_ports not in ('auto', '6', '6+2'):
+            raise ValueError('原生URMA端口必须是auto、6或6+2')
         self.group, self.combine_urma = group, combine_urma
         self.owns_hccl = hccl_group is None
         self.hccl = dist.new_group(backend='hccl') if self.owns_hccl else hccl_group
         from megamoe_tilexr_control import NativeControl
         self.control = NativeControl(self.hccl)
         self.handle = self.buffer = self.clock = None
+        self.transport_info = None
         try:
             # 与PR1保持相同的首次SymmBuffer分配前HCCL预热。
             dist.all_reduce(torch.ones(1, dtype=torch.int32, device='npu'), group=self.hccl)
@@ -116,7 +119,9 @@ class NativeDomain:
             self.buffer = self.handle.buffer
             self.buffer.zero_()
             if combine_urma:
-                self.handle.prepare_combine_urma([rank // 8 for rank in range(group.size())])
+                self.handle.prepare_combine_urma([rank // 8 for rank in range(group.size())],
+                                                {'auto': 0, '6': 6, '6+2': 8}[urma_ports])
+                self.transport_info = dict(self.handle.combine_urma_info, requested=urma_ports)
             if clock_align:
                 from deep_gemm.mega.clock_align import ClockAlign
                 self.clock = ClockAlign(self.hccl, lead_us)

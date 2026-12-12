@@ -157,6 +157,7 @@ def test(local_rank, args, *, control_group=None, native_group=None):
             if native:
                 from megamoe_domains import NativeDomain as Domain
                 domain_options['hccl_group'] = native_group
+                domain_options['urma_ports'] = getattr(args, 'urma_ports', 'auto')
             elif args.dispatch_urma_write or combine_urma:
                 Domain = DispatchDomain
                 domain_options['dispatch_urma'] = args.dispatch_urma_write

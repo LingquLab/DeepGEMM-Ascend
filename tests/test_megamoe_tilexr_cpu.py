@@ -9,7 +9,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from types import SimpleNamespace
 from types import ModuleType
 
@@ -17,6 +17,38 @@ from megamoe_tilexr import check_install, verify_dispatch_modes, dispatch_combin
 
 
 class TileXRContract(unittest.TestCase):
+    def test_native_domain_preserves_explicit_urma_ports(self):
+        import megamoe_domains
+        for world, ports, mode, widths in ((16, 'auto', 0, [6]), (32, '6', 6, [6]),
+                                           (32, '6+2', 8, [6, 2]), (64, '6', 6, [6]),
+                                           (64, '6+2', 8, [6, 2])):
+            with self.subTest(world=world, ports=ports):
+                group = SimpleNamespace(rank=lambda: 0, size=lambda: world)
+                native_group = MagicMock()
+                native_group._get_backend.return_value.get_hccl_comm_name.return_value = 'native-test'
+                handle = MagicMock()
+                handle.combine_urma_info = dict(port_mode=mode, endpoint_widths=widths)
+                extension = SimpleNamespace(SymmBuffer=MagicMock(return_value=handle))
+                torch = ModuleType('torch')
+                torch.__path__ = []
+                torch.device = lambda value: value
+                torch.int32 = 'int32'
+                torch.ones = MagicMock()
+                torch.npu = MagicMock()
+                distributed = ModuleType('torch.distributed')
+                distributed.all_reduce = MagicMock()
+                distributed.barrier = MagicMock()
+                torch.distributed = distributed
+                modules = {'torch': torch, 'torch.distributed': distributed,
+                           'deep_gemm': SimpleNamespace(_C=extension)}
+                with patch.dict(sys.modules, modules), patch.object(megamoe_domains, 'workspace_layout',
+                        return_value=(128, None, MagicMock(), 1024)):
+                    domain = megamoe_domains.NativeDomain(group, None, None, (), 123, True,
+                        hccl_group=native_group, urma_ports=ports)
+                    handle.prepare_combine_urma.assert_called_once_with([rank // 8 for rank in range(world)], mode)
+                    self.assertEqual(domain.transport_info, dict(requested=ports, port_mode=mode, endpoint_widths=widths))
+                    domain.close()
+
     def test_combine_port_policy_preserves_lane_counts_and_explicit_override(self):
         for world, ports, mode, six, two in ((16,'auto',6,48,0),(16,'6',6,48,0),(16,'6+2',8,40,8),
                                             (32,'auto',8,56,8),(32,'6',6,64,0),(32,'6+2',8,56,8),

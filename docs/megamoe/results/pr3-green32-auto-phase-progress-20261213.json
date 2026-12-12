@@ -208,9 +208,9 @@
       "no-combine"
     ],
     "completed_modes_cleanup_confirmed": true,
-    "active_mode": null,
-    "source_task": "pr3-pod2-sized-dispatch-stage-isolation-20261213/3",
-    "status": "THIRD_WINDOW_FAIL",
+    "active_mode": "full",
+    "source_task": "pr3-pod2-sized-urma-full-probe-20261213/1",
+    "status": "FULL_URMA6_RUNNING",
     "bs": 1024,
     "timers": [
       0,
@@ -221,6 +221,8 @@
     "error_code": 507015,
     "cleanup_confirmed": false,
     "next_transport": "urma6",
-    "next_probe_status": "PREFLIGHT_REQUESTED"
+    "next_probe_status": "RUNNING",
+    "fourth_window_urma6_status": "PASS",
+    "fourth_window_cleanup_confirmed": true
   }
 }

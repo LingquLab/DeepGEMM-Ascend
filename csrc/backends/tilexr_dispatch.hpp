@@ -3,6 +3,7 @@
 // 临时Dispatch适配桥：只查询TileXR持有的域和UDMA信息，不创建HCCL域。
 #include <dlfcn.h>
 #include <deep_gemm/ep64_dispatch/tilexr_channel.hpp>
+#include "tilexr_topology.hpp"
 namespace deep_gemm {
 // PR2的memory-domain/MTE内存映射；不创建UDMA队列或HCCL域。
 static std::vector<int64_t> tilexr_mte_domain(uint64_t library, uint64_t communicator,
@@ -18,7 +19,7 @@ static std::vector<int64_t> tilexr_mte_domain(uint64_t library, uint64_t communi
     void* raw = nullptr;
     DJ_HOST_ASSERT(query(reinterpret_cast<void*>(communicator), &raw) == 0 and raw != nullptr);
     const auto args = static_cast<MemoryPrefix*>(raw);
-    DJ_HOST_ASSERT(args->rank == rank and (args->ranks == 8 or args->ranks == 16 or args->ranks == 64));
+    DJ_HOST_ASSERT(args->rank == rank and tilexr_world_is_power_of_two(args->ranks) and args->ranks <= 256);
     std::vector<int64_t> peers;
     for (uint32_t peer = 0; peer < static_cast<uint32_t>(args->ranks); ++peer) {
         DJ_HOST_ASSERT(args->peers[peer] != nullptr);
@@ -46,8 +47,9 @@ static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, 
     void* raw = nullptr;
     DJ_HOST_ASSERT(query(reinterpret_cast<void*>(communicator), &raw) == 0 and raw != nullptr);
     const auto args = static_cast<CommPrefix*>(raw);
-    DJ_HOST_ASSERT(args->rank == rank and (args->ranks == 16 or args->ranks == 64) and args->udma != nullptr,
-                   "TileXR Dispatch needs EP16/64 and initialized UDMA queues");
+    DJ_HOST_ASSERT(args->rank == rank and tilexr_world_is_power_of_two(args->ranks) and
+                   args->ranks <= 256 and args->udma != nullptr,
+                   "TileXR Dispatch needs power-of-two ranks within the peer table and initialized UDMA queues");
     const auto world = static_cast<uint32_t>(args->ranks);
     constexpr int64_t payload_offset = 4 * 1024 * 1024;
     std::vector<int64_t> peers;

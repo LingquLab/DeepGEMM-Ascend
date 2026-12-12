@@ -219,7 +219,7 @@ def verify_dispatch_modes(args, output):
             use_urma = dispatch_combine_policy(args, ((5120, 2304), 384, 6, tokens, 1, None, 10), world)
             if (record['rank'] != rank or record['world_size'] != world or record['tokens_per_rank'] != tokens or
                     record['op_mode'] != args.op_mode or record['rounds'] != args.tilexr_rounds or not record['cleanup_completed'] or
-                    record.get('validation_control') != ('hccl' if args.comm_backend == 'hccl' else 'tilexr-bootstrap') or
+                    record.get('validation_control') != (('native-host-bootstrap' if getattr(args, 'native_control', 'hccl') == 'host' else 'hccl') if args.comm_backend == 'hccl' else 'tilexr-bootstrap') or
                     record.get('combine') != (('native-urma-v0' if args.comm_backend == 'hccl' else 'tilexr-urma-v0') if use_urma else 'mte')):
                 raise RuntimeError(f'TileXR裁剪结果来源不一致: {path}')
             if args.comm_backend == 'tilexr' and use_urma:

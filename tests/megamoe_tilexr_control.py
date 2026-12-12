@@ -92,5 +92,53 @@ class NativeControl:
         tensor.copy_(local.cpu())
 
 
+class NativeHostControl(TileXRHostControl):
+    """复用CPU张量序列化；数据经TCPStore，不创建TileXR数据域或HCCL算子。"""
+    backend = 'native-host-bootstrap'
+
+    def __init__(self, group, store):
+        self.group, self.store, self.world = group, store, group.size()
+        self.sequence = 0
+
+    def gather_bytes(self, payload):
+        from datetime import timedelta
+        prefix = f'deepgemm-native-host/{self.sequence}'
+        self.sequence += 1
+        rank = self.group.rank()
+        self.store.set(f'{prefix}/{rank}/size', str(len(payload)))
+        sizes = [f'{prefix}/{r}/size' for r in range(self.world)]
+        self.store.wait(sizes, timedelta(seconds=180))
+        widths = [int(self.store.get(key)) for key in sizes]
+        if any(width != len(payload) for width in widths):
+            raise ValueError(f'Native Host bootstrap byte widths differ: {widths}')
+        self.store.set(f'{prefix}/{rank}/data', payload)
+        keys = [f'{prefix}/{r}/data' for r in range(self.world)]
+        self.store.wait(keys, timedelta(seconds=180))
+        return b''.join(self.store.get(key) for key in keys)
+
+
+def initialize_native_group(rank, world, address, port, *, host_control=False):
+    import torch
+    import torch.distributed as dist
+    from datetime import timedelta
+    if host_control:
+        import deep_gemm
+        if getattr(deep_gemm._C, '_native_host_bootstrap_version', 0) != 1:
+            raise RuntimeError('Native Host bootstrap需要重建匹配的Host扩展')
+        store = dist.TCPStore(address, port, world, rank == 0, timeout=timedelta(seconds=180))
+        dist.init_process_group('hccl', store=store, rank=rank, world_size=world,
+                                timeout=timedelta(seconds=300))
+        group = dist.group.WORLD
+        control = NativeHostControl(group, store)
+        # 显式创建原生HCCL域；不靠一个collective算子触发lazy初始化。
+        group._get_backend(torch.device('npu')).get_hccl_comm_name(rank)
+        torch.npu.synchronize()
+        control.barrier()
+        return group, control
+    dist.init_process_group('hccl', init_method=f'tcp://{address}:{port}', rank=rank, world_size=world,
+                            timeout=timedelta(seconds=300))
+    return dist.group.WORLD, None
+
+
 def clock_host_all_gather(domain):
     return TileXRHostControl(domain).gather_ints

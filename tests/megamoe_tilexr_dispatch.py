@@ -111,7 +111,7 @@ class DispatchDomain:
         return False
 
 
-def test(local_rank, args, *, control_group=None, native_group=None):
+def test(local_rank, args, *, control_group=None, native_group=None, native_host_control=None):
     from datetime import timedelta
     import json
     import socket
@@ -134,14 +134,17 @@ def test(local_rank, args, *, control_group=None, native_group=None):
     owns_group = control_group is None and native
     if control_group is None:
         if native:
-            dist.init_process_group('hccl', init_method=f'tcp://{address}:{port}', rank=rank, world_size=world,
-                                    timeout=timedelta(seconds=180))
-            group = native_group = dist.group.WORLD
+            from megamoe_tilexr_control import initialize_native_group
+            group, native_host_control = initialize_native_group(rank, world, address, port,
+                host_control=getattr(args, 'native_control', 'hccl') == 'host')
+            native_group = group
         else:
             from megamoe_tilexr_control import RankInfo
             group = RankInfo(rank, world)
     else:
         group = control_group
+    if native and getattr(args, 'native_control', 'hccl') == 'host' and native_host_control is None:
+        raise ValueError('外部原生group必须同时提供Native Host控制上下文，不能回退HCCL测试算子')
     records = []
     owns_native_group = native and native_group is None
     dispatch_backend = ('native-urma-write' if args.dispatch_urma_write else 'native-mte') if native else (
@@ -160,6 +163,7 @@ def test(local_rank, args, *, control_group=None, native_group=None):
                 domain_options['hccl_group'] = native_group
                 domain_options['dispatch_urma'] = args.dispatch_urma_write
                 domain_options['urma_ports'] = getattr(args, 'urma_ports', 'auto')
+                domain_options['host_control'] = native_host_control
             elif args.dispatch_urma_write or combine_urma:
                 Domain = DispatchDomain
                 domain_options['dispatch_urma'] = args.dispatch_urma_write
@@ -262,6 +266,8 @@ def test(local_rank, args, *, control_group=None, native_group=None):
             print(json.dumps(record), flush=True)
         args.samples_dir.mkdir(parents=True, exist_ok=True)
         (args.samples_dir / f'rank{rank:04d}_tilexr_dispatch.json').write_text(json.dumps(records, indent=2))
+        if native_host_control is not None:
+            native_host_control.barrier()
     except BaseException:
         # 先保留本rank首错；随后PG销毁/对端断连可能产生次生Gloo错误。
         import traceback

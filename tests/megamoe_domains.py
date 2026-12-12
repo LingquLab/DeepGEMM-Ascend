@@ -95,25 +95,36 @@ class MteDomain:
 
 class NativeDomain:
     def __init__(self, group, prefix, include, config, domain, combine_urma, *, clock_align=False, lead_us=200000,
-                 hccl_group=None, allocation_capacity=0, dispatch_urma=False, urma_ports='auto'):
+                 hccl_group=None, allocation_capacity=0, dispatch_urma=False, urma_ports='auto', host_control=None):
         import torch
         import deep_gemm
         import torch.distributed as dist
+        if host_control is not None and getattr(deep_gemm._C, '_native_host_bootstrap_version', 0) != 1:
+            raise RuntimeError('Native Host bootstrap需要重建匹配的Host扩展')
         self.group, self.combine_urma = group, combine_urma
         self.transport_info = None
         self.owns_hccl = hccl_group is None
         self.hccl = dist.new_group(backend='hccl') if self.owns_hccl else hccl_group
         from megamoe_tilexr_control import NativeControl
-        self.control = NativeControl(self.hccl)
-        self.handle = self.buffer = self.clock = None
+        self.control = host_control if host_control is not None else NativeControl(self.hccl)
+        self.handle = self.buffer = self.clock = self.mailboxes = None
         try:
-            # 与PR1保持相同的首次SymmBuffer分配前HCCL预热。
-            dist.all_reduce(torch.ones(1, dtype=torch.int32, device='npu'), group=self.hccl)
+            if host_control is None:
+                # 默认保留PR1首次SymmBuffer前的HCCL预热。
+                dist.all_reduce(torch.ones(1, dtype=torch.int32, device='npu'), group=self.hccl)
             torch.npu.synchronize()
+            name = self.hccl._get_backend(torch.device('npu')).get_hccl_comm_name(group.rank())
+            if host_control is not None:
+                self.control.barrier()
             self.bytes, self.slice_inputs, prime, self.allocation_capacity = workspace_layout(
                 group, config, allocation_capacity, dispatch=dispatch_urma)
-            name = self.hccl._get_backend(torch.device('npu')).get_hccl_comm_name(group.rank())
-            self.handle = deep_gemm._C.SymmBuffer(group.rank(), group.size(), name, self.bytes, dispatch_urma)
+            native_options = {'host_all_gather': self.control.gather_bytes} if host_control is not None else {}
+            if host_control is not None and clock_align:
+                sector = deep_gemm._C._clock_align_mailbox_bytes
+                mailbox_offset = (self.bytes + sector - 1) // sector * sector
+                mailbox_bytes = group.size() * sector
+                self.bytes = mailbox_offset + mailbox_bytes
+            self.handle = deep_gemm._C.SymmBuffer(group.rank(), group.size(), name, self.bytes, dispatch_urma, **native_options)
             prime(self.handle)
             self.buffer = self.handle.buffer
             self.buffer.zero_()
@@ -121,8 +132,10 @@ class NativeDomain:
                 from megamoe_tilexr import tilexr_combine_port_policy
                 policy = tilexr_combine_port_policy(group.size(), urma_ports)
                 hosts = [] if group.size() == 8 else [rank // 8 for rank in range(group.size())]
-                self.handle.prepare_combine_urma(hosts, policy['port_mode'])
+                self.handle.prepare_combine_urma(hosts, policy['port_mode'], **native_options)
                 info = self.handle.combine_urma_info
+                if host_control is not None and info.get('bootstrap_backend') != 'host':
+                    raise RuntimeError('原生Combine未使用Host bootstrap，拒绝回退HCCL算子')
                 if info['endpoint_widths'] != policy['endpoint_widths']:
                     raise RuntimeError(f'原生Combine实际端口不匹配: {info}')
                 self.transport_info = dict(requested=urma_ports, port_mode=policy['port_mode'],
@@ -130,6 +143,8 @@ class NativeDomain:
                     protocol_version=2, native_combine=info)
             if dispatch_urma:
                 dispatch_info = self.handle.dispatch_urma_info
+                if host_control is not None and dispatch_info.get('bootstrap_backend') != 'host':
+                    raise RuntimeError('原生Dispatch未使用Host bootstrap，拒绝回退HCCL算子')
                 if dispatch_info['endpoint_widths'] != [6]:
                     raise RuntimeError(f'原生Dispatch实际端口不匹配: {dispatch_info}')
                 if self.transport_info is None:
@@ -137,7 +152,12 @@ class NativeDomain:
                 self.transport_info['native_dispatch'] = dispatch_info
             if clock_align:
                 from deep_gemm.mega.clock_align import ClockAlign
-                self.clock = ClockAlign(self.hccl, lead_us)
+                if host_control is not None:
+                    self.mailboxes = deep_gemm._C._native_clock_mailboxes(self.handle, mailbox_offset, mailbox_bytes)
+                    self.clock = ClockAlign(group, lead_us, mailboxes=self.mailboxes,
+                                            host_all_gather=self.control.gather_ints)
+                else:
+                    self.clock = ClockAlign(self.hccl, lead_us)
             torch.npu.synchronize()
             self.control.barrier()
         except BaseException as error:
@@ -148,7 +168,7 @@ class NativeDomain:
         import torch
         import torch.distributed as dist
         torch.npu.synchronize()
-        self.clock = self.control = self.handle = self.buffer = None
+        self.clock = self.mailboxes = self.control = self.handle = self.buffer = None
         if self.hccl is not None and self.owns_hccl:
             dist.destroy_process_group(self.hccl)
         self.hccl = None

@@ -24,7 +24,7 @@ def estimate_offset(rows):
 class ClockAlign:
     """各rank同序调用launch；借用mailbox时由所有者提供Host all-gather。"""
 
-    def __init__(self, group, lead_us, *, mailboxes=None, host_all_gather=None):
+    def __init__(self, group, lead_us, *, mailboxes=None, host_all_gather=None, control_backend=None):
         import torch
         from .. import _C
 
@@ -35,6 +35,7 @@ class ClockAlign:
         device = torch.device('npu', torch.npu.current_device())
         self.cpu_control = mailboxes is not None
         self.host_all_gather = host_all_gather
+        self.control_backend = control_backend or ('tilexr-bootstrap' if self.cpu_control else 'hccl')
         if host_all_gather is not None and not self.cpu_control:
             raise ValueError('Host clock gather requires borrowed mailboxes')
         if self.cpu_control:
@@ -99,8 +100,7 @@ class ClockAlign:
             # 对齐到 rank0 的整毫秒 tick，避免各 rank 单独选择 deadline。
             tick = 1000 * CYCLES_PER_US
             reference_cycle = ((ranks[0][1] + self.lead_us * CYCLES_PER_US + tick - 1) // tick) * tick
-            control = 'tilexr-bootstrap' if self.cpu_control else 'hccl'
-            info.update(control_backend=control, reference_cycle=reference_cycle, offset_cycles=offset, error_bound_cycles=error_bound,
+            info.update(control_backend=self.control_backend, reference_cycle=reference_cycle, offset_cycles=offset, error_bound_cycles=error_bound,
                         tick_cycles=tick)
             _C._clock_align_sleep_until(reference_cycle - offset, self.release)
 

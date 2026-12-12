@@ -59,7 +59,7 @@ class NativeHostBootstrapTest(unittest.TestCase):
         dist.new_group = Mock(return_value=group)
         dist.group = SimpleNamespace(WORLD=group)
         dist.init_process_group = Mock()
-        dist.TCPStore = Mock(return_value=PeerStore(struct.pack('<q', 0)))
+        dist.TCPStore = Mock(side_effect=[PeerStore(struct.pack('<q', 0)), PeerStore(struct.pack('<q', 0))])
         deep_gemm = ModuleType('deep_gemm'); deep_gemm.__path__ = []
         handle = SimpleNamespace(buffer=SimpleNamespace(zero_=Mock()),
             dispatch_urma_info={'endpoint_widths': [6], 'queue_count': 15, 'bootstrap_backend': 'host'},
@@ -79,7 +79,8 @@ class NativeHostBootstrapTest(unittest.TestCase):
             created, control = initialize_native_group(0, 16, 'localhost', 12345, host_control=True)
         self.assertIs(created, group)
         self.assertEqual(control.backend, 'native-host-bootstrap')
-        self.assertIs(dist.init_process_group.call_args.kwargs['store'], control.store)
+        self.assertIsNot(dist.init_process_group.call_args.kwargs['store'], control.store)
+        self.assertEqual(dist.TCPStore.call_args_list[-1].kwargs['wait_for_workers'], False)
         forbidden.assert_not_called()
 
     def test_native_domain_keeps_native_owner_and_host_queue_bootstrap(self):
@@ -99,9 +100,22 @@ class NativeHostBootstrapTest(unittest.TestCase):
                     if combine:
                         self.assertIs(handle.prepare_combine_urma.call_args.kwargs['host_all_gather'], control.gather_bytes)
                     self.assertIs(clock.ClockAlign.call_args.kwargs['host_all_gather'], control.gather_ints)
+                    self.assertEqual(clock.ClockAlign.call_args.kwargs['control_backend'], 'native-host-bootstrap')
                     native._native_clock_mailboxes.assert_called_once_with(handle, 1024, 16 * 512)
                     domain.close()
                 forbidden.assert_not_called()
+
+    def test_initialization_failure_releases_group_and_preserves_first_error(self):
+        modules, group, dist, native, handle, clock, forbidden = self.modules()
+        group._get_backend = Mock(side_effect=RuntimeError('native init failed'))
+        dist.is_initialized = Mock(return_value=True)
+        dist.destroy_process_group = Mock(side_effect=RuntimeError('cleanup failed'))
+        with patch.dict(sys.modules, modules):
+            with self.assertRaisesRegex(RuntimeError, 'native init failed') as raised:
+                initialize_native_group(0, 16, 'localhost', 12345, host_control=True)
+        dist.destroy_process_group.assert_called_once_with()
+        self.assertIn('cleanup failed', raised.exception.__notes__[0])
+        forbidden.assert_not_called()
 
     def test_old_host_extension_is_rejected_before_group_creation(self):
         modules, group, dist, native, handle, clock, forbidden = self.modules(version=0)

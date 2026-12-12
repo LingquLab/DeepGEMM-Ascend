@@ -155,7 +155,8 @@ class NativeDomain:
                 if host_control is not None:
                     self.mailboxes = deep_gemm._C._native_clock_mailboxes(self.handle, mailbox_offset, mailbox_bytes)
                     self.clock = ClockAlign(group, lead_us, mailboxes=self.mailboxes,
-                                            host_all_gather=self.control.gather_ints)
+                                            host_all_gather=self.control.gather_ints,
+                                            control_backend=self.control.backend)
                 else:
                     self.clock = ClockAlign(self.hccl, lead_us)
             torch.npu.synchronize()

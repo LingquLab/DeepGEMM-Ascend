@@ -210,7 +210,7 @@
     "completed_modes_cleanup_confirmed": true,
     "active_mode": "full",
     "source_task": "pr3-pod2-sized-urma-full-probe-20261213/1",
-    "status": "FULL_URMA6_RUNNING",
+    "status": "FULL_URMA6_BS1024_PASS",
     "bs": 1024,
     "timers": [
       0,
@@ -221,8 +221,10 @@
     "error_code": 507015,
     "cleanup_confirmed": false,
     "next_transport": "urma6",
-    "next_probe_status": "RUNNING",
+    "next_probe_status": "REMAINING_FIVE_PREFLIGHT_REQUESTED",
     "fourth_window_urma6_status": "PASS",
-    "fourth_window_cleanup_confirmed": true
+    "fourth_window_cleanup_confirmed": true,
+    "full_probe_cleanup_confirmed": true,
+    "full_probe_native_mte_output_sha256_match": true
   }
 }

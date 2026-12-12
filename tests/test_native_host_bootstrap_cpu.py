@@ -59,7 +59,7 @@ class NativeHostBootstrapTest(unittest.TestCase):
         dist.new_group = Mock(return_value=group)
         dist.group = SimpleNamespace(WORLD=group)
         dist.init_process_group = Mock()
-        dist.TCPStore = Mock(side_effect=[PeerStore(struct.pack('<q', 0)), PeerStore(struct.pack('<q', 0))])
+        dist.TCPStore = Mock(return_value=PeerStore(struct.pack('<q', 0)))
         deep_gemm = ModuleType('deep_gemm'); deep_gemm.__path__ = []
         handle = SimpleNamespace(buffer=SimpleNamespace(zero_=Mock()),
             dispatch_urma_info={'endpoint_widths': [6], 'queue_count': 15, 'bootstrap_backend': 'host'},
@@ -79,8 +79,8 @@ class NativeHostBootstrapTest(unittest.TestCase):
             created, control = initialize_native_group(0, 16, 'localhost', 12345, host_control=True)
         self.assertIs(created, group)
         self.assertEqual(control.backend, 'native-host-bootstrap')
-        self.assertIsNot(dist.init_process_group.call_args.kwargs['store'], control.store)
-        self.assertEqual(dist.TCPStore.call_args_list[-1].kwargs['wait_for_workers'], False)
+        self.assertIs(dist.init_process_group.call_args.kwargs['store'], control.store)
+        self.assertIs(dist.TCPStore.call_args.kwargs['use_libuv'], False)
         forbidden.assert_not_called()
 
     def test_native_domain_keeps_native_owner_and_host_queue_bootstrap(self):

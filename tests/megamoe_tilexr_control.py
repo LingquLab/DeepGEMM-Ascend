@@ -128,15 +128,14 @@ def initialize_native_group(rank, world, address, port, *, host_control=False):
         import deep_gemm
         if getattr(deep_gemm._C, '_native_host_bootstrap_version', 0) != 1:
             raise RuntimeError('Native Host bootstrap需要重建匹配的Host扩展')
-        store = dist.TCPStore(address, port, world, rank == 0, timeout=timedelta(seconds=180))
+        # 与既有原生tcp://入口使用的经典TCPStore一致，避免直接构造默认启用libuv。
+        store = dist.TCPStore(address, port, world, rank == 0,
+            timeout=timedelta(seconds=180), use_libuv=False)
         try:
             dist.init_process_group('hccl', store=store, rank=rank, world_size=world,
                                     timeout=timedelta(seconds=300))
             group = dist.group.WORLD
-            # 控制交换独占客户端连接；HCCL后台线程继续使用原PG的store。
-            control_store = dist.TCPStore(address, port, None, False,
-                timeout=timedelta(seconds=180), wait_for_workers=False)
-            control = NativeHostControl(group, control_store)
+            control = NativeHostControl(group, store)
             # 显式创建原生HCCL域；不靠一个collective算子触发lazy初始化。
             group._get_backend(torch.device('npu')).get_hccl_comm_name(rank)
             torch.npu.synchronize()

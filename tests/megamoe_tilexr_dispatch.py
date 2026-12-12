@@ -161,8 +161,8 @@ def test(local_rank, args, *, control_group=None, native_group=None):
                 Domain = DispatchDomain
                 domain_options['dispatch_urma'] = args.dispatch_urma_write
                 domain_options['urma_ports'] = getattr(args, 'urma_ports', 'auto')
-                if world not in (16, 64):
-                    raise ValueError('TileXR shared-QP域当前支持EP16/64；EP8使用MTE Combine')
+                if world not in (16, 32, 64):
+                    raise ValueError('TileXR shared-QP域当前支持EP16/32/64；EP8使用MTE Combine')
             else:
                 from megamoe_domains import MteDomain as Domain
             (h, i), e, k, tokens, shared, capacity, clamp = original

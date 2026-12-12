@@ -64,26 +64,26 @@
 
 [完整分布、P95、rank极差及验证边界](megamoe/pr3-full-fixed-16p-20261211.md)。
 
-### URMA Dispatch：full六BS（PR3，EP16）
+### URMA Dispatch full：原生通信域与TileXR对照（EP16，PR6扩展）
 
-以下是实际URMA Dispatch的TileXR记录，原生16p没有同算法URMA Dispatch旧入口，因此不计算同算法后端差异。两种Combine各六BS×T0/T1/C1，每case合计60轮；phase0。设备代码74c0eca，模型、stream-event口径与上方EP16 full相同。
+**本表补齐了原生HCCL/Hcomm通信域的16p URMA Dispatch full，与TileXR使用同一候选ca648eb对照。** Native API的EP16规模校验、双URMA和timer入口在PR6扩展中开放，不是把PR1已有旧API重新命名为URMA基线。两侧保留相同融合调度及首块MTE策略；下方数值与旧74c0eca单侧记录分开，不混用候选。
 
-| Dispatch/Combine | BS/rank | TileXR T0 / T1 P50（µs） |
-| --- | ---: | ---: |
-| URMA/MTE | 32 | 292.952 / 304.977 |
-| URMA/MTE | 64 | 360.219 / 372.046 |
-| URMA/MTE | 128 | 374.821 / 384.601 |
-| URMA/MTE | 256 | 441.637 / 453.623 |
-| URMA/MTE | 512 | 571.685 / 589.867 |
-| URMA/MTE | 1024 | 847.892 / 865.622 |
-| URMA/URMA6 | 32 | 301.193 / 321.287 |
-| URMA/URMA6 | 64 | 371.513 / 394.108 |
-| URMA/URMA6 | 128 | 391.225 / 406.865 |
-| URMA/URMA6 | 256 | 449.023 / 472.402 |
-| URMA/URMA6 | 512 | 576.856 / 597.355 |
-| URMA/URMA6 | 1024 | 826.285 / 845.964 |
+22/23各0–7，full，BS32–1024，H5120/I2304、E384/topk6/shared1、clamp10、LL1、balanced、BF16输出，最大分配1024。T0/T1分别为timer0/1，C1/at-first、lead200000µs、phase0，四组ABBA各10预热＋30正式，每侧60轮；NPU stream event取每轮16rank最慢耗时后统计P50。准备、建域、JIT、clock校准和校验在event外。下表仅列已完成整套ABBA的配置，正确性、独立原生输出参考、端口、timer/clock及纳入统计组的前后16卡idle均通过。
 
-[PR3完整full分布与异Dispatch算法参考边界](megamoe/pr3-full-fixed-16p-20261211.md)。
+| Dispatch/Combine | BS/rank | 原生通信域 T0 / T1（µs） | TileXR T0 / T1（µs） | 差异 T0 / T1 |
+| --- | ---: | ---: | ---: | ---: |
+| URMA/URMA6 | 32 | 304.088 / 314.684 | 300.491 / 324.911 | -1.18% / +3.25% |
+| URMA/URMA6 | 64 | 368.418 / 384.141 | 376.122 / 391.433 | +2.09% / +1.90% |
+| URMA/URMA6 | 128 | 384.799 / 398.520 | 393.624 / 407.272 | +2.29% / +2.20% |
+| URMA/URMA6 | 256 | 432.640 / 452.171 | 452.655 / 467.765 | +4.63% / +3.45% |
+| URMA/URMA6 | 512 | 574.714 / 603.005 | 581.397 / 603.435 | +1.16% / +0.07% |
+| URMA/URMA6 | 1024 | 811.902 / 834.333 | 825.219 / 849.312 | +1.64% / +1.80% |
+
+正数表示TileXR更慢；这是full时延差，不是单独建域成本或纯Dispatch带宽。组间曾等待外部资源锁，组P50与完整尾部均保留；未锁频/采功耗，不能将全部差异归因于通信域。input5280B/token＋72B元数据，Combine10240B/route；32AIC/64AIV、最多32个Combine发送角色，实际活跃lane未采。Dispatch每rank15peer、全局120卡对/240方向；URMA Combine跨机8peer/rank、64卡对/128方向，同机仍MTE；逻辑双向，瞬时并发及每peer带宽未采，CCU payload、Loop/MS/bank不适用。
+
+[新候选完整P95/极值、组间漂移、计时边界与归档](https://github.com/LingquLab/DeepGEMM-Ascend/blob/codex/pr3-ep8-urma63/docs/megamoe/pr6-native16-urma-full-20261212.md)。旧PR3 74c0eca的URMA Dispatch单侧结果保留在[历史full报告](megamoe/pr3-full-fixed-16p-20261211.md)，不当作本轮原生配对。
+
+URMA/MTE当前仅完成BS32/T0冒烟，六BS正式配对尚未完成：首次原生组在HCCL预热阶段报AICPU初始化异常，尚未进入full；保留原回执并继续诊断，不把该配置标为正式性能通过。
 
 ### 原生与TileXR的URMA/URMA6对照（PR6扩展，EP8）
 
@@ -125,7 +125,7 @@
 
 ### URMA Dispatch：纯dispatch能力抽样（PR3，EP16）
 
-以下确实只执行URMA Dispatch，被测launch不执行Combine；URMA Combine策略只用于区间外准备。BS128、T0/T1/C1、phase1、每case16rank×30正式轮，代码20f89ab；模型和event口径同EP16能力抽样。原生16p没有同算法URMA Dispatch入口，因此本行没有原生配对百分比，其他五档BS的纯URMA Dispatch尚未补测。
+以下确实只执行URMA Dispatch，被测launch不执行Combine；URMA Combine策略只用于区间外准备。BS128、T0/T1/C1、phase1、每case16rank×30正式轮，代码20f89ab；模型和event口径同EP16能力抽样。原生16p本次仅补full，尚无纯dispatch同算法入口和配对，因此本行没有原生配对百分比，其他五档BS的纯URMA Dispatch尚未补测。
 
 | 实际执行路径 | BS/rank | TileXR T0 / T1 P50（µs） |
 | --- | ---: | ---: |
@@ -234,10 +234,10 @@
 | --- | --- | --- |
 | 默认MTE Dispatch＋MTE Combine | 原生kernel保留 | **full六BS/T0/T1/C1正式通过**；**非full已完成：no-combine、no-dispatch、no-dispatch-combine、dispatch、combine、dispatch-combine**；其余按模式行标注 |
 | MTE Dispatch＋`--combine-policy urma-v0` | **PR1 full六BS/T0/T1、clock1已测** | **原MTE融合调度＋TileXR shared-QP Combine，EP16 full六BS/T0/T1、clock1已测**；*其他模式与EP64已实现未测* |
-| `--dispatch-urma-write` | 原生EP64实验入口保留，本轮不作EP16旧基线 | **TileXR持有队列和注册的URMA WRITE Dispatch：full六BS/T0/T1/C1、七模式BS128/T0/T1/C1/phase1通过**；其他BS的非full URMA Dispatch未测 |
-| URMA Dispatch＋MTE Combine（`URMA/MTE`） | 原生16p无同算法旧入口 | **full六BS×T0/T1/C1各60轮通过**；auto的BS32/T0、BS512/T1/C1各30轮能力抽样通过 |
-| URMA Dispatch＋URMA Combine（`URMA/URMA6`） | 原生16p无同算法旧入口；PR6另有EP8新增Hcomm对照 | **full六BS×T0/T1/C1各60轮通过**；**七模式BS128/T0/T1/C1/phase1能力抽样通过**，被裁阶段不实际执行 |
-| 纯URMA Dispatch（`URMA/-`） | 原生16p无同算法旧入口 | **dispatch模式BS128/T0/T1/C1/phase1各30轮通过**；*其余五BS未测* |
+| `--dispatch-urma-write` | 原生EP64实验入口保留；**PR6新增EP16 full与TileXR同候选ABBA通过**，不冒充PR1已有旧API | **TileXR持有队列和注册的URMA WRITE Dispatch：full六BS/T0/T1/C1、七模式BS128/T0/T1/C1/phase1通过**；其他BS的非full URMA Dispatch未测 |
+| URMA Dispatch＋MTE Combine（`URMA/MTE`） | **PR6原生16p BS32/T0冒烟通过**；*六BS正式配对未完成，HCCL预热异常诊断中* | **full六BS×T0/T1/C1各60轮通过**；auto的BS32/T0、BS512/T1/C1各30轮能力抽样通过 |
+| URMA Dispatch＋URMA Combine（`URMA/URMA6`） | **PR6扩展：原生16p full六BS×T0/T1/C1同算法ABBA通过** | **full六BS×T0/T1/C1各60轮通过**；**七模式BS128/T0/T1/C1/phase1能力抽样通过**，被裁阶段不实际执行 |
+| 纯URMA Dispatch（`URMA/-`） | 本轮原生16p仅补full；纯dispatch未配对 | **dispatch模式BS128/T0/T1/C1/phase1各30轮通过**；*其余五BS未测* |
 | `--combine-policy mte` | 原逻辑保留 | **MTE Dispatch七模式六BS/T0/T1/C1配对通过；URMA Dispatch的full六BS/T0/T1/C1通过**；URMA Dispatch其余模式＋MTE Combine组合未测 |
 | `--combine-policy urma-v0` | 原full/no-dispatch保留Hcomm队列；新增裁剪另计 | **MTE Dispatch七模式六BS/T0/T1/C1、URMA Dispatch七模式BS128/T0/T1/C1/phase1通过**；关闭Combine时policy仅在区间外准备使用 |
 | `--combine-policy auto` | 原EP/形状策略保留 | **三profile的full BS32/T0、BS512/T1、C1通过，EP16按原策略选择MTE Combine，不固定URMA** |

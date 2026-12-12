@@ -1,5 +1,7 @@
 # PR3：使用 TileXR 通信域运行 MegaMoE
 
+原生HCCL/Hcomm通信域的16p URMA Dispatch full与TileXR已完成同候选ABBA：URMA/URMA6各六BS×timer0/1、clock1，每侧60轮，独立输出、实际端口和收尾均通过。详见[原生16p full对照](../megamoe/pr6-native16-urma-full-20261212.md)；其他配置、纯dispatch等模式不据此扩为已测。
+
 PR6已rebase到PR3的`44d5e3c`，并在蓝区22号完成单机8p的6项full抽样：MTE/MTE两项、双URMA四项，覆盖timer0/1、clock1和两个phase case，独立原生输出精确一致，逐组及最终后查8卡idle。参数、实际URMA发送量及有限验证边界见[PR6 rebase后抽样报告](pr6-rebase-ep8-20261212.md)；本轮测试已停止，不能将这六项扩展为全参数或跨机通过。
 
 本指南用于双机各8卡、EP16：TileXR负责通信域、peer-memory及可选的URMA队列，DeepGEMM执行Dispatch、GMM和Combine。支持七种op-mode，包括仅计算的`no-dispatch-combine`；MTE/URMA由参数选择。首次运行可先用BS32、timer0/clock0核对结果，再按[能力矩阵](../megamoe-capabilities.md)启用打点和计时。

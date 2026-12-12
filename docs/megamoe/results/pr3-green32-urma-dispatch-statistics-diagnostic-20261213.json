@@ -1,0 +1,121 @@
+{
+  "status": "FAIL",
+  "source_task": "pr3-pod2-full-statistics-diagnostic-20261213/1",
+  "source_evidence_task": "pr3-pod2-statistics-failure-evidence-20261213/1",
+  "source_evidence_event_id": "green-7a71e45a404a4b3481b3377b7f522b3f",
+  "world_size": 32,
+  "candidate": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
+  "sdk_commit": "11e3d086e1bafee2fa230ad4f28f89c706527b65",
+  "sdk_library_sha256": "3d4de632cf389ac05bcc8824788683efcf99d54ac1a6f08b9a6b0911039701a0",
+  "worker_sha256": "c1678080b82a9f479b133bfacbed186fcbdd627b65e51e03352d8161b9baf572",
+  "module_sha256": "bb291091c83ba8b5d1b2124f18598ee71c0574377e3d6d0ab9c6d8675ee3bc50",
+  "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-full-mte-R1-df2d5794bd",
+  "clock": 1,
+  "align_mode": "at-first",
+  "policy": "retained",
+  "none_policy": "NOT_RUN",
+  "completed_partial_cases": [
+    {
+      "bs": 32,
+      "timer": 0,
+      "rank_count": 32,
+      "measurement_samples_per_rank": 30,
+      "measurement_kernel_calls": 40,
+      "delta_verified": true,
+      "reused_existing_storage": true,
+      "new_measurement_stats_allocations": 0,
+      "correctness": "PASS"
+    },
+    {
+      "bs": 32,
+      "timer": 1,
+      "rank_count": 32,
+      "measurement_samples_per_rank": 30,
+      "measurement_kernel_calls": 40,
+      "delta_verified": true,
+      "reused_existing_storage": true,
+      "new_measurement_stats_allocations": 0,
+      "correctness": "PASS"
+    }
+  ],
+  "failure": {
+    "bs": 1024,
+    "timer": 0,
+    "boundary": "NPU stream event sampling synchronize",
+    "error_code": 507015,
+    "aicore_detail": "timeout or trap error; subErrType 0x4",
+    "benchmark_records": 0,
+    "cleanup_confirmed": false
+  },
+  "nodes": [
+    {
+      "host": "7.248.102.65",
+      "exit_code": 1,
+      "status": "FAIL",
+      "cleanup_confirmed": false,
+      "occupancy_after": {
+        "0": "idle",
+        "1": "idle",
+        "2": "idle",
+        "3": "idle",
+        "4": "idle",
+        "5": "idle",
+        "6": "idle",
+        "7": "idle"
+      }
+    },
+    {
+      "host": "7.248.102.66",
+      "exit_code": 1,
+      "status": "FAIL",
+      "cleanup_confirmed": false,
+      "occupancy_after": {
+        "0": "idle",
+        "1": "idle",
+        "2": "idle",
+        "3": "idle",
+        "4": "idle",
+        "5": "idle",
+        "6": "idle",
+        "7": "idle"
+      }
+    },
+    {
+      "host": "7.248.102.67",
+      "exit_code": 1,
+      "status": "FAIL",
+      "cleanup_confirmed": false,
+      "occupancy_after": {
+        "0": "idle",
+        "1": "idle",
+        "2": "idle",
+        "3": "idle",
+        "4": "idle",
+        "5": "idle",
+        "6": "idle",
+        "7": "idle"
+      }
+    },
+    {
+      "host": "7.248.102.68",
+      "exit_code": 1,
+      "status": "FAIL",
+      "cleanup_confirmed": false,
+      "occupancy_after": {
+        "0": "idle",
+        "1": "idle",
+        "2": "idle",
+        "3": "idle",
+        "4": "idle",
+        "5": "idle",
+        "6": "idle",
+        "7": "idle"
+      }
+    }
+  ],
+  "native_reference_comparison": "NOT_RUN: whole-window verifier not reached",
+  "formal_performance_eligible": false,
+  "root_cause_closed": false,
+  "conclusion": "retained策略仍可复现；不支持将故障仅归于正式采样stats=None。没有完成retained/none两组对比。",
+  "limitations": "额外CPU同步、统计tensor保活及Host控制可能改变竞态条件；不按PC等待位置猜测根因；idle不替代完整资源回收。"
+}

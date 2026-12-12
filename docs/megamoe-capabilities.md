@@ -6,8 +6,8 @@
 
 | 规模 | full MTE/MTE | full MTE/URMA6 | full 6+2 | 其他op-mode |
 | --- | --- | --- | --- | --- |
-| 32p | **六BS×T0/T1完整ABBA通过，每侧60轮** | **六BS×T0/T1完整ABBA通过，每侧60轮** | **六BS×T0/T1完整ABBA通过，每侧60轮** | no-combine的BS32配对通过，六BS进行中；其余待测 |
-| 64p | 八机驱动/制品就绪，BS32验证在全64卡资源检查退出，未启动NPU | 待验证 | 待验证 | full之后补测 |
+| 32p | **六BS×T0/T1完整ABBA通过，每侧60轮** | **六BS×T0/T1完整ABBA通过，每侧60轮** | **六BS×T0/T1完整ABBA通过，每侧60轮** | MTE的no-combine、no-dispatch、no-dispatch-combine六BS×T0/T1配对通过，每侧30轮；dispatch已派发，其余待测 |
+| 64p | BS32×T0/T1两侧验证通过；正式六BS Native A1通过，ABBA尚未完成，续跑等待资源 | 待验证 | 待验证 | full之后补测 |
 
 32p测试候选718e93f，已同步到PR3的源码修正包括EP32入口、正2次幂拓扑检查及遗漏的32p时钟邮箱校验。固定wheel与环境、绝对耗时/百分比、尾部分布及失败边界见[32p报告](megamoe/pr3-green-32p-20261212.md)；64p见[独立进度](megamoe/pr3-green64-perf-20261212.md)。尚未完成或失败的窗口不纳入正式配对。
 

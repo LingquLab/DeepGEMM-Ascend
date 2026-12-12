@@ -1,0 +1,271 @@
+{
+  "transport": "urma6",
+  "op_mode": "full",
+  "status": "PASS",
+  "world_size": 32,
+  "hosts": [
+    "7.248.102.65",
+    "7.248.102.66",
+    "7.248.102.67",
+    "7.248.102.68"
+  ],
+  "candidate": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
+  "wheel_sha256": "72d1d44a36522a2a115386644c90f4f99a50f17f6554eba6e2643f4d1a6266b5",
+  "clock": 1,
+  "align_mode": "at-first",
+  "lead_us": 200000,
+  "warmups_per_window": 10,
+  "iterations_per_side": 60,
+  "output_sha256_match": true,
+  "cleanup_confirmed": true,
+  "precision_note": "P50保留回执精度；其他分布字段为回执四舍五入到0.001微秒，原始完整精度保留绿区摘要",
+  "source_summary": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-full-urma6-A1-defa9492dd/abba-summary.json",
+  "cases": [
+    {
+      "bs": 32,
+      "timer": 0,
+      "native": {
+        "min": 122.409,
+        "p50": 123.44799935817719,
+        "p95": 124.739,
+        "max": 125.081,
+        "rank_range_p50": 2.149
+      },
+      "tilexr": {
+        "min": 119.276,
+        "p50": 120.66899985074997,
+        "p95": 121.551,
+        "max": 124.161,
+        "rank_range_p50": 3.084
+      },
+      "tilexr_vs_native_percent": -2.251149894591742
+    },
+    {
+      "bs": 32,
+      "timer": 1,
+      "native": {
+        "min": 130.389,
+        "p50": 131.23100250959396,
+        "p95": 132.225,
+        "max": 134.52,
+        "rank_range_p50": 2.871
+      },
+      "tilexr": {
+        "min": 122.692,
+        "p50": 124.3634968996048,
+        "p95": 125.744,
+        "max": 127.84,
+        "rank_range_p50": 3.262
+      },
+      "tilexr_vs_native_percent": -5.233142686300141
+    },
+    {
+      "bs": 64,
+      "timer": 0,
+      "native": {
+        "min": 127.479,
+        "p50": 128.58499586582184,
+        "p95": 129.559,
+        "max": 132.641,
+        "rank_range_p50": 2.972
+      },
+      "tilexr": {
+        "min": 125.036,
+        "p50": 126.90550088882446,
+        "p95": 128.57,
+        "max": 130.193,
+        "rank_range_p50": 3.965
+      },
+      "tilexr_vs_native_percent": -1.3061360430807412
+    },
+    {
+      "bs": 64,
+      "timer": 1,
+      "native": {
+        "min": 135.453,
+        "p50": 136.47500425577164,
+        "p95": 137.933,
+        "max": 139.308,
+        "rank_range_p50": 3.298
+      },
+      "tilexr": {
+        "min": 129.402,
+        "p50": 131.5305009484291,
+        "p95": 132.892,
+        "max": 134.114,
+        "rank_range_p50": 3.664
+      },
+      "tilexr_vs_native_percent": -3.623010187327713
+    },
+    {
+      "bs": 128,
+      "timer": 0,
+      "native": {
+        "min": 142.438,
+        "p50": 143.5209959745407,
+        "p95": 144.264,
+        "max": 146.793,
+        "rank_range_p50": 3.539
+      },
+      "tilexr": {
+        "min": 139.624,
+        "p50": 142.48450100421906,
+        "p95": 144.169,
+        "max": 144.982,
+        "rank_range_p50": 4.518
+      },
+      "tilexr_vs_native_percent": -0.722190480412721
+    },
+    {
+      "bs": 128,
+      "timer": 1,
+      "native": {
+        "min": 153.107,
+        "p50": 154.01599556207657,
+        "p95": 154.982,
+        "max": 155.369,
+        "rank_range_p50": 3.613
+      },
+      "tilexr": {
+        "min": 145.822,
+        "p50": 148.6310064792633,
+        "p95": 150.406,
+        "max": 164.445,
+        "rank_range_p50": 4.432
+      },
+      "tilexr_vs_native_percent": -3.4963829978574057
+    },
+    {
+      "bs": 256,
+      "timer": 0,
+      "native": {
+        "min": 217.377,
+        "p50": 218.83799880743027,
+        "p95": 221.508,
+        "max": 222.819,
+        "rank_range_p50": 3.371
+      },
+      "tilexr": {
+        "min": 213.279,
+        "p50": 215.18199890851974,
+        "p95": 217.007,
+        "max": 218.102,
+        "rank_range_p50": 3.672
+      },
+      "tilexr_vs_native_percent": -1.6706421731299437
+    },
+    {
+      "bs": 256,
+      "timer": 1,
+      "native": {
+        "min": 226.456,
+        "p50": 227.6564985513687,
+        "p95": 229.627,
+        "max": 238.427,
+        "rank_range_p50": 3.64
+      },
+      "tilexr": {
+        "min": 218.209,
+        "p50": 220.18799930810928,
+        "p95": 222.01,
+        "max": 222.655,
+        "rank_range_p50": 4.255
+      },
+      "tilexr_vs_native_percent": -3.2806000666720347
+    },
+    {
+      "bs": 512,
+      "timer": 0,
+      "native": {
+        "min": 400.204,
+        "p50": 401.8554985523224,
+        "p95": 404.239,
+        "max": 405.189,
+        "rank_range_p50": 5.438
+      },
+      "tilexr": {
+        "min": 403.918,
+        "p50": 405.5510014295578,
+        "p95": 409.296,
+        "max": 410.056,
+        "rank_range_p50": 4.972
+      },
+      "tilexr_vs_native_percent": 0.9196098822956023
+    },
+    {
+      "bs": 512,
+      "timer": 1,
+      "native": {
+        "min": 407.01,
+        "p50": 409.35300290584564,
+        "p95": 412.772,
+        "max": 419.291,
+        "rank_range_p50": 6.104
+      },
+      "tilexr": {
+        "min": 409.604,
+        "p50": 412.43550181388855,
+        "p95": 414.871,
+        "max": 415.436,
+        "rank_range_p50": 5.365
+      },
+      "tilexr_vs_native_percent": 0.7530172946482283
+    },
+    {
+      "bs": 1024,
+      "timer": 0,
+      "native": {
+        "min": 738.945,
+        "p50": 758.4220170974731,
+        "p95": 782.789,
+        "max": 792.135,
+        "rank_range_p50": 17.342
+      },
+      "tilexr": {
+        "min": 729.721,
+        "p50": 745.3335225582123,
+        "p95": 771.702,
+        "max": 784.979,
+        "rank_range_p50": 17.486
+      },
+      "tilexr_vs_native_percent": -1.7257535045397732
+    },
+    {
+      "bs": 1024,
+      "timer": 1,
+      "native": {
+        "min": 746.7,
+        "p50": 762.8220021724701,
+        "p95": 792.231,
+        "max": 800.247,
+        "rank_range_p50": 17.823
+      },
+      "tilexr": {
+        "min": 735.837,
+        "p50": 751.1810064315796,
+        "p95": 765.591,
+        "max": 775.195,
+        "rank_range_p50": 17.3
+      },
+      "tilexr_vs_native_percent": -1.5260435209967338
+    }
+  ],
+  "native_transport": {
+    "port_mode": 6,
+    "endpoint_widths": [
+      6
+    ]
+  },
+  "tilexr_transport": {
+    "port_mode": 6,
+    "qp_count": 64,
+    "six_port_qps": 64,
+    "two_port_qps": 0,
+    "endpoint_widths": [
+      6
+    ],
+    "protocol_version": 2,
+    "combine_qp_begin": 32,
+    "combine_qp_end": 63
+  }
+}

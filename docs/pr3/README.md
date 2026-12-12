@@ -1,5 +1,7 @@
 # PR3：使用 TileXR 通信域运行 MegaMoE
 
+PR6已rebase到PR3的`44d5e3c`，并在蓝区22号完成单机8p的6项full抽样：MTE/MTE两项、双URMA四项，覆盖timer0/1、clock1和两个phase case，独立原生输出精确一致，逐组及最终后查8卡idle。参数、实际URMA发送量及有限验证边界见[PR6 rebase后抽样报告](pr6-rebase-ep8-20261212.md)；本轮测试已停止，不能将这六项扩展为全参数或跨机通过。
+
 本指南用于双机各8卡、EP16：TileXR负责通信域、peer-memory及可选的URMA队列，DeepGEMM执行Dispatch、GMM和Combine。支持七种op-mode，包括仅计算的`no-dispatch-combine`；MTE/URMA由参数选择。首次运行可先用BS32、timer0/clock0核对结果，再按[能力矩阵](../megamoe-capabilities.md)启用打点和计时。
 
 本轮已完成三套同算法full ABBA对照、两套URMA Dispatch路径参考、六种非full模式的12项配对，以及三profile共72个能力抽样。full正式分布每侧每case60轮，非full配对每侧30轮；模型、六BS、timer0/1、clock1与全部边界见[full报告](../megamoe/pr3-full-fixed-16p-20261211.md)和[非full报告](../megamoe/pr3-modes-fixed-16p-20261211.md)。原生no-dispatch是PR1原API，其余五个非full模式为新增原生融合裁剪。原生16p没有同算法URMA Dispatch基线，相关数据只作路径参考。

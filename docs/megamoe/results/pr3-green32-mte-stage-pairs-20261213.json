@@ -838,6 +838,408 @@
           "tilexr_vs_native_percent": -24.63
         }
       ]
+    },
+    {
+      "op_mode": "combine",
+      "native_entry": "new-native-stage-crop",
+      "task_iteration": 1,
+      "source_task": "pr3-green32-stage-performance-collected-20261213/2",
+      "source_collected_utc": "2026-12-12T19:48:30.967763+00:00",
+      "windows": [
+        {
+          "backend": "native",
+          "trial": "A1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-combine-mte-A1-ad93be27e0"
+        },
+        {
+          "backend": "tilexr",
+          "trial": "B1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-combine-mte-B1-710dea031d"
+        }
+      ],
+      "cases": [
+        {
+          "bs": 32,
+          "timer": 0,
+          "native": {
+            "p50": 24.69,
+            "p95": 25.348,
+            "max": 27.777
+          },
+          "tilexr": {
+            "p50": 24.387,
+            "p95": 27.873,
+            "max": 28.54
+          },
+          "tilexr_vs_native_percent": -1.23
+        },
+        {
+          "bs": 32,
+          "timer": 1,
+          "native": {
+            "p50": 29.148,
+            "p95": 29.843,
+            "max": 29.936
+          },
+          "tilexr": {
+            "p50": 28.98,
+            "p95": 29.683,
+            "max": 29.829
+          },
+          "tilexr_vs_native_percent": -0.57
+        },
+        {
+          "bs": 64,
+          "timer": 0,
+          "native": {
+            "p50": 40.063,
+            "p95": 46.391,
+            "max": 47.147
+          },
+          "tilexr": {
+            "p50": 38.813,
+            "p95": 45.678,
+            "max": 46.421
+          },
+          "tilexr_vs_native_percent": -3.12
+        },
+        {
+          "bs": 64,
+          "timer": 1,
+          "native": {
+            "p50": 40.33,
+            "p95": 47.549,
+            "max": 48.103
+          },
+          "tilexr": {
+            "p50": 39.421,
+            "p95": 46.529,
+            "max": 47.407
+          },
+          "tilexr_vs_native_percent": -2.25
+        },
+        {
+          "bs": 128,
+          "timer": 0,
+          "native": {
+            "p50": 74.866,
+            "p95": 84.41,
+            "max": 89.3
+          },
+          "tilexr": {
+            "p50": 63.929,
+            "p95": 78.273,
+            "max": 83.171
+          },
+          "tilexr_vs_native_percent": -14.61
+        },
+        {
+          "bs": 128,
+          "timer": 1,
+          "native": {
+            "p50": 72.965,
+            "p95": 85.15,
+            "max": 85.619
+          },
+          "tilexr": {
+            "p50": 69.453,
+            "p95": 83.012,
+            "max": 86.59
+          },
+          "tilexr_vs_native_percent": -4.81
+        },
+        {
+          "bs": 256,
+          "timer": 0,
+          "native": {
+            "p50": 120.873,
+            "p95": 154.942,
+            "max": 155.678
+          },
+          "tilexr": {
+            "p50": 132.192,
+            "p95": 152.558,
+            "max": 153.434
+          },
+          "tilexr_vs_native_percent": 9.36
+        },
+        {
+          "bs": 256,
+          "timer": 1,
+          "native": {
+            "p50": 124.195,
+            "p95": 161.358,
+            "max": 163.188
+          },
+          "tilexr": {
+            "p50": 117.114,
+            "p95": 151.998,
+            "max": 153.921
+          },
+          "tilexr_vs_native_percent": -5.7
+        },
+        {
+          "bs": 512,
+          "timer": 0,
+          "native": {
+            "p50": 243.045,
+            "p95": 288.368,
+            "max": 315.673
+          },
+          "tilexr": {
+            "p50": 236.842,
+            "p95": 290.271,
+            "max": 292.831
+          },
+          "tilexr_vs_native_percent": -2.55
+        },
+        {
+          "bs": 512,
+          "timer": 1,
+          "native": {
+            "p50": 239.9,
+            "p95": 308.51,
+            "max": 309.585
+          },
+          "tilexr": {
+            "p50": 217.0,
+            "p95": 290.054,
+            "max": 292.199
+          },
+          "tilexr_vs_native_percent": -9.55
+        },
+        {
+          "bs": 1024,
+          "timer": 0,
+          "native": {
+            "p50": 534.93,
+            "p95": 665.43,
+            "max": 671.756
+          },
+          "tilexr": {
+            "p50": 518.09,
+            "p95": 574.395,
+            "max": 577.201
+          },
+          "tilexr_vs_native_percent": -3.15
+        },
+        {
+          "bs": 1024,
+          "timer": 1,
+          "native": {
+            "p50": 522.606,
+            "p95": 615.334,
+            "max": 678.127
+          },
+          "tilexr": {
+            "p50": 422.24,
+            "p95": 564.327,
+            "max": 569.463
+          },
+          "tilexr_vs_native_percent": -19.2
+        }
+      ]
+    },
+    {
+      "op_mode": "dispatch-combine",
+      "native_entry": "new-native-stage-crop",
+      "task_iteration": 1,
+      "source_task": "pr3-green32-stage-performance-collected-20261213/2",
+      "source_collected_utc": "2026-12-12T19:48:30.967763+00:00",
+      "windows": [
+        {
+          "backend": "native",
+          "trial": "A1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-dispatch-combine-mte-A1-481816104c"
+        },
+        {
+          "backend": "tilexr",
+          "trial": "B1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-dispatch-combine-mte-B1-cbac56cfa0"
+        }
+      ],
+      "cases": [
+        {
+          "bs": 32,
+          "timer": 0,
+          "native": {
+            "p50": 49.608,
+            "p95": 50.686,
+            "max": 52.812
+          },
+          "tilexr": {
+            "p50": 49.984,
+            "p95": 51.249,
+            "max": 51.385
+          },
+          "tilexr_vs_native_percent": 0.76
+        },
+        {
+          "bs": 32,
+          "timer": 1,
+          "native": {
+            "p50": 50.781,
+            "p95": 52.004,
+            "max": 52.16
+          },
+          "tilexr": {
+            "p50": 50.696,
+            "p95": 51.722,
+            "max": 52.296
+          },
+          "tilexr_vs_native_percent": -0.17
+        },
+        {
+          "bs": 64,
+          "timer": 0,
+          "native": {
+            "p50": 67.277,
+            "p95": 68.457,
+            "max": 68.618
+          },
+          "tilexr": {
+            "p50": 61.859,
+            "p95": 63.201,
+            "max": 63.906
+          },
+          "tilexr_vs_native_percent": -8.05
+        },
+        {
+          "bs": 64,
+          "timer": 1,
+          "native": {
+            "p50": 68.018,
+            "p95": 69.454,
+            "max": 70.14
+          },
+          "tilexr": {
+            "p50": 63.901,
+            "p95": 64.792,
+            "max": 65.574
+          },
+          "tilexr_vs_native_percent": -6.05
+        },
+        {
+          "bs": 128,
+          "timer": 0,
+          "native": {
+            "p50": 109.329,
+            "p95": 110.682,
+            "max": 112.042
+          },
+          "tilexr": {
+            "p50": 100.125,
+            "p95": 118.459,
+            "max": 119.552
+          },
+          "tilexr_vs_native_percent": -8.42
+        },
+        {
+          "bs": 128,
+          "timer": 1,
+          "native": {
+            "p50": 109.554,
+            "p95": 111.255,
+            "max": 111.382
+          },
+          "tilexr": {
+            "p50": 101.32,
+            "p95": 102.062,
+            "max": 119.132
+          },
+          "tilexr_vs_native_percent": -7.52
+        },
+        {
+          "bs": 256,
+          "timer": 0,
+          "native": {
+            "p50": 200.547,
+            "p95": 202.012,
+            "max": 206.448
+          },
+          "tilexr": {
+            "p50": 179.456,
+            "p95": 207.673,
+            "max": 220.2
+          },
+          "tilexr_vs_native_percent": -10.52
+        },
+        {
+          "bs": 256,
+          "timer": 1,
+          "native": {
+            "p50": 199.322,
+            "p95": 202.159,
+            "max": 206.164
+          },
+          "tilexr": {
+            "p50": 179.02,
+            "p95": 202.354,
+            "max": 205.095
+          },
+          "tilexr_vs_native_percent": -10.19
+        },
+        {
+          "bs": 512,
+          "timer": 0,
+          "native": {
+            "p50": 382.842,
+            "p95": 385.439,
+            "max": 387.314
+          },
+          "tilexr": {
+            "p50": 338.211,
+            "p95": 426.892,
+            "max": 429.99
+          },
+          "tilexr_vs_native_percent": -11.66
+        },
+        {
+          "bs": 512,
+          "timer": 1,
+          "native": {
+            "p50": 378.689,
+            "p95": 381.048,
+            "max": 397.598
+          },
+          "tilexr": {
+            "p50": 336.066,
+            "p95": 413.904,
+            "max": 427.049
+          },
+          "tilexr_vs_native_percent": -11.26
+        },
+        {
+          "bs": 1024,
+          "timer": 0,
+          "native": {
+            "p50": 767.601,
+            "p95": 776.112,
+            "max": 778.389
+          },
+          "tilexr": {
+            "p50": 655.378,
+            "p95": 815.904,
+            "max": 841.56
+          },
+          "tilexr_vs_native_percent": -14.62
+        },
+        {
+          "bs": 1024,
+          "timer": 1,
+          "native": {
+            "p50": 758.545,
+            "p95": 764.651,
+            "max": 772.593
+          },
+          "tilexr": {
+            "p50": 650.322,
+            "p95": 653.277,
+            "max": 780.981
+          },
+          "tilexr_vs_native_percent": -14.27
+        }
+      ]
     }
   ],
   "configuration": {
@@ -869,5 +1271,7 @@
     "ccu_ms": "不适用",
     "ccu_bank": "不适用",
     "timing": "NPU stream event；准备、校验与clock校准位于计时区间外"
-  }
+  },
+  "additional_source_task": "pr3-green32-stage-performance-collected-20261213/2",
+  "additional_source_collected_utc": "2026-12-12T19:48:30.967763+00:00"
 }

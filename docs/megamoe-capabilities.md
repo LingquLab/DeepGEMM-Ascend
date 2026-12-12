@@ -6,10 +6,27 @@
 
 | 规模 | full MTE/MTE | full MTE/URMA6 | full 6+2 | 其他op-mode |
 | --- | --- | --- | --- | --- |
-| 32p | **六BS×T0/T1完整ABBA通过，每侧60轮** | **六BS×T0/T1完整ABBA通过，每侧60轮** | **六BS×T0/T1完整ABBA通过，每侧60轮** | MTE的no-combine、no-dispatch、no-dispatch-combine、dispatch六BS×T0/T1配对通过，每侧30轮；combine及dispatch-combine已派发，其余待测 |
-| 64p | BS32×T0/T1两侧验证通过；正式六BS Native A1通过，ABBA尚未完成，03:32快照进入TileXR B1阶段、待结果 | 待验证 | 待验证 | full之后补测 |
+| 32p | **六BS×T0/T1完整ABBA通过，每侧60轮** | **六BS×T0/T1完整ABBA通过，每侧60轮** | **六BS×T0/T1完整ABBA通过，每侧60轮** | **MTE六种非full模式六BS×T0/T1配对全部通过，每侧30轮**；URMA6、URMA6+2十二组阶段配对进行中 |
+| 64p | BS32×T0/T1两侧验证通过；正式六BS Native A1通过，TileXR B1输出校验失败；ABBA未完成，按用户要求停止补测 | 待验证 | 待验证 | full之后补测 |
 
 32p测试候选718e93f，已同步到PR3的源码修正包括EP32入口、正2次幂拓扑检查及遗漏的32p时钟邮箱校验。固定wheel与环境、绝对耗时/百分比、尾部分布及失败边界见[32p报告](megamoe/pr3-green-32p-20261212.md)；64p见[独立进度](megamoe/pr3-green64-perf-20261212.md)。尚未完成或失败的窗口不纳入正式配对。
+
+### 本轮32p覆盖与剩余缺口
+
+本轮已验收的数据固定为clock1/at-first、LL1、BF16、balanced，六BS×T0/T1；下方16p历史表不替代32p证据。六种阶段模式均按实际执行阶段解释，关闭Combine时URMA策略只用于区间外准备，不表示区间内发生URMA Combine。
+
+| 32p项目 | 当前证据 | 后续状态 |
+| --- | --- | --- |
+| full：MTE、URMA6、URMA6+2 | 三套六BS完整ABBA通过，每case每侧60正式轮 | 已完成 |
+| 六种非full：MTE | 六BS配对全部通过，每case每侧30正式轮、参考一致、收尾确认 | 已完成 |
+| 六种非full：URMA6、URMA6+2 | 十二组配对已派发；03:48快照为URMA6/no-combine原生A1 | 正在补齐，逐组更新 |
+| URMA WRITE Dispatch参考 | 显式注册容量扩展后BS32有完成记录，BS1024发生507015、收尾未确认 | 失败保留，尚未验收；需继续定位并补证 |
+| 端口auto | 本轮正式配对显式指定6或6+2 | auto在32p需单独核验，不从显式端口结果推断 |
+| 内部阶段计时 | T0/T1整体event配对已覆盖；细分Dispatch及Combine包络须按实际记录核验 | 单列证据，不能把整体event当细分阶段耗时 |
+| clock0及其他路由 | 未纳入本轮固定clock1、balanced配置 | 不从16p历史或本轮其他配置扩大结论 |
+
+`every`继续关闭；LL0、RMSNorm及FP32输出不属于本阶段入口已支持范围，不将“不支持”填写为“未测通过”。32p仍须依据上述缺口逐项补齐，不能仅凭主矩阵完成宣布全能力矩阵完成。
+
 
 **缩写图例：** T0＝`--timer 0`，关闭算子内部打点；T1＝`--timer 1`，开启算子内部打点；C0＝`--clock-align 0`，关闭时钟对齐；C1＝`--clock-align 1`，开启时钟对齐。T与C是独立开关，`T0/T1/C1`表示分别运行“timer0＋clock1”和“timer1＋clock1”两组；耗时列`T0 / T1`也按这个顺序排列。timer关闭仍可通过NPU stream event采样整体耗时，不代表没有计时；clock仅使用at-first，every暂不支持。
 

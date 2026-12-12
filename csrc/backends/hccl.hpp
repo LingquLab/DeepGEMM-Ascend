@@ -51,19 +51,20 @@ private:
     };
 
 public:
-    void init_urma(uint32_t num_jetties, const std::vector<uint32_t>& rank_hosts, uint32_t port_mode = 0) {
+    void init_urma(uint32_t num_jetties, const std::vector<uint32_t>& rank_hosts, uint32_t port_mode = 0,
+                   const HostAllGather& host_all_gather = {}) {
         if (urma == nullptr)
             urma = std::make_unique<UrmaChannels>(comm, buffer, num_bytes, rank_idx, num_ranks, num_jetties,
-                                                  memory_tag, rank_hosts, port_mode);
+                                                  memory_tag, rank_hosts, port_mode, false, host_all_gather);
         DJ_HOST_ASSERT(urma->rank_hosts == rank_hosts, "Rank {} changed Combine URMA rank topology", rank_idx);
         DJ_HOST_ASSERT(urma->port_mode == port_mode, "Rank {} changed Combine URMA ports within an active lease", rank_idx);
     }
 
-    void init_dispatch_urma() {
+    void init_dispatch_urma(const HostAllGather& host_all_gather = {}) {
         if (dispatch_urma == nullptr) {
             dispatch_urma = std::make_unique<UrmaChannels>(comm, buffer, num_bytes, rank_idx, num_ranks,
                                                            num_ranks - 1, memory_tag + "-dispatch",
-                                                           std::vector<uint32_t>{}, 0, true);
+                                                           std::vector<uint32_t>{}, (num_ranks == 8 or num_ranks == 16) ? 6 : 0, true, host_all_gather);
         }
     }
 
@@ -71,7 +72,8 @@ public:
         const std::string& group_name,
         uint32_t rank_idx,
         uint32_t num_ranks,
-        uint64_t num_bytes) {
+        uint64_t num_bytes,
+        const HostAllGather& host_all_gather = {}) {
         DJ_HOST_ASSERT(num_bytes > 0);
         DJ_HOST_ASSERT(num_ranks > 0 and rank_idx < num_ranks);
 
@@ -89,7 +91,7 @@ public:
                 selected = candidate;
         }
         if (selected == nullptr) {
-            selected = new HCCLSymmetricBuffer(group_name, comm, rank_idx, num_ranks, num_bytes);
+            selected = new HCCLSymmetricBuffer(group_name, comm, rank_idx, num_ranks, num_bytes, host_all_gather);
             pool.buffers.push_back(selected);
         } else {
             DJ_ACL_CHECK(aclrtMemset(selected->buffer, num_bytes, 0, num_bytes));
@@ -115,7 +117,8 @@ private:
         HcclComm comm,
         uint32_t rank_idx,
         uint32_t num_ranks,
-        uint64_t num_bytes):
+        uint64_t num_bytes,
+        const HostAllGather& host_all_gather):
         peer_ptrs(num_ranks, 0),
         group_name(group_name),
         comm(comm),
@@ -134,6 +137,10 @@ private:
         static std::atomic<uint32_t> next_tag_idx = 0;
         memory_tag = "deep_gemm_mega_moe_" + std::to_string(next_tag_idx.fetch_add(1));
         DG_HCCL_CHECK(HcclCommMemReg(comm, memory_tag.c_str(), &memory, &memory_handle));
+        if (host_all_gather) {
+            const auto registered = host_all_gather(std::string(1, '\0'));
+            DJ_HOST_ASSERT(registered.size() == num_ranks, "Native registration Host barrier mismatch");
+        }
 
         peer_ptrs[rank_idx] = reinterpret_cast<uint64_t>(buffer);
         if (num_ranks == 1)

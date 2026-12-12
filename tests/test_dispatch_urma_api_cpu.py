@@ -62,13 +62,23 @@ class DispatchUrmaApiTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "match the base"):
             self.make_buffer(base=base, dispatch_urma_write=False)
 
-    def test_enabled_mode_requires_ep64_without_pod_union(self):
+    def test_enabled_mode_requires_supported_topology_without_pod_union(self):
         with self.assertRaisesRegex(ValueError, "POD Union"):
             self.make_buffer(dispatch_urma_write=True, union_port_ids=[r // 8 for r in range(64)])
         self.group.size = lambda: 32
-        with self.assertRaisesRegex(ValueError, "EP64"):
+        with self.assertRaisesRegex(ValueError, "EP8/16/64"):
             self.make_buffer(dispatch_urma_write=True)
         self.native.SymmBuffer.assert_not_called()
+
+    def test_ep8_and_ep16_dual_urma_and_timer_reach_native_api(self):
+        for world in (8, 16):
+            with self.subTest(world=world):
+                self.group.size = lambda: world
+                base = self.make_buffer(dispatch_urma_write=True)
+                timer = object()
+                self.interface.fp8_fp4_mega_moe(self.output, (), (), base, low_latency=True,
+                                              combine_urma=True, timer=timer)
+                self.assertEqual(self.native.fp8_fp4_mega_moe.call_args.args[-6:-4], (timer, True))
 
     def test_trace_does_not_change_normal_forward_or_enable_combine(self):
         base = self.make_buffer(dispatch_urma_write=True)

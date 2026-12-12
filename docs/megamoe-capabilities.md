@@ -230,6 +230,10 @@ URMA/MTE当前仅完成BS32/T0冒烟，六BS正式配对尚未完成：首次原
 
 ## 通信及模型参数
 
+PR6 rebase到PR3 `44d5e3c`后，蓝区22号单机8p另完成6项full抽样：MTE/MTE 2项、双URMA 4项，覆盖timer0/1、clock1及两个phase case；实际URMA发送量非零、独立原生输出SHA及收尾通过。该范围只新增为上述有限组合已测，详情见[PR6 rebase后抽样](pr3/pr6-rebase-ep8-20261212.md)，不覆盖EP16/64或全部能力矩阵。
+
+单机EP8专项：`9f82471`加绿区本地CANN兼容补丁，在63号容器设备0–7完成TileXR MTE/MTE、原生URMA/MTE、TileXR和原生双URMA的BS32三轮精确校验。双URMA full完成六BS、timer0/clock0的ABBA对照，TileXR P50高2.5%–10.7%；原生EP8双URMA是本分支新增入口，不属于原生旧API。详细边界见[单机验证](pr3/ep8-green63-validation.md)和[性能报告](megamoe/pr3-ep8-full-20261212.md)；下方16p结果不据此扩大范围。
+
 | 能力/参数 | 原生旧入口 | TileXR |
 | --- | --- | --- |
 | 默认MTE Dispatch＋MTE Combine | 原生kernel保留 | **full六BS/T0/T1/C1正式通过**；**非full已完成：no-combine、no-dispatch、no-dispatch-combine、dispatch、combine、dispatch-combine**；其余按模式行标注 |

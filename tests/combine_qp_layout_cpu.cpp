@@ -90,6 +90,19 @@ static void test_balanced_rows(uint32_t world, uint32_t tokens, uint32_t mode = 
 }
 
 int main() {
+    for (uint32_t world : {8u, 16u, 64u}) {
+        for (uint32_t rank = 0; rank < world; ++rank) {
+            uint32_t peers = 0;
+            for (uint32_t peer = 0; peer < world; ++peer) {
+                const bool selected = tilexr_combine_has_peer(world, rank, peer);
+                assert(!selected || peer != rank);
+                if (world > 8)
+                    assert(selected == (peer / 8 != rank / 8));
+                peers += selected;
+            }
+            assert(peers == (world == 8 ? 7u : world - 8));
+        }
+    }
     test_lanes_and_tables();
     test_tilexr_owner_qp_permutation();
     for (uint32_t world: {8u, 16u, 32u, 64u}) {

@@ -129,10 +129,14 @@ def launch(args, output, code):
                          '--tilexr-install', str(args.tilexr_install),
                          '--tilexr-domain', str(args.tilexr_domain),
                          '--tilexr-rounds', str(args.tilexr_rounds), '--skip-prof']
-                if args.dispatch_urma_write:
-                    test.append('--dispatch-urma-write')
                 if args.dispatch_phase_trace:
                     test += ['--dispatch-phase-dir', str(stage / 'phase-trace')]
+            if args.dispatch_urma_write:
+                test.append('--dispatch-urma-write')
+                if args.comm_backend != 'tilexr':
+                    test += ['--tilexr-rounds', str(args.tilexr_rounds)]
+            if args.comm_backend == 'hccl':
+                test += ['--native-control', args.native_control]
             if args.urma_ports != 'auto':
                 test += ['--urma-ports', args.urma_ports]
             if os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
@@ -221,7 +225,7 @@ def verify(args, output):
         from megamoe_tilexr import verify
         return verify(args, output)
     op_mode = getattr(args, 'op_mode', 'full')
-    if op_mode in ('no-combine', 'no-dispatch-combine'):
+    if op_mode in ('no-combine', 'no-dispatch-combine') or getattr(args, 'dispatch_urma_write', False):
         from megamoe_tilexr import verify_dispatch_modes
         return verify_dispatch_modes(args, output)
     if op_mode not in FUSED_MODES:
@@ -458,19 +462,26 @@ def main():
         parser.set_defaults(clock_align=default_clock)
     parser.add_argument('--comm-backend', choices=('hccl', 'tilexr'), default='hccl',
                         help='通信域后端，默认hccl；tilexr使用TileXR memory domain运行完整融合算子')
+    parser.add_argument('--native-control', choices=('hccl', 'host'), default='hccl',
+                        help='原生控制默认hccl；host用CPU TCPStore替代测试collective及URMA bootstrap中的HCCL算子')
     parser.add_argument('--dispatch-urma-write', action='store_true',
-                        help='默认关闭；TileXR改用URMA WRITE Dispatch；不传时使用原生MTE kernel与TileXR memory domain')
+                        help='默认关闭；启用URMA WRITE Dispatch；TileXR支持EP8/16/64，原生对照支持8p/16p full')
     parser.add_argument('--dispatch-phase-trace', action='store_true',
                         help='默认关闭；TileXR七模式独立phase捕获：URMA为设备细分事件，MTE为原生GM timer投影；不计入正式采样')
     parser.add_argument('--tilexr-source', type=Path, help='所有节点一致的TileXR PR268源码绝对路径')
     parser.add_argument('--tilexr-install', type=Path, help='与当前候选头文件匹配的TileXR安装绝对路径')
     parser.add_argument('--tilexr-domain', type=int, default=40, help='TileXR起始通信域，默认40')
-    parser.add_argument('--tilexr-rounds', type=int, default=3, help='TileXR复用校验轮数，默认3，至少3')
+    parser.add_argument('--tilexr-rounds', type=int, default=3, help='TileXR及原生EP8 URMA复用校验轮数，默认3，至少3')
     args = parser.parse_args()
+    if args.native_control == 'host' and (args.comm_backend != 'hccl' or not args.dispatch_urma_write or args.op_mode != 'full'):
+        parser.error('--native-control host当前用于原生URMA Dispatch full')
     if args.timer_warmups < 0:
         parser.error('--timer-warmups必须非负')
-    if args.dispatch_urma_write and args.comm_backend != 'tilexr':
-        parser.error('此launcher的--dispatch-urma-write仅支持TileXR')
+    if args.dispatch_urma_write and args.comm_backend != 'tilexr' and (
+            len(args.hosts) not in (1, 2) or args.num_processes != 8 or args.op_mode != 'full'):
+        parser.error('原生URMA Dispatch对照当前支持8p/16p full')
+    if args.dispatch_urma_write and args.comm_backend == 'hccl' and args.tilexr_rounds < 3:
+        parser.error('原生EP8/16 URMA重复输出校验需要--tilexr-rounds至少3轮')
     if args.dispatch_phase_trace and args.comm_backend != 'tilexr':
         parser.error('--dispatch-phase-trace需要TileXR后端')
     if args.comm_backend == 'tilexr':

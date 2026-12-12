@@ -26,6 +26,7 @@ class TokenWriter {
     };
 
     AscendC::Hcomm<AscendC::COMM_PROTOCOL_UB_CTP> comm_;
+    AscendC::LocalTensor<uint8_t> batch_buffer_;
     bool initialized_ = false;
 
     static __aicore__ bool in_write_range(uint64_t offset, uint64_t bytes, uint64_t size) {
@@ -73,6 +74,11 @@ public:
         if (scratch_bytes < kDispatchWriteWorkspaceBytes ||
             reinterpret_cast<uintptr_t>(scratch) % kDispatchWriteWorkspaceAlignment != 0)
             return -1;
+        AscendC::TBuffAddr address{};
+        address.dataLen = kDispatchWriteWorkspaceBytes;
+        address.bufferAddr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(scratch));
+        address.logicPos = static_cast<uint8_t>(AscendC::TPosition::VECCALC);
+        batch_buffer_.SetAddr(address);
         const auto status = comm_.Init(scratch, kDispatchWriteWorkspaceBytes);
         initialized_ = status == 0;
         return status;
@@ -190,10 +196,17 @@ public:
             {const_cast<__gm__ uint8_t*>(token_src), static_cast<uint32_t>(token_bytes)},
             {reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ int16_t*>(scale_src)), static_cast<uint32_t>(scale_bytes)},
         };
-        auto status = comm_.write_nbi<true, PIPE_S, PIPE_MTE3, kWindowDataConfig>(
-            channel, reinterpret_cast<__gm__ uint8_t*>(remote.addr + payload_dst_offset), sources, 3);
+        // 多段源缓冲使用公开批次接口；payload占两个WQEBB，ready占一个。
+        // BatchCommit同步更新ChannelEntity游标，供batch_ticket/poll_batch回收。
+        auto batch = comm_.MakeBatchHandle(channel, batch_buffer_, kDispatchWriteWorkspaceBytes);
+        auto status = comm_.WriteNbi<kWindowDataConfig>(
+            batch, reinterpret_cast<__gm__ uint8_t*>(remote.addr + payload_dst_offset), sources, 3);
         if (status == 0)
-            status = post_window_write<kWindowReadyConfig>(channel, remote.addr + ready_dst_offset, ready_src, sizeof(uint64_t));
+            status = comm_.WriteNbi<kWindowReadyConfig>(batch,
+                reinterpret_cast<__gm__ uint8_t*>(remote.addr + ready_dst_offset),
+                reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ uint64_t*>(ready_src)), uint32_t{sizeof(uint64_t)});
+        if (status == 0)
+            status = comm_.BatchCommit(batch);
         return status == 0 ? 0 : drain_after_posts(channel, status);
     }
 
@@ -212,10 +225,12 @@ public:
         const auto cq = entity->cqContextAddr[qp].contextInfo.ubJfc;
         constexpr uint32_t sdk_poll_threshold = 10;
         const uint32_t headroom = kWritesPerWindowBatch * max_batches + sdk_poll_threshold;
+        // 本路径每个WRITE都请求CQE，以CQ全部退休判断跨轮重用。
+        // Hcomm的sqTail可能是最后完成槽位，不能与next SQ head作相等比较。
         return sq.sqDepth >= 32 and sq.sqDepth > headroom and (sq.sqDepth & (sq.sqDepth - 1)) == 0 and
                cq.cqDepth >= 32 and cq.cqDepth > headroom and (cq.cqDepth & (cq.cqDepth - 1)) == 0 and
                cq.cqeSize >= sizeof(uint64_t) and cq.cqeSize % sizeof(uint64_t) == 0 and
-               cq.scqVa != 0 and cq.dbVa != 0 and entity->cqHead == entity->cqTail and entity->sqHead == entity->sqTail;
+               cq.scqVa != 0 and cq.dbVa != 0 and entity->cqHead == entity->cqTail;
     }
 
     __aicore__ BatchTicket batch_ticket(uint64_t channel) const {

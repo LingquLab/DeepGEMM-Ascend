@@ -92,5 +92,74 @@ class NativeControl:
         tensor.copy_(local.cpu())
 
 
+class NativeHostControl(TileXRHostControl):
+    """复用CPU张量序列化；数据经TCPStore，不创建TileXR数据域或HCCL算子。"""
+    backend = 'native-host-bootstrap'
+
+    def __init__(self, group, store):
+        self.group, self.store, self.world = group, store, group.size()
+        self.sequence = 0
+
+    def gather_bytes(self, payload):
+        prefix = f'deepgemm-native-host/{self.sequence}'
+        self.sequence += 1
+        rank = self.group.rank()
+        self.store.set(f'{prefix}/{rank}/size', str(len(payload)))
+        sizes = [f'{prefix}/{r}/size' for r in range(self.world)]
+        raw_widths = self.store.multi_get(sizes)
+        if any(not value.isdigit() for value in raw_widths):
+            raise RuntimeError(f'Native Host bootstrap invalid size at {prefix}, rank {rank}: {raw_widths!r}')
+        widths = [int(value) for value in raw_widths]
+        if any(width != len(payload) for width in widths):
+            raise ValueError(f'Native Host bootstrap byte widths differ: {widths}')
+        self.store.set(f'{prefix}/{rank}/data', payload)
+        keys = [f'{prefix}/{r}/data' for r in range(self.world)]
+        values = self.store.multi_get(keys)
+        if any(len(value) != len(payload) for value in values):
+            raise RuntimeError(f'Native Host bootstrap invalid payload at {prefix}, rank {rank}')
+        return b''.join(values)
+
+    def finish(self):
+        """最后一次Store操作：rank0等所有客户端结束后才允许关闭服务端。"""
+        from datetime import timedelta
+        prefix = 'deepgemm-native-host/finished'
+        self.store.set(f'{prefix}/{self.group.rank()}', '1')
+        if self.group.rank() == 0:
+            self.store.wait([f'{prefix}/{rank}' for rank in range(self.world)], timedelta(seconds=180))
+
+
+def initialize_native_group(rank, world, address, port, *, host_control=False):
+    import torch
+    import torch.distributed as dist
+    from datetime import timedelta
+    if host_control:
+        import deep_gemm
+        if getattr(deep_gemm._C, '_native_host_bootstrap_version', 0) != 1:
+            raise RuntimeError('Native Host bootstrap需要重建匹配的Host扩展')
+        # 与既有原生tcp://入口使用的经典TCPStore一致，避免直接构造默认启用libuv。
+        store = dist.TCPStore(address, port, world, rank == 0,
+            timeout=timedelta(seconds=180), use_libuv=False)
+        try:
+            dist.init_process_group('hccl', store=store, rank=rank, world_size=world,
+                                    timeout=timedelta(seconds=300))
+            group = dist.group.WORLD
+            control = NativeHostControl(group, store)
+            # 显式创建原生HCCL域；不靠一个collective算子触发lazy初始化。
+            group._get_backend(torch.device('npu')).get_hccl_comm_name(rank)
+            torch.npu.synchronize()
+            control.barrier()
+            return group, control
+        except BaseException as error:
+            if dist.is_initialized():
+                try:
+                    dist.destroy_process_group()
+                except BaseException as cleanup:
+                    error.add_note(f'Native Host初始化失败后的HCCL域清理失败: {cleanup}')
+            raise
+    dist.init_process_group('hccl', init_method=f'tcp://{address}:{port}', rank=rank, world_size=world,
+                            timeout=timedelta(seconds=300))
+    return dist.group.WORLD, None
+
+
 def clock_host_all_gather(domain):
     return TileXRHostControl(domain).gather_ints

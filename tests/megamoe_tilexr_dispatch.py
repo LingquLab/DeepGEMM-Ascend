@@ -111,7 +111,7 @@ class DispatchDomain:
         return False
 
 
-def test(local_rank, args, *, control_group=None, native_group=None):
+def test(local_rank, args, *, control_group=None, native_group=None, native_host_control=None):
     from datetime import timedelta
     import json
     import socket
@@ -134,17 +134,21 @@ def test(local_rank, args, *, control_group=None, native_group=None):
     owns_group = control_group is None and native
     if control_group is None:
         if native:
-            dist.init_process_group('hccl', init_method=f'tcp://{address}:{port}', rank=rank, world_size=world,
-                                    timeout=timedelta(seconds=180))
-            group = native_group = dist.group.WORLD
+            from megamoe_tilexr_control import initialize_native_group
+            group, native_host_control = initialize_native_group(rank, world, address, port,
+                host_control=getattr(args, 'native_control', 'hccl') == 'host')
+            native_group = group
         else:
             from megamoe_tilexr_control import RankInfo
             group = RankInfo(rank, world)
     else:
         group = control_group
+    if native and getattr(args, 'native_control', 'hccl') == 'host' and native_host_control is None:
+        raise ValueError('外部原生group必须同时提供Native Host控制上下文，不能回退HCCL测试算子')
     records = []
     owns_native_group = native and native_group is None
-    dispatch_backend = 'native-mte' if native else ('tilexr-udma-write' if args.dispatch_urma_write else 'tilexr-mte')
+    dispatch_backend = ('native-urma-write' if args.dispatch_urma_write else 'native-mte') if native else (
+        'tilexr-udma-write' if args.dispatch_urma_write else 'tilexr-mte')
     allocation_capacity = max(getattr(args, 'allocation_capacity', 0),
         *(max(config[3], 1) if config[5] is None else config[5] for config in args.configs))
     try:
@@ -157,12 +161,15 @@ def test(local_rank, args, *, control_group=None, native_group=None):
             if native:
                 from megamoe_domains import NativeDomain as Domain
                 domain_options['hccl_group'] = native_group
+                domain_options['dispatch_urma'] = args.dispatch_urma_write
+                domain_options['urma_ports'] = getattr(args, 'urma_ports', 'auto')
+                domain_options['host_control'] = native_host_control
             elif args.dispatch_urma_write or combine_urma:
                 Domain = DispatchDomain
                 domain_options['dispatch_urma'] = args.dispatch_urma_write
                 domain_options['urma_ports'] = getattr(args, 'urma_ports', 'auto')
-                if world not in (16, 64):
-                    raise ValueError('TileXR shared-QP域当前支持EP16/64；EP8使用MTE Combine')
+                if world not in (8, 16, 64):
+                    raise ValueError('TileXR shared-QP域当前支持EP8/16/64')
             else:
                 from megamoe_domains import MteDomain as Domain
             (h, i), e, k, tokens, shared, capacity, clamp = original
@@ -220,8 +227,9 @@ def test(local_rank, args, *, control_group=None, native_group=None):
                     if combine_urma:
                         source_counts = domain.control.all_gather(local_counts)
                         local_experts = slice(rank * (e // world), (rank + 1) * (e // world))
+                        from megamoe_tilexr import combine_urma_has_peer
                         expected_sent = sum(int(row[local_experts].sum()) for source, row in enumerate(source_counts)
-                                            if source // args.num_processes != rank // args.num_processes)
+                                            if combine_urma_has_peer(world, rank, source, native=native))
                         assert sum(sent_rows) == expected_sent, (rank, sent_rows, expected_sent)
                     domain.control.all_reduce(local_counts)
                     counts += local_counts
@@ -245,6 +253,7 @@ def test(local_rank, args, *, control_group=None, native_group=None):
             record = dict(rank=rank, world_size=world, tokens_per_rank=tokens, op_mode='full',
                           dispatch=dispatch_backend, combine=('native-urma-v0' if native else 'tilexr-urma-v0') if combine_urma else 'mte', rounds=args.tilexr_rounds,
                           mte_combine_reference='PASS' if combine_urma else 'NOT_RUN', urma_rows=sent_rows,
+                          urma_expected_rows=expected_sent if combine_urma else None,
                           finite_output='PASS', repeated_output='PASS', expert_counts='PASS', cleanup_completed=True)
             record['output_sha256'] = hashlib.sha256(actual.view(torch.int16).numpy().tobytes()).hexdigest()
             record['validation_control'] = validation_control
@@ -257,6 +266,8 @@ def test(local_rank, args, *, control_group=None, native_group=None):
             print(json.dumps(record), flush=True)
         args.samples_dir.mkdir(parents=True, exist_ok=True)
         (args.samples_dir / f'rank{rank:04d}_tilexr_dispatch.json').write_text(json.dumps(records, indent=2))
+        if native_host_control is not None:
+            native_host_control.barrier()
     except BaseException:
         # 先保留本rank首错；随后PG销毁/对端断连可能产生次生Gloo错误。
         import traceback
@@ -267,3 +278,5 @@ def test(local_rank, args, *, control_group=None, native_group=None):
             dist.destroy_process_group(native_group)
         if owns_group:
             dist.destroy_process_group(group)
+            if native_host_control is not None:
+                native_host_control.finish()

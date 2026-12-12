@@ -56,14 +56,15 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
 
 static ep64_dispatch::layout::Workspace get_dispatch_workspace(const layout::Config& config,
                                                               uint32_t num_max_progress_blocks = 0) {
-    DJ_HOST_ASSERT((config.num_ranks == 16 or config.num_ranks == 2 * kNumAICores) and
+    DJ_HOST_ASSERT((config.num_ranks == 8 or config.num_ranks == 16 or config.num_ranks == 2 * kNumAICores) and
                    config.pod_union_sync == layout::PodUnionSync::kOff,
-                   "Dispatch URMA requires EP16/64 and POD Union disabled");
+                   "Dispatch URMA requires EP8/16/64 and POD Union disabled");
+    // EP8 的显式 URMA 路径从首块起读取 URMA inbox，不借首块 MTE 绕过数据面。
     return {{config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
              config.num_topk, config.hidden, config.intermediate_hidden}, num_max_progress_blocks,
             /*batched=*/false, /*peer_owner=*/true, /*window=*/2, /*route_cache=*/true,
             /*first_block=*/false, /*reclaim=*/false, /*direct_first_x=*/false,
-            /*post_only=*/true, /*first_block_mte=*/true, /*merge_payload=*/true, /*expert_segments=*/true,
+            /*post_only=*/true, /*first_block_mte=*/config.num_ranks != 8, /*merge_payload=*/true, /*expert_segments=*/true,
             /*interleave_pull=*/true, /*prioritize_epilogue=*/true, /*pack_after_recv_counts=*/true};
 }
 
@@ -99,12 +100,13 @@ struct SymmBuffer {
     }
 
     SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes,
-               bool dispatch_urma_write = false): dispatch_urma_write(dispatch_urma_write) {
+               bool dispatch_urma_write = false, const HostAllGather& host_all_gather = {}): dispatch_urma_write(dispatch_urma_write) {
         DJ_HOST_ASSERT(num_bytes > 0 and num_ranks > 0 and rank_idx < num_ranks);
-        DJ_HOST_ASSERT(not dispatch_urma_write or num_ranks == 2 * kNumAICores, "Dispatch URMA requires EP64");
-        allocation = HCCLSymmetricBuffer::acquire(hccl_group_name, rank_idx, num_ranks, num_bytes);
+        DJ_HOST_ASSERT(not dispatch_urma_write or num_ranks == 8 or num_ranks == 16 or num_ranks == 2 * kNumAICores,
+                       "Native Dispatch URMA requires EP8/16/64");
+        allocation = HCCLSymmetricBuffer::acquire(hccl_group_name, rank_idx, num_ranks, num_bytes, host_all_gather);
         if (dispatch_urma_write)
-            allocation->init_dispatch_urma();
+            allocation->init_dispatch_urma(host_all_gather);
         int32_t device_idx;
         DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
         const c10::Device device(c10::DeviceType::PrivateUse1, device_idx);
@@ -117,15 +119,17 @@ struct SymmBuffer {
         }, torch::TensorOptions().dtype(torch::kInt8).device(device));
     }
 
-    torch::Tensor prepare_combine_urma(const std::vector<uint32_t>& rank_hosts, uint32_t port_mode = 0) {
-        DJ_HOST_ASSERT(not dispatch_urma_write, "Dispatch URMA requires MTE Combine");
+    torch::Tensor prepare_combine_urma(const std::vector<uint32_t>& rank_hosts, uint32_t port_mode = 0,
+                                     const HostAllGather& host_all_gather = {}) {
+        DJ_HOST_ASSERT(not dispatch_urma_write or buffer_ptrs.size() == 8 or buffer_ptrs.size() == 16,
+                       "Native dual URMA currently requires EP8/16");
         DJ_HOST_ASSERT(allocation != nullptr, "TileXR memory-only domains do not own native Hcomm queues");
         const auto num_ranks = static_cast<uint32_t>(buffer_ptrs.size());
         DJ_HOST_ASSERT(layout::supports_combine_urma(num_ranks), "Combine URMA does not support EP{}", num_ranks);
         DJ_HOST_ASSERT((num_ranks == 8 and rank_hosts.empty()) or rank_hosts.size() == num_ranks,
                        "EP{} Combine URMA requires one host ID per rank", num_ranks);
         const c10::DeviceGuard guard(buffer.device());
-        allocation->init_urma(kNumAICores, rank_hosts, port_mode);
+        allocation->init_urma(kNumAICores, rank_hosts, port_mode, host_all_gather);
         if (!combine_urma_rows.defined()) {
             combine_urma_rows = torch::empty({kNumAICores}, buffer.options().dtype(torch::kInt32));
         }
@@ -287,9 +291,11 @@ static void fp8_fp4_mega_moe(
     TORCH_CHECK(mode_index == 0 or (low_latency.value_or(false) and pod_union_sync == 0 and
                                    (not dispatch or handle.tilexr_channels != nullptr)),
                 "裁剪模式要求原生MTE或TileXR工作区、LL1且关闭POD Union");
-    DJ_HOST_ASSERT(not dispatch or (low_latency.value_or(false) and (not combine_urma or handle.tilexr_combine_channels != nullptr) and
-                                   pod_union_sync == 0 and (not timer.has_value() or handle.tilexr_channels != nullptr)),
-                   "Dispatch URMA requires LL1, prepared TileXR URMA or MTE Combine, no POD Union; timer needs TileXR");
+    DJ_HOST_ASSERT(not dispatch or (low_latency.value_or(false) and
+                                   (not combine_urma or handle.tilexr_combine_channels != nullptr or num_ranks == 8 or num_ranks == 16) and
+                                   pod_union_sync == 0 and
+                                   (not timer.has_value() or handle.tilexr_channels != nullptr or num_ranks == 8 or num_ranks == 16)),
+                   "Dispatch URMA requires LL1 and no POD Union; native dual URMA/timer requires EP8/16");
     DJ_HOST_ASSERT(dispatch or not dispatch_phase_trace.has_value(), "dispatch_phase_trace requires Dispatch URMA");
     const auto workspace = dispatch ? requested : handle.get_workspace(requested.config);
     const auto dispatch_workspace = dispatch ? std::optional{handle.get_dispatch_workspace(requested.config)} : std::nullopt;
@@ -437,9 +443,21 @@ static void fp8_fp4_mega_moe(
     }
 }
 
+static HostAllGather make_host_all_gather(const py::object& callback) {
+    if (callback.is_none()) return {};
+    const auto function = callback.cast<py::function>();
+    return [function](const std::string& payload) {
+        py::gil_scoped_acquire acquire;
+        const auto result = function(py::bytes(payload));
+        TORCH_CHECK(py::isinstance<py::bytes>(result), "Native Host bootstrap must return bytes");
+        return result.cast<std::string>();
+    };
+}
+
 static void register_apis(py::module_& m) {
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
     m.attr("_tilexr_combine_protocol_version") = 2;
+    m.attr("_native_host_bootstrap_version") = 1;
     m.def("_tilexr_dispatch_domain", &deep_gemm::tilexr_dispatch_domain);
     m.def("_tilexr_mte_domain", &deep_gemm::tilexr_mte_domain);
     m.def("_tilexr_dispatch_buffer", [](uint32_t rank, const std::vector<int64_t>& peers, int64_t bytes,
@@ -447,20 +465,38 @@ static void register_apis(py::module_& m) {
         return std::make_unique<SymmBuffer>(rank, peers, bytes, channels, include, combine_channels);
     });
     py::class_<SymmBuffer>(m, "SymmBuffer")
-        .def(py::init<uint32_t, uint32_t, const std::string&, int64_t, bool>(),
+        .def(py::init([](uint32_t rank, uint32_t world, const std::string& name, int64_t bytes,
+                        bool dispatch, const py::object& host_all_gather) {
+            return std::make_unique<SymmBuffer>(rank, world, name, bytes, dispatch, make_host_all_gather(host_all_gather));
+        }),
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"),
-             py::arg("dispatch_urma_write") = false)
+             py::arg("dispatch_urma_write") = false, py::arg("host_all_gather") = py::none())
         .def_readonly("buffer", &SymmBuffer::buffer)
         .def_readonly("combine_urma_rows", &SymmBuffer::combine_urma_rows)
         .def_readwrite("tilexr_combine_port_mode", &SymmBuffer::tilexr_combine_port_mode)
         .def_readonly("dispatch_urma_write", &SymmBuffer::dispatch_urma_write)
-        .def("prepare_combine_urma", &SymmBuffer::prepare_combine_urma,
-             py::arg("rank_hosts") = std::vector<uint32_t>{}, py::arg("port_mode") = 0)
+        .def("prepare_combine_urma", [](SymmBuffer& owner, const std::vector<uint32_t>& hosts, uint32_t ports,
+                                        const py::object& host_all_gather) {
+            return owner.prepare_combine_urma(hosts, ports, make_host_all_gather(host_all_gather));
+        }, py::arg("rank_hosts") = std::vector<uint32_t>{}, py::arg("port_mode") = 0,
+           py::arg("host_all_gather") = py::none())
         .def_property_readonly("combine_urma_info", [](const SymmBuffer& handle) {
-            TORCH_CHECK(handle.allocation->urma != nullptr, "Combine URMA channels are not prepared");
+            TORCH_CHECK(handle.allocation != nullptr and handle.allocation->urma != nullptr, "Native Combine URMA channels are not prepared");
             py::dict info;
             info["port_mode"] = handle.allocation->urma->port_mode;
             info["endpoint_widths"] = handle.allocation->urma->endpoint_widths;
+            info["queue_count"] = handle.allocation->urma->channels.size();
+            info["bootstrap_backend"] = handle.allocation->urma->host_bootstrap ? "host" : "hccl";
+            return info;
+        })
+        .def_property_readonly("dispatch_urma_info", [](const SymmBuffer& handle) {
+            TORCH_CHECK(handle.allocation != nullptr and handle.allocation->dispatch_urma != nullptr,
+                        "Native Dispatch URMA channels are not prepared");
+            py::dict info;
+            info["port_mode"] = handle.allocation->dispatch_urma->port_mode;
+            info["endpoint_widths"] = handle.allocation->dispatch_urma->endpoint_widths;
+            info["queue_count"] = handle.allocation->dispatch_urma->channels.size();
+            info["bootstrap_backend"] = handle.allocation->dispatch_urma->host_bootstrap ? "host" : "hccl";
             return info;
         })
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);

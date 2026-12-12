@@ -396,7 +396,8 @@ def test(local_rank, args):
     if getattr(args, 'comm_backend', 'hccl') == 'tilexr':
         from megamoe_tilexr_dispatch import test as test_tilexr
         return test_tilexr(local_rank, args)
-    if args.op_mode in ('no-combine', 'no-dispatch-combine'):
+    world = int(os.environ.get('WORLD_SIZE', '1')) * args.num_processes
+    if args.op_mode in ('no-combine', 'no-dispatch-combine') or (args.dispatch_urma_write and world in (8, 16)):
         from megamoe_tilexr_dispatch import test as test_staged
         return test_staged(local_rank, args)
     rank, num_ranks, group = init_dist(local_rank, args.num_processes)
@@ -696,7 +697,7 @@ if __name__ == '__main__':
     parser.add_argument('--num-correctness-tests', type=int, default=10,
                         help='full重复校验次数，0跳过；no-dispatch在同一输入上重复，默认10且至少3轮')
     parser.add_argument('--dispatch-urma-write', action='store_true',
-                        help='启用URMA WRITE Dispatch，默认关闭；原生EP64固定MTE Combine，TileXR EP16支持urma-v0')
+                        help='启用URMA WRITE Dispatch，默认关闭；原生EP8支持双URMA，原生EP64仍配MTE Combine')
     parser.add_argument('--dispatch-phase-dir', type=Path,
                         help='独立捕获phase：URMA设备细分事件；TileXR MTE投影原生GM timer，不改变正式timer开关')
     parser.add_argument('--skip-correctness', action='store_true')
@@ -728,8 +729,15 @@ if __name__ == '__main__':
     parser.add_argument('--tilexr-source', type=Path, help='TileXR PR268 源码目录，所有节点路径一致')
     parser.add_argument('--tilexr-install', type=Path, help='与当前 DeepGEMM 头文件匹配的 TileXR 安装目录')
     parser.add_argument('--tilexr-domain', type=int, default=40, help='TileXR 起始通信域，默认40，各配置递增')
-    parser.add_argument('--tilexr-rounds', type=int, default=3, help='TileXR 复用校验轮数，默认3，至少3')
+    parser.add_argument('--tilexr-rounds', type=int, default=3, help='TileXR及原生EP8 URMA复用校验轮数，默认3，至少3')
+    parser.add_argument('--native-control', choices=('hccl', 'host'), default='hccl',
+                        help='原生控制默认hccl；host用CPU Host bootstrap避免HCCL测试算子')
     args = parser.parse_args()
+    if args.native_control == 'host' and (args.comm_backend != 'hccl' or not args.dispatch_urma_write or args.op_mode != 'full'):
+        parser.error('--native-control host当前用于原生URMA Dispatch full')
+    if (args.comm_backend == 'hccl' and args.dispatch_urma_write and
+            int(os.environ.get('WORLD_SIZE', '1')) * args.num_processes in (8, 16) and args.tilexr_rounds < 3):
+        parser.error('原生EP8/16 URMA重复输出校验需要--tilexr-rounds至少3轮')
     if args.comm_backend == 'tilexr':
         from megamoe_tilexr import validate
         validate(args, parser)
@@ -760,7 +768,8 @@ if __name__ == '__main__':
     if args.dispatch_urma_write:
         if args.low_latency is not True:
             parser.error('--dispatch-urma-write requires --low-latency 1')
-        if args.profile_timer or (args.timer_dir is not None and args.comm_backend != 'tilexr'):
+        if args.profile_timer or (args.timer_dir is not None and args.comm_backend != 'tilexr' and
+                                 int(os.environ.get('WORLD_SIZE', '1')) * args.num_processes not in (8, 16)):
             parser.error('--dispatch-urma-write uses --dispatch-phase-dir in place of the native timer')
     elif args.dispatch_phase_dir is not None and args.comm_backend != 'tilexr':
         parser.error('--dispatch-phase-dir requires --dispatch-urma-write or --comm-backend tilexr')

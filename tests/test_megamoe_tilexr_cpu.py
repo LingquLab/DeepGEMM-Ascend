@@ -13,18 +13,30 @@ from unittest.mock import patch
 from types import SimpleNamespace
 from types import ModuleType
 
-from megamoe_tilexr import check_install, verify_dispatch_modes, dispatch_combine_policy, validate_topology, tilexr_combine_port_policy
+from megamoe_tilexr import (check_install, verify_dispatch_modes, dispatch_combine_policy,
+                            validate_topology, combine_urma_has_peer, tilexr_combine_port_policy)
 
 
 class TileXRContract(unittest.TestCase):
+    def test_native_ep8_rejects_insufficient_reuse_rounds_before_launch(self):
+        runner = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
+        for rounds in (1, 2):
+            with self.subTest(rounds=rounds):
+                result = subprocess.run([sys.executable, str(runner), '--hosts', 'unused-node',
+                    '--num-processes', '8', '--comm-backend', 'hccl', '--dispatch-urma-write',
+                    '--op-mode', 'full', '--LL', '1', '--tilexr-rounds', str(rounds)],
+                    text=True, capture_output=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('--tilexr-rounds至少3轮', result.stderr)
+
     def test_combine_port_policy_preserves_lane_counts_and_explicit_override(self):
-        for world, ports, mode, six, two in ((16,'auto',6,48,0),(16,'6',6,48,0),(16,'6+2',8,40,8),
+        for world, ports, mode, six, two in ((8,'auto',6,40,0),(8,'6',6,40,0),(16,'auto',6,48,0),(16,'6',6,48,0),(16,'6+2',8,40,8),
                                             (64,'auto',8,88,8),(64,'6',6,96,0),(64,'6+2',8,88,8)):
             with self.subTest(world=world,ports=ports):
                 policy=tilexr_combine_port_policy(world,ports)
                 self.assertEqual((policy['port_mode'],policy['six_port_qps'],policy['two_port_qps']),(mode,six,two))
                 self.assertEqual(policy['qp_count'],six+two)
-        for world, ports in ((8,'auto'),(32,'auto'),(16,'2')):
+        for world, ports in ((8,'6+2'),(32,'auto'),(16,'2')):
             with self.assertRaises(ValueError):tilexr_combine_port_policy(world,ports)
 
     def test_old_host_extension_is_rejected_before_creating_a_domain(self):
@@ -66,13 +78,57 @@ class TileXRContract(unittest.TestCase):
                 self.assertIn('check host list',result.stderr)
 
     def test_supported_topologies_and_transport_are_checked_before_domain_init(self):
-        for world, urma in ((8, False), (16, False), (16, True), (64, False), (64, True)):
+        for world, urma in ((8, False), (8, True), (16, False), (16, True), (64, False), (64, True)):
             with self.subTest(world=world, urma=urma):
                 validate_topology(world, 8, urma)
-        for world, local_ranks, urma in ((8, 8, True), (32, 8, False), (16, 4, False), (0, 8, False)):
+        for world, local_ranks, urma in ((32, 8, False), (16, 4, False), (0, 8, False)):
             with self.subTest(world=world, local_ranks=local_ranks, urma=urma):
                 with self.assertRaises(ValueError):
                     validate_topology(world, local_ranks, urma)
+
+    def test_native_ep16_full_urma_timer_reaches_host_resource_checks(self):
+        runner=Path(__file__).resolve().parents[1]/'scripts/run_megamoe_ep64.py'
+        result=subprocess.run([sys.executable,str(runner),'--comm-backend','hccl','--dispatch-urma-write',
+            '--combine-policy','urma-v0','--urma-ports','6','--op-mode','full','--LL','1',
+            '--timer','1','--clock-align','1','--hosts','same-node','same-node'],text=True,capture_output=True)
+        self.assertEqual(result.returncode,2)
+        self.assertIn('check host list',result.stderr)
+
+    def test_ep8_urma_transfers_to_seven_peers_for_both_backends(self):
+        for rank in range(8):
+            self.assertEqual([p for p in range(8) if combine_urma_has_peer(8, rank, p)],
+                             [p for p in range(8) if p != rank])
+            self.assertEqual([p for p in range(8) if combine_urma_has_peer(8, rank, p, native=True)],
+                             [p for p in range(8) if p != rank])
+        for world in (16, 64):
+            for rank in range(world):
+                expected = [p for p in range(world) if p // 8 != rank // 8]
+                self.assertEqual([p for p in range(world) if combine_urma_has_peer(world, rank, p)], expected)
+
+    def test_ep8_balanced_urma_result_cannot_pass_with_zero_transfers(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            node = root / 'node00'
+            node.mkdir()
+            args = SimpleNamespace(comm_backend='tilexr', hosts=['node0'], num_processes=8,
+                                   num_tokens=[32], tilexr_rounds=3, op_mode='full',
+                                   combine_policy='urma-v0', low_latency=True, routing='balanced')
+            for rank in range(8):
+                record = dict(rank=rank, world_size=8, tokens_per_rank=32, op_mode='full', rounds=3,
+                              dispatch='tilexr-udma-write', combine='tilexr-urma-v0', cleanup_completed=True,
+                              validation_control='tilexr-bootstrap', finite_output='PASS',
+                              repeated_output='PASS', expert_counts='PASS', mte_combine_reference='PASS',
+                              urma_rows=[168] + [0] * 31, urma_expected_rows=168,
+                              transport_info=dict(tilexr_combine_port_policy(8),
+                                  completion_policy='batch-ordered-cqe-sq-frontier', protocol_version=2))
+                (node / f'rank{rank:04d}_tilexr_dispatch.json').write_text(json.dumps([record]))
+            verify_dispatch_modes(args, root)
+            target = node / 'rank0000_tilexr_dispatch.json'
+            records = json.loads(target.read_text())
+            records[0].update(urma_rows=[0] * 32, urma_expected_rows=0)
+            target.write_text(json.dumps(records))
+            with self.assertRaisesRegex(RuntimeError, '阶段校验失败'):
+                verify_dispatch_modes(args, root)
 
     def test_host_reference_exchange_uses_exact_byte_length(self):
         import ctypes as ct

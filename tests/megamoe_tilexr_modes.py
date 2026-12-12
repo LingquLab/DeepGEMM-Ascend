@@ -180,8 +180,9 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
             local_counts = torch.bincount(routes.flatten(), minlength=e).to(torch.int32)
             all_counts = control.all_gather(local_counts)
             selection = slice(rank * (e // world), (rank + 1) * (e // world))
+            from megamoe_tilexr import combine_urma_has_peer
             expected_rows = sum(int(row[selection].sum()) for source, row in enumerate(all_counts)
-                                if source // 8 != rank // 8)
+                                if combine_urma_has_peer(world, rank, source, native=control.backend == 'hccl'))
             assert sum(rows) == expected_rows, (rank, rows, expected_rows)
         if measured:
             result = dict(op_mode=mode, executed_stages=list(phases), correctness='PASS',

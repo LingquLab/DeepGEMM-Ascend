@@ -119,14 +119,19 @@ def validate_topology(world, local_ranks, dispatch_urma):
     """在创建通信域之前拒绝当前kernel不支持的拓扑。"""
     if world not in (8, 16, 64) or local_ranks != 8:
         raise ValueError('TileXR统一阶段入口支持每机8卡的EP8/16/64')
-    if dispatch_urma and world not in (16, 64):
-        raise ValueError('TileXR URMA Dispatch支持EP16/64；单机EP8使用MTE')
+
+
+def combine_urma_has_peer(world, rank, peer, *, native=False):
+    """单机原生/TileXR均覆盖非自身peer，多机覆盖跨机peer。"""
+    return peer != rank and (world == 8 or peer // 8 != rank // 8)
 
 
 def tilexr_combine_port_policy(world, ports='auto'):
     """共享QP前缀与原生端口/AIV选择一致；不改变Combine后端auto策略。"""
-    if world not in (16, 64) or ports not in ('auto', '6', '6+2'):
-        raise ValueError('TileXR URMA Combine需要EP16/64与auto/6/6+2端口策略')
+    if world not in (8, 16, 64) or ports not in ('auto', '6', '6+2'):
+        raise ValueError('TileXR URMA Combine需要EP8/16/64与auto/6/6+2端口策略')
+    if world == 8 and ports == '6+2':
+        raise ValueError('EP8当前仅支持auto/6端口，6+2尚未验证')
     mixed = ports == '6+2' or (ports == 'auto' and world == 64)
     return dict(requested=ports, port_mode=8 if mixed else 6, qp_count=world + 32,
                 six_port_qps=world + (24 if mixed else 32), two_port_qps=8 if mixed else 0,
@@ -214,7 +219,7 @@ def verify_dispatch_modes(args, output):
             use_urma = dispatch_combine_policy(args, ((5120, 2304), 384, 6, tokens, 1, None, 10), world)
             if (record['rank'] != rank or record['world_size'] != world or record['tokens_per_rank'] != tokens or
                     record['op_mode'] != args.op_mode or record['rounds'] != args.tilexr_rounds or not record['cleanup_completed'] or
-                    record.get('validation_control') != ('hccl' if args.comm_backend == 'hccl' else 'tilexr-bootstrap') or
+                    record.get('validation_control') != (('native-host-bootstrap' if getattr(args, 'native_control', 'hccl') == 'host' else 'hccl') if args.comm_backend == 'hccl' else 'tilexr-bootstrap') or
                     record.get('combine') != (('native-urma-v0' if args.comm_backend == 'hccl' else 'tilexr-urma-v0') if use_urma else 'mte')):
                 raise RuntimeError(f'TileXR裁剪结果来源不一致: {path}')
             if args.comm_backend == 'tilexr' and use_urma:
@@ -224,10 +229,26 @@ def verify_dispatch_modes(args, output):
                         transport.get('completion_policy') != 'batch-ordered-cqe-sq-frontier' or
                         transport.get('protocol_version') != 2):
                     raise RuntimeError(f'TileXR端口或完成协议记录不匹配: {path}')
+            if getattr(args, 'dispatch_urma_write', False):
+                dispatch = 'native-urma-write' if args.comm_backend == 'hccl' else 'tilexr-udma-write'
+                if record.get('dispatch') != dispatch:
+                    raise RuntimeError(f'URMA Dispatch来源不匹配: {path}')
+                if args.comm_backend == 'hccl' and use_urma:
+                    transport = record.get('transport_info') or {}
+                    if (transport.get('port_mode') != 6 or transport.get('endpoint_widths') != [6] or
+                            transport.get('completion_policy') != 'batch-ordered-cqe-sq-frontier' or
+                            transport.get('native_dispatch', {}).get('endpoint_widths') != [6]):
+                        raise RuntimeError(f'原生双URMA端口或完成协议记录不匹配: {path}')
             if args.op_mode == 'full':
                 valid = all(record[k] == 'PASS' for k in ('finite_output', 'repeated_output', 'expert_counts'))
                 if use_urma:
                     valid &= record['mte_combine_reference'] == 'PASS'
+                    if world == 8:
+                        expected = record.get('urma_expected_rows')
+                        rows = record.get('urma_rows', [])
+                        valid &= isinstance(expected, int) and expected >= 0 and sum(rows) == expected
+                        if args.routing == 'balanced':
+                            valid &= expected is not None and expected > 0
             else:
                 samples = record['samples']
                 valid = record['correctness'] == 'PASS' and len(samples) == args.tilexr_rounds and all(

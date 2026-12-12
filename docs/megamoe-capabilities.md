@@ -22,7 +22,7 @@
 | 六种非full：URMA6、URMA6+2 | 06:07确认两种端口策略各六项全部通过，总进度12/12，参考一致、收尾确认 | 阶段配对已完成 |
 | URMA WRITE Dispatch参考 | 显式注册容量扩展后BS32有完成记录，BS1024发生507015、收尾未确认 | 失败保留，尚未验收；需继续定位并补证 |
 | 端口auto | 本轮正式配对显式指定6或6+2；BS32三组auto/phase补测已启动 | 等待独立验收，不从显式端口结果推断 |
-| 内部阶段计时 | 六BS/T1内部Combine包络记录核验通过：MTE四种含Combine模式、full URMA6/6+2及no-dispatch URMA6，两侧32rank×30轮 | 包含等待与重叠；细分Dispatch trace仍待补测 |
+| 内部阶段计时 | 六BS/T1内部Combine包络记录核验通过：MTE、URMA6、URMA6+2各四种含Combine模式，两侧共24窗口、32rank×30轮 | 包含等待与重叠；细分Dispatch trace仍待补测 |
 | clock0及其他路由 | 未纳入本轮固定clock1、balanced配置 | 不从16p历史或本轮其他配置扩大结论 |
 
 `every`继续关闭；LL0、RMSNorm及FP32输出不属于本阶段入口已支持范围，不将“不支持”填写为“未测通过”。32p仍须依据上述缺口逐项补齐，不能仅凭主矩阵完成宣布全能力矩阵完成。

@@ -6,6 +6,27 @@ from pathlib import Path
 import os
 
 
+def init_shared_qp_domain(library, domain, world, rank, workspace_bytes, comm):
+    """为 payload 和 clock mailbox 选择可覆盖的共享 QP 注册容量。"""
+    mib = 1 << 20
+    capacity_mib = max(2044, (workspace_bytes + mib - 1) // mib)
+    if capacity_mib > 4091:
+        raise ValueError('共享 QP workspace 加 4 MiB flag 区超过 uint32_t 注册长度上限')
+    if capacity_mib > 2044:
+        try:
+            initialize = library.TileXRCommInitRankWithSharedQpDomainSize
+        except AttributeError as error:
+            raise RuntimeError('共享 QP workspace 超过默认容量，需要支持显式容量的 TileXR SDK') from error
+        initialize.argtypes = [ct.c_int] * 4 + [ct.POINTER(ct.c_void_p)]
+        status = initialize(domain, capacity_mib, world, rank, ct.byref(comm))
+    else:
+        initialize = library.TileXRCommInitRankWithSharedQpDomain
+        initialize.argtypes = [ct.c_int] * 3 + [ct.POINTER(ct.c_void_p)]
+        status = initialize(domain, world, rank, ct.byref(comm))
+    return status, dict(workspace_bytes=workspace_bytes, data_capacity_mib=capacity_mib,
+                       registration_bytes=(capacity_mib + 4) * mib)
+
+
 class DispatchDomain:
     def __init__(self, group, prefix, include, config, domain, combine_urma, *, clock_align=False, lead_us=200000,
                  allocation_capacity=0, dispatch_urma=True, urma_ports='auto'):
@@ -18,7 +39,6 @@ class DispatchDomain:
         self.comm = ct.c_void_p()
         self.library = ct.CDLL(str(prefix / 'lib64/libtile-comm.so'), mode=ct.RTLD_GLOBAL)
         self.library.TileXRCommDestroy.argtypes = [ct.c_void_p]
-        self.library.TileXRCommInitRankWithSharedQpDomain.argtypes = [ct.c_int, ct.c_int, ct.c_int, ct.POINTER(ct.c_void_p)]
         self.group, self.handle = group, None
         self.combine_urma = combine_urma
         self.transport_info = None
@@ -45,7 +65,8 @@ class DispatchDomain:
         else:
             os.environ['TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT'] = str(min(16, group.size() + 32))
         try:
-            status = self.library.TileXRCommInitRankWithSharedQpDomain(domain, group.size(), group.rank(), ct.byref(self.comm))
+            status, self.registration_info = init_shared_qp_domain(
+                self.library, domain, group.size(), group.rank(), self.bytes, self.comm)
             if status: raise RuntimeError(f'TileXR shared QP domain init failed: {status}')
             from megamoe_tilexr_control import TileXRHostControl
             self.control = TileXRHostControl(self)
@@ -239,6 +260,7 @@ def test(local_rank, args, *, control_group=None, native_group=None):
                 record.update(instrumentation)
                 record['transport_info'] = transport_info
                 record['allocation_capacity'] = allocation_capacity
+                record['domain_registration'] = getattr(domain, 'registration_info', None)
                 record['workspace_progress_blocks'] = progress_blocks
                 records.append(record)
                 print(json.dumps(record), flush=True)
@@ -253,6 +275,7 @@ def test(local_rank, args, *, control_group=None, native_group=None):
             record.update(instrumentation)
             record['transport_info'] = transport_info
             record['allocation_capacity'] = allocation_capacity
+            record['domain_registration'] = getattr(domain, 'registration_info', None)
             record['workspace_progress_blocks'] = progress_blocks
             records.append(record)
             print(json.dumps(record), flush=True)

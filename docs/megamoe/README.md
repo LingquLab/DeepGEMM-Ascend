@@ -152,6 +152,16 @@ shared 分支只在模型配置启用时存在。非融合模式当前使用 BF1
 
 `--clock-align 0`时可用位置不产生校准或sleep，every仍不接受。目标step不存在时，不自动改为其他位置。例如combine-only的at-first对齐combine，而`--op-mode combine --align-mode dispatch`没有匹配目标。full/no-dispatch只有一个launch边界，开启对齐时只接受at-first，在该launch前对齐；不能通过Python参数在融合kernel内插入阶段屏障。校准不等于普通barrier，release验证失败会报错。
 
+### TileXR URMA Dispatch 的注册容量
+
+URMA Dispatch 的布局可能大于普通 MTE 布局。`--allocation-capacity` 同时影响各个
+BS 的预分配容量；布局和 clock mailbox 都必须落在同一有效注册区内，此外还需保留
+TileXR 的 4 MiB flag 区。超过默认 2044 MiB 数据区时，测试入口调用 SDK 的
+`TileXRCommInitRankWithSharedQpDomainSize`，按完整 workspace 向上取整到 MiB；
+旧 SDK 缺少该接口时明确报错，不继续建链。超过 4091 MiB 数据区会提前拒绝，
+因为当前 UDMA 注册长度为 `uint32_t`。这些容量检查不代替实际远端范围检查和实机校验。
+结果的 `domain_registration` 记录 workspace、数据区 MiB 数和含 flag 的注册字节数。
+
 ### no-dispatch 的准备与限制
 
 同步后的上游为 `baimangmang3/DeepGEMM-Ascend-public@c69b0da`，当前使用timer v4；本页归档的MTE/v3版16p/32p数据是rebase前历史实测；下面另列当前基线URMA v0的16p功能验证，不混用两批证据。

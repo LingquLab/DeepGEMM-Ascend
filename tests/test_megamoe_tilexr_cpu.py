@@ -17,6 +17,29 @@ from megamoe_tilexr import check_install, verify_dispatch_modes, dispatch_combin
 
 
 class TileXRContract(unittest.TestCase):
+    def test_shared_qp_registration_covers_workspace_and_mailboxes(self):
+        import ctypes as ct
+        from megamoe_tilexr_dispatch import init_shared_qp_domain
+        for workspace_bytes, capacity_mib in ((2044 << 20, 2044), ((2044 << 20) + 1, 2045),
+                                               (2451574784, 2339), (4091 << 20, 4091)):
+            with self.subTest(workspace_bytes=workspace_bytes):
+                legacy, sized = MagicMock(return_value=0), MagicMock(return_value=0)
+                library = SimpleNamespace(TileXRCommInitRankWithSharedQpDomain=legacy,
+                    TileXRCommInitRankWithSharedQpDomainSize=sized)
+                status, info = init_shared_qp_domain(library, 123, 32, 7, workspace_bytes, ct.c_void_p())
+                self.assertEqual(status, 0)
+                self.assertEqual(info['data_capacity_mib'], capacity_mib)
+                self.assertGreaterEqual(info['registration_bytes'], workspace_bytes + (4 << 20))
+                called, unused = (legacy, sized) if capacity_mib == 2044 else (sized, legacy)
+                self.assertEqual(called.call_count, 1)
+                unused.assert_not_called()
+                expected = (123, 32, 7) if capacity_mib == 2044 else (123, capacity_mib, 32, 7)
+                self.assertEqual(called.call_args.args[:-1], expected)
+        with self.assertRaisesRegex(RuntimeError, '显式容量'):
+            init_shared_qp_domain(SimpleNamespace(), 123, 32, 0, 2045 << 20, ct.c_void_p())
+        with self.assertRaisesRegex(ValueError, 'uint32_t'):
+            init_shared_qp_domain(SimpleNamespace(), 123, 64, 0, 4092 << 20, ct.c_void_p())
+
     def test_native_domain_preserves_explicit_urma_ports(self):
         import megamoe_domains
         for world, ports, mode, widths in ((16, 'auto', 0, [6]), (32, '6', 6, [6]),

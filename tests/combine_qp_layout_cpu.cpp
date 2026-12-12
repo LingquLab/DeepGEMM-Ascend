@@ -40,7 +40,7 @@ static void test_lanes_and_tables() {
 }
 
 static void test_tilexr_owner_qp_permutation() {
-    for (uint32_t world : {16u, 64u})
+    for (uint32_t world : {16u, 32u, 64u})
         for (uint32_t mode : {0u, 6u, 8u})
             for (uint32_t rank = 0; rank < world; ++rank) {
                 std::array<bool, 32> used{};
@@ -107,5 +107,7 @@ int main() {
     test_balanced_rows(16, 1024, 6);
     test_balanced_rows(16, 1024, 8);
     test_balanced_rows(32, 1024);
+    test_balanced_rows(32, 1024, 6);
+    test_balanced_rows(32, 1024, 8);
     test_balanced_rows(64, 256);
 }

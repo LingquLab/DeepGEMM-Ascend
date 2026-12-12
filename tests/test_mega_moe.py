@@ -696,7 +696,7 @@ if __name__ == '__main__':
     parser.add_argument('--num-correctness-tests', type=int, default=10,
                         help='full重复校验次数，0跳过；no-dispatch在同一输入上重复，默认10且至少3轮')
     parser.add_argument('--dispatch-urma-write', action='store_true',
-                        help='启用URMA WRITE Dispatch，默认关闭；原生EP64固定MTE Combine，TileXR EP16支持urma-v0')
+                        help='启用URMA WRITE Dispatch，默认关闭；原生EP64固定MTE Combine，TileXR EP16/32/64支持urma-v0')
     parser.add_argument('--dispatch-phase-dir', type=Path,
                         help='独立捕获phase：URMA设备细分事件；TileXR MTE投影原生GM timer，不改变正式timer开关')
     parser.add_argument('--skip-correctness', action='store_true')

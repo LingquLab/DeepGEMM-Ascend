@@ -117,17 +117,17 @@ def test(local_rank, args):
 
 def validate_topology(world, local_ranks, dispatch_urma):
     """在创建通信域之前拒绝当前kernel不支持的拓扑。"""
-    if world not in (8, 16, 64) or local_ranks != 8:
-        raise ValueError('TileXR统一阶段入口支持每机8卡的EP8/16/64')
-    if dispatch_urma and world not in (16, 64):
-        raise ValueError('TileXR URMA Dispatch支持EP16/64；单机EP8使用MTE')
+    if world not in (8, 16, 32, 64) or local_ranks != 8:
+        raise ValueError('TileXR统一阶段入口支持每机8卡的EP8/16/32/64')
+    if dispatch_urma and world not in (16, 32, 64):
+        raise ValueError('TileXR URMA Dispatch支持EP16/32/64；单机EP8使用MTE')
 
 
 def tilexr_combine_port_policy(world, ports='auto'):
     """共享QP前缀与原生端口/AIV选择一致；不改变Combine后端auto策略。"""
-    if world not in (16, 64) or ports not in ('auto', '6', '6+2'):
-        raise ValueError('TileXR URMA Combine需要EP16/64与auto/6/6+2端口策略')
-    mixed = ports == '6+2' or (ports == 'auto' and world == 64)
+    if world not in (16, 32, 64) or ports not in ('auto', '6', '6+2'):
+        raise ValueError('TileXR URMA Combine需要EP16/32/64与auto/6/6+2端口策略')
+    mixed = ports == '6+2' or (ports == 'auto' and world in (32, 64))
     return dict(requested=ports, port_mode=8 if mixed else 6, qp_count=world + 32,
                 six_port_qps=world + (24 if mixed else 32), two_port_qps=8 if mixed else 0,
                 endpoint_widths=[6, 2] if mixed else [6])

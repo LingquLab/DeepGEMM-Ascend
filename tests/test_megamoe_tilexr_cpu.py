@@ -25,7 +25,7 @@ class TileXRContract(unittest.TestCase):
                 policy=tilexr_combine_port_policy(world,ports)
                 self.assertEqual((policy['port_mode'],policy['six_port_qps'],policy['two_port_qps']),(mode,six,two))
                 self.assertEqual(policy['qp_count'],six+two)
-        for world, ports in ((8,'auto'),(24,'auto'),(16,'2')):
+        for world, ports in ((8,'auto'),(24,'auto'),(128,'auto'),(16,'2')):
             with self.assertRaises(ValueError):tilexr_combine_port_policy(world,ports)
 
     def test_old_host_extension_is_rejected_before_creating_a_domain(self):
@@ -68,10 +68,11 @@ class TileXRContract(unittest.TestCase):
 
     def test_supported_topologies_and_transport_are_checked_before_domain_init(self):
         for world, urma in ((8, False), (16, False), (16, True), (32, False), (32, True),
-                            (64, False), (64, True)):
+                            (64, False), (64, True), (128, False)):
             with self.subTest(world=world, urma=urma):
                 validate_topology(world, 8, urma)
-        for world, local_ranks, urma in ((8, 8, True), (24, 8, False), (16, 4, False), (0, 8, False)):
+        for world, local_ranks, urma in ((8, 8, True), (24, 8, False), (16, 4, False),
+                                        (0, 8, False), (1, 8, False), (256, 8, False), (128, 8, True)):
             with self.subTest(world=world, local_ranks=local_ranks, urma=urma):
                 with self.assertRaises(ValueError):
                     validate_topology(world, local_ranks, urma)

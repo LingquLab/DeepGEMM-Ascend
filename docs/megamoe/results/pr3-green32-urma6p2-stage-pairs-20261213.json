@@ -78,12 +78,10 @@
   "source_event_id": "green-348b1e09b70f4658a277420591d93d3f",
   "source_collected_utc": "2026-12-12T22:01:20.987907+00:00",
   "full_precision_location": "runs/pr3-pod2-urma-stage-matrix-20261213/1/execution/urma6p2/<mode>/mode-pair-summary.json（绿区）",
-  "completed_mode_pairs": 5,
+  "completed_mode_pairs": 6,
   "requested_mode_pairs": 6,
-  "all_requested_pairs_completed": false,
-  "pending_modes": [
-    "dispatch-combine"
-  ],
+  "all_requested_pairs_completed": true,
+  "pending_modes": [],
   "mode_pairs": [
     {
       "op_mode": "no-combine",
@@ -1089,12 +1087,236 @@
           "tilexr_vs_native_percent": -4.01
         }
       ]
+    },
+    {
+      "op_mode": "dispatch-combine",
+      "status": "PASS",
+      "native_entry": "new-native-stage-crop",
+      "validation_reference_agreement": true,
+      "all_windows_cleanup_confirmed": true,
+      "windows": [
+        {
+          "backend": "native",
+          "trial": "A1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-dispatch-combine-urma6p2-A1-80a2ffd513"
+        },
+        {
+          "backend": "tilexr",
+          "trial": "B1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-dispatch-combine-urma6p2-B1-69e5792e0a"
+        }
+      ],
+      "cases": [
+        {
+          "bs": 32,
+          "timer": 0,
+          "native": {
+            "p50": 64.499,
+            "p95": 65.496,
+            "max": 66.141
+          },
+          "tilexr": {
+            "p50": 61.444,
+            "p95": 62.821,
+            "max": 63.618
+          },
+          "tilexr_vs_native_percent": -4.74
+        },
+        {
+          "bs": 32,
+          "timer": 1,
+          "native": {
+            "p50": 71.606,
+            "p95": 72.644,
+            "max": 84.417
+          },
+          "tilexr": {
+            "p50": 63.632,
+            "p95": 64.805,
+            "max": 65.431
+          },
+          "tilexr_vs_native_percent": -11.14
+        },
+        {
+          "bs": 64,
+          "timer": 0,
+          "native": {
+            "p50": 74.805,
+            "p95": 76.411,
+            "max": 76.91
+          },
+          "tilexr": {
+            "p50": 73.656,
+            "p95": 75.021,
+            "max": 82.781
+          },
+          "tilexr_vs_native_percent": -1.54
+        },
+        {
+          "bs": 64,
+          "timer": 1,
+          "native": {
+            "p50": 81.232,
+            "p95": 82.907,
+            "max": 84.176
+          },
+          "tilexr": {
+            "p50": 75.649,
+            "p95": 77.837,
+            "max": 78.396
+          },
+          "tilexr_vs_native_percent": -6.87
+        },
+        {
+          "bs": 128,
+          "timer": 0,
+          "native": {
+            "p50": 104.282,
+            "p95": 106.613,
+            "max": 116.539
+          },
+          "tilexr": {
+            "p50": 102.943,
+            "p95": 104.277,
+            "max": 106.143
+          },
+          "tilexr_vs_native_percent": -1.28
+        },
+        {
+          "bs": 128,
+          "timer": 1,
+          "native": {
+            "p50": 111.178,
+            "p95": 113.617,
+            "max": 114.18
+          },
+          "tilexr": {
+            "p50": 104.923,
+            "p95": 108.013,
+            "max": 108.585
+          },
+          "tilexr_vs_native_percent": -5.63
+        },
+        {
+          "bs": 256,
+          "timer": 0,
+          "native": {
+            "p50": 174.265,
+            "p95": 179.112,
+            "max": 179.282
+          },
+          "tilexr": {
+            "p50": 167.897,
+            "p95": 171.8,
+            "max": 172.47
+          },
+          "tilexr_vs_native_percent": -3.65
+        },
+        {
+          "bs": 256,
+          "timer": 1,
+          "native": {
+            "p50": 179.009,
+            "p95": 185.343,
+            "max": 185.714
+          },
+          "tilexr": {
+            "p50": 170.918,
+            "p95": 174.31,
+            "max": 174.744
+          },
+          "tilexr_vs_native_percent": -4.52
+        },
+        {
+          "bs": 512,
+          "timer": 0,
+          "native": {
+            "p50": 309.283,
+            "p95": 319.025,
+            "max": 321.911
+          },
+          "tilexr": {
+            "p50": 308.539,
+            "p95": 321.982,
+            "max": 340.365
+          },
+          "tilexr_vs_native_percent": -0.24
+        },
+        {
+          "bs": 512,
+          "timer": 1,
+          "native": {
+            "p50": 312.825,
+            "p95": 319.885,
+            "max": 321.303
+          },
+          "tilexr": {
+            "p50": 309.277,
+            "p95": 325.569,
+            "max": 327.95
+          },
+          "tilexr_vs_native_percent": -1.13
+        },
+        {
+          "bs": 1024,
+          "timer": 0,
+          "native": {
+            "p50": 617.627,
+            "p95": 647.951,
+            "max": 657.978
+          },
+          "tilexr": {
+            "p50": 620.624,
+            "p95": 646.998,
+            "max": 650.593
+          },
+          "tilexr_vs_native_percent": 0.49
+        },
+        {
+          "bs": 1024,
+          "timer": 1,
+          "native": {
+            "p50": 622.616,
+            "p95": 647.393,
+            "max": 654.805
+          },
+          "tilexr": {
+            "p50": 627.75,
+            "p95": 658.908,
+            "max": 669.694
+          },
+          "tilexr_vs_native_percent": 0.82
+        }
+      ]
     }
   ],
   "all_windows_cleanup_confirmed": true,
   "validation_reference_agreement": true,
-  "dataset_scope": "URMA6+2五组已完成模式；不含运行中的dispatch-combine",
+  "dataset_scope": "URMA6+2六种非full模式全部展示精度数据；每组A1/B1配对，不是ABBA",
   "main_matrix_requested_pairs": 12,
-  "main_matrix_completed_pairs_at_latest_source": 11,
-  "status": "PARTIAL"
+  "main_matrix_completed_pairs_at_latest_source": 12,
+  "status": "PASS",
+  "latest_source_collected_utc": "2026-12-12T22:07:57.420549+00:00",
+  "source_exports": [
+    {
+      "task": "pr3-pod2-urma6p2-stage-performance-20261213/1",
+      "event_id": "green-348b1e09b70f4658a277420591d93d3f",
+      "collected_utc": "2026-12-12T22:01:20.987907+00:00",
+      "modes": [
+        "no-combine",
+        "no-dispatch",
+        "no-dispatch-combine",
+        "dispatch",
+        "combine"
+      ]
+    },
+    {
+      "task": "pr3-pod2-urma6p2-stage-performance-20261213/2",
+      "event_id": "green-8ec5aa37078149b99585761efde4cb5a",
+      "collected_utc": "2026-12-12T22:07:57.420549+00:00",
+      "modes": [
+        "dispatch-combine"
+      ]
+    }
+  ]
 }

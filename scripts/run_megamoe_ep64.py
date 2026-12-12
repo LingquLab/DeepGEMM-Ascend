@@ -461,7 +461,7 @@ def main():
     parser.add_argument('--comm-backend', choices=('hccl', 'tilexr'), default='hccl',
                         help='通信域后端，默认hccl；tilexr使用TileXR memory domain运行完整融合算子')
     parser.add_argument('--dispatch-urma-write', action='store_true',
-                        help='默认关闭；启用URMA WRITE Dispatch；TileXR支持EP8/16/64，原生对照支持单机8p full')
+                        help='默认关闭；启用URMA WRITE Dispatch；TileXR支持EP8/16/64，原生对照支持8p/16p full')
     parser.add_argument('--dispatch-phase-trace', action='store_true',
                         help='默认关闭；TileXR七模式独立phase捕获：URMA为设备细分事件，MTE为原生GM timer投影；不计入正式采样')
     parser.add_argument('--tilexr-source', type=Path, help='所有节点一致的TileXR PR268源码绝对路径')
@@ -472,10 +472,10 @@ def main():
     if args.timer_warmups < 0:
         parser.error('--timer-warmups必须非负')
     if args.dispatch_urma_write and args.comm_backend != 'tilexr' and (
-            len(args.hosts) != 1 or args.num_processes != 8 or args.op_mode != 'full'):
-        parser.error('原生URMA Dispatch对照当前仅支持单机8p full')
+            len(args.hosts) not in (1, 2) or args.num_processes != 8 or args.op_mode != 'full'):
+        parser.error('原生URMA Dispatch对照当前支持8p/16p full')
     if args.dispatch_urma_write and args.comm_backend == 'hccl' and args.tilexr_rounds < 3:
-        parser.error('原生EP8 URMA重复输出校验需要--tilexr-rounds至少3轮')
+        parser.error('原生EP8/16 URMA重复输出校验需要--tilexr-rounds至少3轮')
     if args.dispatch_phase_trace and args.comm_backend != 'tilexr':
         parser.error('--dispatch-phase-trace需要TileXR后端')
     if args.comm_backend == 'tilexr':

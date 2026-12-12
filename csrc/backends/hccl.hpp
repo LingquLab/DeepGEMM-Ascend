@@ -63,7 +63,7 @@ public:
         if (dispatch_urma == nullptr) {
             dispatch_urma = std::make_unique<UrmaChannels>(comm, buffer, num_bytes, rank_idx, num_ranks,
                                                            num_ranks - 1, memory_tag + "-dispatch",
-                                                           std::vector<uint32_t>{}, num_ranks == 8 ? 6 : 0, true);
+                                                           std::vector<uint32_t>{}, (num_ranks == 8 or num_ranks == 16) ? 6 : 0, true);
         }
     }
 

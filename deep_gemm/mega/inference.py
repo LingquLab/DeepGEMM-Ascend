@@ -24,7 +24,7 @@ class SymmBuffer:
     Use union_sync='v2' for an AIV1 drain, 'v3' for a rank-local barrier (default), 'v4' for fixed M-blocks,
     or 'v5' for bounded Combine lag with fixed M-blocks.
     All ranks must use the same mapping and mode. Views inherit both from their base.
-    EP8/64 可显式选择 dispatch_urma_write；EP8 也支持同时启用 URMA Combine。
+    EP8/16/64 可显式选择 dispatch_urma_write；EP8/16 也支持同时启用 URMA Combine。
     The default uses MTE Dispatch. A view inherits the Dispatch mode of its base.
     Data views borrow memory: keep a SymmBuffer owner alive until all accesses complete.
     Views become invalid when the last owner releases its lease, even if the views are retained
@@ -83,8 +83,8 @@ class SymmBuffer:
         self._union_sync_mode = sync_mode
         self._dispatch_urma_write = bool(dispatch_urma_write)
         if self._dispatch_urma_write:
-            if group.size() not in (8, 64):
-                raise ValueError('Dispatch URMA WRITE requires EP8/64')
+            if group.size() not in (8, 16, 64):
+                raise ValueError('Dispatch URMA WRITE requires EP8/16/64')
             if port_ids is not None:
                 raise ValueError('Dispatch URMA WRITE cannot use POD Union')
 
@@ -148,10 +148,10 @@ class SymmBuffer:
         ports为auto（原选择）、6或6+2；同一活动buffer不能改端口配置。
         """
         assert self.handle is not None
-        if self.dispatch_urma_write and self.group.size() != 8:
+        if self.dispatch_urma_write and self.group.size() not in (8, 16):
             raise ValueError('Dispatch URMA WRITE requires Combine MTE')
         if self.dispatch_urma_write and ports == '6+2':
-            raise ValueError('EP8 双URMA当前仅支持auto/6端口')
+            raise ValueError('EP8/16 原生双URMA当前仅支持auto/6端口')
         if ports not in ('auto', '6', '6+2'):
             raise ValueError('URMA ports 必须是 auto、6 或 6+2')
         rows = self.handle.prepare_combine_urma([] if rank_hosts is None else rank_hosts,
@@ -274,7 +274,7 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     Experimental EP8/16/32/64 LL calls can select `combine_urma=True` after collectively
     preparing channels on the buffer. All ranks must use the same backend.
     Buffers configured with union_port_ids require explicit low_latency=True.
-    Dispatch URMA WRITE 要求显式 low_latency=True；EP8 可配合 URMA Combine 和 timer。
+    Dispatch URMA WRITE 要求显式 low_latency=True；EP8/16 可配合 URMA Combine 和 timer。
     Its optional dispatch_phase_trace uses the shape returned by
     _C.get_dispatch_phase_trace_shape(record_capacity) and the torch.int64 dtype.
     `before_launch` runs after JIT compilation and immediately before the fused
@@ -289,9 +289,9 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     if sym_buffer.dispatch_urma_write:
         if low_latency is not True:
             raise ValueError('Dispatch URMA WRITE requires low_latency=True')
-        if combine_urma and sym_buffer.group.size() != 8:
+        if combine_urma and sym_buffer.group.size() not in (8, 16):
             raise ValueError('Dispatch URMA WRITE requires Combine MTE')
-        if timer is not None and sym_buffer.group.size() != 8:
+        if timer is not None and sym_buffer.group.size() not in (8, 16):
             raise ValueError('Dispatch URMA WRITE uses dispatch_phase_trace in place of timer')
     elif dispatch_phase_trace is not None:
         raise ValueError('dispatch_phase_trace requires Dispatch URMA WRITE')

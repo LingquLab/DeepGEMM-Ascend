@@ -102,8 +102,8 @@ struct SymmBuffer {
     SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes,
                bool dispatch_urma_write = false): dispatch_urma_write(dispatch_urma_write) {
         DJ_HOST_ASSERT(num_bytes > 0 and num_ranks > 0 and rank_idx < num_ranks);
-        DJ_HOST_ASSERT(not dispatch_urma_write or num_ranks == 8 or num_ranks == 2 * kNumAICores,
-                       "Native Dispatch URMA requires EP8/64");
+        DJ_HOST_ASSERT(not dispatch_urma_write or num_ranks == 8 or num_ranks == 16 or num_ranks == 2 * kNumAICores,
+                       "Native Dispatch URMA requires EP8/16/64");
         allocation = HCCLSymmetricBuffer::acquire(hccl_group_name, rank_idx, num_ranks, num_bytes);
         if (dispatch_urma_write)
             allocation->init_dispatch_urma();
@@ -120,8 +120,8 @@ struct SymmBuffer {
     }
 
     torch::Tensor prepare_combine_urma(const std::vector<uint32_t>& rank_hosts, uint32_t port_mode = 0) {
-        DJ_HOST_ASSERT(not dispatch_urma_write or buffer_ptrs.size() == 8,
-                       "Native dual URMA currently requires EP8");
+        DJ_HOST_ASSERT(not dispatch_urma_write or buffer_ptrs.size() == 8 or buffer_ptrs.size() == 16,
+                       "Native dual URMA currently requires EP8/16");
         DJ_HOST_ASSERT(allocation != nullptr, "TileXR memory-only domains do not own native Hcomm queues");
         const auto num_ranks = static_cast<uint32_t>(buffer_ptrs.size());
         DJ_HOST_ASSERT(layout::supports_combine_urma(num_ranks), "Combine URMA does not support EP{}", num_ranks);
@@ -291,10 +291,10 @@ static void fp8_fp4_mega_moe(
                                    (not dispatch or handle.tilexr_channels != nullptr)),
                 "裁剪模式要求原生MTE或TileXR工作区、LL1且关闭POD Union");
     DJ_HOST_ASSERT(not dispatch or (low_latency.value_or(false) and
-                                   (not combine_urma or handle.tilexr_combine_channels != nullptr or num_ranks == 8) and
+                                   (not combine_urma or handle.tilexr_combine_channels != nullptr or num_ranks == 8 or num_ranks == 16) and
                                    pod_union_sync == 0 and
-                                   (not timer.has_value() or handle.tilexr_channels != nullptr or num_ranks == 8)),
-                   "Dispatch URMA requires LL1 and no POD Union; native dual URMA/timer requires EP8");
+                                   (not timer.has_value() or handle.tilexr_channels != nullptr or num_ranks == 8 or num_ranks == 16)),
+                   "Dispatch URMA requires LL1 and no POD Union; native dual URMA/timer requires EP8/16");
     DJ_HOST_ASSERT(dispatch or not dispatch_phase_trace.has_value(), "dispatch_phase_trace requires Dispatch URMA");
     const auto workspace = dispatch ? requested : handle.get_workspace(requested.config);
     const auto dispatch_workspace = dispatch ? std::optional{handle.get_dispatch_workspace(requested.config)} : std::nullopt;

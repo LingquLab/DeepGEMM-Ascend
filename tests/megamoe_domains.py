@@ -100,6 +100,7 @@ class NativeDomain:
         import deep_gemm
         import torch.distributed as dist
         self.group, self.combine_urma = group, combine_urma
+        self.transport_info = None
         self.owns_hccl = hccl_group is None
         self.hccl = dist.new_group(backend='hccl') if self.owns_hccl else hccl_group
         from megamoe_tilexr_control import NativeControl
@@ -127,11 +128,13 @@ class NativeDomain:
                 self.transport_info = dict(requested=urma_ports, port_mode=policy['port_mode'],
                     endpoint_widths=info['endpoint_widths'], completion_policy='batch-ordered-cqe-sq-frontier',
                     protocol_version=2, native_combine=info)
-                if dispatch_urma:
-                    dispatch_info = self.handle.dispatch_urma_info
-                    if dispatch_info['endpoint_widths'] != [6]:
-                        raise RuntimeError(f'原生Dispatch实际端口不匹配: {dispatch_info}')
-                    self.transport_info['native_dispatch'] = dispatch_info
+            if dispatch_urma:
+                dispatch_info = self.handle.dispatch_urma_info
+                if dispatch_info['endpoint_widths'] != [6]:
+                    raise RuntimeError(f'原生Dispatch实际端口不匹配: {dispatch_info}')
+                if self.transport_info is None:
+                    self.transport_info = {}
+                self.transport_info['native_dispatch'] = dispatch_info
             if clock_align:
                 from deep_gemm.mega.clock_align import ClockAlign
                 self.clock = ClockAlign(self.hccl, lead_us)

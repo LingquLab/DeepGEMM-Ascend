@@ -86,6 +86,14 @@ class TileXRContract(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     validate_topology(world, local_ranks, urma)
 
+    def test_native_ep16_full_urma_timer_reaches_host_resource_checks(self):
+        runner=Path(__file__).resolve().parents[1]/'scripts/run_megamoe_ep64.py'
+        result=subprocess.run([sys.executable,str(runner),'--comm-backend','hccl','--dispatch-urma-write',
+            '--combine-policy','urma-v0','--urma-ports','6','--op-mode','full','--LL','1',
+            '--timer','1','--clock-align','1','--hosts','same-node','same-node'],text=True,capture_output=True)
+        self.assertEqual(result.returncode,2)
+        self.assertIn('check host list',result.stderr)
+
     def test_ep8_urma_transfers_to_seven_peers_for_both_backends(self):
         for rank in range(8):
             self.assertEqual([p for p in range(8) if combine_urma_has_peer(8, rank, p)],

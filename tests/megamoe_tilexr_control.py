@@ -101,14 +101,12 @@ class NativeHostControl(TileXRHostControl):
         self.sequence = 0
 
     def gather_bytes(self, payload):
-        from datetime import timedelta
         prefix = f'deepgemm-native-host/{self.sequence}'
         self.sequence += 1
         rank = self.group.rank()
         self.store.set(f'{prefix}/{rank}/size', str(len(payload)))
         sizes = [f'{prefix}/{r}/size' for r in range(self.world)]
-        self.store.wait(sizes, timedelta(seconds=180))
-        raw_widths = [self.store.get(key) for key in sizes]
+        raw_widths = self.store.multi_get(sizes)
         if any(not value.isdigit() for value in raw_widths):
             raise RuntimeError(f'Native Host bootstrap invalid size at {prefix}, rank {rank}: {raw_widths!r}')
         widths = [int(value) for value in raw_widths]
@@ -116,8 +114,10 @@ class NativeHostControl(TileXRHostControl):
             raise ValueError(f'Native Host bootstrap byte widths differ: {widths}')
         self.store.set(f'{prefix}/{rank}/data', payload)
         keys = [f'{prefix}/{r}/data' for r in range(self.world)]
-        self.store.wait(keys, timedelta(seconds=180))
-        return b''.join(self.store.get(key) for key in keys)
+        values = self.store.multi_get(keys)
+        if any(len(value) != len(payload) for value in values):
+            raise RuntimeError(f'Native Host bootstrap invalid payload at {prefix}, rank {rank}')
+        return b''.join(values)
 
     def finish(self):
         """最后一次Store操作：rank0等所有客户端结束后才允许关闭服务端。"""

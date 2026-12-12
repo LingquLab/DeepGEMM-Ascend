@@ -26,6 +26,9 @@ class PeerStore:
             return self.local[key]
         return str(len(self.peer)).encode() if key.endswith('/size') else self.peer
 
+    def multi_get(self, keys):
+        return [self.get(key) for key in keys]
+
 
 class NativeHostBootstrapTest(unittest.TestCase):
     def test_native_host_cli_reaches_resource_checks(self):

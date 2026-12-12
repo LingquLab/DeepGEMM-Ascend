@@ -278,3 +278,5 @@ def test(local_rank, args, *, control_group=None, native_group=None, native_host
             dist.destroy_process_group(native_group)
         if owns_group:
             dist.destroy_process_group(group)
+            if native_host_control is not None:
+                native_host_control.finish()

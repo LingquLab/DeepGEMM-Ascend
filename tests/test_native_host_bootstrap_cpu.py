@@ -47,6 +47,13 @@ class NativeHostBootstrapTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'byte widths'):
             control.gather_bytes(b'xx')
 
+    def test_finish_keeps_server_until_all_client_work_is_done(self):
+        for rank in (0, 1):
+            store = SimpleNamespace(set=Mock(), wait=Mock())
+            NativeHostControl(RankInfo(rank, 2), store).finish()
+            store.set.assert_called_once_with(f'deepgemm-native-host/finished/{rank}', '1')
+            self.assertEqual(store.wait.call_count, int(rank == 0))
+
     def modules(self, version=1):
         torch = ModuleType('torch'); torch.__path__ = []
         dist = ModuleType('torch.distributed'); torch.distributed = dist

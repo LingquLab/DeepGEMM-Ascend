@@ -119,6 +119,14 @@ class NativeHostControl(TileXRHostControl):
         self.store.wait(keys, timedelta(seconds=180))
         return b''.join(self.store.get(key) for key in keys)
 
+    def finish(self):
+        """最后一次Store操作：rank0等所有客户端结束后才允许关闭服务端。"""
+        from datetime import timedelta
+        prefix = 'deepgemm-native-host/finished'
+        self.store.set(f'{prefix}/{self.group.rank()}', '1')
+        if self.group.rank() == 0:
+            self.store.wait([f'{prefix}/{rank}' for rank in range(self.world)], timedelta(seconds=180))
+
 
 def initialize_native_group(rank, world, address, port, *, host_control=False):
     import torch

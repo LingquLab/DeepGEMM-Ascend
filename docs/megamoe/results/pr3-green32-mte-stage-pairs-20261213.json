@@ -1,0 +1,873 @@
+{
+  "status": "PASS",
+  "source_task": "pr3-green32-stage-performance-collected-20261213/1",
+  "source_collected_utc": "2026-12-12T19:32:09.261447+00:00",
+  "green_artifact": "collected-stage-performance.json",
+  "world_size": 32,
+  "hosts": [
+    "7.248.102.65",
+    "7.248.102.66",
+    "7.248.102.67",
+    "7.248.102.68"
+  ],
+  "devices_per_host": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "transport": "mte",
+  "candidate": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
+  "wheel_sha256": "72d1d44a36522a2a115386644c90f4f99a50f17f6554eba6e2643f4d1a6266b5",
+  "test_source_commit": "5823b5e2dfb9c806d015c49d8db3f0d24242cbe1",
+  "sdk_commit": "365cb557d05ffa9d94e5d04b41596d08a3df0385",
+  "worker_sha256": "439e2e37ed93a5a0cea2e63517d50109ec5515904b0c5206b408746ea5f7da53",
+  "clock": 1,
+  "align_mode": "at-first",
+  "lead_us": 200000,
+  "warmups": 10,
+  "iterations_per_side": 30,
+  "window_order": [
+    "native A1",
+    "tilexr B1"
+  ],
+  "statistics": "每轮32rank最慢耗时的P50/P95/Max",
+  "unit": "us",
+  "duration_decimal_places": 3,
+  "percent_decimal_places": 2,
+  "full_precision_location": "runs/<task_id>/<iteration>/execution/mode-pair-summary.json（绿区）；原始rank样本见windows中的control_dir",
+  "all_windows_cleanup_confirmed": true,
+  "validation_reference_agreement": true,
+  "mode_pairs": [
+    {
+      "op_mode": "no-combine",
+      "native_entry": "new-native-stage-crop",
+      "task_iteration": 2,
+      "windows": [
+        {
+          "backend": "native",
+          "trial": "A1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-combine-mte-A1-293702aeb0"
+        },
+        {
+          "backend": "tilexr",
+          "trial": "B1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-combine-mte-B1-c5330c4ada"
+        }
+      ],
+      "cases": [
+        {
+          "bs": 32,
+          "timer": 0,
+          "native": {
+            "p50": 102.93,
+            "p95": 105.641,
+            "max": 108.181
+          },
+          "tilexr": {
+            "p50": 103.519,
+            "p95": 105.887,
+            "max": 106.074
+          },
+          "tilexr_vs_native_percent": 0.57
+        },
+        {
+          "bs": 32,
+          "timer": 1,
+          "native": {
+            "p50": 105.141,
+            "p95": 106.054,
+            "max": 110.1
+          },
+          "tilexr": {
+            "p50": 105.222,
+            "p95": 106.443,
+            "max": 107.553
+          },
+          "tilexr_vs_native_percent": 0.08
+        },
+        {
+          "bs": 64,
+          "timer": 0,
+          "native": {
+            "p50": 105.962,
+            "p95": 106.735,
+            "max": 111.347
+          },
+          "tilexr": {
+            "p50": 105.705,
+            "p95": 108.905,
+            "max": 111.02
+          },
+          "tilexr_vs_native_percent": -0.24
+        },
+        {
+          "bs": 64,
+          "timer": 1,
+          "native": {
+            "p50": 109.091,
+            "p95": 109.707,
+            "max": 112.625
+          },
+          "tilexr": {
+            "p50": 108.208,
+            "p95": 108.669,
+            "max": 113.153
+          },
+          "tilexr_vs_native_percent": -0.81
+        },
+        {
+          "bs": 128,
+          "timer": 0,
+          "native": {
+            "p50": 117.903,
+            "p95": 119.505,
+            "max": 119.804
+          },
+          "tilexr": {
+            "p50": 113.798,
+            "p95": 115.486,
+            "max": 115.693
+          },
+          "tilexr_vs_native_percent": -3.48
+        },
+        {
+          "bs": 128,
+          "timer": 1,
+          "native": {
+            "p50": 121.373,
+            "p95": 123.225,
+            "max": 123.477
+          },
+          "tilexr": {
+            "p50": 118.886,
+            "p95": 119.983,
+            "max": 121.336
+          },
+          "tilexr_vs_native_percent": -2.05
+        },
+        {
+          "bs": 256,
+          "timer": 0,
+          "native": {
+            "p50": 180.119,
+            "p95": 183.282,
+            "max": 185.49
+          },
+          "tilexr": {
+            "p50": 172.323,
+            "p95": 176.186,
+            "max": 177.155
+          },
+          "tilexr_vs_native_percent": -4.33
+        },
+        {
+          "bs": 256,
+          "timer": 1,
+          "native": {
+            "p50": 182.111,
+            "p95": 185.335,
+            "max": 186.233
+          },
+          "tilexr": {
+            "p50": 175.126,
+            "p95": 176.856,
+            "max": 177.324
+          },
+          "tilexr_vs_native_percent": -3.84
+        },
+        {
+          "bs": 512,
+          "timer": 0,
+          "native": {
+            "p50": 333.35,
+            "p95": 337.827,
+            "max": 342.728
+          },
+          "tilexr": {
+            "p50": 314.091,
+            "p95": 326.038,
+            "max": 328.472
+          },
+          "tilexr_vs_native_percent": -5.78
+        },
+        {
+          "bs": 512,
+          "timer": 1,
+          "native": {
+            "p50": 336.024,
+            "p95": 343.073,
+            "max": 363.26
+          },
+          "tilexr": {
+            "p50": 317.573,
+            "p95": 327.282,
+            "max": 328.489
+          },
+          "tilexr_vs_native_percent": -5.49
+        },
+        {
+          "bs": 1024,
+          "timer": 0,
+          "native": {
+            "p50": 657.178,
+            "p95": 666.172,
+            "max": 676.233
+          },
+          "tilexr": {
+            "p50": 616.649,
+            "p95": 619.658,
+            "max": 623.65
+          },
+          "tilexr_vs_native_percent": -6.17
+        },
+        {
+          "bs": 1024,
+          "timer": 1,
+          "native": {
+            "p50": 658.903,
+            "p95": 666.718,
+            "max": 668.023
+          },
+          "tilexr": {
+            "p50": 619.748,
+            "p95": 630.005,
+            "max": 641.555
+          },
+          "tilexr_vs_native_percent": -5.94
+        }
+      ]
+    },
+    {
+      "op_mode": "no-dispatch",
+      "native_entry": "existing-native-no-dispatch-api",
+      "task_iteration": 1,
+      "windows": [
+        {
+          "backend": "native",
+          "trial": "A1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-dispatch-mte-A1-5ec181b8cf"
+        },
+        {
+          "backend": "tilexr",
+          "trial": "B1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-dispatch-mte-B1-1742478133"
+        }
+      ],
+      "cases": [
+        {
+          "bs": 32,
+          "timer": 0,
+          "native": {
+            "p50": 108.351,
+            "p95": 109.078,
+            "max": 110.924
+          },
+          "tilexr": {
+            "p50": 107.147,
+            "p95": 109.338,
+            "max": 110.917
+          },
+          "tilexr_vs_native_percent": -1.11
+        },
+        {
+          "bs": 32,
+          "timer": 1,
+          "native": {
+            "p50": 110.346,
+            "p95": 112.034,
+            "max": 113.122
+          },
+          "tilexr": {
+            "p50": 109.652,
+            "p95": 111.875,
+            "max": 113.929
+          },
+          "tilexr_vs_native_percent": -0.63
+        },
+        {
+          "bs": 64,
+          "timer": 0,
+          "native": {
+            "p50": 109.555,
+            "p95": 111.66,
+            "max": 112.061
+          },
+          "tilexr": {
+            "p50": 111.427,
+            "p95": 112.976,
+            "max": 113.535
+          },
+          "tilexr_vs_native_percent": 1.71
+        },
+        {
+          "bs": 64,
+          "timer": 1,
+          "native": {
+            "p50": 114.309,
+            "p95": 116.666,
+            "max": 117.299
+          },
+          "tilexr": {
+            "p50": 114.232,
+            "p95": 117.228,
+            "max": 117.945
+          },
+          "tilexr_vs_native_percent": -0.07
+        },
+        {
+          "bs": 128,
+          "timer": 0,
+          "native": {
+            "p50": 128.247,
+            "p95": 140.682,
+            "max": 142.86
+          },
+          "tilexr": {
+            "p50": 131.559,
+            "p95": 141.557,
+            "max": 143.864
+          },
+          "tilexr_vs_native_percent": 2.58
+        },
+        {
+          "bs": 128,
+          "timer": 1,
+          "native": {
+            "p50": 136.602,
+            "p95": 146.234,
+            "max": 152.598
+          },
+          "tilexr": {
+            "p50": 136.65,
+            "p95": 151.606,
+            "max": 152.83
+          },
+          "tilexr_vs_native_percent": 0.03
+        },
+        {
+          "bs": 256,
+          "timer": 0,
+          "native": {
+            "p50": 210.897,
+            "p95": 230.02,
+            "max": 243.12
+          },
+          "tilexr": {
+            "p50": 205.814,
+            "p95": 232.631,
+            "max": 233.706
+          },
+          "tilexr_vs_native_percent": -2.41
+        },
+        {
+          "bs": 256,
+          "timer": 1,
+          "native": {
+            "p50": 214.369,
+            "p95": 240.01,
+            "max": 246.317
+          },
+          "tilexr": {
+            "p50": 211.168,
+            "p95": 234.213,
+            "max": 237.836
+          },
+          "tilexr_vs_native_percent": -1.49
+        },
+        {
+          "bs": 512,
+          "timer": 0,
+          "native": {
+            "p50": 407.018,
+            "p95": 415.152,
+            "max": 418.354
+          },
+          "tilexr": {
+            "p50": 390.58,
+            "p95": 429.907,
+            "max": 440.03
+          },
+          "tilexr_vs_native_percent": -4.04
+        },
+        {
+          "bs": 512,
+          "timer": 1,
+          "native": {
+            "p50": 409.899,
+            "p95": 448.78,
+            "max": 467.576
+          },
+          "tilexr": {
+            "p50": 393.806,
+            "p95": 433.365,
+            "max": 454.886
+          },
+          "tilexr_vs_native_percent": -3.93
+        },
+        {
+          "bs": 1024,
+          "timer": 0,
+          "native": {
+            "p50": 722.565,
+            "p95": 729.109,
+            "max": 732.118
+          },
+          "tilexr": {
+            "p50": 677.979,
+            "p95": 689.213,
+            "max": 691.568
+          },
+          "tilexr_vs_native_percent": -6.17
+        },
+        {
+          "bs": 1024,
+          "timer": 1,
+          "native": {
+            "p50": 724.123,
+            "p95": 732.678,
+            "max": 756.883
+          },
+          "tilexr": {
+            "p50": 682.429,
+            "p95": 707.796,
+            "max": 723.869
+          },
+          "tilexr_vs_native_percent": -5.76
+        }
+      ]
+    },
+    {
+      "op_mode": "no-dispatch-combine",
+      "native_entry": "new-native-stage-crop",
+      "task_iteration": 1,
+      "windows": [
+        {
+          "backend": "native",
+          "trial": "A1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-dispatch-combine-mte-A1-f3d5f9a544"
+        },
+        {
+          "backend": "tilexr",
+          "trial": "B1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-dispatch-combine-mte-B1-a86923ab35"
+        }
+      ],
+      "cases": [
+        {
+          "bs": 32,
+          "timer": 0,
+          "native": {
+            "p50": 101.909,
+            "p95": 105.547,
+            "max": 105.796
+          },
+          "tilexr": {
+            "p50": 101.905,
+            "p95": 102.695,
+            "max": 102.864
+          },
+          "tilexr_vs_native_percent": 0.0
+        },
+        {
+          "bs": 32,
+          "timer": 1,
+          "native": {
+            "p50": 104.121,
+            "p95": 108.045,
+            "max": 109.467
+          },
+          "tilexr": {
+            "p50": 103.67,
+            "p95": 104.338,
+            "max": 104.451
+          },
+          "tilexr_vs_native_percent": -0.43
+        },
+        {
+          "bs": 64,
+          "timer": 0,
+          "native": {
+            "p50": 103.795,
+            "p95": 105.097,
+            "max": 107.33
+          },
+          "tilexr": {
+            "p50": 103.703,
+            "p95": 104.979,
+            "max": 108.416
+          },
+          "tilexr_vs_native_percent": -0.09
+        },
+        {
+          "bs": 64,
+          "timer": 1,
+          "native": {
+            "p50": 106.914,
+            "p95": 109.555,
+            "max": 112.489
+          },
+          "tilexr": {
+            "p50": 106.983,
+            "p95": 107.547,
+            "max": 108.284
+          },
+          "tilexr_vs_native_percent": 0.06
+        },
+        {
+          "bs": 128,
+          "timer": 0,
+          "native": {
+            "p50": 110.803,
+            "p95": 111.395,
+            "max": 112.877
+          },
+          "tilexr": {
+            "p50": 110.003,
+            "p95": 110.476,
+            "max": 110.669
+          },
+          "tilexr_vs_native_percent": -0.72
+        },
+        {
+          "bs": 128,
+          "timer": 1,
+          "native": {
+            "p50": 118.174,
+            "p95": 118.617,
+            "max": 118.673
+          },
+          "tilexr": {
+            "p50": 117.742,
+            "p95": 118.18,
+            "max": 118.356
+          },
+          "tilexr_vs_native_percent": -0.37
+        },
+        {
+          "bs": 256,
+          "timer": 0,
+          "native": {
+            "p50": 172.107,
+            "p95": 175.322,
+            "max": 176.909
+          },
+          "tilexr": {
+            "p50": 171.994,
+            "p95": 173.0,
+            "max": 174.376
+          },
+          "tilexr_vs_native_percent": -0.07
+        },
+        {
+          "bs": 256,
+          "timer": 1,
+          "native": {
+            "p50": 173.921,
+            "p95": 178.719,
+            "max": 179.308
+          },
+          "tilexr": {
+            "p50": 174.456,
+            "p95": 175.35,
+            "max": 178.269
+          },
+          "tilexr_vs_native_percent": 0.31
+        },
+        {
+          "bs": 512,
+          "timer": 0,
+          "native": {
+            "p50": 309.517,
+            "p95": 310.197,
+            "max": 310.661
+          },
+          "tilexr": {
+            "p50": 309.922,
+            "p95": 311.741,
+            "max": 312.867
+          },
+          "tilexr_vs_native_percent": 0.13
+        },
+        {
+          "bs": 512,
+          "timer": 1,
+          "native": {
+            "p50": 312.561,
+            "p95": 314.625,
+            "max": 316.647
+          },
+          "tilexr": {
+            "p50": 312.513,
+            "p95": 313.586,
+            "max": 316.984
+          },
+          "tilexr_vs_native_percent": -0.02
+        },
+        {
+          "bs": 1024,
+          "timer": 0,
+          "native": {
+            "p50": 611.186,
+            "p95": 613.841,
+            "max": 615.418
+          },
+          "tilexr": {
+            "p50": 611.073,
+            "p95": 615.288,
+            "max": 615.861
+          },
+          "tilexr_vs_native_percent": -0.02
+        },
+        {
+          "bs": 1024,
+          "timer": 1,
+          "native": {
+            "p50": 614.471,
+            "p95": 618.546,
+            "max": 619.497
+          },
+          "tilexr": {
+            "p50": 614.614,
+            "p95": 616.33,
+            "max": 617.017
+          },
+          "tilexr_vs_native_percent": 0.02
+        }
+      ]
+    },
+    {
+      "op_mode": "dispatch",
+      "native_entry": "new-native-stage-crop",
+      "task_iteration": 1,
+      "windows": [
+        {
+          "backend": "native",
+          "trial": "A1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-dispatch-mte-A1-3c9b4ef387"
+        },
+        {
+          "backend": "tilexr",
+          "trial": "B1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-dispatch-mte-B1-f7d55af10a"
+        }
+      ],
+      "cases": [
+        {
+          "bs": 32,
+          "timer": 0,
+          "native": {
+            "p50": 34.114,
+            "p95": 35.151,
+            "max": 35.403
+          },
+          "tilexr": {
+            "p50": 34.684,
+            "p95": 35.463,
+            "max": 35.579
+          },
+          "tilexr_vs_native_percent": 1.67
+        },
+        {
+          "bs": 32,
+          "timer": 1,
+          "native": {
+            "p50": 36.751,
+            "p95": 37.911,
+            "max": 38.09
+          },
+          "tilexr": {
+            "p50": 36.814,
+            "p95": 37.674,
+            "max": 37.732
+          },
+          "tilexr_vs_native_percent": 0.17
+        },
+        {
+          "bs": 64,
+          "timer": 0,
+          "native": {
+            "p50": 39.449,
+            "p95": 40.724,
+            "max": 41.134
+          },
+          "tilexr": {
+            "p50": 38.313,
+            "p95": 39.685,
+            "max": 40.878
+          },
+          "tilexr_vs_native_percent": -2.88
+        },
+        {
+          "bs": 64,
+          "timer": 1,
+          "native": {
+            "p50": 41.454,
+            "p95": 42.526,
+            "max": 42.736
+          },
+          "tilexr": {
+            "p50": 40.136,
+            "p95": 40.893,
+            "max": 41.698
+          },
+          "tilexr_vs_native_percent": -3.18
+        },
+        {
+          "bs": 128,
+          "timer": 0,
+          "native": {
+            "p50": 58.163,
+            "p95": 59.852,
+            "max": 60.919
+          },
+          "tilexr": {
+            "p50": 47.65,
+            "p95": 53.172,
+            "max": 54.681
+          },
+          "tilexr_vs_native_percent": -18.08
+        },
+        {
+          "bs": 128,
+          "timer": 1,
+          "native": {
+            "p50": 60.897,
+            "p95": 62.487,
+            "max": 62.926
+          },
+          "tilexr": {
+            "p50": 49.968,
+            "p95": 52.07,
+            "max": 56.364
+          },
+          "tilexr_vs_native_percent": -17.95
+        },
+        {
+          "bs": 256,
+          "timer": 0,
+          "native": {
+            "p50": 97.887,
+            "p95": 102.852,
+            "max": 105.424
+          },
+          "tilexr": {
+            "p50": 77.674,
+            "p95": 84.699,
+            "max": 89.846
+          },
+          "tilexr_vs_native_percent": -20.65
+        },
+        {
+          "bs": 256,
+          "timer": 1,
+          "native": {
+            "p50": 100.345,
+            "p95": 102.347,
+            "max": 104.195
+          },
+          "tilexr": {
+            "p50": 79.402,
+            "p95": 88.051,
+            "max": 90.123
+          },
+          "tilexr_vs_native_percent": -20.87
+        },
+        {
+          "bs": 512,
+          "timer": 0,
+          "native": {
+            "p50": 177.443,
+            "p95": 180.854,
+            "max": 181.624
+          },
+          "tilexr": {
+            "p50": 138.354,
+            "p95": 161.113,
+            "max": 163.98
+          },
+          "tilexr_vs_native_percent": -22.03
+        },
+        {
+          "bs": 512,
+          "timer": 1,
+          "native": {
+            "p50": 179.659,
+            "p95": 183.698,
+            "max": 185.902
+          },
+          "tilexr": {
+            "p50": 138.903,
+            "p95": 159.566,
+            "max": 161.365
+          },
+          "tilexr_vs_native_percent": -22.69
+        },
+        {
+          "bs": 1024,
+          "timer": 0,
+          "native": {
+            "p50": 342.71,
+            "p95": 346.712,
+            "max": 349.075
+          },
+          "tilexr": {
+            "p50": 255.832,
+            "p95": 301.496,
+            "max": 309.395
+          },
+          "tilexr_vs_native_percent": -25.35
+        },
+        {
+          "bs": 1024,
+          "timer": 1,
+          "native": {
+            "p50": 343.306,
+            "p95": 350.814,
+            "max": 353.348
+          },
+          "tilexr": {
+            "p50": 258.738,
+            "p95": 260.883,
+            "max": 261.293
+          },
+          "tilexr_vs_native_percent": -24.63
+        }
+      ]
+    }
+  ],
+  "configuration": {
+    "hidden": 5120,
+    "intermediate_hidden": 2304,
+    "experts": 384,
+    "topk": 6,
+    "shared": 1,
+    "clamp": 10,
+    "low_latency": 1,
+    "routing": "balanced",
+    "allocation_capacity": 1024,
+    "input_bytes_per_token": 5280,
+    "route_metadata_bytes": 72,
+    "combine_bytes_per_route": 10240,
+    "aic_configured": 32,
+    "aiv_configured": 64,
+    "active_lanes": "未采集",
+    "logical_peers_per_rank": 31,
+    "global_undirected_pairs": 496,
+    "global_directed_directions": 992,
+    "cross_host_peers_per_rank": 24,
+    "cross_host_undirected_pairs": 384,
+    "cross_host_directed_directions": 768,
+    "concurrency": "逻辑双向并发；瞬时在途方向数未采集；关闭阶段不执行通信",
+    "bandwidth_per_peer": "未采集",
+    "ccu_payload": "不适用",
+    "ccu_loop": "不适用",
+    "ccu_ms": "不适用",
+    "ccu_bank": "不适用",
+    "timing": "NPU stream event；准备、校验与clock校准位于计时区间外"
+  }
+}

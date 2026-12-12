@@ -32,21 +32,21 @@ Host 数据按相同调用序号和每 rank 相同字节宽度交换，长度和
 
 ## 验证状态
 
-2026-12-12，候选 `3991363c97c602963b335b8d144189d251069bac` 在蓝区22号（`177.31.22.1`）设备0–7完成以下 full 验证。H5120/I2304、E384/topk6/shared1、clamp10、LL1、balanced、FP8激活及SF、routed FP4/shared FP8权重、BF16输出，最大分配1024、当前布局容量32；clock1/at-first/lead200000µs、phase0、timer-warmups3。
+2026-12-12，候选 `3991363c97c602963b335b8d144189d251069bac` 分别在蓝区22号（`177.31.22.1`）单机8p、22/23号（另 `177.31.23.1`）双机16p完成下表每一种 full 组合，均每机设备0–7、一卡一rank。H5120/I2304、E384/topk6/shared1、clamp10、LL1、balanced、FP8激活及SF、routed FP4/shared FP8权重、BF16输出，最大分配1024、当前布局容量32；clock1/at-first/lead200000µs、phase0、timer-warmups3。
 
 | Dispatch / Combine | BS/rank | timer | 正式轮数 | 结果 |
 | --- | ---: | ---: | ---: | --- |
-| URMA / MTE | 32 | 0 | 30 | 已测试：正确性、clock与收尾通过 |
-| URMA / MTE | 32 | 1 | 30 | 已测试：另验GM timer CSV/Perfetto |
-| URMA / URMA6 | 32 | 0 | 30 | 已测试：另验原生Host队列及实际传输行数 |
-| URMA / URMA6 | 32 | 1 | 30 | 已测试：正确性、timer、clock与收尾通过 |
+| URMA / MTE | 32 | 0 | 每规模30 | 已测试：8p/16p正确性、clock与收尾 |
+| URMA / MTE | 32 | 1 | 每规模30 | 已测试：8p/16p另验GM timer CSV/Perfetto |
+| URMA / URMA6 | 32 | 0 | 每规模30 | 已测试：8p/16p原生Host队列及传输行数 |
+| URMA / URMA6 | 32 | 1 | 每规模30 | 已测试：8p/16p正确性、timer、clock与收尾 |
 
-每项先做三次功能调用，再做10轮预热和30轮正式stream-event采样，共960个正式rank样本。实际输出int16位模式及SHA逐rank对照已保存的 `c02e87e` EP8 NativeDomain MTE/MTE独立参考，每轮继续精确校验；另验有限值、重复种子和expert counts，未新增独立数学基线。双URMA逐rank实际Combine发送168行，Dispatch为7个六端口队列，Combine为32个六端口队列。各rank clock参考一致，控制来源均为 `native-host-bootstrap`。
+每项先做三次功能调用，再做10轮预热和30轮正式stream-event采样；8p共960个、16p共1920个正式rank样本。实际输出int16位模式及SHA逐rank对照已保存的独立参考：8p为 `c02e87e` EP8 NativeDomain MTE/MTE，16p为PR1 `727d369` EP16非URMA full；每轮继续精确校验。另验有限值、重复种子和expert counts，未新增独立数学基线。双URMA逐rank实际Combine发送量为8p的168行、16p的96行；Dispatch分别为7/15个六端口队列，Combine均为32个六端口队列。各rank clock参考一致，控制来源均为 `native-host-bootstrap`。EP16保留既有首块MTE策略，同机Combine仍有MTE路径，不声称所有数据从首块起完全走URMA。
 
-整组退出0，无强杀，本轮进程清理确认，前后8卡idle；严格验收包括实际npy、timer文件和队列bootstrap来源。未提交HCCL测试collective；原生域初始化、注册和队列资源仍依赖HCCL/Hcomm Host API。37项CPU契约检查、两机16rank各500次Host数据交换及最终屏障/退出协议均通过。此前两个Store交换失败实验与环境准备失败回执保留，修复后通过不代表长期稳定或故障恢复已验证。
+两组均退出0，无强杀，本轮进程清理确认，分别前后8/16卡idle；严格验收包括实际npy、timer文件和队列bootstrap来源。未提交HCCL测试collective；原生域初始化、注册和队列资源仍依赖HCCL/Hcomm Host API。37项CPU契约检查、两机16rank各500次Host数据交换及最终屏障/退出协议均通过。此前Store交换失败实验与环境准备失败回执保留，修复后通过不代表长期稳定或故障恢复已验证。
 
 Host扩展来自 `1cc9bfc` 构建，SHA256为 `6c603a6bfe2c3ba4decfbc63197c6b6912f685ea02eb332076fb43d0ac12cd34`；与实测候选逐文件核对99个C++/设备源码文件完全一致，仅Python控制实现变更，复用该Host二进制。四组原生设备目标编译及两机导入通过；不是声称又执行了一次Host编译。
 
-实验及日志：`/mnt/weight/c00996840/ai/tmp/pr6-nativehost-3991363-20261212/host8-smoke-20261212-183640`；严格汇总：同实验根目录的 `host8-collected.json`；实际入口：`/tmp/c00996840/pr6-nativehost-3991363-20261212/worker8.py`，直接调用仓库 `megamoe_tilexr_dispatch.test` 与原生 `_C` 接口。该临时驱动额外核对独立参考，并将Python HCCL collective接口设为报错，防止静默回退。
+实验根目录：`/mnt/weight/c00996840/ai/tmp/pr6-nativehost-3991363-20261212`。8p日志/results为其下 `host8-smoke-20261212-183640`，16p为 `host-smoke-20261212-184254`；严格汇总分别为 `host8-collected.json`、`host16-collected.json`。实际入口为对应 `/tmp/c00996840/` 实验根目录的 `worker8.py`、`worker.py`，直接调用仓库 `megamoe_tilexr_dispatch.test` 与原生 `_C` 接口。临时驱动额外核对独立参考，并将Python HCCL collective接口设为报错，防止静默回退。
 
-本表是新Host控制路径的单组功能及采样验证，不是原生/TileXR正式性能对照；不与旧HCCL控制ABBA合并统计。16p尚待23号外部任务释放窗口；Host控制下的六BS、其他op-mode、phase trace和长稳未测试。clock every仍不开放。
+本表是新Host控制路径在每种规模的单组功能及采样验证，不是原生/TileXR正式性能对照；不与旧HCCL控制ABBA合并统计。Host控制下的六BS、其他op-mode、phase trace和长稳未测试。clock every仍不开放。本轮后台任务已完成，没有后续NPU启动队列。

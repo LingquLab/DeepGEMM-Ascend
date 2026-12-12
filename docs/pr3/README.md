@@ -1,6 +1,6 @@
 # PR3：使用 TileXR 通信域运行 MegaMoE
 
-原生URMA full新增可选 `--native-control host`：保留原生HCCL/Hcomm数据域，使用CPU Host交换替代HCCL测试collective及队列bootstrap算子。22号8p的BS32、MTE/URMA Combine、timer0/1、clock1四项已通过；16p尚待设备窗口。启动方法与验证边界见[原生Host控制](native-host-control.md)。默认控制方式不变。
+原生URMA full新增可选 `--native-control host`：保留原生HCCL/Hcomm数据域，使用CPU Host交换替代HCCL测试collective及队列bootstrap算子。22号8p与22/23号16p均已完成BS32、MTE/URMA Combine、timer0/1、clock1四项验证，分别960/1920个正式rank样本；实际输出及收尾通过。启动方法与验证边界见[原生Host控制](native-host-control.md)。默认控制方式不变。
 
 原生HCCL/Hcomm通信域的16p URMA Dispatch full与TileXR已完成同候选ABBA：URMA/URMA6各六BS×timer0/1、clock1，每侧60轮，独立输出、实际端口和收尾均通过。详见[原生16p full对照](../megamoe/pr6-native16-urma-full-20261212.md)；其他配置、纯dispatch等模式不据此扩为已测。
 

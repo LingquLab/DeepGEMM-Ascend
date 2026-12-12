@@ -3190,18 +3190,19 @@ __aicore__ __forceinline__ void mega_moe_body(__gm__ rmsnorm_type* output, __gm_
         aiv1_epilogue_comm<kWorkspace, kLowLatency, kRMSNorm, kTrace>(
             buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, rms_weight, rms_eps, trace);
     }
-    // Handoff read retirement without waiting for the final output stores.
-    if constexpr (kCombineSentinel) {
+    constexpr bool kCombineOnly = kRunCombine and not kRunDispatch and not kRunGmm;
+    if constexpr (kCombineSentinel and not kCombineOnly) {
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
         wait<PIPE_MTE3, PIPE_S>(kCommDone);
         asc_sync_data_barrier(DSB_DDR);
     }
     asc_sync_block_arrive(PIPE_MTE2, kCleanupReadyID);
 
-    // Drain this AIV's output stores independently of AIC cleanup.
     const uint64_t drain_begin = trace.now();
     notify<PIPE_MTE3, PIPE_S>(kCommDone);
     wait<PIPE_MTE3, PIPE_S>(kCommDone);
+    if constexpr (kCombineSentinel and kCombineOnly)
+        asc_sync_data_barrier(DSB_DDR);
     trace.end(PhaseEvent::CommDrain, drain_begin);
     trace.template close<kLowLatency>();
 }

@@ -203,14 +203,19 @@
   "complete_32p_capability_matrix": false,
   "dispatch_urma_write": false,
   "next_isolation": {
-    "source_task": "pr3-pod2-sized-dispatch-stage-isolation-20261213/1",
+    "completed_modes": [
+      "dispatch",
+      "no-combine"
+    ],
+    "completed_modes_cleanup_confirmed": true,
+    "active_mode": "dispatch-combine",
+    "source_task": "pr3-pod2-sized-dispatch-stage-isolation-20261213/3",
     "status": "RUNNING",
-    "op_mode": "dispatch",
     "bs": 1024,
     "timers": [
       0,
       1
     ],
-    "preparation": "full with statistics enabled outside measurement"
+    "preparation": "Each correctness seed and first replay preparation runs full with statistics enabled outside event"
   }
 }

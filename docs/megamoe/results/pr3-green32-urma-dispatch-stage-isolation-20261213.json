@@ -1,0 +1,64 @@
+{
+  "status": "PARTIAL",
+  "completed_stages": [
+    {
+      "world_size": 32,
+      "dispatch_urma_write": true,
+      "bs": 1024,
+      "timers": [
+        0,
+        1
+      ],
+      "clock": 1,
+      "align_mode": "at-first",
+      "candidate": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
+      "sdk_commit": "11e3d086e1bafee2fa230ad4f28f89c706527b65",
+      "worker_sha256": "b43e456db13296bfdbf60e371d98019ffe002b31db630f4a2259a40ed5bb24a6",
+      "formal_abba_completed": false,
+      "root_cause_closed": false,
+      "preparation": "Each correctness seed and first replay preparation runs full with statistics enabled outside event",
+      "scope": "Selected stage only; no Native same-algorithm pairing; no full pass claim",
+      "status": "PASS",
+      "op_mode": "dispatch",
+      "source_task": "pr3-pod2-sized-dispatch-stage-isolation-20261213/1",
+      "source_event_id": "green-340e903f10c041f4882133aa1de5cc05",
+      "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-dispatch-mte-R1-e22bc91613",
+      "cleanup_confirmed": true,
+      "warmups": 10,
+      "iterations": 30
+    },
+    {
+      "world_size": 32,
+      "dispatch_urma_write": true,
+      "bs": 1024,
+      "timers": [
+        0,
+        1
+      ],
+      "clock": 1,
+      "align_mode": "at-first",
+      "candidate": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
+      "sdk_commit": "11e3d086e1bafee2fa230ad4f28f89c706527b65",
+      "worker_sha256": "b43e456db13296bfdbf60e371d98019ffe002b31db630f4a2259a40ed5bb24a6",
+      "formal_abba_completed": false,
+      "root_cause_closed": false,
+      "preparation": "Each correctness seed and first replay preparation runs full with statistics enabled outside event",
+      "scope": "Selected stage only; no Native same-algorithm pairing; no full pass claim",
+      "status": "PASS",
+      "op_mode": "no-combine",
+      "source_task": "pr3-pod2-sized-dispatch-stage-isolation-20261213/2",
+      "source_event_id": "green-4c79c69aa5634f378bd7b8ced115c392",
+      "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-combine-mte-R1-5d782ec734",
+      "cleanup_confirmed": true,
+      "warmups": 10,
+      "iterations": 30
+    }
+  ],
+  "pending_stage": {
+    "op_mode": "dispatch-combine",
+    "source_task": "pr3-pod2-sized-dispatch-stage-isolation-20261213/3",
+    "status": "RUNNING"
+  },
+  "full_failure_preserved": true,
+  "root_cause_closed": false
+}

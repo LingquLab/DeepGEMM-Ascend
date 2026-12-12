@@ -17,6 +17,36 @@ from megamoe_tilexr import check_install, verify_dispatch_modes, dispatch_combin
 
 
 class TileXRContract(unittest.TestCase):
+    def test_sentinel_layout_keeps_maximum_registration_and_current_case_view(self):
+        from megamoe_domains import workspace_layout
+        calls = []
+        def get_size(*args, **kwargs):
+            tokens = args[2]
+            calls.append((tokens, args[-1], kwargs))
+            return tokens * 100, lambda handle: (tokens, handle)
+        extension = SimpleNamespace(get_symm_buffer_size_for_mega_moe=get_size)
+        group = SimpleNamespace(size=lambda: 16)
+        config = (384, 32, 6, 5120, 2304, 1)
+        with patch.dict(sys.modules, {'deep_gemm': SimpleNamespace(_C=extension)}):
+            size, current, prime, capacity = workspace_layout(
+                group, config, 1024, dispatch=True, combine_sentinel=True)
+            self.assertEqual((size, capacity, prime('h'), current('h')),
+                             (102400, 1024, (1024, 'h'), (32, 'h')))
+            self.assertEqual(calls, [(1024, True, {'combine_sentinel': True}),
+                                     (32, True, {'combine_sentinel': True})])
+            calls.clear()
+            workspace_layout(group, config, 1024)
+            self.assertEqual(calls, [(1024, False, {}), (32, False, {})])
+
+    def test_sentinel_requires_the_host_layout_version_before_domain_creation(self):
+        from megamoe_tilexr_dispatch import DispatchDomain
+        group = SimpleNamespace(size=lambda: 16)
+        with patch.dict(sys.modules, {'deep_gemm': SimpleNamespace(_C=SimpleNamespace()),
+                                     'torch': SimpleNamespace()}):
+            with self.assertRaisesRegex(RuntimeError, 'Sentinel布局需要重建'):
+                DispatchDomain(group, Path('/missing'), Path('/missing'), (), 60, False,
+                               combine_sentinel=True)
+
     def test_combine_port_policy_preserves_lane_counts_and_explicit_override(self):
         for world, ports, mode, six, two in ((16,'auto',6,48,0),(16,'6',6,48,0),(16,'6+2',8,40,8),
                                             (64,'auto',8,88,8),(64,'6',6,96,0),(64,'6+2',8,88,8)):

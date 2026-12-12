@@ -8,13 +8,15 @@ import os
 
 class DispatchDomain:
     def __init__(self, group, prefix, include, config, domain, combine_urma, *, clock_align=False, lead_us=200000,
-                 allocation_capacity=0, dispatch_urma=True, urma_ports='auto'):
+                 allocation_capacity=0, dispatch_urma=True, urma_ports='auto', combine_sentinel=False):
         import deep_gemm
         import torch
         from megamoe_tilexr import tilexr_combine_port_policy
         policy = tilexr_combine_port_policy(group.size(), urma_ports) if combine_urma else None
         if combine_urma and getattr(deep_gemm._C, '_tilexr_combine_protocol_version', 0) != 2:
             raise RuntimeError('TileXR批次Combine需要重建当前源码的Host扩展，不能复用旧Host库')
+        if combine_sentinel and getattr(deep_gemm._C, '_tilexr_combine_sentinel_layout_version', 0) != 1:
+            raise RuntimeError('Sentinel布局需要重建当前源码的Host扩展')
         self.comm = ct.c_void_p()
         self.library = ct.CDLL(str(prefix / 'lib64/libtile-comm.so'), mode=ct.RTLD_GLOBAL)
         self.library.TileXRCommDestroy.argtypes = [ct.c_void_p]
@@ -28,7 +30,7 @@ class DispatchDomain:
         self._closed = False
         from megamoe_domains import workspace_layout, close_after_error
         self.bytes, self.slice_inputs, prime, self.allocation_capacity = workspace_layout(
-            group, config, allocation_capacity, dispatch=dispatch_urma)
+            group, config, allocation_capacity, dispatch=dispatch_urma, combine_sentinel=combine_sentinel)
         sector = deep_gemm._C._clock_align_mailbox_bytes
         mailbox_offset = (self.bytes + sector - 1) // sector * sector
         mailbox_bytes = group.size() * sector
@@ -68,6 +70,10 @@ class DispatchDomain:
                 self.combine_descriptors.data_ptr() if combine_urma else 0)
             if policy:
                 self.handle.tilexr_combine_port_mode = policy['port_mode']
+            if combine_sentinel:
+                e, t, k, h, i, shared = config
+                deep_gemm._C._tilexr_init_combine_sentinel(
+                    self.handle, e, t, k, h, i, shared, self.allocation_capacity)
             prime(self.handle)
             self.buffer = self.handle.buffer
             if clock_align:
@@ -161,6 +167,7 @@ def test(local_rank, args, *, control_group=None, native_group=None):
                 Domain = DispatchDomain
                 domain_options['dispatch_urma'] = args.dispatch_urma_write
                 domain_options['urma_ports'] = getattr(args, 'urma_ports', 'auto')
+                domain_options['combine_sentinel'] = args.op_mode == 'full' and args.dispatch_urma_write
                 if world not in (16, 64):
                     raise ValueError('TileXR shared-QP域当前支持EP16/64；EP8使用MTE Combine')
             else:
@@ -251,6 +258,7 @@ def test(local_rank, args, *, control_group=None, native_group=None):
             record['torch_process_group_initialized'] = dist.is_initialized()
             record.update(instrumentation)
             record['transport_info'] = transport_info
+            record['combine_sentinel'] = bool(domain_options.get('combine_sentinel', False))
             record['allocation_capacity'] = allocation_capacity
             record['workspace_progress_blocks'] = progress_blocks
             records.append(record)

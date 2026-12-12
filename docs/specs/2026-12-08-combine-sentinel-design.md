@@ -2,7 +2,7 @@
 
 ## 1. 背景与范围
 
-将 LL1 Full MegaMoE 的 Combine 到达检测从跨 Rank Ready Prefix 改为接收端原始 Payload Sentinel。当前已集成[PR3](https://github.com/LingquLab/DeepGEMM-Ascend/pull/3)的七模式、同域Host bootstrap、端口/完成协议及无GMM退休修正；实现最初基于`2e38256`，本次rebase基点为`d42bfdb`。
+将 LL1 Full MegaMoE 的 Combine 到达检测从跨 Rank Ready Prefix 改为接收端原始 Payload Sentinel。当前已集成[PR3](https://github.com/LingquLab/DeepGEMM-Ascend/pull/3)的七模式、同域Host bootstrap、端口/完成协议及无GMM退休修正；实现最初基于`2e38256`，本次最终rebase基点为`1f187f9`，包含`d42bfdb`后的能力矩阵与验证文档更新。
 
 Sentinel仅在TileXR URMA Dispatch的`full`入口启用，Combine可选MTE或URMA v0。原生入口、MTE Dispatch及六种裁剪模式保留PR3路径；结果记录中的`combine_sentinel`明确区分两者。PR3能力矩阵和性能数据来自非Sentinel实现，不能作为本PR新增到达协议的实机证据；Sentinel的设备运行、连续多轮正确性和性能仍待验证。
 

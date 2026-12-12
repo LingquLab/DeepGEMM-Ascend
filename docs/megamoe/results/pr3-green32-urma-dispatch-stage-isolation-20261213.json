@@ -52,13 +52,54 @@
       "cleanup_confirmed": true,
       "warmups": 10,
       "iterations": 30
+    },
+    {
+      "status": "FAIL",
+      "world_size": 32,
+      "op_mode": "dispatch-combine",
+      "transport": "mte",
+      "dispatch_urma_write": true,
+      "bs": 1024,
+      "timers_requested": [
+        0,
+        1
+      ],
+      "failed_timer": 0,
+      "timers_completed": [],
+      "clock": 1,
+      "align_mode": "at-first",
+      "candidate": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
+      "sdk_commit": "11e3d086e1bafee2fa230ad4f28f89c706527b65",
+      "worker_sha256": "b43e456db13296bfdbf60e371d98019ffe002b31db630f4a2259a40ed5bb24a6",
+      "source_task": "pr3-pod2-sized-dispatch-stage-isolation-20261213/3",
+      "source_evidence_task": "pr3-pod2-urma-dispatch-combine-failure-evidence-20261213/1",
+      "source_event_id": "green-91ac970448fc49f1ba16fc6d936499de",
+      "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-dispatch-combine-mte-R1-0f5b785ccb",
+      "error_code": 507015,
+      "boundary": "collect repeated partial -> run_mode -> torch.npu.synchronize",
+      "benchmark_records": 0,
+      "cleanup_confirmed": false,
+      "nodes_exit_code": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "all_nodes_occupancy_after_idle": true,
+      "final_cleanup_records": 0,
+      "formal_performance_eligible": false,
+      "root_cause_closed": false
     }
   ],
-  "pending_stage": {
-    "op_mode": "dispatch-combine",
-    "source_task": "pr3-pod2-sized-dispatch-stage-isolation-20261213/3",
-    "status": "RUNNING"
-  },
+  "pending_stage": null,
   "full_failure_preserved": true,
-  "root_cause_closed": false
+  "root_cause_closed": false,
+  "next_probe": {
+    "op_mode": "dispatch-combine",
+    "transport": "urma6",
+    "source_preflight_task": "pr3-pod2-sized-dispatch-stage-preflight-20261213/2",
+    "status": "PREFLIGHT_REQUESTED",
+    "single_changed_option": "Combine engine MTE to URMA6"
+  },
+  "conclusion": "纯Dispatch和Dispatch+GMM通过；不含GMM的Dispatch+MTE Combine也复现507015。GMM不是必要条件，但不据此判定Combine本身为根因。"
 }

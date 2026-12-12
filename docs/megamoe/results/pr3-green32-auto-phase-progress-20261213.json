@@ -208,14 +208,19 @@
       "no-combine"
     ],
     "completed_modes_cleanup_confirmed": true,
-    "active_mode": "dispatch-combine",
+    "active_mode": null,
     "source_task": "pr3-pod2-sized-dispatch-stage-isolation-20261213/3",
-    "status": "RUNNING",
+    "status": "THIRD_WINDOW_FAIL",
     "bs": 1024,
     "timers": [
       0,
       1
     ],
-    "preparation": "Each correctness seed and first replay preparation runs full with statistics enabled outside event"
+    "preparation": "Each correctness seed and first replay preparation runs full with statistics enabled outside event",
+    "failed_mode": "dispatch-combine",
+    "error_code": 507015,
+    "cleanup_confirmed": false,
+    "next_transport": "urma6",
+    "next_probe_status": "PREFLIGHT_REQUESTED"
   }
 }

@@ -142,6 +142,8 @@ URMA/MTE当前仅完成BS32/T0冒烟，六BS正式配对尚未完成：首次原
 
 ### dispatch 性能
 
+**独立B16诊断：** [BS32/T0/C1的原生与TileXR纯URMA Dispatch配对](megamoe/pr3-blue16-urma-dispatch-20261213.md)已通过；使用独立16p Host及writer候选，不扩大下方原固定版本矩阵的范围。
+
 | Dispatch/Combine | 样本组 | BS/rank | 原生 T0 / T1（µs） | TileXR T0 / T1（µs） | 差异 T0 / T1 |
 | --- | --- | ---: | ---: | ---: | ---: |
 | MTE/- | P1 | 32 | 50.657 / 54.768 | 49.828 / 54.959 | -1.63% / +0.35% |

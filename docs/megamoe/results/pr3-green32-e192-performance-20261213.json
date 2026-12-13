@@ -3,7 +3,7 @@
   "world_size": 32,
   "num_experts": 192,
   "experts_per_rank": 6,
-  "updated_at": "2026-12-14T02:15:19.895250+08:00",
+  "updated_at": "2026-12-14T02:22:04.048587+08:00",
   "requested_paired_timer_configurations": 252,
   "completed_paired_timer_configurations": 48,
   "cpu_preflight": {
@@ -1517,7 +1517,7 @@
       "controller_success_inferred_from_traceback": true,
       "npu_launch_confirmed": true,
       "cleanup_confirmed": true,
-      "output_fingerprint_verified": false,
+      "output_fingerprint_verified": true,
       "formal_performance_eligible": false,
       "pending_windows": "B2/A2不下发；只读恢复落盘证据，不重跑B1",
       "source_schema_clue": "固定full包装器给TileXR入口传align_mode=at-first，但未显式写入benchmark顶层；实际记录字段待核验",
@@ -1550,7 +1550,7 @@
         "formal_window_verification_complete": false,
         "saved_controller_output_hashes_sha256": "d56393568f3143fd0e9f909f825d8ec102ec3e199be1ae211e7b3f6e4510f038",
         "native_a1_wrapper_output_hashes_sha256": "164f0a29f4083fd9bb3bf29f7cc58737c4354e1daf4b2b16db0176b684543711",
-        "hash_comparison_status": "PENDING_SAME_ALGORITHM_PER_RANK_AUDIT",
+        "hash_comparison_status": "PASS_SAME_ALGORITHM_384_RECORDS",
         "nodes": [
           {
             "host": "7.248.102.65",
@@ -1630,6 +1630,157 @@
           }
         ],
         "schema_cause": "固定worker给TileXR入口传at-first，但TileXR保存记录缺少该顶层字段；原生记录显式写入。不可默认补值或修改原记录。"
+      },
+      "fingerprint_audit": {
+        "status": "PASS",
+        "source_task": "pr3-pod2-e192-fingerprint-audit-20261214/1",
+        "source_event_id": "green-5f51f375fbf042359af3e39d6afa1450",
+        "npu_workloads_started": false,
+        "original_samples_modified": false,
+        "native_digest": "164f0a29f4083fd9bb3bf29f7cc58737c4354e1daf4b2b16db0176b684543711",
+        "tilexr_digest": "164f0a29f4083fd9bb3bf29f7cc58737c4354e1daf4b2b16db0176b684543711",
+        "native_matches_verified_a1": true,
+        "cross_backend_hashes_equal": true,
+        "mismatch_records": 0,
+        "per_case": [
+          {
+            "bs": 32,
+            "timer": 0,
+            "matches": 32,
+            "native_t0_t1_match": 32,
+            "tilexr_t0_t1_match": 32,
+            "native_clock_alignment_count": 40,
+            "tilexr_clock_alignment_count": 43,
+            "native_common_reference_cycles": true,
+            "tilexr_common_reference_cycles": true
+          },
+          {
+            "bs": 32,
+            "timer": 1,
+            "matches": 32,
+            "native_t0_t1_match": 32,
+            "tilexr_t0_t1_match": 32,
+            "native_clock_alignment_count": 51,
+            "tilexr_clock_alignment_count": 54,
+            "native_common_reference_cycles": true,
+            "tilexr_common_reference_cycles": true
+          },
+          {
+            "bs": 64,
+            "timer": 0,
+            "matches": 32,
+            "native_t0_t1_match": 32,
+            "tilexr_t0_t1_match": 32,
+            "native_clock_alignment_count": 40,
+            "tilexr_clock_alignment_count": 43,
+            "native_common_reference_cycles": true,
+            "tilexr_common_reference_cycles": true
+          },
+          {
+            "bs": 64,
+            "timer": 1,
+            "matches": 32,
+            "native_t0_t1_match": 32,
+            "tilexr_t0_t1_match": 32,
+            "native_clock_alignment_count": 51,
+            "tilexr_clock_alignment_count": 54,
+            "native_common_reference_cycles": true,
+            "tilexr_common_reference_cycles": true
+          },
+          {
+            "bs": 128,
+            "timer": 0,
+            "matches": 32,
+            "native_t0_t1_match": 32,
+            "tilexr_t0_t1_match": 32,
+            "native_clock_alignment_count": 40,
+            "tilexr_clock_alignment_count": 43,
+            "native_common_reference_cycles": true,
+            "tilexr_common_reference_cycles": true
+          },
+          {
+            "bs": 128,
+            "timer": 1,
+            "matches": 32,
+            "native_t0_t1_match": 32,
+            "tilexr_t0_t1_match": 32,
+            "native_clock_alignment_count": 51,
+            "tilexr_clock_alignment_count": 54,
+            "native_common_reference_cycles": true,
+            "tilexr_common_reference_cycles": true
+          },
+          {
+            "bs": 256,
+            "timer": 0,
+            "matches": 32,
+            "native_t0_t1_match": 32,
+            "tilexr_t0_t1_match": 32,
+            "native_clock_alignment_count": 40,
+            "tilexr_clock_alignment_count": 43,
+            "native_common_reference_cycles": true,
+            "tilexr_common_reference_cycles": true
+          },
+          {
+            "bs": 256,
+            "timer": 1,
+            "matches": 32,
+            "native_t0_t1_match": 32,
+            "tilexr_t0_t1_match": 32,
+            "native_clock_alignment_count": 51,
+            "tilexr_clock_alignment_count": 54,
+            "native_common_reference_cycles": true,
+            "tilexr_common_reference_cycles": true
+          },
+          {
+            "bs": 512,
+            "timer": 0,
+            "matches": 32,
+            "native_t0_t1_match": 32,
+            "tilexr_t0_t1_match": 32,
+            "native_clock_alignment_count": 40,
+            "tilexr_clock_alignment_count": 43,
+            "native_common_reference_cycles": true,
+            "tilexr_common_reference_cycles": true
+          },
+          {
+            "bs": 512,
+            "timer": 1,
+            "matches": 32,
+            "native_t0_t1_match": 32,
+            "tilexr_t0_t1_match": 32,
+            "native_clock_alignment_count": 51,
+            "tilexr_clock_alignment_count": 54,
+            "native_common_reference_cycles": true,
+            "tilexr_common_reference_cycles": true
+          },
+          {
+            "bs": 1024,
+            "timer": 0,
+            "matches": 32,
+            "native_t0_t1_match": 32,
+            "tilexr_t0_t1_match": 32,
+            "native_clock_alignment_count": 40,
+            "tilexr_clock_alignment_count": 43,
+            "native_common_reference_cycles": true,
+            "tilexr_common_reference_cycles": true
+          },
+          {
+            "bs": 1024,
+            "timer": 1,
+            "matches": 32,
+            "native_t0_t1_match": 32,
+            "tilexr_t0_t1_match": 32,
+            "native_clock_alignment_count": 51,
+            "tilexr_clock_alignment_count": 54,
+            "native_common_reference_cycles": true,
+            "tilexr_common_reference_cycles": true
+          }
+        ],
+        "native_control": "hccl",
+        "tilexr_control": "tilexr-bootstrap",
+        "missing_tilexr_align_mode_records": 384,
+        "saved_controller_b1_digest": "d56393568f3143fd0e9f909f825d8ec102ec3e199be1ae211e7b3f6e4510f038",
+        "conclusion": "同一canonical键集合重新聚合后384份输出指纹全部一致；旧控制器摘要与包装器摘要不同不代表输出不同"
       }
     }
   ],

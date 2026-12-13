@@ -7,7 +7,7 @@
 | 规模 | full MTE/MTE | full MTE/URMA6 | full 6+2 | 其他op-mode |
 | --- | --- | --- | --- | --- |
 | 32p | **六BS×T0/T1完整ABBA通过，每侧60轮** | **六BS×T0/T1完整ABBA通过，每侧60轮** | **六BS×T0/T1完整ABBA通过，每侧60轮** | **MTE六种非full模式六BS×T0/T1配对全部通过，每侧30轮**；**URMA6六项非full也已通过**；**URMA6+2六项也全部通过** |
-| 64p | 此前BS32×T0/T1两侧通过；六BS Native A1通过，TileXR B1输出校验失败，ABBA未完成；历史失败保留 | 新原生A1六BS×T0/T1共12项PASS、八机清理确认；B1已派发，ABBA为1/4窗口 | 未测，依前批结果接续 | 未测，待full通过后接续 |
+| 64p | 此前BS32×T0/T1两侧通过；六BS Native A1通过，TileXR B1输出校验失败，ABBA未完成；历史失败保留 | 新原生A1共12项PASS；TileXR B1约152秒以143提前退出，cleanup未确认，ABBA为1/4窗口 | Native A1独立12项拟排队，尚未验收 | 未测，待full通过后接续 |
 
 32p测试候选718e93f，已同步到PR3的源码修正包括EP32入口、正2次幂拓扑检查及遗漏的32p时钟邮箱校验。固定wheel与环境、绝对耗时/百分比、尾部分布及失败边界见[32p报告](megamoe/pr3-green-32p-20261212.md)；64p见[独立进度](megamoe/pr3-green64-perf-20261212.md)。尚未完成或失败的窗口不纳入正式配对。
 
@@ -23,7 +23,7 @@
 | URMA WRITE Dispatch参考 | MTE Combine路径扩容后BS32有完成记录，BS1024发生507015、收尾未确认 | URMA6 Combine的full六BS/T0/T1通过，每case30轮、指纹一致及cleanup确认；MTE失败保留 |
 | URMA WRITE full / URMA6+2 | 原窗bind 41300失败；修正为11583后，最后BS1024/T1 timer预热出现507015 | 原窗三项独立指纹通过；重试11项记录齐全但未独立复核指纹。两窗FAIL、最终cleanup未确认，停止复跑 |
 | URMA WRITE阶段裁剪 | BS1024/T0/T1的纯Dispatch、Dispatch＋GMM及Dispatch＋URMA6 Combine通过，cleanup确认 | Dispatch＋MTE Combine在T0复现507015，收尾未确认；有限单窗差异不证明根因 |
-| URMA WRITE阶段性能 | 保存窗口20项已提取，4种模式的六BS性能齐全，六口非full总覆盖52/72项；原生历史MTE Dispatch参考，不是ABBA | 接续combine缺项；BS128 phase窗口及BS1024 MTE准备隔离记录分开标注；[性能JSON](megamoe/results/pr3-green32-urma-stage-performance-20261213.json) |
+| URMA WRITE阶段性能 | 保存窗口20项已提取，4种模式的六BS性能齐全，六口非full总覆盖52/72项；原生历史MTE Dispatch参考，不是ABBA | Combine BS32/T1 timer校验异常、最终cleanup未确认；纯GMM回执FAIL待取证，52/72不增加；BS128 phase及BS1024 MTE准备隔离记录分列；[性能JSON](megamoe/results/pr3-green32-urma-stage-performance-20261213.json) |
 | 端口auto | BS32/T0/T1/C1的dispatch-combine、no-combine、no-dispatch三组auto配对通过，参考一致、cleanup确认 | 包含一窗Native保存记录重验；两轮原FAIL保留，不扩大至其他BS |
 | 内部阶段计时 | 六BS/T1内部Combine包络记录核验通过：MTE、URMA6、URMA6+2各四种含Combine模式，两侧共24窗口、32rank×30轮 | 包络包含等待与重叠；BS32的dispatch-combine/no-combine两侧T0/T1 MTE投影phase通过，六口URMA细分phase见下行 |
 | URMA细分phase | **TileXR六口BS128七模式×T0/T1/C1共14项通过**；每rank96lane、零丢失、阶段排除及cleanup确认 | full匹配原生MTE输出指纹；无原生phase配对，其他BS及6+2未测；[验收JSON](megamoe/results/pr3-green32-urma-raw-phase-20261213.json) |

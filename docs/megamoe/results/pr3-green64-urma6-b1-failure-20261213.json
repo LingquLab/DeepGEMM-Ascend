@@ -1,0 +1,85 @@
+{
+  "status": "PASS",
+  "purpose": "selected received 64p B1 diagnostic facts; not workload PASS",
+  "source_task": "pr3-green64-urma6-b1-failure-evidence-20261213/3",
+  "source_event_id": "green-731e45e1dcdf46f3b7295c06d98ad2d7",
+  "run_id": "ep64-perf-full-urma6-B1-fdc7dfae47",
+  "hosts": [
+    "7.248.102.57",
+    "7.248.102.58",
+    "7.248.102.59",
+    "7.248.102.60",
+    "7.248.102.61",
+    "7.248.102.62",
+    "7.248.102.63",
+    "7.248.102.64"
+  ],
+  "all_nodes": {
+    "exit_code": 143,
+    "cleanup_confirmed": false,
+    "final_cleanup_records": 0,
+    "npu_workloads_started": true,
+    "occupancy_before": "8 idle",
+    "occupancy_after": "8 idle",
+    "currently": "8 busy",
+    "target_named_processes_and_existing_descendants": 0
+  },
+  "partial_cases": {
+    "cases": [
+      "full-bs0032-t0",
+      "full-bs0032-t1",
+      "full-bs0064-t0",
+      "full-bs0064-t1"
+    ],
+    "ranks_per_case": 64,
+    "local_rank_sets_complete": true,
+    "correctness_samples_passed": true,
+    "per_case_cleanup_flags": true,
+    "formal_performance_eligible": false
+  },
+  "next_case": {
+    "case": "full-bs0128-t0",
+    "records_per_node": 0
+  },
+  "ownership_limit": "RunID/subtree scan can miss orphan Torch spawn workers. Busy ownership unresolved; no cleanup/reset authorized.",
+  "workload_status": "FAIL",
+  "window_seconds": 1800,
+  "elapsed_seconds_by_host": {
+    "7.248.102.57": 152.061,
+    "7.248.102.58": 152.733,
+    "7.248.102.59": 152.076,
+    "7.248.102.60": 152.001,
+    "7.248.102.61": 152.12,
+    "7.248.102.62": 151.964,
+    "7.248.102.63": 152.188,
+    "7.248.102.64": 152.385
+  },
+  "result_time_range_utc": [
+    "2026-12-13T07:41:46.146217Z",
+    "2026-12-13T07:41:46.945905Z"
+  ],
+  "log_scan": {
+    "all_eight_files_complete": true,
+    "error_matches": 0,
+    "traceback_frames": 0,
+    "structured_errors_included": true,
+    "conclusion": "未找到所筛选错误；不能推断没有未记录异常或确定信号来源"
+  },
+  "current_process_observation": {
+    "observed_utc": "2026-12-13T08:17:40Z",
+    "devices_busy": 64,
+    "process_count_per_host": 8,
+    "process_query_errors": 0,
+    "argv_run_matches": 0,
+    "case_port_matches": 0,
+    "named_run_and_descendant_matches": 0,
+    "sample_start_time_range_utc": [
+      "2026-12-13T08:16:36.38Z",
+      "2026-12-13T08:16:37.36Z"
+    ],
+    "sample_processes_per_host": 2,
+    "conclusion": "抽样进程晚于B1退出且端口不匹配，支持后续任务占用；不清理这些进程"
+  },
+  "root_cause_closed": false,
+  "formal_performance_eligible": false
+}

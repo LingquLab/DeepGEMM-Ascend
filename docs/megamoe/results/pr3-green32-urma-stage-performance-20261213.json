@@ -2,7 +2,7 @@
   "status": "PARTIAL",
   "world_size": 32,
   "profile": "URMA WRITE Dispatch/URMA6",
-  "resumed_authorization": "用户恢复32p性能补测，并另行明确恢复64p空闲排队；两个任务流独立。",
+  "resumed_authorization": "32p此前恢复补测，现按用户最新指令暂停；64p继续独立测试。",
   "candidate": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
   "tilexr_sdk_commit": "11e3d086e1bafee2fa230ad4f28f89c706527b65",
   "native_reference_sdk_commit": "365cb557d05ffa9d94e5d04b41596d08a3df0385",
@@ -2650,11 +2650,45 @@
         "formal_performance_eligible": false
       },
       "queue_recovery": {
-        "status": "PLANNED",
+        "status": "CANCELLED_BY_USER",
         "mode": "no-dispatch-combine",
         "new_timer_cases": 10,
-        "resource_policy": "两套占用检查、连续六次32卡空闲；空闲后仍保留原Host锁及检查；不自动重试已启动失败窗"
+        "resource_policy": "两套占用检查、连续六次32卡空闲；空闲后仍保留原Host锁及检查；不自动重试已启动失败窗",
+        "source_task": "pr3-pod2-resumed-urma-stage-performance-20261213/8",
+        "npu_workloads_started": false
       }
+    }
+  ],
+  "resumption_state": "PAUSED_BY_USER",
+  "auto_resume_authorized": false,
+  "pause_evidence": {
+    "status": "PASS",
+    "purpose": "32p用户暂停后的停止核验，不是工作负载PASS",
+    "source_task": "pr3-pod2-pause-stop-evidence-20261213/1",
+    "source_event_id": "green-bebdcb8162ef4c93965cfeff91b9efb9",
+    "cancel_source_event_id": "green-1a844356bf00490880cf9c7cb4508026",
+    "cancelled_task": "pr3-pod2-resumed-urma-stage-performance-20261213/8",
+    "execution_status": "CANCELLED",
+    "execution_exit_code": 1,
+    "queue_stage": "WAITING_FOR_IDLE",
+    "stable_idle_observations": 0,
+    "poll": 290,
+    "npu_workloads_started": false,
+    "phase_directory_exists": false,
+    "active_window_exists": false,
+    "completed_summary_exists": false,
+    "host_commands_run_by_verification": false,
+    "auto_resume_authorized": false
+  },
+  "cancelled_windows": [
+    {
+      "status": "CANCELLED",
+      "source_task": "pr3-pod2-resumed-urma-stage-performance-20261213/8",
+      "source_event_id": "green-1a844356bf00490880cf9c7cb4508026",
+      "op_mode": "no-dispatch-combine",
+      "npu_workloads_started": false,
+      "active_window_exists": false,
+      "reason": "用户暂停；等待空闲阶段取消，未创建测试窗口"
     }
   ]
 }

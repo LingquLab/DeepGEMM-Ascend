@@ -4,7 +4,7 @@
 
 ## 绿区32p补测与64p恢复排队
 
-**32p已恢复，E192专家减半用例优先。** E384 URMA WRITE非full保留62/72；E192主矩阵48/252，仅GMM/MTE准备12项、仅MTE Dispatch/MTE准备12项、MTE Dispatch＋GMM/MTE准备12项、GMM＋Combine/MTE准备12项通过，参考证据及cleanup确认。full 原生 A1、MTE六BS新窗口已下发，实际启动和通过以各窗终态为准；四窗和60轮汇总未完成前不计ABBA通过。旧6eec/06e标识尝试已确认停在worker启动前，无日志、无benchmark、无目标进程，原FAIL保留；本次没有NPU工作负载清理对象。64p原等待条件不变。
+**32p已恢复，E192专家减半用例优先。** E384 URMA WRITE非full保留62/72；E192主矩阵48/252，仅GMM/MTE准备12项、仅MTE Dispatch/MTE准备12项、MTE Dispatch＋GMM/MTE准备12项、GMM＋Combine/MTE准备12项通过，参考证据及cleanup确认。两次full尝试均停在worker启动前：首次旧6eec/06e标识误配，第二次在连接主机前被旧缓存ready清单断言拒绝，未创建窗口、未执行服务器命令。两个FAIL保留，无NPU工作负载清理对象；下一步只读核验实时ready和二进制，生成独立清单并CPU验证前置断言。64p原等待条件不变。
 
 32p使用65–68各0–7卡，各窗口单独设置启动期限和超时；64p的57–64等待外部autotest整批结束后再复核资源，不以短暂空闲放行。clock保持开启且仅at-first，timer0/1分别测试。下方32p历史表默认E384，E192单独列明；16p历史矩阵保留原验证范围，不能替代本轮32p或64p验收。
 

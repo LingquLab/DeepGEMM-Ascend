@@ -3,7 +3,7 @@
   "world_size": 32,
   "num_experts": 192,
   "experts_per_rank": 6,
-  "updated_at": "2026-12-14T01:32:25.536433+08:00",
+  "updated_at": "2026-12-14T01:48:30.013641+08:00",
   "requested_paired_timer_configurations": 252,
   "completed_paired_timer_configurations": 48,
   "cpu_preflight": {
@@ -1411,25 +1411,7 @@
       "native_entry": "existing-native-no-dispatch-api"
     }
   ],
-  "active_request": {
-    "task": "pr3-pod2-e192-full-window-20261213/2",
-    "op_mode": "full",
-    "transport": "mte",
-    "batches": [
-      32,
-      64,
-      128,
-      256,
-      512,
-      1024
-    ],
-    "timers": [
-      0,
-      1
-    ],
-    "state": "PROGRESS_RECEIVED_NPU_LAUNCH_NOT_CONFIRMED",
-    "npu_launch_confirmed": null
-  },
+  "active_request": null,
   "limitations": [
     "仅已列明op-mode/准备策略/BS/T0,T1/C1的配对已通过，不外推其他配置或长期稳定性",
     "阶段窗口每case每侧30正式轮A1→B1，不是ABBA；全部正式样本保留绿区",
@@ -1490,7 +1472,7 @@
       "planned_candidate": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
       "planned_wheel_sha256": "72d1d44a36522a2a115386644c90f4f99a50f17f6554eba6e2643f4d1a6266b5",
       "identity_recovery_event_id": "green-092d715292bf428d95e441c2d539ce82",
-      "known_configuration_error": "旧模板CANDIDATE/WHEEL残留，尚未取得具体节点断言和启动边界",
+      "known_configuration_error": "旧模板CANDIDATE/WHEEL残留，Host准备校验在worker命令前拒绝，未启动worker",
       "kernel_failure_attribution": "NOT_ESTABLISHED",
       "worker_launch_confirmed": false,
       "benchmark_records": 0,
@@ -1501,6 +1483,25 @@
       "cleanup_applicability": "NO_NPU_WORKLOAD_STARTED",
       "launch_boundary_evidence_event": "green-d660cba215e34fd08ab79b3dad1441bb",
       "observed_utc": "2026-12-13T17:20:45Z"
+    },
+    {
+      "status": "FAIL",
+      "source_event_id": "green-73ef750429124ec69e023183a981448b",
+      "source_task": "pr3-pod2-e192-full-window-20261213/2",
+      "classification": "LOCAL_CACHED_READY_PRECONDITION_FAILURE",
+      "candidate": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
+      "npu_launch_confirmed": false,
+      "cleanup_confirmed": null,
+      "formal_performance_eligible": false,
+      "worker_launch_confirmed": false,
+      "host_commands_run": false,
+      "active_window_exists": false,
+      "summary_exists": false,
+      "coordinator_log_bytes": 0,
+      "cleanup_applicability": "NO_NPU_WORKLOAD_STARTED",
+      "recovery_event_id": "green-69037a3f2eb1430abe3ad55891de5596",
+      "exact_first_error": "controller main line23: cached ready host/status/candidate assertion before DirectSSH",
+      "recovery_task": "pr3-pod2-e192-full-failure-evidence-20261213/4"
     }
   ]
 }

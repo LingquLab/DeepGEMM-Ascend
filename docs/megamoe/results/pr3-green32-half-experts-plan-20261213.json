@@ -150,7 +150,7 @@
       "syntax": "PASS",
       "argument": "--num-experts 192",
       "default_num_experts": 384,
-      "device_validation": "旧标识尝试启动前FAIL，full新窗口结果待验收；实际版本与运行边界见result_file"
+      "device_validation": "两次尝试均在worker启动前FAIL：旧版本标识误配、旧缓存ready前置拒绝；full实机验证尚未通过，见result_file"
     },
     {
       "kind": "stage",
@@ -253,5 +253,5 @@
     "ep32-e0192-mte-no-dispatch-combine-bs1024-t1-c1"
   ],
   "result_file": "pr3-green32-e192-performance-20261213.json",
-  "full_validation": "LEGACY_IDENTITY_PRELAUNCH_FAIL_CORRECTED_WINDOW_PENDING"
+  "full_validation": "PRE_WORKER_FAILURES_FRESH_READY_PENDING"
 }

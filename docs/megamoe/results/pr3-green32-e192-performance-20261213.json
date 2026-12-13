@@ -3,7 +3,7 @@
   "world_size": 32,
   "num_experts": 192,
   "experts_per_rank": 6,
-  "updated_at": "2026-12-14T02:01:26.893150+08:00",
+  "updated_at": "2026-12-14T02:09:35.330413+08:00",
   "requested_paired_timer_configurations": 252,
   "completed_paired_timer_configurations": 48,
   "cpu_preflight": {
@@ -1411,25 +1411,7 @@
       "native_entry": "existing-native-no-dispatch-api"
     }
   ],
-  "active_request": {
-    "task": "pr3-pod2-e192-full-window-20261213/4",
-    "op_mode": "full",
-    "transport": "mte",
-    "batches": [
-      32,
-      64,
-      128,
-      256,
-      512,
-      1024
-    ],
-    "timers": [
-      0,
-      1
-    ],
-    "state": "REQUEST_PREPARED_NOT_SENT",
-    "npu_launch_confirmed": null
-  },
+  "active_request": null,
   "limitations": [
     "仅已列明op-mode/准备策略/BS/T0,T1/C1的配对已通过，不外推其他配置或长期稳定性",
     "阶段窗口每case每侧30正式轮A1→B1，不是ABBA；全部正式样本保留绿区",
@@ -1520,6 +1502,25 @@
       "recovery_event_id": "green-69037a3f2eb1430abe3ad55891de5596",
       "exact_first_error": "controller main line23: cached ready host/status/candidate assertion before DirectSSH",
       "recovery_task": "pr3-pod2-e192-full-failure-evidence-20261213/4"
+    },
+    {
+      "status": "FAIL",
+      "source_task": "pr3-pod2-e192-full-window-20261213/4",
+      "source_event_id": "green-11c2091e2bc44715aa390c3870e4ac87",
+      "backend": "tilexr",
+      "trial": "B1",
+      "transport": "mte",
+      "world_size": 32,
+      "num_experts": 192,
+      "classification": "POSTRUN_RECORD_SCHEMA_VERIFICATION_FAILURE",
+      "exact_first_error": "record verifier: KeyError 'align_mode'; wrapper assertion line137",
+      "controller_success_inferred_from_traceback": true,
+      "npu_launch_confirmed": true,
+      "cleanup_confirmed": null,
+      "output_fingerprint_verified": false,
+      "formal_performance_eligible": false,
+      "pending_windows": "B2/A2不下发；只读恢复落盘证据，不重跑B1",
+      "source_schema_clue": "固定full包装器给TileXR入口传align_mode=at-first，但未显式写入benchmark顶层；实际记录字段待核验"
     }
   ],
   "full_readiness": {

@@ -4,7 +4,7 @@
 
 ## 绿区32p补测与64p恢复排队
 
-**32p已恢复，E192专家减半用例优先。** E384 URMA WRITE非full保留62/72；E192主矩阵48/252，仅GMM/MTE准备12项、仅MTE Dispatch/MTE准备12项、MTE Dispatch＋GMM/MTE准备12项、GMM＋Combine/MTE准备12项通过，参考证据及cleanup确认。full已验收2/4窗（native/A1、tilexr/B1），每窗12项、每case30轮，384份逐rank输出和cleanup通过；这些单窗不追加配对进度。full TileXR B2、MTE六BS新窗口已准备，等待执行回执，实际启动和通过以各窗终态为准；四窗和60轮汇总未完成前不计ABBA通过。B1已通过独立只读复验：384份记录、固定worker对齐契约、clock共同参考、A1输出指纹和cleanup均验收完成。缺失字段通过固定源码SHA及明确at-first入参证明，未补字段、未改原样本、未重跑NPU，原EXEC FAIL保留；新B2仍须实时资源和Host锁复核。64p原等待条件不变。
+**32p已恢复，E192专家减半用例优先。** E384 URMA WRITE非full保留62/72；E192主矩阵48/252，仅GMM/MTE准备12项、仅MTE Dispatch/MTE准备12项、MTE Dispatch＋GMM/MTE准备12项、GMM＋Combine/MTE准备12项通过，参考证据及cleanup确认。full已验收3/4窗（native/A1、tilexr/B1、tilexr/B2），每窗12项、每case30轮，384份逐rank输出和cleanup通过；这些单窗不追加配对进度。full 原生 A2、MTE六BS新窗口已准备，等待执行回执，实际启动和通过以各窗终态为准；四窗和60轮汇总未完成前不计ABBA通过。B1已通过独立只读复验：384份记录、固定worker对齐契约、clock共同参考、A1输出指纹和cleanup均验收完成。缺失字段通过固定源码SHA及明确at-first入参证明，未补字段、未改原样本、未重跑NPU，原EXEC FAIL保留；后续NPU窗口仍须实时资源和Host锁复核。64p原等待条件不变。
 
 32p使用65–68各0–7卡，各窗口单独设置启动期限和超时；64p的57–64等待外部autotest整批结束后再复核资源，不以短暂空闲放行。clock保持开启且仅at-first，timer0/1分别测试。下方32p历史表默认E384，E192单独列明；16p历史矩阵保留原验证范围，不能替代本轮32p或64p验收。
 

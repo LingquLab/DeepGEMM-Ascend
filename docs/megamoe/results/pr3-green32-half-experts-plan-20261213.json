@@ -105,7 +105,7 @@
     "sdk"
   ],
   "requires_new_layout_registration_and_reference": true,
-  "device_validation": "PARTIAL：已列明配置60/252项通过，阶段与full ABBA范围见result_file",
+  "device_validation": "当前用户范围：no-dispatch-combine、仅MTE，六BS×T0/T1共12/12配对完成；其他模式历史统计独立保留，不再继续E192",
   "urma_dispatch_extensions": {
     "num_experts": 192,
     "inherit_existing_case_selection": true,
@@ -150,7 +150,7 @@
       "syntax": "PASS",
       "argument": "--num-experts 192",
       "default_num_experts": 384,
-      "device_validation": "MTE full六BS×T0/T1共12项ABBA配对通过；每侧原始采样60轮，四窗指纹一致与cleanup确认，其他profile待测"
+      "device_validation": "历史MTE full十二项ABBA已通过；full不在当前E192范围，不再继续其他准备策略"
     },
     {
       "kind": "stage",
@@ -160,7 +160,7 @@
       "syntax": "PASS",
       "argument": "--num-experts 192",
       "default_num_experts": 384,
-      "device_validation": "已列明阶段配置共48项配对通过，其余配置待测"
+      "device_validation": "当前纯GMM、仅MTE共12/12配对已完成；其他已采集阶段为历史结果，不继续E192"
     }
   ],
   "matrix": {
@@ -197,7 +197,8 @@
       "--num-experts",
       "192"
     ],
-    "completed_paired_timer_configurations": 60
+    "completed_paired_timer_configurations": 60,
+    "scope": "HISTORICAL_EXPANDED_MATRIX_NOT_ACTIVE_BACKLOG"
   },
   "generation_entry": "CrossZoneScript/pr3_stage/prepare_half_experts32.py",
   "generation_script_commit": "aa4c68c54a4df774d318fb4457c2ca28d2d01ad7",
@@ -306,5 +307,73 @@
     "pr3-pod2-e192-b1-record-reverify-20261214/1",
     "pr3-pod2-e192-full-window-20261213/5",
     "pr3-pod2-e192-full-window-20261213/6"
-  ]
+  ],
+  "active_scope": {
+    "op_modes": [
+      "no-dispatch-combine"
+    ],
+    "profiles": [
+      "mte"
+    ],
+    "batches": [
+      32,
+      64,
+      128,
+      256,
+      512,
+      1024
+    ],
+    "timers": [
+      0,
+      1
+    ],
+    "requested_paired_timer_cases": 12,
+    "completed_paired_timer_cases": 12,
+    "completed_profiles": [
+      "mte"
+    ],
+    "remaining_profiles": [],
+    "after_completion": "RESUME_E384_AFTER_CANCELLED_TASK_EFFECTS_VERIFIED",
+    "historical_expanded_matrix": {
+      "completed": 60,
+      "requested": 252,
+      "scope": "保留历史，不再按此范围继续E192"
+    },
+    "status": "COMPLETE_12_OF_12"
+  },
+  "communication_matrix_rule": {
+    "no_dispatch_combine": {
+      "timed": [
+        "gmm"
+      ],
+      "profiles": [
+        "mte"
+      ],
+      "note": "无计时内通信，仅一组Native/TileXR对比"
+    },
+    "no_dispatch": {
+      "timed": [
+        "gmm",
+        "combine"
+      ],
+      "vary_only": "combine",
+      "algorithms": [
+        "mte",
+        "urma"
+      ]
+    },
+    "no_combine": {
+      "timed": [
+        "dispatch",
+        "gmm"
+      ],
+      "vary_only": "dispatch",
+      "algorithms": [
+        "mte",
+        "urma"
+      ],
+      "native32_urma_dispatch_supported": false
+    },
+    "principle": "被裁掉的通信算子不随transport生成重复配置；MTE/URMA为算法，端口子配置按既定有效范围区分，不用MTE冒充URMA基线"
+  }
 }

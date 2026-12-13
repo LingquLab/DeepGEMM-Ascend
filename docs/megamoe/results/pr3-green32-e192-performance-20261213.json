@@ -3,7 +3,7 @@
   "world_size": 32,
   "num_experts": 192,
   "experts_per_rank": 6,
-  "updated_at": "2026-12-14T02:59:10.506049+08:00",
+  "updated_at": "2026-12-14T03:11:52.902328+08:00",
   "requested_paired_timer_configurations": 252,
   "completed_paired_timer_configurations": 60,
   "cpu_preflight": {
@@ -1834,25 +1834,7 @@
       }
     }
   ],
-  "active_request": {
-    "task": "pr3-pod2-e192-stage-pair-20261213/6",
-    "op_mode": "dispatch-combine",
-    "transport": "mte",
-    "batches": [
-      32,
-      64,
-      128,
-      256,
-      512,
-      1024
-    ],
-    "timers": [
-      0,
-      1
-    ],
-    "state": "REQUEST_PREPARED_NOT_SENT",
-    "npu_launch_confirmed": null
-  },
+  "active_request": null,
   "limitations": [
     "仅已列明op-mode/准备策略/BS/T0,T1/C1的配对已通过，不外推其他配置或长期稳定性",
     "阶段窗口每case每侧30正式轮A1→B1，不是ABBA；全部正式样本保留绿区",
@@ -3138,5 +3120,90 @@
     "stdout_limit_bytes": 65536,
     "npu_workloads_started": false,
     "acceptance": "尚未取得精简统计，不计ABBA通过；仅读已有保存文件恢复导出，不重复汇总"
-  }
+  },
+  "active_scope": {
+    "op_modes": [
+      "no-dispatch-combine"
+    ],
+    "profiles": [
+      "mte"
+    ],
+    "batches": [
+      32,
+      64,
+      128,
+      256,
+      512,
+      1024
+    ],
+    "timers": [
+      0,
+      1
+    ],
+    "requested_paired_timer_cases": 12,
+    "completed_paired_timer_cases": 12,
+    "completed_profiles": [
+      "mte"
+    ],
+    "remaining_profiles": [],
+    "after_completion": "RESUME_E384_AFTER_CANCELLED_TASK_EFFECTS_VERIFIED",
+    "historical_expanded_matrix": {
+      "completed": 60,
+      "requested": 252,
+      "scope": "保留历史，不再按此范围继续E192"
+    },
+    "status": "COMPLETE_12_OF_12"
+  },
+  "historical_matrix_scope": "旧扩展矩阵统计保留，不再作为当前E192待测范围",
+  "communication_matrix_rule": {
+    "no_dispatch_combine": {
+      "timed": [
+        "gmm"
+      ],
+      "profiles": [
+        "mte"
+      ],
+      "note": "无计时内通信，仅一组Native/TileXR对比"
+    },
+    "no_dispatch": {
+      "timed": [
+        "gmm",
+        "combine"
+      ],
+      "vary_only": "combine",
+      "algorithms": [
+        "mte",
+        "urma"
+      ]
+    },
+    "no_combine": {
+      "timed": [
+        "dispatch",
+        "gmm"
+      ],
+      "vary_only": "dispatch",
+      "algorithms": [
+        "mte",
+        "urma"
+      ],
+      "native32_urma_dispatch_supported": false
+    },
+    "principle": "被裁掉的通信算子不随transport生成重复配置；MTE/URMA为算法，端口子配置按既定有效范围区分，不用MTE冒充URMA基线"
+  },
+  "cancelled_windows": [
+    {
+      "status": "CANCELLED",
+      "source_task": "pr3-pod2-e192-stage-pair-20261213/6",
+      "source_event_id": "green-aa5e968073d44c2592074234b3f46fa9",
+      "execution_exit_code": 1,
+      "op_mode": "dispatch-combine",
+      "num_experts": 192,
+      "transport": "mte",
+      "reason": "用户缩小E192为no-dispatch-combine仅MTE；取消非GMM模式，不再接续",
+      "npu_launch_confirmed": null,
+      "cleanup_confirmed": null,
+      "performance_eligible": false,
+      "owned_effects_review": "PENDING_READ_ONLY_EVIDENCE"
+    }
+  ]
 }

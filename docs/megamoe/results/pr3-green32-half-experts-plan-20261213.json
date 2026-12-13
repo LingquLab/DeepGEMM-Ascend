@@ -150,7 +150,7 @@
       "syntax": "PASS",
       "argument": "--num-experts 192",
       "default_num_experts": 384,
-      "device_validation": "已验收3/4个full单窗；逐rank输出、模型身份及cleanup通过，ABBA/60轮汇总尚未完成"
+      "device_validation": "已验收4/4个full单窗；逐rank输出、模型身份及cleanup通过，ABBA/60轮汇总尚未完成"
     },
     {
       "kind": "stage",
@@ -292,6 +292,7 @@
   "verified_full_window_tasks": [
     "pr3-pod2-e192-full-window-20261213/3",
     "pr3-pod2-e192-b1-record-reverify-20261214/1",
-    "pr3-pod2-e192-full-window-20261213/5"
+    "pr3-pod2-e192-full-window-20261213/5",
+    "pr3-pod2-e192-full-window-20261213/6"
   ]
 }

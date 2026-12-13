@@ -3,7 +3,7 @@
   "world_size": 32,
   "num_experts": 192,
   "experts_per_rank": 6,
-  "updated_at": "2026-12-14T02:41:52.432455+08:00",
+  "updated_at": "2026-12-14T02:48:00.918780+08:00",
   "requested_paired_timer_configurations": 252,
   "completed_paired_timer_configurations": 48,
   "cpu_preflight": {
@@ -2652,6 +2652,33 @@
       "reference_a1_match": true,
       "paired_performance_eligible": false,
       "scope": "仅本窗12项；四窗均通过并从原始采样合并每侧60轮后验收正式ABBA"
+    }
+  ],
+  "full_aggregation_failures": [
+    {
+      "status": "FAIL",
+      "source_task": "pr3-pod2-e192-full-abba-20261214/1",
+      "source_event_id": "green-90523903dbf646b0bd829ce1bcabcff1",
+      "classification": "CPU_AGGREGATION_SAMPLER_CONTRACT_MISMATCH",
+      "npu_workloads_started": false,
+      "original_samples_modified": false,
+      "exact_error": "ValueError rank 0 的 iteration 缺失、重复或顺序不一致",
+      "cause": "合并样本为1..60，但元数据measured保留30且调用summarize_rank_samples使用默认iterations=30",
+      "correction": "副本元数据measured=60，显式iterations=60；原窗口样本保持30轮且不修改",
+      "local_verification": {
+        "real_sampler_tests": 2,
+        "record_tests": 5,
+        "status": "PASS",
+        "sampler_sha256": "9cae81d53da06d8aa90ca3ecf3c89b40bcae119d207e0b22c27f9db916d8b194",
+        "assertions": [
+          "真实sampler接受60轮及1920个rank样本",
+          "P50按60原样本重算而非平均窗口P50",
+          "源样本不变",
+          "原始轮次重复会拒绝"
+        ]
+      },
+      "formal_abba_completed": false,
+      "paired_cases_completed": 48
     }
   ]
 }

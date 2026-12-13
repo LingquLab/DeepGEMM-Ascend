@@ -1,0 +1,85 @@
+{
+  "status": "PARTIAL",
+  "world_size": 64,
+  "op_mode": "full",
+  "dispatch": "native-hcomm-urma-write",
+  "combine": "mte",
+  "bs": 32,
+  "timer": 0,
+  "clock": 1,
+  "base_candidate": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
+  "original_window": {
+    "status": "PASS",
+    "purpose": "failure evidence only; workload FAIL",
+    "source_task": "pr3-green64-native-urma-dispatch-failure-evidence-20261213/1",
+    "source_event_id": "green-f76887219455431ab2d3d11226534ada",
+    "run_id": "ep64-native-urma-dispatch-full-mte-A1-d5088f8e89",
+    "candidate": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
+    "worker_sha256": "4a10dd59d1d294451c6fe9fe965a6b4da9037d0910c3f29fbecaa5a8d2ba723f",
+    "backend": "native",
+    "dispatch": "native-hcomm-urma-write",
+    "combine": "mte",
+    "bs": 32,
+    "timer": 0,
+    "clock": 1,
+    "failure_boundary": "JIT CPU compilation; token_writer.hpp:193:81 expected semicolon at end of declaration",
+    "benchmark_records": 0,
+    "case_passed_events": 0,
+    "all_nodes_exit_code": 1,
+    "all_nodes_cleanup_confirmed": false,
+    "all_nodes_occupancy_after_all_idle": true,
+    "current_nodes_all_busy": true,
+    "current_processes_started_after_failed_result": true,
+    "npu_worker_processes_started": true,
+    "tested_kernel_launch_confirmed": false,
+    "root_cause_closed": false,
+    "elapsed_seconds_range": [
+      85.617,
+      87.077
+    ]
+  },
+  "cpu_compatibility": {
+    "source_task": "pr3-green64-native-urma-compile-probe-20261213/4",
+    "source_event_id": "green-4c108ec75d1c42b6a9eb4f91e16a8460",
+    "status": "PASS",
+    "compilation_validation": "PASS",
+    "npu_workloads_started": false,
+    "installed_files_unchanged": true,
+    "cann": "9.2.1",
+    "root": "/run/pr3-out/pr3-native64-full-compile-20261213-c0c8765224",
+    "results": [
+      {
+        "name": "public-batch",
+        "exit_code": 0,
+        "header_sha256": "fc2490ae5bdbcaa2e5404882ac51729dcd8bf7d705e6911c3c0640c44930a57e",
+        "binary_bytes": 148672
+      },
+      {
+        "name": "public-batch-cq-retired",
+        "exit_code": 0,
+        "header_sha256": "31863543864f747c79e88488ead5b8be50a3f48d7f7293f04012cf2f766ede6a",
+        "binary_bytes": 148672
+      }
+    ],
+    "source_origin": "reconstructed pinned718 configuration, not recovered cache",
+    "world_size": 64,
+    "bs": 32,
+    "allocation_capacity": 1024,
+    "max_progress_blocks": 3082,
+    "timer": 0,
+    "combine": "mte"
+  },
+  "current_window": {
+    "task": "pr3-green64-native-urma-dispatch-small-20261213",
+    "iteration": 3,
+    "writer_overlay": "public-batch-cq-retired",
+    "header_sha256": "31863543864f747c79e88488ead5b8be50a3f48d7f7293f04012cf2f766ede6a",
+    "status": "DISPATCHED_AWAITING_RESULT",
+    "npu_launch_confirmed": null,
+    "runtime_validation": "NOT_CONFIRMED"
+  },
+  "native64_urma6_combine_supported": false,
+  "new_performance_cases_accepted": 0,
+  "paired_comparison_eligible": false,
+  "limitation": "原生64p本候选仅URMA Dispatch/MTE Combine/T0；实际端点宽度未导出，不算后端百分比。原MTE Dispatch的14case单侧记录保留；32p暂停。"
+}

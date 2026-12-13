@@ -1,0 +1,136 @@
+{
+  "status": "PASS",
+  "scope": "蓝区16p独立诊断配对，不是未修改718候选的正式回归或ABBA",
+  "world_size": 16,
+  "op_mode": "dispatch",
+  "bs": 32,
+  "timer": 0,
+  "clock": 1,
+  "align_mode": "at-first",
+  "lead_us": 200000,
+  "warmups": 10,
+  "iterations_per_side": 30,
+  "candidate_base": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
+  "native16_diagnostic_host_sha256": "50f4ec6c02f78d584bcfd476b75055d34b92a7aade3703430dd63ae429cc6192",
+  "writer_header_sha256": "31863543864f747c79e88488ead5b8be50a3f48d7f7293f04012cf2f766ede6a",
+  "sdk_commit": "11e3d086e1bafee2fa230ad4f28f89c706527b65",
+  "sdk_library_sha256": "a1d9d15d18db72b17b9ea7815e04dc9174d6b29f22b9304cc126863e7c9bc677",
+  "tests_overlay_commit": "5823b5e2dfb9c806d015c49d8db3f0d24242cbe1",
+  "configuration": {
+    "hidden": 5120,
+    "intermediate_hidden": 2304,
+    "experts": 384,
+    "topk": 6,
+    "shared_experts": 1,
+    "clamp": 10,
+    "low_latency": 1,
+    "routing": "balanced",
+    "output": "BF16",
+    "allocation_capacity": 1024,
+    "workspace_progress_blocks": 796,
+    "dispatch_mode": "URMA WRITE with same first-block MTE strategy",
+    "combine_in_measured_interval": false,
+    "preparation_combine": "MTE outside event",
+    "phase": false,
+    "input_bytes_per_token": 5280,
+    "input_bytes_per_rank": 168960,
+    "routing_metadata_bytes_per_rank": 2304,
+    "actual_urma_payload_bytes": "未采集，含map/header/padding，不用input大小代替",
+    "configured_aic": 32,
+    "configured_aiv": 64,
+    "actual_active_lanes": "未采集",
+    "ccu_payload_loop_ms_bank": "不适用",
+    "per_peer_bandwidth": "未采集",
+    "topology": "16rank，逻辑上限15peer/rank、120无向卡对/240方向；跨机8peer/rank、64对/128方向。实际激活URMA peer/卡对/方向及瞬时双向并发未采集"
+  },
+  "port_verification": {
+    "native": "16rank全部port_mode6/widths[6]，每rank15通道",
+    "tilexr": "SDK实际16个六口+32个两口QP；Dispatch用QP0–14，全部位于六口段；Combine未执行，保留QP不算并发"
+  },
+  "unit": "us",
+  "statistics": "各侧30轮；逐轮取16rank最大NPU stream event耗时，再统计Min/P50/P95/Max",
+  "environment": {
+    "cann": "9.3.0",
+    "python": "3.12.14",
+    "torch": "2.12.0+cpu",
+    "torch_npu": "2.12.0.post2",
+    "driver": "25.1.rc5",
+    "soc": "Ascend950DT / dav-3510",
+    "toolchain": "Bisheng clang15.0.5，2026-10-27；GCC13.4；只读引用两机既有完整9.3依赖；与绿区9.2.1分开"
+  },
+  "native": {
+    "slowest_rank_us": {
+      "count": 30,
+      "min": 184.4179928302765,
+      "max": 193.6960071325302,
+      "range": 9.278014302253723,
+      "p50": 186.3124966621399,
+      "p95": 191.10545217990875,
+      "p99": 193.04379642009735
+    },
+    "rank_range_us": {
+      "count": 30,
+      "min": 8.939996361732483,
+      "max": 17.896011471748352,
+      "range": 8.95601511001587,
+      "p50": 12.080006301403046,
+      "p95": 17.248202860355374,
+      "p99": 17.80002161860466
+    },
+    "ranks_verified": 16,
+    "correctness_samples_passed": true,
+    "cleanup_confirmed": true,
+    "forced_kill": false
+  },
+  "tilexr": {
+    "slowest_rank_us": {
+      "count": 30,
+      "min": 194.59499418735504,
+      "max": 201.37499272823334,
+      "range": 6.779998540878296,
+      "p50": 197.48550653457642,
+      "p95": 200.69084614515305,
+      "p99": 201.18272349238396
+    },
+    "rank_range_us": {
+      "count": 30,
+      "min": 10.669007897377014,
+      "max": 17.505988478660583,
+      "range": 6.836980581283569,
+      "p50": 14.624997973442078,
+      "p95": 17.088347673416134,
+      "p99": 17.47321978211403
+    },
+    "ranks_verified": 16,
+    "correctness_samples_passed": true,
+    "cleanup_confirmed": true,
+    "forced_kill": false
+  },
+  "tilexr_vs_native_percent": 5.996919193615735,
+  "trials": {
+    "native": {
+      "path": "/mnt/weight/c00996840/ai/tmp/pr3-blue16-urma-dispatch-20261213-101138-587b50/trials/native-urma-dispatch-210804-44915b",
+      "worker_sha256": "5975d0de9fb536e1a82d29cfbf0824591e1914c4d427d3f5e0dd99c895c7ce8c"
+    },
+    "tilexr": {
+      "path": "/mnt/weight/c00996840/ai/tmp/pr3-blue16-urma-dispatch-20261213-101138-587b50/trials/tilexr-urma-dispatch-211121-a57966",
+      "worker_sha256": "5975d0de9fb536e1a82d29cfbf0824591e1914c4d427d3f5e0dd99c895c7ce8c"
+    }
+  },
+  "all_nodes_cleanup_confirmed": true,
+  "formal_abba_completed": false,
+  "paired_configuration_verified": true,
+  "limitation": "仅此BS32/T0/C1和诊断适配。未锁频/采功耗；单窗差异不归因于单独通信域或某条指令，不外推32p、64p、其他BS或长期稳定性。",
+  "resource_footprint": {
+    "total": "297111552\t/mnt/weight/c00996840/ai/tmp/pr3-blue16-urma-dispatch-20261213-101138-587b50\n",
+    "parts": "177192960\t/mnt/weight/c00996840/ai/tmp/pr3-blue16-urma-dispatch-20261213-101138-587b50/shared\n32444416\t/mnt/weight/c00996840/ai/tmp/pr3-blue16-urma-dispatch-20261213-101138-587b50/archives\n37830656\t/mnt/weight/c00996840/ai/tmp/pr3-blue16-urma-dispatch-20261213-101138-587b50/a5\n9793536\t/mnt/weight/c00996840/ai/tmp/pr3-blue16-urma-dispatch-20261213-101138-587b50/a5-23\n27291648\t/mnt/weight/c00996840/ai/tmp/pr3-blue16-urma-dispatch-20261213-101138-587b50/trials\n",
+    "free_bytes": 309741371785216,
+    "versions": {
+      "torch": "2.12.0+cpu",
+      "torch_npu": "2.12.0.post2",
+      "numpy": "2.5.3",
+      "tilelang": "0.1.15"
+    },
+    "runtime_versions": "Python 3.12.14\naarch64-conda-linux-gnu-g++ (conda-forge gcc 13.4.0-20) 13.4.0\nCopyright (C) 2023 Free Software Foundation, Inc.\nThis is free software; see the source for copying conditions.  There is NO\nwarranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.\n\n2026-10-27T20:37:56+08:00 clang version 15.0.5 (clang-5c68a1cb1231 flang-5c68a1cb1231)\nTarget: aarch64-unknown-linux-gnu\nThread model: posix\nInstalledDir: /tmp/c00996840/pr1-pr3-perf-0e590ce/cann/cann-9.3.0/bin\n"
+  }
+}

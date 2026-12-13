@@ -3,7 +3,7 @@
   "world_size": 32,
   "num_experts": 192,
   "experts_per_rank": 6,
-  "updated_at": "2026-12-14T01:48:30.013641+08:00",
+  "updated_at": "2026-12-14T01:52:58.086840+08:00",
   "requested_paired_timer_configurations": 252,
   "completed_paired_timer_configurations": 48,
   "cpu_preflight": {
@@ -1411,7 +1411,25 @@
       "native_entry": "existing-native-no-dispatch-api"
     }
   ],
-  "active_request": null,
+  "active_request": {
+    "task": "pr3-pod2-e192-full-window-20261213/3",
+    "op_mode": "full",
+    "transport": "mte",
+    "batches": [
+      32,
+      64,
+      128,
+      256,
+      512,
+      1024
+    ],
+    "timers": [
+      0,
+      1
+    ],
+    "state": "REQUEST_PREPARED_NOT_SENT",
+    "npu_launch_confirmed": null
+  },
   "limitations": [
     "仅已列明op-mode/准备策略/BS/T0,T1/C1的配对已通过，不外推其他配置或长期稳定性",
     "阶段窗口每case每侧30正式轮A1→B1，不是ABBA；全部正式样本保留绿区",
@@ -1503,5 +1521,40 @@
       "exact_first_error": "controller main line23: cached ready host/status/candidate assertion before DirectSSH",
       "recovery_task": "pr3-pod2-e192-full-failure-evidence-20261213/4"
     }
-  ]
+  ],
+  "full_readiness": {
+    "status": "PASS",
+    "source_task": "pr3-pod2-e192-current-ready-20261213/1",
+    "source_event_id": "green-700062f431214550bc7467792877e776",
+    "purpose": "四机实时ready及二进制只读核验＋CPU前置断言；不是full设备PASS",
+    "npu_workloads_started": false,
+    "candidate": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
+    "wheel_sha256": "72d1d44a36522a2a115386644c90f4f99a50f17f6554eba6e2643f4d1a6266b5",
+    "ready_snapshot": "runs/pr3-pod2-e192-current-ready-20261213/1/execution/current-ready.json",
+    "ready_snapshot_sha256": "8963e193bc95f457fd1b2b6d84f1d08c4411488f6a5071a24c8be4a804e2dc78",
+    "corrected_assets": "runs/pr3-pod2-e192-current-ready-20261213/1/execution/corrected-assets",
+    "controller_sha256": "2df49b1b665ed7a41477a0a3bc23f3e269825a47e58a9bb2425c29db4aeb48ec",
+    "host_sha256": "0d150ded4f216d4197b5053ffc4f802a05a570963e6d923e49f275eb67e65e58",
+    "worker_sha256": "6dfe1edaba26b46ddb12fbfbe07854fcca5d09a0902c3f00c65375f1f10f48b5",
+    "host_extension_sha256": "219437f600bfbc449ceb9a522c4899dcc2aca4cc95a193ff95546bad4f11370d",
+    "sdk_library_sha256": "3d4de632cf389ac05bcc8824788683efcf99d54ac1a6f08b9a6b0911039701a0",
+    "container_image": "sha256:f8d97d2a40c1a3cc94c1f906d29e7ec26c81e7ee8d193508d1b64dcae1efe435",
+    "hosts": [
+      "7.248.102.65",
+      "7.248.102.66",
+      "7.248.102.67",
+      "7.248.102.68"
+    ],
+    "source_ready_file": "/run/deepep-tilexr-pr3/pod2-performance-ready.json",
+    "source_ready_sha256_by_host": {
+      "7.248.102.65": "1c8f825aa3a4d37293d06aa83dbd7b9754b4f8cc03d0f2b911202e1705b723de",
+      "7.248.102.66": "ceea52a1eab2bd38efd088ae4c73a5b23d40e46c55962f5d240b969998011d28",
+      "7.248.102.67": "e1f24242362d48e027950178d766c56fbb69fde6bab44e01b6a12aaaf83bb585",
+      "7.248.102.68": "b1856e8ce8080a5486ca5019af1fd2423fda73c7343003f83f7eae51907f230a"
+    },
+    "all_four_live_ready_and_binary_identities_match": true,
+    "semantic_ready_gate_passed_before_any_host_call": true,
+    "failed_second_attempt_no_active_window": true,
+    "resource_occupancy_not_established_by_this_task": true
+  }
 }

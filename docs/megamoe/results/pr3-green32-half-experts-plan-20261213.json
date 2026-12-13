@@ -150,7 +150,7 @@
       "syntax": "PASS",
       "argument": "--num-experts 192",
       "default_num_experts": 384,
-      "device_validation": "两次尝试均在worker启动前FAIL：旧版本标识误配、旧缓存ready前置拒绝；full实机验证尚未通过，见result_file"
+      "device_validation": "实时四机ready及二进制核验、CPU前置断言通过；新full A1待资源与锁复核，尚无full设备PASS"
     },
     {
       "kind": "stage",
@@ -253,5 +253,40 @@
     "ep32-e0192-mte-no-dispatch-combine-bs1024-t1-c1"
   ],
   "result_file": "pr3-green32-e192-performance-20261213.json",
-  "full_validation": "PRE_WORKER_FAILURES_FRESH_READY_PENDING"
+  "full_validation": "FRESH_READY_CPU_GATE_PASS_DEVICE_WINDOW_PENDING",
+  "full_readiness": {
+    "status": "PASS",
+    "source_task": "pr3-pod2-e192-current-ready-20261213/1",
+    "source_event_id": "green-700062f431214550bc7467792877e776",
+    "purpose": "四机实时ready及二进制只读核验＋CPU前置断言；不是full设备PASS",
+    "npu_workloads_started": false,
+    "candidate": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
+    "wheel_sha256": "72d1d44a36522a2a115386644c90f4f99a50f17f6554eba6e2643f4d1a6266b5",
+    "ready_snapshot": "runs/pr3-pod2-e192-current-ready-20261213/1/execution/current-ready.json",
+    "ready_snapshot_sha256": "8963e193bc95f457fd1b2b6d84f1d08c4411488f6a5071a24c8be4a804e2dc78",
+    "corrected_assets": "runs/pr3-pod2-e192-current-ready-20261213/1/execution/corrected-assets",
+    "controller_sha256": "2df49b1b665ed7a41477a0a3bc23f3e269825a47e58a9bb2425c29db4aeb48ec",
+    "host_sha256": "0d150ded4f216d4197b5053ffc4f802a05a570963e6d923e49f275eb67e65e58",
+    "worker_sha256": "6dfe1edaba26b46ddb12fbfbe07854fcca5d09a0902c3f00c65375f1f10f48b5",
+    "host_extension_sha256": "219437f600bfbc449ceb9a522c4899dcc2aca4cc95a193ff95546bad4f11370d",
+    "sdk_library_sha256": "3d4de632cf389ac05bcc8824788683efcf99d54ac1a6f08b9a6b0911039701a0",
+    "container_image": "sha256:f8d97d2a40c1a3cc94c1f906d29e7ec26c81e7ee8d193508d1b64dcae1efe435",
+    "hosts": [
+      "7.248.102.65",
+      "7.248.102.66",
+      "7.248.102.67",
+      "7.248.102.68"
+    ],
+    "source_ready_file": "/run/deepep-tilexr-pr3/pod2-performance-ready.json",
+    "source_ready_sha256_by_host": {
+      "7.248.102.65": "1c8f825aa3a4d37293d06aa83dbd7b9754b4f8cc03d0f2b911202e1705b723de",
+      "7.248.102.66": "ceea52a1eab2bd38efd088ae4c73a5b23d40e46c55962f5d240b969998011d28",
+      "7.248.102.67": "e1f24242362d48e027950178d766c56fbb69fde6bab44e01b6a12aaaf83bb585",
+      "7.248.102.68": "b1856e8ce8080a5486ca5019af1fd2423fda73c7343003f83f7eae51907f230a"
+    },
+    "all_four_live_ready_and_binary_identities_match": true,
+    "semantic_ready_gate_passed_before_any_host_call": true,
+    "failed_second_attempt_no_active_window": true,
+    "resource_occupancy_not_established_by_this_task": true
+  }
 }

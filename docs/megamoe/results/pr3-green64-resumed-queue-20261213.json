@@ -53,10 +53,23 @@
   "formal_abba_completed": false,
   "resource_policy": "64卡全部空闲且连续六次探针通过；controller0、无不确定查询；保留逐卡锁和Host启动前占用检查",
   "feedback": "每个窗口完成即回报12个case的结果与收尾，再接续下一窗口；与32p独立，64p仅一个排队执行槽",
-  "planned_next_windows": [],
+  "planned_next_windows": [
+    {
+      "iteration": 4,
+      "backend": "native",
+      "transport": "urma6p2",
+      "trial": "A1",
+      "batches": [
+        64
+      ],
+      "case_count": 2,
+      "status": "PLANNED",
+      "script_commit": "42fc4e9bbd00459d41cce31fcccda72943f985b8"
+    }
+  ],
   "prior_failed_mte_window_preserved": true,
   "prior_failed_mte_control": "ep64-perf-full-mte-B1-09c1f89bcc",
-  "limitations": "URMA6仅Native A1的12项通过，ABBA为1/4；TileXR URMA6 B1约152秒、Native URMA6+2 A1约156秒均以143提前退出，最终cleanup未确认，部分记录仅作诊断。来源未明，不盲目重跑；先核查运行器CPU timeout语义和控制器时间线。原始FAIL及历史MTE失败保留。",
+  "limitations": "URMA6仅Native A1的12项通过，ABBA为1/4；TileXR URMA6 B1约152秒、Native URMA6+2 A1约156秒均143提前退出，最终cleanup未确认，部分记录仅供诊断。CPU timeout正常到期为124，历史143来源仍未明。后续显式拆BS64/T0/T1两项独立窗口，必须全64rank输出/最终cleanup及新鲜资源检查通过，不能替代六BS完整矩阵或ABBA；原FAIL保留。",
   "initial_dispatch": {
     "source_task": "pr3-green64-resumed-full-20261213/1",
     "source_dispatch_event_id": "blue-7590a3e795904ffa8341f0cc8f9ee583",
@@ -123,5 +136,6 @@
       "formal_performance_eligible": false,
       "diagnostic_file": "pr3-green64-urma6p2-native-failure-20261213.json"
     }
-  ]
+  ],
+  "exit143_cpu_evidence": "pr3-green64-exit143-cpu-20261213.json"
 }

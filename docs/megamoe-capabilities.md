@@ -20,7 +20,8 @@
 | full：MTE、URMA6、URMA6+2 | 三套六BS完整ABBA通过，每case每侧60正式轮 | 已完成 |
 | 六种非full：MTE | 六BS配对全部通过，每case每侧30正式轮、参考一致、收尾确认 | 已完成 |
 | 六种非full：URMA6、URMA6+2 | 06:07确认两种端口策略各六项全部通过，总进度12/12，参考一致、收尾确认 | 阶段配对已完成 |
-| URMA WRITE Dispatch参考 | MTE Combine路径扩容后BS32有完成记录，BS1024发生507015、收尾未确认 | URMA6 Combine的full六BS/T0/T1通过，每case30轮、指纹一致及cleanup确认；URMA6+2验证中，MTE失败保留 |
+| URMA WRITE Dispatch参考 | MTE Combine路径扩容后BS32有完成记录，BS1024发生507015、收尾未确认 | URMA6 Combine的full六BS/T0/T1通过，每case30轮、指纹一致及cleanup确认；MTE失败保留 |
+| URMA WRITE full / URMA6+2 | BS64/T1新域初始化返回-4；服务端bind 41300失败 | 三个局部case只读指纹复核通过；原窗FAIL、cleanup未确认，端口修正预检中 |
 | URMA WRITE阶段裁剪 | BS1024/T0/T1的纯Dispatch、Dispatch＋GMM及Dispatch＋URMA6 Combine通过，cleanup确认 | Dispatch＋MTE Combine在T0复现507015，收尾未确认；有限单窗差异不证明根因 |
 | 端口auto | BS32/T0/T1/C1的dispatch-combine、no-combine、no-dispatch三组auto配对通过，参考一致、cleanup确认 | 包含一窗Native保存记录重验；两轮原FAIL保留，不扩大至其他BS |
 | 内部阶段计时 | 六BS/T1内部Combine包络记录核验通过：MTE、URMA6、URMA6+2各四种含Combine模式，两侧共24窗口、32rank×30轮 | 包络包含等待与重叠；BS32的dispatch-combine/no-combine两侧T0/T1 MTE投影phase通过，URMA细分Dispatch trace未补齐 |

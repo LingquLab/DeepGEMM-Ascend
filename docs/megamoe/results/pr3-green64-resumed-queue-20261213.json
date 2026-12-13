@@ -53,24 +53,10 @@
   "formal_abba_completed": false,
   "resource_policy": "64卡全部空闲且连续六次探针通过；controller0、无不确定查询；保留逐卡锁和Host启动前占用检查",
   "feedback": "每个窗口完成即反馈实际case数、退出与清理，再安排下一64p窗口；32p当前用户暂停",
-  "planned_next_windows": [
-    {
-      "iteration": 5,
-      "backend": "tilexr",
-      "transport": "urma6p2",
-      "trial": "B1",
-      "batches": [
-        64
-      ],
-      "case_count": 2,
-      "reference_iteration": 4,
-      "status": "PLANNED",
-      "script_commit": "42fc4e9bbd00459d41cce31fcccda72943f985b8"
-    }
-  ],
+  "planned_next_windows": [],
   "prior_failed_mte_window_preserved": true,
   "prior_failed_mte_control": "ep64-perf-full-mte-B1-09c1f89bcc",
-  "limitations": "通过窗口为URMA6 Native A1六BS12项和URMA6+2 Native A1 BS64双timer2项，合计14个窗口/case记录。两个profile均未完成ABBA；失败窗部分记录排除，历史143来源未明。后续TileXR BS64须匹配第4轮同批次Native A1指纹并确认最终cleanup。32p暂停，不自动恢复。",
+  "limitations": "Native URMA6 A1六BS12项及Native URMA6+2 BS64 A1双timer2项PASS保留，合计14个窗口/case记录。BS64 TileXR B1真实启动后同步报507015，八机退出1、0 benchmark、最终cleanup未确认，暂停依赖B2/A2与同窗重试，继续只读取证；57/59当前占用归属待核，不清理不明进程。历史143与本次507015分开保留，32p用户暂停，不自动恢复。",
   "initial_dispatch": {
     "source_task": "pr3-green64-resumed-full-20261213/1",
     "source_dispatch_event_id": "blue-7590a3e795904ffa8341f0cc8f9ee583",
@@ -162,6 +148,26 @@
       "next_case_without_benchmark": "full-bs0064-t1",
       "formal_performance_eligible": false,
       "diagnostic_file": "pr3-green64-urma6p2-native-failure-20261213.json"
+    },
+    {
+      "status": "FAIL",
+      "source_task": "pr3-green64-resumed-full-20261213/5",
+      "source_event_id": "green-88d83d43c4ae45b2ac67ad3ded844f03",
+      "backend": "tilexr",
+      "transport": "urma6p2",
+      "trial": "B1",
+      "batches": [
+        64
+      ],
+      "case_count": 2,
+      "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep64-perf-full-urma6p2-B1-d8e0646ba0",
+      "npu_launch_confirmed": true,
+      "all_nodes_exit_code": 1,
+      "error_code": 507015,
+      "cleanup_confirmed": false,
+      "saved_benchmark_records": 0,
+      "formal_performance_eligible": false,
+      "diagnostic_file": "pr3-green64-urma6p2-bs64-b1-failure-20261213.json"
     }
   ],
   "exit143_cpu_evidence": "pr3-green64-exit143-cpu-20261213.json",

@@ -167,7 +167,7 @@
         64
       ],
       "timer_cases": 2,
-      "status": "PLANNED"
+      "status": "FAIL"
     },
     {
       "trial": "B2",
@@ -176,7 +176,7 @@
         64
       ],
       "timer_cases": 2,
-      "status": "CONDITIONAL_AFTER_PREVIOUS_PASS"
+      "status": "NOT_SCHEDULED_AFTER_B1_FAIL"
     },
     {
       "trial": "A2",
@@ -185,10 +185,29 @@
         64
       ],
       "timer_cases": 2,
-      "status": "CONDITIONAL_AFTER_PREVIOUS_PASS"
+      "status": "NOT_SCHEDULED_AFTER_B1_FAIL"
     }
   ],
-  "scope": "仅BS64的Native A1拆窗两项PASS，其他侧/BS不扩大；独立窗口不是完整ABBA",
+  "scope": "Native A1 BS64双timer PASS及最终cleanup保留；TileXR B1同步报507015、0 benchmark、最终cleanup未确认。不是已通过配对或ABBA。",
   "prior_failed_native_6p2_control": "ep64-perf-full-urma6p2-A1-0eb7b39148",
-  "prior_failed_native_6p2_preserved": true
+  "prior_failed_native_6p2_preserved": true,
+  "failed_windows": [
+    {
+      "status": "FAIL",
+      "source_task": "pr3-green64-resumed-full-20261213/5",
+      "source_event_id": "green-88d83d43c4ae45b2ac67ad3ded844f03",
+      "evidence_file": "pr3-green64-urma6p2-bs64-b1-failure-20261213.json",
+      "backend": "tilexr",
+      "trial": "B1",
+      "transport": "urma6p2",
+      "batches": [
+        64
+      ],
+      "npu_workloads_started": true,
+      "error_code": 507015,
+      "cleanup_confirmed": false,
+      "saved_benchmark_records": 0,
+      "formal_performance_eligible": false
+    }
+  ]
 }

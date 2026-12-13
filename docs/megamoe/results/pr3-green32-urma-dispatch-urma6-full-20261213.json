@@ -77,7 +77,7 @@
       ]
     }
   ],
-  "next_step": "URMA6p2 full两次FAIL保留，不再复跑；URMA6 BS128七模式raw phase先做CPU预检",
+  "next_step": "URMA6 BS128七模式raw phase已通过；URMA6p2 full两次FAIL保留，不再复跑",
   "full_mte_combine_failure_preserved": true,
   "root_cause_closed": false,
   "all_requested_cases_completed": true,
@@ -354,5 +354,15 @@
     ],
     "limitation": "Dispatch算法、后端/SDK实现和时间窗口不同；原生A1单窗30轮，TileXR分两窗各case30轮，不混入已有ABBA每侧60轮统计，不归因同算法加速或单个SDK改动",
     "full_precision_location": "各control_dir/summary.json及逐rank benchmark；保留完整精度、Min及rank极差（绿区）"
+  },
+  "raw_phase_capability": {
+    "status": "PASS",
+    "source_task": "pr3-pod2-raw-urma-phase-capability-20261213/1",
+    "source_event_id": "green-e5cbf64f61ab4934afe480af49a3b71f",
+    "bs": 128,
+    "transport": "urma6",
+    "timer_cases": 14,
+    "cleanup_confirmed": true,
+    "evidence_file": "pr3-green32-urma-raw-phase-20261213.json"
   }
 }

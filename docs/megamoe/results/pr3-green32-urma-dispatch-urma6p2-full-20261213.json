@@ -81,9 +81,178 @@
     "script_commit": "a5ef3cc5a4d2dffbb501ab611def1fd3598c89c2",
     "bootstrap_port_policy": "outside-client-ephemeral-range",
     "cpu_local_checks": "PASS",
-    "green_cpu_preflight": "RUNNING iteration4",
-    "npu_retry_started": false,
-    "scope": "independent full sequence to validate port selection and final cleanup; original FAIL preserved"
+    "green_cpu_preflight": "PASS iteration4",
+    "npu_retry_started": true,
+    "scope": "independent full sequence to validate port selection and final cleanup; original FAIL preserved",
+    "npu_retry_status": "FAIL",
+    "npu_retry_source_task": "pr3-pod2-sized-urma-full-probe-20261213/4"
   },
-  "limitation": "部分记录仅作诊断及只读参考证明，不拼接为原六BS干净窗口通过；未保存bind errno或端口当时占用者，不据此断言TIME_WAIT或具体冲突来源"
+  "limitation": "部分记录仅作诊断及只读参考证明，不拼接为原六BS干净窗口通过；未保存bind errno或端口当时占用者，不据此断言TIME_WAIT或具体冲突来源",
+  "retry": {
+    "status": "FAIL",
+    "source_task": "pr3-pod2-sized-urma-full-probe-20261213/4",
+    "source_failure_event": "green-e04b44c79ef14855b46ea7132e5ac346",
+    "source_evidence_task": "pr3-pod2-urma6p2-full-failure-evidence-20261213/3",
+    "source_evidence_event": "green-fbd93d18d1d140df96e353303da28bbe",
+    "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-full-urma6p2-R1-d76e9c555b",
+    "bootstrap_port": 11583,
+    "bootstrap_port_policy": "outside-client-ephemeral-range",
+    "client_ephemeral_range": [
+      32768,
+      60999
+    ],
+    "saved_cases": [
+      {
+        "bs": 32,
+        "timer": 0,
+        "ranks_with_saved_records": 32,
+        "benchmark_records": 32,
+        "reported_record_checks": "PASS",
+        "measurement_samples_per_rank": 30,
+        "reported_per_case_cleanup_completed": true,
+        "independent_native_mte_sha_revalidation": "NOT_RUN"
+      },
+      {
+        "bs": 32,
+        "timer": 1,
+        "ranks_with_saved_records": 32,
+        "benchmark_records": 32,
+        "reported_record_checks": "PASS",
+        "measurement_samples_per_rank": 30,
+        "reported_per_case_cleanup_completed": true,
+        "independent_native_mte_sha_revalidation": "NOT_RUN"
+      },
+      {
+        "bs": 64,
+        "timer": 0,
+        "ranks_with_saved_records": 32,
+        "benchmark_records": 32,
+        "reported_record_checks": "PASS",
+        "measurement_samples_per_rank": 30,
+        "reported_per_case_cleanup_completed": true,
+        "independent_native_mte_sha_revalidation": "NOT_RUN"
+      },
+      {
+        "bs": 64,
+        "timer": 1,
+        "ranks_with_saved_records": 32,
+        "benchmark_records": 32,
+        "reported_record_checks": "PASS",
+        "measurement_samples_per_rank": 30,
+        "reported_per_case_cleanup_completed": true,
+        "independent_native_mte_sha_revalidation": "NOT_RUN"
+      },
+      {
+        "bs": 128,
+        "timer": 0,
+        "ranks_with_saved_records": 32,
+        "benchmark_records": 32,
+        "reported_record_checks": "PASS",
+        "measurement_samples_per_rank": 30,
+        "reported_per_case_cleanup_completed": true,
+        "independent_native_mte_sha_revalidation": "NOT_RUN"
+      },
+      {
+        "bs": 128,
+        "timer": 1,
+        "ranks_with_saved_records": 32,
+        "benchmark_records": 32,
+        "reported_record_checks": "PASS",
+        "measurement_samples_per_rank": 30,
+        "reported_per_case_cleanup_completed": true,
+        "independent_native_mte_sha_revalidation": "NOT_RUN"
+      },
+      {
+        "bs": 256,
+        "timer": 0,
+        "ranks_with_saved_records": 32,
+        "benchmark_records": 32,
+        "reported_record_checks": "PASS",
+        "measurement_samples_per_rank": 30,
+        "reported_per_case_cleanup_completed": true,
+        "independent_native_mte_sha_revalidation": "NOT_RUN"
+      },
+      {
+        "bs": 256,
+        "timer": 1,
+        "ranks_with_saved_records": 32,
+        "benchmark_records": 32,
+        "reported_record_checks": "PASS",
+        "measurement_samples_per_rank": 30,
+        "reported_per_case_cleanup_completed": true,
+        "independent_native_mte_sha_revalidation": "NOT_RUN"
+      },
+      {
+        "bs": 512,
+        "timer": 0,
+        "ranks_with_saved_records": 32,
+        "benchmark_records": 32,
+        "reported_record_checks": "PASS",
+        "measurement_samples_per_rank": 30,
+        "reported_per_case_cleanup_completed": true,
+        "independent_native_mte_sha_revalidation": "NOT_RUN"
+      },
+      {
+        "bs": 512,
+        "timer": 1,
+        "ranks_with_saved_records": 32,
+        "benchmark_records": 32,
+        "reported_record_checks": "PASS",
+        "measurement_samples_per_rank": 30,
+        "reported_per_case_cleanup_completed": true,
+        "independent_native_mte_sha_revalidation": "NOT_RUN"
+      },
+      {
+        "bs": 1024,
+        "timer": 0,
+        "ranks_with_saved_records": 32,
+        "benchmark_records": 32,
+        "reported_record_checks": "PASS",
+        "measurement_samples_per_rank": 30,
+        "reported_per_case_cleanup_completed": true,
+        "independent_native_mte_sha_revalidation": "NOT_RUN"
+      }
+    ],
+    "failed_case": {
+      "bs": 1024,
+      "timer": 1,
+      "error_code": 507015,
+      "boundary": "timing.collect -> capture(self.timer, None) during T1 timer warmup",
+      "asynchronous_reporting_boundary": "clock_align.py launch exit: self.release.cpu().tolist()",
+      "device_error": "AI Core timeout or trap, subErrType 0x4",
+      "clock_root_cause_established": false
+    },
+    "nodes_exit_code": [
+      1,
+      1,
+      1,
+      1
+    ],
+    "cleanup_confirmed": false,
+    "final_cleanup_records": 0,
+    "all_nodes_occupancy_after_idle": true,
+    "formal_performance_eligible": false,
+    "independent_native_mte_sha_revalidation": "NOT_RUN",
+    "root_cause_closed": false,
+    "log_scan_bytes_by_host": {
+      "7.248.102.65": [
+        1525080,
+        1525080
+      ],
+      "7.248.102.66": [
+        2097152,
+        2575246
+      ],
+      "7.248.102.67": [
+        2097152,
+        2480433
+      ],
+      "7.248.102.68": [
+        2097152,
+        2575377
+      ]
+    },
+    "limitation": "部分主机日志扫描有上限；已保存逐rank记录齐全不等于独立参考指纹复核或完整窗口通过；idle不等于正常域清理确认"
+  },
+  "next_action": "停止6+2复跑及性能采集；六口URMA phase仅做BS128七模式T0/T1显式能力抽样，CPU预检已派发，未启动NPU"
 }

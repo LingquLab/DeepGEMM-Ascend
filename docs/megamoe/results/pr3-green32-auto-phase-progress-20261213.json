@@ -221,7 +221,7 @@
     "error_code": 507015,
     "cleanup_confirmed": false,
     "next_transport": "urma6p2",
-    "next_probe_status": "RUNNING",
+    "next_probe_status": "FAIL",
     "fourth_window_urma6_status": "PASS",
     "fourth_window_cleanup_confirmed": true,
     "full_probe_cleanup_confirmed": true,
@@ -238,6 +238,8 @@
       "pr3-pod2-sized-urma-full-probe-20261213/1",
       "pr3-pod2-sized-urma-full-probe-20261213/2"
     ],
-    "next_source_task": "pr3-pod2-sized-urma-full-probe-20261213/3"
+    "next_source_task": "pr3-pod2-sized-urma-full-probe-20261213/4",
+    "next_probe_cleanup_confirmed": false,
+    "next_action": "URMA6 BS128七模式raw phase CPU预检已派发；NPU尚未启动"
   }
 }

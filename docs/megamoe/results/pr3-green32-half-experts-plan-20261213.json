@@ -105,7 +105,7 @@
     "sdk"
   ],
   "requires_new_layout_registration_and_reference": true,
-  "device_validation": "PARTIAL：已列明阶段配置36/252项通过，完整范围见result_file",
+  "device_validation": "PARTIAL：已列明阶段配置48/252项通过，完整范围见result_file",
   "urma_dispatch_extensions": {
     "num_experts": 192,
     "inherit_existing_case_selection": true,
@@ -150,7 +150,7 @@
       "syntax": "PASS",
       "argument": "--num-experts 192",
       "default_num_experts": 384,
-      "device_validation": "NOT_RUN"
+      "device_validation": "首个Native full A1失败，未通过；首错和cleanup见result_file"
     },
     {
       "kind": "stage",
@@ -160,7 +160,7 @@
       "syntax": "PASS",
       "argument": "--num-experts 192",
       "default_num_experts": 384,
-      "device_validation": "已列明阶段配置共36项配对通过，其余配置待测"
+      "device_validation": "已列明阶段配置共48项配对通过，其余配置待测"
     }
   ],
   "matrix": {
@@ -197,7 +197,7 @@
       "--num-experts",
       "192"
     ],
-    "completed_paired_timer_configurations": 36
+    "completed_paired_timer_configurations": 48
   },
   "generation_entry": "CrossZoneScript/pr3_stage/prepare_half_experts32.py",
   "generation_script_commit": "aa4c68c54a4df774d318fb4457c2ca28d2d01ad7",
@@ -227,6 +227,18 @@
     "ep32-e0192-mte-no-combine-bs0512-t1-c1",
     "ep32-e0192-mte-no-combine-bs1024-t0-c1",
     "ep32-e0192-mte-no-combine-bs1024-t1-c1",
+    "ep32-e0192-mte-no-dispatch-bs0032-t0-c1",
+    "ep32-e0192-mte-no-dispatch-bs0032-t1-c1",
+    "ep32-e0192-mte-no-dispatch-bs0064-t0-c1",
+    "ep32-e0192-mte-no-dispatch-bs0064-t1-c1",
+    "ep32-e0192-mte-no-dispatch-bs0128-t0-c1",
+    "ep32-e0192-mte-no-dispatch-bs0128-t1-c1",
+    "ep32-e0192-mte-no-dispatch-bs0256-t0-c1",
+    "ep32-e0192-mte-no-dispatch-bs0256-t1-c1",
+    "ep32-e0192-mte-no-dispatch-bs0512-t0-c1",
+    "ep32-e0192-mte-no-dispatch-bs0512-t1-c1",
+    "ep32-e0192-mte-no-dispatch-bs1024-t0-c1",
+    "ep32-e0192-mte-no-dispatch-bs1024-t1-c1",
     "ep32-e0192-mte-no-dispatch-combine-bs0032-t0-c1",
     "ep32-e0192-mte-no-dispatch-combine-bs0032-t1-c1",
     "ep32-e0192-mte-no-dispatch-combine-bs0064-t0-c1",
@@ -240,5 +252,6 @@
     "ep32-e0192-mte-no-dispatch-combine-bs1024-t0-c1",
     "ep32-e0192-mte-no-dispatch-combine-bs1024-t1-c1"
   ],
-  "result_file": "pr3-green32-e192-performance-20261213.json"
+  "result_file": "pr3-green32-e192-performance-20261213.json",
+  "full_validation": "FIRST_A1_FAIL_UNRESOLVED_NOT_ABBA"
 }

@@ -1,0 +1,204 @@
+{
+  "hosts": [
+    "7.248.102.65",
+    "7.248.102.66",
+    "7.248.102.67",
+    "7.248.102.68"
+  ],
+  "devices": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "world_size": 32,
+  "clock_align": 1,
+  "align_mode": "at-first",
+  "lead_us": 200000,
+  "timers": [
+    0,
+    1
+  ],
+  "batches": [
+    32,
+    64,
+    128,
+    256,
+    512,
+    1024
+  ],
+  "warmups": 10,
+  "iterations": 30,
+  "allocation_capacity": 1024,
+  "model": {
+    "hidden": 5120,
+    "intermediate_hidden": 2304,
+    "experts": 192,
+    "topk": 6,
+    "shared": 1,
+    "clamp": 10,
+    "low_latency": true,
+    "routing": "balanced",
+    "rms_norm": false
+  },
+  "transports": [
+    {
+      "id": "mte",
+      "combine": "mte",
+      "ports": null
+    },
+    {
+      "id": "urma6",
+      "combine": "urma-v0",
+      "ports": "6"
+    },
+    {
+      "id": "urma6p2",
+      "combine": "urma-v0",
+      "ports": "6+2",
+      "requires_capability": true
+    }
+  ],
+  "modes": [
+    "full",
+    "no-dispatch",
+    "no-combine",
+    "no-dispatch-combine",
+    "dispatch",
+    "combine",
+    "dispatch-combine"
+  ],
+  "full_order": [
+    "native-A1",
+    "tilexr-B1",
+    "tilexr-B2",
+    "native-A2"
+  ],
+  "raw_samples_policy": "preserve-all-green-local",
+  "unavailable_ports_policy": "record-specific-evidence-and-run-6-port",
+  "status": "PENDING_USER_RESUME",
+  "npu_workloads_started": false,
+  "host_commands_run": false,
+  "model_variant": "e192",
+  "experts_per_rank": 6,
+  "original_experts": 384,
+  "original_model_retained": true,
+  "original_plan_sha256": "1ab24079ee99e985565f829198d555bd790b53674b055b1782f6daa16dbdf578",
+  "reference_policy": "两侧必须E192；独立重建参考/布局/注册验收；严禁复用E384输出指纹或性能，严禁MTE代替URMA Dispatch配对",
+  "resume_policy": "仅在用户恢复32p后按本变体入队；资源空闲不构成恢复授权",
+  "phase_trace": false,
+  "case_identity_fields": [
+    "world_size",
+    "num_experts",
+    "dispatch",
+    "combine",
+    "op_mode",
+    "bs",
+    "timer",
+    "clock",
+    "phase",
+    "candidate",
+    "sdk"
+  ],
+  "requires_new_layout_registration_and_reference": true,
+  "device_validation": "NOT_RUN",
+  "urma_dispatch_extensions": {
+    "num_experts": 192,
+    "inherit_existing_case_selection": true,
+    "batches": [
+      32,
+      64,
+      128,
+      256,
+      512,
+      1024
+    ],
+    "modes": [
+      "full",
+      "no-dispatch",
+      "no-combine",
+      "no-dispatch-combine",
+      "dispatch",
+      "combine",
+      "dispatch-combine"
+    ],
+    "timers": [
+      0,
+      1
+    ],
+    "combine_profiles": [
+      "mte",
+      "urma6",
+      "urma6p2"
+    ],
+    "phase": "继承原case显式开关，不混合phase捕获与phase关闭窗口",
+    "native32_urma_dispatch_supported_by_current_host": false,
+    "allow_mte_reference_substitution": false,
+    "status": "PENDING_CAPABILITY_AND_USER_RESUME",
+    "policy": "URMA WRITE既有扩展也增加E192；按实际能力独立验收，原生缺口保持缺口，E384失败不改写"
+  },
+  "prepared_workers": [
+    {
+      "kind": "full",
+      "base_sha256": "bd90ee2726ef89a03720dd96750786df8573554ef2c034ec2ac526bca3606ac4",
+      "file": "worker_full_experts.py",
+      "sha256": "6dfe1edaba26b46ddb12fbfbe07854fcca5d09a0902c3f00c65375f1f10f48b5",
+      "syntax": "PASS",
+      "argument": "--num-experts 192",
+      "default_num_experts": 384,
+      "device_validation": "NOT_RUN"
+    },
+    {
+      "kind": "stage",
+      "base_sha256": "b43e456db13296bfdbf60e371d98019ffe002b31db630f4a2259a40ed5bb24a6",
+      "file": "worker_stage_experts.py",
+      "sha256": "b848de4e33cffec52497b7c64b0be4a0d50a258dd92a393a85f6ff76536d8067",
+      "syntax": "PASS",
+      "argument": "--num-experts 192",
+      "default_num_experts": 384,
+      "device_validation": "NOT_RUN"
+    }
+  ],
+  "matrix": {
+    "num_experts": 192,
+    "batches": [
+      32,
+      64,
+      128,
+      256,
+      512,
+      1024
+    ],
+    "modes": [
+      "full",
+      "no-dispatch",
+      "no-combine",
+      "no-dispatch-combine",
+      "dispatch",
+      "combine",
+      "dispatch-combine"
+    ],
+    "timers": [
+      0,
+      1
+    ],
+    "preparation_profiles": [
+      "mte",
+      "urma6",
+      "urma6p2"
+    ],
+    "paired_timer_configurations": 252,
+    "case_id_template": "ep32-e0192-{profile}-{mode}-bs{bs:04d}-t{timer}-c1",
+    "worker_arguments": [
+      "--num-experts",
+      "192"
+    ]
+  },
+  "generation_entry": "CrossZoneScript/pr3_stage/prepare_half_experts32.py",
+  "generation_script_commit": "aa4c68c54a4df774d318fb4457c2ca28d2d01ad7",
+  "generation_source": "https://github.com/LingquLab/CrossZoneScript/blob/aa4c68c54a4df774d318fb4457c2ca28d2d01ad7/pr3_stage/prepare_half_experts32.py"
+}

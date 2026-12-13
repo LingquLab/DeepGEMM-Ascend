@@ -150,7 +150,7 @@
       "syntax": "PASS",
       "argument": "--num-experts 192",
       "default_num_experts": 384,
-      "device_validation": "full首个尝试FAIL，尚未获得实机验收；实际版本、首错与cleanup见result_file"
+      "device_validation": "旧标识尝试启动前FAIL，full新窗口结果待验收；实际版本与运行边界见result_file"
     },
     {
       "kind": "stage",
@@ -253,5 +253,5 @@
     "ep32-e0192-mte-no-dispatch-combine-bs1024-t1-c1"
   ],
   "result_file": "pr3-green32-e192-performance-20261213.json",
-  "full_validation": "FIRST_A1_FAIL_UNRESOLVED_NOT_ABBA"
+  "full_validation": "LEGACY_IDENTITY_PRELAUNCH_FAIL_CORRECTED_WINDOW_PENDING"
 }

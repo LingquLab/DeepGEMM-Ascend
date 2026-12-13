@@ -3,7 +3,7 @@
   "world_size": 32,
   "num_experts": 192,
   "experts_per_rank": 6,
-  "updated_at": "2026-12-14T02:48:00.918780+08:00",
+  "updated_at": "2026-12-14T02:52:44.992862+08:00",
   "requested_paired_timer_configurations": 252,
   "completed_paired_timer_configurations": 48,
   "cpu_preflight": {
@@ -2680,5 +2680,16 @@
       "formal_abba_completed": false,
       "paired_cases_completed": 48
     }
-  ]
+  ],
+  "full_aggregation_export_rejection": {
+    "status": "NEEDS_HUMAN",
+    "source_task": "pr3-pod2-e192-full-abba-20261214/2",
+    "source_event_id": "green-15f80caff003493c9271bbe5dcfdac17",
+    "execution_exit_code": 0,
+    "reason": "direct_output_rejected",
+    "stdout_bytes": 231995,
+    "stdout_limit_bytes": 65536,
+    "npu_workloads_started": false,
+    "acceptance": "尚未取得精简统计，不计ABBA通过；仅读已有保存文件恢复导出，不重复汇总"
+  }
 }

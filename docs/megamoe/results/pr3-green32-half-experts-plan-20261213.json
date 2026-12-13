@@ -253,7 +253,7 @@
     "ep32-e0192-mte-no-dispatch-combine-bs1024-t1-c1"
   ],
   "result_file": "pr3-green32-e192-performance-20261213.json",
-  "full_validation": "FOUR_WINDOWS_PASS_CORRECTED_CPU_AGGREGATION_PENDING",
+  "full_validation": "ABBA_AGGREGATE_EXIT0_COMPACT_EXPORT_ACCEPTANCE_PENDING",
   "full_readiness": {
     "status": "PASS",
     "source_task": "pr3-pod2-e192-current-ready-20261213/1",

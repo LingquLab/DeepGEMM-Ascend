@@ -726,7 +726,20 @@
       ]
     }
   ],
-  "active_window": null,
+  "active_window": {
+    "source_task": "pr3-pod2-resumed-urma-stage-performance-20261213/3",
+    "op_mode": "no-combine",
+    "batches": [
+      32,
+      64,
+      256,
+      512,
+      1024
+    ],
+    "phase_trace": false,
+    "status": "PROGRESS；尚未验收",
+    "script_commit": "9f1e914115703a1f1ed1dd4bbfb7b4a8907b8ad6"
+  },
   "configuration": {
     "hidden": 5120,
     "intermediate_hidden": 2304,
@@ -1125,8 +1138,12 @@
       "recovery": {
         "script_commit": "9f1e914115703a1f1ed1dd4bbfb7b4a8907b8ad6",
         "change": "保存启动前snapshot/occupancy；不放宽idle断言；busy/unknown拒绝及保存状态3项检查通过",
-        "prelaunch_read_only_recheck": "待派发",
-        "npu_retry_started": false
+        "prelaunch_read_only_recheck": "PASS:2026-12-13T06:11:26Z，两套原有探针均为32卡idle、controller0",
+        "preflight_source_task": "pr3-pod2-resumed-stage-performance-preflight-20261213/3",
+        "preflight_source_event_id": "green-920497606ae6400d8887a50929bfdcaf",
+        "retry_source_task": "pr3-pod2-resumed-urma-stage-performance-20261213/3",
+        "retry_status": "PROGRESS；尚未验收",
+        "retry_npu_launch_confirmed": null
       },
       "root_cause_closed": false
     }

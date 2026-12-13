@@ -1081,5 +1081,54 @@
       "delta_precision": "参考百分比由表中三位小数P50计算，保留两位；未声称原生完整精度重新导出",
       "configuration_note": "BS128复用独立phase捕获窗口；其他批次phase关闭。分窗不合并为ABBA，含Dispatch时两侧算法不同"
     }
+  ],
+  "failed_windows": [
+    {
+      "status": "FAIL",
+      "source_task": "pr3-pod2-resumed-urma-stage-performance-20261213/2",
+      "source_event_id": "green-e5600d6dd11c4ab3a89eab89ef84b241",
+      "op_mode": "no-combine",
+      "transport": "urma6",
+      "batches": [
+        32,
+        64,
+        256,
+        512,
+        1024
+      ],
+      "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-combine-urma6-R1-0e6ac8f34f",
+      "bootstrap_port": 14328,
+      "first_error": "Host main line57: assert all(v=='idle' for v in before.values())",
+      "host_boundary": "启动NPU前的第二次occupancy检查；同一Host先前resources.snapshot通过",
+      "all_nodes_rejected": true,
+      "stable_idle_observations_before_window": 6,
+      "secondary_occupancy_at_failure": "NOT_RECORDED;无法区分busy与unknown",
+      "npu_workloads_started": false,
+      "saved_case_records": 0,
+      "benchmark_cleanup": "NOT_APPLICABLE:尚未启动NPU；无逐rank benchmark cleanup记录",
+      "formal_performance_eligible": false,
+      "read_only_evidence": [
+        {
+          "source_task": "pr3-pod2-resumed-no-combine-failure-evidence-20261213/1",
+          "source_event_id": "green-67e471766ac94157810ef9a2985c6e43",
+          "all32idle": true,
+          "matching_pr3_workers": 0,
+          "observed_utc": "2026-12-13T06:00:49Z"
+        },
+        {
+          "source_task": "pr3-pod2-resumed-no-combine-failure-evidence-20261213/2",
+          "source_event_id": "green-d8d2bca563af4e8397f7d106f54a93b4",
+          "all_nodes_error": "AssertionError",
+          "host_error_line": 57
+        }
+      ],
+      "recovery": {
+        "script_commit": "9f1e914115703a1f1ed1dd4bbfb7b4a8907b8ad6",
+        "change": "保存启动前snapshot/occupancy；不放宽idle断言；busy/unknown拒绝及保存状态3项检查通过",
+        "prelaunch_read_only_recheck": "待派发",
+        "npu_retry_started": false
+      },
+      "root_cause_closed": false
+    }
   ]
 }

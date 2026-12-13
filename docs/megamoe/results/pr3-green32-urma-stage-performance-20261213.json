@@ -2,7 +2,7 @@
   "status": "PARTIAL",
   "world_size": 32,
   "profile": "URMA WRITE Dispatch/URMA6",
-  "resumed_authorization": "用户在原09:30轮次结束后明确恢复32p能力矩阵性能补测；64p继续停止",
+  "resumed_authorization": "用户恢复32p性能补测，并另行明确恢复64p空闲排队；两个任务流独立。",
   "candidate": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
   "tilexr_sdk_commit": "11e3d086e1bafee2fa230ad4f28f89c706527b65",
   "native_reference_sdk_commit": "365cb557d05ffa9d94e5d04b41596d08a3df0385",
@@ -2471,6 +2471,136 @@
         "retry_control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-combine-urma6-R1-39cc059898",
         "retry_cleanup_confirmed": true
       },
+      "root_cause_closed": false
+    },
+    {
+      "status": "FAIL",
+      "source_task": "pr3-pod2-resumed-urma-stage-performance-20261213/6",
+      "source_event_id": "green-d88060776f6c4312b728963cb8dd67f4",
+      "op_mode": "combine",
+      "read_only_evidence": {
+        "status": "PASS",
+        "purpose": "selected failure evidence; not workload PASS",
+        "source_task": "pr3-pod2-resumed-combine-failure-evidence-20261213/1",
+        "source_event_id": "green-6de7064df126457094effb3200f78a9c",
+        "workload_status": "FAIL",
+        "run_id": "ep32-perf-combine-urma6-R1-6288681aa5",
+        "op_mode": "combine",
+        "transport": "urma6",
+        "worker_sha256": "b43e456db13296bfdbf60e371d98019ffe002b31db630f4a2259a40ed5bb24a6",
+        "candidate": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
+        "bootstrap_port": 24681,
+        "observed_utc": "2026-12-13T08:17:22Z",
+        "hosts": [
+          "7.248.102.65",
+          "7.248.102.66",
+          "7.248.102.67",
+          "7.248.102.68"
+        ],
+        "nodes": [
+          {
+            "host": "7.248.102.65",
+            "exit_code": 124,
+            "elapsed_seconds": 1205.332,
+            "cleanup_confirmed": false,
+            "final_cleanup_records": 0,
+            "occupancy_before": "8idle",
+            "occupancy_after": "8idle",
+            "current_occupancy": "8idle",
+            "current_controllers": 0,
+            "current_target_named_processes_and_descendants": 0,
+            "process_scan_uncertain": false
+          },
+          {
+            "host": "7.248.102.66",
+            "exit_code": 124,
+            "elapsed_seconds": 1205.531,
+            "cleanup_confirmed": false,
+            "final_cleanup_records": 0,
+            "occupancy_before": "8idle",
+            "occupancy_after": "8idle",
+            "current_occupancy": "8idle",
+            "current_controllers": 0,
+            "current_target_named_processes_and_descendants": 0,
+            "process_scan_uncertain": false
+          },
+          {
+            "host": "7.248.102.67",
+            "exit_code": 124,
+            "elapsed_seconds": 1205.567,
+            "cleanup_confirmed": false,
+            "final_cleanup_records": 0,
+            "occupancy_before": "8idle",
+            "occupancy_after": "8idle",
+            "current_occupancy": "8idle",
+            "current_controllers": 0,
+            "current_target_named_processes_and_descendants": 0,
+            "process_scan_uncertain": false
+          },
+          {
+            "host": "7.248.102.68",
+            "exit_code": 124,
+            "elapsed_seconds": 1205.61,
+            "cleanup_confirmed": false,
+            "final_cleanup_records": 0,
+            "occupancy_before": "8idle",
+            "occupancy_after": "8idle",
+            "current_occupancy": "8idle",
+            "current_controllers": 0,
+            "current_target_named_processes_and_descendants": 0,
+            "process_scan_uncertain": false
+          }
+        ],
+        "partial_case": {
+          "case": "combine-bs0032-t0",
+          "records": 32,
+          "local_ranks_complete": true,
+          "correctness_samples_passed": true,
+          "per_case_cleanup_flags_true": 32,
+          "formal_performance_eligible": false
+        },
+        "failed_case": {
+          "case": "combine-bs0032-t1",
+          "records": 0
+        },
+        "confirmed_errors": [
+          {
+            "host": "7.248.102.66",
+            "type": "ValueError",
+            "rank": 11,
+            "lane": 70,
+            "message": "invalid native combine timer"
+          },
+          {
+            "host": "7.248.102.67",
+            "type": "ValueError",
+            "rank": 18,
+            "lane": 49,
+            "message": "invalid native combine timer"
+          }
+        ],
+        "reporting_boundary": {
+          "function": "deep_gemm.mega.timer.summarize_combine_rows",
+          "predicate": "version != TIMER_PROTOCOL_VERSION or not 0 < first <= last",
+          "raw_lane_values_available": false,
+          "subsequent_errors": "TileXR socket receive failures; window budget exit124 after about1205s",
+          "root_cause_closed": false
+        },
+        "resource_limit": "Current process occupancy checks do not independently prove device-side resource recovery; original final cleanup remains unconfirmed. No reset or external process termination.",
+        "next_mode": "no-dispatch-combine; independent GMM-only stage; fresh launch probes required"
+      },
+      "formal_performance_eligible": false,
+      "root_cause_closed": false
+    },
+    {
+      "status": "FAIL",
+      "source_task": "pr3-pod2-resumed-urma-stage-performance-20261213/7",
+      "source_event_id": "green-66cf775174804c9ba3216c3e3f60c34a",
+      "op_mode": "no-dispatch-combine",
+      "first_error": "回执省略stderr；已派发保存异常/启动前资源记录只读回查，失败边界待确认",
+      "npu_workloads_started": null,
+      "cleanup_confirmed": null,
+      "formal_performance_eligible": false,
       "root_cause_closed": false
     }
   ]

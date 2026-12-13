@@ -56,22 +56,16 @@
   "planned_next_windows": [
     {
       "iteration": 3,
-      "backend": "tilexr",
-      "transport": "urma6",
-      "trial": "B2",
-      "reference_iteration": 1
-    },
-    {
-      "iteration": 4,
       "backend": "native",
-      "transport": "urma6",
-      "trial": "A2",
-      "reference_iteration": 1
+      "transport": "urma6p2",
+      "trial": "A1",
+      "case_count": 12,
+      "status": "PLANNED"
     }
   ],
   "prior_failed_mte_window_preserved": true,
   "prior_failed_mte_control": "ep64-perf-full-mte-B1-09c1f89bcc",
-  "limitations": "A1单窗12项通过并清理确认，ABBA完成1/4窗口；B1已派发，是否启动及验收以回执为准；历史MTE失败、退出124及cleanup未确认不改写",
+  "limitations": "URMA6只有Native A1的12项通过，ABBA为1/4；TileXR B1在约152秒以143提前退出，最终cleanup未确认，4项部分记录仅作诊断。停止依赖B2/A2及ABBA合并；独立Native URMA6+2拟排队。历史MTE失败保留。",
   "initial_dispatch": {
     "source_task": "pr3-green64-resumed-full-20261213/1",
     "source_dispatch_event_id": "blue-7590a3e795904ffa8341f0cc8f9ee583",
@@ -93,15 +87,29 @@
       "output_hashes_sha256": "f1a726151e96cd180e2ed7ee938095d0b1ba27031cc56a5304d516c8993b9b2d"
     }
   ],
-  "active_window": {
-    "source_task": "pr3-green64-resumed-full-20261213/2",
-    "source_dispatch_event_id": "blue-79fa8402f3604fa88e2cc696279c3ff3",
-    "backend": "tilexr",
-    "trial": "B1",
-    "status": "DISPATCHED",
-    "case_count": 12,
-    "reference_iteration": 1,
-    "npu_launch_confirmed": null
-  },
-  "performance_file": "pr3-green64-urma6-full-20261213.json"
+  "active_window": null,
+  "performance_file": "pr3-green64-urma6-full-20261213.json",
+  "failed_windows": [
+    {
+      "status": "FAIL",
+      "source_task": "pr3-green64-resumed-full-20261213/2",
+      "source_event_id": "green-19c939a7f4b848efaec4ee3c176f306d",
+      "backend": "tilexr",
+      "trial": "B1",
+      "transport": "urma6",
+      "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep64-perf-full-urma6-B1-fdc7dfae47",
+      "npu_launch_confirmed": true,
+      "all_nodes_exit_code": 143,
+      "cleanup_confirmed": false,
+      "elapsed_seconds_range": [
+        151.964,
+        152.733
+      ],
+      "configured_window_seconds": 1800,
+      "partial_completed_cases": 4,
+      "formal_performance_eligible": false,
+      "diagnostic_file": "pr3-green64-urma6-b1-failure-20261213.json",
+      "next_case_without_benchmark": "full-bs0128-t0"
+    }
+  ]
 }

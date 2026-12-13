@@ -248,24 +248,41 @@
   },
   "pending_windows": [
     {
-      "trial": "B1",
-      "backend": "tilexr",
-      "timer_cases": 12,
-      "status": "DISPATCHED"
-    },
-    {
       "trial": "B2",
       "backend": "tilexr",
       "timer_cases": 12,
-      "status": "PLANNED"
+      "status": "NOT_SCHEDULED_AFTER_B1_FAIL"
     },
     {
       "trial": "A2",
       "backend": "native",
       "timer_cases": 12,
-      "status": "PLANNED"
+      "status": "NOT_SCHEDULED_AFTER_B1_FAIL"
     }
   ],
   "prior_failed_mte_window_preserved": true,
-  "scope": "Native A1六BS/T0/T1单窗12项通过；仅用于后续配对，尚未合并ABBA；B1已派发待验收"
+  "scope": "Native A1六BS/T0/T1单窗12项通过；TileXR B1 FAIL143、最终cleanup未确认，部分case仅供诊断；ABBA未完成，不能合并失败窗。",
+  "failed_windows": [
+    {
+      "status": "FAIL",
+      "source_task": "pr3-green64-resumed-full-20261213/2",
+      "source_event_id": "green-19c939a7f4b848efaec4ee3c176f306d",
+      "backend": "tilexr",
+      "trial": "B1",
+      "transport": "urma6",
+      "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep64-perf-full-urma6-B1-fdc7dfae47",
+      "npu_launch_confirmed": true,
+      "all_nodes_exit_code": 143,
+      "cleanup_confirmed": false,
+      "elapsed_seconds_range": [
+        151.964,
+        152.733
+      ],
+      "configured_window_seconds": 1800,
+      "partial_completed_cases": 4,
+      "formal_performance_eligible": false,
+      "diagnostic_file": "pr3-green64-urma6-b1-failure-20261213.json",
+      "next_case_without_benchmark": "full-bs0128-t0"
+    }
+  ]
 }

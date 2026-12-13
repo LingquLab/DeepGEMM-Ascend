@@ -3,7 +3,7 @@
   "world_size": 32,
   "num_experts": 192,
   "experts_per_rank": 6,
-  "updated_at": "2026-12-14T01:07:12.572377+08:00",
+  "updated_at": "2026-12-14T01:21:48.840239+08:00",
   "requested_paired_timer_configurations": 252,
   "completed_paired_timer_configurations": 48,
   "cpu_preflight": {
@@ -1462,11 +1462,18 @@
         512,
         1024
       ],
-      "exact_first_error": "PENDING_READONLY_EVIDENCE",
+      "exact_first_error": "PENDING_NODE_ASSERTION_DETAIL",
       "npu_launch_confirmed": null,
       "cleanup_confirmed": null,
       "formal_performance_eligible": false,
-      "pending_windows": "B1/B2/A2未下发，不自动重跑"
+      "pending_windows": "B1/B2/A2未下发，不自动重跑",
+      "actual_candidate": "6eecf7c3b0dbc57b4468be31de391053ed5d8201",
+      "actual_wheel_sha256": "06ebbfd75e4b999f23614bea103aea27cd3f4375057e9a4e632ede4256b5a81b",
+      "planned_candidate": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
+      "planned_wheel_sha256": "72d1d44a36522a2a115386644c90f4f99a50f17f6554eba6e2643f4d1a6266b5",
+      "identity_recovery_event_id": "green-092d715292bf428d95e441c2d539ce82",
+      "known_configuration_error": "旧模板CANDIDATE/WHEEL残留，尚未取得具体节点断言和启动边界",
+      "kernel_failure_attribution": "NOT_ESTABLISHED"
     }
   ]
 }

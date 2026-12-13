@@ -3,7 +3,7 @@
   "world_size": 32,
   "num_experts": 192,
   "experts_per_rank": 6,
-  "updated_at": "2026-12-14T01:21:48.840239+08:00",
+  "updated_at": "2026-12-14T01:32:25.536433+08:00",
   "requested_paired_timer_configurations": 252,
   "completed_paired_timer_configurations": 48,
   "cpu_preflight": {
@@ -1411,7 +1411,25 @@
       "native_entry": "existing-native-no-dispatch-api"
     }
   ],
-  "active_request": null,
+  "active_request": {
+    "task": "pr3-pod2-e192-full-window-20261213/2",
+    "op_mode": "full",
+    "transport": "mte",
+    "batches": [
+      32,
+      64,
+      128,
+      256,
+      512,
+      1024
+    ],
+    "timers": [
+      0,
+      1
+    ],
+    "state": "PROGRESS_RECEIVED_NPU_LAUNCH_NOT_CONFIRMED",
+    "npu_launch_confirmed": null
+  },
   "limitations": [
     "仅已列明op-mode/准备策略/BS/T0,T1/C1的配对已通过，不外推其他配置或长期稳定性",
     "阶段窗口每case每侧30正式轮A1→B1，不是ABBA；全部正式样本保留绿区",
@@ -1462,8 +1480,8 @@
         512,
         1024
       ],
-      "exact_first_error": "PENDING_NODE_ASSERTION_DETAIL",
-      "npu_launch_confirmed": null,
+      "exact_first_error": "Host ready candidate/wheel validation precedes worker command; allnodes AssertionError",
+      "npu_launch_confirmed": false,
       "cleanup_confirmed": null,
       "formal_performance_eligible": false,
       "pending_windows": "B1/B2/A2未下发，不自动重跑",
@@ -1473,7 +1491,16 @@
       "planned_wheel_sha256": "72d1d44a36522a2a115386644c90f4f99a50f17f6554eba6e2643f4d1a6266b5",
       "identity_recovery_event_id": "green-092d715292bf428d95e441c2d539ce82",
       "known_configuration_error": "旧模板CANDIDATE/WHEEL残留，尚未取得具体节点断言和启动边界",
-      "kernel_failure_attribution": "NOT_ESTABLISHED"
+      "kernel_failure_attribution": "NOT_ESTABLISHED",
+      "worker_launch_confirmed": false,
+      "benchmark_records": 0,
+      "ready_count": 0,
+      "current_target_processes": 0,
+      "all32_idle_at_observation": true,
+      "classification": "PRE_WORKER_IDENTITY_ADMISSION_FAILURE",
+      "cleanup_applicability": "NO_NPU_WORKLOAD_STARTED",
+      "launch_boundary_evidence_event": "green-d660cba215e34fd08ab79b3dad1441bb",
+      "observed_utc": "2026-12-13T17:20:45Z"
     }
   ]
 }

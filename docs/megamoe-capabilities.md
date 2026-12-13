@@ -4,7 +4,7 @@
 
 ## 绿区32p补测与64p恢复排队
 
-**32p已恢复，E192专家减半用例优先。** E384 URMA WRITE非full保留62/72；E192主矩阵48/252，仅GMM/MTE准备12项、仅MTE Dispatch/MTE准备12项、MTE Dispatch＋GMM/MTE准备12项、GMM＋Combine/MTE准备12项通过，参考证据及cleanup确认。full已验收1/4窗（native/A1），每窗12项、每case30轮，384份逐rank输出和cleanup通过；这些单窗不追加配对进度。TileXR B1包装器在运行后逐rank记录验收阶段FAIL（KeyError align_mode），输出指纹、实际记录字段和cleanup只读取证中；不重跑B1、不接续B2/A2。历史两次启动前FAIL保留，Native A1已验收范围不变。64p原等待条件不变。
+**32p已恢复，E192专家减半用例优先。** E384 URMA WRITE非full保留62/72；E192主矩阵48/252，仅GMM/MTE准备12项、仅MTE Dispatch/MTE准备12项、MTE Dispatch＋GMM/MTE准备12项、GMM＋Combine/MTE准备12项通过，参考证据及cleanup确认。full已验收1/4窗（native/A1），每窗12项、每case30轮，384份逐rank输出和cleanup通过；这些单窗不追加配对进度。TileXR B1原包装器FAIL保留；只读取证确认四节点六BS×T0/T1设备结果PASS、384份采样与模型身份完整、cleanup通过，02:12:03 UTC+8后查32卡空闲。384份记录缺align_mode顶层字段，已定位与原生记录的契约差异；原控制器摘要与A1包装器重算摘要须统一算法逐rank审计，尚不能据两个摘要不同判输出不同。不重跑B1、不接续B2/A2。64p原等待条件不变。
 
 32p使用65–68各0–7卡，各窗口单独设置启动期限和超时；64p的57–64等待外部autotest整批结束后再复核资源，不以短暂空闲放行。clock保持开启且仅at-first，timer0/1分别测试。下方32p历史表默认E384，E192单独列明；16p历史矩阵保留原验证范围，不能替代本轮32p或64p验收。
 

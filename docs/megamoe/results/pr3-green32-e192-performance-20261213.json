@@ -1,0 +1,194 @@
+{
+  "status": "PARTIAL",
+  "world_size": 32,
+  "num_experts": 192,
+  "experts_per_rank": 6,
+  "updated_at": "2026-12-13T23:57:08.942635+08:00",
+  "requested_paired_timer_configurations": 252,
+  "completed_paired_timer_configurations": 2,
+  "cpu_preflight": {
+    "status": "PASS",
+    "purpose": "只验证CPU布局和注册大小边界，不代表其他配置实机通过",
+    "source_event_id": "green-bdc93a1efb7a4c8c90641ebae5948e05",
+    "source_task": "pr3-pod2-e192-preflight-20261213/6",
+    "world_size": 32,
+    "num_experts": 192,
+    "experts_per_rank": 6,
+    "hosts": [
+      "7.248.102.65",
+      "7.248.102.66",
+      "7.248.102.67",
+      "7.248.102.68"
+    ],
+    "npu_initialized": false,
+    "npu_workloads_started": false,
+    "host_extension_sha256": "219437f600bfbc449ceb9a522c4899dcc2aca4cc95a193ff95546bad4f11370d",
+    "layout_rows": 12,
+    "all_hosts_same_layout": true,
+    "capacities": [
+      32,
+      64,
+      128,
+      256,
+      512,
+      1024
+    ],
+    "mte_workspace_bytes": [
+      257949696,
+      262144000,
+      268435456,
+      281018368,
+      306184192,
+      356515840
+    ],
+    "urma_write_workspace_bytes": [
+      322961408,
+      392167424,
+      528482304,
+      801112064,
+      1346371584,
+      2436890624
+    ],
+    "registration_reserve_bytes": 4194304,
+    "all_registration_uint32_bounds": true,
+    "actual_registration": "NOT_RUN",
+    "device_validation": "NOT_RUN"
+  },
+  "completed_pairs": [
+    {
+      "status": "PASS",
+      "source_event_id": "green-7b7ea609f2e6476db023e0004b308f60",
+      "source_task": "pr3-pod2-e192-stage-pair-20261213/1",
+      "world_size": 32,
+      "num_experts": 192,
+      "experts_per_rank": 6,
+      "op_mode": "no-dispatch-combine",
+      "transport": "mte",
+      "batches": [
+        32
+      ],
+      "timers": [
+        0,
+        1
+      ],
+      "clock": 1,
+      "align_mode": "at-first",
+      "lead_us": 200000,
+      "phase_trace": false,
+      "dispatch_urma_write": false,
+      "candidate": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
+      "worker_sha256": "b848de4e33cffec52497b7c64b0be4a0d50a258dd92a393a85f6ff76536d8067",
+      "sdk_commit": "11e3d086e1bafee2fa230ad4f28f89c706527b65",
+      "iterations_per_side_per_case": 30,
+      "warmups": 10,
+      "reference_evidence_sha256": "bb0ebb3e85852dbe5391963651a977bbf5217a0060502c023f5ff510cb271fea",
+      "paired_reference_agreement": true,
+      "cleanup_confirmed": true,
+      "host_model_assertions_all_ranks": true,
+      "formal_abba_completed": false,
+      "control_dirs": {
+        "native": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-e192-perf-no-dispatch-combine-mte-A1-7ecdac0433",
+        "tilexr": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-e192-perf-no-dispatch-combine-mte-B1-5555ea1493"
+      },
+      "cases": [
+        {
+          "bs": 32,
+          "timer": 0,
+          "native": {
+            "count": 30,
+            "min": 59.2150017619133,
+            "p50": 60.02900004386902,
+            "p95": 60.82709971815348,
+            "max": 61.58899888396263
+          },
+          "tilexr": {
+            "count": 30,
+            "min": 59.44199860095978,
+            "p50": 60.29699929058552,
+            "p95": 61.065700463950634,
+            "max": 61.438001692295074
+          },
+          "tilexr_vs_native_percent": 0.44644962688140666
+        },
+        {
+          "bs": 32,
+          "timer": 1,
+          "native": {
+            "count": 30,
+            "min": 61.20400130748749,
+            "p50": 61.8709996342659,
+            "p95": 63.16079907119274,
+            "max": 67.87999719381332
+          },
+          "tilexr": {
+            "count": 30,
+            "min": 61.124999076128006,
+            "p50": 61.49899959564209,
+            "p95": 62.58764751255512,
+            "max": 65.94900041818619
+          },
+          "tilexr_vs_native_percent": -0.6012510559434747
+        }
+      ],
+      "configuration": {
+        "hidden": 5120,
+        "intermediate_hidden": 2304,
+        "experts": 192,
+        "experts_per_rank": 6,
+        "topk": 6,
+        "shared_experts": 1,
+        "clamp": 10,
+        "low_latency": 1,
+        "routing": "balanced",
+        "output": "BF16",
+        "allocation_capacity": 1024,
+        "input_bytes_per_token": 5280,
+        "routing_metadata_bytes_per_token": 72,
+        "configured_aic": 32,
+        "configured_aiv": 64,
+        "actual_active_lanes": "未采集",
+        "in_event_communication_peers_per_rank": 0,
+        "in_event_card_pairs": 0,
+        "in_event_directions": 0,
+        "preparation": "区间外full MTE准备；实际payload、瞬时双向并发与逐peer带宽未采集",
+        "ccu_payload_loop_ms_bank": "不适用",
+        "statistics": "每轮32rank最大NPU stream event耗时，再统计Min/P50/P95/Max；单位µs",
+        "clock": "C1/at-first/lead200000µs，phase关闭",
+        "timing_boundary": "仅GMM；参考准备、JIT、clock校准和校验均在event外",
+        "reference": "两侧独立新建E192参考且哈希一致，不复用E384",
+        "control": {
+          "native": "hccl",
+          "tilexr": "tilexr-bootstrap"
+        },
+        "wheel_sha256": "72d1d44a36522a2a115386644c90f4f99a50f17f6554eba6e2643f4d1a6266b5",
+        "host_extension_sha256": "219437f600bfbc449ceb9a522c4899dcc2aca4cc95a193ff95546bad4f11370d",
+        "sdk_library_sha256": "3d4de632cf389ac05bcc8824788683efcf99d54ac1a6f08b9a6b0911039701a0",
+        "test_source_commit": "5823b5e2dfb9c806d015c49d8db3f0d24242cbe1",
+        "container_image": "sha256:f8d97d2a40c1a3cc94c1f906d29e7ec26c81e7ee8d193508d1b64dcae1efe435"
+      }
+    }
+  ],
+  "active_request": {
+    "task": "pr3-pod2-e192-stage-pair-20261213/2",
+    "op_mode": "no-dispatch-combine",
+    "transport": "mte",
+    "batches": [
+      64,
+      128,
+      256,
+      512,
+      1024
+    ],
+    "timers": [
+      0,
+      1
+    ],
+    "state": "PROGRESS_RECEIVED",
+    "npu_launch_confirmed": null
+  },
+  "limitations": [
+    "仅BS32的仅GMM/MTE准备/T0,T1/C1配对已通过，不外推其他配置或长期稳定性",
+    "每侧30轮A1→B1，不是ABBA；所有正式样本保留绿区",
+    "原生32p URMA Dispatch入口仍不支持，不用MTE性能代替URMA基线"
+  ]
+}

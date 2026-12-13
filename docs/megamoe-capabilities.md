@@ -2,7 +2,7 @@
 
 ## 绿区32p补测与64p归档
 
-32p使用65–68各0–7卡，继续补齐能力矩阵，截止北京时间2026-12-13 09:30；64p的57–64已按用户要求停止补测并归档。clock保持开启且仅at-first，timer0/1分别测试。下方16p历史矩阵保留原验证范围，不能替代本轮32p或64p验收。
+32p使用65–68各0–7卡，原09:30轮次结束后按用户新指令恢复性能补测，各窗口单独设置启动期限和超时；64p的57–64已按用户要求停止补测并归档。clock保持开启且仅at-first，timer0/1分别测试。下方16p历史矩阵保留原验证范围，不能替代本轮32p或64p验收。
 
 | 规模 | full MTE/MTE | full MTE/URMA6 | full 6+2 | 其他op-mode |
 | --- | --- | --- | --- | --- |
@@ -23,6 +23,7 @@
 | URMA WRITE Dispatch参考 | MTE Combine路径扩容后BS32有完成记录，BS1024发生507015、收尾未确认 | URMA6 Combine的full六BS/T0/T1通过，每case30轮、指纹一致及cleanup确认；MTE失败保留 |
 | URMA WRITE full / URMA6+2 | 原窗bind 41300失败；修正为11583后，最后BS1024/T1 timer预热出现507015 | 原窗三项独立指纹通过；重试11项记录齐全但未独立复核指纹。两窗FAIL、最终cleanup未确认，停止复跑 |
 | URMA WRITE阶段裁剪 | BS1024/T0/T1的纯Dispatch、Dispatch＋GMM及Dispatch＋URMA6 Combine通过，cleanup确认 | Dispatch＋MTE Combine在T0复现507015，收尾未确认；有限单窗差异不证明根因 |
+| URMA WRITE阶段性能 | 保存窗口20项P50/P95/Max已提取，其中六口非full为14/72项；原生历史MTE Dispatch参考，不是ABBA | 纯Dispatch其余五BS补测中；BS128 phase窗口及BS1024 MTE准备隔离记录分开标注；[性能JSON](megamoe/results/pr3-green32-urma-stage-performance-20261213.json) |
 | 端口auto | BS32/T0/T1/C1的dispatch-combine、no-combine、no-dispatch三组auto配对通过，参考一致、cleanup确认 | 包含一窗Native保存记录重验；两轮原FAIL保留，不扩大至其他BS |
 | 内部阶段计时 | 六BS/T1内部Combine包络记录核验通过：MTE、URMA6、URMA6+2各四种含Combine模式，两侧共24窗口、32rank×30轮 | 包络包含等待与重叠；BS32的dispatch-combine/no-combine两侧T0/T1 MTE投影phase通过，六口URMA细分phase见下行 |
 | URMA细分phase | **TileXR六口BS128七模式×T0/T1/C1共14项通过**；每rank96lane、零丢失、阶段排除及cleanup确认 | full匹配原生MTE输出指纹；无原生phase配对，其他BS及6+2未测；[验收JSON](megamoe/results/pr3-green32-urma-raw-phase-20261213.json) |

@@ -3,7 +3,7 @@
   "world_size": 32,
   "num_experts": 192,
   "experts_per_rank": 6,
-  "updated_at": "2026-12-14T03:11:52.902328+08:00",
+  "updated_at": "2026-12-14T03:24:44.184432+08:00",
   "requested_paired_timer_configurations": 252,
   "completed_paired_timer_configurations": 60,
   "cpu_preflight": {
@@ -3200,10 +3200,87 @@
       "num_experts": 192,
       "transport": "mte",
       "reason": "用户缩小E192为no-dispatch-combine仅MTE；取消非GMM模式，不再接续",
-      "npu_launch_confirmed": null,
-      "cleanup_confirmed": null,
+      "npu_launch_confirmed": true,
+      "cleanup_confirmed": true,
       "performance_eligible": false,
-      "owned_effects_review": "PENDING_READ_ONLY_EVIDENCE"
+      "owned_effects_review": "CLOSED_READ_ONLY_EVIDENCE",
+      "cleanup_evidence": {
+        "status": "PASS",
+        "purpose": "已取消E192任务收尾证据，不是性能配对PASS",
+        "source_task": "pr3-pod2-e192-cancelled-stage6-evidence-20261214/1",
+        "source_event_id": "green-1c12c216c160461abfd09b503a2c09ff",
+        "npu_workloads_started": false,
+        "run_id": "ep32-e192-perf-dispatch-combine-mte-A1-6076771ddc",
+        "native_a1_launched": true,
+        "native_a1_finished": true,
+        "native_a1_benchmark_records": 384,
+        "native_a1_cleanup_confirmed": true,
+        "tilexr_b1_active_window_exists": false,
+        "tilexr_b1_started": false,
+        "saved_pair_summary_exists": false,
+        "all32_idle_at_observation": true,
+        "current_target_processes": 0,
+        "current_device_processes": 0,
+        "current_controllers": 0,
+        "process_scan_uncertain": false,
+        "observed_utc": "2026-12-13T19:14:21Z",
+        "nodes": [
+          {
+            "host": "7.248.102.65",
+            "status": "PASS",
+            "exit_code": 0,
+            "cleanup_confirmed": true,
+            "final_cleanup_records": 8,
+            "ranks_verified": 8,
+            "cases_verified": 12,
+            "all_idle": true,
+            "target_processes": 0,
+            "device_processes": 0,
+            "controller_count": 0
+          },
+          {
+            "host": "7.248.102.66",
+            "status": "PASS",
+            "exit_code": 0,
+            "cleanup_confirmed": true,
+            "final_cleanup_records": 8,
+            "ranks_verified": 8,
+            "cases_verified": 12,
+            "all_idle": true,
+            "target_processes": 0,
+            "device_processes": 0,
+            "controller_count": 0
+          },
+          {
+            "host": "7.248.102.67",
+            "status": "PASS",
+            "exit_code": 0,
+            "cleanup_confirmed": true,
+            "final_cleanup_records": 8,
+            "ranks_verified": 8,
+            "cases_verified": 12,
+            "all_idle": true,
+            "target_processes": 0,
+            "device_processes": 0,
+            "controller_count": 0
+          },
+          {
+            "host": "7.248.102.68",
+            "status": "PASS",
+            "exit_code": 0,
+            "cleanup_confirmed": true,
+            "final_cleanup_records": 8,
+            "ranks_verified": 8,
+            "cases_verified": 12,
+            "all_idle": true,
+            "target_processes": 0,
+            "device_processes": 0,
+            "controller_count": 0
+          }
+        ],
+        "cancelled_mode_will_not_resume": true,
+        "performance_eligible": false
+      }
     }
   ]
 }

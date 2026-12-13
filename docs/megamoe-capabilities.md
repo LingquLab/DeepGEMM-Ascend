@@ -4,7 +4,7 @@
 
 ## 绿区32p补测与64p恢复排队
 
-**32p已恢复，E192专家减半用例优先。** E384 URMA WRITE非full保留62/72；E192主矩阵36/252，仅GMM/MTE准备12项、仅MTE Dispatch/MTE准备12项、MTE Dispatch＋GMM/MTE准备12项通过，参考证据及cleanup确认。GMM＋Combine、MTE准备、六BS配对已下发，实际启动和通过以各窗终态为准。64p原等待条件不变。
+**32p已恢复，E192专家减半用例优先。** E384 URMA WRITE非full保留62/72；E192主矩阵48/252，仅GMM/MTE准备12项、仅MTE Dispatch/MTE准备12项、MTE Dispatch＋GMM/MTE准备12项、GMM＋Combine/MTE准备12项通过，参考证据及cleanup确认。full Native MTE A1控制器返回FAIL，实际启动、首错、采样及cleanup只读取证中；不接续B1、不自动重跑，已通过阶段数据保留。64p原等待条件不变。
 
 32p使用65–68各0–7卡，各窗口单独设置启动期限和超时；64p的57–64等待外部autotest整批结束后再复核资源，不以短暂空闲放行。clock保持开启且仅at-first，timer0/1分别测试。下方32p历史表默认E384，E192单独列明；16p历史矩阵保留原验证范围，不能替代本轮32p或64p验收。
 
@@ -17,7 +17,7 @@
 
 ### 本轮32p覆盖与剩余缺口
 
-**E192优先补测：** 原E384保留；192专家、每rank6，已通过配置共36/252。四机CPU布局一致，设备验证只覆盖已列明模式、策略和BS。见[E192报告](megamoe/pr3-green32-e192-20261213.md)和[追加计划](megamoe/results/pr3-green32-half-experts-plan-20261213.json)。
+**E192优先补测：** 原E384保留；192专家、每rank6，已通过配置共48/252。四机CPU布局一致，设备验证只覆盖已列明模式、策略和BS。见[E192报告](megamoe/pr3-green32-e192-20261213.md)和[追加计划](megamoe/results/pr3-green32-half-experts-plan-20261213.json)。
 
 本轮已验收的数据固定为clock1/at-first、LL1、BF16、balanced，六BS×T0/T1；下方16p历史表不替代32p证据。六种阶段模式均按实际执行阶段解释，关闭Combine时URMA策略只用于区间外准备，不表示区间内发生URMA Combine。
 

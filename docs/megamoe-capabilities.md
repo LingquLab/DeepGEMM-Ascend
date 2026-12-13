@@ -4,7 +4,7 @@
 
 ## 绿区32p补测与64p恢复排队
 
-**32p已恢复，E192专家减半用例优先。** E384 URMA WRITE非full保留62/72；E192主矩阵48/252，仅GMM/MTE准备12项、仅MTE Dispatch/MTE准备12项、MTE Dispatch＋GMM/MTE准备12项、GMM＋Combine/MTE准备12项通过，参考证据及cleanup确认。full已验收4/4窗（native/A1、tilexr/B1、tilexr/B2、native/A2），每窗12项、每case30轮，384份逐rank输出和cleanup通过；这些单窗不追加配对进度。修正后的CPU汇总已正常退出，但stdout 231995字节超过Bridge 65536字节上限，返回NEEDS_HUMAN，尚未验收统计。现仅读已保存汇总文件精简导出12项分位数，不重复汇总、不访问服务器或重跑NPU；输出验收前不追加配对进度。首次CPU契约FAIL及四窗PASS分别保留。B1已通过独立只读复验：384份记录、固定worker对齐契约、clock共同参考、A1输出指纹和cleanup均验收完成。缺失字段通过固定源码SHA及明确at-first入参证明，未补字段、未改原样本、未重跑NPU，原EXEC FAIL保留；后续NPU窗口仍须实时资源和Host锁复核。64p原等待条件不变。
+**32p已恢复，E192专家减半用例优先。** E384 URMA WRITE非full保留62/72；E192主矩阵60/252，仅GMM/MTE准备12项、仅MTE Dispatch/MTE准备12项、MTE Dispatch＋GMM/MTE准备12项、GMM＋Combine/MTE准备12项、full（逐窗ABBA）/MTE准备12项通过，参考证据及cleanup确认。full/MTE六BS×T0/T1共12项ABBA配对通过，每侧两窗原始采样合并60轮并重算分位数；四窗逐rank输出指纹一致，模型身份、clock和cleanup验收完成。B1原FAIL、独立只读复验PASS及CPU汇总/导出历史分别保留。Dispatch＋Combine、MTE准备、六BS配对已准备，等待执行回执，实际启动和通过以各窗终态为准。64p原等待条件不变。
 
 32p使用65–68各0–7卡，各窗口单独设置启动期限和超时；64p的57–64等待外部autotest整批结束后再复核资源，不以短暂空闲放行。clock保持开启且仅at-first，timer0/1分别测试。下方32p历史表默认E384，E192单独列明；16p历史矩阵保留原验证范围，不能替代本轮32p或64p验收。
 
@@ -17,7 +17,7 @@
 
 ### 本轮32p覆盖与剩余缺口
 
-**E192优先补测：** 原E384保留；192专家、每rank6，已通过配置共48/252。四机CPU布局一致，设备验证只覆盖已列明模式、策略和BS。见[E192报告](megamoe/pr3-green32-e192-20261213.md)和[追加计划](megamoe/results/pr3-green32-half-experts-plan-20261213.json)。
+**E192优先补测：** 原E384保留；192专家、每rank6，已通过配置共60/252。四机CPU布局一致，设备验证只覆盖已列明模式、策略和BS。见[E192报告](megamoe/pr3-green32-e192-20261213.md)和[追加计划](megamoe/results/pr3-green32-half-experts-plan-20261213.json)。
 
 本轮已验收的数据固定为clock1/at-first、LL1、BF16、balanced，六BS×T0/T1；下方16p历史表不替代32p证据。六种阶段模式均按实际执行阶段解释，关闭Combine时URMA策略只用于区间外准备，不表示区间内发生URMA Combine。
 

@@ -105,7 +105,7 @@
     "sdk"
   ],
   "requires_new_layout_registration_and_reference": true,
-  "device_validation": "PARTIAL：已列明阶段配置48/252项通过，完整范围见result_file",
+  "device_validation": "PARTIAL：已列明配置60/252项通过，阶段与full ABBA范围见result_file",
   "urma_dispatch_extensions": {
     "num_experts": 192,
     "inherit_existing_case_selection": true,
@@ -150,7 +150,7 @@
       "syntax": "PASS",
       "argument": "--num-experts 192",
       "default_num_experts": 384,
-      "device_validation": "已验收4/4个full单窗；逐rank输出、模型身份及cleanup通过，ABBA/60轮汇总尚未完成"
+      "device_validation": "MTE full六BS×T0/T1共12项ABBA配对通过；每侧原始采样60轮，四窗指纹一致与cleanup确认，其他profile待测"
     },
     {
       "kind": "stage",
@@ -197,7 +197,7 @@
       "--num-experts",
       "192"
     ],
-    "completed_paired_timer_configurations": 48
+    "completed_paired_timer_configurations": 60
   },
   "generation_entry": "CrossZoneScript/pr3_stage/prepare_half_experts32.py",
   "generation_script_commit": "aa4c68c54a4df774d318fb4457c2ca28d2d01ad7",
@@ -215,6 +215,18 @@
     "ep32-e0192-mte-dispatch-bs0512-t1-c1",
     "ep32-e0192-mte-dispatch-bs1024-t0-c1",
     "ep32-e0192-mte-dispatch-bs1024-t1-c1",
+    "ep32-e0192-mte-full-bs0032-t0-c1",
+    "ep32-e0192-mte-full-bs0032-t1-c1",
+    "ep32-e0192-mte-full-bs0064-t0-c1",
+    "ep32-e0192-mte-full-bs0064-t1-c1",
+    "ep32-e0192-mte-full-bs0128-t0-c1",
+    "ep32-e0192-mte-full-bs0128-t1-c1",
+    "ep32-e0192-mte-full-bs0256-t0-c1",
+    "ep32-e0192-mte-full-bs0256-t1-c1",
+    "ep32-e0192-mte-full-bs0512-t0-c1",
+    "ep32-e0192-mte-full-bs0512-t1-c1",
+    "ep32-e0192-mte-full-bs1024-t0-c1",
+    "ep32-e0192-mte-full-bs1024-t1-c1",
     "ep32-e0192-mte-no-combine-bs0032-t0-c1",
     "ep32-e0192-mte-no-combine-bs0032-t1-c1",
     "ep32-e0192-mte-no-combine-bs0064-t0-c1",
@@ -253,7 +265,7 @@
     "ep32-e0192-mte-no-dispatch-combine-bs1024-t1-c1"
   ],
   "result_file": "pr3-green32-e192-performance-20261213.json",
-  "full_validation": "ABBA_AGGREGATE_EXIT0_COMPACT_EXPORT_ACCEPTANCE_PENDING",
+  "full_validation": "MTE_FULL_ABBA_PASS_60_RAW_SAMPLES_PER_SIDE",
   "full_readiness": {
     "status": "PASS",
     "source_task": "pr3-pod2-e192-current-ready-20261213/1",

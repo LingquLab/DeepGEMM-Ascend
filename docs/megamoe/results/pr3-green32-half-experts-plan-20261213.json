@@ -150,7 +150,7 @@
       "syntax": "PASS",
       "argument": "--num-experts 192",
       "default_num_experts": 384,
-      "device_validation": "实时四机ready及二进制核验、CPU前置断言通过；新full A1待资源与锁复核，尚无full设备PASS"
+      "device_validation": "已验收1/4个full单窗；逐rank输出、模型身份及cleanup通过，ABBA/60轮汇总尚未完成"
     },
     {
       "kind": "stage",
@@ -253,7 +253,7 @@
     "ep32-e0192-mte-no-dispatch-combine-bs1024-t1-c1"
   ],
   "result_file": "pr3-green32-e192-performance-20261213.json",
-  "full_validation": "FRESH_READY_CPU_GATE_PASS_DEVICE_WINDOW_PENDING",
+  "full_validation": "VERIFIED_WINDOWS_ABBA_AGGREGATION_INCOMPLETE",
   "full_readiness": {
     "status": "PASS",
     "source_task": "pr3-pod2-e192-current-ready-20261213/1",
@@ -288,5 +288,8 @@
     "semantic_ready_gate_passed_before_any_host_call": true,
     "failed_second_attempt_no_active_window": true,
     "resource_occupancy_not_established_by_this_task": true
-  }
+  },
+  "verified_full_window_tasks": [
+    "pr3-pod2-e192-full-window-20261213/3"
+  ]
 }

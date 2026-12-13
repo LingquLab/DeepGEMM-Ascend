@@ -17,6 +17,8 @@
 
 ### 本轮32p覆盖与剩余缺口
 
+**新增待测E192变体：** 原E384保留；E192每rank6专家，继承原BS/op-mode/端口/开关。参数化worker仅CPU准备，布局/注册和设备验证待用户恢复32p后执行；详见[追加case计划](megamoe/results/pr3-green32-half-experts-plan-20261213.json)。
+
 本轮已验收的数据固定为clock1/at-first、LL1、BF16、balanced，六BS×T0/T1；下方16p历史表不替代32p证据。六种阶段模式均按实际执行阶段解释，关闭Combine时URMA策略只用于区间外准备，不表示区间内发生URMA Combine。
 
 | 32p项目 | 当前证据 | 后续状态 |

@@ -3,7 +3,7 @@
   "world_size": 32,
   "num_experts": 192,
   "experts_per_rank": 6,
-  "updated_at": "2026-12-14T02:22:04.048587+08:00",
+  "updated_at": "2026-12-14T02:28:23.696768+08:00",
   "requested_paired_timer_configurations": 252,
   "completed_paired_timer_configurations": 48,
   "cpu_preflight": {
@@ -1411,7 +1411,25 @@
       "native_entry": "existing-native-no-dispatch-api"
     }
   ],
-  "active_request": null,
+  "active_request": {
+    "task": "pr3-pod2-e192-full-window-20261213/5",
+    "op_mode": "full",
+    "transport": "mte",
+    "batches": [
+      32,
+      64,
+      128,
+      256,
+      512,
+      1024
+    ],
+    "timers": [
+      0,
+      1
+    ],
+    "state": "REQUEST_PREPARED_NOT_SENT",
+    "npu_launch_confirmed": null
+  },
   "limitations": [
     "仅已列明op-mode/准备策略/BS/T0,T1/C1的配对已通过，不外推其他配置或长期稳定性",
     "阶段窗口每case每侧30正式轮A1→B1，不是ABBA；全部正式样本保留绿区",
@@ -1547,7 +1565,7 @@
           43,
           54
         ],
-        "formal_window_verification_complete": false,
+        "formal_window_verification_complete": true,
         "saved_controller_output_hashes_sha256": "d56393568f3143fd0e9f909f825d8ec102ec3e199be1ae211e7b3f6e4510f038",
         "native_a1_wrapper_output_hashes_sha256": "164f0a29f4083fd9bb3bf29f7cc58737c4354e1daf4b2b16db0176b684543711",
         "hash_comparison_status": "PASS_SAME_ALGORITHM_384_RECORDS",
@@ -1781,6 +1799,16 @@
         "missing_tilexr_align_mode_records": 384,
         "saved_controller_b1_digest": "d56393568f3143fd0e9f909f825d8ec102ec3e199be1ae211e7b3f6e4510f038",
         "conclusion": "同一canonical键集合重新聚合后384份输出指纹全部一致；旧控制器摘要与包装器摘要不同不代表输出不同"
+      },
+      "saved_data_reverification": {
+        "status": "PASS",
+        "source_task": "pr3-pod2-e192-b1-record-reverify-20261214/1",
+        "source_event_id": "green-192c8abd102649d6b45c20946d4e7ea5",
+        "original_failure_preserved": true,
+        "original_samples_modified": false,
+        "npu_workloads_started": false,
+        "records_verified": 384,
+        "summary": "runs/pr3-pod2-e192-b1-record-reverify-20261214/1/execution/e192-full-window-summary.json"
       }
     }
   ],
@@ -2023,6 +2051,217 @@
       "reference_a1_match": null,
       "paired_performance_eligible": false,
       "scope": "仅本窗12项；四窗均通过并从原始采样合并每侧60轮后验收正式ABBA"
+    },
+    {
+      "status": "PASS",
+      "source_task": "pr3-pod2-e192-b1-record-reverify-20261214/1",
+      "source_event_id": "green-192c8abd102649d6b45c20946d4e7ea5",
+      "source_iteration": 4,
+      "selected_evidence": "保留单窗身份、输出指纹和slowest_rank_us的Count/Min/P50/P95/Max；不是原始逐rank采样导出",
+      "trial": "B1",
+      "backend": "tilexr",
+      "transport": "mte",
+      "candidate": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
+      "wheel_sha256": "72d1d44a36522a2a115386644c90f4f99a50f17f6554eba6e2643f4d1a6266b5",
+      "worker_sha256": "6dfe1edaba26b46ddb12fbfbe07854fcca5d09a0902c3f00c65375f1f10f48b5",
+      "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-e192-perf-full-mte-B1-df25ee1f8d",
+      "world_size": 32,
+      "num_experts": 192,
+      "experts_per_rank": 6,
+      "op_mode": "full",
+      "batches": [
+        32,
+        64,
+        128,
+        256,
+        512,
+        1024
+      ],
+      "timer_order": [
+        0,
+        1
+      ],
+      "clock": 1,
+      "align_mode": "at-first",
+      "lead_us": 200000,
+      "phase_trace": false,
+      "warmups": 10,
+      "iterations": 30,
+      "cases": [
+        {
+          "bs": 32,
+          "timer": 0,
+          "clock": 1,
+          "slowest_rank_us": {
+            "count": 30,
+            "min": 70.0950026512146,
+            "p50": 71.20050117373466,
+            "p95": 73.16210083663464,
+            "max": 75.7329985499382
+          }
+        },
+        {
+          "bs": 32,
+          "timer": 1,
+          "clock": 1,
+          "slowest_rank_us": {
+            "count": 30,
+            "min": 73.58299940824509,
+            "p50": 74.91350173950195,
+            "p95": 76.57119892537594,
+            "max": 80.90200275182724
+          }
+        },
+        {
+          "bs": 64,
+          "timer": 0,
+          "clock": 1,
+          "slowest_rank_us": {
+            "count": 30,
+            "min": 80.34899830818176,
+            "p50": 81.20699971914291,
+            "p95": 89.35649953782558,
+            "max": 89.91199731826782
+          }
+        },
+        {
+          "bs": 64,
+          "timer": 1,
+          "clock": 1,
+          "slowest_rank_us": {
+            "count": 30,
+            "min": 84.43599939346313,
+            "p50": 85.57500317692757,
+            "p95": 92.43660010397434,
+            "max": 92.82699972391129
+          }
+        },
+        {
+          "bs": 128,
+          "timer": 0,
+          "clock": 1,
+          "slowest_rank_us": {
+            "count": 30,
+            "min": 126.41899287700653,
+            "p50": 127.76999920606613,
+            "p95": 140.49104824662209,
+            "max": 146.08100056648254
+          }
+        },
+        {
+          "bs": 128,
+          "timer": 1,
+          "clock": 1,
+          "slowest_rank_us": {
+            "count": 30,
+            "min": 130.67999482154846,
+            "p50": 131.72949850559235,
+            "p95": 149.8571515083313,
+            "max": 151.201993227005
+          }
+        },
+        {
+          "bs": 256,
+          "timer": 0,
+          "clock": 1,
+          "slowest_rank_us": {
+            "count": 30,
+            "min": 230.0190031528473,
+            "p50": 231.4930036664009,
+            "p95": 244.10914257168764,
+            "max": 266.8420076370239
+          }
+        },
+        {
+          "bs": 256,
+          "timer": 1,
+          "clock": 1,
+          "slowest_rank_us": {
+            "count": 30,
+            "min": 235.0499927997589,
+            "p50": 237.01949417591095,
+            "p95": 253.7994533777237,
+            "max": 256.6570043563843
+          }
+        },
+        {
+          "bs": 512,
+          "timer": 0,
+          "clock": 1,
+          "slowest_rank_us": {
+            "count": 30,
+            "min": 386.87700033187866,
+            "p50": 389.50300216674805,
+            "p95": 411.1314088106155,
+            "max": 434.4620108604431
+          }
+        },
+        {
+          "bs": 512,
+          "timer": 1,
+          "clock": 1,
+          "slowest_rank_us": {
+            "count": 30,
+            "min": 392.66398549079895,
+            "p50": 394.2809998989105,
+            "p95": 398.28185737133026,
+            "max": 405.24399280548096
+          }
+        },
+        {
+          "bs": 1024,
+          "timer": 0,
+          "clock": 1,
+          "slowest_rank_us": {
+            "count": 30,
+            "min": 695.734977722168,
+            "p50": 704.3604850769043,
+            "p95": 798.6895501613617,
+            "max": 855.7050228118896
+          }
+        },
+        {
+          "bs": 1024,
+          "timer": 1,
+          "clock": 1,
+          "slowest_rank_us": {
+            "count": 30,
+            "min": 700.8990049362183,
+            "p50": 708.2110047340393,
+            "p95": 719.5487648248672,
+            "max": 722.7510213851929
+          }
+        }
+      ],
+      "output_hashes_sha256": "164f0a29f4083fd9bb3bf29f7cc58737c4354e1daf4b2b16db0176b684543711",
+      "npu_workloads_started": true,
+      "actual_controller_candidate": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
+      "window_seconds": 1800,
+      "ready_snapshot": "runs/pr3-pod2-e192-current-ready-20261213/1/execution/current-ready.json",
+      "ready_snapshot_sha256": "8963e193bc95f457fd1b2b6d84f1d08c4411488f6a5071a24c8be4a804e2dc78",
+      "controller_sha256": "2df49b1b665ed7a41477a0a3bc23f3e269825a47e58a9bb2425c29db4aeb48ec",
+      "reference_iteration": 3,
+      "prerequisite_stage_iteration": 5,
+      "full_order": [
+        "native-A1",
+        "tilexr-B1",
+        "tilexr-B2",
+        "native-A2"
+      ],
+      "formal_abba_completed": false,
+      "cleanup_confirmed": true,
+      "output_records_verified": 384,
+      "host_model_assertions_all_ranks": true,
+      "reference_a1_match": true,
+      "paired_performance_eligible": false,
+      "scope": "仅本窗12项；四窗均通过并从原始采样合并每侧60轮后验收正式ABBA",
+      "original_execution_status": "FAIL",
+      "original_failure_preserved": true,
+      "verification_npu_workloads_started": false,
+      "original_samples_modified": false,
+      "alignment_evidence": "pinned worker SHA + literal at-first argument + per-record clock + common rank reference",
+      "verification_kind": "独立只读复验已完成B1；固定worker记录契约证明，不补字段、不重跑",
+      "verification_summary": "runs/pr3-pod2-e192-b1-record-reverify-20261214/1/execution/e192-full-window-summary.json"
     }
   ]
 }

@@ -240,6 +240,16 @@
     ],
     "next_source_task": "pr3-pod2-sized-urma-full-probe-20261213/4",
     "next_probe_cleanup_confirmed": false,
-    "next_action": "URMA6 BS128七模式raw phase CPU预检已派发；NPU尚未启动"
+    "next_action": "六口URMA BS128七模式raw phase已通过；6+2两次FAIL保留，不再复跑"
+  },
+  "raw_phase_capability": {
+    "status": "PASS",
+    "source_task": "pr3-pod2-raw-urma-phase-capability-20261213/1",
+    "source_event_id": "green-e5cbf64f61ab4934afe480af49a3b71f",
+    "bs": 128,
+    "transport": "urma6",
+    "timer_cases": 14,
+    "cleanup_confirmed": true,
+    "evidence_file": "pr3-green32-urma-raw-phase-20261213.json"
   }
 }

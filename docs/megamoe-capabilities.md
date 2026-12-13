@@ -24,7 +24,8 @@
 | URMA WRITE full / URMA6+2 | 原窗bind 41300失败；修正为11583后，最后BS1024/T1 timer预热出现507015 | 原窗三项独立指纹通过；重试11项记录齐全但未独立复核指纹。两窗FAIL、最终cleanup未确认，停止复跑 |
 | URMA WRITE阶段裁剪 | BS1024/T0/T1的纯Dispatch、Dispatch＋GMM及Dispatch＋URMA6 Combine通过，cleanup确认 | Dispatch＋MTE Combine在T0复现507015，收尾未确认；有限单窗差异不证明根因 |
 | 端口auto | BS32/T0/T1/C1的dispatch-combine、no-combine、no-dispatch三组auto配对通过，参考一致、cleanup确认 | 包含一窗Native保存记录重验；两轮原FAIL保留，不扩大至其他BS |
-| 内部阶段计时 | 六BS/T1内部Combine包络记录核验通过：MTE、URMA6、URMA6+2各四种含Combine模式，两侧共24窗口、32rank×30轮 | 包络包含等待与重叠；BS32的dispatch-combine/no-combine两侧T0/T1 MTE投影phase通过，URMA细分trace未补齐；六口BS128七模式CPU预检已派发，NPU未启动 |
+| 内部阶段计时 | 六BS/T1内部Combine包络记录核验通过：MTE、URMA6、URMA6+2各四种含Combine模式，两侧共24窗口、32rank×30轮 | 包络包含等待与重叠；BS32的dispatch-combine/no-combine两侧T0/T1 MTE投影phase通过，六口URMA细分phase见下行 |
+| URMA细分phase | **TileXR六口BS128七模式×T0/T1/C1共14项通过**；每rank96lane、零丢失、阶段排除及cleanup确认 | full匹配原生MTE输出指纹；无原生phase配对，其他BS及6+2未测；[验收JSON](megamoe/results/pr3-green32-urma-raw-phase-20261213.json) |
 | clock0及其他路由 | 未纳入本轮固定clock1、balanced配置 | 不从16p历史或本轮其他配置扩大结论 |
 
 `every`继续关闭；LL0、RMSNorm及FP32输出不属于本阶段入口已支持范围，不将“不支持”填写为“未测通过”。32p仍须依据上述缺口逐项补齐，不能仅凭主矩阵完成宣布全能力矩阵完成。

@@ -254,5 +254,15 @@
     },
     "limitation": "部分主机日志扫描有上限；已保存逐rank记录齐全不等于独立参考指纹复核或完整窗口通过；idle不等于正常域清理确认"
   },
-  "next_action": "停止6+2复跑及性能采集；六口URMA phase仅做BS128七模式T0/T1显式能力抽样，CPU预检已派发，未启动NPU"
+  "next_action": "停止6+2复跑及性能采集；独立六口URMA BS128七模式phase已通过，不改写本文件两次FAIL",
+  "separate_urma6_phase_capability": {
+    "status": "PASS",
+    "source_task": "pr3-pod2-raw-urma-phase-capability-20261213/1",
+    "source_event_id": "green-e5cbf64f61ab4934afe480af49a3b71f",
+    "bs": 128,
+    "transport": "urma6",
+    "timer_cases": 14,
+    "cleanup_confirmed": true,
+    "evidence_file": "pr3-green32-urma-raw-phase-20261213.json"
+  }
 }

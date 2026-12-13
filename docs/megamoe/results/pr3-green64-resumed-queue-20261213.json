@@ -1,0 +1,87 @@
+{
+  "status": "DISPATCHED",
+  "world_size": 64,
+  "source_task": "pr3-green64-resumed-full-20261213/1",
+  "source_dispatch_event_id": "blue-7590a3e795904ffa8341f0cc8f9ee583",
+  "script_commit": "772213ef7c2cd302d8fb8494c3b0948e3a164be8",
+  "worker_sha256": "bd90ee2726ef89a03720dd96750786df8573554ef2c034ec2ac526bca3606ac4",
+  "candidate": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
+  "hosts": [
+    "7.248.102.57",
+    "7.248.102.58",
+    "7.248.102.59",
+    "7.248.102.60",
+    "7.248.102.61",
+    "7.248.102.62",
+    "7.248.102.63",
+    "7.248.102.64"
+  ],
+  "devices_per_host": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "backend": "native",
+  "trial": "A1",
+  "op_mode": "full",
+  "dispatch": "MTE",
+  "combine": "urma6",
+  "batches": [
+    32,
+    64,
+    128,
+    256,
+    512,
+    1024
+  ],
+  "timers": [
+    0,
+    1
+  ],
+  "clock": 1,
+  "align_mode": "at-first",
+  "lead_us": 200000,
+  "phase_trace": false,
+  "warmups": 10,
+  "iterations": 30,
+  "timer_cases_per_window": 12,
+  "queue_wait_seconds": 14400,
+  "window_seconds": 1800,
+  "execution_timeout_seconds": 18000,
+  "npu_launch_confirmed": null,
+  "new_cases_accepted": 0,
+  "formal_abba_completed": false,
+  "resource_policy": "64卡全部空闲且连续六次探针通过；controller0、无不确定查询；保留逐卡锁和Host启动前占用检查",
+  "feedback": "每个窗口完成即回报12个case的结果与收尾，再接续下一窗口；与32p独立，64p仅一个排队执行槽",
+  "planned_next_windows": [
+    {
+      "iteration": 2,
+      "backend": "tilexr",
+      "transport": "urma6",
+      "trial": "B1",
+      "reference_iteration": 1
+    },
+    {
+      "iteration": 3,
+      "backend": "tilexr",
+      "transport": "urma6",
+      "trial": "B2",
+      "reference_iteration": 1
+    },
+    {
+      "iteration": 4,
+      "backend": "native",
+      "transport": "urma6",
+      "trial": "A2",
+      "reference_iteration": 1
+    }
+  ],
+  "prior_failed_mte_window_preserved": true,
+  "prior_failed_mte_control": "ep64-perf-full-mte-B1-09c1f89bcc",
+  "limitations": "仅确认EXEC已派发；是否已启动和通过以绿区回执为准。历史MTE失败、退出124和cleanup未确认不改写；不由32p结果推断64p通过"
+}

@@ -2597,11 +2597,64 @@
       "source_task": "pr3-pod2-resumed-urma-stage-performance-20261213/7",
       "source_event_id": "green-66cf775174804c9ba3216c3e3f60c34a",
       "op_mode": "no-dispatch-combine",
-      "first_error": "回执省略stderr；已派发保存异常/启动前资源记录只读回查，失败边界待确认",
-      "npu_workloads_started": null,
+      "first_error": "check_prelaunch_resources line47: snapshot空闲及controller检查未通过",
+      "npu_workloads_started": false,
       "cleanup_confirmed": null,
       "formal_performance_eligible": false,
-      "root_cause_closed": false
+      "root_cause_closed": false,
+      "benchmark_cleanup": "NOT_APPLICABLE:启动前资源gate拒绝，无NPU进程及benchmark",
+      "classification": "资源gate拒绝；不是GMM算子失败，无benchmark及本轮NPU清理对象",
+      "read_only_evidence": {
+        "status": "PASS",
+        "purpose": "只读取证通过；原执行仍FAIL，但未启动NPU",
+        "source_task": "pr3-pod2-resumed-gmm-failure-evidence-20261213/1",
+        "source_event_id": "green-5cbc06a2520349ccaa25c450f5094503",
+        "observed_utc": "2026-12-13T08:19:29Z",
+        "host_commands_run": false,
+        "npu_workloads_started": false,
+        "phase_directory_exists": false,
+        "active_window_exists": false,
+        "stderr_scan_complete": true,
+        "first_error": "check_prelaunch_resources line47: snapshot空闲及controller检查未通过",
+        "nodes": [
+          {
+            "host": "7.248.102.65",
+            "cards": "8idle",
+            "both_original_occupancy_probes_agree": true,
+            "controller_count": 0,
+            "controller_scan_uncertain": false
+          },
+          {
+            "host": "7.248.102.66",
+            "cards": "8idle",
+            "both_original_occupancy_probes_agree": true,
+            "controller_count": 0,
+            "controller_scan_uncertain": false
+          },
+          {
+            "host": "7.248.102.67",
+            "cards": "8busy",
+            "both_original_occupancy_probes_agree": true,
+            "controller_count": 0,
+            "controller_scan_uncertain": false
+          },
+          {
+            "host": "7.248.102.68",
+            "cards": "8busy",
+            "both_original_occupancy_probes_agree": true,
+            "controller_count": 0,
+            "controller_scan_uncertain": false
+          }
+        ],
+        "classification": "资源gate拒绝；不是GMM算子失败，无benchmark及本轮NPU清理对象",
+        "formal_performance_eligible": false
+      },
+      "queue_recovery": {
+        "status": "PLANNED",
+        "mode": "no-dispatch-combine",
+        "new_timer_cases": 10,
+        "resource_policy": "两套占用检查、连续六次32卡空闲；空闲后仍保留原Host锁及检查；不自动重试已启动失败窗"
+      }
     }
   ]
 }

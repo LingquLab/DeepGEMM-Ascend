@@ -4,7 +4,7 @@
 
 ## 绿区32p补测与64p恢复排队
 
-**32p已恢复，E192专家减半用例优先。** E384 URMA WRITE非full保留62/72；E192主矩阵48/252，仅GMM/MTE准备12项、仅MTE Dispatch/MTE准备12项、MTE Dispatch＋GMM/MTE准备12项、GMM＋Combine/MTE准备12项通过，参考证据及cleanup确认。full Native MTE A1控制器返回FAIL，实际启动、首错、采样及cleanup只读取证中；不接续B1、不自动重跑，已通过阶段数据保留。64p原等待条件不变。
+**32p已恢复，E192专家减半用例优先。** E384 URMA WRITE非full保留62/72；E192主矩阵48/252，仅GMM/MTE准备12项、仅MTE Dispatch/MTE准备12项、MTE Dispatch＋GMM/MTE准备12项、GMM＋Combine/MTE准备12项通过，参考证据及cleanup确认。full首窗控制器残留6eec/06e旧版本标识，与当前718/72d不一致；四机具体断言、worker启动及cleanup只读取证中，kernel故障尚未建立。不接续B1，48项阶段数据保留。64p原等待条件不变。
 
 32p使用65–68各0–7卡，各窗口单独设置启动期限和超时；64p的57–64等待外部autotest整批结束后再复核资源，不以短暂空闲放行。clock保持开启且仅at-first，timer0/1分别测试。下方32p历史表默认E384，E192单独列明；16p历史矩阵保留原验证范围，不能替代本轮32p或64p验收。
 

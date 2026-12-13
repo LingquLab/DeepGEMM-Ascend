@@ -150,7 +150,7 @@
       "syntax": "PASS",
       "argument": "--num-experts 192",
       "default_num_experts": 384,
-      "device_validation": "首个Native full A1失败，未通过；首错和cleanup见result_file"
+      "device_validation": "full首个尝试FAIL，尚未获得实机验收；实际版本、首错与cleanup见result_file"
     },
     {
       "kind": "stage",

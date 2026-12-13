@@ -77,7 +77,7 @@
       ]
     }
   ],
-  "next_step": "URMA6p2 six-BS full validation running; MTE failures preserved",
+  "next_step": "URMA6p2 full两次FAIL保留，不再复跑；URMA6 BS128七模式raw phase先做CPU预检",
   "full_mte_combine_failure_preserved": true,
   "root_cause_closed": false,
   "all_requested_cases_completed": true,

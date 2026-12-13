@@ -80,16 +80,16 @@
   ],
   "raw_samples_policy": "preserve-all-green-local",
   "unavailable_ports_policy": "record-specific-evidence-and-run-6-port",
-  "status": "PENDING_USER_RESUME",
-  "npu_workloads_started": false,
-  "host_commands_run": false,
+  "status": "IN_PROGRESS_E192_PRIORITY",
+  "npu_workloads_started": true,
+  "host_commands_run": true,
   "model_variant": "e192",
   "experts_per_rank": 6,
   "original_experts": 384,
   "original_model_retained": true,
   "original_plan_sha256": "1ab24079ee99e985565f829198d555bd790b53674b055b1782f6daa16dbdf578",
   "reference_policy": "两侧必须E192；独立重建参考/布局/注册验收；严禁复用E384输出指纹或性能，严禁MTE代替URMA Dispatch配对",
-  "resume_policy": "仅在用户恢复32p后按本变体入队；资源空闲不构成恢复授权",
+  "resume_policy": "用户已明确恢复32p并要求E192优先；E384当前窗已完成，后续先完成E192",
   "phase_trace": false,
   "case_identity_fields": [
     "world_size",
@@ -105,7 +105,7 @@
     "sdk"
   ],
   "requires_new_layout_registration_and_reference": true,
-  "device_validation": "NOT_RUN",
+  "device_validation": "PARTIAL：仅GMM/MTE准备/BS32/T0,T1/C1的2项配对通过",
   "urma_dispatch_extensions": {
     "num_experts": 192,
     "inherit_existing_case_selection": true,
@@ -138,7 +138,7 @@
     "phase": "继承原case显式开关，不混合phase捕获与phase关闭窗口",
     "native32_urma_dispatch_supported_by_current_host": false,
     "allow_mte_reference_substitution": false,
-    "status": "PENDING_CAPABILITY_AND_USER_RESUME",
+    "status": "PENDING_DEVICE_CAPABILITY",
     "policy": "URMA WRITE既有扩展也增加E192；按实际能力独立验收，原生缺口保持缺口，E384失败不改写"
   },
   "prepared_workers": [
@@ -160,7 +160,7 @@
       "syntax": "PASS",
       "argument": "--num-experts 192",
       "default_num_experts": 384,
-      "device_validation": "NOT_RUN"
+      "device_validation": "PASS：仅GMM/MTE准备/BS32/T0,T1/C1"
     }
   ],
   "matrix": {
@@ -196,9 +196,15 @@
     "worker_arguments": [
       "--num-experts",
       "192"
-    ]
+    ],
+    "completed_paired_timer_configurations": 2
   },
   "generation_entry": "CrossZoneScript/pr3_stage/prepare_half_experts32.py",
   "generation_script_commit": "aa4c68c54a4df774d318fb4457c2ca28d2d01ad7",
-  "generation_source": "https://github.com/LingquLab/CrossZoneScript/blob/aa4c68c54a4df774d318fb4457c2ca28d2d01ad7/pr3_stage/prepare_half_experts32.py"
+  "generation_source": "https://github.com/LingquLab/CrossZoneScript/blob/aa4c68c54a4df774d318fb4457c2ca28d2d01ad7/pr3_stage/prepare_half_experts32.py",
+  "completed_case_ids": [
+    "ep32-e0192-mte-no-dispatch-combine-bs0032-t0-c1",
+    "ep32-e0192-mte-no-dispatch-combine-bs0032-t1-c1"
+  ],
+  "result_file": "pr3-green32-e192-performance-20261213.json"
 }

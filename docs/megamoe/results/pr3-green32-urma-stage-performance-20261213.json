@@ -1128,23 +1128,159 @@
       "source_event_id": "green-3c17856092214a308a95529f71ee7ca3",
       "source_script_commit": "9f1e914115703a1f1ed1dd4bbfb7b4a8907b8ad6",
       "scope": "原始回执只选取Min/P50/P95/Max；P99、rank极差及全部rank分布保留绿区原摘要，不作为本文件已导出项"
-    }
-  ],
-  "urma6_nonfull_completed_timer_cases": 52,
-  "urma6_nonfull_requested_timer_cases": 72,
-  "pending_modes": [
+    },
     {
-      "op_mode": "combine",
+      "status": "PASS",
+      "world_size": 32,
+      "num_experts": 384,
+      "op_mode": "no-dispatch-combine",
+      "transport": "urma6",
+      "dispatch_urma_write": true,
       "batches": [
         32,
         64,
         256,
         512,
         1024
-      ]
-    },
+      ],
+      "timers": [
+        0,
+        1
+      ],
+      "clock": 1,
+      "align_mode": "at-first",
+      "phase_trace": false,
+      "candidate": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
+      "sdk_commit": "11e3d086e1bafee2fa230ad4f28f89c706527b65",
+      "worker_sha256": "b43e456db13296bfdbf60e371d98019ffe002b31db630f4a2259a40ed5bb24a6",
+      "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-dispatch-combine-urma6-R1-659a1f13fd",
+      "cases": [
+        {
+          "bs": 32,
+          "timer": 0,
+          "slowest_rank_us": {
+            "count": 30,
+            "min": 101.58400237560272,
+            "p50": 102.32549905776978,
+            "p95": 103.05224992334843,
+            "max": 103.37799787521362
+          }
+        },
+        {
+          "bs": 32,
+          "timer": 1,
+          "slowest_rank_us": {
+            "count": 30,
+            "min": 104.94399815797806,
+            "p50": 105.46199977397919,
+            "p95": 106.05074726045132,
+            "max": 106.38400167226791
+          }
+        },
+        {
+          "bs": 64,
+          "timer": 0,
+          "slowest_rank_us": {
+            "count": 30,
+            "min": 102.68700122833252,
+            "p50": 103.67299988865852,
+            "p95": 104.74454835057259,
+            "max": 107.58499801158905
+          }
+        },
+        {
+          "bs": 64,
+          "timer": 1,
+          "slowest_rank_us": {
+            "count": 30,
+            "min": 107.97200351953506,
+            "p50": 108.72600227594376,
+            "p95": 111.26190237700938,
+            "max": 113.74799907207489
+          }
+        },
+        {
+          "bs": 256,
+          "timer": 0,
+          "slowest_rank_us": {
+            "count": 30,
+            "min": 171.64599895477295,
+            "p50": 172.68000543117523,
+            "p95": 174.3839494884014,
+            "max": 175.21199584007263
+          }
+        },
+        {
+          "bs": 256,
+          "timer": 1,
+          "slowest_rank_us": {
+            "count": 30,
+            "min": 174.31500554084778,
+            "p50": 175.08000135421753,
+            "p95": 175.8768528699875,
+            "max": 176.44600570201874
+          }
+        },
+        {
+          "bs": 512,
+          "timer": 0,
+          "slowest_rank_us": {
+            "count": 30,
+            "min": 309.4170093536377,
+            "p50": 309.9910020828247,
+            "p95": 313.1068557500839,
+            "max": 314.0679895877838
+          }
+        },
+        {
+          "bs": 512,
+          "timer": 1,
+          "slowest_rank_us": {
+            "count": 30,
+            "min": 314.14300203323364,
+            "p50": 314.74199891090393,
+            "p95": 315.28714895248413,
+            "max": 317.5880014896393
+          }
+        },
+        {
+          "bs": 1024,
+          "timer": 0,
+          "slowest_rank_us": {
+            "count": 30,
+            "min": 611.7950081825256,
+            "p50": 612.2860014438629,
+            "p95": 615.5126929283142,
+            "max": 617.497980594635
+          }
+        },
+        {
+          "bs": 1024,
+          "timer": 1,
+          "slowest_rank_us": {
+            "count": 30,
+            "min": 614.8779988288879,
+            "p50": 615.5150234699249,
+            "p95": 618.1677252054214,
+            "max": 619.0419793128967
+          }
+        }
+      ],
+      "cleanup_confirmed": true,
+      "formal_abba_completed": false,
+      "root_cause_closed": false,
+      "source_task": "pr3-pod2-resume-gmm-20261213/1",
+      "source_event_id": "green-2eaf4a09c25a4bd5877ebc40ae1af9ea",
+      "source_script_commit": "eb3f5816166cb99bbb36a69ec4cec14cf833da0e",
+      "paired_comparison_eligible": false,
+      "scope": "E384纯GMM五BS×T0/T1新独立窗口；未重跑BS128，不复用历史原生记录计算差异；仅选取Min/P50/P95/Max"
+    }
+  ],
+  "urma6_nonfull_completed_timer_cases": 62,
+  "urma6_nonfull_requested_timer_cases": 72,
+  "pending_modes": [
     {
-      "op_mode": "no-dispatch-combine",
+      "op_mode": "combine",
       "batches": [
         32,
         64,
@@ -2727,7 +2863,7 @@
       }
     }
   ],
-  "resumption_state": "PAUSED_BY_USER",
+  "resumption_state": "E192_PRIORITY_E384_REMAINDER_DEFERRED",
   "auto_resume_authorized": false,
   "pause_evidence": {
     "status": "PASS",
@@ -2765,5 +2901,223 @@
     "reason": "历史Native与独立TileXR窗口的算法/SDK/准备或phase配置不匹配；绝对样本有效不等于性能配对有效",
     "retired_percentage_field": "retired_cross_configuration_percent",
     "retired_percentages_are_not_performance_conclusions": true
-  }
+  },
+  "completed_single_backend_modes": [
+    {
+      "op_mode": "no-dispatch-combine",
+      "status": "PASS",
+      "num_experts": 384,
+      "backend": "tilexr",
+      "transport": "urma6",
+      "cleanup_confirmed": true,
+      "cases": [
+        {
+          "bs": 32,
+          "timer": 0,
+          "clock": 1,
+          "tilexr": {
+            "count": 30,
+            "min": 101.58400237560272,
+            "p50": 102.32549905776978,
+            "p95": 103.05224992334843,
+            "max": 103.37799787521362
+          },
+          "phase_trace": false,
+          "num_experts": 384,
+          "source_task": "pr3-pod2-resume-gmm-20261213/1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-dispatch-combine-urma6-R1-659a1f13fd",
+          "paired_comparison_eligible": false
+        },
+        {
+          "bs": 32,
+          "timer": 1,
+          "clock": 1,
+          "tilexr": {
+            "count": 30,
+            "min": 104.94399815797806,
+            "p50": 105.46199977397919,
+            "p95": 106.05074726045132,
+            "max": 106.38400167226791
+          },
+          "phase_trace": false,
+          "num_experts": 384,
+          "source_task": "pr3-pod2-resume-gmm-20261213/1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-dispatch-combine-urma6-R1-659a1f13fd",
+          "paired_comparison_eligible": false
+        },
+        {
+          "bs": 64,
+          "timer": 0,
+          "clock": 1,
+          "tilexr": {
+            "count": 30,
+            "min": 102.68700122833252,
+            "p50": 103.67299988865852,
+            "p95": 104.74454835057259,
+            "max": 107.58499801158905
+          },
+          "phase_trace": false,
+          "num_experts": 384,
+          "source_task": "pr3-pod2-resume-gmm-20261213/1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-dispatch-combine-urma6-R1-659a1f13fd",
+          "paired_comparison_eligible": false
+        },
+        {
+          "bs": 64,
+          "timer": 1,
+          "clock": 1,
+          "tilexr": {
+            "count": 30,
+            "min": 107.97200351953506,
+            "p50": 108.72600227594376,
+            "p95": 111.26190237700938,
+            "max": 113.74799907207489
+          },
+          "phase_trace": false,
+          "num_experts": 384,
+          "source_task": "pr3-pod2-resume-gmm-20261213/1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-dispatch-combine-urma6-R1-659a1f13fd",
+          "paired_comparison_eligible": false
+        },
+        {
+          "bs": 128,
+          "timer": 0,
+          "clock": 1,
+          "tilexr": {
+            "min": 110.079,
+            "p50": 110.73,
+            "p95": 112.533,
+            "max": 114.989
+          },
+          "phase_trace": true,
+          "num_experts": 384,
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-raw-phase-urma6-R1-2a4133cd82",
+          "paired_comparison_eligible": false,
+          "scope": "保留独立phase窗口，不与新窗口合并为同配置ABBA"
+        },
+        {
+          "bs": 128,
+          "timer": 1,
+          "clock": 1,
+          "tilexr": {
+            "min": 118.83,
+            "p50": 119.416,
+            "p95": 124.106,
+            "max": 124.34
+          },
+          "phase_trace": true,
+          "num_experts": 384,
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-raw-phase-urma6-R1-2a4133cd82",
+          "paired_comparison_eligible": false,
+          "scope": "保留独立phase窗口，不与新窗口合并为同配置ABBA"
+        },
+        {
+          "bs": 256,
+          "timer": 0,
+          "clock": 1,
+          "tilexr": {
+            "count": 30,
+            "min": 171.64599895477295,
+            "p50": 172.68000543117523,
+            "p95": 174.3839494884014,
+            "max": 175.21199584007263
+          },
+          "phase_trace": false,
+          "num_experts": 384,
+          "source_task": "pr3-pod2-resume-gmm-20261213/1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-dispatch-combine-urma6-R1-659a1f13fd",
+          "paired_comparison_eligible": false
+        },
+        {
+          "bs": 256,
+          "timer": 1,
+          "clock": 1,
+          "tilexr": {
+            "count": 30,
+            "min": 174.31500554084778,
+            "p50": 175.08000135421753,
+            "p95": 175.8768528699875,
+            "max": 176.44600570201874
+          },
+          "phase_trace": false,
+          "num_experts": 384,
+          "source_task": "pr3-pod2-resume-gmm-20261213/1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-dispatch-combine-urma6-R1-659a1f13fd",
+          "paired_comparison_eligible": false
+        },
+        {
+          "bs": 512,
+          "timer": 0,
+          "clock": 1,
+          "tilexr": {
+            "count": 30,
+            "min": 309.4170093536377,
+            "p50": 309.9910020828247,
+            "p95": 313.1068557500839,
+            "max": 314.0679895877838
+          },
+          "phase_trace": false,
+          "num_experts": 384,
+          "source_task": "pr3-pod2-resume-gmm-20261213/1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-dispatch-combine-urma6-R1-659a1f13fd",
+          "paired_comparison_eligible": false
+        },
+        {
+          "bs": 512,
+          "timer": 1,
+          "clock": 1,
+          "tilexr": {
+            "count": 30,
+            "min": 314.14300203323364,
+            "p50": 314.74199891090393,
+            "p95": 315.28714895248413,
+            "max": 317.5880014896393
+          },
+          "phase_trace": false,
+          "num_experts": 384,
+          "source_task": "pr3-pod2-resume-gmm-20261213/1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-dispatch-combine-urma6-R1-659a1f13fd",
+          "paired_comparison_eligible": false
+        },
+        {
+          "bs": 1024,
+          "timer": 0,
+          "clock": 1,
+          "tilexr": {
+            "count": 30,
+            "min": 611.7950081825256,
+            "p50": 612.2860014438629,
+            "p95": 615.5126929283142,
+            "max": 617.497980594635
+          },
+          "phase_trace": false,
+          "num_experts": 384,
+          "source_task": "pr3-pod2-resume-gmm-20261213/1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-dispatch-combine-urma6-R1-659a1f13fd",
+          "paired_comparison_eligible": false
+        },
+        {
+          "bs": 1024,
+          "timer": 1,
+          "clock": 1,
+          "tilexr": {
+            "count": 30,
+            "min": 614.8779988288879,
+            "p50": 615.5150234699249,
+            "p95": 618.1677252054214,
+            "max": 619.0419793128967
+          },
+          "phase_trace": false,
+          "num_experts": 384,
+          "source_task": "pr3-pod2-resume-gmm-20261213/1",
+          "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-perf-no-dispatch-combine-urma6-R1-659a1f13fd",
+          "paired_comparison_eligible": false
+        }
+      ],
+      "paired_comparison_eligible": false,
+      "configuration_note": "区间内仅GMM，URMA用于区间外准备；BS128为独立phase旧窗，其他五BS为新窗"
+    }
+  ],
+  "current_priority": "用户已恢复32p，先完成E192，E384剩余Combine暂缓；旧暂停与取消记录保留",
+  "updated_at": "2026-12-13T23:57:08.942635+08:00"
 }

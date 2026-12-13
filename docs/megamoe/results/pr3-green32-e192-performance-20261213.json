@@ -3,9 +3,9 @@
   "world_size": 32,
   "num_experts": 192,
   "experts_per_rank": 6,
-  "updated_at": "2026-12-14T00:24:28.354922+08:00",
+  "updated_at": "2026-12-14T00:39:12.815380+08:00",
   "requested_paired_timer_configurations": 252,
-  "completed_paired_timer_configurations": 24,
+  "completed_paired_timer_configurations": 36,
   "cpu_preflight": {
     "status": "PASS",
     "purpose": "只验证CPU布局和注册大小边界，不代表其他配置实机通过",
@@ -766,11 +766,332 @@
       "dispatch_algorithm": "mte",
       "npu_workloads_started": true,
       "statistics_export": "选取已返回的完整精度Min/P50/P95/Max；P99及逐rank分布保留绿区原摘要"
+    },
+    {
+      "status": "PASS",
+      "source_event_id": "green-115cf8f3f279480baf07c18695fc6737",
+      "source_task": "pr3-pod2-e192-stage-pair-20261213/4",
+      "world_size": 32,
+      "num_experts": 192,
+      "experts_per_rank": 6,
+      "op_mode": "no-combine",
+      "transport": "mte",
+      "batches": [
+        32,
+        64,
+        128,
+        256,
+        512,
+        1024
+      ],
+      "timers": [
+        0,
+        1
+      ],
+      "clock": 1,
+      "align_mode": "at-first",
+      "lead_us": 200000,
+      "phase_trace": false,
+      "dispatch_urma_write": false,
+      "candidate": "718e93f0fdfb5ff2d759bb2463849f94593a6a0a",
+      "worker_sha256": "b848de4e33cffec52497b7c64b0be4a0d50a258dd92a393a85f6ff76536d8067",
+      "sdk_commit": "11e3d086e1bafee2fa230ad4f28f89c706527b65",
+      "iterations_per_side_per_case": 30,
+      "warmups": 10,
+      "reference_evidence_sha256": "06c1a9193345cec5fb38fdcdb3a94ff871e5f0aa76fcc4468fbb6a287e6e0439",
+      "paired_reference_agreement": true,
+      "cleanup_confirmed": true,
+      "host_model_assertions_all_ranks": true,
+      "formal_abba_completed": false,
+      "control_dirs": {
+        "native": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-e192-perf-no-combine-mte-A1-6941cae36f",
+        "tilexr": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep32-e192-perf-no-combine-mte-B1-7d8c282210"
+      },
+      "cases": [
+        {
+          "bs": 32,
+          "timer": 0,
+          "native": {
+            "count": 30,
+            "min": 64.79500234127045,
+            "p50": 65.77650085091591,
+            "p95": 66.50479771196842,
+            "max": 66.93600118160248
+          },
+          "tilexr": {
+            "count": 30,
+            "min": 65.21599739789963,
+            "p50": 66.4684996008873,
+            "p95": 68.0902499705553,
+            "max": 70.33000141382217
+          },
+          "tilexr_vs_native_percent": 1.0520455497318393
+        },
+        {
+          "bs": 32,
+          "timer": 1,
+          "native": {
+            "count": 30,
+            "min": 67.00500100851059,
+            "p50": 67.81899929046631,
+            "p95": 69.02719885110855,
+            "max": 69.96700167655945
+          },
+          "tilexr": {
+            "count": 30,
+            "min": 67.64999777078629,
+            "p50": 68.23499873280525,
+            "p95": 69.15284842252731,
+            "max": 69.20100003480911
+          },
+          "tilexr_vs_native_percent": 0.6133966096391941
+        },
+        {
+          "bs": 64,
+          "timer": 0,
+          "native": {
+            "count": 30,
+            "min": 70.38799673318863,
+            "p50": 71.91099971532822,
+            "p95": 74.94245171546936,
+            "max": 78.2179981470108
+          },
+          "tilexr": {
+            "count": 30,
+            "min": 68.56899708509445,
+            "p50": 69.57799941301346,
+            "p95": 71.10520079731941,
+            "max": 73.18200170993805
+          },
+          "tilexr_vs_native_percent": -3.2442885115633646
+        },
+        {
+          "bs": 64,
+          "timer": 1,
+          "native": {
+            "count": 30,
+            "min": 74.07200336456299,
+            "p50": 75.2055011689663,
+            "p95": 77.50954665243626,
+            "max": 78.71600240468979
+          },
+          "tilexr": {
+            "count": 30,
+            "min": 73.44400137662888,
+            "p50": 74.09900054335594,
+            "p95": 76.4318510890007,
+            "max": 77.33099907636642
+          },
+          "tilexr_vs_native_percent": -1.4713027749450713
+        },
+        {
+          "bs": 128,
+          "timer": 0,
+          "native": {
+            "count": 30,
+            "min": 105.2820011973381,
+            "p50": 107.21500217914581,
+            "p95": 110.1104985922575,
+            "max": 110.87200045585632
+          },
+          "tilexr": {
+            "count": 30,
+            "min": 99.31399673223495,
+            "p50": 101.19549930095673,
+            "p95": 103.01624983549118,
+            "max": 105.70000112056732
+          },
+          "tilexr_vs_native_percent": -5.614422194508828
+        },
+        {
+          "bs": 128,
+          "timer": 1,
+          "native": {
+            "count": 30,
+            "min": 108.17600041627884,
+            "p50": 110.42600125074387,
+            "p95": 113.52834925055504,
+            "max": 114.21900242567062
+          },
+          "tilexr": {
+            "count": 30,
+            "min": 101.34000331163406,
+            "p50": 102.24900022149086,
+            "p95": 103.08854915201664,
+            "max": 104.81200367212296
+          },
+          "tilexr_vs_native_percent": -7.404959825254853
+        },
+        {
+          "bs": 256,
+          "timer": 0,
+          "native": {
+            "count": 30,
+            "min": 186.49600446224213,
+            "p50": 189.11050260066986,
+            "p95": 191.48434698581696,
+            "max": 191.67399406433105
+          },
+          "tilexr": {
+            "count": 30,
+            "min": 178.6230057477951,
+            "p50": 179.74849790334702,
+            "p95": 187.04304993152618,
+            "max": 188.20300698280334
+          },
+          "tilexr_vs_native_percent": -4.950547203130162
+        },
+        {
+          "bs": 256,
+          "timer": 1,
+          "native": {
+            "count": 30,
+            "min": 189.410001039505,
+            "p50": 191.45949929952621,
+            "p95": 193.47910434007645,
+            "max": 202.9460072517395
+          },
+          "tilexr": {
+            "count": 30,
+            "min": 180.76099455356598,
+            "p50": 181.97699636220932,
+            "p95": 187.56780475378036,
+            "max": 189.84299898147583
+          },
+          "tilexr_vs_native_percent": -4.952746127514995
+        },
+        {
+          "bs": 512,
+          "timer": 0,
+          "native": {
+            "count": 30,
+            "min": 328.0220031738281,
+            "p50": 331.8465054035187,
+            "p95": 336.70919984579086,
+            "max": 339.2939865589142
+          },
+          "tilexr": {
+            "count": 30,
+            "min": 314.11999464035034,
+            "p50": 315.7754987478256,
+            "p95": 318.51730793714523,
+            "max": 320.16700506210327
+          },
+          "tilexr_vs_native_percent": -4.8429036901115
+        },
+        {
+          "bs": 512,
+          "timer": 1,
+          "native": {
+            "count": 30,
+            "min": 330.14601469039917,
+            "p50": 333.82999897003174,
+            "p95": 336.4341527223587,
+            "max": 345.8150029182434
+          },
+          "tilexr": {
+            "count": 30,
+            "min": 316.09800457954407,
+            "p50": 318.6290115118027,
+            "p95": 320.90154588222504,
+            "max": 323.4809935092926
+          },
+          "tilexr_vs_native_percent": -4.553511519374764
+        },
+        {
+          "bs": 1024,
+          "timer": 0,
+          "native": {
+            "count": 30,
+            "min": 647.4819779396057,
+            "p50": 653.544008731842,
+            "p95": 660.8098447322845,
+            "max": 668.3840155601501
+          },
+          "tilexr": {
+            "count": 30,
+            "min": 620.415985584259,
+            "p50": 622.2234964370728,
+            "p95": 625.1364022493362,
+            "max": 644.4309949874878
+          },
+          "tilexr_vs_native_percent": -4.792410591529195
+        },
+        {
+          "bs": 1024,
+          "timer": 1,
+          "native": {
+            "count": 30,
+            "min": 649.8209834098816,
+            "p50": 656.7555069923401,
+            "p95": 662.9564642906189,
+            "max": 664.0220284461975
+          },
+          "tilexr": {
+            "count": 30,
+            "min": 622.7819919586182,
+            "p50": 624.5974898338318,
+            "p95": 637.8007590770721,
+            "max": 650.8659720420837
+          },
+          "tilexr_vs_native_percent": -4.896497527029242
+        }
+      ],
+      "configuration": {
+        "hidden": 5120,
+        "intermediate_hidden": 2304,
+        "experts": 192,
+        "experts_per_rank": 6,
+        "topk": 6,
+        "shared_experts": 1,
+        "clamp": 10,
+        "low_latency": 1,
+        "routing": "balanced",
+        "output": "BF16",
+        "allocation_capacity": 1024,
+        "input_bytes_per_token": 5280,
+        "routing_metadata_bytes_per_token": 72,
+        "configured_aic": 32,
+        "configured_aiv": 64,
+        "actual_active_lanes": "未采集",
+        "in_event_communication_peers_per_rank": "实际激活数未采集",
+        "in_event_card_pairs": "实际激活数未采集",
+        "in_event_directions": "实际同时在途方向未采集",
+        "preparation": "区间外full参考准备；端口策略与实际通信阶段按本窗口transport及op-mode区分",
+        "ccu_payload_loop_ms_bank": "不适用",
+        "statistics": "每轮32rank最大NPU stream event耗时，再统计Min/P50/P95/Max；单位µs",
+        "clock": "C1/at-first/lead200000µs，phase关闭",
+        "timing_boundary": "计时范围：MTE Dispatch＋GMM；参考准备、JIT、clock校准和校验均在event外",
+        "reference": "两侧新建E192参考及相应阶段校验，参考证据一致；不复用E384",
+        "control": {
+          "native": "hccl",
+          "tilexr": "tilexr-bootstrap"
+        },
+        "wheel_sha256": "72d1d44a36522a2a115386644c90f4f99a50f17f6554eba6e2643f4d1a6266b5",
+        "host_extension_sha256": "219437f600bfbc449ceb9a522c4899dcc2aca4cc95a193ff95546bad4f11370d",
+        "sdk_library_sha256": "3d4de632cf389ac05bcc8824788683efcf99d54ac1a6f08b9a6b0911039701a0",
+        "test_source_commit": "5823b5e2dfb9c806d015c49d8db3f0d24242cbe1",
+        "container_image": "sha256:f8d97d2a40c1a3cc94c1f906d29e7ec26c81e7ee8d193508d1b64dcae1efe435",
+        "op_mode": "no-combine",
+        "preparation_profile": "mte",
+        "executed_stages": [
+          "dispatch",
+          "gmm"
+        ],
+        "native_entry": "新增原生阶段裁剪入口，MTE Dispatch算法保留",
+        "logical_topology_bound": "32rank；至多31peer/rank、496无向对/992方向",
+        "payload": "实际传输payload与padding字节未采集，不能以input替代",
+        "actual_peer_bandwidth": "未采集",
+        "instantaneous_bidirectional_concurrency": "未采集"
+      },
+      "dispatch_algorithm": "mte",
+      "npu_workloads_started": true,
+      "statistics_export": "选取已返回的完整精度Min/P50/P95/Max；P99及逐rank分布保留绿区原摘要"
     }
   ],
   "active_request": {
-    "task": "pr3-pod2-e192-stage-pair-20261213/4",
-    "op_mode": "no-combine",
+    "task": "pr3-pod2-e192-stage-pair-20261213/5",
+    "op_mode": "no-dispatch",
     "transport": "mte",
     "batches": [
       32,
@@ -784,7 +1105,7 @@
       0,
       1
     ],
-    "state": "REQUEST_PREPARED_NOT_LAUNCH_CONFIRMED",
+    "state": "REQUEST_DISPATCHED_NPU_LAUNCH_NOT_CONFIRMED",
     "npu_launch_confirmed": null
   },
   "limitations": [
@@ -801,6 +1122,12 @@
     },
     {
       "op_mode": "dispatch",
+      "preparation_profile": "mte",
+      "paired_timer_configurations": 12,
+      "cleanup_confirmed": true
+    },
+    {
+      "op_mode": "no-combine",
       "preparation_profile": "mte",
       "paired_timer_configurations": 12,
       "cleanup_confirmed": true

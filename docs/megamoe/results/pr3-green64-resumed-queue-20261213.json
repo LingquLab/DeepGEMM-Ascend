@@ -53,19 +53,10 @@
   "formal_abba_completed": false,
   "resource_policy": "64卡全部空闲且连续六次探针通过；controller0、无不确定查询；保留逐卡锁和Host启动前占用检查",
   "feedback": "每个窗口完成即回报12个case的结果与收尾，再接续下一窗口；与32p独立，64p仅一个排队执行槽",
-  "planned_next_windows": [
-    {
-      "iteration": 3,
-      "backend": "native",
-      "transport": "urma6p2",
-      "trial": "A1",
-      "case_count": 12,
-      "status": "PLANNED"
-    }
-  ],
+  "planned_next_windows": [],
   "prior_failed_mte_window_preserved": true,
   "prior_failed_mte_control": "ep64-perf-full-mte-B1-09c1f89bcc",
-  "limitations": "URMA6只有Native A1的12项通过，ABBA为1/4；TileXR B1在约152秒以143提前退出，最终cleanup未确认，4项部分记录仅作诊断。停止依赖B2/A2及ABBA合并；独立Native URMA6+2拟排队。历史MTE失败保留。",
+  "limitations": "URMA6仅Native A1的12项通过，ABBA为1/4；TileXR URMA6 B1约152秒、Native URMA6+2 A1约156秒均以143提前退出，最终cleanup未确认，部分记录仅作诊断。来源未明，不盲目重跑；先核查运行器CPU timeout语义和控制器时间线。原始FAIL及历史MTE失败保留。",
   "initial_dispatch": {
     "source_task": "pr3-green64-resumed-full-20261213/1",
     "source_dispatch_event_id": "blue-7590a3e795904ffa8341f0cc8f9ee583",
@@ -110,6 +101,27 @@
       "formal_performance_eligible": false,
       "diagnostic_file": "pr3-green64-urma6-b1-failure-20261213.json",
       "next_case_without_benchmark": "full-bs0128-t0"
+    },
+    {
+      "status": "FAIL",
+      "source_task": "pr3-green64-resumed-full-20261213/3",
+      "source_event_id": "green-73dbba527f11487c86c2dbfc8efa873e",
+      "backend": "native",
+      "transport": "urma6p2",
+      "trial": "A1",
+      "control_dir": "/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/work/runs/ep64-perf-full-urma6p2-A1-0eb7b39148",
+      "npu_launch_confirmed": true,
+      "all_nodes_exit_code": 143,
+      "elapsed_seconds_range": [
+        156.242,
+        156.759
+      ],
+      "configured_window_seconds": 1800,
+      "cleanup_confirmed": false,
+      "partial_completed_cases": 3,
+      "next_case_without_benchmark": "full-bs0064-t1",
+      "formal_performance_eligible": false,
+      "diagnostic_file": "pr3-green64-urma6p2-native-failure-20261213.json"
     }
   ]
 }

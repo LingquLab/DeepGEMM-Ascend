@@ -2,26 +2,34 @@
 
 **性能对照口径已审计：** 跨Dispatch算法、端口或独立准备窗口的百分比已撤回；参见[审计记录](megamoe/pr3-performance-comparison-audit-20261213.md)。同配置配对与单侧记录分开，不用正确性输出匹配代替性能配置匹配。
 
-## 绿区32p补测与64p恢复排队
+## 当前测试矩阵
 
-**32p：E192当前范围完成，切回E384。** E384 URMA WRITE非full保留62/72；E192当前范围仅no-dispatch-combine、MTE，六BS×T0/T1共12/12（100%）完成，不再启动其他E192用例。非GMM取消任务的Native A1已结束并cleanup，B1未启动；03:14:21后查32卡空闲、目标进程和控制器0，收尾已确认。现回E384（已验收62/72），先做BS32 Combine timer有界诊断，最多300秒；原校验不放宽，失败时保存lane原值，诊断不计正式进度。每窗终态汇报，并配套有界只读检查点供10分钟内进度汇报。裁剪矩阵只切换计时内的通信算子。64p原等待条件不变。
+原生 API 与 TileXR 各覆盖以下三种通信配置，共六种组合。16p、32p、64p 后续安排均按此范围。URMA Dispatch 等有新实现后另行验收。 [URMA Dispatch 历史归档](megamoe/pr3-urma-dispatch-history-20261214.md)
 
-32p使用65–68各0–7卡，各窗口单独设置启动期限和超时；64p的57–64等待外部autotest整批结束后再复核资源，不以短暂空闲放行。clock保持开启且仅at-first，timer0/1分别测试。下方32p历史表默认E384，E192单独列明；16p历史矩阵保留原验证范围，不能替代本轮32p或64p验收。
+| Dispatch | Combine | 原生 API | TileXR |
+| --- | --- | --- | --- |
+| MTE | MTE | 纳入 | 纳入 |
+| MTE | URMA 6 口 | 纳入 | 纳入 |
+| MTE | URMA 6+2 口 | 纳入 | 纳入 |
 
-| 规模 | full MTE/MTE | full MTE/URMA6 | full 6+2 | 其他op-mode |
+优先按规模完成 full 配对。已有阶段裁剪项目继续按实际执行的 Dispatch 或 Combine 列项。仅 Dispatch 对每种通信域只保留 MTE。仅 GMM 保留原有配置，E192 仅包括已验收的纯 GMM。64p 当前暂停。
+
+## 绿区 32p 与 64p 已有覆盖
+
+| 规模 | full MTE/MTE | full MTE/URMA6 | full MTE/URMA6+2 | 其他op-mode |
 | --- | --- | --- | --- | --- |
 | 32p | **六BS×T0/T1完整ABBA通过，每侧60轮** | **六BS×T0/T1完整ABBA通过，每侧60轮** | **六BS×T0/T1完整ABBA通过，每侧60轮** | **MTE六种非full模式六BS×T0/T1配对全部通过，每侧30轮**；**URMA6六项非full也已通过**；**URMA6+2六项也全部通过** |
 | 64p | 此前BS32×T0/T1两侧通过；六BS Native A1通过，TileXR B1输出校验失败，ABBA未完成；历史失败保留 | 新原生A1共12项PASS；TileXR B1约152秒以143提前退出，cleanup未确认，ABBA为1/4窗口 | Native BS64双T PASS、cleanup确认；TileXR B1同步507015、0采样、cleanup未确认 | 未测，待full通过后接续 |
 
 32p测试候选718e93f，已同步到PR3的源码修正包括EP32入口、正2次幂拓扑检查及遗漏的32p时钟邮箱校验。固定wheel与环境、绝对耗时/百分比、尾部分布及失败边界见[32p报告](megamoe/pr3-green-32p-20261212.md)；64p见[独立进度](megamoe/pr3-green64-perf-20261212.md)。尚未完成或失败的窗口不纳入正式配对。
 
-### 本轮32p覆盖与剩余缺口
+### 32p 历史覆盖与诊断
 
-**E192当前范围：** 纯GMM、仅MTE，12/12配对已完成，不继续其他E192模式；非GMM取消任务收尾已确认，现回E384补测。见[E192报告](megamoe/pr3-green32-e192-20261213.md)和[范围及历史计划](megamoe/results/pr3-green32-half-experts-plan-20261213.json)。
+**E192当前范围：** 纯GMM、仅MTE，12/12配对已完成，不继续其他E192模式；非GMM取消任务收尾已确认。见[E192报告](megamoe/pr3-green32-e192-20261213.md)和[范围及历史计划](megamoe/results/pr3-green32-half-experts-plan-20261213.json)。
 
 本轮已验收的数据固定为clock1/at-first、LL1、BF16、balanced，六BS×T0/T1；下方16p历史表不替代32p证据。六种阶段模式均按实际执行阶段解释，历史记录中关闭Combine时URMA策略只用于区间外准备，不表示区间内发生URMA Combine；新矩阵不再交叉被裁掉通信算子的策略。
 
-| 32p项目 | 当前证据 | 后续状态 |
+| 32p项目 | 验收记录 | 说明 |
 | --- | --- | --- |
 | full：MTE、URMA6、URMA6+2 | 三套六BS完整ABBA通过，每case每侧60正式轮 | 已完成 |
 | 六种非full：MTE | 六BS配对全部通过，每case每侧30正式轮、参考一致、收尾确认 | 已完成 |
@@ -29,14 +37,13 @@
 | URMA WRITE Dispatch参考 | MTE Combine路径扩容后BS32有完成记录，BS1024发生507015、收尾未确认 | URMA6 Combine的full六BS/T0/T1通过，每case30轮、指纹一致及cleanup确认；MTE失败保留 |
 | URMA WRITE full / URMA6+2 | 原窗bind 41300失败；修正为11583后，最后BS1024/T1 timer预热出现507015 | 原窗三项独立指纹通过；重试11项记录齐全但未独立复核指纹。两窗FAIL、最终cleanup未确认，停止复跑 |
 | URMA WRITE阶段裁剪 | BS1024/T0/T1的纯Dispatch、Dispatch＋GMM及Dispatch＋URMA6 Combine通过，cleanup确认 | Dispatch＋MTE Combine在T0复现507015，收尾未确认；有限单窗差异不证明根因 |
-| URMA WRITE阶段性能 | 保存窗口20项已提取，新增仅GMM五BS后5种模式的六BS性能齐全，六口非full总覆盖62/72项；原生历史MTE Dispatch参考，不是ABBA | Combine BS32/T1 timer校验异常、最终cleanup未确认；纯GMM启动前因67/68 busy拒绝、未启动NPU，第8轮排队已取消且未启动NPU；当前优先E192，E384剩余Combine暂缓；BS128 phase及BS1024 MTE准备隔离记录分列；[性能JSON](megamoe/results/pr3-green32-urma-stage-performance-20261213.json) |
+| URMA WRITE阶段性能 | 保存窗口20项已提取，新增仅GMM五BS后5种模式的六BS性能齐全，六口非full总覆盖62/72项；原生历史MTE Dispatch参考，不是ABBA | Combine BS32/T1 timer校验异常、最终cleanup未确认；纯GMM启动前因67/68 busy拒绝、未启动NPU，第8轮排队已取消且未启动NPU；当时暂停 E384 的剩余 Combine 验收；BS128 phase及BS1024 MTE准备隔离记录分列；[性能JSON](megamoe/results/pr3-green32-urma-stage-performance-20261213.json) |
 | 端口auto | BS32/T0/T1/C1的dispatch-combine、no-combine、no-dispatch三组auto配对通过，参考一致、cleanup确认 | 包含一窗Native保存记录重验；两轮原FAIL保留，不扩大至其他BS |
 | 内部阶段计时 | 六BS/T1内部Combine包络记录核验通过：MTE、URMA6、URMA6+2各四种含Combine模式，两侧共24窗口、32rank×30轮 | 包络包含等待与重叠；BS32的dispatch-combine/no-combine两侧T0/T1 MTE投影phase通过，六口URMA细分phase见下行 |
 | URMA细分phase | **TileXR六口BS128七模式×T0/T1/C1共14项通过**；每rank96lane、零丢失、阶段排除及cleanup确认 | full匹配原生MTE输出指纹；无原生phase配对，其他BS及6+2未测；[验收JSON](megamoe/results/pr3-green32-urma-raw-phase-20261213.json) |
 | clock0及其他路由 | 未纳入本轮固定clock1、balanced配置 | 不从16p历史或本轮其他配置扩大结论 |
 
-`every`继续关闭；LL0、RMSNorm及FP32输出不属于本阶段入口已支持范围，不将“不支持”填写为“未测通过”。32p当前优先E192，E384其余缺口待E192完成后接续；不能仅凭主矩阵完成宣布全能力矩阵完成。
-
+该轮入口的配置范围为 LL1、BF16、C1/at-first。LL0、RMSNorm 和 FP32 输出不属于该轮覆盖范围。
 
 **缩写图例：** T0＝`--timer 0`，关闭算子内部打点；T1＝`--timer 1`，开启算子内部打点；C0＝`--clock-align 0`，关闭时钟对齐；C1＝`--clock-align 1`，开启时钟对齐。T与C是独立开关，`T0/T1/C1`表示分别运行“timer0＋clock1”和“timer1＋clock1”两组；耗时列`T0 / T1`也按这个顺序排列。timer关闭仍可通过NPU stream event采样整体耗时，不代表没有计时；clock仅使用at-first，every暂不支持。
 

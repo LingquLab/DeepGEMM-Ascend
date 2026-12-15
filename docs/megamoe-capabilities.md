@@ -12,16 +12,16 @@
 | MTE | URMA 6 口 | 纳入 | 纳入 |
 | MTE | URMA 6+2 口 | 纳入 | 纳入 |
 
-优先按规模完成 full 配对。已有阶段裁剪项目继续按实际执行的 Dispatch 或 Combine 列项。仅 Dispatch 对每种通信域只保留 MTE。仅 GMM 保留原有配置，E192 仅包括已验收的纯 GMM。64p 当前暂停。
+优先按规模完成 full 配对。已有阶段裁剪项目继续按实际执行的 Dispatch 或 Combine 列项。仅 Dispatch 对每种通信域只保留 MTE。仅 GMM 保留原有配置，E192 仅包括已验收的纯 GMM。64p 于 2026-12-15 08:30 结束补测，已完成148/180项配对，另有2项原生单侧通过。
 
 ## 绿区 32p 与 64p 已有覆盖
 
 | 规模 | full MTE/MTE | full MTE/URMA6 | full MTE/URMA6+2 | 其他op-mode |
 | --- | --- | --- | --- | --- |
 | 32p | **六BS×T0/T1完整ABBA通过，每侧60轮** | **六BS×T0/T1完整ABBA通过，每侧60轮** | **六BS×T0/T1完整ABBA通过，每侧60轮** | **MTE六种非full模式六BS×T0/T1配对全部通过，每侧30轮**；**URMA6六项非full也已通过**；**URMA6+2六项也全部通过** |
-| 64p | 此前BS32×T0/T1两侧通过；六BS Native A1通过，TileXR B1输出校验失败，ABBA未完成；历史失败保留 | 新原生A1共12项PASS；TileXR B1约152秒以143提前退出，cleanup未确认，ABBA为1/4窗口 | Native BS64双T PASS、cleanup确认；TileXR B1同步507015、0采样、cleanup未确认 | 未测，待full通过后接续 |
+| 64p | 六BS×T0/T1配对12项通过，TileXR按BS拆窗 | 六BS×T0/T1配对12项通过 | 六BS×T0/T1配对12项通过，BS64拆窗 | 阶段配对112项通过，另有2项原生单侧；MTE剩余32项待配对，详见[本轮报告](megamoe/pr3-green64-20261215.md) |
 
-32p测试候选718e93f，已同步到PR3的源码修正包括EP32入口、正2次幂拓扑检查及遗漏的32p时钟邮箱校验。固定wheel与环境、绝对耗时/百分比、尾部分布及失败边界见[32p报告](megamoe/pr3-green-32p-20261212.md)；64p见[独立进度](megamoe/pr3-green64-perf-20261212.md)。尚未完成或失败的窗口不纳入正式配对。
+32p测试候选718e93f，已同步到PR3的源码修正包括EP32入口、正2次幂拓扑检查及遗漏的32p时钟邮箱校验。固定wheel与环境、绝对耗时/百分比、尾部分布及失败边界见[32p报告](megamoe/pr3-green-32p-20261212.md)；64p见[本轮结果](megamoe/pr3-green64-20261215.md)及[历史进度](megamoe/pr3-green64-perf-20261212.md)。尚未完成或失败的窗口不纳入正式配对。
 
 ### 32p 历史覆盖与诊断
 

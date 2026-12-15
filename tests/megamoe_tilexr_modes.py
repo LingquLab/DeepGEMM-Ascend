@@ -89,11 +89,12 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
             expected_route_weights = state['route_weights'].cpu()[indices][expected_order]
             # 仅保留本rank的真实送达参考；区间外组合MTE Combine验证生产结果，
             # 不经CPU tensor all-gather收集所有rank的大矩阵。
-            local_delivery = state['combine_input'].cpu() if validate_routed else None
+            local_bank = int(state['retired_epoch'].item()) & 1
+            local_delivery = state['combine_input'][local_bank].cpu() if validate_routed else None
             if replay is not None:
                 replay['prepared'] = (reference, counts, blocks, indices, expected_metadata, expected_x, expected_sf,
                                       expected_route_weights, local_delivery)
-        shared_output = state['combine_input'][k * capacity:k * capacity + (tokens if shared else 0)]
+        shared_output = state['shared_output'][:tokens if shared else 0]
         # 清毒避免被测阶段漏写时误用准备full留下的数据。
         if run_dispatch:
             inputs[8].view(torch.uint8).fill_(255)
@@ -104,7 +105,7 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
             shared_output.fill_(float('nan'))
         if not run_gmm:
             state['routed_output'].fill_(1)
-            state['combine_input'].zero_()  # 模拟专家返回每route全1，shared输出为0。
+            shared_output.zero_()  # 模拟专家返回每route全1，shared输出为0。
             if shared:
                 state['progress'][2, 0, 0, 0] = min(shared_blocks * (h // 256), 32)
         if not run_dispatch:
@@ -153,15 +154,16 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
                     state['progress'][0, shared_blocks:shared_blocks + blocks, :, 0].fill_(8)
                     if shared:
                         state['progress'][2, 0, 0, 0] = min(shared_blocks * (h // 256), 32)
+                    next_bank = (int(state['retired_epoch'].item()) + 1) & 1
                     for route in range(k):
-                        state['combine_input'][route * capacity:route * capacity + tokens].fill_(float('nan'))
+                        state['combine_input'][next_bank, route * capacity:route * capacity + tokens].view(torch.uint8).fill_(0xff)
                     composed = torch.full_like(reference, float('nan'))
                     torch.npu.synchronize()
                     control.barrier()
                     launch('combine', composed, torch.zeros_like(stats), False)
                     torch.npu.synchronize()
                     check_no_gmm_retirement(blocks)
-                    delivery = state['combine_input'].cpu()
+                    delivery = state['combine_input'][next_bank].cpu()
                     for route in range(k):
                         selected = slice(route * capacity, route * capacity + tokens)
                         torch.testing.assert_close(delivery[selected], local_delivery[selected], rtol=0, atol=0)

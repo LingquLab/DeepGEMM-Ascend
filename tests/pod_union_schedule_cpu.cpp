@@ -16,6 +16,16 @@ constexpr layout::Workspace kV4Workspace{{64, 384, 1, 2304, 6, 5120, 2304, layou
 constexpr layout::Workspace kV5Workspace{{64, 384, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV5}};
 static_assert(kV5Workspace.progress.blocks.offset == kV4Workspace.progress.blocks.offset);
 constexpr layout::Workspace kDefaultWorkspace{{64, 384, 1, 2304, 6, 5120, 2304}};
+// The target and speculative draft share one registered allocation in EP64 decode.
+constexpr layout::Workspace kTarget{{64, 384, 1, 1024, 6, 5120, 2304}};
+constexpr layout::Workspace kDraft{{64, 128, 1, 1024, 3, 5120, 2304},
+                                    kTarget.num_max_progress_blocks, kTarget.combine_geometry};
+static_assert(kDraft.combine_input.offset == kTarget.combine_input.offset);
+static_assert(kDraft.combine_bank_elems == kTarget.combine_bank_elems);
+constexpr uint64_t kCombineEnd = kTarget.combine_input.offset + 2 * kTarget.combine_bank_elems * sizeof(uint16_t);
+static_assert(kDraft.input.acts.data.offset >= kCombineEnd && kDraft.shared_output.offset >= kCombineEnd);
+static_assert(kTarget.input.acts.data.offset >= kCombineEnd && kTarget.shared_output.offset >= kCombineEnd);
+static_assert(kDraft.num_aligned_bytes <= kTarget.num_aligned_bytes);
 constexpr layout::Workspace kEP32Workspace{
     {32, 192, 1, 2304, 6, 5120, 2304, layout::PodUnionSync::kV3}};
 static_assert(kV2Workspace.num_max_progress_blocks == kWorkspace.num_max_progress_blocks);

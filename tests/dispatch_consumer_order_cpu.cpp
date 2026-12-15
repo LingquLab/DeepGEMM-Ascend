@@ -30,6 +30,20 @@ static void check_workspace(uint32_t ranks, uint32_t experts) {
         }
         assert(!remaining && used <= w.dispatch_packets_per_source);
     }
+    // Shared target/draft views keep persistent double-buffered combine banks anchored outside scratch.
+    const l::Workspace target{{ranks, experts, 1, 1024, 6, 5120, 2304}, 0, true, true, 2, true, false, false, false, true,
+                              true, true, true, true, true, true, true};
+    const l::Workspace draft{{ranks, experts / 3 ? experts / 3 : ranks, 1, 1024, 3, 5120, 2304},
+                             target.num_max_progress_blocks, true, true, 2, true, false, false, false, true,
+                             true, true, true, true, true, true, true, target.combine_geometry};
+    assert(draft.combine_input.offset == target.combine_input.offset);
+    assert(draft.combine_bank_elems == target.combine_bank_elems);
+    const uint64_t combine_end = target.combine_input.offset + 2 * target.combine_bank_elems * sizeof(uint16_t);
+    assert(draft.progress.blocks.offset >= combine_end && draft.input.acts.data.offset >= combine_end &&
+           draft.shared_output.offset >= combine_end);
+    assert(target.progress.blocks.offset >= combine_end && target.input.acts.data.offset >= combine_end &&
+           target.shared_output.offset >= combine_end);
+    assert(draft.num_aligned_bytes <= target.num_aligned_bytes);
 }
 
 int main() {

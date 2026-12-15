@@ -15,10 +15,45 @@ struct State {
     uint32_t head, committed_head, start_head, completions, completed, sq_depth, cq_depth;
 };
 
+// Register-resident TileXR CQ drain handle so UB can be reused by combine_reduce
+// while final URMA WRITE CQEs retire concurrently.
+struct DrainState {
+    __gm__ TileXR::UDMAWQCtx* queue = nullptr;
+    __gm__ TileXR::UDMACQCtx* cq = nullptr;
+    uint32_t target_head = 0;
+    bool pending = false;
+
+    __aicore__ bool poll_ready() {
+        if (!pending) return true;
+        TileXR::UDMADeviceQueueState device;
+        uint32_t cq_tail = device.Load(cq->tailAddr);
+        uint32_t sq_tail = device.Load(queue->tailAddr);
+        const uint32_t cqe_size = 1U << cq->baseBkShift;
+        while (sq_tail != target_head) {
+            auto cqe = reinterpret_cast<__gm__ TileXR::UDMACqeCtx*>(
+                cq->bufAddr + cqe_size * (cq_tail & (TileXR::TILEXR_UDMA_CQ_DEPTH - 1U)));
+            TileXR::UDMACleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(cqe), sizeof(TileXR::UDMACqeCtx));
+            const bool prev_owner = ((cq_tail / TileXR::TILEXR_UDMA_CQ_DEPTH) & 1U) != 0U;
+            if ((cqe->owner != 0) == prev_owner)
+                return false;
+            assert(cqe->status == 0U && cqe->substatus == 0U);
+            const uint32_t tail_idx = sq_tail % queue->depth;
+            const uint32_t completed_idx = static_cast<uint32_t>(cqe->entryIdx) % queue->depth;
+            const uint32_t completed_bb = (completed_idx + queue->depth - tail_idx) % queue->depth + 1U;
+            sq_tail += completed_bb;
+            ++cq_tail;
+            device.Update(cq_tail, sq_tail, cq, queue);
+        }
+        pending = false;
+        return true;
+    }
+};
+
 class Jetty {
     __gm__ TileXRChannel* peers_;
     __gm__ TileXR::UDMAInfo* info_;
     __gm__ TileXR::UDMAWQCtx* queue_;
+    __gm__ TileXR::UDMACQCtx* cq_;
     __ubuf__ uint8_t* scratch_;
     uint32_t rank_, qp_, stage_head_;
 public:
@@ -30,12 +65,12 @@ public:
         info_ = reinterpret_cast<__gm__ TileXR::UDMAInfo*>(peers[0].info);
         // shared-QP域同一qp的所有peer共享物理SQ/CQ；选任一非self条目读取队列。
         queue_ = TileXR::UDMAGetWQCtx(info_, rank == 0 ? 1 : 0, qp_);
-        const auto cq = TileXR::UDMAGetSCQCtx(info_, rank == 0 ? 1 : 0, qp_);
+        cq_ = TileXR::UDMAGetSCQCtx(info_, rank == 0 ? 1 : 0, qp_);
         TileXR::UDMADeviceQueueState device;
         state->head = state->committed_head = state->start_head = device.Load(queue_->headAddr);
-        state->completions = state->completed = device.Load(cq->tailAddr);
+        state->completions = state->completed = device.Load(cq_->tailAddr);
         state->sq_depth = queue_->depth;
-        state->cq_depth = cq->depth;
+        state->cq_depth = cq_->depth;
         notify<PIPE_MTE3, PIPE_S>(kWqeDone);
     }
     __aicore__ bool has_peer(uint32_t peer) const { return peer / 8 != rank_ / 8 && peers_[peer].bytes != 0; }
@@ -104,6 +139,9 @@ public:
             state->completed = state->completions;
         }
         return state->completed;
+    }
+    __aicore__ DrainState capture_drain() const {
+        return {queue_, cq_, state->head, state->completed != state->completions};
     }
     __aicore__ void close() { wait<PIPE_MTE3, PIPE_S>(kWqeDone); }
 };

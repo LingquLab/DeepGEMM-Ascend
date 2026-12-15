@@ -59,6 +59,11 @@ constexpr uint32_t kCountArrivalBit = 1u << 24;
 constexpr uint32_t kCountValueMask = kCountArrivalBit - 1;
 // Fast-metadata slots assume unique experts per token and num_tokens <= kNumFastSrcSlotsPerExpert
 constexpr uint32_t kRecordArrivalBit = 1u << 31, kNumFastSrcSlotsPerExpert = kNumCompletionMBlocks * BLOCK_M;
+constexpr uint64_t kFastSrcMetadataBankElems = static_cast<uint64_t>(kNumMaxExperts) * kNumFastSrcSlotsPerExpert;
+// Unwritten routed combine slots hold BF16 -NaN (0xFFFF), never produced by valid GEMM outputs
+constexpr uint16_t kCombineSentinelBF16 = 0xffffu;
+constexpr uint32_t kCombineSentinelU32 = 0xffffffffu;
+constexpr uint64_t kCombineSentinelU64 = 0xffffffffffffffffull;
 
 constexpr uint32_t kDispatchExpertChunkRows = 16;
 constexpr uint32_t kDispatchExpertChunkStampBits = 18;
@@ -248,7 +253,15 @@ struct Weights {
 };
 
 struct RetiredState {
-    uint64_t epoch, num_experts, metadata_end, reserved;
+    uint64_t epoch, num_experts, metadata_end, prev_tokens;
+};
+
+struct CombineGeometry {
+    uint32_t topk, tokens, hidden;
+
+    constexpr __aicore__ uint64_t bank_elems() const {
+        return static_cast<uint64_t>(topk) * tokens * hidden;
+    }
 };
 
 struct DispatchPackDescriptor {
@@ -370,10 +383,11 @@ public:
     Buffer<uint64_t, kL2SectorBytes> dispatch_epoch{next_offset, 1};
     Buffer<RetiredState, kL2SectorBytes> retired{next_offset, 1};
     Buffer<uint64_t, kL2SectorBytes> combine_ready_prefix{next_offset, kNumMaxRanks};
-    // Zero means absent; kCountArrivalBit | count publishes a record set, including count zero
-    Buffer<uint32_t> expert_recv_count{next_offset, kNumMaxExperts};
+    // Zero means absent; kCountArrivalBit | count publishes a record set, including count zero.
+    // Double-buffered by (epoch & 1) in sentinel mode so metadata_reusable=true stays race-free without end alignment.
+    Buffer<uint32_t> expert_recv_count{next_offset, 2 * kNumMaxExperts};
     Buffer<uint32_t> expert_recv_stats{next_offset, kNumMaxExperts};
-    Buffer<uint64_t> fast_src_metadata{next_offset, static_cast<uint64_t>(kNumMaxExperts) * kNumFastSrcSlotsPerExpert, kNumBufferAlignmentBytes};
+    Buffer<uint64_t> fast_src_metadata{next_offset, 2 * kFastSrcMetadataBankElems, kNumBufferAlignmentBytes};
     Buffer<uint32_t> routed_m_block_count{next_offset, 1, kL2SectorBytes};
 
     // Keep each source AIV1's ready epoch at a fixed offset across payload views.
@@ -421,6 +435,12 @@ public:
     Buffer<uint64_t, kL2SectorBytes> dispatch_first_inbox_ready{
         next_offset, dispatch_urma_first_block ? uint64_t{config.num_ranks} * kNumAICores : 0,
         dispatch_urma_first_block ? kL2SectorBytes : 1};
+
+    // Payload doubles as a readiness flag. Keep both banks outside the
+    // shape-dependent scratch that target and draft views may overwrite.
+    CombineGeometry combine_geometry;
+    const uint64_t combine_bank_elems = combine_geometry.bank_elems();
+    Buffer<bf16_t> combine_input{next_offset, 2 * combine_bank_elems, kNumBufferAlignmentBytes};
 
     // Reserved by the base; only active counters are reset by the kernel.
     struct {
@@ -473,9 +493,8 @@ public:
         .output = {next_offset, config.num_ring_rows * config.hidden, kNumBufferAlignmentBytes},
     };
 
-    // One BF16 slot per route, plus one combined shared slot
-    Buffer<bf16_t> combine_input{
-        next_offset, static_cast<uint64_t>(config.num_topk + (config.num_shared_experts > 0)) * config.num_max_tokens_per_rank * config.hidden,
+    Buffer<bf16_t> shared_output{
+        next_offset, config.num_shared_experts > 0 ? static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.hidden : 0,
         kNumBufferAlignmentBytes};
 
     // Shared Linear2 inputs; Linear1 reads original tokens
@@ -589,7 +608,8 @@ public:
                                    bool dispatch_urma_post_only = false, bool dispatch_urma_first_block_mte = false,
                                    bool dispatch_urma_merge_payload = false, bool dispatch_urma_expert_segments = false,
                                    bool dispatch_urma_interleave_pull = false, bool dispatch_urma_prioritize_epilogue = false,
-                                   bool dispatch_urma_pack_after_recv_counts = false, bool fast_wqe = false):
+                                   bool dispatch_urma_pack_after_recv_counts = false, bool fast_wqe = false,
+                                   CombineGeometry reserve = {}):
         config(config), num_max_progress_blocks(num_max_progress_blocks ? num_max_progress_blocks : config.get_num_max_progress_blocks()),
         dispatch_urma_write_batched(dispatch_urma_write_batched or dispatch_urma_write_peer_owner),
         dispatch_urma_write_peer_owner(dispatch_urma_write_peer_owner),
@@ -599,7 +619,8 @@ public:
         dispatch_urma_first_block_mte(dispatch_urma_first_block_mte), dispatch_urma_merge_payload(dispatch_urma_merge_payload),
         dispatch_urma_expert_segments(dispatch_urma_expert_segments), dispatch_urma_interleave_pull(dispatch_urma_interleave_pull),
         dispatch_urma_prioritize_epilogue(dispatch_urma_prioritize_epilogue),
-        dispatch_urma_pack_after_recv_counts(dispatch_urma_pack_after_recv_counts), fast_wqe(fast_wqe) {}
+        dispatch_urma_pack_after_recv_counts(dispatch_urma_pack_after_recv_counts), fast_wqe(fast_wqe),
+        combine_geometry(reserve.topk ? reserve : CombineGeometry{config.num_topk, config.num_max_tokens_per_rank, config.hidden}) {}
 };
 
 } // namespace deep_gemm::ep64_dispatch::layout

@@ -160,6 +160,7 @@ __simt_callee__ __aicore__ inline void send_first_block_requests(
 
     const auto previous = __builtin_bit_cast(layout::RetiredState,
         asc_ldcg(reinterpret_cast<__gm__ ulong4*>(kWorkspace.retired.get_ptr(buffer))));
+    const uint64_t meta_bank = (previous.epoch + 1ull) & 1ull;
     const auto source_base = layout::SymBuffer::map(buffer, source, ub_offsets);
     const auto retired = &kWorkspace.retired.get_ptr(source_base)->epoch;
     DG_SIMT_WAIT_UNTIL(asc_ldcg(retired) >= previous.epoch, __asc_simt_vf::printf("MegaMoE first-block request retirement timeout\n"));
@@ -176,6 +177,7 @@ __simt_callee__ __aicore__ inline void send_first_block_requests(
             for (uint32_t row = 0; row < valid; ++row) {
                 if (m >= start and m < end) {
                     const auto ptr = kWorkspace.fast_src_metadata.get_ptr(buffer,
+                        meta_bank * layout::kFastSrcMetadataBankElems +
                         config.get_src_metadata_idx(expert, source, m - start, layout::kNumFastSrcSlotsPerExpert));
                     uint64_t record;
                     DG_SIMT_WAIT_UNTIL(((record = asc_ldcg(ptr)) & layout::kRecordArrivalBit) != 0,
@@ -206,6 +208,14 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     const uint32_t thread_idx = threadIdx.x;
     MetadataVfTrace<kTrace> trace;
     trace.open(phase_scratch, scalar_tag, thread_idx);
+
+    alignas(32) __ubuf__ uint64_t ub_meta_bank[4];
+    if constexpr (kLowLatency) {
+        if (thread_idx == 0)
+            ub_meta_bank[0] = (asc_ldcg(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull) & 1ull;
+        asc_syncthreads();
+    }
+    const uint64_t meta_bank = kLowLatency ? ub_meta_bank[0] : 0ull;
 
     if constexpr (kWorkspace.dispatch_urma_route_cache and not kWorkspace.dispatch_urma_expert_segments) {
         constexpr uint32_t kWorkers = layout::kDispatchBatchWorkers;
@@ -366,7 +376,9 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             const uint64_t send_begin = trace.now();
             for (uint32_t expert_idx = expert_begin + thread_idx; expert_idx < expert_end; expert_idx += layout::kNumDispatchThreads) {
                 const auto remote_base = layout::SymBuffer::map(buffer, expert_idx / kNumExpertsPerRank, ub_offsets);
-                asc_stcg(kWorkspace.expert_recv_count.get_ptr(remote_base, kConfig.get_expert_recv_idx(rank_idx, expert_idx % kNumExpertsPerRank)), layout::kCountArrivalBit | ub_expert_send_count[expert_idx]);
+                asc_stcg(kWorkspace.expert_recv_count.get_ptr(remote_base,
+                    meta_bank * layout::kNumMaxExperts + kConfig.get_expert_recv_idx(rank_idx, expert_idx % kNumExpertsPerRank)),
+                    layout::kCountArrivalBit | ub_expert_send_count[expert_idx]);
             }
             trace.end(PhaseEvent::MetadataSendCounts, send_begin);
         };
@@ -391,9 +403,16 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             for (uint32_t slot_idx = lane_idx; slot_idx < num_send_tokens; slot_idx += kNumThreadsPerWarp) {
                 const uint32_t token_topk_idx = token_topk_idx_ptr[slot_idx];
                 const uint32_t weight_bits = *kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, token_topk_idx);
-                asc_stcg((kLowLatency ? kWorkspace.fast_src_metadata : kWorkspace.src_token_metadata).get_ptr(
-                    remote_base, kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, kLowLatency ? layout::kNumFastSrcSlotsPerExpert : 0)),
-                    (static_cast<uint64_t>(weight_bits) << 32) | (kLowLatency ? layout::kRecordArrivalBit : 0) | token_topk_idx);
+                if constexpr (kLowLatency) {
+                    asc_stcg(kWorkspace.fast_src_metadata.get_ptr(remote_base,
+                        meta_bank * layout::kFastSrcMetadataBankElems +
+                        kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, layout::kNumFastSrcSlotsPerExpert)),
+                        (static_cast<uint64_t>(weight_bits) << 32) | layout::kRecordArrivalBit | token_topk_idx);
+                } else {
+                    asc_stcg(kWorkspace.src_token_metadata.get_ptr(remote_base,
+                        kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, 0)),
+                        (static_cast<uint64_t>(weight_bits) << 32) | token_topk_idx);
+                }
             }
         }
         trace.end(PhaseEvent::MetadataSendRecords, records_begin);
@@ -423,7 +442,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             const uint64_t receive_begin = local_expert_idx == core_idx and src_rank_begin == 0 ? trace.now() : 0;
             if (src_rank_idx < kConfig.num_ranks) {
                 const auto recv_count_ptr = reinterpret_cast<__gm__ volatile uint32_t*>(
-                    kWorkspace.expert_recv_count.get_ptr(buffer, kConfig.get_expert_recv_idx(src_rank_idx, local_expert_idx)));
+                    kWorkspace.expert_recv_count.get_ptr(buffer,
+                        meta_bank * layout::kNumMaxExperts + kConfig.get_expert_recv_idx(src_rank_idx, local_expert_idx)));
                 DG_SIMT_WAIT_UNTIL((prefix = *recv_count_ptr) != 0,
                     __asc_simt_vf::printf("MegaMoE source count timeout: core=%u expert=%u source=%u\n", core_idx, local_expert_idx, src_rank_idx));
                 *recv_count_ptr = 0;

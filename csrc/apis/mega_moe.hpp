@@ -55,7 +55,8 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
 }
 
 static ep64_dispatch::layout::Workspace get_dispatch_workspace(const layout::Config& config,
-                                                              uint32_t num_max_progress_blocks = 0, bool fast_wqe = false) {
+                                                              uint32_t num_max_progress_blocks = 0, bool fast_wqe = false,
+                                                              ep64_dispatch::layout::CombineGeometry combine_geometry = {}) {
     DJ_HOST_ASSERT(tilexr_world_is_power_of_two(config.num_ranks) and
                    config.num_ranks <= 2 * kNumAICores and
                    config.pod_union_sync == layout::PodUnionSync::kOff,
@@ -65,7 +66,8 @@ static ep64_dispatch::layout::Workspace get_dispatch_workspace(const layout::Con
             /*batched=*/false, /*peer_owner=*/true, /*window=*/2, /*route_cache=*/true,
             /*first_block=*/false, /*reclaim=*/false, /*direct_first_x=*/false,
             /*post_only=*/true, /*first_block_mte=*/true, /*merge_payload=*/true, /*expert_segments=*/true,
-            /*interleave_pull=*/true, /*prioritize_epilogue=*/true, /*pack_after_recv_counts=*/true, fast_wqe};
+            /*interleave_pull=*/true, /*prioritize_epilogue=*/true, /*pack_after_recv_counts=*/true, fast_wqe,
+            combine_geometry};
 }
 
 // The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
@@ -136,25 +138,39 @@ struct SymmBuffer {
     layout::Workspace get_workspace(layout::Config config) {
         DJ_HOST_ASSERT(num_max_progress_blocks == 0 or pod_union_sync == config.pod_union_sync,
                        "POD Union 4x4 mode must match the registered buffer layout");
-        const layout::Workspace workspace{config, num_max_progress_blocks};
+        const layout::Workspace workspace{config, num_max_progress_blocks, combine_geometry};
+        const layout::CombineGeometry requested{config.num_topk, config.num_max_tokens_per_rank, config.hidden};
+        DJ_HOST_ASSERT(requested.bank_elems() <= workspace.combine_bank_elems,
+                       "The view requires a larger persistent combine bank than its base reserves");
         DJ_HOST_ASSERT(workspace.num_max_progress_blocks >= config.get_num_max_progress_blocks(),
                        "The view requires more progress blocks than its base reserves");
         DJ_HOST_ASSERT(buffer.nbytes() >= workspace.num_aligned_bytes);
+        combine_geometry = workspace.combine_geometry;
         num_max_progress_blocks = workspace.num_max_progress_blocks;
         pod_union_sync = config.pod_union_sync;
         return workspace;
     }
 
     ep64_dispatch::layout::Workspace get_dispatch_workspace(const layout::Config& config) {
-        const auto workspace = mega_moe::get_dispatch_workspace(config, num_max_progress_blocks, tilexr_channels != nullptr);
+        const ep64_dispatch::layout::CombineGeometry reserved{
+            combine_geometry.topk, combine_geometry.tokens, combine_geometry.hidden};
+        const auto workspace = mega_moe::get_dispatch_workspace(
+            config, num_max_progress_blocks, tilexr_channels != nullptr, reserved);
+        const layout::CombineGeometry requested{config.num_topk, config.num_max_tokens_per_rank, config.hidden};
+        DJ_HOST_ASSERT(requested.bank_elems() <= workspace.combine_bank_elems,
+                       "The view requires a larger persistent combine bank than its base reserves");
         DJ_HOST_ASSERT(workspace.num_max_progress_blocks >= workspace.config.get_num_max_progress_blocks(),
                        "The view requires more progress blocks than its base reserves");
         DJ_HOST_ASSERT(buffer.nbytes() >= workspace.num_aligned_bytes);
+        combine_geometry = {workspace.combine_geometry.topk, workspace.combine_geometry.tokens, workspace.combine_geometry.hidden};
         num_max_progress_blocks = workspace.num_max_progress_blocks;
         return workspace;
     }
 
+    bool has_layout() const { return num_max_progress_blocks != 0; }
+
 private:
+    layout::CombineGeometry combine_geometry{};
     uint32_t num_max_progress_blocks = 0;
     layout::PodUnionSync pod_union_sync = layout::PodUnionSync::kOff;
 };
@@ -176,7 +192,7 @@ static auto get_symm_buffer_size_for_mega_moe(
     DJ_HOST_ASSERT(mma_type == "fp8xfp4" and activation == "swiglu");
     const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
                                          hidden, intermediate_hidden, num_shared_experts, pod_union_sync);
-    const auto slice_workspace = [](const auto& workspace, const torch::Tensor& buffer) {
+    const auto slice_workspace = [](const auto& workspace, const torch::Tensor& buffer, bool initialize_banks) {
         const auto& config = workspace.config;
         DJ_HOST_ASSERT(buffer.dim() == 1 and buffer.scalar_type() == torch::kInt8 and buffer.is_contiguous());
         const int64_t num_tokens = config.num_max_tokens_per_rank;
@@ -201,6 +217,12 @@ static auto get_symm_buffer_size_for_mega_moe(
             {num_ring_tokens * (intermediate_hidden / MX_SF_DIVISOR)}, torch::kInt16);
         auto expert_recv_count = slice_buffer(buffer, workspace.expert_recv_stats.offset,
             {config.num_ranks, config.num_experts / config.num_ranks}, torch::kInt32);
+        // Initialize both routed combine banks to 0xFF (BF16 0xFFFF sentinel) once on root layout creation.
+        if (initialize_banks) {
+            slice_buffer(buffer, workspace.combine_input.offset,
+                {static_cast<int64_t>(2 * workspace.combine_bank_elems * sizeof(uint16_t))},
+                torch::kInt8).fill_(-1);
+        }
         return std::make_tuple(x, x_sf, topk_idx, topk_weights,
                                x, shared_l1_acts_sf, shared_l2_acts, shared_l2_acts_sf,
                                l1_acts, l1_acts_sf, l2_acts, l2_acts_sf, expert_recv_count);
@@ -208,9 +230,10 @@ static auto get_symm_buffer_size_for_mega_moe(
     auto slice_input_buffers = [config = workspace.config, slice_workspace, dispatch_urma_write](SymmBuffer& handle) {
         DJ_HOST_ASSERT(handle.dispatch_urma_write == dispatch_urma_write,
                        "Dispatch mode must match the registered buffer layout");
+        const bool initialize_banks = !handle.has_layout();
         if (dispatch_urma_write)
-            return slice_workspace(handle.get_dispatch_workspace(config), handle.buffer);
-        return slice_workspace(handle.get_workspace(config), handle.buffer);
+            return slice_workspace(handle.get_dispatch_workspace(config), handle.buffer, initialize_banks);
+        return slice_workspace(handle.get_workspace(config), handle.buffer, initialize_banks);
     };
     // The allocation API precedes transport selection. Slices use the selected layout.
     const auto num_bytes = dispatch_urma_write
@@ -532,7 +555,10 @@ static void register_apis(py::module_& m) {
         views["routed_output"] = slice_buffer(b, w.routed.output.offset,
             {w.config.num_ring_rows, hidden}, torch::kBFloat16);
         views["combine_input"] = slice_buffer(b, w.combine_input.offset,
-            {(topk + (shared > 0)) * capacity, hidden}, torch::kBFloat16);
+            {2, w.combine_geometry.topk * w.combine_geometry.tokens, w.combine_geometry.hidden}, torch::kBFloat16);
+        views["shared_output"] = slice_buffer(b, w.shared_output.offset,
+            {shared > 0 ? capacity : 0, hidden}, torch::kBFloat16);
+        views["retired_epoch"] = slice_buffer(b, w.retired.offset, {1}, torch::kInt64);
         views["source_metadata"] = slice_buffer(b, w.routed.src_metadata.offset,
             {w.config.num_full_pool_rows}, torch::kInt32);
         views["route_weights"] = slice_buffer(b, w.routed.topk_weights.offset,

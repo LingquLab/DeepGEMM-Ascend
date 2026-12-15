@@ -552,7 +552,8 @@ static void register_apis(py::module_& m) {
             {experts / ranks, w.config.src_m_end_gm_stride}, torch::kInt32);
         views["count"] = slice_buffer(b, w.routed_m_block_count.offset, {1}, torch::kInt32);
         views["progress"] = slice_buffer(b, w.progress.blocks.offset,
-            {ep64_dispatch::layout::kNumProgressStages, w.num_max_progress_blocks,
+            {std::is_same_v<std::decay_t<decltype(w)>, layout::Workspace> ?
+                 layout::kNumProgressStages : ep64_dispatch::layout::kNumProgressStages, w.num_max_progress_blocks,
              ep64_dispatch::layout::kNumProgressShards, kL2SectorBytes / sizeof(uint32_t)}, torch::kInt32);
         views["routed_output"] = slice_buffer(b, w.routed.output.offset,
             {w.config.num_ring_rows, hidden}, torch::kBFloat16);

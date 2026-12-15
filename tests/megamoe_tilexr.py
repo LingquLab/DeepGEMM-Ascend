@@ -251,7 +251,8 @@ def verify_dispatch_modes(args, output):
                 timer = record.get('timer') or {}
                 warmups = getattr(args, 'timer_warmups', 10)
                 directory = path.parent / f'case{case_index:03d}_bs{tokens}'
-                if (timer.get('protocol') != 4 or timer.get('events', 0) < 96 or
+                from deep_gemm.mega.timer import TIMER_PROTOCOL_VERSION
+                if (timer.get('protocol') != TIMER_PROTOCOL_VERSION or timer.get('events', 0) < 96 or
                         timer.get('warmups') != warmups or timer.get('trace_launch') != warmups + 1 or
                         timer.get('directory') != directory.name or
                         timer.get('csv') != f'rank{rank:04d}_timer.csv' or

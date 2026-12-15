@@ -2485,6 +2485,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
         return false;
     }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+    if constexpr (not kRunCombine) return;
 #if DEEP_GEMM_COMBINE_URMA
     submit_urma(true);
 #if DEEP_GEMM_COMBINE_TILEXR
@@ -2509,10 +2510,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     uint32_t final_cq_trace = ~0u;
 #if DEEP_GEMM_COMBINE_TILEXR
     retire_urma();
-    struct CompletedDrain {
-        __aicore__ bool done() const { return true; }
-        __aicore__ bool poll_ready() const { return true; }
-    } urma_drain;
 #else
     auto urma_drain = urma::DrainState::capture(jetty_state);
 #endif
@@ -2522,6 +2519,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             advance_epilogue(true);
         if (epi.phase != sched::BlockPhase::kDone)
             return false;
+#if DEEP_GEMM_COMBINE_TILEXR
+        return true;
+#else
         if constexpr (kTimer) {
             if (final_cq_trace == ~0u && !urma_drain.done())
                 final_cq_trace = timer.begin(AIV_COMBINE_CQE_WAIT);
@@ -2534,6 +2534,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }
         }
         return ready;
+#endif
     });
     asc_sync_data_barrier(DSB_DDR);
 #else

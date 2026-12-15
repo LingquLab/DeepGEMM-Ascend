@@ -14,13 +14,13 @@ def export_native_events(events, path, mode, clock_alignment=None):
     names = sorted({row[3] for row in events})
     forbidden = set()
     if 'dispatch' not in stages:
-        forbidden.update(('AIV_METADATA', 'AIV_DISPATCH_WAIT', 'AIV_DISPATCH_ISSUE', 'AIV_DISPATCH_SYNC'))
+        forbidden.update(('AIV_METADATA', 'AIV_DISPATCH_WAIT', 'AIV_DISPATCH_ISSUE', 'AIV_DISPATCH_BLOCK', 'AIV_DISPATCH_SYNC'))
     if 'gmm' not in stages:
         forbidden.update(name for name in names if 'GMM' in name or 'SWIGLU' in name)
         forbidden.update(('AIC_METADATA_WAIT', 'AIV_COMBINE_WAIT'))
     if 'combine' not in stages:
         # COMBINE_WAIT是GMM2/FIX等待，END/OUTPUT_SYNC属于公共收尾，不能禁用。
-        forbidden.update(('AIV_COMBINE_ISSUE', 'AIV_REDUCE_ISSUE',
+        forbidden.update(('AIV_COMBINE_ISSUE', 'AIV_COMBINE_BLOCK', 'AIV_REDUCE_ISSUE',
                           'AIV_FINAL_REDUCE_POLL', 'AIV_FINAL_CROSS_RANK_WAIT'))
     if set(names) & forbidden:
         raise AssertionError(f'phase trace含被裁剪阶段事件: {sorted(set(names) & forbidden)}')

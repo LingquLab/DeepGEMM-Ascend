@@ -205,7 +205,7 @@ static auto get_symm_buffer_size_for_mega_moe(
         auto expert_recv_count = slice_buffer(buffer, workspace.expert_recv_stats.offset,
             {config.num_ranks, config.num_experts / config.num_ranks}, torch::kInt32);
         torch::Tensor x_a4, x_a4_sf;
-        if constexpr (requires { workspace.x_A4; }) {
+        if constexpr (std::is_same_v<std::decay_t<decltype(workspace)>, layout::Workspace>) {
             x_a4 = slice_buffer(buffer, workspace.x_A4.offset, {num_tokens, hidden / 2}, torch::kInt8);
             x_a4_sf = slice_buffer(buffer, workspace.x_A4_sf.offset, {num_tokens, config.num_input_sf_pairs}, torch::kInt16);
         }
@@ -459,7 +459,7 @@ static void fp8_fp4_mega_moe(
                                  trace_ptr, trace_capacity);
         }
     } else {
-        launch_mega_moe(args, combine_urma and handle.tilexr_combine_channels != nullptr ? handle.tilexr_include : "");
+        launch_mega_moe(args, use_urma and handle.tilexr_combine_channels != nullptr ? handle.tilexr_include : "");
     }
 }
 

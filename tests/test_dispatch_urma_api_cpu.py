@@ -20,14 +20,16 @@ class DispatchUrmaApiTest(unittest.TestCase):
         torch.device = lambda *args: 'npu'
         torch.zeros = Mock()
         torch.int32 = object()
+        torch.int8, torch.float8_e4m3fn, torch.dtype = object(), object(), object
         torch.npu = SimpleNamespace(synchronize=Mock(), current_device=lambda: 0)
         dist.barrier = Mock()
         dist.all_reduce = Mock()
+        dist.all_gather_object = lambda outputs, value, **kwargs: outputs.__setitem__(slice(None), ['same-host'] * len(outputs))
         handle = SimpleNamespace(buffer=SimpleNamespace(nbytes=256), buffer_ptrs=[0] * 64)
         self.native = package._C = SimpleNamespace(
             _mega_moe_block_n=256,
             SymmBuffer=Mock(return_value=handle),
-            get_symm_buffer_size_for_mega_moe=Mock(return_value=(256, lambda _: [None] * 13)),
+            get_symm_buffer_size_for_mega_moe=Mock(return_value=(256, lambda _: [object()] + [None] * 14)),
             fp8_fp4_mega_moe=Mock(),
             get_dry_run=lambda: False,
         )
@@ -43,7 +45,8 @@ class DispatchUrmaApiTest(unittest.TestCase):
         )
 
     def make_buffer(self, **kwargs):
-        return self.interface.SymmBuffer(self.group, 384, 1024, 6, 5120, 2304, 1, **kwargs)
+        with patch.object(self.interface, 'Path', return_value=SimpleNamespace(read_text=lambda: 'same-host')):
+            return self.interface.SymmBuffer(self.group, 384, 1024, 6, 5120, 2304, 1, **kwargs)
 
     def test_default_and_explicit_mode_forward_to_native(self):
         self.make_buffer()

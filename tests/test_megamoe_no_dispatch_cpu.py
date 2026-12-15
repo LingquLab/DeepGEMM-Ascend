@@ -23,21 +23,22 @@ class NoDispatchTests(unittest.TestCase):
         function.returns = None
         calls = []
         scope = dict(_C=SimpleNamespace(get_dry_run=lambda: False,
-                                       fp8_fp4_mega_moe=lambda *args: calls.append(args)))
+                                       fp8_fp4_mega_moe=lambda *args, **kwargs: calls.append((args, kwargs))))
         exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), 'exec'), scope)
         buffer = SimpleNamespace(buffer=object(), handle=SimpleNamespace(buffer_ptrs=[1] * 8),
             group=SimpleNamespace(rank=lambda: 0), num_max_tokens_per_rank=32,
             num_experts=384, num_topk=6, hidden=5120, intermediate_hidden=2304, num_shared_experts=1,
             _combine_urma_rows=object(), _union_sync_mode=0, _no_dispatch=None)
+        buffer.dispatch_urma_write = False
         y = SimpleNamespace(size=lambda _: 32)
         fp4 = object()
         scope['fp8_fp4_mega_moe'](y, None, None, buffer, y_fp4=fp4)
-        self.assertTrue(calls[-1][-5])
-        self.assertIs(calls[-1][-1], fp4)
+        self.assertTrue(calls[-1][0][-5])
+        self.assertIs(calls[-1][1]['y_fp4'], fp4)
         scope['fp8_fp4_mega_moe'](y, None, None, buffer, low_latency=False)
-        self.assertFalse(calls[-1][-5])
+        self.assertFalse(calls[-1][0][-5])
         scope['fp8_fp4_mega_moe'](y, None, None, buffer, low_latency=True, combine_urma=False)
-        self.assertFalse(calls[-1][-5])
+        self.assertFalse(calls[-1][0][-5])
 
     def test_new_allocation_initializes_hccl_before_peer_registration(self):
         source = Path(__file__).resolve().parents[1] / 'deep_gemm/mega/inference.py'

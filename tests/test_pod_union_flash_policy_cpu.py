@@ -32,7 +32,7 @@ class FlashCombinePolicyTests(unittest.TestCase):
     def test_ll_matrix_reuses_one_v0_workspace(self):
         source = (TEST_DIR / 'test_mega_moe.py').read_text(encoding='utf-8')
         main = next(node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef) and node.name == 'test')
-        roots, observed = [], []
+        roots, observed, prepared = [], [], []
         group = object()
 
         class Buffer:

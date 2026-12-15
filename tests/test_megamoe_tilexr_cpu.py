@@ -193,15 +193,14 @@ class TileXRContract(unittest.TestCase):
                 os.chdir(previous)
             self.assertNotEqual(names[0], names[1])
 
-    def test_auto_uses_the_original_shape_policy_and_never_forces_urma_v0(self):
+    def test_auto_follows_upstream_urma_v0_for_supported_ll_calls(self):
         args = SimpleNamespace(num_processes=8, low_latency=True, combine_policy='auto')
         for tokens in (32, 64, 128, 256, 512, 1024):
             config = ((5120, 2304), 384, 6, tokens, 1, None, 10)
-            self.assertFalse(dispatch_combine_policy(args, config, 16))
+            self.assertTrue(dispatch_combine_policy(args, config, 16))
         config = ((5120, 2304), 384, 6, 256, 1, None, 10)
         self.assertTrue(dispatch_combine_policy(args, config, 64))
-        with self.assertRaisesRegex(ValueError, 'POD Union/V5'):
-            dispatch_combine_policy(args, ((5120, 2304), 384, 6, 512, 1, None, 10), 64)
+        self.assertTrue(dispatch_combine_policy(args, ((5120, 2304), 384, 6, 512, 1, None, 10), 64))
         args.combine_policy = 'urma-v0'
         self.assertTrue(dispatch_combine_policy(args, config, 16))
     def test_phase_trace_rejects_events_from_an_excluded_stage(self):
@@ -347,7 +346,7 @@ class TileXRContract(unittest.TestCase):
         from megamoe_tilexr_trace import export_native_trace, export_native_events
         raw = Raw()
         raw.event(2, 'AIV_COMBINE_WAIT', 2000, 3000)
-        raw.event(2, 'AIV_SWIGLU_ISSUE', 3200, 3300)
+        raw.event(2, 'AIV_SWIGLU_TILE', 3200, 3300)
         # 公共收尾即使仅GMM也存在；不能当作Combine通信。
         raw.data[2 * timer.COUNTERS_PER_CORE + timer.FIXED_NAMES.index('AIV_OUTPUT_SYNC') * 2] = 4000
         raw.data[2 * timer.COUNTERS_PER_CORE + timer.FIXED_NAMES.index('AIV_OUTPUT_SYNC') * 2 + 1] = 5000
@@ -365,14 +364,14 @@ class TileXRContract(unittest.TestCase):
             wait_only.event(2, 'AIV_COMBINE_WAIT', 2000, 3000)
             with self.assertRaisesRegex(AssertionError, 'AIV_COMBINE_WAIT'):
                 export_native_trace(wait_only, root / 'not-gmm.npy', 'combine')
-            raw.event(2, 'AIV_COMBINE_ISSUE', 3500, 3700)
+            raw.event(2, 'AIV_COMBINE_BLOCK', 3500, 3700)
             with self.assertRaisesRegex(AssertionError, '被裁剪阶段'):
                 export_native_trace(raw, root / 'bad.npy', 'no-dispatch-combine')
-            raw.event(2, 'AIV_COMBINE_ISSUE', 3500, 3700, count=timer.MAX_DYNAMIC_ITER + 1)
+            raw.event(2, 'AIV_COMBINE_BLOCK', 3500, 3700, count=timer.MAX_DYNAMIC_ITER + 1)
             with self.assertRaisesRegex(ValueError, 'capacity'):
                 export_native_trace(raw, root / 'overflow.npy', 'full')
             events = timer.decode(Raw())
-            events += [(0, 0, 'AIV1', 'AIV_SWIGLU_ISSUE', i, 2000, 3000, None, None)
+            events += [(0, 0, 'AIV1', 'AIV_SWIGLU_TILE', i, 2000, 3000, None, None)
                        for i in range(5000)]
             large = export_native_events(events, root / 'large.npy', 'no-dispatch-combine')
             self.assertEqual(large['capacity'], 5001)

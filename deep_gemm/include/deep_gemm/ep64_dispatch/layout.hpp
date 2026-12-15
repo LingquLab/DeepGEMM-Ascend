@@ -35,9 +35,6 @@ struct SymBuffer {
 // Align major GM buffer regions to 512 bytes; L2 sectors are 128 bytes
 constexpr uint64_t kNumBufferAlignmentBytes = 512;
 constexpr uint16_t kCombineSentinel = 0x7fc0;
-// A 512B region can become visible in smaller pieces. Observe each 128B tail
-// before consuming a row; this does not require a 512B-atomic peer write.
-constexpr uint32_t kCombineSentinelPacketBytes = 128;
 
 // SIMT threads per metadata VF
 constexpr uint32_t kNumDispatchThreads = 512;

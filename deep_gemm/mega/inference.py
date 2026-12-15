@@ -52,7 +52,7 @@ class SymmBuffer:
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None,
-                 *, input_dtype: torch.dtype | None = None):
+                 *, input_dtype: torch.dtype | None = None, urma_ports: str = 'auto'):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         if input_dtype is None:
@@ -72,6 +72,12 @@ class SymmBuffer:
         self.activation = activation
         self._last_full = None
         self._no_dispatch = None
+        self._union_sync_mode = 0
+        if urma_ports not in ('auto', '6', '6+2'):
+            raise ValueError('URMA ports 必须是 auto、6 或 6+2')
+        if base is not None and urma_ports != 'auto' and urma_ports != base._urma_ports:
+            raise ValueError('视图的 URMA 端口配置必须与 base 一致')
+        self._urma_ports = base._urma_ports if base is not None else urma_ports
 
         if base is not None and (base.x is None or base.input_dtype != input_dtype):
             raise ValueError("A view must use the activation dtype of its base buffer")
@@ -109,7 +115,8 @@ class SymmBuffer:
                 dist.all_gather_object(hosts, Path('/proc/sys/kernel/random/boot_id').read_text().strip(), group=group)
                 rank_hosts = _urma_rank_hosts(hosts)
                 if rank_hosts is not None:
-                    self._combine_urma_rows = self.handle._prepare_combine_urma(rank_hosts)
+                    self._combine_urma_rows = self.handle._prepare_combine_urma(
+                        rank_hosts, {'auto': 0, '6': 6, '6+2': 8}[self._urma_ports])
             torch.npu.synchronize()
             dist.barrier(group)
 
@@ -154,9 +161,12 @@ class SymmBuffer:
         assert self.handle is not None
         if ports not in ('auto', '6', '6+2'):
             raise ValueError('URMA ports 必须是 auto、6 或 6+2')
+        if ports == 'auto':
+            ports = self._urma_ports
         rows = self.handle.prepare_combine_urma([] if rank_hosts is None else rank_hosts,
                                                {'auto': 0, '6': 6, '6+2': 8}[ports])
         dist.barrier(self.group)
+        self._combine_urma_rows = rows
         return rows
 
     @property
@@ -290,6 +300,8 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     可与combine_urma=True组合使用URMA v0，但不支持POD Union/V5；准备full与重放后端须一致。
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
+    if combine_urma is None:
+        combine_urma = low_latency is not False and sym_buffer._combine_urma_rows is not None
     signature = (y.size(0), low_latency, combine_urma)
     if no_dispatch and sym_buffer._union_sync_mode:
         raise ValueError('no-dispatch 不支持POD Union/V5；请显式使用 --combine-policy mte 或 urma-v0')

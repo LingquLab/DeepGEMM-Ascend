@@ -14,6 +14,7 @@ import torch.distributed as dist
 import torch.multiprocessing
 
 import deep_gemm
+from deep_gemm.mega.pod_union_policy import select_pod_union_flash_policy
 from deep_gemm.mega.timer import allocate_timer, export_trace, collect_combine_sample
 from deep_gemm.mega.clock_align import ClockAlign
 from deep_gemm.testing import bench_msprof
@@ -189,6 +190,7 @@ class MegaMoECase:
     def run_fused(self, cumulative_local_expert_recv_stats=None, out=None, use_rms_norm=True, low_latency=None, timer=None,
                   combine_urma=None, before_launch=None, no_dispatch=None):
         no_dispatch = self.no_dispatch if no_dispatch is None else no_dispatch
+        combine_urma = getattr(self, 'combine_urma', None) if combine_urma is None else combine_urma
         if self.clock_align is not None and before_launch is None:
             with self.clock_align.launch('MegaMoE') as (_, aligned_launch):
                 return self.run_fused(cumulative_local_expert_recv_stats, out, use_rms_norm,
@@ -393,7 +395,7 @@ def test(local_rank, args):
     (hidden, intermediate), experts, topk, tokens, shared, capacity, _ = max(args.configs, key=buffer_key)
     base = deep_gemm.SymmBuffer(
         group, experts, max(tokens, 1) if capacity is None else capacity, topk, hidden, intermediate,
-        num_shared_experts=shared)
+        num_shared_experts=shared, urma_ports=args.urma_ports)
     urma_counters = {None: base._combine_urma_rows}
     timer = allocate_timer(base.buffer.device) if args.profile_timer or args.timer_dir is not None else None
     clock_align = ClockAlign(group, args.clock_align_lead_us) if args.clock_align else None
@@ -412,6 +414,7 @@ def test(local_rank, args):
         def prepare(config):
             num_tokens = config[3]
             case.no_dispatch = False
+            case.combine_urma = policies[config].combine_urma
             case.buffer.destroy()
             case.buffer = deep_gemm.SymmBuffer(
                 group, num_experts, max(num_tokens, 1) if capacity is None else capacity, num_topk,

@@ -1,6 +1,7 @@
 """Exercise the EP64 batch sweep on CPU with the native launches stubbed."""
 
 import ast
+import importlib.util
 from collections import Counter
 from contextlib import redirect_stdout
 from io import StringIO
@@ -11,6 +12,9 @@ import unittest
 
 
 TEST_DIR = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location('policy', TEST_DIR.parent / 'deep_gemm/mega/pod_union_policy.py')
+policy = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(policy)
 
 class FlashCombinePolicyTests(unittest.TestCase):
     def test_rank_topology(self):
@@ -33,9 +37,10 @@ class FlashCombinePolicyTests(unittest.TestCase):
 
         class Buffer:
             def __init__(self, group, experts, capacity, topk, hidden, intermediate,
-                         num_shared_experts, base=None, *, union_sync=None, union_port_ids=None):
+                         num_shared_experts, base=None, *, union_sync=None, union_port_ids=None, urma_ports='auto'):
                 self.sync = base.sync if base else union_sync
                 self.capacity = capacity
+                self._combine_urma_rows = None
                 if base is None:
                     roots.append((self.sync, capacity))
                     self.port_ids = union_port_ids
@@ -67,6 +72,7 @@ class FlashCombinePolicyTests(unittest.TestCase):
             get_symm_buffer_size_for_mega_moe=lambda _ep, _experts, capacity, *args: (capacity, None),
             set_dry_run=lambda _: None)
         scope = dict(
+            select_pod_union_flash_policy=policy.select_pod_union_flash_policy,
             FUSED_MODES=('full', 'no-dispatch'),
             init_dist=lambda *_: (0, 64, group),
             deep_gemm=SimpleNamespace(_C=native, SymmBuffer=Buffer),

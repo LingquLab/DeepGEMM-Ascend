@@ -115,7 +115,8 @@ static torch::Tensor slice_buffer(const torch::Tensor& buffer, uint64_t offset,
 static auto get_symm_buffer_size_for_mega_moe(
     uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
     uint32_t hidden, uint32_t intermediate_hidden, const std::string& mma_type,
-    const std::string& activation, uint32_t num_shared_experts = 0) {
+    const std::string& activation, uint32_t num_shared_experts = 0, uint32_t pod_union_sync = 0) {
+    TORCH_CHECK(pod_union_sync == 0, "当前上游仅支持无 POD Union 的工作区");
     DJ_HOST_ASSERT((mma_type == "fp8xfp4" or mma_type == "fp4xfp4") and activation == "swiglu");
     const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
                                          hidden, intermediate_hidden, num_shared_experts, mma_type == "fp4xfp4");
@@ -198,11 +199,16 @@ static void fp8_fp4_mega_moe(
     const std::optional<float>& rms_eps,
     const std::optional<bool>& low_latency,
     const std::optional<torch::Tensor>& timer,
-    bool combine_urma, uint32_t pod_union_sync,
+    const std::optional<bool>& combine_urma, uint32_t pod_union_sync,
     const std::function<void()>& before_launch,
     bool no_dispatch, const std::optional<torch::Tensor>& y_fp4
 ) {
     const bool native_a4 = y_fp4.has_value();
+    const bool use_urma = combine_urma.value_or(handle.combine_urma_rows.defined()) and
+        low_latency.value_or(num_max_tokens_per_rank <= layout::kNumFastSrcSlotsPerExpert);
+    TORCH_CHECK(pod_union_sync == 0, "当前上游仅支持 URMA V0 或 MTE，不支持 POD Union");
+    TORCH_CHECK(!no_dispatch || !native_a4, "no-dispatch 暂仅支持 MXFP8 路由输入");
+    TORCH_CHECK(!use_urma || handle.combine_urma_rows.defined(), "URMA channels are not prepared");
     // Config checks
     TORCH_CHECK(!no_dispatch || pod_union_sync == 0,
                 "no-dispatch requires MTE or URMA v0 without POD Union; use --combine-policy mte/urma-v0");
@@ -293,9 +299,9 @@ static void fp8_fp4_mega_moe(
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
         .timer = timer.has_value() ? timer->data_ptr<int64_t>() : nullptr,
-        .urma_channels = combine_urma ? handle.allocation->urma->device_channels : nullptr,
-        .urma_rows = combine_urma ? handle.combine_urma_rows.data_ptr<int32_t>() : nullptr,
-        .urma_port_mode = combine_urma ? handle.allocation->urma->port_mode : 0,
+        .urma_channels = use_urma ? handle.allocation->urma->device_channels : nullptr,
+        .urma_rows = use_urma ? handle.combine_urma_rows.data_ptr<int32_t>() : nullptr,
+        .urma_port_mode = use_urma ? handle.allocation->urma->port_mode : 0,
         .before_launch = before_launch,
         .no_dispatch = no_dispatch,
     });
@@ -373,7 +379,7 @@ static void register_apis(py::module_& m) {
           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
           py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
-          py::arg("timer") = py::none(), py::arg("combine_urma") = false, py::arg("pod_union_sync") = 0,
+          py::arg("timer") = py::none(), py::arg("combine_urma") = py::none(), py::arg("pod_union_sync") = 0,
           py::arg("before_launch") = nullptr, py::arg("no_dispatch") = false, py::arg("y_fp4") = std::nullopt);
 }
 

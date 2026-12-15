@@ -83,6 +83,7 @@ class FlashCombinePolicyTests(unittest.TestCase):
                 (case.tokens, case.buffer.sync, kwargs["low_latency"])))
         exec(compile(ast.Module(body=[main], type_ignores=[]), 'test_mega_moe.py', 'exec'), scope)
         args = SimpleNamespace(
+            comm_backend='hccl',
             num_processes=8, low_latency=True, combine_policy='auto', urma_ports='auto', profile_timer=False, timer_dir=None, op_mode='full',
             clock_align=False, skip_baseline=True, routing='uniform', rms_norm=False, rms_eps=None,
             out_dtype='bf16', skip_correctness=True, skip_prof=False, samples_dir=None,

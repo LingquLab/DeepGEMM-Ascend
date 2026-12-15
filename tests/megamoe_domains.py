@@ -112,9 +112,9 @@ class NativeDomain:
             self.bytes, self.slice_inputs, prime, self.allocation_capacity = workspace_layout(group, config, allocation_capacity)
             name = self.hccl._get_backend(torch.device('npu')).get_hccl_comm_name(group.rank())
             self.handle = deep_gemm._C.SymmBuffer(group.rank(), group.size(), name, self.bytes)
-            prime(self.handle)
             self.buffer = self.handle.buffer
             self.buffer.zero_()
+            prime(self.handle)
             if combine_urma:
                 self.handle.prepare_combine_urma([rank // 8 for rank in range(group.size())])
             if clock_align:

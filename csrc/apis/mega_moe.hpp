@@ -547,7 +547,16 @@ static void register_apis(py::module_& m) {
         const auto config = get_workspace(ranks, experts, capacity, topk, hidden, intermediate, shared, 0).config;
         const auto& b = handle.buffer;
         const auto views_for = [&](const auto& w) {
+        constexpr bool native = std::is_same_v<std::decay_t<decltype(w)>, layout::Workspace>;
+        uint64_t combine_offset = w.combine_input.offset;
+        if constexpr (native) {
+            uint64_t epoch = 0;
+            const auto retired = w.retired.get_ptr(static_cast<uint8_t*>(b.data_ptr()));
+            DJ_ACL_CHECK(aclrtMemcpy(&epoch, sizeof(epoch), &retired->epoch, sizeof(epoch), ACL_MEMCPY_DEVICE_TO_HOST));
+            combine_offset += ((epoch + 1) & 1) * w.combine_bank_elems * sizeof(uint16_t);
+        }
         py::dict views;
+        views["persistent_combine_banks"] = native;
         views["prefixes"] = slice_buffer(b, w.expert_src_m_end.offset,
             {experts / ranks, w.config.src_m_end_gm_stride}, torch::kInt32);
         views["count"] = slice_buffer(b, w.routed_m_block_count.offset, {1}, torch::kInt32);
@@ -557,8 +566,15 @@ static void register_apis(py::module_& m) {
              ep64_dispatch::layout::kNumProgressShards, kL2SectorBytes / sizeof(uint32_t)}, torch::kInt32);
         views["routed_output"] = slice_buffer(b, w.routed.output.offset,
             {w.config.num_ring_rows, hidden}, torch::kBFloat16);
-        views["combine_input"] = slice_buffer(b, w.combine_input.offset,
-            {(topk + (shared > 0)) * capacity, hidden}, torch::kBFloat16);
+        views["combine_input"] = slice_buffer(b, combine_offset,
+            {(native ? topk : topk + (shared > 0)) * capacity, hidden}, torch::kBFloat16);
+        if constexpr (native) {
+            views["shared_output"] = shared ? slice_buffer(b, w.shared_output.offset,
+                {capacity, hidden}, torch::kBFloat16) : torch::Tensor();
+        } else {
+            views["shared_output"] = shared ? slice_buffer(b, w.combine_input.offset + uint64_t{topk} * capacity * hidden * sizeof(uint16_t),
+                {capacity, hidden}, torch::kBFloat16) : torch::Tensor();
+        }
         views["source_metadata"] = slice_buffer(b, w.routed.src_metadata.offset,
             {w.config.num_full_pool_rows}, torch::kInt32);
         views["route_weights"] = slice_buffer(b, w.routed.topk_weights.offset,

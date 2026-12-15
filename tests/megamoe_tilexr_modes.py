@@ -93,7 +93,9 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
             if replay is not None:
                 replay['prepared'] = (reference, counts, blocks, indices, expected_metadata, expected_x, expected_sf,
                                       expected_route_weights, local_delivery)
-        shared_output = state['combine_input'][k * capacity:k * capacity + (tokens if shared else 0)]
+        # full 准备会推进 bank epoch；在被测调用前重新取得下一活动 bank。
+        state = deep_gemm._C._tilexr_stage_views(domain.handle, e, capacity, k, h, i, shared)
+        shared_output = state['shared_output'][:tokens] if shared else state['routed_output'][:0]
         # 清毒避免被测阶段漏写时误用准备full留下的数据。
         if run_dispatch:
             inputs[8].view(torch.uint8).fill_(255)
@@ -101,11 +103,16 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
             state['source_metadata'].fill_(-1)
         if run_gmm:
             state['routed_output'].fill_(float('nan'))
-            shared_output.fill_(float('nan'))
+            if shared:
+                shared_output.fill_(float('nan'))
         if not run_gmm:
             state['routed_output'].fill_(1)
-            state['combine_input'].zero_()  # 模拟专家返回每route全1，shared输出为0。
+            if state['persistent_combine_banks']:
+                state['combine_input'].view(torch.uint8).fill_(255)
+            else:
+                state['combine_input'].zero_()
             if shared:
+                shared_output.zero_()  # 模拟专家返回每 route 全1，shared输出为0。
                 state['progress'][2, 0, 0, 0] = min(shared_blocks * (h // 256), 32)
         if not run_dispatch:
             state['count'].fill_(min(e // world, 32) * (1 << 24) + blocks)

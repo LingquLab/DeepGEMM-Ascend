@@ -263,9 +263,60 @@ struct DispatchRouteSummary {
     uint32_t rows;
 };
 
+// Fast-WQE uses the same 16-row granularity as the segmented writer.
+constexpr uint32_t kDispatchChunkRows = kDispatchExpertChunkRows;
+constexpr uint32_t kDispatchSimtThreads = 256;
+constexpr uint32_t kDispatchSqReserve = 6;
+__aicore__ constexpr uint32_t dispatch_send_lanes(uint32_t ranks, bool consumer_order) {
+    return consumer_order and ranks < kNumAICores ? kNumAICores / ranks : 1;
+}
+__aicore__ constexpr uint32_t dispatch_warm_chunks(uint32_t prefix, uint32_t chunks) {
+    return prefix >= 2 ? 0 : (chunks < 2 - prefix ? chunks : 2 - prefix);
+}
+// A zero stride selects round-major source rows when every source count is equal.
+__aicore__ constexpr uint32_t dispatch_stripe_source(uint32_t row, uint32_t total, uint32_t ranks) {
+    const uint32_t quota = BLOCK_M / ranks, per_source = total / ranks;
+    const uint32_t round = row / BLOCK_M, offset = row % BLOCK_M;
+    const uint32_t remaining = per_source - round * quota;
+    const uint32_t width = remaining < quota ? remaining : quota;
+    return offset / width * per_source + round * quota + offset % width;
+}
+__aicore__ constexpr uint32_t dispatch_stripe_row(uint32_t source_index, uint32_t total, uint32_t ranks) {
+    const uint32_t quota = BLOCK_M / ranks, per_source = total / ranks;
+    const uint32_t source = source_index / per_source, slot = source_index % per_source;
+    const uint32_t round = slot / quota, remaining = per_source - round * quota;
+    const uint32_t width = remaining < quota ? remaining : quota;
+    return round * BLOCK_M + source * width + slot % quota;
+}
+__aicore__ constexpr uint32_t dispatch_zc_sf_stride(uint32_t hidden) {
+    const uint32_t raw = hidden / MX_SF_DIVISOR * sizeof(int16_t);
+    return (raw + kDataBlockBytes - 1) / kDataBlockBytes * kDataBlockBytes;
+}
+__aicore__ constexpr uint32_t dispatch_zc_sf_offset(uint32_t hidden) {
+    const uint32_t x_bytes = kDispatchChunkRows * hidden;
+    const uint32_t align = static_cast<uint32_t>(kNumBufferAlignmentBytes);
+    return (x_bytes + align - 1) / align * align;
+}
+__aicore__ constexpr uint32_t dispatch_zc_packet_bytes(uint32_t hidden) {
+    return dispatch_zc_sf_offset(hidden) + kDispatchChunkRows * dispatch_zc_sf_stride(hidden);
+}
+__aicore__ constexpr uint32_t dispatch_chunk_wqe_count(uint32_t rows) {
+    return rows + 2u;  // rows Zero-Copy X WRITEs + 1 packed SF WRITE + 1 8B SO ready WRITE
+}
+__aicore__ constexpr uint32_t dispatch_chunk_count(uint32_t rows) {
+    return (rows + kDispatchChunkRows - 1) / kDispatchChunkRows;
+}
+__aicore__ constexpr uint32_t dispatch_count_begin(uint32_t expert, uint32_t local_experts) {
+    return expert / local_experts * local_experts;
+}
+__aicore__ constexpr uint32_t dispatch_count_end(uint32_t end, uint32_t local_experts) {
+    return (end + local_experts - 1) / local_experts * local_experts;
+}
+
 struct DispatchExpertSource {
     uint64_t epoch;
     uint32_t rows;
+    uint32_t packet_prefix;
 };
 
 struct DispatchExpertDescriptor {
@@ -312,6 +363,7 @@ public:
     bool dispatch_urma_interleave_pull;
     bool dispatch_urma_prioritize_epilogue;
     bool dispatch_urma_pack_after_recv_counts;
+    bool fast_wqe;
 
     // Control and count snapshots have fixed positions across payload layouts
     uint64_t next_offset = 0;
@@ -346,6 +398,10 @@ public:
     Buffer<DispatchExpertSource, kL2SectorBytes> dispatch_expert_source{
         next_offset, dispatch_urma_expert_segments ? kNumMaxExperts : 0,
         dispatch_urma_expert_segments ? kL2SectorBytes : 1};
+    // Epoch slots never overlap payload, even when a handle changes its token capacity.
+    Buffer<uint64_t, kL2SectorBytes> dispatch_chunk_ready{
+        next_offset, fast_wqe ? uint64_t{kNumMaxExperts} * kDispatchExpertChunksPerExpert : 0,
+        fast_wqe ? kL2SectorBytes : 1};
     Buffer<DispatchExpertDescriptor, kL2SectorBytes> dispatch_expert_descriptors{
         next_offset, dispatch_urma_expert_segments ? kNumMaxExperts : 0,
         dispatch_urma_expert_segments ? kL2SectorBytes : 1};
@@ -498,12 +554,23 @@ public:
     const uint64_t dispatch_expert_max_segments = dispatch_urma_prioritize_epilogue
         ? (dispatch_expert_max_rows + (kDispatchExpertChunkRows - 1) * dispatch_experts_per_rank) / kDispatchExpertChunkRows
         : dispatch_experts_per_rank;
-    const uint64_t dispatch_expert_peer_bytes = dispatch_urma_expert_segments
+    const uint64_t dispatch_packet_bytes = dispatch_zc_packet_bytes(config.hidden);
+    // A registered view can exceed the active low-latency row limit.
+    const uint64_t max_packets_per_source = uint64_t{dispatch_experts_per_rank} * kDispatchExpertChunksPerExpert;
+    const uint64_t dispatch_packets_per_source = dispatch_expert_max_segments < max_packets_per_source
+        ? dispatch_expert_max_segments : max_packets_per_source;
+    const uint64_t dispatch_sf_packet_bytes = kDispatchChunkRows * dispatch_zc_sf_stride(config.hidden);
+    const uint64_t dispatch_segment_bytes = dispatch_urma_expert_segments
         ? aligned(dispatch_expert_max_rows * (dispatch_expert_row_bytes + sizeof(uint32_t)) +
                 dispatch_expert_max_segments *
                     (2 * kDataBlockBytes + kDispatchMapHeaderWords * sizeof(uint32_t)), kDataBlockBytes) : 0;
+    // Only SF requires staging. X is read directly from the registered input.
+    const uint64_t dispatch_expert_peer_bytes = fast_wqe
+        ? dispatch_packets_per_source * dispatch_packet_bytes : dispatch_segment_bytes;
+    const uint64_t dispatch_send_peer_bytes = fast_wqe
+        ? dispatch_packets_per_source * dispatch_sf_packet_bytes : dispatch_segment_bytes;
     Buffer<uint8_t> dispatch_expert_send{
-        next_offset, config.num_ranks * dispatch_expert_peer_bytes, dispatch_urma_expert_segments ? kNumBufferAlignmentBytes : 1};
+        next_offset, config.num_ranks * dispatch_send_peer_bytes, dispatch_urma_expert_segments ? kNumBufferAlignmentBytes : 1};
     Buffer<uint8_t> dispatch_expert_inbox{
         next_offset, config.num_ranks * dispatch_expert_peer_bytes, dispatch_urma_expert_segments ? kNumBufferAlignmentBytes : 1};
 
@@ -522,7 +589,7 @@ public:
                                    bool dispatch_urma_post_only = false, bool dispatch_urma_first_block_mte = false,
                                    bool dispatch_urma_merge_payload = false, bool dispatch_urma_expert_segments = false,
                                    bool dispatch_urma_interleave_pull = false, bool dispatch_urma_prioritize_epilogue = false,
-                                   bool dispatch_urma_pack_after_recv_counts = false):
+                                   bool dispatch_urma_pack_after_recv_counts = false, bool fast_wqe = false):
         config(config), num_max_progress_blocks(num_max_progress_blocks ? num_max_progress_blocks : config.get_num_max_progress_blocks()),
         dispatch_urma_write_batched(dispatch_urma_write_batched or dispatch_urma_write_peer_owner),
         dispatch_urma_write_peer_owner(dispatch_urma_write_peer_owner),
@@ -532,7 +599,7 @@ public:
         dispatch_urma_first_block_mte(dispatch_urma_first_block_mte), dispatch_urma_merge_payload(dispatch_urma_merge_payload),
         dispatch_urma_expert_segments(dispatch_urma_expert_segments), dispatch_urma_interleave_pull(dispatch_urma_interleave_pull),
         dispatch_urma_prioritize_epilogue(dispatch_urma_prioritize_epilogue),
-        dispatch_urma_pack_after_recv_counts(dispatch_urma_pack_after_recv_counts) {}
+        dispatch_urma_pack_after_recv_counts(dispatch_urma_pack_after_recv_counts), fast_wqe(fast_wqe) {}
 };
 
 } // namespace deep_gemm::ep64_dispatch::layout

@@ -278,13 +278,21 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         uint64_t next_epoch = 0;
         const uint32_t expert_begin = core_idx * kConfig.num_experts / num_metadata_cores;
         const uint32_t expert_end = (core_idx + 1) * kConfig.num_experts / num_metadata_cores;
+        // A peer may straddle two metadata cores. Count the full peer on both
+        // cores, but publish routes only from the owning expert interval.
+#if DEEP_GEMM_DISPATCH_TILEXR
+        const uint32_t count_begin = layout::dispatch_count_begin(expert_begin, kNumExpertsPerRank);
+        const uint32_t count_end = layout::dispatch_count_end(expert_end, kNumExpertsPerRank);
+#else
+        const uint32_t count_begin = expert_begin, count_end = expert_end;
+#endif
         const auto expert_token_topk_idx = kWorkspace.expert_token_topk_idx.get_ptr(buffer);
         // Metadata owns this UB scratch until the VF completes
         __ubuf__ uint32_t ub_expert_send_count[kConfig.num_experts];
         static_assert(sizeof(ub_expert_send_count) + kConfig.num_ranks * sizeof(int64_t) <= UBSizeBytes, "Metadata UB overflow");
 
         // Zero this core's expert counters
-        for (uint32_t expert_idx = expert_begin + thread_idx; expert_idx < expert_end; expert_idx += layout::kNumDispatchThreads)
+        for (uint32_t expert_idx = count_begin + thread_idx; expert_idx < count_end; expert_idx += layout::kNumDispatchThreads)
             ub_expert_send_count[expert_idx] = 0;
         asc_syncthreads();
         trace.end(PhaseEvent::MetadataInit, init_begin);
@@ -318,10 +326,11 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 if (core_idx == 0)
                     *kWorkspace.token_dst_metadata.get_ptr(buffer, token_topk_idx) =
                         expert_idx == ~uint32_t{0} ? ~uint32_t{0} : (expert_idx / kNumExpertsPerRank << 24) | 0x00ffffffu;
-                if (expert_idx < expert_begin or expert_idx >= expert_end)
+                if (expert_idx < count_begin or expert_idx >= count_end)
                     continue;
                 const uint32_t slot_idx = asc_atomic_add(ub_expert_send_count + expert_idx, 1u);
-                expert_token_topk_idx[static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert + slot_idx] = token_topk_idx;
+                if (expert_idx >= expert_begin and expert_idx < expert_end)
+                    expert_token_topk_idx[static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert + slot_idx] = token_topk_idx;
             }
             trace.end(PhaseEvent::MetadataStageRoutes, stage_begin);
         }
@@ -341,6 +350,12 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                     const auto source = kWorkspace.dispatch_expert_source.get_ptr(buffer, expert_idx);
                     const uint32_t rows = ub_expert_send_count[expert_idx];
                     assert(rows <= layout::kNumFastSrcSlotsPerExpert);
+#if DEEP_GEMM_DISPATCH_TILEXR
+                    uint32_t prefix = 0;
+                    for (uint32_t i = layout::dispatch_count_begin(expert_idx, kNumExpertsPerRank); i < expert_idx; ++i)
+                        prefix += layout::dispatch_chunk_count(ub_expert_send_count[i]);
+                    asc_stcg(&source->packet_prefix, prefix);
+#endif
                     asc_stcg(&source->rows, rows);
                     asc_threadfence();
                     asc_stcg(&source->epoch, next_epoch);
@@ -419,7 +434,11 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 if (src_rank_begin == 0)
                     first_src_count = asc_shfl(prefix, 0);
                 different_counts += asc_reduce_add(static_cast<uint32_t>(src_rank_idx < kConfig.num_ranks and prefix != first_src_count));
-            } else {
+            }
+#if !DEEP_GEMM_DISPATCH_TILEXR
+            else
+#endif
+            {
                 num_src_ranks += asc_reduce_add(static_cast<uint32_t>(prefix != 0));
             }
             // The existing reduction rejoins the first warp's count reads.
@@ -438,6 +457,10 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         if (thread_idx == 0) {
             if constexpr (balanced_source_rows) {
                 *kWorkspace.expert_uniform_src_counts.get_ptr(buffer, local_expert_idx) = different_counts == 0;
+#if DEEP_GEMM_DISPATCH_TILEXR
+                *kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx) =
+                    different_counts == 0 ? 0 : get_src_m_stride(carry, num_src_ranks);
+#endif
             } else {
                 *kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx) = get_src_m_stride(carry, num_src_ranks);
             }

@@ -34,6 +34,8 @@ class TileXRContract(unittest.TestCase):
         with patch.dict(sys.modules,{'deep_gemm':SimpleNamespace(_C=SimpleNamespace()),'torch':SimpleNamespace()}):
             with self.assertRaisesRegex(RuntimeError,'重建'):
                 DispatchDomain(group,Path('/missing'),Path('/missing'),(),60,True)
+            with self.assertRaisesRegex(RuntimeError, 'fast-WQE'):
+                DispatchDomain(group,Path('/missing'),Path('/missing'),(),60,False)
 
     def test_comparison_rejects_unmatched_transport_configuration(self):
         args=SimpleNamespace(hosts=['node0','node1'],num_processes=8,num_tokens=[32],low_latency=True,

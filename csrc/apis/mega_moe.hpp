@@ -55,7 +55,7 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
 }
 
 static ep64_dispatch::layout::Workspace get_dispatch_workspace(const layout::Config& config,
-                                                              uint32_t num_max_progress_blocks = 0) {
+                                                              uint32_t num_max_progress_blocks = 0, bool fast_wqe = false) {
     DJ_HOST_ASSERT(tilexr_world_is_power_of_two(config.num_ranks) and
                    config.num_ranks <= 2 * kNumAICores and
                    config.pod_union_sync == layout::PodUnionSync::kOff,
@@ -65,7 +65,7 @@ static ep64_dispatch::layout::Workspace get_dispatch_workspace(const layout::Con
             /*batched=*/false, /*peer_owner=*/true, /*window=*/2, /*route_cache=*/true,
             /*first_block=*/false, /*reclaim=*/false, /*direct_first_x=*/false,
             /*post_only=*/true, /*first_block_mte=*/true, /*merge_payload=*/true, /*expert_segments=*/true,
-            /*interleave_pull=*/true, /*prioritize_epilogue=*/true, /*pack_after_recv_counts=*/true};
+            /*interleave_pull=*/true, /*prioritize_epilogue=*/true, /*pack_after_recv_counts=*/true, fast_wqe};
 }
 
 // The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
@@ -146,7 +146,7 @@ struct SymmBuffer {
     }
 
     ep64_dispatch::layout::Workspace get_dispatch_workspace(const layout::Config& config) {
-        const auto workspace = mega_moe::get_dispatch_workspace(config, num_max_progress_blocks);
+        const auto workspace = mega_moe::get_dispatch_workspace(config, num_max_progress_blocks, tilexr_channels != nullptr);
         DJ_HOST_ASSERT(workspace.num_max_progress_blocks >= workspace.config.get_num_max_progress_blocks(),
                        "The view requires more progress blocks than its base reserves");
         DJ_HOST_ASSERT(buffer.nbytes() >= workspace.num_aligned_bytes);
@@ -212,8 +212,11 @@ static auto get_symm_buffer_size_for_mega_moe(
             return slice_workspace(handle.get_dispatch_workspace(config), handle.buffer);
         return slice_workspace(handle.get_workspace(config), handle.buffer);
     };
-    const auto num_bytes = dispatch_urma_write ? get_dispatch_workspace(workspace.config).num_aligned_bytes
-                                               : workspace.num_aligned_bytes;
+    // The allocation API precedes transport selection. Slices use the selected layout.
+    const auto num_bytes = dispatch_urma_write
+        ? std::max(get_dispatch_workspace(workspace.config).num_aligned_bytes,
+                   get_dispatch_workspace(workspace.config, 0, true).num_aligned_bytes)
+        : workspace.num_aligned_bytes;
     return std::make_tuple(num_bytes, std::function(slice_input_buffers));
 }
 
@@ -441,6 +444,7 @@ static void fp8_fp4_mega_moe(
 static void register_apis(py::module_& m) {
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
     m.attr("_tilexr_combine_protocol_version") = 2;
+    m.attr("_tilexr_fast_wqe_version") = 1;
     m.def("_tilexr_dispatch_domain", &deep_gemm::tilexr_dispatch_domain);
     m.def("_tilexr_mte_domain", &deep_gemm::tilexr_mte_domain);
     m.def("_tilexr_dispatch_buffer", [](uint32_t rank, const std::vector<int64_t>& peers, int64_t bytes,

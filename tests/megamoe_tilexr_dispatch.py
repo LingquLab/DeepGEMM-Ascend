@@ -1,5 +1,5 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-# 临时PR16迁移验证：TileXR域分配/UDMA，原Dispatch与PR2 URMA v0 Combine调度。
+# TileXR shared-QP fast-WQE Dispatch and URMA v0 Combine.
 import ctypes as ct
 import hashlib
 from pathlib import Path
@@ -15,6 +15,8 @@ class DispatchDomain:
         policy = tilexr_combine_port_policy(group.size(), urma_ports) if combine_urma else None
         if combine_urma and getattr(deep_gemm._C, '_tilexr_combine_protocol_version', 0) != 2:
             raise RuntimeError('TileXR批次Combine需要重建当前源码的Host扩展，不能复用旧Host库')
+        if dispatch_urma and getattr(deep_gemm._C, '_tilexr_fast_wqe_version', 0) != 1:
+            raise RuntimeError('TileXR fast-WQE Dispatch 需要重建当前源码的 Host 扩展')
         self.comm = ct.c_void_p()
         self.library = ct.CDLL(str(prefix / 'lib64/libtile-comm.so'), mode=ct.RTLD_GLOBAL)
         self.library.TileXRCommDestroy.argtypes = [ct.c_void_p]
@@ -34,7 +36,7 @@ class DispatchDomain:
         mailbox_bytes = group.size() * sector
         if clock_align:
             self.bytes = mailbox_offset + mailbox_bytes
-        # Dispatch按peer独占QP；Combine从world起分配32个QP，保持两阶段隔离。
+        # Dispatch和Combine分阶段复用从world起的32个QP，每核独占一个。
         os.environ['TILEXR_ENABLE_UDMA'] = '1'
         os.environ['TILEXR_UDMA_SHARED_QP_COUNT'] = str(group.size() + 32)
         os.environ['TILEXR_UDMA_USE_PEER_MEM'] = '1'
@@ -43,7 +45,7 @@ class DispatchDomain:
                 raise ValueError('显式QP_ROUTE_SPEC与--urma-ports冲突，请通过命令行选择端口策略')
             os.environ['TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT'] = str(policy['six_port_qps'])
         else:
-            os.environ['TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT'] = str(min(16, group.size() + 32))
+            os.environ['TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT'] = str(group.size() + 32)
         try:
             status = self.library.TileXRCommInitRankWithSharedQpDomain(domain, group.size(), group.rank(), ct.byref(self.comm))
             if status: raise RuntimeError(f'TileXR shared QP domain init failed: {status}')

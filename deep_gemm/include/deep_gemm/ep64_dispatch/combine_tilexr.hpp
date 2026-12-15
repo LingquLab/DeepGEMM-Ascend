@@ -1,7 +1,7 @@
 #pragma once
 // Copyright (c) 2026, DeepGEMM Ascend contributors.
 // PR2 Combine批次接口的TileXR队列适配；每个AIV独占从描述符基址起的一个QP。
-// 与Dispatch使用不同QP，WQE经MTE3发布；批次末尾有序CQE配合SQ frontier回收。
+// Dispatch和Combine按核顺序提交，批次末尾有序CQE配合SQ frontier回收。
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/comm/combine_qp_layout.hpp>
 #include <deep_gemm/ep64_dispatch/tilexr_channel.hpp>
@@ -58,6 +58,15 @@ public:
         return head + 1;
     }
     // 完成计数按批次递增；最后WRITE的有序完成覆盖该批所有前序WRITE。
+    __aicore__ void mark_ready(bool final) {
+        // All data precedes the first ready. Fence both ends of the ready
+        // burst and request one completion at the SQ frontier.
+        constexpr uint32_t ordered_fence = TileXR::TILEXR_UDMA_SQE_FLAG_STRONG_ORDER | 0x04U | 0x08U;
+        assert(num_written_wqes > 0);
+        auto last = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(scratch_ + (num_written_wqes - 1) * kWqeBytes);
+        last->flag = ordered_fence | (final ? TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION : 0U);
+        if (final) ++state->completions;
+    }
     __aicore__ void checkpoint_last_write() {
         assert(num_written_wqes > 0);
         auto last = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(scratch_ + (num_written_wqes - 1) * kWqeBytes);

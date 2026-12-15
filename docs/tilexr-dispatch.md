@@ -1,6 +1,6 @@
 # TileXR 通信域下的实验性 URMA WRITE Dispatch
 
-该入口在双机16卡上使用 TileXR 的 shared-QP 通信域、注册内存和 UDMA 队列运行 DeepGEMM Dispatch kernel。沿用原 Dispatch 打包、调度与融合计算，Combine 复用 PR2 的 URMA v0 调度，队列也由 TileXR 提供。功能默认关闭；BS32 的 TileXR URMA Dispatch＋URMA Combine 已完成16p实测。
+本分支将 `urma-dispatch-fast-wqe-v1`（`25daab9`）的 Dispatch 调度移到 PR #3（`af7524d`）。沿用 TileXR 通信域、注册内存、UDMA 队列、timer 和 phase trace。使用前请重建 Host 扩展，旧版本的描述符和工作区布局不兼容。原 PR 的实测结果仅适用于原调度。
 
 ## 启动入口
 
@@ -44,7 +44,11 @@ python tests/test_mega_moe.py \
 
 no-combine和仅GMM不在CPU间收集所有rank的大型delivery矩阵。full准备只保留本rank真实送达参考；选中launch的event结束后，首次恢复combine-only控制、清NaN于route接收区并保留本次shared产出，再通过MTE Combine实际交付本次GMM结果。逐route数据与最终输出都零容差对拍后，才缓存按route排序的routed/shared参考供冻结窗口后续每轮清毒、精确比较。变更种子的功能调用分别准备并验证；额外Combine不属于被测阶段，也不覆盖选中kernel的timer/phase缓冲。
 
-Dispatch使用QP `0..world-2`；Combine的AIV1角色分别使用QP `world..world+31`，基址由Host描述符传入。EP16仍为Dispatch的0–14和Combine的16–47；EP64为0–62和64–95，后者尚未完成设备编译与实机验证。Combine保留PR2的batch/overlap与窗口回收逻辑：BS≤256时batch为64行，较大BS为32行；overlap按BS取1/4/16行。同机仍使用MTE，跨机使用TileXR URMA WRITE。当前适配逐行请求ordered CQE，并据此计数和回收；这是本适配的选择，所用SDK低层接口并非强制每行CQE。批末checkpoint与SQ frontier回收是尚未实施、需要独立多peer/回绕验证的优化候选；本PR不据此宣称与原生版本性能一致。
+### Fast-WQE 调度
+
+每个 AIV1 独占一个 TileXR shared QP，范围为 `world..world+31`。同机通过 MTE 读取，跨机先发每个 peer 的前两个非空数据包，再按本地专家序号和发送 lane 发其余包。每包最多 16 行，X 直接引用输入，单行 scale 直接发送，多行 scale 由 SIMT 打包。每批先提交数据，再集中发送 8 字节的 epoch 通知，批尾请求一次有序完成。接收侧确认当前 epoch 后才能消费对应数据。各来源行数相同时按 GMM1 块分条，不等时按互质步长遍历。
+
+Dispatch 完成提交后，同一核可以在同一条 SQ 继续提交 Combine。Combine 行数从两阶段交界处开始计数。队列按 TileXR 的 SQ 进度回收。phase trace 中的 `DispatchWritePack` 记录每包准备，`DispatchExpertChunkPost` 记录每批发布，`DispatchWriteInboxWait` 记录到达等待。裁剪掉 Dispatch 的模式不发这些事件。
 
 `--combine-policy auto` 调用原有 `select_pod_union_flash_policy`，保留原来按EP/模型/BS选择的逻辑，当前EP16自动选择MTE。显式 `urma-v0` 才强制URMA v0，显式 `mte` 强制MTE。原策略选中尚未适配的POD Union/V5时明确拒绝，不能静默替换成URMA v0。`--urma-ports` 暂只支持默认 `auto`，不提供PR2原生端点的6/6+2选择。
 

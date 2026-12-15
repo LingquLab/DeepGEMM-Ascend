@@ -155,7 +155,9 @@ struct CombineReduceState {
 // worth of records makes the full-width SIMD gather safe at the last slot.
 template <const auto& kWorkspace>
 struct SentinelScratch {
-    static constexpr uint32_t packets = kWorkspace.config.hidden * sizeof(bfloat16_t) / 512;
+    static constexpr uint32_t packet_bytes = layout::kCombineSentinelPacketBytes;
+    static constexpr uint32_t tail_element = packet_bytes / sizeof(uint16_t) - 1;
+    static constexpr uint32_t packets = kWorkspace.config.hidden * sizeof(bfloat16_t) / packet_bytes;
     static constexpr uint32_t slots = kWorkspace.config.num_topk;
     static constexpr uint32_t lanes = sizeof(vector_uint16_t) / sizeof(uint16_t);
     static constexpr uint32_t sample_bytes = (slots * packets + lanes) * kDataBlockBytes;
@@ -196,8 +198,8 @@ __aicore__ inline uint32_t detect_sentinel_slots(__gm__ bfloat16_t* combine_inpu
         if (!(pending & (1u << slot))) continue;
         auto row = combine_input + kWorkspace.config.get_combine_m_idx(slot, token) * kWorkspace.config.hidden;
         asc_copy_gm2ub_align(samples + slot * Scratch::packets * kDataBlockBytes / sizeof(uint16_t),
-            reinterpret_cast<__gm__ uint16_t*>(row) + 255, Scratch::packets, sizeof(uint16_t), 0, 0, false,
-            asc_load_l2_cache_mode::NOTALLOC_DROP, 512, kDataBlockBytes);
+            reinterpret_cast<__gm__ uint16_t*>(row) + Scratch::tail_element, Scratch::packets, sizeof(uint16_t), 0, 0, false,
+            asc_load_l2_cache_mode::NOTALLOC_DROP, Scratch::packet_bytes, kDataBlockBytes);
     }
     notify<PIPE_MTE2, PIPE_V>(kReduceFull);
     wait<PIPE_MTE2, PIPE_V>(kReduceFull);
@@ -222,8 +224,8 @@ __aicore__ inline void restore_sentinel_slots(__gm__ bfloat16_t* combine_input, 
     for (uint32_t slot = 0; slot < Scratch::slots; ++slot) {
         if (!(valid & (1u << slot))) continue;
         auto row = combine_input + kWorkspace.config.get_combine_m_idx(slot, token) * kWorkspace.config.hidden;
-        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint16_t*>(row) + 255, source,
-            Scratch::packets, sizeof(uint16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN, 512, kDataBlockBytes);
+        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint16_t*>(row) + Scratch::tail_element, source,
+            Scratch::packets, sizeof(uint16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN, Scratch::packet_bytes, kDataBlockBytes);
     }
 }
 

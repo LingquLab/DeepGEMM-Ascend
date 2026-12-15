@@ -62,8 +62,6 @@ Packet 0                    Packet 1                           Packet 19
 
 ## 5. Combine Reduce
 
-128B到达检测候选：四机EP32、BS256、MTE的首轮逐元素检查发现，原512B尾部检测可能通过，而同一512B区域的前384B仍为初始化NaN。Kernel结束后源GM已完整，输出则保留坏值；未启用route预加载的原Sentinel也出现同样现象。因此不能把512B尾部变化直接当作整块512B可消费的证明。候选将2B采样与恢复间隔一并改为128B，保留工作区布局、发送代码和同步链。H5120每route检查80个尾部，TopK6逻辑采样量960B。此候选仍须完成冷启动、双bank复用及跨轮完整性验证；128B粒度的硬件合同尚未由该现象单独证明，不能据此宣布根因已关闭。
-
 ### 5.1 Token批量检测
 
 以单个Token为一次检测任务，根据当前路由确定有效Slot位图。未完成Slot的每个512B Packet尾部按2B采样，连续提交跨步Gather，在读完成后通过一次批量SIMD VF按位比较并生成Slot就绪位图。每个Token内的Slot地址遵循现有Slot-major布局，因此可对各有效Slot分别提交Gather，再集中执行检测。
@@ -78,32 +76,24 @@ Packet尾部2B与Sentinel不同表示该512B Packet到达，Slot的20个Packet�
 
 ### 5.2 Token独立调度
 
-沿用 `CombineReduceState` 的Token归属与轮询。为待处理Token维护有效Slot和已就绪Slot位图，后续只检测未就绪Slot。为防止已恢复Sentinel的Slot被重复检测，已消费状态必须保留至该Token完成。
-
-Route预加载复用现有两个Payload UB Stage。每个Stage驻留一个Token，分别记录Token编号及已提交Payload搬运的Slot位图；Slot的全部Packet到达后即可加载该Slot的完整Hidden行，不等待其他Slot。UB行号由有效Slot的原始编号决定，Shared排在最后，FP32累加顺序不随到达顺序变化。
-
-最多一个未齐Token可以占用Stage，另一个Stage留给已齐Token绕过等待。已齐TokenReduce后释放描述符；下次分配该Stage前仍须消费原有MTE3→MTE2 Empty Credit，确保前次输出已读完UB。所有Token保留各自的到达位图，但只有驻留的两个Token具有Payload缓存。
-
-采样仍使用一份Scratch，同步执行MTE2→V→S。此改动不增加异步探测或第二份采样缓存。Payload的“已提交”位图不代表DMA完成，Reduce沿用MTE2→V依赖；恢复Sentinel前也必须经过此依赖。
+沿用 `CombineReduceState` 的Token归属与轮询、多Stage UB预加载结构。为待处理Token维护有效Slot和已就绪Slot位图，后续只检测未就绪Slot。为防止已恢复Sentinel的Slot被重复检测，已消费状态必须保留至该Token完成。
 
 ```mermaid
 flowchart TD
     A[选择待处理Token] --> B[批量检测未就绪有效Slot的2B Sentinel]
     B --> C[更新Slot就绪位图]
-    C --> D{有可分配的Payload Stage?}
+    C --> D{当前Token所有有效Slot及Shared就绪?}
     D -->|否| E[检查其他待处理Token]
     E --> A
-    D -->|是| F[MTE2加载已到达且未加载的Slot]
-    F --> K{全部有效Slot及Shared已加载?}
-    K -->|否| E
-    K -->|是| G[等待MTE2后按原Slot顺序FP32累加]
-    G --> H[MTE3恢复Sentinel]
+    D -->|是| F[MTE2加载Payload至UB]
+    F --> G[FP32按原Slot顺序累加]
+    F --> H[MTE2读取完成后MTE3恢复Sentinel]
     G --> I[转换BF16并写出Token]
     H --> J[记录Token完成]
     I --> J
 ```
 
-例如同一AIV拥有Token0、64、128、192时，Token0的Slot0已到可先放入Stage A。Token64未齐时不会占满Stage B；Token128若全部就绪，则使用Stage B完成Reduce。轮询再次访问Token0时只加载新增就绪Slot，全部输入齐备后才执行Reduce。
+例如BS20时，如果Token0～12及Token19的所有有效Slot已经到齐，则这些Token可分别进入Reduce。Token13～18随各自Slot到达进度继续轮询。现有LL1多Stage预加载也可利用已经就绪的Slot，前提是记录其读取状态并保证输出采用原固定Slot累加顺序。
 
 无效路由跳过检测和恢复。Shared Expert输出继续使用本地 `kLinear2Ready`，其地址随本轮分区切换。
 
@@ -160,7 +150,6 @@ sequenceDiagram
 | 512B Packet传输 | MTE、URMA对应实际地址、对齐和接收可见性下的2B检测 |
 | 2B Sentinel初始化、恢复 | 两个分区全部有效Slot的Sentinel正确，周边Payload保持完整 |
 | Token乱序到达 | 同一个Token的全部有效Slot到齐后独立Reduce |
-| Route部分到达、Shared延迟 | 已到Slot只加载一次；未齐Token最多驻留一个Stage；已齐Token可绕过；固定累加顺序 |
 | 连续多轮同Stream Full | A/B反复复用、哨兵无残留、输出逐元素一致 |
 | 不均衡路由、空Rank、无效Slot | 跨Rank进度差、生命周期及终止条件正确 |
 | BS32、64、128、256、512、1024 | 覆盖不同发送批次和环形缓冲区复用 |

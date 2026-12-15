@@ -6,7 +6,6 @@
 #include <deep_gemm/ep64_dispatch/layout.hpp>
 #include <deep_gemm/ep64_dispatch/phase_trace.hpp>
 #include <deep_gemm/ep64_dispatch/scheduler.hpp>
-#include <deep_gemm/ep64_dispatch/sentinel_preload.hpp>
 #if DEEP_GEMM_COMBINE_TILEXR
 #include <deep_gemm/ep64_dispatch/combine_tilexr.hpp>
 #endif
@@ -147,17 +146,13 @@ struct CombineReduceState {
     // One bit per owned token, strided by the AIV count
     uint32_t reduced_token_mask[ceil_div(kWorkspace.config.num_max_tokens_per_rank, kNumAIVs * kNumBitsPerWord)]{};
     uint32_t ready_slots[kCombineSentinel ? ceil_div(kWorkspace.config.num_max_tokens_per_rank, kNumAIVs) : 1]{};
-    struct NoPreload {};
-    std::conditional_t<kCombineSentinel, SentinelPreloadStages, NoPreload> preload{};
 };
 
 // Each 2B DMA burst occupies a 32B-aligned UB record. The extra vector's
 // worth of records makes the full-width SIMD gather safe at the last slot.
 template <const auto& kWorkspace>
 struct SentinelScratch {
-    static constexpr uint32_t packet_bytes = layout::kCombineSentinelPacketBytes;
-    static constexpr uint32_t tail_element = packet_bytes / sizeof(uint16_t) - 1;
-    static constexpr uint32_t packets = kWorkspace.config.hidden * sizeof(bfloat16_t) / packet_bytes;
+    static constexpr uint32_t packets = kWorkspace.config.hidden * sizeof(bfloat16_t) / 512;
     static constexpr uint32_t slots = kWorkspace.config.num_topk;
     static constexpr uint32_t lanes = sizeof(vector_uint16_t) / sizeof(uint16_t);
     static constexpr uint32_t sample_bytes = (slots * packets + lanes) * kDataBlockBytes;
@@ -198,8 +193,8 @@ __aicore__ inline uint32_t detect_sentinel_slots(__gm__ bfloat16_t* combine_inpu
         if (!(pending & (1u << slot))) continue;
         auto row = combine_input + kWorkspace.config.get_combine_m_idx(slot, token) * kWorkspace.config.hidden;
         asc_copy_gm2ub_align(samples + slot * Scratch::packets * kDataBlockBytes / sizeof(uint16_t),
-            reinterpret_cast<__gm__ uint16_t*>(row) + Scratch::tail_element, Scratch::packets, sizeof(uint16_t), 0, 0, false,
-            asc_load_l2_cache_mode::NOTALLOC_DROP, Scratch::packet_bytes, kDataBlockBytes);
+            reinterpret_cast<__gm__ uint16_t*>(row) + 255, Scratch::packets, sizeof(uint16_t), 0, 0, false,
+            asc_load_l2_cache_mode::NOTALLOC_DROP, 512, kDataBlockBytes);
     }
     notify<PIPE_MTE2, PIPE_V>(kReduceFull);
     wait<PIPE_MTE2, PIPE_V>(kReduceFull);
@@ -224,8 +219,8 @@ __aicore__ inline void restore_sentinel_slots(__gm__ bfloat16_t* combine_input, 
     for (uint32_t slot = 0; slot < Scratch::slots; ++slot) {
         if (!(valid & (1u << slot))) continue;
         auto row = combine_input + kWorkspace.config.get_combine_m_idx(slot, token) * kWorkspace.config.hidden;
-        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint16_t*>(row) + Scratch::tail_element, source,
-            Scratch::packets, sizeof(uint16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN, Scratch::packet_bytes, kDataBlockBytes);
+        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint16_t*>(row) + 255, source,
+            Scratch::packets, sizeof(uint16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN, 512, kDataBlockBytes);
     }
 }
 
@@ -344,7 +339,6 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
         static_assert(not kRMSNorm and std::is_same_v<rmsnorm_type, bfloat16_t>);
         static_assert(kConfig.hidden % 256 == 0 and SentinelScratch<kWorkspace>::packets <= SentinelScratch<kWorkspace>::lanes);
         static_assert(kConfig.num_topk < 32);
-        static_assert(kNumReduceStages == SentinelPreloadStages::count);
         while (state.num_remaining_tokens > 0) {
             const uint32_t token = state.token_idx;
             state.token_idx = token + kNumAIVs < num_tokens ? token + kNumAIVs : token % kNumAIVs;
@@ -359,37 +353,23 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
             uint32_t& ready = state.ready_slots[owned];
             if (const uint32_t pending = valid & ~ready)
                 ready |= detect_sentinel_slots<kWorkspace>(combine_input, token, pending);
+            if ((ready & valid) != valid or (kHasSharedExperts and not state.shared_output_ready))
+                return false;
 
+            wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, stage_idx);
+            uint32_t num_inputs = 0;
             const uint32_t inputs = valid | (uint32_t{kHasSharedExperts} << kConfig.num_topk);
-            const uint32_t ready_inputs = ready | (uint32_t{kHasSharedExperts and state.shared_output_ready} << kConfig.num_topk);
-            auto& preload = state.preload;
-            const bool resident = preload.find(token) != SentinelPreloadStages::invalid;
-            const uint32_t s = preload.acquire(token, inputs, ready_inputs);
-            if (s == SentinelPreloadStages::invalid)
-                return false;
-            if (not resident)
-                wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, s);
-
-            auto& issued = preload.stages[s].issued;
-            const uint32_t load = inputs & ready_inputs & ~issued;
             for (uint32_t slot = 0; slot < kNumInputs; ++slot) {
-                if (!(load & (1u << slot))) continue;
+                if (!(inputs & (1u << slot))) continue;
                 const auto src = combine_input + kConfig.get_combine_m_idx(slot, token) * kConfig.hidden;
-                const uint32_t row = SentinelPreloadStages::input_row(inputs, slot);
-                copy_gm_to_ub(ub_reduce_inputs[s].ptr() + row * kConfig.hidden,
+                copy_gm_to_ub(ub_reduce_inputs[stage_idx].ptr() + num_inputs * kConfig.hidden,
                     src, 1, kConfig.hidden, kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
-                ++preload.loads_issued;
+                ++num_inputs;
             }
-            issued |= load;
-            if (issued != inputs)
-                return false;
-
-            // "issued" is not DMA completion. emit_chunk fences all payload
-            // loads before Vector consumes them or MTE3 restores the sentinels.
-            const uint32_t num_inputs = SentinelPreloadStages::input_row(inputs, kNumInputs);
-            emit_chunk(s, token, 0, num_inputs, kConfig.hidden);
+            // emit_chunk waits for the payload MTE2 before issuing Vector and output stores.
+            emit_chunk(stage_idx, token, 0, num_inputs, kConfig.hidden);
             restore_sentinel_slots<kWorkspace>(combine_input, token, valid);
-            preload.release(s);
+            stage_idx = (stage_idx + 1) % kNumReduceStages;
             state.reduced_token_mask[owned / 32] |= bit;
             --state.num_remaining_tokens;
         }
@@ -551,16 +531,12 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     struct { uint32_t tok = ~0u, valid = 0, pending = 0, meta[kConfig.num_topk]{}; } slots[kPreloadStages ? kPreloadStages : 1]{};
     comm::wait_until([&]() __aicore__ {
         const uint32_t prev_rem = reduce.num_remaining_tokens;
-        uint32_t prev_loads = 0;
-        if constexpr (kCombineSentinel) prev_loads = reduce.preload.loads_issued;
         const bool reduce_done = advance_combine_reduce<kWorkspace, kRMSNorm, kTrace, true, kPreloadStages>(
             buffer, output, num_tokens, reduce, ub_reduce_inputs, rms_eps, trace, rms_weight, ~0u, slots);
         if (poll_epilogue() and reduce_done)
             return true;
         if constexpr (kLowLatency) {
-            bool progressed = reduce.num_remaining_tokens != prev_rem;
-            if constexpr (kCombineSentinel) progressed |= reduce.preload.loads_issued != prev_loads;
-            if (not progressed) {
+            if (reduce.num_remaining_tokens == prev_rem) {
                 comm::backoff();
             }
         }

@@ -296,6 +296,8 @@ static void fp8_fp4_mega_moe(
     DJ_HOST_ASSERT(num_max_tokens_per_rank > 0 and num_experts > 0 and num_topk > 0);
     DJ_HOST_ASSERT(hidden > 0 and intermediate_hidden > 0 and num_shared_experts >= 0);
     const auto num_ranks = static_cast<uint32_t>(sym_buffer_ptrs.size());
+    TORCH_CHECK(!low_latency.value_or(false) || layout::supports_combine_urma(num_ranks),
+                "低延迟模式仅支持 EP8/16/32/64；其他规模请使用 low_latency=False");
     // Use the registered layout dimensions, then validate tensors against them
     const auto requested = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
                                          hidden, intermediate_hidden, num_shared_experts, native_a4);

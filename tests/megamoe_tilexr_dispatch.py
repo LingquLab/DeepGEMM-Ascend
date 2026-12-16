@@ -36,16 +36,16 @@ class DispatchDomain:
         mailbox_bytes = group.size() * sector
         if clock_align:
             self.bytes = mailbox_offset + mailbox_bytes
-        # Dispatch和Combine分阶段复用32个per-core QP [0..31]，每核独占一个。
+        # Dispatch和Combine分阶段复用从world起的32个QP，每核独占一个。
         os.environ['TILEXR_ENABLE_UDMA'] = '1'
-        os.environ['TILEXR_UDMA_SHARED_QP_COUNT'] = '32'
+        os.environ['TILEXR_UDMA_SHARED_QP_COUNT'] = str(group.size() + 32)
         os.environ['TILEXR_UDMA_USE_PEER_MEM'] = '1'
         if policy:
             if os.environ.get('TILEXR_UDMA_QP_ROUTE_SPEC'):
                 raise ValueError('显式QP_ROUTE_SPEC与--urma-ports冲突，请通过命令行选择端口策略')
             os.environ['TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT'] = str(policy['six_port_qps'])
         else:
-            os.environ['TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT'] = '32'
+            os.environ['TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT'] = str(group.size() + 32)
         try:
             status = self.library.TileXRCommInitRankWithSharedQpDomain(domain, group.size(), group.rank(), ct.byref(self.comm))
             if status: raise RuntimeError(f'TileXR shared QP domain init failed: {status}')
@@ -61,7 +61,7 @@ class DispatchDomain:
                     raise RuntimeError(f'TileXR端口配置未生效: status={status}, six={six.value}, two={two.value}')
                 self.transport_info = dict(policy, six_port_qps=six.value, two_port_qps=two.value,
                     completion_policy='batch-ordered-cqe-sq-frontier', protocol_version=2,
-                    combine_qp_begin=0, combine_qp_end=31)
+                    combine_qp_begin=group.size(), combine_qp_end=group.size() + 31)
             bridge = deep_gemm._C._tilexr_dispatch_domain(self.library._handle, self.comm.value, self.bytes, group.rank())
             self.descriptors, self.channels = bridge['descriptors'], bridge['channels']
             self.combine_descriptors = bridge['combine_descriptors']

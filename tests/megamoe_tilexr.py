@@ -132,8 +132,8 @@ def tilexr_combine_port_policy(world, ports='auto'):
     if not _is_power_of_two(world) or not 8 < world <= 64 or ports not in ('auto', '6', '6+2'):
         raise ValueError('TileXR URMA Combine需要跨机、rank数为2的幂且不超过64，以及auto/6/6+2端口策略')
     mixed = ports == '6+2' or (ports == 'auto' and world >= 32)
-    return dict(requested=ports, port_mode=8 if mixed else 6, qp_count=32,
-                six_port_qps=24 if mixed else 32, two_port_qps=8 if mixed else 0,
+    return dict(requested=ports, port_mode=8 if mixed else 6, qp_count=world + 32,
+                six_port_qps=world + (24 if mixed else 32), two_port_qps=8 if mixed else 0,
                 endpoint_widths=[6, 2] if mixed else [6])
 
 

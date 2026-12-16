@@ -18,9 +18,9 @@ from megamoe_tilexr import check_install, verify_dispatch_modes, dispatch_combin
 
 class TileXRContract(unittest.TestCase):
     def test_combine_port_policy_preserves_lane_counts_and_explicit_override(self):
-        for world, ports, mode, six, two in ((16,'auto',6,32,0),(16,'6',6,32,0),(16,'6+2',8,24,8),
-                                            (32,'auto',8,24,8),(32,'6',6,32,0),(32,'6+2',8,24,8),
-                                            (64,'auto',8,24,8),(64,'6',6,32,0),(64,'6+2',8,24,8)):
+        for world, ports, mode, six, two in ((16,'auto',6,48,0),(16,'6',6,48,0),(16,'6+2',8,40,8),
+                                            (32,'auto',8,56,8),(32,'6',6,64,0),(32,'6+2',8,56,8),
+                                            (64,'auto',8,88,8),(64,'6',6,96,0),(64,'6+2',8,88,8)):
             with self.subTest(world=world,ports=ports):
                 policy=tilexr_combine_port_policy(world,ports)
                 self.assertEqual((policy['port_mode'],policy['six_port_qps'],policy['two_port_qps']),(mode,six,two))

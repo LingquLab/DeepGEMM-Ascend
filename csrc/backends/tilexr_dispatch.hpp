@@ -65,14 +65,14 @@ static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, 
     DJ_ACL_CHECK(aclrtMemcpy(&info, sizeof(info), args->udma, sizeof(info), ACL_MEMCPY_DEVICE_TO_HOST));
     constexpr uint32_t num_shared_qps = 32;
     constexpr uint32_t max_ranks = 64;
-    DJ_HOST_ASSERT(world <= max_ranks and info.count >= num_shared_qps and info.mem != 0);
+    DJ_HOST_ASSERT(world <= max_ranks and info.count >= world + num_shared_qps and info.mem != 0);
     int32_t device_idx;
     DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
     const auto options = torch::TensorOptions().dtype(torch::kInt8).device(c10::Device(c10::DeviceType::PrivateUse1, device_idx));
     DJ_ACL_CHECK(aclrtMemset(reinterpret_cast<void*>(peers[rank]), bytes, 0, bytes));
     py::dict result;
     result["peers"] = peers;
-    // Dispatch and Combine share the 32 per-core QPs [0..31] in program order.
+    // Dispatch and Combine share the 32 per-core QPs [world..world+31] in program order.
     // Pre-pack all (slot, peer) WQE header fields once on host so device Jetty loads them via one MTE2 DMA.
     std::vector<RemoteMemory> remote_table(static_cast<size_t>(world) * info.count);
     DJ_ACL_CHECK(aclrtMemcpy(remote_table.data(), remote_table.size() * sizeof(RemoteMemory),
@@ -85,7 +85,7 @@ static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, 
         for (uint32_t peer = 0; peer < world; ++peer) {
             if (peer / 8 == rank / 8)
                 continue;
-            const auto& remote = remote_table[static_cast<size_t>(peer) * info.count + slot];
+            const auto& remote = remote_table[static_cast<size_t>(peer) * info.count + world + slot];
             DJ_HOST_ASSERT(remote.addr != 0 and bytes + payload_offset <= remote.len and remote.eid != 0);
             auto it = eid_cache.find(remote.eid);
             if (it == eid_cache.end()) {
@@ -113,11 +113,11 @@ static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, 
                              peer_cache.nbytes(), ACL_MEMCPY_HOST_TO_DEVICE));
     std::vector<ep64_dispatch::TileXRChannel> combine;
     for (uint32_t peer = 0; peer < world; ++peer) {
-        const auto& remote = remote_table[static_cast<size_t>(peer) * info.count];
+        const auto& remote = remote_table[static_cast<size_t>(peer) * info.count + world];
         if (peer != rank)
             DJ_HOST_ASSERT(remote.addr != 0 and bytes + payload_offset <= remote.len);
         combine.push_back({reinterpret_cast<uint64_t>(args->udma), peer != rank ? remote.addr + payload_offset : 0ULL,
-                           bytes, reinterpret_cast<uint64_t>(peer_cache.data_ptr()), peer, 0U});
+                           bytes, reinterpret_cast<uint64_t>(peer_cache.data_ptr()), peer, world});
     }
     auto combine_descriptors = torch::empty({static_cast<int64_t>(combine.size() * sizeof(ep64_dispatch::TileXRChannel))}, options);
     DJ_ACL_CHECK(aclrtMemcpy(combine_descriptors.data_ptr(), combine_descriptors.nbytes(), combine.data(),

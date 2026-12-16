@@ -241,7 +241,7 @@ __aicore__ inline void receive(__gm__ Plan* p,Byte base,__gm__ int64_t* offsets,
 
 template<int builder>
 __aicore__ inline void send(__gm__ Plan* p,Byte base,__gm__ TileXRChannel* peers,Log log,uint32_t core,uint32_t phase) {
-    auto ub=reinterpret_cast<__ubuf__ uint8_t*>(uint64_t{132*1024});
+    alignas(64) __ubuf__ uint8_t ub[kMaxBB*64];
     auto words=reinterpret_cast<__ubuf__ uint64_t*>(ub);
     const bool net=p->world>8;
     auto info=net ? reinterpret_cast<__gm__ UDMAInfo*>(peers[0].info) : nullptr;

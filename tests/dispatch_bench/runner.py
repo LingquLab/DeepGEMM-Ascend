@@ -128,7 +128,7 @@ def full(torch,dg,d,c,a,rank,record):
     os.environ['DG_DISPATCH_RETIRE_MODE']=str(c.retire)
     weights=dg.transform_weights_for_mega_moe(make_npu_fp4((24,4608,H),20000+rank),
                                              make_npu_fp4((24,H,2304),21000+rank))
-    sw=(make_npu_fp8((4608,H),24000),make_npu_fp8((H,2304),25000))
+    sw=dg.transform_weights_for_mega_moe(make_npu_fp8((4608,H),24000),make_npu_fp8((H,2304),25000))
     views=d.slice_inputs(d.handle)
     stats=torch.zeros(24,dtype=torch.int32,device='npu')
     y=torch.empty((64,H),dtype=torch.bfloat16,device='npu')

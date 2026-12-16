@@ -89,6 +89,45 @@ __aicore__ inline void finish_sentinel_reduce_buffers() {
     wait<PIPE_MTE3, PIPE_V>(kSentinelOutputEmpty);
 }
 
+// 隔离诊断分支：只在启用 phase trace 时取样，确认 NaN 是否先于转换进入输入 UB。
+// 四个样本分别位于每个 512B packet 的四段 128B 起点；flags 保留末两个 BF16。
+template <uint32_t kHidden, bool kTrace>
+__aicore__ inline void trace_sentinel_input(__ubuf__ bfloat16_t* input, __gm__ bfloat16_t* source,
+                                            uint32_t token, uint32_t route, PhaseTrace<kTrace>& trace) {
+    if constexpr (kTrace) {
+        constexpr PipeEvent<PIPE_MTE2, PIPE_S> kInputScalarFull{7};
+        notify<PIPE_MTE2, PIPE_S>(kInputScalarFull);
+        wait<PIPE_MTE2, PIPE_S>(kInputScalarFull);
+        const auto local = reinterpret_cast<__ubuf__ volatile const uint32_t*>(input);
+        const auto global = reinterpret_cast<__gm__ uint32_t*>(source);
+        uint32_t bad_packets = 0, bad_samples = 0;
+        const uint64_t begin = trace.now();
+        for (uint32_t packet = 0; packet < kHidden * sizeof(bfloat16_t) / 512; ++packet) {
+            uint64_t samples = 0;
+            uint32_t missing = 0;
+            for (uint32_t segment = 0; segment < 4; ++segment) {
+                const uint16_t bits = local[packet * 128 + segment * 32] & 0xffffu;
+                samples |= uint64_t{bits} << (segment * 16);
+                missing += (bits & 0x7f80u) == 0x7f80u and (bits & 0x007fu) != 0;
+            }
+            if (missing == 0) continue;
+            bad_samples += missing;
+            if (++bad_packets > 4) continue;
+            const uint64_t identity = (uint64_t{route} << 32) | packet;
+            const uint32_t tail = local[packet * 128 + 127];
+            trace.end(PhaseEvent::SentinelInputUB, begin, token, identity, samples, tail);
+            uint64_t later_samples = 0;
+            for (uint32_t segment = 0; segment < 4; ++segment) {
+                const uint16_t bits = asc_load_dev(global + packet * 128 + segment * 32) & 0xffffu;
+                later_samples |= uint64_t{bits} << (segment * 16);
+            }
+            trace.end(PhaseEvent::SentinelInputGM, begin, token, identity, later_samples,
+                      asc_load_dev(global + packet * 128 + 127));
+        }
+        trace.end(PhaseEvent::SentinelInputCheck, begin, token, route, bad_packets, bad_samples);
+    }
+}
+
 template <uint32_t kHidden, bool kTrace>
 __aicore__ inline void sentinel_reduce_token(__gm__ bfloat16_t* const* rows, uint32_t num_inputs,
                                               __gm__ bfloat16_t* output, uint32_t token, PhaseTrace<kTrace>& trace) {
@@ -111,6 +150,7 @@ __aicore__ inline void sentinel_reduce_token(__gm__ bfloat16_t* const* rows, uin
         const uint32_t stage = route % kSentinelInputStages;
         const uint64_t begin = trace.now();
         wait<PIPE_MTE2, PIPE_V>(kSentinelInputFull, stage);
+        trace_sentinel_input<kHidden>(UB::input[stage].ptr(), rows[route], token, route, trace);
         vf_sentinel_cast_route<kHidden>(UB::input[stage].ptr(), UB::converted.ptr());
         asc_sync_pipe(PIPE_V);
         vf_sentinel_accumulate<kHidden>(UB::converted.ptr(), UB::sum.ptr());

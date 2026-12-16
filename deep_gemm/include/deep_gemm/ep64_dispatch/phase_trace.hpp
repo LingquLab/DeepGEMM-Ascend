@@ -32,6 +32,9 @@ enum class PhaseEvent : uint64_t {
     SentinelProbe = 62,
     ReduceRouteLoad = 63,
     ReduceRouteAccumulate = 64,
+    SentinelInputCheck = 65,
+    SentinelInputUB = 66,
+    SentinelInputGM = 67,
 };
 
 constexpr uint64_t kPhaseTraceMagic = 0x44474d4d54524333ULL;

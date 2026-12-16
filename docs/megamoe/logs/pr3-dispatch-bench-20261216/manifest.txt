@@ -1,0 +1,11 @@
+# PR3 Dispatch Bench (2026-12-16) Summary CSV Manifest
+
+## Included Structured Results
+- `local-a-ubdecl_summary.csv`: Groups A, AS (40 cases, world=1)
+- `local-b-ubdecl_summary.csv`: Groups B, C, D, E (48 cases, world=1)
+- `node1-f_summary.csv`: Group F (12 cases, world=8)
+- `node2-ggh_summary.csv`: Groups G, GS, H (18 cases, world=16)
+- `node2-i_summary.csv`: Group I (4 cases, world=16, full PR3)
+- `node4-32p-jklmn_summary.csv`: Groups J, K, L, M, N (26 cases, world=32)
+
+Raw per-rank `rank*.jsonl`, traces, and node execution logs are archived in the protected test environment.

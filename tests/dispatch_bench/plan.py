@@ -37,7 +37,7 @@ def routes(bs, src, virtual, expert):
 
 def packets(c, src, rotation=0):
     # EP16 保留每源 56 条跨机逻辑边，按 7:1 映射到对端 8 卡。
-    others = [p for p in range(64) if p//8 != src//8]
+    others = [p for p in range(32 if c.world == 32 else 64) if p//8 != src//8]
     for i, v in enumerate(others):
         dst = (1-src//8)*8+i%8 if c.world == 16 else v
         part = src*7+i//8 if c.world == 16 else src
@@ -60,7 +60,7 @@ def packets(c, src, rotation=0):
             if stage:
                 if e not in tail:
                     continue
-                start = (tail.index(e)*56 + (i-rotation)%56)*len(ids)
+                start = (tail.index(e)*len(others) + (i-rotation)%len(others))*len(ids)
                 ids = ids[:max(0,extra-start)]
                 if not ids:
                     continue
@@ -161,7 +161,7 @@ def build(c, rank, rotation=0):
                 if src//8 == rank//8:
                     continue
                 received.extend(p for p in packets(c,src,rotation) if p.dst==rank and not p.stage)
-        if c.world==64:
+        if c.world in (32, 64):
             # 跨机通路之外，首波还需读取机内（含 self）的输入。
             for src in range(rank//8*8,rank//8*8+8):
                 for e in range(1 if c.bs==512 else 2):

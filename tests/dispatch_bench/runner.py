@@ -1,7 +1,7 @@
 """torchrun 入口，单卡也可用 python 直接启动。导出用例不依赖 torch。"""
 import argparse
 from contextlib import nullcontext
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -241,7 +241,7 @@ def probe(torch,dg,d,c,a,rank,record,shared):
 
 def main():
     ap=argparse.ArgumentParser()
-    ap.add_argument('--world',type=int,choices=(1,8,16,64),default=int(os.getenv('WORLD_SIZE','1')))
+    ap.add_argument('--world',type=int,choices=(1,8,16,32,64),default=int(os.getenv('WORLD_SIZE','1')))
     ap.add_argument('--groups',default='')
     ap.add_argument('--ids',default='')
     ap.add_argument('--builders',type=int,nargs=2,default=(0,2))
@@ -259,7 +259,9 @@ def main():
     ap.add_argument('--output',type=Path)
     ap.add_argument('--run',action='store_true')
     a=ap.parse_args()
-    cases=[c for c in matrix(a.builders,a.layouts,a.background,tuple(a.qps)) if c.world==a.world and
+    cases=[replace(c,world=32) if a.world==32 and c.world==64 else c
+           for c in matrix(a.builders,a.layouts,a.background,tuple(a.qps))
+           if (c.world==a.world or (a.world==32 and c.world==64)) and
            (not a.groups or c.group in a.groups.split(',')) and (not a.ids or c.id in a.ids.split(','))]
     if not cases or min(a.warmups,a.samples,a.traces)<1:
         ap.error('请检查用例选择和采样次数')

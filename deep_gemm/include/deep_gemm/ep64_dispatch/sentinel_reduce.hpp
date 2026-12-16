@@ -1,7 +1,8 @@
 #pragma once
 
 // Sentinel 最终规约在全部 route 就绪后，以两份单行输入重叠 MTE2 和 Vector。
-// FP32 转换区、累加区和 BF16 输出区各自独立；调用方负责先退休之前的 UB 使用者。
+// BF16 在寄存器中扩展后直接累加；FP32 累加区与 BF16 输出区独立。
+// 调用方负责先退休之前的 UB 使用者。
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/ep64_dispatch/phase_trace.hpp>
 
@@ -19,8 +20,7 @@ template <uint32_t kHidden>
 struct SentinelReduceBuffers {
     static_assert(kHidden % (sizeof(vector_bfloat16_t) / sizeof(bfloat16_t)) == 0);
     static constexpr ub_ptr<bfloat16_t> input{1, kHidden};
-    static constexpr ub_ptr<float> converted{1, kHidden, input.offset(kSentinelInputStages)};
-    static constexpr ub_ptr<float> sum{1, kHidden, converted.offset(1)};
+    static constexpr ub_ptr<float> sum{1, kHidden, input.offset(kSentinelInputStages)};
     static constexpr ub_ptr<bfloat16_t> output{1, kHidden, sum.offset(1)};
     static constexpr uint32_t end = output.offset(1);
 };
@@ -36,32 +36,23 @@ __simd_vf__ inline void vf_sentinel_zero_sum(__ubuf__ float* sum) {
 }
 
 template <uint32_t kHidden>
-__simd_vf__ inline void vf_sentinel_cast_route(__ubuf__ bfloat16_t* input, __ubuf__ float* converted) {
+__simd_vf__ inline void vf_sentinel_cast_accumulate(__ubuf__ bfloat16_t* input, __ubuf__ float* sum) {
     constexpr uint32_t kLanes = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
     const auto mask = asc_create_mask_b32(PAT_ALL);
     vector_bfloat16_t zero;
     asc_duplicate_scalar(zero, 0);
     for (uint32_t channel = 0; channel < kHidden; channel += kLanes) {
         vector_bfloat16_t value;
-        vector_float low, high;
+        vector_float low, high, partial_low, partial_high;
         asc_loadalign_postupdate(value, input, kLanes);
         // 与既有 VF 相同，BF16 位模式补低 16 位零，精确扩展成 FP32。
         asc_intlv(reinterpret_cast<vector_bfloat16_t&>(low), reinterpret_cast<vector_bfloat16_t&>(high), zero, value);
-        asc_storealign_postupdate(converted, low, kLanes / 2, mask);
-        asc_storealign_postupdate(converted, high, kLanes / 2, mask);
-    }
-}
-
-template <uint32_t kHidden>
-__simd_vf__ inline void vf_sentinel_accumulate(__ubuf__ float* converted, __ubuf__ float* sum) {
-    constexpr uint32_t kLanes = sizeof(vector_float) / sizeof(float);
-    const auto mask = asc_create_mask_b32(PAT_ALL);
-    for (uint32_t channel = 0; channel < kHidden; channel += kLanes) {
-        vector_float value, partial;
-        asc_loadalign(value, converted + channel);
-        asc_loadalign(partial, sum + channel);
-        asc_add(partial, partial, value, mask);
-        asc_storealign(sum + channel, partial, mask);
+        asc_loadalign(partial_low, sum + channel);
+        asc_loadalign(partial_high, sum + channel + kLanes / 2);
+        asc_add(partial_low, partial_low, low, mask);
+        asc_add(partial_high, partial_high, high, mask);
+        asc_storealign(sum + channel, partial_low, mask);
+        asc_storealign(sum + channel + kLanes / 2, partial_high, mask);
     }
 }
 
@@ -111,9 +102,7 @@ __aicore__ inline void sentinel_reduce_token(__gm__ bfloat16_t* const* rows, uin
         const uint32_t stage = route % kSentinelInputStages;
         const uint64_t begin = trace.now();
         wait<PIPE_MTE2, PIPE_V>(kSentinelInputFull, stage);
-        vf_sentinel_cast_route<kHidden>(UB::input[stage].ptr(), UB::converted.ptr());
-        asc_sync_pipe(PIPE_V);
-        vf_sentinel_accumulate<kHidden>(UB::converted.ptr(), UB::sum.ptr());
+        vf_sentinel_cast_accumulate<kHidden>(UB::input[stage].ptr(), UB::sum.ptr());
         asc_sync_pipe(PIPE_V);
         notify<PIPE_V, PIPE_MTE2>(kSentinelInputEmpty, stage);
         trace.end(PhaseEvent::ReduceRouteAccumulate, begin, token, route, stage);

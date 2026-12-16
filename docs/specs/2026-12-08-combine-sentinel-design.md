@@ -103,11 +103,11 @@ flowchart TD
 
 ### 5.3 最终规约的UB与流水
 
-参考TileXR memory combine的输入队列、FP32转换区、FP32累加区及单输出区，用现有C API和定向事件实现相同的所有权关系。H5120时，BF16输入A/B各10KiB、FP32转换区20KiB、FP32累加区20KiB、BF16输出区10KiB，共70KiB，另保留约9.875KiB的哨兵scratch。当前规约没有乘法操作，无需乘法临时区。
+参考TileXR memory combine的输入队列、FP32累加区及单输出区，用现有C API和定向事件管理所有权。BF16转换与累加融合在同一VF中，转换结果直接在寄存器中参与Add，不再写入整行FP32临时区。H5120时，BF16输入A/B各10KiB、FP32累加区20KiB、BF16输出区10KiB，共50KiB，另保留约9.875KiB的哨兵scratch。当前规约没有乘法操作，无需乘法临时区。
 
-Token全部就绪后，输入A/B各预取一条route，再交替消费、释放和搬入后续route。Vector先把BF16精确扩展到独立FP32临时区，再按有效Slot递增、Shared最后的顺序更新FP32累加区。全部输入累加后只转换一次BF16，存入独立输出区再由MTE3写回。每个输入buffer等待Vector读完即可复用；输出区等待MTE3读完才能覆盖。单输出区的完成等待放在下一Token计算开始前。
+Token全部就绪后，输入A/B各预取一条route，再交替消费、释放和搬入后续route。每条route的Vector计算按channel分段读取BF16，在寄存器中精确扩展为FP32，读取对应部分和并执行Add，再写回FP32累加区；有效Slot递增、Shared最后的累加顺序保持一致。全部输入累加后只转换一次BF16，存入独立输出区再由MTE3写回。每个输入buffer等待Vector读完即可复用；输出区等待MTE3读完才能覆盖。单输出区的完成等待放在下一Token计算开始前。
 
-最终规约复用低地址UB前，退休之前的MTE3和Vector使用者。输入Full/Empty、输出Full/Empty、哨兵采样完成使用分开的定向事件；结束时收集剩余credit。哨兵恢复必须位于该Token全部payload读取完成之后。FP32中间和存入UB会增加访问量，吞吐收益必须通过端到端性能测试确认。
+最终规约复用低地址UB前，退休之前的MTE3和Vector使用者。输入Full/Empty、输出Full/Empty、哨兵采样完成使用分开的定向事件；结束时收集剩余credit。哨兵恢复必须位于该Token全部payload读取完成之后。融合省去转换临时区的写入和读取，FP32中间和仍逐route写回UB，吞吐收益必须通过端到端性能测试确认。
 
 Profiling中，`SentinelProbe`包含采样、比较、Vector归约及Scalar读取结果；`ReduceRouteLoad`和`ReduceRouteAccumulate`分别记录route搬运与计算的指令提交区间，`ReduceTail`覆盖Token规约的提交过程。这些提交区间不能直接作为硬件流水的执行时长。
 

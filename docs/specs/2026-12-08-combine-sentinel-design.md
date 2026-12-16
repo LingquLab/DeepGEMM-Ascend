@@ -109,6 +109,8 @@ Token全部就绪后，输入A/B各预取一条route，再交替消费、释放�
 
 最终规约复用低地址UB前，退休之前的MTE3和Vector使用者。输入Full/Empty、输出Full/Empty、哨兵采样完成使用分开的定向事件；结束时收集剩余credit。哨兵恢复必须位于该Token全部payload读取完成之后。融合省去转换临时区的写入和读取，FP32中间和仍逐route写回UB，吞吐收益必须通过端到端性能测试确认。
 
+融合版 `d6e8024` 已在EP16、BS256、MTE、balanced配置完成原版、融合前及融合后的同节点对照。三版零warmup四轮逐轮校验及profiling输出检查通过；融合版P50为95.563μs，比融合前96.975μs降低1.46%，比同批原版87.953μs仍高8.65%。配置、采样方法和三版profiling位置见[EP16性能记录](../megamoe/combine-sentinel-cachefix-ep16-performance-2026-12-16.md)。
+
 Profiling中，`SentinelProbe`包含采样、比较、Vector归约及Scalar读取结果；`ReduceRouteLoad`和`ReduceRouteAccumulate`分别记录route搬运与计算的指令提交区间，`ReduceTail`覆盖Token规约的提交过程。这些提交区间不能直接作为硬件流水的执行时长。
 
 ## 6. 消费后恢复与跨轮复用

@@ -1,0 +1,47 @@
+{
+  "status": "PASS",
+  "world": 16,
+  "case_ids": [
+    3,
+    5,
+    7
+  ],
+  "rounds": 3,
+  "rank_calls": 144,
+  "hccl_process_groups_created": 0,
+  "control": "tilexr-bootstrap",
+  "full_frozen_native_hash_matches": 48,
+  "cleanup": "all domain.close returned zero; both node processes exit0",
+  "post_occupancy": {
+    "environments": 2,
+    "devices": 16,
+    "idle": 16,
+    "busy": 0,
+    "unknown": 0
+  },
+  "case_configuration": [
+    {
+      "id": 3,
+      "mode": "full",
+      "transport": "urma6",
+      "bs": 512
+    },
+    {
+      "id": 5,
+      "mode": "dispatch",
+      "transport": "mte",
+      "bs": 128
+    },
+    {
+      "id": 7,
+      "mode": "combine",
+      "transport": "urma6",
+      "bs": 128
+    }
+  ],
+  "tilexr_sdk_commit": "7044fcb5f60ef05071e20ad36a62e4692fc3047c",
+  "tilexr_library_sha256": "e0e4ba34b97e102b162a0e1f465dc8ff0a6ab60f0688c8a52b4db3d1c089001c",
+  "deepgemm_effective_revision": "f653dc14c2a5ac5c18a853bf8ff3bf64ed08d828",
+  "native_reference_kind": "frozen per-rank native output hashes from a separate passing window",
+  "performance_tested": false
+}

@@ -1,0 +1,47 @@
+{
+  "status": "PASS",
+  "world": 16,
+  "backend": "native",
+  "op_mode": "combine",
+  "transport": "urma6",
+  "endpoint_widths": [
+    6
+  ],
+  "bs_per_rank": 128,
+  "rounds": 3,
+  "seeds": [
+    0,
+    1,
+    0
+  ],
+  "rank_calls": 48,
+  "control": "hccl",
+  "model": {
+    "hidden": 5120,
+    "intermediate_hidden": 2304,
+    "experts": 384,
+    "topk": 6,
+    "shared": 1,
+    "output": "BF16",
+    "routing": "balanced",
+    "low_latency": true,
+    "clock": false,
+    "timer": false
+  },
+  "deepgemm_effective_revision": "f653dc14c2a5ac5c18a853bf8ff3bf64ed08d828",
+  "cann": "9.3 P257",
+  "domain_cleanup": "PASS on all16 ranks",
+  "process_group_cleanup": "PASS on all16 ranks",
+  "node_exits": {
+    "a5": 0,
+    "a5-23": 0
+  },
+  "post_occupancy": {
+    "environments": 2,
+    "devices": 16,
+    "idle": 16,
+    "busy": 0,
+    "unknown": 0
+  },
+  "performance_tested": false
+}

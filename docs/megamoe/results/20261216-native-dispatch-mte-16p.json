@@ -1,0 +1,25 @@
+{
+  "status": "PASS",
+  "world": 16,
+  "backend": "native",
+  "op_mode": "dispatch",
+  "transport": "mte",
+  "bs_per_rank": 128,
+  "rounds": 3,
+  "rank_calls": 48,
+  "control": "hccl",
+  "domain_cleanup": "PASS on all16 ranks",
+  "process_group_cleanup": "PASS on all16 ranks",
+  "node_exits": {
+    "a5": 0,
+    "a5-23": 0
+  },
+  "post_occupancy": {
+    "environments": 2,
+    "devices": 16,
+    "idle": 15,
+    "busy": 1,
+    "unknown": 0
+  },
+  "performance_tested": false
+}

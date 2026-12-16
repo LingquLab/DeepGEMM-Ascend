@@ -1,0 +1,112 @@
+{
+  "status": "PASS",
+  "world": 16,
+  "planned_backend_configurations": 8,
+  "accepted_backend_configurations": 8,
+  "ranks_per_configuration": 16,
+  "rounds_per_configuration": 3,
+  "accepted_rank_calls": 384,
+  "cases": [
+    {
+      "id": 0,
+      "mode": "full",
+      "transport": "mte",
+      "bs": 32,
+      "backend": "native",
+      "validation_control": "hccl",
+      "status": "PASS"
+    },
+    {
+      "id": 1,
+      "mode": "full",
+      "transport": "mte",
+      "bs": 32,
+      "backend": "tilexr",
+      "validation_control": "tilexr-bootstrap",
+      "status": "PASS"
+    },
+    {
+      "id": 2,
+      "mode": "full",
+      "transport": "urma6",
+      "bs": 512,
+      "backend": "native",
+      "validation_control": "hccl",
+      "status": "PASS"
+    },
+    {
+      "id": 3,
+      "mode": "full",
+      "transport": "urma6",
+      "bs": 512,
+      "backend": "tilexr",
+      "validation_control": "tilexr-bootstrap",
+      "status": "PASS"
+    },
+    {
+      "id": 4,
+      "mode": "dispatch",
+      "transport": "mte",
+      "bs": 128,
+      "backend": "native",
+      "validation_control": "hccl",
+      "status": "PASS"
+    },
+    {
+      "id": 5,
+      "mode": "dispatch",
+      "transport": "mte",
+      "bs": 128,
+      "backend": "tilexr",
+      "validation_control": "tilexr-bootstrap",
+      "status": "PASS"
+    },
+    {
+      "id": 6,
+      "mode": "combine",
+      "transport": "urma6",
+      "bs": 128,
+      "backend": "native",
+      "validation_control": "hccl",
+      "status": "PASS"
+    },
+    {
+      "id": 7,
+      "mode": "combine",
+      "transport": "urma6",
+      "bs": 128,
+      "backend": "tilexr",
+      "validation_control": "tilexr-bootstrap",
+      "status": "PASS"
+    }
+  ],
+  "deepgemm_effective_revision": "f653dc14c2a5ac5c18a853bf8ff3bf64ed08d828",
+  "model": {
+    "hidden": 5120,
+    "intermediate_hidden": 2304,
+    "experts": 384,
+    "topk": 6,
+    "shared": 1,
+    "output": "BF16",
+    "routing": "balanced",
+    "low_latency": true,
+    "clock": false,
+    "timer": false
+  },
+  "latest_node_exits": {
+    "a5": 0,
+    "a5-23": 0
+  },
+  "latest_post_occupancy": {
+    "environments": 2,
+    "devices": 16,
+    "idle": 15,
+    "busy": 1,
+    "unknown": 0
+  },
+  "scope": "selected complete passing cases from separate windows; original failed windows retained",
+  "performance_tested": false,
+  "formal_abba_completed": false,
+  "long_run_tested": false,
+  "intermittent_hccl_issue_resolved": false
+}

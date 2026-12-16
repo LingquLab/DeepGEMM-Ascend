@@ -100,7 +100,14 @@ __aicore__ inline void advance_fast_dispatch(
             }
             asc_sync_data_barrier(DSB_DDR);
             const uint32_t total = asc_load_dev(&source->rows);
-            const uint32_t prefix = asc_load_dev(&source->packet_prefix);
+            const uint32_t raw_prefix = asc_load_dev(&source->packet_prefix);
+#if DG_DISPATCH_RETIRE_MODE == 1
+            if (raw_prefix & layout::kPeerRetiredBit)
+                cursor.retired_mask |= 1ULL << peer;
+            const uint32_t prefix = raw_prefix & ~layout::kPeerRetiredBit;
+#else
+            const uint32_t prefix = raw_prefix;
+#endif
             const uint32_t chunks = layout::dispatch_chunk_count(total);
             const uint32_t warm = layout::dispatch_warm_chunks(prefix, chunks);
             uint32_t chunk;

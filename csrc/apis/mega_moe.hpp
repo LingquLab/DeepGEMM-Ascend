@@ -464,6 +464,37 @@ static void fp8_fp4_mega_moe(
 }
 
 static void register_apis(py::module_& m) {
+    // 实验入口只接受测试脚本生成的任务表，独立编译，不改变生产算子参数。
+    m.def("_dispatch_probe", [](SymmBuffer& handle, const torch::Tensor& plan, torch::Tensor& log,
+                               torch::Tensor& shared, int builder, const std::string& include) {
+        const auto& buffer = handle.buffer;
+        TORCH_CHECK(builder >= 0 && builder <= 3 && !include.empty());
+        TORCH_CHECK(buffer.nbytes() >= (64ull << 20) && plan.scalar_type() == torch::kInt32 &&
+                    plan.numel() == 16 + 4096*16 + 2048*12 + 256*8 + 512*24 &&
+                    log.scalar_type() == torch::kInt64 && log.numel() >= 1120*8 &&
+                    shared.scalar_type() == torch::kInt8 && shared.nbytes() >= (128ull << 20));
+        TORCH_CHECK(plan.is_contiguous() && log.is_contiguous() && shared.is_contiguous() &&
+                    plan.device() == buffer.device() && log.device() == buffer.device() &&
+                    shared.device() == buffer.device());
+        const c10::DeviceGuard guard(buffer.device());
+        const auto source = std::format(R"(
+#define DEEP_GEMM_DISPATCH_TILEXR 1
+#include <deep_gemm/ep64_dispatch/dispatch_probe.hpp>
+static void __instantiate() {{ auto p = reinterpret_cast<void*>(&deep_gemm::ep64_dispatch::probe::run<{}>); }}
+)", builder);
+        deep_jit::ascend::CompilerOptions options;
+        options.extra_bisheng_flags.emplace_back("-std=c++17");
+        options.extra_bisheng_flags.emplace_back("-I" + include);
+        const auto name = "dispatch_probe_" + std::to_string(builder);
+        if (runtime->get_dry_run()) {
+            jit->compile_without_load(name, source, options);
+            return;
+        }
+        const auto kernel = jit->compile(name, source, options);
+        jit->launch(kernel, {.stream = get_current_npu_stream(), .num_blocks = kNumAICores},
+                    buffer.data_ptr(), plan.data_ptr(), handle.buffer_offsets.data_ptr(), handle.tilexr_channels,
+                    log.data_ptr(), shared.data_ptr());
+    });
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
     m.attr("_tilexr_combine_protocol_version") = 2;
     m.attr("_tilexr_fast_wqe_version") = 1;

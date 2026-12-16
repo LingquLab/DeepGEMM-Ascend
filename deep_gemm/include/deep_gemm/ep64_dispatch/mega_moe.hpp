@@ -1018,7 +1018,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
 }
 
 // AIC: shared and routed GEMMs
-template <const auto& kWorkspace, bool kLowLatency, bool kTrace>
+template <const auto& kWorkspace, bool kLowLatency, bool kTrace, bool kSharedProbe = false>
 __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
                                          const layout::Weights& weights, uint32_t core_idx, PhaseTrace<kTrace>& trace) {
     constexpr auto& kConfig = kWorkspace.config;
@@ -1072,6 +1072,10 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         if (block_phase == sched::BlockPhase::kDone)
             break;
         if (block_phase == sched::BlockPhase::kNone) {
+            if constexpr (kSharedProbe) {
+                asc_sync_pipe(PIPE_ALL);
+                return;
+            }
             // Consume metadata before routed L1B reuses the same intra-block event
             const uint64_t metadata_wait_begin = trace.now();
             wait_intra_block<PIPE_S, 0>(kMetadataFull);
@@ -1395,6 +1399,14 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
             const uint32_t dirty_tokens = (same_pitch or num_tokens == 0) ? num_tokens : kWorkspace.combine_geometry.tokens;
             asc_store_dev(&retired->prev_tokens, uint64_t{kSentinel ? dirty_tokens : 0u});
         }
+#if DEEP_GEMM_DISPATCH_TILEXR && DG_DISPATCH_RETIRE_MODE == 2 && DEEP_GEMM_TILEXR_OP_MODE == 0
+        // 本轮所有有效返回行均已消费，下一轮可复用每个目的端属于本 rank 的独占区。
+        const auto reuse = reinterpret_cast<__gm__ layout::DispatchReuse*>(retired + 1);
+        asc_store_dev(&reuse->inbox_offset, uint64_t{kWorkspace.dispatch_expert_inbox.offset});
+        asc_store_dev(&reuse->peer_bytes, uint64_t{kWorkspace.dispatch_expert_peer_bytes});
+        asc_store_dev(&reuse->packets, uint64_t{kWorkspace.dispatch_packets_per_source});
+        asc_store_dev(&reuse->epoch, epoch);
+#endif
         asc_store_dev(&retired->epoch, epoch);
     }
     asc_sync_data_barrier(DSB_DDR);
@@ -2179,6 +2191,15 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
     uint32_t initial_urma_head = jetty_state->head;
     DispatchCursor dispatch{core_idx};
+#if DG_DISPATCH_RETIRE_MODE == 2 && DEEP_GEMM_TILEXR_OP_MODE == 0
+    // 同一通信域按序调用。首轮、上轮裁剪或源分区变动时沿用原远端退休检查。
+    const auto reuse = reinterpret_cast<__gm__ layout::DispatchReuse*>(kWorkspace.retired.get_ptr(buffer) + 1);
+    if (current_epoch > 1 and asc_load_dev(&reuse->epoch) == current_epoch - 1 and
+        asc_load_dev(&reuse->inbox_offset) == kWorkspace.dispatch_expert_inbox.offset and
+        asc_load_dev(&reuse->peer_bytes) == kWorkspace.dispatch_expert_peer_bytes and
+        asc_load_dev(&reuse->packets) == kWorkspace.dispatch_packets_per_source)
+        dispatch.retired_mask = ~uint64_t{0};
+#endif
     const auto retire_urma = [&]() __aicore__ {
         comm::wait_until([&]() __aicore__ { return jetty.poll() == jetty_state->completions; },
                          [&]() __aicore__ { comm::print_local_timeout(rank_idx); });

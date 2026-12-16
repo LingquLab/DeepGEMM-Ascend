@@ -7,6 +7,12 @@
 
 namespace deep_gemm::ep64_dispatch::layout {
 
+// 0 原始逐 peer 检查，1 SIMT 预检，2 上一轮完整 Combine 已收齐。
+#ifndef DG_DISPATCH_RETIRE_MODE
+#define DG_DISPATCH_RETIRE_MODE 0
+#endif
+constexpr uint32_t kPeerRetiredBit = 1u << 31;
+
 // Logical blocks keep the GM stride and task count independent of the MAD shape
 constexpr uint32_t BLOCK_M = 256, BLOCK_N = 256;
 constexpr uint32_t kNumCompletionMBlocks = 16;
@@ -255,6 +261,12 @@ struct Weights {
 struct RetiredState {
     uint64_t epoch, num_experts, metadata_end, prev_tokens;
 };
+
+// 使用 retired 同一 sector 内的保留空间，不改变任何已有 GM 偏移。
+struct DispatchReuse {
+    uint64_t epoch, inbox_offset, peer_bytes, packets;
+};
+static_assert(sizeof(RetiredState) + sizeof(DispatchReuse) <= kL2SectorBytes);
 
 struct CombineGeometry {
     uint32_t topk, tokens, hidden;

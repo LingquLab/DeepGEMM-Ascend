@@ -58,3 +58,5 @@ inbox 在各轮复用，不强制冷缓存。该结果不包含真实 URMA 写�
 2026-12-16 已在 rack08os1 的 Ascend950DT device 0、CANN9.3.0、torch/torch_npu2.14.0 上完成设备/Host编译和五组实测：128行、256行、272行尾包、不均匀来源、六专家。各10轮预热＋30轮正式采样，150个样本校验通过，每例后及最终设备空闲。256行单次trace的 group 13 为搬运3.325µs、排空2.632µs、发布提交0.016µs；这些是单次核内trace，不能当作P50或与其他完整kernel的slice直接比较。[验收汇总](results/dispatch-recv-ready-20261216.json)。
 
 细化版8ad98d0已在rack08os5/device0完成30次trace（960条核记录）及30轮正式采样，校验和退出后空闲检查通过。原drain累计时间的99.9484%位于DSB_DDR：核记录P50/P95为1.1645/2.47475µs，MTE3同步调用约0～1ns。MTE3区间测的是标量侧调用，不能作为DMA完成耗时；当前证据定位到GM访问完成屏障，尚未证明元数据cache line竞争。[细化验收](results/dispatch-recv-drain-20261216.json)。
+
+2026-12-16，46f63f8在rack08os5/device0完成四模式正反序对照和16组额外正确性检查，全部通过。256行/H5120下，每模式60次设备图采样（每图50个未打点kernel）的每kernel平均耗时P50为：strided 7.709µs、contiguous 5.944µs、batch4 7.604µs、batch8 7.712µs。连续行归属、仍逐行搬运降低约22.89%；批量版本实际搬运组数减少4/8倍，但整体耗时基本持平。其他形状只作正确性验证，完整融合算子尚未验证该划分。[批量对照验收](results/dispatch-recv-batch-20261216.json)。

@@ -51,6 +51,8 @@ Packet 0                    Packet 1                           Packet 19
 
 已确认Ascend 950（dav-3510）支持2B跨步读取和写入。实现使用2B GM burst及32B对齐的UB采样记录，批量SIMD Gather后比较原始位模式。硬件验证需检查实际搬运指令、缓存可见性和相邻Payload完整性。240B为逻辑GM采样量。
 
+Sentinel采样和最终规约的payload读取均使用 `NORMAL_FIRST_VICTIM`，保留可能尚未写回内存的缓存数据。CANN 9.2.1、Ascend 950上的无发送方对照中，Host `fill_` 及全量初始化检查通过后，`NOTALLOC_DROP` 的第一遍探测仍读到Sentinel，第二遍却读到旧零值；三次实验分别有286、432、164个Packet尾值丢失。不执行探测或改用正常读取时均未发生变化。未写回的Sentinel被丢弃后，零值也会满足“与Sentinel不同”的到达条件，因此接收读取不得使用 `NOTALLOC_DROP`。此约束同时适用于Routed及Shared输入；实际发送后的可见性和跨分区连续调用仍需硬件正确性测试覆盖。
+
 ## 4. Combine Push
 
 继续由 `kLinear2Ready` 驱动GMM2完成M-block的发送。读取 `src_metadata` 定位源Rank和Token Slot，在原有目标偏移上加当前分区偏移。

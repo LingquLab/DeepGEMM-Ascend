@@ -211,7 +211,8 @@ __aicore__ inline uint32_t detect_sentinel_slots(__gm__ bfloat16_t* combine_inpu
         auto row = combine_input + kWorkspace.config.get_combine_m_idx(slot, token) * kWorkspace.config.hidden;
         asc_copy_gm2ub_align(samples + slot * Scratch::packets * kDataBlockBytes / sizeof(uint16_t),
             reinterpret_cast<__gm__ uint16_t*>(row) + 255, Scratch::packets, sizeof(uint16_t), 0, 0, false,
-            asc_load_l2_cache_mode::NOTALLOC_DROP, 512, kDataBlockBytes);
+            // 初始化的 Sentinel 可能仍在 dirty cache 中，探测不得丢弃该副本。
+            asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, 512, kDataBlockBytes);
     }
     notify<PIPE_MTE2, PIPE_V>(kSentinelProbeFull);
     wait<PIPE_MTE2, PIPE_V>(kSentinelProbeFull);

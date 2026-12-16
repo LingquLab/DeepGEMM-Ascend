@@ -62,6 +62,7 @@ export TILEXR_UDMA_ROOTINFO_PATH=/path/to/results/rootinfo-$(hostname).json
 
 ```bash
 cd /path/to/DeepGEMM-Ascend
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 export WORLD_SIZE=2
 export RANK=0                 # 另一节点改为1
 export MASTER_ADDR='<node0-ip>'
@@ -117,6 +118,8 @@ python3 tests/test_mega_moe.py "${common[@]}" \
 原生 full 保留 HCCL communicator、对称内存注册及原生通信 API。准备兼容的 DeepEP 独立参考后，两机按同样的 `WORLD_SIZE/RANK/MASTER_*` 设置执行：
 
 ```bash
+cd /path/to/DeepGEMM-Ascend
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 python3 tests/test_mega_moe.py \
   --comm-backend hccl --num-processes 8 \
   --hidden 5120 --intermediate-hidden 2304 --num-experts 384 \

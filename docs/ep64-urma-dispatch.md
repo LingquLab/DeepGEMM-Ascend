@@ -13,6 +13,8 @@
 以下为Linux Bash命令。`WORLD_SIZE=8`表示节点数，各机的`RANK`依次为0–7；主节点地址、端口和模型配置一致，输出目录按节点区分：
 
 ```bash
+cd /path/to/DeepGEMM-Ascend
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 export WORLD_SIZE=8
 export RANK=0                       # 其他机器依次改为1..7
 export MASTER_ADDR='<node0-ip>'

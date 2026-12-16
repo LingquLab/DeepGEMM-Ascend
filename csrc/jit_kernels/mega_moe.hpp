@@ -49,13 +49,14 @@ static void launch_mega_moe(const MegaMoEArgs& args, const std::string& tilexr_i
         is_low_latency = num_local_experts <= mega_moe::layout::kNumCompletionMBlocks and
                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
     }
+    const bool interleave_nz = is_low_latency and args.num_tokens <= 32;
     auto code = std::format("#define DEEP_GEMM_OP_MODE {}\n", args.tilexr_op_mode) + std::format(R"(
 #define DEEP_GEMM_COMBINE_URMA {}
 #define DEEP_GEMM_COMBINE_URMA_PORT_MODE {}
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::mega_moe::mega_moe_impl<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
@@ -66,7 +67,8 @@ static void __instantiate() {{
         is_low_latency, workspace.num_max_progress_blocks,
         args.y.scalar_type() == torch::kFloat32 ? "float" : "bfloat16_t",
         args.rms_weight != nullptr, args.timer != nullptr, static_cast<uint32_t>(config.pod_union_sync), args.no_dispatch,
-        workspace.combine_geometry.topk, workspace.combine_geometry.tokens, workspace.combine_geometry.hidden);
+        workspace.combine_geometry.topk, workspace.combine_geometry.tokens, workspace.combine_geometry.hidden,
+        interleave_nz);
     deep_jit::ascend::CompilerOptions options;
     // CANN 9.3 的 Hcomm 设备头在 Bisheng C++20 下与系统 libstdc++ 冲突。
     if (args.urma_channels != nullptr)
@@ -104,11 +106,12 @@ static void launch_dispatch_urma(const MegaMoEArgs& args, const ep64_dispatch::l
     const bool trace_enabled = phase_trace != nullptr;
     const auto entry = trace_enabled ? "mega_moe_impl_trace" : "mega_moe_impl";
     const auto name = trace_enabled ? "mega_moe_dispatch_urma_trace" : "mega_moe_dispatch_urma";
+    const bool interleave_nz = args.num_tokens <= 32;
     auto code = std::format(R"(
 #include <deep_gemm/ep64_dispatch/mega_moe.hpp>
 
 static void __instantiate() {{
-    auto p = reinterpret_cast<void*>(&deep_gemm::ep64_dispatch::{}<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
+    auto p = reinterpret_cast<void*>(&deep_gemm::ep64_dispatch::{}<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}>);
 }}
 
 )",
@@ -122,7 +125,8 @@ static void __instantiate() {{
         workspace.dispatch_urma_post_only, workspace.dispatch_urma_first_block_mte, workspace.dispatch_urma_merge_payload,
         workspace.dispatch_urma_expert_segments, workspace.dispatch_urma_interleave_pull, workspace.dispatch_urma_prioritize_epilogue,
         workspace.dispatch_urma_pack_after_recv_counts,
-        workspace.combine_geometry.topk, workspace.combine_geometry.tokens, workspace.combine_geometry.hidden);
+        workspace.combine_geometry.topk, workspace.combine_geometry.tokens, workspace.combine_geometry.hidden,
+        interleave_nz);
     if (args.timer != nullptr)
         code = "#define DEEP_GEMM_DISPATCH_TIMER 1\n" + code;
     deep_jit::ascend::CompilerOptions options;

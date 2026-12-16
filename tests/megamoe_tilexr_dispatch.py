@@ -30,7 +30,7 @@ class DispatchDomain:
         self._closed = False
         from megamoe_domains import workspace_layout, close_after_error
         self.bytes, self.slice_inputs, prime, self.allocation_capacity = workspace_layout(
-            group, config, allocation_capacity, dispatch=dispatch_urma)
+            group, config, allocation_capacity, dispatch=dispatch_urma, fast_wqe=dispatch_urma)
         sector = deep_gemm._C._clock_align_mailbox_bytes
         mailbox_offset = (self.bytes + sector - 1) // sector * sector
         mailbox_bytes = group.size() * sector

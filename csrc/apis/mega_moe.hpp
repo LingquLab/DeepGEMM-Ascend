@@ -188,7 +188,7 @@ static auto get_symm_buffer_size_for_mega_moe(
     uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
     uint32_t hidden, uint32_t intermediate_hidden, const std::string& mma_type,
     const std::string& activation, uint32_t num_shared_experts = 0, uint32_t pod_union_sync = 0,
-    bool dispatch_urma_write = false) {
+    bool dispatch_urma_write = false, bool fast_wqe = false) {
     DJ_HOST_ASSERT(mma_type == "fp8xfp4" and activation == "swiglu");
     const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
                                          hidden, intermediate_hidden, num_shared_experts, pod_union_sync);
@@ -235,10 +235,9 @@ static auto get_symm_buffer_size_for_mega_moe(
             return slice_workspace(handle.get_dispatch_workspace(config), handle.buffer, initialize_banks);
         return slice_workspace(handle.get_workspace(config), handle.buffer, initialize_banks);
     };
-    // The allocation API precedes transport selection. Slices use the selected layout.
+    // TileXR fast-WQE reads X zero-copy and does not need the legacy full-X send staging buffer.
     const auto num_bytes = dispatch_urma_write
-        ? std::max(get_dispatch_workspace(workspace.config).num_aligned_bytes,
-                   get_dispatch_workspace(workspace.config, 0, true).num_aligned_bytes)
+        ? get_dispatch_workspace(workspace.config, 0, fast_wqe).num_aligned_bytes
         : workspace.num_aligned_bytes;
     return std::make_tuple(num_bytes, std::function(slice_input_buffers));
 }
@@ -524,7 +523,8 @@ static void register_apis(py::module_& m) {
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
-          py::arg("num_shared_experts") = 0, py::arg("pod_union_sync") = 0, py::arg("dispatch_urma_write") = false);
+          py::arg("num_shared_experts") = 0, py::arg("pod_union_sync") = 0, py::arg("dispatch_urma_write") = false,
+          py::arg("fast_wqe") = false);
     // Borrowed views: keep the handle and its registered layout alive throughout replay.
     m.def("_mega_moe_no_dispatch_views", [](SymmBuffer& handle, uint32_t experts, uint32_t capacity,
             uint32_t topk, uint32_t hidden, uint32_t intermediate, uint32_t shared) {

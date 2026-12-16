@@ -108,6 +108,20 @@ public:
         last->flag = TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
         ++state->completions;
     }
+    // Append one hardware-validated fencing NOP WQE (opcode 0x11) to retire prior unsignaled WRITEs.
+    __aicore__ uint32_t append_checkpoint_nop(uint32_t head) {
+        assert(num_written_wqes <= kBatchRows);
+        auto wqe = scratch_ + num_written_wqes * kWqeBytes;
+        TileXR::UDMAClearWqeScratch(wqe, kWqeBytes);
+        auto sqe = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe);
+        sqe->sqeBbIdx = head % state->sq_depth;
+        sqe->opcode = 0x11U;
+        sqe->flag = TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION | 0x0DU;
+        sqe->owner = ((head / state->sq_depth) & 1U) == 0U ? 1U : 0U;
+        ++num_written_wqes;
+        ++state->completions;
+        return head + 1;
+    }
     __aicore__ void flush_stage() {
         asc_sync_data_barrier(DSB_UB);
         notify<PIPE_S, PIPE_MTE3>(kWqeReady);

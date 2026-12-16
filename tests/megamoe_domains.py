@@ -14,14 +14,16 @@ def close_after_error(domain, error):
         error.resources = domain
 
 
-def workspace_layout(group, config, allocation_capacity=0, *, dispatch=False):
+def workspace_layout(group, config, allocation_capacity=0, *, dispatch=False, fast_wqe=False):
     """与原入口共享最大批次容量，保留各case自己的布局配置及progress跨度。"""
     import deep_gemm
     e, capacity, k, h, i, shared = config
     allocation_capacity = max(capacity, allocation_capacity)
     def layout(tokens):
-        return deep_gemm._C.get_symm_buffer_size_for_mega_moe(
-            group.size(), e, tokens, k, h, i, 'fp8xfp4', 'swiglu', shared, 0, dispatch)
+        args = (group.size(), e, tokens, k, h, i, 'fp8xfp4', 'swiglu', shared, 0, dispatch)
+        if fast_wqe:
+            return deep_gemm._C.get_symm_buffer_size_for_mega_moe(*args, fast_wqe=True)
+        return deep_gemm._C.get_symm_buffer_size_for_mega_moe(*args)
     size, prime = layout(allocation_capacity)
     return size, layout(capacity)[1], prime, allocation_capacity
 

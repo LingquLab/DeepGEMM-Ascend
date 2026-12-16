@@ -32,7 +32,7 @@ python3 tests/megamoe_dispatch_recv_ready.py \
 
 默认10轮预热、30轮正式 stream-event 采样。inbox、专家前缀、行映射和参考在计时外准备。每轮重置输出与进度后，只计选定 kernel；逐字节校验 X/scale、路由权重/来源、无效行毒值和进度保护区均在 event 外。每个 block 必须有32个发布者，每个分片计数为8，包括没有有效行可搬的核。
 
-正式采样不读细分时间戳；额外运行 trace kernel，记录每个 block、每个 AIV1 的五个边界：开始处理、搬运提交结束、DDR barrier 结束、MTE3 同步结束、完成计数提交结束。新增读钟将原 payload drain 拆成 `RecvDdrBarrier` 和 `RecvMte3Sync`，同步顺序不变。默认采集一次，`--trace-iterations 30` 可重复采集并逐轮校验，分别保存到 trace0001 等目录。生成：
+正式采样不读细分时间戳；额外运行 trace kernel，记录每个 block、每个 AIV1 的五个边界：开始处理、搬运提交结束、DDR barrier 结束、MTE3 同步调用结束、完成计数提交结束。新增读钟将原 payload drain 拆成 `RecvDdrBarrier` 和 `RecvMte3Sync`，同步顺序不变。默认采集一次，`--trace-iterations 30` 可重复采集并逐轮校验，分别保存到 trace0001 等目录。生成：
 
 - `result.json`：每轮正式耗时、Min/P50/P95/P99/Max、参数、校验结果和每核分段耗时。
 - `receive.perfetto.json`：可在 Perfetto 打开的 copy issue、DDR barrier、MTE3 sync、publish issue 时间线。
@@ -43,3 +43,5 @@ copy issue 段包含行映射读取、地址计算、UB credit 等待、X/scale 
 inbox 在各轮复用，不强制冷缓存。该结果不包含真实 URMA 写入后的缓存状态、到达检测、专家计数/前缀构建、生产调度器、GMM1 或并发 epilogue 的竞争。因此用于比较本地整理方案；候选优化仍需回到完整融合路径验证精度和端到端收益。
 
 2026-12-16 已在 rack08os1 的 Ascend950DT device 0、CANN9.3.0、torch/torch_npu2.14.0 上完成设备/Host编译和五组实测：128行、256行、272行尾包、不均匀来源、六专家。各10轮预热＋30轮正式采样，150个样本校验通过，每例后及最终设备空闲。256行单次trace的 group 13 为搬运3.325µs、排空2.632µs、发布提交0.016µs；这些是单次核内trace，不能当作P50或与其他完整kernel的slice直接比较。[验收汇总](results/dispatch-recv-ready-20261216.json)。
+
+细化版8ad98d0已在rack08os5/device0完成30次trace（960条核记录）及30轮正式采样，校验和退出后空闲检查通过。原drain累计时间的99.9484%位于DSB_DDR：核记录P50/P95为1.1645/2.47475µs，MTE3同步调用约0～1ns。MTE3区间测的是标量侧调用，不能作为DMA完成耗时；当前证据定位到GM访问完成屏障，尚未证明元数据cache line竞争。[细化验收](results/dispatch-recv-drain-20261216.json)。

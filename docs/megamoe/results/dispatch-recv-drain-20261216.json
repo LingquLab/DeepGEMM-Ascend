@@ -1,0 +1,70 @@
+{
+  "verification": {
+    "status": "PASS",
+    "host": "rack08os5",
+    "device": 0,
+    "source_commit": "8ad98d0",
+    "trace_launches": 30,
+    "core_records": 960,
+    "formal_samples": 30,
+    "device_idle": true,
+    "torch_version": "2.14.0+cpu",
+    "torch_npu_version": "2.14.0"
+  },
+  "pooled_core_records": 960,
+  "phases_us": {
+    "copy": {
+      "min": 2.384,
+      "p50": 2.94,
+      "p95": 3.9363999999999986,
+      "max": 5.363
+    },
+    "ddr": {
+      "min": 0.064,
+      "p50": 1.1644999999999999,
+      "p95": 2.4747499999999993,
+      "max": 3.394
+    },
+    "mte3": {
+      "min": 0.0,
+      "p50": 0.001,
+      "p95": 0.001,
+      "max": 0.001
+    },
+    "publish": {
+      "min": 0.016,
+      "p50": 0.016,
+      "p95": 0.017,
+      "max": 0.017
+    }
+  },
+  "core13_phases_us": {
+    "copy": {
+      "min": 2.739,
+      "p50": 3.057,
+      "p95": 4.301,
+      "max": 4.646
+    },
+    "ddr": {
+      "min": 0.086,
+      "p50": 1.3395000000000001,
+      "p95": 2.8241499999999986,
+      "max": 3.121
+    },
+    "mte3": {
+      "min": 0.0,
+      "p50": 0.001,
+      "p95": 0.001,
+      "max": 0.001
+    },
+    "publish": {
+      "min": 0.016,
+      "p50": 0.016,
+      "p95": 0.017,
+      "max": 0.017
+    }
+  },
+  "ddr_fraction_of_old_drain": 0.9994843348477243,
+  "semantics": "960 per-core spans from 30 trace launches, not 960 kernel-latency samples. Mte3Sync measures scalar-side call issue; it does not independently timestamp DMA completion.",
+  "conclusion": "Long scalar-side drain spans are located in DSB_DDR. GM access type and metadata false sharing remain unproven."
+}

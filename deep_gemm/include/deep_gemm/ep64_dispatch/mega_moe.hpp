@@ -2178,8 +2178,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     static_assert(kLowLatency);
     constexpr uint32_t state_addr = aligned(ub_push_token.offset(num_push_stages), uint32_t{32});
     constexpr uint32_t wqe_addr = aligned(state_addr + uint32_t{sizeof(tilexr_combine::State)}, uint32_t{64});
-    static_assert(wqe_addr + tilexr_combine::kBatchRows * tilexr_combine::kWqeBytes <= kPushUBEnd);
+    constexpr uint32_t job_addr = aligned(wqe_addr + tilexr_combine::kBatchRows * tilexr_combine::kWqeBytes, uint32_t{64});
+    static_assert(job_addr + tilexr_combine::kBatchRows * uint32_t{sizeof(FastWqeJob)} <= kPushUBEnd);
     auto jetty_state = reinterpret_cast<__ubuf__ tilexr_combine::State*>(uint64_t{state_addr});
+    auto fast_wqe_jobs = reinterpret_cast<__ubuf__ FastWqeJob*>(uint64_t{job_addr});
     tilexr_combine::Jetty jetty(jetty_state, reinterpret_cast<__ubuf__ uint8_t*>(uint64_t{wqe_addr}),
         reinterpret_cast<__gm__ TileXRChannel*>(sym_buffer.dispatch_batched_write_channels), rank_idx, core_idx,
 #if DEEP_GEMM_COMBINE_TILEXR
@@ -2339,7 +2341,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                             const uint32_t rows = asc_load_dev(kWorkspace.expert_recv_stats.get_ptr(
                                 buffer, source * local_experts + pull.segment_prefix_experts));
 #if DEEP_GEMM_DISPATCH_TILEXR
-                            pull.segment_offsets[source] += layout::dispatch_chunk_count(rows);
+                            pull.segment_offsets[source] += rows;
 #else
                             if constexpr (kWorkspace.dispatch_urma_prioritize_epilogue)
                                 pull.segment_offsets[source] += layout::dispatch_expert_chunks_bytes(
@@ -2456,23 +2458,27 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #if DEEP_GEMM_DISPATCH_TILEXR
             constexpr bool first_block_mte = false, remote_input = false;
             if (jetty.has_peer(src_rank_idx)) {
-                const uint64_t packet = src_rank_idx * kWorkspace.dispatch_packets_per_source +
-                    pull.segment_offsets[src_rank_idx] + src_slot_idx / layout::kDispatchChunkRows;
-                if (asc_load_dev(kWorkspace.dispatch_chunk_ready.get_ptr(buffer, packet)) != dispatch_epoch) {
+                constexpr uint32_t local_experts = kConfig.num_experts / kConfig.num_ranks;
+                const uint32_t wave0_experts = layout::dispatch_wave0_experts(local_experts, num_first_wave_blocks, num_tokens);
+                const uint32_t bg1_end = layout::dispatch_bg1_end_expert(local_experts, wave0_experts);
+                const uint32_t batch = layout::dispatch_expert_batch(pull.expert.local_expert_idx, wave0_experts, bg1_end);
+                const uint64_t ready_slot = uint64_t{src_rank_idx} * layout::kDispatchBatchesPerPeer + batch;
+                if (asc_load_dev(kWorkspace.dispatch_chunk_ready.get_ptr(buffer, ready_slot)) != dispatch_epoch) {
                     if (!pull.inbox_wait_begin) pull.inbox_wait_begin = trace.now();
                     return round;
                 }
                 asc_sync_data_barrier(DSB_DDR);
                 if (pull.inbox_wait_begin) {
                     trace.end(PhaseEvent::DispatchWriteInboxWait, pull.inbox_wait_begin,
-                              pull.pool_block_idx, src_rank_idx, packet);
+                              pull.pool_block_idx, src_rank_idx, ready_slot);
                     pull.inbox_wait_begin = 0;
                 }
-                const uint32_t slot = src_slot_idx % layout::kDispatchChunkRows;
-                auto base = kWorkspace.dispatch_expert_inbox.get_ptr(buffer, packet * kWorkspace.dispatch_packet_bytes);
-                token_src = reinterpret_cast<__gm__ float8_e4m3_t*>(base + slot * kConfig.hidden);
-                scale_src = reinterpret_cast<__gm__ int16_t*>(base + layout::dispatch_zc_sf_offset(kConfig.hidden) +
-                                                             slot * layout::dispatch_zc_sf_stride(kConfig.hidden));
+                const uint64_t row_idx = pull.segment_offsets[src_rank_idx] + src_slot_idx;
+                auto row_base = kWorkspace.dispatch_expert_inbox.get_ptr(
+                    buffer, uint64_t{src_rank_idx} * kWorkspace.dispatch_expert_peer_bytes +
+                    row_idx * layout::dispatch_zc_row_stride(kConfig.hidden));
+                token_src = reinterpret_cast<__gm__ float8_e4m3_t*>(row_base);
+                scale_src = reinterpret_cast<__gm__ int16_t*>(row_base + kConfig.hidden);
                 token_cache = scale_cache = asc_load_l2_cache_mode::NOTALLOC_DROP;
             }
 #else
@@ -3189,6 +3195,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t dst_rank_idx = combine_metadata >> 24;
 #if DEEP_GEMM_COMBINE_TILEXR
             if (jetty.has_peer(dst_rank_idx)) {
+                if constexpr (kRunDispatch) {
+                    if (!dispatch.done) {
+                        if (dispatch.stage < DispatchStage::kWaitBg1) return;
+                        commit_staged_dispatch(dispatch, jetty, true, true);
+                        if (dispatch.done) initial_urma_head = jetty_state->head;
+                    }
+                }
                 if (jetty.num_written_wqes == 0) {
                     if (jetty_state->head - jetty_state->start_head + batch_rows + 4 >= jetty_state->sq_depth or
                         jetty_state->completions - jetty_state->completed + batch_rows >= jetty_state->cq_depth)
@@ -3268,19 +3281,35 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
 #if DEEP_GEMM_DISPATCH_TILEXR
         if constexpr (kRunDispatch) {
-            if (!dispatch.done) {
-                if (kHasSharedExperts and !dispatch.prefix and
+            if (dispatch.stage < DispatchStage::kWaitBg1) {
+                if (kHasSharedExperts and dispatch.stage != DispatchStage::kSendWave0 and
                     (epi.phase == sched::BlockPhase::kNone or epi.phase == sched::BlockPhase::kSharedLinear1) and
                     asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms) {
                     advance_epilogue(false);
-                    // Drain AIV1 MTE3 stores (shared_l2_acts / ub_output_sf) before SIMT vf_pack_dispatch_sf launches.
+                    // Drain AIV1 MTE3 stores (shared_l2_acts / ub_output_sf) before SIMT WQE builder launches.
                     notify<PIPE_MTE3, PIPE_S>(kCommDone);
                     wait<PIPE_MTE3, PIPE_S>(kCommDone);
                 }
-                advance_fast_dispatch<kWorkspace>(dispatch, jetty, buffer, ub_offsets.ptr(),
-                                                  rank_idx, core_idx, dispatch_epoch, retire_urma, trace);
-                if (!dispatch.done) return false;
-                initial_urma_head = jetty_state->head;
+                advance_fast_dispatch<kWorkspace>(dispatch, jetty, fast_wqe_jobs, buffer, ub_offsets.ptr(),
+                                                  rank_idx, core_idx, num_tokens, num_first_wave_blocks,
+                                                  dispatch_epoch, retire_urma, trace);
+                if (dispatch.stage == DispatchStage::kSendWave0) return false;
+            }
+            if (!dispatch.done and dispatch.stage >= DispatchStage::kWaitBg1) {
+                constexpr uint32_t local_experts = kConfig.num_experts / kConfig.num_ranks;
+                const uint32_t wave0_experts = layout::dispatch_wave0_experts(local_experts, num_first_wave_blocks, num_tokens);
+                const uint32_t bg1_end = layout::dispatch_bg1_end_expert(local_experts, wave0_experts);
+                const bool pull_done_now = metadata_ready and pull.pool_block_idx == num_routed_m_blocks;
+                const bool commit_bg1 = pull_done_now or pull.pool_block_idx >= 1u or
+                    pull.expert.local_expert_idx >= wave0_experts or
+                    comm::is_block_ready<kWorkspace>(buffer, layout::kDispatched, num_shared_m_blocks, kNumAICores);
+                const bool commit_bg2 = pull_done_now or pull.pool_block_idx >= num_first_wave_blocks or
+                    pull.expert.local_expert_idx >= bg1_end or
+                    (num_first_wave_blocks > 1u and
+                     comm::is_block_ready<kWorkspace>(buffer, layout::kDispatched, num_shared_m_blocks + num_first_wave_blocks - 1u, kNumAICores));
+                commit_staged_dispatch(dispatch, jetty, commit_bg1, commit_bg2);
+                if (dispatch.done)
+                    initial_urma_head = jetty_state->head;
             }
         }
 #endif
@@ -3288,7 +3317,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
         const bool pull_finished = metadata_ready and pull.pool_block_idx == num_routed_m_blocks;
 #if DEEP_GEMM_DISPATCH_TILEXR
-        constexpr bool packing_finished = true;
+        const bool packing_finished = not kRunDispatch or dispatch.done;
 #else
         const bool packing_finished = pending_priority_peers == 0;
 #endif

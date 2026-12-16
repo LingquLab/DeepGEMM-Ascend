@@ -376,7 +376,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
 #if DEEP_GEMM_DISPATCH_TILEXR
                     uint32_t prefix = 0;
                     for (uint32_t i = layout::dispatch_count_begin(expert_idx, kNumExpertsPerRank); i < expert_idx; ++i)
-                        prefix += layout::dispatch_chunk_count(ub_expert_send_count[i]);
+                        prefix += ub_expert_send_count[i];
 #if DG_DISPATCH_RETIRE_MODE == 1
                     const uint32_t bit = expert_idx / kNumExpertsPerRank - dst_rank_begin;
                     if (bit < kNumThreadsPerWarp and ((retired_peers >> bit) & 1u))

@@ -65,6 +65,27 @@ int main() {
             }
         }
         assert(l::dispatch_send_lanes(ranks, false) == 1);
+        const uint32_t remote = l::dispatch_remote_peer_count(ranks);
+        for (uint32_t r = 0; r < ranks; ++r) {
+            std::vector<bool> hit(ranks);
+            for (uint32_t i = 0; i < remote; ++i) {
+                const uint32_t p = l::dispatch_rotated_peer(i, r, ranks);
+                assert(p < ranks && !hit[p]);
+                if (ranks > 8 && ranks % 8 == 0) assert(p / 8 != r / 8);
+                else assert(p != r);
+                hit[p] = true;
+            }
+        }
+        for (uint32_t bs : {32u, 64u, 128u, 256u, 512u}) {
+            const uint32_t local = 384u / ranks;
+            const uint32_t w0 = l::dispatch_wave0_experts(local, 2u, bs);
+            const uint32_t bg1 = l::dispatch_bg1_end_expert(local, w0);
+            assert(w0 >= 1 && w0 <= local && bg1 >= w0 && bg1 <= local);
+            for (uint32_t e = 0; e < local; ++e) {
+                const uint32_t b = l::dispatch_expert_batch(e, w0, bg1);
+                assert(b < l::kDispatchBatchesPerPeer);
+            }
+        }
         for (bool consumer_order : {false, true}) {
             const uint32_t lanes = l::dispatch_send_lanes(ranks, consumer_order);
             for (uint32_t n : {0u, 1u, 16u, 17u, 63u, 64u, 1024u}) {

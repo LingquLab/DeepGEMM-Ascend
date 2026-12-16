@@ -92,6 +92,9 @@ public:
         notify<PIPE_MTE3, PIPE_S>(kWqeDone);
     }
     __aicore__ bool has_peer(uint32_t peer) const { return state->peers[peer].bytes != 0; }
+    __aicore__ __ubuf__ uint8_t* scratch() const { return scratch_; }
+    __aicore__ uint64_t local_token_hi() const { return local_token_hi_; }
+    __aicore__ uint32_t stage_head() const { return stage_head_; }
     __aicore__ void begin_stage(uint32_t head) {
         wait<PIPE_MTE3, PIPE_S>(kWqeDone);
         stage_head_ = head;
@@ -148,13 +151,21 @@ public:
         notify<PIPE_MTE3, PIPE_S>(kWqeDone);
         num_written_wqes = 0;
     }
-    __aicore__ void commit() {
-        if (state->head == state->committed_head) return;
+    __aicore__ void flush_stage_bb(uint32_t bb_count) {
+        assert(bb_count <= kBatchRows);
+        num_written_wqes = bb_count;
+        if (bb_count > 0) flush_stage();
+    }
+    __aicore__ void commit_to(uint32_t target_head, uint32_t target_completions) {
+        if (static_cast<int32_t>(target_head - state->committed_head) <= 0) return;
         TileXR::UDMADeviceQueueState device;
-        device.Store(sq_head_addr_, state->head);
-        device.Store(sq_wqe_cnt_addr_, state->completions);
-        st_dev(state->head, reinterpret_cast<__gm__ uint32_t*>(sq_db_addr_), 0);
-        state->committed_head = state->head;
+        device.Store(sq_head_addr_, target_head);
+        device.Store(sq_wqe_cnt_addr_, target_completions);
+        st_dev(target_head, reinterpret_cast<__gm__ uint32_t*>(sq_db_addr_), 0);
+        state->committed_head = target_head;
+    }
+    __aicore__ void commit() {
+        commit_to(state->head, state->completions);
     }
     __aicore__ uint32_t poll() {
         if (state->completed != state->completions) {

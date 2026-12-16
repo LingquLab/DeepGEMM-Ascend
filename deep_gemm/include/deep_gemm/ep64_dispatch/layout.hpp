@@ -292,11 +292,42 @@ struct DispatchRouteSummary {
 constexpr uint32_t kDispatchChunkRows = kDispatchExpertChunkRows;
 constexpr uint32_t kDispatchSimtThreads = 256;
 constexpr uint32_t kDispatchSqReserve = 6;
+constexpr uint32_t kDispatchBatchesPerPeer = 3;
 __aicore__ constexpr uint32_t dispatch_send_lanes(uint32_t ranks, bool consumer_order) {
     return consumer_order and ranks < kNumAICores ? kNumAICores / ranks : 1;
 }
 __aicore__ constexpr uint32_t dispatch_warm_chunks(uint32_t prefix, uint32_t chunks) {
     return prefix >= 2 ? 0 : (chunks < 2 - prefix ? chunks : 2 - prefix);
+}
+__aicore__ constexpr uint32_t dispatch_wave0_experts(uint32_t local_experts, uint32_t num_first_wave_blocks, uint32_t num_tokens) {
+    const uint32_t want = num_tokens > BLOCK_M ? 1u : num_first_wave_blocks;
+    return want < local_experts ? want : local_experts;
+}
+__aicore__ constexpr uint32_t dispatch_bg1_end_expert(uint32_t local_experts, uint32_t wave0_experts) {
+    return wave0_experts + (local_experts - wave0_experts + 1u) / 2u;
+}
+__aicore__ constexpr uint32_t dispatch_expert_batch(uint32_t local_expert, uint32_t wave0_experts, uint32_t bg1_end) {
+    return local_expert < wave0_experts ? 0u : (local_expert < bg1_end ? 1u : 2u);
+}
+__aicore__ constexpr uint32_t dispatch_remote_peer_count(uint32_t ranks) {
+    constexpr uint32_t kNode = 8;
+    if (ranks > kNode and ranks % kNode == 0)
+        return ranks - kNode;
+    return ranks > 0 ? ranks - 1u : 0u;
+}
+__aicore__ constexpr uint32_t dispatch_rotated_peer(uint32_t idx, uint32_t rank, uint32_t ranks) {
+    constexpr uint32_t kNode = 8;
+    if (ranks > kNode and ranks % kNode == 0) {
+        const uint32_t remote_nodes = ranks / kNode - 1u;
+        const uint32_t my_node = rank / kNode;
+        const uint32_t node_off = idx / kNode;
+        const uint32_t card_off = idx % kNode;
+        const uint32_t rot_node = (node_off + rank) % remote_nodes;
+        const uint32_t dst_node = rot_node >= my_node ? rot_node + 1u : rot_node;
+        const uint32_t dst_card = (card_off + rank) % kNode;
+        return dst_node * kNode + dst_card;
+    }
+    return (rank + 1u + idx) % ranks;
 }
 // A zero stride selects round-major source rows when every source count is equal.
 __aicore__ constexpr uint32_t dispatch_stripe_source(uint32_t row, uint32_t total, uint32_t ranks) {
@@ -316,6 +347,9 @@ __aicore__ constexpr uint32_t dispatch_stripe_row(uint32_t source_index, uint32_
 __aicore__ constexpr uint32_t dispatch_zc_sf_stride(uint32_t hidden) {
     const uint32_t raw = hidden / MX_SF_DIVISOR * sizeof(int16_t);
     return (raw + kDataBlockBytes - 1) / kDataBlockBytes * kDataBlockBytes;
+}
+__aicore__ constexpr uint32_t dispatch_zc_row_stride(uint32_t hidden) {
+    return hidden + dispatch_zc_sf_stride(hidden);
 }
 __aicore__ constexpr uint32_t dispatch_zc_sf_offset(uint32_t hidden) {
     const uint32_t x_bytes = kDispatchChunkRows * hidden;

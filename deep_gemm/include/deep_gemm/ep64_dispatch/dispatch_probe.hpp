@@ -5,21 +5,31 @@
 namespace deep_gemm::ep64_dispatch::probe {
 using namespace TileXR;
 constexpr uint32_t MB=1u<<20, kSF=3*MB, kMock=51*MB, kMeta=53*MB;
-constexpr uint32_t kMaxBB=256, kHeader=48;
+constexpr uint32_t kMaxBB=256, kHeader=sizeof(UDMASqeCtx);
+constexpr uint32_t kBB=tilexr_combine::kWqeBytes, kWords=kBB/sizeof(uint64_t);
+constexpr uint32_t kPatchThreads=256, kNode=8, kWarp=32;
+constexpr uint32_t kLocal=6, kTopK=6, kExperts=kNumAICores*kLocal;
+constexpr uint32_t kMetaTx=kMeta+MB, kMetaRx=kMetaTx+MB, kRoutes=6*MB+65536, kWeights=6*MB+32768;
+constexpr uint32_t kMetaSimt=4, kMetaMte=5, kMetaUrma=6, kMetaSplit=7;
+constexpr uint32_t kMetaRows=16, kFirstExperts=2;
+constexpr uint32_t kCachedScalar=4, kCachedHalf=5, kCachedQuarter=6;
+constexpr uint32_t kMockStride=kMaxBB*kBB;
+constexpr auto kPatchReady=PipeEvent<PIPE_MTE2,PIPE_V>{3};
 static_assert(sizeof(UDMASqeCtx)==48 && sizeof(UDMASgeCtx)==16);
 static_assert(sizeof(UDMAMemInfo)==40 && __builtin_offsetof(UDMAMemInfo,eidAddr)==32);
 struct Job {
     uint32_t peer, dst, bb, count, src[4], bytes[4], pack, flag, pad[2];
 };
-struct Pack { uint32_t dst, meta, n, route[9]; };
+struct Pack { uint32_t dst, meta, n, route[21]; };
 struct Batch { uint32_t core, stage, slot, first, n, bb, pad[2]; };
-struct Rx { uint32_t src, ready, rows, out, local, expert, owner, pad, pos[16]; };
+struct Rx { uint32_t src, ready, rows, out, local, expert, owner, blocks, pos[40]; };
 struct Plan {
-    uint32_t world, rank, bs, send, recv, meta, shared, gate, split, sentinel, nb, nr, trace, pad[3];
+    uint32_t world, rank, bs, send, recv, meta, shared, gate, split, sentinel, nb, nr, trace, delay, pad[2];
     Job jobs[4096];
-    Pack packs[2048];
-    Batch batches[256];
-    Rx rx[512];
+    Pack packs[1024];
+    Batch batches[256-kNumAICores];
+    uint32_t bounds[kNumAICores][8];
+    Rx rx[256];
 };
 static_assert(sizeof(Plan)==(16+4096*16+2048*12+256*8+512*24)*4);
 using Byte = __gm__ uint8_t*;
@@ -32,15 +42,14 @@ __aicore__ inline void vector_done() {
 }
 
 // 与 MoonEP DispatchPatchWriteWqeBatchVf 相同的批量 UB patch 思路。
-// 一个 warp 一条 WQE，lane 0..15 分别填写连续的 64-bit 字。
-template<bool fuse>
+// 8 lane 对应一个 BB，带多段 SGE 的任务使用 16 lane。
+template<bool fuse, uint32_t width, bool cached, class Jobs>
 __simt_vf__ __aicore__ __launch_bounds__(256)
-void patch(__gm__ Plan* plan, __gm__ Job* jobs, uint32_t n, __ubuf__ uint64_t* ub,
+void patch(__gm__ Plan* plan, Jobs jobs, __ubuf__ TileXRPeerCacheEntry* cache, uint32_t n, __ubuf__ uint64_t* ub,
            Byte base, __gm__ TileXRChannel* peers, __gm__ UDMAInfo* info,
            uint32_t qp, uint32_t head, uint32_t token, uint32_t depth, uint32_t build) {
-    constexpr uint32_t width=fuse ? 16 : 32;
     const uint32_t lane=threadIdx.x%width;
-    for (uint32_t i=threadIdx.x/width;i<n;i+=256/width) {
+    for (uint32_t i=threadIdx.x/width;i<n;i+=kPatchThreads/width) {
         auto j=jobs+i;
         if (build && lane<(j->count==1 ? 8u : 16u)) {
             const uint32_t pe=j->peer, h=head+j->bb;
@@ -48,7 +57,15 @@ void patch(__gm__ Plan* plan, __gm__ Job* jobs, uint32_t n, __ubuf__ uint64_t* u
             auto m=info ? reinterpret_cast<__gm__ UDMAMemInfo*>(info->memPtr)+(pe*info->qpNum+qp) :
                 reinterpret_cast<__gm__ UDMAMemInfo*>(base+62*MB)+pe;
             uint64_t v=0;
-            if (lane==0) {
+            if constexpr (cached) {
+                const auto entry=cache+pe;
+                if (lane==0) v=entry->word0_base | (h%depth) | (uint64_t(j->flag)<<16) |
+                              (uint64_t(1-((h/depth)&1))<<31);
+                else if (lane==1) v=entry->word1+(uint64_t(j->count-1)<<24);
+                else if (lane<4) v=entry->eid[lane-2];
+                else if (lane==4) v=entry->token_value;
+                else if (lane==5) v=entry->remote_base+j->dst;
+            } else if (lane==0) {
                 v=(h%depth) | (uint64_t(j->flag)<<16) | (uint64_t(m->tokenValueValid)<<28) |
                   (uint64_t(m->rmtJettyType)<<29) | (uint64_t(1-((h/depth)&1))<<31) |
                   (uint64_t(m->targetHint)<<32) | (uint64_t(UDMAOpcode::WRITE)<<40);
@@ -58,11 +75,11 @@ void patch(__gm__ Plan* plan, __gm__ Job* jobs, uint32_t n, __ubuf__ uint64_t* u
                 v=reinterpret_cast<__gm__ uint64_t*>(m->eidAddr)[lane-2];
             } else if (lane==4) v=m->rmtTokenValue;
             else if (lane==5) v=remote;
-            else if ((lane-6)/2<j->count) {
+            if (lane>=6 && (lane-6)/2<j->count) {
                 const uint32_t k=(lane-6)/2;
                 v=lane%2 ? reinterpret_cast<uint64_t>(base+j->src[k]) : (uint64_t(token)<<32)|j->bytes[k];
             }
-            ub[j->bb*8+lane]=v;
+            ub[j->bb*kWords+lane]=v;
         }
         if ((fuse || !build) && j->pack) {
             auto p=plan->packs+j->pack-1;
@@ -82,8 +99,8 @@ void patch(__gm__ Plan* plan, __gm__ Job* jobs, uint32_t n, __ubuf__ uint64_t* u
     asc_threadfence();
 }
 
-template<int builder>
-__aicore__ inline void scalar(__gm__ Job* jobs, uint32_t n, __ubuf__ uint8_t* ub, Byte base,
+template<int builder,class Jobs>
+__aicore__ inline void scalar(Jobs jobs,__ubuf__ TileXRPeerCacheEntry* cache, uint32_t n, __ubuf__ uint8_t* ub, Byte base,
                              __gm__ TileXRChannel* peers,__gm__ UDMAInfo* info,uint32_t qp,
                              uint32_t head,uint32_t token,uint32_t depth) {
     uint32_t previous[2]={~0u,~0u};
@@ -94,7 +111,16 @@ __aicore__ inline void scalar(__gm__ Job* jobs, uint32_t n, __ubuf__ uint8_t* ub
         auto sqe=reinterpret_cast<__ubuf__ UDMASqeCtx*>(ptr);
         const uint32_t pe=j->peer,h=head+j->bb;
         auto addr=(info ? reinterpret_cast<Byte>(peers[pe].remote_base) : base)+j->dst;
-        if (builder==1 && pe==previous[pe%2]) {
+        if constexpr (builder==kCachedScalar) {
+            const auto entry=cache+pe;
+            auto wqe=reinterpret_cast<__ubuf__ uint64_t*>(ptr);
+            wqe[0]=entry->word0_base | (h%depth) | (uint64_t(j->flag)<<16) | (uint64_t(1-((h/depth)&1))<<31);
+            wqe[1]=entry->word1;
+            wqe[2]=entry->eid[0];
+            wqe[3]=entry->eid[1];
+            wqe[4]=entry->token_value;
+            wqe[5]=entry->remote_base+j->dst;
+        } else if (builder==1 && pe==previous[pe%2]) {
             for (uint32_t u=0;u<6;++u)
                 reinterpret_cast<__ubuf__ uint64_t*>(sqe)[u]=reinterpret_cast<__ubuf__ uint64_t*>(cached[pe%2])[u];
             sqe->sqeBbIdx=h%depth;
@@ -181,6 +207,84 @@ void metadata(Byte base,__gm__ int64_t* offsets,uint32_t core,uint32_t rank,uint
     }
 }
 
+// EP32 balanced 路由。每个 AIV0 负责一个 peer，连续 lane 处理各 token 的记录。
+constexpr uint32_t kMetaWords=kMetaRows+2;
+constexpr uint32_t kMetaMaxBytes=kLocal*kMetaWords*sizeof(uint64_t);
+constexpr uint32_t kMetaThreads=4*kWarp;
+constexpr auto kMetaCopy=PipeEvent<PIPE_V,PIPE_MTE3>{4};
+constexpr auto kMetaDone=PipeEvent<PIPE_MTE3,PIPE_S>{4};
+
+__simt_vf__ __aicore__ __launch_bounds__(kMetaThreads)
+void stage_records(Byte base, __ubuf__ uint64_t* buf, uint32_t peer, uint32_t world,
+                   uint32_t rows, uint32_t stride) {
+    const uint32_t t=threadIdx.x;
+    if (t<rows*kLocal) {
+        const auto r=peer+t*world;
+        const auto e=asc_ldcg(reinterpret_cast<__gm__ uint32_t*>(base+kRoutes)+r)%kLocal;
+        const auto w=asc_ldcg(reinterpret_cast<__gm__ uint32_t*>(base+kWeights)+r);
+        buf[e*stride+1+t/kLocal]=(uint64_t(w)<<32)|r;
+    }
+    if (t<kLocal) {
+        buf[t*stride]=rows;
+        buf[t*stride+stride-1]=0;
+        if (rows==1) buf[t*stride+stride-2]=0;
+    }
+}
+
+__simt_vf__ __aicore__ __launch_bounds__(kMetaThreads)
+void put_records(__gm__ uint64_t* dst,__ubuf__ uint64_t* src,uint32_t n) {
+    const uint32_t t=threadIdx.x;
+    if (t<n) asc_stcg(dst+t,src[t]);
+    asc_threadfence();
+}
+
+__aicore__ inline void publish_metadata(__gm__ Plan* p,Byte base,__gm__ int64_t* offsets,
+                                        __gm__ TileXRChannel* peers,uint32_t peer,Log out) {
+    alignas(kBB) __ubuf__ uint64_t data[kLocal*kMetaWords];
+    const uint32_t rows=p->bs*kTopK/kExperts;
+    const uint32_t stride=(rows+3)&~1u, bytes=kLocal*stride*sizeof(uint64_t);
+    const uint32_t dst=kMetaRx+p->rank*kMetaMaxBytes;
+    const bool urma=p->meta==kMetaUrma && peer/kNode!=p->rank/kNode;
+    asc_vf_call<stage_records>(dim3(kMetaThreads,1,1),base,data,peer,p->world,rows,stride);
+    if (p->meta==kMetaSimt || p->meta==kMetaSplit) {
+        auto remote=reinterpret_cast<__gm__ uint64_t*>(base+offsets[peer]+dst);
+        const uint32_t first=(p->meta==kMetaSplit ? kFirstExperts : kLocal)*stride;
+        asc_vf_call<put_records>(dim3(kMetaThreads,1,1),remote,data,first);
+        vector_done();
+        if (p->meta==kMetaSplit) {
+            asc_store_dev(out+2,now());
+            asc_vf_call<put_records>(dim3(kMetaThreads,1,1),remote+first,data+first,kLocal*stride-first);
+            vector_done();
+        }
+    } else {
+        auto src=base+kMetaTx+peer*kMetaMaxBytes;
+        notify<PIPE_V,PIPE_MTE3>(kMetaCopy);
+        wait<PIPE_V,PIPE_MTE3>(kMetaCopy);
+        copy_ub_to_gm(urma ? src : base+offsets[peer]+dst,reinterpret_cast<__ubuf__ uint8_t*>(data),
+                      1,bytes,bytes,asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+        notify<PIPE_MTE3,PIPE_S>(kMetaDone);
+        if (urma) {
+            alignas(kBB) __ubuf__ uint8_t state_buf[sizeof(tilexr_combine::State)];
+            alignas(kBB) __ubuf__ uint8_t sqe[kBB];
+            auto state=reinterpret_cast<__ubuf__ tilexr_combine::State*>(state_buf);
+            tilexr_combine::Jetty jetty(state,sqe,peers,p->rank,peer,p->world,kNode);
+            jetty.begin_stage(state->head);
+            state->head=jetty.write_at(state->head,peer,dst,src,bytes);
+            jetty.checkpoint_last_write();
+            jetty.flush_stage();
+            jetty.close();
+            wait<PIPE_MTE3,PIPE_S>(kMetaDone);
+            jetty.commit();
+            asc_store_dev(out+1,now());
+            jetty.poll();
+            asc_store_dev(out+3,now());
+            return;
+        }
+        wait<PIPE_MTE3,PIPE_S>(kMetaDone);
+    }
+    asc_store_dev(out+1,now());
+}
+
 __aicore__ inline bool visible(Byte base,__gm__ Rx* r,bool sentinel) {
     if (r->local) return true;
     if (!sentinel) return asc_load_dev(reinterpret_cast<Log>(base+r->ready))!=0;
@@ -194,7 +298,7 @@ __aicore__ inline bool visible(Byte base,__gm__ Rx* r,bool sentinel) {
 __aicore__ inline void receive(__gm__ Plan* p,Byte base,__gm__ int64_t* offsets,Log log,
                                uint32_t core,uint32_t lane,uint32_t stride,uint32_t part) {
     auto tmp=reinterpret_cast<__ubuf__ uint8_t*>(uint64_t{160*1024});
-    uint64_t visited=0;
+    uint64_t visited=0, block0=0, block1=0;
     const uint64_t start=now();
     bool pending;
     do {
@@ -224,11 +328,14 @@ __aicore__ inline void receive(__gm__ Plan* p,Byte base,__gm__ int64_t* offsets,
                 copy_ub_to_gm(base+r->out+k*5280,tmp,1,5280,5280,asc_store_l2_cache_mode::NORMAL_LAST_VICTIM);
                 notify<PIPE_MTE3,PIPE_MTE2>(PipeEvent<PIPE_MTE3,PIPE_MTE2>{2});
                 wait<PIPE_MTE3,PIPE_MTE2>(PipeEvent<PIPE_MTE3,PIPE_MTE2>{2});
-                if (k==3 && p->bs==512) { asc_sync_pipe(PIPE_MTE3); mid=now(); }
+                if (p->bs==512 && k+1==r->rows/2) { asc_sync_pipe(PIPE_MTE3); mid=now(); }
             }
             asc_sync_pipe(PIPE_MTE3);
+            const auto done=now();
+            if (r->blocks&1) block0=mid ? mid : done;
+            if (r->blocks&2) block1=done;
             if (p->trace) {
-                asc_store_dev(out+2,now());
+                asc_store_dev(out+2,done);
                 asc_store_dev(out+1,hit);
                 asc_store_dev(out+3,uint64_t(core));
                 asc_store_dev(out+4,mid);
@@ -237,64 +344,118 @@ __aicore__ inline void receive(__gm__ Plan* p,Byte base,__gm__ int64_t* offsets,
         }
         if (pending && now()-start>100000000ull) { asc_store_dev(log+8*(64+core)+7,1ull); return; }
     } while (pending);
+    auto core_log=log+8*(2*kNumAICores+core);
+    if (block0) asc_store_dev(core_log+5,block0);
+    if (block1) asc_store_dev(core_log+6,block1);
+}
+
+// 一个 warp 按 lane 探测本 rank 的首波 ready，避免逐包 scalar 扫描。
+__simt_vf__ __aicore__ __launch_bounds__(kWarp)
+void wait_ready(__gm__ Plan* p,Byte base,Log error) {
+    const bool meta=p->gate==1;
+    const uint32_t n=meta ? kNumAICores : p->nr;
+    const auto start=clock64();
+    bool ready=false;
+    while (!ready) {
+        bool pending=false;
+        for (uint32_t j=threadIdx.x;j<n;j+=kWarp) {
+            auto r=p->rx+j;
+            pending|=meta ? !asc_ldcg(reinterpret_cast<__gm__ uint32_t*>(base+kMeta+40000)+j)
+                          : (!r->local && !asc_ldcg(reinterpret_cast<Log>(base+r->ready)));
+        }
+        ready=asc_ballot(pending)==0;
+        if (asc_ballot(clock64()-start>1000000ull)) {
+            if (!threadIdx.x) asc_stcg(error,1ull);
+            break;
+        }
+    }
 }
 
 template<int builder>
-__aicore__ inline void send(__gm__ Plan* p,Byte base,__gm__ TileXRChannel* peers,Log log,uint32_t core,uint32_t phase) {
-    alignas(64) __ubuf__ uint8_t ub[kMaxBB*64];
+__aicore__ inline uint64_t send(__gm__ Plan* p,Byte base,__gm__ TileXRChannel* peers,Log log,uint32_t core,uint32_t phase,uint64_t deadline=0) {
+    // Shared FIX writes both epilogue stages at the base of AIV1 UB.
+    constexpr uint32_t fix_bytes=kNumEpilogueStages*STORE_BLOCK_M*layout::BLOCK_N*sizeof(bfloat16_t);
+    constexpr uint32_t job_bytes_max=kMaxBB*sizeof(Job);
+    constexpr uint32_t cache_bytes=tilexr_combine::kMaxRanks*sizeof(TileXRPeerCacheEntry);
+    constexpr uint32_t total=fix_bytes+kMockStride+job_bytes_max+cache_bytes;
+    static_assert(total<=UBSizeBytes);
+    alignas(kBB) __ubuf__ uint8_t scratch[total];
+    auto ub=scratch+fix_bytes;
+    auto local=reinterpret_cast<__ubuf__ Job*>(ub+kMockStride);
+    auto cache=reinterpret_cast<__ubuf__ TileXRPeerCacheEntry*>(ub+kMockStride+job_bytes_max);
     auto words=reinterpret_cast<__ubuf__ uint64_t*>(ub);
     const bool net=p->world>8;
     auto info=net ? reinterpret_cast<__gm__ UDMAInfo*>(peers[0].info) : nullptr;
     const uint32_t ref=p->rank==0 ? 1 : 0;
     UDMADeviceQueueState state;
-    for (uint32_t i=0;i<p->nb;++i) {
+    const uint32_t end=p->bounds[core][phase+1];
+    uint64_t submitted=0;
+    for (uint32_t i=p->bounds[core][phase];i<end;++i) {
         auto b=p->batches+i;
-        if (b->core!=core || b->stage!=phase) continue;
         const uint32_t qp=p->world+b->slot;
         auto queue=net ? UDMAGetWQCtx(info,ref,qp) : nullptr;
         auto out=log+8*(96+i);
         auto t0=now();
         const uint32_t depth=net ? queue->depth : TILEXR_UDMA_SQ_BB_COUNT;
-        if (depth!=TILEXR_UDMA_SQ_BB_COUNT || b->bb>=depth) { asc_store_dev(out+7,2ull); return; }
+        if (depth!=TILEXR_UDMA_SQ_BB_COUNT || b->bb>=depth) { asc_store_dev(out+7,2ull); return 0; }
         auto head=net ? state.Load(queue->headAddr) : 0u;
         const auto token=net ? queue->localTokenId : 123u;
         const auto jobs=p->jobs+b->first;
+        constexpr bool scalar_path=builder<2 || builder==kCachedScalar;
+        constexpr bool fused=builder==3 || builder>=kCachedHalf;
+        constexpr bool cached=builder>=kCachedScalar;
+        if constexpr (cached) {
+            const auto src=peers[0].peer_cache+uint64_t(b->slot)*tilexr_combine::kMaxRanks*sizeof(*cache);
+            const uint32_t bytes=p->world*sizeof(*cache), job_bytes=b->n*sizeof(Job);
+            copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(cache),reinterpret_cast<Byte>(src),
+                          1,bytes,bytes,asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+            copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(local),reinterpret_cast<Byte>(jobs),
+                          1,job_bytes,job_bytes,asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+            if constexpr (scalar_path) {
+                notify<PIPE_MTE2,PIPE_S>(tilexr_combine::kPeerCacheLoad);
+                wait<PIPE_MTE2,PIPE_S>(tilexr_combine::kPeerCacheLoad);
+            } else {
+                notify<PIPE_MTE2,PIPE_V>(kPatchReady);
+                wait<PIPE_MTE2,PIPE_V>(kPatchReady);
+            }
+        }
+        auto tasks=[&]() __aicore__ {
+            if constexpr (cached) return local;
+            else return jobs;
+        }();
         auto t1=now();
-        if (builder!=3 && b->pad[0]) {
-            asc_vf_call<patch<false>>(dim3(256,1,1),p,jobs,b->n,words,base,peers,info,qp,head,token,depth,0u);
+        if (!fused && b->pad[0]) {
+            asc_vf_call<patch<false,kWarp,false,decltype(jobs)>>(dim3(kPatchThreads,1,1),p,jobs,cache,b->n,words,base,peers,info,qp,head,token,depth,0u);
             vector_done();
         }
         auto t2=now();
-        if constexpr (builder<2)
-            scalar<builder>(jobs,b->n,ub,base,peers,info,qp,head,token,depth);
+        if constexpr (scalar_path)
+            scalar<builder>(tasks,cache,b->n,ub,base,peers,info,qp,head,token,depth);
         else {
-            asc_vf_call<patch<builder==3>>(dim3(256,1,1),p,jobs,b->n,words,base,peers,info,qp,head,token,depth,1u);
+            if (builder==kCachedQuarter && b->n==b->bb)
+                asc_vf_call<patch<true,kWords,true,decltype(tasks)>>(dim3(kPatchThreads,1,1),p,tasks,cache,b->n,words,base,peers,info,qp,head,token,depth,1u);
+            else
+                asc_vf_call<patch<fused,fused ? 2*kWords : kWarp,cached,decltype(tasks)>>(dim3(kPatchThreads,1,1),p,tasks,cache,b->n,words,base,peers,info,qp,head,token,depth,1u);
             vector_done();
         }
         asc_sync_data_barrier(DSB_UB);
         auto t3=now();
         // N 组把未测阶段推迟到首波结束，保证每轮最终清空 SQ。
         auto gate=[&]() __aicore__ {
-            auto begin=now();
-            for (;;) {
-                bool ok=true;
-                if (p->gate==1) {
-                    auto flag=reinterpret_cast<__gm__ uint32_t*>(base+kMeta+40000);
-                    for (uint32_t j=0;j<32;++j) if (!asc_load_dev(flag+j)) { ok=false; break; }
-                } else {
-                    for (uint32_t j=0;j<p->nr;++j)
-                        if (!visible(base,p->rx+j,false)) { ok=false; break; }
-                }
-                if (ok) break;
-                if (now()-begin>1000000ull) { asc_store_dev(out+6,1ull); break; }
+            if (deadline) {
+                const auto t=now();
+                if (t<deadline) comm::backoff(deadline-t);
+            } else {
+                asc_vf_call<wait_ready>(dim3(kWarp,1,1),p,base,out+6);
+                vector_done();
             }
         };
         uint64_t gate_cycles=0;
         if (phase && p->gate==3) { gate(); gate_cycles=now()-t3; }
-        Byte sq=net ? reinterpret_cast<Byte>(queue->bufAddr) : base+kMock+core*16384;
+        Byte sq=net ? reinterpret_cast<Byte>(queue->bufAddr) : base+kMock+core*kMockStride;
         publish(sq,ub,head,depth,b->bb);
         auto t4=now();
-        if (phase && p->gate && p->gate!=3) { gate(); gate_cycles=now()-t4; }
+        if (phase && (p->gate || deadline) && p->gate!=3) { gate(); gate_cycles=now()-t4; }
         if (net) {
             head+=b->bb;
             state.Store(queue->headAddr,head);
@@ -302,16 +463,19 @@ __aicore__ inline void send(__gm__ Plan* p,Byte base,__gm__ TileXRChannel* peers
             UDMARingDoorbell(head,queue);
         }
         auto t5=now();
+        submitted=t5;
         if (p->trace) {
             asc_store_dev(out,t0); asc_store_dev(out+1,t1); asc_store_dev(out+2,t2);
             asc_store_dev(out+3,t3); asc_store_dev(out+4,t4); asc_store_dev(out+5,t5);
             asc_store_dev(log+8*(864+i),gate_cycles);
         }
     }
+    return submitted;
 }
 
-static constexpr layout::Workspace shared_ws{{8,48,1,64,6,5120,2304}};
-static_assert(shared_ws.input.acts.sf.offset+64*160<96*MB);
+static constexpr layout::Workspace shared_ws{{kNode,kNode*kLocal,1,layout::BLOCK_M,kTopK,5120,2304}};
+constexpr uint32_t kWeightOffset=192*MB;
+static_assert(shared_ws.input.acts.sf.offset+layout::BLOCK_M*160<kWeightOffset);
 template<int builder>
 __global__ __mix__(1,2) void run(__gm__ uint8_t* base,__gm__ Plan* p,__gm__ int64_t* offsets,
                                   __gm__ TileXRChannel* peers,__gm__ uint64_t* log,__gm__ uint8_t* shared) {
@@ -321,7 +485,7 @@ __global__ __mix__(1,2) void run(__gm__ uint8_t* base,__gm__ Plan* p,__gm__ int6
     if ASCEND_IS_AIC {
         if (p->shared) {
             layout::Weights weights{};
-            weights.shared_l1={shared+96*MB,reinterpret_cast<__gm__ int16_t*>(shared+120*MB)};
+            weights.shared_l1={shared+kWeightOffset,reinterpret_cast<__gm__ int16_t*>(shared+kWeightOffset+24*MB)};
             PhaseTrace<false> trace;
             aic_gemm_pipeline<shared_ws,true,false,true>(shared,p->bs,p->rank,weights,core,trace);
             asc_store_dev(log+8*core+1,now());
@@ -332,6 +496,11 @@ __global__ __mix__(1,2) void run(__gm__ uint8_t* base,__gm__ Plan* p,__gm__ int6
     if (asc_get_sub_block_id()==0) {
         if (p->meta) {
             auto out=log+8*(32+core);
+            if (p->meta>=kMetaSimt) {
+                asc_store_dev(out,start);
+                publish_metadata(p,base,offsets,peers,core,out);
+                return;
+            }
             asc_vf_call<metadata>(dim3(512,1,1),base,offsets,core,p->rank,p->world,p->bs,p->meta,p->trace ? out : nullptr);
             vector_done();
             asc_store_dev(out+1,now());
@@ -341,9 +510,10 @@ __global__ __mix__(1,2) void run(__gm__ uint8_t* base,__gm__ Plan* p,__gm__ int6
     }
     if (p->shared) notify_intra_block<PIPE_MTE3,1,kNumEpilogueStages>(kLinear1Empty);
     auto out=log+8*(64+core);
-    if (core<p->send) send<builder>(p,base,peers,log,core,0);
+    const auto db=core<p->send ? send<builder>(p,base,peers,log,core,0) : 0ull;
     if (p->split==1) receive(p,base,offsets,log,core,core,32,1);
-    if (core<p->send) send<builder>(p,base,peers,log,core,1);
+    const auto background=core<p->send && p->bounds[core][1]!=p->bounds[core][2]
+        ? send<builder>(p,base,peers,log,core,1,p->delay ? db+p->delay : 0ull) : 0ull;
     if (p->recv) {
         if (p->split==3) {
             if (core>=16) receive(p,base,offsets,log,core,core-16,16,1);
@@ -352,11 +522,13 @@ __global__ __mix__(1,2) void run(__gm__ uint8_t* base,__gm__ Plan* p,__gm__ int6
         else if (core>=32-p->recv) receive(p,base,offsets,log,core,core-(32-p->recv),p->recv,0);
     }
     asc_store_dev(out+2,now());
+    if (db) asc_store_dev(out+3,db);
+    if (background) asc_store_dev(out+4,background);
     if (p->world>8 && core<p->send) {
         auto info=reinterpret_cast<__gm__ UDMAInfo*>(peers[0].info);
-        for (uint32_t i=0;i<p->nb;++i) {
+        const uint32_t end=p->bounds[core][2];
+        for (uint32_t i=p->bounds[core][0];i<end;++i) {
             auto b=p->batches+i;
-            if (b->core!=core) continue;
             const uint32_t qp=p->world+b->slot,ref=p->rank==0 ? 1 : 0;
             auto q=UDMAGetWQCtx(info,ref,qp);
             UDMADeviceQueueState state;
@@ -364,7 +536,10 @@ __global__ __mix__(1,2) void run(__gm__ uint8_t* base,__gm__ Plan* p,__gm__ int6
             if (status) asc_store_dev(out+7,uint64_t(status));
         }
     }
-    if (p->shared && core%16<9) wait_intra_block<PIPE_S,1>(kLinear1Full,0);
+    if (p->shared && core%16<9) {
+        wait_intra_block<PIPE_S,1>(kLinear1Full,0);
+        if (p->bs>STORE_BLOCK_M) wait_intra_block<PIPE_S,1>(kLinear1Full,1);
+    }
     asc_store_dev(out+1,now());
     asc_store_dev(out,start);
 }

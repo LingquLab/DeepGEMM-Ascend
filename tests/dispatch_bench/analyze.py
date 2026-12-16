@@ -10,7 +10,7 @@ import sys
 def table(path,rows):
     with path.open('w',newline='',encoding='utf8') as f:
         if rows:
-            w=csv.DictWriter(f,fieldnames=rows[0])
+            w=csv.DictWriter(f,fieldnames=dict.fromkeys(k for r in rows for k in r))
             w.writeheader()
             w.writerows(rows)
 
@@ -78,21 +78,46 @@ def analyze(root):
             if len(records)!=len(ranks[0]):
                 raise ValueError('采样数不一致')
         times=[]
+        peaks=defaultdict(list)
         for i,first in enumerate(ranks[0][1:-1],1):
             rows={r:data[i] for r,data in ranks.items()}
             if any((r['kind'],r['iteration'],r.get('seed'))!=(first['kind'],first['iteration'],first.get('seed'))
                    for r in rows.values()):
                 raise ValueError('轮次不一致')
+            if world>1 and (first['kind']!='full' or 'clock' in first) and len({r['clock']['reference_cycle'] for r in rows.values()})!=1:
+                raise ValueError('跨 rank 时钟基准不一致 '+case)
             if first['kind']!='trace':
                 times.append(max(r['us'] for r in rows.values()))
-                if first['kind']=='sample':
-                    for rank,r in rows.items():
+                sample=first['kind']=='sample'
+                starts=[r['start']+r.get('clock',{}).get('offset_cycles',0) for r in rows.values()] if sample else []
+                per_rank=[]
+                for rank,r in rows.items():
+                    clock=r.get('clock',{})
+                    stage=dict(case=case,iteration=first['iteration'],rank=rank,
+                               clock_error_ns=clock.get('error_bound_cycles',''),
+                               release_skew_ns=clock.get('release_skew_cycles',''),
+                               start_skew_ns=max(starts)-min(starts) if sample else '')
+                    if sample:
+                        start=r['start']
+                        shift=clock.get('offset_cycles',0)-min(starts)
+                        stage['entry_ns']=start+shift
+                        for name,field in (('metadata','metadata_end'),('metadata_first','metadata_first'),
+                                           ('metadata_cq','metadata_cq'),('shared','shared_end'),
+                                           ('submit','submit'),('background','background'),('block0','block0'),
+                                           ('block1','block1'),('pre_drain','aiv_end')):
+                            t=r.get(field)
+                            stage[name+'_us']=(t-start)/1000 if t else ''
+                            stage[name+'_aligned_us']=(t+shift)/1000 if t else ''
                         meta,shared=r['metadata_end'],r['shared_end']
-                        stages.append(dict(case=case,iteration=first['iteration'],rank=rank,
-                            metadata_us=(meta-r['start'])/1000 if meta else '',
-                            shared_us=(shared-r['start'])/1000 if shared else '',
-                            exposed_us=max(0,meta-shared)/1000 if shared and meta else '',
-                            pre_drain_us=(r['aiv_end']-r['start'])/1000))
+                        stage['exposed_us']=max(0,meta-shared)/1000 if shared and meta else ''
+                        if shared and r.get('block0') and r.get('block1'):
+                            stage['wave_exposed_us']=max(0,max(meta,r['block0'],r['block1'])-shared)/1000
+                    per_rank.append(stage)
+                stages.extend(per_rank)
+                for field in ('submit_aligned_us','block0_aligned_us','block1_aligned_us','metadata_aligned_us','wave_exposed_us'):
+                    values=[r[field] for r in per_rank if r.get(field,'')!='']
+                    if values:
+                        peaks[field].append(max(values))
                 continue
             hdr=dict(case=case,iteration=first['iteration'])
             last={}
@@ -116,6 +141,10 @@ def analyze(root):
             raise ValueError('正式轮数错误')
         summary.append(dict(case=case,world=world,n=len(times),p50_us=times[ceil(.5*len(times))-1],
                             p95_us=times[ceil(.95*len(times))-1],max_us=times[-1]))
+        for field,values in peaks.items():
+            values.sort()
+            for q in (50,95):
+                summary[-1][f'{field[:-3]}_p{q}_us']=values[ceil(q*len(values)/100)-1]
     for name,rows in [('summary',summary),('packets',packets),('batches',batches),('tails',tails),('stages',stages)]:
         table(root/(name+'.csv'),rows)
 

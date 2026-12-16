@@ -27,6 +27,8 @@ class Case:
     split: str = 'serial'
     retire: int = 0
     delay_rank: int = -1
+    delay_us: int = 0
+    stagger: bool = False
 
     @property
     def group(self):
@@ -79,6 +81,45 @@ def matrix(builders=(0, 2), layouts=(2, 3), background=112, qps=(24, 8)):
     for bs,gate in product((32,256),('none','build','publish','immediate')):
         yield Case(f'N-{gate}-{bs}',64,bs,best,send=16,recv=16,split='fixed',meta=1,
                    extra=168 if bs==32 else 896,gate=gate)
+
+
+def ep32(builder=6, qps=(18,6)):
+    # 24 个跨机 peer。32 个发送核的专项对照按 expert 拆分。
+    six,two=qps
+    if not (0<six<=24 and 0<=two<=8 and 16<=six+two<=24):
+        raise ValueError('EP32 固定分核组需要 16 至 24 条 QP')
+    def wave(name, bs, **kw):
+        return Case(name,32,bs,builder,send=16,recv=16,split='fixed',six=six,two=two,
+                    shared=bs<=256,meta=4,**kw)
+
+    for bs in (32,256,512):
+        for mode,name in enumerate(('simt','mte','urma','split'),4):
+            yield Case(f'P-{name}-{bs}',32,bs,meta=mode)
+    for bs in (32,256):
+        for b in (0,3,4,5,6):
+            yield Case(f'W-{b}-{bs}',32,bs,b,send=24,six=18,two=6)
+        for s in (0,1,3,5,6):
+            yield Case(f'GS-{s}-{bs}',32,bs,builder,s,send=16,recv=16,split='fixed',six=six,two=two)
+        for r in range(3):
+            yield Case(f'I-{r}-{bs}',32,bs,retire=r)
+        for order in ('linear','rotate'):
+            yield wave(f'O-{order}-{bs}',bs,stagger=order=='rotate')
+    yield Case('I-3-32',32,32,retire=2,delay_rank=1)
+    for i,(a,b,n) in enumerate(((24,0,24),(18,6,24),(16,8,24),(16,8,16),(12,4,16),(24,8,32))):
+        yield Case(f'G-{i}',32,64,builder,send=n,six=a,two=b)
+    for bs in (32,64,256,512):
+        yield wave(f'J-consumer-{bs}',bs)
+    for n in (16,24,32):
+        yield Case(f'K-{n}',32,64,builder,send=n,recv=32-n if n<32 else n,
+                   split='fixed' if n<32 else 'serial',six=24 if n==32 else 18,
+                   two=8 if n==32 else 6,extra=192,shared=True,meta=4)
+    for n in (0,12,24,48,72,96):
+        yield wave(f'L-{n}',32,extra=n)
+    for bs,extra in ((32,96),(256,768)):
+        for delay in (0,2,4,6,8,12,16):
+            yield wave(f'M-{delay}-{bs}',bs,extra=extra,delay_us=delay)
+        for gate in ('none','build','publish','immediate'):
+            yield wave(f'N-{gate}-{bs}',bs,extra=extra,gate=gate)
 
 
 if __name__ == '__main__':

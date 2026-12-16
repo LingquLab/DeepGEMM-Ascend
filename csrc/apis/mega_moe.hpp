@@ -468,11 +468,11 @@ static void register_apis(py::module_& m) {
     m.def("_dispatch_probe", [](SymmBuffer& handle, const torch::Tensor& plan, torch::Tensor& log,
                                torch::Tensor& shared, int builder, const std::string& include) {
         const auto& buffer = handle.buffer;
-        TORCH_CHECK(builder >= 0 && builder <= 3 && !include.empty());
+        TORCH_CHECK(builder >= 0 && builder <= 6 && !include.empty());
         TORCH_CHECK(buffer.nbytes() >= (64ull << 20) && plan.scalar_type() == torch::kInt32 &&
                     plan.numel() == 16 + 4096*16 + 2048*12 + 256*8 + 512*24 &&
                     log.scalar_type() == torch::kInt64 && log.numel() >= 1120*8 &&
-                    shared.scalar_type() == torch::kInt8 && shared.nbytes() >= (128ull << 20));
+                    shared.scalar_type() == torch::kInt8 && shared.nbytes() >= (224ull << 20));
         TORCH_CHECK(plan.is_contiguous() && log.is_contiguous() && shared.is_contiguous() &&
                     plan.device() == buffer.device() && log.device() == buffer.device() &&
                     shared.device() == buffer.device());

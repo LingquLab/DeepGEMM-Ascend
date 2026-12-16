@@ -1,17 +1,17 @@
 """torchrun 入口，单卡也可用 python 直接启动。导出用例不依赖 torch。"""
 import argparse
 from contextlib import nullcontext
-from dataclasses import asdict, replace
+from dataclasses import asdict
 import json
 import os
 from pathlib import Path
 import struct
 import sys
-import time
 
-from matrix import matrix
+from matrix import matrix, ep32
 from plan import (MB, BYTES, INBOX, OUT, MOCK, PACK, MAX_BATCH, MAX_JOBS, MAX_PACK,
-                  MAX_RX, SF, STAMP, H, SCALE, META, build, packets, segments)
+                  MAX_RX, SF, STAMP, H, SCALE, META, build, packets, segments, routes,
+                  LOCAL, TOPK, CORES, RECORD, META_RX, META_ROW)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -21,8 +21,20 @@ def flatten(c, rank, plan, trace):
     gate = {'metadata':1,'arrival':2,'build':3,'publish':4}.get(c.gate,0)
     split = ('serial','alternate','fixed','join').index(c.split)
     values = [c.world,rank,c.bs,c.send,c.recv,c.meta,int(c.shared),gate,split,
-              int(c.ready=='sentinel'),len(batches),len(rx),int(trace),0,0,0]
-    for rows, width, limit in ((jobs,16,MAX_JOBS),(packs,12,MAX_PACK),(batches,8,MAX_BATCH),(rx,24,MAX_RX)):
+              int(c.ready=='sentinel'),len(batches),len(rx),int(trace),c.delay_us*1000,0,0]
+    # 批次按 core/stage 排序，末尾预留每核的起点、后台起点和终点。
+    index=0
+    ranges=[]
+    for core in range(CORES):
+        first=index
+        while index<len(batches) and batches[index][:2]==[core,0]:
+            index+=1
+        second=index
+        while index<len(batches) and batches[index][0]==core:
+            index+=1
+        ranges.append([first,second,index,0,0,0,0,0])
+    batches=batches+[[0]*8]*(MAX_BATCH-CORES-len(batches))+ranges
+    for rows, width, limit in ((jobs,16,MAX_JOBS),(packs,24,MAX_PACK),(batches,8,MAX_BATCH),(rx,48,MAX_RX)):
         if len(rows)>limit or any(len(r)!=width for r in rows):
             raise ValueError('任务表超限')
         for row in rows:
@@ -67,7 +79,18 @@ def check(c, rank, plan, buf, rotation):
             expected=expected_pack(ids[:n],rank,meta)
             if data[off-PACK:off-PACK+len(expected)]!=expected:
                 raise AssertionError(('pack',off,ids[:n]))
-    if c.meta:
+    if c.meta>=4:
+        data=read(META_RX,META_RX+c.world*LOCAL*META_ROW)
+        stride=((c.bs//c.world+3)&~1)*8
+        for src in range(c.world):
+            for expert in range(LOCAL):
+                off=src*LOCAL*META_ROW+expert*stride
+                ids=routes(c.bs,src,rank,expert,c.world)
+                count=struct.unpack_from('<I',data,off)[0]
+                actual=struct.unpack_from(f'<{len(ids)}Q',data,off+8)
+                if count!=len(ids) or actual!=tuple(((0x3f800000+i)<<32)|i for i in ids):
+                    raise AssertionError(('remote metadata',src,rank,expert))
+    elif c.meta:
         data=read(META+32768,META+32768+384*16)
         for e in range(384):
             count=(c.bs*6+383-(e%6*64+e//6-rank*c.bs*6)%384)//384
@@ -83,7 +106,7 @@ def check(c, rank, plan, buf, rotation):
                 if data[pos:pos+5280]!=expected:
                     raise AssertionError(('pull',p.key,r))
                 pos+=5280
-    if c.world>8:
+    if c.world>8 and c.send:
         # 包括 G 组纯发、后台流量和没有被搬运的随包 metadata。
         inbox=read(INBOX,OUT)
         for src in range(c.world):
@@ -99,6 +122,9 @@ def check(c, rank, plan, buf, rotation):
                             expected+=pattern(src,start//H,H)
                         elif start<PACK:
                             expected+=pattern(src,(start-SF)//SCALE,SCALE)
+                        elif start>=RECORD:
+                            route=(start-RECORD)//8
+                            expected+=struct.pack('<II',(route%TOPK)*512+route//TOPK,0x3f800000+route)
                         else:
                             expected+=expected_pack(pack[2],src,pack[1])
                     if inbox[dest-INBOX:dest-INBOX+len(expected)]!=expected:
@@ -111,7 +137,11 @@ def setup(torch,buf,c,rank,plan):
     for start,size in ((0,H),(SF,SCALE)):
         put(start,b''.join(pattern(rank,t,size) for t in range(512)))
     put(STAMP+32768,struct.pack('<3072I',*(0x3f800000+i for i in range(3072))))
-    put(STAMP+65536,struct.pack('<3072I',*(i%64*6+i//64%6 for i in range(rank*c.bs*6,rank*c.bs*6+3072))))
+    world=32 if c.world==32 else 64
+    start=rank*c.bs*TOPK
+    put(STAMP+65536,struct.pack('<3072I',*(i%world*LOCAL+i//world%LOCAL for i in range(start,start+3072))))
+    if c.sgl==6:
+        put(RECORD,b''.join(struct.pack('<II',(i%TOPK)*512+i//TOPK,0x3f800000+i) for i in range(c.bs*TOPK)))
     if c.world<=8:
         # UDMAMemInfo 的 eidAddr 指向本卡的 16 字节零 EID。
         put(62*MB, struct.pack('<32xQ',buf.data_ptr()+63*MB)*64)
@@ -126,21 +156,26 @@ def setup(torch,buf,c,rank,plan):
 def full(torch,dg,d,c,a,rank,record):
     from test_mega_moe import make_npu_fp4, make_npu_fp8, make_topk
     os.environ['DG_DISPATCH_RETIRE_MODE']=str(c.retire)
-    weights=dg.transform_weights_for_mega_moe(make_npu_fp4((24,4608,H),20000+rank),
-                                             make_npu_fp4((24,H,2304),21000+rank))
+    bs,experts=c.bs,a.experts
+    local=experts//c.world
+    delay=torch.empty(2,dtype=torch.int64,device='npu')
+    weights=dg.transform_weights_for_mega_moe(make_npu_fp4((local,4608,H),20000+rank),
+                                             make_npu_fp4((local,H,2304),21000+rank))
     sw=dg.transform_weights_for_mega_moe(make_npu_fp8((4608,H),24000),make_npu_fp8((H,2304),25000))
     views=d.slice_inputs(d.handle)
-    stats=torch.zeros(24,dtype=torch.int32,device='npu')
-    y=torch.empty((64,H),dtype=torch.bfloat16,device='npu')
+    stats=torch.zeros(local,dtype=torch.int32,device='npu')
+    y=torch.empty((bs,H),dtype=torch.bfloat16,device='npu')
     def launch():
-        dg._C.fp8_fp4_mega_moe(y,*weights,*sw,stats,d.handle,d.handle.buffer_ptrs,rank,64,384,6,H,
+        dg._C.fp8_fp4_mega_moe(y,*weights,*sw,stats,d.handle,d.handle.buffer_ptrs,rank,a.capacity,experts,TOPK,H,
             2304,1,(1,1,32),'swiglu',7.0,True,None,None,True,None,True,0,None,False,None,'full')
     inputs=[]
     for seed in range(2):
-        x,sf=make_npu_fp8((64,H),22000+rank+seed)
-        r,w=make_topk(64,6,384,23000+rank+seed,routing='balanced',num_ranks=16,rank_idx=rank)
+        x,sf=make_npu_fp8((bs,H),22000+rank+seed)
+        r,w=make_topk(bs,TOPK,experts,23000+rank+seed,routing='balanced',num_ranks=c.world,rank_idx=rank)
+        if seed:
+            r=(r+1)%experts
         for dst,v in zip(views[:4],(x,sf,r,w)):
-            dst[:64].copy_(v)
+            dst[:bs].copy_(v)
         # 两组输入的参考输出在原始 retire 模式下生成。
         os.environ['DG_DISPATCH_RETIRE_MODE']='0'
         launch()
@@ -155,20 +190,21 @@ def full(torch,dg,d,c,a,rank,record):
             seed=(i+repeat)%2
             values,reference=inputs[seed]
             for dst,v in zip(views[:4],values):
-                dst[:64].copy_(v)
-            if i==0:
-                d.control.barrier()
-            if c.delay_rank==rank and i%2==0:
-                time.sleep(0.002)
+                dst[:bs].copy_(v)
             t0,t1=torch.npu.Event(enable_timing=True),torch.npu.Event(enable_timing=True)
-            t0.record()
-            launch()
-            t1.record()
-            torch.npu.synchronize()
+            with d.clock.launch(c.id) as (clock,before):
+                before()
+                if c.delay_rank==rank and i%2==0:
+                    deadline=clock['reference_cycle']-clock['offset_cycles']+2_000_000
+                    dg._C._clock_align_sleep_until(deadline,delay)
+                t0.record()
+                launch()
+                t1.record()
+                torch.npu.synchronize()
             torch.testing.assert_close(y.cpu(),reference,rtol=0,atol=0)
             if i>=a.warmups:
-                record(dict(kind='full',iteration=i+repeat*a.samples,seed=seed,us=t0.elapsed_time(t1)*1000))
-    if not (stats.cpu()==16*2*(1+a.warmups+a.samples)).all():
+                record(dict(kind='full',iteration=i+repeat*a.samples,seed=seed,clock=clock,us=t0.elapsed_time(t1)*1000))
+    if not (stats.cpu()==(c.world*bs*TOPK//experts)*2*(1+a.warmups+a.samples)).all():
         raise AssertionError('专家行计数错误')
 
 
@@ -202,17 +238,15 @@ def probe(torch,dg,d,c,a,rank,record,shared):
         if c.world>8:
             buf[INBOX:OUT].zero_()
         if c.meta:
-            buf[META:META+2*MB].zero_()
+            buf[META:META_RX+c.world*LOCAL*META_ROW].zero_()
         if trace or i==-a.warmups:
             buf[OUT:MOCK].zero_()
             buf[PACK:PACK+MB].zero_()
-        barrier()
         clock=d.clock.launch(c.id) if c.world>1 else nullcontext(({},lambda:None))
         with clock as (alignment,before):
             before()
             launch(trace)
             torch.npu.synchronize()
-        barrier()
         data=log.cpu().tolist()
         if any(r[7] for r in data[64:352]):
             raise RuntimeError(f'{c.id} 接收超时或队列错误 {[(k,r[7]) for k,r in enumerate(data) if r[7]]}')
@@ -228,7 +262,13 @@ def probe(torch,dg,d,c,a,rank,record,shared):
                     start=start,us=(max(r[1] for r in active)-start)/1000,
                     metadata_end=max(r[1] for r in data[32:64]),
                     shared_end=max(data[j][1] for j in range(32) if j%16<9),
-                    aiv_end=max(r[2] for r in data[64:96]))
+                    metadata_first=max(r[2] for r in data[32:64]) if c.meta==7 else 0,
+                    metadata_cq=max(r[3] for r in data[32:64]) if c.meta==6 else 0,
+                    aiv_end=max(r[2] for r in data[64:96]),
+                    submit=max(r[3] for r in data[64:96]),
+                    background=max(r[4] for r in data[64:96]),
+                    block0=max(r[5] for r in data[64:96]),
+                    block1=max(r[6] for r in data[64:96]))
         if trace:
             detail['metadata_vf']=data[32:64]
             detail['batches']=[dict(core=b[0],stage=b[1],qp=b[2]+c.world,wqes=b[4],bb=b[5],ticks=data[96+j],
@@ -246,7 +286,8 @@ def main():
     ap.add_argument('--ids',default='')
     ap.add_argument('--builders',type=int,nargs=2,default=(0,2))
     ap.add_argument('--layouts',type=int,nargs=2,default=(2,3))
-    ap.add_argument('--qps',type=int,nargs=2,default=(24,8))
+    ap.add_argument('--qps',type=int,nargs=2)
+    ap.add_argument('--builder',type=int,choices=(0,2,3,4,5,6),default=6)
     ap.add_argument('--background',type=int,default=112)
     ap.add_argument('--rotation',type=int,default=0)
     ap.add_argument('--warmups',type=int,default=10)
@@ -259,9 +300,10 @@ def main():
     ap.add_argument('--output',type=Path)
     ap.add_argument('--run',action='store_true')
     a=ap.parse_args()
-    cases=[replace(c,world=32) if a.world==32 and c.world==64 else c
-           for c in matrix(a.builders,a.layouts,a.background,tuple(a.qps))
-           if (c.world==a.world or (a.world==32 and c.world==64)) and
+    a.experts=a.world*LOCAL if a.world==32 else 384
+    spec=(ep32(a.builder,tuple(a.qps or (18,6))) if a.world==32 else
+          matrix(a.builders,a.layouts,a.background,tuple(a.qps or (24,8))))
+    cases=[c for c in spec if c.world==a.world and
            (not a.groups or c.group in a.groups.split(',')) and (not a.ids or c.id in a.ids.split(','))]
     if not cases or min(a.warmups,a.samples,a.traces)<1:
         ap.error('请检查用例选择和采样次数')
@@ -291,7 +333,7 @@ def main():
     torch.npu.set_device(local)
     a.include=a.include.resolve()
     a.output.mkdir(parents=True,exist_ok=True)
-    shared=torch.full((128*MB,),1,dtype=torch.int8,device='npu')
+    shared=torch.full((224*MB,),1,dtype=torch.int8,device='npu')
     if a.world==1:
         storage=torch.zeros(BYTES,dtype=torch.int8,device='npu')
         handle=dg._C._tilexr_dispatch_buffer(0,[storage.data_ptr()],BYTES,0,str(a.include),0)
@@ -301,7 +343,8 @@ def main():
         cls=MteDomain if a.world==8 else DispatchDomain
         # EP16 默认全走六口，显式指定与 EP64 相同的 24+8 分配。
         ports={'urma_ports':'6+2'} if a.world>8 else {}
-        context=cls(RankInfo(rank,a.world),a.install,a.include,(384,64,6,H,2304,1),a.domain,
+        a.capacity=max([64]+[c.bs for c in cases if c.group=='I'])
+        context=cls(RankInfo(rank,a.world),a.install,a.include,(a.experts,a.capacity,TOPK,H,2304,1),a.domain,
                     a.world>8,clock_align=True,lead_us=a.lead_us,**ports)
     with context as d, (a.output/f'rank{rank:04d}.jsonl').open('x',encoding='utf8',buffering=1) as f:
         # 每节点一个进程预热 JIT 磁盘缓存。I 单独使用完整 MegaMoE 工作区。
@@ -320,7 +363,7 @@ def main():
         for c in sorted(cases,key=lambda item:item.group!='I'):
             def record(row):
                 f.write(json.dumps(dict(rank=rank,case=c.id,**row))+'\n')
-            record(dict(kind='begin',config=asdict(c),rotation=a.rotation,
+            record(dict(kind='begin',config=asdict(c),experts=a.experts,rotation=a.rotation,
                         warmups=a.warmups,samples=a.samples,traces=a.traces))
             if c.group=='I':
                 full(torch,dg,d,c,a,rank,record)

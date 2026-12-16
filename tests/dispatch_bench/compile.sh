@@ -19,7 +19,7 @@ EOF
 #define DEEP_GEMM_COMBINE_TILEXR 1
 #define DEEP_GEMM_COMBINE_URMA_PORT_MODE 8
 #include <deep_gemm/ep64_dispatch/mega_moe.hpp>
-static void __instantiate() { auto p = reinterpret_cast<void*>(&deep_gemm::ep64_dispatch::mega_moe_impl<16,384,1,64,6,5120,2304,true,0,bfloat16_t,false,true,true,2,true,false,false,false,true,true,true,true,true,true,true,6,64,5120,false>); }
+static void __instantiate() { auto p = reinterpret_cast<void*>(&deep_gemm::ep64_dispatch::mega_moe_impl<32,192,1,256,6,5120,2304,true,0,bfloat16_t,false,true,true,2,true,false,false,false,true,true,true,true,true,true,true,6,64,5120,false>); }
 EOF
     fi
     bisheng -O2 --npu-arch=dav-3510 --cce-aicore-only -mllvm -enable-hiipu-vf-loop-unroll \
@@ -29,4 +29,4 @@ EOF
     ld.lld -m aicorelinux -Ttext 0 --no-mmap-output-file "$obj.rel.o" -o "$obj.o" && echo "PASS $label"
 }
 export -f one
-printf '%s\n' w0 w1 w2 w3 r0 r1 r2 | xargs -n1 -P4 bash -c 'one "$1"' _
+printf '%s\n' w0 w1 w2 w3 w4 w5 w6 r0 r1 r2 | xargs -n1 -P4 bash -c 'one "$1"' _

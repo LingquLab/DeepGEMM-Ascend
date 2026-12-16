@@ -548,6 +548,7 @@ static void register_apis(py::module_& m) {
             {w.config.num_ring_rows, hidden}, torch::kBFloat16);
         views["combine_input"] = slice_buffer(b, w.combine_input.offset,
             {(topk + (shared > 0)) * capacity, hidden}, torch::kBFloat16);
+        views["combine_token_major"] = w.combine_sentinel;
         views["source_metadata"] = slice_buffer(b, w.routed.src_metadata.offset,
             {w.config.num_full_pool_rows}, torch::kInt32);
         views["route_weights"] = slice_buffer(b, w.routed.topk_weights.offset,

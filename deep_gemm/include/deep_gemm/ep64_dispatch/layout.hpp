@@ -426,6 +426,13 @@ public:
         next_offset, (combine_sentinel ? 2 : 1) * combine_bank_elems,
         kNumBufferAlignmentBytes};
 
+    // Sentinel routed rows are token-major; shared rows remain one contiguous suffix.
+    constexpr __aicore__ __attribute__((always_inline)) uint64_t get_combine_m_idx(uint64_t slot_idx, uint64_t token_idx) const {
+        if (combine_sentinel and slot_idx < config.num_topk)
+            return token_idx * config.num_topk + slot_idx;
+        return config.get_combine_m_idx(slot_idx, token_idx);
+    }
+
     // Shared Linear2 inputs; Linear1 reads original tokens
     FP8Buffer shared_l2_acts{next_offset, config.num_shared_experts > 0 ? config.num_padded_shared_rows : 0, config.shared_intermediate_hidden};
 

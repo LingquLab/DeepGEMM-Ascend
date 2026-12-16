@@ -59,6 +59,7 @@ def worker(local_rank, args):
             bank_bytes = (topk + shared) * tokens * hidden * 2
             num_banks = 2 if args.sentinel else 1
             banks = buffer[combine_offset:combine_offset + num_banks * bank_bytes].view(torch.bfloat16).reshape(num_banks, topk + shared, tokens, hidden)
+            token_major = bool(state.get('combine_token_major', False))
             if args.sentinel:
                 assert (banks.view(torch.int16) == 0x7fc0).all().item()
             local_routes = torch.tensor(routes[rank], dtype=torch.int64)
@@ -80,7 +81,8 @@ def worker(local_rank, args):
                                + rank * 13 + iteration * 11 + indices) % 31 - 15).to(torch.bfloat16)
                     start = expert * 256
                     state['routed_output'][start:start + len(rows)].copy_(values)
-                    state['source_metadata'][start:start + len(rows)].copy_((source << 24) | (slot * tokens + token))
+                    combine_rows = token * topk + slot if token_major else slot * tokens + token
+                    state['source_metadata'][start:start + len(rows)].copy_((source << 24) | combine_rows)
                     state['prefixes'][expert, :world].copy_(torch.bincount(source.to(torch.int64), minlength=world).cumsum(0).to(torch.int32))
                     expected_cross_host += int(((source // 8) != (rank // 8)).sum())
                 # Set producer-complete controls and already-computed shared output for the active bank.

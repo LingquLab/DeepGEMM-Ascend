@@ -208,7 +208,7 @@ __aicore__ inline uint32_t detect_sentinel_slots(__gm__ bfloat16_t* combine_inpu
     auto results = reinterpret_cast<__ubuf__ uint32_t*>(uint64_t{Scratch::results});
     for (uint32_t slot = 0; slot < Scratch::slots; ++slot) {
         if (!(pending & (1u << slot))) continue;
-        auto row = combine_input + kWorkspace.config.get_combine_m_idx(slot, token) * kWorkspace.config.hidden;
+        auto row = combine_input + kWorkspace.get_combine_m_idx(slot, token) * kWorkspace.config.hidden;
         asc_copy_gm2ub_align(samples + slot * Scratch::packets * kDataBlockBytes / sizeof(uint16_t),
             reinterpret_cast<__gm__ uint16_t*>(row) + 255, Scratch::packets, sizeof(uint16_t), 0, 0, false,
             // 初始化的 Sentinel 可能仍在 dirty cache 中，探测不得丢弃该副本。
@@ -233,7 +233,7 @@ __aicore__ inline void restore_sentinel_slots(__gm__ bfloat16_t* combine_input, 
     auto source = reinterpret_cast<__ubuf__ uint16_t*>(uint64_t{Scratch::restore});
     for (uint32_t slot = 0; slot < Scratch::slots; ++slot) {
         if (!(valid & (1u << slot))) continue;
-        auto row = combine_input + kWorkspace.config.get_combine_m_idx(slot, token) * kWorkspace.config.hidden;
+        auto row = combine_input + kWorkspace.get_combine_m_idx(slot, token) * kWorkspace.config.hidden;
         asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint16_t*>(row) + 255, source,
             Scratch::packets, sizeof(uint16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN, 512, kDataBlockBytes);
     }
@@ -379,7 +379,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
             const uint32_t inputs = valid | (uint32_t{kHasSharedExperts} << kConfig.num_topk);
             for (uint32_t slot = 0; slot < kNumInputs; ++slot) {
                 if (!(inputs & (1u << slot))) continue;
-                rows[num_inputs++] = combine_input + kConfig.get_combine_m_idx(slot, token) * kConfig.hidden;
+                rows[num_inputs++] = combine_input + kWorkspace.get_combine_m_idx(slot, token) * kConfig.hidden;
             }
             const uint64_t reduce_begin = trace.now();
             sentinel_reduce_token<kConfig.hidden>(rows, num_inputs,
@@ -412,7 +412,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 for (uint32_t i = kNumInputs; slot.pending and i -- > 0;) {
                     if ((slot.pending & (1u << i)) and (i == kConfig.num_topk ? state.shared_output_ready : is_route_ready(slot.meta[i]))) {
                         copy_gm_to_ub(ub_reduce_inputs[s].ptr() + static_cast<uint32_t>(asc_popc(slot.valid & ((1u << i) - 1u))) * kConfig.hidden,
-                                      combine_input + kConfig.get_combine_m_idx(i, slot.tok) * kConfig.hidden,
+                                      combine_input + kWorkspace.get_combine_m_idx(i, slot.tok) * kConfig.hidden,
                                       1, kConfig.hidden, kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
                         slot.pending &= ~(1u << i);
                     }
@@ -475,7 +475,7 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 if (not all_routes_valid and topk_slot_idx < kConfig.num_topk and asc_load_dev(kWorkspace.token_dst_metadata.get_ptr(
                         buffer, token_idx * kConfig.num_topk + topk_slot_idx)) == ~uint32_t{0})
                     continue;
-                const auto src = combine_input + kConfig.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden + channel_base;
+                const auto src = combine_input + kWorkspace.get_combine_m_idx(topk_slot_idx, token_idx) * kConfig.hidden + channel_base;
                 copy_gm_to_ub(ub_reduce_inputs[stage_idx].ptr() + num_inputs * num_channels,
                               src, 1, num_channels, num_channels * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_KEEP);
                 ++ num_inputs;
@@ -988,7 +988,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                                 // Store shared output to combine; routed output to the ring
                                 const auto output_base = is_shared ? combine_input : routed_output;
                                 const uint64_t output_m_idx = is_shared ?
-                                    kConfig.get_combine_m_idx(kConfig.num_topk, static_cast<uint64_t>(pool_block_idx) * BLOCK_M) :
+                                    kWorkspace.get_combine_m_idx(kConfig.num_topk, static_cast<uint64_t>(pool_block_idx) * BLOCK_M) :
                                     kConfig.get_ring_m_idx(pool_block_idx);
                                 copy_l0c_to_gm(output_base + output_m_idx * kConfig.hidden + n_block_idx * BLOCK_N + n_idx, l0c_mad, valid_m, MAD_N, kConfig.hidden, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
                             }
@@ -2238,7 +2238,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                           kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
             notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
 
-            const uint64_t combine_m_idx = kConfig.get_combine_m_idx(token_topk_idx % kConfig.num_topk, src_token_idx);
+            const uint64_t combine_m_idx = kWorkspace.get_combine_m_idx(token_topk_idx % kConfig.num_topk, src_token_idx);
 
             // Copy route weights as FP32 bits while DMA runs
             asc_store_dev(kWorkspace.routed.topk_weights.template get_ptr<uint32_t>(buffer, pool_m_idx), static_cast<uint32_t>(token_metadata >> 32));

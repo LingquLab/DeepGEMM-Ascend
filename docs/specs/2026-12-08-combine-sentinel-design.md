@@ -27,14 +27,17 @@ LL0及裁剪模式的代码改造和测试留待后续任务。
 
 ## 3. 接收区与Sentinel
 
-在 `deep_gemm/include/deep_gemm/ep64_dispatch/layout.hpp` 将当前Slot-major `combine_input` 扩展为两个分区。
+在 `deep_gemm/include/deep_gemm/ep64_dispatch/layout.hpp` 使用两个分区，每个分区内Routed按Token-major排列，Shared保留独立连续后缀。
 
 ```text
-combine_input[2][TopK + SharedSlot][MaxTokens][Hidden]
+combine_input[bank] = [ routed[MaxTokens][TopK][Hidden] | shared[MaxTokens][Hidden] ]
 bank = round % 2
-row  = slot * MaxTokens + token
+row  = token * TopK + slot                  // Routed: slot < TopK
+row  = TopK * MaxTokens + token             // Shared: slot == TopK
 byte_offset = bank * bank_bytes + row * Hidden * sizeof(bfloat16_t)
 ```
+
+Workspace的 `get_combine_m_idx()` 统一供Metadata生成、Shared输出和接收消费使用。Shared跨行FIX写入仍以Hidden为行距，Push继续读取Metadata中的目标行号；每个分区的总容量、发送算法及UB流水保持原实现。非Sentinel模式仍使用Slot-major布局。私有stage views通过 `combine_token_major` 告知测试工具实际布局。
 
 发送侧、Shared GMM2直接写入侧和Reduce侧使用同一轮次索引。可沿用现有 `dispatch_epoch` 轮次，实施时核对其发布、读取及初始值，使全部Rank首次调用落入同一分区。Host/JIT的工作区大小、切片和注册长度需与设备布局一致。
 
@@ -68,7 +71,7 @@ Sentinel采样和最终规约的payload读取均使用 `NORMAL_FIRST_VICTIM`，�
 
 ### 5.1 Token批量检测
 
-以单个Token为一次检测任务，根据当前路由确定有效Slot位图。未完成Slot的每个512B Packet尾部按2B采样，每份采样占用32B对齐的UB记录。读完成后，SIMD VF只比较记录低16位，并在有效Packet范围内归约仍含Sentinel的数量；Scalar每个Slot读取一个计数，以零表示该Slot就绪。每个Token内的Slot地址遵循现有Slot-major布局，因此可对各有效Slot分别提交Gather，再集中执行检测。
+以单个Token为一次检测任务，根据当前路由确定有效Slot位图。未完成Slot的每个512B Packet尾部按2B采样，每份采样占用32B对齐的UB记录。读完成后，SIMD VF只比较记录低16位，并在有效Packet范围内归约仍含Sentinel的数量；Scalar每个Slot读取一个计数，以零表示该Slot就绪。当前只调整接收布局为Token-major，仍分别提交各有效Slot的Gather，再集中执行检测；合并TopK探测搬运属于下一步优化。
 
 Packet尾部2B与Sentinel不同表示该512B Packet到达，Slot的20个Packet全部就绪表示该Slot可消费，Token的全部有效TopK Slot就绪且本地Shared输出满足 `kLinear2Ready` 后即可执行Reduce。
 

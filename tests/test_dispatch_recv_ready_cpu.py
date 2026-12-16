@@ -72,6 +72,17 @@ class ReadyReceiveTests(unittest.TestCase):
         with TemporaryDirectory() as directory, self.assertRaises(ValueError):
             export_timings(stamps, [1], Path(directory))
 
+    def test_ddr_and_mte3_split_retains_the_total_drain(self):
+        stamps = np.tile(np.array([1000, 3000, 3200, 3500, 4000]), (1, 32, 1))
+        with TemporaryDirectory() as directory:
+            blocks = export_timings(stamps, [256], Path(directory))
+            core = blocks[0]['cores'][13]
+            self.assertEqual(core['RecvDdrBarrier_us'], .2)
+            self.assertEqual(core['RecvMte3Sync_us'], .3)
+            self.assertEqual(core['RecvDdrBarrier_us'] + core['RecvMte3Sync_us'], .5)
+            trace = json.loads((Path(directory)/'receive.perfetto.json').read_text())
+            self.assertEqual(sum(row.get('ph') == 'X' for row in trace['traceEvents']), 128)
+
 
 if __name__ == '__main__':
     unittest.main()

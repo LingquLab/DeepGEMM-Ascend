@@ -98,14 +98,17 @@ class Args(ct.Structure):
 
 
 def export_timings(times, valid_rows, directory):
-    phases = ('RecvCopyIssue', 'RecvPayloadDrain', 'RecvPublishIssue')
-    if times.shape != (len(valid_rows), 32, 4) or np.any(times <= 0) or np.any(np.diff(times, axis=2) < 0):
+    if times.ndim != 3 or times.shape[:2] != (len(valid_rows), 32) or times.shape[2] not in (4, 5):
+        raise ValueError('expected [block, 32, 4 or 5] timestamps')
+    phases = (('RecvCopyIssue', 'RecvDdrBarrier', 'RecvMte3Sync', 'RecvPublishIssue')
+              if times.shape[2] == 5 else ('RecvCopyIssue', 'RecvPayloadDrain', 'RecvPublishIssue'))
+    if np.any(times <= 0) or np.any(np.diff(times, axis=2) < 0):
         raise ValueError('invalid per-core timestamps')
     events, blocks = [], []
     origin = int(times.min())
     for core in range(32):
         for phase, name in enumerate(phases):
-            events.append(dict(ph='M', name='thread_name', pid=0, tid=core*3+phase,
+            events.append(dict(ph='M', name='thread_name', pid=0, tid=core*len(phases)+phase,
                                args=dict(name=f'group_{core:02d}_AIV1_{name}')))
     for block, valid in enumerate(valid_rows):
         cores = []
@@ -114,7 +117,7 @@ def export_timings(times, valid_rows, directory):
             for phase, name in enumerate(phases):
                 begin, end = map(int, stamps[phase:phase+2])
                 local[name+'_us'] = (end-begin)/1000
-                events.append(dict(ph='X', name=name, pid=0, tid=core*3+phase, cat='post_arrival',
+                events.append(dict(ph='X', name=name, pid=0, tid=core*len(phases)+phase, cat='post_arrival',
                     ts=(begin-origin)/1000, dur=(end-begin)/1000, args=dict(block=block, rows=local['rows'])))
             cores.append(local)
         blocks.append(dict(block=block, valid_m=int(valid), cores=cores))
@@ -135,9 +138,10 @@ def main():
     parser.add_argument('--counts', type=Path, help='JSON integer [source, local_expert] counts; overrides uniform counts')
     parser.add_argument('--warmups', type=int, default=10)
     parser.add_argument('--iterations', type=int, default=30)
+    parser.add_argument('--trace-iterations', type=int, default=1)
     args = parser.parse_args()
-    if args.warmups < 0 or args.iterations < 1:
-        parser.error('warmups must be nonnegative and iterations positive')
+    if args.warmups < 0 or args.iterations < 1 or args.trace_iterations < 1:
+        parser.error('warmups must be nonnegative; iterations and trace-iterations must be positive')
     counts = (json.loads(args.counts.read_text()) if args.counts else
               np.full((args.sources, args.experts), args.rows_per_source, dtype=np.int64))
     case = make_case(counts, args.hidden)
@@ -150,6 +154,9 @@ def main():
     library.dispatch_recv_hidden.restype = ct.c_uint32
     if library.dispatch_recv_hidden() != args.hidden:
         raise ValueError('hidden differs from compiled kernel; rebuild the artifact')
+    library.dispatch_recv_timing_columns.restype = ct.c_uint32
+    if library.dispatch_recv_timing_columns() != 5:
+        raise ValueError('timing layout differs from compiled kernel; rebuild the artifact')
     library.dispatch_recv_open.argtypes = (ct.c_char_p, ct.POINTER(ct.c_void_p))
     library.dispatch_recv_launch.argtypes = (ct.c_void_p, ct.c_uint64, ct.POINTER(Args), ct.c_int)
     library.dispatch_recv_close.argtypes = (ct.c_void_p,)
@@ -167,7 +174,7 @@ def main():
         weights = torch.empty((len(rows), 256), dtype=torch.int32, device=device)
         metadata = torch.empty_like(weights)
         progress = torch.empty(len(rows)*4+8, dtype=torch.int32, device=device)
-        times = torch.zeros((len(rows), 32, 4), dtype=torch.int64, device=device)
+        times = torch.zeros((len(rows), 32, 5), dtype=torch.int64, device=device)
         launch_args = Args(*(tensor.data_ptr() for tensor in
             (inbox, mapping, rows, x, sf, weights, metadata, progress, times)),
             len(rows), case['packets'], case['capacity'], 6)
@@ -193,11 +200,16 @@ def main():
                 raise AssertionError('expected 32 publishers (8 per shard) and untouched progress guards')
         measured = sample_launch(launch, prepare=prepare, after_launch=validate,
                                  warmups=args.warmups, iterations=args.iterations)
-        prepare()
-        launch(traced=1)
-        torch.npu.synchronize()
-        validate()
-        blocks = export_timings(times.cpu().numpy(), case['valid_rows'], args.output)
+        traces = []
+        for index in range(args.trace_iterations):
+            prepare()
+            launch(traced=1)
+            torch.npu.synchronize()
+            validate()
+            destination = args.output if args.trace_iterations == 1 else args.output / f'trace{index+1:04d}'
+            destination.mkdir(exist_ok=True)
+            blocks = export_timings(times.cpu().numpy(), case['valid_rows'], destination)
+            traces.append(dict(iteration=index+1, directory=destination.name, blocks=blocks))
         result = dict(benchmark='single_npu_post_arrival', device=args.device, hidden=args.hidden,
                       artifacts={name: hashlib.sha256((args.build_dir / name).read_bytes()).hexdigest()
                                  for name in ('kernel.o', 'host.so')},
@@ -206,11 +218,12 @@ def main():
                       valid_rows=case['valid_rows'].tolist(), payload_bytes=case['payload_bytes'],
                       correctness='PASS', measurement=measured,
                       distribution_us=distribution([s['duration_us'] for s in measured['samples']]),
-                      trace_blocks=blocks, semantics=dict(
+                      trace_blocks=traces[0]['blocks'], trace_samples=traces, semantics=dict(
                           input='Prefilled local GM inbox; same allocation reused; cache state is not forced cold.',
                           excluded='URMA, arrival polling, count/prefix and row-map construction, scheduler, AIC/GMM.',
                           included='Address resolution, X/SF staging, route stores, sharded progress atomics and final MTE3 drain.',
-                          timing='Stream event measures untraced kernel; four cycle stamps per block/core from a separate trace launch.',
+                          timing='Stream event measures untraced kernel; five cycle stamps per block/core from separate trace launches.',
+                          drain='DdrBarrier and Mte3Sync are consecutive parts of the previous PayloadDrain span.',
                           publication='Per-core trace ends at atomic submission; stream event includes final retirement.',
                           comparison='Microbenchmark of matching copy primitives, not a replacement for fused-kernel validation.'))
         (args.output / 'result.json').write_text(json.dumps(result, indent=2))

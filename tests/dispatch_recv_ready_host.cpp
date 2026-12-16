@@ -14,6 +14,7 @@ static_assert(sizeof(Args) == 88 && offsetof(Args, blocks) == 72);
 }
 
 extern "C" uint32_t dispatch_recv_hidden() { return DISPATCH_RECV_HIDDEN; }
+extern "C" uint32_t dispatch_recv_timing_columns() { return 5; }
 extern "C" int dispatch_recv_open(const char* path, void** result) {
     if (!path || !result) return -1;
     *result = nullptr;

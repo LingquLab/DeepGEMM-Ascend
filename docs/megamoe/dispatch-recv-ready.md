@@ -32,11 +32,11 @@ python3 tests/megamoe_dispatch_recv_ready.py \
 
 默认10轮预热、30轮正式 stream-event 采样。inbox、专家前缀、行映射和参考在计时外准备。每轮重置输出与进度后，只计选定 kernel；逐字节校验 X/scale、路由权重/来源、无效行毒值和进度保护区均在 event 外。每个 block 必须有32个发布者，每个分片计数为8，包括没有有效行可搬的核。
 
-正式采样不读细分时间戳；额外运行一次 trace kernel，记录每个 block、每个 AIV1 的四个边界：开始处理、搬运提交结束、已有的 payload 排空结束、完成计数提交结束。生成：
+正式采样不读细分时间戳；额外运行 trace kernel，记录每个 block、每个 AIV1 的五个边界：开始处理、搬运提交结束、DDR barrier 结束、MTE3 同步结束、完成计数提交结束。新增读钟将原 payload drain 拆成 `RecvDdrBarrier` 和 `RecvMte3Sync`，同步顺序不变。默认采集一次，`--trace-iterations 30` 可重复采集并逐轮校验，分别保存到 trace0001 等目录。生成：
 
 - `result.json`：每轮正式耗时、Min/P50/P95/P99/Max、参数、校验结果和每核分段耗时。
-- `receive.perfetto.json`：可在 Perfetto 打开的 copy issue、payload drain、publish issue 时间线。
-- `core_cycles.npy`：原始 `[block, 32, 4]` cycle，系统计数频率为1GHz。
+- `receive.perfetto.json`：可在 Perfetto 打开的 copy issue、DDR barrier、MTE3 sync、publish issue 时间线。
+- `core_cycles.npy`：原始 `[block, 32, 5]` cycle，系统计数频率为1GHz；离线导出仍接受此前的四列记录。Host 与设备对象需同时重建，启动时检查新布局版本。
 
 copy issue 段包含行映射读取、地址计算、UB credit 等待、X/scale 的 DMA 提交和路由写入。每核 trace 最后边界是原子操作提交，完整 stream event 还包含 kernel 结束前的 MTE3 排空，不能把二者当作同一个完成口径。
 

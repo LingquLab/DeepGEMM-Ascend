@@ -8,6 +8,14 @@ from pathlib import Path
 
 import numpy as np
 
+MODES = ('strided', 'contiguous', 'batch4', 'batch8')
+OWNER_ROWS = (1, 8, 4, 8)
+
+
+def owned_rows(valid, core, owner_rows=1):
+    return [m for start in range(core * owner_rows, valid, 32 * owner_rows)
+            for m in range(start, min(start + owner_rows, valid))]
+
 
 def make_case(counts, hidden=5120, topk=6):
     """Build source/expert/packet layout and the receiver's logical row permutation on CPU."""
@@ -97,15 +105,16 @@ class Args(ct.Structure):
                     (name, ct.c_uint32) for name in ('blocks', 'packets', 'capacity', 'topk')]
 
 
-def export_timings(times, valid_rows, directory):
-    if times.ndim != 3 or times.shape[:2] != (len(valid_rows), 32) or times.shape[2] not in (4, 5):
-        raise ValueError('expected [block, 32, 4 or 5] timestamps')
+def export_timings(times, valid_rows, directory, owner_rows=1):
+    if times.ndim != 3 or times.shape[:2] != (len(valid_rows), 32) or times.shape[2] not in (4, 5, 8):
+        raise ValueError('expected [block, 32, 4, 5 or 8] timing records')
     phases = (('RecvCopyIssue', 'RecvDdrBarrier', 'RecvMte3Sync', 'RecvPublishIssue')
-              if times.shape[2] == 5 else ('RecvCopyIssue', 'RecvPayloadDrain', 'RecvPublishIssue'))
-    if np.any(times <= 0) or np.any(np.diff(times, axis=2) < 0):
+              if times.shape[2] >= 5 else ('RecvCopyIssue', 'RecvPayloadDrain', 'RecvPublishIssue'))
+    clocks = times[..., :len(phases)+1]
+    if np.any(clocks <= 0) or np.any(np.diff(clocks, axis=2) < 0):
         raise ValueError('invalid per-core timestamps')
     events, blocks = [], []
-    origin = int(times.min())
+    origin = int(clocks.min())
     for core in range(32):
         for phase, name in enumerate(phases):
             events.append(dict(ph='M', name='thread_name', pid=0, tid=core*len(phases)+phase,
@@ -113,7 +122,12 @@ def export_timings(times, valid_rows, directory):
     for block, valid in enumerate(valid_rows):
         cores = []
         for core, stamps in enumerate(times[block]):
-            local = dict(core=core, rows=len(range(core, int(valid), 32)))
+            local = dict(core=core, rows=len(owned_rows(int(valid), core, owner_rows)))
+            if times.shape[2] == 8:
+                rows, groups, batched = map(int, stamps[5:8])
+                if rows != local['rows'] or not 0 <= batched <= rows or not 0 <= groups <= rows or bool(groups) != bool(rows):
+                    raise ValueError(f'core {core}: invalid work counters')
+                local.update(copy_groups=groups, batched_rows=batched)
             for phase, name in enumerate(phases):
                 begin, end = map(int, stamps[phase:phase+2])
                 local[name+'_us'] = (end-begin)/1000
@@ -139,8 +153,11 @@ def main():
     parser.add_argument('--warmups', type=int, default=10)
     parser.add_argument('--iterations', type=int, default=30)
     parser.add_argument('--trace-iterations', type=int, default=1)
+    parser.add_argument('--mode', choices=MODES, default='strided')
+    parser.add_argument('--graph-repeats', type=int, default=0,
+                        help='Additionally time a captured sequence of N kernels and report per-kernel duration')
     args = parser.parse_args()
-    if args.warmups < 0 or args.iterations < 1 or args.trace_iterations < 1:
+    if args.warmups < 0 or args.iterations < 1 or args.trace_iterations < 1 or not 0 <= args.graph_repeats <= 1000:
         parser.error('warmups must be nonnegative; iterations and trace-iterations must be positive')
     counts = (json.loads(args.counts.read_text()) if args.counts else
               np.full((args.sources, args.experts), args.rows_per_source, dtype=np.int64))
@@ -155,12 +172,13 @@ def main():
     if library.dispatch_recv_hidden() != args.hidden:
         raise ValueError('hidden differs from compiled kernel; rebuild the artifact')
     library.dispatch_recv_timing_columns.restype = ct.c_uint32
-    if library.dispatch_recv_timing_columns() != 5:
+    if library.dispatch_recv_timing_columns() != 8:
         raise ValueError('timing layout differs from compiled kernel; rebuild the artifact')
     library.dispatch_recv_open.argtypes = (ct.c_char_p, ct.POINTER(ct.c_void_p))
-    library.dispatch_recv_launch.argtypes = (ct.c_void_p, ct.c_uint64, ct.POINTER(Args), ct.c_int)
+    library.dispatch_recv_launch.argtypes = (ct.c_void_p, ct.c_uint64, ct.POINTER(Args), ct.c_int, ct.c_int)
     library.dispatch_recv_close.argtypes = (ct.c_void_p,)
     context = ct.c_void_p()
+    graph = None
     def check(status):
         if status: raise RuntimeError(f'Dispatch receive ACL status {status}')
     check(library.dispatch_recv_open(str((args.build_dir / 'kernel.o').resolve()).encode(), ct.byref(context)))
@@ -174,7 +192,8 @@ def main():
         weights = torch.empty((len(rows), 256), dtype=torch.int32, device=device)
         metadata = torch.empty_like(weights)
         progress = torch.empty(len(rows)*4+8, dtype=torch.int32, device=device)
-        times = torch.zeros((len(rows), 32, 5), dtype=torch.int64, device=device)
+        times = torch.zeros((len(rows), 32, 8), dtype=torch.int64, device=device)
+        mode = MODES.index(args.mode)
         launch_args = Args(*(tensor.data_ptr() for tensor in
             (inbox, mapping, rows, x, sf, weights, metadata, progress, times)),
             len(rows), case['packets'], case['capacity'], 6)
@@ -187,8 +206,8 @@ def main():
             metadata.fill_(-559038737)
         def launch(_context=None, traced=0):
             check(library.dispatch_recv_launch(context, torch.npu.current_stream().npu_stream,
-                                               ct.byref(launch_args), traced))
-        def validate(_context=None, _result=None):
+                                               ct.byref(launch_args), traced, mode))
+        def validate(_context=None, _result=None, publishers=8):
             for tensor, key, dtype in ((x, 'expected_x', np.uint8), (sf, 'expected_sf', np.uint8),
                                        (weights, 'expected_weights', np.uint32),
                                        (metadata, 'expected_metadata', np.uint32)):
@@ -196,10 +215,24 @@ def main():
                 if not np.array_equal(actual, case[key]):
                     raise AssertionError(f'post-arrival {key} mismatch, including padding')
             counters = progress.cpu().numpy()
-            if not np.all(counters[:len(rows)*4] == 8) or counters[len(rows)*4:].any():
-                raise AssertionError('expected 32 publishers (8 per shard) and untouched progress guards')
+            if not np.all(counters[:len(rows)*4] == publishers) or counters[len(rows)*4:].any():
+                raise AssertionError(f'expected {publishers} contributions per shard and untouched progress guards')
         measured = sample_launch(launch, prepare=prepare, after_launch=validate,
                                  warmups=args.warmups, iterations=args.iterations)
+        graph_measurement = None
+        graph_distribution = None
+        if args.graph_repeats:
+            prepare()
+            torch.npu.synchronize()
+            graph = torch.npu.NPUGraph()
+            with torch.npu.graph(graph):
+                for _ in range(args.graph_repeats):
+                    launch()
+            graph_measurement = sample_launch(lambda _: graph.replay(), prepare=prepare,
+                after_launch=lambda context, result: validate(context, result, 8 * args.graph_repeats),
+                warmups=args.warmups, iterations=args.iterations)
+            graph_distribution = distribution([s['duration_us'] / args.graph_repeats
+                                               for s in graph_measurement['samples']])
         traces = []
         for index in range(args.trace_iterations):
             prepare()
@@ -208,9 +241,10 @@ def main():
             validate()
             destination = args.output if args.trace_iterations == 1 else args.output / f'trace{index+1:04d}'
             destination.mkdir(exist_ok=True)
-            blocks = export_timings(times.cpu().numpy(), case['valid_rows'], destination)
+            blocks = export_timings(times.cpu().numpy(), case['valid_rows'], destination, OWNER_ROWS[mode])
             traces.append(dict(iteration=index+1, directory=destination.name, blocks=blocks))
-        result = dict(benchmark='single_npu_post_arrival', device=args.device, hidden=args.hidden,
+        result = dict(benchmark='single_npu_post_arrival', mode=args.mode, owner_rows=OWNER_ROWS[mode],
+                      device=args.device, hidden=args.hidden,
                       artifacts={name: hashlib.sha256((args.build_dir / name).read_bytes()).hexdigest()
                                  for name in ('kernel.o', 'host.so')},
                       torch_version=torch.__version__, torch_npu_version=torch_npu.__version__,
@@ -218,11 +252,13 @@ def main():
                       valid_rows=case['valid_rows'].tolist(), payload_bytes=case['payload_bytes'],
                       correctness='PASS', measurement=measured,
                       distribution_us=distribution([s['duration_us'] for s in measured['samples']]),
+                      graph_repeats=args.graph_repeats, graph_measurement=graph_measurement,
+                      graph_distribution_us_per_kernel=graph_distribution,
                       trace_blocks=traces[0]['blocks'], trace_samples=traces, semantics=dict(
                           input='Prefilled local GM inbox; same allocation reused; cache state is not forced cold.',
                           excluded='URMA, arrival polling, count/prefix and row-map construction, scheduler, AIC/GMM.',
                           included='Address resolution, X/SF staging, route stores, sharded progress atomics and final MTE3 drain.',
-                          timing='Stream event measures untraced kernel; five cycle stamps per block/core from separate trace launches.',
+                          timing='Stream event measures untraced kernel; five cycle stamps plus rows/groups/batched_rows counters from separate trace launches.',
                           drain='DdrBarrier and Mte3Sync are consecutive parts of the previous PayloadDrain span.',
                           publication='Per-core trace ends at atomic submission; stream event includes final retirement.',
                           comparison='Microbenchmark of matching copy primitives, not a replacement for fused-kernel validation.'))
@@ -230,6 +266,7 @@ def main():
         print(json.dumps(result['distribution_us'], indent=2))
     finally:
         torch.npu.synchronize()
+        graph = None  # Release captured function references before unloading the binary.
         check(library.dispatch_recv_close(context))
 
 

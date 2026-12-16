@@ -6,7 +6,7 @@ import unittest
 
 import numpy as np
 
-from megamoe_dispatch_recv_ready import Args, export_timings, make_case
+from megamoe_dispatch_recv_ready import Args, export_timings, make_case, owned_rows
 
 
 class ReadyReceiveTests(unittest.TestCase):
@@ -82,6 +82,24 @@ class ReadyReceiveTests(unittest.TestCase):
             self.assertEqual(core['RecvDdrBarrier_us'] + core['RecvMte3Sync_us'], .5)
             trace = json.loads((Path(directory)/'receive.perfetto.json').read_text())
             self.assertEqual(sum(row.get('ph') == 'X' for row in trace['traceEvents']), 128)
+
+    def test_contiguous_task_ownership_covers_full_and_tail_blocks(self):
+        for valid in (1, 3, 16, 24, 128, 255, 256):
+            for owner in (1, 4, 8):
+                assigned = [row for core in range(32) for row in owned_rows(valid, core, owner)]
+                self.assertEqual(sorted(assigned), list(range(valid)))
+        self.assertEqual(owned_rows(256, 13, 8), list(range(104, 112)))
+        self.assertEqual(owned_rows(256, 13), [13, 45, 77, 109, 141, 173, 205, 237])
+
+    def test_batch_trace_reports_actual_copy_groups_and_rejects_lost_rows(self):
+        stamps = np.tile(np.array([1000, 3000, 3200, 3500, 4000, 8, 1, 8]), (1, 32, 1))
+        with TemporaryDirectory() as directory:
+            blocks = export_timings(stamps, [256], Path(directory), owner_rows=8)
+            core = blocks[0]['cores'][13]
+            self.assertEqual((core['rows'], core['copy_groups'], core['batched_rows']), (8, 1, 8))
+        stamps[0, 13, 5] = 7
+        with TemporaryDirectory() as directory, self.assertRaisesRegex(ValueError, 'work counters'):
+            export_timings(stamps, [256], Path(directory), owner_rows=8)
 
 
 if __name__ == '__main__':

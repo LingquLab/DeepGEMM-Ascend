@@ -20,6 +20,19 @@ python3 tests/megamoe_dispatch_recv_ready.py \
 
 默认配置为16个模拟来源，每来源向一个本地专家贡献16行，组成一个256行 block；这是单卡内存中的模拟来源，不创建16个进程。每个 packet 占84480字节：16×5120字节 X，加16×160字节 scale。隐藏维度在构建时固定，运行参数必须匹配；输出和构建目录必须尚不存在。
 
+`--mode` 选择接收策略，四种策略使用相同输入、输出布局和32核完成发布协议：
+
+| 模式 | 每核的行归属 | 搬运粒度 |
+| --- | --- | --- |
+| `strided`（默认） | `core, core+32, ...` | 逐行 |
+| `contiguous` | 连续8行为一任务，任务按32核轮转 | 仍逐行，用于隔离任务归属的影响 |
+| `batch4` | 连续4行为一任务 | 同一packet内连续源行最多4行合并 |
+| `batch8` | 连续8行为一任务 | 同一packet内连续源行最多8行合并 |
+
+多packet并行通过静态任务归属实现，无中心抢任务队列。目标行不来自同一packet、来源slot不连续、遇到尾包或UB容量不足时缩小实际批量。X和scale分别进行二维DMA；scale在UB中保留对齐行步长。H5120下批量版本使用两个UB槽。短block可能减少活跃搬运核数，但所有32核仍贡献完成计数。结果记录实际行数、copy groups和batched rows，以核对批量路径是否生效。
+
+例如 `--mode batch8 --trace-iterations 30 --graph-repeats 50` 另外采集设备执行图：一次图包含50次未打点kernel，正式样本除以50得到每kernel平均耗时，以减小主机提交间隙的影响。每次图重放前清输出和计数，结束后校验各分片计数为 `8×50`。`graph_distribution_us_per_kernel` 与普通单次launch的 `distribution_us` 分开保存；图内重复使用同一输入，不代表真实到达时延或完整融合算子性能。
+
 `--counts counts.json` 可以代替均匀行数参数，文件内容是 `[source][local_expert]` 的非负整数矩阵。例如以下四个模拟来源向两个专家贡献不同的行数，并包含空专家来源和不足16行的尾包：
 
 ```json
@@ -36,7 +49,7 @@ python3 tests/megamoe_dispatch_recv_ready.py \
 
 - `result.json`：每轮正式耗时、Min/P50/P95/P99/Max、参数、校验结果和每核分段耗时。
 - `receive.perfetto.json`：可在 Perfetto 打开的 copy issue、DDR barrier、MTE3 sync、publish issue 时间线。
-- `core_cycles.npy`：原始 `[block, 32, 5]` cycle，系统计数频率为1GHz；离线导出仍接受此前的四列记录。Host 与设备对象需同时重建，启动时检查新布局版本。
+- `core_cycles.npy`：原始 `[block, 32, 8]` 记录，前5列是1GHz cycle，后3列为实际行数、搬运组数、批量处理行数；离线导出仍接受此前的四列/五列记录。Host 与设备对象需同时重建，启动时检查新布局版本。
 
 copy issue 段包含行映射读取、地址计算、UB credit 等待、X/scale 的 DMA 提交和路由写入。每核 trace 最后边界是原子操作提交，完整 stream event 还包含 kernel 结束前的 MTE3 排空，不能把二者当作同一个完成口径。
 

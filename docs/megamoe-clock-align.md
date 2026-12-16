@@ -1,114 +1,68 @@
-# MegaMoE 算子前时钟对齐
+# MegaMoE 时钟、timer 与阶段 trace
 
-保持原生 MegaMoE kernel、打点位置和 v4 timer，提供可选的设备时钟校准和定时放行。分步脚本的完整用法、32p性能和原始样本见 [MegaMoE 使用及性能 README](megamoe/README.md)。本PR保留默认关闭，需要显式开启：
+先按[运行主指南](megamoe/README.md)在clock/timer关闭时完成正确性和收尾检查，再启用本页功能。本页说明如何采集与解释结果，不提供历史性能数据。
 
-```bash
-bash scripts/pull_and_run_megamoe_ep64.sh --timer 1 --clock-align 1
-```
+## 三类开关
 
-调用路径为入口脚本 → 集群 runner → `tests/test_mega_moe.py` → `fp8_fp4_mega_moe`。时钟对齐覆盖融合算子的性能采样、正确性主调用和 timer 采集。普通启动可用 `--clock-align 0` 关闭对齐。默认测试配置仍为 H/I=5120/2304、E384、top6、共享专家1、balanced、low-latency、FP8输入/FP4 routed权重/BF16输出。
+| 功能 | Worker参数 | 含义 |
+| --- | --- | --- |
+| 时钟对齐 | `--clock-align 1 --align-mode at-first` | 跨rank校准并在launch前定时放行；默认关闭 |
+| 融合timer | `--timer-dir <dir>` | 导出当前版本的设备内打点；集群runner对应`--timer 1` |
+| 正式采样 | `--measure-timer --samples-dir <dir>` | 额外执行采样，timer可保持关闭；不是三轮功能检查 |
+| Combine包络 | `--measure-combine` | 需full/no-dispatch、timer与measure-timer；记录内部时间包络 |
+| 阶段trace | `--dispatch-phase-dir <dir>` | TileXR可采集阶段信息；集群runner对应`--dispatch-phase-trace` |
 
-## 对齐位置与通信分步测试
+当前timer协议为11，见[Host解码器](../deep_gemm/mega/timer.py)和[设备协议](../deep_gemm/include/deep_gemm/mega_moe_timer.hpp)。Host扩展、JIT头文件、buffer与解码器须匹配；旧格式不能按当前布局直接解释。
 
-`--clock-align` 保持 `0/1`，默认 `0` 关闭全部对齐。`--align-mode` 仅选择位置，默认 `at-first`；开启后仍使用跨 rank 校准与 sleep-until-tick，不用普通 barrier 代替设备时钟对齐。
+## 对齐位置
 
-| `--align-mode` | 每轮被测调用链的对齐位置 |
-| --- | --- |
-| `dispatch` | 仅 dispatch API 之前 |
-| `combine` | 仅 combine API 之前 |
-| `dispatch-combine` | dispatch、combine 各自之前 |
-| `every` | 暂不支持，入口禁用；不启用、不测试，等待用户明确开放 |
-| `at-first` | 第一个被测 step 之前一次；下一轮重新计数 |
+TileXR七种模式均为一次融合launch，clock开启时只接受`at-first`。原生full/no-dispatch同样只有一个融合边界，不能在内部Dispatch/GMM/Combine之间插入Python barrier。
 
-目标 step 不存在时不会执行对齐，也不会自动改为首步对齐。例如 combine-only 的 `at-first` 对齐 combine，`dispatch` 则没有对齐位置。`--clock-align 0` 时，可用align-mode不产生校准、sleep或额外对齐事件；every仍不接受。
+原生DeepEP分步入口还接受`dispatch`、`combine`和`dispatch-combine`，分别在选中的API前定时放行；目标step不存在时不会自动改为首步。`every`明确禁用，不启用、不测试。
 
-`--op-mode full` 是原有融合链路，默认行为保持不变。它只有一个 `mega_moe_impl` launch边界，开启对齐时只接受`at-first`，在该launch前对齐。不能通过Python参数在融合kernel内插入dispatch/combine阶段屏障。
+对齐使用设备mailbox采样估计各卡到rank0的时钟偏移，再选择共同reference和放行tick。默认提前量为200000微秒，可显式传`--clock-align-lead-us`。普通Host barrier只汇合进度，不能代替设备时钟校准。release时间戳极差也不能单独证明物理时钟精度。
 
-其他 op-mode 使用 DeepEP-Ascend 的独立 `EPBuffer` API，要求当前 `deep_ep` 提供该接口：
+native使用HCCL控制；TileXR复用同域Host bootstrap交换校准标量，不另建HCCL/Gloo进程组。各rank须按相同顺序调用校准和控制交换。
 
-| `--op-mode` | 正式采样的 step |
-| --- | --- |
-| `dispatch` | dispatch |
-| `combine` | combine；提前在采样外做一次 dispatch，准备 handle 与 BF16 模拟输入 |
-| `dispatch-combine` | dispatch → combine；按新接收布局准备模拟专家输出，不执行 GEMM/SwiGLU |
-| `baseline` | dispatch → routed Linear1 → routed SwiGLU/量化 → routed Linear2 → shared Linear1 → shared SwiGLU/量化 → shared Linear2 → combine |
+## 给已通过的TileXR用例增加采集
 
-shared 分支仅在配置启用 shared expert 时存在。非融合模式当前使用 BF16 输出，不支持融合 kernel 的 timer/measure-timer 或 RMSNorm。通信模式使用可验证的源 token 编码，检查接收的 expert/token、完整 payload，以及 combine 归并结果；baseline 模式仅采样，结果标记为 `NOT_CHECKED`，不据此声称完整模型正确性通过。
-
-示例：在两台已确认空闲的宿主机上分别使用八张卡，以下命令由第一台主机执行：
+以下是在[主指南](megamoe/README.md)既有worker参数后追加的选项；两端须同步修改，结果写入新的目录：
 
 ```bash
-# 仅测 dispatch，并在 dispatch 前对齐。
-bash scripts/pull_and_run_megamoe_ep64.sh \
-  --hosts '<node0-ip>' '<node1-ip>' --num-processes 8 \
-  --op-mode dispatch --clock-align 1 --align-mode dispatch
+# 对齐，保持timer关闭。
+--clock-align 1 --align-mode at-first --clock-align-lead-us 200000
 
-# 仅测 combine；准备阶段 dispatch 不计时、不对齐。
-bash scripts/pull_and_run_megamoe_ep64.sh \
-  --hosts '<node0-ip>' '<node1-ip>' --num-processes 8 \
-  --op-mode combine --clock-align 1 --align-mode combine
+# 独立timer trace。
+--timer-dir /path/to/results/timer/node$RANK
 
-# 通信两步各自对齐，或把 clock-align 改为 0 做关闭对照。
-bash scripts/pull_and_run_megamoe_ep64.sh \
-  --hosts '<node0-ip>' '<node1-ip>' --num-processes 8 \
-  --op-mode dispatch-combine --clock-align 1 --align-mode dispatch-combine
+# 正式stream-event采样，timer关闭。
+--measure-timer --samples-dir /path/to/results/events/node$RANK
 
-# 完整非融合调用链，每轮首个被测step前对齐。
-bash scripts/pull_and_run_megamoe_ep64.sh \
-  --hosts '<node0-ip>' '<node1-ip>' --num-processes 8 \
-  --op-mode baseline --clock-align 1 --align-mode at-first
+# full/no-dispatch内部Combine包络。
+--timer-dir /path/to/results/combine-trace/node$RANK --measure-timer --measure-combine
+
+# 独立阶段trace。
+--dispatch-phase-dir /path/to/results/phase/node$RANK
 ```
 
-分步测试先完成一次不对齐的编译/准备与通信校验，再做10轮预热和30轮正式采样。使用当前 NPU stream 的 event 包围各 API；起始 event 排在 sleep 之后，步骤间的类型转换、校准和等待不计入单步区间。API 内部的分桶、分配、搬运、归并及可能的 Host 提交间隙仍属于该区间；它不等于纯网络传输时间或只包含 kernel 的 PMU 时间。
+这些是参数片段，不是独立命令。`--timer-warmups`默认10，只控制timer trace的准备次数；正式采样当前采用10次预热和30次记录，定义见[采样实现](../tests/megamoe_tilexr_measure.py)。`--profile-timer`是另一条profiling路径，当前TileXR统一入口拒绝，不与这些开关混用。
 
-每 rank 输出 `rankXXXX_steps.json`，保存逐轮 step 耗时、对齐位置和 release 元数据。`selected_step_sum_us` 是本 rank 所选 step 耗时之和，排除 step 间准备与对齐，不是整条链的墙钟耗时。集群 `step_distributions.json` 按相同 iteration 汇总各 step 的最小/最大耗时及 rank 极差，并核对每个对齐 step 的跨 rank reference。默认 full 模式继续使用原有 PMU/timer 输出。
+集群模式须显式提供`--hosts`和环境文件，避免误用runner内的默认机器清单。`scripts/launch_megamoe_ep64.sh`可能选择固定部署wrapper；需要保证普通入口时直接使用`scripts/run_megamoe_ep64.py`，并先检查其`--help`。
 
-DeepEP-Ascend 的 Ascend EP API 在当前 stream 执行，因此可以等待同一 stream 上的定时放行。测试其他 DeepEP 后端前应重新核实通信 stream 的依赖关系；不能把该分步结果解释成 MegaMoE 融合 kernel 或 TileXR 内部通信的耗时。固定命令格式的受限部署不接受新增模式，应使用支持参数透传的普通宿主机入口。
+## 计时边界与输出
 
-## 放行位置与时间映射
+JIT、输入准备、Host控制、clock校准、定时等待和正确性核对放在选中launch的测量区间外。裁剪模式仍可能在区间外执行full准备、恢复控制字或组合参考；这些准备不能冒充被测阶段。
 
-独立的 HCCL SymmBuffer mailbox 用于校准，采用64组四时间戳样本中的有效最小RTT估计本卡到rank0偏移。所有rank使用共同reference，将放行时刻取整到rank0的1ms tick。默认预留200000 μs，可通过 `--clock-align-lead-us` 调整。
+| 记录 | 能说明什么 | 不能直接说明什么 |
+| --- | --- | --- |
+| NPU stream event | 选中launch/API的设备stream区间 | 纯网络payload时间、整条程序墙钟耗时 |
+| 原生GM timer | kernel内实际记录的事件及等待 | 不经边界核对的独立算子耗时 |
+| Combine envelope | combine issue到输出同步的包络 | 单纯传输时间或独立DeepEP Combine API耗时 |
+| MTE phase | 原生GM timer事件投影 | 与URMA细分phase同粒度的硬件测量 |
+| URMA phase | 特定设备细分事件 | 所有网络传输的统一完成时间 |
 
-native 在JIT编译完成后调用 `before_launch`。回调先等待当前stream上的输入准备和timer清零完成，执行校准，再在当前stream排队sleep-until-tick，紧接融合launch。JIT冷编译及timer清零不会落在定时放行之后。组内所有rank必须以相同顺序调用；校准超时或错过deadline会报错，不把失效对齐当作成功。
+保留每rank全部正式样本、timer/clock状态、端口配置、缓存策略及统计口径。汇总同一iteration的rank最大值或极差，不直接相减未校准的不同卡时钟，不把并行lane耗时相加，也不挑峰值或静默删除慢样本。
 
-沿用原 `allocate_timer(device)`、原生v4缓冲布局及逐事件GM打点。测试helper在每次timer-on调用前清零原buffer；timer-off传None，仍走原无打点编译特化。设备端timer不作修改。
+独立准备窗口、不同算法、控制通信、端口、L2策略或timer状态的数据不能直接计算加速比。若实际输出带宽，还须记录真实发送payload、有效字节数、参与卡/peer/方向及完成边界；input大小和注册容量不能代替实际传输字节。
 
-CSV保留本地cycle，JSON根据校准偏移映射到共同rank0 tick参考系，并保存offset、估计误差界和release记录。校准后release时间戳极差不能直接解释成物理跨卡时钟精度。未开启clock时，trace保持原rank-relative坐标。
-
-## 性能采样与统计
-
-原 `--timer 1` 保留10次准备及第11次trace导出。显式追加 `--measure-timer` 后，再做10轮采样预热和30轮正式PMU采样：
-
-```bash
-bash scripts/pull_and_run_megamoe_ep64.sh \
-  --timer 1 --measure-timer --clock-align 0
-bash scripts/pull_and_run_megamoe_ep64.sh \
-  --timer 1 --measure-timer --clock-align 1
-```
-
-两组固定相同timer、输入、机器、barrier、L2 flush和PMU设置，仅切换clock；建议按off/on/on/off交叉运行，保留所有慢样本。timer=0同样支持 `--measure-timer` 和独立clock开关。PMU只选择 `mega_moe_impl` 的完整task duration，包含原timer尾部flush，排除校准、sleep及host等待；这不是含提前等待的端到端耗时。
-
-每rank原始数据写入 `rankXXXX_msprof.csv`，正式采样的clock元数据写入 `rankXXXX_clock_samples.json`。`kernel_distributions.json` 保存同轮所有rank的max-min极差、最慢rank及全rank样本分布，包含min/max/P50/P95。开启clock时逐轮核对所有rank的reference一致。BS是每rank token数，总BS为其乘实际EP数。
-
-### 融合 combine 的时间分布
-
-显式追加 `--measure-combine` 可保存原生 timer 的逐轮 combine 记录；它默认关闭，支持 `--op-mode full` 或 `no-dispatch`，均需 `--timer 1 --measure-timer`。原生 kernel、打点和当前 v4 缓冲布局保持不变。采样只读取每个 lane 的少量首末计数，避免每轮将完整约204MiB的timer缓冲复制到Host。
-
-```bash
-bash scripts/pull_and_run_megamoe_ep64.sh \
-  --op-mode full --timer 1 --measure-timer --measure-combine \
-  --clock-align 1 --align-mode at-first
-```
-
-`rankXXXX_combine_samples.json` 保存30轮正式记录及对齐信息。主指标 `combine_envelope_us` 从本 rank 最早的 combine push/reduce issue 开始，到最晚的 AIV output-sync 结束；它覆盖流水中等待、归并和输出排空，也可能包含重叠计算。各事件族另存首末跨度和活跃 lane 数，不将并行 AIV 耗时相加。计时版本、计数溢出、缺失事件或非法时间范围会报错。
-
-集群 `combine_distributions.json` 按相同 iteration 汇总各 rank 的极差、最慢 rank 和全部样本分布。这是融合路径中的时间包络，不能等同于独立 DeepEP combine API 的 stream-event 区间或纯网络传输时间。full 的 PMU 采样沿用 `bench_msprof` 的默认 L2 flush/同步配置，分步模式当前不额外 flush L2；跨模式比较时应同时注明 timer、缓存和计时边界，不能直接据此计算加速比。
-
-## EP64 部署
-
-180 部署对远端 worker 使用固定命令格式。所有 rank 从同一 Git 快照的 `tests/ep64-clock-align.default` 读取默认值，本PR当前为 `0`，保留默认关闭约定；开启对齐需使用匹配的 `1` 测试快照。在测试 checkout 运行 `bash scripts/launch_megamoe_ep64.sh --timer 1 --routing balanced` 即可。该部署使用 LL 模式、200000 微秒提前量和原生 timer；自定义提前量与额外的 `--measure-timer` 采样需使用支持这些参数的部署。
-
-本分支保留 URMA V5 的 timer v4、tile tag 和物理核轨道；校准只改变 JSON 的时间坐标，CSV 仍保留本地 cycle。
-历史 v3 部署与本分支不能混用 timer buffer 或解码器，更新时须使用同版本的扩展、JIT 头文件和 Python 模块。
-
-`--op-mode no-dispatch` 保留 full 融合实现，计时外准备真实 routed 输入并恢复每轮就绪状态，仅去掉 metadata dispatch 和远端输入 pull。容量、输出校验及计时边界见 [no-dispatch 说明](megamoe/README.md#no-dispatch-的准备与限制)。
+对齐失效、事件缺失、计数溢出、trace非法或清理未确认的窗口应保留为失败诊断，不计作性能验收。Host bootstrap的socket收发超时不等于整个collective的统一截止时间，外层运行器仍需设置有界退出和记录首错。

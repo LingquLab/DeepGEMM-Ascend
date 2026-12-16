@@ -1,40 +1,44 @@
-# EP64 URMA WRITE Dispatch
+# 原生 EP64 URMA WRITE Dispatch
 
-TileXR 双机16卡实验的中文主说明、启动方式和未通过状态见 [TileXR 通信域 Dispatch](tilexr-dispatch.md)。下文保留原迁移来源的原生 EP64 Hcomm 使用说明，不代表 TileXR 路径已经通过验证。
+这是原生HCCL/Hcomm路径的专用入口，与[TileXR通信域入口](tilexr-dispatch.md)区分使用。首次跑通8P/16P请先看[主指南](megamoe/README.md)，不要为了复用参数在较小world上强制此配置。
 
-`SymmBuffer(..., dispatch_urma_write=True)` enables source-initiated writes for the Dispatch stage of low-latency MegaMoE. Create the owner collectively on all 64 ranks. Views created with `base=owner` inherit its Dispatch mode. Use `low_latency=True`, Combine MTE and no POD Union mapping for this mode. The default buffer still uses the regular MTE Dispatch path.
+## 前提
 
-## Run the balanced Flash case
+原生`SymmBuffer(..., dispatch_urma_write=True)`要求64 rank，8机各8卡、低延迟、无POD Union映射。owner由全部rank共同创建，`base=owner`的view继承Dispatch配置。HCCL rank graph需提供所需的跨rank UBC_CTP连接；Combine先使用MTE。
 
-Use eight Ascend 950 hosts with eight cards per host and the same installed build and CANN environment. The HCCL rank graph must provide a UBC_CTP link from each rank to every other rank for the URMA run. Activate the Python and CANN environments before starting the workers.
+所有节点使用同一源码、Host扩展和CANN环境。先确认64张目标卡空闲并持锁，设置有界超时；只停止和清理本轮资源。该路径不由16P的MTE Dispatch功能抽样证明已通过。
 
-The test script starts eight local processes. Set `WORLD_SIZE=8` and set `RANK` to the node index from 0 to 7. Set the same reachable `MASTER_ADDR` and unused `MASTER_PORT` on all eight hosts. Use the correct HCCL data network for each host.
+## Worker命令
 
-From the repository root, define the same workload on each host.
+以下为Linux Bash命令。`WORLD_SIZE=8`表示节点数，各机的`RANK`依次为0–7；主节点地址、端口和模型配置一致，输出目录按节点区分：
 
 ```bash
 export WORLD_SIZE=8
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-# Set RANK, MASTER_ADDR, MASTER_PORT and OUTPUT_DIR for this deployment.
+export RANK=0                       # 其他机器依次改为1..7
+export MASTER_ADDR='<node0-ip>'
+export MASTER_PORT=26901
+OUTPUT_DIR=/path/to/results/native-urma-dispatch/node$RANK
 
-flash=(--num-processes 8 --hidden 5120 --intermediate-hidden 2304
-       --num-experts 384 --num-topk 6 --num-shared-experts 1
-       --num-tokens 1024 --num-max-tokens-per-rank 1024
-       --activation-clamp 10 --routing balanced --low-latency 1
-       --combine-policy mte --out-dtype bfloat16 --clock-align 0
-       --skip-baseline --num-correctness-tests 3)
+flash=(--comm-backend hccl --num-processes 8
+  --hidden 5120 --intermediate-hidden 2304 --num-experts 384
+  --num-topk 6 --num-shared-experts 1 --num-tokens 1024
+  --num-max-tokens-per-rank 1024 --activation-clamp 10
+  --routing balanced --low-latency 1 --combine-policy mte
+  --out-dtype bfloat16 --clock-align 0 --op-mode full
+  --skip-baseline --skip-prof --num-correctness-tests 3)
+
+python3 tests/test_mega_moe.py "${flash[@]}" --dispatch-urma-write \
+  --samples-dir "$OUTPUT_DIR"
 ```
 
-Start the MTE run on all eight hosts and let it finish. Then start the URMA run on all eight hosts. Keep each run's output in a fresh directory.
+该专用分支保留同输入的MTE参考检查；`--skip-baseline`跳过外部DeepEP参考，不代表跳过此处MTE对照。不能将该语义推广到普通原生full的`--skip-baseline`。
 
-```bash
-python tests/test_mega_moe.py "${flash[@]}" --samples-dir "$OUTPUT_DIR/mte"
-python tests/test_mega_moe.py "${flash[@]}" --dispatch-urma-write \
-    --samples-dir "$OUTPUT_DIR/urma" --dispatch-phase-dir "$OUTPUT_DIR/urma-phase"
-```
+当前集群runner会拒绝非TileXR后端的`--dispatch-urma-write`；本页使用直接worker入口。需要支持脚本内的模型、buffer或trace参数时，先核对[`tests/test_mega_moe.py`](../tests/test_mega_moe.py)和[`csrc/backends/hccl.hpp`](../csrc/backends/hccl.hpp)。
 
-The fixture generates inputs and weights with fixed seeds. The balanced routing sends 16 rows from each source rank to each expert, so every local expert receives 1024 rows. On each rank, the URMA run also executes fused MTE using the same activations, weights and routes. It checks the BF16 output bit for bit and checks expert counts for both input seeds. `--skip-baseline` skips the external DeepEP reference. The fused MTE checks still run.
+## 正确性与阶段记录
 
-Each mode uses 10 warmups and 30 uninstrumented measurements with the benchmark's cold L2 configuration. The logged kernel time is the largest per-rank mean across 64 ranks. Per-launch CSV files are written under `case001_bs1024_shared1/rankNNNN_msprof.csv` within the selected samples directory.
+核对全部64 rank的输出、expert counts、重复输入、改变输入、实际执行的URMA路径以及收尾状态。更换源码、端点或路由后重新验证，不复用历史性能数据作为资格证明。
 
-`--dispatch-phase-dir` saves a separate instrumented URMA launch as `case001_bs1024_shared1/rankNNNN_dispatch_phase.npy`. These files contain the rank-local int64 phase records. They use a different format from the existing MegaMoE timer. Keep `--timer-dir` and `--profile-timer` for runs using the regular path. The URMA phase capture is optional and does not enter the performance measurements.
+显式增加`--dispatch-phase-dir /path/to/results/phase/node$RANK`可保存独立阶段记录。该格式与融合timer不同，不和旧解码器或`--profile-timer`混用；采集命令和测量窗口应分别保存。计时边界及比较约束见[计时指南](megamoe-clock-align.md)。
+
+一次阶段trace、建链成功或MTE输出匹配都不能独立证明完整URMA吞吐、稳定性和资源回收。失败时关联首个设备错误及实际binary，不将后续barrier/同步超时直接当成kernel根因。

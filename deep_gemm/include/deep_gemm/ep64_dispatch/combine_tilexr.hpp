@@ -8,11 +8,13 @@
 #include <tilexr/comm/udma/device/api.h>
 
 namespace deep_gemm::ep64_dispatch::tilexr_combine {
-constexpr uint32_t kWqeBytes = 64, kBatchRows = 64;
+constexpr uint32_t kWqeBytes = 64, kBatchRows = 64, kMaxRanks = 64;
 constexpr PipeEvent<PIPE_MTE3, PIPE_S> kWqeDone{6};
 constexpr PipeEvent<PIPE_S, PIPE_MTE3> kWqeReady{6};
+constexpr PipeEvent<PIPE_MTE2, PIPE_S> kPeerCacheLoad{2};
 struct State {
-    uint32_t head, committed_head, start_head, completions, completed, sq_depth, cq_depth;
+    uint32_t head, committed_head, start_head, completions, completed, sq_depth, cq_depth, pad;
+    TileXRPeerCacheEntry peers[kMaxRanks];
 };
 
 // Register-resident TileXR CQ drain handle so UB can be reused by combine_reduce
@@ -50,45 +52,66 @@ struct DrainState {
 };
 
 class Jetty {
-    __gm__ TileXRChannel* peers_;
     __gm__ TileXR::UDMAInfo* info_;
     __gm__ TileXR::UDMAWQCtx* queue_;
     __gm__ TileXR::UDMACQCtx* cq_;
     __ubuf__ uint8_t* scratch_;
+    uint64_t sq_buf_, sq_head_addr_, sq_wqe_cnt_addr_, sq_db_addr_, local_token_hi_;
     uint32_t rank_, qp_, stage_head_;
 public:
     __ubuf__ State* state;
     uint32_t num_written_wqes = 0;
     __aicore__ Jetty(__ubuf__ State* s, __ubuf__ uint8_t* scratch, __gm__ TileXRChannel* peers,
-                     uint32_t rank, uint32_t core, uint32_t ranks, uint32_t port_mode): peers_(peers), scratch_(scratch), rank_(rank),
-                     qp_(peers[0].qp + ::deep_gemm::urma::tilexr_combine_qp_slot(core, rank, ranks, port_mode)), state(s) {
+                     uint32_t rank, uint32_t core, uint32_t ranks, uint32_t port_mode): scratch_(scratch), rank_(rank), state(s) {
+        assert(ranks <= kMaxRanks);
+        const uint32_t slot = ::deep_gemm::urma::tilexr_combine_qp_slot(core, rank, ranks, port_mode);
+        qp_ = peers[0].qp + slot;
         info_ = reinterpret_cast<__gm__ TileXR::UDMAInfo*>(peers[0].info);
+        const auto peer_cache = reinterpret_cast<__gm__ uint8_t*>(
+            peers[0].peer_cache + static_cast<uint64_t>(slot) * kMaxRanks * sizeof(TileXRPeerCacheEntry));
+        const uint32_t peer_bytes = ranks * static_cast<uint32_t>(sizeof(TileXRPeerCacheEntry));
+        copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(state->peers), peer_cache, 1, peer_bytes, peer_bytes,
+                      asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+        notify<PIPE_MTE2, PIPE_S>(kPeerCacheLoad);
         // shared-QP域同一qp的所有peer共享物理SQ/CQ；选任一非self条目读取队列。
         queue_ = TileXR::UDMAGetWQCtx(info_, rank == 0 ? 1 : 0, qp_);
         cq_ = TileXR::UDMAGetSCQCtx(info_, rank == 0 ? 1 : 0, qp_);
+        sq_buf_ = queue_->bufAddr;
+        sq_head_addr_ = queue_->headAddr;
+        sq_wqe_cnt_addr_ = queue_->wqeCntAddr;
+        sq_db_addr_ = queue_->dbAddr;
+        local_token_hi_ = static_cast<uint64_t>(queue_->localTokenId) << 32;
         TileXR::UDMADeviceQueueState device;
-        state->head = state->committed_head = state->start_head = device.Load(queue_->headAddr);
+        state->head = state->committed_head = state->start_head = device.Load(sq_head_addr_);
         state->completions = state->completed = device.Load(cq_->tailAddr);
         state->sq_depth = queue_->depth;
         state->cq_depth = cq_->depth;
+        assert((state->sq_depth & (state->sq_depth - 1U)) == 0U);
+        wait<PIPE_MTE2, PIPE_S>(kPeerCacheLoad);
+        asc_sync_data_barrier(DSB_UB);
         notify<PIPE_MTE3, PIPE_S>(kWqeDone);
     }
-    __aicore__ bool has_peer(uint32_t peer) const { return peer / 8 != rank_ / 8 && peers_[peer].bytes != 0; }
+    __aicore__ bool has_peer(uint32_t peer) const { return state->peers[peer].bytes != 0; }
     __aicore__ void begin_stage(uint32_t head) {
         wait<PIPE_MTE3, PIPE_S>(kWqeDone);
         stage_head_ = head;
         num_written_wqes = 0;
     }
     __aicore__ uint32_t write_at(uint32_t head, uint32_t peer, uint64_t offset, __gm__ const void* src, uint32_t bytes) {
-        assert(has_peer(peer) && offset <= peers_[peer].bytes && bytes <= peers_[peer].bytes - offset);
+        const auto& entry = state->peers[peer];
+        assert(entry.bytes != 0 && offset <= entry.bytes && bytes <= entry.bytes - offset);
         assert(num_written_wqes < kBatchRows);
-        auto wqe = scratch_ + num_written_wqes * kWqeBytes;
-        TileXR::UDMAClearWqeScratch(wqe, kWqeBytes);
-        TileXR::UDMAFillSqeCtx<TileXR::UDMAOpcode::WRITE>(reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe),
-            reinterpret_cast<__gm__ uint8_t*>(peers_[peer].remote_base + offset),
-            TileXR::UDMAGetRemoteMemInfo(info_, peer, qp_), head, 0U);
-        TileXR::UDMAFillSgeCtx(reinterpret_cast<__ubuf__ TileXR::UDMASgeCtx*>(wqe + sizeof(TileXR::UDMASqeCtx)),
-            bytes, reinterpret_cast<__gm__ uint8_t*>(const_cast<__gm__ void*>(src)), queue_->localTokenId);
+        auto wqe = reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + num_written_wqes * kWqeBytes);
+        const uint32_t slot_idx = head & (state->sq_depth - 1U);
+        const uint64_t owner = static_cast<uint64_t>((head & state->sq_depth) == 0U) << 31;
+        wqe[0] = entry.word0_base | owner | slot_idx;
+        wqe[1] = entry.word1;
+        wqe[2] = entry.eid[0];
+        wqe[3] = entry.eid[1];
+        wqe[4] = entry.token_value;
+        wqe[5] = entry.remote_base + offset;
+        wqe[6] = local_token_hi_ | static_cast<uint64_t>(bytes);
+        wqe[7] = reinterpret_cast<uint64_t>(src);
         ++num_written_wqes;
         return head + 1;
     }
@@ -96,43 +119,30 @@ public:
     __aicore__ void mark_ready(bool final) {
         // All data precedes the first ready. Fence both ends of the ready
         // burst and request one completion at the SQ frontier.
-        constexpr uint32_t ordered_fence = TileXR::TILEXR_UDMA_SQE_FLAG_STRONG_ORDER | 0x04U | 0x08U;
+        constexpr uint64_t ordered_fence = TileXR::TILEXR_UDMA_SQE_FLAG_STRONG_ORDER | 0x04U | 0x08U;
         assert(num_written_wqes > 0);
-        auto last = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(scratch_ + (num_written_wqes - 1) * kWqeBytes);
-        last->flag = ordered_fence | (final ? TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION : 0U);
+        auto last = reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + (num_written_wqes - 1) * kWqeBytes);
+        const uint64_t flag = ordered_fence | (final ? TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION : 0U);
+        last[0] = (last[0] & ~(0xffULL << 16)) | (flag << 16);
         if (final) ++state->completions;
     }
     __aicore__ void checkpoint_last_write() {
         assert(num_written_wqes > 0);
-        auto last = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(scratch_ + (num_written_wqes - 1) * kWqeBytes);
-        last->flag = TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
+        auto last = reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + (num_written_wqes - 1) * kWqeBytes);
+        last[0] = (last[0] & ~(0xffULL << 16)) | (static_cast<uint64_t>(TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION) << 16);
         ++state->completions;
-    }
-    // Append one hardware-validated fencing NOP WQE (opcode 0x11) to retire prior unsignaled WRITEs.
-    __aicore__ uint32_t append_checkpoint_nop(uint32_t head) {
-        assert(num_written_wqes <= kBatchRows);
-        auto wqe = scratch_ + num_written_wqes * kWqeBytes;
-        TileXR::UDMAClearWqeScratch(wqe, kWqeBytes);
-        auto sqe = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe);
-        sqe->sqeBbIdx = head % state->sq_depth;
-        sqe->opcode = 0x11U;
-        sqe->flag = TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION | 0x0DU;
-        sqe->owner = ((head / state->sq_depth) & 1U) == 0U ? 1U : 0U;
-        ++num_written_wqes;
-        ++state->completions;
-        return head + 1;
     }
     __aicore__ void flush_stage() {
         asc_sync_data_barrier(DSB_UB);
         notify<PIPE_S, PIPE_MTE3>(kWqeReady);
         wait<PIPE_S, PIPE_MTE3>(kWqeReady);
-        const uint32_t slot = stage_head_ % state->sq_depth;
+        const uint32_t slot = stage_head_ & (state->sq_depth - 1U);
         const uint32_t first = min(num_written_wqes, state->sq_depth - slot);
-        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(queue_->bufAddr + uint64_t{slot} * kWqeBytes),
+        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq_buf_ + uint64_t{slot} * kWqeBytes),
             scratch_, 1, first * kWqeBytes, static_cast<asc_store_l2_cache_mode>(12), first * kWqeBytes, first * kWqeBytes);
         if (first != num_written_wqes) {
             const auto bytes = (num_written_wqes - first) * kWqeBytes;
-            asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(queue_->bufAddr), scratch_ + first * kWqeBytes,
+            asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq_buf_), scratch_ + first * kWqeBytes,
                 1, bytes, static_cast<asc_store_l2_cache_mode>(12), bytes, bytes);
         }
         notify<PIPE_MTE3, PIPE_S>(kWqeDone);
@@ -141,9 +151,9 @@ public:
     __aicore__ void commit() {
         if (state->head == state->committed_head) return;
         TileXR::UDMADeviceQueueState device;
-        device.Store(queue_->headAddr, state->head);
-        device.Store(queue_->wqeCntAddr, state->completions);
-        TileXR::UDMARingDoorbell(state->head, queue_);
+        device.Store(sq_head_addr_, state->head);
+        device.Store(sq_wqe_cnt_addr_, state->completions);
+        st_dev(state->head, reinterpret_cast<__gm__ uint32_t*>(sq_db_addr_), 0);
         state->committed_head = state->head;
     }
     __aicore__ uint32_t poll() {

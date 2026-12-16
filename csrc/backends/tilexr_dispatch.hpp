@@ -1,7 +1,9 @@
 #pragma once
 // Copyright (c) 2026, DeepGEMM Ascend contributors.
 // 临时Dispatch适配桥：只查询TileXR持有的域和UDMA信息，不创建HCCL域。
+#include <array>
 #include <dlfcn.h>
+#include <unordered_map>
 #include <deep_gemm/ep64_dispatch/tilexr_channel.hpp>
 #include "tilexr_topology.hpp"
 namespace deep_gemm {
@@ -61,27 +63,66 @@ static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, 
     struct RemoteMemory { bool valid; uint32_t jetty:2; uint8_t hint; uint32_t tpn, tid, token, len; uint64_t addr, eid; };
     Info info{};
     DJ_ACL_CHECK(aclrtMemcpy(&info, sizeof(info), args->udma, sizeof(info), ACL_MEMCPY_DEVICE_TO_HOST));
-    DJ_HOST_ASSERT(info.count >= world + 32 and info.mem != 0);
+    constexpr uint32_t num_shared_qps = 32;
+    constexpr uint32_t max_ranks = 64;
+    DJ_HOST_ASSERT(world <= max_ranks and info.count >= num_shared_qps and info.mem != 0);
     int32_t device_idx;
     DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
     const auto options = torch::TensorOptions().dtype(torch::kInt8).device(c10::Device(c10::DeviceType::PrivateUse1, device_idx));
     DJ_ACL_CHECK(aclrtMemset(reinterpret_cast<void*>(peers[rank]), bytes, 0, bytes));
     py::dict result;
     result["peers"] = peers;
-    // Dispatch and Combine share the per-core SQ in program order.
+    // Dispatch and Combine share the 32 per-core QPs [0..31] in program order.
+    // Pre-pack all (slot, peer) WQE header fields once on host so device Jetty loads them via one MTE2 DMA.
+    std::vector<RemoteMemory> remote_table(static_cast<size_t>(world) * info.count);
+    DJ_ACL_CHECK(aclrtMemcpy(remote_table.data(), remote_table.size() * sizeof(RemoteMemory),
+                             reinterpret_cast<void*>(info.mem), remote_table.size() * sizeof(RemoteMemory),
+                             ACL_MEMCPY_DEVICE_TO_HOST));
+    std::unordered_map<uint64_t, std::array<uint64_t, 2>> eid_cache;
+    std::vector<ep64_dispatch::TileXRPeerCacheEntry> host_peer_cache(static_cast<size_t>(num_shared_qps) * max_ranks,
+                                                                     ep64_dispatch::TileXRPeerCacheEntry{});
+    for (uint32_t slot = 0; slot < num_shared_qps; ++slot) {
+        for (uint32_t peer = 0; peer < world; ++peer) {
+            if (peer / 8 == rank / 8)
+                continue;
+            const auto& remote = remote_table[static_cast<size_t>(peer) * info.count + slot];
+            DJ_HOST_ASSERT(remote.addr != 0 and bytes + payload_offset <= remote.len and remote.eid != 0);
+            auto it = eid_cache.find(remote.eid);
+            if (it == eid_cache.end()) {
+                std::array<uint64_t, 2> eid{};
+                DJ_ACL_CHECK(aclrtMemcpy(eid.data(), sizeof(eid), reinterpret_cast<void*>(remote.eid),
+                                         sizeof(eid), ACL_MEMCPY_DEVICE_TO_HOST));
+                it = eid_cache.emplace(remote.eid, eid).first;
+            }
+            auto& entry = host_peer_cache[static_cast<size_t>(slot) * max_ranks + peer];
+            entry.word0_base = (static_cast<uint64_t>(remote.valid ? 1U : 0U) << 28) |
+                               (static_cast<uint64_t>(remote.jetty & 3U) << 29) |
+                               (static_cast<uint64_t>(remote.hint) << 32) |
+                               (3ULL << 40);  // TileXR::UDMAOpcode::WRITE
+            entry.word1 = static_cast<uint64_t>(remote.tpn & 0xFFFFFFU) | (1ULL << 24) |
+                          (static_cast<uint64_t>(remote.tid & 0xFFFFFU) << 32);
+            entry.eid[0] = it->second[0];
+            entry.eid[1] = it->second[1];
+            entry.token_value = static_cast<uint64_t>(remote.token);
+            entry.remote_base = remote.addr + payload_offset;
+            entry.bytes = bytes;
+        }
+    }
+    auto peer_cache = torch::empty({static_cast<int64_t>(host_peer_cache.size() * sizeof(ep64_dispatch::TileXRPeerCacheEntry))}, options);
+    DJ_ACL_CHECK(aclrtMemcpy(peer_cache.data_ptr(), peer_cache.nbytes(), host_peer_cache.data(),
+                             peer_cache.nbytes(), ACL_MEMCPY_HOST_TO_DEVICE));
     std::vector<ep64_dispatch::TileXRChannel> combine;
     for (uint32_t peer = 0; peer < world; ++peer) {
-        RemoteMemory remote{};
-        if (peer != rank) {
-            const auto ptr = reinterpret_cast<void*>(info.mem + (peer * info.count + world) * sizeof(RemoteMemory));
-            DJ_ACL_CHECK(aclrtMemcpy(&remote, sizeof(remote), ptr, sizeof(remote), ACL_MEMCPY_DEVICE_TO_HOST));
+        const auto& remote = remote_table[static_cast<size_t>(peer) * info.count];
+        if (peer != rank)
             DJ_HOST_ASSERT(remote.addr != 0 and bytes + payload_offset <= remote.len);
-        }
-        combine.push_back({reinterpret_cast<uint64_t>(args->udma), remote.addr + payload_offset, bytes, peer, world});
+        combine.push_back({reinterpret_cast<uint64_t>(args->udma), peer != rank ? remote.addr + payload_offset : 0ULL,
+                           bytes, reinterpret_cast<uint64_t>(peer_cache.data_ptr()), peer, 0U});
     }
     auto combine_descriptors = torch::empty({static_cast<int64_t>(combine.size() * sizeof(ep64_dispatch::TileXRChannel))}, options);
     DJ_ACL_CHECK(aclrtMemcpy(combine_descriptors.data_ptr(), combine_descriptors.nbytes(), combine.data(),
                             combine_descriptors.nbytes(), ACL_MEMCPY_HOST_TO_DEVICE));
+    result["peer_cache"] = peer_cache;
     result["combine_descriptors"] = combine_descriptors;
     result["channels"] = combine_descriptors;
     result["descriptors"] = combine_descriptors;

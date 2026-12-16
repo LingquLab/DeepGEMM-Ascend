@@ -2166,7 +2166,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     static_assert(kLowLatency);
     constexpr uint32_t state_addr = aligned(ub_push_token.offset(num_push_stages), uint32_t{32});
     constexpr uint32_t wqe_addr = aligned(state_addr + uint32_t{sizeof(tilexr_combine::State)}, uint32_t{64});
-    static_assert(wqe_addr + (tilexr_combine::kBatchRows + 1) * tilexr_combine::kWqeBytes <= kPushUBEnd);
+    static_assert(wqe_addr + tilexr_combine::kBatchRows * tilexr_combine::kWqeBytes <= kPushUBEnd);
     auto jetty_state = reinterpret_cast<__ubuf__ tilexr_combine::State*>(uint64_t{state_addr});
     tilexr_combine::Jetty jetty(jetty_state, reinterpret_cast<__ubuf__ uint8_t*>(uint64_t{wqe_addr}),
         reinterpret_cast<__gm__ TileXRChannel*>(sym_buffer.dispatch_batched_write_channels), rank_idx, core_idx,
@@ -2178,30 +2178,15 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     const uint32_t batch_rows = num_tokens > 256 ? 32u : tilexr_combine::kBatchRows;
     const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
     uint32_t initial_urma_head = jetty_state->head;
-    uint32_t num_nop_wqes = 0;
-    bool has_unsignaled = false;
     DispatchCursor dispatch{core_idx};
     const auto retire_urma = [&]() __aicore__ {
         comm::wait_until([&]() __aicore__ { return jetty.poll() == jetty_state->completions; },
                          [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
         jetty_state->start_head = jetty_state->head;
     };
-    const auto submit_urma = [&](bool signal = false) __aicore__ {
-        if (jetty.num_written_wqes == 0 and (not signal or not has_unsignaled)) return;
-        if (signal) {
-            // Single-batch Combine reuses last WRITE for CQE; multi-batch unsignaled windows append one fencing NOP.
-            if (jetty.num_written_wqes > 0 and not has_unsignaled) {
-                jetty.checkpoint_last_write();
-            } else {
-                if (jetty.num_written_wqes == 0)
-                    jetty.begin_stage(jetty_state->head);
-                jetty_state->head = jetty.append_checkpoint_nop(jetty_state->head);
-                ++num_nop_wqes;
-            }
-            has_unsignaled = false;
-        } else {
-            has_unsignaled = true;
-        }
+    const auto submit_urma = [&]() __aicore__ {
+        if (jetty.num_written_wqes == 0) return;
+        jetty.checkpoint_last_write();
         jetty.flush_stage();
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
         wait<PIPE_MTE3, PIPE_S>(kCommDone);
@@ -3157,7 +3142,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 buffer, kRunGmm ? layout::kLinear2Ready : layout::kDispatched, num_shared_m_blocks + push.pool_block_idx,
                 kRunGmm ? kConfig.get_num_linear2_n_blocks() : kNumAICores)) {
 #if DEEP_GEMM_COMBINE_TILEXR
-            if (jetty.num_written_wqes >= overlap_rows) submit_urma(false);
+            if (jetty.num_written_wqes >= overlap_rows) submit_urma();
 #endif
             return;
         }
@@ -3185,17 +3170,15 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if (jetty.has_peer(dst_rank_idx)) {
                 if (jetty.num_written_wqes == 0) {
                     if (jetty_state->head - jetty_state->start_head + batch_rows + 4 >= jetty_state->sq_depth or
-                        jetty_state->completions - jetty_state->completed + 1 >= jetty_state->cq_depth) {
-                        submit_urma(true);
+                        jetty_state->completions - jetty_state->completed + batch_rows >= jetty_state->cq_depth)
                         retire_urma();
-                    }
                     jetty.begin_stage(jetty_state->head);
                 }
                 const uint64_t dst_offset = kWorkspace.combine_input.offset +
                     (active_bank_elems + uint64_t{combine_m_idx} * kConfig.hidden) * sizeof(bfloat16_t);
                 jetty_state->head = jetty.write_at(jetty_state->head, dst_rank_idx, dst_offset, src,
                                                   kConfig.hidden * sizeof(bfloat16_t));
-                if (jetty.num_written_wqes == min(batch_rows, jetty_state->sq_depth - 4)) submit_urma(false);
+                if (jetty.num_written_wqes == min(batch_rows, jetty_state->sq_depth - 4)) submit_urma();
                 continue;
             }
 #endif
@@ -3228,7 +3211,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 (push.pool_block_idx % kNumCompletionMBlocks == 0 or (not kLowLatency and push.pool_block_idx == num_routed_m_blocks))) {
                 const uint64_t sync_begin = trace.now();
 #if DEEP_GEMM_COMBINE_TILEXR
-                submit_urma(true);
+                submit_urma();
                 retire_urma();
 #endif
                 publish_block_progress(layout::kCombineSent, num_shared_m_blocks + push.pool_block_idx - 1);
@@ -3489,13 +3472,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #endif
     if constexpr (not kRunCombine) {
 #if DEEP_GEMM_DISPATCH_TILEXR
-        submit_urma(true);
+        submit_urma();
         retire_urma();
         jetty.close();
         if constexpr (kRunDispatch)
             trace.end(PhaseEvent::DispatchWriteDeferredDrain, drain_begin, core_idx);
 #if DEEP_GEMM_COMBINE_TILEXR
-        asc_store_dev(sym_buffer.combine_urma_rows + core_idx, jetty_state->committed_head - initial_urma_head - num_nop_wqes);
+        asc_store_dev(sym_buffer.combine_urma_rows + core_idx, jetty_state->committed_head - initial_urma_head);
 #endif
 #endif
         comm::wait_until([&]() __aicore__ {
@@ -3506,10 +3489,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     }
 #if DEEP_GEMM_DISPATCH_TILEXR
     if constexpr (kSentinel) {
-        submit_urma(true);
+        submit_urma();
         jetty.close();
 #if DEEP_GEMM_COMBINE_TILEXR
-        asc_store_dev(sym_buffer.combine_urma_rows + core_idx, jetty_state->committed_head - initial_urma_head - num_nop_wqes);
+        asc_store_dev(sym_buffer.combine_urma_rows + core_idx, jetty_state->committed_head - initial_urma_head);
 #endif
         // Drain issued shared Linear2 tasks before MTE3 drain so AIV0 leaves the quiet-phase gate immediately.
         while (epi.phase != sched::BlockPhase::kDone and
@@ -3535,13 +3518,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         asc_sync_data_barrier(DSB_DDR);
         return;
     }
-    submit_urma(true);
+    submit_urma();
     retire_urma();
     jetty.close();
     if constexpr (kRunDispatch)
         trace.end(PhaseEvent::DispatchWriteDeferredDrain, drain_begin, core_idx);
 #if DEEP_GEMM_COMBINE_TILEXR
-    asc_store_dev(sym_buffer.combine_urma_rows + core_idx, jetty_state->committed_head - initial_urma_head - num_nop_wqes);
+    asc_store_dev(sym_buffer.combine_urma_rows + core_idx, jetty_state->committed_head - initial_urma_head);
 #endif
 #endif
     if constexpr (kSentinel) {

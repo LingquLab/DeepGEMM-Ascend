@@ -1431,19 +1431,15 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         jetty_state->start_head = jetty_state->head;
     };
     const auto submit_urma = [&](bool signal = false) __aicore__ {
+#if DEEP_GEMM_COMBINE_TILEXR
+        (void)signal;
+        if (jetty.num_written_wqes == 0)
+            return;
+        jetty.checkpoint_last_write();
+#else
         if (jetty.num_written_wqes == 0 and (not signal or not has_unsignaled))
             return;
         if (signal) {
-#if DEEP_GEMM_COMBINE_TILEXR
-            if (jetty.num_written_wqes > 0 and not has_unsignaled) {
-                jetty.checkpoint_last_write();
-            } else {
-                if (jetty.num_written_wqes == 0)
-                    jetty.begin_stage(jetty_state->head);
-                jetty_state->head = jetty.append_checkpoint_nop(jetty_state->head);
-                ++num_nop_wqes;
-            }
-#else
             if (jetty.num_written_wqes > 0 and not lag_enabled and not has_unsignaled) {
                 jetty.checkpoint_last_write();
             } else {
@@ -1454,11 +1450,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 if constexpr (kConfig.num_ranks > 1)
                     ++num_nop_wqes;
             }
-#endif
             has_unsignaled = false;
         } else {
             has_unsignaled = true;
         }
+#endif
         jetty.flush_stage();
         // 等 WQE DMA 完成，再敲 doorbell。单独的槽信用留给下一批 begin_stage。
         notify<PIPE_MTE3, PIPE_S>(kCommDone);

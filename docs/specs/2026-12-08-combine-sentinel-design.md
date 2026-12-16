@@ -53,7 +53,7 @@ Packet 0                    Packet 1                           Packet 19
 
 Sentinel采样和最终规约的payload读取均使用 `NORMAL_FIRST_VICTIM`，保留可能尚未写回内存的缓存数据。CANN 9.2.1、Ascend 950上的无发送方对照中，Host `fill_` 及全量初始化检查通过后，`NOTALLOC_DROP` 的第一遍探测仍读到Sentinel，第二遍却读到旧零值；三次实验分别有286、432、164个Packet尾值丢失。不执行探测或改用正常读取时均未发生变化。未写回的Sentinel被丢弃后，零值也会满足“与Sentinel不同”的到达条件，因此接收读取不得使用 `NOTALLOC_DROP`。此约束同时适用于Routed及Shared输入。
 
-修复版本 `5eea229` 已通过 EP32、BS256、MTE、balanced 路由的两次独立进程冷启动测试：每次零 warmup、四轮逐轮检查，bank 顺序为0、1、0、1；共256次 rank 输出检查，位差异、NaN 和Routed尾值恢复错误均为0。此结果覆盖该配置的真实远端写入可见性和跨分区复用；未运行修复后的性能测试。实验范围和证据见[正确性定位记录](../megamoe/combine-sentinel-cache-correctness-2026-12-16.md)。
+修复版本 `5eea229` 已通过 EP16及EP32、BS256、MTE、balanced 路由的冷启动测试，两种规模各运行两次独立进程：每次零 warmup、四轮逐轮检查，bank 顺序为0、1、0、1；EP16共128次、EP32共256次 rank 输出检查，位差异、NaN 和Routed尾值恢复错误均为0。此结果覆盖这些配置的真实远端写入可见性和跨分区复用；未运行修复后的性能测试。实验范围和证据见[正确性定位记录](../megamoe/combine-sentinel-cache-correctness-2026-12-16.md)。
 
 ## 4. Combine Push
 

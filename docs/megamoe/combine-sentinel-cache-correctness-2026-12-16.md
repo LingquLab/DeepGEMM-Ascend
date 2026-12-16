@@ -1,6 +1,6 @@
 # Sentinel 接收读取正确性定位（2026-12-16）
 
-`5eea22992428c920b7a62dde1afab853c5a47486` 修复了 Sentinel 接收读取丢失初始化标记的问题，并通过 EP32、BS256、MTE、balanced 路由的两次独立冷启动回归。性能测试保持暂停。
+`5eea22992428c920b7a62dde1afab853c5a47486` 修复了 Sentinel 接收读取丢失初始化标记的问题，并通过 EP16及EP32、BS256、MTE、balanced 路由的冷启动回归；两种规模各运行两次独立进程。性能测试保持暂停。
 
 ## 现象与定位
 
@@ -31,21 +31,26 @@ TileXR 式规约版本 `c6b9053535e338f7173e74f3f0a4aa84900bfc06` 在零 warmup 
 
 绿区任务 `pod2-sentinel-correctness1216`、iteration 5 验证固定代码 `5eea229`；四台节点65–68的原生kernel文件均与该提交一致。四机扩展构建及导入通过，扩展SHA256均为 `a826f6120b763e7882a56e6622677ec0d00d8eb740c2f1a9be566b5e1130be9c`。
 
-配置为 EP32、BS256、MTE、balanced，H5120、I2304、E384、TopK6、Shared1、BF16、LL1 combine-only。两次测试分别创建全新进程及工作区，每次零warmup、四轮；逐轮进行所有rank的输出位比较、NaN检查和Routed尾值恢复检查，bank顺序为 `[0, 1, 0, 1]`，关闭phase trace。
+配置为 EP16或EP32、BS256、MTE、balanced，H5120、I2304、E384、TopK6、Shared1、BF16、LL1 combine-only。每种规模的两次测试分别创建全新进程及工作区，每次零warmup、四轮；逐轮进行所有rank的输出位比较、NaN检查和Routed尾值恢复检查，bank顺序为 `[0, 1, 0, 1]`，关闭phase trace。
 
-| 独立运行 | rank数 × 检查轮数 | 输出位差异 | 输出NaN | 尾值恢复错误 |
-| --- | --- | --- | --- | --- |
-| cold1 | 32 × 4 | 0 | 0 | 0 |
-| cold2 | 32 × 4 | 0 | 0 | 0 |
+| 规模 | 独立运行 | 节点 | rank数 × 检查轮数 | 输出位差异 | 输出NaN | 尾值恢复错误 |
+| --- | --- | --- | --- | --- | --- | --- |
+| EP32 | cold1 | 65–68 | 32 × 4 | 0 | 0 | 0 |
+| EP32 | cold2 | 65–68 | 32 × 4 | 0 | 0 | 0 |
+| EP16 | cold1 | 65、66 | 16 × 4 | 0 | 0 | 0 |
+| EP16 | cold2 | 65、66 | 16 × 4 | 0 | 0 | 0 |
 
-共256次rank逐轮检查通过，覆盖首次初始化、真实跨机写入可见性、两个bank分别首次使用及复用。退出后四台节点临时镜像挂载均为0。
+EP32共256次、EP16共128次rank逐轮检查通过，覆盖首次初始化、真实跨机写入可见性、两个bank分别首次使用及复用。每次退出后参与节点的临时镜像挂载均为0。EP32完成后不再安排新的32p测试；后续EP16任务为 `pod2-sentinel-cachefix1216-ep16`、iteration 1，仍验证固定代码 `5eea229`。
 
 正式benchmark脚本保持原SHA256 `08038a7bdd56a2a2e8e876e75f7766d0be2b0ecead26241806994df3088bc56f`。本次独立正确性脚本对每轮校验，加入全rank失败标志及失败Packet快照，SHA256为 `50f13688cd15aa4287a90dd8d4c32d625040e8c01bd3696e777ca1289b831e6c`；它不用于性能采样。蓝区 `python3 tests/test_megamoe_timer_cpu.py -q` 的11项检查通过。
 
-验证边界为上述EP32 MTE配置。未运行修复后的URMA、完整GEMM融合调用或性能测试，历史warm profiling也不能替代本次冷启动正确性结果。
+EP16复用同一固定源码和扩展，使用独立JIT及结果目录，只将benchmark的world size从32改为16并重新生成balanced路由，每个专家64行；其benchmark SHA256为 `f87bcd4e9d064c07afcba28e09dde60a811ee3ee5ef11e08334ff4cbaefa9b2d`。独立正确性脚本同样检查全部四轮，未启动profiling或性能采样。
+
+验证边界为上述EP16及EP32 MTE配置。未运行修复后的URMA、完整GEMM融合调用或性能测试，历史warm profiling也不能替代本次冷启动正确性结果。
 
 绿区保留的证据：
 
 - 无发送方对照：`D:\1-code\261209_mega\profiling\1216_sentinel_correctness\no-producer-controls-results.json`。
 - 修复构建及正确性结果：`D:\1-code\261209_mega\profiling\1216_sentinel_correctness\cachefix\build-receipt.json` 和 `correctness-results.json`。
 - 节点逐轮输出及失败保留逻辑：`/home/cyj/combine32-compare/sentinel-32p-bs256-tilexr1216-cachefix-cold{1,2}-mte/node{0,1,2,3}`。
+- EP16结果：`D:\1-code\261209_mega\profiling\1216_sentinel_correctness\cachefix-ep16\correctness-results.json`；逐轮输出位于 `/home/cyj/combine32-compare/sentinel-16p-bs256-tilexr1216-cachefix-cold{1,2}-mte/node{0,1}`。

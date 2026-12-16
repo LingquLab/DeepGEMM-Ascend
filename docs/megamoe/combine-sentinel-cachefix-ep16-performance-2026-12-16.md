@@ -1,6 +1,8 @@
 # Sentinel EP16 性能与 profiling（2026-12-16）
 
-本页记录缓存修复、Cast与累加融合，以及TileXR改造前旧版的EP16、BS256、MTE、balanced性能复测。最新补测的旧版 `6d29938` P50为90.082μs，比同批原版88.057μs高2.30%；旧版冷启动校验失败，warmup后的profiling最终轮输出检查通过，详细结果及绿区路径见文末。
+本页记录缓存修复、Cast与累加融合、TileXR改造前旧版，以及token-major第一步的EP16、BS256、MTE、balanced性能复测。最新token-major候选 `0d16941` 的P50为114.378μs，比同批融合版基线 `d6e8024` 的95.475μs高19.80%；两版冷启动和profiling输出检查通过。第一步是否保留待用户确认，结果与绿区路径见文末。
+
+此前补测的旧版 `6d29938` P50为90.082μs，比同批原版88.057μs高2.30%；旧版冷启动校验失败，warmup后的profiling最终轮输出检查通过，其历史记录保留在下文。
 
 此前三版对照中，Cast与累加融合版 `d6e8024` 的P50为95.563μs，比融合前 `5eea229` 的96.975μs降低1.46%；同批原版为87.953μs，融合版延迟仍高8.65%。这三版独立正确性检查和profiling输出检查均通过，48对rank BIN/JSON已保存在绿区工作目录。各批次的配置、校验范围和结果分别保留在下文。
 
@@ -100,5 +102,47 @@ iteration 3 单独完成两组profiling和六组性能用例。两组profiling�
 - `summary.json`保存两版性能、各次运行、profiling路径及冷启动失败状态；`REPORT.md`保存测量说明。
 - `raw\export01`保存两组profiling和六组性能用例的原始记录及源码元数据；`warm-progress.json`保存这八个用例的进度。
 - `cold-validation-status.json`保存冷启动失败摘要，原始失败结果保留于 `/home/cyj/combine32-compare/oldsentinel1216/ep16/reports/run01/sentinel-16p-bs256-tilexr1216-oldsentinel-r0-correctness-mte-results.json`。
+
+Edge对两版rank0和rank15共四份文件的导入抽检通过，显示32条AIC及64条AIV轨道，编号递增。采集结束时节点66、67全部NPU空闲，临时镜像挂载均为0。
+
+## Token-major第一步：接收GM布局对照
+
+本轮只实施五点方案中的第一点，候选提交为 `0d169414b9e080b3e9e487da66ee4caf33557dc7`，分支为 `codex/megamoe-combine-sentinel-nosync-token-major`。基线为当前Cast+Add融合版 `d6e8024294c9ea7f702bd06a7931bb9e490e447d`。
+
+候选将Sentinel Routed接收行改为 `[MaxTokens][TopK][H]`，Shared保留独立连续后缀。Workspace统一计算Metadata生成、Shared输出、探测、规约和恢复的行地址；Push仍按Metadata提供的目标行号发送。非Sentinel布局保持原实现，UB与事件、输入buffer粒度、探测及恢复的搬运次数、缓存策略、AIV分工和累加顺序均未改变。第二至第五点尚未实施。
+
+### 固定配置与校验
+
+任务 `pod2-tokenmajor-step1-ep16-1216`、iteration 1完成四节点构建及导入，并在节点66、67完成两版共10个用例。候选四机扩展SHA256均为 `be37e35cf5c5a8f12eda83d145f90d2d88a018a2fe91dcc87f6f83899a81e231`；原生kernel源码与候选提交一致。
+
+配置为EP16、BS256、H5120、I2304、E384、TopK6、Shared1、BF16、LL1 combine-only、MTE、balanced，每个专家64行。两版使用同一份适配后的benchmark，SHA256为 `2a70477bd114ca0c770695893f7513f5001eb0e7cf100d8aa23344fb7d889bcb`。适配基于此前EP16配方 `f87bcd4e...`，仅调整准备阶段的source metadata及逻辑Routed回读视图，并记录实际接收布局；计时区内的launch保持原实现。基线按slot-major准备，候选按token-major准备，逐rank记录均检查布局与版本一致。
+
+两版各完成零warmup、四轮逐轮输出位比较、NaN及Routed尾值恢复检查，bank顺序均为0、1、0、1，共128次rank检查通过。两组profiling各使用两轮warmup、一轮正式采集，最终轮共32次rank输出检查通过。
+
+蓝区原生layout头文件的CPU属性检查通过，覆盖Routed行唯一性、范围、两bank容量、Shared连续性及非Sentinel兼容；计时CPU回归11项和no-dispatch CPU回归5项通过。另一个TileXR CPU测试集合中一项因蓝区缺少NumPy报依赖错误。绿区实际profiling完整性及Edge导入检查通过。
+
+本轮硬件验证范围是Combine-only MTE；benchmark直接准备source metadata与Shared值，未运行完整MoE的Dispatch Metadata生产、Shared FIX生产或URMA调用。相关地址调用已统一到同一Workspace函数并经源码复核，但不能将本轮结果扩展为这些路径的运行验证。
+
+### 性能结果与保留判断
+
+关闭phase trace及计时轮输出回读，每版三次独立进程，每次10轮warmup、30轮计时，每轮沿用时钟对齐。执行顺序为基线/候选、候选/基线、基线/候选。每轮取16个rank的最大延迟，每版共90个样本。
+
+| 版本 | 接收布局 | P50（μs） | P95（μs） | 三次独立运行的P50（μs） |
+| --- | --- | ---: | ---: | --- |
+| 融合版基线 `d6e8024` | slot-major | 95.475 | 101.859 | 95.537 / 95.497 / 95.457 |
+| 第一步候选 `0d16941` | token-major | 114.378 | 127.858 | 114.323 / 114.460 / 114.351 |
+
+候选P50增加18.903μs（19.80%），P95增加25.999μs（25.53%）。三次独立运行均出现回退，单独改变接收布局在本配置下没有带来性能收益。回退原因尚未分解，建议先分析本轮profiling，再决定是否保留。按照逐项确认的要求，本轮停在第一步，等待用户判断；后续步骤的潜在收益尚未验证。
+
+### 绿区profiling与原始记录
+
+根目录：`D:\1-code\261209_mega\profiling\1216_tokenmajor_ep16`。
+
+- 融合版基线profiling：`bs256_mte_baseline`。
+- token-major候选profiling：`bs256_mte_tokenmajor`。
+- 每个目录包含rank00至rank15的16对BIN/JSON，共32个BIN和32个JSON；记录完整，无丢失。
+- `summary.json`保存两版性能、各次运行、P50比较和profiling路径，`REPORT.md`保存测量说明。
+- `raw\export01`保存两组profiling及六组性能用例的原始记录与源码元数据；`progress.json`保存两组正确性、两组profiling及六组性能用例的进度。
+- `build-receipt.json`与`setup-receipt.json`保存固定源码、构建及benchmark身份。
 
 Edge对两版rank0和rank15共四份文件的导入抽检通过，显示32条AIC及64条AIV轨道，编号递增。采集结束时节点66、67全部NPU空闲，临时镜像挂载均为0。

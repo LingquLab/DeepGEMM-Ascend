@@ -27,6 +27,8 @@ LL0及裁剪模式的代码改造和测试留待后续任务。
 
 ## 3. 接收区与Sentinel
 
+本节描述 `codex/megamoe-combine-sentinel-nosync-token-major` 上的第一步候选布局，是否保留待用户确认；同节点性能对照及验证范围见[EP16性能记录](../megamoe/combine-sentinel-cachefix-ep16-performance-2026-12-16.md)。
+
 在 `deep_gemm/include/deep_gemm/ep64_dispatch/layout.hpp` 使用两个分区，每个分区内Routed按Token-major排列，Shared保留独立连续后缀。
 
 ```text

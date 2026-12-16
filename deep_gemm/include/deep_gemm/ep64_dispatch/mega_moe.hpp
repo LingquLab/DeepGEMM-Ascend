@@ -3271,8 +3271,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if (!dispatch.done) {
                 if (kHasSharedExperts and !dispatch.prefix and
                     (epi.phase == sched::BlockPhase::kNone or epi.phase == sched::BlockPhase::kSharedLinear1) and
-                    asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms)
+                    asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms) {
                     advance_epilogue(false);
+                    // Drain AIV1 MTE3 stores (shared_l2_acts / ub_output_sf) before SIMT vf_pack_dispatch_sf launches.
+                    notify<PIPE_MTE3, PIPE_S>(kCommDone);
+                    wait<PIPE_MTE3, PIPE_S>(kCommDone);
+                }
                 advance_fast_dispatch<kWorkspace>(dispatch, jetty, buffer, ub_offsets.ptr(),
                                                   rank_idx, core_idx, dispatch_epoch, retire_urma, trace);
                 if (!dispatch.done) return false;

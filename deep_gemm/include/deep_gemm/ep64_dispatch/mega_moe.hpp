@@ -2232,12 +2232,28 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             asc_atomic_add(progress, uint32_t{1});
             return;
         }
+        uint64_t drain_begin = 0, drain_end = 0;
+        if constexpr (kTrace) {
+            if (stage == layout::kDispatched) drain_begin = trace.now();
+        }
         asc_sync_data_barrier(DSB_DDR);
         // MTE3 orders payload stores before the progress atomic
         asc_sync_pipe(PIPE_MTE3);
+        if constexpr (kTrace) {
+            if (stage == layout::kDispatched) drain_end = trace.now();
+        }
         asc_set_atomic_add_int32();
         copy_ub_to_gm(progress, ub_progress_delta.ptr(), 1, ub_progress_delta.shape_n, kNumUBAlignmentBytes, asc_store_l2_cache_mode::NORMAL_LAST_VICTIM);
         asc_set_atomic_none();
+        if constexpr (kTrace) {
+            if (stage == layout::kDispatched) {
+                const auto publish_end = trace.now();
+                const uint32_t block = slot_idx - num_shared_m_blocks;
+                // Record after submission; do not insert trace stores between payload drain and the atomic.
+                trace.record(PhaseEvent::DispatchRecvPayloadDrain, drain_begin, drain_end, block);
+                trace.record(PhaseEvent::DispatchRecvPublishIssue, drain_end, publish_end, block);
+            }
+        }
     };
 
     const auto num_issued_gemms_ptr = kWorkspace.progress.num_issued_gemms.get_ptr(buffer, core_idx);
@@ -2267,6 +2283,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         uint64_t inbox_wait_begin = 0;
     };
     DispatchPullState pull{.m_idx_in_block = core_idx};
+    // Phase-only state: no extra clocks, stores or synchronization in an untraced kernel.
+    // This envelope survives returns to the scheduler while waiting for subsequent packets.
+    uint64_t recv_block_begin = 0;
+    uint32_t recv_block_rows = 0;
 
     struct DispatchPullRound {
         uint32_t rows = 0;
@@ -2294,6 +2314,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             pull.valid_m = pull.expert.advance_to(buffer, pull.pool_block_idx, &expert_m_begin, not metadata_ready);
             if (pull.valid_m == 0)
                 return round;
+            if constexpr (kTrace) {
+                if (recv_block_begin == 0) recv_block_begin = trace.now();
+            }
             pull.expert_m_begin = expert_m_begin;
             if (expert_m_begin == 0) {
                 pull.src_m_end = kWorkspace.expert_src_m_end.get_ptr(buffer, pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
@@ -2620,6 +2643,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 }
             }
 #endif
+            uint64_t recv_copy_begin = 0;
+            if constexpr (kTrace) recv_copy_begin = trace.now();
             if constexpr (kPeerOwner) {
                 advance_row();
                 wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
@@ -2664,6 +2689,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if constexpr (kWorkspace.dispatch_urma_prioritize_epilogue)
                 ++round.rows;
             const uint64_t issue_end = trace.now();
+            if constexpr (kTrace) {
+                ++recv_block_rows;
+                // Includes UB credit waits, MTE2/MTE3 submission and route stores; not DMA completion.
+                trace.record(PhaseEvent::DispatchRecvCopyIssue, recv_copy_begin, issue_end,
+                             pull.pool_block_idx, src_rank_idx, src_slot_idx, m_idx_in_block);
+            }
             uint64_t row_trace = 0;
             if constexpr (kTrace and kBalancedSourceRows) {
                 // Keep the physical input order verifiable across independent AIV clocks.
@@ -2688,6 +2719,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     publish_block_progress(layout::kLinear2Ready, num_shared_m_blocks + pull.pool_block_idx);
             }
             trace.end(PhaseEvent::DispatchSync, sync_begin, pull.pool_block_idx, pull.expert.local_expert_idx, 1);
+            if constexpr (kTrace) {
+                trace.end(PhaseEvent::DispatchRecvBlock, recv_block_begin, pull.pool_block_idx,
+                          pull.expert.local_expert_idx, recv_block_rows, pull.valid_m);
+                recv_block_begin = 0;
+                recv_block_rows = 0;
+            }
             ++ pull.pool_block_idx;
             pull.m_idx_in_block = core_idx;
             if constexpr (kPeerOwner)

@@ -50,6 +50,31 @@ no-combine和仅GMM不在CPU间收集所有rank的大型delivery矩阵。full准
 
 Dispatch 完成提交后，同一核可以在同一条 SQ 继续提交 Combine。Combine 行数从两阶段交界处开始计数。队列按 TileXR 的 SQ 进度回收。phase trace 中的 `DispatchWritePack` 记录每包准备，`DispatchExpertChunkPost` 记录每批发布，`DispatchWriteInboxWait` 记录到达等待。裁剪掉 Dispatch 的模式不发这些事件。
 
+### 接收端分阶段打点
+
+沿用 `--dispatch-phase-trace`（launcher）或 `--dispatch-phase-dir <path>`（worker），不新增同步或功能开关。新增事件只在 phase trace kernel 中记录；关闭 phase 时，timer-only 和普通 kernel 不执行新增的读钟、记录与计数。原生 v4 GM timer 的协议和事件保持不变。
+
+| 事件 | 边界与参数 |
+| --- | --- |
+| `DispatchRecvBlock`（62） | 本核取得有效 M-block 后首次进入接收，到本核提交完成进度并记录原有 DispatchSync；跨调度轮次。参数为 block、expert、本核行数、valid_m。无有效行的核仍记录完成发布。 |
+| `DispatchWriteInboxWait`（已有42） | 首次发现所需 packet 的 epoch 不匹配，到观察到当前 epoch；期间可返回调度器执行其他工作，不是纯忙等或纯网络时延。 |
+| `DispatchRecvCopyIssue`（63） | packet 已就绪后，UB 槽位等待、X/scale 的 MTE2/MTE3 提交及路由信息保存。参数为 block、source_rank、source_slot、目标 m_row；不表示全部 DMA 已完成。 |
+| `DispatchRecvPayloadDrain`（64） | 发布前已有的 DDR barrier 和 MTE3 同步，不插入额外排空。 |
+| `DispatchRecvPublishIssue`（65） | 排空结束到完成计数原子操作提交；不是该原子操作对所有 AIC 可见的时刻。 |
+
+采集后用 CPU 工具将单个 rank 的原始 NPY 转为 Perfetto 和汇总。依赖 NumPy，不需要 torch、CANN 或 NPU：
+
+```bash
+python3 tests/megamoe_dispatch_recv_trace.py \
+  <phase-dir>/case001_bs32/rank0000_dispatch_phase.npy --rank 0
+```
+
+同目录生成 `rank0000_dispatch_phase.recv.perfetto.json` 和 `.recv.summary.json`。Perfetto 每核分开显示 block 包络、inbox 等待、copy issue、payload drain、publish issue，以及 AIC 的输入等待和首个 GMM1 加载/矩阵提交。NPY 同名 JSON 中的 clock alignment（如有）会用于 Perfetto 映射；汇总保留原始 rank-local cycle。
+
+汇总按 M-block 列出32核的行数、各段时间、未归属时间、最后一个 publish **提交**的核及提交时间差，并关联该 block 的 AIC 输入等待。等待包络可能包含其他有效工作；各段按区间并集计算覆盖，不能将等待包络当作网络时间或把其他时间当作硬件空闲。缺少核时标记 incomplete；有丢失记录、错误行数或无效时间戳时拒绝生成耗时归因。旧 trace 没有事件62，需使用本版头文件重建 JIT kernel 重新采集。
+
+细分 phase 写入会扰动耗时。使用独立 trace launch 定位候选瓶颈；比较优化收益时关闭 phase，保持输入、路由、timer、clock 与预热/采样口径一致，用正式 stream-event 分布验证。当前代码准备不代表已经取得设备性能提升。
+
 `--combine-policy auto` 调用原有 `select_pod_union_flash_policy`，保留原来按EP/模型/BS选择的逻辑，当前EP16自动选择MTE。显式 `urma-v0` 才强制URMA v0，显式 `mte` 强制MTE。原策略选中尚未适配的POD Union/V5时明确拒绝，不能静默替换成URMA v0。`--urma-ports` 暂只支持默认 `auto`，不提供PR2原生端点的6/6+2选择。
 
 ## 检查范围与限制

@@ -46,9 +46,13 @@ no-combine和仅GMM不在CPU间收集所有rank的大型delivery矩阵。full准
 
 ### Fast-WQE 调度
 
-每个 AIV1 独占一个 TileXR shared QP，范围为 `world..world+31`。同机通过 MTE 读取，跨机先发每个 peer 的前两个非空数据包，再按本地专家序号和发送 lane 发其余包。每包最多 16 行，X 直接引用输入，单行 scale 直接发送，多行 scale 由 SIMT 打包。每批先提交数据，再集中发送 8 字节的 epoch 通知，批尾请求一次有序完成。接收侧确认当前 epoch 后才能消费对应数据。各来源行数相同时按 GMM1 块分条，不等时按互质步长遍历。
+每个 AIV1 独占一个 TileXR shared QP，范围为 `world..world+31`。同机通过 MTE 读取，跨机先发每个 peer 的前两个非空数据包，再按本地专家序号和发送 lane 发其余包。每包最多 16 行，X 直接引用输入，单行 scale 直接发送，多行 scale 由 SIMT 打包。每批先提交数据，再集中发送 8 字节的 epoch 通知，批尾请求一次有序完成。接收侧确认当前 epoch 后才能消费对应数据。接收行顺序由下述 `DG_DISPATCH_SOURCE_CONTIGUOUS` 选择。
 
 Dispatch 完成提交后，同一核可以在同一条 SQ 继续提交 Combine。Combine 行数从两阶段交界处开始计数。队列按 TileXR 的 SQ 进度回收。phase trace 中的 `DispatchWritePack` 记录每包准备，`DispatchExpertChunkPost` 记录每批发布，`DispatchWriteInboxWait` 记录到达等待。裁剪掉 Dispatch 的模式不发这些事件。
+
+### 按源顺序整理接收行
+
+完整算子的 TileXR fast-WQE 接收路径默认按源 rank、slot 顺序排列同一专家的目标行，每个 AIV1 负责连续8行，沿用逐行 DMA 与32核完成发布。重建 Host 扩展后，可用 `DG_DISPATCH_SOURCE_CONTIGUOUS=0` 对照原有行置换和跨步行归属；所有 rank 使用相同设置。布局、边界与验证方法见[按源顺序整理 Dispatch 输入](megamoe/dispatch-source-order.md)。
 
 ### 接收端分阶段打点
 

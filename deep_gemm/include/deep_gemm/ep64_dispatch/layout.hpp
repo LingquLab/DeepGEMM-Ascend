@@ -7,8 +7,29 @@
 
 namespace deep_gemm::ep64_dispatch::layout {
 
+// JIT overrides this per launch; the generated source participates in its cache key.
+// Only the TileXR fast-WQE receiver opts into this order (see the workspace guards).
+#ifndef DEEP_GEMM_DISPATCH_SOURCE_CONTIGUOUS
+#define DEEP_GEMM_DISPATCH_SOURCE_CONTIGUOUS 1
+#endif
+#if DEEP_GEMM_DISPATCH_TILEXR && DEEP_GEMM_DISPATCH_SOURCE_CONTIGUOUS
+inline constexpr bool kDispatchSourceContiguous = true;
+#else
+inline constexpr bool kDispatchSourceContiguous = false;
+#endif
+
 // Logical blocks keep the GM stride and task count independent of the MAD shape
 constexpr uint32_t BLOCK_M = 256, BLOCK_N = 256;
+
+// A task owns consecutive target rows; tasks are assigned round-robin to AIV1s.
+// With source-concatenated rows, consecutive target rows also have consecutive
+// source slots until a source or M-block boundary. Every core still publishes.
+__aicore__ constexpr uint32_t dispatch_recv_first_row(uint32_t core, uint32_t owner_rows) {
+    return core * owner_rows;
+}
+__aicore__ constexpr uint32_t dispatch_recv_next_row(uint32_t row, uint32_t owner_rows) {
+    return (row + 1) % owner_rows == 0 ? row + 1 + (kNumAICores - 1) * owner_rows : row + 1;
+}
 constexpr uint32_t kNumCompletionMBlocks = 16;
 constexpr uint32_t kNumProgressShards = 4;
 constexpr uint8_t kMetadataPrefixesReady = 1, kMetadataComplete = 2;

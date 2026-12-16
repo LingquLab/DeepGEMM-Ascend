@@ -2258,6 +2258,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     const auto num_issued_gemms_ptr = kWorkspace.progress.num_issued_gemms.get_ptr(buffer, core_idx);
     constexpr bool kBalancedSourceRows = kLowLatency and kWorkspace.dispatch_urma_prioritize_epilogue;
+    constexpr bool kSourceContiguous = kWorkspace.fast_wqe and layout::kDispatchSourceContiguous;
+    constexpr uint32_t kPullOwnerRows = kSourceContiguous ? BLOCK_M / kNumAICores : 1;
+    const uint32_t kPullFirstRow = layout::dispatch_recv_first_row(core_idx, kPullOwnerRows);
     constexpr uint32_t expert_stamp_bits = kWorkspace.dispatch_urma_prioritize_epilogue
         ? layout::kDispatchExpertChunkStampBits : layout::kDispatchExpertStampBits;
 
@@ -2282,7 +2285,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         uint64_t segment_offsets[kWorkspace.dispatch_urma_expert_segments ? kConfig.num_ranks : 1]{};
         uint64_t inbox_wait_begin = 0;
     };
-    DispatchPullState pull{.m_idx_in_block = core_idx};
+    DispatchPullState pull{.m_idx_in_block = kPullFirstRow};
     // Phase-only state: no extra clocks, stores or synchronization in an untraced kernel.
     // This envelope survives returns to the scheduler while waiting for subsequent packets.
     uint64_t recv_block_begin = 0;
@@ -2302,7 +2305,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             return round;
         }
         // Keep the current block's prefix across retries before its first row arrives.
-        if (pull.m_idx_in_block == core_idx and (not kPeerOwner or pull.valid_m == 0)) {
+        if (pull.m_idx_in_block == kPullFirstRow and (not kPeerOwner or pull.valid_m == 0)) {
             // Reuse input rows after all Linear1 N-blocks finish
             if (pull.pool_block_idx >= kConfig.get_num_ring_blocks() and
                     not comm::is_block_ready<kWorkspace>(buffer, layout::kLinear1Ready,
@@ -2319,6 +2322,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }
             pull.expert_m_begin = expert_m_begin;
             if (expert_m_begin == 0) {
+                if constexpr (kSourceContiguous)
+                    pull.src_rank_idx = 0;
                 pull.src_m_end = kWorkspace.expert_src_m_end.get_ptr(buffer, pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
                 // Invalidate only this ready prefix row.
                 for (uint32_t src_rank_idx = 0; src_rank_idx < kConfig.num_ranks; src_rank_idx += kDCacheLineBytes / sizeof(uint32_t))
@@ -2370,7 +2375,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     }
                 }
             }
-            if constexpr (not kBalancedSourceRows) {
+            if constexpr (not kBalancedSourceRows and not kSourceContiguous) {
                 pull.src_m_idx = static_cast<uint64_t>(expert_m_begin + core_idx) * pull.src_m_stride % pull.expert.num_expert_tokens;
                 if (pull.src_rank_idx != 0 and pull.src_m_idx < pull.src_m_end[pull.src_rank_idx - 1])
                     pull.src_rank_idx = 0;
@@ -2383,7 +2388,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint64_t pool_m_idx = static_cast<uint64_t>(pull.pool_block_idx) * BLOCK_M + m_idx_in_block;
             const uint64_t ring_m_idx = kConfig.get_ring_m_idx(pull.pool_block_idx, m_idx_in_block);
             uint32_t src_rank_idx, src_slot_idx;
-            if constexpr (kBalancedSourceRows) {
+            if constexpr (kSourceContiguous) {
+                const uint32_t idx = pull.expert_m_begin + m_idx_in_block;
+                src_rank_idx = pull.src_rank_idx;
+                while (idx >= pull.src_m_end[src_rank_idx]) ++src_rank_idx;
+                src_slot_idx = idx - (src_rank_idx ? pull.src_m_end[src_rank_idx - 1] : 0);
+                pull.src_rank_idx = src_rank_idx;
+            } else if constexpr (kBalancedSourceRows) {
                 const uint32_t row = pull.expert_m_begin + m_idx_in_block;
 #if DEEP_GEMM_DISPATCH_TILEXR
                 const uint32_t total = pull.expert.num_expert_tokens;
@@ -2410,9 +2421,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }
 
             const auto advance_row = [&]() __aicore__ {
-                pull.m_idx_in_block += kNumAICores;
+                pull.m_idx_in_block = layout::dispatch_recv_next_row(pull.m_idx_in_block, kPullOwnerRows);
                 pull.stage_idx = (stage_idx + 1) % kNumPullStages;
-                if constexpr (not kBalancedSourceRows) {
+                if constexpr (not kBalancedSourceRows and not kSourceContiguous) {
                     pull.src_rank_idx = src_rank_idx;
                     pull.src_m_idx += pull.src_m_step;
                     if (pull.src_m_idx >= pull.expert.num_expert_tokens) {
@@ -2726,7 +2737,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 recv_block_rows = 0;
             }
             ++ pull.pool_block_idx;
-            pull.m_idx_in_block = core_idx;
+            pull.m_idx_in_block = kPullFirstRow;
             if constexpr (kPeerOwner)
                 pull.valid_m = 0;
         }

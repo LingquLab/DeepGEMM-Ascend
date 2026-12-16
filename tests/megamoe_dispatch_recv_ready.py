@@ -17,8 +17,10 @@ def owned_rows(valid, core, owner_rows=1):
             for m in range(start, min(start + owner_rows, valid))]
 
 
-def make_case(counts, hidden=5120, topk=6):
+def make_case(counts, hidden=5120, topk=6, row_order='source'):
     """Build source/expert/packet layout and the receiver's logical row permutation on CPU."""
+    if row_order not in ('legacy', 'source'):
+        raise ValueError('row_order must be legacy or source')
     counts = np.asarray(counts)
     if (counts.ndim != 2 or counts.dtype.kind not in 'iu' or counts.shape[0] not in (1, 2, 4, 8, 16, 32, 64)
             or counts.shape[1] < 1 or np.any(counts < 0) or np.any(counts > 4096) or not counts.any()):
@@ -53,15 +55,21 @@ def make_case(counts, hidden=5120, topk=6):
             continue
         ends = counts[:, expert].cumsum()
         uniform = bool(np.all(counts[:, expert] == counts[0, expert]))
-        stride = max(1, math.ceil(total / sources))
+        stride = max(1, math.ceil(total / int(np.count_nonzero(counts[:, expert]))))
         while math.gcd(stride, total) != 1:
             stride += 1
-        for first in range(0, total, 256):
-            valid = min(256, total-first)
+        # Match ExpertCursor: distribute 16-row fractions across M-blocks.
+        num_blocks = math.ceil(total / 256)
+        fracs, larger = divmod(math.ceil(total / 16), num_blocks)
+        first = 0
+        for block in range(num_blocks):
+            valid = min((fracs + (block < larger)) * 16, total - first)
             mapping = np.zeros((256, 4), dtype=np.int64)
             for m in range(valid):
                 row = first + m
-                if uniform:
+                if row_order == 'source':
+                    index = row
+                elif uniform:
                     quota, per_source = 256 // sources, total // sources
                     turn, offset = divmod(row, 256)
                     width = min(quota, per_source - turn * quota)
@@ -76,6 +84,7 @@ def make_case(counts, hidden=5120, topk=6):
                 mapping[m] = source, slot, prefixes[source, expert], metadata
             block_maps.append(mapping)
             valid_rows.append(valid)
+            first += valid
     mapping = np.stack(block_maps)
     blocks = len(mapping)
     expected_x = np.full((blocks, 256, hidden), 0xa5, dtype=np.uint8)
@@ -154,6 +163,8 @@ def main():
     parser.add_argument('--iterations', type=int, default=30)
     parser.add_argument('--trace-iterations', type=int, default=1)
     parser.add_argument('--mode', choices=MODES, default='strided')
+    parser.add_argument('--row-order', choices=('legacy', 'source'), default='source',
+                        help='source preserves source-rank/slot order inside each expert, as the fused path now does')
     parser.add_argument('--graph-repeats', type=int, default=0,
                         help='Additionally time a captured sequence of N kernels and report per-kernel duration')
     args = parser.parse_args()
@@ -161,7 +172,7 @@ def main():
         parser.error('warmups must be nonnegative; iterations and trace-iterations must be positive')
     counts = (json.loads(args.counts.read_text()) if args.counts else
               np.full((args.sources, args.experts), args.rows_per_source, dtype=np.int64))
-    case = make_case(counts, args.hidden)
+    case = make_case(counts, args.hidden, row_order=args.row_order)
     args.output.mkdir(parents=True, exist_ok=False)
     import torch
     import torch_npu  # noqa: F401
@@ -243,7 +254,7 @@ def main():
             destination.mkdir(exist_ok=True)
             blocks = export_timings(times.cpu().numpy(), case['valid_rows'], destination, OWNER_ROWS[mode])
             traces.append(dict(iteration=index+1, directory=destination.name, blocks=blocks))
-        result = dict(benchmark='single_npu_post_arrival', mode=args.mode, owner_rows=OWNER_ROWS[mode],
+        result = dict(benchmark='single_npu_post_arrival', mode=args.mode, owner_rows=OWNER_ROWS[mode], row_order=args.row_order,
                       device=args.device, hidden=args.hidden,
                       artifacts={name: hashlib.sha256((args.build_dir / name).read_bytes()).hexdigest()
                                  for name in ('kernel.o', 'host.so')},

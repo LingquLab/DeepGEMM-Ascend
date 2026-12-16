@@ -47,6 +47,19 @@ static void check_workspace(uint32_t ranks, uint32_t experts) {
 }
 
 int main() {
+    // Check both receiver ownership policies, including every possible short
+    // block: each valid row has exactly one owner, with no holes/overlaps.
+    for (uint32_t owner_rows : {1u, 8u}) {
+        for (uint32_t valid = 1; valid <= l::BLOCK_M; ++valid) {
+            std::vector<uint32_t> owners(valid);
+            for (uint32_t core = 0; core < deep_gemm::kNumAICores; ++core) {
+                for (uint32_t row = l::dispatch_recv_first_row(core, owner_rows); row < valid;
+                     row = l::dispatch_recv_next_row(row, owner_rows))
+                    ++owners[row];
+            }
+            assert(std::all_of(owners.begin(), owners.end(), [](auto n) { return n == 1; }));
+        }
+    }
     for (uint32_t ranks : {8u, 16u, 32u, 64u}) {
         check_workspace(ranks, 384);
         check_workspace(ranks, 1024);

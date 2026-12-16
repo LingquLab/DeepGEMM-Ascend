@@ -132,6 +132,10 @@ static void __instantiate() {{
     deep_jit::ascend::CompilerOptions options;
     options.extra_bisheng_flags.emplace_back("-std=c++17");
     if (not tilexr_include.empty()) {
+        const int source_contiguous = deep_jit::get_env<int>("DG_DISPATCH_SOURCE_CONTIGUOUS", 1);
+        DJ_HOST_ASSERT(source_contiguous == 0 or source_contiguous == 1,
+                       "DG_DISPATCH_SOURCE_CONTIGUOUS must be 0 or 1");
+        code = std::format("#define DEEP_GEMM_DISPATCH_SOURCE_CONTIGUOUS {}\n", source_contiguous) + code;
         code = "#define DEEP_GEMM_DISPATCH_TILEXR 1\n" + code;
         code = std::format("#define DEEP_GEMM_TILEXR_OP_MODE {}\n", args.tilexr_op_mode) + code;
         if (args.urma_channels != nullptr)

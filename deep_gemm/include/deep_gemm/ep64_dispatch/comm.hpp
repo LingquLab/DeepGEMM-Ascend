@@ -475,8 +475,13 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 src_m_end_ptr[src_rank_idx] = prefix;
         }
         if (thread_idx == 0) {
-            if constexpr (balanced_source_rows) {
+            if constexpr (balanced_source_rows)
                 *kWorkspace.expert_uniform_src_counts.get_ptr(buffer, local_expert_idx) = different_counts == 0;
+            if constexpr (kWorkspace.fast_wqe and layout::kDispatchSourceContiguous) {
+                // The receive walk, first-block requests and reverse mapping all
+                // use this same identity permutation over source-prefix rows.
+                *kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx) = 1;
+            } else if constexpr (balanced_source_rows) {
 #if DEEP_GEMM_DISPATCH_TILEXR
                 *kWorkspace.expert_src_m_stride.get_ptr(buffer, local_expert_idx) =
                     different_counts == 0 ? 0 : get_src_m_stride(carry, num_src_ranks);

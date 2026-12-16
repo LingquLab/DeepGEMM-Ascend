@@ -1,0 +1,410 @@
+{
+  "status": "PASS",
+  "host": "rack08os5",
+  "device": 0,
+  "soc": "Ascend950DT",
+  "cann": "9.3.0",
+  "cases": 24,
+  "formal_windows": 16,
+  "formal_graph_samples": 480,
+  "repeats_per_graph": 50,
+  "formal_core_trace_records": 12800,
+  "groups": [
+    {
+      "shape": "skew256",
+      "row_order": "legacy",
+      "mode": "strided",
+      "graph_us_per_kernel": {
+        "count": 60,
+        "p50": 7.714700102806091,
+        "p95": 7.86872473359108,
+        "minimum": 7.561820149421692,
+        "maximum": 7.930120229721069
+      },
+      "window_p50": [
+        7.790720164775848,
+        7.664619982242584
+      ],
+      "phases_us": {
+        "RecvCopyIssue_us": {
+          "count": 640,
+          "p50": 3.6414999999999997,
+          "p95": 5.14735,
+          "minimum": 2.546,
+          "maximum": 6.226
+        },
+        "RecvDdrBarrier_us": {
+          "count": 640,
+          "p50": 0.561,
+          "p95": 1.474,
+          "minimum": 0.054,
+          "maximum": 2.346
+        },
+        "RecvMte3Sync_us": {
+          "count": 640,
+          "p50": 0.001,
+          "p95": 0.001,
+          "minimum": 0.0,
+          "maximum": 0.001
+        },
+        "RecvPublishIssue_us": {
+          "count": 640,
+          "p50": 0.016,
+          "p95": 0.017,
+          "minimum": 0.016,
+          "maximum": 0.017
+        }
+      },
+      "reduction_pct": 0.0
+    },
+    {
+      "shape": "skew256",
+      "row_order": "source",
+      "mode": "strided",
+      "graph_us_per_kernel": {
+        "count": 60,
+        "p50": 7.788769900798798,
+        "p95": 7.985558092594147,
+        "minimum": 7.511559724807739,
+        "maximum": 8.730559945106506
+      },
+      "window_p50": [
+        7.876469790935516,
+        7.717110216617584
+      ],
+      "phases_us": {
+        "RecvCopyIssue_us": {
+          "count": 640,
+          "p50": 4.045,
+          "p95": 5.545849999999998,
+          "minimum": 2.543,
+          "maximum": 6.768
+        },
+        "RecvDdrBarrier_us": {
+          "count": 640,
+          "p50": 0.6355,
+          "p95": 1.7493999999999998,
+          "minimum": 0.054,
+          "maximum": 2.265
+        },
+        "RecvMte3Sync_us": {
+          "count": 640,
+          "p50": 0.001,
+          "p95": 0.001,
+          "minimum": 0.0,
+          "maximum": 0.001
+        },
+        "RecvPublishIssue_us": {
+          "count": 640,
+          "p50": 0.016,
+          "p95": 0.017,
+          "minimum": 0.016,
+          "maximum": 0.017
+        }
+      },
+      "reduction_pct": -0.9601124736626554
+    },
+    {
+      "shape": "skew256",
+      "row_order": "legacy",
+      "mode": "contiguous",
+      "graph_us_per_kernel": {
+        "count": 60,
+        "p50": 6.180000007152557,
+        "p95": 6.3196350038051605,
+        "minimum": 5.701799988746643,
+        "maximum": 6.831799745559692
+      },
+      "window_p50": [
+        6.294589936733246,
+        5.949330031871796
+      ],
+      "phases_us": {
+        "RecvCopyIssue_us": {
+          "count": 640,
+          "p50": 2.5895,
+          "p95": 2.9421,
+          "minimum": 2.092,
+          "maximum": 3.158
+        },
+        "RecvDdrBarrier_us": {
+          "count": 640,
+          "p50": 0.777,
+          "p95": 1.3892499999999999,
+          "minimum": 0.056,
+          "maximum": 1.845
+        },
+        "RecvMte3Sync_us": {
+          "count": 640,
+          "p50": 0.001,
+          "p95": 0.001,
+          "minimum": 0.0,
+          "maximum": 0.001
+        },
+        "RecvPublishIssue_us": {
+          "count": 640,
+          "p50": 0.016,
+          "p95": 0.017,
+          "minimum": 0.016,
+          "maximum": 0.017
+        }
+      },
+      "reduction_pct": 19.89319189601826
+    },
+    {
+      "shape": "skew256",
+      "row_order": "source",
+      "mode": "contiguous",
+      "graph_us_per_kernel": {
+        "count": 60,
+        "p50": 5.785059928894043,
+        "p95": 6.007540971040726,
+        "minimum": 5.677239894866943,
+        "maximum": 6.088560223579407
+      },
+      "window_p50": [
+        5.7391998171806335,
+        5.933530032634735
+      ],
+      "phases_us": {
+        "RecvCopyIssue_us": {
+          "count": 640,
+          "p50": 2.573,
+          "p95": 2.9411499999999995,
+          "minimum": 2.081,
+          "maximum": 3.148
+        },
+        "RecvDdrBarrier_us": {
+          "count": 640,
+          "p50": 0.732,
+          "p95": 1.4103999999999997,
+          "minimum": 0.065,
+          "maximum": 1.934
+        },
+        "RecvMte3Sync_us": {
+          "count": 640,
+          "p50": 0.001,
+          "p95": 0.001,
+          "minimum": 0.0,
+          "maximum": 0.001
+        },
+        "RecvPublishIssue_us": {
+          "count": 640,
+          "p50": 0.016,
+          "p95": 0.017,
+          "minimum": 0.016,
+          "maximum": 0.017
+        }
+      },
+      "reduction_pct": 25.012510508479448
+    },
+    {
+      "shape": "uniform1024",
+      "row_order": "legacy",
+      "mode": "strided",
+      "graph_us_per_kernel": {
+        "count": 60,
+        "p50": 17.888870239257812,
+        "p95": 17.957716286182404,
+        "minimum": 17.82039999961853,
+        "maximum": 18.023619651794434
+      },
+      "window_p50": [
+        17.889960408210754,
+        17.888360023498535
+      ],
+      "phases_us": {
+        "RecvCopyIssue_us": {
+          "count": 2560,
+          "p50": 2.814,
+          "p95": 4.8031,
+          "minimum": 2.538,
+          "maximum": 5.988
+        },
+        "RecvDdrBarrier_us": {
+          "count": 2560,
+          "p50": 0.236,
+          "p95": 1.3791999999999989,
+          "minimum": 0.047,
+          "maximum": 2.943
+        },
+        "RecvMte3Sync_us": {
+          "count": 2560,
+          "p50": 0.001,
+          "p95": 0.001,
+          "minimum": 0.0,
+          "maximum": 0.001
+        },
+        "RecvPublishIssue_us": {
+          "count": 2560,
+          "p50": 0.016,
+          "p95": 0.017,
+          "minimum": 0.016,
+          "maximum": 0.017
+        }
+      },
+      "reduction_pct": 0.0
+    },
+    {
+      "shape": "uniform1024",
+      "row_order": "source",
+      "mode": "strided",
+      "graph_us_per_kernel": {
+        "count": 60,
+        "p50": 17.881669998168945,
+        "p95": 17.973161101341248,
+        "minimum": 17.79006004333496,
+        "maximum": 18.013720512390137
+      },
+      "window_p50": [
+        17.890679836273193,
+        17.876920104026794
+      ],
+      "phases_us": {
+        "RecvCopyIssue_us": {
+          "count": 2560,
+          "p50": 2.817,
+          "p95": 4.8611499999999985,
+          "minimum": 2.537,
+          "maximum": 6.496
+        },
+        "RecvDdrBarrier_us": {
+          "count": 2560,
+          "p50": 0.223,
+          "p95": 1.267,
+          "minimum": 0.046,
+          "maximum": 2.329
+        },
+        "RecvMte3Sync_us": {
+          "count": 2560,
+          "p50": 0.001,
+          "p95": 0.001,
+          "minimum": 0.0,
+          "maximum": 0.001
+        },
+        "RecvPublishIssue_us": {
+          "count": 2560,
+          "p50": 0.016,
+          "p95": 0.017,
+          "minimum": 0.016,
+          "maximum": 0.017
+        }
+      },
+      "reduction_pct": 0.040249836868211375
+    },
+    {
+      "shape": "uniform1024",
+      "row_order": "legacy",
+      "mode": "contiguous",
+      "graph_us_per_kernel": {
+        "count": 60,
+        "p50": 16.168460249900818,
+        "p95": 16.239936530590057,
+        "minimum": 16.105979681015015,
+        "maximum": 16.263760328292847
+      },
+      "window_p50": [
+        16.167699694633484,
+        16.170490384101868
+      ],
+      "phases_us": {
+        "RecvCopyIssue_us": {
+          "count": 2560,
+          "p50": 2.6345,
+          "p95": 3.104,
+          "minimum": 2.052,
+          "maximum": 4.4
+        },
+        "RecvDdrBarrier_us": {
+          "count": 2560,
+          "p50": 0.555,
+          "p95": 1.245,
+          "minimum": 0.051,
+          "maximum": 1.778
+        },
+        "RecvMte3Sync_us": {
+          "count": 2560,
+          "p50": 0.001,
+          "p95": 0.001,
+          "minimum": 0.0,
+          "maximum": 0.001
+        },
+        "RecvPublishIssue_us": {
+          "count": 2560,
+          "p50": 0.016,
+          "p95": 0.017,
+          "minimum": 0.016,
+          "maximum": 0.017
+        }
+      },
+      "reduction_pct": 9.617208724458681
+    },
+    {
+      "shape": "uniform1024",
+      "row_order": "source",
+      "mode": "contiguous",
+      "graph_us_per_kernel": {
+        "count": 60,
+        "p50": 16.1627197265625,
+        "p95": 16.22681200504303,
+        "minimum": 16.095999479293823,
+        "maximum": 16.28690004348755
+      },
+      "window_p50": [
+        16.160809993743896,
+        16.162909865379333
+      ],
+      "phases_us": {
+        "RecvCopyIssue_us": {
+          "count": 2560,
+          "p50": 2.6275,
+          "p95": 3.0962499999999986,
+          "minimum": 2.049,
+          "maximum": 4.291
+        },
+        "RecvDdrBarrier_us": {
+          "count": 2560,
+          "p50": 0.561,
+          "p95": 1.2540999999999995,
+          "minimum": 0.051,
+          "maximum": 2.167
+        },
+        "RecvMte3Sync_us": {
+          "count": 2560,
+          "p50": 0.001,
+          "p95": 0.001,
+          "minimum": 0.0,
+          "maximum": 0.001
+        },
+        "RecvPublishIssue_us": {
+          "count": 2560,
+          "p50": 0.016,
+          "p95": 0.017,
+          "minimum": 0.016,
+          "maximum": 0.017
+        }
+      },
+      "reduction_pct": 9.649298639928695
+    }
+  ],
+  "full_operator_validation": "Host extension build/import and complete device kernel compilation only; multi-rank execution not run",
+  "limitations": "Warm prefilled local inbox; row maps prepared on CPU; excludes network arrival, production scheduler and concurrent GMM/Combine",
+  "base_commit": "d212980dd25d2a21333c19d1ff56d24193b85ed0",
+  "source_sha256": {
+    "csrc/jit_kernels/mega_moe.hpp": "4ba83b5d2060c93ee3204bc7e2d7909fe004a8994a8adf5022babc8dababd814",
+    "deep_gemm/include/deep_gemm/ep64_dispatch/comm.hpp": "21204d2a56e823bacf1cceb4e921c802de236bc9d2cd19456ab8c7dfc3a71d2c",
+    "deep_gemm/include/deep_gemm/ep64_dispatch/layout.hpp": "a408a3fa5c4838662c9bf3322f12cf37d70b95498db3eff43355a90573437bb5",
+    "deep_gemm/include/deep_gemm/ep64_dispatch/mega_moe.hpp": "8148762740f2e4b7a591229e8dcce95b75e3e5ffaad92e9b072cbe012a5c3e2c",
+    "tests/dispatch_recv_ready.asc": "c0a29a2af803d1cb65d29ec6f3564ef1ea2d1836f9e8663984590fd897bb2735",
+    "tests/dispatch_source_order_compile.asc": "c14a24972a56f18c9a1260fba671d5d90d491ba56cddc7f3c297f9f9275f24f8",
+    "tests/megamoe_dispatch_recv_ready.py": "b8dad27a79b82b75dfb14e363eb7bdf37efa2d73b2e82eb070a8083a84c1e154"
+  },
+  "tilexr_header_commit": "aa46a804ce427dcc790ace08bb5561ca32587026",
+  "build_artifacts_sha256": {
+    "full-order1.rel.o": "4106115b2c1542a3bac393006038ccc68c03f1674e6732225136cff05c447f5d",
+    "full-order0.rel.o": "5d9a9260f1fba00b7b2a939da91bef88d016ac842f1942e9d3c63a6e61e678f6"
+  },
+  "cpu_verification": "42 Python tests and C++ row-ownership/layout executable passed",
+  "device_trace_launches": 168,
+  "host_build": "CANN hcc GCC14.3.0; task-local elfutils 0.194 headers; build and import passed"
+}

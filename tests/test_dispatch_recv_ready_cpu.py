@@ -10,6 +10,39 @@ from megamoe_dispatch_recv_ready import Args, export_timings, make_case, owned_r
 
 
 class ReadyReceiveTests(unittest.TestCase):
+    def test_source_order_keeps_each_expert_source_run_contiguous_and_preserves_routes(self):
+        cases = ([[17, 0, 0], [0, 1, 0], [5, 2, 0], [2, 0, 0]],
+                 [[257, 1], [1, 17], [0, 0], [17, 0]],
+                 [[129], [129], [129], [129]])
+        for counts in cases:
+            with self.subTest(counts=counts):
+                source_case = make_case(counts, hidden=512, row_order='source')
+                legacy_case = make_case(counts, hidden=512, row_order='legacy')
+                rows = [tuple(map(int, source_case['mapping'][b, m, :3]))
+                        for b, valid in enumerate(source_case['valid_rows']) for m in range(int(valid))]
+                matrix = np.asarray(counts)
+                chunks = (matrix + 15) // 16
+                prefixes = chunks.cumsum(axis=1) - chunks
+                expected = [(s, slot, int(prefixes[s, e])) for e in range(matrix.shape[1])
+                            for s in range(matrix.shape[0]) for slot in range(int(matrix[s, e]))]
+                self.assertEqual(rows, expected)
+                # Compare complete payloads and Combine destinations by source route,
+                # independent of where either row order places that route.
+                def routes(case):
+                    return {tuple(map(int, case['mapping'][b, m, :3])):
+                            (case['expected_x'][b, m].tobytes(), case['expected_sf'][b, m].tobytes(),
+                             int(case['expected_weights'][b, m]), int(case['expected_metadata'][b, m]))
+                            for b, valid in enumerate(case['valid_rows']) for m in range(int(valid))}
+                self.assertEqual(routes(source_case), routes(legacy_case))
+
+    def test_m_blocks_match_expert_cursor_fraction_distribution(self):
+        case = make_case([[257], [1], [0], [17]], hidden=512, row_order='source')
+        self.assertEqual(case['valid_rows'].tolist(), [144, 131])
+        self.assertEqual(case['mapping'][0, 143, :2].tolist(), [0, 143])
+        self.assertEqual(case['mapping'][1, 0, :2].tolist(), [0, 144])
+        self.assertEqual(case['mapping'][1, 113, :2].tolist(), [1, 0])
+        self.assertEqual(case['mapping'][1, 114, :2].tolist(), [3, 0])
+
     def test_packet_tails_and_row_permutation_cover_each_route_once(self):
         for counts in (np.full((16, 2), 17), np.array([[17, 0], [0, 1], [5, 2], [2, 0]])):
             with self.subTest(counts=counts.tolist()):

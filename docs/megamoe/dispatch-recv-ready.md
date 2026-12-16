@@ -1,0 +1,45 @@
+# 单卡测试：输入到达后的整理与完成发布
+
+这个测试预先在一张 NPU 的 GM 中填好 fast-WQE inbox，使用32个 AIV1 将输入整理到 routed GM，并发布32份完成计数。适合隔离本地搬运与发布开销；不需要第二台机器、HCCL、TileXR 或实际 URMA 队列。
+
+测试直接启动 CANN 9.3 / dav-3510 的独立混合 kernel：AIC 和 AIV0 立即返回，AIV1 按 `core, core+32, ...` 分摊每个最多256行的 M-block。沿用生产路径的16行 packet、独立 X/scale 区、三槽 UB 搬运流水、cache hint、路由信息写入以及四分片原子发布。它是使用相同搬运原语的 microbenchmark，没有运行完整融合 kernel。
+
+## 构建与运行
+
+在已有 CANN 9.3、C++编译器、NumPy、PyTorch 与 torch_npu 的 dav-3510 环境执行。构建不启动设备；运行时使用一张已空闲并按本地约定取得使用权的卡。
+
+```bash
+# 先 source 本机 CANN set_env.sh。
+bash scripts/build_dispatch_recv_ready.sh /tmp/dispatch-recv-ready-build 5120
+
+python3 tests/megamoe_dispatch_recv_ready.py \
+  --build-dir /tmp/dispatch-recv-ready-build \
+  --output /tmp/dispatch-recv-ready-result \
+  --device 0 --hidden 5120 --sources 16 --experts 1 --rows-per-source 16
+```
+
+默认配置为16个模拟来源，每来源向一个本地专家贡献16行，组成一个256行 block；这是单卡内存中的模拟来源，不创建16个进程。每个 packet 占84480字节：16×5120字节 X，加16×160字节 scale。隐藏维度在构建时固定，运行参数必须匹配；输出和构建目录必须尚不存在。
+
+`--counts counts.json` 可以代替均匀行数参数，文件内容是 `[source][local_expert]` 的非负整数矩阵。例如以下四个模拟来源向两个专家贡献不同的行数，并包含空专家来源和不足16行的尾包：
+
+```json
+[[17, 0], [0, 1], [5, 2], [2, 0]]
+```
+
+来源数量接受1/2/4/8/16/32/64，每项行数0～4096且全局非空。各来源的区域预留相同数量的 packet；区内按专家和 packet 顺序密排。来源计数相等时按256行 block 分条，不等时用互质步长重排。多个专家和较大行数会生成多个 block，每个 block 的物理步长保持256行，尾部无效行保留毒值。
+
+## 计时与校验
+
+默认10轮预热、30轮正式 stream-event 采样。inbox、专家前缀、行映射和参考在计时外准备。每轮重置输出与进度后，只计选定 kernel；逐字节校验 X/scale、路由权重/来源、无效行毒值和进度保护区均在 event 外。每个 block 必须有32个发布者，每个分片计数为8，包括没有有效行可搬的核。
+
+正式采样不读细分时间戳；额外运行一次 trace kernel，记录每个 block、每个 AIV1 的四个边界：开始处理、搬运提交结束、已有的 payload 排空结束、完成计数提交结束。生成：
+
+- `result.json`：每轮正式耗时、Min/P50/P95/P99/Max、参数、校验结果和每核分段耗时。
+- `receive.perfetto.json`：可在 Perfetto 打开的 copy issue、payload drain、publish issue 时间线。
+- `core_cycles.npy`：原始 `[block, 32, 4]` cycle，系统计数频率为1GHz。
+
+copy issue 段包含行映射读取、地址计算、UB credit 等待、X/scale 的 DMA 提交和路由写入。每核 trace 最后边界是原子操作提交，完整 stream event 还包含 kernel 结束前的 MTE3 排空，不能把二者当作同一个完成口径。
+
+inbox 在各轮复用，不强制冷缓存。该结果不包含真实 URMA 写入后的缓存状态、到达检测、专家计数/前缀构建、生产调度器、GMM1 或并发 epilogue 的竞争。因此用于比较本地整理方案；候选优化仍需回到完整融合路径验证精度和端到端收益。
+
+当前准备版本尚未经过 CANN 设备编译及实机验证；CPU 布局和汇总检查不替代设备证据。

@@ -52,6 +52,8 @@ Dispatch 完成提交后，同一核可以在同一条 SQ 继续提交 Combine�
 
 ### 接收端分阶段打点
 
+只关注输入已到达后的搬运与发布时，可使用[单卡 microbenchmark](megamoe/dispatch-recv-ready.md)，无需 URMA 通信域。
+
 沿用 `--dispatch-phase-trace`（launcher）或 `--dispatch-phase-dir <path>`（worker），不新增同步或功能开关。新增事件只在 phase trace kernel 中记录；关闭 phase 时，timer-only 和普通 kernel 不执行新增的读钟、记录与计数。原生 v4 GM timer 的协议和事件保持不变。
 
 | 事件 | 边界与参数 |

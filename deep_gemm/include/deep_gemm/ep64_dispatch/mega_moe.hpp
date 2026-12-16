@@ -21,6 +21,9 @@ namespace deep_gemm::ep64_dispatch {
 #ifndef DEEP_GEMM_TILEXR_OP_MODE
 #define DEEP_GEMM_TILEXR_OP_MODE 0
 #endif
+#ifndef DEEP_GEMM_DISPATCH_CONTIGUOUS_RECV
+#define DEEP_GEMM_DISPATCH_CONTIGUOUS_RECV 1
+#endif
 // full=0, dispatch=1, combine=2, no-combine=3, no-dispatch=4, dispatch-combine=5。
 inline constexpr bool kRunDispatch = DEEP_GEMM_TILEXR_OP_MODE != 2 && DEEP_GEMM_TILEXR_OP_MODE != 4 && DEEP_GEMM_TILEXR_OP_MODE != 6;
 inline constexpr bool kRunGmm = DEEP_GEMM_TILEXR_OP_MODE == 0 || DEEP_GEMM_TILEXR_OP_MODE == 3 || DEEP_GEMM_TILEXR_OP_MODE == 4 || DEEP_GEMM_TILEXR_OP_MODE == 6;
@@ -2115,8 +2118,17 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr bool kCanPackTwoRows = kWorkspace.dispatch_urma_prioritize_epilogue and
         kConfig.num_ranks == 2 * kNumAICores and
         (kConfig.num_input_sf_pairs * sizeof(int16_t)) % kNumUBAlignmentBytes == 0;
-    constexpr uint32_t kPullUbRows = kNumPullStages + (kCanPackTwoRows ? 1 : 0);
-    static_assert(not kCanPackTwoRows or kPullUbRows == kDispatchPackRowsPerSlot * kDispatchPackSlots);
+#if DEEP_GEMM_DISPATCH_TILEXR
+    constexpr bool kCanContiguousRecv = DEEP_GEMM_DISPATCH_CONTIGUOUS_RECV and kRunDispatch and
+        kLowLatency and kConfig.num_ranks == 64 and kConfig.num_experts == 384 and
+        kConfig.num_topk == 6 and kConfig.hidden == 5120 and
+        kConfig.num_max_tokens_per_rank == BLOCK_M and BLOCK_M == 8 * kNumAICores and
+        (kConfig.num_input_sf_pairs * sizeof(int16_t)) % kNumUBAlignmentBytes == 0;
+#else
+    constexpr bool kCanContiguousRecv = false;
+#endif
+    constexpr uint32_t kPullUbRows = kCanContiguousRecv ? 8 : kNumPullStages + (kCanPackTwoRows ? 1 : 0);
+    static_assert(kCanContiguousRecv or not kCanPackTwoRows or kPullUbRows == kDispatchPackRowsPerSlot * kDispatchPackSlots);
     constexpr ub_ptr<float8_e4m3_t> ub_pull_token(1, kConfig.hidden, ub_output_sf.offset(kNumEpilogueStages));
     constexpr ub_ptr<int16_t> ub_pull_sf(1, aligned(kConfig.num_input_sf_pairs * sizeof(int16_t), kNumUBAlignmentBytes) / sizeof(int16_t),
                                          ub_pull_token.offset(kPullUbRows));
@@ -2265,6 +2277,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         uint32_t segment_prefix_experts = 0;
         uint64_t segment_offsets[kWorkspace.dispatch_urma_expert_segments ? kConfig.num_ranks : 1]{};
         uint64_t inbox_wait_begin = 0;
+        uint64_t block_begin = 0;
+        bool contiguous = false;
+        uint32_t grouped_prefix_experts = 0;
+        uint64_t grouped_segment_offsets[2]{};
     };
     DispatchPullState pull{.m_idx_in_block = core_idx};
 
@@ -2291,9 +2307,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 return round;
 
             uint32_t expert_m_begin;
+            // 包含本次成功游标查询和后续初始化；未就绪的查询不形成虚假接收块。
+            const uint64_t block_begin = trace.now();
             pull.valid_m = pull.expert.advance_to(buffer, pull.pool_block_idx, &expert_m_begin, not metadata_ready);
             if (pull.valid_m == 0)
                 return round;
+            pull.block_begin = block_begin;
             pull.expert_m_begin = expert_m_begin;
             if (expert_m_begin == 0) {
                 pull.src_m_end = kWorkspace.expert_src_m_end.get_ptr(buffer, pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
@@ -2327,8 +2346,22 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 }
                 if constexpr (kWorkspace.dispatch_urma_expert_segments) {
                     constexpr uint32_t local_experts = kConfig.num_experts / kConfig.num_ranks;
+                    // stride=0 由元数据发布者验证所有来源计数一致；此路径只接收完整的4行×64来源块。
+                    pull.contiguous = kCanContiguousRecv and pull.src_m_stride == 0 and
+                        pull.expert.num_expert_tokens == BLOCK_M and pull.valid_m == BLOCK_M;
+                    if (pull.contiguous) {
+                        // 每核只维护自身两个来源的历史packet前缀；通用路径的完整缓存保持独立。
+                        while (pull.grouped_prefix_experts < pull.expert.local_expert_idx) {
+                            for (uint32_t group = 0; group < 2; ++group) {
+                                const uint32_t rows = asc_load_dev(kWorkspace.expert_recv_stats.get_ptr(
+                                    buffer, (2 * core_idx + group) * local_experts + pull.grouped_prefix_experts));
+                                pull.grouped_segment_offsets[group] += layout::dispatch_chunk_count(rows);
+                            }
+                            ++pull.grouped_prefix_experts;
+                        }
+                    }
                     // The cursor has gated the counts for all preceding experts, including empty ones.
-                    while (pull.segment_prefix_experts < pull.expert.local_expert_idx) {
+                    while (not pull.contiguous and pull.segment_prefix_experts < pull.expert.local_expert_idx) {
                         for (uint32_t source = 0; source < kConfig.num_ranks; ++source) {
                             const uint32_t rows = asc_load_dev(kWorkspace.expert_recv_stats.get_ptr(
                                 buffer, source * local_experts + pull.segment_prefix_experts));
@@ -2353,6 +2386,84 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     pull.src_rank_idx = 0;
             }
         }
+
+#if DEEP_GEMM_DISPATCH_TILEXR
+        if constexpr (kCanContiguousRecv) {
+            if (pull.contiguous) {
+                // 两个来源各4个连续目标行；不改变GMM、Combine或packet的物理布局。
+                const uint32_t first_row = core_idx * 8;
+                __gm__ uint64_t* records[8];
+                uint64_t metadata[8];
+                for (uint32_t row = 0; row < 8; ++row) {
+                    const uint32_t source = 2 * core_idx + row / 4;
+                    records[row] = kWorkspace.fast_src_metadata.get_ptr(buffer,
+                        active_bank * layout::kFastSrcMetadataBankElems + kConfig.get_src_metadata_idx(
+                            pull.expert.local_expert_idx, source, row % 4, layout::kNumFastSrcSlotsPerExpert));
+                    metadata[row] = asc_load_dev(records[row]);
+                    if ((metadata[row] & layout::kRecordArrivalBit) == 0)
+                        return round;
+                    metadata[row] &= ~uint64_t{layout::kRecordArrivalBit};
+                }
+                uint64_t packets[2];
+                for (uint32_t group = 0; group < 2; ++group) {
+                    const uint32_t source = 2 * core_idx + group;
+                    packets[group] = source * kWorkspace.dispatch_packets_per_source + pull.grouped_segment_offsets[group];
+                    if (jetty.has_peer(source) and
+                            asc_load_dev(kWorkspace.dispatch_chunk_ready.get_ptr(buffer, packets[group])) != dispatch_epoch)
+                        return round;
+                }
+                asc_sync_data_barrier(DSB_DDR);
+                const uint64_t bulk_begin = trace.now();
+                for (uint32_t stage = 0; stage < kNumPullStages; ++stage)
+                    wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage);
+                for (uint32_t group = 0; group < 2; ++group) {
+                    const uint32_t source = 2 * core_idx + group;
+                    if (jetty.has_peer(source)) {
+                        auto base = kWorkspace.dispatch_expert_inbox.get_ptr(buffer, packets[group] * kWorkspace.dispatch_packet_bytes);
+                        copy_gm_to_ub(ub_pull_token[group * 4], reinterpret_cast<__gm__ float8_e4m3_t*>(base),
+                            4, kConfig.hidden, kConfig.hidden, kConfig.hidden, asc_load_l2_cache_mode::NOTALLOC_DROP);
+                        copy_gm_to_ub(ub_pull_sf[group * 4], reinterpret_cast<__gm__ int16_t*>(
+                            base + layout::dispatch_zc_sf_offset(kConfig.hidden)), 4,
+                            kConfig.num_input_sf_pairs * sizeof(int16_t), layout::dispatch_zc_sf_stride(kConfig.hidden),
+                            ub_pull_sf.shape_n * sizeof(int16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
+                    } else {
+                        // 自身token索引可能不连续，保留逐行读取；仍参加同一块计时和校验。
+                        for (uint32_t row = group * 4; row < (group + 1) * 4; ++row) {
+                            const uint32_t token = static_cast<uint32_t>(metadata[row]) / kConfig.num_topk;
+                            copy_gm_to_ub(ub_pull_token[row], kWorkspace.input.acts.data.get_ptr(buffer,
+                                static_cast<uint64_t>(token) * kConfig.hidden), kConfig.hidden);
+                            copy_gm_to_ub(ub_pull_sf[row].ptr(), kWorkspace.input.acts.sf.get_ptr(buffer,
+                                static_cast<uint64_t>(token) * kConfig.num_input_sf_pairs), 1,
+                                kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t));
+                        }
+                    }
+                }
+                notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, 0);
+                wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, 0);
+                const uint64_t ring_row = kConfig.get_ring_m_idx(pull.pool_block_idx, first_row);
+                copy_ub_to_gm(kWorkspace.routed.l1_acts.data.get_ptr(buffer, ring_row * kConfig.hidden),
+                    ub_pull_token.ptr(), 8, kConfig.hidden, kConfig.hidden, kWriteThroughShare);
+                copy_ub_to_gm(kWorkspace.routed.l1_acts.sf.get_ptr(buffer, ring_row * kConfig.num_input_sf_pairs),
+                    ub_pull_sf.ptr(), 8, kConfig.num_input_sf_pairs,
+                    kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
+                notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
+                for (uint32_t row = 0; row < 8; ++row) {
+                    const uint32_t source = 2 * core_idx + row / 4;
+                    const uint32_t topk = static_cast<uint32_t>(metadata[row]);
+                    const uint64_t pool_row = static_cast<uint64_t>(pull.pool_block_idx) * BLOCK_M + first_row + row;
+                    asc_store_dev(kWorkspace.routed.topk_weights.template get_ptr<uint32_t>(buffer, pool_row),
+                        static_cast<uint32_t>(metadata[row] >> 32));
+                    asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, pool_row),
+                        static_cast<uint32_t>(kConfig.get_combine_m_idx(topk % kConfig.num_topk, topk / kConfig.num_topk)) | (source << 24));
+                    asc_store_dev(records[row], uint64_t{0});
+                }
+                trace.end(PhaseEvent::DispatchIssue, bulk_begin, pull.pool_block_idx,
+                          pull.expert.local_expert_idx, 8);
+                round.rows += 8;
+                pull.m_idx_in_block = pull.valid_m;
+            }
+        }
+#endif
 
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? ceil_div(BLOCK_M, kNumAICores) : kNumCommRowsPerStep) and pull.m_idx_in_block < pull.valid_m; ++ step_idx) {
             const uint32_t m_idx_in_block = pull.m_idx_in_block;
@@ -2688,6 +2799,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     publish_block_progress(layout::kLinear2Ready, num_shared_m_blocks + pull.pool_block_idx);
             }
             trace.end(PhaseEvent::DispatchSync, sync_begin, pull.pool_block_idx, pull.expert.local_expert_idx, 1);
+            const uint32_t owned_rows = core_idx < pull.valid_m
+                ? ceil_div(pull.valid_m - core_idx, kNumAICores) : 0;
+            if constexpr (kTrace or PhaseTrace<kTrace>::kTimer)
+                asc_sync_pipe(PIPE_MTE3);
+            if (owned_rows)
+                trace.end(PhaseEvent::DispatchBlock, pull.block_begin, pull.pool_block_idx,
+                          pull.expert.local_expert_idx, owned_rows);
             ++ pull.pool_block_idx;
             pull.m_idx_in_block = core_idx;
             if constexpr (kPeerOwner)

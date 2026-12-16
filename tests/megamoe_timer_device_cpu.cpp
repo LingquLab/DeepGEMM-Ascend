@@ -3,6 +3,7 @@
 #include <vector>
 #include <deep_gemm/dispatch_pair.hpp>
 #include <deep_gemm/mega_moe_timer_device.hpp>
+#include <deep_gemm/ep64_dispatch/native_timer.hpp>
 
 using namespace deep_gemm::mega_moe;
 
@@ -37,7 +38,7 @@ int main() {
     const auto gmm = 2 * (FIXED_TIMING_COUNT + AIC_GMM1_ISSUE * MAX_DYNAMIC_ITER);
     assert(data[0] < data[gmm] && data[gmm] < data[gmm + 1] && data[gmm + 1] < data[1]);
     assert(data[N_TIMING_COUNTER + AIC_GMM1_ISSUE] == 1);
-    assert(data[N_TIMING_COUNT_END + MAX_TAGGED_ITER] == 9);
+    assert(data[N_TIMING_COUNT_END + MAX_TAGGED_ITER] == (int64_t{4} << 32 | 2));
     assert(data[N_TIMING_COUNT_END + 2 * MAX_TAGGED_ITER] == 0);
     assert(data[VERSION_OFFSET] == TIMER_PROTOCOL_VERSION);
 
@@ -64,5 +65,11 @@ int main() {
     assert(dispatch_pair_stride(10, 42, 32) == 32);
     assert(!dispatch_pair_stride(10, 43, 32) && !dispatch_pair_stride(10, 9, 32));
     assert(!dispatch_pair_stride(10, 10, 32));
+    deep_gemm::ep64_dispatch::NativeTimer<true> native;
+    native.open(data.data(), 0);
+    native.dynamic(AIV_DISPATCH_BLOCK, 10, 20, 23, 8);
+    native.close();
+    assert(data[N_TIMING_COUNT_END + 4 * MAX_TAGGED_ITER] == (int64_t{24} << 32 | 8));
+    assert(data[N_TIMING_COUNTER + AIV_DISPATCH_BLOCK] == 1);
     std::printf("%d %d\n", TIMER_PROTOCOL_VERSION, TOTAL_BUFFER_SIZE);
 }

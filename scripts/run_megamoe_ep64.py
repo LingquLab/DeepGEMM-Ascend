@@ -267,8 +267,8 @@ def verify(args, output):
                 if op_mode == 'no-dispatch' and any(e['name'].startswith(('AIV_METADATA', 'AIV_DISPATCH_'))
                                                        for e in trace['traceEvents']):
                     raise RuntimeError(f'Unexpected dispatch in no-dispatch trace: {directory}, rank {rank}')
-                if metadata['timer_protocol'] != 4:
-                    raise RuntimeError(f'Expected native timer protocol 4: {directory}, rank {rank}')
+                if metadata['timer_protocol'] != 5:
+                    raise RuntimeError(f'Expected native timer protocol 5: {directory}, rank {rank}')
                 alignment = metadata.get('clock_alignment')
                 if args.clock_align and (not alignment or 'release_skew_cycles' not in alignment):
                     raise RuntimeError(f'Missing verified clock alignment: {directory}, rank {rank}')

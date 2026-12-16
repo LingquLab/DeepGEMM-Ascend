@@ -29,6 +29,7 @@ enum class PhaseEvent : uint64_t {
     DispatchPackAfterPull = 59,
     DispatchInputWait = 60,
     DispatchPackWaitVeto = 61,
+    DispatchBlock = 62,
 };
 
 constexpr uint64_t kPhaseTraceMagic = 0x44474d4d54524333ULL;
@@ -98,6 +99,7 @@ struct PhaseTrace {
                 case PhaseEvent::DispatchRecordWait: timer.dynamic(AIV_DISPATCH_WAIT, begin, stop, task); break;
                 case PhaseEvent::DispatchIssue: timer.dynamic(AIV_DISPATCH_ISSUE, begin, stop, task, detail1); break;
                 case PhaseEvent::DispatchSync: timer.dynamic(AIV_DISPATCH_SYNC, begin, stop, task); break;
+                case PhaseEvent::DispatchBlock: timer.dynamic(AIV_DISPATCH_BLOCK, begin, stop, task, detail1); break;
                 case PhaseEvent::SwigluIssue:
                     timer.dynamic(flags ? AIV_SHARED_SWIGLU_ISSUE : AIV_SWIGLU_ISSUE, begin, stop); break;
                 case PhaseEvent::Gmm2FixSync:

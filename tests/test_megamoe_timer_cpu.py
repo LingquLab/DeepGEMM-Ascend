@@ -41,7 +41,7 @@ class Raw:
         self.data[offset], self.data[offset + 1] = start, end
         if family in timer.TAG_FAMILIES:
             tag = timer.N_TIMING_COUNT_END + lane * timer.TAGS_PER_CORE + timer.TAG_FAMILIES.index(family) * timer.MAX_TAGGED_ITER
-            self.data[tag] = (tile + 1) * 2 + rows - 1
+            self.data[tag] = ((tile + 1) << 32) | rows if family in ('AIV_DISPATCH_BLOCK', 'AIV_DISPATCH_ISSUE') else (tile + 1) * 2 + rows - 1
 
 
 class TimerTests(unittest.TestCase):
@@ -156,7 +156,7 @@ class TimerTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             self.assertEqual(timer.export_trace(Raw(), directory, clock_alignment=alignment), 96)
             trace = json.loads((Path(directory) / 'rank0000_timer.json').read_text())
-        self.assertEqual(trace['metadata']['timer_protocol'], 4)
+        self.assertEqual(trace['metadata']['timer_protocol'], timer.TIMER_PROTOCOL_VERSION)
         self.assertEqual(trace['metadata']['clock_alignment'], alignment)
         first = next(e for e in trace['traceEvents'] if e['ph'] in ('X', 'i'))
         self.assertEqual((first['ts'], first['args']['duration_us']), (.2, 5.))
@@ -257,6 +257,15 @@ class TimerTests(unittest.TestCase):
         raw.event(2, 'AIV_DISPATCH_WAIT', 1600, 1800)
         raw.data[timer.N_TIMING_COUNT_END + 2 * timer.TAGS_PER_CORE] = 0
         with self.assertRaisesRegex(ValueError, 'invalid .* tile tag'):
+            timer.decode(raw)
+
+    def test_complete_receive_block_keeps_tile_and_eight_rows(self):
+        raw = Raw()
+        raw.event(2, 'AIV_DISPATCH_BLOCK', 1100, 5900, tile=23, rows=8)
+        event = next(e for e in timer.decode(raw) if e[3] == 'AIV_DISPATCH_BLOCK')
+        self.assertEqual(event[5:], (1100, 5900, 23, 8))
+        raw.event(2, 'AIV_DISPATCH_BLOCK', 1100, 5900, tile=23, rows=0)
+        with self.assertRaisesRegex(ValueError, 'invalid receive block tag'):
             timer.decode(raw)
 
 

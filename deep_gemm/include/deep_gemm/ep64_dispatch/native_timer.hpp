@@ -7,7 +7,7 @@
 
 namespace deep_gemm::ep64_dispatch {
 
-// 原生v4 GM布局的设备端写者；不读取或转换phase trace缓冲区。
+// 原生v5 GM布局的设备端写者；不读取或转换phase trace缓冲区。
 template <bool Enabled>
 struct NativeTimer {
     __gm__ int64_t* data = nullptr;
@@ -40,10 +40,15 @@ struct NativeTimer {
                 asc_store_dev(data + lane * COUNTERS_PER_CORE + 2 * slot + 1, static_cast<int64_t>(end));
             }
             const int family = type == AIV_DISPATCH_WAIT ? 0 : type == AIV_DISPATCH_ISSUE ? 1 :
-                               type == AIV_DISPATCH_SYNC ? 2 : type == AIC_GMM1_ISSUE ? 3 : -1;
-            if (index < MAX_TAGGED_ITER and family >= 0)
+                               type == AIV_DISPATCH_SYNC ? 2 : type == AIC_GMM1_ISSUE ? 3 :
+                               type == AIV_DISPATCH_BLOCK ? 4 : -1;
+            if (index < MAX_TAGGED_ITER and family >= 0) {
+                const int64_t tag = (type == AIV_DISPATCH_BLOCK or type == AIV_DISPATCH_ISSUE)
+                    ? ((static_cast<int64_t>(tile) + 1) << 32) | rows
+                    : (static_cast<int64_t>(tile) + 1) * 2 + rows - 1;
                 asc_store_dev(data + N_TIMING_COUNT_END + lane * TAGS_PER_CORE + family * MAX_TAGGED_ITER + index,
-                              (static_cast<int64_t>(tile) + 1) * 2 + rows - 1);
+                              tag);
+            }
         }
     }
 

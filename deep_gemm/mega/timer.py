@@ -10,7 +10,7 @@ import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 4
+TIMER_PROTOCOL_VERSION = 5
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL',
@@ -22,6 +22,7 @@ DYNAMIC_NAMES = [
     'AIC_SHARED_GMM2_ISSUE', 'AIV_SWIGLU_ISSUE', 'AIV_SHARED_SWIGLU_ISSUE',
     'AIV_COMBINE_WAIT', 'AIV_SHARED_GMM2_WAIT', 'AIV_COMBINE_ISSUE', 'AIV_REDUCE_ISSUE',
     'AIV1_SCHED_POLL',
+    'AIV_DISPATCH_BLOCK',
 ]
 MAX_DYNAMIC_ITER = 8192
 N_CORE_COUNT = 96
@@ -30,7 +31,7 @@ DYNAMIC_ITER_PER_CORE = (len(DYNAMIC_NAMES) + 15) // 16 * 16
 N_TIMING_COUNTER = N_CORE_COUNT * COUNTERS_PER_CORE
 N_TIMING_COUNT_END = N_TIMING_COUNTER + N_CORE_COUNT * DYNAMIC_ITER_PER_CORE
 MAX_TAGGED_ITER = 256
-TAG_FAMILIES = ('AIV_DISPATCH_WAIT', 'AIV_DISPATCH_ISSUE', 'AIV_DISPATCH_SYNC', 'AIC_GMM1_ISSUE')
+TAG_FAMILIES = ('AIV_DISPATCH_WAIT', 'AIV_DISPATCH_ISSUE', 'AIV_DISPATCH_SYNC', 'AIC_GMM1_ISSUE', 'AIV_DISPATCH_BLOCK')
 TAGS_PER_CORE = len(TAG_FAMILIES) * MAX_TAGGED_ITER
 TOTAL_BUFFER_SIZE = N_TIMING_COUNT_END + N_CORE_COUNT * TAGS_PER_CORE
 VERSION_OFFSET = COUNTERS_PER_CORE - 1
@@ -149,11 +150,14 @@ def decode(raw, rank=0):
             if family in TAG_FAMILIES and 0 <= index < MAX_TAGGED_ITER:
                 tag = int(raw[N_TIMING_COUNT_END + lane * TAGS_PER_CORE
                               + TAG_FAMILIES.index(family) * MAX_TAGGED_ITER + index])
-                if tag < 2 or (family != 'AIV_DISPATCH_ISSUE' and tag & 1):
+                if family in ('AIV_DISPATCH_BLOCK', 'AIV_DISPATCH_ISSUE'):
+                    tile, rows = (tag >> 32) - 1, tag & 0xffffffff
+                    if tile < 0 or not 0 < rows <= 256:
+                        raise ValueError(f'rank {rank} lane {lane}: invalid receive block tag {tag}')
+                elif tag < 2 or (family != 'AIV_DISPATCH_ISSUE' and tag & 1):
                     raise ValueError(f'rank {rank} lane {lane}: missing or invalid {family}[{index}] tile tag {tag}')
-                tile = (tag >> 1) - 1
-                if family == 'AIV_DISPATCH_ISSUE':
-                    rows = 1 + (tag & 1)
+                else:
+                    tile = (tag >> 1) - 1
             events.append((rank, core, LANES[lane_idx], family, index, start, end, tile, rows))
 
         for slot, family in enumerate(FIXED_NAMES):

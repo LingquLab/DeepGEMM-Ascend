@@ -47,6 +47,19 @@ static void check_workspace(uint32_t ranks, uint32_t experts) {
 }
 
 int main() {
+    // 逐核连续8行必须与原来的目标行映射一致，覆盖两个来源的4行且全块无重叠。
+    std::vector<bool> grouped_seen(l::BLOCK_M);
+    for (uint32_t core = 0; core < 32; ++core) {
+        for (uint32_t row = 0; row < 8; ++row) {
+            const uint32_t target = core * 8 + row;
+            const uint32_t source_slot = l::dispatch_stripe_source(target, l::BLOCK_M, 64);
+            assert(source_slot / 4 == 2 * core + row / 4);
+            assert(source_slot % 4 == row % 4);
+            assert(!grouped_seen[target]);
+            grouped_seen[target] = true;
+        }
+    }
+    assert(std::all_of(grouped_seen.begin(), grouped_seen.end(), [](bool x) { return x; }));
     for (uint32_t ranks : {8u, 16u, 32u, 64u}) {
         check_workspace(ranks, 384);
         check_workspace(ranks, 1024);

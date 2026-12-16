@@ -1,5 +1,9 @@
 # PR3：使用 TileXR 通信域运行 MegaMoE
 
+> 本页保留原 PR3 固定版本的运行方法与历史验收记录。PR1–3 汇总后的当前版本和
+> 抽样进度见 [8P、16P 功能抽样](../megamoe/20261215-sample-8p16p.md)；历史性能结论
+> 不能直接用于新版本验收。
+
 本指南用于双机各8卡、EP16：TileXR负责通信域、peer-memory及可选的URMA队列，DeepGEMM执行Dispatch、GMM和Combine。支持七种op-mode，包括仅计算的`no-dispatch-combine`；MTE/URMA由参数选择。首次运行可先用BS32、timer0/clock0核对结果，再按[能力矩阵](../megamoe-capabilities.md)启用打点和计时。
 
 本轮已完成三套同算法full ABBA对照、两套URMA Dispatch路径参考、六种非full模式的12项配对，以及三profile共72个能力抽样。full正式分布每侧每case60轮，非full配对每侧30轮；模型、六BS、timer0/1、clock1与全部边界见[full报告](../megamoe/pr3-full-fixed-16p-20261211.md)和[非full报告](../megamoe/pr3-modes-fixed-16p-20261211.md)。原生no-dispatch是PR1原API，其余五个非full模式为新增原生融合裁剪。原生16p没有同算法URMA Dispatch基线，相关数据只作路径参考。
@@ -18,7 +22,7 @@ TileXR使用同域Host bootstrap做计数、barrier和校验，不创建Torch pr
 - 两端准备兼容的CANN 9.3开发环境、驱动、Python、PyTorch和torch_npu。Host扩展构建需要支持C++20和`<format>`的编译器、pybind11及Deep-JIT所需的elfutils开发文件。
 - 使用匹配的[TileXR PR268](https://github.com/LingquLab/TileXR/pull/268)源码和通信库；本轮部署沿用固定源码`365cb557d05ffa9d94e5d04b41596d08a3df0385`。适配镜像了内部通信布局，不保证任意TileXR版本兼容。
 - 统一验证控制复用该SDK的`HostAllGatherTimeout`；365cb尚未在公共头声明此入口，当前Linux AArch64适配绑定其已验证C++导出符号。升级SDK时须核对原型与导出，缺失会明确报错。各rank须同序交换相同宽度的数据；clock为1/2/2个int64，计数为固定形状CPU tensor。传输异常后的资源清理仍由有界运行器记录并收尾，不能据进程退出宣称SDK已正常销毁。
-- CANN版本名相同不代表shared-QP接口齐全；实际加载的`libra.so`必须提供`RaCtxQpBind`和`RaCtxQpUnbind`（或对应小写符号）。本机对P257缺少这两个接口，TileXR域创建返回`-7`，即使普通HCCL测试通过，也不能据此判断shared-QP可用。应选择完整且匹配的工具链重新构建，不单独替换`libra.so`。
+- CANN版本名相同不代表实际依赖一致。旧SDK `365cb55` 的加载器将未使用的`RaCtxQpBind/Unbind`列为必需符号，P257缺少它们时返回`-7`；这是加载器兼容性问题，修复见[TileXR 3cad038](https://github.com/LingquLab/TileXR/commit/3cad038)，无需为此单独替换`libra.so`。实际调用的HCCP接口仍须存在；核对两端Host/AICPU库的实际路径和哈希后，再进行建链、注册及数据面校验。
 - DeepGEMM包声明了TileLang依赖，`import deep_gemm`会加载HC prenorm的TileLang实现；即使不跑baseline，也需要兼容的TileLang Ascend包。本路径的融合kernel使用Ascend C＋Deep-JIT，TileXR通信域本身不要求TileLang。
 - 正式启动前确认16卡空闲，并取得两端约定的设备资源锁；不终止其他任务。已有匹配环境的官方HCCL Test资格记录应复用，不能将其他机器上的通过当成本机资格。
 

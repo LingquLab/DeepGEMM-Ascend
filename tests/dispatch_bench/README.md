@@ -12,7 +12,7 @@
 
 ## 1. 固定条件和判据
 
-基线为 [DeepGEMM-Ascend d7a9c0e](https://github.com/LingquLab/DeepGEMM-Ascend/tree/d7a9c0e0bb9272b58fe77649b59d9cbf31d5d64f)，参考 [TileXR PR268 365cb557](https://github.com/LingquLab/TileXR/blob/365cb557d05ffa9d94e5d04b41596d08a3df0385/src/moonep/dispatch/urma/kernels/tilexr_moonep_dispatch_kernel.cpp#L858-L920)。目标为 A5 / dav-3510。H5120，I2304，E384，TopK6，Shared1，X 为 5120 B，SF 为 160 B，随包信息为 4 B 权重位串和 4 B Combine 行坐标。
+基线为 [DeepGEMM-Ascend 3d61c92](https://github.com/LingquLab/DeepGEMM-Ascend/tree/3d61c92ce0d9011414dd328b827551fb6f911b56)，参考 [TileXR PR268 365cb557](https://github.com/LingquLab/TileXR/blob/365cb557d05ffa9d94e5d04b41596d08a3df0385/src/moonep/dispatch/urma/kernels/tilexr_moonep_dispatch_kernel.cpp#L858-L920)。目标为 A5 / dav-3510。H5120，I2304，E384，TopK6，Shared1，X 为 5120 B，SF 为 160 B，随包信息为 4 B 权重位串和 4 B Combine 行坐标。
 
 | BS | 目的端首波 | 每个有效跨机 peer 的首波输入 | 基线每源首波 WQE |
 |---:|---|---|---:|
@@ -66,6 +66,8 @@
 | S3 | 最多两个 X 加一个小数据区，三个 SGE |
 | S4 | 最多三个 X 加一个小数据区，四个 SGE |
 
+沿用 PR3 的 `world + 32` 条共享 QP，前 `world` 条预留。双机和 EP64 都显式启用 6+2 端口模式，后 32 条按六口 24 条、两口 8 条分配。发送、回收和日志使用物理编号 `world + slot`，双机为 16～47，EP64 为 64～95。切换到本分支后需重建 Host 扩展。
+
 SQE 48 B，SGE 16 B。一个 SGE 占一个 64 B BB，2～4 个 SGE 占两个 BB。头在 UB 内构造，MTE3 处理跨环发布，完成后再敲门铃。一个批次由一个发送核独占一个 QP，末条申请完成，最终按 SQ frontier 回收。单卡模拟 EID、token 和 SQ，不提交真实队列。A 组测纯构造，A3 在该组没有额外 SF 工作。
 
 GS 在 BS32 对 S3/S4 把同一目的 peer 的 expert 0 和 1 合为一条数据 WQE 和一条 Ready。偶数源预计从 336 WQE / 336 BB 降至 112 WQE / 168 BB。这个对照同时改变分包与 Ready 数，结合 AS 和 H 才能拆解原因。S0、S1 的路由元数据由预排任务表提供，S2～S4 额外验证随包字节。SGL 跨大小比较时应统计构造加打包、SQ 字节、每有效行总成本。
@@ -89,7 +91,7 @@ python tests/dispatch_bench/runner.py --world 64 --groups J,K,L,M,N
 bash tests/dispatch_bench/compile.sh "$TILEXR/include" /tmp/pr3-probe-objects
 python setup.py build_ext --inplace
 export PYTHONPATH="$PWD:${PYTHONPATH:-}"
-export DG_JIT_CACHE_DIR=/tmp/dg-pr3-d7a9c0e-tilexr365cb557
+export DG_JIT_CACHE_DIR=/tmp/dg-pr3-3d61c92-tilexr365cb557
 ```
 
 离线脚本只实例化四个构造器和三种 retire，需先加载 CANN 环境。独立 .o 用于编译检查。实际运行走 DeepJIT，JIT 缓存按版本、工具链、目标、源码与参数隔离。修改头文件时应换缓存目录。运行器在每节点 local rank 0 预热本组构造器，随后各进程加载，同一个进程保留一个通信域和一组预注册 QP。I 使用完整算子单独实例化。矩阵按具体算法改变编译键，其他用例通过运行参数变化。不要将不同 rank 的日志写入同名旧文件。

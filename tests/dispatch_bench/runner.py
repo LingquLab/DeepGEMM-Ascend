@@ -297,8 +297,10 @@ def main():
     else:
         os.environ['TILEXR_COMM_ID']=os.environ['MASTER_ADDR']+':'+os.environ['MASTER_PORT']
         cls=MteDomain if a.world==8 else DispatchDomain
+        # EP16 默认全走六口，显式指定与 EP64 相同的 24+8 分配。
+        ports={'urma_ports':'6+2'} if a.world>8 else {}
         context=cls(RankInfo(rank,a.world),a.install,a.include,(384,64,6,H,2304,1),a.domain,
-                    a.world>8,clock_align=True,lead_us=a.lead_us)
+                    a.world>8,clock_align=True,lead_us=a.lead_us,**ports)
     with context as d, (a.output/f'rank{rank:04d}.jsonl').open('x',encoding='utf8',buffering=1) as f:
         # 每节点一个进程预热 JIT 磁盘缓存。I 单独使用完整 MegaMoE 工作区。
         micro=[c for c in cases if c.group!='I']

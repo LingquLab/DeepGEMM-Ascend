@@ -12,6 +12,8 @@
 
 TileXR使用同域Host bootstrap做计数、barrier和校验，不创建Torch process group；原生路径保留HCCL。`--combine-policy auto`保留原策略，EP16选择MTE；`--urma-ports auto/6/6+2`控制URMA端口，实际配置和批次完成协议会写入结果。Host协议版本需为2，旧Host库应重新构建。clock仅开放at-first，**every暂不支持，不启用、不测试**。
 
+原生HCCL环境失败时，可以先独立运行`--comm-backend tilexr`；不要在TileXR用例前强制执行原生HCCL预热或在用例后增加HCCL barrier。原生`SymmBuffer`本身依赖HCCL communicator及内存注册，仍保留其原始路径。控制标量使用Host bootstrap即可，无需为了绕过该前置失败额外引入设备侧集合通信kernel；不同窗口的冻结输出对拍不等于同窗性能对照或HCCL共存验证。当前独立16P三项通过记录见[抽样报告](../megamoe/20261215-sample-8p16p.md)。
+
 本轮NPU队列已结束并停止后续启动，最终16卡idle、无本轮进程和持锁，日志/results、源码、Host包、JIT及实际SDK库已归档。曾出现一次dispatch准备阶段的间歇ring保护失败，整组排除性能；最小诊断未复现、整组重采通过，原失败保留且根因未闭环，不能据此宣称长期稳定。EP8 MTE与EP64适配、其他模型/路由及未覆盖组合仍以能力矩阵为准，不由本轮EP16记录替代。
 
 本路径不修改PR2或TileXR PR268的固定；实现与参考机制见[阶段说明](../tilexr-dispatch.md)。

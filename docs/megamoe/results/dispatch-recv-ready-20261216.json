@@ -1,0 +1,200 @@
+{
+  "status": "PASS",
+  "cases": [
+    {
+      "case": "m256",
+      "correctness": "PASS",
+      "valid_rows": [
+        256
+      ],
+      "stream_event_us": {
+        "count": 30,
+        "min": 15.135999768972397,
+        "max": 64.63400274515152,
+        "range": 49.49800297617912,
+        "p50": 41.26499965786934,
+        "p95": 53.474549949169145,
+        "p99": 62.11564220488072
+      },
+      "device_phase_range_us": {
+        "RecvCopyIssue_us": [
+          2.498,
+          3.705
+        ],
+        "RecvPayloadDrain_us": [
+          0.073,
+          2.744
+        ],
+        "RecvPublishIssue_us": [
+          0.015,
+          0.136
+        ]
+      },
+      "device_local_span_range_us": [
+        2.845,
+        6.072
+      ]
+    },
+    {
+      "case": "m128",
+      "correctness": "PASS",
+      "valid_rows": [
+        128
+      ],
+      "stream_event_us": {
+        "count": 30,
+        "min": 25.40699951350689,
+        "max": 64.24999982118607,
+        "range": 38.843000307679176,
+        "p50": 39.81199860572815,
+        "p95": 54.68375049531459,
+        "p99": 61.68262992054225
+      },
+      "device_phase_range_us": {
+        "RecvCopyIssue_us": [
+          1.251,
+          1.978
+        ],
+        "RecvPayloadDrain_us": [
+          0.07,
+          3.163
+        ],
+        "RecvPublishIssue_us": [
+          0.015,
+          1.622
+        ]
+      },
+      "device_local_span_range_us": [
+        1.558,
+        4.941
+      ]
+    },
+    {
+      "case": "tail272",
+      "correctness": "PASS",
+      "valid_rows": [
+        256,
+        16
+      ],
+      "stream_event_us": {
+        "count": 30,
+        "min": 7.329000160098076,
+        "max": 67.6179975271225,
+        "range": 60.28899736702442,
+        "p50": 7.9334997572004795,
+        "p95": 34.6199496649205,
+        "p99": 61.246988102793715
+      },
+      "device_phase_range_us": {
+        "RecvCopyIssue_us": [
+          0.001,
+          4.213
+        ],
+        "RecvPayloadDrain_us": [
+          0.064,
+          2.575
+        ],
+        "RecvPublishIssue_us": [
+          0.015,
+          0.15
+        ]
+      },
+      "device_local_span_range_us": [
+        0.276,
+        6.042
+      ]
+    },
+    {
+      "case": "skew",
+      "correctness": "PASS",
+      "valid_rows": [
+        24,
+        3
+      ],
+      "stream_event_us": {
+        "count": 30,
+        "min": 3.845999948680401,
+        "max": 65.99300354719162,
+        "range": 62.14700359851122,
+        "p50": 8.03350005298853,
+        "p95": 29.873049817979293,
+        "p99": 57.37536247819665
+      },
+      "device_phase_range_us": {
+        "RecvCopyIssue_us": [
+          0.001,
+          0.515
+        ],
+        "RecvPayloadDrain_us": [
+          0.01,
+          1.696
+        ],
+        "RecvPublishIssue_us": [
+          0.015,
+          0.168
+        ]
+      },
+      "device_local_span_range_us": [
+        0.027,
+        1.913
+      ]
+    },
+    {
+      "case": "experts6",
+      "correctness": "PASS",
+      "valid_rows": [
+        256,
+        256,
+        256,
+        256,
+        256,
+        256
+      ],
+      "stream_event_us": {
+        "count": 30,
+        "min": 22.245999425649643,
+        "max": 67.21299886703491,
+        "range": 44.96699944138527,
+        "p50": 24.0489998832345,
+        "p95": 24.924200121313334,
+        "p99": 54.986309148371255
+      },
+      "device_phase_range_us": {
+        "RecvCopyIssue_us": [
+          2.405,
+          3.766
+        ],
+        "RecvPayloadDrain_us": [
+          0.06,
+          2.779
+        ],
+        "RecvPublishIssue_us": [
+          0.015,
+          0.119
+        ]
+      },
+      "device_local_span_range_us": [
+        2.514,
+        5.982
+      ]
+    }
+  ],
+  "formal_samples": 150,
+  "device": 0,
+  "device_idle_after": true,
+  "kernel_source_commit": "1eb8fc7",
+  "build_wrapper_patch": "archive metadata fallback only",
+  "host": "rack08os1",
+  "cann": "9.3.0",
+  "torch": "2.14.0+cpu",
+  "torch_npu": "2.14.0",
+  "numpy": "2.4.6",
+  "timing_boundary": "Per-core phases are one independent trace; stream-event distributions are full-kernel timing and have substantial submission/launch variability.",
+  "raw_artifact_root": "/home/codex-pr3-dispatch-recv-ready-20261216-1eb8fc7",
+  "group13_m256_trace_us": {
+    "copy_issue": 3.325,
+    "payload_drain": 2.632,
+    "publish_issue": 0.016,
+    "local_span": 5.973
+  }
+}

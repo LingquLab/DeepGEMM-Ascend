@@ -23,6 +23,12 @@ recv_sdk=$ASCEND_HOME_PATH
 "${CXX:-g++}" -std=c++17 -O2 -Wall -Wextra -fPIC -shared -DDISPATCH_RECV_HIDDEN="$recv_hidden" \
   -I"$recv_sdk/include" "$recv_root/tests/dispatch_recv_ready_host.cpp" \
   -L"$recv_sdk/lib64" -lascendcl -Wl,-z,defs -o "$recv_output/host.so"
-git -C "$recv_root" rev-parse HEAD > "$recv_output/commit.txt"
-git -C "$recv_root" status --porcelain > "$recv_output/worktree-status.txt"
+if git -C "$recv_root" rev-parse --verify HEAD > "$recv_output/commit.txt" 2>/dev/null; then
+  git -C "$recv_root" status --porcelain > "$recv_output/worktree-status.txt"
+else
+  # Deployment may use git archive; bind source identity through the file digests.
+  printf '%s\n' 'source archive' > "$recv_output/commit.txt"
+fi
+sha256sum "$recv_root/tests/dispatch_recv_ready.asc" "$recv_root/tests/dispatch_recv_ready_host.cpp" \
+  > "$recv_output/source-sha256.txt"
 sha256sum "$recv_output/kernel.o" "$recv_output/host.so" > "$recv_output/sha256.txt"

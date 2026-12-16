@@ -64,7 +64,7 @@ Packet 0                    Packet 1                           Packet 19
 
 ### 5.1 Token批量检测
 
-以单个Token为一次检测任务，根据当前路由确定有效Slot位图。未完成Slot的每个512B Packet尾部按2B采样，连续提交跨步Gather，在读完成后通过一次批量SIMD VF按位比较并生成Slot就绪位图。每个Token内的Slot地址遵循现有Slot-major布局，因此可对各有效Slot分别提交Gather，再集中执行检测。
+以单个Token为一次检测任务，根据当前路由确定有效Slot位图。未完成Slot的每个512B Packet尾部按2B采样，每份采样占用32B对齐的UB记录。读完成后，SIMD VF只比较记录低16位，并在有效Packet范围内归约仍含Sentinel的数量；Scalar每个Slot读取一个计数，以零表示该Slot就绪。每个Token内的Slot地址遵循现有Slot-major布局，因此可对各有效Slot分别提交Gather，再集中执行检测。
 
 Packet尾部2B与Sentinel不同表示该512B Packet到达，Slot的20个Packet全部就绪表示该Slot可消费，Token的全部有效TopK Slot就绪且本地Shared输出满足 `kLinear2Ready` 后即可执行Reduce。
 
@@ -76,7 +76,7 @@ Packet尾部2B与Sentinel不同表示该512B Packet到达，Slot的20个Packet�
 
 ### 5.2 Token独立调度
 
-沿用 `CombineReduceState` 的Token归属与轮询、多Stage UB预加载结构。为待处理Token维护有效Slot和已就绪Slot位图，后续只检测未就绪Slot。为防止已恢复Sentinel的Slot被重复检测，已消费状态必须保留至该Token完成。
+沿用 `CombineReduceState` 的Token归属与轮询。为待处理Token维护有效Slot和已就绪Slot位图，后续只检测未就绪Slot。全部有效Slot和Shared就绪后，启动该Token内部的route输入双buffer流水。为防止已恢复Sentinel的Slot被重复检测，已消费状态必须保留至该Token完成。
 
 ```mermaid
 flowchart TD
@@ -93,13 +93,23 @@ flowchart TD
     I --> J
 ```
 
-例如BS20时，如果Token0～12及Token19的所有有效Slot已经到齐，则这些Token可分别进入Reduce。Token13～18随各自Slot到达进度继续轮询。现有LL1多Stage预加载也可利用已经就绪的Slot，前提是记录其读取状态并保证输出采用原固定Slot累加顺序。
+例如BS20时，如果Token0～12及Token19的所有有效Slot已经到齐，则这些Token可分别进入Reduce。Token13～18随各自Slot到达进度继续轮询。
 
 无效路由跳过检测和恢复。Shared Expert输出继续使用本地 `kLinear2Ready`，其地址随本轮分区切换。
 
+### 5.3 最终规约的UB与流水
+
+参考TileXR memory combine的输入队列、FP32转换区、FP32累加区及单输出区，用现有C API和定向事件实现相同的所有权关系。H5120时，BF16输入A/B各10KiB、FP32转换区20KiB、FP32累加区20KiB、BF16输出区10KiB，共70KiB，另保留约9.875KiB的哨兵scratch。当前规约没有乘法操作，无需乘法临时区。
+
+Token全部就绪后，输入A/B各预取一条route，再交替消费、释放和搬入后续route。Vector先把BF16精确扩展到独立FP32临时区，再按有效Slot递增、Shared最后的顺序更新FP32累加区。全部输入累加后只转换一次BF16，存入独立输出区再由MTE3写回。每个输入buffer等待Vector读完即可复用；输出区等待MTE3读完才能覆盖。单输出区的完成等待放在下一Token计算开始前。
+
+最终规约复用低地址UB前，退休之前的MTE3和Vector使用者。输入Full/Empty、输出Full/Empty、哨兵采样完成使用分开的定向事件；结束时收集剩余credit。哨兵恢复必须位于该Token全部payload读取完成之后。FP32中间和存入UB会增加访问量，吞吐收益必须通过端到端性能测试确认。
+
+Profiling中，`SentinelProbe`包含采样、比较、Vector归约及Scalar读取结果；`ReduceRouteLoad`和`ReduceRouteAccumulate`分别记录route搬运与计算的指令提交区间，`ReduceTail`覆盖Token规约的提交过程。这些提交区间不能直接作为硬件流水的执行时长。
+
 ## 6. 消费后恢复与跨轮复用
 
-Token的有效Routed Slot数据完成全部GM到UB读取后，使用独立只读UB Sentinel源，批量跨步MTE3写回各Packet尾部2B。参考TileXR的消费后恢复设计，恢复可以与UB内FP32 Reduce重叠。MTE2读完成必须先于原地址恢复，所有恢复DMA必须在本轮Kernel退出前完成。
+Token的有效Routed Slot数据完成全部GM到UB读取后，使用独立只读UB Sentinel源，批量跨步MTE3写回各Packet尾部2B。当前实现将恢复提交放在该Token规约及输出提交之后。MTE2读完成必须先于原地址恢复，所有恢复DMA必须在本轮Kernel退出前完成。
 
 ```mermaid
 sequenceDiagram
@@ -110,13 +120,13 @@ sequenceDiagram
     P->>G: 写入原始Payload
     G->>U: 批量Gather 2B Sentinel
     U->>V: 计算Slot就绪位图
-    G->>U: 加载Token有效Payload
-    Note over G,U: 所有MTE2读取已完成
-    par Reduce
-        U->>V: FP32累加及BF16输出
-    and 恢复
-        U->>G: MTE3恢复各Packet尾部2B
+    loop 有效Slot递增，Shared最后
+        G->>U: 经A/B搬入一条route
+        U->>V: 转FP32并累加
     end
+    Note over G,U: 所有MTE2读取已完成
+    V->>U: FP32中间和转换为BF16输出
+    U->>G: MTE3输出并恢复各Packet尾部2B
 ```
 
 完整MegaMoE在同一Stream连续运行时，现有Dispatch的专家计数收集需要所有Rank发布本轮计数（包含零路由），Combine Push也要求Metadata Ready和GMM2数据已就绪。设计以此约束Rank间轮次差，使快Rank进入下一轮时使用另一个接收分区，而原分区再次被写入前慢Rank已经完成此前的消费和恢复。无需增加独立READY握手。

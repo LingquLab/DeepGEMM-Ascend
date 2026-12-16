@@ -5,6 +5,7 @@
 #include <deep_gemm/ep64_dispatch/token_writer.hpp>
 #include <deep_gemm/ep64_dispatch/layout.hpp>
 #include <deep_gemm/ep64_dispatch/phase_trace.hpp>
+#include <deep_gemm/ep64_dispatch/sentinel_reduce.hpp>
 #include <deep_gemm/ep64_dispatch/scheduler.hpp>
 #if DEEP_GEMM_COMBINE_TILEXR
 #include <deep_gemm/ep64_dispatch/combine_tilexr.hpp>
@@ -155,6 +156,7 @@ struct SentinelScratch {
     static constexpr uint32_t packets = kWorkspace.config.hidden * sizeof(bfloat16_t) / 512;
     static constexpr uint32_t slots = kWorkspace.config.num_topk;
     static constexpr uint32_t lanes = sizeof(vector_uint16_t) / sizeof(uint16_t);
+    static constexpr uint32_t result_lanes = sizeof(vector_uint32_t) / sizeof(uint32_t);
     static constexpr uint32_t sample_bytes = (slots * packets + lanes) * kDataBlockBytes;
     static constexpr uint32_t result_bytes = slots * sizeof(vector_uint16_t);
     static constexpr uint32_t restore_bytes = packets * kDataBlockBytes;
@@ -164,22 +166,37 @@ struct SentinelScratch {
 };
 
 template <const auto& kWorkspace>
-__simd_vf__ inline void vf_sentinel_compare(__ubuf__ uint16_t* samples, __ubuf__ uint16_t* result,
+__simd_vf__ inline void vf_sentinel_compare(__ubuf__ uint16_t* samples, __ubuf__ uint32_t* result,
                                             uint32_t pending) {
     using Scratch = SentinelScratch<kWorkspace>;
-    const auto mask = asc_create_mask_b16(PAT_ALL);
-    vector_uint16_t indices, values, zero, one, flags;
-    asc_arange(reinterpret_cast<vector_int16_t&>(indices), 0);
-    asc_mul_scalar(indices, indices, uint16_t{kDataBlockBytes / sizeof(uint16_t)}, mask);
-    asc_duplicate_scalar(zero, uint16_t{0}, mask);
-    asc_duplicate_scalar(one, uint16_t{1}, mask);
+    const auto mask = asc_create_mask_b32(PAT_ALL);
+    uint32_t count = 1;
+    const auto first = asc_update_mask_b32(count);
+    vector_uint32_t indices, zero, one, low_bits;
+    asc_arange(reinterpret_cast<vector_int32_t&>(indices), 0);
+    asc_mul_scalar(indices, indices, uint32_t{kDataBlockBytes / sizeof(uint32_t)}, mask);
+    asc_duplicate_scalar(zero, 0u);
+    asc_duplicate_scalar(one, 1u);
+    asc_duplicate_scalar(low_bits, 0xffffu);
     for (uint32_t slot = 0; slot < Scratch::slots; ++slot) {
         if (!(pending & (1u << slot))) continue;
-        asc_gather(values, samples + slot * Scratch::packets * kDataBlockBytes / sizeof(uint16_t), indices, mask);
-        vector_bool equal;
-        asc_eq_scalar(equal, values, layout::kCombineSentinel, mask);
-        asc_select(flags, zero, one, equal);
-        asc_storealign(result + slot * Scratch::lanes, flags, mask);
+        vector_uint32_t absent = zero;
+        for (uint32_t packet = 0; packet < Scratch::packets; packet += Scratch::result_lanes) {
+            count = Scratch::packets - packet;
+            const auto valid = asc_update_mask_b32(count);
+            auto records = reinterpret_cast<__ubuf__ uint32_t*>(samples +
+                (slot * Scratch::packets + packet) * kDataBlockBytes / sizeof(uint16_t));
+            vector_uint32_t values, missing;
+            // 每份 32B DMA 记录只取低 16 位，高 16 位填充不参与比较。
+            asc_gather(values, records, indices, valid);
+            asc_and(values, values, low_bits, valid);
+            vector_bool equal;
+            asc_eq_scalar(equal, values, uint32_t{layout::kCombineSentinel}, valid);
+            asc_select(missing, one, zero, equal);
+            asc_reduce_sum(missing, missing, valid);
+            asc_add(absent, absent, missing, first);
+        }
+        asc_storealign_1st(result + slot * Scratch::result_lanes, absent);
     }
 }
 
@@ -188,7 +205,7 @@ __aicore__ inline uint32_t detect_sentinel_slots(__gm__ bfloat16_t* combine_inpu
                                                 uint32_t pending) {
     using Scratch = SentinelScratch<kWorkspace>;
     auto samples = reinterpret_cast<__ubuf__ uint16_t*>(uint64_t{Scratch::begin});
-    auto results = reinterpret_cast<__ubuf__ uint16_t*>(uint64_t{Scratch::results});
+    auto results = reinterpret_cast<__ubuf__ uint32_t*>(uint64_t{Scratch::results});
     for (uint32_t slot = 0; slot < Scratch::slots; ++slot) {
         if (!(pending & (1u << slot))) continue;
         auto row = combine_input + kWorkspace.config.get_combine_m_idx(slot, token) * kWorkspace.config.hidden;
@@ -196,18 +213,15 @@ __aicore__ inline uint32_t detect_sentinel_slots(__gm__ bfloat16_t* combine_inpu
             reinterpret_cast<__gm__ uint16_t*>(row) + 255, Scratch::packets, sizeof(uint16_t), 0, 0, false,
             asc_load_l2_cache_mode::NOTALLOC_DROP, 512, kDataBlockBytes);
     }
-    notify<PIPE_MTE2, PIPE_V>(kReduceFull);
-    wait<PIPE_MTE2, PIPE_V>(kReduceFull);
+    notify<PIPE_MTE2, PIPE_V>(kSentinelProbeFull);
+    wait<PIPE_MTE2, PIPE_V>(kSentinelProbeFull);
     vf_sentinel_compare<kWorkspace>(samples, results, pending);
     notify<PIPE_V, PIPE_S>(kMetadataDone);
     wait<PIPE_V, PIPE_S>(kMetadataDone);
     uint32_t ready = 0;
     for (uint32_t slot = 0; slot < Scratch::slots; ++slot) {
         if (!(pending & (1u << slot))) continue;
-        bool arrived = true;
-        for (uint32_t packet = 0; packet < Scratch::packets; ++packet)
-            arrived &= results[slot * Scratch::lanes + packet] != 0;
-        if (arrived) ready |= 1u << slot;
+        if (results[slot * Scratch::result_lanes] == 0) ready |= 1u << slot;
     }
     return ready;
 }
@@ -351,25 +365,27 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                 if (asc_load_dev(kWorkspace.token_dst_metadata.get_ptr(buffer, token * kConfig.num_topk + slot)) != ~uint32_t{0})
                     valid |= 1u << slot;
             uint32_t& ready = state.ready_slots[owned];
-            if (const uint32_t pending = valid & ~ready)
+            if (const uint32_t pending = valid & ~ready) {
+                const uint64_t probe_begin = trace.now();
                 ready |= detect_sentinel_slots<kWorkspace>(combine_input, token, pending);
+                trace.end(PhaseEvent::SentinelProbe, probe_begin, token, pending, ready);
+            }
             if ((ready & valid) != valid or (kHasSharedExperts and not state.shared_output_ready))
                 return false;
 
-            wait<PIPE_MTE3, PIPE_MTE2>(kReduceEmpty, stage_idx);
+            __gm__ bfloat16_t* rows[kNumInputs];
             uint32_t num_inputs = 0;
             const uint32_t inputs = valid | (uint32_t{kHasSharedExperts} << kConfig.num_topk);
             for (uint32_t slot = 0; slot < kNumInputs; ++slot) {
                 if (!(inputs & (1u << slot))) continue;
-                const auto src = combine_input + kConfig.get_combine_m_idx(slot, token) * kConfig.hidden;
-                copy_gm_to_ub(ub_reduce_inputs[stage_idx].ptr() + num_inputs * kConfig.hidden,
-                    src, 1, kConfig.hidden, kConfig.hidden * sizeof(bfloat16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
-                ++num_inputs;
+                rows[num_inputs++] = combine_input + kConfig.get_combine_m_idx(slot, token) * kConfig.hidden;
             }
-            // emit_chunk waits for the payload MTE2 before issuing Vector and output stores.
-            emit_chunk(stage_idx, token, 0, num_inputs, kConfig.hidden);
+            const uint64_t reduce_begin = trace.now();
+            sentinel_reduce_token<kConfig.hidden>(rows, num_inputs,
+                reinterpret_cast<__gm__ bfloat16_t*>(output) + uint64_t{token} * kConfig.hidden, token, trace);
+            // 全部 route 的 MTE2 已被各自 Vector 消费依赖覆盖，再恢复该 token 的哨兵。
             restore_sentinel_slots<kWorkspace>(combine_input, token, valid);
-            stage_idx = (stage_idx + 1) % kNumReduceStages;
+            trace.end(PhaseEvent::ReduceTail, reduce_begin, token, 0, kConfig.hidden);
             state.reduced_token_mask[owned / 32] |= bit;
             --state.num_remaining_tokens;
         }
@@ -494,7 +510,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                                                float rms_eps, PhaseTrace<kTrace>& trace,
                                                const epilogue_fn_t& poll_epilogue = {}) {
     constexpr auto& kConfig = kWorkspace.config;
-    if constexpr (not kLowLatency or kRMSNorm) {
+    if constexpr (kCombineSentinel or not kLowLatency or kRMSNorm) {
         const uint64_t drain_begin = trace.now();
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
         wait<PIPE_MTE3, PIPE_S>(kCommDone);
@@ -509,7 +525,6 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
         UBSizeBytes - (kLowLatency and not kRMSNorm ? kDataBlockBytes : 0);
     constexpr auto ub_reduce_inputs = make_reduce_buffer<kWorkspace, kRMSNorm, rmsnorm_type, true>(0, kEnd);
     static_assert(ub_reduce_inputs.shape_n > 0, "Combine UB overflow");
-    static_assert(not kCombineSentinel or ub_reduce_inputs.shape_n == kConfig.hidden, "Sentinel requires a full row per UB stage");
     if constexpr (kRMSNorm) {
         constexpr uint32_t kWeightBytes = kConfig.hidden * sizeof(rmsnorm_type);
         constexpr ub_ptr<rmsnorm_type> ub_weight(1, kConfig.hidden, UBSizeBytes - 2 * kWeightBytes - sizeof(vector_float));
@@ -519,6 +534,11 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
     }
     if constexpr (kCombineSentinel) {
         using Scratch = SentinelScratch<kWorkspace>;
+        static_assert(SentinelReduceBuffers<kConfig.hidden>::end <= Scratch::begin, "Sentinel reduce UB overflow");
+        // final reduce 复用低地址 UB，先退休旧 Vector 使用者再初始化恢复源。
+        notify<PIPE_V, PIPE_S>(kMetadataDone);
+        wait<PIPE_V, PIPE_S>(kMetadataDone);
+        init_sentinel_reduce_buffers();
         auto sentinel = reinterpret_cast<__ubuf__ uint16_t*>(uint64_t{Scratch::restore});
         // The scratch is immutable until the final MTE3 drain.
         for (uint32_t packet = 0; packet < Scratch::packets; ++packet)
@@ -556,6 +576,9 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                 asc_load_dev(kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx)), false);
         }
     });
+
+    if constexpr (kCombineSentinel)
+        finish_sentinel_reduce_buffers();
 
     // Empty ranks also wait for peer writes before the next invocation reuses scratch
     if constexpr (not kCombineSentinel) for (uint32_t peer_idx = aiv_idx; peer_idx < kConfig.num_ranks; peer_idx += kNumAIVs) {
@@ -3030,11 +3053,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             trace.end(PhaseEvent::CombineFinalPublish, publish_begin, rank_idx);
         else
             trace.end(PhaseEvent::CommDrain, publish_begin);
-    } else if constexpr (kCombineSentinel) {
-        notify<PIPE_MTE3, PIPE_MTE2, kNumReduceStages>(kReduceEmpty);
-        // Retire local MTE sends before this AIV reuses the push scratch.
-        notify<PIPE_MTE3, PIPE_S>(kCommDone);
-        wait<PIPE_MTE3, PIPE_S>(kCommDone);
     }
     if constexpr (kWorkspace.dispatch_urma_post_only and not kWorkspace.dispatch_urma_first_block_mte)
         drain_deferred_dispatch();
@@ -3147,7 +3165,7 @@ __aicore__ __forceinline__ void mega_moe_body(__gm__ rmsnorm_type* output, __gm_
     if constexpr (kRMSNorm) {
         notify<PIPE_V, PIPE_MTE2, kNumReduceStages>(kReduceInputsEmpty);
         notify<PIPE_MTE3, PIPE_V>(kOutputRowEmpty);
-    } else if constexpr (not kLowLatency) {
+    } else if constexpr (not kLowLatency and not kCombineSentinel) {
         notify<PIPE_MTE3, PIPE_MTE2, kNumReduceStages>(kReduceEmpty);
     }
 
@@ -3173,7 +3191,7 @@ __aicore__ __forceinline__ void mega_moe_body(__gm__ rmsnorm_type* output, __gm_
             aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kTrace>(
                 buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps, trace);
         if constexpr (kLowLatency and kRunCombine) {
-            if constexpr (not kRMSNorm)
+            if constexpr (not kRMSNorm and not kCombineSentinel)
                 notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, rmsnorm_type>()>(kReduceEmpty);
             if constexpr (not kCombineSentinel)
                 asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);

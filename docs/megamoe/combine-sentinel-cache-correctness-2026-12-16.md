@@ -1,6 +1,6 @@
 # Sentinel 接收读取正确性定位（2026-12-16）
 
-`5eea22992428c920b7a62dde1afab853c5a47486` 修复了 Sentinel 接收读取丢失初始化标记的问题，并通过 EP16及EP32、BS256、MTE、balanced 路由的冷启动回归；两种规模各运行两次独立进程。性能测试保持暂停。
+`5eea22992428c920b7a62dde1afab853c5a47486` 修复了 Sentinel 接收读取丢失初始化标记的问题，并通过 EP16及EP32、BS256、MTE、balanced 路由的冷启动回归；两种规模各运行两次独立进程。定位期间暂停性能测试，修复后单独完成了[EP16性能复测和profiling](combine-sentinel-cachefix-ep16-performance-2026-12-16.md)。
 
 ## 现象与定位
 
@@ -46,7 +46,7 @@ EP32共256次、EP16共128次rank逐轮检查通过，覆盖首次初始化、�
 
 EP16复用同一固定源码和扩展，使用独立JIT及结果目录，只将benchmark的world size从32改为16并重新生成balanced路由，每个专家64行；其benchmark SHA256为 `f87bcd4e9d064c07afcba28e09dde60a811ee3ee5ef11e08334ff4cbaefa9b2d`。独立正确性脚本同样检查全部四轮，未启动profiling或性能采样。
 
-验证边界为上述EP16及EP32 MTE配置。未运行修复后的URMA、完整GEMM融合调用或性能测试，历史warm profiling也不能替代本次冷启动正确性结果。
+正确性验证边界为上述EP16及EP32 MTE配置。未运行修复后的URMA或完整GEMM融合调用，历史warm profiling也不能替代本次冷启动正确性结果。后续EP16性能结果另见性能复测记录。
 
 绿区保留的证据：
 

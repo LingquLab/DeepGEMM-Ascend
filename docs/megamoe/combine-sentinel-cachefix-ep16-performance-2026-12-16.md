@@ -6,6 +6,8 @@
 
 随后在pod2完成同一二进制、同一workspace的ABBA性能对照：A（slot-major目标行）P50为79.951μs，B（token-major目标行）为100.617μs。30个配对block中B全部更慢，block配对差值的中位数为20.492μs、相对差值的中位数为25.63%。pod2后续profiling未完成，已按用户要求暂停。迁移到pod3后，在58、59节点连续完成性能与profiling：A、B的性能P50分别为56.976μs、76.923μs，B高35.01%；30个配对block中B仍全部更慢，配对差值中位数为19.754μs。正式4次profiling均覆盖16个rank，64对BIN/JSON完整。
 
+在同一对pod3节点增加 `global_rank * 1024B` 逻辑workspace偏移后，A、B的性能P50为55.530μs、61.498μs；30个ABBA block中B仍全部更慢，配对差值中位数降为5.840μs、10.45%。SharedQP初始化、TileXR库和各阶段kernel二进制身份保持既有版本。该偏移批次的64对profiling BIN/JSON也已返回，详细实现范围、性能和采集结果见末节。
+
 此前补测的旧版 `6d29938` P50为90.082μs，比同批原版88.057μs高2.30%；旧版冷启动校验失败，warmup后的profiling最终轮输出检查通过，其历史记录保留在下文。
 
 此前三版对照中，Cast与累加融合版 `d6e8024` 的P50为95.563μs，比融合前 `5eea229` 的96.975μs降低1.46%；同批原版为87.953μs，融合版延迟仍高8.65%。这三版独立正确性检查和profiling输出检查均通过，48对rank BIN/JSON已保存在绿区工作目录。各批次的配置、校验范围和结果分别保留在下文。
@@ -440,3 +442,64 @@ Profiling使用独立的EP16进程组，内部仍固定同一workspace和二进�
 当前证据能定位到：B的跨机目标相关Issue长尾和本地MTE3退休等待增大，清理本身基本不变。同一Issue仍可能等待前面已排队写入的buffer/流水依赖，不能将某个目标的长区间等同于该peer链路的独立服务时间，也不能据此单独证明网络带宽、HBM或缓存冲突机制。要分离MTE2、MTE3及队列等待需要更细的独立证据；本轮没有增加打点或运行新测试。
 
 完整分析保存在绿区根目录的 `analysis\push-stages-summary.json`；`per-lane-stages.csv`保存6144条lane分解，`per-issue-destinations.csv`保存98304条发送事件及重建目标，`per-peer-issues.csv`保存256条有向rank连接的统计。
+
+## Pod3：每个全局rank增加1KiB逻辑窗口偏移
+
+### 偏移范围与固定代码
+
+本次仍在58、59节点运行EP16 push-only ABBA，使用原生版本 `0d169414b9e080b3e9e487da66ee4caf33557dc7` 的既有诊断内核。形状保持每rank BS256、H5120、I2304、E384、TopK6、Shared1、BF16、LL1、MTE、balanced，每专家64行。ABBA worker逐字节不变，SHA256仍为 `a5efc765d518d3fabd74bf1219220f01e0453163e283404aaf76afdc144e1690`；仍关闭reduce、接收探测及restore，单条payload为10240B，512B packet布局不变。
+
+初始化继续调用 `TileXRCommInitRankWithSharedQpDomain`，`memoryOnlyDomain=false`。原TileXR memory-only初始化还会改变UDMA及队列资源配置；本实验通过DeepGEMM借用窗口加入地址偏移，保留SharedQP初始化及原TileXR库。对bridge返回的第r个peer payload窗口使用 `raw_peers[r] + r * 1024`，r为0至15的全局rank，偏移依次为0、1024、…、15360B。相对本rank的peer映射因此增加 `(peer_rank - local_rank) * 1024B`；时钟mailbox随所属窗口一致移动。
+
+移动的是整个借用逻辑workspace，包括源payload、metadata、接收bank和mailbox，不只移动接收bank。每个进程内A/B之间源数据、源地址、workspace分配及发送顺序固定；跨偏移与无偏移两个批次不保证绝对地址或物理页相同。逻辑workspace长度保持562038784B；bridge覆盖检查及计时外清零范围增加最大偏移15360B，检查长度为562054144B，底层通信内存分配大小不变。16个rank的本地/peer偏移、相对映射、mailbox映射及workspace长度断言均通过。
+
+TileXR库SHA256为 `ce5567f8e3d117a7b443095f49a37917ebcc0450d4ceb094c0afed3b6619104b`，两台启动前后均核对与迁移清单一致。性能kernel SHA256仍为 `d1743d4f6f70df45e5cfa4d4fe31182ddce1db3bf10d81c5172df8c17d65592a`；profiling kernel SHA256仍为 `b1a131937820ff6ef3cc587122200919dd3a85be3587fc877d39dd65287cfbd3`。两阶段分别与无偏移批次对应二进制一致；不把开启trace的构建与性能构建视为同一个二进制。
+
+偏移代码、宿主机锁与启动配方保存在 [CrossZoneScript固定提交70c8823f](https://github.com/LingquLab/CrossZoneScript/tree/70c8823f2bee1adbcabba1656ece0da5080276b1/pod3_16)。偏移实现为 `rank_offset_contract1217.py`，原worker的加载入口为 `rank_offset_entry1217.py`；`rank_offset_host1217.py` 在宿主机持有 `/tmp/megamoe-eight-npu.lock`，并通过子进程继承锁fd覆盖镜像运行期。启动前同时检查锁和8卡占用，原有工作目录锁也保留。两台的测试回执均确认统一锁已持有、未终止任何进程，收尾临时挂载为0。
+
+### 性能结果与无偏移批次的对照
+
+性能实际执行任务为 `pod3-rankoffset-abba-perf1217`、iteration 1，脚本固定提交为 `dcceab1e7b1c0740cfcdfc97493ee341114bca98`。服务器控制器于11:48:46.000 UTC成功结束，全部16个rank各保存160轮记录。首次导出因与旧归档重名而失败；任务 `pod3-rankoffset-perf-export1217`、iteration 1用固定提交 `70c8823f2bee1adbcabba1656ece0da5080276b1` 从已有记录恢复导出，没有重跑性能或增加NPU测试。
+
+统计仍为10个预热ABBA block加30个正式block，bank顺序0/1/0/1，共40次预热和120次计时launch。A、B各60个样本，每个布局/bank组合各30个。每轮先取16个rank的最大kernel延迟，再统计A、B分布；逐轮在计时外进行时钟校准和启动对齐。
+
+| 目标行模式 | 无偏移P50（μs） | 加偏移P50（μs） | 加偏移P95（μs） | 加偏移均值（μs） |
+| --- | ---: | ---: | ---: | ---: |
+| A：slot-major | 56.976 | 55.530 | 58.495 | 55.999 |
+| B：token-major | 76.923 | 61.498 | 64.554 | 61.757 |
+
+本批B相对A的合并分布P50高5.968μs、10.75%。30个配对block中B全部更慢；块内两次B均值减两次A均值的差值中位数为5.840μs、均值5.758μs、最小2.807μs、最大9.743μs；块内相对差值中位数为10.45%。合并分布P50之差与配对差值中位数属于不同统计量。
+
+无偏移批次的配对差值中位数为19.754μs、34.38%；本次差值中位数缩小70.44%。B的P50由76.923μs降至61.498μs，降低20.05%；A的P50降低2.54%。这是同节点、同对应阶段二进制的不同时段采集，仍有独立进程、分配及共享机器状态差异，不能仅凭跨批差值将全部改善归因于偏移或证明具体HBM/缓存/互联机制。
+
+| bank | A P50（μs） | B P50（μs） | 每布局样本数 |
+| --- | ---: | ---: | ---: |
+| 0 | 55.505 | 60.796 | 30 |
+| 1 | 55.692 | 62.684 | 30 |
+
+16个rank的B P50均高于A，逐rank值保存于下述JSON汇总。160次launch的2560条rank时钟误差界P50为1.101μs、P95为2.664μs、最大2.971μs。首个预热ABBA block的64次rank payload检查通过，位差异和NaN均为0，reduce输出保持未写入；正式性能计时轮没有payload回读。
+
+### 已完成的profiling与保存位置
+
+首个profiling调度在空闲/锁门禁处退出，两台均没有启动case或生成trace。接续任务 `pod3-rankoffset-profile-wait1217`、iteration 1只恢复同一对节点的空闲等待，使用固定脚本提交 `70c8823f2bee1adbcabba1656ece0da5080276b1`；成功获得资源后完成采集，控制器于12:10:01.771 UTC退出0。此处只归档已经返回的采集结果；用户随后要求暂停进一步profiling，本次整理和推送未增加测试。
+
+Profiling仍为独立EP16进程组内2个预热ABBA block、1个正式block，共12次逐轮校准对齐的launch、192条rank时钟记录。正式A0/B1/B0/A1各1帧，每帧16个rank，合计64对BIN/JSON，无掉点。每帧包含24576个 `CombineIssue`、512个 `PushOnlyDrain`、1024个 `CommDrain`、512个 `CombineExitWait`，发送24576行、240MiB，未出现reduce或接收探测事件。
+
+| 正式位置 / 模式 / bank | kernel最大耗时（μs） | 最晚发送提交结束（μs） | 最晚本地MTE3退休结束（μs） | 发送AIV跨度P50（μs） | 每AIV发送事件累计P50（μs） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0 / A / 0 | 53.400 | 42.289 | 50.861 | 38.720 | 14.139 |
+| 1 / B / 1 | 60.737 | 52.944 | 58.187 | 38.446 | 16.012 |
+| 2 / B / 0 | 60.941 | 48.905 | 58.465 | 38.045 | 15.585 |
+| 3 / A / 1 | 58.515 | 49.431 | 55.850 | 38.580 | 14.641 |
+
+本正式block的两次B均值减两次A均值为4.881μs、8.72%，仅为一个trace block的观测，不替代独立性能阶段的30个计时block统计。最晚结束时刻按共同设备时钟归一化；`PushOnlyDrain`仍是本地MTE3退休边界，不是接收端到达检测。发送事件累计区间包含软件和流水等待，不能视作隔离的链路耗时。
+
+Profiling首个预热block和正式block各64次rank payload检查通过；连同性能首个预热block，本次共192次rank payload检查，位差异及NaN为0，reduce输出保持未写入。这不构成完整Combine reduce/restore正确性验证。Profiling时钟误差界P50为1.092μs、P95为2.616μs、最大2.950μs。Profiling导出时两台均为8卡空闲，临时挂载为0。
+
+版本化结果为 [2026-12-17-pod3-pushonly-rankoffset-abba.json](results/2026-12-17-pod3-pushonly-rankoffset-abba.json)，保存配置、脚本与二进制身份、偏移证明、性能分布/配对统计/逐rank P50、正式四帧及校验范围。完整原始记录和trace保留在绿区 `D:\1-code\261209_mega\profiling\1217_pod3_rankoffset_abba_ep16`：
+
+- 性能汇总：根目录的 `perf-summary.json`；原始记录：`raw\perf-export02`。
+- Profiling汇总：`profiling\profile-summary.json`；原始记录：`profiling\raw\profile-export01`。
+- 四帧BIN/JSON：`profiling\abba00_A_bank0`、`profiling\abba01_B_bank1`、`profiling\abba02_B_bank0`、`profiling\abba03_A_bank1`，每目录16对。
+
+服务器配方分别位于 `/home/cyj/combine32-compare/pod3rankoffset1217/ep16/recipe` 和 `/home/cyj/combine32-compare/pod3rankprofile1217/ep16/recipe`。产品原生kernel及TileXR库没有纳入新的修改；token-major第一步仍按存在问题处理，未回退，第二至第五步仍未实施。

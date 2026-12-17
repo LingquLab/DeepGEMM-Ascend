@@ -1,0 +1,422 @@
+{
+  "schema": "megamoe.pushonly-abba.rank-offset/v1",
+  "date_utc": "2026-12-17",
+  "evidence_scope": "Sanitized summaries returned by cross-zone/v3; full rank records and trace artifacts remain in the green workspace.",
+  "source": {
+    "native_revision": "0d169414b9e080b3e9e487da66ee4caf33557dc7",
+    "product_test_identity": "ed445efbde16d8cf29087a82b9203ed7f57c4997",
+    "benchmark_sha256": "a5efc765d518d3fabd74bf1219220f01e0453163e283404aaf76afdc144e1690",
+    "performance_kernel_sha256": "d1743d4f6f70df45e5cfa4d4fe31182ddce1db3bf10d81c5172df8c17d65592a",
+    "profiling_kernel_sha256": "b1a131937820ff6ef3cc587122200919dd3a85be3587fc877d39dd65287cfbd3",
+    "tilexr_library_sha256": "ce5567f8e3d117a7b443095f49a37917ebcc0450d4ceb094c0afed3b6619104b",
+    "script_repository": "https://github.com/LingquLab/CrossZoneScript",
+    "script_branch": "3f2664a2-9e7b-452b-91bf-c2214a0116e0",
+    "performance_script_commit": "dcceab1e7b1c0740cfcdfc97493ee341114bca98",
+    "profiling_script_commit": "a5047e99f60b93e19fa5f1bb069daffc1d05f832",
+    "recovery_script_commit": "70c8823f2bee1adbcabba1656ece0da5080276b1",
+    "performance_entry": "pod3_16/rank_offset1217.py",
+    "offset_implementation": "pod3_16/rank_offset_contract1217.py",
+    "profiling_entry": "pod3_16/rank_offset_profile1217.py",
+    "recovery_entry": "pod3_16/rank_offset_resume1217.py"
+  },
+  "configuration": {
+    "nodes": [
+      58,
+      59
+    ],
+    "world_size": 16,
+    "bs_per_rank": 256,
+    "hidden": 5120,
+    "intermediate": 2304,
+    "experts": 384,
+    "topk": 6,
+    "shared": 1,
+    "dtype": "BF16",
+    "backend": "mte",
+    "ll": 1,
+    "routing": "balanced",
+    "rows_per_expert": 64,
+    "pattern": "ABBA",
+    "banks": [
+      0,
+      1,
+      0,
+      1
+    ],
+    "A_target_row": "slot * 256 + token",
+    "B_target_row": "token * 6 + slot",
+    "metadata_target_rank_bits": "31:24",
+    "metadata_target_row_bits": "23:0",
+    "clock_calibration": "before every launch, outside timed events"
+  },
+  "offset_contract": {
+    "comm_initializer": "TileXRCommInitRankWithSharedQpDomain",
+    "memory_only_domain": false,
+    "implementation": "Shift DeepGEMM borrowed logical peer windows, retaining the SharedQP initializer and TileXR library.",
+    "peer_window_delta": "global_rank * 1024 bytes",
+    "local_rank_offsets_bytes": [
+      0,
+      1024,
+      2048,
+      3072,
+      4096,
+      5120,
+      6144,
+      7168,
+      8192,
+      9216,
+      10240,
+      11264,
+      12288,
+      13312,
+      14336,
+      15360
+    ],
+    "relative_peer_offset_delta": "(peer_global_rank - local_global_rank) * 1024 bytes",
+    "workspace_bytes": 562038784,
+    "extra_checked_window_bytes": 15360,
+    "checked_window_bytes": 562054144,
+    "underlying_allocation_unchanged": true,
+    "mailbox_mapping_verified": true,
+    "scope": "The shifted logical workspace includes source, metadata, receive banks and clock mailboxes. Pointers stay fixed within each phase's A/B rounds.",
+    "host_lock_path": "/tmp/megamoe-eight-npu.lock",
+    "host_lock_held_on_both_nodes": true,
+    "processes_stopped": 0
+  },
+  "performance": {
+    "status": "PASS",
+    "execution_task_id": "pod3-rankoffset-abba-perf1217",
+    "execution_iteration": 1,
+    "export_task_id": "pod3-rankoffset-perf-export1217",
+    "export_iteration": 1,
+    "export_event_id": "green-25667f0d1d3742c7b14194de9c97eb0b",
+    "controller_finished_utc": "2026-12-17T11:48:46.000452+00:00",
+    "export_recovery": "Initial export name collided with an existing archive; recovered from saved results with a unique archive name, without rerunning NPU tests.",
+    "warmup_abba_blocks": 10,
+    "measured_abba_blocks": 30,
+    "total_launches": 160,
+    "measured_launches": 120,
+    "samples_per_mode": 60,
+    "samples_per_mode_per_bank": 30,
+    "statistic": "Maximum of the 16 rank kernel durations for each measured launch, then aggregate separately by A/B.",
+    "modes": {
+      "A": {
+        "n": 60,
+        "p50_us": 55.5299986153841,
+        "p95_us": 58.495199494063854,
+        "mean_us": 55.99873295674721,
+        "min_us": 53.57600003480911,
+        "max_us": 62.9429966211319
+      },
+      "B": {
+        "n": 60,
+        "p50_us": 61.4980012178421,
+        "p95_us": 64.55415189266205,
+        "mean_us": 61.75676677376032,
+        "min_us": 59.05799940228462,
+        "max_us": 65.70900231599808
+      }
+    },
+    "by_bank": {
+      "A": {
+        "0": {
+          "n": 30,
+          "p50_us": 55.50500005483627,
+          "p95_us": 57.5867997482419,
+          "mean_us": 55.68399975697199
+        },
+        "1": {
+          "n": 30,
+          "p50_us": 55.69249950349331,
+          "p95_us": 58.54524988681078,
+          "mean_us": 56.31346615652243
+        }
+      },
+      "B": {
+        "0": {
+          "n": 30,
+          "p50_us": 60.79600006341934,
+          "p95_us": 63.41565176844596,
+          "mean_us": 60.93493364751339
+        },
+        "1": {
+          "n": 30,
+          "p50_us": 62.68350034952164,
+          "p95_us": 64.67384845018387,
+          "mean_us": 62.57859990000725
+        }
+      }
+    },
+    "paired_blocks": 30,
+    "blocks_B_slower": 30,
+    "paired_delta_us": {
+      "n": 30,
+      "p50": 5.840001627802849,
+      "p95": 8.36904980242252,
+      "mean": 5.7580338170131045,
+      "min": 2.8070006519556046,
+      "max": 9.742503985762596
+    },
+    "paired_delta_percent": {
+      "n": 30,
+      "p50": 10.45361221599983,
+      "p95": 15.399047489551368,
+      "mean": 10.328905244209022,
+      "min": 4.849941638061228,
+      "max": 17.876482620158974
+    },
+    "clock_error_us": {
+      "n": 2560,
+      "p50": 1.101,
+      "p95": 2.66405,
+      "mean": 1.425027734375,
+      "min": 0,
+      "max": 2.971
+    },
+    "source_payload_fixed": true,
+    "workspace_fixed": true,
+    "same_binary_within_AB": true,
+    "per_rank_p50_us": [
+      {
+        "rank": 0,
+        "node": 58,
+        "device": 0,
+        "A": 53.53350006043911,
+        "B": 60.64150109887123
+      },
+      {
+        "rank": 1,
+        "node": 58,
+        "device": 1,
+        "A": 53.799498826265335,
+        "B": 58.41849930584431
+      },
+      {
+        "rank": 2,
+        "node": 58,
+        "device": 2,
+        "A": 53.898001089692116,
+        "B": 58.502499014139175
+      },
+      {
+        "rank": 3,
+        "node": 58,
+        "device": 3,
+        "A": 53.70749905705452,
+        "B": 60.51049940288067
+      },
+      {
+        "rank": 4,
+        "node": 58,
+        "device": 4,
+        "A": 53.81599999964237,
+        "B": 58.70800092816353
+      },
+      {
+        "rank": 5,
+        "node": 58,
+        "device": 5,
+        "A": 53.601501509547234,
+        "B": 56.20250105857849
+      },
+      {
+        "rank": 6,
+        "node": 58,
+        "device": 6,
+        "A": 53.90550009906292,
+        "B": 58.40650014579296
+      },
+      {
+        "rank": 7,
+        "node": 58,
+        "device": 7,
+        "A": 53.17100137472153,
+        "B": 58.196499943733215
+      },
+      {
+        "rank": 8,
+        "node": 59,
+        "device": 0,
+        "A": 51.90400034189224,
+        "B": 54.08900044858456
+      },
+      {
+        "rank": 9,
+        "node": 59,
+        "device": 1,
+        "A": 51.42400041222572,
+        "B": 54.190998896956444
+      },
+      {
+        "rank": 10,
+        "node": 59,
+        "device": 2,
+        "A": 52.01050080358982,
+        "B": 54.14699949324131
+      },
+      {
+        "rank": 11,
+        "node": 59,
+        "device": 3,
+        "A": 52.280498668551445,
+        "B": 54.42900024354458
+      },
+      {
+        "rank": 12,
+        "node": 59,
+        "device": 4,
+        "A": 51.788000389933586,
+        "B": 55.07350154221058
+      },
+      {
+        "rank": 13,
+        "node": 59,
+        "device": 5,
+        "A": 52.30950005352497,
+        "B": 55.74450083076954
+      },
+      {
+        "rank": 14,
+        "node": 59,
+        "device": 6,
+        "A": 52.326999604701996,
+        "B": 53.92799898982048
+      },
+      {
+        "rank": 15,
+        "node": 59,
+        "device": 7,
+        "A": 51.99200101196766,
+        "B": 54.06850017607212
+      }
+    ]
+  },
+  "profiling": {
+    "status": "PASS",
+    "execution_task_id": "pod3-rankoffset-profile-wait1217",
+    "execution_iteration": 1,
+    "event_id": "green-96fd186dd88f441e83d0b1a5d5e16e5c",
+    "controller_finished_utc": "2026-12-17T12:10:01.770859+00:00",
+    "warmup_abba_blocks": 2,
+    "captured_abba_blocks": 1,
+    "total_launches": 12,
+    "captured_launches": 4,
+    "captures_per_position": 1,
+    "bin_files": 64,
+    "json_files": 64,
+    "dropped_records": 0,
+    "frame_event_counts": {
+      "CombineExitWait": 512,
+      "CommDrain": 1024,
+      "CombineIssue": 24576,
+      "PushOnlyDrain": 512
+    },
+    "routed_rows_per_frame": 24576,
+    "routed_bytes_per_frame": 251658240,
+    "sender_lanes_per_frame": 512,
+    "frames": [
+      {
+        "position": 0,
+        "mode": "A",
+        "bank": 0,
+        "kernel_max_us": 53.39999869465828,
+        "global_push_end_us": 42.289,
+        "global_local_retirement_end_us": 50.861,
+        "sender_span_p50_us": 38.72,
+        "sender_issue_sum_p50_us": 14.1385,
+        "sender_issue_sum_mean_us": 14.55464453125
+      },
+      {
+        "position": 1,
+        "mode": "B",
+        "bank": 1,
+        "kernel_max_us": 60.7369989156723,
+        "global_push_end_us": 52.944,
+        "global_local_retirement_end_us": 58.187,
+        "sender_span_p50_us": 38.446,
+        "sender_issue_sum_p50_us": 16.0115,
+        "sender_issue_sum_mean_us": 15.237291015625
+      },
+      {
+        "position": 2,
+        "mode": "B",
+        "bank": 0,
+        "kernel_max_us": 60.940999537706375,
+        "global_push_end_us": 48.905,
+        "global_local_retirement_end_us": 58.465,
+        "sender_span_p50_us": 38.045,
+        "sender_issue_sum_p50_us": 15.5855,
+        "sender_issue_sum_mean_us": 14.519525390625
+      },
+      {
+        "position": 3,
+        "mode": "A",
+        "bank": 1,
+        "kernel_max_us": 58.515001088380814,
+        "global_push_end_us": 49.431,
+        "global_local_retirement_end_us": 55.85,
+        "sender_span_p50_us": 38.58,
+        "sender_issue_sum_p50_us": 14.6405,
+        "sender_issue_sum_mean_us": 14.386478515625
+      }
+    ],
+    "mode_kernel_us": {
+      "A": {
+        "n": 2,
+        "p50": 55.95749989151955
+      },
+      "B": {
+        "n": 2,
+        "p50": 60.83899922668934
+      }
+    },
+    "paired_block_delta_us": 4.881499335169792,
+    "paired_block_delta_percent": 8.723583692325732,
+    "clock_error_us": {
+      "n": 192,
+      "p50": 1.092,
+      "p95": 2.6157999999999997,
+      "mean": 1.4094479166666667,
+      "min": 0,
+      "max": 2.95
+    },
+    "interpretation": "One formal ABBA block; trace durations are not independent performance repeats. PushOnlyDrain measures local MTE3 retirement, not a receiver arrival probe."
+  },
+  "correctness": {
+    "performance_warmup_payload_rank_checks": 64,
+    "profiling_warmup_payload_rank_checks": 64,
+    "profiling_formal_payload_rank_checks": 64,
+    "payload_mismatch": 0,
+    "payload_nan": 0,
+    "reduced_output_untouched": true,
+    "reduced_output_checked": false,
+    "tail_restore_checked": false,
+    "temporary_mounts_after_each_phase": 0
+  },
+  "prior_no_offset_reference": {
+    "task_id": "pod3-abba-perf-profile1217",
+    "nodes": [
+      58,
+      59
+    ],
+    "A_p50_us": 56.97599984705448,
+    "B_p50_us": 76.92299783229828,
+    "paired_delta_p50_us": 19.754000939428806,
+    "paired_delta_percent_p50": 34.38051662945456,
+    "limitation": "Separate process groups, allocations and capture times; the cross-batch change alone does not isolate hardware cause."
+  },
+  "green_artifacts": {
+    "root": "D:\\1-code\\261209_mega\\profiling\\1217_pod3_rankoffset_abba_ep16",
+    "performance_raw": "raw\\perf-export02",
+    "performance_summary": "perf-summary.json",
+    "profiling_root": "profiling",
+    "profiling_raw": "profiling\\raw\\profile-export01",
+    "profiling_summary": "profiling\\profile-summary.json",
+    "profiling_directories": [
+      "profiling\\abba00_A_bank0",
+      "profiling\\abba01_B_bank1",
+      "profiling\\abba02_B_bank0",
+      "profiling\\abba03_A_bank1"
+    ]
+  }
+}

@@ -50,7 +50,7 @@ TileXR阶段选择如下；`baseline`是独立的DeepEP非融合路径，不属�
 
 共用形状为H5120、I2304、384 experts、topk6、shared1、balanced、BF16、LL1，clock/timer关闭。每项seed0、seed1、seed0三轮，TileXR使用同域Host bootstrap、没有Torch进程组。
 
-| 规模 | TileXR配置 | 当前结果 |
+| EP | TileXR配置 | 当前结果 |
 | --- | --- | --- |
 | 8P | full MTE/MTE，BS32、256 | 两项三轮、全rank校验及域关闭通过 |
 | 8P | 仅Dispatch MTE，BS128 | 三轮、全rank校验及域关闭通过 |

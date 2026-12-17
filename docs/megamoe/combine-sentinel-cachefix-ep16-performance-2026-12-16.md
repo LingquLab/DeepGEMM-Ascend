@@ -1,6 +1,8 @@
 # Sentinel EP16 性能与 profiling（2026-12-16）
 
-本页记录缓存修复、Cast与累加融合、TileXR改造前旧版，以及token-major第一步的EP16、BS256、MTE、balanced性能复测。最新token-major候选 `0d16941` 的P50为114.378μs，比同批融合版基线 `d6e8024` 的95.475μs高19.80%；两版冷启动和profiling输出检查通过。第一步是否保留待用户确认，结果与绿区路径见文末。
+本页记录缓存修复、Cast与累加融合、TileXR改造前旧版，以及token-major第一步的EP16、BS256、MTE、balanced性能复测，并追加2026-12-17的三版push-only诊断。完整Combine测试中，token-major候选 `0d16941` 的P50为114.378μs，比同批融合版基线 `d6e8024` 的95.475μs高19.80%；两版冷启动和profiling输出检查通过。用户随后指出同一AIV所负责的四个token仍不连续，当前第一步暂按存在问题处理，不能作为已成功完成的优化继续推进。
+
+最新三版push-only重测已完成：PR3、d6、token-major的P50分别为81.171、80.118、100.708μs，token-major比同批d6高25.70%。每版使用一个独立EP16进程组，10轮warmup、30轮计时，每轮取16个rank的最大延迟。关闭reduce、探测及restore后回退仍存在；该结果不能单独证明具体缓存或HBM机制。各批数据和范围分别记录如下。
 
 此前补测的旧版 `6d29938` P50为90.082μs，比同批原版88.057μs高2.30%；旧版冷启动校验失败，warmup后的profiling最终轮输出检查通过，其历史记录保留在下文。
 
@@ -132,7 +134,7 @@ Edge对两版rank0和rank15共四份文件的导入抽检通过，显示32条AIC
 | 融合版基线 `d6e8024` | slot-major | 95.475 | 101.859 | 95.537 / 95.497 / 95.457 |
 | 第一步候选 `0d16941` | token-major | 114.378 | 127.858 | 114.323 / 114.460 / 114.351 |
 
-候选P50增加18.903μs（19.80%），P95增加25.999μs（25.53%）。三次独立运行均出现回退，单独改变接收布局在本配置下没有带来性能收益。回退原因尚未分解，建议先分析本轮profiling，再决定是否保留。按照逐项确认的要求，本轮停在第一步，等待用户判断；后续步骤的潜在收益尚未验证。
+候选P50增加18.903μs（19.80%），P95增加25.999μs（25.53%）。三次独立运行均出现回退，单独改变接收布局在本配置下没有带来性能收益。用户随后指出AIV的token分配不符合连续范围预期，当前第一步暂按存在问题处理；代码尚未回退，第二至第五步仍未实施。下文追加已有trace分析和push-only诊断，不能将这些诊断视为第一步已获保留确认。
 
 ### 绿区profiling与原始记录
 
@@ -146,3 +148,84 @@ Edge对两版rank0和rank15共四份文件的导入抽检通过，显示32条AIC
 - `build-receipt.json`与`setup-receipt.json`保存固定源码、构建及benchmark身份。
 
 Edge对两版rank0和rank15共四份文件的导入抽检通过，显示32条AIC及64条AIV轨道，编号递增。采集结束时节点66、67全部NPU空闲，临时镜像挂载均为0。
+
+## 2026-12-17：三版push-only诊断与性能重测
+
+### 第一步的布局偏差与诊断目的
+
+`0d16941` 的Routed行号为 `token * TopK + slot`，Shared仍在 `TopK * MaxTokens + token` 后缀；AIV的token分配仍是初始 `aiv_idx`、步长64。因此AIV0负责token 0、64、128、192，其24条Routed行分成四段，段起点相距3.75MiB；当前代码没有实现AIV0处理token 0至3、使其自己的24条route连续。后续调整token分配时还需一起修改 `owned = token / kNumAIVs` 及对应ready/completion状态，不能只改起点和步长。
+
+本次诊断检验：去掉reduce、Sentinel探测和restore后，token-major的push回退是否仍然存在。三个版本分别从固定产品提交派生push-only诊断内核：
+
+| 诊断版本 | 原始产品提交 | Routed目标行 |
+| --- | --- | --- |
+| PR3非Sentinel原版 | `2e382568da63fe28f45f4397949465a0d20980e1` | `slot * MaxTokens + token` |
+| d6融合版 | `d6e8024294c9ea7f702bd06a7931bb9e490e447d` | `slot * MaxTokens + token` |
+| 当前token-major | `0d169414b9e080b3e9e487da66ee4caf33557dc7` | `token * TopK + slot` |
+
+诊断内核跳过两个最终reduce调用，保留各版原有push循环、bank选择、完成发布和清理，并统一增加 `PushOnlyDrain` 事件记录本地MTE3退休边界。d6与token-major的push循环保持相同，接收目标行通过metadata低24位提供；metadata高8位仍为目标rank。PR3自身的完成发布逻辑继续保留，因此完整push-only kernel延迟还包括各版保留的控制逻辑。
+
+配置保持EP16、每rank BS256、H5120、I2304、E384、TopK6、Shared1、BF16、LL1、MTE、balanced，每专家64行；没有运行URMA、真实Dispatch或完整MoE。每次launch前均在计时外按相同方式初始化当前Routed接收bank。每条Routed payload为10240B；三版profiling各记录24576条Routed发送，总计251658240B（240MiB），覆盖16个rank的512条发送AIV。
+
+固定push-only benchmark SHA256为 `02631320438c489b8054755875087fe9a70868ac50cf3218c8edf35e3a894234`。诊断版修改的两个原生头文件按固定提交生成并校验，`mega_moe.hpp` SHA256如下；PR3的 `phase_trace.hpp` 为 `837a57fdf8e05af343668b954ed6da882a260f54d52a68d3267f16ea78e3db3a`，d6及token-major均为 `869b2412c7c366909a4929caa6c08df2413ca1d528c18de5d25f25180fdff2a8`。
+
+| 版本 | 诊断 `mega_moe.hpp` SHA256 |
+| --- | --- |
+| PR3 | `8b83850e2c27fc2c4fba2aa51508cb9595425eae8cc56b90688fe46c0e84bde8` |
+| d6 | `9be9a4a8e016c4256f92467694d74667f7b58cf59f55c07e030689175c677886` |
+| token-major | `cdef1a7ce3bd8d6b96383eaec6e40c07e26cfbd73dab424434250bdddcae3c2c` |
+
+复用各版固定Host扩展，使用独立诊断头文件与JIT目录，不能把Host扩展复用解释为诊断内核未重新编译。绿区原始快照部分头文件为CRLF，准备脚本先校验原manifest，再将换行规范化为LF核对Git源码及诊断patch身份。
+
+### 已完成的payload检查与profiling
+
+此前在65、66节点完成三版各一次零warmup、四轮逐轮Routed payload检查，共192次rank逐轮检查通过；三版profiling均为两轮warmup、一轮正式采集，最终轮48次rank payload检查通过。这里检查的是push到达的Routed数据，reduced output保持未写入，不把该检查记为完整Combine输出或Sentinel尾值恢复正确性。
+
+每版正式采集的一帧包含全部16个rank，统计发送AIV共512条；不是单rank profiling，也不是512次独立运行。三版均未出现 `SentinelProbe`、`ReduceTail`、`ReduceRouteLoad` 或 `ReduceRouteAccumulate` 事件，确认诊断中的reduce/探测没有执行。逐轮时钟校准和设备启动对齐保留，正式采集轮也执行对齐。
+
+| profiling指标（μs） | PR3 | d6 | token-major |
+| --- | ---: | ---: | ---: |
+| 全16 rank最后一次push提交结束 | 66.901 | 66.079 | 89.536 |
+| 全16 rank本地MTE3退休最晚结束 | 78.220 | 77.553 | 99.850 |
+| 每发送AIV的push跨度P50 | 50.008 | 49.609 | 60.544 |
+| 每发送AIV的push事件累计区间P50 | 30.356 | 30.264 | 40.909 |
+
+`CombineIssue`结束代表提交完成，`PushOnlyDrain`结束代表此前本地MTE3工作退休，均不等于每个远端packet的到达时刻。累计软件事件区间包含等待，不是纯DMA占用时间；不得累加重叠AIV时长或相加无关中位数解释总耗时。每版仅一帧profiling，本表与下面新性能批次分开使用。
+
+profiling与检查原始数据位于 `D:\1-code\261209_mega\profiling\1217_pushonly_ram_ep16\raw\export01`，三版转换结果位于同级 `bs256_mte_org`、`bs256_mte_fused`、`bs256_mte_tokenmajor`，共48个BIN和48个JSON。该批 `summary.json` 的performance列表为空，当时只完成了检查和profiling导出。
+
+### 新性能批次：每版10轮warmup与30轮计时
+
+任务 `pod2-pushonly-retest03-1217`、iteration 2完成三个新用例，使用CrossZoneScript会话分支中的固定操作脚本提交 `f165e46fc746a60a193f6fa48396abee5379353c`。在65、66各8张NPU上完成设备初始化预检查，并在同一节点对按PR3、d6、token-major顺序执行。
+
+每版只启动一个独立EP16进程组，使用10轮warmup及30轮计时，关闭phase trace和计时轮payload/输出回读。每个计时轮取16个rank的kernel延迟最大值；每版30个样本，不是此前完整Combine对照中的三次进程、90个样本。本轮不复用前序push-only性能尝试的数据，也没有重新采集profiling。
+
+三个版本每轮均执行时钟校准与启动对齐。每版40轮、640条rank launch记录完整，30个计时轮对应480条rank记录，且每轮16个rank的对齐reference一致。接收bank初始化及metadata准备位于计时外，计时区包含保留完成发布及清理的完整push-only kernel。
+
+| 版本 | P50（μs） | P95（μs） | 均值（μs） | 样本数 |
+| --- | ---: | ---: | ---: | ---: |
+| PR3 | 81.171 | 104.310 | 85.266 | 30 |
+| d6 | 80.118 | 105.227 | 85.561 | 30 |
+| token-major | 100.708 | 104.547 | 101.584 | 30 |
+
+按未舍入数据计算，token-major相对同批d6的P50增加20.590μs（25.70%），相对PR3增加19.538μs（24.07%）。d6相对PR3的P50减少1.053μs（1.30%）。三版P95接近，PR3与d6的P95明显高于各自P50；本轮各版只有一个进程组、30个样本，不据此宣称P95改善或把P50差异作为重复进程统计结论。
+
+| 版本 | 时钟校准误差P50（μs） | P95（μs） | 最大值（μs） |
+| --- | ---: | ---: | ---: |
+| PR3 | 1.019 | 2.189 | 2.323 |
+| d6 | 1.091 | 2.314 | 2.329 |
+| token-major | 1.089 | 2.314 | 2.333 |
+
+token-major的rank 4–7、12–15的逐rank P50约99–100μs，其余rank约73–75μs；相应d6两组约78–80μs及71μs。该分组与已有push-only profiling中的慢rank分布一致，但尚不证明节点链路、缓存冲突或HBM地址映射机制。
+
+新批次汇总和报告位于 `D:\1-code\261209_mega\profiling\1217_pushonly_retest03_ep16\summary.json`、`REPORT.md`；原始记录、配方及源码manifest位于该目录的 `raw\export01`。计算节点用例配方位于 `/home/cyj/combine32-compare/pushonly1217ram/ep16/recipe`，调度报告位于相邻的 `reports/retest03`。导出结束时65、66全部NPU空闲，临时镜像挂载均为0；这只是当时快照。
+
+前序尝试中，磁盘JIT编译曾因ENOSPC失败，后续统一使用任务私有32GiB tmpfs进行JIT和临时文件写入，原共享runtime脚本保持不变。旧RAM批次第一组性能用例曾在设备初始化时报507033，后续性能续跑又因节点占用停止。本轮第一次调度同样因四机占用而未启动任何用例，之后恢复连接、重新检查空闲并完成上述三个新用例；这些历史失败及前序已完成样本不计入本表。
+
+### 结论与后续实验范围
+
+当前token-major的回退在关闭reduce、探测和restore后仍然存在，不能仅用reduce探测干扰解释。三版push-only仍来自不同产品提交，各版保留的完成发布逻辑、bank选择及编译产物等差异尚未完全控制；当前数据支持继续检验目标地址排列，不能单独证明具体硬件瓶颈。
+
+建议ABBA实验基于token-major分支最新代码派生的一份固定push-only二进制，在同一组16个rank进程及同一workspace内只切换metadata低24位目标行：A为slot-major，B为token-major；A不换成另一份d6二进制。固定源payload、源地址、发送顺序及搬运量，每轮计时外以同一方式初始化接收bank，逐轮校准对齐。按A/B/B/A及bank 0/1/0/1覆盖两种布局和两个bank，再重复完整block做配对比较。
+
+实施ABBA前还需固定当前benchmark随iteration变化的payload，并让回读视图随A/B模式变化，避免模式进入JIT参数；ABBA尚未实现或测试。产品kernel保持 `0d16941` 的实现，第一步仍暂按存在问题处理，后续第二至第五点未实施。

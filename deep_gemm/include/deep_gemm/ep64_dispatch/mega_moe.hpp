@@ -2179,10 +2179,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr uint32_t state_addr = aligned(ub_push_token.offset(num_push_stages), uint32_t{32});
     constexpr uint32_t wqe_addr = aligned(state_addr + uint32_t{sizeof(tilexr_combine::State)}, uint32_t{64});
     constexpr uint32_t job_addr = aligned(wqe_addr + tilexr_combine::kBatchRows * tilexr_combine::kWqeBytes, uint32_t{64});
-    static_assert(job_addr + tilexr_combine::kBatchRows * uint32_t{sizeof(FastWqeJob)} <= kPushUBEnd);
-    auto jetty_state = reinterpret_cast<__ubuf__ tilexr_combine::State*>(uint64_t{state_addr});
-    auto fast_wqe_jobs = reinterpret_cast<__ubuf__ FastWqeJob*>(uint64_t{job_addr});
-    tilexr_combine::Jetty jetty(jetty_state, reinterpret_cast<__ubuf__ uint8_t*>(uint64_t{wqe_addr}),
+    constexpr uint32_t fast_wqe_ub_end = job_addr + tilexr_combine::kBatchRows * uint32_t{sizeof(FastWqeJob)};
+    static_assert(fast_wqe_ub_end + 8192 <= kPushUBEnd);
+    // Declare a UB array spanning fast_wqe_ub_end so dav-3510 SIMT LDS/STS bounds cover state/wqe/jobs.
+    alignas(64) __ubuf__ uint8_t ub_fast_wqe_window[fast_wqe_ub_end];
+    auto jetty_state = reinterpret_cast<__ubuf__ tilexr_combine::State*>(ub_fast_wqe_window + state_addr);
+    auto fast_wqe_jobs = reinterpret_cast<__ubuf__ FastWqeJob*>(ub_fast_wqe_window + job_addr);
+    tilexr_combine::Jetty jetty(jetty_state, ub_fast_wqe_window + wqe_addr,
         reinterpret_cast<__gm__ TileXRChannel*>(sym_buffer.dispatch_batched_write_channels), rank_idx, core_idx,
 #if DEEP_GEMM_COMBINE_TILEXR
         kConfig.num_ranks, DEEP_GEMM_COMBINE_URMA_PORT_MODE);
@@ -3165,6 +3168,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
         if (push.pool_block_idx == num_routed_m_blocks)
             return;
+#if DEEP_GEMM_DISPATCH_TILEXR && DEEP_GEMM_COMBINE_TILEXR
+        if constexpr (kRunDispatch) {
+            if (dispatch.stage < DispatchStage::kWaitBg1)
+                return;
+        }
+#endif
         if (push.m_idx_in_block == core_idx and not comm::is_block_ready<kWorkspace>(
                 buffer, kRunGmm ? layout::kLinear2Ready : layout::kDispatched, num_shared_m_blocks + push.pool_block_idx,
                 kRunGmm ? kConfig.get_num_linear2_n_blocks() : kNumAICores)) {
@@ -3197,7 +3206,6 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if (jetty.has_peer(dst_rank_idx)) {
                 if constexpr (kRunDispatch) {
                     if (!dispatch.done) {
-                        if (dispatch.stage < DispatchStage::kWaitBg1) return;
                         commit_staged_dispatch(dispatch, jetty, true, true);
                         if (dispatch.done) initial_urma_head = jetty_state->head;
                     }

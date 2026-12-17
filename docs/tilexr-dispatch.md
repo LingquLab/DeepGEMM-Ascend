@@ -50,6 +50,16 @@ no-combine和仅GMM不在CPU间收集所有rank的大型delivery矩阵。full准
 
 Dispatch 完成提交后，同一核可以在同一条 SQ 继续提交 Combine。Combine 行数从两阶段交界处开始计数。队列按 TileXR 的 SQ 进度回收。phase trace 中的 `DispatchWritePack` 记录每包准备，`DispatchExpertChunkPost` 记录每批发布，`DispatchWriteInboxWait` 记录到达等待。裁剪掉 Dispatch 的模式不发这些事件。
 
+Fast WQE V2 的 URMA Dispatch 在独立 phase trace 中按 lane 记录以下区间。正式计时关闭 phase trace。时间单位为设备 cycle。
+
+| ID | 事件 | 区间 | task / detail0 / detail1 | flags |
+|---|---|---|---|---|
+| 62 | DispatchWqeBuild | 从 UB 描述符同步到 SIMT 构造 WQE 完成 | 起始 SQ head / WQE 数 / BB 数 | 0 |
+| 63 | DispatchSqPublish | 从构造完成到 UB 写 SQ 发射或等待结束 | 同上 | 0 仅发射，1 含 MTE3 等待 |
+| 64 | DispatchDoorbell | 更新 SQ 元数据并执行 doorbell 写，含即时、队列满及后台分批提交 | 原 committed head / 新 head / 累计 completion 数 | 0 |
+
+一次 doorbell 可发布多批 WQE，未推进 head 的提交不记。事件 64 不含远端完成等待。事件 62、63 可能嵌在已有打包或发布区间内，不能与外层耗时直接相加。
+
 `--combine-policy auto` 调用原有 `select_pod_union_flash_policy`，保留原来按EP/模型/BS选择的逻辑，当前EP16自动选择MTE。显式 `urma-v0` 才强制URMA v0，显式 `mte` 强制MTE。原策略选中尚未适配的POD Union/V5时明确拒绝，不能静默替换成URMA v0。`--urma-ports` 暂只支持默认 `auto`，不提供PR2原生端点的6/6+2选择。
 
 ## 检查范围与限制

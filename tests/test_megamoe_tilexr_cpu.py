@@ -221,6 +221,12 @@ class TileXRContract(unittest.TestCase):
             record = export_trace(Trace(array), root / 'combine.npy', 'combine')
             self.assertTrue(record['complete'])
             self.assertEqual(record['stage_exclusion'], 'PASS')
+            for event in (62, 63, 64):
+                array[:, 1, 2] = event
+                result = export_trace(Trace(array), root / f'{event}.npy', 'dispatch')
+                self.assertIn(str(event), result['event_names'])
+                with self.assertRaisesRegex(AssertionError, '被裁剪阶段'):
+                    export_trace(Trace(array), root / 'invalid.npy', 'no-dispatch')
             for mode in ('dispatch', 'combine', 'dispatch-combine'):
                 for event in (4, 5, 6, 7, 8, 11, 12, 18, 19, 21, 22, 24, 48, 49, 50, 51, 60):
                     with self.subTest(mode=mode, event=event):

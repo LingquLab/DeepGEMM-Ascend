@@ -82,6 +82,23 @@ struct DispatchCursor {
     bool done = false;
 };
 
+// Only advancing the producer index actually rings the doorbell. Deferred
+// batches can already have been published under queue pressure.
+template <bool kTrace>
+__aicore__ inline void commit_dispatch(tilexr_combine::Jetty& jetty, uint32_t head,
+                                      uint32_t completions, PhaseTrace<kTrace>& trace) {
+    if constexpr (kTrace) {
+        const auto previous = jetty.state->committed_head;
+        const auto begin = trace.now();
+        jetty.commit_to(head, completions);
+        const auto end = trace.now();
+        if (previous != jetty.state->committed_head)
+            trace.record(PhaseEvent::DispatchDoorbell, begin, end, previous, head, completions);
+    } else {
+        jetty.commit_to(head, completions);
+    }
+}
+
 template <const auto& kWorkspace, bool kTrace, class Retire>
 __aicore__ inline void advance_fast_dispatch(
         DispatchCursor& cursor, tilexr_combine::Jetty& jetty, __ubuf__ FastWqeJob* jobs,
@@ -114,6 +131,7 @@ __aicore__ inline void advance_fast_dispatch(
 
     const auto flush_ub_jobs = [&](bool wait_mte3) __aicore__ {
         if (n_jobs == 0) return;
+        const auto build_begin = kTrace ? trace.now() : 0;
         asc_sync_data_barrier(DSB_UB);
         constexpr PipeEvent<PIPE_S, PIPE_V> kJobsReady{5};
         notify<PIPE_S, PIPE_V>(kJobsReady);
@@ -125,11 +143,18 @@ __aicore__ inline void advance_fast_dispatch(
         constexpr PipeEvent<PIPE_V, PIPE_S> kWqeBuilt{5};
         notify<PIPE_V, PIPE_S>(kWqeBuilt);
         wait<PIPE_V, PIPE_S>(kWqeBuilt);
+        const auto built = kTrace ? trace.now() : 0;
         jetty.flush_stage_bb(pending_bb);
         if (wait_mte3) {
             constexpr PipeEvent<PIPE_MTE3, PIPE_S> kPublished{3};
             notify<PIPE_MTE3, PIPE_S>(kPublished);
             wait<PIPE_MTE3, PIPE_S>(kPublished);
+        }
+        if constexpr (kTrace) {
+            const auto published = trace.now();
+            const auto head = state->head - pending_bb;
+            trace.record(PhaseEvent::DispatchWqeBuild, build_begin, built, head, n_jobs, pending_bb);
+            trace.record(PhaseEvent::DispatchSqPublish, built, published, head, n_jobs, pending_bb, wait_mte3);
         }
         n_jobs = 0;
         pending_bb = 0;
@@ -145,7 +170,7 @@ __aicore__ inline void advance_fast_dispatch(
                 ++state->completions;
             }
             flush_ub_jobs(true);
-            jetty.commit();
+            commit_dispatch(jetty, state->head, state->completions, trace);
             retire();
         } else if (pending_bb + needed_bb > kBatchBB or n_jobs >= kBatchBB) {
             flush_ub_jobs(false);
@@ -205,7 +230,7 @@ __aicore__ inline void advance_fast_dispatch(
         const auto begin = trace.now();
         flush_ub_jobs(true);
         if (commit_now) {
-            jetty.commit();
+            commit_dispatch(jetty, state->head, state->completions, trace);
             trace.end(PhaseEvent::DispatchExpertChunkPost, begin, core, batch_id, state->head, batch_id == 0u);
         }
     };
@@ -327,15 +352,16 @@ __aicore__ inline void advance_fast_dispatch(
     }
 }
 
+template <bool kTrace>
 __aicore__ inline void commit_staged_dispatch(DispatchCursor& cursor, tilexr_combine::Jetty& jetty,
-                                              bool commit_bg1, bool commit_bg2) {
+                                              bool commit_bg1, bool commit_bg2, PhaseTrace<kTrace>& trace) {
     if (cursor.done) return;
     if (cursor.stage == DispatchStage::kWaitBg1 and commit_bg1) {
-        jetty.commit_to(cursor.bg1_head, cursor.bg1_completions);
+        commit_dispatch(jetty, cursor.bg1_head, cursor.bg1_completions, trace);
         cursor.stage = DispatchStage::kWaitBg2;
     }
     if (cursor.stage == DispatchStage::kWaitBg2 and commit_bg2) {
-        jetty.commit_to(cursor.bg2_head, cursor.bg2_completions);
+        commit_dispatch(jetty, cursor.bg2_head, cursor.bg2_completions, trace);
         cursor.stage = DispatchStage::kDone;
         cursor.done = true;
     }

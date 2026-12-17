@@ -3211,7 +3211,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if (jetty.has_peer(dst_rank_idx)) {
                 if constexpr (kRunDispatch) {
                     if (!dispatch.done) {
-                        commit_staged_dispatch(dispatch, jetty, true, true);
+                        commit_staged_dispatch(dispatch, jetty, true, true, trace);
                         if (dispatch.done) initial_urma_head = jetty_state->head;
                     }
                 }
@@ -3320,7 +3320,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     pull.expert.local_expert_idx >= bg1_end or
                     (num_first_wave_blocks > 1u and
                      comm::is_block_ready<kWorkspace>(buffer, layout::kDispatched, num_shared_m_blocks + num_first_wave_blocks - 1u, kNumAICores));
-                commit_staged_dispatch(dispatch, jetty, commit_bg1, commit_bg2);
+                commit_staged_dispatch(dispatch, jetty, commit_bg1, commit_bg2, trace);
                 if (dispatch.done)
                     initial_urma_head = jetty_state->head;
             }

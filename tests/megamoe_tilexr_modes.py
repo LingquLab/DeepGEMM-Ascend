@@ -76,7 +76,8 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
             dist.all_gather(deliveries, local_delivery, group=group)
             delivered_output = torch.stack([deliveries[int(meta) >> 24][int(meta) & 0xFFFFFF]
                                              for meta in expected_metadata]).to(torch.bfloat16) if len(indices) else expected_output
-        shared_output = state['combine_input'][k * capacity:k * capacity + (tokens if shared else 0)]
+        shared_row = int(state['combine_routed_rows'])
+        shared_output = state['combine_input'][shared_row:shared_row + (tokens if shared else 0)]
         expected_shared = shared_output.cpu().clone() if run_gmm and not run_combine else None
         # 清毒避免被测阶段漏写时误用准备full留下的数据。
         if run_dispatch:

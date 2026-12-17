@@ -27,19 +27,24 @@ LL0及裁剪模式的代码改造和测试留待后续任务。
 
 ## 3. 接收区与Sentinel
 
-本节描述 `codex/megamoe-combine-sentinel-nosync-token-major` 上的第一步候选布局，是否保留待用户确认；同节点性能对照及验证范围见[EP16性能记录](../megamoe/combine-sentinel-cachefix-ep16-performance-2026-12-16.md)。
+本地实验将 `codex/megamoe-combine-sentinel-nosync-token-major` 的 Routed 接收行距扩大到两行，每条有效 route 后预留一个 route 长度的空洞。此前密排版本的同节点性能对照及验证范围见[EP16性能记录](../megamoe/combine-sentinel-cachefix-ep16-performance-2026-12-16.md)，其中已有性能和硬件正确性结论不覆盖本次稀疏布局。
 
-在 `deep_gemm/include/deep_gemm/ep64_dispatch/layout.hpp` 使用两个分区，每个分区内Routed按Token-major排列，Shared保留独立连续后缀。
+在 `deep_gemm/include/deep_gemm/ep64_dispatch/layout.hpp` 使用两个分区，每个分区内 Routed 保持 Token-major 逻辑顺序，物理行距为 2；Shared 保留独立连续后缀。
 
 ```text
-combine_input[bank] = [ routed[MaxTokens][TopK][Hidden] | shared[MaxTokens][Hidden] ]
+combine_input[bank] = [ routed[MaxTokens][TopK][payload_or_gap=2][Hidden] | shared[MaxTokens][Hidden] ]
 bank = round % 2
-row  = token * TopK + slot                  // Routed: slot < TopK
-row  = TopK * MaxTokens + token             // Shared: slot == TopK
+row  = 2 * (token * TopK + slot)            // Routed: slot < TopK，仅第 0 行放 payload
+row  = 2 * TopK * MaxTokens + token         // Shared: slot == TopK
+bank_elems = (2 * TopK + (Shared > 0)) * MaxTokens * Hidden
 byte_offset = bank * bank_bytes + row * Hidden * sizeof(bfloat16_t)
 ```
 
-Workspace的 `get_combine_m_idx()` 统一供Metadata生成、Shared输出和接收消费使用。Shared跨行FIX写入仍以Hidden为行距，Push继续读取Metadata中的目标行号；每个分区的总容量、发送算法及UB流水保持原实现。非Sentinel模式仍使用Slot-major布局。私有stage views通过 `combine_token_major` 告知测试工具实际布局。
+Workspace 的 `get_combine_m_idx()` 统一供 Metadata 生成、Shared 输出和接收消费使用。Shared 跨行 FIX 写入仍以 Hidden 为行距，Push 继续读取 Metadata 中的物理目标行号，每次只发送 H 个 BF16，不发送空洞。探测与 restore 也只访问有效 route。非 Sentinel 模式仍使用密排 Slot-major 布局。
+
+H5120、MaxTokens256、TopK6、Shared1 时，每条 payload 为 10KiB，route 起点间距为 20KiB；每个 bank 的 Routed 容量由 15MiB 增至 30MiB，Shared 为 2.5MiB，两个 bank 合计由 35MiB 增至 65MiB。Bank stride 和 Shared 起点随容量一起调整，后续 workspace 区域顺延；源 payload 的布局、发送顺序及 UB 流水保持原实现。
+
+私有 stage views 的 `combine_input` 暴露一个 bank 的完整物理行区间，`combine_token_major`、`combine_route_stride`、`combine_routed_rows` 和 `combine_bank_elems` 描述其布局。测试工具须据此生成 source metadata、跳过空洞回读 Routed payload，并在 `combine_routed_rows` 处准备 Shared。先前固定密排行数的 ABBA worker 必须适配后才能测试本实验；不能直接复用其切片及行号公式。工作区首次初始化仍覆盖两个完整 bank，空洞也被初始化为 Sentinel。
 
 发送侧、Shared GMM2直接写入侧和Reduce侧使用同一轮次索引。可沿用现有 `dispatch_epoch` 轮次，实施时核对其发布、读取及初始值，使全部Rank首次调用落入同一分区。Host/JIT的工作区大小、切片和注册长度需与设备布局一致。
 
@@ -73,7 +78,7 @@ Sentinel采样和最终规约的payload读取均使用 `NORMAL_FIRST_VICTIM`，�
 
 ### 5.1 Token批量检测
 
-以单个Token为一次检测任务，根据当前路由确定有效Slot位图。未完成Slot的每个512B Packet尾部按2B采样，每份采样占用32B对齐的UB记录。读完成后，SIMD VF只比较记录低16位，并在有效Packet范围内归约仍含Sentinel的数量；Scalar每个Slot读取一个计数，以零表示该Slot就绪。当前只调整接收布局为Token-major，仍分别提交各有效Slot的Gather，再集中执行检测；合并TopK探测搬运属于下一步优化。
+以单个Token为一次检测任务，根据当前路由确定有效Slot位图。未完成Slot的每个512B Packet尾部按2B采样，每份采样占用32B对齐的UB记录。读完成后，SIMD VF只比较记录低16位，并在有效Packet范围内归约仍含Sentinel的数量；Scalar每个Slot读取一个计数，以零表示该Slot就绪。当前接收布局为带空洞的 Token-major，仍分别提交各有效Slot的Gather，再集中执行检测；合并TopK探测搬运属于下一步优化。
 
 Packet尾部2B与Sentinel不同表示该512B Packet到达，Slot的20个Packet全部就绪表示该Slot可消费，Token的全部有效TopK Slot就绪且本地Shared输出满足 `kLinear2Ready` 后即可执行Reduce。
 

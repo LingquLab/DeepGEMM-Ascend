@@ -419,17 +419,23 @@ public:
         .output = {next_offset, config.num_ring_rows * config.hidden, kNumBufferAlignmentBytes},
     };
 
-    // One BF16 slot per route, plus one combined shared slot, in each bank.
-    const uint64_t combine_bank_elems = static_cast<uint64_t>(config.num_topk + (config.num_shared_experts > 0)) *
-                                        config.num_max_tokens_per_rank * config.hidden;
+    // Sentinel 每条 Routed payload 后预留一行空洞；Shared 保留连续后缀。
+    const uint32_t combine_route_stride = combine_sentinel ? 2 : 1;
+    const uint64_t combine_routed_rows = static_cast<uint64_t>(config.num_topk) *
+                                         config.num_max_tokens_per_rank * combine_route_stride;
+    const uint64_t combine_bank_elems = (combine_routed_rows +
+        (config.num_shared_experts > 0 ? config.num_max_tokens_per_rank : 0)) * config.hidden;
     Buffer<bf16_t> combine_input{
         next_offset, (combine_sentinel ? 2 : 1) * combine_bank_elems,
         kNumBufferAlignmentBytes};
 
-    // Sentinel routed rows are token-major; shared rows remain one contiguous suffix.
+    // 返回物理行号，供 Metadata、Shared FIX、探测、规约和恢复统一寻址。
     constexpr __aicore__ __attribute__((always_inline)) uint64_t get_combine_m_idx(uint64_t slot_idx, uint64_t token_idx) const {
-        if (combine_sentinel and slot_idx < config.num_topk)
-            return token_idx * config.num_topk + slot_idx;
+        if (combine_sentinel) {
+            if (slot_idx < config.num_topk)
+                return (token_idx * config.num_topk + slot_idx) * combine_route_stride;
+            return combine_routed_rows + token_idx;
+        }
         return config.get_combine_m_idx(slot_idx, token_idx);
     }
 

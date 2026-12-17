@@ -3108,6 +3108,7 @@ __aicore__ __forceinline__ void mega_moe_body(__gm__ rmsnorm_type* output, __gm_
     static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
 
     static_assert(kConfig.get_num_max_m_blocks() < 0x00ffffffu);
+    static_assert(kWorkspace.combine_routed_rows <= (uint64_t{1} << 24), "Combine receive row exceeds metadata width");
     static_assert(kConfig.get_num_ring_blocks() >= kNumCompletionMBlocks or
                   kConfig.get_num_ring_blocks() == kConfig.get_num_max_m_blocks());
 

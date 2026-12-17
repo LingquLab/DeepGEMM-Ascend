@@ -61,12 +61,15 @@ static ep64_dispatch::layout::Workspace get_dispatch_workspace(const layout::Con
     DJ_HOST_ASSERT((config.num_ranks == 16 or config.num_ranks == 2 * kNumAICores or combine_only) and
                    config.pod_union_sync == layout::PodUnionSync::kOff,
                    "Dispatch URMA requires EP16/64 and POD Union disabled");
-    return {{config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
+    const ep64_dispatch::layout::Workspace workspace{{config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
              config.num_topk, config.hidden, config.intermediate_hidden}, num_max_progress_blocks,
             /*batched=*/false, /*peer_owner=*/true, /*window=*/2, /*route_cache=*/true,
             /*first_block=*/false, /*reclaim=*/false, /*direct_first_x=*/false,
             /*post_only=*/true, /*first_block_mte=*/true, /*merge_payload=*/true, /*expert_segments=*/true,
             /*interleave_pull=*/true, /*prioritize_epilogue=*/true, /*pack_after_recv_counts=*/true, combine_sentinel};
+    DJ_HOST_ASSERT(workspace.combine_routed_rows <= (uint64_t{1} << 24),
+                   "Combine receive rows exceed 24-bit source metadata");
+    return workspace;
 }
 
 // The root Tensor owns the HCCL lease and peer offsets; data views borrow its memory
@@ -547,8 +550,11 @@ static void register_apis(py::module_& m) {
         views["routed_output"] = slice_buffer(b, w.routed.output.offset,
             {w.config.num_ring_rows, hidden}, torch::kBFloat16);
         views["combine_input"] = slice_buffer(b, w.combine_input.offset,
-            {(topk + (shared > 0)) * capacity, hidden}, torch::kBFloat16);
+            {static_cast<int64_t>(w.combine_bank_elems / hidden), hidden}, torch::kBFloat16);
         views["combine_token_major"] = w.combine_sentinel;
+        views["combine_route_stride"] = w.combine_route_stride;
+        views["combine_routed_rows"] = w.combine_routed_rows;
+        views["combine_bank_elems"] = w.combine_bank_elems;
         views["source_metadata"] = slice_buffer(b, w.routed.src_metadata.offset,
             {w.config.num_full_pool_rows}, torch::kInt32);
         views["route_weights"] = slice_buffer(b, w.routed.topk_weights.offset,

@@ -56,10 +56,19 @@ def worker(local_rank, args):
             metadata_offset = (inputs[7].data_ptr() - buffer.data_ptr() + inputs[7].nbytes + 511) // 512 * 512
             dst_metadata = buffer[metadata_offset:metadata_offset + tokens * topk * 4].view(torch.int32)
             combine_offset = state['combine_input'].data_ptr() - buffer.data_ptr()
-            bank_bytes = (topk + shared) * tokens * hidden * 2
-            num_banks = 2 if args.sentinel else 1
-            banks = buffer[combine_offset:combine_offset + num_banks * bank_bytes].view(torch.bfloat16).reshape(num_banks, topk + shared, tokens, hidden)
             token_major = bool(state.get('combine_token_major', False))
+            route_stride = int(state.get('combine_route_stride', 1))
+            routed_rows = int(state.get('combine_routed_rows', topk * tokens))
+            bank_elems = int(state.get('combine_bank_elems', (routed_rows + (tokens if shared else 0)) * hidden))
+            bank_bytes = bank_elems * 2
+            num_banks = 2 if args.sentinel else 1
+            banks = buffer[combine_offset:combine_offset + num_banks * bank_bytes].view(torch.bfloat16).reshape(num_banks, bank_elems // hidden, hidden)
+            # Routed 的有效行跳过空洞，再恢复为逻辑 [bank, slot, token, hidden] 视图。
+            routed_banks = banks[:, :routed_rows:route_stride]
+            if token_major:
+                routed_banks = routed_banks.view(num_banks, tokens, topk, hidden).transpose(1, 2)
+            else:
+                routed_banks = routed_banks.view(num_banks, topk, tokens, hidden)
             if args.sentinel:
                 assert (banks.view(torch.int16) == 0x7fc0).all().item()
             local_routes = torch.tensor(routes[rank], dtype=torch.int64)
@@ -81,7 +90,7 @@ def worker(local_rank, args):
                                + rank * 13 + iteration * 11 + indices) % 31 - 15).to(torch.bfloat16)
                     start = expert * 256
                     state['routed_output'][start:start + len(rows)].copy_(values)
-                    combine_rows = token * topk + slot if token_major else slot * tokens + token
+                    combine_rows = (token * topk + slot) * route_stride if token_major else slot * tokens + token
                     state['source_metadata'][start:start + len(rows)].copy_((source << 24) | combine_rows)
                     state['prefixes'][expert, :world].copy_(torch.bincount(source.to(torch.int64), minlength=world).cumsum(0).to(torch.int32))
                     expected_cross_host += int(((source // 8) != (rank // 8)).sum())
@@ -90,8 +99,8 @@ def worker(local_rank, args):
                 state['progress'][0, 1:1+local_experts, :, 0].fill_(8)
                 state['progress'][2, 0, 0, 0] = hidden // 256
                 if not args.sentinel:
-                    banks[bank, :topk].fill_(float("nan"))
-                banks[bank, topk].copy_(shared_values)
+                    routed_banks[bank].fill_(float("nan"))
+                banks[bank, routed_rows:routed_rows + tokens].copy_(shared_values)
                 buffer[:8].view(torch.int64).fill_(iteration + 1)
                 output = torch.full((tokens, hidden), float('nan'), dtype=torch.bfloat16, device='npu')
                 stats = torch.zeros(local_experts, dtype=torch.int32, device='npu')
@@ -114,6 +123,8 @@ def worker(local_rank, args):
                     torch.npu.synchronize()
                 duration = float(start.elapsed_time(end)) * 1000
                 record = dict(rank=rank, round=iteration, bank=bank, tokens=tokens,
+                              combine_token_major=token_major, combine_route_stride=route_stride,
+                              combine_bank_elems=bank_elems,
                               measured=measured, duration_us=duration,
                               stats_sum=int(stats.sum().item()),
                               epoch=int(buffer[128:136].view(torch.int64).item()), alignment=alignment)
@@ -129,7 +140,7 @@ def worker(local_rank, args):
                 if iteration == 0 or iteration == args.warmups + args.rounds - 1:
                     print(json.dumps(record), flush=True)
             (args.output / f'rank{rank:02d}.json').write_text(json.dumps(records) + '\n')
-            state = inputs = buffer = banks = dst_metadata = None
+            state = inputs = buffer = banks = routed_banks = dst_metadata = None
     finally:
         dist.destroy_process_group()
 

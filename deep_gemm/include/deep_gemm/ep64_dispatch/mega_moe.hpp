@@ -2139,8 +2139,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr ub_ptr<int64_t> ub_offsets(1, kConfig.num_ranks, aligned(ub_pull_sf.offset(kPullUbRows), kNumUBAlignmentBytes));
     // Two four-record metadata rows, plus two padded SO epoch rows. GM epoch slots have a 128B stride.
     constexpr ub_ptr<uint8_t> ub_recv_metadata(2, 4 * sizeof(uint64_t), ub_offsets.offset(1));
-    constexpr ub_ptr<uint8_t> ub_recv_ready(2, kNumUBAlignmentBytes, ub_recv_metadata.offset(1));
-    constexpr uint32_t recv_check_end = kCanContiguousRecv ? ub_recv_ready.offset(1) : ub_offsets.offset(1);
+    // ub_ptr[] indexes whole stages, so each padded epoch row is one stage.
+    constexpr ub_ptr<uint8_t> ub_recv_ready(1, kNumUBAlignmentBytes, ub_recv_metadata.offset(1));
+    static_assert(ub_recv_ready[1].addr + sizeof(uint64_t) <= ub_recv_ready.addr + 2 * kNumUBAlignmentBytes);
+    constexpr uint32_t recv_check_end = kCanContiguousRecv ? ub_recv_ready.offset(2) : ub_offsets.offset(1);
 
     // Progress stays separate; push and early reduction share only the optional stages
     constexpr ub_ptr<uint32_t> ub_progress_delta(1, kNumUBAlignmentBytes / sizeof(uint32_t), aligned(recv_check_end, kNumUBAlignmentBytes));

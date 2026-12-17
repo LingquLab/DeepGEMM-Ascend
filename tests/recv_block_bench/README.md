@@ -41,3 +41,9 @@ initialization, readiness retries, copies/reordering and progress publication.
 Uniform full blocks use three payload staging slots; other shapes retain the
 general receiver. EP64 correctness must compare against the macro0 receiver,
 including same-host peers, repeated epochs, nonuniform routing and tail blocks.
+
+`readiness_probe.asc` and its C++ harness check the production two-source metadata
+stride and 128B epoch slots on one device. They demonstrate that indexing a 2×32B
+`ub_ptr` selects whole 64B stages and reads the following progress allocation.
+The corrected layout uses two 1×32B stages and must return epoch 7 for both rows.
+This is a correctness probe; it does not measure receive latency.

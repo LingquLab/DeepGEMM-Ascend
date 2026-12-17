@@ -6,7 +6,7 @@
 
 统一入口的调用链为`tests/test_mega_moe.py` → [`megamoe_tilexr_dispatch.test`](../tests/megamoe_tilexr_dispatch.py) → TileXR通信域与Host桥接 → 本仓[`fp8_fp4_mega_moe`](../csrc/apis/mega_moe.hpp) → Deep-JIT生成的DeepGEMM kernel。
 
-TileXR提供peer-memory、远端基地址、URMA队列描述符及同域Host bootstrap。此入口不需要TileXR独立MegaMoE adapter的manifest或离线计算kernel，不能把旧`megamoe_tilexr.test`入口与当前统一入口混用。
+TileXR main 提供peer-memory、远端基地址、URMA队列描述符及同域Host bootstrap。此入口只使用安装 SDK 的库与头文件，不依赖PR268、独立MegaMoE adapter的manifest或离线计算kernel；旧离线adapter测试入口已移除。
 
 - MTE两侧使用本仓的计算/通信实现，通信域提供的地址布局和偏移可能不同。应核对JIT参数、源码和二进制，不能仅凭kernel名字相同断言所有执行条件一致。
 - URMA的原生实现位于[`comm/urma.hpp`](../deep_gemm/include/deep_gemm/comm/urma.hpp)，TileXR队列适配位于[`combine_tilexr.hpp`](../deep_gemm/include/deep_gemm/ep64_dispatch/combine_tilexr.hpp)。两者均在DeepGEMM仓中，但不是同一个二进制或只换Host通信域的等价实现。
@@ -41,7 +41,7 @@ TileXR提供peer-memory、远端基地址、URMA队列描述符及同域Host boo
 
 ## 按首错逐层定位
 
-1. **加载与ABI。** 保存实际`_C`、`libtile-comm.so`、CANN Host库与AICPU包路径/哈希。旧SDK对未使用`RaCtxQpBind/Unbind`的强制加载会让P257返回`-7`，应使用兼容修正，不能把缺失接口无条件忽略或单独混换`libra.so`。
+1. **加载与ABI。** 保存实际`_C`、`libtile-comm.so`、CANN Host库与AICPU包路径/哈希。当前原样main对未使用`RaCtxQpBind/Unbind`的强制加载仍会让P257返回`-7`。这个UDMA初始化阻塞发生在数据kernel启动前，不代表MTE memory domain失败；不能将带补丁的SDK记为main，也不能无条件忽略缺失接口或单独混换`libra.so`。
 2. **RA所有权。** `RaInit=328002`表示已初始化。独立TileXR不先启动HCCL；明确共存时才按SDK接口显式启用`TILEXR_UDMA_ATTACH_EXISTING_RA=1`，核对全rank附着状态一致，且不由附着方释放已有RA。
 3. **RootInfo和路由。** 使用本节点文件，检查device映射、EID、topology和端口宽度。默认文件不存在与不匹配的节点文件都应保留首错，不手工拼地址绕过检查。
 4. **Host控制。** `HostAllGatherTimeout`通过Host TCP交换CPU数据。各rank顺序和单rank字节宽度必须一致；单rank异常可能造成其他rank的次生超时，不能将最后一个错误当作首因。
@@ -49,7 +49,7 @@ TileXR提供peer-memory、远端基地址、URMA队列描述符及同域Host boo
 
 当前固定SDK的Host bootstrap可能仍通过已核对的C++导出绑定；若升级后公开同签名C入口则优先使用它，缺失或原型不符须明确拒绝。不能把某版修饰符号当成跨版本稳定ABI。
 
-两机各一卡的Shared QP初始化/注册小用例位于[TileXR集成测试](https://github.com/LingquLab/TileXR/blob/7044fcb/tests/udma/integration/README.md)。它不启动数据kernel，也不证明MegaMoE每机一卡可用，更不能替代16P数据面或长稳验收。
+排查URMA时先做不调用设备初始化的加载器检查，再在空闲设备上检查通信域初始化、注册和数据传输。仅Host符号加载或两机各一卡的初始化/注册通过，不证明MegaMoE每机一卡可用，也不能替代16P数据面或长稳验收。
 
 ## 收尾与证据
 

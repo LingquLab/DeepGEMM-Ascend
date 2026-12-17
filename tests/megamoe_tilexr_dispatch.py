@@ -174,7 +174,7 @@ def test(local_rank, args, *, control_group=None, native_group=None):
             if shared:
                 shared_weights = deep_gemm.transform_weights_for_mega_moe(
                     make_npu_fp8((2 * shared * i, h), 24000), make_npu_fp8((h, shared * i), 25000))
-            with Domain(group, args.tilexr_install, args.tilexr_source / 'include' if args.tilexr_source else None,
+            with Domain(group, args.tilexr_install, args.tilexr_install / 'include' if args.comm_backend == 'tilexr' else None,
                                 (e, capacity, k, h, i, shared), args.tilexr_domain + index, combine_urma,
                                 clock_align=args.clock_align, lead_us=args.clock_align_lead_us,
                                 allocation_capacity=allocation_capacity,

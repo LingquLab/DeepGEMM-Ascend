@@ -59,7 +59,9 @@ TileXR阶段选择如下；`baseline`是独立的DeepEP非融合路径，不属�
 | 16P | full MTE/URMA6，BS512 | 原生、TileXR |
 | 16P | 仅Dispatch MTE、仅Combine URMA6，BS128 | 原生融合裁剪、TileXR |
 
-这是8P九个和16P八个后端配置的有限功能覆盖，来自不同窗口，不能替代完整七模式、六BS、ABBA、性能、故障恢复或长稳验收。其他模型、路由、端口、timer/clock组合和更大规模需在目标环境重新验证。历史HCCL/AICPU间歇失败不能因后来单次通过就认定根治。
+以上是兼容修正版SDK下8P九个和16P八个后端配置的有限功能覆盖，来自不同窗口，不能替代原样TileXR main的复测，也不能替代完整七模式、六BS、ABBA、性能、故障恢复或长稳验收。当前原样main在P257上的UDMA加载器因缺少`RaCtxQpBind/Unbind`返回`-7`，URMA数据面仍受此初始化条件阻塞；MTE独立核验。其他模型、路由、端口、timer/clock组合和更大规模需在目标环境重新验证。历史HCCL/AICPU间歇失败不能因后来单次通过就认定根治。
+
+切换为原样TileXR main后，已重新核验上述8P九个后端配置，每项三轮通过；TileXR full MTE的BS32、BS256逐rank输出指纹与本轮原生结果一致。16P仍等待两机同时空闲，不能将先前兼容修正版的通过算作本轮main验证。
 
 ## 正确性与计时
 

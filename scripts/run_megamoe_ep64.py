@@ -125,10 +125,12 @@ def launch(args, output, code):
             if args.combine_policy != 'auto':
                 test += ['--combine-policy', args.combine_policy]
             if args.comm_backend == 'tilexr':
-                test += ['--comm-backend', 'tilexr', '--tilexr-source', str(args.tilexr_source),
+                test += ['--comm-backend', 'tilexr',
                          '--tilexr-install', str(args.tilexr_install),
                          '--tilexr-domain', str(args.tilexr_domain),
                          '--tilexr-rounds', str(args.tilexr_rounds), '--skip-prof']
+                if args.tilexr_source:
+                    test += ['--tilexr-source', str(args.tilexr_source)]
                 if args.dispatch_urma_write:
                     test.append('--dispatch-urma-write')
                 if args.dispatch_phase_trace:
@@ -462,7 +464,7 @@ def main():
                         help='默认关闭；TileXR改用URMA WRITE Dispatch；不传时使用原生MTE kernel与TileXR memory domain')
     parser.add_argument('--dispatch-phase-trace', action='store_true',
                         help='默认关闭；TileXR七模式独立phase捕获：URMA为设备细分事件，MTE为原生GM timer投影；不计入正式采样')
-    parser.add_argument('--tilexr-source', type=Path, help='所有节点一致的TileXR PR268源码绝对路径')
+    parser.add_argument('--tilexr-source', type=Path, help='可选 TileXR main 源码绝对路径，仅保留旧命令兼容；运行使用安装 SDK')
     parser.add_argument('--tilexr-install', type=Path, help='与当前候选头文件匹配的TileXR安装绝对路径')
     parser.add_argument('--tilexr-domain', type=int, default=40, help='TileXR起始通信域，默认40')
     parser.add_argument('--tilexr-rounds', type=int, default=3, help='TileXR复用校验轮数，默认3，至少3')
@@ -488,10 +490,10 @@ def main():
             parser.error('TileXR七模式都是单次融合launch，clock仅支持at-first；every暂不支持')
         if args.low_latency != 1:
             parser.error('TileXR统一阶段入口需要--LL 1')
-        if (not args.tilexr_source or not args.tilexr_install or not args.tilexr_source.is_absolute() or
+        if (not args.tilexr_install or (args.tilexr_source and not args.tilexr_source.is_absolute()) or
                 not args.tilexr_install.is_absolute() or args.tilexr_rounds < 3 or
                 not 1 <= args.tilexr_domain <= 65536 - len(args.num_tokens) - args.port):
-            parser.error('TileXR需要源码/安装绝对路径、至少3轮和有效通信域')
+            parser.error('TileXR需要安装绝对路径、至少3轮和有效通信域；源码路径若提供也须为绝对路径')
     if args.urma_ports != 'auto' and (args.combine_policy != 'urma-v0' or args.op_mode not in FUSED_MODES):
         parser.error('--urma-ports 6/6+2 需要 full/no-dispatch 与 --combine-policy urma-v0')
     if args.combine_policy == 'urma-v0' and (args.low_latency != 1 or

@@ -719,7 +719,7 @@ if __name__ == '__main__':
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     parser.add_argument('--comm-backend', choices=('hccl', 'tilexr'), default='hccl',
                         help='通信域后端，默认 hccl；tilexr 支持完整与阶段裁剪的融合算子')
-    parser.add_argument('--tilexr-source', type=Path, help='TileXR PR268 源码目录，所有节点路径一致')
+    parser.add_argument('--tilexr-source', type=Path, help='可选 TileXR main 源码目录，仅保留旧命令兼容；运行使用安装 SDK')
     parser.add_argument('--tilexr-install', type=Path, help='与当前 DeepGEMM 头文件匹配的 TileXR 安装目录')
     parser.add_argument('--tilexr-domain', type=int, default=40, help='TileXR 起始通信域，默认40，各配置递增')
     parser.add_argument('--tilexr-rounds', type=int, default=3, help='TileXR 复用校验轮数，默认3，至少3')

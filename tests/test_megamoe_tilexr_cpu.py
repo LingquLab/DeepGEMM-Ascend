@@ -1,6 +1,5 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
 # 无 NPU 的来源校验与入口拒绝测试，防止静默运行错误后端或旧 kernel。
-import hashlib
 import importlib.util
 import importlib
 import json
@@ -13,7 +12,7 @@ from unittest.mock import patch
 from types import SimpleNamespace
 from types import ModuleType
 
-from megamoe_tilexr import check_install, verify_dispatch_modes, dispatch_combine_policy, validate_topology, tilexr_combine_port_policy
+from megamoe_tilexr import validate, verify_dispatch_modes, dispatch_combine_policy, validate_topology, tilexr_combine_port_policy
 
 
 class TileXRContract(unittest.TestCase):
@@ -261,32 +260,12 @@ class TileXRContract(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 verify_dispatch_modes(args, root)
 
-    def test_source_config_and_binary_must_all_match(self):
-        with TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            include = root / 'source/deep_gemm/include'
-            include.mkdir(parents=True)
-            header = include / 'kernel.hpp'
-            header.write_bytes(b'candidate')
-            digest = hashlib.sha256(b'kernel.hpp\0candidate').hexdigest()
-            kernels = root / 'install/lib64/tilexr/kernels'
-            kernels.mkdir(parents=True)
-            binary = kernels / 'kernel.o'
-            binary.write_bytes(b'elf')
-            config = {'num_ranks': 16}
-            manifest = {'upstream': {'include_sha256': digest}, 'variants': [
-                {'config': config, 'file_name': binary.name,
-                 'sha256': hashlib.sha256(binary.read_bytes()).hexdigest()}]}
-            (kernels / 'mega_moe_manifest.json').write_text(json.dumps(manifest))
-            check_install(root / 'source', root / 'install', [config])
-            with self.assertRaisesRegex(RuntimeError, '未安装'):
-                check_install(root / 'source', root / 'install', [{'num_ranks': 8}])
-            binary.write_bytes(b'changed')
-            with self.assertRaisesRegex(RuntimeError, 'ELF'):
-                check_install(root / 'source', root / 'install', [config])
-            header.write_bytes(b'changed')
-            with self.assertRaisesRegex(RuntimeError, 'include'):
-                check_install(root / 'source', root / 'install', [config])
+    def test_installed_sdk_does_not_require_tilexr_source(self):
+        import argparse
+        args = SimpleNamespace(tilexr_install=Path('/sdk'), op_mode='full', combine_policy='mte',
+            profile_timer=False, rms_norm=False, out_dtype='bfloat16', align_mode='at-first',
+            samples_dir=Path('/results'), low_latency='1', tilexr_rounds=3, tilexr_domain=100)
+        validate(args, argparse.ArgumentParser())
 
     def test_requested_phase_trace_cannot_be_missing_or_dropped(self):
         with TemporaryDirectory() as tmp:

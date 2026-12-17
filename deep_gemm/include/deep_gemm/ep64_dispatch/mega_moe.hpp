@@ -2138,8 +2138,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     constexpr ub_ptr<int64_t> ub_offsets(1, kConfig.num_ranks, aligned(ub_pull_sf.offset(kPullUbRows), kNumUBAlignmentBytes));
     // Two four-record metadata rows, plus two padded SO epoch rows. GM epoch slots have a 128B stride.
-    constexpr ub_ptr<uint64_t> ub_recv_metadata(2, 4, ub_offsets.offset(1));
-    constexpr ub_ptr<uint64_t> ub_recv_ready(2, kNumUBAlignmentBytes / sizeof(uint64_t), ub_recv_metadata.offset(1));
+    constexpr ub_ptr<uint8_t> ub_recv_metadata(2, 4 * sizeof(uint64_t), ub_offsets.offset(1));
+    constexpr ub_ptr<uint8_t> ub_recv_ready(2, kNumUBAlignmentBytes, ub_recv_metadata.offset(1));
     constexpr uint32_t recv_check_end = kCanContiguousRecv ? ub_recv_ready.offset(1) : ub_offsets.offset(1);
 
     // Progress stays separate; push and early reduction share only the optional stages
@@ -2415,9 +2415,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 constexpr uint64_t record_stride = (kConfig.get_src_metadata_idx(0, 1, 0,
                     layout::kNumFastSrcSlotsPerExpert) - kConfig.get_src_metadata_idx(0, 0, 0,
                     layout::kNumFastSrcSlotsPerExpert)) * sizeof(uint64_t);
-                copy_gm_to_ub(ub_recv_metadata, records[0], 2, 4 * sizeof(uint64_t),
+                copy_gm_to_ub(ub_recv_metadata, reinterpret_cast<__gm__ uint8_t*>(records[0]), 2, 4 * sizeof(uint64_t),
                     record_stride, 4 * sizeof(uint64_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
-                copy_gm_to_ub(ub_recv_ready, kWorkspace.dispatch_chunk_ready.get_ptr(buffer, packets[0]),
+                copy_gm_to_ub(ub_recv_ready, reinterpret_cast<__gm__ uint8_t*>(
+                    kWorkspace.dispatch_chunk_ready.get_ptr(buffer, packets[0])),
                     2, sizeof(uint64_t), (packets[1] - packets[0]) * kL2SectorBytes,
                     kNumUBAlignmentBytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
                 notify<PIPE_MTE2, PIPE_S>(kRecvCheckFull);

@@ -14,21 +14,23 @@ def export_native_events(events, path, mode, clock_alignment=None):
     names = sorted({row[3] for row in events})
     forbidden = set()
     if 'dispatch' not in stages:
-        forbidden.update(('AIV_METADATA', 'AIV_DISPATCH_WAIT', 'AIV_DISPATCH_ISSUE', 'AIV_DISPATCH_SYNC'))
+        forbidden.add('AIV_METADATA')
+        forbidden.update(name for name in names if name.startswith('AIV_DISPATCH_'))
     if 'gmm' not in stages:
         forbidden.update(name for name in names if 'GMM' in name or 'SWIGLU' in name)
         forbidden.update(('AIC_METADATA_WAIT', 'AIV_COMBINE_WAIT'))
     if 'combine' not in stages:
         # COMBINE_WAIT是GMM2/FIX等待，END/OUTPUT_SYNC属于公共收尾，不能禁用。
-        forbidden.update(('AIV_COMBINE_ISSUE', 'AIV_REDUCE_ISSUE',
+        forbidden.update(('AIV_COMBINE_SYNC', 'AIV_COMBINE_ISSUE', 'AIV_REDUCE_ISSUE',
                           'AIV_FINAL_REDUCE_POLL', 'AIV_FINAL_CROSS_RANK_WAIT'))
     if set(names) & forbidden:
         raise AssertionError(f'phase trace含被裁剪阶段事件: {sorted(set(names) & forbidden)}')
     if not events:
         raise AssertionError('原生timer没有事件')
     # 使用独立命名空间；ID由名称确定，不能随某次捕获缺席的事件变化。
-    from deep_gemm.mega.timer import FIXED_NAMES, DYNAMIC_NAMES, LANES, N_CORE_COUNT
+    from deep_gemm.mega.timer import DETAILS, FIXED_NAMES, DYNAMIC_NAMES, LANES, N_CORE_COUNT
     event_names = {str(1000 + index): name for index, name in enumerate(FIXED_NAMES + DYNAMIC_NAMES)}
+    event_names.update({str(2000 + key): name for key, (name, _) in DETAILS.items()})
     ids = {name: int(event_id) for event_id, name in event_names.items()}
     per_lane = [[] for _ in range(N_CORE_COUNT)]
     for _, core, lane, family, index, begin, end, tile, rows in events:
@@ -91,7 +93,7 @@ def export_trace(trace, path, mode, clock_alignment=None):
         forbidden.update((4, 5, 6, 7, 8, 11, 12, 18, 19, 21, 22, 24, 48, 49, 50, 51, 60))
     if mode in ('combine', 'no-dispatch', 'no-dispatch-combine'):
         forbidden.update((2, 3, 9, 10, 25, *range(27, 37), 37, 38, 41, 42, 44, 45, 46, 47,
-                          52, 53, 54, 55, 56, 57, 58, 59, 61, 62, 63, 64, 65, 66, 67, 68, 69))
+                          52, 53, 54, 55, 56, 57, 58, 59, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73))
     if mode in ('dispatch', 'no-combine', 'no-dispatch-combine'):
         forbidden.update((13, 14, 15, 16, 17, 26))
     if events & forbidden:
@@ -99,4 +101,6 @@ def export_trace(trace, path, mode, clock_alignment=None):
     return _write_trace(array, path, mode, clock_alignment, source='urma_device_phase',
                         event_names={'62': 'DispatchWqeBuild', '63': 'DispatchSqPublish', '64': 'DispatchDoorbell',
                                      '65': 'DispatchBatch', '66': 'DispatchReadyProbe', '67': 'DispatchReadyHit',
-                                     '68': 'DispatchSourceReady', '69': 'DispatchSendDone'})
+                                     '68': 'DispatchSourceReady', '69': 'DispatchSendDone',
+                                     '70': 'DispatchSendBegin', '71': 'DispatchRecvBegin',
+                                     '72': 'DispatchSourceWait', '73': 'DispatchRecordRetry'})

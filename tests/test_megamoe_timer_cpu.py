@@ -156,15 +156,15 @@ class TimerTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             self.assertEqual(timer.export_trace(Raw(), directory, clock_alignment=alignment), 96)
             trace = json.loads((Path(directory) / 'rank0000_timer.json').read_text())
-        self.assertEqual(trace['metadata']['timer_protocol'], 4)
+        self.assertEqual(trace['metadata']['timer_protocol'], 5)
         self.assertEqual(trace['metadata']['clock_alignment'], alignment)
         first = next(e for e in trace['traceEvents'] if e['ph'] in ('X', 'i'))
         self.assertEqual((first['ts'], first['args']['duration_us']), (.2, 5.))
 
-    def test_runner_accepts_v4_trace_with_clock_alignment(self):
+    def test_runner_accepts_v5_trace_with_clock_alignment(self):
         from types import SimpleNamespace
         runner_path = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
-        runner_spec = importlib.util.spec_from_file_location('ep64_v4', runner_path)
+        runner_spec = importlib.util.spec_from_file_location('ep64_v5', runner_path)
         runner = importlib.util.module_from_spec(runner_spec)
         runner_spec.loader.exec_module(runner)
         args = SimpleNamespace(hosts=['node0'], num_processes=2, num_tokens=[32],
@@ -229,6 +229,46 @@ class TimerTests(unittest.TestCase):
                 rows = list(csv.DictReader(stream))
             self.assertIn(('AIV0', '2000', '3200'),
                           {(r['lane'], r['start_cycle'], r['end_cycle']) for r in rows})
+
+    def test_native_dispatch_details_without_phase_buffer(self):
+        raw = Raw()
+        base = timer.DISPATCH_BASE + 63 * timer.DISPATCH_STRIDE
+        ids = [70, 72, 68, 38, 65, 62, 63, 64, 58, 69, 71, 73, 42, 67, 14]
+        raw.data[base] = len(ids)
+        for i, event_id in enumerate(ids):
+            t = 1100 + i * 100
+            values = [t, t if event_id in (70, 68, 69, 71) else t + 10, event_id, 2, 17, 3, 0]
+            if event_id == 65:
+                values[-1] = -4294967294  # SQ [0xffffffff, 2)
+            for j, value in enumerate(values):
+                raw.data[base + 16 + i * timer.DISPATCH_WORDS + j] = value
+        probe = base - timer.DISPATCH_STRIDE
+        raw.data[probe] = 1
+        for j, value in enumerate([1280, 1290, 66, 0, 17, 1, 2]):
+            raw.data[probe + 16 + j] = value
+        with TemporaryDirectory() as directory:
+            self.assertEqual(timer.export_trace(raw, directory), 96 + len(ids) + 1)
+            path = Path(directory) / 'rank0000_timer'
+            result = json.loads(path.with_suffix('.json').read_text())
+            with path.with_suffix('.csv').open(newline='') as file:
+                rows = {int(r['phase_id']): r for r in csv.DictReader(file) if r['phase_id']}
+        self.assertEqual(set(rows), set(ids + [66]))
+        self.assertEqual(rows[66]['lane'], 'AIV0')
+        self.assertEqual(rows[64]['family'], 'AIV_DISPATCH_DOORBELL')
+        self.assertEqual(rows[65]['peer'], '17')
+        self.assertEqual(rows[65]['batch'], '2')
+        events = {e['args']['phase_id']: e for e in result['traceEvents'] if 'phase_id' in e.get('args', {})}
+        self.assertEqual(events[69]['ph'], 'i')
+        self.assertEqual(events[65]['args']['previous_head'], 0xffffffff)
+        self.assertEqual(events[65]['args']['head'], 2)
+        self.assertEqual(events[62]['args']['jobs'], 17)
+        self.assertEqual(events[64]['dur'], .01)
+        raw.data[base] = timer.DISPATCH_CAPACITY + 1
+        with self.assertRaisesRegex(ValueError, 'truncated'):
+            timer.decode(raw)
+        raw.data[probe + 18] = 62
+        with self.assertRaisesRegex(ValueError, 'invalid detail'):
+            timer.decode(raw)
 
     def test_wrong_protocol_or_truncated_capture_is_rejected(self):
         raw = Raw()

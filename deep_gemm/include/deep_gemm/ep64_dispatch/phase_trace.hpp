@@ -37,6 +37,10 @@ enum class PhaseEvent : uint64_t {
     DispatchReadyHit = 67,
     DispatchSourceReady = 68,
     DispatchSendDone = 69,
+    DispatchSendBegin = 70,
+    DispatchRecvBegin = 71,
+    DispatchSourceWait = 72,
+    DispatchRecordRetry = 73,
 };
 
 constexpr uint64_t kPhaseTraceMagic = 0x44474d4d54524333ULL;
@@ -113,6 +117,24 @@ struct PhaseTrace {
                 case PhaseEvent::CombineIssue: timer.dynamic(AIV_COMBINE_ISSUE, begin, stop); break;
                 case PhaseEvent::ReduceOverlap:
                 case PhaseEvent::ReduceTail: timer.dynamic(AIV_REDUCE_ISSUE, begin, stop); break;
+                case PhaseEvent::DispatchWritePack:
+                case PhaseEvent::DispatchWriteInboxWait:
+                case PhaseEvent::DispatchExpertChunkPost:
+                case PhaseEvent::DispatchWqeBuild:
+                case PhaseEvent::DispatchSqPublish:
+                case PhaseEvent::DispatchDoorbell:
+                case PhaseEvent::DispatchBatch:
+                case PhaseEvent::DispatchReadyProbe:
+                case PhaseEvent::DispatchReadyHit:
+                case PhaseEvent::DispatchSourceReady:
+                case PhaseEvent::DispatchSendDone:
+                case PhaseEvent::DispatchSendBegin:
+                case PhaseEvent::DispatchRecvBegin:
+                case PhaseEvent::DispatchSourceWait:
+                case PhaseEvent::DispatchRecordRetry:
+                case PhaseEvent::CombineSync:
+                    timer.dispatch(static_cast<uint32_t>(event), begin, stop, task, detail0, detail1, flags);
+                    break;
                 default: break;
             }
         }

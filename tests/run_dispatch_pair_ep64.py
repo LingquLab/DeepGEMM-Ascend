@@ -1,4 +1,4 @@
-"""Region X: Flash EP64 Combine URMA with a BF16 check and one v4 performance window."""
+"""Region X: Flash EP64 Combine URMA with a BF16 check and one v5 performance window."""
 
 import argparse
 import csv
@@ -20,7 +20,7 @@ from zipfile import ZipFile
 
 
 MATRIX = ((1024, "balanced"),)
-WARMUP, SAMPLES, TIMER = 10, 20, 4
+WARMUP, SAMPLES, TIMER = 10, 20, 5
 RETAINED, TRACE_LEAD_IN = 10, 4
 TRACE_ROUND = WARMUP + SAMPLES + TRACE_LEAD_IN + 1
 NODES, LOCAL = 8, 8
@@ -283,7 +283,7 @@ def rank_worker(local_rank, run, package, out):
                 dest = out / case_name(bs, routing)
                 if rank == 0:
                     print(f"{dest.name}: union_sync={union_sync or 'off'}, warmup={WARMUP}, "
-                          f"perf={SAMPLES} timer-off, single v4 trace after perf",
+                          f"perf={SAMPLES} timer-off, single v5 trace after perf",
                           flush=True)
                 profile = dest / f"profile_{rank:04d}"
                 profile.mkdir(parents=True)

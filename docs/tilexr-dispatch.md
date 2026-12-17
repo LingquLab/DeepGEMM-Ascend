@@ -58,7 +58,17 @@ TileXR URMA Dispatch 默认使用 V3-B。多机启动器和测试入口在 EP32 
 
 ### Phase trace
 
-用 `--dispatch-phase-trace --timer 0 --measure-timer --clock-align 1` 抓取独立 phase，另用 `--timer 1 --measure-timer --clock-align 1` 抓取原生 timer。正式计时不写 phase。以下事件使用 rank 本地系统计数器，1000 cycle 为 1 µs。
+在 `scripts/run_megamoe_ep64.py` 的 TileXR 命令中保留 `--comm-backend tilexr --dispatch-urma-write`。两个开关默认都关闭。原生 Timer v5 扩展了 GM 缓冲区，须从同一提交重建 C++ 扩展并使用配套的 JIT 头文件和 Python 解码器。
+
+| 目的 | 启动器追加参数 | 产物 |
+|---|---|---|
+| 直接看发送、接收和 Combine | `--timer 1` | `case000_bs32/rank0000_timer.csv` 和 Perfetto JSON |
+| 只抓原始 phase | `--timer 0 --dispatch-phase-trace` | `phase-trace/case000_bs32/rank0000_dispatch_phase.npy` 和元数据 JSON |
+| 同一次捕获核对两套记录 | `--timer 1 --dispatch-phase-trace` | 上述两套文件 |
+
+直接调用 worker 时，分别用 `--timer-dir <目录>` 和 `--dispatch-phase-dir <目录>` 指定输出位置。另加 `--measure-timer` 才会采集正式耗时，正式采样不写 phase，Timer 开关仍生效。跨 rank 比较建议加 `--clock-align 1`。以下事件使用 rank 本地系统计数器，1000 cycle 为 1 µs。
+
+Perfetto 中查看 AIV1 的 `AIV_DISPATCH_WQE_BUILD`、`AIV_DISPATCH_SQ_PUBLISH`、`AIV_DISPATCH_DOORBELL`、`AIV_DISPATCH_SEND_DONE` 和 `AIV_DISPATCH_RECV_BEGIN`，再对照 AIV0 的 `AIV_DISPATCH_READY_PROBE`。CSV 追加 `phase_id`、`peer`、`batch`、`details`。每条 AIV 轨道最多 4096 条细分事件，超限时解码器报错。Combine 在实际 Issue 和块 Sync 处直接写 Timer，最终输出同步单独记录，采样不增加排空操作。
 
 | ID | 事件 | 时间含义 | task / detail0 / detail1 | flags |
 |---|---|---|---|---|
@@ -73,6 +83,10 @@ TileXR URMA Dispatch 默认使用 V3-B。多机启动器和测试入口在 EP32 
 | 67 | DispatchReadyHit | AIV1 首次成功检查该批来源的区间 | M 块 / 源 peer / 批次 | 源槽号 |
 | 68 | DispatchSourceReady | 发送核确认源元数据可用并开始准备 | 批次 / 目标 peer / 行数 | 起始全局专家 |
 | 69 | DispatchSendDone | 本核完成所有 Dispatch 提交 | 核 / 批次数 / 已提交 head | 0 |
+| 70 | DispatchSendBegin | 本核首次进入发送循环 | 核 / 批次数 / 初始 head | 0 |
+| 71 | DispatchRecvBegin | 本核首次尝试推进该 M 块 | M 块 / 0 / 0 | 0 |
+| 72 | DispatchSourceWait | 本地源 epoch 首次未命中到重试命中，可包含其他 peer 的工作 | 批次 / 目标 peer / 首专家 | 0 |
+| 73 | DispatchRecordRetry | 路由记录首次未命中到重试命中，可包含其他工作 | M 块 / 源 peer / 源槽号 | 0 |
 
 在同一 rank 和 lane 上按 SQ head 区间关联 65、62、63、64，head 按无符号 32 位处理。门铃可以覆盖多个批次。比较首个 64 结束到最后一个 62 结束的时间和 66 的可见窗口。66 每个来源最多采 16 次，首次命中即停止，没有命中不能断言丢包。首次即命中只有上界，未命中后命中可给出观察区间。67 是消费者看到 Ready 的时刻。跨 rank 对齐需考虑校准误差。38 与 65 重叠，不能与内层耗时相加。
 
@@ -99,9 +113,9 @@ scripts/launch_megamoe_ep64.sh \
   --dispatch-phase-trace --measure-timer --measure-combine
 ```
 
-`auto`保留原策略，EP16选MTE；要单独验证URMA队列时显式传`urma-v0`。`--timer 1`预热10次并导出第11次原生v4 GM timer；`--measure-timer`另外执行10次预热和30次正式采样，TileXR明确使用stream event，不是task PMU。准备full、工作区恢复、JIT、clock校准和sleep等待均在event之前，结果核对在event之后。`--measure-combine`仅full/no-dispatch，要求timer开启，其包络包含等待及流水重叠，不是纯网络传输时间。phase可独立开启，也可与timer共用第11次捕获；`--profile-timer`及msprof kernel CSV仍未接入。
+`auto`保留原策略，EP16选MTE；要单独验证URMA队列时显式传`urma-v0`。`--timer 1`预热10次并导出第11次原生v5 GM timer；`--measure-timer`另外执行10次预热和30次正式采样，TileXR明确使用stream event，不是task PMU。准备full、工作区恢复、JIT、clock校准和sleep等待均在event之前，结果核对在event之后。`--measure-combine`仅full/no-dispatch，要求timer开启，其包络包含等待及流水重叠，不是纯网络传输时间。phase可独立开启，也可与timer共用第11次捕获；`--profile-timer`及msprof kernel CSV仍未接入。
 
-原生timer直接写v4 GM布局，沿用解码器与CSV/Perfetto JSON。各事件边界依迁移kernel的实际阶段，不能视为旧kernel逐事件时长等价；尚未覆盖细分scheduler/final-reduce poll槽，Dispatch wait沿用已接入的早波观察点。Clock借用TileXR注册区尾部mailbox，由同域Host bootstrap交换标量。七种模式的被测阶段均为一次融合launch，仅接受at-first，在该launch之前执行，不提供kernel内部阶段屏障。every暂不支持，不启用、不测试，等待用户明确开放。
+原生timer直接写v5 GM布局，沿用解码器与CSV/Perfetto JSON。各事件边界依迁移kernel的实际阶段，不能视为旧kernel逐事件时长等价；尚未覆盖细分scheduler/final-reduce poll槽，Dispatch wait沿用已接入的早波观察点。Clock借用TileXR注册区尾部mailbox，由同域Host bootstrap交换标量。七种模式的被测阶段均为一次融合launch，仅接受at-first，在该launch之前执行，不提供kernel内部阶段屏障。every暂不支持，不启用、不测试，等待用户明确开放。
 
 ## 未支持能力的可行性
 
@@ -109,7 +123,7 @@ scripts/launch_megamoe_ep64.sh \
 | --- | --- | --- |
 | phase trace | 高：沿用迁移kernel已有的trace模板，补CLI、独立采集与产物/阶段校验 | 已接入；各模式实测范围见能力矩阵 |
 | clock-align | TileXR尾部独立mailbox、借用peer映射及同域Host gather；需验证生命周期与跨机时间戳 | 已实现，上机范围见矩阵 |
-| 原生逐事件GM timer | 原生v4设备GM写者、参数和阶段打点；关闭开销及导出需实测，不能用phase改名替代 | 已实现，上机范围见矩阵；部分poll细分槽未覆盖 |
+| 原生逐事件GM timer | 原生v5设备GM写者、参数和阶段打点；关闭开销及导出需实测，不能用phase改名替代 | 已实现，上机范围见矩阵；部分poll细分槽未覆盖 |
 | 6/6+2端点 | 中：需要TileXR明确提供端点选择及匹配的队列/注册资源，不能直接套用Hcomm端点参数 | 不支持 |
 | EP32/64 | 中：移除16p限制前，须扩Dispatch peer-owner/QP分配并避开Combine QP区，核对TileXR资源预算及多机拓扑 | 不支持 |
 | 正式耗时分布 | stream event、独立10预热/30正式、逐轮rank配对、极差及最慢rank分布；三轮功能测试不能替代 | 已实现，上机范围见矩阵；不冒充task PMU |

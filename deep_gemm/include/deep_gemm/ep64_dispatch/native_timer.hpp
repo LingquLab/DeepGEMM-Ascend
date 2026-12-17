@@ -7,11 +7,11 @@
 
 namespace deep_gemm::ep64_dispatch {
 
-// 原生v4 GM布局的设备端写者；不读取或转换phase trace缓冲区。
+// 原生v5 GM布局的设备端写者；不读取或转换phase trace缓冲区。
 template <bool Enabled>
 struct NativeTimer {
     __gm__ int64_t* data = nullptr;
-    uint32_t lane = 0;
+    uint32_t lane = 0, dispatch_count = 0;
     uint32_t counts[AscendTimer::DYNAMIC_TYPE_COUNT_ENUM]{};
 
     __aicore__ void open(__gm__ int64_t* buffer, uint32_t index) {
@@ -47,10 +47,34 @@ struct NativeTimer {
         }
     }
 
+    __aicore__ __gm__ int64_t* dispatch_base() const {
+        return data + AscendTimer::DISPATCH_BASE +
+            (lane / 3 * 2 + lane % 3 - 1) * AscendTimer::DISPATCH_STRIDE;
+    }
+
+    // Same event payload as phase, independently written at the observation site.
+    __aicore__ void dispatch(uint32_t id, uint64_t begin, uint64_t end, uint64_t task,
+                             uint64_t d0, uint64_t d1, uint64_t flags) {
+        if constexpr (Enabled) {
+            const auto index = dispatch_count++;
+            if (index >= AscendTimer::DISPATCH_CAPACITY) return;
+            auto row = dispatch_base() + 16 + index * AscendTimer::DISPATCH_WORDS;
+            asc_store_dev(row, static_cast<int64_t>(begin));
+            asc_store_dev(row + 1, static_cast<int64_t>(end));
+            asc_store_dev(row + 2, static_cast<int64_t>(id));
+            asc_store_dev(row + 3, static_cast<int64_t>(task));
+            asc_store_dev(row + 4, static_cast<int64_t>(d0));
+            asc_store_dev(row + 5, static_cast<int64_t>(d1));
+            asc_store_dev(row + 6, static_cast<int64_t>(flags));
+        }
+    }
+
     __aicore__ void close() {
         if constexpr (Enabled) {
             using namespace AscendTimer;
             asc_store_dev(data + lane * COUNTERS_PER_CORE + 1, static_cast<int64_t>(asc_get_system_cycle()));
+            if (lane % 3 != 0)
+                asc_store_dev(dispatch_base(), static_cast<int64_t>(dispatch_count));
             for (uint32_t i = 0; i < DYNAMIC_TYPE_COUNT_ENUM; ++i)
                 asc_store_dev(data + N_TIMING_COUNTER + lane * DYNAMIC_ITER_PER_CORE + i, static_cast<int64_t>(counts[i]));
             asc_store_dev(data + lane * COUNTERS_PER_CORE + VERSION_OFFSET, int64_t{TIMER_PROTOCOL_VERSION});

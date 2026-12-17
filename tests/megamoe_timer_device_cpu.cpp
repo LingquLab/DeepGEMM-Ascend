@@ -1,6 +1,8 @@
 #include <cassert>
 #include <cstdio>
 #include <vector>
+#define DEEP_GEMM_DISPATCH_TIMER 1
+#include <deep_gemm/ep64_dispatch/phase_trace.hpp>
 #include <deep_gemm/dispatch_pair.hpp>
 #include <deep_gemm/mega_moe_timer_device.hpp>
 
@@ -52,6 +54,29 @@ int main() {
     PipelineTimer<true> empty(data.data(), 0);
     empty.flush();
     assert(data[N_TIMING_COUNTER + AIC_GMM1_ISSUE] == 0);
+
+    // Native events must be visible immediately, with no Combine drain or phase allocation.
+    data.resize(TOTAL_BUFFER_SIZE);
+    using namespace deep_gemm::ep64_dispatch;
+    PhaseTrace<false> native;
+    native.open_timer(data.data(), 95);
+    auto stream = data.data() + TOTAL_BUFFER_SIZE - DISPATCH_STRIDE;
+    const auto start = native.now();
+    native.end(PhaseEvent::DispatchWqeBuild, start, 1, 2, 3, 4);
+    assert(stream[16] == start && stream[18] == 62 && stream[22] == 4);
+    native.end(PhaseEvent::CombineIssue, start);
+    assert(data[95 * COUNTERS_PER_CORE + 2 * (FIXED_TIMING_COUNT + AIV_COMBINE_ISSUE * MAX_DYNAMIC_ITER)] == start);
+    native.close<true>();
+    assert(stream[0] == 1);
+    PhaseTrace<true> both;
+    uint64_t phase[3 * 10 * 8]{};
+    both.open(phase, 2, 8);
+    both.open_timer(data.data(), 2);
+    both.end(PhaseEvent::DispatchDoorbell, both.now(), 5, 6, 7);
+    both.close<true>();
+    stream = data.data() + DISPATCH_BASE + DISPATCH_STRIDE;
+    assert(stream[0] == 1 && phase[160] == 1);
+    for (int i = 0; i < 7; ++i) assert(phase[168 + i] == static_cast<uint64_t>(stream[16 + i]));
 
     // Tail row, adjacent UB slots, same-peer bounds and directional DMA stride.
     assert(dispatch_pair_room(0, 33, 32, 0, 3));

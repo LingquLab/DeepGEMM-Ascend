@@ -11,6 +11,8 @@ struct DispatchCursor {
     uint32_t batch = 0;
     uint32_t sent = 0; // Peer bits within the current core (at most two).
     bool done = false;
+    bool started = false;
+    uint64_t source_miss[2]{};
 };
 
 // Only advancing the producer index actually rings the doorbell. Deferred
@@ -18,7 +20,7 @@ struct DispatchCursor {
 template <bool kTrace>
 __aicore__ inline void commit_dispatch(tilexr_combine::Jetty& jetty, uint32_t head,
                                       uint32_t completions, PhaseTrace<kTrace>& trace) {
-    if constexpr (kTrace) {
+    if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
         const auto previous = jetty.state->committed_head;
         const auto begin = trace.now();
         jetty.commit_to(head, completions);
@@ -48,6 +50,13 @@ __aicore__ inline void advance_fast_dispatch(
     const uint64_t sf = reinterpret_cast<uint64_t>(kWorkspace.input.acts.sf.get_ptr(buffer));
     const uint64_t inbox = kWorkspace.dispatch_expert_inbox.offset + uint64_t{rank} * kWorkspace.dispatch_expert_peer_bytes;
     uint32_t nr = 0, jobs = 0, bb = 0;
+    if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
+        if (!cursor.started) {
+            cursor.started = true;
+            const auto now = trace.now();
+            trace.record(PhaseEvent::DispatchSendBegin, now, now, core, plan.count(), state->head);
+        }
+    }
 
     // Merge consecutive ranges into a VF. Wait for MTE3 before exposing any SQ prefix.
     const auto flush = [&]() __aicore__ {
@@ -70,7 +79,7 @@ __aicore__ inline void advance_fast_dispatch(
         constexpr PipeEvent<PIPE_MTE3, PIPE_S> published{3};
         notify<PIPE_MTE3, PIPE_S>(published);
         wait<PIPE_MTE3, PIPE_S>(published);
-        if constexpr (kTrace) {
+        if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
             const auto end = trace.now();
             trace.record(PhaseEvent::DispatchWqeBuild, start, built, jetty.stage_head(), jobs, bb, nr);
             trace.record(PhaseEvent::DispatchSqPublish, built, end, jetty.stage_head(), jobs, bb, 1);
@@ -98,8 +107,19 @@ __aicore__ inline void advance_fast_dispatch(
             const bool pair = plan.end(batch) == first + 2;
             auto next = pair ? kWorkspace.dispatch_expert_source.get_ptr(buffer, expert + 1) : src;
             if (asc_load_dev(&src->epoch) != epoch || (pair && asc_load_dev(&next->epoch) != epoch)) {
+                if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
+                    auto& miss = cursor.source_miss[step / kNumAICores];
+                    if (!miss) miss = trace.now();
+                }
                 pending = true;
                 continue;
+            }
+            if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
+                auto& miss = cursor.source_miss[step / kNumAICores];
+                if (miss) {
+                    trace.end(PhaseEvent::DispatchSourceWait, miss, batch, peer, expert);
+                    miss = 0;
+                }
             }
             asc_sync_data_barrier(DSB_DDR);
             const uint32_t prefix = asc_load_dev(&src->packet_prefix);
@@ -119,7 +139,7 @@ __aicore__ inline void advance_fast_dispatch(
             const uint32_t rows = plan.rows(batch, n0 + (pair ? asc_load_dev(&next->rows) : 0u));
             if (!rows) continue;
             const auto start = trace.now();
-            if constexpr (kTrace)
+            if constexpr (kTrace || PhaseTrace<kTrace>::kTimer)
                 trace.record(PhaseEvent::DispatchSourceReady, start, start, batch, peer, rows, expert);
             const uint32_t head = state->head;
             uint32_t sent = 0;
@@ -163,7 +183,7 @@ __aicore__ inline void advance_fast_dispatch(
                 state->head += needed;
                 sent += n;
             }
-            if constexpr (kTrace) {
+            if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
                 trace.end(PhaseEvent::DispatchWritePack, start, first, peer, rows, batch);
                 trace.end(PhaseEvent::DispatchBatch, start, batch, peer, rows,
                           (uint64_t{head} << 32) | state->head);
@@ -173,7 +193,7 @@ __aicore__ inline void advance_fast_dispatch(
             const auto begin = trace.now();
             const uint32_t previous = state->committed_head;
             publish();
-            if constexpr (kTrace)
+            if constexpr (kTrace || PhaseTrace<kTrace>::kTimer)
                 if (previous != state->committed_head)
                     trace.end(PhaseEvent::DispatchExpertChunkPost, begin, core, batch, state->head, batch == 0);
         }
@@ -182,7 +202,7 @@ __aicore__ inline void advance_fast_dispatch(
     }
     publish();
     cursor.done = true;
-    if constexpr (kTrace) {
+    if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
         const auto end = trace.now();
         trace.record(PhaseEvent::DispatchSendDone, end, end, core, plan.count(), state->committed_head);
     }

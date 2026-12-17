@@ -932,10 +932,10 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
     // can legitimately skip batch zero). Stop probing a peer after a hit.
     uint32_t samples = 0, observed = 0;
     uint64_t probe_epoch = 0;
-    if constexpr (kTrace && kRunDispatch)
+    if constexpr ((kTrace || PhaseTrace<kTrace>::kTimer) && kRunDispatch)
         probe_epoch = asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1;
     const auto probe_first = [&]() __aicore__ {
-        if constexpr (kTrace && kRunDispatch) {
+        if constexpr ((kTrace || PhaseTrace<kTrace>::kTimer) && kRunDispatch) {
             if (samples >= 16) return;
             constexpr uint32_t ranks = kConfig.num_ranks;
             const uint32_t batches = layout::dispatch_plan(kConfig, num_tokens).count();
@@ -2317,7 +2317,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     };
     DispatchPullState pull{.m_idx_in_block = core_idx};
 #if DEEP_GEMM_DISPATCH_TILEXR
-    uint32_t hit_batch = ~0u;
+    uint32_t hit_batch = ~0u, recv_block = ~0u;
+    uint64_t record_miss = 0;
     uint64_t hit_sources = 0;
 #endif
 
@@ -2334,6 +2335,15 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if (metadata_ready) pull.pool_block_idx = num_routed_m_blocks;
             return round;
         }
+#if DEEP_GEMM_DISPATCH_TILEXR
+        if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
+            if (recv_block != pull.pool_block_idx) {
+                recv_block = pull.pool_block_idx;
+                const auto now = trace.now();
+                trace.record(PhaseEvent::DispatchRecvBegin, now, now, recv_block);
+            }
+        }
+#endif
         // Keep the current block's prefix across retries before its first row arrives.
         if (pull.m_idx_in_block == core_idx and (not kPeerOwner or pull.valid_m == 0)) {
             // Reuse input rows after all Linear1 N-blocks finish
@@ -2470,8 +2480,22 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     record_begin = trace.now();
                 if constexpr (kPeerOwner) {
                     token_metadata = asc_load_dev(metadata_ptr);
-                    if ((token_metadata & layout::kRecordArrivalBit) == 0)
+                    if ((token_metadata & layout::kRecordArrivalBit) == 0) {
+#if DEEP_GEMM_DISPATCH_TILEXR
+                        if constexpr (kTrace || PhaseTrace<kTrace>::kTimer)
+                            if (!record_miss) record_miss = trace.now();
+#endif
                         return round;
+                    }
+#if DEEP_GEMM_DISPATCH_TILEXR
+                    if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
+                        if (record_miss) {
+                            trace.end(PhaseEvent::DispatchRecordRetry, record_miss, pull.pool_block_idx,
+                                      src_rank_idx, src_slot_idx);
+                            record_miss = 0;
+                        }
+                    }
+#endif
                     if (trace_first_wave)
                         record_end = trace.now();
                 } else {
@@ -2515,7 +2539,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                               pull.pool_block_idx, src_rank_idx, ready_slot);
                     pull.inbox_wait_begin = 0;
                 }
-                if constexpr (kTrace) {
+                if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
                     if (hit_batch != batch) {
                         hit_batch = batch;
                         hit_sources = 0;

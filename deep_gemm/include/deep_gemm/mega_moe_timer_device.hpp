@@ -53,6 +53,8 @@ public:
         for (uint32_t i = 0; i < DYNAMIC_TYPE_COUNT_ENUM; ++i)
             asc_store_dev(data_ + N_TIMING_COUNTER + lane_ * DYNAMIC_ITER_PER_CORE + i,
                           static_cast<int64_t>(counts_[i]));
+        if (lane_ % 3 != 0)
+            asc_store_dev(data_ + DISPATCH_BASE + (lane_ / 3 * 2 + lane_ % 3 - 1) * DISPATCH_STRIDE, int64_t{0});
         // 主机在 kernel/stream 完成后读取；不为 timer 额外 drain。
         asc_store_dev(data_ + lane_ * COUNTERS_PER_CORE + VERSION_OFFSET, int64_t{TIMER_PROTOCOL_VERSION});
     }

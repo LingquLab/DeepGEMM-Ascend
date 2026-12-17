@@ -74,7 +74,7 @@ class TestDispatchPairRun(unittest.TestCase):
                         mte_expert_counts=[1024] * 6, expert_counts=[1024] * 6,
                         ctp_rows=[168] * 32, expected_ctp_rows=5376, ctp_bytes=5376 * runner.ROW_BYTES))
                     rows = 2 if rank == 1 else 1
-                    runner.save(Path(f"{prefix}_timer.json"), dict(metadata={"timer_protocol": 4},
+                    runner.save(Path(f"{prefix}_timer.json"), dict(metadata={"timer_protocol": runner.TIMER},
                         traceEvents=[{"ph": "X", "name": "KERNEL_TIMING", "pid": rank}] * 96 +
                         [{"ph": "X", "name": "AIV_DISPATCH_ISSUE_0", "pid": rank,
                           "args": {"dispatch_rows": rows}}]))

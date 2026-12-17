@@ -6,7 +6,9 @@
 
 随后在pod2完成同一二进制、同一workspace的ABBA性能对照：A（slot-major目标行）P50为79.951μs，B（token-major目标行）为100.617μs。30个配对block中B全部更慢，block配对差值的中位数为20.492μs、相对差值的中位数为25.63%。pod2后续profiling未完成，已按用户要求暂停。迁移到pod3后，在58、59节点连续完成性能与profiling：A、B的性能P50分别为56.976μs、76.923μs，B高35.01%；30个配对block中B仍全部更慢，配对差值中位数为19.754μs。正式4次profiling均覆盖16个rank，64对BIN/JSON完整。
 
-在同一对pod3节点增加 `global_rank * 1024B` 逻辑workspace偏移后，A、B的性能P50为55.530μs、61.498μs；30个ABBA block中B仍全部更慢，配对差值中位数降为5.840μs、10.45%。同配置独立复测的A、B P50为56.224μs、62.537μs，分别增加1.25%、1.69%；配对差值中位数为6.138μs、10.99%，第二批30个block中B也全部更慢。SharedQP初始化、TileXR库和各阶段kernel二进制身份保持既有版本。首个偏移批次的64对profiling BIN/JSON也已返回；本次性能复测没有追加profiling。详细实现范围、性能和采集结果见末节。
+在同一对pod3节点增加 `global_rank * 1024B` 逻辑workspace偏移后，A、B的性能P50为55.530μs、61.498μs；30个ABBA block中B仍全部更慢，配对差值中位数降为5.840μs、10.45%。同配置独立复测的A、B P50为56.224μs、62.537μs，分别增加1.25%、1.69%；配对差值中位数为6.138μs、10.99%，第二批30个block中B也全部更慢。SharedQP初始化、TileXR库和各阶段kernel二进制身份保持既有版本。首个偏移批次的64对profiling BIN/JSON也已返回；本次性能复测没有追加profiling。详细实现范围、性能和采集结果见“Pod3：每个全局rank增加1KiB逻辑窗口偏移”节。
+
+随后拉取稀疏token-major提交 `433b607`，保留上述shape、rank偏移及主机锁，完成同一二进制内的ABBA：A为密集slot-major，B为间隔一行的token-major。A、B P50分别为56.466μs、60.851μs；B比上一次密集token-major复测低2.70%，但本批30个block中仍全部慢于A，配对差值中位数4.891μs、8.69%。新布局要求更大的接收bank及Host扩展重建，跨批次比较不把这些变化视为固定变量；本批未追加profiling，详见末节。
 
 此前补测的旧版 `6d29938` P50为90.082μs，比同批原版88.057μs高2.30%；旧版冷启动校验失败，warmup后的profiling最终轮输出检查通过，其历史记录保留在下文。
 
@@ -529,3 +531,41 @@ Profiling首个预热block和正式block各64次rank payload检查通过；连�
 160次launch的2560条rank时钟记录完整，误差界P50为1.100μs、P95为2.653μs、最大2.968μs。首个预热块的64次rank payload检查通过，位差异及NaN为0，reduce输出保持未写入；正式计时轮不回读payload。结束及导出回执中的临时挂载均为0，导出时两台各8卡空闲。
 
 复测结果和首次对比已追加到同一版本化JSON的 `performance_retest`、`repeat_comparison` 字段。绿区新根目录为 `D:\1-code\261209_mega\profiling\1217_pod3_rankoffset_retest_ep16`，其中 `perf-summary.json`、`repeat-comparison.json` 和 `raw\perf-export01`分别保存本次汇总、两次运行对比和逐rank原始记录；首次结果未覆盖。服务器配方为 `/home/cyj/combine32-compare/pod3rankretest1217/ep16/recipe`。
+
+## Pod3：稀疏token-major的push-only ABBA性能
+
+### 固定代码与测量范围
+
+本批拉取分支 `codex/megamoe-combine-sentinel-nosync-token-major` 的固定提交 `433b607cfbc9563b37839cf27f98e1d993003941`。该提交将token-major接收布局的routed物理行改为 `2 * (token * TopK + slot)`，有效payload之间留一行空洞。ABBA的A仍为密集slot-major目标行 `slot * 256 + token`；B改为 `2 * (token * 6 + slot)`。kernel只读取metadata中的目标行，模式不进入JIT参数；同一组16个rank、同一份编译后二进制及workspace内切换A/B，源payload、源地址、发送顺序、目标rank和10240B单条搬运量固定，不传输空洞。
+
+节点仍为pod3的58、59，各8卡，工作根目录为 `/home/cyj`。配置保持EP16、每rank BS256、H5120、I2304、E384、TopK6、Shared1、BF16、LL1、MTE、balanced、每专家64行；继续采用 `global_rank * 1024B` 逻辑窗口偏移、`TileXRCommInitRankWithSharedQpDomain` 和 `memoryOnlyDomain=false`。TileXR库仍为 `ce5567f8e3d117a7b443095f49a37917ebcc0450d4ceb094c0afed3b6619104b`。使用既有push-only诊断补丁，仍关闭reduce、接收探测和restore。
+
+新布局的routed区域为3072个物理行，B只写其中偶数行，最后一个payload行为3070；Shared后缀从3072行开始、连续256行。每个bank为3328行、34078720B（32.5MiB），两个bank合计65MiB。逻辑workspace为593496064B；此前密集版为562038784B、每bank1792行。A/B每轮均在计时外将全部3072个物理routed行填NaN，并按相同方式初始化Shared后缀。A也使用这个扩大的bank，不单独换回旧workspace。
+
+因此本批按新API布局重建Host `_C` 扩展；两节点共用同一文件，SHA256为 `9c47095fda30729cdc631fa8eec7dfd433c1c6fa32176cebde491973a610f5cc`，大小8447256B。保留此前的CANN9.2.1 Host兼容处理，仅为不可用的batched_syrk API提供报错stub。绿区Git归档的CRLF经固定提交的LF哈希校验后机械归一化，再应用原有诊断补丁；原归档及失败日志保留。构建任务 `pod3-sparse-source-build1217`、iteration 3成功，没有运行NPU测试或import探测。
+
+### 资源门禁、样本与校验
+
+操作脚本固定为 [d6c1ddd3](https://github.com/LingquLab/CrossZoneScript/blob/d6c1ddd339ed8aa8a5dc272ba4be9b440dbca15d/pod3_16/sparse_abba1217.py)，worker SHA256为 `38b86b0a1b6451f3d044135c1a9ccd7e6678779e4b6b3f2de5b19cf21fdd52e2`。首轮预检通过后，临启动复查发现58有1张卡占用，退出3并让出资源；只读检查确认两节点均未创建性能case、未保存rank记录，也无本任务活动进程。任务 `pod3-sparse-abba-perf1217`、iteration 2恢复等待，在两台全部空闲后完成一个性能用例，控制器于15:19:42.061 UTC退出0。两台实际测试均持宿主机统一锁 `/tmp/megamoe-eight-npu.lock`，未终止任何进程，收尾临时挂载为0。
+
+10个预热ABBA block之后测量30个正式block，bank顺序0/1/0/1。共40次预热和120次计时launch，A、B各60个正式样本，每个布局/bank组合各30个；每轮在计时外校准时钟并对齐rank启动。每个正式样本先取16个rank的最大kernel耗时，再分别统计A/B。块内配对先计算两次B的均值减去两次A的均值，再统计30个差值；它与两个合并P50相减不是同一统计量。
+
+两节点所有rank的目标kernel SHA256均为 `f02ed3d4ea0609c29f09d462cf97567a9fc4aefb7f0d645e49d01e3083c4d203`，每rank运行前后及A/B内部一致。首个预热块的64次rank payload校验通过，32次B模式rank空洞检查确认奇数行仍为NaN；reduce输出保持未写入，不验证reduced结果。正式计时轮不回读payload。2560条rank时钟误差界记录的P50为1.083μs、P95为2.780μs、最大3.008μs。本批没有采集profiling。
+
+### 性能与密集布局参考
+
+| 模式 | 本批P50（μs） | 本批P95（μs） | 本批均值（μs） | 上次密集版P50（μs） | P50变化 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A：密集slot-major | 56.466 | 58.115 | 56.425 | 56.224 | +0.43% |
+| B：稀疏token-major | 60.851 | 63.605 | 61.126 | 62.537 | −2.70% |
+
+B的P95相比上次密集token-major的65.395μs降低2.74%。本批30个配对block中B仍全部更慢，配对差值中位数4.891μs、均值4.701μs、最小2.308μs、最大7.382μs，块内相对差值中位数8.69%。上次密集版对应中位数为6.138μs、10.99%。本批合并P50之差为4.384μs；该差值与配对中位数分开报告。
+
+| bank | A P50（μs） | B P50（μs） |
+| --- | ---: | ---: |
+| 0 | 55.977 | 60.938 |
+| 1 | 57.035 | 60.763 |
+
+本批16个rank的B P50均高于A。该次稀疏结果相对上次密集版有小幅改善，但仍保留B慢于A的差异。两批使用不同进程组、workspace分配、kernel二进制及Host扩展，接收bank大小与初始化范围也随新布局变化；跨批次差值不能单独归因于稀疏地址排列。本批只有一个独立进程组，30个ABBA块不作为30次独立进程复测，也没有新profiling用于拆分阶段或定位硬件原因。
+
+版本化汇总为 [2026-12-17-pod3-pushonly-sparse-abba.json](results/2026-12-17-pod3-pushonly-sparse-abba.json)，保存版本、二进制身份、配置、锁证明、完整汇总分布、配对统计和逐rank P50。原始记录保留在绿区 `D:\1-code\261209_mega\profiling\1217_pod3_sparse_abba_ep16`，其中 `perf-summary.json` 为本批汇总，`dense-reference-comparison.json` 为密集参考对比，`raw\perf-export01` 为逐rank原始记录；旧批次未覆盖。代码目录为 `/home/cyj/combine32-compare/pushonly1217-sparse433b607`，配方为 `/home/cyj/combine32-compare/pod3sparse1217/ep16/recipe`，调度回执为相邻的 `reports/perf`。导出时58为7卡空闲、1卡占用，59为8卡空闲；该快照发生在测试完成后，不据此判断计时阶段的占用。

@@ -2204,7 +2204,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     DispatchCursor dispatch{core_idx};
     const auto retire_urma = [&]() __aicore__ {
         comm::wait_until([&]() __aicore__ { return jetty.poll() == jetty_state->completions; },
-                         [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+                         [&]() __aicore__ {
+            comm::print_local_timeout(rank_idx);
+            __asc_aicore::printf("MegaMoE recv retire: rank=%u core=%u head=%u start=%u completed=%u expected=%u\n",
+                rank_idx, core_idx, jetty_state->head, jetty_state->start_head,
+                jetty_state->completed, jetty_state->completions);
+        });
         jetty_state->start_head = jetty_state->head;
     };
     const auto submit_urma = [&](bool signal = false) __aicore__ {
@@ -3599,7 +3604,39 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }
         }
         return false;
-    }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+    }, [&]() __aicore__ {
+        comm::print_local_timeout(rank_idx);
+#if DEEP_GEMM_DISPATCH_TILEXR
+        if (core_idx == 0 or core_idx == 4 or core_idx == 31) {
+            __asc_aicore::printf("MegaMoE recv state: rank=%u core=%u block=%u row=%u valid=%u expert=%u contiguous=%u stage=%u dispatch=%u metadata=%u blocks=%u epilogue=%u push=%u delta=%u\n",
+                rank_idx, core_idx, pull.pool_block_idx, pull.m_idx_in_block, pull.valid_m,
+                pull.expert.local_expert_idx, static_cast<uint32_t>(pull.contiguous), pull.stage_idx,
+                static_cast<uint32_t>(dispatch.done), static_cast<uint32_t>(metadata_ready), num_routed_m_blocks,
+                static_cast<uint32_t>(epi.phase), push.pool_block_idx, ub_progress_delta.ptr()[0]);
+            if constexpr (kCanContiguousRecv) {
+                if (pull.contiguous and pull.valid_m != 0 and pull.expert.local_expert_idx < kConfig.num_experts / kConfig.num_ranks) {
+                    uint32_t gm_mask = 0, ub_mask = 0;
+                    for (uint32_t row = 0; row < 8; ++row) {
+                        auto record = kWorkspace.fast_src_metadata.get_ptr(buffer,
+                            active_bank * layout::kFastSrcMetadataBankElems + kConfig.get_src_metadata_idx(
+                                pull.expert.local_expert_idx, 2 * core_idx + row / 4, row % 4, layout::kNumFastSrcSlotsPerExpert));
+                        gm_mask |= ((asc_load_dev(record) & layout::kRecordArrivalBit) != 0) << row;
+                        ub_mask |= ((reinterpret_cast<__ubuf__ volatile uint64_t*>(ub_recv_metadata.ptr())[row] &
+                            layout::kRecordArrivalBit) != 0) << row;
+                    }
+                    const uint64_t packet0 = 2 * core_idx * kWorkspace.dispatch_packets_per_source + pull.grouped_segment_offsets[0];
+                    const uint64_t packet1 = (2 * core_idx + 1) * kWorkspace.dispatch_packets_per_source + pull.grouped_segment_offsets[1];
+                    __asc_aicore::printf("MegaMoE recv readiness: rank=%u core=%u gm_mask=%u ub_mask=%u epoch=%llu gm0=%llu gm1=%llu ub0=%llu ub1=%llu\n",
+                        rank_idx, core_idx, gm_mask, ub_mask, static_cast<unsigned long long>(dispatch_epoch),
+                        static_cast<unsigned long long>(asc_load_dev(kWorkspace.dispatch_chunk_ready.get_ptr(buffer, packet0))),
+                        static_cast<unsigned long long>(asc_load_dev(kWorkspace.dispatch_chunk_ready.get_ptr(buffer, packet1))),
+                        static_cast<unsigned long long>(*reinterpret_cast<__ubuf__ volatile uint64_t*>(ub_recv_ready[0].ptr())),
+                        static_cast<unsigned long long>(*reinterpret_cast<__ubuf__ volatile uint64_t*>(ub_recv_ready[1].ptr())));
+                }
+            }
+        }
+#endif
+    });
 #if DEEP_GEMM_DISPATCH_TILEXR
     const auto drain_begin = trace.now();
 #else

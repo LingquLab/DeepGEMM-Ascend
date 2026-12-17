@@ -4,6 +4,8 @@
 
 最新三版push-only重测已完成：PR3、d6、token-major的P50分别为81.171、80.118、100.708μs，token-major比同批d6高25.70%。每版使用一个独立EP16进程组，10轮warmup、30轮计时，每轮取16个rank的最大延迟。关闭reduce、探测及restore后回退仍存在；该结果不能单独证明具体缓存或HBM机制。各批数据和范围分别记录如下。
 
+随后完成同一二进制、同一workspace的ABBA性能对照：A（slot-major目标行）P50为79.951μs，B（token-major目标行）为100.617μs。30个配对block中B全部更慢，block配对差值的中位数为20.492μs、相对差值的中位数为25.63%。两种布局及两个节点的原生二进制SHA256一致；profiling安排在性能结果回传之后，当前待采集。
+
 此前补测的旧版 `6d29938` P50为90.082μs，比同批原版88.057μs高2.30%；旧版冷启动校验失败，warmup后的profiling最终轮输出检查通过，其历史记录保留在下文。
 
 此前三版对照中，Cast与累加融合版 `d6e8024` 的P50为95.563μs，比融合前 `5eea229` 的96.975μs降低1.46%；同批原版为87.953μs，融合版延迟仍高8.65%。这三版独立正确性检查和profiling输出检查均通过，48对rank BIN/JSON已保存在绿区工作目录。各批次的配置、校验范围和结果分别保留在下文。
@@ -228,4 +230,54 @@ token-major的rank 4–7、12–15的逐rank P50约99–100μs，其余rank约73
 
 建议ABBA实验基于token-major分支最新代码派生的一份固定push-only二进制，在同一组16个rank进程及同一workspace内只切换metadata低24位目标行：A为slot-major，B为token-major；A不换成另一份d6二进制。固定源payload、源地址、发送顺序及搬运量，每轮计时外以同一方式初始化接收bank，逐轮校准对齐。按A/B/B/A及bank 0/1/0/1覆盖两种布局和两个bank，再重复完整block做配对比较。
 
-实施ABBA前还需固定当前benchmark随iteration变化的payload，并让回读视图随A/B模式变化，避免模式进入JIT参数；ABBA尚未实现或测试。产品kernel保持 `0d16941` 的实现，第一步仍暂按存在问题处理，后续第二至第五点未实施。
+上述ABBA已按下节实施并完成性能测试：benchmark固定了原先随iteration变化的payload，回读视图随A/B切换，模式不进入JIT参数。产品kernel保持 `0d16941` 的实现，第一步仍暂按存在问题处理，后续第二至第五点未实施。
+
+## 2026-12-17：同一二进制与workspace的ABBA性能对照
+
+### 固定内容与测量顺序
+
+任务 `pod2-pushonly-abba-perf1217`、iteration 3，在65、66各8张NPU上完成性能测试。产品分支测试身份为 `ed445efbde16d8cf29087a82b9203ed7f57c4997`，相比原生候选 `0d169414b9e080b3e9e487da66ee4caf33557dc7` 仅增加文档；实际复用前节已校验的token-major push-only诊断内核。固定操作脚本提交为 `78f8d9c92e7b986b26ce702047283cf5267a0026`，ABBA benchmark SHA256为 `a5efc765d518d3fabd74bf1219220f01e0453163e283404aaf76afdc144e1690`。
+
+本次只有一组持续存活的EP16进程；每个rank只创建一个workspace。配置保持BS256、H5120、I2304、E384、TopK6、Shared1、BF16、LL1、MTE、balanced，每专家64行。Dispatch、GMM、reduce、Sentinel探测及restore不执行。A和B均使用当前token-major的push-only内核，A不是另一份d6二进制。
+
+metadata高8位目标rank保持相同，仅改变低24位目标接收行：A为 `slot * 256 + token`，B为 `token * 6 + slot`。例如token 5、slot 2，在A中目标行为517，在B中为32。源payload只准备一次，去掉了此前 `iteration * 11` 的变化项；源地址、发送顺序和搬运量保持一致。每次launch在计时外初始化同一物理接收bank，并写入对应metadata；Host布局标记及原生launch的参数结构不随A/B变化。
+
+每个block依次执行A/B/B/A，bank依次为0/1/0/1。10个预热block之后采集30个计时block，共40次预热launch、120次计时launch；A、B各60个样本，每种布局在每个bank上各30个样本。第一预热block逐次校验四种布局/bank组合，共64次rank payload检查通过；之后9个预热block及正式计时轮关闭payload回读。整个性能阶段关闭phase trace。
+
+每次launch前重新采样校准设备时钟并对齐16个rank，校准及放行等待位于起始event之前。160次launch共2560条rank时钟记录完整，逐次reference一致；误差界P50为1.092μs、P95为2.317μs、最大2.339μs。本会话PR3原始Combine-only配方（源码SHA256 `a030943e18e5922d56fe9d2db94acd8c62db4b2c2a7a4416582424f7c012baca`）同样将 `clock.launch()` 放在迭代循环内；对象只构造一次，每轮校准重新执行。
+
+所有rank的源payload校验和在测试前后相同，workspace、source、metadata、output等指针保持相同；JIT缓存记录及前后二进制校验一致。65、66两个节点所有rank加载的目标内核二进制SHA256均为 `d1743d4f6f70df45e5cfa4d4fe31182ddce1db3bf10d81c5172df8c17d65592a`，A/B切换没有产生第二份目标内核。
+
+### 性能及配对结果
+
+每次launch先取16个rank的最大kernel延迟，再在A、B各自60个样本上统计分位数：
+
+| 目标行模式 | P50（μs） | P95（μs） | 均值（μs） | 样本数 |
+| --- | ---: | ---: | ---: | ---: |
+| A：slot-major | 79.951 | 103.476 | 83.942 | 60 |
+| B：token-major | 100.617 | 104.575 | 101.528 | 60 |
+
+合并分布的P50之差为20.666μs，B相对A的P50高25.85%。另外按block配对，定义 `D = (B第1次 + B第2次)/2 - (A第1次 + A第2次)/2`，其中每一项均为该launch的16 rank最大延迟：
+
+- 30个block中，B全部更慢。
+- 配对差值D的中位数为20.492μs、均值为17.586μs，最小2.419μs、最大31.253μs。
+- block内B相对A的差值百分比中位数为25.63%。该数值按每个block分别计算，不等于合并分布P50的比值。
+
+两个bank分别统计也呈现同一方向：
+
+| bank | A P50（μs） | B P50（μs） | 每种布局样本数 |
+| --- | ---: | ---: | ---: |
+| 0 | 79.983 | 100.834 | 30 |
+| 1 | 79.951 | 100.460 | 30 |
+
+逐rank结果中，rank 4–7、12–15的A P50约78–80μs、B约99–100μs；其余rank的A约71μs、B约73–75μs。该分布与此前三版push-only实验观察到的慢rank分组一致。A存在长尾，因此配对差值均值低于配对差值中位数；本次只有一组进程及一次workspace分配，30个block不是30次独立进程重复。
+
+### 证据范围、文件与运行记录
+
+在本配置和ABBA运行顺序下，仅切换metadata目标接收行就复现了回退。固定二进制与workspace后结果仍随A/B变化，强支持目标地址排列本身是当前push-only回退的原因；不能仅用reduce探测干扰解释。具体涉及哪一级缓存、HBM地址映射、互联写入或其他硬件因素，仍没有直接证据。本节不将数值与前节独立进程测试跨批次相减，也不扩展为完整MoE或URMA的结论。
+
+绿区根目录为 `D:\1-code\261209_mega\profiling\1217_pushonly_abba_ep16`，`perf-summary.json`、`summary.json`、`REPORT.md`保存性能统计，`raw\perf-export01`保存16个rank的160轮记录、每rank身份校验及源码manifest。节点配方位于 `/home/cyj/combine32-compare/pushonlyabba1217/ep16/recipe`，性能调度回执位于相邻 `reports/perf`。
+
+前两次执行均止于设备预检查，未启动ABBA kernel：第一次达到120秒时限，第二次在逐卡初始化中以241退出。启动器直接传递子进程返回码，241与SIGTERM负返回码的转换一致，但信号发起方未确定。旧日志和保留镜像目录继续保存。第三次将预检查改为每卡一个独立子进程，65、66均约32秒完成8张卡初始化，子进程退出码全部为0，镜像挂载回收为0、无延迟卸载，随后完成上述性能用例。未终止其他任务的进程。
+
+性能导出时，两节点各有1张卡显示占用，其余7张空闲，临时挂载为0；这是导出时的快照。下一阶段按用户要求在性能完成后单独采集profiling，仍需重新确认这对节点全部空闲。计划为2个预热ABBA block及1个正式ABBA block，正式4次launch分别覆盖A0、B1、B0、A1，每次覆盖全部16个rank并逐次校准对齐。

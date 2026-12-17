@@ -24,6 +24,9 @@ namespace deep_gemm::ep64_dispatch {
 #ifndef DEEP_GEMM_DISPATCH_CONTIGUOUS_RECV
 #define DEEP_GEMM_DISPATCH_CONTIGUOUS_RECV 1
 #endif
+#ifndef DEEP_GEMM_DISPATCH_CHUNK_RECV
+#define DEEP_GEMM_DISPATCH_CHUNK_RECV 1
+#endif
 // full=0, dispatch=1, combine=2, no-combine=3, no-dispatch=4, dispatch-combine=5。
 inline constexpr bool kRunDispatch = DEEP_GEMM_TILEXR_OP_MODE != 2 && DEEP_GEMM_TILEXR_OP_MODE != 4 && DEEP_GEMM_TILEXR_OP_MODE != 6;
 inline constexpr bool kRunGmm = DEEP_GEMM_TILEXR_OP_MODE == 0 || DEEP_GEMM_TILEXR_OP_MODE == 3 || DEEP_GEMM_TILEXR_OP_MODE == 4 || DEEP_GEMM_TILEXR_OP_MODE == 6;
@@ -2440,41 +2443,91 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 }
                 asc_sync_data_barrier(DSB_DDR);
                 const uint64_t bulk_begin = trace.now();
-                for (uint32_t row = 0; row < 8; ++row) {
-                    const uint32_t group = row / 4;
-                    const uint32_t source = 2 * core_idx + group;
-                    const uint32_t stage = pull.stage_idx;
-                    wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage);
-                    __gm__ float8_e4m3_t* token_src;
-                    __gm__ int16_t* scale_src;
-                    auto cache = asc_load_l2_cache_mode::NOTALLOC_KEEP;
-                    if (jetty.has_peer(source)) {
-                        auto base = kWorkspace.dispatch_expert_inbox.get_ptr(buffer, packets[group] * kWorkspace.dispatch_packet_bytes);
-                        token_src = reinterpret_cast<__gm__ float8_e4m3_t*>(base +
-                            (row % 4) * kConfig.hidden);
-                        scale_src = reinterpret_cast<__gm__ int16_t*>(base + layout::dispatch_zc_sf_offset(kConfig.hidden) +
-                            (row % 4) * layout::dispatch_zc_sf_stride(kConfig.hidden));
-                        cache = asc_load_l2_cache_mode::NOTALLOC_DROP;
-                    } else {
-                        // Intra-host peers use mapped MTE addresses; only the self offset is zero.
-                        const auto peer_base = layout::SymBuffer::map(buffer, source, ub_offsets.ptr());
-                        const uint32_t token = static_cast<uint32_t>(metadata[row]) / kConfig.num_topk;
-                        token_src = kWorkspace.input.acts.data.get_ptr(peer_base, uint64_t{token} * kConfig.hidden);
-                        scale_src = kWorkspace.input.acts.sf.get_ptr(peer_base, uint64_t{token} * kConfig.num_input_sf_pairs);
+                if constexpr (DEEP_GEMM_DISPATCH_CHUNK_RECV) {
+                    // The two-row sender already reserves four contiguous UB rows.
+                    // Borrow all receive credits, as that sender does, before using
+                    // the complete region. Return them after the last MTE3 store.
+                    static_assert(kCanPackTwoRows and kPullUbRows == 4);
+                    wait<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
+                    for (uint32_t group = 0; group < 2; ++group) {
+                        if (group != 0)
+                            wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty);
+                        const uint32_t source = 2 * core_idx + group;
+                        if (jetty.has_peer(source)) {
+                            const auto packet = kWorkspace.dispatch_expert_inbox.get_ptr(
+                                buffer, packets[group] * kWorkspace.dispatch_packet_bytes);
+                            copy_gm_to_ub(ub_pull_token, reinterpret_cast<__gm__ float8_e4m3_t*>(packet),
+                                4, kConfig.hidden, kConfig.hidden, kConfig.hidden,
+                                asc_load_l2_cache_mode::NOTALLOC_DROP);
+                            copy_gm_to_ub(ub_pull_sf, reinterpret_cast<__gm__ int16_t*>(
+                                packet + layout::dispatch_zc_sf_offset(kConfig.hidden)),
+                                4, kConfig.num_input_sf_pairs * sizeof(int16_t),
+                                layout::dispatch_zc_sf_stride(kConfig.hidden), ub_pull_sf.shape_n * sizeof(int16_t),
+                                asc_load_l2_cache_mode::NOTALLOC_DROP);
+                        } else {
+                            // Mapped source tokens follow route indices, so their
+                            // input loads remain separate even though stores batch.
+                            const auto peer_base = layout::SymBuffer::map(buffer, source, ub_offsets.ptr());
+                            for (uint32_t row = 0; row < 4; ++row) {
+                                const uint32_t token = static_cast<uint32_t>(metadata[group * 4 + row]) / kConfig.num_topk;
+                                copy_gm_to_ub(ub_pull_token[row], kWorkspace.input.acts.data.get_ptr(
+                                    peer_base, uint64_t{token} * kConfig.hidden), kConfig.hidden,
+                                    asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                                copy_gm_to_ub(ub_pull_sf[row].ptr(), kWorkspace.input.acts.sf.get_ptr(
+                                    peer_base, uint64_t{token} * kConfig.num_input_sf_pairs),
+                                    1, kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t),
+                                    asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                            }
+                        }
+                        notify<PIPE_MTE2, PIPE_MTE3>(kPullFull);
+                        wait<PIPE_MTE2, PIPE_MTE3>(kPullFull);
+                        const uint64_t ring_row = kConfig.get_ring_m_idx(pull.pool_block_idx, first_row + group * 4);
+                        copy_ub_to_gm(kWorkspace.routed.l1_acts.data.get_ptr(buffer, ring_row * kConfig.hidden),
+                            ub_pull_token, 4, kConfig.hidden, kConfig.hidden, kWriteThroughShare);
+                        copy_ub_to_gm(kWorkspace.routed.l1_acts.sf.get_ptr(buffer, ring_row * kConfig.num_input_sf_pairs),
+                            ub_pull_sf, 4, kConfig.num_input_sf_pairs,
+                            kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
+                        if (group == 0)
+                            notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty);
                     }
-                    copy_gm_to_ub(ub_pull_token[stage], token_src, kConfig.hidden, cache);
-                    copy_gm_to_ub(ub_pull_sf[stage].ptr(), scale_src, 1, kConfig.num_input_sf_pairs,
-                        kConfig.num_input_sf_pairs * sizeof(int16_t), cache);
-                    notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage);
-                    wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage);
-                    const uint64_t ring_row = kConfig.get_ring_m_idx(pull.pool_block_idx, first_row + row);
-                    copy_ub_to_gm(kWorkspace.routed.l1_acts.data.get_ptr(buffer, ring_row * kConfig.hidden),
-                        ub_pull_token[stage].ptr(), 1, kConfig.hidden, kConfig.hidden, kWriteThroughShare);
-                    copy_ub_to_gm(kWorkspace.routed.l1_acts.sf.get_ptr(buffer, ring_row * kConfig.num_input_sf_pairs),
-                        ub_pull_sf[stage].ptr(), 1, kConfig.num_input_sf_pairs,
-                        kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
-                    notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage);
-                    pull.stage_idx = (stage + 1) % kNumPullStages;
+                    notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
+                } else {
+                    for (uint32_t row = 0; row < 8; ++row) {
+                        const uint32_t group = row / 4;
+                        const uint32_t source = 2 * core_idx + group;
+                        const uint32_t stage = pull.stage_idx;
+                        wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage);
+                        __gm__ float8_e4m3_t* token_src;
+                        __gm__ int16_t* scale_src;
+                        auto cache = asc_load_l2_cache_mode::NOTALLOC_KEEP;
+                        if (jetty.has_peer(source)) {
+                            auto base = kWorkspace.dispatch_expert_inbox.get_ptr(buffer, packets[group] * kWorkspace.dispatch_packet_bytes);
+                            token_src = reinterpret_cast<__gm__ float8_e4m3_t*>(base +
+                                (row % 4) * kConfig.hidden);
+                            scale_src = reinterpret_cast<__gm__ int16_t*>(base + layout::dispatch_zc_sf_offset(kConfig.hidden) +
+                                (row % 4) * layout::dispatch_zc_sf_stride(kConfig.hidden));
+                            cache = asc_load_l2_cache_mode::NOTALLOC_DROP;
+                        } else {
+                            // Intra-host peers use mapped MTE addresses; only the self offset is zero.
+                            const auto peer_base = layout::SymBuffer::map(buffer, source, ub_offsets.ptr());
+                            const uint32_t token = static_cast<uint32_t>(metadata[row]) / kConfig.num_topk;
+                            token_src = kWorkspace.input.acts.data.get_ptr(peer_base, uint64_t{token} * kConfig.hidden);
+                            scale_src = kWorkspace.input.acts.sf.get_ptr(peer_base, uint64_t{token} * kConfig.num_input_sf_pairs);
+                        }
+                        copy_gm_to_ub(ub_pull_token[stage], token_src, kConfig.hidden, cache);
+                        copy_gm_to_ub(ub_pull_sf[stage].ptr(), scale_src, 1, kConfig.num_input_sf_pairs,
+                            kConfig.num_input_sf_pairs * sizeof(int16_t), cache);
+                        notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage);
+                        wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage);
+                        const uint64_t ring_row = kConfig.get_ring_m_idx(pull.pool_block_idx, first_row + row);
+                        copy_ub_to_gm(kWorkspace.routed.l1_acts.data.get_ptr(buffer, ring_row * kConfig.hidden),
+                            ub_pull_token[stage].ptr(), 1, kConfig.hidden, kConfig.hidden, kWriteThroughShare);
+                        copy_ub_to_gm(kWorkspace.routed.l1_acts.sf.get_ptr(buffer, ring_row * kConfig.num_input_sf_pairs),
+                            ub_pull_sf[stage].ptr(), 1, kConfig.num_input_sf_pairs,
+                            kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
+                        notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage);
+                        pull.stage_idx = (stage + 1) % kNumPullStages;
+                    }
                 }
                 for (uint32_t row = 0; row < 8; ++row) {
                     const uint32_t source = 2 * core_idx + row / 4;

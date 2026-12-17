@@ -405,6 +405,270 @@
     "paired_delta_percent_p50": 34.38051662945456,
     "limitation": "Separate process groups, allocations and capture times; the cross-batch change alone does not isolate hardware cause."
   },
+  "performance_retest": {
+    "status": "PASS",
+    "execution_task_id": "pod3-rankoffset-perf-retest1217",
+    "execution_iteration": 1,
+    "event_id": "green-72c0348511a743c4a4ff592c2ce3f739",
+    "script_commit": "95618db2a63995f48a9050c533a0f653cd01c2b6",
+    "entry": "pod3_16/rank_offset_retest1217.py",
+    "case": "sentinel-16p-bs256-pod3rankretest1217-tokenmajor-perf-mte",
+    "controller_finished_utc": "2026-12-17T12:45:06.081630+00:00",
+    "nodes": [
+      58,
+      59
+    ],
+    "port": 63831,
+    "domain": 2831,
+    "rank_offset_bytes": 1024,
+    "workspace_bytes": 562038784,
+    "host_lock_path": "/tmp/megamoe-eight-npu.lock",
+    "host_lock_held_on_both_nodes": true,
+    "preflight_host_lock_held_on_both_nodes": true,
+    "processes_stopped": 0,
+    "temporary_mounts": 0,
+    "original_dispatch_helper_sha256": "a460087a2404f469c8aec9c1c5bfbd4f9b40abfe45725e9d95a3cc1a031864c2",
+    "patched_dispatch_helper_sha256": "78af5d726ad7acadd23a0c4a02700dae0ddb7b604d05722b780b5b92b7b9a4ac",
+    "benchmark_and_kernel_match_first_offset_run": true,
+    "warmup_abba_blocks": 10,
+    "measured_abba_blocks": 30,
+    "total_launches": 160,
+    "measured_launches": 120,
+    "samples_per_mode": 60,
+    "samples_per_mode_per_bank": 30,
+    "modes": {
+      "A": {
+        "n": 60,
+        "p50_us": 56.22449889779091,
+        "p95_us": 58.85125007480383,
+        "mean_us": 56.28819980969032,
+        "min_us": 53.394000977277756,
+        "max_us": 60.02200022339821
+      },
+      "B": {
+        "n": 60,
+        "p50_us": 62.53749877214432,
+        "p95_us": 65.39485193789005,
+        "mean_us": 62.5639334321022,
+        "min_us": 59.38199907541275,
+        "max_us": 69.21699643135071
+      }
+    },
+    "by_bank": {
+      "A": {
+        "0": {
+          "n": 30,
+          "p50_us": 55.32450042665005,
+          "p95_us": 58.55654999613762,
+          "mean_us": 55.70369971295198
+        },
+        "1": {
+          "n": 30,
+          "p50_us": 56.77449889481068,
+          "p95_us": 59.35109909623861,
+          "mean_us": 56.87269990642866
+        }
+      },
+      "B": {
+        "0": {
+          "n": 30,
+          "p50_us": 61.403000727295876,
+          "p95_us": 66.17820002138615,
+          "mean_us": 61.9782667607069
+        },
+        "1": {
+          "n": 30,
+          "p50_us": 63.09150159358978,
+          "p95_us": 64.82354924082756,
+          "mean_us": 63.149600103497505
+        }
+      }
+    },
+    "paired_blocks": 30,
+    "blocks_B_slower": 30,
+    "paired_delta_us": {
+      "n": 30,
+      "p50": 6.138249300420284,
+      "p95": 8.82850084453821,
+      "mean": 6.275733622411887,
+      "min": 3.5295002162456512,
+      "max": 9.874498471617699
+    },
+    "paired_delta_percent": {
+      "n": 30,
+      "p50": 10.991234803325645,
+      "p95": 15.959617564047376,
+      "mean": 11.185796859471894,
+      "min": 6.031117153271293,
+      "max": 17.639490426573843
+    },
+    "clock_error_us": {
+      "n": 2560,
+      "p50": 1.0995,
+      "p95": 2.653,
+      "mean": 1.398726171875,
+      "min": 0,
+      "max": 2.968
+    },
+    "source_payload_fixed": true,
+    "workspace_fixed": true,
+    "same_binary_within_AB": true,
+    "warmup_payload_rank_checks": 64,
+    "payload_mismatch": 0,
+    "payload_nan": 0,
+    "reduced_output_untouched": true,
+    "reduced_output_checked": false,
+    "performance_cases_launched": 1,
+    "new_profiling_cases": 0,
+    "per_rank_p50_us": [
+      {
+        "rank": 0,
+        "node": 58,
+        "device": 0,
+        "A": 53.59200015664101,
+        "B": 60.963500291109085
+      },
+      {
+        "rank": 1,
+        "node": 58,
+        "device": 1,
+        "A": 53.725000470876694,
+        "B": 58.953000232577324
+      },
+      {
+        "rank": 2,
+        "node": 58,
+        "device": 2,
+        "A": 54.322499781847,
+        "B": 58.566998690366745
+      },
+      {
+        "rank": 3,
+        "node": 58,
+        "device": 3,
+        "A": 53.922999650239944,
+        "B": 61.600999906659126
+      },
+      {
+        "rank": 4,
+        "node": 58,
+        "device": 4,
+        "A": 54.05200086534023,
+        "B": 58.958999812603
+      },
+      {
+        "rank": 5,
+        "node": 58,
+        "device": 5,
+        "A": 53.918998688459396,
+        "B": 56.97599984705448
+      },
+      {
+        "rank": 6,
+        "node": 58,
+        "device": 6,
+        "A": 53.97849902510643,
+        "B": 58.303000405430794
+      },
+      {
+        "rank": 7,
+        "node": 58,
+        "device": 7,
+        "A": 53.619999438524246,
+        "B": 58.37400071322918
+      },
+      {
+        "rank": 8,
+        "node": 59,
+        "device": 0,
+        "A": 52.522001788020134,
+        "B": 54.438499733805656
+      },
+      {
+        "rank": 9,
+        "node": 59,
+        "device": 1,
+        "A": 51.96850001811981,
+        "B": 54.74250018596649
+      },
+      {
+        "rank": 10,
+        "node": 59,
+        "device": 2,
+        "A": 52.419498562812805,
+        "B": 54.58449944853783
+      },
+      {
+        "rank": 11,
+        "node": 59,
+        "device": 3,
+        "A": 52.45799943804741,
+        "B": 54.548999294638634
+      },
+      {
+        "rank": 12,
+        "node": 59,
+        "device": 4,
+        "A": 52.27150022983551,
+        "B": 55.03799952566624
+      },
+      {
+        "rank": 13,
+        "node": 59,
+        "device": 5,
+        "A": 52.29800008237362,
+        "B": 55.72899989783764
+      },
+      {
+        "rank": 14,
+        "node": 59,
+        "device": 6,
+        "A": 52.68050171434879,
+        "B": 54.450498893857
+      },
+      {
+        "rank": 15,
+        "node": 59,
+        "device": 7,
+        "A": 52.30499990284443,
+        "B": 54.4390007853508
+      }
+    ],
+    "green_artifacts": {
+      "root": "D:\\1-code\\261209_mega\\profiling\\1217_pod3_rankoffset_retest_ep16",
+      "raw": "raw\\perf-export01",
+      "summary": "perf-summary.json",
+      "comparison": "repeat-comparison.json"
+    }
+  },
+  "repeat_comparison": {
+    "independent_process_groups": 2,
+    "modes": {
+      "A": {
+        "previous_p50_us": 55.5299986153841,
+        "retest_p50_us": 56.22449889779091,
+        "p50_change_percent": 1.250675850394134,
+        "previous_p95_us": 58.495199494063854,
+        "retest_p95_us": 58.85125007480383,
+        "p95_change_percent": 0.6086834198695268
+      },
+      "B": {
+        "previous_p50_us": 61.4980012178421,
+        "retest_p50_us": 62.53749877214432,
+        "p50_change_percent": 1.690294861161501,
+        "previous_p95_us": 64.55415189266205,
+        "retest_p95_us": 65.39485193789005,
+        "p95_change_percent": 1.3023175436118972
+      }
+    },
+    "previous_paired_delta_p50_us": 5.840001627802849,
+    "retest_paired_delta_p50_us": 6.138249300420284,
+    "previous_paired_delta_percent_p50": 10.45361221599983,
+    "retest_paired_delta_percent_p50": 10.991234803325645,
+    "previous_blocks_B_slower": 30,
+    "retest_blocks_B_slower": 30,
+    "conclusion": "The two independent batches reproduce A/B ordering with less than 2% change in each mode's P50. This does not establish long-term stability or isolate hardware cause."
+  },
   "green_artifacts": {
     "root": "D:\\1-code\\261209_mega\\profiling\\1217_pod3_rankoffset_abba_ep16",
     "performance_raw": "raw\\perf-export02",

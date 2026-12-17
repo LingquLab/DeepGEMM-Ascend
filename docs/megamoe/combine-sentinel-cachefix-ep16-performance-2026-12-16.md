@@ -6,7 +6,7 @@
 
 随后在pod2完成同一二进制、同一workspace的ABBA性能对照：A（slot-major目标行）P50为79.951μs，B（token-major目标行）为100.617μs。30个配对block中B全部更慢，block配对差值的中位数为20.492μs、相对差值的中位数为25.63%。pod2后续profiling未完成，已按用户要求暂停。迁移到pod3后，在58、59节点连续完成性能与profiling：A、B的性能P50分别为56.976μs、76.923μs，B高35.01%；30个配对block中B仍全部更慢，配对差值中位数为19.754μs。正式4次profiling均覆盖16个rank，64对BIN/JSON完整。
 
-在同一对pod3节点增加 `global_rank * 1024B` 逻辑workspace偏移后，A、B的性能P50为55.530μs、61.498μs；30个ABBA block中B仍全部更慢，配对差值中位数降为5.840μs、10.45%。SharedQP初始化、TileXR库和各阶段kernel二进制身份保持既有版本。该偏移批次的64对profiling BIN/JSON也已返回，详细实现范围、性能和采集结果见末节。
+在同一对pod3节点增加 `global_rank * 1024B` 逻辑workspace偏移后，A、B的性能P50为55.530μs、61.498μs；30个ABBA block中B仍全部更慢，配对差值中位数降为5.840μs、10.45%。同配置独立复测的A、B P50为56.224μs、62.537μs，分别增加1.25%、1.69%；配对差值中位数为6.138μs、10.99%，第二批30个block中B也全部更慢。SharedQP初始化、TileXR库和各阶段kernel二进制身份保持既有版本。首个偏移批次的64对profiling BIN/JSON也已返回；本次性能复测没有追加profiling。详细实现范围、性能和采集结果见末节。
 
 此前补测的旧版 `6d29938` P50为90.082μs，比同批原版88.057μs高2.30%；旧版冷启动校验失败，warmup后的profiling最终轮输出检查通过，其历史记录保留在下文。
 
@@ -503,3 +503,29 @@ Profiling首个预热block和正式block各64次rank payload检查通过；连�
 - 四帧BIN/JSON：`profiling\abba00_A_bank0`、`profiling\abba01_B_bank1`、`profiling\abba02_B_bank0`、`profiling\abba03_A_bank1`，每目录16对。
 
 服务器配方分别位于 `/home/cyj/combine32-compare/pod3rankoffset1217/ep16/recipe` 和 `/home/cyj/combine32-compare/pod3rankprofile1217/ep16/recipe`。产品原生kernel及TileXR库没有纳入新的修改；token-major第一步仍按存在问题处理，未回退，第二至第五步仍未实施。
+
+### 同配置一次独立性能复测
+
+任务 `pod3-rankoffset-perf-retest1217`、iteration 1在58、59上完成一次新的性能用例，控制器于12:45:06.082 UTC退出0。固定操作脚本为 [95618db2](https://github.com/LingquLab/CrossZoneScript/blob/95618db2a63995f48a9050c533a0f653cd01c2b6/pod3_16/rank_offset_retest1217.py)。它保留原ABBA worker、偏移实现、原生kernel、TileXR库、shape、逐轮时钟校准、10个预热块和30个正式块；采用独立的进程组及workspace分配、用例名、JIT临时目录和导出目录。新批次通信端口/域号63831/2831用于与旧批次隔离，不改变MTE数据路径。
+
+两台的设备预检和实际测试均持有宿主机统一锁 `/tmp/megamoe-eight-npu.lock`，实际启动前8卡占用检查通过；全部16卡预检退出0。库哈希、benchmark哈希、性能二进制 `d1743d4f…d65592a`、0至15360B的16个rank窗口偏移及562038784B逻辑workspace长度核对通过。该批只启动一个性能用例，未采集profiling，未终止任何进程。
+
+统计口径与首次偏移测试相同：A、B各60个正式样本，每个样本取同次launch全部16个rank的最大kernel耗时；两批分开统计，不将两批混合成一个120样本分布。
+
+| 模式 | 首次P50（μs） | 复测P50（μs） | P50变化 | 首次P95（μs） | 复测P95（μs） | P95变化 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A：slot-major | 55.530 | 56.224 | +1.25% | 58.495 | 58.851 | +0.61% |
+| B：token-major | 61.498 | 62.537 | +1.69% | 64.554 | 65.395 | +1.30% |
+
+复测A、B的均值分别为56.288μs、62.564μs。30个配对block中B全部更慢，配对差值中位数6.138μs、均值6.276μs、最小3.530μs、最大9.874μs；块内相对差值中位数10.99%。首次对应中位数为5.840μs、10.45%，两次配对差值中位数相差0.298μs，相对差值中位数相差0.54个百分点。合并分布P50之差与配对差值中位数分别计算。
+
+| bank | 首次A P50（μs） | 复测A P50（μs） | 首次B P50（μs） | 复测B P50（μs） |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 55.505 | 55.325 | 60.796 | 61.403 |
+| 1 | 55.692 | 56.774 | 62.684 | 63.092 |
+
+本次16个rank的B P50仍均高于A。两次独立运行的总体A/B P50变化均小于2%，P95变化均小于1.4%，并重复观察到B约慢11%的配对差异，因此在这两次同配置采集中结果较一致。当前只有两个独立进程组的证据，不能据此保证长期、其他shape或其他共享机器状态下的稳定性，也不将运行间波动归因到某个具体硬件机制。
+
+160次launch的2560条rank时钟记录完整，误差界P50为1.100μs、P95为2.653μs、最大2.968μs。首个预热块的64次rank payload检查通过，位差异及NaN为0，reduce输出保持未写入；正式计时轮不回读payload。结束及导出回执中的临时挂载均为0，导出时两台各8卡空闲。
+
+复测结果和首次对比已追加到同一版本化JSON的 `performance_retest`、`repeat_comparison` 字段。绿区新根目录为 `D:\1-code\261209_mega\profiling\1217_pod3_rankoffset_retest_ep16`，其中 `perf-summary.json`、`repeat-comparison.json` 和 `raw\perf-export01`分别保存本次汇总、两次运行对比和逐rank原始记录；首次结果未覆盖。服务器配方为 `/home/cyj/combine32-compare/pod3rankretest1217/ep16/recipe`。

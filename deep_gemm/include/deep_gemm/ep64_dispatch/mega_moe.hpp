@@ -2431,7 +2431,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 notify<PIPE_MTE2, PIPE_S>(kRecvCheckFull);
                 wait<PIPE_MTE2, PIPE_S>(kRecvCheckFull);
                 for (uint32_t row = 0; row < 8; ++row) {
-                    metadata[row] = reinterpret_cast<__ubuf__ volatile uint64_t*>(ub_recv_metadata.ptr())[row];
+                    // Same-host records are published by SIMT into mapped local memory.
+                    // Keep the baseline Scalar load/store protocol for these records;
+                    // cross-host records retain the batched DMA readiness check.
+                    const uint32_t source = 2 * core_idx + row / 4;
+                    metadata[row] = jetty.has_peer(source)
+                        ? reinterpret_cast<__ubuf__ volatile uint64_t*>(ub_recv_metadata.ptr())[row]
+                        : asc_load_dev(records[row]);
                     if ((metadata[row] & layout::kRecordArrivalBit) == 0)
                         return round;
                     metadata[row] &= ~uint64_t{layout::kRecordArrivalBit};

@@ -17,6 +17,13 @@ from megamoe_tilexr import check_install, verify_dispatch_modes, dispatch_combin
 
 
 class TileXRContract(unittest.TestCase):
+    def test_dispatch_default_experts(self):
+        from megamoe_tilexr import default_experts
+        self.assertEqual(default_experts(32, 'tilexr', True), 192)
+        for world, backend, urma in [(64, 'tilexr', True), (16, 'tilexr', True),
+                                     (32, 'hccl', True), (32, 'tilexr', False)]:
+            self.assertEqual(default_experts(world, backend, urma), 384)
+
     def test_combine_port_policy_preserves_lane_counts_and_explicit_override(self):
         for world, ports, mode, six, two in ((16,'auto',6,48,0),(16,'6',6,48,0),(16,'6+2',8,40,8),
                                             (32,'auto',8,56,8),(32,'6',6,64,0),(32,'6+2',8,56,8),
@@ -221,7 +228,7 @@ class TileXRContract(unittest.TestCase):
             record = export_trace(Trace(array), root / 'combine.npy', 'combine')
             self.assertTrue(record['complete'])
             self.assertEqual(record['stage_exclusion'], 'PASS')
-            for event in (62, 63, 64):
+            for event in range(62, 70):
                 array[:, 1, 2] = event
                 result = export_trace(Trace(array), root / f'{event}.npy', 'dispatch')
                 self.assertIn(str(event), result['event_names'])

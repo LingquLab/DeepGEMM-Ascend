@@ -44,21 +44,37 @@ python tests/test_mega_moe.py \
 
 no-combine和仅GMM不在CPU间收集所有rank的大型delivery矩阵。full准备只保留本rank真实送达参考；选中launch的event结束后，首次恢复combine-only控制、清NaN于route接收区并保留本次shared产出，再通过MTE Combine实际交付本次GMM结果。逐route数据与最终输出都零容差对拍后，才缓存按route排序的routed/shared参考供冻结窗口后续每轮清毒、精确比较。变更种子的功能调用分别准备并验证；额外Combine不属于被测阶段，也不覆盖选中kernel的timer/phase缓冲。
 
-### Fast-WQE 调度
+### Fast-WQE V3-B 调度
 
-每个 AIV1 独占一个 TileXR shared QP，范围为 `world..world+31`。同机通过 MTE 读取，跨机先发每个 peer 的前两个非空数据包，再按本地专家序号和发送 lane 发其余包。每包最多 16 行，X 直接引用输入，单行 scale 直接发送，多行 scale 由 SIMT 打包。每批先提交数据，再集中发送 8 字节的 epoch 通知，批尾请求一次有序完成。接收侧确认当前 epoch 后才能消费对应数据。各来源行数相同时按 GMM1 块分条，不等时按互质步长遍历。
+TileXR URMA Dispatch 默认使用 V3-B。多机启动器和测试入口在 EP32 下默认 E192，EP64 默认 E384，均为 TopK6。可传 `--num-experts 384` 复测 EP32 旧形状。各 rank 必须使用相同的本轮 BS、专家数、TopK 和版本，不能混跑旧的三批 Ready 协议。
 
-Dispatch 完成提交后，同一核可以在同一条 SQ 继续提交 Combine。Combine 行数从两阶段交界处开始计数。队列按 TileXR 的 SQ 进度回收。phase trace 中的 `DispatchWritePack` 记录每包准备，`DispatchExpertChunkPost` 记录每批发布，`DispatchWriteInboxWait` 记录到达等待。裁剪掉 Dispatch 的模式不发这些事件。
+每个 AIV1 独占一个 TileXR shared QP，范围为 `world..world+31`。同机通过 MTE 读取。跨机按批次推进，同批内按原来的错位 peer 顺序发送。EP32 的核 0–23 各负责一个远端 peer，EP64 的核 0–23 各负责两个、24–31 各负责一个。一个 peer 的元数据尚未发布时可以先发同批其他 peer，重试时跳过已经提交的部分。
 
-Fast WQE V2 的 URMA Dispatch 在独立 phase trace 中按 lane 记录以下区间。正式计时关闭 phase trace。时间单位为设备 cycle。
+按本轮全局平均每专家行数划分批次。平均不超过 256 行时每两个本地专家一批。超过 256 行时按专家划分，每批每来源最多取 `512 / world` 行，最后一批收齐该来源的剩余行。EP32 E192 和 EP64 E384 的 balanced 路由下，BS32/64/128/256 各有 3 批，BS512 有 6 批，BS1024 有 12 批。非均衡路由仍按来源槽号索引，批次与两个实际计算块未必一一对应。
 
-| ID | 事件 | 区间 | task / detail0 / detail1 | flags |
+标量核只准备行区间。256 线程 SIMT 每 16 个 lane 构造一条 WQE，直接读取路由并计算 X 和 SF 地址。两行合并为 4-SGE，单行尾部使用 2-SGE。每个非空 peer 批次以一条携带 SO、Fence 和 Completion 的 8B epoch WRITE 发布 Ready，槽号为 `src_rank * batch_count + batch`。空批不写 Ready。UB 分段不会增加 Ready。超长数据段必须提前回收 SQ 时，允许数据 WQE 带有序完成标志。
+
+首批立即敲门铃，后续批次连续构造并合并提交。队列水位或元数据未就绪时，先提交已有区间。每个核完成自己的全部发送提交后才进入 Pull 和后处理，无发送任务的核可以提前接收。接收侧观察当前 epoch 后再读 Inbox。Combine 复用同一 SQ，计数从 Dispatch 提交结束处开始。
+
+### Phase trace
+
+用 `--dispatch-phase-trace --timer 0 --measure-timer --clock-align 1` 抓取独立 phase，另用 `--timer 1 --measure-timer --clock-align 1` 抓取原生 timer。正式计时不写 phase。以下事件使用 rank 本地系统计数器，1000 cycle 为 1 µs。
+
+| ID | 事件 | 时间含义 | task / detail0 / detail1 | flags |
 |---|---|---|---|---|
-| 62 | DispatchWqeBuild | 从 UB 描述符同步到 SIMT 构造 WQE 完成 | 起始 SQ head / WQE 数 / BB 数 | 0 |
-| 63 | DispatchSqPublish | 从构造完成到 UB 写 SQ 发射或等待结束 | 同上 | 0 仅发射，1 含 MTE3 等待 |
-| 64 | DispatchDoorbell | 更新 SQ 元数据并执行 doorbell 写，含即时、队列满及后台分批提交 | 原 committed head / 新 head / 累计 completion 数 | 0 |
+| 38 | DispatchWritePack | 标量准备区间，可能嵌套队列回收 | 起始本地专家 / 目标 peer / 行数 | 批次 |
+| 42 | DispatchWriteInboxWait | 首次未命中至重试成功 | M 块 / 源 peer / Ready 槽 | 0 |
+| 58 | DispatchExpertChunkPost | 首批或元数据暂停时有进展的提交 | 核 / 批次 / 新 head | 是否首批 |
+| 62 | DispatchWqeBuild | UB 同步和 SIMT 构造 | 起始 SQ head / WQE 数 / BB 数 | 区间描述符数 |
+| 63 | DispatchSqPublish | 构造完成至 MTE3 发布完成 | 同上 | 1 |
+| 64 | DispatchDoorbell | 更新元数据并写门铃 | 原 committed head / 新 head / 累计 completion 数 | 0 |
+| 65 | DispatchBatch | 每个非空批次的准备区间 | 批次 / 目标 peer / 行数 | 高 32 位为起始 head，低 32 位为结束 head（开区间） |
+| 66 | DispatchReadyProbe | AIV0 在权重流水中独立采样首批 Ready | 0 / 源 peer / 命中 | 采样序号 |
+| 67 | DispatchReadyHit | AIV1 首次成功检查该批来源的区间 | M 块 / 源 peer / 批次 | 源槽号 |
+| 68 | DispatchSourceReady | 发送核确认源元数据可用并开始准备 | 批次 / 目标 peer / 行数 | 起始全局专家 |
+| 69 | DispatchSendDone | 本核完成所有 Dispatch 提交 | 核 / 批次数 / 已提交 head | 0 |
 
-一次 doorbell 可发布多批 WQE，未推进 head 的提交不记。事件 64 不含远端完成等待。事件 62、63 可能嵌在已有打包或发布区间内，不能与外层耗时直接相加。
+在同一 rank 和 lane 上按 SQ head 区间关联 65、62、63、64，head 按无符号 32 位处理。门铃可以覆盖多个批次。比较首个 64 结束到最后一个 62 结束的时间和 66 的可见窗口。66 每个来源最多采 16 次，首次命中即停止，没有命中不能断言丢包。首次即命中只有上界，未命中后命中可给出观察区间。67 是消费者看到 Ready 的时刻。跨 rank 对齐需考虑校准误差。38 与 65 重叠，不能与内层耗时相加。
 
 `--combine-policy auto` 调用原有 `select_pod_union_flash_policy`，保留原来按EP/模型/BS选择的逻辑，当前EP16自动选择MTE。显式 `urma-v0` 才强制URMA v0，显式 `mte` 强制MTE。原策略选中尚未适配的POD Union/V5时明确拒绝，不能静默替换成URMA v0。`--urma-ports` 暂只支持默认 `auto`，不提供PR2原生端点的6/6+2选择。
 

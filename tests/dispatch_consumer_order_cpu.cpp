@@ -47,6 +47,7 @@ static void check_workspace(uint32_t ranks, uint32_t experts) {
 }
 
 int main() {
+    check_workspace(32, 192);
     for (uint32_t ranks : {8u, 16u, 32u, 64u}) {
         check_workspace(ranks, 384);
         check_workspace(ranks, 1024);
@@ -76,14 +77,33 @@ int main() {
                 hit[p] = true;
             }
         }
-        for (uint32_t bs : {32u, 64u, 128u, 256u, 512u}) {
-            const uint32_t local = 384u / ranks;
-            const uint32_t w0 = l::dispatch_wave0_experts(local, 2u, bs);
-            const uint32_t bg1 = l::dispatch_bg1_end_expert(local, w0);
-            assert(w0 >= 1 && w0 <= local && bg1 >= w0 && bg1 <= local);
-            for (uint32_t e = 0; e < local; ++e) {
-                const uint32_t b = l::dispatch_expert_batch(e, w0, bg1);
-                assert(b < l::kDispatchBatchesPerPeer);
+        for (uint32_t bs : {1u, 32u, 64u, 128u, 256u, 257u, 512u, 1024u, 4096u}) {
+            for (uint32_t local : {5u, 6u, 12u}) {
+                const l::Config cfg{ranks, local * ranks, 1, 4096, 6, 5120, 2304};
+                const auto plan = l::dispatch_plan(cfg, bs);
+                assert(plan.count() * ranks <= l::kNumMaxExperts * l::kDispatchExpertChunksPerExpert);
+                if (local == 6 && bs % ranks == 0) {
+                    assert(plan.count() == (bs <= 256 ? 3 : 6 * ((bs + 511) / 512)));
+                    for (uint32_t e = 0; e < local; ++e)
+                        for (uint32_t row = 0; row < bs; ++row) {
+                            const auto slot = l::dispatch_stripe_source(row, bs, ranks) % (bs / ranks);
+                            const auto block = e * ((bs + 255) / 256) + row / 256;
+                            assert(plan.batch(e, slot) == block / 2);
+                        }
+                }
+                for (uint32_t e = 0; e < local; ++e)
+                    for (uint32_t total : {0u, 1u, 3u, 32u, 65u, 4096u}) {
+                        uint32_t covered = 0;
+                        for (uint32_t b = 0; b < plan.count(); ++b) {
+                            if (e < plan.begin(b) || e >= plan.end(b)) continue;
+                            const auto rows = plan.rows(b, total);
+                            if (rows) assert(covered == plan.offset(b));
+                            for (uint32_t j = 0; j < rows; ++j)
+                                assert(plan.batch(e, covered + j) == b);
+                            covered += rows;
+                        }
+                        assert(covered == total);
+                    }
             }
         }
         for (bool consumer_order : {false, true}) {

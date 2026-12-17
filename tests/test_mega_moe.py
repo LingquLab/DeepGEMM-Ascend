@@ -673,7 +673,7 @@ if __name__ == '__main__':
     # H/I pair by position; singleton lists broadcast, other model lists form a Cartesian product
     parser.add_argument('--hidden', type=int, nargs='+', default=[5120, 7168])
     parser.add_argument('--intermediate-hidden', type=int, nargs='+', default=[2304, 3072])
-    parser.add_argument('--num-experts', type=int, nargs='+', default=[384])
+    parser.add_argument('--num-experts', type=int, nargs='+')
     parser.add_argument('--num-topk', type=int, nargs='+', default=[6])
     parser.add_argument('--num-tokens', type=int, nargs='+', default=[32, 64, 128, 256, 512, 1024], help='0 tests an empty input')
     parser.add_argument('--num-shared-experts', type=int, nargs='+', default=[1])
@@ -775,6 +775,10 @@ if __name__ == '__main__':
         'H/I lists must have equal lengths, or one value for broadcasting'
     shapes = zip(hidden * num_shapes if len(hidden) == 1 else hidden,
                  intermediate_hidden * num_shapes if len(intermediate_hidden) == 1 else intermediate_hidden)
+    if args.num_experts is None:
+        world = int(os.environ.get('WORLD_SIZE', '1')) * args.num_processes
+        from megamoe_tilexr import default_experts
+        args.num_experts = [default_experts(world, args.comm_backend, args.dispatch_urma_write)]
     args.configs = [(shape, experts, topk, tokens, shared, capacity, clamp)
                     for shared, shape, experts, topk, tokens, capacity, clamp in product(
                         args.num_shared_experts, shapes, args.num_experts, args.num_topk, args.num_tokens,

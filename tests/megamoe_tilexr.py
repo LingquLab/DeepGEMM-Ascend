@@ -11,6 +11,10 @@ import socket
 import sys
 
 
+def default_experts(world, backend, dispatch_urma):
+    return 192 if world == 32 and backend == 'tilexr' and dispatch_urma else 384
+
+
 def check_install(source, prefix, configs):
     """拒绝拿旧版本 kernel 或不匹配配置冒充当前候选。"""
     digest = hashlib.sha256()

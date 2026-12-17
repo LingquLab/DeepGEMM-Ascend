@@ -233,7 +233,7 @@ def test(local_rank, args, *, control_group=None, native_group=None):
                 # borrowed views必须在销毁TileXR owner前释放。
                 views = destination = None
             if mode_records:
-                record = dict(rank=rank, world_size=world, tokens_per_rank=tokens, op_mode=args.op_mode,
+                record = dict(rank=rank, world_size=world, tokens_per_rank=tokens, num_experts=e, num_topk=k, op_mode=args.op_mode,
                     dispatch=dispatch_backend, combine=('native-urma-v0' if native else 'tilexr-urma-v0') if combine_urma else 'mte',
                     rounds=args.tilexr_rounds, samples=mode_records, correctness='PASS', cleanup_completed=True)
                 record['validation_control'] = validation_control
@@ -245,7 +245,7 @@ def test(local_rank, args, *, control_group=None, native_group=None):
                 records.append(record)
                 print(json.dumps(record), flush=True)
                 continue
-            record = dict(rank=rank, world_size=world, tokens_per_rank=tokens, op_mode='full',
+            record = dict(rank=rank, world_size=world, tokens_per_rank=tokens, num_experts=e, num_topk=k, op_mode='full',
                           dispatch=dispatch_backend, combine=('native-urma-v0' if native else 'tilexr-urma-v0') if combine_urma else 'mte', rounds=args.tilexr_rounds,
                           mte_combine_reference='PASS' if combine_urma else 'NOT_RUN', urma_rows=sent_rows,
                           finite_output='PASS', repeated_output='PASS', expert_counts='PASS', cleanup_completed=True)

@@ -292,22 +292,11 @@ struct DispatchRouteSummary {
 constexpr uint32_t kDispatchChunkRows = kDispatchExpertChunkRows;
 constexpr uint32_t kDispatchSimtThreads = 256;
 constexpr uint32_t kDispatchSqReserve = 6;
-constexpr uint32_t kDispatchBatchesPerPeer = 3;
 __aicore__ constexpr uint32_t dispatch_send_lanes(uint32_t ranks, bool consumer_order) {
     return consumer_order and ranks < kNumAICores ? kNumAICores / ranks : 1;
 }
 __aicore__ constexpr uint32_t dispatch_warm_chunks(uint32_t prefix, uint32_t chunks) {
     return prefix >= 2 ? 0 : (chunks < 2 - prefix ? chunks : 2 - prefix);
-}
-__aicore__ constexpr uint32_t dispatch_wave0_experts(uint32_t local_experts, uint32_t num_first_wave_blocks, uint32_t num_tokens) {
-    const uint32_t want = num_tokens > BLOCK_M ? 1u : num_first_wave_blocks;
-    return want < local_experts ? want : local_experts;
-}
-__aicore__ constexpr uint32_t dispatch_bg1_end_expert(uint32_t local_experts, uint32_t wave0_experts) {
-    return wave0_experts + (local_experts - wave0_experts + 1u) / 2u;
-}
-__aicore__ constexpr uint32_t dispatch_expert_batch(uint32_t local_expert, uint32_t wave0_experts, uint32_t bg1_end) {
-    return local_expert < wave0_experts ? 0u : (local_expert < bg1_end ? 1u : 2u);
 }
 __aicore__ constexpr uint32_t dispatch_remote_peer_count(uint32_t ranks) {
     constexpr uint32_t kNode = 8;
@@ -329,6 +318,45 @@ __aicore__ constexpr uint32_t dispatch_rotated_peer(uint32_t idx, uint32_t rank,
     }
     return (rank + 1u + idx) % ranks;
 }
+// Both ends derive the same slot from the logical expert and its source-local row.
+// In a balanced stripe each source contributes BLOCK_M / ranks rows per M block.
+// Clamping the last stripe also covers a longer-than-average source segment.
+struct DispatchPlan {
+    uint32_t local, stripes, stripe_rows;
+    __aicore__ constexpr uint32_t count() const {
+        return stripe_rows == 0 ? (local + 1) / 2 : local * stripes;
+    }
+    __aicore__ constexpr uint32_t begin(uint32_t b) const {
+        return stripe_rows == 0 ? b * 2 : b / stripes;
+    }
+    __aicore__ constexpr uint32_t end(uint32_t b) const {
+        const uint32_t e = begin(b) + (stripe_rows == 0 ? 2u : 1u);
+        return e < local ? e : local;
+    }
+    __aicore__ constexpr uint32_t batch(uint32_t expert, uint32_t slot) const {
+        if (stripe_rows == 0) return expert / 2;
+        const uint32_t s = slot / stripe_rows;
+        return expert * stripes + (s < stripes ? s : stripes - 1);
+    }
+    __aicore__ constexpr uint32_t offset(uint32_t b) const {
+        return stripe_rows ? (b % stripes) * stripe_rows : 0u;
+    }
+    __aicore__ constexpr uint32_t rows(uint32_t b, uint32_t total) const {
+        const uint32_t n = total > offset(b) ? total - offset(b) : 0;
+        return stripe_rows && (b % stripes) + 1 < stripes && n > stripe_rows ? stripe_rows : n;
+    }
+};
+
+__aicore__ constexpr DispatchPlan dispatch_plan(const Config& config, uint32_t tokens) {
+    const uint32_t local = config.num_experts / config.num_ranks;
+    const uint64_t per_expert = (uint64_t{tokens} * config.num_topk + local - 1) / local;
+    if (per_expert <= BLOCK_M) return {local, 1, 0};
+    const uint32_t rows = 2 * BLOCK_M / config.num_ranks;
+    const uint32_t limit = (kNumFastSrcSlotsPerExpert + rows - 1) / rows;
+    const uint32_t stripes = static_cast<uint32_t>((per_expert + 2 * BLOCK_M - 1) / (2 * BLOCK_M));
+    return {local, stripes < limit ? stripes : limit, rows};
+}
+
 // A zero stride selects round-major source rows when every source count is equal.
 __aicore__ constexpr uint32_t dispatch_stripe_source(uint32_t row, uint32_t total, uint32_t ranks) {
     const uint32_t quota = BLOCK_M / ranks, per_source = total / ranks;

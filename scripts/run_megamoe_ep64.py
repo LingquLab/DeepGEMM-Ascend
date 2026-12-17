@@ -117,7 +117,7 @@ def launch(args, output, code):
                      Path(args.run_dir) / output.name / f'node{node:02d}')
             stages[node] = stage
             test = [args.python, 'tests/test_mega_moe.py', '--num-processes', str(args.num_processes),
-                    '--hidden', '5120', '--intermediate-hidden', '2304', '--num-experts', '384',
+                    '--hidden', '5120', '--intermediate-hidden', '2304', '--num-experts', str(args.num_experts),
                     '--num-topk', '6', '--num-shared-experts', '1', '--activation-clamp', '10',
                     '--routing', args.routing, '--low-latency', str(args.low_latency),
                     '--skip-baseline',
@@ -422,6 +422,7 @@ def main():
                         help='独立timer trace前的预热次数，默认10；不改变正式性能采样的10预热＋30轮')
     parser.add_argument('--hosts', nargs='+', default=HOSTS, help='node 0 (this machine) first, then SSH hosts')
     parser.add_argument('--num-processes', type=int, default=8, help='NPUs per node')
+    parser.add_argument('--num-experts', type=int, help='default: 192 for EP32 URMA Dispatch, 384 otherwise')
     parser.add_argument('--LL', dest='low_latency', type=int, choices=(0, 1), default=1,
                         help='1: low-latency (default); 0: regular path')
     parser.add_argument('--num-tokens', '--bs', nargs='+', type=int, default=[32, 64, 128, 256, 512, 1024])
@@ -467,6 +468,10 @@ def main():
     parser.add_argument('--tilexr-domain', type=int, default=40, help='TileXR起始通信域，默认40')
     parser.add_argument('--tilexr-rounds', type=int, default=3, help='TileXR复用校验轮数，默认3，至少3')
     args = parser.parse_args()
+    world = len(args.hosts) * args.num_processes
+    if args.num_experts is None:
+        from megamoe_tilexr import default_experts
+        args.num_experts = default_experts(world, args.comm_backend, args.dispatch_urma_write)
     if args.timer_warmups < 0:
         parser.error('--timer-warmups必须非负')
     if args.dispatch_urma_write and args.comm_backend != 'tilexr':
@@ -512,7 +517,7 @@ def main():
         print(f'Restricted EP64 test snapshot: clock-align={default_clock}, lead=200000 us', flush=True)
     if (len(set(args.hosts)) != len(args.hosts) or args.num_processes < 1 or args.timeout <= 0 or
             not 0 < args.port < 65536 or any(bs <= 0 or (args.low_latency and bs > 4096) for bs in args.num_tokens) or
-            384 % (len(args.hosts) * args.num_processes) or not Path(args.repo).is_absolute()):
+            args.num_experts < 6 or args.num_experts % world or not Path(args.repo).is_absolute()):
         parser.error('check host list, EP size, token count, port, timeout and absolute repo path')
     args.run_dir = str(Path(args.repo) / '.megamoe-runs')
     if deployed and os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') == '1':

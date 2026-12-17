@@ -32,6 +32,11 @@ enum class PhaseEvent : uint64_t {
     DispatchWqeBuild = 62,
     DispatchSqPublish = 63,
     DispatchDoorbell = 64,
+    DispatchBatch = 65,
+    DispatchReadyProbe = 66,
+    DispatchReadyHit = 67,
+    DispatchSourceReady = 68,
+    DispatchSendDone = 69,
 };
 
 constexpr uint64_t kPhaseTraceMagic = 0x44474d4d54524333ULL;

@@ -51,6 +51,7 @@ This is a correctness probe; it does not measure receive latency.
 `metadata_visibility_probe` checks 32 sequential rounds of a 256-thread SIMT
 publisher followed by an explicitly awaited Scalar/MTE2 consumer on one AIV.
 It uses one pointer launch argument, six adjacent experts and the production
-source stride. Scalar and MTE3 clearing are tested separately; a mismatch records
-both GM and UB masks. This establishes the basic publication/read/clear contract
+source stride. The load policies are 0=NOTALLOC_DROP, 1=NOTALLOC_KEEP and
+2=NORMAL_LAST_VICTIM, with identical Scalar clearing. Snapshots record GM
+values before any DMA, after the first read/clear, and at a UB mismatch. This establishes the basic publication/read/clear contract
 before testing concurrent lifetime changes. It is not a performance or EP64 proof.

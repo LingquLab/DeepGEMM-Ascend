@@ -36,7 +36,7 @@ int main(int argc, char** argv) {
         CHECK_ACL(aclrtLaunchKernelWithHostArgs(function, 1, stream, nullptr, &args, sizeof(args), nullptr, 0));
         CHECK_ACL(aclrtSynchronizeStream(stream));
         CHECK_ACL(aclrtMemcpy(host, sizeof(*host), allocation, sizeof(*host), ACL_MEMCPY_DEVICE_TO_HOST));
-        std::printf("%s{\"clear_mode\":%u,\"failures\":%llu,\"first_trial\":%llu,\"first_expert\":%llu,\"ub_mask\":%llu,\"gm_mask\":%llu,\"published_round\":%llu,\"before_clear_masks\":%llu,\"after_first_masks\":%llu,\"next_source1_before\":%llu,\"next_source1_after\":%llu}",
+        std::printf("%s{\"load_policy\":%u,\"failures\":%llu,\"first_trial\":%llu,\"first_expert\":%llu,\"ub_mask\":%llu,\"gm_mask\":%llu,\"published_round\":%llu,\"before_clear_masks\":%llu,\"after_first_masks\":%llu,\"next_source1_before\":%llu,\"next_source1_after\":%llu}",
             first ? "" : ",", mode, static_cast<unsigned long long>(host->result[0]),
             static_cast<unsigned long long>(host->result[1]), static_cast<unsigned long long>(host->result[2]),
             static_cast<unsigned long long>(host->result[3]), static_cast<unsigned long long>(host->result[4]),

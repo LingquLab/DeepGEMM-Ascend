@@ -126,6 +126,7 @@ constexpr PipeEvent<PIPE_MTE2, PIPE_V> kSentinelLoaded{4};
 constexpr PipeEvent<PIPE_V, PIPE_S> kSentinelChecked{5};
 constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> kTokenMetaUBEmpty{3};
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kTokenMetaFull{1};
+constexpr PipeEvent<PIPE_MTE2, PIPE_S> kRecvCheckFull{2};
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kTailProbeFull{3};
 constexpr uint32_t kSentinelStatusBytes = 256;
 constexpr uint32_t kSentinelHeaderBytes = 2 * kSentinelStatusBytes;
@@ -2120,6 +2121,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         (kConfig.num_input_sf_pairs * sizeof(int16_t)) % kNumUBAlignmentBytes == 0;
 #if DEEP_GEMM_DISPATCH_TILEXR
     constexpr bool kCanContiguousRecv = DEEP_GEMM_DISPATCH_CONTIGUOUS_RECV and kRunDispatch and
+        kWorkspace.dispatch_urma_write_peer_owner and kWorkspace.dispatch_urma_expert_segments and
+        kWorkspace.dispatch_urma_prioritize_epilogue and
         kLowLatency and kConfig.num_ranks == 64 and kConfig.num_experts == 384 and
         kConfig.num_topk == 6 and kConfig.hidden == 5120 and
         kConfig.num_max_tokens_per_rank == BLOCK_M and BLOCK_M == 8 * kNumAICores and
@@ -2127,16 +2130,20 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #else
     constexpr bool kCanContiguousRecv = false;
 #endif
-    constexpr uint32_t kPullUbRows = kCanContiguousRecv ? 8 : kNumPullStages + (kCanPackTwoRows ? 1 : 0);
-    static_assert(kCanContiguousRecv or not kCanPackTwoRows or kPullUbRows == kDispatchPackRowsPerSlot * kDispatchPackSlots);
+    constexpr uint32_t kPullUbRows = kNumPullStages + (kCanPackTwoRows ? 1 : 0);
+    static_assert(not kCanPackTwoRows or kPullUbRows == kDispatchPackRowsPerSlot * kDispatchPackSlots);
     constexpr ub_ptr<float8_e4m3_t> ub_pull_token(1, kConfig.hidden, ub_output_sf.offset(kNumEpilogueStages));
     constexpr ub_ptr<int16_t> ub_pull_sf(1, aligned(kConfig.num_input_sf_pairs * sizeof(int16_t), kNumUBAlignmentBytes) / sizeof(int16_t),
                                          ub_pull_token.offset(kPullUbRows));
 
     constexpr ub_ptr<int64_t> ub_offsets(1, kConfig.num_ranks, aligned(ub_pull_sf.offset(kPullUbRows), kNumUBAlignmentBytes));
+    // Two four-record metadata rows, plus two padded SO epoch rows. GM epoch slots have a 128B stride.
+    constexpr ub_ptr<uint64_t> ub_recv_metadata(2, 4, ub_offsets.offset(1));
+    constexpr ub_ptr<uint64_t> ub_recv_ready(2, kNumUBAlignmentBytes / sizeof(uint64_t), ub_recv_metadata.offset(1));
+    constexpr uint32_t recv_check_end = kCanContiguousRecv ? ub_recv_ready.offset(1) : ub_offsets.offset(1);
 
     // Progress stays separate; push and early reduction share only the optional stages
-    constexpr ub_ptr<uint32_t> ub_progress_delta(1, kNumUBAlignmentBytes / sizeof(uint32_t), aligned(ub_offsets.offset(1), kNumUBAlignmentBytes));
+    constexpr ub_ptr<uint32_t> ub_progress_delta(1, kNumUBAlignmentBytes / sizeof(uint32_t), aligned(recv_check_end, kNumUBAlignmentBytes));
     constexpr uint32_t writer_workspace = ub_progress_delta.offset(1);
     constexpr uint32_t comm_workspace_end = writer_workspace +
         (kWorkspace.dispatch_urma_write_batched ? urma::kDispatchWriteWorkspaceBytes : 0);
@@ -2399,54 +2406,71 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     records[row] = kWorkspace.fast_src_metadata.get_ptr(buffer,
                         active_bank * layout::kFastSrcMetadataBankElems + kConfig.get_src_metadata_idx(
                             pull.expert.local_expert_idx, source, row % 4, layout::kNumFastSrcSlotsPerExpert));
-                    metadata[row] = asc_load_dev(records[row]);
-                    if ((metadata[row] & layout::kRecordArrivalBit) == 0)
-                        return round;
-                    metadata[row] &= ~uint64_t{layout::kRecordArrivalBit};
                 }
                 uint64_t packets[2];
                 for (uint32_t group = 0; group < 2; ++group) {
                     const uint32_t source = 2 * core_idx + group;
                     packets[group] = source * kWorkspace.dispatch_packets_per_source + pull.grouped_segment_offsets[group];
-                    if (jetty.has_peer(source) and
-                            asc_load_dev(kWorkspace.dispatch_chunk_ready.get_ptr(buffer, packets[group])) != dispatch_epoch)
+                }
+                constexpr uint64_t record_stride = (kConfig.get_src_metadata_idx(0, 1, 0,
+                    layout::kNumFastSrcSlotsPerExpert) - kConfig.get_src_metadata_idx(0, 0, 0,
+                    layout::kNumFastSrcSlotsPerExpert)) * sizeof(uint64_t);
+                copy_gm_to_ub(ub_recv_metadata, records[0], 2, 4 * sizeof(uint64_t),
+                    record_stride, 4 * sizeof(uint64_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
+                copy_gm_to_ub(ub_recv_ready, kWorkspace.dispatch_chunk_ready.get_ptr(buffer, packets[0]),
+                    2, sizeof(uint64_t), (packets[1] - packets[0]) * kL2SectorBytes,
+                    kNumUBAlignmentBytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
+                notify<PIPE_MTE2, PIPE_S>(kRecvCheckFull);
+                wait<PIPE_MTE2, PIPE_S>(kRecvCheckFull);
+                for (uint32_t row = 0; row < 8; ++row) {
+                    metadata[row] = reinterpret_cast<__ubuf__ volatile uint64_t*>(ub_recv_metadata.ptr())[row];
+                    if ((metadata[row] & layout::kRecordArrivalBit) == 0)
+                        return round;
+                    metadata[row] &= ~uint64_t{layout::kRecordArrivalBit};
+                }
+                for (uint32_t group = 0; group < 2; ++group) {
+                    const uint64_t ready = *reinterpret_cast<__ubuf__ volatile uint64_t*>(ub_recv_ready[group].ptr());
+                    if (jetty.has_peer(2 * core_idx + group) and ready != dispatch_epoch)
                         return round;
                 }
                 asc_sync_data_barrier(DSB_DDR);
                 const uint64_t bulk_begin = trace.now();
-                for (uint32_t stage = 0; stage < kNumPullStages; ++stage)
-                    wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage);
-                for (uint32_t group = 0; group < 2; ++group) {
+                for (uint32_t row = 0; row < 8; ++row) {
+                    const uint32_t group = row / 4;
                     const uint32_t source = 2 * core_idx + group;
+                    const uint32_t stage = pull.stage_idx;
+                    wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage);
+                    __gm__ float8_e4m3_t* token_src;
+                    __gm__ int16_t* scale_src;
+                    auto cache = asc_load_l2_cache_mode::NOTALLOC_KEEP;
                     if (jetty.has_peer(source)) {
                         auto base = kWorkspace.dispatch_expert_inbox.get_ptr(buffer, packets[group] * kWorkspace.dispatch_packet_bytes);
-                        copy_gm_to_ub(ub_pull_token[group * 4], reinterpret_cast<__gm__ float8_e4m3_t*>(base),
-                            4, kConfig.hidden, kConfig.hidden, kConfig.hidden, asc_load_l2_cache_mode::NOTALLOC_DROP);
-                        copy_gm_to_ub(ub_pull_sf[group * 4], reinterpret_cast<__gm__ int16_t*>(
-                            base + layout::dispatch_zc_sf_offset(kConfig.hidden)), 4,
-                            kConfig.num_input_sf_pairs * sizeof(int16_t), layout::dispatch_zc_sf_stride(kConfig.hidden),
-                            ub_pull_sf.shape_n * sizeof(int16_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
+                        token_src = reinterpret_cast<__gm__ float8_e4m3_t*>(base +
+                            (row % 4) * kConfig.hidden);
+                        scale_src = reinterpret_cast<__gm__ int16_t*>(base + layout::dispatch_zc_sf_offset(kConfig.hidden) +
+                            (row % 4) * layout::dispatch_zc_sf_stride(kConfig.hidden));
+                        cache = asc_load_l2_cache_mode::NOTALLOC_DROP;
                     } else {
-                        // 自身token索引可能不连续，保留逐行读取；仍参加同一块计时和校验。
-                        for (uint32_t row = group * 4; row < (group + 1) * 4; ++row) {
-                            const uint32_t token = static_cast<uint32_t>(metadata[row]) / kConfig.num_topk;
-                            copy_gm_to_ub(ub_pull_token[row], kWorkspace.input.acts.data.get_ptr(buffer,
-                                static_cast<uint64_t>(token) * kConfig.hidden), kConfig.hidden);
-                            copy_gm_to_ub(ub_pull_sf[row].ptr(), kWorkspace.input.acts.sf.get_ptr(buffer,
-                                static_cast<uint64_t>(token) * kConfig.num_input_sf_pairs), 1,
-                                kConfig.num_input_sf_pairs, kConfig.num_input_sf_pairs * sizeof(int16_t));
-                        }
+                        // Intra-host peers use mapped MTE addresses; only the self offset is zero.
+                        const auto peer_base = layout::SymBuffer::map(buffer, source, ub_offsets.ptr());
+                        const uint32_t token = static_cast<uint32_t>(metadata[row]) / kConfig.num_topk;
+                        token_src = kWorkspace.input.acts.data.get_ptr(peer_base, uint64_t{token} * kConfig.hidden);
+                        scale_src = kWorkspace.input.acts.sf.get_ptr(peer_base, uint64_t{token} * kConfig.num_input_sf_pairs);
                     }
+                    copy_gm_to_ub(ub_pull_token[stage], token_src, kConfig.hidden, cache);
+                    copy_gm_to_ub(ub_pull_sf[stage].ptr(), scale_src, 1, kConfig.num_input_sf_pairs,
+                        kConfig.num_input_sf_pairs * sizeof(int16_t), cache);
+                    notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage);
+                    wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage);
+                    const uint64_t ring_row = kConfig.get_ring_m_idx(pull.pool_block_idx, first_row + row);
+                    copy_ub_to_gm(kWorkspace.routed.l1_acts.data.get_ptr(buffer, ring_row * kConfig.hidden),
+                        ub_pull_token[stage].ptr(), 1, kConfig.hidden, kConfig.hidden, kWriteThroughShare);
+                    copy_ub_to_gm(kWorkspace.routed.l1_acts.sf.get_ptr(buffer, ring_row * kConfig.num_input_sf_pairs),
+                        ub_pull_sf[stage].ptr(), 1, kConfig.num_input_sf_pairs,
+                        kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
+                    notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage);
+                    pull.stage_idx = (stage + 1) % kNumPullStages;
                 }
-                notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, 0);
-                wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, 0);
-                const uint64_t ring_row = kConfig.get_ring_m_idx(pull.pool_block_idx, first_row);
-                copy_ub_to_gm(kWorkspace.routed.l1_acts.data.get_ptr(buffer, ring_row * kConfig.hidden),
-                    ub_pull_token.ptr(), 8, kConfig.hidden, kConfig.hidden, kWriteThroughShare);
-                copy_ub_to_gm(kWorkspace.routed.l1_acts.sf.get_ptr(buffer, ring_row * kConfig.num_input_sf_pairs),
-                    ub_pull_sf.ptr(), 8, kConfig.num_input_sf_pairs,
-                    kConfig.num_input_sf_pairs * sizeof(int16_t), kWriteThroughShare);
-                notify<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
                 for (uint32_t row = 0; row < 8; ++row) {
                     const uint32_t source = 2 * core_idx + row / 4;
                     const uint32_t topk = static_cast<uint32_t>(metadata[row]);

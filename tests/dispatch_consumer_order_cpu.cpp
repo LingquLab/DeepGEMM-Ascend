@@ -47,6 +47,35 @@ static void check_workspace(uint32_t ranks, uint32_t experts) {
 }
 
 int main() {
+    // The production layout differs from the supplied single-card AoS fixture:
+    // SF is 160B and each SO epoch occupies its own 128B sector.
+    const l::Config recv_config{64, 384, 1, 256, 6, 5120, 2304};
+    const l::Workspace recv_workspace{recv_config, 0, true, true, 2, true, false, false, false, true,
+                                     true, true, true, true, true, true, true};
+    assert(recv_config.num_input_sf_pairs * sizeof(int16_t) == 160);
+    const uint64_t metadata_stride = recv_config.get_src_metadata_idx(0, 1, 0, l::kNumFastSrcSlotsPerExpert) -
+        recv_config.get_src_metadata_idx(0, 0, 0, l::kNumFastSrcSlotsPerExpert);
+    for (uint32_t core = 0; core < 32; ++core) {
+        for (uint32_t expert = 0; expert < 6; ++expert) {
+            const auto first = recv_config.get_src_metadata_idx(expert, 2 * core, 0, l::kNumFastSrcSlotsPerExpert);
+            const auto second = recv_config.get_src_metadata_idx(expert, 2 * core + 1, 0, l::kNumFastSrcSlotsPerExpert);
+            assert(second - first == metadata_stride);
+            for (uint32_t row = 0; row < 4; ++row) {
+                assert(recv_config.get_src_metadata_idx(expert, 2 * core, row, l::kNumFastSrcSlotsPerExpert) == first + row);
+                assert(recv_config.get_src_metadata_idx(expert, 2 * core + 1, row, l::kNumFastSrcSlotsPerExpert) == second + row);
+            }
+        }
+        const uint64_t span = recv_workspace.dispatch_packets_per_source;
+        for (uint64_t first_prefix : {uint64_t{0}, span - 1}) {
+            for (uint64_t second_prefix : {uint64_t{0}, span - 1}) {
+                const uint64_t a = 2 * core * span + first_prefix, b = (2 * core + 1) * span + second_prefix;
+                const uintptr_t pa = reinterpret_cast<uintptr_t>(recv_workspace.dispatch_chunk_ready.get_ptr(uint64_t{0}, a));
+                const uintptr_t pb = reinterpret_cast<uintptr_t>(recv_workspace.dispatch_chunk_ready.get_ptr(uint64_t{0}, b));
+                assert(b > a && pb - pa == (b - a) * deep_gemm::kL2SectorBytes);
+                assert(pb + sizeof(uint64_t) <= recv_workspace.dispatch_expert_descriptors.offset);
+            }
+        }
+    }
     // 逐核连续8行必须与原来的目标行映射一致，覆盖两个来源的4行且全块无重叠。
     std::vector<bool> grouped_seen(l::BLOCK_M);
     for (uint32_t core = 0; core < 32; ++core) {

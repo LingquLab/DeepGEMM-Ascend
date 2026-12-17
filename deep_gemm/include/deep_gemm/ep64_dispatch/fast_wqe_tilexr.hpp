@@ -136,11 +136,9 @@ __aicore__ inline void advance_fast_dispatch(
     };
 
     const auto ensure_space = [&](uint32_t needed_bb, bool need_cqe) __aicore__ {
-        if (pending_bb + needed_bb > kBatchBB or n_jobs >= kBatchBB)
-            flush_ub_jobs(false);
         const bool sq_full =
             state->head - state->start_head + needed_bb + layout::kDispatchSqReserve >= state->sq_depth or
-            state->completions - state->completed + (need_cqe ? 1u : 0u) >= state->cq_depth;
+            state->completions - state->completed + (need_cqe ? 2u : 1u) >= state->cq_depth;
         if (sq_full) {
             if (n_jobs > 0 and (jobs[n_jobs - 1].flag & kCompletion) == 0) {
                 jobs[n_jobs - 1].flag |= kOrderedFence | kCompletion;
@@ -149,6 +147,8 @@ __aicore__ inline void advance_fast_dispatch(
             flush_ub_jobs(true);
             jetty.commit();
             retire();
+        } else if (pending_bb + needed_bb > kBatchBB or n_jobs >= kBatchBB) {
+            flush_ub_jobs(false);
         }
         if (n_jobs == 0)
             jetty.begin_stage(state->head);

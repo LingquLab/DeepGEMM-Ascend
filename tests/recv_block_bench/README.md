@@ -48,9 +48,9 @@ stride and 128B epoch slots on one device. They demonstrate that indexing a 2×3
 The corrected layout uses two 1×32B stages and must return epoch 7 for both rows.
 This is a correctness probe; it does not measure receive latency.
 
-`metadata_visibility_probe` is a bounded correctness experiment with a concurrent
-SIMT producer and Scalar/MTE2 consumer on the two AIVs of one block. It tests
-32 rounds of six adjacent expert records with the production source stride,
-Scalar or MTE3 clearing, optional prior Scalar reads and three producer delays.
-It reports observations without asserting that either strategy fixes EP64.
-It does not measure performance or reset the device.
+`metadata_visibility_probe` checks 32 sequential rounds of a 256-thread SIMT
+publisher followed by an explicitly awaited Scalar/MTE2 consumer on one AIV.
+It uses one pointer launch argument, six adjacent experts and the production
+source stride. Scalar and MTE3 clearing are tested separately; a mismatch records
+both GM and UB masks. This establishes the basic publication/read/clear contract
+before testing concurrent lifetime changes. It is not a performance or EP64 proof.

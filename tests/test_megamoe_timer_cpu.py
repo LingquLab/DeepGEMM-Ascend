@@ -233,7 +233,7 @@ class TimerTests(unittest.TestCase):
     def test_native_dispatch_details_without_phase_buffer(self):
         raw = Raw()
         base = timer.DISPATCH_BASE + 63 * timer.DISPATCH_STRIDE
-        ids = [70, 72, 68, 38, 65, 62, 63, 64, 58, 69, 71, 73, 42, 67, 14, 75]
+        ids = [76, 70, 77, 72, 68, 38, 65, 62, 63, 64, 58, 69, 71, 73, 42, 67, 14, 75]
         raw.data[base] = len(ids)
         for i, event_id in enumerate(ids):
             t = 1100 + i * 100
@@ -258,6 +258,8 @@ class TimerTests(unittest.TestCase):
                 rows = {int(r['phase_id']): r for r in csv.DictReader(file) if r['phase_id']}
         self.assertEqual(set(rows), set(ids + [66]))
         self.assertEqual(rows[66]['lane'], 'AIV0')
+        self.assertEqual(rows[76]['family'], 'AIV_DISPATCH_SETUP')
+        self.assertEqual(rows[77]['family'], 'AIV_DISPATCH_RETIRE_PROBE')
         self.assertEqual(rows[64]['family'], 'AIV_DISPATCH_DOORBELL')
         self.assertEqual(rows[65]['peer'], '17')
         self.assertEqual(rows[65]['batch'], '2')

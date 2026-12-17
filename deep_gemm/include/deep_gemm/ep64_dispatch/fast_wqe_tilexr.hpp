@@ -7,7 +7,7 @@
 namespace deep_gemm::ep64_dispatch {
 
 struct DispatchCursor {
-    uint64_t retired_mask = 0;
+    uint64_t retired_mask = 0, probed_mask = 0;
     uint32_t batch = 0;
     uint32_t sent = 0; // Peer bits within the current core (at most two).
     bool done = false;
@@ -93,6 +93,23 @@ __aicore__ inline void advance_fast_dispatch(
         commit_dispatch(*active, state->head, state->completions, trace);
     };
 
+    // Retirement is monotonic within an epoch. Check it while AIV0 is
+    // staging routes, retaining the metadata hint path for mode 1.
+    const auto check_retired = [&](uint32_t peer, uint32_t batch) __aicore__ -> bool {
+        const auto bit = 1ULL << peer;
+        if (cursor.retired_mask & bit) return true;
+        const auto start = trace.now();
+        auto base = layout::SymBuffer::map(buffer, peer, offsets);
+        const bool hit = epoch == 1 || asc_load_dev(&kWorkspace.retired.get_ptr(base)->epoch) >= epoch - 1;
+        if (hit) cursor.retired_mask |= bit;
+        if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
+            if (!(cursor.probed_mask & bit) || hit)
+                trace.end(PhaseEvent::DispatchRetireProbe, start, batch, peer, hit);
+            cursor.probed_mask |= bit;
+        }
+        return hit;
+    };
+
     // Always finish a batch before advancing to the next. A delayed peer may
     // retry without re-posting any other peer already accepted in this batch.
     for (; cursor.batch < plan.count(); ++cursor.batch) {
@@ -104,6 +121,12 @@ __aicore__ inline void advance_fast_dispatch(
             if (cursor.sent & bit) continue;
             const uint32_t peer = layout::dispatch_rotated_peer(step, rank, ranks);
 
+#if DG_DISPATCH_RETIRE_MODE != 1
+            if (!check_retired(peer, batch)) {
+                pending = true;
+                continue;
+            }
+#endif
             const uint32_t expert = peer * plan.local + first;
             auto src = kWorkspace.dispatch_expert_source.get_ptr(buffer, expert);
             const bool pair = plan.end(batch) == first + 2;
@@ -127,15 +150,11 @@ __aicore__ inline void advance_fast_dispatch(
             const uint32_t prefix = asc_load_dev(&src->packet_prefix);
 #if DG_DISPATCH_RETIRE_MODE == 1
             if (prefix & layout::kPeerRetiredBit) cursor.retired_mask |= 1ULL << peer;
-#endif
-            if (!(cursor.retired_mask & (1ULL << peer))) {
-                auto base = layout::SymBuffer::map(buffer, peer, offsets);
-                if (asc_load_dev(&kWorkspace.retired.get_ptr(base)->epoch) < epoch - 1) {
-                    pending = true;
-                    continue;
-                }
-                cursor.retired_mask |= 1ULL << peer;
+            if (!check_retired(peer, batch)) {
+                pending = true;
+                continue;
             }
+#endif
             cursor.sent |= bit;
             const uint32_t n0 = asc_load_dev(&src->rows);
             const uint32_t rows = plan.rows(batch, n0 + (pair ? asc_load_dev(&next->rows) : 0u));
@@ -194,7 +213,12 @@ __aicore__ inline void advance_fast_dispatch(
                 const bool final = n == remaining;
                 const uint32_t data = (n + 1u) / 2u;
                 const uint32_t needed = data * 2 + static_cast<uint32_t>(final);
-                if (bb + needed > capacity) flush();
+                // Ring as soon as a full stage is copied to SQ. Each batch
+                // keeps its own ordered Ready. No extra CQE for a UB split.
+                if (bb + needed > capacity) {
+                    if (ranges[nr - 1].ready) publish();
+                    else flush();  // Do not expose a partial batch without a checkpoint.
+                }
                 auto& r = ranges[nr++];
                 const uint32_t from = plan.offset(batch) + sent;
                 r.inbox = inbox + uint64_t{(prefix & ~layout::kPeerRetiredBit) + from} * layout::dispatch_zc_row_stride(cfg.hidden);

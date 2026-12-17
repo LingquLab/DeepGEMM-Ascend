@@ -54,7 +54,7 @@ TileXR URMA Dispatch 默认使用 V3-B。多机启动器和测试入口在 EP32 
 
 标量核只准备行区间。256 线程 SIMT 每 16 个 lane 构造一条 WQE，直接读取路由并计算 X 和 SF 地址。两行合并为 4-SGE，单行尾部使用 2-SGE。每个非空 peer 批次以一条携带 SO、Fence 和 Completion 的 8B epoch WRITE 发布 Ready，槽号为 `src_rank * batch_count + batch`。空批不写 Ready。UB 分段不会增加 Ready。超长数据段必须提前回收 SQ 时，允许数据 WQE 带有序完成标志。
 
-首批立即敲门铃，后续批次连续构造并合并提交。队列水位或元数据未就绪时，先提交已有区间。每个核完成自己的全部发送提交后才进入 Pull 和后处理，无发送任务的核可以提前接收。接收侧观察当前 epoch 后再读 Inbox。Combine 复用同一 SQ，计数从 Dispatch 提交结束处开始。
+首批立即敲门铃，后续批次连续构造。当下一段放不进 UB 且当前段以 Ready 结束时，立即提交该段。队列水位或元数据未就绪时，先提交已有区间。每个核完成自己的全部发送提交后才进入 Pull 和后处理，无发送任务的核可以提前接收。接收侧观察当前 epoch 后再读 Inbox。Combine 复用同一 SQ，计数从 Dispatch 提交结束处开始。
 
 ### Phase trace
 
@@ -86,6 +86,8 @@ Perfetto 中查看 AIV1 的 `AIV_DISPATCH_WQE_BUILD`、`AIV_DISPATCH_SQ_PUBLISH`
 | 70 | DispatchSendBegin | 本核首次进入发送循环 | 核 / 批次数 / 初始 head | 0 |
 | 71 | DispatchRecvBegin | 本核首次尝试推进该 M 块 | M 块 / 0 / 0 | 0 |
 | 72 | DispatchSourceWait | 本地源 epoch 首次未命中到重试命中，可包含其他 peer 的工作 | 批次 / 目标 peer / 首专家 | 0 |
+| 76 | DispatchSetup | AIV1 启动偏移表 DMA 到队列和偏移表就绪 | 核 / rank 数 / FullMesh peer | 0 |
+| 77 | DispatchRetireProbe | 首次检查及重试命中，首轮本地直接通过 | 批次 / 目标 peer / 命中 | 0 |
 | 73 | DispatchRecordRetry | 路由记录首次未命中到重试命中，可包含其他工作 | M 块 / 源 peer / 源槽号 | 0 |
 
 在同一 rank 和 lane 上按 SQ head 区间关联 65、62、63、64，head 按无符号 32 位处理。门铃可以覆盖多个批次。比较首个 64 结束到最后一个 62 结束的时间和 66 的可见窗口。66 每个来源最多采 16 次，首次命中即停止，没有命中不能断言丢包。首次即命中只有上界，未命中后命中可给出观察区间。67 是消费者看到 Ready 的时刻。跨 rank 对齐需考虑校准误差。38 与 65 重叠，不能与内层耗时相加。

@@ -2197,6 +2197,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     const uint32_t num_shared_m_blocks = kHasSharedExperts ? ceil_div(num_tokens, BLOCK_M) : 0;
 
+#if DEEP_GEMM_DISPATCH_TILEXR
+    const auto setup_begin = trace.now();
+    // The independent offset DMA overlaps queue binding and peer-cache setup.
+    copy_gm_to_ub(ub_offsets.template ptr<uint8_t>(), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, kConfig.num_ranks * sizeof(int64_t), kConfig.num_ranks * sizeof(int64_t));
+    notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
+#endif
     notify_intra_block<PIPE_MTE3, 1, kNumEpilogueStages>(kLinear1Empty);
     notify_intra_block<PIPE_S, 1, kNumEpilogueStages>(kLinear2Empty);
     notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
@@ -2281,13 +2287,22 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     if constexpr (kLowLatency and not kSentinel)
         ub_ready_sentinel.ptr()[0] = ~uint64_t{0};
     asc_sync_data_barrier(DSB_UB);
+#if !DEEP_GEMM_DISPATCH_TILEXR
     copy_gm_to_ub(ub_offsets.template ptr<uint8_t>(), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, kConfig.num_ranks * sizeof(int64_t), kConfig.num_ranks * sizeof(int64_t));
     notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
+#endif
     wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
 
+#if DEEP_GEMM_DISPATCH_TILEXR
+    static_assert(kSentinel);
+    const uint64_t dispatch_epoch = current_epoch;
+    if constexpr (kRunDispatch && (kTrace || PhaseTrace<kTrace>::kTimer))
+        trace.end(PhaseEvent::DispatchSetup, setup_begin, core_idx, kConfig.num_ranks, mesh.mesh_peer);
+#else
     uint64_t dispatch_epoch = 0;
     if constexpr (kWorkspace.dispatch_urma_write_batched)
         dispatch_epoch = asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1;
+#endif
     const auto publish_block_progress = [&](layout::ProgressStage stage, uint32_t slot_idx) __aicore__ {
         const auto progress = kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(stage, slot_idx, core_idx % layout::kNumProgressShards, kWorkspace.num_max_progress_blocks));
         // FIX has retired; only the other stages need to follow MTE3 stores.

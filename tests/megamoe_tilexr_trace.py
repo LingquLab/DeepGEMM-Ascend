@@ -93,7 +93,7 @@ def export_trace(trace, path, mode, clock_alignment=None):
         forbidden.update((4, 5, 6, 7, 8, 11, 12, 18, 19, 21, 22, 24, 48, 49, 50, 51, 60))
     if mode in ('combine', 'no-dispatch', 'no-dispatch-combine'):
         forbidden.update((2, 3, 9, 10, 25, *range(27, 37), 37, 38, 41, 42, 44, 45, 46, 47,
-                          52, 53, 54, 55, 56, 57, 58, 59, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74))
+                          52, 53, 54, 55, 56, 57, 58, 59, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 76, 77))
     if mode in ('dispatch', 'no-combine', 'no-dispatch-combine'):
         forbidden.update((13, 14, 15, 16, 17, 26, 75))
     if events & forbidden:
@@ -104,4 +104,5 @@ def export_trace(trace, path, mode, clock_alignment=None):
                                      '68': 'DispatchSourceReady', '69': 'DispatchSendDone',
                                      '70': 'DispatchSendBegin', '71': 'DispatchRecvBegin',
                                      '72': 'DispatchSourceWait', '73': 'DispatchRecordRetry',
-                                     '74': 'DispatchMteWrite', '75': 'CombineDoorbell'})
+                                     '74': 'DispatchMteWrite', '75': 'CombineDoorbell',
+                                     '76': 'DispatchSetup', '77': 'DispatchRetireProbe'})

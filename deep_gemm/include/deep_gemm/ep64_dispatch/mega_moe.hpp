@@ -2207,7 +2207,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #endif
     const auto retire_urma = [&]() __aicore__ {
         comm::wait_until([&]() __aicore__ { return jetty.poll() == jetty_state->completions; },
-                         [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+                         [&]() __aicore__ {
+                             __asc_aicore::printf("MegaMoE retire_urma timeout: rank=%u core=%u head=%u chd=%u comp=%u cmpd=%u\n",
+                                                   rank_idx, core_idx, jetty_state->head, jetty_state->committed_head,
+                                                   jetty_state->completions, jetty_state->completed);
+                             comm::print_local_timeout(rank_idx);
+                         });
         jetty_state->start_head = jetty_state->head;
     };
     const auto submit_urma = [&]() __aicore__ {
@@ -3499,7 +3504,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }
         }
         return false;
-    }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+    }, [&]() __aicore__ {
+#if DEEP_GEMM_DISPATCH_TILEXR
+        __asc_aicore::printf("MegaMoE aiv1 timeout: rank=%u core=%u stg=%u done=%u head=%u chd=%u bg1=%u bg2=%u pblk=%u push=%u nrmb=%u mrdy=%u epi=%u\n",
+                              rank_idx, core_idx, static_cast<uint32_t>(dispatch.stage), static_cast<uint32_t>(dispatch.done),
+                              jetty_state->head, jetty_state->committed_head, dispatch.bg1_head, dispatch.bg2_head,
+                              pull.pool_block_idx, push.pool_block_idx, num_routed_m_blocks,
+                              static_cast<uint32_t>(metadata_ready), static_cast<uint32_t>(epi.phase));
+#endif
+        comm::print_local_timeout(rank_idx);
+    });
 #if DEEP_GEMM_DISPATCH_TILEXR
     const auto drain_begin = trace.now();
 #else
@@ -3546,7 +3560,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         comm::wait_until([&]() __aicore__ {
             advance_epilogue(true);
             return epi.phase == sched::BlockPhase::kDone;
-        }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+        }, [&]() __aicore__ {
+#if DEEP_GEMM_DISPATCH_TILEXR
+        __asc_aicore::printf("MegaMoE aiv1 timeout: rank=%u core=%u stg=%u done=%u head=%u chd=%u bg1=%u bg2=%u pblk=%u push=%u nrmb=%u mrdy=%u epi=%u\n",
+                              rank_idx, core_idx, static_cast<uint32_t>(dispatch.stage), static_cast<uint32_t>(dispatch.done),
+                              jetty_state->head, jetty_state->committed_head, dispatch.bg1_head, dispatch.bg2_head,
+                              pull.pool_block_idx, push.pool_block_idx, num_routed_m_blocks,
+                              static_cast<uint32_t>(metadata_ready), static_cast<uint32_t>(epi.phase));
+#endif
+        comm::print_local_timeout(rank_idx);
+    });
         return;
     }
 #if DEEP_GEMM_DISPATCH_TILEXR

@@ -142,6 +142,10 @@ __aicore__ inline void advance_fast_dispatch(
             state->head - state->start_head + needed_bb + layout::kDispatchSqReserve >= state->sq_depth or
             state->completions - state->completed + (need_cqe ? 1u : 0u) >= state->cq_depth;
         if (sq_full) {
+            if (n_jobs > 0 and (jobs[n_jobs - 1].flag & kCompletion) == 0) {
+                jobs[n_jobs - 1].flag |= kOrderedFence | kCompletion;
+                ++state->completions;
+            }
             flush_ub_jobs(true);
             jetty.commit();
             retire();

@@ -9,8 +9,8 @@
 TileXR main 提供peer-memory、远端基地址、URMA队列描述符及同域Host bootstrap。此入口只使用安装 SDK 的库与头文件，不依赖PR268、独立MegaMoE adapter的manifest或离线计算kernel；旧离线adapter测试入口已移除。
 
 - MTE两侧使用本仓的计算/通信实现，通信域提供的地址布局和偏移可能不同。应核对JIT参数、源码和二进制，不能仅凭kernel名字相同断言所有执行条件一致。
-- URMA的原生实现位于[`comm/urma.hpp`](../deep_gemm/include/deep_gemm/comm/urma.hpp)，TileXR队列适配位于[`combine_tilexr.hpp`](../deep_gemm/include/deep_gemm/ep64_dispatch/combine_tilexr.hpp)。两者均在DeepGEMM仓中，但不是同一个二进制或只换Host通信域的等价实现。
-- 使用[`csrc/backends/tilexr_dispatch.hpp`](../csrc/backends/tilexr_dispatch.hpp)提供的桥接时，SDK内部结构与Host扩展必须匹配。库文件存在、缓存存在或include路径正确，都不能单独证明某轮实际启动的binary；需要时保存launch/JIT证据。
+- URMA的原生实现位于[`comm/urma.hpp`](../deep_gemm/include/deep_gemm/comm/urma.hpp)，TileXR队列适配位于[`combine/tilexr_urma.hpp`](../deep_gemm/include/deep_gemm/combine/tilexr_urma.hpp)。两者均在DeepGEMM仓中，但不是同一个二进制或只换Host通信域的等价实现。
+- 使用[`csrc/backends/tilexr.hpp`](../csrc/backends/tilexr.hpp)提供的桥接时，SDK内部结构与Host扩展必须匹配。库文件存在、缓存存在或include路径正确，都不能单独证明某轮实际启动的binary；需要时保存launch/JIT证据。
 
 原生SymmBuffer依赖[`HCCLSymmetricBuffer`](../csrc/backends/hccl.hpp)的communicator、内存注册和rank graph。TileXR独立路径只传`RankInfo`，不创建Torch进程组；控制计数、barrier及错误交换使用[`TileXRHostControl`](../tests/megamoe_tilexr_control.py)。不为统一测试代码把原生控制改成TileXR，也不在TileXR外层无条件初始化HCCL。
 
@@ -31,13 +31,18 @@ TileXR main 提供peer-memory、远端基地址、URMA队列描述符及同域Ho
 
 原生持久化双Combine bank使用sentinel和退休状态。初始化应先清零再prime；阶段视图须指向下一活动bank和独立shared输出。随意在prime后整体清零、复用旧bank视图或忽略shared输出，会破坏协议。
 
-## URMA WRITE Dispatch
+## 通信域与 Combine 适配的边界
 
-该路径默认关闭，显式选择`--dispatch-urma-write`。它保留DeepGEMM的Dispatch打包、调度和融合计算，跨机通过TileXR提供的URMA队列发送；同机仍使用MTE。Combine根据显式策略走MTE或URMA。
+| 层次 | 本仓位置 |
+| --- | --- |
+| TileXR Host 域映射、队列描述查询 | [`csrc/backends/tilexr.hpp`](../csrc/backends/tilexr.hpp) |
+| TileXR 共用通道描述 | [`comm/tilexr_channel.hpp`](../deep_gemm/include/deep_gemm/comm/tilexr_channel.hpp) |
+| TileXR Combine 的 QP 选择、批次与完成计数 | [`combine/tilexr_urma.hpp`](../deep_gemm/include/deep_gemm/combine/tilexr_urma.hpp) |
+| 原生 URMA Combine | [`comm/urma.hpp`](../deep_gemm/include/deep_gemm/comm/urma.hpp) |
 
-当前桥接为Dispatch按peer分配QP，Combine使用从`world`开始的32个QP，避免两个阶段共享同一序列。WQE在UB组装，经MTE3发布到SQ后再敲门铃；完成/回收策略是适配的一部分，不能将初始化或输入大小当成有效传输完成证据。
+底层 WQE 构造、门铃及 CQ API 由 Dispatch/Combine 共用，复用 TileXR SDK 的 `tilexr/comm/udma/device/api.h`；本仓的 Combine 文件只适配该阶段的队列使用方式。
 
-在主指南的TileXR命令中增加`--dispatch-urma-write`，可选择`--op-mode full`或其他支持阶段。先小形状、timer/clock关闭，通过后再扩展。MTE Dispatch或仅URMA Combine通过不能替代URMA WRITE Dispatch校验；原生EP64使用不同的[专用入口](ep64-urma-dispatch.md)。
+Dispatch 使用本仓原生 MTE 实现。专用 URMA WRITE Dispatch kernel、布局、调度、writer 及其开关已移除。阶段 trace 通过原生 GM timer 投影导出，不再提供该专用 kernel 的细分事件。
 
 ## 按首错逐层定位
 

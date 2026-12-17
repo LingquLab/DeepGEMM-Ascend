@@ -10,12 +10,10 @@ def _is_power_of_two(value):
     return value > 0 and value & (value - 1) == 0
 
 
-def validate_topology(world, local_ranks, dispatch_urma):
+def validate_topology(world, local_ranks):
     """在创建通信域之前拒绝当前kernel不支持的拓扑。"""
     if not _is_power_of_two(world) or not 8 <= world < 256 or local_ranks != 8:
         raise ValueError('TileXR统一阶段入口需要每机8卡、rank数为2的幂且小于256')
-    if dispatch_urma and not local_ranks < world <= 64:
-        raise ValueError('TileXR URMA需要跨机且不超过64个peer-owner rank；单机EP8使用MTE')
 
 
 def tilexr_combine_port_policy(world, ports='auto'):
@@ -89,6 +87,7 @@ def verify_dispatch_modes(args, output):
             if (record['rank'] != rank or record['world_size'] != world or record['tokens_per_rank'] != tokens or
                     record['op_mode'] != args.op_mode or record['rounds'] != args.tilexr_rounds or not record['cleanup_completed'] or
                     record.get('validation_control') != ('hccl' if args.comm_backend == 'hccl' else 'tilexr-bootstrap') or
+                    record.get('dispatch') != ('native-mte' if args.comm_backend == 'hccl' else 'tilexr-mte') or
                     record.get('combine') != (('native-urma-v0' if args.comm_backend == 'hccl' else 'tilexr-urma-v0') if use_urma else 'mte')):
                 raise RuntimeError(f'TileXR裁剪结果来源不一致: {path}')
             if args.comm_backend == 'tilexr' and use_urma:
@@ -131,7 +130,7 @@ def verify_dispatch_modes(args, output):
                     raise RuntimeError(f'TileXR原生GM timer产物不完整: {path}')
             if getattr(args, 'dispatch_phase_trace', False):
                 trace = record.get('phase_trace') or {}
-                source = ('urma_device_phase' if args.dispatch_urma_write else 'native_gm_timer_projection')
+                source = 'native_gm_timer_projection'
                 trace_path = path.parent / 'phase-trace' / f'case{case_index:03d}_bs{tokens}' / f'rank{rank:04d}_dispatch_phase.npy'
                 if (trace.get('op_mode') != args.op_mode or trace.get('stage_exclusion') != 'PASS' or
                         trace.get('source') != source or

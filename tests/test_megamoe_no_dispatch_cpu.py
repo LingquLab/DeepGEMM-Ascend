@@ -29,16 +29,15 @@ class NoDispatchTests(unittest.TestCase):
             group=SimpleNamespace(rank=lambda: 0), num_max_tokens_per_rank=32,
             num_experts=384, num_topk=6, hidden=5120, intermediate_hidden=2304, num_shared_experts=1,
             _combine_urma_rows=object(), _union_sync_mode=0, _no_dispatch=None)
-        buffer.dispatch_urma_write = False
         y = SimpleNamespace(size=lambda _: 32)
         fp4 = object()
         scope['fp8_fp4_mega_moe'](y, None, None, buffer, y_fp4=fp4)
-        self.assertTrue(calls[-1][0][-5])
+        self.assertTrue(calls[-1][0][-4])
         self.assertIs(calls[-1][1]['y_fp4'], fp4)
         scope['fp8_fp4_mega_moe'](y, None, None, buffer, low_latency=False)
-        self.assertFalse(calls[-1][0][-5])
+        self.assertFalse(calls[-1][0][-4])
         scope['fp8_fp4_mega_moe'](y, None, None, buffer, low_latency=True, combine_urma=False)
-        self.assertFalse(calls[-1][0][-5])
+        self.assertFalse(calls[-1][0][-4])
 
     def test_new_allocation_initializes_hccl_before_peer_registration(self):
         source = Path(__file__).resolve().parents[1] / 'deep_gemm/mega/inference.py'
@@ -66,7 +65,6 @@ class NoDispatchTests(unittest.TestCase):
         owner = SimpleNamespace()
         scope['_urma_rank_hosts'] = lambda hosts: None
         scope['__init__'](owner, group, 384, 32, 6, 5120, 2304)
-        owner.dispatch_urma_write = owner._dispatch_urma_write
         self.assertLess(events.index('collective'), events.index('register'))
         self.assertEqual(events[:2], ['collective', 'sync'])
         events.clear()

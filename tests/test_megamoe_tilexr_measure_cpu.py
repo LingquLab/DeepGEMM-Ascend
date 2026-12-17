@@ -34,7 +34,7 @@ class MeasurementContract(unittest.TestCase):
                 'torch': torch, 'torch.distributed': torch.distributed, 'deep_gemm': deep_gemm,
                 'deep_gemm.mega.timer': timer}):
             timing.args = SimpleNamespace(op_mode='no-dispatch-combine', dispatch_phase_dir=Path(tmp),
-                dispatch_urma_write=False, timer_warmups=10, measure_timer=True, measure_combine=False)
+                timer_warmups=10, measure_timer=True, measure_combine=False)
             with patch('megamoe_tilexr_trace.export_native_trace', return_value={'source': 'native_gm_timer_projection'}):
                 result = timing.collect(0, None)
         self.assertIs(launches[0], temporary)

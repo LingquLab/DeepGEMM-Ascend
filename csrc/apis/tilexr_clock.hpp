@@ -26,6 +26,6 @@ static void register_tilexr_clock(py::module_& m) {
         }
         const c10::DeviceGuard guard(owner.buffer.device());
         return std::make_unique<SymmBuffer>(rank, peers, static_cast<int64_t>(bytes),
-            reinterpret_cast<uint64_t>(owner.tilexr_channels), owner.tilexr_include, 0);
+            owner.tilexr_include, 0);
     }, py::arg("owner"), py::arg("offset"), py::arg("bytes"), py::keep_alive<0, 1>());
 }

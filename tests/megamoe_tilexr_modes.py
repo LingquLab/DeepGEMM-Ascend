@@ -12,7 +12,7 @@ MODES = {
 }
 
 
-def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase_trace=None,
+def run_mode(domain, group, args, config, weights, shared_weights, tokens,
              *, native_timer=None, clock=None, warmup=True, measure_combine=False, replay=None):
     from contextlib import nullcontext
     import hashlib
@@ -48,10 +48,9 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
         deep_gemm._C.fp8_fp4_mega_moe(output, *weights, *shared_weights, stats, domain.handle,
             domain.handle.buffer_ptrs, rank, capacity, e, k, h, i, shared,
             (1, 1, 32), 'swiglu', clamp, True, None, None, True,
-            native_timer if which == mode else None, urma, 0, before, False,
-            phase_trace if which == mode else None, which)
+            native_timer if which == mode else None, urma, 0, before, False, which)
 
-    # collect窗口内输入不变；共享参考避免每个正式轮次重做full和大规模Gloo回收。
+    # collect窗口内输入不变；共享参考避免每个正式轮次重做full和重复控制交换。
     # 正确性三轮更换输入时不传replay，仍分别准备并精确校验。
     result = None
     # 独立正确性调用先触发JIT，再记录event；full准备始终在event之外。
@@ -118,8 +117,6 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
             state['count'].fill_(min(e // world, 32) * (1 << 24) + blocks)
             state['progress'][0, shared_blocks:shared_blocks + blocks, :, 0].fill_(8)
         stats = torch.zeros(e // world, dtype=torch.int32, device='npu')
-        if phase_trace is not None:
-            phase_trace.zero_()
         if native_timer is not None:
             native_timer.zero_()
         output = torch.full_like(reference, float('nan'))

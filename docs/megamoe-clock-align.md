@@ -58,8 +58,7 @@ JIT、输入准备、Host控制、clock校准、定时等待和正确性核对�
 | NPU stream event | 选中launch/API的设备stream区间 | 纯网络payload时间、整条程序墙钟耗时 |
 | 原生GM timer | kernel内实际记录的事件及等待 | 不经边界核对的独立算子耗时 |
 | Combine envelope | combine issue到输出同步的包络 | 单纯传输时间或独立DeepEP Combine API耗时 |
-| MTE phase | 原生GM timer事件投影 | 与URMA细分phase同粒度的硬件测量 |
-| URMA phase | 特定设备细分事件 | 所有网络传输的统一完成时间 |
+| 阶段 phase | 原生GM timer事件投影 | 网络传输的硬件完成时间 |
 
 保留每rank全部正式样本、timer/clock状态、端口配置、缓存策略及统计口径。汇总同一iteration的rank最大值或极差，不直接相减未校准的不同卡时钟，不把并行lane耗时相加，也不挑峰值或静默删除慢样本。
 

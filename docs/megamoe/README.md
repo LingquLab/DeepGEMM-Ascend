@@ -111,7 +111,7 @@ python3 tests/test_mega_moe.py "${common[@]}" \
 
 显式 `--urma-ports 6/6+2` 目前只被 CLI 的 `full/no-dispatch` 接受；不能直接复制到 `combine` 子阶段命令。EP8 的 TileXR Combine 使用 MTE，当前 URMA Combine 端口入口要求跨机且world大于8。full URMA 还会比较同一 TileXR 域中的 MTE Combine参考和发送行数。
 
-七种融合阶段、纯通信模拟输入及冻结重放的含义见[阶段与排障说明](../tilexr-dispatch.md)。需要 URMA WRITE Dispatch 时再显式增加 `--dispatch-urma-write`；它不属于以上 MTE Dispatch 的验证范围。
+七种融合阶段、纯通信模拟输入及冻结重放的含义见[阶段与排障说明](../tilexr-dispatch.md)。Dispatch 使用本仓 MTE 实现；URMA 仅用于 Combine。
 
 ## 5. 原生路径与 CLI 同名模式
 
@@ -132,7 +132,7 @@ python3 tests/test_mega_moe.py \
 
 改为 full URMA 时使用 `--combine-policy urma-v0 --urma-ports 6 --num-tokens 512`。不能用 `--skip-baseline` 后没有执行独立正确性检查的日志，替代原生 full 数值验收。
 
-**原生 CLI 的 `dispatch/combine/dispatch-combine/baseline` 仍是 DeepEP 分步路径。** 原生融合裁剪的 Dispatch/Combine 校验使用 [`NativeDomain`](../../tests/megamoe_domains.py) 与 [`run_mode`](../../tests/megamoe_tilexr_modes.py)；它们也用于阶段调试，但不能只将上一节命令的后端改成 `hccl` 就声称运行了原生融合裁剪。原生 URMA WRITE Dispatch 的专用EP64入口见[说明](../ep64-urma-dispatch.md)。
+**原生 CLI 的 `dispatch/combine/dispatch-combine/baseline` 仍是 DeepEP 分步路径。** 原生融合裁剪的 Dispatch/Combine 校验使用 [`NativeDomain`](../../tests/megamoe_domains.py) 与 [`run_mode`](../../tests/megamoe_tilexr_modes.py)；它们也用于阶段调试，但不能只将上一节命令的后端改成 `hccl` 就声称运行了原生融合裁剪。
 
 ## 6. 收集与判断结果
 

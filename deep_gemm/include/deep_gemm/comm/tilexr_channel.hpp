@@ -1,8 +1,8 @@
 #pragma once
 // Copyright (c) 2026, DeepGEMM Ascend contributors.
-// 临时TileXR适配通道描述；不是Hcomm ChannelEntity，队列和注册由TileXR持有。
+// TileXR Combine 通道描述；队列和注册由 TileXR 持有，DeepGEMM 借用至同步完成。
 #include <cstdint>
-namespace deep_gemm::ep64_dispatch {
+namespace deep_gemm::tilexr {
 struct TileXRChannel {
     uint64_t info;
     uint64_t remote_base;

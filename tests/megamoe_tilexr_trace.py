@@ -1,5 +1,5 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-"""导出URMA原始phase或MTE原生GM timer投影，分别验证被裁剪阶段缺席。"""
+"""导出原生 GM timer 的阶段事件投影，并验证被裁剪阶段缺席。"""
 import json
 from pathlib import Path
 
@@ -70,30 +70,3 @@ def _write_trace(array, path, mode, clock_alignment, **metadata):
                   aligned_clock_coordinates='rank0' if clock_alignment else None, **metadata)
     path.with_suffix('.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
     return result
-
-
-def export_trace(trace, path, mode, clock_alignment=None):
-    import numpy as np
-    array = trace.cpu().numpy()
-    capacity = array.shape[1] - 2
-    events = set()
-    for lane in array:
-        count, lost, start, stop, _, magic = map(int, lane[0, :6])
-        if magic != MAGIC or not 0 <= count <= capacity or stop < start or lost < 0:
-            raise AssertionError('phase trace头部或计数无效')
-        rows = lane[1:count + 1]
-        if np.any(rows[:, 1] < rows[:, 0]):
-            raise AssertionError('phase trace结束cycle早于开始cycle')
-        events.update(map(int, rows[:, 2]))
-    forbidden = set()
-    if mode in ('dispatch', 'combine', 'dispatch-combine'):
-        # 输入等待也属于GMM；20/23是所有模式共有的退休与通信排空。
-        forbidden.update((4, 5, 6, 7, 8, 11, 12, 18, 19, 21, 22, 24, 48, 49, 50, 51, 60))
-    if mode in ('combine', 'no-dispatch', 'no-dispatch-combine'):
-        forbidden.update((2, 3, 9, 10, 25, *range(27, 37), 37, 38, 41, 42, 44, 45, 46, 47,
-                          52, 53, 54, 55, 56, 57, 58, 59, 61))
-    if mode in ('dispatch', 'no-combine', 'no-dispatch-combine'):
-        forbidden.update((13, 14, 15, 16, 17, 26))
-    if events & forbidden:
-        raise AssertionError(f'phase trace含被裁剪阶段事件: {sorted(events & forbidden)}')
-    return _write_trace(array, path, mode, clock_alignment, source='urma_device_phase')

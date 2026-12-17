@@ -17,7 +17,7 @@
 #include <simt_api/common_functions.h>
 
 #if DEEP_GEMM_COMBINE_TILEXR
-#include <deep_gemm/ep64_dispatch/combine_tilexr.hpp>
+#include <deep_gemm/combine/tilexr_urma.hpp>
 #elif DEEP_GEMM_COMBINE_URMA
 #include <deep_gemm/comm/urma.hpp>
 #endif
@@ -1662,8 +1662,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     static_assert(kLowLatency and layout::supports_combine_urma(kConfig.num_ranks));
 #if DEEP_GEMM_COMBINE_TILEXR
     static_assert(kConfig.pod_union_sync == layout::PodUnionSync::kOff);
-    using JettyState = ep64_dispatch::tilexr_combine::State;
-    constexpr uint32_t kWqeBytes = ep64_dispatch::tilexr_combine::kWqeBytes;
+    using JettyState = tilexr::combine::State;
+    constexpr uint32_t kWqeBytes = tilexr::combine::kWqeBytes;
 #else
     using JettyState = urma::State<kConfig.num_ranks>;
     constexpr uint32_t kWqeBytes = urma::kNumWQEBBBytes;
@@ -1673,9 +1673,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     static_assert(wqe_addr + (kCombineWqeRows + 1) * kWqeBytes <= UBSizeBytes);
     auto jetty_state = reinterpret_cast<__ubuf__ JettyState*>(static_cast<uint64_t>(jetty_state_addr));
 #if DEEP_GEMM_COMBINE_TILEXR
-    ep64_dispatch::tilexr_combine::Jetty jetty(
+    tilexr::combine::Jetty jetty(
         jetty_state, ub_ptr<uint8_t>(1, 1, wqe_addr).ptr(),
-        reinterpret_cast<__gm__ ep64_dispatch::TileXRChannel*>(urma_channels), rank_idx, core_idx,
+        reinterpret_cast<__gm__ tilexr::TileXRChannel*>(urma_channels), rank_idx, core_idx,
         kConfig.num_ranks, DEEP_GEMM_COMBINE_URMA_PORT_MODE);
 #else
     static_assert(aligned(static_cast<uint32_t>(sizeof(JettyState)), kDataBlockBytes) <= layout::kJettyCacheBytesPerCore);

@@ -37,10 +37,8 @@ TileXR阶段选择如下；`baseline`是独立的DeepEP非融合路径，不属�
 | Combine策略 | `auto`保留原选择，`mte`固定MTE，`urma-v0`固定无POD Union的URMA V0 |
 | TileXR URMA Combine | 跨机，8<world≤64；EP8使用MTE |
 | `--urma-ports` | `auto/6/6+2`；显式6/6+2要求`full/no-dispatch`和`urma-v0`，EP16的auto选择6口 |
-| TileXR URMA WRITE Dispatch | 显式`--dispatch-urma-write`，跨机且world≤64；不由MTE Dispatch通过推断 |
-| 原生 URMA WRITE Dispatch | 专用原生EP64入口；普通集群launcher仅接受TileXR的Dispatch开关 |
 | clock | 默认关闭；TileXR融合阶段仅`at-first`；`every`入口禁用，不启用、不测试 |
-| timer/phase | 可选，先以关闭状态跑通；MTE phase为原生timer投影，URMA phase粒度不同 |
+| timer/phase | 可选，先以关闭状态跑通；阶段phase统一由原生GM timer投影导出 |
 | TileXR RMSNorm/FP32/profile-timer | 当前统一入口拒绝；不从原生能力推断支持 |
 | POD Union/V5 | TileXR统一阶段入口尚未支持原策略选中的Union，不静默改为URMA V0 |
 
@@ -61,7 +59,9 @@ TileXR阶段选择如下；`baseline`是独立的DeepEP非融合路径，不属�
 
 以上是兼容修正版SDK下8P九个和16P八个后端配置的有限功能覆盖，来自不同窗口，不能替代原样TileXR main的复测，也不能替代完整七模式、六BS、ABBA、性能、故障恢复或长稳验收。当前原样main在P257上的UDMA加载器因缺少`RaCtxQpBind/Unbind`返回`-7`，URMA数据面仍受此初始化条件阻塞；MTE独立核验。其他模型、路由、端口、timer/clock组合和更大规模需在目标环境重新验证。历史HCCL/AICPU间歇失败不能因后来单次通过就认定根治。
 
-切换为原样TileXR main后，已重新核验上述8P九个后端配置及16P原生四项，每项三轮通过；TileXR full MTE的BS32、BS256逐rank输出指纹与本轮原生结果一致。16P TileXR的full MTE BS32和仅Dispatch MTE BS128仍等待两机同时空闲，不能将先前兼容修正版的通过算作本轮main验证。
+切换为原样TileXR main后、删除专用WRITE Dispatch前，已重新核验上述8P九个配置及16P六个配置（原生四项、TileXR MTE两项），每项三轮通过；TileXR full MTE的逐rank输出指纹与同轮原生结果一致。TileXR两项URMA仍因上述加载器条件阻塞。删除与目录迁移后的验证需单独记录，不能用这批结果替代。
+
+删除专用WRITE Dispatch并迁移目录后，67项CPU回归、Host扩展重编译通过；上述8P九个配置已用新扩展重新完成三轮校验，TileXR full MTE输出指纹与同轮原生逐rank一致。迁移后的TileXR Combine完成16P实例形状的Bisheng编译和链接；该检查不启动NPU，不能替代URMA数据面验证。本次整改未重新运行16P数据面。
 
 ## 正确性与计时
 

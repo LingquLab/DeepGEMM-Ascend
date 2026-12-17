@@ -131,8 +131,6 @@ def launch(args, output, code):
                          '--tilexr-rounds', str(args.tilexr_rounds), '--skip-prof']
                 if args.tilexr_source:
                     test += ['--tilexr-source', str(args.tilexr_source)]
-                if args.dispatch_urma_write:
-                    test.append('--dispatch-urma-write')
                 if args.dispatch_phase_trace:
                     test += ['--dispatch-phase-dir', str(stage / 'phase-trace')]
             if args.urma_ports != 'auto':
@@ -460,10 +458,8 @@ def main():
         parser.set_defaults(clock_align=default_clock)
     parser.add_argument('--comm-backend', choices=('hccl', 'tilexr'), default='hccl',
                         help='通信域后端，默认hccl；tilexr使用TileXR memory domain运行完整融合算子')
-    parser.add_argument('--dispatch-urma-write', action='store_true',
-                        help='默认关闭；TileXR改用URMA WRITE Dispatch；不传时使用原生MTE kernel与TileXR memory domain')
     parser.add_argument('--dispatch-phase-trace', action='store_true',
-                        help='默认关闭；TileXR七模式独立phase捕获：URMA为设备细分事件，MTE为原生GM timer投影；不计入正式采样')
+                        help='默认关闭；TileXR七模式独立phase捕获：导出原生GM timer事件投影；不计入正式采样')
     parser.add_argument('--tilexr-source', type=Path, help='可选 TileXR main 源码绝对路径，仅保留旧命令兼容；运行使用安装 SDK')
     parser.add_argument('--tilexr-install', type=Path, help='与当前候选头文件匹配的TileXR安装绝对路径')
     parser.add_argument('--tilexr-domain', type=int, default=40, help='TileXR起始通信域，默认40')
@@ -471,15 +467,13 @@ def main():
     args = parser.parse_args()
     if args.timer_warmups < 0:
         parser.error('--timer-warmups必须非负')
-    if args.dispatch_urma_write and args.comm_backend != 'tilexr':
-        parser.error('此launcher的--dispatch-urma-write仅支持TileXR')
     if args.dispatch_phase_trace and args.comm_backend != 'tilexr':
         parser.error('--dispatch-phase-trace需要TileXR后端')
     if args.comm_backend == 'tilexr':
         from megamoe_tilexr_modes import MODES
         from megamoe_tilexr import validate_topology
         try:
-            validate_topology(len(args.hosts) * args.num_processes, args.num_processes, args.dispatch_urma_write)
+            validate_topology(len(args.hosts) * args.num_processes, args.num_processes)
         except ValueError as error:
             parser.error(str(error))
         modes = MODES

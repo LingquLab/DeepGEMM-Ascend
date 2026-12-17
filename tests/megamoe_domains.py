@@ -1,5 +1,5 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-"""同一原生MTE kernel的两种workspace owner；URMA Dispatch仍使用独立实现。"""
+"""原生与 TileXR 工作区 owner；均使用本仓 MegaMoE kernel。"""
 import ctypes as ct
 
 
@@ -14,14 +14,14 @@ def close_after_error(domain, error):
         error.resources = domain
 
 
-def workspace_layout(group, config, allocation_capacity=0, *, dispatch=False):
+def workspace_layout(group, config, allocation_capacity=0):
     """与原入口共享最大批次容量，保留各case自己的布局配置及progress跨度。"""
     import deep_gemm
     e, capacity, k, h, i, shared = config
     allocation_capacity = max(capacity, allocation_capacity)
     def layout(tokens):
         return deep_gemm._C.get_symm_buffer_size_for_mega_moe(
-            group.size(), e, tokens, k, h, i, 'fp8xfp4', 'swiglu', shared, 0, dispatch)
+            group.size(), e, tokens, k, h, i, 'fp8xfp4', 'swiglu', shared, 0)
     size, prime = layout(allocation_capacity)
     return size, layout(capacity)[1], prime, allocation_capacity
 
@@ -32,7 +32,7 @@ class MteDomain:
         import torch
         import deep_gemm
         if combine_urma:
-            raise ValueError('普通TileXR MTE域不提供URMA队列，请使用 --dispatch-urma-write')
+            raise ValueError('普通 TileXR MTE 域不提供 URMA 队列，请使用 URMA Combine 域')
         self.group, self.combine_urma = group, False
         self.handle = self.buffer = self.clock = self.mailboxes = self.control = None
         self.comm = ct.c_void_p()
@@ -52,7 +52,7 @@ class MteDomain:
             from megamoe_tilexr_control import TileXRHostControl
             self.control = TileXRHostControl(self)
             peers = deep_gemm._C._tilexr_mte_domain(self.library._handle, self.comm.value, self.bytes, group.rank())
-            self.handle = deep_gemm._C._tilexr_dispatch_buffer(group.rank(), peers, self.bytes, 0, '', 0)
+            self.handle = deep_gemm._C._tilexr_buffer(group.rank(), peers, self.bytes, '', 0)
             prime(self.handle)
             self.buffer = self.handle.buffer
             if clock_align:

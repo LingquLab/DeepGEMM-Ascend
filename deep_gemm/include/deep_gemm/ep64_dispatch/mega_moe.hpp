@@ -2504,8 +2504,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         static_cast<uint32_t>(metadata[row] >> 32));
                     asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, pool_row),
                         static_cast<uint32_t>(kConfig.get_combine_m_idx(topk % kConfig.num_topk, topk / kConfig.num_topk)) | (source << 24));
-                    asc_store_dev(records[row], uint64_t{0});
                 }
+                // Clear only the consumed 32B half of each source/expert row.
+                // Adjacent experts may still be published by SIMT in the same
+                // sector; keep their records outside this DMA's write range.
+                for (uint32_t row = 0; row < 8; ++row)
+                    reinterpret_cast<__ubuf__ volatile uint64_t*>(ub_recv_metadata.ptr())[row] = 0;
+                asc_sync_data_barrier(DSB_UB);
+                copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(records[0]), ub_recv_metadata.ptr(),
+                    2, 4 * sizeof(uint64_t), record_stride, kWriteThroughShare);
+                // publish_block_progress drains MTE3 before this UB is reused.
                 trace.end(PhaseEvent::DispatchIssue, bulk_begin, pull.pool_block_idx,
                           pull.expert.local_expert_idx, 8);
                 round.rows += 8;

@@ -11,7 +11,7 @@
 - 需要 CANN 9.3、torch/torch_npu、支持 C++20 `<format>` 的编译器，以及 Deep-JIT 的构建依赖。已用 Python 3.12、torch/torch_npu 2.12 和 CANN 9.3 P257 做过功能抽样；版本名相同仍需核对实际加载库。
 - 本仓源码测试使用 `import deep_gemm`；POD wheel 使用 `deep_gemm_pod`，按 POD 指南接入模型，不混用两套包的安装方式。
 - 源码包导入可能需要兼容的 TileLang。原生 `full` 的 DeepEP 独立参考还需要提供 `EPBuffer` 的 DeepEP-Ascend；仅装同名 `deep_ep` 包不代表接口兼容。
-- TileXR 路径使用 [TileXR main](https://github.com/LingquLab/TileXR/tree/main) 的核心 SDK，不依赖 PR268 或独立 MegaMoE adapter。只需提供安装目录 `--tilexr-install`，JIT 从其 `include/` 读取 Device API；`--tilexr-source` 仅为旧命令兼容保留。升级 SDK 后重新核对 Host 接口与布局，不能只替换一个动态库。
+- TileXR 路径使用 [TileXR main](https://github.com/LingquLab/TileXR/tree/main) 的核心 SDK，不依赖 PR268 或独立 MegaMoE adapter。只需提供安装目录 `--tilexr-install`，JIT 从其 `include/` 读取 Device API；`--tilexr-source` 仅为旧命令兼容保留。当前验证基线为合入 PR279 后的 [main `2fc73dd`](https://github.com/LingquLab/TileXR/commit/2fc73dd7092f50abd35ef29c0dab6368c7768152)。升级 SDK 后重新核对 Host 接口与布局，不能只替换一个动态库。
 
 在任务专属 checkout 中准备开发构建。`develop.sh` 会重建该 checkout 的 `build/` 和 `dist/`：
 
@@ -147,7 +147,7 @@ TileXR 七模式记录通常写为 `rankXXXX_tilexr_dispatch.json`。full检查�
 | 首个失败边界 | 优先核对 |
 | --- | --- |
 | `import deep_gemm` 或 Host 扩展加载失败 | Python ABI、torch/torch_npu、C++标准库、实际 `_C` 路径与源码提交 |
-| TileXR 初始化 `-7` 且缺少 Bind/Unbind | 核对 main 的加载器与 CANN 导出。当前 P257 上原样 main 仍有此阻塞，不能将兼容修正版的通过记为 main 通过；MTE memory domain 可独立验证 |
+| TileXR 初始化 `-7` 且缺少 Bind/Unbind | 核对实际SDK与CANN库。main自PR279起移除UDMA未使用接口的加载依赖；更早的SDK可能因此返回-7，应更新并重新核验 |
 | `RaInit=328002` | 同进程 RA 已有 owner；独立 TileXR 不应先运行 HCCL，共存场景才显式配置SDK的RA附着模式 |
 | RootInfo/EID/端口选择失败 | 节点自己的文件、device映射、拓扑、6口/2口选择和SDK实际读取路径 |
 | HCCL/AICPU `RunAicpuEpMemTableInit` 失败 | 完整CANN环境、AICPU包及实际库匹配；保存首个plog，不只延长超时或盲目重试 |

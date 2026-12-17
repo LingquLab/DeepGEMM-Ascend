@@ -46,7 +46,7 @@ Dispatch 使用本仓原生 MTE 实现。专用 URMA WRITE Dispatch kernel、布
 
 ## 按首错逐层定位
 
-1. **加载与ABI。** 保存实际`_C`、`libtile-comm.so`、CANN Host库与AICPU包路径/哈希。当前原样main对未使用`RaCtxQpBind/Unbind`的强制加载仍会让P257返回`-7`。这个UDMA初始化阻塞发生在数据kernel启动前，不代表MTE memory domain失败；不能将带补丁的SDK记为main，也不能无条件忽略缺失接口或单独混换`libra.so`。
+1. **加载与ABI。** 保存实际`_C`、`libtile-comm.so`、CANN Host库与AICPU包路径/哈希。早期main强制加载UDMA未使用的`RaCtxQpBind/Unbind`，在P257返回`-7`；PR279已移除这个依赖。当前验证基线`2fc73dd`的原样SDK在两机加载检查通过。加载成功不代表数据面通过，不能无条件忽略其他缺失接口或单独混换`libra.so`。
 2. **RA所有权。** `RaInit=328002`表示已初始化。独立TileXR不先启动HCCL；明确共存时才按SDK接口显式启用`TILEXR_UDMA_ATTACH_EXISTING_RA=1`，核对全rank附着状态一致，且不由附着方释放已有RA。
 3. **RootInfo和路由。** 使用本节点文件，检查device映射、EID、topology和端口宽度。默认文件不存在与不匹配的节点文件都应保留首错，不手工拼地址绕过检查。
 4. **Host控制。** `HostAllGatherTimeout`通过Host TCP交换CPU数据。各rank顺序和单rank字节宽度必须一致；单rank异常可能造成其他rank的次生超时，不能将最后一个错误当作首因。

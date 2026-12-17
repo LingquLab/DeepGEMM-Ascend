@@ -1182,24 +1182,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                         }
                     }
                     if (wait_for_inputs) {
-                        comm::wait_until([&]() __aicore__ {
-                            if (comm::is_block_ready<kWorkspace>(buffer, input_stage, input_slot, expected))
-                                return true;
-                            comm::backoff();
-                            return false;
-                        }, [&]() __aicore__ {
-                            comm::print_local_timeout(rank_idx);
-                            if (core_idx == 0 or core_idx == 4 or core_idx == 31) {
-                                uint32_t shards[layout::kNumProgressShards];
-                                for (uint32_t shard = 0; shard < layout::kNumProgressShards; ++shard)
-                                    shards[shard] = asc_load_dev(kWorkspace.progress.blocks.get_ptr(buffer,
-                                        kConfig.get_progress_idx(input_stage, input_slot, shard, kWorkspace.num_max_progress_blocks)));
-                                __asc_aicore::printf("MegaMoE compute wait: rank=%u core=%u phase=%u task=%u block=%u stage=%u slot=%u expected=%u issued=%u p0=%u p1=%u p2=%u p3=%u\n",
-                                    rank_idx, core_idx, static_cast<uint32_t>(block_phase), task_idx, pool_block_idx,
-                                    static_cast<uint32_t>(input_stage), input_slot, expected, num_issued_gemms,
-                                    shards[0], shards[1], shards[2], shards[3]);
-                            }
-                        });
+                        comm::wait_for_block<kWorkspace>(buffer, rank_idx, input_stage, input_slot, expected);
                         if constexpr (kTrace and kLowLatency and kWorkspace.dispatch_urma_prioritize_epilogue) {
                             if (is_linear1)
                                 trace.end(PhaseEvent::DispatchInputWait, wait_begin, task_idx, pool_block_idx, task_detail);
@@ -2221,12 +2204,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     DispatchCursor dispatch{core_idx};
     const auto retire_urma = [&]() __aicore__ {
         comm::wait_until([&]() __aicore__ { return jetty.poll() == jetty_state->completions; },
-                         [&]() __aicore__ {
-            comm::print_local_timeout(rank_idx);
-            __asc_aicore::printf("MegaMoE recv retire: rank=%u core=%u head=%u start=%u completed=%u expected=%u\n",
-                rank_idx, core_idx, jetty_state->head, jetty_state->start_head,
-                jetty_state->completed, jetty_state->completions);
-        });
+                         [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
         jetty_state->start_head = jetty_state->head;
     };
     const auto submit_urma = [&](bool signal = false) __aicore__ {
@@ -2439,12 +2417,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 constexpr uint64_t record_stride = (kConfig.get_src_metadata_idx(0, 1, 0,
                     layout::kNumFastSrcSlotsPerExpert) - kConfig.get_src_metadata_idx(0, 0, 0,
                     layout::kNumFastSrcSlotsPerExpert)) * sizeof(uint64_t);
+                // SIMT route records can be dirty in L2. DROP may discard an
+                // adjacent expert's records in the same cache line while polling.
                 copy_gm_to_ub(ub_recv_metadata, reinterpret_cast<__gm__ uint8_t*>(records[0]), 2, 4 * sizeof(uint64_t),
-                    record_stride, 4 * sizeof(uint64_t), asc_load_l2_cache_mode::NOTALLOC_DROP);
+                    record_stride, 4 * sizeof(uint64_t), asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
                 copy_gm_to_ub(ub_recv_ready, reinterpret_cast<__gm__ uint8_t*>(
                     kWorkspace.dispatch_chunk_ready.get_ptr(buffer, packets[0])),
                     2, sizeof(uint64_t), (packets[1] - packets[0]) * kL2SectorBytes,
-                    kNumUBAlignmentBytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
+                    kNumUBAlignmentBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
                 notify<PIPE_MTE2, PIPE_S>(kRecvCheckFull);
                 wait<PIPE_MTE2, PIPE_S>(kRecvCheckFull);
                 for (uint32_t row = 0; row < 8; ++row) {
@@ -2504,16 +2484,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         static_cast<uint32_t>(metadata[row] >> 32));
                     asc_store_dev(kWorkspace.routed.src_metadata.get_ptr(buffer, pool_row),
                         static_cast<uint32_t>(kConfig.get_combine_m_idx(topk % kConfig.num_topk, topk / kConfig.num_topk)) | (source << 24));
+                    asc_store_dev(records[row], uint64_t{0});
                 }
-                // Clear only the consumed 32B half of each source/expert row.
-                // Adjacent experts may still be published by SIMT in the same
-                // sector; keep their records outside this DMA's write range.
-                for (uint32_t row = 0; row < 8; ++row)
-                    reinterpret_cast<__ubuf__ volatile uint64_t*>(ub_recv_metadata.ptr())[row] = 0;
-                asc_sync_data_barrier(DSB_UB);
-                copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(records[0]), ub_recv_metadata.ptr(),
-                    2, 4 * sizeof(uint64_t), record_stride, kWriteThroughShare);
-                // publish_block_progress drains MTE3 before this UB is reused.
                 trace.end(PhaseEvent::DispatchIssue, bulk_begin, pull.pool_block_idx,
                           pull.expert.local_expert_idx, 8);
                 round.rows += 8;
@@ -3629,51 +3601,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }
         }
         return false;
-    }, [&]() __aicore__ {
-        comm::print_local_timeout(rank_idx);
-#if DEEP_GEMM_DISPATCH_TILEXR
-        if (core_idx == 0 or core_idx == 4 or core_idx == 31) {
-            __asc_aicore::printf("MegaMoE recv state: rank=%u core=%u block=%u row=%u valid=%u expert=%u contiguous=%u stage=%u dispatch=%u metadata=%u blocks=%u epilogue=%u push=%u delta=%u\n",
-                rank_idx, core_idx, pull.pool_block_idx, pull.m_idx_in_block, pull.valid_m,
-                pull.expert.local_expert_idx, static_cast<uint32_t>(pull.contiguous), pull.stage_idx,
-                static_cast<uint32_t>(dispatch.done), static_cast<uint32_t>(metadata_ready), num_routed_m_blocks,
-                static_cast<uint32_t>(epi.phase), push.pool_block_idx, ub_progress_delta.ptr()[0]);
-            __asc_aicore::printf("MegaMoE recv credit: rank=%u core=%u phase=%u task=%u row=%u issued=%u completed=%u\n",
-                rank_idx, core_idx, static_cast<uint32_t>(epi.phase), epi.task_idx, epi.m_idx_in_block,
-                asc_load_dev(num_issued_gemms_ptr), epi.num_completed_gemms);
-            for (uint32_t stage = 0; stage < 3; ++stage) {
-                uint32_t shards[layout::kNumProgressShards];
-                for (uint32_t shard = 0; shard < layout::kNumProgressShards; ++shard)
-                    shards[shard] = asc_load_dev(kWorkspace.progress.blocks.get_ptr(buffer,
-                        kConfig.get_progress_idx(static_cast<layout::ProgressStage>(stage), num_shared_m_blocks,
-                            shard, kWorkspace.num_max_progress_blocks)));
-                __asc_aicore::printf("MegaMoE recv progress: rank=%u core=%u stage=%u block=0 p0=%u p1=%u p2=%u p3=%u\n",
-                    rank_idx, core_idx, stage, shards[0], shards[1], shards[2], shards[3]);
-            }
-            if constexpr (kCanContiguousRecv) {
-                if (pull.contiguous and pull.valid_m != 0 and pull.expert.local_expert_idx < kConfig.num_experts / kConfig.num_ranks) {
-                    uint32_t gm_mask = 0, ub_mask = 0;
-                    for (uint32_t row = 0; row < 8; ++row) {
-                        auto record = kWorkspace.fast_src_metadata.get_ptr(buffer,
-                            active_bank * layout::kFastSrcMetadataBankElems + kConfig.get_src_metadata_idx(
-                                pull.expert.local_expert_idx, 2 * core_idx + row / 4, row % 4, layout::kNumFastSrcSlotsPerExpert));
-                        gm_mask |= ((asc_load_dev(record) & layout::kRecordArrivalBit) != 0) << row;
-                        ub_mask |= ((reinterpret_cast<__ubuf__ volatile uint64_t*>(ub_recv_metadata.ptr())[row] &
-                            layout::kRecordArrivalBit) != 0) << row;
-                    }
-                    const uint64_t packet0 = 2 * core_idx * kWorkspace.dispatch_packets_per_source + pull.grouped_segment_offsets[0];
-                    const uint64_t packet1 = (2 * core_idx + 1) * kWorkspace.dispatch_packets_per_source + pull.grouped_segment_offsets[1];
-                    __asc_aicore::printf("MegaMoE recv readiness: rank=%u core=%u gm_mask=%u ub_mask=%u epoch=%llu gm0=%llu gm1=%llu ub0=%llu ub1=%llu\n",
-                        rank_idx, core_idx, gm_mask, ub_mask, static_cast<unsigned long long>(dispatch_epoch),
-                        static_cast<unsigned long long>(asc_load_dev(kWorkspace.dispatch_chunk_ready.get_ptr(buffer, packet0))),
-                        static_cast<unsigned long long>(asc_load_dev(kWorkspace.dispatch_chunk_ready.get_ptr(buffer, packet1))),
-                        static_cast<unsigned long long>(*reinterpret_cast<__ubuf__ volatile uint64_t*>(ub_recv_ready[0].ptr())),
-                        static_cast<unsigned long long>(*reinterpret_cast<__ubuf__ volatile uint64_t*>(ub_recv_ready[1].ptr())));
-                }
-            }
-        }
-#endif
-    });
+    }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
 #if DEEP_GEMM_DISPATCH_TILEXR
     const auto drain_begin = trace.now();
 #else

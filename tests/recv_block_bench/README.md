@@ -55,3 +55,11 @@ source stride. The load policies are 0=NOTALLOC_DROP, 1=NOTALLOC_KEEP and
 2=NORMAL_LAST_VICTIM, with identical Scalar clearing. Snapshots record GM
 values before any DMA, after the first read/clear, and at a UB mismatch. This establishes the basic publication/read/clear contract
 before testing concurrent lifetime changes. It is not a performance or EP64 proof.
+
+On CANN 9.2.1 / arch 3510, the preserved policy probe fails in round 0 with
+NOTALLOC_DROP: the first metadata DMA discards another expert's live record
+in the same L2 line. This also happens when no records are explicitly cleared.
+NOTALLOC_KEEP and NORMAL_LAST_VICTIM each pass 32 rounds with identical Scalar
+clearing. Production metadata DMA therefore uses NORMAL_LAST_VICTIM and epoch
+polling uses NOTALLOC_KEEP. The full EP64 result must still be validated and
+reported separately from this focused regression.

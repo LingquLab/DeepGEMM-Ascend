@@ -4,7 +4,7 @@
 
 最新三版push-only重测已完成：PR3、d6、token-major的P50分别为81.171、80.118、100.708μs，token-major比同批d6高25.70%。每版使用一个独立EP16进程组，10轮warmup、30轮计时，每轮取16个rank的最大延迟。关闭reduce、探测及restore后回退仍存在；该结果不能单独证明具体缓存或HBM机制。各批数据和范围分别记录如下。
 
-随后完成同一二进制、同一workspace的ABBA性能对照：A（slot-major目标行）P50为79.951μs，B（token-major目标行）为100.617μs。30个配对block中B全部更慢，block配对差值的中位数为20.492μs、相对差值的中位数为25.63%。两种布局及两个节点的原生二进制SHA256一致；profiling安排在性能结果回传之后，当前待采集。
+随后在pod2完成同一二进制、同一workspace的ABBA性能对照：A（slot-major目标行）P50为79.951μs，B（token-major目标行）为100.617μs。30个配对block中B全部更慢，block配对差值的中位数为20.492μs、相对差值的中位数为25.63%。pod2后续profiling未完成，已按用户要求暂停。迁移到pod3后，在58、59节点连续完成性能与profiling：A、B的性能P50分别为56.976μs、76.923μs，B高35.01%；30个配对block中B仍全部更慢，配对差值中位数为19.754μs。正式4次profiling均覆盖16个rank，64对BIN/JSON完整。
 
 此前补测的旧版 `6d29938` P50为90.082μs，比同批原版88.057μs高2.30%；旧版冷启动校验失败，warmup后的profiling最终轮输出检查通过，其历史记录保留在下文。
 
@@ -280,4 +280,67 @@ metadata高8位目标rank保持相同，仅改变低24位目标接收行：A为 
 
 前两次执行均止于设备预检查，未启动ABBA kernel：第一次达到120秒时限，第二次在逐卡初始化中以241退出。启动器直接传递子进程返回码，241与SIGTERM负返回码的转换一致，但信号发起方未确定。旧日志和保留镜像目录继续保存。第三次将预检查改为每卡一个独立子进程，65、66均约32秒完成8张卡初始化，子进程退出码全部为0，镜像挂载回收为0、无延迟卸载，随后完成上述性能用例。未终止其他任务的进程。
 
-性能导出时，两节点各有1张卡显示占用，其余7张空闲，临时挂载为0；这是导出时的快照。下一阶段按用户要求在性能完成后单独采集profiling，仍需重新确认这对节点全部空闲。计划为2个预热ABBA block及1个正式ABBA block，正式4次launch分别覆盖A0、B1、B0、A1，每次覆盖全部16个rank并逐次校准对齐。
+性能导出时，两节点各有1张卡显示占用，其余7张空闲，临时挂载为0；这是导出时的快照。后续pod2 ABBA profiling首次尝试等待空闲退出；第二次在设备预检查通过、正式测试进程启动后，被SIGTERM中断，65、66分别记录本地worker 2、5终止，均未保存rank记录或trace，信号来源未确定。该失败不覆盖已完成的性能结果。用户随后要求暂停pod2并迁移到pod3；本节没有有效的pod2 ABBA profiling，后文单独记录pod3的新批次。
+
+## 2026-12-17：pod3迁移与连续ABBA性能、profiling复测
+
+### 迁移与固定身份
+
+任务 `pod3-migration-inventory1217` 确认pod2没有本次测试的活动控制器或测试进程，随后停止安排pod2新测试。57至64八台pod3节点均可连接，架构为aarch64，驱动身份均为 `Version=26.3.0.b061`、`Innerversion=V100R001C12SPC200B223`。最初资源快照只有57的8张卡全部空闲；该快照不作为后续启动依据。
+
+八台节点原本均能访问既有共享只读镜像 `/share/c00996840/ai/DeepGEMM-Ascend/pr3-green64-20261212/images/rootfs-verified32`。镜像目录约40.16GB，而62当时可用磁盘约7.58GB，因此复用该共享镜像，不在每个节点再复制完整rootfs；在 `/home/cyj/verified32-sentinel/images/rootfs-verified32` 建立指向它的链接。运行时可写目录、代码、日志及结果全部位于 `/home/cyj`。镜像身份比较覆盖4个文件，不将其表述为对整个rootfs逐文件校验。
+
+任务 `pod3-code-runtime-migration1217`、iteration 1在57至64全部完成代码及运行配方迁移。源为65上的既有已校验push-only快照；每节点安装522个文件，总展开字节数19992667，逐文件哈希校验通过。迁移包SHA256为 `94af555182dc6896a7e0e9ba2b1e558560a791e51d11b920607b6eb806bd85e7`，固定操作脚本提交为 `834fabdfb19aa39bd4343e985b8814370ca65f3c`。迁移过程没有启动NPU测试或终止进程。
+
+实际测试任务为 `pod3-abba-perf-profile1217`、iteration 1，操作脚本固定为 `9a259dc2f6cd8f5a9e140542160c092f5e2df1c1`。八节点测试配方及 `bond0.700` 地址校验通过，最终选中58、59各8张卡。仍使用从产品原生版本 `0d169414b9e080b3e9e487da66ee4caf33557dc7` 派生的既有push-only诊断内核，产品测试身份保持 `ed445efbde16d8cf29087a82b9203ed7f57c4997`。未增加新的kernel修改。
+
+ABBA benchmark与pod2逐字节相同，SHA256仍为 `a5efc765d518d3fabd74bf1219220f01e0453163e283404aaf76afdc144e1690`。形状保持EP16、每rank BS256、H5120、I2304、E384、TopK6、Shared1、BF16、LL1、MTE、balanced，每专家64行。A为 `slot * 256 + token`，B为 `token * 6 + slot`，只切换metadata低24位目标行；高8位目标rank、源payload、源地址、发送顺序、数据量、进程内workspace保持固定。每次launch在计时外初始化活动接收bank，均执行时钟校准和rank启动对齐。
+
+### 性能与连续启动
+
+启动前确认所选两台的16张卡全部空闲，每卡独立进程的设备预检查全部通过，退出码均为0，预检查清理后挂载为0、无延迟卸载。性能阶段在一个持续存活的EP16进程组中运行10个预热ABBA block与30个计时ABBA block，bank顺序均为0/1/0/1；共40次预热launch与120次计时launch，A、B各60个样本，每个布局/bank组合各30个。计时阶段关闭phase trace及payload回读；首个预热block完成64次rank payload检查。
+
+每个计时样本先取该launch的16个rank最大kernel延迟，再分别统计A、B分布：
+
+| 目标行模式 | P50（μs） | P95（μs） | 均值（μs） | 样本数 |
+| --- | ---: | ---: | ---: | ---: |
+| A：slot-major | 56.976 | 60.801 | 57.414 | 60 |
+| B：token-major | 76.923 | 81.527 | 77.201 | 60 |
+
+B相对A的合并分布P50增加19.947μs，即35.01%。按相同ABBA block内两次B均值减去两次A均值配对：30个block中B全部更慢，差值中位数19.754μs、均值19.787μs、最小16.822μs、最大23.140μs；block内相对差值的中位数为34.38%。本批仍只有一个性能进程组和一次workspace分配，30个block不等于30次独立进程重复。
+
+| bank | A P50（μs） | B P50（μs） | 每种布局样本数 |
+| --- | ---: | ---: | ---: |
+| 0 | 56.773 | 76.230 | 30 |
+| 1 | 57.144 | 77.422 | 30 |
+
+逐rank的A P50约53.064至55.274μs，B约69.574至75.801μs，16个rank的B P50均高于A。本批不再呈现pod2原有rank 4–7、12–15独占明显慢组的同一分布；不据此推定具体拓扑或硬件原因，也不将pod2与pod3的绝对延迟直接相减归因。160次launch共2560条rank时钟记录完整，逐次reference一致；误差界P50为1.108μs、P95为2.599μs、最大2.690μs。
+
+性能阶段完成于08:41:45.959 UTC，调度脚本随即进入同一对节点的profiling，不等待聊天回执或性能文件导出。08:41:48.432 UTC的新占用检查再次确认58、59的16张卡全部空闲，然后启动profiling；profiling于08:42:33.040 UTC完成。节点入口和内层启动器还会在实际启动前检查NPU占用。若出现其他任务占用，脚本停止而不终止其进程。两阶段完成后才统一导出性能和trace。
+
+### Profiling、正确性与证据范围
+
+Profiling使用独立的EP16进程组，内部仍固定同一workspace和二进制。2个预热ABBA block之后采集1个正式block，共12次逐次校准对齐的launch、192条rank时钟记录。正式4帧依次为A/bank0、B/bank1、B/bank0、A/bank1；每帧覆盖全部16个rank的512条发送AIV，不是单rank结果。每帧只有一次正式采集，不能把lane、rank或两帧同模式的数据当作独立重复实验。
+
+| 正式顺序 | 模式 / bank | 最晚发送提交结束（μs） | 最晚本地MTE3退休结束（μs） | 发送AIV跨度P50（μs） | 发送事件累计区间P50（μs） |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 0 | A / 0 | 49.526 | 54.607 | 38.576 | 15.159 |
+| 1 | B / 1 | 65.304 | 73.630 | 44.816 | 23.951 |
+| 2 | B / 0 | 68.669 | 75.473 | 44.875 | 24.122 |
+| 3 | A / 1 | 43.807 | 54.124 | 38.625 | 14.154 |
+
+表中最晚结束时刻先通过各rank的校准offset转换到共同设备时钟，再以该帧最早有效lane起点归零。每帧记录24576个 `CombineIssue`、512个 `PushOnlyDrain`、1024个 `CommDrain` 和512个 `CombineExitWait`，Routed发送量均为24576行、251658240B（240MiB）。四帧均无 `SentinelProbe`、`ReduceTail`、`ReduceRouteLoad`、`ReduceRouteAccumulate`；发送条数和数据量不随A/B变化。B在两个bank上的发送提交与本地退休结束均更晚，与独立性能阶段的方向一致。`CombineIssue`结束是提交边界，`PushOnlyDrain`结束是本地MTE3退休边界，均不等于远端packet到达；事件累计区间包含软件等待，不能按纯DMA耗时解释，也不能累加重叠lane或无关中位数推导总耗时。
+
+性能阶段两节点全部rank的目标kernel二进制SHA256为 `d1743d4f6f70df45e5cfa4d4fe31182ddce1db3bf10d81c5172df8c17d65592a`，与pod2 ABBA性能相同。Profiling开启trace后目标二进制SHA256为 `b1a131937820ff6ef3cc587122200919dd3a85be3587fc877d39dd65287cfbd3`；这是单独的trace构建，A/B内部及两个节点之间一致，不宣称性能与profiling使用相同二进制。
+
+性能首个预热block的64次rank payload检查通过；profiling首个预热block和正式block各64次，共128次rank payload检查通过，总计192次。输出未被reduce写入，payload位差异及NaN为0；这不是完整Combine输出或sentinel restore正确性测试。源payload前后校验和、workspace/source/metadata/output指针和JIT身份校验均通过。64份正式trace无掉点，全部转换为64个BIN及64个JSON；未重新进行Edge图形界面导入抽检。Profiling时钟误差界P50为1.110μs、P95为2.659μs、最大2.681μs。
+
+此批再次表明：在固定发送算法、数据量、二进制及workspace且关闭reduce/探测/restore的条件下，单独切换目标行排列即可使B变慢。不能仅用reduce探测竞争解释当前push-only回退；具体缓存、HBM或互联写入机制仍未直接测定。该结论限于本次形状和MTE路径，不扩展为完整MoE或URMA。Token-major第一步仍按存在问题处理，未回退，第二至第五步仍未实施。
+
+### 文件与手动入口
+
+绿区根目录为 `D:\1-code\261209_mega\profiling\1217_pod3_pushonly_abba_ep16`，其中 `perf-summary.json`、`profile-summary.json`、`summary.json`及 `REPORT.md`保存汇总，`raw\perf-export01`、`raw\profile-export01`保存逐rank原始记录、身份及源码manifest。四组转换目录为 `abba00_A_bank0`、`abba01_B_bank1`、`abba02_B_bank0`、`abba03_A_bank1`，每组包含rank00至rank15的16对BIN/JSON。
+
+节点代码为 `/home/cyj/combine32-compare/pushonly1217-tokenmajor`，运行环境为 `/home/cyj/verified32-sentinel`，测试入口位于 `/home/cyj/combine32-compare/pod3abba1217/ep16/recipe`；跳板机调度回执位于相邻的 `reports/perf`及 `reports/profile`，逐节点结果位于 `/home/cyj/combine32-compare/sentinel-16p-bs256-pod3abba1217-tokenmajor-{perf,profile}-mte`。该批次的服务器入口是在既有跳板机执行 `python3 /home/cyj/combine32-compare/pod3abba1217/ep16/recipe/controller1217.py --phase pipeline`，由它通过已有SSH连接调度两台计算节点；不是在任意计算节点直接执行。入口会复用本批已完成回执，不会覆盖或重新测量已完成结果；新的独立复测需要新的批次身份。
+
+性能、profiling导出时58、59均为8张NPU空闲，临时镜像挂载为0；这是当时快照。本轮未终止其他任务的进程。

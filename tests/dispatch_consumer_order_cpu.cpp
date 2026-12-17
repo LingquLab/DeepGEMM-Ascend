@@ -79,6 +79,20 @@ int main() {
         check_workspace(ranks, 1024);
         for (uint32_t n = 1; n <= 129; ++n) {
             const uint32_t total = ranks * n;
+            for (uint32_t peer = 0; peer < ranks; ++peer) {
+                const uint32_t valid = std::min(total, l::BLOCK_M);
+                const auto scan = l::mesh_combine_rows(peer, ranks, total, valid, 0);
+                const auto fallback = l::mesh_combine_rows(peer, ranks, total, valid, 1);
+                assert(fallback.begin == 0 && fallback.end == valid);
+                if (total > l::BLOCK_M && total % l::BLOCK_M) {
+                    assert(scan.begin == 0 && scan.end == valid);
+                } else {
+                    assert(scan.end - scan.begin == valid / ranks);
+                    for (uint32_t block = 0; block < total; block += l::BLOCK_M)
+                        for (uint32_t j = scan.begin; j < scan.end; ++j)
+                            assert(l::dispatch_stripe_source(block + j, total, ranks) / n == peer);
+                }
+            }
             std::vector<bool> seen(total);
             std::vector<uint32_t> slots(ranks);
             for (uint32_t row = 0; row < total; ++row) {

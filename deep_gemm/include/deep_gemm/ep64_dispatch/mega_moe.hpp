@@ -3298,7 +3298,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if (push_m_begin == core_idx && mesh.mesh_peer != ~0u) {
             const auto begin = trace.now();
             uint32_t sent = 0;
-            for (uint32_t row = 0; row < push.valid_m; ++row) {
+            layout::MeshRows rows{0, push.valid_m};
+            if constexpr (kRunDispatch && kBalancedSourceRows) {
+                const auto stride = asc_load_dev(kWorkspace.expert_src_m_stride.get_ptr(
+                    buffer, push.expert.local_expert_idx));
+                rows = layout::mesh_combine_rows(mesh.mesh_peer, kConfig.num_ranks,
+                                                 push.expert.num_expert_tokens, push.valid_m, stride);
+            }
+            for (uint32_t row = rows.begin; row < rows.end; ++row) {
                 const auto meta = asc_load_dev(src_metadata_base + row);
                 if ((meta >> 24) != mesh.mesh_peer) continue;
                 if (!mesh.num_written_wqes) {

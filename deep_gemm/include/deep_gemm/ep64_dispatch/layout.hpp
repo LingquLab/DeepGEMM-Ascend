@@ -366,6 +366,19 @@ __aicore__ constexpr DispatchPlan dispatch_plan(const Config& config, uint32_t t
     return {local, stripes < limit ? stripes : limit, rows};
 }
 
+// A uniform expert fits one stripe or consists of complete stripes.
+// ExpertCursor may rebalance partial multi-block experts, so use the
+// general metadata walk for them and for nonuniform source counts.
+struct MeshRows { uint32_t begin, end; };
+__aicore__ constexpr MeshRows mesh_combine_rows(uint32_t peer, uint32_t ranks,
+                                               uint32_t total, uint32_t valid, uint32_t stride) {
+    if (stride || total % ranks || (total > BLOCK_M && total % BLOCK_M) ||
+        valid != (total < BLOCK_M ? total : BLOCK_M))
+        return {0, valid};
+    const auto width = valid / ranks;
+    return {peer * width, (peer + 1) * width};
+}
+
 // A zero stride selects round-major source rows when every source count is equal.
 __aicore__ constexpr uint32_t dispatch_stripe_source(uint32_t row, uint32_t total, uint32_t ranks) {
     const uint32_t quota = BLOCK_M / ranks, per_source = total / ranks;

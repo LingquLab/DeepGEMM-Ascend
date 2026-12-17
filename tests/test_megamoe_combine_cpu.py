@@ -18,9 +18,12 @@ class CombineTests(unittest.TestCase):
         result = timer.summarize_combine_rows(rows, 7)
         self.assertEqual(result['rank'], 7)
         self.assertEqual(result['combine_envelope_us'], 6.1)
-        self.assertEqual(result['families']['AIV_COMBINE_ISSUE'],
+        self.assertEqual(result['families']['AIV_COMBINE_BLOCK'],
                          dict(active_lanes=2, events=5, span_us=2.3))
         self.assertEqual(result['families']['AIV_REDUCE_ISSUE']['span_us'], 2.4)
+
+    def test_combine_collect_families_match_native_counter_names(self):
+        self.assertTrue(set(timer.COMBINE_FAMILIES).issubset(timer.DYNAMIC_NAMES))
 
     def test_incomplete_or_overflowed_native_timers_are_rejected(self):
         for row in ([0, 1000, 8000, 7000, 7500, 1, 2000, 4000, 0, 0, 0, 0, 0, 0],

@@ -23,6 +23,8 @@ using deep_gemm::layout::SymBuffer;
 
 // Align major GM buffer regions to 512 bytes; L2 sectors are 128 bytes
 constexpr uint64_t kNumBufferAlignmentBytes = 512;
+// Fixed per-core URMA Jetty state cache slot (aligned to 128B L2 sectors; covers up to 64 ranks)
+constexpr uint32_t kJettyCacheBytesPerCore = 3200;
 
 // SIMT threads per metadata VF
 constexpr uint32_t kNumDispatchThreads = 512;
@@ -44,6 +46,7 @@ enum ProgressStage : uint32_t {
     kLinear1Ready,  // Quantized Linear2 inputs ready
     kLinear2Ready,  // BF16 expert outputs ready
     kCombineSent,   // AIV1 MTE3 stores have completed a producer prefix
+    kLinear1SecondReady,
     kNumProgressStages
 };
 
@@ -95,6 +98,7 @@ struct Config {
     uint32_t hidden;
     uint32_t intermediate_hidden;
     PodUnionSync pod_union_sync = PodUnionSync::kOff;
+    bool native_a4 = false;
 
     const bool pod_union_phases = pod_union_sync == PodUnionSync::kV2 or pod_union_sync == PodUnionSync::kV3;
     const bool pod_union_fixed_m = pod_union_sync == PodUnionSync::kV4 or pod_union_sync == PodUnionSync::kV5;
@@ -254,9 +258,13 @@ public:
         Buffer<fp8_t> data;
         Buffer<int16_t> sf;
 
-        constexpr __aicore__ FP8Buffer(uint64_t& offset, uint64_t num_rows, uint32_t num_cols):
+        uint32_t data_row_stride;
+        uint32_t sf_row_stride;
+
+        constexpr __aicore__ FP8Buffer(uint64_t& offset, uint64_t num_rows, uint32_t num_cols, uint32_t pack = 1):
             data{offset, num_rows * num_cols, kNumBufferAlignmentBytes},
-            sf{offset, num_rows * ceil_div(num_cols, MX_SF_DIVISOR), kNumBufferAlignmentBytes} {}
+            sf{offset, num_rows * ceil_div(num_cols, MX_SF_DIVISOR), kNumBufferAlignmentBytes},
+            data_row_stride(num_cols / pack), sf_row_stride(ceil_div(num_cols, MX_SF_DIVISOR)) {}
     };
 
     Config config;
@@ -268,16 +276,18 @@ public:
     Buffer<RetiredState, kL2SectorBytes> retired{next_offset, 1};
     Buffer<uint64_t, kL2SectorBytes> combine_ready_prefix{next_offset, kNumMaxRanks};
     // Zero means absent; kCountArrivalBit | count publishes a record set, including count zero.
-    // Double-buffered by (epoch & 1) in sentinel mode so metadata_reusable=true stays race-free without end alignment.
+    // Double-buffered by (epoch & 1) in URMA sentinel mode so metadata_reusable=true stays race-free without end alignment.
     Buffer<uint32_t> expert_recv_count{next_offset, 2 * kNumMaxExperts};
     Buffer<uint32_t> expert_recv_stats{next_offset, kNumMaxExperts};
     Buffer<uint64_t> fast_src_metadata{next_offset, 2 * kFastSrcMetadataBankElems, kNumBufferAlignmentBytes};
     Buffer<uint32_t> routed_m_block_count{next_offset, 1, kL2SectorBytes};
+    Buffer<uint8_t> urma_jetty_cache{next_offset, static_cast<uint64_t>(kNumAICores) * kJettyCacheBytesPerCore, kNumBufferAlignmentBytes};
     // Payload doubles as a readiness flag. Keep both banks outside the
     // shape-dependent scratch that target and draft views may overwrite.
     CombineGeometry combine_geometry;
     const uint64_t combine_bank_elems = combine_geometry.bank_elems();
     Buffer<bf16_t> combine_input{next_offset, 2 * combine_bank_elems, kNumBufferAlignmentBytes};
+
     // v3 的本 rank 到达计数每轮由 AIC 清零，与当前视图的 shape 无关。
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_blocks{next_offset, config.pod_union_phases ? 1u : 0u};
     Buffer<uint32_t, kL2SectorBytes> pod_phase0_drained{next_offset, config.pod_union_sync == PodUnionSync::kV3 ? 1u : 0u};
@@ -312,6 +322,7 @@ public:
         .topk_weights = {next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes},
     };
 
+
     struct {
         FP8Buffer l1_acts;
 
@@ -323,10 +334,10 @@ public:
         FP8Buffer l2_acts;
         Buffer<bf16_t> output;
     } routed{
-        .l1_acts = {next_offset, config.num_ring_rows, config.hidden},
+        .l1_acts = {next_offset, config.num_ring_rows, config.hidden, config.native_a4 ? 2u : 1u},
         .topk_weights = {next_offset, config.num_full_pool_rows, kNumBufferAlignmentBytes},
         .src_metadata = {next_offset, config.num_full_pool_rows, kNumBufferAlignmentBytes},
-        .l2_acts = {next_offset, config.num_ring_rows, config.intermediate_hidden},
+        .l2_acts = {next_offset, config.num_ring_rows, config.intermediate_hidden, config.native_a4 ? 2u : 1u},
         .output = {next_offset, config.num_ring_rows * config.hidden, kNumBufferAlignmentBytes},
     };
 
@@ -340,6 +351,10 @@ public:
     // Per token/topk: rank [31:24], block [23:0]; block 0xffffff waits for the rank, UINT32_MAX masks the route
     Buffer<uint32_t> token_dst_metadata{
         next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_topk, kNumBufferAlignmentBytes};
+
+    // Mode-independent offsets allow both launches to reuse one registered buffer.
+    Buffer<fp8_t> x_A4{next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * (config.hidden / 2), kNumBufferAlignmentBytes};
+    Buffer<int16_t> x_A4_sf{next_offset, static_cast<uint64_t>(config.num_max_tokens_per_rank) * config.num_input_sf_pairs, kNumBufferAlignmentBytes};
 
     const uint64_t num_aligned_bytes = aligned(next_offset, 2 * 1024 * 1024);
 

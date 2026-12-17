@@ -1,6 +1,7 @@
 # DeepGEMM Ascend
 
-PR3实验入口：[使用TileXR通信域运行MegaMoE（中文README）](docs/pr3/README.md)，包含双机16p部署、六种op-mode、timer/clock/phase trace、结果检查与a5-31-22/23部署状态。
+**本分支的 POD wheel：** `setup.py` 构建 `deep_gemm_pod`，只包含 MegaMHC、MegaMoE 及其运行必需的源码和依赖，保留运行时 JIT。构建和模型接入方法见 [POD 使用指南](docs/megamoe-pod-inference.md)。下文介绍的完整算子源码仍在仓库中，其他算子不随此 wheel 发布。
+使用原生或TileXR通信域运行MegaMoE，请从[构建、运行与排障指南](docs/megamoe/README.md)开始；模式、参数和有限验证范围见[能力说明](docs/megamoe-capabilities.md)。
 
 DeepGEMM Ascend is a port of DeepGEMM to the HUAWEI Ascend platform. It is fully API-compatible with DeepGEMM and supports BF16, FP8, FP4 GEMM, MQA logits, and MegaMoE. On Ascend platforms, users can simply install the package and use the same APIs and development workflow as DeepGEMM on other supported platforms.
 
@@ -28,15 +29,14 @@ DeepGEMM Ascend 代码轻量，并且在多种矩阵形状上能达到硬件极�
 - Torch NPU package `torch_npu`
 - Python 3.10 or higher
 - Compilers and standard libraries with C++20 `<format>` support
-- `tilelang`, used by the HC prenorm kernel (declared as a package dependency)
+- `tilelang`, used by the separate HC prenorm kernel in the full source tree; not needed by the POD wheel
 - `tree-sitter` and `tree-sitter-cpp`, used to generate Python type stubs when building from source
 
 ### Development
 
 ```bash
-# Submodule must be cloned
-git clone --recursive https://github.com/deepseek-ai/DeepGEMM-Ascend.git
-cd DeepGEMM-Ascend
+# Run in this checkout for source development
+git submodule update --init --recursive
 
 # Link some essential includes and build the C++ extension
 cat develop.sh
@@ -45,9 +45,7 @@ cat develop.sh
 
 ### Installation
 
-```bash
-pip install . --no-build-isolation
-```
+For the `deep_gemm_pod` wheel, build from this checkout and install it into the model worker's Python environment. See the [POD build and installation commands](docs/megamoe-pod-inference.md#pod-install).
 
 ## Interfaces
 
@@ -163,7 +161,9 @@ MQA scoring for the DeepSeek Lightning Indexer. The kernel is FIX-pipe bound rat
 
 ### MegaMoE
 
-通信分步测试、五种时钟对齐位置、32p使用示例与性能原始样本，见 [MegaMoE 使用及性能 README](docs/megamoe/README.md)。
+推理模型可以从本分支安装 `deep_gemm_pod`，并保留已有的 `deep_gemm`。路由专家的 A8W4/A4W4 选择、mHC 输出和 LL Combine 配置见[推理模型替换 MegaMoE 指南](docs/megamoe-pod-inference.md)。
+
+通信阶段入口、环境准备与结果检查见[MegaMoE运行指南](docs/megamoe/README.md)，可选时钟对齐与计时边界见[计时指南](docs/megamoe-clock-align.md)。实验结果保存在独立运行目录。
 
 Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked over EP8 with top-k=6 (each token routed to 6 experts) and one shared expert; all values are averaged across 8 ranks.
 
@@ -178,6 +178,30 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 | 384 | 7168 | 3072 | 4096 | 4600.7 | 823.4 | 531.3 | 100.6 |
 | 384 | 7168 | 3072 | 16384 | 17904.2 | 846.3 | 269.3 | 103.3 |
 
+#### 串接 mHC 和 MegaMoE
+
+共享专家始终读取 mHC 生成的 MXFP8 激活及其 scale。所有 rank 使用相同的路由激活格式，并在初始化时为该格式准备权重。
+
+```python
+import torch
+import deep_gemm_pod
+
+dtype = torch.int8 if use_mxfp4 else torch.float8_e4m3fn
+buf = deep_gemm_pod.SymmBuffer(group, experts, capacity, topk, hidden, intermediate,
+                               num_shared_experts=1, input_dtype=dtype)
+w1, w2 = buf.transform_weights(raw_w1, raw_w2)
+shared_w1, shared_w2 = buf.transform_weights(raw_shared_w1, raw_shared_w2)
+
+quant = buf.mhc_outputs(tokens, use_a4=use_mxfp4)
+deep_gemm_pod.mega_mhc(**mhc_args, **quant)
+buf.topk_idx[:tokens].copy_(expert_ids)
+buf.topk_weights[:tokens].copy_(routing_weights)
+deep_gemm_pod.fp8_fp4_mega_moe(out, w1, w2, buf, shared_w1, shared_w2,
+                               y_fp4=quant["y_fp4"])
+```
+
+`y_fp4=None` 时，路由专家走 A8W4。传入 FP4 输出时，mHC 一次生成两份激活，路由专家走 A4W4。FP8 为 `[T,H]`，打包 FP4 为 `[T,H/2]`，各自使用独立的行主序 `int16 [T,H/64]` scale。两份输出直接写入注册缓冲区。
+
 #### 在主节点一键测真实 EP64 MegaMoE
 
 在第一台机器 `141.61.54.180` 上启动。其余七台按脚本中的 IP 顺序分配节点 rank。
@@ -187,19 +211,7 @@ Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked 
 默认走 LL，使用 FP8 激活、FP4 路由专家权重、一个 FP8 共享专家、384 个路由专家、Top-6、H=5120、I=2304、clamp=10。
 默认输入按专家严格均衡，每 rank 的 token 数依次为 32、64、128、256、512、1024。`--routing uniform` 可改用随机路由。
 
-EP64 Flash 一键测和 `tests/test_mega_moe.py` 默认按实际每卡 BS 选择 Combine。
-
-| 每卡 BS | Combine |
-| --- | --- |
-| 32、64、128 | Base MTE |
-| 256 | V0 URMA |
-| 512、1024 | V5 Lag |
-
-其他档位和模型形状沿用 MTE。`--combine-policy mte` 可强制使用 MTE 对照。
-EP64 启动默认开启时钟对齐。普通启动可用 `--clock-align 0` 关闭，受限 SSH 从 Git 快照读取默认值。
-V5 按启动器的节点顺序将前四台、后四台分组。POD 上应按实际 Union 端口分组排列 `--hosts`。
-Mixed M-block 的路由会进入 V5 内的固定 M-block 分段路径。
-
+EP64 低延迟模式对全部 BS 使用 URMA V0。非低延迟模式使用 MTE。启动器默认开启时钟对齐，可用 `--clock-align 0` 关闭。
 
 在希望归档结果的目录运行，脚本路径替换为实际 checkout 的绝对路径：
 
@@ -225,14 +237,16 @@ python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
 
 这个候选基于官方 DS + timer `fc5a2b9`（上游 `fd5d22d`），未带批量反量化与 UB 交错优化。
-候选使用 v4，原基线是 v3。分别重新编译、安装 DeepGEMM（Python、C++ 扩展和 JIT 头文件用同一个版本）。
+当前采集使用 timer v9，支持离线解码 v4 和 v8 原始数据。分别重新编译、安装 DeepGEMM（Python、C++ 扩展和 JIT 头文件用同一个版本）。
 真实 EP64 共 384 个 routed experts，每 rank 6 个。这里用实际 EP8、48 个 routed experts 保持每 rank 6 个，
 H5120 / I2304 / TopK6；exact balanced 路由下每专家收 BS 条。`shared=1` 是 Flash 配置，`shared=0` 只是附加对照。
 这是单机算量模拟，不是 EP64 通信、拓扑或端到端实测。用 8 张健康独占卡；两版各用独立 JIT 缓存和输出目录。
 
 ```bash
 git submodule update --init --recursive
-python -m pip install . --no-build-isolation
+# The source benchmark imports deep_gemm.testing from this checkout.
+bash develop.sh
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 
 export DG_JIT_CACHE_DIR=/absolute/version-specific/jit
 export TRACE_ROOT=/absolute/version-specific/traces
@@ -261,13 +275,13 @@ deep_gemm.fp8_fp4_mega_moe(y, l1_weights, l2_weights, sym_buffer, timer=timer)
 export_trace(timer.cpu().numpy(), "traces/my_run", rank=global_rank)
 ```
 
-每次采集使用新 buffer 或在同一 stream 中先清零；在 kernel 完成前不要释放或复用。单 rank 的设备 buffer 约 217 MiB；每个逻辑核、每类动态事件上限 8192 条，超限会报错，不输出截断结果。默认 `timer=None`，JIT 使用关闭打点的特化。
+每次采集使用新 buffer 或在同一 stream 中先清零；在 kernel 完成前不要释放或复用。单 rank 的设备 buffer 约 225 MiB；每个逻辑核、每类动态事件上限 8192 条，超限会报错，不输出截断结果。默认 `timer=None`，JIT 使用关闭打点的特化。
 
-`*_ISSUE` 标的是 Scalar 发出指令的区间，不是 DMA、向量或 FIX 完成。v4 不解码旧版 raw；已经导出的 v3 JSON 不受影响。
+`*_ISSUE` 标的是 Scalar 发出指令的区间，不是 DMA、向量或 FIX 完成。v4 归档里的 ISSUE 仍按原始下发时间显示。
 
 #### 区域 X：真实 Flash EP64
 
-只跑 Dispatch-pair 候选（balanced BS32/64/96/128/256/512/1024，另跑 BS1024 skew；不跑官方、无 BS4096），并在一次启动里收齐整核耗时和 v4 timer JSON：
+只跑 Dispatch-pair 候选（balanced BS32/64/96/128/256/512/1024，另跑 BS1024 skew；不跑官方、无 BS4096），并在一次启动里收齐整核耗时和 v8 timer JSON：
 用 [区域 X 候选运行手册](tests/dispatch_pair_ep64_x.md)。下面的 OFF/ON 命令保留给独立 timer 开销实验。
 
 按原来的共享盘 runbook 构建、校验并分发候选 wheel。继续用同一批 8 台节点、同一个 CANN/驱动与 host 兼容补丁；
@@ -296,19 +310,17 @@ BS32 每核最多一行；BS1024 首波的 172032 对相邻候选里同源行对
 要验双行分支，可用单机 EP8 的上面命令先采 BS1024，再在 EP64 上把 `--routing balanced` 换成 `--routing skew`
 单独采一组 BS1024，并跑同路由的原版对照。只有 trace 确认 `dispatch_rows=2` 才算实机覆盖了分支。
 
-怎么看 v4 图：
+#### Timer v8 泳道和完成边界
 
-- JSON 按物理组排列。每组依次显示 AIC、AIV0、AIV1，每个物理核只有一个泳道。
-  整核和轮询包络显示为同轨标记，区间长度在 args.duration_us，CSV 仍保存原始起止 cycle。
-  metadata.kernel_span_us 是本 rank 最晚整核标记结束减最早开始，profiler Duration 还覆盖打点边界之外的时间。
-- `AIV_METADATA` 和 `AIC_METADATA_WAIT` 保留原来的真实等待。BS32 的旧 rank1 样本两处都约 4.2 ms；
-  目前不能判断是冷首跑、某个 peer 迟到，还是 metadata 自身的哪一步慢。用热样本重看。
-- `AIV_FINAL_REDUCE_POLL` 包含归约前的轮询、预取和穿插的归约发射。`AIV1_SCHED_POLL` 从一次未推进的轮转到首次观察到推进；
-  两个包络都可能包含有用工作。BS1024 旧图 AIV0 00 在最后权重发射和首次归约之间有约 176.5 µs 未标注。
-- 在同一 rank 内用 `routed_tile` 对齐该 tile 各 AIV1 的 `AIV_DISPATCH_WAIT/SYNC` 和 AIC 的 `AIC_GMM1_ISSUE`。
-  `AIV_DISPATCH_SYNC` 包含 payload drain 和 progress 提交，不是对端已看见的时间；GMM1 开始才是消费端观测。
-  两行合搬时第二行只读一次 arrival bit，不另造一个 WAIT 事件；在 `AIV_DISPATCH_ISSUE` 看 `dispatch_rows=2`。
-  每 lane/事件族前 256 条带 tag，覆盖首波；看不到双行命中就不要用这轮结果判断合搬是否有效。
+每个物理核组按 AIC、AIV0、AIV1 Dispatch、AIV1 SwiGLU、AIV1 Combine 顺序显示。AIC 的 WAIT 隐藏在 JSON 视图中，原始 CSV 保留等待、轮询、同步和归约事件。JSON 的 `raw_event_count`、`visible_event_count` 分别对应 CSV 总记录数和可见事件数。
+
+| AIV1 泳道 | 一条区间的范围 |
+| --- | --- |
+| Dispatch | 本核在一个 M-block 中首次实际下发 MTE2 到最后一次 MTE3 完成，包含适用的进度发布。记录实际行数和双行搬运次数。 |
+| SwiGLU | 一个 GMM1 输出 tile 的首次权重搬运下发（共享专家为首次 VF 下发）到最后一段激活与 scale 写回完成。两段 128 行合为一条，尾块按实际行数记录。 |
+| Combine | 一个 M-block 的首个有效发送任务到最后一笔 MTE3 完成。涉及 URMA 时，本核还要提交余下的 WRITE 并等到 CQ 确认。 |
+
+按 `m_block` 或 `routed_tile` 对齐同一 rank 的 Dispatch 和 routed GMM1。SwiGLU 另带 `n_block`，共享专家单独命名。混合 M-block 的不同 pass 分开记录 `pass_id`；没有工作行的核跳过该区间。跨度可能包含其间交错执行的任务。开启 timer 会在工作单元末尾等待完成，URMA 的跨块批量提交节奏也会改变。性能测量请用 `--timer 0`。
 
 ### HC Prenorm GEMM
 

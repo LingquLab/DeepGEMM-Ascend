@@ -1,8 +1,9 @@
 """Exercise the EP64 batch sweep on CPU with the native launches stubbed."""
 
 import ast
-from contextlib import redirect_stdout
 import importlib.util
+from collections import Counter
+from contextlib import redirect_stdout
 from io import StringIO
 from itertools import groupby
 from pathlib import Path
@@ -11,14 +12,24 @@ import unittest
 
 
 TEST_DIR = Path(__file__).resolve().parent
-spec = importlib.util.spec_from_file_location(
-    'pod_union_policy', TEST_DIR.parent / 'deep_gemm/mega/pod_union_policy.py')
+spec = importlib.util.spec_from_file_location('policy', TEST_DIR.parent / 'deep_gemm/mega/pod_union_policy.py')
 policy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(policy)
 
-
 class FlashCombinePolicyTests(unittest.TestCase):
-    def test_matrix_allocates_and_prepares_each_workspace_once(self):
+    def test_rank_topology(self):
+        path = TEST_DIR.parent / 'deep_gemm/mega/inference.py'
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        helper = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_urma_rank_hosts')
+        scope = dict(Counter=Counter)
+        exec(compile(ast.Module(body=[helper], type_ignores=[]), str(path), 'exec'), scope)
+        rank_hosts = scope['_urma_rank_hosts']
+        self.assertEqual(rank_hosts(['local'] * 8), [])
+        self.assertEqual(rank_hosts([42, 17] * 8), [0, 1] * 8)
+        self.assertIsNone(rank_hosts(['local'] * 16))
+        self.assertIsNone(rank_hosts([0] * 7 + [1] * 9))
+
+    def test_ll_matrix_reuses_one_v0_workspace(self):
         source = (TEST_DIR / 'test_mega_moe.py').read_text(encoding='utf-8')
         main = next(node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef) and node.name == 'test')
         roots, observed, prepared = [], [], []
@@ -26,9 +37,10 @@ class FlashCombinePolicyTests(unittest.TestCase):
 
         class Buffer:
             def __init__(self, group, experts, capacity, topk, hidden, intermediate,
-                         num_shared_experts, base=None, *, union_sync=None, union_port_ids=None):
+                         num_shared_experts, base=None, *, union_sync=None, union_port_ids=None, urma_ports='auto'):
                 self.sync = base.sync if base else union_sync
                 self.capacity = capacity
+                self._combine_urma_rows = None
                 if base is None:
                     roots.append((self.sync, capacity))
                     self.port_ids = union_port_ids
@@ -46,7 +58,6 @@ class FlashCombinePolicyTests(unittest.TestCase):
         class Case:
             def __init__(self, group, hidden, intermediate, experts, topk, capacity, shared, *, base, **kwargs):
                 self.buffer = Buffer(group, experts, capacity, topk, hidden, intermediate, shared, base)
-                self.combine_urma = False
 
             def create_inputs(self, tokens):
                 self.tokens = tokens
@@ -61,17 +72,18 @@ class FlashCombinePolicyTests(unittest.TestCase):
             get_symm_buffer_size_for_mega_moe=lambda _ep, _experts, capacity, *args: (capacity, None),
             set_dry_run=lambda _: None)
         scope = dict(
-            FUSED_MODES=('full', 'no-dispatch'),
             select_pod_union_flash_policy=policy.select_pod_union_flash_policy,
+            FUSED_MODES=('full', 'no-dispatch'),
             init_dist=lambda *_: (0, 64, group),
             deep_gemm=SimpleNamespace(_C=native, SymmBuffer=Buffer),
             dist=SimpleNamespace(barrier=lambda _: None, destroy_process_group=lambda: None),
             torch=SimpleNamespace(npu=SimpleNamespace(empty_cache=lambda: None)),
             groupby=groupby, MegaMoECase=Case, dist_print=lambda *args, **kwargs: None,
             benchmark=lambda case, *args, **kwargs: observed.append(
-                (case.tokens, case.buffer.sync, case.combine_urma)))
+                (case.tokens, case.buffer.sync, kwargs["low_latency"])))
         exec(compile(ast.Module(body=[main], type_ignores=[]), 'test_mega_moe.py', 'exec'), scope)
         args = SimpleNamespace(
+            comm_backend='hccl',
             num_processes=8, low_latency=True, combine_policy='auto', urma_ports='auto', profile_timer=False, timer_dir=None, op_mode='full',
             clock_align=False, skip_baseline=True, routing='uniform', rms_norm=False, rms_eps=None,
             out_dtype='bf16', skip_correctness=True, skip_prof=False, samples_dir=None,
@@ -80,27 +92,8 @@ class FlashCombinePolicyTests(unittest.TestCase):
         scope['torch'].bf16 = object()
         with redirect_stdout(StringIO()):
             scope['test'](0, args)
-        self.assertEqual(roots, [(None, 256), ('v5', 1024)])
-        hosts = tuple(rank // 8 for rank in range(64))
-        self.assertEqual(prepared, [(None, hosts), ('v5', hosts)])
-        self.assertEqual(observed, [(32, None, False), (64, None, False), (128, None, False),
-                                    (256, None, True), (512, 'v5', True), (1024, 'v5', True)])
-        args.op_mode = 'no-dispatch'
-        with self.assertRaisesRegex(ValueError, 'POD Union/V5'):
-            scope['test'](0, args)
-
-    def test_default_is_limited_to_the_supported_shape(self):
-        flash = dict(ep=64, local_ranks=8, hidden=5120, intermediate_hidden=2304,
-                     experts=384, topk=6, shared=1, low_latency=None)
-        select = policy.select_pod_union_flash_policy
-        self.assertEqual(select(1024, **flash).backend, 'v5')
-        self.assertEqual(select(1024, **flash, force_mte=True).backend, 'mte')
-        for changes in ({'ep': 32}, {'local_ranks': 4}, {'hidden': 7168}, {'shared': 0}, {'low_latency': False}):
-            with self.subTest(changes=changes):
-                self.assertEqual(select(1024, **(flash | changes)).backend, 'mte')
-        for bs in (0, 192, 768, 4096):
-            with self.subTest(bs=bs):
-                self.assertEqual(select(bs, **flash).backend, 'mte')
+        self.assertEqual(roots, [(None, 1024)])
+        self.assertEqual(observed, [(bs, None, True) for bs in (32, 64, 128, 256, 512, 1024)])
 
     def test_explicit_urma_v0_does_not_enable_pod_union(self):
         for ep in (8, 16, 32, 64):

@@ -15,7 +15,8 @@ class DispatchUrmaApiTest(unittest.TestCase):
         torch = ModuleType("torch")
         torch.__path__ = []
         dist = ModuleType("torch.distributed")
-        torch.Tensor, dist.ProcessGroup = object, object
+        torch.Tensor, torch.dtype, dist.ProcessGroup = object, object, object
+        torch.float8_e4m3fn, torch.int8 = object(), object()
         self.output = SimpleNamespace(size=lambda _: 32)
         torch.device = lambda *args: 'npu'
         torch.zeros = Mock()
@@ -23,11 +24,12 @@ class DispatchUrmaApiTest(unittest.TestCase):
         torch.npu = SimpleNamespace(synchronize=Mock(), current_device=lambda: 0)
         dist.barrier = Mock()
         dist.all_reduce = Mock()
+        dist.all_gather_object = lambda values, value, **kw: values.__setitem__(slice(None), [0] * (len(values)-1) + [1])
         handle = SimpleNamespace(buffer=SimpleNamespace(nbytes=256), buffer_ptrs=[0] * 64)
         self.native = package._C = SimpleNamespace(
             _mega_moe_block_n=256,
             SymmBuffer=Mock(return_value=handle),
-            get_symm_buffer_size_for_mega_moe=Mock(return_value=(256, lambda _: [None] * 13)),
+            get_symm_buffer_size_for_mega_moe=Mock(return_value=(256, lambda _: [None] * 15)),
             fp8_fp4_mega_moe=Mock(),
             get_dry_run=lambda: False,
         )
@@ -55,6 +57,7 @@ class DispatchUrmaApiTest(unittest.TestCase):
 
     def test_views_inherit_owner_and_reject_conflicting_mode(self):
         base = self.make_buffer(dispatch_urma_write=True)
+        base.x = object()  # A live PR1 buffer owns a populated activation view.
         view = self.make_buffer(base=base)
         self.assertTrue(view.dispatch_urma_write)
         self.assertIs(view.handle, base.handle)
@@ -82,13 +85,13 @@ class DispatchUrmaApiTest(unittest.TestCase):
         self.native.fp8_fp4_mega_moe.assert_not_called()
         trace = object()
         run(self.output, (), (), base, low_latency=True, dispatch_phase_trace=trace)
-        self.assertIs(self.native.fp8_fp4_mega_moe.call_args.args[-1], trace)
+        self.assertIs(self.native.fp8_fp4_mega_moe.call_args.kwargs["dispatch_phase_trace"], trace)
 
     def test_ordinary_timer_remains_supported(self):
         base = self.make_buffer()
         timer = object()
         self.interface.fp8_fp4_mega_moe(self.output, (), (), base, timer=timer)
-        self.assertEqual(self.native.fp8_fp4_mega_moe.call_args.args[-6:], (timer, False, 0, None, False, None))
+        self.assertEqual(self.native.fp8_fp4_mega_moe.call_args.args[-5:], (timer, False, 0, None, False))
         with self.assertRaisesRegex(ValueError, "requires Dispatch URMA WRITE"):
             self.interface.fp8_fp4_mega_moe(object(), (), (), base, dispatch_phase_trace=object())
 

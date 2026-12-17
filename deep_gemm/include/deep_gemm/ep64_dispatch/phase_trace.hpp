@@ -77,7 +77,7 @@ struct PhaseTrace {
     __aicore__ inline void record(PhaseEvent event, uint64_t begin, uint64_t stop, uint64_t task = 0,
                                   uint64_t detail0 = 0, uint64_t detail1 = 0, uint64_t flags = 0) {
         if constexpr (kTimer) {
-            using namespace AscendTimer;
+            using namespace DispatchTimer;
             switch (event) {
                 case PhaseEvent::MetadataBuild: timer.fixed(AIV_METADATA, begin, stop); break;
                 case PhaseEvent::MetadataWait: timer.fixed(AIC_METADATA_WAIT, begin, stop); break;

@@ -187,6 +187,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             next_epoch = previous.epoch + 1;
             const bool metadata_reusable = previous.num_experts == kConfig.num_experts and
                 kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t) <= previous.metadata_end;
+            // In URMA sentinel mode, expert_recv_count, fast_src_metadata, and combine_input are all double-buffered by
+            // (epoch & 1), so steady-state metadata_reusable=true needs zero cross-rank peer-epoch polling.
             for (uint32_t peer_idx = dst_rank_begin + thread_idx; not metadata_reusable and peer_idx < dst_rank_end; peer_idx += kNumThreadsPerWarp) {
                 const auto peer_base = layout::SymBuffer::map(buffer, peer_idx, ub_offsets);
                 const auto peer_epoch_ptr = reinterpret_cast<__gm__ volatile uint64_t*>(&kWorkspace.retired.get_ptr(peer_base)->epoch);
@@ -245,16 +247,9 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             for (uint32_t slot_idx = lane_idx; slot_idx < num_send_tokens; slot_idx += kNumThreadsPerWarp) {
                 const uint32_t token_topk_idx = token_topk_idx_ptr[slot_idx];
                 const uint32_t weight_bits = *kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, token_topk_idx);
-                if constexpr (kLowLatency) {
-                    asc_stcg(kWorkspace.fast_src_metadata.get_ptr(remote_base,
-                        meta_bank * layout::kFastSrcMetadataBankElems +
-                        kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, layout::kNumFastSrcSlotsPerExpert)),
-                        (static_cast<uint64_t>(weight_bits) << 32) | layout::kRecordArrivalBit | token_topk_idx);
-                } else {
-                    asc_stcg(kWorkspace.src_token_metadata.get_ptr(remote_base,
-                        kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, 0)),
-                        (static_cast<uint64_t>(weight_bits) << 32) | token_topk_idx);
-                }
+                asc_stcg((kLowLatency ? kWorkspace.fast_src_metadata : kWorkspace.src_token_metadata).get_ptr(
+                    remote_base, (kLowLatency ? meta_bank * layout::kFastSrcMetadataBankElems : 0) + kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, kLowLatency ? layout::kNumFastSrcSlotsPerExpert : 0)),
+                    (static_cast<uint64_t>(weight_bits) << 32) | (kLowLatency ? layout::kRecordArrivalBit : 0) | token_topk_idx);
             }
         }
         if constexpr (not kLowLatency) {

@@ -1,5 +1,5 @@
 #pragma once
-#include <deep_gemm/mega_moe_timer.hpp>
+#include <deep_gemm/ep64_dispatch/timer_layout.hpp>
 
 #ifndef DEEP_GEMM_DISPATCH_TIMER
 #define DEEP_GEMM_DISPATCH_TIMER 0
@@ -12,27 +12,27 @@ template <bool Enabled>
 struct NativeTimer {
     __gm__ int64_t* data = nullptr;
     uint32_t lane = 0;
-    uint32_t counts[AscendTimer::DYNAMIC_TYPE_COUNT_ENUM]{};
+    uint32_t counts[DispatchTimer::DYNAMIC_TYPE_COUNT_ENUM]{};
 
     __aicore__ void open(__gm__ int64_t* buffer, uint32_t index) {
         if constexpr (Enabled) {
             data = buffer;
             lane = index;
-            fixed(AscendTimer::KERNEL_TIMING_IDX, asc_get_system_cycle(), 0);
+            fixed(DispatchTimer::KERNEL_TIMING_IDX, asc_get_system_cycle(), 0);
         }
     }
 
-    __aicore__ void fixed(AscendTimer::FixedTiming type, uint64_t begin, uint64_t end) {
+    __aicore__ void fixed(DispatchTimer::FixedTiming type, uint64_t begin, uint64_t end) {
         if constexpr (Enabled) {
-            asc_store_dev(data + lane * AscendTimer::COUNTERS_PER_CORE + 2 * type, static_cast<int64_t>(begin));
-            asc_store_dev(data + lane * AscendTimer::COUNTERS_PER_CORE + 2 * type + 1, static_cast<int64_t>(end));
+            asc_store_dev(data + lane * DispatchTimer::COUNTERS_PER_CORE + 2 * type, static_cast<int64_t>(begin));
+            asc_store_dev(data + lane * DispatchTimer::COUNTERS_PER_CORE + 2 * type + 1, static_cast<int64_t>(end));
         }
     }
 
-    __aicore__ void dynamic(AscendTimer::DynamicTimingType type, uint64_t begin, uint64_t end,
+    __aicore__ void dynamic(DispatchTimer::DynamicTimingType type, uint64_t begin, uint64_t end,
                             uint32_t tile = 0, uint32_t rows = 1) {
         if constexpr (Enabled) {
-            using namespace AscendTimer;
+            using namespace DispatchTimer;
             const auto index = counts[type]++;
             if (index < MAX_DYNAMIC_ITER) {
                 const auto slot = FIXED_TIMING_COUNT + type * MAX_DYNAMIC_ITER + index;
@@ -54,7 +54,7 @@ struct NativeTimer {
 
     __aicore__ void close() {
         if constexpr (Enabled) {
-            using namespace AscendTimer;
+            using namespace DispatchTimer;
             asc_store_dev(data + lane * COUNTERS_PER_CORE + 1, static_cast<int64_t>(asc_get_system_cycle()));
             for (uint32_t i = 0; i < DYNAMIC_TYPE_COUNT_ENUM; ++i)
                 asc_store_dev(data + N_TIMING_COUNTER + lane * DYNAMIC_ITER_PER_CORE + i, static_cast<int64_t>(counts[i]));

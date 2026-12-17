@@ -5,7 +5,7 @@ import struct
 
 
 def _host_function(domain):
-    # 当前固定SDK365cb尚未在api.h声明该入口，导出为以下C++符号。
+    # 当前 TileXR main 尚未在 api.h 声明该 Host bootstrap 入口，导出为以下C++符号。
     # 新SDK若公开相同C接口，优先使用公开名；不改变参数布局。
     names = ('TileXRCommHostAllGatherTimeout', '_Z30TileXRCommHostAllGatherTimeoutPvPKvmS_j')
     function = next((getattr(domain.library, name) for name in names if hasattr(domain.library, name)), None)

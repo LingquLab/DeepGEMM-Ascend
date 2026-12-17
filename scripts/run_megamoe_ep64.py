@@ -125,12 +125,12 @@ def launch(args, output, code):
             if args.combine_policy != 'auto':
                 test += ['--combine-policy', args.combine_policy]
             if args.comm_backend == 'tilexr':
-                test += ['--comm-backend', 'tilexr', '--tilexr-source', str(args.tilexr_source),
+                test += ['--comm-backend', 'tilexr',
                          '--tilexr-install', str(args.tilexr_install),
                          '--tilexr-domain', str(args.tilexr_domain),
                          '--tilexr-rounds', str(args.tilexr_rounds), '--skip-prof']
-                if args.dispatch_urma_write:
-                    test.append('--dispatch-urma-write')
+                if args.tilexr_source:
+                    test += ['--tilexr-source', str(args.tilexr_source)]
                 if args.dispatch_phase_trace:
                     test += ['--dispatch-phase-dir', str(stage / 'phase-trace')]
             if args.urma_ports != 'auto':
@@ -267,8 +267,8 @@ def verify(args, output):
                 if op_mode == 'no-dispatch' and any(e['name'].startswith(('AIV_METADATA', 'AIV_DISPATCH_'))
                                                        for e in trace['traceEvents']):
                     raise RuntimeError(f'Unexpected dispatch in no-dispatch trace: {directory}, rank {rank}')
-                if metadata['timer_protocol'] != 5:
-                    raise RuntimeError(f'Expected native timer protocol 5: {directory}, rank {rank}')
+                if metadata['timer_protocol'] not in (4, 8, 9, 10, 11):
+                    raise RuntimeError(f'Expected timer protocol 4, 8, 9, 10 or 11: {directory}, rank {rank}')
                 alignment = metadata.get('clock_alignment')
                 if args.clock_align and (not alignment or 'release_skew_cycles' not in alignment):
                     raise RuntimeError(f'Missing verified clock alignment: {directory}, rank {rank}')
@@ -458,26 +458,22 @@ def main():
         parser.set_defaults(clock_align=default_clock)
     parser.add_argument('--comm-backend', choices=('hccl', 'tilexr'), default='hccl',
                         help='通信域后端，默认hccl；tilexr使用TileXR memory domain运行完整融合算子')
-    parser.add_argument('--dispatch-urma-write', action='store_true',
-                        help='默认关闭；TileXR改用URMA WRITE Dispatch；不传时使用原生MTE kernel与TileXR memory domain')
     parser.add_argument('--dispatch-phase-trace', action='store_true',
-                        help='默认关闭；TileXR七模式独立phase捕获：URMA为设备细分事件，MTE为原生GM timer投影；不计入正式采样')
-    parser.add_argument('--tilexr-source', type=Path, help='所有节点一致的TileXR PR268源码绝对路径')
+                        help='默认关闭；TileXR七模式独立phase捕获：导出原生GM timer事件投影；不计入正式采样')
+    parser.add_argument('--tilexr-source', type=Path, help='可选 TileXR main 源码绝对路径，仅保留旧命令兼容；运行使用安装 SDK')
     parser.add_argument('--tilexr-install', type=Path, help='与当前候选头文件匹配的TileXR安装绝对路径')
     parser.add_argument('--tilexr-domain', type=int, default=40, help='TileXR起始通信域，默认40')
     parser.add_argument('--tilexr-rounds', type=int, default=3, help='TileXR复用校验轮数，默认3，至少3')
     args = parser.parse_args()
     if args.timer_warmups < 0:
         parser.error('--timer-warmups必须非负')
-    if args.dispatch_urma_write and args.comm_backend != 'tilexr':
-        parser.error('此launcher的--dispatch-urma-write仅支持TileXR')
     if args.dispatch_phase_trace and args.comm_backend != 'tilexr':
         parser.error('--dispatch-phase-trace需要TileXR后端')
     if args.comm_backend == 'tilexr':
         from megamoe_tilexr_modes import MODES
         from megamoe_tilexr import validate_topology
         try:
-            validate_topology(len(args.hosts) * args.num_processes, args.num_processes, args.dispatch_urma_write)
+            validate_topology(len(args.hosts) * args.num_processes, args.num_processes)
         except ValueError as error:
             parser.error(str(error))
         modes = MODES
@@ -488,10 +484,10 @@ def main():
             parser.error('TileXR七模式都是单次融合launch，clock仅支持at-first；every暂不支持')
         if args.low_latency != 1:
             parser.error('TileXR统一阶段入口需要--LL 1')
-        if (not args.tilexr_source or not args.tilexr_install or not args.tilexr_source.is_absolute() or
+        if (not args.tilexr_install or (args.tilexr_source and not args.tilexr_source.is_absolute()) or
                 not args.tilexr_install.is_absolute() or args.tilexr_rounds < 3 or
                 not 1 <= args.tilexr_domain <= 65536 - len(args.num_tokens) - args.port):
-            parser.error('TileXR需要源码/安装绝对路径、至少3轮和有效通信域')
+            parser.error('TileXR需要安装绝对路径、至少3轮和有效通信域；源码路径若提供也须为绝对路径')
     if args.urma_ports != 'auto' and (args.combine_policy != 'urma-v0' or args.op_mode not in FUSED_MODES):
         parser.error('--urma-ports 6/6+2 需要 full/no-dispatch 与 --combine-policy urma-v0')
     if args.combine_policy == 'urma-v0' and (args.low_latency != 1 or

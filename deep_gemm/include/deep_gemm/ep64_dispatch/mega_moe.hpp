@@ -872,7 +872,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                 asc_load_dev(kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx)), false);
         });
         if constexpr (PhaseTrace<kTrace>::kTimer)
-            trace.timer.fixed(AscendTimer::AIV_FINAL_REDUCE_POLL, poll_begin, trace.now());
+            trace.timer.fixed(DispatchTimer::AIV_FINAL_REDUCE_POLL, poll_begin, trace.now());
     } else {
         struct { uint32_t tok = ~0u, valid = 0, pending = 0, meta[kConfig.num_topk]{}; } slots[kPreloadStages ? kPreloadStages : 1]{};
         const uint64_t poll_begin = trace.now();
@@ -899,7 +899,7 @@ __aicore__ __forceinline__ void combine_reduce(__gm__ uint8_t* buffer, __gm__ rm
                 asc_load_dev(kWorkspace.combine_ready_prefix.get_ptr(buffer, peer_idx)), false);
         });
         if constexpr (PhaseTrace<kTrace>::kTimer)
-            trace.timer.fixed(AscendTimer::AIV_FINAL_REDUCE_POLL, poll_begin, trace.now());
+            trace.timer.fixed(DispatchTimer::AIV_FINAL_REDUCE_POLL, poll_begin, trace.now());
 
         // Empty ranks also wait for peer writes before the next invocation reuses scratch
         for (uint32_t peer_idx = aiv_idx; peer_idx < kConfig.num_ranks; peer_idx += kNumAIVs) {

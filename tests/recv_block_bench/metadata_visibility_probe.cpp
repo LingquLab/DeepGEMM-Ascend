@@ -36,10 +36,11 @@ int main(int argc, char** argv) {
                 CHECK_ACL(aclrtLaunchKernelWithHostArgs(function, 1, stream, nullptr, &args, sizeof(args), nullptr, 0));
                 CHECK_ACL(aclrtSynchronizeStream(stream));
                 CHECK_ACL(aclrtMemcpy(host, sizeof(*host), allocation, sizeof(*host), ACL_MEMCPY_DEVICE_TO_HOST));
-                std::printf("%s{\"dma_clear\":%u,\"prime_scalar\":%u,\"producer_delay\":%u,\"failures\":%llu,\"first_trial\":%llu,\"first_expert\":%llu,\"first_mask\":%llu}",
+                std::printf("%s{\"dma_clear\":%u,\"prime_scalar\":%u,\"producer_delay\":%u,\"failures\":%llu,\"first_trial\":%llu,\"first_expert\":%llu,\"first_mask\":%llu,\"consumer_step\":%llu,\"producer_step\":%llu}",
                     first ? "" : ",", mode, prime, delay, static_cast<unsigned long long>(host->result[0]),
                     static_cast<unsigned long long>(host->result[1]), static_cast<unsigned long long>(host->result[2]),
-                    static_cast<unsigned long long>(host->result[3]));
+                    static_cast<unsigned long long>(host->result[3]), static_cast<unsigned long long>(host->result[9]),
+                    static_cast<unsigned long long>(host->result[10]));
                 first = false;
             }
         }

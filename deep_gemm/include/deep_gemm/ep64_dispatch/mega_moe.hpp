@@ -446,8 +446,15 @@ __aicore__ inline bool advance_combine_reduce(__gm__ uint8_t* buffer, __gm__ rms
                     const uint64_t reduce_begin = trace.now();
                     notify<PIPE_MTE2, PIPE_V>(kReduceFull, s);
                     wait<PIPE_MTE2, PIPE_V>(kReduceFull, s);
-                    vf_combine_reduce_sentinel<kHasSharedExperts, kCheck512BOnly>(
-                        ub_inputs, ub_output, num_routed, kConfig.hidden, ub_sentinel_status, s);
+                    // A full route set has a compile-time count. Keep its FP32
+                    // additions in route order while unrolling the inner loop.
+                    if (routed_valid == kRoutedMask) {
+                        vf_combine_reduce_sentinel<kHasSharedExperts, kCheck512BOnly, kConfig.num_topk>(
+                            ub_inputs, ub_output, num_routed, kConfig.hidden, ub_sentinel_status, s);
+                    } else {
+                        vf_combine_reduce_sentinel<kHasSharedExperts, kCheck512BOnly>(
+                            ub_inputs, ub_output, num_routed, kConfig.hidden, ub_sentinel_status, s);
+                    }
                     notify<PIPE_V, PIPE_MTE3>(kReduceOutputFull, s);
                     notify<PIPE_V, PIPE_S>(kSentinelChecked, s);
                     trace.end(PhaseEvent::ReduceTail, reduce_begin, item.tok, 0, kConfig.hidden);

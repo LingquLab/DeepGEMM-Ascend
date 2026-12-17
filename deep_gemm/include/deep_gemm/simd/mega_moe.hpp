@@ -366,7 +366,7 @@ __simd_vf__ inline void vf_check_sentinel(__ubuf__ bfloat16_t* row, uint32_t num
     asc_storealign_1st(status, acc0, static_cast<int32_t>(status_idx));
 }
 
-template <bool kHasShared, bool kCheckSentinel, typename rmsnorm_type>
+template <bool kHasShared, bool kCheckSentinel, uint32_t kNumRouted = 0, typename rmsnorm_type>
 __simd_callee__ inline void combine_reduce_sentinel_vec(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type*& output_ptr,
                                                         uint32_t channel_idx, uint32_t num_routed, uint32_t num_channels,
                                                         const vector_bfloat16_t& zero_bf16,
@@ -376,14 +376,16 @@ __simd_callee__ inline void combine_reduce_sentinel_vec(__ubuf__ bfloat16_t* inp
     const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
     vector_float sum0, sum1;
     auto input_ptr = inputs + channel_idx;
-    if (num_routed > 0) {
+    const uint32_t routed_count = kNumRouted ? kNumRouted : num_routed;
+    if (routed_count > 0) {
         vector_bfloat16_t first;
         asc_loadalign_postupdate(first, input_ptr, num_channels);
         if constexpr (kCheckSentinel)
             asc_max(sentinel_max0, sentinel_max0, reinterpret_cast<vector_uint16_t&>(first), mask_b16);
         asc_intlv(reinterpret_cast<vector_bfloat16_t&>(sum0), reinterpret_cast<vector_bfloat16_t&>(sum1), zero_bf16, first);
         uint32_t input_idx = 1;
-        for (; input_idx + 1 < num_routed; input_idx += 2) {
+        #pragma unroll
+        for (; input_idx + 1 < routed_count; input_idx += 2) {
             vector_bfloat16_t v_a, v_b;
             vector_float f0, f1, g0, g1;
             asc_loadalign_postupdate(v_a, input_ptr, num_channels);
@@ -399,7 +401,7 @@ __simd_callee__ inline void combine_reduce_sentinel_vec(__ubuf__ bfloat16_t* inp
             asc_add(sum0, sum0, g0, mask_b32);
             asc_add(sum1, sum1, g1, mask_b32);
         }
-        if (input_idx < num_routed) {
+        if (input_idx < routed_count) {
             vector_bfloat16_t value;
             vector_float value0, value1;
             asc_loadalign_postupdate(value, input_ptr, num_channels);
@@ -439,7 +441,8 @@ __simd_callee__ inline void combine_reduce_sentinel_vec(__ubuf__ bfloat16_t* inp
 // When kCheck512BOnly is true (and 512B chunks arrive atomically), only the second 256B vector of each 512B chunk
 // (holding the 32B tail flag) is checked with asc_max, halving sentinel-check SIMD instructions with zero extra loads.
 // Stores max_u16 across checked routed elements into status[status_idx] (0xFFFF iff any checked sentinel remains).
-template <bool kHasShared, bool kCheck512BOnly = false, typename rmsnorm_type>
+// kNumRouted=0 preserves the runtime-count path; a positive value requires that exact routed count.
+template <bool kHasShared, bool kCheck512BOnly = false, uint32_t kNumRouted = 0, typename rmsnorm_type>
 __simd_vf__ inline void vf_combine_reduce_sentinel(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type* output,
                                                    uint32_t num_routed, uint32_t num_channels,
                                                    __ubuf__ uint16_t* status, uint32_t status_idx) {
@@ -455,14 +458,14 @@ __simd_vf__ inline void vf_combine_reduce_sentinel(__ubuf__ bfloat16_t* inputs, 
 
     if constexpr (kCheck512BOnly) {
         for (uint32_t channel_idx = 0; channel_idx < num_channels; channel_idx += 2 * kNumChannelsPerVector) {
-            combine_reduce_sentinel_vec<kHasShared, false>(
+            combine_reduce_sentinel_vec<kHasShared, false, kNumRouted>(
                 inputs, output_ptr, channel_idx, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1);
-            combine_reduce_sentinel_vec<kHasShared, true>(
+            combine_reduce_sentinel_vec<kHasShared, true, kNumRouted>(
                 inputs, output_ptr, channel_idx + kNumChannelsPerVector, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1);
         }
     } else {
         for (uint32_t channel_idx = 0; channel_idx < num_channels; channel_idx += kNumChannelsPerVector)
-            combine_reduce_sentinel_vec<kHasShared, true>(
+            combine_reduce_sentinel_vec<kHasShared, true, kNumRouted>(
                 inputs, output_ptr, channel_idx, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1);
     }
     asc_max(sentinel_max0, sentinel_max0, sentinel_max1, mask_b16);

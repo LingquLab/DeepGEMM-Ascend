@@ -313,10 +313,19 @@ __aicore__ constexpr uint32_t dispatch_rotated_peer(uint32_t idx, uint32_t rank,
         const uint32_t card_off = idx % kNode;
         const uint32_t rot_node = (node_off + rank) % remote_nodes;
         const uint32_t dst_node = rot_node >= my_node ? rot_node + 1u : rot_node;
-        const uint32_t dst_card = (card_off + rank) % kNode;
+        // Two-port owners have card_off % 4 == rank % 4. An even
+        // rotation makes their destination residue 3*rank % 4, covering
+        // every card twice per source node instead of only even cards.
+        const uint32_t dst_card = (card_off + 2u * rank) % kNode;
         return dst_node * kNode + dst_card;
     }
     return (rank + 1u + idx) % ranks;
+}
+// Same owner in Dispatch and Combine. One physical SQ/CQ per non-self local slot.
+__aicore__ constexpr uint32_t fullmesh_peer(uint32_t core, uint32_t rank, uint32_t ranks) {
+    const uint32_t first = (ranks - 8) % 32;
+    return core >= first && core < first + 7 ?
+        dispatch_rotated_peer(ranks - 8 + core - first, rank, ranks) : rank;
 }
 // Both ends derive the same slot from the logical expert and its source-local row.
 // In a balanced stripe each source contributes BLOCK_M / ranks rows per M block.

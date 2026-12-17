@@ -233,11 +233,15 @@ class TimerTests(unittest.TestCase):
     def test_native_dispatch_details_without_phase_buffer(self):
         raw = Raw()
         base = timer.DISPATCH_BASE + 63 * timer.DISPATCH_STRIDE
-        ids = [70, 72, 68, 38, 65, 62, 63, 64, 58, 69, 71, 73, 42, 67, 14]
+        ids = [70, 72, 68, 38, 65, 62, 63, 64, 58, 69, 71, 73, 42, 67, 14, 75]
         raw.data[base] = len(ids)
         for i, event_id in enumerate(ids):
             t = 1100 + i * 100
             values = [t, t if event_id in (70, 68, 69, 71) else t + 10, event_id, 2, 17, 3, 0]
+            if event_id == 64:
+                values[-1] = (2 << 32) | 56
+            if event_id == 75:
+                values[-1] = (1 << 32) | 3
             if event_id == 65:
                 values[-1] = -4294967294  # SQ [0xffffffff, 2)
             for j, value in enumerate(values):
@@ -263,6 +267,10 @@ class TimerTests(unittest.TestCase):
         self.assertEqual(events[65]['args']['head'], 2)
         self.assertEqual(events[62]['args']['jobs'], 17)
         self.assertEqual(events[64]['dur'], .01)
+        self.assertEqual(events[64]['args']['ports'], 2)
+        self.assertEqual(events[64]['args']['qp'], 56)
+        self.assertEqual(events[75]['args']['transport'], 'fullmesh')
+        self.assertEqual(events[75]['args']['qp'], 3)
         raw.data[base] = timer.DISPATCH_CAPACITY + 1
         with self.assertRaisesRegex(ValueError, 'truncated'):
             timer.decode(raw)

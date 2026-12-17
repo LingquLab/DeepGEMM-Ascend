@@ -26,7 +26,7 @@ __aicore__ inline void commit_dispatch(tilexr_combine::Jetty& jetty, uint32_t he
         jetty.commit_to(head, completions);
         const auto end = trace.now();
         if (previous != jetty.state->committed_head)
-            trace.record(PhaseEvent::DispatchDoorbell, begin, end, previous, head, completions);
+            trace.record(PhaseEvent::DispatchDoorbell, begin, end, previous, head, completions, jetty.route_tag());
     } else {
         jetty.commit_to(head, completions);
     }
@@ -34,7 +34,7 @@ __aicore__ inline void commit_dispatch(tilexr_combine::Jetty& jetty, uint32_t he
 
 template <const auto& kWorkspace, bool kTrace, class Retire>
 __aicore__ inline void advance_fast_dispatch(
-        DispatchCursor& cursor, tilexr_combine::Jetty& jetty, __ubuf__ DispatchRange* ranges, __ubuf__ uint32_t* local_row,
+        DispatchCursor& cursor, tilexr_combine::Jetty& network, tilexr_combine::Jetty& mesh, __ubuf__ DispatchRange* ranges, __ubuf__ uint32_t* local_row,
         __gm__ uint8_t* buffer, __ubuf__ int64_t* offsets, uint32_t rank, uint32_t core,
         const layout::DispatchPlan& plan, uint64_t epoch, const Retire& retire, PhaseTrace<kTrace>& trace) {
     constexpr auto& cfg = kWorkspace.config;
@@ -44,7 +44,8 @@ __aicore__ inline void advance_fast_dispatch(
     constexpr uint32_t ordered = TileXR::TILEXR_UDMA_SQE_FLAG_STRONG_ORDER | 0x04U | 0x08U;
     constexpr uint32_t completion = TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION;
     static_assert(ranks <= 64 && remote <= 2 * kNumAICores);
-    auto state = jetty.state;
+    auto* active = &network;
+    auto state = active->state;
     const auto routes = kWorkspace.expert_token_topk_idx.get_ptr(buffer);
     const uint64_t x = reinterpret_cast<uint64_t>(kWorkspace.input.acts.data.get_ptr(buffer));
     const uint64_t sf = reinterpret_cast<uint64_t>(kWorkspace.input.acts.sf.get_ptr(buffer));
@@ -62,13 +63,14 @@ __aicore__ inline void advance_fast_dispatch(
     const auto flush = [&]() __aicore__ {
         if (!bb) return;
         const auto start = trace.now();
+        auto& jetty = *active;
         jetty.begin_stage(state->head - bb);
         asc_sync_data_barrier(DSB_UB);
         constexpr PipeEvent<PIPE_S, PIPE_V> ready{5};
         notify<PIPE_S, PIPE_V>(ready);
         wait<PIPE_S, PIPE_V>(ready);
         asc_vf_call<vf_build_fast_wqes<kWorkspace>>(
-            dim3(layout::kDispatchSimtThreads, 1, 1), ranges, state->peers,
+            dim3(layout::kDispatchSimtThreads, 1, 1), ranges, jetty.cache,
             reinterpret_cast<__ubuf__ uint64_t*>(jetty.scratch()), routes,
             x, sf, jobs, jetty.stage_head(), state->sq_depth, jetty.local_token_hi());
         constexpr PipeEvent<PIPE_V, PIPE_S> built_event{5};
@@ -88,7 +90,7 @@ __aicore__ inline void advance_fast_dispatch(
     };
     const auto publish = [&]() __aicore__ {
         flush();
-        commit_dispatch(jetty, state->head, state->completions, trace);
+        commit_dispatch(*active, state->head, state->completions, trace);
     };
 
     // Always finish a batch before advancing to the next. A delayed peer may
@@ -141,7 +143,7 @@ __aicore__ inline void advance_fast_dispatch(
             const auto start = trace.now();
             if constexpr (kTrace || PhaseTrace<kTrace>::kTimer)
                 trace.record(PhaseEvent::DispatchSourceReady, start, start, batch, peer, rows, expert);
-            if (!jetty.has_peer(peer)) {
+            if (!network.has_peer(peer)) {
                 assert(peer / 8 == rank / 8 && peer != rank);
                 constexpr uint32_t stride = layout::dispatch_zc_row_stride(cfg.hidden);
                 auto base = layout::SymBuffer::map(buffer, peer, offsets);
@@ -165,6 +167,14 @@ __aicore__ inline void advance_fast_dispatch(
                 trace.end(PhaseEvent::DispatchMteWrite, start, batch, peer, rows, expert);
                 continue;
             }
+            // Never mix WQEs from different SQs in one UB stage.
+            auto* next_queue = peer == mesh.mesh_peer ? &mesh : &network;
+            assert(peer / 8 != rank / 8 || next_queue == &mesh);
+            if (active != next_queue) {
+                publish();
+                active = next_queue;
+                state = active->state;
+            }
             const uint32_t head = state->head;
             uint32_t sent = 0;
             while (sent < rows) {
@@ -177,7 +187,7 @@ __aicore__ inline void advance_fast_dispatch(
                 if (used + min(room, ((remaining + 1u) & ~1u) + 1u) > room ||
                     state->completions - state->completed + 1 >= state->cq_depth) {
                     publish();
-                    retire();
+                    retire(*active);
                 }
                 const uint32_t free_bb = room - (state->head - state->start_head);
                 const uint32_t n = min(remaining, (min(capacity, free_bb) - 1u) & ~1u);

@@ -21,6 +21,7 @@ struct TileXRChannel {
     uint64_t peer_cache;
     uint32_t peer;
     uint32_t qp;
+    uint64_t fullmesh_info;
 };
-static_assert(sizeof(TileXRChannel) == 40);
+static_assert(sizeof(TileXRChannel) == 48);
 }

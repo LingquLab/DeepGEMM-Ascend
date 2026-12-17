@@ -233,6 +233,8 @@ def verify_dispatch_modes(args, output):
                     expected['intra_node_transport'] = getattr(args, 'intra_node_transport', 'urma')
                     expected['dispatch_qp_begin'] = world
                     expected['dispatch_qp_end'] = world + 31
+                    if expected['intra_node_transport'] == 'urma':
+                        expected.update(fullmesh_connected=7, fullmesh_mask=255 ^ (1 << (rank % 8)))
                 transport = record.get('transport_info') or {}
                 if (any(transport.get(k) != value for k, value in expected.items()) or
                         transport.get('completion_policy') != 'batch-ordered-cqe-sq-frontier' or

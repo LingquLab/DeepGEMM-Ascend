@@ -1,4 +1,5 @@
 #include <deep_gemm/ep64_dispatch/layout.hpp>
+#include <deep_gemm/comm/combine_qp_layout.hpp>
 #include <algorithm>
 #include <cassert>
 #include <vector>
@@ -46,7 +47,32 @@ static void check_workspace(uint32_t ranks, uint32_t experts) {
     assert(draft.num_aligned_bytes <= target.num_aligned_bytes);
 }
 
+static void check_ep32_ports() {
+    for (uint32_t node = 0; node < 4; ++node) {
+        uint32_t two_in[32]{};
+        for (uint32_t r = node * 8; r < node * 8 + 8; ++r) {
+            uint32_t two_out[4]{}, mask = 0;
+            for (uint32_t c = 0; c < 32; ++c) {
+                const auto mesh = l::fullmesh_peer(c, r, 32);
+                if (c >= 24 && c < 31) {
+                    assert(mesh == l::dispatch_rotated_peer(c, r, 32));
+                    mask |= 1u << (mesh % 8);
+                } else assert(mesh == r);
+                if (c < 24 && deep_gemm::urma::tilexr_combine_qp_slot(c, r, 32, 8) >= 24) {
+                    const auto dst = l::dispatch_rotated_peer(c, r, 32);
+                    ++two_in[dst];
+                    ++two_out[dst / 8];
+                }
+            }
+            assert(mask == (255u ^ (1u << (r % 8))));
+            for (uint32_t d = 0; d < 4; ++d) assert(two_out[d] == (d == node ? 0 : 2));
+        }
+        for (uint32_t d = 0; d < 32; ++d) assert(two_in[d] == (d / 8 == node ? 0 : 2));
+    }
+}
+
 int main() {
+    check_ep32_ports();
     check_workspace(32, 192);
     for (uint32_t ranks : {8u, 16u, 32u, 64u}) {
         check_workspace(ranks, 384);

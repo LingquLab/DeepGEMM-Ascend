@@ -497,7 +497,7 @@ static void __instantiate() {{ auto p = reinterpret_cast<void*>(&deep_gemm::ep64
     });
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
     m.attr("_tilexr_combine_protocol_version") = 2;
-    m.attr("_tilexr_fast_wqe_version") = 2;
+    m.attr("_tilexr_fast_wqe_version") = 3;
     m.def("_tilexr_dispatch_domain", &deep_gemm::tilexr_dispatch_domain,
           py::arg("library"), py::arg("communicator"), py::arg("bytes"), py::arg("rank"),
           py::arg("local_urma") = false);

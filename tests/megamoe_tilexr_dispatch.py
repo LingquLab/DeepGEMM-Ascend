@@ -16,7 +16,7 @@ class DispatchDomain:
         self.local_urma = dispatch_urma and intra_node_transport == 'urma'
         if combine_urma and getattr(deep_gemm._C, '_tilexr_combine_protocol_version', 0) != 2:
             raise RuntimeError('TileXR批次Combine需要重建当前源码的Host扩展，不能复用旧Host库')
-        if dispatch_urma and getattr(deep_gemm._C, '_tilexr_fast_wqe_version', 0) != 2:
+        if dispatch_urma and getattr(deep_gemm._C, '_tilexr_fast_wqe_version', 0) != 3:
             raise RuntimeError('TileXR fast-WQE Dispatch 需要重建当前源码的 Host 扩展')
         self.comm = ct.c_void_p()
         self.library = ct.CDLL(str(prefix / 'lib64/libtile-comm.so'), mode=ct.RTLD_GLOBAL)
@@ -65,6 +65,9 @@ class DispatchDomain:
             bridge_args = (self.library._handle, self.comm.value, self.bytes, group.rank())
             bridge = (deep_gemm._C._tilexr_dispatch_domain(*bridge_args, self.local_urma)
                       if dispatch_urma else deep_gemm._C._tilexr_dispatch_domain(*bridge_args))
+            if self.local_urma:
+                self.transport_info.update(fullmesh_connected=bridge['fullmesh_connected'],
+                                           fullmesh_mask=bridge['fullmesh_mask'])
             self.descriptors, self.channels = bridge['descriptors'], bridge['channels']
             self.combine_descriptors = bridge['combine_descriptors']
             self.peer_cache = bridge['peer_cache']

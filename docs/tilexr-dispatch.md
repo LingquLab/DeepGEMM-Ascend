@@ -92,11 +92,15 @@ Perfetto 中查看 AIV1 的 `AIV_DISPATCH_WQE_BUILD`、`AIV_DISPATCH_SQ_PUBLISH`
 
 TileXR `--dispatch-urma-write` 下默认使用 URMA v0 Combine 和 6+2 口，显式 `--combine-policy mte` 只切换 Combine。跨机分配保持 24 个六口 QP 和 8 个两口 QP，`--urma-ports 6` 可强制全六口。其他 Dispatch 路径沿用原来的自动策略。
 
+EP32 默认每个 rank 的 AIV1 核 0–23 各发一个跨机 peer，每个远端节点分六口 6 个、两口 2 个。核 24–30 各负责一个机内 FullMesh 专用 QP，31 不发 Dispatch。Combine 按行分配跨机写，机内写仍由同一组专用 QP 的唯一拥有核提交。独立 SQ/CQ 共用核内暂存区。机内 MTE 写对照可用 --intra-node-transport mte。均衡路由下跨机有效载荷比为 3:1，非均衡时按实际行数统计。
+
+Timer 和 Phase 的 64、75 分别记录 Dispatch 和 Combine 当场敲门铃，flags 高 32 位为 6、2 或 1（FullMesh），低 32 位为网络 QP 编号或机内全局 peer，FullMesh QP 为 peer % 8。旧版 64 的 flags 为 0。按核和队列关联 65 的 Dispatch 行数，75 直接记录 Combine 行数。不能用门铃次数推算带宽。
+
 ## 检查范围与限制
 
-三轮输入种子依次为0、1、0，检查输出有限值、重复输入输出一致性和独立汇总的 expert counts。URMA Combine 每轮额外运行相同输入、权重、路由及同一Dispatch实现的 MTE Combine，并进行逐元素精确对拍；同时用各source路由推导跨机发送行数，与实际WQE行数精确比较。该对照验证Combine，不是Dispatch独立数学参考。
+三轮输入种子依次为0、1、0，检查输出有限值、重复输入输出一致性和独立汇总的 expert counts。URMA Combine 每轮额外运行相同输入、权重、路由及同一Dispatch实现的 MTE Combine，并进行逐元素精确对拍；同时用各source路由推导 URMA 发送行数，与实际WQE行数精确比较。该对照验证Combine，不是Dispatch独立数学参考。
 
-该入口按每机8卡接受EP8/16/64、低延迟模式、BF16输出；EP8使用MTE，URMA Dispatch仍只接受EP16/64。新增EP8/64仅完成CPU检查，C++/设备编译与实机未测；既有设备证据仍仅覆盖相应EP16组合。timer、clock和正式event采样已接通，具体实测组合见能力矩阵。phase trace使用launcher的 `--dispatch-phase-trace` 或直接worker的 `--dispatch-phase-dir <path>`，默认关闭；额外调用导出96lane NPY及JSON，核对容量、丢失记录和被裁剪阶段的事件缺席。原始cycle保留rank-local；clock开启时附带rank0坐标映射。Host桥临时镜像TileXR的通信参数与注册信息布局，必须配合匹配版本使用；这不是稳定的跨版本ABI。
+该入口按每机8卡接受EP8/16/32/64、低延迟模式、BF16输出；EP8使用MTE，URMA Dispatch仍只接受EP16/32/64。新增EP8/64仅完成CPU检查，C++/设备编译与实机未测；既有设备证据仍仅覆盖相应EP16组合。timer、clock和正式event采样已接通，具体实测组合见能力矩阵。phase trace使用launcher的 `--dispatch-phase-trace` 或直接worker的 `--dispatch-phase-dir <path>`，默认关闭；额外调用导出96lane NPY及JSON，核对容量、丢失记录和被裁剪阶段的事件缺席。原始cycle保留rank-local；clock开启时附带rank0坐标映射。Host桥临时镜像TileXR的通信参数与注册信息布局，必须配合匹配版本使用；这不是稳定的跨版本ABI。
 
 ### 独立开启timer、clock和正式采样
 

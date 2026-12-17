@@ -21,7 +21,7 @@ def export_native_events(events, path, mode, clock_alignment=None):
         forbidden.update(('AIC_METADATA_WAIT', 'AIV_COMBINE_WAIT'))
     if 'combine' not in stages:
         # COMBINE_WAIT是GMM2/FIX等待，END/OUTPUT_SYNC属于公共收尾，不能禁用。
-        forbidden.update(('AIV_COMBINE_SYNC', 'AIV_COMBINE_ISSUE', 'AIV_REDUCE_ISSUE',
+        forbidden.update(('AIV_COMBINE_SYNC', 'AIV_COMBINE_DOORBELL', 'AIV_COMBINE_ISSUE', 'AIV_REDUCE_ISSUE',
                           'AIV_FINAL_REDUCE_POLL', 'AIV_FINAL_CROSS_RANK_WAIT'))
     if set(names) & forbidden:
         raise AssertionError(f'phase trace含被裁剪阶段事件: {sorted(set(names) & forbidden)}')
@@ -95,7 +95,7 @@ def export_trace(trace, path, mode, clock_alignment=None):
         forbidden.update((2, 3, 9, 10, 25, *range(27, 37), 37, 38, 41, 42, 44, 45, 46, 47,
                           52, 53, 54, 55, 56, 57, 58, 59, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74))
     if mode in ('dispatch', 'no-combine', 'no-dispatch-combine'):
-        forbidden.update((13, 14, 15, 16, 17, 26))
+        forbidden.update((13, 14, 15, 16, 17, 26, 75))
     if events & forbidden:
         raise AssertionError(f'phase trace含被裁剪阶段事件: {sorted(events & forbidden)}')
     return _write_trace(array, path, mode, clock_alignment, source='urma_device_phase',
@@ -104,4 +104,4 @@ def export_trace(trace, path, mode, clock_alignment=None):
                                      '68': 'DispatchSourceReady', '69': 'DispatchSendDone',
                                      '70': 'DispatchSendBegin', '71': 'DispatchRecvBegin',
                                      '72': 'DispatchSourceWait', '73': 'DispatchRecordRetry',
-                                     '74': 'DispatchMteWrite'})
+                                     '74': 'DispatchMteWrite', '75': 'CombineDoorbell'})

@@ -45,7 +45,8 @@ DETAILS = {
     58: ('AIV_DISPATCH_CHUNK_POST', 'sender batch head first_batch'),
     62: ('AIV_DISPATCH_WQE_BUILD', 'head jobs bb ranges'),
     63: ('AIV_DISPATCH_SQ_PUBLISH', 'head jobs bb wait_mte3'),
-    64: ('AIV_DISPATCH_DOORBELL', 'previous_head head completions'),
+    64: ('AIV_DISPATCH_DOORBELL', 'previous_head head completions route'),
+    75: ('AIV_COMBINE_DOORBELL', 'previous_head head rows route'),
     65: ('AIV_DISPATCH_BATCH', 'batch peer rows heads'),
     66: ('AIV_DISPATCH_READY_PROBE', 'batch peer hit sample'),
     67: ('AIV_DISPATCH_READY_HIT', 'tile peer batch src_slot'),
@@ -205,6 +206,14 @@ def decode(raw, rank=0, *, details=None):
                 raise ValueError(f'rank {rank} lane {lane}: invalid detail {event_id} at index {i}')
             family, fields = DETAILS[event_id]
             args = dict(zip(fields.split(), payload))
+            if event_id in (64, 75):
+                group, index = divmod(args.pop('route'), 1 << 32)
+                if group == 1:
+                    args.update(transport='fullmesh', peer=index, qp=index % 8)
+                elif group in (2, 6):
+                    args.update(transport='network', ports=group, qp=index)
+                elif group:  # Original v5 doorbells have no route tag.
+                    raise ValueError(f'Invalid doorbell route group {group}')
             if event_id == 65:
                 heads = args.pop('heads')
                 args.update(previous_head=(heads >> 32) & 0xffffffff, head=heads & 0xffffffff)

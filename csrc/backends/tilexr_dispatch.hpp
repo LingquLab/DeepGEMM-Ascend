@@ -78,6 +78,34 @@ static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, 
     DJ_ACL_CHECK(aclrtMemcpy(remote_table.data(), remote_table.size() * sizeof(RemoteMemory),
                              reinterpret_cast<void*>(info.mem), remote_table.size() * sizeof(RemoteMemory),
                              ACL_MEMCPY_DEVICE_TO_HOST));
+    // TileXR 365cb557 FullmeshHostView ABI. The fullmesh memory table is
+    // [global peer][local slot], independent of the network QP prefix.
+    struct MeshView {
+        uint32_t version, slots, connected, local, mask, ready;
+        uint64_t generation, info, view;
+    } mesh{};
+    static_assert(sizeof(MeshView) == 48);
+    std::vector<RemoteMemory> local_table;
+    if (local_urma) {
+        using QueryMesh = int(*)(void*, MeshView*);
+        auto query_mesh = reinterpret_cast<QueryMesh>(dlsym(reinterpret_cast<void*>(library), "TileXRUDMAFullmeshQuery"));
+        DJ_HOST_ASSERT(query_mesh != nullptr, "TileXR Fullmesh query unavailable");
+        const int status = query_mesh(reinterpret_cast<void*>(communicator), &mesh);
+        DJ_HOST_ASSERT(status == 0 && mesh.version == 1 && mesh.slots == 8 && mesh.connected == 7 &&
+                       mesh.local == rank % 8 && mesh.mask == (255u ^ (1u << mesh.local)) &&
+                       mesh.ready && mesh.generation && mesh.info && mesh.view,
+                       "Fullmesh not ready: rank={} status={} mask={} connected={}", rank, status, mesh.mask, mesh.connected);
+        Info local{};
+        DJ_ACL_CHECK(aclrtMemcpy(&local, sizeof(local), reinterpret_cast<void*>(mesh.info), sizeof(local),
+                                 ACL_MEMCPY_DEVICE_TO_HOST));
+        DJ_HOST_ASSERT(local.count == 8 && local.sq && local.scq && local.mem && local.sq != info.sq && local.scq != info.scq);
+        local_table.resize(world * 8);
+        DJ_ACL_CHECK(aclrtMemcpy(local_table.data(), local_table.size() * sizeof(RemoteMemory),
+                                 reinterpret_cast<void*>(local.mem), local_table.size() * sizeof(RemoteMemory),
+                                 ACL_MEMCPY_DEVICE_TO_HOST));
+    }
+    result["fullmesh_connected"] = mesh.connected;
+    result["fullmesh_mask"] = mesh.mask;
     std::unordered_map<uint64_t, std::array<uint64_t, 2>> eid_cache;
     std::vector<ep64_dispatch::TileXRPeerCacheEntry> host_peer_cache(static_cast<size_t>(num_shared_qps) * max_ranks,
                                                                      ep64_dispatch::TileXRPeerCacheEntry{});
@@ -85,7 +113,8 @@ static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, 
         for (uint32_t peer = 0; peer < world; ++peer) {
             if (peer == rank or (!local_urma and peer / 8 == rank / 8))
                 continue;
-            const auto& remote = remote_table[static_cast<size_t>(peer) * info.count + world + slot];
+            const auto& remote = peer / 8 == rank / 8 ? local_table[peer * 8 + peer % 8] :
+                remote_table[static_cast<size_t>(peer) * info.count + world + slot];
             DJ_HOST_ASSERT(remote.addr != 0 and bytes + payload_offset <= remote.len and remote.eid != 0,
                            "Missing TileXR WRITE resources: rank={} peer={} slot={}", rank, peer, slot);
             auto it = eid_cache.find(remote.eid);
@@ -114,11 +143,12 @@ static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, 
                              peer_cache.nbytes(), ACL_MEMCPY_HOST_TO_DEVICE));
     std::vector<ep64_dispatch::TileXRChannel> combine;
     for (uint32_t peer = 0; peer < world; ++peer) {
-        const auto& remote = remote_table[static_cast<size_t>(peer) * info.count + world];
+        const auto& remote = local_urma && peer / 8 == rank / 8 ? local_table[peer * 8 + peer % 8] :
+            remote_table[static_cast<size_t>(peer) * info.count + world];
         if (peer != rank)
             DJ_HOST_ASSERT(remote.addr != 0 and bytes + payload_offset <= remote.len);
         combine.push_back({reinterpret_cast<uint64_t>(args->udma), peer != rank ? remote.addr + payload_offset : 0ULL,
-                           bytes, reinterpret_cast<uint64_t>(peer_cache.data_ptr()), peer, world});
+                           bytes, reinterpret_cast<uint64_t>(peer_cache.data_ptr()), peer, world, mesh.info});
     }
     auto combine_descriptors = torch::empty({static_cast<int64_t>(combine.size() * sizeof(ep64_dispatch::TileXRChannel))}, options);
     DJ_ACL_CHECK(aclrtMemcpy(combine_descriptors.data_ptr(), combine_descriptors.nbytes(), combine.data(),

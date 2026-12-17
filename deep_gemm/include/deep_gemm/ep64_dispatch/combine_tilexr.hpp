@@ -12,8 +12,11 @@ constexpr uint32_t kWqeBytes = 64, kBatchRows = 64, kMaxRanks = 64;
 constexpr PipeEvent<PIPE_MTE3, PIPE_S> kWqeDone{6};
 constexpr PipeEvent<PIPE_S, PIPE_MTE3> kWqeReady{6};
 constexpr PipeEvent<PIPE_MTE2, PIPE_S> kPeerCacheLoad{2};
-struct State {
+struct QueueState {
     uint32_t head, committed_head, start_head, completions, completed, sq_depth, cq_depth, pad;
+};
+struct State {
+    QueueState network, mesh;
     TileXRPeerCacheEntry peers[kMaxRanks];
 };
 
@@ -57,25 +60,52 @@ class Jetty {
     __gm__ TileXR::UDMACQCtx* cq_;
     __ubuf__ uint8_t* scratch_;
     uint64_t sq_buf_, sq_head_addr_, sq_wqe_cnt_addr_, sq_db_addr_, local_token_hi_;
-    uint32_t rank_, qp_, stage_head_;
+    uint32_t target_, qp_, stage_head_;
 public:
-    __ubuf__ State* state;
+    __ubuf__ QueueState* state;
+    __ubuf__ TileXRPeerCacheEntry* cache;
+    uint32_t mesh_peer = ~0u;
+    uint32_t port_count = 0;
+    __aicore__ uint64_t route_tag() const {
+        return mesh_peer == ~0u ? (uint64_t{port_count} << 32) | qp_ : (1ULL << 32) | mesh_peer;
+    }
     uint32_t num_written_wqes = 0;
     __aicore__ Jetty(__ubuf__ State* s, __ubuf__ uint8_t* scratch, __gm__ TileXRChannel* peers,
-                     uint32_t rank, uint32_t core, uint32_t ranks, uint32_t port_mode): scratch_(scratch), rank_(rank), state(s) {
+                     uint32_t rank, uint32_t core, uint32_t ranks, uint32_t port_mode): scratch_(scratch), target_(rank < 8 ? 8u : 0u), state(&s->network), cache(s->peers) {
         assert(ranks <= kMaxRanks);
         const uint32_t slot = ::deep_gemm::urma::tilexr_combine_qp_slot(core, rank, ranks, port_mode);
         qp_ = peers[0].qp + slot;
+        port_count = ::deep_gemm::urma::combine_lane(core, rank, ranks, port_mode) ? 2u : 6u;
         info_ = reinterpret_cast<__gm__ TileXR::UDMAInfo*>(peers[0].info);
         const auto peer_cache = reinterpret_cast<__gm__ uint8_t*>(
             peers[0].peer_cache + static_cast<uint64_t>(slot) * kMaxRanks * sizeof(TileXRPeerCacheEntry));
         const uint32_t peer_bytes = ranks * static_cast<uint32_t>(sizeof(TileXRPeerCacheEntry));
-        copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(state->peers), peer_cache, 1, peer_bytes, peer_bytes,
+        copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(cache), peer_cache, 1, peer_bytes, peer_bytes,
                       asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
         notify<PIPE_MTE2, PIPE_S>(kPeerCacheLoad);
         // shared-QP域同一qp的所有peer共享物理SQ/CQ；选任一非self条目读取队列。
-        queue_ = TileXR::UDMAGetWQCtx(info_, rank == 0 ? 1 : 0, qp_);
-        cq_ = TileXR::UDMAGetSCQCtx(info_, rank == 0 ? 1 : 0, qp_);
+        bind();
+        wait<PIPE_MTE2, PIPE_S>(kPeerCacheLoad);
+        asc_sync_data_barrier(DSB_UB);
+        notify<PIPE_MTE3, PIPE_S>(kWqeDone);
+    }
+    // A single UB staging credit is shared by the two queues on this AIV1.
+    __aicore__ Jetty(__ubuf__ State* s, Jetty& network, __gm__ TileXRChannel* peers,
+                     uint32_t rank, uint32_t peer): scratch_(network.scratch_), target_(peer),
+                     qp_(peer % 8), state(&s->mesh), cache(s->peers) {
+        state->head = state->committed_head = state->start_head = 0;
+        state->completed = state->completions = 0;
+        queue_ = nullptr;
+        cq_ = nullptr;
+        if (peer == rank || !network.has_peer(peer)) return;
+        mesh_peer = peer;
+        info_ = reinterpret_cast<__gm__ TileXR::UDMAInfo*>(peers[0].fullmesh_info);
+        assert(info_ != nullptr && info_->qpNum == 8);
+        bind();
+    }
+    __aicore__ void bind() {
+        queue_ = TileXR::UDMAGetWQCtx(info_, target_, qp_);
+        cq_ = TileXR::UDMAGetSCQCtx(info_, target_, qp_);
         sq_buf_ = queue_->bufAddr;
         sq_head_addr_ = queue_->headAddr;
         sq_wqe_cnt_addr_ = queue_->wqeCntAddr;
@@ -87,11 +117,8 @@ public:
         state->sq_depth = queue_->depth;
         state->cq_depth = cq_->depth;
         assert((state->sq_depth & (state->sq_depth - 1U)) == 0U);
-        wait<PIPE_MTE2, PIPE_S>(kPeerCacheLoad);
-        asc_sync_data_barrier(DSB_UB);
-        notify<PIPE_MTE3, PIPE_S>(kWqeDone);
     }
-    __aicore__ bool has_peer(uint32_t peer) const { return state->peers[peer].bytes != 0; }
+    __aicore__ bool has_peer(uint32_t peer) const { return cache[peer].bytes != 0; }
     __aicore__ __ubuf__ uint8_t* scratch() const { return scratch_; }
     __aicore__ uint64_t local_token_hi() const { return local_token_hi_; }
     __aicore__ uint32_t stage_head() const { return stage_head_; }
@@ -101,7 +128,7 @@ public:
         num_written_wqes = 0;
     }
     __aicore__ uint32_t write_at(uint32_t head, uint32_t peer, uint64_t offset, __gm__ const void* src, uint32_t bytes) {
-        const auto& entry = state->peers[peer];
+        const auto& entry = cache[peer];
         assert(entry.bytes != 0 && offset <= entry.bytes && bytes <= entry.bytes - offset);
         assert(num_written_wqes < kBatchRows);
         auto wqe = reinterpret_cast<__ubuf__ uint64_t*>(scratch_ + num_written_wqes * kWqeBytes);
@@ -169,7 +196,7 @@ public:
     }
     __aicore__ uint32_t poll() {
         if (state->completed != state->completions) {
-            const auto status = TileXR::UDMAPollCQUntilSqTail(info_, rank_ == 0 ? 1 : 0, qp_, state->head);
+            const auto status = TileXR::UDMAPollCQUntilSqTail(info_, target_, qp_, state->head);
             assert(status == 0);
             state->completed = state->completions;
         }

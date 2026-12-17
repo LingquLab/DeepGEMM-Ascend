@@ -1410,15 +1410,20 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr uint32_t jetty_state_addr = aligned(ub_push_token.offset(num_push_stages), uint32_t{32});
     constexpr uint32_t wqe_addr = aligned(jetty_state_addr + static_cast<uint32_t>(sizeof(JettyState)), uint32_t{64});
     static_assert(wqe_addr + (kCombineWqeRows + 1) * kWqeBytes <= kPushUBEnd);
-    auto jetty_state = reinterpret_cast<__ubuf__ JettyState*>(static_cast<uint64_t>(jetty_state_addr));
+    auto jetty_storage = reinterpret_cast<__ubuf__ JettyState*>(static_cast<uint64_t>(jetty_state_addr));
 #if DEEP_GEMM_COMBINE_TILEXR
     ep64_dispatch::tilexr_combine::Jetty jetty(
-        jetty_state, ub_ptr<uint8_t>(1, 1, wqe_addr).ptr(),
+        jetty_storage, ub_ptr<uint8_t>(1, 1, wqe_addr).ptr(),
         reinterpret_cast<__gm__ ep64_dispatch::TileXRChannel*>(urma_channels), rank_idx, core_idx,
         kConfig.num_ranks, DEEP_GEMM_COMBINE_URMA_PORT_MODE);
 #else
     urma::Jetty<kConfig.num_ranks, 1, kCombineWqeRows + 1, kCombineWqeDone> jetty(
-        jetty_state, ub_ptr<uint64_t>(1, 1, wqe_addr).ptr(), urma_channels, rank_idx, core_idx);
+        jetty_storage, ub_ptr<uint64_t>(1, 1, wqe_addr).ptr(), urma_channels, rank_idx, core_idx);
+#endif
+#if DEEP_GEMM_COMBINE_TILEXR
+    auto jetty_state = &jetty_storage->network;
+#else
+    auto jetty_state = jetty_storage;
 #endif
     const uint32_t batch_rows = num_tokens > 256 ? 32u : kCombineWqeRows;
     const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);

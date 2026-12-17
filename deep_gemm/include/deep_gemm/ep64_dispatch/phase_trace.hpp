@@ -42,6 +42,7 @@ enum class PhaseEvent : uint64_t {
     DispatchSourceWait = 72,
     DispatchRecordRetry = 73,
     DispatchMteWrite = 74,
+    CombineDoorbell = 75,
 };
 
 constexpr uint64_t kPhaseTraceMagic = 0x44474d4d54524333ULL;
@@ -124,6 +125,7 @@ struct PhaseTrace {
                 case PhaseEvent::DispatchWqeBuild:
                 case PhaseEvent::DispatchSqPublish:
                 case PhaseEvent::DispatchDoorbell:
+                case PhaseEvent::CombineDoorbell:
                 case PhaseEvent::DispatchBatch:
                 case PhaseEvent::DispatchReadyProbe:
                 case PhaseEvent::DispatchReadyHit:

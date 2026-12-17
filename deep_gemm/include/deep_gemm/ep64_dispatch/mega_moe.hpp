@@ -1182,7 +1182,24 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                         }
                     }
                     if (wait_for_inputs) {
-                        comm::wait_for_block<kWorkspace>(buffer, rank_idx, input_stage, input_slot, expected);
+                        comm::wait_until([&]() __aicore__ {
+                            if (comm::is_block_ready<kWorkspace>(buffer, input_stage, input_slot, expected))
+                                return true;
+                            comm::backoff();
+                            return false;
+                        }, [&]() __aicore__ {
+                            comm::print_local_timeout(rank_idx);
+                            if (core_idx == 0 or core_idx == 4 or core_idx == 31) {
+                                uint32_t shards[layout::kNumProgressShards];
+                                for (uint32_t shard = 0; shard < layout::kNumProgressShards; ++shard)
+                                    shards[shard] = asc_load_dev(kWorkspace.progress.blocks.get_ptr(buffer,
+                                        kConfig.get_progress_idx(input_stage, input_slot, shard, kWorkspace.num_max_progress_blocks)));
+                                __asc_aicore::printf("MegaMoE compute wait: rank=%u core=%u phase=%u task=%u block=%u stage=%u slot=%u expected=%u issued=%u p0=%u p1=%u p2=%u p3=%u\n",
+                                    rank_idx, core_idx, static_cast<uint32_t>(block_phase), task_idx, pool_block_idx,
+                                    static_cast<uint32_t>(input_stage), input_slot, expected, num_issued_gemms,
+                                    shards[0], shards[1], shards[2], shards[3]);
+                            }
+                        });
                         if constexpr (kTrace and kLowLatency and kWorkspace.dispatch_urma_prioritize_epilogue) {
                             if (is_linear1)
                                 trace.end(PhaseEvent::DispatchInputWait, wait_begin, task_idx, pool_block_idx, task_detail);
@@ -2431,13 +2448,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 notify<PIPE_MTE2, PIPE_S>(kRecvCheckFull);
                 wait<PIPE_MTE2, PIPE_S>(kRecvCheckFull);
                 for (uint32_t row = 0; row < 8; ++row) {
-                    // Same-host records are published by SIMT into mapped local memory.
-                    // Keep the baseline Scalar load/store protocol for these records;
-                    // cross-host records retain the batched DMA readiness check.
-                    const uint32_t source = 2 * core_idx + row / 4;
-                    metadata[row] = jetty.has_peer(source)
-                        ? reinterpret_cast<__ubuf__ volatile uint64_t*>(ub_recv_metadata.ptr())[row]
-                        : asc_load_dev(records[row]);
+                    metadata[row] = reinterpret_cast<__ubuf__ volatile uint64_t*>(ub_recv_metadata.ptr())[row];
                     if ((metadata[row] & layout::kRecordArrivalBit) == 0)
                         return round;
                     metadata[row] &= ~uint64_t{layout::kRecordArrivalBit};
@@ -3619,6 +3630,18 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 pull.expert.local_expert_idx, static_cast<uint32_t>(pull.contiguous), pull.stage_idx,
                 static_cast<uint32_t>(dispatch.done), static_cast<uint32_t>(metadata_ready), num_routed_m_blocks,
                 static_cast<uint32_t>(epi.phase), push.pool_block_idx, ub_progress_delta.ptr()[0]);
+            __asc_aicore::printf("MegaMoE recv credit: rank=%u core=%u phase=%u task=%u row=%u issued=%u completed=%u\n",
+                rank_idx, core_idx, static_cast<uint32_t>(epi.phase), epi.task_idx, epi.m_idx_in_block,
+                asc_load_dev(num_issued_gemms_ptr), epi.num_completed_gemms);
+            for (uint32_t stage = 0; stage < 3; ++stage) {
+                uint32_t shards[layout::kNumProgressShards];
+                for (uint32_t shard = 0; shard < layout::kNumProgressShards; ++shard)
+                    shards[shard] = asc_load_dev(kWorkspace.progress.blocks.get_ptr(buffer,
+                        kConfig.get_progress_idx(static_cast<layout::ProgressStage>(stage), num_shared_m_blocks,
+                            shard, kWorkspace.num_max_progress_blocks)));
+                __asc_aicore::printf("MegaMoE recv progress: rank=%u core=%u stage=%u block=0 p0=%u p1=%u p2=%u p3=%u\n",
+                    rank_idx, core_idx, stage, shards[0], shards[1], shards[2], shards[3]);
+            }
             if constexpr (kCanContiguousRecv) {
                 if (pull.contiguous and pull.valid_m != 0 and pull.expert.local_expert_idx < kConfig.num_experts / kConfig.num_ranks) {
                     uint32_t gm_mask = 0, ub_mask = 0;

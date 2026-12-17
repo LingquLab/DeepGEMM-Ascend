@@ -30,7 +30,7 @@ static std::vector<int64_t> tilexr_mte_domain(uint64_t library, uint64_t communi
     DJ_ACL_CHECK(aclrtMemset(reinterpret_cast<void*>(peers[rank]), bytes, 0, bytes));
     return peers;
 }
-static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, uint64_t bytes, uint32_t rank) {
+static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, uint64_t bytes, uint32_t rank, bool local_urma) {
     struct CommPrefix {
         int rank, local_rank, ranks, local_ranks;
         uint32_t flags;
@@ -83,10 +83,11 @@ static py::dict tilexr_dispatch_domain(uint64_t library, uint64_t communicator, 
                                                                      ep64_dispatch::TileXRPeerCacheEntry{});
     for (uint32_t slot = 0; slot < num_shared_qps; ++slot) {
         for (uint32_t peer = 0; peer < world; ++peer) {
-            if (peer / 8 == rank / 8)
+            if (peer == rank or (!local_urma and peer / 8 == rank / 8))
                 continue;
             const auto& remote = remote_table[static_cast<size_t>(peer) * info.count + world + slot];
-            DJ_HOST_ASSERT(remote.addr != 0 and bytes + payload_offset <= remote.len and remote.eid != 0);
+            DJ_HOST_ASSERT(remote.addr != 0 and bytes + payload_offset <= remote.len and remote.eid != 0,
+                           "Missing TileXR WRITE resources: rank={} peer={} slot={}", rank, peer, slot);
             auto it = eid_cache.find(remote.eid);
             if (it == eid_cache.end()) {
                 std::array<uint64_t, 2> eid{};

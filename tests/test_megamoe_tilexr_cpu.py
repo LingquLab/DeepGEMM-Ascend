@@ -35,6 +35,19 @@ class TileXRContract(unittest.TestCase):
         for world, ports in ((8,'auto'),(24,'auto'),(128,'auto'),(16,'2')):
             with self.assertRaises(ValueError):tilexr_combine_port_policy(world,ports)
 
+    def test_fast_dispatch_defaults_and_mte_control(self):
+        args = SimpleNamespace(comm_backend='tilexr', dispatch_urma_write=True,
+                               num_processes=8, low_latency=True, combine_policy='auto')
+        for world in (16, 32, 64):
+            for bs in (32, 64, 128, 256, 512, 1024):
+                config = ((5120, 2304), 192 if world == 32 else 384, 6, bs, 1, None, 10)
+                args.combine_policy = 'auto'
+                self.assertTrue(dispatch_combine_policy(args, config, world))
+                args.combine_policy = 'mte'
+                self.assertFalse(dispatch_combine_policy(args, config, world))
+                policy = tilexr_combine_port_policy(world, 'auto', fast_dispatch=True)
+                self.assertEqual((policy['six_port_qps'], policy['two_port_qps']), (world + 24, 8))
+
     def test_old_host_extension_is_rejected_before_creating_a_domain(self):
         from megamoe_tilexr_dispatch import DispatchDomain
         group=SimpleNamespace(size=lambda:16)

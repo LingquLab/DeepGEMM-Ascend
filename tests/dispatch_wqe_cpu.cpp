@@ -66,4 +66,15 @@ int main() {
         }
     }
     assert(bb == 37 && wqe.back() == ~0ULL);
+    std::vector<uint32_t> data(1024 * 1280), scales(1024 * 40), packed(1321, ~0u);
+    for (uint32_t i = 0; i < data.size(); ++i) data[i] = i;
+    for (uint32_t i = 0; i < scales.size(); ++i) scales[i] = i + 99;
+    for (uint32_t slot : {0u, 2u, 3u, 4u}) {
+        for (threadIdx.x = 0; threadIdx.x < 256; ++threadIdx.x)
+            d::vf_pack_intra_row<ws>(packed.data(), routes.data(), 0, slot, 3, data.data(), scales.data());
+        const auto token = routes[slot < 3 ? slot : pitch + slot - 3] / 6;
+        for (unsigned j = 0; j < 1280; ++j) assert(packed[j] == data[token * 1280 + j]);
+        for (unsigned j = 0; j < 40; ++j) assert(packed[1280 + j] == scales[token * 40 + j]);
+        assert(packed.back() == ~0u);
+    }
 }

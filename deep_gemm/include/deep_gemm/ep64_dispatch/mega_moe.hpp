@@ -2219,10 +2219,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     auto dispatch_ranges = reinterpret_cast<__ubuf__ DispatchRange*>(ub_fast_wqe_window + job_addr);
     tilexr_combine::Jetty jetty(jetty_state, ub_fast_wqe_window + wqe_addr,
         reinterpret_cast<__gm__ TileXRChannel*>(sym_buffer.dispatch_batched_write_channels), rank_idx, core_idx,
-#if DEEP_GEMM_COMBINE_TILEXR
+#ifdef DEEP_GEMM_COMBINE_URMA_PORT_MODE
         kConfig.num_ranks, DEEP_GEMM_COMBINE_URMA_PORT_MODE);
 #else
-        kConfig.num_ranks, 6);
+        kConfig.num_ranks, 8);
 #endif
     const uint32_t batch_rows = num_tokens > 256 ? 32u : tilexr_combine::kBatchRows;
     const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
@@ -2526,7 +2526,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             auto scale_cache = kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
 #if DEEP_GEMM_DISPATCH_TILEXR
             constexpr bool first_block_mte = false, remote_input = false;
-            if (jetty.has_peer(src_rank_idx)) {
+            if (src_rank_idx != rank_idx) {
                 const uint32_t batch = dispatch_plan.batch(pull.expert.local_expert_idx, src_slot_idx);
                 const uint32_t ready_slot = src_rank_idx * dispatch_plan.count() + batch;
                 if (asc_load_dev(kWorkspace.dispatch_chunk_ready.get_ptr(buffer, ready_slot)) != dispatch_epoch) {
@@ -3357,7 +3357,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #if DEEP_GEMM_DISPATCH_TILEXR
         if constexpr (kRunDispatch) {
             if (!dispatch.done) {
-                advance_fast_dispatch<kWorkspace>(dispatch, jetty, dispatch_ranges, buffer, ub_offsets.ptr(),
+                advance_fast_dispatch<kWorkspace>(dispatch, jetty, dispatch_ranges, reinterpret_cast<__ubuf__ uint32_t*>(ub_push_token.ptr()),
+                                                  buffer, ub_offsets.ptr(),
                                                   rank_idx, core_idx, dispatch_plan, dispatch_epoch, retire_urma, trace);
                 if (!dispatch.done) return false;
                 initial_urma_head = jetty_state->head;

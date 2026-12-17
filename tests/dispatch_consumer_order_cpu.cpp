@@ -72,8 +72,8 @@ int main() {
             for (uint32_t i = 0; i < remote; ++i) {
                 const uint32_t p = l::dispatch_rotated_peer(i, r, ranks);
                 assert(p < ranks && !hit[p]);
-                if (ranks > 8 && ranks % 8 == 0) assert(p / 8 != r / 8);
-                else assert(p != r);
+                assert(remote == ranks - 1 && p != r && i / 32 < 2);
+                assert((p / 8 == r / 8) == (i >= ranks - 8));
                 hit[p] = true;
             }
         }

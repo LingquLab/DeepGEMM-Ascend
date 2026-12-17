@@ -691,6 +691,8 @@ if __name__ == '__main__':
                         help='default: low-latency path; use auto or 0 for other paths')
     parser.add_argument('--combine-policy', choices=('auto', 'mte', 'urma-v0'), default='auto',
                         help='auto按EP64/BS选后端（默认）；mte固定MTE；urma-v0显式选择无POD的URMA，要求EP8/16/32/64且LL=1或auto')
+    parser.add_argument('--intra-node-transport', choices=('urma', 'mte'), default='urma',
+                        help='TileXR fast Dispatch on the same host: URMA WRITE or SIMT pack + MTE WRITE')
     parser.add_argument('--urma-ports', choices=('auto', '6', '6+2'), default='auto',
                         help='auto保留上游端点策略（默认）；6仅使用6口；6+2将AIV按3:1分配给6口与2口；仅用于URMA')
     parser.add_argument('--num-correctness-tests', type=int, default=10,
@@ -733,7 +735,10 @@ if __name__ == '__main__':
     if args.comm_backend == 'tilexr':
         from megamoe_tilexr import validate
         validate(args, parser)
-    if args.urma_ports != 'auto' and (args.combine_policy != 'urma-v0' or args.op_mode not in FUSED_MODES):
+    fast_dispatch = args.comm_backend == 'tilexr' and args.dispatch_urma_write
+    if args.intra_node_transport != 'urma' and not fast_dispatch:
+        parser.error('--intra-node-transport mte requires TileXR --dispatch-urma-write')
+    if not fast_dispatch and args.urma_ports != 'auto' and (args.combine_policy != 'urma-v0' or args.op_mode not in FUSED_MODES):
         parser.error('--urma-ports 6/6+2 需要 full/no-dispatch 与 --combine-policy urma-v0')
     if (args.combine_policy == 'urma-v0' and args.comm_backend != 'tilexr' and
             args.op_mode in ('baseline', 'dispatch', 'combine', 'dispatch-combine')):

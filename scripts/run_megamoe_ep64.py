@@ -130,7 +130,7 @@ def launch(args, output, code):
                          '--tilexr-domain', str(args.tilexr_domain),
                          '--tilexr-rounds', str(args.tilexr_rounds), '--skip-prof']
                 if args.dispatch_urma_write:
-                    test.append('--dispatch-urma-write')
+                    test += ['--dispatch-urma-write', '--intra-node-transport', args.intra_node_transport]
                 if args.dispatch_phase_trace:
                     test += ['--dispatch-phase-dir', str(stage / 'phase-trace')]
             if args.urma_ports != 'auto':
@@ -429,6 +429,8 @@ def main():
     parser.add_argument('--routing', choices=['balanced', 'uniform', 'skew'], default='balanced')
     parser.add_argument('--combine-policy', choices=('auto', 'mte', 'urma-v0'), default='auto',
                         help='auto按EP64/BS选后端（默认）；mte固定MTE；urma-v0选择无POD的URMA，要求EP8/16/32/64、LL=1')
+    parser.add_argument('--intra-node-transport', choices=('urma', 'mte'), default='urma',
+                        help='TileXR fast Dispatch on the same host: URMA WRITE or SIMT pack + MTE WRITE')
     parser.add_argument('--urma-ports', choices=('auto', '6', '6+2'), default='auto',
                         help='auto保持原策略（默认）；6仅用6口；6+2按3:1分配6口和2口，需urma-v0')
     parser.add_argument('--repo', default=str(Path(__file__).resolve().parents[1]), help='same absolute checkout path on every node')
@@ -497,7 +499,10 @@ def main():
                 not args.tilexr_install.is_absolute() or args.tilexr_rounds < 3 or
                 not 1 <= args.tilexr_domain <= 65536 - len(args.num_tokens) - args.port):
             parser.error('TileXR需要源码/安装绝对路径、至少3轮和有效通信域')
-    if args.urma_ports != 'auto' and (args.combine_policy != 'urma-v0' or args.op_mode not in FUSED_MODES):
+    fast_dispatch = args.comm_backend == 'tilexr' and args.dispatch_urma_write
+    if args.intra_node_transport != 'urma' and not fast_dispatch:
+        parser.error('--intra-node-transport mte requires TileXR --dispatch-urma-write')
+    if not fast_dispatch and args.urma_ports != 'auto' and (args.combine_policy != 'urma-v0' or args.op_mode not in FUSED_MODES):
         parser.error('--urma-ports 6/6+2 需要 full/no-dispatch 与 --combine-policy urma-v0')
     if args.combine_policy == 'urma-v0' and (args.low_latency != 1 or
             (args.comm_backend != 'tilexr' and args.op_mode in ('baseline', 'dispatch', 'combine', 'dispatch-combine'))):

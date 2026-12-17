@@ -41,6 +41,7 @@ enum class PhaseEvent : uint64_t {
     DispatchRecvBegin = 71,
     DispatchSourceWait = 72,
     DispatchRecordRetry = 73,
+    DispatchMteWrite = 74,
 };
 
 constexpr uint64_t kPhaseTraceMagic = 0x44474d4d54524333ULL;
@@ -131,6 +132,7 @@ struct PhaseTrace {
                 case PhaseEvent::DispatchSendBegin:
                 case PhaseEvent::DispatchRecvBegin:
                 case PhaseEvent::DispatchSourceWait:
+                case PhaseEvent::DispatchMteWrite:
                 case PhaseEvent::DispatchRecordRetry:
                 case PhaseEvent::CombineSync:
                     timer.dispatch(static_cast<uint32_t>(event), begin, stop, task, detail0, detail1, flags);

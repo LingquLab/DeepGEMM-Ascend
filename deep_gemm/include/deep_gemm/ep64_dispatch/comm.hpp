@@ -332,7 +332,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             // 每个 lane 至多探测一次。非稳态上方已等待，未命中仍由 AIV1 检查。
             const uint32_t peer = dst_rank_begin + thread_idx;
             bool ready = !metadata_reusable;
-            if (metadata_reusable and peer < dst_rank_end and peer / 8 != rank_idx / 8) {
+            if (metadata_reusable and peer < dst_rank_end and peer != rank_idx) {
                 const auto peer_base = layout::SymBuffer::map(buffer, peer, ub_offsets);
                 ready = asc_ldcg(&kWorkspace.retired.get_ptr(peer_base)->epoch) >= previous.epoch;
             }

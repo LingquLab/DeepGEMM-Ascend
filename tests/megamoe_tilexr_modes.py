@@ -183,7 +183,7 @@ def run_mode(domain, group, args, config, weights, shared_weights, tokens, phase
             all_counts = control.all_gather(local_counts)
             selection = slice(rank * (e // world), (rank + 1) * (e // world))
             expected_rows = sum(int(row[selection].sum()) for source, row in enumerate(all_counts)
-                                if source // 8 != rank // 8)
+                                if (source != rank if getattr(domain, 'local_urma', False) else source // 8 != rank // 8))
             assert sum(rows) == expected_rows, (rank, rows, expected_rows)
         if measured:
             result = dict(op_mode=mode, executed_stages=list(phases), correctness='PASS',

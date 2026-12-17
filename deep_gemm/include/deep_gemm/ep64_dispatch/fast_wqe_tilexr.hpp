@@ -34,7 +34,7 @@ __aicore__ inline void commit_dispatch(tilexr_combine::Jetty& jetty, uint32_t he
 
 template <const auto& kWorkspace, bool kTrace, class Retire>
 __aicore__ inline void advance_fast_dispatch(
-        DispatchCursor& cursor, tilexr_combine::Jetty& jetty, __ubuf__ DispatchRange* ranges,
+        DispatchCursor& cursor, tilexr_combine::Jetty& jetty, __ubuf__ DispatchRange* ranges, __ubuf__ uint32_t* local_row,
         __gm__ uint8_t* buffer, __ubuf__ int64_t* offsets, uint32_t rank, uint32_t core,
         const layout::DispatchPlan& plan, uint64_t epoch, const Retire& retire, PhaseTrace<kTrace>& trace) {
     constexpr auto& cfg = kWorkspace.config;
@@ -101,7 +101,7 @@ __aicore__ inline void advance_fast_dispatch(
             const uint32_t bit = 1u << (step / kNumAICores);
             if (cursor.sent & bit) continue;
             const uint32_t peer = layout::dispatch_rotated_peer(step, rank, ranks);
-            if (!jetty.has_peer(peer)) continue;
+
             const uint32_t expert = peer * plan.local + first;
             auto src = kWorkspace.dispatch_expert_source.get_ptr(buffer, expert);
             const bool pair = plan.end(batch) == first + 2;
@@ -141,6 +141,30 @@ __aicore__ inline void advance_fast_dispatch(
             const auto start = trace.now();
             if constexpr (kTrace || PhaseTrace<kTrace>::kTimer)
                 trace.record(PhaseEvent::DispatchSourceReady, start, start, batch, peer, rows, expert);
+            if (!jetty.has_peer(peer)) {
+                assert(peer / 8 == rank / 8 && peer != rank);
+                constexpr uint32_t stride = layout::dispatch_zc_row_stride(cfg.hidden);
+                auto base = layout::SymBuffer::map(buffer, peer, offsets);
+                auto dst = base + inbox + uint64_t{(prefix & ~layout::kPeerRetiredBit) + plan.offset(batch)} * stride;
+                constexpr PipeEvent<PIPE_V, PIPE_MTE3> packed{6};
+                constexpr PipeEvent<PIPE_MTE3, PIPE_S> written{3};
+                for (uint32_t row = 0; row < rows; ++row) {
+                    asc_vf_call<vf_pack_intra_row<kWorkspace>>(
+                        dim3(layout::kDispatchSimtThreads, 1, 1), local_row, routes, expert,
+                        plan.offset(batch) + row, n0, reinterpret_cast<__gm__ uint32_t*>(x),
+                        reinterpret_cast<__gm__ uint32_t*>(sf));
+                    notify<PIPE_V, PIPE_MTE3>(packed);
+                    wait<PIPE_V, PIPE_MTE3>(packed);
+                    copy_ub_to_gm(reinterpret_cast<__gm__ uint32_t*>(dst + uint64_t{row} * stride),
+                                  local_row, 1, stride / 4, stride, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                    notify<PIPE_MTE3, PIPE_S>(written);
+                    wait<PIPE_MTE3, PIPE_S>(written);
+                }
+                asc_sync_data_barrier(DSB_DDR);
+                asc_store_dev(kWorkspace.dispatch_chunk_ready.get_ptr(base, rank * plan.count() + batch), epoch);
+                trace.end(PhaseEvent::DispatchMteWrite, start, batch, peer, rows, expert);
+                continue;
+            }
             const uint32_t head = state->head;
             uint32_t sent = 0;
             while (sent < rows) {

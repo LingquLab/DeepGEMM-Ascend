@@ -299,14 +299,14 @@ __aicore__ constexpr uint32_t dispatch_warm_chunks(uint32_t prefix, uint32_t chu
     return prefix >= 2 ? 0 : (chunks < 2 - prefix ? chunks : 2 - prefix);
 }
 __aicore__ constexpr uint32_t dispatch_remote_peer_count(uint32_t ranks) {
-    constexpr uint32_t kNode = 8;
-    if (ranks > kNode and ranks % kNode == 0)
-        return ranks - kNode;
     return ranks > 0 ? ranks - 1u : 0u;
 }
 __aicore__ constexpr uint32_t dispatch_rotated_peer(uint32_t idx, uint32_t rank, uint32_t ranks) {
     constexpr uint32_t kNode = 8;
     if (ranks > kNode and ranks % kNode == 0) {
+        // Preserve all cross-host owners. Append the other seven cards in cyclic order.
+        if (idx >= ranks - kNode)
+            return rank / kNode * kNode + (rank + 1u + idx - (ranks - kNode)) % kNode;
         const uint32_t remote_nodes = ranks / kNode - 1u;
         const uint32_t my_node = rank / kNode;
         const uint32_t node_off = idx / kNode;

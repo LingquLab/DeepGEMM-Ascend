@@ -131,11 +131,11 @@ def validate_topology(world, local_ranks, dispatch_urma):
         raise ValueError('TileXR URMA需要跨机且不超过64个peer-owner rank；单机EP8使用MTE')
 
 
-def tilexr_combine_port_policy(world, ports='auto'):
+def tilexr_combine_port_policy(world, ports='auto', *, fast_dispatch=False):
     """共享QP前缀与原生端口/AIV选择一致；不改变Combine后端auto策略。"""
     if not _is_power_of_two(world) or not 8 < world <= 64 or ports not in ('auto', '6', '6+2'):
         raise ValueError('TileXR URMA Combine需要跨机、rank数为2的幂且不超过64，以及auto/6/6+2端口策略')
-    mixed = ports == '6+2' or (ports == 'auto' and world >= 32)
+    mixed = ports == '6+2' or (ports == 'auto' and (fast_dispatch or world >= 32))
     return dict(requested=ports, port_mode=8 if mixed else 6, qp_count=world + 32,
                 six_port_qps=world + (24 if mixed else 32), two_port_qps=8 if mixed else 0,
                 endpoint_widths=[6, 2] if mixed else [6])
@@ -199,11 +199,12 @@ def _original_combine_policy():
 
 def dispatch_combine_policy(args, config, world):
     (hidden, intermediate), experts, topk, tokens, shared, _, _ = config
+    fast_dispatch = getattr(args, 'comm_backend', '') == 'tilexr' and getattr(args, 'dispatch_urma_write', False)
     policy = _original_combine_policy()(
         tokens, ep=world, local_ranks=args.num_processes, hidden=hidden,
         intermediate_hidden=intermediate, experts=experts, topk=topk, shared=shared,
         low_latency=args.low_latency, force_mte=args.combine_policy == 'mte',
-        force_urma_v0=args.combine_policy == 'urma-v0')
+        force_urma_v0=args.combine_policy == 'urma-v0' or (fast_dispatch and args.combine_policy == 'auto'))
     if policy.union_sync is not None:
         raise ValueError('TileXR Dispatch尚未支持原策略选中的POD Union/V5，不能静默改成URMA v0')
     return policy.combine_urma
@@ -225,8 +226,13 @@ def verify_dispatch_modes(args, output):
                     record.get('validation_control') != ('hccl' if args.comm_backend == 'hccl' else 'tilexr-bootstrap') or
                     record.get('combine') != (('native-urma-v0' if args.comm_backend == 'hccl' else 'tilexr-urma-v0') if use_urma else 'mte')):
                 raise RuntimeError(f'TileXR裁剪结果来源不一致: {path}')
-            if args.comm_backend == 'tilexr' and use_urma:
-                expected = tilexr_combine_port_policy(world, getattr(args, 'urma_ports', 'auto'))
+            fast = getattr(args, 'dispatch_urma_write', False)
+            if args.comm_backend == 'tilexr' and (use_urma or (fast and world > 8)):
+                expected = tilexr_combine_port_policy(world, getattr(args, 'urma_ports', 'auto'), fast_dispatch=fast)
+                if fast:
+                    expected['intra_node_transport'] = getattr(args, 'intra_node_transport', 'urma')
+                    expected['dispatch_qp_begin'] = world
+                    expected['dispatch_qp_end'] = world + 31
                 transport = record.get('transport_info') or {}
                 if (any(transport.get(k) != value for k, value in expected.items()) or
                         transport.get('completion_policy') != 'batch-ordered-cqe-sq-frontier' or

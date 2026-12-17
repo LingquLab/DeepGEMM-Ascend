@@ -55,6 +55,7 @@ DETAILS = {
     71: ('AIV_DISPATCH_RECV_BEGIN', 'tile'),
     72: ('AIV_DISPATCH_SOURCE_WAIT', 'batch peer expert'),
     73: ('AIV_DISPATCH_RECORD_RETRY', 'tile peer src_slot'),
+    74: ('AIV_DISPATCH_MTE_WRITE', 'batch peer rows expert'),
 }
 VERSION_OFFSET = COUNTERS_PER_CORE - 1
 CYCLES_PER_US = 1000  # asc_get_system_cycle uses the 1 GHz system counter.

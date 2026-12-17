@@ -441,8 +441,8 @@ static void fp8_fp4_mega_moe(
         .urma_channels = combine_urma ? (handle.tilexr_combine_channels != nullptr ?
             handle.tilexr_combine_channels : handle.allocation->urma->device_channels) : nullptr,
         .urma_rows = combine_urma ? handle.combine_urma_rows.data_ptr<int32_t>() : nullptr,
-        .urma_port_mode = combine_urma ? (handle.tilexr_combine_channels != nullptr ?
-            handle.tilexr_combine_port_mode : handle.allocation->urma->port_mode) : 0,
+        .urma_port_mode = (handle.tilexr_channels || handle.tilexr_combine_channels) ?
+            handle.tilexr_combine_port_mode : (combine_urma ? handle.allocation->urma->port_mode : 0),
         .before_launch = before_launch,
         .no_dispatch = no_dispatch or mode_index == 2 or mode_index == 4 or mode_index == 6,
         .tilexr_op_mode = mode_index,
@@ -497,8 +497,10 @@ static void __instantiate() {{ auto p = reinterpret_cast<void*>(&deep_gemm::ep64
     });
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
     m.attr("_tilexr_combine_protocol_version") = 2;
-    m.attr("_tilexr_fast_wqe_version") = 1;
-    m.def("_tilexr_dispatch_domain", &deep_gemm::tilexr_dispatch_domain);
+    m.attr("_tilexr_fast_wqe_version") = 2;
+    m.def("_tilexr_dispatch_domain", &deep_gemm::tilexr_dispatch_domain,
+          py::arg("library"), py::arg("communicator"), py::arg("bytes"), py::arg("rank"),
+          py::arg("local_urma") = false);
     m.def("_tilexr_mte_domain", &deep_gemm::tilexr_mte_domain);
     m.def("_tilexr_dispatch_buffer", [](uint32_t rank, const std::vector<int64_t>& peers, int64_t bytes,
                                         uint64_t channels, const std::string& include, uint64_t combine_channels) {

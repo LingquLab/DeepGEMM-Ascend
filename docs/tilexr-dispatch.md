@@ -48,7 +48,7 @@ no-combine和仅GMM不在CPU间收集所有rank的大型delivery矩阵。full准
 
 TileXR URMA Dispatch 默认使用 V3-B。多机启动器和测试入口在 EP32 下默认 E192，EP64 默认 E384，均为 TopK6。可传 `--num-experts 384` 复测 EP32 旧形状。各 rank 必须使用相同的本轮 BS、专家数、TopK 和版本，不能混跑旧的三批 Ready 协议。
 
-每个 AIV1 独占一个 TileXR shared QP，范围为 `world..world+31`。同机通过 MTE 读取。跨机按批次推进，同批内按原来的错位 peer 顺序发送。EP32 的核 0–23 各负责一个远端 peer，EP64 的核 0–23 各负责两个、24–31 各负责一个。一个 peer 的元数据尚未发布时可以先发同批其他 peer，重试时跳过已经提交的部分。
+每个 AIV1 独占一个 TileXR shared QP，范围为 `world..world+31`。同机的其他 7 个 peer 默认走 URMA WRITE，按本机循环顺序追加到跨机 peer 之后。自卡直接读本地数据。传 `--intra-node-transport mte` 时，同机 Dispatch 用 SIMT 组装 X/SF、MTE3 写目标 Inbox，写完每批再发布 Ready。同机 Combine 随之采用 MTE 写。跨机按批次推进，同批内按原来的错位 peer 顺序发送。仅看跨机，EP32 的核 0–23 各负责一个远端 peer，EP64 的核 0–23 各负责两个、24–31 各负责一个。一个 peer 的元数据尚未发布时可以先发同批其他 peer，重试时跳过已经提交的部分。
 
 按本轮全局平均每专家行数划分批次。平均不超过 256 行时每两个本地专家一批。超过 256 行时按专家划分，每批每来源最多取 `512 / world` 行，最后一批收齐该来源的剩余行。EP32 E192 和 EP64 E384 的 balanced 路由下，BS32/64/128/256 各有 3 批，BS512 有 6 批，BS1024 有 12 批。非均衡路由仍按来源槽号索引，批次与两个实际计算块未必一一对应。
 
@@ -90,7 +90,7 @@ Perfetto 中查看 AIV1 的 `AIV_DISPATCH_WQE_BUILD`、`AIV_DISPATCH_SQ_PUBLISH`
 
 在同一 rank 和 lane 上按 SQ head 区间关联 65、62、63、64，head 按无符号 32 位处理。门铃可以覆盖多个批次。比较首个 64 结束到最后一个 62 结束的时间和 66 的可见窗口。66 每个来源最多采 16 次，首次命中即停止，没有命中不能断言丢包。首次即命中只有上界，未命中后命中可给出观察区间。67 是消费者看到 Ready 的时刻。跨 rank 对齐需考虑校准误差。38 与 65 重叠，不能与内层耗时相加。
 
-`--combine-policy auto` 调用原有 `select_pod_union_flash_policy`，保留原来按EP/模型/BS选择的逻辑，当前EP16自动选择MTE。显式 `urma-v0` 才强制URMA v0，显式 `mte` 强制MTE。原策略选中尚未适配的POD Union/V5时明确拒绝，不能静默替换成URMA v0。`--urma-ports` 暂只支持默认 `auto`，不提供PR2原生端点的6/6+2选择。
+TileXR `--dispatch-urma-write` 下默认使用 URMA v0 Combine 和 6+2 口，显式 `--combine-policy mte` 只切换 Combine。跨机分配保持 24 个六口 QP 和 8 个两口 QP，`--urma-ports 6` 可强制全六口。其他 Dispatch 路径沿用原来的自动策略。
 
 ## 检查范围与限制
 
@@ -124,7 +124,7 @@ scripts/launch_megamoe_ep64.sh \
 | phase trace | 高：沿用迁移kernel已有的trace模板，补CLI、独立采集与产物/阶段校验 | 已接入；各模式实测范围见能力矩阵 |
 | clock-align | TileXR尾部独立mailbox、借用peer映射及同域Host gather；需验证生命周期与跨机时间戳 | 已实现，上机范围见矩阵 |
 | 原生逐事件GM timer | 原生v5设备GM写者、参数和阶段打点；关闭开销及导出需实测，不能用phase改名替代 | 已实现，上机范围见矩阵；部分poll细分槽未覆盖 |
-| 6/6+2端点 | 中：需要TileXR明确提供端点选择及匹配的队列/注册资源，不能直接套用Hcomm端点参数 | 不支持 |
+| 6/6+2端点 | TileXR shared QP 按核选择，建域后核对端口数量 | 支持 |
 | EP32/64 | 中：移除16p限制前，须扩Dispatch peer-owner/QP分配并避开Combine QP区，核对TileXR资源预算及多机拓扑 | 不支持 |
 | 正式耗时分布 | stream event、独立10预热/30正式、逐轮rank配对、极差及最慢rank分布；三轮功能测试不能替代 | 已实现，上机范围见矩阵；不冒充task PMU |
 

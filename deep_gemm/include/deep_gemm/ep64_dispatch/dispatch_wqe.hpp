@@ -5,6 +5,24 @@
 
 namespace deep_gemm::ep64_dispatch {
 
+// The MTE comparison uses the same source-local route slots as URMA. AIV1
+// borrows one push stage until Dispatch finishes, before Combine can start.
+template <const auto& kWorkspace>
+__simt_vf__ __aicore__ __launch_bounds__(layout::kDispatchSimtThreads)
+void vf_pack_intra_row(__ubuf__ uint32_t* out, __gm__ uint32_t* routes, uint32_t expert,
+                       uint32_t slot, uint32_t first_rows, __gm__ uint32_t* x, __gm__ uint32_t* sf) {
+    constexpr auto& cfg = kWorkspace.config;
+    constexpr uint32_t nx = cfg.hidden / 4, ns = cfg.num_input_sf_pairs / 2;
+    static_assert((nx + ns) * 4 == layout::dispatch_zc_row_stride(cfg.hidden));
+    static_assert((nx + ns) * 4 <= 2 * cfg.hidden);
+    const bool second = slot >= first_rows;
+    const uint32_t idx = (expert + second) * cfg.num_src_slots_per_expert + (second ? slot - first_rows : slot);
+    const uint32_t token = asc_ldcg(routes + idx) / cfg.num_topk;
+    for (uint32_t j = threadIdx.x; j < nx + ns; j += layout::kDispatchSimtThreads)
+        out[j] = j < nx ? asc_ldcg(x + token * nx + j) : asc_ldcg(sf + token * ns + (j - nx));
+    asc_threadfence();
+}
+
 // One range per peer/batch fragment. A pair may straddle the expert boundary.
 // The scalar side never reads individual routes or writes per-row addresses.
 struct DispatchRange {

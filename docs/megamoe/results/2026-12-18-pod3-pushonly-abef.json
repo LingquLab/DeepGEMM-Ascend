@@ -1,0 +1,716 @@
+{
+  "schema": "megamoe.pushonly-abef/v1",
+  "date_utc": "2026-12-18",
+  "evidence_scope": "Sanitized cross-zone/v3 direct EXEC result summaries; no additional NPU tests during publication. All recorded samples, including prior long tails, are retained.",
+  "source": {
+    "native_revision": "433b607cfbc9563b37839cf27f98e1d993003941",
+    "product_documentation_revision_at_dispatch": "e667da14e955848cc86314ebb9459c43d92c0b3d",
+    "performance_kernel_sha256": "f02ed3d4ea0609c29f09d462cf97567a9fc4aefb7f0d645e49d01e3083c4d203",
+    "extension_sha256": "9c47095fda30729cdc631fa8eec7dfd433c1c6fa32176cebde491973a610f5cc",
+    "tilexr_library_sha256": "ce5567f8e3d117a7b443095f49a37917ebcc0450d4ceb094c0afed3b6619104b",
+    "benchmark_sha256": "460f8b217c96904c69480b9729da42af45112792d86566bd87e6a33b26b55af2",
+    "script_repository": "https://github.com/LingquLab/CrossZoneScript",
+    "script_branch": "3f2664a2-9e7b-452b-91bf-c2214a0116e0",
+    "measurement_implementation_commit": "11acc619a9c89781a58b685b17bbbd086ac6d210",
+    "execution_snapshot_commit": "1ac5e28d717904a6c6a17d528d719b16afb192ba",
+    "execution_entry": "pod3_16/abef_repeat1218.py",
+    "benchmark_and_statistics_byte_identical_to_prior_batch": true,
+    "same_binary_across_all_ranks_and_ABEF": true,
+    "host_extension_rebuilt_for_this_test": false
+  },
+  "configuration": {
+    "nodes": [
+      58,
+      59
+    ],
+    "pod": 3,
+    "working_root": "/home/cyj",
+    "world_size": 16,
+    "bs_per_rank": 256,
+    "hidden": 5120,
+    "intermediate": 2304,
+    "experts": 384,
+    "topk": 6,
+    "shared": 1,
+    "dtype": "BF16",
+    "backend": "mte",
+    "ll": 1,
+    "routing": "balanced",
+    "rows_per_expert": 64,
+    "payload_bytes": 10240,
+    "pattern": "ABEFFEBA",
+    "banks": [
+      0,
+      1,
+      0,
+      1,
+      0,
+      1,
+      0,
+      1
+    ],
+    "target_rows": {
+      "A": "slot * 256 + token",
+      "B": "2 * (token * 6 + slot)",
+      "E": "2 * (token * 6 + (slot + token) % 6)",
+      "F": "2 * (token * 6 + (slot + token % 64) % 6)"
+    },
+    "combine_route_stride": 2,
+    "combine_routed_rows": 3072,
+    "combine_bank_rows": 3328,
+    "combine_bank_bytes": 34078720,
+    "shared_suffix_start_row": 3072,
+    "shared_suffix_rows": 256,
+    "workspace_bytes": 593496064,
+    "comm_initializer": "TileXRCommInitRankWithSharedQpDomain",
+    "memory_only_domain": false,
+    "peer_window_delta": "global_rank * 1024 bytes",
+    "rank_offset_bytes": 1024,
+    "source_payload_fixed_within_ABEF": true,
+    "source_addresses_and_send_order_fixed_within_ABEF": true,
+    "workspace_fixed_within_ABEF": true,
+    "receive_bank_initialization": "All modes initialize the same entire routed region and Shared suffix outside timing.",
+    "reduce_enabled": false,
+    "receiver_arrival_probe_enabled": false,
+    "restore_enabled": false
+  },
+  "resources": {
+    "host_lock_path": "/tmp/megamoe-eight-npu.lock",
+    "host_lock_held_on_both_nodes": true,
+    "all_sixteen_devices_idle_checked_before_launch": true,
+    "fresh_idle_check_utc": "2026-12-18T07:31:49.599461+00:00",
+    "idle_devices_before_launch": {
+      "58": 8,
+      "59": 8
+    },
+    "named_VLLM_workers_selected": [],
+    "sigterm_pids": [],
+    "sigkill_pids": [],
+    "ordinary_python_processes_signalled": 0,
+    "processes_stopped": 0,
+    "temporary_mounts_after_test": 0,
+    "export_occupancy_snapshot": {
+      "58": {
+        "idle": 8,
+        "busy": 0
+      },
+      "59": {
+        "idle": 8,
+        "busy": 0
+      }
+    },
+    "occupancy_scope": "Idle snapshots before launch and after test/export; not continuous occupancy proof for timed launches."
+  },
+  "performance": {
+    "status": "PASS",
+    "task_id": "pod3-abef-repeat1218",
+    "iteration": 1,
+    "result_event_id": "green-78b8046125de419f8c5ba39a38134995",
+    "controller_exit_code": 0,
+    "controller_finished_utc": "2026-12-18T07:33:44.180636+00:00",
+    "case": "sentinel-16p-bs256-pod3abefrepeat1218-tokenmajor-perf-mte",
+    "port": 63901,
+    "domain": 2901,
+    "warmup_blocks": 10,
+    "measured_blocks": 30,
+    "warmup_launches": 80,
+    "measured_launches": 240,
+    "total_launches": 320,
+    "samples_per_mode": 60,
+    "samples_per_mode_per_bank": 30,
+    "paired_blocks": 30,
+    "statistic": "Maximum of all 16 rank kernel durations for each launch, then distribution by mode and bank.",
+    "paired_statistic": "Within each block use the mean of the two launches of each mode. Subtract baseline mean from candidate mean; divide by baseline block mean for percentages.",
+    "modes": {
+      "A": {
+        "n": 60,
+        "p50_us": 56.067999452352524,
+        "p95_us": 58.243400417268276,
+        "mean_us": 56.146216640869774,
+        "min_us": 53.484998643398285,
+        "max_us": 59.68699976801872
+      },
+      "B": {
+        "n": 60,
+        "p50_us": 60.685498639941216,
+        "p95_us": 63.53125087916851,
+        "mean_us": 60.942116690178715,
+        "min_us": 57.948000729084015,
+        "max_us": 64.65400010347366
+      },
+      "E": {
+        "n": 60,
+        "p50_us": 55.753499269485474,
+        "p95_us": 58.947801031172276,
+        "mean_us": 56.167599807182945,
+        "min_us": 54.131001234054565,
+        "max_us": 64.69299644231796
+      },
+      "F": {
+        "n": 60,
+        "p50_us": 56.85249902307987,
+        "p95_us": 59.35270097106695,
+        "mean_us": 56.91278353333473,
+        "min_us": 54.427001625299454,
+        "max_us": 60.34800037741661
+      }
+    },
+    "by_bank": {
+      "A": {
+        "0": {
+          "n": 30,
+          "p50_us": 55.4679986089468,
+          "p95_us": 57.97945074737072,
+          "mean_us": 55.63580008844534,
+          "min_us": 53.484998643398285,
+          "max_us": 59.68699976801872
+        },
+        "1": {
+          "n": 30,
+          "p50_us": 56.62650056183338,
+          "p95_us": 58.417399413883686,
+          "mean_us": 56.656633193294205,
+          "min_us": 54.49499934911728,
+          "max_us": 58.59699845314026
+        }
+      },
+      "B": {
+        "0": {
+          "n": 30,
+          "p50_us": 60.669999569654465,
+          "p95_us": 63.05369734764099,
+          "mean_us": 60.88716648519039,
+          "min_us": 59.01800096035004,
+          "max_us": 64.65400010347366
+        },
+        "1": {
+          "n": 30,
+          "p50_us": 60.9275009483099,
+          "p95_us": 63.653749600052834,
+          "mean_us": 60.99706689516703,
+          "min_us": 57.948000729084015,
+          "max_us": 63.88299912214279
+        }
+      },
+      "E": {
+        "0": {
+          "n": 30,
+          "p50_us": 55.445000529289246,
+          "p95_us": 60.66424958407878,
+          "mean_us": 56.34803300102552,
+          "min_us": 54.131001234054565,
+          "max_us": 64.69299644231796
+        },
+        "1": {
+          "n": 30,
+          "p50_us": 56.25450052320957,
+          "p95_us": 57.557350024580956,
+          "mean_us": 55.98716661334038,
+          "min_us": 54.395001381635666,
+          "max_us": 57.81500041484833
+        }
+      },
+      "F": {
+        "0": {
+          "n": 30,
+          "p50_us": 56.692998856306076,
+          "p95_us": 59.159751050174236,
+          "mean_us": 56.90586678683758,
+          "min_us": 55.018000304698944,
+          "max_us": 60.34800037741661
+        },
+        "1": {
+          "n": 30,
+          "p50_us": 56.92949891090393,
+          "p95_us": 59.18880142271519,
+          "mean_us": 56.919700279831886,
+          "min_us": 54.427001625299454,
+          "max_us": 59.50700119137764
+        }
+      }
+    },
+    "pairwise": {
+      "E-B": {
+        "candidate": "E",
+        "baseline": "B",
+        "delta_us": {
+          "n": 30,
+          "p50": -5.110749043524265,
+          "p95": -2.018775232136252,
+          "mean": -4.774516882995765,
+          "min": -7.421499118208885,
+          "max": -0.7895026355981827
+        },
+        "delta_percent": {
+          "n": 30,
+          "p50": -8.340628206621247,
+          "p95": -3.387602175960294,
+          "mean": -7.805984316168397,
+          "min": -11.816168595128772,
+          "max": -1.2847154772326674
+        },
+        "candidate_slower_blocks": 0
+      },
+      "F-E": {
+        "candidate": "F",
+        "baseline": "E",
+        "delta_us": {
+          "n": 30,
+          "p50": 0.8894996717572212,
+          "p95": 2.6517261750996104,
+          "mean": 0.7451837261517843,
+          "min": -3.513498231768608,
+          "max": 2.8360020369291306
+        },
+        "delta_percent": {
+          "n": 30,
+          "p50": 1.6076341614149947,
+          "p95": 4.775281278413156,
+          "mean": 1.3649579339791695,
+          "min": -5.791735362403994,
+          "max": 5.074665289307023
+        },
+        "candidate_slower_blocks": 23
+      },
+      "F-B": {
+        "candidate": "F",
+        "baseline": "B",
+        "delta_us": {
+          "n": 30,
+          "p50": -4.172000102698803,
+          "p95": -1.83387352153659,
+          "mean": -4.02933315684398,
+          "min": -7.005998864769936,
+          "max": -1.207500696182251
+        },
+        "delta_percent": {
+          "n": 30,
+          "p50": -6.85663978268346,
+          "p95": -3.028038237593499,
+          "mean": -6.585727983551803,
+          "min": -11.15462825566993,
+          "max": -2.018489326360262
+        },
+        "candidate_slower_blocks": 0
+      }
+    },
+    "per_rank": [
+      {
+        "rank": 0,
+        "node": 58,
+        "device": 0,
+        "samples_per_mode": 60,
+        "A_p50_us": 54.56499941647053,
+        "A_p95_us": 57.88885038346052,
+        "B_p50_us": 60.16850098967552,
+        "B_p95_us": 62.906697392463684,
+        "E_p50_us": 54.40250039100647,
+        "E_p95_us": 56.68595116585493,
+        "F_p50_us": 55.56099861860275,
+        "F_p95_us": 58.09044986963272
+      },
+      {
+        "rank": 1,
+        "node": 58,
+        "device": 1,
+        "samples_per_mode": 60,
+        "A_p50_us": 53.94100025296211,
+        "A_p95_us": 56.37519918382168,
+        "B_p50_us": 58.02150070667267,
+        "B_p95_us": 60.73725167661905,
+        "E_p50_us": 53.896499797701836,
+        "E_p95_us": 56.05524890124798,
+        "F_p50_us": 54.10349927842617,
+        "F_p95_us": 56.08409997075796
+      },
+      {
+        "rank": 2,
+        "node": 58,
+        "device": 2,
+        "samples_per_mode": 60,
+        "A_p50_us": 54.64700050652027,
+        "A_p95_us": 56.63110036402941,
+        "B_p50_us": 55.356500670313835,
+        "B_p95_us": 57.67420120537281,
+        "E_p50_us": 54.1204996407032,
+        "E_p95_us": 56.47340100258588,
+        "F_p50_us": 54.633500054478645,
+        "F_p95_us": 57.42434952408075
+      },
+      {
+        "rank": 3,
+        "node": 58,
+        "device": 3,
+        "samples_per_mode": 60,
+        "A_p50_us": 53.0874989926815,
+        "A_p95_us": 55.807300470769405,
+        "B_p50_us": 56.89850077033043,
+        "B_p95_us": 59.415650740265846,
+        "E_p50_us": 54.365500807762146,
+        "E_p95_us": 56.49430174380541,
+        "F_p50_us": 55.03700114786625,
+        "F_p95_us": 57.75789972394705
+      },
+      {
+        "rank": 4,
+        "node": 58,
+        "device": 4,
+        "samples_per_mode": 60,
+        "A_p50_us": 54.12700027227402,
+        "A_p95_us": 56.86884839087725,
+        "B_p50_us": 57.011500000953674,
+        "B_p95_us": 59.71890054643154,
+        "E_p50_us": 54.11900021135807,
+        "E_p95_us": 57.418299466371536,
+        "F_p50_us": 54.399000480771065,
+        "F_p95_us": 57.90535043925047
+      },
+      {
+        "rank": 5,
+        "node": 58,
+        "device": 5,
+        "samples_per_mode": 60,
+        "A_p50_us": 53.530000150203705,
+        "A_p95_us": 57.09085091948509,
+        "B_p50_us": 56.354498490691185,
+        "B_p95_us": 60.17670035362244,
+        "E_p50_us": 53.21949906647205,
+        "E_p95_us": 55.06404880434274,
+        "F_p50_us": 53.85950021445751,
+        "F_p95_us": 56.798299588263035
+      },
+      {
+        "rank": 6,
+        "node": 58,
+        "device": 6,
+        "samples_per_mode": 60,
+        "A_p50_us": 54.71150018274784,
+        "A_p95_us": 57.879750803112984,
+        "B_p50_us": 57.75650031864643,
+        "B_p95_us": 62.88755349814892,
+        "E_p50_us": 54.24700118601322,
+        "E_p95_us": 56.33614882826805,
+        "F_p50_us": 54.41799946129322,
+        "F_p95_us": 57.789551466703415
+      },
+      {
+        "rank": 7,
+        "node": 58,
+        "device": 7,
+        "samples_per_mode": 60,
+        "A_p50_us": 53.494999185204506,
+        "A_p95_us": 56.545401737093925,
+        "B_p50_us": 55.90299889445305,
+        "B_p95_us": 58.95814914256334,
+        "E_p50_us": 53.279999643564224,
+        "E_p95_us": 56.36580064892769,
+        "F_p50_us": 53.456999361515045,
+        "F_p95_us": 56.85354880988598
+      },
+      {
+        "rank": 8,
+        "node": 59,
+        "device": 0,
+        "samples_per_mode": 60,
+        "A_p50_us": 52.079999819397926,
+        "A_p95_us": 54.87469993531704,
+        "B_p50_us": 54.413000121712685,
+        "B_p95_us": 58.34575109183788,
+        "E_p50_us": 52.287500351667404,
+        "E_p95_us": 54.065049812197685,
+        "F_p50_us": 52.132999524474144,
+        "F_p95_us": 53.51759940385818
+      },
+      {
+        "rank": 9,
+        "node": 59,
+        "device": 1,
+        "samples_per_mode": 60,
+        "A_p50_us": 51.51650123298168,
+        "A_p95_us": 53.87455001473427,
+        "B_p50_us": 54.00650016963482,
+        "B_p95_us": 56.655051559209824,
+        "E_p50_us": 52.39399895071983,
+        "E_p95_us": 53.7592988461256,
+        "F_p50_us": 52.0395003259182,
+        "F_p95_us": 54.9730010330677
+      },
+      {
+        "rank": 10,
+        "node": 59,
+        "device": 2,
+        "samples_per_mode": 60,
+        "A_p50_us": 52.18750052154064,
+        "A_p95_us": 54.57469876855612,
+        "B_p50_us": 54.11100015044212,
+        "B_p95_us": 57.93544966727495,
+        "E_p50_us": 52.32349969446659,
+        "E_p95_us": 54.021251387894154,
+        "F_p50_us": 52.20950022339821,
+        "F_p95_us": 54.633951745927334
+      },
+      {
+        "rank": 11,
+        "node": 59,
+        "device": 3,
+        "samples_per_mode": 60,
+        "A_p50_us": 51.828499883413315,
+        "A_p95_us": 54.59919963032007,
+        "B_p50_us": 54.08800020813942,
+        "B_p95_us": 58.20169989019632,
+        "E_p50_us": 52.1479994058609,
+        "E_p95_us": 54.38444968312979,
+        "F_p50_us": 52.0355012267828,
+        "F_p95_us": 53.810700215399265
+      },
+      {
+        "rank": 12,
+        "node": 59,
+        "device": 4,
+        "samples_per_mode": 60,
+        "A_p50_us": 52.74999886751175,
+        "A_p95_us": 55.481600761413574,
+        "B_p50_us": 53.875500336289406,
+        "B_p95_us": 56.385049410164356,
+        "E_p50_us": 52.08149924874306,
+        "E_p95_us": 55.207148753106594,
+        "F_p50_us": 51.81699991226196,
+        "F_p95_us": 54.48084995150566
+      },
+      {
+        "rank": 13,
+        "node": 59,
+        "device": 5,
+        "samples_per_mode": 60,
+        "A_p50_us": 52.4470005184412,
+        "A_p95_us": 54.31554839015007,
+        "B_p50_us": 56.149499490857124,
+        "B_p95_us": 58.874149434268475,
+        "E_p50_us": 51.8605001270771,
+        "E_p95_us": 54.02814857661724,
+        "F_p50_us": 51.77699960768223,
+        "F_p95_us": 55.42619954794645
+      },
+      {
+        "rank": 14,
+        "node": 59,
+        "device": 6,
+        "samples_per_mode": 60,
+        "A_p50_us": 53.35049889981747,
+        "A_p95_us": 56.704251281917095,
+        "B_p50_us": 54.32350002229214,
+        "B_p95_us": 56.58114980906248,
+        "E_p50_us": 52.45550163090229,
+        "E_p95_us": 55.602399446070194,
+        "F_p50_us": 52.24099941551685,
+        "F_p95_us": 55.18709998577833
+      },
+      {
+        "rank": 15,
+        "node": 59,
+        "device": 7,
+        "samples_per_mode": 60,
+        "A_p50_us": 52.482498809695244,
+        "A_p95_us": 54.47319895029068,
+        "B_p50_us": 54.046500474214554,
+        "B_p95_us": 56.21454920619726,
+        "E_p50_us": 52.365999668836594,
+        "E_p95_us": 55.40999937802553,
+        "F_p50_us": 51.80499888956547,
+        "F_p95_us": 54.07990012317896
+      }
+    ],
+    "clock_error_us": {
+      "n": 5120,
+      "p50": 1.095,
+      "p95": 2.6480500000000005,
+      "mean": 1.407826171875,
+      "min": 0.0,
+      "max": 2.979
+    },
+    "outliers_removed": false,
+    "new_profiling_cases": 0
+  },
+  "correctness": {
+    "node_results": [
+      {
+        "node": 58,
+        "status": "PASS",
+        "exit_code": 0,
+        "process_exit": 0,
+        "ranks": 8,
+        "host_lock_held": true
+      },
+      {
+        "node": 59,
+        "status": "PASS",
+        "exit_code": 0,
+        "process_exit": 0,
+        "ranks": 8,
+        "host_lock_held": true
+      }
+    ],
+    "warmup_payload_rank_checks": 128,
+    "warmup_hole_rank_checks": 96,
+    "rank_offset_rank_checks": 16,
+    "sparse_odd_rows_untouched": true,
+    "reduced_output_untouched": true,
+    "reduced_output_checked": false,
+    "formal_timing_round_payload_readback": false
+  },
+  "previous_batch": {
+    "task_id": "pod3-abef-retest1218",
+    "iteration": 2,
+    "result_event_id": "green-e9833307d3bb41a9aabfad4f808072b3",
+    "execution_snapshot_commit": "27b13210865f41378674de5cb39042553d52e083",
+    "controller_finished_utc": "2026-12-18T07:16:23.813089+00:00",
+    "case": "sentinel-16p-bs256-pod3abefretry1218-tokenmajor-perf-mte",
+    "status": "PASS_WITH_MILLISECOND_LONG_TAILS",
+    "port": 63891,
+    "domain": 2891,
+    "modes": {
+      "A": {
+        "n": 60,
+        "p50_us": 56.324999779462814,
+        "p95_us": 59.78174936026335,
+        "mean_us": 167.09804590791464,
+        "min_us": 53.33400145173073,
+        "max_us": 6698.384761810303
+      },
+      "B": {
+        "n": 60,
+        "p50_us": 60.60650013387203,
+        "p95_us": 63.44914883375168,
+        "mean_us": 60.87019996096691,
+        "min_us": 58.226000517606735,
+        "max_us": 65.71199744939804
+      },
+      "E": {
+        "n": 60,
+        "p50_us": 55.39949983358383,
+        "p95_us": 58.554099686443806,
+        "mean_us": 55.83684997012218,
+        "min_us": 53.94899845123291,
+        "max_us": 58.99700149893761
+      },
+      "F": {
+        "n": 60,
+        "p50_us": 56.557999923825264,
+        "p95_us": 59.846800565719604,
+        "mean_us": 648.6343633383512,
+        "min_us": 54.73000183701515,
+        "max_us": 35559.33380126953
+      }
+    },
+    "pairwise": {
+      "E-B": {
+        "candidate": "E",
+        "baseline": "B",
+        "delta_us": {
+          "n": 30,
+          "p50": -4.537749104201794,
+          "p95": -3.38247437030077,
+          "mean": -5.033349990844727,
+          "min": -8.844498544931412,
+          "max": -2.873999997973442
+        },
+        "delta_percent": {
+          "n": 30,
+          "p50": -7.474389204587256,
+          "p95": -5.769649748846452,
+          "mean": -8.239087313078842,
+          "min": -13.860786659514556,
+          "max": -4.728762582631374
+        },
+        "candidate_slower_blocks": 0
+      },
+      "F-E": {
+        "candidate": "F",
+        "baseline": "E",
+        "delta_us": {
+          "n": 30,
+          "p50": 1.337999477982521,
+          "p95": 3.2116508111357684,
+          "mean": 592.797513368229,
+          "min": -1.7084982246160507,
+          "max": 17752.654399722815
+        },
+        "delta_percent": {
+          "n": 30,
+          "p50": 2.4055590799550552,
+          "p95": 5.830747692879481,
+          "mean": 1042.313440639506,
+          "min": -3.000971769351124,
+          "max": 31212.634508495223
+        },
+        "candidate_slower_blocks": 26
+      },
+      "F-B": {
+        "candidate": "F",
+        "baseline": "B",
+        "delta_us": {
+          "n": 30,
+          "p50": -3.7777507677674294,
+          "p95": -1.2381735257804465,
+          "mean": 587.7641633773843,
+          "min": -6.305499002337456,
+          "max": 17747.794900089502
+        },
+        "delta_percent": {
+          "n": 30,
+          "p50": -6.219260094754835,
+          "p95": -2.0403412467692394,
+          "mean": 951.9940458222534,
+          "min": -9.881755987541874,
+          "max": 28747.88567179786
+        },
+        "candidate_slower_blocks": 1
+      }
+    },
+    "outliers_removed": false,
+    "original_data_preserved": true,
+    "raw": "D:/1-code/261209_mega/profiling/1218_pod3_abef_retry_ep16/raw/perf-export01",
+    "interpretation": "User attributed the tails to process interference and requested this independent repeat. Cause is not established by the returned summaries. Prior maxima A=6698.385us and F=35559.334us came from node59; do not silently exclude these samples."
+  },
+  "execution_history": [
+    {
+      "task_id": "pod3-abef-perf1218",
+      "iteration": 1,
+      "status": "FAIL",
+      "reason": "Workers SIGKILL; no saved rank records. Original failed case preserved. No OOM events found in inspected failure window; SIGKILL cause remains unknown."
+    },
+    {
+      "task_id": "pod3-abef-retest1218",
+      "iteration": 1,
+      "status": "WAITING_FOR_IDLE",
+      "new_performance_case_started": false
+    },
+    {
+      "task_id": "pod3-abef-retest1218",
+      "iteration": 2,
+      "status": "PASS_WITH_LONG_TAILS",
+      "prior_data_preserved": true
+    },
+    {
+      "task_id": "pod3-abef-repeat1218",
+      "iteration": 1,
+      "status": "PASS",
+      "outliers_removed": false
+    }
+  ],
+  "interpretation": {
+    "conclusion": "In this repeated batch E and F both outperform B in all 30 paired blocks. F is slower than E in 23/30 blocks. A and E have similar aggregate central durations. No measured sample exceeds 65us.",
+    "independent_process_groups_in_current_batch": 1,
+    "compared_successful_process_groups": 2,
+    "limitation": "30 blocks are not 30 independent process groups. No continuous foreign-process observation or profiling was collected; these results do not establish a hardware cause or long-term stability. Prior long-tail data remain separately recorded."
+  },
+  "green_artifacts": {
+    "root": "D:/1-code/261209_mega/profiling/1218_pod3_abef_repeat_ep16",
+    "summary": "perf-summary.json",
+    "raw": "raw/perf-export01",
+    "server_recipe": "/home/cyj/combine32-compare/pod3abefrepeat1218/ep16/recipe",
+    "server_reports": "/home/cyj/combine32-compare/pod3abefrepeat1218/ep16/reports/perf",
+    "server_source": "/home/cyj/combine32-compare/pushonly1217-sparse433b607",
+    "raw_and_per_block_data_remain_green": true
+  }
+}

@@ -1,0 +1,444 @@
+#pragma once
+
+// Copyright (c) 2026, DeepGEMM Ascend contributors.
+// MegaMoE v2 layered public header 3/6: 64-bit pure inline slot/offset/pointer
+// helpers and single authoritative compute_workspace_layout / build_region_table.
+// Maintained by ③ GMM; co-reviewed by ①②④⑤ (README.md §7.1, §7.3).
+
+#include <cstdint>
+
+#include <deep_gemm/megamoe_pooled/types.hpp>
+
+namespace deep_gemm::megamoe_pooled {
+
+// -----------------------------------------------------------------------------
+// 64-bit overflow-safe arithmetic helpers
+// -----------------------------------------------------------------------------
+
+__aicore__ constexpr bool checked_add_u64(uint64_t a, uint64_t b, uint64_t& out) {
+    if (a > ~uint64_t{0} - b) return false;
+    out = a + b;
+    return true;
+}
+
+__aicore__ constexpr bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) {
+    if (a != 0u && b > ~uint64_t{0} / a) return false;
+    out = a * b;
+    return true;
+}
+
+__aicore__ constexpr bool checked_align_up_u64(uint64_t value, uint64_t alignment, uint64_t& out) {
+    if (alignment == 0u) return false;
+    const uint64_t rem = value % alignment;
+    if (rem == 0u) {
+        out = value;
+        return true;
+    }
+    return checked_add_u64(value, alignment - rem, out);
+}
+
+// -----------------------------------------------------------------------------
+// Slot & generation mapping helpers (README.md §7.3)
+// -----------------------------------------------------------------------------
+
+__aicore__ constexpr uint32_t block_slot(uint32_t b, uint32_t B) { return b % B; }
+__aicore__ constexpr uint32_t block_gen(uint32_t b, uint32_t B) { return 1u + b / B; }
+__aicore__ constexpr uint32_t weight_slot(uint32_t local_expert) { return local_expert % kWeightPoolSlots; }
+__aicore__ constexpr uint32_t weight_round(uint32_t local_expert) { return 1u + local_expert / kWeightPoolSlots; }
+
+// Descriptive aliases
+__aicore__ constexpr uint32_t block_slot_for_b(uint32_t b, uint32_t B) { return block_slot(b, B); }
+__aicore__ constexpr uint32_t block_gen_for_b(uint32_t b, uint32_t B) { return block_gen(b, B); }
+__aicore__ constexpr uint32_t weight_slot_for_expert(uint32_t local_expert) { return weight_slot(local_expert); }
+__aicore__ constexpr uint32_t weight_round_for_expert(uint32_t local_expert) { return weight_round(local_expert); }
+
+// -----------------------------------------------------------------------------
+// 64-bit byte/element offset helpers (authoritative across all five pools)
+// -----------------------------------------------------------------------------
+
+__aicore__ constexpr uint64_t x1_byte_offset(uint32_t s, uint32_t m, uint32_t d, uint32_t H) {
+    return (static_cast<uint64_t>(s) * kBlockM + m) * H + d;
+}
+
+__aicore__ constexpr uint64_t sf1_elem_offset(uint32_t s, uint32_t m, uint32_t sf_pair, uint32_t H) {
+    return (static_cast<uint64_t>(s) * kBlockM + m) * (H / kMxSfDivisor) + sf_pair;
+}
+
+// W1Pool[3] (N = 2*I, K = H) and W2Pool[3] (N = H, K = I)
+// Slice (n, k) relative to slot base is always (n * K + kBlockK * k) * kBlockN bytes.
+__aicore__ constexpr uint64_t weight_tile_byte_offset(uint32_t n, uint32_t k_blk, uint32_t K) {
+    return (static_cast<uint64_t>(n) * K + static_cast<uint64_t>(k_blk) * kBlockK) * kBlockN;
+}
+
+__aicore__ constexpr uint64_t w1_slot_bytes(uint32_t H, uint32_t I) {
+    return static_cast<uint64_t>(2u) * I * H;
+}
+
+__aicore__ constexpr uint64_t w2_slot_bytes(uint32_t H, uint32_t I) {
+    return static_cast<uint64_t>(I) * H;
+}
+
+__aicore__ constexpr uint64_t w_pool_slice_byte_offset(
+    uint32_t slot, uint32_t n, uint32_t k_blk, uint32_t K, uint64_t per_slot_bytes
+) {
+    return static_cast<uint64_t>(slot) * per_slot_bytes + weight_tile_byte_offset(n, k_blk, K);
+}
+
+__aicore__ constexpr uint64_t w1_pool_slice_byte_offset(
+    uint32_t slot, uint32_t n, uint32_t k_blk, uint32_t H, uint32_t I
+) {
+    return w_pool_slice_byte_offset(slot, n, k_blk, H, w1_slot_bytes(H, I));
+}
+
+__aicore__ constexpr uint64_t w2_pool_slice_byte_offset(
+    uint32_t slot, uint32_t n, uint32_t k_blk, uint32_t H, uint32_t I
+) {
+    return w_pool_slice_byte_offset(slot, n, k_blk, I, w2_slot_bytes(H, I));
+}
+
+// External read-only W4 expert strides (packed 2 FP4 values per byte)
+__aicore__ constexpr uint64_t w4_l1_expert_byte_offset(uint32_t local_expert, uint32_t H, uint32_t I) {
+    return static_cast<uint64_t>(local_expert) * I * H;
+}
+
+__aicore__ constexpr uint64_t w4_l2_expert_byte_offset(uint32_t local_expert, uint32_t H, uint32_t I) {
+    return static_cast<uint64_t>(local_expert) * H * (I / 2u);
+}
+
+// External read-only WSF [E_local, N/512, K/64, 512] int16 (shared omits E_local)
+__aicore__ constexpr uint64_t wsf_slice_elem_offset(
+    uint32_t local_expert, uint32_t num_n_blocks, uint32_t K, uint32_t n, uint32_t sf_pair
+) {
+    const uint64_t sf_pairs = K / kMxSfDivisor;
+    return ((static_cast<uint64_t>(local_expert) * num_n_blocks + n) * sf_pairs + sf_pair) * kBlockN;
+}
+
+// GU[B, Amax, 128, 512] BF16
+__aicore__ constexpr uint64_t gu_elem_offset(uint32_t s, uint32_t a, uint32_t m, uint32_t c, uint32_t Amax) {
+    return ((static_cast<uint64_t>(s) * Amax + a) * kBlockM + m) * kBlockN + c;
+}
+
+// X2 & SF2 exact 64-bit byte offsets (MM-003)
+__aicore__ constexpr uint64_t x2_byte_offset(uint32_t s, uint32_t m, uint32_t a, uint32_t c, uint32_t Jmax) {
+    return (static_cast<uint64_t>(s) * kBlockM + m) * Jmax + static_cast<uint64_t>(a) * (kBlockN / 2u) + c;
+}
+
+__aicore__ constexpr uint64_t sf2_byte_offset(uint32_t s, uint32_t a, uint32_t p, uint32_t m, uint32_t Jmax) {
+    const uint64_t sf_pairs_per_slot = Jmax / kMxSfDivisor;
+    const uint64_t sf_pairs_per_slice = (kBlockN / 2u) / kMxSfDivisor;  // 4
+    return ((static_cast<uint64_t>(s) * sf_pairs_per_slot + static_cast<uint64_t>(a) * sf_pairs_per_slice + p) *
+                kBlockM +
+            m) *
+           sizeof(int16_t);
+}
+
+// Z[B, 128, H] BF16
+__aicore__ constexpr uint64_t z_elem_offset(uint32_t s, uint32_t m, uint32_t j, uint32_t c, uint32_t H) {
+    return (static_cast<uint64_t>(s) * kBlockM + m) * H + static_cast<uint64_t>(j) * kBlockN + c;
+}
+
+__aicore__ constexpr uint64_t z_tile_byte_offset(uint32_t s, uint32_t m, uint32_t j, uint32_t H) {
+    return z_elem_offset(s, m, j, 0u, H) * 2u;
+}
+
+// Combine Return[P*Tmax, H] BF16 slice offset and bounds check (README.md §7.3, MM-014)
+__aicore__ constexpr bool checked_return_tile_offset(
+    uint32_t return_id, uint32_t j, uint32_t H, uint64_t active_bytes, uint64_t& out_offset
+) {
+    if (H == 0u || H % kBlockN != 0u || j >= H / kBlockN) return false;
+    uint64_t row_elems = 0u, col_elems = 0u, total_elems = 0u, byte_off = 0u;
+    if (!checked_mul_u64(return_id, H, row_elems)) return false;
+    if (!checked_mul_u64(j, kBlockN, col_elems)) return false;
+    if (!checked_add_u64(row_elems, col_elems, total_elems)) return false;
+    if (!checked_mul_u64(total_elems, 2u, byte_off)) return false;
+    const uint64_t slice_bytes = static_cast<uint64_t>(kBlockN) * 2u;
+    if (byte_off > active_bytes || slice_bytes > active_bytes - byte_off) return false;
+    out_offset = byte_off;
+    return true;
+}
+
+__aicore__ constexpr bool combine_return_slice_bounds_ok(
+    uint32_t return_id, uint32_t j, uint32_t P, uint32_t Tmax, uint32_t H,
+    uint64_t active_offset, uint64_t active_bytes, uint64_t reg_bytes, uint64_t& out_slice_offset
+) {
+    uint64_t max_returns = 0u;
+    if (!checked_mul_u64(P, Tmax, max_returns)) return false;
+    if (return_id >= max_returns) return false;
+    if (active_offset > reg_bytes || active_bytes > reg_bytes - active_offset) return false;
+    return checked_return_tile_offset(return_id, j, H, active_bytes, out_slice_offset);
+}
+
+// Signal flat-index helpers (all multiplied by kSignalStrideBytes = 128)
+__aicore__ constexpr uint64_t gu_ready_flat_idx(uint32_t s, uint32_t a, uint32_t Amax) {
+    return static_cast<uint64_t>(s) * Amax + a;
+}
+
+__aicore__ constexpr uint64_t act_ready_flat_idx(uint32_t s, uint32_t a, uint32_t Amax) {
+    return static_cast<uint64_t>(s) * Amax + a;
+}
+
+__aicore__ constexpr uint64_t z_ready_flat_idx(uint32_t s, uint32_t j, uint32_t O) {
+    return static_cast<uint64_t>(s) * O + j;
+}
+
+// -----------------------------------------------------------------------------
+// Pointer accessors (both base-address README §7.3 overloads & RegionEntry overloads)
+// -----------------------------------------------------------------------------
+
+template <typename T>
+__aicore__ inline __gm__ T* region_ptr(uint64_t ws_base, const RegionEntry& r, uint64_t byte_offset = 0u) {
+    return reinterpret_cast<__gm__ T*>(static_cast<uintptr_t>(ws_base + r.offset + byte_offset));
+}
+
+__aicore__ inline __gm__ uint32_t* signal_ptr(uint64_t base, uint64_t flat_idx) {
+    return reinterpret_cast<__gm__ uint32_t*>(
+        static_cast<uintptr_t>(base + flat_idx * kSignalStrideBytes));
+}
+
+__aicore__ inline __gm__ uint32_t* signal_ptr(uint64_t ws_base, const RegionEntry& r, uint64_t flat_idx = 0u) {
+    return signal_ptr(ws_base + r.offset, flat_idx);
+}
+
+__aicore__ inline __gm__ BlockDesc* block_desc_ptr(uint64_t base, uint32_t s) {
+    return reinterpret_cast<__gm__ BlockDesc*>(
+        static_cast<uintptr_t>(base + static_cast<uint64_t>(s) * kBlockDescStrideBytes));
+}
+
+__aicore__ inline __gm__ BlockSlot* block_slot_ptr(uint64_t ws_base, const RegionTable& rt, uint32_t s) {
+    return reinterpret_cast<__gm__ BlockSlot*>(
+        static_cast<uintptr_t>(ws_base + rt.block_desc.offset + static_cast<uint64_t>(s) * kBlockStrideBytes));
+}
+
+__aicore__ inline __gm__ RowDesc* row_desc_ptr(uint64_t base, uint32_t s, uint32_t m = 0u) {
+    return reinterpret_cast<__gm__ RowDesc*>(
+        static_cast<uintptr_t>(base + static_cast<uint64_t>(s) * kRowSlotBytes +
+                               static_cast<uint64_t>(m) * kRowDescBytes));
+}
+
+__aicore__ inline __gm__ RowDesc* row_desc_ptr(uint64_t ws_base, const RegionTable& rt, uint32_t s, uint32_t m = 0u) {
+    return row_desc_ptr(ws_base + rt.row_desc.offset, s, m);
+}
+
+__aicore__ inline __gm__ ExpertBlockCountSlot* expert_count_slot_ptr(
+    uint64_t ws_base, const RegionTable& rt, uint32_t local_expert
+) {
+    return reinterpret_cast<__gm__ ExpertBlockCountSlot*>(
+        static_cast<uintptr_t>(ws_base + rt.expert_block_count.offset +
+                               static_cast<uint64_t>(local_expert) * kExpertCountStrideBytes));
+}
+
+__aicore__ inline __gm__ ErrorSlot* error_slot_ptr(uint64_t ws_base, const RegionTable& rt, PoolId pool) {
+    return reinterpret_cast<__gm__ ErrorSlot*>(
+        static_cast<uintptr_t>(ws_base + rt.error_slots.offset +
+                               static_cast<uint64_t>(static_cast<uint32_t>(pool)) * kErrorStrideBytes));
+}
+
+// -----------------------------------------------------------------------------
+// Default PoolMap builder
+// -----------------------------------------------------------------------------
+
+__aicore__ inline PoolMap make_pool_map(
+    uint32_t num_g, uint32_t num_d, uint32_t num_w, uint32_t num_s, uint32_t num_c
+) {
+    PoolMap m{};
+    for (uint32_t i = 0u; i < kMaxAICores; ++i) {
+        m.aic_pool[i] = kNone;
+        m.aic_local_id[i] = kNone;
+    }
+    for (uint32_t i = 0u; i < kMaxAIVCores; ++i) {
+        m.aiv_pool[i] = kNone;
+        m.aiv_local_id[i] = kNone;
+    }
+    m.pool_size[static_cast<uint32_t>(PoolId::kD)] = num_d;
+    m.pool_size[static_cast<uint32_t>(PoolId::kW)] = num_w;
+    m.pool_size[static_cast<uint32_t>(PoolId::kG)] = num_g;
+    m.pool_size[static_cast<uint32_t>(PoolId::kS)] = num_s;
+    m.pool_size[static_cast<uint32_t>(PoolId::kC)] = num_c;
+
+    // Balance G-pool AICs across the two 16-core locality domains
+    uint32_t assigned_g = 0u;
+    const uint32_t d0_target = (num_g + 1u) / 2u;
+    const uint32_t d1_target = num_g / 2u;
+    for (uint32_t i = 0u; i < d0_target && i < kNumAICoresPerDomain; ++i) {
+        m.aic_pool[i] = static_cast<uint32_t>(PoolId::kG);
+        m.aic_local_id[i] = assigned_g++;
+    }
+    for (uint32_t i = 0u; i < d1_target && i < kNumAICoresPerDomain; ++i) {
+        const uint32_t phys = kNumAICoresPerDomain + i;
+        m.aic_pool[phys] = static_cast<uint32_t>(PoolId::kG);
+        m.aic_local_id[phys] = assigned_g++;
+    }
+
+    uint32_t cursor = 0u;
+    const uint32_t counts[4] = {num_d, num_w, num_s, num_c};
+    const PoolId ids[4] = {PoolId::kD, PoolId::kW, PoolId::kS, PoolId::kC};
+    for (uint32_t p = 0u; p < 4u; ++p) {
+        for (uint32_t local = 0u; local < counts[p] && cursor < kMaxAIVCores; ++local, ++cursor) {
+            m.aiv_pool[cursor] = static_cast<uint32_t>(ids[p]);
+            m.aiv_local_id[cursor] = local;
+        }
+    }
+    return m;
+}
+
+// -----------------------------------------------------------------------------
+// Authoritative shape validation & workspace layout calculator
+// -----------------------------------------------------------------------------
+
+namespace detail {
+
+__aicore__ inline bool alloc_region(
+    uint64_t& cursor, uint64_t count, uint64_t elem_bytes, uint32_t elem_stride,
+    AddressSpace space, RegionEntry& out
+) {
+    uint64_t aligned_off = 0u;
+    if (!checked_align_up_u64(cursor, kRegionAlignBytes, aligned_off)) return false;
+    uint64_t total_bytes = 0u;
+    if (!checked_mul_u64(count, elem_bytes, total_bytes)) return false;
+    uint64_t next_cursor = 0u;
+    if (!checked_add_u64(aligned_off, total_bytes, next_cursor)) return false;
+    out = RegionEntry{aligned_off, total_bytes, elem_stride, static_cast<uint32_t>(space)};
+    cursor = next_cursor;
+    return true;
+}
+
+}  // namespace detail
+
+__aicore__ inline bool validate_shape(const ShapeConfig& s) {
+    if (s.num_ranks == 0u || s.num_ranks > kMaxRanks || s.rank >= s.num_ranks) return false;
+    if (s.num_experts == 0u || s.num_experts % s.num_ranks != 0u) return false;
+    if (s.local_experts() > kMaxLocalExperts) return false;
+    if (s.num_shared_experts > kMaxSharedExperts) return false;
+    if (s.num_max_tokens_per_rank == 0u || s.num_tokens > s.num_max_tokens_per_rank) return false;
+    if (s.num_topk == 0u || s.num_topk > kMaxTopk) return false;
+    if (s.hidden == 0u || s.hidden % (kBlockN * kNumLocalityDomains) != 0u) return false;
+    if (s.intermediate_hidden < kBlockN || s.intermediate_hidden % (kBlockN / 2u) != 0u) return false;
+    if (s.hidden % kBlockK != 0u || s.intermediate_hidden % kBlockK != 0u) return false;
+    if (s.num_block_slots == 0u) return false;
+
+    uint64_t p_tmax = 0u;
+    if (!checked_mul_u64(s.num_topk, s.num_max_tokens_per_rank, p_tmax)) return false;
+    if (p_tmax >= (uint64_t{1} << 31)) return false;  // MM-011
+
+    if (s.legacy_24bit_pack != 0u) {
+        uint64_t r_p_tmax = 0u;
+        if (!checked_mul_u64(s.num_ranks, p_tmax, r_p_tmax)) return false;
+        if (r_p_tmax >= (uint64_t{1} << 24)) return false;  // MM-011 legacy guard
+    }
+    return true;
+}
+
+__aicore__ inline bool build_region_table(
+    const ShapeConfig& s, const PoolPrivateSizes& priv, RegionTable& rt
+) {
+    if (!validate_shape(s)) return false;
+    rt = RegionTable{};
+
+    const uint64_t B = s.num_block_slots;
+    const uint64_t L = s.local_experts();
+    const uint64_t R = s.num_ranks;
+    const uint64_t H = s.hidden;
+    const uint64_t I = s.intermediate_hidden;
+    const uint64_t Jmax = s.j_max();
+    const uint64_t Amax = s.a_max();
+    const uint64_t O = s.num_z_slices();
+    const uint64_t Tmax = s.num_max_tokens_per_rank;
+    const uint64_t P = s.num_topk;
+
+    uint64_t cursor = 0u;
+    uint64_t tmp = 0u;
+
+    // 1. Local payload & descriptor buffers
+    if (!checked_mul_u64(B, kBlockM, tmp)) return false;
+    if (!detail::alloc_region(cursor, tmp, H, 1u, AddressSpace::kLocalGm, rt.x1)) return false;
+    if (!detail::alloc_region(cursor, tmp, (H / kMxSfDivisor) * sizeof(int16_t), sizeof(int16_t), AddressSpace::kLocalGm, rt.sf1)) return false;
+
+    uint64_t w1_per_slot = 0u, w2_per_slot = 0u;
+    if (!checked_mul_u64(2u * I, H, w1_per_slot)) return false;
+    if (!checked_mul_u64(I, H, w2_per_slot)) return false;
+    if (!detail::alloc_region(cursor, kWeightPoolSlots, w1_per_slot, 1u, AddressSpace::kLocalGm, rt.w1_pool)) return false;
+    if (!detail::alloc_region(cursor, kWeightPoolSlots, w2_per_slot, 1u, AddressSpace::kLocalGm, rt.w2_pool)) return false;
+
+    uint64_t b_amax = 0u, gu_tile_bytes = 0u;
+    if (!checked_mul_u64(B, Amax, b_amax)) return false;
+    if (!checked_mul_u64(kBlockM, kBlockN * 2u, gu_tile_bytes)) return false;
+    if (!detail::alloc_region(cursor, b_amax, gu_tile_bytes, 2u, AddressSpace::kLocalGm, rt.gu)) return false;
+
+    if (!detail::alloc_region(cursor, tmp, Jmax, 1u, AddressSpace::kLocalGm, rt.x2)) return false;
+    if (!detail::alloc_region(cursor, B, (Jmax / kMxSfDivisor) * kBlockM * sizeof(int16_t), sizeof(int16_t), AddressSpace::kLocalGm, rt.sf2)) return false;
+    if (!detail::alloc_region(cursor, tmp, H * 2u, 2u, AddressSpace::kLocalGm, rt.z)) return false;
+
+    const uint64_t shared_rows = s.num_shared_experts > 0u ? Tmax : 0u;
+    if (!detail::alloc_region(cursor, shared_rows, H * 2u, 2u, AddressSpace::kLocalGm, rt.shared_out)) return false;
+    if (!detail::alloc_region(cursor, B, kRowSlotBytes, static_cast<uint32_t>(kRowDescBytes), AddressSpace::kLocalGm, rt.row_desc)) return false;
+    if (!detail::alloc_region(cursor, Tmax, sizeof(uint32_t), sizeof(uint32_t), AddressSpace::kLocalGm, rt.expect_mask)) return false;
+
+    uint64_t p_tmax = 0u;
+    if (!checked_mul_u64(P, Tmax, p_tmax)) return false;
+    if (!detail::alloc_region(cursor, p_tmax, sizeof(uint32_t), sizeof(uint32_t), AddressSpace::kLocalGm, rt.return_map)) return false;
+
+    // 2. Local descriptors & 128 B isolated signals (contiguous zeroable section)
+    if (!checked_align_up_u64(cursor, kRegionAlignBytes, cursor)) return false;
+    rt.local_signal_zero_begin = cursor;
+
+    if (!detail::alloc_region(cursor, B, kBlockStrideBytes, static_cast<uint32_t>(kBlockStrideBytes), AddressSpace::kLocalGm, rt.block_desc)) return false;
+    if (!detail::alloc_region(cursor, L, kExpertCountStrideBytes, static_cast<uint32_t>(kExpertCountStrideBytes), AddressSpace::kLocalGm, rt.expert_block_count)) return false;
+    if (!detail::alloc_region(cursor, 1u, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.nblocks)) return false;
+
+    uint64_t b_o = 0u;
+    if (!checked_mul_u64(B, O, b_o)) return false;
+
+    if (!detail::alloc_region(cursor, B, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.plan_ready)) return false;
+    if (!detail::alloc_region(cursor, B, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.x_ready)) return false;
+    if (!detail::alloc_region(cursor, b_amax, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.gu_ready)) return false;
+    if (!detail::alloc_region(cursor, b_amax, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.act_ready)) return false;
+    if (!detail::alloc_region(cursor, b_o, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.z_ready)) return false;
+    if (!detail::alloc_region(cursor, B, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.g_done)) return false;
+    if (!detail::alloc_region(cursor, B, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.block_free)) return false;
+
+    // A2 only weight pool signals (3+3 ready + 3+3 free = 12 slots)
+    if (!detail::alloc_region(cursor, kWeightPoolSlots, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.w1_ready)) return false;
+    if (!detail::alloc_region(cursor, kWeightPoolSlots, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.w2_ready)) return false;
+    if (!detail::alloc_region(cursor, kWeightPoolSlots, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.w1_free)) return false;
+    if (!detail::alloc_region(cursor, kWeightPoolSlots, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.w2_free)) return false;
+
+    if (!detail::alloc_region(cursor, 1u, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.route_ready)) return false;
+    if (!detail::alloc_region(cursor, 1u, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.d_end)) return false;
+    if (!detail::alloc_region(cursor, 1u, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.w_end)) return false;
+    if (!detail::alloc_region(cursor, 1u, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.s_end)) return false;
+    if (!detail::alloc_region(cursor, 1u, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.g_end)) return false;
+    if (!detail::alloc_region(cursor, 1u, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.c_end)) return false;
+
+    if (!detail::alloc_region(cursor, kNumPools, kErrorStrideBytes, static_cast<uint32_t>(kErrorStrideBytes), AddressSpace::kLocalGm, rt.error_slots)) return false;
+    if (!detail::alloc_region(cursor, kNumPools, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.abort_slots)) return false;
+    if (!detail::alloc_region(cursor, 1u, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.local_stop)) return false;
+
+    if (!detail::alloc_region(cursor, priv.g_private_bytes, 1u, 1u, AddressSpace::kLocalGm, rt.g_private)) return false;
+
+    if (!checked_align_up_u64(cursor, kRegionAlignBytes, cursor)) return false;
+    rt.local_signal_zero_bytes = cursor - rt.local_signal_zero_begin;
+
+    // 3. Cross-rank / symmetric & pool-private communication regions (outside local zeroing range)
+    if (!detail::alloc_region(cursor, R, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kSymmetricPeer, rt.peer_abort)) return false;
+    if (!detail::alloc_region(cursor, p_tmax, H * 2u, 2u, AddressSpace::kSymmetricPeer, rt.return_buf)) return false;
+    if (!detail::alloc_region(cursor, priv.c_return_ctrl_bytes, 1u, 1u, AddressSpace::kSymmetricPeer, rt.c_return_ctrl)) return false;
+    if (!detail::alloc_region(cursor, priv.c_private_progress_bytes, 1u, 1u, AddressSpace::kLocalGm, rt.c_private_progress)) return false;
+    if (!detail::alloc_region(cursor, priv.c_send_staging_bytes, 1u, 1u, AddressSpace::kLocalRegisteredSend, rt.c_send_staging)) return false;
+    if (!detail::alloc_region(cursor, priv.d_send_staging_bytes, 1u, 1u, AddressSpace::kLocalRegisteredSend, rt.d_send_staging)) return false;
+    if (!detail::alloc_region(cursor, priv.d_recv_inbox_bytes, 1u, 1u, AddressSpace::kSymmetricPeer, rt.d_recv_inbox)) return false;
+
+    if (!checked_align_up_u64(cursor, kRegionAlignBytes, rt.total_bytes)) return false;
+    return true;
+}
+
+// README.md §7.3 canonical capacity calculator
+__aicore__ inline WorkspacePlan compute_workspace_layout(
+    const ShapeConfig& cfg, const PoolPrivateSizes& priv = PoolPrivateSizes{}
+) {
+    WorkspacePlan plan{};
+    plan.ok = build_region_table(cfg, priv, plan.regions);
+    plan.total_bytes = plan.ok ? plan.regions.total_bytes : 0u;
+    return plan;
+}
+
+}  // namespace deep_gemm::megamoe_pooled

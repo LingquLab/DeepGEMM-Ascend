@@ -50,6 +50,7 @@ static void launch_mega_moe(const MegaMoEArgs& args, const std::string& tilexr_i
 #define DEEP_GEMM_NATIVE_A4 {}
 #define DEEP_GEMM_COMBINE_URMA {}
 #define DEEP_GEMM_COMBINE_URMA_PORT_MODE {}
+// MegaMoE geometry: M{} N{} K{}
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
@@ -58,6 +59,7 @@ static void __instantiate() {{
 
 )",
         config.native_a4 ? 1 : 0, use_urma ? 1 : 0, args.urma_port_mode,
+        mega_moe::layout::BLOCK_M, mega_moe::layout::BLOCK_N, mega_moe::layout::BLOCK_K,
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,
@@ -103,6 +105,7 @@ static void launch_dispatch_urma(const MegaMoEArgs& args, const ep64_dispatch::l
     const auto name = trace_enabled ? "mega_moe_dispatch_urma_trace" : "mega_moe_dispatch_urma";
     const bool interleave_nz = args.num_tokens <= 32;
     auto code = std::format(R"(
+// MegaMoE geometry: M{} N{} K{}
 #include <deep_gemm/ep64_dispatch/mega_moe.hpp>
 
 static void __instantiate() {{
@@ -110,6 +113,7 @@ static void __instantiate() {{
 }}
 
 )",
+        ep64_dispatch::layout::BLOCK_M, ep64_dispatch::layout::BLOCK_N, ep64_dispatch::layout::BLOCK_K,
         entry, config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         true, workspace.num_max_progress_blocks,

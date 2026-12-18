@@ -113,14 +113,10 @@ template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M>
 __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,
                                         __ubuf__ int16_t* output_sf, __ubuf__ float* route_weights,
                                         uint32_t valid_m, float activation_clamp) {
-#if DEEP_GEMM_NATIVE_A4
-    constexpr uint32_t kNumRowsPerIteration = 1;
-#else
-    constexpr uint32_t kNumRowsPerIteration = 2;
-#endif
     constexpr uint32_t kNumPairsPerRow = (layout::BLOCK_N / 2) / MX_SF_DIVISOR;
-    constexpr uint32_t kNumPairs = kNumRowsPerIteration * kNumPairsPerRow;
-    static_assert(layout::BLOCK_N == 256);
+    constexpr uint32_t kNumChannelsPerLoad = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+    constexpr uint32_t kNumLoadsPerRow = (layout::BLOCK_N / 2) / kNumChannelsPerLoad;
+    static_assert(layout::BLOCK_N == 512);
 
     const vector_bool group_mask_b32 = asc_create_mask_b32(PAT_VL32);
     const vector_bool pair_mask_b32 = asc_create_mask_b32(PAT_VL64);
@@ -135,39 +131,32 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
     asc_duplicate_scalar(exponent_mask, 0x7f800000u);
     asc_duplicate_scalar(inv_scale_bias, 0x7f000000u);  // (2 * 127) << 23
 
-    auto gate_ptr = input;
-    auto up_ptr = input + layout::BLOCK_N / 2;
     auto output_ptr = reinterpret_cast<__ubuf__ uint8_t*>(output);
 
-    for (uint32_t m_idx = 0; m_idx < valid_m; m_idx += kNumRowsPerIteration) {
-        // Load gate/up as FP32
-        vector_float gate[kNumPairs], up[kNumPairs], value[kNumPairs];
+    for (uint32_t m_idx = 0; m_idx < valid_m; ++m_idx) {
+        // Load the complete row before its compressed FP8 output can overwrite input.
+        auto gate_ptr = input + m_idx * layout::BLOCK_N;
+        auto up_ptr = gate_ptr + layout::BLOCK_N / 2;
+        vector_float gate[kNumPairsPerRow], up[kNumPairsPerRow], value[kNumPairsPerRow];
         #pragma unroll
-        for (uint32_t m_offset = 0; m_offset < kNumRowsPerIteration; ++ m_offset) {
-            const uint32_t pair_idx = m_offset * kNumPairsPerRow;
+        for (uint32_t fragment = 0; fragment < kNumLoadsPerRow; ++fragment) {
+            const uint32_t pair_idx = fragment * kNumChannelsPerLoad / MX_SF_DIVISOR;
             vector_bfloat16_t gate_bf16, up_bf16;
-            asc_loadalign_postupdate(gate_bf16, gate_ptr, layout::BLOCK_N);
-            asc_loadalign_postupdate(up_bf16, up_ptr, layout::BLOCK_N);
+            asc_loadalign_postupdate(gate_bf16, gate_ptr, kNumChannelsPerLoad);
+            asc_loadalign_postupdate(up_bf16, up_ptr, kNumChannelsPerLoad);
             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(gate[pair_idx]),
                       reinterpret_cast<vector_bfloat16_t&>(gate[pair_idx + 1]), zero_bf16, gate_bf16);
             asc_intlv(reinterpret_cast<vector_bfloat16_t&>(up[pair_idx]),
                       reinterpret_cast<vector_bfloat16_t&>(up[pair_idx + 1]), zero_bf16, up_bf16);
         }
 
-        // Load route weights; odd tails use the allocated padding row
-        vector_float route_weight[kNumRowsPerIteration];
-        if constexpr (kApplyRouteWeight) {
-            asc_loadalign_brc_postupdate(route_weight[0], route_weights, 1);
-#if DEEP_GEMM_NATIVE_A4
-
-#else
-            asc_loadalign_brc_postupdate(route_weight[1], route_weights, 1);
-#endif
-        }
+        vector_float route_weight;
+        if constexpr (kApplyRouteWeight)
+            asc_loadalign_brc_postupdate(route_weight, route_weights, 1);
 
         // Clamp gate above and up on both sides
         #pragma unroll
-        for (uint32_t pair_idx = 0; pair_idx < kNumPairs; ++ pair_idx) {
+        for (uint32_t pair_idx = 0; pair_idx < kNumPairsPerRow; ++ pair_idx) {
             asc_min_scalar(gate[pair_idx], gate[pair_idx], activation_clamp, pair_mask_b32);
             asc_min_scalar(up[pair_idx], up[pair_idx], activation_clamp, pair_mask_b32);
             asc_max_scalar(up[pair_idx], up[pair_idx], -activation_clamp, pair_mask_b32);
@@ -176,19 +165,17 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
 
         // SwiGLU: gate * up / (1 + exp(-gate))
         #pragma unroll
-        for (uint32_t pair_idx = 0; pair_idx < kNumPairs; ++ pair_idx) {
+        for (uint32_t pair_idx = 0; pair_idx < kNumPairsPerRow; ++ pair_idx) {
             asc_add_scalar(value[pair_idx], value[pair_idx], 1.0f, pair_mask_b32);
             asc_div(value[pair_idx], gate[pair_idx], value[pair_idx], pair_mask_b32);
             asc_mul(value[pair_idx], value[pair_idx], up[pair_idx], pair_mask_b32);
             if constexpr (kApplyRouteWeight)
-                asc_mul(value[pair_idx], value[pair_idx], route_weight[pair_idx / kNumPairsPerRow], pair_mask_b32);
+                asc_mul(value[pair_idx], value[pair_idx], route_weight, pair_mask_b32);
         }
 
         // Reduce amax for both 32-channel groups in each SF pair
         #pragma unroll
-        for (uint32_t pair_idx = 0; pair_idx < kNumPairs; ++ pair_idx) {
-            const uint32_t m_offset = pair_idx / kNumPairsPerRow;
-            const uint32_t sf_pair_idx = pair_idx % kNumPairsPerRow;
+        for (uint32_t pair_idx = 0; pair_idx < kNumPairsPerRow; ++ pair_idx) {
             vector_uint32_t bits[2];
             asc_abs(reinterpret_cast<vector_float&>(bits[0]), value[pair_idx], pair_mask_b32);
             asc_reduce_max(bits[1], bits[0], high_group_mask_b32);
@@ -284,8 +271,8 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
             vector_uint8_t packed_sf_half, unused_sf_half;
             asc_intlv(packed_sf_half, unused_sf_half, reinterpret_cast<vector_uint8_t&>(bits[0]),
                       reinterpret_cast<vector_uint8_t&>(bits[1]));
-            asc_storealign_1st(output_sf + sf_pair_idx * STORE_BLOCK_M,
-                               reinterpret_cast<vector_int16_t&>(packed_sf_half), m_idx + m_offset);
+            asc_storealign_1st(output_sf + pair_idx * STORE_BLOCK_M,
+                               reinterpret_cast<vector_int16_t&>(packed_sf_half), m_idx);
         }
     }
 }
@@ -293,8 +280,9 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
 #if DEEP_GEMM_NATIVE_A4
 __simd_vf__ inline void pack_routed_rows(__ubuf__ uint8_t* data, uint32_t rows) {
     constexpr uint32_t cols = layout::BLOCK_N / 2;
-    static_assert(cols == 128);
-    const auto mask = asc_create_mask_b16(PAT_VL64);
+    // One N512 SwiGLU row contains 256 unpacked codes, or 128 byte pairs.
+    static_assert(cols == sizeof(vector_uint16_t));
+    const auto mask = asc_create_mask_b16(PAT_ALL);
     for (uint32_t m = 0; m < rows; ++m) {
         vector_uint16_t pairs, high;
         asc_loadalign(pairs, reinterpret_cast<__ubuf__ uint16_t*>(data + m * cols));

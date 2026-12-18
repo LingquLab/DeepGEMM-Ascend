@@ -105,6 +105,16 @@ __aicore__ inline uint32_t combine_window_end(__gm__ uint8_t* buffer, uint32_t b
     }
 }
 
+// Alternate the odd N task between domains by logical M-block parity.
+__aicore__ constexpr uint32_t domain_task_prefix(uint32_t blocks, uint32_t total_n, uint32_t domain) {
+    return blocks * (total_n / 2) + (total_n % 2) * (blocks / 2 + (blocks % 2) * domain);
+}
+
+__aicore__ constexpr uint32_t domain_task_block(uint32_t task, uint32_t total_n, uint32_t domain) {
+    const uint32_t even_block_tasks = total_n / 2 + (total_n % 2) * domain;
+    return (task / total_n) * 2 + (task % total_n >= even_block_tasks);
+}
+
 // Replay the same routed task order on AIC and AIVs
 // Set block_phase to kNone when routed metadata is pending, or kDone when all tasks are exhausted
 template <const auto& kWorkspace, bool kLowLatency>
@@ -113,11 +123,9 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
                                             BlockPhase& block_phase, bool metadata_ready = true,
                                             uint32_t phase0_blocks = 0, __gm__ uint8_t* buffer = nullptr) {
     constexpr auto& kConfig = kWorkspace.config;
-    constexpr uint32_t num_local_n_blocks[]{
-        kConfig.get_num_linear1_n_blocks() / kNumLocalityDomains,
-        kConfig.get_num_linear2_n_blocks() / kNumLocalityDomains,
-        kConfig.get_num_shared_linear1_n_blocks() / kNumLocalityDomains,
-        kConfig.get_num_linear2_n_blocks() / kNumLocalityDomains};
+    constexpr uint32_t num_n_blocks[]{
+        kConfig.get_num_linear1_n_blocks(), kConfig.get_num_linear2_n_blocks(),
+        kConfig.get_num_shared_linear1_n_blocks(), kConfig.get_num_linear2_n_blocks()};
     const uint32_t num_shared_m_blocks = kConfig.num_shared_experts > 0 ? ceil_div(num_shared_tokens, layout::BLOCK_M) : 0;
     auto& [l1_base, l2_base, shared_l1_base, shared_l2_base] = state.task_base;
     const uint32_t domain_idx = core_idx / kNumAICoresPerDomain;
@@ -133,10 +141,10 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
         const uint32_t routed_end = kConfig.pod_union_fixed_m ? state.segment_end :
             (kConfig.pod_union_phases and not state.phase1 ? phase0_blocks : num_routed_m_blocks);
         const uint32_t num_tasks[]{
-            (routed_end - routed_begin) * num_local_n_blocks[0],
-            (routed_end - routed_begin) * num_local_n_blocks[1],
-            num_shared_m_blocks * num_local_n_blocks[2],
-            num_shared_m_blocks * num_local_n_blocks[3]};
+            domain_task_prefix(routed_end, num_n_blocks[0], domain_idx) - domain_task_prefix(routed_begin, num_n_blocks[0], domain_idx),
+            domain_task_prefix(routed_end, num_n_blocks[1], domain_idx) - domain_task_prefix(routed_begin, num_n_blocks[1], domain_idx),
+            domain_task_prefix(num_shared_m_blocks, num_n_blocks[2], domain_idx),
+            domain_task_prefix(num_shared_m_blocks, num_n_blocks[3], domain_idx)};
         const auto& [num_l1_tasks, num_l2_tasks, num_shared_l1_tasks, num_shared_l2_tasks] = num_tasks;
         const bool routed_done = l1_base >= num_l1_tasks and l2_base >= num_l2_tasks;
         if constexpr (kConfig.pod_union_fixed_m) {
@@ -167,9 +175,14 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
             // Prepare the next Linear2 wave with Linear1 lookahead
             bool is_linear1 = l2_base >= num_l2_tasks;
             if (not is_linear1 and l1_base < num_l1_tasks) {
-                const uint32_t required_linear1_task_end = ceil_div(min(l2_base + kNumAICoresPerDomain, num_l2_tasks),
-                    num_local_n_blocks[1]) * num_local_n_blocks[0];
-                is_linear1 = l1_base < required_linear1_task_end + (kLowLatency ? 2 * num_local_n_blocks[0] : kNumAICoresPerDomain);
+                const uint32_t linear2_end = min(l2_base + kNumAICoresPerDomain, num_l2_tasks);
+                const uint32_t required_block_end = domain_task_block(
+                    domain_task_prefix(routed_begin, num_n_blocks[1], domain_idx) + linear2_end - 1,
+                    num_n_blocks[1], domain_idx) + 1;
+                const uint32_t required_linear1_task_end = domain_task_prefix(
+                    required_block_end + (kLowLatency ? 2u : 0u), num_n_blocks[0], domain_idx) -
+                    domain_task_prefix(routed_begin, num_n_blocks[0], domain_idx);
+                is_linear1 = l1_base < required_linear1_task_end + (kLowLatency ? 0u : kNumAICoresPerDomain);
             }
             phase = is_linear1 ? BlockPhase::kLinear1 : BlockPhase::kLinear2;
         }
@@ -182,10 +195,12 @@ __aicore__ inline uint32_t take_linear_task(uint32_t num_shared_tokens, uint32_t
         state.task_base[phase_idx] += kNumAICoresPerDomain;
         if (local_task_idx < num_tasks[phase_idx]) {
             block_phase = phase;
-            const uint32_t local_n = num_local_n_blocks[phase_idx];
-            const uint32_t pool_block_idx = local_task_idx / local_n + (phase_idx < 2 ? routed_begin : 0);
-            const uint32_t n_block_idx = domain_idx * local_n + local_task_idx % local_n;
-            return pool_block_idx * (local_n * kNumLocalityDomains) + n_block_idx;
+            const uint32_t total_n = num_n_blocks[phase_idx];
+            const uint32_t task = local_task_idx + (phase_idx < 2 ? domain_task_prefix(routed_begin, total_n, domain_idx) : 0);
+            const uint32_t pool_block_idx = domain_task_block(task, total_n, domain_idx);
+            const uint32_t domain_begin = domain_idx == 0 ? 0 : total_n / 2 + (pool_block_idx % 2) * (total_n % 2);
+            const uint32_t n_block_idx = domain_begin + task - domain_task_prefix(pool_block_idx, total_n, domain_idx);
+            return pool_block_idx * total_n + n_block_idx;
         }
     }
 }

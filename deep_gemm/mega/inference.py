@@ -209,7 +209,7 @@ def _transform_weight_nz(t: torch.Tensor, native_a4: bool) -> torch.Tensor:
 
 
 def _interleave_weights(t: torch.Tensor) -> torch.Tensor:
-    # Gate/up pairs occupy one BLOCK_N block in both weight data and scale factors
+    # N512 packs gate256/up256 together in both data and scale factors.
     assert t.dim() in (2, 3)
     dtype = t.dtype
     if dtype == torch.float8_e4m3fn:

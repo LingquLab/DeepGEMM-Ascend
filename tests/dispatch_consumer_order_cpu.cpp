@@ -72,6 +72,12 @@ static void check_ep32_ports() {
 }
 
 int main() {
+    // EP32 balanced B0+B1+B2: 6 jobs/9 BB at BS32, 9 jobs/15 BB at BS64.
+    static_assert(l::fits_dispatch_prefix(4, 6, 2));
+    static_assert(l::fits_dispatch_prefix(6, 10, 4));
+    static_assert(!l::fits_dispatch_prefix(5, 9, 8));  // BS128
+    static_assert(!l::fits_dispatch_prefix(8, 12, 1));
+    static_assert(!l::fits_dispatch_prefix(7, 14, 2));
     check_ep32_ports();
     check_workspace(32, 192);
     for (uint32_t ranks : {8u, 16u, 32u, 64u}) {

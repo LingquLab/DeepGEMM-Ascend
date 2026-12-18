@@ -691,14 +691,16 @@ if __name__ == '__main__':
                         help='default: low-latency path; use auto or 0 for other paths')
     parser.add_argument('--combine-policy', choices=('auto', 'mte', 'urma-v0'), default='auto',
                         help='auto按EP64/BS选后端（默认）；mte固定MTE；urma-v0显式选择无POD的URMA，要求EP8/16/32/64且LL=1或auto')
+    parser.add_argument('--intra-node-combine-transport', choices=('urma', 'mte'),
+                        help='Intra-node Combine only (default: MTE WRITE)')
     parser.add_argument('--intra-node-transport', choices=('urma', 'mte'), default='urma',
                         help='TileXR fast Dispatch on the same host: URMA WRITE or SIMT pack + MTE WRITE')
     parser.add_argument('--urma-ports', choices=('auto', '6', '6+2'), default='auto',
                         help='auto保留上游端点策略（默认）；6仅使用6口；6+2将AIV按3:1分配给6口与2口；仅用于URMA')
     parser.add_argument('--num-correctness-tests', type=int, default=10,
                         help='full重复校验次数，0跳过；no-dispatch在同一输入上重复，默认10且至少3轮')
-    parser.add_argument('--dispatch-urma-write', action='store_true',
-                        help='启用URMA WRITE Dispatch，默认关闭；原生EP64固定MTE Combine，TileXR跨机2的幂rank（最多64）支持urma-v0')
+    parser.add_argument('--dispatch-urma-write', action=argparse.BooleanOptionalAction, default=None,
+                        help='TileXR EP16/32/64 defaults to URMA WRITE. Use --no-dispatch-urma-write for MTE.')
     parser.add_argument('--dispatch-phase-dir', type=Path,
                         help='独立捕获phase：URMA设备细分事件；TileXR MTE投影原生GM timer，不改变正式timer开关')
     parser.add_argument('--skip-correctness', action='store_true')
@@ -732,12 +734,12 @@ if __name__ == '__main__':
     parser.add_argument('--tilexr-domain', type=int, default=40, help='TileXR 起始通信域，默认40，各配置递增')
     parser.add_argument('--tilexr-rounds', type=int, default=3, help='TileXR 复用校验轮数，默认3，至少3')
     args = parser.parse_args()
+    world = int(os.environ.get('WORLD_SIZE', '1')) * args.num_processes
+    from megamoe_tilexr import default_experts, resolve_dispatch_transport
+    fast_dispatch = resolve_dispatch_transport(args, world, parser)
     if args.comm_backend == 'tilexr':
         from megamoe_tilexr import validate
         validate(args, parser)
-    fast_dispatch = args.comm_backend == 'tilexr' and args.dispatch_urma_write
-    if args.intra_node_transport != 'urma' and not fast_dispatch:
-        parser.error('--intra-node-transport mte requires TileXR --dispatch-urma-write')
     if not fast_dispatch and args.urma_ports != 'auto' and (args.combine_policy != 'urma-v0' or args.op_mode not in FUSED_MODES):
         parser.error('--urma-ports 6/6+2 需要 full/no-dispatch 与 --combine-policy urma-v0')
     if (args.combine_policy == 'urma-v0' and args.comm_backend != 'tilexr' and
@@ -781,8 +783,6 @@ if __name__ == '__main__':
     shapes = zip(hidden * num_shapes if len(hidden) == 1 else hidden,
                  intermediate_hidden * num_shapes if len(intermediate_hidden) == 1 else intermediate_hidden)
     if args.num_experts is None:
-        world = int(os.environ.get('WORLD_SIZE', '1')) * args.num_processes
-        from megamoe_tilexr import default_experts
         args.num_experts = [default_experts(world, args.comm_backend, args.dispatch_urma_write)]
     args.configs = [(shape, experts, topk, tokens, shared, capacity, clamp)
                     for shared, shape, experts, topk, tokens, capacity, clamp in product(

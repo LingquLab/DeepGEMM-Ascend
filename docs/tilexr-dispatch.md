@@ -24,7 +24,7 @@ python tests/test_mega_moe.py \
 
 ## 七种模式
 
-`--op-mode` 默认 `full`；本文URMA路径同时显式传 `--comm-backend tilexr --dispatch-urma-write`。普通MTE路径省略Dispatch开关，见[使用说明](pr3/README.md)。阶段选择进入JIT编译参数，跳过阶段的生产者、消费者、等待和完成通知一并调整。
+`--op-mode` 默认 `full`；本文URMA路径同时显式传 `--comm-backend tilexr --dispatch-urma-write`。EP16/32/64 的 TileXR 入口默认开启 URMA Dispatch，普通 MTE 路径请传 `--no-dispatch-urma-write`，见[使用说明](pr3/README.md)。阶段选择进入JIT编译参数，跳过阶段的生产者、消费者、等待和完成通知一并调整。
 
 | 模式 | 被测阶段 | 区间外准备与结果核对 |
 | --- | --- | --- |
@@ -48,17 +48,19 @@ no-combine和仅GMM不在CPU间收集所有rank的大型delivery矩阵。full准
 
 TileXR URMA Dispatch 默认使用 V3-B。多机启动器和测试入口在 EP32 下默认 E192，EP64 默认 E384，均为 TopK6。可传 `--num-experts 384` 复测 EP32 旧形状。各 rank 必须使用相同的本轮 BS、专家数、TopK 和版本，不能混跑旧的三批 Ready 协议。
 
-每个 AIV1 独占一个 TileXR shared QP，范围为 `world..world+31`。同机的其他 7 个 peer 默认走 URMA WRITE，按本机循环顺序追加到跨机 peer 之后。自卡直接读本地数据。传 `--intra-node-transport mte` 时，同机 Dispatch 用 SIMT 组装 X/SF、MTE3 写目标 Inbox，写完每批再发布 Ready。同机 Combine 随之采用 MTE 写。跨机按批次推进，同批内按原来的错位 peer 顺序发送。仅看跨机，EP32 的核 0–23 各负责一个远端 peer，EP64 的核 0–23 各负责两个、24–31 各负责一个。一个 peer 的元数据尚未发布时可以先发同批其他 peer，重试时跳过已经提交的部分。
+每个 AIV1 独占一个 TileXR shared QP，范围为 `world..world+31`。同机的其他 7 个 peer 默认走 URMA WRITE，按本机循环顺序追加到跨机 peer 之后。自卡直接读本地数据。传 `--intra-node-transport mte` 时，同机 Dispatch 用 SIMT 组装 X/SF、MTE3 写目标 Inbox，写完每批再发布 Ready。机内 Combine 独立选择，默认使用 MTE 写。跨机按批次推进，同批内按原来的错位 peer 顺序发送。仅看跨机，EP32 的核 0–23 各负责一个远端 peer，EP64 的核 0–23 各负责两个、24–31 各负责一个。一个 peer 的元数据尚未发布时可以先发同批其他 peer，重试时跳过已经提交的部分。
 
 按本轮全局平均每专家行数划分批次。平均不超过 256 行时每两个本地专家一批。超过 256 行时按专家划分，每批每来源最多取 `512 / world` 行，最后一批收齐该来源的剩余行。EP32 E192 和 EP64 E384 的 balanced 路由下，BS32/64/128/256 各有 3 批，BS512 有 6 批，BS1024 有 12 批。非均衡路由仍按来源槽号索引，批次与两个实际计算块未必一一对应。
 
 标量核只准备行区间。256 线程 SIMT 每 16 个 lane 构造一条 WQE，直接读取路由并计算 X 和 SF 地址。两行合并为 4-SGE，单行尾部使用 2-SGE。每个非空 peer 批次以一条携带 SO、Fence 和 Completion 的 8B epoch WRITE 发布 Ready，槽号为 `src_rank * batch_count + batch`。空批不写 Ready。UB 分段不会增加 Ready。超长数据段必须提前回收 SQ 时，允许数据 WQE 带有序完成标志。
 
-首批立即敲门铃，后续批次连续构造。当下一段放不进 UB 且当前段以 Ready 结束时，立即提交该段。队列水位或元数据未就绪时，先提交已有区间。每个核完成自己的全部发送提交后才进入 Pull 和后处理，无发送任务的核可以提前接收。接收侧观察当前 epoch 后再读 Inbox。Combine 复用同一 SQ，计数从 Dispatch 提交结束处开始。
+单 peer 的小包在首批不超过 4 行时尝试合并最多 3 个已就绪的连续消费批次，合并上限为 9 条 WQE、16 个 BB（1 KiB）。每个非空批次保留一条独立的 SO Ready。遇到未就绪的路由、队列水位不足或超过合并预算时，先提交已有内容。EP32 E192 Top6 均衡路由下，BS32 和 BS64 三批合计分别为 6 条 WQE / 9 BB 和 9 条 WQE / 15 BB。
+
+首批独立提交后，发送核可先尝试首波 Pull，再继续后台发送。接收侧在同一轮、同一来源和同一消费批次内复用 Ready，小块每轮最多连续推进两块，分别发布完成。Combine 复用同一 SQ，计数从 Dispatch 提交结束处开始。
 
 ### Phase trace
 
-在 `scripts/run_megamoe_ep64.py` 的 TileXR 命令中保留 `--comm-backend tilexr --dispatch-urma-write`。两个开关默认都关闭。原生 Timer v5 扩展了 GM 缓冲区，须从同一提交重建 C++ 扩展并使用配套的 JIT 头文件和 Python 解码器。
+在 `scripts/run_megamoe_ep64.py` 的 TileXR 命令中保留 `--comm-backend tilexr --dispatch-urma-write`。多机 EP16/32/64 选择 TileXR 后会自动打开 URMA Dispatch。原生 Timer v5 扩展了 GM 缓冲区，须从同一提交重建 C++ 扩展并使用配套的 JIT 头文件和 Python 解码器。
 
 | 目的 | 启动器追加参数 | 产物 |
 |---|---|---|
@@ -94,7 +96,9 @@ Perfetto 中查看 AIV1 的 `AIV_DISPATCH_WQE_BUILD`、`AIV_DISPATCH_SQ_PUBLISH`
 
 TileXR `--dispatch-urma-write` 下默认使用 URMA v0 Combine 和 6+2 口，显式 `--combine-policy mte` 只切换 Combine。跨机分配保持 24 个六口 QP 和 8 个两口 QP，`--urma-ports 6` 可强制全六口。其他 Dispatch 路径沿用原来的自动策略。
 
-EP32 默认每个 rank 的 AIV1 核 0–23 各发一个跨机 peer，每个远端节点分六口 6 个、两口 2 个。核 24–30 各负责一个机内 FullMesh 专用 QP，31 不发 Dispatch。Combine 按行分配跨机写，机内写仍由同一组专用 QP 的唯一拥有核提交。独立 SQ/CQ 共用核内暂存区。机内 MTE 写对照可用 --intra-node-transport mte。均衡路由下跨机有效载荷比为 3:1，非均衡时按实际行数统计。
+EP32 默认每个 rank 的 AIV1 核 0–23 各发一个跨机 peer，24–30 各负责一个机内 FullMesh 专用 QP，31 不发 Dispatch。跨机 Dispatch 和 Combine 都走 URMA 6+2，均衡路由下跨机有效载荷比为 3:1。机内 Dispatch 默认走 FullMesh，机内 Combine 默认走 MTE 写。`--intra-node-transport mte` 只改机内 Dispatch，`--intra-node-combine-transport urma` 只改机内 Combine。全量 MTE Combine 使用 `--combine-policy mte`。
+
+请从同一提交重建 Host 扩展和 JIT 内核。默认配置的 rank 日志和结果 `transport_info` 应包含 `fast_wqe_version=4`、`intra_node_transport=urma`、`intra_node_combine_transport=mte`、`port_mode=8`。启动器校验每个 rank 的配置，同时核对 Combine 的实际 URMA 发送行数。
 
 Timer 和 Phase 的 64、75 分别记录 Dispatch 和 Combine 当场敲门铃，flags 高 32 位为 6、2 或 1（FullMesh），低 32 位为网络 QP 编号或机内全局 peer，FullMesh QP 为 peer % 8。旧版 64 的 flags 为 0。按核和队列关联 65 的 Dispatch 行数，75 直接记录 Combine 行数。不能用门铃次数推算带宽。
 

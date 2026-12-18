@@ -114,13 +114,13 @@ bash "$REPO/scripts/launch_megamoe_ep64.sh" \
 
 | 参数 | Dispatch | Combine |
 | --- | --- | --- |
-| `--comm-backend tilexr --combine-policy mte` | 原生MTE kernel＋TileXR memory domain | MTE |
-| `--comm-backend tilexr --combine-policy urma-v0`（不传Dispatch开关） | 原生MTE Dispatch调度＋TileXR shared-QP域 | URMA v0调度＋TileXR批次队列；旧版EP16 full六BS/T0/T1已测，修复版回归待完成 |
-| `--comm-backend tilexr --dispatch-urma-write --combine-policy mte` | 迁移的URMA WRITE（含同机/首块MTE路径） | MTE |
-| `--comm-backend tilexr --dispatch-urma-write --combine-policy urma-v0` | 同上 | 原URMA v0调度＋TileXR队列 |
-| `--combine-policy auto` | 由是否传Dispatch开关决定 | 保留原形状策略，当前EP16选择MTE |
+| `--comm-backend tilexr`（EP16/32/64 默认） | 跨机 URMA 6+2，机内 FullMesh | 跨机 URMA 6+2，机内 MTE 写 |
+| 另加 `--intra-node-transport mte` | 仅机内改为 MTE 写 | 不变 |
+| 另加 `--intra-node-combine-transport urma` | 不变 | 仅机内改为 FullMesh |
+| 另加 `--combine-policy mte` | 不变 | 全部 MTE |
+| 另加 `--no-dispatch-urma-write` | 原生 MTE Dispatch | 沿用原形状策略，可通过 `--combine-policy` 指定 |
 
-MTE Dispatch＋URMA Combine会自动使用shared-QP域，并为原MTE融合kernel接入TileXR队列写者；纯MTE组合仍使用memory-only域。`auto`策略不变。当前shared-QP桥支持EP16/64，EP8使用MTE Combine；实际实测范围以能力矩阵为准。被裁剪的通信阶段不传输payload，policy只影响区间外的full准备。
+EP8 仍使用 MTE。各项配置和采集方法见 [TileXR Dispatch](../tilexr-dispatch.md)。
 
 URMA端口显式选择沿用原生参数：`--combine-policy urma-v0 --urma-ports 6`或`6+2`。6+2模式保持原生按rank与AIV选择的24个6口/8个2口发送角色，并将其一一映射到TileXR QP；这些是配置角色数，不等于已采集的活跃lane数。当前控制器仅对full/no-dispatch开放显式端口覆盖，其他模式使用auto。
 

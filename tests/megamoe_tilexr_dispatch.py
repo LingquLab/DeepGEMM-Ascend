@@ -8,15 +8,18 @@ import os
 
 class DispatchDomain:
     def __init__(self, group, prefix, include, config, domain, combine_urma, *, clock_align=False, lead_us=200000,
-                 allocation_capacity=0, dispatch_urma=True, urma_ports='auto', intra_node_transport='urma'):
+                 allocation_capacity=0, dispatch_urma=True, urma_ports='auto', intra_node_transport='urma',
+                 intra_node_combine_transport=None):
         import deep_gemm
         import torch
         from megamoe_tilexr import tilexr_combine_port_policy
         policy = tilexr_combine_port_policy(group.size(), urma_ports, fast_dispatch=dispatch_urma)
-        self.local_urma = dispatch_urma and intra_node_transport == 'urma'
+        local_dispatch = dispatch_urma and intra_node_transport == 'urma'
+        local_combine = intra_node_combine_transport or 'mte'
+        self.local_combine_urma = dispatch_urma and combine_urma and local_combine == 'urma'
         if combine_urma and getattr(deep_gemm._C, '_tilexr_combine_protocol_version', 0) != 2:
             raise RuntimeError('TileXR批次Combine需要重建当前源码的Host扩展，不能复用旧Host库')
-        if dispatch_urma and getattr(deep_gemm._C, '_tilexr_fast_wqe_version', 0) != 3:
+        if dispatch_urma and getattr(deep_gemm._C, '_tilexr_fast_wqe_version', 0) != 4:
             raise RuntimeError('TileXR fast-WQE Dispatch 需要重建当前源码的 Host 扩展')
         self.comm = ct.c_void_p()
         self.library = ct.CDLL(str(prefix / 'lib64/libtile-comm.so'), mode=ct.RTLD_GLOBAL)
@@ -60,12 +63,14 @@ class DispatchDomain:
                 completion_policy='batch-ordered-cqe-sq-frontier', protocol_version=2,
                 combine_qp_begin=group.size(), combine_qp_end=group.size() + 31)
             if dispatch_urma:
-                self.transport_info.update(intra_node_transport=intra_node_transport,
+                self.transport_info.update(fast_wqe_version=deep_gemm._C._tilexr_fast_wqe_version,
+                                           intra_node_transport=intra_node_transport,
+                                           intra_node_combine_transport=local_combine if combine_urma else 'mte',
                                            dispatch_qp_begin=group.size(), dispatch_qp_end=group.size() + 31)
             bridge_args = (self.library._handle, self.comm.value, self.bytes, group.rank())
-            bridge = (deep_gemm._C._tilexr_dispatch_domain(*bridge_args, self.local_urma)
+            bridge = (deep_gemm._C._tilexr_dispatch_domain(*bridge_args, local_dispatch, self.local_combine_urma)
                       if dispatch_urma else deep_gemm._C._tilexr_dispatch_domain(*bridge_args))
-            if self.local_urma:
+            if local_dispatch or self.local_combine_urma:
                 self.transport_info.update(fullmesh_connected=bridge['fullmesh_connected'],
                                            fullmesh_mask=bridge['fullmesh_mask'])
             self.descriptors, self.channels = bridge['descriptors'], bridge['channels']
@@ -168,6 +173,7 @@ def test(local_rank, args, *, control_group=None, native_group=None):
                 Domain = DispatchDomain
                 domain_options['dispatch_urma'] = args.dispatch_urma_write
                 domain_options['intra_node_transport'] = getattr(args, 'intra_node_transport', 'urma')
+                domain_options['intra_node_combine_transport'] = getattr(args, 'intra_node_combine_transport', None)
                 domain_options['urma_ports'] = getattr(args, 'urma_ports', 'auto')
                 if not args.num_processes < world <= 64:
                     raise ValueError('TileXR shared-QP域需要跨机且不超过64 rank；EP8使用MTE Combine')
@@ -189,6 +195,8 @@ def test(local_rank, args, *, control_group=None, native_group=None):
                                 **domain_options) as domain:
                 validation_control = domain.control.backend
                 transport_info = getattr(domain, 'transport_info', None)
+                if rank == 0 and transport_info:
+                    print(f'TileXR BS{tokens} {dispatch_backend} {transport_info}', flush=True)
                 from megamoe_tilexr_timing import TileXRTiming
                 timing = TileXRTiming(domain, args, rank, (e, capacity, k, h, i, shared, clamp), weights, shared_weights, tokens)
                 views = domain.slice_inputs(domain.handle)
@@ -229,7 +237,7 @@ def test(local_rank, args, *, control_group=None, native_group=None):
                         source_counts = domain.control.all_gather(local_counts)
                         local_experts = slice(rank * (e // world), (rank + 1) * (e // world))
                         expected_sent = sum(int(row[local_experts].sum()) for source, row in enumerate(source_counts)
-                                            if (source != rank if getattr(domain, 'local_urma', False) else
+                                            if (source != rank if getattr(domain, 'local_combine_urma', False) else
                                                 source // args.num_processes != rank // args.num_processes))
                         assert sum(sent_rows) == expected_sent, (rank, sent_rows, expected_sent)
                     domain.control.all_reduce(local_counts)

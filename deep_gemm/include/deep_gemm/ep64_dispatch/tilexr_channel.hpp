@@ -10,7 +10,9 @@ struct TileXRPeerCacheEntry {
     uint64_t token_value;
     uint64_t remote_base;
     uint64_t bytes;
-    uint64_t reserved;
+    // A local FullMesh QP may be used in just one direction.
+    uint32_t dispatch_mte;
+    uint32_t combine_mte;
 };
 static_assert(sizeof(TileXRPeerCacheEntry) == 64);
 

@@ -11,6 +11,21 @@ import socket
 import sys
 
 
+def resolve_dispatch_transport(args, world, parser):
+    if args.dispatch_urma_write is None:
+        args.dispatch_urma_write = args.comm_backend == 'tilexr' and world in (16, 32, 64)
+    fast = args.comm_backend == 'tilexr' and args.dispatch_urma_write
+    if not fast:
+        if args.intra_node_combine_transport or args.intra_node_transport != 'urma':
+            parser.error('Intra-node transport selection requires TileXR --dispatch-urma-write')
+        return False
+    if args.intra_node_combine_transport is None:
+        args.intra_node_combine_transport = 'mte'
+    if args.intra_node_combine_transport == 'urma' and args.combine_policy == 'mte':
+        parser.error('FullMesh Combine requires --combine-policy auto or urma-v0')
+    return True
+
+
 def default_experts(world, backend, dispatch_urma):
     return 192 if world == 32 and backend == 'tilexr' and dispatch_urma else 384
 
@@ -233,7 +248,12 @@ def verify_dispatch_modes(args, output):
                     expected['intra_node_transport'] = getattr(args, 'intra_node_transport', 'urma')
                     expected['dispatch_qp_begin'] = world
                     expected['dispatch_qp_end'] = world + 31
-                    if expected['intra_node_transport'] == 'urma':
+                    if record.get('dispatch') != 'tilexr-udma-write':
+                        raise RuntimeError(f'TileXR Dispatch backend mismatch: {path}')
+                    expected['fast_wqe_version'] = 4
+                    local_combine = getattr(args, 'intra_node_combine_transport', None) or 'mte'
+                    expected['intra_node_combine_transport'] = local_combine if use_urma else 'mte'
+                    if expected['intra_node_transport'] == 'urma' or expected['intra_node_combine_transport'] == 'urma':
                         expected.update(fullmesh_connected=7, fullmesh_mask=255 ^ (1 << (rank % 8)))
                 transport = record.get('transport_info') or {}
                 if (any(transport.get(k) != value for k, value in expected.items()) or

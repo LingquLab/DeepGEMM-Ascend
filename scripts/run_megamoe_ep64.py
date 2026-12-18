@@ -131,6 +131,9 @@ def launch(args, output, code):
                          '--tilexr-rounds', str(args.tilexr_rounds), '--skip-prof']
                 if args.dispatch_urma_write:
                     test += ['--dispatch-urma-write', '--intra-node-transport', args.intra_node_transport]
+                    test += ['--intra-node-combine-transport', args.intra_node_combine_transport]
+                else:
+                    test += ['--no-dispatch-urma-write']
                 if args.dispatch_phase_trace:
                     test += ['--dispatch-phase-dir', str(stage / 'phase-trace')]
             if args.urma_ports != 'auto':
@@ -429,6 +432,8 @@ def main():
     parser.add_argument('--routing', choices=['balanced', 'uniform', 'skew'], default='balanced')
     parser.add_argument('--combine-policy', choices=('auto', 'mte', 'urma-v0'), default='auto',
                         help='auto按EP64/BS选后端（默认）；mte固定MTE；urma-v0选择无POD的URMA，要求EP8/16/32/64、LL=1')
+    parser.add_argument('--intra-node-combine-transport', choices=('urma', 'mte'),
+                        help='Intra-node Combine only (default: MTE WRITE)')
     parser.add_argument('--intra-node-transport', choices=('urma', 'mte'), default='urma',
                         help='TileXR fast Dispatch on the same host: URMA WRITE or SIMT pack + MTE WRITE')
     parser.add_argument('--urma-ports', choices=('auto', '6', '6+2'), default='auto',
@@ -461,8 +466,8 @@ def main():
         parser.set_defaults(clock_align=default_clock)
     parser.add_argument('--comm-backend', choices=('hccl', 'tilexr'), default='hccl',
                         help='通信域后端，默认hccl；tilexr使用TileXR memory domain运行完整融合算子')
-    parser.add_argument('--dispatch-urma-write', action='store_true',
-                        help='默认关闭；TileXR改用URMA WRITE Dispatch；不传时使用原生MTE kernel与TileXR memory domain')
+    parser.add_argument('--dispatch-urma-write', action=argparse.BooleanOptionalAction, default=None,
+                        help='TileXR EP16/32/64 defaults to URMA WRITE. Use --no-dispatch-urma-write for MTE.')
     parser.add_argument('--dispatch-phase-trace', action='store_true',
                         help='默认关闭；TileXR七模式独立phase捕获：URMA为设备细分事件，MTE为原生GM timer投影；不计入正式采样')
     parser.add_argument('--tilexr-source', type=Path, help='所有节点一致的TileXR PR268源码绝对路径')
@@ -471,8 +476,9 @@ def main():
     parser.add_argument('--tilexr-rounds', type=int, default=3, help='TileXR复用校验轮数，默认3，至少3')
     args = parser.parse_args()
     world = len(args.hosts) * args.num_processes
+    from megamoe_tilexr import default_experts, resolve_dispatch_transport
+    fast_dispatch = resolve_dispatch_transport(args, world, parser)
     if args.num_experts is None:
-        from megamoe_tilexr import default_experts
         args.num_experts = default_experts(world, args.comm_backend, args.dispatch_urma_write)
     if args.timer_warmups < 0:
         parser.error('--timer-warmups必须非负')
@@ -499,9 +505,6 @@ def main():
                 not args.tilexr_install.is_absolute() or args.tilexr_rounds < 3 or
                 not 1 <= args.tilexr_domain <= 65536 - len(args.num_tokens) - args.port):
             parser.error('TileXR需要源码/安装绝对路径、至少3轮和有效通信域')
-    fast_dispatch = args.comm_backend == 'tilexr' and args.dispatch_urma_write
-    if args.intra_node_transport != 'urma' and not fast_dispatch:
-        parser.error('--intra-node-transport mte requires TileXR --dispatch-urma-write')
     if not fast_dispatch and args.urma_ports != 'auto' and (args.combine_policy != 'urma-v0' or args.op_mode not in FUSED_MODES):
         parser.error('--urma-ports 6/6+2 需要 full/no-dispatch 与 --combine-policy urma-v0')
     if args.combine_policy == 'urma-v0' and (args.low_latency != 1 or

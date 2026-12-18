@@ -17,6 +17,26 @@ from megamoe_tilexr import check_install, verify_dispatch_modes, dispatch_combin
 
 
 class TileXRContract(unittest.TestCase):
+    def test_dispatch_and_combine_transport_defaults(self):
+        import argparse
+        from megamoe_tilexr import resolve_dispatch_transport
+        parser = argparse.ArgumentParser()
+        for world in (8, 16, 32, 64, 128):
+            args = SimpleNamespace(comm_backend='tilexr', dispatch_urma_write=None,
+                                   intra_node_transport='urma', intra_node_combine_transport=None,
+                                   combine_policy='auto')
+            fast = resolve_dispatch_transport(args, world, parser)
+            self.assertEqual(fast, world in (16, 32, 64))
+            self.assertEqual(args.dispatch_urma_write, fast)
+            self.assertEqual(args.intra_node_combine_transport, 'mte' if fast else None)
+        for dispatch in ('urma', 'mte'):
+            for combine in ('urma', 'mte'):
+                args.intra_node_transport = dispatch
+                args.intra_node_combine_transport = combine
+                args.dispatch_urma_write = True
+                self.assertTrue(resolve_dispatch_transport(args, 32, parser))
+                self.assertEqual((args.intra_node_transport, args.intra_node_combine_transport), (dispatch, combine))
+
     def test_dispatch_default_experts(self):
         from megamoe_tilexr import default_experts
         self.assertEqual(default_experts(32, 'tilexr', True), 192)
@@ -77,9 +97,37 @@ class TileXRContract(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'端口或完成协议'):
                 verify_dispatch_modes(args,root)
 
+    def test_default_ep32_rejects_fullmesh_combine_and_old_host(self):
+        args = SimpleNamespace(hosts=['a', 'b', 'c', 'd'], num_processes=8, num_tokens=[32],
+                               low_latency=True, comm_backend='tilexr', dispatch_urma_write=True,
+                               combine_policy='auto', op_mode='full', tilexr_rounds=3)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rank in range(32):
+                node = root / f'node{rank // 8:02d}'
+                node.mkdir(exist_ok=True)
+                transport = dict(tilexr_combine_port_policy(32, fast_dispatch=True),
+                                 intra_node_transport='urma', intra_node_combine_transport='mte',
+                                 fullmesh_connected=7, fullmesh_mask=255 ^ (1 << (rank % 8)),
+                                 dispatch_qp_begin=32, dispatch_qp_end=63, fast_wqe_version=4,
+                                 completion_policy='batch-ordered-cqe-sq-frontier', protocol_version=2)
+                row = dict(rank=rank, world_size=32, tokens_per_rank=32, op_mode='full', rounds=3,
+                           cleanup_completed=True, validation_control='tilexr-bootstrap',
+                           dispatch='tilexr-udma-write', combine='tilexr-urma-v0', finite_output='PASS',
+                           repeated_output='PASS', expert_counts='PASS', mte_combine_reference='PASS',
+                           transport_info=transport, clock_align=False)
+                path = node / f'rank{rank:04d}_tilexr_dispatch.json'
+                path.write_text(json.dumps([row]))
+            verify_dispatch_modes(args, root)
+            for key, value in [('intra_node_combine_transport', 'urma'), ('fast_wqe_version', 3)]:
+                row['transport_info'] = dict(transport, **{key: value})
+                path.write_text(json.dumps([row]))
+                with self.assertRaisesRegex(RuntimeError, '端口或完成协议'):
+                    verify_dispatch_modes(args, root)
+
     def test_explicit_ports_reach_resource_checks_for_both_dispatch_paths(self):
         runner=Path(__file__).resolve().parents[1]/'scripts/run_megamoe_ep64.py'
-        for dispatch in ([],['--dispatch-urma-write']):
+        for dispatch in (['--no-dispatch-urma-write'],['--dispatch-urma-write']):
             for ports in ('6','6+2'):
                 result=subprocess.run([sys.executable,str(runner),'--comm-backend','tilexr',*dispatch,
                     '--combine-policy','urma-v0','--urma-ports',ports,'--op-mode','full','--LL','1',
@@ -359,7 +407,7 @@ class TileXRContract(unittest.TestCase):
     def test_seven_modes_accept_mte_and_urma_phase_before_resource_checks(self):
         runner = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
         for mode in ('full', 'dispatch', 'combine', 'no-combine', 'no-dispatch', 'dispatch-combine', 'no-dispatch-combine'):
-            for dispatch, policy in (([], 'mte'), ([], 'urma-v0'), (['--dispatch-urma-write'], 'urma-v0')):
+            for dispatch, policy in ((['--no-dispatch-urma-write'], 'mte'), (['--no-dispatch-urma-write'], 'urma-v0'), ([], 'urma-v0')):
                 with self.subTest(mode=mode, dispatch=dispatch, policy=policy):
                     result = subprocess.run([sys.executable, str(runner), '--comm-backend', 'tilexr',
                         *dispatch, '--combine-policy', policy, '--op-mode', mode, '--timer', '1', '--clock-align', '1',

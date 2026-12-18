@@ -51,6 +51,8 @@ __aicore__ inline void advance_fast_dispatch(
     const uint64_t sf = reinterpret_cast<uint64_t>(kWorkspace.input.acts.sf.get_ptr(buffer));
     const uint64_t inbox = kWorkspace.dispatch_expert_inbox.offset + uint64_t{rank} * kWorkspace.dispatch_expert_peer_bytes;
     uint32_t nr = 0, jobs = 0, bb = 0;
+    // Only single-peer lanes can extend the first DB across consumer batches.
+    bool merge_first = cursor.batch == 0 && remote <= kNumAICores && plan.stripe_rows == 0;
     if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
         if (!cursor.started) {
             cursor.started = true;
@@ -162,7 +164,7 @@ __aicore__ inline void advance_fast_dispatch(
             const auto start = trace.now();
             if constexpr (kTrace || PhaseTrace<kTrace>::kTimer)
                 trace.record(PhaseEvent::DispatchSourceReady, start, start, batch, peer, rows, expert);
-            if (!network.has_peer(peer)) {
+            if (!network.has_peer(peer) || network.cache[peer].dispatch_mte) {
                 assert(peer / 8 == rank / 8 && peer != rank);
                 constexpr uint32_t stride = layout::dispatch_zc_row_stride(cfg.hidden);
                 auto base = layout::SymBuffer::map(buffer, peer, offsets);
@@ -193,6 +195,10 @@ __aicore__ inline void advance_fast_dispatch(
                 publish();
                 active = next_queue;
                 state = active->state;
+            }
+            if (merge_first && !layout::fits_dispatch_prefix(jobs, bb, rows)) {
+                if (bb) publish();
+                merge_first = false;
             }
             const uint32_t head = state->head;
             uint32_t sent = 0;
@@ -247,16 +253,27 @@ __aicore__ inline void advance_fast_dispatch(
                           (uint64_t{head} << 32) | state->head);
             }
         }
-        if (batch == 0 || pending) {
+        // Do not wait for a later source or probe another batch once the
+        // first pair is larger than four rows. Limit lookahead to two batches.
+        const bool extend = merge_first && bb && batch < 2 && batch + 1 < plan.count() &&
+                            (batch != 0 || jobs <= 3) && layout::fits_dispatch_prefix(jobs, bb, 1);
+        if (pending || ((batch == 0 || merge_first) && !extend)) {
             const auto begin = trace.now();
             const uint32_t previous = state->committed_head;
+            const bool first_post = batch == 0 || merge_first;
             publish();
             if constexpr (kTrace || PhaseTrace<kTrace>::kTimer)
                 if (previous != state->committed_head)
-                    trace.end(PhaseEvent::DispatchExpertChunkPost, begin, core, batch, state->head, batch == 0);
+                    trace.end(PhaseEvent::DispatchExpertChunkPost, begin, core, batch, state->head, first_post);
         }
         if (pending) return;
         cursor.sent = 0;
+        merge_first = extend;
+        if (!merge_first && batch == 0 && core < remote && batch + 1 < plan.count()) {
+            // The SQ is published. Give Pull one non-blocking turn before BG.
+            ++cursor.batch;
+            return;
+        }
     }
     publish();
     cursor.done = true;

@@ -2558,25 +2558,26 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if (src_rank_idx != rank_idx) {
                 const uint32_t batch = dispatch_plan.batch(pull.expert.local_expert_idx, src_slot_idx);
                 const uint32_t ready_slot = src_rank_idx * dispatch_plan.count() + batch;
-                if (asc_load_dev(kWorkspace.dispatch_chunk_ready.get_ptr(buffer, ready_slot)) != dispatch_epoch) {
-                    if (!pull.inbox_wait_begin) pull.inbox_wait_begin = trace.now();
-                    return round;
+                // Ready covers all rows from the same source in this batch.
+                if (hit_batch != batch) {
+                    hit_batch = batch;
+                    hit_sources = 0;
                 }
-                asc_sync_data_barrier(DSB_DDR);
-                if (pull.inbox_wait_begin) {
-                    trace.end(PhaseEvent::DispatchWriteInboxWait, pull.inbox_wait_begin,
-                              pull.pool_block_idx, src_rank_idx, ready_slot);
-                    pull.inbox_wait_begin = 0;
-                }
-                if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
-                    if (hit_batch != batch) {
-                        hit_batch = batch;
-                        hit_sources = 0;
+                const uint64_t source_bit = 1ULL << src_rank_idx;
+                if (!(hit_sources & source_bit)) {
+                    if (asc_load_dev(kWorkspace.dispatch_chunk_ready.get_ptr(buffer, ready_slot)) != dispatch_epoch) {
+                        if (!pull.inbox_wait_begin) pull.inbox_wait_begin = trace.now();
+                        return round;
                     }
-                    if (!(hit_sources & (1ULL << src_rank_idx))) {
+                    asc_sync_data_barrier(DSB_DDR);
+                    hit_sources |= source_bit;
+                    if (pull.inbox_wait_begin) {
+                        trace.end(PhaseEvent::DispatchWriteInboxWait, pull.inbox_wait_begin,
+                                  pull.pool_block_idx, src_rank_idx, ready_slot);
+                        pull.inbox_wait_begin = 0;
+                    }
+                    if constexpr (kTrace || PhaseTrace<kTrace>::kTimer)
                         trace.end(PhaseEvent::DispatchReadyHit, pull_begin, pull.pool_block_idx, src_rank_idx, batch, src_slot_idx);
-                        hit_sources |= 1ULL << src_rank_idx;
-                    }
                 }
                 const uint64_t row_idx = pull.segment_offsets[src_rank_idx] + src_slot_idx;
                 auto row_base = kWorkspace.dispatch_expert_inbox.get_ptr(
@@ -3295,7 +3296,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #if DEEP_GEMM_DISPATCH_TILEXR && DEEP_GEMM_COMBINE_TILEXR
         // One owner per local peer for the entire launch. Other lanes skip
         // these rows in the normal cyclic scan, including on sparse blocks.
-        if (push_m_begin == core_idx && mesh.mesh_peer != ~0u) {
+        if (push_m_begin == core_idx && mesh.mesh_peer != ~0u && !mesh.cache[mesh.mesh_peer].combine_mte) {
             const auto begin = trace.now();
             uint32_t sent = 0;
             layout::MeshRows rows{0, push.valid_m};
@@ -3341,7 +3342,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
             const uint32_t dst_rank_idx = combine_metadata >> 24;
 #if DEEP_GEMM_COMBINE_TILEXR
-            if (jetty.has_peer(dst_rank_idx)) {
+            if (jetty.has_peer(dst_rank_idx) && !jetty.cache[dst_rank_idx].combine_mte) {
 #if DEEP_GEMM_DISPATCH_TILEXR
                 if (dst_rank_idx / 8 == rank_idx / 8) {
                     delegated = true;
@@ -3435,7 +3436,13 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 advance_fast_dispatch<kWorkspace>(dispatch, jetty, mesh, dispatch_ranges, reinterpret_cast<__ubuf__ uint32_t*>(ub_push_token.ptr()),
                                                   buffer, ub_offsets.ptr(),
                                                   rank_idx, core_idx, dispatch_plan, dispatch_epoch, retire_queue, trace);
-                if (!dispatch.done) return false;
+                if (!dispatch.done) {
+                    // Only Pull uses disjoint UB here. Never run Combine until all
+                    // outbound batches have released the SQ and push scratch.
+                    if (dispatch.batch && pull.pool_block_idx < num_first_wave_blocks)
+                        advance_dispatch_pull();
+                    return false;
+                }
                 initial_urma_head = jetty_state->head + mesh.state->head;
             }
         }
@@ -3459,6 +3466,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if ((not priority_owner or not epilogue_progressed) and not pull_finished and
             (metadata_ready or priority_owner or (kLowLatency and pull.pool_block_idx < num_first_wave_blocks)))
             pull_round = advance_dispatch_pull();
+#if DEEP_GEMM_DISPATCH_TILEXR
+        // At most one extra block per turn. Keep per-block completion and
+        // recheck the actual source/batch for sparse or multi-block experts.
+        if constexpr (kRunDispatch) {
+            if (!dispatch_plan.stripe_rows && pull.pool_block_idx != prev_pull_blk &&
+                pull.expert.num_expert_tokens <= 2 * kNumAICores && !(pull.expert.local_expert_idx & 1u) &&
+                pull.pool_block_idx < (metadata_ready ? num_routed_m_blocks : num_first_wave_blocks))
+                advance_dispatch_pull();
+        }
+#endif
         const bool pull_progressed = pull.pool_block_idx != prev_pull_blk or pull.m_idx_in_block != prev_pull_m;
 
 #if DEEP_GEMM_DISPATCH_TILEXR

@@ -327,6 +327,13 @@ __aicore__ constexpr uint32_t fullmesh_peer(uint32_t core, uint32_t rank, uint32
     return core >= first && core < first + 7 ?
         dispatch_rotated_peer(ranks - 8 + core - first, rank, ranks) : rank;
 }
+// Each data WQE covers up to two rows in two BBs. The ordered Ready uses one BB.
+// Keep the first doorbell within one small SIMT build and 1 KiB of SQ stores.
+__aicore__ constexpr bool fits_dispatch_prefix(uint32_t jobs, uint32_t bb, uint32_t rows) {
+    const uint32_t data = (rows + 1u) / 2u;
+    return jobs + data + 1u <= 9 && bb + 2u * data + 1u <= 16;
+}
+
 // Both ends derive the same slot from the logical expert and its source-local row.
 // In a balanced stripe each source contributes BLOCK_M / ranks rows per M block.
 // Clamping the last stripe also covers a longer-than-average source segment.

@@ -24,7 +24,7 @@ int main() {
     for (uint32_t i = 0; i < routes.size(); ++i) routes[i] = (i * 17 % 1024) * 6 + 5;
     d::TileXRPeerCacheEntry cache[3]{};
     for (uint32_t p : {1u, 2u})
-        cache[p] = {1ull << 40, 55, {77, 99}, 88, x * (p + 2), 1ull << 30, 0};
+        cache[p] = {1ull << 40, 55, {77, 99}, 88, x * (p + 2), 1ull << 30, 0, 0};
     // Odd expert boundary, odd tail, nonzero source offset, empty first expert,
     // then a data-only fragment. More than 16 jobs exercises a second VF loop.
     d::DispatchRange ranges[]{

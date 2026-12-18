@@ -6,6 +6,8 @@
 
 ## 交付边界与核心机制（`MM-008`/`MM-016`）
 
+> **合入顺序提醒**：原远端分支 `codex/megamoe-pooled-weights`（`17070d9`）基于已废弃的 v1 动态 `Req` 协议与私有 `contract.hpp`，**禁止直接合入 `codex/megamoe-pooled-dev`**。请等待 ③ 在阶段 0 合入公共头文件 `deep_gemm/include/deep_gemm/megamoe_pooled/common.hpp` 后，复用内部已验通的 K128 FP4→FP8 UB 展开内核，按下方 v2 协议实现 `run_weights_pool` 并进入阶段 1 合入（详见 [README §6、§7](README.md)）。
+
 **v2 取消原 v1 的“G 临时发 `Req[u]` → W 被动接单”模式。** W 池与 G 池遵守固定静态约定：
 1. **固定 6 个物理权重槽（W1/W2 彻底分家）**：
    - `W1Pool[0..2]`：3 槽专供 GMM1，每槽固定 `2 × I × H` 字节（样例 22.5 MiB × 3 = 67.5 MiB）；

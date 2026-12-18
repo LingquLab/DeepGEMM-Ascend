@@ -38,9 +38,9 @@ G 池 AIC（通过 `PoolMap` 配置 `1..32` 核，默认 32 核）共享 GMM1 �
 
 - **行块退手**：G 在某块 `b` 的全部 `O` 个 `ZReady[s,j]=g` 可见、两层对本块所有 `PIPE_MTE2`/`PIPE_FIX -> PIPE_S` 均已退役且专家读者完成计数已更新后，发布 `GDone[s]=g`，之后不再访问槽 `s`。
 - **退出**：收到 `DEnd` 并核对 `nblocks` 个块全部发布 `GDone`，且全部 `L` 个本地 routed 专家的 `W1Free` 与 `W2Free` 均已发布（含 0 行空专家与纯 shared 场景）后，发布 `GEnd=epoch`。
-- **③ 负责交付的唯一公共头文件与入口校验（`MM-013`）**：
-  - 交付 Host/Device 共用 POD 头文件 `deep_gemm/include/deep_gemm/megamoe_pooled/common.hpp` 及五池共用的字节级布局单测；
-  - 定义 `kProtocolVersion`、128 B 隔离信号/Block 访问器、`Row` 20 B 访问器、`W1Pool[3]`/`W2Pool[3]` 公式、`Error[5]`/`Abort[5]` 128 B 布局、统一 `release_signal`/`acquire_signal` 原语、AIC/AIV 双可配 `PoolMap`、`RegionTable`（含可选统计区与 C 私有进度/暂存区）及 `CommChannelDesc`；
+- **③ 负责交付的唯一公共头文件与入口校验（`MM-013`，阶段 0 必须最先合入，详见 [README §6、§7](README.md)）**：
+  - 按 6 文件分层结构交付 `deep_gemm/include/deep_gemm/megamoe_pooled/{constants,types,layout,sync,entry,common}.hpp` 及五池共用的字节级布局单测 `tests/megamoe_pooled/test_common_layout.cpp`；
+  - 统一承载 `kProtocolVersion`、只读常量与枚举、128 B 隔离信号/Block 与 20 B `Row` 访问器、`W1Pool[3]`/`W2Pool[3]`/`X2`/`SF2`/`Z`/`Return` 64 位偏移函数、`Error[5]`/`Abort[5]` 128 B 布局、统一 `release`/`acquire`/`poll_any_stop`/`publish_pool_error` 原语、5 个标准池入口签名与 `PoolMap` 薄分发壳、`RegionTable`（含可选统计区与 C 私有进度/暂存区）及 `CommTable`；
   - 提供启动前硬校验 `validate_run_config`（版本、非零 `epoch`、形状、64 位容量无溢出、`P×Tmax < 2^31` 及旧打包 `R×Tmax×P < 2^24`、128 B 对齐且无重叠、核号不冲突、D/C 物理 **SQ 集合与 CQ 集合分别互斥**、本地发送源注册与偏移口径、C 控制通道全 rank 连通校验）；
   - 入口仅清零本 rank 私有信号与控制区，组织跨 rank 按 `last_used_epoch` 的可写与退休握手（`MM-006`）。
 

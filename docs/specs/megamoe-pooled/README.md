@@ -147,9 +147,27 @@ SF2(s, 4*a + p, m)  = ((s * (Jmax / 64) + 4 * a + p) * 128 + m) * 2
 
 **异常终止与 `PeerAbort` 方案 A（`MM-005`/`MM-006`）。** 对称通信控制区为每个源 rank 预留独立 128 B 对齐的 `PeerAbort[src_rank]`（独立于数据槽与块槽 `B`）。任一池发现非法参数/路由、容量不足、代次错误、传输失败或超时，由池内唯一发布者先写 `Error[pool]` 再发 `Abort[pool]=epoch`。采用 **方案 A**：D 与 C 各自持有独立控制发信通道写对端 `PeerAbort[r]=epoch`——D 在 `DEnd` 前负责跨卡转发并可在 `DEnd` 后彻底退出；`DEnd` 后若发生异常由仍在活跃期的 C 负责向全部参与 rank（启动前校验对含 `T=0` 在内的全 rank 连通）广播 `PeerAbort`。各池所有阻塞等待点均须检查本地 `Abort` 与对端 `PeerAbort`，命中后停领新任务、绝不伪造 Ready/Free/End、排空或安全取消在途访问；无法证明排空时由 Host 隔离该 workspace，输出无效。
 
-## 6. 五人并行联调与共同验收样例
+## 6. 积木式增量合入顺序与联调硬约束（强制执行）
 
-先由 ③ 冻结 `common.hpp` 及字节级布局单测，再由 ③④② 优先在 Ascend A5 完成跨引擎可见性与 AIC `PIPE_MTE2 -> PIPE_S` 读退役探针（`MM-002`）。
+为确保五模块并行开发可控收敛，**严禁不按顺序合入公共开发分支 `codex/megamoe-pooled-dev`**。未满足前置阶段门禁、或仍基于旧 v1 协议的 PR 一律拒绝合入。
+
+> **特别声明（旧 v1 实现分支处理）**：远端分支 `codex/megamoe-pooled-weights`（`17070d9`）实现的是已废弃的旧 v1 协议（动态 `Req` 被动接单 + 4 B 紧排 `WReady` + `WDone`），不符合 v2 方案要求，**禁止合入 `codex/megamoe-pooled-dev`**。请 ② Weights 待阶段 0 底座冻结后，仅复用内部 K128 FP4→FP8 UB 展开内核，按 v2 固定 3+3 权重池协议重新基于 `common.hpp` 适配提交。
+
+### 6.1 强制五阶段合入顺序（禁止跳级或倒序合入）
+
+| 阶段 | 允许合入的内容 | 前置准入条件（缺一不可） | 本阶段必过验收 |
+|---|---|---|---|
+| **阶段 0（底座，必须最先合入）** | ③ 交付公共头文件目录 `deep_gemm/include/deep_gemm/megamoe_pooled/`（见 §7）、`validate_run_config` 及 `tests/megamoe_pooled/test_common_layout.cpp`；③④② 交付 A5 实机跨引擎可见性探针 | 五模块签字确认 v2 协议与头文件分工 | 字节级布局单测全绿；A5 实机通过 `FIX→GM→MTE2`、`MTE3→GM→MTE2` 及 `AIC(MTE2→PIPE_S)` 读退役探针（含不插屏障反例） |
+| **阶段 1（单模块独立自验）** | ② W、③ G、④ S、① D、⑤ C 各自独立合入模块实现与独立快照单测（不改动其他模块） | **阶段 0 已合入**；模块强制 `#include <deep_gemm/megamoe_pooled/common.hpp>`，零私有 ABI/常量副本 | 各模块用 GM 快照或轻量 Mock 通过各自子文档规定的独立验收用例 |
+| **阶段 2（单卡计算三池串联）** | **`W + G + S` 实核串联集成用例**（Host 静态灌入 `Block`/`Row`/`X1`/`ExpertBlockCount`/`DEnd` 替代 D，配大 `B` 一字排开免等 C） | **阶段 1 中 ②、③、④ 均已合入** | 真 AIV（W/S）↔ 真 AIC（G）跨引擎协同跑通，`GU`/`X2`/`SF2`/`Z` 与 Python 参考逐 bit 对齐，覆盖 `L=6/7` 权重槽轮转与空专家 |
+| **阶段 3（单卡五池闭环）** | **接入单卡 ① D + ⑤ C**，完成 `R=1` 环回五池端到端 | **阶段 2 通过**，且阶段 1 中 ①、⑤ 均已合入 | 先以大 `B` 一字排开打通 `X→Y` 全链路（shared 双零拷贝、尾块、空专家、RMSNorm）；再以 **`B=1`** 压测槽位复用与逐池 `Abort` 退出 |
+| **阶段 4（跨卡通信合龙）** | 先合入 **`D + C` 跨卡通信骨架验证**（中间可用直通 Mock 替代 `W+G+S`），通过后再切回真 `W+G+S` 完成 `EP8/EP64` 五池合龙 | **阶段 3 通过** | 验通 SQ/CQ 分别互斥、发送源注册、带 `epoch` 返回控制区、`epoch=7` 跨轮握手、`DEnd` 后 C 广播 `PeerAbort` 与端到端精度/性能回归 |
+
+### 6.2 三条合入硬门禁
+
+1. **禁止私有协议副本**：任何模块合入 `codex/megamoe-pooled-dev` 时，禁止在自身目录定义私有 `contract.hpp`、私有结构体或重复手算偏移，必须统一引用 §7 公共头文件并通过公共字节级单测。
+2. **统一池级设备入口签名**：五个模块各自只实现自己的池入口函数（见 §7.3），不得硬编码全局 kernel 入口或固定物理核号；顶层入口仅为薄 `PoolMap` 分发壳，积木拼接时只需替换对应池的函数调用，不侵入其他模块。
+3. **分层回归用例留仓**：阶段 0~4 每一阶段的验证用例须保留在 `tests/megamoe_pooled/` 下持续回归；后续推进终版优化（小 `B` 复用、`MM-016` A1 按 `K` 行流式放行、L2 缓存消融）时，必须逐层通过回归后方可合入。
 
 | 联调边界 | 双方必须演示的结果 |
 |---|---|
@@ -159,6 +177,73 @@ SF2(s, 4*a + p, m)  = ((s * (Jmax / 64) + 4 * a + p) * 128 + m) * 2
 | ③ 与 ⑤ | 打乱 `Z` 列片和回传顺序；提前到达不丢；带 `epoch` 返回控制区防乱序；归还后覆盖 `Z` 不影响 `Y` |
 | ① 与 ⑤ | 核对 SQ/CQ 分别互斥、返回映射（非默认紧凑 id）、本地发送源注册、空 rank 收发、`epoch=7` 首轮启动与 `DEnd` 后 C 异常广播 |
 | 五池共同 | 初版大 `B` 一字排开打通，再测 `B=1` 强制复用；改变 `PoolMap` 核数；逐池注入错误验证全集群退出与排空 |
+
+## 7. 公共头文件分层、接口/常量规范与分工（避免重复定义）
+
+为避免五个模块各自重复定义常量、结构体、偏移公式和同步原语，公共定义统一放在 `deep_gemm/include/deep_gemm/megamoe_pooled/` 下，拆分为 **5 个职责单一的子头文件 + 1 个伞头文件 `common.hpp`**，五个业务模块分别放在各自独立子目录 `{dispatch,weights,gmm,swiglu,combine}/` 下，统一只 `#include <deep_gemm/megamoe_pooled/common.hpp>`。
+
+### 7.1 文件分层与维护分工
+
+| 公共头文件 | 唯一负责内容 | 主维护方 | 联合审签方 |
+|---|---|---|---|
+| `constants.hpp` | 全部只读编译期常量（`inline constexpr`）与强类型枚举（版本、几何尺寸、步长、池号、错误码） | ③ GMM | 全五池只读引用，严禁私自重定义 |
+| `types.hpp` | Host/Device 共用 POD 结构体（`BlockDesc`/`RowDesc`/`ErrorRecord`/`PoolMap`/`RegionTable`/`CommTable`/`RunConfig`）及 `static_assert` 尺寸/偏移锁 | ③ GMM | ①⑤ 共审 `CommChannelDesc`/`CommTable`；全五池共审 `RunConfig` |
+| `layout.hpp` | 全部 64 位纯内联槽位/偏移/指针换算函数与唯一容量计算器 `compute_workspace_layout` | ③ GMM | ②④ 审签 `W1Pool`/`W2Pool`/`X2`/`SF2` 公式；①⑤ 审签 `Return` 偏移 |
+| `sync.hpp` | 设备侧 `release`/`acquire` 同步原语、统一停止检测 `poll_any_stop` 与首错发布 `publish_pool_error` | ③ GMM | ③④② 共同在 A5 实机 Probe 验收 |
+| `entry.hpp` | 5 个标准池入口函数声明、5 个积木 Mock 桩声明及 Host 唯一硬校验 `validate_run_config` | ③ GMM | ①⑤ 审签队列互斥与控制通道连通校验 |
+| `common.hpp` | 伞头文件，仅聚合 `#include` 上述 5 个文件 | ③ GMM | 五模块统一唯一公共入口 |
+
+### 7.2 常量与变量归属原则（严禁设备侧可变全局变量）
+
+- **编译期只读常量（集中在 `constants.hpp`，`inline constexpr`）**：
+  - 协议与几何：`kProtocolVersion`、`kBlockM = 128`、`kBlockN = 512`、`kBlockK = 256`、`kMxGroupSize = 32`、`kMxSfDivisor = 64`、`kNumWeightPoolsPerLayer = 3`
+  - 对齐与步长：`kL2SectorBytes = 128`、`kSignalStrideBytes = 128`、`kBlockDescStrideBytes = 128`、`kRowDescBytes = 20`、`kNone = 0xffffffffu`
+  - 强类型枚举：`PoolId`（`kDispatch=0..kCombine=4`）、`ErrorCode`（`1..5`）、`ObjectKind`（`0..4`）
+- **运行期可变状态（严禁做成设备侧全局变量）**：所有与单次调用、rank、槽位、信号、通信句柄相关的状态一律经 `const RunConfig& run` 传参（指向 GM 区域表），禁止任何模块使用静态可变全局变量保存跨调用状态，避免多轮 `epoch` 污染或模块间符号冲突。
+
+### 7.3 公共辅助函数与标准池入口建议接口
+
+```cpp
+namespace deep_gemm::megamoe_pooled {
+
+// --- 1. layout.hpp：统一 64 位槽位与字节偏移换算（五池零手算偏移） ---
+constexpr __aicore__ uint32_t block_slot(uint32_t b, uint32_t B);
+constexpr __aicore__ uint32_t block_gen(uint32_t b, uint32_t B);
+constexpr __aicore__ uint32_t weight_slot(uint32_t local_expert);   // local_expert % 3
+constexpr __aicore__ uint32_t weight_round(uint32_t local_expert);  // 1 + local_expert / 3
+
+__aicore__ __gm__ uint32_t* signal_ptr(uint64_t base, uint64_t flat_idx); // base + 128 * flat_idx
+__aicore__ __gm__ BlockDesc* block_desc_ptr(uint64_t base, uint32_t s);   // base + 128 * s
+__aicore__ __gm__ RowDesc*   row_desc_ptr(uint64_t base, uint32_t s, uint32_t m); // base + 2560*s + 20*m
+
+constexpr __aicore__ uint64_t x2_byte_offset(uint32_t s, uint32_t m, uint32_t a, uint32_t c, uint32_t Jmax);
+constexpr __aicore__ uint64_t sf2_byte_offset(uint32_t s, uint32_t a, uint32_t p, uint32_t m, uint32_t Jmax);
+constexpr __aicore__ uint64_t weight_tile_byte_offset(uint32_t n, uint32_t k, uint32_t K);
+constexpr __aicore__ uint64_t z_tile_byte_offset(uint32_t s, uint32_t m, uint32_t j, uint32_t H);
+constexpr __aicore__ bool     checked_return_tile_offset(uint32_t return_id, uint32_t j, uint32_t H,
+                                                         uint64_t active_bytes, uint64_t& out_offset);
+
+// Host/Device 唯一容量计算器，保证双方算出完全一致的区域偏移与总字节数
+WorkspacePlan compute_workspace_layout(const ShapeConfig& cfg);
+
+// --- 2. sync.hpp：统一跨引擎发布/获取、停止检查与首错发布 ---
+__aicore__ void release_signal_after_pipe_s(__gm__ uint32_t* sig, uint32_t value); // 调用前已汇合 FIX/MTE3/MTE2->PIPE_S
+__aicore__ bool acquire_signal_eq(__gm__ const uint32_t* sig, uint32_t expected);  // asc_load_dev + DSB_DDR
+__aicore__ bool poll_any_stop(const RunConfig& run); // 统一检查本地 Abort[5] 与对端 PeerAbort[R]
+__aicore__ void publish_pool_error(const RunConfig& run, PoolId pool, ErrorCode code,
+                                   ObjectKind kind, uint32_t obj_id, uint32_t expected, uint32_t observed);
+
+// --- 3. entry.hpp：五模块统一池级设备入口与 Host 硬校验 ---
+__aicore__ void run_dispatch_pool(const RunConfig& run, uint32_t local_id, uint32_t pool_size);
+__aicore__ void run_weights_pool (const RunConfig& run, uint32_t local_id, uint32_t pool_size);
+__aicore__ void run_gmm_pool     (const RunConfig& run, uint32_t local_id, uint32_t pool_size);
+__aicore__ void run_swiglu_pool  (const RunConfig& run, uint32_t local_id, uint32_t pool_size);
+__aicore__ void run_combine_pool (const RunConfig& run, uint32_t local_id, uint32_t pool_size);
+
+void validate_run_config(const RunConfig& run); // 启动前统一硬校验，任意冲突直接抛错拒绝启动
+
+} // namespace deep_gemm::megamoe_pooled
+```
 
 ### 共同验收样例
 

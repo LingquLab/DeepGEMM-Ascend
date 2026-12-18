@@ -10,8 +10,6 @@
 #include <vector>
 
 #include <deep_gemm/megamoe_pooled/common.hpp>
-#include <deep_gemm/megamoe_pooled/gmm_scheduler.hpp>
-#include <deep_gemm/megamoe_pooled/gmm_kernel.hpp>
 
 using namespace deep_gemm::megamoe_pooled;
 
@@ -54,7 +52,7 @@ TestHarness make_valid_harness(uint32_t R = 4u, uint32_t E = 16u, uint32_t F = 2
     cfg.pool_map = make_pool_map(ng, 16u, 16u, 16u, 16u);
 
     PoolPrivateSizes priv{};
-    priv.g_private_bytes = gmm_private_bytes(B, E / R);
+    priv.g_private_bytes = 4096u;
     priv.c_private_progress_bytes = 4096u;
     priv.c_send_staging_bytes = 4096u;
     priv.d_send_staging_bytes = 4096u;
@@ -259,7 +257,7 @@ int test_region_table_and_zeroing() {
 
     // Verify compute_workspace_layout matches build_region_table identically
     PoolPrivateSizes priv{};
-    priv.g_private_bytes = gmm_private_bytes(4u, 4u);
+    priv.g_private_bytes = 4096u;
     priv.c_private_progress_bytes = 4096u;
     priv.c_send_staging_bytes = 4096u;
     priv.d_send_staging_bytes = 4096u;
@@ -488,6 +486,17 @@ int test_validate_run_config_rejections() {
         h.channels[1].domain_id = 1u;
         h.channels[1].physical_sq_id = h.channels[0].physical_sq_id;
         h.channels[1].physical_cq_id = h.channels[0].physical_cq_id;
+        CHECK(validate_run_config_status(h.cfg) == ValidateStatus::kOk);
+    }
+    //   c2) Pure intra-node MTE copy does NOT occupy a QP (MM-009 PR #8) -> MUST ACCEPT even with same sq/cq=0!
+    {
+        TestHarness h = make_valid_harness();
+        h.channels[0].backend = static_cast<uint32_t>(CommBackend::kMte);
+        h.channels[0].physical_sq_id = 0u;
+        h.channels[0].physical_cq_id = 0u;
+        h.channels[1].backend = static_cast<uint32_t>(CommBackend::kMte);
+        h.channels[1].physical_sq_id = 0u;
+        h.channels[1].physical_cq_id = 0u;
         CHECK(validate_run_config_status(h.cfg) == ValidateStatus::kOk);
     }
     //   d) Same pool, shared SQ across two DIFFERENT workers -> REJECT!

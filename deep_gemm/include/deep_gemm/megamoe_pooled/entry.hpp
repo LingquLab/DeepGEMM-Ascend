@@ -196,6 +196,11 @@ inline ValidateStatus validate_region_table_non_overlap(const RegionTable& rt, u
     return ValidateStatus::kOk;
 }
 
+inline bool comm_backend_uses_qp(uint32_t backend) {
+    return backend == static_cast<uint32_t>(CommBackend::kUrma) ||
+           backend == static_cast<uint32_t>(CommBackend::kTileXrUrma);
+}
+
 inline ValidateStatus validate_comm_table(const RunConfig& cfg) {
     if (cfg.num_comm_channels == 0u) {
         return cfg.shape.num_ranks > 1u ? ValidateStatus::kCommControlDisconnected : ValidateStatus::kOk;
@@ -240,11 +245,11 @@ inline ValidateStatus validate_comm_table(const RunConfig& cfg) {
             c_abort_reachable[a.peer_rank] = true;
         }
 
-        if (a.backend == static_cast<uint32_t>(CommBackend::kLocalCopy)) continue;
+        if (!comm_backend_uses_qp(a.backend)) continue;
 
         for (uint32_t j = i + 1u; j < cfg.num_comm_channels; ++j) {
             const auto& b = ch[j];
-            if (b.backend == static_cast<uint32_t>(CommBackend::kLocalCopy)) continue;
+            if (!comm_backend_uses_qp(b.backend)) continue;
             if (a.device_id != b.device_id || a.domain_id != b.domain_id) continue;
 
             const bool same_sq = (a.physical_sq_id == b.physical_sq_id);

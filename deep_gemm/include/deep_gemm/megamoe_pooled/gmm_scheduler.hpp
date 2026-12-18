@@ -66,74 +66,92 @@ struct GmmDoneRecord {
 };
 static_assert(sizeof(GmmDoneRecord) == 64u);
 
-// Device-coherent field-wise helpers for cross-AIC __gm__ SPSC queue entries
+// 64 B aligned 64-bit word slot for strict-aliasing-safe, device-coherent SPSC entries.
+struct GmmQueueSlot64 {
+    uint64_t words[8];
+};
+static_assert(sizeof(GmmQueueSlot64) == 64u);
+
+__aicore__ inline uint64_t pack_u32_pair(uint32_t lo, uint32_t hi) {
+    return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32u);
+}
+
+// Device-coherent packed 64-bit helpers for cross-AIC __gm__ SPSC queue entries
 // (Bisheng forbids direct __gm__ <-> local struct copy/assign and requires uncached
 // device loads/stores across distinct AIC cores).
+// Packing GmmTask into 3 x uint64_t minimizes uncached GM transactions while preserving
+// full 32-bit range for slot, gen, b, expert, and first.
+static_assert(kBlockM <= 511u, "valid fits in 9 bits");
+
 template <typename MemOps>
-__aicore__ inline void store_gmm_task(__gm__ GmmTask* dst, const GmmTask& src) {
-    MemOps::store32(&dst->slot, src.slot);
-    MemOps::store32(&dst->gen, src.gen);
-    MemOps::store32(&dst->b, src.b);
-    MemOps::store32(&dst->layer, src.layer);
-    MemOps::store32(&dst->kind, src.kind);
-    MemOps::store32(&dst->expert, src.expert);
-    MemOps::store32(&dst->first, src.first);
-    MemOps::store32(&dst->valid, src.valid);
-    MemOps::store32(&dst->n_tile, src.n_tile);
-    MemOps::store32(&dst->flags, src.flags);
+__aicore__ inline void store_gmm_task(__gm__ GmmQueueSlot64* dst, const GmmTask& src) {
+    const uint32_t meta = (src.n_tile & 0xffffu) |
+                          ((src.valid & 0x1ffu) << 16u) |
+                          ((src.layer & 0x3u) << 25u) |
+                          ((src.kind & 0x1u) << 27u) |
+                          ((src.flags & 0xfu) << 28u);
+    MemOps::store64(&dst->words[0], pack_u32_pair(src.slot, src.gen));
+    MemOps::store64(&dst->words[1], pack_u32_pair(src.b, src.expert));
+    MemOps::store64(&dst->words[2], pack_u32_pair(src.first, meta));
 }
 
 template <typename MemOps>
-__aicore__ inline GmmTask load_gmm_task(const __gm__ GmmTask* src) {
+__aicore__ inline GmmTask load_gmm_task(const __gm__ GmmQueueSlot64* src) {
     GmmTask dst{};
-    dst.slot = MemOps::load32(&src->slot);
-    dst.gen = MemOps::load32(&src->gen);
-    dst.b = MemOps::load32(&src->b);
-    dst.layer = MemOps::load32(&src->layer);
-    dst.kind = MemOps::load32(&src->kind);
-    dst.expert = MemOps::load32(&src->expert);
-    dst.first = MemOps::load32(&src->first);
-    dst.valid = MemOps::load32(&src->valid);
-    dst.n_tile = MemOps::load32(&src->n_tile);
-    dst.flags = MemOps::load32(&src->flags);
+    const uint64_t w0 = MemOps::load64(&src->words[0]);
+    const uint64_t w1 = MemOps::load64(&src->words[1]);
+    const uint64_t w2 = MemOps::load64(&src->words[2]);
+    dst.slot = static_cast<uint32_t>(w0);
+    dst.gen = static_cast<uint32_t>(w0 >> 32u);
+    dst.b = static_cast<uint32_t>(w1);
+    dst.expert = static_cast<uint32_t>(w1 >> 32u);
+    dst.first = static_cast<uint32_t>(w2);
+    const uint32_t meta = static_cast<uint32_t>(w2 >> 32u);
+    dst.n_tile = meta & 0xffffu;
+    dst.valid = (meta >> 16u) & 0x1ffu;
+    dst.layer = (meta >> 25u) & 0x3u;
+    dst.kind = (meta >> 27u) & 0x1u;
+    dst.flags = (meta >> 28u) & 0xfu;
     return dst;
 }
 
 template <typename MemOps>
-__aicore__ inline void store_gmm_done(__gm__ GmmDoneRecord* dst, const GmmDoneRecord& src) {
-    MemOps::store32(&dst->slot, src.slot);
-    MemOps::store32(&dst->gen, src.gen);
-    MemOps::store32(&dst->layer, src.layer);
-    MemOps::store32(&dst->n_tile, src.n_tile);
-    MemOps::store32(&dst->err_code, src.err_code);
-    MemOps::store32(&dst->err_obj_kind, src.err_obj_kind);
-    MemOps::store32(&dst->err_obj_id, src.err_obj_id);
-    MemOps::store32(&dst->err_expected, src.err_expected);
-    MemOps::store32(&dst->err_observed, src.err_observed);
+__aicore__ inline void store_gmm_done(__gm__ GmmQueueSlot64* dst, const GmmDoneRecord& src) {
+    MemOps::store64(&dst->words[0], pack_u32_pair(src.slot, src.gen));
+    MemOps::store64(&dst->words[1], pack_u32_pair(src.layer, src.err_code));
+    if (src.err_code != static_cast<uint32_t>(ErrorCode::kOk)) {
+        MemOps::store64(&dst->words[2], pack_u32_pair(src.err_obj_kind, src.err_obj_id));
+        MemOps::store64(&dst->words[3], pack_u32_pair(src.err_expected, src.err_observed));
+    }
 }
 
 template <typename MemOps>
-__aicore__ inline GmmDoneRecord load_gmm_done(const __gm__ GmmDoneRecord* src) {
+__aicore__ inline GmmDoneRecord load_gmm_done(const __gm__ GmmQueueSlot64* src) {
     GmmDoneRecord dst{};
-    dst.slot = MemOps::load32(&src->slot);
-    dst.gen = MemOps::load32(&src->gen);
-    dst.layer = MemOps::load32(&src->layer);
-    dst.n_tile = MemOps::load32(&src->n_tile);
-    dst.err_code = MemOps::load32(&src->err_code);
-    dst.err_obj_kind = MemOps::load32(&src->err_obj_kind);
-    dst.err_obj_id = MemOps::load32(&src->err_obj_id);
-    dst.err_expected = MemOps::load32(&src->err_expected);
-    dst.err_observed = MemOps::load32(&src->err_observed);
+    const uint64_t w0 = MemOps::load64(&src->words[0]);
+    const uint64_t w1 = MemOps::load64(&src->words[1]);
+    dst.slot = static_cast<uint32_t>(w0);
+    dst.gen = static_cast<uint32_t>(w0 >> 32u);
+    dst.layer = static_cast<uint32_t>(w1);
+    dst.err_code = static_cast<uint32_t>(w1 >> 32u);
+    if (dst.err_code != static_cast<uint32_t>(ErrorCode::kOk)) {
+        const uint64_t w2 = MemOps::load64(&src->words[2]);
+        const uint64_t w3 = MemOps::load64(&src->words[3]);
+        dst.err_obj_kind = static_cast<uint32_t>(w2);
+        dst.err_obj_id = static_cast<uint32_t>(w2 >> 32u);
+        dst.err_expected = static_cast<uint32_t>(w3);
+        dst.err_observed = static_cast<uint32_t>(w3 >> 32u);
+    }
     return dst;
 }
 
 struct alignas(128) GmmWorkerChannel {
     SignalSlot inbox_tail;  // Written by worker 0, read by worker w
-    SignalSlot inbox_head;  // Written by worker w, read by worker 0
+    SignalSlot inbox_head;  // Written by worker w, reserved/diagnostic
     SignalSlot done_tail;   // Written by worker w, read by worker 0
     SignalSlot done_head;   // Written by worker 0, read by worker w
-    GmmTask inbox[kGmmWorkerQueueCap];
-    GmmDoneRecord done[kGmmWorkerQueueCap];
+    GmmQueueSlot64 inbox[kGmmWorkerQueueCap];
+    GmmQueueSlot64 done[kGmmWorkerQueueCap];
 };
 static_assert(sizeof(GmmWorkerChannel) % 128u == 0u);
 static_assert(offsetof(GmmWorkerChannel, inbox) % 64u == 0u);
@@ -159,7 +177,8 @@ struct BlockTrack {
     uint32_t next_n;
     uint32_t gu_done;
     uint32_t z_done;
-    uint32_t reserved[2];
+    uint32_t all_act_seen;
+    uint32_t reserved;
 };
 static_assert(sizeof(BlockTrack) == 48u);
 
@@ -175,6 +194,13 @@ struct ExpertTrack {
 };
 static_assert(sizeof(ExpertTrack) == 32u);
 
+// Worker-0-private FIFO metadata shadow so normal-path completions need zero GM record reads.
+struct GmmSentMeta {
+    uint32_t slot;
+    uint32_t gen;
+    uint32_t layer;
+};
+
 struct alignas(128) GmmPoolHeader {
     SignalSlot pool_shutdown;  // 0 = active, 1 = normal exit, 2 = aborted
     GmmWorkerChannel workers[kMaxAICores];
@@ -189,8 +215,11 @@ struct alignas(128) GmmPoolHeader {
     uint32_t slot_ready_seen[2][kWeightPoolSlots];
     uint32_t worker_in_flight[kMaxAICores];
     uint32_t worker_domain[kMaxAICores];
+    uint32_t inbox_tail_shadow[kMaxAICores];
+    uint32_t done_head_shadow[kMaxAICores];
     uint32_t num_workers;
     uint32_t rr_cursor[kNumLocalityDomains];
+    GmmSentMeta sent_meta[kMaxAICores][kGmmWorkerQueueCap];
 };
 
 // Required bytes for RegionTable::g_private given (B, L)
@@ -250,6 +279,8 @@ public:
         for (uint32_t w = 0u; w < ng; ++w) {
             hdr->worker_in_flight[w] = 0u;
             hdr->worker_domain[w] = 0u;
+            hdr->inbox_tail_shadow[w] = 0u;
+            hdr->done_head_shadow[w] = 0u;
         }
         for (uint32_t phys = 0u; phys < kMaxAICores; ++phys) {
             if (cfg.pool_map.aic_pool[phys] == static_cast<uint32_t>(PoolId::kG)) {
@@ -262,6 +293,7 @@ public:
         for (uint32_t s = 0u; s < B; ++s) {
             blocks[s].expected_gen = 1u;
             blocks[s].phase = static_cast<uint32_t>(BlockTrackPhase::kFree);
+            blocks[s].all_act_seen = 0u;
         }
         for (uint32_t e = 0u; e < L; ++e) {
             experts[e].count_known = 0u;
@@ -315,31 +347,35 @@ public:
     }
 
     // Drain all SPSC completion rings from workers 0..N_G-1.
+    // done_tail encodes (count << 1) | sticky_has_err: normal completions read FIFO
+    // metadata from worker-0-private L1D-cached sent_meta with zero GM record loads.
     __aicore__ void drain_completions() {
         const uint32_t ng = hdr->num_workers;
         for (uint32_t w = 0u; w < ng; ++w) {
+            if (hdr->worker_in_flight[w] == 0u) continue;
             auto& ch = hdr->workers[w];
-            const uint32_t d_tail = MemOps::load32(&ch.done_tail.value);
-            uint32_t d_head = MemOps::load32(&ch.done_head.value);
+            const uint32_t raw_tail = MemOps::load32(&ch.done_tail.value);
+            const uint32_t d_tail = raw_tail >> 1u;
+            const bool has_err = (raw_tail & 1u) != 0u;
+            uint32_t d_head = hdr->done_head_shadow[w];
             if (d_head == d_tail) continue;
-            MemOps::barrier_ddr();
+            if (has_err) MemOps::barrier_ddr();
             while (d_head != d_tail) {
-                const GmmDoneRecord rec = load_gmm_done<MemOps>(&ch.done[d_head & kGmmWorkerQueueMask]);
-                const uint32_t s = rec.slot;
-                const uint32_t g = rec.gen;
-                const uint32_t layer = rec.layer;
-                const uint32_t err_code = rec.err_code;
-                const uint32_t err_ok = rec.err_obj_kind;
-                const uint32_t err_oid = rec.err_obj_id;
-                const uint32_t err_exp = rec.err_expected;
-                const uint32_t err_obs = rec.err_observed;
+                const uint32_t idx = d_head & kGmmWorkerQueueMask;
+                const uint32_t s = hdr->sent_meta[w][idx].slot;
+                const uint32_t g = hdr->sent_meta[w][idx].gen;
+                const uint32_t layer = hdr->sent_meta[w][idx].layer;
                 ++d_head;
                 if (hdr->worker_in_flight[w] > 0u) --hdr->worker_in_flight[w];
 
-                if (err_code != static_cast<uint32_t>(ErrorCode::kOk)) {
-                    trigger_abort(static_cast<ErrorCode>(err_code), static_cast<ObjectKind>(err_ok),
-                                  err_oid, err_exp, err_obs);
-                    continue;
+                if (has_err) {
+                    const GmmDoneRecord rec = load_gmm_done<MemOps>(&ch.done[idx]);
+                    if (rec.err_code != static_cast<uint32_t>(ErrorCode::kOk)) {
+                        trigger_abort(static_cast<ErrorCode>(rec.err_code),
+                                      static_cast<ObjectKind>(rec.err_obj_kind),
+                                      rec.err_obj_id, rec.err_expected, rec.err_observed);
+                        continue;
+                    }
                 }
                 if (hdr->aborted != 0u || s >= B) continue;
 
@@ -354,6 +390,7 @@ public:
                             ++experts[bt.expert].w1_retired_blocks;
                         }
                         bt.next_n = 0u;
+                        bt.all_act_seen = 0u;
                         bt.phase = static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2);
                     }
                 } else if (layer == 2u) {
@@ -367,12 +404,12 @@ public:
                         MemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.g_done, s), g);
                         ++hdr->completed_blocks;
                         ++bt.expected_gen;
+                        bt.all_act_seen = 0u;
                         bt.phase = static_cast<uint32_t>(BlockTrackPhase::kFree);
                     }
                 }
             }
-            MemOps::barrier_ddr();
-            MemOps::store32(&ch.done_head.value, d_head);
+            hdr->done_head_shadow[w] = d_head;
         }
     }
 
@@ -543,49 +580,70 @@ public:
     }
 
     // Pick least-loaded worker with preference for preferred_domain; avoid overloading
-    // worker 0 with partial-ActReady GMM2 tasks when N_G > 1 so dispatcher stays responsive.
+    // worker 0 so dispatcher stays responsive (dedicated coordinator for N_G >= 16,
+    // buffered helper capped at 1 in-flight tile for 1 < N_G < 16).
+    // Zero uncached GM loads: worker_in_flight[w] < kMaxQueueDepthPerWorker < kGmmWorkerQueueCap
+    // strictly bounds both inbox and done ring occupancy in worker-0-private cached state.
     __aicore__ uint32_t pick_worker(uint32_t preferred_domain, bool allow_worker0) {
         const uint32_t ng = hdr->num_workers;
-        const uint32_t start_w = (allow_worker0 || ng == 1u) ? 0u : 1u;
-        constexpr uint32_t kMaxQueueDepthPerWorker = 4u;
+        const bool dedicate_w0 = (ng >= 16u);
+        const uint32_t start_w = (ng == 1u || (allow_worker0 && !dedicate_w0)) ? 0u : 1u;
+        const uint32_t max_worker_depth = dedicate_w0 ? 2u : 4u;
+        static_assert(4u < kGmmWorkerQueueCap);
 
         uint32_t best_w = kNone;
         uint32_t best_score = ~uint32_t{0};
 
         // Pass over workers starting from round-robin cursor for balanced spread
-        const uint32_t rr = hdr->rr_cursor[preferred_domain & 1u];
+        uint32_t w = hdr->rr_cursor[preferred_domain & 1u];
+        if (w >= ng) w = 0u;
         for (uint32_t i = 0u; i < ng; ++i) {
-            const uint32_t w = (rr + i) % ng;
-            if (w < start_w) continue;
-            auto& ch = hdr->workers[w];
-            const uint32_t head = MemOps::load32(&ch.inbox_head.value);
-            const uint32_t tail = MemOps::load32(&ch.inbox_tail.value);
-            const uint32_t queued = tail - head;
-            if (queued >= kGmmWorkerQueueCap - 1u) continue;
-            const uint32_t inflight = hdr->worker_in_flight[w];
-            if (inflight >= kMaxQueueDepthPerWorker) continue;
-            const uint32_t domain_penalty = (hdr->worker_domain[w] == preferred_domain) ? 0u : 16u;
-            // Give workers 1..ng-1 slight preference over worker 0 so worker 0 stays nimble
-            const uint32_t w0_penalty = (w == 0u && ng > 1u) ? 1u : 0u;
-            const uint32_t score = domain_penalty + inflight * 2u + w0_penalty;
-            if (score < best_score) {
-                best_score = score;
-                best_w = w;
+            if (w >= start_w) {
+                const uint32_t inflight = hdr->worker_in_flight[w];
+                const uint32_t max_depth = (w == 0u && ng > 1u) ? 1u : max_worker_depth;
+                if (inflight < max_depth) {
+                    const uint32_t domain_penalty = (hdr->worker_domain[w] == preferred_domain) ? 0u : 2u;
+                    // For 1 < N_G < 16, let workers 1..ng-1 buffer 2 tiles before worker 0 executes
+                    // one so workers never stall waiting on dispatch and tail tiles stay balanced.
+                    const uint32_t w0_penalty = (w == 0u && ng > 1u) ? 9u : 0u;
+                    const uint32_t score = inflight * 4u + domain_penalty + w0_penalty;
+                    if (score < best_score) {
+                        best_score = score;
+                        best_w = w;
+                        if (score == 0u) break;
+                    }
+                }
             }
+            if (++w == ng) w = 0u;
         }
         if (best_w != kNone) {
-            hdr->rr_cursor[preferred_domain & 1u] = (best_w + 1u) % ng;
+            uint32_t next_rr = best_w + 1u;
+            if (next_rr == ng) next_rr = 0u;
+            hdr->rr_cursor[preferred_domain & 1u] = next_rr;
         }
         return best_w;
     }
 
-    __aicore__ bool enqueue_task(uint32_t w, const GmmTask& task) {
+    // Stage task payload into worker w's inbox without publishing inbox_tail yet.
+    // Caller MUST issue MemOps::barrier_ddr() and publish inbox_tail for all staged entries.
+    __aicore__ uint32_t stage_task(uint32_t w, const GmmTask& task) {
         auto& ch = hdr->workers[w];
-        const uint32_t tail = MemOps::load32(&ch.inbox_tail.value);
-        store_gmm_task<MemOps>(&ch.inbox[tail & kGmmWorkerQueueMask], task);
-        MemOps::barrier_ddr();
-        MemOps::store32(&ch.inbox_tail.value, tail + 1u);
+        const uint32_t tail = hdr->inbox_tail_shadow[w];
+        const uint32_t idx = tail & kGmmWorkerQueueMask;
+        const uint32_t next_tail = tail + 1u;
+        hdr->inbox_tail_shadow[w] = next_tail;
+        hdr->sent_meta[w][idx].slot = task.slot;
+        hdr->sent_meta[w][idx].gen = task.gen;
+        hdr->sent_meta[w][idx].layer = task.layer;
+        store_gmm_task<MemOps>(&ch.inbox[idx], task);
         ++hdr->worker_in_flight[w];
+        return next_tail;
+    }
+
+    __aicore__ bool enqueue_task(uint32_t w, const GmmTask& task) {
+        const uint32_t next_tail = stage_task(w, task);
+        MemOps::barrier_ddr();
+        MemOps::store32(&hdr->workers[w].inbox_tail.value, next_tail);
         return true;
     }
 
@@ -594,9 +652,9 @@ public:
         return hdr->cur_expert[layer_idx][slot] == expert && hdr->slot_ready_seen[layer_idx][slot] != 0u;
     }
 
-    __aicore__ bool all_act_ready(uint32_t s, uint32_t g, uint32_t num_a) const {
+    __aicore__ bool all_act_ready(uint32_t s, uint32_t g, uint32_t num_a, uint32_t start_a = 0u) const {
         const uint32_t Amax = cfg.shape.a_max();
-        for (uint32_t a = 0u; a < num_a; ++a) {
+        for (uint32_t a = start_a; a < num_a; ++a) {
             if (MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
                                           act_ready_flat_idx(s, a, Amax))) != g) {
                 return false;
@@ -623,11 +681,28 @@ public:
                     task_flags |= static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader);
                 }
             }
+            constexpr uint32_t kDispatchBatchCap = 16u;
+            uint32_t batch_w[kDispatchBatchCap];
+            uint32_t batch_tail[kDispatchBatchCap];
+            uint32_t batch_cnt = 0u;
+
+            auto flush_batch = [&]() __aicore__ {
+                if (batch_cnt == 0u) return;
+                MemOps::barrier_ddr();
+                for (uint32_t i = 0u; i < batch_cnt; ++i) {
+                    MemOps::store32(&hdr->workers[batch_w[i]].inbox_tail.value, batch_tail[i]);
+                }
+                batch_cnt = 0u;
+            };
+
             while (bt.next_n < num_tiles) {
                 const uint32_t n = bt.next_n;
                 const uint32_t pref_dom = (n * kNumLocalityDomains < num_tiles) ? 0u : 1u;
                 const uint32_t w = pick_worker(pref_dom, allow_w0);
-                if (w == kNone) return;
+                if (w == kNone) {
+                    flush_batch();
+                    return;
+                }
                 GmmTask t{};
                 t.slot = s;
                 t.gen = bt.expected_gen;
@@ -639,9 +714,13 @@ public:
                 t.valid = bt.valid;
                 t.n_tile = n;
                 t.flags = task_flags;
-                enqueue_task(w, t);
+                batch_w[batch_cnt] = w;
+                batch_tail[batch_cnt] = stage_task(w, t);
+                ++batch_cnt;
+                if (batch_cnt == kDispatchBatchCap) flush_batch();
                 ++bt.next_n;
             }
+            flush_batch();
             if (is_routed) {
                 if (layer == 1u) {
                     ++experts[bt.expert].w1_dispatched_blocks;
@@ -660,11 +739,20 @@ public:
             if (bt.phase == static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1)) {
                 dispatch_block_layer(s, 1u, A_shared, true);
             } else if (bt.phase == static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2)) {
-                const uint32_t a0 = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
-                                                              act_ready_flat_idx(s, 0u, Amax)));
-                if (a0 == bt.expected_gen) {
-                    const bool all_ok = all_act_ready(s, bt.expected_gen, A_shared);
-                    dispatch_block_layer(s, 2u, O, all_ok);
+                if (bt.all_act_seen != 0u) {
+                    dispatch_block_layer(s, 2u, O, true);
+                } else {
+                    const uint32_t a0 = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
+                                                                  act_ready_flat_idx(s, 0u, Amax)));
+                    if (a0 == bt.expected_gen) {
+                        // When N_G >= 16 worker 0 never executes tiles, so scanning ActReady[1..A-1]
+                        // to gate allow_worker0 is unnecessary; workers check ActReady per K-block.
+                        const bool all_ok = (hdr->num_workers >= 16u)
+                                                ? true
+                                                : all_act_ready(s, bt.expected_gen, A_shared, 1u);
+                        if (all_ok) bt.all_act_seen = 1u;
+                        dispatch_block_layer(s, 2u, O, all_ok);
+                    }
                 }
             }
         }
@@ -675,11 +763,18 @@ public:
             if (bt.kind != static_cast<uint32_t>(BlockKind::kRouted)) continue;
             if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2)) continue;
             if (!is_weight_ready_for_block(1u, bt.expert)) continue;
-            const uint32_t a0 = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
-                                                          act_ready_flat_idx(s, 0u, Amax)));
-            if (a0 == bt.expected_gen) {
-                const bool all_ok = all_act_ready(s, bt.expected_gen, A_routed);
-                dispatch_block_layer(s, 2u, O, all_ok);
+            if (bt.all_act_seen != 0u) {
+                dispatch_block_layer(s, 2u, O, true);
+            } else {
+                const uint32_t a0 = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
+                                                              act_ready_flat_idx(s, 0u, Amax)));
+                if (a0 == bt.expected_gen) {
+                    const bool all_ok = (hdr->num_workers >= 16u)
+                                            ? true
+                                            : all_act_ready(s, bt.expected_gen, A_routed, 1u);
+                    if (all_ok) bt.all_act_seen = 1u;
+                    dispatch_block_layer(s, 2u, O, all_ok);
+                }
             }
         }
 
@@ -741,6 +836,7 @@ __aicore__ inline void run_gmm_worker(
     auto& ch = hdr->workers[worker_id];
     uint32_t local_head = 0u;
     uint32_t local_done_tail = 0u;
+    uint32_t local_has_err = 0u;
 
     if (worker_id == 0u) {
         GmmDispatcher<MemOps> dispatcher(cfg);
@@ -748,12 +844,11 @@ __aicore__ inline void run_gmm_worker(
 
         while (true) {
             const bool done = dispatcher.step();
-            const uint32_t tail = MemOps::load32(&ch.inbox_tail.value);
+            const uint32_t tail = hdr->inbox_tail_shadow[0];
             if (local_head != tail) {
                 MemOps::barrier_ddr();
                 const GmmTask task = load_gmm_task<MemOps>(&ch.inbox[local_head & kGmmWorkerQueueMask]);
                 ++local_head;
-                MemOps::store32(&ch.inbox_head.value, local_head);
 
                 GmmDoneRecord rec{};
                 rec.slot = task.slot;
@@ -768,10 +863,13 @@ __aicore__ inline void run_gmm_worker(
                            MemOps::load32(&hdr->pool_shutdown.value) == 2u;
                 });
 
-                store_gmm_done<MemOps>(&ch.done[local_done_tail & kGmmWorkerQueueMask], rec);
+                if (rec.err_code != static_cast<uint32_t>(ErrorCode::kOk)) local_has_err = 1u;
+                if (local_has_err != 0u) {
+                    store_gmm_done<MemOps>(&ch.done[local_done_tail & kGmmWorkerQueueMask], rec);
+                    MemOps::barrier_ddr();
+                }
                 ++local_done_tail;
-                MemOps::barrier_ddr();
-                MemOps::store32(&ch.done_tail.value, local_done_tail);
+                MemOps::store32(&ch.done_tail.value, (local_done_tail << 1u) | local_has_err);
                 continue;
             }
             if (done) break;
@@ -783,13 +881,18 @@ __aicore__ inline void run_gmm_worker(
     }
 
     // Workers 1..N_G-1: lock-free SPSC consumer loop
+    uint32_t known_tail = 0u;
     while (true) {
-        const uint32_t tail = MemOps::load32(&ch.inbox_tail.value);
-        if (local_head != tail) {
-            MemOps::barrier_ddr();
+        if (local_head == known_tail) {
+            const uint32_t tail = MemOps::load32(&ch.inbox_tail.value);
+            if (tail != local_head) {
+                MemOps::barrier_ddr();
+                known_tail = tail;
+            }
+        }
+        if (local_head != known_tail) {
             const GmmTask task = load_gmm_task<MemOps>(&ch.inbox[local_head & kGmmWorkerQueueMask]);
             ++local_head;
-            MemOps::store32(&ch.inbox_head.value, local_head);
 
             GmmDoneRecord rec{};
             rec.slot = task.slot;
@@ -805,10 +908,13 @@ __aicore__ inline void run_gmm_worker(
                 });
             }
 
-            store_gmm_done<MemOps>(&ch.done[local_done_tail & kGmmWorkerQueueMask], rec);
+            if (rec.err_code != static_cast<uint32_t>(ErrorCode::kOk)) local_has_err = 1u;
+            if (local_has_err != 0u) {
+                store_gmm_done<MemOps>(&ch.done[local_done_tail & kGmmWorkerQueueMask], rec);
+                MemOps::barrier_ddr();
+            }
             ++local_done_tail;
-            MemOps::barrier_ddr();
-            MemOps::store32(&ch.done_tail.value, local_done_tail);
+            MemOps::store32(&ch.done_tail.value, (local_done_tail << 1u) | local_has_err);
             continue;
         }
         executor.flush_pending();

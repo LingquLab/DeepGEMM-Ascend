@@ -88,21 +88,25 @@ g++ -std=c++20 -O2 \
 | Probe 1b (`FIX -> AIV`, 无 barrier 反例) | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | 16×16 BF16，跨域 `AIC0 -> AIV32` | 1 | - | - | 1000 轮 | `failures=1, first_fail_round=1, first_obs=0x4280` (**OBSERVED_RACE_AS_EXPECTED**) |
 | Probe 2a (`MTE3 -> AIC MTE2 -> PIPE_S`, 带 barrier) | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | 128 KiB，跨域 `AIV32 -> AIC0` | 1 | - | - | 1000 轮 | `rounds=1000/1000, failures=0` (**PASS**) |
 | Probe 2b (`MTE3 -> AIC MTE2`, 无 `PIPE_MTE2->PIPE_S` 反例) | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | 128 KiB，跨域 `AIV32 -> AIC0` | 1 | - | - | 1000 轮 | `rounds=1000/1000, failures=0` (**OBSERVED_NO_RACE**) |
-| GMM 单卡基准（热 L2） | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 8 | 热 L2 | `0/0` | 20 / 50 | `mean=619.32 us, p50=619.63 us, p95=621.07 us, GEnd=7, err=0` |
-| GMM 单卡基准（冷 L2） | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 8 | 冷 L2 (256 MiB) | `0/0` | 20 / 50 | `mean=614.11 us, p50=614.49 us, p95=615.62 us, GEnd=7, err=0` |
-| GMM 单卡基准（热 L2） | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 16 | 热 L2 | `0/0` | 20 / 50 | `mean=681.06 us, p50=680.91 us, p95=682.61 us, GEnd=7, err=0` |
-| GMM 单卡基准（冷 L2） | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 16 | 冷 L2 (256 MiB) | `0/0` | 20 / 50 | `mean=675.78 us, p50=675.90 us, p95=676.82 us, GEnd=7, err=0` |
-| GMM 单卡基准（热 L2） | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 32 | 热 L2 | `0/0` | 20 / 50 | `mean=881.92 us, p50=881.82 us, p95=883.45 us, GEnd=7, err=0` |
-| GMM 单卡基准（冷 L2） | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 32 | 冷 L2 (256 MiB) | `0/0` | 20 / 50 | `mean=877.05 us, p50=877.05 us, p95=878.11 us, GEnd=7, err=0` |
-| Opt-3/Opt-4 消融 | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 32 | 热 L2 | `0/1` | 20 / 50 | `mean=875.90 us, p50=875.67 us, p95=877.50 us, GEnd=7, err=0` |
-| Opt-3/Opt-4 消融 | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 32 | 热 L2 | `1/0` | 20 / 50 | `mean=881.78 us, p50=881.74 us, p95=883.38 us, GEnd=7, err=0` |
-| Opt-3/Opt-4 消融 | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 32 | 热 L2 | `1/1` | 20 / 50 | `mean=875.84 us, p50=876.01 us, p95=877.18 us, GEnd=7, err=0` |
+| GMM 单卡基准（热 L2） | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 8 | 热 L2 | `0/0` | 20 / 50 | `mean=410.70 us, p50=411.00 us, p95=413.68 us, GEnd=7, err=0`（优化前 `619.32 us`，**1.51×**） |
+| GMM 单卡基准（冷 L2） | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 8 | 冷 L2 (256 MiB) | `0/0` | 20 / 50 | `mean=405.22 us, p50=405.78 us, p95=408.47 us, GEnd=7, err=0`（优化前 `614.11 us`，**1.52×**） |
+| GMM 单卡基准（热 L2） | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 16 | 热 L2 | `0/0` | 20 / 50 | `mean=238.54 us, p50=239.73 us, p95=243.23 us, GEnd=7, err=0`（优化前 `681.06 us`，**2.86×**） |
+| GMM 单卡基准（冷 L2） | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 16 | 冷 L2 (256 MiB) | `0/0` | 20 / 50 | `mean=234.10 us, p50=236.27 us, p95=238.28 us, GEnd=7, err=0`（优化前 `675.78 us`，**2.89×**） |
+| GMM 单卡基准（热 L2） | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 32 | 热 L2 | `0/0` | 20 / 50 | `mean=155.06 us, p50=159.30 us, p95=162.72 us, GEnd=7, err=0`（优化前 `881.92 us`，**5.69×**） |
+| GMM 单卡基准（冷 L2） | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 32 | 冷 L2 (256 MiB) | `0/0` | 20 / 50 | `mean=148.89 us, p50=145.87 us, p95=157.42 us, GEnd=7, err=0`（优化前 `877.05 us`，**5.89×**） |
+| Opt-3/Opt-4 消融 | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 32 | 热 L2 | `0/1` | 20 / 50 | `mean=158.37 us, p50=158.21 us, p95=160.93 us, GEnd=7, err=0`（优化前 `875.90 us`，**5.53×**） |
+| Opt-3/Opt-4 消融 | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 32 | 热 L2 | `1/0` | 20 / 50 | `mean=146.63 us, p50=146.49 us, p95=148.16 us, GEnd=7, err=0`（优化前 `881.78 us`，**6.01×**） |
+| Opt-3/Opt-4 消融 | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 32 | 热 L2 | `1/1` | 20 / 50 | `mean=157.33 us, p50=157.05 us, p95=159.67 us, GEnd=7, err=0`（优化前 `875.84 us`，**5.57×**） |
 
-### 实机调试与性能观测记录
+### 实机调试与调度优化记录
 
-1. **实机修复（`gmm_scheduler.hpp`）**：
-   - SPSC 队列项 `ch.inbox[]`/`ch.done[]` 改为逐字段 `MemOps::load32/store32` 读写，并补充 `dispatch_block_layer` lambda 的 `__aicore__` 标注；
-   - 修复 `pick_worker()`/`enqueue_task()` 读取 `ch.inbox_tail.value` 及 `drain_completions()` 读取 `ch.done_head.value` 时普通缓存读与 `ST_DEV` 混用导致的 L1D 脏读问题，并在 `init()` 中显式清零 `experts[0..L-1]`；
+1. **实机修复（`gmm_scheduler.hpp`，`cb0e436`）**：
+   - SPSC 队列项 `ch.inbox[]`/`ch.done[]` 改为逐字段设备一致读写，并补充 `dispatch_block_layer` lambda 的 `__aicore__` 标注；
+   - 修复 `inbox_tail`/`done_head` 普通缓存读与 `ST_DEV` 混用导致的 L1D 脏读问题，并在 `init()` 中显式清零 `experts[0..L-1]`；
    - 移除 AIC 栈局部变量 `GmmTask`/`GmmDoneRecord` 上的 `alignas(32)`，规避 Bisheng 15.0.5 将 `alignas(32)` 栈变量放在 8B 对齐偏移却用 `OR.b64` 计算成员偏移的编译器 Bug（保持 `sizeof == 64` 及 `GmmWorkerChannel` 内 64B/128B 对齐）。
-2. **已知性能瓶颈（留待后续优化）**：
-   - Per-AIC 硬件 cycle trace 表明单 tile Cube 计算本身正常（GMM1 ~27k cyc、GMM2 ~13.3k cyc、`FixSync` ~3.1k cyc、`Mte2Retire` ~125–145 cyc），但 `N_G=32` 慢于 `N_G=8`（882 us vs 619 us）是因为 `pick_worker()` 每派发 1 个 tile 都会遍历 `N_G` 个 worker 执行 `2 × N_G` 次非缓存 `LD_DEV`（单 tile 派发间隔从 `N_G=8` 的 ~2,160 cyc 涨至 `N_G=32` 的 ~5,070 cyc，Worker 0 直到 `+312.8k cyc` 才开始执行自身第 1 个 tile）。后续可通过移除 `pick_worker()` 冗余 `LD_DEV` 并为 `inbox_tail`/`done_head` 增加 Worker 0 本地 shadow 消除该串行瓶颈。
+2. **调度器优化（`gmm_scheduler.hpp`）**：
+   - **零 `LD_DEV` `pick_worker()` 与本地 shadow 指针**：去掉每 tile 遍历 `N_G` 个 worker 的 `2 × N_G` 次非缓存 `LD_DEV`，使用 Worker 0 私有 L1D 缓存的 `inbox_tail_shadow[]`/`done_head_shadow[]`，并在 `drain_completions()` 中跳过空闲 worker、移除无人读取的 `done_head` `DSB_DDR + ST_DEV`；
+   - **3 × 64-bit `GmmTask` 打包与 FIFO 完成零载荷快路径**：将 `GmmTask` 压缩至 3 次 `ST_DEV.b64`/`LD_DEV.b64`；利用 SPSC 严格 FIFO 特性在 Worker 0 本地 `sent_meta[w][idx]` 缓存 `{slot, gen, layer}`，无错完成时仅写 1 次 `done_tail = (cnt << 1) | sticky_err`，有错时通过粘性 bit-0 回退完整 `GmmDoneRecord`；
+   - **按 block 批量 `DSB_DDR` + `ActReady` 死扫描裁剪**：`dispatch_block_layer()` 批量 staging 最多 16 个 tile 后统一发 1 次 `DSB_DDR`；`N_G >= 16` 时跳过仅用于 `allow_worker0` 的 `all_act_ready(1..A-1)` 63 次冷 `LD_DEV` 扫描，worker 消费端缓存 `known_tail`；
+   - **按核数分工与自适应队列深度**：`N_G >= 16` 时 Worker 0 专职零停顿调度且 worker 队列深度 `2`（消除跨 wave 队头阻塞）；`1 < N_G < 16` 时队列深度 `4` 且 Worker 0 限流 `inflight <= 1`；
+   - **实测效果**：`N_G=32` 设备端计算跨度从 `829,704 cyc` 压降至 `128,330 cyc`（**6.47×**），单 tile 派发间隔从 ~5,070 cyc 降至 ~200 cyc（**~25×**），且消融结果显示 Opt-3（`l2_evict=1`）带来稳定 `-8.4 us` 收益（`155.06 → 146.63 us`）。

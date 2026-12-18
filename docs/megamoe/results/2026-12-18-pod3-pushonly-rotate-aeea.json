@@ -1,0 +1,467 @@
+{
+  "schema": "megamoe.pushonly-aeea.rotate-slot/v1",
+  "date_utc": "2026-12-18",
+  "evidence_scope": "Sanitized cross-zone/v3 summaries. Saved rank records were revalidated and exported after cancellation of the original Bridge task; no NPU test was rerun during recovery.",
+  "source": {
+    "native_revision": "433b607cfbc9563b37839cf27f98e1d993003941",
+    "product_documentation_revision_at_dispatch": "3d168e5301b5a6dddbb7d1ae769b975026887e3a",
+    "performance_kernel_sha256": "f02ed3d4ea0609c29f09d462cf97567a9fc4aefb7f0d645e49d01e3083c4d203",
+    "extension_sha256": "9c47095fda30729cdc631fa8eec7dfd433c1c6fa32176cebde491973a610f5cc",
+    "tilexr_library_sha256": "ce5567f8e3d117a7b443095f49a37917ebcc0450d4ceb094c0afed3b6619104b",
+    "host_extension_rebuilt_for_this_test": false,
+    "reused_sparse_host_extension": true,
+    "benchmark_sha256": "062dd64e6e0d2c6afdc0d60d45b35525f53d7b5bfc40a02c984bb42eebcba138",
+    "script_repository": "https://github.com/LingquLab/CrossZoneScript",
+    "script_branch": "3f2664a2-9e7b-452b-91bf-c2214a0116e0",
+    "measurement_implementation_commit": "8cfbf4d52d844a436b0ed75bc22fc31b4a919360",
+    "execution_snapshot_commit": "01a526560af18a8e2007b040113098b1ffe10094",
+    "execution_entry": "pod3_16/rotate_aeea1218.py",
+    "recovery_script_commit": "e7ccaa5f3c05110789b640afc1486f2d2a2b0c0c",
+    "recovery_entry": "pod3_16/rotate_aeea_recover1218.py",
+    "same_binary_across_all_ranks_and_AE": true,
+    "timed_launch_body_unchanged_from_sparse_ABBA": true
+  },
+  "configuration": {
+    "nodes": [
+      58,
+      59
+    ],
+    "working_root": "/home/cyj",
+    "world_size": 16,
+    "bs_per_rank": 256,
+    "hidden": 5120,
+    "intermediate": 2304,
+    "experts": 384,
+    "topk": 6,
+    "shared": 1,
+    "dtype": "BF16",
+    "backend": "mte",
+    "ll": 1,
+    "routing": "balanced",
+    "rows_per_expert": 64,
+    "payload_bytes": 10240,
+    "pattern": "AEEA",
+    "banks": [
+      0,
+      1,
+      0,
+      1
+    ],
+    "A_target_row": "slot * 256 + token",
+    "metadata_target_rank_bits": "31:24",
+    "metadata_target_row_bits": "23:0",
+    "clock_calibration": "before every launch, outside timed events",
+    "combine_route_stride": 2,
+    "combine_routed_rows": 3072,
+    "combine_bank_rows": 3328,
+    "combine_bank_bytes": 34078720,
+    "shared_suffix_start_row": 3072,
+    "shared_suffix_rows": 256,
+    "receive_bank_initialization": "Both modes fill the entire physical routed region rows [0,3072) with NaNs outside timing and initialize the shared suffix identically.",
+    "comm_initializer": "TileXRCommInitRankWithSharedQpDomain",
+    "memory_only_domain": false,
+    "peer_window_delta": "global_rank * 1024 bytes",
+    "local_rank_offsets_bytes": [
+      0,
+      1024,
+      2048,
+      3072,
+      4096,
+      5120,
+      6144,
+      7168,
+      8192,
+      9216,
+      10240,
+      11264,
+      12288,
+      13312,
+      14336,
+      15360
+    ],
+    "workspace_bytes": 593496064,
+    "checked_window_bytes": 593511424,
+    "sparse_holes_transmitted": false,
+    "E_target_row": "2 * (token * 6 + (slot + token) % 6)",
+    "physical_slot": "(slot + token) % 6",
+    "source_payload_fixed_within_AE": true,
+    "source_addresses_and_send_order_fixed_within_AE": true,
+    "workspace_fixed_within_AE": true,
+    "same_native_binary_as_sparse_ABBA": true,
+    "physical_row_set_per_token_unchanged": true
+  },
+  "resources": {
+    "host_lock_path": "/tmp/megamoe-eight-npu.lock",
+    "host_lock_held_on_both_nodes": true,
+    "all_eight_devices_idle_checked_before_launch": true,
+    "processes_stopped": 0,
+    "temporary_mounts_after_test": 0,
+    "pod2_deployment_performed": false,
+    "pod2_tests_started": 0,
+    "export_occupancy_snapshot": {
+      "58": {
+        "idle": 0,
+        "busy": 8
+      },
+      "59": {
+        "idle": 0,
+        "busy": 8
+      }
+    },
+    "export_snapshot_scope": "After original test completion and during recovery; it is not an occupancy measurement during timed launches."
+  },
+  "performance": {
+    "status": "PASS_FROM_REVALIDATED_SAVED_RECORDS",
+    "execution_task_id": "pod3-rotate-aeea-perf1218",
+    "execution_iteration": 2,
+    "original_bridge_status": "CANCELLED",
+    "original_controller_exit_code": 1,
+    "original_controller_finished_utc": "2026-12-18T03:22:48.090653+00:00",
+    "recovery_task_id": "pod3-rotate-aeea-recover1218",
+    "recovery_iteration": 1,
+    "recovery_event_id": "green-96832c38d5414d4eb1bd7562448b6f31",
+    "case": "sentinel-16p-bs256-pod3rotate1218-tokenmajor-perf-mte",
+    "nodes": [
+      58,
+      59
+    ],
+    "port": 63851,
+    "domain": 2851,
+    "measured_aeea_blocks": 30,
+    "warmup_launches": 40,
+    "measured_launches": 120,
+    "total_launches": 160,
+    "samples_per_mode": 60,
+    "samples_per_mode_per_bank": 30,
+    "statistic": "Maximum of the 16 rank kernel durations per measured launch, then aggregate separately by A/E.",
+    "paired_statistic": "Within each measured A/E/E/A block: mean(E1,E2) minus mean(A1,A2); relative difference divides by that block A mean.",
+    "modes": {
+      "A": {
+        "n": 60,
+        "p50_us": 56.171998381614685,
+        "p95_us": 58.43049921095371,
+        "mean_us": 56.24446626752615,
+        "min_us": 53.0179999768734,
+        "max_us": 61.88499927520752
+      },
+      "E": {
+        "n": 60,
+        "p50_us": 55.94800040125847,
+        "p95_us": 58.202300406992435,
+        "mean_us": 56.16723317652941,
+        "min_us": 54.44499850273132,
+        "max_us": 61.06400117278099
+      }
+    },
+    "by_bank": {
+      "A": {
+        "0": {
+          "n": 30,
+          "p50_us": 55.519500747323036,
+          "p95_us": 58.23740046471357,
+          "mean_us": 55.52719968060652,
+          "min_us": 53.0179999768734,
+          "max_us": 58.59199911355972
+        },
+        "1": {
+          "n": 30,
+          "p50_us": 56.599998846650124,
+          "p95_us": 58.92689973115921,
+          "mean_us": 56.96173285444578,
+          "min_us": 54.607998579740524,
+          "max_us": 61.88499927520752
+        }
+      },
+      "E": {
+        "0": {
+          "n": 30,
+          "p50_us": 55.905500426888466,
+          "p95_us": 57.829900458455086,
+          "mean_us": 56.16569978495439,
+          "min_us": 54.78399991989136,
+          "max_us": 61.06400117278099
+        },
+        "1": {
+          "n": 30,
+          "p50_us": 55.94800040125847,
+          "p95_us": 58.406851068139076,
+          "mean_us": 56.168766568104424,
+          "min_us": 54.44499850273132,
+          "max_us": 59.44199860095978
+        }
+      }
+    },
+    "paired_blocks": 30,
+    "blocks_E_slower": 15,
+    "paired_delta_us": {
+      "n": 30,
+      "p50": 0.0032512471079826355,
+      "p95": 2.207975741475819,
+      "mean": -0.07723309099674225,
+      "min": -2.1279994398355484,
+      "max": 2.4895016103982925
+    },
+    "paired_delta_percent": {
+      "n": 30,
+      "p50": 0.0059285078636839295,
+      "p95": 3.994338699597877,
+      "mean": -0.10563664641414228,
+      "min": -3.7254565959707886,
+      "max": 4.481591501298832
+    },
+    "clock_error_us": {
+      "n": 2560,
+      "p50": 1.0965,
+      "p95": 2.90405,
+      "mean": 1.415715234375,
+      "min": 0.0,
+      "max": 2.973
+    },
+    "per_rank": [
+      {
+        "rank": 0,
+        "node": 58,
+        "device": 0,
+        "A_p50_us": 55.006999522447586,
+        "A_p95_us": 57.46564846485853,
+        "E_p50_us": 54.54450100660324,
+        "E_p95_us": 56.63265008479357
+      },
+      {
+        "rank": 1,
+        "node": 58,
+        "device": 1,
+        "A_p50_us": 53.68899926543236,
+        "A_p95_us": 56.11179992556572,
+        "E_p50_us": 54.030999541282654,
+        "E_p95_us": 56.134798750281334
+      },
+      {
+        "rank": 2,
+        "node": 58,
+        "device": 2,
+        "A_p50_us": 54.014500230550766,
+        "A_p95_us": 57.57369827479124,
+        "E_p50_us": 54.38300035893917,
+        "E_p95_us": 56.413598731160164
+      },
+      {
+        "rank": 3,
+        "node": 58,
+        "device": 3,
+        "A_p50_us": 52.6564996689558,
+        "A_p95_us": 54.7971012070775,
+        "E_p50_us": 54.40500006079674,
+        "E_p95_us": 56.41170050948858
+      },
+      {
+        "rank": 4,
+        "node": 58,
+        "device": 4,
+        "A_p50_us": 53.68199944496155,
+        "A_p95_us": 57.49155022203922,
+        "E_p50_us": 53.91149967908859,
+        "E_p95_us": 56.93730115890503
+      },
+      {
+        "rank": 5,
+        "node": 58,
+        "device": 5,
+        "A_p50_us": 52.89899930357933,
+        "A_p95_us": 56.62995018064976,
+        "E_p50_us": 52.99000069499016,
+        "E_p95_us": 55.514898523688316
+      },
+      {
+        "rank": 6,
+        "node": 58,
+        "device": 6,
+        "A_p50_us": 54.05149981379509,
+        "A_p95_us": 56.90430048853159,
+        "E_p50_us": 54.041000083088875,
+        "E_p95_us": 56.959800980985165
+      },
+      {
+        "rank": 7,
+        "node": 58,
+        "device": 7,
+        "A_p50_us": 53.215499967336655,
+        "A_p95_us": 56.71105049550533,
+        "E_p50_us": 53.12750115990639,
+        "E_p95_us": 56.523748859763145
+      },
+      {
+        "rank": 8,
+        "node": 59,
+        "device": 0,
+        "A_p50_us": 51.73050053417683,
+        "A_p95_us": 54.1480490937829,
+        "E_p50_us": 52.01699957251549,
+        "E_p95_us": 53.76780182123184
+      },
+      {
+        "rank": 9,
+        "node": 59,
+        "device": 1,
+        "A_p50_us": 51.34749971330166,
+        "A_p95_us": 53.715249337255955,
+        "E_p50_us": 52.32950113713741,
+        "E_p95_us": 54.54905070364475
+      },
+      {
+        "rank": 10,
+        "node": 59,
+        "device": 2,
+        "A_p50_us": 51.84650048613548,
+        "A_p95_us": 54.07380070537329,
+        "E_p50_us": 52.38750018179417,
+        "E_p95_us": 55.11834844946861
+      },
+      {
+        "rank": 11,
+        "node": 59,
+        "device": 3,
+        "A_p50_us": 51.56249925494194,
+        "A_p95_us": 53.67089956998825,
+        "E_p50_us": 51.84500105679035,
+        "E_p95_us": 53.655799478292465
+      },
+      {
+        "rank": 12,
+        "node": 59,
+        "device": 4,
+        "A_p50_us": 52.17699892818928,
+        "A_p95_us": 54.90255132317543,
+        "E_p50_us": 51.968999207019806,
+        "E_p95_us": 54.299099929630756
+      },
+      {
+        "rank": 13,
+        "node": 59,
+        "device": 5,
+        "A_p50_us": 51.90750025212765,
+        "A_p95_us": 53.793151304125786,
+        "E_p50_us": 51.913000643253326,
+        "E_p95_us": 55.16814887523651
+      },
+      {
+        "rank": 14,
+        "node": 59,
+        "device": 6,
+        "A_p50_us": 53.159499540925026,
+        "A_p95_us": 55.79204838722944,
+        "E_p50_us": 52.160000428557396,
+        "E_p95_us": 54.943449050188065
+      },
+      {
+        "rank": 15,
+        "node": 59,
+        "device": 7,
+        "A_p50_us": 51.92049965262413,
+        "A_p95_us": 55.31510170549154,
+        "E_p50_us": 52.356500178575516,
+        "E_p95_us": 55.93074969947338
+      }
+    ],
+    "performance_cases_launched": 1,
+    "new_profiling_cases": 0,
+    "warmup_aeea_blocks": 10
+  },
+  "correctness": {
+    "warmup_payload_rank_checks": 64,
+    "warmup_hole_rank_checks": 32,
+    "sparse_odd_rows_untouched": true,
+    "payload_mismatch": 0,
+    "payload_nan": 0,
+    "reduced_output_untouched": true,
+    "reduced_output_checked": false,
+    "formal_timing_round_payload_readback": false,
+    "rank_offset_rank_checks": 16,
+    "records_per_rank": [
+      160,
+      160,
+      160,
+      160,
+      160,
+      160,
+      160,
+      160,
+      160,
+      160,
+      160,
+      160,
+      160,
+      160,
+      160,
+      160
+    ],
+    "record_sha256": {
+      "0": "09a7e49cfe9f82a5da5250de34dcaef7f1fb9a1c1f84d828471474436014292e",
+      "1": "e73d3924189e856ba0036d21cb2a3d0d1dff050c99376bda2d3734c29ef5fe51",
+      "2": "228458d184d5562be5be2d2e7d6696079a9f2fd7ccbe5e839f833a7c4d0fdf2c",
+      "3": "1b9453ed2585c57e2ed1ad5f48d8acfd009f78e3bee05ed5769a792c63e83569",
+      "4": "ad5ea93921e45a3a7ae25e5f65cf7f79d582690c21859688bb0e67d2c24cc0b4",
+      "5": "dfccee6e9cd794d5c232d5e5271b92fb02f3e2b551e933855e2d70add68e13ad",
+      "6": "0d2d09dfd3fce81912d27c683a88215da9c2e9b4b80a0708dfe99e21ba00277d",
+      "7": "fed99713c5cdd7cf7bc723b2c994ee57f833bbb774e921d65d9efe24f067ba6e",
+      "8": "d0d036b5854169c1d6b61d5ad8eae86424c932136d7046a9d4c3c5376ae885c2",
+      "9": "93f42a2b6f976a4dfc32fe19371adbe07907c6cd6fcf2a1fe5769433bfd31425",
+      "10": "2e87209d4acfb2e9f96218c633d4fcac0ab9f49457637cb1c59817bf48de741d",
+      "11": "c27cf09b334fbda3f8ef5bd58a67795d11599685ba3e5c61a0c81b77add85c74",
+      "12": "5b5a0cedf3e95ac2ac1c4aaba410c890949ef5bfd6ff9843ae80f2645e3aedbc",
+      "13": "a7a10eb325bac7f4125e5c1c5c2ceb502f52a8eb055351ca1100abafd5f38d85",
+      "14": "c823762c89e386931af9de46222748fedc876536166e39b0b09060d8c6694a3b",
+      "15": "11e90099381fd258fbbb639b2f7b5e387ee4d1faeafdf02d3acb6158edc31991"
+    }
+  },
+  "recovery": {
+    "new_npu_tests": 0,
+    "tests_reexecuted": false,
+    "source_and_generated_recipe_revalidated": true,
+    "all_rank_records_and_identities_revalidated": true,
+    "original_node_results_unchanged": true,
+    "original_controller_failure_preserved": true,
+    "reconstructed_files": [
+      "saved-case-recovery.json",
+      "complete.json",
+      "progress.json"
+    ],
+    "reason": "Original task was cancelled during a user-directed target change. Both node result receipts were already PASS and all 16 complete rank records remained. The controller had exited 1 without its completion markers; the cause of that controller exit is not established by the saved summaries.",
+    "node_ranks": [
+      8,
+      8
+    ],
+    "node_hole_rank_checks": [
+      16,
+      16
+    ]
+  },
+  "previous_sparse_ABBA_reference": {
+    "result": "2026-12-17-pod3-pushonly-sparse-abba.json",
+    "task_id": "pod3-sparse-abba-perf1217",
+    "kernel_and_extension_sha256_identical": true,
+    "workspace_bytes_identical": true,
+    "reference_A_p50_us": 56.46649934351444,
+    "current_A_p50_us": 56.171998381614685,
+    "A_p50_change_percent": -0.5215498841324662,
+    "reference_B_p50_us": 60.850998386740685,
+    "current_E_p50_us": 55.94800040125847,
+    "E_versus_prior_B_p50_change_percent": -8.057382977220918,
+    "reference_paired_B_minus_A_p50_us": 4.891499876976013,
+    "current_paired_E_minus_A_p50_us": 0.0032512471079826355,
+    "limitation": "Different process groups, allocation and test times. B was not measured in this AEEA group; this historical comparison does not replace a same-process B/E experiment."
+  },
+  "interpretation": {
+    "conclusion": "In this one batch A and E have similar distributions and no consistent E-minus-A ordering across blocks. This does not establish statistical equivalence, long-term stability or a hardware cause.",
+    "independent_process_groups": 1,
+    "ranks_E_p50_above_A": 11
+  },
+  "green_artifacts": {
+    "root": "D:\\1-code\\261209_mega\\profiling\\1218_pod3_rotate_aeea_ep16",
+    "summary": "perf-summary.json",
+    "raw": "raw\\perf-export01",
+    "server_recipe": "/home/cyj/combine32-compare/pod3rotate1218/ep16/recipe",
+    "server_reports": "/home/cyj/combine32-compare/pod3rotate1218/ep16/reports/perf",
+    "server_source": "/home/cyj/combine32-compare/pushonly1217-sparse433b607"
+  }
+}

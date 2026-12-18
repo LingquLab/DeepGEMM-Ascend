@@ -933,12 +933,40 @@ template <const auto& kWorkspace, bool kLowLatency, bool kRMSNorm, bool kTrace, 
 __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsnorm_type* output,
                                             uint32_t num_tokens, uint64_t active_bank,
                                             CombineReduceState<kWorkspace>& reduce, uint32_t num_routed_m_blocks,
-                                            const layout::Weights& weights, uint32_t core_idx, __gm__ rmsnorm_type* rms_weight,
+                                            const layout::Weights& weights, uint32_t core_idx, uint32_t rank_idx,
+                                            __gm__ rmsnorm_type* rms_weight,
                                             float rms_eps, PhaseTrace<kTrace>& trace) {
     constexpr auto& kConfig = kWorkspace.config;
 
     constexpr uint32_t FRAC_K = get_frac_k<uint8_t>();
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, kNumL1AStages * L0ASizeBytes);
+
+#if DEEP_GEMM_DISPATCH_TILEXR
+    // Independent observations on AIV0. Never spin on Ready (an empty source
+    // can legitimately skip batch zero). Stop probing a peer after a hit.
+    uint32_t samples = 0, observed = 0;
+    uint64_t probe_epoch = 0;
+    if constexpr ((kTrace || PhaseTrace<kTrace>::kTimer) && kRunDispatch)
+        probe_epoch = asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1;
+    const auto probe_first = [&]() __aicore__ {
+        if constexpr ((kTrace || PhaseTrace<kTrace>::kTimer) && kRunDispatch) {
+            if (samples >= 16) return;
+            constexpr uint32_t ranks = kConfig.num_ranks;
+            const uint32_t batches = layout::dispatch_plan(kConfig, num_tokens).count();
+            for (uint32_t step = core_idx; step < layout::dispatch_remote_peer_count(ranks); step += kNumAICores) {
+                const uint32_t bit = 1u << (step / kNumAICores);
+                if (observed & bit) continue;
+                const uint32_t peer = layout::dispatch_rotated_peer(step, rank_idx, ranks);
+                const auto before = trace.now();
+                const auto hit = asc_load_dev(kWorkspace.dispatch_chunk_ready.get_ptr(buffer, peer * batches)) == probe_epoch;
+                trace.end(PhaseEvent::DispatchReadyProbe, before, 0, peer, hit, samples);
+                if (hit) observed |= bit;
+            }
+            ++samples;
+        }
+    };
+    probe_first();
+#endif
 
     // Weight staging; final reduction reuses UB after MTE3 drains
     constexpr ub_ptr<uint8_t> ub_fp4(1, L0BSizeBytes / 2);
@@ -992,6 +1020,10 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
             // valid_k remains a multiple of MAD_K, including the final K block
             const uint32_t valid_k = min(BLOCK_K, num_k - k_idx);
 
+#if DEEP_GEMM_DISPATCH_TILEXR
+            if constexpr (kTrace && kRunDispatch)
+                if ((k_idx & 3u) == 0) probe_first();
+#endif
             // Load packed FP4
             wait<PIPE_V, PIPE_MTE2>(kFP4Empty, fp4_stage_idx);
             copy_gm_to_ub(ub_fp4[fp4_stage_idx],
@@ -1032,7 +1064,7 @@ __aicore__ inline void aiv0_weight_pipeline(__gm__ uint8_t* buffer, __gm__ rmsno
 }
 
 // AIC: shared and routed GEMMs
-template <const auto& kWorkspace, bool kLowLatency, bool kTrace>
+template <const auto& kWorkspace, bool kLowLatency, bool kTrace, bool kSharedProbe = false>
 __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx,
                                          const layout::Weights& weights, uint32_t core_idx, PhaseTrace<kTrace>& trace) {
     constexpr auto& kConfig = kWorkspace.config;
@@ -1086,6 +1118,10 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
         if (block_phase == sched::BlockPhase::kDone)
             break;
         if (block_phase == sched::BlockPhase::kNone) {
+            if constexpr (kSharedProbe) {
+                asc_sync_pipe(PIPE_ALL);
+                return;
+            }
             // Consume metadata before routed L1B reuses the same intra-block event
             const uint64_t metadata_wait_begin = trace.now();
             wait_intra_block<PIPE_S, 0>(kMetadataFull);
@@ -1409,6 +1445,14 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
             const uint32_t dirty_tokens = (same_pitch or num_tokens == 0) ? num_tokens : kWorkspace.combine_geometry.tokens;
             asc_store_dev(&retired->prev_tokens, uint64_t{kSentinel ? dirty_tokens : 0u});
         }
+#if DEEP_GEMM_DISPATCH_TILEXR && DG_DISPATCH_RETIRE_MODE == 2 && DEEP_GEMM_TILEXR_OP_MODE == 0
+        // 本轮所有有效返回行均已消费，下一轮可复用每个目的端属于本 rank 的独占区。
+        const auto reuse = reinterpret_cast<__gm__ layout::DispatchReuse*>(retired + 1);
+        asc_store_dev(&reuse->inbox_offset, uint64_t{kWorkspace.dispatch_expert_inbox.offset});
+        asc_store_dev(&reuse->peer_bytes, uint64_t{kWorkspace.dispatch_expert_peer_bytes});
+        asc_store_dev(&reuse->packets, uint64_t{kWorkspace.dispatch_packets_per_source});
+        asc_store_dev(&reuse->epoch, epoch);
+#endif
         asc_store_dev(&retired->epoch, epoch);
     }
     asc_sync_data_barrier(DSB_DDR);
@@ -2184,6 +2228,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     const uint32_t num_shared_m_blocks = kHasSharedExperts ? ceil_div(num_tokens, BLOCK_M) : 0;
 
+#if DEEP_GEMM_DISPATCH_TILEXR
+    const auto setup_begin = trace.now();
+    // The independent offset DMA overlaps queue binding and peer-cache setup.
+    copy_gm_to_ub(ub_offsets.template ptr<uint8_t>(), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, kConfig.num_ranks * sizeof(int64_t), kConfig.num_ranks * sizeof(int64_t));
+    notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
+#endif
     notify_intra_block<PIPE_MTE3, 1, kNumEpilogueStages>(kLinear1Empty);
     notify_intra_block<PIPE_S, 1, kNumEpilogueStages>(kLinear2Empty);
     notify<PIPE_V, PIPE_MTE2>(kTopkEmpty);
@@ -2197,47 +2247,66 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     static_assert(kLowLatency);
     constexpr uint32_t state_addr = aligned(ub_push_token.offset(num_push_stages), uint32_t{32});
     constexpr uint32_t wqe_addr = aligned(state_addr + uint32_t{sizeof(tilexr_combine::State)}, uint32_t{64});
-    static_assert(wqe_addr + (tilexr_combine::kBatchRows + 1) * tilexr_combine::kWqeBytes <= kPushUBEnd);
-    auto jetty_state = reinterpret_cast<__ubuf__ tilexr_combine::State*>(uint64_t{state_addr});
-    tilexr_combine::Jetty jetty(jetty_state, reinterpret_cast<__ubuf__ uint8_t*>(uint64_t{wqe_addr}),
+    constexpr uint32_t job_addr = aligned(wqe_addr + tilexr_combine::kBatchRows * tilexr_combine::kWqeBytes, uint32_t{64});
+    constexpr uint32_t fast_wqe_ub_end = job_addr + tilexr_combine::kBatchRows * uint32_t{sizeof(DispatchRange)};
+    static_assert(fast_wqe_ub_end + 8192 <= kPushUBEnd);
+    // Declare a UB array spanning fast_wqe_ub_end so dav-3510 SIMT LDS/STS bounds cover state/wqe/ranges.
+    alignas(64) __ubuf__ uint8_t ub_fast_wqe_window[fast_wqe_ub_end];
+    auto storage = reinterpret_cast<__ubuf__ tilexr_combine::State*>(ub_fast_wqe_window + state_addr);
+    auto dispatch_ranges = reinterpret_cast<__ubuf__ DispatchRange*>(ub_fast_wqe_window + job_addr);
+    auto jetty_state = &storage->network;
+    tilexr_combine::Jetty jetty(storage, ub_fast_wqe_window + wqe_addr,
         reinterpret_cast<__gm__ TileXRChannel*>(sym_buffer.dispatch_batched_write_channels), rank_idx, core_idx,
-#if DEEP_GEMM_COMBINE_TILEXR
+#ifdef DEEP_GEMM_COMBINE_URMA_PORT_MODE
         kConfig.num_ranks, DEEP_GEMM_COMBINE_URMA_PORT_MODE);
 #else
-        kConfig.num_ranks, 6);
+        kConfig.num_ranks, 8);
 #endif
     const uint32_t batch_rows = num_tokens > 256 ? 32u : tilexr_combine::kBatchRows;
     const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
-    uint32_t initial_urma_head = jetty_state->head;
-    uint32_t num_nop_wqes = 0;
-    bool has_unsignaled = false;
-    DispatchCursor dispatch{core_idx};
-    const auto retire_urma = [&]() __aicore__ {
-        comm::wait_until([&]() __aicore__ { return jetty.poll() == jetty_state->completions; },
-                         [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+    tilexr_combine::Jetty mesh(storage, jetty,
+        reinterpret_cast<__gm__ TileXRChannel*>(sym_buffer.dispatch_batched_write_channels),
+        rank_idx, layout::fullmesh_peer(core_idx, rank_idx, kConfig.num_ranks));
+    uint32_t initial_urma_head = jetty_state->head + mesh.state->head;
+    DispatchCursor dispatch{};
+    const auto dispatch_plan = layout::dispatch_plan(kConfig, num_tokens);
+#if DG_DISPATCH_RETIRE_MODE == 2 && DEEP_GEMM_TILEXR_OP_MODE == 0
+    // 同一通信域按序调用。首轮、上轮裁剪或源分区变动时沿用原远端退休检查。
+    const auto reuse = reinterpret_cast<__gm__ layout::DispatchReuse*>(kWorkspace.retired.get_ptr(buffer) + 1);
+    if (current_epoch > 1 and asc_load_dev(&reuse->epoch) == current_epoch - 1 and
+        asc_load_dev(&reuse->inbox_offset) == kWorkspace.dispatch_expert_inbox.offset and
+        asc_load_dev(&reuse->peer_bytes) == kWorkspace.dispatch_expert_peer_bytes and
+        asc_load_dev(&reuse->packets) == kWorkspace.dispatch_packets_per_source)
+        dispatch.retired_mask = ~uint64_t{0};
+#endif
+    const auto retire_queue = [&](tilexr_combine::Jetty& queue) __aicore__ {
+        auto jetty_state = queue.state;
+        comm::wait_until([&]() __aicore__ { return queue.poll() == jetty_state->completions; },
+                         [&]() __aicore__ {
+                             __asc_aicore::printf("MegaMoE retire_urma timeout: rank=%u core=%u head=%u chd=%u comp=%u cmpd=%u\n",
+                                                   rank_idx, core_idx, jetty_state->head, jetty_state->committed_head,
+                                                   jetty_state->completions, jetty_state->completed);
+                             comm::print_local_timeout(rank_idx);
+                         });
         jetty_state->start_head = jetty_state->head;
     };
-    const auto submit_urma = [&](bool signal = false) __aicore__ {
-        if (jetty.num_written_wqes == 0 and (not signal or not has_unsignaled)) return;
-        if (signal) {
-            // Single-batch Combine reuses last WRITE for CQE; multi-batch unsignaled windows append one fencing NOP.
-            if (jetty.num_written_wqes > 0 and not has_unsignaled) {
-                jetty.checkpoint_last_write();
-            } else {
-                if (jetty.num_written_wqes == 0)
-                    jetty.begin_stage(jetty_state->head);
-                jetty_state->head = jetty.append_checkpoint_nop(jetty_state->head);
-                ++num_nop_wqes;
-            }
-            has_unsignaled = false;
-        } else {
-            has_unsignaled = true;
-        }
+    const auto retire_urma = [&]() __aicore__ {
+        retire_queue(jetty);
+        if (mesh.mesh_peer != ~0u) retire_queue(mesh);
+    };
+    const auto submit_queue = [&](tilexr_combine::Jetty& jetty) __aicore__ {
+        if (jetty.num_written_wqes == 0) return;
+        jetty.checkpoint_last_write();
         jetty.flush_stage();
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
         wait<PIPE_MTE3, PIPE_S>(kCommDone);
+        const auto begin = trace.now();
+        const auto previous = jetty.state->committed_head;
         jetty.commit();
+        trace.end(PhaseEvent::CombineDoorbell, begin, previous, jetty.state->committed_head,
+                  jetty.state->committed_head - previous, jetty.route_tag());
     };
+    const auto submit_urma = [&]() __aicore__ { submit_queue(jetty); };
 #endif
 
     uint32_t num_routed_m_blocks = 0;  // Routed pool only; shared blocks are separate
@@ -2249,13 +2318,22 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     if constexpr (kLowLatency and not kSentinel)
         ub_ready_sentinel.ptr()[0] = ~uint64_t{0};
     asc_sync_data_barrier(DSB_UB);
+#if !DEEP_GEMM_DISPATCH_TILEXR
     copy_gm_to_ub(ub_offsets.template ptr<uint8_t>(), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, kConfig.num_ranks * sizeof(int64_t), kConfig.num_ranks * sizeof(int64_t));
     notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
+#endif
     wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
 
+#if DEEP_GEMM_DISPATCH_TILEXR
+    static_assert(kSentinel);
+    const uint64_t dispatch_epoch = current_epoch;
+    if constexpr (kRunDispatch && (kTrace || PhaseTrace<kTrace>::kTimer))
+        trace.end(PhaseEvent::DispatchSetup, setup_begin, core_idx, kConfig.num_ranks, mesh.mesh_peer);
+#else
     uint64_t dispatch_epoch = 0;
     if constexpr (kWorkspace.dispatch_urma_write_batched)
         dispatch_epoch = asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1;
+#endif
     const auto publish_block_progress = [&](layout::ProgressStage stage, uint32_t slot_idx) __aicore__ {
         const auto progress = kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(stage, slot_idx, core_idx % layout::kNumProgressShards, kWorkspace.num_max_progress_blocks));
         // FIX has retired; only the other stages need to follow MTE3 stores.
@@ -2302,6 +2380,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         uint64_t grouped_segment_offsets[2]{};
     };
     DispatchPullState pull{.m_idx_in_block = core_idx};
+#if DEEP_GEMM_DISPATCH_TILEXR
+    uint32_t hit_batch = ~0u, recv_block = ~0u;
+    uint64_t record_miss = 0;
+    uint64_t hit_sources = 0;
+    uint32_t uniform_prefix = 0;
+#endif
 
     struct DispatchPullRound {
         uint32_t rows = 0;
@@ -2316,6 +2400,15 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if (metadata_ready) pull.pool_block_idx = num_routed_m_blocks;
             return round;
         }
+#if DEEP_GEMM_DISPATCH_TILEXR
+        if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
+            if (recv_block != pull.pool_block_idx) {
+                recv_block = pull.pool_block_idx;
+                const auto now = trace.now();
+                trace.record(PhaseEvent::DispatchRecvBegin, now, now, recv_block);
+            }
+        }
+#endif
         // Keep the current block's prefix across retries before its first row arrives.
         if (pull.m_idx_in_block == core_idx and (not kPeerOwner or pull.valid_m == 0)) {
             // Reuse input rows after all Linear1 N-blocks finish
@@ -2325,6 +2418,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                                                         kConfig.get_num_linear1_n_blocks()))
                 return round;
 
+#if DEEP_GEMM_DISPATCH_TILEXR
+            const uint64_t setup_start = trace.now();
+#endif
             uint32_t expert_m_begin;
             // 包含本次成功游标查询和后续初始化；未就绪的查询不形成虚假接收块。
             const uint64_t block_begin = trace.now();
@@ -2333,6 +2429,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 return round;
             pull.block_begin = block_begin;
             pull.expert_m_begin = expert_m_begin;
+#if DEEP_GEMM_DISPATCH_TILEXR
+            if constexpr (kBalancedSourceRows && kPeerOwner && kConfig.num_ranks == 32 && kNumAICores == 32) {
+                if (!dispatch_plan.stripe_rows && pull.expert.num_expert_tokens <= 2 * kNumAICores)
+                    pull.m_idx_in_block = layout::dispatch_pull_lane(core_idx, rank_idx, pull.expert.local_expert_idx);
+            }
+#endif
             if (expert_m_begin == 0) {
                 pull.src_m_end = kWorkspace.expert_src_m_end.get_ptr(buffer, pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
                 // Invalidate only this ready prefix row.
@@ -2369,12 +2471,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     pull.contiguous = kCanContiguousRecv and pull.src_m_stride == 0 and
                         pull.expert.num_expert_tokens == BLOCK_M and pull.valid_m == BLOCK_M;
                     if (pull.contiguous) {
-                        // 每核只维护自身两个来源的历史packet前缀；通用路径的完整缓存保持独立。
+                        // 每核只维护自身两个来源的历史行前缀（V3-B 按行步长连续排布）；通用路径的完整缓存保持独立。
                         while (pull.grouped_prefix_experts < pull.expert.local_expert_idx) {
                             for (uint32_t group = 0; group < 2; ++group) {
                                 const uint32_t rows = asc_load_dev(kWorkspace.expert_recv_stats.get_ptr(
                                     buffer, (2 * core_idx + group) * local_experts + pull.grouped_prefix_experts));
-                                pull.grouped_segment_offsets[group] += layout::dispatch_chunk_count(rows);
+                                pull.grouped_segment_offsets[group] += rows;
                             }
                             ++pull.grouped_prefix_experts;
                         }
@@ -2385,7 +2487,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                             const uint32_t rows = asc_load_dev(kWorkspace.expert_recv_stats.get_ptr(
                                 buffer, source * local_experts + pull.segment_prefix_experts));
 #if DEEP_GEMM_DISPATCH_TILEXR
-                            pull.segment_offsets[source] += layout::dispatch_chunk_count(rows);
+                            pull.segment_offsets[source] += rows;
 #else
                             if constexpr (kWorkspace.dispatch_urma_prioritize_epilogue)
                                 pull.segment_offsets[source] += layout::dispatch_expert_chunks_bytes(
@@ -2399,6 +2501,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     }
                 }
             }
+#if DEEP_GEMM_DISPATCH_TILEXR
+            if constexpr (kTrace || PhaseTrace<kTrace>::kTimer)
+                trace.end(PhaseEvent::DispatchPullSetup, setup_start, pull.pool_block_idx,
+                          pull.expert.local_expert_idx, pull.m_idx_in_block, pull.valid_m);
+#endif
             if constexpr (not kBalancedSourceRows) {
                 pull.src_m_idx = static_cast<uint64_t>(expert_m_begin + core_idx) * pull.src_m_stride % pull.expert.num_expert_tokens;
                 if (pull.src_rank_idx != 0 and pull.src_m_idx < pull.src_m_end[pull.src_rank_idx - 1])
@@ -2419,10 +2526,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         active_bank * layout::kFastSrcMetadataBankElems + kConfig.get_src_metadata_idx(
                             pull.expert.local_expert_idx, source, row % 4, layout::kNumFastSrcSlotsPerExpert));
                 }
-                uint64_t packets[2];
+                // V3-B 消费批次 Ready：EP64 BS256 均衡块每来源 4 行全部落在同一 batch 内。
+                const uint32_t ready_batch = dispatch_plan.batch(pull.expert.local_expert_idx, 0);
+                uint64_t ready_slots[2];
                 for (uint32_t group = 0; group < 2; ++group) {
                     const uint32_t source = 2 * core_idx + group;
-                    packets[group] = source * kWorkspace.dispatch_packets_per_source + pull.grouped_segment_offsets[group];
+                    ready_slots[group] = static_cast<uint64_t>(source) * dispatch_plan.count() + ready_batch;
                 }
                 constexpr uint64_t record_stride = (kConfig.get_src_metadata_idx(0, 1, 0,
                     layout::kNumFastSrcSlotsPerExpert) - kConfig.get_src_metadata_idx(0, 0, 0,
@@ -2432,8 +2541,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 copy_gm_to_ub(ub_recv_metadata, reinterpret_cast<__gm__ uint8_t*>(records[0]), 2, 4 * sizeof(uint64_t),
                     record_stride, 4 * sizeof(uint64_t), asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
                 copy_gm_to_ub(ub_recv_ready, reinterpret_cast<__gm__ uint8_t*>(
-                    kWorkspace.dispatch_chunk_ready.get_ptr(buffer, packets[0])),
-                    2, sizeof(uint64_t), (packets[1] - packets[0]) * kL2SectorBytes,
+                    kWorkspace.dispatch_chunk_ready.get_ptr(buffer, ready_slots[0])),
+                    2, sizeof(uint64_t), (ready_slots[1] - ready_slots[0]) * kL2SectorBytes,
                     kNumUBAlignmentBytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
                 notify<PIPE_MTE2, PIPE_S>(kRecvCheckFull);
                 wait<PIPE_MTE2, PIPE_S>(kRecvCheckFull);
@@ -2444,12 +2553,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     metadata[row] &= ~uint64_t{layout::kRecordArrivalBit};
                 }
                 for (uint32_t group = 0; group < 2; ++group) {
+                    const uint32_t source = 2 * core_idx + group;
                     const uint64_t ready = *reinterpret_cast<__ubuf__ volatile uint64_t*>(ub_recv_ready[group].ptr());
-                    if (jetty.has_peer(2 * core_idx + group) and ready != dispatch_epoch)
+                    if (source != rank_idx and ready != dispatch_epoch)
                         return round;
                 }
                 asc_sync_data_barrier(DSB_DDR);
                 const uint64_t bulk_begin = trace.now();
+                constexpr uint64_t row_stride = layout::dispatch_zc_row_stride(kConfig.hidden);
                 if constexpr (DEEP_GEMM_DISPATCH_CHUNK_RECV) {
                     // The two-row sender already reserves four contiguous UB rows.
                     // Borrow all receive credits, as that sender does, before using
@@ -2460,19 +2571,19 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         if (group != 0)
                             wait<PIPE_MTE3, PIPE_MTE2>(kPullEmpty);
                         const uint32_t source = 2 * core_idx + group;
-                        if (jetty.has_peer(source)) {
-                            const auto packet = kWorkspace.dispatch_expert_inbox.get_ptr(
-                                buffer, packets[group] * kWorkspace.dispatch_packet_bytes);
-                            copy_gm_to_ub(ub_pull_token, reinterpret_cast<__gm__ float8_e4m3_t*>(packet),
-                                4, kConfig.hidden, kConfig.hidden, kConfig.hidden,
+                        if (source != rank_idx) {
+                            const auto base = kWorkspace.dispatch_expert_inbox.get_ptr(
+                                buffer, static_cast<uint64_t>(source) * kWorkspace.dispatch_expert_peer_bytes +
+                                pull.grouped_segment_offsets[group] * row_stride);
+                            copy_gm_to_ub(ub_pull_token, reinterpret_cast<__gm__ float8_e4m3_t*>(base),
+                                4, kConfig.hidden, row_stride, kConfig.hidden,
                                 asc_load_l2_cache_mode::NOTALLOC_DROP);
-                            copy_gm_to_ub(ub_pull_sf, reinterpret_cast<__gm__ int16_t*>(
-                                packet + layout::dispatch_zc_sf_offset(kConfig.hidden)),
+                            copy_gm_to_ub(ub_pull_sf, reinterpret_cast<__gm__ int16_t*>(base + kConfig.hidden),
                                 4, kConfig.num_input_sf_pairs * sizeof(int16_t),
-                                layout::dispatch_zc_sf_stride(kConfig.hidden), ub_pull_sf.shape_n * sizeof(int16_t),
+                                row_stride, ub_pull_sf.shape_n * sizeof(int16_t),
                                 asc_load_l2_cache_mode::NOTALLOC_DROP);
                         } else {
-                            // Mapped source tokens follow route indices, so their
+                            // Self-rank tokens follow route indices, so their
                             // input loads remain separate even though stores batch.
                             const auto peer_base = layout::SymBuffer::map(buffer, source, ub_offsets.ptr());
                             for (uint32_t row = 0; row < 4; ++row) {
@@ -2507,15 +2618,15 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         __gm__ float8_e4m3_t* token_src;
                         __gm__ int16_t* scale_src;
                         auto cache = asc_load_l2_cache_mode::NOTALLOC_KEEP;
-                        if (jetty.has_peer(source)) {
-                            auto base = kWorkspace.dispatch_expert_inbox.get_ptr(buffer, packets[group] * kWorkspace.dispatch_packet_bytes);
-                            token_src = reinterpret_cast<__gm__ float8_e4m3_t*>(base +
-                                (row % 4) * kConfig.hidden);
-                            scale_src = reinterpret_cast<__gm__ int16_t*>(base + layout::dispatch_zc_sf_offset(kConfig.hidden) +
-                                (row % 4) * layout::dispatch_zc_sf_stride(kConfig.hidden));
+                        if (source != rank_idx) {
+                            auto base = kWorkspace.dispatch_expert_inbox.get_ptr(
+                                buffer, static_cast<uint64_t>(source) * kWorkspace.dispatch_expert_peer_bytes +
+                                (pull.grouped_segment_offsets[group] + (row % 4)) * row_stride);
+                            token_src = reinterpret_cast<__gm__ float8_e4m3_t*>(base);
+                            scale_src = reinterpret_cast<__gm__ int16_t*>(base + kConfig.hidden);
                             cache = asc_load_l2_cache_mode::NOTALLOC_DROP;
                         } else {
-                            // Intra-host peers use mapped MTE addresses; only the self offset is zero.
+                            // Self-rank tokens read directly from local input activations.
                             const auto peer_base = layout::SymBuffer::map(buffer, source, ub_offsets.ptr());
                             const uint32_t token = static_cast<uint32_t>(metadata[row]) / kConfig.num_topk;
                             token_src = kWorkspace.input.acts.data.get_ptr(peer_base, uint64_t{token} * kConfig.hidden);
@@ -2564,11 +2675,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 const uint32_t row = pull.expert_m_begin + m_idx_in_block;
 #if DEEP_GEMM_DISPATCH_TILEXR
                 const uint32_t total = pull.expert.num_expert_tokens;
-                uint32_t idx = pull.src_m_stride == 0 ? layout::dispatch_stripe_source(row, total, kConfig.num_ranks)
-                    : static_cast<uint64_t>(row) * pull.src_m_stride % total;
-                src_rank_idx = 0;
-                while (idx >= pull.src_m_end[src_rank_idx]) ++src_rank_idx;
-                src_slot_idx = idx - (src_rank_idx ? pull.src_m_end[src_rank_idx - 1] : 0);
+                if (pull.src_m_stride == 0) {
+                    const auto src = layout::dispatch_stripe_location(row, total, kConfig.num_ranks);
+                    src_rank_idx = src.rank;
+                    src_slot_idx = src.slot;
+                } else {
+                    const uint32_t idx = static_cast<uint64_t>(row) * pull.src_m_stride % total;
+                    src_rank_idx = 0;
+                    while (idx >= pull.src_m_end[src_rank_idx]) ++src_rank_idx;
+                    src_slot_idx = idx - (src_rank_idx ? pull.src_m_end[src_rank_idx - 1] : 0);
+                }
             } else {
 #else
                 const auto source = pull.uniform_src_counts
@@ -2617,8 +2733,22 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     record_begin = trace.now();
                 if constexpr (kPeerOwner) {
                     token_metadata = asc_load_dev(metadata_ptr);
-                    if ((token_metadata & layout::kRecordArrivalBit) == 0)
+                    if ((token_metadata & layout::kRecordArrivalBit) == 0) {
+#if DEEP_GEMM_DISPATCH_TILEXR
+                        if constexpr (kTrace || PhaseTrace<kTrace>::kTimer)
+                            if (!record_miss) record_miss = trace.now();
+#endif
                         return round;
+                    }
+#if DEEP_GEMM_DISPATCH_TILEXR
+                    if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
+                        if (record_miss) {
+                            trace.end(PhaseEvent::DispatchRecordRetry, record_miss, pull.pool_block_idx,
+                                      src_rank_idx, src_slot_idx);
+                            record_miss = 0;
+                        }
+                    }
+#endif
                     if (trace_first_wave)
                         record_end = trace.now();
                 } else {
@@ -2649,24 +2779,39 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             auto scale_cache = kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
 #if DEEP_GEMM_DISPATCH_TILEXR
             constexpr bool first_block_mte = false, remote_input = false;
-            if (jetty.has_peer(src_rank_idx)) {
-                const uint64_t packet = src_rank_idx * kWorkspace.dispatch_packets_per_source +
-                    pull.segment_offsets[src_rank_idx] + src_slot_idx / layout::kDispatchChunkRows;
-                if (asc_load_dev(kWorkspace.dispatch_chunk_ready.get_ptr(buffer, packet)) != dispatch_epoch) {
-                    if (!pull.inbox_wait_begin) pull.inbox_wait_begin = trace.now();
-                    return round;
+            uint32_t ready_kind = 0;  // self, first hit, reused, hit after miss
+            if (src_rank_idx != rank_idx) {
+                const uint32_t batch = dispatch_plan.batch(pull.expert.local_expert_idx, src_slot_idx);
+                const uint32_t ready_slot = src_rank_idx * dispatch_plan.count() + batch;
+                // Ready covers all rows from the same source in this batch.
+                if (hit_batch != batch) {
+                    hit_batch = batch;
+                    hit_sources = 0;
                 }
-                asc_sync_data_barrier(DSB_DDR);
-                if (pull.inbox_wait_begin) {
-                    trace.end(PhaseEvent::DispatchWriteInboxWait, pull.inbox_wait_begin,
-                              pull.pool_block_idx, src_rank_idx, packet);
-                    pull.inbox_wait_begin = 0;
+                const uint64_t source_bit = 1ULL << src_rank_idx;
+                if constexpr (kTrace || PhaseTrace<kTrace>::kTimer)
+                    ready_kind = (hit_sources & source_bit) ? 2u : (pull.inbox_wait_begin ? 3u : 1u);
+                if (!(hit_sources & source_bit)) {
+                    if (asc_load_dev(kWorkspace.dispatch_chunk_ready.get_ptr(buffer, ready_slot)) != dispatch_epoch) {
+                        if (!pull.inbox_wait_begin) pull.inbox_wait_begin = trace.now();
+                        return round;
+                    }
+                    asc_sync_data_barrier(DSB_DDR);
+                    hit_sources |= source_bit;
+                    if (pull.inbox_wait_begin) {
+                        trace.end(PhaseEvent::DispatchWriteInboxWait, pull.inbox_wait_begin,
+                                  pull.pool_block_idx, src_rank_idx, ready_slot);
+                        pull.inbox_wait_begin = 0;
+                    }
+                    if constexpr (kTrace || PhaseTrace<kTrace>::kTimer)
+                        trace.end(PhaseEvent::DispatchReadyHit, pull_begin, pull.pool_block_idx, src_rank_idx, batch, src_slot_idx);
                 }
-                const uint32_t slot = src_slot_idx % layout::kDispatchChunkRows;
-                auto base = kWorkspace.dispatch_expert_inbox.get_ptr(buffer, packet * kWorkspace.dispatch_packet_bytes);
-                token_src = reinterpret_cast<__gm__ float8_e4m3_t*>(base + slot * kConfig.hidden);
-                scale_src = reinterpret_cast<__gm__ int16_t*>(base + layout::dispatch_zc_sf_offset(kConfig.hidden) +
-                                                             slot * layout::dispatch_zc_sf_stride(kConfig.hidden));
+                const uint64_t row_idx = uniform_prefix + pull.segment_offsets[src_rank_idx] + src_slot_idx;
+                auto row_base = kWorkspace.dispatch_expert_inbox.get_ptr(
+                    buffer, uint64_t{src_rank_idx} * kWorkspace.dispatch_expert_peer_bytes +
+                    row_idx * layout::dispatch_zc_row_stride(kConfig.hidden));
+                token_src = reinterpret_cast<__gm__ float8_e4m3_t*>(row_base);
+                scale_src = reinterpret_cast<__gm__ int16_t*>(row_base + kConfig.hidden);
                 token_cache = scale_cache = asc_load_l2_cache_mode::NOTALLOC_DROP;
             }
 #else
@@ -2871,6 +3016,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }
             trace.record(PhaseEvent::DispatchIssue, pull_begin, issue_end,
                          pull.pool_block_idx, pull.expert.local_expert_idx, 1, row_trace);
+#if DEEP_GEMM_DISPATCH_TILEXR
+            if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
+                // Record only short experts to keep the bounded timer stream small.
+                if (!dispatch_plan.stripe_rows && pull.expert.num_expert_tokens <= 2 * kNumAICores) {
+                    const uint64_t info = (uint64_t{ready_kind} << 32) | (uint64_t{src_slot_idx} << 16) | m_idx_in_block;
+                    trace.record(PhaseEvent::DispatchPullRow, pull_begin, pull_begin, pull.pool_block_idx,
+                                 src_rank_idx, dispatch_plan.batch(pull.expert.local_expert_idx, src_slot_idx), info);
+                }
+            }
+#endif
             if (trace_remote_mte) {
                 constexpr uint64_t row_bytes = kConfig.hidden + uint64_t{kConfig.num_input_sf_pairs} * sizeof(int16_t);
                 trace.record(PhaseEvent::DispatchFirstBlockMteRead, mte_begin, issue_end,
@@ -2896,6 +3051,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 trace.end(PhaseEvent::DispatchBlock, pull.block_begin, pull.pool_block_idx,
                           pull.expert.local_expert_idx, owned_rows);
             ++ pull.pool_block_idx;
+#if DEEP_GEMM_DISPATCH_TILEXR
+            if constexpr (kBalancedSourceRows && kWorkspace.dispatch_urma_expert_segments) {
+                // Consume each uniform expert once. Its contribution is identical for
+                // every peer, so the next expert need not reread a full rank vector.
+                if (!pull.src_m_stride && pull.pool_block_idx == pull.expert.pool_block_end) {
+                    uniform_prefix += pull.expert.num_expert_tokens / kConfig.num_ranks;
+                    pull.segment_prefix_experts = pull.expert.local_expert_idx + 1;
+                }
+            }
+#endif
             pull.m_idx_in_block = core_idx;
             if constexpr (kPeerOwner)
                 pull.valid_m = 0;
@@ -3360,11 +3525,17 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         }
         if (push.pool_block_idx == num_routed_m_blocks)
             return;
+#if DEEP_GEMM_DISPATCH_TILEXR && DEEP_GEMM_COMBINE_TILEXR
+        if constexpr (kRunDispatch) {
+            if (!dispatch.done)
+                return;
+        }
+#endif
         if (push.m_idx_in_block == core_idx and not comm::is_block_ready<kWorkspace>(
                 buffer, kRunGmm ? layout::kLinear2Ready : layout::kDispatched, num_shared_m_blocks + push.pool_block_idx,
                 kRunGmm ? kConfig.get_num_linear2_n_blocks() : kNumAICores)) {
 #if DEEP_GEMM_COMBINE_TILEXR
-            if (jetty.num_written_wqes >= overlap_rows) submit_urma(false);
+            if (jetty.num_written_wqes >= overlap_rows) submit_urma();
 #endif
             return;
         }
@@ -3375,8 +3546,44 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         const auto src_metadata_base = kWorkspace.routed.src_metadata.get_ptr(buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M);
         const auto src_block = routed_output + kConfig.get_ring_m_idx(pool_block_idx) * kConfig.hidden;
 
-        const uint64_t push_begin = trace.now();
         const uint32_t push_m_begin = push.m_idx_in_block;
+#if DEEP_GEMM_DISPATCH_TILEXR && DEEP_GEMM_COMBINE_TILEXR
+        // One owner per local peer for the entire launch. Other lanes skip
+        // these rows in the normal cyclic scan, including on sparse blocks.
+        if (push_m_begin == core_idx && mesh.mesh_peer != ~0u && !mesh.cache[mesh.mesh_peer].combine_mte) {
+            const auto begin = trace.now();
+            uint32_t sent = 0;
+            layout::MeshRows rows{0, push.valid_m};
+            if constexpr (kRunDispatch && kBalancedSourceRows) {
+                const auto stride = asc_load_dev(kWorkspace.expert_src_m_stride.get_ptr(
+                    buffer, push.expert.local_expert_idx));
+                rows = layout::mesh_combine_rows(mesh.mesh_peer, kConfig.num_ranks,
+                                                 push.expert.num_expert_tokens, push.valid_m, stride);
+            }
+            for (uint32_t row = rows.begin; row < rows.end; ++row) {
+                const auto meta = asc_load_dev(src_metadata_base + row);
+                if ((meta >> 24) != mesh.mesh_peer) continue;
+                if (!mesh.num_written_wqes) {
+                    submit_urma();
+                    auto s = mesh.state;
+                    if (s->head - s->start_head + batch_rows + 4 >= s->sq_depth ||
+                        s->completions - s->completed + 1 >= s->cq_depth)
+                        retire_queue(mesh);
+                    mesh.begin_stage(s->head);
+                }
+                const uint64_t offset = kWorkspace.combine_input.offset +
+                    (active_bank_elems + uint64_t{meta & 0xffffffu} * kConfig.hidden) * sizeof(bfloat16_t);
+                mesh.state->head = mesh.write_at(mesh.state->head, mesh.mesh_peer, offset,
+                    src_block + row * kConfig.hidden, kConfig.hidden * sizeof(bfloat16_t));
+                ++sent;
+                if (mesh.num_written_wqes == min(batch_rows, mesh.state->sq_depth - 4)) submit_queue(mesh);
+            }
+            submit_queue(mesh);
+            if (sent) trace.end(PhaseEvent::CombineIssue, begin, pool_block_idx, mesh.mesh_peer, sent, 1);
+        }
+        bool delegated = false;
+#endif
+        const uint64_t push_begin = trace.now();
         for (uint32_t step_idx = 0; step_idx < (kLowLatency ? 1u : kNumCommRowsPerStep) and push.m_idx_in_block < push.valid_m; ++ step_idx) {
             const uint32_t m_idx_in_block = push.m_idx_in_block;
             push.m_idx_in_block += kNumAICores;
@@ -3389,20 +3596,24 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
             const uint32_t dst_rank_idx = combine_metadata >> 24;
 #if DEEP_GEMM_COMBINE_TILEXR
-            if (jetty.has_peer(dst_rank_idx)) {
+            if (jetty.has_peer(dst_rank_idx) && !jetty.cache[dst_rank_idx].combine_mte) {
+#if DEEP_GEMM_DISPATCH_TILEXR
+                if (dst_rank_idx / 8 == rank_idx / 8) {
+                    delegated = true;
+                    continue;
+                }
+#endif
                 if (jetty.num_written_wqes == 0) {
                     if (jetty_state->head - jetty_state->start_head + batch_rows + 4 >= jetty_state->sq_depth or
-                        jetty_state->completions - jetty_state->completed + 1 >= jetty_state->cq_depth) {
-                        submit_urma(true);
+                        jetty_state->completions - jetty_state->completed + batch_rows >= jetty_state->cq_depth)
                         retire_urma();
-                    }
                     jetty.begin_stage(jetty_state->head);
                 }
                 const uint64_t dst_offset = kWorkspace.combine_input.offset +
                     (active_bank_elems + uint64_t{combine_m_idx} * kConfig.hidden) * sizeof(bfloat16_t);
                 jetty_state->head = jetty.write_at(jetty_state->head, dst_rank_idx, dst_offset, src,
                                                   kConfig.hidden * sizeof(bfloat16_t));
-                if (jetty.num_written_wqes == min(batch_rows, jetty_state->sq_depth - 4)) submit_urma(false);
+                if (jetty.num_written_wqes == min(batch_rows, jetty_state->sq_depth - 4)) submit_urma();
                 continue;
             }
 #endif
@@ -3422,7 +3633,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                           kConfig.hidden * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
             asc_unlock(PIPE_MTE3, stage_idx);
         }
-        if ((kTrace or PhaseTrace<kTrace>::kTimer) and push.m_idx_in_block != push_m_begin)
+        if ((kTrace or PhaseTrace<kTrace>::kTimer) and push.m_idx_in_block != push_m_begin
+#if DEEP_GEMM_DISPATCH_TILEXR && DEEP_GEMM_COMBINE_TILEXR
+            && !delegated
+#endif
+        )
             trace.end(PhaseEvent::CombineIssue, push_begin, pool_block_idx, push.expert.local_expert_idx,
                       (push.m_idx_in_block - push_m_begin) / kNumAICores);
 
@@ -3435,7 +3650,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 (push.pool_block_idx % kNumCompletionMBlocks == 0 or (not kLowLatency and push.pool_block_idx == num_routed_m_blocks))) {
                 const uint64_t sync_begin = trace.now();
 #if DEEP_GEMM_COMBINE_TILEXR
-                submit_urma(true);
+                submit_urma();
                 retire_urma();
 #endif
                 publish_block_progress(layout::kCombineSent, num_shared_m_blocks + push.pool_block_idx - 1);
@@ -3472,14 +3687,17 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #if DEEP_GEMM_DISPATCH_TILEXR
         if constexpr (kRunDispatch) {
             if (!dispatch.done) {
-                if (kHasSharedExperts and !dispatch.prefix and
-                    (epi.phase == sched::BlockPhase::kNone or epi.phase == sched::BlockPhase::kSharedLinear1) and
-                    asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms)
-                    advance_epilogue(false);
-                advance_fast_dispatch<kWorkspace>(dispatch, jetty, buffer, ub_offsets.ptr(),
-                                                  rank_idx, core_idx, dispatch_epoch, retire_urma, trace);
-                if (!dispatch.done) return false;
-                initial_urma_head = jetty_state->head;
+                advance_fast_dispatch<kWorkspace>(dispatch, jetty, mesh, dispatch_ranges, reinterpret_cast<__ubuf__ uint32_t*>(ub_push_token.ptr()),
+                                                  buffer, ub_offsets.ptr(),
+                                                  rank_idx, core_idx, dispatch_plan, dispatch_epoch, retire_queue, trace);
+                if (!dispatch.done) {
+                    // Only Pull uses disjoint UB here. Never run Combine until all
+                    // outbound batches have released the SQ and push scratch.
+                    if (dispatch.batch && pull.pool_block_idx < num_first_wave_blocks)
+                        advance_dispatch_pull();
+                    return false;
+                }
+                initial_urma_head = jetty_state->head + mesh.state->head;
             }
         }
 #endif
@@ -3487,7 +3705,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
         const bool pull_finished = metadata_ready and pull.pool_block_idx == num_routed_m_blocks;
 #if DEEP_GEMM_DISPATCH_TILEXR
-        constexpr bool packing_finished = true;
+        const bool packing_finished = not kRunDispatch or dispatch.done;
 #else
         const bool packing_finished = pending_priority_peers == 0;
 #endif
@@ -3502,6 +3720,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         if ((not priority_owner or not epilogue_progressed) and not pull_finished and
             (metadata_ready or priority_owner or (kLowLatency and pull.pool_block_idx < num_first_wave_blocks)))
             pull_round = advance_dispatch_pull();
+#if DEEP_GEMM_DISPATCH_TILEXR
+        // At most one extra block per turn. Keep per-block completion and
+        // recheck the actual source/batch for sparse or multi-block experts.
+        if constexpr (kRunDispatch) {
+            if (!dispatch_plan.stripe_rows && pull.pool_block_idx != prev_pull_blk &&
+                pull.expert.num_expert_tokens <= 2 * kNumAICores && !(pull.expert.local_expert_idx & 1u) &&
+                pull.pool_block_idx < (metadata_ready ? num_routed_m_blocks : num_first_wave_blocks))
+                advance_dispatch_pull();
+        }
+#endif
         const bool pull_progressed = pull.pool_block_idx != prev_pull_blk or pull.m_idx_in_block != prev_pull_m;
 
 #if DEEP_GEMM_DISPATCH_TILEXR
@@ -3661,7 +3889,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }
         }
         return false;
-    }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+    }, [&]() __aicore__ {
+#if DEEP_GEMM_DISPATCH_TILEXR
+        __asc_aicore::printf("MegaMoE aiv1 timeout: rank=%u core=%u batch=%u done=%u head=%u chd=%u sent=%u batches=%u pblk=%u push=%u nrmb=%u mrdy=%u epi=%u\n",
+                              rank_idx, core_idx, dispatch.batch, static_cast<uint32_t>(dispatch.done),
+                              jetty_state->head, jetty_state->committed_head, dispatch.sent, dispatch_plan.count(),
+                              pull.pool_block_idx, push.pool_block_idx, num_routed_m_blocks,
+                              static_cast<uint32_t>(metadata_ready), static_cast<uint32_t>(epi.phase));
+#endif
+        comm::print_local_timeout(rank_idx);
+    });
 #if DEEP_GEMM_DISPATCH_TILEXR
     const auto drain_begin = trace.now();
 #else
@@ -3696,27 +3933,36 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #endif
     if constexpr (not kRunCombine) {
 #if DEEP_GEMM_DISPATCH_TILEXR
-        submit_urma(true);
+        submit_urma();
         retire_urma();
         jetty.close();
         if constexpr (kRunDispatch)
             trace.end(PhaseEvent::DispatchWriteDeferredDrain, drain_begin, core_idx);
 #if DEEP_GEMM_COMBINE_TILEXR
-        asc_store_dev(sym_buffer.combine_urma_rows + core_idx, jetty_state->committed_head - initial_urma_head - num_nop_wqes);
+        asc_store_dev(sym_buffer.combine_urma_rows + core_idx, jetty_state->committed_head + mesh.state->committed_head - initial_urma_head);
 #endif
 #endif
         comm::wait_until([&]() __aicore__ {
             advance_epilogue(true);
             return epi.phase == sched::BlockPhase::kDone;
-        }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
+        }, [&]() __aicore__ {
+#if DEEP_GEMM_DISPATCH_TILEXR
+        __asc_aicore::printf("MegaMoE aiv1 timeout: rank=%u core=%u batch=%u done=%u head=%u chd=%u sent=%u batches=%u pblk=%u push=%u nrmb=%u mrdy=%u epi=%u\n",
+                              rank_idx, core_idx, dispatch.batch, static_cast<uint32_t>(dispatch.done),
+                              jetty_state->head, jetty_state->committed_head, dispatch.sent, dispatch_plan.count(),
+                              pull.pool_block_idx, push.pool_block_idx, num_routed_m_blocks,
+                              static_cast<uint32_t>(metadata_ready), static_cast<uint32_t>(epi.phase));
+#endif
+        comm::print_local_timeout(rank_idx);
+    });
         return;
     }
 #if DEEP_GEMM_DISPATCH_TILEXR
     if constexpr (kSentinel) {
-        submit_urma(true);
+        submit_urma();
         jetty.close();
 #if DEEP_GEMM_COMBINE_TILEXR
-        asc_store_dev(sym_buffer.combine_urma_rows + core_idx, jetty_state->committed_head - initial_urma_head - num_nop_wqes);
+        asc_store_dev(sym_buffer.combine_urma_rows + core_idx, jetty_state->committed_head + mesh.state->committed_head - initial_urma_head);
 #endif
         // Drain issued shared Linear2 tasks before MTE3 drain so AIV0 leaves the quiet-phase gate immediately.
         while (epi.phase != sched::BlockPhase::kDone and
@@ -3729,26 +3975,27 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         notify<PIPE_MTE3, PIPE_S>(kCommDone);
         wait<PIPE_MTE3, PIPE_S>(kCommDone);
         auto urma_drain = jetty.capture_drain();
+        auto mesh_drain = mesh.capture_drain();
         combine_reduce<kWorkspace, kLowLatency, kRMSNorm, kTrace>(
             buffer, output, num_tokens, rank_idx, 2 * core_idx + 1, active_bank, prev_tokens, reduce, rms_weight, rms_eps, trace,
             [&]() __aicore__ {
                 while (epi.phase != sched::BlockPhase::kDone and
                        (epi.phase == sched::BlockPhase::kNone or asc_load_dev(num_issued_gemms_ptr) > epi.num_completed_gemms))
                     advance_epilogue(true);
-                return epi.phase == sched::BlockPhase::kDone and urma_drain.poll_ready();
+                return epi.phase == sched::BlockPhase::kDone and urma_drain.poll_ready() and mesh_drain.poll_ready();
             });
         if constexpr (kRunDispatch)
             trace.end(PhaseEvent::DispatchWriteDeferredDrain, drain_begin, core_idx);
         asc_sync_data_barrier(DSB_DDR);
         return;
     }
-    submit_urma(true);
+    submit_urma();
     retire_urma();
     jetty.close();
     if constexpr (kRunDispatch)
         trace.end(PhaseEvent::DispatchWriteDeferredDrain, drain_begin, core_idx);
 #if DEEP_GEMM_COMBINE_TILEXR
-    asc_store_dev(sym_buffer.combine_urma_rows + core_idx, jetty_state->committed_head - initial_urma_head - num_nop_wqes);
+    asc_store_dev(sym_buffer.combine_urma_rows + core_idx, jetty_state->committed_head + mesh.state->committed_head - initial_urma_head);
 #endif
 #endif
     if constexpr (kSentinel) {
@@ -3930,7 +4177,7 @@ __aicore__ __forceinline__ void mega_moe_body(__gm__ rmsnorm_type* output, __gm_
 
         if constexpr (kRunGmm)
             aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kTrace, kInterleaveNZ>(
-                buffer, output, num_tokens, active_bank, reduce, num_routed_m_blocks, weights, core_idx, rms_weight, rms_eps, trace);
+                buffer, output, num_tokens, active_bank, reduce, num_routed_m_blocks, weights, core_idx, rank_idx, rms_weight, rms_eps, trace);
         if constexpr (kLowLatency and not kSentinel and kRunCombine) {
             if constexpr (not kRMSNorm)
                 notify<PIPE_MTE3, PIPE_MTE2, final_reduce_stages<kWorkspace, false, rmsnorm_type>()>(kReduceEmpty);

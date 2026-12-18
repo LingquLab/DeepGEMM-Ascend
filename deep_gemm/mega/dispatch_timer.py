@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 
 
-# Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
+# Keep in sync with include/deep_gemm/ep64_dispatch/timer_layout.hpp.
 TIMER_PROTOCOL_VERSION = 5
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
@@ -33,7 +33,36 @@ N_TIMING_COUNT_END = N_TIMING_COUNTER + N_CORE_COUNT * DYNAMIC_ITER_PER_CORE
 MAX_TAGGED_ITER = 256
 TAG_FAMILIES = ('AIV_DISPATCH_WAIT', 'AIV_DISPATCH_ISSUE', 'AIV_DISPATCH_SYNC', 'AIC_GMM1_ISSUE', 'AIV_DISPATCH_BLOCK')
 TAGS_PER_CORE = len(TAG_FAMILIES) * MAX_TAGGED_ITER
-TOTAL_BUFFER_SIZE = N_TIMING_COUNT_END + N_CORE_COUNT * TAGS_PER_CORE
+DISPATCH_BASE = N_TIMING_COUNT_END + N_CORE_COUNT * TAGS_PER_CORE
+DISPATCH_CAPACITY = 4096
+DISPATCH_WORDS = 7
+DISPATCH_STRIDE = 16 + DISPATCH_CAPACITY * DISPATCH_WORDS
+TOTAL_BUFFER_SIZE = DISPATCH_BASE + N_CORE_COUNT // 3 * 2 * DISPATCH_STRIDE
+# Phase ID -> native family and payload fields, in device order.
+DETAILS = {
+    14: ('AIV_COMBINE_SYNC', 'tile reserved completed_blocks'),
+    38: ('AIV_DISPATCH_PACK', 'expert peer rows batch'),
+    42: ('AIV_DISPATCH_INBOX_WAIT', 'tile peer ready_slot'),
+    58: ('AIV_DISPATCH_CHUNK_POST', 'sender batch head first_batch'),
+    62: ('AIV_DISPATCH_WQE_BUILD', 'head jobs bb ranges'),
+    63: ('AIV_DISPATCH_SQ_PUBLISH', 'head jobs bb wait_mte3'),
+    64: ('AIV_DISPATCH_DOORBELL', 'previous_head head completions route'),
+    75: ('AIV_COMBINE_DOORBELL', 'previous_head head rows route'),
+    65: ('AIV_DISPATCH_BATCH', 'batch peer rows heads'),
+    66: ('AIV_DISPATCH_READY_PROBE', 'batch peer hit sample'),
+    67: ('AIV_DISPATCH_READY_HIT', 'tile peer batch src_slot'),
+    68: ('AIV_DISPATCH_SOURCE_READY', 'batch peer rows expert'),
+    69: ('AIV_DISPATCH_SEND_DONE', 'sender batches head'),
+    70: ('AIV_DISPATCH_SEND_BEGIN', 'sender batches head'),
+    71: ('AIV_DISPATCH_RECV_BEGIN', 'tile'),
+    72: ('AIV_DISPATCH_SOURCE_WAIT', 'batch peer expert'),
+    73: ('AIV_DISPATCH_RECORD_RETRY', 'tile peer src_slot'),
+    74: ('AIV_DISPATCH_MTE_WRITE', 'batch peer rows expert'),
+    76: ('AIV_DISPATCH_SETUP', 'sender ranks mesh_peer'),
+    77: ('AIV_DISPATCH_RETIRE_PROBE', 'batch peer hit'),
+    78: ('AIV_DISPATCH_PULL_SETUP', 'tile expert first_row valid_rows'),
+    79: ('AIV_DISPATCH_PULL_ROW', 'tile peer batch row_info'),
+}
 VERSION_OFFSET = COUNTERS_PER_CORE - 1
 CYCLES_PER_US = 1000  # asc_get_system_cycle uses the 1 GHz system counter.
 
@@ -112,7 +141,7 @@ def category(family):
     return 'scalar_envelope'
 
 
-def decode(raw, rank=0):
+def decode(raw, rank=0, *, details=None):
     if len(raw) != TOTAL_BUFFER_SIZE:
         raise ValueError(f'rank {rank}: expected {TOTAL_BUFFER_SIZE} int64 values for timer v{TIMER_PROTOCOL_VERSION}, got {len(raw)}')
     events = []
@@ -162,20 +191,69 @@ def decode(raw, rank=0):
 
         for slot, family in enumerate(FIXED_NAMES):
             record(family, -1, slot, optional=slot != 0)
+        # Each routed Linear1 task emits a wait and an issue on the same AIC.
+        # Reuse its existing tile tag without changing the device buffer.
+        waits = []
         for event_type, family in enumerate(DYNAMIC_NAMES):
             count = int(raw[count_base + event_type])
             if not 0 <= count <= MAX_DYNAMIC_ITER:
                 raise ValueError(f'rank {rank} lane {lane}: {family} count {count} exceeds capacity '
                                  f'{MAX_DYNAMIC_ITER} or is invalid; refusing a truncated trace')
             offset = len(FIXED_NAMES) + event_type * MAX_DYNAMIC_ITER
+            if family == 'AIC_GMM1_WAIT':
+                waits = range(len(events), len(events) + count)
             for index in range(count):
                 record(family, index, offset + index)
+                if family == 'AIC_GMM1_ISSUE' and count == len(waits):
+                    w = waits[index]
+                    if events[w][6] <= events[-1][5]:
+                        events[w] = (*events[w][:7], events[-1][7], None)
+        if lane_idx == 0:
+            continue
+        stream = DISPATCH_BASE + (2 * core + lane_idx - 1) * DISPATCH_STRIDE
+        count = int(raw[stream])
+        if not 0 <= count <= DISPATCH_CAPACITY:
+            raise ValueError(f'rank {rank} lane {lane}: detail count {count}, refusing a truncated trace')
+        indices = {}
+        for i in range(count):
+            pos = stream + 16 + DISPATCH_WORDS * i
+            start, end, event_id, *payload = (int(raw[pos + j]) for j in range(DISPATCH_WORDS))
+            if (event_id not in DETAILS or lane_idx != (1 if event_id == 66 else 2)
+                    or not first <= start <= end <= last):
+                raise ValueError(f'rank {rank} lane {lane}: invalid detail {event_id} at index {i}')
+            family, fields = DETAILS[event_id]
+            args = dict(zip(fields.split(), payload))
+            if event_id in (64, 75):
+                group, index = divmod(args.pop('route'), 1 << 32)
+                if group == 1:
+                    args.update(transport='fullmesh', peer=index, qp=index % 8)
+                elif group in (2, 6):
+                    args.update(transport='network', ports=group, qp=index)
+                elif group:
+                    raise ValueError(f'Invalid doorbell route group {group}')
+            if event_id == 79:
+                info = args.pop('row_info')
+                kind = info >> 32
+                if not 0 <= kind <= 3:
+                    raise ValueError(f'Invalid Dispatch Ready state {kind}')
+                args.update(row=info & 0xffff, src_slot=(info >> 16) & 0xffff,
+                            ready=('self', 'first_hit', 'reuse', 'after_miss')[kind])
+            if event_id == 65:
+                heads = args.pop('heads')
+                args.update(previous_head=(heads >> 32) & 0xffffffff, head=heads & 0xffffffff)
+            index = indices.get(family, 0)
+            indices[family] = index + 1
+            if details is not None:
+                details[len(events)] = dict(phase_id=event_id, **args)
+            events.append((rank, core, LANES[lane_idx], family, index, start, end,
+                           args.get('tile'), args.get('rows')))
     return events
 
 
 def export_trace(raw, directory, rank=0, clock_alignment=None):
     """Write a lossless cycle CSV and compact Chrome/Perfetto JSON for one rank."""
-    events = decode(raw, rank)
+    details = {}
+    events = decode(raw, rank, details=details)
     offset = clock_alignment['offset_cycles'] if clock_alignment else 0
     origin = clock_alignment['reference_cycle'] if clock_alignment else min(event[5] for event in events)
     directory = Path(directory)
@@ -184,9 +262,11 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
     with (directory / f'{stem}.csv').open('w', encoding='utf-8', newline='') as out:
         writer = csv.writer(out)
         writer.writerow(('rank', 'core', 'lane', 'family', 'local_index', 'start_cycle', 'end_cycle',
-                         'routed_tile', 'dispatch_rows', 'category'))
-        for event in events:
-            writer.writerow((*event, category(event[3])))
+                         'routed_tile', 'dispatch_rows', 'category', 'phase_id', 'peer', 'batch', 'details'))
+        for i, event in enumerate(events):
+            args = details.get(i, {})
+            writer.writerow((*event, category(event[3]), args.get('phase_id'), args.get('peer'),
+                             args.get('batch'), json.dumps(args, separators=(',', ':')) if args else ''))
 
     with (directory / f'{stem}.json').open('w', encoding='utf-8') as out:
         # Stream JSON records: don't keep a second full list of Python event objects.
@@ -206,7 +286,11 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
             duration = (end - start) / CYCLES_PER_US
             event = dict(ph='X', name=name, cat=category(family), pid=rank, tid=tid,
                          ts=(start + offset - origin) / CYCLES_PER_US)
-            if family in ENVELOPES:
+            if i in details:
+                event['args'] = details[i]
+            if start == end and i in details:
+                event.update(ph='i', s='t')
+            elif family in ENVELOPES:
                 # 包络与实际工作重叠，用同轨标记保留区间，避免查看器再堆一层泳道。
                 event.update(ph='i', s='t', args={'duration_us': duration})
             else:

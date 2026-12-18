@@ -452,8 +452,8 @@ static void fp8_fp4_mega_moe(
         .urma_channels = use_urma ? (handle.tilexr_combine_channels != nullptr ?
             handle.tilexr_combine_channels : handle.allocation->urma->device_channels) : nullptr,
         .urma_rows = use_urma ? handle.combine_urma_rows.data_ptr<int32_t>() : nullptr,
-        .urma_port_mode = use_urma ? (handle.tilexr_combine_channels != nullptr ?
-            handle.tilexr_combine_port_mode : handle.allocation->urma->port_mode) : 0,
+        .urma_port_mode = (handle.tilexr_channels || handle.tilexr_combine_channels) ?
+            handle.tilexr_combine_port_mode : (use_urma ? handle.allocation->urma->port_mode : 0),
         .before_launch = before_launch,
         .no_dispatch = no_dispatch or mode_index == 2 or mode_index == 4 or mode_index == 6,
         .tilexr_op_mode = mode_index,
@@ -469,9 +469,11 @@ static void fp8_fp4_mega_moe(
 }
 
 static void register_apis(py::module_& m) {
-    m.attr("_tilexr_fast_wqe_version") = 1;
+    m.attr("_tilexr_fast_wqe_version") = 4;
     m.attr("_dispatch_timer_protocol_version") = DispatchTimer::TIMER_PROTOCOL_VERSION;
-    m.def("_tilexr_dispatch_domain", &deep_gemm::tilexr_dispatch_domain);
+    m.def("_tilexr_dispatch_domain", &deep_gemm::tilexr_dispatch_domain,
+          py::arg("library"), py::arg("communicator"), py::arg("bytes"), py::arg("rank"),
+          py::arg("local_urma") = false, py::arg("local_combine_urma") = false);
     m.def("get_dispatch_phase_trace_shape", &get_dispatch_phase_trace_shape, py::arg("record_capacity") = 4096);
     m.def("_tilexr_dispatch_buffer", [](uint32_t rank, const std::vector<int64_t>& peers, int64_t bytes,
             uint64_t channels, const std::string& include, uint64_t combine_channels) {

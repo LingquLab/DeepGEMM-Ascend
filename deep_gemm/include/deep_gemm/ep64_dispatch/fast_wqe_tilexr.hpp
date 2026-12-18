@@ -2,176 +2,285 @@
 
 #include <deep_gemm/ep64_dispatch/combine_tilexr.hpp>
 #include <deep_gemm/ep64_dispatch/comm.hpp>
+#include <deep_gemm/ep64_dispatch/dispatch_wqe.hpp>
 
 namespace deep_gemm::ep64_dispatch {
 
-// SIMT warp-parallel SF packer: copies compact SF rows in GM while PIPE_S builds WQEs in UB.
-template <const auto& kWorkspace>
-__simt_vf__ __aicore__ __launch_bounds__(layout::kDispatchSimtThreads)
-void vf_pack_dispatch_sf(__gm__ int16_t* sf_base,
-                         __gm__ uint32_t* routes,
-                         __gm__ uint8_t* sf_dst,
-                         uint32_t count) {
-    constexpr auto& kConfig = kWorkspace.config;
-    constexpr uint32_t kWarp = comm::kNumThreadsPerWarp;
-    constexpr uint32_t kNumWarps = layout::kDispatchSimtThreads / kWarp;
-    constexpr uint32_t kSfBytes = kConfig.num_input_sf_pairs * sizeof(int16_t);
-    constexpr uint32_t kSfStride = layout::dispatch_zc_sf_stride(kConfig.hidden);
-    static_assert(kSfBytes % sizeof(uint64_t) == 0);
-    constexpr uint32_t kSfU64 = kSfBytes / sizeof(uint64_t);
-
-    const uint32_t warp_idx = threadIdx.x / kWarp;
-    const uint32_t lane = threadIdx.x % kWarp;
-    for (uint32_t r = warp_idx; r < count; r += kNumWarps) {
-        uint32_t token = lane == 0 ? asc_ldcg(routes + r) / kConfig.num_topk : 0u;
-        token = asc_shfl(token, 0);
-        auto src_sf = reinterpret_cast<__gm__ uint64_t*>(sf_base + uint64_t{token} * kConfig.num_input_sf_pairs);
-        auto dst_sf = reinterpret_cast<__gm__ uint64_t*>(sf_dst + uint64_t{r} * kSfStride);
-        for (uint32_t u = lane; u < kSfU64; u += kWarp)
-            asc_stcg(dst_sf + u, asc_ldcg(src_sf + u));
-    }
-    asc_threadfence();
-}
-
-// Each core issues its two passes before starting pull. The prefix index
-// enumerates the first two nonempty packets per peer, including sparse experts.
 struct DispatchCursor {
-    uint32_t index;
-    uint64_t retired_mask = 0;
-    bool prefix = true;
+    uint64_t retired_mask = 0, probed_mask = 0;
+    uint32_t batch = 0;
+    uint32_t sent = 0; // Peer bits within the current core (at most two).
     bool done = false;
+    bool started = false;
+    uint64_t source_miss[2]{};
 };
+
+// Only advancing the producer index actually rings the doorbell. Deferred
+// batches can already have been published under queue pressure.
+template <bool kTrace>
+__aicore__ inline void commit_dispatch(tilexr_combine::Jetty& jetty, uint32_t head,
+                                      uint32_t completions, PhaseTrace<kTrace>& trace) {
+    if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
+        const auto previous = jetty.state->committed_head;
+        const auto begin = trace.now();
+        jetty.commit_to(head, completions);
+        const auto end = trace.now();
+        if (previous != jetty.state->committed_head)
+            trace.record(PhaseEvent::DispatchDoorbell, begin, end, previous, head, completions, jetty.route_tag());
+    } else {
+        jetty.commit_to(head, completions);
+    }
+}
 
 template <const auto& kWorkspace, bool kTrace, class Retire>
 __aicore__ inline void advance_fast_dispatch(
-        DispatchCursor& cursor, tilexr_combine::Jetty& jetty, __gm__ uint8_t* buffer,
-        __ubuf__ int64_t* offsets, uint32_t rank, uint32_t core, uint64_t epoch,
-        const Retire& retire, PhaseTrace<kTrace>& trace) {
-    constexpr auto& config = kWorkspace.config;
-    constexpr uint32_t ranks = config.num_ranks, local = config.num_experts / ranks;
-    constexpr uint32_t lanes = layout::dispatch_send_lanes(ranks, true);
+        DispatchCursor& cursor, tilexr_combine::Jetty& network, tilexr_combine::Jetty& mesh, __ubuf__ DispatchRange* ranges, __ubuf__ uint32_t* local_row,
+        __gm__ uint8_t* buffer, __ubuf__ int64_t* offsets, uint32_t rank, uint32_t core,
+        const layout::DispatchPlan& plan, uint64_t epoch, const Retire& retire, PhaseTrace<kTrace>& trace) {
+    constexpr auto& cfg = kWorkspace.config;
+    constexpr uint32_t ranks = cfg.num_ranks;
+    constexpr uint32_t remote = layout::dispatch_remote_peer_count(ranks);
     constexpr uint32_t capacity = tilexr_combine::kBatchRows;
-    static_assert(ranks <= 64);
-    static_assert(layout::dispatch_chunk_wqe_count(layout::kDispatchChunkRows) <= capacity);
-    struct Ready {
-        uint32_t peer;
-        uint64_t offset;
-        __gm__ uint64_t* source;
-    };
-    Ready ready[capacity / layout::dispatch_chunk_wqe_count(1)];
-    uint32_t pending = 0;
-    bool packing_sf = false;
-    auto state = jetty.state;
+    constexpr uint32_t ordered = TileXR::TILEXR_UDMA_SQE_FLAG_STRONG_ORDER | 0x04U | 0x08U;
+    constexpr uint32_t completion = TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION;
+    static_assert(ranks <= 64 && remote <= 2 * kNumAICores);
+    auto* active = &network;
+    auto state = active->state;
+    const auto routes = kWorkspace.expert_token_topk_idx.get_ptr(buffer);
+    const uint64_t x = reinterpret_cast<uint64_t>(kWorkspace.input.acts.data.get_ptr(buffer));
+    const uint64_t sf = reinterpret_cast<uint64_t>(kWorkspace.input.acts.sf.get_ptr(buffer));
+    const uint64_t inbox = kWorkspace.dispatch_expert_inbox.offset + uint64_t{rank} * kWorkspace.dispatch_expert_peer_bytes;
+    uint32_t nr = 0, jobs = 0, bb = 0;
+    // Only single-peer lanes can extend the first DB across consumer batches.
+    bool merge_first = cursor.batch == 0 && remote <= kNumAICores && plan.stripe_rows == 0;
+    if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
+        if (!cursor.started) {
+            cursor.started = true;
+            const auto now = trace.now();
+            trace.record(PhaseEvent::DispatchSendBegin, now, now, core, plan.count(), state->head);
+        }
+    }
+
+    // Merge consecutive ranges into a VF. Wait for MTE3 before exposing any SQ prefix.
     const auto flush = [&]() __aicore__ {
-        if (!pending) return;
-        const auto begin = trace.now();
-        if (packing_sf) {
-            constexpr PipeEvent<PIPE_V, PIPE_S> packed{0};
-            notify<PIPE_V, PIPE_S>(packed);
-            wait<PIPE_V, PIPE_S>(packed);
-            packing_sf = false;
-        }
-        for (uint32_t i = 0; i < pending; ++i) {
-            state->head = jetty.write_at(state->head, ready[i].peer, ready[i].offset, ready[i].source, 8);
-            if (i == 0 or i + 1 == pending)
-                jetty.mark_ready(i + 1 == pending);
-        }
-        jetty.flush_stage();
+        if (!bb) return;
+        const auto start = trace.now();
+        auto& jetty = *active;
+        jetty.begin_stage(state->head - bb);
+        asc_sync_data_barrier(DSB_UB);
+        constexpr PipeEvent<PIPE_S, PIPE_V> ready{5};
+        notify<PIPE_S, PIPE_V>(ready);
+        wait<PIPE_S, PIPE_V>(ready);
+        asc_vf_call<vf_build_fast_wqes<kWorkspace>>(
+            dim3(layout::kDispatchSimtThreads, 1, 1), ranges, jetty.cache,
+            reinterpret_cast<__ubuf__ uint64_t*>(jetty.scratch()), routes,
+            x, sf, jobs, jetty.stage_head(), state->sq_depth, jetty.local_token_hi());
+        constexpr PipeEvent<PIPE_V, PIPE_S> built_event{5};
+        notify<PIPE_V, PIPE_S>(built_event);
+        wait<PIPE_V, PIPE_S>(built_event);
+        const auto built = trace.now();
+        jetty.flush_stage_bb(bb);
         constexpr PipeEvent<PIPE_MTE3, PIPE_S> published{3};
         notify<PIPE_MTE3, PIPE_S>(published);
         wait<PIPE_MTE3, PIPE_S>(published);
-        jetty.commit();
-        trace.end(PhaseEvent::DispatchExpertChunkPost, begin, core, pending, state->head, cursor.prefix);
-        pending = 0;
+        if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
+            const auto end = trace.now();
+            trace.record(PhaseEvent::DispatchWqeBuild, start, built, jetty.stage_head(), jobs, bb, nr);
+            trace.record(PhaseEvent::DispatchSqPublish, built, end, jetty.stage_head(), jobs, bb, 1);
+        }
+        bb = jobs = nr = 0;
+    };
+    const auto publish = [&]() __aicore__ {
+        flush();
+        commit_dispatch(*active, state->head, state->completions, trace);
     };
 
-    const uint32_t limit = cursor.prefix ? 2 * ranks : config.num_experts * lanes;
-    for (; cursor.index < limit; cursor.index += kNumAICores) {
-        const uint32_t peer = cursor.prefix ? cursor.index % ranks : cursor.index / lanes % ranks;
-        if (!jetty.has_peer(peer)) continue;
-        const uint32_t first = cursor.prefix ? 0 : cursor.index / (lanes * ranks);
-        const uint32_t end = cursor.prefix ? local : first + 1;
-        for (uint32_t e = first; e < end; ++e) {
-            const uint32_t expert = peer * local + e;
-            const auto source = kWorkspace.dispatch_expert_source.get_ptr(buffer, expert);
-            if (asc_load_dev(&source->epoch) != epoch) {
-                flush();
-                return;
+    // Retirement is monotonic within an epoch. Check it while AIV0 is
+    // staging routes, retaining the metadata hint path for mode 1.
+    const auto check_retired = [&](uint32_t peer, uint32_t batch) __aicore__ -> bool {
+        const auto bit = 1ULL << peer;
+        if (cursor.retired_mask & bit) return true;
+        const auto start = trace.now();
+        auto base = layout::SymBuffer::map(buffer, peer, offsets);
+        const bool hit = epoch == 1 || asc_load_dev(&kWorkspace.retired.get_ptr(base)->epoch) >= epoch - 1;
+        if (hit) cursor.retired_mask |= bit;
+        if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
+            if (!(cursor.probed_mask & bit) || hit)
+                trace.end(PhaseEvent::DispatchRetireProbe, start, batch, peer, hit);
+            cursor.probed_mask |= bit;
+        }
+        return hit;
+    };
+
+    // Always finish a batch before advancing to the next. A delayed peer may
+    // retry without re-posting any other peer already accepted in this batch.
+    for (; cursor.batch < plan.count(); ++cursor.batch) {
+        const uint32_t batch = cursor.batch;
+        const uint32_t first = plan.begin(batch);
+        bool pending = false;
+        for (uint32_t step = core; step < remote; step += kNumAICores) {
+            const uint32_t bit = 1u << (step / kNumAICores);
+            if (cursor.sent & bit) continue;
+            const uint32_t peer = layout::dispatch_rotated_peer(step, rank, ranks);
+
+#if DG_DISPATCH_RETIRE_MODE != 1
+            if (!check_retired(peer, batch)) {
+                pending = true;
+                continue;
+            }
+#endif
+            const uint32_t expert = peer * plan.local + first;
+            auto src = kWorkspace.dispatch_expert_source.get_ptr(buffer, expert);
+            const bool pair = plan.end(batch) == first + 2;
+            auto next = pair ? kWorkspace.dispatch_expert_source.get_ptr(buffer, expert + 1) : src;
+            if (asc_load_dev(&src->epoch) != epoch || (pair && asc_load_dev(&next->epoch) != epoch)) {
+                if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
+                    auto& miss = cursor.source_miss[step / kNumAICores];
+                    if (!miss) miss = trace.now();
+                }
+                pending = true;
+                continue;
+            }
+            if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
+                auto& miss = cursor.source_miss[step / kNumAICores];
+                if (miss) {
+                    trace.end(PhaseEvent::DispatchSourceWait, miss, batch, peer, expert);
+                    miss = 0;
+                }
             }
             asc_sync_data_barrier(DSB_DDR);
-            const uint32_t total = asc_load_dev(&source->rows);
-            const uint32_t prefix = asc_load_dev(&source->packet_prefix);
-            const uint32_t chunks = layout::dispatch_chunk_count(total);
-            const uint32_t warm = layout::dispatch_warm_chunks(prefix, chunks);
-            uint32_t chunk;
-            if (cursor.prefix) {
-                const uint32_t wanted = cursor.index / ranks;
-                if (wanted < prefix or wanted >= prefix + warm) continue;
-                chunk = wanted - prefix;
-            } else {
-                chunk = warm + cursor.index % lanes;
+            const uint32_t prefix = asc_load_dev(&src->packet_prefix);
+#if DG_DISPATCH_RETIRE_MODE == 1
+            if (prefix & layout::kPeerRetiredBit) cursor.retired_mask |= 1ULL << peer;
+            if (!check_retired(peer, batch)) {
+                pending = true;
+                continue;
             }
-            if (chunk >= chunks) continue;
-            if (!(cursor.retired_mask & (1ULL << peer))) {
-                auto peer_base = layout::SymBuffer::map(buffer, peer, offsets);
-                if (asc_load_dev(&kWorkspace.retired.get_ptr(peer_base)->epoch) < epoch - 1) {
-                    flush();
-                    return;
+#endif
+            cursor.sent |= bit;
+            const uint32_t n0 = asc_load_dev(&src->rows);
+            const uint32_t rows = plan.rows(batch, n0 + (pair ? asc_load_dev(&next->rows) : 0u));
+            if (!rows) continue;
+            const auto start = trace.now();
+            if constexpr (kTrace || PhaseTrace<kTrace>::kTimer)
+                trace.record(PhaseEvent::DispatchSourceReady, start, start, batch, peer, rows, expert);
+            if (!network.has_peer(peer) || network.cache[peer].dispatch_mte) {
+                assert(peer / 8 == rank / 8 && peer != rank);
+                constexpr uint32_t stride = layout::dispatch_zc_row_stride(cfg.hidden);
+                auto base = layout::SymBuffer::map(buffer, peer, offsets);
+                auto dst = base + inbox + uint64_t{(prefix & ~layout::kPeerRetiredBit) + plan.offset(batch)} * stride;
+                constexpr PipeEvent<PIPE_V, PIPE_MTE3> packed{6};
+                constexpr PipeEvent<PIPE_MTE3, PIPE_S> written{3};
+                for (uint32_t row = 0; row < rows; ++row) {
+                    asc_vf_call<vf_pack_intra_row<kWorkspace>>(
+                        dim3(layout::kDispatchSimtThreads, 1, 1), local_row, routes, expert,
+                        plan.offset(batch) + row, n0, reinterpret_cast<__gm__ uint32_t*>(x),
+                        reinterpret_cast<__gm__ uint32_t*>(sf));
+                    notify<PIPE_V, PIPE_MTE3>(packed);
+                    wait<PIPE_V, PIPE_MTE3>(packed);
+                    copy_ub_to_gm(reinterpret_cast<__gm__ uint32_t*>(dst + uint64_t{row} * stride),
+                                  local_row, 1, stride / 4, stride, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                    notify<PIPE_MTE3, PIPE_S>(written);
+                    wait<PIPE_MTE3, PIPE_S>(written);
                 }
-                cursor.retired_mask |= 1ULL << peer;
+                asc_sync_data_barrier(DSB_DDR);
+                asc_store_dev(kWorkspace.dispatch_chunk_ready.get_ptr(base, rank * plan.count() + batch), epoch);
+                trace.end(PhaseEvent::DispatchMteWrite, start, batch, peer, rows, expert);
+                continue;
             }
-            do {
-                const uint32_t row = chunk * layout::kDispatchChunkRows;
-                const uint32_t count = min(layout::kDispatchChunkRows, total - row);
-                const uint32_t needed = layout::dispatch_chunk_wqe_count(count);
-                const auto full = [&]() __aicore__ {
-                    return state->head - state->start_head + pending + needed + layout::kDispatchSqReserve >= state->sq_depth or
-                           state->completions - state->completed + 1 >= state->cq_depth;
-                };
-                if (jetty.num_written_wqes + pending + needed > capacity or full()) {
-                    flush();
-                    if (full()) retire();
+            // Never mix WQEs from different SQs in one UB stage.
+            auto* next_queue = peer == mesh.mesh_peer ? &mesh : &network;
+            assert(peer / 8 != rank / 8 || next_queue == &mesh);
+            if (active != next_queue) {
+                publish();
+                active = next_queue;
+                state = active->state;
+            }
+            if (merge_first && !layout::fits_dispatch_prefix(jobs, bb, rows)) {
+                if (bb) publish();
+                merge_first = false;
+            }
+            const uint32_t head = state->head;
+            uint32_t sent = 0;
+            while (sent < rows) {
+                // A UB flush alone never requires an extra SO. Checkpoint a
+                // data fragment only when the SQ itself cannot fit the tail.
+                const uint32_t used = state->head - state->start_head;
+                assert(state->sq_depth > layout::kDispatchSqReserve + 3 && state->cq_depth >= 2);
+                const uint32_t room = state->sq_depth - layout::kDispatchSqReserve - 1u;
+                const uint32_t remaining = rows - sent;
+                if (used + min(room, ((remaining + 1u) & ~1u) + 1u) > room ||
+                    state->completions - state->completed + 1 >= state->cq_depth) {
+                    publish();
+                    retire(*active);
                 }
-                if (!pending) jetty.begin_stage(state->head);
-                const auto begin = trace.now();
-                const uint32_t packet = prefix + chunk;
-                const uint64_t remote = rank * kWorkspace.dispatch_packets_per_source + packet;
-                const uint64_t x_offset = kWorkspace.dispatch_expert_inbox.offset + remote * kWorkspace.dispatch_packet_bytes;
-                const auto sf_offset = x_offset + layout::dispatch_zc_sf_offset(config.hidden);
-                const auto routes = kWorkspace.expert_token_topk_idx.get_ptr(buffer,
-                    uint64_t{expert} * config.num_src_slots_per_expert + row);
-                const auto x = kWorkspace.input.acts.data.get_ptr(buffer);
-                const auto sf = kWorkspace.input.acts.sf.get_ptr(buffer);
-                const auto packed = kWorkspace.dispatch_expert_send.get_ptr(buffer,
-                    (peer * kWorkspace.dispatch_packets_per_source + packet) * kWorkspace.dispatch_sf_packet_bytes);
-                if (count > 1) {
-                    asc_vf_call<vf_pack_dispatch_sf<kWorkspace>>(
-                        dim3(layout::kDispatchSimtThreads, 1, 1), sf, routes, packed, count);
-                    packing_sf = true;
+                const uint32_t free_bb = room - (state->head - state->start_head);
+                const uint32_t n = min(remaining, (min(capacity, free_bb) - 1u) & ~1u);
+                const bool final = n == remaining;
+                const uint32_t data = (n + 1u) / 2u;
+                const uint32_t needed = data * 2 + static_cast<uint32_t>(final);
+                // Ring as soon as a full stage is copied to SQ. Each batch
+                // keeps its own ordered Ready. No extra CQE for a UB split.
+                if (bb + needed > capacity) {
+                    if (ranges[nr - 1].ready) publish();
+                    else flush();  // Do not expose a partial batch without a checkpoint.
                 }
-                for (uint32_t r = 0; r < count; ++r) {
-                    const uint32_t token = asc_load_dev(routes + r) / config.num_topk;
-                    state->head = jetty.write_at(state->head, peer, x_offset + uint64_t{r} * config.hidden,
-                        x + uint64_t{token} * config.hidden, config.hidden);
-                    if (count == 1)
-                        state->head = jetty.write_at(state->head, peer, sf_offset,
-                            sf + uint64_t{token} * config.num_input_sf_pairs, config.num_input_sf_pairs * sizeof(int16_t));
-                }
-                if (count > 1)
-                    state->head = jetty.write_at(state->head, peer, sf_offset, packed,
-                        count * layout::dispatch_zc_sf_stride(config.hidden));
-                ready[pending++] = {peer, kWorkspace.dispatch_chunk_ready.offset + remote * kL2SectorBytes, &source->epoch};
-                trace.end(PhaseEvent::DispatchWritePack, begin, expert, peer, count, chunk);
-                if (cursor.prefix) break;
-                chunk += lanes;
-            } while (chunk < chunks);
-            if (cursor.prefix) break;
+                auto& r = ranges[nr++];
+                const uint32_t from = plan.offset(batch) + sent;
+                r.inbox = inbox + uint64_t{(prefix & ~layout::kPeerRetiredBit) + from} * layout::dispatch_zc_row_stride(cfg.hidden);
+                r.ready_dst = kWorkspace.dispatch_chunk_ready.offset + (uint64_t{rank} * plan.count() + batch) * kL2SectorBytes;
+                r.epoch_addr = reinterpret_cast<uint64_t>(&src->epoch);
+                r.peer = peer;
+                r.first_expert = expert;
+                r.first_rows = n0;
+                r.row_begin = from;
+                r.rows = n;
+                r.bb_begin = bb;
+                r.job_begin = jobs;
+                jobs += data + static_cast<uint32_t>(final);
+                r.job_end = jobs;
+                r.ready = final;
+                const bool checkpoint = final || ((remaining + 1u) & ~1u) + 1u > free_bb;
+                r.flags = checkpoint ? ordered | completion : 0u;
+                if (checkpoint) ++state->completions;
+                bb += needed;
+                state->head += needed;
+                sent += n;
+            }
+            if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
+                trace.end(PhaseEvent::DispatchWritePack, start, first, peer, rows, batch);
+                trace.end(PhaseEvent::DispatchBatch, start, batch, peer, rows,
+                          (uint64_t{head} << 32) | state->head);
+            }
+        }
+        // Do not wait for a later source or probe another batch once the
+        // first pair is larger than four rows. Limit lookahead to two batches.
+        const bool extend = merge_first && bb && batch < 2 && batch + 1 < plan.count() &&
+                            (batch != 0 || jobs <= 3) && layout::fits_dispatch_prefix(jobs, bb, 1);
+        if (pending || ((batch == 0 || merge_first) && !extend)) {
+            const auto begin = trace.now();
+            const uint32_t previous = state->committed_head;
+            const bool first_post = batch == 0 || merge_first;
+            publish();
+            if constexpr (kTrace || PhaseTrace<kTrace>::kTimer)
+                if (previous != state->committed_head)
+                    trace.end(PhaseEvent::DispatchExpertChunkPost, begin, core, batch, state->head, first_post);
+        }
+        if (pending) return;
+        cursor.sent = 0;
+        merge_first = extend;
+        if (!merge_first && batch == 0 && core < remote && batch + 1 < plan.count()) {
+            // The SQ is published. Give Pull one non-blocking turn before BG.
+            ++cursor.batch;
+            return;
         }
     }
-    flush();
-    cursor.done = !cursor.prefix;
-    cursor.prefix = false;
-    cursor.index = core;
+    publish();
+    cursor.done = true;
+    if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
+        const auto end = trace.now();
+        trace.record(PhaseEvent::DispatchSendDone, end, end, core, plan.count(), state->committed_head);
+    }
 }
 
 } // namespace deep_gemm::ep64_dispatch

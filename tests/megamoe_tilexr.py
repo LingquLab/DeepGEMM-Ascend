@@ -16,11 +16,11 @@ def validate_topology(world, local_ranks):
         raise ValueError('TileXR统一阶段入口需要每机8卡、rank数为2的幂且小于256')
 
 
-def tilexr_combine_port_policy(world, ports='auto'):
+def tilexr_combine_port_policy(world, ports='auto', *, fast_dispatch=False):
     """共享QP前缀与原生端口/AIV选择一致；不改变Combine后端auto策略。"""
     if not _is_power_of_two(world) or not 8 < world <= 64 or ports not in ('auto', '6', '6+2'):
         raise ValueError('TileXR URMA Combine需要跨机、rank数为2的幂且不超过64，以及auto/6/6+2端口策略')
-    mixed = ports == '6+2' or (ports == 'auto' and world >= 32)
+    mixed = ports == '6+2' or (ports == 'auto' and (fast_dispatch or world >= 32))
     return dict(requested=ports, port_mode=8 if mixed else 6, qp_count=world + 32,
                 six_port_qps=world + (24 if mixed else 32), two_port_qps=8 if mixed else 0,
                 endpoint_widths=[6, 2] if mixed else [6])

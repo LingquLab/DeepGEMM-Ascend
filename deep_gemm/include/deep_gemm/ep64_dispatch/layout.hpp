@@ -7,6 +7,12 @@
 
 namespace deep_gemm::ep64_dispatch::layout {
 
+// 0 原始逐 peer 检查，1 SIMT 预检，2 上一轮完整 Combine 已收齐。
+#ifndef DG_DISPATCH_RETIRE_MODE
+#define DG_DISPATCH_RETIRE_MODE 0
+#endif
+constexpr uint32_t kPeerRetiredBit = 1u << 31;
+
 // Logical blocks keep the GM stride and task count independent of the MAD shape
 constexpr uint32_t BLOCK_M = 256, BLOCK_N = 256;
 constexpr uint32_t kNumCompletionMBlocks = 16;
@@ -256,6 +262,12 @@ struct RetiredState {
     uint64_t epoch, num_experts, metadata_end, prev_tokens;
 };
 
+// 使用 retired 同一 sector 内的保留空间，不改变任何已有 GM 偏移。
+struct DispatchReuse {
+    uint64_t epoch, inbox_offset, peer_bytes, packets;
+};
+static_assert(sizeof(RetiredState) + sizeof(DispatchReuse) <= kL2SectorBytes);
+
 struct CombineGeometry {
     uint32_t topk, tokens, hidden;
 
@@ -286,13 +298,112 @@ __aicore__ constexpr uint32_t dispatch_send_lanes(uint32_t ranks, bool consumer_
 __aicore__ constexpr uint32_t dispatch_warm_chunks(uint32_t prefix, uint32_t chunks) {
     return prefix >= 2 ? 0 : (chunks < 2 - prefix ? chunks : 2 - prefix);
 }
-// A zero stride selects round-major source rows when every source count is equal.
-__aicore__ constexpr uint32_t dispatch_stripe_source(uint32_t row, uint32_t total, uint32_t ranks) {
+__aicore__ constexpr uint32_t dispatch_remote_peer_count(uint32_t ranks) {
+    return ranks > 0 ? ranks - 1u : 0u;
+}
+__aicore__ constexpr uint32_t dispatch_rotated_peer(uint32_t idx, uint32_t rank, uint32_t ranks) {
+    constexpr uint32_t kNode = 8;
+    if (ranks > kNode and ranks % kNode == 0) {
+        // Preserve all cross-host owners. Append the other seven cards in cyclic order.
+        if (idx >= ranks - kNode)
+            return rank / kNode * kNode + (rank + 1u + idx - (ranks - kNode)) % kNode;
+        const uint32_t remote_nodes = ranks / kNode - 1u;
+        const uint32_t my_node = rank / kNode;
+        const uint32_t node_off = idx / kNode;
+        const uint32_t card_off = idx % kNode;
+        const uint32_t rot_node = (node_off + rank) % remote_nodes;
+        const uint32_t dst_node = rot_node >= my_node ? rot_node + 1u : rot_node;
+        // Two-port owners have card_off % 4 == rank % 4. An even
+        // rotation makes their destination residue 3*rank % 4, covering
+        // every card twice per source node instead of only even cards.
+        const uint32_t dst_card = (card_off + 2u * rank) % kNode;
+        return dst_node * kNode + dst_card;
+    }
+    return (rank + 1u + idx) % ranks;
+}
+// Same owner in Dispatch and Combine. One physical SQ/CQ per non-self local slot.
+__aicore__ constexpr uint32_t fullmesh_peer(uint32_t core, uint32_t rank, uint32_t ranks) {
+    const uint32_t first = (ranks - 8) % 32;
+    return core >= first && core < first + 7 ?
+        dispatch_rotated_peer(ranks - 8 + core - first, rank, ranks) : rank;
+}
+// Each data WQE covers up to two rows in two BBs. The ordered Ready uses one BB.
+// Keep the first doorbell within one small SIMT build and 1 KiB of SQ stores.
+__aicore__ constexpr bool fits_dispatch_prefix(uint32_t jobs, uint32_t bb, uint32_t rows) {
+    const uint32_t data = (rows + 1u) / 2u;
+    return jobs + data + 1u <= 9 && bb + 2u * data + 1u <= 16;
+}
+
+// Both ends derive the same slot from the logical expert and its source-local row.
+// In a balanced stripe each source contributes BLOCK_M / ranks rows per M block.
+// Clamping the last stripe also covers a longer-than-average source segment.
+struct DispatchPlan {
+    uint32_t local, stripes, stripe_rows;
+    __aicore__ constexpr uint32_t count() const {
+        return stripe_rows == 0 ? (local + 1) / 2 : local * stripes;
+    }
+    __aicore__ constexpr uint32_t begin(uint32_t b) const {
+        return stripe_rows == 0 ? b * 2 : b / stripes;
+    }
+    __aicore__ constexpr uint32_t end(uint32_t b) const {
+        const uint32_t e = begin(b) + (stripe_rows == 0 ? 2u : 1u);
+        return e < local ? e : local;
+    }
+    __aicore__ constexpr uint32_t batch(uint32_t expert, uint32_t slot) const {
+        if (stripe_rows == 0) return expert / 2;
+        const uint32_t s = slot / stripe_rows;
+        return expert * stripes + (s < stripes ? s : stripes - 1);
+    }
+    __aicore__ constexpr uint32_t offset(uint32_t b) const {
+        return stripe_rows ? (b % stripes) * stripe_rows : 0u;
+    }
+    __aicore__ constexpr uint32_t rows(uint32_t b, uint32_t total) const {
+        const uint32_t n = total > offset(b) ? total - offset(b) : 0;
+        return stripe_rows && (b % stripes) + 1 < stripes && n > stripe_rows ? stripe_rows : n;
+    }
+};
+
+__aicore__ constexpr DispatchPlan dispatch_plan(const Config& config, uint32_t tokens) {
+    const uint32_t local = config.num_experts / config.num_ranks;
+    const uint64_t per_expert = (uint64_t{tokens} * config.num_topk + local - 1) / local;
+    if (per_expert <= BLOCK_M) return {local, 1, 0};
+    const uint32_t rows = 2 * BLOCK_M / config.num_ranks;
+    const uint32_t limit = (kNumFastSrcSlotsPerExpert + rows - 1) / rows;
+    const uint32_t stripes = static_cast<uint32_t>((per_expert + 2 * BLOCK_M - 1) / (2 * BLOCK_M));
+    return {local, stripes < limit ? stripes : limit, rows};
+}
+
+// A uniform expert fits one stripe or consists of complete stripes.
+// ExpertCursor may rebalance partial multi-block experts, so use the
+// general metadata walk for them and for nonuniform source counts.
+struct MeshRows { uint32_t begin, end; };
+__aicore__ constexpr MeshRows mesh_combine_rows(uint32_t peer, uint32_t ranks,
+                                               uint32_t total, uint32_t valid, uint32_t stride) {
+    if (stride || total % ranks || (total > BLOCK_M && total % BLOCK_M) ||
+        valid != (total < BLOCK_M ? total : BLOCK_M))
+        return {0, valid};
+    const auto width = valid / ranks;
+    return {peer * width, (peer + 1) * width};
+}
+
+// Rotate physical row owners, never the destination layout. Both pitches
+// are coprime with 32, so a source visits every lane across ranks/batches.
+// The same pair of experts shares one shift and can reuse the Ready bit.
+__aicore__ constexpr uint32_t dispatch_pull_lane(uint32_t core, uint32_t rank, uint32_t expert) {
+    return (core + 5u * rank + 11u * (expert / 2) + 1u) % 32u;
+}
+
+// Zero stride means equal source counts. Decode directly, including a short final stripe.
+__aicore__ constexpr DispatchSourceRow dispatch_stripe_location(uint32_t row, uint32_t total, uint32_t ranks) {
     const uint32_t quota = BLOCK_M / ranks, per_source = total / ranks;
     const uint32_t round = row / BLOCK_M, offset = row % BLOCK_M;
     const uint32_t remaining = per_source - round * quota;
     const uint32_t width = remaining < quota ? remaining : quota;
-    return offset / width * per_source + round * quota + offset % width;
+    return {offset / width, round * quota + offset % width};
+}
+__aicore__ constexpr uint32_t dispatch_stripe_source(uint32_t row, uint32_t total, uint32_t ranks) {
+    const auto src = dispatch_stripe_location(row, total, ranks);
+    return src.rank * (total / ranks) + src.slot;
 }
 __aicore__ constexpr uint32_t dispatch_stripe_row(uint32_t source_index, uint32_t total, uint32_t ranks) {
     const uint32_t quota = BLOCK_M / ranks, per_source = total / ranks;
@@ -304,6 +415,9 @@ __aicore__ constexpr uint32_t dispatch_stripe_row(uint32_t source_index, uint32_
 __aicore__ constexpr uint32_t dispatch_zc_sf_stride(uint32_t hidden) {
     const uint32_t raw = hidden / MX_SF_DIVISOR * sizeof(int16_t);
     return (raw + kDataBlockBytes - 1) / kDataBlockBytes * kDataBlockBytes;
+}
+__aicore__ constexpr uint32_t dispatch_zc_row_stride(uint32_t hidden) {
+    return hidden + dispatch_zc_sf_stride(hidden);
 }
 __aicore__ constexpr uint32_t dispatch_zc_sf_offset(uint32_t hidden) {
     const uint32_t x_bytes = kDispatchChunkRows * hidden;

@@ -286,6 +286,9 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     if (core_idx < num_metadata_cores) {
         const uint64_t init_begin = trace.now();
         uint64_t next_epoch = 0;
+#if DEEP_GEMM_DISPATCH_TILEXR && DG_DISPATCH_RETIRE_MODE == 1
+        uint32_t retired_peers = 0;
+#endif
         const uint32_t expert_begin = core_idx * kConfig.num_experts / num_metadata_cores;
         const uint32_t expert_end = (core_idx + 1) * kConfig.num_experts / num_metadata_cores;
         // A peer may straddle two metadata cores. Count the full peer on both
@@ -325,6 +328,16 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                     __asc_simt_vf::printf("MegaMoE prior retirement timeout: rank=%u core=%u peer=%u expected=%llu current=%llu\n",
                                           rank_idx, core_idx, peer_idx, next_epoch - 1, *peer_epoch_ptr));
             }
+#if DEEP_GEMM_DISPATCH_TILEXR && DG_DISPATCH_RETIRE_MODE == 1
+            // 每个 lane 至多探测一次。非稳态上方已等待，未命中仍由 AIV1 检查。
+            const uint32_t peer = dst_rank_begin + thread_idx;
+            bool ready = !metadata_reusable;
+            if (metadata_reusable and peer < dst_rank_end and peer != rank_idx) {
+                const auto peer_base = layout::SymBuffer::map(buffer, peer, ub_offsets);
+                ready = asc_ldcg(&kWorkspace.retired.get_ptr(peer_base)->epoch) >= previous.epoch;
+            }
+            retired_peers = asc_ballot(ready);
+#endif
             trace.end(PhaseEvent::MetadataPeerRetire, retire_begin);
         } else {
             const uint64_t stage_begin = trace.now(kMetadataRouteStagingThread);
@@ -363,7 +376,12 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
 #if DEEP_GEMM_DISPATCH_TILEXR
                     uint32_t prefix = 0;
                     for (uint32_t i = layout::dispatch_count_begin(expert_idx, kNumExpertsPerRank); i < expert_idx; ++i)
-                        prefix += layout::dispatch_chunk_count(ub_expert_send_count[i]);
+                        prefix += ub_expert_send_count[i];
+#if DG_DISPATCH_RETIRE_MODE == 1
+                    const uint32_t bit = expert_idx / kNumExpertsPerRank - dst_rank_begin;
+                    if (bit < kNumThreadsPerWarp and ((retired_peers >> bit) & 1u))
+                        prefix |= layout::kPeerRetiredBit;
+#endif
                     asc_stcg(&source->packet_prefix, prefix);
 #endif
                     asc_stcg(&source->rows, rows);

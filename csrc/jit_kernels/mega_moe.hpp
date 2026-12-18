@@ -127,10 +127,14 @@ static void __instantiate() {{
     deep_jit::ascend::CompilerOptions options;
     options.extra_bisheng_flags.emplace_back("-std=c++17");
     if (not tilexr_include.empty()) {
+        const auto retire_mode = deep_jit::get_env<int>("DG_DISPATCH_RETIRE_MODE", 0);
+        DJ_HOST_ASSERT(retire_mode >= 0 and retire_mode <= 2, "DG_DISPATCH_RETIRE_MODE must be 0, 1 or 2");
+        code = std::format("#define DG_DISPATCH_RETIRE_MODE {}\n", retire_mode) + code;
         code = "#define DEEP_GEMM_DISPATCH_TILEXR 1\n" + code;
         code = std::format("#define DEEP_GEMM_TILEXR_OP_MODE {}\n", args.tilexr_op_mode) + code;
+        code = std::format("#define DEEP_GEMM_COMBINE_URMA_PORT_MODE {}\n", args.urma_port_mode) + code;
         if (args.urma_channels != nullptr)
-            code = std::format("#define DEEP_GEMM_COMBINE_TILEXR 1\n#define DEEP_GEMM_COMBINE_URMA_PORT_MODE {}\n", args.urma_port_mode) + code;
+            code = "#define DEEP_GEMM_COMBINE_TILEXR 1\n" + code;
         options.extra_bisheng_flags.emplace_back("-I" + tilexr_include);
     }
     if (runtime->get_dry_run()) {

@@ -33,7 +33,11 @@ enum class GmmTaskFlags : uint32_t {
     kIsLastWeightReader = 1u << 0,
 };
 
-struct alignas(32) GmmTask {
+// Avoid alignas(>8) on device stack structs: Bisheng 15.0.5 AIC backend can place
+// alignas(32) locals at 8-byte-only stack offsets while LLVM lowers field offsets
+// with bitwise OR, silently corrupting fields. GM arrays remain 64 B aligned inside
+// alignas(128) GmmWorkerChannel.
+struct GmmTask {
     uint32_t slot;        // Row-block slot s = b % B
     uint32_t gen;         // Generation g = 1 + b / B
     uint32_t b;           // Logical block id
@@ -48,7 +52,7 @@ struct alignas(32) GmmTask {
 };
 static_assert(sizeof(GmmTask) == 64u);
 
-struct alignas(32) GmmDoneRecord {
+struct GmmDoneRecord {
     uint32_t slot;
     uint32_t gen;
     uint32_t layer;
@@ -62,6 +66,67 @@ struct alignas(32) GmmDoneRecord {
 };
 static_assert(sizeof(GmmDoneRecord) == 64u);
 
+// Device-coherent field-wise helpers for cross-AIC __gm__ SPSC queue entries
+// (Bisheng forbids direct __gm__ <-> local struct copy/assign and requires uncached
+// device loads/stores across distinct AIC cores).
+template <typename MemOps>
+__aicore__ inline void store_gmm_task(__gm__ GmmTask* dst, const GmmTask& src) {
+    MemOps::store32(&dst->slot, src.slot);
+    MemOps::store32(&dst->gen, src.gen);
+    MemOps::store32(&dst->b, src.b);
+    MemOps::store32(&dst->layer, src.layer);
+    MemOps::store32(&dst->kind, src.kind);
+    MemOps::store32(&dst->expert, src.expert);
+    MemOps::store32(&dst->first, src.first);
+    MemOps::store32(&dst->valid, src.valid);
+    MemOps::store32(&dst->n_tile, src.n_tile);
+    MemOps::store32(&dst->flags, src.flags);
+}
+
+template <typename MemOps>
+__aicore__ inline GmmTask load_gmm_task(const __gm__ GmmTask* src) {
+    GmmTask dst{};
+    dst.slot = MemOps::load32(&src->slot);
+    dst.gen = MemOps::load32(&src->gen);
+    dst.b = MemOps::load32(&src->b);
+    dst.layer = MemOps::load32(&src->layer);
+    dst.kind = MemOps::load32(&src->kind);
+    dst.expert = MemOps::load32(&src->expert);
+    dst.first = MemOps::load32(&src->first);
+    dst.valid = MemOps::load32(&src->valid);
+    dst.n_tile = MemOps::load32(&src->n_tile);
+    dst.flags = MemOps::load32(&src->flags);
+    return dst;
+}
+
+template <typename MemOps>
+__aicore__ inline void store_gmm_done(__gm__ GmmDoneRecord* dst, const GmmDoneRecord& src) {
+    MemOps::store32(&dst->slot, src.slot);
+    MemOps::store32(&dst->gen, src.gen);
+    MemOps::store32(&dst->layer, src.layer);
+    MemOps::store32(&dst->n_tile, src.n_tile);
+    MemOps::store32(&dst->err_code, src.err_code);
+    MemOps::store32(&dst->err_obj_kind, src.err_obj_kind);
+    MemOps::store32(&dst->err_obj_id, src.err_obj_id);
+    MemOps::store32(&dst->err_expected, src.err_expected);
+    MemOps::store32(&dst->err_observed, src.err_observed);
+}
+
+template <typename MemOps>
+__aicore__ inline GmmDoneRecord load_gmm_done(const __gm__ GmmDoneRecord* src) {
+    GmmDoneRecord dst{};
+    dst.slot = MemOps::load32(&src->slot);
+    dst.gen = MemOps::load32(&src->gen);
+    dst.layer = MemOps::load32(&src->layer);
+    dst.n_tile = MemOps::load32(&src->n_tile);
+    dst.err_code = MemOps::load32(&src->err_code);
+    dst.err_obj_kind = MemOps::load32(&src->err_obj_kind);
+    dst.err_obj_id = MemOps::load32(&src->err_obj_id);
+    dst.err_expected = MemOps::load32(&src->err_expected);
+    dst.err_observed = MemOps::load32(&src->err_observed);
+    return dst;
+}
+
 struct alignas(128) GmmWorkerChannel {
     SignalSlot inbox_tail;  // Written by worker 0, read by worker w
     SignalSlot inbox_head;  // Written by worker w, read by worker 0
@@ -71,6 +136,8 @@ struct alignas(128) GmmWorkerChannel {
     GmmDoneRecord done[kGmmWorkerQueueCap];
 };
 static_assert(sizeof(GmmWorkerChannel) % 128u == 0u);
+static_assert(offsetof(GmmWorkerChannel, inbox) % 64u == 0u);
+static_assert(offsetof(GmmWorkerChannel, done) % 64u == 0u);
 
 enum class BlockTrackPhase : uint32_t {
     kFree = 0u,
@@ -196,6 +263,15 @@ public:
             blocks[s].expected_gen = 1u;
             blocks[s].phase = static_cast<uint32_t>(BlockTrackPhase::kFree);
         }
+        for (uint32_t e = 0u; e < L; ++e) {
+            experts[e].count_known = 0u;
+            experts[e].total_blocks = 0u;
+            experts[e].discovered_blocks = 0u;
+            experts[e].w1_dispatched_blocks = 0u;
+            experts[e].w2_dispatched_blocks = 0u;
+            experts[e].w1_retired_blocks = 0u;
+            experts[e].w2_retired_blocks = 0u;
+        }
         for (uint32_t layer = 0u; layer < 2u; ++layer) {
             for (uint32_t slot = 0u; slot < kWeightPoolSlots; ++slot) {
                 hdr->cur_expert[layer][slot] = slot;
@@ -244,11 +320,11 @@ public:
         for (uint32_t w = 0u; w < ng; ++w) {
             auto& ch = hdr->workers[w];
             const uint32_t d_tail = MemOps::load32(&ch.done_tail.value);
-            uint32_t d_head = ch.done_head.value;
+            uint32_t d_head = MemOps::load32(&ch.done_head.value);
             if (d_head == d_tail) continue;
             MemOps::barrier_ddr();
             while (d_head != d_tail) {
-                const auto& rec = ch.done[d_head & kGmmWorkerQueueMask];
+                const GmmDoneRecord rec = load_gmm_done<MemOps>(&ch.done[d_head & kGmmWorkerQueueMask]);
                 const uint32_t s = rec.slot;
                 const uint32_t g = rec.gen;
                 const uint32_t layer = rec.layer;
@@ -483,7 +559,7 @@ public:
             if (w < start_w) continue;
             auto& ch = hdr->workers[w];
             const uint32_t head = MemOps::load32(&ch.inbox_head.value);
-            const uint32_t tail = ch.inbox_tail.value;
+            const uint32_t tail = MemOps::load32(&ch.inbox_tail.value);
             const uint32_t queued = tail - head;
             if (queued >= kGmmWorkerQueueCap - 1u) continue;
             const uint32_t inflight = hdr->worker_in_flight[w];
@@ -505,9 +581,8 @@ public:
 
     __aicore__ bool enqueue_task(uint32_t w, const GmmTask& task) {
         auto& ch = hdr->workers[w];
-        const uint32_t tail = ch.inbox_tail.value;
-        auto& dst = ch.inbox[tail & kGmmWorkerQueueMask];
-        dst = task;
+        const uint32_t tail = MemOps::load32(&ch.inbox_tail.value);
+        store_gmm_task<MemOps>(&ch.inbox[tail & kGmmWorkerQueueMask], task);
         MemOps::barrier_ddr();
         MemOps::store32(&ch.inbox_tail.value, tail + 1u);
         ++hdr->worker_in_flight[w];
@@ -537,7 +612,7 @@ public:
     __aicore__ void dispatch_ready_tasks() {
         const uint32_t Amax = cfg.shape.a_max();
 
-        auto dispatch_block_layer = [&](uint32_t s, uint32_t layer, uint32_t num_tiles, bool allow_w0) {
+        auto dispatch_block_layer = [&](uint32_t s, uint32_t layer, uint32_t num_tiles, bool allow_w0) __aicore__ {
             auto& bt = blocks[s];
             const bool is_routed = (bt.kind == static_cast<uint32_t>(BlockKind::kRouted));
             uint32_t task_flags = 0u;
@@ -676,7 +751,7 @@ __aicore__ inline void run_gmm_worker(
             const uint32_t tail = MemOps::load32(&ch.inbox_tail.value);
             if (local_head != tail) {
                 MemOps::barrier_ddr();
-                const GmmTask task = ch.inbox[local_head & kGmmWorkerQueueMask];
+                const GmmTask task = load_gmm_task<MemOps>(&ch.inbox[local_head & kGmmWorkerQueueMask]);
                 ++local_head;
                 MemOps::store32(&ch.inbox_head.value, local_head);
 
@@ -693,7 +768,7 @@ __aicore__ inline void run_gmm_worker(
                            MemOps::load32(&hdr->pool_shutdown.value) == 2u;
                 });
 
-                ch.done[local_done_tail & kGmmWorkerQueueMask] = rec;
+                store_gmm_done<MemOps>(&ch.done[local_done_tail & kGmmWorkerQueueMask], rec);
                 ++local_done_tail;
                 MemOps::barrier_ddr();
                 MemOps::store32(&ch.done_tail.value, local_done_tail);
@@ -712,7 +787,7 @@ __aicore__ inline void run_gmm_worker(
         const uint32_t tail = MemOps::load32(&ch.inbox_tail.value);
         if (local_head != tail) {
             MemOps::barrier_ddr();
-            const GmmTask task = ch.inbox[local_head & kGmmWorkerQueueMask];
+            const GmmTask task = load_gmm_task<MemOps>(&ch.inbox[local_head & kGmmWorkerQueueMask]);
             ++local_head;
             MemOps::store32(&ch.inbox_head.value, local_head);
 
@@ -730,7 +805,7 @@ __aicore__ inline void run_gmm_worker(
                 });
             }
 
-            ch.done[local_done_tail & kGmmWorkerQueueMask] = rec;
+            store_gmm_done<MemOps>(&ch.done[local_done_tail & kGmmWorkerQueueMask], rec);
             ++local_done_tail;
             MemOps::barrier_ddr();
             MemOps::store32(&ch.done_tail.value, local_done_tail);

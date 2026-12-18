@@ -37,23 +37,31 @@ g++ -std=c++20 -O1 -g -pthread -fsanitize=thread -Ideep_gemm/include \
 | 数值与布局 | 随机 MXFP8 × FP4（含 16 种 nibble 与非均匀 UE8M0）、`F=2` 固定 `Jmax` 步长、共享专家零拷贝直读、`valid ∈ {1, 15, 17, 64, 128}` 尾块未触碰 `[valid, 128)`、`N_G=8/B=2` 乱序 `ActReady` 与 `N_G=1/B=1` 逐位一致 | 已在 CPU 通过（含 TSan） |
 | 协议边界与容错 | `L=7` 3+3 池轮转、连续空专家（`e=0, 3` 同槽空）锁步推进、扣留单切片 `ActReady` 零提前发布 `ZReady`、纯共享调用、空 rank、9 项错误/Abort/`PeerAbort` 注入零伪造信号 | 已在 CPU 通过（含 TSan） |
 
-## 2. Ascend A5 单卡探针与性能基准（待 A5 实机执行）
+## 2. Ascend A5 单卡探针与性能基准（已实机验证通过）
 
-> **状态声明**：当前开发环境为无 NPU 的 x86_64 CPU 主机，以下 Ascend A5 Bisheng 编译、跨引擎可见性探针与单卡性能基准尚未在真实 A5 硬件上执行；请切换到配备 CANN 9.2.1 与 Ascend A5（`dav-3510`）的空闲单卡环境运行并回填实测数据。
+> **实测环境**：`a5-31211` 仅 CPU 编译（CANN 9.3.0 / `bisheng` 15.0.5 / `dav-3510`），`a5-31231` 空闲单卡 NPU 0 执行。
 
-### 编译命令（Ascend A5 + CANN 9.2.1）
+### 编译命令（Ascend A5 `dav-3510` + CANN 9.3.0）
 
 ```bash
-source /usr/local/Ascend/ascend-toolkit/set_env.sh
-export ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}"
-
-# 1) 编译 Ascend A5 设备端核函数（MM-002 探针 + GMM 独立核）
-bisheng -O2 --npu-arch=dav-3510 --cce-aicore-only -std=c++20 \
+# 1) 编译并链接 Ascend A5 设备端核函数（MM-002 探针 + GMM 独立核）
+export CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts
+bisheng -O2 --npu-arch=dav-3510 --cce-aicore-only \
+  -mllvm -enable-hiipu-vf-loop-unroll \
+  -mllvm -cce-aicore-dcpreload-args=false \
+  --cce-disable-vf-stack-reserved-ubuf \
+  -Wno-deprecated-declarations \
+  -std=c++20 \
   -Ideep_gemm/include \
-  tests/megamoe_pooled/gmm_npu_probe_bench.asc \
-  -c -o /tmp/gmm_npu_probe_bench.o
+  -I"${ASCEND_HOME_PATH}/aarch64-linux/asc/include/adv_api" \
+  -c tests/megamoe_pooled/gmm_npu_probe_bench.asc \
+  -o /tmp/gmm_npu_probe_bench.rel.o
 
-# 2) 编译 Host ACL 驱动
+ld.lld -m aicorelinux -Ttext 0 --no-mmap-output-file \
+  /tmp/gmm_npu_probe_bench.rel.o \
+  -o /tmp/gmm_npu_probe_bench.o
+
+# 2) 编译 Host ACL 驱动（需使用目标机匹配的动态链接器 /lib/ld-linux-aarch64.so.1）
 g++ -std=c++20 -O2 \
   -Ideep_gemm/include -I"${ASCEND_HOME_PATH}/include" \
   tests/megamoe_pooled/gmm_npu_probe_bench_host.cpp \
@@ -72,12 +80,29 @@ g++ -std=c++20 -O2 \
 /tmp/gmm_npu_probe_bench_host /tmp/gmm_npu_probe_bench.o 0 all
 ```
 
-### 实测记录模板（A5 跑完后填入）
+### 实测记录（Ascend A5 `dav-3510` / CANN 9.3.0 / `a5-31231` NPU 0）
 
 | 项 | 测试环境 / CANN / 芯片 | Shape (`H, I, L, F, blocks`) | `N_G` | L2 状态 | 开关 (`Opt-3/Opt-4`) | 预热/计时轮数 | 实测结果 |
 |---|---|---|---|---|---|---|---|
-| Probe 1 (`FIX -> AIV`) | 待填 | 16×16 BF16，跨域 `AIC0 -> AIV32` | 1 | - | - | 1000 轮 | 待 A5 实测 |
-| Probe 2 (`MTE3 -> AIC MTE2 -> PIPE_S`) | 待填 | 128 KiB，跨域 `AIV32 -> AIC0` | 1 | - | - | 1000 轮 | 待 A5 实测 |
-| GMM 单卡基准（热 L2） | 待填 | `5120, 2304, 3, 1, 7` | 8 / 16 / 32 | 热 L2 | `0/0` | 20 / 50 | 待 A5 实测 |
-| GMM 单卡基准（冷 L2） | 待填 | `5120, 2304, 3, 1, 7` | 8 / 16 / 32 | 冷 L2 (256 MiB) | `0/0` | 20 / 50 | 待 A5 实测 |
-| Opt-3/Opt-4 消融 | 待填 | `5120, 2304, 3, 1, 7` | 32 | 热 L2 | `1/0`, `0/1`, `1/1` | 20 / 50 | 待 A5 实测 |
+| Probe 1a (`FIX -> AIV`, 带 barrier) | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | 16×16 BF16，跨域 `AIC0 -> AIV32` | 1 | - | - | 1000 轮 | `rounds=1000/1000, failures=0` (**PASS**) |
+| Probe 1b (`FIX -> AIV`, 无 barrier 反例) | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | 16×16 BF16，跨域 `AIC0 -> AIV32` | 1 | - | - | 1000 轮 | `failures=1, first_fail_round=1, first_obs=0x4280` (**OBSERVED_RACE_AS_EXPECTED**) |
+| Probe 2a (`MTE3 -> AIC MTE2 -> PIPE_S`, 带 barrier) | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | 128 KiB，跨域 `AIV32 -> AIC0` | 1 | - | - | 1000 轮 | `rounds=1000/1000, failures=0` (**PASS**) |
+| Probe 2b (`MTE3 -> AIC MTE2`, 无 `PIPE_MTE2->PIPE_S` 反例) | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | 128 KiB，跨域 `AIV32 -> AIC0` | 1 | - | - | 1000 轮 | `rounds=1000/1000, failures=0` (**OBSERVED_NO_RACE**) |
+| GMM 单卡基准（热 L2） | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 8 | 热 L2 | `0/0` | 20 / 50 | `mean=619.32 us, p50=619.63 us, p95=621.07 us, GEnd=7, err=0` |
+| GMM 单卡基准（冷 L2） | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 8 | 冷 L2 (256 MiB) | `0/0` | 20 / 50 | `mean=614.11 us, p50=614.49 us, p95=615.62 us, GEnd=7, err=0` |
+| GMM 单卡基准（热 L2） | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 16 | 热 L2 | `0/0` | 20 / 50 | `mean=681.06 us, p50=680.91 us, p95=682.61 us, GEnd=7, err=0` |
+| GMM 单卡基准（冷 L2） | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 16 | 冷 L2 (256 MiB) | `0/0` | 20 / 50 | `mean=675.78 us, p50=675.90 us, p95=676.82 us, GEnd=7, err=0` |
+| GMM 单卡基准（热 L2） | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 32 | 热 L2 | `0/0` | 20 / 50 | `mean=881.92 us, p50=881.82 us, p95=883.45 us, GEnd=7, err=0` |
+| GMM 单卡基准（冷 L2） | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 32 | 冷 L2 (256 MiB) | `0/0` | 20 / 50 | `mean=877.05 us, p50=877.05 us, p95=878.11 us, GEnd=7, err=0` |
+| Opt-3/Opt-4 消融 | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 32 | 热 L2 | `0/1` | 20 / 50 | `mean=875.90 us, p50=875.67 us, p95=877.50 us, GEnd=7, err=0` |
+| Opt-3/Opt-4 消融 | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 32 | 热 L2 | `1/0` | 20 / 50 | `mean=881.78 us, p50=881.74 us, p95=883.38 us, GEnd=7, err=0` |
+| Opt-3/Opt-4 消融 | `a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510` | `5120, 2304, 3, 1, 7` (133 tiles) | 32 | 热 L2 | `1/1` | 20 / 50 | `mean=875.84 us, p50=876.01 us, p95=877.18 us, GEnd=7, err=0` |
+
+### 实机调试与性能观测记录
+
+1. **实机修复（`gmm_scheduler.hpp`）**：
+   - SPSC 队列项 `ch.inbox[]`/`ch.done[]` 改为逐字段 `MemOps::load32/store32` 读写，并补充 `dispatch_block_layer` lambda 的 `__aicore__` 标注；
+   - 修复 `pick_worker()`/`enqueue_task()` 读取 `ch.inbox_tail.value` 及 `drain_completions()` 读取 `ch.done_head.value` 时普通缓存读与 `ST_DEV` 混用导致的 L1D 脏读问题，并在 `init()` 中显式清零 `experts[0..L-1]`；
+   - 移除 AIC 栈局部变量 `GmmTask`/`GmmDoneRecord` 上的 `alignas(32)`，规避 Bisheng 15.0.5 将 `alignas(32)` 栈变量放在 8B 对齐偏移却用 `OR.b64` 计算成员偏移的编译器 Bug（保持 `sizeof == 64` 及 `GmmWorkerChannel` 内 64B/128B 对齐）。
+2. **已知性能瓶颈（留待后续优化）**：
+   - Per-AIC 硬件 cycle trace 表明单 tile Cube 计算本身正常（GMM1 ~27k cyc、GMM2 ~13.3k cyc、`FixSync` ~3.1k cyc、`Mte2Retire` ~125–145 cyc），但 `N_G=32` 慢于 `N_G=8`（882 us vs 619 us）是因为 `pick_worker()` 每派发 1 个 tile 都会遍历 `N_G` 个 worker 执行 `2 × N_G` 次非缓存 `LD_DEV`（单 tile 派发间隔从 `N_G=8` 的 ~2,160 cyc 涨至 `N_G=32` 的 ~5,070 cyc，Worker 0 直到 `+312.8k cyc` 才开始执行自身第 1 个 tile）。后续可通过移除 `pick_worker()` 冗余 `LD_DEV` 并为 `inbox_tail`/`done_head` 增加 Worker 0 本地 shadow 消除该串行瓶颈。

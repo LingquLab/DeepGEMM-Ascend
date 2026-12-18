@@ -10,6 +10,7 @@ struct DispatchCursor {
     uint64_t retired_mask = 0, probed_mask = 0;
     uint32_t batch = 0;
     uint32_t sent = 0; // Peer bits within the current core (at most two).
+    uint8_t bg_step = 0; // Queue-grouped background step on FullMesh cores.
     bool done = false;
     bool started = false;
     uint64_t source_miss[2]{};
@@ -112,147 +113,176 @@ __aicore__ inline void advance_fast_dispatch(
         return hit;
     };
 
+    const auto process_step = [&](uint32_t step, uint32_t batch, bool& pending) __aicore__ {
+        const uint32_t first = plan.begin(batch);
+        const uint32_t bit = 1u << (step / kNumAICores);
+        if (cursor.sent & bit) return;
+        const uint32_t peer = layout::dispatch_rotated_peer(step, rank, ranks);
+
+#if DG_DISPATCH_RETIRE_MODE != 1
+        if (!check_retired(peer, batch)) {
+            pending = true;
+            return;
+        }
+#endif
+        const uint32_t expert = peer * plan.local + first;
+        auto src = kWorkspace.dispatch_expert_source.get_ptr(buffer, expert);
+        const bool pair = plan.end(batch) == first + 2;
+        auto next = pair ? kWorkspace.dispatch_expert_source.get_ptr(buffer, expert + 1) : src;
+        if (asc_load_dev(&src->epoch) != epoch || (pair && asc_load_dev(&next->epoch) != epoch)) {
+            if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
+                auto& miss = cursor.source_miss[step / kNumAICores];
+                if (!miss) miss = trace.now();
+            }
+            pending = true;
+            return;
+        }
+        if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
+            auto& miss = cursor.source_miss[step / kNumAICores];
+            if (miss) {
+                trace.end(PhaseEvent::DispatchSourceWait, miss, batch, peer, expert);
+                miss = 0;
+            }
+        }
+        asc_sync_data_barrier(DSB_DDR);
+        const uint32_t prefix = asc_load_dev(&src->packet_prefix);
+#if DG_DISPATCH_RETIRE_MODE == 1
+        if (prefix & layout::kPeerRetiredBit) cursor.retired_mask |= 1ULL << peer;
+        if (!check_retired(peer, batch)) {
+            pending = true;
+            return;
+        }
+#endif
+        cursor.sent |= bit;
+        const uint32_t n0 = asc_load_dev(&src->rows);
+        const uint32_t rows = plan.rows(batch, n0 + (pair ? asc_load_dev(&next->rows) : 0u));
+        if (!rows) return;
+        const auto start = trace.now();
+        if constexpr (kTrace || PhaseTrace<kTrace>::kTimer)
+            trace.record(PhaseEvent::DispatchSourceReady, start, start, batch, peer, rows, expert);
+        if (!network.has_peer(peer) || network.cache[peer].dispatch_mte) {
+            assert(peer / 8 == rank / 8 && peer != rank);
+            constexpr uint32_t stride = layout::dispatch_zc_row_stride(cfg.hidden);
+            auto base = layout::SymBuffer::map(buffer, peer, offsets);
+            auto dst = base + inbox + uint64_t{(prefix & ~layout::kPeerRetiredBit) + plan.offset(batch)} * stride;
+            constexpr PipeEvent<PIPE_V, PIPE_MTE3> packed{6};
+            constexpr PipeEvent<PIPE_MTE3, PIPE_S> written{3};
+            for (uint32_t row = 0; row < rows; ++row) {
+                asc_vf_call<vf_pack_intra_row<kWorkspace>>(
+                    dim3(layout::kDispatchSimtThreads, 1, 1), local_row, routes, expert,
+                    plan.offset(batch) + row, n0, reinterpret_cast<__gm__ uint32_t*>(x),
+                    reinterpret_cast<__gm__ uint32_t*>(sf));
+                notify<PIPE_V, PIPE_MTE3>(packed);
+                wait<PIPE_V, PIPE_MTE3>(packed);
+                copy_ub_to_gm(reinterpret_cast<__gm__ uint32_t*>(dst + uint64_t{row} * stride),
+                              local_row, 1, stride / 4, stride, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                notify<PIPE_MTE3, PIPE_S>(written);
+                wait<PIPE_MTE3, PIPE_S>(written);
+            }
+            asc_sync_data_barrier(DSB_DDR);
+            asc_store_dev(kWorkspace.dispatch_chunk_ready.get_ptr(base, rank * plan.count() + batch), epoch);
+            trace.end(PhaseEvent::DispatchMteWrite, start, batch, peer, rows, expert);
+            return;
+        }
+        // Never mix WQEs from different SQs in one UB stage.
+        auto* next_queue = peer == mesh.mesh_peer ? &mesh : &network;
+        assert(peer / 8 != rank / 8 || next_queue == &mesh);
+        if (active != next_queue) {
+            publish();
+            active = next_queue;
+            state = active->state;
+        }
+        if (merge_first && !layout::fits_dispatch_prefix(jobs, bb, rows)) {
+            if (bb) publish();
+            merge_first = false;
+        }
+        const uint32_t head = state->head;
+        uint32_t sent = 0;
+        while (sent < rows) {
+            // A UB flush alone never requires an extra SO. Checkpoint a
+            // data fragment only when the SQ itself cannot fit the tail.
+            const uint32_t used = state->head - state->start_head;
+            assert(state->sq_depth > layout::kDispatchSqReserve + 3 && state->cq_depth >= 2);
+            const uint32_t room = state->sq_depth - layout::kDispatchSqReserve - 1u;
+            const uint32_t remaining = rows - sent;
+            if (used + min(room, ((remaining + 1u) & ~1u) + 1u) > room ||
+                state->completions - state->completed + 1 >= state->cq_depth) {
+                publish();
+                retire(*active);
+            }
+            const uint32_t free_bb = room - (state->head - state->start_head);
+            const uint32_t n = min(remaining, (min(capacity, free_bb) - 1u) & ~1u);
+            const bool final = n == remaining;
+            const uint32_t data = (n + 1u) / 2u;
+            const uint32_t needed = data * 2 + static_cast<uint32_t>(final);
+            // Ring as soon as a full stage is copied to SQ. Each batch
+            // keeps its own ordered Ready. No extra CQE for a UB split.
+            if (bb + needed > capacity) {
+                if (ranges[nr - 1].ready) publish();
+                else flush();  // Do not expose a partial batch without a checkpoint.
+            }
+            auto& r = ranges[nr++];
+            const uint32_t from = plan.offset(batch) + sent;
+            r.inbox = inbox + uint64_t{(prefix & ~layout::kPeerRetiredBit) + from} * layout::dispatch_zc_row_stride(cfg.hidden);
+            r.ready_dst = kWorkspace.dispatch_chunk_ready.offset + (uint64_t{rank} * plan.count() + batch) * kL2SectorBytes;
+            r.epoch_addr = reinterpret_cast<uint64_t>(&src->epoch);
+            r.peer = peer;
+            r.first_expert = expert;
+            r.first_rows = n0;
+            r.row_begin = from;
+            r.rows = n;
+            r.bb_begin = bb;
+            r.job_begin = jobs;
+            jobs += data + static_cast<uint32_t>(final);
+            r.job_end = jobs;
+            r.ready = final;
+            const bool checkpoint = final || ((remaining + 1u) & ~1u) + 1u > free_bb;
+            r.flags = checkpoint ? ordered | completion : 0u;
+            if (checkpoint) ++state->completions;
+            bb += needed;
+            state->head += needed;
+            sent += n;
+        }
+        if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
+            trace.end(PhaseEvent::DispatchWritePack, start, first, peer, rows, batch);
+            trace.end(PhaseEvent::DispatchBatch, start, batch, peer, rows,
+                      (uint64_t{head} << 32) | state->head);
+        }
+    };
+
+    // On FullMesh cores, group background batches (>= 1) by queue (all network
+    // batches first, then all FullMesh batches) to avoid ping-ponging SQs and
+    // splitting publish() calls across every batch.
+    if (cursor.batch > 0 && mesh.mesh_peer != ~0u && core + kNumAICores < remote) {
+        for (; cursor.bg_step < 2; ++cursor.bg_step) {
+            const uint32_t step = core + static_cast<uint32_t>(cursor.bg_step) * kNumAICores;
+            for (; cursor.batch < plan.count(); ++cursor.batch) {
+                bool pending = false;
+                process_step(step, cursor.batch, pending);
+                if (pending) {
+                    publish();
+                    return;
+                }
+                cursor.sent = 0;
+            }
+            cursor.batch = 1;
+        }
+        publish();
+        cursor.done = true;
+        if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
+            const auto end = trace.now();
+            trace.record(PhaseEvent::DispatchSendDone, end, end, core, plan.count(), state->committed_head);
+        }
+        return;
+    }
+
     // Always finish a batch before advancing to the next. A delayed peer may
     // retry without re-posting any other peer already accepted in this batch.
     for (; cursor.batch < plan.count(); ++cursor.batch) {
         const uint32_t batch = cursor.batch;
-        const uint32_t first = plan.begin(batch);
         bool pending = false;
-        for (uint32_t step = core; step < remote; step += kNumAICores) {
-            const uint32_t bit = 1u << (step / kNumAICores);
-            if (cursor.sent & bit) continue;
-            const uint32_t peer = layout::dispatch_rotated_peer(step, rank, ranks);
-
-#if DG_DISPATCH_RETIRE_MODE != 1
-            if (!check_retired(peer, batch)) {
-                pending = true;
-                continue;
-            }
-#endif
-            const uint32_t expert = peer * plan.local + first;
-            auto src = kWorkspace.dispatch_expert_source.get_ptr(buffer, expert);
-            const bool pair = plan.end(batch) == first + 2;
-            auto next = pair ? kWorkspace.dispatch_expert_source.get_ptr(buffer, expert + 1) : src;
-            if (asc_load_dev(&src->epoch) != epoch || (pair && asc_load_dev(&next->epoch) != epoch)) {
-                if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
-                    auto& miss = cursor.source_miss[step / kNumAICores];
-                    if (!miss) miss = trace.now();
-                }
-                pending = true;
-                continue;
-            }
-            if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
-                auto& miss = cursor.source_miss[step / kNumAICores];
-                if (miss) {
-                    trace.end(PhaseEvent::DispatchSourceWait, miss, batch, peer, expert);
-                    miss = 0;
-                }
-            }
-            asc_sync_data_barrier(DSB_DDR);
-            const uint32_t prefix = asc_load_dev(&src->packet_prefix);
-#if DG_DISPATCH_RETIRE_MODE == 1
-            if (prefix & layout::kPeerRetiredBit) cursor.retired_mask |= 1ULL << peer;
-            if (!check_retired(peer, batch)) {
-                pending = true;
-                continue;
-            }
-#endif
-            cursor.sent |= bit;
-            const uint32_t n0 = asc_load_dev(&src->rows);
-            const uint32_t rows = plan.rows(batch, n0 + (pair ? asc_load_dev(&next->rows) : 0u));
-            if (!rows) continue;
-            const auto start = trace.now();
-            if constexpr (kTrace || PhaseTrace<kTrace>::kTimer)
-                trace.record(PhaseEvent::DispatchSourceReady, start, start, batch, peer, rows, expert);
-            if (!network.has_peer(peer) || network.cache[peer].dispatch_mte) {
-                assert(peer / 8 == rank / 8 && peer != rank);
-                constexpr uint32_t stride = layout::dispatch_zc_row_stride(cfg.hidden);
-                auto base = layout::SymBuffer::map(buffer, peer, offsets);
-                auto dst = base + inbox + uint64_t{(prefix & ~layout::kPeerRetiredBit) + plan.offset(batch)} * stride;
-                constexpr PipeEvent<PIPE_V, PIPE_MTE3> packed{6};
-                constexpr PipeEvent<PIPE_MTE3, PIPE_S> written{3};
-                for (uint32_t row = 0; row < rows; ++row) {
-                    asc_vf_call<vf_pack_intra_row<kWorkspace>>(
-                        dim3(layout::kDispatchSimtThreads, 1, 1), local_row, routes, expert,
-                        plan.offset(batch) + row, n0, reinterpret_cast<__gm__ uint32_t*>(x),
-                        reinterpret_cast<__gm__ uint32_t*>(sf));
-                    notify<PIPE_V, PIPE_MTE3>(packed);
-                    wait<PIPE_V, PIPE_MTE3>(packed);
-                    copy_ub_to_gm(reinterpret_cast<__gm__ uint32_t*>(dst + uint64_t{row} * stride),
-                                  local_row, 1, stride / 4, stride, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
-                    notify<PIPE_MTE3, PIPE_S>(written);
-                    wait<PIPE_MTE3, PIPE_S>(written);
-                }
-                asc_sync_data_barrier(DSB_DDR);
-                asc_store_dev(kWorkspace.dispatch_chunk_ready.get_ptr(base, rank * plan.count() + batch), epoch);
-                trace.end(PhaseEvent::DispatchMteWrite, start, batch, peer, rows, expert);
-                continue;
-            }
-            // Never mix WQEs from different SQs in one UB stage.
-            auto* next_queue = peer == mesh.mesh_peer ? &mesh : &network;
-            assert(peer / 8 != rank / 8 || next_queue == &mesh);
-            if (active != next_queue) {
-                publish();
-                active = next_queue;
-                state = active->state;
-            }
-            if (merge_first && !layout::fits_dispatch_prefix(jobs, bb, rows)) {
-                if (bb) publish();
-                merge_first = false;
-            }
-            const uint32_t head = state->head;
-            uint32_t sent = 0;
-            while (sent < rows) {
-                // A UB flush alone never requires an extra SO. Checkpoint a
-                // data fragment only when the SQ itself cannot fit the tail.
-                const uint32_t used = state->head - state->start_head;
-                assert(state->sq_depth > layout::kDispatchSqReserve + 3 && state->cq_depth >= 2);
-                const uint32_t room = state->sq_depth - layout::kDispatchSqReserve - 1u;
-                const uint32_t remaining = rows - sent;
-                if (used + min(room, ((remaining + 1u) & ~1u) + 1u) > room ||
-                    state->completions - state->completed + 1 >= state->cq_depth) {
-                    publish();
-                    retire(*active);
-                }
-                const uint32_t free_bb = room - (state->head - state->start_head);
-                const uint32_t n = min(remaining, (min(capacity, free_bb) - 1u) & ~1u);
-                const bool final = n == remaining;
-                const uint32_t data = (n + 1u) / 2u;
-                const uint32_t needed = data * 2 + static_cast<uint32_t>(final);
-                // Ring as soon as a full stage is copied to SQ. Each batch
-                // keeps its own ordered Ready. No extra CQE for a UB split.
-                if (bb + needed > capacity) {
-                    if (ranges[nr - 1].ready) publish();
-                    else flush();  // Do not expose a partial batch without a checkpoint.
-                }
-                auto& r = ranges[nr++];
-                const uint32_t from = plan.offset(batch) + sent;
-                r.inbox = inbox + uint64_t{(prefix & ~layout::kPeerRetiredBit) + from} * layout::dispatch_zc_row_stride(cfg.hidden);
-                r.ready_dst = kWorkspace.dispatch_chunk_ready.offset + (uint64_t{rank} * plan.count() + batch) * kL2SectorBytes;
-                r.epoch_addr = reinterpret_cast<uint64_t>(&src->epoch);
-                r.peer = peer;
-                r.first_expert = expert;
-                r.first_rows = n0;
-                r.row_begin = from;
-                r.rows = n;
-                r.bb_begin = bb;
-                r.job_begin = jobs;
-                jobs += data + static_cast<uint32_t>(final);
-                r.job_end = jobs;
-                r.ready = final;
-                const bool checkpoint = final || ((remaining + 1u) & ~1u) + 1u > free_bb;
-                r.flags = checkpoint ? ordered | completion : 0u;
-                if (checkpoint) ++state->completions;
-                bb += needed;
-                state->head += needed;
-                sent += n;
-            }
-            if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
-                trace.end(PhaseEvent::DispatchWritePack, start, first, peer, rows, batch);
-                trace.end(PhaseEvent::DispatchBatch, start, batch, peer, rows,
-                          (uint64_t{head} << 32) | state->head);
-            }
-        }
+        for (uint32_t step = core; step < remote; step += kNumAICores)
+            process_step(step, batch, pending);
         // Do not wait for a later source or probe another batch once the
         // first pair is larger than four rows. Limit lookahead to two batches.
         const bool extend = merge_first && bb && batch < 2 && batch + 1 < plan.count() &&

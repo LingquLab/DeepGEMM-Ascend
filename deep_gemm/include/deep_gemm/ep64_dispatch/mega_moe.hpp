@@ -3687,13 +3687,29 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 #if DEEP_GEMM_DISPATCH_TILEXR
         if constexpr (kRunDispatch) {
             if (!dispatch.done) {
+                // Once batch 0 is published, prioritize finishing the first-wave pull blocks
+                // whose rows belong strictly to already-published batches so AIC starts GMM1
+                // immediately while background batches overlap with compute.
+                const uint32_t first_wave_limit = metadata_ready
+                    ? min(num_first_wave_blocks, num_routed_m_blocks)
+                    : num_first_wave_blocks;
+                const bool pull_first_wave =
+                    dispatch.batch > 0 &&
+                    dispatch_plan.stripe_rows == 0 &&
+                    pull.pool_block_idx < first_wave_limit &&
+                    (pull.valid_m == 0 ||
+                     dispatch_plan.batch(pull.expert.local_expert_idx, 0) < dispatch.batch);
+                if (pull_first_wave) {
+                    advance_dispatch_pull();
+                    return false;
+                }
                 advance_fast_dispatch<kWorkspace>(dispatch, jetty, mesh, dispatch_ranges, reinterpret_cast<__ubuf__ uint32_t*>(ub_push_token.ptr()),
                                                   buffer, ub_offsets.ptr(),
                                                   rank_idx, core_idx, dispatch_plan, dispatch_epoch, retire_queue, trace);
                 if (!dispatch.done) {
                     // Only Pull uses disjoint UB here. Never run Combine until all
                     // outbound batches have released the SQ and push scratch.
-                    if (dispatch.batch && pull.pool_block_idx < num_first_wave_blocks)
+                    if (dispatch.batch && pull.pool_block_idx < first_wave_limit)
                         advance_dispatch_pull();
                     return false;
                 }

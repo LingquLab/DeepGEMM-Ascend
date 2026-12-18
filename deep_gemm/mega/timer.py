@@ -59,6 +59,8 @@ DETAILS = {
     74: ('AIV_DISPATCH_MTE_WRITE', 'batch peer rows expert'),
     76: ('AIV_DISPATCH_SETUP', 'sender ranks mesh_peer'),
     77: ('AIV_DISPATCH_RETIRE_PROBE', 'batch peer hit'),
+    78: ('AIV_DISPATCH_PULL_SETUP', 'tile expert first_row valid_rows'),
+    79: ('AIV_DISPATCH_PULL_ROW', 'tile peer batch row_info'),
 }
 VERSION_OFFSET = COUNTERS_PER_CORE - 1
 CYCLES_PER_US = 1000  # asc_get_system_cycle uses the 1 GHz system counter.
@@ -185,14 +187,23 @@ def decode(raw, rank=0, *, details=None):
 
         for slot, family in enumerate(FIXED_NAMES):
             record(family, -1, slot, optional=slot != 0)
+        # Each routed Linear1 task emits a wait and an issue on the same AIC.
+        # Reuse its existing tile tag without changing the v5 device buffer.
+        waits = []
         for event_type, family in enumerate(DYNAMIC_NAMES):
             count = int(raw[count_base + event_type])
             if not 0 <= count <= MAX_DYNAMIC_ITER:
                 raise ValueError(f'rank {rank} lane {lane}: {family} count {count} exceeds capacity '
                                  f'{MAX_DYNAMIC_ITER} or is invalid; refusing a truncated trace')
             offset = len(FIXED_NAMES) + event_type * MAX_DYNAMIC_ITER
+            if family == 'AIC_GMM1_WAIT':
+                waits = range(len(events), len(events) + count)
             for index in range(count):
                 record(family, index, offset + index)
+                if family == 'AIC_GMM1_ISSUE' and count == len(waits):
+                    w = waits[index]
+                    if events[w][6] <= events[-1][5]:
+                        events[w] = (*events[w][:7], events[-1][7], None)
         if lane_idx == 0:
             continue
         stream = DISPATCH_BASE + (2 * core + lane_idx - 1) * DISPATCH_STRIDE
@@ -216,6 +227,13 @@ def decode(raw, rank=0, *, details=None):
                     args.update(transport='network', ports=group, qp=index)
                 elif group:  # Original v5 doorbells have no route tag.
                     raise ValueError(f'Invalid doorbell route group {group}')
+            if event_id == 79:
+                info = args.pop('row_info')
+                kind = info >> 32
+                if not 0 <= kind <= 3:
+                    raise ValueError(f'Invalid Dispatch Ready state {kind}')
+                args.update(row=info & 0xffff, src_slot=(info >> 16) & 0xffff,
+                            ready=('self', 'first_hit', 'reuse', 'after_miss')[kind])
             if event_id == 65:
                 heads = args.pop('heads')
                 args.update(previous_head=(heads >> 32) & 0xffffffff, head=heads & 0xffffffff)

@@ -71,7 +71,31 @@ static void check_ep32_ports() {
     }
 }
 
+static void check_pull_owners() {
+    for (uint32_t rank = 0; rank < 32; ++rank) {
+        for (uint32_t expert = 0; expert < 6; expert += 2) {
+            for (uint32_t rows = 1; rows <= 64; ++rows) {
+                std::vector<bool> hit(rows);
+                for (uint32_t core = 0; core < 32; ++core) {
+                    const auto lane = l::dispatch_pull_lane(core, rank, expert);
+                    assert(lane == l::dispatch_pull_lane(core, rank, expert + 1));
+                    for (uint32_t row = lane; row < rows; row += 32) {
+                        assert(!hit[row]);
+                        hit[row] = true;
+                    }
+                }
+                assert(std::all_of(hit.begin(), hit.end(), [](bool h) { return h; }));
+            }
+        }
+        uint32_t seen = 0;
+        for (uint32_t batch = 0; batch < 32; ++batch)
+            seen |= 1u << l::dispatch_pull_lane(0, rank, batch * 2);
+        assert(seen == ~0u);
+    }
+}
+
 int main() {
+    check_pull_owners();
     // EP32 balanced B0+B1+B2: 6 jobs/9 BB at BS32, 9 jobs/15 BB at BS64.
     static_assert(l::fits_dispatch_prefix(4, 6, 2));
     static_assert(l::fits_dispatch_prefix(6, 10, 4));
@@ -106,6 +130,9 @@ int main() {
                 assert(source < total && !seen[source]);
                 seen[source] = true;
                 assert(l::dispatch_stripe_row(source, total, ranks) == row);
+                const auto loc = l::dispatch_stripe_location(row, total, ranks);
+                assert(loc.rank < ranks && loc.slot < n);
+                assert(loc.rank * n + loc.slot == source);
                 assert(source % n == slots[source / n]++);
                 if (n >= l::BLOCK_M / ranks && row < l::BLOCK_M)
                     assert(source % n < l::BLOCK_M / ranks);

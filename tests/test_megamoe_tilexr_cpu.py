@@ -274,6 +274,24 @@ class TileXRContract(unittest.TestCase):
             dispatch_combine_policy(args, ((5120, 2304), 384, 6, 512, 1, None, 10), 64)
         args.combine_policy = 'urma-v0'
         self.assertTrue(dispatch_combine_policy(args, config, 16))
+    def test_dispatch_tail_uses_physical_lane_and_records_tied_sources(self):
+        import numpy as np
+        from megamoe_tilexr_trace import _dispatch_tail
+        array = np.zeros((96, 5, 8), dtype=np.int64)
+        for c in range(32):
+            lane = array[3*c + 2]
+            lane[0, 0] = 3
+            lane[1, :5] = (10, 15, 42, 3, (c + 1) % 32)
+            lane[2, :5] = (16, 16, 79, 3, (c + 1) % 32)
+            lane[3, :4] = (20, 25 + min(30, c), 10, 3)
+        array[0, 0, 0] = 1
+        array[0, 1, :5] = (2, 60, 60, 9, 3)
+        tail, = _dispatch_tail(array)
+        self.assertEqual(tail['last'], [dict(core=30, sources=[31], inbox_cycles=5),
+                                        dict(core=31, sources=[0], inbox_cycles=5)])
+        self.assertEqual(tail['sync_gap_cycles'], {'1': 30, '16': 15, '28': 3, '31': 0})
+        self.assertEqual(tail['max_input_wait_cycles'], 58)
+
     def test_phase_trace_rejects_events_from_an_excluded_stage(self):
         import numpy as np
         from megamoe_tilexr_trace import export_trace
@@ -289,7 +307,7 @@ class TileXRContract(unittest.TestCase):
             record = export_trace(Trace(array), root / 'combine.npy', 'combine')
             self.assertTrue(record['complete'])
             self.assertEqual(record['stage_exclusion'], 'PASS')
-            for event in range(62, 70):
+            for event in (*range(62, 70), 78, 79):
                 array[:, 1, 2] = event
                 result = export_trace(Trace(array), root / f'{event}.npy', 'dispatch')
                 self.assertIn(str(event), result['event_names'])

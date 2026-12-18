@@ -90,6 +90,14 @@ Perfetto 中查看 AIV1 的 `AIV_DISPATCH_WQE_BUILD`、`AIV_DISPATCH_SQ_PUBLISH`
 | 72 | DispatchSourceWait | 本地源 epoch 首次未命中到重试命中，可包含其他 peer 的工作 | 批次 / 目标 peer / 首专家 | 0 |
 | 76 | DispatchSetup | AIV1 启动偏移表 DMA 到队列和偏移表就绪 | 核 / rank 数 / FullMesh peer | 0 |
 | 77 | DispatchRetireProbe | 首次检查及重试命中，首轮本地直接通过 | 批次 / 目标 peer / 命中 | 0 |
+| 78 | DispatchPullSetup | 成功取得当前块的专家、行分工和前缀的准备区间 | M 块 / 本地专家 / 本核首行 | 块内有效行数 |
+| 79 | DispatchPullRow | 成功推进该行的 Issue 起点，限双专家分批且该专家不超过 64 行 | M 块 / 源 rank / 消费批次 | Ready 状态、源槽和物理行 |
+
+EP32 在双专家分批且单个专家不超过 64 行时，按目标 rank 和消费批次轮换接收核。核心编号与源 rank 可不同，物理行布局保持不变。对均衡来源，按条带直接计算源 rank 和槽位，每个专家的公共 Inbox 偏移只累计一次。各来源行数不同的专家仍使用逐来源前缀。
+
+在 Perfetto 查看 `AIV_DISPATCH_PULL_ROW` 的 `peer`、`row`、`src_slot` 和 `ready`。事件 79 的 flags 从低到高分别为 16 位物理行、16 位源槽和 Ready 状态（0 自卡、1 首次命中、2 复用、3 重试命中）。同一 AIC 的 GMM1 Wait 和 Issue 数量一致且时间顺序匹配时，Timer 解码器用对应 Issue 的 `routed_tile` 标记 Wait。
+
+无丢失的 Phase 摘要在 `dispatch_tail` 中列出收齐 32 核 Sync 的每个块。以 cycle 计，`sync_gap_cycles` 给出最后完成与第 1、16、28、31 个完成核的间隔，`max_input_wait_cycles` 为最长 AIC 输入等待。并列最后的核全部列在 `last`，其中 `sources` 只包含事件 79 记录的来源，`inbox_cycles` 是该核在该块的 Inbox 等待累计值。Ready 记录接收端的观测时刻，无法直接确定链路到达时刻。
 | 73 | DispatchRecordRetry | 路由记录首次未命中到重试命中，可包含其他工作 | M 块 / 源 peer / 源槽号 | 0 |
 
 在同一 rank 和 lane 上按 SQ head 区间关联 65、62、63、64，head 按无符号 32 位处理。门铃可以覆盖多个批次。比较首个 64 结束到最后一个 62 结束的时间和 66 的可见窗口。66 每个来源最多采 16 次，首次命中即停止，没有命中不能断言丢包。首次即命中只有上界，未命中后命中可给出观察区间。67 是消费者看到 Ready 的时刻。跨 rank 对齐需考虑校准误差。38 与 65 重叠，不能与内层耗时相加。

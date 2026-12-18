@@ -2349,6 +2349,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     uint32_t hit_batch = ~0u, recv_block = ~0u;
     uint64_t record_miss = 0;
     uint64_t hit_sources = 0;
+    uint32_t uniform_prefix = 0;
 #endif
 
     struct DispatchPullRound {
@@ -2382,11 +2383,20 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                                                         kConfig.get_num_linear1_n_blocks()))
                 return round;
 
+#if DEEP_GEMM_DISPATCH_TILEXR
+            const uint64_t setup_start = trace.now();
+#endif
             uint32_t expert_m_begin;
             pull.valid_m = pull.expert.advance_to(buffer, pull.pool_block_idx, &expert_m_begin, not metadata_ready);
             if (pull.valid_m == 0)
                 return round;
             pull.expert_m_begin = expert_m_begin;
+#if DEEP_GEMM_DISPATCH_TILEXR
+            if constexpr (kBalancedSourceRows && kPeerOwner && kConfig.num_ranks == 32 && kNumAICores == 32) {
+                if (!dispatch_plan.stripe_rows && pull.expert.num_expert_tokens <= 2 * kNumAICores)
+                    pull.m_idx_in_block = layout::dispatch_pull_lane(core_idx, rank_idx, pull.expert.local_expert_idx);
+            }
+#endif
             if (expert_m_begin == 0) {
                 pull.src_m_end = kWorkspace.expert_src_m_end.get_ptr(buffer, pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
                 // Invalidate only this ready prefix row.
@@ -2439,6 +2449,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     }
                 }
             }
+#if DEEP_GEMM_DISPATCH_TILEXR
+            if constexpr (kTrace || PhaseTrace<kTrace>::kTimer)
+                trace.end(PhaseEvent::DispatchPullSetup, setup_start, pull.pool_block_idx,
+                          pull.expert.local_expert_idx, pull.m_idx_in_block, pull.valid_m);
+#endif
             if constexpr (not kBalancedSourceRows) {
                 pull.src_m_idx = static_cast<uint64_t>(expert_m_begin + core_idx) * pull.src_m_stride % pull.expert.num_expert_tokens;
                 if (pull.src_rank_idx != 0 and pull.src_m_idx < pull.src_m_end[pull.src_rank_idx - 1])
@@ -2456,11 +2471,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 const uint32_t row = pull.expert_m_begin + m_idx_in_block;
 #if DEEP_GEMM_DISPATCH_TILEXR
                 const uint32_t total = pull.expert.num_expert_tokens;
-                uint32_t idx = pull.src_m_stride == 0 ? layout::dispatch_stripe_source(row, total, kConfig.num_ranks)
-                    : static_cast<uint64_t>(row) * pull.src_m_stride % total;
-                src_rank_idx = 0;
-                while (idx >= pull.src_m_end[src_rank_idx]) ++src_rank_idx;
-                src_slot_idx = idx - (src_rank_idx ? pull.src_m_end[src_rank_idx - 1] : 0);
+                if (pull.src_m_stride == 0) {
+                    const auto src = layout::dispatch_stripe_location(row, total, kConfig.num_ranks);
+                    src_rank_idx = src.rank;
+                    src_slot_idx = src.slot;
+                } else {
+                    const uint32_t idx = static_cast<uint64_t>(row) * pull.src_m_stride % total;
+                    src_rank_idx = 0;
+                    while (idx >= pull.src_m_end[src_rank_idx]) ++src_rank_idx;
+                    src_slot_idx = idx - (src_rank_idx ? pull.src_m_end[src_rank_idx - 1] : 0);
+                }
             } else {
 #else
                 const auto source = pull.uniform_src_counts
@@ -2555,6 +2575,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             auto scale_cache = kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
 #if DEEP_GEMM_DISPATCH_TILEXR
             constexpr bool first_block_mte = false, remote_input = false;
+            uint32_t ready_kind = 0;  // self, first hit, reused, hit after miss
             if (src_rank_idx != rank_idx) {
                 const uint32_t batch = dispatch_plan.batch(pull.expert.local_expert_idx, src_slot_idx);
                 const uint32_t ready_slot = src_rank_idx * dispatch_plan.count() + batch;
@@ -2564,6 +2585,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     hit_sources = 0;
                 }
                 const uint64_t source_bit = 1ULL << src_rank_idx;
+                if constexpr (kTrace || PhaseTrace<kTrace>::kTimer)
+                    ready_kind = (hit_sources & source_bit) ? 2u : (pull.inbox_wait_begin ? 3u : 1u);
                 if (!(hit_sources & source_bit)) {
                     if (asc_load_dev(kWorkspace.dispatch_chunk_ready.get_ptr(buffer, ready_slot)) != dispatch_epoch) {
                         if (!pull.inbox_wait_begin) pull.inbox_wait_begin = trace.now();
@@ -2579,7 +2602,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     if constexpr (kTrace || PhaseTrace<kTrace>::kTimer)
                         trace.end(PhaseEvent::DispatchReadyHit, pull_begin, pull.pool_block_idx, src_rank_idx, batch, src_slot_idx);
                 }
-                const uint64_t row_idx = pull.segment_offsets[src_rank_idx] + src_slot_idx;
+                const uint64_t row_idx = uniform_prefix + pull.segment_offsets[src_rank_idx] + src_slot_idx;
                 auto row_base = kWorkspace.dispatch_expert_inbox.get_ptr(
                     buffer, uint64_t{src_rank_idx} * kWorkspace.dispatch_expert_peer_bytes +
                     row_idx * layout::dispatch_zc_row_stride(kConfig.hidden));
@@ -2789,6 +2812,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }
             trace.record(PhaseEvent::DispatchIssue, pull_begin, issue_end,
                          pull.pool_block_idx, pull.expert.local_expert_idx, 1, row_trace);
+#if DEEP_GEMM_DISPATCH_TILEXR
+            if constexpr (kTrace || PhaseTrace<kTrace>::kTimer) {
+                // Record only short experts to keep the bounded timer stream small.
+                if (!dispatch_plan.stripe_rows && pull.expert.num_expert_tokens <= 2 * kNumAICores) {
+                    const uint64_t info = (uint64_t{ready_kind} << 32) | (uint64_t{src_slot_idx} << 16) | m_idx_in_block;
+                    trace.record(PhaseEvent::DispatchPullRow, pull_begin, pull_begin, pull.pool_block_idx,
+                                 src_rank_idx, dispatch_plan.batch(pull.expert.local_expert_idx, src_slot_idx), info);
+                }
+            }
+#endif
             if (trace_remote_mte) {
                 constexpr uint64_t row_bytes = kConfig.hidden + uint64_t{kConfig.num_input_sf_pairs} * sizeof(int16_t);
                 trace.record(PhaseEvent::DispatchFirstBlockMteRead, mte_begin, issue_end,
@@ -2807,6 +2840,16 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             }
             trace.end(PhaseEvent::DispatchSync, sync_begin, pull.pool_block_idx, pull.expert.local_expert_idx, 1);
             ++ pull.pool_block_idx;
+#if DEEP_GEMM_DISPATCH_TILEXR
+            if constexpr (kBalancedSourceRows && kWorkspace.dispatch_urma_expert_segments) {
+                // Consume each uniform expert once. Its contribution is identical for
+                // every peer, so the next expert need not reread a full rank vector.
+                if (!pull.src_m_stride && pull.pool_block_idx == pull.expert.pool_block_end) {
+                    uniform_prefix += pull.expert.num_expert_tokens / kConfig.num_ranks;
+                    pull.segment_prefix_experts = pull.expert.local_expert_idx + 1;
+                }
+            }
+#endif
             pull.m_idx_in_block = core_idx;
             if constexpr (kPeerOwner)
                 pull.valid_m = 0;

@@ -386,13 +386,24 @@ __aicore__ constexpr MeshRows mesh_combine_rows(uint32_t peer, uint32_t ranks,
     return {peer * width, (peer + 1) * width};
 }
 
-// A zero stride selects round-major source rows when every source count is equal.
-__aicore__ constexpr uint32_t dispatch_stripe_source(uint32_t row, uint32_t total, uint32_t ranks) {
+// Rotate physical row owners, never the destination layout. Both pitches
+// are coprime with 32, so a source visits every lane across ranks/batches.
+// The same pair of experts shares one shift and can reuse the Ready bit.
+__aicore__ constexpr uint32_t dispatch_pull_lane(uint32_t core, uint32_t rank, uint32_t expert) {
+    return (core + 5u * rank + 11u * (expert / 2) + 1u) % 32u;
+}
+
+// Zero stride means equal source counts. Decode directly, including a short final stripe.
+__aicore__ constexpr DispatchSourceRow dispatch_stripe_location(uint32_t row, uint32_t total, uint32_t ranks) {
     const uint32_t quota = BLOCK_M / ranks, per_source = total / ranks;
     const uint32_t round = row / BLOCK_M, offset = row % BLOCK_M;
     const uint32_t remaining = per_source - round * quota;
     const uint32_t width = remaining < quota ? remaining : quota;
-    return offset / width * per_source + round * quota + offset % width;
+    return {offset / width, round * quota + offset % width};
+}
+__aicore__ constexpr uint32_t dispatch_stripe_source(uint32_t row, uint32_t total, uint32_t ranks) {
+    const auto src = dispatch_stripe_location(row, total, ranks);
+    return src.rank * (total / ranks) + src.slot;
 }
 __aicore__ constexpr uint32_t dispatch_stripe_row(uint32_t source_index, uint32_t total, uint32_t ranks) {
     const uint32_t quota = BLOCK_M / ranks, per_source = total / ranks;

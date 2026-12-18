@@ -230,14 +230,24 @@ class TimerTests(unittest.TestCase):
             self.assertIn(('AIV0', '2000', '3200'),
                           {(r['lane'], r['start_cycle'], r['end_cycle']) for r in rows})
 
+    def test_gmm1_wait_uses_same_lane_issue_tile_only_for_paired_calls(self):
+        raw = Raw()
+        raw.event(0, 'AIC_GMM1_WAIT', 1001, 1200)
+        raw.event(0, 'AIC_GMM1_ISSUE', 1202, 1500, tile=5)
+        raw.event(3, 'AIC_GMM1_WAIT', 1020, 1400)
+        waits = {r[1]: r[7] for r in timer.decode(raw) if r[3] == 'AIC_GMM1_WAIT'}
+        self.assertEqual(waits, {0: 5, 1: None})
+
     def test_native_dispatch_details_without_phase_buffer(self):
         raw = Raw()
         base = timer.DISPATCH_BASE + 63 * timer.DISPATCH_STRIDE
-        ids = [76, 70, 77, 72, 68, 38, 65, 62, 63, 64, 58, 69, 71, 73, 42, 67, 14, 75]
+        ids = [76, 70, 77, 72, 68, 38, 65, 62, 63, 64, 58, 69, 71, 73, 42, 67, 14, 75, 78, 79]
         raw.data[base] = len(ids)
         for i, event_id in enumerate(ids):
             t = 1100 + i * 100
             values = [t, t if event_id in (70, 68, 69, 71) else t + 10, event_id, 2, 17, 3, 0]
+            if event_id == 79:
+                values[-1] = (2 << 32) | (1 << 16) | 19
             if event_id == 64:
                 values[-1] = (2 << 32) | 56
             if event_id == 75:
@@ -264,6 +274,10 @@ class TimerTests(unittest.TestCase):
         self.assertEqual(rows[65]['peer'], '17')
         self.assertEqual(rows[65]['batch'], '2')
         events = {e['args']['phase_id']: e for e in result['traceEvents'] if 'phase_id' in e.get('args', {})}
+        self.assertEqual(events[78]['args']['first_row'], 3)
+        self.assertEqual(events[79]['args']['row'], 19)
+        self.assertEqual(events[79]['args']['ready'], 'reuse')
+        self.assertEqual(events[79]['args']['src_slot'], 1)
         self.assertEqual(events[69]['ph'], 'i')
         self.assertEqual(events[65]['args']['previous_head'], 0xffffffff)
         self.assertEqual(events[65]['args']['head'], 2)

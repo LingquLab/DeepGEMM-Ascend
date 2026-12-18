@@ -1,5 +1,11 @@
 #pragma once
 
+/*
+ * 功能：构建路由计数、source prefix 和 token metadata，并提供 Device 轮询与超时诊断工具。
+ * 调用关系：由 MegaMoE kernel 的 metadata VF 和流水线调用，按 layout 中的偏移访问 peer 内存。
+ * 资源与生命周期：借用调用方 workspace 与 UB offsets；VF 内的 scratch 用于本次 metadata 构建。
+ */
+
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
 

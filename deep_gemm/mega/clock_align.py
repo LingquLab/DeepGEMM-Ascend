@@ -1,4 +1,8 @@
-"""校准 Ascend 950 设备时钟，并在当前 NPU stream 上定时放行。"""
+"""功能：采集 rank 间时钟样本、估计 offset，并在当前 NPU stream 上排队定时等待。
+调用关系：融合与分步测试通过 launch context 获取回调，借助 _C kernel 和控制通信交换时间戳。
+资源与生命周期：ClockAlign 保留样本、release Tensor 和 mailbox；借用 TileXR mailbox 时，
+communicator 由外部 owner 持有。各 rank 须按相同顺序调用 launch。
+"""
 
 from contextlib import contextmanager
 

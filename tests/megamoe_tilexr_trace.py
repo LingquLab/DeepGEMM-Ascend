@@ -1,5 +1,8 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-"""导出原生 GM timer 的阶段事件投影，并验证被裁剪阶段缺席。"""
+"""功能：检查被裁剪阶段没有 timer 事件，将原生事件转换为逐 lane 数组并写出 NPY/JSON。
+调用关系：由 timing 模块传入捕获结果，复用 timer 解码器和 modes 的阶段定义。
+只处理 Host 数据；事件保留原始 cycle，输出元数据另存 clock 对齐信息。
+"""
 import json
 from pathlib import Path
 

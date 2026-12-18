@@ -1,3 +1,10 @@
+"""功能：创建或复用 MegaMoE 对称 buffer、转换权重布局，并调用融合推理入口。
+调用关系：向上提供 Python inference API，向下调用 _C 的 workspace、URMA 准备和 JIT 入口；
+no-dispatch 重放由 no_dispatch 模块恢复就绪状态。
+资源与生命周期：根 buffer 与共享配置 view 持有同一 handle；数据切片借用内存，访问期间
+须保留 owner。destroy 丢弃本对象引用，HCCL 注册内存仍由进程内 pool 保留。
+"""
+
 from collections import Counter
 from pathlib import Path
 

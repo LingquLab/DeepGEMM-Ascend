@@ -1,7 +1,11 @@
 #pragma once
 // Copyright (c) 2026, DeepGEMM Ascend contributors.
-// URMA Combine 批次接口的 TileXR 队列适配；每个 AIV 独占从描述符基址起的一个 QP。
-// WQE 经 MTE3 发布；批次末尾有序 CQE 配合 SQ frontier 回收。
+/*
+ * 功能：将 Combine 行写入组装为 TileXR WRITE WQE，发布到 SQ、敲 doorbell 并等待批次完成。
+ * 调用关系：由 MegaMoE 的 AIV1 通信流水调用，使用共用 QP 布局和 TileXR UDMA Device API。
+ * 资源与生命周期：借用通道描述、SDK 队列及调用方的 UB scratch；close 等待 WQE 的 MTE3
+ * 拷贝完成，communicator 和注册内存由 Host owner 释放。
+ */
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/comm/combine_qp_layout.hpp>
 #include <deep_gemm/comm/tilexr_channel.hpp>

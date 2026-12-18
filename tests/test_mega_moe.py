@@ -1,5 +1,10 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-# 构造 MegaMoE 输入并验证融合/非融合路径；各 rank 在退出时释放自己的通信 buffer。
+"""功能：构造输入和参考结果，校验融合/分步 MegaMoE，并按参数执行采样或 profiling。
+调用关系：由集群 controller 或 CLI 启动；原生路径使用 inference 与 DeepEP baseline，
+TileXR 和通信单测分别分派到对应模块。
+资源与生命周期：case 和 base buffer 持有输入与 workspace；case 的 finally 调用 destroy，
+正常结束再销毁 base 和默认 process group，不保证异常路径已释放全部资源。
+"""
 import argparse
 from functools import partial
 import importlib.util

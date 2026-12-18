@@ -1,5 +1,8 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-"""为非融合 MegaMoE 的 API step 选择对齐位置并记录当前 stream 的 event 区间。"""
+"""功能：为分步 MegaMoE 选择 clock 对齐位置，并在调用前后记录当前 stream 的 event。
+调用关系：非融合 baseline 与通信测试共用 StepRunner；clock 和 event factory 由调用方提供。
+资源与生命周期：每轮 begin 重置记录；调用方须在 finish 读取耗时前同步对应 stream。
+"""
 
 from contextlib import nullcontext
 

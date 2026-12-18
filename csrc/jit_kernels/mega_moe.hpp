@@ -1,5 +1,12 @@
 #pragma once
 
+/*
+ * 功能：根据 workspace、计算模式和 Combine backend 生成 MegaMoE 模板实例并编译、提交 kernel。
+ * 调用关系：由 API 层传入 MegaMoEArgs，使用 Deep-JIT 编译本仓 Device kernel；
+ * 编译后调用可选的 before_launch，再向当前 NPU stream 提交。
+ * 资源与生命周期：kernel 使用的 Tensor 内存和通道为借用资源，调用方须保留至 kernel 完成。
+ */
+
 #include <torch/types.h>
 #include <functional>
 

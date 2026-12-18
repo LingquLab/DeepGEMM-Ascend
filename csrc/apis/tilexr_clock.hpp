@@ -1,6 +1,11 @@
 #pragma once
 // Copyright (c) 2026, DeepGEMM Ascend contributors.
-// 在 deep_gemm::mega_moe 命名空间内、SymmBuffer 定义后包含。
+/*
+ * 功能：校验 TileXR buffer 内的 mailbox 区间，并为 clock 创建对应的 peer view。
+ * 调用关系：由 apis/mega_moe.hpp 在 SymmBuffer 定义后、同一 namespace 内包含并注册。
+ * 资源与生命周期：返回的 view 借用 buffer；pybind keep_alive 保留传入的 SymmBuffer，
+ * 外部 communicator 仍由调用方持有。
+ */
 
 static void register_tilexr_clock(py::module_& m) {
     m.def("_tilexr_clock_mailboxes", [](const SymmBuffer& owner, uint64_t offset, uint64_t bytes) {

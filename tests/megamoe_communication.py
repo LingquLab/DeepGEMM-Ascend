@@ -1,5 +1,10 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-"""复用 DeepEP EPBuffer 测量通信 API；准备 handle、模拟输出及校验均在采样区间外。"""
+"""功能：构造可校验的 token 数据，单独运行 DeepEP Dispatch/Combine 并记录 step event。
+调用关系：由 test_mega_moe 的通信模式调用，使用 EPBuffer 和 StepRunner；准备与结果检查
+位于被测 step 之外。
+资源与生命周期：每个 case 创建 EPBuffer 和 HCCL 参考 group；destroy 先同步设备，再调用
+buffer 销毁，并在 finally 中调用参考 group 的销毁。
+"""
 
 from collections import Counter
 import json

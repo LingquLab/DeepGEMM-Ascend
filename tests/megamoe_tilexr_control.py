@@ -1,5 +1,9 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-"""验证通信使用已有TileXR Host域或HCCL；不另建Gloo tensor通信域。"""
+"""功能：交换测试所需的 CPU 数据与 clock 记录，提供 barrier、all_gather 和 all_reduce。
+调用关系：Domain 和 clock 通过同域 TileXR Host bootstrap 或已有 HCCL group 调用本模块。
+资源与生命周期：控制对象保留 Domain 或 group 引用，不创建或销毁 communicator；TileXR
+数据先序列化到本次调用的 Host buffer，HCCL 数据经临时 NPU Tensor 交换。
+"""
 import ctypes as ct
 import struct
 

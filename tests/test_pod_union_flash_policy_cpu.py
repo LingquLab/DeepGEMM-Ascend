@@ -1,4 +1,7 @@
-"""Exercise the EP64 batch sweep on CPU with the native launches stubbed."""
+"""功能：检查 Combine backend 策略、rank 到 host 的映射，以及批次扫描时 base workspace 的复用。
+调用关系：由 unittest 运行，直接加载策略并提取原生测试与 inference 代码，用替身替换
+buffer 和 kernel 调用；不创建真实通信资源。
+"""
 
 import ast
 import importlib.util

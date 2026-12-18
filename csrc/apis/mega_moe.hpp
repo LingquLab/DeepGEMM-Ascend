@@ -1,5 +1,12 @@
 #pragma once
 
+/*
+ * 功能：校验 MegaMoE 参数、切分 workspace，并注册 Python buffer、clock 和 kernel 入口。
+ * 调用关系：由 python_api.cpp 注册到 _C，经 Host backend 取得内存和通道后调用 JIT launcher。
+ * 资源与生命周期：原生 buffer 的根 Tensor 持有 HCCL lease；TileXR buffer 和切片借用外部内存，
+ * 调用方须保留 owner，直到 stream 访问完成且不再使用这些 view。
+ */
+
 #include <array>
 #include <cmath>
 #include <functional>

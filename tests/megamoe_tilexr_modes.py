@@ -1,5 +1,10 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-"""裁剪模式的输入准备、单次被测调用和独立结果核对；准备不计入event区间。"""
+"""功能：为裁剪模式准备 full 参考、恢复输入并清毒输出，计时单次 kernel 后检查保留阶段的结果。
+调用关系：由 TileXRTiming 调用，通过 Domain 切片和 _C 入口运行本仓 kernel；准备及对拍
+位于 event 区间外，缺少 Combine 的模式在检查后通过控制域汇合。
+资源与生命周期：workspace view 借用 Domain 内存；可选 replay 字典缓存参考数据，
+由调用方限定其复用窗口与 Domain 生命周期。
+"""
 
 MODES = {
     'dispatch': ('dispatch',),

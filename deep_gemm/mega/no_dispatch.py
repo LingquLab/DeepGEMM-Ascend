@@ -1,4 +1,8 @@
-"""融合 no-dispatch 的环形输入复用契约；准备和恢复均位于被测 kernel 之外。"""
+"""功能：检查 full 产生的 routed 输入是否仍在 ring 内，并恢复 no-dispatch 重放的就绪状态。
+调用关系：由 inference.SymmBuffer 准备重放，融合推理入口在提交 kernel 前调用 restore。
+资源与生命周期：保存借用的 workspace view 和输入签名；底层 buffer 由调用方保留，
+准备与恢复会同步设备并通过原有 process group 汇合各 rank。
+"""
 
 
 def replay_block_count(expert_counts, ring_blocks):

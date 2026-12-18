@@ -1,5 +1,10 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-# TileXR URMA Combine 域与七模式入口；Dispatch 使用本仓原生 MTE kernel。
+"""功能：创建 TileXR URMA Combine 域，或选用原生/MTE Domain，运行七种阶段组合并保存校验结果。
+调用关系：由 test_mega_moe 分派，通过 _C Host 桥接调用本仓 MegaMoE kernel；采样与裁剪
+输入准备分别交给 timing 和 modes 模块。
+资源与生命周期：URMA Domain 持有 communicator、通道描述及 workspace view；close 先同步
+设备，再丢弃 view 并调用 communicator 销毁。收尾失败时保留首错及 owner 引用。
+"""
 import ctypes as ct
 import hashlib
 from pathlib import Path

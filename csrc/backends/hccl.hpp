@@ -1,5 +1,12 @@
 #pragma once
 
+/*
+ * 功能：借用已有 HCCL communicator，注册 MegaMoE 内存并查询各 peer 的 UBMEM 地址。
+ * 调用关系：由 API 层的 SymmBuffer 获取 lease，需要 URMA Combine 时创建 UrmaChannels。
+ * 资源与生命周期：进程内 pool 保留注册内存和 peer mappings；归还 lease 时重置 URMA 队列，
+ * 不释放注册内存，也不销毁借用的 communicator。
+ */
+
 #include <atomic>
 #include <cstdint>
 #include <memory>

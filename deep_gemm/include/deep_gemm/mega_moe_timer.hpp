@@ -1,5 +1,10 @@
 #pragma once
 
+/*
+ * 功能：定义 MegaMoE timer 的事件编号、协议版本和各 lane 的 buffer 偏移及容量。
+ * 调用关系：Host 参数检查与 Device timer 共用这些常量；Python timer 解码器维护对应布局。
+ */
+
 namespace AscendTimer {
 // v10 observes native producer publications, consumer readiness and URMA checkpoints.
 constexpr int TIMER_PROTOCOL_VERSION = 11;
@@ -40,6 +45,11 @@ enum DynamicTimingType {
 };
 // Reuse an AIV0-only event slot on AIV1, keeping the v8 timestamp layout.
 constexpr auto AIV_SHARED_INPUT_EXPAND = AIV_GMM1_PROLOGUE_ISSUE;
+// 旧 Dispatch 适配器沿用相同事件槽；新主路径使用 block/tile 名称。
+constexpr auto AIV_DISPATCH_ISSUE = AIV_DISPATCH_BLOCK;
+constexpr auto AIV_SWIGLU_ISSUE = AIV_SWIGLU_TILE;
+constexpr auto AIV_SHARED_SWIGLU_ISSUE = AIV_SHARED_SWIGLU_TILE;
+constexpr auto AIV_COMBINE_ISSUE = AIV_COMBINE_BLOCK;
 // Per-lane, per-family capacity for tile/stage/row/chunk events. Keep actual
 // counts on overflow so the host rejects partial traces (e.g. skewed routing).
 constexpr int MAX_DYNAMIC_ITER = 8192;

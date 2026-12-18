@@ -1,3 +1,10 @@
+"""功能：创建或复用 MegaMoE 对称 buffer、转换权重布局，并调用融合推理入口。
+调用关系：向上提供 Python inference API，向下调用 _C 的 workspace、URMA 准备和 JIT 入口；
+no-dispatch 重放由 no_dispatch 模块恢复就绪状态。
+资源与生命周期：根 buffer 与共享配置 view 持有同一 handle；数据切片借用内存，访问期间
+须保留 owner。destroy 丢弃本对象引用，HCCL 注册内存仍由进程内 pool 保留。
+"""
+
 from collections import Counter
 from pathlib import Path
 
@@ -52,7 +59,8 @@ class SymmBuffer:
                  mma_type: str = 'fp8xfp4',
                  activation: str = 'swiglu',
                  base: 'SymmBuffer | None' = None,
-                 *, input_dtype: torch.dtype | None = None):
+                 *, input_dtype: torch.dtype | None = None, urma_ports: str = 'auto',
+                 union_port_ids=None, union_sync=None):
         assert mma_type == 'fp8xfp4', 'Ascend MegaMoE currently supports only fp8xfp4'
         assert activation == 'swiglu', 'Ascend MegaMoE currently supports only swiglu'
         if input_dtype is None:
@@ -70,17 +78,34 @@ class SymmBuffer:
         self.input_dtype = input_dtype
         self.mma_type = mma_type
         self.activation = activation
+        self._last_full = None
+        self._no_dispatch = None
+        self._union_sync_mode = 0
+        if urma_ports not in ('auto', '6', '6+2'):
+            raise ValueError('URMA ports 必须是 auto、6 或 6+2')
+        if base is not None and urma_ports != 'auto' and urma_ports != base._urma_ports:
+            raise ValueError('视图的 URMA 端口配置必须与 base 一致')
+        self._urma_ports = base._urma_ports if base is not None else urma_ports
 
         if base is not None and (base.x is None or base.input_dtype != input_dtype):
             raise ValueError("A view must use the activation dtype of its base buffer")
-
+        if union_sync is not None or union_port_ids is not None:
+            raise ValueError('当前上游仅支持无 POD Union 的工作区')
+        self._union_port_ids = None
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
-            hidden, intermediate_hidden, mma_type, activation, num_shared_experts)
+            hidden, intermediate_hidden, mma_type, activation, num_shared_experts, 0)
         if base is None:
             rank_idx = group.rank()
+            # Finish lazy HCCL/AICPU initialization before registering peer memory.
+            # The first collective must not race with UBMEM channel setup on EP64.
+            if group.size() > 1:
+                ready = torch.zeros(1, dtype=torch.int32, device=torch.device('npu', torch.npu.current_device()))
+                dist.all_reduce(ready, group=group)
+                torch.npu.synchronize()
             self.handle = _C.SymmBuffer(rank_idx, group.size(),
-                                        group._get_backend(torch.device('npu')).get_hccl_comm_name(rank_idx), num_bytes)
+                                        group._get_backend(torch.device('npu')).get_hccl_comm_name(rank_idx),
+                                        num_bytes)
             self.buffer = self.handle.buffer
         else:
             assert base.buffer is not None and base.handle is not None and base.group is group, 'Cannot reuse an invalid symmetric buffer'
@@ -101,12 +126,15 @@ class SymmBuffer:
                 dist.all_gather_object(hosts, Path('/proc/sys/kernel/random/boot_id').read_text().strip(), group=group)
                 rank_hosts = _urma_rank_hosts(hosts)
                 if rank_hosts is not None:
-                    self._combine_urma_rows = self.handle._prepare_combine_urma(rank_hosts)
+                    self._combine_urma_rows = self.handle._prepare_combine_urma(
+                        rank_hosts, {'auto': 0, '6': 6, '6+2': 8}[self._urma_ports])
             torch.npu.synchronize()
             dist.barrier(group)
 
     def destroy(self) -> None:
         """Drop this owner's references; views require another live owner of the allocation."""
+        self._no_dispatch = None
+        self._last_full = None
         self.handle = None
         self.buffer = None
         self._combine_urma_rows = None
@@ -135,9 +163,35 @@ class SymmBuffer:
         """Prepare routed or shared weights for the dtype of this buffer."""
         return transform_weights_for_mega_moe(l1_weights, l2_weights, input_dtype=self.input_dtype)
 
+    def prepare_combine_urma(self, rank_hosts: list[int] | None = None, *, ports: str = 'auto') -> torch.Tensor:
+        """Collectively prepare LL Combine channels. For multi-host EP, pass the same host-ID list on all ranks.
+
+        Hosts must have equal rank counts. Local EP8 may omit the list to use the intra-host CTP path.
+        ports为auto（原选择）、6或6+2；同一活动buffer不能改端口配置。
+        """
+        assert self.handle is not None
+        if ports not in ('auto', '6', '6+2'):
+            raise ValueError('URMA ports 必须是 auto、6 或 6+2')
+        if ports == 'auto':
+            ports = self._urma_ports
+        rows = self.handle.prepare_combine_urma([] if rank_hosts is None else rank_hosts,
+                                               {'auto': 0, '6': 6, '6+2': 8}[ports])
+        dist.barrier(self.group)
+        self._combine_urma_rows = rows
+        return rows
+
     @property
     def num_bytes(self) -> int:
         return self.buffer.nbytes
+
+    def prepare_no_dispatch(self) -> None:
+        """一次真实 full 完成后冻结 routed 输入及metadata，供融合 no-dispatch 重复运行。
+
+        各rank必须共同调用。输入、路由、容量、low_latency及共享scratch布局不得改变；
+        routed blocks 超出ring容量时全组报错。改变输入后须重新 full 并准备。
+        """
+        from .no_dispatch import PreparedNoDispatch
+        self._no_dispatch = PreparedNoDispatch(self)
 
 
 def _transform_weight_nz(t: torch.Tensor, native_a4: bool) -> torch.Tensor:
@@ -232,7 +286,9 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      *, rms_eps: float | None = None,
                      low_latency: bool | None = None,
                      timer: torch.Tensor | None = None,
+                     combine_urma: bool | None = None,
                      before_launch=None,
+                     no_dispatch: bool = False,
                      y_fp4: torch.Tensor | None = None) -> None:
     """Combine into BF16/FP32 y, optionally applying FP32 RMSNorm with matching rms_weight.
 
@@ -250,8 +306,23 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
     Non-LL uses MTE. Other group sizes support non-LL only.
     `before_launch` runs after JIT compilation and immediately before the fused
     launch, allowing a caller to enqueue clock alignment on the current stream.
+    `no_dispatch=True` 复用 prepare_no_dispatch 冻结的输入；每轮在launch/对齐前
+    同步上一轮并恢复本地就绪状态，不执行metadata dispatch或远端输入pull。
+    可与combine_urma=True组合使用URMA v0，但不支持POD Union/V5；准备full与重放后端须一致。
     """
     assert sym_buffer.buffer is not None and sym_buffer.handle is not None
+    if combine_urma is None:
+        combine_urma = low_latency is not False and sym_buffer._combine_urma_rows is not None
+    signature = (y.size(0), low_latency, combine_urma)
+    if no_dispatch and sym_buffer._union_sync_mode:
+        raise ValueError('no-dispatch 不支持POD Union/V5；请显式使用 --combine-policy mte 或 urma-v0')
+    if no_dispatch and not _C.get_dry_run():
+        if sym_buffer._no_dispatch is None:
+            raise RuntimeError('no-dispatch 需要先运行 full，再调用 SymmBuffer.prepare_no_dispatch()')
+        sym_buffer._no_dispatch.restore(sym_buffer, signature)
+    elif not no_dispatch and not _C.get_dry_run():
+        sym_buffer._no_dispatch = None
+        sym_buffer._last_full = signature
     _C.fp8_fp4_mega_moe(
         y,
         l1_weights, l2_weights,
@@ -265,5 +336,5 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         recipe,
         activation, activation_clamp,
         fast_math,
-        rms_weight, rms_eps, low_latency, timer, before_launch, y_fp4
+        rms_weight, rms_eps, low_latency, timer, combine_urma, sym_buffer._union_sync_mode, before_launch, no_dispatch, y_fp4=y_fp4
     )

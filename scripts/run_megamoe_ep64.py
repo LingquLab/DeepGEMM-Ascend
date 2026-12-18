@@ -1,4 +1,10 @@
-"""Launch the Flash LL benchmark from node 0 and collect every rank's results there."""
+# Copyright (c) 2026, DeepGEMM Ascend contributors.
+"""功能：打包并分发源码，从首节点启动多机 MegaMoE 测试，收集和校验逐 rank 结果。
+调用关系：由 shell wrapper 或 CLI 调用，经本地命令及 SSH 启动 test_mega_moe worker，
+按 backend 和运行模式调用对应的结果校验模块。
+资源与生命周期：持有本轮子进程和日志；退出路径尝试终止仍运行的 worker process group，
+等待本地子进程退出并关闭日志，不保证远端资源已释放。
+"""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import csv
@@ -11,6 +17,10 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
+from megamoe_steps import ALIGN_MODES, OP_MODES, FUSED_MODES
 
 
 HOSTS = ['141.61.54.180', '141.61.54.176', '141.61.54.172', '141.61.54.168',
@@ -78,6 +88,8 @@ def prepare_code(args, output):
         # Catch a worker ABI/environment mismatch before any rank enters the collective.
         check_import = ('import pathlib, deep_gemm; '
                         'assert pathlib.Path(deep_gemm._C.__file__).resolve().parent == pathlib.Path.cwd() / "deep_gemm"')
+        if args.comm_backend != 'tilexr' and args.op_mode in ('baseline', 'dispatch', 'combine', 'dispatch-combine'):
+            check_import += '; import deep_ep; assert hasattr(deep_ep, "EPBuffer"), "需要提供 EPBuffer 的 DeepEP-Ascend"'
         check = (f'cd {shlex.quote(str(snapshot))} && ' + 'export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" && '
                  + shlex.join([args.python, '-c', check_import]))
         if args.env_file:
@@ -115,12 +127,30 @@ def launch(args, output, code):
                     '--routing', args.routing, '--low-latency', str(args.low_latency),
                     '--skip-baseline',
                     '--num-tokens', *map(str, args.num_tokens)]
+            if args.combine_policy != 'auto':
+                test += ['--combine-policy', args.combine_policy]
+            if args.comm_backend == 'tilexr':
+                test += ['--comm-backend', 'tilexr',
+                         '--tilexr-install', str(args.tilexr_install),
+                         '--tilexr-domain', str(args.tilexr_domain),
+                         '--tilexr-rounds', str(args.tilexr_rounds), '--skip-prof']
+                if args.tilexr_source:
+                    test += ['--tilexr-source', str(args.tilexr_source)]
+                if args.dispatch_phase_trace:
+                    test += ['--dispatch-phase-dir', str(stage / 'phase-trace')]
+            if args.urma_ports != 'auto':
+                test += ['--urma-ports', args.urma_ports]
             if os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
-                test += ['--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us)]
+                test += ['--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us),
+                         '--align-mode', args.align_mode, '--op-mode', args.op_mode]
             if args.measure_timer:
                 test.append('--measure-timer')
+            if args.measure_combine:
+                test.append('--measure-combine')
             if args.timer or args.measure_timer:
                 test.append('--skip-prof')
+            if args.timer and args.timer_warmups != 10:
+                test += ['--timer-warmups', str(args.timer_warmups)]
             # The deployed SSH wrapper checks the final worker argument as the output directory.
             test += ['--timer-dir' if args.timer else '--samples-dir', str(stage)]
             env = ['env', f'MASTER_ADDR={args.hosts[0]}', f'MASTER_PORT={args.port}',
@@ -192,17 +222,45 @@ def summarize_rank_samples(samples):
 
 
 def verify(args, output):
+    if getattr(args, 'comm_backend', 'hccl') == 'tilexr':
+        from megamoe_tilexr import verify
+        return verify(args, output)
+    op_mode = getattr(args, 'op_mode', 'full')
+    if op_mode in ('no-combine', 'no-dispatch-combine'):
+        from megamoe_tilexr import verify_dispatch_modes
+        return verify_dispatch_modes(args, output)
+    if op_mode not in FUSED_MODES:
+        return verify_steps(args, output)
     world = len(args.hosts) * args.num_processes
-    summary, timings, percentiles = [], [], []
+    summary, timings, percentiles, combine_timings = [], [], [], []
     print(f'EP{world}  LL={args.low_latency}  timer={args.timer}  routing={args.routing}', flush=True)
     if not args.timer and not args.measure_timer:
         print(' BS/rank   ranks   rounds     P50(us)     P95(us)     P99(us)', flush=True)
     for case, bs in enumerate(args.num_tokens, 1):
         maxima = [0.] * 30
         measured_ranks = []
+        combine_ranks = []
         references = None
         for rank in range(world):
             directory = output / f'node{rank // args.num_processes:02d}' / f'case{case:03d}_bs{bs}_shared1'
+            if op_mode == 'no-dispatch':
+                record = json.loads((directory / f'rank{rank:04d}_no_dispatch.json').read_text())
+                if (record['op_mode'] != op_mode or record['correctness'] != 'PASS' or
+                        record['rank'] != rank or record['world_size'] != world or
+                        record['tokens_per_rank'] != bs or record['reference'] != 'full' or record['repeated'] < 3):
+                    raise RuntimeError(f'Invalid no-dispatch correctness record: {directory}, rank {rank}')
+                if args.combine_policy == 'urma-v0' and record['combine_backend'] != 'v0':
+                    raise RuntimeError(f'Expected URMA v0: {directory}, rank {rank}')
+                if args.urma_ports != 'auto':
+                    expected_widths = [6] if args.urma_ports == '6' else [6, 2]
+                    if record['urma_ports'] != args.urma_ports or record['urma_info']['endpoint_widths'] != expected_widths:
+                        raise RuntimeError(f'URMA endpoint width mismatch: {directory}, rank {rank}')
+                if record['combine_backend'] == 'v0':
+                    expected = record['urma_expected_rows']
+                    rows = [record['full_urma_rows'], *record['no_dispatch_urma_rows']]
+                    if (len(rows) != record['repeated'] + 1 or expected < 0 or
+                            any(len(row) != 32 or min(row) < 0 or sum(row) != expected for row in rows)):
+                        raise RuntimeError(f'URMA row count mismatch: {directory}, rank {rank}')
             if args.timer:
                 for ext in ('csv', 'json'):
                     path = directory / f'rank{rank:04d}_timer.{ext}'
@@ -211,6 +269,9 @@ def verify(args, output):
                 with (directory / f'rank{rank:04d}_timer.json').open() as f:
                     trace = json.load(f)
                 metadata = trace['metadata']
+                if op_mode == 'no-dispatch' and any(e['name'].startswith(('AIV_METADATA', 'AIV_DISPATCH_'))
+                                                       for e in trace['traceEvents']):
+                    raise RuntimeError(f'Unexpected dispatch in no-dispatch trace: {directory}, rank {rank}')
                 if metadata['timer_protocol'] not in (4, 8, 9, 10, 11):
                     raise RuntimeError(f'Expected timer protocol 4, 8, 9, 10 or 11: {directory}, rank {rank}')
                 alignment = metadata.get('clock_alignment')
@@ -244,14 +305,34 @@ def verify(args, output):
                         if references is not None and references != local:
                             raise RuntimeError(f'Cross-rank clock reference mismatch: {directory}, rank {rank}')
                         references = local
+                    if getattr(args, 'measure_combine', False):
+                        records = json.loads((directory / f'rank{rank:04d}_combine_samples.json').read_text())
+                        samples = records['samples']
+                        if (records['rank'] != rank or records['world_size'] != world or
+                                records['tokens_per_rank'] != bs or records['timer'] != 1 or
+                                records['timing'] != 'native_combine_envelope' or
+                                [x['iteration'] for x in samples] != list(range(1, 31))):
+                            raise RuntimeError(f'Invalid combine samples: {directory}, rank {rank}')
+                        combine_durations = [x['combine_envelope_us'] for x in samples]
+                        if any(not math.isfinite(x) or x <= 0 for x in combine_durations):
+                            raise RuntimeError(f'Invalid combine duration: {directory}, rank {rank}')
+                        if [x['clock_alignment'] for x in samples] != clocks['samples']:
+                            raise RuntimeError(f'Combine clock references differ: {directory}, rank {rank}')
+                        combine_ranks.append(combine_durations)
                 else:
                     maxima = [max(a, b) for a, b in zip(maxima, durations)]
         if args.timer:
             print(f'BS={bs}: {world}/{world} ranks exported timer CSV and JSON', flush=True)
         if args.measure_timer:
-            timings.append(dict(tokens_per_rank=bs, ranks=world, samples_per_rank=30,
+            timings.append(dict(tokens_per_rank=bs, ranks=world, samples_per_rank=30, op_mode=op_mode,
+                                urma_ports=getattr(args, 'urma_ports', 'auto'),
                                 clock_align=bool(args.clock_align), timer=args.timer,
                                 **summarize_rank_samples(measured_ranks)))
+            if combine_ranks:
+                combine_timings.append(dict(tokens_per_rank=bs, ranks=world, samples_per_rank=30,
+                    urma_ports=getattr(args, 'urma_ports', 'auto'),
+                    timing='native_combine_envelope', timer=1, clock_align=bool(args.clock_align),
+                    **summarize_rank_samples(combine_ranks)))
         elif not args.timer:
             values = distribution(maxima)
             # 保留原 timer=0 输出的 P99 列。
@@ -262,6 +343,8 @@ def verify(args, output):
             print('{:8d} {:7d} {:8d} {:11.3f} {:11.3f} {:11.3f}'.format(*percentiles[-1]), flush=True)
     if timings:
         (output / 'kernel_distributions.json').write_text(json.dumps(timings, indent=2) + '\n')
+    if combine_timings:
+        (output / 'combine_distributions.json').write_text(json.dumps(combine_timings, indent=2) + '\n')
     if args.timer:
         (output / 'timer_summary.json').write_text(json.dumps(summary, indent=2) + '\n')
     elif percentiles:
@@ -271,26 +354,101 @@ def verify(args, output):
             writer.writerows(percentiles)
 
 
+def verify_steps(args, output):
+    world = len(args.hosts) * args.num_processes
+    summaries = []
+    for case, bs in enumerate(args.num_tokens, 1):
+        by_step = {}
+        references = None
+        for rank in range(world):
+            path = (output / f'node{rank // args.num_processes:02d}' /
+                    f'case{case:03d}_bs{bs}_shared1' / f'rank{rank:04d}_steps.json')
+            data = json.loads(path.read_text())
+            if (data['rank'] != rank or data['world_size'] != world or data['op_mode'] != args.op_mode or
+                    data['align_mode'] != args.align_mode or data['clock_align'] != bool(args.clock_align) or
+                    data['timing'] != 'npu_stream_event' or data['tokens_per_rank'] != bs or
+                    data['warmups'] != 10 or data['measured'] != 30):
+                raise RuntimeError(f'Step measurement configuration mismatch: {path}')
+            if args.op_mode != 'baseline' and data['correctness'] != 'PASS':
+                raise RuntimeError(f'Communication correctness failed: {path}')
+            if args.op_mode == 'baseline':
+                names = ['dispatch', 'routed-linear1', 'routed-swiglu', 'routed-linear2',
+                         'shared-linear1', 'shared-swiglu', 'shared-linear2', 'combine']
+            elif args.op_mode == 'dispatch-combine':
+                names = ['dispatch', 'combine']
+            else:
+                names = [args.op_mode]
+            samples = data['samples']
+            if [row['iteration'] for row in samples] != list(range(1, 31)):
+                raise RuntimeError(f'Expected 30 ordered step samples: {path}')
+            rank_refs = []
+            rank_steps = {name: [] for name in names + ['selected-step-sum']}
+            for row in samples:
+                if [step['step'] for step in row['steps']] != names:
+                    raise RuntimeError(f'Step order mismatch: {path}')
+                refs = []
+                for index, step in enumerate(row['steps']):
+                    name = step['step']
+                    aligned = bool(args.clock_align) and (args.align_mode == 'at-first' and index == 0 or args.align_mode == name or
+                        args.align_mode == 'dispatch-combine' and name in ('dispatch', 'combine'))
+                    info = step['clock_alignment']
+                    if aligned:
+                        if not info or 'release_skew_cycles' not in info:
+                            raise RuntimeError(f'Missing step clock alignment: {path}, {name}')
+                        refs.append((name, info['reference_cycle']))
+                    elif info is not None:
+                        raise RuntimeError(f'Unexpected step clock alignment: {path}, {name}')
+                    duration = step['duration_us']
+                    if not math.isfinite(duration) or duration <= 0:
+                        raise RuntimeError(f'Invalid step duration: {path}, {name}')
+                    rank_steps[name].append(duration)
+                total = row['selected_step_sum_us']
+                if not math.isclose(total, sum(step['duration_us'] for step in row['steps']), rel_tol=1e-9):
+                    raise RuntimeError(f'Step sum mismatch: {path}')
+                rank_steps['selected-step-sum'].append(total)
+                rank_refs.append(refs)
+            if references is not None and references != rank_refs:
+                raise RuntimeError(f'Cross-rank step clock reference mismatch: {path}')
+            references = rank_refs
+            for name, durations in rank_steps.items():
+                by_step.setdefault(name, []).append(durations)
+        summaries.append(dict(tokens_per_rank=bs, ranks=world, timing='npu_stream_event',
+            op_mode=args.op_mode, clock_align=bool(args.clock_align), align_mode=args.align_mode,
+            steps={name: summarize_rank_samples(values) for name, values in by_step.items()}))
+        print(f'{args.op_mode}: BS={bs}, {world}/{world} rank 的 30 轮分步结果核对通过', flush=True)
+    (output / 'step_distributions.json').write_text(json.dumps(summaries, indent=2) + '\n')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--timer', type=int, choices=[0, 1], default=0,
-                        help='0: 30 uninstrumented msprof launches; 1: trace the 11th timer-on launch per case')
+                        help='0关闭原生GM timer（默认）；1按timer-warmups预热后独立导出trace，TileXR七模式同样支持')
+    parser.add_argument('--timer-warmups', type=int, default=10,
+                        help='独立timer trace前的预热次数，默认10；不改变正式性能采样的10预热＋30轮')
     parser.add_argument('--hosts', nargs='+', default=HOSTS, help='node 0 (this machine) first, then SSH hosts')
     parser.add_argument('--num-processes', type=int, default=8, help='NPUs per node')
     parser.add_argument('--LL', dest='low_latency', type=int, choices=(0, 1), default=1,
                         help='1: low-latency (default); 0: regular path')
     parser.add_argument('--num-tokens', '--bs', nargs='+', type=int, default=[32, 64, 128, 256, 512, 1024])
     parser.add_argument('--routing', choices=['balanced', 'uniform', 'skew'], default='balanced')
+    parser.add_argument('--combine-policy', choices=('auto', 'mte', 'urma-v0'), default='auto',
+                        help='auto按EP64/BS选后端（默认）；mte固定MTE；urma-v0选择无POD的URMA，要求EP8/16/32/64、LL=1')
+    parser.add_argument('--urma-ports', choices=('auto', '6', '6+2'), default='auto',
+                        help='auto保持原策略（默认）；6仅用6口；6+2按3:1分配6口和2口，需urma-v0')
     parser.add_argument('--repo', default=str(Path(__file__).resolve().parents[1]), help='same absolute checkout path on every node')
     parser.add_argument('--env-file', help='absolute shell environment file available on every node')
     parser.add_argument('--python', default='python3', help='worker interpreter after environment setup')
-    clock_file = Path(__file__).resolve().parents[1] / 'tests/ep64-clock-align.default'
-    default_clock = int(clock_file.read_text().strip())
-    parser.add_argument('--clock-align', type=int, choices=[0, 1], default=default_clock,
-                        help=f'融合算子前对齐设备时钟，覆盖性能采样和 timer trace，默认 {default_clock}')
+    parser.add_argument('--clock-align', type=int, choices=[0, 1], default=0,
+                        help='0 关闭（默认）；1 按 align-mode 校准设备时钟并用 sleep-until-tick 定时放行')
+    parser.add_argument('--align-mode', choices=ALIGN_MODES, default='at-first',
+                        help='dispatch/combine 仅在对应 API 前，dispatch-combine 两处分别对齐，at-first 每轮首步（默认）；every暂不支持；clock-align=0 时全部关闭')
+    parser.add_argument('--op-mode', choices=OP_MODES, default='full',
+                        help='默认full；新增no-dispatch-combine仅GMM；原生dispatch/combine/dispatch-combine保留DeepEP API；TileXR七模式为融合kernel的阶段裁剪')
     parser.add_argument('--clock-align-lead-us', type=int, default=200000, help='对齐预留时间，默认 200000 us')
     parser.add_argument('--measure-timer', action='store_true',
-                        help='额外采集 30 轮融合 task PMU 耗时与每轮 rank 极差，支持 timer=0/1，默认关闭')
+                        help='默认关闭；10预热+30轮，原生full/no-dispatch采task PMU，新增裁剪及TileXR采stream event；支持timer=0/1')
+    parser.add_argument('--measure-combine', action='store_true',
+                        help='记录融合combine的30轮原生timer包络；需 full/no-dispatch、timer=1、measure-timer，默认关闭')
     parser.add_argument('--port', type=int, default=8361)
     parser.add_argument('--timeout', type=int, default=3600, help='worker timeout in seconds')
     deployed_env = DEPLOYMENT / 'etc/worker-env.sh'
@@ -299,10 +457,57 @@ def main():
     if deployed:
         parser.set_defaults(hosts=DEPLOYED_HOSTS, python=DEPLOYED_PYTHON, env_file=str(deployed_env), port=47731)
     restricted = os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') == '1'
-    args = parser.parse_args()
     if restricted:
-        # 受限 SSH 的 worker 从打包快照读取时钟默认值。
-        if args.clock_align != default_clock or args.clock_align_lead_us != 200000 or args.measure_timer or args.low_latency != 1:
+        clock_file = Path(__file__).resolve().parents[1] / 'tests/ep64-clock-align.default'
+        default_clock = int(clock_file.read_text().strip())
+        parser.set_defaults(clock_align=default_clock)
+    parser.add_argument('--comm-backend', choices=('hccl', 'tilexr'), default='hccl',
+                        help='通信域后端，默认hccl；tilexr使用TileXR memory domain运行完整融合算子')
+    parser.add_argument('--dispatch-phase-trace', action='store_true',
+                        help='默认关闭；TileXR七模式独立phase捕获：导出原生GM timer事件投影；不计入正式采样')
+    parser.add_argument('--tilexr-source', type=Path, help='可选 TileXR main 源码绝对路径，仅保留旧命令兼容；运行使用安装 SDK')
+    parser.add_argument('--tilexr-install', type=Path, help='与当前候选头文件匹配的TileXR安装绝对路径')
+    parser.add_argument('--tilexr-domain', type=int, default=40, help='TileXR起始通信域，默认40')
+    parser.add_argument('--tilexr-rounds', type=int, default=3, help='TileXR复用校验轮数，默认3，至少3')
+    args = parser.parse_args()
+    if args.timer_warmups < 0:
+        parser.error('--timer-warmups必须非负')
+    if args.dispatch_phase_trace and args.comm_backend != 'tilexr':
+        parser.error('--dispatch-phase-trace需要TileXR后端')
+    if args.comm_backend == 'tilexr':
+        from megamoe_tilexr_modes import MODES
+        from megamoe_tilexr import validate_topology
+        try:
+            validate_topology(len(args.hosts) * args.num_processes, args.num_processes)
+        except ValueError as error:
+            parser.error(str(error))
+        modes = MODES
+        policies = ('auto', 'mte', 'urma-v0')
+        if (restricted or args.op_mode not in modes or args.combine_policy not in policies):
+            parser.error('TileXR后端需要普通SSH入口、支持的op-mode和Combine策略')
+        if args.align_mode != 'at-first':
+            parser.error('TileXR七模式都是单次融合launch，clock仅支持at-first；every暂不支持')
+        if args.low_latency != 1:
+            parser.error('TileXR统一阶段入口需要--LL 1')
+        if (not args.tilexr_install or (args.tilexr_source and not args.tilexr_source.is_absolute()) or
+                not args.tilexr_install.is_absolute() or args.tilexr_rounds < 3 or
+                not 1 <= args.tilexr_domain <= 65536 - len(args.num_tokens) - args.port):
+            parser.error('TileXR需要安装绝对路径、至少3轮和有效通信域；源码路径若提供也须为绝对路径')
+    if args.urma_ports != 'auto' and (args.combine_policy != 'urma-v0' or args.op_mode not in FUSED_MODES):
+        parser.error('--urma-ports 6/6+2 需要 full/no-dispatch 与 --combine-policy urma-v0')
+    if args.combine_policy == 'urma-v0' and (args.low_latency != 1 or
+            (args.comm_backend != 'tilexr' and args.op_mode in ('baseline', 'dispatch', 'combine', 'dispatch-combine'))):
+        parser.error('--combine-policy urma-v0 要求 full/no-dispatch 和 --LL 1')
+    if args.measure_combine and (args.op_mode not in FUSED_MODES or args.timer != 1 or not args.measure_timer):
+        parser.error('--measure-combine requires full/no-dispatch, --timer 1 and --measure-timer')
+    if args.op_mode in FUSED_MODES and args.clock_align and args.align_mode != 'at-first':
+        parser.error('融合 kernel 没有独立 dispatch/combine 边界；请使用 baseline 或通信 op-mode')
+    if args.op_mode in ('baseline', 'dispatch', 'combine', 'dispatch-combine') and (args.timer or args.measure_timer) and args.comm_backend != 'tilexr':
+        parser.error('分步模式使用 stream event 计时，不支持融合 timer/measure-timer')
+    if restricted:
+        if (args.clock_align != default_clock or args.clock_align_lead_us != 200000 or args.measure_timer or
+                args.low_latency != 1 or args.op_mode != 'full' or args.align_mode != 'at-first' or
+                args.measure_combine or args.timer_warmups != 10):
             parser.error(f'This restricted EP64 snapshot runs LL=1, clock-align={default_clock}, '
                          'lead=200000 us, without --measure-timer. Select the matching clock-on/off checkout.')
         print(f'Restricted EP64 test snapshot: clock-align={default_clock}, lead=200000 us', flush=True)
@@ -317,6 +522,9 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     prefix = f'megamoe_ep{len(args.hosts) * args.num_processes}_timer{args.timer}'
     timestamp = time.strftime('%m%d%H%M')
+    if args.comm_backend == 'tilexr':
+        # 多控制器可在不同cwd并行启动；远端stage共用run_dir，必须有全局独立的运行名。
+        timestamp += '_' + uuid.uuid4().hex[:12]
     attempt = 1
     while True:
         repeat = '' if attempt == 1 else f'_run{attempt}'
@@ -326,7 +534,7 @@ def main():
             break
         except FileExistsError:
             attempt += 1
-    (output / 'config.json').write_text(json.dumps(vars(args), indent=2) + '\n')
+    (output / 'config.json').write_text(json.dumps(vars(args), indent=2, default=str) + '\n')
     print(output, flush=True)
     code = prepare_code(args, output) if len(args.hosts) > 1 else Path(args.repo)
     launch(args, output, code)

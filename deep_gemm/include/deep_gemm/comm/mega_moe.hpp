@@ -1,5 +1,11 @@
 #pragma once
 
+/*
+ * 功能：构建路由计数、source prefix 和 token metadata，并提供 Device 轮询与超时诊断工具。
+ * 调用关系：由 MegaMoE kernel 的 metadata VF 和流水线调用，按 layout 中的偏移访问 peer 内存。
+ * 资源与生命周期：借用调用方 workspace 与 UB offsets；VF 内的 scratch 用于本次 metadata 构建。
+ */
+
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/layout/mega_moe.hpp>
 
@@ -247,13 +253,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             for (uint32_t slot_idx = lane_idx; slot_idx < num_send_tokens; slot_idx += kNumThreadsPerWarp) {
                 const uint32_t token_topk_idx = token_topk_idx_ptr[slot_idx];
                 const uint32_t weight_bits = *kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, token_topk_idx);
-                const auto dst_meta_ptr = kLowLatency
-                    ? kWorkspace.fast_src_metadata.get_ptr(remote_base,
-                        meta_bank * layout::kFastSrcMetadataBankElems +
-                        kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, layout::kNumFastSrcSlotsPerExpert))
-                    : kWorkspace.src_token_metadata.get_ptr(remote_base,
-                        kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, 0));
-                asc_stcg(dst_meta_ptr,
+                asc_stcg((kLowLatency ? kWorkspace.fast_src_metadata : kWorkspace.src_token_metadata).get_ptr(
+                    remote_base, (kLowLatency ? meta_bank * layout::kFastSrcMetadataBankElems : 0) + kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, kLowLatency ? layout::kNumFastSrcSlotsPerExpert : 0)),
                     (static_cast<uint64_t>(weight_bits) << 32) | (kLowLatency ? layout::kRecordArrivalBit : 0) | token_topk_idx);
             }
         }

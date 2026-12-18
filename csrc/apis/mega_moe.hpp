@@ -1,5 +1,13 @@
 #pragma once
 
+/*
+ * 功能：校验 MegaMoE 参数、切分 workspace，并注册 Python buffer、clock 和 kernel 入口。
+ * 调用关系：由 python_api.cpp 注册到 _C，经 Host backend 取得内存和通道后调用 JIT launcher。
+ * 资源与生命周期：原生 buffer 的根 Tensor 持有 HCCL lease；TileXR buffer 和切片借用外部内存，
+ * 调用方须保留 owner，直到 stream 访问完成且不再使用这些 view。
+ */
+
+#include <array>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -18,6 +26,7 @@
 #include <deep_gemm/layout/mega_moe.hpp>
 
 #include "../backends/hccl.hpp"
+#include "../backends/tilexr.hpp"
 #include "../jit/jit.hpp"
 #include "../jit_kernels/mega_moe.hpp"
 #include "../jit_kernels/clock_align.hpp"
@@ -30,7 +39,7 @@ static layout::Workspace get_workspace(uint32_t num_ranks, uint32_t num_experts,
                                        uint32_t num_max_tokens_per_rank, uint32_t num_topk,
                                        uint32_t hidden, uint32_t intermediate_hidden, uint32_t num_shared_experts,
                                        bool native_a4) {
-    DJ_HOST_ASSERT(num_ranks > 0 and num_ranks < 256);
+    DJ_HOST_ASSERT(tilexr_world_is_power_of_two(num_ranks) and num_ranks < layout::kNumMaxRanks);
     DJ_HOST_ASSERT(num_experts > 0 and num_experts % num_ranks == 0);
     DJ_HOST_ASSERT(num_experts <= layout::kNumMaxExperts and num_experts / num_ranks <= layout::kNumMaxLocalExperts);
     DJ_HOST_ASSERT(num_max_tokens_per_rank > 0);
@@ -52,6 +61,26 @@ struct SymmBuffer {
     std::vector<int64_t> buffer_ptrs;
     std::shared_ptr<HCCLSymmetricBuffer> allocation;
     torch::Tensor combine_urma_rows;
+    uint64_t* tilexr_combine_channels = nullptr;
+    uint32_t tilexr_combine_port_mode = 6;
+    std::string tilexr_include;
+
+    // 借用TileXR域和队列表；Python owner必须持有到同步和所有Tensor视图释放之后。
+    SymmBuffer(uint32_t rank, const std::vector<int64_t>& peers, int64_t bytes,
+               const std::string& include, uint64_t combine_channels):
+               tilexr_combine_channels(reinterpret_cast<uint64_t*>(combine_channels)), tilexr_include(include) {
+        DJ_HOST_ASSERT(rank < peers.size() and
+                       tilexr_world_is_power_of_two(peers.size()) and peers.size() <= layout::kNumMaxRanks and bytes > 0);
+        int32_t device_idx;
+        DJ_ACL_CHECK(aclrtGetDevice(&device_idx));
+        const c10::Device device(c10::DeviceType::PrivateUse1, device_idx);
+        buffer_ptrs = peers;
+        buffer_offsets = torch::tensor(peers, torch::TensorOptions().dtype(torch::kInt64)).sub_(peers[rank]).to(device);
+        buffer = torch::from_blob(reinterpret_cast<void*>(peers[rank]), {bytes},
+                                  torch::TensorOptions().dtype(torch::kInt8).device(device));
+        if (combine_channels != 0)
+            combine_urma_rows = torch::empty({kNumAICores}, buffer.options().dtype(torch::kInt32));
+    }
 
     SymmBuffer(uint32_t rank_idx, uint32_t num_ranks, const std::string& hccl_group_name, int64_t num_bytes) {
         DJ_HOST_ASSERT(num_bytes > 0 and num_ranks > 0 and rank_idx < num_ranks);
@@ -68,13 +97,14 @@ struct SymmBuffer {
         }, torch::TensorOptions().dtype(torch::kInt8).device(device));
     }
 
-    torch::Tensor prepare_combine_urma(const std::vector<uint32_t>& rank_hosts) {
+    torch::Tensor prepare_combine_urma(const std::vector<uint32_t>& rank_hosts, uint32_t port_mode = 0) {
+        DJ_HOST_ASSERT(allocation != nullptr, "TileXR memory-only domains do not own native Hcomm queues");
         const auto num_ranks = static_cast<uint32_t>(buffer_ptrs.size());
         DJ_HOST_ASSERT(layout::supports_combine_urma(num_ranks), "Combine URMA does not support EP{}", num_ranks);
         DJ_HOST_ASSERT((num_ranks == 8 and rank_hosts.empty()) or rank_hosts.size() == num_ranks,
                        "EP{} Combine URMA requires one host ID per rank", num_ranks);
         const c10::DeviceGuard guard(buffer.device());
-        allocation->init_urma(kNumAICores, rank_hosts);
+        allocation->init_urma(kNumAICores, rank_hosts, port_mode);
         if (!combine_urma_rows.defined()) {
             combine_urma_rows = torch::empty({kNumAICores}, buffer.options().dtype(torch::kInt32));
         }
@@ -105,6 +135,8 @@ private:
     layout::PodUnionSync pod_union_sync = layout::PodUnionSync::kOff;
 };
 
+#include "tilexr_clock.hpp"
+
 static torch::Tensor slice_buffer(const torch::Tensor& buffer, uint64_t offset,
                                   torch::IntArrayRef shape, torch::ScalarType dtype) {
     const auto num_bytes = c10::multiply_integers(shape) * c10::elementSize(dtype);
@@ -115,19 +147,18 @@ static torch::Tensor slice_buffer(const torch::Tensor& buffer, uint64_t offset,
 static auto get_symm_buffer_size_for_mega_moe(
     uint32_t num_ranks, uint32_t num_experts, uint32_t num_max_tokens_per_rank, uint32_t num_topk,
     uint32_t hidden, uint32_t intermediate_hidden, const std::string& mma_type,
-    const std::string& activation, uint32_t num_shared_experts = 0) {
+    const std::string& activation, uint32_t num_shared_experts = 0, uint32_t pod_union_sync = 0) {
+    TORCH_CHECK(pod_union_sync == 0, "当前上游仅支持无 POD Union 的工作区");
     DJ_HOST_ASSERT((mma_type == "fp8xfp4" or mma_type == "fp4xfp4") and activation == "swiglu");
     const auto workspace = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
                                          hidden, intermediate_hidden, num_shared_experts, mma_type == "fp4xfp4");
-    auto slice_input_buffers = [config = workspace.config](SymmBuffer& handle) {
-        const bool initialize_banks = !handle.has_layout();
-        const auto workspace = handle.get_workspace(config);
-        const auto& buffer = handle.buffer;
+    const auto slice_workspace = [native_a4 = workspace.config.native_a4](const auto& workspace, const torch::Tensor& buffer) {
+        const auto& config = workspace.config;
         DJ_HOST_ASSERT(buffer.dim() == 1 and buffer.scalar_type() == torch::kInt8 and buffer.is_contiguous());
         const int64_t num_tokens = config.num_max_tokens_per_rank;
         const int64_t hidden = config.hidden, intermediate_hidden = config.intermediate_hidden;
-        const int pack = config.native_a4 ? 2 : 1;
-        const auto dtype = config.native_a4 ? torch::kInt8 : torch::kFloat8_e4m3fn;
+        const int pack = native_a4 ? 2 : 1;
+        const auto dtype = native_a4 ? torch::kInt8 : torch::kFloat8_e4m3fn;
         const int64_t num_ring_tokens = config.num_ring_rows;
         const int64_t shared_intermediate_hidden = config.shared_intermediate_hidden;
         auto x = slice_buffer(buffer, workspace.input.acts.data.offset, {num_tokens, hidden}, torch::kFloat8_e4m3fn);
@@ -148,16 +179,23 @@ static auto get_symm_buffer_size_for_mega_moe(
             {num_ring_tokens * (intermediate_hidden / MX_SF_DIVISOR)}, torch::kInt16);
         auto expert_recv_count = slice_buffer(buffer, workspace.expert_recv_stats.offset,
             {config.num_ranks, config.num_experts / config.num_ranks}, torch::kInt32);
-        if (initialize_banks) {
-            slice_buffer(buffer, workspace.combine_input.offset,
-                {static_cast<int64_t>(2 * workspace.combine_bank_elems * sizeof(uint16_t))},
-                torch::kInt8).fill_(-1);
+        torch::Tensor x_a4, x_a4_sf;
+        if constexpr (std::is_same_v<std::decay_t<decltype(workspace)>, layout::Workspace>) {
+            x_a4 = slice_buffer(buffer, workspace.x_A4.offset, {num_tokens, hidden / 2}, torch::kInt8);
+            x_a4_sf = slice_buffer(buffer, workspace.x_A4_sf.offset, {num_tokens, config.num_input_sf_pairs}, torch::kInt16);
         }
         return std::make_tuple(x, x_sf, topk_idx, topk_weights,
                                x, shared_l1_acts_sf, shared_l2_acts, shared_l2_acts_sf,
-                               l1_acts, l1_acts_sf, l2_acts, l2_acts_sf, expert_recv_count,
-                               slice_buffer(buffer, workspace.x_A4.offset, {num_tokens, hidden / 2}, torch::kInt8),
-                               slice_buffer(buffer, workspace.x_A4_sf.offset, {num_tokens, config.num_input_sf_pairs}, torch::kInt16));
+                               l1_acts, l1_acts_sf, l2_acts, l2_acts_sf, expert_recv_count, x_a4, x_a4_sf);
+    };
+    auto slice_input_buffers = [config = workspace.config, slice_workspace](SymmBuffer& handle) {
+        const bool initialize_banks = !handle.has_layout();
+        const auto native = handle.get_workspace(config);
+        if (initialize_banks) {
+            slice_buffer(handle.buffer, native.combine_input.offset,
+                {static_cast<int64_t>(2 * native.combine_bank_elems * sizeof(uint16_t))}, torch::kInt8).fill_(-1);
+        }
+        return slice_workspace(native, handle.buffer);
     };
     return std::make_tuple(workspace.num_aligned_bytes, std::function(slice_input_buffers));
 }
@@ -198,19 +236,39 @@ static void fp8_fp4_mega_moe(
     const std::optional<float>& rms_eps,
     const std::optional<bool>& low_latency,
     const std::optional<torch::Tensor>& timer,
-    const std::function<void()>& before_launch, const std::optional<torch::Tensor>& y_fp4
+    const std::optional<bool>& combine_urma, uint32_t pod_union_sync,
+    const std::function<void()>& before_launch,
+    bool no_dispatch,
+    const std::string& tilexr_op_mode,
+    const std::optional<torch::Tensor>& y_fp4
 ) {
     const bool native_a4 = y_fp4.has_value();
+    const bool use_urma = combine_urma.value_or(handle.combine_urma_rows.defined()) and
+        low_latency.value_or(num_max_tokens_per_rank <= layout::kNumFastSrcSlotsPerExpert);
+    TORCH_CHECK(pod_union_sync == 0, "当前上游仅支持 URMA V0 或 MTE，不支持 POD Union");
+    TORCH_CHECK(!no_dispatch || !native_a4, "no-dispatch 暂仅支持 MXFP8 路由输入");
+    TORCH_CHECK(!use_urma || handle.combine_urma_rows.defined(), "URMA channels are not prepared");
     // Config checks
+    TORCH_CHECK(!no_dispatch || pod_union_sync == 0,
+                "no-dispatch requires MTE or URMA v0 without POD Union; use --combine-policy mte/urma-v0");
     const auto [rm, rn, rk] = recipe;
     DJ_HOST_ASSERT(rm == 1 and rn == 1 and rk == 32);
     DJ_HOST_ASSERT(activation == "swiglu" and fast_math);
     DJ_HOST_ASSERT(num_max_tokens_per_rank > 0 and num_experts > 0 and num_topk > 0);
     DJ_HOST_ASSERT(hidden > 0 and intermediate_hidden > 0 and num_shared_experts >= 0);
     const auto num_ranks = static_cast<uint32_t>(sym_buffer_ptrs.size());
+    TORCH_CHECK(!low_latency.value_or(false) || layout::supports_combine_urma(num_ranks),
+                "低延迟模式仅支持 EP8/16/32/64；其他规模请使用 low_latency=False");
     // Use the registered layout dimensions, then validate tensors against them
-    const auto workspace = handle.get_workspace(get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-                                                              hidden, intermediate_hidden, num_shared_experts, native_a4).config);
+    const auto requested = get_workspace(num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
+                                         hidden, intermediate_hidden, num_shared_experts, native_a4);
+    const std::vector<std::string> modes{"full", "dispatch", "combine", "no-combine", "no-dispatch", "dispatch-combine", "no-dispatch-combine"};
+    const auto mode = std::find(modes.begin(), modes.end(), tilexr_op_mode);
+    TORCH_CHECK(mode != modes.end(), "Unknown TileXR op-mode");
+    const auto mode_index = static_cast<uint32_t>(mode - modes.begin());
+    TORCH_CHECK(mode_index == 0 or (low_latency.value_or(false) and pod_union_sync == 0),
+                "裁剪模式要求原生或TileXR工作区、LL1且关闭POD Union");
+    const auto workspace = handle.get_workspace(requested.config);
     const auto& sym_buffer = handle.buffer;
     DJ_HOST_ASSERT(y.dim() == 2 and y.size(0) <= num_max_tokens_per_rank and y.size(1) == hidden);
     DJ_HOST_ASSERT(shared_l1_weights_tuple_opt.has_value() == (num_shared_experts > 0) and
@@ -276,7 +334,7 @@ static void fp8_fp4_mega_moe(
     // NOTES: All weights/SFs must be on the current device, like y and sym_buffer
     const auto activation_clamp = activation_clamp_opt.value_or(std::numeric_limits<float>::infinity());
     DJ_HOST_ASSERT(activation_clamp >= 0);
-    launch_mega_moe({
+    const MegaMoEArgs args{
         .workspace = workspace,
         .sym_buffer = {sym_buffer_ptrs[rank_idx], static_cast<uint32_t>(rank_idx), handle.buffer_offsets.data_ptr<int64_t>()},
         .y = y,
@@ -289,21 +347,46 @@ static void fp8_fp4_mega_moe(
         .rms_eps = rms_eps.value_or(0.0f),
         .low_latency = low_latency,
         .timer = timer.has_value() ? timer->data_ptr<int64_t>() : nullptr,
-        .urma_channels = handle.combine_urma_rows.defined() ? handle.allocation->urma->device_channels : nullptr,
-        .urma_rows = handle.combine_urma_rows.defined() ? handle.combine_urma_rows.data_ptr<int32_t>() : nullptr,
+        .urma_channels = use_urma ? (handle.tilexr_combine_channels != nullptr ?
+            handle.tilexr_combine_channels : handle.allocation->urma->device_channels) : nullptr,
+        .urma_rows = use_urma ? handle.combine_urma_rows.data_ptr<int32_t>() : nullptr,
+        .urma_port_mode = use_urma ? (handle.tilexr_combine_channels != nullptr ?
+            handle.tilexr_combine_port_mode : handle.allocation->urma->port_mode) : 0,
         .before_launch = before_launch,
-    });
+        .no_dispatch = no_dispatch or mode_index == 2 or mode_index == 4 or mode_index == 6,
+        .tilexr_op_mode = mode_index,
+    };
+    launch_mega_moe(args, use_urma and handle.tilexr_combine_channels != nullptr ? handle.tilexr_include : "");
 }
 
 static void register_apis(py::module_& m) {
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
+    m.attr("_tilexr_combine_protocol_version") = 2;
+    m.def("_tilexr_combine_domain", &deep_gemm::tilexr_combine_domain);
+    m.def("_tilexr_mte_domain", &deep_gemm::tilexr_mte_domain);
+    m.def("_tilexr_buffer", [](uint32_t rank, const std::vector<int64_t>& peers, int64_t bytes,
+                                 const std::string& include, uint64_t combine_channels) {
+        return std::make_unique<SymmBuffer>(rank, peers, bytes, include, combine_channels);
+    });
     py::class_<SymmBuffer>(m, "SymmBuffer")
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),
              py::arg("rank_idx"), py::arg("num_ranks"), py::arg("hccl_group_name"), py::arg("num_bytes"))
         .def_readonly("buffer", &SymmBuffer::buffer)
         .def("_prepare_combine_urma", &SymmBuffer::prepare_combine_urma,
-             py::arg("rank_hosts") = std::vector<uint32_t>{})
+             py::arg("rank_hosts") = std::vector<uint32_t>{}, py::arg("port_mode") = 0)
+        .def_readonly("combine_urma_rows", &SymmBuffer::combine_urma_rows)
+        .def_readwrite("tilexr_combine_port_mode", &SymmBuffer::tilexr_combine_port_mode)
+        .def("prepare_combine_urma", &SymmBuffer::prepare_combine_urma,
+             py::arg("rank_hosts") = std::vector<uint32_t>{}, py::arg("port_mode") = 0)
+        .def_property_readonly("combine_urma_info", [](const SymmBuffer& handle) {
+            TORCH_CHECK(handle.allocation->urma != nullptr, "Combine URMA channels are not prepared");
+            py::dict info;
+            info["port_mode"] = handle.allocation->urma->port_mode;
+            info["endpoint_widths"] = handle.allocation->urma->endpoint_widths;
+            return info;
+        })
         .def_readonly("buffer_ptrs", &SymmBuffer::buffer_ptrs);
+    register_tilexr_clock(m);
     m.attr("_clock_align_mailbox_bytes") = sizeof(clock_align::Mailbox);
     m.attr("_clock_align_samples") = clock_align::kSamples;
     m.def("_clock_align_warmup", [] {
@@ -335,7 +418,54 @@ static void register_apis(py::module_& m) {
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           py::arg("num_ranks"), py::arg("num_experts"), py::arg("num_max_tokens_per_rank"), py::arg("num_topk"),
           py::arg("hidden"), py::arg("intermediate_hidden"), py::arg("mma_type"), py::arg("activation"),
-          py::arg("num_shared_experts") = 0);
+          py::arg("num_shared_experts") = 0, py::arg("pod_union_sync") = 0);
+    // Borrowed views: keep the handle and its registered layout alive throughout replay.
+    m.def("_mega_moe_no_dispatch_views", [](SymmBuffer& handle, uint32_t experts, uint32_t capacity,
+            uint32_t topk, uint32_t hidden, uint32_t intermediate, uint32_t shared) {
+        const auto world = static_cast<uint32_t>(handle.buffer_ptrs.size());
+        const auto w = handle.get_workspace(get_workspace(world, experts, capacity, topk, hidden, intermediate, shared, 0).config);
+        const auto& b = handle.buffer;
+        return py::make_tuple(
+            slice_buffer(b, w.expert_src_m_end.offset, {experts / world, w.config.src_m_end_gm_stride}, torch::kInt32),
+            slice_buffer(b, w.routed_m_block_count.offset, {1}, torch::kInt32),
+            slice_buffer(b, w.progress.blocks.offset,
+                {w.num_max_progress_blocks, layout::kNumProgressShards, kL2SectorBytes / sizeof(int32_t)}, torch::kInt32),
+            w.config.get_num_ring_blocks());
+    });
+    m.def("_tilexr_stage_views", [](SymmBuffer& handle, uint32_t experts, uint32_t capacity,
+            uint32_t topk, uint32_t hidden, uint32_t intermediate, uint32_t shared) {
+        const auto ranks = static_cast<uint32_t>(handle.buffer_ptrs.size());
+        const auto config = get_workspace(ranks, experts, capacity, topk, hidden, intermediate, shared, 0).config;
+        const auto& b = handle.buffer;
+        const auto w = handle.get_workspace(config);
+        uint64_t combine_offset = w.combine_input.offset;
+        {
+            uint64_t epoch = 0;
+            const auto retired = w.retired.get_ptr(static_cast<uint8_t*>(b.data_ptr()));
+            DJ_ACL_CHECK(aclrtMemcpy(&epoch, sizeof(epoch), &retired->epoch, sizeof(epoch), ACL_MEMCPY_DEVICE_TO_HOST));
+            combine_offset += ((epoch + 1) & 1) * w.combine_bank_elems * sizeof(uint16_t);
+        }
+        py::dict views;
+        views["persistent_combine_banks"] = true;
+        views["prefixes"] = slice_buffer(b, w.expert_src_m_end.offset,
+            {experts / ranks, w.config.src_m_end_gm_stride}, torch::kInt32);
+        views["count"] = slice_buffer(b, w.routed_m_block_count.offset, {1}, torch::kInt32);
+        views["progress"] = slice_buffer(b, w.progress.blocks.offset,
+            {layout::kNumProgressStages, w.num_max_progress_blocks,
+             layout::kNumProgressShards, kL2SectorBytes / sizeof(uint32_t)}, torch::kInt32);
+        views["routed_output"] = slice_buffer(b, w.routed.output.offset,
+            {w.config.num_ring_rows, hidden}, torch::kBFloat16);
+        views["combine_input"] = slice_buffer(b, combine_offset,
+            {topk * capacity, hidden}, torch::kBFloat16);
+        views["shared_output"] = shared ? slice_buffer(b, w.shared_output.offset,
+            {capacity, hidden}, torch::kBFloat16) : torch::Tensor();
+        views["source_metadata"] = slice_buffer(b, w.routed.src_metadata.offset,
+            {w.config.num_full_pool_rows}, torch::kInt32);
+        views["route_weights"] = slice_buffer(b, w.routed.topk_weights.offset,
+            {w.config.num_full_pool_rows}, torch::kFloat32);
+        views["ring_blocks"] = w.config.get_num_ring_blocks();
+        return views;
+    });
     m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe,
           py::arg("y"), py::arg("l1_weights_tuple"), py::arg("l2_weights_tuple"),
           py::arg("shared_l1_weights_tuple_opt"), py::arg("shared_l2_weights_tuple_opt"),
@@ -345,8 +475,9 @@ static void register_apis(py::module_& m) {
           py::arg("intermediate_hidden"), py::arg("num_shared_experts"), py::arg("recipe"),
           py::arg("activation"), py::arg("activation_clamp_opt"), py::arg("fast_math"),
           py::arg("rms_weight") = py::none(), py::arg("rms_eps") = py::none(), py::arg("low_latency") = py::none(),
-          py::arg("timer") = py::none(),
-          py::arg("before_launch") = nullptr, py::arg("y_fp4") = std::nullopt);
+          py::arg("timer") = py::none(), py::arg("combine_urma") = py::none(), py::arg("pod_union_sync") = 0,
+          py::arg("before_launch") = nullptr, py::arg("no_dispatch") = false,
+          py::arg("tilexr_op_mode") = "full", py::arg("y_fp4") = std::nullopt);
 }
 
 } // namespace deep_gemm::mega_moe

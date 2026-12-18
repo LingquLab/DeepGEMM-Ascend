@@ -1,6 +1,7 @@
 # DeepGEMM Ascend
 
 **本分支的 POD wheel：** `setup.py` 构建 `deep_gemm_pod`，只包含 MegaMHC、MegaMoE 及其运行必需的源码和依赖，保留运行时 JIT。构建和模型接入方法见 [POD 使用指南](docs/megamoe-pod-inference.md)。下文介绍的完整算子源码仍在仓库中，其他算子不随此 wheel 发布。
+使用原生或TileXR通信域运行MegaMoE，请从[构建、运行与排障指南](docs/megamoe/README.md)开始；模式、参数和有限验证范围见[能力说明](docs/megamoe-capabilities.md)。
 
 DeepGEMM Ascend is a port of DeepGEMM to the HUAWEI Ascend platform. It is fully API-compatible with DeepGEMM and supports BF16, FP8, FP4 GEMM, MQA logits, and MegaMoE. On Ascend platforms, users can simply install the package and use the same APIs and development workflow as DeepGEMM on other supported platforms.
 
@@ -161,6 +162,8 @@ MQA scoring for the DeepSeek Lightning Indexer. The kernel is FIX-pipe bound rat
 ### MegaMoE
 
 推理模型可以从本分支安装 `deep_gemm_pod`，并保留已有的 `deep_gemm`。路由专家的 A8W4/A4W4 选择、mHC 输出和 LL Combine 配置见[推理模型替换 MegaMoE 指南](docs/megamoe-pod-inference.md)。
+
+通信阶段入口、环境准备与结果检查见[MegaMoE运行指南](docs/megamoe/README.md)，可选时钟对齐与计时边界见[计时指南](docs/megamoe-clock-align.md)。实验结果保存在独立运行目录。
 
 Mega MoE fuses EP dispatch, two grouped GEMMs, SwiGLU, and combine. Benchmarked over EP8 with top-k=6 (each token routed to 6 experts) and one shared expert; all values are averaged across 8 ranks.
 

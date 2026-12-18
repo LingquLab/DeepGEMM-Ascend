@@ -1,5 +1,12 @@
 #pragma once
 
+/*
+ * 功能：借用已有 HCCL communicator，注册 MegaMoE 内存并查询各 peer 的 UBMEM 地址。
+ * 调用关系：由 API 层的 SymmBuffer 获取 lease，需要 URMA Combine 时创建 UrmaChannels。
+ * 资源与生命周期：进程内 pool 保留注册内存和 peer mappings；归还 lease 时重置 URMA 队列，
+ * 不释放注册内存，也不销毁借用的 communicator。
+ */
+
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -50,11 +57,12 @@ private:
     };
 
 public:
-    void init_urma(uint32_t num_jetties, const std::vector<uint32_t>& rank_hosts) {
+    void init_urma(uint32_t num_jetties, const std::vector<uint32_t>& rank_hosts, uint32_t port_mode = 0) {
         if (urma == nullptr)
             urma = std::make_unique<UrmaChannels>(comm, buffer, num_bytes, rank_idx, num_ranks, num_jetties,
-                                                  memory_tag, rank_hosts);
+                                                  memory_tag, rank_hosts, port_mode);
         DJ_HOST_ASSERT(urma->rank_hosts == rank_hosts, "Rank {} changed Combine URMA rank topology", rank_idx);
+        DJ_HOST_ASSERT(urma->port_mode == port_mode, "Rank {} changed Combine URMA ports within an active lease", rank_idx);
     }
 
     static std::shared_ptr<HCCLSymmetricBuffer> acquire(

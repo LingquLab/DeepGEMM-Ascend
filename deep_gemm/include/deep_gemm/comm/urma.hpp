@@ -1,9 +1,20 @@
 #pragma once
 
+/*
+ * 功能：解析 Hcomm opaque handle，构造原生 URMA Combine WQE，并提交、轮询 SQ/CQ。
+ * 调用关系：由 MegaMoE AIV1 调用；Host backend 提供通道表，QP 布局决定当前 core 的队列。
+ * 资源与生命周期：Jetty 借用 UB state、WQE staging 和可选的 GM cache；channel 与注册内存
+ * 由 Host owner 持有，本文件不创建或销毁这些 Host 资源。
+ */
+
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/comm/combine_qp_layout.hpp>
 #include <hcomm/hcomm.h>
 #include <utils/debug/asc_assert.h>
+
+#ifndef DEEP_GEMM_COMBINE_URMA_PORT_MODE
+#define DEEP_GEMM_COMBINE_URMA_PORT_MODE 0
+#endif
 
 namespace deep_gemm::urma {
 
@@ -141,7 +152,7 @@ struct Jetty {
             return;
         }
         state->cached_channels = 0;
-        const auto lane = combine_lane(core_idx, rank_idx, kNumRanks);
+        const auto lane = combine_lane(core_idx, rank_idx, kNumRanks, DEEP_GEMM_COMBINE_URMA_PORT_MODE);
         const auto table = static_cast<__gm__ uint64_t*>(channels) +
                            combine_lane_table_offset(lane, kNumAICores, kNumRanks);
         const auto channel = reinterpret_cast<__gm__ AscendC::ChannelEntity*>(asc_load_dev(table + core_idx));

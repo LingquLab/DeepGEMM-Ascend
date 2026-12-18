@@ -67,7 +67,7 @@ MegaMHC 使用 `deep_gemm_pod.mega_mhc(...)`，MegaMoE 同步替换下表三个�
 
 替换后按第 4 节配置 buffer 和 decode forward。POD 当前的 Ascend 接口为 `mma_type='fp8xfp4'`、`activation='swiglu'`，通过 buffer 的 `input_dtype` 准备路由权重，通过 forward 的 `y_fp4` 选择 routed A8W4 或 A4W4；两种模式的 shared expert 均使用 A8W8。模型中独立的 GPU 或 BF16 MegaMoE 分支继续调用它们原本的后端。[POD 接口实现](../deep_gemm/mega/inference.py)
 
-**接口差异。** 已验证环境的旧 fork 额外提供 `dispatch_phase_trace` 和 `SymmBuffer(dispatch_urma_write=...)`，本包不支持这些扩展，显式传 `None` 或 `False` 仍会报未知关键字。未使用专用功能时移除对应关键字；依赖旧 Dispatch URMA WRITE 的模型需另行迁移。它与本包支持的 Combine URMA 不同。
+**接口差异。** 旧 fork 的专用 Dispatch 扩展已移除，接入模型时应使用本包当前函数签名，不再传旧扩展关键字。Combine URMA 保持支持。
 
 选定 NPU 后，如果模型显式配置核数，调用 `deep_gemm_pod.set_num_sms(num_sms)`，其中 `num_sms` 沿用模型或部署环境的实际配置；仅设置原仓的运行时值不会配置 POD。JIT 使用包名区分缓存键，`DG_JIT_*` 环境变量仍为进程级默认配置。
 

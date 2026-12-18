@@ -1,0 +1,37 @@
+{
+  "scope": "Executed-source identity and audited standalone W module artifacts",
+  "build_base": "a546c413ddcb9918e0b583395bd4d4eb976804a0",
+  "development_workers": 16,
+  "default_part_k": 128,
+  "target": "dav-3510",
+  "toolkit": "CANN 9.2.1",
+  "chip": "Ascend950DT",
+  "npu_name": "9582",
+  "source_sha256": {
+    "deep_gemm/include/deep_gemm/pooled/weights/contract.hpp": "0c6f67e5819ecd18b87a60241fc02575d53b8ad5352925a548986d01d0b2c923",
+    "deep_gemm/include/deep_gemm/pooled/weights/host.hpp": "514563c4bf839fef07c9d911fdbb23101fc2d5e7b3abdff910c8e3c2c4f55d1e",
+    "deep_gemm/include/deep_gemm/pooled/weights/kernel.hpp": "6e76620eb9ff6bbf86bb7ed2dcb2cf882e2ceff6798ebb4c30ecfb207d95d977",
+    "tests/pooled_weights/build.py": "54f7b5784d10e608016d9ed84734b5cc8051b0035183da7ba0f16fcd14ce1921",
+    "tests/pooled_weights/device.asc": "04b8dbcbbd5650e4dee6d71cf73c749895f53bcbd83f5e1284fd2ee48bec68ef",
+    "tests/pooled_weights/fixture.hpp": "c80b71338dbfb5d257ba713437e1d800a192761067b43e5efbc4b3ba1c8e2b8f",
+    "tests/pooled_weights/mock_g.hpp": "ac9e5d8e07a989dd3060fabf5d3b5097b70b9cb2819f1d802e77c856386419b8",
+    "tests/pooled_weights/runner.cpp": "7d93ad40f4dc05f0ea382904a0ec0289f58603f19ab8dade22971862348cd0b2",
+    "tests/pooled_weights/test_contract.cpp": "fa08c31e9689636342f705cbec70491a941c453f80ac17b3583b7d9204b7a707"
+  },
+  "default_binary_sha256": "9b3db96fa85a7f8c3e5008d0c6637e4d05189c16b6e9cf34e7f372ca2db0c498",
+  "explicit_k128_binary_sha256": "9b3db96fa85a7f8c3e5008d0c6637e4d05189c16b6e9cf34e7f372ca2db0c498",
+  "launcher_sha256": "684c0c0297076d74b4b3d05eed1345232b2f8bb33fa8947274fef07415fcc907",
+  "functional_cases_per_variant": 69,
+  "variants_tested": [
+    256,
+    128,
+    64
+  ],
+  "formal_samples_recomputed": 540,
+  "performance_csv_files_sha256_reverified": 6,
+  "audit_task": "pooled-weights-final-audit1",
+  "audit_event": "green-bacec2d8fe59465694b4b58fdbdc91b2",
+  "all_task_workers_exited": true,
+  "real_G_AIC_integration_tested": false,
+  "full_MegaMoE_end_to_end_measured": false
+}

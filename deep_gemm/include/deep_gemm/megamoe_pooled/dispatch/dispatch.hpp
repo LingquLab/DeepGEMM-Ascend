@@ -706,7 +706,7 @@ struct DeviceIO {
         if (peer_table_ready && peer < run.shape.num_ranks) {
             const uint32_t idx = ub_at<const UbPeerInfo>(kUbPeerTableOff)[peer].ch_idx;
             if (idx == kNone) return nullptr;
-            return reinterpret_cast<__gm__ const CommChannelDesc*>(
+            return reinterpret_cast<const CommChannelDesc*>(
                        static_cast<uintptr_t>(run.comm_channels_ptr)) +
                    idx;
         }
@@ -717,7 +717,7 @@ struct DeviceIO {
         if (peer_table_ready && peer < run.shape.num_ranks) {
             const uint32_t idx = ub_at<const UbPeerInfo>(kUbPeerTableOff)[peer].abort_ch_idx;
             if (idx == kNone) return nullptr;
-            return reinterpret_cast<__gm__ const CommChannelDesc*>(
+            return reinterpret_cast<const CommChannelDesc*>(
                        static_cast<uintptr_t>(run.comm_channels_ptr)) +
                    idx;
         }
@@ -2686,33 +2686,37 @@ namespace deep_gemm::megamoe_pooled {
 template <bool kEnableTrace>
 __aicore__ inline void run_dispatch_pool_impl(
     const RunConfig& run, uint32_t local_id, uint32_t pool_size,
+    __ubuf__ uint8_t* ub_window,
     __gm__ uint64_t* external_trace_buf = nullptr, uint32_t external_trace_cap = 0u
 ) {
-    if ASCEND_IS_AIV {
-        // Declare a spanning UB window so dav-c310 SIMT LDS/STS bounds cover all UB/SIMT scratch.
-        alignas(64) __ubuf__ uint8_t ub_window[dispatch::kUbDispatchWindowBytes];
-        dispatch::DeviceIO io(run, local_id, pool_size, ub_window);
-        dispatch::Engine<dispatch::DeviceIO, kEnableTrace> engine(
-            run, local_id, pool_size, io, external_trace_buf, external_trace_cap);
-        engine.run();
-    }
+    dispatch::DeviceIO io(run, local_id, pool_size, ub_window);
+    dispatch::Engine<dispatch::DeviceIO, kEnableTrace> engine(
+        run, local_id, pool_size, io, external_trace_buf, external_trace_cap);
+    engine.run();
 }
 
 __aicore__ inline void run_dispatch_pool_traced(
     const RunConfig& run, uint32_t local_id, uint32_t pool_size,
     __gm__ uint64_t* external_trace_buf = nullptr, uint32_t external_trace_cap = 0u
 ) {
-    run_dispatch_pool_impl<true>(run, local_id, pool_size, external_trace_buf, external_trace_cap);
+    if ASCEND_IS_AIV {
+        alignas(64) __ubuf__ uint8_t ub_window[dispatch::kUbDispatchWindowBytes];
+        run_dispatch_pool_impl<true>(run, local_id, pool_size, ub_window, external_trace_buf, external_trace_cap);
+    }
 }
 
 __aicore__ void run_dispatch_pool(const RunConfig& run, uint32_t local_id, uint32_t pool_size) {
+    if ASCEND_IS_AIV {
+        // Single UB window shared across traced/untraced paths so bisheng never duplicates static UB (>256 KiB).
+        alignas(64) __ubuf__ uint8_t ub_window[dispatch::kUbDispatchWindowBytes];
 #if DEEP_GEMM_POOLED_DISPATCH_TRACE
-    if (dispatch::is_trace_enabled(run)) {
-        run_dispatch_pool_impl<true>(run, local_id, pool_size);
-        return;
-    }
+        if (dispatch::is_trace_enabled(run)) {
+            run_dispatch_pool_impl<true>(run, local_id, pool_size, ub_window);
+            return;
+        }
 #endif
-    run_dispatch_pool_impl<false>(run, local_id, pool_size);
+        run_dispatch_pool_impl<false>(run, local_id, pool_size, ub_window);
+    }
 }
 
 }  // namespace deep_gemm::megamoe_pooled

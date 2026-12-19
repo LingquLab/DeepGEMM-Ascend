@@ -41,13 +41,19 @@ struct SlotTask {
     uint64_t completion;
 };
 
+struct PeerChannelIndex {
+    uint32_t data, abort;
+};
+static_assert(sizeof(PeerChannelIndex) == 8u);
+
 struct PrivateLayout {
-    uint64_t data_done, notify_done, reduce_done, errors, tasks, bytes;
+    uint64_t data_done, notify_done, reduce_done, errors, tasks;
+    uint64_t peer_channels, peer_channel_stride, bytes;
     __aicore__ uint64_t send_done(uint32_t s, uint32_t i, Groups g) const {
         return uint64_t{s} * g.send + i;
     }
 };
-__aicore__ inline PrivateLayout private_layout(uint32_t slots, uint32_t workers) {
+__aicore__ inline PrivateLayout private_layout(uint32_t slots, uint32_t workers, uint32_t ranks) {
     const auto g = groups(workers);
     PrivateLayout p{};
     p.data_done = uint64_t{slots} * g.send;
@@ -58,7 +64,11 @@ __aicore__ inline PrivateLayout private_layout(uint32_t slots, uint32_t workers)
     uint64_t bytes = 0;
     if (!checked_mul_u64(uint64_t{slots} * g.send, sizeof(SlotTask), bytes) ||
         !checked_add_u64(p.tasks, bytes, bytes) ||
-        !checked_align_up_u64(bytes, kRegionAlignBytes, p.bytes)) p.bytes = 0;
+        !checked_align_up_u64(bytes, kRegionAlignBytes, p.peer_channels) ||
+        !checked_align_up_u64(uint64_t{ranks} * sizeof(PeerChannelIndex),
+            kRegionAlignBytes, p.peer_channel_stride) ||
+        !checked_mul_u64(g.send, p.peer_channel_stride, bytes) ||
+        !checked_add_u64(p.peer_channels, bytes, p.bytes)) p.bytes = 0;
     return p;
 }
 
@@ -66,6 +76,26 @@ struct UBPlan {
     uint32_t q, input[2], output[2], weight, square, used;
     bool ok;
 };
+
+struct SendUBPlan {
+    uint32_t row_bytes, stride, buffer[2], used;
+    bool ok;
+};
+__aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden) {
+    SendUBPlan p{};
+    uint64_t row = 0, stride = 0, payload = 0, used = 0;
+    if (!hidden || !checked_mul_u64(hidden, sizeof(uint16_t), row) ||
+        !checked_align_up_u64(row, kRegionAlignBytes, stride) ||
+        !checked_mul_u64(stride, 2u, payload) ||
+        !checked_add_u64(kScratchBytes, payload, used) || used > UBSizeBytes) return p;
+    p.row_bytes = static_cast<uint32_t>(row);
+    p.stride = static_cast<uint32_t>(stride);
+    p.buffer[0] = kScratchBytes;
+    p.buffer[1] = kScratchBytes + p.stride;
+    p.used = static_cast<uint32_t>(used);
+    p.ok = true;
+    return p;
+}
 __aicore__ inline UBPlan ub_plan(const ShapeConfig& s, bool fp32, bool rms,
                                  uint32_t forced_q = DEEP_GEMM_COMBINE_SLICE_CHANNELS) {
     UBPlan p{};
@@ -96,7 +126,7 @@ __aicore__ inline UBPlan ub_plan(const ShapeConfig& s, bool fp32, bool rms,
 
 __aicore__ inline PoolPrivateSizes private_sizes(const ShapeConfig& s, uint32_t workers) {
     PoolPrivateSizes p{};
-    p.c_private_progress_bytes = private_layout(s.num_block_slots, workers).bytes;
+    p.c_private_progress_bytes = private_layout(s.num_block_slots, workers, s.num_ranks).bytes;
     p.c_return_ctrl_bytes = uint64_t{s.num_ranks} * kSignalStrideBytes;
     // Immutable registered epoch words for Ready and PeerAbort, not Z staging.
     p.c_send_staging_bytes = uint64_t{groups(workers).send} * kSignalStrideBytes;
@@ -132,6 +162,27 @@ __aicore__ inline bool remote_address(const CommChannelDesc& c, bool control,
 }
 
 #ifndef __CCE__
+struct RemoteRegion {
+    uint64_t begin, end;
+};
+
+// Normalize the advertised registration mapping before comparing regions:
+// different registration bases/offsets may describe the same target bytes.
+inline RemoteRegion remote_region(const CommChannelDesc& channel, bool control, uint64_t minimum_bytes) {
+    const uint64_t bytes = control ? channel.remote_ctrl_bytes : channel.remote_active_bytes;
+    uint64_t begin = 0;
+    if (bytes < minimum_bytes || !remote_address(channel, control, 0, bytes, begin))
+        throw std::invalid_argument("Combine remote region capacity or registration");
+    if (control && begin % kSignalStrideBytes != 0u)
+        throw std::invalid_argument("Combine remote control region not 128 B aligned");
+    // remote_address checked the entire interval and the registration's end.
+    return {begin, begin + bytes};
+}
+
+inline bool overlaps(RemoteRegion a, RemoteRegion b) {
+    return a.begin < b.end && b.begin < a.end;
+}
+
 // Initialize a CPU-accessible workspace image after retirement, before the
 // entry copies it to GM and announces writable. Never dereference a device
 // allocation from Host. Device-only launchers perform the equivalent ACL reset.
@@ -166,7 +217,8 @@ inline void validate(const RunConfig& run) {
         run.regions.c_private_progress.bytes < sizes.c_private_progress_bytes ||
         run.regions.c_return_ctrl.bytes < sizes.c_return_ctrl_bytes ||
         run.regions.c_send_staging.bytes < sizes.c_send_staging_bytes ||
-        !ub_plan(s, run.output_is_fp32 != 0, run.enable_rms_norm != 0).ok)
+        !ub_plan(s, run.output_is_fp32 != 0, run.enable_rms_norm != 0).ok ||
+        (n > 1u && !send_ub_plan(s.hidden).ok))
         throw std::invalid_argument("Combine GM/UB capacity");
     const auto required = compute_workspace_layout(s, sizes);
     const RegionEntry actual[] = {run.regions.z, run.regions.row_desc, run.regions.block_desc,
@@ -189,6 +241,8 @@ inline void validate(const RunConfig& run) {
         (run.enable_rms_norm && (!run.rms_weight || !(run.rms_eps > 0.f))))
         throw std::invalid_argument("Combine output/RMS parameters");
     const auto* channels = reinterpret_cast<const CommChannelDesc*>(run.comm_channels_ptr);
+    RemoteRegion peer_return[kMaxRanks]{}, peer_ready[kMaxRanks]{};
+    const uint64_t control_bytes = uint64_t{s.num_ranks} * kSignalStrideBytes;
     for (uint32_t worker = 0; worker < groups(n).send; ++worker) {
         const CommChannelDesc* queue = nullptr;
         for (uint32_t peer = 0; peer < s.num_ranks; ++peer) {
@@ -203,11 +257,22 @@ inline void validate(const RunConfig& run) {
                     channel = &c;
                 }
             }
-            uint64_t addr = 0;
-            if (!channel || !remote_address(*channel, false, 0, run.regions.return_buf.bytes, addr) ||
-                !remote_address(*channel, true, uint64_t{s.rank} * kSignalStrideBytes, 4, addr))
+            if (!channel)
                 throw std::invalid_argument("Combine missing peer Return/Ready channel");
             const auto& c = *channel;
+            const auto returns = remote_region(c, false, run.regions.return_buf.bytes);
+            const auto ready = remote_region(c, true, control_bytes);
+            if (overlaps(returns, ready))
+                throw std::invalid_argument("Combine peer Return and RankReady overlap");
+            if (worker == 0u) {
+                peer_return[peer] = returns;
+                peer_ready[peer] = ready;
+            } else {
+                if (returns.begin != peer_return[peer].begin || returns.end != peer_return[peer].end)
+                    throw std::invalid_argument("Combine Send workers disagree on peer Return region");
+                if (ready.begin != peer_ready[peer].begin || ready.end != peer_ready[peer].end)
+                    throw std::invalid_argument("Combine Send workers disagree on peer RankReady region");
+            }
             if (c.backend > static_cast<uint32_t>(CommBackend::kTileXrUrma))
                 throw std::invalid_argument("Combine unsupported backend");
             if (comm_backend_uses_qp(c.backend)) {
@@ -235,12 +300,13 @@ inline void validate(const RunConfig& run) {
                 abort = &c;
             }
         }
-        uint64_t addr = 0;
         if (!abort || abort->owner_worker_id != 0u ||
-            !remote_address(*abort, true, uint64_t{s.rank} * kSignalStrideBytes, 4, addr) ||
             (comm_backend_uses_qp(abort->backend) && (!abort->channel_handle || !abort->queue_depth ||
                 !registered_source(*abort, run.workspace_base + run.regions.c_send_staging.offset, 4))))
             throw std::invalid_argument("Combine S0 abort channel/source");
+        const auto peer_abort = remote_region(*abort, true, control_bytes);
+        if (overlaps(peer_abort, peer_return[peer]) || overlaps(peer_abort, peer_ready[peer]))
+            throw std::invalid_argument("Combine peer PeerAbort overlaps Return or RankReady");
         if (abort->backend > static_cast<uint32_t>(CommBackend::kTileXrUrma))
             throw std::invalid_argument("Combine unsupported abort backend");
         if (comm_backend_uses_qp(abort->backend)) {

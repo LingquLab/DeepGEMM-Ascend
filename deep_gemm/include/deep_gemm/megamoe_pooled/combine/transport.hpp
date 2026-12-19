@@ -6,6 +6,7 @@
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/comm/tilexr_channel.hpp>
 #include <deep_gemm/megamoe_pooled/combine/config.hpp>
+#include <deep_gemm/megamoe_pooled/combine/mte.hpp>
 #include <tilexr/comm/udma/device/api.h>
 
 namespace deep_gemm::megamoe_pooled::combine {
@@ -139,8 +140,35 @@ struct Queue {
     __aicore__ bool drained() const { return !error && !staged && tail == head; }
 };
 
-// Used only for local and mapped peer-memory copies. Network payloads never
-// use this scratch; their SGEs directly reference registered Z rows.
+struct MteRowOps {
+    SendUBPlan ub;
+    __aicore__ explicit MteRowOps(uint32_t hidden) : ub(send_ub_plan(hidden)) {}
+    __aicore__ __ubuf__ uint8_t* buffer(uint32_t stage) const {
+        return reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(ub.buffer[stage]));
+    }
+    __aicore__ void wait_reuse(uint32_t stage) {
+        deep_gemm::wait<PIPE_MTE3, PIPE_MTE2>(PipeEvent<PIPE_MTE3, PIPE_MTE2>{stage});
+    }
+    __aicore__ void load(uint32_t stage, uint64_t source, uint32_t bytes) {
+        copy_gm_to_ub(buffer(stage), reinterpret_cast<__gm__ uint8_t*>(source), 1, bytes, bytes);
+    }
+    __aicore__ void write(uint32_t stage, uint64_t destination, uint32_t bytes) {
+        fence<PIPE_MTE2, PIPE_MTE3>(stage);
+        copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(destination), buffer(stage), 1, bytes, bytes,
+            asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+    }
+    __aicore__ void signal_reuse(uint32_t stage) {
+        deep_gemm::notify<PIPE_MTE3, PIPE_MTE2>(PipeEvent<PIPE_MTE3, PIPE_MTE2>{stage});
+    }
+    __aicore__ void finish() {
+        fence<PIPE_MTE2, PIPE_S>(5u);
+        fence<PIPE_MTE3, PIPE_S>(5u);
+        asc_sync_data_barrier(DSB_DDR);
+    }
+};
+
+// Synchronous path for control messages and the single-AIV configuration.
+// URMA payload SGEs continue to reference registered Z directly.
 __aicore__ inline void mte_copy(uint64_t src, uint64_t dst, uint32_t bytes) {
     auto* ub = reinterpret_cast<__ubuf__ uint8_t*>(uintptr_t{4096});
     for (uint32_t off = 0; off < bytes; off += 4096u) {

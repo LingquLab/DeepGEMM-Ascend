@@ -16,11 +16,11 @@ struct Engine {
     PrivateLayout p;
     uint32_t next_token, next_peer, abort_peer = 0, cursor = 0;
     uint32_t hits[(kMaxRanks + 31u) / 32u]{};
-    bool data_done = false, notified = false, reduced = false, failed = false;
+    bool data_done = false, notified = false, releases_done = false, reduced = false, failed = false;
 
     __aicore__ Engine(IO& adapter, uint32_t local_id, uint32_t pool_size)
         : io(adapter), id(local_id), workers(pool_size), g(groups(pool_size)),
-          p(private_layout(io.run.shape.num_block_slots, pool_size)),
+          p(private_layout(io.run.shape.num_block_slots, pool_size, io.run.shape.num_ranks)),
           next_token(pool_size == 1 ? 0u : local_id - g.send), next_peer(local_id) {}
 
     __aicore__ void fail(ErrorCode code, ObjectKind kind, uint32_t obj,
@@ -96,7 +96,7 @@ struct Engine {
                      row.return_id >= uint64_t{shape.num_topk} * shape.num_max_tokens_per_rank))) {
                 fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kReturnSlot, row.return_id,
                      shape.num_max_tokens_per_rank, row.token);
-                return;
+                break;
             }
             uint64_t completion = 0;
             if (io.send(s, task.next, row, shared, completion)) {
@@ -104,8 +104,13 @@ struct Engine {
                 if (completion > task.completion) task.completion = completion;
             } else break;
         }
+        // Segment-local MTE must finish on normal, backpressure and error exits.
+        // task.completion continues to track only the URMA frontier.
+        io.drain_mte();
+        if (io.transport_error())
+            fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
         io.set_task(s, id, task);
-        if (task.next == task.end && io.completed(task.completion)) {
+        if (!failed && !io.stopped() && task.next == task.end && io.completed(task.completion)) {
             // No Block/Row/Z access is permitted after this publication.
             io.private_store(ack_index, ready);
         }
@@ -144,6 +149,14 @@ struct Engine {
             io.private_store(p.notify_done + id, io.run.epoch);
             notified = true;
         }
+    }
+
+    __aicore__ void finish_releases() {
+        if (!data_done || releases_done) return;
+        const uint32_t blocks = io.nblocks();
+        for (uint32_t s = id; s < io.run.shape.num_block_slots; s += g.send)
+            if (io.load(io.run.regions.block_free, s) != expected(s, blocks)) return;
+        releases_done = true;
     }
 
     __aicore__ void reduce() {
@@ -200,13 +213,21 @@ struct Engine {
         if (io.load(io.run.regions.c_end) == io.run.epoch) return Progress::complete;
         if (id < g.send) {
             const uint32_t slots = io.run.shape.num_block_slots;
-            for (uint32_t j = 0; j < slots && !failed && !io.stopped(); ++j) {
-                const uint32_t s = (cursor + j) % slots;
-                transfer(s);
-                if (!failed && !io.stopped() && s % g.send == id) release(s);
+            if (!data_done) {
+                for (uint32_t j = 0; j < slots && !failed && !io.stopped(); ++j) {
+                    const uint32_t s = (cursor + j) % slots;
+                    transfer(s);
+                    if (!failed && !io.stopped() && s % g.send == id) release(s);
+                }
+                cursor = (cursor + 1u) % slots;
+            } else if (!releases_done) {
+                for (uint32_t s = id; s < slots && !failed && !io.stopped(); s += g.send)
+                    release(s);
             }
-            cursor = (cursor + 1u) % slots;
-            if (!failed && !io.stopped()) send_finish();
+            if (!failed && !io.stopped()) {
+                if (!notified) send_finish();
+                finish_releases();
+            }
         }
         if (!failed && !io.stopped() && (workers == 1u || id >= g.send)) reduce();
         if (id == 0u && !failed && !io.stopped() &&
@@ -215,7 +236,10 @@ struct Engine {
             const uint32_t blocks = io.nblocks();
             for (uint32_t s = 0; s < io.run.shape.num_block_slots; ++s)
                 if (io.load(io.run.regions.block_free, s) != expected(s, blocks)) return Progress::pending;
-            if (io.drained() && !io.stopped()) io.store(io.run.regions.c_end, 0, io.run.epoch);
+            if (io.drained() && !io.stopped()) {
+                io.store(io.run.regions.c_end, 0, io.run.epoch);
+                return Progress::complete;
+            }
         }
         return Progress::pending;
     }

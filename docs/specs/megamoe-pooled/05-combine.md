@@ -108,6 +108,8 @@ flowchart LR
     收尾核核对释放、通知、输出及排空情况，满足 6.5 后发布 CEnd
 ```
 
+Send 核发布本核 `DataDone` 后停止扫描 Plan、Row、Z 和 SendDone，仅继续负责的槽位释放与通知收尾。槽协调者仍须推进自己负责的 `s=i,i+Nsend,…`，直到 `DEnd` 给出的最终 `nblocks` 对应的所有 Free 代次均已到达，才能记住 `releases_done` 并停止槽位轮询；不能仅凭 DataDone 或 NotifyDone 跳过最后一次 Free。NotifyDone 发布后不再重复通知收尾。静候期间继续服务通信队列、停止信号和 CEnd，S0 保留首错汇合及全池完成检查；单 AIV 仍继续推进 Reduce。
+
 ## 3. 数据布局
 
 本章给出核对用的字节公式。实现统一引用 [types.hpp](../../../deep_gemm/include/deep_gemm/megamoe_pooled/types.hpp) 和 [layout.hpp](../../../deep_gemm/include/deep_gemm/megamoe_pooled/layout.hpp) 的公共结构和访问器。下表偏移相对各自 `run.workspace_base + run.regions.<区域>.offset`。使用受检的 64 位乘加，先检查区域容量，再形成指针。
@@ -157,6 +159,7 @@ Host 通过 `PoolPrivateSizes` 向公共 `compute_workspace_layout` 提供字节
 
 - 这四组信号占 `A*((B+2)*Nsend+Nreduce)` 字节。其后按 128 B 对齐为每核首错记录、槽状态、在途请求和队列进度留空间。按实际队列深度和在途上限核算总量，不把信号表大小当作完整的 `c_private_progress_bytes`。每条在途记录至少能追溯 `(s,g)`、源类型、暂存位置、提交序号及尚欠的完成条件。
 - 初版 Z 直发，不分配整行发送暂存。`c_send_staging` 仅预留 `Nsend*A` 字节，保存每核一个本轮不可变的 epoch 通知源；该区须注册并保持到通知及异常控制队列排空。后续若引入整行暂存，须另计 `Nsend*W*align_up(2*H,A)` 容量，且未确认网卡源读结束前禁止复用。
+- 私有进度区的槽状态之后为每个 Send 核分配一份长度为 `R` 的 peer 索引。每项为 `uint32 {data, abort}`，保存公共通信表的描述符下标，无效项为 `kNone`；只有 S0 填充和使用 abort 字段，数据与 RankReady 共用 data 字段。每核索引切片按 128 B 对齐，占 `align_up(8*R,A)` 字节，EP64、8 个 Send 核合计 4 KiB。各 Send 核每次调用启动时扫描公共表一次构建索引，之后按 peer 直接读取；Reduce 核不构建索引。Host/Device 均通过 C 私有容量计算器计入该空间，不新增公共 ABI 字段。
 - `c_return_ctrl_bytes ≥ R*A`。本地信号清零范围不包含这些 C 区域。第 6 章规定初始化时机，避免覆盖已到达的结果。
 
 ### 3.6 最终输出
@@ -198,10 +201,25 @@ end    = begin + q + (1 if i < rem else 0)
 
 ### 4.3 本地与机内 MTE 路径
 
-自环将数据写入本地 Return，shared 写入本地 Shared。机内走 MTE 时按目标卡通道取得可写 GM 地址。输入以 `GM → UB → GM` 搬运，UB 空间不足时分段复制同一行，整行仍只算一次交付。
+自环将数据写入本地 Return，shared 写入本地 Shared。机内走 MTE 时按目标卡通道取得可写 GM 地址。专用 Send AIV 使用整行 Ping/Pong，异步范围限制在当前 `transfer(s)` 调用内。
 
-- MTE2 写入 UB 后，MTE3 才能读该段。MTE3 读完后才能复用同一块 UB。最后一次读源须显式汇合至 `PIPE_S`。
-- 实际写入核等待 `PIPE_MTE3 → PIPE_S`。机内远端写入还需满足所用后端对目的卡可见性的规定。只有通过本地可读检查或取得远端可读证明，才计入本轮 DataDone。
+令 `row_bytes=2*H`、`stride=align_up(row_bytes,128)`。Send 核 UB 布局如下，容量计算使用受检的 64 位运算，启动前拒绝无法放下两行的配置。
+
+| UB 区域 | 起始字节 | 容量 |
+|---|---:|---:|
+| Data WQE | 0 | 2048 B |
+| Control WQE | 2048 | 2048 B |
+| 同步小数据 Scratch | 4096 | 4096 B |
+| Ping | 8192 | stride |
+| Pong | 8192 + stride | stride |
+
+H=5120 时 row_bytes=stride=10240 B，总占用 28672 B（28 KiB）。每个缓冲只保存一个专家结果行，独立 Reduce AIV 的 UB 布局不变。单 AIV 交替执行 Send/Reduce 时保留原 4 KiB 同步分段搬运；Ready/PeerAbort 等控制字也保留同步路径。
+
+- 仅在实际提交 MTE 数据行时递增 `mte_issued`，按 `mte_issued & 1` 轮换缓冲。穿插的 URMA 行不占缓冲、不改变该序号，不能按原始 row 奇偶选择缓冲。
+- Ping/Pong 分别使用独立核内事件。`MTE2 → MTE3` 保证当前行读入后才能写出，`MTE3 → MTE2` 保证上一次写出后才能覆盖同一缓冲。提交后不做逐行 `PIPE_S` 等待，使下一行 MTE2 可以和上一行 MTE3 重叠。
+- 当前分段正常结束、URMA SQ 背压、非法 Row 或停止信号退出时，统一 drain 本次已提交的 MTE：消费实际使用缓冲的复用事件，显式汇合 `PIPE_MTE2 → PIPE_S`、`PIPE_MTE3 → PIPE_S` 并执行 GM 可见性屏障。排空后才保存任务和判断 SendDone，异常或停止路径禁止发布成功状态。空段、纯 URMA 段不增加 MTE 排空等待。
+- MTE 不遗留到下一次 transfer 或其他槽位，因此 `SlotTask.completion` 仍只记录 URMA 完成序号，不新增 GM 完成字段或跨模块同步信号。SendDone 必须同时满足本段 MTE 已完成、行全部提交、URMA 完成证据到达和未停止；Free、DataDone、RankReady 的公共条件不变。
+- 机内远端写入还需满足所用后端对目的卡可见性的规定。只有通过本地可读检查或取得远端可读证明，才计入本轮 DataDone。URMA WQE 发布也使用 MTE3，可能压缩流水重叠空间，实际收益须在 A5 测量。
 
 ### 4.4 跨机 URMA 路径
 
@@ -214,6 +232,8 @@ end    = begin + q + (1 if i < rem else 0)
 - 例如 S0 用自己的 QP 依次发往 Rank 3、Rank 5 和 Rank 3，S1 同时用另一条 QP 发往 Rank 3。两核分别确认各自的数据完成，整卡汇合后只向 Rank 3 写一次 Ready。
 
 按 `owner_pool=kC`、`direction=kCombineReturn`、核号和 peer 选择通道。按 `(device_id,domain_id)` 分别校验 D/C 的物理 SQ 集合和 CQ 集合互斥，包括控制队列。通信表中的跨 peer 别名只允许同池同管理者使用。在同一 QP 上切换 peer 时保留该队列的提交和回收进度。
+
+每个 Send 核在启动时扫描一次公共通信表，将本核通道存入 `peer_channels[peer].data`；S0 同时存入 `peer_channels[peer].abort`。发送每行以及重试、发布 RankReady 和 PeerAbort 时都通过该索引取描述符，禁止逐行重扫公共通信表。公共表无需按 Row 或 peer 排序，调用期间保持只读有效；新调用重新构建索引。
 
 | 路径 | 选择条件 | 发送流程 |
 |---|---|---|

@@ -14,10 +14,20 @@ No shared v2 structure or other pool implementation is changed.
 - `engine.hpp`: actual Host/Device-shared progress state machine, per-slot source
   retirement and Free, all-Send DataDone, per-destination Ready ownership,
   all-rank receive gate, token ownership, first error and stop propagation.
+  After DataDone it stops transfer scans; after final owned Free generations it
+  also stops release scans, retaining queue/error/CEnd and single-AIV Reduce work.
+- `channels.hpp`: each Send worker builds its own length-R peer index in one
+  startup scan of the public table. Each entry stores data/abort descriptor indices;
+  only S0 populates abort. Data writes, retries and RankReady use the data entry,
+  PeerAbort uses the paired abort entry, and Reduce-only AIVs do not build indices.
 - `transport.hpp`: registered Z direct WRITE, UB WQE batches of up to 16,
   tail flush, ordered batch completion and bounded CQ progress. One manager owns
   each physical SQ/CQ, including aliases across peers. S0 owns one independent
-  all-rank abort QP. Local/peer-memory paths copy through a 4 KiB UB scratch.
+  all-rank abort QP. Dedicated Send AIVs use two full-row UB buffers for local,
+  shared and peer-memory payloads. Control words and single-AIV configurations
+  retain the synchronous 4 KiB scratch path.
+- `mte.hpp`: shared Host/Device segment scheduler, alternating buffers by actual
+  MTE submissions, reuse dependencies and unified drain on all transfer exits.
 - `reduce.hpp`: separate input/output ping/pong, vector-aligned H slices with
   tightly packed actual tail widths, existing `vf_combine_reduce`, runtime-H RMS
   with the existing instruction order and BF16 intermediate rounding.
@@ -31,6 +41,33 @@ exact TileXR `info` and QP selected by Host, not derived from physical AIV ids.
 `queue_depth` is the SQ depth in 64-byte basic blocks, equal to the selected
 `UDMAWQCtx::depth`. Abort URMA descriptors across peers alias S0's one physical
 control SQ/CQ; they cannot alias any data SQ or CQ.
+
+Peer indices are stored after slot tasks in C-private GM, with a 128-byte-aligned
+slice per Send worker. The extra capacity is
+`Nsend * align_up(R * sizeof(PeerChannelIndex), 128)`, or 4 KiB at R=64, Nsend=8.
+The private sizing helper includes this storage; Host and Device must be rebuilt
+together. The peer index itself changes neither shared v2 ABI nor UB allocation. Each lookup loads one uint32
+index and accesses its descriptor directly, rather than searching the table.
+
+Send UB retains the first 8 KiB for WQEs and small synchronous copies, followed
+by two `align_up(2*H,128)` buffers. At H=5120 this is 28 KiB in total. A transfer
+call drains outstanding reuse events, explicitly fences MTE2/MTE3 to Scalar and
+performs a DDR barrier before returning. No MTE work survives that segment, so
+the slot task retains one URMA completion sequence and no GM MTE state is added.
+WQE publication may serialize parts of the same MTE3 pipeline; no speedup claim
+is inferred from the reduced DMA instruction count.
+
+Host validation normalizes each remote interval to
+`remote_reg_base + offset`, checks its entire advertised capacity and registration
+end without overflow, and rejects overlap between Return, RankReady and PeerAbort
+for the same peer. Both control arrays must have a 128-byte-aligned target base
+and cover all R isolated slots, including the 32-byte MTE control write. Send
+workers must agree on the final Return/RankReady addresses and capacities;
+different registration bases describing the same target interval are allowed.
+Numeric addresses belonging to different peers are not compared. The Host
+building the communication table must supply the backend's actual registered
+target-address mapping; this validator cannot resolve undisclosed physical aliases
+or authenticate registration metadata from the numeric descriptors alone.
 
 The user confirmed successful PollCQ covers destination-AIV readability. The
 incremental CQ manager uses TileXR owner/status/entryIdx semantics and treats
@@ -76,9 +113,10 @@ the LingquLab environment inspector. No target-compile or device-run claim.
 `bash tests/megamoe_pooled/run_combine.sh sanitize` passed the same tests with
 AddressSanitizer and UndefinedBehaviorSanitizer.
 
-The CPU integration replay uses the production Engine, public v2 descriptors
-and workspace calculator. Network packets retain the original Z pointer until
-delayed completion; producers immediately reuse Free slots. This covers:
+The CPU integration replay uses the production Engine, SegmentMte scheduler,
+public v2 descriptors and workspace calculator. Network packets and simulated
+MTE buffers retain the original Z pointer until delayed completion; producers
+immediately reuse Free slots. This covers:
 
 - contiguous partitions for 1/3/8 Send workers, valid=1/3/13/127/128 and rotating
   logical blocks; physical-index and uint32-counter completion wrap arithmetic;
@@ -93,6 +131,49 @@ delayed completion; producers immediately reuse Free slots. This covers:
   counterexample and the BF16-before-RMS rounding counterexample;
 - rejection of missing/aliased channels, unregistered Z, undersized data/control
   workspace and oversized UB plans. CPU model arithmetic is not device VF proof.
+
+P1-01 regression adds 20 remote-region validation cases: full/partial overlap,
+rebased registrations that target the same bytes, control alignment/capacity,
+cross-worker target/capacity disagreement and registration overflow. Positive
+controls retain adjacent layout regions, equivalent rebased registrations,
+separately registered slices, equal numeric addresses on different peers and MTE
+control arrays. Before the fix, the new Ready/Return test failed because launch
+validation accepted the overlap. CPU and sanitizer commands above cover these
+regressions; no device code or shared v2 ABI is changed by the Host-only fix.
+
+P1-03 completion-path fix returns `Progress::complete` in the same step that
+publishes CEnd, so the device caller skips its pending-only timeout check. The
+regression injects that timeout boundary for pool sizes 1/3/16 and checks that
+CEnd remains successful without creating Error/Abort/PeerAbort, other AIVs observe
+completion, and a real timeout before completion still aborts without CEnd.
+Before the fix the new regression failed with both CEnd and Abort set. This
+change addresses the completion return-value defect; the existing whole-call
+timeout and drain timing policy is unchanged.
+
+Peer-index regression uses the same builder/lookup implementation as DeviceIO
+at R=3/64/256 and single-rank/no-channel startup. It covers arbitrary descriptor
+order, interleaved Dispatch entries, worker ownership, S0-only abort entries,
+self slots, independent worker slices and index rebuilding after epoch retirement.
+Instrumented reads confirm one complete table scan per Send worker at startup,
+one index read per subsequent lookup, no descriptor-matching reads for 1536
+data lookups plus 1536 abort lookups, and no scan for Reduce-only AIVs.
+This verifies the lookup work, not device latency or a measured speedup.
+
+Segment-local MTE regressions cover 10 KiB rows, 0/1/2/3/5/16-row segments,
+both buffers in flight, repeated drain and subsequent segment reuse. Mixed
+local/mapped-peer MTE and URMA rows in one block verify alternation by MTE count,
+SQ backpressure after a pending MTE row, and bytewise Return correctness. Invalid
+Row after a submitted MTE and stop injected during drain both retire that work
+without SendDone, Free or CEnd. Pure URMA and empty segments introduce no MTE
+drain, and single-AIV replay retains the synchronous path. These are scheduling
+and lifetime checks; CPU simulation does not validate A5 event instructions.
+
+Quiescent Send regressions hold RouteReady after Send has finished, then count
+slot-signal and SendDone reads during another 32 progress iterations. Those reads
+stop while queue service continues; releasing RouteReady still completes Reduce,
+including the single-AIV case. A separate final-Free race keeps owned release
+coordination active after DataDone/NotifyDone, and verifies stop handling after
+that worker becomes quiescent.
 
 ## Pending target validation
 
@@ -118,3 +199,6 @@ B=1 overwrite, interrupted calls and global writable/retired handshakes, includi
 CEnd-to-global-retirement abort ownership with the common-entry maintainer.
 
 No kernel latency, throughput, cache hit rate or speedup has been measured.
+The Send MTE change still needs target compilation, event reuse and visibility
+validation, and comparison of the original 4 KiB synchronous path with full-row
+ping/pong under identical Shapes, routes and warmup/timing conditions.

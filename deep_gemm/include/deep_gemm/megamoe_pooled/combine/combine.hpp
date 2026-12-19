@@ -4,6 +4,7 @@
 // A5 implementation of the standard v2 C-pool entry. The common entry/Host
 // initializes private state and completes writable/retired rank handshakes.
 #include <deep_gemm/megamoe_pooled/combine/engine.hpp>
+#include <deep_gemm/megamoe_pooled/combine/channels.hpp>
 #ifdef __CCE__
 #include <deep_gemm/megamoe_pooled/combine/reduce.hpp>
 
@@ -13,12 +14,18 @@ struct DeviceIO {
     const RunConfig& run;
     uint32_t id;
     PrivateLayout p;
+    PeerChannels<DeviceMemOps> peer_channels;
     Queue data{0u}, control{2048u};
+    MteRowOps mte_ops;
+    SegmentMte<MteRowOps> mte;
+    bool async_mte;
     Reducer<Out, RMS> reducer;
     uint32_t configuration_error = 0;
 
     __aicore__ DeviceIO(const RunConfig& r, uint32_t worker, uint32_t size)
-        : run(r), id(worker), p(private_layout(r.shape.num_block_slots, size)), reducer(r) {}
+        : run(r), id(worker), p(private_layout(r.shape.num_block_slots, size, r.shape.num_ranks)),
+          peer_channels(r, worker, p), mte_ops(r.shape.hidden), mte(mte_ops),
+          async_mte(size > 1u), reducer(r) { peer_channels.initialize(); }
 
     __aicore__ uint32_t load(const RegionEntry& region, uint64_t index = 0) const {
         const uint32_t value = DeviceMemOps::load32(signal_ptr(run.workspace_base, region, index));
@@ -96,17 +103,15 @@ struct DeviceIO {
         return configuration_error ? configuration_error : (data.error ? data.error : control.error);
     }
     __aicore__ bool completed(uint64_t goal) const { return data.retired >= goal; }
-    __aicore__ bool drained() const { return data.drained() && control.drained(); }
+    __aicore__ bool drained() const { return mte.idle() && data.drained() && control.drained(); }
+    __aicore__ void drain_mte() { mte.drain(); }
+    __aicore__ void send_mte(uint64_t source, uint64_t destination, uint32_t bytes) {
+        if (async_mte) mte.submit(source, destination, bytes);
+        else mte_copy(source, destination, bytes);
+    }
 
     __aicore__ __gm__ const CommChannelDesc* channel(uint32_t peer, bool abort) const {
-        auto* channels = reinterpret_cast<__gm__ const CommChannelDesc*>(run.comm_channels_ptr);
-        for (uint32_t i = 0; i < run.num_comm_channels; ++i) {
-            auto* c = channels + i;
-            if (c->owner_pool == static_cast<uint32_t>(PoolId::kC) && c->owner_worker_id == id &&
-                c->peer_rank == peer && c->direction == static_cast<uint32_t>(
-                    abort ? CommDirection::kAbortControl : CommDirection::kCombineReturn)) return c;
-        }
-        return nullptr;
+        return peer_channels.get(peer, abort);
     }
     __aicore__ bool write(__gm__ const CommChannelDesc* c, uint64_t source,
                           uint64_t offset, uint32_t bytes, bool control_word, bool abort, uint64_t& goal) {
@@ -121,7 +126,8 @@ struct DeviceIO {
             if (control_word && !remote_address(*c, true, offset, 32u, destination)) {
                 configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
             }
-            mte_copy(source, destination, control_word ? 32u : bytes);
+            if (control_word) mte_copy(source, destination, 32u);
+            else send_mte(source, destination, bytes);
             goal = 0;
             return true;
         }
@@ -141,7 +147,7 @@ struct DeviceIO {
             if (!contains(region.bytes, offset, bytes)) {
                 configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
             }
-            mte_copy(source, run.workspace_base + region.offset + offset, bytes);
+            send_mte(source, run.workspace_base + region.offset + offset, bytes);
             goal = 0;
             return true;
         }

@@ -2,6 +2,8 @@
 // Integration replay of the production v2 progress engine. Delayed network
 // reads keep referring to Z so an early Free/overwrite corrupts this test.
 #include <deep_gemm/megamoe_pooled/combine/engine.hpp>
+#include <deep_gemm/megamoe_pooled/combine/channels.hpp>
+#include <deep_gemm/megamoe_pooled/combine/mte.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -29,6 +31,59 @@ static float sample(uint32_t rank, uint32_t token, uint32_t p, uint32_t h) {
 
 struct Rank;
 struct World;
+
+struct HostMteOps {
+    struct Buffer {
+        uint64_t source = 0, destination = 0;
+        uint32_t bytes = 0;
+        bool pending = false, signaled = false;
+        std::vector<uint8_t> data;
+    };
+    const RunConfig& run;
+    Buffer buffers[2];
+    uint32_t max_pending = 0, finishes = 0;
+    bool stop_on_finish = false;
+    std::vector<uint32_t> stages;
+    std::vector<std::vector<uint32_t>> batches;
+    explicit HostMteOps(const RunConfig& config) : run(config) {
+        for (auto& b : buffers) b.data.resize(uint64_t{run.shape.hidden} * 2u);
+    }
+    void wait_reuse(uint32_t stage) {
+        auto& b = buffers[stage];
+        REQUIRE(b.pending && b.signaled && b.source && b.destination);
+        // Delay even the Z read until completion: no early Free can be hidden
+        // by a snapshot taken at submission time.
+        std::memcpy(b.data.data(), reinterpret_cast<const void*>(b.source), b.bytes);
+        std::memcpy(reinterpret_cast<void*>(b.destination), b.data.data(), b.bytes);
+        b.source = b.destination = 0;
+        b.bytes = 0; b.pending = b.signaled = false;
+    }
+    void load(uint32_t stage, uint64_t source, uint32_t bytes) {
+        auto& b = buffers[stage];
+        REQUIRE(!b.pending && !b.signaled && bytes <= b.data.size());
+        b.source = source; b.bytes = bytes; b.pending = true;
+        stages.push_back(stage);
+        const uint32_t pending = buffers[0].pending + buffers[1].pending;
+        max_pending = std::max(max_pending, pending);
+    }
+    void write(uint32_t stage, uint64_t destination, uint32_t bytes) {
+        auto& b = buffers[stage];
+        REQUIRE(b.pending && b.bytes == bytes && !b.destination);
+        b.destination = destination;
+    }
+    void signal_reuse(uint32_t stage) {
+        REQUIRE(buffers[stage].pending && !buffers[stage].signaled);
+        buffers[stage].signaled = true;
+    }
+    void finish() {
+        REQUIRE(!buffers[0].pending && !buffers[1].pending);
+        ++finishes;
+        batches.push_back(stages); stages.clear();
+        if (stop_on_finish)
+            *signal_ptr(run.workspace_base, run.regions.local_stop) = run.epoch;
+    }
+};
+
 struct IO {
     World& world;
     Rank& rank;
@@ -37,18 +92,33 @@ struct IO {
     uint64_t issued = 0, retired = 0;
     uint32_t fault = 0, pending_control = 0;
     uint32_t writes = 0, notifications = 0, outputs = 0;
+    mutable uint64_t slot_reads = 0, send_done_reads = 0;
+    uint32_t services = 0, send_attempts = 0, backpressure_at = kNone;
+    HostMteOps mte_ops;
+    c::SegmentMte<HostMteOps> mte;
     IO(World& w, Rank& r, uint32_t worker);
-    uint32_t load(const RegionEntry& r, uint64_t i = 0) const { return *signal_ptr(run.workspace_base, r, i); }
+    uint32_t load(const RegionEntry& r, uint64_t i = 0) const {
+        if (r.offset == run.regions.plan_ready.offset || r.offset == run.regions.g_done.offset ||
+            r.offset == run.regions.block_free.offset) ++slot_reads;
+        return *signal_ptr(run.workspace_base, r, i);
+    }
     void store(const RegionEntry& r, uint64_t i, uint32_t value) { *signal_ptr(run.workspace_base, r, i) = value; }
-    uint32_t private_load(uint64_t i) const { return load(run.regions.c_private_progress, i); }
-    void private_store(uint64_t i, uint32_t value) { store(run.regions.c_private_progress, i, value); }
+    uint32_t private_load(uint64_t i) const {
+        const auto g = c::groups(run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)]);
+        if (i < uint64_t{run.shape.num_block_slots} * g.send) ++send_done_reads;
+        return load(run.regions.c_private_progress, i);
+    }
+    void private_store(uint64_t i, uint32_t value) {
+        REQUIRE(mte.idle());
+        store(run.regions.c_private_progress, i, value);
+    }
     uint32_t nblocks() const { return load(run.regions.nblocks); }
     bool stopped() const;
     BlockDesc block(uint32_t s) const { return *block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s); }
     RowDesc row(uint32_t s, uint32_t m) const { return *row_desc_ptr(run.workspace_base, run.regions, s, m); }
     c::SlotTask* task_ptr(uint32_t s) const {
         const uint32_t workers = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
-        const auto p = c::private_layout(run.shape.num_block_slots, workers);
+        const auto p = c::private_layout(run.shape.num_block_slots, workers, run.shape.num_ranks);
         return region_ptr<c::SlotTask>(run.workspace_base, run.regions.c_private_progress,
             p.tasks + (uint64_t{s} * c::groups(workers).send + id) * sizeof(c::SlotTask));
     }
@@ -57,10 +127,11 @@ struct IO {
     ErrorRecord error(uint32_t worker) const;
     void record_error(const ErrorRecord& e);
     void publish_error(const ErrorRecord& e);
-    void service() {}
+    void service() { ++services; }
     uint32_t transport_error() const { return fault; }
     bool completed(uint64_t goal) const { return retired >= goal; }
-    bool drained() const { return issued == retired && !pending_control && !fault; }
+    bool drained() const { return mte.idle() && issued == retired && !pending_control && !fault; }
+    void drain_mte() { mte.drain(); }
     bool send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t& goal);
     bool notify(uint32_t peer, bool abort);
     uint32_t expect(uint32_t t) const { return region_ptr<uint32_t>(run.workspace_base, run.regions.expect_mask)[t]; }
@@ -114,7 +185,7 @@ struct World {
     std::vector<std::unique_ptr<Rank>> ranks;
     std::deque<Packet> packets;
     uint32_t tick = 0, workers, topk, hold_ready = kNone, hold_gdone = kNone;
-    bool route_late = false, fail_network = false, hold_dend = false;
+    bool route_late = false, fail_network = false, hold_dend = false, hold_route = false, peer_mte = false;
     World(uint32_t size, uint32_t tokens, uint32_t p, uint32_t shared, uint32_t slots,
           uint32_t n, bool fp32 = false, bool rms = false, uint32_t hidden = 1024) : workers(n), topk(p) {
         for (uint32_t r = 0; r < size; ++r) {
@@ -197,7 +268,8 @@ struct World {
                 *signal_ptr(run.workspace_base, run.regions.nblocks) = static_cast<uint32_t>(r.blocks.size());
                 *signal_ptr(run.workspace_base, run.regions.d_end) = run.epoch;
             }
-            if (!route_late || tick > 80u) *signal_ptr(run.workspace_base, run.regions.route_ready) = run.epoch;
+            if (!hold_route && (!route_late || tick > 80u))
+                *signal_ptr(run.workspace_base, run.regions.route_ready) = run.epoch;
         }
         for (auto it = packets.begin(); it != packets.end();) {
             auto& packet = *it;
@@ -269,7 +341,8 @@ struct World {
     }
 };
 
-IO::IO(World& w, Rank& r, uint32_t worker) : world(w), rank(r), run(r.run), id(worker) {}
+IO::IO(World& w, Rank& r, uint32_t worker)
+    : world(w), rank(r), run(r.run), id(worker), mte_ops(run), mte(mte_ops) {}
 bool IO::stopped() const {
     if (load(run.regions.local_stop) == run.epoch) return true;
     for (uint32_t p = 0; p < kNumPools; ++p) if (load(run.regions.abort_slots, p) == run.epoch) return true;
@@ -284,11 +357,18 @@ void IO::publish_error(const ErrorRecord& e) {
     store(run.regions.abort_slots, 4, run.epoch); store(run.regions.local_stop, 0, run.epoch);
 }
 bool IO::send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t& goal) {
+    if (send_attempts++ == backpressure_at) return false;
     const auto* source = region_ptr<uint8_t>(run.workspace_base, run.regions.z, z_tile_byte_offset(s, m, 0, run.shape.hidden));
     auto& dst = world.ranks[row.src_rank]->run;
     auto* target = region_ptr<uint8_t>(dst.workspace_base, shared ? dst.regions.shared_out : dst.regions.return_buf,
         uint64_t{shared ? row.token : row.return_id} * run.shape.hidden * 2u);
-    if (row.src_rank == run.shape.rank) { std::memcpy(target, source, run.shape.hidden * 2u); goal = 0; }
+    const bool mapped_mte = world.peer_mte && row.src_rank == (run.shape.rank + 1u) % run.shape.num_ranks;
+    if (row.src_rank == run.shape.rank || mapped_mte) {
+        if (run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)] > 1u)
+            mte.submit(reinterpret_cast<uintptr_t>(source), reinterpret_cast<uintptr_t>(target), run.shape.hidden * 2u);
+        else std::memcpy(target, source, run.shape.hidden * 2u);
+        goal = 0;
+    }
     else {
         if (issued - retired >= 4u) return false;
         goal = ++issued;
@@ -355,6 +435,12 @@ static void test_partition_and_capacity() {
     REQUIRE(ub.ok && ub.q < s.hidden && ub.used <= deep_gemm::UBSizeBytes);
     REQUIRE(!c::ub_plan(s, true, true, 5120).ok);
     REQUIRE(c::ub_plan(s, true, true, 1024).ok);
+    const auto send_ub = c::send_ub_plan(5120);
+    REQUIRE(send_ub.ok && send_ub.row_bytes == 10240u && send_ub.stride == 10240u);
+    REQUIRE(send_ub.buffer[0] == 8192u && send_ub.buffer[1] == 18432u && send_ub.used == 28672u);
+    REQUIRE(c::send_ub_plan(5136).stride == 10368u);
+    REQUIRE(!c::send_ub_plan(deep_gemm::UBSizeBytes).ok);
+    REQUIRE(!c::send_ub_plan(UINT32_MAX).ok);
     s.hidden = 65536; REQUIRE(!c::ub_plan(s, true, true).ok);
     uint32_t span = 0;
     REQUIRE(c::completion_span(14, 19, 2, 16, span) && span == 5u);
@@ -362,6 +448,252 @@ static void test_partition_and_capacity() {
     REQUIRE(!c::completion_span(14, 16, 2, 16, span));
     REQUIRE(!c::completion_span(16, 16, 15, 16, span));
     REQUIRE(!c::completion_span(0, 17, 0, 16, span));
+}
+
+static void test_segment_mte() {
+    RunConfig run{}; run.shape.hidden = 5120;
+    const uint32_t bytes = run.shape.hidden * 2u;
+    for (uint32_t rows : {0u, 1u, 2u, 3u, 5u, 16u}) {
+        std::vector<uint8_t> source(bytes * rows), destination(bytes * rows, 0xcc);
+        for (size_t i = 0; i < source.size(); ++i) source[i] = static_cast<uint8_t>(i * 13u + i / bytes);
+        HostMteOps ops(run);
+        c::SegmentMte<HostMteOps> pipeline(ops);
+        // A second segment proves that drain consumes all reuse events and
+        // restarts ping/pong without a phantom wait on an unused buffer.
+        for (uint32_t segment = 0; segment < 2u; ++segment) {
+            for (uint32_t row = 0; row < rows; ++row)
+                pipeline.submit(reinterpret_cast<uintptr_t>(source.data() + row * bytes),
+                    reinterpret_cast<uintptr_t>(destination.data() + row * bytes), bytes);
+            pipeline.drain(); pipeline.drain();
+            REQUIRE(pipeline.idle() && source == destination);
+        }
+        REQUIRE(ops.finishes == (rows ? 2u : 0u));
+        REQUIRE(ops.max_pending == std::min(rows, 2u));
+        for (const auto& batch : ops.batches) {
+            REQUIRE(batch.size() == rows);
+            for (size_t i = 0; i < batch.size(); ++i) REQUIRE(batch[i] == (i & 1u));
+        }
+    }
+}
+
+static void test_mixed_mte_and_exit_paths() {
+    World mixed(3, 8, 1, 0, 1, 2, false, false, 5120);
+    mixed.peer_mte = true;
+    for (auto& rank : mixed.ranks) {
+        // Interleave local/mapped-MTE and URMA rows in the same routed block.
+        std::vector<RowDesc> rows;
+        for (size_t i = 0; ; ++i) {
+            const size_t before = rows.size();
+            for (const auto& block : rank->blocks) if (i < block.size()) rows.push_back(block[i]);
+            if (rows.size() == before) break;
+        }
+        REQUIRE(rows.size() <= kBlockM);
+        rank->blocks = {rows}; rank->shared = {false};
+    }
+    auto& first = *mixed.ranks[0]->adapters[0];
+    REQUIRE(mixed.ranks[0]->blocks[0][0].src_rank == 0u);
+    REQUIRE(mixed.ranks[0]->blocks[0][1].src_rank == 2u);
+    // Model SQ backpressure immediately after a local MTE submission.
+    first.backpressure_at = 1;
+    mixed.finish(); mixed.verify();
+    REQUIRE(first.mte_ops.batches.size() >= 2u && first.mte_ops.batches[0] == std::vector<uint32_t>{0u});
+    REQUIRE(first.issued && first.mte_ops.max_pending == 2u);
+    REQUIRE(mixed.ranks[1]->adapters[0]->mte_ops.finishes); // mapped peer MTE, no self rows
+    for (const auto& rank : mixed.ranks) for (const auto& io : rank->adapters) {
+        REQUIRE(io->mte.idle());
+        for (const auto& batch : io->mte_ops.batches)
+            for (size_t i = 0; i < batch.size(); ++i) REQUIRE(batch[i] == (i & 1u));
+    }
+    World urma(3, 8, 1, 0, 1, 2);
+    urma.finish(); urma.verify();
+    REQUIRE(urma.ranks[1]->adapters[0]->issued && !urma.ranks[1]->adapters[0]->mte_ops.finishes);
+
+    for (bool stop_during_drain : {false, true}) {
+        World bad(1, 3, 1, 0, 1, 2);
+        auto& rank = *bad.ranks[0];
+        auto& io = *rank.adapters[0];
+        if (stop_during_drain) io.mte_ops.stop_on_finish = true;
+        else rank.blocks[0][1].return_id = kNone; // fail after submitting the first MTE row
+        for (uint32_t i = 0; i < 30u; ++i) bad.progress();
+        REQUIRE(io.mte.idle() && io.mte_ops.finishes == 1u && io.stopped());
+        REQUIRE(!io.private_load(0)); // no SendDone after a failed/stopped drain
+        REQUIRE(!io.load(rank.run.regions.block_free) && !io.load(rank.run.regions.c_end));
+        REQUIRE(io.writes == (stop_during_drain ? 3u : 1u));
+    }
+}
+
+static void test_quiescent_send() {
+    for (uint32_t workers : {1u, 6u}) {
+        World world(1, 5, 3, 1, 3, workers);
+        world.hold_route = true;
+        auto& rank = *world.ranks[0];
+        const uint32_t senders = c::groups(workers).send;
+        auto quiet = [&] {
+            for (uint32_t i = 0; i < senders; ++i) {
+                const auto& e = *rank.engines[i];
+                if (!e.data_done || !e.notified || !e.releases_done) return false;
+            }
+            return true;
+        };
+        for (uint32_t i = 0; i < 100u && !quiet(); ++i) world.progress();
+        REQUIRE(quiet() && !world.done());
+        std::vector<uint64_t> slots, acknowledgements;
+        std::vector<uint32_t> services;
+        for (uint32_t i = 0; i < senders; ++i) {
+            slots.push_back(rank.adapters[i]->slot_reads);
+            acknowledgements.push_back(rank.adapters[i]->send_done_reads);
+            services.push_back(rank.adapters[i]->services);
+        }
+        for (uint32_t i = 0; i < 32u; ++i) world.progress();
+        for (uint32_t i = 0; i < senders; ++i) {
+            const auto& io = *rank.adapters[i];
+            REQUIRE(io.slot_reads == slots[i] && io.send_done_reads == acknowledgements[i]);
+            REQUIRE(io.services > services[i]);
+        }
+        world.hold_route = false;
+        world.finish(); world.verify(); // single-AIV Send must still advance Reduce
+        if (workers == 1u) REQUIRE(!rank.adapters[0]->mte_ops.finishes);
+    }
+
+    // DataDone/NotifyDone alone cannot retire a worker's Free coordinator.
+    World pending_free(1, 0, 1, 0, 1, 6);
+    auto& rank = *pending_free.ranks[0];
+    auto& engine = *rank.engines[0];
+    auto& io = *rank.adapters[0];
+    engine.data_done = engine.notified = true;
+    io.store(rank.run.regions.nblocks, 0, 1u);
+    io.store(rank.run.regions.g_done, 0, 1u);
+    for (uint32_t i = 0; i < engine.g.send; ++i)
+        io.private_store(engine.p.send_done(0, i, engine.g), 1u);
+    REQUIRE(engine.step() == c::Progress::pending);
+    REQUIRE(io.load(rank.run.regions.block_free) == 1u && engine.releases_done);
+    const uint64_t reads = io.slot_reads;
+    engine.step();
+    REQUIRE(io.slot_reads == reads);
+    io.store(rank.run.regions.local_stop, 0, rank.run.epoch);
+    io.store(rank.run.regions.d_end, 0, rank.run.epoch);
+    REQUIRE(engine.step() == c::Progress::stopped);
+    REQUIRE(!io.load(rank.run.regions.c_end)); // quiescent Send still handles Abort
+}
+
+struct ChannelMemOps {
+    static inline uint64_t loads = 0, descriptor_loads = 0, owner_loads = 0;
+    static inline uintptr_t table_begin = 0, table_end = 0;
+    static void reset(const RunConfig& run) {
+        loads = descriptor_loads = owner_loads = 0;
+        table_begin = static_cast<uintptr_t>(run.comm_channels_ptr);
+        table_end = table_begin + uint64_t{run.num_comm_channels} * sizeof(CommChannelDesc);
+    }
+    static uint32_t load32(const uint32_t* ptr) {
+        ++loads;
+        const auto address = reinterpret_cast<uintptr_t>(ptr);
+        if (address >= table_begin && address < table_end) {
+            ++descriptor_loads;
+            if ((address - table_begin) % sizeof(CommChannelDesc) == offsetof(CommChannelDesc, owner_pool))
+                ++owner_loads;
+        }
+        return *ptr;
+    }
+    static void store32(uint32_t* ptr, uint32_t value) { *ptr = value; }
+    static void barrier_ddr() {}
+};
+
+static void check_peer_channel_index(uint32_t ranks, uint32_t workers, uint32_t self) {
+    const auto g = c::groups(workers);
+    Rank rank({ranks, self, ranks, 0, 0, 1, 1, 1024, 512, 3, 0}, workers, false, false);
+    auto& run = rank.run;
+    const auto p = c::private_layout(run.shape.num_block_slots, workers, ranks);
+    REQUIRE(p.peer_channel_stride == (ranks * sizeof(c::PeerChannelIndex) + 127u) / 128u * 128u);
+    REQUIRE(p.peer_channel_stride % kRegionAlignBytes == 0);
+    REQUIRE(p.peer_channels >= p.tasks + uint64_t{run.shape.num_block_slots} * g.send * sizeof(c::SlotTask));
+    REQUIRE(p.bytes == p.peer_channels + g.send * p.peer_channel_stride);
+    std::vector<CommChannelDesc> channels;
+    for (uint32_t peer = 0; peer < ranks; ++peer) {
+        if (peer == self) continue;
+        for (uint32_t id = 0; id < g.send; ++id) {
+            CommChannelDesc ch{};
+            ch.owner_pool = static_cast<uint32_t>(PoolId::kC);
+            ch.owner_worker_id = id; ch.peer_rank = peer;
+            ch.direction = static_cast<uint32_t>(CommDirection::kCombineReturn);
+            ch.physical_sq_id = ch.physical_cq_id = id;
+            channels.push_back(ch);
+        }
+        CommChannelDesc control{};
+        control.owner_pool = static_cast<uint32_t>(PoolId::kC);
+        control.owner_worker_id = 0; control.peer_rank = peer;
+        control.direction = static_cast<uint32_t>(CommDirection::kAbortControl);
+        control.physical_sq_id = control.physical_cq_id = 100;
+        channels.push_back(control);
+        // Dispatch descriptors have otherwise matching keys and must be ignored.
+        auto dispatch = control;
+        dispatch.owner_pool = static_cast<uint32_t>(PoolId::kD);
+        channels.push_back(dispatch);
+    }
+    std::reverse(channels.begin(), channels.end());
+    run.comm_channels_ptr = reinterpret_cast<uintptr_t>(channels.data());
+    run.num_comm_channels = static_cast<uint32_t>(channels.size());
+    std::vector<std::unique_ptr<c::PeerChannels<ChannelMemOps>>> indices;
+    for (uint32_t id = 0; id < g.send; ++id)
+        indices.push_back(std::make_unique<c::PeerChannels<ChannelMemOps>>(run, id, p));
+
+    auto initialize_and_verify = [&] {
+        for (auto& index : indices) {
+            ChannelMemOps::reset(run);
+            index->initialize();
+            REQUIRE(ChannelMemOps::owner_loads == run.num_comm_channels);
+        }
+        // Initializing other workers must not overwrite an earlier worker's index.
+        for (uint32_t id = 0; id < g.send; ++id) for (uint32_t peer = 0; peer < ranks; ++peer) {
+            const auto* data = indices[id]->get(peer, false);
+            const auto* control = indices[id]->get(peer, true);
+            if (peer == self) { REQUIRE(!data && !control); continue; }
+            REQUIRE(data && data->owner_pool == static_cast<uint32_t>(PoolId::kC));
+            REQUIRE(data->owner_worker_id == id && data->peer_rank == peer);
+            REQUIRE(data->direction == static_cast<uint32_t>(CommDirection::kCombineReturn));
+            REQUIRE(data->physical_sq_id == id && data->physical_cq_id == id);
+            if (id == 0u) {
+                REQUIRE(control && control->owner_pool == static_cast<uint32_t>(PoolId::kC));
+                REQUIRE(control->owner_worker_id == 0u && control->peer_rank == peer);
+                REQUIRE(control->direction == static_cast<uint32_t>(CommDirection::kAbortControl));
+                REQUIRE(control->physical_sq_id == 100u && control->physical_cq_id == 100u);
+            } else REQUIRE(!control);
+        }
+    };
+    initialize_and_verify();
+
+    // Data and RankReady share the data lookup; S0 abort uses the paired field.
+    // Repeated sends/retries perform one index read and no descriptor matching.
+    ChannelMemOps::reset(run);
+    constexpr uint32_t lookups = 1536;
+    for (uint32_t i = 0; i < lookups; ++i) {
+        const uint32_t peer = i % ranks == self ? 0u : i % ranks;
+        REQUIRE(indices[i % g.send]->get(peer, false));
+        REQUIRE(indices[0]->get(peer, true));
+    }
+    REQUIRE(ChannelMemOps::loads == 2u * lookups);
+    REQUIRE(ChannelMemOps::descriptor_loads == 0u);
+
+    c::PeerChannels<ChannelMemOps> reduce_only(run, g.send, p);
+    ChannelMemOps::reset(run);
+    reduce_only.initialize();
+    REQUIRE(!reduce_only.entries && ChannelMemOps::loads == 0u);
+
+    // The previous call has retired: rebuild for a reordered table in a new epoch.
+    run.epoch = 9;
+    c::initialize_host_workspace(run, reinterpret_cast<void*>(run.workspace_base));
+    std::reverse(channels.begin(), channels.end());
+    initialize_and_verify();
+}
+
+static void test_peer_channel_index() {
+    check_peer_channel_index(3, 6, 1);
+    check_peer_channel_index(64, 16, 7);
+    check_peer_channel_index(kMaxRanks, 16, kMaxRanks - 1u);
+    Rank local({1, 0, 1, 0, 0, 1, 1, 1024, 512, 1, 0}, 1, false, false);
+    const auto local_layout = c::private_layout(1, 1, 1);
+    c::PeerChannels<ChannelMemOps> single(local.run, 0, local_layout);
+    single.initialize();
+    REQUIRE(!single.get(0, false) && !single.get(0, true));
 }
 
 static void test_launch_validation() {
@@ -416,6 +748,94 @@ static void test_launch_validation() {
     const auto ready_bytes = run.regions.plan_ready.bytes;
     run.regions.plan_ready.bytes = 0; REQUIRE(rejected()); run.regions.plan_ready.bytes = ready_bytes;
     c::validate(run);
+
+    const auto valid_channels = channels;
+    const size_t abort_index = g.send * (run.shape.num_ranks - 1u);
+    const size_t next_worker = run.shape.num_ranks - 1u;
+    auto check_channels = [&](const char* name, auto change, bool must_reject = true) {
+        change();
+        const bool actual = rejected();
+        std::copy(valid_channels.begin(), valid_channels.end(), channels.begin());
+        if (actual != must_reject) throw std::runtime_error(std::string("remote region validation: ") + name);
+    };
+    check_channels("Ready overlaps Return", [&] {
+        channels[0].remote_ctrl_offset = channels[0].remote_active_offset;
+    });
+    check_channels("Ready partially overlaps Return tail", [&] {
+        channels[0].remote_ctrl_offset = channels[0].remote_active_offset +
+            channels[0].remote_active_bytes - kSignalStrideBytes;
+    });
+    check_channels("Ready overlaps PeerAbort", [&] {
+        channels[0].remote_ctrl_offset = channels[abort_index].remote_ctrl_offset;
+    });
+    check_channels("PeerAbort overlaps Return", [&] {
+        channels[abort_index].remote_ctrl_offset = channels[0].remote_active_offset;
+    });
+    check_channels("rebased PeerAbort overlaps Ready", [&] {
+        auto& abort = channels[abort_index];
+        const uint64_t shift = abort.remote_ctrl_offset;
+        abort.remote_reg_base += shift;
+        abort.remote_reg_bytes -= shift;
+        abort.remote_active_bytes = 0;
+        abort.remote_active_offset = 0;
+        abort.remote_ctrl_offset = channels[0].remote_ctrl_offset - shift;
+    });
+    check_channels("unaligned Ready", [&] { channels[0].remote_ctrl_offset += 4u; });
+    check_channels("unaligned PeerAbort", [&] { channels[abort_index].remote_ctrl_offset += 4u; });
+    check_channels("aligned offset but unaligned target", [&] {
+        channels[0].remote_reg_base += 4u;
+    });
+    check_channels("Ready array truncated after sender slot", [&] {
+        channels[0].remote_ctrl_bytes = 4u;
+    });
+    check_channels("PeerAbort array truncated after sender slot", [&] {
+        channels[abort_index].remote_ctrl_bytes = kSignalStrideBytes;
+    });
+    check_channels("Send workers disagree on Return", [&] {
+        channels[next_worker].remote_active_offset -= kSignalStrideBytes;
+    });
+    check_channels("Send workers disagree on Ready", [&] {
+        channels[next_worker].remote_ctrl_offset += kSignalStrideBytes;
+    });
+    check_channels("Send workers disagree on Return capacity", [&] {
+        channels[next_worker].remote_active_bytes += kSignalStrideBytes;
+        channels[next_worker].remote_ctrl_offset += kSignalStrideBytes;
+    });
+    check_channels("Send workers disagree on Ready capacity", [&] {
+        channels[next_worker].remote_ctrl_bytes += kSignalStrideBytes;
+    });
+    check_channels("remote registration address overflow", [&] {
+        channels[0].remote_reg_base = UINT64_MAX - kSignalStrideBytes;
+    });
+    check_channels("different registration bases with identical targets", [&] {
+        auto& ch = channels[next_worker];
+        ch.remote_reg_base += kSignalStrideBytes;
+        ch.remote_reg_bytes -= kSignalStrideBytes;
+        ch.remote_active_offset -= kSignalStrideBytes;
+        ch.remote_ctrl_offset -= kSignalStrideBytes;
+    }, false);
+    check_channels("Return and PeerAbort registered as separate slices", [&] {
+        for (auto& ch : channels) {
+            const bool abort = ch.direction == static_cast<uint32_t>(CommDirection::kAbortControl);
+            const uint64_t shift = abort ? ch.remote_ctrl_offset : ch.remote_active_offset;
+            ch.remote_reg_base += shift;
+            ch.remote_reg_bytes -= shift;
+            ch.remote_ctrl_offset -= shift;
+            if (abort) ch.remote_active_bytes = 0;
+            ch.remote_active_offset = 0;
+        }
+    }, false);
+    check_channels("equal numeric addresses on different peers", [&] {
+        const uint64_t base = channels[0].remote_reg_base;
+        for (auto& ch : channels) ch.remote_reg_base = base;
+    }, false);
+    check_channels("valid MTE control slots", [&] {
+        for (auto& ch : channels) ch.backend = static_cast<uint32_t>(CommBackend::kMte);
+    }, false);
+    check_channels("MTE Ready only covers scalar notification", [&] {
+        channels[0].backend = static_cast<uint32_t>(CommBackend::kMte);
+        channels[0].remote_ctrl_bytes = sizeof(uint32_t);
+    });
 }
 
 static void test_epoch_reuse_and_empty_routes() {
@@ -499,6 +919,47 @@ static void test_replay() {
     World ep64(64, 1, 1, 0, 1, 16); ep64.finish(); ep64.verify();
 }
 
+static void test_completion_at_timeout_boundary() {
+    for (uint32_t workers : {1u, 3u, 16u}) {
+        World world(1, 0, 1, 0, 1, workers);
+        auto& rank = *world.ranks[0];
+        auto& io = *rank.adapters[0];
+        auto& coordinator = *rank.engines[0];
+        io.store(rank.run.regions.route_ready, 0, rank.run.epoch);
+        io.store(rank.run.regions.d_end, 0, rank.run.epoch);
+        bool finished = false;
+        for (uint32_t iteration = 0; iteration < 20u && !finished; ++iteration) {
+            for (uint32_t i = workers; i > 1u; --i) rank.engines[i - 1u]->step();
+            const auto result = coordinator.step();
+            if (io.load(rank.run.regions.c_end) != rank.run.epoch) continue;
+            // Emulate run() crossing its timeout boundary after this step.
+            // A completed step must bypass that pending-only failure path.
+            if (result == c::Progress::pending)
+                coordinator.fail(ErrorCode::kWaitTimeout, ObjectKind::kCommQueue, 0, 0, 0);
+            coordinator.step();
+            REQUIRE(!io.load(rank.run.regions.abort_slots, 4));
+            REQUIRE(!io.load(rank.run.regions.peer_abort, 0));
+            REQUIRE(!rank.errors[0].epoch);
+            REQUIRE(result == c::Progress::complete);
+            for (uint32_t i = 1; i < workers; ++i)
+                REQUIRE(rank.engines[i]->step() == c::Progress::complete);
+            finished = true;
+        }
+        REQUIRE(finished);
+    }
+
+    // A timeout before completion must still take the failure path.
+    World waiting(1, 1, 1, 0, 1, 1);
+    waiting.hold_gdone = 0;
+    waiting.progress();
+    auto& rank = *waiting.ranks[0];
+    rank.engines[0]->fail(ErrorCode::kWaitTimeout, ObjectKind::kCommQueue, 0, 0, 0);
+    REQUIRE(rank.engines[0]->step() == c::Progress::stopped);
+    REQUIRE(!rank.adapters[0]->load(rank.run.regions.c_end));
+    REQUIRE(rank.adapters[0]->load(rank.run.regions.abort_slots, 4) == rank.run.epoch);
+    REQUIRE(rank.adapters[0]->load(rank.run.regions.peer_abort, 0) == rank.run.epoch);
+}
+
 static void test_waits_and_failures() {
     World hold(3, 1, 1, 0, 1, 6); hold.hold_ready = 1;
     for (uint32_t i = 0; i < 80; ++i) hold.progress();
@@ -545,8 +1006,13 @@ static void test_waits_and_failures() {
 
 int main() {
     test_partition_and_capacity(); std::puts("PASS partition and UB capacity");
+    test_segment_mte(); std::puts("PASS whole-row ping/pong, odd segments, reuse and empty drains");
+    test_mixed_mte_and_exit_paths(); std::puts("PASS mixed MTE/URMA rows, backpressure, invalid row and stop during drain");
+    test_quiescent_send(); std::puts("PASS quiescent Send, final Free coordination, single-AIV Reduce and Abort");
+    test_peer_channel_index(); std::puts("PASS per-Send peer indices, unified abort entry and constant-time lookup");
     test_launch_validation(); std::puts("PASS C-specific registration, channel and workspace rejection checks");
     test_replay(); std::puts("PASS public-v2 delayed transport replay, single AIV, tails, EP64 and precision");
+    test_completion_at_timeout_boundary(); std::puts("PASS CEnd completion at timeout boundary and observer exit");
     test_waits_and_failures(); std::puts("PASS GDone/RankReady waits and abort propagation with failed data queues");
     test_epoch_reuse_and_empty_routes(); std::puts("PASS epoch 7/9/7 reuse, empty/shared-only routes and FP32 TopK order");
 }

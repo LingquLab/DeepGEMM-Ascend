@@ -78,6 +78,19 @@ enum class PoolId : uint32_t {
     kDisabled = kNone,
 };
 
+inline constexpr uint32_t kWeightLayers = 2u;
+inline constexpr uint32_t kAllPoolsMask = (1u << kNumPools) - 1u;
+inline constexpr uint64_t kSwigluPrivateSyncBytes = kSignalStrideBytes;  // 128 B (MM-017 / S-V2-01)
+
+__aicore__ constexpr uint32_t pool_mask(PoolId pool) {
+    return 1u << static_cast<uint32_t>(pool);
+}
+
+// Canonical ObjectKind::kWeightSlot object_id encoding: W1Pool[0..2]=0..2, W2Pool[0..2]=3..5.
+__aicore__ constexpr uint32_t weight_slot_object_id(uint32_t layer_idx, uint32_t slot) {
+    return layer_idx * kWeightPoolSlots + slot;
+}
+
 enum class BlockKind : uint32_t {
     kRouted = 0u,
     kShared = 1u,

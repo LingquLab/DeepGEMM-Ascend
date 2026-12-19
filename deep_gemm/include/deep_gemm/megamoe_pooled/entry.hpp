@@ -98,9 +98,16 @@ inline const char* validate_status_str(ValidateStatus st) {
     return "unknown validation error";
 }
 
-inline ValidateStatus validate_pool_map(const PoolMap& pm) {
+inline ValidateStatus validate_pool_map(
+    const PoolMap& pm, uint32_t required_pool_mask = pool_mask(PoolId::kG)
+) {
     const uint32_t g_size = pm.pool_size[static_cast<uint32_t>(PoolId::kG)];
-    if (g_size == 0u || g_size > kMaxAICores) return ValidateStatus::kInvalidPoolMap;
+    if (g_size > kMaxAICores) return ValidateStatus::kInvalidPoolMap;
+    for (uint32_t p = 0u; p < kNumPools; ++p) {
+        if ((required_pool_mask & (1u << p)) != 0u && pm.pool_size[p] == 0u) {
+            return ValidateStatus::kInvalidPoolMap;
+        }
+    }
 
     uint32_t aiv_sum = 0u;
     for (uint32_t p = 0u; p < kNumPools; ++p) {
@@ -158,7 +165,7 @@ inline ValidateStatus validate_region_table_non_overlap(const RegionTable& rt, u
         rt.nblocks, rt.plan_ready, rt.x_ready, rt.gu_ready, rt.act_ready, rt.z_ready,
         rt.g_done, rt.block_free, rt.w1_ready, rt.w2_ready, rt.w1_free, rt.w2_free,
         rt.route_ready, rt.d_end, rt.w_end, rt.s_end, rt.g_end, rt.c_end,
-        rt.error_slots, rt.abort_slots, rt.local_stop, rt.g_private,
+        rt.error_slots, rt.abort_slots, rt.local_stop, rt.g_private, rt.w_private, rt.s_private,
         rt.peer_abort, rt.return_buf, rt.c_return_ctrl, rt.c_private_progress,
         rt.c_send_staging, rt.d_send_staging, rt.d_recv_inbox,
     };
@@ -273,11 +280,14 @@ inline ValidateStatus validate_comm_table(const RunConfig& cfg) {
     return ValidateStatus::kOk;
 }
 
-inline ValidateStatus validate_run_config_status(const RunConfig& cfg, bool require_comm_table = true) {
+inline ValidateStatus validate_run_config_status(
+    const RunConfig& cfg, bool require_comm_table = true,
+    uint32_t required_pool_mask = pool_mask(PoolId::kG)
+) {
     if (cfg.protocol_version != kProtocolVersion) return ValidateStatus::kVersionMismatch;
     if (cfg.epoch == 0u) return ValidateStatus::kInvalidEpoch;
     if (!validate_shape(cfg.shape)) return ValidateStatus::kInvalidShape;
-    const auto pm_status = validate_pool_map(cfg.pool_map);
+    const auto pm_status = validate_pool_map(cfg.pool_map, required_pool_mask);
     if (pm_status != ValidateStatus::kOk) return pm_status;
 
     if (cfg.workspace_base == 0u || cfg.workspace_base % kRegionAlignBytes != 0u) {
@@ -293,7 +303,12 @@ inline ValidateStatus validate_run_config_status(const RunConfig& cfg, bool requ
             return ValidateStatus::kNullPointer;
         }
     }
-    if (cfg.wsf_l1 == 0u || cfg.wsf_l2 == 0u) return ValidateStatus::kNullPointer;
+    if (cfg.w4_l1 == 0u || cfg.w4_l2 == 0u || cfg.wsf_l1 == 0u || cfg.wsf_l2 == 0u) {
+        return ValidateStatus::kNullPointer;
+    }
+    if (cfg.w4_l1 % kRegionAlignBytes != 0u || cfg.w4_l2 % kRegionAlignBytes != 0u) {
+        return ValidateStatus::kRegionMisaligned;
+    }
 
     if (cfg.expert_recv_stats != 0u && cfg.expert_recv_stats % kRegionAlignBytes != 0u) {
         return ValidateStatus::kInvalidStatsAlignment;
@@ -311,14 +326,17 @@ inline ValidateStatus validate_run_config_status(const RunConfig& cfg, bool requ
 }
 
 // README.md §7.3 canonical throwing validator (rejects launch on any conflict)
-inline void validate_run_config(const RunConfig& run, bool require_comm_table = true) {
-    const auto st = validate_run_config_status(run, require_comm_table);
+inline void validate_run_config(
+    const RunConfig& run, bool require_comm_table = true,
+    uint32_t required_pool_mask = pool_mask(PoolId::kG)
+) {
+    const auto st = validate_run_config_status(run, require_comm_table, required_pool_mask);
     if (st != ValidateStatus::kOk) {
         throw std::invalid_argument(validate_status_str(st));
     }
 }
 
-// Host helper: zero ONLY local signals, local descriptors, and G private control (MM-006).
+// Host helper: zero ONLY local signals, local descriptors, and G/W/S private control (MM-006, MM-017).
 inline void zero_local_signals_host(void* workspace_base, const RegionTable& rt) {
     if (workspace_base == nullptr || rt.local_signal_zero_bytes == 0u) return;
     std::memset(static_cast<uint8_t*>(workspace_base) + rt.local_signal_zero_begin, 0,

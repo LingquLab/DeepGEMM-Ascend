@@ -1,0 +1,932 @@
+// Copyright (c) 2026, DeepGEMM Ascend contributors.
+// MegaMoE v2 Stage 2 Ascend A5 single-card ACL host verification & benchmark runner
+// for true-kernel 3-pool integration: ② Weights + ③ GMM + ④ SwiGLU.
+//
+// Build on Ascend A5 host (CANN 9.3.0):
+//   g++ -std=c++20 -O2 -Ideep_gemm/include -I"${ASCEND_HOME_PATH}/include" \
+//     tests/megamoe_pooled/wgs_stage2_npu_host.cpp \
+//     -L"${ASCEND_HOME_PATH}/lib64" -lascendcl -o /tmp/wgs_stage2_npu_host
+//
+// Run on idle NPU (e.g. device 0):
+//   /tmp/wgs_stage2_npu_host /tmp/wgs_stage2_npu.o 0 [func|bench|all]
+
+#include <acl/acl.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <numeric>
+#include <random>
+#include <string>
+#include <vector>
+
+#include <deep_gemm/megamoe_pooled/common.hpp>
+#include <deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp>
+#include <deep_gemm/megamoe_pooled/weights/config.hpp>
+#include "swiglu_ref.hpp"
+
+using namespace deep_gemm::megamoe_pooled;
+using namespace deep_gemm::megamoe_pooled::test_ref;
+
+namespace {
+
+#define ACL_CHECK(call)                                                                      \
+    do {                                                                                     \
+        const auto st__ = (call);                                                            \
+        if (st__ != ACL_SUCCESS) {                                                           \
+            std::fprintf(stderr, "ACL error %d at %s:%d: %s\n", static_cast<int>(st__),      \
+                         __FILE__, __LINE__, #call);                                         \
+            const char* msg__ = aclGetRecentErrMsg();                                        \
+            if (msg__) std::fprintf(stderr, "%.2000s\n", msg__);                             \
+            std::exit(1);                                                                    \
+        }                                                                                    \
+    } while (0)
+
+#define CHECK(cond)                                                                          \
+    do {                                                                                     \
+        if (!(cond)) {                                                                       \
+            std::fprintf(stderr, "FAIL at %s:%d: %s\n", __FILE__, __LINE__, #cond);          \
+            std::exit(1);                                                                    \
+        }                                                                                    \
+    } while (0)
+
+// Dual-domain PoolMap:
+// - 32 AIC -> Pool G (0..31)
+// - 16 AIV0 on AIC 0..7 + 16..23 -> Pool W (0..15)
+// - ns AIV1 balanced across Domain 0 & Domain 1 -> Pool S (0..ns-1)
+// - Optional 1 AIV0 on AIC 8 -> Pool D (0) for Abort injection
+PoolMap make_wgs_dual_domain_pool_map(uint32_t ng, uint32_t nw, uint32_t ns, bool enable_abort_d = false) {
+    PoolMap pm{};
+    for (uint32_t i = 0u; i < kMaxAICores; ++i) {
+        pm.aic_pool[i] = static_cast<uint32_t>(PoolId::kDisabled);
+        pm.aic_local_id[i] = kNone;
+    }
+    for (uint32_t i = 0u; i < kMaxAIVCores; ++i) {
+        pm.aiv_pool[i] = static_cast<uint32_t>(PoolId::kDisabled);
+        pm.aiv_local_id[i] = kNone;
+    }
+    pm.pool_size[static_cast<uint32_t>(PoolId::kG)] = ng;
+    for (uint32_t i = 0u; i < ng; ++i) {
+        pm.aic_pool[i] = static_cast<uint32_t>(PoolId::kG);
+        pm.aic_local_id[i] = i;
+    }
+
+    // Place W strictly on distinct AICs' AIV0 (sub=0), balanced across domains [0..15] and [16..31]
+    const uint32_t w_half = nw / 2u;
+    uint32_t w_lid = 0u;
+    for (uint32_t c = 0u; c < w_half; ++c) {
+        const uint32_t aiv = 2u * c;
+        pm.aiv_pool[aiv] = static_cast<uint32_t>(PoolId::kW);
+        pm.aiv_local_id[aiv] = w_lid++;
+    }
+    for (uint32_t c = 0u; c < nw - w_half; ++c) {
+        const uint32_t aiv = 2u * (16u + c);
+        pm.aiv_pool[aiv] = static_cast<uint32_t>(PoolId::kW);
+        pm.aiv_local_id[aiv] = w_lid++;
+    }
+    pm.pool_size[static_cast<uint32_t>(PoolId::kW)] = w_lid;
+
+    // Place S on AIV1 (sub=1), balanced across domains [0..15] and [16..31]
+    const uint32_t s_half = ns / 2u;
+    uint32_t s_lid = 0u;
+    for (uint32_t c = 0u; c < s_half; ++c) {
+        const uint32_t aiv = 2u * c + 1u;
+        pm.aiv_pool[aiv] = static_cast<uint32_t>(PoolId::kS);
+        pm.aiv_local_id[aiv] = s_lid++;
+    }
+    for (uint32_t c = 0u; c < ns - s_half; ++c) {
+        const uint32_t aiv = 2u * (16u + c) + 1u;
+        pm.aiv_pool[aiv] = static_cast<uint32_t>(PoolId::kS);
+        pm.aiv_local_id[aiv] = s_lid++;
+    }
+    pm.pool_size[static_cast<uint32_t>(PoolId::kS)] = s_lid;
+
+    if (enable_abort_d) {
+        const uint32_t d_aiv = 2u * 15u;  // AIC 15, sub=0 (unused by W when nw <= 16)
+        pm.aiv_pool[d_aiv] = static_cast<uint32_t>(PoolId::kD);
+        pm.aiv_local_id[d_aiv] = 0u;
+        pm.pool_size[static_cast<uint32_t>(PoolId::kD)] = 1u;
+    }
+    return pm;
+}
+
+static inline float ue8m0_to_f32(uint8_t exp_byte) {
+    if (exp_byte == 255u) return 0.0f;
+    return std::ldexp(1.0f, static_cast<int>(exp_byte) - 127);
+}
+
+static inline uint8_t unpack_fp4_to_fp8(uint8_t nibble) {
+    return static_cast<uint8_t>(((nibble & 8u) << 4) | ((nibble & 7u) << 2));
+}
+
+static void set_w4_elem(uint8_t* w4_expert, uint32_t K, uint32_t d, uint32_t c, uint8_t nibble) {
+    const uint32_t n = c / kBlockN;
+    const uint32_t c_in = c % kBlockN;
+    const uint32_t k32 = d / 32u;
+    const uint32_t d_in = d % 32u;
+    const uint64_t off = w4_k32_slice_byte_offset(n, k32, K) +
+                         static_cast<uint64_t>(c_in) * 16u + (d_in / 2u);
+    if ((d_in & 1u) == 0u) {
+        w4_expert[off] = static_cast<uint8_t>((w4_expert[off] & 0xf0u) | (nibble & 0x0fu));
+    } else {
+        w4_expert[off] = static_cast<uint8_t>((w4_expert[off] & 0x0fu) | ((nibble & 0x0fu) << 4));
+    }
+}
+
+struct BlockSpec {
+    uint32_t kind;
+    uint32_t expert;
+    uint32_t first;
+    uint32_t valid;
+    std::vector<float> alphas;
+};
+
+// CPU golden reference for full W -> GMM1 -> SwiGLU -> GMM2 pipeline on a block.
+static void compute_golden_block_z(
+    const RunConfig& host_run,
+    const std::vector<uint8_t>& h_input_x,
+    const std::vector<uint16_t>& h_input_x_sf,
+    const std::vector<uint8_t>& h_w4_l1,
+    const std::vector<uint16_t>& h_wsf_l1,
+    const std::vector<uint8_t>& h_w4_l2,
+    const std::vector<uint16_t>& h_wsf_l2,
+    const std::vector<uint8_t>& h_shared_w1,
+    const std::vector<uint16_t>& h_shared_wsf1,
+    const std::vector<uint8_t>& h_shared_w2,
+    const std::vector<uint16_t>& h_shared_wsf2,
+    const BlockSpec& sp,
+    uint32_t s,
+    std::vector<float>& out_z  // [valid, H]
+) {
+    const uint32_t H = host_run.shape.hidden;
+    const uint32_t I = host_run.shape.intermediate_hidden;
+    const bool is_shared = (sp.kind == static_cast<uint32_t>(BlockKind::kShared));
+    const uint32_t J = is_shared ? host_run.shape.shared_intermediate() : I;
+    const uint32_t num_a = J / (kBlockN / 2u);
+    const uint32_t O = H / kBlockN;
+
+    // 1. Expand routed W1/W2 (or use shared FP8 directly)
+    std::vector<uint8_t> w1_fp8, w2_fp8;
+    const uint8_t* w1_ptr = nullptr;
+    const uint8_t* w2_ptr = nullptr;
+    const uint16_t* wsf1_ptr = nullptr;
+    const uint16_t* wsf2_ptr = nullptr;
+    uint32_t wsf_exp = 0u;
+
+    if (is_shared) {
+        w1_ptr = h_shared_w1.data();
+        w2_ptr = h_shared_w2.data();
+        wsf1_ptr = h_shared_wsf1.data();
+        wsf2_ptr = h_shared_wsf2.data();
+    } else {
+        const uint64_t w1_in_bytes = static_cast<uint64_t>(I) * H;
+        w1_fp8.resize(w1_in_bytes * 2u);
+        const uint8_t* src1 = h_w4_l1.data() + w4_l1_expert_byte_offset(sp.expert, H, I);
+        for (uint64_t i = 0u; i < w1_in_bytes; ++i) {
+            w1_fp8[2u * i] = unpack_fp4_to_fp8(src1[i] & 0x0fu);
+            w1_fp8[2u * i + 1u] = unpack_fp4_to_fp8((src1[i] >> 4) & 0x0fu);
+        }
+        const uint64_t w2_in_bytes = static_cast<uint64_t>(H) * (I / 2u);
+        w2_fp8.resize(w2_in_bytes * 2u);
+        const uint8_t* src2 = h_w4_l2.data() + w4_l2_expert_byte_offset(sp.expert, H, I);
+        for (uint64_t i = 0u; i < w2_in_bytes; ++i) {
+            w2_fp8[2u * i] = unpack_fp4_to_fp8(src2[i] & 0x0fu);
+            w2_fp8[2u * i + 1u] = unpack_fp4_to_fp8((src2[i] >> 4) & 0x0fu);
+        }
+        w1_ptr = w1_fp8.data();
+        w2_ptr = w2_fp8.data();
+        wsf1_ptr = h_wsf_l1.data();
+        wsf2_ptr = h_wsf_l2.data();
+        wsf_exp = sp.expert;
+    }
+
+    // 2. GMM1: X1[valid, H] x W1[2J, H]^T -> GU_bf16[num_a, valid, 512]
+    std::vector<uint16_t> gu_bf16(static_cast<size_t>(num_a) * sp.valid * kBlockN, 0u);
+    const uint8_t* x1_ws = region_ptr<const uint8_t>(host_run.workspace_base, host_run.regions.x1, 0u);
+    const uint16_t* sf1_ws = region_ptr<const uint16_t>(host_run.workspace_base, host_run.regions.sf1, 0u);
+
+    for (uint32_t a = 0u; a < num_a; ++a) {
+        std::vector<float> acc(static_cast<size_t>(sp.valid) * kBlockN, 0.0f);
+        for (uint32_t k_blk = 0u; k_blk < H / kBlockK; ++k_blk) {
+            const uint8_t* w_tile = w1_ptr + weight_tile_byte_offset(a, k_blk, H);
+            for (uint32_t g32 = 0u; g32 < 8u; ++g32) {
+                const uint32_t d0 = k_blk * kBlockK + g32 * 32u;
+                const uint32_t sf_pair = d0 / 64u;
+                const uint32_t sf_hi = (d0 / 32u) & 1u;
+                const uint16_t* wsf_row = wsf1_ptr + wsf_slice_elem_offset(wsf_exp, num_a, H, a, sf_pair);
+                float ws[kBlockN];
+                for (uint32_t c = 0u; c < kBlockN; ++c) {
+                    ws[c] = ue8m0_to_f32(static_cast<uint8_t>(sf_hi ? (wsf_row[c] >> 8) : (wsf_row[c] & 0xffu)));
+                }
+                const uint8_t* w_g32 = w_tile + static_cast<uint64_t>(g32) * kBlockN * 32u;
+                for (uint32_t m = 0u; m < sp.valid; ++m) {
+                    const uint8_t* x_row = is_shared
+                                               ? (h_input_x.data() + static_cast<size_t>(sp.first + m) * H + d0)
+                                               : (x1_ws + x1_byte_offset(s, m, d0, H));
+                    const uint16_t xsf_val = is_shared
+                                                 ? h_input_x_sf[static_cast<size_t>(sp.first + m) * (H / 64u) + sf_pair]
+                                                 : sf1_ws[sf1_elem_offset(s, m, sf_pair, H)];
+                    const float xs = ue8m0_to_f32(static_cast<uint8_t>(sf_hi ? (xsf_val >> 8) : (xsf_val & 0xffu)));
+                    float xf[32];
+                    for (uint32_t i = 0u; i < 32u; ++i) xf[i] = e4m3fn_to_f32(x_row[i]) * xs;
+                    for (uint32_t c = 0u; c < kBlockN; ++c) {
+                        float dot = 0.0f;
+                        const uint8_t* wc = w_g32 + static_cast<uint64_t>(c) * 32u;
+                        for (uint32_t i = 0u; i < 32u; ++i) dot += xf[i] * e4m3fn_to_f32(wc[i]);
+                        acc[static_cast<size_t>(m) * kBlockN + c] += dot * ws[c];
+                    }
+                }
+            }
+        }
+        for (uint32_t m = 0u; m < sp.valid; ++m) {
+            for (uint32_t c = 0u; c < kBlockN; ++c) {
+                gu_bf16[(static_cast<size_t>(a) * sp.valid + m) * kBlockN + c] =
+                    f32_to_bf16_rne(acc[static_cast<size_t>(m) * kBlockN + c]);
+            }
+        }
+    }
+
+    // 3. SwiGLU + MXFP8 quant
+    std::vector<uint8_t> x2_q(static_cast<size_t>(sp.valid) * J, 0u);
+    std::vector<uint16_t> sf2_q(static_cast<size_t>(J / 64u) * sp.valid, 0u);
+    const float lc = host_run.activation_clamp;
+    for (uint32_t a = 0u; a < num_a; ++a) {
+        for (uint32_t m = 0u; m < sp.valid; ++m) {
+            const float alpha = is_shared ? 1.0f : (m < sp.alphas.size() ? sp.alphas[m] : 1.0f);
+            const uint16_t* gu_row = gu_bf16.data() + (static_cast<size_t>(a) * sp.valid + m) * kBlockN;
+            float zval[256];
+            for (uint32_t c = 0u; c < 256u; ++c) {
+                float gate = bf16_to_f32(gu_row[c]);
+                float up = bf16_to_f32(gu_row[256u + c]);
+                if (gate > lc) gate = lc;
+                if (up > lc) up = lc;
+                if (up < -lc) up = -lc;
+                const float v = (gate / (1.0f + std::exp(-gate))) * up;
+                zval[c] = is_shared ? v : (v * alpha);
+            }
+            for (uint32_t p = 0u; p < 4u; ++p) {
+                uint8_t sb[2] = {0u, 0u};
+                for (uint32_t half = 0u; half < 2u; ++half) {
+                    const uint32_t c0 = p * 64u + half * 32u;
+                    float amax = 0.0f;
+                    for (uint32_t i = 0u; i < 32u; ++i) amax = std::max(amax, std::fabs(zval[c0 + i]));
+                    float inv_s = 1.0f;
+                    sb[half] = compute_ue8m0_scale(amax, inv_s);
+                    for (uint32_t i = 0u; i < 32u; ++i) {
+                        x2_q[static_cast<size_t>(m) * J + a * 256u + c0 + i] =
+                            f32_to_e4m3fn_rn_sat(zval[c0 + i] * inv_s);
+                    }
+                }
+                sf2_q[static_cast<size_t>(a * 4u + p) * sp.valid + m] =
+                    static_cast<uint16_t>(sb[0]) | (static_cast<uint16_t>(sb[1]) << 8);
+            }
+        }
+    }
+
+    // 4. GMM2: X2[valid, J] x W2[H, J]^T -> Z[valid, H]
+    out_z.assign(static_cast<size_t>(sp.valid) * H, 0.0f);
+    for (uint32_t j = 0u; j < O; ++j) {
+        std::vector<float> acc(static_cast<size_t>(sp.valid) * kBlockN, 0.0f);
+        for (uint32_t a = 0u; a < num_a; ++a) {
+            const uint8_t* w_tile = w2_ptr + weight_tile_byte_offset(j, a, J);
+            for (uint32_t g32 = 0u; g32 < 8u; ++g32) {
+                const uint32_t d0 = a * 256u + g32 * 32u;
+                const uint32_t sf_pair = d0 / 64u;
+                const uint32_t sf_hi = (d0 / 32u) & 1u;
+                const uint16_t* wsf_row = wsf2_ptr + wsf_slice_elem_offset(wsf_exp, O, J, j, sf_pair);
+                float ws[kBlockN];
+                for (uint32_t c = 0u; c < kBlockN; ++c) {
+                    ws[c] = ue8m0_to_f32(static_cast<uint8_t>(sf_hi ? (wsf_row[c] >> 8) : (wsf_row[c] & 0xffu)));
+                }
+                const uint8_t* w_g32 = w_tile + static_cast<uint64_t>(g32) * kBlockN * 32u;
+                for (uint32_t m = 0u; m < sp.valid; ++m) {
+                    const uint8_t* x_row = x2_q.data() + static_cast<size_t>(m) * J + d0;
+                    const uint16_t xsf_val = sf2_q[static_cast<size_t>(sf_pair) * sp.valid + m];
+                    const float xs = ue8m0_to_f32(static_cast<uint8_t>(sf_hi ? (xsf_val >> 8) : (xsf_val & 0xffu)));
+                    float xf[32];
+                    for (uint32_t i = 0u; i < 32u; ++i) xf[i] = e4m3fn_to_f32(x_row[i]) * xs;
+                    for (uint32_t c = 0u; c < kBlockN; ++c) {
+                        float dot = 0.0f;
+                        const uint8_t* wc = w_g32 + static_cast<uint64_t>(c) * 32u;
+                        for (uint32_t i = 0u; i < 32u; ++i) dot += xf[i] * e4m3fn_to_f32(wc[i]);
+                        acc[static_cast<size_t>(m) * kBlockN + c] += dot * ws[c];
+                    }
+                }
+            }
+        }
+        for (uint32_t m = 0u; m < sp.valid; ++m) {
+            for (uint32_t c = 0u; c < kBlockN; ++c) {
+                out_z[static_cast<size_t>(m) * H + j * kBlockN + c] =
+                    bf16_to_f32(f32_to_bf16_rne(acc[static_cast<size_t>(m) * kBlockN + c]));
+            }
+        }
+    }
+}
+
+struct DeviceWgsContext {
+    RunConfig host_cfg{};
+    RunConfig dev_cfg{};
+    std::vector<uint8_t> h_ws;
+    std::vector<uint8_t> h_input_x;
+    std::vector<uint16_t> h_input_x_sf;
+    std::vector<uint8_t> h_w4_l1;
+    std::vector<uint16_t> h_wsf_l1;
+    std::vector<uint8_t> h_w4_l2;
+    std::vector<uint16_t> h_wsf_l2;
+    std::vector<uint8_t> h_shared_w1;
+    std::vector<uint16_t> h_shared_wsf1;
+    std::vector<uint8_t> h_shared_w2;
+    std::vector<uint16_t> h_shared_wsf2;
+
+    void* d_ws = nullptr;
+    void* d_input_x = nullptr;
+    void* d_input_x_sf = nullptr;
+    void* d_w4_l1 = nullptr;
+    void* d_wsf_l1 = nullptr;
+    void* d_w4_l2 = nullptr;
+    void* d_wsf_l2 = nullptr;
+    void* d_shared_w1 = nullptr;
+    void* d_shared_wsf1 = nullptr;
+    void* d_shared_w2 = nullptr;
+    void* d_shared_wsf2 = nullptr;
+
+    void allocate(uint32_t L, uint32_t F, uint32_t T, uint32_t Tmax, uint32_t H, uint32_t I,
+                  uint32_t B, uint32_t ng, uint32_t nw, uint32_t ns, uint32_t epoch,
+                  float clamp_val = 7.0f, bool enable_abort_d = false) {
+        ShapeConfig sh{};
+        sh.num_ranks = 1u;
+        sh.rank = 0u;
+        sh.num_experts = L;
+        sh.num_shared_experts = F;
+        sh.num_tokens = T;
+        sh.num_max_tokens_per_rank = Tmax;
+        sh.num_topk = 1u;
+        sh.hidden = H;
+        sh.intermediate_hidden = I;
+        sh.num_block_slots = B;
+
+        PoolPrivateSizes priv{};
+        priv.g_private_bytes = gmm_private_bytes(B, L);
+        priv.w_private_bytes = weights::required_w_private_bytes(nw, false);
+        priv.s_private_bytes = kSwigluPrivateSyncBytes;
+
+        RegionTable rt{};
+        CHECK(build_region_table(sh, priv, rt));
+
+        h_ws.assign(static_cast<size_t>(rt.total_bytes), 0u);
+        ACL_CHECK(aclrtMalloc(&d_ws, static_cast<size_t>(rt.total_bytes), ACL_MEM_MALLOC_HUGE_FIRST));
+
+        const size_t x_bytes = static_cast<size_t>(std::max(Tmax, 1u)) * H;
+        const size_t xsf_elems = static_cast<size_t>(std::max(Tmax, 1u)) * (H / 64u);
+        h_input_x.assign(x_bytes, 0u);
+        h_input_x_sf.assign(xsf_elems, 0x7f7fu);
+        ACL_CHECK(aclrtMalloc(&d_input_x, x_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        ACL_CHECK(aclrtMalloc(&d_input_x_sf, xsf_elems * 2u, ACL_MEM_MALLOC_HUGE_FIRST));
+
+        const size_t w4_l1_bytes = static_cast<size_t>(L) * I * H;
+        const size_t wsf1_elems = static_cast<size_t>(L) * sh.a_routed() * (H / 64u) * kBlockN;
+        const size_t w4_l2_bytes = static_cast<size_t>(L) * H * (I / 2u);
+        const size_t wsf2_elems = static_cast<size_t>(L) * sh.num_z_slices() * (I / 64u) * kBlockN;
+        h_w4_l1.assign(w4_l1_bytes, 0u);
+        h_wsf_l1.assign(wsf1_elems, 0x8585u);  // 133 (+6)
+        h_w4_l2.assign(w4_l2_bytes, 0u);
+        h_wsf_l2.assign(wsf2_elems, 0x8585u);  // 133 (+6)
+        ACL_CHECK(aclrtMalloc(&d_w4_l1, w4_l1_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        ACL_CHECK(aclrtMalloc(&d_wsf_l1, wsf1_elems * 2u, ACL_MEM_MALLOC_HUGE_FIRST));
+        ACL_CHECK(aclrtMalloc(&d_w4_l2, w4_l2_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        ACL_CHECK(aclrtMalloc(&d_wsf_l2, wsf2_elems * 2u, ACL_MEM_MALLOC_HUGE_FIRST));
+
+        if (F > 0u) {
+            const size_t sw1_bytes = static_cast<size_t>(F) * 2u * I * H;
+            const size_t swsf1_elems = static_cast<size_t>(sh.a_shared()) * (H / 64u) * kBlockN;
+            const size_t sw2_bytes = static_cast<size_t>(F) * I * H;
+            const size_t swsf2_elems = static_cast<size_t>(sh.num_z_slices()) * (F * I / 64u) * kBlockN;
+            h_shared_w1.assign(sw1_bytes, 0u);
+            h_shared_wsf1.assign(swsf1_elems, 0x7f7fu);
+            h_shared_w2.assign(sw2_bytes, 0u);
+            h_shared_wsf2.assign(swsf2_elems, 0x7f7fu);
+            ACL_CHECK(aclrtMalloc(&d_shared_w1, sw1_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+            ACL_CHECK(aclrtMalloc(&d_shared_wsf1, swsf1_elems * 2u, ACL_MEM_MALLOC_HUGE_FIRST));
+            ACL_CHECK(aclrtMalloc(&d_shared_w2, sw2_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+            ACL_CHECK(aclrtMalloc(&d_shared_wsf2, swsf2_elems * 2u, ACL_MEM_MALLOC_HUGE_FIRST));
+        }
+
+        host_cfg = RunConfig{};
+        host_cfg.protocol_version = kProtocolVersion;
+        host_cfg.epoch = epoch;
+        host_cfg.shape = sh;
+        host_cfg.pool_map = make_wgs_dual_domain_pool_map(ng, nw, ns, enable_abort_d);
+        host_cfg.regions = rt;
+        host_cfg.workspace_base = reinterpret_cast<uint64_t>(h_ws.data());
+        host_cfg.workspace_bytes = rt.total_bytes;
+        host_cfg.activation_clamp = clamp_val;
+        host_cfg.gmm_dynamic_l2_evict = 1u;
+
+        dev_cfg = host_cfg;
+        dev_cfg.workspace_base = reinterpret_cast<uint64_t>(d_ws);
+        dev_cfg.input_x = reinterpret_cast<uint64_t>(d_input_x);
+        dev_cfg.input_x_sf = reinterpret_cast<uint64_t>(d_input_x_sf);
+        dev_cfg.w4_l1 = reinterpret_cast<uint64_t>(d_w4_l1);
+        dev_cfg.wsf_l1 = reinterpret_cast<uint64_t>(d_wsf_l1);
+        dev_cfg.w4_l2 = reinterpret_cast<uint64_t>(d_w4_l2);
+        dev_cfg.wsf_l2 = reinterpret_cast<uint64_t>(d_wsf_l2);
+        if (F > 0u) {
+            dev_cfg.shared_w1 = reinterpret_cast<uint64_t>(d_shared_w1);
+            dev_cfg.shared_wsf1 = reinterpret_cast<uint64_t>(d_shared_wsf1);
+            dev_cfg.shared_w2 = reinterpret_cast<uint64_t>(d_shared_w2);
+            dev_cfg.shared_wsf2 = reinterpret_cast<uint64_t>(d_shared_wsf2);
+        }
+
+        const uint32_t mask = pool_mask(PoolId::kW) | pool_mask(PoolId::kG) | pool_mask(PoolId::kS) |
+                              (enable_abort_d ? pool_mask(PoolId::kD) : 0u);
+        validate_run_config(dev_cfg, false, mask);
+    }
+
+    void prepare_dispatch_snapshot(const std::vector<BlockSpec>& blocks, bool publish_xready = true) {
+        zero_local_signals_host(h_ws.data(), host_cfg.regions);
+        const uint32_t L = host_cfg.shape.local_experts();
+        const uint32_t B = host_cfg.shape.num_block_slots;
+        CHECK(blocks.size() <= B);
+
+        std::vector<uint32_t> ecnt(L, 0u);
+        for (uint32_t b = 0u; b < blocks.size(); ++b) {
+            const auto& sp = blocks[b];
+            const uint32_t s = block_slot(b, B);
+            const uint32_t g = block_gen(b, B);
+            auto* blk = block_desc_ptr(host_cfg.workspace_base + host_cfg.regions.block_desc.offset, s);
+            blk->epoch = host_cfg.epoch;
+            blk->b = b;
+            blk->kind = sp.kind;
+            blk->expert = sp.expert;
+            blk->first = sp.first;
+            blk->valid = sp.valid;
+
+            auto* rows = row_desc_ptr(host_cfg.workspace_base, host_cfg.regions, s, 0u);
+            for (uint32_t m = 0u; m < sp.valid; ++m) {
+                rows[m].src_rank = 0u;
+                rows[m].token = sp.first + m;
+                rows[m].topk_pos = (sp.kind == static_cast<uint32_t>(BlockKind::kShared)) ? kNone : 0u;
+                rows[m].return_id = (sp.kind == static_cast<uint32_t>(BlockKind::kShared)) ? kNone : (b * 128u + m);
+                rows[m].alpha = (sp.kind == static_cast<uint32_t>(BlockKind::kShared))
+                                    ? 1.0f
+                                    : (m < sp.alphas.size() ? sp.alphas[m] : 1.0f);
+            }
+            if (sp.kind == static_cast<uint32_t>(BlockKind::kRouted)) ++ecnt[sp.expert];
+            *signal_ptr(host_cfg.workspace_base, host_cfg.regions.plan_ready, s) = g;
+            if (publish_xready) {
+                *signal_ptr(host_cfg.workspace_base, host_cfg.regions.x_ready, s) = g;
+            }
+        }
+        for (uint32_t e = 0u; e < L; ++e) {
+            auto* ec = expert_count_slot_ptr(host_cfg.workspace_base, host_cfg.regions, e);
+            ec->count = ecnt[e];
+            ec->ready_epoch = host_cfg.epoch;
+        }
+        *signal_ptr(host_cfg.workspace_base, host_cfg.regions.nblocks, 0u) = static_cast<uint32_t>(blocks.size());
+        *signal_ptr(host_cfg.workspace_base, host_cfg.regions.d_end, 0u) = host_cfg.epoch;
+    }
+
+    void upload_all(aclrtStream stream) {
+        ACL_CHECK(aclrtMemcpyAsync(d_ws, h_ws.size(), h_ws.data(), h_ws.size(), ACL_MEMCPY_HOST_TO_DEVICE, stream));
+        ACL_CHECK(aclrtMemcpyAsync(d_input_x, h_input_x.size(), h_input_x.data(), h_input_x.size(),
+                                   ACL_MEMCPY_HOST_TO_DEVICE, stream));
+        ACL_CHECK(aclrtMemcpyAsync(d_input_x_sf, h_input_x_sf.size() * 2u, h_input_x_sf.data(),
+                                   h_input_x_sf.size() * 2u, ACL_MEMCPY_HOST_TO_DEVICE, stream));
+        ACL_CHECK(aclrtMemcpyAsync(d_w4_l1, h_w4_l1.size(), h_w4_l1.data(), h_w4_l1.size(),
+                                   ACL_MEMCPY_HOST_TO_DEVICE, stream));
+        ACL_CHECK(aclrtMemcpyAsync(d_wsf_l1, h_wsf_l1.size() * 2u, h_wsf_l1.data(), h_wsf_l1.size() * 2u,
+                                   ACL_MEMCPY_HOST_TO_DEVICE, stream));
+        ACL_CHECK(aclrtMemcpyAsync(d_w4_l2, h_w4_l2.size(), h_w4_l2.data(), h_w4_l2.size(),
+                                   ACL_MEMCPY_HOST_TO_DEVICE, stream));
+        ACL_CHECK(aclrtMemcpyAsync(d_wsf_l2, h_wsf_l2.size() * 2u, h_wsf_l2.data(), h_wsf_l2.size() * 2u,
+                                   ACL_MEMCPY_HOST_TO_DEVICE, stream));
+        if (host_cfg.shape.num_shared_experts > 0u) {
+            ACL_CHECK(aclrtMemcpyAsync(d_shared_w1, h_shared_w1.size(), h_shared_w1.data(), h_shared_w1.size(),
+                                       ACL_MEMCPY_HOST_TO_DEVICE, stream));
+            ACL_CHECK(aclrtMemcpyAsync(d_shared_wsf1, h_shared_wsf1.size() * 2u, h_shared_wsf1.data(),
+                                       h_shared_wsf1.size() * 2u, ACL_MEMCPY_HOST_TO_DEVICE, stream));
+            ACL_CHECK(aclrtMemcpyAsync(d_shared_w2, h_shared_w2.size(), h_shared_w2.data(), h_shared_w2.size(),
+                                       ACL_MEMCPY_HOST_TO_DEVICE, stream));
+            ACL_CHECK(aclrtMemcpyAsync(d_shared_wsf2, h_shared_wsf2.size() * 2u, h_shared_wsf2.data(),
+                                       h_shared_wsf2.size() * 2u, ACL_MEMCPY_HOST_TO_DEVICE, stream));
+        }
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+    }
+
+    void upload_dispatch_metadata_and_signals(aclrtStream stream) {
+        auto copy_reg = [&](const RegionEntry& reg) {
+            if (reg.bytes == 0u) return;
+            ACL_CHECK(aclrtMemcpyAsync(static_cast<uint8_t*>(d_ws) + reg.offset, reg.bytes,
+                                       h_ws.data() + reg.offset, reg.bytes,
+                                       ACL_MEMCPY_HOST_TO_DEVICE, stream));
+        };
+        copy_reg(host_cfg.regions.block_desc);
+        copy_reg(host_cfg.regions.row_desc);
+        const uint64_t off = host_cfg.regions.local_signal_zero_begin;
+        const uint64_t len = host_cfg.regions.local_signal_zero_bytes;
+        ACL_CHECK(aclrtMemcpyAsync(static_cast<uint8_t*>(d_ws) + off, len, h_ws.data() + off, len,
+                                   ACL_MEMCPY_HOST_TO_DEVICE, stream));
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+    }
+
+    void download_ws(aclrtStream stream) {
+        ACL_CHECK(aclrtMemcpyAsync(h_ws.data(), h_ws.size(), d_ws, h_ws.size(), ACL_MEMCPY_DEVICE_TO_HOST, stream));
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+    }
+
+    void free_all() {
+        auto freep = [](void*& p) {
+            if (p) {
+                aclrtFree(p);
+                p = nullptr;
+            }
+        };
+        freep(d_ws);
+        freep(d_input_x);
+        freep(d_input_x_sf);
+        freep(d_w4_l1);
+        freep(d_wsf_l1);
+        freep(d_w4_l2);
+        freep(d_wsf_l2);
+        freep(d_shared_w1);
+        freep(d_shared_wsf1);
+        freep(d_shared_w2);
+        freep(d_shared_wsf2);
+    }
+};
+
+static void launch_kernel(aclrtFuncHandle fn, const RunConfig& dev_cfg, aclrtStream stream) {
+    RunConfig arg = dev_cfg;
+    ACL_CHECK(aclrtLaunchKernelWithHostArgs(fn, kMaxAICores, stream, nullptr, &arg, sizeof(arg), nullptr, 0u));
+}
+
+static void run_functional_tests(aclrtFuncHandle fn_wgs, aclrtFuncHandle fn_abort, aclrtStream stream) {
+    const uint32_t H = 5120u, I = 2304u;
+
+    // Case 1: README §6 Example #1 (all zero -> SF2 == 0x6969, Z == 0)
+    {
+        DeviceWgsContext ctx;
+        ctx.allocate(1u, 0u, 1u, 1u, H, I, 4u, 32u, 16u, 18u, 7u, 7.0f);
+        std::memset(region_ptr<uint8_t>(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.sf1, 0u),
+                    0x7f, ctx.host_cfg.regions.sf1.bytes);
+        std::vector<BlockSpec> blocks = {{0u, 0u, 0u, 1u, {0.5f}}};
+        ctx.prepare_dispatch_snapshot(blocks);
+        ctx.upload_all(stream);
+        launch_kernel(fn_wgs, ctx.dev_cfg, stream);
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+        ctx.download_ws(stream);
+
+        CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.w_end, 0u) == 7u);
+        CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.s_end, 0u) == 7u);
+        CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.g_end, 0u) == 7u);
+        CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.g_done, 0u) == 1u);
+        CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.w1_free, 0u) == 1u);
+        CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.w2_free, 0u) == 1u);
+        const uint16_t* sf2 = region_ptr<const uint16_t>(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.sf2, 0u);
+        CHECK(sf2[0] == 0x6969u);
+        const uint16_t* z = region_ptr<const uint16_t>(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.z, 0u);
+        for (uint32_t h = 0u; h < H; ++h) CHECK(z[h] == 0u);
+        ctx.free_all();
+        std::printf("[PASS] A5 Case 1: README §6 Example #1 (all-zero, SF2=0x6969, WEnd=SEnd=GEnd=7)\n");
+    }
+
+    // Case 2: README §6 Example #2 (unit channel, alpha=0.5, clamp=7 -> Z[0,0]==0.375)
+    {
+        DeviceWgsContext ctx;
+        ctx.allocate(1u, 0u, 1u, 1u, H, I, 4u, 32u, 16u, 18u, 7u, 7.0f);
+        std::memset(region_ptr<uint8_t>(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.sf1, 0u),
+                    0x7f, ctx.host_cfg.regions.sf1.bytes);
+        *region_ptr<uint8_t>(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.x1, 0u) = 0x38u;  // 1.0
+        set_w4_elem(ctx.h_w4_l1.data(), H, 0u, 0u, 0x2u);
+        set_w4_elem(ctx.h_w4_l1.data(), H, 0u, 256u, 0x2u);
+        set_w4_elem(ctx.h_w4_l2.data(), I, 0u, 0u, 0x2u);
+
+        std::vector<BlockSpec> blocks = {{0u, 0u, 0u, 1u, {0.5f}}};
+        ctx.prepare_dispatch_snapshot(blocks);
+        ctx.upload_all(stream);
+        launch_kernel(fn_wgs, ctx.dev_cfg, stream);
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+        ctx.download_ws(stream);
+
+        CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.w_end, 0u) == 7u);
+        CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.s_end, 0u) == 7u);
+        CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.g_end, 0u) == 7u);
+        const uint16_t* z = region_ptr<const uint16_t>(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.z, 0u);
+        const float z0 = bf16_to_f32(z[0]);
+        CHECK(z0 == 0.375f);
+        for (uint32_t h = 1u; h < H; ++h) CHECK(z[h] == 0u);
+        ctx.free_all();
+        std::printf("[PASS] A5 Case 2: README §6 Example #2 (unit channel Z[0,0]=%.4f exact)\n", z0);
+    }
+
+    // Case 3: Full L=6, F=1 random MXFP8 x FP4 + multi-block expert + tail + shared zero-copy + multi-epoch reuse (7 -> 12)
+    {
+        const uint32_t L = 6u, F = 1u, B = 16u;
+        DeviceWgsContext ctx;
+        ctx.allocate(L, F, 32u, 32u, H, I, B, 32u, 16u, 18u, 7u, 7.0f);
+
+        std::mt19937 rng(20261219u);
+        // Safe small finite E4M3FN codes to keep BF16 precision clean and verify non-trivial random values
+        const uint8_t small_fp8[] = {0x00u, 0x20u, 0x28u, 0x30u, 0x34u, 0xa0u, 0xa8u, 0xb0u};
+        const uint8_t small_fp4[] = {0x0u, 0x1u, 0x2u, 0x3u, 0x8u, 0x9u, 0xau, 0xbu};
+        auto rand_fp8 = [&]() { return small_fp8[rng() & 7u]; };
+        auto rand_fp4 = [&]() { return small_fp4[rng() & 7u]; };
+
+        // Populate W4 for all L=6 experts
+        for (size_t i = 0; i < ctx.h_w4_l1.size(); ++i) {
+            ctx.h_w4_l1[i] = static_cast<uint8_t>(rand_fp4() | (rand_fp4() << 4));
+        }
+        for (size_t i = 0; i < ctx.h_w4_l2.size(); ++i) {
+            ctx.h_w4_l2[i] = static_cast<uint8_t>(rand_fp4() | (rand_fp4() << 4));
+        }
+        // Populate shared FP8 weights
+        for (size_t i = 0; i < ctx.h_shared_w1.size(); ++i) ctx.h_shared_w1[i] = rand_fp8();
+        for (size_t i = 0; i < ctx.h_shared_w2.size(); ++i) ctx.h_shared_w2[i] = rand_fp8();
+        // Populate shared external input_x
+        for (size_t i = 0; i < ctx.h_input_x.size(); ++i) ctx.h_input_x[i] = rand_fp8();
+
+        std::memset(region_ptr<uint8_t>(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.sf1, 0u),
+                    0x7f, ctx.host_cfg.regions.sf1.bytes);
+
+        std::vector<BlockSpec> blocks = {
+            {1u, kNone, 0u, 17u, {}},                              // b=0: shared zero-copy, tail valid=17
+            {0u, 0u, 0u, 5u, {0.3f, 0.5f, 0.7f, 0.9f, 1.0f}},      // b=1: expert 0
+            {0u, 1u, 0u, 128u, std::vector<float>(128u, 0.4f)},    // b=2: expert 1 full block
+            {0u, 1u, 128u, 3u, {0.2f, 0.6f, 0.8f}},                // b=3: expert 1 multi-block tail
+            {0u, 2u, 0u, 1u, {0.5f}},                              // b=4: expert 2 valid=1
+            {0u, 3u, 0u, 9u, std::vector<float>(9u, 0.6f)},        // b=5: expert 3 (round 2 slot 0)
+            {0u, 4u, 0u, 7u, std::vector<float>(7u, 0.25f)},       // b=6: expert 4 (round 2 slot 1)
+            {0u, 5u, 0u, 11u, std::vector<float>(11u, 0.75f)},     // b=7: expert 5 (round 2 slot 2)
+        };
+        // Poison X1[0] for shared block to prove zero-copy! Fill X1[1..7] for routed blocks.
+        std::memset(region_ptr<uint8_t>(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.x1, 0u), 0x77, 128u * H);
+        for (uint32_t b = 1u; b < blocks.size(); ++b) {
+            for (uint32_t m = 0u; m < blocks[b].valid; ++m) {
+                uint8_t* row = region_ptr<uint8_t>(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.x1,
+                                                   x1_byte_offset(b, m, 0u, H));
+                for (uint32_t d = 0u; d < H; ++d) row[d] = rand_fp8();
+            }
+        }
+
+        // Compute CPU golden reference on blocks 0, 1, 3, 4, 5, 6, 7 (and first 8 rows of block 2 for speed)
+        std::vector<std::vector<float>> golden(blocks.size());
+        for (uint32_t b = 0u; b < blocks.size(); ++b) {
+            BlockSpec check_sp = blocks[b];
+            if (check_sp.valid > 17u) check_sp.valid = 8u;
+            compute_golden_block_z(ctx.host_cfg, ctx.h_input_x, ctx.h_input_x_sf,
+                                   ctx.h_w4_l1, ctx.h_wsf_l1, ctx.h_w4_l2, ctx.h_wsf_l2,
+                                   ctx.h_shared_w1, ctx.h_shared_wsf1, ctx.h_shared_w2, ctx.h_shared_wsf2,
+                                   check_sp, b, golden[b]);
+        }
+
+        // Run epoch=7 then reuse same workspace for epoch=12 (testing w_private & s_private zero_local_signals reset!)
+        ctx.upload_all(stream);
+        for (uint32_t ep : {7u, 12u}) {
+            ctx.host_cfg.epoch = ep;
+            ctx.dev_cfg.epoch = ep;
+            ctx.prepare_dispatch_snapshot(blocks);
+            ctx.upload_dispatch_metadata_and_signals(stream);
+            launch_kernel(fn_wgs, ctx.dev_cfg, stream);
+            ACL_CHECK(aclrtSynchronizeStream(stream));
+            ctx.download_ws(stream);
+
+            CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.w_end, 0u) == ep);
+            CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.s_end, 0u) == ep);
+            CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.g_end, 0u) == ep);
+            for (uint32_t s = 0u; s < 3u; ++s) {
+                CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.w1_free, s) == 2u);
+                CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.w2_free, s) == 2u);
+            }
+            for (uint32_t p = 0u; p < kNumPools; ++p) {
+                CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.abort_slots, p) == 0u);
+            }
+            // Verify Z against golden reference
+            const uint16_t* z_ws = region_ptr<const uint16_t>(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.z, 0u);
+            float max_abs = 0.0f;
+            float max_rel = 0.0f;
+            size_t total_elems = 0u;
+            for (uint32_t b = 0u; b < blocks.size(); ++b) {
+                const uint32_t rows_chk = (blocks[b].valid > 17u) ? 8u : blocks[b].valid;
+                for (uint32_t m = 0u; m < rows_chk; ++m) {
+                    for (uint32_t h = 0u; h < H; ++h) {
+                        const uint32_t j = h / kBlockN;
+                        const uint32_t c = h % kBlockN;
+                        const float got = bf16_to_f32(z_ws[z_elem_offset(b, m, j, c, H)]);
+                        const float ref = golden[b][static_cast<size_t>(m) * H + h];
+                        const float diff = std::fabs(got - ref);
+                        const float rel = diff / std::max(std::fabs(ref), 1e-3f);
+                        if (diff > max_abs) max_abs = diff;
+                        if (rel > max_rel) max_rel = rel;
+                        // Per-element tolerance: <= 2 BF16 ULP (~1.6% relative) or <= 0.05 abs (hardware exp() rounding)
+                        CHECK(rel < 0.02f || diff < 0.05f);
+                        ++total_elems;
+                    }
+                }
+            }
+            std::printf("[PASS] A5 Case 3/5 (epoch=%u): L=6 F=1 random MXFP8xFP4 + multi-block + shared zero-copy "
+                        "(checked %zu Z elems, max_abs=%.6f, max_rel=%.6f, WEnd=SEnd=GEnd=%u)\n",
+                        ep, total_elems, max_abs, max_rel, ep);
+        }
+        ctx.free_all();
+    }
+
+    // Case 4: L=7 3-round rotation + consecutive empty experts (e=0, 3, 5) + F=2 dual shared
+    {
+        const uint32_t L = 7u, F = 2u, B = 12u;
+        DeviceWgsContext ctx;
+        ctx.allocate(L, F, 32u, 32u, H, I, B, 32u, 16u, 18u, 19u, 7.0f);
+
+        for (uint32_t e : {1u, 2u, 4u, 6u}) {
+            uint8_t* w1e = ctx.h_w4_l1.data() + w4_l1_expert_byte_offset(e, H, I);
+            uint8_t* w2e = ctx.h_w4_l2.data() + w4_l2_expert_byte_offset(e, H, I);
+            set_w4_elem(w1e, H, 0u, 0u, 0x2u);
+            set_w4_elem(w1e, H, 0u, 256u, 0x2u);
+            set_w4_elem(w2e, I, 0u, e, 0x2u);
+        }
+        ctx.h_shared_w1[weight_tile_byte_offset(0u, 0u, H) + 0u * 32u + 0u] = 0x38u;
+        ctx.h_shared_w1[weight_tile_byte_offset(0u, 0u, H) + 256u * 32u + 0u] = 0x38u;
+        ctx.h_shared_w2[weight_tile_byte_offset(0u, 0u, F * I) + 10u * 32u + 0u] = 0x38u;
+        for (uint32_t t = 0u; t < 17u; ++t) ctx.h_input_x[static_cast<size_t>(t) * H] = 0x38u;
+
+        std::memset(region_ptr<uint8_t>(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.sf1, 0u),
+                    0x7f, ctx.host_cfg.regions.sf1.bytes);
+        std::vector<BlockSpec> blocks = {
+            {1u, kNone, 0u, 17u, {}},
+            {0u, 1u, 0u, 4u, {0.5f, 0.5f, 0.5f, 0.5f}},
+            {0u, 2u, 0u, 3u, {0.5f, 0.5f, 0.5f}},
+            {0u, 4u, 0u, 2u, {0.5f, 0.5f}},
+            {0u, 6u, 0u, 1u, {0.5f}},  // round 3 on slot 0 after empty e=0 & e=3!
+        };
+        for (uint32_t b = 1u; b < blocks.size(); ++b) {
+            for (uint32_t m = 0u; m < blocks[b].valid; ++m) {
+                *region_ptr<uint8_t>(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.x1,
+                                     x1_byte_offset(b, m, 0u, H)) = 0x38u;
+            }
+        }
+        ctx.prepare_dispatch_snapshot(blocks);
+        ctx.upload_all(stream);
+        launch_kernel(fn_wgs, ctx.dev_cfg, stream);
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+        ctx.download_ws(stream);
+
+        CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.w_end, 0u) == 19u);
+        CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.s_end, 0u) == 19u);
+        CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.g_end, 0u) == 19u);
+        CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.w1_free, 0u) == 3u);
+        CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.w2_free, 0u) == 3u);
+
+        const uint16_t* z_ws = region_ptr<const uint16_t>(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.z, 0u);
+        for (uint32_t m = 0u; m < 17u; ++m) {
+            CHECK(std::fabs(bf16_to_f32(z_ws[z_elem_offset(0u, m, 0u, 10u, H)]) - 0.75f) < 1e-4f);
+        }
+        for (uint32_t b = 1u; b < blocks.size(); ++b) {
+            const uint32_t e = blocks[b].expert;
+            for (uint32_t m = 0u; m < blocks[b].valid; ++m) {
+                CHECK(bf16_to_f32(z_ws[z_elem_offset(b, m, 0u, e, H)]) == 0.375f);
+            }
+        }
+        ctx.free_all();
+        std::printf("[PASS] A5 Case 4: L=7 3-round lockstep (empty e=0,3,5) + F=2 dual shared exact\n");
+    }
+
+    // Case 6: 3-Pool PeerAbort drain test
+    {
+        DeviceWgsContext ctx;
+        ctx.allocate(6u, 0u, 4u, 4u, H, I, 4u, 32u, 16u, 18u, 23u, 7.0f, /*enable_abort_d=*/true);
+        std::vector<BlockSpec> blocks = {{0u, 0u, 0u, 4u, {0.5f, 0.5f, 0.5f, 0.5f}}};
+        // Withhold XReady[0] -> G waits, S waits, W waits on WFree -> D injects PeerAbort[0]=23
+        ctx.prepare_dispatch_snapshot(blocks, /*publish_xready=*/false);
+        ctx.upload_all(stream);
+        launch_kernel(fn_abort, ctx.dev_cfg, stream);
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+        ctx.download_ws(stream);
+
+        CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.peer_abort, 0u) == 23u);
+        CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.w_end, 0u) == 0u);
+        CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.s_end, 0u) == 0u);
+        CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.g_end, 0u) == 0u);
+        ctx.free_all();
+        std::printf("[PASS] A5 Case 6: 3-pool PeerAbort clean drain (WEnd=SEnd=GEnd=0, no hang)\n");
+    }
+}
+
+static void run_benchmark(aclrtFuncHandle fn_wgs, aclrtStream stream) {
+    const uint32_t H = 5120u, I = 2304u, L = 6u, F = 1u;
+    const size_t flush_bytes = 256ull * 1024ull * 1024ull;
+    void* d_flush = nullptr;
+    ACL_CHECK(aclrtMalloc(&d_flush, flush_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+
+    for (uint32_t num_routed_per_exp : {1u, 2u}) {
+        const uint32_t total_blocks = 1u + L * num_routed_per_exp;  // 7 blocks or 13 blocks
+        const uint32_t B = total_blocks + 2u;
+        DeviceWgsContext ctx;
+        ctx.allocate(L, F, 128u, 128u, H, I, B, 32u, 16u, 18u, 7u, 7.0f);
+        std::memset(region_ptr<uint8_t>(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.sf1, 0u),
+                    0x7f, ctx.host_cfg.regions.sf1.bytes);
+
+        std::vector<BlockSpec> blocks;
+        blocks.push_back({1u, kNone, 0u, 128u, {}});  // shared full 128 rows
+        for (uint32_t e = 0u; e < L; ++e) {
+            for (uint32_t k = 0u; k < num_routed_per_exp; ++k) {
+                blocks.push_back({0u, e, k * 128u, 128u, std::vector<float>(128u, 0.5f)});
+            }
+        }
+        ctx.prepare_dispatch_snapshot(blocks);
+        ctx.upload_all(stream);
+
+        // Save pre-populated local signal snapshot on device so we can reset per iteration on-device!
+        const uint64_t sig_off = ctx.host_cfg.regions.local_signal_zero_begin;
+        const uint64_t sig_len = ctx.host_cfg.regions.local_signal_zero_bytes;
+        void* d_sig_template = nullptr;
+        ACL_CHECK(aclrtMalloc(&d_sig_template, sig_len, ACL_MEM_MALLOC_HUGE_FIRST));
+        ACL_CHECK(aclrtMemcpyAsync(d_sig_template, sig_len, ctx.h_ws.data() + sig_off, sig_len,
+                                   ACL_MEMCPY_HOST_TO_DEVICE, stream));
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+
+        for (bool cold_l2 : {false, true}) {
+            constexpr int kWarmup = 10;
+            constexpr int kIters = 30;
+            std::vector<float> times_us;
+            times_us.reserve(kIters);
+
+            aclrtEvent ev0 = nullptr, ev1 = nullptr;
+            ACL_CHECK(aclrtCreateEvent(&ev0));
+            ACL_CHECK(aclrtCreateEvent(&ev1));
+
+            for (int it = -kWarmup; it < kIters; ++it) {
+                ACL_CHECK(aclrtMemcpyAsync(static_cast<uint8_t*>(ctx.d_ws) + sig_off, sig_len,
+                                           d_sig_template, sig_len, ACL_MEMCPY_DEVICE_TO_DEVICE, stream));
+                if (cold_l2) {
+                    ACL_CHECK(aclrtMemsetAsync(d_flush, flush_bytes, (it & 0xff), flush_bytes, stream));
+                }
+                ACL_CHECK(aclrtRecordEvent(ev0, stream));
+                launch_kernel(fn_wgs, ctx.dev_cfg, stream);
+                ACL_CHECK(aclrtRecordEvent(ev1, stream));
+                ACL_CHECK(aclrtSynchronizeEvent(ev1));
+                float ms = 0.0f;
+                ACL_CHECK(aclrtEventElapsedTime(&ms, ev0, ev1));
+                if (it >= 0) times_us.push_back(ms * 1000.0f);
+            }
+            ctx.download_ws(stream);
+            CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.w_end, 0u) == 7u);
+            CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.s_end, 0u) == 7u);
+            CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.g_end, 0u) == 7u);
+
+            std::sort(times_us.begin(), times_us.end());
+            const double mean = std::accumulate(times_us.begin(), times_us.end(), 0.0) / times_us.size();
+            const float p50 = times_us[times_us.size() / 2u];
+            const float p95 = times_us[(times_us.size() * 95u) / 100u];
+            std::printf("[BENCH] Stage 2 W+G+S (32 AIC G + 16 AIV0 W + 18 AIV1 S) | "
+                        "H=%u I=%u L=%u F=%u blocks=%u | %s | mean=%.2f us, p50=%.2f us, p95=%.2f us\n",
+                        H, I, L, F, total_blocks, cold_l2 ? "Cold L2 (256MiB)" : "Hot L2", mean, p50, p95);
+
+            ACL_CHECK(aclrtDestroyEvent(ev0));
+            ACL_CHECK(aclrtDestroyEvent(ev1));
+        }
+
+        ACL_CHECK(aclrtFree(d_sig_template));
+        ctx.free_all();
+    }
+    ACL_CHECK(aclrtFree(d_flush));
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc < 3) {
+        std::fprintf(stderr, "Usage: %s <wgs_stage2_npu.o> <device_id> [func|bench|all]\n", argv[0]);
+        return 2;
+    }
+    const char* bin_path = argv[1];
+    const int dev_id = std::atoi(argv[2]);
+    const std::string mode = (argc >= 4) ? argv[3] : "all";
+
+    ACL_CHECK(aclInit(nullptr));
+    ACL_CHECK(aclrtSetDevice(dev_id));
+    aclrtStream stream = nullptr;
+    ACL_CHECK(aclrtCreateStream(&stream));
+
+    aclrtBinHandle bin = nullptr;
+    aclrtFuncHandle fn_wgs = nullptr;
+    aclrtFuncHandle fn_abort = nullptr;
+    ACL_CHECK(aclrtBinaryLoadFromFile(bin_path, nullptr, &bin));
+    ACL_CHECK(aclrtBinaryGetFunction(bin, "megamoe_pooled_wgs_stage2", &fn_wgs));
+    ACL_CHECK(aclrtBinaryGetFunction(bin, "megamoe_pooled_wgs_stage2_abort", &fn_abort));
+
+    if (mode == "func" || mode == "all") {
+        run_functional_tests(fn_wgs, fn_abort, stream);
+    }
+    if (mode == "bench" || mode == "all") {
+        run_benchmark(fn_wgs, stream);
+    }
+
+    ACL_CHECK(aclrtBinaryUnLoad(bin));
+    ACL_CHECK(aclrtDestroyStream(stream));
+    ACL_CHECK(aclrtResetDevice(dev_id));
+    ACL_CHECK(aclFinalize());
+    std::printf("ALL Stage 2 W+G+S Ascend A5 validations PASSED.\n");
+    return 0;
+}

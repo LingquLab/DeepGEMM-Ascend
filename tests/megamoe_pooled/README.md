@@ -66,3 +66,61 @@ g++ -std=c++20 -O2 \
 | Probe 1b (`AIC PIPE_FIX -> AIV MTE2`, 无 barrier 反例) | `AIC 0 (domain 0) -> AIV 32 (domain 1)` | 1000 | `failures=1, first_fail_round=1, first_obs=0x4280` (**OBSERVED_RACE_AS_EXPECTED**) |
 | Probe 2a (`AIV MTE3 -> AIC MTE2 -> PIPE_S`, 带 barrier) | `AIV 32 (domain 1) -> AIC 0 (domain 0)` | 1000 | `rounds=1000/1000, failures=0` (**PASS**) |
 | Probe 2b (`AIV MTE3 -> AIC MTE2`, 无 `PIPE_MTE2->PIPE_S` 反例) | `AIV 32 (domain 1) -> AIC 0 (domain 0)` | 1000 | `rounds=1000/1000, failures=0` (**OBSERVED_NO_RACE**) |
+
+---
+
+## 3. 阶段 1 单模块验证（③ GMM / ② Weights / ④ SwiGLU）
+
+```bash
+# ③ GMM CPU 全量协议/精度/故障单测
+g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror -Ideep_gemm/include \
+  tests/megamoe_pooled/test_gmm_cpu.cpp -o /tmp/test_gmm_cpu && /tmp/test_gmm_cpu
+
+# ② Weights v2 CPU 全量协议/并发/锁步单测
+g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror -Ideep_gemm/include \
+  tests/megamoe_pooled/test_weights_cpu.cpp -o /tmp/test_weights_cpu && /tmp/test_weights_cpu
+
+# ④ SwiGLU CPU 全量协议/F=2/B=1 槽复用单测
+g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror -Ideep_gemm/include \
+  tests/megamoe_pooled/test_swiglu_cpu.cpp -o /tmp/test_swiglu_cpu && /tmp/test_swiglu_cpu
+```
+
+## 4. 阶段 2 单卡三池串联验证（② W + ③ G + ④ S）
+
+实测报告见 [stage2-wgs-20261219.md](../../docs/specs/megamoe-pooled/results/stage2-wgs-20261219.md)。
+
+### 4.1 CPU 多线程三池联调（`-O2` / `ASan+UBSan` / `TSan`）
+
+```bash
+g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror -Ideep_gemm/include \
+  tests/megamoe_pooled/test_wgs_cpu.cpp -o /tmp/test_wgs_cpu && /tmp/test_wgs_cpu
+
+g++ -std=c++20 -O1 -g -pthread -fsanitize=address,undefined -Wall -Wextra -Werror -Ideep_gemm/include \
+  tests/megamoe_pooled/test_wgs_cpu.cpp -o /tmp/test_wgs_asan && /tmp/test_wgs_asan
+
+g++ -std=c++20 -O1 -g -pthread -fsanitize=thread -Wall -Wextra -Werror -Ideep_gemm/include \
+  tests/megamoe_pooled/test_wgs_cpu.cpp -o /tmp/test_wgs_tsan && /tmp/test_wgs_tsan
+```
+
+### 4.2 Ascend A5 单卡实核联调与基准（`dav-3510` + CANN 9.3.0）
+
+```bash
+export CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts
+bisheng -O2 --npu-arch=dav-3510 --cce-aicore-only \
+  -mllvm -enable-hiipu-vf-loop-unroll \
+  -mllvm -cce-aicore-dcpreload-args=false \
+  --cce-disable-vf-stack-reserved-ubuf \
+  -Wno-deprecated-declarations -std=c++20 \
+  -Ideep_gemm/include -I"${ASCEND_HOME_PATH}/aarch64-linux/asc/include/adv_api" \
+  -c tests/megamoe_pooled/wgs_stage2_npu.asc -o /tmp/wgs_stage2_npu.rel.o
+
+ld.lld -m aicorelinux -Ttext 0 --no-mmap-output-file \
+  /tmp/wgs_stage2_npu.rel.o -o /tmp/wgs_stage2_npu.o
+
+g++ -std=c++20 -O2 -Ideep_gemm/include -I"${ASCEND_HOME_PATH}/include" \
+  tests/megamoe_pooled/wgs_stage2_npu_host.cpp \
+  -L"${ASCEND_HOME_PATH}/lib64" -lascendcl -o /tmp/wgs_stage2_npu_host
+
+# 先用 ascendc-npu-status 确认目标 NPU 空闲，再执行 func / bench / all
+/tmp/wgs_stage2_npu_host /tmp/wgs_stage2_npu.o <idle_dev_id> all
+```

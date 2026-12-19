@@ -12,7 +12,9 @@
 //   - Strict MM-003 X2/SF2 physical stride Jmax = max(I, F*I) for both routed and shared blocks.
 //   - Strict MM-012 zero-copy shared GMM1 input directly from RunConfig::input_x / input_x_sf.
 //   - Configurable optimization toggles:
-//       * cfg.gmm_dynamic_l2_evict (Opt-3): NOTALLOC_DROP on last reader of weight pool.
+//       * cfg.gmm_dynamic_l2_evict (Opt-3): NORMAL_FIRST_VICTIM on last reader of weight pool
+//         (never NOTALLOC_DROP: W1Pool/W2Pool lines written by AIV MTE3 are dirty in L2, and
+//         NOTALLOC_DROP discards dirty lines without writeback, corrupting concurrent sibling blocks).
 //       * cfg.gmm_deferred_fix_publish (Opt-4): overlap GMM1 Fixpipe drain with next GMM1 tile's
 //         MTE2/MMA; flushed before any GMM2 task (prevents ActReady deadlock) and on idle/exit.
 //       * Compile-time kEnableTrace: zero-overhead per-AIC hardware cycle trace when disabled.
@@ -320,13 +322,16 @@ public:
                                    z_ready_flat_idx(task.slot, task.n_tile, O));
         }
 
-        // Dynamic L2 cache hints (Opt-3)
+        // Dynamic L2 cache hints (Opt-3): use NORMAL_FIRST_VICTIM (safe dirty writeback) rather than
+        // NOTALLOC_DROP, because W1Pool/W2Pool are written by AIV MTE3 into dirty L2 lines and a
+        // faster last-dispatched sibling block (e.g., tail valid=3) can overtake a concurrent 128-row
+        // block of the same expert.
         const bool is_last_reader =
             (!is_shared) &&
             ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader)) != 0u);
         const asc_load_l2_cache_mode w_l2_hint =
             (cfg.gmm_dynamic_l2_evict != 0u && is_last_reader)
-                ? asc_load_l2_cache_mode::NOTALLOC_DROP
+                ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
                 : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
         const asc_load_l2_cache_mode x_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
         const asc_store_l2_cache_mode out_l2_hint =

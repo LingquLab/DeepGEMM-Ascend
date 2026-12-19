@@ -1,0 +1,126 @@
+# 新 pooled Combine 独立多机测试
+
+本测试直接调用 `run_combine_pool`，由 Host 注入 Mock Dispatch/GMM 的
+Block、Row、Z、映射和完成信号，不运行其他四个池，也不调用旧 MegaMoE
+`--op-mode combine`。每机启动 8 个进程，每进程使用一张本地 NPU。
+
+`--nnodes=N` 表示机器数量，总 rank 数为 `8*N`；`--node-rank` 为机器编号，
+取值 `0..N-1`。支持 1–32 台，即 EP8、EP16、EP24、…、EP256，包含非
+power-of-two 的配置。多机时，各机器须使用相同源码、二进制、case 参数和
+bootstrap 地址，机器编号各不相同。
+
+## 构建
+
+目标为 Ascend A5 / `dav-3510`、CANN 9.3.0、同版本 TileXR 头文件与
+`libtile-comm.so`。接口依据 TileXR main `f7508411`。使用原生 C++ Host 和
+Python 3 标准库启动器，不需要 Torch、DeepGEMM Python 扩展或 MPI。
+
+在每台机器上加载 CANN 环境并构建：
+
+```bash
+source /path/to/CANN/set_env.sh
+export TILEXR_PREFIX=/path/to/TileXR/install
+bash tests/megamoe_pooled/run_combine_distributed.sh build
+```
+
+默认产物为 `.build/pooled_combine/combine.o` 和
+`.build/pooled_combine/combine_distributed_host`，构建脚本不会启动 NPU kernel。
+可用 `build /path/to/output` 指定产物目录，并给启动器传相同的 `--build-dir`。
+若 SDK 不是标准安装布局，分别设置 `TILEXR_INCLUDE_DIR`（包含 `tilexr/`）和
+`TILEXR_LIBRARY_DIR`（包含 `libtile-comm.so`）。运行时 RPATH 使用真实 SDK 库，
+不包含 CANN devlib。
+
+`COMBINE_SLICE_CHANNELS=1024` 可在构建时强制 Reduce 分片，Host/Kernel 同步使用
+该定义。更改定义后须重建，所有机器须使用一致产物。
+
+## 启动 EP8、EP16 和其他 8 的倍数
+
+先查看 rank 映射和实际命令，`--dry-run` 不要求 CANN、NPU 或已构建的二进制：
+
+```bash
+python3 tests/megamoe_pooled/run_combine_distributed.py --dry-run
+python3 tests/megamoe_pooled/run_combine_distributed.py --dry-run \
+  --nnodes 3 --node-rank 2 --master-addr 192.0.2.10
+```
+
+单机 8 卡：
+
+```bash
+python3 tests/megamoe_pooled/run_combine_distributed.py --nnodes 1
+```
+
+双机 16 卡：在机器 0、1 分别执行以下命令。将示例地址替换为机器 0 上所有参与
+机器均可达的 IPv4 地址；启动器不会通过 SSH 自动部署或连接其他机器。
+
+```bash
+# 机器 0：global rank 0..7，本地设备 0..7
+python3 tests/megamoe_pooled/run_combine_distributed.py \
+  --nnodes 2 --node-rank 0 --master-addr 192.0.2.10 --master-port 29600 \
+  --tokens 8 --topk 6 --hidden 5120 --aivs 16 --iterations 2 --timeout 180
+
+# 机器 1：global rank 8..15，本地设备 0..7
+python3 tests/megamoe_pooled/run_combine_distributed.py \
+  --nnodes 2 --node-rank 1 --master-addr 192.0.2.10 --master-port 29600 \
+  --tokens 8 --topk 6 --hidden 5120 --aivs 16 --iterations 2 --timeout 180
+```
+
+EP24 使用 `--nnodes 3`，三端分别设置 `--node-rank 0/1/2`；其他规模依此类推。
+所有参与设备应可用于该测试。不同测试选择不同的端口或 `--domain`，TileXR 实际
+监听端口为 `master-port + domain`，两者之和必须不超过 65535。
+
+## Case 参数与校验
+
+| 参数 | 默认值 | 范围或含义 |
+|---|---:|---|
+| `--tokens` | 8 | 每 rank 的 token 数，可为 0；Tmax=T+2，保留未使用 Return 尾区 |
+| `--topk` | 6 | 1–32，所有路由有效，使用逆序紧凑 Return 映射 |
+| `--hidden` | 5120 | 1024 的正整数倍，受 UB 和注册 workspace 容量限制 |
+| `--shared` | 0 | 0、1、2，Mock 提供已完成共享专家结果 |
+| `--aivs` | 16 | C 池 AIV 数，1–61；默认 8 Send + 8 Reduce，1 时交替执行 |
+| `--iterations` | 2 | 使用不同 epoch 重复调用；每轮全局退休后才复用 workspace |
+| `--fp32` | 关闭 | 开启 FP32 输出，否则输出 BF16 |
+| `--rms` | 关闭 | 开启 RMSNorm，权重为 1、epsilon 为 1e-5 |
+| `--timeout` | 180 | 本机启动总期限（秒），同时传给 Host 有界 collective |
+| `--log-dir` | 产物目录下 `logs` | 日志父目录；每次运行创建独立子目录 |
+
+Host 为每个 token/TopK 位置构造确定性的专家结果，payload 包含源 rank、计算
+rank、token、TopK、通道及 epoch 的变化。比较全部有效 Return 行、未使用尾区、
+Shared、Y、输出 guard、SendDone、DataDone、NotifyDone、ReduceDone、Free、全部
+RankReady、CEnd 和 Abort。非 RMS 输出要求精确一致；RMS 的 FP32 相对/绝对容限
+为 1e-5，BF16 为 0.008，以覆盖设备求平方和/倒数平方根的舍入差异。
+
+启动器只在本机八个进程均退出 0，且各自输出与本次 rank/world/iterations 匹配
+的唯一 `POOLED_COMBINE_PASS` 标记后报告 `scope=local_node` 的 PASS。**EP16
+必须两端都通过，不能把一台的八个进程通过当成十六卡通过。** 日志目录包含
+`launch.json`、每个 `rank_*.log` 和 `result.json`。发生失败或超时时，启动器结束
+自己创建的进程组并返回非零；所有机器均退出后再处理失败轮次和重新启动。
+
+## 通信、容量和覆盖边界
+
+Runner 借用 TileXR 自己分配并注册的 peer memory，显式保留其公开 flag 前缀。
+本地 Z/Return workspace 从该前缀之后开始；源注册、远端 Return、RankReady 和
+PeerAbort 描述均显式计入前缀，不在 device 端暗加偏移。同机 peer 使用实际 IPC
+映射走 MTE，跨机 peer 使用实际 UDMA 注册/队列元数据走 Z 直发。默认每 Send 核
+独占一个数据 QP，S0 另占一个 Abort QP；32-QP profile 与 world 大小无关。测试域
+不与 Dispatch 或其他工作负载共享队列。
+
+当前 TileXR shared-QP 域分配约 2 GiB peer memory / rank，额外还有输出和描述符。
+测试前须有相应可用内存。所有 rank 通过 Host bootstrap 比较 case 配置，并在
+初始化、kernel 退休、校验完成处会合。正常退出后才释放注册资源；异常退出不在
+仍可能有远端访问时主动注销该 workspace。
+
+所有 Mock 块在启动前预加载，B 至少为逻辑块数，因此本入口不覆盖真实 GMM 并行
+生产或硬件 ring 槽位动态填充；这些场景仍需单独集成验证。此入口验证功能与协议，
+不把包含 Host 拷贝和会合的总时长当作 Combine kernel 性能。
+
+## 无硬件回归
+
+```bash
+bash tests/megamoe_pooled/run_combine_distributed.sh cpu
+bash tests/megamoe_pooled/run_combine_distributed.sh sanitize
+bash tests/megamoe_pooled/run_combine.sh cpu
+```
+
+离线检查包含 8/16/24/32/256 rank 的路由与布局、空任务、尾块、epoch、精度和校验器
+反例，以及启动参数、八进程成功标记、失败/超时和进程组收尾。它们不能证明设备
+MTE/URMA 的可见性；真实多机结论必须来自目标环境全部 rank 的本次运行日志。

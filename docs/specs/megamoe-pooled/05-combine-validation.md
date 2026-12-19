@@ -201,7 +201,7 @@ bash tests/megamoe_pooled/run_combine.sh device DEVICE
 COMBINE_SLICE_CHANNELS=1024 bash tests/megamoe_pooled/run_combine.sh device DEVICE
 ```
 
-The standalone binary/ACL runner exercises the actual C entry with public Mock
+The original single-device binary/ACL runner exercises the actual C entry with public Mock
 D/G snapshots, H=5120, T=3, P=6/32, F=0/2, pool sizes 1/3/16, both output types
 and RMS modes. It checks Return, Y, Free, CEnd and output guards. It does not test
 network, true simultaneous D/G producers, or global entry handshake/retirement.
@@ -216,3 +216,30 @@ No kernel latency, throughput, cache hit rate or speedup has been measured.
 The Send MTE change still needs target compilation, event reuse and visibility
 validation, and comparison of the original 4 KiB synchronous path with full-row
 ping/pong under identical Shapes, routes and warmup/timing conditions.
+
+## Independent multi-host Host Runner
+
+`tests/megamoe_pooled/COMBINE_DISTRIBUTED.md` describes the new native ACL/TileXR
+runner and standard-library Python launcher. `--nnodes` selects 1–32 hosts with
+eight ranks each (EP8 through EP256, including EP24). It invokes the same C-only
+device entry directly, without the old MegaMoE extension or MPI. The supported
+32-QP shared domain supplies owned, registered peer memory; descriptors use
+actual same-host IPC mappings or cross-host UDMA metadata, with the TileXR flag
+prefix represented explicitly. Case agreement and global retirement use the
+existing bounded Host bootstrap collective. Each round uses a new epoch.
+
+The Host preloads Mock D/G blocks and verifies all Return/Shared rows, inactive
+Return slots, Y and its output guard, all Ready/Free/private completion signals,
+CEnd and the absence of Abort. B holds the complete snapshot; concurrent GMM
+production and dynamic hardware slot refill remain outside this runner's scope.
+The launcher reports only its own node's eight checked rank results; a global
+run requires successful reports from every participating host.
+
+Executed offline checks: strict C++20 fixture tests at 8/16/24/32/256 ranks,
+empty/tail snapshots, epoch reuse, BF16/FP32 and RMS reference/negative checks;
+the same fixtures with ASan/UBSan; launcher integration for rank plans, CLI
+bounds, fresh PASS evidence, child failure, timeout and process-group cleanup;
+and the existing Combine/common ABI regressions. The native Host translation
+unit passed strict syntax checking against TileXR main headers with temporary
+ACL declarations. This last check is not a target CANN compile or link proof.
+No multi-host NPU result or performance claim follows from these offline checks.

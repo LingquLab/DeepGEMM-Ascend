@@ -1,0 +1,117 @@
+// Copyright (c) 2026, DeepGEMM Ascend contributors.
+// Offline integration checks for distributed fixtures and their error oracle.
+#include "combine_distributed.hpp"
+#include <cstdio>
+#include <set>
+#include <tuple>
+
+namespace t = pooled_combine_test;
+namespace p = deep_gemm::megamoe_pooled;
+namespace c = p::combine;
+constexpr uint64_t kCapacity = 2044ull * 1024u * 1024u;
+
+template <class Function> void rejected(Function function) {
+    bool failed = false;
+    try { function(); } catch (const std::runtime_error&) { failed = true; }
+    t::require(failed, "invalid case was accepted");
+}
+
+void test_routes() {
+    for (uint32_t nodes : {1u, 2u, 3u, 4u, 32u}) for (bool last : {false, true}) {
+        t::Options options;
+        options.nnodes = nodes; options.node_rank = last ? nodes - 1u : 0u;
+        options.local_rank = last ? 7u : 0u; options.tokens = 3; options.hidden = 1024; options.shared = 1;
+        t::Snapshot snapshot(options, kCapacity);
+        snapshot.prepare(9u, 0x400000000ull);
+        using Key = std::tuple<uint32_t, uint32_t, uint32_t>;
+        std::set<Key> expected, actual;
+        // Enumerate forward routing independently of the fixture's inverse map.
+        for (uint32_t source = 0; source < options.world(); ++source)
+            for (uint32_t token = 0; token < options.tokens; ++token)
+                for (uint32_t k = 0; k < options.topk; ++k)
+                    if ((source + token * options.topk + k) % options.world() == options.rank())
+                        expected.emplace(source, token, k);
+        const auto base = snapshot.host_base(); const auto& regions = snapshot.run.regions;
+        for (uint32_t b = 0; b < snapshot.routed_blocks; ++b) {
+            const auto& block = *p::block_desc_ptr(base + regions.block_desc.offset, b);
+            for (uint32_t m = 0; m < block.valid; ++m) {
+                const auto row = *p::row_desc_ptr(base, regions, b, m);
+                t::require(actual.emplace(row.src_rank, row.token, row.topk_pos).second, "duplicate route");
+                const uint32_t position = row.token * options.topk + row.topk_pos;
+                t::require(row.return_id == options.topk * (options.tokens + 2u) - 1u - position, "bad compact map");
+            }
+        }
+        t::require(actual == expected && actual.size() == options.tokens * options.topk, "routing coverage mismatch");
+        t::require(snapshot.run.shape.num_ranks == nodes * 8u && snapshot.nblocks == 2u, "bad distributed geometry");
+    }
+}
+
+std::vector<uint8_t> successful_image(t::Snapshot& snapshot) {
+    const auto& o = snapshot.options; const auto& r = snapshot.run.regions;
+    const auto base = snapshot.host_base(); const uint32_t epoch = snapshot.run.epoch;
+    for (uint32_t token = 0; token < o.tokens; ++token) for (uint32_t k = 0; k < o.topk; ++k) {
+        const uint32_t owner = (o.rank() + token * o.topk + k) % o.world();
+        auto* returned = p::region_ptr<uint16_t>(base, r.return_buf) + uint64_t{snapshot.return_id(token, k)} * o.hidden;
+        for (uint32_t h = 0; h < o.hidden; ++h) returned[h] = t::bf16(t::routed(epoch, o.rank(), owner, token, k, h));
+    }
+    if (o.shared) for (uint32_t token = 0; token < o.tokens; ++token) for (uint32_t h = 0; h < o.hidden; ++h)
+        p::region_ptr<uint16_t>(base, r.shared_out)[uint64_t{token} * o.hidden + h] =
+            t::bf16(t::shared(epoch, o.rank(), o.shared, token, h));
+    for (uint32_t peer = 0; peer < o.world(); ++peer) *p::signal_ptr(base, r.c_return_ctrl, peer) = epoch;
+    for (uint32_t b = 0; b < snapshot.nblocks; ++b) *p::signal_ptr(base, r.block_free, b) = 1u;
+    *p::signal_ptr(base, r.c_end) = epoch;
+    const auto groups = c::groups(o.aivs);
+    const auto progress = c::private_layout(snapshot.run.shape.num_block_slots, o.aivs, o.world());
+    for (uint32_t i = 0; i < groups.send; ++i) {
+        *p::signal_ptr(base, r.c_private_progress, progress.data_done + i) = epoch;
+        *p::signal_ptr(base, r.c_private_progress, progress.notify_done + i) = epoch;
+        for (uint32_t b = 0; b < snapshot.nblocks; ++b)
+            *p::signal_ptr(base, r.c_private_progress, progress.send_done(b, i, groups)) = 1u;
+    }
+    for (uint32_t i = 0; i < groups.reduce; ++i)
+        *p::signal_ptr(base, r.c_private_progress, progress.reduce_done + i) = epoch;
+    std::vector<uint8_t> output(snapshot.output_bytes() + 128u, 0xcc);
+    for (uint32_t token = 0; token < o.tokens; ++token) {
+        const auto values = snapshot.reference(token);
+        for (uint32_t h = 0; h < o.hidden; ++h) {
+            const uint64_t index = uint64_t{token} * o.hidden + h;
+            if (o.fp32) std::memcpy(output.data() + index * 4u, &values[h], 4u);
+            else { const uint16_t bits = t::bf16(values[h]); std::memcpy(output.data() + index * 2u, &bits, 2u); }
+        }
+    }
+    return output;
+}
+
+void test_oracle() {
+    for (bool fp32 : {false, true}) for (bool rms : {false, true}) for (uint32_t tokens : {0u, 3u, 65u}) {
+        t::Options options;
+        options.nnodes = 3; options.node_rank = 2; options.local_rank = 7;
+        options.tokens = tokens; options.topk = 3; options.hidden = 1024; options.shared = 2;
+        options.fp32 = fp32; options.rms = rms;
+        t::Snapshot snapshot(options, kCapacity);
+        for (uint32_t epoch : {1u, 2u}) {
+            snapshot.prepare(epoch, 0x400000000ull);
+            auto output = successful_image(snapshot);
+            snapshot.verify(output);
+            output.back() ^= 1u;
+            rejected([&] { snapshot.verify(output); });
+            output.back() ^= 1u;
+            auto* returned = p::region_ptr<uint16_t>(snapshot.host_base(), snapshot.run.regions.return_buf);
+            returned[0] ^= 1u; // unused Return tail must remain poison
+            rejected([&] { snapshot.verify(output); });
+            returned[0] ^= 1u;
+            *p::signal_ptr(snapshot.host_base(), snapshot.run.regions.c_end) = 0;
+            rejected([&] { snapshot.verify(output); });
+        }
+    }
+}
+
+int main() {
+    test_routes(); test_oracle();
+    t::Options invalid; invalid.nnodes = 33; rejected([&] { invalid.validate(); });
+    invalid = {}; invalid.aivs = 62; rejected([&] { invalid.validate(); });
+    invalid = {}; invalid.tokens = UINT32_MAX; rejected([&] { invalid.validate(); });
+    invalid = {}; invalid.hidden = 65536; invalid.fp32 = true; invalid.rms = true;
+    rejected([&] { t::Snapshot snapshot(invalid, kCapacity); });
+    std::puts("PASS distributed 8/16/24/32/256 fixtures, tails, epochs, precision and failure oracle");
+}

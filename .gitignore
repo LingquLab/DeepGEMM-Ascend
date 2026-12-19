@@ -2,6 +2,7 @@ cmake-build-*
 .idea
 .DS_Store
 build
+/.build/pooled_combine/
 dist
 *.egg-info
 *.pyc

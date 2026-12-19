@@ -10,6 +10,8 @@
 
 #include <cstdint>
 
+#include <simt_api/common_functions.h>
+#include <simt_api/device_functions.h>
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/comm/tilexr_channel.hpp>
 #include <deep_gemm/megamoe_pooled/dispatch/config.hpp>
@@ -40,6 +42,74 @@ inline constexpr uint32_t kUbPullXStageBytes = 20480u;  // 4 * 5120 B
 inline constexpr uint32_t kUbPullSfOff = 73728u;        // 3 * 4096 B = 12288 B
 inline constexpr uint32_t kUbPullSfStageBytes = 4096u;
 inline constexpr uint32_t kNumPullStages = 3u;
+
+// Disjoint Stage-3 SIMT Fast-WQE UB buffers (143360 .. 157952 B, disjoint from Pull/Send UB)
+inline constexpr uint32_t kUbFastWqeScratchOff = 143360u;    // 4096 B: 64 BBs x 64 B
+inline constexpr uint32_t kUbFastWqeRangesOff = 147456u;     // 2048 B: 32 x 64 B DispatchFastWqeRange
+inline constexpr uint32_t kUbFastWqePeerCacheOff = 149504u;  // 4096 B: 64 x 64 B DispatchTileXRPeerCacheEntry
+inline constexpr uint32_t kUbFastWqePeerPrefOff = 153600u;   // 4352 B: 64 x 17 x 4 B per-peer expert prefixes
+
+// 256-thread SIMT VF constructing a batch of 2-Row/4-SGE URMA Fast-WQEs + optional trailing
+// chunk_ready WQE directly in UB (absorbed from 391685e::dispatch_wqe.hpp, generalized to any L <= 16).
+template <int = 0>
+__simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtWqeThreads)
+void vf_build_dispatch_fast_wqes(
+    __ubuf__ const DispatchFastWqeRange* ranges,
+    __ubuf__ const DispatchTileXRPeerCacheEntry* cache,
+    __ubuf__ const uint32_t* peer_exp_prefix,
+    __ubuf__ uint64_t* out,
+    __gm__ SrcRouteEntry* src_routes,
+    uint32_t src_slot_cap,
+    uint32_t local_experts,
+    uint32_t num_topk,
+    uint32_t hidden,
+    uint32_t sf_bytes,
+    uint64_t x_base,
+    uint64_t sf_base,
+    uint32_t jobs,
+    uint32_t head,
+    uint32_t sq_depth,
+    uint64_t token_hi
+) {
+    constexpr uint32_t kWidth = 16u;
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x) % kWidth;
+    const uint32_t pref_stride = local_experts + 1u;
+    uint32_t range = 0u;
+
+    for (uint32_t i = static_cast<uint32_t>(threadIdx.x) / kWidth; i < jobs;
+         i += kDispatchSimtWqeThreads / kWidth) {
+        while (i >= ranges[range].job_end) ++range;
+        auto* r = ranges + range;
+        const uint32_t job_in_range = i - r->job_begin;
+        const uint32_t row = job_in_range * 2u;
+        const bool last = (i + 1u == r->job_end);
+        const bool is_ready = last && (r->ready != 0u);
+        if (is_ready && lane >= 8u) continue;
+
+        const uint32_t count = is_ready ? 1u : ((row + 1u < r->rows) ? 4u : 2u);
+        uint32_t token_for_sge = 0u;
+        if (!is_ready && lane >= 6u && lane < 6u + 2u * count && (lane & 1u) != 0u) {
+            const uint32_t sge = (lane - 6u) / 2u;
+            const uint32_t row_in_peer = r->row_begin + row + (sge >> 1u);
+            auto* pref = peer_exp_prefix + r->peer_slot * pref_stride;
+            uint32_t e_local = 0u;
+            while (e_local + 1u < local_experts && row_in_peer >= pref[e_local + 1u]) {
+                ++e_local;
+            }
+            const uint32_t slot = row_in_peer - pref[e_local];
+            const uint64_t e_global = static_cast<uint64_t>(r->peer) * local_experts + e_local;
+            const uint64_t flat_idx = e_global * src_slot_cap + slot;
+            const uint32_t tok_topk = asc_ldcg(&src_routes[flat_idx].token_topk_idx);
+            token_for_sge = tok_topk / num_topk;
+        }
+
+        const uint32_t bb = r->bb_begin + row;
+        out[bb * 8u + lane] = build_fast_wqe_word(
+            r, cache + r->peer, job_in_range, lane, head, sq_depth, token_hi,
+            hidden, sf_bytes, x_base, sf_base, token_for_sge);
+    }
+    asc_threadfence();
+}
 
 inline constexpr asc_store_l2_cache_mode kWriteThroughShare =
     static_cast<asc_store_l2_cache_mode>(12);
@@ -265,6 +335,9 @@ struct DispatchQueue {
     __gm__ TileXR::UDMAWQCtx* sq = nullptr;
     __gm__ TileXR::UDMACQCtx* cq = nullptr;
     __ubuf__ uint8_t* scratch = nullptr;
+    uint64_t peer_cache_gm = 0u;
+    uint64_t local_token_hi = 0u;
+    bool has_fast_cache = false;
     uint32_t head = 0u, committed = 0u, tail = 0u, cq_tail = 0u, posted_cq = 0u, staged = 0u;
     uint32_t error = 0u, qp = 0u, domain = 0u, device = 0u, physical_sq = 0u, physical_cq = 0u;
 
@@ -279,7 +352,19 @@ struct DispatchQueue {
                physical_sq == desc.physical_sq_id && physical_cq == desc.physical_cq_id;
     }
 
-    __aicore__ bool bind(const CommChannelDesc& desc) {
+    __aicore__ uint32_t sq_depth() const { return sq != nullptr ? sq->depth : 0u; }
+    __aicore__ uint32_t free_sq_bbs() const {
+        if (sq == nullptr || sq->depth <= 2u) return 0u;
+        const uint32_t inflight = head - tail;
+        return (inflight + 2u < sq->depth) ? (sq->depth - 2u - inflight) : 0u;
+    }
+    __aicore__ uint32_t free_cq_slots() const {
+        if (cq == nullptr || cq->depth <= 2u) return 0u;
+        const uint32_t inflight = posted_cq - cq_tail;
+        return (inflight + 2u < cq->depth) ? (cq->depth - 2u - inflight) : 0u;
+    }
+
+    __aicore__ bool bind(const CommChannelDesc& desc, bool allow_fast_wqe = false) {
         if (sq != nullptr) {
             if (domain != desc.domain_id || device != desc.device_id ||
                 physical_sq != desc.physical_sq_id || physical_cq != desc.physical_cq_id) {
@@ -295,7 +380,8 @@ struct DispatchQueue {
         sq = TileXR::UDMAGetWQCtx(info, desc.peer_rank, qp);
         cq = TileXR::UDMAGetSCQCtx(info, desc.peer_rank, qp);
         if (!sq->bufAddr || !sq->headAddr || !sq->tailAddr || !sq->dbAddr || !sq->wqeCntAddr ||
-            sq->depth != TileXR::TILEXR_UDMA_SQ_BB_COUNT || sq->depth != desc.queue_depth ||
+            sq->depth != TileXR::TILEXR_UDMA_SQ_BB_COUNT ||
+            (desc.queue_depth != 0xffffffffu && sq->depth != desc.queue_depth) ||
             sq->baseBkShift != 6u || !cq->bufAddr || !cq->tailAddr || !cq->dbAddr ||
             cq->depth != TileXR::TILEXR_UDMA_CQ_DEPTH || cq->baseBkShift >= 32u ||
             (1u << cq->baseBkShift) < sizeof(TileXR::UDMACqeCtx)) {
@@ -307,6 +393,17 @@ struct DispatchQueue {
         tail = mem.Load(sq->tailAddr);
         cq_tail = posted_cq = mem.Load(cq->tailAddr);
         if (head != tail) { error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false; }
+        local_token_hi = static_cast<uint64_t>(sq->localTokenId) << 32u;
+        if (allow_fast_wqe) {
+            auto* fch = reinterpret_cast<__gm__ DispatchTileXRChannel*>(static_cast<uintptr_t>(desc.channel_handle));
+            if (asc_load_dev(&fch->magic) == kDispatchTileXRFastMagic) {
+                const uint64_t pc = asc_load_dev(&fch->peer_cache);
+                if (pc != 0u) {
+                    peer_cache_gm = pc;
+                    has_fast_cache = true;
+                }
+            }
+        }
         domain = desc.domain_id;
         device = desc.device_id;
         physical_sq = desc.physical_sq_id;
@@ -314,8 +411,62 @@ struct DispatchQueue {
         return true;
     }
 
+    __aicore__ void load_peer_cache_to_ub(__ubuf__ DispatchTileXRPeerCacheEntry* ub_cache, uint32_t num_ranks) const {
+        if (!has_fast_cache || peer_cache_gm == 0u || num_ranks == 0u) return;
+        const uint32_t bytes = num_ranks * static_cast<uint32_t>(sizeof(DispatchTileXRPeerCacheEntry));
+        copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_cache),
+                      reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(peer_cache_gm)),
+                      1u, bytes, bytes, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+        pipe_fence<PIPE_MTE2, PIPE_S>(2u);
+        asc_sync_data_barrier(DSB_UB);
+    }
+
+    __aicore__ void flush_fast_wqe_bbs(
+        __ubuf__ uint8_t* fast_scratch, uint32_t bb_count, uint32_t new_completions, bool commit_doorbell
+    ) {
+        if (bb_count == 0u || error != 0u || sq == nullptr) return;
+        // Flush any legacy scalar-staged WQEs first so head ordering is strictly preserved.
+        if (staged > 0u) flush();
+        asc_sync_data_barrier(DSB_UB);
+        pipe_fence<PIPE_S, PIPE_MTE3>(6u);
+        const uint32_t start = head & (sq->depth - 1u);
+        const uint32_t first = (bb_count < (sq->depth - start)) ? bb_count : (sq->depth - start);
+        asc_copy_ub2gm_align(
+            reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(sq->bufAddr + uint64_t{start} * kWqeBytes)),
+            fast_scratch, 1u, first * kWqeBytes, kWriteThroughShare, first * kWqeBytes, first * kWqeBytes);
+        if (first != bb_count) {
+            const uint32_t bytes = (bb_count - first) * kWqeBytes;
+            asc_copy_ub2gm_align(
+                reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(sq->bufAddr)),
+                fast_scratch + first * kWqeBytes, 1u, bytes, kWriteThroughShare, bytes, bytes);
+        }
+        pipe_fence<PIPE_MTE3, PIPE_S>(6u);
+        asc_sync_data_barrier(DSB_DDR);
+        head += bb_count;
+        posted_cq += new_completions;
+        if (commit_doorbell) {
+            commit_pending_doorbell();
+        }
+    }
+
+    __aicore__ void commit_pending_doorbell() {
+        if (error != 0u || sq == nullptr || head == committed) return;
+        TileXR::UDMADeviceQueueState mem;
+        mem.Store(sq->headAddr, head);
+        mem.Store(sq->wqeCntAddr, posted_cq);
+        TileXR::UDMARingDoorbell(head, sq);
+        committed = head;
+    }
+
+    static constexpr uint32_t kOrderedCompletionFlags =
+        TileXR::TILEXR_UDMA_SQE_FLAG_STRONG_ORDER | 0x04u | 0x08u | TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION;
+
     __aicore__ void flush() {
-        if (staged == 0u || error != 0u) return;
+        if (error != 0u) return;
+        if (staged == 0u) {
+            commit_pending_doorbell();
+            return;
+        }
         auto* last = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(scratch + (staged - 1u) * kWqeBytes);
         last->flag = TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
         asc_sync_data_barrier(DSB_UB);
@@ -397,11 +548,21 @@ struct DispatchQueue {
 
 struct DispatchQueue {
     uint32_t error = 0u;
+    uint32_t head = 0u;
+    uint64_t local_token_hi = 0u;
+    bool has_fast_cache = false;
+    static constexpr uint32_t kOrderedCompletionFlags = 0u;
     __aicore__ DispatchQueue() = default;
     __aicore__ explicit DispatchQueue(uint32_t) {}
     __aicore__ bool is_bound() const { return false; }
     __aicore__ bool matches(const CommChannelDesc&) const { return false; }
-    __aicore__ bool bind(const CommChannelDesc&) { error = 1u; return false; }
+    __aicore__ uint32_t sq_depth() const { return 0u; }
+    __aicore__ uint32_t free_sq_bbs() const { return 0u; }
+    __aicore__ uint32_t free_cq_slots() const { return 0u; }
+    __aicore__ bool bind(const CommChannelDesc&, bool = false) { error = 1u; return false; }
+    __aicore__ void load_peer_cache_to_ub(__ubuf__ DispatchTileXRPeerCacheEntry*, uint32_t) const {}
+    __aicore__ void flush_fast_wqe_bbs(__ubuf__ uint8_t*, uint32_t, uint32_t, bool) {}
+    __aicore__ void commit_pending_doorbell() {}
     __aicore__ bool write(const CommChannelDesc&, uint64_t, uint64_t, uint32_t) {
         error = 1u;
         return false;

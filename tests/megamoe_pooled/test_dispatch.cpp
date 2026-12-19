@@ -2052,6 +2052,109 @@ void test_mte_direct_pull_1hop_and_zero_push() {
     std::printf("[PASS] test_mte_direct_pull_1hop_and_zero_push\n");
 }
 
+// -----------------------------------------------------------------------------
+// Test 13: SIMT 2-Row/4-SGE Fast-WQE bit packing, TileXR channel ABI, and meta staging
+// -----------------------------------------------------------------------------
+
+void test_fast_wqe_bit_layout_and_channel_abi() {
+    static_assert(sizeof(DispatchTileXRPeerCacheEntry) == 64u);
+    static_assert(sizeof(DispatchTileXRChannel) == 48u);
+    static_assert(sizeof(DispatchFastWqeRange) == 64u);
+
+    DispatchTileXRPeerCacheEntry pc{};
+    pc.word0_base = (1ull << 28u) | (2ull << 29u) | (0x5auLL << 32u) | (3ull << 40u);
+    pc.word1 = 0x123456ull | (1ull << 24u) | (0x789abull << 32u);
+    pc.eid[0] = 0x1122334455667788ull;
+    pc.eid[1] = 0x99aabbccddeeff00ull;
+    pc.token_value = 0xdeadbeefull;
+    pc.remote_base = 0x800000000ull;
+    pc.bytes = 0x10000000ull;
+
+    // Range with 3 rows (odd): job 0 = 2-row 4-SGE, job 1 = 1-row 2-SGE, job 2 = 1-BB chunk_ready
+    DispatchFastWqeRange rg{};
+    rg.inbox_rel = 0x10000ull;
+    rg.ready_dst_rel = 0x20000ull;
+    rg.epoch_addr = 0x700000080ull;
+    rg.peer = 5u;
+    rg.peer_slot = 0u;
+    rg.row_begin = 0u;
+    rg.rows = 3u;
+    rg.bb_begin = 0u;
+    rg.job_begin = 0u;
+    rg.job_end = 3u;
+    rg.ready = 1u;
+    rg.flags = 0x8du;
+
+    const uint32_t head = 254u;  // Tests wrap across sq_depth = 256 and owner bit flip!
+    const uint32_t sq_depth = 256u;
+    const uint64_t token_hi = 0x42ull << 32u;
+    const uint32_t H = 5120u;
+    const uint32_t sf_b = 160u;
+    const uint64_t x_base = 0x600000000ull;
+    const uint64_t sf_base = 0x610000000ull;
+    const uint32_t toks[4] = {10u, 10u, 27u, 27u};
+
+    // Job 0: 2 rows (4 SGEs), bb=0, h=254 -> slot=254, owner=1 ((254 & 256) == 0), flags=0
+    uint64_t w0[16]{};
+    for (uint32_t lane = 0u; lane < 16u; ++lane) {
+        const uint32_t tok = (lane >= 6u && lane < 14u) ? toks[(lane - 6u) / 2u] : 0u;
+        w0[lane] = build_fast_wqe_word(&rg, &pc, 0u, lane, head, sq_depth, token_hi, H, sf_b, x_base, sf_base, tok);
+    }
+    CHECK(w0[0] == (pc.word0_base | 254ull | (1ull << 31u)));
+    CHECK(w0[1] == (pc.word1 + (3ull << 24u)));  // sge_num = 1 + 3 = 4
+    CHECK(w0[2] == pc.eid[0] && w0[3] == pc.eid[1] && w0[4] == pc.token_value);
+    CHECK(w0[5] == pc.remote_base + rg.inbox_rel);
+    CHECK(w0[6] == (token_hi | H) && w0[7] == x_base + 10ull * H);
+    CHECK(w0[8] == (token_hi | sf_b) && w0[9] == sf_base + 10ull * sf_b);
+    CHECK(w0[10] == (token_hi | H) && w0[11] == x_base + 27ull * H);
+    CHECK(w0[12] == (token_hi | sf_b) && w0[13] == sf_base + 27ull * sf_b);
+    CHECK(w0[14] == 0ull && w0[15] == 0ull);
+
+    // Job 1: trailing odd 1 row (2 SGEs), bb=2, h=256 -> slot=0, owner=0 ((256 & 256) != 0)
+    uint64_t w1[16]{};
+    for (uint32_t lane = 0u; lane < 16u; ++lane) {
+        w1[lane] = build_fast_wqe_word(&rg, &pc, 1u, lane, head, sq_depth, token_hi, H, sf_b, x_base, sf_base, 99u);
+    }
+    CHECK(w1[0] == (pc.word0_base | 0ull));  // owner flipped to 0!
+    CHECK(w1[1] == (pc.word1 + (1ull << 24u)));  // sge_num = 2
+    CHECK(w1[5] == pc.remote_base + rg.inbox_rel + 2ull * (H + sf_b));
+    CHECK(w1[6] == (token_hi | H) && w1[7] == x_base + 99ull * H);
+    CHECK(w1[8] == (token_hi | sf_b) && w1[9] == sf_base + 99ull * sf_b);
+    for (uint32_t lane = 10u; lane < 16u; ++lane) CHECK(w1[lane] == 0ull);
+
+    // Job 2: trailing 1-BB chunk_ready WQE, bb=4, h=258 -> slot=2, owner=0, flags=rg.flags
+    uint64_t wr[8]{};
+    for (uint32_t lane = 0u; lane < 8u; ++lane) {
+        wr[lane] = build_fast_wqe_word(&rg, &pc, 2u, lane, head, sq_depth, token_hi, H, sf_b, x_base, sf_base, 0u);
+    }
+    CHECK(wr[0] == (pc.word0_base | 2ull | (uint64_t{rg.flags} << 16u)));
+    CHECK(wr[1] == pc.word1);  // sge_num = 1
+    CHECK(wr[5] == pc.remote_base + rg.ready_dst_rel);
+    CHECK(wr[6] == (token_hi | sizeof(uint32_t)));
+    CHECK(wr[7] == rg.epoch_addr);
+
+    // Verify dedicated meta_send_staging_off is allocated for R > 1 even when send_staging_rows == 0
+    ShapeConfig sh{};
+    sh.num_ranks = 64u;
+    sh.rank = 0u;
+    sh.num_experts = 384u;
+    sh.num_shared_experts = 1u;
+    sh.num_tokens = 256u;
+    sh.num_max_tokens_per_rank = 256u;
+    sh.num_topk = 6u;
+    sh.hidden = 5120u;
+    sh.intermediate_hidden = 2304u;
+    sh.num_block_slots = 32u;
+    const auto lay = compute_private_layout(sh, false);
+    CHECK(lay.ok);
+    CHECK(lay.send_staging_rows == 0u);
+    CHECK(lay.meta_send_staging_off > 0u);
+    CHECK(lay.meta_send_staging_off + kMaxAIVCores * DispatchPrivateLayout::kMetaSendStagingPerWorkerBytes <=
+          lay.send_staging_total_bytes);
+
+    std::printf("[PASS] test_fast_wqe_bit_layout_and_channel_abi\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2067,6 +2170,7 @@ int main() {
     test_dispatch_trace_send_recv_and_zero_overhead();
     test_16_and_32_rank_topologies();
     test_mte_direct_pull_1hop_and_zero_push();
+    test_fast_wqe_bit_layout_and_channel_abi();
     std::printf("ALL MegaMoE v2 Dispatch host tests PASSED.\n");
     return 0;
 }

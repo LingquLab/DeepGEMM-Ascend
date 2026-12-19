@@ -29,6 +29,132 @@ inline constexpr uint32_t kFlagCompactReturnId = 1u << 0;
 // at the tail of d_send_staging (zero overhead when bit is 0 or compile-time disabled).
 inline constexpr uint32_t kFlagEnableTrace = 1u << 1;
 
+// Optional RunConfig::flags bit 2: CommChannelDesc::channel_handle points to a 48 B
+// DispatchTileXRChannel carrying a pre-packed peer_cache for SIMT 2-Row/4-SGE Fast-WQE.
+inline constexpr uint32_t kFlagTileXRFastWqe = 1u << 2;
+
+inline constexpr uint64_t kDispatchTileXRFastMagic = 0x4447465751453034ULL;  // "DGFWQE04"
+inline constexpr uint32_t kDispatchSimtMetaThreads = 512u;
+inline constexpr uint32_t kDispatchSimtWqeThreads = 256u;
+inline constexpr uint32_t kFastWqeMaxBatchBbs = 64u;
+inline constexpr uint32_t kFastWqeMaxRanges = 32u;
+inline constexpr uint32_t kFastWqeMaxLocalExperts = 16u;
+
+#ifdef __CCE__
+#define DG_DISPATCH_SIMT_CALLEE __simt_callee__ __aicore__
+#else
+#define DG_DISPATCH_SIMT_CALLEE
+#endif
+
+// Pre-packed per-peer URMA WRITE WQE header fields (64 B, matches 391685e TileXRPeerCacheEntry).
+struct alignas(64) DispatchTileXRPeerCacheEntry {
+    uint64_t word0_base;    // valid<<28 | jetty<<29 | hint<<32 | (UDMAOpcode::WRITE=3)<<40
+    uint64_t word1;         // tpn | (1<<24) | (tid<<32)
+    uint64_t eid[2];        // 128-bit remote EID
+    uint64_t token_value;   // remote token
+    uint64_t remote_base;   // remote registered base VA (peer workspace / sym base)
+    uint64_t bytes;         // remote registered bytes
+    uint32_t dispatch_mte;  // 1 if intra-node MTE is preferred
+    uint32_t flags;         // reserved / feature bits
+};
+static_assert(sizeof(DispatchTileXRPeerCacheEntry) == 64u);
+
+// Binary-compatible superset of deep_gemm::tilexr::TileXRChannel (first 32 B identical).
+// Host passes a device pointer to DispatchTileXRChannel in CommChannelDesc::channel_handle
+// and sets kFlagTileXRFastWqe in RunConfig::flags to enable SIMT 2-Row/4-SGE Fast-WQE.
+struct DispatchTileXRChannel {
+    uint64_t info;          // __gm__ TileXR::UDMAInfo* (network or fullmesh)
+    uint64_t remote_base;   // remote workspace/sym base
+    uint64_t bytes;         // remote registered bytes
+    uint32_t peer;          // peer_rank
+    uint32_t qp;            // qp index inside `info`
+    uint64_t peer_cache;    // __gm__ DispatchTileXRPeerCacheEntry* (kMaxRanks entries for this QP slot)
+    uint64_t magic;         // kDispatchTileXRFastMagic
+};
+static_assert(sizeof(DispatchTileXRChannel) == 48u);
+
+// One SIMT Fast-WQE range descriptor (64 B, 2-Row/4-SGE data + optional trailing chunk_ready WQE).
+struct alignas(64) DispatchFastWqeRange {
+    uint64_t inbox_rel;      // remote offset from peer_cache[peer].remote_base to first payload row
+    uint64_t ready_dst_rel;  // remote offset from peer_cache[peer].remote_base to chunk_ready[r, batch]
+    uint64_t epoch_addr;     // local registered GM address holding uint32_t epoch
+    uint32_t peer;           // destination peer_rank (index into peer_cache)
+    uint32_t peer_slot;      // compact index into ub_peer_exp_prefix [0..max_owned_peers)
+    uint32_t row_begin;      // first src_row_seq for this peer covered by this range
+    uint32_t rows;           // number of payload rows in this range (1..60)
+    uint32_t bb_begin;       // first BB index in UB WQE scratch [0..63]
+    uint32_t job_begin;      // first SIMT job index
+    uint32_t job_end;        // exclusive SIMT job index (includes trailing ready job if ready != 0)
+    uint32_t ready;          // 1 if trailing 1-BB chunk_ready WQE is emitted after data rows
+    uint32_t flags;          // SQE flags on last WQE of this range (ordered | completion)
+    uint32_t reserved;
+};
+static_assert(sizeof(DispatchFastWqeRange) == 64u);
+
+__aicore__ inline bool is_tilexr_fast_wqe_enabled(const RunConfig& run) {
+    return (run.flags & kFlagTileXRFastWqe) != 0u;
+}
+
+// Pure C++ 2-Row/4-SGE Fast-WQE lane generator (shared by SIMT VF on A5 and Host unit tests).
+// Templated on pointer types so __ubuf__ address-space qualifiers are preserved verbatim under bisheng.
+template <typename RangePtr, typename PeerPtr>
+DG_DISPATCH_SIMT_CALLEE inline uint64_t build_fast_wqe_word(
+    RangePtr r,
+    PeerPtr peer,
+    uint32_t job_in_range,
+    uint32_t lane,
+    uint32_t head,
+    uint32_t sq_depth,
+    uint64_t token_hi,
+    uint32_t hidden,
+    uint32_t sf_bytes,
+    uint64_t x_base,
+    uint64_t sf_base,
+    uint32_t token_for_sge
+) {
+    const uint32_t row = job_in_range * 2u;
+    const bool last = (r->job_begin + job_in_range + 1u == r->job_end);
+    const bool is_ready = last && (r->ready != 0u);
+    const uint32_t count = is_ready ? 1u : ((row + 1u < r->rows) ? 4u : 2u);
+    const uint32_t bb = r->bb_begin + row;
+    const uint32_t stride = hidden + sf_bytes;
+
+    if (lane == 0u) {
+        const uint32_t h = head + bb;
+        const uint64_t fl = last ? static_cast<uint64_t>(r->flags) : 0ull;
+        return peer->word0_base | static_cast<uint64_t>(h & (sq_depth - 1u)) | (fl << 16u) |
+               (static_cast<uint64_t>((h & sq_depth) == 0u) << 31u);
+    }
+    if (lane == 1u) {
+        return peer->word1 + (static_cast<uint64_t>(count - 1u) << 24u);
+    }
+    if (lane < 4u) {
+        return peer->eid[lane - 2u];
+    }
+    if (lane == 4u) {
+        return peer->token_value;
+    }
+    if (lane == 5u) {
+        return peer->remote_base + (is_ready ? r->ready_dst_rel
+                                             : (r->inbox_rel + static_cast<uint64_t>(row) * stride));
+    }
+    if (is_ready) {
+        if (lane == 6u) return token_hi | static_cast<uint64_t>(sizeof(uint32_t));
+        if (lane == 7u) return r->epoch_addr;
+        return 0ull;
+    }
+    if (lane < 6u + 2u * count) {
+        const uint32_t sge = (lane - 6u) / 2u;
+        if ((lane & 1u) != 0u) {
+            return ((sge & 1u) != 0u)
+                       ? (sf_base + static_cast<uint64_t>(token_for_sge) * sf_bytes)
+                       : (x_base + static_cast<uint64_t>(token_for_sge) * hidden);
+        }
+        return token_hi | static_cast<uint64_t>(((sge & 1u) != 0u) ? sf_bytes : hidden);
+    }
+    return 0ull;
+}
+
 // Bit 31 in 8 B default wire metadata marks valid route arrival.
 inline constexpr uint32_t kWireArrivalBit = 1u << 31;
 inline constexpr uint32_t kWireIdxMask = 0x7fffffffu;
@@ -98,7 +224,7 @@ __aicore__ constexpr uint32_t barrier_tag_phase(uint64_t tag) {
     return static_cast<uint32_t>(tag & 0xffffffffu);
 }
 
-__aicore__ constexpr uint64_t pack_epoch_count(uint32_t epoch, uint32_t count) {
+DG_DISPATCH_SIMT_CALLEE constexpr uint64_t pack_epoch_count(uint32_t epoch, uint32_t count) {
     return (static_cast<uint64_t>(epoch) << 32u) | static_cast<uint64_t>(count);
 }
 
@@ -110,7 +236,7 @@ __aicore__ constexpr uint32_t epoch_count_value(uint64_t packed) {
     return static_cast<uint32_t>(packed & 0xffffffffu);
 }
 
-__aicore__ constexpr uint64_t pack_wire_meta_8b(uint32_t token_topk_idx, uint32_t alpha_bits) {
+DG_DISPATCH_SIMT_CALLEE constexpr uint64_t pack_wire_meta_8b(uint32_t token_topk_idx, uint32_t alpha_bits) {
     return (static_cast<uint64_t>(alpha_bits) << 32u) |
            static_cast<uint64_t>(kWireArrivalBit | (token_topk_idx & kWireIdxMask));
 }
@@ -211,10 +337,13 @@ struct DispatchPrivateLayout {
     uint64_t src_expert_routes_off = 0u;
     uint64_t expert_plan_off = 0u;
     uint64_t expert_src_prefix_off = 0u;
+    uint64_t meta_send_staging_off = 0u;
     uint64_t send_payload_staging_off = 0u;
     uint64_t trace_buf_off = 0u;
     uint64_t trace_buf_bytes = 0u;
     uint64_t send_staging_total_bytes = 0u;
+
+    static constexpr uint64_t kMetaSendStagingPerWorkerBytes = 8192u;
 
     // Offsets relative to regions.d_recv_inbox.offset
     uint64_t inbox_counts_off = 0u;
@@ -308,6 +437,12 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
     if (!detail::mul_u64_safe(L, R + 1u, l_rp1)) return l;
     if (!detail::alloc_subregion(c_send, l_rp1, sizeof(uint32_t), l.expert_src_prefix_off)) return l;
 
+    if (R > 1u) {
+        if (!detail::alloc_subregion(c_send, kMaxAIVCores, DispatchPrivateLayout::kMetaSendStagingPerWorkerBytes,
+                                     l.meta_send_staging_off)) {
+            return l;
+        }
+    }
     if (!detail::alloc_subregion(c_send, l.send_staging_rows, l.row_payload_stride, l.send_payload_staging_off)) {
         return l;
     }

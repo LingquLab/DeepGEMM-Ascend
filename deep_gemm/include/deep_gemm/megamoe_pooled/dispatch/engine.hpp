@@ -44,6 +44,16 @@ struct HasBatchedStage2<T, std::void_t<decltype(T::kSupportsBatchedStage2)>> {
     static constexpr bool value = T::kSupportsBatchedStage2;
 };
 
+template <typename T, typename = void>
+struct HasFastWqeSend {
+    static constexpr bool value = false;
+};
+
+template <typename T>
+struct HasFastWqeSend<T, std::void_t<decltype(T::kSupportsFastWqeSend)>> {
+    static constexpr bool value = T::kSupportsFastWqeSend;
+};
+
 template <typename IO, bool kEnableTrace = false>
 class Engine {
 public:
@@ -411,7 +421,7 @@ private:
         uint32_t valid_routes = 0u;
 
         if constexpr (HasUbBatch<IO>::value) {
-            if (E <= 4096u && P > 0u && P <= kMaxTopk && t_begin < t_end) {
+            if (E <= 4096u && P > 0u && P <= kMaxTopk) {
                 ErrorCode err_code = ErrorCode::kInvalidParamOrRoute;
                 ObjectKind err_kind = ObjectKind::kNone;
                 uint32_t err_obj_id = 0u, err_expected = 0u, err_observed = 0u;
@@ -1202,12 +1212,93 @@ private:
     }
 
     __aicore__ bool stage3_cooperative_loop(uint32_t total_shared_blocks, uint32_t total_routed_blocks) {
-
         SendCursor send_cursor{};
         PendingBlock pending{};
         bool prefer_shared = false;  // Prioritize routed after Stage 1b early shared
         bool no_more_emit_work = false;
         uint32_t stop_check_tick = 0u;
+
+        if constexpr (HasFastWqeSend<IO>::value) {
+            typename IO::FastWqeSendState fast_send{};
+            const bool use_fast_wqe = io_.init_fast_wqe_send(layout_, fast_send);
+            if (use_fast_wqe) {
+                send_cursor.done = true;
+            }
+            uint64_t fast_bp_begin = 0ull;
+            uint32_t fast_bp_retries = 0u;
+
+            while ((use_fast_wqe ? !fast_send.done : !send_cursor.done) || pending.active || !no_more_emit_work) {
+                if (has_local_error_) return false;
+                if ((stop_check_tick++ & 7u) == 0u && io_.stopped()) return false;
+
+                bool progressed = false;
+
+                // 1. Send ALWAYS runs unconditionally (never blocked on local Free[s]!).
+                if (use_fast_wqe) {
+                    if (!fast_send.done) {
+                        const uint64_t t_fw = trace_.now();
+                        uint32_t fw_q = 0u, fw_nr = 0u, fw_rows = 0u;
+                        bool fw_bp = false;
+                        const bool fw_ok = io_.step_fast_wqe_send_nonblocking(
+                            layout_, fast_send, fw_q, fw_nr, fw_rows, fw_bp);
+                        if (io_.transport_error() != 0u) {
+                            fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue,
+                                 local_id_, 0u, io_.transport_error());
+                            return false;
+                        }
+                        if (fw_ok) {
+                            progressed = true;
+                            if constexpr (kEnableTrace) {
+                                if (fast_bp_begin != 0ull) {
+                                    trace_.end(TraceEvent::kSendSqBackpressure, fast_bp_begin, fw_q,
+                                               0u, fast_bp_retries, kTraceSideSend);
+                                    fast_bp_begin = 0ull;
+                                    fast_bp_retries = 0u;
+                                }
+                                if (fw_rows > 0u) {
+                                    trace_.end(TraceEvent::kSendPayloadBatch, t_fw, fw_q,
+                                               fw_nr, fw_rows, kTraceSideSend);
+                                }
+                            }
+                        } else if (fw_bp) {
+                            if constexpr (kEnableTrace) {
+                                if (fast_bp_begin == 0ull) fast_bp_begin = t_fw;
+                                ++fast_bp_retries;
+                            }
+                        }
+                    }
+                } else if (!send_cursor.done) {
+                    progressed |= step_send_nonblocking(send_cursor);
+                    if (has_local_error_) return false;
+                }
+
+                // 2. Poll outgoing CQ completions.
+                io_.poll_send_queues();
+                if (io_.transport_error() != 0u) {
+                    fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue,
+                         local_id_, 0u, io_.transport_error());
+                    return false;
+                }
+
+                // 3. Claim / advance local emit task non-blockingly.
+                if (!pending.active && !no_more_emit_work) {
+                    if (claim_next_emit_task(pending, total_shared_blocks, total_routed_blocks,
+                                             prefer_shared, no_more_emit_work)) {
+                        progressed = true;
+                    }
+                    if (has_local_error_) return false;
+                }
+                if (pending.active) {
+                    progressed |= step_emit_nonblocking(pending);
+                    if (has_local_error_) return false;
+                }
+
+                if (!progressed) {
+                    io_.backoff();
+                }
+            }
+            return true;
+        }
 
         while (!send_cursor.done || pending.active || !no_more_emit_work) {
             if (has_local_error_) return false;

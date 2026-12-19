@@ -1,16 +1,21 @@
 // Copyright (c) 2026, DeepGEMM Ascend contributors.
 // Standalone Ascend A5 multi-rank (R=8 / R=16 / R=32 / R=64) Dispatch pool verification &
-// benchmark harness using HCCL UBMEM symmetric workspace (CommBackend::kMte).
+// benchmark harness supporting:
+//   - --backend mte  : HCCL UBMEM symmetric workspace (CommBackend::kMte, direct|push)
+//   - --backend urma : TileXR shared-QP Fast-WQE (CommBackend::kTileXrUrma via libtile-comm.so)
 //
 // Compile inside Ascend A5 container (CANN 9.3.0):
 //   /usr/bin/g++ -O2 -std=c++20 -pthread -Ideep_gemm/include -I$ASCEND_HOME_PATH/include \
 //     -L$ASCEND_HOME_PATH/lib64 -Wl,-rpath,$ASCEND_HOME_PATH/lib64 \
-//     tests/megamoe_pooled/dispatch_multirank_host.cpp -lascendcl -lhccl -o dispatch_multirank_host
+//     tests/megamoe_pooled/dispatch_multirank_host.cpp -lascendcl -lhccl -ldl -o dispatch_multirank_host
 //
 // Run (one process per rank):
-//   ./dispatch_multirank_host <dispatch_snapshot.o> <master_ip> <master_port> <world_size> <rank> <local_dev> [N_D=8] [T_max=256]
+//   ./dispatch_multirank_host <dispatch_snapshot.o> <master_ip> <master_port> <world_size> <rank> <local_dev> \
+//     [N_D=8] [T_max=256] [--backend mte|urma] [--mte-mode direct|push] [--intra-node mte|urma] \
+//     [--tilexr-prefix <dir>] [--tilexr-domain 40] [--clock-align 0|1] [--clock-align-lead-us 50000]
 
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -23,6 +28,7 @@
 #include <hcomm/hcomm_res.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -30,6 +36,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include <deep_gemm/clock_align.hpp>
@@ -381,6 +388,242 @@ bool acquire_ubmem_peers(
     return true;
 }
 
+// -----------------------------------------------------------------------------
+// TileXR shared-QP URMA domain loader (via dlopen libtile-comm.so, ABI matches
+// csrc/backends/tilexr_dispatch.hpp & 391685e FullmeshHostView).
+// -----------------------------------------------------------------------------
+
+struct TileXRDomainState {
+    void* lib = nullptr;
+    void* comm = nullptr;
+    uint64_t udma_info = 0u;
+    uint64_t mesh_info = 0u;
+    void* d_sym = nullptr;
+    std::vector<uint64_t> peer_sym;         // UBMEM pointers (args->peers[p] + 4 MiB)
+    std::vector<uint64_t> peer_urma_base;   // URMA remote_base per peer (remote.addr + 4 MiB)
+    void* d_net_peer_cache = nullptr;       // [N_D, kMaxRanks] DispatchTileXRPeerCacheEntry
+    void* d_mesh_peer_cache = nullptr;      // [kMaxRanks] DispatchTileXRPeerCacheEntry
+    void* d_txr_channels = nullptr;         // [world] DispatchTileXRChannel
+
+    bool init(
+        const std::string& prefix, int domain_id, uint32_t world, uint32_t rank, uint32_t N_D,
+        uint64_t sym_bytes, bool intra_node_urma
+    ) {
+        constexpr uint64_t kPayloadOff = 4ull * 1024ull * 1024ull;
+        constexpr uint32_t kNumSharedQps = 32u;
+        if (N_D == 0u || N_D > kNumSharedQps || world > kMaxRanks) {
+            std::fprintf(stderr, "[rank %u] TileXR requires 1 <= N_D <= 32 and world <= 64\n", rank);
+            return false;
+        }
+        ::setenv("TILEXR_ENABLE_UDMA", "1", 1);
+        ::setenv("TILEXR_UDMA_SHARED_QP_COUNT", std::to_string(world + kNumSharedQps).c_str(), 1);
+        ::setenv("TILEXR_UDMA_USE_PEER_MEM", "1", 1);
+
+        const std::string so_path = prefix + "/lib64/libtile-comm.so";
+        lib = ::dlopen(so_path.c_str(), RTLD_NOW | RTLD_GLOBAL);
+        if (lib == nullptr) {
+            std::fprintf(stderr, "[rank %u] dlopen(%s) failed: %s\n", rank, so_path.c_str(), ::dlerror());
+            return false;
+        }
+        using InitFn = int (*)(int, int, int, void**);
+        using QueryFn = int (*)(void*, void**);
+        auto init_fn = reinterpret_cast<InitFn>(::dlsym(lib, "TileXRCommInitRankWithSharedQpDomain"));
+        auto query_fn = reinterpret_cast<QueryFn>(::dlsym(lib, "TileXRGetCommArgsHost"));
+        if (init_fn == nullptr || query_fn == nullptr) {
+            std::fprintf(stderr, "[rank %u] Missing TileXR symbols in %s\n", rank, so_path.c_str());
+            return false;
+        }
+        const int st = init_fn(domain_id, static_cast<int>(world), static_cast<int>(rank), &comm);
+        if (st != 0 || comm == nullptr) {
+            std::fprintf(stderr, "[rank %u] TileXRCommInitRankWithSharedQpDomain failed: %d\n", rank, st);
+            return false;
+        }
+
+        struct CommPrefix {
+            int rank, local_rank, ranks, local_ranks;
+            uint32_t flags;
+            uint8_t* peers[256];
+            uint8_t* credits[256];
+            int64_t counts[256 * 256];
+            int64_t dfx[50];
+            uint8_t* dump;
+            int32_t magics[256];
+            uint64_t ffts;
+            uint8_t* udma;
+        };
+        void* raw = nullptr;
+        if (query_fn(comm, &raw) != 0 || raw == nullptr) {
+            std::fprintf(stderr, "[rank %u] TileXRGetCommArgsHost failed\n", rank);
+            return false;
+        }
+        const auto* args = static_cast<const CommPrefix*>(raw);
+        if (args->rank != static_cast<int>(rank) || args->ranks != static_cast<int>(world) || args->udma == nullptr) {
+            std::fprintf(stderr, "[rank %u] TileXR args mismatch (rank=%d ranks=%d udma=%p)\n",
+                         rank, args->rank, args->ranks, static_cast<void*>(args->udma));
+            return false;
+        }
+
+        peer_sym.assign(world, 0ull);
+        for (uint32_t p = 0u; p < world; ++p) {
+            if (args->peers[p] == nullptr) {
+                std::fprintf(stderr, "[rank %u] TileXR null peer[%u]\n", rank, p);
+                return false;
+            }
+            peer_sym[p] = reinterpret_cast<uint64_t>(args->peers[p]) + kPayloadOff;
+        }
+        d_sym = reinterpret_cast<void*>(peer_sym[rank]);
+        udma_info = reinterpret_cast<uint64_t>(args->udma);
+
+        struct UdmaInfoHdr { uint32_t count; uint64_t sq, rq, scq, rcq, mem; };
+        struct RemoteMem { bool valid; uint32_t jetty : 2; uint8_t hint; uint32_t tpn, tid, token, len; uint64_t addr, eid; };
+        UdmaInfoHdr info{};
+        ACL_CHECK(aclrtMemcpy(&info, sizeof(info), args->udma, sizeof(info), ACL_MEMCPY_DEVICE_TO_HOST));
+        if (info.count < world + kNumSharedQps || info.mem == 0u) {
+            std::fprintf(stderr, "[rank %u] TileXR UDMAInfo invalid (count=%u mem=0x%llx)\n",
+                         rank, info.count, static_cast<unsigned long long>(info.mem));
+            return false;
+        }
+
+        std::vector<RemoteMem> remote_table(static_cast<size_t>(world) * info.count);
+        ACL_CHECK(aclrtMemcpy(remote_table.data(), remote_table.size() * sizeof(RemoteMem),
+                              reinterpret_cast<void*>(info.mem), remote_table.size() * sizeof(RemoteMem),
+                              ACL_MEMCPY_DEVICE_TO_HOST));
+
+        std::vector<RemoteMem> local_table;
+        if (intra_node_urma) {
+            struct MeshView {
+                uint32_t version, slots, connected, local, mask, ready;
+                uint64_t generation, info, view;
+            } mesh{};
+            static_assert(sizeof(MeshView) == 48u);
+            using QueryMeshFn = int (*)(void*, MeshView*);
+            auto query_mesh = reinterpret_cast<QueryMeshFn>(::dlsym(lib, "TileXRUDMAFullmeshQuery"));
+            if (query_mesh == nullptr) {
+                std::fprintf(stderr, "[rank %u] TileXRUDMAFullmeshQuery missing in %s\n", rank, so_path.c_str());
+                return false;
+            }
+            const int mst = query_mesh(comm, &mesh);
+            if (mst != 0 || mesh.version != 1u || mesh.slots != 8u || !mesh.ready || mesh.info == 0u) {
+                std::fprintf(stderr, "[rank %u] Fullmesh not ready (st=%d ready=%u connected=%u)\n",
+                             rank, mst, mesh.ready, mesh.connected);
+                return false;
+            }
+            mesh_info = mesh.info;
+            UdmaInfoHdr local_hdr{};
+            ACL_CHECK(aclrtMemcpy(&local_hdr, sizeof(local_hdr), reinterpret_cast<void*>(mesh.info),
+                                  sizeof(local_hdr), ACL_MEMCPY_DEVICE_TO_HOST));
+            local_table.resize(static_cast<size_t>(world) * 8u);
+            ACL_CHECK(aclrtMemcpy(local_table.data(), local_table.size() * sizeof(RemoteMem),
+                                  reinterpret_cast<void*>(local_hdr.mem), local_table.size() * sizeof(RemoteMem),
+                                  ACL_MEMCPY_DEVICE_TO_HOST));
+        }
+
+        std::unordered_map<uint64_t, std::array<uint64_t, 2>> eid_cache;
+        auto fill_cache_entry = [&](const RemoteMem& rm, DispatchTileXRPeerCacheEntry& dst, uint32_t disp_mte) -> bool {
+            if (rm.addr == 0u || sym_bytes + kPayloadOff > rm.len || rm.eid == 0u) return false;
+            auto it = eid_cache.find(rm.eid);
+            if (it == eid_cache.end()) {
+                std::array<uint64_t, 2> eid{};
+                ACL_CHECK(aclrtMemcpy(eid.data(), sizeof(eid), reinterpret_cast<void*>(rm.eid),
+                                      sizeof(eid), ACL_MEMCPY_DEVICE_TO_HOST));
+                it = eid_cache.emplace(rm.eid, eid).first;
+            }
+            dst.word0_base = (static_cast<uint64_t>(rm.valid ? 1u : 0u) << 28u) |
+                             (static_cast<uint64_t>(rm.jetty & 3u) << 29u) |
+                             (static_cast<uint64_t>(rm.hint) << 32u) |
+                             (3ull << 40u);  // TileXR::UDMAOpcode::WRITE
+            dst.word1 = static_cast<uint64_t>(rm.tpn & 0xFFFFFFu) | (1ull << 24u) |
+                        (static_cast<uint64_t>(rm.tid & 0xFFFFFu) << 32u);
+            dst.eid[0] = it->second[0];
+            dst.eid[1] = it->second[1];
+            dst.token_value = static_cast<uint64_t>(rm.token);
+            dst.remote_base = rm.addr + kPayloadOff;
+            dst.bytes = sym_bytes;
+            dst.dispatch_mte = disp_mte;
+            dst.flags = 1u;
+            return true;
+        };
+
+        std::vector<DispatchTileXRPeerCacheEntry> h_net_cache(static_cast<size_t>(N_D) * kMaxRanks,
+                                                              DispatchTileXRPeerCacheEntry{});
+        std::vector<DispatchTileXRPeerCacheEntry> h_mesh_cache(kMaxRanks, DispatchTileXRPeerCacheEntry{});
+        peer_urma_base.assign(world, 0ull);
+
+        for (uint32_t peer = 0u; peer < world; ++peer) {
+            if (peer == rank) continue;
+            const bool same_node = (peer / 8u == rank / 8u);
+            if (same_node && !intra_node_urma) continue;
+            if (same_node && intra_node_urma) {
+                const auto& rm = local_table[static_cast<size_t>(peer) * 8u + (peer % 8u)];
+                if (!fill_cache_entry(rm, h_mesh_cache[peer], 0u)) {
+                    std::fprintf(stderr, "[rank %u] Missing FullMesh WRITE resource for peer %u\n", rank, peer);
+                    return false;
+                }
+                peer_urma_base[peer] = rm.addr + kPayloadOff;
+            } else {
+                const uint32_t w = peer % N_D;
+                const auto& rm = remote_table[static_cast<size_t>(peer) * info.count + world + w];
+                if (!fill_cache_entry(rm, h_net_cache[static_cast<size_t>(w) * kMaxRanks + peer], 0u)) {
+                    std::fprintf(stderr, "[rank %u] Missing Network WRITE resource for peer %u slot %u\n",
+                                 rank, peer, w);
+                    return false;
+                }
+                peer_urma_base[peer] = rm.addr + kPayloadOff;
+            }
+        }
+
+        const size_t net_cache_bytes = h_net_cache.size() * sizeof(DispatchTileXRPeerCacheEntry);
+        const size_t mesh_cache_bytes = h_mesh_cache.size() * sizeof(DispatchTileXRPeerCacheEntry);
+        ACL_CHECK(aclrtMalloc(&d_net_peer_cache, net_cache_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        ACL_CHECK(aclrtMemcpy(d_net_peer_cache, net_cache_bytes, h_net_cache.data(), net_cache_bytes,
+                              ACL_MEMCPY_HOST_TO_DEVICE));
+        if (intra_node_urma) {
+            ACL_CHECK(aclrtMalloc(&d_mesh_peer_cache, mesh_cache_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+            ACL_CHECK(aclrtMemcpy(d_mesh_peer_cache, mesh_cache_bytes, h_mesh_cache.data(), mesh_cache_bytes,
+                                  ACL_MEMCPY_HOST_TO_DEVICE));
+        }
+
+        std::vector<DispatchTileXRChannel> h_txr_ch(world, DispatchTileXRChannel{});
+        for (uint32_t peer = 0u; peer < world; ++peer) {
+            if (peer == rank) continue;
+            const bool same_node = (peer / 8u == rank / 8u);
+            if (same_node && !intra_node_urma) continue;
+            const uint32_t w = peer % N_D;
+            auto& c = h_txr_ch[peer];
+            c.info = (same_node && intra_node_urma) ? mesh_info : udma_info;
+            c.remote_base = peer_urma_base[peer];
+            c.bytes = sym_bytes;
+            c.peer = peer;
+            c.qp = (same_node && intra_node_urma) ? (peer % 8u) : (world + w);
+            c.peer_cache = (same_node && intra_node_urma)
+                               ? reinterpret_cast<uint64_t>(d_mesh_peer_cache)
+                               : (reinterpret_cast<uint64_t>(d_net_peer_cache) +
+                                  static_cast<uint64_t>(w) * kMaxRanks * sizeof(DispatchTileXRPeerCacheEntry));
+            c.magic = kDispatchTileXRFastMagic;
+        }
+        const size_t txr_ch_bytes = h_txr_ch.size() * sizeof(DispatchTileXRChannel);
+        ACL_CHECK(aclrtMalloc(&d_txr_channels, txr_ch_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        ACL_CHECK(aclrtMemcpy(d_txr_channels, txr_ch_bytes, h_txr_ch.data(), txr_ch_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+        return true;
+    }
+
+    void destroy() {
+        if (d_txr_channels) { aclrtFree(d_txr_channels); d_txr_channels = nullptr; }
+        if (d_mesh_peer_cache) { aclrtFree(d_mesh_peer_cache); d_mesh_peer_cache = nullptr; }
+        if (d_net_peer_cache) { aclrtFree(d_net_peer_cache); d_net_peer_cache = nullptr; }
+        if (lib != nullptr && comm != nullptr) {
+            using DestroyFn = int (*)(void*);
+            auto destroy_fn = reinterpret_cast<DestroyFn>(::dlsym(lib, "TileXRCommDestroy"));
+            if (destroy_fn != nullptr) destroy_fn(comm);
+            comm = nullptr;
+        }
+        if (lib != nullptr) {
+            ::dlclose(lib);
+            lib = nullptr;
+        }
+    }
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -388,7 +631,8 @@ int main(int argc, char** argv) {
         std::fprintf(
             stderr,
             "Usage: %s <dispatch_snapshot.o> <master_ip> <master_port> <world> <rank> <local_dev> "
-            "[N_D=8] [T_max=256] [--mte-mode direct|push] [--clock-align 0|1] [--clock-align-lead-us 50000]\n",
+            "[N_D=8] [T_max=256] [--backend mte|urma] [--mte-mode direct|push] [--intra-node mte|urma] "
+            "[--tilexr-prefix <dir>] [--tilexr-domain 40] [--clock-align 0|1] [--clock-align-lead-us 50000]\n",
             argv[0]);
         return 1;
     }
@@ -400,13 +644,28 @@ int main(int argc, char** argv) {
     const int local_dev = std::atoi(argv[6]);
     uint32_t N_D = 8u;
     uint32_t Tmax = 256u;
+    bool use_urma_backend = false;
     bool use_direct_pull = true;
+    bool intra_node_urma = false;
+    int tilexr_domain = 40;
+    const char* env_txr = std::getenv("TILEXR_INSTALL");
+    std::string tilexr_prefix = (env_txr != nullptr && env_txr[0] != '\0') ? std::string(env_txr) : "/usr/local/tilexr";
     bool enable_clock_align = (world > 1u);
     uint64_t clock_align_lead_us = 50000ull;
 
     int pos_idx = 0;
     for (int i = 7; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--mte-mode") == 0 && i + 1 < argc) {
+        if (std::strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
+            const char* bk = argv[++i];
+            if (std::strcmp(bk, "mte") == 0) {
+                use_urma_backend = false;
+            } else if (std::strcmp(bk, "urma") == 0) {
+                use_urma_backend = true;
+            } else {
+                std::fprintf(stderr, "Unknown --backend '%s' (expected mte|urma)\n", bk);
+                return 1;
+            }
+        } else if (std::strcmp(argv[i], "--mte-mode") == 0 && i + 1 < argc) {
             const char* mode = argv[++i];
             if (std::strcmp(mode, "direct") == 0) {
                 use_direct_pull = true;
@@ -416,6 +675,20 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "Unknown --mte-mode '%s' (expected direct|push)\n", mode);
                 return 1;
             }
+        } else if (std::strcmp(argv[i], "--intra-node") == 0 && i + 1 < argc) {
+            const char* im = argv[++i];
+            if (std::strcmp(im, "mte") == 0) {
+                intra_node_urma = false;
+            } else if (std::strcmp(im, "urma") == 0) {
+                intra_node_urma = true;
+            } else {
+                std::fprintf(stderr, "Unknown --intra-node '%s' (expected mte|urma)\n", im);
+                return 1;
+            }
+        } else if (std::strcmp(argv[i], "--tilexr-prefix") == 0 && i + 1 < argc) {
+            tilexr_prefix = argv[++i];
+        } else if (std::strcmp(argv[i], "--tilexr-domain") == 0 && i + 1 < argc) {
+            tilexr_domain = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--clock-align") == 0 && i + 1 < argc) {
             enable_clock_align = (std::atoi(argv[++i]) != 0) && (world > 1u);
         } else if (std::strcmp(argv[i], "--clock-align-lead-us") == 0 && i + 1 < argc) {
@@ -436,13 +709,15 @@ int main(int argc, char** argv) {
     aclrtStream stream = nullptr;
     ACL_CHECK(aclrtCreateStream(&stream));
 
-    HcclRootInfo root_info{};
-    if (rank == 0u) {
-        HCCL_CHECK(HcclGetRootInfo(&root_info));
-    }
-    coord.bcast(&root_info, sizeof(root_info));
     HcclComm comm = nullptr;
-    HCCL_CHECK(HcclCommInitRootInfo(world, &root_info, rank, &comm));
+    if (!use_urma_backend) {
+        HcclRootInfo root_info{};
+        if (rank == 0u) {
+            HCCL_CHECK(HcclGetRootInfo(&root_info));
+        }
+        coord.bcast(&root_info, sizeof(root_info));
+        HCCL_CHECK(HcclCommInitRootInfo(world, &root_info, rank, &comm));
+    }
 
     const uint32_t E = kL * world;
     // Size B generously so standalone D (without C) never blocks on Free[s]
@@ -482,36 +757,71 @@ int main(int argc, char** argv) {
     const uint64_t mbox_bytes = static_cast<uint64_t>(world) * sizeof(clock_align::Mailbox);
     const uint64_t sym_total_bytes = align128(mbox_off + mbox_bytes);
 
-    // Single symmetric UBMEM-registered buffer: [d_ws | d_x | d_sf | d_clock_mailboxes]
+    // Single symmetric registered buffer: [d_ws | d_x | d_sf | d_clock_mailboxes]
     void* d_sym = nullptr;
-    ACL_CHECK(aclrtMalloc(&d_sym, static_cast<size_t>(sym_total_bytes), ACL_MEM_MALLOC_HUGE_FIRST));
+    bool owns_d_sym_alloc = false;
+    std::vector<uint64_t> peer_sym;
+    TileXRDomainState txr{};
+    if (use_urma_backend) {
+        if (!txr.init(tilexr_prefix, tilexr_domain, world, rank, N_D, sym_total_bytes, intra_node_urma)) {
+            coord.close_all();
+            return 1;
+        }
+        d_sym = txr.d_sym;
+        peer_sym = txr.peer_sym;
+        run.flags |= kFlagTileXRFastWqe;
+    } else {
+        ACL_CHECK(aclrtMalloc(&d_sym, static_cast<size_t>(sym_total_bytes), ACL_MEM_MALLOC_HUGE_FIRST));
+        owns_d_sym_alloc = true;
+        if (!acquire_ubmem_peers(comm, d_sym, sym_total_bytes, rank, world, peer_sym)) return 1;
+    }
     ACL_CHECK(aclrtMemset(d_sym, static_cast<size_t>(sym_total_bytes), 0, static_cast<size_t>(sym_total_bytes)));
     void* d_ws = d_sym;
     void* d_x = static_cast<uint8_t*>(d_sym) + x_off;
     void* d_sf = static_cast<uint8_t*>(d_sym) + sf_off;
     void* d_mailboxes = static_cast<uint8_t*>(d_sym) + mbox_off;
 
-    std::vector<uint64_t> peer_sym;
-    if (!acquire_ubmem_peers(comm, d_sym, sym_total_bytes, rank, world, peer_sym)) return 1;
-
     // Build CommChannelDesc table: kDispatchInput (kD) + kAbortControl (kD) + kAbortControl (kC)
     std::vector<CommChannelDesc> channels;
     channels.reserve(3u * (world - 1u));
     for (uint32_t peer = 0u; peer < world; ++peer) {
         if (peer == rank) continue;
+        const bool same_node = (peer / 8u == rank / 8u);
+        const bool peer_uses_urma = use_urma_backend && (!same_node || intra_node_urma);
+        const uint32_t w = peer % N_D;
+
         CommChannelDesc d{};
         d.owner_pool = static_cast<uint32_t>(PoolId::kD);
-        d.backend = static_cast<uint32_t>(CommBackend::kMte);
         d.direction = static_cast<uint32_t>(CommDirection::kDispatchInput);
         d.peer_rank = peer;
-        d.owner_worker_id = peer % N_D;
-        d.remote_reg_base = peer_sym[peer];
-        d.remote_reg_bytes = sym_total_bytes;
-        d.remote_active_offset = run.regions.d_recv_inbox.offset;
-        d.remote_active_bytes = run.regions.d_recv_inbox.bytes;
-        if (use_direct_pull) {
-            d.remote_ctrl_offset = x_off;
-            d.remote_ctrl_bytes = dp_total_bytes;
+        d.owner_worker_id = w;
+        if (peer_uses_urma) {
+            d.backend = static_cast<uint32_t>(CommBackend::kTileXrUrma);
+            d.device_id = 0u;
+            d.domain_id = same_node ? 1u : 0u;
+            d.physical_sq_id = same_node ? (peer % 8u) : (world + w);
+            d.physical_cq_id = d.physical_sq_id;
+            d.queue_depth = 0xffffffffu;  // Auto-match TileXR hardware SQ depth in DispatchQueue::bind()
+            d.channel_handle =
+                reinterpret_cast<uint64_t>(static_cast<DispatchTileXRChannel*>(txr.d_txr_channels) + peer);
+            d.local_reg_base = reinterpret_cast<uint64_t>(d_sym);
+            d.local_reg_bytes = sym_total_bytes;
+            d.local_src_offset = 0u;
+            d.local_src_bytes = sym_total_bytes;
+            d.remote_reg_base = txr.peer_urma_base[peer];
+            d.remote_reg_bytes = sym_total_bytes;
+            d.remote_active_offset = run.regions.d_recv_inbox.offset;
+            d.remote_active_bytes = run.regions.d_recv_inbox.bytes;
+        } else {
+            d.backend = static_cast<uint32_t>(CommBackend::kMte);
+            d.remote_reg_base = peer_sym[peer];
+            d.remote_reg_bytes = sym_total_bytes;
+            d.remote_active_offset = run.regions.d_recv_inbox.offset;
+            d.remote_active_bytes = run.regions.d_recv_inbox.bytes;
+            if (use_direct_pull) {
+                d.remote_ctrl_offset = x_off;
+                d.remote_ctrl_bytes = dp_total_bytes;
+            }
         }
         d.explicit_payload_base = 1u;
         channels.push_back(d);
@@ -521,7 +831,7 @@ int main(int argc, char** argv) {
         ad.backend = static_cast<uint32_t>(CommBackend::kMte);
         ad.direction = static_cast<uint32_t>(CommDirection::kAbortControl);
         ad.peer_rank = peer;
-        ad.owner_worker_id = peer % N_D;
+        ad.owner_worker_id = w;
         ad.remote_reg_base = peer_sym[peer];
         ad.remote_reg_bytes = sym_total_bytes;
         ad.remote_ctrl_offset = run.regions.peer_abort.offset;
@@ -844,10 +1154,12 @@ int main(int argc, char** argv) {
         }
     }
     const uint32_t total_err = coord.reduce_sum_u32(local_err);
+    const char* mode_tag =
+        use_urma_backend ? (intra_node_urma ? "urma-fullmesh" : "urma+mte-intra")
+                         : (use_direct_pull ? "mte-direct" : "mte-push");
     if (rank == 0u) {
-        std::printf("[MULTIRANK-VERIFY] world=%u N_D=%u E=%u mte_mode=%s rounds=3 empty_last_rank=1 total_err=%u -> %s\n",
-                    world, N_D, E, use_direct_pull ? "direct" : "push",
-                    total_err, total_err == 0u ? "PASS" : "FAIL");
+        std::printf("[MULTIRANK-VERIFY] world=%u N_D=%u E=%u mode=%s rounds=3 empty_last_rank=1 total_err=%u -> %s\n",
+                    world, N_D, E, mode_tag, total_err, total_err == 0u ? "PASS" : "FAIL");
         std::fflush(stdout);
     }
     if (total_err != 0u) {
@@ -893,10 +1205,10 @@ int main(int argc, char** argv) {
             for (double v : max_rank_us) sum_max += v;
             for (double v : mean_rank_us) sum_mean += v;
             std::printf(
-                "[MULTIRANK-BENCH] world=%u N_D=%u T=%u P=%u E=%u F=%u mte=%s clock_align=%u "
+                "[MULTIRANK-BENCH] world=%u N_D=%u T=%u P=%u E=%u F=%u mode=%s clock_align=%u "
                 "warmup=5 iters=%u max_rank_mean=%.2f p50=%.2f p95=%.2f mean_rank_p50=%.2f "
                 "max_skew=%.2f missed=%u us\n",
-                world, N_D, T_use, kP, E, kF, use_direct_pull ? "direct" : "push",
+                world, N_D, T_use, kP, E, kF, mode_tag,
                 enable_clock_align ? 1u : 0u, kIters,
                 sum_max / kIters, max_rank_us[kIters / 2], max_rank_us[static_cast<size_t>(kIters * 0.95)],
                 mean_rank_us[kIters / 2], max_skew_us, missed_deadlines);
@@ -945,8 +1257,8 @@ int main(int argc, char** argv) {
             std::vector<uint64_t> h_trace(tbytes / sizeof(uint64_t), 0u);
             ACL_CHECK(aclrtMemcpy(h_trace.data(), tbytes, d_trace, tbytes, ACL_MEMCPY_DEVICE_TO_HOST));
             const auto tsum = summarize_dispatch_trace(h_trace.data(), N_D, lane_cap);
-            std::printf("[MULTIRANK-TRACE] world=%u N_D=%u T=%u mte=%s clock_align=%u skew=%.2f us rank=0\n",
-                        world, N_D, T_use, use_direct_pull ? "direct" : "push",
+            std::printf("[MULTIRANK-TRACE] world=%u N_D=%u T=%u mode=%s clock_align=%u skew=%.2f us rank=0\n",
+                        world, N_D, T_use, mode_tag,
                         enable_clock_align ? 1u : 0u, trace_skew_us);
             print_dispatch_trace_summary(tsum);
             std::fflush(stdout);
@@ -962,12 +1274,16 @@ int main(int argc, char** argv) {
     ACL_CHECK(aclrtFree(d_clock_release));
     ACL_CHECK(aclrtFree(d_clock_samples));
     ACL_CHECK(aclrtFree(d_sym_offsets));
-    ACL_CHECK(aclrtFree(d_sym));
+    if (owns_d_sym_alloc && d_sym != nullptr) ACL_CHECK(aclrtFree(d_sym));
     if (d_ch) ACL_CHECK(aclrtFree(d_ch));
     ACL_CHECK(aclrtDestroyStream(stream));
     coord.barrier();
     coord.close_all();
-    HCCL_CHECK(HcclCommDestroy(comm));
+    if (use_urma_backend) {
+        txr.destroy();
+    } else if (comm != nullptr) {
+        HCCL_CHECK(HcclCommDestroy(comm));
+    }
     ACL_CHECK(aclrtResetDevice(local_dev));
     ACL_CHECK(aclFinalize());
     return 0;

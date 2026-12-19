@@ -148,46 +148,54 @@
 
 ---
 
-## 五、已完成落地的第一轮核心整改（阶段 A + 阶段 B + `clock_align`）
+## 五、已完成落地的完整整改（阶段 A SIMT VF + 阶段 B DirectPull + 阶段 C URMA Fast-WQE + `clock_align`）
 
 > 严格遵守模块边界：以下改动仅涉及 `deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/{config,transport,dispatch,engine}.hpp` 与 `tests/megamoe_pooled/{dispatch_snapshot.asc,dispatch_multirank_host.cpp,test_dispatch.cpp}`，**未改动任何 Stage 0 公共头文件**。
 
-### 5.1 本轮落地的 6 项根因修复
+### 5.1 本轮落地的核心修复（全量覆盖 5 个根因）
 1. **1-hop `kMte DirectPull`（消除 Root Cause 1：`SendPayloadBatch 1203 us` + `RecvInboxWait 359 us`）**：
-   - `dispatch/config.hpp`：利用 `kDispatchInput` 通道的 `remote_ctrl_offset / remote_ctrl_bytes`（零 `common.hpp` 改动，100% 通过 Stage 0 `validate_comm_table`）指向对端 UBMEM 注册的连续 `[input_x | input_x_sf]` 区域（`direct_pull_x_bytes / direct_pull_total_bytes / channel_supports_mte_direct_pull / remote_direct_pull_addrs`）。
-   - `dispatch/dispatch.hpp` & `dispatch/transport.hpp`：当通道支持 DirectPull 时，`peer_uses_push_payload(peer) == false`、`src_uses_push_payload(src) == false`，发端完全跳过 `SendPayloadBatch` / `SendChunkReady`，收端 3-stage UB 流水直接从对端 `input_x / input_x_sf` 一跳拉入本地 `X1 / SF1`（单 burst 合并连续行 + 远端加载 `NOTALLOC_DROP`）。
-2. **Stage 1 + Stage 2a 融合零原子快速路径 + 批量 Stage 2a（消除 Root Cause 2：`48 次串行 DSB_DDR` 与 `Stage 1 44.8 us`）**：
-   - `dispatch/dispatch.hpp`：新增 `stage1_and_stage2a_direct_pull_ub`（覆盖默认 `!compact_rid` 且 `T * P <= 4096, E <= 4096` 的 DirectPull 场景）：单次 MTE2 加载 `topk_idx/topk_weights` 后全量 64-bit 校验（发远端前即拦截非法路由/溢出），写各自 `Expect/ReturnMap`，直接在 UB 按 32B 对齐打包 owned peers 的 `WireRoute8`（**0 次 GM atomic、0 次 `src_expert_routes` GM 往返**），连续 MTE3 发出全部 `inbox_meta` 后仅做 **1 次 `DSB_DDR`**，再对每个 owned peer 发 **1 次连续 `L × 8 B` `inbox_counts` burst**（`T == 0` 跳过全部加载与 meta）。
-   - `dispatch/dispatch.hpp`：非融合路径（Push / `compact_rid` / QP / 大 `T`）新增 `stage2_send_owned_peers_ub`，同样合并为“全量 meta 批量发 → 单次 `DSB_DDR` → 每 peer 单次连续 `L × 8 B` count 发”，QP 侧消除逐专家 `drain_all_data_queues()`；同时去除私密 UB 指针的冗余 `volatile` 修饰，并在 `pack_and_mte3_meta` 中补齐 `PIPE_S → PIPE_MTE2` 防 WAR 栅栏。
-3. **消除 `pool_barrier(4u)` + 消除 Stage 2b 64× 冗余 `DSB_DDR` + 消除热路径 70× `any_abort_active` GM 风暴**：
-   - `dispatch/engine.hpp`：在 Stage 0 初始化 `kCtrlSharedCursor / kCtrlTotalSharedBlocks`，在 `pool_barrier(3u)` 后每核本地完成 `L` 项 `ExpertPlanEntry` 前缀和并缓存在栈上（`L <= 64` 零 GM 读），彻底删除 `pool_barrier(4u)`。
-   - `dispatch/engine.hpp`：Stage 2b 的 `for (src = 0..R-1)` 改为全部 `R` 个计数就绪后仅执行 **1 次 `DSB_DDR`**（从 64× 降为 1×）；先检查计数/barrier 就绪，仅在未就绪轮询时每 8 轮检查一次 `io_.stopped()`（避免热路径每次调用 70 次未缓存 `asc_load_dev`）；`DeviceIO::backoff()` 从 64 cycles 降为 16 cycles。
-4. **64 卡宿主接入单块对称 UBMEM + `clock_align`（消除 Root Cause 3：`200–400 us` 8 机启动偏斜）**：
-   - `tests/megamoe_pooled/dispatch_snapshot.asc`：新增同 `__mix__(1, 2)` 段的 `dispatch_clock_sync_kernel` 与 `dispatch_clock_sleep_until_kernel`（单 `.o` 文件，无需改编译命令）。
-   - `tests/megamoe_pooled/dispatch_multirank_host.cpp`：单块 `HcclCommMemReg` 对称注册 `[d_ws | d_x | d_sf | d_clock_mailboxes]`，默认开启 `--mte-mode direct` 与 `--clock-align 1`（支持 `--mte-mode push` / `--clock-align 0` A/B 对比，并打印 `max_rank` / `mean_rank` / `max_skew` / `missed`）。
+   - `dispatch/config.hpp`：复用 `kDispatchInput` 通道的 `remote_ctrl_offset / remote_ctrl_bytes`（零 `common.hpp` 改动，完全通过 Stage 0 `validate_comm_table`）指向对端 UBMEM 对称注册的连续 `[input_x | input_x_sf]` 区域。
+   - `dispatch/dispatch.hpp` & `dispatch/transport.hpp`：通道支持 DirectPull 时，`peer_uses_push_payload == false`、`src_uses_push_payload == false`，发端 0 次 `SendPayloadBatch`、收端 0 次 `RecvInboxWait`，3-stage UB 流水直接一跳拉入本地 `X1 / SF1`（连续行合并为单次 burst + 远端加载 `NOTALLOC_DROP`）。
+2. **512 线程 SIMT VF Stage 1 + Stage 2a（消除 Root Cause 2 & 5：`48 次串行 DSB_DDR` 与 `Stage 1 44.8 us`）**：
+   - `dispatch/dispatch.hpp`：
+     - DirectPull / 单卡路径新增 `__simt_vf__ vf_stage12a_direct_pull`（512 SIMT 线程/AIV，支持任意 `T=64/128/256/512/1024` 无 UB 长度上限）：单遍并行 64-bit `topk_idx` 校验 + 写 `Expect/ReturnMap` + UB `asc_atomic_add` 分桶 + 512 路并行 `asc_stcg` 写出所有 owned peers 的 `inbox_meta`（**0 次 GM atomic、0 次 `src_expert_routes` GM 往返**）→ **单次 `asc_threadfence()`** → 512 路并行发布所有 owned peers 的 `inbox_counts`。
+     - URMA / Push 非紧凑路径新增 `__simt_vf__ vf_stage1_scan_owned_routes`（512 SIMT 线程/AIV，按 disjoint owned experts 分桶，**0 次 GM atomic**，支持任意 `T`）+ 批量 `stage2_send_owned_peers_ub`（专用每核 `8 KiB` `meta_send_staging_off`，每 peer 一次打包全部 meta + 连续 `L×8B` 计数 → 1 次 `DSB_DDR` → 顺序 WQE + 1 次 flush，彻底消除逐专家 `drain_all_data_queues()`）。
+3. **256 线程 SIMT VF `vf_build_dispatch_fast_wqes`（2-Row/4-SGE Fast-WQE）+ 按 SQ 分组背景提交（吸收 `391685e`，消除 Root Cause 4）**：
+   - `dispatch/config.hpp`：新增 `DispatchTileXRPeerCacheEntry`（64 B）、向后兼容的 48 B `DispatchTileXRChannel`（前 32 B 与原生 `tilexr::TileXRChannel` 二进制一致，由 `RunConfig::flags` bit 2 `kFlagTileXRFastWqe` 开启）、`DispatchFastWqeRange`（64 B）与共享位打包函数 `build_fast_wqe_word`。
+   - `dispatch/transport.hpp`：新增 `__simt_vf__ vf_build_dispatch_fast_wqes`（256 线程 / 16 lane per job，一次构造最多 64 BBs = 4 KiB 的 2-Row/4-SGE 数据 WQE + 尾部 1-BB `chunk_ready` WQE；借助 UB `peer_exp_prefix` 跨专家边界拼满 2-Row/4-SGE，即使每专家仅 1 行也能两行合一 WQE）。
+   - `dispatch/dispatch.hpp` & `dispatch/engine.hpp`：新增 `FastWqeSendState` 与 `step_fast_wqe_send_nonblocking`——Wave 0 首波优先发送全部 SQ 的 batch 0 并立刻让出 1 轮给收端拉数；Wave 1 背景波按物理 SQ 分组连续提交（如先刷完 Network SQ 再刷 FullMesh SQ，零 SQ 乒乓切换），永不阻塞本地 `Free[s]`。
+4. **热路径同步清零 + `clock_align` + `--backend urma`（`libtile-comm.so`）（消除 Root Cause 3 与热路径隐形瓶颈）**：
+   - `dispatch/engine.hpp`：删除 `pool_barrier(4u)`（`pool_barrier(3u)` 后每核本地前缀和并栈上缓存 `L <= 64` 专家计划）；Stage 2b 64× 冗余 `DSB_DDR` 压为每专家 1 次；消除热路径每次循环 70 次未缓存 `asc_load_dev`（`any_abort_active`）风暴；`DeviceIO::backoff()` 降为 16 cycles。
+   - `tests/megamoe_pooled/dispatch_snapshot.asc`：同 `__mix__(1, 2)` 段内新增 `dispatch_clock_sync_kernel` / `dispatch_clock_sleep_until_kernel`（单 `.o` 文件）。
+   - `tests/megamoe_pooled/dispatch_multirank_host.cpp`：单块对称缓冲区 `[d_ws | d_x | d_sf | d_clock_mailboxes]`，支持 `--backend mte`（HCCL UBMEM `direct|push`）与 `--backend urma`（`dlopen("libtile-comm.so")`、`TileXRCommInitRankWithSharedQpDomain`、`TileXRGetCommArgsHost`、`TileXRUDMAFullmeshQuery`，支持 `--intra-node mte|urma`）及 `--clock-align 1`。
 
 ### 5.2 当前验证状态（严格区分 WSL 与 A5 实机）
-- **WSL2 Host（已实测 PASS）**：`bash tests/megamoe_pooled/run_dispatch.sh` 全部 6 关通过（11 头文件自包含 + Stage 0 + O2 12/12 含新增 `test_mte_direct_pull_1hop_and_zero_push` 断言 `SendPayloadBatch == 0` & `RecvInboxWait == 0` + Python 解码 + ASan/UBSan + TSan）；`dispatch_multirank_host.cpp` 在 `-Wall -Wextra -Werror` 下静态编译检查通过。
+- **WSL2 Host（已实测 PASS）**：`bash tests/megamoe_pooled/run_dispatch.sh` 全部 6 关通过（11 头文件自包含 + Stage 0 + O2 13/13 含 `test_mte_direct_pull_1hop_and_zero_push` 与 `test_fast_wqe_bit_layout_and_channel_abi` + Python 解码 + ASan/UBSan + TSan）；`dispatch_multirank_host.cpp`（含 `TileXRDomainState` 与 `--backend urma`）在 `-Wall -Wextra -Werror` 下静态编译检查通过。
 - **Ascend 950DT 64 卡实机（待绿区复测）**：尚未在 A5 集群 B 执行本轮复测，禁止用理论估算替代实测结果。
 
-### 5.3 绿区 A5 64 卡复测命令（供实机执行）
+### 5.3 绿区 A5 64 卡复测命令（覆盖 `kMte DirectPull` 与 `kTileXrUrma Fast-WQE` 双后端）
 ```bash
-# 1. 编译单 .o（包含 dispatch_snapshot_kernel / traced / mock_c / clock_sync / clock_sleep_until）
+# 1. 编译带 TileXR UDMA 支持的单 .o（同时覆盖 kMte DirectPull、kTileXrUrma Fast-WQE、clock_align）
 bisheng -O2 --cce-aicore-arch=dav-c310 -std=c++20 -c \
-  -Ideep_gemm/include -I$ASCEND_HOME_PATH/include \
-  tests/megamoe_pooled/dispatch_snapshot.asc -o /tmp/dispatch_snapshot.o
+  -Ideep_gemm/include -I$ASCEND_HOME_PATH/include -I$TILEXR_INSTALL/include \
+  tests/megamoe_pooled/dispatch_snapshot.asc -o /tmp/dispatch_snapshot_tilexr.o
 
-# 2. 编译多卡宿主
+# 2. 编译多卡宿主（-ldl 动态加载 libtile-comm.so，同一份二进制同时支持 --backend mte 与 --backend urma）
 /usr/bin/g++ -O2 -std=c++20 -pthread -Ideep_gemm/include -I$ASCEND_HOME_PATH/include \
   -L$ASCEND_HOME_PATH/lib64 -Wl,-rpath,$ASCEND_HOME_PATH/lib64 \
-  tests/megamoe_pooled/dispatch_multirank_host.cpp -lascendcl -lhccl -o /tmp/dispatch_multirank_host
+  tests/megamoe_pooled/dispatch_multirank_host.cpp -lascendcl -lhccl -ldl -o /tmp/dispatch_multirank_host
 
-# 3. 64 卡 DirectPull + clock_align 复测（每个 rank 一进程，同时测 N_D=8 与 N_D=16）
-/tmp/dispatch_multirank_host /tmp/dispatch_snapshot.o <master_ip> <port> 64 <rank> <local_dev> \
-  8 256 --mte-mode direct --clock-align 1 --clock-align-lead-us 50000
+# 3A. 64 卡 kMte 1-hop DirectPull + SIMT VF Stage1/2a + clock_align（测 N_D=8 与 N_D=16）
+/tmp/dispatch_multirank_host /tmp/dispatch_snapshot_tilexr.o <master_ip> <port> 64 <rank> <local_dev> \
+  8 256 --backend mte --mte-mode direct --clock-align 1 --clock-align-lead-us 50000
 
-# 4. 可选 A/B 对比：测试 Push 模式（已含批量 Stage 2a）
-/tmp/dispatch_multirank_host /tmp/dispatch_snapshot.o <master_ip> <port> 64 <rank> <local_dev> \
-  8 256 --mte-mode push --clock-align 1 --clock-align-lead-us 50000
+# 3B. 64 卡 kTileXrUrma SIMT 2-Row/4-SGE Fast-WQE（跨机 URMA + 机内 MTE DirectPull）+ clock_align
+/tmp/dispatch_multirank_host /tmp/dispatch_snapshot_tilexr.o <master_ip> <port> 64 <rank> <local_dev> \
+  16 256 --backend urma --intra-node mte --tilexr-prefix $TILEXR_INSTALL --tilexr-domain 40 \
+  --clock-align 1 --clock-align-lead-us 50000
+
+# 3C. 64 卡 kTileXrUrma SIMT Fast-WQE + 机内 FullMesh QP（按 SQ 分组背景批）+ clock_align
+/tmp/dispatch_multirank_host /tmp/dispatch_snapshot_tilexr.o <master_ip> <port> 64 <rank> <local_dev> \
+  16 256 --backend urma --intra-node urma --tilexr-prefix $TILEXR_INSTALL --tilexr-domain 41 \
+  --clock-align 1 --clock-align-lead-us 50000
 ```
-- **后续阶段 C（如 64p `BS=256` MTE DirectPull 复测后仍需冲 `≤ 95 us`）**：再接入 `libtile-comm.so`（`--backend urma`）与 2-Row/4-SGE Fast-WQE + `BS ≤ 128 MTE / BS ≥ 256 URMA` 分段选路。

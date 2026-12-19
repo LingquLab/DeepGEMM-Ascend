@@ -53,6 +53,7 @@ TestHarness make_valid_harness(uint32_t R = 4u, uint32_t E = 16u, uint32_t F = 2
 
     PoolPrivateSizes priv{};
     priv.g_private_bytes = 4096u;
+    priv.w_private_bytes = 4224u;
     priv.c_private_progress_bytes = 4096u;
     priv.c_send_staging_bytes = 4096u;
     priv.d_send_staging_bytes = 4096u;
@@ -258,6 +259,7 @@ int test_region_table_and_zeroing() {
     // Verify compute_workspace_layout matches build_region_table identically
     PoolPrivateSizes priv{};
     priv.g_private_bytes = 4096u;
+    priv.w_private_bytes = 4224u;
     priv.c_private_progress_bytes = 4096u;
     priv.c_send_staging_bytes = 4096u;
     priv.d_send_staging_bytes = 4096u;
@@ -533,6 +535,48 @@ int test_validate_run_config_rejections() {
     for (uint32_t ng : {1u, 2u, 4u, 8u, 16u, 32u}) {
         TestHarness h = make_valid_harness(4u, 16u, 0u, 0u, 64u, 8u, 5120u, 2304u, 1u, ng);
         CHECK(validate_run_config_status(h.cfg) == ValidateStatus::kOk);
+    }
+
+    // 13. Weights Stage 0 prerequisites (W-V2-C1/C2/C4/C5):
+    {
+        const uint32_t H = 5120u, I = 2304u;
+        CHECK(weight_slot_object_id(0u, 2u) == 2u);
+        CHECK(weight_slot_object_id(1u, 0u) == 3u);
+        CHECK(weight_slot_object_id(1u, 2u) == 5u);
+        // K32-strip offsets match K256 tile offsets at k32 = 8 * k_blk
+        CHECK(w1_pool_k32_slice_byte_offset(2u, 3u, 16u, H, I) ==
+              w1_pool_slice_byte_offset(2u, 3u, 2u, H, I));
+        CHECK(w2_pool_k32_slice_byte_offset(1u, 4u, 24u, H, I) ==
+              w2_pool_slice_byte_offset(1u, 4u, 3u, H, I));
+        CHECK(w4_l1_k32_slice_byte_offset(1u, 2u, 10u, H, I) ==
+              w4_l1_expert_byte_offset(1u, H, I) + (2ull * H + 320ull) * 256ull);
+        CHECK(w4_l1_slice_byte_offset(1u, 2u, 3u, H, I) ==
+              w4_l1_k32_slice_byte_offset(1u, 2u, 24u, H, I));
+        CHECK(w4_l2_slice_byte_offset(2u, 5u, 1u, H, I) ==
+              w4_l2_k32_slice_byte_offset(2u, 5u, 8u, H, I));
+
+        TestHarness h = make_valid_harness();
+        // w_private MUST reside inside local_signal_zero
+        const uint64_t z_beg = h.cfg.regions.local_signal_zero_begin;
+        const uint64_t z_end = z_beg + h.cfg.regions.local_signal_zero_bytes;
+        CHECK(h.cfg.regions.w_private.bytes == 4224u);
+        CHECK(h.cfg.regions.w_private.offset >= z_beg &&
+              h.cfg.regions.w_private.offset + h.cfg.regions.w_private.bytes <= z_end);
+
+        // Missing or misaligned w4_l1/w4_l2 -> REJECT
+        h.cfg.w4_l1 = 0u;
+        CHECK(validate_run_config_status(h.cfg) == ValidateStatus::kNullPointer);
+        h.cfg.w4_l1 = 0x300000040ull;  // 64 B aligned, not 128 B
+        CHECK(validate_run_config_status(h.cfg) == ValidateStatus::kRegionMisaligned);
+
+        // required_pool_mask checks: full 5-pool rejects W=0; W-only Stage 1 accepts G=0
+        TestHarness h_no_w = make_valid_harness();
+        h_no_w.cfg.pool_map = make_pool_map(32u, 16u, 0u, 16u, 16u);
+        CHECK(validate_run_config_status(h_no_w.cfg, true, kAllPoolsMask) == ValidateStatus::kInvalidPoolMap);
+
+        TestHarness h_w_only = make_valid_harness(1u, 6u, 0u, 0u, 16u, 1u, 5120u, 2304u, 1u, 1u);
+        h_w_only.cfg.pool_map = make_pool_map(0u, 0u, 16u, 0u, 0u);
+        CHECK(validate_run_config_status(h_w_only.cfg, false, pool_mask(PoolId::kW)) == ValidateStatus::kOk);
     }
 
     std::printf("[PASS] test_validate_run_config_rejections\n");

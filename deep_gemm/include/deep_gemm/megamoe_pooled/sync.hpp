@@ -58,6 +58,38 @@ __aicore__ inline void publish_pool_error_and_abort(
     MemOps::barrier_ddr();
     MemOps::store32(abort_sig, cfg.epoch);
     MemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.local_stop, 0u), cfg.epoch);
+    MemOps::barrier_ddr();
+}
+
+enum class ExpertCountProbe : uint32_t {
+    kPending = 0u,
+    kReady = 1u,
+    kEpochError = 2u,
+};
+
+template <typename MemOps>
+__aicore__ inline ExpertCountProbe probe_expert_block_count(
+    uint64_t ws_base, const RegionTable& rt, uint32_t epoch, uint32_t local_expert,
+    uint32_t& out_count, uint32_t& out_observed_epoch
+) {
+    auto* slot = expert_count_slot_ptr(ws_base, rt, local_expert);
+    const uint32_t ready_ep = MemOps::load32(&slot->ready_epoch);
+    out_observed_epoch = ready_ep;
+    if (ready_ep == 0u) return ExpertCountProbe::kPending;
+    if (ready_ep != epoch) return ExpertCountProbe::kEpochError;
+    MemOps::barrier_ddr();
+    out_count = MemOps::load32(&slot->count);
+    return ExpertCountProbe::kReady;
+}
+
+template <typename MemOps>
+__aicore__ inline bool try_acquire_expert_block_count(
+    const RunConfig& cfg, uint32_t local_expert, uint32_t& out_count
+) {
+    uint32_t observed = 0u;
+    return probe_expert_block_count<MemOps>(
+        cfg.workspace_base, cfg.regions, cfg.epoch, local_expert, out_count, observed
+    ) == ExpertCountProbe::kReady;
 }
 
 // -----------------------------------------------------------------------------
@@ -142,6 +174,12 @@ __aicore__ inline void publish_pool_error(
     uint32_t obj_id, uint32_t expected, uint32_t observed
 ) {
     publish_pool_error_and_abort<DeviceMemOps>(run, pool, code, kind, obj_id, expected, observed);
+}
+
+__aicore__ inline bool try_acquire_expert_block_count(
+    const RunConfig& run, uint32_t local_expert, uint32_t& out_count
+) {
+    return try_acquire_expert_block_count<DeviceMemOps>(run, local_expert, out_count);
 }
 
 #endif  // __CCE__

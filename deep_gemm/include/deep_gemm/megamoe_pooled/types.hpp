@@ -159,6 +159,7 @@ struct RegionEntry {
 
 struct PoolPrivateSizes {
     uint64_t g_private_bytes = 0u;
+    uint64_t w_private_bytes = 0u;
     uint64_t c_private_progress_bytes = 0u;
     uint64_t c_send_staging_bytes = 0u;
     uint64_t d_send_staging_bytes = 0u;
@@ -221,8 +222,9 @@ struct RegionTable {
     RegionEntry abort_slots;         // [5] x 128 B
     RegionEntry local_stop;          // [1] x 128 B
 
-    // G-pool private runtime control (zeroed alongside local signals)
+    // G-pool & W-pool private runtime control (zeroed alongside local signals)
     RegionEntry g_private;
+    RegionEntry w_private;
 
     // 3. Cross-rank / symmetric & pool-private communication regions (NOT zeroed by local signal reset)
     RegionEntry peer_abort;          // [R] x 128 B
@@ -295,6 +297,7 @@ struct RunConfig {
     uint64_t gmm_trace_buf;
     uint32_t gmm_trace_capacity;
     uint32_t reserved;
+    uint64_t timeout_cycles;  // 0 = disabled or pool default wait timeout (ErrorCode::kWaitTimeout)
 };
 
 }  // namespace deep_gemm::megamoe_pooled

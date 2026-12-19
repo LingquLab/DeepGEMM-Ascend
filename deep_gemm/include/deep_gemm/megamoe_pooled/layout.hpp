@@ -96,6 +96,29 @@ __aicore__ constexpr uint64_t w2_pool_slice_byte_offset(
     return w_pool_slice_byte_offset(slot, n, k_blk, I, w2_slot_bytes(H, I));
 }
 
+// K32-strip (32 rows x 512 cols) byte offsets for W1Pool/W2Pool and packed W4
+__aicore__ constexpr uint64_t weight_k32_byte_offset(uint32_t n, uint32_t k32, uint32_t K) {
+    return (static_cast<uint64_t>(n) * K + static_cast<uint64_t>(k32) * kMxGroupSize) * kBlockN;
+}
+
+__aicore__ constexpr uint64_t w_pool_k32_slice_byte_offset(
+    uint32_t slot, uint32_t n, uint32_t k32, uint32_t K, uint64_t per_slot_bytes
+) {
+    return static_cast<uint64_t>(slot) * per_slot_bytes + weight_k32_byte_offset(n, k32, K);
+}
+
+__aicore__ constexpr uint64_t w1_pool_k32_slice_byte_offset(
+    uint32_t slot, uint32_t n, uint32_t k32, uint32_t H, uint32_t I
+) {
+    return w_pool_k32_slice_byte_offset(slot, n, k32, H, w1_slot_bytes(H, I));
+}
+
+__aicore__ constexpr uint64_t w2_pool_k32_slice_byte_offset(
+    uint32_t slot, uint32_t n, uint32_t k32, uint32_t H, uint32_t I
+) {
+    return w_pool_k32_slice_byte_offset(slot, n, k32, I, w2_slot_bytes(H, I));
+}
+
 // External read-only W4 expert strides (packed 2 FP4 values per byte)
 __aicore__ constexpr uint64_t w4_l1_expert_byte_offset(uint32_t local_expert, uint32_t H, uint32_t I) {
     return static_cast<uint64_t>(local_expert) * I * H;
@@ -103,6 +126,38 @@ __aicore__ constexpr uint64_t w4_l1_expert_byte_offset(uint32_t local_expert, ui
 
 __aicore__ constexpr uint64_t w4_l2_expert_byte_offset(uint32_t local_expert, uint32_t H, uint32_t I) {
     return static_cast<uint64_t>(local_expert) * H * (I / 2u);
+}
+
+__aicore__ constexpr uint64_t w4_k32_slice_byte_offset(uint32_t n, uint32_t k32, uint32_t K) {
+    return (static_cast<uint64_t>(n) * K + static_cast<uint64_t>(k32) * kMxGroupSize) * (kBlockN / 2u);
+}
+
+__aicore__ constexpr uint64_t w4_tile_byte_offset(uint32_t n, uint32_t k_blk, uint32_t K) {
+    return weight_tile_byte_offset(n, k_blk, K) >> 1u;
+}
+
+__aicore__ constexpr uint64_t w4_l1_k32_slice_byte_offset(
+    uint32_t local_expert, uint32_t n, uint32_t k32, uint32_t H, uint32_t I
+) {
+    return w4_l1_expert_byte_offset(local_expert, H, I) + w4_k32_slice_byte_offset(n, k32, H);
+}
+
+__aicore__ constexpr uint64_t w4_l2_k32_slice_byte_offset(
+    uint32_t local_expert, uint32_t n, uint32_t k32, uint32_t H, uint32_t I
+) {
+    return w4_l2_expert_byte_offset(local_expert, H, I) + w4_k32_slice_byte_offset(n, k32, I);
+}
+
+__aicore__ constexpr uint64_t w4_l1_slice_byte_offset(
+    uint32_t local_expert, uint32_t n, uint32_t k_blk, uint32_t H, uint32_t I
+) {
+    return w4_l1_expert_byte_offset(local_expert, H, I) + w4_tile_byte_offset(n, k_blk, H);
+}
+
+__aicore__ constexpr uint64_t w4_l2_slice_byte_offset(
+    uint32_t local_expert, uint32_t n, uint32_t k_blk, uint32_t H, uint32_t I
+) {
+    return w4_l2_expert_byte_offset(local_expert, H, I) + w4_tile_byte_offset(n, k_blk, I);
 }
 
 // External read-only WSF [E_local, N/512, K/64, 512] int16 (shared omits E_local)
@@ -414,6 +469,7 @@ __aicore__ inline bool build_region_table(
     if (!detail::alloc_region(cursor, 1u, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.local_stop)) return false;
 
     if (!detail::alloc_region(cursor, priv.g_private_bytes, 1u, 1u, AddressSpace::kLocalGm, rt.g_private)) return false;
+    if (!detail::alloc_region(cursor, priv.w_private_bytes, 1u, 1u, AddressSpace::kLocalGm, rt.w_private)) return false;
 
     if (!checked_align_up_u64(cursor, kRegionAlignBytes, cursor)) return false;
     rt.local_signal_zero_bytes = cursor - rt.local_signal_zero_begin;

@@ -539,7 +539,7 @@ struct DeviceIO {
             for (uint32_t ti = 0u; ti < n_touched; ++ti) {
                 const uint32_t eu = ub_touched[ti];
                 ub_off[eu] = pack_cursor;
-                pack_cursor += ub_cnt[eu];
+                pack_cursor += (ub_cnt[eu] + 1u) & ~1u;  // Keep each expert's UB slice 32B-aligned
             }
 
             uint32_t compact_seq = 0u;
@@ -606,7 +606,7 @@ struct DeviceIO {
                     static_cast<uintptr_t>(kUbS1RoutesOff + read_cursor * static_cast<uint32_t>(sizeof(SrcRouteEntry))));
                 const uint32_t rbytes = cnt * static_cast<uint32_t>(sizeof(SrcRouteEntry));
                 copy_ub_to_gm(dst_gm, src_ub, 1u, rbytes, rbytes, kWriteThroughShare);
-                read_cursor += cnt;
+                read_cursor += (cnt + 1u) & ~1u;
                 ub_cnt[eu] = 0u;
             }
             pipe_fence<PIPE_MTE3, PIPE_S>(6u);

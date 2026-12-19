@@ -295,26 +295,44 @@ struct DeviceIO {
     }
 
     __aicore__ void write_block_and_rows(uint32_t s, const BlockDesc& desc, const RowDesc* rows, uint32_t valid) {
-        auto* blk = block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s);
-        DeviceMemOps::store32(&blk->epoch, desc.epoch);
-        DeviceMemOps::store32(&blk->b, desc.b);
-        DeviceMemOps::store32(&blk->kind, desc.kind);
-        DeviceMemOps::store32(&blk->expert, desc.expert);
-        DeviceMemOps::store32(&blk->first, desc.first);
-        DeviceMemOps::store32(&blk->valid, desc.valid);
+        auto* ub_blk = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbBlockBufOff));
+        ub_blk[0] = desc.epoch;
+        ub_blk[1] = desc.b;
+        ub_blk[2] = desc.kind;
+        ub_blk[3] = desc.expert;
+        ub_blk[4] = desc.first;
+        ub_blk[5] = desc.valid;
+        ub_blk[6] = 0u;
+        ub_blk[7] = 0u;
 
+        auto* ub_rows = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbRowBufOff));
         for (uint32_t m = 0u; m < valid; ++m) {
-            auto* dst = row_desc_ptr(run.workspace_base, run.regions, s, m);
-            DeviceMemOps::store32(&dst->src_rank, rows[m].src_rank);
-            DeviceMemOps::store32(&dst->token, rows[m].token);
-            DeviceMemOps::store32(&dst->topk_pos, rows[m].topk_pos);
-            DeviceMemOps::store32(&dst->return_id, rows[m].return_id);
+            const uint32_t base = m * 5u;
+            ub_rows[base + 0u] = rows[m].src_rank;
+            ub_rows[base + 1u] = rows[m].token;
+            ub_rows[base + 2u] = rows[m].topk_pos;
+            ub_rows[base + 3u] = rows[m].return_id;
             union {
                 float f;
                 uint32_t u;
             } a{rows[m].alpha};
-            DeviceMemOps::store32(reinterpret_cast<__gm__ uint32_t*>(&dst->alpha), a.u);
+            ub_rows[base + 4u] = a.u;
         }
+        asc_sync_data_barrier(DSB_UB);
+        pipe_fence<PIPE_S, PIPE_MTE3>(6u);
+
+        auto* blk_gm = reinterpret_cast<__gm__ uint8_t*>(
+            block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s));
+        copy_ub_to_gm(blk_gm, reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbBlockBufOff)),
+                      1u, 32u, 32u, kWriteThroughShare);
+        if (valid > 0u) {
+            auto* rows_gm = reinterpret_cast<__gm__ uint8_t*>(
+                row_desc_ptr(run.workspace_base, run.regions, s, 0u));
+            const uint32_t row_bytes = valid * static_cast<uint32_t>(sizeof(RowDesc));
+            copy_ub_to_gm(rows_gm, reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbRowBufOff)),
+                          1u, row_bytes, row_bytes, kWriteThroughShare);
+        }
+        pipe_fence<PIPE_MTE3, PIPE_S>(6u);
     }
 
     __aicore__ void publish_plan_ready(uint32_t s, uint32_t g) {
@@ -408,6 +426,281 @@ struct DeviceIO {
         const uint32_t topk_pos = out.token_topk_idx % P;
         out.return_id = topk_pos * Tmax + token;
         out.reserved = 0u;
+        return true;
+    }
+
+    static constexpr bool kSupportsUbBatch = true;
+
+    __aicore__ bool stage1_scan_routes_ub(
+        const DispatchPrivateLayout& l,
+        uint32_t t_begin,
+        uint32_t t_end,
+        bool compact_rid,
+        uint32_t& valid_routes_out,
+        ErrorCode& err_code,
+        ObjectKind& err_kind,
+        uint32_t& err_obj_id,
+        uint32_t& err_expected,
+        uint32_t& err_observed
+    ) {
+        const uint32_t Tmax = run.shape.num_max_tokens_per_rank;
+        const uint32_t P = run.shape.num_topk;
+        const uint32_t E = run.shape.num_experts;
+        const uint64_t max_rids = static_cast<uint64_t>(P) * Tmax;
+        if (E > 4096u || P == 0u || P > kMaxTopk) return false;
+
+        constexpr uint32_t kMaxTileTp = 2048u;
+        constexpr uint32_t kUbS1IdxOff = 16384u;      // 16 KiB: 2048 x int64
+        constexpr uint32_t kUbS1WgtOff = 32768u;      //  8 KiB: 2048 x u32
+        constexpr uint32_t kUbS1RetOff = 40960u;      //  8 KiB: 2048 x u32
+        constexpr uint32_t kUbS1ExpOff = 49152u;      // 256 B:   64 x u32
+        constexpr uint32_t kUbS1CntOff = 49408u;      // 16 KiB: 4096 x u32
+        constexpr uint32_t kUbS1OffOff = 65792u;      // 16 KiB: 4096 x u32
+        constexpr uint32_t kUbS1TouchedOff = 82176u;  //  8 KiB: 2048 x u32
+        constexpr uint32_t kUbS1RoutesOff = 90368u;   // 32 KiB: 2048 x 16 B SrcRouteEntry
+
+        auto* ub_idx = reinterpret_cast<__ubuf__ volatile int64_t*>(static_cast<uintptr_t>(kUbS1IdxOff));
+        auto* ub_wgt = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbS1WgtOff));
+        auto* ub_ret = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbS1RetOff));
+        auto* ub_exp = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbS1ExpOff));
+        auto* ub_cnt = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbS1CntOff));
+        auto* ub_off = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbS1OffOff));
+        auto* ub_touched = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbS1TouchedOff));
+        auto* ub_routes = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbS1RoutesOff));
+
+        for (uint32_t e = 0u; e < E; ++e) ub_cnt[e] = 0u;
+
+        uint32_t k_tok = kMaxTileTp / P;
+        if (k_tok > 64u) k_tok = 64u;
+        if (k_tok == 0u) k_tok = 1u;
+
+        uint32_t valid_total = 0u;
+        for (uint32_t t0 = t_begin; t0 < t_end; t0 += k_tok) {
+            if (stopped()) {
+                valid_routes_out = valid_total;
+                return true;
+            }
+            const uint32_t nt = (t_end - t0 < k_tok) ? (t_end - t0) : k_tok;
+            const uint32_t ntp = nt * P;
+            const uint64_t flat_base = static_cast<uint64_t>(t0) * P;
+            const uint32_t idx_bytes = ntp * static_cast<uint32_t>(sizeof(int64_t));
+            const uint32_t wgt_bytes = ntp * static_cast<uint32_t>(sizeof(uint32_t));
+
+            copy_gm_to_ub(
+                reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbS1IdxOff)),
+                reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.topk_idx + flat_base * sizeof(int64_t))),
+                1u, idx_bytes, idx_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+            copy_gm_to_ub(
+                reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbS1WgtOff)),
+                reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.topk_weights + flat_base * sizeof(float))),
+                1u, wgt_bytes, wgt_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+            pipe_fence<PIPE_MTE2, PIPE_S>(6u);
+
+            uint32_t n_touched = 0u;
+            uint32_t tile_valid = 0u;
+            for (uint32_t lt = 0u; lt < nt; ++lt) {
+                uint32_t mask = 0u;
+                for (uint32_t p = 0u; p < P; ++p) {
+                    const uint32_t li = lt * P + p;
+                    const int64_t e = ub_idx[li];
+                    if (e == -1) continue;
+                    if (e < 0 || static_cast<uint64_t>(e) >= static_cast<uint64_t>(E)) {
+                        err_code = ErrorCode::kInvalidParamOrRoute;
+                        err_kind = ObjectKind::kNone;
+                        err_obj_id = static_cast<uint32_t>(flat_base + li);
+                        err_expected = E;
+                        err_observed = static_cast<uint32_t>(e);
+                        return false;
+                    }
+                    mask |= (uint32_t{1} << p);
+                    const uint32_t eu = static_cast<uint32_t>(e);
+                    const uint32_t prev = ub_cnt[eu];
+                    if (prev == 0u) ub_touched[n_touched++] = eu;
+                    ub_cnt[eu] = prev + 1u;
+                    ++tile_valid;
+                }
+                ub_exp[lt] = mask;
+            }
+
+            uint32_t rid_base = 0u;
+            if (compact_rid && tile_valid > 0u) {
+                rid_base = atomic_add_ctrl(l, kCtrlCompactRidCursor, tile_valid);
+                if (static_cast<uint64_t>(rid_base) + tile_valid > max_rids) {
+                    err_code = ErrorCode::kInsufficientCapacity;
+                    err_kind = ObjectKind::kReturnSlot;
+                    err_obj_id = static_cast<uint32_t>(flat_base);
+                    err_expected = static_cast<uint32_t>(max_rids);
+                    err_observed = rid_base + tile_valid;
+                    return false;
+                }
+            }
+
+            uint32_t pack_cursor = 0u;
+            for (uint32_t ti = 0u; ti < n_touched; ++ti) {
+                const uint32_t eu = ub_touched[ti];
+                ub_off[eu] = pack_cursor;
+                pack_cursor += ub_cnt[eu];
+            }
+
+            uint32_t compact_seq = 0u;
+            for (uint32_t lt = 0u; lt < nt; ++lt) {
+                const uint32_t t = t0 + lt;
+                for (uint32_t p = 0u; p < P; ++p) {
+                    const uint32_t li = lt * P + p;
+                    const int64_t e = ub_idx[li];
+                    if (e == -1) {
+                        ub_ret[li] = kNone;
+                        continue;
+                    }
+                    const uint32_t rid = compact_rid ? (rid_base + compact_seq++) : (p * Tmax + t);
+                    if (static_cast<uint64_t>(rid) >= max_rids) {
+                        err_code = ErrorCode::kInsufficientCapacity;
+                        err_kind = ObjectKind::kReturnSlot;
+                        err_obj_id = static_cast<uint32_t>(flat_base + li);
+                        err_expected = static_cast<uint32_t>(max_rids);
+                        err_observed = rid;
+                        return false;
+                    }
+                    ub_ret[li] = rid;
+                    const uint32_t eu = static_cast<uint32_t>(e);
+                    const uint32_t pos = ub_off[eu];
+                    ub_off[eu] = pos + 1u;
+                    const uint32_t rbase = pos * 4u;
+                    ub_routes[rbase + 0u] = static_cast<uint32_t>(flat_base + li);
+                    ub_routes[rbase + 1u] = rid;
+                    ub_routes[rbase + 2u] = ub_wgt[li];
+                    ub_routes[rbase + 3u] = 0u;
+                }
+            }
+            asc_sync_data_barrier(DSB_UB);
+            pipe_fence<PIPE_S, PIPE_MTE3>(6u);
+
+            // Burst-write expect_mask[t0..t0+nt) and return_map[flat_base..flat_base+ntp).
+            auto* exp_gm = region_ptr<uint8_t>(
+                run.workspace_base, run.regions.expect_mask, static_cast<uint64_t>(t0) * sizeof(uint32_t));
+            copy_ub_to_gm(exp_gm, reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbS1ExpOff)),
+                          1u, nt * static_cast<uint32_t>(sizeof(uint32_t)),
+                          nt * static_cast<uint32_t>(sizeof(uint32_t)), kWriteThroughShare);
+            auto* ret_gm = region_ptr<uint8_t>(
+                run.workspace_base, run.regions.return_map, flat_base * sizeof(uint32_t));
+            copy_ub_to_gm(ret_gm, reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbS1RetOff)),
+                          1u, wgt_bytes, wgt_bytes, kWriteThroughShare);
+
+            // Reserve one contiguous GM slice per touched expert and burst-write its SrcRouteEntries.
+            uint32_t read_cursor = 0u;
+            for (uint32_t ti = 0u; ti < n_touched; ++ti) {
+                const uint32_t eu = ub_touched[ti];
+                const uint32_t cnt = ub_cnt[eu];
+                const uint32_t gm_slot = atomic_add_src_expert_count(l, eu, cnt);
+                if (gm_slot + cnt > l.src_slot_cap) {
+                    pipe_fence<PIPE_MTE3, PIPE_S>(6u);
+                    err_code = ErrorCode::kInsufficientCapacity;
+                    err_kind = ObjectKind::kNone;
+                    err_obj_id = eu;
+                    err_expected = l.src_slot_cap;
+                    err_observed = gm_slot + cnt;
+                    return false;
+                }
+                auto* dst_gm = reinterpret_cast<__gm__ uint8_t*>(src_route_ptr(l, eu, gm_slot));
+                auto* src_ub = reinterpret_cast<__ubuf__ uint8_t*>(
+                    static_cast<uintptr_t>(kUbS1RoutesOff + read_cursor * static_cast<uint32_t>(sizeof(SrcRouteEntry))));
+                const uint32_t rbytes = cnt * static_cast<uint32_t>(sizeof(SrcRouteEntry));
+                copy_ub_to_gm(dst_gm, src_ub, 1u, rbytes, rbytes, kWriteThroughShare);
+                read_cursor += cnt;
+                ub_cnt[eu] = 0u;
+            }
+            pipe_fence<PIPE_MTE3, PIPE_S>(6u);
+            valid_total += tile_valid;
+        }
+        valid_routes_out = valid_total;
+        return true;
+    }
+
+    __aicore__ void copy_local_src_routes_to_inbox(
+        const DispatchPrivateLayout& l, uint32_t e_local, uint32_t e_global, uint32_t src, uint32_t cnt, uint32_t epoch
+    ) {
+        constexpr uint32_t kChunk = 128u;  // 128 * 16B = 2048B <= kUbCopyScratchOff (4096B) & kUbRowBufOff (2560B)
+        auto* ub_src = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbCopyScratchOff));
+        auto* ub_dst32 = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbRowBufOff));
+        auto* ub_dst64 = reinterpret_cast<__ubuf__ volatile uint64_t*>(static_cast<uintptr_t>(kUbRowBufOff));
+
+        for (uint32_t base = 0u; base < cnt; base += kChunk) {
+            const uint32_t n = (cnt - base < kChunk) ? (cnt - base) : kChunk;
+            const uint32_t src_bytes = n * static_cast<uint32_t>(sizeof(SrcRouteEntry));
+            copy_gm_to_ub(
+                reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbCopyScratchOff)),
+                reinterpret_cast<__gm__ uint8_t*>(src_route_ptr(l, e_global, base)),
+                1u, src_bytes, src_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+            pipe_fence<PIPE_MTE2, PIPE_S>(6u);
+
+            if (l.compact_return_id) {
+                for (uint32_t i = 0u; i < n; ++i) {
+                    const uint32_t s = i * 4u;
+                    ub_dst32[s + 0u] = ub_src[s + 0u];
+                    ub_dst32[s + 1u] = ub_src[s + 1u];
+                    ub_dst32[s + 2u] = ub_src[s + 2u];
+                    ub_dst32[s + 3u] = epoch;
+                }
+            } else {
+                for (uint32_t i = 0u; i < n; ++i) {
+                    const uint32_t s = i * 4u;
+                    ub_dst64[i] = pack_wire_meta_8b(ub_src[s + 0u], ub_src[s + 2u]);
+                }
+            }
+            asc_sync_data_barrier(DSB_UB);
+            pipe_fence<PIPE_S, PIPE_MTE3>(6u);
+
+            const uint32_t dst_bytes = n * l.meta_entry_bytes;
+            const uint64_t dst_off = inbox_meta_rel_off(l, e_local, src, base);
+            auto* dst_gm = region_ptr<uint8_t>(run.workspace_base, run.regions.d_recv_inbox, dst_off);
+            copy_ub_to_gm(dst_gm, reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbRowBufOff)),
+                          1u, dst_bytes, dst_bytes, kWriteThroughShare);
+            pipe_fence<PIPE_MTE3, PIPE_S>(6u);
+        }
+    }
+
+    __aicore__ bool load_local_inbox_meta_batch(
+        const DispatchPrivateLayout& l, uint32_t e_local, uint32_t src, uint32_t idx_begin, uint32_t count,
+        uint32_t Tmax, uint32_t P, uint32_t expected_epoch, SrcRouteEntry* out
+    ) const {
+        if (count == 0u) return true;
+        const uint32_t bytes = count * l.meta_entry_bytes;
+        if (bytes > 4096u) {
+            for (uint32_t i = 0u; i < count; ++i) {
+                if (!load_local_inbox_meta(l, e_local, src, idx_begin + i, Tmax, P, expected_epoch, out[i])) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        const uint64_t off = inbox_meta_rel_off(l, e_local, src, idx_begin);
+        auto* src_gm = region_ptr<uint8_t>(run.workspace_base, run.regions.d_recv_inbox, off);
+        copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbCopyScratchOff)),
+                      src_gm, 1u, bytes, bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+        pipe_fence<PIPE_MTE2, PIPE_S>(6u);
+
+        if (l.compact_return_id) {
+            auto* ub32 = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbCopyScratchOff));
+            for (uint32_t i = 0u; i < count; ++i) {
+                const uint32_t s = i * 4u;
+                if (ub32[s + 3u] != expected_epoch) return false;
+                out[i].token_topk_idx = ub32[s + 0u];
+                out[i].return_id = ub32[s + 1u];
+                out[i].alpha_bits = ub32[s + 2u];
+                out[i].reserved = 0u;
+            }
+            return true;
+        }
+        auto* ub64 = reinterpret_cast<__ubuf__ volatile uint64_t*>(static_cast<uintptr_t>(kUbCopyScratchOff));
+        for (uint32_t i = 0u; i < count; ++i) {
+            const uint64_t rec = ub64[i];
+            if ((static_cast<uint32_t>(rec) & kWireArrivalBit) == 0u) return false;
+            unpack_wire_meta_8b(rec, out[i].token_topk_idx, out[i].alpha_bits);
+            const uint32_t token = out[i].token_topk_idx / P;
+            const uint32_t topk_pos = out[i].token_topk_idx % P;
+            out[i].return_id = topk_pos * Tmax + token;
+            out[i].reserved = 0u;
+        }
         return true;
     }
 

@@ -8,10 +8,21 @@
 // and compile-time zero-overhead Send/Recv cycle tracing (dispatch/trace.hpp).
 
 #include <cstdint>
+#include <type_traits>
 
 #include <deep_gemm/megamoe_pooled/dispatch/config.hpp>
 
 namespace deep_gemm::megamoe_pooled::dispatch {
+
+template <typename T, typename = void>
+struct HasUbBatch {
+    static constexpr bool value = false;
+};
+
+template <typename T>
+struct HasUbBatch<T, std::void_t<decltype(T::kSupportsUbBatch)>> {
+    static constexpr bool value = T::kSupportsUbBatch;
+};
 
 template <typename IO, bool kEnableTrace = false>
 class Engine {
@@ -311,6 +322,24 @@ private:
         const uint32_t t_end = (T * (local_id_ + 1u)) / pool_size_;
         uint32_t valid_routes = 0u;
 
+        if constexpr (HasUbBatch<IO>::value) {
+            if (E <= 4096u && P > 0u && P <= kMaxTopk && t_begin < t_end) {
+                ErrorCode err_code = ErrorCode::kInvalidParamOrRoute;
+                ObjectKind err_kind = ObjectKind::kNone;
+                uint32_t err_obj_id = 0u, err_expected = 0u, err_observed = 0u;
+                if (!io_.stage1_scan_routes_ub(layout_, t_begin, t_end, compact_rid_, valid_routes,
+                                               err_code, err_kind, err_obj_id, err_expected, err_observed)) {
+                    fail(err_code, err_kind, err_obj_id, err_expected, err_observed);
+                    return;
+                }
+                if constexpr (kEnableTrace) {
+                    trace_.end(TraceEvent::kStage1RouteScan, t0, t_end - t_begin, valid_routes, 0u,
+                               kTraceSideMeta);
+                }
+                return;
+            }
+        }
+
         for (uint32_t t = t_begin; t < t_end; ++t) {
             if (io_.stopped()) return;
             uint32_t mask = 0u;
@@ -454,9 +483,15 @@ private:
                      e_local, layout_.recv_slot_cap, cnt);
                 return false;
             }
-            for (uint32_t k = 0u; k < cnt; ++k) {
-                const SrcRouteEntry entry = io_.load_src_route(layout_, e_global, k);
-                io_.store_local_inbox_meta(layout_, e_local, r, k, entry, run_.epoch);
+            if constexpr (HasUbBatch<IO>::value) {
+                if (cnt > 0u) {
+                    io_.copy_local_src_routes_to_inbox(layout_, e_local, e_global, r, cnt, run_.epoch);
+                }
+            } else {
+                for (uint32_t k = 0u; k < cnt; ++k) {
+                    const SrcRouteEntry entry = io_.load_src_route(layout_, e_global, k);
+                    io_.store_local_inbox_meta(layout_, e_local, r, k, entry, run_.epoch);
+                }
             }
             io_.barrier_ddr();
             io_.store_local_inbox_count(layout_, r, e_local, pack_epoch_count(run_.epoch, cnt));
@@ -904,7 +939,7 @@ private:
             bool cur_src_base_valid = false;
             uint32_t remote_cnt = 0u;
 
-            for (uint32_t m = 0u; m < pb.valid; ++m) {
+            for (uint32_t m = 0u; m < pb.valid; ) {
                 const uint32_t exp_row = pb.first + m;
                 while (cur_src < R && exp_row >= cur_src_end) {
                     ++cur_src;
@@ -926,33 +961,53 @@ private:
                 }
 
                 const uint32_t local_idx = exp_row - cur_src_begin;
-                SrcRouteEntry decoded{};
-                if (!io_.load_local_inbox_meta(layout_, pb.expert, cur_src, local_idx,
-                                               Tmax, P, run_.epoch, decoded)) {
-                    fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock,
-                         pb.b, run_.epoch, local_idx);
-                    return false;
+                const uint32_t rem_block = pb.valid - m;
+                const uint32_t rem_src = cur_src_end - exp_row;
+                const uint32_t run_len = (rem_block < rem_src) ? rem_block : rem_src;
+
+                SrcRouteEntry decoded_buf[kBlockM];
+                if constexpr (HasUbBatch<IO>::value) {
+                    if (!io_.load_local_inbox_meta_batch(layout_, pb.expert, cur_src, local_idx, run_len,
+                                                         Tmax, P, run_.epoch, decoded_buf)) {
+                        fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock,
+                             pb.b, run_.epoch, local_idx);
+                        return false;
+                    }
+                } else {
+                    for (uint32_t k = 0u; k < run_len; ++k) {
+                        if (!io_.load_local_inbox_meta(layout_, pb.expert, cur_src, local_idx + k,
+                                                       Tmax, P, run_.epoch, decoded_buf[k])) {
+                            fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock,
+                                 pb.b, run_.epoch, local_idx + k);
+                            return false;
+                        }
+                    }
                 }
 
-                const uint32_t token = decoded.token_topk_idx / P;
-                const uint32_t topk_pos = decoded.token_topk_idx % P;
-                // MM-011: Validate remote token strictly against Tmax, NEVER local T[r]!
-                if (token >= Tmax || topk_pos >= P || static_cast<uint64_t>(decoded.return_id) >= max_rids) {
-                    fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock,
-                         pb.b, Tmax, token);
-                    return false;
+                for (uint32_t k = 0u; k < run_len; ++k) {
+                    const SrcRouteEntry& decoded = decoded_buf[k];
+                    const uint32_t token = decoded.token_topk_idx / P;
+                    const uint32_t topk_pos = decoded.token_topk_idx % P;
+                    // MM-011: Validate remote token strictly against Tmax, NEVER local T[r]!
+                    if (token >= Tmax || topk_pos >= P || static_cast<uint64_t>(decoded.return_id) >= max_rids) {
+                        fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock,
+                             pb.b, Tmax, token);
+                        return false;
+                    }
+
+                    const uint32_t rm = m + k;
+                    rows[rm].src_rank = cur_src;
+                    rows[rm].token = token;
+                    rows[rm].topk_pos = topk_pos;
+                    rows[rm].return_id = decoded.return_id;
+                    rows[rm].alpha = bits_to_float(decoded.alpha_bits);
+
+                    pb.row_src[rm] = cur_src;
+                    pb.row_token[rm] = token;
+                    pb.row_payload_seq[rm] = cur_src_payload_base + local_idx + k;
+                    if (cur_src != run_.shape.rank) ++remote_cnt;
                 }
-
-                rows[m].src_rank = cur_src;
-                rows[m].token = token;
-                rows[m].topk_pos = topk_pos;
-                rows[m].return_id = decoded.return_id;
-                rows[m].alpha = bits_to_float(decoded.alpha_bits);
-
-                pb.row_src[m] = cur_src;
-                pb.row_token[m] = token;
-                pb.row_payload_seq[m] = cur_src_payload_base + local_idx;
-                if (cur_src != run_.shape.rank) ++remote_cnt;
+                m += run_len;
             }
             pb.remote_rows = remote_cnt;
 

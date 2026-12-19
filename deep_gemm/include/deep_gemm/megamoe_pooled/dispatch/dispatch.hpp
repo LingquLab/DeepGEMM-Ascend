@@ -16,6 +16,11 @@
 
 namespace deep_gemm::megamoe_pooled::dispatch {
 
+__aicore__ __forceinline__ bool dispatch_backend_uses_qp(uint32_t backend) {
+    return backend == static_cast<uint32_t>(CommBackend::kUrma) ||
+           backend == static_cast<uint32_t>(CommBackend::kTileXrUrma);
+}
+
 struct DeviceIO {
     const RunConfig& run;
     uint32_t local_id;
@@ -624,7 +629,7 @@ struct DeviceIO {
 
     __aicore__ void flush_peer_send(uint32_t peer) {
         const auto* ch = find_dispatch_channel(run, CommDirection::kDispatchInput, peer);
-        if (ch == nullptr || !comm_backend_uses_qp(ch->backend)) return;
+        if (ch == nullptr || !dispatch_backend_uses_qp(ch->backend)) return;
         for (uint32_t i = 0u; i < num_data_qs; ++i) {
             if (data_qs[i].matches(*ch)) {
                 data_qs[i].flush();
@@ -675,7 +680,7 @@ struct DeviceIO {
             }
             if (ch->backend == static_cast<uint32_t>(CommBackend::kMte)) {
                 DeviceMemOps::store32(reinterpret_cast<__gm__ uint32_t*>(static_cast<uintptr_t>(dst_addr)), epoch);
-            } else if (comm_backend_uses_qp(ch->backend)) {
+            } else if (dispatch_backend_uses_qp(ch->backend)) {
                 abort_q.write(*ch, epoch_src, dst_addr, sizeof(uint32_t));
             }
         }

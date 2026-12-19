@@ -207,6 +207,19 @@ std::vector<p::CommChannelDesc> make_channels(Runtime& runtime, const t::Snapsho
     return result;
 }
 
+#ifdef DEEP_GEMM_COMBINE_TRACE
+void print_trace(const pooled_combine_trace::Record& record, const char* prefix) {
+    std::printf("%s {\"rank\":%u,\"epoch\":%u,\"worker\":%u,\"send_rows\":%u,\"reduce_tokens\":%u,\"ticks\":[",
+                prefix, record.rank, record.epoch, record.worker, record.send_rows, record.reduce_tokens);
+    for (uint32_t i = 0; i < pooled_combine_trace::point_count; ++i)
+        std::printf("%s%llu", i ? "," : "", static_cast<unsigned long long>(record.ticks[i]));
+    std::printf("],\"work\":[");
+    for (uint32_t i = 0; i < pooled_combine_trace::work_count; ++i)
+        std::printf("%s%llu", i ? "," : "", static_cast<unsigned long long>(record.work[i]));
+    std::printf("]}\n");
+}
+#endif
+
 void execute(Runtime& runtime, const t::Options& options) {
     t::Snapshot snapshot(options, TileXR::TILEXR_BUFF_BYTES - kPayloadOffset);
     runtime.initialize(options);
@@ -269,8 +282,11 @@ void execute(Runtime& runtime, const t::Options& options) {
         for (uint32_t worker = 0; worker < options.aivs; ++worker) {
             const auto& record = traces[worker];
             const bool sender = worker < group.send, reducer = options.aivs == 1 || !sender;
-            t::require(pooled_combine_trace::valid(record, epoch, options.rank(), worker, sender, reducer),
-                       "invalid trace identity or event order");
+            if (!pooled_combine_trace::valid(record, epoch, options.rank(), worker, sender, reducer)) {
+                print_trace(record, "COMBINE_TRACE_INVALID");
+                std::fflush(stdout);
+                t::require(false, "invalid trace identity or event order");
+            }
             uint32_t send_rows = 0;
             if (sender) for (uint32_t block = 0; block < snapshot.nblocks; ++block) {
                 const auto* desc = p::block_desc_ptr(snapshot.host_base() + snapshot.run.regions.block_desc.offset, block);
@@ -282,14 +298,7 @@ void execute(Runtime& runtime, const t::Options& options) {
                 1u + (options.tokens - 1u - local) / group.reduce : 0u;
             t::require(record.send_rows == send_rows && record.reduce_tokens == reduce_tokens,
                        "trace row/token count mismatch");
-            std::printf("COMBINE_TRACE {\"rank\":%u,\"epoch\":%u,\"worker\":%u,\"send_rows\":%u,\"reduce_tokens\":%u,\"ticks\":[",
-                        options.rank(), epoch, worker, record.send_rows, record.reduce_tokens);
-            for (uint32_t i = 0; i < pooled_combine_trace::point_count; ++i)
-                std::printf("%s%llu", i ? "," : "", static_cast<unsigned long long>(record.ticks[i]));
-            std::printf("],\"work\":[");
-            for (uint32_t i = 0; i < pooled_combine_trace::work_count; ++i)
-                std::printf("%s%llu", i ? "," : "", static_cast<unsigned long long>(record.work[i]));
-            std::printf("]}\n");
+            print_trace(record, "COMBINE_TRACE");
         }
 #endif
         runtime.barrier(uint64_t{epoch} * 4u + 3u);

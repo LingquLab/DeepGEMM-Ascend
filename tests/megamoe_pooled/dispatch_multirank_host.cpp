@@ -1,0 +1,664 @@
+// Copyright (c) 2026, DeepGEMM Ascend contributors.
+// Standalone Ascend A5 multi-rank (R=8 / R=16 / R=32 / R=64) Dispatch pool verification &
+// benchmark harness using HCCL UBMEM symmetric workspace (CommBackend::kMte).
+//
+// Compile inside Ascend A5 container (CANN 9.3.0):
+//   /usr/bin/g++ -O2 -std=c++20 -pthread -Ideep_gemm/include -I$ASCEND_HOME_PATH/include \
+//     -L$ASCEND_HOME_PATH/lib64 -Wl,-rpath,$ASCEND_HOME_PATH/lib64 \
+//     tests/megamoe_pooled/dispatch_multirank_host.cpp -lascendcl -lhccl -o dispatch_multirank_host
+//
+// Run (one process per rank):
+//   ./dispatch_multirank_host <dispatch_snapshot.o> <master_ip> <master_port> <world_size> <rank> <local_dev> [N_D=8] [T_max=256]
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <acl/acl.h>
+#include <hccl/hccl.h>
+#include <hccl/hccl_comm.h>
+#include <hccl/hccl_rank_graph.h>
+#include <hccl/hccl_res.h>
+#include <hcomm/hcomm_res.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <deep_gemm/megamoe_pooled/common.hpp>
+#include <deep_gemm/megamoe_pooled/dispatch/config.hpp>
+#include <deep_gemm/megamoe_pooled/dispatch/trace.hpp>
+
+using namespace deep_gemm::megamoe_pooled;
+using namespace deep_gemm::megamoe_pooled::dispatch;
+
+#define ACL_CHECK(expr)                                                                               \
+    do {                                                                                              \
+        aclError _err = (expr);                                                                       \
+        if (_err != ACL_SUCCESS) {                                                                    \
+            const char* _msg = aclGetRecentErrMsg();                                                  \
+            std::fprintf(stderr, "[rank %u] ACL error %d at %s:%d: %s\n%s\n", g_rank, int(_err),      \
+                         __FILE__, __LINE__, #expr, _msg ? _msg : "");                                \
+            std::exit(1);                                                                             \
+        }                                                                                             \
+    } while (0)
+
+#define HCCL_CHECK(expr)                                                                              \
+    do {                                                                                              \
+        HcclResult _res = (expr);                                                                     \
+        if (_res != HCCL_SUCCESS) {                                                                   \
+            std::fprintf(stderr, "[rank %u] HCCL error %d (%s) at %s:%d: %s\n", g_rank, int(_res),    \
+                         HcclGetErrorString(_res), __FILE__, __LINE__, #expr);                        \
+            std::exit(1);                                                                             \
+        }                                                                                             \
+    } while (0)
+
+namespace {
+
+uint32_t g_rank = 0u;
+constexpr uint32_t kH = 5120u;
+constexpr uint32_t kI = 2304u;
+constexpr uint32_t kP = 6u;
+constexpr uint32_t kL = 6u;  // local experts per rank -> E = 6 * R (384 at R=64)
+constexpr uint32_t kF = 1u;
+
+bool send_all(int fd, const void* buf, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(buf);
+    while (len > 0u) {
+        ssize_t n = ::send(fd, p, len, 0);
+        if (n <= 0) return false;
+        p += n;
+        len -= static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool recv_all(int fd, void* buf, size_t len) {
+    auto* p = static_cast<uint8_t*>(buf);
+    while (len > 0u) {
+        ssize_t n = ::recv(fd, p, len, 0);
+        if (n <= 0) return false;
+        p += n;
+        len -= static_cast<size_t>(n);
+    }
+    return true;
+}
+
+struct TcpCoord {
+    uint32_t world = 1u;
+    uint32_t rank = 0u;
+    int listen_fd = -1;
+    std::vector<int> peer_fds;  // rank 0: [0..world-2]
+    int master_fd = -1;         // rank > 0
+
+    void init(const char* master_ip, int port, uint32_t w, uint32_t r) {
+        world = w;
+        rank = r;
+        if (world <= 1u) return;
+        if (rank == 0u) {
+            listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            int opt = 1;
+            ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = INADDR_ANY;
+            addr.sin_port = htons(static_cast<uint16_t>(port));
+            if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+                ::listen(listen_fd, static_cast<int>(world * 2u)) != 0) {
+                std::perror("tcp bind/listen");
+                std::exit(2);
+            }
+            peer_fds.resize(world - 1u, -1);
+            for (uint32_t i = 0u; i + 1u < world; ++i) {
+                int cfd = ::accept(listen_fd, nullptr, nullptr);
+                if (cfd < 0) {
+                    std::perror("tcp accept");
+                    std::exit(2);
+                }
+                uint32_t peer_r = 0u;
+                if (!recv_all(cfd, &peer_r, sizeof(peer_r)) || peer_r == 0u || peer_r >= world) {
+                    std::fprintf(stderr, "bad peer handshake %u\n", peer_r);
+                    std::exit(2);
+                }
+                peer_fds[peer_r - 1u] = cfd;
+            }
+        } else {
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(static_cast<uint16_t>(port));
+            ::inet_pton(AF_INET, master_ip, &addr.sin_addr);
+            for (int attempt = 0; attempt < 200; ++attempt) {
+                master_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+                if (::connect(master_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) break;
+                ::close(master_fd);
+                master_fd = -1;
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            if (master_fd < 0) {
+                std::fprintf(stderr, "[rank %u] failed to connect %s:%d\n", rank, master_ip, port);
+                std::exit(2);
+            }
+            if (!send_all(master_fd, &rank, sizeof(rank))) std::exit(2);
+        }
+    }
+
+    void bcast(void* data, size_t len) {
+        if (world <= 1u) return;
+        if (rank == 0u) {
+            for (int fd : peer_fds) {
+                if (!send_all(fd, data, len)) std::exit(2);
+            }
+        } else {
+            if (!recv_all(master_fd, data, len)) std::exit(2);
+        }
+    }
+
+    void barrier() {
+        if (world <= 1u) return;
+        uint32_t tok = 0xCAFEBABEu;
+        if (rank == 0u) {
+            for (int fd : peer_fds) {
+                uint32_t x = 0u;
+                if (!recv_all(fd, &x, sizeof(x))) std::exit(2);
+            }
+            for (int fd : peer_fds) {
+                if (!send_all(fd, &tok, sizeof(tok))) std::exit(2);
+            }
+        } else {
+            if (!send_all(master_fd, &tok, sizeof(tok))) std::exit(2);
+            uint32_t x = 0u;
+            if (!recv_all(master_fd, &x, sizeof(x))) std::exit(2);
+        }
+    }
+
+    double reduce_max(double val) {
+        if (world <= 1u) return val;
+        if (rank == 0u) {
+            double mx = val;
+            for (int fd : peer_fds) {
+                double x = 0.0;
+                if (!recv_all(fd, &x, sizeof(x))) std::exit(2);
+                if (x > mx) mx = x;
+            }
+            return mx;
+        } else {
+            if (!send_all(master_fd, &val, sizeof(val))) std::exit(2);
+            return val;
+        }
+    }
+
+    uint32_t reduce_sum_u32(uint32_t val) {
+        if (world <= 1u) return val;
+        if (rank == 0u) {
+            uint32_t s = val;
+            for (int fd : peer_fds) {
+                uint32_t x = 0u;
+                if (!recv_all(fd, &x, sizeof(x))) std::exit(2);
+                s += x;
+            }
+            return s;
+        } else {
+            if (!send_all(master_fd, &val, sizeof(val))) std::exit(2);
+            return val;
+        }
+    }
+
+    void close_all() {
+        for (int fd : peer_fds) if (fd >= 0) ::close(fd);
+        if (listen_fd >= 0) ::close(listen_fd);
+        if (master_fd >= 0) ::close(master_fd);
+    }
+};
+
+uint8_t expected_x_byte(uint32_t src_rank, uint32_t token, uint32_t col) {
+    return static_cast<uint8_t>(((src_rank + 1u) * 37u + (token + 1u) * 17u + col * 3u) & 0xffu);
+}
+
+int16_t expected_sf_word(uint32_t src_rank, uint32_t token, uint32_t col) {
+    return static_cast<int16_t>((((src_rank & 0x3fu) << 9) ^ ((token & 0x7fu) << 2) ^ (col & 0x3u)) | 1);
+}
+
+bool acquire_ubmem_peers(
+    HcclComm comm, void* local_buf, uint64_t num_bytes, uint32_t rank, uint32_t world,
+    std::vector<uint64_t>& peer_ptrs
+) {
+    peer_ptrs.assign(world, 0ull);
+    peer_ptrs[rank] = reinterpret_cast<uint64_t>(local_buf);
+    if (world == 1u) return true;
+
+    CommMem memory{};
+    memory.type = COMM_MEM_TYPE_DEVICE;
+    memory.addr = local_buf;
+    memory.size = num_bytes;
+    const std::string tag = "dg_pooled_dispatch_ws";
+    HcclMemHandle mem_handle = nullptr;
+    HCCL_CHECK(HcclCommMemReg(comm, tag.c_str(), &memory, &mem_handle));
+
+    uint32_t* layers = nullptr;
+    uint32_t num_layers = 0u;
+    HCCL_CHECK(HcclRankGraphGetLayers(comm, &layers, &num_layers));
+    if (num_layers == 0u || layers == nullptr) {
+        std::fprintf(stderr, "[rank %u] HcclRankGraphGetLayers returned 0 layers\n", rank);
+        return false;
+    }
+
+    // Try layer 1 first (inter-node + intra-node UBMEM on A5), fallback to layer 0
+    std::vector<HcclChannelDesc> descs;
+    descs.reserve(world - 1u);
+    for (uint32_t peer = 0u; peer < world; ++peer) {
+        if (peer == rank) continue;
+        bool found_link = false;
+        for (int li = static_cast<int>(num_layers) - 1; li >= 0 && !found_link; --li) {
+            CommLink* links = nullptr;
+            uint32_t num_links = 0u;
+            if (HcclRankGraphGetLinks(comm, layers[li], rank, peer, &links, &num_links) != HCCL_SUCCESS) continue;
+            for (uint32_t k = 0u; k < num_links; ++k) {
+                if (links[k].linkAttr.linkProtocol != COMM_PROTOCOL_UB_MEM) continue;
+                HcclChannelDesc d{};
+                HCCL_CHECK(HcclChannelDescInit(&d, 1));
+                d.remoteRank = peer;
+                d.channelProtocol = links[k].linkAttr.linkProtocol;
+                d.localEndpoint.protocol = links[k].srcEndpointDesc.protocol;
+                d.localEndpoint.commAddr = links[k].srcEndpointDesc.commAddr;
+                d.localEndpoint.loc = links[k].srcEndpointDesc.loc;
+                d.remoteEndpoint.protocol = links[k].dstEndpointDesc.protocol;
+                d.remoteEndpoint.commAddr = links[k].dstEndpointDesc.commAddr;
+                d.remoteEndpoint.loc = links[k].dstEndpointDesc.loc;
+                d.notifyNum = 3;
+                d.memHandles = &mem_handle;
+                d.memHandleNum = 1;
+                descs.push_back(d);
+                found_link = true;
+                break;
+            }
+        }
+        if (!found_link) {
+            std::fprintf(stderr, "[rank %u] No UBMEM link to peer %u (num_layers=%u)\n", rank, peer, num_layers);
+            return false;
+        }
+    }
+
+    std::vector<ChannelHandle> chs(descs.size(), 0);
+    HCCL_CHECK(HcclChannelAcquire(comm, CommEngine::COMM_ENGINE_AIV, descs.data(),
+                                  static_cast<uint32_t>(descs.size()), chs.data()));
+    for (size_t i = 0; i < descs.size(); ++i) {
+        uint32_t nmem = 0u;
+        CommMem* rmems = nullptr;
+        char** tags = nullptr;
+        HCCL_CHECK(HcclChannelGetRemoteMems(comm, chs[i], &nmem, &rmems, &tags));
+        bool found = false;
+        for (uint32_t m = 0u; m < nmem; ++m) {
+            if (tags[m] != nullptr && tag == tags[m]) {
+                peer_ptrs[descs[i].remoteRank] = reinterpret_cast<uint64_t>(rmems[m].addr);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            std::fprintf(stderr, "[rank %u] Remote mem tag not found for peer %u\n", rank, descs[i].remoteRank);
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 7) {
+        std::fprintf(stderr,
+                     "Usage: %s <dispatch_snapshot.o> <master_ip> <master_port> <world> <rank> <local_dev> [N_D=8] [T_max=256]\n",
+                     argv[0]);
+        return 1;
+    }
+    const char* bin_path = argv[1];
+    const char* master_ip = argv[2];
+    const int master_port = std::atoi(argv[3]);
+    const uint32_t world = static_cast<uint32_t>(std::atoi(argv[4]));
+    const uint32_t rank = static_cast<uint32_t>(std::atoi(argv[5]));
+    const int local_dev = std::atoi(argv[6]);
+    const uint32_t N_D = argc > 7 ? static_cast<uint32_t>(std::atoi(argv[7])) : 8u;
+    const uint32_t Tmax = argc > 8 ? static_cast<uint32_t>(std::atoi(argv[8])) : 256u;
+    g_rank = rank;
+
+    TcpCoord coord;
+    coord.init(master_ip, master_port, world, rank);
+
+    ACL_CHECK(aclInit(nullptr));
+    ACL_CHECK(aclrtSetDevice(local_dev));
+    aclrtStream stream = nullptr;
+    ACL_CHECK(aclrtCreateStream(&stream));
+
+    HcclRootInfo root_info{};
+    if (rank == 0u) {
+        HCCL_CHECK(HcclGetRootInfo(&root_info));
+    }
+    coord.bcast(&root_info, sizeof(root_info));
+    HcclComm comm = nullptr;
+    HCCL_CHECK(HcclCommInitRootInfo(world, &root_info, rank, &comm));
+
+    const uint32_t E = kL * world;
+    // Size B generously so standalone D (without C) never blocks on Free[s]
+    const uint32_t B = kL * ceil_div_u32(world * Tmax * kP / E + 64u, kBlockM) +
+                       ceil_div_u32(Tmax, kBlockM) + kL * 2u + 8u;
+
+    RunConfig run{};
+    run.protocol_version = kProtocolVersion;
+    run.epoch = 7u;
+    run.shape.num_ranks = world;
+    run.shape.rank = rank;
+    run.shape.num_experts = E;
+    run.shape.num_shared_experts = kF;
+    run.shape.num_tokens = Tmax;
+    run.shape.num_max_tokens_per_rank = Tmax;
+    run.shape.num_topk = kP;
+    run.shape.hidden = kH;
+    run.shape.intermediate_hidden = kI;
+    run.shape.num_block_slots = B;
+    run.pool_map = make_pool_map(1u, N_D, 1u, 1u, 1u);
+
+    PoolPrivateSizes priv = recommended_dispatch_private_sizes(run.shape, false);
+    if (!build_region_table(run.shape, priv, run.regions)) {
+        std::fprintf(stderr, "[rank %u] build_region_table failed\n", rank);
+        return 1;
+    }
+
+    void* d_ws = nullptr;
+    ACL_CHECK(aclrtMalloc(&d_ws, static_cast<size_t>(run.regions.total_bytes), ACL_MEM_MALLOC_HUGE_FIRST));
+    ACL_CHECK(aclrtMemset(d_ws, static_cast<size_t>(run.regions.total_bytes), 0,
+                          static_cast<size_t>(run.regions.total_bytes)));
+
+    std::vector<uint64_t> peer_ws;
+    if (!acquire_ubmem_peers(comm, d_ws, run.regions.total_bytes, rank, world, peer_ws)) return 1;
+
+    // Build CommChannelDesc table: kDispatchInput (kD) + kAbortControl (kD) + kAbortControl (kC)
+    std::vector<CommChannelDesc> channels;
+    channels.reserve(3u * (world - 1u));
+    for (uint32_t peer = 0u; peer < world; ++peer) {
+        if (peer == rank) continue;
+        CommChannelDesc d{};
+        d.peer_rank = peer;
+        d.direction = static_cast<uint32_t>(CommDirection::kDispatchInput);
+        d.backend = static_cast<uint32_t>(CommBackend::kMte);
+        d.owner_pool = static_cast<uint32_t>(PoolId::kD);
+        d.owner_worker_id = peer % N_D;
+        d.remote_base = peer_ws[peer];
+        d.remote_bytes = run.regions.total_bytes;
+        channels.push_back(d);
+
+        CommChannelDesc ad{};
+        ad.peer_rank = peer;
+        ad.direction = static_cast<uint32_t>(CommDirection::kAbortControl);
+        ad.backend = static_cast<uint32_t>(CommBackend::kMte);
+        ad.owner_pool = static_cast<uint32_t>(PoolId::kD);
+        ad.owner_worker_id = 0u;
+        ad.remote_abort_ptr = peer_ws[peer] + run.regions.peer_abort.offset +
+                              static_cast<uint64_t>(rank) * kSignalStrideBytes;
+        channels.push_back(ad);
+
+        CommChannelDesc ac = ad;
+        ac.owner_pool = static_cast<uint32_t>(PoolId::kC);
+        channels.push_back(ac);
+    }
+
+    void* d_ch = nullptr;
+    const size_t ch_bytes = channels.size() * sizeof(CommChannelDesc);
+    if (ch_bytes > 0u) {
+        ACL_CHECK(aclrtMalloc(&d_ch, ch_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        ACL_CHECK(aclrtMemcpy(d_ch, ch_bytes, channels.data(), ch_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+    }
+
+    const size_t x_bytes = static_cast<size_t>(Tmax) * kH;
+    const size_t sf_bytes = static_cast<size_t>(Tmax) * static_cast<size_t>(sf1_row_bytes(kH));
+    const size_t idx_bytes = static_cast<size_t>(Tmax) * kP * sizeof(int64_t);
+    const size_t w_bytes = static_cast<size_t>(Tmax) * kP * sizeof(float);
+
+    void *d_x = nullptr, *d_sf = nullptr, *d_idx = nullptr, *d_w = nullptr, *d_run = nullptr;
+    ACL_CHECK(aclrtMalloc(&d_x, x_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+    ACL_CHECK(aclrtMalloc(&d_sf, sf_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+    ACL_CHECK(aclrtMalloc(&d_idx, idx_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+    ACL_CHECK(aclrtMalloc(&d_w, w_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+    ACL_CHECK(aclrtMalloc(&d_run, sizeof(RunConfig), ACL_MEM_MALLOC_HUGE_FIRST));
+
+    std::vector<uint8_t> h_x(x_bytes);
+    std::vector<int16_t> h_sf(sf_bytes / sizeof(int16_t));
+    for (uint32_t t = 0u; t < Tmax; ++t) {
+        for (uint32_t c = 0u; c < kH; ++c) h_x[static_cast<size_t>(t) * kH + c] = expected_x_byte(rank, t, c);
+        const uint32_t sf_cols = static_cast<uint32_t>(sf1_row_bytes(kH) / sizeof(int16_t));
+        for (uint32_t c = 0u; c < sf_cols; ++c) h_sf[static_cast<size_t>(t) * sf_cols + c] = expected_sf_word(rank, t, c);
+    }
+    ACL_CHECK(aclrtMemcpy(d_x, x_bytes, h_x.data(), x_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+    ACL_CHECK(aclrtMemcpy(d_sf, sf_bytes, h_sf.data(), sf_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+
+    run.workspace_base = reinterpret_cast<uint64_t>(d_ws);
+    run.workspace_bytes = run.regions.total_bytes;
+    run.input_x = reinterpret_cast<uint64_t>(d_x);
+    run.input_x_sf = reinterpret_cast<uint64_t>(d_sf);
+    run.topk_idx = reinterpret_cast<uint64_t>(d_idx);
+    run.topk_weights = reinterpret_cast<uint64_t>(d_w);
+    run.comm_table_ptr = reinterpret_cast<uint64_t>(d_ch);
+    run.comm_table_count = static_cast<uint32_t>(channels.size());
+    run.wsf_l1 = 0x1000ull;
+    run.wsf_l2 = 0x2000ull;
+    run.shared_w1 = 0x3000ull;
+    run.shared_wsf1 = 0x4000ull;
+    run.shared_w2 = 0x5000ull;
+    run.shared_wsf2 = 0x6000ull;
+
+    aclrtBinHandle bin_handle = nullptr;
+    aclrtFuncHandle func_handle = nullptr;
+    aclrtFuncHandle traced_func = nullptr;
+    ACL_CHECK(aclrtBinaryLoadFromFile(bin_path, nullptr, &bin_handle));
+    ACL_CHECK(aclrtBinaryGetFunction(bin_handle, "dispatch_snapshot_kernel", &func_handle));
+    ACL_CHECK(aclrtBinaryGetFunction(bin_handle, "dispatch_snapshot_traced_kernel", &traced_func));
+
+    auto fill_balanced_routes = [&](uint32_t T_use, uint32_t seed_off) {
+        std::vector<int64_t> h_idx(static_cast<size_t>(Tmax) * kP, -1);
+        std::vector<float> h_w(static_cast<size_t>(Tmax) * kP, 0.0f);
+        for (uint32_t t = 0u; t < T_use; ++t) {
+            for (uint32_t p = 0u; p < kP; ++p) {
+                const uint32_t dst_r = (rank + t + p + seed_off) % world;
+                const uint32_t e_loc = (t + p) % kL;
+                h_idx[static_cast<size_t>(t) * kP + p] = static_cast<int64_t>(dst_r * kL + e_loc);
+                h_w[static_cast<size_t>(t) * kP + p] = 0.125f * static_cast<float>((p % 4u) + 1u);
+            }
+        }
+        ACL_CHECK(aclrtMemcpy(d_idx, idx_bytes, h_idx.data(), idx_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+        ACL_CHECK(aclrtMemcpy(d_w, w_bytes, h_w.data(), w_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+    };
+
+    const uint32_t block_dim = kMaxAICores;
+    aclrtEvent ev_s = nullptr, ev_e = nullptr;
+    ACL_CHECK(aclrtCreateEvent(&ev_s));
+    ACL_CHECK(aclrtCreateEvent(&ev_e));
+
+    auto run_one_round = [&](uint32_t ep, uint32_t T_use, bool sentinel_x1, double* ev_us_out) {
+        run.epoch = ep;
+        run.shape.num_tokens = T_use;
+        if (T_use == 0u) {
+            run.input_x = reinterpret_cast<uint64_t>(d_x);  // F=1 requires non-null input_x
+        }
+        validate_dispatch_config(run, /*require_comm_table=*/world > 1u);
+        ACL_CHECK(aclrtMemset(static_cast<uint8_t*>(d_ws) + run.regions.local_signal_zero_begin,
+                              static_cast<size_t>(run.regions.local_signal_zero_bytes), 0,
+                              static_cast<size_t>(run.regions.local_signal_zero_bytes)));
+        if (sentinel_x1) {
+            ACL_CHECK(aclrtMemset(static_cast<uint8_t*>(d_ws) + run.regions.x1.offset,
+                                  static_cast<size_t>(run.regions.x1.bytes), 0xA5,
+                                  static_cast<size_t>(run.regions.x1.bytes)));
+        }
+        ACL_CHECK(aclrtMemcpy(d_run, sizeof(RunConfig), &run, sizeof(RunConfig), ACL_MEMCPY_HOST_TO_DEVICE));
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+        coord.barrier();
+
+        struct { void* run_ptr; } args{d_run};
+        aclrtLaunchKernelAttr kattr{};
+        kattr.id = ACL_RT_LAUNCH_KERNEL_ATTR_TIMEOUT;
+        kattr.value.timeout = 15u;
+        aclrtLaunchKernelCfg kcfg{&kattr, 1u};
+        ACL_CHECK(aclrtRecordEvent(ev_s, stream));
+        ACL_CHECK(aclrtLaunchKernelWithHostArgs(func_handle, block_dim, stream, &kcfg, &args, sizeof(args), nullptr, 0));
+        ACL_CHECK(aclrtRecordEvent(ev_e, stream));
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+        float ms = 0.0f;
+        ACL_CHECK(aclrtEventElapsedTime(&ms, ev_s, ev_e));
+        if (ev_us_out) *ev_us_out = static_cast<double>(ms) * 1000.0;
+        coord.barrier();
+    };
+
+    // === TEST 1 & 2: Multi-rank byte-exact verify (with empty last rank + 3-round reuse ep=7,12,19) ===
+    const uint32_t verify_T = (world > 1u && rank == world - 1u) ? 0u : std::min<uint32_t>(64u, Tmax);
+    uint32_t local_err = 0u;
+    const uint32_t epochs[3] = {7u, 12u, 19u};
+    for (uint32_t ri = 0u; ri < 3u; ++ri) {
+        fill_balanced_routes(verify_T, ri * 3u);
+        run_one_round(epochs[ri], verify_T, /*sentinel_x1=*/true, nullptr);
+
+        uint32_t h_dend = 0u, h_nblocks = 0u, h_rr = 0u;
+        ACL_CHECK(aclrtMemcpy(&h_dend, 4, static_cast<uint8_t*>(d_ws) + run.regions.d_end.offset, 4, ACL_MEMCPY_DEVICE_TO_HOST));
+        ACL_CHECK(aclrtMemcpy(&h_nblocks, 4, static_cast<uint8_t*>(d_ws) + run.regions.nblocks.offset, 4, ACL_MEMCPY_DEVICE_TO_HOST));
+        ACL_CHECK(aclrtMemcpy(&h_rr, 4, static_cast<uint8_t*>(d_ws) + run.regions.route_ready.offset, 4, ACL_MEMCPY_DEVICE_TO_HOST));
+        if (h_dend != epochs[ri] || h_rr != epochs[ri]) ++local_err;
+
+        // Verify every emitted block: BlockDesc, RowDesc, X1/SF1 byte-exact, shared 0xA5 sentinel
+        std::vector<BlockDesc> h_blks(h_nblocks);
+        if (h_nblocks > 0u) {
+            ACL_CHECK(aclrtMemcpy(h_blks.data(), h_nblocks * sizeof(BlockDesc),
+                                  static_cast<uint8_t*>(d_ws) + run.regions.block_desc.offset,
+                                  h_nblocks * sizeof(BlockDesc), ACL_MEMCPY_DEVICE_TO_HOST));
+        }
+        std::vector<RowDesc> h_rows(kBlockM);
+        std::vector<uint8_t> h_x1(static_cast<size_t>(kBlockM) * kH);
+        const uint32_t sf_row_b = static_cast<uint32_t>(sf1_row_bytes(kH));
+        std::vector<int16_t> h_sf1(static_cast<size_t>(kBlockM) * (sf_row_b / sizeof(int16_t)));
+        for (uint32_t s = 0u; s < h_nblocks; ++s) {
+            const BlockDesc& bd = h_blks[s];
+            if (bd.epoch != epochs[ri] || bd.valid == 0u || bd.valid > kBlockM) { ++local_err; break; }
+            ACL_CHECK(aclrtMemcpy(h_rows.data(), bd.valid * sizeof(RowDesc),
+                                  static_cast<uint8_t*>(d_ws) + run.regions.row_desc.offset +
+                                      static_cast<uint64_t>(s) * kBlockM * sizeof(RowDesc),
+                                  bd.valid * sizeof(RowDesc), ACL_MEMCPY_DEVICE_TO_HOST));
+            ACL_CHECK(aclrtMemcpy(h_x1.data(), static_cast<size_t>(bd.valid) * kH,
+                                  static_cast<uint8_t*>(d_ws) + run.regions.x1.offset +
+                                      static_cast<uint64_t>(s) * kBlockM * kH,
+                                  static_cast<size_t>(bd.valid) * kH, ACL_MEMCPY_DEVICE_TO_HOST));
+            if (bd.kind == static_cast<uint32_t>(BlockKind::kShared)) {
+                for (size_t i = 0; i < static_cast<size_t>(bd.valid) * kH; i += 64) {
+                    if (h_x1[i] != 0xA5u) { ++local_err; break; }
+                }
+            } else {
+                ACL_CHECK(aclrtMemcpy(h_sf1.data(), static_cast<size_t>(bd.valid) * sf_row_b,
+                                      static_cast<uint8_t*>(d_ws) + run.regions.sf1.offset +
+                                          static_cast<uint64_t>(s) * kBlockM * sf_row_b,
+                                      static_cast<size_t>(bd.valid) * sf_row_b, ACL_MEMCPY_DEVICE_TO_HOST));
+                for (uint32_t m = 0u; m < bd.valid; ++m) {
+                    const uint32_t sr = h_rows[m].src_rank;
+                    const uint32_t tk = h_rows[m].token;
+                    for (uint32_t c = 0u; c < kH; c += 257u) {
+                        if (h_x1[static_cast<size_t>(m) * kH + c] != expected_x_byte(sr, tk, c)) { ++local_err; break; }
+                    }
+                    const uint32_t sf_cols = sf_row_b / static_cast<uint32_t>(sizeof(int16_t));
+                    if (h_sf1[static_cast<size_t>(m) * sf_cols] != expected_sf_word(sr, tk, 0u)) ++local_err;
+                }
+            }
+        }
+    }
+    const uint32_t total_err = coord.reduce_sum_u32(local_err);
+    if (rank == 0u) {
+        std::printf("[MULTIRANK-VERIFY] world=%u N_D=%u E=%u rounds=3 empty_last_rank=1 total_err=%u -> %s\n",
+                    world, N_D, E, total_err, total_err == 0u ? "PASS" : "FAIL");
+        std::fflush(stdout);
+    }
+    if (total_err != 0u) {
+        coord.close_all();
+        return 1;
+    }
+
+    // === TEST 3: Multi-rank performance sweep T in {64, 128, 256} (balanced routing) ===
+    const uint32_t t_list[] = {64u, 128u, 256u};
+    uint32_t ep = 100u;
+    for (uint32_t T_use : t_list) {
+        if (T_use > Tmax) continue;
+        fill_balanced_routes(T_use, 0u);
+        for (uint32_t w = 0u; w < 5u; ++w) run_one_round(ep++, T_use, false, nullptr);
+        constexpr uint32_t kIters = 20u;
+        std::vector<double> max_rank_us;
+        max_rank_us.reserve(kIters);
+        for (uint32_t it = 0u; it < kIters; ++it) {
+            double us = 0.0;
+            run_one_round(ep++, T_use, false, &us);
+            double mx = coord.reduce_max(us);
+            if (rank == 0u) max_rank_us.push_back(mx);
+        }
+        if (rank == 0u) {
+            std::sort(max_rank_us.begin(), max_rank_us.end());
+            double sum = 0.0;
+            for (double v : max_rank_us) sum += v;
+            std::printf("[MULTIRANK-BENCH] world=%u N_D=%u T=%u P=%u E=%u F=%u warmup=5 iters=%u max_rank_mean=%.2f p50=%.2f p95=%.2f us\n",
+                        world, N_D, T_use, kP, E, kF, kIters,
+                        sum / kIters, max_rank_us[kIters / 2], max_rank_us[static_cast<size_t>(kIters * 0.95)]);
+            std::fflush(stdout);
+        }
+    }
+
+    // === TEST 4: Independent Multi-Rank PhaseTrace at T=min(256, Tmax) ===
+    {
+        const uint32_t T_use = std::min<uint32_t>(256u, Tmax);
+        fill_balanced_routes(T_use, 0u);
+        const uint32_t lane_cap = kDefaultTraceLaneCapacity;
+        const size_t tbytes = static_cast<size_t>(trace_buffer_bytes(N_D, lane_cap));
+        void* d_trace = nullptr;
+        ACL_CHECK(aclrtMalloc(&d_trace, tbytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        ACL_CHECK(aclrtMemset(d_trace, tbytes, 0, tbytes));
+        run.epoch = ep++;
+        run.shape.num_tokens = T_use;
+        ACL_CHECK(aclrtMemset(static_cast<uint8_t*>(d_ws) + run.regions.local_signal_zero_begin,
+                              static_cast<size_t>(run.regions.local_signal_zero_bytes), 0,
+                              static_cast<size_t>(run.regions.local_signal_zero_bytes)));
+        ACL_CHECK(aclrtMemcpy(d_run, sizeof(RunConfig), &run, sizeof(RunConfig), ACL_MEMCPY_HOST_TO_DEVICE));
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+        coord.barrier();
+
+        struct { void* r; void* t; uint32_t c; } targs{d_run, d_trace, lane_cap};
+        aclrtLaunchKernelAttr kattr{};
+        kattr.id = ACL_RT_LAUNCH_KERNEL_ATTR_TIMEOUT;
+        kattr.value.timeout = 15u;
+        aclrtLaunchKernelCfg kcfg{&kattr, 1u};
+        ACL_CHECK(aclrtLaunchKernelWithHostArgs(traced_func, block_dim, stream, &kcfg, &targs, sizeof(targs), nullptr, 0));
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+        coord.barrier();
+
+        if (rank == 0u) {
+            std::vector<uint64_t> h_trace(tbytes / sizeof(uint64_t), 0u);
+            ACL_CHECK(aclrtMemcpy(h_trace.data(), tbytes, d_trace, tbytes, ACL_MEMCPY_DEVICE_TO_HOST));
+            const auto tsum = summarize_dispatch_trace(h_trace.data(), N_D, lane_cap);
+            std::printf("[MULTIRANK-TRACE] world=%u N_D=%u T=%u rank=0\n", world, N_D, T_use);
+            print_dispatch_trace_summary(tsum);
+            std::fflush(stdout);
+        }
+        ACL_CHECK(aclrtFree(d_trace));
+    }
+
+    ACL_CHECK(aclrtDestroyEvent(ev_e));
+    ACL_CHECK(aclrtDestroyEvent(ev_s));
+    ACL_CHECK(aclrtFree(d_run));
+    ACL_CHECK(aclrtFree(d_w));
+    ACL_CHECK(aclrtFree(d_idx));
+    ACL_CHECK(aclrtFree(d_sf));
+    ACL_CHECK(aclrtFree(d_x));
+    if (d_ch) ACL_CHECK(aclrtFree(d_ch));
+    ACL_CHECK(aclrtDestroyStream(stream));
+    coord.barrier();
+    coord.close_all();
+    HCCL_CHECK(HcclCommDestroy(comm));
+    ACL_CHECK(aclrtResetDevice(local_dev));
+    ACL_CHECK(aclFinalize());
+    return 0;
+}

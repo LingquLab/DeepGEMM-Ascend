@@ -14,6 +14,7 @@
   - `tests/megamoe_pooled/run_dispatch.sh`
   - `tests/megamoe_pooled/dispatch_snapshot.asc`
   - `tests/megamoe_pooled/dispatch_snapshot_host.cpp`
+  - `tests/megamoe_pooled/dispatch_multirank_host.cpp`
 
 ---
 
@@ -59,10 +60,79 @@
 
 ---
 
-## 三、Ascend A5 实机性能测试状态声明（未实测部分明确标记）
+## 三、Ascend A5 实机编译、单卡/多卡（8p / 64p）验证与调优实测结果
 
-- **本地 WSL 环境无 Ascend NPU 与 `bisheng` 编译器**，因此 `dispatch_snapshot.asc` / `dispatch_snapshot_host.cpp` 的 Ascend A5 实机编译、单卡冷/热 L2 带宽扫描（`N_D ∈ {4, 8, 12, 16}`、`K_rows ∈ {1, 2, 4}`）以及 8 卡/64 卡多机通信后端消融（`kMte` vs `kTileXrUrma`）**尚未在 Ascend A5 实机执行**，本文档不包含任何估算的微秒级实测耗时。
-- A5 实机测试命令已固化于 `tests/megamoe_pooled/dispatch_snapshot_host.cpp` 文件头部注释中，接入 A5 环境后可直接编译执行并记录预热次数、正式轮数、冷/热 L2 与耗时分布。
+### 3.1 实机测试环境与构建信息
+- **测试集群**：绿区 EP64 集群 B（跳板机 `7.221.134.132:8120` → 8 台计算节点 `7.248.102.57`–`.64`，每机 8 卡 `Ascend950DT` 98 GB HBM，驱动 `25.1.rc5`）
+- **容器与工具链**：`deepep_test`，CANN `9.3.0.P257`（同时验证 CANN `9.2.1` + TileXR UDMA 头文件编译通过），`bisheng`（clang 15.0.5，`--npu-arch=dav-3510 --cce-aicore-only -O2 -std=c++20`）+ `ld.lld -m aicorelinux`，宿主 `/usr/bin/g++ -O2 -std=c++20`
+- **关键实机适配与修复**（全部限定于 Dispatch 模块与测试宿主，未修改任何 Stage 0 公共头）：
+  1. `dispatch_snapshot.asc` 入口由 `__global__ __aicore__` 修正为 `__global__ __mix__(1, 2)`，配合 AIC 空守卫确保 `bisheng` 生成真 MIX 1:2 ELF（同时含 `.Mix_Kernel_Type_*_mix_aic` 与 `*_mix_aiv`），`blockDim=32` 正确拉起 64 AIV（`sub_block_id ∈ {0, 1}`）。
+  2. `dispatch/config.hpp` 新增 `detail::mul_u64_safe` 32 位拆分乘法溢出检查，避免 LLVM 降级为 CCE AI Core 未定义符号 `__multi3`。
+  3. `dispatch_snapshot_host.cpp` 改用 `aclrtLaunchKernelWithHostArgs`（规避 `aclrtLaunchKernel` 传栈地址引发 `ACL error 507035 / errcode 264`）、支持 `--verify`（6-case 逐字节校验含 `B=1` Mock C 复用）与单进程 `--sweep`（避免反复 `aclrtSetDevice` 15.5 s 初始化开销），并区分 Hot-L2 与 256 MiB flush Cold-L2。
+
+### 3.2 单卡 6-Case 逐字节正确性验证（`7.248.102.58:0`，CANN `9.3.0.P257`）
+独立内核（`dispatch_snapshot.o`）与 TileXR UDMA 编译内核（`dispatch_snapshot_tilexr.o`）均 **6/6 PASS**：
+1. `case1_common_acceptance_T1_E1_P1_F0_B1`（`N_D=1, T=1, P=1, E=1, F=0, B=1, ep=7`）：**PASS**
+2. `case2_main_shape_T256_P6_E6_F1_sentinel`（`N_D=8, T=256, P=6, E=6, F=1, B=32`，含 `0xA5` Shared 零拷贝哨兵）：**PASS**
+3. `case3_shared_F2_zero_copy_sentinel`（`N_D=8, T=128, P=4, E=4, F=2, B=16`，`F=2` 仅 1 组 Shared 块且 `X1/SF1` 零改动）：**PASS**
+4. `case4_tail_T129_and_empty_experts`（`N_D=8, T=129, P=1, E=6, F=1, B=8`，128+1 尾块 + 空专家 + `-1` 跳过）：**PASS**
+5. `case5_multi_round_reuse_ep7_12_19`（`N_D=8, T=130, P=6, E=6, F=1, B=24`，同 workspace 连续 3 轮 `ep=7→12→19` 免清零私有区复用）：**PASS**
+6. `b1_mock_c_slot_reuse`（`B=1`，Mock C AIV 延迟释放 `Free[0]=g`，连续复用 6 块零覆写 `mismatch=0`）：**PASS**
+
+### 3.3 单卡性能基线与调优对比（`7.248.102.58:0`，`H=5120, I=2304, P=6, E=6, F=1`，`warmup=10, iters=30`，无打点独立计时，ACL Event `p50` 单位 `us`）
+
+- **基线（`e297f5f`）**：标量 `LD_DEV`/`ST_DEV` 逐项扫描路由、写 `BlockDesc`/`RowDesc`、复制本地 `inbox_meta`、以及每核标量加载 `RunConfig`。
+- **优化 v1（`c2e6594`）**：`DeviceIO` UB 批量化——① `stage1_scan_routes_ub` 以 `K_tok≤64` 瓦片 MTE2 批量读 `topk_idx`/`topk_weights`、UB 局部专家直方图（原子操作由 `T*P` 降至每瓦片每触及专家 1 次）+ 32 B 对齐 UB 打包 MTE3 突发写 `src_routes`/`expect`/`return_map`；② `copy_local_src_routes_to_inbox` MTE2/MTE3 批量转换；③ `load_local_inbox_meta_batch` + `write_block_and_rows` UB MTE3 突发写 `BlockDesc`/`RowDesc`。
+- **优化 v2（`2610997`）**：在 v1 基础上将 `dispatch_snapshot.asc` 入口 `load_run_config_gm` 改为 AIV MTE2 突发加载（经 L2），消除 96 核同址 DDR 标量读造成的 `148 us` 启动偏斜（`Stage0Reset span` 从 `148.27 us` 降至 `0.17 us`）。
+
+| 配置（`P=6, E=6, F=1`） | 基线 Hot / Cold (`us`) | 优化 v1 Hot / Cold (`us`) | 优化 v2 Hot / Cold (`us`) | 总加速比（Hot / Cold） |
+|---|---|---|---|---|
+| `N_D=4, T=256`（14 块） | 894.72 / 896.41 | 400.45 / 400.35 | **149.96 / 150.44** | **5.97× / 5.96×** |
+| `N_D=8, T=256`（14 块） | 777.73 / 775.08 | 359.65 / 362.93 | **110.86 / 111.01** | **7.02× / 6.98×** |
+| `N_D=12, T=256`（14 块） | 714.02 / 708.71 | 346.94 / 345.24 | **94.07 / 93.84** | **7.59× / 7.55×** |
+| `N_D=16, T=256`（14 块） | 720.42 / 716.32 | 349.23 / 352.05 | **97.34 / 97.52** | **7.40× / 7.35×** |
+| `N_D=8, T=64`（7 块） | 463.10 / 462.18 | 320.66 / 324.04 | **67.57 / 68.22** | **6.85× / 6.77×** |
+| `N_D=8, T=128`（7 块） | 589.73 / 582.41 | 350.64 / 350.06 | **80.14 / 79.64** | **7.36× / 7.31×** |
+| `N_D=8, T=512`（28 块） | 1264.50 / 1263.18 | 407.68 / 410.94 | **158.15 / 158.13** | **8.00× / 7.99×** |
+| `N_D=8, T=1024`（56 块） | 2077.23 / 2080.74 | 522.89 / 523.52 | **275.93 / 276.48** | **7.53× / 7.53×** |
+
+#### 单卡独立 `PhaseTrace` 分阶段对比（`N_D=8`，Hot-L2，仅单独采痕、未计入上表计时）
+| 阶段指标 | `T=256` 基线 (`us`) | `T=256` 优化 v2 (`us`) | `T=1024` 基线 (`us`) | `T=1024` 优化 v2 (`us`) |
+|---|---|---|---|---|
+| `kernel` 总跨度（`DEnd`） | 667.77 | **103.31** | 1936.91 | **266.44** |
+| `Stage0Reset span`（核启动偏斜） | 137.48 | **0.17** | 116.41 | **1.03** |
+| `Stage1RouteScan span` | 245.54 | **25.61**（9.6×） | 1042.83 | **82.63**（12.6×） |
+| `SharedBlockEmit mean`（每块） | 47.24 | **2.12**（22.3×） | 50.39 | **2.29**（22.0×） |
+| `RecvPlanEmit mean`（每块） | 66.26 | **10.66**（6.2×） | 66.14 | **10.56**（6.3×） |
+| `RecvPayloadCopy mean`（每 640 KB 块） | 14.89 | **8.11**（1.8×） | 14.77 | **7.72**（1.9×） |
+| `TTFB: RouteReady / FirstRoutedX` | 386.97 / 573.38 | **31.41 / 75.42** | 1162.64 / 1486.11 | **88.34 / 143.81** |
+
+- **单卡 `N_D` 拐点结论**：`T=256` 下 `N_D=12` 最优（`93.84 us` Cold / `94.07 us` Hot），`N_D=16` 略升至 `97.34 us`（14 块并行度饱和后 barrier 开销微增）；`Hot` 与 `Cold L2` 差异 `< 1 us`（说明主要受限于同步与单块元数据/HBM 顺序流）。
+
+### 3.4 多卡实机验证与调优（8 卡单机 & 64 卡 8 机 EP64，HCCL UBMEM `CommBackend::kMte`）
+
+- **测试宿主**：`tests/megamoe_pooled/dispatch_multirank_host.cpp`（纯 C++ + `-lascendcl -lhccl -lhcomm -lc_sec`，经 `HcclCommMemReg` + `HcclChannelAcquire(COMM_ENGINE_AIV)` + `HcclChannelGetRemoteMems` 获取全 rank UBMEM 远端 VA，配置 `kDispatchInput` / `kAbortControl(kD/kC)` 通道表并调用 `validate_dispatch_config(run, true)`）。
+- **正确性覆盖（8 卡 `R=8, E=48` 于 `7.248.102.58`，64 卡 `R=64, E=384` 于 `7.248.102.57`–`.64`）**：
+  - 均衡跨 rank 路由 + 末 rank 空输入（`T[R-1]=0`）+ 连续 3 轮复用（`ep=7→12→19`，不清空私有区）+ `0xA5` Shared 零拷贝哨兵 + 全量 `BlockDesc`/`RowDesc`/`X1`/`SF1` 跨卡逐字节核对：
+  - **8 卡（`R=8, E=48`）**：`total_err=0 -> PASS`
+  - **64 卡（`R=64, E=384`，8 节点 `NODE_0..7_RC=0`）**：`total_err=0 -> PASS`
+- **多卡通信发送调优（`3464830`）**：
+  - `send_peer_meta`（`kMte`）：由逐行标量 `LD_DEV`/`ST_DEV` + 每专家 `DSB_DDR` 改为 UB 打包 MTE3 突发写远端 UBMEM；
+  - `try_send_peer_payload_row`（`kMte`）：由每行 2 次 `mte_copy_bytes`（每行 2 次 `DSB_DDR` 远端阻塞）改为双槽 ping-pong UB MTE2/MTE3 流水线，并在 `send_peer_chunk_ready` 处按 16 行 batch 统一执行 1 次 `pipe_fence(MTE3→S)` + `DSB_DDR`。
+
+| 拓扑与形状（`N_D=8, P=6, F=1`，`warmup=5, iters=20`，跨卡最大 ACL Event `p50 / p95`） | 多卡基线 `p50 / p95` (`us`) | 发送优化后（`3464830`）`p50 / p95` (`us`) | 加速比 |
+|---|---|---|---|
+| **8 卡单机**（`R=8, E=48, T=64`） | 340.71 / 369.85 | **234.76 / 272.95** | **1.45×** |
+| **8 卡单机**（`R=8, E=48, T=128`） | 579.78 / 615.06 | **358.65 / 368.29** | **1.62×** |
+| **8 卡单机**（`R=8, E=48, T=256`） | 1027.39 / 1058.24 | **569.24 / 605.19** | **1.80×** |
+| **64 卡 8 机**（`R=64, E=384, T=64`） | 2281.69 / 2341.68 | **1909.68 / 1958.54** | **1.19×** |
+| **64 卡 8 机**（`R=64, E=384, T=128`） | 2983.64 / 3058.99 | **2214.62 / 2344.74** | **1.35×** |
+| **64 卡 8 机**（`R=64, E=384, T=256`） | 4336.94 / 4387.40 | **2899.21 / 2958.59** | **1.50×** |
+
+- **多卡独立 `PhaseTrace` 观察（`T=256, N_D=8, rank=0`）**：
+  - 8 卡优化前后：`SendMetaIssue mean` `21.51 → 2.12 us`（**10.1×**），`SendPayloadBatch mean` `49.07 → 21.13 us`（**2.32×**），`FirstRoutedX` TTFB `435.89 → 242.30 us`。
+  - 64 卡优化前后：`SendMetaIssue mean` `10.20 → 2.82 us`（**3.62×**），`SendPayloadBatch span` `2395.18 → 1202.95 us`（**1.99×**），`FirstRoutedX` TTFB `2150.19 → 1779.39 us`。
+  - **未实测项明确声明**：多机 `kTileXrUrma` 运行时通道建链与 `kMte` 实机对比、以及 `N_D=16` 下 64 卡扫描留待下一轮接入 TileXR Bootstrap 宿主后补充，本文档不作估算。
 
 ---
 

@@ -1,0 +1,462 @@
+#pragma once
+
+// Copyright (c) 2026, DeepGEMM Ascend contributors.
+// MegaMoE v2 Dispatch module configuration, private GM layout computation,
+// wire metadata packing, and Host startup validation (MM-001..MM-016).
+
+#include <cstddef>
+#include <cstdint>
+
+#include <deep_gemm/megamoe_pooled/common.hpp>
+
+#ifndef __CCE__
+#include <cstring>
+#include <stdexcept>
+#endif
+
+namespace deep_gemm::megamoe_pooled::dispatch {
+
+// -----------------------------------------------------------------------------
+// Dispatch-internal constants & RunConfig::flags bits
+// -----------------------------------------------------------------------------
+
+// Optional RunConfig::flags bit: allocate dense unique return_id in [0, P*Tmax)
+// instead of default p * Tmax + t, and transmit explicit 16 B wire metadata.
+inline constexpr uint32_t kFlagCompactReturnId = 1u << 0;
+
+// Bit 31 in 8 B default wire metadata marks valid route arrival.
+inline constexpr uint32_t kWireArrivalBit = 1u << 31;
+inline constexpr uint32_t kWireIdxMask = 0x7fffffffu;
+
+// Default payload batch size (rows per chunk_ready signal) for cross-rank push.
+inline constexpr uint32_t kDefaultPayloadBatchRows = 16u;
+
+// Control scalar slots (each isolated to kSignalStrideBytes = 128 B in d_send_staging).
+enum CtrlScalarId : uint32_t {
+    kCtrlNextBlockB = 0u,
+    kCtrlSharedCursor = 1u,
+    kCtrlRoutedCursor = 2u,
+    kCtrlCompactRidCursor = 3u,
+    kCtrlErrorClaimed = 4u,
+    kCtrlPeerAbortSent = 5u,
+    kCtrlTotalRoutedBlocks = 6u,
+    kCtrlTotalSharedBlocks = 7u,
+    kNumCtrlScalars = 8u,
+};
+
+// -----------------------------------------------------------------------------
+// Internal POD structures (Host/Device shared)
+// -----------------------------------------------------------------------------
+
+struct SrcRouteEntry {
+    uint32_t token_topk_idx;  // t * P + p (< 2^31)
+    uint32_t return_id;       // < P * Tmax
+    uint32_t alpha_bits;      // IEEE-754 FP32 bit pattern of topk_weights[t, p]
+    uint32_t reserved;
+};
+static_assert(sizeof(SrcRouteEntry) == 16u);
+
+// 16 B wire metadata used when kFlagCompactReturnId is enabled.
+struct WireRoute16 {
+    uint32_t token_topk_idx;
+    uint32_t return_id;
+    uint32_t alpha_bits;
+    uint32_t epoch;
+};
+static_assert(sizeof(WireRoute16) == 16u);
+
+struct ExpertPlanEntry {
+    uint32_t total_rows;
+    uint32_t num_blocks;
+    uint32_t block_base_idx;  // Starting routed block index [0, total_routed_blocks)
+    uint32_t reserved;
+};
+static_assert(sizeof(ExpertPlanEntry) == 16u);
+
+// -----------------------------------------------------------------------------
+// Wire packing / unpacking helpers
+// -----------------------------------------------------------------------------
+
+__aicore__ constexpr uint64_t pack_barrier_tag(uint32_t epoch, uint32_t phase) {
+    return (static_cast<uint64_t>(epoch) << 32u) | static_cast<uint64_t>(phase);
+}
+
+__aicore__ constexpr uint32_t barrier_tag_epoch(uint64_t tag) {
+    return static_cast<uint32_t>(tag >> 32u);
+}
+
+__aicore__ constexpr uint32_t barrier_tag_phase(uint64_t tag) {
+    return static_cast<uint32_t>(tag & 0xffffffffu);
+}
+
+__aicore__ constexpr uint64_t pack_epoch_count(uint32_t epoch, uint32_t count) {
+    return (static_cast<uint64_t>(epoch) << 32u) | static_cast<uint64_t>(count);
+}
+
+__aicore__ constexpr uint32_t epoch_count_epoch(uint64_t packed) {
+    return static_cast<uint32_t>(packed >> 32u);
+}
+
+__aicore__ constexpr uint32_t epoch_count_value(uint64_t packed) {
+    return static_cast<uint32_t>(packed & 0xffffffffu);
+}
+
+__aicore__ constexpr uint64_t pack_wire_meta_8b(uint32_t token_topk_idx, uint32_t alpha_bits) {
+    return (static_cast<uint64_t>(alpha_bits) << 32u) |
+           static_cast<uint64_t>(kWireArrivalBit | (token_topk_idx & kWireIdxMask));
+}
+
+__aicore__ constexpr void unpack_wire_meta_8b(
+    uint64_t rec, uint32_t& out_token_topk_idx, uint32_t& out_alpha_bits
+) {
+    out_token_topk_idx = static_cast<uint32_t>(rec) & kWireIdxMask;
+    out_alpha_bits = static_cast<uint32_t>(rec >> 32u);
+}
+
+__aicore__ constexpr uint64_t sf1_row_bytes(uint32_t hidden) {
+    return static_cast<uint64_t>(hidden / kMxSfDivisor) * sizeof(int16_t);
+}
+
+__aicore__ constexpr uint64_t row_payload_stride_bytes(uint32_t hidden) {
+    return static_cast<uint64_t>(hidden) + sf1_row_bytes(hidden);
+}
+
+__aicore__ constexpr uint32_t ceil_div_u32(uint32_t a, uint32_t b) {
+    return (a == 0u) ? 0u : (1u + (a - 1u) / b);
+}
+
+__aicore__ constexpr bool is_compact_return_id(const RunConfig& run) {
+    return (run.flags & kFlagCompactReturnId) != 0u;
+}
+
+// -----------------------------------------------------------------------------
+// Private GM sub-layout inside d_send_staging and d_recv_inbox
+// -----------------------------------------------------------------------------
+
+struct DispatchPrivateLayout {
+    bool ok = false;
+    bool compact_return_id = false;
+
+    uint32_t src_slot_cap = 0u;
+    uint32_t recv_slot_cap = 0u;
+    uint32_t payload_batch_rows = kDefaultPayloadBatchRows;
+    uint32_t max_batches_per_src = 0u;
+    uint32_t send_staging_rows = 0u;
+    uint32_t recv_payload_rows_per_src = 0u;
+    uint64_t meta_entry_bytes = 8u;
+    uint64_t row_payload_stride = 0u;
+
+    // Offsets relative to regions.d_send_staging.offset
+    uint64_t barrier_slots_off = 0u;
+    uint64_t ctrl_scalars_off = 0u;
+    uint64_t worker_errors_off = 0u;
+    uint64_t src_expert_count_off = 0u;
+    uint64_t src_expert_routes_off = 0u;
+    uint64_t expert_plan_off = 0u;
+    uint64_t expert_src_prefix_off = 0u;
+    uint64_t send_payload_staging_off = 0u;
+    uint64_t send_staging_total_bytes = 0u;
+
+    // Offsets relative to regions.d_recv_inbox.offset
+    uint64_t inbox_counts_off = 0u;
+    uint64_t inbox_meta_off = 0u;
+    uint64_t inbox_payload_off = 0u;
+    uint64_t inbox_chunk_ready_off = 0u;
+    uint64_t recv_inbox_total_bytes = 0u;
+};
+
+namespace detail {
+
+__aicore__ inline bool alloc_subregion(
+    uint64_t& cursor, uint64_t count, uint64_t elem_bytes, uint64_t& out_off
+) {
+    uint64_t aligned_off = 0u;
+    if (!checked_align_up_u64(cursor, kRegionAlignBytes, aligned_off)) return false;
+    uint64_t bytes = 0u;
+    if (!checked_mul_u64(count, elem_bytes, bytes)) return false;
+    uint64_t next = 0u;
+    if (!checked_add_u64(aligned_off, bytes, next)) return false;
+    out_off = aligned_off;
+    cursor = next;
+    return true;
+}
+
+}  // namespace detail
+
+__aicore__ inline DispatchPrivateLayout compute_private_layout(
+    const ShapeConfig& s,
+    bool compact_return_id = false,
+    uint32_t src_slot_cap_override = 0u,
+    uint32_t recv_slot_cap_override = 0u,
+    uint32_t send_staging_rows_override = 0u,
+    uint32_t payload_batch_rows = kDefaultPayloadBatchRows
+) {
+    DispatchPrivateLayout l{};
+    if (!validate_shape(s) || payload_batch_rows == 0u) return l;
+
+    const uint64_t p_tmax = static_cast<uint64_t>(s.num_topk) * s.num_max_tokens_per_rank;
+    if (p_tmax == 0u || p_tmax >= (uint64_t{1} << 31u)) return l;
+
+    const uint32_t default_cap = static_cast<uint32_t>(p_tmax);
+    l.compact_return_id = compact_return_id;
+    l.src_slot_cap = (src_slot_cap_override > 0u) ? src_slot_cap_override : default_cap;
+    l.recv_slot_cap = (recv_slot_cap_override > 0u) ? recv_slot_cap_override : default_cap;
+    l.payload_batch_rows = payload_batch_rows;
+    l.meta_entry_bytes = compact_return_id ? sizeof(WireRoute16) : sizeof(uint64_t);
+    l.row_payload_stride = row_payload_stride_bytes(s.hidden);
+
+    const uint64_t R = s.num_ranks;
+    const uint64_t E = s.num_experts;
+    const uint64_t L = s.local_experts();
+
+    // Multi-rank push inbox needs per-source payload capacity (at most p_tmax rows from any source).
+    l.recv_payload_rows_per_src = (R > 1u) ? default_cap : 0u;
+    l.max_batches_per_src = (R > 1u) ? ceil_div_u32(l.recv_payload_rows_per_src, payload_batch_rows) : 0u;
+    l.send_staging_rows = (R > 1u) ? send_staging_rows_override : 0u;
+
+    // 1. Sub-regions inside d_send_staging
+    uint64_t c_send = 0u;
+    if (!detail::alloc_subregion(c_send, kMaxAIVCores, kSignalStrideBytes, l.barrier_slots_off)) return l;
+    if (!detail::alloc_subregion(c_send, kNumCtrlScalars, kSignalStrideBytes, l.ctrl_scalars_off)) return l;
+    if (!detail::alloc_subregion(c_send, kMaxAIVCores, kErrorStrideBytes, l.worker_errors_off)) return l;
+    if (!detail::alloc_subregion(c_send, E, sizeof(uint32_t), l.src_expert_count_off)) return l;
+
+    uint64_t e_slots = 0u;
+    if (!checked_mul_u64(E, l.src_slot_cap, e_slots)) return l;
+    if (!detail::alloc_subregion(c_send, e_slots, sizeof(SrcRouteEntry), l.src_expert_routes_off)) return l;
+    if (!detail::alloc_subregion(c_send, L, sizeof(ExpertPlanEntry), l.expert_plan_off)) return l;
+
+    uint64_t l_rp1 = 0u;
+    if (!checked_mul_u64(L, R + 1u, l_rp1)) return l;
+    if (!detail::alloc_subregion(c_send, l_rp1, sizeof(uint32_t), l.expert_src_prefix_off)) return l;
+
+    if (!detail::alloc_subregion(c_send, l.send_staging_rows, l.row_payload_stride, l.send_payload_staging_off)) {
+        return l;
+    }
+    if (!checked_align_up_u64(c_send, kRegionAlignBytes, l.send_staging_total_bytes)) return l;
+
+    // 2. Sub-regions inside d_recv_inbox
+    uint64_t c_recv = 0u;
+    uint64_t r_l = 0u;
+    if (!checked_mul_u64(R, L, r_l)) return l;
+    if (!detail::alloc_subregion(c_recv, r_l, sizeof(uint64_t), l.inbox_counts_off)) return l;
+
+    uint64_t rl_cap = 0u;
+    if (!checked_mul_u64(r_l, l.recv_slot_cap, rl_cap)) return l;
+    if (!detail::alloc_subregion(c_recv, rl_cap, l.meta_entry_bytes, l.inbox_meta_off)) return l;
+
+    uint64_t r_payload_rows = 0u;
+    if (!checked_mul_u64(R, l.recv_payload_rows_per_src, r_payload_rows)) return l;
+    if (!detail::alloc_subregion(c_recv, r_payload_rows, l.row_payload_stride, l.inbox_payload_off)) return l;
+
+    uint64_t r_batches = 0u;
+    if (!checked_mul_u64(R, l.max_batches_per_src, r_batches)) return l;
+    if (!detail::alloc_subregion(c_recv, r_batches, kSignalStrideBytes, l.inbox_chunk_ready_off)) return l;
+
+    if (!checked_align_up_u64(c_recv, kRegionAlignBytes, l.recv_inbox_total_bytes)) return l;
+
+    l.ok = true;
+    return l;
+}
+
+// -----------------------------------------------------------------------------
+// Communication address & bounds helpers (MM-014 explicit payload base)
+// -----------------------------------------------------------------------------
+
+__aicore__ inline bool remote_address(
+    const CommChannelDesc& ch, bool ctrl, uint64_t offset, uint64_t bytes, uint64_t& out_addr
+) {
+    if (ch.explicit_payload_base != 1u || ch.remote_reg_base == 0u) return false;
+    const uint64_t area_off = ctrl ? ch.remote_ctrl_offset : ch.remote_active_offset;
+    const uint64_t area_bytes = ctrl ? ch.remote_ctrl_bytes : ch.remote_active_bytes;
+    uint64_t area_end = 0u;
+    if (!checked_add_u64(area_off, area_bytes, area_end) || area_end > ch.remote_reg_bytes) return false;
+    uint64_t rel_end = 0u;
+    if (!checked_add_u64(offset, bytes, rel_end) || rel_end > area_bytes) return false;
+    uint64_t reg_off = 0u;
+    if (!checked_add_u64(area_off, offset, reg_off)) return false;
+    return checked_add_u64(ch.remote_reg_base, reg_off, out_addr);
+}
+
+__aicore__ inline bool registered_source(const CommChannelDesc& ch, uint64_t addr, uint64_t bytes) {
+    if (bytes == 0u) return true;
+    if (ch.local_reg_base == 0u || addr < ch.local_reg_base) return false;
+    uint64_t end = 0u;
+    uint64_t reg_end = 0u;
+    if (!checked_add_u64(addr, bytes, end)) return false;
+    if (!checked_add_u64(ch.local_reg_base, ch.local_reg_bytes, reg_end)) return false;
+    return end <= reg_end;
+}
+
+__aicore__ inline const CommChannelDesc* find_dispatch_channel(
+    const RunConfig& run, CommDirection dir, uint32_t peer_rank
+) {
+    if (run.comm_channels_ptr == 0u || run.num_comm_channels == 0u) return nullptr;
+    const auto* channels = reinterpret_cast<const CommChannelDesc*>(static_cast<uintptr_t>(run.comm_channels_ptr));
+    for (uint32_t i = 0u; i < run.num_comm_channels; ++i) {
+        const auto& c = channels[i];
+        if (c.owner_pool == static_cast<uint32_t>(PoolId::kD) &&
+            c.direction == static_cast<uint32_t>(dir) &&
+            c.peer_rank == peer_rank) {
+            return &c;
+        }
+    }
+    return nullptr;
+}
+
+// -----------------------------------------------------------------------------
+// Host startup validation & private-region reset helper
+// -----------------------------------------------------------------------------
+
+#ifndef __CCE__
+
+inline PoolPrivateSizes recommended_dispatch_private_sizes(
+    const ShapeConfig& shape,
+    bool compact_return_id = false,
+    uint32_t src_slot_cap = 0u,
+    uint32_t recv_slot_cap = 0u,
+    uint32_t send_staging_rows = 0u,
+    uint32_t payload_batch_rows = kDefaultPayloadBatchRows
+) {
+    PoolPrivateSizes priv{};
+    const auto layout = compute_private_layout(
+        shape, compact_return_id, src_slot_cap, recv_slot_cap, send_staging_rows, payload_batch_rows);
+    if (layout.ok) {
+        priv.d_send_staging_bytes = layout.send_staging_total_bytes;
+        priv.d_recv_inbox_bytes = layout.recv_inbox_total_bytes;
+    }
+    return priv;
+}
+
+inline void reset_dispatch_private_host(void* workspace_base, const RegionTable& rt) {
+    if (workspace_base == nullptr) return;
+    auto* base = static_cast<uint8_t*>(workspace_base);
+    if (rt.d_send_staging.bytes > 0u) {
+        std::memset(base + rt.d_send_staging.offset, 0, static_cast<size_t>(rt.d_send_staging.bytes));
+    }
+    if (rt.d_recv_inbox.bytes > 0u) {
+        std::memset(base + rt.d_recv_inbox.offset, 0, static_cast<size_t>(rt.d_recv_inbox.bytes));
+    }
+}
+
+inline void validate_dispatch_config(
+    const RunConfig& run,
+    bool require_comm_table = true,
+    uint32_t src_slot_cap = 0u,
+    uint32_t recv_slot_cap = 0u,
+    uint32_t send_staging_rows = 0u,
+    uint32_t payload_batch_rows = kDefaultPayloadBatchRows
+) {
+    validate_run_config(run, require_comm_table);
+
+    const uint32_t d_workers = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kD)];
+    if (d_workers == 0u || d_workers > kMaxAIVCores) {
+        throw std::invalid_argument("Dispatch requires pool_size[kD] in [1, 64]");
+    }
+
+    const auto& s = run.shape;
+    if (s.num_tokens > 0u) {
+        if (run.input_x == 0u || run.input_x_sf == 0u || run.topk_idx == 0u || run.topk_weights == 0u) {
+            throw std::invalid_argument("Dispatch input pointers must be non-null when num_tokens > 0");
+        }
+        uint64_t end = 0u;
+        if (!checked_add_u64(run.input_x, static_cast<uint64_t>(s.num_tokens) * s.hidden, end) ||
+            !checked_add_u64(run.input_x_sf, static_cast<uint64_t>(s.num_tokens) * sf1_row_bytes(s.hidden), end) ||
+            !checked_add_u64(run.topk_idx, static_cast<uint64_t>(s.num_tokens) * s.num_topk * sizeof(int64_t), end) ||
+            !checked_add_u64(run.topk_weights, static_cast<uint64_t>(s.num_tokens) * s.num_topk * sizeof(float), end)) {
+            throw std::invalid_argument("Dispatch input pointer range overflow");
+        }
+    }
+
+    const auto layout = compute_private_layout(
+        s, is_compact_return_id(run), src_slot_cap, recv_slot_cap, send_staging_rows, payload_batch_rows);
+    if (!layout.ok) {
+        throw std::invalid_argument("Dispatch private layout overflow");
+    }
+    if (run.regions.d_send_staging.bytes < layout.send_staging_total_bytes ||
+        run.regions.d_recv_inbox.bytes < layout.recv_inbox_total_bytes) {
+        throw std::invalid_argument("Dispatch d_send_staging or d_recv_inbox smaller than required");
+    }
+
+    if (!require_comm_table || s.num_ranks <= 1u) return;
+
+    const auto* channels = reinterpret_cast<const CommChannelDesc*>(static_cast<uintptr_t>(run.comm_channels_ptr));
+    for (uint32_t peer = 0u; peer < s.num_ranks; ++peer) {
+        if (peer == s.rank) continue;
+
+        const CommChannelDesc* data_ch = nullptr;
+        const CommChannelDesc* abort_ch = nullptr;
+        for (uint32_t i = 0u; i < run.num_comm_channels; ++i) {
+            const auto& c = channels[i];
+            if (c.owner_pool != static_cast<uint32_t>(PoolId::kD) || c.peer_rank != peer) continue;
+            if (c.direction == static_cast<uint32_t>(CommDirection::kDispatchInput)) {
+                if (data_ch != nullptr) throw std::invalid_argument("Dispatch duplicate peer data channel");
+                data_ch = &c;
+            } else if (c.direction == static_cast<uint32_t>(CommDirection::kAbortControl)) {
+                if (abort_ch != nullptr) throw std::invalid_argument("Dispatch duplicate peer abort channel");
+                abort_ch = &c;
+            }
+        }
+        if (data_ch == nullptr) throw std::invalid_argument("Dispatch missing peer data channel");
+        if (data_ch->backend > static_cast<uint32_t>(CommBackend::kTileXrUrma)) {
+            throw std::invalid_argument("Dispatch unsupported data backend");
+        }
+        if (data_ch->owner_worker_id >= d_workers) {
+            throw std::invalid_argument("Dispatch data channel owner_worker_id out of range");
+        }
+        uint64_t addr = 0u;
+        if (!remote_address(*data_ch, false, 0u, layout.recv_inbox_total_bytes, addr)) {
+            throw std::invalid_argument("Dispatch remote inbox bounds invalid");
+        }
+        if (comm_backend_uses_qp(data_ch->backend)) {
+            if (data_ch->channel_handle == 0u || data_ch->queue_depth == 0u) {
+                throw std::invalid_argument("Dispatch QP channel missing handle or depth");
+            }
+            const bool staging_reg = registered_source(
+                *data_ch,
+                run.workspace_base + run.regions.d_send_staging.offset,
+                layout.send_staging_total_bytes);
+            if (!staging_reg) {
+                throw std::invalid_argument("Dispatch d_send_staging not registered for QP backend");
+            }
+            if (s.num_tokens > 0u) {
+                const bool x_reg =
+                    registered_source(*data_ch, run.input_x, static_cast<uint64_t>(s.num_tokens) * s.hidden) &&
+                    registered_source(*data_ch, run.input_x_sf,
+                                      static_cast<uint64_t>(s.num_tokens) * sf1_row_bytes(s.hidden));
+                if (!x_reg && layout.send_staging_rows == 0u) {
+                    throw std::invalid_argument(
+                        "Dispatch input_x/input_x_sf not registered and send_payload_staging is empty (MM-014)");
+                }
+            }
+        }
+
+        if (abort_ch != nullptr) {
+            if (abort_ch->backend > static_cast<uint32_t>(CommBackend::kTileXrUrma)) {
+                throw std::invalid_argument("Dispatch unsupported abort backend");
+            }
+            if (abort_ch->owner_worker_id >= d_workers) {
+                throw std::invalid_argument("Dispatch abort channel owner_worker_id out of range");
+            }
+            if (!remote_address(*abort_ch, true, static_cast<uint64_t>(s.rank) * kSignalStrideBytes, 4u, addr)) {
+                throw std::invalid_argument("Dispatch abort channel remote PeerAbort bounds invalid");
+            }
+            if (comm_backend_uses_qp(abort_ch->backend)) {
+                if (abort_ch->channel_handle == 0u || abort_ch->queue_depth == 0u) {
+                    throw std::invalid_argument("Dispatch abort QP missing handle or depth");
+                }
+                if (comm_backend_uses_qp(data_ch->backend) &&
+                    abort_ch->device_id == data_ch->device_id &&
+                    abort_ch->domain_id == data_ch->domain_id &&
+                    (abort_ch->physical_sq_id == data_ch->physical_sq_id ||
+                     abort_ch->physical_cq_id == data_ch->physical_cq_id)) {
+                    throw std::invalid_argument("Dispatch abort QP must not share SQ/CQ with data QP");
+                }
+            }
+        }
+    }
+}
+
+#endif  // !__CCE__
+
+}  // namespace deep_gemm::megamoe_pooled::dispatch

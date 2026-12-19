@@ -1,0 +1,885 @@
+#pragma once
+
+// Copyright (c) 2026, DeepGEMM Ascend contributors.
+// MegaMoE v2 Dispatch pool core state machine (Host/Device shared via IO policy).
+// Implements Stage 0..4, 64-bit topk_idx validation, default & compact return_id,
+// shared zero-copy (MM-012), ExpertBlockCount (MM-016), optional stats (MM-010),
+// non-blocking Send/Recv/Shared cooperative loop (MM-013), and PeerAbort Scheme A (MM-006).
+
+#include <cstdint>
+
+#include <deep_gemm/megamoe_pooled/dispatch/config.hpp>
+
+namespace deep_gemm::megamoe_pooled::dispatch {
+
+template <typename IO>
+class Engine {
+public:
+    __aicore__ Engine(const RunConfig& run, uint32_t local_id, uint32_t pool_size, IO& io)
+        : run_(run),
+          local_id_(local_id),
+          pool_size_(pool_size),
+          io_(io),
+          compact_rid_(is_compact_return_id(run)) {}
+
+    __aicore__ void run() {
+        if (pool_size_ == 0u || local_id_ >= pool_size_) return;
+
+        layout_ = compute_private_layout(
+            run_.shape, compact_rid_,
+            io_.src_slot_cap_override(),
+            io_.recv_slot_cap_override(),
+            io_.send_staging_rows_override(),
+            io_.payload_batch_rows());
+        if (!layout_.ok ||
+            run_.regions.d_send_staging.bytes < layout_.send_staging_total_bytes ||
+            run_.regions.d_recv_inbox.bytes < layout_.recv_inbox_total_bytes) {
+            fail(ErrorCode::kInsufficientCapacity, ObjectKind::kNone, 0u,
+                 static_cast<uint32_t>(layout_.send_staging_total_bytes),
+                 static_cast<uint32_t>(run_.regions.d_send_staging.bytes));
+            handle_abort_and_exit();
+            return;
+        }
+
+        // Stage 0: Reset per-epoch private state in d_send_staging (not zeroed by host reset).
+        stage0_reset_private();
+        if (!pool_barrier(1u)) {
+            handle_abort_and_exit();
+            return;
+        }
+
+        // Stage 1: Parallel 64-bit route scan, Expect/ReturnMap, source bucketing.
+        stage1_scan_routes();
+        if (!pool_barrier(2u)) {
+            handle_abort_and_exit();
+            return;
+        }
+        if (has_local_error_ || io_.stopped()) {
+            handle_abort_and_exit();
+            return;
+        }
+        if (local_id_ == 0u) {
+            io_.publish_route_ready(run_.epoch);
+        }
+
+        // Stage 1b: Prioritize shared blocks with zero-copy (MM-012) while respecting small B.
+        const uint32_t total_shared_blocks =
+            (run_.shape.num_shared_experts > 0u && run_.shape.num_tokens > 0u)
+                ? ceil_div_u32(run_.shape.num_tokens, kBlockM)
+                : 0u;
+        const uint32_t early_shared_cap = compute_early_shared_cap(total_shared_blocks);
+        if (early_shared_cap > 0u) {
+            if (!stage1b_emit_early_shared(early_shared_cap)) {
+                handle_abort_and_exit();
+                return;
+            }
+        }
+
+        // Stage 2: Exchange counts & wire metadata, publish ExpertBlockCount[0..L-1] & optional stats.
+        if (!stage2_exchange_metadata_and_counts()) {
+            handle_abort_and_exit();
+            return;
+        }
+        if (!pool_barrier(3u)) {
+            handle_abort_and_exit();
+            return;
+        }
+        if (has_local_error_ || io_.stopped()) {
+            handle_abort_and_exit();
+            return;
+        }
+
+        if (local_id_ == 0u) {
+            finalize_routed_block_plan(total_shared_blocks, early_shared_cap);
+        }
+        if (!pool_barrier(4u)) {
+            handle_abort_and_exit();
+            return;
+        }
+        if (has_local_error_ || io_.stopped()) {
+            handle_abort_and_exit();
+            return;
+        }
+
+        // Stage 3: Non-blocking cooperative Send / Recv-Emit / Remaining-Shared loop.
+        if (!stage3_cooperative_loop(total_shared_blocks)) {
+            handle_abort_and_exit();
+            return;
+        }
+
+        // Stage 4: Drain all outgoing send queues, finalize nblocks & publish DEnd.
+        if (!stage4_drain_and_finish()) {
+            handle_abort_and_exit();
+            return;
+        }
+    }
+
+private:
+    struct PendingBlock {
+        bool active = false;
+        bool is_shared = false;
+        bool plan_published = false;
+        uint32_t b = 0u;
+        uint32_t s = 0u;
+        uint32_t g = 0u;
+        uint32_t expert = kNone;
+        uint32_t first = 0u;
+        uint32_t valid = 0u;
+
+        // Per-row decoded metadata for routed block payload phase
+        uint32_t row_src[kBlockM]{};
+        uint32_t row_token[kBlockM]{};
+        uint32_t row_payload_seq[kBlockM]{};
+    };
+
+    struct SendCursor {
+        bool done = false;
+        uint32_t peer_step = 0u;  // 0 .. R-2 (skipping self)
+        uint32_t peer_rank = 0u;
+        bool peer_initialized = false;
+        uint32_t e_local = 0u;
+        uint32_t row_in_expert = 0u;
+        uint32_t src_row_seq = 0u;
+        uint32_t batch_id = 0u;
+        uint32_t rows_in_batch = 0u;
+        uint32_t cur_expert_count = 0u;
+    };
+
+    __aicore__ uint32_t compute_early_shared_cap(uint32_t total_shared_blocks) const {
+        if (total_shared_blocks == 0u) return 0u;
+        const uint32_t B = run_.shape.num_block_slots;
+        if (B >= total_shared_blocks) {
+            // When B is large enough to hold all shared blocks without wrapping,
+            // leave room for routed if B == total_shared_blocks and B > 1?
+            // If B == 1, emitting 1 shared block still frees immediately when C runs,
+            // and Send never blocks on Free. For B >= total_shared_blocks, emit all.
+            return total_shared_blocks;
+        }
+        const uint32_t half = B / 2u;
+        return half > 0u ? half : 1u;
+    }
+
+    __aicore__ void fail(
+        ErrorCode code, ObjectKind obj_kind, uint32_t obj_id, uint32_t expected, uint32_t observed
+    ) {
+        has_local_error_ = true;
+        ErrorRecord rec{};
+        rec.epoch = run_.epoch;
+        rec.code = static_cast<uint32_t>(code);
+        rec.object_kind = static_cast<uint32_t>(obj_kind);
+        rec.object_id = obj_id;
+        rec.expected = expected;
+        rec.observed = observed;
+        rec.origin_rank = run_.shape.rank;
+        rec.origin_pool = static_cast<uint32_t>(PoolId::kD);
+        io_.record_worker_error(layout_, local_id_, rec);
+        if (io_.atomic_add_ctrl(layout_, kCtrlErrorClaimed, 1u) == 0u) {
+            io_.publish_error_and_abort(rec);
+        }
+    }
+
+    __aicore__ bool pool_barrier(uint32_t phase) {
+        io_.barrier_ddr();
+        io_.store_barrier_tag(layout_, local_id_, pack_barrier_tag(run_.epoch, phase));
+        for (;;) {
+            if (io_.stopped()) return false;
+            io_.poll_send_queues();
+            if (io_.transport_error() != 0u) {
+                fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, local_id_, 0u, io_.transport_error());
+                return false;
+            }
+            bool all_arrived = true;
+            for (uint32_t w = 0u; w < pool_size_; ++w) {
+                const uint64_t tag = io_.load_barrier_tag(layout_, w);
+                if (barrier_tag_epoch(tag) != run_.epoch || barrier_tag_phase(tag) < phase) {
+                    all_arrived = false;
+                    break;
+                }
+            }
+            if (all_arrived) {
+                io_.barrier_ddr();
+                return true;
+            }
+            io_.backoff();
+        }
+    }
+
+    __aicore__ void handle_abort_and_exit() {
+        // MM-006 Scheme A: Before DEnd, D broadcasts PeerAbort[r]=epoch for local aborts.
+        if (run_.shape.num_ranks > 1u && io_.local_abort_active()) {
+            io_.broadcast_peer_abort(run_.epoch);
+        }
+        // Best-effort bounded drain of any in-flight D queues; never forge Ready/DEnd.
+        io_.drain_on_abort();
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 0: Reset per-epoch private state
+    // -------------------------------------------------------------------------
+
+    __aicore__ void stage0_reset_private() {
+        io_.clear_worker_error(layout_, local_id_);
+
+        const uint32_t E = run_.shape.num_experts;
+        const uint32_t e_begin = (E * local_id_) / pool_size_;
+        const uint32_t e_end = (E * (local_id_ + 1u)) / pool_size_;
+        for (uint32_t e = e_begin; e < e_end; ++e) {
+            io_.store_src_expert_count(layout_, e, 0u);
+        }
+
+        if (local_id_ == 0u) {
+            for (uint32_t c = 0u; c < kNumCtrlScalars; ++c) {
+                io_.store_ctrl(layout_, static_cast<CtrlScalarId>(c), 0u);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 1: 64-bit route scan, Expect/ReturnMap, source bucketing
+    // -------------------------------------------------------------------------
+
+    __aicore__ void stage1_scan_routes() {
+        const uint32_t T = run_.shape.num_tokens;
+        if (T == 0u) return;
+
+        const uint32_t Tmax = run_.shape.num_max_tokens_per_rank;
+        const uint32_t P = run_.shape.num_topk;
+        const uint32_t E = run_.shape.num_experts;
+        const uint64_t max_rids = static_cast<uint64_t>(P) * Tmax;
+
+        const uint32_t t_begin = (T * local_id_) / pool_size_;
+        const uint32_t t_end = (T * (local_id_ + 1u)) / pool_size_;
+
+        for (uint32_t t = t_begin; t < t_end; ++t) {
+            if (io_.stopped()) return;
+            uint32_t mask = 0u;
+            for (uint32_t p = 0u; p < P; ++p) {
+                const uint64_t flat_tp = static_cast<uint64_t>(t) * P + p;
+                const int64_t e = io_.load_topk_idx(flat_tp);
+                if (e == -1) {
+                    // MUST NOT read topk_weights[t, p] when e == -1.
+                    io_.store_return_map(flat_tp, kNone);
+                    continue;
+                }
+                if (e < 0 || static_cast<uint64_t>(e) >= static_cast<uint64_t>(E)) {
+                    fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kNone,
+                         static_cast<uint32_t>(flat_tp), E, static_cast<uint32_t>(e));
+                    return;
+                }
+
+                mask |= (uint32_t{1} << p);  // Safe for p in [0, 31]
+
+                uint32_t rid = 0u;
+                if (compact_rid_) {
+                    rid = io_.atomic_add_ctrl(layout_, kCtrlCompactRidCursor, 1u);
+                } else {
+                    rid = p * Tmax + t;
+                }
+                if (static_cast<uint64_t>(rid) >= max_rids) {
+                    fail(ErrorCode::kInsufficientCapacity, ObjectKind::kReturnSlot,
+                         static_cast<uint32_t>(flat_tp), static_cast<uint32_t>(max_rids), rid);
+                    return;
+                }
+                io_.store_return_map(flat_tp, rid);
+
+                const uint32_t alpha_bits = io_.load_topk_weight_bits(flat_tp);
+                const uint32_t exp_u32 = static_cast<uint32_t>(e);
+                const uint32_t slot = io_.atomic_add_src_expert_count(layout_, exp_u32, 1u);
+                if (slot >= layout_.src_slot_cap) {
+                    fail(ErrorCode::kInsufficientCapacity, ObjectKind::kNone,
+                         exp_u32, layout_.src_slot_cap, slot + 1u);
+                    return;
+                }
+                const SrcRouteEntry entry{static_cast<uint32_t>(flat_tp), rid, alpha_bits, 0u};
+                io_.store_src_route(layout_, exp_u32, slot, entry);
+            }
+            io_.store_expect(t, mask);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 1b: Early zero-copy shared block emission (MM-012)
+    // -------------------------------------------------------------------------
+
+    __aicore__ bool emit_shared_block_blocking_free(uint32_t shared_idx, uint32_t b) {
+        const uint32_t B = run_.shape.num_block_slots;
+        const uint32_t s = block_slot(b, B);
+        const uint32_t g = block_gen(b, B);
+        const uint32_t first = shared_idx * kBlockM;
+        const uint32_t rem = run_.shape.num_tokens - first;
+        const uint32_t valid = rem < kBlockM ? rem : kBlockM;
+
+        // Wait for Free[s] == g - 1 (always immediately true for early_shared_cap <= B).
+        while (!io_.acquire_block_free(s, g - 1u)) {
+            if (io_.stopped()) return false;
+            io_.backoff();
+        }
+        emit_shared_block_payload(b, s, g, first, valid);
+        return true;
+    }
+
+    __aicore__ void emit_shared_block_payload(
+        uint32_t b, uint32_t s, uint32_t g, uint32_t first, uint32_t valid
+    ) {
+        BlockDesc desc{};
+        desc.epoch = run_.epoch;
+        desc.b = b;
+        desc.kind = static_cast<uint32_t>(BlockKind::kShared);
+        desc.expert = kNone;
+        desc.first = first;
+        desc.valid = valid;
+
+        RowDesc rows[kBlockM];
+        for (uint32_t m = 0u; m < valid; ++m) {
+            rows[m].src_rank = run_.shape.rank;
+            rows[m].token = first + m;
+            rows[m].topk_pos = kNone;
+            rows[m].return_id = kNone;
+            rows[m].alpha = 1.0f;
+        }
+        io_.write_block_and_rows(s, desc, rows, valid);
+        io_.publish_plan_ready(s, g);
+        // MM-012: Shared blocks skip X1/SF1 copy completely and publish XReady directly.
+        io_.publish_x_ready(s, g);
+    }
+
+    __aicore__ bool stage1b_emit_early_shared(uint32_t early_shared_cap) {
+        for (uint32_t s_idx = local_id_; s_idx < early_shared_cap; s_idx += pool_size_) {
+            if (io_.stopped()) return false;
+            const uint32_t b = io_.atomic_add_ctrl(layout_, kCtrlNextBlockB, 1u);
+            if (!emit_shared_block_blocking_free(s_idx, b)) return false;
+        }
+        return true;
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 2: Cross-rank metadata & count exchange, ExpertBlockCount, stats
+    // -------------------------------------------------------------------------
+
+    __aicore__ bool stage2_exchange_metadata_and_counts() {
+        const uint32_t R = run_.shape.num_ranks;
+        const uint32_t r = run_.shape.rank;
+        const uint32_t L = run_.shape.local_experts();
+
+        // 2a-1: Self-rank (dst == r) local metadata & counts split across all workers.
+        for (uint32_t e_local = local_id_; e_local < L; e_local += pool_size_) {
+            if (io_.stopped()) return false;
+            const uint32_t e_global = r * L + e_local;
+            const uint32_t cnt = io_.load_src_expert_count(layout_, e_global);
+            if (cnt > layout_.recv_slot_cap) {
+                fail(ErrorCode::kInsufficientCapacity, ObjectKind::kNone,
+                     e_local, layout_.recv_slot_cap, cnt);
+                return false;
+            }
+            for (uint32_t k = 0u; k < cnt; ++k) {
+                const SrcRouteEntry entry = io_.load_src_route(layout_, e_global, k);
+                io_.store_local_inbox_meta(layout_, e_local, r, k, entry, run_.epoch);
+            }
+            io_.barrier_ddr();
+            io_.store_local_inbox_count(layout_, r, e_local, pack_epoch_count(run_.epoch, cnt));
+        }
+
+        // 2a-2: Remote ranks (dst != r) driven strictly by channel owner_worker_id (MM-009).
+        if (R > 1u) {
+            for (uint32_t step = 0u; step + 1u < R; ++step) {
+                if (io_.stopped()) return false;
+                const uint32_t peer = (r + 1u + step) % R;
+                if (!io_.owns_dispatch_peer(peer)) continue;
+
+                for (uint32_t e_local = 0u; e_local < L; ++e_local) {
+                    if (io_.stopped()) return false;
+                    const uint32_t e_global = peer * L + e_local;
+                    const uint32_t cnt = io_.load_src_expert_count(layout_, e_global);
+                    if (cnt > layout_.recv_slot_cap) {
+                        fail(ErrorCode::kInsufficientCapacity, ObjectKind::kNone,
+                             e_global, layout_.recv_slot_cap, cnt);
+                        return false;
+                    }
+                    if (cnt > 0u) {
+                        if (!io_.send_peer_meta(layout_, peer, e_local, e_global, cnt, run_.epoch)) {
+                            if (!io_.stopped()) {
+                                fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue,
+                                     peer, 0u, io_.transport_error());
+                            }
+                            return false;
+                        }
+                    }
+                    if (!io_.send_peer_count(layout_, peer, e_local, pack_epoch_count(run_.epoch, cnt))) {
+                        if (!io_.stopped()) {
+                            fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue,
+                                 peer, 0u, io_.transport_error());
+                        }
+                        return false;
+                    }
+                }
+                io_.flush_peer_send(peer);
+            }
+        }
+
+        // 2b: Wait for all R source counts for each local expert owned by this worker,
+        // publish ExpertBlockCount[e_local] (MM-016), and write optional stats (MM-010).
+        for (uint32_t e_local = local_id_; e_local < L; e_local += pool_size_) {
+            uint32_t prefix = 0u;
+            io_.store_expert_src_prefix(layout_, e_local, 0u, 0u);
+            for (uint32_t src = 0u; src < R; ++src) {
+                uint64_t packed = 0u;
+                for (;;) {
+                    if (io_.stopped()) return false;
+                    io_.poll_send_queues();
+                    if (io_.transport_error() != 0u) {
+                        fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue,
+                             local_id_, 0u, io_.transport_error());
+                        return false;
+                    }
+                    packed = io_.load_local_inbox_count(layout_, src, e_local);
+                    if (epoch_count_epoch(packed) == run_.epoch) {
+                        io_.barrier_ddr();
+                        break;
+                    }
+                    io_.backoff();
+                }
+
+                const uint32_t cnt = epoch_count_value(packed);
+                if (cnt > layout_.recv_slot_cap) {
+                    fail(ErrorCode::kInsufficientCapacity, ObjectKind::kNone,
+                         e_local, layout_.recv_slot_cap, cnt);
+                    return false;
+                }
+                prefix += cnt;
+                io_.store_expert_src_prefix(layout_, e_local, src + 1u, prefix);
+
+                if (run_.expert_recv_stats != 0u) {
+                    io_.store_expert_recv_stat(src, e_local, cnt);
+                }
+            }
+
+            const uint32_t total_rows = prefix;
+            const uint32_t num_blocks = ceil_div_u32(total_rows, kBlockM);
+            const ExpertPlanEntry plan{total_rows, num_blocks, 0u, 0u};
+            io_.store_expert_plan(layout_, e_local, plan);
+
+            // MM-016: Immediately publish ExpertBlockCount[e_local] (including 0 for empty experts).
+            io_.publish_expert_block_count(e_local, num_blocks, run_.epoch);
+
+            // MM-010: Optional cumulative routed recv stats (added exactly once per epoch).
+            if (run_.cumulative_local_expert_recv_stats != 0u) {
+                io_.add_cumulative_recv_stat(e_local, static_cast<int32_t>(total_rows));
+            }
+        }
+        return true;
+    }
+
+    __aicore__ void finalize_routed_block_plan(uint32_t total_shared_blocks, uint32_t early_shared_cap) {
+        const uint32_t L = run_.shape.local_experts();
+        uint32_t running_blocks = 0u;
+        for (uint32_t e_local = 0u; e_local < L; ++e_local) {
+            ExpertPlanEntry p = io_.load_expert_plan(layout_, e_local);
+            p.block_base_idx = running_blocks;
+            io_.store_expert_plan(layout_, e_local, p);
+            running_blocks += p.num_blocks;
+        }
+        io_.store_ctrl(layout_, kCtrlTotalRoutedBlocks, running_blocks);
+        io_.store_ctrl(layout_, kCtrlTotalSharedBlocks, total_shared_blocks);
+        io_.store_ctrl(layout_, kCtrlSharedCursor, early_shared_cap);
+        io_.store_ctrl(layout_, kCtrlRoutedCursor, 0u);
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 3: Non-blocking cooperative Send / Recv-Emit / Remaining-Shared
+    // -------------------------------------------------------------------------
+
+    __aicore__ bool step_send_nonblocking(SendCursor& sc) {
+        if (sc.done) return false;
+        const uint32_t R = run_.shape.num_ranks;
+        if (R <= 1u) {
+            sc.done = true;
+            return false;
+        }
+        const uint32_t r = run_.shape.rank;
+        const uint32_t L = run_.shape.local_experts();
+
+        while (sc.peer_step + 1u < R) {
+            if (!sc.peer_initialized) {
+                sc.peer_rank = (r + 1u + sc.peer_step) % R;
+                if (!io_.owns_dispatch_peer(sc.peer_rank) || !io_.peer_uses_push_payload(sc.peer_rank)) {
+                    ++sc.peer_step;
+                    continue;
+                }
+                sc.peer_initialized = true;
+                sc.e_local = 0u;
+                sc.row_in_expert = 0u;
+                sc.src_row_seq = 0u;
+                sc.batch_id = 0u;
+                sc.rows_in_batch = 0u;
+                sc.cur_expert_count =
+                    (L > 0u) ? io_.load_src_expert_count(layout_, sc.peer_rank * L) : 0u;
+            }
+
+            // Advance past empty experts for this peer
+            while (sc.e_local < L && sc.row_in_expert >= sc.cur_expert_count) {
+                ++sc.e_local;
+                sc.row_in_expert = 0u;
+                if (sc.e_local < L) {
+                    sc.cur_expert_count = io_.load_src_expert_count(layout_, sc.peer_rank * L + sc.e_local);
+                }
+            }
+
+            if (sc.e_local >= L) {
+                // Flush trailing partial batch chunk_ready if any rows were sent in current batch.
+                if (sc.rows_in_batch > 0u) {
+                    if (!io_.send_peer_chunk_ready(layout_, sc.peer_rank, sc.batch_id, run_.epoch)) {
+                        if (io_.transport_error() != 0u) {
+                            fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue,
+                                 sc.peer_rank, 0u, io_.transport_error());
+                        }
+                        return false;
+                    }
+                    io_.flush_peer_send(sc.peer_rank);
+                    ++sc.batch_id;
+                    sc.rows_in_batch = 0u;
+                }
+                ++sc.peer_step;
+                sc.peer_initialized = false;
+                return true;
+            }
+
+            // Push up to one payload batch (never waiting on local Free[s]!).
+            bool made_progress = false;
+            while (sc.e_local < L && sc.rows_in_batch < layout_.payload_batch_rows) {
+                while (sc.e_local < L && sc.row_in_expert >= sc.cur_expert_count) {
+                    ++sc.e_local;
+                    sc.row_in_expert = 0u;
+                    if (sc.e_local < L) {
+                        sc.cur_expert_count =
+                            io_.load_src_expert_count(layout_, sc.peer_rank * L + sc.e_local);
+                    }
+                }
+                if (sc.e_local >= L) break;
+
+                const uint32_t e_global = sc.peer_rank * L + sc.e_local;
+                const SrcRouteEntry entry = io_.load_src_route(layout_, e_global, sc.row_in_expert);
+                const uint32_t token = entry.token_topk_idx / run_.shape.num_topk;
+                if (!io_.try_send_peer_payload_row(layout_, sc.peer_rank, token, sc.src_row_seq)) {
+                    if (io_.transport_error() != 0u) {
+                        fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue,
+                             sc.peer_rank, 0u, io_.transport_error());
+                    }
+                    return made_progress;
+                }
+                ++sc.row_in_expert;
+                ++sc.src_row_seq;
+                ++sc.rows_in_batch;
+                made_progress = true;
+            }
+
+            if (sc.rows_in_batch == layout_.payload_batch_rows || sc.e_local >= L) {
+                if (sc.rows_in_batch > 0u) {
+                    if (!io_.send_peer_chunk_ready(layout_, sc.peer_rank, sc.batch_id, run_.epoch)) {
+                        if (io_.transport_error() != 0u) {
+                            fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue,
+                                 sc.peer_rank, 0u, io_.transport_error());
+                        }
+                        return made_progress;
+                    }
+                    io_.flush_peer_send(sc.peer_rank);
+                    ++sc.batch_id;
+                    sc.rows_in_batch = 0u;
+                }
+                if (sc.e_local >= L) {
+                    ++sc.peer_step;
+                    sc.peer_initialized = false;
+                }
+                return true;
+            }
+            return made_progress;
+        }
+
+        sc.done = true;
+        return false;
+    }
+
+    __aicore__ bool locate_routed_task(
+        uint32_t routed_idx, uint32_t& out_e_local, uint32_t& out_first, uint32_t& out_valid
+    ) {
+        const uint32_t L = run_.shape.local_experts();
+        for (uint32_t e_local = 0u; e_local < L; ++e_local) {
+            const ExpertPlanEntry p = io_.load_expert_plan(layout_, e_local);
+            if (routed_idx >= p.block_base_idx && routed_idx < p.block_base_idx + p.num_blocks) {
+                const uint32_t local_blk = routed_idx - p.block_base_idx;
+                out_e_local = e_local;
+                out_first = local_blk * kBlockM;
+                const uint32_t rem = p.total_rows - out_first;
+                out_valid = rem < kBlockM ? rem : kBlockM;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    __aicore__ uint32_t src_expert_payload_base(uint32_t src_rank, uint32_t e_local) {
+        uint32_t base = 0u;
+        for (uint32_t prev = 0u; prev < e_local; ++prev) {
+            const uint64_t packed = io_.load_local_inbox_count(layout_, src_rank, prev);
+            base += epoch_count_value(packed);
+        }
+        return base;
+    }
+
+    __aicore__ bool claim_next_emit_task(
+        PendingBlock& pb, uint32_t total_shared_blocks, uint32_t total_routed_blocks,
+        bool& prefer_shared, bool& no_more_emit_work
+    ) {
+        const uint32_t B = run_.shape.num_block_slots;
+        for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
+            const bool try_shared = (attempt == 0u) ? prefer_shared : !prefer_shared;
+            if (try_shared) {
+                if (io_.load_ctrl(layout_, kCtrlSharedCursor) < total_shared_blocks) {
+                    const uint32_t s_idx = io_.atomic_add_ctrl(layout_, kCtrlSharedCursor, 1u);
+                    if (s_idx < total_shared_blocks) {
+                        const uint32_t b = io_.atomic_add_ctrl(layout_, kCtrlNextBlockB, 1u);
+                        const uint32_t first = s_idx * kBlockM;
+                        const uint32_t rem = run_.shape.num_tokens - first;
+                        pb.active = true;
+                        pb.is_shared = true;
+                        pb.plan_published = false;
+                        pb.b = b;
+                        pb.s = block_slot(b, B);
+                        pb.g = block_gen(b, B);
+                        pb.expert = kNone;
+                        pb.first = first;
+                        pb.valid = rem < kBlockM ? rem : kBlockM;
+                        prefer_shared = false;
+                        return true;
+                    }
+                }
+            } else {
+                if (io_.load_ctrl(layout_, kCtrlRoutedCursor) < total_routed_blocks) {
+                    const uint32_t r_idx = io_.atomic_add_ctrl(layout_, kCtrlRoutedCursor, 1u);
+                    if (r_idx < total_routed_blocks) {
+                        uint32_t e_local = 0u, first = 0u, valid = 0u;
+                        if (!locate_routed_task(r_idx, e_local, first, valid)) {
+                            fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock,
+                                 r_idx, total_routed_blocks, r_idx);
+                            return false;
+                        }
+                        const uint32_t b = io_.atomic_add_ctrl(layout_, kCtrlNextBlockB, 1u);
+                        pb.active = true;
+                        pb.is_shared = false;
+                        pb.plan_published = false;
+                        pb.b = b;
+                        pb.s = block_slot(b, B);
+                        pb.g = block_gen(b, B);
+                        pb.expert = e_local;
+                        pb.first = first;
+                        pb.valid = valid;
+                        prefer_shared = true;
+                        return true;
+                    }
+                }
+            }
+        }
+        no_more_emit_work = true;
+        return false;
+    }
+
+    __aicore__ bool step_emit_nonblocking(PendingBlock& pb) {
+        if (!pb.active) return false;
+
+        // Shared block: non-blocking Free check -> Block/Row -> PlanReady -> XReady (zero-copy).
+        if (pb.is_shared) {
+            if (!io_.acquire_block_free(pb.s, pb.g - 1u)) return false;
+            emit_shared_block_payload(pb.b, pb.s, pb.g, pb.first, pb.valid);
+            pb.active = false;
+            return true;
+        }
+
+        // Routed block Phase A: wait for Free[s]==g-1, decode metadata, emit Block/Row & PlanReady.
+        if (!pb.plan_published) {
+            if (!io_.acquire_block_free(pb.s, pb.g - 1u)) return false;
+
+            const uint32_t R = run_.shape.num_ranks;
+            const uint32_t P = run_.shape.num_topk;
+            const uint32_t Tmax = run_.shape.num_max_tokens_per_rank;
+            const uint64_t max_rids = static_cast<uint64_t>(P) * Tmax;
+
+            BlockDesc desc{};
+            desc.epoch = run_.epoch;
+            desc.b = pb.b;
+            desc.kind = static_cast<uint32_t>(BlockKind::kRouted);
+            desc.expert = pb.expert;
+            desc.first = pb.first;
+            desc.valid = pb.valid;
+
+            RowDesc rows[kBlockM];
+            uint32_t cur_src = 0u;
+            uint32_t cur_src_begin = 0u;
+            uint32_t cur_src_end = io_.load_expert_src_prefix(layout_, pb.expert, 1u);
+            uint32_t cur_src_payload_base = 0u;
+            bool cur_src_base_valid = false;
+
+            for (uint32_t m = 0u; m < pb.valid; ++m) {
+                const uint32_t exp_row = pb.first + m;
+                while (cur_src < R && exp_row >= cur_src_end) {
+                    ++cur_src;
+                    cur_src_begin = cur_src_end;
+                    cur_src_end = (cur_src < R) ? io_.load_expert_src_prefix(layout_, pb.expert, cur_src + 1u)
+                                                : cur_src_end;
+                    cur_src_base_valid = false;
+                }
+                if (cur_src >= R) {
+                    fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, pb.b, R, cur_src);
+                    return false;
+                }
+                if (!cur_src_base_valid) {
+                    cur_src_payload_base =
+                        (cur_src != run_.shape.rank && io_.src_uses_push_payload(cur_src))
+                            ? src_expert_payload_base(cur_src, pb.expert)
+                            : 0u;
+                    cur_src_base_valid = true;
+                }
+
+                const uint32_t local_idx = exp_row - cur_src_begin;
+                SrcRouteEntry decoded{};
+                if (!io_.load_local_inbox_meta(layout_, pb.expert, cur_src, local_idx,
+                                               Tmax, P, run_.epoch, decoded)) {
+                    fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock,
+                         pb.b, run_.epoch, local_idx);
+                    return false;
+                }
+
+                const uint32_t token = decoded.token_topk_idx / P;
+                const uint32_t topk_pos = decoded.token_topk_idx % P;
+                // MM-011: Validate remote token strictly against Tmax, NEVER local T[r]!
+                if (token >= Tmax || topk_pos >= P || static_cast<uint64_t>(decoded.return_id) >= max_rids) {
+                    fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock,
+                         pb.b, Tmax, token);
+                    return false;
+                }
+
+                rows[m].src_rank = cur_src;
+                rows[m].token = token;
+                rows[m].topk_pos = topk_pos;
+                rows[m].return_id = decoded.return_id;
+                rows[m].alpha = bits_to_float(decoded.alpha_bits);
+
+                pb.row_src[m] = cur_src;
+                pb.row_token[m] = token;
+                pb.row_payload_seq[m] = cur_src_payload_base + local_idx;
+            }
+
+            io_.write_block_and_rows(pb.s, desc, rows, pb.valid);
+            io_.publish_plan_ready(pb.s, pb.g);
+            pb.plan_published = true;
+            // Fall through immediately to check if payload is already ready!
+        }
+
+        // Routed block Phase B: check payload chunk readiness (non-blocking) -> copy X1/SF1 -> XReady.
+        for (uint32_t m = 0u; m < pb.valid; ++m) {
+            const uint32_t src = pb.row_src[m];
+            if (src != run_.shape.rank && io_.src_uses_push_payload(src)) {
+                const uint32_t batch_id = pb.row_payload_seq[m] / layout_.payload_batch_rows;
+                if (!io_.acquire_inbox_chunk_ready(layout_, src, batch_id, run_.epoch)) {
+                    return false;  // Yield back to cooperative loop so Send progresses!
+                }
+            }
+        }
+
+        io_.copy_routed_block_payload(layout_, pb.s, pb.valid, pb.row_src, pb.row_token, pb.row_payload_seq);
+        io_.publish_x_ready(pb.s, pb.g);
+        pb.active = false;
+        return true;
+    }
+
+    __aicore__ bool stage3_cooperative_loop(uint32_t total_shared_blocks) {
+        const uint32_t total_routed_blocks = io_.load_ctrl(layout_, kCtrlTotalRoutedBlocks);
+
+        SendCursor send_cursor{};
+        PendingBlock pending{};
+        bool prefer_shared = false;  // Prioritize routed after Stage 1b early shared
+        bool no_more_emit_work = false;
+
+        while (!send_cursor.done || pending.active || !no_more_emit_work) {
+            if (has_local_error_ || io_.stopped()) return false;
+
+            bool progressed = false;
+
+            // 1. Send ALWAYS runs unconditionally (never blocked on local Free[s]!).
+            if (!send_cursor.done) {
+                progressed |= step_send_nonblocking(send_cursor);
+                if (has_local_error_) return false;
+            }
+
+            // 2. Poll outgoing CQ completions.
+            io_.poll_send_queues();
+            if (io_.transport_error() != 0u) {
+                fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue,
+                     local_id_, 0u, io_.transport_error());
+                return false;
+            }
+
+            // 3. Claim / advance local emit task non-blockingly.
+            if (!pending.active && !no_more_emit_work) {
+                if (claim_next_emit_task(pending, total_shared_blocks, total_routed_blocks,
+                                         prefer_shared, no_more_emit_work)) {
+                    progressed = true;
+                }
+                if (has_local_error_) return false;
+            }
+            if (pending.active) {
+                progressed |= step_emit_nonblocking(pending);
+                if (has_local_error_) return false;
+            }
+
+            if (!progressed) {
+                io_.backoff();
+            }
+        }
+        return true;
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 4: Drain outgoing send queues, publish nblocks & DEnd
+    // -------------------------------------------------------------------------
+
+    __aicore__ bool stage4_drain_and_finish() {
+        while (!io_.all_send_queues_drained()) {
+            if (io_.stopped()) return false;
+            io_.poll_send_queues();
+            if (io_.transport_error() != 0u) {
+                fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue,
+                     local_id_, 0u, io_.transport_error());
+                return false;
+            }
+            io_.backoff();
+        }
+
+        if (!pool_barrier(5u)) return false;
+        if (has_local_error_ || io_.stopped()) return false;
+
+        if (local_id_ == 0u) {
+            const uint32_t total_blocks =
+                io_.load_ctrl(layout_, kCtrlTotalRoutedBlocks) +
+                io_.load_ctrl(layout_, kCtrlTotalSharedBlocks);
+            io_.publish_nblocks_and_d_end(total_blocks, run_.epoch);
+        }
+        return true;
+    }
+
+    __aicore__ static float bits_to_float(uint32_t bits) {
+        union {
+            uint32_t u;
+            float f;
+        } conv{bits};
+        return conv.f;
+    }
+
+    const RunConfig& run_;
+    uint32_t local_id_;
+    uint32_t pool_size_;
+    IO& io_;
+    bool compact_rid_ = false;
+    bool has_local_error_ = false;
+    DispatchPrivateLayout layout_{};
+};
+
+}  // namespace deep_gemm::megamoe_pooled::dispatch

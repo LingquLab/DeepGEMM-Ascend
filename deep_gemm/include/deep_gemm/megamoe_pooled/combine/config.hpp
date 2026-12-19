@@ -158,14 +158,14 @@ __aicore__ inline bool completion_span(uint32_t tail, uint32_t committed,
     delta = (entry % depth + depth - tail % depth) % depth + 1u;
     return delta <= committed - tail;
 }
-__aicore__ inline bool registered_source(const CommChannelDesc& c, uint64_t address, uint64_t bytes) {
+__aicore__ inline bool registered_source(__gm__ const CommChannelDesc& c, uint64_t address, uint64_t bytes) {
     uint64_t end = 0, base = 0;
     return contains(c.local_reg_bytes, c.local_src_offset, c.local_src_bytes) &&
         checked_add_u64(c.local_reg_base, c.local_reg_bytes, end) &&
         checked_add_u64(c.local_reg_base, c.local_src_offset, base) &&
         address >= base && contains(c.local_src_bytes, address - base, bytes);
 }
-__aicore__ inline bool remote_address(const CommChannelDesc& c, bool control,
+__aicore__ inline bool remote_address(__gm__ const CommChannelDesc& c, bool control,
                                      uint64_t off, uint64_t bytes, uint64_t& address) {
     const uint64_t active = control ? c.remote_ctrl_offset : c.remote_active_offset;
     const uint64_t size = control ? c.remote_ctrl_bytes : c.remote_active_bytes;

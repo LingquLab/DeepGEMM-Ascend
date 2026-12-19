@@ -30,7 +30,7 @@ struct Queue {
     __aicore__ explicit Queue(uint32_t ub_offset)
         : scratch(reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(ub_offset))) {}
 
-    __aicore__ bool bind(const CommChannelDesc& desc) {
+    __aicore__ bool bind(__gm__ const CommChannelDesc& desc) {
         auto* channel = reinterpret_cast<__gm__ tilexr::TileXRChannel*>(desc.channel_handle);
         if (!channel || channel->peer != desc.peer_rank) {
             error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
@@ -94,7 +94,7 @@ struct Queue {
         staged = 0;
     }
 
-    __aicore__ bool write(const CommChannelDesc& desc, uint64_t src, uint64_t dst,
+    __aicore__ bool write(__gm__ const CommChannelDesc& desc, uint64_t src, uint64_t dst,
                           uint32_t bytes, uint64_t& sequence) {
         if (error || !bind(desc)) return false;
         if (staged == kBatch) flush();

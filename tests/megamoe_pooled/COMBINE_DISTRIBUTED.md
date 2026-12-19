@@ -12,8 +12,15 @@ bootstrap 地址，机器编号各不相同。
 ## 构建
 
 目标为 Ascend A5 / `dav-3510`、CANN 9.3.0、同版本 TileXR 头文件与
-`libtile-comm.so`。接口依据 TileXR main `f7508411`。使用原生 C++ Host 和
+`libtile-comm.so`。推荐包含 PR279 的 TileXR main，已核对的版本为 `2fc73dd7`。
+使用原生 C++ Host 和
 Python 3 标准库启动器，不需要 Torch、DeepGEMM Python 扩展或 MPI。
+
+TileXR 源码目录和 SDK 安装目录可以不同。核心 SDK 的构建与安装步骤参见
+[PR #1 运行指南的环境准备部分](https://github.com/LingquLab/DeepGEMM-Ascend/blob/aa54e1ea9abbe0ece756c8f3a3229f33424b1dfb/docs/megamoe/README.md#1-准备匹配的源码与环境)。
+本 Runner 只需要其中的核心 SDK，不需要为它构建旧 MegaMoE 的 Python 扩展。
+`TILEXR_PREFIX` 应指向包含 `include/tilexr/` 和 `lib64/libtile-comm.so` 的安装目录，
+仅有 TileXR 源码目录不能代替已构建 SDK。两端使用匹配的安装头文件和动态库。
 
 在每台机器上加载 CANN 环境并构建：
 
@@ -67,6 +74,11 @@ python3 tests/megamoe_pooled/run_combine_distributed.py \
 EP24 使用 `--nnodes 3`，三端分别设置 `--node-rank 0/1/2`；其他规模依此类推。
 所有参与设备应可用于该测试。不同测试选择不同的端口或 `--domain`，TileXR 实际
 监听端口为 `master-port + domain`，两者之和必须不超过 65535。
+
+跨机 URMA 需要各节点自己的 RootInfo。默认配置可用时直接沿用；否则使用平台已有
+生成器在实验目录生成每机文件，并通过 `TILEXR_UDMA_ROOTINFO_PATH` 指定，参见
+上述 PR #1 指南的设备与网络准备部分。各机的 device/local_id/EID 必须对应本机，
+启动器会继承这些 SDK 环境变量。
 
 ## Case 参数与校验
 

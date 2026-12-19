@@ -13,7 +13,7 @@ untracked v1 drafts. Commit and normally push to `codex/megamoe-pooled-combine`.
   routes and reverse return mapping, preloaded Block/Row/Z and final D/G signals,
   BF16/FP32/RMS reference and checks. Counts and capacities use the public layout.
 - `combine_distributed_host.cpp`: one native ACL process per NPU. Reuse TileXR
-  main `f7508411` shared-QP domain and owned registered peer memory, reserving
+  main shared-QP domain and owned registered peer memory, reserving
   its public flag prefix explicitly. Same-host mapped MTE and cross-host URMA
   descriptors use actual registry/UDMA metadata. Send workers have private data
   QPs; S0 has another abort QP. Use the supported 32-QP profile independent of
@@ -66,3 +66,9 @@ Host syntax with real TileXR headers plus temporary ACL declarations pass.
 The scoped code received simplification, main-agent review and independent
 read-only review with no blocking findings. Target CANN build-only is the next
 validation step after the candidate is committed and pushed; no NPU run is claimed.
+
+PR #1's final guide additionally confirms separate SDK source/build/install
+directories, core-SDK-only dependency and per-node RootInfo. Public Host/UDMA
+headers used for implementation at `f7508411` are unchanged in current main
+`2fc73dd7` (PR279), which removes unused QP bind/unbind loader dependencies.
+The new runner guide now links these setup requirements explicitly.

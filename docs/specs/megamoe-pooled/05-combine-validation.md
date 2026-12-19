@@ -243,3 +243,14 @@ and the existing Combine/common ABI regressions. The native Host translation
 unit passed strict syntax checking against TileXR main headers with temporary
 ACL declarations. This last check is not a target CANN compile or link proof.
 No multi-host NPU result or performance claim follows from these offline checks.
+
+Green build-only evidence for candidate `e0d2509` on POD3 `.61`: the actual toolkit
+is CANN 9.2.0 at `/usr/local/Ascend/cann-9.2.0`, with a matching installed TileXR
+header/library pair at `/home/cyj/combine32-compare/install`. Native Host compile
+and link passed (executable SHA256
+`51ee2c12189004ae117cc21452c352ffc134534b54982e2f5e11d230b1d41116`).
+Device compilation reported generic-reference/GM-reference mismatches. The
+follow-up retains GM-qualified descriptor references in address/queue helpers,
+and copies the immutable launch POD into a local object before entering the
+standard const-reference pool API. This preserves the public ABI; target rebuild
+is required to confirm the fix. No kernel was launched by this build-only check.

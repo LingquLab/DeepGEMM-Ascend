@@ -384,27 +384,34 @@ int main(int argc, char** argv) {
     for (uint32_t peer = 0u; peer < world; ++peer) {
         if (peer == rank) continue;
         CommChannelDesc d{};
-        d.peer_rank = peer;
-        d.direction = static_cast<uint32_t>(CommDirection::kDispatchInput);
-        d.backend = static_cast<uint32_t>(CommBackend::kMte);
         d.owner_pool = static_cast<uint32_t>(PoolId::kD);
+        d.backend = static_cast<uint32_t>(CommBackend::kMte);
+        d.direction = static_cast<uint32_t>(CommDirection::kDispatchInput);
+        d.peer_rank = peer;
         d.owner_worker_id = peer % N_D;
-        d.remote_base = peer_ws[peer];
-        d.remote_bytes = run.regions.total_bytes;
+        d.remote_reg_base = peer_ws[peer];
+        d.remote_reg_bytes = run.regions.total_bytes;
+        d.remote_active_offset = run.regions.d_recv_inbox.offset;
+        d.remote_active_bytes = run.regions.d_recv_inbox.bytes;
+        d.explicit_payload_base = 1u;
         channels.push_back(d);
 
         CommChannelDesc ad{};
-        ad.peer_rank = peer;
-        ad.direction = static_cast<uint32_t>(CommDirection::kAbortControl);
-        ad.backend = static_cast<uint32_t>(CommBackend::kMte);
         ad.owner_pool = static_cast<uint32_t>(PoolId::kD);
-        ad.owner_worker_id = 0u;
-        ad.remote_abort_ptr = peer_ws[peer] + run.regions.peer_abort.offset +
-                              static_cast<uint64_t>(rank) * kSignalStrideBytes;
+        ad.backend = static_cast<uint32_t>(CommBackend::kMte);
+        ad.direction = static_cast<uint32_t>(CommDirection::kAbortControl);
+        ad.peer_rank = peer;
+        ad.owner_worker_id = peer % N_D;
+        ad.remote_reg_base = peer_ws[peer];
+        ad.remote_reg_bytes = run.regions.total_bytes;
+        ad.remote_ctrl_offset = run.regions.peer_abort.offset;
+        ad.remote_ctrl_bytes = run.regions.peer_abort.bytes;
+        ad.explicit_payload_base = 1u;
         channels.push_back(ad);
 
         CommChannelDesc ac = ad;
         ac.owner_pool = static_cast<uint32_t>(PoolId::kC);
+        ac.owner_worker_id = 0u;
         channels.push_back(ac);
     }
 
@@ -443,8 +450,8 @@ int main(int argc, char** argv) {
     run.input_x_sf = reinterpret_cast<uint64_t>(d_sf);
     run.topk_idx = reinterpret_cast<uint64_t>(d_idx);
     run.topk_weights = reinterpret_cast<uint64_t>(d_w);
-    run.comm_table_ptr = reinterpret_cast<uint64_t>(d_ch);
-    run.comm_table_count = static_cast<uint32_t>(channels.size());
+    run.comm_channels_ptr = reinterpret_cast<uint64_t>(d_ch);
+    run.num_comm_channels = static_cast<uint32_t>(channels.size());
     run.wsf_l1 = 0x1000ull;
     run.wsf_l2 = 0x2000ull;
     run.shared_w1 = 0x3000ull;
@@ -485,7 +492,9 @@ int main(int argc, char** argv) {
         if (T_use == 0u) {
             run.input_x = reinterpret_cast<uint64_t>(d_x);  // F=1 requires non-null input_x
         }
+        run.comm_channels_ptr = reinterpret_cast<uint64_t>(channels.data());
         validate_dispatch_config(run, /*require_comm_table=*/world > 1u);
+        run.comm_channels_ptr = reinterpret_cast<uint64_t>(d_ch);
         ACL_CHECK(aclrtMemset(static_cast<uint8_t*>(d_ws) + run.regions.local_signal_zero_begin,
                               static_cast<size_t>(run.regions.local_signal_zero_bytes), 0,
                               static_cast<size_t>(run.regions.local_signal_zero_bytes)));

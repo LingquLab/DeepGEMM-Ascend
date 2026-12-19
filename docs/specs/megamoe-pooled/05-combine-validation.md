@@ -213,9 +213,10 @@ B=1 overwrite, interrupted calls and global writable/retired handshakes, includi
 CEnd-to-global-retirement abort ownership with the common-entry maintainer.
 
 No kernel latency, throughput, cache hit rate or speedup has been measured.
-The Send MTE change still needs target compilation, event reuse and visibility
-validation, and comparison of the original 4 KiB synchronous path with full-row
-ping/pong under identical Shapes, routes and warmup/timing conditions.
+The EP16 fixture result below covers target compilation and mixed MTE/URMA
+correctness for its stated case. Further event-reuse/visibility stress and
+comparison of the original 4 KiB synchronous path with full-row ping/pong under
+identical Shapes, routes and warmup/timing conditions remain unmeasured.
 
 ## Independent multi-host Host Runner
 
@@ -281,4 +282,40 @@ addresses, checks full metadata consistency for peer aliases, and rejects shared
 control memory between distinct queues. Common queue-ownership validation is
 unchanged. Offline coverage accepts distinct zero-number queues, preserves peer
 aliases and still rejects cross-worker SQ sharing and inconsistent backing.
-The repaired runner requires another target build and EP16 run.
+
+### EP16 target correctness: PASS (2026-12-19)
+
+Tested code revision: `30734fba0783ca100ed870a3d8d99407ce8a6bc3` on
+`codex/megamoe-pooled-combine`. Both POD3 hosts rebuilt the exact source snapshot
+with CANN 9.2.0 and the matching installed TileXR SDK. Both produced identical
+artifacts:
+
+| Artifact | Bytes | SHA256 |
+|---|---:|---|
+| `combine.o` | 60240 | `440106ccff57711592faa0db9c2fc829673a89fae6f112fbf271194bae80c313` |
+| `combine_distributed_host` | 82008 | `c5e7a7aeb452dc52a3c8384ac5973e4da6479398bae3a069945b5df1ca578dd0` |
+
+Case: two hosts × eight NPUs, BF16 output, T=8 per rank, P=6, H=5120,
+no shared expert or RMS, 16 C AIVs (8 Send + 8 Reduce), two epochs. Each
+host's devices 0–7 were idle immediately before launch. Bootstrap used
+`7.248.102.61:29819`, domain 0, with each host's own default RootInfo.
+
+Both launchers returned 0. Ranks 0–7 on `.61` and 8–15 on `.62` each emitted
+one matching final PASS marker and two ROUND_PASS markers: 16/16 ranks,
+32/32 rank-rounds. There were no native failure markers or cleanup errors,
+and no owned rank processes remained. Native verification checked Return
+(including unused poison slots), Y and guards, Ready, Free, per-worker
+completion signals, CEnd and the absence of Abort, over real same-host MTE
+and cross-host URMA routes. This confirms the repaired Host queue identities
+are accepted without relaxing queue ownership validation.
+
+Logs retained on the respective target hosts:
+
+- `.61`: `/home/cyj/combine-ep16-correctness-30734fba0783-8c5253f4c29b/node0-20261219T095956Z-nawe60zs`
+- `.62`: `/home/cyj/combine-ep16-correctness-30734fba0783-8c5253f4c29b/node1-20261219T095956Z-7gkgn1fv`
+
+Each directory contains `launch.json`, `result.json` and eight `rank_*.log`
+files; its parent contains `receipt.json`, `launcher.log` and
+`ep16-node-summary.json`. This is one functional fixture, not a performance
+measurement or coverage of FP32/RMS/shared experts, dynamic ring refill,
+concurrent GMM producers, network failure recovery or other EP sizes.

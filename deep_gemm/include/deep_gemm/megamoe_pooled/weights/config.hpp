@@ -15,6 +15,7 @@ inline constexpr uint32_t kCmdIdle = 0u;
 inline constexpr uint32_t kCmdExpand = 1u;
 inline constexpr uint32_t kCmdFinish = 2u;
 inline constexpr uint32_t kCmdAbort = 3u;
+inline constexpr uint32_t kCmdExpandAndFinish = 4u;
 
 inline constexpr uint32_t kDefaultMaxChunkK32 = 4u;  // K128 -> 192 KiB double-buffered UB
 
@@ -82,6 +83,12 @@ __aicore__ inline __gm__ WorkerDoneSlot* worker_done_slot_ptr(
     return region_ptr<WorkerDoneSlot>(
         ws_base, w_priv, (1ull + static_cast<uint64_t>(worker_id)) * kSignalStrideBytes
     );
+}
+
+// Dedicated 128 B isolated atomic arrival counter (reuses slot 0 of WorkerDoneSlot array,
+// which worker 0 never writes as a peer completion slot; isolated from CoordinatorSlot).
+__aicore__ inline __gm__ uint32_t* barrier_done_count_ptr(uint64_t ws_base, const RegionEntry& w_priv) {
+    return &worker_done_slot_ptr(ws_base, w_priv, 0u)->done_step;
 }
 
 __aicore__ inline __gm__ WorkerErrorSlot* worker_error_slot_ptr(

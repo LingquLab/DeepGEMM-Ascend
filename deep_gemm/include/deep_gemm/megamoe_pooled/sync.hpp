@@ -111,6 +111,9 @@ struct DeviceMemOps {
     __aicore__ static __forceinline__ void store64(__gm__ uint64_t* ptr, uint64_t value) {
         asc_store_dev(ptr, value);
     }
+    __aicore__ static __forceinline__ uint32_t atomic_add32(__gm__ uint32_t* ptr, uint32_t value) {
+        return asc_atomic_add(ptr, value);
+    }
     __aicore__ static __forceinline__ void barrier_ddr() {
         asc_sync_data_barrier(DSB_DDR);
     }

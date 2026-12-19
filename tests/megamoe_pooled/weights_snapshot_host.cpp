@@ -315,75 +315,87 @@ int run_functional_case(aclrtFuncHandle fn, aclrtStream stream, const CaseSpec& 
 
 int run_perf_bench(aclrtFuncHandle fn, aclrtStream stream, const char* label,
                    uint32_t L, uint32_t workers, uint32_t H, uint32_t I,
-                   bool dual_domain, uint32_t warmup, uint32_t iters) {
-    RunConfig cfg{};
-    cfg.protocol_version = kProtocolVersion;
-    cfg.epoch = 7u;
-    cfg.shape.num_ranks = 1u;
-    cfg.shape.rank = 0u;
-    cfg.shape.num_experts = L;
-    cfg.shape.num_shared_experts = 0u;
-    cfg.shape.num_tokens = 1u;
-    cfg.shape.num_max_tokens_per_rank = 1u;
-    cfg.shape.num_topk = 1u;
-    cfg.shape.hidden = H;
-    cfg.shape.intermediate_hidden = I;
-    cfg.shape.num_block_slots = 1u;
-    cfg.pool_map = make_aiv0_distinct_aic_pool_map(workers, dual_domain);
-    cfg.timeout_cycles = 2'000'000'000ull;
+                   bool dual_domain, uint32_t num_sets, uint32_t warmup, uint32_t iters) {
+    RunConfig base_cfg{};
+    base_cfg.protocol_version = kProtocolVersion;
+    base_cfg.epoch = 7u;
+    base_cfg.shape.num_ranks = 1u;
+    base_cfg.shape.rank = 0u;
+    base_cfg.shape.num_experts = L;
+    base_cfg.shape.num_shared_experts = 0u;
+    base_cfg.shape.num_tokens = 1u;
+    base_cfg.shape.num_max_tokens_per_rank = 1u;
+    base_cfg.shape.num_topk = 1u;
+    base_cfg.shape.hidden = H;
+    base_cfg.shape.intermediate_hidden = I;
+    base_cfg.shape.num_block_slots = 1u;
+    base_cfg.pool_map = make_aiv0_distinct_aic_pool_map(workers, dual_domain);
+    base_cfg.timeout_cycles = 2'000'000'000ull;
 
     PoolPrivateSizes priv{};
     priv.w_private_bytes = required_w_private_bytes(workers, true);
-    if (!build_region_table(cfg.shape, priv, cfg.regions)) return 1;
+    if (!build_region_table(base_cfg.shape, priv, base_cfg.regions)) return 1;
 
     const uint64_t w4_l1_bytes = static_cast<uint64_t>(L) * w1_slot_bytes(H, I) / 2u;
     const uint64_t w4_l2_bytes = static_cast<uint64_t>(L) * w2_slot_bytes(H, I) / 2u;
 
-    void *dev_ws = nullptr, *dev_w4_l1 = nullptr, *dev_w4_l2 = nullptr, *dev_cfg = nullptr;
-    ACL_CHECK(aclrtMalloc(&dev_ws, cfg.regions.total_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
-    ACL_CHECK(aclrtMalloc(&dev_w4_l1, w4_l1_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
-    ACL_CHECK(aclrtMalloc(&dev_w4_l2, w4_l2_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
-    ACL_CHECK(aclrtMalloc(&dev_cfg, sizeof(RunConfig), ACL_MEM_MALLOC_HUGE_FIRST));
+    struct SetBuffers {
+        void* dev_ws = nullptr;
+        void* dev_w4_l1 = nullptr;
+        void* dev_w4_l2 = nullptr;
+        void* dev_cfg = nullptr;
+    };
+    std::vector<SetBuffers> sets(num_sets);
+    for (uint32_t si = 0u; si < num_sets; ++si) {
+        auto& sb = sets[si];
+        ACL_CHECK(aclrtMalloc(&sb.dev_ws, base_cfg.regions.total_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        ACL_CHECK(aclrtMalloc(&sb.dev_w4_l1, w4_l1_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        ACL_CHECK(aclrtMalloc(&sb.dev_w4_l2, w4_l2_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        ACL_CHECK(aclrtMalloc(&sb.dev_cfg, sizeof(RunConfig), ACL_MEM_MALLOC_HUGE_FIRST));
 
-    cfg.workspace_base = reinterpret_cast<uint64_t>(dev_ws);
-    cfg.workspace_bytes = cfg.regions.total_bytes;
-    cfg.w4_l1 = reinterpret_cast<uint64_t>(dev_w4_l1);
-    cfg.w4_l2 = reinterpret_cast<uint64_t>(dev_w4_l2);
-    cfg.wsf_l1 = 0x310000000ull;
-    cfg.wsf_l2 = 0x330000000ull;
+        RunConfig cfg = base_cfg;
+        cfg.workspace_base = reinterpret_cast<uint64_t>(sb.dev_ws);
+        cfg.workspace_bytes = cfg.regions.total_bytes;
+        cfg.w4_l1 = reinterpret_cast<uint64_t>(sb.dev_w4_l1);
+        cfg.w4_l2 = reinterpret_cast<uint64_t>(sb.dev_w4_l2);
+        cfg.wsf_l1 = 0x310000000ull;
+        cfg.wsf_l2 = 0x330000000ull;
 
-    ACL_CHECK(aclrtMemset(dev_w4_l1, w4_l1_bytes, 0x37, w4_l1_bytes));
-    ACL_CHECK(aclrtMemset(dev_w4_l2, w4_l2_bytes, 0x5c, w4_l2_bytes));
-    ACL_CHECK(aclrtMemcpy(dev_cfg, sizeof(RunConfig), &cfg, sizeof(RunConfig), ACL_MEMCPY_HOST_TO_DEVICE));
-
-    struct KernelArgs {
-        void* cfg_ptr;
-        uint32_t enable_mock_g;
-        uint32_t pad;
-    } kargs{dev_cfg, L > kWeightPoolSlots ? 1u : 0u, 0u};
+        ACL_CHECK(aclrtMemset(sb.dev_ws, cfg.regions.total_bytes, 0, cfg.regions.total_bytes));
+        ACL_CHECK(aclrtMemset(sb.dev_w4_l1, w4_l1_bytes, static_cast<int32_t>(0x37 + si), w4_l1_bytes));
+        ACL_CHECK(aclrtMemset(sb.dev_w4_l2, w4_l2_bytes, static_cast<int32_t>(0x5c + si), w4_l2_bytes));
+        ACL_CHECK(aclrtMemcpy(sb.dev_cfg, sizeof(RunConfig), &cfg, sizeof(RunConfig), ACL_MEMCPY_HOST_TO_DEVICE));
+    }
 
     std::vector<double> samples;
     samples.reserve(iters);
     std::vector<WorkerTimingSlot> timing(workers);
-    const uint64_t t_off = cfg.regions.w_private.offset + (1ull + 2ull * workers) * kSignalStrideBytes;
+    const uint64_t t_off = base_cfg.regions.w_private.offset + (1ull + 2ull * workers) * kSignalStrideBytes;
 
     for (uint32_t r = 0u; r < warmup + iters; ++r) {
-        ACL_CHECK(aclrtMemset(static_cast<uint8_t*>(dev_ws) + cfg.regions.local_signal_zero_begin,
-                              cfg.regions.local_signal_zero_bytes, 0, cfg.regions.local_signal_zero_bytes));
+        const auto& sb = sets[r % num_sets];
+        struct KernelArgs {
+            void* cfg_ptr;
+            uint32_t enable_mock_g;
+            uint32_t pad;
+        } kargs{sb.dev_cfg, L > kWeightPoolSlots ? 1u : 0u, 0u};
+
+        ACL_CHECK(aclrtMemset(static_cast<uint8_t*>(sb.dev_ws) + base_cfg.regions.local_signal_zero_begin,
+                              base_cfg.regions.local_signal_zero_bytes, 0, base_cfg.regions.local_signal_zero_bytes));
         ACL_CHECK(aclrtLaunchKernelWithHostArgs(fn, kMaxAICores, stream, nullptr, &kargs, sizeof(kargs), nullptr, 0));
         ACL_CHECK(aclrtSynchronizeStream(stream));
 
         uint32_t w_end = 0u;
         ACL_CHECK(aclrtMemcpy(&w_end, sizeof(w_end),
-                              static_cast<uint8_t*>(dev_ws) + cfg.regions.w_end.offset,
+                              static_cast<uint8_t*>(sb.dev_ws) + base_cfg.regions.w_end.offset,
                               sizeof(w_end), ACL_MEMCPY_DEVICE_TO_HOST));
-        if (w_end != cfg.epoch) {
+        if (w_end != base_cfg.epoch) {
             std::fprintf(stderr, "PERF FAIL %s iter=%u WEnd=%u\n", label, r, w_end);
             return 1;
         }
         if (r >= warmup) {
             ACL_CHECK(aclrtMemcpy(timing.data(), timing.size() * sizeof(WorkerTimingSlot),
-                                  static_cast<uint8_t*>(dev_ws) + t_off,
+                                  static_cast<uint8_t*>(sb.dev_ws) + t_off,
                                   timing.size() * sizeof(WorkerTimingSlot), ACL_MEMCPY_DEVICE_TO_HOST));
             uint64_t min_b = timing[0].begin_cycle, max_e = timing[0].end_cycle;
             for (uint32_t i = 1u; i < workers; ++i) {
@@ -398,18 +410,26 @@ int run_perf_bench(aclrtFuncHandle fn, aclrtStream stream, const char* label,
     double sum = 0.0;
     for (double x : samples) sum += x;
     const double mean = sum / static_cast<double>(samples.size());
+    double var = 0.0;
+    for (double x : samples) var += (x - mean) * (x - mean);
+    const double sd = samples.size() > 1u ? std::sqrt(var / static_cast<double>(samples.size() - 1u)) : 0.0;
     const double median = samples[samples.size() / 2u];
     const double p95 = samples[static_cast<size_t>(0.95 * static_cast<double>(samples.size() - 1u))];
-    const double logical_bytes = static_cast<double>(L) * (static_cast<double>(w1_slot_bytes(H, I) + w2_slot_bytes(H, I)) * 1.5);
-    const double gbps = (logical_bytes / 1e9) / (mean / 1e6);
+    const double write_bytes = static_cast<double>(L) * static_cast<double>(w1_slot_bytes(H, I) + w2_slot_bytes(H, I));
+    const double io_bytes = write_bytes * 1.5;
+    const double write_gbps = (write_bytes / 1e9) / (mean / 1e6);
+    const double io_gbps = (io_bytes / 1e9) / (mean / 1e6);
 
-    std::printf("[PERF] %-36s mean=%.3f us median=%.3f us min=%.3f us p95=%.3f us logical=%.2f GB/s (L=%u, %.2f MiB IO)\n",
-                label, mean, median, samples.front(), p95, gbps, L, logical_bytes / (1024.0 * 1024.0));
+    std::printf("[PERF] %-36s sets=%u mean=%.3f us med=%.3f min=%.3f max=%.3f p95=%.3f sd=%.3f | wr=%.1f GB/s io=%.1f GB/s (wr=%.2f MiB, io=%.2f MiB)\n",
+                label, num_sets, mean, median, samples.front(), samples.back(), p95, sd,
+                write_gbps, io_gbps, write_bytes / (1024.0 * 1024.0), io_bytes / (1024.0 * 1024.0));
 
-    ACL_CHECK(aclrtFree(dev_cfg));
-    ACL_CHECK(aclrtFree(dev_w4_l2));
-    ACL_CHECK(aclrtFree(dev_w4_l1));
-    ACL_CHECK(aclrtFree(dev_ws));
+    for (auto& sb : sets) {
+        ACL_CHECK(aclrtFree(sb.dev_cfg));
+        ACL_CHECK(aclrtFree(sb.dev_w4_l2));
+        ACL_CHECK(aclrtFree(sb.dev_w4_l1));
+        ACL_CHECK(aclrtFree(sb.dev_ws));
+    }
     return 0;
 }
 
@@ -447,10 +467,11 @@ int main(int argc, char** argv) {
         if (run_functional_case(fn, stream, cs) != 0) return 1;
     }
 
-    if (run_perf_bench(fn, stream, "L1_50.625MiB_16xAIV0_dual_dom", 1u, 16u, 5120u, 2304u, true,  10u, 50u) != 0) return 1;
-    if (run_perf_bench(fn, stream, "L1_50.625MiB_16xAIV0_dom0",     1u, 16u, 5120u, 2304u, false, 10u, 50u) != 0) return 1;
-    if (run_perf_bench(fn, stream, "L6_303.75MiB_16xAIV0_dual_dom", 6u, 16u, 5120u, 2304u, true,  10u, 50u) != 0) return 1;
-    if (run_perf_bench(fn, stream, "L6_303.75MiB_16xAIV0_dom0",     6u, 16u, 5120u, 2304u, false, 10u, 50u) != 0) return 1;
+    if (run_perf_bench(fn, stream, "L3_3+3_prefill_fixed_dual_dom", 3u, 16u, 5120u, 2304u, true,  1u, 20u, 100u) != 0) return 1;
+    if (run_perf_bench(fn, stream, "L3_3+3_prefill_fixed_dom0",     3u, 16u, 5120u, 2304u, false, 1u, 20u, 100u) != 0) return 1;
+    if (run_perf_bench(fn, stream, "L3_3+3_prefill_rot4_dual_dom",  3u, 16u, 5120u, 2304u, true,  4u, 12u, 80u)  != 0) return 1;
+    if (run_perf_bench(fn, stream, "L3_3+3_prefill_rot4_dom0",      3u, 16u, 5120u, 2304u, false, 4u, 12u, 80u)  != 0) return 1;
+    if (run_perf_bench(fn, stream, "L6_303.75MiB_fixed_dual_dom",   6u, 16u, 5120u, 2304u, true,  1u, 10u, 50u)  != 0) return 1;
 
     ACL_CHECK(aclrtBinaryUnLoad(bin));
     ACL_CHECK(aclrtDestroyStream(stream));

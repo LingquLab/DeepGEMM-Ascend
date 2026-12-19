@@ -203,6 +203,7 @@ __aicore__ inline void run_weights_worker(
     }
 
     auto* coord = coordinator_slot_ptr(plan.workspace_base, plan.w_private);
+    auto* barrier_count = barrier_done_count_ptr(plan.workspace_base, plan.w_private);
     auto* my_done = worker_done_slot_ptr(plan.workspace_base, plan.w_private, local_id);
     auto* my_timing = worker_timing_slot_ptr(plan.workspace_base, plan.w_private, pool_size, local_id);
     auto* local_stop_sig = signal_ptr(plan.workspace_base, plan.local_stop, 0u);
@@ -231,6 +232,8 @@ __aicore__ inline void run_weights_worker(
             }
         }
         uint32_t step_seq = 0u;
+        uint32_t expand_seq = 0u;
+        bool sent_finish = false;
         const uint32_t L = plan.local_experts;
 
         while (!failed) {
@@ -239,7 +242,7 @@ __aicore__ inline void run_weights_worker(
                 break;
             }
 
-            bool any_remaining = false;
+            uint32_t remaining_slots = 0u;
             bool found_runnable = false;
             uint32_t best_layer = 0u;
             uint32_t best_slot = 0u;
@@ -253,7 +256,7 @@ __aicore__ inline void run_weights_worker(
                 for (uint32_t s = 0u; s < kWeightPoolSlots; ++s) {
                     const uint32_t e = next_expert[l][s];
                     if (e >= L) continue;
-                    any_remaining = true;
+                    remaining_slots += 1u + (L - 1u - e) / kWeightPoolSlots;
 
                     const uint32_t round = weight_round(e);
                     if (round > 1u) {
@@ -288,7 +291,7 @@ __aicore__ inline void run_weights_worker(
                 }
             }
 
-            if (failed || !any_remaining) break;
+            if (failed || remaining_slots == 0u) break;
 
             if (!found_runnable) {
                 if (timed_out()) {
@@ -299,11 +302,12 @@ __aicore__ inline void run_weights_worker(
                     failed = true;
                     break;
                 }
-                MemOps::backoff(64u);
+                MemOps::backoff(32u);
                 continue;
             }
 
             const uint32_t round = weight_round(best_expert);
+            const bool is_last_slot = (remaining_slots == 1u);
 
             // Coordinator samples ExpertBlockCount[e] once so all workers share one decision.
             uint32_t block_count = 0u;
@@ -320,10 +324,13 @@ __aicore__ inline void run_weights_worker(
             const bool skip_empty = (probe == ExpertCountProbe::kReady && block_count == 0u);
 
             if (!skip_empty) {
+                ++expand_seq;
+                const uint32_t cmd = is_last_slot ? kCmdExpandAndFinish : kCmdExpand;
                 if (pool_size > 1u) {
                     broadcast_coordinator_cmd<MemOps>(
-                        coord, step_seq, kCmdExpand, best_layer, best_expert, best_slot, round, 0u
+                        coord, step_seq, cmd, best_layer, best_expert, best_slot, round, 0u
                     );
+                    if (is_last_slot) sent_finish = true;
                 } else {
                     ++step_seq;
                 }
@@ -342,34 +349,40 @@ __aicore__ inline void run_weights_worker(
                 total_k32_strips += strips;
                 total_expanded_bytes += strips * static_cast<uint64_t>(kBlockN) * kMxGroupSize;
 
-                // Barrier: wait for all non-zero workers to finish & drain MTE3 for this step.
-                for (uint32_t i = 1u; i < pool_size && !failed; ++i) {
-                    auto* wdone = worker_done_slot_ptr(plan.workspace_base, plan.w_private, i);
-                    while (MemOps::load32(&wdone->done_step) != step_seq) {
-                        if (forward_worker_errors<MemOps>(plan, pool_size)) {
+                // Single-word atomic arrival barrier across all pool_size - 1 peer workers.
+                if (pool_size > 1u) {
+                    const uint32_t target = expand_seq * (pool_size - 1u);
+                    uint32_t spin = 0u;
+                    while (MemOps::load32(barrier_count) != target) {
+                        if (MemOps::load32(local_stop_sig) == plan.epoch) {
                             failed = true;
                             break;
                         }
-                        if (timed_out()) {
-                            publish_weights_error<MemOps>(
-                                plan, ErrorCode::kWaitTimeout, ObjectKind::kWeightSlot,
-                                weight_slot_object_id(best_layer, best_slot), step_seq,
-                                MemOps::load32(&wdone->done_step)
-                            );
-                            failed = true;
-                            break;
+                        if ((spin & 15u) == 0u) {
+                            if (forward_worker_errors<MemOps>(plan, pool_size)) {
+                                failed = true;
+                                break;
+                            }
+                            if (timed_out()) {
+                                publish_weights_error<MemOps>(
+                                    plan, ErrorCode::kWaitTimeout, ObjectKind::kWeightSlot,
+                                    weight_slot_object_id(best_layer, best_slot), target,
+                                    MemOps::load32(barrier_count)
+                                );
+                                failed = true;
+                                break;
+                            }
                         }
-                        MemOps::backoff(32u);
+                        ++spin;
                     }
-                    if (!failed) {
-                        MemOps::barrier_ddr();
-                    }
+                    if (failed) break;
+                    MemOps::barrier_ddr();
                 }
-                if (failed) break;
             }
 
             // Final abort check before publishing WReady[best_slot] = round (never forge Ready).
-            if (forward_worker_errors<MemOps>(plan, pool_size)) {
+            if (MemOps::load32(local_stop_sig) == plan.epoch ||
+                forward_worker_errors<MemOps>(plan, pool_size)) {
                 failed = true;
                 break;
             }
@@ -377,6 +390,12 @@ __aicore__ inline void run_weights_worker(
             auto* ready_sig = signal_ptr(plan.workspace_base, plan.layer_ready_region(best_layer), best_slot);
             MemOps::barrier_ddr();
             MemOps::store32(ready_sig, round);
+            if (is_last_slot && sent_finish) {
+                // Final slot barrier, MTE3 drain, and error check just succeeded;
+                // publish WEnd immediately without a redundant barrier or error scan.
+                auto* w_end_sig = signal_ptr(plan.workspace_base, plan.w_end, 0u);
+                MemOps::store32(w_end_sig, plan.epoch);
+            }
             MemOps::barrier_ddr();
 
             next_expert[best_layer][best_slot] = best_expert + kWeightPoolSlots;
@@ -395,27 +414,22 @@ __aicore__ inline void run_weights_worker(
             return;
         }
 
-        // Normal exit: wake workers with kCmdFinish and collect exit_epoch before WEnd.
-        if (pool_size > 1u) {
-            broadcast_coordinator_cmd<MemOps>(coord, step_seq, kCmdFinish, 0u, 0u, 0u, 0u, 0u);
-            for (uint32_t i = 1u; i < pool_size && !failed; ++i) {
-                auto* wdone = worker_done_slot_ptr(plan.workspace_base, plan.w_private, i);
-                while (MemOps::load32(&wdone->exit_epoch) != plan.epoch) {
-                    if (forward_worker_errors<MemOps>(plan, pool_size)) {
-                        failed = true;
-                        break;
-                    }
-                    if (timed_out()) {
-                        publish_weights_error<MemOps>(
-                            plan, ErrorCode::kWaitTimeout, ObjectKind::kNone, i, plan.epoch,
-                            MemOps::load32(&wdone->exit_epoch)
-                        );
-                        failed = true;
-                        break;
-                    }
-                    MemOps::backoff(32u);
-                }
-                if (!failed) MemOps::barrier_ddr();
+        // Normal exit: if WEnd wasn't already fused with the final non-empty slot
+        // (e.g. pool_size == 1, L == 0, or last slot was a skipped empty expert),
+        // wake sleeping workers and publish WEnd now.
+        const bool w_end_already_published = (pool_size > 1u && sent_finish);
+        if (!w_end_already_published) {
+            if (pool_size > 1u) {
+                broadcast_coordinator_cmd<MemOps>(coord, step_seq, kCmdFinish, 0u, 0u, 0u, 0u, 0u);
+            }
+            if (MemOps::load32(local_stop_sig) != plan.epoch &&
+                !forward_worker_errors<MemOps>(plan, pool_size)) {
+                auto* w_end_sig = signal_ptr(plan.workspace_base, plan.w_end, 0u);
+                MemOps::barrier_ddr();
+                MemOps::store32(w_end_sig, plan.epoch);
+                MemOps::barrier_ddr();
+            } else if (pool_size > 1u) {
+                broadcast_coordinator_cmd<MemOps>(coord, step_seq, kCmdAbort, 0u, 0u, 0u, 0u, plan.epoch);
             }
         }
 
@@ -425,28 +439,20 @@ __aicore__ inline void run_weights_worker(
             MemOps::store64(&my_timing->expanded_bytes, total_expanded_bytes);
             MemOps::store64(&my_timing->k32_strips, total_k32_strips);
         }
-
-        if (!failed && !forward_worker_errors<MemOps>(plan, pool_size)) {
-            auto* w_end_sig = signal_ptr(plan.workspace_base, plan.w_end, 0u);
-            MemOps::barrier_ddr();
-            MemOps::store32(w_end_sig, plan.epoch);
-            MemOps::barrier_ddr();
-        } else if (pool_size > 1u) {
-            broadcast_coordinator_cmd<MemOps>(coord, step_seq, kCmdAbort, 0u, 0u, 0u, 0u, plan.epoch);
-        }
         return;
     }
 
     // Non-coordinator worker (local_id in [1, pool_size))
     uint32_t last_step = 0u;
+    uint32_t idle_spin = 0u;
     while (!failed) {
-        if (worker_should_stop()) {
-            failed = true;
-            break;
-        }
         const uint32_t cur_step = MemOps::load32(&coord->step_seq);
         if (cur_step == last_step) {
-            if (timed_out()) {
+            if (worker_should_stop()) {
+                failed = true;
+                break;
+            }
+            if ((idle_spin & 15u) == 0u && timed_out()) {
                 record_worker_error<MemOps>(
                     plan, pool_size, local_id, ErrorCode::kWaitTimeout, ObjectKind::kNone,
                     local_id, last_step + 1u, cur_step
@@ -454,14 +460,16 @@ __aicore__ inline void run_weights_worker(
                 failed = true;
                 break;
             }
-            MemOps::backoff(32u);
+            ++idle_spin;
+            if (idle_spin > 32u) MemOps::backoff(16u);
             continue;
         }
+        idle_spin = 0u;
         MemOps::barrier_ddr();
         const uint32_t cmd = MemOps::load32(&coord->cmd_kind);
         last_step = cur_step;
         if (cmd == kCmdFinish) break;
-        if (cmd != kCmdExpand) {
+        if (cmd != kCmdExpand && cmd != kCmdExpandAndFinish) {
             failed = true;
             break;
         }
@@ -485,9 +493,8 @@ __aicore__ inline void run_weights_worker(
         total_k32_strips += strips;
         total_expanded_bytes += strips * static_cast<uint64_t>(kBlockN) * kMxGroupSize;
 
-        MemOps::barrier_ddr();
-        MemOps::store32(&my_done->done_step, cur_step);
-        MemOps::barrier_ddr();
+        MemOps::atomic_add32(barrier_count, 1u);
+        if (cmd == kCmdExpandAndFinish) break;
     }
 
     expander.finish();

@@ -42,6 +42,9 @@ struct CpuMemOps {
     static void store64(uint64_t* ptr, uint64_t value) {
         __atomic_store_n(ptr, value, __ATOMIC_RELEASE);
     }
+    static uint32_t atomic_add32(uint32_t* ptr, uint32_t value) {
+        return __atomic_fetch_add(ptr, value, __ATOMIC_ACQ_REL);
+    }
     static void barrier_ddr() {
 #if !defined(__SANITIZE_THREAD__)
         std::atomic_thread_fence(std::memory_order_seq_cst);

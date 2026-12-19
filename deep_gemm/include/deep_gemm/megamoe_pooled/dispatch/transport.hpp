@@ -96,7 +96,7 @@ inline constexpr uint32_t kUbPullSfOff =
 inline constexpr uint32_t kUbStage3End =
     ub_align(kUbPullSfOff + kNumPullStages * kUbPullSfStageBytes);
 
-// MTE 3-stage coalesced write ring aliased over Stage 3 Pull buffers (never concurrent on same AIV).
+// MTE 3-stage coalesced write ring shared by TX and RX in issue order.
 inline constexpr uint32_t kUbMtePushWindowOff = kUbPullXOff;
 inline constexpr uint32_t kUbMtePushWindowBytes = kUbStage3End - kUbMtePushWindowOff;
 inline constexpr uint32_t kUbMtePushStageBytes =
@@ -284,10 +284,46 @@ void vf_route_tokens_scattered(__ubuf__ const uint32_t* pref, __gm__ SrcRouteEnt
     tokens[i] = asc_ldcg(&routes[static_cast<uint64_t>(lo) * cap + row - pref[lo]].reserved);
 }
 
-// 3-stage asynchronous MTE2 || MTE3 coalesced cross-rank WRITE into peer's d_recv_inbox.
-// Batch-loads token indices via MTE2, packs up to kMtePushMaxPackRows contiguous [X|SF] rows
-// per UB stage, overlaps MTE2(k+1) with MTE3(k-1), and publishes one chunk_ready after the batch.
+// One event pair per physical stage, independent of the transfer direction.
+static_assert(kMtePushStages == kNumPullStages);
+inline constexpr uint32_t kTxDone = kNumPullStages;
+inline constexpr uint32_t kRxDone = kTxDone + 1u;
+struct PayloadRing {
+    uint32_t next = 0u;
+    uint32_t live = 0u;
+
+    __aicore__ inline uint32_t acquire() {
+        const uint32_t i = next;
+        next = (i + 1u) % kNumPullStages;
+        if (live == kNumPullStages) {
+            wait<PIPE_MTE3, PIPE_MTE2>(PipeEvent<PIPE_MTE3, PIPE_MTE2>{0u}, i);
+        } else {
+            ++live;
+        }
+        return i;
+    }
+
+    __aicore__ inline void handoff(uint32_t i) {
+        const PipeEvent<PIPE_MTE2, PIPE_MTE3> full{0u};
+        notify<PIPE_MTE2, PIPE_MTE3>(full, i);
+        wait<PIPE_MTE2, PIPE_MTE3>(full, i);
+    }
+
+    __aicore__ inline void release(uint32_t i) {
+        notify<PIPE_MTE3, PIPE_MTE2>(PipeEvent<PIPE_MTE3, PIPE_MTE2>{0u}, i);
+    }
+
+    __aicore__ inline void close() {
+        while (live) {
+            --live;
+            wait<PIPE_MTE3, PIPE_MTE2>(PipeEvent<PIPE_MTE3, PIPE_MTE2>{0u}, live);
+        }
+        next = 0u;
+    }
+};
+
 __aicore__ inline void mte_push_peer_rows(
+    PayloadRing& ring,
     __ubuf__ uint8_t* ub_base,
     __ubuf__ const uint32_t* peer_exp_prefix,
     const RunConfig& run,
@@ -297,8 +333,6 @@ __aicore__ inline void mte_push_peer_rows(
     uint64_t remote_active_base,
     uint32_t row0,
     uint32_t n_rows,
-    uint32_t batch_id,
-    bool publish_ready,
     uint32_t& expert
 ) {
     if (n_rows == 0u) return;
@@ -355,38 +389,10 @@ __aicore__ inline void mte_push_peer_rows(
             continue;
         }
 
-        const PipeEvent<PIPE_MTE3, PIPE_MTE2> ev_empty{0u};
-        const PipeEvent<PIPE_MTE2, PIPE_MTE3> ev_full{0u};
-        #pragma unroll
-        for (uint32_t st = 0u; st < kMtePushStages; ++st) {
-            notify<PIPE_MTE3, PIPE_MTE2>(ev_empty, st);
-        }
-
-        uint32_t stage_row_off[kMtePushStages]{};
-        uint32_t stage_rows[kMtePushStages]{};
-        uint32_t issued = 0u;
-        uint32_t drained = 0u;
-
-        auto drain_one = [&]() __aicore__ {
-            const uint32_t dst_st = drained % kMtePushStages;
-            const uint32_t out_i = stage_row_off[dst_st];
-            const uint32_t rlen = stage_rows[dst_st];
-            auto* ub_dst = ub_base + kUbMtePushWindowOff + dst_st * kUbMtePushStageBytes;
-            const uint64_t dst_row =
-                dst_peer_base + static_cast<uint64_t>(cur_row0 + out_i) * layout.row_payload_stride;
-            const uint32_t burst = rlen * stride;
-            wait<PIPE_MTE2, PIPE_MTE3>(ev_full, dst_st);
-            copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(dst_row)),
-                          ub_dst, 1u, burst, burst, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
-            notify<PIPE_MTE3, PIPE_MTE2>(ev_empty, dst_st);
-            ++drained;
-        };
-
         for (uint32_t i = 0u; i < cur_n; ) {
             const uint32_t pack_len = (cur_n - i < k_pack) ? (cur_n - i) : k_pack;
-            const uint32_t in_st = issued % kMtePushStages;
+            const uint32_t in_st = ring.acquire();
             auto* ub_st = ub_base + kUbMtePushWindowOff + in_st * kUbMtePushStageBytes;
-            wait<PIPE_MTE3, PIPE_MTE2>(ev_empty, in_st);
             for (uint32_t k = 0u; k < pack_len; ++k) {
                 const uint32_t tok = ub_tok[i + k];
                 auto* ub_row = ub_st + k * stride;
@@ -401,40 +407,24 @@ __aicore__ inline void mte_push_peer_rows(
                         static_cast<uintptr_t>(run.input_x_sf + static_cast<uint64_t>(tok) * sf_bytes)),
                     1u, sf_bytes, sf_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
             }
-            notify<PIPE_MTE2, PIPE_MTE3>(ev_full, in_st);
-            stage_row_off[in_st] = i;
-            stage_rows[in_st] = pack_len;
-            ++issued;
+            ring.handoff(in_st);
+            const uint64_t dst = dst_peer_base + static_cast<uint64_t>(cur_row0 + i) * layout.row_payload_stride;
+            const uint32_t bytes = pack_len * stride;
+            copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(dst)),
+                          ub_st, 1u, bytes, bytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+            ring.release(in_st);
             i += pack_len;
-            if (issued - drained >= kMtePushStages - 1u) {
-                drain_one();
-            }
-        }
-
-        while (drained < issued) {
-            drain_one();
-        }
-        #pragma unroll
-        for (uint32_t st = 0u; st < kMtePushStages; ++st) {
-            wait<PIPE_MTE3, PIPE_MTE2>(ev_empty, st);
         }
     }
-
-    if (publish_ready) {
-        pipe_fence<PIPE_MTE3, PIPE_S>(4u);
-        asc_sync_data_barrier(DSB_DDR);
-        const uint64_t ready_addr =
-            remote_active_base + layout.inbox_chunk_ready_off +
-            (static_cast<uint64_t>(r) * layout.max_batches_per_src + batch_id) * kSignalStrideBytes;
-        asc_store_dev(reinterpret_cast<__gm__ uint32_t*>(static_cast<uintptr_t>(ready_addr)), run.epoch);
-    }
+    notify<PIPE_MTE3, PIPE_S>(PipeEvent<PIPE_MTE3, PIPE_S>{kTxDone});
 }
 
 // True 3-stage asynchronous MTE2 || MTE3 UB pipeline copying valid routed rows into
 // X1[s, 0..valid-1, :] and SF1[s, 0..valid-1, :].
 // Local self-rank rows read local input_x/sf; all remote rows read local d_recv_inbox (pure WRITE/push).
 template <typename RowArrPtr>
-__aicore__ inline void mte_copy_routed_block_payload(
+__aicore__ inline uint32_t mte_copy_routed_block_payload(
+    PayloadRing& ring, uint32_t m, uint32_t groups,
     __ubuf__ uint8_t* ub_base,
     const RunConfig& run,
     const DispatchPrivateLayout& layout,
@@ -447,10 +437,8 @@ __aicore__ inline void mte_copy_routed_block_payload(
     const uint32_t H = run.shape.hidden;
     const uint32_t r = run.shape.rank;
     const uint32_t sf_bytes = static_cast<uint32_t>(sf1_row_bytes(H));
-    const uint32_t max_k_rows = (H <= kUbPullXStageBytes) ? (kUbPullXStageBytes / H) : 1u;
-    const uint32_t k_rows = max_k_rows > kPullMaxCoalesceRows
-                                ? kPullMaxCoalesceRows
-                                : (max_k_rows == 0u ? 1u : max_k_rows);
+    const uint32_t capacity = kUbMtePushStageBytes / (H + sf_bytes);
+    const uint32_t k_rows = capacity < kPullMaxCoalesceRows ? capacity : kPullMaxCoalesceRows;
 
     const uint64_t x1_slot_base = run.workspace_base + run.regions.x1.offset + x1_byte_offset(slot, 0u, 0u, H);
     const uint64_t sf1_slot_base =
@@ -459,8 +447,8 @@ __aicore__ inline void mte_copy_routed_block_payload(
         run.workspace_base + run.regions.d_recv_inbox.offset + layout.inbox_payload_off;
 
     // Large-H fallback (H > kUbPullXStageBytes): row-by-row copy via mte_copy_bytes.
-    if (H > kUbPullXStageBytes || sf_bytes > kUbPullSfStageBytes) {
-        for (uint32_t m = 0u; m < valid; ++m) {
+    if (!capacity || H > kUbPullXStageBytes || sf_bytes > kUbPullSfStageBytes) {
+        for (; m < valid && groups; ++m, --groups) {
             const uint32_t src = row_src[m];
             const bool from_inbox = (src != r);
             uint64_t src_x = 0u;
@@ -481,45 +469,12 @@ __aicore__ inline void mte_copy_routed_block_payload(
             mte_copy_bytes(ub_base, src_sf, sf1_slot_base + static_cast<uint64_t>(m) * sf_bytes, sf_bytes,
                            l2_ld, kWriteThroughShare);
         }
-        return;
+        return m;
     }
-
-    // True 3-stage pipelined MTE2 || MTE3 copy (2 loads in flight before draining oldest MTE3)
-    const PipeEvent<PIPE_MTE3, PIPE_MTE2> ev_empty{0u};
-    const PipeEvent<PIPE_MTE2, PIPE_MTE3> ev_full{0u};
-    #pragma unroll
-    for (uint32_t st = 0u; st < kNumPullStages; ++st) {
-        notify<PIPE_MTE3, PIPE_MTE2>(ev_empty, st);
-    }
-
-    uint32_t stage_out_m[kNumPullStages]{};
-    uint32_t stage_run_len[kNumPullStages]{};
-    uint32_t issued = 0u;
-    uint32_t drained = 0u;
-
-    auto drain_one = [&]() __aicore__ {
-        const uint32_t dst_st = drained % kNumPullStages;
-        const uint32_t out_m = stage_out_m[dst_st];
-        const uint32_t rlen = stage_run_len[dst_st];
-        auto* ub_x = ub_base + kUbPullXOff + dst_st * kUbPullXStageBytes;
-        auto* ub_sf = ub_base + kUbPullSfOff + dst_st * kUbPullSfStageBytes;
-        const uint32_t x_out_burst = rlen * H;
-        const uint32_t sf_out_burst = rlen * sf_bytes;
-        wait<PIPE_MTE2, PIPE_MTE3>(ev_full, dst_st);
-        copy_ub_to_gm(
-            reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(x1_slot_base + static_cast<uint64_t>(out_m) * H)),
-            ub_x, 1u, x_out_burst, x_out_burst, kWriteThroughShare);
-        copy_ub_to_gm(
-            reinterpret_cast<__gm__ uint8_t*>(
-                static_cast<uintptr_t>(sf1_slot_base + static_cast<uint64_t>(out_m) * sf_bytes)),
-            ub_sf, 1u, sf_out_burst, sf_out_burst, kWriteThroughShare);
-        notify<PIPE_MTE3, PIPE_MTE2>(ev_empty, dst_st);
-        ++drained;
-    };
 
     const bool sf_aligned = (sf_bytes % kMteAlignBytes == 0u);
-    uint32_t m = 0u;
-    while (m < valid) {
+    while (m < valid && groups) {
+        --groups;
         const uint32_t src = row_src[m];
         const bool from_inbox = (src != r);
         const uint32_t eff_k_rows = (from_inbox && !sf_aligned) ? 1u : k_rows;
@@ -535,13 +490,12 @@ __aicore__ inline void mte_copy_routed_block_payload(
             }
         }
 
-        const uint32_t in_st = issued % kNumPullStages;
-        auto* ub_x = ub_base + kUbPullXOff + in_st * kUbPullXStageBytes;
-        auto* ub_sf = ub_base + kUbPullSfOff + in_st * kUbPullSfStageBytes;
+        const uint32_t in_st = ring.acquire();
+        auto* ub_x = ub_base + kUbPullXOff + in_st * kUbMtePushStageBytes;
+        auto* ub_sf = ub_x + k_rows * H;
         const auto l2_ld = from_inbox ? asc_load_l2_cache_mode::NOTALLOC_DROP
                                       : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
 
-        wait<PIPE_MTE3, PIPE_MTE2>(ev_empty, in_st);
         if (from_inbox) {
             const uint64_t row0_off =
                 (static_cast<uint64_t>(src) * layout.recv_payload_rows_per_src + row_payload_seq[m]) *
@@ -562,27 +516,17 @@ __aicore__ inline void mte_copy_routed_block_payload(
             copy_gm_to_ub(ub_sf, reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(src_sf0)),
                           1u, sf_burst, sf_burst, l2_ld);
         }
-        notify<PIPE_MTE2, PIPE_MTE3>(ev_full, in_st);
-        stage_out_m[in_st] = m;
-        stage_run_len[in_st] = run_len;
-        ++issued;
+        ring.handoff(in_st);
+        const uint32_t x_bytes = run_len * H;
+        const uint32_t scale_bytes = run_len * sf_bytes;
+        copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(x1_slot_base + uint64_t{m} * H)),
+                      ub_x, 1u, x_bytes, x_bytes, kWriteThroughShare);
+        copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(sf1_slot_base + uint64_t{m} * sf_bytes)),
+                      ub_sf, 1u, scale_bytes, scale_bytes, kWriteThroughShare);
+        ring.release(in_st);
         m += run_len;
-
-        // Overlap MTE2(next) with MTE3(oldest) once kNumPullStages-1 stages are in flight.
-        if (issued - drained >= kNumPullStages - 1u) {
-            drain_one();
-        }
     }
-
-    while (drained < issued) {
-        drain_one();
-    }
-    #pragma unroll
-    for (uint32_t st = 0u; st < kNumPullStages; ++st) {
-        wait<PIPE_MTE3, PIPE_MTE2>(ev_empty, st);
-    }
-    pipe_fence<PIPE_MTE3, PIPE_S>(4u);
-    asc_sync_data_barrier(DSB_DDR);
+    return m;
 }
 
 // -----------------------------------------------------------------------------
@@ -614,7 +558,6 @@ struct DispatchQueue {
     uint64_t peer_cache_gm = 0u;
     uint64_t local_token_hi = 0u;
     bool has_fast_cache = false;
-    bool fast_buf_inflight[kNumFastWqeBufs]{false, false};
     uint32_t head = 0u, committed = 0u, tail = 0u, cq_tail = 0u, posted_cq = 0u, staged = 0u;
     uint32_t error = 0u, qp = 0u, domain = 0u, device = 0u, physical_sq = 0u, physical_cq = 0u;
 
@@ -694,36 +637,15 @@ struct DispatchQueue {
         copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_cache),
                       reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(peer_cache_gm)),
                       1u, bytes, bytes, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
-        pipe_fence<PIPE_MTE2, PIPE_S>(2u);
-        asc_sync_data_barrier(DSB_UB);
-    }
-
-    __aicore__ void wait_fast_buf(uint32_t buf_idx) {
-        if (fast_buf_inflight[buf_idx]) {
-            const PipeEvent<PIPE_MTE3, PIPE_S> ev{kEvFastWqeBase + buf_idx};
-            wait<PIPE_MTE3, PIPE_S>(ev);
-            fast_buf_inflight[buf_idx] = false;
-        }
-    }
-
-    __aicore__ void drain_fast_bufs() {
-        #pragma unroll
-        for (uint32_t b = 0u; b < kNumFastWqeBufs; ++b) {
-            wait_fast_buf(b);
-        }
+        pipe_fence<PIPE_MTE2, PIPE_V>(2u);
     }
 
     __aicore__ void flush_fast_wqe_bbs(
         __ubuf__ uint8_t* fast_scratch, uint32_t buf_idx, uint32_t bb_count,
-        uint32_t new_completions, bool commit_doorbell
+        uint32_t new_completions
     ) {
-        if (bb_count == 0u || error != 0u || sq == nullptr) return;
-        if (staged > 0u) flush();
-        asc_sync_data_barrier(DSB_UB);
-        const PipeEvent<PIPE_S, PIPE_MTE3> ev_rdy{kEvFastWqeBase + buf_idx};
         const PipeEvent<PIPE_MTE3, PIPE_S> ev_done{kEvFastWqeBase + buf_idx};
-        notify<PIPE_S, PIPE_MTE3>(ev_rdy);
-        wait<PIPE_S, PIPE_MTE3>(ev_rdy);
+        wait<PIPE_V, PIPE_MTE3>(PipeEvent<PIPE_V, PIPE_MTE3>{kEvFastWqeBase + buf_idx});
         const uint32_t start = head & (sq->depth - 1u);
         const uint32_t first = (bb_count < (sq->depth - start)) ? bb_count : (sq->depth - start);
         asc_copy_ub2gm_align(
@@ -736,17 +658,14 @@ struct DispatchQueue {
                 fast_scratch + first * kWqeBytes, 1u, bytes, kWriteThroughShare, bytes, bytes);
         }
         notify<PIPE_MTE3, PIPE_S>(ev_done);
-        fast_buf_inflight[buf_idx] = true;
         head += bb_count;
         posted_cq += new_completions;
-        if (commit_doorbell) {
-            commit_pending_doorbell();
-        }
     }
 
-    __aicore__ void commit_pending_doorbell() {
-        if (error != 0u || sq == nullptr || head == committed) return;
-        drain_fast_bufs();
+    // Only one reservation per AIV is outstanding. Retire it before reusing any
+    // range, peer cache or scratch, even when the next reservation targets another SQ.
+    __aicore__ void commit_fast_wqes(uint32_t buf_idx) {
+        wait<PIPE_MTE3, PIPE_S>(PipeEvent<PIPE_MTE3, PIPE_S>{kEvFastWqeBase + buf_idx});
         asc_sync_data_barrier(DSB_DDR);
         TileXR::UDMADeviceQueueState mem;
         mem.Store(sq->headAddr, head);
@@ -760,10 +679,7 @@ struct DispatchQueue {
 
     __aicore__ void flush() {
         if (error != 0u) return;
-        if (staged == 0u) {
-            commit_pending_doorbell();
-            return;
-        }
+        if (staged == 0u) return;
         auto* last = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(scratch + (staged - 1u) * kWqeBytes);
         last->flag = TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
         asc_sync_data_barrier(DSB_UB);
@@ -857,11 +773,6 @@ struct DispatchQueue {
     __aicore__ uint32_t free_sq_bbs() const { return 0u; }
     __aicore__ uint32_t free_cq_slots() const { return 0u; }
     __aicore__ bool bind(const CommChannelDesc&, bool = false) { error = 1u; return false; }
-    __aicore__ void wait_fast_buf(uint32_t) {}
-    __aicore__ void drain_fast_bufs() {}
-    __aicore__ void load_peer_cache_to_ub(__ubuf__ DispatchTileXRPeerCacheEntry*, uint32_t) const {}
-    __aicore__ void flush_fast_wqe_bbs(__ubuf__ uint8_t*, uint32_t, uint32_t, uint32_t, bool) {}
-    __aicore__ void commit_pending_doorbell() {}
     __aicore__ bool write(const CommChannelDesc&, uint64_t, uint64_t, uint32_t) {
         error = 1u;
         return false;

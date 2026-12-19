@@ -43,6 +43,7 @@ EVENT_NAMES = {
     36: "Stage4SendDrain",
     37: "SendWave0",
     38: "SendReadyIssue",
+    39: "SendDoorbell",
     40: "RecvCountWait",
     41: "RecvExpertPlanPub",
     42: "RecvBlockEnvelope",
@@ -141,6 +142,31 @@ def decode_buffer(raw_bytes: bytes, num_workers: int, lane_capacity: int,
         st["first_begin"] = min(st["first_begin"], ev["begin_cycle"])
         st["last_end"] = max(st["last_end"], ev["end_cycle"])
 
+    # Each lane is append-only. Count rows at actual XReady and track the
+    # in-progress RX cursor separately. Neither counter estimates hardware ACKs.
+    doorbells = []
+    published = [0] * num_workers
+    previous = {}
+    for ev in all_events:
+        worker = ev["worker"]
+        if ev["name"] == "RecvPayloadCopy":
+            published[worker] += ev["detail1"]
+        if ev["name"] != "SendDoorbell":
+            continue
+        sq = ev["task"]
+        cycle = ev["end_cycle"]
+        issued = published[worker] + (ev["detail0"] >> 32)
+        db = dict(worker=worker, sq=sq, cycle=cycle, head=ev["detail0"] & 0xFFFFFFFF,
+                  payload_bytes=ev["detail1"])
+        for key, prefix in ((worker, "worker"), ((worker, sq), "sq")):
+            if key in previous:
+                last, prev_issued, prev_published = previous[key]
+                db[prefix + "_gap_us"] = (cycle - last) / CYCLES_PER_US
+                db[prefix + "_rx_issued_rows"] = issued - prev_issued
+                db[prefix + "_rx_published_rows"] = published[worker] - prev_published
+            previous[key] = cycle, issued, published[worker]
+        doorbells.append(db)
+
     # A transport batch can straddle expert blocks. Keep its observations per consumer.
     dependencies = {}
     selected = {ev["task"]: ev["detail0"] for ev in all_events if ev["name"] == "RecvBlockSelect"}
@@ -178,6 +204,7 @@ def decode_buffer(raw_bytes: bytes, num_workers: int, lane_capacity: int,
             FirstSharedXReady=ttfb_us("SharedBlockEmit"),
             FirstExpertBlockCount=ttfb_us("RecvExpertPlanPub"),
             FirstRoutedPlanReady=ttfb_us("RecvPlanEmit"),
+            FirstDoorbell=ttfb_us("SendDoorbell"),
             FirstSendReadyIssue=ttfb_us("SendReadyIssue"),
             FirstRecvReadyObserved=ttfb_us("RecvProgress" if observed else "RecvReadyObserved"),
             FirstRoutedBlockSelect=ttfb_us("RecvBlockSelect"),
@@ -186,6 +213,7 @@ def decode_buffer(raw_bytes: bytes, num_workers: int, lane_capacity: int,
             DEnd=ttfb_us("DEndPublish"),
         ),
         ready_by_routed_block=dependencies,
+        doorbells=doorbells,
         event_summary={
             k: dict(
                 count=v["count"],

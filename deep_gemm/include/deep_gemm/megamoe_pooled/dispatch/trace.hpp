@@ -71,6 +71,7 @@ enum class TraceEvent : uint64_t {
     kStage4SendDrain = 36u,
     kSendWave0 = 37u,
     kSendReadyIssue = 38u,
+    kSendDoorbell = 39u,
 
     // Recv side (count wait, ExpertBlockCount, block envelope, Free wait, PlanReady, InboxWait, X1/SF1 copy)
     kRecvCountWait = 40u,
@@ -212,6 +213,7 @@ struct PendingTraceState {};
 template <>
 struct PendingTraceState<true> {
     uint64_t block_begin = 0ull;
+    uint64_t copy_begin = 0ull;
     uint64_t free_wait_begin = 0ull;
     uint32_t free_wait_iters = 0u;
     uint64_t inbox_wait_begin = 0ull;
@@ -257,6 +259,7 @@ inline const char* trace_event_name(TraceEvent ev) {
         case TraceEvent::kRecvInboxWait: return "RecvInboxWait";
         case TraceEvent::kRecvPayloadCopy: return "RecvPayloadCopy";
         case TraceEvent::kFusedRouteMetaCount: return "FusedRouteMetaCount";
+        case TraceEvent::kSendDoorbell: return "SendDoorbell";
         case TraceEvent::kSendWave0: return "SendWave0";
         case TraceEvent::kSendReadyIssue: return "SendReadyIssue";
         case TraceEvent::kRecvArrivalWait: return "RecvArrivalWait";

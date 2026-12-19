@@ -559,7 +559,9 @@ inline constexpr uint32_t kArrivalSegmentsOff =
     ub_align(kArrivalStateOff + kFastWqeMaxLocalExperts * kArrivalRanks * sizeof(SourceProgress));
 inline constexpr uint32_t kArrivalResultOff =
     ub_align(kArrivalSegmentsOff + kArrivalRanks * sizeof(ArrivalSegment));
-static_assert(kArrivalResultOff + sizeof(ArrivalResult) + 2u * sizeof(uint32_t) <= kUbRowSrcOff);
+inline constexpr uint32_t kProbeMasks = kArrivalRanks / kSimtWarpSize;
+static_assert(kArrivalResultOff + sizeof(ArrivalResult) +
+              (kProbeMasks + kArrivalRanks) * sizeof(uint32_t) <= kUbRowSrcOff);
 
 // One warp owns the snapshot. Never spin on a missing count or chunk.
 template <bool kTrace>
@@ -574,7 +576,9 @@ void vf_probe_arrivals(
     constexpr uint32_t kSignalWords = kSignalStrideBytes / sizeof(uint32_t);
     const uint32_t lane = threadIdx.x;
     uint32_t available[2] = {};
-    uint32_t seen[2] = {};
+    uint32_t seen[kProbeMasks] = {};
+    uint32_t follow[kProbeMasks] = {};
+    uint32_t remaining[kProbeMasks] = {};
     uint32_t sum = 0u, overflow = 0u;
     bool missing = false;
     #pragma unroll
@@ -584,6 +588,7 @@ void vf_probe_arrivals(
         auto* p = state + r;
         if (init) {
             p->count = kNone;
+            p->base = 0u;
             p->used = 0u;
             p->arrived = 0u;
         }
@@ -592,17 +597,25 @@ void vf_probe_arrivals(
             const uint64_t packed = asc_ldcg(src + expert);
             bool known = simt::epoch_count_epoch(packed) == epoch;
             const uint32_t count = simt::epoch_count_value(packed);
-            uint32_t base = 0u;
-            if (known && count && r != self) {
-                for (uint32_t e = 0u; e < expert; ++e) {
-                    const uint64_t prev = asc_ldcg(src + e);
-                    known &= simt::epoch_count_epoch(prev) == epoch;
-                    base += simt::epoch_count_value(prev);
-                }
-            }
             if (!known) {
                 missing = true;
                 continue;
+            }
+            // Until count is valid, arrived is the first unresolved prefix entry.
+            uint32_t base = p->base;
+            if (count && r != self) {
+                uint32_t e = p->arrived;
+                for (; e < expert; ++e) {
+                    const uint64_t prev = asc_ldcg(src + e);
+                    if (simt::epoch_count_epoch(prev) != epoch) break;
+                    base += simt::epoch_count_value(prev);
+                }
+                if (e < expert) {
+                    p->arrived = e;
+                    p->base = base;
+                    missing = true;
+                    continue;
+                }
             }
             if (count > cap) {
                 overflow = count;
@@ -611,7 +624,7 @@ void vf_probe_arrivals(
             p->base = base;
             p->count = count;
             if (stats != nullptr) asc_stcg(stats + r * L + expert, count);
-            if (r == self) p->arrived = count;
+            p->arrived = r == self ? count : 0u;
         }
         const uint32_t count = p->count;
         sum += count;
@@ -626,12 +639,49 @@ void vf_probe_arrivals(
                 end = next < count ? next : count;
                 p->arrived = end;
                 if constexpr (kTrace) seen[group] = 1u;
+                if (end - p->used < kBlockM && end < count) {
+                    follow[group] = batch + 1u;
+                    remaining[group] = count - end;
+                }
             }
         }
         available[group] = end - p->used;
     }
 
+    // One hot source per subgroup. No additional VF or scalar round trip.
+    constexpr uint32_t kMask = (1u << kProbeWidth) - 1u;
+    const uint32_t offset = lane % kProbeWidth;
+    const uint32_t start = lane - offset;
+    #pragma unroll
+    for (uint32_t group = 0u; group < kProbeMasks; ++group) {
+        const uint32_t hot = asc_ballot(remaining[group] != 0u);
+        if (!hot) continue;
+        const uint32_t candidates = (hot >> start) & kMask;
+        // Lowest set bit selects the source. Empty groups still take the shuffle
+        // with an in-range lane, but never load a Ready word.
+        const uint32_t owner = start + __popc((candidates - 1u) & ~candidates & (kMask >> 1u));
+        const uint32_t lim = asc_shfl(remaining[group], owner);
+        const uint32_t batch = asc_shfl(follow[group], owner) + offset;
+        const uint32_t src = owner + group * kSimtWarpSize;
+        bool hit = false;
+        if (candidates && offset * batch_rows < lim && offset * batch_rows < kBlockM) {
+            const uint64_t idx = static_cast<uint64_t>(src) * batches + batch;
+            hit = asc_ldcg(ready + idx * kSignalWords) == epoch;
+        }
+        const uint32_t bits = (asc_ballot(hit) >> start) & kMask;
+        if (lane == owner && (bits & 1u)) {
+            const uint32_t n = __popc(ready_prefix_bits(bits));
+            const uint32_t more = n * batch_rows < lim ? n * batch_rows : lim;
+            state[src].arrived += more;
+            available[group] += more;
+            if constexpr (kTrace) seen[group] += n;
+        }
+    }
+
     if constexpr (kTrace) {
+        auto* spans = reinterpret_cast<__ubuf__ uint32_t*>(result + 1) + kProbeMasks;
+        spans[lane] = seen[0];
+        spans[lane + kSimtWarpSize] = seen[1];
         const uint32_t lo = asc_ballot(seen[0]), hi = asc_ballot(seen[1]);
         if (lane == 0u) {
             auto* masks = reinterpret_cast<__ubuf__ uint32_t*>(result + 1);
@@ -840,6 +890,9 @@ struct DeviceIO {
     bool stage3_ub_tables_ready = false;
     uint32_t ready_row = 0u;
     uint32_t arrival_segments = 0u;
+    PayloadRing payload;
+    uint32_t rx_slot = 0u, rx_valid = 0u, rx_row = 0u;
+    bool rx_advanced = false;
 
     template <typename T>
     __aicore__ __ubuf__ T* ub_at(uint32_t off) const {
@@ -1325,22 +1378,15 @@ struct DeviceIO {
     static constexpr bool kSupportsSimtEmit = true;
 
     struct FastWqeSendState {
-        bool enabled = false;
         bool done = false;
-        uint32_t n_peers = 0u;
-        uint32_t cur_batch = 0u;       // Consumption-order wave: batch 0 across all peers, then 1, 2, ...
-        uint32_t cur_q = 0u;           // Active URMA SQ index within cur_batch
-        uint32_t cur_peer_idx = 0u;    // Resume peer index within cur_q (preserves SQ-split boundary)
-        uint32_t retry_qs = 0u;        // SQs blocked on credits during this wave
-        uint32_t cur_mte_idx = 0u;     // Active MTE peer index within cur_batch
-        uint32_t cached_peer_cache_q = kNone;
+        SendLanes lanes;
+        uint32_t cached_queues = 0u;
         uint32_t wqe_buf_idx = 0u;
         uint64_t epoch_src_addr = 0u;
         uint32_t peer_rank[kMaxRanks]{};
-        uint32_t peer_q_idx[kMaxRanks]{};      // kNone for kMte peers
         uint32_t peer_total_rows[kMaxRanks]{};
         uint32_t peer_sent_rows[kMaxRanks]{};
-        // URMA peers resume a split batch. MTE peers resume the expert prefix search.
+        // Only MTE needs an expert cursor. Batch IDs follow the per-peer row offset.
         uint32_t peer_cursor[kMaxRanks]{};
         uint64_t peer_active_off[kMaxRanks]{};  // remote_active_offset (URMA) or remote_active_base (MTE)
     };
@@ -1406,7 +1452,7 @@ struct DeviceIO {
             if (running == 0u) continue;
 
             st.peer_rank[count] = peer;
-            st.peer_q_idx[count] = q_idx;
+            st.lanes.append(q_idx == kNone ? SendLanes::kMte : q_idx, count);
             st.peer_total_rows[count] = running;
             st.peer_sent_rows[count] = 0u;
             st.peer_cursor[count] = 0u;
@@ -1415,8 +1461,6 @@ struct DeviceIO {
         }
         send_prefix_ub_ready = true;
 
-        st.n_peers = count;
-        st.enabled = true;
         st.done = (count == 0u);
         if (any_urma && count > 0u) {
             st.epoch_src_addr =
@@ -1429,9 +1473,7 @@ struct DeviceIO {
         return true;
     }
 
-    // Consumption-order breadth-first WRITE engine (cur_batch = 0 across all owned peers, then 1, 2, ...):
-    // - URMA peers: 256-thread SIMT 2-Row/4-SGE Fast-WQE + SQ grouping + double-buffered async MTE3 flush
-    // - MTE peers: 3-stage 4-row coalesced async MTE2 || MTE3 write directly to peer d_recv_inbox
+    // Round-robin physical lanes. A full SQ never holds up a different SQ or MTE.
     template <bool kTrace>
     __aicore__ bool step_fast_wqe_send_nonblocking(
         const DispatchPrivateLayout& l, FastWqeSendState& st,
@@ -1442,7 +1484,6 @@ struct DeviceIO {
         out_ranges = 0u;
         out_rows = 0u;
         out_backpressured = false;
-        if (!st.enabled || st.done) return false;
 
         const uint32_t R = run.shape.num_ranks;
         const uint32_t r = run.shape.rank;
@@ -1454,60 +1495,75 @@ struct DeviceIO {
             run.workspace_base, run.regions.d_send_staging, l.src_expert_routes_off);
         auto* ub_pref = ub_at<uint32_t>(kUbFastWqePeerPrefOff);
 
-        // Phase 1 of cur_batch: URMA SQs first so NIC DMA runs asynchronously right away.
-#if DG_DISPATCH_HAS_TILEXR_UDMA
-        auto* ub_ranges = ub_at<DispatchFastWqeRange>(kUbFastWqeRangesOff);
-        auto* ub_cache = ub_at<DispatchTileXRPeerCacheEntry>(kUbFastWqePeerCacheOff);
-
-        while (st.cur_q < num_data_qs) {
-            const uint32_t qi = st.cur_q;
-            DispatchQueue& q = data_qs[qi];
-            if (!q.is_bound() || !q.has_fast_cache) {
-                ++st.cur_q;
-                st.cur_peer_idx = 0u;
-                continue;
+        auto& lanes = st.lanes;
+        uint32_t available = lanes.active;
+        while (available) {
+            const uint32_t qi = lanes.choose(available);
+            available &= ~(1u << qi);
+            if (qi == SendLanes::kMte) {
+                const uint32_t pi = lanes.head[qi];
+                const uint32_t row0 = st.peer_sent_rows[pi];
+                const uint32_t rem = st.peer_total_rows[pi] - row0;
+                const uint32_t n = rem < l.payload_batch_rows ? rem : l.payload_batch_rows;
+                const uint32_t peer = st.peer_rank[pi];
+                const uint32_t batch = l.payload_batch_rows == kDefaultPayloadBatchRows
+                    ? row0 / kDefaultPayloadBatchRows : row0 / l.payload_batch_rows;
+                const uint64_t addr = st.peer_active_off[pi] + inbox_chunk_ready_rel_off(l, r, batch);
+                mte_push_peer_rows(payload, ub_base, ub_pref, run, l, src_routes, peer,
+                                   st.peer_active_off[pi], row0, n, st.peer_cursor[pi]);
+                st.peer_sent_rows[pi] += n;
+                lanes.advance(qi, n < rem);
+                st.done = !lanes.active;
+                if (rx_valid) advance_rx(l, kNumPullStages);
+                wait<PIPE_MTE3, PIPE_S>(PipeEvent<PIPE_MTE3, PIPE_S>{kTxDone});
+                release_signal_after_pipe_s(reinterpret_cast<__gm__ uint32_t*>(static_cast<uintptr_t>(addr)), run.epoch);
+                if constexpr (kTrace) {
+                    const uint64_t issued = trace.now();
+                    trace.record(TraceEvent::kSendReadyIssue, issued, issued, peer, batch, kNone, kTraceSideSend);
+                }
+                out_q_idx = peer;
+                out_rows = n;
+                return true;
             }
-            if (q.staged > 0u) q.flush();
-            q.poll();
-            if (q.error != 0u) return false;
-
+#if DG_DISPATCH_HAS_TILEXR_UDMA
+            auto* ub_ranges = ub_at<DispatchFastWqeRange>(kUbFastWqeRangesOff);
+            // EP64 fits all four physical SQ tables. Larger worlds reuse the same slot.
+            const bool separate = num_data_qs * R <= kMaxRanks;
+            auto* ub_cache = ub_at<DispatchTileXRPeerCacheEntry>(kUbFastWqePeerCacheOff) + (separate ? qi * R : 0u);
+            DispatchQueue& q = data_qs[qi];
+            if (q.staged) q.flush();
+            if (q.free_sq_bbs() < kFastWqeMaxBatchBbs || q.free_cq_slots() < kFastWqeMaxRanges) {
+                q.poll();
+                if (q.error) return false;
+            }
             const uint32_t free_bb = q.free_sq_bbs();
             const uint32_t free_cq = q.free_cq_slots();
-            if (free_bb < kFastWqeMinBbs || free_cq < 1u) {
-                st.retry_qs |= 1u << qi;
-                ++st.cur_q;
-                st.cur_peer_idx = 0u;
+            if (free_bb < kFastWqeMinBbs || !free_cq) {
+                out_backpressured = true;
+                out_q_idx = qi;
                 continue;
             }
 
-            if (st.cached_peer_cache_q != qi) {
+            if (!(st.cached_queues & (1u << qi))) {
                 q.load_peer_cache_to_ub(ub_cache, R);
-                st.cached_peer_cache_q = qi;
+                st.cached_queues = (separate ? st.cached_queues : 0u) | (1u << qi);
             }
 
             uint32_t nr = 0u, jobs = 0u, bb = 0u, comps = 0u, total_rows_staged = 0u;
-            bool sq_has_more = false;
-
-            for (uint32_t pi = st.cur_peer_idx; pi < st.n_peers; ++pi) {
-                if (st.peer_q_idx[pi] != qi) continue;
-                if (st.peer_sent_rows[pi] >= st.peer_total_rows[pi] ||
-                    st.peer_cursor[pi] != st.cur_batch) {
-                    continue;
-                }
+            const uint32_t last_peer = lanes.tail[qi];
+            for (;;) {
+                const uint32_t pi = lanes.head[qi];
                 const uint32_t rem_peer = st.peer_total_rows[pi] - st.peer_sent_rows[pi];
                 const uint32_t row0 = st.peer_sent_rows[pi];
-                const uint32_t batch_id = st.cur_batch;
+                const uint32_t batch_id = l.payload_batch_rows == kDefaultPayloadBatchRows
+                    ? row0 / kDefaultPayloadBatchRows : row0 / l.payload_batch_rows;
                 const uint32_t batch_cap = payload_batch_remaining(row0, batch_id, l.payload_batch_rows);
                 const uint32_t batch_rem = rem_peer < batch_cap ? rem_peer : batch_cap;
 
                 const uint32_t ub_room_bb = kFastWqeMaxBatchBbs - bb;
                 const uint32_t sq_room_bb = (free_bb > bb) ? (free_bb - bb) : 0u;
                 const uint32_t room_bb = (ub_room_bb < sq_room_bb) ? ub_room_bb : sq_room_bb;
-                if (nr >= kFastWqeMaxRanges || room_bb < kFastWqeMinBbs || comps >= free_cq) {
-                    sq_has_more = true;
-                    st.cur_peer_idx = pi;
-                    goto launch_vf;
-                }
+                if (nr >= kFastWqeMaxRanges || room_bb < kFastWqeMinBbs || comps >= free_cq) break;
                 const uint32_t max_rows = (room_bb - kFastWqeReadyBbs) / kFastWqeDataBbs * kFastWqeRowsPerJob;
                 const uint32_t n = batch_rem < max_rows ? batch_rem : max_rows;
                 const bool is_batch_end = (n == batch_rem);
@@ -1530,30 +1586,23 @@ struct DeviceIO {
                 jobs += data_jobs + (is_batch_end ? 1u : 0u);
                 rg->job_end = jobs;
                 rg->ready = is_batch_end ? 1u : 0u;
-                // Ring the doorbell before a partial range can exhaust SQ credit.
-                const bool checkpoint = is_batch_end || sq_room_bb - needed_bb < kFastWqeMinBbs;
-                rg->flags = checkpoint ? DispatchQueue::kOrderedCompletionFlags : 0u;
+                // A partial range terminates the VF. Its final data WQE checkpoints the SQ
+                // without sending Ready, so complete peers never wait for the continuation.
+                rg->flags = DispatchQueue::kOrderedCompletionFlags;
                 rg->reserved = 0u;
-                if (checkpoint) ++comps;
-
+                ++comps;
                 bb += needed_bb;
                 total_rows_staged += n;
                 st.peer_sent_rows[pi] += n;
-                if (is_batch_end) {
-                    ++st.peer_cursor[pi];
-                } else {
-                    sq_has_more = true;
-                    st.cur_peer_idx = pi;
-                    goto launch_vf;
-                }
+                if (!is_batch_end) break;
+                lanes.advance(qi, n < rem_peer);
+                if (pi == last_peer) break;
             }
 
-        launch_vf:
-            if (bb > 0u) {
+            {
                 const uint32_t buf_idx = st.wqe_buf_idx;
                 st.wqe_buf_idx = (buf_idx + 1u) % kNumFastWqeBufs;
                 const uint32_t scratch_off = kUbFastWqeScratchOff + buf_idx * kFastWqeBufBytes;
-                q.wait_fast_buf(buf_idx);
                 asc_sync_data_barrier(DSB_UB);
                 pipe_fence<PIPE_S, PIPE_V>(5u);
                 asc_vf_call<vf_build_dispatch_fast_wqes<>>(
@@ -1562,109 +1611,37 @@ struct DeviceIO {
                     src_routes, l.src_slot_cap, L, H, sf_bytes,
                     run.input_x, run.input_x_sf,
                     jobs, q.head, q.sq_depth(), q.local_token_hi);
-                pipe_fence<PIPE_V, PIPE_S>(5u);
-                const bool do_commit = (ub_ranges[nr - 1u].flags != 0u);
-                q.flush_fast_wqe_bbs(ub_at<uint8_t>(scratch_off), buf_idx, bb, comps, do_commit);
+                notify<PIPE_V, PIPE_MTE3>(PipeEvent<PIPE_V, PIPE_MTE3>{DispatchQueue::kEvFastWqeBase + buf_idx});
+                // Cover VF construction with one RX group, then put the SQ marker
+                // ahead of the rest of the ring so the DB need not wait for those writes.
+                constexpr uint32_t kBuildGroups = 1u;
+                if (rx_valid) advance_rx(l, kBuildGroups);
+                q.flush_fast_wqe_bbs(ub_at<uint8_t>(scratch_off), buf_idx, bb, comps);
+                st.done = !lanes.active;
+                if (rx_row < rx_valid) advance_rx(l, kNumPullStages - kBuildGroups);
+                q.commit_fast_wqes(buf_idx);
                 if constexpr (kTrace) {
                     // One doorbell can publish several peer Ready writes. Ignore partial ranges.
                     const uint64_t issued = trace.now();
+                    const uint64_t position = (uint64_t{rx_valid ? rx_row : 0u} << 32u) | q.committed;
+                    trace.record(TraceEvent::kSendDoorbell, issued, issued, qi, position,
+                                 total_rows_staged * stride, kTraceSideSend);
                     for (uint32_t i = 0u; i < nr; ++i) {
                         if (ub_ranges[i].ready != 0u) {
                             trace.record(TraceEvent::kSendReadyIssue, issued, issued,
-                                         ub_ranges[i].peer, st.cur_batch, qi, kTraceSideSend);
+                                         ub_ranges[i].peer, ub_ranges[i].row_begin / l.payload_batch_rows,
+                                         qi, kTraceSideSend);
                         }
                     }
                 }
                 out_q_idx = qi;
                 out_ranges = nr;
                 out_rows = total_rows_staged;
-                if (!sq_has_more) {
-                    ++st.cur_q;
-                    st.cur_peer_idx = 0u;
-                }
                 return true;
             }
-            ++st.cur_q;
-            st.cur_peer_idx = 0u;
-        }
-#else
-        st.cur_q = num_data_qs;
-        (void)R;
-        (void)r;
-        (void)L;
-        (void)H;
-        (void)sf_bytes;
-        (void)stride;
 #endif
-
-        // Phase 2 of cur_batch: MTE peers (one batch per call to interleave smoothly with local emit).
-        while (st.cur_mte_idx < st.n_peers) {
-            const uint32_t pi = st.cur_mte_idx++;
-            if (st.peer_q_idx[pi] != kNone) continue;
-            if (st.peer_sent_rows[pi] >= st.peer_total_rows[pi]) continue;
-            const uint32_t row0 = st.peer_sent_rows[pi];
-            const uint32_t rem = st.peer_total_rows[pi] - row0;
-            const uint32_t n = rem < l.payload_batch_rows ? rem : l.payload_batch_rows;
-            const uint32_t peer = st.peer_rank[pi];
-            mte_push_peer_rows(
-                ub_base, ub_pref, run, l, src_routes,
-                peer, st.peer_active_off[pi], row0, n, st.cur_batch, true, st.peer_cursor[pi]);
-            if constexpr (kTrace) {
-                const uint64_t issued = trace.now();
-                trace.record(TraceEvent::kSendReadyIssue, issued, issued, peer, st.cur_batch, kNone, kTraceSideSend);
-            }
-            st.peer_sent_rows[pi] += n;
-            out_q_idx = peer;
-            out_ranges = 1u;
-            out_rows = n;
-            return true;
         }
-
-        // All unblocked SQs and MTE peers got a turn. Completed ranges are skipped
-        // via peer_cursor when resuming this wave, including a partially issued SQ.
-        if (st.retry_qs) {
-            st.cur_q = __builtin_ctz(st.retry_qs);
-            st.retry_qs = 0u;
-            out_q_idx = st.cur_q;
-            out_backpressured = true;
-            return false;
-        }
-        // Advance to next consumption-order batch wave if any peer still has remaining rows.
-        bool any_left = false;
-        for (uint32_t pi = 0u; pi < st.n_peers; ++pi) {
-            if (st.peer_sent_rows[pi] < st.peer_total_rows[pi]) {
-                any_left = true;
-                break;
-            }
-        }
-        if (any_left) {
-            ++st.cur_batch;
-            st.cur_q = 0u;
-            st.cur_peer_idx = 0u;
-            st.cur_mte_idx = 0u;
-            return true;
-        }
-        st.done = true;
         return false;
-    }
-
-    // Launch Wave 0 (batch 0 across all owned peers) immediately after Stage 1+2a, BEFORE Stage 2b.
-    // Inter-node URMA Doorbells ring first so NIC DMA overlaps with intra-node MTE3 writes and Stage 2b.
-    template <bool kTrace>
-    __aicore__ bool step_fast_send_wave0(
-        const DispatchPrivateLayout& l, FastWqeSendState& st, DispatchTrace<kTrace>& trace, uint32_t& out_rows
-    ) {
-        out_rows = 0u;
-        if (!st.enabled || st.done) return true;
-        while (!st.done && st.cur_batch == 0u) {
-            uint32_t q = 0u, nr = 0u, rows = 0u;
-            bool bp = false;
-            if (!step_fast_wqe_send_nonblocking(l, st, trace, q, nr, rows, bp)) {
-                return transport_error() == 0u;
-            }
-            out_rows += rows;
-        }
-        return transport_error() == 0u;
     }
 
     __aicore__ bool can_use_fused_stage12a(const DispatchPrivateLayout& l) const {
@@ -1766,7 +1743,8 @@ struct DeviceIO {
             for (uint32_t mask = masks[group]; mask; mask &= mask - 1u) {
                 const uint32_t src = group * kSimtWarpSize + __builtin_ctz(mask);
                 const uint32_t batch = (state[src].base + state[src].arrived - 1u) / l.payload_batch_rows;
-                trace.record(TraceEvent::kRecvProgress, observed, observed, e, src, batch, kTraceSideRecv);
+                for (uint32_t n = masks[kProbeMasks + src]; n; --n)
+                    trace.record(TraceEvent::kRecvProgress, observed, observed, e, src, batch + 1u - n, kTraceSideRecv);
             }
         }
     }
@@ -1912,12 +1890,35 @@ struct DeviceIO {
         return true;
     }
 
-    __aicore__ void copy_routed_block_payload_ub(const DispatchPrivateLayout& l, uint32_t slot, uint32_t valid) {
-        mte_copy_routed_block_payload(
-            ub_base, run, l, slot, valid,
+    __aicore__ void advance_rx(const DispatchPrivateLayout& l, uint32_t groups) {
+        rx_row = mte_copy_routed_block_payload(
+            payload, rx_row, groups, ub_base, run, l, rx_slot, rx_valid,
             ub_at<const uint32_t>(kUbRowSrcOff), ub_at<const uint32_t>(kUbRowTokenOff),
             ub_at<const uint32_t>(kUbRowSeqOff),
             any_push_payload ? ub_at<const uint32_t>(kUbRowBufOff) : nullptr);
+        rx_advanced = true;
+        if (rx_row == rx_valid) notify<PIPE_MTE3, PIPE_S>(PipeEvent<PIPE_MTE3, PIPE_S>{kRxDone});
+    }
+
+    __aicore__ bool copy_routed_block_payload_ub(
+        const DispatchPrivateLayout& l, uint32_t slot, uint32_t valid, bool interleave
+    ) {
+        if (!rx_valid) {
+            rx_slot = slot;
+            rx_valid = valid;
+            rx_row = 0u;
+        }
+        if (!rx_advanced) advance_rx(l, interleave ? kNumPullStages : kBlockM);
+        rx_advanced = false;
+        if (rx_row != rx_valid) return false;
+        wait<PIPE_MTE3, PIPE_S>(PipeEvent<PIPE_MTE3, PIPE_S>{kRxDone});
+        rx_valid = 0u;
+        return true;
+    }
+
+    __aicore__ void close_payload() {
+        if (rx_valid && rx_row == rx_valid) wait<PIPE_MTE3, PIPE_S>(PipeEvent<PIPE_MTE3, PIPE_S>{kRxDone});
+        payload.close();
     }
 
     __aicore__ void emit_shared_block_plan_ub(
@@ -2832,8 +2833,9 @@ struct DeviceIO {
         const uint32_t* row_src, const uint32_t* row_token, const uint32_t* row_payload_seq
     ) {
         mte_copy_routed_block_payload(
-            ub_base, run, l, slot, valid,
+            payload, 0u, kBlockM, ub_base, run, l, slot, valid,
             row_src, row_token, row_payload_seq);
+        pipe_fence<PIPE_MTE3, PIPE_S>(kRxDone);
     }
 
     __aicore__ void broadcast_peer_abort(uint32_t epoch) {

@@ -2121,6 +2121,39 @@ void test_fast_wqe_bit_layout_and_channel_abi() {
     static_assert(sizeof(DispatchTileXRChannel) == 48u);
     static_assert(sizeof(DispatchFastWqeRange) == 64u);
 
+    // A blocked SQ cannot starve the other SQ or MTE. Complete peers rotate
+    // behind the original tail, a split batch remains at the front.
+    SendLanes lanes{};
+    lanes.append(0u, 3u);
+    lanes.append(0u, 5u);
+    lanes.append(1u, 1u);
+    lanes.append(SendLanes::kMte, 2u);
+    CHECK(lanes.choose(lanes.active) == 0u);
+    CHECK(lanes.choose(lanes.active & ~1u) == 1u);
+    lanes.advance(1u, false);
+    CHECK(lanes.choose(lanes.active & ~1u) == SendLanes::kMte);
+    lanes.advance(SendLanes::kMte, false);
+    CHECK(lanes.choose(lanes.active) == 0u && lanes.head[0] == 3u);
+    lanes.advance(0u, true);
+    CHECK(lanes.head[0] == 5u && lanes.tail[0] == 3u);
+    lanes.advance(0u, false);
+    CHECK(lanes.head[0] == 3u);
+    lanes.advance(0u, true);
+    CHECK(lanes.active == 1u && lanes.head[0] == 3u);
+    lanes.advance(0u, false);
+    CHECK(!lanes.active);
+
+    const uint32_t mask = (1u << kProbeWidth) - 1u;
+    for (uint32_t hits = 0u; hits <= mask; ++hits) {
+        for (uint32_t start = 0u; start < kSimtWarpSize; start += kProbeWidth) {
+            const uint32_t ballot = ~(mask << start) | (hits << start);
+            const uint32_t bits = (ballot >> start) & mask;
+            uint32_t prefix = 0u;
+            while (prefix < kProbeWidth && (hits & (1u << prefix))) ++prefix;
+            CHECK(ready_prefix_bits(bits) == (1u << prefix) - 1u);
+        }
+    }
+
     // Split a batch across SQ submissions and resume with an odd final row.
     for (uint32_t rows : {1u, 7u, kDefaultPayloadBatchRows, kFastWqeMaxBatchBbs + 1u}) {
         for (uint32_t seq = 0u; seq < rows * 3u; ++seq) {
@@ -2200,6 +2233,14 @@ void test_fast_wqe_bit_layout_and_channel_abi() {
     CHECK(wr[5] == pc.remote_base + rg.ready_dst_rel);
     CHECK(wr[6] == (token_hi | sizeof(uint32_t)));
     CHECK(wr[7] == rg.epoch_addr);
+
+    // A checkpoint on partial data must address payload, never the Ready word.
+    rg.ready = 0u;
+    --rg.job_end;
+    CHECK(build_fast_wqe_word(&rg, &pc, 1u, 0u, head, sq_depth, token_hi, H, sf_b, x_base, sf_base, 99u)
+          == (w1[0] | (uint64_t{rg.flags} << 16u)));
+    CHECK(build_fast_wqe_word(&rg, &pc, 1u, 5u, head, sq_depth, token_hi, H, sf_b, x_base, sf_base, 99u)
+          == w1[5]);
 
     // Verify dedicated meta_send_staging_off is allocated for R > 1 even when send_staging_rows == 0
     ShapeConfig sh{};

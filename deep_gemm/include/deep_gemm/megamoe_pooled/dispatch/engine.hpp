@@ -150,6 +150,9 @@ public:
 
         typename FastSendStateOf<IO>::Type fast_send{};
         bool fast_send_ready = false;
+        if constexpr (requires(IO& io) { io.enable_arrival_blocks(); }) {
+            arrivals_ = io_.enable_arrival_blocks();
+        }
 
         // Stage 0: Reset per-epoch private state in d_send_staging.
         // On fused SIMT path, Stage 1+2a does not touch kCtrl* or src_expert_count, so
@@ -194,9 +197,14 @@ public:
             // immediately without waiting at pool_barrier(2u).
             io_.store_barrier_tag(layout_, local_id_, pack_barrier_tag(run_.epoch, 2u));
             if (local_id_ == 0u) {
-                if (!wait_stage1_and_publish_route_ready()) {
-                    handle_abort_and_exit();
-                    return;
+                route_pending_ = true;
+                advance_route_ready();
+                while (!arrivals_ && route_pending_) {
+                    if (io_.stopped()) {
+                        handle_abort_and_exit();
+                        return;
+                    }
+                    advance_route_ready();
                 }
             }
             // Stage 1b: Wake 32 AICs immediately with zero-copy shared blocks.
@@ -204,28 +212,6 @@ public:
                 if (!stage1b_emit_early_shared(early_shared_cap)) {
                     handle_abort_and_exit();
                     return;
-                }
-            }
-            // Early Wave-0 WRITE: launch batch 0 (consumption order e_local=0..) across all
-            // owned peers BEFORE waiting for remote counts in Stage 2b!
-            if constexpr (HasFastWqeSend<IO>::value) {
-                fast_send_ready = io_.init_fast_wqe_send(layout_, fast_send);
-                if (fast_send_ready && !fast_send.done) {
-                    const uint64_t t_w0 = trace_.now();
-                    uint32_t w0_rows = 0u;
-                    if (!io_.step_fast_send_wave0(layout_, fast_send, trace_, w0_rows)) {
-                        if (!io_.stopped()) {
-                            fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue,
-                                 local_id_, 0u, io_.transport_error());
-                        }
-                        handle_abort_and_exit();
-                        return;
-                    }
-                    if constexpr (kEnableTrace) {
-                        if (w0_rows > 0u) {
-                            trace_.end(TraceEvent::kSendWave0, t_w0, 0u, 0u, w0_rows, kTraceSideSend);
-                        }
-                    }
                 }
             }
         } else {
@@ -255,36 +241,30 @@ public:
                 }
             }
 
-            // Stage 2: Exchange counts & wire metadata, launch early Wave-0 write, then wait counts.
+            // Stage 2: Exchange counts and wire metadata.
             if (!stage2a_send_metadata_and_counts()) {
                 handle_abort_and_exit();
                 return;
             }
-            if constexpr (HasFastWqeSend<IO>::value) {
-                fast_send_ready = io_.init_fast_wqe_send(layout_, fast_send);
-                if (fast_send_ready && !fast_send.done) {
-                    const uint64_t t_w0 = trace_.now();
-                    uint32_t w0_rows = 0u;
-                    if (!io_.step_fast_send_wave0(layout_, fast_send, trace_, w0_rows)) {
-                        if (!io_.stopped()) {
-                            fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue,
-                                 local_id_, 0u, io_.transport_error());
-                        }
-                        handle_abort_and_exit();
-                        return;
-                    }
-                    if constexpr (kEnableTrace) {
-                        if (w0_rows > 0u) {
-                            trace_.end(TraceEvent::kSendWave0, t_w0, 0u, 0u, w0_rows, kTraceSideSend);
-                        }
-                    }
-                }
-            }
         }
 
         uint32_t total_routed_blocks = 0u;
-        if constexpr (requires(IO& io) { io.enable_arrival_blocks(); }) {
-            arrivals_ = io_.enable_arrival_blocks();
+        // Fixed-prefix kernels can overlap the first transfer with count exchange.
+        // Dynamic kernels go directly to cooperative send / arrival probing.
+        if constexpr (HasFastWqeSend<IO>::value) {
+            fast_send_ready = io_.init_fast_wqe_send(layout_, fast_send);
+            if (!arrivals_ && fast_send_ready && !fast_send.done) {
+                const uint64_t t = trace_.now();
+                uint32_t q = 0u, nr = 0u, rows = 0u;
+                bool bp = false;
+                io_.step_fast_wqe_send_nonblocking(layout_, fast_send, trace_, q, nr, rows, bp);
+                if (io_.transport_error()) {
+                    fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, local_id_, 0u, io_.transport_error());
+                    handle_abort_and_exit();
+                    return;
+                }
+                if constexpr (kEnableTrace) trace_.end(TraceEvent::kSendWave0, t, q, nr, rows, kTraceSideSend);
+            }
         }
         if (arrivals_) {
             init_arrivals(total_shared_blocks, use_fused);
@@ -379,25 +359,21 @@ private:
         }
     }
 
-    __aicore__ bool wait_stage1_and_publish_route_ready() {
-        uint32_t next_w = 0u;
-        uint32_t wait_iters = 0u;
-        while (next_w < pool_size_) {
-            const uint64_t tag = io_.load_barrier_tag(layout_, next_w);
-            if (barrier_tag_epoch(tag) == run_.epoch && barrier_tag_phase(tag) >= 2u) {
-                ++next_w;
-                continue;
-            }
-            if ((wait_iters++ & kStopPollMask) == 0u && io_.stopped()) return false;
-            io_.backoff();
+    bool route_pending_ = false;
+    uint32_t next_tag_ = 0u;
+
+    __aicore__ void advance_route_ready() {
+        while (next_tag_ < pool_size_) {
+            const uint64_t tag = io_.load_barrier_tag(layout_, next_tag_);
+            if (barrier_tag_epoch(tag) != run_.epoch || barrier_tag_phase(tag) < 2u) return;
+            ++next_tag_;
         }
-        io_.barrier_ddr();
+        route_pending_ = false;
         const uint64_t t0 = trace_.now();
         io_.publish_route_ready(run_.epoch);
         if constexpr (kEnableTrace) {
             trace_.end(TraceEvent::kRouteReadyPublish, t0, run_.epoch, 0u, 0u, kTraceSideMeta);
         }
-        return true;
     }
 
     __aicore__ bool pool_barrier(uint32_t phase) {
@@ -445,6 +421,7 @@ private:
     }
 
     __aicore__ void handle_abort_and_exit() {
+        if constexpr (HasFastWqeSend<IO>::value) io_.close_payload();
         // MM-006 Scheme A: Before DEnd, D broadcasts PeerAbort[r]=epoch for local aborts.
         if (run_.shape.num_ranks > 1u && io_.local_abort_active()) {
             io_.broadcast_peer_abort(run_.epoch);
@@ -1241,7 +1218,7 @@ private:
         return false;
     }
 
-    __aicore__ bool step_emit_nonblocking(PendingBlock& pb) {
+    __aicore__ bool step_emit_nonblocking(PendingBlock& pb, bool interleave = false) {
         if (!pb.active) return false;
 
         // Shared block: non-blocking Free check -> Block/Row -> PlanReady -> XReady (zero-copy).
@@ -1468,10 +1445,14 @@ private:
             }
         }
 
-        const uint64_t t_copy = trace_.now();
+        uint64_t t_copy = 0ull;
+        if constexpr (kEnableTrace) {
+            if (!pb.ts.copy_begin) pb.ts.copy_begin = trace_.now();
+            t_copy = pb.ts.copy_begin;
+        }
         if constexpr (HasSimtEmit<IO>::value) {
             if (io_.can_use_simt_emit()) {
-                io_.copy_routed_block_payload_ub(layout_, pb.s, pb.valid);
+                if (!io_.copy_routed_block_payload_ub(layout_, pb.s, pb.valid, interleave)) return true;
             } else {
                 io_.copy_routed_block_payload(layout_, pb.s, pb.valid, pb.row_src, pb.row_token, pb.row_payload_seq);
             }
@@ -1502,14 +1483,15 @@ private:
         uint32_t stop_check_tick = 0u;
 
         if constexpr (HasFastWqeSend<IO>::value) {
-            const bool use_fast_wqe = fast_send_ready ? true : io_.init_fast_wqe_send(layout_, fast_send);
+            const bool use_fast_wqe = fast_send_ready;
             if (use_fast_wqe) {
                 send_cursor.done = true;
             }
             uint64_t fast_bp_begin = 0ull;
             uint32_t fast_bp_retries = 0u;
 
-            while ((use_fast_wqe ? !fast_send.done : !send_cursor.done) || pending.active || !no_more_emit_work) {
+            while (route_pending_ || (use_fast_wqe ? !fast_send.done : !send_cursor.done) ||
+                   pending.active || !no_more_emit_work) {
                 if (has_local_error_) return false;
                 if ((stop_check_tick++ & 7u) == 0u && io_.stopped()) return false;
 
@@ -1523,11 +1505,6 @@ private:
                         bool fw_bp = false;
                         const bool fw_ok = io_.step_fast_wqe_send_nonblocking(
                             layout_, fast_send, trace_, fw_q, fw_nr, fw_rows, fw_bp);
-                        if (io_.transport_error() != 0u) {
-                            fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue,
-                                 local_id_, 0u, io_.transport_error());
-                            return false;
-                        }
                         if (fw_ok) {
                             progressed = true;
                             if constexpr (kEnableTrace) {
@@ -1554,8 +1531,9 @@ private:
                     if (has_local_error_) return false;
                 }
 
-                // 2. Poll outgoing CQ completions.
-                io_.poll_send_queues();
+                if (route_pending_) advance_route_ready();
+                // Fast SQs poll on credit pressure and at shutdown.
+                if (!use_fast_wqe) io_.poll_send_queues();
                 if (io_.transport_error() != 0u) {
                     fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue,
                          local_id_, 0u, io_.transport_error());
@@ -1571,14 +1549,17 @@ private:
                     if (has_local_error_) return false;
                 }
                 if (pending.active) {
-                    progressed |= step_emit_nonblocking(pending);
+                    progressed |= step_emit_nonblocking(pending, use_fast_wqe && !fast_send.done);
                     if (has_local_error_) return false;
                 }
 
                 if (!progressed) {
+                    // An idle receiver must still observe an asynchronous CQ failure.
+                    if (use_fast_wqe && fast_send.done) io_.poll_send_queues();
                     io_.backoff();
                 }
             }
+            io_.close_payload();
             return true;
         }
 

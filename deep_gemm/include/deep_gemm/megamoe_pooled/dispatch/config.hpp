@@ -263,6 +263,49 @@ struct WireRoute16 {
 static_assert(sizeof(WireRoute16) == 16u);
 
 inline constexpr uint32_t kArrivalRanks = 2u * kSimtWarpSize;
+inline constexpr uint32_t kProbeWidth = [] {
+    uint32_t width = 1u;
+    while (width * 2u < kSimtWarpSize && width * 2u <= kBlockM / kDefaultPayloadBatchRows) width *= 2u;
+    return width;
+}();
+
+__aicore__ constexpr uint32_t ready_prefix_bits(uint32_t mask) {
+    return mask & ~(mask + 1u);
+}
+
+// Intrusive FIFO per SQ plus one MTE lane. A split batch stays at the head.
+struct SendLanes {
+    static constexpr uint32_t kMte = kMaxDataQueuesPerWorker;
+    uint32_t head[kMte + 1u]{};
+    uint32_t tail[kMte + 1u]{};
+    uint32_t next[kMaxRanks];
+    uint32_t active = 0u;
+    uint32_t cursor = 0u;
+
+    __aicore__ inline void append(uint32_t lane, uint32_t peer) {
+        if (active & (1u << lane)) next[tail[lane]] = peer;
+        else head[lane] = peer;
+        tail[lane] = peer;
+        active |= 1u << lane;
+    }
+
+    __aicore__ inline void advance(uint32_t lane, bool more) {
+        const uint32_t peer = head[lane];
+        if (peer == tail[lane]) {
+            if (!more) active &= ~(1u << lane);
+        } else {
+            head[lane] = next[peer];
+            if (more) append(lane, peer);
+        }
+    }
+
+    __aicore__ inline uint32_t choose(uint32_t available) {
+        const uint32_t forward = available & (~0u << cursor);
+        const uint32_t lane = __builtin_ctz(forward ? forward : available);
+        cursor = lane + 1u;
+        return lane;
+    }
+};
 
 struct SourceProgress {
     uint32_t base, count, arrived, used;

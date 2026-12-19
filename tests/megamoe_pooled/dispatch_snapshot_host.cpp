@@ -170,7 +170,13 @@ bool verify_single_card_case(
         ACL_CHECK(aclrtMemcpy(d_run, sizeof(RunConfig), &run, sizeof(RunConfig), ACL_MEMCPY_HOST_TO_DEVICE));
 
         struct { void* run_ptr; } args{d_run};
-        ACL_CHECK(aclrtLaunchKernelWithHostArgs(func_handle, kMaxAICores, stream, nullptr, &args, sizeof(args), nullptr, 0));
+        aclrtLaunchKernelAttr kattr{};
+        kattr.id = ACL_RT_LAUNCH_KERNEL_ATTR_TIMEOUT;
+        kattr.value.timeout = 10u;
+        aclrtLaunchKernelCfg kcfg{&kattr, 1u};
+        std::printf("[CASE-START] %s ep=%u\n", tc.name, ep);
+        std::fflush(stdout);
+        ACL_CHECK(aclrtLaunchKernelWithHostArgs(func_handle, kMaxAICores, stream, &kcfg, &args, sizeof(args), nullptr, 0));
         ACL_CHECK(aclrtSynchronizeStream(stream));
 
         // Copy back workspace regions to verify every byte
@@ -270,7 +276,7 @@ bool verify_single_card_case(
             if (bd.kind == static_cast<uint32_t>(BlockKind::kShared)) {
                 ++shared_blocks_seen;
                 shared_rows_seen += bd.valid;
-                VERIFY_CHECK(bd.expert == 0u, "%s: shared block expert=%u != 0", tc.name, bd.expert);
+                VERIFY_CHECK(bd.expert == kNone, "%s: shared block expert=0x%x != kNone", tc.name, bd.expert);
                 // MM-012: shared blocks must NOT write X1/SF1
                 if (tc.fill_x1_sf1_sentinel) {
                     const size_t x1_off = static_cast<size_t>(x1_byte_offset(b, 0u, 0u, kH));
@@ -340,6 +346,7 @@ bool verify_single_card_case(
     ACL_CHECK(aclrtFree(d_x));
     ACL_CHECK(aclrtFree(d_ws));
     std::printf("[VERIFY-PASS] %s (rounds=%zu)\n", tc.name, epochs.size());
+    std::fflush(stdout);
     return true;
 }
 
@@ -421,7 +428,13 @@ bool verify_b1_mock_c(aclrtBinHandle bin_handle, aclrtStream stream) {
         uint32_t delay_iters;
     } margs{d_run, d_obs_b, d_obs_mis, 200u};
 
-    ACL_CHECK(aclrtLaunchKernelWithHostArgs(mock_func, kMaxAICores, stream, nullptr, &margs, sizeof(margs), nullptr, 0));
+    aclrtLaunchKernelAttr kattr{};
+    kattr.id = ACL_RT_LAUNCH_KERNEL_ATTR_TIMEOUT;
+    kattr.value.timeout = 10u;
+    aclrtLaunchKernelCfg kcfg{&kattr, 1u};
+    std::printf("[CASE-START] b1_mock_c_slot_reuse\n");
+    std::fflush(stdout);
+    ACL_CHECK(aclrtLaunchKernelWithHostArgs(mock_func, kMaxAICores, stream, &kcfg, &margs, sizeof(margs), nullptr, 0));
     ACL_CHECK(aclrtSynchronizeStream(stream));
 
     uint32_t h_d_end = 0u, h_nblocks = 0u, h_obs_b = 0u, h_obs_mis = 0u;
@@ -447,6 +460,7 @@ bool verify_b1_mock_c(aclrtBinHandle bin_handle, aclrtStream stream) {
     ACL_CHECK(aclrtFree(d_x));
     ACL_CHECK(aclrtFree(d_ws));
     std::printf("[VERIFY-PASS] b1_mock_c_slot_reuse (B=1, blocks=6, mismatch=0)\n");
+    std::fflush(stdout);
     return true;
 }
 
@@ -621,7 +635,11 @@ int main(int argc, char** argv) {
                               static_cast<size_t>(run.regions.local_signal_zero_bytes)));
         ACL_CHECK(aclrtMemcpy(d_run, sizeof(RunConfig), &run, sizeof(RunConfig), ACL_MEMCPY_HOST_TO_DEVICE));
         struct { void* run_ptr; } args{d_run};
-        ACL_CHECK(aclrtLaunchKernelWithHostArgs(func_handle, block_dim, stream, nullptr, &args, sizeof(args), nullptr, 0));
+        aclrtLaunchKernelAttr kattr{};
+        kattr.id = ACL_RT_LAUNCH_KERNEL_ATTR_TIMEOUT;
+        kattr.value.timeout = 10u;
+        aclrtLaunchKernelCfg kcfg{&kattr, 1u};
+        ACL_CHECK(aclrtLaunchKernelWithHostArgs(func_handle, block_dim, stream, &kcfg, &args, sizeof(args), nullptr, 0));
         ACL_CHECK(aclrtSynchronizeStream(stream));
     };
 
@@ -664,9 +682,13 @@ int main(int argc, char** argv) {
             ACL_CHECK(aclrtSynchronizeStream(stream));
         }
         struct { void* run_ptr; } args{d_run};
+        aclrtLaunchKernelAttr kattr{};
+        kattr.id = ACL_RT_LAUNCH_KERNEL_ATTR_TIMEOUT;
+        kattr.value.timeout = 10u;
+        aclrtLaunchKernelCfg kcfg{&kattr, 1u};
         const auto t0 = std::chrono::steady_clock::now();
         ACL_CHECK(aclrtRecordEvent(ev_start, stream));
-        ACL_CHECK(aclrtLaunchKernelWithHostArgs(func_handle, block_dim, stream, nullptr, &args, sizeof(args), nullptr, 0));
+        ACL_CHECK(aclrtLaunchKernelWithHostArgs(func_handle, block_dim, stream, &kcfg, &args, sizeof(args), nullptr, 0));
         ACL_CHECK(aclrtRecordEvent(ev_end, stream));
         ACL_CHECK(aclrtSynchronizeStream(stream));
         const auto t1 = std::chrono::steady_clock::now();
@@ -712,7 +734,11 @@ int main(int argc, char** argv) {
             void* trace_buf;
             uint32_t cap;
         } targs{d_run, d_trace, lane_cap};
-        ACL_CHECK(aclrtLaunchKernelWithHostArgs(traced_func, block_dim, stream, nullptr, &targs, sizeof(targs), nullptr, 0));
+        aclrtLaunchKernelAttr kattr{};
+        kattr.id = ACL_RT_LAUNCH_KERNEL_ATTR_TIMEOUT;
+        kattr.value.timeout = 10u;
+        aclrtLaunchKernelCfg kcfg{&kattr, 1u};
+        ACL_CHECK(aclrtLaunchKernelWithHostArgs(traced_func, block_dim, stream, &kcfg, &targs, sizeof(targs), nullptr, 0));
         ACL_CHECK(aclrtSynchronizeStream(stream));
 
         std::vector<uint64_t> h_trace(tbytes / sizeof(uint64_t), 0u);

@@ -408,23 +408,11 @@ struct HostIO {
 
     bool peer_uses_push_payload(uint32_t peer) const {
         const auto* ch = find_dispatch_channel(run, CommDirection::kDispatchInput, peer);
-        if (ch == nullptr || ch->backend == static_cast<uint32_t>(CommBackend::kLocalCopy)) {
-            return false;
-        }
-        if (channel_supports_mte_direct_pull(*ch, run.shape.num_max_tokens_per_rank, run.shape.hidden)) {
-            return false;
-        }
-        return true;
+        return ch != nullptr && ch->backend != static_cast<uint32_t>(CommBackend::kLocalCopy);
     }
 
     bool src_uses_push_payload(uint32_t src) const {
-        if (src == run.shape.rank) return false;
-        const auto* ch = find_dispatch_channel(run, CommDirection::kDispatchInput, src);
-        if (ch != nullptr &&
-            channel_supports_mte_direct_pull(*ch, run.shape.num_max_tokens_per_rank, run.shape.hidden)) {
-            return false;
-        }
-        return true;
+        return src != run.shape.rank;
     }
 
     bool send_peer_meta(
@@ -542,23 +530,11 @@ struct HostIO {
                 std::memcpy(x1_base + static_cast<uint64_t>(m) * H, sx, H);
                 std::memcpy(sf1_base + static_cast<uint64_t>(m) * sf_bytes, ssf, sf_bytes);
             } else {
-                const auto* ch = find_dispatch_channel(run, CommDirection::kDispatchInput, src);
-                uint64_t rx = 0u, rsf = 0u;
-                if (ch != nullptr &&
-                    remote_direct_pull_addrs(*ch, run.shape.num_max_tokens_per_rank, H, rx, rsf)) {
-                    const auto* sx = reinterpret_cast<const uint8_t*>(
-                        static_cast<uintptr_t>(rx + static_cast<uint64_t>(row_token[m]) * H));
-                    const auto* ssf = reinterpret_cast<const uint8_t*>(
-                        static_cast<uintptr_t>(rsf + static_cast<uint64_t>(row_token[m]) * sf_bytes));
-                    std::memcpy(x1_base + static_cast<uint64_t>(m) * H, sx, H);
-                    std::memcpy(sf1_base + static_cast<uint64_t>(m) * sf_bytes, ssf, sf_bytes);
-                } else {
-                    const uint64_t off =
-                        (static_cast<uint64_t>(src) * l.recv_payload_rows_per_src + row_payload_seq[m]) *
-                        l.row_payload_stride;
-                    std::memcpy(x1_base + static_cast<uint64_t>(m) * H, inbox_payload + off, H);
-                    std::memcpy(sf1_base + static_cast<uint64_t>(m) * sf_bytes, inbox_payload + off + H, sf_bytes);
-                }
+                const uint64_t off =
+                    (static_cast<uint64_t>(src) * l.recv_payload_rows_per_src + row_payload_seq[m]) *
+                    l.row_payload_stride;
+                std::memcpy(x1_base + static_cast<uint64_t>(m) * H, inbox_payload + off, H);
+                std::memcpy(sf1_base + static_cast<uint64_t>(m) * sf_bytes, inbox_payload + off + H, sf_bytes);
             }
         }
     }
@@ -596,16 +572,11 @@ ClusterContext build_cluster(
     uint32_t Tmax, uint32_t P, uint32_t H, uint32_t I, uint32_t B, uint32_t N_D,
     uint32_t epoch, uint32_t flags = 0u, bool enable_stats = true,
     uint32_t src_slot_cap = 0u, uint32_t recv_slot_cap = 0u,
-    uint32_t payload_batch_rows = kDefaultPayloadBatchRows,
-    bool enable_direct_pull = false
+    uint32_t payload_batch_rows = kDefaultPayloadBatchRows
 ) {
     CHECK(T_per_rank.size() == R);
     ClusterContext cl{};
     cl.ranks.resize(R);
-    std::vector<uint64_t> sym_total_per_rank(R, 0u);
-    std::vector<uint64_t> dp_x_off_per_rank(R, 0u);
-    const uint64_t dp_x_bytes = direct_pull_x_bytes(Tmax, H);
-    const uint64_t dp_total_bytes = direct_pull_total_bytes(Tmax, H);
 
     for (uint32_t r = 0u; r < R; ++r) {
         cl.ranks[r] = std::make_unique<RankContext>();
@@ -640,12 +611,7 @@ ClusterContext build_cluster(
         priv.c_return_ctrl_bytes = 256u;
         CHECK(build_region_table(cfg.shape, priv, cfg.regions));
 
-        const uint64_t ws_aligned = (cfg.regions.total_bytes + kRegionAlignBytes - 1u) & ~(kRegionAlignBytes - 1u);
-        const uint64_t sym_bytes = enable_direct_pull ? (ws_aligned + dp_total_bytes) : cfg.regions.total_bytes;
-        sym_total_per_rank[r] = sym_bytes;
-        dp_x_off_per_rank[r] = ws_aligned;
-
-        ctx.ws_storage.assign(static_cast<size_t>(sym_bytes + kRegionAlignBytes), 0u);
+        ctx.ws_storage.assign(static_cast<size_t>(cfg.regions.total_bytes + kRegionAlignBytes), 0u);
         const uintptr_t raw = reinterpret_cast<uintptr_t>(ctx.ws_storage.data());
         const uintptr_t aligned = (raw + kRegionAlignBytes - 1u) & ~(kRegionAlignBytes - 1u);
         cfg.workspace_base = static_cast<uint64_t>(aligned);
@@ -668,27 +634,13 @@ ClusterContext build_cluster(
                     ctx.x_sf_data[static_cast<size_t>(t) * (H / kMxSfDivisor) + p] = pattern_sf_val(r, t, p);
                 }
             }
-            if (enable_direct_pull) {
-                auto* sym_x = static_cast<uint8_t*>(ctx.ws_ptr()) + ws_aligned;
-                auto* sym_sf = sym_x + dp_x_bytes;
-                std::memcpy(sym_x, ctx.x_data.data(), ctx.x_data.size());
-                std::memcpy(sym_sf, ctx.x_sf_data.data(), ctx.x_sf_data.size() * sizeof(int16_t));
-                cfg.input_x = reinterpret_cast<uint64_t>(sym_x);
-                cfg.input_x_sf = reinterpret_cast<uint64_t>(sym_sf);
-            } else {
-                cfg.input_x = reinterpret_cast<uint64_t>(ctx.x_data.data());
-                cfg.input_x_sf = reinterpret_cast<uint64_t>(ctx.x_sf_data.data());
-            }
+            cfg.input_x = reinterpret_cast<uint64_t>(ctx.x_data.data());
+            cfg.input_x_sf = reinterpret_cast<uint64_t>(ctx.x_sf_data.data());
             cfg.topk_idx = reinterpret_cast<uint64_t>(ctx.topk_idx.data());
             cfg.topk_weights = reinterpret_cast<uint64_t>(ctx.topk_weights.data());
         } else {
             // Deliberately keep null pointers when T == 0 (except dummy x/x_sf if F > 0 for validate_run_config)
-            if (enable_direct_pull) {
-                auto* sym_x = static_cast<uint8_t*>(ctx.ws_ptr()) + ws_aligned;
-                auto* sym_sf = sym_x + dp_x_bytes;
-                cfg.input_x = reinterpret_cast<uint64_t>(sym_x);
-                cfg.input_x_sf = reinterpret_cast<uint64_t>(sym_sf);
-            } else if (F > 0u) {
+            if (F > 0u) {
                 ctx.x_data.resize(128u, 0u);
                 ctx.x_sf_data.resize(64u, 0);
                 cfg.input_x = reinterpret_cast<uint64_t>(ctx.x_data.data());
@@ -726,7 +678,7 @@ ClusterContext build_cluster(
         }
     }
 
-    // Wire cross-rank CommChannelDesc table (kMte backend for direct Host memory simulation)
+    // Wire cross-rank CommChannelDesc table (kMte backend for pure-WRITE Host simulation)
     if (R > 1u) {
         for (uint32_t r = 0u; r < R; ++r) {
             auto& ctx = *cl.ranks[r];
@@ -743,13 +695,9 @@ ClusterContext build_cluster(
                 d_data.peer_rank = peer;
                 d_data.owner_worker_id = peer % N_D;
                 d_data.remote_reg_base = peer_cfg.workspace_base;
-                d_data.remote_reg_bytes = sym_total_per_rank[peer];
+                d_data.remote_reg_bytes = peer_cfg.workspace_bytes;
                 d_data.remote_active_offset = peer_cfg.regions.d_recv_inbox.offset;
                 d_data.remote_active_bytes = peer_cfg.regions.d_recv_inbox.bytes;
-                if (enable_direct_pull) {
-                    d_data.remote_ctrl_offset = dp_x_off_per_rank[peer];
-                    d_data.remote_ctrl_bytes = dp_total_bytes;
-                }
                 d_data.explicit_payload_base = 1u;
                 ctx.channels.push_back(d_data);
 
@@ -1923,48 +1871,15 @@ void test_16_and_32_rank_topologies() {
 }
 
 // -----------------------------------------------------------------------------
-// Test 12: 1-hop kMte DirectPull (0 SendPayloadBatch, 0 RecvInboxWait, R=4 & R=16)
+// Test 12: Pure-WRITE kMte Push (SendPayloadBatch + multi-round reuse, R=4 & R=16)
 // -----------------------------------------------------------------------------
 
-void test_mte_direct_pull_1hop_and_zero_push() {
-    // 12a: Unit checks for remote_direct_pull_addrs() bounds and backend filtering
-    {
-        CommChannelDesc ch{};
-        ch.backend = static_cast<uint32_t>(CommBackend::kMte);
-        ch.explicit_payload_base = 1u;
-        ch.remote_reg_base = 0x100000000ull;
-        ch.remote_reg_bytes = 0x2000000ull;
-        const uint64_t need = direct_pull_total_bytes(64u, 1024u);
-        ch.remote_ctrl_offset = 0x100000ull;
-        ch.remote_ctrl_bytes = need;
-        uint64_t rx = 0u, rsf = 0u;
-        CHECK(channel_supports_mte_direct_pull(ch, 64u, 1024u));
-        CHECK(remote_direct_pull_addrs(ch, 64u, 1024u, rx, rsf));
-        CHECK(rx == ch.remote_reg_base + ch.remote_ctrl_offset);
-        CHECK(rsf == rx + direct_pull_x_bytes(64u, 1024u));
-
-        // Too small -> rejected cleanly
-        ch.remote_ctrl_bytes = need - 1u;
-        CHECK(!channel_supports_mte_direct_pull(ch, 64u, 1024u));
-        CHECK(!remote_direct_pull_addrs(ch, 64u, 1024u, rx, rsf));
-
-        // Out of remote_reg_bytes -> rejected cleanly
-        ch.remote_ctrl_bytes = need;
-        ch.remote_ctrl_offset = ch.remote_reg_bytes - need + 128u;
-        CHECK(!remote_direct_pull_addrs(ch, 64u, 1024u, rx, rsf));
-
-        // Non-kMte backend -> rejected cleanly
-        ch.remote_ctrl_offset = 0x100000ull;
-        ch.backend = static_cast<uint32_t>(CommBackend::kTileXrUrma);
-        CHECK(!channel_supports_mte_direct_pull(ch, 64u, 1024u));
-    }
-
-    // 12b: R = 4, N_D = 4, B = 2, F = 1, empty last rank, 3-round reuse + PhaseTrace zero-push check
+void test_mte_pure_write_multiround_and_trace() {
+    // 12a: R = 4, N_D = 4, B = 2, F = 1, empty last rank, 3-round reuse + PhaseTrace write check
     {
         const uint32_t R = 4u, E = 8u, L = 2u, P = 4u, H = 1024u, Tmax = 32u, B = 2u, N_D = 4u;
         auto cl = build_cluster(R, E, 1u, {20u, 16u, 12u, 0u}, Tmax, P, H, 512u, B, N_D, 7u,
-                                0u, true, 0u, 0u, kDefaultPayloadBatchRows,
-                                /*enable_direct_pull=*/true);
+                                0u, true, 0u, 0u, kDefaultPayloadBatchRows);
         std::vector<std::vector<int32_t>> cum_prev(R, std::vector<int32_t>(L, 0));
         const uint32_t epochs[3] = {7u, 12u, 19u};
 
@@ -2018,8 +1933,9 @@ void test_mte_direct_pull_1hop_and_zero_push() {
                 const auto sum = summarize_dispatch_trace(trace_bufs[r].data(), N_D, lane_cap);
                 CHECK(sum.valid);
                 CHECK(sum.complete);
-                CHECK(sum.find_stat(TraceEvent::kSendPayloadBatch) == nullptr);
-                CHECK(sum.find_stat(TraceEvent::kRecvInboxWait) == nullptr);
+                if (cl.ranks[r]->cfg.shape.num_tokens > 0u) {
+                    CHECK(sum.find_stat(TraceEvent::kSendPayloadBatch) != nullptr);
+                }
                 CHECK(sum.find_stat(TraceEvent::kRecvPayloadCopy) != nullptr);
                 const auto* cum = reinterpret_cast<const int32_t*>(
                     static_cast<uintptr_t>(cl.ranks[r]->cfg.cumulative_local_expert_recv_stats));
@@ -2028,14 +1944,13 @@ void test_mte_direct_pull_1hop_and_zero_push() {
         }
     }
 
-    // 12c: R = 16 DirectPull end-to-end verification
+    // 12b: R = 16 pure-WRITE end-to-end verification
     {
         const uint32_t R = 16u, E = 32u;
         std::vector<uint32_t> T_vec(R);
         for (uint32_t r = 0u; r < R; ++r) T_vec[r] = (r == 15u) ? 0u : (2u + (r % 4u));
         auto cl = build_cluster(R, E, 1u, T_vec, 8u, 2u, 1024u, 512u, 2u, 4u, 61u,
-                                0u, true, 0u, 0u, kDefaultPayloadBatchRows,
-                                /*enable_direct_pull=*/true);
+                                0u, true, 0u, 0u, kDefaultPayloadBatchRows);
         for (uint32_t r = 0u; r < R; ++r) {
             auto& ctx = *cl.ranks[r];
             for (uint32_t t = 0u; t < T_vec[r]; ++t) {
@@ -2049,7 +1964,7 @@ void test_mte_direct_pull_1hop_and_zero_push() {
         auto consumers = run_cluster_dispatch(cl);
         verify_cluster_outputs(cl, consumers, std::vector<std::vector<int32_t>>(R, std::vector<int32_t>(2u, 0)));
     }
-    std::printf("[PASS] test_mte_direct_pull_1hop_and_zero_push\n");
+    std::printf("[PASS] test_mte_pure_write_multiround_and_trace\n");
 }
 
 // -----------------------------------------------------------------------------
@@ -2177,7 +2092,7 @@ int main() {
     test_errors_aborts_and_config_validation();
     test_dispatch_trace_send_recv_and_zero_overhead();
     test_16_and_32_rank_topologies();
-    test_mte_direct_pull_1hop_and_zero_push();
+    test_mte_pure_write_multiround_and_trace();
     test_fast_wqe_bit_layout_and_channel_abi();
     std::printf("ALL MegaMoE v2 Dispatch host tests PASSED.\n");
     return 0;

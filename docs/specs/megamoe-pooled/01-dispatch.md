@@ -132,8 +132,9 @@ flowchart TD
 #### Stage 3：可插拔传输后端与非阻塞协同主循环（防死锁 + 低 TTFB）
 将“行块调度与公共 GM 协议层”与“跨卡载荷传输后端”解耦，支持按 `CommChannelDesc::backend` 选路：
 - `CommBackend::kLocalCopy`（`R = 1` 与本地自环）：直接从本地 `input_x`/`input_x_sf` 经 UB 3-stage 流水搬运到 `X1`/`SF1`；
-- `CommBackend::kMte`（初版多卡/机内默认基线）：接收端按显式注册基址与偏移直接一跳 MTE2 拉源卡 `X`/`X_SF` 到 UB 再写 `X1`/`SF1`（零 `INBOX_WAIT`）；
-- `CommBackend::kUrma` / `CommBackend::kTileXrUrma`（跨机高吞吐路径）：发送端使用 `TileXR` 独占物理 SQ/CQ 零拷贝（若 `X`/`X_SF` 已注册）或经 `d_send_staging` 中转（`MM-014`）推送到对端 `d_recv_inbox`，收端从 `d_recv_inbox` 经 3-stage UB 流水搬运到 `X1`/`SF1`；候选方案 `HybridFirstWaveMte` 尚待验证（首波走 MTE 一跳直拉 + 背景批走 Fast-WQE 按物理 SQ 分组连续提交）。
+- `CommBackend::kMte`（机内/纯 MTE 写路径）：发送端使用 3-stage 4-row 聚合异步 `MTE2 || MTE3` **直接写对端 `d_recv_inbox`** + 批尾 `chunk_ready`，收端从本卡 `d_recv_inbox` 经 3-stage UB 流水搬运到 `X1`/`SF1`；
+- `CommBackend::kUrma` / `CommBackend::kTileXrUrma`（跨机高吞吐写路径）：发送端使用 `TileXR` 独占物理 SQ/CQ 256 线程 SIMT 2-Row/4-SGE Fast-WQE 零拷贝（若 `X`/`X_SF` 已注册）或经 `d_send_staging` 中转（`MM-014`）推送到对端 `d_recv_inbox`，收端从 `d_recv_inbox` 经 3-stage UB 流水搬运到 `X1`/`SF1`；
+- **纯写 + 提前 Wave-0 + 消费序广度优先调度**：所有跨卡载荷均严格走**写（Push）**，严禁跨卡读；Stage 1+2a 完成后、Stage 2b 等待远端计数前，各核立即发射 Wave-0（`cur_batch = 0`，优先覆盖 `e_local = 0`；URMA 先敲 Doorbell 异步发包，再推机内 MTE 写），与 Stage 2b 及共享专家计算完全重叠；后续 Stage 3 严格按消费波次（`cur_batch = 1, 2, ...` 跨全部 owned peer 广度优先推进），避免单 peer 深度优先饿死其余接收卡。
 
 **核心防死锁不变量（`MM-013`）**：
 1. **Send 永不等待本地 `Free[s]`**：即使本地全部 `B` 个槽均被占用，发送状态机仍持续推进发往所有 peer 的数据与就绪标记，并回收自身 CQ。
@@ -172,10 +173,9 @@ flowchart TD
 
 | 阶段 | UB 使用与流水 |
 |---|---|
-| 路由与元数据 | SIMT 在 UB 维护专家归属和计数。需要从 `SrcRouteEntry` 批量打包时，MTE2 读入后由 SIMD 生成 8 B 或 16 B 元数据，再交给 MTE3。融合路径可直接写对端元数据。 |
-| Stage 3 建表 | `vf_cache_stage3_tables` 从 UB 中相邻的专家前缀之差计算接收偏移。Fast-WQE 的发送前缀按 peer 并行生成。 |
-| 发送 | 双缓冲存放 WQE。每个 Job 通过 Ballot 和位计数定位专家，X 和 SF 通过 Shuffle 共享一次 token 索引读取。SQ 拆批续发保持原有 Ready 边界。 |
-| 接收 | SIMT 生成 Row 时复用 `kUbRowBufOff` 保存源段末行的后一位置。Push 只核查每段依赖的批次，等待时保留游标。DirectPull 跳过 Ready 轮询。载荷由 MTE2/MTE3 三级流水搬运。 |
+| 路由与元数据 | SIMT 在 UB 维护专家归属与计数，并在结束时直接由 `ub_cnt` 写入持久发送前缀 `ub_send_prefix`（零 GM 读）。回退打包路径由 SIMD 生成 8 B 或 16 B 元数据再交给 MTE3。 |
+| 提前 Wave-0 与发送 | Stage 1b 后、Stage 2b 前立即发射 `cur_batch = 0`（消费序首波）；URMA 双缓冲存放 Fast-WQE（Ballot + Shuffle 单次查表），MTE 复用 72 KiB Pull 窗口做 3-stage 4-row 聚合异步 `MTE2 \|\| MTE3` 写对端 inbox；Stage 3 按 `cur_batch = 1, 2, ...` 广度优先推进，SQ 拆批续发保持原 Ready 边界。 |
+| 接收 | Stage 3 建表从 UB 中相邻专家前缀之差计算接收偏移。SIMT 生成 Row 时复用 `kUbRowBufOff` 保存源段末行的后一位置，仅核查远端源依赖的批次并保留游标。本地 `d_recv_inbox`（及自环 `input_x`）由 MTE2/MTE3 三级流水搬运至 `X1/SF1`。 |
 
 ### 5. 同步原语与 Ascend A5 L2 Cache 策略
 

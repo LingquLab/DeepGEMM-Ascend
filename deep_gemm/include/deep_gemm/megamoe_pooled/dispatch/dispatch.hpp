@@ -71,6 +71,7 @@ __simd_vf__ inline void vf_pack_route_meta(__ubuf__ uint32_t* src, __ubuf__ uint
 
 // 64-thread SIMT VF: build UB-resident O(1) peer channel lookup table once at kernel entry,
 // eliminating all linear CommChannelDesc GM scans across Stage 1..4.
+// All cross-rank channels use pure WRITE (push) semantics into peer's d_recv_inbox.
 template <int = 0>
 __simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtPeerThreads)
 void vf_init_peer_table(
@@ -82,20 +83,16 @@ void vf_init_peer_table(
     uint32_t r,
     uint32_t local_id,
     uint32_t allow_urma_peermem_meta,
-    uint64_t local_inbox_base,
-    uint64_t dp_x_bytes,
-    uint64_t dp_total_bytes
+    uint64_t local_inbox_base
 ) {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    if (tid < 4u) ub_summary[tid] = (tid < 2u) ? 1u : 0u;
+    if (tid < 4u) ub_summary[tid] = (tid == 0u) ? 1u : 0u;
     asc_syncthreads();
 
     if (tid < R) {
         auto* dst = ub_peers + tid;
         dst->remote_active_base = 0u;
         dst->remote_active_offset = 0u;
-        dst->direct_pull_x_base = 0u;
-        dst->direct_pull_sf_base = 0u;
         dst->remote_reg_base = 0u;
         dst->backend = 0u;
         dst->owner_worker_id = kNone;
@@ -106,7 +103,7 @@ void vf_init_peer_table(
 
         if (tid == r) {
             dst->remote_active_base = local_inbox_base;
-            dst->flags = kPeerFlagSelf | kPeerFlagDirectPull | kPeerFlagPeerMemMeta;
+            dst->flags = kPeerFlagSelf | kPeerFlagPeerMemMeta;
         } else {
             uint32_t d_idx = kNone;
             uint32_t a_idx = kNone;
@@ -126,8 +123,6 @@ void vf_init_peer_table(
                 const uint64_t r_bytes = asc_ldcg(&channels[d_idx].remote_reg_bytes);
                 const uint64_t r_act_off = asc_ldcg(&channels[d_idx].remote_active_offset);
                 const uint64_t r_act_bytes = asc_ldcg(&channels[d_idx].remote_active_bytes);
-                const uint64_t r_ctrl_off = asc_ldcg(&channels[d_idx].remote_ctrl_offset);
-                const uint64_t r_ctrl_bytes = asc_ldcg(&channels[d_idx].remote_ctrl_bytes);
                 const uint32_t exp_base = asc_ldcg(&channels[d_idx].explicit_payload_base);
 
                 dst->backend = backend;
@@ -144,14 +139,7 @@ void vf_init_peer_table(
 
                 if (is_mte && exp_base == 1u && r_base != 0u) {
                     dst->remote_active_base = r_base + r_act_off;
-                    flags |= kPeerFlagPeerMemMeta;
-                    if (dp_total_bytes > 0u && r_ctrl_bytes >= dp_total_bytes) {
-                        dst->direct_pull_x_base = r_base + r_ctrl_off;
-                        dst->direct_pull_sf_base = r_base + r_ctrl_off + dp_x_bytes;
-                        flags |= kPeerFlagDirectPull;
-                    } else {
-                        flags |= kPeerFlagPushPayload;
-                    }
+                    flags |= kPeerFlagPeerMemMeta | kPeerFlagPushPayload;
                 } else if (backend != static_cast<uint32_t>(CommBackend::kLocalCopy)) {
                     flags |= kPeerFlagPushPayload;
                     if (allow_urma_peermem_meta != 0u && is_qp && a_idx != kNone &&
@@ -167,29 +155,28 @@ void vf_init_peer_table(
                 }
                 dst->flags = flags;
 
-                if ((flags & kPeerFlagDirectPull) == 0u) ub_summary[0] = 0u;
-                if ((flags & kPeerFlagPeerMemMeta) == 0u) ub_summary[1] = 0u;
-                if ((flags & kPeerFlagOwned) != 0u) asc_atomic_add(ub_summary + 2u, 1u);
-                if ((flags & kPeerFlagPushPayload) != 0u) ub_summary[3] = 1u;
+                if ((flags & kPeerFlagPeerMemMeta) == 0u) ub_summary[0] = 0u;
+                if ((flags & kPeerFlagOwned) != 0u) asc_atomic_add(ub_summary + 1u, 1u);
+                if ((flags & kPeerFlagPushPayload) != 0u) ub_summary[2] = 1u;
             } else {
                 ub_summary[0] = 0u;
-                ub_summary[1] = 0u;
             }
         }
     }
     asc_syncthreads();
 }
 
-// 512-thread SIMT VF: fused Stage 1 + Stage 2a for DirectPull (kWriteSrcRoutes=false) AND
-// URMA Peer-Mem Meta / MTE-Push (kWriteSrcRoutes=true), !compact_rid, ANY T.
-// Zero GM atomics; single asc_threadfence() between inbox_meta and inbox_counts.
-template <bool kWriteSrcRoutes>
+// 512-thread SIMT VF: fused Stage 1 + Stage 2a for pure-WRITE paths (MTE & URMA Peer-Mem Meta),
+// !compact_rid, ANY T. Zero GM atomics; populates persistent ub_send_prefix directly from UB
+// counts so Wave-0 payload writes can launch immediately before Stage 2b.
+template <int = 0>
 __simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtMetaThreads)
 void vf_stage12a_simt(
     __ubuf__ const UbPeerInfo* ub_peers,
     __ubuf__ uint32_t* ub_err,
     __ubuf__ uint8_t* ub_own,
     __ubuf__ uint32_t* ub_cnt,
+    __ubuf__ uint32_t* ub_send_prefix,
     __gm__ uint64_t* topk_idx,
     __gm__ uint32_t* topk_weights,
     __gm__ uint32_t* expect_mask,
@@ -229,9 +216,7 @@ void vf_stage12a_simt(
     if (tid < 8u) ub_err[tid] = 0u;
     asc_syncthreads();
 
-    const uint32_t slot_lim = kWriteSrcRoutes
-                                  ? (src_slot_cap < recv_slot_cap ? src_slot_cap : recv_slot_cap)
-                                  : recv_slot_cap;
+    const uint32_t slot_lim = (src_slot_cap < recv_slot_cap) ? src_slot_cap : recv_slot_cap;
     if (T > 0u) {
         for (uint32_t t = tid; t < T; t += kDispatchSimtMetaThreads) {
             const bool in_slice = (t >= t_begin && t < t_end);
@@ -276,11 +261,9 @@ void vf_stage12a_simt(
                         auto* dst_meta = reinterpret_cast<__gm__ uint64_t*>(
                             static_cast<uintptr_t>(ub_peers[dst_peer].remote_active_base + inbox_meta_off));
                         asc_stcg(dst_meta + meta_idx, wire);
-                        if constexpr (kWriteSrcRoutes) {
-                            if (dst_peer != r && (ub_peers[dst_peer].flags & kPeerFlagPushPayload) != 0u) {
-                                auto* dst_src = src_routes + (static_cast<uint64_t>(eu) * src_slot_cap + slot);
-                                asc_stcg(&dst_src->token_topk_idx, li);
-                            }
+                        if (dst_peer != r) {
+                            auto* dst_src = src_routes + (static_cast<uint64_t>(eu) * src_slot_cap + slot);
+                            asc_stcg(&dst_src->token_topk_idx, li);
                         }
                     }
                 }
@@ -303,8 +286,19 @@ void vf_stage12a_simt(
         auto* dst_cnt = reinterpret_cast<__gm__ uint64_t*>(
             static_cast<uintptr_t>(ub_peers[dst_peer].remote_active_base + inbox_cnt_r_off));
         asc_stcg(dst_cnt + e_local, simt::pack_epoch_count(epoch, cnt));
-        if constexpr (kWriteSrcRoutes) {
-            if (dst_peer != r) asc_stcg(src_expert_count + eu, cnt);
+        if (dst_peer != r) asc_stcg(src_expert_count + eu, cnt);
+    }
+
+    // Build persistent UB send prefix directly from ub_cnt (zero GM reads!) for immediate Wave-0 push.
+    constexpr uint32_t kSendFlags = kPeerFlagOwned | kPeerFlagPushPayload;
+    if (ub_send_prefix != nullptr && tid < R && L <= kFastWqeMaxLocalExperts &&
+        (ub_peers[tid].flags & kSendFlags) == kSendFlags) {
+        auto* pref = ub_send_prefix + tid * (L + 1u);
+        pref[0] = 0u;
+        uint32_t sent = 0u;
+        for (uint32_t el = 0u; el < L; ++el) {
+            sent += ub_cnt[tid * L + el];
+            pref[el + 1u] = sent;
         }
     }
     asc_threadfence();
@@ -707,9 +701,9 @@ struct DeviceIO {
     DispatchQueue abort_q;
     uint32_t io_error = 0u;
     bool peer_table_ready = false;
-    bool all_direct_pull = false;
     bool all_peermem_meta = false;
     bool any_push_payload = false;
+    bool send_prefix_ub_ready = false;
     uint32_t owned_remote_peers = 0u;
     bool stage3_ub_tables_ready = false;
     uint32_t ready_row = 0u;
@@ -752,8 +746,6 @@ struct DeviceIO {
     __aicore__ void init_peer_table() {
         const uint32_t R = run.shape.num_ranks;
         if (R == 0u || R > kMaxRanks) return;
-        const uint32_t Tmax = run.shape.num_max_tokens_per_rank;
-        const uint32_t H = run.shape.hidden;
         auto* ub_peers = ub_at<UbPeerInfo>(kUbPeerTableOff);
         auto* ub_sum = ub_at<uint32_t>(kUbPeerSummaryOff);
         auto* ch_ptr = reinterpret_cast<__gm__ CommChannelDesc*>(static_cast<uintptr_t>(run.comm_channels_ptr));
@@ -763,12 +755,11 @@ struct DeviceIO {
             dim3(kDispatchSimtPeerThreads, 1, 1),
             ub_peers, ub_sum, ch_ptr, run.num_comm_channels,
             R, run.shape.rank, local_id, is_urma_peermem_meta_enabled(run) ? 1u : 0u,
-            local_inbox, direct_pull_x_bytes(Tmax, H), direct_pull_total_bytes(Tmax, H));
+            local_inbox);
         pipe_fence<PIPE_V, PIPE_S>(5u);
-        all_direct_pull = (ub_sum[0] != 0u);
-        all_peermem_meta = (ub_sum[1] != 0u);
-        owned_remote_peers = ub_sum[2];
-        any_push_payload = (ub_sum[3] != 0u);
+        all_peermem_meta = (ub_sum[0] != 0u);
+        owned_remote_peers = ub_sum[1];
+        any_push_payload = (ub_sum[2] != 0u);
         peer_table_ready = true;
     }
 
@@ -1194,42 +1185,36 @@ struct DeviceIO {
     }
 
     static constexpr bool kSupportsUbBatch = true;
-    static constexpr bool kSupportsFusedDirectPull = true;
+    static constexpr bool kSupportsFusedStage12a = true;
     static constexpr bool kSupportsBatchedStage2 = true;
     static constexpr bool kSupportsFastWqeSend = true;
     static constexpr bool kSupportsSimtStage2b = true;
     static constexpr bool kSupportsSimtEmit = true;
 
-    __aicore__ bool all_peers_direct_pull() const { return peer_table_ready && all_direct_pull; }
-
     struct FastWqeSendState {
         bool enabled = false;
         bool done = false;
         uint32_t n_peers = 0u;
-        uint32_t wave = 0u;   // 0 = latency-critical first batch, 1 = SQ-grouped background batches
-        uint32_t cur_q = 0u;
-        uint32_t cur_peer_idx = 0u;
+        uint32_t cur_batch = 0u;       // Consumption-order wave: batch 0 across all peers, then 1, 2, ...
+        uint32_t cur_q = 0u;           // Active URMA SQ index within cur_batch
+        uint32_t cur_peer_idx = 0u;    // Resume peer index within cur_q (preserves SQ-split boundary)
+        uint32_t cur_mte_idx = 0u;     // Active MTE peer index within cur_batch
         uint32_t cached_peer_cache_q = kNone;
         uint32_t wqe_buf_idx = 0u;
         uint64_t epoch_src_addr = 0u;
         uint32_t peer_rank[kMaxRanks]{};
-        uint32_t peer_q_idx[kMaxRanks]{};
+        uint32_t peer_q_idx[kMaxRanks]{};      // kNone for kMte peers
         uint32_t peer_total_rows[kMaxRanks]{};
         uint32_t peer_sent_rows[kMaxRanks]{};
         uint32_t peer_batch_id[kMaxRanks]{};
-        uint64_t peer_active_off[kMaxRanks]{};
+        uint64_t peer_active_off[kMaxRanks]{};  // remote_active_offset (URMA) or remote_active_base (MTE)
     };
 
     __aicore__ bool init_fast_wqe_send(const DispatchPrivateLayout& l, FastWqeSendState& st) {
-#if !DG_DISPATCH_HAS_TILEXR_UDMA
-        (void)l;
-        return false;
-#else
         const uint32_t R = run.shape.num_ranks;
         const uint32_t r = run.shape.rank;
         const uint32_t L = run.shape.local_experts();
-        if (!is_tilexr_fast_wqe_enabled(run) || R <= 1u || L == 0u || L > kFastWqeMaxLocalExperts ||
-            all_peers_direct_pull()) {
+        if (!peer_table_ready || R <= 1u || L == 0u || L > kFastWqeMaxLocalExperts) {
             return false;
         }
         const uint32_t Tmax = run.shape.num_max_tokens_per_rank;
@@ -1242,35 +1227,63 @@ struct DeviceIO {
         const uint32_t pref_stride = L + 1u;
 
         uint32_t count = 0u;
+        bool any_urma = false;
         for (uint32_t step = 0u; step + 1u < R; ++step) {
             const uint32_t peer = (r + 1u + step) % R;
             const uint32_t pf = ub_peers[peer].flags;
             if ((pf & kPeerFlagOwned) == 0u || (pf & kPeerFlagPushPayload) == 0u) continue;
-            const auto* ch = channel_for_peer(peer);
-            if (ch == nullptr || (pf & kPeerFlagUsesQp) == 0u) return false;
-            if (!registered_source(*ch, run.input_x, x_total) ||
-                !registered_source(*ch, run.input_x_sf, sf_total)) {
-                return false;
+
+            if (!send_prefix_ub_ready) {
+                auto* pref = ub_pref + peer * pref_stride;
+                pref[0] = 0u;
+                uint32_t sent = 0u;
+                for (uint32_t el = 0u; el < L; ++el) {
+                    sent += load_src_expert_count(l, peer * L + el);
+                    pref[el + 1u] = sent;
+                }
             }
-            const int32_t qi = select_data_queue_index(*ch);
-            if (qi < 0 || !data_qs[qi].has_fast_cache) return false;
+
+            uint32_t q_idx = kNone;
+            uint64_t active_off = 0u;
+            if ((pf & kPeerFlagUsesQp) != 0u) {
+#if !DG_DISPATCH_HAS_TILEXR_UDMA
+                return false;
+#else
+                if (!is_tilexr_fast_wqe_enabled(run)) return false;
+                const auto* ch = channel_for_peer(peer);
+                if (ch == nullptr ||
+                    !registered_source(*ch, run.input_x, x_total) ||
+                    !registered_source(*ch, run.input_x_sf, sf_total)) {
+                    return false;
+                }
+                const int32_t qi = select_data_queue_index(*ch);
+                if (qi < 0 || !data_qs[qi].has_fast_cache) return false;
+                q_idx = static_cast<uint32_t>(qi);
+                active_off = ub_peers[peer].remote_active_offset;
+                any_urma = true;
+#endif
+            } else {
+                active_off = ub_peers[peer].remote_active_base;
+                if (active_off == 0u) return false;
+            }
 
             const uint32_t running = ub_pref[peer * pref_stride + L];
             if (running == 0u) continue;
 
             st.peer_rank[count] = peer;
-            st.peer_q_idx[count] = static_cast<uint32_t>(qi);
+            st.peer_q_idx[count] = q_idx;
             st.peer_total_rows[count] = running;
             st.peer_sent_rows[count] = 0u;
             st.peer_batch_id[count] = 0u;
-            st.peer_active_off[count] = ub_peers[peer].remote_active_offset;
+            st.peer_active_off[count] = active_off;
             ++count;
         }
+        send_prefix_ub_ready = true;
 
         st.n_peers = count;
         st.enabled = true;
         st.done = (count == 0u);
-        if (count > 0u) {
+        if (any_urma && count > 0u) {
             st.epoch_src_addr =
                 run.workspace_base + run.regions.d_send_staging.offset + l.barrier_slots_off +
                 static_cast<uint64_t>(local_id) * kSignalStrideBytes + kCtrlSlotEpochOff;
@@ -1279,11 +1292,11 @@ struct DeviceIO {
             DeviceMemOps::barrier_ddr();
         }
         return true;
-#endif
     }
 
-    // Non-blocking SIMT 2-Row/4-SGE Fast-WQE + SQ-grouped background batch submission,
-    // single-load peer_cache per SQ, double-buffered async MTE3 SQ flush, and Wave-0 merge_first.
+    // Consumption-order breadth-first WRITE engine (cur_batch = 0 across all owned peers, then 1, 2, ...):
+    // - URMA peers: 256-thread SIMT 2-Row/4-SGE Fast-WQE + SQ grouping + double-buffered async MTE3 flush
+    // - MTE peers: 3-stage 4-row coalesced async MTE2 || MTE3 write directly to peer d_recv_inbox
     __aicore__ bool step_fast_wqe_send_nonblocking(
         const DispatchPrivateLayout& l, FastWqeSendState& st,
         uint32_t& out_q_idx, uint32_t& out_ranges, uint32_t& out_rows, bool& out_backpressured
@@ -1292,11 +1305,6 @@ struct DeviceIO {
         out_ranges = 0u;
         out_rows = 0u;
         out_backpressured = false;
-#if !DG_DISPATCH_HAS_TILEXR_UDMA
-        (void)l;
-        st.done = true;
-        return false;
-#else
         if (!st.enabled || st.done) return false;
 
         const uint32_t R = run.shape.num_ranks;
@@ -1308,9 +1316,12 @@ struct DeviceIO {
         const uint64_t stride = l.row_payload_stride;
         auto* src_routes = region_ptr<SrcRouteEntry>(
             run.workspace_base, run.regions.d_send_staging, l.src_expert_routes_off);
+        auto* ub_pref = ub_at<uint32_t>(kUbFastWqePeerPrefOff);
+
+        // Phase 1 of cur_batch: URMA SQs first so NIC DMA runs asynchronously right away.
+#if DG_DISPATCH_HAS_TILEXR_UDMA
         auto* ub_ranges = ub_at<DispatchFastWqeRange>(kUbFastWqeRangesOff);
         auto* ub_cache = ub_at<DispatchTileXRPeerCacheEntry>(kUbFastWqePeerCacheOff);
-        auto* ub_pref = ub_at<uint32_t>(kUbFastWqePeerPrefOff);
 
         while (st.cur_q < num_data_qs) {
             const uint32_t qi = st.cur_q;
@@ -1332,7 +1343,6 @@ struct DeviceIO {
                 return false;
             }
 
-            // Load peer_cache into UB ONLY when switching to a different physical SQ!
             if (st.cached_peer_cache_q != qi) {
                 q.load_peer_cache_to_ub(ub_cache, R);
                 st.cached_peer_cache_q = qi;
@@ -1344,63 +1354,62 @@ struct DeviceIO {
 
             for (uint32_t pi = st.cur_peer_idx; pi < st.n_peers; ++pi) {
                 if (st.peer_q_idx[pi] != qi) continue;
-                while (st.peer_sent_rows[pi] < st.peer_total_rows[pi]) {
-                    // Wave 0: send batch 0; if total jobs <= kFastWqeFirstWaveMergeJobs, allow coalescing batch 1
-                    // (absorbed from 391685e::fast_wqe_tilexr.hpp merge_first to save Doorbell latency on small BS).
-                    if (st.wave == 0u && st.peer_batch_id[pi] > 0u &&
-                        (st.peer_batch_id[pi] > 1u || jobs > kFastWqeFirstWaveMergeJobs)) {
-                        break;
-                    }
-                    const uint32_t rem_peer = st.peer_total_rows[pi] - st.peer_sent_rows[pi];
-                    const uint32_t row0 = st.peer_sent_rows[pi];
-                    const uint32_t batch_id = st.peer_batch_id[pi];
-                    const uint32_t batch_cap = payload_batch_remaining(row0, batch_id, l.payload_batch_rows);
-                    const uint32_t batch_rem = rem_peer < batch_cap ? rem_peer : batch_cap;
+                if (st.peer_sent_rows[pi] >= st.peer_total_rows[pi] ||
+                    st.peer_batch_id[pi] != st.cur_batch) {
+                    continue;
+                }
+                const uint32_t rem_peer = st.peer_total_rows[pi] - st.peer_sent_rows[pi];
+                const uint32_t row0 = st.peer_sent_rows[pi];
+                const uint32_t batch_id = st.cur_batch;
+                const uint32_t batch_cap = payload_batch_remaining(row0, batch_id, l.payload_batch_rows);
+                const uint32_t batch_rem = rem_peer < batch_cap ? rem_peer : batch_cap;
 
-                    const uint32_t ub_room_bb = kFastWqeMaxBatchBbs - bb;
-                    const uint32_t sq_room_bb = (free_bb > bb) ? (free_bb - bb) : 0u;
-                    const uint32_t room_bb = (ub_room_bb < sq_room_bb) ? ub_room_bb : sq_room_bb;
-                    if (nr >= kFastWqeMaxRanges || room_bb < kFastWqeMinBbs || comps >= free_cq) {
-                        sq_has_more = true;
-                        hit_backpressure = (sq_room_bb < kFastWqeMinBbs || comps >= free_cq);
-                        st.cur_peer_idx = pi;
-                        goto launch_vf;
-                    }
-                    const uint32_t max_rows = (room_bb - kFastWqeReadyBbs) / kFastWqeDataBbs * kFastWqeRowsPerJob;
-                    const uint32_t n = batch_rem < max_rows ? batch_rem : max_rows;
-                    const bool is_batch_end = (n == batch_rem);
-                    const uint32_t data_jobs = (n + kFastWqeRowsPerJob - 1u) / kFastWqeRowsPerJob;
-                    const uint32_t needed_bb = data_jobs * kFastWqeDataBbs + (is_batch_end ? kFastWqeReadyBbs : 0u);
-                    const uint32_t peer = st.peer_rank[pi];
-                    const uint64_t active_off = st.peer_active_off[pi];
+                const uint32_t ub_room_bb = kFastWqeMaxBatchBbs - bb;
+                const uint32_t sq_room_bb = (free_bb > bb) ? (free_bb - bb) : 0u;
+                const uint32_t room_bb = (ub_room_bb < sq_room_bb) ? ub_room_bb : sq_room_bb;
+                if (nr >= kFastWqeMaxRanges || room_bb < kFastWqeMinBbs || comps >= free_cq) {
+                    sq_has_more = true;
+                    hit_backpressure = (sq_room_bb < kFastWqeMinBbs || comps >= free_cq);
+                    st.cur_peer_idx = pi;
+                    goto launch_vf;
+                }
+                const uint32_t max_rows = (room_bb - kFastWqeReadyBbs) / kFastWqeDataBbs * kFastWqeRowsPerJob;
+                const uint32_t n = batch_rem < max_rows ? batch_rem : max_rows;
+                const bool is_batch_end = (n == batch_rem);
+                const uint32_t data_jobs = (n + kFastWqeRowsPerJob - 1u) / kFastWqeRowsPerJob;
+                const uint32_t needed_bb = data_jobs * kFastWqeDataBbs + (is_batch_end ? kFastWqeReadyBbs : 0u);
+                const uint32_t peer = st.peer_rank[pi];
+                const uint64_t active_off = st.peer_active_off[pi];
 
-                    auto* rg = ub_ranges + (nr++);
-                    rg->inbox_rel = active_off + l.inbox_payload_off +
-                                    (static_cast<uint64_t>(r) * l.recv_payload_rows_per_src + row0) * stride;
-                    rg->ready_dst_rel = active_off + inbox_chunk_ready_rel_off(l, r, batch_id);
-                    rg->epoch_addr = st.epoch_src_addr;
-                    rg->peer = peer;
-                    rg->peer_slot = peer;
-                    rg->row_begin = row0;
-                    rg->rows = n;
-                    rg->bb_begin = bb;
-                    rg->job_begin = jobs;
-                    jobs += data_jobs + (is_batch_end ? 1u : 0u);
-                    rg->job_end = jobs;
-                    rg->ready = is_batch_end ? 1u : 0u;
-                    // Ring the doorbell before a partial range can exhaust SQ credit.
-                    const bool checkpoint = is_batch_end || sq_room_bb - needed_bb < kFastWqeMinBbs;
-                    rg->flags = checkpoint ? DispatchQueue::kOrderedCompletionFlags : 0u;
-                    rg->reserved = 0u;
-                    if (checkpoint) ++comps;
+                auto* rg = ub_ranges + (nr++);
+                rg->inbox_rel = active_off + l.inbox_payload_off +
+                                (static_cast<uint64_t>(r) * l.recv_payload_rows_per_src + row0) * stride;
+                rg->ready_dst_rel = active_off + inbox_chunk_ready_rel_off(l, r, batch_id);
+                rg->epoch_addr = st.epoch_src_addr;
+                rg->peer = peer;
+                rg->peer_slot = peer;
+                rg->row_begin = row0;
+                rg->rows = n;
+                rg->bb_begin = bb;
+                rg->job_begin = jobs;
+                jobs += data_jobs + (is_batch_end ? 1u : 0u);
+                rg->job_end = jobs;
+                rg->ready = is_batch_end ? 1u : 0u;
+                // Ring the doorbell before a partial range can exhaust SQ credit.
+                const bool checkpoint = is_batch_end || sq_room_bb - needed_bb < kFastWqeMinBbs;
+                rg->flags = checkpoint ? DispatchQueue::kOrderedCompletionFlags : 0u;
+                rg->reserved = 0u;
+                if (checkpoint) ++comps;
 
-                    bb += needed_bb;
-                    total_rows_staged += n;
-                    st.peer_sent_rows[pi] += n;
-                    if (is_batch_end) {
-                        ++st.peer_batch_id[pi];
-                        if (st.wave == 0u && jobs > kFastWqeFirstWaveMergeJobs) break;
-                    }
+                bb += needed_bb;
+                total_rows_staged += n;
+                st.peer_sent_rows[pi] += n;
+                if (is_batch_end) {
+                    ++st.peer_batch_id[pi];
+                } else {
+                    sq_has_more = true;
+                    st.cur_peer_idx = pi;
+                    goto launch_vf;
                 }
             }
 
@@ -1427,15 +1436,6 @@ struct DeviceIO {
                 if (!sq_has_more) {
                     ++st.cur_q;
                     st.cur_peer_idx = 0u;
-                    if (st.cur_q >= num_data_qs) {
-                        if (st.wave == 0u) {
-                            st.wave = 1u;
-                            st.cur_q = 0u;
-                            st.cur_peer_idx = 0u;
-                        } else {
-                            st.done = true;
-                        }
-                    }
                 }
                 return true;
             }
@@ -1447,16 +1447,75 @@ struct DeviceIO {
             ++st.cur_q;
             st.cur_peer_idx = 0u;
         }
+#else
+        st.cur_q = num_data_qs;
+        (void)R;
+        (void)r;
+        (void)L;
+        (void)P;
+        (void)H;
+        (void)sf_bytes;
+        (void)stride;
+#endif
 
-        if (st.wave == 0u) {
-            st.wave = 1u;
+        // Phase 2 of cur_batch: MTE peers (one batch per call to interleave smoothly with local emit).
+        while (st.cur_mte_idx < st.n_peers) {
+            const uint32_t pi = st.cur_mte_idx++;
+            if (st.peer_q_idx[pi] != kNone) continue;
+            if (st.peer_sent_rows[pi] >= st.peer_total_rows[pi] ||
+                st.peer_batch_id[pi] != st.cur_batch) {
+                continue;
+            }
+            const uint32_t row0 = st.peer_sent_rows[pi];
+            const uint32_t rem = st.peer_total_rows[pi] - row0;
+            const uint32_t n = rem < l.payload_batch_rows ? rem : l.payload_batch_rows;
+            const uint32_t peer = st.peer_rank[pi];
+            mte_push_peer_rows(
+                ub_base, ub_pref, run, l, src_routes,
+                peer, st.peer_active_off[pi], row0, n, st.cur_batch, true);
+            st.peer_sent_rows[pi] += n;
+            ++st.peer_batch_id[pi];
+            out_q_idx = peer;
+            out_ranges = 1u;
+            out_rows = n;
+            return true;
+        }
+
+        // Advance to next consumption-order batch wave if any peer still has remaining rows.
+        bool any_left = false;
+        for (uint32_t pi = 0u; pi < st.n_peers; ++pi) {
+            if (st.peer_sent_rows[pi] < st.peer_total_rows[pi]) {
+                any_left = true;
+                break;
+            }
+        }
+        if (any_left) {
+            ++st.cur_batch;
             st.cur_q = 0u;
             st.cur_peer_idx = 0u;
+            st.cur_mte_idx = 0u;
             return true;
         }
         st.done = true;
         return false;
-#endif
+    }
+
+    // Launch Wave 0 (batch 0 across all owned peers) immediately after Stage 1+2a, BEFORE Stage 2b.
+    // Inter-node URMA Doorbells ring first so NIC DMA overlaps with intra-node MTE3 writes and Stage 2b.
+    __aicore__ bool step_fast_send_wave0(
+        const DispatchPrivateLayout& l, FastWqeSendState& st, uint32_t& out_rows
+    ) {
+        out_rows = 0u;
+        if (!st.enabled || st.done) return true;
+        while (!st.done && st.cur_batch == 0u) {
+            uint32_t q = 0u, nr = 0u, rows = 0u;
+            bool bp = false;
+            if (!step_fast_wqe_send_nonblocking(l, st, q, nr, rows, bp)) {
+                return transport_error() == 0u;
+            }
+            out_rows += rows;
+        }
+        return transport_error() == 0u;
     }
 
     __aicore__ bool can_use_fused_stage12a(const DispatchPrivateLayout& l) const {
@@ -1470,7 +1529,7 @@ struct DeviceIO {
     }
 
     template <bool kRecordTs>
-    __aicore__ bool stage1_and_stage2a_direct_pull_ub(
+    __aicore__ bool stage1_and_stage2a_fused_ub(
         const DispatchPrivateLayout& l,
         uint32_t epoch,
         uint32_t& valid_routes_out,
@@ -1501,6 +1560,7 @@ struct DeviceIO {
         auto* ub_err = ub_at<uint32_t>(kUbSimtErrOff);
         auto* ub_own = ub_at<uint8_t>(kUbSimtOwnOff);
         auto* ub_cnt = ub_at<uint32_t>(kUbSimtCntOff);
+        auto* ub_send_pref = (L <= kFastWqeMaxLocalExperts) ? ub_at<uint32_t>(kUbFastWqePeerPrefOff) : nullptr;
 
         const uint32_t t_begin = (T * local_id) / pool_size;
         const uint32_t t_end = (T * (local_id + 1u)) / pool_size;
@@ -1514,24 +1574,15 @@ struct DeviceIO {
         const uint64_t inbox_cnt_r_off = inbox_count_rel_off(l, r, 0u);
 
         pipe_fence<PIPE_S, PIPE_V>(5u);
-        if (any_push_payload) {
-            asc_vf_call<vf_stage12a_simt<true>>(
-                dim3(kDispatchSimtMetaThreads, 1, 1),
-                ub_peers, ub_err, ub_own, ub_cnt,
-                topk_idx_ptr, topk_wgt_ptr, exp_ptr, ret_ptr, cnt_ptr, routes_ptr,
-                l.inbox_meta_off, inbox_cnt_r_off,
-                R, r, T, Tmax, P, E, L, l.src_slot_cap, l.recv_slot_cap,
-                t_begin, t_end, local_id, pool_size, epoch);
-        } else {
-            asc_vf_call<vf_stage12a_simt<false>>(
-                dim3(kDispatchSimtMetaThreads, 1, 1),
-                ub_peers, ub_err, ub_own, ub_cnt,
-                topk_idx_ptr, topk_wgt_ptr, exp_ptr, ret_ptr, cnt_ptr, routes_ptr,
-                l.inbox_meta_off, inbox_cnt_r_off,
-                R, r, T, Tmax, P, E, L, l.src_slot_cap, l.recv_slot_cap,
-                t_begin, t_end, local_id, pool_size, epoch);
-        }
+        asc_vf_call<vf_stage12a_simt<>>(
+            dim3(kDispatchSimtMetaThreads, 1, 1),
+            ub_peers, ub_err, ub_own, ub_cnt, ub_send_pref,
+            topk_idx_ptr, topk_wgt_ptr, exp_ptr, ret_ptr, cnt_ptr, routes_ptr,
+            l.inbox_meta_off, inbox_cnt_r_off,
+            R, r, T, Tmax, P, E, L, l.src_slot_cap, l.recv_slot_cap,
+            t_begin, t_end, local_id, pool_size, epoch);
         pipe_fence<PIPE_V, PIPE_S>(5u);
+        if (ub_send_pref != nullptr) send_prefix_ub_ready = true;
 
         if constexpr (kRecordTs) {
             const uint64_t t_done = DeviceMemOps::now_cycle();
@@ -1553,8 +1604,10 @@ struct DeviceIO {
     }
 
     // SIMT Stage 2b: 16-warp parallel count wait + warp asc_shfl_up prefix sum + ExpertBlockCount publish.
+    // Safe whenever counts do not depend on QP polling (num_data_qs == 0 or all_peermem_meta).
     __aicore__ bool can_use_simt_stage2b() const {
-        return num_data_qs == 0u && run.shape.num_ranks <= kMaxRanks && run.shape.local_experts() > 0u;
+        return (num_data_qs == 0u || all_peermem_meta) &&
+               run.shape.num_ranks <= kMaxRanks && run.shape.local_experts() > 0u;
     }
 
     __aicore__ bool stage2b_wait_counts_simt(
@@ -1611,8 +1664,9 @@ struct DeviceIO {
         }
         auto* exp_pref = region_ptr<uint32_t>(
             run.workspace_base, run.regions.d_send_staging, l.expert_src_prefix_off);
-        auto* send_counts = is_tilexr_fast_wqe_enabled(run) ?
-            region_ptr<uint32_t>(run.workspace_base, run.regions.d_send_staging, l.src_expert_count_off) : nullptr;
+        auto* send_counts = !send_prefix_ub_ready
+            ? region_ptr<uint32_t>(run.workspace_base, run.regions.d_send_staging, l.src_expert_count_off)
+            : nullptr;
         pipe_fence<PIPE_S, PIPE_V>(5u);
         asc_vf_call<vf_cache_stage3_tables<>>(
             dim3(kDispatchSimtPeerThreads, 1, 1),
@@ -1620,6 +1674,7 @@ struct DeviceIO {
             ub_at<uint32_t>(kUbFastWqePeerPrefOff), ub_at<const UbPeerInfo>(kUbPeerTableOff),
             exp_pref, send_counts, R, L, any_push_payload ? 1u : 0u);
         pipe_fence<PIPE_V, PIPE_S>(5u);
+        if (send_counts != nullptr) send_prefix_ub_ready = true;
         stage3_ub_tables_ready = true;
     }
 
@@ -1663,7 +1718,7 @@ struct DeviceIO {
         uint32_t& out_wait_src, uint32_t& out_wait_batch
     ) {
         if (!any_push_payload) return true;
-        auto* ub_peers = ub_at<const UbPeerInfo>(kUbPeerTableOff);
+        const uint32_t self_rank = run.shape.rank;
         auto* ub_src = ub_at<const uint32_t>(kUbRowSrcOff);
         auto* ub_seq = ub_at<const uint32_t>(kUbRowSeqOff);
         // The SIMT plan reuses the scalar RowDesc buffer for exclusive source ends.
@@ -1672,7 +1727,7 @@ struct DeviceIO {
         while (ready_row < valid) {
             const uint32_t src = ub_src[ready_row];
             const uint32_t end = ends[ready_row];
-            if ((ub_peers[src].flags & kPeerFlagPushPayload) == 0u) {
+            if (src == self_rank) {
                 ready_row = end;
                 continue;
             }
@@ -1691,7 +1746,7 @@ struct DeviceIO {
 
     __aicore__ void copy_routed_block_payload_ub(const DispatchPrivateLayout& l, uint32_t slot, uint32_t valid) {
         mte_copy_routed_block_payload(
-            ub_base, ub_at<const UbPeerInfo>(kUbPeerTableOff), run, l, slot, valid,
+            ub_base, run, l, slot, valid,
             ub_at<const uint32_t>(kUbRowSrcOff), ub_at<const uint32_t>(kUbRowTokenOff),
             ub_at<const uint32_t>(kUbRowSeqOff));
     }
@@ -2380,20 +2435,11 @@ struct DeviceIO {
             return (ub_at<const UbPeerInfo>(kUbPeerTableOff)[peer].flags & kPeerFlagPushPayload) != 0u;
         }
         const auto* ch = channel_for_peer(peer);
-        if (ch == nullptr || ch->backend == static_cast<uint32_t>(CommBackend::kLocalCopy)) {
-            return false;
-        }
-        return !channel_supports_mte_direct_pull(*ch, run.shape.num_max_tokens_per_rank, run.shape.hidden);
+        return ch != nullptr && ch->backend != static_cast<uint32_t>(CommBackend::kLocalCopy);
     }
 
     __aicore__ bool src_uses_push_payload(uint32_t src) const {
-        if (peer_table_ready && src < run.shape.num_ranks) {
-            return (ub_at<const UbPeerInfo>(kUbPeerTableOff)[src].flags & kPeerFlagPushPayload) != 0u;
-        }
-        if (src == run.shape.rank) return false;
-        const auto* ch = find_dispatch_channel(run, CommDirection::kDispatchInput, src);
-        return ch == nullptr ||
-               !channel_supports_mte_direct_pull(*ch, run.shape.num_max_tokens_per_rank, run.shape.hidden);
+        return src != run.shape.rank;
     }
 
     __aicore__ bool send_peer_meta(
@@ -2514,26 +2560,8 @@ struct DeviceIO {
         const uint64_t src_sf = run.input_x_sf + static_cast<uint64_t>(token) * sf_bytes;
 
         if (ch->backend == static_cast<uint32_t>(CommBackend::kMte)) {
-            if (H <= kUbSendMaxHiddenBytes && sf_bytes <= kUbSendMaxSfBytes) {
-                const uint32_t st = src_row_seq & (kUbSendPingPongStages - 1u);
-                const uint32_t ub_x_off = kUbSendPingPongOff + st * kUbSendStageBytes;
-                const uint32_t ub_sf_off = ub_x_off + kUbSendMaxHiddenBytes;
-                auto* ub_x = ub_at<uint8_t>(ub_x_off);
-                auto* ub_sf = ub_at<uint8_t>(ub_sf_off);
-                copy_gm_to_ub(ub_x, reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(src_x)),
-                              1u, H, H, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
-                copy_gm_to_ub(ub_sf, reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(src_sf)),
-                              1u, sf_bytes, sf_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
-                pipe_fence<PIPE_MTE2, PIPE_MTE3>(3u + st);
-                copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(dst_addr)),
-                              ub_x, 1u, H, H, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
-                copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(dst_addr + H)),
-                              ub_sf, 1u, sf_bytes, sf_bytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
-                pipe_fence<PIPE_MTE3, PIPE_MTE2>(3u + st);
-            } else {
-                mte_copy_bytes(ub_base, src_x, dst_addr, H);
-                mte_copy_bytes(ub_base, src_sf, dst_addr + H, sf_bytes);
-            }
+            mte_copy_bytes(ub_base, src_x, dst_addr, H);
+            mte_copy_bytes(ub_base, src_sf, dst_addr + H, sf_bytes);
             return true;
         }
 
@@ -2636,7 +2664,7 @@ struct DeviceIO {
         const uint32_t* row_src, const uint32_t* row_token, const uint32_t* row_payload_seq
     ) {
         mte_copy_routed_block_payload(
-            ub_base, ub_at<const UbPeerInfo>(kUbPeerTableOff), run, l, slot, valid,
+            ub_base, run, l, slot, valid,
             row_src, row_token, row_payload_seq);
     }
 

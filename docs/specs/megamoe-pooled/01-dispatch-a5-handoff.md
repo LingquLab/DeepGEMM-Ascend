@@ -60,13 +60,13 @@ run_dispatch_case() {
     "$MASTER_ADDR" "$MASTER_PORT" "$WORLD_SIZE" "$RANK" "$LOCAL_RANK" \
     "${ND:-8}" 256 --clock-align 1 --clock-align-lead-us 50000 "$@"
 }
-run_dispatch_case --backend mte --mte-mode direct
-# run_dispatch_case --backend mte --mte-mode push
+run_dispatch_case --backend mte
 # run_dispatch_case --backend urma --intra-node mte --tilexr-prefix "$TILEXR_INSTALL" --tilexr-domain 40
 # run_dispatch_case --backend urma --intra-node urma --tilexr-prefix "$TILEXR_INSTALL" --tilexr-domain 41
 ```
 
-- 先看 rank 0 的 `[MULTIRANK-VERIFY]`，三轮含末 rank 空输入，预期 `total_err=0 -> PASS`。DirectPull 跳过 Push 的 Ready 检查，验证拆批和混合路径还要运行 Push 与 URMA。
+- 所有跨卡后端统一走**纯写（Push）+ 提前 Wave-0 + 消费序广度优先波次**：`--backend mte` 走 3-stage 4-row 聚合异步 `MTE2 || MTE3` 写对端 inbox，`--backend urma --intra-node mte` 为机内 MTE 写 + 跨机 TileXR URMA Fast-WQE 写，`--backend urma --intra-node urma` 为全 URMA Fast-WQE 写。
+- 先看 rank 0 的 `[MULTIRANK-VERIFY]`，三轮含末 rank 空输入，预期 `total_err=0 -> PASS`。验证拆批和混合路径需覆盖 MTE、URMA+MTE 混合与全 URMA。
 - 多卡 Host 扫描不超过 `Tmax` 的 `T=64/128/256`。记录跨 rank 最大耗时的 p50、p95、实际时钟对齐状态和偏差。校时失败会退回 TCP barrier，应分开比较。
 - 对比首批可用时间、`RecvInboxWait`、`RecvPayloadCopy` 和 SQ 背压。关注空专家、奇数尾行、跨批续发以及重复轮询。多卡程序通过只能覆盖本次输入实际触发的情况，不能证明出现过 SQ 拆批。
 - 回填 [验证报告](01-dispatch-validation.md) 时记录提交、硬件和工具链、拓扑、形状、核数、预热次数、采样次数和计时范围。历史对比见 [A5 基线与差距分析](01-dispatch-a5-gap-and-plan.md)。

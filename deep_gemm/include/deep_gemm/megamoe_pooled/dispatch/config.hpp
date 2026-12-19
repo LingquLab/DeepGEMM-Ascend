@@ -59,6 +59,9 @@ inline constexpr uint32_t kFastWqeDataBbs = kFastWqeLanesPerJob / kFastWqeWordsP
 inline constexpr uint32_t kFastWqeReadyBbs = 1u;
 inline constexpr uint32_t kFastWqeMinBbs = kFastWqeDataBbs + kFastWqeReadyBbs;
 inline constexpr uint32_t kFastWqeFirstWaveMergeJobs = 3u;
+inline constexpr uint32_t kMtePushStages = 3u;
+inline constexpr uint32_t kMtePushMaxPackRows = 4u;
+inline constexpr uint32_t kMtePushMaxBatchRows = 128u;
 inline constexpr uint32_t kUbAlignBytes = 64u;
 inline constexpr uint32_t kMteAlignBytes = 32u;
 inline constexpr uint32_t kCtrlSlotCountOff = 64u;
@@ -69,19 +72,16 @@ inline constexpr uint32_t kSimtWaitStopMask = 15u;
 inline constexpr uint32_t kDefaultBackoffCycles = 16u;
 
 inline constexpr uint32_t kPeerFlagOwned = 1u << 0;
-inline constexpr uint32_t kPeerFlagDirectPull = 1u << 1;
-inline constexpr uint32_t kPeerFlagPushPayload = 1u << 2;
-inline constexpr uint32_t kPeerFlagUsesQp = 1u << 3;
-inline constexpr uint32_t kPeerFlagPeerMemMeta = 1u << 4;
-inline constexpr uint32_t kPeerFlagSelf = 1u << 5;
+inline constexpr uint32_t kPeerFlagPushPayload = 1u << 1;
+inline constexpr uint32_t kPeerFlagUsesQp = 1u << 2;
+inline constexpr uint32_t kPeerFlagPeerMemMeta = 1u << 3;
+inline constexpr uint32_t kPeerFlagSelf = 1u << 4;
 
-// UB-resident per-peer channel descriptor (64 B), initialized once via SIMT VF to eliminate
+// UB-resident per-peer channel descriptor (48 B), initialized once via SIMT VF to eliminate
 // all linear CommChannelDesc GM scans on hot paths.
-struct alignas(64) UbPeerInfo {
-    uint64_t remote_active_base;    // remote d_recv_inbox base for UBMEM/MTE asc_stcg (0 if QP-only)
+struct alignas(16) UbPeerInfo {
+    uint64_t remote_active_base;    // remote d_recv_inbox base for UBMEM/MTE write (0 if QP-only)
     uint64_t remote_active_offset;  // raw ch->remote_active_offset (for URMA Fast-WQE)
-    uint64_t direct_pull_x_base;    // peer input_x base if kPeerFlagDirectPull, else 0
-    uint64_t direct_pull_sf_base;   // peer input_x_sf base if kPeerFlagDirectPull, else 0
     uint64_t remote_reg_base;       // raw ch->remote_reg_base (for QP writes)
     uint32_t backend;
     uint32_t owner_worker_id;
@@ -90,7 +90,7 @@ struct alignas(64) UbPeerInfo {
     uint32_t abort_ch_idx;          // index of kAbortControl(kD) channel (kNone if none)
     uint32_t pad;
 };
-static_assert(sizeof(UbPeerInfo) == 64u);
+static_assert(sizeof(UbPeerInfo) == 48u);
 
 #ifdef __CCE__
 #define DG_DISPATCH_SIMT_CALLEE __simt_callee__ __aicore__
@@ -348,48 +348,6 @@ __aicore__ constexpr uint64_t sf1_row_bytes(uint32_t hidden) {
 
 __aicore__ constexpr uint64_t row_payload_stride_bytes(uint32_t hidden) {
     return static_cast<uint64_t>(hidden) + sf1_row_bytes(hidden);
-}
-
-// 1-hop kMte DirectPull layout inside peer's symmetric registered region
-// (pointed to by kDispatchInput channel's remote_ctrl_offset / remote_ctrl_bytes):
-//   [0 .. direct_pull_x_bytes)                           : peer input_x [Tmax, H]
-//   [direct_pull_x_bytes .. direct_pull_total_bytes)     : peer input_x_sf [Tmax, H/64] int16
-__aicore__ constexpr uint64_t direct_pull_x_bytes(uint32_t Tmax, uint32_t hidden) {
-    const uint64_t raw = static_cast<uint64_t>(Tmax) * hidden;
-    return (raw + kRegionAlignBytes - 1u) & ~(kRegionAlignBytes - 1u);
-}
-
-__aicore__ constexpr uint64_t direct_pull_total_bytes(uint32_t Tmax, uint32_t hidden) {
-    return direct_pull_x_bytes(Tmax, hidden) + static_cast<uint64_t>(Tmax) * sf1_row_bytes(hidden);
-}
-
-__aicore__ inline bool channel_supports_mte_direct_pull(
-    const CommChannelDesc& ch, uint32_t Tmax, uint32_t hidden
-) {
-    if (ch.backend != static_cast<uint32_t>(CommBackend::kMte) ||
-        ch.explicit_payload_base != 1u || ch.remote_reg_base == 0u) {
-        return false;
-    }
-    const uint64_t needed = direct_pull_total_bytes(Tmax, hidden);
-    return needed > 0u && ch.remote_ctrl_bytes >= needed;
-}
-
-__aicore__ inline bool remote_direct_pull_addrs(
-    const CommChannelDesc& ch, uint32_t Tmax, uint32_t hidden,
-    uint64_t& out_x_base, uint64_t& out_sf_base
-) {
-    if (!channel_supports_mte_direct_pull(ch, Tmax, hidden)) return false;
-    const uint64_t needed = direct_pull_total_bytes(Tmax, hidden);
-    uint64_t base = 0u;
-    if (ch.remote_ctrl_offset > ch.remote_reg_bytes ||
-        ch.remote_ctrl_bytes > ch.remote_reg_bytes - ch.remote_ctrl_offset ||
-        needed > ch.remote_ctrl_bytes) {
-        return false;
-    }
-    base = ch.remote_reg_base + ch.remote_ctrl_offset;
-    out_x_base = base;
-    out_sf_base = base + direct_pull_x_bytes(Tmax, hidden);
-    return true;
 }
 
 __aicore__ constexpr uint32_t ceil_div_u32(uint32_t a, uint32_t b) {

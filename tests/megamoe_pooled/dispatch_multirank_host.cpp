@@ -11,7 +11,7 @@
 //
 // Run (one process per rank):
 //   ./dispatch_multirank_host <dispatch_snapshot.o> <master_ip> <master_port> <world_size> <rank> <local_dev> \
-//     [N_D=8] [T_max=256] [--backend mte|urma] [--mte-mode direct|push] [--intra-node mte|urma] \
+//     [N_D=8] [T_max=256] [--backend mte|urma] [--intra-node mte|urma] \
 //     [--tilexr-prefix <dir>] [--tilexr-domain 40] [--clock-align 0|1] [--clock-align-lead-us 50000]
 
 #include <arpa/inet.h>
@@ -631,7 +631,7 @@ int main(int argc, char** argv) {
         std::fprintf(
             stderr,
             "Usage: %s <dispatch_snapshot.o> <master_ip> <master_port> <world> <rank> <local_dev> "
-            "[N_D=8] [T_max=256] [--backend mte|urma] [--mte-mode direct|push] [--intra-node mte|urma] "
+            "[N_D=8] [T_max=256] [--backend mte|urma] [--intra-node mte|urma] "
             "[--tilexr-prefix <dir>] [--tilexr-domain 40] [--clock-align 0|1] [--clock-align-lead-us 50000]\n",
             argv[0]);
         return 1;
@@ -645,7 +645,6 @@ int main(int argc, char** argv) {
     uint32_t N_D = 8u;
     uint32_t Tmax = 256u;
     bool use_urma_backend = false;
-    bool use_direct_pull = true;
     bool intra_node_urma = false;
     int tilexr_domain = 40;
     const char* env_txr = std::getenv("TILEXR_INSTALL");
@@ -663,16 +662,6 @@ int main(int argc, char** argv) {
                 use_urma_backend = true;
             } else {
                 std::fprintf(stderr, "Unknown --backend '%s' (expected mte|urma)\n", bk);
-                return 1;
-            }
-        } else if (std::strcmp(argv[i], "--mte-mode") == 0 && i + 1 < argc) {
-            const char* mode = argv[++i];
-            if (std::strcmp(mode, "direct") == 0) {
-                use_direct_pull = true;
-            } else if (std::strcmp(mode, "push") == 0) {
-                use_direct_pull = false;
-            } else {
-                std::fprintf(stderr, "Unknown --mte-mode '%s' (expected direct|push)\n", mode);
                 return 1;
             }
         } else if (std::strcmp(argv[i], "--intra-node") == 0 && i + 1 < argc) {
@@ -750,10 +739,10 @@ int main(int argc, char** argv) {
     };
     const uint64_t ws_bytes = align128(run.regions.total_bytes);
     const uint64_t x_off = ws_bytes;
-    const uint64_t dp_x_bytes = direct_pull_x_bytes(Tmax, kH);
-    const uint64_t sf_off = x_off + dp_x_bytes;
-    const uint64_t dp_total_bytes = direct_pull_total_bytes(Tmax, kH);
-    const uint64_t mbox_off = align128(x_off + dp_total_bytes);
+    const uint64_t x_reg_bytes = align128(static_cast<uint64_t>(Tmax) * kH);
+    const uint64_t sf_off = x_off + x_reg_bytes;
+    const uint64_t sf_reg_bytes = align128(static_cast<uint64_t>(Tmax) * sf1_row_bytes(kH));
+    const uint64_t mbox_off = sf_off + sf_reg_bytes;
     const uint64_t mbox_bytes = static_cast<uint64_t>(world) * sizeof(clock_align::Mailbox);
     const uint64_t sym_total_bytes = align128(mbox_off + mbox_bytes);
 
@@ -818,10 +807,6 @@ int main(int argc, char** argv) {
             d.remote_reg_bytes = sym_total_bytes;
             d.remote_active_offset = run.regions.d_recv_inbox.offset;
             d.remote_active_bytes = run.regions.d_recv_inbox.bytes;
-            if (use_direct_pull) {
-                d.remote_ctrl_offset = x_off;
-                d.remote_ctrl_bytes = dp_total_bytes;
-            }
         }
         d.explicit_payload_base = 1u;
         channels.push_back(d);
@@ -1156,7 +1141,7 @@ int main(int argc, char** argv) {
     const uint32_t total_err = coord.reduce_sum_u32(local_err);
     const char* mode_tag =
         use_urma_backend ? (intra_node_urma ? "urma-fullmesh" : "urma+mte-intra")
-                         : (use_direct_pull ? "mte-direct" : "mte-push");
+                         : "mte-write";
     if (rank == 0u) {
         std::printf("[MULTIRANK-VERIFY] world=%u N_D=%u E=%u mode=%s rounds=3 empty_last_rank=1 total_err=%u -> %s\n",
                     world, N_D, E, mode_tag, total_err, total_err == 0u ? "PASS" : "FAIL");

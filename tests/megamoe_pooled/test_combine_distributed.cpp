@@ -1,6 +1,7 @@
 // Copyright (c) 2026, DeepGEMM Ascend contributors.
 // Offline integration checks for distributed fixtures and their error oracle.
 #include "combine_distributed.hpp"
+#include "combine_trace.hpp"
 #include <cstdio>
 #include <set>
 #include <tuple>
@@ -136,8 +137,36 @@ void test_queue_identities() {
     rejected([&] { sq_ids.identify(shared_control); });
 }
 
+void test_trace_record() {
+    namespace trace = pooled_combine_trace;
+    trace::Record sender{};
+    sender.epoch = 2; sender.rank = 3; sender.worker = 0; sender.send_rows = 192;
+    sender.ticks[trace::entry] = 100;
+    sender.ticks[trace::initialized] = 110;
+    sender.ticks[trace::first_send] = 120;
+    sender.ticks[trace::data_done] = 800;
+    sender.ticks[trace::notify_done] = 850;
+    sender.ticks[trace::c_end] = 990;
+    sender.ticks[trace::exit] = 1000;
+    sender.work[trace::send_submit] = 300;
+    t::require(trace::valid(sender, 2, 3, 0, true, false), "valid Send trace rejected");
+    t::require(!trace::valid(sender, 1, 3, 0, true, false), "stale trace accepted");
+    sender.ticks[trace::notify_done] = 700;
+    t::require(!trace::valid(sender, 2, 3, 0, true, false), "reversed Send interval accepted");
+    trace::Record reducer{};
+    reducer.epoch = 2; reducer.rank = 3; reducer.worker = 8; reducer.reduce_tokens = 32;
+    reducer.ticks[trace::entry] = 100;
+    reducer.ticks[trace::initialized] = 110;
+    reducer.ticks[trace::first_reduce] = 800;
+    reducer.ticks[trace::reduce_done] = 950;
+    reducer.ticks[trace::exit] = 1000;
+    t::require(trace::valid(reducer, 2, 3, 8, false, true), "valid Reduce trace rejected");
+    reducer.work[trace::reduce_call] = 1000;
+    t::require(!trace::valid(reducer, 2, 3, 8, false, true), "impossible work duration accepted");
+}
+
 int main() {
-    test_routes(); test_oracle(); test_queue_identities();
+    test_routes(); test_oracle(); test_queue_identities(); test_trace_record();
     t::Options invalid; invalid.nnodes = 33; rejected([&] { invalid.validate(); });
     invalid = {}; invalid.aivs = 62; rejected([&] { invalid.validate(); });
     invalid = {}; invalid.tokens = UINT32_MAX; rejected([&] { invalid.validate(); });

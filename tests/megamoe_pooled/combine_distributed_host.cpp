@@ -12,6 +12,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <dlfcn.h>
+#ifdef DEEP_GEMM_COMBINE_TRACE
+#include "combine_trace.hpp"
+#endif
 
 namespace t = pooled_combine_test;
 namespace p = deep_gemm::megamoe_pooled;
@@ -58,6 +61,9 @@ struct Runtime {
     aclrtBinHandle binary = nullptr;
     aclrtFuncHandle kernel = nullptr;
     Buffer output, weights, config, descriptors, handles;
+#ifdef DEEP_GEMM_COMBINE_TRACE
+    Buffer traces;
+#endif
 
     template <class T> std::vector<T> gather(const T& value) const {
         std::vector<T> result(options.world());
@@ -107,12 +113,19 @@ struct Runtime {
         }
         t::require(all_gather, "TileXR SDK lacks HostAllGatherTimeout");
         acl_check(aclrtBinaryLoadFromFile(o.binary.c_str(), nullptr, &binary), "load kernel binary");
+#ifdef DEEP_GEMM_COMBINE_TRACE
+        acl_check(aclrtBinaryGetFunction(binary, "pooled_combine_snapshot_trace", &kernel), "find trace entry");
+#else
         acl_check(aclrtBinaryGetFunction(binary, "pooled_combine_snapshot", &kernel), "find C-only entry");
+#endif
     }
     void close() {
         // All ranks reached the final verification barrier and every stream
         // retired before any registered storage or descriptor can be released.
         descriptors.close(); handles.close(); config.close(); weights.close(); output.close();
+#ifdef DEEP_GEMM_COMBINE_TRACE
+        traces.close();
+#endif
         acl_check(aclrtBinaryUnLoad(binary), "unload binary"); binary = nullptr;
         acl_check(aclrtDestroyStream(stream), "destroy stream"); stream = nullptr;
         tilexr_check(TileXRCommDestroy(comm), "destroy communicator"); comm = nullptr;
@@ -209,6 +222,10 @@ void execute(Runtime& runtime, const t::Options& options) {
     runtime.output.allocate(snapshot.output_bytes() + 128u);
     runtime.weights.allocate(uint64_t{options.hidden} * (options.fp32 ? 4u : 2u));
     runtime.config.allocate(sizeof(p::RunConfig));
+#ifdef DEEP_GEMM_COMBINE_TRACE
+    runtime.traces.allocate(uint64_t{options.aivs} * sizeof(pooled_combine_trace::Record));
+    std::vector<pooled_combine_trace::Record> traces(options.aivs);
+#endif
     const std::vector<uint32_t> weights(options.hidden, options.fp32 ? 0x3f800000u : 0x3f803f80u);
     runtime.weights.upload(weights.data(), runtime.weights.bytes);
     snapshot.run.output_y = runtime.output.address(); snapshot.run.rms_weight = runtime.weights.address();
@@ -227,8 +244,15 @@ void execute(Runtime& runtime, const t::Options& options) {
                              snapshot.image(), snapshot.run.workspace_bytes, ACL_MEMCPY_HOST_TO_DEVICE), "upload snapshot");
         runtime.config.upload(&snapshot.run, sizeof(snapshot.run));
         acl_check(aclrtMemset(runtime.output.data, runtime.output.bytes, 0xcc, runtime.output.bytes), "output guards");
+#ifdef DEEP_GEMM_COMBINE_TRACE
+        acl_check(aclrtMemset(runtime.traces.data, runtime.traces.bytes, 0, runtime.traces.bytes), "reset traces");
+#endif
         runtime.barrier(uint64_t{epoch} * 4u + 1u);
+#ifdef DEEP_GEMM_COMBINE_TRACE
+        struct { void* config; void* records; } parameters{runtime.config.data, runtime.traces.data};
+#else
         struct { void* config; } parameters{runtime.config.data};
+#endif
         acl_check(aclrtLaunchKernelWithHostArgs(runtime.kernel, options.aivs, runtime.stream, nullptr,
                   &parameters, sizeof(parameters), nullptr, 0), "launch pooled Combine");
         acl_check(aclrtSynchronizeStream(runtime.stream), "retire Combine stream");
@@ -238,6 +262,36 @@ void execute(Runtime& runtime, const t::Options& options) {
         acl_check(aclrtMemcpy(output.data(), output.size(), runtime.output.data, output.size(),
                              ACL_MEMCPY_DEVICE_TO_HOST), "read output");
         snapshot.verify(output);
+#ifdef DEEP_GEMM_COMBINE_TRACE
+        acl_check(aclrtMemcpy(traces.data(), runtime.traces.bytes, runtime.traces.data,
+                             runtime.traces.bytes, ACL_MEMCPY_DEVICE_TO_HOST), "read traces");
+        const auto group = c::groups(options.aivs);
+        for (uint32_t worker = 0; worker < options.aivs; ++worker) {
+            const auto& record = traces[worker];
+            const bool sender = worker < group.send, reducer = options.aivs == 1 || !sender;
+            t::require(pooled_combine_trace::valid(record, epoch, options.rank(), worker, sender, reducer),
+                       "invalid trace identity or event order");
+            uint32_t send_rows = 0;
+            if (sender) for (uint32_t block = 0; block < snapshot.nblocks; ++block) {
+                const auto* desc = p::block_desc_ptr(snapshot.host_base() + snapshot.run.regions.block_desc.offset, block);
+                const auto segment = c::partition(desc->valid, desc->b, worker, group.send);
+                send_rows += segment.end - segment.begin;
+            }
+            const uint32_t local = options.aivs == 1 ? 0 : worker - group.send;
+            const uint32_t reduce_tokens = reducer && local < options.tokens ?
+                1u + (options.tokens - 1u - local) / group.reduce : 0u;
+            t::require(record.send_rows == send_rows && record.reduce_tokens == reduce_tokens,
+                       "trace row/token count mismatch");
+            std::printf("COMBINE_TRACE {\"rank\":%u,\"epoch\":%u,\"worker\":%u,\"send_rows\":%u,\"reduce_tokens\":%u,\"ticks\":[",
+                        options.rank(), epoch, worker, record.send_rows, record.reduce_tokens);
+            for (uint32_t i = 0; i < pooled_combine_trace::point_count; ++i)
+                std::printf("%s%llu", i ? "," : "", static_cast<unsigned long long>(record.ticks[i]));
+            std::printf("],\"work\":[");
+            for (uint32_t i = 0; i < pooled_combine_trace::work_count; ++i)
+                std::printf("%s%llu", i ? "," : "", static_cast<unsigned long long>(record.work[i]));
+            std::printf("]}\n");
+        }
+#endif
         runtime.barrier(uint64_t{epoch} * 4u + 3u);
         std::printf("ROUND_PASS rank=%u world=%u epoch=%u blocks=%u\n", options.rank(), options.world(), epoch, snapshot.nblocks);
         std::fflush(stdout);

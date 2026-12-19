@@ -1,0 +1,137 @@
+#pragma once
+
+// Copyright (c) 2026, DeepGEMM Ascend contributors.
+// Test-only observer of the existing Engine/DeviceIO. Each AIV writes one
+// record after it retires; counters do not participate in the pool protocol.
+#include <cstdint>
+
+namespace pooled_combine_trace {
+enum Point : uint32_t { entry, initialized, first_send, data_done, notify_done,
+                        first_reduce, reduce_done, c_end, exit, point_count };
+enum Work : uint32_t { send_submit, queue_service, mte_drain, reduce_call, work_count };
+struct alignas(128) Record {
+    uint64_t ticks[point_count];
+    uint64_t work[work_count];
+    uint32_t epoch, rank, worker, send_rows, reduce_tokens, reserved;
+};
+static_assert(sizeof(Record) == 128);
+
+inline bool valid(const Record& r, uint32_t epoch, uint32_t rank, uint32_t worker,
+                  bool sender, bool reducer) {
+    if (r.epoch != epoch || r.rank != rank || r.worker != worker || !r.ticks[entry] ||
+        r.ticks[initialized] < r.ticks[entry] || r.ticks[exit] < r.ticks[initialized]) return false;
+    if (sender && (r.ticks[data_done] < r.ticks[initialized] ||
+                   r.ticks[notify_done] < r.ticks[data_done] ||
+                   r.ticks[exit] < r.ticks[notify_done])) return false;
+    if (r.send_rows && (!sender || r.ticks[first_send] < r.ticks[initialized] ||
+                        r.ticks[data_done] < r.ticks[first_send])) return false;
+    if (reducer && (r.ticks[reduce_done] < r.ticks[initialized] ||
+                    r.ticks[exit] < r.ticks[reduce_done])) return false;
+    if (r.reduce_tokens && (!reducer || r.ticks[first_reduce] < r.ticks[initialized] ||
+                            r.ticks[reduce_done] < r.ticks[first_reduce])) return false;
+    if (worker == 0u && (r.ticks[c_end] < r.ticks[initialized] || r.ticks[exit] < r.ticks[c_end])) return false;
+    for (uint32_t i = 0; i < work_count; ++i)
+        if (r.work[i] > r.ticks[exit] - r.ticks[entry]) return false;
+    return true;
+}
+
+#ifdef __CCE__
+namespace p = deep_gemm::megamoe_pooled;
+namespace c = p::combine;
+
+template <typename Out, bool RMS>
+struct Observer : c::DeviceIO<Out, RMS> {
+    using Base = c::DeviceIO<Out, RMS>;
+    Record& record;
+    uint32_t senders, workers;
+    __aicore__ Observer(const p::RunConfig& run, uint32_t id, uint32_t size, Record& trace)
+        : Base(run, id, size), record(trace), senders(c::groups(size).send), workers(size) {}
+    __aicore__ static uint64_t now() { return p::DeviceMemOps::now_cycle(); }
+    __aicore__ bool send(uint32_t s, uint32_t m, const p::RowDesc& row, bool shared, uint64_t& goal) {
+        const auto start = now();
+        if (!record.ticks[first_send]) record.ticks[first_send] = start;
+        const bool result = Base::send(s, m, row, shared, goal);
+        record.work[send_submit] += now() - start;
+        if (result) ++record.send_rows;
+        return result;
+    }
+    __aicore__ void service() {
+        if (Base::id < senders && !record.ticks[data_done]) {
+            const auto start = now();
+            Base::service();
+            record.work[queue_service] += now() - start;
+        } else Base::service();
+    }
+    __aicore__ void drain_mte() {
+        const auto start = now();
+        Base::drain_mte();
+        record.work[mte_drain] += now() - start;
+    }
+    __aicore__ bool reduce(uint32_t token, const uint32_t* ids, uint32_t count) {
+        const auto start = now();
+        if (!record.ticks[first_reduce]) record.ticks[first_reduce] = start;
+        const bool result = Base::reduce(token, ids, count);
+        record.work[reduce_call] += now() - start;
+        if (result) ++record.reduce_tokens;
+        return result;
+    }
+    __aicore__ void private_store(uint64_t index, uint32_t value) {
+        Base::private_store(index, value);
+        if (value != Base::run.epoch) return;
+        if (Base::id < senders && index == Base::p.data_done + Base::id) record.ticks[data_done] = now();
+        else if (Base::id < senders && index == Base::p.notify_done + Base::id) record.ticks[notify_done] = now();
+        else if ((workers == 1u || Base::id >= senders) &&
+                 index == Base::p.reduce_done + (workers == 1u ? 0u : Base::id - senders))
+            record.ticks[reduce_done] = now();
+    }
+    __aicore__ void store(const p::RegionEntry& region, uint64_t index, uint32_t value) {
+        Base::store(region, index, value);
+        if (region.offset == Base::run.regions.c_end.offset && value == Base::run.epoch)
+            record.ticks[c_end] = now();
+    }
+};
+
+template <typename Out, bool RMS>
+__aicore__ inline void run(const p::RunConfig& config, uint32_t id, uint32_t workers,
+                           __gm__ Record* output, uint64_t entry_tick) {
+    Record trace{};
+    trace.epoch = config.epoch; trace.rank = config.shape.rank; trace.worker = id;
+    trace.ticks[entry] = entry_tick;
+    Observer<Out, RMS> io(config, id, workers, trace);
+    c::Engine<Observer<Out, RMS>> engine(io, id, workers);
+    trace.ticks[initialized] = p::DeviceMemOps::now_cycle();
+    const uint64_t start = p::DeviceMemOps::now_cycle();
+    uint64_t stop_at = 0;
+    // Same bounded driver policy as combine::run; Engine and transport are reused.
+    for (;;) {
+        if (engine.step() != c::Progress::pending) break;
+        const auto elapsed = p::DeviceMemOps::now_cycle() - start;
+        if (elapsed > c::kWaitCycles && !stop_at) {
+            if (engine.on_wait_timeout() == c::Progress::complete) break;
+            stop_at = elapsed;
+        }
+        if (stop_at && elapsed - stop_at > c::kWaitCycles) break;
+    }
+    trace.ticks[exit] = p::DeviceMemOps::now_cycle();
+    auto* source = reinterpret_cast<const uint8_t*>(&trace);
+    auto* destination = reinterpret_cast<__gm__ uint64_t*>(output + id);
+    for (uint32_t i = 0; i < sizeof(Record) / sizeof(uint64_t); ++i) {
+        uint64_t word;
+        __builtin_memcpy(&word, source + i * sizeof(word), sizeof(word));
+        p::DeviceMemOps::store64(destination + i, word);
+    }
+    p::DeviceMemOps::barrier_ddr();
+}
+
+__aicore__ inline void launch(const p::RunConfig& config, uint32_t id, uint32_t workers,
+                              __gm__ Record* output, uint64_t start) {
+    if (config.output_is_fp32) {
+        if (config.enable_rms_norm) run<float, true>(config, id, workers, output, start);
+        else run<float, false>(config, id, workers, output, start);
+    } else {
+        if (config.enable_rms_norm) run<bfloat16_t, true>(config, id, workers, output, start);
+        else run<bfloat16_t, false>(config, id, workers, output, start);
+    }
+}
+#endif
+}  // namespace pooled_combine_trace

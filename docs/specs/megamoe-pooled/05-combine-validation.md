@@ -385,3 +385,39 @@ The cross-zone session retains the combined
 statistics above. Bootstrap ports were 29822 for correctness and 29823 for
 profiling, both on `.61`, domain 0. No device reset or unrelated process
 termination was used to acquire the devices.
+
+### POD3 .63/.64 migration and BS256 baseline (2026-12-19)
+
+The complete 340-file tracked snapshot at
+`a0ae998d494ceef96c6bc11d3d936213361f64cf` was deployed and manifest-verified
+on both hosts at `/home/cyj/DeepGEMM-Ascend-combine-a0ae998d494c`.
+Device/Host compilation and linking passed on both. The device ELF, native
+Host executable and installed TileXR library hashes exactly match the .61/.62
+baseline above. Both hosts report Ascend950DT, CANN 9.2.0, valid local RootInfo
+and eight healthy devices. This is a full source snapshot, not a Git checkout;
+unrelated untracked blue drafts were not copied.
+
+With all devices idle immediately before each phase, the same EP16 / T=256
+per rank / H=5120 / P=6 / BF16 / 16 AIV / no Shared or RMS procedure passed
+the two-epoch unprofiled correctness gate and all 960 profiled rank-rounds.
+Every rank supplied 60 named tasks; discard ten warmups and retain 50. Both
+launchers exited 0, with no cleanup errors or owned rank processes remaining.
+
+| Per-iteration maximum over 16 ranks | .61/.62 (us) | .63/.64 (us) |
+|---|---:|---:|
+| Mean | 1656.684 | 1703.280 |
+| Median | 1623.321 | 1700.026 |
+| P95 | 1907.205 | 1741.841 |
+| Maximum | 1929.107 | 1816.627 |
+
+The new run's minimum is 1677.199 us and population standard deviation
+23.096 us across the 50 maxima. These different host-pair runs use identical
+binaries, but do not control clock/power or establish exclusive occupancy
+throughout; they are not evidence of a code performance change.
+
+Both hosts retain `/home/cyj/combine-6364-bs256-perf-4467a65c0a5b`, with the
+same correctness/profile layout as above. Master is `.63`, domain 0, ports
+29832/29833. The green session retains `combine-6364-prepared.json` and
+`combine-6364-performance-summary.json`. This capture gives whole-kernel task
+durations; stage attribution requires the separate opt-in trace build described
+in the runner guide. Its results must remain separate from this baseline.

@@ -23,7 +23,11 @@ case "$mode" in
     build) ;;
     *) echo "usage: $0 build [BUILD_DIR] | cpu | sanitize" >&2; exit 2 ;;
 esac
-build_dir=${2:-"$repo_dir/.build/pooled_combine"}
+build_name=pooled_combine
+if [[ ${COMBINE_TRACE:-0} == 1 ]]; then
+    build_name=pooled_combine_trace
+fi
+build_dir=${2:-"$repo_dir/.build/$build_name"}
 mkdir -p -- "$build_dir"
 build_dir=$(cd -- "$build_dir" && pwd)
 sdk=${ASCEND_HOME_PATH:?load the target CANN environment first}
@@ -39,6 +43,10 @@ host_flags=(-std=c++20 -O2 -Wall -Wextra -Werror -Ideep_gemm/include -I"$tilexr_
 if [[ -n ${COMBINE_SLICE_CHANNELS:-} ]]; then
     kernel_flags+=(-DDEEP_GEMM_COMBINE_SLICE_CHANNELS="$COMBINE_SLICE_CHANNELS")
     host_flags+=(-DDEEP_GEMM_COMBINE_SLICE_CHANNELS="$COMBINE_SLICE_CHANNELS")
+fi
+if [[ ${COMBINE_TRACE:-0} == 1 ]]; then
+    kernel_flags+=(-DDEEP_GEMM_COMBINE_TRACE=1)
+    host_flags+=(-DDEEP_GEMM_COMBINE_TRACE=1)
 fi
 CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$sdk/bin/bisheng" "${kernel_flags[@]}" \
     -c tests/megamoe_pooled/combine_snapshot.asc -o "$build_dir/combine.rel.o"

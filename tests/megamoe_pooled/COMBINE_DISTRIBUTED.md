@@ -151,3 +151,31 @@ EP16、每 rank BS256、H5120、TopK6、BF16、16 AIV 的官方 msprof 实测结
 P50 为 1623.321 us，平均 1656.684 us，P95 为 1907.205 us。独立正确性门禁及
 全部 profiling 轮次均通过。该结果只覆盖预加载 Mock D/G 的独立 Combine；
 计时口径、工具参数、产物哈希、统计及原始日志位置见上述验证记录。
+
+## 可选阶段诊断构建
+
+`COMBINE_TRACE=1` 构建独立的 `pooled_combine_snapshot_trace` 入口和匹配 Host，
+默认输出到 `.build/pooled_combine_trace`。普通构建仍使用原入口和产物目录：
+
+```bash
+COMBINE_TRACE=1 bash tests/megamoe_pooled/run_combine_distributed.sh build
+python3 tests/megamoe_pooled/run_combine_distributed.py \
+  --build-dir .build/pooled_combine_trace \
+  --nnodes 2 --node-rank 0 --master-addr 192.0.2.10 \
+  --tokens 256 --topk 6 --hidden 5120 --aivs 16 --iterations 13
+```
+
+另一端同时启动并设置 `--node-rank 1`。诊断入口使用原 Engine、DeviceIO 和队列，
+增加独立输出参数，每 AIV 退休时写一个 128 B 记录，不参与跨核或跨 rank 同步。
+Host 保留原正确性检查，另验记录身份、阶段顺序及发送行数/归约 token 数，输出
+`COMBINE_TRACE` JSON 行。计数器为 `asc_get_system_cycle` 原始值；换算前须确认
+目标型号/工具包频率，并以同轮官方 msprof Task Duration 检查时间尺度。
+
+`ticks` 依次为入口、IO 初始化完成、首次 Send、DataDone、NotifyDone、首次
+Reduce、ReduceDone、S0 发布 CEnd、退出。`work` 依次累计发送提交、DataDone 前
+队列 service、MTE 排空、Reduce 调用的返回耗时。这些是调用区间，不是 DMA/NIC
+独占硬件时间；跨 AIV 和异步搬运有重叠，不能简单累加。Reduce 开始前的区间
+包含 Ready 门控等待，不是归约计算耗时。IO 构造前的时间包含入口配置读取。
+
+插桩构建只用于诊断。报告其相对独立、未插桩基线的时间变化；不要把插桩结果
+替代性能基线。原始记录和 msprof 应按 rank、epoch 对齐，先剔除预热，再分析。

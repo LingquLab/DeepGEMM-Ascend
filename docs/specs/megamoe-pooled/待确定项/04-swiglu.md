@@ -68,3 +68,9 @@
 1. **块发现（S 池内闭环去重）**：S 池内部由单一块发现者按逻辑块 `b`（`s = b % B`, `g = 1 + b / B`）用 `asc_load_dev` 轮询 `PlanReady[s] == g`，经 `DSB_DDR` 后读取校验 `Block[s]`，将其拆分为 `A = (kind ? F * I : I) / 256` 个片任务写入 S 池内部任务队列，供池内所有 AIV 并行消费。其余 AIV 不直接轮询 `PlanReady[s]`，从而在 `B=1` 复用时避免慢核误判跨代跳过。
 2. **片计算与发布**：任意 AIV 领取 `(b, s, g, kind, valid, a)` 后，轮询 `asc_load_dev(&GUReady[s, a]) == g` → `DSB_DDR` → 分 tile（如 `TILE_M=32`）解耦流水读 `GU` / 计算 SwiGLU+MXFP8 / 写 `X2` 与 `SF2` → `MTE2` 与 `MTE3` 汇合到 `PIPE_S` → `DSB_DDR` → `asc_store_dev(&ActReady[s, a], g)`。
 3. **块计数与退出**：每个逻辑块最后一片完成时，在 S 池内部原子递增 `completed_blocks`。当发现者观察到 `asc_load_dev(&DEnd) == epoch` 并读取 `nblocks` 后，全池等待 `completed_blocks == nblocks`（`nblocks == 0` 直接通过），汇合并确认无在途访存后，由单一核执行 `DSB_DDR` + `asc_store_dev(&SEnd, epoch)`。
+
+---
+
+## 三、2026-12-19：v2 定稿后补充评审结论（`S-V2-01` 已批准，纳入 `MM-017`）
+
+**负责人决定（2026-12-19）**：已批准 ④ SwiGLU 提出的 `S-V2-01`（在 `PoolPrivateSizes`/`RegionTable` 新增默认 128 B 的 `s_private` 私有同步槽并纳入 `local_signal_zero_range` 自动清零），要求由 **③ GMM 与 `W-V2-01`（`w_private`）合并在同一次阶段 0b 公共头补丁中统一落地**（见 [MM-017](../方案细化待定文档.md#mm-017) 与 [README §6.1](../README.md)）。阶段 0b 合入 `codex/megamoe-pooled-dev` 后，② W、③ G、④ S 立即优先合入并推进阶段 2 单卡三池联合验证。

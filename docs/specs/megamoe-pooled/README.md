@@ -156,9 +156,9 @@ SF2(s, 4*a + p, m)  = ((s * (Jmax / 64) + 4 * a + p) * 128 + m) * 2
 
 | 阶段 | 允许合入的内容 | 前置准入条件（缺一不可） | 本阶段必过验收 |
 |---|---|---|---|
-| **阶段 0（底座，必须最先合入）** | ③ 交付公共头文件目录 `deep_gemm/include/deep_gemm/megamoe_pooled/`（见 §7）、`validate_run_config` 及 `tests/megamoe_pooled/test_common_layout.cpp`；③④② 交付 A5 实机跨引擎可见性探针 | 五模块签字确认 v2 协议与头文件分工 | 字节级布局单测全绿；A5 实机通过 `FIX→GM→MTE2`、`MTE3→GM→MTE2` 及 `AIC(MTE2→PIPE_S)` 读退役探针（含不插屏障反例） |
-| **阶段 1（单模块独立自验）** | ② W、③ G、④ S、① D、⑤ C 各自独立合入模块实现与独立快照单测（不改动其他模块） | **阶段 0 已合入**；模块强制 `#include <deep_gemm/megamoe_pooled/common.hpp>`，零私有 ABI/常量副本 | 各模块用 GM 快照或轻量 Mock 通过各自子文档规定的独立验收用例 |
-| **阶段 2（单卡计算三池串联）** | **`W + G + S` 实核串联集成用例**（Host 静态灌入 `Block`/`Row`/`X1`/`ExpertBlockCount`/`DEnd` 替代 D，配大 `B` 一字排开免等 C） | **阶段 1 中 ②、③、④ 均已合入** | 真 AIV（W/S）↔ 真 AIC（G）跨引擎协同跑通，`GU`/`X2`/`SF2`/`Z` 与 Python 参考逐 bit 对齐，覆盖 `L=6/7` 权重槽轮转与空专家 |
+| **阶段 0（底座，必须最先合入）** | - **阶段 0a（已合入 `19c7d2c`）**：③ 交付 6 文件分层公共头 `common.hpp`、`validate_run_config`、`test_common_layout.cpp` 及 A5 可见性探针<br>- **阶段 0b（`MM-017` 补丁，须先于阶段 1 合入）**：③ 一次性补齐 `w_private`（`W-V2-01`）与 `s_private`（`S-V2-01`，128 B）进 `PoolPrivateSizes`/`RegionTable`/`local_signal_zero_range`（同步补全 `K32/W4` 偏移与校验） | 五模块签字确认 v2 协议与头文件分工；②④ 不单方改公共头 | 字节级布局单测全绿；A5 实机通过 `FIX→GM→MTE2`、`MTE3→GM→MTE2` 及 `AIC(MTE2→PIPE_S)` 读退役探针（含不插屏障反例） |
+| **阶段 1（单模块独立自验 · 允许 ②③④ 优先合入）** | **优先批次（单卡可验）**：② W、③ G、④ S 各自合入 `megamoe_pooled/{weights,gmm,swiglu}/` 及独立单测<br>**通信批次（并行推进，不阻塞阶段 2）**：① D、⑤ C 各自完成 A5 独立验证后合入 `megamoe_pooled/{dispatch,combine}/` | **阶段 0a + 0b 均已合入**；模块强制 `#include <deep_gemm/megamoe_pooled/common.hpp>`，零私有 ABI/常量副本，不私自修改公共头 | 各模块用 GM 快照或轻量 Mock 通过各自子文档规定的 CPU 与 Ascend A5 独立验收用例 |
+| **阶段 2（单卡计算三池串联 · 优先推进，不等 ①⑤）** | **`W + G + S` 单卡真核串联集成用例**（单次 `__mix__(1, 2)` 32 Mix Block 启动：`32 AIC (G) + 16 AIV0 (W) + N_S AIV (S)`；Host 静态灌入 `Block`/`Row`/`X1`/`ExpertBlockCount`/`DEnd` 替代 D，配大 `B` 一字排开免等 C） | **阶段 1 中 ②、③、④ 均已合入**（无需等待 ①、⑤ 合入） | 真 AIV（W/S）↔ 真 AIC（G）在 Ascend A5 单卡实核协同跑通，`GU`/`X2`/`SF2`/`Z` 与参考逐 bit 对齐，覆盖 `L=6/7` 3+3 权重槽轮转、连续空专家 `e=0,3`、shared 双零拷贝（`F=1/2`）、尾块及三池 `Abort` 联退 |
 | **阶段 3（单卡五池闭环）** | **接入单卡 ① D + ⑤ C**，完成 `R=1` 环回五池端到端 | **阶段 2 通过**，且阶段 1 中 ①、⑤ 均已合入 | 先以大 `B` 一字排开打通 `X→Y` 全链路（shared 双零拷贝、尾块、空专家、RMSNorm）；再以 **`B=1`** 压测槽位复用与逐池 `Abort` 退出 |
 | **阶段 4（跨卡通信合龙）** | 先合入 **`D + C` 跨卡通信骨架验证**（中间可用直通 Mock 替代 `W+G+S`），通过后再切回真 `W+G+S` 完成 `EP8/EP64` 五池合龙 | **阶段 3 通过** | 验通 SQ/CQ 分别互斥、发送源注册、带 `epoch` 返回控制区、`epoch=7` 跨轮握手、`DEnd` 后 C 广播 `PeerAbort` 与端到端精度/性能回归 |
 

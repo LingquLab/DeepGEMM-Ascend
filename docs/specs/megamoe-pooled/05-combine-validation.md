@@ -212,7 +212,8 @@ FIX-to-NIC Z visibility, peer MTE-to-AIV visibility, DataDone-to-Ready ordering,
 B=1 overwrite, interrupted calls and global writable/retired handshakes, including
 CEnd-to-global-retirement abort ownership with the common-entry maintainer.
 
-No kernel latency, throughput, cache hit rate or speedup has been measured.
+Kernel latency for the EP16 BS256 fixture is recorded below. No throughput,
+cache hit rate or speedup comparison has been measured.
 The EP16 fixture result below covers target compilation and mixed MTE/URMA
 correctness for its stated case. Further event-reuse/visibility stress and
 comparison of the original 4 KiB synchronous path with full-row ping/pong under
@@ -319,3 +320,68 @@ files; its parent contains `receipt.json`, `launcher.log` and
 `ep16-node-summary.json`. This is one functional fixture, not a performance
 measurement or coverage of FP32/RMS/shared experts, dynamic ring refill,
 concurrent GMM producers, network failure recovery or other EP sizes.
+
+### EP16 BS256 kernel performance: PASS (2026-12-19)
+
+The existing `30734fba0783ca100ed870a3d8d99407ce8a6bc3` source and the two
+artifact hashes above were reverified on both hosts; no kernel or runner code
+changed for this measurement. Hardware reported `Ascend950DT`; CANN is 9.2.0
+and the driver metadata is `26.3.0.b061` on both nodes. The frequency query did
+not provide an AI Core clock value; no clock or power settings were changed.
+
+Configuration: EP16 on POD3 `.61`/`.62`, **256 tokens per rank** (4096 total),
+H=5120, TopK=6, BF16 output, 16 C AIVs (8 Send + 8 Reduce), Shared=0, RMS off.
+The deterministic balanced fixture preloads all 12 routed blocks per rank;
+same-host rows use MTE and cross-host rows use URMA. It models C-only execution
+with Mock D/G inputs, not concurrent GMM production or dynamic ring refill.
+
+A separate unprofiled two-epoch correctness gate passed on all 16 ranks. Each
+rank then ran 60 individually checked epochs under the installed official
+`msprof`, using `--task-time=on --ai-core=off --aicpu=off`. Each rank had a
+separate profiler output directory. The official `op_summary*.csv` export
+contained exactly 60 named `pooled_combine_snapshot` tasks per rank. The first
+10 tasks per rank were discarded; the remaining 50 supplied 800 rank samples.
+All 960 profiled rank-round checks passed, both launchers returned 0, and no
+owned rank processes or cleanup errors remained. All devices were confirmed
+idle immediately before each phase; this does not establish exclusive occupancy
+throughout the complete measurement interval.
+
+The metric is the exported **Task Duration(us)** of the named kernel, excluding
+Host snapshot generation/upload, readback/verification, bootstrap and process
+startup. It retains device-side communication and waiting. Inputs and state
+were reset/uploaded and globally retired between invocations; this is not a
+back-to-back pipeline benchmark. See the official
+[msprof collection guide](https://www.hiascend.com/doc_center/source/en/CANNCommunityEdition/910/devaids/Profiling/atlasprofiling_16_0011.html)
+and [task-duration output guide](https://www.hiascend.com/en-sg/document/detail/en/mindstudio/2620/TITools/msProf/docs/en/quick_start/msprof_quick_start.md).
+Those online references describe adjacent tool releases; the actual installed
+CANN 9.2.0 tool and its successful CSV export supply the target evidence.
+
+For each measured iteration, take the maximum of its 16 rank durations, then
+summarize those 50 maxima. This is not a cross-device wall-clock span or a
+Host end-to-end latency measurement. P95 uses the nearest-rank definition.
+
+| Statistic | Per-iteration maximum over 16 ranks (us) | All 800 rank samples (us) |
+|---|---:|---:|
+| Minimum | 1597.096 | 1486.179 |
+| Mean | 1656.684 | 1594.738 |
+| Median / P50 | 1623.321 | 1568.939 |
+| P95 | 1907.205 | 1824.884 |
+| Maximum | 1929.107 | 1929.107 |
+| Population standard deviation | 85.491 | 90.269 |
+
+Individual rank medians range from 1519.079 to 1620.647 us. No earlier-version
+performance baseline, unprofiled timing comparison or NIC bandwidth measurement
+was collected, so these data do not establish a speedup or profiler overhead.
+
+Each host retains its results under
+`/home/cyj/combine-ep16-bs256-perf-d138999925e1`:
+
+- `correctness/`: native launch/rank logs and `node-summary.json` for the gate.
+- `profile/`: launch/rank logs, `node-summary.json` with all 50 samples per rank,
+  and official raw/CSV profiler artifacts under `profiler/rank-<global-rank>/`.
+
+The cross-zone session retains the combined
+`combine-ep16-performance-summary.json`, including per-rank samples and the
+statistics above. Bootstrap ports were 29822 for correctness and 29823 for
+profiling, both on `.61`, domain 0. No device reset or unrelated process
+termination was used to acquire the devices.

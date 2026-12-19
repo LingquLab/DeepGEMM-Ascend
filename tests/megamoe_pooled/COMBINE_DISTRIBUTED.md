@@ -142,3 +142,9 @@ H=5120、16 AIV、两个 epoch，16/16 rank、32/32 轮次通过。测试代码�
 `30734fba0783ca100ed870a3d8d99407ce8a6bc3`，未启用 Shared 或 RMS。
 环境、产物哈希、日志位置、首次失败及 Runner 队列身份映射修正见
 [Combine 验证记录](../../docs/specs/megamoe-pooled/05-combine-validation.md)。
+
+EP16、每 rank BS256、H5120、TopK6、BF16、16 AIV 的官方 msprof 实测结果：
+预热 10 次后采样 50 次，每轮取 16 个 rank 中最大的 kernel Task Duration，
+P50 为 1623.321 us，平均 1656.684 us，P95 为 1907.205 us。独立正确性门禁及
+全部 profiling 轮次均通过。该结果只覆盖预加载 Mock D/G 的独立 Combine；
+计时口径、工具参数、产物哈希、统计及原始日志位置见上述验证记录。

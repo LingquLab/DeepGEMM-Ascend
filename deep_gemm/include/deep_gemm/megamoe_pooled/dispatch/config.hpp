@@ -184,13 +184,28 @@ struct DispatchPrivateLayout {
 
 namespace detail {
 
+__aicore__ inline bool mul_u64_safe(uint64_t a, uint64_t b, uint64_t& out) {
+    const uint64_t a_hi = a >> 32u;
+    const uint64_t b_hi = b >> 32u;
+    if (a_hi != 0u && b_hi != 0u) return false;
+    const uint64_t a_lo = a & 0xffffffffull;
+    const uint64_t b_lo = b & 0xffffffffull;
+    const uint64_t p_lo = a_lo * b_lo;
+    const uint64_t p_mid = a_hi * b_lo + b_hi * a_lo;
+    if (p_mid > 0xffffffffull) return false;
+    const uint64_t mid_shifted = p_mid << 32u;
+    if (p_lo > ~uint64_t{0} - mid_shifted) return false;
+    out = p_lo + mid_shifted;
+    return true;
+}
+
 __aicore__ inline bool alloc_subregion(
     uint64_t& cursor, uint64_t count, uint64_t elem_bytes, uint64_t& out_off
 ) {
     uint64_t aligned_off = 0u;
     if (!checked_align_up_u64(cursor, kRegionAlignBytes, aligned_off)) return false;
     uint64_t bytes = 0u;
-    if (!checked_mul_u64(count, elem_bytes, bytes)) return false;
+    if (!mul_u64_safe(count, elem_bytes, bytes)) return false;
     uint64_t next = 0u;
     if (!checked_add_u64(aligned_off, bytes, next)) return false;
     out_off = aligned_off;
@@ -243,12 +258,12 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
     if (!detail::alloc_subregion(c_send, E, sizeof(uint32_t), l.src_expert_count_off)) return l;
 
     uint64_t e_slots = 0u;
-    if (!checked_mul_u64(E, l.src_slot_cap, e_slots)) return l;
+    if (!detail::mul_u64_safe(E, l.src_slot_cap, e_slots)) return l;
     if (!detail::alloc_subregion(c_send, e_slots, sizeof(SrcRouteEntry), l.src_expert_routes_off)) return l;
     if (!detail::alloc_subregion(c_send, L, sizeof(ExpertPlanEntry), l.expert_plan_off)) return l;
 
     uint64_t l_rp1 = 0u;
-    if (!checked_mul_u64(L, R + 1u, l_rp1)) return l;
+    if (!detail::mul_u64_safe(L, R + 1u, l_rp1)) return l;
     if (!detail::alloc_subregion(c_send, l_rp1, sizeof(uint32_t), l.expert_src_prefix_off)) return l;
 
     if (!detail::alloc_subregion(c_send, l.send_staging_rows, l.row_payload_stride, l.send_payload_staging_off)) {
@@ -265,19 +280,19 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
     // 2. Sub-regions inside d_recv_inbox
     uint64_t c_recv = 0u;
     uint64_t r_l = 0u;
-    if (!checked_mul_u64(R, L, r_l)) return l;
+    if (!detail::mul_u64_safe(R, L, r_l)) return l;
     if (!detail::alloc_subregion(c_recv, r_l, sizeof(uint64_t), l.inbox_counts_off)) return l;
 
     uint64_t rl_cap = 0u;
-    if (!checked_mul_u64(r_l, l.recv_slot_cap, rl_cap)) return l;
+    if (!detail::mul_u64_safe(r_l, l.recv_slot_cap, rl_cap)) return l;
     if (!detail::alloc_subregion(c_recv, rl_cap, l.meta_entry_bytes, l.inbox_meta_off)) return l;
 
     uint64_t r_payload_rows = 0u;
-    if (!checked_mul_u64(R, l.recv_payload_rows_per_src, r_payload_rows)) return l;
+    if (!detail::mul_u64_safe(R, l.recv_payload_rows_per_src, r_payload_rows)) return l;
     if (!detail::alloc_subregion(c_recv, r_payload_rows, l.row_payload_stride, l.inbox_payload_off)) return l;
 
     uint64_t r_batches = 0u;
-    if (!checked_mul_u64(R, l.max_batches_per_src, r_batches)) return l;
+    if (!detail::mul_u64_safe(R, l.max_batches_per_src, r_batches)) return l;
     if (!detail::alloc_subregion(c_recv, r_batches, kSignalStrideBytes, l.inbox_chunk_ready_off)) return l;
 
     if (!checked_align_up_u64(c_recv, kRegionAlignBytes, l.recv_inbox_total_bytes)) return l;

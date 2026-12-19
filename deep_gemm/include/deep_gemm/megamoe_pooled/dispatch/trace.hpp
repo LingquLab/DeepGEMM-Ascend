@@ -56,6 +56,7 @@ enum class TraceEvent : uint64_t {
     // Stage 1: local route scan & RouteReady TTFB anchor
     kStage1RouteScan = 10u,
     kRouteReadyPublish = 11u,
+    kFusedRouteMetaCount = 12u,
 
     // Shared zero-copy path (MM-012)
     kSharedBlockEmit = 20u,
@@ -68,6 +69,8 @@ enum class TraceEvent : uint64_t {
     kSendSqBackpressure = 34u,
     kSendCqPoll = 35u,
     kStage4SendDrain = 36u,
+    kSendWave0 = 37u,
+    kSendReadyIssue = 38u,
 
     // Recv side (count wait, ExpertBlockCount, block envelope, Free wait, PlanReady, InboxWait, X1/SF1 copy)
     kRecvCountWait = 40u,
@@ -77,6 +80,11 @@ enum class TraceEvent : uint64_t {
     kRecvPlanEmit = 44u,
     kRecvInboxWait = 45u,
     kRecvPayloadCopy = 46u,
+    kRecvReadyObserved = 47u,
+    kRecvArrivalWait = 48u,
+    kRecvBlockSelect = 49u,
+    kRecvProgress = 52u,    // expert, src, batch observed by a probe
+    kRecvBlockBatch = 51u,  // block, src, batch actually selected
 
     // Completion anchor
     kDEndPublish = 50u,
@@ -208,8 +216,6 @@ struct PendingTraceState<true> {
     uint32_t free_wait_iters = 0u;
     uint64_t inbox_wait_begin = 0ull;
     uint32_t inbox_wait_iters = 0u;
-    uint32_t inbox_wait_src = 0u;
-    uint32_t inbox_wait_batch = 0u;
 };
 
 // Per-send-batch timing scratch: zero bytes when kEnableTrace == false.
@@ -250,6 +256,14 @@ inline const char* trace_event_name(TraceEvent ev) {
         case TraceEvent::kRecvPlanEmit: return "RecvPlanEmit";
         case TraceEvent::kRecvInboxWait: return "RecvInboxWait";
         case TraceEvent::kRecvPayloadCopy: return "RecvPayloadCopy";
+        case TraceEvent::kFusedRouteMetaCount: return "FusedRouteMetaCount";
+        case TraceEvent::kSendWave0: return "SendWave0";
+        case TraceEvent::kSendReadyIssue: return "SendReadyIssue";
+        case TraceEvent::kRecvArrivalWait: return "RecvArrivalWait";
+        case TraceEvent::kRecvProgress: return "RecvProgress";
+        case TraceEvent::kRecvBlockBatch: return "RecvBlockBatch";
+        case TraceEvent::kRecvBlockSelect: return "RecvBlockSelect";
+        case TraceEvent::kRecvReadyObserved: return "RecvReadyObserved";
         case TraceEvent::kDEndPublish: return "DEndPublish";
     }
     return "Unknown";
@@ -297,8 +311,13 @@ struct DispatchTraceSummary {
     uint64_t ttfb_first_shared_xready = 0u;
     uint64_t ttfb_first_expert_count = 0u;
     uint64_t ttfb_first_routed_plan_ready = 0u;
+    uint64_t ttfb_first_ready_issue = 0u;
+    uint64_t ttfb_first_ready_observed = 0u;
     uint64_t ttfb_first_routed_xready = 0u;
     uint64_t ttfb_d_end = 0u;
+    uint64_t first_routed_block = 0u;
+    uint32_t first_routed_dependencies = 0u;
+    uint32_t first_routed_max_batch = 0u;
 
     std::vector<TraceEventStat> event_stats;
 
@@ -322,6 +341,7 @@ inline DispatchTraceSummary summarize_dispatch_trace(
     sum.num_workers = num_workers;
 
     const uint64_t stride = trace_lane_stride_words(lane_capacity);
+    uint64_t first_routed_end = std::numeric_limits<uint64_t>::max();
     auto upsert_stat = [&](TraceEvent ev) -> TraceEventStat& {
         for (auto& s : sum.event_stats) {
             if (s.event == ev) return s;
@@ -346,6 +366,8 @@ inline DispatchTraceSummary summarize_dispatch_trace(
         sum.total_dropped += dropped;
         sum.kernel_begin = std::min(sum.kernel_begin, start);
         sum.kernel_end = std::max(sum.kernel_end, stop);
+        // A worker has one pending block. Each observed pair belongs to its next routed copy.
+        uint32_t dependencies = 0u, max_batch = 0u;
 
         for (uint64_t i = 1u; i <= count; ++i) {
             const uint64_t* row = lane + i * kDispatchTraceWordsPerRow;
@@ -356,6 +378,18 @@ inline DispatchTraceSummary summarize_dispatch_trace(
 
             if (b < start || e < b || e > stop) return sum;
             const uint64_t dur = e - b;
+            if (ev == TraceEvent::kRecvReadyObserved || ev == TraceEvent::kRecvBlockBatch) {
+                ++dependencies;
+                max_batch = std::max(max_batch, static_cast<uint32_t>(row[5]));
+            } else if (ev == TraceEvent::kRecvPayloadCopy) {
+                if (e < first_routed_end) {
+                    first_routed_end = e;
+                    sum.first_routed_block = row[3];
+                    sum.first_routed_dependencies = dependencies;
+                    sum.first_routed_max_batch = max_batch;
+                }
+                dependencies = max_batch = 0u;
+            }
 
             auto& st = upsert_stat(ev);
             ++st.count;
@@ -397,7 +431,11 @@ inline DispatchTraceSummary summarize_dispatch_trace(
     sum.ttfb_first_shared_xready = rel_first_end(TraceEvent::kSharedBlockEmit);
     sum.ttfb_first_expert_count = rel_first_end(TraceEvent::kRecvExpertPlanPub);
     sum.ttfb_first_routed_plan_ready = rel_first_end(TraceEvent::kRecvPlanEmit);
-    sum.ttfb_first_routed_xready = rel_first_end(TraceEvent::kRecvPayloadCopy);
+    sum.ttfb_first_ready_issue = rel_first_end(TraceEvent::kSendReadyIssue);
+    sum.ttfb_first_ready_observed = rel_first_end(sum.find_stat(TraceEvent::kRecvProgress)
+        ? TraceEvent::kRecvProgress : TraceEvent::kRecvReadyObserved);
+    if (first_routed_end != std::numeric_limits<uint64_t>::max())
+        sum.ttfb_first_routed_xready = first_routed_end - sum.kernel_begin;
     sum.ttfb_d_end = rel_first_end(TraceEvent::kDEndPublish);
 
     sum.complete = (sum.total_dropped == 0u);
@@ -431,6 +469,14 @@ inline void print_dispatch_trace_summary(
                  us(s.ttfb_first_routed_plan_ready),
                  us(s.ttfb_first_routed_xready),
                  us(s.ttfb_d_end));
+    if (s.find_stat(TraceEvent::kSendReadyIssue))
+        std::fprintf(out, "  FirstSendReadyIssue(us)=%.2f\n", us(s.ttfb_first_ready_issue));
+    if (s.find_stat(TraceEvent::kRecvReadyObserved) || s.find_stat(TraceEvent::kRecvProgress))
+        std::fprintf(out, "  FirstRecvReadyObserved(us)=%.2f\n", us(s.ttfb_first_ready_observed));
+    if (s.first_routed_dependencies != 0u)
+        std::fprintf(out, "  FirstRoutedX block=%llu ready_pairs=%u max_batch_id=%u\n",
+                     static_cast<unsigned long long>(s.first_routed_block),
+                     s.first_routed_dependencies, s.first_routed_max_batch);
     for (const auto& st : s.event_stats) {
         const double mean = st.count > 0u ? (static_cast<double>(st.sum_cycles) / st.count) : 0.0;
         const uint64_t span = st.last_end >= st.first_begin ? (st.last_end - st.first_begin) : 0u;

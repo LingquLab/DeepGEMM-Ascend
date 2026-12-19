@@ -567,6 +567,84 @@ int16_t pattern_sf_val(uint32_t rank, uint32_t token, uint32_t pair) {
     return static_cast<int16_t>(((rank * 17u + token * 11u + pair * 3u + 5u) & 0x7fffu));
 }
 
+// Scalar reference for the one-warp probe. The scheduler, reservations, Free,
+// PlanReady, payload copy and XReady follow the same Engine as the A5 kernel.
+struct ArrivalHostIO : HostIO {
+    using HostIO::HostIO;
+    SourceProgress progress[kFastWqeMaxLocalExperts][kArrivalRanks]{};
+    ArrivalSegment segments[kArrivalRanks]{};
+
+    bool enable_arrival_blocks() const { return true; }
+    ArrivalSegment arrival_segment(uint32_t i) const { return segments[i]; }
+
+    uint64_t seen = 0u;
+    void trace_progress(const DispatchPrivateLayout& l, DispatchTrace<true>& trace, uint32_t e,
+                        uint64_t observed) const {
+        for (uint64_t bits = seen; bits; bits &= bits - 1u) {
+            const auto src = __builtin_ctzll(bits);
+            const auto& p = progress[e][src];
+            const uint32_t batch = (p.base + p.arrived - 1u) / l.payload_batch_rows;
+            trace.record(TraceEvent::kRecvProgress, observed, observed, e, src, batch, kTraceSideRecv);
+        }
+    }
+
+    template <bool kTrace>
+    ArrivalResult probe_arrivals(const DispatchPrivateLayout& l, uint32_t e, uint32_t first,
+                                 uint32_t total, bool init) {
+        const uint32_t R = run.shape.num_ranks;
+        if constexpr (kTrace) seen = 0u;
+        CHECK(R <= kArrivalRanks && e < kFastWqeMaxLocalExperts);
+        uint32_t sum = 0u, pending = 0u;
+        bool known = true;
+        for (uint32_t r = 0u; r < R; ++r) {
+            auto& p = progress[e][r];
+            if (init) p = {0u, kNone, 0u, 0u};
+            if (p.count == kNone) {
+                const auto packed = load_local_inbox_count(l, r, e);
+                bool ready = epoch_count_epoch(packed) == run.epoch;
+                uint32_t base = 0u;
+                if (ready && r != run.shape.rank && epoch_count_value(packed)) {
+                    for (uint32_t j = 0u; j < e; ++j) {
+                        const auto prev = load_local_inbox_count(l, r, j);
+                        ready &= epoch_count_epoch(prev) == run.epoch;
+                        base += epoch_count_value(prev);
+                    }
+                }
+                if (!ready) { known = false; continue; }
+                p.count = epoch_count_value(packed);
+                p.base = base;
+                if (p.count > l.recv_slot_cap) return {kNone, 0u, 0u, p.count};
+                if (run.expert_recv_stats) store_expert_recv_stat(r, e, p.count);
+                if (r == run.shape.rank) p.arrived = p.count;
+            }
+            sum += p.count;
+            if (p.arrived < p.count && p.arrived - p.used < kBlockM) {
+                const uint32_t batch = (p.base + p.arrived) / l.payload_batch_rows;
+                if (acquire_inbox_chunk_ready(l, r, batch, run.epoch)) {
+                    p.arrived = std::min(p.count, (batch + 1u) * l.payload_batch_rows - p.base);
+                    if constexpr (kTrace) seen |= 1ull << r;
+                }
+            }
+            pending += p.arrived - p.used;
+        }
+        if (known) total = sum;
+        const auto valid = simt::arrival_block_rows(pending, first, total);
+        uint32_t n = 0u, pos = 0u;
+        for (uint32_t i = 0u; i < kArrivalRanks && pos < valid; ++i) {
+            const uint32_t r = i / 2u + (i % 2u) * kSimtWarpSize;
+            if (r >= R) continue;
+            auto& p = progress[e][r];
+            const uint32_t take = simt::take_rows(pos, p.arrived - p.used, valid);
+            if (!take) continue;
+            segments[n++] = {r, p.used, p.base + p.used, pos};
+            pos += take;
+            p.used += take;
+        }
+        CHECK(pos == valid);
+        return {total, valid, n, 0u};
+    }
+};
+
 ClusterContext build_cluster(
     uint32_t R, uint32_t E, uint32_t F, const std::vector<uint32_t>& T_per_rank,
     uint32_t Tmax, uint32_t P, uint32_t H, uint32_t I, uint32_t B, uint32_t N_D,
@@ -1681,6 +1759,13 @@ void test_dispatch_trace_send_recv_and_zero_overhead() {
         CHECK(sum.find_stat(TraceEvent::kSendCountIssue) != nullptr);
         CHECK(sum.find_stat(TraceEvent::kSendPeerFlush) != nullptr);
         CHECK(sum.find_stat(TraceEvent::kSendPayloadBatch) != nullptr);
+        CHECK(sum.find_stat(TraceEvent::kSendReadyIssue) != nullptr);
+        CHECK(sum.find_stat(TraceEvent::kSendReadyIssue)->count ==
+              sum.find_stat(TraceEvent::kSendPayloadBatch)->count);
+        CHECK(sum.find_stat(TraceEvent::kRecvReadyObserved) != nullptr);
+        CHECK(sum.ttfb_first_ready_observed >= sum.ttfb_first_routed_plan_ready);
+        CHECK(sum.first_routed_dependencies > 0u);
+        CHECK(sum.ttfb_first_ready_observed <= sum.ttfb_first_routed_xready);
         // Must have Recv-side events
         CHECK(sum.find_stat(TraceEvent::kRecvExpertPlanPub) != nullptr);
         CHECK(sum.find_stat(TraceEvent::kRecvPlanEmit) != nullptr);
@@ -1874,6 +1959,57 @@ void test_16_and_32_rank_topologies() {
 // Test 12: Pure-WRITE kMte Push (SendPayloadBatch + multi-round reuse, R=4 & R=16)
 // -----------------------------------------------------------------------------
 
+void test_arrival_before_slow_count() {
+    constexpr uint32_t R = 4u, L = kWeightPoolSlots + 1u, N = 1u;
+    constexpr uint32_t quarter = kBlockM / R;
+    constexpr uint32_t slow = 1u;
+    const std::vector<uint32_t> rows{quarter, quarter, 2u * quarter, quarter};
+    for (uint32_t flags : {0u, static_cast<uint32_t>(kFlagCompactReturnId)}) {
+        auto cl = build_cluster(R, R * L, 0u, rows, kBlockM, 1u, 1024u, 512u, 1u, N, 7u,
+                                flags, true, 0u, 0u, 7u);
+        std::vector<std::unique_ptr<MockConsumer>> consumers;
+        std::vector<std::thread> sinks, workers;
+        for (uint32_t r = 0u; r < R; ++r) {
+            auto& ctx = *cl.ranks[r];
+            std::fill_n(ctx.topk_idx.begin(), rows[r], 0);
+            std::fill_n(ctx.topk_weights.begin(), rows[r], 1.0f);
+            ctx.topk_idx[0] = r == slow ? kWeightPoolSlots : 0u;
+            consumers.push_back(std::make_unique<MockConsumer>(ctx, 0u, false));
+            sinks.emplace_back([mc = consumers.back().get()] { mc->run(); });
+        }
+        for (uint32_t r = 0u; r < R; ++r) {
+            workers.emplace_back([&cl, r] {
+                if (r == slow) {
+                    // Hold back every Count from this rank until the first XReady.
+                    const auto& dst = cl.ranks.front()->cfg;
+                    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    while (!HostMemOps::load32(signal_ptr(dst.workspace_base, dst.regions.x_ready, 0u))) {
+                        CHECK(std::chrono::steady_clock::now() < until);
+                        std::this_thread::yield();
+                    }
+                    CHECK(HostMemOps::load32(&expert_count_slot_ptr(dst.workspace_base, dst.regions, 0u)->ready_epoch)
+                          != dst.epoch);
+                }
+                auto& ctx = *cl.ranks[r];
+                ArrivalHostIO io(cl, ctx, 0u, N);
+                Engine<ArrivalHostIO> eng(ctx.cfg, 0u, N, io);
+                eng.run();
+            });
+        }
+        for (auto& w : workers) w.join();
+        for (auto& mc : consumers) mc->stop_requested.store(true, std::memory_order_release);
+        for (auto& s : sinks) s.join();
+        verify_cluster_outputs(cl, consumers, std::vector<std::vector<int32_t>>(R, std::vector<int32_t>(L)));
+        const auto& blocks = consumers.front()->captured;
+        CHECK(blocks.size() == 3u);
+        CHECK(blocks[0].desc.valid == kBlockM && blocks[0].desc.expert == 0u);
+        for (const auto& row : blocks[0].rows) CHECK(row.src_rank != slow);
+        CHECK(blocks[1].desc.first == kBlockM && blocks[1].desc.valid == quarter - 1u);
+        CHECK(blocks[2].desc.expert == kWeightPoolSlots);
+    }
+    std::printf("[PASS] test_arrival_before_slow_count\n");
+}
+
 void test_mte_pure_write_multiround_and_trace() {
     // 12a: R = 4, N_D = 4, B = 2, F = 1, empty last rank, 3-round reuse + PhaseTrace write check
     {
@@ -1918,8 +2054,8 @@ void test_mte_pure_write_multiround_and_trace() {
             for (uint32_t r = 0u; r < R; ++r) {
                 for (uint32_t lid = 0u; lid < N_D; ++lid) {
                     worker_ths.emplace_back([&cl, &trace_bufs, r, lid, N_D, lane_cap]() {
-                        HostIO io(cl, *cl.ranks[r], lid, N_D);
-                        Engine<HostIO, true> eng(cl.ranks[r]->cfg, lid, N_D, io, trace_bufs[r].data(), lane_cap);
+                        ArrivalHostIO io(cl, *cl.ranks[r], lid, N_D);
+                        Engine<ArrivalHostIO, true> eng(cl.ranks[r]->cfg, lid, N_D, io, trace_bufs[r].data(), lane_cap);
                         eng.run();
                     });
                 }
@@ -1937,6 +2073,15 @@ void test_mte_pure_write_multiround_and_trace() {
                     CHECK(sum.find_stat(TraceEvent::kSendPayloadBatch) != nullptr);
                 }
                 CHECK(sum.find_stat(TraceEvent::kRecvPayloadCopy) != nullptr);
+                CHECK(sum.find_stat(TraceEvent::kRecvBlockSelect) != nullptr);
+                CHECK(sum.find_stat(TraceEvent::kRecvProgress) != nullptr);
+                CHECK(sum.find_stat(TraceEvent::kRecvBlockBatch) != nullptr);
+                if (r == 0u && ri == 0u) {
+                    FILE* fp = std::fopen("/tmp/test_dispatch_arrival.bin", "wb");
+                    CHECK(fp != nullptr);
+                    std::fwrite(trace_bufs[r].data(), sizeof(uint64_t), trace_bufs[r].size(), fp);
+                    std::fclose(fp);
+                }
                 const auto* cum = reinterpret_cast<const int32_t*>(
                     static_cast<uintptr_t>(cl.ranks[r]->cfg.cumulative_local_expert_recv_stats));
                 for (uint32_t e = 0u; e < L; ++e) cum_prev[r][e] = cum[e];
@@ -2092,6 +2237,7 @@ int main() {
     test_errors_aborts_and_config_validation();
     test_dispatch_trace_send_recv_and_zero_overhead();
     test_16_and_32_rank_topologies();
+    test_arrival_before_slow_count();
     test_mte_pure_write_multiround_and_trace();
     test_fast_wqe_bit_layout_and_channel_abi();
     std::printf("ALL MegaMoE v2 Dispatch host tests PASSED.\n");

@@ -48,11 +48,6 @@ inline constexpr uint32_t kUbPullSfStageBytes = 4096u;
 inline constexpr uint32_t kNumPullStages = 3u;
 inline constexpr uint32_t kNumFastWqeBufs = 2u;
 inline constexpr uint32_t kFastWqeBufBytes = kFastWqeMaxBatchBbs * kWqeBbBytes;
-inline constexpr uint32_t kUbMtePushTokOff =
-    kMtePushMaxBatchRows * static_cast<uint32_t>(sizeof(SrcRouteEntry));
-static_assert(kUbMtePushTokOff + kMtePushMaxBatchRows * static_cast<uint32_t>(sizeof(uint32_t)) <=
-              kUbCopyScratchBytes);
-
 // Persistent regions (valid across Stage 0..4)
 inline constexpr uint32_t kUbWqeDataOff = 0u;
 inline constexpr uint32_t kUbWqeAbortOff =
@@ -87,8 +82,10 @@ inline constexpr uint32_t kUbBlockBufOff =
     ub_align(kUbRowBufOff + kBlockM * static_cast<uint32_t>(sizeof(RowDesc)));
 inline constexpr uint32_t kUbCopyScratchOff =
     ub_align(kUbBlockBufOff + static_cast<uint32_t>(sizeof(BlockDesc)) * 2u);
+// Large-H mte_copy_bytes reuses all of copy scratch while tokens are still live.
+inline constexpr uint32_t kUbMtePushTokOff = ub_align(kUbCopyScratchOff + kUbCopyScratchBytes);
 inline constexpr uint32_t kUbFastWqeScratchOff =
-    ub_align(kUbCopyScratchOff + kUbCopyScratchBytes);
+    ub_align(kUbMtePushTokOff + kMtePushMaxBatchRows * sizeof(uint32_t));
 inline constexpr uint32_t kUbFastWqeRangesOff =
     ub_align(kUbFastWqeScratchOff + kNumFastWqeBufs * kFastWqeBufBytes);
 inline constexpr uint32_t kUbPullXOff =
@@ -162,7 +159,6 @@ void vf_build_dispatch_fast_wqes(
     __gm__ SrcRouteEntry* src_routes,
     uint32_t src_slot_cap,
     uint32_t local_experts,
-    uint32_t num_topk,
     uint32_t hidden,
     uint32_t sf_bytes,
     uint64_t x_base,
@@ -202,7 +198,7 @@ void vf_build_dispatch_fast_wqes(
             const uint32_t el = __popc((mask >> job_base) & kJobMask);
             const uint32_t slot = first + static_cast<uint32_t>(second) - pref[el];
             const uint64_t expert = static_cast<uint64_t>(r->peer) * local_experts + el;
-            token = asc_ldcg(&src_routes[expert * src_slot_cap + slot].token_topk_idx) / num_topk;
+            token = asc_ldcg(&src_routes[expert * src_slot_cap + slot].reserved);
         }
         // X and SF share one token lookup. Keep both half-warps active through the shuffle.
         const uint32_t token_for_sge = asc_shfl(token, job_base + kFirstAddr + (second ? kFastWqeRowWords : 0u));
@@ -252,6 +248,42 @@ __aicore__ inline void mte_copy_bytes(
     asc_sync_data_barrier(DSB_DDR);
 }
 
+// A single-expert span needs one MTE2 burst and one vector gather per register.
+template <int = 0>
+__simd_vf__ inline void vf_route_tokens(__ubuf__ uint32_t* src, __ubuf__ uint32_t* dst, uint32_t rows) {
+    using namespace __cce_simd;
+    constexpr uint32_t kWords = sizeof(vector_uint32_t) / sizeof(uint32_t);
+    constexpr uint32_t kStride = sizeof(SrcRouteEntry) / sizeof(uint32_t);
+    constexpr uint32_t kToken = offsetof(SrcRouteEntry, reserved) / sizeof(uint32_t);
+    vector_uint32_t indices, tokens;
+    asc_arange(reinterpret_cast<vector_int32_t&>(indices), 0);
+    asc_mul_scalar(indices, indices, kStride, asc_create_mask_b32(PAT_ALL));
+    uint32_t remaining = rows;
+    for (uint32_t i = 0u; i < rows; i += kWords) {
+        const auto mask = asc_update_mask_b32(remaining);
+        asc_gather(tokens, src + i * kStride + kToken, indices, mask);
+        asc_storealign(dst + i, tokens, mask);
+    }
+}
+
+// A batch can span several experts, including empty ones. Resolve rows in parallel.
+template <int = 0>
+__simt_vf__ __aicore__ __launch_bounds__(kMtePushMaxBatchRows)
+void vf_route_tokens_scattered(__ubuf__ const uint32_t* pref, __gm__ SrcRouteEntry* routes,
+                               __ubuf__ uint32_t* tokens, uint32_t L, uint32_t cap,
+                               uint32_t first, uint32_t rows) {
+    const uint32_t i = threadIdx.x;
+    if (i >= rows) return;
+    const uint32_t row = first + i;
+    uint32_t lo = 0u, hi = L;
+    while (lo + 1u < hi) {
+        const uint32_t mid = (lo + hi) >> 1u;
+        if (row >= pref[mid]) lo = mid;
+        else hi = mid;
+    }
+    tokens[i] = asc_ldcg(&routes[static_cast<uint64_t>(lo) * cap + row - pref[lo]].reserved);
+}
+
 // 3-stage asynchronous MTE2 || MTE3 coalesced cross-rank WRITE into peer's d_recv_inbox.
 // Batch-loads token indices via MTE2, packs up to kMtePushMaxPackRows contiguous [X|SF] rows
 // per UB stage, overlaps MTE2(k+1) with MTE3(k-1), and publishes one chunk_ready after the batch.
@@ -266,12 +298,12 @@ __aicore__ inline void mte_push_peer_rows(
     uint32_t row0,
     uint32_t n_rows,
     uint32_t batch_id,
-    bool publish_ready
+    bool publish_ready,
+    uint32_t& expert
 ) {
     if (n_rows == 0u) return;
     const uint32_t r = run.shape.rank;
     const uint32_t L = run.shape.local_experts();
-    const uint32_t P = run.shape.num_topk;
     const uint32_t H = run.shape.hidden;
     const uint32_t sf_bytes = static_cast<uint32_t>(sf1_row_bytes(H));
     const uint32_t stride = static_cast<uint32_t>(layout.row_payload_stride);
@@ -286,8 +318,10 @@ __aicore__ inline void mte_push_peer_rows(
     if (k_pack > kMtePushMaxPackRows) k_pack = kMtePushMaxPackRows;
     if (k_pack == 0u) k_pack = 1u;
 
-    auto* ub_src = reinterpret_cast<__ubuf__ const SrcRouteEntry*>(ub_base + kUbCopyScratchOff);
-    auto* ub_tok = reinterpret_cast<__ubuf__ uint32_t*>(ub_base + kUbCopyScratchOff + kUbMtePushTokOff);
+    auto* ub_src = reinterpret_cast<__ubuf__ uint32_t*>(ub_base + kUbCopyScratchOff);
+    auto* ub_tok = reinterpret_cast<__ubuf__ uint32_t*>(ub_base + kUbMtePushTokOff);
+    auto* routes = src_routes + static_cast<uint64_t>(peer) * L * layout.src_slot_cap;
+    constexpr uint32_t kTokenEvent = 5u;
 
     for (uint32_t chunk_off = 0u; chunk_off < n_rows; chunk_off += kMtePushMaxBatchRows) {
         const uint32_t cur_row0 = row0 + chunk_off;
@@ -296,25 +330,19 @@ __aicore__ inline void mte_push_peer_rows(
                                    : kMtePushMaxBatchRows;
         const uint32_t cur_end = cur_row0 + cur_n;
 
-        // Gather token indices for [cur_row0, cur_end) via per-expert MTE2 bursts (zero scalar GM loads).
-        uint32_t filled = 0u;
-        for (uint32_t el = 0u; el < L && filled < cur_n; ++el) {
-            const uint32_t e_begin = pref[el];
-            const uint32_t e_end = pref[el + 1u];
-            if (e_end <= cur_row0 || e_begin >= cur_end) continue;
-            const uint32_t lo = cur_row0 > e_begin ? cur_row0 : e_begin;
-            const uint32_t hi = cur_end < e_end ? cur_end : e_end;
-            const uint32_t seg = hi - lo;
-            const uint64_t flat = static_cast<uint64_t>(peer * L + el) * layout.src_slot_cap + (lo - e_begin);
-            const uint32_t bytes = seg * static_cast<uint32_t>(sizeof(SrcRouteEntry));
-            copy_gm_to_ub(ub_base + kUbCopyScratchOff,
-                          reinterpret_cast<__gm__ uint8_t*>(src_routes + flat),
+        while (expert + 1u < L && pref[expert + 1u] <= cur_row0) ++expert;
+        if (cur_end <= pref[expert + 1u]) {
+            const uint64_t offset = static_cast<uint64_t>(expert) * layout.src_slot_cap + cur_row0 - pref[expert];
+            const uint32_t bytes = cur_n * sizeof(SrcRouteEntry);
+            copy_gm_to_ub(ub_base + kUbCopyScratchOff, reinterpret_cast<__gm__ uint8_t*>(routes + offset),
                           1u, bytes, bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
-            pipe_fence<PIPE_MTE2, PIPE_S>(5u);
-            for (uint32_t k = 0u; k < seg; ++k) {
-                ub_tok[filled++] = ub_src[k].token_topk_idx / P;
-            }
+            pipe_fence<PIPE_MTE2, PIPE_V>(kTokenEvent);
+            asc_vf_call<vf_route_tokens<>>(ub_src, ub_tok, cur_n);
+        } else {
+            asc_vf_call<vf_route_tokens_scattered<>>(
+                dim3(kMtePushMaxBatchRows, 1, 1), pref, routes, ub_tok, L, layout.src_slot_cap, cur_row0, cur_n);
         }
+        pipe_fence<PIPE_V, PIPE_S>(kTokenEvent);
 
         if (!fused_row) {
             for (uint32_t i = 0u; i < cur_n; ++i) {
@@ -414,7 +442,7 @@ __aicore__ inline void mte_copy_routed_block_payload(
     uint32_t valid,
     RowArrPtr row_src,
     RowArrPtr row_token,
-    RowArrPtr row_payload_seq
+    RowArrPtr row_payload_seq, __ubuf__ const uint32_t* segment_end = nullptr
 ) {
     const uint32_t H = run.shape.hidden;
     const uint32_t r = run.shape.rank;
@@ -496,13 +524,15 @@ __aicore__ inline void mte_copy_routed_block_payload(
         const bool from_inbox = (src != r);
         const uint32_t eff_k_rows = (from_inbox && !sf_aligned) ? 1u : k_rows;
         uint32_t run_len = 1u;
-        while (run_len < eff_k_rows && (m + run_len) < valid && row_src[m + run_len] == src) {
-            if (from_inbox) {
-                if (row_payload_seq[m + run_len] != row_payload_seq[m] + run_len) break;
-            } else {
-                if (row_token[m + run_len] != row_token[m] + run_len) break;
+        if (from_inbox && segment_end != nullptr) {
+            const uint32_t end = segment_end[m] < valid ? segment_end[m] : valid;
+            run_len = end - m < eff_k_rows ? end - m : eff_k_rows;
+        } else {
+            while (run_len < eff_k_rows && m + run_len < valid && row_src[m + run_len] == src) {
+                if (from_inbox ? row_payload_seq[m + run_len] != row_payload_seq[m] + run_len
+                               : row_token[m + run_len] != row_token[m] + run_len) break;
+                ++run_len;
             }
-            ++run_len;
         }
 
         const uint32_t in_st = issued % kNumPullStages;

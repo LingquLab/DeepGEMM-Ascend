@@ -264,6 +264,7 @@ void vf_stage12a_simt(
                         if (dst_peer != r) {
                             auto* dst_src = src_routes + (static_cast<uint64_t>(eu) * src_slot_cap + slot);
                             asc_stcg(&dst_src->token_topk_idx, li);
+                            asc_stcg(&dst_src->reserved, t);
                         }
                     }
                 }
@@ -388,7 +389,7 @@ void vf_stage1_scan_owned_routes(
                         asc_stcg(&dst->token_topk_idx, li);
                         asc_stcg(&dst->return_id, rid);
                         asc_stcg(&dst->alpha_bits, alpha_bits);
-                        asc_stcg(&dst->reserved, 0u);
+                        asc_stcg(&dst->reserved, t);
                     }
                 }
             }
@@ -552,12 +553,142 @@ void vf_cache_stage3_tables(
     }
 }
 
+// Alias the fixed-order prefix tables. Only one block can be pending on an owner.
+inline constexpr uint32_t kArrivalStateOff = kUbExpPrefixOff;
+inline constexpr uint32_t kArrivalSegmentsOff =
+    ub_align(kArrivalStateOff + kFastWqeMaxLocalExperts * kArrivalRanks * sizeof(SourceProgress));
+inline constexpr uint32_t kArrivalResultOff =
+    ub_align(kArrivalSegmentsOff + kArrivalRanks * sizeof(ArrivalSegment));
+static_assert(kArrivalResultOff + sizeof(ArrivalResult) + 2u * sizeof(uint32_t) <= kUbRowSrcOff);
+
+// One warp owns the snapshot. Never spin on a missing count or chunk.
+template <bool kTrace>
+__simt_vf__ __aicore__ __launch_bounds__(kSimtWarpSize)
+void vf_probe_arrivals(
+    __ubuf__ SourceProgress* state, __ubuf__ ArrivalSegment* segments, __ubuf__ ArrivalResult* result,
+    __gm__ uint64_t* counts, __gm__ uint32_t* ready, __gm__ uint32_t* stats,
+    uint32_t R, uint32_t L, uint32_t self, uint32_t epoch, uint32_t expert,
+    uint32_t first, uint32_t known_total, uint32_t init, uint32_t cap,
+    uint32_t batch_rows, uint32_t batches
+) {
+    constexpr uint32_t kSignalWords = kSignalStrideBytes / sizeof(uint32_t);
+    const uint32_t lane = threadIdx.x;
+    uint32_t available[2] = {};
+    uint32_t seen[2] = {};
+    uint32_t sum = 0u, overflow = 0u;
+    bool missing = false;
+    #pragma unroll
+    for (uint32_t group = 0u; group < 2u; ++group) {
+        const uint32_t r = lane + group * kSimtWarpSize;
+        if (r >= R) continue;
+        auto* p = state + r;
+        if (init) {
+            p->count = kNone;
+            p->used = 0u;
+            p->arrived = 0u;
+        }
+        if (p->count == kNone) {
+            auto* src = counts + r * L;
+            const uint64_t packed = asc_ldcg(src + expert);
+            bool known = simt::epoch_count_epoch(packed) == epoch;
+            const uint32_t count = simt::epoch_count_value(packed);
+            uint32_t base = 0u;
+            if (known && count && r != self) {
+                for (uint32_t e = 0u; e < expert; ++e) {
+                    const uint64_t prev = asc_ldcg(src + e);
+                    known &= simt::epoch_count_epoch(prev) == epoch;
+                    base += simt::epoch_count_value(prev);
+                }
+            }
+            if (!known) {
+                missing = true;
+                continue;
+            }
+            if (count > cap) {
+                overflow = count;
+                continue;
+            }
+            p->base = base;
+            p->count = count;
+            if (stats != nullptr) asc_stcg(stats + r * L + expert, count);
+            if (r == self) p->arrived = count;
+        }
+        const uint32_t count = p->count;
+        sum += count;
+        uint32_t end = p->arrived;
+        if (end < count && end - p->used < kBlockM) {
+            const uint32_t seq = p->base + end;
+            const uint32_t batch = batch_rows == kDefaultPayloadBatchRows
+                ? seq / kDefaultPayloadBatchRows : seq / batch_rows;
+            const uint64_t slot = static_cast<uint64_t>(r) * batches + batch;
+            if (asc_ldcg(ready + slot * kSignalWords) == epoch) {
+                const uint32_t next = (batch + 1u) * batch_rows - p->base;
+                end = next < count ? next : count;
+                p->arrived = end;
+                if constexpr (kTrace) seen[group] = 1u;
+            }
+        }
+        available[group] = end - p->used;
+    }
+
+    if constexpr (kTrace) {
+        const uint32_t lo = asc_ballot(seen[0]), hi = asc_ballot(seen[1]);
+        if (lane == 0u) {
+            auto* masks = reinterpret_cast<__ubuf__ uint32_t*>(result + 1);
+            masks[0] = lo;
+            masks[1] = hi;
+        }
+    }
+    uint32_t total = known_total;
+    if (known_total == kNone) {
+        const uint32_t bad = asc_ballot(overflow != 0u);
+        if (bad) {
+            if (lane == 0u) { result->total = kNone; result->valid = 0u; result->segments = 0u; }
+            if (overflow && (bad & ((1u << lane) - 1u)) == 0u) result->overflow = overflow;
+            return;
+        }
+        if (asc_ballot(missing) == 0u) total = asc_reduce_add(sum);
+    }
+    const uint32_t pair = available[0] + available[1];
+    const uint32_t valid = simt::arrival_block_rows(asc_reduce_add(pair), first, total);
+    if (lane == 0u) {
+        result->overflow = 0u;
+        result->total = total;
+        result->valid = valid;
+        result->segments = 0u;
+    }
+    if (!valid) return;
+
+    const uint32_t pos = simt::warp_prefix_sum(pair, lane) - pair;
+    const uint32_t a = simt::take_rows(pos, available[0], valid);
+    const uint32_t b = simt::take_rows(pos + available[0], available[1], valid);
+    const uint32_t m0 = asc_ballot(a != 0u), m1 = asc_ballot(b != 0u);
+    const uint32_t lower = (1u << lane) - 1u;
+    const uint32_t j = __popc(m0 & lower) + __popc(m1 & lower);
+    if (lane == 0u) result->segments = __popc(m0) + __popc(m1);
+    #pragma unroll
+    for (uint32_t group = 0u; group < 2u; ++group) {
+        const uint32_t take = group ? b : a;
+        if (!take) continue;
+        const uint32_t r = lane + group * kSimtWarpSize;
+        auto* p = state + r;
+        auto* seg = segments + j + (group && a);
+        seg->src = r;
+        seg->local_row = p->used;
+        seg->payload_row = p->base + p->used;
+        seg->dst_row = group ? pos + available[0] : pos;
+        // The owner cannot probe again until this reservation has reached XReady.
+        p->used += take;
+    }
+}
+
 // 128-thread SIMT VF: decode up to kBlockM routed rows in parallel via UB binary search,
 // publish BlockDesc + RowDesc directly to GM, and populate UB row_src/row_token/row_seq
 // (eliminates triple UB<->stack copy and 128-row scalar loop!).
 template <int = 0>
 __simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtEmitThreads)
 void vf_emit_routed_block_plan(
+    __ubuf__ const ArrivalSegment* segments, uint32_t nseg,
     __ubuf__ const uint32_t* ub_exp_prefix,
     __ubuf__ const uint32_t* ub_src_payload_base,
     __ubuf__ uint32_t* ub_row_src,
@@ -594,17 +725,17 @@ void vf_emit_routed_block_plan(
     }
 
     if (m < valid) {
-        const uint32_t exp_row = first + m;
         auto* pref = ub_exp_prefix + e_local * (R + 1u);
-        uint32_t lo = 0u;
-        uint32_t hi = R;
+        const uint32_t exp_row = nseg ? m : first + m;
+        uint32_t lo = 0u, hi = nseg ? nseg : R;
         while (lo + 1u < hi) {
             const uint32_t mid = (lo + hi) >> 1u;
-            if (exp_row >= pref[mid]) lo = mid;
+            if (exp_row >= (nseg ? segments[mid].dst_row : pref[mid])) lo = mid;
             else hi = mid;
         }
-        const uint32_t cur_src = lo;
-        const uint32_t local_idx = exp_row - pref[cur_src];
+        const uint32_t cur_src = nseg ? segments[lo].src : lo;
+        const uint32_t local_idx = nseg ? segments[lo].local_row + (m - segments[lo].dst_row)
+                                        : exp_row - pref[cur_src];
         const uint64_t meta_idx = (static_cast<uint64_t>(e_local) * R + cur_src) * recv_slot_cap + local_idx;
 
         uint32_t tok_topk = 0u;
@@ -622,12 +753,10 @@ void vf_emit_routed_block_plan(
             const uint64_t rec = asc_ldcg(p);
             ok = ((static_cast<uint32_t>(rec) & kWireArrivalBit) != 0u);
             simt::unpack_wire_meta_8b(rec, tok_topk, alpha_bits);
-            const uint32_t tok = tok_topk / P;
-            const uint32_t kp = tok_topk % P;
-            rid = kp * Tmax + tok;
         }
         const uint32_t token = tok_topk / P;
-        const uint32_t topk_pos = tok_topk % P;
+        const uint32_t topk_pos = tok_topk - token * P;
+        if (!compact_rid) rid = topk_pos * Tmax + token;
         const uint64_t max_rids = static_cast<uint64_t>(P) * Tmax;
         if (!ok || token >= Tmax || topk_pos >= P || static_cast<uint64_t>(rid) >= max_rids) {
             if (asc_atomic_add(ub_err, 1u) == 0u) {
@@ -645,7 +774,10 @@ void vf_emit_routed_block_plan(
             asc_stcg(row_desc_gm + rbase + 4u, alpha_bits);
             ub_row_src[m] = cur_src;
             ub_row_token[m] = token;
-            if (ub_src_end != nullptr) {
+            if (nseg) {
+                ub_row_seq[m] = segments[lo].payload_row + (m - segments[lo].dst_row);
+                ub_src_end[m] = lo + 1u < nseg ? segments[lo + 1u].dst_row : valid;
+            } else if (ub_src_end != nullptr) {
                 ub_row_seq[m] = ub_src_payload_base[cur_src * L + e_local] + local_idx;
                 ub_src_end[m] = pref[cur_src + 1u] - first;
             }
@@ -707,6 +839,7 @@ struct DeviceIO {
     uint32_t owned_remote_peers = 0u;
     bool stage3_ub_tables_ready = false;
     uint32_t ready_row = 0u;
+    uint32_t arrival_segments = 0u;
 
     template <typename T>
     __aicore__ __ubuf__ T* ub_at(uint32_t off) const {
@@ -1198,6 +1331,7 @@ struct DeviceIO {
         uint32_t cur_batch = 0u;       // Consumption-order wave: batch 0 across all peers, then 1, 2, ...
         uint32_t cur_q = 0u;           // Active URMA SQ index within cur_batch
         uint32_t cur_peer_idx = 0u;    // Resume peer index within cur_q (preserves SQ-split boundary)
+        uint32_t retry_qs = 0u;        // SQs blocked on credits during this wave
         uint32_t cur_mte_idx = 0u;     // Active MTE peer index within cur_batch
         uint32_t cached_peer_cache_q = kNone;
         uint32_t wqe_buf_idx = 0u;
@@ -1206,7 +1340,8 @@ struct DeviceIO {
         uint32_t peer_q_idx[kMaxRanks]{};      // kNone for kMte peers
         uint32_t peer_total_rows[kMaxRanks]{};
         uint32_t peer_sent_rows[kMaxRanks]{};
-        uint32_t peer_batch_id[kMaxRanks]{};
+        // URMA peers resume a split batch. MTE peers resume the expert prefix search.
+        uint32_t peer_cursor[kMaxRanks]{};
         uint64_t peer_active_off[kMaxRanks]{};  // remote_active_offset (URMA) or remote_active_base (MTE)
     };
 
@@ -1274,7 +1409,7 @@ struct DeviceIO {
             st.peer_q_idx[count] = q_idx;
             st.peer_total_rows[count] = running;
             st.peer_sent_rows[count] = 0u;
-            st.peer_batch_id[count] = 0u;
+            st.peer_cursor[count] = 0u;
             st.peer_active_off[count] = active_off;
             ++count;
         }
@@ -1297,8 +1432,10 @@ struct DeviceIO {
     // Consumption-order breadth-first WRITE engine (cur_batch = 0 across all owned peers, then 1, 2, ...):
     // - URMA peers: 256-thread SIMT 2-Row/4-SGE Fast-WQE + SQ grouping + double-buffered async MTE3 flush
     // - MTE peers: 3-stage 4-row coalesced async MTE2 || MTE3 write directly to peer d_recv_inbox
+    template <bool kTrace>
     __aicore__ bool step_fast_wqe_send_nonblocking(
         const DispatchPrivateLayout& l, FastWqeSendState& st,
+        DispatchTrace<kTrace>& trace,
         uint32_t& out_q_idx, uint32_t& out_ranges, uint32_t& out_rows, bool& out_backpressured
     ) {
         out_q_idx = 0u;
@@ -1310,7 +1447,6 @@ struct DeviceIO {
         const uint32_t R = run.shape.num_ranks;
         const uint32_t r = run.shape.rank;
         const uint32_t L = run.shape.local_experts();
-        const uint32_t P = run.shape.num_topk;
         const uint32_t H = run.shape.hidden;
         const uint32_t sf_bytes = static_cast<uint32_t>(sf1_row_bytes(H));
         const uint64_t stride = l.row_payload_stride;
@@ -1338,9 +1474,10 @@ struct DeviceIO {
             const uint32_t free_bb = q.free_sq_bbs();
             const uint32_t free_cq = q.free_cq_slots();
             if (free_bb < kFastWqeMinBbs || free_cq < 1u) {
-                out_q_idx = qi;
-                out_backpressured = true;
-                return false;
+                st.retry_qs |= 1u << qi;
+                ++st.cur_q;
+                st.cur_peer_idx = 0u;
+                continue;
             }
 
             if (st.cached_peer_cache_q != qi) {
@@ -1350,12 +1487,11 @@ struct DeviceIO {
 
             uint32_t nr = 0u, jobs = 0u, bb = 0u, comps = 0u, total_rows_staged = 0u;
             bool sq_has_more = false;
-            bool hit_backpressure = false;
 
             for (uint32_t pi = st.cur_peer_idx; pi < st.n_peers; ++pi) {
                 if (st.peer_q_idx[pi] != qi) continue;
                 if (st.peer_sent_rows[pi] >= st.peer_total_rows[pi] ||
-                    st.peer_batch_id[pi] != st.cur_batch) {
+                    st.peer_cursor[pi] != st.cur_batch) {
                     continue;
                 }
                 const uint32_t rem_peer = st.peer_total_rows[pi] - st.peer_sent_rows[pi];
@@ -1369,7 +1505,6 @@ struct DeviceIO {
                 const uint32_t room_bb = (ub_room_bb < sq_room_bb) ? ub_room_bb : sq_room_bb;
                 if (nr >= kFastWqeMaxRanges || room_bb < kFastWqeMinBbs || comps >= free_cq) {
                     sq_has_more = true;
-                    hit_backpressure = (sq_room_bb < kFastWqeMinBbs || comps >= free_cq);
                     st.cur_peer_idx = pi;
                     goto launch_vf;
                 }
@@ -1405,7 +1540,7 @@ struct DeviceIO {
                 total_rows_staged += n;
                 st.peer_sent_rows[pi] += n;
                 if (is_batch_end) {
-                    ++st.peer_batch_id[pi];
+                    ++st.peer_cursor[pi];
                 } else {
                     sq_has_more = true;
                     st.cur_peer_idx = pi;
@@ -1424,12 +1559,22 @@ struct DeviceIO {
                 asc_vf_call<vf_build_dispatch_fast_wqes<>>(
                     dim3(kDispatchSimtWqeThreads, 1, 1),
                     ub_ranges, ub_cache, ub_pref, ub_at<uint64_t>(scratch_off),
-                    src_routes, l.src_slot_cap, L, P, H, sf_bytes,
+                    src_routes, l.src_slot_cap, L, H, sf_bytes,
                     run.input_x, run.input_x_sf,
                     jobs, q.head, q.sq_depth(), q.local_token_hi);
                 pipe_fence<PIPE_V, PIPE_S>(5u);
                 const bool do_commit = (ub_ranges[nr - 1u].flags != 0u);
                 q.flush_fast_wqe_bbs(ub_at<uint8_t>(scratch_off), buf_idx, bb, comps, do_commit);
+                if constexpr (kTrace) {
+                    // One doorbell can publish several peer Ready writes. Ignore partial ranges.
+                    const uint64_t issued = trace.now();
+                    for (uint32_t i = 0u; i < nr; ++i) {
+                        if (ub_ranges[i].ready != 0u) {
+                            trace.record(TraceEvent::kSendReadyIssue, issued, issued,
+                                         ub_ranges[i].peer, st.cur_batch, qi, kTraceSideSend);
+                        }
+                    }
+                }
                 out_q_idx = qi;
                 out_ranges = nr;
                 out_rows = total_rows_staged;
@@ -1439,11 +1584,6 @@ struct DeviceIO {
                 }
                 return true;
             }
-            if (hit_backpressure) {
-                out_q_idx = qi;
-                out_backpressured = true;
-                return false;
-            }
             ++st.cur_q;
             st.cur_peer_idx = 0u;
         }
@@ -1452,7 +1592,6 @@ struct DeviceIO {
         (void)R;
         (void)r;
         (void)L;
-        (void)P;
         (void)H;
         (void)sf_bytes;
         (void)stride;
@@ -1462,25 +1601,34 @@ struct DeviceIO {
         while (st.cur_mte_idx < st.n_peers) {
             const uint32_t pi = st.cur_mte_idx++;
             if (st.peer_q_idx[pi] != kNone) continue;
-            if (st.peer_sent_rows[pi] >= st.peer_total_rows[pi] ||
-                st.peer_batch_id[pi] != st.cur_batch) {
-                continue;
-            }
+            if (st.peer_sent_rows[pi] >= st.peer_total_rows[pi]) continue;
             const uint32_t row0 = st.peer_sent_rows[pi];
             const uint32_t rem = st.peer_total_rows[pi] - row0;
             const uint32_t n = rem < l.payload_batch_rows ? rem : l.payload_batch_rows;
             const uint32_t peer = st.peer_rank[pi];
             mte_push_peer_rows(
                 ub_base, ub_pref, run, l, src_routes,
-                peer, st.peer_active_off[pi], row0, n, st.cur_batch, true);
+                peer, st.peer_active_off[pi], row0, n, st.cur_batch, true, st.peer_cursor[pi]);
+            if constexpr (kTrace) {
+                const uint64_t issued = trace.now();
+                trace.record(TraceEvent::kSendReadyIssue, issued, issued, peer, st.cur_batch, kNone, kTraceSideSend);
+            }
             st.peer_sent_rows[pi] += n;
-            ++st.peer_batch_id[pi];
             out_q_idx = peer;
             out_ranges = 1u;
             out_rows = n;
             return true;
         }
 
+        // All unblocked SQs and MTE peers got a turn. Completed ranges are skipped
+        // via peer_cursor when resuming this wave, including a partially issued SQ.
+        if (st.retry_qs) {
+            st.cur_q = __builtin_ctz(st.retry_qs);
+            st.retry_qs = 0u;
+            out_q_idx = st.cur_q;
+            out_backpressured = true;
+            return false;
+        }
         // Advance to next consumption-order batch wave if any peer still has remaining rows.
         bool any_left = false;
         for (uint32_t pi = 0u; pi < st.n_peers; ++pi) {
@@ -1502,15 +1650,16 @@ struct DeviceIO {
 
     // Launch Wave 0 (batch 0 across all owned peers) immediately after Stage 1+2a, BEFORE Stage 2b.
     // Inter-node URMA Doorbells ring first so NIC DMA overlaps with intra-node MTE3 writes and Stage 2b.
+    template <bool kTrace>
     __aicore__ bool step_fast_send_wave0(
-        const DispatchPrivateLayout& l, FastWqeSendState& st, uint32_t& out_rows
+        const DispatchPrivateLayout& l, FastWqeSendState& st, DispatchTrace<kTrace>& trace, uint32_t& out_rows
     ) {
         out_rows = 0u;
         if (!st.enabled || st.done) return true;
         while (!st.done && st.cur_batch == 0u) {
             uint32_t q = 0u, nr = 0u, rows = 0u;
             bool bp = false;
-            if (!step_fast_wqe_send_nonblocking(l, st, q, nr, rows, bp)) {
+            if (!step_fast_wqe_send_nonblocking(l, st, trace, q, nr, rows, bp)) {
                 return transport_error() == 0u;
             }
             out_rows += rows;
@@ -1528,16 +1677,9 @@ struct DeviceIO {
                L > 0u && R > 0u && R <= kMaxRanks;
     }
 
-    template <bool kRecordTs>
     __aicore__ bool stage1_and_stage2a_fused_ub(
         const DispatchPrivateLayout& l,
         uint32_t epoch,
-        uint32_t& valid_routes_out,
-        uint32_t& owned_remote_peers_out,
-        uint32_t& total_remote_routes_out,
-        uint64_t& t_scan_end_out,
-        uint64_t& t_meta_end_out,
-        uint64_t& t_cnt_end_out,
         ErrorCode& err_code,
         ObjectKind& err_kind,
         uint32_t& err_obj_id,
@@ -1551,10 +1693,6 @@ struct DeviceIO {
         const uint32_t P = run.shape.num_topk;
         const uint32_t E = run.shape.num_experts;
         const uint32_t L = run.shape.local_experts();
-
-        owned_remote_peers_out = owned_remote_peers;
-        valid_routes_out = 0u;
-        total_remote_routes_out = 0u;
 
         auto* ub_peers = ub_at<const UbPeerInfo>(kUbPeerTableOff);
         auto* ub_err = ub_at<uint32_t>(kUbSimtErrOff);
@@ -1584,13 +1722,6 @@ struct DeviceIO {
         pipe_fence<PIPE_V, PIPE_S>(5u);
         if (ub_send_pref != nullptr) send_prefix_ub_ready = true;
 
-        if constexpr (kRecordTs) {
-            const uint64_t t_done = DeviceMemOps::now_cycle();
-            t_scan_end_out = t_done;
-            t_meta_end_out = t_done;
-            t_cnt_end_out = t_done;
-        }
-
         if (ub_err[0] != 0u) {
             err_code = static_cast<ErrorCode>(ub_err[1]);
             err_kind = ObjectKind::kNone;
@@ -1599,12 +1730,52 @@ struct DeviceIO {
             err_observed = ub_err[4];
             return false;
         }
-        valid_routes_out = (t_end - t_begin) * P;
         return true;
     }
 
     // SIMT Stage 2b: 16-warp parallel count wait + warp asc_shfl_up prefix sum + ExpertBlockCount publish.
     // Safe whenever counts do not depend on QP polling (num_data_qs == 0 or all_peermem_meta).
+    __aicore__ bool enable_arrival_blocks() {
+        stage3_ub_tables_ready = peer_table_ready && any_push_payload &&
+            run.shape.num_ranks <= kArrivalRanks && run.shape.local_experts() <= kFastWqeMaxLocalExperts;
+        return stage3_ub_tables_ready;
+    }
+
+    template <bool kTrace>
+    __aicore__ ArrivalResult probe_arrivals(const DispatchPrivateLayout& l, uint32_t e, uint32_t first,
+                                           uint32_t total, bool init) {
+        auto* result = ub_at<ArrivalResult>(kArrivalResultOff);
+        asc_vf_call<vf_probe_arrivals<kTrace>>(
+            dim3(kSimtWarpSize, 1, 1), ub_at<SourceProgress>(kArrivalStateOff) + e * kArrivalRanks,
+            ub_at<ArrivalSegment>(kArrivalSegmentsOff), result,
+            region_ptr<uint64_t>(run.workspace_base, run.regions.d_recv_inbox, l.inbox_counts_off),
+            region_ptr<uint32_t>(run.workspace_base, run.regions.d_recv_inbox, l.inbox_chunk_ready_off),
+            reinterpret_cast<__gm__ uint32_t*>(static_cast<uintptr_t>(run.expert_recv_stats)),
+            run.shape.num_ranks, run.shape.local_experts(), run.shape.rank, run.epoch, e,
+            first, total, static_cast<uint32_t>(init), l.recv_slot_cap, l.payload_batch_rows, l.max_batches_per_src);
+        pipe_fence<PIPE_V, PIPE_S>(5u);
+        arrival_segments = result->segments;
+        return {result->total, result->valid, arrival_segments, result->overflow};
+    }
+
+    __aicore__ void trace_progress(const DispatchPrivateLayout& l, DispatchTrace<true>& trace,
+                                    uint32_t e, uint64_t observed) const {
+        auto* masks = ub_at<uint32_t>(kArrivalResultOff + sizeof(ArrivalResult));
+        auto* state = ub_at<SourceProgress>(kArrivalStateOff) + e * kArrivalRanks;
+        for (uint32_t group = 0u; group < 2u; ++group) {
+            for (uint32_t mask = masks[group]; mask; mask &= mask - 1u) {
+                const uint32_t src = group * kSimtWarpSize + __builtin_ctz(mask);
+                const uint32_t batch = (state[src].base + state[src].arrived - 1u) / l.payload_batch_rows;
+                trace.record(TraceEvent::kRecvProgress, observed, observed, e, src, batch, kTraceSideRecv);
+            }
+        }
+    }
+
+    __aicore__ ArrivalSegment arrival_segment(uint32_t j) const {
+        auto* p = ub_at<const ArrivalSegment>(kArrivalSegmentsOff) + j;
+        return {p->src, p->local_row, p->payload_row, p->dst_row};
+    }
+
     __aicore__ bool can_use_simt_stage2b() const {
         return (num_data_qs == 0u || all_peermem_meta) &&
                run.shape.num_ranks <= kMaxRanks && run.shape.local_experts() > 0u;
@@ -1695,6 +1866,7 @@ struct DeviceIO {
         pipe_fence<PIPE_S, PIPE_V>(5u);
         asc_vf_call<vf_emit_routed_block_plan<>>(
             dim3(kDispatchSimtEmitThreads, 1, 1),
+            ub_at<const ArrivalSegment>(kArrivalSegmentsOff), arrival_segments,
             ub_at<const uint32_t>(kUbExpPrefixOff), ub_at<const uint32_t>(kUbSrcPayloadBaseOff),
             ub_at<uint32_t>(kUbRowSrcOff), ub_at<uint32_t>(kUbRowTokenOff), ub_at<uint32_t>(kUbRowSeqOff),
             any_push_payload ? ub_at<uint32_t>(kUbRowBufOff) : nullptr,
@@ -1713,9 +1885,9 @@ struct DeviceIO {
         return true;
     }
 
+    template <typename CheckReady>
     __aicore__ bool check_routed_block_inbox_ready_ub(
-        const DispatchPrivateLayout& l, uint32_t valid, uint32_t epoch,
-        uint32_t& out_wait_src, uint32_t& out_wait_batch
+        const DispatchPrivateLayout& l, uint32_t valid, CheckReady&& check_ready
     ) {
         if (!any_push_payload) return true;
         const uint32_t self_rank = run.shape.rank;
@@ -1733,11 +1905,7 @@ struct DeviceIO {
             }
             const uint32_t seq = ub_seq[ready_row];
             const uint32_t batch_id = seq / l.payload_batch_rows;
-            if (!acquire_inbox_chunk_ready(l, src, batch_id, epoch)) {
-                out_wait_src = src;
-                out_wait_batch = batch_id;
-                return false;
-            }
+            if (!check_ready(src, batch_id)) return false;
             const uint32_t next = ready_row + payload_batch_remaining(seq, batch_id, l.payload_batch_rows);
             ready_row = next < end ? next : end;
         }
@@ -1748,7 +1916,8 @@ struct DeviceIO {
         mte_copy_routed_block_payload(
             ub_base, run, l, slot, valid,
             ub_at<const uint32_t>(kUbRowSrcOff), ub_at<const uint32_t>(kUbRowTokenOff),
-            ub_at<const uint32_t>(kUbRowSeqOff));
+            ub_at<const uint32_t>(kUbRowSeqOff),
+            any_push_payload ? ub_at<const uint32_t>(kUbRowBufOff) : nullptr);
     }
 
     __aicore__ void emit_shared_block_plan_ub(
@@ -2185,8 +2354,7 @@ struct DeviceIO {
                 err_observed = ub_err[4];
                 return false;
             }
-            valid_routes_out = (t_end - t_begin) * P;
-            return true;
+                return true;
         }
 
         auto* ub_idx = ub_at<const int64_t>(kUbS1IdxOff);
@@ -2299,7 +2467,7 @@ struct DeviceIO {
                     ub_routes[rbase + 0u] = static_cast<uint32_t>(flat_base + li);
                     ub_routes[rbase + 1u] = rid;
                     ub_routes[rbase + 2u] = ub_wgt[li];
-                    ub_routes[rbase + 3u] = 0u;
+                    ub_routes[rbase + 3u] = t;
                 }
             }
             asc_sync_data_barrier(DSB_UB);

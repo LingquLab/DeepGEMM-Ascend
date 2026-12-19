@@ -4,6 +4,8 @@
 
 直接对接 [FP4 权重展开](02-weights.md)、[GMM](03-gmm.md)、[SwiGLU](04-swiglu.md)、[Combine](05-combine.md)。
 
+[低时延全写与动态成块设计](#低时延全写与动态成块设计) 已实现按到达行成块。公共接口沿用 v2，文末保留原基线说明。
+
 ## 交付边界
 
 D 同时承担源 rank 的路由发送和计算 rank 的接收。对每条有效 routed 路由，交付一行原始激活、scale、系数和可逆的回传信息；为每个本地 routed 专家发布总块数 `ExpertBlockCount[e]`（支持固定 3+3 权重池整专家换槽，`MM-016`）；为本地共享专家建立行块描述但**零拷贝跳过 `X1/SF1` 搬运**（`MM-012`）；维护可选接收统计。D 拥有行块分配权，不参与权重展开、路由权重乘法或返回归约。
@@ -54,7 +56,223 @@ D 同时承担源 rank 的路由发送和计算 rank 的接收。对每条有效
 
 ---
 
-## 模块详细设计（D 池 v2 内部实现方案）
+## 低时延全写与动态成块设计
+
+> **实现状态。** 已实现按到达行成块与分批 Ready，累计进度协议仍在评审。对照版本为 [Dispatch bfc622b](https://github.com/LingquLab/DeepGEMM-Ascend/tree/bfc622b/deep_gemm/include/deep_gemm/megamoe_pooled/dispatch)。新路径只调整 D 池内部实现。后文保留此提交的基线，供复测对照。
+
+**目标是让 GMM 尽早拿到可计算的行块，并持续有任务可领。** 发送端按权重供给顺序写远端 Inbox。接收端从同一专家已到达且未使用的行中取出 `kBlockM` 行，立即成块。只要其他源能凑齐一块，就可以先处理这一块。同一专家的所有来源计数确定后，D 才能确认该专家的总块数。剩余行全部可读后，D 才能发布不足一块的尾块。
+
+### 当前代码路径
+
+- 已建立 peer 表、存在跨卡写入、`R≤2*kSimtWarpSize` 且 `L≤kFastWqeMaxLocalExperts` 时，`enable_arrival_blocks` 启用动态成块。当前上限为 64 个 rank、每卡 16 个专家。其他配置保留固定前缀路径。Host 参考测试显式选择 `ArrivalHostIO`。
+- 发送端沿用 `chunk_ready[src,batch_id]=epoch`，MTE 写入载荷后发 Ready，URMA 在同一 SQ 上提交带 Strong Order 的 Ready。每个源的批次按其段内进度独立确认。**不同 rank 之间不要求到达顺序**。同一专家可先从已经就绪的来源凑齐 `kBlockM` 行。只有确认尾块和发布总数需要该专家的全部 Count。
+- `vf_probe_arrivals` 每次检查每个未完成来源的下一个批次。一个 warp 归约可用行数，成块时压缩非空来源段。在 UB 中复用旧前缀表空间，单个 owner 同时最多预留一个块。预留时推进私有 `used`，在 `Free` 满足前不写公共槽，也不再为该 owner 取下一块。`Free` 成功时已有的 acquire 屏障位于进度探测与读取元数据之间。
+- 动态路径不执行 phase 3 汇合。融合路径在首次分配块之前只检查核 0 的本轮初始化标签。小 B 时同一权重槽链由同一核负责。最后汇合后从 `kCtrlNextBlockB` 读取总块数。当前收发交替使用载荷窗口，保留各自内部的三级流水，尚未开启同一窗口的跨方向并发。
+- 开启追踪时，`RecvProgress` 记录专家、来源和本次观察到的批次。`RecvArrivalWait` 记录首次未成块到成功成块的区间，包含穿插的发送和其他工作。`RecvBlockSelect` 与 `RecvBlockBatch` 分别记录选定的专家和实际依赖。Python 解码器按专家、来源、批次关联观察时刻，输出 `ready_by_routed_block`。`FourthRoutedXReady` 仅反映 D 供给，G 开算仍取决于权重和任务调度。
+
+### 1. 消费需求决定调度顺序
+
+| 时机 | D 池的动作 | 消费者可以做什么 |
+|---|---|---|
+| 本地路由确定 | 写定 `Expect`、`ReturnMap`，发布 `RouteReady` | C 确定每个 token 等待哪些返回，空输入也可推进 |
+| 有 shared 输入 | 优先发 shared 的 `PlanReady` 和 `XReady`，跳过 `X1/SF1` 搬运 | GMM1 直接读本地输入，W 同时预展开 routed 权重 |
+| 同一专家已凑齐一块 | 固定 `Block` 和各行的 `Row`，发布 `PlanReady[s]=g` | G 识别任务，S 和 C 得到行身份。实际读取计算结果仍要等各自的生产者信号 |
+| 同代有效行的 X 和 SF 已可见 | 发布 `XReady[s]=g`，此后 D 不再改槽 | G 在对应 `W1Ready` 满足时启动 routed GMM1 |
+| 某专家全部 Count 已到 | 发布 `ExpertBlockCount[e]`，包括零块 | G 核对该专家的退役块数，W 识别空专家并按槽位协议推进 |
+| 全部任务和源读排空 | 写定 `nblocks`、统计区并发布 `DEnd=epoch` | G、S、C 核对本轮总量并完成收尾 |
+
+当前 W1 和 W2 各有 `kWeightPoolSlots=3` 个槽，专家 `e` 与 `e+3` 复用权重槽。启动时优先供应前 `min(L,kWeightPoolSlots)` 个专家。若首批任务已充足，优先补齐即将释放权重槽的专家尾块。G 分层确认最后一次权重读退役后，W 才能换槽。D 不等待权重来推进网络发送。
+
+单个 routed 行块可提供 `A = I / (kBlockN / 2)` 个 GMM1 列片。取 `I=2304`、`kBlockN=512`，每块提供 9 片，32 个 AIC 对应 `ceil_div(32,9)=4` 块的理论任务量。以首块和首批供给时间分别衡量启动与持续供给。实际并发还受 shared、GMM2、权重可用性以及 Job Ring 容量影响。
+
+### 2. 发送、到达与消费的边界
+
+`bfc622b` 默认按每对源、目标 rank 的连续 16 行发送一次 `chunk_ready[src,batch_id]=epoch`。一个传输批次可能跨专家，一个 Block 也可能依赖多批。当前 `Wave-0` 在 Stage 2b 前按 peer 推进首批，随后所有 D 核在 phase 3 汇合。动态路径在首波后交错推进网络和按专家成块。
+
+```mermaid
+flowchart LR
+    A["源 D 按专家分桶"] --> B["元数据可见后发布 Count"]
+    A --> C["MTE 或 URMA 写入目标 Inbox"]
+    C --> D["有序发布累计进度"]
+    B --> E["接收 D 确认来源和可用范围"]
+    D --> E
+    E --> F{"满块或尾块？"}
+    F -->|否| G["继续发送、收 CQ 或处理其他专家"]
+    G --> E
+    F -->|是| H["取得 Free 槽，固定 Row 并发布 PlanReady"]
+    H --> I["本地搬运 X1 和 SF1"]
+    I --> J["发布 XReady"]
+    J --> K["GMM1 按权重就绪情况领取列片"]
+```
+
+#### 2.1 后续累计进度实验与适用条件
+
+在同一条有序发送通道内，先评估**每个源 rank 对每个目标 rank 维护一份累计完成行数**。目标的本地地址已隐含目标 rank。进度值 `p` 表示该源载荷区间 `[0,p)` 已完整可读。首轮实验在每个非空专家段末尾通知。若专家段大于 `kBlockM`，每写完 `kBlockM` 行也通知一次。以基线的 `payload_batch_rows` 作为另一组实验的段内通知间隔。相邻小专家可以共享一次通知，前提是合并不会延迟已经可消费的首块。
+
+| 比较项 | 按源累计 `Progress[src]` | 按专家累计 `Progress[e,src]` |
+|---|---|---|
+| 有序范围 | 同一源到同一目标的整段载荷 | 同一源到同一目标的单个专家 |
+| 数据排列 | 源内按专家号连续排列，进度不得越过空洞 | 专家可独立推进，必须先知道各段基址 |
+| EP64、L=6，按 `kSignalStrideBytes=128` 隔离 | 64 槽，8 KiB | 384 槽，48 KiB |
+| 适用情况 | 单一有序通道，多个专家可复用同一份进度快照 | 需要跨专家抢先发送，或不同专家走独立队列 |
+
+槽位数决定 GM 容量，通知次数由实际发布边界决定。多个 AIV 的 UB 彼此独立，只有同一 AIV 管理的专家能直接复用它读到的进度。若同一专家也跨独立 SQ 分片，应分别跟踪每条通道的完成范围，或改用基线的分批标记。任何时候都不能用多个队列的最大完成序号代表连续完成范围。
+
+#### 2.2 地址、可见性与跨轮复用
+
+- 保留 `d_recv_inbox` 中每源独立的紧凑载荷区。令 `C[r,e]` 为该源发往本地专家的最终行数，`base[r,e] = sum(C[r,j], j<e)`。源内第 `u` 行的字节地址为 `inbox_payload_base + (r * recv_payload_rows_per_src + base[r,e] + u) * row_payload_stride`。偏移和乘法使用 64 位。`row_payload_stride = H + sf1_row_bytes(H)`。
+- Count 携带本轮 epoch，包含零行。它确认对应元数据已经可见。接收端只使用已知 `C[r,e]` 且基址可确定的来源。若更早专家的 Count 未到，先处理其他来源。若测得该依赖阻塞首块，再评估随元数据显式携带段基址。无需等待其他来源的 Count 才能使用已确认的行。
+- MTE 在相应远端载荷写完成并满足可见性后写进度。URMA 在同一 SQ 的载荷 WQE 后追加带 Strong Order 的进度写，复用现有批尾 Completion 回收规则。SQ 空间不足时保留未完成段的游标。Doorbell、发送源读退役、接收端观察到进度分别记录。SO 不能替代跨 SQ 汇合。
+- 候选信号按 `epoch:32 | completed_rows:32` 打包。启用前验证容量上界、对齐、发送与接收双方的 64 位无撕裂读写及有序可见性。URMA 的进度值要放在已注册且在源读退役前保持不变的发送区，不能复用仍在途的可变源字。若硬件保证不足，保留一次写定的 `chunk_ready`，按已确认区间计算连续前缀。
+- 同一轮所有 rank 采用相同的私有布局与协议。Host 统一计算发送暂存区、进度槽大小和偏移，更新 `compute_private_layout` 及容量校验。沿用 `last_used_epoch` 握手，旧轮信号不计数。自环直接使用本地输入及元数据，不生成网络 Ready。
+
+### 3. 到达发现与动态成块
+
+每个专家只有一个 D 核修改取行进度。初始分工取 `owner(e)=e % N_D`，发送队列仍归通信表指定的 `owner_worker_id`。两种职责可以落在同一核。没有专家任务的核继续推进发送和 CQ。第一版不引入跨核共享的逐行原子计数。
+
+每个 owner 在 UB 缓存各源的 `base`、`count`、本轮已确认进度和 `used`。`used` 包括已为在途 Block 预留的行，避免同一行重复分配。下面的 `r` 只遍历元数据已确认的来源。`M=kBlockM`，`end` 为源内该专家的右开边界。
+
+```text
+end[r]       = base[r] + count[r]
+arrived[r]   = clamp(progress[r], base[r], end[r]) - base[r]
+available[r] = arrived[r] - used[r]
+pending      = sum(available)
+
+if pending >= M:
+    valid = M
+else if count_known_all and pending > 0 and reserved_total + pending == total_rows:
+    valid = pending
+else:
+    yield_to_other_work()
+```
+
+按专家进度模式直接取 `arrived[r] = min(progress[e,r], count[r])`。本地行在元数据确认后取 `arrived[self]=count[self]`。同轮只接受单调进度，重复通知不重复累计。`total_rows` 确定后发布 `ceil_div(total_rows,M)`，空专家发布 0，不生成空块。
+
+**成块示例。** 同一专家四个来源各有 40、40、48、40 行，第二个来源较慢。其余三个来源已经可读时，D 取 `40+48+40=128` 行生成首块。第二个来源到达后，D 输出 40 行尾块。`first` 分别为 0 和 128。专家最终共有 168 行、2 个 Block。固定按源编号取前 128 行则必须等待第二个来源。
+
+取行时对本次快照的 `available` 做排他前缀，得到 `offset[r]`。先判断 `offset[r] < valid`，再求 `take[r] = min(available[r], valid-offset[r])`，避免无符号下溢。仅为 `take>0` 的来源生成 `{src, src_row, dst_row, rows}`。一个来源超出本块的部分留在 UB 进度表，下轮继续取。每一段同时决定 Row 和 Payload 的位置。远端段从本地 Inbox 连续读取。自环段按路由表中的 token 下标读取本地 X 和 SF，只有 token 连续时才合并搬运。
+
+发布前必须满足下列条件。
+
+1. 取得 `b` 后，等 `s=b%B` 的 `Free[s]==g-1`，其中 `g=1+floor(b/B)`。槽未释放时继续推进通信，已预留的行不会分给其他块。
+2. 唯一 owner 按快照预留行，设置 `first=reserved_total`，更新 `used` 与 `reserved_total`。确认槽可写后才提交描述符。每个有效行保留 `src_rank、token、topk_pos、return_id、alpha`。同一专家的行号完整覆盖且不重叠，禁止跨专家拼块。
+3. 写完 `Block` 和 `Row` 后发布 `PlanReady`。此后行集固定，完成该块不再依赖其他块的 `Free`。等待有效行的 X 与 SF 写完后发布 `XReady`。C 独占 `Free` 的发布权。
+4. 若先于总 Count 发布满块，G 必须能先发现块、再核对总数。公共分支 `2b900a3` 的 GMM 调度已有这一处理。联调时仍须验证空专家、晚到 Count、权重退役和动态行序下的端到端结果。若调用方要求固定物理行序，使用固定前缀多候选块调度。
+
+
+### 4. A5 指令选择与复用
+
+#### 4.1 一次 warp 归约判断能否成块
+
+EP64 下，每个活跃专家由一个 warp 处理。令 `W=kSimtWarpSize`。lane `i` 同时负责来源 `i` 和 `i+W`，取行顺序为 `0,W,1,W+1,…`。这也给出了第 3 节前缀计算的确定顺序。各 lane 在访问 GM 前屏蔽越界来源。未确认、已耗尽或越界的来源贡献 0，所有 lane 都参与 warp 内的集合操作。
+
+```text
+a, b = available[i], available[i+W]
+pending = asc_reduce_add(a+b)
+valid = choose_full_or_tail(pending, reserved_total, total_rows, count_known_all)
+if valid == 0: return_to_scheduler()
+
+pos = warp_prefix_sum(a+b, i) - (a+b)
+take0 = min(a, valid - min(valid, pos))
+take1 = min(b, valid - min(valid, pos+a))
+m0, m1 = asc_ballot(take0>0), asc_ballot(take1>0)
+j = __popc(m0 & lanemask_lt()) + __popc(m1 & lanemask_lt())
+if take0>0: emit_segment(j,           i,   pos,   take0)
+if take1>0: emit_segment(j+(take0>0), i+W, pos+a, take1)
+```
+
+`asc_reduce_add` 给出**行数**。不足一块且不能收尾时，整个 warp 直接返回。只有能成块时才执行前缀和、两次 ballot 和段压缩。`emit_segment` 在 UB 中写本核独占的段描述符并预留对应行。`__popc(m0)+__popc(m1)` 给出**非空段数**。`lanemask_lt()` 表示 lane 编号小于当前 lane 的位掩码。第 `r` 个来源的段起点为 `base[r]+used[r]`，按第 3 节的槽位规则提交后才更新 `used`。
+
+`R≤W` 时只取第一组。`W<R≤2W` 时使用上述双组路径。更大的 R 先复用基线分组实现，按 `ceil_div(R,W)` 处理，禁止截断。首版只在 UB 容量和通道顺序满足要求的配置启用新路径。以 [Dispatch 的 Stage 2b](../../../deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/dispatch.hpp) 为分核参考，前缀和复用 [deep_gemm::warp_prefix_sum](../../../deep_gemm/include/deep_gemm/utils/simt.hpp)。
+
+#### 4.2 编译器生成的指令
+
+在 WSL 用 CANN 9.2.3 的 `bisheng -O2 --npu-arch=dav-3510` 编译独立指令样例，以 `llvm-objdump` 核对下表。结果仅说明该工具链的指令选择。指令数不等于周期数，完整内核还需检查寄存器溢出、跨流水等待和访存延迟。
+
+| 工作 | 候选接口 | 样例反汇编与使用条件 |
+|---|---|---|
+| 按源取进度、缓存状态 | `asc_ldcg`、UB 读写 | `LDG.NC.NMFV.b32/b64`、`LDS/STS.b32`。只读仍有缺口的源。载入指令本身不能证明跨卡有序性 |
+| 行数归约、段索引 | `asc_reduce_add`、`asc_ballot`、`__popc` | `REDUX.add.u32`、`VOTE.ballot`、`POPC`。归约样例每 warp 一条 REDUX |
+| 成块后计算位置 | `asc_shfl_up` | 32 个 lane 对应 5 次 `SHFL.up`，无跨 warp 同步 |
+| UB 内连续计数与压缩 | `asc_sub`、`asc_ne_scalar`、`asc_squeeze`、`asc_reduce_sum` | `VSUB.u32`、`VCMPS.NE.u32`、`VSQZ.b32`、`VCADD.u32`。64 个 uint32 的样例共 11 条静态指令。适合已有连续 UB 数据的批处理 |
+| 从结构数组中取字段 | `asc_gather` | `VGATHER2.b32`。含生成索引和步长乘法的样例共 6 条。用于 UB 内的路由表，避免逐项 scalar 解包 |
+| 从连续来源拆出 X 与 SF | 带步长的 MTE2 / MTE3 搬运 | 样例生成两次 `MOV_OUT_TO_UB_ALIGN_V2.b8`、一对 `SET_FLAG/WAIT_FLAG`、两次 `MOV_UB_TO_OUT_ALIGN_V2`。按段搬运，分别指定 X 与 SF 的源偏移和目的跨度 |
+
+发送端优先在 Stage 1 分桶时保留 token 下标 `t`，线上元数据继续使用 `token_topk_idx=t*P+p`。若发送核与分桶核不同，按段预取路由表，不能引用其他核的 UB。通用路径用 SIMT 并行解码。独立样例中，运行时 `li/P` 与常量 `li/6` 分别生成 34 和 12 条静态指令（含函数外层代码）。只有已知 P 的编译配置才做特化。发送游标保存当前专家和段内偏移，续发时从断点开始，避免每批从专家 0 开始扫描。
+
+| 可复用实现 | 借鉴范围 |
+|---|---|
+| [comm/mega_moe.hpp](../../../deep_gemm/include/deep_gemm/comm/mega_moe.hpp) 与 [simd/sparse_mqa_logits.hpp](../../../deep_gemm/include/deep_gemm/simd/sparse_mqa_logits.hpp) | 沿用仓库的 warp 归约、前缀和及 UB 向量操作写法。稀疏 GM 信号优先走 SIMT，连续 UB 数据再评估 SIMD |
+| [PR1 调度优化 391685e](https://github.com/LingquLab/DeepGEMM-Ascend/tree/391685e) | 借用首波先发、后续轮转的调度方式。跨卡载荷始终由源 D 写入 |
+| [TileXR 2fc73dd](https://github.com/LingquLab/TileXR/tree/2fc73dd) | 复用 WQE 模板预填、动态字段更新与环形队列回收思路。队列顺序和远端可见性按当前后端逐项验证 |
+
+### 5. UB 布局与收发流水
+
+#### 5.1 先划分存活区间
+
+当前 [transport.hpp](../../../deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/transport.hpp) 中 `kUbMtePushWindowOff = kUbPullXOff = kUbStage12BaseOff`。这三段在不同时期使用相同地址。若直接让发送、接收和元数据处理并发，后发的 MTE2 可能覆盖 MTE3 尚未读完的数据。
+
+| 每核资源 | 容量计算 | 生命周期 |
+|---|---|---|
+| 专家状态 | 每专家 4 个 `uint32[R]` 数组。若另存 `R+1` 个前缀和两个 32 位掩码，EP64 合计 1292 B，未含对齐 | 从接收 Count 到该专家最后一块完成。已确认的 Count 不再轮询 |
+| 段描述 | 每个在途块最多 `min(R,M)` 段，每段 4 个 uint32。EP64、M=128 时上限 1 KiB | 从预留行到该块最后一段搬运提交。异步读描述符时延长至读完 |
+| 载荷窗口 | 现有 72 KiB，按 `kNumPullStages` 划为 3 个 24 KiB 的 stage。`H=5120` 时一行 `5120+160=5280` B，4 行占 21120 B | 每个 stage 同时只服务一个方向，直至该 stage 的 MTE3 读完 |
+| 临时区 | 路由表、token 表、WQE、事件和 VF 栈分别计入每核预算。按最大并发存活量核对 256 KiB 上限 | 发送游标和未用完的 token 表须跨调度轮次保留 |
+
+首个实验沿用三段窗口，统一收发两端的 stage 偏移，按 `min(kMtePushMaxPackRows, stage_bytes / row_payload_stride, remaining_rows)` 选择行数。若合并条件不满足，分片搬运。旧接收路径将 X 和 SF 分区存放，启用统一窗口前必须一起调整地址。Stage 1/2 元数据仍占用该区时，先结束对应访问或另划空间。每种布局在编译期检查对齐和上界。
+
+**大 H 路径已经隔离 token 表。** 基线中 `!fused_row` 分支的 `mte_copy_bytes` 最多使用 4096 B scratch，而 `ub_tok` 从同一基址偏移 2048 B 开始。以 `H=24576` 为例，第一行拷贝可能覆盖后续 token 下标。当前实现将 token 表移出该范围。实机上需用多行、不连续 token 的输入核对 X 和 SF。
+
+#### 5.2 流水与调度约束
+
+1. MTE2 读下一段，MTE3 写上一段，SIMT 同时准备可独立处理的进度或 WQE。每个 stage 在 MTE2 写完后才交给 MTE3，在 MTE3 读完后才允许复用。事件随 stage 分配。发布进度还要满足第 2 节的远端可见性要求。
+2. 每个调度轮次为发送、CQ 回收、shared 和接收成块保留执行机会。SQ 满时转到其他通道。缺行或缺 `Free` 时保留候选并继续发送，避免单核同时负责收发时互等。优先处理已发 `PlanReady` 的剩余搬运。
+3. 小 B 模式下，先限制准入，再分配 `b`。保守方案只允许 shared 和每条权重槽复用链上最早尚未发完的专家占槽。前驱全部块已发 `XReady` 或确认为空后，后继才可入队。尤其在 `B=1` 时，不能让 `e+3` 先占唯一的槽再等待 `e` 退役。准入条件不限制向远端发数据。
+4. 若专家分属不同核，后继需要可见的前驱完成信息。可按权重槽分配 owner，让同一条链由同一核维护，或按专家发布一次内部完成标记。前者限制并行度，后者增加 GM 通知。首版小 B 采用同链同核，`owner(e)=(e % kWeightPoolSlots) % N_D`。槽足以容纳本轮所有块时沿用第 3 节分工。
+5. 只有在各 owner 能独立确认 Count、段基址、槽位初始化和本核 UB 可用，且不再依赖全池计划表后，才移除 phase 3 汇合。保留 `RouteReady` 的本地映射完成条件、`DEnd` 前的排空和 `Abort/PeerAbort` 处理。每轮调度沿用 `poll_any_stop(run)`。
+
+
+### 6. 实施顺序和对照实验
+
+每步沿用相同的路由输入、权重、核数、槽数和后端，单独记录相对上一步与 `bfc622b` 的变化。先检查数据和活性，再测时延。
+
+| 步骤 | 在现有文件内修改 | 要回答的问题 |
+|---|---|---|
+| A. 固定基线 | `trace.hpp`、`dispatch_pooled_trace.py` 和 `test_dispatch.cpp` 区分首波、通知、观察和消费 | 等待发生在发送、远端观察、凑块、搬运还是权重供给 |
+| B. 优化本地路径 | `transport.hpp` 隔离 token 表，按段取路由、拆 X/SF，按 stage 回收 UB | 固定原有批次和取行顺序后，scalar 解码和流水等待减少多少 |
+| C. 动态成块 | `dispatch.hpp`、`engine.hpp` 先用现有 `chunk_ready` 求连续可读范围，按到达行成块，保留阶段同步 | 慢源场景下首块提前多少，分段数量和搬运开销增加多少 |
+| D. 优化通知 | `config.hpp`、`transport.hpp` 和 Host 布局计算增加累计进度实验。分别比较按源、按专家两种模式 | 通知次数、GM 轮询量、SQ 占用和首批供给时间如何变化 |
+| E. 重叠启动 | `dispatch.hpp`、`engine.hpp` 用本核依赖替代 phase 3 汇合，保留收尾协议 | 能否在慢源 Count 到达前让 GMM1 真正开始计算 |
+
+若累计进度无法证明有序可见，保留步骤 C 的分批标记。若按源累计遇到明显的专家间等待，再测试独立专家进度。若专家倾斜导致单 owner 搬运饱和，先量化各核忙闲差，再决定是否把已固定的段交给其他 D 核搬运。
+
+### 7. 验证与验收
+
+#### 7.1 功能与活性
+
+- **行守恒。** Host 参考按 `(epoch,src_rank,token,topk_pos)` 比对每条路由的目的专家、`return_id`、`alpha` 和 X/SF 位模式。每条有效路由恰好一次。核对每个专家的 `first` 覆盖、尾块长度、`ExpertBlockCount`、接收统计及 Combine 最终输出。动态模式下不要求两次运行的物理排列相同。
+- **进度边界。** 覆盖 `0、1、M-1、M、M+1、2M` 行，单源跨块，多源拼块，单个通知跨专家，迟到的零 Count，重复观察和旧 epoch。人为延迟一个来源。其他来源凑足 M 行且有空槽时，应在慢源到达前发出该块的 `XReady`。不足 M 行时不得提前封尾。
+- **调度与复用。** 测单核和多核、`B=1` 与不回绕两端、`F=0/1/2`、本地 `T=0`、热点专家、重复 TopK、空专家、SQ 满、CQ 延迟、`Free` 延迟、前驱权重滞留和跨轮复用。检查无覆盖、无遗漏、无互等，异常时能沿公共协议退出。Host 分别用 ASan 和 TSan 检查越界和竞争。
+- **A5 双端验证。** 分别运行 MTE 与 URMA。收端一旦观察到本轮进度，立即核对整个新增区间的 X、SF 和路由标识。交替写入不同轮次的数据图案，覆盖 SQ 回绕、分批续发和多队列。压力测试配合硬件顺序规范一起判断能否启用累计进度。
+
+前期 CPU 简化模型随机检查 3000 组行数分配，覆盖 11084 个块、7329 次来源段拆分。模型参数包含 `R=1…256` 和 `M∈{64,128,256}`。该检查只验证取行数量与覆盖关系。当前公共协议使用 `kBlockM=128`，其他块高仅用于算法推演。完整内核、跨卡顺序和性能仍待实机验证。
+
+#### 7.2 打点与性能判据
+
+工作区的打点改动在 `bfc622b` 之后。`FusedRouteMetaCount` 标识融合路径，`SendWave0` 标识首波，`SendReadyIssue` 记录发送端发出通知，`RecvReadyObserved` 记录接收端首次观察。观察时间包含轮询间隔。只有同一时钟域内的时间戳才能直接相减。`ready_by_routed_block` 只用于追踪块依赖，动态成块后需按实际取用的来源区间关联通知，不能沿用固定块号反推。
+
+| 指标 | 测量方法 |
+|---|---|
+| shared 首块与 routed 首块 | 从本 rank 同一轮起点分别计到首次 shared 和首次 routed `XReady`。没有对应块时记为不适用 |
+| 首批可算任务 | 对每个 routed 块，在 G 侧记录 `PlanReady`、`XReady` 和同代 `W1Ready` 全部满足的时刻，统计首块和首批达到第 1 节理论任务量的时间。另记 GMM1 实际开算时间。缺少 G 侧记录时只报告 D 的供给时间 |
+| 等待与收尾 | 分析 `RecvInboxWait`、每专家 `ExpertBlockCount` 发布、首尾 `XReady`、`DEnd` 及整算子耗时。多核等待可能重叠，不能把各核耗时相加当作关键路径 |
+| 资源代价 | 对比每有效行的通知数、进度 GM 读取量、每块段数、SQ/CQ 峰值占用和各 D 核的工作量 |
+
+按 [Dispatch 验证说明](01-dispatch-validation.md) 固定环境和预热方式，对均匀、热点与慢源输入分别测试。每轮先取各 rank 本地耗时的最大值，再跨轮统计 P50 和 P95。打开追踪定位原因，关闭追踪测正式性能。首块与首批时间的下降须超过基线重复测量的波动范围，同时检查稳态吞吐、`DEnd` 及端到端 P95。若首块提前但端到端退化，保留对照配置并定位新增开销，暂不切换默认路径。
+
+---
+
+## 基线设计与实现说明（bfc622b）
 
 > 以下设计严格基于已合入阶段 0 的唯一公共头文件 `deep_gemm/include/deep_gemm/megamoe_pooled/common.hpp`（`kProtocolVersion == 2`、`MM-001`~`MM-016`）展开，零私有协议副本。
 > - 跨模块历史评审结论见 [方案细化待定文档.md](方案细化待定文档.md) 与 [待确定项/01-dispatch.md](待确定项/01-dispatch.md)；
@@ -75,7 +293,7 @@ D 同时承担源 rank 的路由发送和计算 rank 的接收。对每条有效
 | 部署规模 | 推荐 `N_D` | 依据 |
 |---|---:|---|
 | 单卡（`R=1`） | 4 ~ 8 | 无跨卡通信，仅本地分桶与 GM↔UB↔GM 搬运，4~8 AIV 即可逼近片内 MTE 带宽上限 |
-| 单机机内（`R=8`） | 8 ~ 12 | 机内 7 个 peer 可走 MTE 直读/直写或独立 FullMesh QP，每 AIV 负责 1 个 peer 通道 |
+| 单机机内（`R=8`） | 8 ~ 12 | 机内 7 个 peer 可走 MTE 写对端 Inbox 或独立 FullMesh QP，每 AIV 负责 1 个 peer 通道 |
 | 跨机（`R=16/32/64`） | 12 ~ 16 | EP64 下 16 AIV 对应每核 4 个 peer，兼顾 Fast-WQE 发射率与收端 4-Row 批量搬运吞吐，为 W/S/C 留出 48~52 AIV |
 
 ### 2. 多核任务划分、执行状态机与防死锁设计

@@ -32,6 +32,7 @@ EVENT_NAMES = {
     2: "PoolBarrierWait",
     10: "Stage1RouteScan",
     11: "RouteReadyPublish",
+    12: "FusedRouteMetaCount",
     20: "SharedBlockEmit",
     30: "SendMetaIssue",
     31: "SendCountIssue",
@@ -40,6 +41,8 @@ EVENT_NAMES = {
     34: "SendSqBackpressure",
     35: "SendCqPoll",
     36: "Stage4SendDrain",
+    37: "SendWave0",
+    38: "SendReadyIssue",
     40: "RecvCountWait",
     41: "RecvExpertPlanPub",
     42: "RecvBlockEnvelope",
@@ -47,6 +50,11 @@ EVENT_NAMES = {
     44: "RecvPlanEmit",
     45: "RecvInboxWait",
     46: "RecvPayloadCopy",
+    47: "RecvReadyObserved",
+    48: "RecvArrivalWait",
+    49: "RecvBlockSelect",
+    52: "RecvProgress",
+    51: "RecvBlockBatch",
     50: "DEndPublish",
 }
 
@@ -133,6 +141,24 @@ def decode_buffer(raw_bytes: bytes, num_workers: int, lane_capacity: int,
         st["first_begin"] = min(st["first_begin"], ev["begin_cycle"])
         st["last_end"] = max(st["last_end"], ev["end_cycle"])
 
+    # A transport batch can straddle expert blocks. Keep its observations per consumer.
+    dependencies = {}
+    selected = {ev["task"]: ev["detail0"] for ev in all_events if ev["name"] == "RecvBlockSelect"}
+    observed = {(ev["task"], ev["detail0"], ev["detail1"]): ev["end_cycle"]
+                for ev in all_events if ev["name"] == "RecvProgress"}
+    for ev in all_events:
+        if ev["name"] in ("RecvReadyObserved", "RecvBlockBatch"):
+            block, src, batch = ev["task"], ev["detail0"], ev["detail1"]
+            cycle = ev["end_cycle"] if ev["name"] == "RecvReadyObserved" else observed.get(
+                (selected.get(block), src, batch))
+            dependencies.setdefault(block, []).append(dict(
+                src_rank=src, batch_id=batch,
+                observed_us=(cycle - origin) / CYCLES_PER_US if cycle is not None else None,
+            ))
+
+    routed = sorted((ev["end_cycle"] - origin) / CYCLES_PER_US
+                    for ev in all_events if ev["name"] == "RecvPayloadCopy")
+
     def ttfb_us(name: str):
         ends = [ev["end_cycle"] for ev in all_events if ev["name"] == name]
         return (min(ends) - origin) / CYCLES_PER_US if ends else None
@@ -152,9 +178,14 @@ def decode_buffer(raw_bytes: bytes, num_workers: int, lane_capacity: int,
             FirstSharedXReady=ttfb_us("SharedBlockEmit"),
             FirstExpertBlockCount=ttfb_us("RecvExpertPlanPub"),
             FirstRoutedPlanReady=ttfb_us("RecvPlanEmit"),
+            FirstSendReadyIssue=ttfb_us("SendReadyIssue"),
+            FirstRecvReadyObserved=ttfb_us("RecvProgress" if observed else "RecvReadyObserved"),
+            FirstRoutedBlockSelect=ttfb_us("RecvBlockSelect"),
+            FourthRoutedXReady=routed[3] if len(routed) >= 4 else None,
             FirstRoutedXReady=ttfb_us("RecvPayloadCopy"),
             DEnd=ttfb_us("DEndPublish"),
         ),
+        ready_by_routed_block=dependencies,
         event_summary={
             k: dict(
                 count=v["count"],

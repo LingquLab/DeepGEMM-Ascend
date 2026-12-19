@@ -249,7 +249,7 @@ struct SrcRouteEntry {
     uint32_t token_topk_idx;  // t * P + p (< 2^31)
     uint32_t return_id;       // < P * Tmax
     uint32_t alpha_bits;      // IEEE-754 FP32 bit pattern of topk_weights[t, p]
-    uint32_t reserved;
+    uint32_t reserved;  // Source staging caches token t here. WireRoute16 replaces it with epoch.
 };
 static_assert(sizeof(SrcRouteEntry) == 16u);
 
@@ -261,6 +261,20 @@ struct WireRoute16 {
     uint32_t epoch;
 };
 static_assert(sizeof(WireRoute16) == 16u);
+
+inline constexpr uint32_t kArrivalRanks = 2u * kSimtWarpSize;
+
+struct SourceProgress {
+    uint32_t base, count, arrived, used;
+};
+
+struct ArrivalSegment {
+    uint32_t src, local_row, payload_row, dst_row;
+};
+
+struct ArrivalResult {
+    uint32_t total, valid, segments, overflow;
+};
 
 struct ExpertPlanEntry {
     uint32_t total_rows;
@@ -304,6 +318,17 @@ __aicore__ constexpr uint64_t pack_wire_meta_8b(uint32_t token_topk_idx, uint32_
 }
 
 namespace simt {
+
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t arrival_block_rows(uint32_t pending, uint32_t first, uint32_t total) {
+    if (pending >= kBlockM) return kBlockM;
+    return total != kNone && first + pending == total ? pending : 0u;
+}
+
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t take_rows(uint32_t pos, uint32_t available, uint32_t valid) {
+    const uint32_t room = pos < valid ? valid - pos : 0u;
+    return available < room ? available : room;
+}
+
 
 DG_DISPATCH_SIMT_CALLEE constexpr uint64_t pack_epoch_count(uint32_t epoch, uint32_t count) {
     return (static_cast<uint64_t>(epoch) << 32u) | static_cast<uint64_t>(count);

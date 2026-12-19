@@ -552,19 +552,20 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         }
 
-        // Verify every emitted block: BlockDesc, RowDesc, X1/SF1 byte-exact, shared 0xA5 sentinel
-        std::vector<BlockDesc> h_blks(h_nblocks);
+        // Verify every emitted block: BlockDesc (128B-strided!), RowDesc, X1/SF1 byte-exact, shared 0xA5 sentinel
+        std::vector<uint8_t> h_blks_raw(static_cast<size_t>(h_nblocks) * kBlockDescStrideBytes);
         if (h_nblocks > 0u) {
-            ACL_CHECK(aclrtMemcpy(h_blks.data(), h_nblocks * sizeof(BlockDesc),
+            ACL_CHECK(aclrtMemcpy(h_blks_raw.data(), h_blks_raw.size(),
                                   static_cast<uint8_t*>(d_ws) + run.regions.block_desc.offset,
-                                  h_nblocks * sizeof(BlockDesc), ACL_MEMCPY_DEVICE_TO_HOST));
+                                  h_blks_raw.size(), ACL_MEMCPY_DEVICE_TO_HOST));
         }
         std::vector<RowDesc> h_rows(kBlockM);
         std::vector<uint8_t> h_x1(static_cast<size_t>(kBlockM) * kH);
         const uint32_t sf_row_b = static_cast<uint32_t>(sf1_row_bytes(kH));
         std::vector<int16_t> h_sf1(static_cast<size_t>(kBlockM) * (sf_row_b / sizeof(int16_t)));
         for (uint32_t s = 0u; s < h_nblocks; ++s) {
-            const BlockDesc& bd = h_blks[s];
+            BlockDesc bd{};
+            std::memcpy(&bd, h_blks_raw.data() + static_cast<size_t>(s) * kBlockDescStrideBytes, sizeof(BlockDesc));
             if (bd.epoch != epochs[ri] || bd.valid == 0u || bd.valid > kBlockM) { ++local_err; break; }
             ACL_CHECK(aclrtMemcpy(h_rows.data(), bd.valid * sizeof(RowDesc),
                                   static_cast<uint8_t*>(d_ws) + run.regions.row_desc.offset +

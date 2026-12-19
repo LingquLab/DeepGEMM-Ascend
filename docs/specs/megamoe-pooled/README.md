@@ -131,8 +131,7 @@ SF2(s, 4*a + p, m)  = ((s * (Jmax / 64) + 4 * a + p) * 128 + m) * 2
 | GM 信号及值（均 128 B 步长） | 写方 → 读方 | 发布时承诺 | 读方获准执行的动作 |
 |---|---|---|---|
 | `ExpertBlockCount[e]`（附就绪位或独立信号） | D → G、W | 本地 routed 专家 `e` 的总接收块数已固定（含 0 行空专家） | G 确认专家 `e` 全部行块消费完毕即可释放权重槽；W 对后续 `e≥3` 的空专家可跳过搬运 |
-| 初版 A2：`W1Ready[slot]=round` / `W2Ready[slot]=round` | W → G | 对应专家 `e` 整槽全部 `K` 行的 `PIPE_MTE3 -> PIPE_S` 写完可见 | G1/G2 全部 AIC 按 `N512` 列多核并发消费该槽 |
-| 终版 A1：`W1RowReady[slot,k]=round` / `W2RowReady[slot,k]=round` | W → G | 对应专家 `e` 第 `k` 段 `K256` 行（覆盖全 `N`）的 `PIPE_MTE3 -> PIPE_S` 写完可见 | G1/G2 全部 AIC 按 `N512` 列流式并发累加该 `K` 行 |
+| `W1Ready[slot]=round` / `W2Ready[slot]=round` | W → G | 对应专家 `e` 整槽全部 `K` 行的 `PIPE_MTE3 -> PIPE_S` 写完可见（初版与终版统一采用整槽就绪，不做按 `K256` 行的细粒度放行） | G1/G2 全部 AIC 按 `N512` 列多核并发消费该槽 |
 | `W1Free[slot]=round` / `W2Free[slot]=round` | G → W | 已见 `ExpertBlockCount[e]`，专家 `e` 全部行块（0 行直接跳过）该层最后一次 **`PIPE_MTE2 -> PIPE_S`** 读退役完成 | W 覆写该槽填充专家 `e + 3`（下一轮 `round + 1`）；发完就绪前后的 W 严禁触碰旧载荷，仅只读轮询此门铃（`MM-015`） |
 
 ### 5.4 全局信号、异常与退出
@@ -167,7 +166,7 @@ SF2(s, 4*a + p, m)  = ((s * (Jmax / 64) + 4 * a + p) * 128 + m) * 2
 
 1. **禁止私有协议副本**：任何模块合入 `codex/megamoe-pooled-dev` 时，禁止在自身目录定义私有 `contract.hpp`、私有结构体或重复手算偏移，必须统一引用 §7 公共头文件并通过公共字节级单测。
 2. **统一池级设备入口签名**：五个模块各自只实现自己的池入口函数（见 §7.3），不得硬编码全局 kernel 入口或固定物理核号；顶层入口仅为薄 `PoolMap` 分发壳，积木拼接时只需替换对应池的函数调用，不侵入其他模块。
-3. **分层回归用例留仓**：阶段 0~4 每一阶段的验证用例须保留在 `tests/megamoe_pooled/` 下持续回归；后续推进终版优化（小 `B` 复用、`MM-016` A1 按 `K` 行流式放行、L2 缓存消融）时，必须逐层通过回归后方可合入。
+3. **分层回归用例留仓**：阶段 0~4 每一阶段的验证用例须保留在 `tests/megamoe_pooled/` 下持续回归；后续推进终版优化（小 `B` 复用、L2 缓存消融、双 bank 轮转与单字 `LocalStop`）时，必须逐层通过回归后方可合入。
 
 | 联调边界 | 双方必须演示的结果 |
 |---|---|
@@ -251,7 +250,7 @@ void validate_run_config(const RunConfig& run); // 启动前统一硬校验，�
 
 | 交接 | 样例中应观察到的内容 |
 |---|---|
-| W 启动预填 | W 不等路由，自动展开专家 0 到 `W1Pool[0]` 与 `W2Pool[0]`（全正零），发布 `W1Ready[0]=1`、`W2Ready[0]=1`（初版 A2） |
+| W 启动预填 | W 不等路由，自动展开专家 0 到 `W1Pool[0]` 与 `W2Pool[0]`（全正零），发布 `W1Ready[0]=1`、`W2Ready[0]=1` |
 | D 发布 | `Expect[0]=1`，`ReturnMap[0,0]=0`，`Block[0]=(7,0,0,0,0,1)`（128 B 槽），`Row[0,0]=(0,0,0,0,0.5)`（20 B），`ExpertBlockCount[0]=1`，`PlanReady[0]=1`，`XReady[0]=1` |
 | GMM1 与 S 交接 | 9 个 `GUReady[0,a]=1` 和 9 个 `ActReady[0,a]=1`；G 确认专家 0 全部块 W1 读退役后发 `W1Free[0]=1`；有效 `GU`/`X2` 为零，`SF2` 为 `0x6969` |
 | GMM2 与 C 交接 | 10 个 `ZReady[0,j]=1`，`GDone[0]=1`，G 确认专家 0 全部块 W2 读退役后发 `W2Free[0]=1`；C 源安全后发 `Free[0]=1`；最终 `Y` 全零 |

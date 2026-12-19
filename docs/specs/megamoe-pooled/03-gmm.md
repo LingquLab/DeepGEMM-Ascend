@@ -18,7 +18,7 @@ G 池 AIC（通过 `PoolMap` 配置 `1..32` 核，默认 32 核）共享 GMM1 �
 |---|---|---|
 | 逻辑运算 | `X1[valid, H] × W1[2J, H]ᵀ` | `X2[valid, J] × W2[H, J]ᵀ` |
 | 激活就绪 | `XReady[s]=g` 后：routed 读 `X1[s,m,d]` 与 `SF1[s,m,d/64]`；**shared 按 `Block.first` 零拷贝直读只读 `X` 与 `X_SF`**（`MM-012`） | `ActReady[s,a]=g` 后读 `d ∈ [256a, 256(a+1))` 的 `X2` 与 `SF2`，**物理行步长恒为 `Jmax`**（`MM-003`） |
-| 权重就绪 | shared 直读预处理 FP8；routed 按 `slot=expert%3, round=1+expert/3` 等 `W1Ready[slot]=round`（初版 A2）或 `W1RowReady[slot,k]=round`（终版 A1） | shared 直读预处理 FP8；routed 按 `slot=expert%3, round=1+expert/3` 等 `W2Ready[slot]=round`（初版 A2）或 `W2RowReady[slot,a]=round`（终版 A1） |
+| 权重就绪 | shared 直读预处理 FP8；routed 按 `slot=expert%3, round=1+expert/3` 等整槽 `W1Ready[slot]=round` | shared 直读预处理 FP8；routed 按 `slot=expert%3, round=1+expert/3` 等整槽 `W2Ready[slot]=round` |
 | 完整输出片 | 写 `GU[s, a, m, 0..511]`（gate 和 up 各 256） | 写 `Z[s, m, 512j..512j+511]` |
 | 发布条件 | `H/256` 个 K 片均计入，**`PIPE_FIX -> PIPE_S` + `DSB_DDR`** 后发 `GUReady[s,a]=g` | `J/256` 个 K 片均计入，**`PIPE_FIX -> PIPE_S` + `DSB_DDR`** 后发 `ZReady[s,j]=g` |
 
@@ -27,7 +27,7 @@ G 池 AIC（通过 `PoolMap` 配置 `1..32` 核，默认 32 核）共享 GMM1 �
 ## 3+3 权重池消费与整专家释放协议（`MM-002`/`MM-008`/`MM-016`）
 
 1. **固定映射、无需下发 `Req`**：对本地 routed 专家 `e ∈ [0, L)`，其 W1 固定位于 `W1Pool[e % 3]`、W2 固定位于 `W2Pool[e % 3]`，轮次 `round = 1 + floor(e / 3)`。片 `(n, k)` 偏移恒为 `(n × K + 256 × k) × 512`，配套读取外部只读 `WSF[layer, e]`，读者不得修改权重或再次补偿 scale。
-2. **初版 A2 / 终版 A1 消费**：初版观察到整槽信号 `W1Ready[slot] == round` / `W2Ready[slot] == round` 后，全部 AIC 按 `N512` 列并发消费；终版观察到 `W1RowReady[slot, k] == round` / `W2RowReady[slot, a] == round` 即流式消费对应 `K256` 行。
+2. **统一整槽就绪消费（初版与终版一致）**：观察到整槽信号 `W1Ready[slot] == round` / `W2Ready[slot] == round` 后，全部 AIC 按 `N512` 列并发消费；不做按 `K256` 行的细粒度权重放行。
 3. **关键硬件规则（AIC 读退役，`MM-002`）**：在 Ascend A5 上，`notify/wait<PIPE_MTE2, PIPE_MTE1>` **不会阻塞 `PIPE_S`**。G 在扣减专家读者计数、发布 `W1Free`/`W2Free` 或 `GDone` 前，**必须显式等待 `PIPE_MTE2 -> PIPE_S`** 确认最后一次 `W1Pool`/`W2Pool`/`X1`/`X2` 的 GM 读已真实退役，再执行 `DSB_DDR` + `asc_store_dev`。
 4. **整专家释放条件**：
    - G 独立维护每个本地 routed 专家 `e` 在 W1 和 W2 两层已读退役的逻辑块数（独立于可复用的 `Block[s]`）；

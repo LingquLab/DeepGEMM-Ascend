@@ -173,29 +173,6 @@
 - **WSL2 Host（已实测 PASS）**：`bash tests/megamoe_pooled/run_dispatch.sh` 全部 6 关通过（11 头文件自包含 + Stage 0 + O2 13/13 含 `test_mte_direct_pull_1hop_and_zero_push` 与 `test_fast_wqe_bit_layout_and_channel_abi` + Python 解码 + ASan/UBSan + TSan）；`dispatch_multirank_host.cpp`（含 `TileXRDomainState` 与 `--backend urma`）在 `-Wall -Wextra -Werror` 下静态编译检查通过。
 - **Ascend 950DT 64 卡实机（待绿区复测）**：尚未在 A5 集群 B 执行本轮复测，禁止用理论估算替代实测结果。
 
-### 5.3 绿区 A5 64 卡复测命令（覆盖 `kMte DirectPull` 与 `kTileXrUrma Fast-WQE` 双后端）
-```bash
-# 1. 编译带 TileXR UDMA 支持的单 .o（同时覆盖 kMte DirectPull、kTileXrUrma Fast-WQE、clock_align）
-bisheng -O2 --cce-aicore-arch=dav-c310 -std=c++20 -c \
-  -Ideep_gemm/include -I$ASCEND_HOME_PATH/include -I$TILEXR_INSTALL/include \
-  tests/megamoe_pooled/dispatch_snapshot.asc -o /tmp/dispatch_snapshot_tilexr.o
+### 5.3 A5 复测入口
 
-# 2. 编译多卡宿主（-ldl 动态加载 libtile-comm.so，同一份二进制同时支持 --backend mte 与 --backend urma）
-/usr/bin/g++ -O2 -std=c++20 -pthread -Ideep_gemm/include -I$ASCEND_HOME_PATH/include \
-  -L$ASCEND_HOME_PATH/lib64 -Wl,-rpath,$ASCEND_HOME_PATH/lib64 \
-  tests/megamoe_pooled/dispatch_multirank_host.cpp -lascendcl -lhccl -ldl -o /tmp/dispatch_multirank_host
-
-# 3A. 64 卡 kMte 1-hop DirectPull + SIMT VF Stage1/2a + clock_align（测 N_D=8 与 N_D=16）
-/tmp/dispatch_multirank_host /tmp/dispatch_snapshot_tilexr.o <master_ip> <port> 64 <rank> <local_dev> \
-  8 256 --backend mte --mte-mode direct --clock-align 1 --clock-align-lead-us 50000
-
-# 3B. 64 卡 kTileXrUrma SIMT 2-Row/4-SGE Fast-WQE（跨机 URMA + 机内 MTE DirectPull）+ clock_align
-/tmp/dispatch_multirank_host /tmp/dispatch_snapshot_tilexr.o <master_ip> <port> 64 <rank> <local_dev> \
-  16 256 --backend urma --intra-node mte --tilexr-prefix $TILEXR_INSTALL --tilexr-domain 40 \
-  --clock-align 1 --clock-align-lead-us 50000
-
-# 3C. 64 卡 kTileXrUrma SIMT Fast-WQE + 机内 FullMesh QP（按 SQ 分组背景批）+ clock_align
-/tmp/dispatch_multirank_host /tmp/dispatch_snapshot_tilexr.o <master_ip> <port> 64 <rank> <local_dev> \
-  16 256 --backend urma --intra-node urma --tilexr-prefix $TILEXR_INSTALL --tilexr-domain 41 \
-  --clock-align 1 --clock-align-lead-us 50000
-```
+统一使用 [Dispatch A5 编译与复测](01-dispatch-a5-handoff.md) 中的 `dav-3510` 编译、链接和启动命令。带 TileXR 的同一个设备文件支持 MTE DirectPull、MTE Push、跨机 URMA 搭配机内 MTE 或 URMA。上文第 1 至 4 节保留历史测量与目标，本轮 SIMD 打包、UB 前缀复用和 SIMT Fast-WQE 的性能待实机验证。

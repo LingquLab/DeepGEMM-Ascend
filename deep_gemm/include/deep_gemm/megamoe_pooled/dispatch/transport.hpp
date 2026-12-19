@@ -169,6 +169,11 @@ void vf_build_dispatch_fast_wqes(
     uint64_t token_hi
 ) {
     const uint32_t lane = static_cast<uint32_t>(threadIdx.x) % kFastWqeLanesPerJob;
+    static_assert(kFastWqeMaxLocalExperts <= kFastWqeLanesPerJob);
+    static_assert(kSimtWarpSize % kFastWqeLanesPerJob == 0u);
+    constexpr uint32_t kJobMask = (1u << kFastWqeLanesPerJob) - 1u;
+    constexpr uint32_t kFirstAddr = kFastWqeHeaderWords + kFastWqeWordsPerSge - 1u;
+    const uint32_t job_base = static_cast<uint32_t>(threadIdx.x) % kSimtWarpSize - lane;
     const uint32_t pref_stride = local_experts + 1u;
     uint32_t range = 0u;
 
@@ -177,29 +182,29 @@ void vf_build_dispatch_fast_wqes(
         while (i >= ranges[range].job_end) ++range;
         auto* r = ranges + range;
         const uint32_t job_in_range = i - r->job_begin;
-        const uint32_t row = job_in_range * 2u;
+        const uint32_t row = job_in_range * kFastWqeRowsPerJob;
         const bool last = (i + 1u == r->job_end);
         const bool is_ready = last && (r->ready != 0u);
+        // Compare all expert ends in parallel. Each job consumes only its own ballot bits.
+        auto* pref = peer_exp_prefix + r->peer_slot * pref_stride;
+        const uint32_t end = lane < local_experts ? pref[lane + 1u] : kNone;
+        const uint32_t first = r->row_begin + row;
+        const uint32_t mask_x = asc_ballot(end <= first);
+        const uint32_t mask_y = asc_ballot(end <= first + 1u);
+        const bool second = lane >= kFirstAddr + kFastWqeRowWords;
+        uint32_t token = 0u;
+        if (!is_ready && (lane == kFirstAddr || (lane == kFirstAddr + kFastWqeRowWords && row + 1u < r->rows))) {
+            const uint32_t mask = second ? mask_y : mask_x;
+            const uint32_t el = __popc((mask >> job_base) & kJobMask);
+            const uint32_t slot = first + static_cast<uint32_t>(second) - pref[el];
+            const uint64_t expert = static_cast<uint64_t>(r->peer) * local_experts + el;
+            token = asc_ldcg(&src_routes[expert * src_slot_cap + slot].token_topk_idx) / num_topk;
+        }
+        // X and SF share one token lookup. Keep both half-warps active through the shuffle.
+        const uint32_t token_for_sge = asc_shfl(token, job_base + kFirstAddr + (second ? kFastWqeRowWords : 0u));
         if (is_ready && lane >= kFastWqeWordsPerBb) continue;
 
-        const uint32_t count = is_ready ? 1u : ((row + 1u < r->rows) ? 4u : 2u);
-        uint32_t token_for_sge = 0u;
-        if (!is_ready && lane >= 6u && lane < 6u + 2u * count && (lane & 1u) != 0u) {
-            const uint32_t sge = (lane - 6u) / 2u;
-            const uint32_t row_in_peer = r->row_begin + row + (sge >> 1u);
-            auto* pref = peer_exp_prefix + r->peer_slot * pref_stride;
-            uint32_t e_local = 0u;
-            while (e_local + 1u < local_experts && row_in_peer >= pref[e_local + 1u]) {
-                ++e_local;
-            }
-            const uint32_t slot = row_in_peer - pref[e_local];
-            const uint64_t e_global = static_cast<uint64_t>(r->peer) * local_experts + e_local;
-            const uint64_t flat_idx = e_global * src_slot_cap + slot;
-            const uint32_t tok_topk = asc_ldcg(&src_routes[flat_idx].token_topk_idx);
-            token_for_sge = tok_topk / num_topk;
-        }
-
-        const uint32_t bb = r->bb_begin + row;
+        const uint32_t bb = r->bb_begin + job_in_range * kFastWqeDataBbs;
         out[bb * kFastWqeWordsPerBb + lane] = build_fast_wqe_word(
             r, cache + r->peer, job_in_range, lane, head, sq_depth, token_hi,
             hidden, sf_bytes, x_base, sf_base, token_for_sge);

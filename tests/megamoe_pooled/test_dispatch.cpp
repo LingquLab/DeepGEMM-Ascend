@@ -2061,6 +2061,14 @@ void test_fast_wqe_bit_layout_and_channel_abi() {
     static_assert(sizeof(DispatchTileXRChannel) == 48u);
     static_assert(sizeof(DispatchFastWqeRange) == 64u);
 
+    // Split a batch across SQ submissions and resume with an odd final row.
+    for (uint32_t rows : {1u, 7u, kDefaultPayloadBatchRows, kFastWqeMaxBatchBbs + 1u}) {
+        for (uint32_t seq = 0u; seq < rows * 3u; ++seq) {
+            const uint32_t batch = seq / rows;
+            CHECK(seq + payload_batch_remaining(seq, batch, rows) == (batch + 1u) * rows);
+        }
+    }
+
     DispatchTileXRPeerCacheEntry pc{};
     pc.word0_base = (1ull << 28u) | (2ull << 29u) | (0x5auLL << 32u) | (3ull << 40u);
     pc.word1 = 0x123456ull | (1ull << 24u) | (0x789abull << 32u);

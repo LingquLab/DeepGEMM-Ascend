@@ -1,7 +1,7 @@
 # ① Dispatch 模块验证报告与上下游联调说明（v2）
 
 - **模块**：① Dispatch 数据传输模块（D 池，AIV）
-- **基线提交**：基于 `origin/codex/megamoe-pooled-dev`（`651d025`，含 v2 定稿 `MM-001`~`MM-016` 与阶段 0 公共头 `common.hpp`）
+- **初始公共基线**：基于 `origin/codex/megamoe-pooled-dev`（`651d025`，含 v2 定稿 `MM-001`~`MM-016` 与阶段 0 公共头 `common.hpp`）
 - **代码位置**：
   - `deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/trace.hpp`
   - `deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/config.hpp`
@@ -40,12 +40,12 @@
 |---|---|---|---|
 | 11 个头文件自包含检查 | `g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsyntax-only` | **PASS** | 6 个 Stage 0 公共头 + 5 个 Dispatch 模块头（含 `trace.hpp`） |
 | Stage 0 布局回归 | `test_common_layout.cpp` (`-O2 -Wall -Wextra -Werror`) | **PASS** | ABI 尺寸/偏移、RegionTable 无重叠、`validate_run_config` |
-| Dispatch 全量功能与打点测试（O2） | `test_dispatch.cpp` (`-O2 -Wall -Wextra -Werror -pthread`) | **PASS (11/11)** | 见下表（含 16/32 卡拓扑、单核多 QP、Send/Recv 打点） |
+| Dispatch 全量功能与打点测试（O2） | `test_dispatch.cpp` (`-O2 -Wall -Wextra -Werror -pthread`) | **PASS (13/13)** | 见下表（含 16/32 卡拓扑、单核多 QP、Send/Recv 打点） |
 | Python `PhaseTrace` 解码校验 | `python3 deep_gemm/mega/dispatch_pooled_trace.py` | **PASS** | 魔数/schema 校验、Send/Recv 包络、TTFB 与 Chrome JSON 导出 |
-| AddressSanitizer + UBSan | `test_dispatch.cpp` (`-O1 -g -fsanitize=address,undefined`) | **PASS (11/11)** | 越界、空指针、`P=32` 移位 UB、内存安全 |
-| ThreadSanitizer | `test_dispatch.cpp` (`-O1 -g -fsanitize=thread`, `setarch -R`) | **PASS (11/11)** | 多核并发、`N_D=1..8`、`R=1..32`、无数据竞争 |
+| AddressSanitizer + UBSan | `test_dispatch.cpp` (`-O1 -g -fsanitize=address,undefined`) | **PASS (13/13)** | 越界、空指针、`P=32` 移位 UB、内存安全 |
+| ThreadSanitizer | `test_dispatch.cpp` (`-O1 -g -fsanitize=thread`, `setarch -R`) | **PASS (13/13)** | 多核并发、`N_D=1..8`、`R=1..32`、无数据竞争 |
 
-### 11 组测试用例明细
+### 13 组测试用例明细
 1. `test_common_acceptance_example`：`README.md` 共同验收样例（`R=1, E=1, T=1, P=1, F=0, B=1, H=5120, I=2304, epoch=7`）。
 2. `test_duplicate_expert_and_skip_neg1`：`TopK=[13, -1, 13]`，`Expect=0b101`，插桩验证位置 1 权重绝对不被读取。
 3. `test_compact_return_id_and_p32`：`P=32` 全有效（`Expect=0xffffffffu`）与 `R=1/4` 非默认紧凑 `return_id`（16 B 线元数据）。
@@ -57,10 +57,16 @@
 9. `test_errors_aborts_and_config_validation`：64 位非法 `topk_idx`（含 `0x1_00000000` / `0x1_FFFFFFFF` / `-2` / `E`）、`src_slot_cap` 超限、多卡 `PeerAbort` 广播、外部池 `Abort` 触发转发、传输错误注入及 `validate_dispatch_config` 负向拦截。
 10. `test_dispatch_trace_send_recv_and_zero_overhead`：编译期关闭零开销静态断言、多卡延迟发送/延迟 `Free` 下的全量 Send/Recv `PhaseTrace` 采集（`kPhaseTraceMagic` 校验、`dropped==0`、`start<=begin<=end<=stop`、Send/Recv 包络与 TTFB 锚点）、`B=1` 扣住 `Free[0]` 15 ms 仅生成 1 条合并 `kRecvFreeWait` 记录（零刷屏）、以及二进制导出与 Python 解码器联动验证。
 11. `test_16_and_32_rank_topologies`：`R=16`（2×8，`N_D=4`）与 `R=32`（4×8，`N_D=2`）跨机全量逐字节验证（含空 rank `T=0` 与 `-1` 跳过），以及 `R=32, N_D=16` 单核多物理 QP（FullMesh QP + Network QP 共存放行，超 `kMaxDataQueuesPerWorker=4` 拦截）校验。
+12. `test_mte_direct_pull_1hop_and_zero_push` 覆盖一跳直拉与零 Push。
+13. `test_fast_wqe_bit_layout_and_channel_abi` 覆盖 Fast-WQE 字段、奇数尾行、队列回绕、通道布局和分段续发的批次边界计算。
+
+本轮 WSL 使用 CANN 9.2.3。带 TileXR 和不带 TileXR 头文件的 `dav-3510` 编译链接均通过，单卡、多卡 Host 程序均链接成功。CPU 模拟另做了 3,200 组 WQE 逐字对比、1,026 组元数据打包对比和 10,000 组混合路径边界对比。这些检查不覆盖设备端可见性、实际队列背压或时延。
 
 ---
 
-## 三、Ascend A5 实机编译、单卡/多卡（8p / 64p）验证与调优实测结果
+## 三、历史 A5 实测结果（单卡、8 卡和 64 卡）
+
+以下数据对应各节标注的旧实现。本轮以 `72a314d` 为优化前对照，设备端结果待按 [实机复测说明](01-dispatch-a5-handoff.md) 采集。
 
 ### 3.1 实机测试环境与构建信息
 - **测试集群**：绿区 EP64 集群 B（跳板机 `7.221.134.132:8120` → 8 台计算节点 `7.248.102.57`–`.64`，每机 8 卡 `Ascend950DT` 98 GB HBM，驱动 `25.1.rc5`）

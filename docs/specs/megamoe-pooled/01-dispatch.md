@@ -84,11 +84,16 @@ D 池一次 `epoch` 调用按五个清晰阶段推进（Stage 0..4），所有�
 
 ```mermaid
 flowchart TD
-    S0["Stage 0: 并行重置本轮局部控制区 (d_send_staging)<br/>Epoch-Stamped 每核 128B Barrier(phase=1)"] --> S1["Stage 1: 并行路由扫描 (64位 topk_idx 校验)<br/>写 Expect/ReturnMap[0..T[r]-1]、支持默认与紧凑 return_id、源端分桶"]
-    S1 -->|"Barrier(phase=2) → local_id==0 发 RouteReady=epoch"| S1B["Stage 1b (Shared 双零拷贝优先发射, MM-012)<br/>F>0 且 T[r]>0 时优先发射首批 shared 块 (跳过 X1/SF1 拷贝)"]
-    S1B --> S2["Stage 2: 跨卡计数与元数据交换 (8B 默认 / 16B 紧凑 return_id)<br/>归约每专家总行数 → 立即发布 ExpertBlockCount[0..L-1] (MM-016) 与可选统计"]
+    S0["Stage 0 局部重置"] -->|融合路径| F["SIMT 路由扫描并发送元数据和计数"]
+    S0 -->|回退路径 phase 1| S1["路由扫描和分桶"]
+    S1 -->|phase 2| S1B["发布 RouteReady 并优先发射 Shared 块"]
+    S1B --> M["发送元数据和计数"]
+    F --> R["核 0 汇总完成标记并发布 RouteReady"]
+    F --> S2["Stage 2b 归约计数并发布 ExpertBlockCount"]
+    M --> S2
+    R --> S2
     S2 -->|"Barrier(phase=3)"| S3["Stage 3: 非阻塞协同主循环 (Send ∥ Recv/Emit ∥ Shared 尾块)<br/>Send 永不等待本地 Free[s]；Recv 非阻塞测 Free[s]==g-1 → PlanReady → XReady"]
-    S3 -->|"全部块 XReady 且全部发送源读排空"| S4["Stage 4: Barrier(phase=4) → local_id==0 写 nblocks & DEnd=epoch"]
+    S3 -->|"全部块 XReady 且全部发送源读排空"| S4["Stage 4: Barrier(phase=5) → local_id==0 写 nblocks & DEnd=epoch"]
 ```
 
 #### Stage 0：非零化私有区初始化与 Epoch-Stamped Barrier
@@ -96,18 +101,18 @@ flowchart TD
 - **无竞态初始化方案**：
   - 在 `d_send_staging` 头部为每个 worker 分配独立 128 B 槽位 `barrier_slot[64]`，存 64 位标签 `(uint64_t{epoch} << 32) | phase`。由于每轮 `epoch` 非零且变化，上一轮残留的 `(prev_epoch, phase)` 绝不会误匹配本轮 `(epoch, 1)`。
   - 进入 Stage 0 后，每个 worker 清零自身归属的 `worker_errors[local_id]`、自身分片范围的 `src_expert_count[e_begin..e_end)`；`local_id == 0` 初始化共享标量控制字（`next_block_b = 0`、`shared_next_idx = 0`、`routed_next_task = 0`、`compact_rid_cursor = 0`、`error_claimed = 0`、`peer_abort_sent = 0`）。
-  - 执行 **Barrier(phase = 1)**（每核向自身 `barrier_slot[local_id]` 写 `(epoch, 1)` 后轮询所有 `0..pool_size-1` 达到 `(epoch, >= 1)`，同时检查 `poll_any_stop`）。
+  - 仅回退路径执行 **Barrier(phase = 1)**（每核向自身 `barrier_slot[local_id]` 写 `(epoch, 1)` 后轮询所有 `0..pool_size-1` 达到 `(epoch, >= 1)`，同时检查 `poll_any_stop`）。
 
 #### Stage 1：源端 64 位路由扫描、`Expect`/`ReturnMap` 与 `RouteReady`
-- **任务划分**：将 `[0, T[r])` 均匀切分为 `pool_size` 段；若 `T[r] == 0`，所有核跳过扫描、严禁解引用 `input_x`/`input_x_sf`/`topk_idx`/`topk_weights`。
+- **任务划分**：`Expect` 和 `ReturnMap` 按 token 分核。SIMT 路径各核扫描完整 TopK，仅为本核负责的专家在 UB 计数和分桶；若 `T[r] == 0`，所有核跳过扫描、严禁解引用 `input_x`/`input_x_sf`/`topk_idx`/`topk_weights`。
 - **64 位严格校验**：强制按 `int64_t` 读取 `topk_idx[t * P + p]`：
   - `e == -1`：跳过且**严禁读取 `topk_weights[t * P + p]`**，`ReturnMap[t * P + p] = kNone`，不置 `Expect[t]` 第 `p` 位。
   - `0 ≤ e < E`：置 `Expect[t] |= (uint32_t{1} << p)`（`p ∈ [0, 31]`，无 UB）；
     - 缺省模式：`return_id = p * Tmax + t`（Host 已校验 `P * Tmax < 2^31`）；
-    - 紧凑模式（`run.flags & kDispatchFlagCompactReturnId`）：通过源端原子递增（或两趟前缀和）分配连续唯一 `return_id ∈ [0, P * Tmax)`，保证同源同轮严格唯一、仅派发一次；
-    - 写入 `ReturnMap[t * P + p] = return_id`；通过原子递增在 `src_expert_count[e]` 上申请槽位，将 `{token_topk_idx, return_id, alpha_bits}` 写入 `src_expert_routes[e, slot]`。若超 `slot_cap` 记录 `ErrorCode::kInsufficientCapacity`。
+    - 紧凑模式（`run.flags & kFlagCompactReturnId`）：通过源端原子递增（或两趟前缀和）分配连续唯一 `return_id ∈ [0, P * Tmax)`，保证同源同轮严格唯一、仅派发一次；
+    - 写入 `ReturnMap[t * P + p] = return_id`；回退到标量分桶时通过原子递增在 `src_expert_count[e]` 上申请槽位，将 `{token_topk_idx, return_id, alpha_bits}` 写入 `src_expert_routes[e, slot]`。若超 `slot_cap` 记录 `ErrorCode::kInsufficientCapacity`。
   - 其余任意 64 位越界值（`e < -1` 或 `e ≥ E`，含高 32 位非零如 `0x1_00000000`）：立即记录 `ErrorCode::kInvalidParamOrRoute` 到 `worker_errors[local_id]` 并触发池内中止。
-- **发布 `RouteReady`**：全部 worker 执行 **Barrier(phase = 2)**；若任一核有错，由 `local_id == 0` 汇总首个错误调用 `publish_pool_error_and_abort(run, PoolId::kD, ...)` 并（多卡时）经 D 的 `kAbortControl` 通道广播 `PeerAbort[r] = epoch` 后退出；无错则 `local_id == 0` 执行 `DSB_DDR` + `release_signal_after_pipe_s(route_ready, epoch)`（`T[r] == 0` 同样发布）。
+- **发布 `RouteReady`**：融合路径由核 0 等待各核完成标记，其他核可直接推进 Shared 和 Stage 2b。仅回退路径执行 **Barrier(phase = 2)**；若任一核有错，由 `local_id == 0` 汇总首个错误调用 `publish_pool_error_and_abort(run, PoolId::kD, ...)` 并（多卡时）经 D 的 `kAbortControl` 通道广播 `PeerAbort[r] = epoch` 后退出；无错则 `local_id == 0` 执行 `DSB_DDR` + `release_signal_after_pipe_s(route_ready, epoch)`（`T[r] == 0` 同样发布）。
 
 #### Stage 1b：Shared 行块优先双零拷贝发射（`MM-012`）
 - 当 `F > 0 && T[r] > 0` 时，总 shared 块数为 `num_shared_blocks = ceil(T[r] / kBlockM)`（`F = 2` 仍仅生成一组 shared 块，不跨卡发送、不计入 routed 统计）。
@@ -128,7 +133,7 @@ flowchart TD
 将“行块调度与公共 GM 协议层”与“跨卡载荷传输后端”解耦，支持按 `CommChannelDesc::backend` 选路：
 - `CommBackend::kLocalCopy`（`R = 1` 与本地自环）：直接从本地 `input_x`/`input_x_sf` 经 UB 3-stage 流水搬运到 `X1`/`SF1`；
 - `CommBackend::kMte`（初版多卡/机内默认基线）：接收端按显式注册基址与偏移直接一跳 MTE2 拉源卡 `X`/`X_SF` 到 UB 再写 `X1`/`SF1`（零 `INBOX_WAIT`）；
-- `CommBackend::kUrma` / `CommBackend::kTileXrUrma`（跨机高吞吐路径）：发送端使用 `TileXR` 独占物理 SQ/CQ 零拷贝（若 `X`/`X_SF` 已注册）或经 `d_send_staging` 中转（`MM-014`）推送到对端 `d_recv_inbox`，收端从 `d_recv_inbox` 经 3-stage UB 流水搬运到 `X1`/`SF1`；终版支持 `HybridFirstWaveMte`（首波走 MTE 一跳直拉 + 背景批走 Fast-WQE 按物理 SQ 分组连续提交）。
+- `CommBackend::kUrma` / `CommBackend::kTileXrUrma`（跨机高吞吐路径）：发送端使用 `TileXR` 独占物理 SQ/CQ 零拷贝（若 `X`/`X_SF` 已注册）或经 `d_send_staging` 中转（`MM-014`）推送到对端 `d_recv_inbox`，收端从 `d_recv_inbox` 经 3-stage UB 流水搬运到 `X1`/`SF1`；候选方案 `HybridFirstWaveMte` 尚待验证（首波走 MTE 一跳直拉 + 背景批走 Fast-WQE 按物理 SQ 分组连续提交）。
 
 **核心防死锁不变量（`MM-013`）**：
 1. **Send 永不等待本地 `Free[s]`**：即使本地全部 `B` 个槽均被占用，发送状态机仍持续推进发往所有 peer 的数据与就绪标记，并回收自身 CQ。
@@ -139,7 +144,7 @@ flowchart TD
 
 #### Stage 4：传输排空、`nblocks` 与 `DEnd`
 - 所有发送 worker 排空其独占 SQ/CQ（确保本地发送源读彻底结束，且满足 `MM-014` 三种独立证据中的本地源读退役条件）；
-- 所有本地 routed 块与 shared 块均已发布 `XReady`（含 `nblocks == 0` 场景）后，全部 `pool_size` 个 worker 执行 **Barrier(phase = 4)**；
+- 所有本地 routed 块与 shared 块均已发布 `XReady`（含 `nblocks == 0` 场景）后，全部 `pool_size` 个 worker 执行 **Barrier(phase = 5)**；
 - 若过程中发生任何错误或外部 `Abort`/`PeerAbort`，禁止发布 `DEnd`，先向对端广播 `PeerAbort[r] = epoch`（若为本地触发且 `R > 1`）并排空在途访问后退出；
 - 无异常时由 `local_id == 0` 写入 `nblocks = total_routed_blocks + total_shared_blocks`，执行 `DSB_DDR` 后发布 `DEnd = epoch`，D 池彻底退出（后续异常广播由 C 接管）。
 
@@ -163,18 +168,14 @@ flowchart TD
 
 ### 4. UB 片上资源规划（Ascend A5 256 KiB UB）
 
-单 AIV 可用 UB 为 **256 KiB**（262,144 B），按静态固定偏移切分，兼容更大 `H`（如 7168/8192/16384）：
+实际窗口由 `transport.hpp` 的 `kUbDispatchWindowBytes` 和各段对齐偏移决定。Stage 1、Stage 2a 与 Stage 3 复用同一段空间，峰值取三个阶段末地址的最大值。编译时检查窗口不超过 `UBSizeBytes`，编译器另需 VF 栈预留。
 
-| UB 区域 | 对齐 | `H=5120` 占用 | 说明与大 `H` 自适应规则 |
-|---|---|---:|---|
-| `ub_wqe_scratch` | 64 B | 4.0 KiB | Fast-WQE / TileXR 64 B×64 SQE 构造缓冲 |
-| `ub_dispatch_ranges` | 64 B | 2.0 KiB | Send 批次描述符（32×64 B） |
-| `ub_row_buf` | 128 B | 2.5 KiB | 整块 `Row[128]`（128 × 20 B = 2560 B），单次 MTE3 连续写出 |
-| `ub_block_buf` | 128 B | 0.125 KiB | 单个 `BlockSlot`（128 B）暂存 |
-| `ub_pull_x` | 128 B | 60.0 KiB | 3-stage × `K_rows` × `H`；`K_rows = clamp(floor(20 KiB / H), 1, 4)`，`H=5120` 取 `K_rows=4` |
-| `ub_pull_sf` | 32 B | 2.0 KiB | 3-stage × `K_rows` × `aligned(H/32, 32)`（`H=5120` 为 1920 B） |
-| `ub_meta_scratch` | 64 B | 16.0 KiB | Stage 1/2 局部扫描与批量元数据缓存 |
-| **合计峰值** | — | **~86.6 KiB** | **占 256 KiB UB 的 33.8%**，裕量 > 169 KiB；`H=16384`（`K_rows=1`）时 `ub_pull_x` 亦仅 48 KiB |
+| 阶段 | UB 使用与流水 |
+|---|---|
+| 路由与元数据 | SIMT 在 UB 维护专家归属和计数。需要从 `SrcRouteEntry` 批量打包时，MTE2 读入后由 SIMD 生成 8 B 或 16 B 元数据，再交给 MTE3。融合路径可直接写对端元数据。 |
+| Stage 3 建表 | `vf_cache_stage3_tables` 从 UB 中相邻的专家前缀之差计算接收偏移。Fast-WQE 的发送前缀按 peer 并行生成。 |
+| 发送 | 双缓冲存放 WQE。每个 Job 通过 Ballot 和位计数定位专家，X 和 SF 通过 Shuffle 共享一次 token 索引读取。SQ 拆批续发保持原有 Ready 边界。 |
+| 接收 | SIMT 生成 Row 时复用 `kUbRowBufOff` 保存源段末行的后一位置。Push 只核查每段依赖的批次，等待时保留游标。DirectPull 跳过 Ready 轮询。载荷由 MTE2/MTE3 三级流水搬运。 |
 
 ### 5. 同步原语与 Ascend A5 L2 Cache 策略
 
@@ -233,6 +234,7 @@ tests/megamoe_pooled/
 ├── test_dispatch.cpp          # WSL/CPU 全量功能、接口、边界、多核多线程、多 rank 模拟、打点与异常单测
 ├── run_dispatch.sh            # WSL 一键验证脚本（自包含头检查 + Stage 0 + O2 + Python 解码 + ASan/UBSan + TSan）
 ├── dispatch_snapshot.asc      # Ascend A5 单卡独立核函数编译入口（零开销基准入口 + 独立 traced 入口）
+├── dispatch_multirank_host.cpp # MTE 和 URMA 多卡验证与计时
 └── dispatch_snapshot_host.cpp # Ascend A5 单卡实机运行、冷/热 L2 计时与独立打点采集 Harness
 ```
 

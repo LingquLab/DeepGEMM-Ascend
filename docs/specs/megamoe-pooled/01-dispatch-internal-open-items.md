@@ -9,6 +9,8 @@
 
 ## 一、模块内待确认事项总表
 
+表中 A5 数据为历史实测。本轮 SIMT、SIMD 与 UB 优化待按 [实机复测说明](01-dispatch-a5-handoff.md) 重新计时。当前多卡 Host 已支持显式选择 MTE 和 URMA，I8 的自动切换仍属候选方案。
+
 | 编号 | 类别 | 待确认项 | 当前默认方案 | 决策与验证依据 | 状态 |
 |---|---|---|---|---|---|
 | **I1** | 防死锁与调度 | `N_D=1` / `B=1` 下 Send / Recv / Shared 协同循环的轮转配额与 Shared 槽位占用上限 | Send 永不因本地 `Free[s]` 阻塞；Shared 优先发射但在小 `B` 时首批占槽不超过 `max(1, B/2)` | 已在 Host 多线程单测与 A5 实机 `b1_mock_c_slot_reuse`（`B=1`, 6 块复用 `mismatch=0`）验证无死锁 | A5 单卡实测已验证 |
@@ -20,7 +22,7 @@
 | **I7** | 极端偏斜容量 | 私有区 `src_expert_routes` / `inbox_meta` / `inbox_payload` 的单源单专家容量上限与超限处理 | 由 `compute_private_layout` 按配置计算固定上限，启动前与运行时双向检查，超限写 `Error[0]` 并中止 | 评估全量 `Tmax × P` 预留的显存开销与分段滑窗/分批发送的复杂度权衡 | 初版硬校验已固化，终版按需扩展滑窗 |
 | **I8** | 后端自动切换与混合首波 | `MteDirectPull`、`TileXrUrma` 与 `HybridFirstWaveMte` 的 BS 切换阈值及首波块数 `first_wave_blocks` | 初版多卡默认 `kMte`；终版按 BS ≤ 128 走 `kMte`、BS ≥ 256 评估 `HybridFirstWaveMte` | 在 A5 64 卡实机对 `BS ∈ {64, 128, 256, 512, 1024}` 消融 `first_wave_blocks` | 待 A5 64 卡实测 |
 | **I9** | 终版跨轮快路径 | 稳态同 shape 推理下“带 `epoch` + 小环形计数槽（`K_bank=4/8`）+ 上轮 Combine 因果免等直发”的启用条件 | 初版遵循 `MM-006` 显式跨轮可写确认（`last_used_epoch`）+ `d_send_staging` 内 Epoch-Stamped Barrier，支持任意非零首轮与多轮免清零复用 | 终版在同 shape 连续调用下实测显式确认 vs 环形计数槽免等直发延迟差 | 待 A5 多卡实测 |
-| **I10** | 紧凑 `return_id` 开关归口 | `RunConfig::flags` 中紧凑 `return_id` 开关位（当前暂用 bit 0 `kDispatchFlagCompactReturnId`）是否合入公共 `constants.hpp` | 默认 `flags == 0` 走 `p * Tmax + t`（8 B 元数据）；置 bit 0 时走源端紧凑递增 `return_id`（16 B 扩展元数据），不改公共头文件 | 待阶段 1 合入前与 ③ GMM 确认 `RunConfig::flags` 位分配，避免跨池位冲突 | 待与 ③ GMM 确认位号 |
+| **I10** | 紧凑 `return_id` 开关归口 | `RunConfig::flags` 中紧凑 `return_id` 开关位（当前暂用 bit 0 `kFlagCompactReturnId`）是否合入公共 `constants.hpp` | 默认 `flags == 0` 走 `p * Tmax + t`（8 B 元数据）；置 bit 0 时走源端紧凑递增 `return_id`（16 B 扩展元数据），不改公共头文件 | 待阶段 1 合入前与 ③ GMM 确认 `RunConfig::flags` 位分配，避免跨池位冲突 | 待与 ③ GMM 确认位号 |
 
 ---
 

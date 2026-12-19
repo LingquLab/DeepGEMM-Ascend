@@ -50,6 +50,14 @@ inline constexpr uint32_t kFastWqeMaxRanges = 32u;
 inline constexpr uint32_t kFastWqeMaxLocalExperts = 16u;
 inline constexpr uint32_t kFastWqeLanesPerJob = 16u;
 inline constexpr uint32_t kFastWqeWordsPerBb = 8u;
+inline constexpr uint32_t kFastWqeHeaderWords = 6u;
+inline constexpr uint32_t kFastWqeWordsPerSge = 2u;
+inline constexpr uint32_t kFastWqeSgesPerRow = 2u;  // X and SF
+inline constexpr uint32_t kFastWqeRowsPerJob = 2u;
+inline constexpr uint32_t kFastWqeRowWords = kFastWqeSgesPerRow * kFastWqeWordsPerSge;
+inline constexpr uint32_t kFastWqeDataBbs = kFastWqeLanesPerJob / kFastWqeWordsPerBb;
+inline constexpr uint32_t kFastWqeReadyBbs = 1u;
+inline constexpr uint32_t kFastWqeMinBbs = kFastWqeDataBbs + kFastWqeReadyBbs;
 inline constexpr uint32_t kFastWqeFirstWaveMergeJobs = 3u;
 inline constexpr uint32_t kUbAlignBytes = 64u;
 inline constexpr uint32_t kMteAlignBytes = 32u;
@@ -123,7 +131,7 @@ struct alignas(64) DispatchFastWqeRange {
     uint64_t ready_dst_rel;  // remote offset from peer_cache[peer].remote_base to chunk_ready[r, batch]
     uint64_t epoch_addr;     // local registered GM address holding uint32_t epoch
     uint32_t peer;           // destination peer_rank (index into peer_cache)
-    uint32_t peer_slot;      // compact index into ub_peer_exp_prefix [0..max_owned_peers)
+    uint32_t peer_slot;      // rank index into ub_peer_exp_prefix
     uint32_t row_begin;      // first src_row_seq for this peer covered by this range
     uint32_t rows;           // number of payload rows in this range (1..60)
     uint32_t bb_begin;       // first BB index in UB WQE scratch [0..63]
@@ -160,11 +168,12 @@ DG_DISPATCH_SIMT_CALLEE inline uint64_t build_fast_wqe_word(
     uint64_t sf_base,
     uint32_t token_for_sge
 ) {
-    const uint32_t row = job_in_range * 2u;
+    const uint32_t row = job_in_range * kFastWqeRowsPerJob;
     const bool last = (r->job_begin + job_in_range + 1u == r->job_end);
     const bool is_ready = last && (r->ready != 0u);
-    const uint32_t count = is_ready ? 1u : ((row + 1u < r->rows) ? 4u : 2u);
-    const uint32_t bb = r->bb_begin + row;
+    const uint32_t count = is_ready ? 1u : kFastWqeSgesPerRow *
+        ((row + 1u < r->rows) ? kFastWqeRowsPerJob : 1u);
+    const uint32_t bb = r->bb_begin + job_in_range * kFastWqeDataBbs;
     const uint32_t stride = hidden + sf_bytes;
 
     if (lane == 0u) {
@@ -187,12 +196,12 @@ DG_DISPATCH_SIMT_CALLEE inline uint64_t build_fast_wqe_word(
                                              : (r->inbox_rel + static_cast<uint64_t>(row) * stride));
     }
     if (is_ready) {
-        if (lane == 6u) return token_hi | static_cast<uint64_t>(sizeof(uint32_t));
-        if (lane == 7u) return r->epoch_addr;
+        if (lane == kFastWqeHeaderWords) return token_hi | static_cast<uint64_t>(sizeof(uint32_t));
+        if (lane == kFastWqeHeaderWords + 1u) return r->epoch_addr;
         return 0ull;
     }
-    if (lane < 6u + 2u * count) {
-        const uint32_t sge = (lane - 6u) / 2u;
+    if (lane < kFastWqeHeaderWords + kFastWqeWordsPerSge * count) {
+        const uint32_t sge = (lane - kFastWqeHeaderWords) / kFastWqeWordsPerSge;
         if ((lane & 1u) != 0u) {
             return ((sge & 1u) != 0u)
                        ? (sf_base + static_cast<uint64_t>(token_for_sge) * sf_bytes)
@@ -209,6 +218,11 @@ inline constexpr uint32_t kWireIdxMask = 0x7fffffffu;
 
 // Default payload batch size (rows per chunk_ready signal) for cross-rank push.
 inline constexpr uint32_t kDefaultPayloadBatchRows = 16u;
+
+// A partial SQ submission must resume at the same chunk_ready boundary.
+__aicore__ constexpr uint32_t payload_batch_remaining(uint32_t seq, uint32_t batch, uint32_t rows) {
+    return rows - (seq - batch * rows);
+}
 
 // Maximum distinct physical data QPs (e.g. Network QP + FullMesh QP or per-peer QPs)
 // owned by a single Dispatch AIV worker. Fits in 4 KiB UB (4 x 16 SQEs x 64 B).

@@ -25,11 +25,11 @@ DeepGEMM Ascend 代码轻量，并且在多种矩阵形状上能达到硬件极�
 ### Requirements
 
 - HUAWEI Ascend NPU (developed and validated on the Ascend 950 series)
-- CANN 9.3.0 toolkit providing `bin/bisheng`, `bin/ld.lld`, with `aclnnGemmSyrk` headers and library installed
+- CANN 9.2.2 or higher toolkit providing `bin/bisheng`, `bin/ld.lld` (optional `deep_gemm.batched_syrk` requires CANN 9.3+ with `aclnnop/aclnn_gemm_syrk.h` and `aclnnGemmSyrk`)
 - Torch NPU package `torch_npu`
 - Python 3.10 or higher
-- Compilers and standard libraries with C++20 `<format>` support
-- `tilelang`, used by the separate HC prenorm kernel in the full source tree; not needed by the POD wheel
+- Compilers with C++20 support (GCC 12+ via bundled `<format>` fallback, or GCC 13+ / Clang with native `<format>`)
+- Optional `tilelang`, only required when calling `deep_gemm.tf32_hc_prenorm_gemm` (not required for `import deep_gemm` or the POD wheel)
 - `tree-sitter` and `tree-sitter-cpp`, used to generate Python type stubs when building from source
 
 ### Development

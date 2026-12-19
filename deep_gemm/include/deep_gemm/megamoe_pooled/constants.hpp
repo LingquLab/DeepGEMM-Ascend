@@ -1,0 +1,138 @@
+#pragma once
+
+// Copyright (c) 2026, DeepGEMM Ascend contributors.
+// MegaMoE v2 layered public header 1/6: read-only compile-time constants and enums.
+// Maintained by ③ GMM; read-only across all five pools (README.md §7.1, §7.2).
+
+#include <cstdint>
+
+#include <deep_gemm/common.hpp>
+
+namespace deep_gemm::megamoe_pooled {
+
+// -----------------------------------------------------------------------------
+// Protocol version and global cross-module geometry constants
+// -----------------------------------------------------------------------------
+
+inline constexpr uint32_t kProtocolVersion = 2u;
+inline constexpr uint32_t kNone = 0xffffffffu;
+
+#ifndef DEEP_GEMM_POOLED_BLOCK_M
+#define DEEP_GEMM_POOLED_BLOCK_M 128u
+#endif
+#ifndef DEEP_GEMM_POOLED_BLOCK_N
+#define DEEP_GEMM_POOLED_BLOCK_N 512u
+#endif
+#ifndef DEEP_GEMM_POOLED_BLOCK_K
+#define DEEP_GEMM_POOLED_BLOCK_K 256u
+#endif
+
+inline constexpr uint32_t kBlockM = DEEP_GEMM_POOLED_BLOCK_M;
+inline constexpr uint32_t kBlockN = DEEP_GEMM_POOLED_BLOCK_N;
+inline constexpr uint32_t kBlockK = DEEP_GEMM_POOLED_BLOCK_K;
+
+inline constexpr uint32_t kMxGroupSize = 32u;
+inline constexpr uint32_t kMxSfDivisor = MX_SF_DIVISOR;  // 64
+
+static_assert(kBlockM >= 16u && kBlockM % FRAC_MN == 0u, "kBlockM must be a positive multiple of 16");
+static_assert(kBlockN >= 128u && kBlockN % 128u == 0u, "kBlockN must be a positive multiple of 128");
+static_assert(kBlockK >= 64u && kBlockK % kMxSfDivisor == 0u, "kBlockK must be a positive multiple of 64");
+
+inline constexpr uint32_t kNumPools = 5u;
+inline constexpr uint32_t kMaxAICores = kNumAICores;  // 32
+inline constexpr uint32_t kMaxAIVCores = kNumAIVs;    // 64
+inline constexpr uint32_t kNumWeightPoolsPerLayer = 3u;
+inline constexpr uint32_t kWeightPoolSlots = kNumWeightPoolsPerLayer;  // Alias (MM-016)
+inline constexpr uint32_t kMaxTopk = 32u;
+inline constexpr uint32_t kMaxSharedExperts = 2u;
+inline constexpr uint32_t kMaxRanks = 256u;
+inline constexpr uint32_t kMaxLocalExperts = 512u;
+
+// Alignment and stride constants (MM-001, MM-005, MM-007, MM-016)
+inline constexpr uint64_t kRegionAlignBytes = kL2SectorBytes;        // 128 B
+inline constexpr uint64_t kSignalStrideBytes = kL2SectorBytes;       // 128 B
+inline constexpr uint64_t kBlockDescStrideBytes = kL2SectorBytes;    // 128 B
+inline constexpr uint64_t kBlockStrideBytes = kBlockDescStrideBytes; // Alias
+inline constexpr uint64_t kErrorStrideBytes = kL2SectorBytes;        // 128 B
+inline constexpr uint64_t kExpertCountStrideBytes = kL2SectorBytes;  // 128 B
+inline constexpr uint64_t kRowDescBytes = 20u;                       // 20 B packed
+inline constexpr uint64_t kRowBytes = kRowDescBytes;                 // Alias
+inline constexpr uint64_t kRowSlotBytes = static_cast<uint64_t>(kBlockM) * kRowDescBytes;  // 2560 B
+
+// -----------------------------------------------------------------------------
+// Strong enumerations (MM-005, MM-009, MM-014)
+// -----------------------------------------------------------------------------
+
+enum class PoolId : uint32_t {
+    kDispatch = 0u,
+    kWeights = 1u,
+    kGmm = 2u,
+    kSwiglu = 3u,
+    kCombine = 4u,
+    // Concise aliases matching spec letters (D/W/G/S/C)
+    kD = kDispatch,
+    kW = kWeights,
+    kG = kGmm,
+    kS = kSwiglu,
+    kC = kCombine,
+    kDisabled = kNone,
+};
+
+enum class BlockKind : uint32_t {
+    kRouted = 0u,
+    kShared = 1u,
+};
+
+enum class ErrorCode : uint32_t {
+    kOk = 0u,
+    kInvalidParamOrRoute = 1u,
+    kInsufficientCapacity = 2u,
+    kGenerationError = 3u,
+    kTransportFailure = 4u,
+    kWaitTimeout = 5u,
+};
+
+enum class ObjectKind : uint32_t {
+    kNone = 0u,
+    kLogicalBlock = 1u,
+    kWeightSlot = 2u,
+    kReturnSlot = 3u,
+    kCommQueue = 4u,
+};
+
+enum class CommBackend : uint32_t {
+    kLocalCopy = 0u,
+    kMte = 1u,
+    kUrma = 2u,
+    kTileXrUrma = 3u,
+};
+
+enum class CommDirection : uint32_t {
+    kDispatchInput = 0u,
+    kCombineReturn = 1u,
+    kAbortControl = 2u,
+};
+
+enum class AddressSpace : uint32_t {
+    kLocalGm = 0u,
+    kLocalRegisteredSend = 1u,
+    kSymmetricPeer = 2u,
+};
+
+enum class ValidateStatus : uint32_t {
+    kOk = 0u,
+    kVersionMismatch = 1u,
+    kInvalidEpoch = 2u,
+    kInvalidShape = 3u,
+    kCapacityOverflow = 4u,
+    kInvalidPoolMap = 5u,
+    kRegionMisaligned = 6u,
+    kRegionOverlap = 7u,
+    kNullPointer = 8u,
+    kCommQueueConflict = 9u,
+    kCommBoundsInvalid = 10u,
+    kCommControlDisconnected = 11u,
+    kInvalidStatsAlignment = 12u,
+};
+
+}  // namespace deep_gemm::megamoe_pooled

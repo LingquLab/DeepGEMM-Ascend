@@ -1,0 +1,68 @@
+# MegaMoE v2 阶段 0（公共底座与跨引擎可见性探针）验证说明
+
+本目录包含五模块共用的阶段 0 底座验收程序：
+
+1. **字节级布局与启动校验单测**：[test_common_layout.cpp](test_common_layout.cpp)
+2. **Ascend A5 跨引擎可见性与读退役探针（`MM-002`）**：[visibility_probe_stage0.hpp](visibility_probe_stage0.hpp)、[visibility_probe_stage0.asc](visibility_probe_stage0.asc)、[visibility_probe_stage0_host.cpp](visibility_probe_stage0_host.cpp)
+
+## 1. 公共头分层布局单测（CPU，已实测通过）
+
+```bash
+# 6 个分层头文件自包含语法检查
+for h in constants.hpp types.hpp layout.hpp sync.hpp entry.hpp common.hpp; do
+  echo "#include <deep_gemm/megamoe_pooled/$h>" | \
+    g++ -std=c++20 -O2 -Wall -Wextra -Werror -Ideep_gemm/include -x c++ -fsyntax-only -
+done
+
+# 字节级 ABI、RegionTable 零重叠与 validate_run_config 全量正/负向单测
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -Ideep_gemm/include \
+  tests/megamoe_pooled/test_common_layout.cpp -o /tmp/test_common_layout
+/tmp/test_common_layout
+```
+
+覆盖项：
+- `SignalSlot` / `BlockSlot` / `ExpertBlockCountSlot` / `ErrorSlot` 128 B 隔离与 `RowDesc` 20 B 紧凑布局；
+- `MM-003` 固定 `Jmax` 偏移（`I=2304, F=2` 下 `X2=596735 B`、`SF2=27394 B`）、3+3 权重池偏移、`checked_return_tile_offset`、`compute_workspace_layout`；
+- `zero_local_signals_host` 严格排除 `peer_abort` / `return_buf` / `c_return_ctrl` / `d_recv_inbox`（`MM-006`）；
+- `validate_run_config` 正/负向校验：版本/epoch/shape/`P*Tmax < 2^31`/旧 24-bit 溢出、`PoolMap` 核号冲突、区域对齐与重叠、按 `(device, domain)` 校验 `SQ_D ∩ SQ_C = ∅` 与 `CQ_D ∩ CQ_C = ∅`、跨 domain 同号放行、`CommBackend::kMte`（机内纯 MTE 拷贝不占 QP）放行、隐式基址拒绝与空 rank C abort 控制通道连通性。
+
+## 2. Ascend A5 跨引擎可见性探针（`MM-002`）
+
+### 编译与运行命令（Ascend A5 `dav-3510` + CANN 9.3.0）
+
+```bash
+export CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts
+bisheng -O2 --npu-arch=dav-3510 --cce-aicore-only \
+  -mllvm -enable-hiipu-vf-loop-unroll \
+  -mllvm -cce-aicore-dcpreload-args=false \
+  --cce-disable-vf-stack-reserved-ubuf \
+  -Wno-deprecated-declarations \
+  -std=c++20 \
+  -Ideep_gemm/include \
+  -I"${ASCEND_HOME_PATH}/aarch64-linux/asc/include/adv_api" \
+  -c tests/megamoe_pooled/visibility_probe_stage0.asc \
+  -o /tmp/visibility_probe_stage0.rel.o
+
+ld.lld -m aicorelinux -Ttext 0 --no-mmap-output-file \
+  /tmp/visibility_probe_stage0.rel.o \
+  -o /tmp/visibility_probe_stage0.o
+
+g++ -std=c++20 -O2 \
+  -Ideep_gemm/include -I"${ASCEND_HOME_PATH}/include" \
+  tests/megamoe_pooled/visibility_probe_stage0_host.cpp \
+  -L"${ASCEND_HOME_PATH}/lib64" -lascendcl \
+  -o /tmp/visibility_probe_stage0_host
+
+/tmp/visibility_probe_stage0_host /tmp/visibility_probe_stage0.o 0
+```
+
+### 同等逻辑在 Ascend A5 实机观测记录（`a5-31231` NPU 0 / CANN 9.3.0 / `dav-3510`）
+
+> 注：以下实测记录来自 `codex/megamoe-pooled-gmm`（`cb0e436`）对同一组探针核函数逻辑在 `a5-31231` NPU 0 的实机运行；独立拆分后的 `visibility_probe_stage0.asc` 仅去掉了阶段 1 基准入口，设备侧探针主体保持一致（后续接入 A5 实机可再次复跑确认）。
+
+| 探针 | 跨域路径 | 轮数 | 实测结果 |
+|---|---|---:|---|
+| Probe 1a (`AIC PIPE_FIX -> AIV MTE2`, 带 barrier) | `AIC 0 (domain 0) -> AIV 32 (domain 1)` | 1000 | `rounds=1000/1000, failures=0` (**PASS**) |
+| Probe 1b (`AIC PIPE_FIX -> AIV MTE2`, 无 barrier 反例) | `AIC 0 (domain 0) -> AIV 32 (domain 1)` | 1000 | `failures=1, first_fail_round=1, first_obs=0x4280` (**OBSERVED_RACE_AS_EXPECTED**) |
+| Probe 2a (`AIV MTE3 -> AIC MTE2 -> PIPE_S`, 带 barrier) | `AIV 32 (domain 1) -> AIC 0 (domain 0)` | 1000 | `rounds=1000/1000, failures=0` (**PASS**) |
+| Probe 2b (`AIV MTE3 -> AIC MTE2`, 无 `PIPE_MTE2->PIPE_S` 反例) | `AIV 32 (domain 1) -> AIC 0 (domain 0)` | 1000 | `rounds=1000/1000, failures=0` (**OBSERVED_NO_RACE**) |

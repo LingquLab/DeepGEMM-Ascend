@@ -1,0 +1,56 @@
+#pragma once
+
+// Fallback C++20 <format> compatibility shim for libstdc++ < 13 (e.g. GCC 12).
+// Placed behind system include directories via `-idirafter`, so compilers that
+// already ship <format> (GCC 13+, Clang/libc++) never include this file.
+
+#ifndef FMT_HEADER_ONLY
+#define FMT_HEADER_ONLY 1
+#endif
+
+#include "fmt/format.h"
+
+#include <string_view>
+#include <type_traits>
+
+namespace std {
+
+using fmt::format;
+using fmt::format_context;
+using fmt::format_error;
+using fmt::format_parse_context;
+using fmt::format_to;
+using fmt::make_format_args;
+using fmt::vformat;
+
+template <typename T, typename CharT = char>
+struct formatter {
+    using _dg_primary_for = T;
+};
+
+template <>
+struct formatter<std::string_view, char> : fmt::formatter<fmt::string_view, char> {
+    using _dg_primary_for = std::string_view;
+};
+
+} // namespace std
+
+namespace _dg_fmt_compat {
+
+template <typename T, typename Char>
+concept has_custom_std_formatter =
+    requires { typename std::formatter<T, Char>; } &&
+    (!requires { typename std::formatter<T, Char>::_dg_primary_for; } ||
+     !std::is_same_v<typename std::formatter<T, Char>::_dg_primary_for, T>);
+
+} // namespace _dg_fmt_compat
+
+namespace fmt {
+
+template <typename T, typename Char>
+struct formatter<
+    T, Char,
+    std::enable_if_t<_dg_fmt_compat::has_custom_std_formatter<T, Char>>>
+    : std::formatter<T, Char> {};
+
+} // namespace fmt

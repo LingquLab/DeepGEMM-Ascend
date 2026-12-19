@@ -1,5 +1,30 @@
 # ② FP4 权重展开：跨模块评审结果与待确定项
 
+## 2026-12-19：v2 定稿后补充评审（基线 `651d025`）
+
+当前联调依据已更新为 README/02-weights 的 v2 定稿和阶段 0 `common.hpp`。下文 v1 Req、紧排信号及动态权重缓存提案仅作为历史评审保留，不再代表现行接口。W 接受固定 W1Pool[3]/W2Pool[3]、128 B 隔离整槽 Ready/Free、主动预填和统一公共同步原语；旧 `17070d9` 与 Build7~10 私有协议探针不直接合入公共分支。
+
+### W-V2-01：W 池内 GM 同步私有区的绑定尚缺失（待③/负责人确认）
+
+**问题与影响范围。** `entry.hpp` 已固定标准入口 `run_weights_pool(const RunConfig&, uint32_t local_id, uint32_t pool_size)`，但 `PoolPrivateSizes`/`RegionTable` 只有 G、D、C 的私有区域，尚无 W 私有区。用户要求 W 多 AIV 沿连续 NZ 行共同写槽、仅参与 W 的 AIV 汇合后发布整槽 Ready。跨独立 AIC 编组的 GM 汇合需要本轮、每参与者的私有到达记录；不能把公共 SignalSlot 保留字节、G 私有区或未确认的 W8 空洞当作 W scratch，也不能换成全 AIV `SyncAll` 使其他池参与。
+
+**本实现需要的容量。** 拟用 `6 × pool_size × 128 B` 保存六个槽的逐 worker 完成/代次记录，另用 `pool_size × 128 B` 保存私有首错、收尾和计时记录；总量 `896 × pool_size B`，16 AIV 为 **14,336 B**，64 AIV 为 57,344 B。内部字段/调度仍由 W 管理，不新增跨模块 Ready，也不改变 W1/W2 载荷、槽映射或 Free 条件。私有区必须在前轮确实退出后按 epoch 初始化，不能依赖未清零的缓存内容。
+
+| 方案 | 需要负责人/③确认的具体改动 | 影响 |
+|---|---|---|
+| A（优先建议） | ③ 为 `PoolPrivateSizes` 增加 `w_private_bytes`，为 `RegionTable` 增加 `w_private`；公共分配器把它放入本地可清零控制区，加入容量/重叠校验和公共字节单测 | RunConfig 内嵌 RegionTable 的 ABI 随之变化，须由③统一协调协议版本/布局，不由 W 单方改公共头 |
+| B（保持公共结构不变的备选） | 确认 W 可使用 `align128(regions.total_bytes)` 后的专属尾区；Host 通过 W 提供的容量函数扩展 `run.workspace_bytes` 并单独初始化该尾区；W 标准入口通过同一模块私有访问器定位并校验边界 | 不新增公共字段，但改变入口分配/初始化约定，仍需③明确接受；公共 zero_local_signals 不会自动清这段区域 |
+
+**确认前的独立开发边界。** 允许单模块探针使用显式测试私有 scratch，载荷/Ready/Free/Abort/End 均引用公共 v2 类型、偏移和原语；该探针不宣称已经接入标准三参数生产入口。公共字段和版本号保持不动，不能为了让探针编译而改动共享底座。
+
+**验收建议。** W=4/8/16/24/32，逐轮核对不同物理 AIC 编组各一个 W AIV；覆盖 L=1/3/6/7、延迟 Free、前/后 3 位空专家、Local/PeerAbort 与多 epoch。3+3 首填写出量应为 101.25 MiB（W1Pool 67.5 MiB + W2Pool 33.75 MiB），仅发布 6 个整槽 Ready；不把旧 135 MiB 最大层步长分配或 810 个逐片 Ready 的探针结果当作 v2 性能。
+
+涉及方：② W、③公共入口/分配器；其余池无需等待 W 私有到达记录。该事项尚未批准，待统一评审后实施公共侧绑定。
+
+---
+
+## 历史 v1 评审记录（已被 v2 定稿替代）
+
 评审方：W 池。初次评审基线为 `b461f58`；2026-12-18 已检查公共分支最新提交 `ee7263b`（提交前再次 fetch，已包含 Dispatch 评审及方案细化汇总），并阅读 [④ SwiGLU 的公共待确定项](04-swiglu.md)。当前公共协议仍为 [README v1](../README.md)，直接交互方为 [③ GMM](../03-gmm.md)。
 
 本文件只记录需要项目负责人及相关模块共同确认的接口事项。以下建议均未获得定稿批准，不改变现有公共字段、容量、信号步长或数学语义。W 内部核数、调度、UB 切分、流水、缓存指令候选及独立测试问题，记录在权重开发分支 `codex/megamoe-pooled-weights` 的 `docs/specs/megamoe-pooled/02-weights-待确认.md`，不作为公共接口变更请求。

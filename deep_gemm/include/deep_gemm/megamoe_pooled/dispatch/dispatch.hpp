@@ -62,7 +62,7 @@ struct DeviceIO {
     __aicore__ uint32_t trace_lane_capacity_override() const { return 0u; }
 
     __aicore__ void barrier_ddr() const { DeviceMemOps::barrier_ddr(); }
-    __aicore__ void backoff() const { DeviceMemOps::backoff(64u); }
+    __aicore__ void backoff() const { DeviceMemOps::backoff(16u); }
     __aicore__ bool stopped() const { return poll_any_stop(run); }
 
     __aicore__ bool local_abort_active() const {
@@ -295,7 +295,7 @@ struct DeviceIO {
     }
 
     __aicore__ void write_block_and_rows(uint32_t s, const BlockDesc& desc, const RowDesc* rows, uint32_t valid) {
-        auto* ub_blk = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbBlockBufOff));
+        auto* ub_blk = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbBlockBufOff));
         ub_blk[0] = desc.epoch;
         ub_blk[1] = desc.b;
         ub_blk[2] = desc.kind;
@@ -305,7 +305,7 @@ struct DeviceIO {
         ub_blk[6] = 0u;
         ub_blk[7] = 0u;
 
-        auto* ub_rows = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbRowBufOff));
+        auto* ub_rows = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbRowBufOff));
         for (uint32_t m = 0u; m < valid; ++m) {
             const uint32_t base = m * 5u;
             ub_rows[base + 0u] = rows[m].src_rank;
@@ -430,6 +430,791 @@ struct DeviceIO {
     }
 
     static constexpr bool kSupportsUbBatch = true;
+    static constexpr bool kSupportsFusedDirectPull = true;
+    static constexpr bool kSupportsBatchedStage2 = true;
+
+    __aicore__ bool can_use_fused_stage12a(const DispatchPrivateLayout& l) const {
+        const uint32_t R = run.shape.num_ranks;
+        const uint32_t r = run.shape.rank;
+        const uint32_t E = run.shape.num_experts;
+        const uint32_t L = run.shape.local_experts();
+        const uint32_t T = run.shape.num_tokens;
+        const uint32_t P = run.shape.num_topk;
+        if (l.compact_return_id || P == 0u || P > kMaxTopk || E == 0u || E > 4096u ||
+            L == 0u || L > 512u || R == 0u || R > kMaxRanks) {
+            return false;
+        }
+        const uint64_t tp = static_cast<uint64_t>(T) * P;
+        if (tp > 4096u) return false;
+        const uint64_t peer_cnt_stride_b = (static_cast<uint64_t>(L) * sizeof(uint64_t) + 31u) & ~uint64_t{31u};
+        if (static_cast<uint64_t>(R) * peer_cnt_stride_b > 16384u) return false;
+        if (static_cast<uint64_t>(E) * 32u + tp * sizeof(uint64_t) > 65536u) return false;
+
+        for (uint32_t peer = 0u; peer < R; ++peer) {
+            if (peer == r) continue;
+            const auto* ch = find_dispatch_channel(run, CommDirection::kDispatchInput, peer);
+            if (ch == nullptr) return false;
+            if (!channel_supports_mte_direct_pull(*ch, run.shape.num_max_tokens_per_rank, run.shape.hidden)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    template <bool kRecordTs>
+    __aicore__ bool stage1_and_stage2a_direct_pull_ub(
+        const DispatchPrivateLayout& l,
+        uint32_t epoch,
+        uint32_t& valid_routes_out,
+        uint32_t& owned_remote_peers_out,
+        uint32_t& total_remote_routes_out,
+        uint64_t& t_scan_end_out,
+        uint64_t& t_meta_end_out,
+        uint64_t& t_cnt_end_out,
+        ErrorCode& err_code,
+        ObjectKind& err_kind,
+        uint32_t& err_obj_id,
+        uint32_t& err_expected,
+        uint32_t& err_observed
+    ) {
+        const uint32_t R = run.shape.num_ranks;
+        const uint32_t r = run.shape.rank;
+        const uint32_t T = run.shape.num_tokens;
+        const uint32_t Tmax = run.shape.num_max_tokens_per_rank;
+        const uint32_t P = run.shape.num_topk;
+        const uint32_t E = run.shape.num_experts;
+        const uint32_t L = run.shape.local_experts();
+        const uint32_t peer_cnt_stride_u64 = ((L * 8u + 31u) & ~31u) / 8u;
+
+        // Disjoint UB layout (16384 .. 225280 B, well within 256 KiB A5 UB)
+        constexpr uint32_t kUbFusedIdxOff = 16384u;      // 32 KiB: 4096 x int64
+        constexpr uint32_t kUbFusedWgtOff = 49152u;      // 16 KiB: 4096 x u32
+        constexpr uint32_t kUbFusedRetOff = 65536u;      // 16 KiB: 4096 x u32
+        constexpr uint32_t kUbFusedExpOff = 81920u;      // 16 KiB: 4096 x u32
+        constexpr uint32_t kUbFusedOwnOff = 98304u;      //  4 KiB: 4096 x u8
+        constexpr uint32_t kUbFusedCntOff = 102400u;     //  8 KiB: 4096 x u16
+        constexpr uint32_t kUbFusedOffOff = 110592u;     // 16 KiB: 4096 x u32
+        constexpr uint32_t kUbFusedBaseOff = 126976u;    // 16 KiB: 4096 x u32
+        constexpr uint32_t kUbFusedPeerCntOff = 143360u; // 16 KiB: R x align32(L*8)
+        constexpr uint32_t kUbFusedWireOff = 159744u;    // 64 KiB: 32B-aligned WireRoute8 buckets
+
+        uint32_t owned_peers[kMaxRanks];
+        uint32_t n_owned_peers = 0u;
+        for (uint32_t step = 0u; step + 1u < R; ++step) {
+            const uint32_t peer = (r + 1u + step) % R;
+            if (owns_dispatch_peer(peer)) {
+                owned_peers[n_owned_peers++] = peer;
+            }
+        }
+        owned_remote_peers_out = n_owned_peers;
+        valid_routes_out = 0u;
+        total_remote_routes_out = 0u;
+
+        auto* ub_peer_cnt = reinterpret_cast<__ubuf__ uint64_t*>(static_cast<uintptr_t>(kUbFusedPeerCntOff));
+
+        // Ultra-fast T == 0 path: no topk load, no Expect/ReturnMap, no inbox_meta, just zero counts!
+        if (T == 0u) {
+            const uint64_t zero_packed = pack_epoch_count(epoch, 0u);
+            if constexpr (kRecordTs) {
+                t_scan_end_out = DeviceMemOps::now_cycle();
+                t_meta_end_out = t_scan_end_out;
+            }
+            for (uint32_t e_local = local_id; e_local < L; e_local += pool_size) {
+                store_local_inbox_count(l, r, e_local, zero_packed);
+            }
+            if (n_owned_peers > 0u) {
+                for (uint32_t e_local = 0u; e_local < L; ++e_local) {
+                    ub_peer_cnt[e_local] = zero_packed;
+                }
+                asc_sync_data_barrier(DSB_UB);
+                pipe_fence<PIPE_S, PIPE_MTE3>(6u);
+                const uint32_t cnt_bytes = L * static_cast<uint32_t>(sizeof(uint64_t));
+                const uint64_t rel_off = inbox_count_rel_off(l, r, 0u);
+                for (uint32_t pi = 0u; pi < n_owned_peers; ++pi) {
+                    const uint32_t peer = owned_peers[pi];
+                    const auto* ch = find_dispatch_channel(run, CommDirection::kDispatchInput, peer);
+                    uint64_t dst_addr = 0u;
+                    if (ch == nullptr || !remote_address(*ch, false, rel_off, cnt_bytes, dst_addr)) {
+                        io_error = 2u;
+                        err_code = ErrorCode::kTransportFailure;
+                        err_kind = ObjectKind::kCommQueue;
+                        err_obj_id = peer;
+                        err_expected = 0u;
+                        err_observed = io_error;
+                        return false;
+                    }
+                    copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(dst_addr)),
+                                  reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbFusedPeerCntOff)),
+                                  1u, cnt_bytes, cnt_bytes, kWriteThroughShare);
+                }
+                pipe_fence<PIPE_MTE3, PIPE_S>(6u);
+            }
+            if constexpr (kRecordTs) {
+                t_cnt_end_out = DeviceMemOps::now_cycle();
+            }
+            return true;
+        }
+
+        const uint32_t tp = T * P;
+        const uint32_t idx_bytes = tp * static_cast<uint32_t>(sizeof(int64_t));
+        const uint32_t wgt_bytes = tp * static_cast<uint32_t>(sizeof(uint32_t));
+        copy_gm_to_ub(
+            reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbFusedIdxOff)),
+            reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.topk_idx)),
+            1u, idx_bytes, idx_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+        if (run.topk_weights != 0u) {
+            copy_gm_to_ub(
+                reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbFusedWgtOff)),
+                reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.topk_weights)),
+                1u, wgt_bytes, wgt_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+        }
+
+        // Overlap owned-mask initialization on PIPE_S with MTE2 load of topk_idx/topk_weights!
+        auto* ub_own = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbFusedOwnOff));
+        auto* ub_cnt = reinterpret_cast<__ubuf__ uint16_t*>(static_cast<uintptr_t>(kUbFusedCntOff));
+        for (uint32_t e = 0u; e < E; ++e) {
+            ub_own[e] = 0u;
+            ub_cnt[e] = 0u;
+        }
+        for (uint32_t e_local = local_id; e_local < L; e_local += pool_size) {
+            ub_own[r * L + e_local] = 1u;
+        }
+        for (uint32_t pi = 0u; pi < n_owned_peers; ++pi) {
+            const uint32_t base_e = owned_peers[pi] * L;
+            for (uint32_t e_local = 0u; e_local < L; ++e_local) {
+                ub_own[base_e + e_local] = 1u;
+            }
+        }
+
+        pipe_fence<PIPE_MTE2, PIPE_S>(6u);
+
+        auto* ub_idx = reinterpret_cast<__ubuf__ const int64_t*>(static_cast<uintptr_t>(kUbFusedIdxOff));
+        auto* ub_wgt = reinterpret_cast<__ubuf__ const uint32_t*>(static_cast<uintptr_t>(kUbFusedWgtOff));
+        auto* ub_ret = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbFusedRetOff));
+        auto* ub_exp = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbFusedExpOff));
+        auto* ub_off = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbFusedOffOff));
+        auto* ub_base = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbFusedBaseOff));
+        auto* ub_wire = reinterpret_cast<__ubuf__ uint64_t*>(static_cast<uintptr_t>(kUbFusedWireOff));
+
+        const uint32_t t_begin = (T * local_id) / pool_size;
+        const uint32_t t_end = (T * (local_id + 1u)) / pool_size;
+        const uint32_t nt = t_end - t_begin;
+
+        // Pass 1: Validate ALL T*P 64-bit routes (identical on all workers!), build disjoint
+        // Expect/ReturnMap for [t_begin, t_end), and count routes for owned experts.
+        uint32_t valid_local_slice = 0u;
+        for (uint32_t t = 0u; t < T; ++t) {
+            const bool in_slice = (t >= t_begin && t < t_end);
+            uint32_t mask = 0u;
+            const uint32_t slice_t = t - t_begin;
+            for (uint32_t p = 0u; p < P; ++p) {
+                const uint32_t li = t * P + p;
+                const int64_t e = ub_idx[li];
+                if (e == -1) {
+                    if (in_slice) ub_ret[slice_t * P + p] = kNone;
+                    continue;
+                }
+                if (e < 0 || static_cast<uint64_t>(e) >= static_cast<uint64_t>(E)) {
+                    err_code = ErrorCode::kInvalidParamOrRoute;
+                    err_kind = ObjectKind::kNone;
+                    err_obj_id = li;
+                    err_expected = E;
+                    err_observed = static_cast<uint32_t>(e);
+                    return false;
+                }
+                if (in_slice) {
+                    mask |= (uint32_t{1} << p);
+                    ub_ret[slice_t * P + p] = p * Tmax + t;
+                    ++valid_local_slice;
+                }
+                const uint32_t eu = static_cast<uint32_t>(e);
+                if (ub_own[eu] != 0u) {
+                    ub_cnt[eu] = static_cast<uint16_t>(ub_cnt[eu] + 1u);
+                }
+            }
+            if (in_slice) {
+                ub_exp[slice_t] = mask;
+            }
+        }
+        valid_routes_out = valid_local_slice;
+
+        // Validate recv_slot_cap for ALL owned experts BEFORE writing any remote byte,
+        // and assign 32B-aligned UB pack bases (4 x u64 = 32 B granularity).
+        uint32_t pack_cursor_u64 = 0u;
+        for (uint32_t e_local = local_id; e_local < L; e_local += pool_size) {
+            const uint32_t eu = r * L + e_local;
+            const uint32_t cnt = ub_cnt[eu];
+            if (cnt > l.recv_slot_cap) {
+                err_code = ErrorCode::kInsufficientCapacity;
+                err_kind = ObjectKind::kNone;
+                err_obj_id = e_local;
+                err_expected = l.recv_slot_cap;
+                err_observed = cnt;
+                return false;
+            }
+            ub_base[eu] = pack_cursor_u64;
+            ub_off[eu] = pack_cursor_u64;
+            if (cnt > 0u) pack_cursor_u64 += (cnt + 3u) & ~3u;
+        }
+        uint32_t remote_routes = 0u;
+        for (uint32_t pi = 0u; pi < n_owned_peers; ++pi) {
+            const uint32_t peer = owned_peers[pi];
+            const uint32_t base_e = peer * L;
+            auto* peer_cnts = ub_peer_cnt + pi * peer_cnt_stride_u64;
+            for (uint32_t e_local = 0u; e_local < L; ++e_local) {
+                const uint32_t eu = base_e + e_local;
+                const uint32_t cnt = ub_cnt[eu];
+                if (cnt > l.recv_slot_cap) {
+                    err_code = ErrorCode::kInsufficientCapacity;
+                    err_kind = ObjectKind::kNone;
+                    err_obj_id = eu;
+                    err_expected = l.recv_slot_cap;
+                    err_observed = cnt;
+                    return false;
+                }
+                peer_cnts[e_local] = pack_epoch_count(epoch, cnt);
+                ub_base[eu] = pack_cursor_u64;
+                ub_off[eu] = pack_cursor_u64;
+                if (cnt > 0u) {
+                    pack_cursor_u64 += (cnt + 3u) & ~3u;
+                    remote_routes += cnt;
+                }
+            }
+        }
+        total_remote_routes_out = remote_routes;
+
+        // Pass 2: Pack owned experts' WireRoute8 directly into 32B-aligned UB buckets (0 GM atomics!).
+        if (pack_cursor_u64 > 0u) {
+            for (uint32_t li = 0u; li < tp; ++li) {
+                const int64_t e = ub_idx[li];
+                if (e == -1) continue;
+                const uint32_t eu = static_cast<uint32_t>(e);
+                if (ub_own[eu] == 0u) continue;
+                const uint32_t pos = ub_off[eu];
+                ub_off[eu] = pos + 1u;
+                ub_wire[pos] = pack_wire_meta_8b(li, ub_wgt[li]);
+            }
+        }
+
+        asc_sync_data_barrier(DSB_UB);
+        pipe_fence<PIPE_S, PIPE_MTE3>(6u);
+        if constexpr (kRecordTs) {
+            t_scan_end_out = DeviceMemOps::now_cycle();
+        }
+
+        // MTE3 Burst Pass 1: Expect, ReturnMap, owned self inbox_meta, ALL owned remote inbox_meta —
+        // back-to-back with ZERO intermediate fences and ZERO intermediate DSB_DDR!
+        if (nt > 0u) {
+            auto* exp_gm = region_ptr<uint8_t>(
+                run.workspace_base, run.regions.expect_mask, static_cast<uint64_t>(t_begin) * sizeof(uint32_t));
+            copy_ub_to_gm(exp_gm, reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbFusedExpOff)),
+                          1u, nt * static_cast<uint32_t>(sizeof(uint32_t)),
+                          nt * static_cast<uint32_t>(sizeof(uint32_t)), kWriteThroughShare);
+            const uint32_t ret_bytes = nt * P * static_cast<uint32_t>(sizeof(uint32_t));
+            auto* ret_gm = region_ptr<uint8_t>(
+                run.workspace_base, run.regions.return_map, static_cast<uint64_t>(t_begin) * P * sizeof(uint32_t));
+            copy_ub_to_gm(ret_gm, reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbFusedRetOff)),
+                          1u, ret_bytes, ret_bytes, kWriteThroughShare);
+        }
+
+        for (uint32_t e_local = local_id; e_local < L; e_local += pool_size) {
+            const uint32_t eu = r * L + e_local;
+            const uint32_t cnt = ub_cnt[eu];
+            if (cnt == 0u) continue;
+            const uint32_t bytes = cnt * static_cast<uint32_t>(sizeof(uint64_t));
+            const uint64_t dst_off = inbox_meta_rel_off(l, e_local, r, 0u);
+            auto* dst_gm = region_ptr<uint8_t>(run.workspace_base, run.regions.d_recv_inbox, dst_off);
+            auto* src_ub = reinterpret_cast<__ubuf__ uint8_t*>(
+                static_cast<uintptr_t>(kUbFusedWireOff + ub_base[eu] * static_cast<uint32_t>(sizeof(uint64_t))));
+            copy_ub_to_gm(dst_gm, src_ub, 1u, bytes, bytes, kWriteThroughShare);
+        }
+
+        for (uint32_t pi = 0u; pi < n_owned_peers; ++pi) {
+            const uint32_t peer = owned_peers[pi];
+            const auto* ch = find_dispatch_channel(run, CommDirection::kDispatchInput, peer);
+            if (ch == nullptr) {
+                io_error = 1u;
+                pipe_fence<PIPE_MTE3, PIPE_S>(6u);
+                err_code = ErrorCode::kTransportFailure;
+                err_kind = ObjectKind::kCommQueue;
+                err_obj_id = peer;
+                err_expected = 0u;
+                err_observed = io_error;
+                return false;
+            }
+            const uint32_t base_e = peer * L;
+            for (uint32_t e_local = 0u; e_local < L; ++e_local) {
+                const uint32_t eu = base_e + e_local;
+                const uint32_t cnt = ub_cnt[eu];
+                if (cnt == 0u) continue;
+                const uint32_t bytes = cnt * static_cast<uint32_t>(sizeof(uint64_t));
+                const uint64_t rel_off = inbox_meta_rel_off(l, e_local, r, 0u);
+                uint64_t dst_addr = 0u;
+                if (!remote_address(*ch, false, rel_off, bytes, dst_addr)) {
+                    io_error = 2u;
+                    pipe_fence<PIPE_MTE3, PIPE_S>(6u);
+                    err_code = ErrorCode::kTransportFailure;
+                    err_kind = ObjectKind::kCommQueue;
+                    err_obj_id = peer;
+                    err_expected = 0u;
+                    err_observed = io_error;
+                    return false;
+                }
+                auto* src_ub = reinterpret_cast<__ubuf__ uint8_t*>(
+                    static_cast<uintptr_t>(kUbFusedWireOff + ub_base[eu] * static_cast<uint32_t>(sizeof(uint64_t))));
+                copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(dst_addr)),
+                              src_ub, 1u, bytes, bytes, kWriteThroughShare);
+            }
+        }
+
+        // ONE SINGLE fence + ONE SINGLE DSB_DDR retires ALL Expect/ReturnMap/inbox_meta globally!
+        pipe_fence<PIPE_MTE3, PIPE_S>(6u);
+        DeviceMemOps::barrier_ddr();
+        if constexpr (kRecordTs) {
+            t_meta_end_out = DeviceMemOps::now_cycle();
+        }
+
+        // MTE3 Burst Pass 2: Publish self counts and ONE contiguous L*8 B count burst per owned peer!
+        for (uint32_t e_local = local_id; e_local < L; e_local += pool_size) {
+            const uint32_t cnt = ub_cnt[r * L + e_local];
+            store_local_inbox_count(l, r, e_local, pack_epoch_count(epoch, cnt));
+        }
+
+        if (n_owned_peers > 0u) {
+            const uint32_t cnt_bytes = L * static_cast<uint32_t>(sizeof(uint64_t));
+            const uint64_t rel_off = inbox_count_rel_off(l, r, 0u);
+            for (uint32_t pi = 0u; pi < n_owned_peers; ++pi) {
+                const uint32_t peer = owned_peers[pi];
+                const auto* ch = find_dispatch_channel(run, CommDirection::kDispatchInput, peer);
+                uint64_t dst_addr = 0u;
+                if (ch == nullptr || !remote_address(*ch, false, rel_off, cnt_bytes, dst_addr)) {
+                    io_error = 2u;
+                    pipe_fence<PIPE_MTE3, PIPE_S>(6u);
+                    err_code = ErrorCode::kTransportFailure;
+                    err_kind = ObjectKind::kCommQueue;
+                    err_obj_id = peer;
+                    err_expected = 0u;
+                    err_observed = io_error;
+                    return false;
+                }
+                auto* src_ub = reinterpret_cast<__ubuf__ uint8_t*>(
+                    static_cast<uintptr_t>(kUbFusedPeerCntOff + pi * peer_cnt_stride_u64 * 8u));
+                copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(dst_addr)),
+                              src_ub, 1u, cnt_bytes, cnt_bytes, kWriteThroughShare);
+            }
+            pipe_fence<PIPE_MTE3, PIPE_S>(6u);
+        }
+        if constexpr (kRecordTs) {
+            t_cnt_end_out = DeviceMemOps::now_cycle();
+        }
+        return true;
+    }
+
+    // Batched Stage 2a for non-fused paths (kMte push, compact_rid, T*P > 4096, or URMA/TileXR QP):
+    // Pass 1 issues all self & remote inbox_meta with ZERO per-expert DSB_DDR;
+    // ONE single DSB_DDR retires all metadata;
+    // Pass 2 issues ONE contiguous L*8 B inbox_counts write per owned peer!
+    template <bool kRecordTs>
+    __aicore__ bool stage2_send_owned_peers_ub(
+        const DispatchPrivateLayout& l,
+        uint32_t epoch,
+        uint32_t& owned_remote_peers_out,
+        uint32_t& total_remote_routes_out,
+        uint64_t& t_meta_end_out,
+        uint64_t& t_cnt_end_out,
+        ErrorCode& err_code,
+        ObjectKind& err_kind,
+        uint32_t& err_obj_id,
+        uint32_t& err_expected,
+        uint32_t& err_observed
+    ) {
+        const uint32_t R = run.shape.num_ranks;
+        const uint32_t r = run.shape.rank;
+        const uint32_t L = run.shape.local_experts();
+        const uint32_t meta_b = l.meta_entry_bytes;
+
+        constexpr uint32_t kUbS2SrcOff = 16384u;      // 16 KiB: up to 1024 x SrcRouteEntry (16B)
+        constexpr uint32_t kUbS2MetaOff = 159744u;    // 64 KiB rotating MTE3 pack buffer
+        constexpr uint32_t kUbS2MetaCap = 65536u;
+        constexpr uint32_t kUbS2CntOff = 143360u;     // 16 KiB contiguous L*8 B count buffer
+
+        uint32_t meta_cursor = 0u;  // 32B-aligned byte cursor inside kUbS2MetaOff
+        auto flush_meta_ub_if_needed = [&](uint32_t need_bytes) __aicore__ {
+            const uint32_t aligned_need = (need_bytes + 31u) & ~31u;
+            if (meta_cursor + aligned_need > kUbS2MetaCap) {
+                pipe_fence<PIPE_MTE3, PIPE_S>(6u);
+                meta_cursor = 0u;
+            }
+        };
+
+        auto pack_and_mte3_meta = [&](uint32_t e_global, uint32_t cnt, uint64_t dst_addr) __aicore__ {
+            constexpr uint32_t kChunk = 1024u;
+            auto* ub_src = reinterpret_cast<__ubuf__ const uint32_t*>(static_cast<uintptr_t>(kUbS2SrcOff));
+            for (uint32_t base = 0u; base < cnt; base += kChunk) {
+                const uint32_t n = (cnt - base < kChunk) ? (cnt - base) : kChunk;
+                const uint32_t src_bytes = n * static_cast<uint32_t>(sizeof(SrcRouteEntry));
+                const uint32_t dst_bytes = n * meta_b;
+                flush_meta_ub_if_needed(dst_bytes);
+                copy_gm_to_ub(
+                    reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbS2SrcOff)),
+                    reinterpret_cast<__gm__ uint8_t*>(src_route_ptr(l, e_global, base)),
+                    1u, src_bytes, src_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                pipe_fence<PIPE_MTE2, PIPE_S>(6u);
+                const uint32_t dst_ub_off = kUbS2MetaOff + meta_cursor;
+                if (l.compact_return_id) {
+                    auto* dst32 = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(dst_ub_off));
+                    for (uint32_t i = 0u; i < n; ++i) {
+                        const uint32_t s = i * 4u;
+                        dst32[s + 0u] = ub_src[s + 0u];
+                        dst32[s + 1u] = ub_src[s + 1u];
+                        dst32[s + 2u] = ub_src[s + 2u];
+                        dst32[s + 3u] = epoch;
+                    }
+                } else {
+                    auto* dst64 = reinterpret_cast<__ubuf__ uint64_t*>(static_cast<uintptr_t>(dst_ub_off));
+                    for (uint32_t i = 0u; i < n; ++i) {
+                        const uint32_t s = i * 4u;
+                        dst64[i] = pack_wire_meta_8b(ub_src[s + 0u], ub_src[s + 2u]);
+                    }
+                }
+                asc_sync_data_barrier(DSB_UB);
+                pipe_fence<PIPE_S, PIPE_MTE3>(6u);
+                pipe_fence<PIPE_S, PIPE_MTE2>(6u);
+                auto* dst_gm = reinterpret_cast<__gm__ uint8_t*>(
+                    static_cast<uintptr_t>(dst_addr + static_cast<uint64_t>(base) * meta_b));
+                copy_ub_to_gm(dst_gm, reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(dst_ub_off)),
+                              1u, dst_bytes, dst_bytes, kWriteThroughShare);
+                meta_cursor += (dst_bytes + 31u) & ~31u;
+            }
+        };
+
+        // Pass 1a: Self-rank inbox_meta (NO per-expert DSB_DDR!)
+        for (uint32_t e_local = local_id; e_local < L; e_local += pool_size) {
+            if (stopped()) return false;
+            const uint32_t e_global = r * L + e_local;
+            const uint32_t cnt = load_src_expert_count(l, e_global);
+            if (cnt > l.recv_slot_cap) {
+                err_code = ErrorCode::kInsufficientCapacity;
+                err_kind = ObjectKind::kNone;
+                err_obj_id = e_local;
+                err_expected = l.recv_slot_cap;
+                err_observed = cnt;
+                return false;
+            }
+            if (cnt > 0u) {
+                const uint64_t dst_addr =
+                    run.workspace_base + run.regions.d_recv_inbox.offset + inbox_meta_rel_off(l, e_local, r, 0u);
+                pack_and_mte3_meta(e_global, cnt, dst_addr);
+            }
+        }
+
+        // Pass 1b: Remote owned kMte peers' inbox_meta (back-to-back, ZERO intermediate DSB_DDR!)
+        uint32_t owned_mte_peers[kMaxRanks];
+        uint32_t n_mte_peers = 0u;
+        uint32_t owned_qp_peers[kMaxRanks];
+        uint32_t n_qp_peers = 0u;
+        uint32_t remote_routes = 0u;
+
+        if (R > 1u) {
+            for (uint32_t step = 0u; step + 1u < R; ++step) {
+                if (stopped()) return false;
+                const uint32_t peer = (r + 1u + step) % R;
+                if (!owns_dispatch_peer(peer)) continue;
+                const auto* ch = find_dispatch_channel(run, CommDirection::kDispatchInput, peer);
+                if (ch == nullptr) {
+                    io_error = 1u;
+                    err_code = ErrorCode::kTransportFailure;
+                    err_kind = ObjectKind::kCommQueue;
+                    err_obj_id = peer;
+                    err_expected = 0u;
+                    err_observed = io_error;
+                    return false;
+                }
+                if (ch->backend == static_cast<uint32_t>(CommBackend::kMte)) {
+                    owned_mte_peers[n_mte_peers++] = peer;
+                    for (uint32_t e_local = 0u; e_local < L; ++e_local) {
+                        const uint32_t e_global = peer * L + e_local;
+                        const uint32_t cnt = load_src_expert_count(l, e_global);
+                        if (cnt > l.recv_slot_cap) {
+                            pipe_fence<PIPE_MTE3, PIPE_S>(6u);
+                            err_code = ErrorCode::kInsufficientCapacity;
+                            err_kind = ObjectKind::kNone;
+                            err_obj_id = e_global;
+                            err_expected = l.recv_slot_cap;
+                            err_observed = cnt;
+                            return false;
+                        }
+                        if (cnt == 0u) continue;
+                        remote_routes += cnt;
+                        const uint64_t rel_off = inbox_meta_rel_off(l, e_local, r, 0u);
+                        const uint64_t bytes = static_cast<uint64_t>(cnt) * meta_b;
+                        uint64_t dst_addr = 0u;
+                        if (!remote_address(*ch, false, rel_off, bytes, dst_addr)) {
+                            io_error = 2u;
+                            pipe_fence<PIPE_MTE3, PIPE_S>(6u);
+                            err_code = ErrorCode::kTransportFailure;
+                            err_kind = ObjectKind::kCommQueue;
+                            err_obj_id = peer;
+                            err_expected = 0u;
+                            err_observed = io_error;
+                            return false;
+                        }
+                        pack_and_mte3_meta(e_global, cnt, dst_addr);
+                    }
+                } else {
+                    owned_qp_peers[n_qp_peers++] = peer;
+                }
+            }
+        }
+        owned_remote_peers_out = n_mte_peers + n_qp_peers;
+
+        // ONE SINGLE fence + ONE SINGLE DSB_DDR for all self + kMte inbox_meta!
+        pipe_fence<PIPE_MTE3, PIPE_S>(6u);
+        DeviceMemOps::barrier_ddr();
+        if constexpr (kRecordTs) {
+            t_meta_end_out = DeviceMemOps::now_cycle();
+        }
+
+        // Pass 2a: Self-rank inbox_counts
+        for (uint32_t e_local = local_id; e_local < L; e_local += pool_size) {
+            const uint32_t cnt = load_src_expert_count(l, r * L + e_local);
+            store_local_inbox_count(l, r, e_local, pack_epoch_count(epoch, cnt));
+        }
+
+        // Pass 2b: Remote kMte peers' contiguous L*8 B inbox_counts (ONE burst per peer!)
+        if (n_mte_peers > 0u) {
+            const uint32_t cnt_bytes = L * static_cast<uint32_t>(sizeof(uint64_t));
+            const uint32_t cnt_stride_u64 = ((cnt_bytes + 31u) & ~31u) / 8u;
+            const uint64_t rel_off = inbox_count_rel_off(l, r, 0u);
+            if (static_cast<uint64_t>(n_mte_peers) * cnt_stride_u64 * 8u <= 16384u) {
+                auto* ub_cnts = reinterpret_cast<__ubuf__ uint64_t*>(static_cast<uintptr_t>(kUbS2CntOff));
+                for (uint32_t pi = 0u; pi < n_mte_peers; ++pi) {
+                    const uint32_t peer = owned_mte_peers[pi];
+                    auto* pbuf = ub_cnts + pi * cnt_stride_u64;
+                    for (uint32_t e_local = 0u; e_local < L; ++e_local) {
+                        const uint32_t cnt = load_src_expert_count(l, peer * L + e_local);
+                        pbuf[e_local] = pack_epoch_count(epoch, cnt);
+                    }
+                }
+                asc_sync_data_barrier(DSB_UB);
+                pipe_fence<PIPE_S, PIPE_MTE3>(6u);
+                for (uint32_t pi = 0u; pi < n_mte_peers; ++pi) {
+                    const uint32_t peer = owned_mte_peers[pi];
+                    const auto* ch = find_dispatch_channel(run, CommDirection::kDispatchInput, peer);
+                    uint64_t dst_addr = 0u;
+                    if (ch == nullptr || !remote_address(*ch, false, rel_off, cnt_bytes, dst_addr)) {
+                        io_error = 2u;
+                        pipe_fence<PIPE_MTE3, PIPE_S>(6u);
+                        err_code = ErrorCode::kTransportFailure;
+                        err_kind = ObjectKind::kCommQueue;
+                        err_obj_id = peer;
+                        err_expected = 0u;
+                        err_observed = io_error;
+                        return false;
+                    }
+                    auto* src_ub = reinterpret_cast<__ubuf__ uint8_t*>(
+                        static_cast<uintptr_t>(kUbS2CntOff + pi * cnt_stride_u64 * 8u));
+                    copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(dst_addr)),
+                                  src_ub, 1u, cnt_bytes, cnt_bytes, kWriteThroughShare);
+                }
+                pipe_fence<PIPE_MTE3, PIPE_S>(6u);
+            } else {
+                // Huge L fallback: scalar store64 (still only ONE DSB_DDR already done above!)
+                for (uint32_t pi = 0u; pi < n_mte_peers; ++pi) {
+                    const uint32_t peer = owned_mte_peers[pi];
+                    const auto* ch = find_dispatch_channel(run, CommDirection::kDispatchInput, peer);
+                    for (uint32_t e_local = 0u; e_local < L; ++e_local) {
+                        uint64_t dst_addr = 0u;
+                        const uint64_t e_off = inbox_count_rel_off(l, r, e_local);
+                        if (ch == nullptr || !remote_address(*ch, false, e_off, sizeof(uint64_t), dst_addr)) {
+                            io_error = 2u;
+                            err_code = ErrorCode::kTransportFailure;
+                            err_kind = ObjectKind::kCommQueue;
+                            err_obj_id = peer;
+                            err_expected = 0u;
+                            err_observed = io_error;
+                            return false;
+                        }
+                        const uint32_t cnt = load_src_expert_count(l, peer * L + e_local);
+                        DeviceMemOps::store64(reinterpret_cast<__gm__ uint64_t*>(static_cast<uintptr_t>(dst_addr)),
+                                              pack_epoch_count(epoch, cnt));
+                    }
+                }
+            }
+        }
+
+        // Pass 2c: Remote QP peers (pack meta + contiguous L*8 B counts into staging once per peer,
+        // 1 DSB_DDR + ordered WQEs + 1 flush — eliminating per-expert drain_all_data_queues!)
+        if (n_qp_peers > 0u) {
+            const uint32_t worker_rows = l.send_staging_rows / pool_size;
+            const uint64_t worker_bytes = static_cast<uint64_t>(worker_rows) * l.row_payload_stride;
+            if (worker_rows == 0u) {
+                io_error = 3u;
+                err_code = ErrorCode::kTransportFailure;
+                err_kind = ObjectKind::kCommQueue;
+                err_obj_id = owned_qp_peers[0];
+                err_expected = 0u;
+                err_observed = io_error;
+                return false;
+            }
+            const uint64_t staging_base =
+                run.workspace_base + run.regions.d_send_staging.offset + l.send_payload_staging_off +
+                static_cast<uint64_t>(local_id) * worker_bytes;
+            uint64_t staging_used = 0u;
+            const uint64_t cnt_bytes = static_cast<uint64_t>(L) * sizeof(uint64_t);
+
+            for (uint32_t pi = 0u; pi < n_qp_peers; ++pi) {
+                if (stopped()) return false;
+                const uint32_t peer = owned_qp_peers[pi];
+                const auto* ch = find_dispatch_channel(run, CommDirection::kDispatchInput, peer);
+                if (ch == nullptr) { io_error = 1u; return false; }
+                DispatchQueue* q = select_data_queue(*ch);
+                if (q == nullptr) {
+                    err_code = ErrorCode::kTransportFailure;
+                    err_kind = ObjectKind::kCommQueue;
+                    err_obj_id = peer;
+                    err_expected = 0u;
+                    err_observed = transport_error();
+                    return false;
+                }
+
+                // Compute total staging bytes for this peer (all meta + contiguous counts)
+                uint64_t peer_total_bytes = (cnt_bytes + 31u) & ~uint64_t{31u};
+                for (uint32_t e_local = 0u; e_local < L; ++e_local) {
+                    const uint32_t e_global = peer * L + e_local;
+                    const uint32_t cnt = load_src_expert_count(l, e_global);
+                    if (cnt > l.recv_slot_cap) {
+                        err_code = ErrorCode::kInsufficientCapacity;
+                        err_kind = ObjectKind::kNone;
+                        err_obj_id = e_global;
+                        err_expected = l.recv_slot_cap;
+                        err_observed = cnt;
+                        return false;
+                    }
+                    remote_routes += cnt;
+                    peer_total_bytes += ((static_cast<uint64_t>(cnt) * meta_b) + 31u) & ~uint64_t{31u};
+                }
+                if (peer_total_bytes > worker_bytes) {
+                    // Fallback to per-expert path when a single peer exceeds private staging
+                    for (uint32_t e_local = 0u; e_local < L; ++e_local) {
+                        const uint32_t e_global = peer * L + e_local;
+                        const uint32_t cnt = load_src_expert_count(l, e_global);
+                        if (cnt > 0u && !send_peer_meta(l, peer, e_local, e_global, cnt, epoch)) {
+                            err_code = ErrorCode::kTransportFailure;
+                            err_kind = ObjectKind::kCommQueue;
+                            err_obj_id = peer;
+                            err_expected = 0u;
+                            err_observed = transport_error();
+                            return false;
+                        }
+                        if (!send_peer_count(l, peer, e_local, pack_epoch_count(epoch, cnt))) {
+                            err_code = ErrorCode::kTransportFailure;
+                            err_kind = ObjectKind::kCommQueue;
+                            err_obj_id = peer;
+                            err_expected = 0u;
+                            err_observed = transport_error();
+                            return false;
+                        }
+                    }
+                    q->flush();
+                    staging_used = 0u;
+                    continue;
+                }
+
+                if (staging_used + peer_total_bytes > worker_bytes) {
+                    if (!drain_all_data_queues()) {
+                        err_code = ErrorCode::kTransportFailure;
+                        err_kind = ObjectKind::kCommQueue;
+                        err_obj_id = peer;
+                        err_expected = 0u;
+                        err_observed = transport_error();
+                        return false;
+                    }
+                    staging_used = 0u;
+                }
+
+                const uint64_t peer_stg_start = staging_base + staging_used;
+                uint64_t cur = peer_stg_start;
+                for (uint32_t e_local = 0u; e_local < L; ++e_local) {
+                    const uint32_t e_global = peer * L + e_local;
+                    const uint32_t cnt = load_src_expert_count(l, e_global);
+                    if (cnt == 0u) continue;
+                    pack_and_mte3_meta(e_global, cnt, cur);
+                    cur += ((static_cast<uint64_t>(cnt) * meta_b) + 31u) & ~uint64_t{31u};
+                }
+                const uint64_t cnt_stg = cur;
+                for (uint32_t e_local = 0u; e_local < L; ++e_local) {
+                    const uint32_t cnt = load_src_expert_count(l, peer * L + e_local);
+                    DeviceMemOps::store64(
+                        reinterpret_cast<__gm__ uint64_t*>(static_cast<uintptr_t>(cnt_stg + e_local * 8u)),
+                        pack_epoch_count(epoch, cnt));
+                }
+                pipe_fence<PIPE_MTE3, PIPE_S>(6u);
+                DeviceMemOps::barrier_ddr();
+
+                // Issue ordered WQEs: all non-empty meta, then ONE contiguous L*8 B count WQE!
+                cur = peer_stg_start;
+                for (uint32_t e_local = 0u; e_local < L; ++e_local) {
+                    const uint32_t e_global = peer * L + e_local;
+                    const uint32_t cnt = load_src_expert_count(l, e_global);
+                    if (cnt == 0u) continue;
+                    const uint64_t bytes = static_cast<uint64_t>(cnt) * meta_b;
+                    uint64_t dst_addr = 0u;
+                    if (!remote_address(*ch, false, inbox_meta_rel_off(l, e_local, r, 0u), bytes, dst_addr)) {
+                        io_error = 2u;
+                        err_code = ErrorCode::kTransportFailure;
+                        err_kind = ObjectKind::kCommQueue;
+                        err_obj_id = peer;
+                        err_expected = 0u;
+                        err_observed = io_error;
+                        return false;
+                    }
+                    while (!q->write(*ch, cur, dst_addr, static_cast<uint32_t>(bytes))) {
+                        if (q->error != 0u || stopped()) {
+                            err_code = ErrorCode::kTransportFailure;
+                            err_kind = ObjectKind::kCommQueue;
+                            err_obj_id = peer;
+                            err_expected = 0u;
+                            err_observed = transport_error();
+                            return false;
+                        }
+                        q->poll();
+                        backoff();
+                    }
+                    cur += (bytes + 31u) & ~uint64_t{31u};
+                }
+                uint64_t cnt_dst = 0u;
+                if (!remote_address(*ch, false, inbox_count_rel_off(l, r, 0u), cnt_bytes, cnt_dst)) {
+                    io_error = 2u;
+                    err_code = ErrorCode::kTransportFailure;
+                    err_kind = ObjectKind::kCommQueue;
+                    err_obj_id = peer;
+                    err_expected = 0u;
+                    err_observed = io_error;
+                    return false;
+                }
+                while (!q->write(*ch, cnt_stg, cnt_dst, static_cast<uint32_t>(cnt_bytes))) {
+                    if (q->error != 0u || stopped()) {
+                        err_code = ErrorCode::kTransportFailure;
+                        err_kind = ObjectKind::kCommQueue;
+                        err_obj_id = peer;
+                        err_expected = 0u;
+                        err_observed = transport_error();
+                        return false;
+                    }
+                    q->poll();
+                    backoff();
+                }
+                q->flush();
+                staging_used += peer_total_bytes;
+            }
+        }
+        total_remote_routes_out = remote_routes;
+        if constexpr (kRecordTs) {
+            t_cnt_end_out = DeviceMemOps::now_cycle();
+        }
+        return true;
+    }
 
     __aicore__ bool stage1_scan_routes_ub(
         const DispatchPrivateLayout& l,
@@ -459,14 +1244,14 @@ struct DeviceIO {
         constexpr uint32_t kUbS1TouchedOff = 82176u;  //  8 KiB: 2048 x u32
         constexpr uint32_t kUbS1RoutesOff = 90368u;   // 32 KiB: 2048 x 16 B SrcRouteEntry
 
-        auto* ub_idx = reinterpret_cast<__ubuf__ volatile int64_t*>(static_cast<uintptr_t>(kUbS1IdxOff));
-        auto* ub_wgt = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbS1WgtOff));
-        auto* ub_ret = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbS1RetOff));
-        auto* ub_exp = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbS1ExpOff));
-        auto* ub_cnt = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbS1CntOff));
-        auto* ub_off = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbS1OffOff));
-        auto* ub_touched = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbS1TouchedOff));
-        auto* ub_routes = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbS1RoutesOff));
+        auto* ub_idx = reinterpret_cast<__ubuf__ const int64_t*>(static_cast<uintptr_t>(kUbS1IdxOff));
+        auto* ub_wgt = reinterpret_cast<__ubuf__ const uint32_t*>(static_cast<uintptr_t>(kUbS1WgtOff));
+        auto* ub_ret = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbS1RetOff));
+        auto* ub_exp = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbS1ExpOff));
+        auto* ub_cnt = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbS1CntOff));
+        auto* ub_off = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbS1OffOff));
+        auto* ub_touched = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbS1TouchedOff));
+        auto* ub_routes = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbS1RoutesOff));
 
         for (uint32_t e = 0u; e < E; ++e) ub_cnt[e] = 0u;
 
@@ -620,9 +1405,9 @@ struct DeviceIO {
         const DispatchPrivateLayout& l, uint32_t e_local, uint32_t e_global, uint32_t src, uint32_t cnt, uint32_t epoch
     ) {
         constexpr uint32_t kChunk = 128u;  // 128 * 16B = 2048B <= kUbCopyScratchOff (4096B) & kUbRowBufOff (2560B)
-        auto* ub_src = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbCopyScratchOff));
-        auto* ub_dst32 = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbRowBufOff));
-        auto* ub_dst64 = reinterpret_cast<__ubuf__ volatile uint64_t*>(static_cast<uintptr_t>(kUbRowBufOff));
+        auto* ub_src = reinterpret_cast<__ubuf__ const uint32_t*>(static_cast<uintptr_t>(kUbCopyScratchOff));
+        auto* ub_dst32 = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbRowBufOff));
+        auto* ub_dst64 = reinterpret_cast<__ubuf__ uint64_t*>(static_cast<uintptr_t>(kUbRowBufOff));
 
         for (uint32_t base = 0u; base < cnt; base += kChunk) {
             const uint32_t n = (cnt - base < kChunk) ? (cnt - base) : kChunk;
@@ -680,7 +1465,7 @@ struct DeviceIO {
         pipe_fence<PIPE_MTE2, PIPE_S>(6u);
 
         if (l.compact_return_id) {
-            auto* ub32 = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbCopyScratchOff));
+            auto* ub32 = reinterpret_cast<__ubuf__ const uint32_t*>(static_cast<uintptr_t>(kUbCopyScratchOff));
             for (uint32_t i = 0u; i < count; ++i) {
                 const uint32_t s = i * 4u;
                 if (ub32[s + 3u] != expected_epoch) return false;
@@ -691,7 +1476,7 @@ struct DeviceIO {
             }
             return true;
         }
-        auto* ub64 = reinterpret_cast<__ubuf__ volatile uint64_t*>(static_cast<uintptr_t>(kUbCopyScratchOff));
+        auto* ub64 = reinterpret_cast<__ubuf__ const uint64_t*>(static_cast<uintptr_t>(kUbCopyScratchOff));
         for (uint32_t i = 0u; i < count; ++i) {
             const uint64_t rec = ub64[i];
             if ((static_cast<uint32_t>(rec) & kWireArrivalBit) == 0u) return false;
@@ -721,11 +1506,23 @@ struct DeviceIO {
 
     __aicore__ bool peer_uses_push_payload(uint32_t peer) const {
         const auto* ch = find_dispatch_channel(run, CommDirection::kDispatchInput, peer);
-        return ch != nullptr && ch->backend != static_cast<uint32_t>(CommBackend::kLocalCopy);
+        if (ch == nullptr || ch->backend == static_cast<uint32_t>(CommBackend::kLocalCopy)) {
+            return false;
+        }
+        if (channel_supports_mte_direct_pull(*ch, run.shape.num_max_tokens_per_rank, run.shape.hidden)) {
+            return false;
+        }
+        return true;
     }
 
     __aicore__ bool src_uses_push_payload(uint32_t src) const {
-        return src != run.shape.rank;
+        if (src == run.shape.rank) return false;
+        const auto* ch = find_dispatch_channel(run, CommDirection::kDispatchInput, src);
+        if (ch != nullptr &&
+            channel_supports_mte_direct_pull(*ch, run.shape.num_max_tokens_per_rank, run.shape.hidden)) {
+            return false;
+        }
+        return true;
     }
 
     __aicore__ bool send_peer_meta(

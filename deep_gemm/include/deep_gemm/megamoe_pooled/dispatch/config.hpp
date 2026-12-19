@@ -130,6 +130,48 @@ __aicore__ constexpr uint64_t row_payload_stride_bytes(uint32_t hidden) {
     return static_cast<uint64_t>(hidden) + sf1_row_bytes(hidden);
 }
 
+// 1-hop kMte DirectPull layout inside peer's symmetric registered region
+// (pointed to by kDispatchInput channel's remote_ctrl_offset / remote_ctrl_bytes):
+//   [0 .. direct_pull_x_bytes)                           : peer input_x [Tmax, H]
+//   [direct_pull_x_bytes .. direct_pull_total_bytes)     : peer input_x_sf [Tmax, H/64] int16
+__aicore__ constexpr uint64_t direct_pull_x_bytes(uint32_t Tmax, uint32_t hidden) {
+    const uint64_t raw = static_cast<uint64_t>(Tmax) * hidden;
+    return (raw + kRegionAlignBytes - 1u) & ~(kRegionAlignBytes - 1u);
+}
+
+__aicore__ constexpr uint64_t direct_pull_total_bytes(uint32_t Tmax, uint32_t hidden) {
+    return direct_pull_x_bytes(Tmax, hidden) + static_cast<uint64_t>(Tmax) * sf1_row_bytes(hidden);
+}
+
+__aicore__ inline bool channel_supports_mte_direct_pull(
+    const CommChannelDesc& ch, uint32_t Tmax, uint32_t hidden
+) {
+    if (ch.backend != static_cast<uint32_t>(CommBackend::kMte) ||
+        ch.explicit_payload_base != 1u || ch.remote_reg_base == 0u) {
+        return false;
+    }
+    const uint64_t needed = direct_pull_total_bytes(Tmax, hidden);
+    return needed > 0u && ch.remote_ctrl_bytes >= needed;
+}
+
+__aicore__ inline bool remote_direct_pull_addrs(
+    const CommChannelDesc& ch, uint32_t Tmax, uint32_t hidden,
+    uint64_t& out_x_base, uint64_t& out_sf_base
+) {
+    if (!channel_supports_mte_direct_pull(ch, Tmax, hidden)) return false;
+    const uint64_t needed = direct_pull_total_bytes(Tmax, hidden);
+    uint64_t base = 0u;
+    if (ch.remote_ctrl_offset > ch.remote_reg_bytes ||
+        ch.remote_ctrl_bytes > ch.remote_reg_bytes - ch.remote_ctrl_offset ||
+        needed > ch.remote_ctrl_bytes) {
+        return false;
+    }
+    base = ch.remote_reg_base + ch.remote_ctrl_offset;
+    out_x_base = base;
+    out_sf_base = base + direct_pull_x_bytes(Tmax, hidden);
+    return true;
+}
+
 __aicore__ constexpr uint32_t ceil_div_u32(uint32_t a, uint32_t b) {
     return (a == 0u) ? 0u : (1u + (a - 1u) / b);
 }

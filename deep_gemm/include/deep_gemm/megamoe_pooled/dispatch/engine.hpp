@@ -24,6 +24,26 @@ struct HasUbBatch<T, std::void_t<decltype(T::kSupportsUbBatch)>> {
     static constexpr bool value = T::kSupportsUbBatch;
 };
 
+template <typename T, typename = void>
+struct HasFusedDirectPull {
+    static constexpr bool value = false;
+};
+
+template <typename T>
+struct HasFusedDirectPull<T, std::void_t<decltype(T::kSupportsFusedDirectPull)>> {
+    static constexpr bool value = T::kSupportsFusedDirectPull;
+};
+
+template <typename T, typename = void>
+struct HasBatchedStage2 {
+    static constexpr bool value = false;
+};
+
+template <typename T>
+struct HasBatchedStage2<T, std::void_t<decltype(T::kSupportsBatchedStage2)>> {
+    static constexpr bool value = T::kSupportsBatchedStage2;
+};
+
 template <typename IO, bool kEnableTrace = false>
 class Engine {
 public:
@@ -77,10 +97,21 @@ public:
             trace_.open(tbuf, local_id_, tcap, run_.epoch, run_.shape.rank, pool_size_);
         }
 
+        const uint32_t total_shared_blocks =
+            (run_.shape.num_shared_experts > 0u && run_.shape.num_tokens > 0u)
+                ? ceil_div_u32(run_.shape.num_tokens, kBlockM)
+                : 0u;
+        const uint32_t early_shared_cap = compute_early_shared_cap(total_shared_blocks);
+
+        bool use_fused = false;
+        if constexpr (HasFusedDirectPull<IO>::value) {
+            use_fused = io_.can_use_fused_stage12a(layout_);
+        }
+
         // Stage 0: Reset per-epoch private state in d_send_staging (not zeroed by host reset).
         {
             const uint64_t t0 = trace_.now();
-            stage0_reset_private();
+            stage0_reset_private(use_fused, total_shared_blocks, early_shared_cap);
             if constexpr (kEnableTrace) {
                 trace_.end(TraceEvent::kStage0Reset, t0, 0u, run_.shape.num_experts, 0u, kTraceSideLifecycle);
             }
@@ -90,42 +121,102 @@ public:
             return;
         }
 
-        // Stage 1: Parallel 64-bit route scan, Expect/ReturnMap, source bucketing.
-        stage1_scan_routes();
-        if (!pool_barrier(2u)) {
-            handle_abort_and_exit();
-            return;
-        }
-        if (has_local_error_ || io_.stopped()) {
-            handle_abort_and_exit();
-            return;
-        }
-        if (local_id_ == 0u) {
-            const uint64_t t0 = trace_.now();
-            io_.publish_route_ready(run_.epoch);
-            if constexpr (kEnableTrace) {
-                trace_.end(TraceEvent::kRouteReadyPublish, t0, run_.epoch, 0u, 0u, kTraceSideMeta);
+        if (use_fused) {
+            // Fused Stage 1 + Stage 2a DirectPull fast path:
+            // Zero GM atomics, zero src_expert_routes GM roundtrip, 1 single DSB_DDR for all peers!
+            if constexpr (HasFusedDirectPull<IO>::value) {
+                const uint64_t t0 = trace_.now();
+                uint32_t valid_routes = 0u;
+                uint32_t owned_peers = 0u;
+                uint32_t remote_routes = 0u;
+                uint64_t t_scan_end = 0ull, t_meta_end = 0ull, t_cnt_end = 0ull;
+                ErrorCode err_code = ErrorCode::kInvalidParamOrRoute;
+                ObjectKind err_kind = ObjectKind::kNone;
+                uint32_t err_obj_id = 0u, err_expected = 0u, err_observed = 0u;
+                if (!io_.template stage1_and_stage2a_direct_pull_ub<kEnableTrace>(
+                        layout_, run_.epoch, valid_routes, owned_peers, remote_routes,
+                        t_scan_end, t_meta_end, t_cnt_end,
+                        err_code, err_kind, err_obj_id, err_expected, err_observed)) {
+                    if (!io_.stopped()) {
+                        fail(err_code, err_kind, err_obj_id, err_expected, err_observed);
+                    }
+                } else if constexpr (kEnableTrace) {
+                    const uint32_t T = run_.shape.num_tokens;
+                    const uint32_t t_begin = (T * local_id_) / pool_size_;
+                    const uint32_t t_end = (T * (local_id_ + 1u)) / pool_size_;
+                    trace_.record(TraceEvent::kStage1RouteScan, t0, t_scan_end, t_end - t_begin,
+                                  valid_routes, 0u, kTraceSideMeta);
+                    if (owned_peers > 0u) {
+                        trace_.record(TraceEvent::kSendMetaIssue, t_scan_end, t_meta_end, owned_peers,
+                                      run_.shape.local_experts(), remote_routes, kTraceSideSend);
+                        trace_.record(TraceEvent::kSendCountIssue, t_meta_end, t_cnt_end, owned_peers,
+                                      run_.shape.local_experts(), remote_routes, kTraceSideSend);
+                    }
+                }
             }
-        }
+            if (!pool_barrier(2u)) {
+                handle_abort_and_exit();
+                return;
+            }
+            if (has_local_error_ || io_.stopped()) {
+                handle_abort_and_exit();
+                return;
+            }
+            if (local_id_ == 0u) {
+                const uint64_t t0 = trace_.now();
+                io_.publish_route_ready(run_.epoch);
+                if constexpr (kEnableTrace) {
+                    trace_.end(TraceEvent::kRouteReadyPublish, t0, run_.epoch, 0u, 0u, kTraceSideMeta);
+                }
+            }
+            if (early_shared_cap > 0u) {
+                if (!stage1b_emit_early_shared(early_shared_cap)) {
+                    handle_abort_and_exit();
+                    return;
+                }
+            }
+            if (!stage2b_wait_counts_and_publish_plans()) {
+                handle_abort_and_exit();
+                return;
+            }
+        } else {
+            // Stage 1: Parallel 64-bit route scan, Expect/ReturnMap, source bucketing.
+            stage1_scan_routes();
+            if (!pool_barrier(2u)) {
+                handle_abort_and_exit();
+                return;
+            }
+            if (has_local_error_ || io_.stopped()) {
+                handle_abort_and_exit();
+                return;
+            }
+            if (local_id_ == 0u) {
+                const uint64_t t0 = trace_.now();
+                io_.publish_route_ready(run_.epoch);
+                if constexpr (kEnableTrace) {
+                    trace_.end(TraceEvent::kRouteReadyPublish, t0, run_.epoch, 0u, 0u, kTraceSideMeta);
+                }
+            }
 
-        // Stage 1b: Prioritize shared blocks with zero-copy (MM-012) while respecting small B.
-        const uint32_t total_shared_blocks =
-            (run_.shape.num_shared_experts > 0u && run_.shape.num_tokens > 0u)
-                ? ceil_div_u32(run_.shape.num_tokens, kBlockM)
-                : 0u;
-        const uint32_t early_shared_cap = compute_early_shared_cap(total_shared_blocks);
-        if (early_shared_cap > 0u) {
-            if (!stage1b_emit_early_shared(early_shared_cap)) {
+            // Stage 1b: Prioritize shared blocks with zero-copy (MM-012) while respecting small B.
+            if (early_shared_cap > 0u) {
+                if (!stage1b_emit_early_shared(early_shared_cap)) {
+                    handle_abort_and_exit();
+                    return;
+                }
+            }
+
+            // Stage 2: Exchange counts & wire metadata, publish ExpertBlockCount[0..L-1] & optional stats.
+            if (!stage2a_send_metadata_and_counts()) {
+                handle_abort_and_exit();
+                return;
+            }
+            if (!stage2b_wait_counts_and_publish_plans()) {
                 handle_abort_and_exit();
                 return;
             }
         }
 
-        // Stage 2: Exchange counts & wire metadata, publish ExpertBlockCount[0..L-1] & optional stats.
-        if (!stage2_exchange_metadata_and_counts()) {
-            handle_abort_and_exit();
-            return;
-        }
         if (!pool_barrier(3u)) {
             handle_abort_and_exit();
             return;
@@ -135,26 +226,17 @@ public:
             return;
         }
 
-        if (local_id_ == 0u) {
-            finalize_routed_block_plan(total_shared_blocks, early_shared_cap);
-        }
-        if (!pool_barrier(4u)) {
-            handle_abort_and_exit();
-            return;
-        }
-        if (has_local_error_ || io_.stopped()) {
-            handle_abort_and_exit();
-            return;
-        }
+        // Compute routed block prefix-sum locally on every worker (eliminates pool_barrier(4u)!).
+        const uint32_t total_routed_blocks = build_local_routed_plan();
 
         // Stage 3: Non-blocking cooperative Send / Recv-Emit / Remaining-Shared loop.
-        if (!stage3_cooperative_loop(total_shared_blocks)) {
+        if (!stage3_cooperative_loop(total_shared_blocks, total_routed_blocks)) {
             handle_abort_and_exit();
             return;
         }
 
         // Stage 4: Drain all outgoing send queues, finalize nblocks & publish DEnd.
-        if (!stage4_drain_and_finish()) {
+        if (!stage4_drain_and_finish(total_shared_blocks, total_routed_blocks)) {
             handle_abort_and_exit();
             return;
         }
@@ -233,20 +315,6 @@ private:
         uint64_t wait_begin = 0ull;
         uint32_t wait_iters = 0u;
         for (;;) {
-            if (io_.stopped()) {
-                if constexpr (kEnableTrace) {
-                    if (wait_begin != 0ull) {
-                        trace_.end(TraceEvent::kPoolBarrierWait, wait_begin, phase, pool_size_,
-                                   wait_iters, kTraceSideLifecycle);
-                    }
-                }
-                return false;
-            }
-            io_.poll_send_queues();
-            if (io_.transport_error() != 0u) {
-                fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, local_id_, 0u, io_.transport_error());
-                return false;
-            }
             bool all_arrived = true;
             for (uint32_t w = 0u; w < pool_size_; ++w) {
                 const uint64_t tag = io_.load_barrier_tag(layout_, w);
@@ -263,12 +331,26 @@ private:
                                    wait_iters, kTraceSideLifecycle);
                     }
                 }
-                return true;
+                return !io_.stopped();
+            }
+            if ((wait_iters & 7u) == 0u && io_.stopped()) {
+                if constexpr (kEnableTrace) {
+                    if (wait_begin != 0ull) {
+                        trace_.end(TraceEvent::kPoolBarrierWait, wait_begin, phase, pool_size_,
+                                   wait_iters, kTraceSideLifecycle);
+                    }
+                }
+                return false;
+            }
+            io_.poll_send_queues();
+            if (io_.transport_error() != 0u) {
+                fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, local_id_, 0u, io_.transport_error());
+                return false;
             }
             if constexpr (kEnableTrace) {
                 if (wait_begin == 0ull) wait_begin = trace_.now();
-                ++wait_iters;
             }
+            ++wait_iters;
             io_.backoff();
         }
     }
@@ -287,20 +369,26 @@ private:
     // Stage 0: Reset per-epoch private state
     // -------------------------------------------------------------------------
 
-    __aicore__ void stage0_reset_private() {
+    __aicore__ void stage0_reset_private(
+        bool skip_src_counts, uint32_t total_shared_blocks, uint32_t early_shared_cap
+    ) {
         io_.clear_worker_error(layout_, local_id_);
 
-        const uint32_t E = run_.shape.num_experts;
-        const uint32_t e_begin = (E * local_id_) / pool_size_;
-        const uint32_t e_end = (E * (local_id_ + 1u)) / pool_size_;
-        for (uint32_t e = e_begin; e < e_end; ++e) {
-            io_.store_src_expert_count(layout_, e, 0u);
+        if (!skip_src_counts) {
+            const uint32_t E = run_.shape.num_experts;
+            const uint32_t e_begin = (E * local_id_) / pool_size_;
+            const uint32_t e_end = (E * (local_id_ + 1u)) / pool_size_;
+            for (uint32_t e = e_begin; e < e_end; ++e) {
+                io_.store_src_expert_count(layout_, e, 0u);
+            }
         }
 
         if (local_id_ == 0u) {
             for (uint32_t c = 0u; c < kNumCtrlScalars; ++c) {
                 io_.store_ctrl(layout_, static_cast<CtrlScalarId>(c), 0u);
             }
+            io_.store_ctrl(layout_, kCtrlTotalSharedBlocks, total_shared_blocks);
+            io_.store_ctrl(layout_, kCtrlSharedCursor, early_shared_cap);
         }
     }
 
@@ -468,7 +556,34 @@ private:
     // Stage 2: Cross-rank metadata & count exchange, ExpertBlockCount, stats
     // -------------------------------------------------------------------------
 
-    __aicore__ bool stage2_exchange_metadata_and_counts() {
+    __aicore__ bool stage2a_send_metadata_and_counts() {
+        if constexpr (HasBatchedStage2<IO>::value) {
+            const uint64_t t0 = trace_.now();
+            uint32_t owned_peers = 0u;
+            uint32_t remote_routes = 0u;
+            uint64_t t_meta_end = 0ull, t_cnt_end = 0ull;
+            ErrorCode err_code = ErrorCode::kTransportFailure;
+            ObjectKind err_kind = ObjectKind::kCommQueue;
+            uint32_t err_obj_id = 0u, err_expected = 0u, err_observed = 0u;
+            if (!io_.template stage2_send_owned_peers_ub<kEnableTrace>(
+                    layout_, run_.epoch, owned_peers, remote_routes, t_meta_end, t_cnt_end,
+                    err_code, err_kind, err_obj_id, err_expected, err_observed)) {
+                if (!io_.stopped()) {
+                    fail(err_code, err_kind, err_obj_id, err_expected, err_observed);
+                }
+                return false;
+            }
+            if constexpr (kEnableTrace) {
+                if (owned_peers > 0u) {
+                    trace_.record(TraceEvent::kSendMetaIssue, t0, t_meta_end, owned_peers,
+                                  run_.shape.local_experts(), remote_routes, kTraceSideSend);
+                    trace_.record(TraceEvent::kSendCountIssue, t_meta_end, t_cnt_end, owned_peers,
+                                  run_.shape.local_experts(), remote_routes, kTraceSideSend);
+                }
+            }
+            return true;
+        }
+
         const uint32_t R = run_.shape.num_ranks;
         const uint32_t r = run_.shape.rank;
         const uint32_t L = run_.shape.local_experts();
@@ -549,6 +664,12 @@ private:
                 }
             }
         }
+        return true;
+    }
+
+    __aicore__ bool stage2b_wait_counts_and_publish_plans() {
+        const uint32_t R = run_.shape.num_ranks;
+        const uint32_t L = run_.shape.local_experts();
 
         // 2b: Wait for all R source counts for each local expert owned by this worker,
         // publish ExpertBlockCount[e_local] (MM-016), and write optional stats (MM-010).
@@ -556,33 +677,29 @@ private:
             uint32_t prefix = 0u;
             io_.store_expert_src_prefix(layout_, e_local, 0u, 0u);
             for (uint32_t src = 0u; src < R; ++src) {
-                uint64_t packed = 0u;
-                uint64_t wait_begin = 0ull;
-                uint32_t wait_iters = 0u;
-                for (;;) {
-                    if (io_.stopped()) return false;
-                    io_.poll_send_queues();
-                    if (io_.transport_error() != 0u) {
-                        fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue,
-                             local_id_, 0u, io_.transport_error());
-                        return false;
-                    }
-                    packed = io_.load_local_inbox_count(layout_, src, e_local);
-                    if (epoch_count_epoch(packed) == run_.epoch) {
-                        io_.barrier_ddr();
-                        if constexpr (kEnableTrace) {
-                            if (wait_begin != 0ull) {
+                uint64_t packed = io_.load_local_inbox_count(layout_, src, e_local);
+                if (epoch_count_epoch(packed) != run_.epoch) {
+                    uint64_t wait_begin = trace_.now();
+                    uint32_t wait_iters = 0u;
+                    for (;;) {
+                        if ((wait_iters & 7u) == 0u && io_.stopped()) return false;
+                        io_.poll_send_queues();
+                        if (io_.transport_error() != 0u) {
+                            fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue,
+                                 local_id_, 0u, io_.transport_error());
+                            return false;
+                        }
+                        packed = io_.load_local_inbox_count(layout_, src, e_local);
+                        if (epoch_count_epoch(packed) == run_.epoch) {
+                            if constexpr (kEnableTrace) {
                                 trace_.end(TraceEvent::kRecvCountWait, wait_begin, src, e_local,
                                            wait_iters, kTraceSideRecv);
                             }
+                            break;
                         }
-                        break;
-                    }
-                    if constexpr (kEnableTrace) {
-                        if (wait_begin == 0ull) wait_begin = trace_.now();
                         ++wait_iters;
+                        io_.backoff();
                     }
-                    io_.backoff();
                 }
 
                 const uint32_t cnt = epoch_count_value(packed);
@@ -598,6 +715,8 @@ private:
                     io_.store_expert_recv_stat(src, e_local, cnt);
                 }
             }
+            // One acquire barrier per local expert after all R source counts have arrived.
+            io_.barrier_ddr();
 
             const uint64_t t_pub = trace_.now();
             const uint32_t total_rows = prefix;
@@ -619,19 +738,20 @@ private:
         return true;
     }
 
-    __aicore__ void finalize_routed_block_plan(uint32_t total_shared_blocks, uint32_t early_shared_cap) {
+    __aicore__ uint32_t build_local_routed_plan() {
         const uint32_t L = run_.shape.local_experts();
         uint32_t running_blocks = 0u;
+        cached_local_experts_ = (L <= kMaxCachedLocalExperts) ? L : 0u;
         for (uint32_t e_local = 0u; e_local < L; ++e_local) {
-            ExpertPlanEntry p = io_.load_expert_plan(layout_, e_local);
-            p.block_base_idx = running_blocks;
-            io_.store_expert_plan(layout_, e_local, p);
+            const ExpertPlanEntry p = io_.load_expert_plan(layout_, e_local);
+            if (e_local < cached_local_experts_) {
+                cached_plan_base_[e_local] = running_blocks;
+                cached_plan_blocks_[e_local] = p.num_blocks;
+                cached_plan_rows_[e_local] = p.total_rows;
+            }
             running_blocks += p.num_blocks;
         }
-        io_.store_ctrl(layout_, kCtrlTotalRoutedBlocks, running_blocks);
-        io_.store_ctrl(layout_, kCtrlTotalSharedBlocks, total_shared_blocks);
-        io_.store_ctrl(layout_, kCtrlSharedCursor, early_shared_cap);
-        io_.store_ctrl(layout_, kCtrlRoutedCursor, 0u);
+        return running_blocks;
     }
 
     // -------------------------------------------------------------------------
@@ -784,16 +904,33 @@ private:
         uint32_t routed_idx, uint32_t& out_e_local, uint32_t& out_first, uint32_t& out_valid
     ) {
         const uint32_t L = run_.shape.local_experts();
+        if (cached_local_experts_ == L) {
+            for (uint32_t e_local = 0u; e_local < L; ++e_local) {
+                const uint32_t base = cached_plan_base_[e_local];
+                const uint32_t nblk = cached_plan_blocks_[e_local];
+                if (routed_idx >= base && routed_idx < base + nblk) {
+                    const uint32_t local_blk = routed_idx - base;
+                    out_e_local = e_local;
+                    out_first = local_blk * kBlockM;
+                    const uint32_t rem = cached_plan_rows_[e_local] - out_first;
+                    out_valid = rem < kBlockM ? rem : kBlockM;
+                    return true;
+                }
+            }
+            return false;
+        }
+        uint32_t running = 0u;
         for (uint32_t e_local = 0u; e_local < L; ++e_local) {
             const ExpertPlanEntry p = io_.load_expert_plan(layout_, e_local);
-            if (routed_idx >= p.block_base_idx && routed_idx < p.block_base_idx + p.num_blocks) {
-                const uint32_t local_blk = routed_idx - p.block_base_idx;
+            if (routed_idx >= running && routed_idx < running + p.num_blocks) {
+                const uint32_t local_blk = routed_idx - running;
                 out_e_local = e_local;
                 out_first = local_blk * kBlockM;
                 const uint32_t rem = p.total_rows - out_first;
                 out_valid = rem < kBlockM ? rem : kBlockM;
                 return true;
             }
+            running += p.num_blocks;
         }
         return false;
     }
@@ -1064,16 +1201,17 @@ private:
         return true;
     }
 
-    __aicore__ bool stage3_cooperative_loop(uint32_t total_shared_blocks) {
-        const uint32_t total_routed_blocks = io_.load_ctrl(layout_, kCtrlTotalRoutedBlocks);
+    __aicore__ bool stage3_cooperative_loop(uint32_t total_shared_blocks, uint32_t total_routed_blocks) {
 
         SendCursor send_cursor{};
         PendingBlock pending{};
         bool prefer_shared = false;  // Prioritize routed after Stage 1b early shared
         bool no_more_emit_work = false;
+        uint32_t stop_check_tick = 0u;
 
         while (!send_cursor.done || pending.active || !no_more_emit_work) {
-            if (has_local_error_ || io_.stopped()) return false;
+            if (has_local_error_) return false;
+            if ((stop_check_tick++ & 7u) == 0u && io_.stopped()) return false;
 
             bool progressed = false;
 
@@ -1115,7 +1253,7 @@ private:
     // Stage 4: Drain outgoing send queues, publish nblocks & DEnd
     // -------------------------------------------------------------------------
 
-    __aicore__ bool stage4_drain_and_finish() {
+    __aicore__ bool stage4_drain_and_finish(uint32_t total_shared_blocks, uint32_t total_routed_blocks) {
         uint64_t drain_begin = 0ull;
         uint32_t drain_iters = 0u;
         while (!io_.all_send_queues_drained()) {
@@ -1143,9 +1281,7 @@ private:
 
         if (local_id_ == 0u) {
             const uint64_t t0 = trace_.now();
-            const uint32_t total_blocks =
-                io_.load_ctrl(layout_, kCtrlTotalRoutedBlocks) +
-                io_.load_ctrl(layout_, kCtrlTotalSharedBlocks);
+            const uint32_t total_blocks = total_routed_blocks + total_shared_blocks;
             io_.publish_nblocks_and_d_end(total_blocks, run_.epoch);
             if constexpr (kEnableTrace) {
                 trace_.end(TraceEvent::kDEndPublish, t0, total_blocks, run_.epoch, 0u, kTraceSideLifecycle);
@@ -1153,6 +1289,8 @@ private:
         }
         return true;
     }
+
+    static constexpr uint32_t kMaxCachedLocalExperts = 64u;
 
     __aicore__ static float bits_to_float(uint32_t bits) {
         union {
@@ -1168,6 +1306,10 @@ private:
     IO& io_;
     bool compact_rid_ = false;
     bool has_local_error_ = false;
+    uint32_t cached_local_experts_ = 0u;
+    uint32_t cached_plan_base_[kMaxCachedLocalExperts]{};
+    uint32_t cached_plan_blocks_[kMaxCachedLocalExperts]{};
+    uint32_t cached_plan_rows_[kMaxCachedLocalExperts]{};
     __gm__ uint64_t* external_trace_buf_ = nullptr;
     uint32_t external_trace_cap_ = 0u;
     DispatchPrivateLayout layout_{};

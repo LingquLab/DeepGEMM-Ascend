@@ -32,12 +32,14 @@
 #include <thread>
 #include <vector>
 
+#include <deep_gemm/clock_align.hpp>
 #include <deep_gemm/megamoe_pooled/common.hpp>
 #include <deep_gemm/megamoe_pooled/dispatch/config.hpp>
 #include <deep_gemm/megamoe_pooled/dispatch/trace.hpp>
 
 using namespace deep_gemm::megamoe_pooled;
 using namespace deep_gemm::megamoe_pooled::dispatch;
+namespace clock_align = deep_gemm::clock_align;
 
 #define ACL_CHECK(expr)                                                                               \
     do {                                                                                              \
@@ -210,12 +212,82 @@ struct TcpCoord {
         }
     }
 
+    double reduce_sum_double(double val) {
+        if (world <= 1u) return val;
+        if (rank == 0u) {
+            double s = val;
+            for (int fd : peer_fds) {
+                double x = 0.0;
+                if (!recv_all(fd, &x, sizeof(x))) std::exit(2);
+                s += x;
+            }
+            return s;
+        } else {
+            if (!send_all(master_fd, &val, sizeof(val))) std::exit(2);
+            return val;
+        }
+    }
+
+    void allgather_i64(const int64_t* send, int64_t* recv, size_t count) {
+        const size_t bytes = count * sizeof(int64_t);
+        if (world <= 1u) {
+            std::memcpy(recv, send, bytes);
+            return;
+        }
+        if (rank == 0u) {
+            std::memcpy(recv, send, bytes);
+            for (uint32_t i = 0u; i + 1u < world; ++i) {
+                if (!recv_all(peer_fds[i], recv + static_cast<size_t>(i + 1u) * count, bytes)) std::exit(2);
+            }
+            for (int fd : peer_fds) {
+                if (!send_all(fd, recv, bytes * world)) std::exit(2);
+            }
+        } else {
+            if (!send_all(master_fd, send, bytes)) std::exit(2);
+            if (!recv_all(master_fd, recv, bytes * world)) std::exit(2);
+        }
+    }
+
     void close_all() {
         for (int fd : peer_fds) if (fd >= 0) ::close(fd);
         if (listen_fd >= 0) ::close(listen_fd);
         if (master_fd >= 0) ::close(master_fd);
     }
 };
+
+constexpr uint64_t kCyclesPerUs = 1000ull;
+
+bool estimate_clock_offset(const int64_t* rows, int64_t& out_offset, int64_t& out_err_bound) {
+    bool found = false;
+    uint32_t valid_cnt = 0u;
+    int64_t best_rtt = 0;
+    int64_t best_off = 0;
+    for (uint32_t i = 0u; i < clock_align::kSamples; ++i) {
+        const int64_t t0 = rows[i * clock_align::kSampleWords + 0u];
+        const int64_t t1 = rows[i * clock_align::kSampleWords + 1u];
+        const int64_t t2 = rows[i * clock_align::kSampleWords + 2u];
+        const int64_t t3 = rows[i * clock_align::kSampleWords + 3u];
+        if (t0 <= 0 || t1 <= 0 || t2 <= 0 || t3 <= 0 || t3 < t0 || t2 < t1) continue;
+        const int64_t rtt = (t3 - t0) - (t2 - t1);
+        if (rtt >= 0) {
+            const int64_t off = (t1 - t0) + (t2 - t3);
+            ++valid_cnt;
+            if (!found || rtt < best_rtt) {
+                found = true;
+                best_rtt = rtt;
+                best_off = off;
+            }
+        }
+    }
+    const uint32_t last = (clock_align::kSamples - 1u) * clock_align::kSampleWords;
+    if (!found || valid_cnt * 4u < clock_align::kSamples * 3u ||
+        rows[last + 0u] <= 0 || rows[last + 1u] <= 0 || rows[last + 2u] <= 0 || rows[last + 3u] <= 0) {
+        return false;
+    }
+    out_offset = (best_off >= 0) ? (best_off / 2) : -((-best_off) / 2);
+    out_err_bound = (best_rtt + 1) / 2;
+    return true;
+}
 
 uint8_t expected_x_byte(uint32_t src_rank, uint32_t token, uint32_t col) {
     return static_cast<uint8_t>(((src_rank + 1u) * 37u + (token + 1u) * 17u + col * 3u) & 0xffu);
@@ -313,9 +385,11 @@ bool acquire_ubmem_peers(
 
 int main(int argc, char** argv) {
     if (argc < 7) {
-        std::fprintf(stderr,
-                     "Usage: %s <dispatch_snapshot.o> <master_ip> <master_port> <world> <rank> <local_dev> [N_D=8] [T_max=256]\n",
-                     argv[0]);
+        std::fprintf(
+            stderr,
+            "Usage: %s <dispatch_snapshot.o> <master_ip> <master_port> <world> <rank> <local_dev> "
+            "[N_D=8] [T_max=256] [--mte-mode direct|push] [--clock-align 0|1] [--clock-align-lead-us 50000]\n",
+            argv[0]);
         return 1;
     }
     const char* bin_path = argv[1];
@@ -324,8 +398,34 @@ int main(int argc, char** argv) {
     const uint32_t world = static_cast<uint32_t>(std::atoi(argv[4]));
     const uint32_t rank = static_cast<uint32_t>(std::atoi(argv[5]));
     const int local_dev = std::atoi(argv[6]);
-    const uint32_t N_D = argc > 7 ? static_cast<uint32_t>(std::atoi(argv[7])) : 8u;
-    const uint32_t Tmax = argc > 8 ? static_cast<uint32_t>(std::atoi(argv[8])) : 256u;
+    uint32_t N_D = 8u;
+    uint32_t Tmax = 256u;
+    bool use_direct_pull = true;
+    bool enable_clock_align = (world > 1u);
+    uint64_t clock_align_lead_us = 50000ull;
+
+    int pos_idx = 0;
+    for (int i = 7; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--mte-mode") == 0 && i + 1 < argc) {
+            const char* mode = argv[++i];
+            if (std::strcmp(mode, "direct") == 0) {
+                use_direct_pull = true;
+            } else if (std::strcmp(mode, "push") == 0) {
+                use_direct_pull = false;
+            } else {
+                std::fprintf(stderr, "Unknown --mte-mode '%s' (expected direct|push)\n", mode);
+                return 1;
+            }
+        } else if (std::strcmp(argv[i], "--clock-align") == 0 && i + 1 < argc) {
+            enable_clock_align = (std::atoi(argv[++i]) != 0) && (world > 1u);
+        } else if (std::strcmp(argv[i], "--clock-align-lead-us") == 0 && i + 1 < argc) {
+            clock_align_lead_us = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
+        } else if (argv[i][0] != '-') {
+            if (pos_idx == 0) N_D = static_cast<uint32_t>(std::atoi(argv[i]));
+            else if (pos_idx == 1) Tmax = static_cast<uint32_t>(std::atoi(argv[i]));
+            ++pos_idx;
+        }
+    }
     g_rank = rank;
 
     TcpCoord coord;
@@ -370,13 +470,29 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    void* d_ws = nullptr;
-    ACL_CHECK(aclrtMalloc(&d_ws, static_cast<size_t>(run.regions.total_bytes), ACL_MEM_MALLOC_HUGE_FIRST));
-    ACL_CHECK(aclrtMemset(d_ws, static_cast<size_t>(run.regions.total_bytes), 0,
-                          static_cast<size_t>(run.regions.total_bytes)));
+    const auto align128 = [](uint64_t v) -> uint64_t {
+        return (v + kRegionAlignBytes - 1u) & ~(kRegionAlignBytes - 1u);
+    };
+    const uint64_t ws_bytes = align128(run.regions.total_bytes);
+    const uint64_t x_off = ws_bytes;
+    const uint64_t dp_x_bytes = direct_pull_x_bytes(Tmax, kH);
+    const uint64_t sf_off = x_off + dp_x_bytes;
+    const uint64_t dp_total_bytes = direct_pull_total_bytes(Tmax, kH);
+    const uint64_t mbox_off = align128(x_off + dp_total_bytes);
+    const uint64_t mbox_bytes = static_cast<uint64_t>(world) * sizeof(clock_align::Mailbox);
+    const uint64_t sym_total_bytes = align128(mbox_off + mbox_bytes);
 
-    std::vector<uint64_t> peer_ws;
-    if (!acquire_ubmem_peers(comm, d_ws, run.regions.total_bytes, rank, world, peer_ws)) return 1;
+    // Single symmetric UBMEM-registered buffer: [d_ws | d_x | d_sf | d_clock_mailboxes]
+    void* d_sym = nullptr;
+    ACL_CHECK(aclrtMalloc(&d_sym, static_cast<size_t>(sym_total_bytes), ACL_MEM_MALLOC_HUGE_FIRST));
+    ACL_CHECK(aclrtMemset(d_sym, static_cast<size_t>(sym_total_bytes), 0, static_cast<size_t>(sym_total_bytes)));
+    void* d_ws = d_sym;
+    void* d_x = static_cast<uint8_t*>(d_sym) + x_off;
+    void* d_sf = static_cast<uint8_t*>(d_sym) + sf_off;
+    void* d_mailboxes = static_cast<uint8_t*>(d_sym) + mbox_off;
+
+    std::vector<uint64_t> peer_sym;
+    if (!acquire_ubmem_peers(comm, d_sym, sym_total_bytes, rank, world, peer_sym)) return 1;
 
     // Build CommChannelDesc table: kDispatchInput (kD) + kAbortControl (kD) + kAbortControl (kC)
     std::vector<CommChannelDesc> channels;
@@ -389,10 +505,14 @@ int main(int argc, char** argv) {
         d.direction = static_cast<uint32_t>(CommDirection::kDispatchInput);
         d.peer_rank = peer;
         d.owner_worker_id = peer % N_D;
-        d.remote_reg_base = peer_ws[peer];
-        d.remote_reg_bytes = run.regions.total_bytes;
+        d.remote_reg_base = peer_sym[peer];
+        d.remote_reg_bytes = sym_total_bytes;
         d.remote_active_offset = run.regions.d_recv_inbox.offset;
         d.remote_active_bytes = run.regions.d_recv_inbox.bytes;
+        if (use_direct_pull) {
+            d.remote_ctrl_offset = x_off;
+            d.remote_ctrl_bytes = dp_total_bytes;
+        }
         d.explicit_payload_base = 1u;
         channels.push_back(d);
 
@@ -402,8 +522,8 @@ int main(int argc, char** argv) {
         ad.direction = static_cast<uint32_t>(CommDirection::kAbortControl);
         ad.peer_rank = peer;
         ad.owner_worker_id = peer % N_D;
-        ad.remote_reg_base = peer_ws[peer];
-        ad.remote_reg_bytes = run.regions.total_bytes;
+        ad.remote_reg_base = peer_sym[peer];
+        ad.remote_reg_bytes = sym_total_bytes;
         ad.remote_ctrl_offset = run.regions.peer_abort.offset;
         ad.remote_ctrl_bytes = run.regions.peer_abort.bytes;
         ad.explicit_payload_base = 1u;
@@ -422,14 +542,25 @@ int main(int argc, char** argv) {
         ACL_CHECK(aclrtMemcpy(d_ch, ch_bytes, channels.data(), ch_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
     }
 
+    // Clock-align device buffers
+    std::vector<int64_t> h_sym_offsets(world, 0);
+    for (uint32_t peer = 0u; peer < world; ++peer) {
+        h_sym_offsets[peer] = static_cast<int64_t>(peer_sym[peer] - peer_sym[rank]);
+    }
+    void *d_sym_offsets = nullptr, *d_clock_samples = nullptr, *d_clock_release = nullptr;
+    const size_t off_bytes = static_cast<size_t>(world) * sizeof(int64_t);
+    const size_t sample_bytes = static_cast<size_t>(clock_align::kSamples) * clock_align::kSampleWords * sizeof(int64_t);
+    ACL_CHECK(aclrtMalloc(&d_sym_offsets, off_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+    ACL_CHECK(aclrtMemcpy(d_sym_offsets, off_bytes, h_sym_offsets.data(), off_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+    ACL_CHECK(aclrtMalloc(&d_clock_samples, sample_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+    ACL_CHECK(aclrtMalloc(&d_clock_release, 2u * sizeof(int64_t), ACL_MEM_MALLOC_HUGE_FIRST));
+
     const size_t x_bytes = static_cast<size_t>(Tmax) * kH;
     const size_t sf_bytes = static_cast<size_t>(Tmax) * static_cast<size_t>(sf1_row_bytes(kH));
     const size_t idx_bytes = static_cast<size_t>(Tmax) * kP * sizeof(int64_t);
     const size_t w_bytes = static_cast<size_t>(Tmax) * kP * sizeof(float);
 
-    void *d_x = nullptr, *d_sf = nullptr, *d_idx = nullptr, *d_w = nullptr, *d_run = nullptr;
-    ACL_CHECK(aclrtMalloc(&d_x, x_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
-    ACL_CHECK(aclrtMalloc(&d_sf, sf_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+    void *d_idx = nullptr, *d_w = nullptr, *d_run = nullptr;
     ACL_CHECK(aclrtMalloc(&d_idx, idx_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
     ACL_CHECK(aclrtMalloc(&d_w, w_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
     ACL_CHECK(aclrtMalloc(&d_run, sizeof(RunConfig), ACL_MEM_MALLOC_HUGE_FIRST));
@@ -462,9 +593,112 @@ int main(int argc, char** argv) {
     aclrtBinHandle bin_handle = nullptr;
     aclrtFuncHandle func_handle = nullptr;
     aclrtFuncHandle traced_func = nullptr;
+    aclrtFuncHandle clock_sync_func = nullptr;
+    aclrtFuncHandle clock_sleep_func = nullptr;
     ACL_CHECK(aclrtBinaryLoadFromFile(bin_path, nullptr, &bin_handle));
     ACL_CHECK(aclrtBinaryGetFunction(bin_handle, "dispatch_snapshot_kernel", &func_handle));
     ACL_CHECK(aclrtBinaryGetFunction(bin_handle, "dispatch_snapshot_traced_kernel", &traced_func));
+    if (enable_clock_align) {
+        ACL_CHECK(aclrtBinaryGetFunction(bin_handle, "dispatch_clock_sync_kernel", &clock_sync_func));
+        ACL_CHECK(aclrtBinaryGetFunction(bin_handle, "dispatch_clock_sleep_until_kernel", &clock_sleep_func));
+    }
+
+    int64_t clock_offset_cycles = 0;
+    int64_t clock_err_bound_cycles = 0;
+    bool clock_calibrated = false;
+
+    auto calibrate_clocks = [&]() {
+        if (!enable_clock_align) return;
+        ACL_CHECK(aclrtMemset(d_mailboxes, static_cast<size_t>(mbox_bytes), 0, static_cast<size_t>(mbox_bytes)));
+        ACL_CHECK(aclrtMemset(d_clock_samples, sample_bytes, 0, sample_bytes));
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+        coord.barrier();
+
+        struct { void* mb; void* off; uint32_t r; uint32_t w; void* samp; } sargs{
+            d_mailboxes, d_sym_offsets, rank, world, d_clock_samples};
+        aclrtLaunchKernelAttr kattr{};
+        kattr.id = ACL_RT_LAUNCH_KERNEL_ATTR_TIMEOUT;
+        kattr.value.timeout = 15u;
+        aclrtLaunchKernelCfg kcfg{&kattr, 1u};
+        ACL_CHECK(aclrtLaunchKernelWithHostArgs(clock_sync_func, 1u, stream, &kcfg, &sargs, sizeof(sargs), nullptr, 0));
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+
+        std::vector<int64_t> h_samp(clock_align::kSamples * clock_align::kSampleWords, 0);
+        ACL_CHECK(aclrtMemcpy(h_samp.data(), sample_bytes, d_clock_samples, sample_bytes, ACL_MEMCPY_DEVICE_TO_HOST));
+        int64_t off = 0, errb = 0;
+        const bool ok = estimate_clock_offset(h_samp.data(), off, errb);
+        int64_t send_ok[2] = {ok ? 1 : 0, errb};
+        std::vector<int64_t> all_ok(static_cast<size_t>(world) * 2u, 0);
+        coord.allgather_i64(send_ok, all_ok.data(), 2u);
+        bool all_good = true;
+        int64_t max_errb = 0;
+        for (uint32_t r0 = 0u; r0 < world; ++r0) {
+            if (all_ok[static_cast<size_t>(r0) * 2u] == 0) all_good = false;
+            if (all_ok[static_cast<size_t>(r0) * 2u + 1u] > max_errb) max_errb = all_ok[static_cast<size_t>(r0) * 2u + 1u];
+        }
+        if (!all_good) {
+            if (rank == 0u) {
+                std::fprintf(stderr, "[CLOCK-ALIGN] calibration failed; falling back to TCP barrier\n");
+            }
+            enable_clock_align = false;
+            clock_calibrated = false;
+            return;
+        }
+        clock_offset_cycles = off;
+        clock_err_bound_cycles = errb;
+        clock_calibrated = true;
+        if (rank == 0u) {
+            std::printf("[CLOCK-ALIGN] calibrated world=%u max_err_bound=%.2f us lead_us=%llu\n",
+                        world, static_cast<double>(max_errb) / kCyclesPerUs,
+                        static_cast<unsigned long long>(clock_align_lead_us));
+            std::fflush(stdout);
+        }
+    };
+
+    auto schedule_clock_release = [&](int64_t& out_ref_cycle) {
+        out_ref_cycle = 0;
+        if (!enable_clock_align || !clock_calibrated) return;
+        // Read current device cycle via sleep_until(0)
+        struct { uint64_t deadline; void* cycles; } zargs{0ull, d_clock_release};
+        aclrtLaunchKernelAttr kattr{};
+        kattr.id = ACL_RT_LAUNCH_KERNEL_ATTR_TIMEOUT;
+        kattr.value.timeout = 15u;
+        aclrtLaunchKernelCfg kcfg{&kattr, 1u};
+        ACL_CHECK(aclrtLaunchKernelWithHostArgs(clock_sleep_func, 1u, stream, &kcfg, &zargs, sizeof(zargs), nullptr, 0));
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+        int64_t h_rel[2] = {0, 0};
+        ACL_CHECK(aclrtMemcpy(h_rel, sizeof(h_rel), d_clock_release, sizeof(h_rel), ACL_MEMCPY_DEVICE_TO_HOST));
+        int64_t send_cyc = h_rel[1];
+        std::vector<int64_t> all_cyc(world, 0);
+        coord.allgather_i64(&send_cyc, all_cyc.data(), 1u);
+        const int64_t tick = static_cast<int64_t>(1000ull * kCyclesPerUs);
+        const int64_t ref_cycle =
+            ((all_cyc[0] + static_cast<int64_t>(clock_align_lead_us * kCyclesPerUs) + tick - 1) / tick) * tick;
+        out_ref_cycle = ref_cycle;
+        const uint64_t local_deadline = static_cast<uint64_t>(ref_cycle - clock_offset_cycles);
+        struct { uint64_t deadline; void* cycles; } wargs{local_deadline, d_clock_release};
+        ACL_CHECK(aclrtLaunchKernelWithHostArgs(clock_sleep_func, 1u, stream, &kcfg, &wargs, sizeof(wargs), nullptr, 0));
+    };
+
+    auto check_clock_release_skew = [&](int64_t ref_cycle, double& out_skew_us, bool& out_missed) {
+        out_skew_us = 0.0;
+        out_missed = false;
+        if (!enable_clock_align || !clock_calibrated || ref_cycle == 0) return;
+        int64_t h_rel[2] = {0, 0};
+        ACL_CHECK(aclrtMemcpy(h_rel, sizeof(h_rel), d_clock_release, sizeof(h_rel), ACL_MEMCPY_DEVICE_TO_HOST));
+        int64_t obs[2] = {h_rel[0] + clock_offset_cycles, h_rel[1] + clock_offset_cycles};
+        std::vector<int64_t> all_obs(static_cast<size_t>(world) * 2u, 0);
+        coord.allgather_i64(obs, all_obs.data(), 2u);
+        int64_t min_rel = all_obs[1], max_rel = all_obs[1];
+        for (uint32_t r0 = 0u; r0 < world; ++r0) {
+            const int64_t s = all_obs[static_cast<size_t>(r0) * 2u + 0u];
+            const int64_t e = all_obs[static_cast<size_t>(r0) * 2u + 1u];
+            if (!(s < ref_cycle && ref_cycle <= e)) out_missed = true;
+            if (e < min_rel) min_rel = e;
+            if (e > max_rel) max_rel = e;
+        }
+        out_skew_us = static_cast<double>(max_rel - min_rel) / kCyclesPerUs;
+    };
 
     auto fill_balanced_routes = [&](uint32_t T_use, uint32_t seed_off) {
         std::vector<int64_t> h_idx(static_cast<size_t>(Tmax) * kP, -1);
@@ -486,7 +720,8 @@ int main(int argc, char** argv) {
     ACL_CHECK(aclrtCreateEvent(&ev_s));
     ACL_CHECK(aclrtCreateEvent(&ev_e));
 
-    auto run_one_round = [&](uint32_t ep, uint32_t T_use, bool sentinel_x1, double* ev_us_out) {
+    auto run_one_round = [&](uint32_t ep, uint32_t T_use, bool sentinel_x1, bool use_clock_align_round,
+                             double* ev_us_out, double* skew_us_out = nullptr, bool* missed_out = nullptr) {
         run.epoch = ep;
         run.shape.num_tokens = T_use;
         if (T_use == 0u) {
@@ -507,6 +742,11 @@ int main(int argc, char** argv) {
         ACL_CHECK(aclrtSynchronizeStream(stream));
         coord.barrier();
 
+        int64_t ref_cycle = 0;
+        if (use_clock_align_round) {
+            schedule_clock_release(ref_cycle);
+        }
+
         struct { void* run_ptr; } args{d_run};
         aclrtLaunchKernelAttr kattr{};
         kattr.id = ACL_RT_LAUNCH_KERNEL_ATTR_TIMEOUT;
@@ -519,6 +759,13 @@ int main(int argc, char** argv) {
         float ms = 0.0f;
         ACL_CHECK(aclrtEventElapsedTime(&ms, ev_s, ev_e));
         if (ev_us_out) *ev_us_out = static_cast<double>(ms) * 1000.0;
+        if (use_clock_align_round) {
+            double sk = 0.0;
+            bool missed = false;
+            check_clock_release_skew(ref_cycle, sk, missed);
+            if (skew_us_out) *skew_us_out = sk;
+            if (missed_out) *missed_out = missed;
+        }
         coord.barrier();
     };
 
@@ -528,7 +775,7 @@ int main(int argc, char** argv) {
     const uint32_t epochs[3] = {7u, 12u, 19u};
     for (uint32_t ri = 0u; ri < 3u; ++ri) {
         fill_balanced_routes(verify_T, ri * 3u);
-        run_one_round(epochs[ri], verify_T, /*sentinel_x1=*/true, nullptr);
+        run_one_round(epochs[ri], verify_T, /*sentinel_x1=*/true, /*use_clock_align_round=*/false, nullptr);
 
         uint32_t h_dend = 0u, h_nblocks = 0u, h_rr = 0u;
         ACL_CHECK(aclrtMemcpy(&h_dend, 4, static_cast<uint8_t*>(d_ws) + run.regions.d_end.offset, 4, ACL_MEMCPY_DEVICE_TO_HOST));
@@ -598,8 +845,9 @@ int main(int argc, char** argv) {
     }
     const uint32_t total_err = coord.reduce_sum_u32(local_err);
     if (rank == 0u) {
-        std::printf("[MULTIRANK-VERIFY] world=%u N_D=%u E=%u rounds=3 empty_last_rank=1 total_err=%u -> %s\n",
-                    world, N_D, E, total_err, total_err == 0u ? "PASS" : "FAIL");
+        std::printf("[MULTIRANK-VERIFY] world=%u N_D=%u E=%u mte_mode=%s rounds=3 empty_last_rank=1 total_err=%u -> %s\n",
+                    world, N_D, E, use_direct_pull ? "direct" : "push",
+                    total_err, total_err == 0u ? "PASS" : "FAIL");
         std::fflush(stdout);
     }
     if (total_err != 0u) {
@@ -607,29 +855,51 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // Calibrate inter-rank device clocks once before performance sweep
+    calibrate_clocks();
+
     // === TEST 3: Multi-rank performance sweep T in {64, 128, 256} (balanced routing) ===
     const uint32_t t_list[] = {64u, 128u, 256u};
     uint32_t ep = 100u;
     for (uint32_t T_use : t_list) {
         if (T_use > Tmax) continue;
         fill_balanced_routes(T_use, 0u);
-        for (uint32_t w = 0u; w < 5u; ++w) run_one_round(ep++, T_use, false, nullptr);
+        for (uint32_t w = 0u; w < 5u; ++w) run_one_round(ep++, T_use, false, false, nullptr);
         constexpr uint32_t kIters = 20u;
         std::vector<double> max_rank_us;
+        std::vector<double> mean_rank_us;
         max_rank_us.reserve(kIters);
+        mean_rank_us.reserve(kIters);
+        double max_skew_us = 0.0;
+        uint32_t missed_deadlines = 0u;
         for (uint32_t it = 0u; it < kIters; ++it) {
             double us = 0.0;
-            run_one_round(ep++, T_use, false, &us);
-            double mx = coord.reduce_max(us);
-            if (rank == 0u) max_rank_us.push_back(mx);
+            double sk = 0.0;
+            bool missed = false;
+            run_one_round(ep++, T_use, false, enable_clock_align, &us, &sk, &missed);
+            const double mx = coord.reduce_max(us);
+            const double avg = coord.reduce_sum_double(us) / static_cast<double>(world);
+            if (rank == 0u) {
+                max_rank_us.push_back(mx);
+                mean_rank_us.push_back(avg);
+                if (sk > max_skew_us) max_skew_us = sk;
+                if (missed) ++missed_deadlines;
+            }
         }
         if (rank == 0u) {
             std::sort(max_rank_us.begin(), max_rank_us.end());
-            double sum = 0.0;
-            for (double v : max_rank_us) sum += v;
-            std::printf("[MULTIRANK-BENCH] world=%u N_D=%u T=%u P=%u E=%u F=%u warmup=5 iters=%u max_rank_mean=%.2f p50=%.2f p95=%.2f us\n",
-                        world, N_D, T_use, kP, E, kF, kIters,
-                        sum / kIters, max_rank_us[kIters / 2], max_rank_us[static_cast<size_t>(kIters * 0.95)]);
+            std::sort(mean_rank_us.begin(), mean_rank_us.end());
+            double sum_max = 0.0, sum_mean = 0.0;
+            for (double v : max_rank_us) sum_max += v;
+            for (double v : mean_rank_us) sum_mean += v;
+            std::printf(
+                "[MULTIRANK-BENCH] world=%u N_D=%u T=%u P=%u E=%u F=%u mte=%s clock_align=%u "
+                "warmup=5 iters=%u max_rank_mean=%.2f p50=%.2f p95=%.2f mean_rank_p50=%.2f "
+                "max_skew=%.2f missed=%u us\n",
+                world, N_D, T_use, kP, E, kF, use_direct_pull ? "direct" : "push",
+                enable_clock_align ? 1u : 0u, kIters,
+                sum_max / kIters, max_rank_us[kIters / 2], max_rank_us[static_cast<size_t>(kIters * 0.95)],
+                mean_rank_us[kIters / 2], max_skew_us, missed_deadlines);
             std::fflush(stdout);
         }
     }
@@ -652,6 +922,11 @@ int main(int argc, char** argv) {
         ACL_CHECK(aclrtSynchronizeStream(stream));
         coord.barrier();
 
+        int64_t ref_cycle = 0;
+        if (enable_clock_align) {
+            schedule_clock_release(ref_cycle);
+        }
+
         struct { void* r; void* t; uint32_t c; } targs{d_run, d_trace, lane_cap};
         aclrtLaunchKernelAttr kattr{};
         kattr.id = ACL_RT_LAUNCH_KERNEL_ATTR_TIMEOUT;
@@ -659,13 +934,20 @@ int main(int argc, char** argv) {
         aclrtLaunchKernelCfg kcfg{&kattr, 1u};
         ACL_CHECK(aclrtLaunchKernelWithHostArgs(traced_func, block_dim, stream, &kcfg, &targs, sizeof(targs), nullptr, 0));
         ACL_CHECK(aclrtSynchronizeStream(stream));
+        double trace_skew_us = 0.0;
+        bool trace_missed = false;
+        if (enable_clock_align) {
+            check_clock_release_skew(ref_cycle, trace_skew_us, trace_missed);
+        }
         coord.barrier();
 
         if (rank == 0u) {
             std::vector<uint64_t> h_trace(tbytes / sizeof(uint64_t), 0u);
             ACL_CHECK(aclrtMemcpy(h_trace.data(), tbytes, d_trace, tbytes, ACL_MEMCPY_DEVICE_TO_HOST));
             const auto tsum = summarize_dispatch_trace(h_trace.data(), N_D, lane_cap);
-            std::printf("[MULTIRANK-TRACE] world=%u N_D=%u T=%u rank=0\n", world, N_D, T_use);
+            std::printf("[MULTIRANK-TRACE] world=%u N_D=%u T=%u mte=%s clock_align=%u skew=%.2f us rank=0\n",
+                        world, N_D, T_use, use_direct_pull ? "direct" : "push",
+                        enable_clock_align ? 1u : 0u, trace_skew_us);
             print_dispatch_trace_summary(tsum);
             std::fflush(stdout);
         }
@@ -677,8 +959,10 @@ int main(int argc, char** argv) {
     ACL_CHECK(aclrtFree(d_run));
     ACL_CHECK(aclrtFree(d_w));
     ACL_CHECK(aclrtFree(d_idx));
-    ACL_CHECK(aclrtFree(d_sf));
-    ACL_CHECK(aclrtFree(d_x));
+    ACL_CHECK(aclrtFree(d_clock_release));
+    ACL_CHECK(aclrtFree(d_clock_samples));
+    ACL_CHECK(aclrtFree(d_sym_offsets));
+    ACL_CHECK(aclrtFree(d_sym));
     if (d_ch) ACL_CHECK(aclrtFree(d_ch));
     ACL_CHECK(aclrtDestroyStream(stream));
     coord.barrier();

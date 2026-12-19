@@ -1,108 +1,159 @@
-# ② FP4 权重展开 · 从预处理权重到 GM 中的 FP8 片
+# ② FP4 权重展开 · 固定 3+3 双权重池主动预展开
 
-[总设计与 GM 信号表](README.md) · v1 · W 池负责人
+[总设计与 GM 信号表](README.md) · v2 定稿对齐版（基线 `origin/codex/megamoe-pooled-dev@651d025`，`MM-001`~`MM-016` + Stage 0 `common.hpp`） · W 池负责人
 
-唯一直接对接方为 [GMM](03-gmm.md)。G 管理槽位和读者，W 管理每一代权重内容及就绪信号。
+直接对接 [GMM](03-gmm.md)，并读取 [Dispatch](01-dispatch.md) 发布的 `ExpertBlockCount` 以跳过已确认为 0 行的空专家。
 
-## 交付边界
+## 1. 交付边界与核心机制（`MM-008`/`MM-016`）
 
-W 接受本 rank routed 专家的某一层请求，读已预处理的 FP4 NZ，向 GM 写出保持同一元素顺序的 FP8 NZ。W 不读 token、路由或输出，不向特定 AIC 的 L1 写入，不修改 scale。共享专家的 FP8 权重由 G 直接读取。
+> **合入与分支迁移约束**：本分支旧提交 `17070d9` 基于已废弃的 v1 动态 `Req` 协议与私有 `contract.hpp`，禁止直接合入 `codex/megamoe-pooled-dev`。Stage 0 公共头文件 `deep_gemm/include/deep_gemm/megamoe_pooled/common.hpp` 已在公共分支落地（`19c7d2c` / `651d025`）。W 模块需基于最新 `codex/megamoe-pooled-dev` 复用内部已验证的 K128 FP4→FP8 UB 展开内核，按下方 v2 协议以单 TU 头文件内联方式实现 `run_weights_pool` 并进入阶段 1 合入（见 [README §6、§7](README.md)）。
 
-| Req.layer | 整层 K | 整层 N | 样例的 WReady 数量 | 样例有效写出量 |
-|---|---:|---:|---:|---:|
-| 1，GMM1 | H | 2I | 9 × 20 | 22.5 MiB |
-| 2，GMM2 | I | H | 10 × 9 | 11.25 MiB |
+v2 取消原 v1 的“G 临时写 `Req[u]` → W 被动接单 → 按片发 `WReady[u,n,k]` + `WDone[u]`”模式。W 池与 G 池遵守固定静态约定：
 
-两层分别请求、发布和回收。收到 W1 请求只展开 W1。某一时刻有几个专家驻留以及是否同时存在不同层请求由 G 和容量 U 决定。
+1. **固定 6 个物理权重槽（W1/W2 独立分池）**：
+   - `W1Pool[0..2]`：3 槽专供 GMM1，每槽固定 `2 × I × H` 字节（样例 `H=5120, I=2304` 下 22.5 MiB × 3 = 67.5 MiB）；
+   - `W2Pool[0..2]`：3 槽专供 GMM2，每槽固定 `I × H` 字节（样例下 11.25 MiB × 3 = 33.75 MiB）；合计 101.25 MiB。
+2. **启动即按本地专家号递增主动预展开**：共享专家权重为预处理 FP8，不经过 W 池、不占 3+3 槽（由 G 直读并最先算）。算子启动后，W 池不等路由到达、不等 G 下单，直接按本地 routed 专家号 `e = 0, 1, ..., L-1` 映射 `slot = weight_slot(e) = e % 3`、`round = weight_round(e) = 1 + e / 3`，先将前 `min(3, L)` 个专家预填进 `W1Pool` 和 `W2Pool`（内部调度优先保证当前急需的 W1 不被 W2 饿死）。
+3. **整专家消费完才换槽**：专家 `e` 填入后一直驻留，直到 G 确认该专家全部行块消费完毕并发布 `W1Free[slot] = round` 或 `W2Free[slot] = round`，W 才覆写该槽填充专家 `e + 3`（下一轮 `round + 1`）。
+4. **整槽就绪与正交并发**：公共分支 `651d025` 已取消按 `K256` 行流式放行（原 A1 方案），初版与终版统一采用**整槽就绪**。G 池 AIC 看到整槽信号后沿 `N512` 列并发消费；W 池多核沿 **`K`（行）维按最小物理分形 `K32`（32 行）均分切分**并遍历各 `N512` 列块（16 核下 GMM1 严格 `320` 行/核，GMM2 为 `160/128` 行/核，全员满载且与 `MM-016` 正交并行定义一致）。
 
-## GM 数据与数值
+| 权重池 | 整层 K（行） | 整层 N（列） | `N/512` 列数 | `K/32` 条带数 | 槽数 | 单槽字节（样例 `H=5120, I=2304`） |
+|---|---:|---:|---:|---:|---:|---:|
+| `W1Pool[3]`（GMM1） | `H`（5120） | `2I`（4608） | 9 | 160（16 核均分 10 条 = 320 行/核） | 3 | `2 × I × H` = 22.5 MiB |
+| `W2Pool[3]`（GMM2） | `I`（2304） | `H`（5120） | 10 | 72（16 核分 5/4 条 = 160/128 行/核） | 3 | `I × H` = 11.25 MiB |
 
-| 对象 | 物理次序和访问权 |
-|---|---|
-| `Req[u]` | G 写、W 读。epoch、h、layer、expert、count、blocks[B]。W 可校验名单，不跟踪对应行块槽的生命周期 |
-| `W4[layer,expert]` | 外部只读。按 uint8 解释打包字节，物理视图 [N/512,K/32,512,16] |
-| `W8[u]` | W 写、G 读。E4M3FN[N/512,K/32,512,32]，每个 u 按最大层字节数寻址 |
-| `WSF[layer,expert]` | 由 G 直接读取 int16[N/512,K/64,512]，W 不产生第二份 scale |
+## 2. GM 数据与数值约定
 
-以片 n、片内通道 c 和 K 方向元素 d 为例，输入索引是 `[n,d/32,c,(d%32)/2]`，偶 d 取低四位，奇 d 取高四位。输出索引是 `[n,d/32,c,d%32]`，除法取整。GMM1 的 gate/up 排列已由预处理完成，展开保持原序。
+| 对象 | 物理次序、步长与访问权 | `common.hpp` 接口 |
+|---|---|---|
+| `W4[layer, expert]` | 外部只读，按 `uint8` 解释打包字节，物理视图 `[N/512, K/32, 512, 16]` | `run.w4_l1`、`run.w4_l2`、`w4_l1_expert_byte_offset`、`w4_l2_expert_byte_offset` |
+| `W1Pool[slot]` / `W2Pool[slot]` | W 写、G 读，`E4M3FN[N/512, K/32, 512, 32]`，片 `(n, k)` 相对槽基址 64 位偏移恒为 `(n × K + 256 × k) × 512`（128 KiB 连续） | `regions.w1_pool`、`regions.w2_pool`、`w1_pool_slice_byte_offset`、`w2_pool_slice_byte_offset`、`weight_tile_byte_offset` |
+| `WSF[layer, expert]` | 由 G 直接读取 `int16[N/512, K/64, 512]`，W 不读写也不产生第二份 scale | `run.wsf_l1`、`run.wsf_l2`（W 不访问） |
+| `ExpertBlockCount[e]` | D 写、G/W 只读，128 B 隔离 `ExpertBlockCountSlot{count, ready_epoch}` | `regions.expert_block_count`、`expert_count_slot_ptr` |
+| `W1Ready[3]` / `W2Ready[3]` | W 唯一写、G 读，128 B 隔离 `SignalSlot`，值域为 `round = 1 + e / 3` | `regions.w1_ready`、`regions.w2_ready`、`signal_ptr` |
+| `W1Free[3]` / `W2Free[3]` | G 唯一写、W 读，128 B 隔离 `SignalSlot`，值域为 `round = 1 + e / 3` | `regions.w1_free`、`regions.w2_free`、`signal_ptr` |
+| `WEnd` | W 唯一写、入口读，128 B 隔离 `SignalSlot`，值为 `run.epoch` | `regions.w_end`、`signal_ptr` |
+| `Error[5]` / `Abort[5]` / `LocalStop` / `PeerAbort[R]` | 128 B 隔离，W 池固定 `PoolId::kWeights`（1）；仅 W 池唯一发布者写 `Error[1]`/`Abort[1]`/`LocalStop` | `poll_any_stop`、`publish_pool_error` |
 
-四位编码 v 对应的 FP8 输出字节是 `((v & 8) << 4) | ((v & 7) << 2)`，其值为 E2M1 数值除以 64。外部预处理已给普通权重 scale 指数加 6，特殊值 255 保留。两端均不得再次补偿。验收包含正负零及全部 16 种编码。
+以片 `n`、片内通道 `c` 和 `K` 方向元素 `d` 为例，输入索引为 `[n, d/32, c, (d%32)/2]`（偶 `d` 取低 4 位、奇 `d` 取高 4 位），输出索引为 `[n, d/32, c, d%32]`。GMM1 的 gate/up 排列已由预处理完成，展开保持原序。
 
-## 请求、分片发布和回收
+4 位编码 `v` 对应的 FP8 输出字节为 `((v & 8) << 4) | ((v & 7) << 2)`（E2M1 数值除以 64）。外部预处理已给普通权重 scale 指数加 6，特殊值 255 保留；W 与 G 均不得再次补偿。验收覆盖正负零及全部 16 种编码（256 种打包字节）。
 
-1. 每个 u 从 h=1 开始。观察 `ReqReady[u]=h` 后读取 Req，核对 epoch、h、本地专家范围、layer 和 1≤count≤B。无效请求报告错误，不发布伪造的就绪信号。
-2. `WReady[u,n,k]=h` 对应该片 512 通道、K 方向 `[256k,256(k+1))`，即 W8 的第二维 `[8k,8k+8)`。此范围全部写入且对 G 可见后才能发布。允许不同片乱序完成。G 可以在其他片未完成时读取已就绪片。
-3. 一片若有多个写者，由 W 负责确认**所有贡献均已到齐**。例如按 K320 分工时，第二个 K256 片跨越 K320 边界。只写到 K320 时该片仍不可读。内部参与人数不出现在 G 的等待条件里。
-4. 本层全部有效片已发布且本代无在途写后，发布 `WDone[u]=h`。即使 G 暂未读取，W 也能处理其他请求。G 观察到 WDone 且最后一个读者完成后发布 WFree。下一次覆盖只接受经过 G 归还并重新发布的 `ReqReady[u]=h+1`。
-5. 收到 ReqEnd 后按 last_h 逐槽核对 WDone。未使用的槽无需等待。所有请求均已完成才发布 WEnd。没有请求的 epoch 也要响应结束。
+## 3. 发布、复用门铃、空专家与退出协议（`MM-001`/`MM-002`/`MM-005`/`MM-006`/`MM-015`）
 
-## 独立验收
+所有跨池信号按 **128 B 隔离步长**（`kSignalStrideBytes = 128`），统一调用 `sync.hpp` 原语：发布前汇合 `PIPE_MTE3 -> PIPE_S` + `DSB_DDR` + `asc_store_dev`（`release_signal_after_mte3` / `release_signal_after_pipe_s`）；接收方通过 `acquire_signal_eq`（`asc_load_dev == expected` + `DSB_DDR`）精确观察代次。禁止普通指针赋值 + `dcci` 或裸 `volatile` 轮询。
 
-由 G 的模拟端发同专家两行块的 W1 请求，打乱权重片完成顺序，逐字节对照所有 W8。扣住一个跨界分片，检查对应 WReady 和 WDone 均未提前出现。再令 U=1，延迟第二个读者，确认归还前 W8 不变。复用该槽处理 W2，检查 G 只消费 W2 的有效范围，旧 W1 片的信号不生效。
+1. **统一整槽就绪发布**：单槽内专家 `e` 的全部 `(n, k)` 片由 W 池多核并发写完、所有 worker 排空 `PIPE_MTE3 -> PIPE_S` 并在池内汇合后，由单一发布者（`local_id == 0`）发布 1 个整槽信号 `W1Ready[slot] = round`（或 `W2Ready[slot] = round`）。全池固定 12 个 128 B 权重槽信号，无按 `K256` 行细粒度信号。
+2. **发布后允许访问集合与门铃规则（`MM-015`）**：发布第 `round` 轮就绪信号前，W 必须结束全部 worker 对该槽 `W1Pool[slot]` / `W2Pool[slot]` 的写入和在途搬运；发布后严禁再读写该槽权重或重发旧信号，**仅允许只读轮询对应的 `W1Free[slot]` / `W2Free[slot]` 门铃**。只有观察到 `W1Free[slot] == round`（或 `W2Free[slot] == round`）后，才允许覆写该槽填充专家 `e + 3`（下一轮 `round + 1`）。
+3. **空专家 1:1 乒乓锁步规则（需与 G 联合确认闭环，见审查项 `W-V2-C3`）**：
+   - W 对任意轮次 `round > 1` 必须先等到 `WFree[slot] == round - 1`；
+   - 开始处理专家 `e` 前，由协调者（`local_id == 0`）采样一次 `ExpertBlockCount[e]`（`acquire_signal_eq(&slot->ready_epoch, epoch)` 后以 `DeviceMemOps::load32(&slot->count)` 读 `count`）并向全池广播“展开或跳过”决策，保证池内所有 worker 视图一致；
+   - 若已确认 `ready_epoch == epoch && count == 0`（无论 `e >= 3` 或尚未开工的 `e < 3`），W 跳过 FP4→FP8 数据搬运，直接发布 `WReady[slot] = round`；否则执行全槽展开、池内汇合后再发布 `WReady[slot] = round`；
+   - **关键不变量**：G 即使观察到 `ExpertBlockCount[e] == 0`，也**必须先等到 `WReady[slot] == round` 再发布 `WFree[slot] = round`**，绝不能跳过等 `WReady` 直接连续写 `WFree[slot] = round` 与 `round + 1`，否则在 `acquire_signal_eq` 精确相等语义下会覆盖旧轮释放信号导致死锁，或与在途 MTE3 写发生竞争。
+4. **正常退出**：当 `e + 3 >= L` 时该槽不再覆写，W 不等待最后一批专家的 `W1Free`/`W2Free`。全部 `L` 个本地 routed 专家的 W1 与 W2 均已发布 `WReady`、全池 worker 写入排空并汇合后，由 `local_id == 0` 发布 `WEnd = epoch`。若防御性遇到 `L == 0`（当前 `validate_shape` 拒绝 `num_experts == 0`，见 `W-V2-C6`），直接汇合并发布 `WEnd = epoch`。
+5. **异常与中止**：所有 `WFree` 等待点、池内汇合等待点及任务切片间隔均检查停止信号（`poll_any_stop(run)` 覆盖 `LocalStop`、`Abort[5]`、`PeerAbort[R]`）。命中异常或外部中止后，各 worker 立即停领新任务、排空自身已发 MTE2/MTE3、不发布伪造的 `WReady` 或 `WEnd`；错误明细写入私有槽后由唯一发布者（`local_id == 0`）调用 `publish_pool_error` 写 `Error[1]` 并发布 `Abort[1] = epoch` 与 `LocalStop = epoch`。
 
-## 独立设计 Review（2026-12-18）
+## 4. 模块内部详细设计（v2 适配方案）
 
-初次评审基线为公共分支 `b461f58`；已检查远端更新 `ee7263b`，并同步公共评审提交 `2a1a7f1`；公共分支已有 Dispatch/SwiGLU 评审及方案细化汇总。已阅读总体及五份子设计，并核对现有 `vf_cast_fp4_to_fp8_scaled`、`transform_weights_for_mega_moe` 和 AIV 权重流水。
+### 4.1 代码落位、调用入口与资源边界
 
-评审事项按影响范围分别维护：
+- **目录、编译与头文件约束（沿用旧版 DeepGEMM 单 TU 头文件内联经验，收口 `W-V2-C7`）**：遵守 `README.md` §6.2 与 §7.1，W 模块实现位于 `deep_gemm/include/deep_gemm/megamoe_pooled/weights/`，唯一公共依赖为 `#include <deep_gemm/megamoe_pooled/common.hpp>`，采用 **单 TU header-only `inline __aicore__` 编译形态**（与仓库既有 `deep_gemm/include/deep_gemm/mega_moe.hpp` 保持一致，不走多 `.rel.o` 跨翻译单元链接），不保留旧 `deep_gemm/pooled/weights/contract.hpp` 等私有协议副本，不使用设备侧静态可变全局变量。
+- **标准池入口与低成本传参（收口 `W-V2-C7`）**：实现 `entry.hpp` 声明的 `inline __aicore__ void run_weights_pool(const RunConfig& run, uint32_t local_id, uint32_t pool_size)`（与 GMM/Combine 的单 TU 内联实现对齐，可直接接入 `dispatch_pooled_kernel`），同时提供 `__gm__ const RunConfig*` 重载入口；设备侧进入后仅显式标量读取本池所需的 `epoch`、`shape`、`w4_l1`/`w4_l2` 与相关 `RegionEntry` 字段到轻量局部计划结构（约 160 B），避免 2 KiB 栈拷贝与 CCE 禁止从 `__gm__` lvalue 聚合拷贝的限制。不假定物理 AIC/AIV 核号、固定起始核号或同 locality domain（`make_pool_map` 分配下 W 的 16 个 AIV 可能横跨 domain 0 与 domain 1）。
+- **Host 启动校验口径（收口 `W-V2-C2`）**：`validate_run_config_status` 补齐 `w4_l1`/`w4_l2` 非空及 128 B 对齐校验；`validate_pool_map` 增加 `uint32_t required_pool_mask` 参数——全五池运行默认要求 `D/W/G/S/C` 全部 `>= 1`，阶段 1 单模块测试仅要求被测池及启用的 Mock 池 `>= 1`。
+- **默认配置与通用性**：沿用用户指定的 **16 个 W AIV core、K128 双缓冲流水** 为开发与联调配置，同时支持 `1 <= pool_size <= 64` 任意配置（覆盖 `1, 3, 7, 16` 等非整除核数），保留 K64/K256 对照模板路径。
+- **片上资源**：W 仅使用 AIV 向量与搬运资源，不占用 AIC、L1、L0A/B/C。每核 UB 数据暂存固定 192 KiB（`<= 256 KiB`），内部 PipeEvent ID 完全模块私有。
 
-- **跨模块交互**：公共开发分支 [待确定项/02-weights.md](待确定项/02-weights.md)，包含公共 ABI/PoolMap、紧排信号及 GM 可见性、WDone 后访问集合、Error/Abort 绑定四项，供项目负责人及 G/W、其他池共同确认。当前均为待确认建议，不擅自修改公共接口。
-- **W 模块内部**：[02-weights-待确认.md](02-weights-待确认.md)，包含资源配置、调度、UB/流水、缓存提示、模拟端和验证/计时问题，在权重开发分支内部闭环。
+### 4.2 W 池私有状态区 `w_private`（待 Stage 0 头文件补齐，见 `W-V2-C1`）
 
-Req 名单的逻辑块含义、W1/W2 有效范围、精确代次比较、scale 不重复补偿、shared/空专家/尾块等已由 v1 明确，作为实现约束继续遵守，不列为重新开放的接口选择。模拟 G 的通过不能代替真实五池联调，当前首轮单卡检查失败亦已保留在内部验证记录中。
+因 `README.md` §7.2 严禁设备侧可变全局变量，且 W 池多核需跨 locality domain 完成槽级汇合、空专家决策广播、首错上报与 `WEnd` 退出汇合，W 池必须在 `RegionTable` 中拥有独立私有区 `w_private`（由 `PoolPrivateSizes::w_private_bytes` 声明，归入 `local_signal_zero` 每轮清零范围，128 B 对齐）：
 
-## 模块内部详细设计
+| 子区域 | 尺寸与隔离 | 写方 → 读方 | 用途 |
+|---|---|---|---|
+| `CoordinatorSlot` | 1 × 128 B | `local_id == 0` → 全体 W worker | 发布当前激活任务槽单字命令 `(step_seq, layer, expert, skip_flag, stop_flag)`，保证全池同步推进且空专家跳过决策一致 |
+| `WorkerDoneSlot[pool_size]` | `pool_size` × 128 B | worker `i` → `local_id == 0` | worker `i` 完成本步所有子片并 `PIPE_MTE3 -> PIPE_S` 排空后写 `done_step = step_seq`；最终退出前写 `exit_epoch = epoch` |
+| `WorkerErrorSlot[pool_size]` | `pool_size` × 128 B | worker `i` → `local_id == 0` | worker `i` 发现异常/超时时先写 `code, obj_kind, obj_id, expected, observed`，再以 `release_signal_after_pipe_s` 写 `err_epoch = epoch`；由 `local_id == 0` 汇总首错并唯一调用 `publish_pool_error` |
+| `WorkerTimingSlot[pool_size]`（可选） | `pool_size` × 128 B | worker `i` → Host（单模块微基准） | 仅独立微基准开启，记录 `begin_cycle, end_cycle, expanded_bytes, tiles` |
 
-### 调用与资源
+以 16 个 W worker 计，核心运行期 `w_private` 仅占 `(1 + 2 × 16) × 128 B = 4,224 B`（约 4.1 KiB），即使 64 核满配也仅 `16.1 KiB`，对总 workspace 几乎无开销。
 
-W 池按用户指定，以 **16 个 AIV core、K128 双段流水** 为开发配置。保留池大小参数和 K64/K256 对照路径，联调建议及最终交付以 16 核、K128 为主。初轮独立矩阵中的 32/64 核数据仅作缩放观察。
+### 4.3 跨槽调度顺序与槽内任务切分
 
-提供 W 模块设备 worker 入口，参数为 v1 GM 区域的模块私有视图、池内 worker 序号及池大小。独立 launcher 使用 vector-only kernel；集成时由 PoolMap 映射后调用同一 worker，不假定 AIC 编号、配对 subblock、W 池起始核号或固定 W 核数。测试入口不改动现有算子的 Host API、GMM、SwiGLU 或 Combine。
+1. **全池协作单槽推进**：由于公共信号已统一为整槽 `W1Ready[slot]` / `W2Ready[slot]`，全体 `pool_size` 个 W worker 集中协作完成当前优先级最高的 1 个待填槽，最短化单槽首就绪延迟并保持池内汇合结构简单。
+2. **槽优先级调度（协调者 `local_id == 0` 决策）**：
+   - 维护 6 条逻辑轨：`W1[0..2]` 与 `W2[0..2]`，每条轨记录下一个待填专家 `next_e`（初值 `slot`，每次推进 `+3`，直到 `next_e >= L`）。
+   - 一条轨处于“可填（runnable）”状态的条件：`round == 1`（直接可填），或 `round > 1` 且已观察到 `WFree[slot] == round - 1`（`acquire_signal_eq`）。若观察到 `free_val > round - 1`（且非 0），立即上报 `ErrorCode::kGenerationError`。
+   - **选槽策略**：在全部可填轨中，按 **`(next_e ASC, layer ASC)`** 选取最小键值的轨。
+     - 启动 `L = 6` 时的初始序列为 `(e=0, W1) → (e=0, W2) → (e=1, W1) → (e=1, W2) → (e=2, W1) → (e=2, W2)`：确保 `W1[0]` 最先就绪、`W2[0]` 紧随其后掩盖在 G1(e=0) 与 SwiGLU(e=0) 窗口内，且同一专家绝不发生 W2 饿死 W1；
+     - 稳态回绕时，较早专家的 W2（`e2 < e1`）优先于更晚专家的 W1（`e1`），促使早专家尽快结束 G2 并释放 `Free[s]` / `W2Free`；
+     - 若阶段 2 实测（`F = 0` 无 shared 场景）表明先连填 `W1[0], W1[1]` 再填 `W2[0]` 更优，只需调整协调者内部选槽权重，不改任何公共协议。
+   - **等待轮询防总线风暴**：若当前无可填轨（所有未完成轨均在等 `WFree`），由 `local_id == 0` 以退避间隔（`DeviceMemOps::backoff(64)`）轮询 6 条未完成轨的 `WFree`、各 worker 私有错误槽与 `poll_any_stop(run)`；其余 `pool_size - 1` 个 worker 仅带退避轮询 `CoordinatorSlot` 单字（并低频兜底检查 `LocalStop`），避免 EP64 下 16 核并发轮询 `1 + 5 + 64 = 70` 个无缓存 GM 信号造成总线拥塞。
+3. **槽内任务切分（按 `K` 行维以 `K32` 条带均分，完全对齐 `MM-016` 正交并行）**：
+   - 权重矩阵逻辑形状为 `B[K, N]`，物理布局为 `W4[N/512, K/32, 512, 16]` 与 `WPool[N/512, K/32, 512, 32]`，`K/32` 为物理连续内维，每条 `K32`（32 行 × 512 列 = 16,384 元素）在 `W4` 中占 `8 KiB`、在 `WPool` 中占 `16 KiB`（均为 128 B / 32 B 对齐，且满足 `vf_cast_fp4_to_fp8_scaled` 对 2048 元素整除的静态约束）。
+   - 因为 v2（`651d025`）取消了逐片 `K256` 放行并统一为整槽 `W1Ready`/`W2Ready`，沿 `K` 维按 `K32` 切分不再存在跨 `K256` 边界的多写者同步问题。
+   - **统一分配公式（适用任意 `1 <= pool_size <= 64` 与任意合法 `H/I`）**：
+     - 设当前层 `total_k32 = K / 32`（GMM1 为 `5120 / 32 = 160`，GMM2 为 `2304 / 32 = 72`）；
+     - Worker `local_id` 沿 `K`（行）维领取连续 `K32` 条带区间 `[k32_begin, k32_end)`：
+       - `k32_begin = (total_k32 × local_id) / pool_size`
+       - `k32_end   = (total_k32 × (local_id + 1)) / pool_size`
+     - 每个 worker 遍历全部列块 `n = 0 .. N/512 - 1`，在每个列块 `n` 内连续搬运并展开 `[k32_begin, k32_end)` 共 `k32_count = k32_end - k32_begin` 条 `K32`；当 `k32_count == 0`（如极小 shape 下 `total_k32 < pool_size`）时，该 worker 直接写 `done_step = step_seq` 参与汇合。
 
-W 仅占用 AIV 计算/搬运资源；不占用 AIC，也不为自身分配 L1、L0A/B/C。每个 W worker 的 UB 数据暂存为 192 KiB，局部事件独占；展开结果写回 GM 后由 G 自行加载，片上空间不跨池共享。
+   | 层（样例 `H=5120, I=2304`，16 AIV） | 权重 `[K, N]` | `K/32` 条带数 | 16 核沿 `K` 维分配 | 每列块 `n` 连续搬运量 | 均衡度 |
+   |---|---:|---:|---|---|---|
+   | **GMM1**（占总流量 2/3） | `5120 × 4608`（9 列） | `160` | **每核严格 `10 × K32` = 320 行** | 读 `80 KiB` / 写 `160 KiB`（× 9 列） | **1.000×（绝对均分）** |
+   | **GMM2**（占总流量 1/3） | `2304 × 5120`（10 列） | `72` | **8 核 `5 × K32`（160 行）+ 8 核 `4 × K32`（128 行）** | 读 `32~40 KiB` / 写 `64~80 KiB`（× 10 列） | **1.111×（16 核满载，0 闲置）** |
 
-模块私有 scratch 按 U×池大小分配，保存各 worker 已接收/已完成的 h 和本代进度；该区域不向 G 暴露。公共 Req/W8/WReady/WDone/WFree 的布局保持总设计原样。一次调用内 scratch、W4 和公共表保持有效，W8 始终按最大层字节数作槽步长。
+   > 注：GMM2 `2304 / 16 = 144` 行不是 32 的倍数，无法在 `K32` 分形 `[512, 32]` 内部拆成 16 行（最内维拆半会破坏 32 B MTE3 对齐并产生相邻写伪共享），因此 `K32` 是沿 `K` 维切分的最小物理合法粒度。
 
-### 任务所有权与负载
+### 4.4 寻址公式与跨列连续双缓冲流水（v2 性能升级点）
 
-一项工作对应 `(u,h,n,k)` 的完整 N512×K256，共 65,536 B 输入和 131,072 B 输出。当前层有 `n_count×k_count` 项，将二维坐标展平。池内 worker 按自身序号与池大小分配这些等长任务，同一公共片只有一个写者，后续可在不改公共接口的条件下替换内部领取方式。
+设当前任务 `(layer, expert, slot, round)`，`K = (layer == 1) ? H : I`，`N = (layer == 1) ? 2 * I : H`，`n_count = N / 512`。对于列块 `n ∈ [0, n_count)` 与起始条带 `k32 ∈ [k32_begin, k32_end)`，64 位源/目标偏移全部通过 `common.hpp` 的 `K32` 偏移函数计算（不手算步长）：
+- 源偏移：`w4_expert_base + (n × K + 32 × k32) × 256`（由 `layout.hpp` 提供 `w4_k32_slice_byte_offset(n, k32, K)`，单条 `K32` 为 `8 KiB`）；
+- 目标偏移：`slot × slot_bytes + (n × K + 32 × k32) × 512`（由 `layout.hpp` 提供 `w_pool_k32_slice_byte_offset(slot, n, k32, K, slot_bytes)`，单条 `K32` 为 `16 KiB`；当 `k32 = 8 × k_blk` 时与 `w_pool_slice_byte_offset` 恒等）。
 
-跨槽轮询采用可推进的轮转方式，不等待 ReqEnd 才接单，也不等待 WFree 才处理其他槽。每个 worker 对每代 Req 只建立一次内部快照；完成自己全部任务后发布私有完成记录。唯一的本代收尾者汇合全池记录，再发布 WDone。发布 WDone 之前，所有参与者均已停止访问旧代请求及载荷。U=1、池大小=1、任务数小于池大小均有正常路径，无工作 worker 也参与完成确认。
+**从 v1 到 v2 的关键流水升级**：
+- 在 v1 中，每展开 1 个 `K256` 片都必须 `PIPE_MTE3 -> PIPE_S` + `DSB_DDR` 并写一次 GM `WReady[u,n,k]`，片间无法重叠且全层产生 180/90 次 GM 同步与标量写；
+- 在 v2 中，整槽仅在末尾发 1 次 `WReady[slot] = round`，因此每个 worker 可在自己的 `n ∈ [0, n_count)` × `k32 ∈ [k32_begin, k32_end)` 序列上运行**跨 chunk 与跨列块连续双缓冲流水（`buf = step & 1`）**：
+  - 将每列块内的 `k32_count` 条 `K32` 贪心拆分为连续 chunk，每 chunk 为 `c ∈ [1, kMaxChunkK32]` 条 `K32`（`c × 8 KiB` 读、`c × 16 KiB` 写），调用编译期特化的 `vf_cast_fp4_to_fp8_scaled<c * 512 * 32>` 零余数展开；
+  - **默认 192 KiB 安全上限配置（`kMaxChunkK32 = 4`，即最大 `K128`）**：分配 `packed[0..1]`（各 `32 KiB`）与 `expanded[0..1]`（各 `64 KiB`），总计 `192 KiB <= 256 KiB`：
+    - GMM1（16 核，每列 `10 × K32` = 320 行）：拆为 `K128 + K128 + K64`（3 步/列，共 27 步/核）；
+    - GMM2（16 核，每列 `5` 或 `4 × K32`）：拆为 `K128 + K32`（2 步/列）或 `K128`（1 步/列）；
+  - **可选 240 KiB 对照配置（`kMaxChunkK32 = 5`，即最大 `K160`）**：`packed[0..1]` 各 `40 KiB`、`expanded[0..1]` 各 `80 KiB`（共 `240 KiB`），GMM1 每列刚好 `2 × K160`（18 步/核）、GMM2 每列刚好 `1 × K160` 或 `1 × K128`（10 步/核），搬运次数最少（需实机编译验证剩余 16 KiB UB 足够）；
+  - 环内严格配对 4 组私有事件：`PIPE_MTE2 -> PIPE_V`、`PIPE_V -> PIPE_MTE2`、`PIPE_V -> PIPE_MTE3`、`PIPE_MTE3 -> PIPE_V`，跨列块 `n → n+1` 不断流；
+  - 每隔若干步（如每完成 1 列 `n`）检查一次 `LocalStop` / `CoordinatorSlot.stop_flag` 响应快速中止；
+  - 仅在完成本核全部列块后执行 **1 次** `release_signal_after_mte3(&worker_done[local_id], step_seq)`；`local_id == 0` 汇合全部 `pool_size` 个 worker 后调用 `release_signal_after_pipe_s(w_ready_ptr, round)` 发布整槽就绪信号。
 
-### 片内地址与流水
+| 内部流水候选 | UB 数据量 | 16 核下每列 chunk 划分（GMM1 320 行 / GMM2 160,128 行） | 定位 |
+|---|---:|---|---|
+| 连续双缓冲 `max=K128`（默认） | `2 × (32 + 64) = 192 KiB` | GMM1: `128+128+64`；GMM2: `128+32` / `128` | 默认开发与交付配置，沿用已验证 192 KiB UB 预算 |
+| 连续双缓冲 `max=K160`（对照） | `2 × (40 + 80) = 240 KiB` | GMM1: `160+160`；GMM2: `160` / `128` | 搬运次数最少对照候选，需实机核对 UB 余量 |
+| 连续双缓冲 `max=K64`（对照） | `2 × (16 + 32) = 96 KiB` | GMM1: `5 × 64`；GMM2: `64+64+32` / `64+64` | 小 UB 占用对照候选 |
 
-设层 K 为 H 或 I，`K32=K/32`，输出槽步长 `slot_bytes=2×I×H`。某专家、某层的源基址由视图给出，源专家步长为 `N×K/2` 字节。
+缓存模式按 `MM-004` 与协议解耦：初版沿用已验证的 `NOTALLOC_KEEP`（读只读 `W4`）与 `NORMAL_FIRST_VICTIM`（写 `W1Pool`/`W2Pool`），端到端跑通后再与 G 联合做 L2 命中率消融实验。
 
-```text
-src_byte = src_layer + expert*(N*K/2) + (n*K32 + 8*k)*512*16
-dst_byte = W8 + u*slot_bytes + (n*K32 + 8*k)*512*32
-ready_word = WReady + (u*n_capacity + n)*k_capacity + k
-```
+## 5. 分阶段独立验证与联调计划（对齐 `README.md` §6）
 
-搬运片以 K32 条带为边界，保持 `[K/32,512,Kminor]` 的顺序。K128 的输入/输出分别为 32/64 KiB；K64 分别为 16/32 KiB。K256 就绪只在本片全部搬出 GM 且对消费者可见后发布。scale 完全不进入 W 的读写集合，原有 +6 补偿不会重复应用。
+1. **阶段 0 补齐核对**：与 ③ 共同确认 `w_private`、Host 校验补漏、`w4` 偏移辅助函数及空专家锁步规则后，合入并运行 `tests/megamoe_pooled/test_common_layout.cpp`。
+2. **阶段 1（W 单模块独立验收，落位 `tests/megamoe_pooled/`）**：
+   - CPU 合约测试：校验 `w4`/`W1Pool`/`W2Pool` 64 位偏移、256 种打包字节展开（含正负零）与 `L = 1, 2, 3, 6, 7` 轮次映射；
+   - NPU 单卡独立测试（通过 `dispatch_pooled_kernel` + `mock_gmm_pool` + 静态 `ExpertBlockCount` 快照）：
+     - 覆盖 `L = 1`、`L = 6`（2 轮复用）、`L = 7`（非 3 的倍数）与全部 256 种字节，逐字节校验 `W1Pool` 和 `W2Pool` 输出且源 `W4` 未改写；
+     - 覆盖 `pool_size ∈ {1, 3, 7, 16}` 及跨 domain `PoolMap` 映射；
+     - 模拟 G 延迟释放 `W1Free[0]`、`W2Free[1]`，验证 W 绝不提前覆写专家 `0`/`1`，同时其余已释放槽可独立推进至专家 `3`/`4`/`5`；
+     - 注入前 3 位（如 `e = 0, 1`）、后 3 位（如 `e = 3, 4`）及连续同槽（`e = 0` 且 `e = 3`）的 0 行空专家，核对代次严格单调、1:1 锁步不死锁、正常发 `WEnd`；
+     - 在等待 `W1Free`/`W2Free` 与展开中途分别注入本地 `Abort` 与对端 `PeerAbort`，验证立即排空退出、不伪造 `WReady`/`WEnd`；注入非法 `WFree` 跳代验证唯一发布者写 `Error[1]` 与 `Abort[1]`；
+     - 性能微基准记录全 6 专家（`303.75 MiB`）与单对 W1/W2（`50.625 MiB`）固定地址/轮转工作集耗时，明确区分模块设备时间与完整算子端到端耗时，不设置 240 µs 单模块门槛。
+3. **阶段 2（单卡 `W + G + S` 实核串联）**：验证跨 domain 多 AIV 写入 → worker 0 汇合发布 `W1Ready`/`W2Ready` → 32 AIC 并发 `MTE2` 消费 → `AIC(MTE2 -> PIPE_S)` 读退役发 `W1Free`/`W2Free` 的真机跨引擎可见性，覆盖 `L = 6/7` 槽轮转与空专家。
 
-| 内部候选 | UB 数据量 | 本次比较目的 |
-|---|---:|---|
-| 单缓冲 K256 | 64+128=192 KiB | 串行搬入、展开、搬出基线 |
-| 双缓冲 K128 | 2×(32+64)=192 KiB | 比较搬运与展开重叠收益，完成两片再发布 |
-| 多级 K64 | 每级 16+32=48 KiB | 比较更小搬运片的开销与重叠，不预设收益 |
+## 6. 历史基线说明（v1 阶段记录，不作为 v2 验收证据）
 
-目标沿用仓库 A5/dav-3510、256 KiB UB 的定义，实际可用资源与编译选项需以目标编译证据确认。所有事件 ID、UB 暂存和任务记录属于 W 内部；不能拿其他模块的事件或 UB 地址同步。
+本分支早先提交 `17070d9` 在旧 v1 动态 `Req` 协议下完成了 16 AIV / K128 离线构建、单卡 69 项模拟检查及 270 片（1×W1 + 1×W2，50.625 MiB）微基准采集（K128 固定地址均值 `177.40865 µs`，四工作集轮转 `179.64075 µs`），详见 [v1 验证与性能报告](results/02-weights-20261218.md)。
 
-### 发布、回收与终止
+该报告仅作为 **FP4→FP8 K128 UB 展开内核本身的计算与搬运基线参考**，不代表 v2 3+3 固定池协议、`common.hpp` 集成或真实 G/AIC 联调已通过。
 
-WReady 的先决条件是对应载荷的 GM 写完成，而非仅发出了 MTE3。WDone 的先决条件是所有有效片已发布、所有 worker 的旧代访问结束。WFree 仍由 G 唯一写入，W 绝不帮 G 归还。未观察到 h+1 的有效请求时，不覆盖上一代 W8；下一代请求的前置条件仍为 WFree=h。
+## 7. v2 接口对齐审查结论索引
 
-ReqEnd 仅关闭任务集合，W 依 last_h 等待本模块确实已完成的最终请求；空调用可以直接响应结束。各轮询点响应 Abort；观察到错误或 Abort 后停止领新任务，不补发信号伪造成功，记录首错并完成自身已发搬运的收尾。公共 Error 的具体二进制适配等待③统一定义，独立测试结果明确标记此集成边界。
+按公共分支 `origin/codex/megamoe-pooled-dev@651d025`（含 Stage 0 公共头文件）完成全量核对后，**v2 主架构（固定 3+3 权重池 + W 主动预展开 + 整槽就绪 + 整专家释放）无大架构分歧**；全部 8 项跨模块补齐项（`W-V2-C1`~`W-V2-C8`）均已收敛为确定的低成本落地口径（其中 `W-V2-C2` 与 `W-V2-C7` 已按旧版 DeepGEMM 单 TU 头文件内联、`__gm__ const RunConfig*` 传参及 `required_pool_mask` 校验口径收口），详单见 [02-weights-待确认.md](02-weights-待确认.md)。开工前由 ③ 协同落地的首要三项为：
 
-## 独立验证与性能记录要求
-
-CPU 检查原始 Req 序列化、64 位地址计算、W1/W2 不同有效范围及全部 256 种打包字节。NPU 按字节验证展开，覆盖所有编码、正负零、不同专家、池大小变化、多槽并发及 K 方向最后搬运片；模拟 G 验证逐片可见、乱序、延迟消费者、U=1 连续 W1/W2 和多 epoch。
-
-样例单专家 W1/W2 的输入加输出流量分别为 33.75/16.875 MiB，两层共 50.625 MiB；六个专家各展开一遍共 303.75 MiB，尚未计信号及描述符。这是流量估算，不是实测带宽。两个行块共用同一请求时只展开一次，不因读者数量重复展开。
-
-性能测试分别记录地址复用的热工作集、超过名义 L2 容量的轮转工作集，未采集缓存命中率时不得宣称完全冷缓存。每组注明 Shape、专家/层请求数、W 池大小、流水版本、预热次数、正式轮次、计时边界、原始周期和统计量。纯展开 device-body 时间、包含 Ready/Done 的模块时间以及真实五池端到端时间分别标识；本模块微基准不冒充完整 MegaMoE 性能。
-
-## 本轮验证与选型
-
-以 16 个 W AIV、K128 为指定开发配置。三种分片各通过 69 项独立检查，初轮缩放矩阵和固定 16 核复验均已完成；K128 第二轮固定地址均值 177.40865 µs、四工作集轮转 179.64075 µs。工作量是两个层请求共 270 片，含 Ready/Done 与调度收尾，不能当作完整算子耗时。未设置 240 µs 门槛。完整环境、统计、失败记录与联调限制见 [验证与性能报告](results/02-weights-20261218.md)，运行方式见 [独立测试说明](../../../tests/pooled_weights/README.md)。
+1. **`W-V2-C1`（必改补漏）**：在 Stage 0 `RegionTable` / `PoolPrivateSizes`（`local_signal_zero` 内）补齐 W 池私有区 `w_private`（16 核约 `4.1 KiB`）；
+2. **`W-V2-C3`（必改防死锁）**：在 `03-gmm.md` 与 `方案细化待定文档.md` 统一锁定空专家 1:1 乒乓规则——G 对空专家也必须先等 `WReady[slot] == round` 再发 `WFree[slot] = round`；
+3. **`W-V2-C2` / `W-V2-C7`（已按旧版经验收口）**：`entry.hpp` 补齐 `w4_l1`/`w4_l2` 非空对齐校验与 `required_pool_mask` 参数，池入口采用单 TU 头文件 `inline __aicore__` 并传 `__gm__ const RunConfig*`。

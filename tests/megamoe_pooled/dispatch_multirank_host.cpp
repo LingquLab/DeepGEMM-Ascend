@@ -769,7 +769,7 @@ int main(int argc, char** argv) {
         }
         d_sym = txr.d_sym;
         peer_sym = txr.peer_sym;
-        run.flags |= kFlagTileXRFastWqe;
+        run.flags |= kFlagTileXRFastWqe | kFlagUrmaPeerMemMeta;
     } else {
         ACL_CHECK(aclrtMalloc(&d_sym, static_cast<size_t>(sym_total_bytes), ACL_MEM_MALLOC_HUGE_FIRST));
         owns_d_sym_alloc = true;

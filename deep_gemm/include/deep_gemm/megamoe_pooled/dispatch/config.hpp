@@ -33,12 +33,56 @@ inline constexpr uint32_t kFlagEnableTrace = 1u << 1;
 // DispatchTileXRChannel carrying a pre-packed peer_cache for SIMT 2-Row/4-SGE Fast-WQE.
 inline constexpr uint32_t kFlagTileXRFastWqe = 1u << 2;
 
+// Optional RunConfig::flags bit 3: URMA channels have UBMEM peer-mem accessible via
+// the peer's kAbortControl(kD) remote_reg_base, allowing SIMT asc_stcg Stage 1+2a
+// metadata/counts while payload uses URMA Fast-WQE (matches 391685e).
+inline constexpr uint32_t kFlagUrmaPeerMemMeta = 1u << 3;
+
 inline constexpr uint64_t kDispatchTileXRFastMagic = 0x4447465751453034ULL;  // "DGFWQE04"
+inline constexpr uint32_t kSimtWarpSize = 32u;
 inline constexpr uint32_t kDispatchSimtMetaThreads = 512u;
 inline constexpr uint32_t kDispatchSimtWqeThreads = 256u;
+inline constexpr uint32_t kDispatchSimtEmitThreads = kBlockM;
+inline constexpr uint32_t kDispatchSimtPeerThreads = kMaxRanks;
+inline constexpr uint32_t kMaxFastExperts = 4096u;
 inline constexpr uint32_t kFastWqeMaxBatchBbs = 64u;
 inline constexpr uint32_t kFastWqeMaxRanges = 32u;
 inline constexpr uint32_t kFastWqeMaxLocalExperts = 16u;
+inline constexpr uint32_t kFastWqeLanesPerJob = 16u;
+inline constexpr uint32_t kFastWqeWordsPerBb = 8u;
+inline constexpr uint32_t kFastWqeFirstWaveMergeJobs = 3u;
+inline constexpr uint32_t kUbAlignBytes = 64u;
+inline constexpr uint32_t kMteAlignBytes = 32u;
+inline constexpr uint32_t kCtrlSlotCountOff = 64u;
+inline constexpr uint32_t kCtrlSlotEpochOff = 72u;
+inline constexpr uint32_t kCtrlSlotAbortOff = 80u;
+inline constexpr uint32_t kStopPollMask = 7u;
+inline constexpr uint32_t kSimtWaitStopMask = 15u;
+inline constexpr uint32_t kDefaultBackoffCycles = 16u;
+
+inline constexpr uint32_t kPeerFlagOwned = 1u << 0;
+inline constexpr uint32_t kPeerFlagDirectPull = 1u << 1;
+inline constexpr uint32_t kPeerFlagPushPayload = 1u << 2;
+inline constexpr uint32_t kPeerFlagUsesQp = 1u << 3;
+inline constexpr uint32_t kPeerFlagPeerMemMeta = 1u << 4;
+inline constexpr uint32_t kPeerFlagSelf = 1u << 5;
+
+// UB-resident per-peer channel descriptor (64 B), initialized once via SIMT VF to eliminate
+// all linear CommChannelDesc GM scans on hot paths.
+struct alignas(64) UbPeerInfo {
+    uint64_t remote_active_base;    // remote d_recv_inbox base for UBMEM/MTE asc_stcg (0 if QP-only)
+    uint64_t remote_active_offset;  // raw ch->remote_active_offset (for URMA Fast-WQE)
+    uint64_t direct_pull_x_base;    // peer input_x base if kPeerFlagDirectPull, else 0
+    uint64_t direct_pull_sf_base;   // peer input_x_sf base if kPeerFlagDirectPull, else 0
+    uint64_t remote_reg_base;       // raw ch->remote_reg_base (for QP writes)
+    uint32_t backend;
+    uint32_t owner_worker_id;
+    uint32_t ch_idx;                // index in run.comm_channels_ptr (kNone if none)
+    uint32_t flags;                 // bitmask of kPeerFlag*
+    uint32_t abort_ch_idx;          // index of kAbortControl(kD) channel (kNone if none)
+    uint32_t pad;
+};
+static_assert(sizeof(UbPeerInfo) == 64u);
 
 #ifdef __CCE__
 #define DG_DISPATCH_SIMT_CALLEE __simt_callee__ __aicore__
@@ -93,6 +137,10 @@ static_assert(sizeof(DispatchFastWqeRange) == 64u);
 
 __aicore__ inline bool is_tilexr_fast_wqe_enabled(const RunConfig& run) {
     return (run.flags & kFlagTileXRFastWqe) != 0u;
+}
+
+__aicore__ inline bool is_urma_peermem_meta_enabled(const RunConfig& run) {
+    return (run.flags & kFlagUrmaPeerMemMeta) != 0u;
 }
 
 // Pure C++ 2-Row/4-SGE Fast-WQE lane generator (shared by SIMT VF on A5 and Host unit tests).
@@ -247,9 +295,28 @@ DG_DISPATCH_SIMT_CALLEE constexpr uint64_t pack_epoch_count(uint32_t epoch, uint
     return (static_cast<uint64_t>(epoch) << 32u) | static_cast<uint64_t>(count);
 }
 
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t epoch_count_epoch(uint64_t packed) {
+    return static_cast<uint32_t>(packed >> 32u);
+}
+
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t epoch_count_value(uint64_t packed) {
+    return static_cast<uint32_t>(packed & 0xffffffffu);
+}
+
 DG_DISPATCH_SIMT_CALLEE constexpr uint64_t pack_wire_meta_8b(uint32_t token_topk_idx, uint32_t alpha_bits) {
     return (static_cast<uint64_t>(alpha_bits) << 32u) |
            static_cast<uint64_t>(kWireArrivalBit | (token_topk_idx & kWireIdxMask));
+}
+
+DG_DISPATCH_SIMT_CALLEE constexpr void unpack_wire_meta_8b(
+    uint64_t rec, uint32_t& out_token_topk_idx, uint32_t& out_alpha_bits
+) {
+    out_token_topk_idx = static_cast<uint32_t>(rec) & kWireIdxMask;
+    out_alpha_bits = static_cast<uint32_t>(rec >> 32u);
+}
+
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t ceil_div_u32(uint32_t a, uint32_t b) {
+    return (a == 0u) ? 0u : ((a + b - 1u) / b);
 }
 
 }  // namespace simt

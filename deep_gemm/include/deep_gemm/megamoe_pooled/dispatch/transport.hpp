@@ -29,26 +29,122 @@
 
 namespace deep_gemm::megamoe_pooled::dispatch {
 
-// Static non-overlapping UB partition (total ~84 KiB of 256 KiB A5 UB)
-inline constexpr uint32_t kUbWqeQueueBytes = 1024u;     // 16 SQEs x 64 B per queue
-inline constexpr uint32_t kUbWqeDataOff = 0u;           // 4096 B (kMaxDataQueuesPerWorker x 1024 B)
-inline constexpr uint32_t kUbWqeAbortOff = 4096u;       // 1024 B
-static_assert(kMaxDataQueuesPerWorker * kUbWqeQueueBytes <= kUbWqeAbortOff);
-inline constexpr uint32_t kUbRowBufOff = 5120u;         // 2560 B (128 * 20 B)
-inline constexpr uint32_t kUbBlockBufOff = 7680u;       // 128 B
-inline constexpr uint32_t kUbCopyScratchOff = 8192u;    // 4096 B
-inline constexpr uint32_t kUbPullXOff = 12288u;         // 3 * 20480 B = 61440 B
-inline constexpr uint32_t kUbPullXStageBytes = 20480u;  // 4 * 5120 B
-inline constexpr uint32_t kUbPullSfOff = 73728u;        // 3 * 4096 B = 12288 B
+// -----------------------------------------------------------------------------
+// Parameterized UB layout (zero bare numeric offsets; total ~150 KiB <= 256 KiB UB)
+// -----------------------------------------------------------------------------
+
+__aicore__ constexpr uint32_t ub_align(uint32_t bytes, uint32_t align = kUbAlignBytes) {
+    return (bytes + align - 1u) & ~(align - 1u);
+}
+
+inline constexpr uint32_t kWqeBbBytes = 64u;
+inline constexpr uint32_t kUbWqeQueueSqes = 16u;
+inline constexpr uint32_t kUbWqeQueueBytes = kUbWqeQueueSqes * kWqeBbBytes;
+inline constexpr uint32_t kUbCopyScratchBytes = 4096u;
+inline constexpr uint32_t kPullMaxCoalesceRows = 4u;
+inline constexpr uint32_t kPullRowBudgetBytes = 5120u;
+inline constexpr uint32_t kUbPullXStageBytes = kPullMaxCoalesceRows * kPullRowBudgetBytes;
 inline constexpr uint32_t kUbPullSfStageBytes = 4096u;
 inline constexpr uint32_t kNumPullStages = 3u;
+inline constexpr uint32_t kNumFastWqeBufs = 2u;
+inline constexpr uint32_t kFastWqeBufBytes = kFastWqeMaxBatchBbs * kWqeBbBytes;
+inline constexpr uint32_t kUbSendPingPongStages = 2u;
+inline constexpr uint32_t kUbSendStageBytes = 8192u;
+inline constexpr uint32_t kUbSendMaxHiddenBytes = 7168u;
+inline constexpr uint32_t kUbSendMaxSfBytes = kUbSendStageBytes - kUbSendMaxHiddenBytes;
 
-// Disjoint Stage-3 SIMT Fast-WQE UB buffers (143360 .. 157952 B, disjoint from Pull/Send UB)
-inline constexpr uint32_t kUbFastWqeScratchOff = 143360u;    // 4096 B: 64 BBs x 64 B
-inline constexpr uint32_t kUbFastWqeRangesOff = 147456u;     // 2048 B: 32 x 64 B DispatchFastWqeRange
-inline constexpr uint32_t kUbFastWqePeerCacheOff = 149504u;  // 4096 B: 64 x 64 B DispatchTileXRPeerCacheEntry
-inline constexpr uint32_t kUbFastWqePeerPrefOff = 153600u;   // 4352 B: 64 x 17 x 4 B per-peer expert prefixes
-inline constexpr uint32_t kUbDispatchWindowBytes = 158016u;  // 64B-aligned spanning window covering all UB/SIMT regions
+// Persistent regions (valid across Stage 0..4)
+inline constexpr uint32_t kUbWqeDataOff = 0u;
+inline constexpr uint32_t kUbWqeAbortOff =
+    ub_align(kUbWqeDataOff + kMaxDataQueuesPerWorker * kUbWqeQueueBytes);
+inline constexpr uint32_t kUbPeerTableOff =
+    ub_align(kUbWqeAbortOff + kUbWqeQueueBytes);
+inline constexpr uint32_t kUbPeerSummaryOff =
+    ub_align(kUbPeerTableOff + kMaxRanks * static_cast<uint32_t>(sizeof(UbPeerInfo)));
+inline constexpr uint32_t kUbFastWqePeerCacheOff =
+    ub_align(kUbPeerSummaryOff + kUbAlignBytes);
+inline constexpr uint32_t kUbFastWqePeerPrefOff =
+    ub_align(kUbFastWqePeerCacheOff +
+             kMaxRanks * static_cast<uint32_t>(sizeof(DispatchTileXRPeerCacheEntry)));
+inline constexpr uint32_t kUbExpPrefixOff =
+    ub_align(kUbFastWqePeerPrefOff +
+             kMaxRanks * (kFastWqeMaxLocalExperts + 1u) * static_cast<uint32_t>(sizeof(uint32_t)));
+inline constexpr uint32_t kUbSrcPayloadBaseOff =
+    ub_align(kUbExpPrefixOff +
+             kFastWqeMaxLocalExperts * (kMaxRanks + 1u) * static_cast<uint32_t>(sizeof(uint32_t)));
+
+// Stage 3 Emit & Copy scratch (disjoint from persistent tables)
+inline constexpr uint32_t kUbRowSrcOff =
+    ub_align(kUbSrcPayloadBaseOff +
+             kMaxRanks * kFastWqeMaxLocalExperts * static_cast<uint32_t>(sizeof(uint32_t)));
+inline constexpr uint32_t kUbRowTokenOff =
+    ub_align(kUbRowSrcOff + kBlockM * static_cast<uint32_t>(sizeof(uint32_t)));
+inline constexpr uint32_t kUbRowSeqOff =
+    ub_align(kUbRowTokenOff + kBlockM * static_cast<uint32_t>(sizeof(uint32_t)));
+inline constexpr uint32_t kUbRowBufOff =
+    ub_align(kUbRowSeqOff + kBlockM * static_cast<uint32_t>(sizeof(uint32_t)));
+inline constexpr uint32_t kUbBlockBufOff =
+    ub_align(kUbRowBufOff + kBlockM * static_cast<uint32_t>(sizeof(RowDesc)));
+inline constexpr uint32_t kUbCopyScratchOff =
+    ub_align(kUbBlockBufOff + static_cast<uint32_t>(sizeof(BlockDesc)) * 2u);
+inline constexpr uint32_t kUbFastWqeScratchOff =
+    ub_align(kUbCopyScratchOff + kUbCopyScratchBytes);
+inline constexpr uint32_t kUbFastWqeRangesOff =
+    ub_align(kUbFastWqeScratchOff + kNumFastWqeBufs * kFastWqeBufBytes);
+inline constexpr uint32_t kUbPullXOff =
+    ub_align(kUbFastWqeRangesOff +
+             kFastWqeMaxRanges * static_cast<uint32_t>(sizeof(DispatchFastWqeRange)));
+inline constexpr uint32_t kUbPullSfOff =
+    ub_align(kUbPullXOff + kNumPullStages * kUbPullXStageBytes);
+inline constexpr uint32_t kUbSendPingPongOff =
+    ub_align(kUbPullSfOff + kNumPullStages * kUbPullSfStageBytes);
+
+// Stage 1/2a SIMT & fallback scratch aliased over Stage 3 Pull/Send buffers (never concurrent).
+inline constexpr uint32_t kUbStage12BaseOff = kUbPullXOff;
+inline constexpr uint32_t kUbSimtErrOff = kUbStage12BaseOff;
+inline constexpr uint32_t kUbSimtOwnOff = ub_align(kUbSimtErrOff + kUbAlignBytes);
+inline constexpr uint32_t kUbSimtCntOff = ub_align(kUbSimtOwnOff + kMaxFastExperts);
+inline constexpr uint32_t kUbSimtMetaEnd =
+    ub_align(kUbSimtCntOff + kMaxFastExperts * static_cast<uint32_t>(sizeof(uint32_t)));
+
+// Stage 2a non-SIMT fallback scratch (aliased over Stage 3 Pull/Send window).
+inline constexpr uint32_t kUbS2SrcChunk = 512u;
+inline constexpr uint32_t kUbS2SrcOff = kUbStage12BaseOff;
+inline constexpr uint32_t kUbS2MetaCap = 32768u;
+inline constexpr uint32_t kUbS2MetaOff =
+    ub_align(kUbS2SrcOff + kUbS2SrcChunk * static_cast<uint32_t>(sizeof(SrcRouteEntry)));
+inline constexpr uint32_t kUbS2CntCap = 16384u;
+inline constexpr uint32_t kUbS2CntOff = ub_align(kUbS2MetaOff + kUbS2MetaCap);
+inline constexpr uint32_t kUbS2End = ub_align(kUbS2CntOff + kUbS2CntCap);
+
+// Stage 1 compact_rid fallback scratch (aliased over Stage 3 Pull/Send window).
+inline constexpr uint32_t kUbS1MaxTileTp = 1024u;
+inline constexpr uint32_t kUbS1MaxTileTok = 64u;
+inline constexpr uint32_t kUbS1IdxOff = kUbStage12BaseOff;
+inline constexpr uint32_t kUbS1WgtOff =
+    ub_align(kUbS1IdxOff + kUbS1MaxTileTp * static_cast<uint32_t>(sizeof(int64_t)));
+inline constexpr uint32_t kUbS1RetOff =
+    ub_align(kUbS1WgtOff + kUbS1MaxTileTp * static_cast<uint32_t>(sizeof(uint32_t)));
+inline constexpr uint32_t kUbS1ExpOff =
+    ub_align(kUbS1RetOff + kUbS1MaxTileTp * static_cast<uint32_t>(sizeof(uint32_t)));
+inline constexpr uint32_t kUbS1CntOff =
+    ub_align(kUbS1ExpOff + kUbS1MaxTileTok * static_cast<uint32_t>(sizeof(uint32_t)));
+inline constexpr uint32_t kUbS1OffOff =
+    ub_align(kUbS1CntOff + kMaxFastExperts * static_cast<uint32_t>(sizeof(uint32_t)));
+inline constexpr uint32_t kUbS1TouchedOff =
+    ub_align(kUbS1OffOff + kMaxFastExperts * static_cast<uint32_t>(sizeof(uint32_t)));
+inline constexpr uint32_t kUbS1RoutesOff =
+    ub_align(kUbS1TouchedOff + kUbS1MaxTileTp * static_cast<uint32_t>(sizeof(uint32_t)));
+inline constexpr uint32_t kUbS1End =
+    ub_align(kUbS1RoutesOff + kUbS1MaxTileTp * static_cast<uint32_t>(sizeof(SrcRouteEntry)));
+
+inline constexpr uint32_t kUbStage3End =
+    ub_align(kUbSendPingPongOff + kUbSendPingPongStages * kUbSendStageBytes);
+inline constexpr uint32_t kUbDispatchWindowBytes =
+    (kUbStage3End > kUbS1End ? (kUbStage3End > kUbS2End ? kUbStage3End : kUbS2End)
+                             : (kUbS1End > kUbS2End ? kUbS1End : kUbS2End));
+static_assert(kUbSimtMetaEnd <= kUbDispatchWindowBytes);
+static_assert(kUbDispatchWindowBytes <= UBSizeBytes, "Dispatch UB window exceeds A5 UB capacity");
 
 // 256-thread SIMT VF constructing a batch of 2-Row/4-SGE URMA Fast-WQEs + optional trailing
 // chunk_ready WQE directly in UB (absorbed from 391685e::dispatch_wqe.hpp, generalized to any L <= 16).
@@ -72,20 +168,19 @@ void vf_build_dispatch_fast_wqes(
     uint32_t sq_depth,
     uint64_t token_hi
 ) {
-    constexpr uint32_t kWidth = 16u;
-    const uint32_t lane = static_cast<uint32_t>(threadIdx.x) % kWidth;
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x) % kFastWqeLanesPerJob;
     const uint32_t pref_stride = local_experts + 1u;
     uint32_t range = 0u;
 
-    for (uint32_t i = static_cast<uint32_t>(threadIdx.x) / kWidth; i < jobs;
-         i += kDispatchSimtWqeThreads / kWidth) {
+    for (uint32_t i = static_cast<uint32_t>(threadIdx.x) / kFastWqeLanesPerJob; i < jobs;
+         i += kDispatchSimtWqeThreads / kFastWqeLanesPerJob) {
         while (i >= ranges[range].job_end) ++range;
         auto* r = ranges + range;
         const uint32_t job_in_range = i - r->job_begin;
         const uint32_t row = job_in_range * 2u;
         const bool last = (i + 1u == r->job_end);
         const bool is_ready = last && (r->ready != 0u);
-        if (is_ready && lane >= 8u) continue;
+        if (is_ready && lane >= kFastWqeWordsPerBb) continue;
 
         const uint32_t count = is_ready ? 1u : ((row + 1u < r->rows) ? 4u : 2u);
         uint32_t token_for_sge = 0u;
@@ -105,7 +200,7 @@ void vf_build_dispatch_fast_wqes(
         }
 
         const uint32_t bb = r->bb_begin + row;
-        out[bb * 8u + lane] = build_fast_wqe_word(
+        out[bb * kFastWqeWordsPerBb + lane] = build_fast_wqe_word(
             r, cache + r->peer, job_in_range, lane, head, sq_depth, token_hi,
             hidden, sf_bytes, x_base, sf_base, token_for_sge);
     }
@@ -132,10 +227,10 @@ __aicore__ inline void mte_copy_bytes(
     asc_store_l2_cache_mode store_mode = asc_store_l2_cache_mode::NOTALLOC_CLEAN
 ) {
     auto* ub = ub_base + kUbCopyScratchOff;
-    for (uint64_t off = 0u; off < total_bytes; off += 4096u) {
-        const uint32_t chunk = (total_bytes - off < 4096u)
+    for (uint64_t off = 0u; off < total_bytes; off += kUbCopyScratchBytes) {
+        const uint32_t chunk = (total_bytes - off < kUbCopyScratchBytes)
                                    ? static_cast<uint32_t>(total_bytes - off)
-                                   : 4096u;
+                                   : kUbCopyScratchBytes;
         copy_gm_to_ub(ub, reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(src_addr + off)),
                       1u, chunk, chunk, load_mode);
         pipe_fence<PIPE_MTE2, PIPE_MTE3>(5u);
@@ -148,29 +243,28 @@ __aicore__ inline void mte_copy_bytes(
     asc_sync_data_barrier(DSB_DDR);
 }
 
-// 3-stage UB pipeline copying valid routed rows into X1[s, 0..valid-1, :] and SF1[s, 0..valid-1, :].
-// Automatically coalesces contiguous runs up to K_rows = clamp(20 KiB / H, 1, 4).
-// Supports three row sources seamlessly per src_rank:
-//   1. Local rank (src == r): direct from run.input_x / run.input_x_sf
-//   2. Remote 1-hop kMte DirectPull (remote_ctrl_bytes >= direct_pull_total_bytes):
-//      direct from peer's registered input_x / input_x_sf (0 SendPayloadBatch, 0 RecvInboxWait!)
-//   3. Remote Push Inbox (kTileXrUrma / kUrma / kMte without DirectPull): from local d_recv_inbox
+// True 3-stage asynchronous MTE2 || MTE3 UB pipeline copying valid routed rows into
+// X1[s, 0..valid-1, :] and SF1[s, 0..valid-1, :].
+// Uses O(1) UB peer_table lookup (zero GM channel scans) and overlaps MTE2(k+1) with MTE3(k-1).
+template <typename RowArrPtr>
 __aicore__ inline void mte_copy_routed_block_payload(
     __ubuf__ uint8_t* ub_base,
+    __ubuf__ const UbPeerInfo* peer_table,
     const RunConfig& run,
     const DispatchPrivateLayout& layout,
     uint32_t slot,
     uint32_t valid,
-    const uint32_t* row_src,
-    const uint32_t* row_token,
-    const uint32_t* row_payload_seq,
-    bool push_payload_for_remote
+    RowArrPtr row_src,
+    RowArrPtr row_token,
+    RowArrPtr row_payload_seq
 ) {
     const uint32_t H = run.shape.hidden;
-    const uint32_t Tmax = run.shape.num_max_tokens_per_rank;
+    const uint32_t r = run.shape.rank;
     const uint32_t sf_bytes = static_cast<uint32_t>(sf1_row_bytes(H));
     const uint32_t max_k_rows = (H <= kUbPullXStageBytes) ? (kUbPullXStageBytes / H) : 1u;
-    const uint32_t k_rows = max_k_rows > 4u ? 4u : (max_k_rows == 0u ? 1u : max_k_rows);
+    const uint32_t k_rows = max_k_rows > kPullMaxCoalesceRows
+                                ? kPullMaxCoalesceRows
+                                : (max_k_rows == 0u ? 1u : max_k_rows);
 
     const uint64_t x1_slot_base = run.workspace_base + run.regions.x1.offset + x1_byte_offset(slot, 0u, 0u, H);
     const uint64_t sf1_slot_base =
@@ -178,53 +272,28 @@ __aicore__ inline void mte_copy_routed_block_payload(
     const uint64_t inbox_payload_base =
         run.workspace_base + run.regions.d_recv_inbox.offset + layout.inbox_payload_off;
 
-    // Tiny single-entry cache for remote source resolution (rows in a block are grouped by src_rank).
-    uint32_t cached_src = kNone;
-    bool cached_from_inbox = false;
-    uint64_t cached_x_base = run.input_x;
-    uint64_t cached_sf_base = run.input_x_sf;
-
-    auto resolve_src = [&](uint32_t src) __aicore__ {
-        if (src == cached_src) return;
-        cached_src = src;
-        if (src == run.shape.rank) {
-            cached_from_inbox = false;
-            cached_x_base = run.input_x;
-            cached_sf_base = run.input_x_sf;
-            return;
-        }
-        const auto* ch = find_dispatch_channel(run, CommDirection::kDispatchInput, src);
-        uint64_t rx = 0u, rsf = 0u;
-        if (ch != nullptr && remote_direct_pull_addrs(*ch, Tmax, H, rx, rsf)) {
-            cached_from_inbox = false;
-            cached_x_base = rx;
-            cached_sf_base = rsf;
-            return;
-        }
-        cached_from_inbox = push_payload_for_remote;
-        cached_x_base = run.input_x;
-        cached_sf_base = run.input_x_sf;
-    };
-
-    // Large-H fallback (H > 20 KiB): row-by-row striped copy via mte_copy_bytes.
+    // Large-H fallback (H > kUbPullXStageBytes): row-by-row copy via mte_copy_bytes.
     if (H > kUbPullXStageBytes || sf_bytes > kUbPullSfStageBytes) {
         for (uint32_t m = 0u; m < valid; ++m) {
             const uint32_t src = row_src[m];
-            resolve_src(src);
+            const uint32_t pf = peer_table[src].flags;
+            const bool from_inbox = (pf & kPeerFlagPushPayload) != 0u;
             uint64_t src_x = 0u;
             uint64_t src_sf = 0u;
-            if (cached_from_inbox) {
+            if (from_inbox) {
                 const uint64_t row_off =
                     (static_cast<uint64_t>(src) * layout.recv_payload_rows_per_src + row_payload_seq[m]) *
                     layout.row_payload_stride;
                 src_x = inbox_payload_base + row_off;
                 src_sf = src_x + H;
             } else {
-                src_x = cached_x_base + static_cast<uint64_t>(row_token[m]) * H;
-                src_sf = cached_sf_base + static_cast<uint64_t>(row_token[m]) * sf_bytes;
+                const uint64_t xb = (src == r) ? run.input_x : peer_table[src].direct_pull_x_base;
+                const uint64_t sfb = (src == r) ? run.input_x_sf : peer_table[src].direct_pull_sf_base;
+                src_x = xb + static_cast<uint64_t>(row_token[m]) * H;
+                src_sf = sfb + static_cast<uint64_t>(row_token[m]) * sf_bytes;
             }
-            const auto l2_ld = (src != run.shape.rank) ? asc_load_l2_cache_mode::NOTALLOC_DROP
-                                                       : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+            const auto l2_ld = (src != r) ? asc_load_l2_cache_mode::NOTALLOC_DROP
+                                          : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
             mte_copy_bytes(ub_base, src_x, x1_slot_base + static_cast<uint64_t>(m) * H, H, l2_ld, kWriteThroughShare);
             mte_copy_bytes(ub_base, src_sf, sf1_slot_base + static_cast<uint64_t>(m) * sf_bytes, sf_bytes,
                            l2_ld, kWriteThroughShare);
@@ -232,23 +301,46 @@ __aicore__ inline void mte_copy_routed_block_payload(
         return;
     }
 
-    // 3-stage pipelined MTE2 || MTE3 copy
+    // True 3-stage pipelined MTE2 || MTE3 copy (2 loads in flight before draining oldest MTE3)
     const PipeEvent<PIPE_MTE3, PIPE_MTE2> ev_empty{0u};
     const PipeEvent<PIPE_MTE2, PIPE_MTE3> ev_full{0u};
+    #pragma unroll
     for (uint32_t st = 0u; st < kNumPullStages; ++st) {
         notify<PIPE_MTE3, PIPE_MTE2>(ev_empty, st);
     }
 
-    uint32_t stage = 0u;
+    uint32_t stage_out_m[kNumPullStages]{};
+    uint32_t stage_run_len[kNumPullStages]{};
+    uint32_t issued = 0u;
+    uint32_t drained = 0u;
+
+    auto drain_one = [&]() __aicore__ {
+        const uint32_t dst_st = drained % kNumPullStages;
+        const uint32_t out_m = stage_out_m[dst_st];
+        const uint32_t rlen = stage_run_len[dst_st];
+        auto* ub_x = ub_base + kUbPullXOff + dst_st * kUbPullXStageBytes;
+        auto* ub_sf = ub_base + kUbPullSfOff + dst_st * kUbPullSfStageBytes;
+        const uint32_t x_out_burst = rlen * H;
+        const uint32_t sf_out_burst = rlen * sf_bytes;
+        wait<PIPE_MTE2, PIPE_MTE3>(ev_full, dst_st);
+        copy_ub_to_gm(
+            reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(x1_slot_base + static_cast<uint64_t>(out_m) * H)),
+            ub_x, 1u, x_out_burst, x_out_burst, kWriteThroughShare);
+        copy_ub_to_gm(
+            reinterpret_cast<__gm__ uint8_t*>(
+                static_cast<uintptr_t>(sf1_slot_base + static_cast<uint64_t>(out_m) * sf_bytes)),
+            ub_sf, 1u, sf_out_burst, sf_out_burst, kWriteThroughShare);
+        notify<PIPE_MTE3, PIPE_MTE2>(ev_empty, dst_st);
+        ++drained;
+    };
+
+    const bool sf_aligned = (sf_bytes % kMteAlignBytes == 0u);
     uint32_t m = 0u;
     while (m < valid) {
         const uint32_t src = row_src[m];
-        resolve_src(src);
-        const bool from_inbox = cached_from_inbox;
-
-        // Detect contiguous run up to k_rows from the same source.
-        // For inbox loads with non-32B-aligned sf_bytes (small test H), cap run_len to 1 so nburst=1.
-        const uint32_t eff_k_rows = (from_inbox && (sf_bytes % 32u != 0u)) ? 1u : k_rows;
+        const uint32_t pf = peer_table[src].flags;
+        const bool from_inbox = (pf & kPeerFlagPushPayload) != 0u;
+        const uint32_t eff_k_rows = (from_inbox && !sf_aligned) ? 1u : k_rows;
         uint32_t run_len = 1u;
         while (run_len < eff_k_rows && (m + run_len) < valid && row_src[m + run_len] == src) {
             if (from_inbox) {
@@ -259,12 +351,13 @@ __aicore__ inline void mte_copy_routed_block_payload(
             ++run_len;
         }
 
-        auto* ub_x = ub_base + kUbPullXOff + stage * kUbPullXStageBytes;
-        auto* ub_sf = ub_base + kUbPullSfOff + stage * kUbPullSfStageBytes;
-        const auto l2_ld = (src != run.shape.rank) ? asc_load_l2_cache_mode::NOTALLOC_DROP
-                                                   : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+        const uint32_t in_st = issued % kNumPullStages;
+        auto* ub_x = ub_base + kUbPullXOff + in_st * kUbPullXStageBytes;
+        auto* ub_sf = ub_base + kUbPullSfOff + in_st * kUbPullSfStageBytes;
+        const auto l2_ld = (src != r) ? asc_load_l2_cache_mode::NOTALLOC_DROP
+                                      : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
 
-        wait<PIPE_MTE3, PIPE_MTE2>(ev_empty, stage);
+        wait<PIPE_MTE3, PIPE_MTE2>(ev_empty, in_st);
         if (from_inbox) {
             const uint64_t row0_off =
                 (static_cast<uint64_t>(src) * layout.recv_payload_rows_per_src + row_payload_seq[m]) *
@@ -276,8 +369,10 @@ __aicore__ inline void mte_copy_routed_block_payload(
             copy_gm_to_ub(ub_sf, reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(src_sf0)),
                           run_len, sf_bytes, layout.row_payload_stride, l2_ld);
         } else {
-            const uint64_t src_x0 = cached_x_base + static_cast<uint64_t>(row_token[m]) * H;
-            const uint64_t src_sf0 = cached_sf_base + static_cast<uint64_t>(row_token[m]) * sf_bytes;
+            const uint64_t xb = (src == r) ? run.input_x : peer_table[src].direct_pull_x_base;
+            const uint64_t sfb = (src == r) ? run.input_x_sf : peer_table[src].direct_pull_sf_base;
+            const uint64_t src_x0 = xb + static_cast<uint64_t>(row_token[m]) * H;
+            const uint64_t src_sf0 = sfb + static_cast<uint64_t>(row_token[m]) * sf_bytes;
             const uint32_t x_burst = run_len * H;
             const uint32_t sf_burst = run_len * sf_bytes;
             copy_gm_to_ub(ub_x, reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(src_x0)),
@@ -285,28 +380,25 @@ __aicore__ inline void mte_copy_routed_block_payload(
             copy_gm_to_ub(ub_sf, reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(src_sf0)),
                           1u, sf_burst, sf_burst, l2_ld);
         }
-        notify<PIPE_MTE2, PIPE_MTE3>(ev_full, stage);
-
-        wait<PIPE_MTE2, PIPE_MTE3>(ev_full, stage);
-        const uint32_t x_out_burst = run_len * H;
-        const uint32_t sf_out_burst = run_len * sf_bytes;
-        copy_ub_to_gm(
-            reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(x1_slot_base + static_cast<uint64_t>(m) * H)),
-            ub_x, 1u, x_out_burst, x_out_burst, kWriteThroughShare);
-        copy_ub_to_gm(
-            reinterpret_cast<__gm__ uint8_t*>(
-                static_cast<uintptr_t>(sf1_slot_base + static_cast<uint64_t>(m) * sf_bytes)),
-            ub_sf, 1u, sf_out_burst, sf_out_burst, kWriteThroughShare);
-        notify<PIPE_MTE3, PIPE_MTE2>(ev_empty, stage);
-
+        notify<PIPE_MTE2, PIPE_MTE3>(ev_full, in_st);
+        stage_out_m[in_st] = m;
+        stage_run_len[in_st] = run_len;
+        ++issued;
         m += run_len;
-        stage = (stage + 1u) % kNumPullStages;
+
+        // Overlap MTE2(next) with MTE3(oldest) once kNumPullStages-1 stages are in flight.
+        if (issued - drained >= kNumPullStages - 1u) {
+            drain_one();
+        }
     }
 
+    while (drained < issued) {
+        drain_one();
+    }
+    #pragma unroll
     for (uint32_t st = 0u; st < kNumPullStages; ++st) {
         wait<PIPE_MTE3, PIPE_MTE2>(ev_empty, st);
     }
-    pipe_fence<PIPE_MTE2, PIPE_S>(4u);
     pipe_fence<PIPE_MTE3, PIPE_S>(4u);
     asc_sync_data_barrier(DSB_DDR);
 }
@@ -329,8 +421,9 @@ __aicore__ inline bool completion_span(
 }
 
 struct DispatchQueue {
-    static constexpr uint32_t kBatch = 16u;
-    static constexpr uint32_t kWqeBytes = 64u;
+    static constexpr uint32_t kBatch = kUbWqeQueueSqes;
+    static constexpr uint32_t kWqeBytes = kWqeBbBytes;
+    static constexpr uint32_t kEvFastWqeBase = 6u;
 
     __gm__ TileXR::UDMAInfo* info = nullptr;
     __gm__ TileXR::UDMAWQCtx* sq = nullptr;
@@ -339,6 +432,7 @@ struct DispatchQueue {
     uint64_t peer_cache_gm = 0u;
     uint64_t local_token_hi = 0u;
     bool has_fast_cache = false;
+    bool fast_buf_inflight[kNumFastWqeBufs]{false, false};
     uint32_t head = 0u, committed = 0u, tail = 0u, cq_tail = 0u, posted_cq = 0u, staged = 0u;
     uint32_t error = 0u, qp = 0u, domain = 0u, device = 0u, physical_sq = 0u, physical_cq = 0u;
 
@@ -422,14 +516,32 @@ struct DispatchQueue {
         asc_sync_data_barrier(DSB_UB);
     }
 
+    __aicore__ void wait_fast_buf(uint32_t buf_idx) {
+        if (fast_buf_inflight[buf_idx]) {
+            const PipeEvent<PIPE_MTE3, PIPE_S> ev{kEvFastWqeBase + buf_idx};
+            wait<PIPE_MTE3, PIPE_S>(ev);
+            fast_buf_inflight[buf_idx] = false;
+        }
+    }
+
+    __aicore__ void drain_fast_bufs() {
+        #pragma unroll
+        for (uint32_t b = 0u; b < kNumFastWqeBufs; ++b) {
+            wait_fast_buf(b);
+        }
+    }
+
     __aicore__ void flush_fast_wqe_bbs(
-        __ubuf__ uint8_t* fast_scratch, uint32_t bb_count, uint32_t new_completions, bool commit_doorbell
+        __ubuf__ uint8_t* fast_scratch, uint32_t buf_idx, uint32_t bb_count,
+        uint32_t new_completions, bool commit_doorbell
     ) {
         if (bb_count == 0u || error != 0u || sq == nullptr) return;
-        // Flush any legacy scalar-staged WQEs first so head ordering is strictly preserved.
         if (staged > 0u) flush();
         asc_sync_data_barrier(DSB_UB);
-        pipe_fence<PIPE_S, PIPE_MTE3>(6u);
+        const PipeEvent<PIPE_S, PIPE_MTE3> ev_rdy{kEvFastWqeBase + buf_idx};
+        const PipeEvent<PIPE_MTE3, PIPE_S> ev_done{kEvFastWqeBase + buf_idx};
+        notify<PIPE_S, PIPE_MTE3>(ev_rdy);
+        wait<PIPE_S, PIPE_MTE3>(ev_rdy);
         const uint32_t start = head & (sq->depth - 1u);
         const uint32_t first = (bb_count < (sq->depth - start)) ? bb_count : (sq->depth - start);
         asc_copy_ub2gm_align(
@@ -441,8 +553,8 @@ struct DispatchQueue {
                 reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(sq->bufAddr)),
                 fast_scratch + first * kWqeBytes, 1u, bytes, kWriteThroughShare, bytes, bytes);
         }
-        pipe_fence<PIPE_MTE3, PIPE_S>(6u);
-        asc_sync_data_barrier(DSB_DDR);
+        notify<PIPE_MTE3, PIPE_S>(ev_done);
+        fast_buf_inflight[buf_idx] = true;
         head += bb_count;
         posted_cq += new_completions;
         if (commit_doorbell) {
@@ -452,6 +564,8 @@ struct DispatchQueue {
 
     __aicore__ void commit_pending_doorbell() {
         if (error != 0u || sq == nullptr || head == committed) return;
+        drain_fast_bufs();
+        asc_sync_data_barrier(DSB_DDR);
         TileXR::UDMADeviceQueueState mem;
         mem.Store(sq->headAddr, head);
         mem.Store(sq->wqeCntAddr, posted_cq);
@@ -561,8 +675,10 @@ struct DispatchQueue {
     __aicore__ uint32_t free_sq_bbs() const { return 0u; }
     __aicore__ uint32_t free_cq_slots() const { return 0u; }
     __aicore__ bool bind(const CommChannelDesc&, bool = false) { error = 1u; return false; }
+    __aicore__ void wait_fast_buf(uint32_t) {}
+    __aicore__ void drain_fast_bufs() {}
     __aicore__ void load_peer_cache_to_ub(__ubuf__ DispatchTileXRPeerCacheEntry*, uint32_t) const {}
-    __aicore__ void flush_fast_wqe_bbs(__ubuf__ uint8_t*, uint32_t, uint32_t, bool) {}
+    __aicore__ void flush_fast_wqe_bbs(__ubuf__ uint8_t*, uint32_t, uint32_t, uint32_t, bool) {}
     __aicore__ void commit_pending_doorbell() {}
     __aicore__ bool write(const CommChannelDesc&, uint64_t, uint64_t, uint32_t) {
         error = 1u;

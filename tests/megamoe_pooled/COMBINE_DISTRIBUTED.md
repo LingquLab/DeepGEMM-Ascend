@@ -136,3 +136,7 @@ bash tests/megamoe_pooled/run_combine.sh cpu
 离线检查包含 8/16/24/32/256 rank 的路由与布局、空任务、尾块、epoch、精度和校验器
 反例，以及启动参数、八进程成功标记、失败/超时和进程组收尾。它们不能证明设备
 MTE/URMA 的可见性；真实多机结论必须来自目标环境全部 rank 的本次运行日志。
+
+目前已取得实际 CANN 9.2.0 的设备与 Native Host 编译、链接通过证据，尚未执行
+EP8/EP16 NPU 测试。环境、二进制哈希和编译修正见
+[Combine 验证记录](../../docs/specs/megamoe-pooled/05-combine-validation.md)。

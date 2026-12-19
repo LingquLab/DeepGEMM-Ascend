@@ -64,8 +64,12 @@ Offline implementation is complete: new fixture/launcher CPU tests, fixture
 ASan/UBSan, original Combine/common regressions, shell/Python syntax, and native
 Host syntax with real TileXR headers plus temporary ACL declarations pass.
 The scoped code received simplification, main-agent review and independent
-read-only review with no blocking findings. Target CANN build-only is the next
-validation step after the candidate is committed and pushed; no NPU run is claimed.
+read-only review with no blocking findings. The pushed `858572f` candidate then
+passed actual CANN 9.2.0 device compile/link and native Host compile/link on the
+green `.61` host, after correcting device GM-reference qualification and local
+launch-POD loading. Full evidence is in
+`docs/specs/megamoe-pooled/05-combine-validation.md`; no NPU run is claimed. The
+final delivery also records this validation result.
 
 PR #1's final guide additionally confirms separate SDK source/build/install
 directories, core-SDK-only dependency and per-node RootInfo. Public Host/UDMA

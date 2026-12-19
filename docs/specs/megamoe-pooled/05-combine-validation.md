@@ -252,5 +252,14 @@ and link passed (executable SHA256
 Device compilation reported generic-reference/GM-reference mismatches. The
 follow-up retains GM-qualified descriptor references in address/queue helpers,
 and copies the immutable launch POD into a local object before entering the
-standard const-reference pool API. This preserves the public ABI; target rebuild
-is required to confirm the fix. No kernel was launched by this build-only check.
+standard const-reference pool API. This preserves the public ABI.
+
+The target rebuild of `858572f794863c27131f6e655ab9b2703c9875f4` passed all four
+stages: device compile, device link, native Host compile and native Host link.
+This was the same CANN 9.2.0 environment and matching installed SDK, with source
+at `/home/cyj/DeepGEMM-Ascend-combine-858572f79486`. The device ELF is 60240 bytes,
+SHA256 `440106ccff57711592faa0db9c2fc829673a89fae6f112fbf271194bae80c313`;
+the native Host is 81656 bytes with the executable hash recorded above. Its
+339-file source manifest was verified before building. These are real target
+compiler/linker results, not ACL-stub results. No dependencies were installed,
+and no NPU kernel, EP8/EP16 run, visibility test or performance test was executed.

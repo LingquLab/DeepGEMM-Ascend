@@ -9,6 +9,9 @@ Block、Row、Z、映射和完成信号，不运行其他四个池，也不调�
 power-of-two 的配置。多机时，各机器须使用相同源码、二进制、case 参数和
 bootstrap 地址，机器编号各不相同。
 
+绿区连接、POD3 部署、跨区操作脚本及 EP16 复测步骤见
+[绿区测试交接文档](../../docs/testing/megamoe-pooled-combine-green-zone.md)。
+
 ## 构建
 
 目标为 Ascend A5 / `dav-3510`、CANN 9.3.0、同版本 TileXR 头文件与

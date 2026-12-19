@@ -493,11 +493,7 @@ int main(int argc, char** argv) {
             run.input_x = reinterpret_cast<uint64_t>(d_x);  // F=1 requires non-null input_x
         }
         run.comm_channels_ptr = reinterpret_cast<uint64_t>(channels.data());
-        const bool cfg_ok = validate_dispatch_config(run, /*require_comm_table=*/world > 1u);
-        if (!cfg_ok && rank == 0u) {
-            std::printf("[DIAG r=0] validate_dispatch_config FAILED\n");
-            std::fflush(stdout);
-        }
+        validate_dispatch_config(run, /*require_comm_table=*/world > 1u);
         run.comm_channels_ptr = reinterpret_cast<uint64_t>(d_ch);
         ACL_CHECK(aclrtMemset(static_cast<uint8_t*>(d_ws) + run.regions.local_signal_zero_begin,
                               static_cast<size_t>(run.regions.local_signal_zero_bytes), 0,
@@ -542,7 +538,7 @@ int main(int argc, char** argv) {
             if (rank == 0u) {
                 ErrorRecord er{};
                 ACL_CHECK(aclrtMemcpy(&er, sizeof(er),
-                                      static_cast<uint8_t*>(d_ws) + run.regions.error_record.offset,
+                                      static_cast<uint8_t*>(d_ws) + run.regions.error.offset,
                                       sizeof(er), ACL_MEMCPY_DEVICE_TO_HOST));
                 std::printf("[DIAG r=0 ep=%u] dend=%u rr=%u nblocks=%u err(code=%u kind=%u id=%u exp=%u obs=%u)\n",
                             epochs[ri], h_dend, h_rr, h_nblocks, er.code, er.object_kind, er.object_id, er.expected, er.observed);

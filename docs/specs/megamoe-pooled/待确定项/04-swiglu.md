@@ -68,3 +68,28 @@
 1. **块发现（S 池内闭环去重）**：S 池内部由单一块发现者按逻辑块 `b`（`s = b % B`, `g = 1 + b / B`）用 `asc_load_dev` 轮询 `PlanReady[s] == g`，经 `DSB_DDR` 后读取校验 `Block[s]`，将其拆分为 `A = (kind ? F * I : I) / 256` 个片任务写入 S 池内部任务队列，供池内所有 AIV 并行消费。其余 AIV 不直接轮询 `PlanReady[s]`，从而在 `B=1` 复用时避免慢核误判跨代跳过。
 2. **片计算与发布**：任意 AIV 领取 `(b, s, g, kind, valid, a)` 后，轮询 `asc_load_dev(&GUReady[s, a]) == g` → `DSB_DDR` → 分 tile（如 `TILE_M=32`）解耦流水读 `GU` / 计算 SwiGLU+MXFP8 / 写 `X2` 与 `SF2` → `MTE2` 与 `MTE3` 汇合到 `PIPE_S` → `DSB_DDR` → `asc_store_dev(&ActReady[s, a], g)`。
 3. **块计数与退出**：每个逻辑块最后一片完成时，在 S 池内部原子递增 `completed_blocks`。当发现者观察到 `asc_load_dev(&DEnd) == epoch` 并读取 `nblocks` 后，全池等待 `completed_blocks == nblocks`（`nblocks == 0` 直接通过），汇合并确认无在途访存后，由单一核执行 `DSB_DDR` + `asc_store_dev(&SEnd, epoch)`。
+
+---
+
+## 三、2026-12-19：v2 定稿后补充评审（基线 `59a8eee`）
+
+当前联调依据已更新为 README/04-swiglu 的 v2 定稿和阶段 0 `common.hpp`。上文一、二节的 v1 评审记录仅作历史保留；阶段 1 ④ SwiGLU 代码已按 v2 协议、128 B 隔离信号、固定 `Jmax` 步长和公共原语完成开发，并在 Ascend A5（`dav-3510`）通过全部 6 组功能验收（`3,538,944 B` `X2` + `110,592 B` `SF2` 逐字节对比 0 误差）。
+
+### S-V2-01：④ SwiGLU 池内 `SEnd` 汇合申请 128 B 私有同步槽（建议随 `W-V2-01` 同次 ABI 调整一并合入）
+
+**问题与实测依据。** 当前 `PoolPrivateSizes` / `RegionTable` 已有 G、D、C 的私有区域，且 `W-V2-01`（`59a8eee`）已批准由 ③ 增加 `w_private` 并统一调整公共 ABI。④ SwiGLU（S 池）目前没有私有同步槽，因此收尾阶段只能由 0 号 worker 串行扫描全部已完成块的 `ActReady[s, a]`（例如 `BS=32` 扫 63 个、`BS=1024` 扫 504 个）后再发布 `SEnd = epoch`。
+在 Ascend A5（`dav-3510`，`R=64, L=6, TopK=6, F=1`，`N_S=18` AIV）上的 A/B 实测表明，将收尾改为**各 S-AIV 完成本地切片后对 128 B 私有计数槽执行 1 次 `asc_atomic_add`，最后一个完成核直接发布 `SEnd = epoch`**，能够显著缩短尾延迟：
+
+- **`SEnd` 尾扫描耗时**：从 `8.7 us` 降至 `~0.6 us`（减少约 91%~94%）；
+- **`BS=32`（7 块，2.6 MB）**：端到端耗时从 `29.70 us` 降至 `22.89 us`（`-6.81 us`）；
+- **`BS=1024`（56 块，83.2 MB）**：端到端耗时从 `328.91 us` 降至 `241.89 us`（`-87.02 us`，有效带宽达 `344 GB/s`）。
+
+**建议的公共侧改动（与 `W-V2-01` 方案 A 对称，建议合在同一次 ABI 调整中）：**
+
+1. 在 `PoolPrivateSizes` 中增加 `uint64_t s_private_bytes = 0u;`（默认分配 **128 B**，即 1 个 `SignalSlot`，S 池仅使用前 4 B 作为 `uint32_t` 原子完成计数）；
+2. 在 `RegionTable` 中增加 `RegionEntry s_private;`；
+3. 公共分配器将 `s_private` 放入 `local_signal_zero_range`，由公共 `zero_local_signals` 在每轮启动前统一清零，并纳入现有的容量、对齐与重叠校验单测。
+
+**影响范围与兼容现状。** 本项仅涉及 ④ S 池与 ③ 公共入口/分配器，不新增任何跨模块信号，不改变 `GU`/`Row`/`X2`/`SF2`/`ActReady`/`SEnd` 布局与发布条件，其余四个池无需改动。④ 侧已在 `swiglu_scheduler.hpp` / `swiglu.hpp` 中实现双路径逻辑（`done_counter != nullptr` 走 `O(1)` 原子汇合，`== nullptr` 自动回退到 0 号核 `ActReady` 扫描）；在 ③ 完成 `W-V2-01` 与 `S-V2-01` 的公共 ABI 迁移前，标准三参数入口 `run_swiglu_pool` 继续传 `nullptr`，保持与阶段 0 `common.hpp` 100% 兼容。
+
+涉及方：④ S、③ 公共入口/分配器。状态：待负责人确认，建议与 `W-V2-01` 一并排期合入。

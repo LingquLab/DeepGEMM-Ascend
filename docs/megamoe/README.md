@@ -8,9 +8,9 @@
 
 使用包含本 PR 适配的当前 checkout。`tilexr/main` 是集成目标；PR 尚未合入时，可检出 PR1 源分支 `codex/megamoe-comm-step-align`。所有节点记录并使用相同 DeepGEMM 提交、Host 扩展、JIT 头文件及 Python 包。
 
-- 需要 CANN 9.3、torch/torch_npu、支持 C++20 `<format>` 的编译器，以及 Deep-JIT 的构建依赖。已用 Python 3.12、torch/torch_npu 2.12 和 CANN 9.3 P257 做过功能抽样；版本名相同仍需核对实际加载库。
+- 需要 CANN 9.2.2+（`batched_syrk` 为可选，需 CANN 9.3+ 提供 `aclnnop/aclnn_gemm_syrk.h`）、torch/torch_npu、GCC 12+（自带 C++20 `<format>` 与 `elfutils/libdwfl.h` 编译期兼容层；GCC 13+ 优先使用标准库 `<format>`），以及 Deep-JIT 的构建依赖。已用 Python 3.11/3.12、torch/torch_npu 2.12 以及 CANN 9.2.2 / CANN 9.3 P257 做过功能抽样；版本名相同仍需核对实际加载库。
 - 本仓源码测试使用 `import deep_gemm`；POD wheel 使用 `deep_gemm_pod`，按 POD 指南接入模型，不混用两套包的安装方式。
-- 源码包导入可能需要兼容的 TileLang。原生 `full` 的 DeepEP 独立参考还需要提供 `EPBuffer` 的 DeepEP-Ascend；仅装同名 `deep_ep` 包不代表接口兼容。
+- 源码包导入不再强依赖 TileLang（仅调用 `tf32_hc_prenorm_gemm` 或非 `--skip-baseline` 对比时才需要）。原生 `full` 的 DeepEP 独立参考还需要提供 `EPBuffer` 的 DeepEP-Ascend；仅装同名 `deep_ep` 包不代表接口兼容。
 - TileXR 路径使用 [TileXR main](https://github.com/LingquLab/TileXR/tree/main) 的核心 SDK，不依赖 PR268 或独立 MegaMoE adapter。只需提供安装目录 `--tilexr-install`，JIT 从其 `include/` 读取 Device API；`--tilexr-source` 仅为旧命令兼容保留。当前验证基线为合入 PR279 后的 [main `2fc73dd`](https://github.com/LingquLab/TileXR/commit/2fc73dd7092f50abd35ef29c0dab6368c7768152)。升级 SDK 后重新核对 Host 接口与布局，不能只替换一个动态库。
 
 在任务专属 checkout 中准备开发构建。`develop.sh` 会重建该 checkout 的 `build/` 和 `dist/`：

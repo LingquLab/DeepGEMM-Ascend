@@ -136,6 +136,21 @@ __aicore__ inline PoolPrivateSizes private_sizes(const ShapeConfig& s, uint32_t 
 __aicore__ inline bool contains(uint64_t capacity, uint64_t off, uint64_t bytes) {
     return off <= capacity && bytes <= capacity - off;
 }
+// TileXR getters add a peer-dependent offset to each table base. A null base
+// can therefore produce a non-null result. Check bases before computing entries.
+template <class Info>
+__aicore__ inline bool valid_udma_info(__gm__ const Info* info, uint32_t qp, uint32_t max_qps) {
+    return info && qp < info->qpNum && info->qpNum <= max_qps &&
+        info->sqPtr && info->scqPtr && info->memPtr;
+}
+template <class SQ, class CQ>
+__aicore__ inline bool valid_queue_pair(__gm__ const SQ* sq, __gm__ const CQ* cq, uint32_t depth) {
+    return sq && cq && sq->depth == depth;
+}
+template <class Remote>
+__aicore__ inline bool valid_remote_memory(__gm__ const Remote* remote) {
+    return remote && remote->eidAddr;
+}
 // Logical SQ counters wrap at uint32, while physical indices wrap at depth.
 __aicore__ inline bool completion_span(uint32_t tail, uint32_t committed,
                                       uint32_t entry, uint32_t depth, uint32_t& delta) {
@@ -181,6 +196,12 @@ inline RemoteRegion remote_region(const CommChannelDesc& channel, bool control, 
 
 inline bool overlaps(RemoteRegion a, RemoteRegion b) {
     return a.begin < b.end && b.begin < a.end;
+}
+
+inline bool same_queue(const CommChannelDesc& a, const CommChannelDesc& b) {
+    return a.device_id == b.device_id && a.domain_id == b.domain_id &&
+        a.physical_sq_id == b.physical_sq_id && a.physical_cq_id == b.physical_cq_id &&
+        a.queue_depth == b.queue_depth;
 }
 
 // Initialize a CPU-accessible workspace image after retirement, before the
@@ -281,9 +302,8 @@ inline void validate(const RunConfig& run) {
                     !registered_source(c, run.workspace_base + run.regions.c_send_staging.offset +
                         uint64_t{worker} * kSignalStrideBytes, 4))
                     throw std::invalid_argument("Combine Z/epoch source registration");
-                if (queue && (queue->device_id != c.device_id || queue->domain_id != c.domain_id ||
-                    queue->physical_sq_id != c.physical_sq_id || queue->physical_cq_id != c.physical_cq_id))
-                    throw std::invalid_argument("Combine requires one data QP per Send worker");
+                if (queue && !same_queue(*queue, c))
+                    throw std::invalid_argument("Combine Send data QP or SQ depth mismatch");
                 queue = channel;
             }
         }
@@ -310,11 +330,8 @@ inline void validate(const RunConfig& run) {
         if (abort->backend > static_cast<uint32_t>(CommBackend::kTileXrUrma))
             throw std::invalid_argument("Combine unsupported abort backend");
         if (comm_backend_uses_qp(abort->backend)) {
-            if (abort_queue && (abort_queue->device_id != abort->device_id ||
-                abort_queue->domain_id != abort->domain_id ||
-                abort_queue->physical_sq_id != abort->physical_sq_id ||
-                abort_queue->physical_cq_id != abort->physical_cq_id))
-                throw std::invalid_argument("Combine requires one all-rank abort QP");
+            if (abort_queue && !same_queue(*abort_queue, *abort))
+                throw std::invalid_argument("Combine abort QP or SQ depth mismatch");
             abort_queue = abort;
         }
         for (uint32_t i = 0; i < run.num_comm_channels; ++i) {

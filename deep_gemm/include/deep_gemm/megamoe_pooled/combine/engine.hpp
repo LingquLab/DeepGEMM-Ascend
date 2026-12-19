@@ -31,6 +31,19 @@ struct Engine {
                          obj, expected, observed, io.run.shape.rank, static_cast<uint32_t>(PoolId::kC)});
     }
 
+    // S0 can publish CEnd after another worker's pending step. Once that
+    // worker has no outstanding obligations, S0 alone times out the final
+    // rendezvous. A recheck alone would still race a subsequent CEnd store.
+    __aicore__ Progress on_wait_timeout() {
+        if (id != 0u && (reduced || (notified && releases_done))) {
+            if (!failed && !io.stopped() && io.load(io.run.regions.c_end) == io.run.epoch)
+                return Progress::complete;
+            return Progress::pending;
+        }
+        fail(ErrorCode::kWaitTimeout, ObjectKind::kCommQueue, id, 0, 0);
+        return Progress::pending;
+    }
+
     __aicore__ bool all_private(uint64_t first, uint32_t count) {
         for (uint32_t i = 0; i < count; ++i)
             if (io.private_load(first + i) != io.run.epoch) return false;

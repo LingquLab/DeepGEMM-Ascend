@@ -696,6 +696,40 @@ static void test_peer_channel_index() {
     REQUIRE(!single.get(0, false) && !single.get(0, true));
 }
 
+static void test_udma_guards() {
+    // Exercise the same dereference guards as Queue without the CANN headers.
+    struct Info { uint32_t qpNum; uint64_t sqPtr, scqPtr, memPtr; };
+    constexpr uint32_t limit = 128;
+    Info info{limit, 1, 2, 3};
+    REQUIRE(c::valid_udma_info(&info, limit - 1, limit));
+    REQUIRE(!c::valid_udma_info<Info>(nullptr, 0, limit));
+    REQUIRE(!c::valid_udma_info(&info, limit, limit));
+    for (auto count : {0u, limit + 1u, UINT32_MAX}) {
+        auto bad = info;
+        bad.qpNum = count;
+        REQUIRE(!c::valid_udma_info(&bad, 0, limit));
+    }
+    for (auto base : {&Info::sqPtr, &Info::scqPtr, &Info::memPtr}) {
+        auto bad = info;
+        bad.*base = 0;
+        REQUIRE(!c::valid_udma_info(&bad, 0, limit));
+    }
+
+    struct SQ { uint32_t depth; } sq{16384};
+    struct CQ {} cq;
+    const SQ* no_sq = nullptr;
+    const CQ* no_cq = nullptr;
+    REQUIRE(c::valid_queue_pair(&sq, &cq, sq.depth));
+    REQUIRE(!c::valid_queue_pair(no_sq, &cq, sq.depth));
+    REQUIRE(!c::valid_queue_pair(&sq, no_cq, sq.depth));
+    REQUIRE(!c::valid_queue_pair(&sq, &cq, sq.depth / 2u));
+    struct Remote { uint64_t eidAddr; } remote{0};
+    REQUIRE(!c::valid_remote_memory<Remote>(nullptr));
+    REQUIRE(!c::valid_remote_memory(&remote));
+    remote.eidAddr = 128;
+    REQUIRE(c::valid_remote_memory(&remote));
+}
+
 static void test_launch_validation() {
     World world(3, 1, 3, 0, 1, 6);
     auto run = world.ranks[0]->run;
@@ -711,7 +745,7 @@ static void test_launch_validation() {
             ch.owner_worker_id = worker; ch.peer_rank = peer; ch.explicit_payload_base = 1;
             ch.device_id = ch.domain_id = 0;
             ch.physical_sq_id = ch.physical_cq_id = worker;
-            ch.queue_depth = 16; ch.channel_handle = 128;
+            ch.queue_depth = 16384; ch.channel_handle = 128;
             ch.local_reg_base = run.workspace_base; ch.local_reg_bytes = ch.local_src_bytes = run.workspace_bytes;
             const auto& remote = world.ranks[peer]->run;
             ch.remote_reg_base = remote.workspace_base; ch.remote_reg_bytes = remote.workspace_bytes;
@@ -756,8 +790,20 @@ static void test_launch_validation() {
         change();
         const bool actual = rejected();
         std::copy(valid_channels.begin(), valid_channels.end(), channels.begin());
-        if (actual != must_reject) throw std::runtime_error(std::string("remote region validation: ") + name);
+        if (actual != must_reject) throw std::runtime_error(std::string("channel validation: ") + name);
     };
+    for (size_t peer : {0u, 1u}) {
+        check_channels("data QP aliases disagree on SQ depth", [&] {
+            channels[peer].queue_depth /= 2u;
+        });
+        check_channels("abort QP aliases disagree on SQ depth", [&] {
+            channels[abort_index + peer].queue_depth /= 2u;
+        });
+    }
+    check_channels("MTE peer does not share SQ depth", [&] {
+        channels[1].backend = static_cast<uint32_t>(CommBackend::kMte);
+        channels[1].queue_depth = 0;
+    }, false);
     check_channels("Ready overlaps Return", [&] {
         channels[0].remote_ctrl_offset = channels[0].remote_active_offset;
     });
@@ -929,20 +975,31 @@ static void test_completion_at_timeout_boundary() {
         io.store(rank.run.regions.d_end, 0, rank.run.epoch);
         bool finished = false;
         for (uint32_t iteration = 0; iteration < 20u && !finished; ++iteration) {
-            for (uint32_t i = workers; i > 1u; --i) rank.engines[i - 1u]->step();
+            for (uint32_t i = workers; i > 1u; --i) {
+                auto& observer = *rank.engines[i - 1u];
+                REQUIRE(observer.step() == c::Progress::pending);
+                // A retired worker may reach the deadline just before S0.
+                if (observer.reduced || (observer.notified && observer.releases_done)) {
+                    REQUIRE(observer.on_wait_timeout() == c::Progress::pending);
+                    REQUIRE(!rank.errors[i - 1u].epoch);
+                }
+            }
             const auto result = coordinator.step();
             if (io.load(rank.run.regions.c_end) != rank.run.epoch) continue;
             // Emulate run() crossing its timeout boundary after this step.
             // A completed step must bypass that pending-only failure path.
-            if (result == c::Progress::pending)
-                coordinator.fail(ErrorCode::kWaitTimeout, ObjectKind::kCommQueue, 0, 0, 0);
+            if (result == c::Progress::pending) coordinator.on_wait_timeout();
             coordinator.step();
             REQUIRE(!io.load(rank.run.regions.abort_slots, 4));
             REQUIRE(!io.load(rank.run.regions.peer_abort, 0));
             REQUIRE(!rank.errors[0].epoch);
             REQUIRE(result == c::Progress::complete);
-            for (uint32_t i = 1; i < workers; ++i)
+            for (uint32_t i = 1; i < workers; ++i) {
+                // S0 has just published CEnd between pending and the timeout check.
+                REQUIRE(rank.engines[i]->on_wait_timeout() == c::Progress::complete);
+                REQUIRE(!rank.errors[i].epoch);
                 REQUIRE(rank.engines[i]->step() == c::Progress::complete);
+            }
             finished = true;
         }
         REQUIRE(finished);
@@ -953,11 +1010,24 @@ static void test_completion_at_timeout_boundary() {
     waiting.hold_gdone = 0;
     waiting.progress();
     auto& rank = *waiting.ranks[0];
-    rank.engines[0]->fail(ErrorCode::kWaitTimeout, ObjectKind::kCommQueue, 0, 0, 0);
+    REQUIRE(rank.engines[0]->on_wait_timeout() == c::Progress::pending);
     REQUIRE(rank.engines[0]->step() == c::Progress::stopped);
     REQUIRE(!rank.adapters[0]->load(rank.run.regions.c_end));
     REQUIRE(rank.adapters[0]->load(rank.run.regions.abort_slots, 4) == rank.run.epoch);
     REQUIRE(rank.adapters[0]->load(rank.run.regions.peer_abort, 0) == rank.run.epoch);
+
+    // Non-coordinators still own their deadlines until their work is complete.
+    World active(1, 1, 1, 0, 2, 6);
+    auto& busy = *active.ranks[0];
+    // Send 1 has notified its peers but still owns the final Free of slot 1.
+    busy.engines[1]->data_done = busy.engines[1]->notified = true;
+    for (uint32_t i : {1u, 5u}) {
+        REQUIRE(busy.engines[i]->on_wait_timeout() == c::Progress::pending);
+        REQUIRE(busy.errors[i].code == static_cast<uint32_t>(ErrorCode::kWaitTimeout));
+    }
+    busy.engines[0]->step();
+    REQUIRE(busy.adapters[0]->load(busy.run.regions.abort_slots, 4) == busy.run.epoch);
+    REQUIRE(!busy.adapters[0]->load(busy.run.regions.c_end));
 }
 
 static void test_waits_and_failures() {
@@ -1010,6 +1080,7 @@ int main() {
     test_mixed_mte_and_exit_paths(); std::puts("PASS mixed MTE/URMA rows, backpressure, invalid row and stop during drain");
     test_quiescent_send(); std::puts("PASS quiescent Send, final Free coordination, single-AIV Reduce and Abort");
     test_peer_channel_index(); std::puts("PASS per-Send peer indices, unified abort entry and constant-time lookup");
+    test_udma_guards(); std::puts("PASS UDMA metadata, SQ/CQ, depth and remote EID guards");
     test_launch_validation(); std::puts("PASS C-specific registration, channel and workspace rejection checks");
     test_replay(); std::puts("PASS public-v2 delayed transport replay, single AIV, tails, EP64 and precision");
     test_completion_at_timeout_boundary(); std::puts("PASS CEnd completion at timeout boundary and observer exit");

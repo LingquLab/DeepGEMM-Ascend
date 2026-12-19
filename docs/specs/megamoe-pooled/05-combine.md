@@ -233,6 +233,8 @@ H=5120 时 row_bytes=stride=10240 B，总占用 28672 B（28 KiB）。每个缓�
 
 按 `owner_pool=kC`、`direction=kCombineReturn`、核号和 peer 选择通道。按 `(device_id,domain_id)` 分别校验 D/C 的物理 SQ 集合和 CQ 集合互斥，包括控制队列。通信表中的跨 peer 别名只允许同池同管理者使用。在同一 QP 上切换 peer 时保留该队列的提交和回收进度。
 
+同一物理 QP 的所有 peer 描述符必须声明相同的 `queue_depth`，单位为 64 B 基本块。Host 分别校验数据 QP 和 Abort QP。设备首次绑定和复用时均核对实际 SQ 深度。首次绑定先校验 TileXR 的 QP 数量、索引及 SQ、SCQ、MemInfo 表基址，再获取并检查队列上下文。构造每条 WQE 前检查对应 peer 的内存描述符及 `eidAddr`。检查失败按传输错误处理，禁止推进该请求的提交序号。
+
 每个 Send 核在启动时扫描一次公共通信表，将本核通道存入 `peer_channels[peer].data`；S0 同时存入 `peer_channels[peer].abort`。发送每行以及重试、发布 RankReady 和 PeerAbort 时都通过该索引取描述符，禁止逐行重扫公共通信表。公共表无需按 Row 或 peer 排序，调用期间保持只读有效；新调用重新构建索引。
 
 | 路径 | 选择条件 | 发送流程 |
@@ -394,6 +396,8 @@ C 的本地 GM 信号沿用 [sync.hpp](../../../deep_gemm/include/deep_gemm/mega
 ### 6.5 结束、首错与异常交接
 
 **正常退出**　`DEnd` 到达后，每槽预期完成次数为 `s<nblocks ? 1+floor((nblocks-1-s)/B) : 0`。对使用过的槽，最终 `Free[s]` 必须等于该次数，未使用的槽保持初值 0。唯一发布者核对全部槽已归还、总数等于 `nblocks`、所有 NotifyDone 和 ReduceDone 已到、本地收齐 R 个 RankReady、`T[r]` 行 Y 已写完、C 自身数据与通知队列均已排空。报告某一资源已释放前，该核先结束对它的最后一次访问，此后不再读取已交还的区域。最后复查停止状态，满足全部条件才发布 `CEnd`。
+
+**超时判定**　S0 负责最终汇合超时。其余 Send 核在 NotifyDone 和所属槽位的最终 Free 均完成后、Reduce 核在 ReduceDone 后，只等待本轮 CEnd 或停止信号。此时若到达超时边界，先复查 CEnd，未观察到完成则继续有界等待，不再写入私有超时错误。尚有本核任务的 AIV 仍负责上报超时。
 
 **异常退出**　所有等待点调用 `poll_any_stop(run)` 检查本轮 `local_stop`、各池 Abort 和 PeerAbort。检测到参数或路由非法、容量不足、代次错误、传输失败或超时时，发现核立即停止新提交并上报首错候选。建议每核独写私有错误记录，S0 持续轮询，唯一调用 `publish_pool_error(run, PoolId::kC, …)`，按 MM-005 保留首错，先写 `Error[4]` 再发 `Abort[4]=epoch`。停止状态下继续推进控制通知与在途访问的排空或安全取消，禁止补发成功的 Ready、Free、CEnd。无法证明排空时由 Host 隔离 workspace，本轮 Y 作废。
 

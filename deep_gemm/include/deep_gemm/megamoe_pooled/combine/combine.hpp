@@ -186,11 +186,11 @@ __aicore__ inline void run(const RunConfig& config, uint32_t id, uint32_t worker
         if (result != Progress::pending) return;
         const uint64_t elapsed = DeviceMemOps::now_cycle() - start;
         if (elapsed > kWaitCycles && !stop_at) {
-            engine.fail(ErrorCode::kWaitTimeout, ObjectKind::kCommQueue, id, 0, 0);
+            if (engine.on_wait_timeout() == Progress::complete) return;
             stop_at = elapsed;
         }
-        // An undrainable queue cannot keep the AIV spinning forever. Abort
-        // remains set; Host must quarantine the workspace, never reuse it.
+        // Bound both observer waits and abort drains. Without global
+        // retirement the Host must quarantine the workspace.
         if (stop_at && elapsed - stop_at > kWaitCycles) return;
     }
 }

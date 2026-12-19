@@ -150,6 +150,20 @@ Before the fix the new regression failed with both CEnd and Abort set. This
 change addresses the completion return-value defect; the existing whole-call
 timeout and drain timing policy is unchanged.
 
+P3-01 exercises workers reaching the deadline just before and just after S0
+publishes CEnd. Workers that finished notification and release or finished
+reduction leave the final timeout decision to S0. The replay checks that
+observers record no private timeout and that active workers can still report
+a genuine timeout through S0.
+
+P2-02 and P2-05 cover invalid QP counts and indices, missing table bases,
+null SQ/CQ and remote metadata, missing EIDs, and inconsistent SQ depths on
+data and abort aliases. An MTE peer requires no SQ. A separate temporary CPU
+test used TileXR `f7508411` headers and CPU stubs with ASan/UBSan. It exercised
+`Queue::write` directly and rejected 17 invalid cases across initial binding
+and reuse without advancing the offending request. This test did not ring a
+doorbell or run on the NPU.
+
 Peer-index regression uses the same builder/lookup implementation as DeviceIO
 at R=3/64/256 and single-rank/no-channel startup. It covers arbitrary descriptor
 order, interleaved Dispatch entries, worker ownership, S0-only abort entries,

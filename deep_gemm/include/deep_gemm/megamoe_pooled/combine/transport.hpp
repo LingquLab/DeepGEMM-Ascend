@@ -31,21 +31,28 @@ struct Queue {
         : scratch(reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(ub_offset))) {}
 
     __aicore__ bool bind(const CommChannelDesc& desc) {
+        auto* channel = reinterpret_cast<__gm__ tilexr::TileXRChannel*>(desc.channel_handle);
+        if (!channel || channel->peer != desc.peer_rank) {
+            error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
+        }
         if (sq) {
-            if (domain != desc.domain_id || device != desc.device_id ||
+            if (!valid_queue_pair(sq, cq, desc.queue_depth) ||
+                channel->info != reinterpret_cast<uint64_t>(info) || channel->qp != qp ||
+                domain != desc.domain_id || device != desc.device_id ||
                 physical_sq != desc.physical_sq_id || physical_cq != desc.physical_cq_id)
                 error = TileXR::TILEXR_UDMA_STATUS_INVALID;
             return !error;
         }
-        auto* channel = reinterpret_cast<__gm__ tilexr::TileXRChannel*>(desc.channel_handle);
-        if (!channel) { error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false; }
         info = reinterpret_cast<__gm__ TileXR::UDMAInfo*>(channel->info);
         qp = channel->qp;
-        if (!info || qp >= info->qpNum) { error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false; }
+        if (!valid_udma_info(info, qp, TileXR::TILEXR_UDMA_DEVICE_MAX_QP_COUNT)) {
+            error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
+        }
         sq = TileXR::UDMAGetWQCtx(info, desc.peer_rank, qp);
         cq = TileXR::UDMAGetSCQCtx(info, desc.peer_rank, qp);
-        if (!sq->bufAddr || !sq->headAddr || !sq->tailAddr || !sq->dbAddr || !sq->wqeCntAddr ||
-            sq->depth != TileXR::TILEXR_UDMA_SQ_BB_COUNT || sq->depth != desc.queue_depth ||
+        if (!valid_queue_pair(sq, cq, desc.queue_depth) ||
+            !sq->bufAddr || !sq->headAddr || !sq->tailAddr || !sq->dbAddr || !sq->wqeCntAddr ||
+            sq->depth != TileXR::TILEXR_UDMA_SQ_BB_COUNT ||
             sq->baseBkShift != 6u || !cq->bufAddr || !cq->tailAddr || !cq->dbAddr ||
             cq->depth != TileXR::TILEXR_UDMA_CQ_DEPTH || cq->baseBkShift >= 32u ||
             (1u << cq->baseBkShift) < sizeof(TileXR::UDMACqeCtx)) {
@@ -95,17 +102,16 @@ struct Queue {
             flush();
             return false;
         }
-        auto* channel = reinterpret_cast<__gm__ tilexr::TileXRChannel*>(desc.channel_handle);
-        if (channel->info != reinterpret_cast<uint64_t>(info) || channel->qp != qp ||
-            channel->peer != desc.peer_rank) {
+        // Peers sharing an SQ still have distinct routing metadata and EIDs.
+        auto* remote = TileXR::UDMAGetRemoteMemInfo(info, desc.peer_rank, qp);
+        if (!valid_remote_memory(remote)) {
             error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
         }
         auto* wqe = scratch + staged * kWqeBytes;
         TileXR::UDMAClearWqeScratch(wqe, kWqeBytes);
         TileXR::UDMAFillSqeCtx<TileXR::UDMAOpcode::WRITE>(
             reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe),
-            reinterpret_cast<__gm__ uint8_t*>(dst),
-            TileXR::UDMAGetRemoteMemInfo(info, desc.peer_rank, qp), head, 0u);
+            reinterpret_cast<__gm__ uint8_t*>(dst), remote, head, 0u);
         TileXR::UDMAFillSgeCtx(reinterpret_cast<__ubuf__ TileXR::UDMASgeCtx*>(wqe + sizeof(TileXR::UDMASqeCtx)),
             bytes, reinterpret_cast<__gm__ uint8_t*>(src), sq->localTokenId);
         ++head;

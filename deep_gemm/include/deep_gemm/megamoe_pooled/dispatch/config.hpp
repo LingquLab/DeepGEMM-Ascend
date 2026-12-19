@@ -36,6 +36,10 @@ inline constexpr uint32_t kWireIdxMask = 0x7fffffffu;
 // Default payload batch size (rows per chunk_ready signal) for cross-rank push.
 inline constexpr uint32_t kDefaultPayloadBatchRows = 16u;
 
+// Maximum distinct physical data QPs (e.g. Network QP + FullMesh QP or per-peer QPs)
+// owned by a single Dispatch AIV worker. Fits in 4 KiB UB (4 x 16 SQEs x 64 B).
+inline constexpr uint32_t kMaxDataQueuesPerWorker = 4u;
+
 // Control scalar slots (each isolated to kSignalStrideBytes = 128 B in d_send_staging).
 enum CtrlScalarId : uint32_t {
     kCtrlNextBlockB = 0u,
@@ -412,6 +416,15 @@ inline void validate_dispatch_config(
     if (!require_comm_table || s.num_ranks <= 1u) return;
 
     const auto* channels = reinterpret_cast<const CommChannelDesc*>(static_cast<uintptr_t>(run.comm_channels_ptr));
+    struct QpKey {
+        uint32_t dev;
+        uint32_t dom;
+        uint32_t sq;
+        uint32_t cq;
+    };
+    QpKey worker_qps[kMaxAIVCores][kMaxDataQueuesPerWorker]{};
+    uint32_t worker_qp_counts[kMaxAIVCores]{};
+
     for (uint32_t peer = 0u; peer < s.num_ranks; ++peer) {
         if (peer == s.rank) continue;
 
@@ -459,6 +472,24 @@ inline void validate_dispatch_config(
                     throw std::invalid_argument(
                         "Dispatch input_x/input_x_sf not registered and send_payload_staging is empty (MM-014)");
                 }
+            }
+            // Track distinct physical QPs per worker (up to kMaxDataQueuesPerWorker, e.g. Network + FullMesh).
+            const uint32_t w = data_ch->owner_worker_id;
+            bool found_qp = false;
+            for (uint32_t q = 0u; q < worker_qp_counts[w]; ++q) {
+                const auto& k = worker_qps[w][q];
+                if (k.dev == data_ch->device_id && k.dom == data_ch->domain_id &&
+                    k.sq == data_ch->physical_sq_id && k.cq == data_ch->physical_cq_id) {
+                    found_qp = true;
+                    break;
+                }
+            }
+            if (!found_qp) {
+                if (worker_qp_counts[w] >= kMaxDataQueuesPerWorker) {
+                    throw std::invalid_argument("Dispatch worker exceeds kMaxDataQueuesPerWorker distinct data QPs");
+                }
+                worker_qps[w][worker_qp_counts[w]++] =
+                    QpKey{data_ch->device_id, data_ch->domain_id, data_ch->physical_sq_id, data_ch->physical_cq_id};
             }
         }
 

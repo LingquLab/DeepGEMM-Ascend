@@ -167,11 +167,20 @@ python3 deep_gemm/mega/dispatch_pooled_trace.py /tmp/dispatch_t256_nd8.bin \
 | `RecvFreeWait` 偏长 | 下游 C 池消费慢或 `B` 偏小 | 增大初版 `B`（`MM-007` 方案 7A）并联合 Combine 排查 `Free` 发布延迟 |
 | `Stage4SendDrain` 偏长 | 尾包发送或 CQE 回收晚于本地接收完成 | 调整发送批大小与 Doorbell 合并阈值（I3） |
 
-### Step 5：多卡实机通信验证（8 卡机内 / 64 卡跨机）
-单卡验收与优化完成后，按 `README.md §6.1` 阶段 4 推进多卡验证：
-1. 核对 `CommChannelDesc`：D 与 C 物理 SQ/CQ 集合分别互斥（`MM-009`），`explicit_payload_base == 1`，本地发送源注册检查通过（`MM-014`）；
-2. 8 卡机内实机对比 `CommBackend::kMte`（一跳直拉/直写）与独立 FullMesh `kTileXrUrma`（对应 I4）；
-3. 64 卡跨机引入 `fc42878` Zero-Copy 2-Row/4-SGE Fast-WQE 与 `391685e` 首波优先 Pull + 按 SQ 分组背景批（对应 I3/I8）；
+### Step 5：多卡实机通信验证（8 卡 / 16 卡 / 32 卡 / 64 卡）
+单卡验收与优化完成后，按 `README.md §6.1` 阶段 4 推进多卡验证。本模块原生支持任意 `1 ≤ R ≤ 256`（含 **8 卡单机、16 卡 2×8 机、32 卡 4×8 机、64 卡 8×8 机**），且 `DeviceIO` 单 D-AIV 支持同时持有最多 `kMaxDataQueuesPerWorker = 4` 套独立物理数据 SQ/CQ（例如同核同时挂跨机 Network QP 与独立机内 FullMesh QP，或按 peer 分配独立 QP）：
+
+| 部署规模 | 物理拓扑 | 样例 `E=384` 时 `L` | 推荐 `N_D` | `inbox_payload` 估算（`H=5120, P=6`） | 推荐通信后端组合 |
+|---|---|---:|---:|---|---|
+| **8 卡** | 1×8 单机 | 48 | 8 ~ 12 | `Tmax=256`: 62 MiB；`Tmax=1024`: 248 MiB | `kMte`（初版默认）vs 独立 FullMesh `kTileXrUrma` |
+| **16 卡** | 2×8 跨机 | 24 | 12 ~ 16 | `Tmax=256`: 124 MiB；`Tmax=1024`: 495 MiB | 机内 7 peer 走 `kMte`/FullMesh QP + 跨机 8 peer 走 Network QP |
+| **32 卡** | 4×8 跨机 | 12 | 12 ~ 16 | `Tmax=256`: 247 MiB；`Tmax=1024`: 990 MiB | 机内 7 peer 走 `kMte`/FullMesh QP + 跨机 24 peer 走 Network QP |
+| **64 卡** | 8×8 跨机 | 6 | 12 ~ 16 | `Tmax=256`: 495 MiB；`Tmax=1024`: 1.93 GiB | 同上；大 batch 进一步评估 `HybridFirstWaveMte`（I3/I8） |
+
+多卡验收必查项：
+1. 核对 `CommChannelDesc`：D 与 C 物理 SQ/CQ 集合分别互斥（`MM-009`），`explicit_payload_base == 1`，单核独立数据 QP 数 `≤ 4`，本地发送源注册检查通过（`MM-014`）；
+2. 8 卡/16 卡/32 卡同口径对比 `kMte`（机内）与独立 FullMesh `kTileXrUrma`（对应 I4）；
+3. 16 卡/32 卡/64 卡跨机引入 `fc42878` Zero-Copy 2-Row/4-SGE Fast-WQE 与 `391685e` 首波优先 Pull + 按 SQ 分组背景批（对应 I3/I8）；
 4. 实机验证空 rank（`T[r]=0`）代算远端大 `token`、`epoch=7` 跨轮复用及 `DEnd` 前 D 广播 `PeerAbort` 退出。
 
 ---

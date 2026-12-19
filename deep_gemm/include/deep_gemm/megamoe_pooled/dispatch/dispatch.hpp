@@ -20,12 +20,35 @@ struct DeviceIO {
     const RunConfig& run;
     uint32_t local_id;
     uint32_t pool_size;
-    DispatchQueue data_q{kUbWqeDataOff};
+    DispatchQueue data_qs[kMaxDataQueuesPerWorker]{
+        DispatchQueue{kUbWqeDataOff + 0u * kUbWqeQueueBytes},
+        DispatchQueue{kUbWqeDataOff + 1u * kUbWqeQueueBytes},
+        DispatchQueue{kUbWqeDataOff + 2u * kUbWqeQueueBytes},
+        DispatchQueue{kUbWqeDataOff + 3u * kUbWqeQueueBytes},
+    };
+    uint32_t num_data_qs = 0u;
     DispatchQueue abort_q{kUbWqeAbortOff};
     uint32_t io_error = 0u;
 
     __aicore__ DeviceIO(const RunConfig& r, uint32_t lid, uint32_t psz)
         : run(r), local_id(lid), pool_size(psz) {}
+
+    __aicore__ DispatchQueue* select_data_queue(const CommChannelDesc& ch) {
+        for (uint32_t i = 0u; i < num_data_qs; ++i) {
+            if (data_qs[i].matches(ch)) return &data_qs[i];
+        }
+        if (num_data_qs >= kMaxDataQueuesPerWorker) {
+            io_error = 4u;
+            return nullptr;
+        }
+        DispatchQueue* q = &data_qs[num_data_qs];
+        if (!q->bind(ch)) {
+            io_error = (q->error != 0u) ? q->error : 4u;
+            return nullptr;
+        }
+        ++num_data_qs;
+        return q;
+    }
 
     __aicore__ uint32_t src_slot_cap_override() const { return 0u; }
     __aicore__ uint32_t recv_slot_cap_override() const { return 0u; }
@@ -48,7 +71,9 @@ struct DeviceIO {
 
     __aicore__ uint32_t transport_error() const {
         if (io_error != 0u) return io_error;
-        if (data_q.error != 0u) return data_q.error;
+        for (uint32_t i = 0u; i < num_data_qs; ++i) {
+            if (data_qs[i].error != 0u) return data_qs[i].error;
+        }
         return abort_q.error;
     }
 
@@ -438,16 +463,13 @@ struct DeviceIO {
         }
 
         // QP backend: pack wire metadata into this worker's private slice of d_send_staging.
+        DispatchQueue* q = select_data_queue(*ch);
+        if (q == nullptr) return false;
         const uint32_t worker_rows = l.send_staging_rows / pool_size;
         const uint64_t worker_bytes = static_cast<uint64_t>(worker_rows) * l.row_payload_stride;
         if (worker_rows == 0u || bytes > worker_bytes) { io_error = 3u; return false; }
         // Ensure prior QP reads from this worker's staging slice have retired before overwriting.
-        data_q.flush();
-        while (!data_q.drained()) {
-            if (data_q.error != 0u || stopped()) return false;
-            data_q.poll();
-            backoff();
-        }
+        if (!drain_all_data_queues()) return false;
         const uint64_t staging_base =
             run.workspace_base + run.regions.d_send_staging.offset + l.send_payload_staging_off +
             static_cast<uint64_t>(local_id) * worker_bytes;
@@ -467,9 +489,9 @@ struct DeviceIO {
             }
         }
         DeviceMemOps::barrier_ddr();
-        while (!data_q.write(*ch, staging_base, dst_addr, static_cast<uint32_t>(bytes))) {
-            if (data_q.error != 0u || stopped()) return false;
-            data_q.poll();
+        while (!q->write(*ch, staging_base, dst_addr, static_cast<uint32_t>(bytes))) {
+            if (q->error != 0u || stopped()) return false;
+            q->poll();
             backoff();
         }
         return true;
@@ -489,21 +511,18 @@ struct DeviceIO {
             DeviceMemOps::store64(reinterpret_cast<__gm__ uint64_t*>(static_cast<uintptr_t>(dst_addr)), packed);
             return true;
         }
+        DispatchQueue* q = select_data_queue(*ch);
+        if (q == nullptr) return false;
         // Drain prior count write before reusing this worker's 8 B count scratch slot.
-        data_q.flush();
-        while (!data_q.drained()) {
-            if (data_q.error != 0u || stopped()) return false;
-            data_q.poll();
-            backoff();
-        }
+        if (!drain_all_data_queues()) return false;
         const uint64_t src_addr =
             run.workspace_base + run.regions.d_send_staging.offset + l.barrier_slots_off +
             static_cast<uint64_t>(local_id) * kSignalStrideBytes + 64u;
         DeviceMemOps::store64(reinterpret_cast<__gm__ uint64_t*>(static_cast<uintptr_t>(src_addr)), packed);
         DeviceMemOps::barrier_ddr();
-        while (!data_q.write(*ch, src_addr, dst_addr, sizeof(uint64_t))) {
-            if (data_q.error != 0u || stopped()) return false;
-            data_q.poll();
+        while (!q->write(*ch, src_addr, dst_addr, sizeof(uint64_t))) {
+            if (q->error != 0u || stopped()) return false;
+            q->poll();
             backoff();
         }
         return true;
@@ -536,12 +555,15 @@ struct DeviceIO {
             return true;
         }
 
+        DispatchQueue* q = select_data_queue(*ch);
+        if (q == nullptr) return false;
+
         // QP backend: zero-copy if input_x/input_x_sf are registered; else stage via per-worker d_send_staging.
         if (registered_source(*ch, src_x, H) && registered_source(*ch, src_sf, sf_bytes)) {
-            if (!data_q.write(*ch, src_x, dst_addr, H)) return false;
-            while (!data_q.write(*ch, src_sf, dst_addr + H, sf_bytes)) {
-                if (data_q.error != 0u || stopped()) return false;
-                data_q.poll();
+            if (!q->write(*ch, src_x, dst_addr, H)) return false;
+            while (!q->write(*ch, src_sf, dst_addr + H, sf_bytes)) {
+                if (q->error != 0u || stopped()) return false;
+                q->poll();
                 backoff();
             }
             return true;
@@ -550,12 +572,7 @@ struct DeviceIO {
         if (worker_rows == 0u) { io_error = 3u; return false; }
         const uint32_t local_slot = src_row_seq % worker_rows;
         if (local_slot == 0u && src_row_seq > 0u) {
-            data_q.flush();
-            while (!data_q.drained()) {
-                if (data_q.error != 0u || stopped()) return false;
-                data_q.poll();
-                backoff();
-            }
+            if (!drain_all_data_queues()) return false;
         }
         const uint64_t worker_base =
             run.workspace_base + run.regions.d_send_staging.offset + l.send_payload_staging_off +
@@ -563,7 +580,7 @@ struct DeviceIO {
         const uint64_t stg_row = worker_base + static_cast<uint64_t>(local_slot) * l.row_payload_stride;
         mte_copy_bytes(src_x, stg_row, H);
         mte_copy_bytes(src_sf, stg_row + H, sf_bytes);
-        return data_q.write(*ch, stg_row, dst_addr, static_cast<uint32_t>(l.row_payload_stride));
+        return q->write(*ch, stg_row, dst_addr, static_cast<uint32_t>(l.row_payload_stride));
     }
 
     __aicore__ bool send_peer_chunk_ready(
@@ -580,20 +597,55 @@ struct DeviceIO {
             DeviceMemOps::store32(reinterpret_cast<__gm__ uint32_t*>(static_cast<uintptr_t>(dst_addr)), epoch);
             return true;
         }
+        DispatchQueue* q = select_data_queue(*ch);
+        if (q == nullptr) return false;
         const uint64_t src_addr =
             run.workspace_base + run.regions.d_send_staging.offset + l.barrier_slots_off +
             static_cast<uint64_t>(local_id) * kSignalStrideBytes + 72u;
         DeviceMemOps::store32(reinterpret_cast<__gm__ uint32_t*>(static_cast<uintptr_t>(src_addr)), epoch);
         DeviceMemOps::barrier_ddr();
-        return data_q.write(*ch, src_addr, dst_addr, sizeof(uint32_t));
+        return q->write(*ch, src_addr, dst_addr, sizeof(uint32_t));
     }
 
-    __aicore__ void flush_peer_send(uint32_t) { data_q.flush(); }
-    __aicore__ void poll_send_queues() { data_q.poll(); abort_q.poll(); }
+    __aicore__ bool drain_all_data_queues() {
+        for (uint32_t i = 0u; i < num_data_qs; ++i) data_qs[i].flush();
+        for (;;) {
+            bool all_done = true;
+            for (uint32_t i = 0u; i < num_data_qs; ++i) {
+                data_qs[i].poll();
+                if (data_qs[i].error != 0u) return false;
+                if (!data_qs[i].drained()) all_done = false;
+            }
+            if (all_done) return true;
+            if (stopped()) return false;
+            backoff();
+        }
+    }
+
+    __aicore__ void flush_peer_send(uint32_t peer) {
+        const auto* ch = find_dispatch_channel(run, CommDirection::kDispatchInput, peer);
+        if (ch == nullptr || !comm_backend_uses_qp(ch->backend)) return;
+        for (uint32_t i = 0u; i < num_data_qs; ++i) {
+            if (data_qs[i].matches(*ch)) {
+                data_qs[i].flush();
+                return;
+            }
+        }
+    }
+
+    __aicore__ void poll_send_queues() {
+        for (uint32_t i = 0u; i < num_data_qs; ++i) data_qs[i].poll();
+        abort_q.poll();
+    }
+
     __aicore__ bool all_send_queues_drained() {
-        data_q.flush();
-        data_q.poll();
-        return data_q.drained();
+        bool all_done = true;
+        for (uint32_t i = 0u; i < num_data_qs; ++i) {
+            data_qs[i].flush();
+            data_qs[i].poll();
+            if (!data_qs[i].drained()) all_done = false;
+        }
+        return all_done;
     }
 
     __aicore__ void copy_routed_block_payload(
@@ -631,12 +683,16 @@ struct DeviceIO {
     }
 
     __aicore__ void drain_on_abort() {
-        data_q.flush();
+        for (uint32_t i = 0u; i < num_data_qs; ++i) data_qs[i].flush();
         abort_q.flush();
         for (uint32_t iter = 0u; iter < 4096u; ++iter) {
-            data_q.poll();
+            bool done = (abort_q.drained() || abort_q.error != 0u);
             abort_q.poll();
-            if ((data_q.drained() || data_q.error != 0u) && (abort_q.drained() || abort_q.error != 0u)) break;
+            for (uint32_t i = 0u; i < num_data_qs; ++i) {
+                data_qs[i].poll();
+                if (!data_qs[i].drained() && data_qs[i].error == 0u) done = false;
+            }
+            if (done) break;
             backoff();
         }
     }

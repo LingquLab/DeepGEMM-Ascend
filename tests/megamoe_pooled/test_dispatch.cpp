@@ -1736,6 +1736,138 @@ void test_dispatch_trace_send_recv_and_zero_overhead() {
     std::printf("[PASS] test_dispatch_trace_send_recv_and_zero_overhead\n");
 }
 
+// -----------------------------------------------------------------------------
+// Test 11: 16-card (2x8) and 32-card (4x8) topologies + multi-QP per worker
+// -----------------------------------------------------------------------------
+
+void test_16_and_32_rank_topologies() {
+    // 11a: R = 16 (2x8 nodes), E = 32 (L = 2), N_D = 4, B = 2, F = 1
+    {
+        const uint32_t R = 16u;
+        const uint32_t E = 32u;
+        std::vector<uint32_t> T_vec(R);
+        for (uint32_t r = 0u; r < R; ++r) T_vec[r] = (r % 4u == 0u) ? 0u : (2u + (r % 3u));
+        auto cl = build_cluster(R, E, 1u, T_vec, 4u, 2u, 1024u, 512u, 2u, 4u, 51u);
+        for (uint32_t r = 0u; r < R; ++r) {
+            auto& ctx = *cl.ranks[r];
+            for (uint32_t t = 0u; t < T_vec[r]; ++t) {
+                for (uint32_t p = 0u; p < 2u; ++p) {
+                    // Mix intra-node (same 8-card group) and cross-node peers + occasional -1
+                    if ((r + t + p) % 7u == 0u) {
+                        ctx.topk_idx[t * 2u + p] = -1;
+                    } else {
+                        const uint32_t dst_e = (r * 3u + t * 5u + p * 17u) % E;
+                        ctx.topk_idx[t * 2u + p] = static_cast<int64_t>(dst_e);
+                        ctx.topk_weights[t * 2u + p] = 0.5f;
+                    }
+                }
+            }
+            validate_dispatch_config(ctx.cfg, true);
+        }
+        auto consumers = run_cluster_dispatch(cl);
+        verify_cluster_outputs(cl, consumers, std::vector<std::vector<int32_t>>(R, std::vector<int32_t>(2u, 0)));
+    }
+
+    // 11b: R = 32 (4x8 nodes), E = 64 (L = 2), N_D = 2, B = 2, F = 1
+    {
+        const uint32_t R = 32u;
+        const uint32_t E = 64u;
+        std::vector<uint32_t> T_vec(R);
+        for (uint32_t r = 0u; r < R; ++r) T_vec[r] = (r % 8u == 0u) ? 0u : (1u + (r % 3u));
+        auto cl = build_cluster(R, E, 1u, T_vec, 4u, 2u, 1024u, 512u, 2u, 2u, 52u);
+        for (uint32_t r = 0u; r < R; ++r) {
+            auto& ctx = *cl.ranks[r];
+            for (uint32_t t = 0u; t < T_vec[r]; ++t) {
+                for (uint32_t p = 0u; p < 2u; ++p) {
+                    const uint32_t dst_e = (r * 5u + t * 11u + p * 23u) % E;
+                    ctx.topk_idx[t * 2u + p] = static_cast<int64_t>(dst_e);
+                    ctx.topk_weights[t * 2u + p] = 0.25f * static_cast<float>(p + 1u);
+                }
+            }
+            validate_dispatch_config(ctx.cfg, true);
+        }
+        auto consumers = run_cluster_dispatch(cl);
+        verify_cluster_outputs(cl, consumers, std::vector<std::vector<int32_t>>(R, std::vector<int32_t>(2u, 0)));
+    }
+
+    // 11c: Multi-QP per worker validation for R = 32 (Network QP + FullMesh QP on same worker)
+    {
+        const uint32_t R = 32u;
+        const uint32_t N_D = 16u;
+        auto cl = build_cluster(R, 64u, 0u, std::vector<uint32_t>(R, 2u), 4u, 2u, 1024u, 512u, 2u, N_D, 53u);
+        auto& ctx = *cl.ranks[0];
+        auto cfg = ctx.cfg;
+        // Allocate staging rows so QP validation passes even without registering input_x
+        PoolPrivateSizes priv = recommended_dispatch_private_sizes(cfg.shape, false, 0u, 0u, /*staging_rows=*/32u);
+        CHECK(build_region_table(cfg.shape, priv, cfg.regions));
+        std::vector<uint8_t> ws_buf(static_cast<size_t>(cfg.regions.total_bytes + kRegionAlignBytes), 0u);
+        const uintptr_t raw = reinterpret_cast<uintptr_t>(ws_buf.data());
+        cfg.workspace_base = static_cast<uint64_t>((raw + kRegionAlignBytes - 1u) & ~(kRegionAlignBytes - 1u));
+        cfg.workspace_bytes = cfg.regions.total_bytes;
+
+        std::vector<CommChannelDesc> chs;
+        for (uint32_t peer = 1u; peer < R; ++peer) {
+            const uint32_t w = peer % N_D;
+            const bool intra_node = (peer < 8u);
+            CommChannelDesc d{};
+            d.owner_pool = static_cast<uint32_t>(PoolId::kD);
+            d.backend = static_cast<uint32_t>(CommBackend::kTileXrUrma);
+            d.direction = static_cast<uint32_t>(CommDirection::kDispatchInput);
+            d.peer_rank = peer;
+            d.device_id = 0u;
+            d.domain_id = intra_node ? 1u : 0u;  // Separate FullMesh domain (1) and Network domain (0)
+            d.physical_sq_id = w;
+            d.physical_cq_id = w;
+            d.queue_depth = 64u;
+            d.owner_worker_id = w;
+            d.channel_handle = 0x10000ull + peer;
+            d.local_reg_base = cfg.workspace_base;
+            d.local_reg_bytes = cfg.workspace_bytes;
+            d.local_src_offset = cfg.regions.d_send_staging.offset;
+            d.local_src_bytes = cfg.regions.d_send_staging.bytes;
+            d.remote_reg_base = 0x500000000ull;
+            d.remote_reg_bytes = cfg.workspace_bytes;
+            d.remote_active_offset = cfg.regions.d_recv_inbox.offset;
+            d.remote_active_bytes = cfg.regions.d_recv_inbox.bytes;
+            d.explicit_payload_base = 1u;
+            chs.push_back(d);
+
+            CommChannelDesc ca{};
+            ca.owner_pool = static_cast<uint32_t>(PoolId::kC);
+            ca.backend = static_cast<uint32_t>(CommBackend::kMte);
+            ca.direction = static_cast<uint32_t>(CommDirection::kAbortControl);
+            ca.peer_rank = peer;
+            ca.owner_worker_id = 0u;
+            ca.remote_reg_base = 0x500000000ull;
+            ca.remote_reg_bytes = cfg.workspace_bytes;
+            ca.remote_ctrl_offset = cfg.regions.peer_abort.offset;
+            ca.remote_ctrl_bytes = cfg.regions.peer_abort.bytes;
+            ca.explicit_payload_base = 1u;
+            chs.push_back(ca);
+        }
+        cfg.comm_channels_ptr = reinterpret_cast<uint64_t>(chs.data());
+        cfg.num_comm_channels = static_cast<uint32_t>(chs.size());
+        // 2 distinct QPs per worker (FullMesh + Network) <= kMaxDataQueuesPerWorker (4) -> PASS
+        validate_dispatch_config(cfg, true, 0u, 0u, 32u);
+
+        // Exceeding kMaxDataQueuesPerWorker (5 distinct QPs on worker 0) must throw
+        for (uint32_t k = 0u; k < kMaxDataQueuesPerWorker + 1u; ++k) {
+            chs[k * 2u].owner_worker_id = 0u;
+            chs[k * 2u].domain_id = 0u;
+            chs[k * 2u].physical_sq_id = 100u + k;
+            chs[k * 2u].physical_cq_id = 100u + k;
+        }
+        bool threw = false;
+        try {
+            validate_dispatch_config(cfg, true, 0u, 0u, 32u);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+    std::printf("[PASS] test_16_and_32_rank_topologies\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1749,6 +1881,7 @@ int main() {
     test_multi_round_reuse_and_cumulative_stats();
     test_errors_aborts_and_config_validation();
     test_dispatch_trace_send_recv_and_zero_overhead();
+    test_16_and_32_rank_topologies();
     std::printf("ALL MegaMoE v2 Dispatch host tests PASSED.\n");
     return 0;
 }

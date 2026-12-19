@@ -28,8 +28,10 @@
 namespace deep_gemm::megamoe_pooled::dispatch {
 
 // Static non-overlapping UB partition (total ~84 KiB of 256 KiB A5 UB)
-inline constexpr uint32_t kUbWqeDataOff = 0u;           // 4096 B
+inline constexpr uint32_t kUbWqeQueueBytes = 1024u;     // 16 SQEs x 64 B per queue
+inline constexpr uint32_t kUbWqeDataOff = 0u;           // 4096 B (kMaxDataQueuesPerWorker x 1024 B)
 inline constexpr uint32_t kUbWqeAbortOff = 4096u;       // 1024 B
+static_assert(kMaxDataQueuesPerWorker * kUbWqeQueueBytes <= kUbWqeAbortOff);
 inline constexpr uint32_t kUbRowBufOff = 5120u;         // 2560 B (128 * 20 B)
 inline constexpr uint32_t kUbBlockBufOff = 7680u;       // 128 B
 inline constexpr uint32_t kUbCopyScratchOff = 8192u;    // 4096 B
@@ -225,8 +227,16 @@ struct DispatchQueue {
     uint32_t head = 0u, committed = 0u, tail = 0u, cq_tail = 0u, posted_cq = 0u, staged = 0u;
     uint32_t error = 0u, qp = 0u, domain = 0u, device = 0u, physical_sq = 0u, physical_cq = 0u;
 
+    __aicore__ DispatchQueue() = default;
     __aicore__ explicit DispatchQueue(uint32_t ub_offset)
         : scratch(reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(ub_offset))) {}
+
+    __aicore__ bool is_bound() const { return sq != nullptr; }
+    __aicore__ bool matches(const CommChannelDesc& desc) const {
+        return sq != nullptr &&
+               domain == desc.domain_id && device == desc.device_id &&
+               physical_sq == desc.physical_sq_id && physical_cq == desc.physical_cq_id;
+    }
 
     __aicore__ bool bind(const CommChannelDesc& desc) {
         if (sq != nullptr) {
@@ -346,7 +356,11 @@ struct DispatchQueue {
 
 struct DispatchQueue {
     uint32_t error = 0u;
+    __aicore__ DispatchQueue() = default;
     __aicore__ explicit DispatchQueue(uint32_t) {}
+    __aicore__ bool is_bound() const { return false; }
+    __aicore__ bool matches(const CommChannelDesc&) const { return false; }
+    __aicore__ bool bind(const CommChannelDesc&) { error = 1u; return false; }
     __aicore__ bool write(const CommChannelDesc&, uint64_t, uint64_t, uint32_t) {
         error = 1u;
         return false;

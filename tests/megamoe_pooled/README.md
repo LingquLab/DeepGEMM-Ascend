@@ -66,3 +66,46 @@ g++ -std=c++20 -O2 \
 | Probe 1b (`AIC PIPE_FIX -> AIV MTE2`, 无 barrier 反例) | `AIC 0 (domain 0) -> AIV 32 (domain 1)` | 1000 | `failures=1, first_fail_round=1, first_obs=0x4280` (**OBSERVED_RACE_AS_EXPECTED**) |
 | Probe 2a (`AIV MTE3 -> AIC MTE2 -> PIPE_S`, 带 barrier) | `AIV 32 (domain 1) -> AIC 0 (domain 0)` | 1000 | `rounds=1000/1000, failures=0` (**PASS**) |
 | Probe 2b (`AIV MTE3 -> AIC MTE2`, 无 `PIPE_MTE2->PIPE_S` 反例) | `AIV 32 (domain 1) -> AIC 0 (domain 0)` | 1000 | `rounds=1000/1000, failures=0` (**OBSERVED_NO_RACE**) |
+
+## 3. 阶段 1：② FP4 权重展开池（v2 3+3 槽 + K32 行维切分）验证
+
+### CPU 多线程协议与逐字节验证
+
+```bash
+# 权重池头文件自包含检查
+for h in weights/config.hpp weights/engine.hpp weights/kernel.hpp weights/weights.hpp; do
+  echo "#include <deep_gemm/megamoe_pooled/$h>" | \
+    g++ -std=c++20 -O2 -Wall -Wextra -Werror -Ideep_gemm/include -x c++ -fsyntax-only -
+done
+
+# 多线程 CPU 协议、空专家 1:1 锁步、延迟释放、Abort/超时与全尺寸逐字节校验
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Ideep_gemm/include \
+  tests/megamoe_pooled/test_weights_cpu.cpp -o /tmp/test_weights_cpu
+/tmp/test_weights_cpu
+```
+
+### Ascend A5 单卡独立快照验证
+
+```bash
+export CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts
+bisheng -O2 --npu-arch=dav-3510 --cce-aicore-only \
+  -mllvm -enable-hiipu-vf-loop-unroll \
+  -mllvm -cce-aicore-dcpreload-args=false \
+  --cce-disable-vf-stack-reserved-ubuf \
+  -Wno-deprecated-declarations -std=c++20 \
+  -Ideep_gemm/include \
+  -I"${ASCEND_HOME_PATH}/aarch64-linux/asc/include/adv_api" \
+  -c tests/megamoe_pooled/weights_snapshot.asc \
+  -o /tmp/weights_snapshot.rel.o
+
+ld.lld -m aicorelinux -Ttext 0 --no-mmap-output-file \
+  /tmp/weights_snapshot.rel.o -o /tmp/weights_snapshot.o
+
+g++ -std=c++20 -O2 \
+  -Ideep_gemm/include -I"${ASCEND_HOME_PATH}/include" \
+  tests/megamoe_pooled/weights_snapshot_host.cpp \
+  -L"${ASCEND_HOME_PATH}/lib64" -lascendcl \
+  -o /tmp/weights_snapshot_host
+
+/tmp/weights_snapshot_host /tmp/weights_snapshot.o 0
+```

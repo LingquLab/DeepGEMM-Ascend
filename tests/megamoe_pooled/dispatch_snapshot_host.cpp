@@ -29,6 +29,8 @@ using namespace deep_gemm::megamoe_pooled::dispatch;
         if (err__ != ACL_SUCCESS) {                                                         \
             std::fprintf(stderr, "ACL error %d at %s:%d: %s\n", static_cast<int>(err__),    \
                          __FILE__, __LINE__, #call);                                        \
+            const char* recent__ = aclGetRecentErrMsg();                                    \
+            if (recent__) std::fprintf(stderr, "%.1500s\n", recent__);                      \
             std::exit(1);                                                                   \
         }                                                                                   \
     } while (0)
@@ -167,8 +169,8 @@ bool verify_single_card_case(
         }
         ACL_CHECK(aclrtMemcpy(d_run, sizeof(RunConfig), &run, sizeof(RunConfig), ACL_MEMCPY_HOST_TO_DEVICE));
 
-        void* arg = d_run;
-        ACL_CHECK(aclrtLaunchKernel(func_handle, kMaxAICores, &arg, sizeof(arg), stream));
+        struct { void* run_ptr; } args{d_run};
+        ACL_CHECK(aclrtLaunchKernelWithHostArgs(func_handle, kMaxAICores, stream, nullptr, &args, sizeof(args), nullptr, 0));
         ACL_CHECK(aclrtSynchronizeStream(stream));
 
         // Copy back workspace regions to verify every byte
@@ -419,7 +421,7 @@ bool verify_b1_mock_c(aclrtBinHandle bin_handle, aclrtStream stream) {
         uint32_t delay_iters;
     } margs{d_run, d_obs_b, d_obs_mis, 200u};
 
-    ACL_CHECK(aclrtLaunchKernel(mock_func, kMaxAICores, &margs, sizeof(margs), stream));
+    ACL_CHECK(aclrtLaunchKernelWithHostArgs(mock_func, kMaxAICores, stream, nullptr, &margs, sizeof(margs), nullptr, 0));
     ACL_CHECK(aclrtSynchronizeStream(stream));
 
     uint32_t h_d_end = 0u, h_nblocks = 0u, h_obs_b = 0u, h_obs_mis = 0u;
@@ -618,8 +620,8 @@ int main(int argc, char** argv) {
                               static_cast<size_t>(run.regions.local_signal_zero_bytes), 0,
                               static_cast<size_t>(run.regions.local_signal_zero_bytes)));
         ACL_CHECK(aclrtMemcpy(d_run, sizeof(RunConfig), &run, sizeof(RunConfig), ACL_MEMCPY_HOST_TO_DEVICE));
-        void* arg = d_run;
-        ACL_CHECK(aclrtLaunchKernel(func_handle, block_dim, &arg, sizeof(arg), stream));
+        struct { void* run_ptr; } args{d_run};
+        ACL_CHECK(aclrtLaunchKernelWithHostArgs(func_handle, block_dim, stream, nullptr, &args, sizeof(args), nullptr, 0));
         ACL_CHECK(aclrtSynchronizeStream(stream));
     };
 
@@ -661,10 +663,10 @@ int main(int argc, char** argv) {
             ACL_CHECK(aclrtMemsetAsync(d_flush, kFlushBytes, static_cast<int32_t>(it & 0xffu), kFlushBytes, stream));
             ACL_CHECK(aclrtSynchronizeStream(stream));
         }
-        void* arg = d_run;
+        struct { void* run_ptr; } args{d_run};
         const auto t0 = std::chrono::steady_clock::now();
         ACL_CHECK(aclrtRecordEvent(ev_start, stream));
-        ACL_CHECK(aclrtLaunchKernel(func_handle, block_dim, &arg, sizeof(arg), stream));
+        ACL_CHECK(aclrtLaunchKernelWithHostArgs(func_handle, block_dim, stream, nullptr, &args, sizeof(args), nullptr, 0));
         ACL_CHECK(aclrtRecordEvent(ev_end, stream));
         ACL_CHECK(aclrtSynchronizeStream(stream));
         const auto t1 = std::chrono::steady_clock::now();
@@ -710,7 +712,7 @@ int main(int argc, char** argv) {
             void* trace_buf;
             uint32_t cap;
         } targs{d_run, d_trace, lane_cap};
-        ACL_CHECK(aclrtLaunchKernel(traced_func, block_dim, &targs, sizeof(targs), stream));
+        ACL_CHECK(aclrtLaunchKernelWithHostArgs(traced_func, block_dim, stream, nullptr, &targs, sizeof(targs), nullptr, 0));
         ACL_CHECK(aclrtSynchronizeStream(stream));
 
         std::vector<uint64_t> h_trace(tbytes / sizeof(uint64_t), 0u);

@@ -1,0 +1,158 @@
+#pragma once
+
+// Copyright (c) 2026, DeepGEMM Ascend contributors.
+// One physical TileXR SQ/CQ manager per Send AIV; S0 has a separate abort QP.
+// WQEs are assembled in UB and published by MTE3 before the device doorbell.
+#include <deep_gemm/ascend.hpp>
+#include <deep_gemm/comm/tilexr_channel.hpp>
+#include <deep_gemm/megamoe_pooled/combine/config.hpp>
+#include <tilexr/comm/udma/device/api.h>
+
+namespace deep_gemm::megamoe_pooled::combine {
+template <pipe_t From, pipe_t To>
+__aicore__ inline void fence(uint32_t id = 0u) {
+    const PipeEvent<From, To> event{id};
+    notify<From, To>(event);
+    wait<From, To>(event);
+}
+
+struct Queue {
+    static constexpr uint32_t kBatch = 16, kWqeBytes = 64;
+    __gm__ TileXR::UDMAInfo* info = nullptr;
+    __gm__ TileXR::UDMAWQCtx* sq = nullptr;
+    __gm__ TileXR::UDMACQCtx* cq = nullptr;
+    __ubuf__ uint8_t* scratch;
+    uint32_t head = 0, committed = 0, tail = 0, cq_tail = 0, posted_cq = 0, staged = 0;
+    uint32_t error = 0, qp = 0, domain = 0, device = 0, physical_sq = 0, physical_cq = 0;
+    uint64_t issued = 0, retired = 0;
+
+    __aicore__ explicit Queue(uint32_t ub_offset)
+        : scratch(reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(ub_offset))) {}
+
+    __aicore__ bool bind(const CommChannelDesc& desc) {
+        if (sq) {
+            if (domain != desc.domain_id || device != desc.device_id ||
+                physical_sq != desc.physical_sq_id || physical_cq != desc.physical_cq_id)
+                error = TileXR::TILEXR_UDMA_STATUS_INVALID;
+            return !error;
+        }
+        auto* channel = reinterpret_cast<__gm__ tilexr::TileXRChannel*>(desc.channel_handle);
+        if (!channel) { error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false; }
+        info = reinterpret_cast<__gm__ TileXR::UDMAInfo*>(channel->info);
+        qp = channel->qp;
+        if (!info || qp >= info->qpNum) { error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false; }
+        sq = TileXR::UDMAGetWQCtx(info, desc.peer_rank, qp);
+        cq = TileXR::UDMAGetSCQCtx(info, desc.peer_rank, qp);
+        if (!sq->bufAddr || !sq->headAddr || !sq->tailAddr || !sq->dbAddr || !sq->wqeCntAddr ||
+            sq->depth != TileXR::TILEXR_UDMA_SQ_BB_COUNT || sq->depth != desc.queue_depth ||
+            sq->baseBkShift != 6u || !cq->bufAddr || !cq->tailAddr || !cq->dbAddr ||
+            cq->depth != TileXR::TILEXR_UDMA_CQ_DEPTH || cq->baseBkShift >= 32u ||
+            (1u << cq->baseBkShift) < sizeof(TileXR::UDMACqeCtx)) {
+            error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
+        }
+        TileXR::UDMADeviceQueueState mem;
+        head = committed = mem.Load(sq->headAddr);
+        tail = mem.Load(sq->tailAddr);
+        cq_tail = posted_cq = mem.Load(cq->tailAddr);
+        if (head != tail) { error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false; }
+        domain = desc.domain_id; device = desc.device_id;
+        physical_sq = desc.physical_sq_id; physical_cq = desc.physical_cq_id;
+        return true;
+    }
+
+    __aicore__ void flush() {
+        if (!staged || error) return;
+        auto* last = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(scratch + (staged - 1u) * kWqeBytes);
+        last->flag = TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
+        asc_sync_data_barrier(DSB_UB);
+        fence<PIPE_S, PIPE_MTE3>(6u);
+        const uint32_t start = committed % sq->depth;
+        const uint32_t first = staged < sq->depth - start ? staged : sq->depth - start;
+        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq->bufAddr + uint64_t{start} * kWqeBytes),
+            scratch, 1, first * kWqeBytes, static_cast<asc_store_l2_cache_mode>(12),
+            first * kWqeBytes, first * kWqeBytes);
+        if (first != staged) {
+            const uint32_t bytes = (staged - first) * kWqeBytes;
+            asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq->bufAddr), scratch + first * kWqeBytes,
+                1, bytes, static_cast<asc_store_l2_cache_mode>(12), bytes, bytes);
+        }
+        fence<PIPE_MTE3, PIPE_S>(6u);
+        asc_sync_data_barrier(DSB_DDR);
+        TileXR::UDMADeviceQueueState mem;
+        mem.Store(sq->headAddr, head);
+        mem.Store(sq->wqeCntAddr, ++posted_cq);
+        TileXR::UDMARingDoorbell(head, sq);
+        committed = head;
+        staged = 0;
+    }
+
+    __aicore__ bool write(const CommChannelDesc& desc, uint64_t src, uint64_t dst,
+                          uint32_t bytes, uint64_t& sequence) {
+        if (error || !bind(desc)) return false;
+        if (staged == kBatch) flush();
+        if (head - tail >= sq->depth - 1u || posted_cq - cq_tail >= cq->depth - 1u) {
+            flush();
+            return false;
+        }
+        auto* channel = reinterpret_cast<__gm__ tilexr::TileXRChannel*>(desc.channel_handle);
+        if (channel->info != reinterpret_cast<uint64_t>(info) || channel->qp != qp ||
+            channel->peer != desc.peer_rank) {
+            error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
+        }
+        auto* wqe = scratch + staged * kWqeBytes;
+        TileXR::UDMAClearWqeScratch(wqe, kWqeBytes);
+        TileXR::UDMAFillSqeCtx<TileXR::UDMAOpcode::WRITE>(
+            reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe),
+            reinterpret_cast<__gm__ uint8_t*>(dst),
+            TileXR::UDMAGetRemoteMemInfo(info, desc.peer_rank, qp), head, 0u);
+        TileXR::UDMAFillSgeCtx(reinterpret_cast<__ubuf__ TileXR::UDMASgeCtx*>(wqe + sizeof(TileXR::UDMASqeCtx)),
+            bytes, reinterpret_cast<__gm__ uint8_t*>(src), sq->localTokenId);
+        ++head;
+        ++staged;
+        sequence = ++issued;
+        return true;
+    }
+
+    // One CQE snapshot per step. No waiting on an unavailable completion, so
+    // the caller can keep progressing other slots and the abort control QP.
+    __aicore__ void poll() {
+        if (!sq || error || tail == committed) return;
+        auto* entry = reinterpret_cast<__gm__ TileXR::UDMACqeCtx*>(
+            cq->bufAddr + uint64_t{1u << cq->baseBkShift} * (cq_tail % cq->depth));
+        TileXR::UDMACleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(entry), sizeof(*entry));
+        const bool previous_owner = ((cq_tail / cq->depth) & 1u) != 0u;
+        if ((entry->owner != 0u) == previous_owner) return;
+        if (entry->status || entry->substatus) {
+            error = (static_cast<uint32_t>(entry->status) << 8) | entry->substatus;
+            return;
+        }
+        uint32_t delta = 0;
+        if (!completion_span(tail, committed, entry->entryIdx, sq->depth, delta) || posted_cq == cq_tail) {
+            error = TileXR::TILEXR_UDMA_STATUS_INVALID; return;
+        }
+        tail += delta;
+        retired += delta;
+        ++cq_tail;
+        TileXR::UDMAPollCQUpdateInfo(cq_tail, tail, cq, sq);
+        asc_sync_data_barrier(DSB_DDR);
+    }
+    __aicore__ bool drained() const { return !error && !staged && tail == head; }
+};
+
+// Used only for local and mapped peer-memory copies. Network payloads never
+// use this scratch; their SGEs directly reference registered Z rows.
+__aicore__ inline void mte_copy(uint64_t src, uint64_t dst, uint32_t bytes) {
+    auto* ub = reinterpret_cast<__ubuf__ uint8_t*>(uintptr_t{4096});
+    for (uint32_t off = 0; off < bytes; off += 4096u) {
+        const uint32_t n = bytes - off < 4096u ? bytes - off : 4096u;
+        copy_gm_to_ub(ub, reinterpret_cast<__gm__ uint8_t*>(src + off), 1, n, n);
+        fence<PIPE_MTE2, PIPE_MTE3>(5u);
+        copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(dst + off), ub, 1, n, n,
+            asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+        fence<PIPE_MTE3, PIPE_MTE2>(5u);
+    }
+    fence<PIPE_MTE2, PIPE_S>(5u);
+    fence<PIPE_MTE3, PIPE_S>(5u);
+    asc_sync_data_barrier(DSB_DDR);
+}
+}  // namespace deep_gemm::megamoe_pooled::combine

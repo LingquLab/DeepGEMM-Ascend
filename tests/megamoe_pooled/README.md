@@ -1,5 +1,11 @@
 # MegaMoE v2 阶段 0（公共底座与跨引擎可见性探针）验证说明
 
+Combine v2 回归与设备快照入口已加入本目录。运行
+`bash tests/megamoe_pooled/run_combine.sh cpu` 或 `sanitize` 验证公共协议；
+目标环境设置 `ASCEND_HOME_PATH`、`TILEXR_INCLUDE_DIR` 后运行 `compile` 或
+`device DEVICE`。完整覆盖范围、集成条件和未测项见
+[Combine 验证记录](../../docs/specs/megamoe-pooled/05-combine-validation.md)。
+
 本目录包含五模块共用的阶段 0 底座验收程序：
 
 1. **字节级布局与启动校验单测**：[test_common_layout.cpp](test_common_layout.cpp)

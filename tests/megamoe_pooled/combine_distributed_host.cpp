@@ -137,6 +137,7 @@ std::vector<p::CommChannelDesc> make_channels(Runtime& runtime, const t::Snapsho
     const auto senders = c::groups(o.aivs).send;
     std::vector<deep_gemm::tilexr::TileXRChannel> channels;
     std::vector<p::CommChannelDesc> result;
+    t::QueueIdentities sq_ids, cq_ids;
     for (uint32_t peer = 0; peer < o.world(); ++peer) {
         if (peer == o.rank()) continue;
         const bool mapped = peer / t::kLocalRanks == o.node_rank;
@@ -169,7 +170,13 @@ std::vector<p::CommChannelDesc> make_channels(Runtime& runtime, const t::Snapsho
                            "UDMA target mapping differs from registration");
                 const auto sq = read_device<TileXR::UDMAWQCtx>(info.sqPtr + index * sizeof(TileXR::UDMAWQCtx));
                 const auto cq = read_device<TileXR::UDMACQCtx>(info.scqPtr + index * sizeof(TileXR::UDMACQCtx));
-                desc.physical_sq_id = sq.wqn; desc.physical_cq_id = cq.cqn; desc.queue_depth = sq.depth;
+                desc.physical_sq_id = sq_ids.identify({
+                    {sq.bufAddr, sq.headAddr, sq.tailAddr, sq.dbAddr, sq.wqeCntAddr, sq.amoAddr},
+                    {sq.wqn, sq.baseBkShift, sq.depth, static_cast<uint32_t>(sq.dbMode), sq.sl, sq.localTokenId}});
+                desc.physical_cq_id = cq_ids.identify({
+                    {cq.bufAddr, cq.headAddr, cq.tailAddr, cq.dbAddr, 0, 0},
+                    {cq.cqn, cq.baseBkShift, cq.depth, static_cast<uint32_t>(cq.dbMode), 0, 0}});
+                desc.queue_depth = sq.depth;
                 // validate() below also requires these physical queues to alias
                 // consistently across peers and remain disjoint across owners.
                 t::require(sq.bufAddr && cq.bufAddr && sq.depth && cq.depth, "missing SQ/CQ backing memory");

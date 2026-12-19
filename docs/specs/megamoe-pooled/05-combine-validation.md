@@ -263,3 +263,22 @@ the native Host is 81656 bytes with the executable hash recorded above. Its
 339-file source manifest was verified before building. These are real target
 compiler/linker results, not ACL-stub results. No dependencies were installed,
 and no NPU kernel, EP8/EP16 run, visibility test or performance test was executed.
+
+The first EP16 attempt on `ed73c7f873848487097ec9bd2d28f12cfaafc4ce`
+used POD3 `.61`/`.62`, eight devices per host, BF16, T=8, P=6, H=5120,
+16 C AIVs and two epochs. Both target builds passed and the two hosts produced
+identical binaries. After all devices were confirmed idle, native ranks started
+but multiple ranks failed Host communication-table validation with
+`D/C physical SQ/CQ conflict or multi-worker queue share`. No round passed or
+kernel correctness result was obtained. Both launchers exited and no owned rank
+processes remained. Logs are under each host's
+`/home/cyj/combine-ep16-correctness-ed73c7f87384-95080722861f`.
+
+The runner had treated TileXR `wqn/cqn` as unique physical identities, although
+shared-QP creation initializes those fields to zero for different queues. The
+follow-up assigns descriptor identities from actual queue buffers and control
+addresses, checks full metadata consistency for peer aliases, and rejects shared
+control memory between distinct queues. Common queue-ownership validation is
+unchanged. Offline coverage accepts distinct zero-number queues, preserves peer
+aliases and still rejects cross-worker SQ sharing and inconsistent backing.
+The repaired runner requires another target build and EP16 run.

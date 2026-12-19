@@ -5,6 +5,7 @@
 // D/G snapshots are preloaded; all workspace access here uses a Host image.
 #include <deep_gemm/megamoe_pooled/combine/config.hpp>
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <cstring>
@@ -21,6 +22,33 @@ inline constexpr uint32_t kLocalRanks = 8;
 inline void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
 }
+
+// TileXR shared queues can all have wqn/cqn == 0. Descriptor IDs are
+// canonical Host labels for actual backing memory, not those hardware fields.
+struct QueueBacking {
+    // Buffer, producer, consumer, doorbell, completion count, atomic scratch.
+    std::array<uint64_t, 6> addresses;
+    std::array<uint32_t, 6> attributes;
+    bool operator==(const QueueBacking&) const = default;
+};
+
+struct QueueIdentities {
+    std::vector<QueueBacking> queues;
+    uint32_t identify(const QueueBacking& backing) {
+        require(backing.addresses[0] != 0, "missing physical queue backing");
+        for (uint32_t i = 0; i < queues.size(); ++i) {
+            const auto& existing = queues[i];
+            if (backing.addresses[0] == existing.addresses[0]) {
+                require(backing == existing, "inconsistent physical queue alias");
+                return i + 1u;
+            }
+            for (auto address : backing.addresses) for (auto prior : existing.addresses)
+                require(!address || !prior || address != prior, "distinct queues share control memory");
+        }
+        queues.push_back(backing);
+        return static_cast<uint32_t>(queues.size());
+    }
+};
 
 struct Options {
     uint32_t nnodes = 1, node_rank = 0, local_rank = 0;

@@ -137,6 +137,7 @@ bash tests/megamoe_pooled/run_combine.sh cpu
 反例，以及启动参数、八进程成功标记、失败/超时和进程组收尾。它们不能证明设备
 MTE/URMA 的可见性；真实多机结论必须来自目标环境全部 rank 的本次运行日志。
 
-目前已取得实际 CANN 9.2.0 的设备与 Native Host 编译、链接通过证据，尚未执行
-EP8/EP16 NPU 测试。环境、二进制哈希和编译修正见
+目前已取得实际 CANN 9.2.0 的设备与 Native Host 编译、链接通过证据。首次 EP16
+启动在 Host 通信表校验阶段失败，尚未取得 NPU 正确性通过结果。环境、失败记录
+和 Runner 队列身份映射修正见
 [Combine 验证记录](../../docs/specs/megamoe-pooled/05-combine-validation.md)。

@@ -106,8 +106,38 @@ void test_oracle() {
     }
 }
 
+void test_queue_identities() {
+    t::QueueIdentities sq_ids, cq_ids;
+    auto backing = [](uint64_t base) {
+        return t::QueueBacking{{base, base + 128, base + 256, base + 384, 0, 0}, {0, 6, 1024, 1, 0, 0}};
+    };
+    p::CommChannelDesc channels[3]{};
+    for (uint32_t i = 0; i < 3; ++i) {
+        auto& channel = channels[i];
+        channel.owner_pool = static_cast<uint32_t>(p::PoolId::kC);
+        channel.backend = static_cast<uint32_t>(p::CommBackend::kTileXrUrma);
+        channel.direction = static_cast<uint32_t>(i == 2 ? p::CommDirection::kAbortControl : p::CommDirection::kCombineReturn);
+        channel.owner_worker_id = i == 2 ? 0 : i;
+        channel.peer_rank = 1; channel.explicit_payload_base = 1;
+        channel.remote_reg_base = 4096; channel.remote_reg_bytes = 4096; channel.remote_ctrl_bytes = 128;
+        channel.physical_sq_id = sq_ids.identify(backing(0x10000ull + i * 4096));
+        channel.physical_cq_id = cq_ids.identify(backing(0x20000ull + i * 4096));
+    }
+    // A peer alias of the same SQ is stable, even though every wqn is zero.
+    t::require(sq_ids.identify(backing(0x10000)) == channels[0].physical_sq_id, "unstable peer queue alias");
+    p::RunConfig run{}; run.shape.num_ranks = 2;
+    run.comm_channels_ptr = reinterpret_cast<uintptr_t>(channels); run.num_comm_channels = 3;
+    t::require(p::validate_comm_table(run) == p::ValidateStatus::kOk, "distinct zero-number queues rejected");
+    channels[1].physical_sq_id = channels[0].physical_sq_id;
+    t::require(p::validate_comm_table(run) == p::ValidateStatus::kCommQueueConflict, "cross-worker SQ sharing accepted");
+    auto inconsistent = backing(0x10000); inconsistent.addresses[1] += 8;
+    rejected([&] { sq_ids.identify(inconsistent); });
+    auto shared_control = backing(0x90000); shared_control.addresses[2] = 0x10000 + 256;
+    rejected([&] { sq_ids.identify(shared_control); });
+}
+
 int main() {
-    test_routes(); test_oracle();
+    test_routes(); test_oracle(); test_queue_identities();
     t::Options invalid; invalid.nnodes = 33; rejected([&] { invalid.validate(); });
     invalid = {}; invalid.aivs = 62; rejected([&] { invalid.validate(); });
     invalid = {}; invalid.tokens = UINT32_MAX; rejected([&] { invalid.validate(); });

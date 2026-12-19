@@ -4,6 +4,19 @@
 
 直接对接 [Dispatch](01-dispatch.md) 和 [GMM](03-gmm.md)。计算 rank 的 C 发送结果，源 rank 的 C 接收并写最终 `Y`，并在 `DEnd` 后承接跨 rank `PeerAbort` 广播（`MM-006` 方案 A）。同一 rank 同时承担收发职责。
 
+## 文档分工与维护
+
+**本文是 Combine 的正式设计 Spec。** 后续详细设计直接扩展本文。开发时先查 [README.md](README.md) 确认公共协议，再按本文实现模块内部逻辑。联调时对照 [Dispatch](01-dispatch.md) 和 [GMM](03-gmm.md) 核对上下游的读写条件，并通过 [common.hpp](../../../deep_gemm/include/deep_gemm/megamoe_pooled/common.hpp) 核对公共数据结构、地址布局和同步原语。
+
+| 文件 | 内容与维护方式 |
+|---|---|
+| [README.md](README.md) | 定义模块边界、公共 GM 布局、信号发布条件和跨轮协议。跨模块实现遵循已联合定稿的版本。 |
+| [方案细化待定文档.md](方案细化待定文档.md) | 记录 `MM-001` 至 `MM-016` 的终审结论、决策依据和适用条件。按编号查阅公共约束的由来。 |
+| `05-combine.md`（本文） | 集中维护已确认的 Send、Reduce、UB、流水、同步、异常处理及验收要求。涉及公共协议的提案在联合评审通过前标注“待联合评审”。 |
+| [05-combine-internal-open-items.md](05-combine-internal-open-items.md) | 在 Combine 分支记录内部待确认项、备选方案、反例和容量分析。确认后将实现要求写入本文，保留评审依据供追溯。 |
+| [待确定项/05-combine.md](待确定项/05-combine.md) | 记录跨模块问题、影响范围、涉及的模块和修改建议，通过面向 `codex/megamoe-pooled-dev` 的 PR 联合评审。评审通过后按总设计同步更新公共协议和相关子文档。 |
+| `05-combine-validation.md`（验证阶段新增） | 记录功能、接口和性能验证结果，注明环境、Shape、资源配置、预热与测试次数、计时范围。区分理论估算、实测结果和未测项。 |
+
 ## 输入、输出、通信表与基址口径（`MM-001`/`MM-009`/`MM-011`/`MM-014`）
 
 | 对象 | 物理布局与访问要求 |

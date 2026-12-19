@@ -108,7 +108,7 @@ void vf_stage12a_direct_pull(
                         const uint32_t dst_peer = eu / L;
                         const uint32_t e_local = eu % L;
                         const uint32_t alpha_bits = (topk_weights != nullptr) ? asc_ldcg(topk_weights + li) : 0u;
-                        const uint64_t wire = pack_wire_meta_8b(li, alpha_bits);
+                        const uint64_t wire = simt::pack_wire_meta_8b(li, alpha_bits);
                         const uint64_t meta_idx = (static_cast<uint64_t>(e_local) * R + r) * recv_slot_cap + slot;
                         auto* dst_meta = reinterpret_cast<__gm__ uint64_t*>(
                             static_cast<uintptr_t>(peer_descs[dst_peer].remote_meta_base));
@@ -135,7 +135,7 @@ void vf_stage12a_direct_pull(
         const uint32_t e_local = eu % L;
         auto* dst_cnt = reinterpret_cast<__gm__ uint64_t*>(
             static_cast<uintptr_t>(peer_descs[dst_peer].remote_count_base));
-        asc_stcg(dst_cnt + e_local, pack_epoch_count(epoch, ub_cnt[eu]));
+        asc_stcg(dst_cnt + e_local, simt::pack_epoch_count(epoch, ub_cnt[eu]));
     }
     asc_threadfence();
 }
@@ -257,18 +257,29 @@ struct DeviceIO {
     const RunConfig& run;
     uint32_t local_id;
     uint32_t pool_size;
-    DispatchQueue data_qs[kMaxDataQueuesPerWorker]{
-        DispatchQueue{kUbWqeDataOff + 0u * kUbWqeQueueBytes},
-        DispatchQueue{kUbWqeDataOff + 1u * kUbWqeQueueBytes},
-        DispatchQueue{kUbWqeDataOff + 2u * kUbWqeQueueBytes},
-        DispatchQueue{kUbWqeDataOff + 3u * kUbWqeQueueBytes},
-    };
+    __ubuf__ uint8_t* ub_base;
+    DispatchQueue data_qs[kMaxDataQueuesPerWorker];
     uint32_t num_data_qs = 0u;
-    DispatchQueue abort_q{kUbWqeAbortOff};
+    DispatchQueue abort_q;
     uint32_t io_error = 0u;
 
-    __aicore__ DeviceIO(const RunConfig& r, uint32_t lid, uint32_t psz)
-        : run(r), local_id(lid), pool_size(psz) {}
+    template <typename T>
+    __aicore__ __ubuf__ T* ub_at(uint32_t off) const {
+        return reinterpret_cast<__ubuf__ T*>(ub_base + off);
+    }
+
+    __aicore__ DeviceIO(const RunConfig& r, uint32_t lid, uint32_t psz, __ubuf__ uint8_t* ub)
+        : run(r),
+          local_id(lid),
+          pool_size(psz),
+          ub_base(ub),
+          data_qs{
+              DispatchQueue{ub + kUbWqeDataOff + 0u * kUbWqeQueueBytes},
+              DispatchQueue{ub + kUbWqeDataOff + 1u * kUbWqeQueueBytes},
+              DispatchQueue{ub + kUbWqeDataOff + 2u * kUbWqeQueueBytes},
+              DispatchQueue{ub + kUbWqeDataOff + 3u * kUbWqeQueueBytes},
+          },
+          abort_q{ub + kUbWqeAbortOff} {}
 
     __aicore__ DispatchQueue* select_data_queue(const CommChannelDesc& ch) {
         for (uint32_t i = 0u; i < num_data_qs; ++i) {
@@ -535,7 +546,7 @@ struct DeviceIO {
     }
 
     __aicore__ void write_block_and_rows(uint32_t s, const BlockDesc& desc, const RowDesc* rows, uint32_t valid) {
-        auto* ub_blk = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbBlockBufOff));
+        auto* ub_blk = ub_at<uint32_t>(kUbBlockBufOff);
         ub_blk[0] = desc.epoch;
         ub_blk[1] = desc.b;
         ub_blk[2] = desc.kind;
@@ -545,7 +556,7 @@ struct DeviceIO {
         ub_blk[6] = 0u;
         ub_blk[7] = 0u;
 
-        auto* ub_rows = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbRowBufOff));
+        auto* ub_rows = ub_at<uint32_t>(kUbRowBufOff);
         for (uint32_t m = 0u; m < valid; ++m) {
             const uint32_t base = m * 5u;
             ub_rows[base + 0u] = rows[m].src_rank;
@@ -563,13 +574,13 @@ struct DeviceIO {
 
         auto* blk_gm = reinterpret_cast<__gm__ uint8_t*>(
             block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s));
-        copy_ub_to_gm(blk_gm, reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbBlockBufOff)),
+        copy_ub_to_gm(blk_gm, ub_at<uint8_t>(kUbBlockBufOff),
                       1u, 32u, 32u, kWriteThroughShare);
         if (valid > 0u) {
             auto* rows_gm = reinterpret_cast<__gm__ uint8_t*>(
                 row_desc_ptr(run.workspace_base, run.regions, s, 0u));
             const uint32_t row_bytes = valid * static_cast<uint32_t>(sizeof(RowDesc));
-            copy_ub_to_gm(rows_gm, reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbRowBufOff)),
+            copy_ub_to_gm(rows_gm, ub_at<uint8_t>(kUbRowBufOff),
                           1u, row_bytes, row_bytes, kWriteThroughShare);
         }
         pipe_fence<PIPE_MTE3, PIPE_S>(6u);
@@ -707,7 +718,7 @@ struct DeviceIO {
         const uint64_t x_total = static_cast<uint64_t>(Tmax) * H;
         const uint64_t sf_total = static_cast<uint64_t>(Tmax) * sf1_row_bytes(H);
 
-        auto* ub_pref = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbFastWqePeerPrefOff));
+        auto* ub_pref = ub_at<uint32_t>(kUbFastWqePeerPrefOff);
         const uint32_t pref_stride = L + 1u;
 
         uint32_t count = 0u;
@@ -783,11 +794,10 @@ struct DeviceIO {
         const uint64_t stride = l.row_payload_stride;
         auto* src_routes = region_ptr<SrcRouteEntry>(
             run.workspace_base, run.regions.d_send_staging, l.src_expert_routes_off);
-        auto* ub_ranges = reinterpret_cast<__ubuf__ DispatchFastWqeRange*>(static_cast<uintptr_t>(kUbFastWqeRangesOff));
-        auto* ub_cache = reinterpret_cast<__ubuf__ DispatchTileXRPeerCacheEntry*>(
-            static_cast<uintptr_t>(kUbFastWqePeerCacheOff));
-        auto* ub_pref = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbFastWqePeerPrefOff));
-        auto* ub_out = reinterpret_cast<__ubuf__ uint64_t*>(static_cast<uintptr_t>(kUbFastWqeScratchOff));
+        auto* ub_ranges = ub_at<DispatchFastWqeRange>(kUbFastWqeRangesOff);
+        auto* ub_cache = ub_at<DispatchTileXRPeerCacheEntry>(kUbFastWqePeerCacheOff);
+        auto* ub_pref = ub_at<uint32_t>(kUbFastWqePeerPrefOff);
+        auto* ub_out = ub_at<uint64_t>(kUbFastWqeScratchOff);
 
         // Process ONE physical SQ per step (Wave 0: batch 0 across all peers on this SQ;
         // Wave 1: SQ-grouped background batches for all peers on this SQ, zero SQ ping-pong!).
@@ -895,7 +905,7 @@ struct DeviceIO {
                 pipe_fence<PIPE_V, PIPE_S>(5u);
                 const bool do_commit = (ub_ranges[nr - 1u].flags != 0u);
                 q.flush_fast_wqe_bbs(
-                    reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbFastWqeScratchOff)),
+                    ub_at<uint8_t>(kUbFastWqeScratchOff),
                     bb, comps, do_commit);
                 out_q_idx = qi;
                 out_ranges = nr;
@@ -987,10 +997,10 @@ struct DeviceIO {
         constexpr uint32_t kUbSimtOwnOff = 18496u;       // 4096 B: uint8_t[4096]
         constexpr uint32_t kUbSimtCntOff = 22592u;       // 16384 B: uint32_t[4096]
 
-        auto* ub_descs = reinterpret_cast<__ubuf__ UbPeerMetaDesc*>(static_cast<uintptr_t>(kUbSimtPeerDescOff));
-        auto* ub_err = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbSimtErrOff));
-        auto* ub_own = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbSimtOwnOff));
-        auto* ub_cnt = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbSimtCntOff));
+        auto* ub_descs = ub_at<UbPeerMetaDesc>(kUbSimtPeerDescOff);
+        auto* ub_err = ub_at<uint32_t>(kUbSimtErrOff);
+        auto* ub_own = ub_at<uint8_t>(kUbSimtOwnOff);
+        auto* ub_cnt = ub_at<uint32_t>(kUbSimtCntOff);
 
         uint32_t n_owned_peers = 0u;
         const uint64_t meta_total_bytes =
@@ -1094,9 +1104,9 @@ struct DeviceIO {
         const uint32_t meta_b = l.meta_entry_bytes;
 
         constexpr uint32_t kUbS2SrcOff = 16384u;      // 16 KiB: up to 1024 x SrcRouteEntry (16B)
-        constexpr uint32_t kUbS2MetaOff = 159744u;    // 64 KiB rotating MTE3 pack buffer
+        constexpr uint32_t kUbS2MetaOff = 32768u;     // 64 KiB rotating MTE3 pack buffer (32768..98304)
         constexpr uint32_t kUbS2MetaCap = 65536u;
-        constexpr uint32_t kUbS2CntOff = 143360u;     // 16 KiB contiguous L*8 B count buffer
+        constexpr uint32_t kUbS2CntOff = 98304u;      // 16 KiB contiguous L*8 B count buffer (98304..114688)
 
         uint32_t meta_cursor = 0u;  // 32B-aligned byte cursor inside kUbS2MetaOff
         auto flush_meta_ub_if_needed = [&](uint32_t need_bytes) __aicore__ {
@@ -1109,20 +1119,20 @@ struct DeviceIO {
 
         auto pack_and_mte3_meta = [&](uint32_t e_global, uint32_t cnt, uint64_t dst_addr) __aicore__ {
             constexpr uint32_t kChunk = 1024u;
-            auto* ub_src = reinterpret_cast<__ubuf__ const uint32_t*>(static_cast<uintptr_t>(kUbS2SrcOff));
+            auto* ub_src = ub_at<const uint32_t>(kUbS2SrcOff);
             for (uint32_t base = 0u; base < cnt; base += kChunk) {
                 const uint32_t n = (cnt - base < kChunk) ? (cnt - base) : kChunk;
                 const uint32_t src_bytes = n * static_cast<uint32_t>(sizeof(SrcRouteEntry));
                 const uint32_t dst_bytes = n * meta_b;
                 flush_meta_ub_if_needed(dst_bytes);
                 copy_gm_to_ub(
-                    reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbS2SrcOff)),
+                    ub_at<uint8_t>(kUbS2SrcOff),
                     reinterpret_cast<__gm__ uint8_t*>(src_route_ptr(l, e_global, base)),
                     1u, src_bytes, src_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
                 pipe_fence<PIPE_MTE2, PIPE_S>(6u);
                 const uint32_t dst_ub_off = kUbS2MetaOff + meta_cursor;
                 if (l.compact_return_id) {
-                    auto* dst32 = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(dst_ub_off));
+                    auto* dst32 = ub_at<uint32_t>(dst_ub_off);
                     for (uint32_t i = 0u; i < n; ++i) {
                         const uint32_t s = i * 4u;
                         dst32[s + 0u] = ub_src[s + 0u];
@@ -1131,7 +1141,7 @@ struct DeviceIO {
                         dst32[s + 3u] = epoch;
                     }
                 } else {
-                    auto* dst64 = reinterpret_cast<__ubuf__ uint64_t*>(static_cast<uintptr_t>(dst_ub_off));
+                    auto* dst64 = ub_at<uint64_t>(dst_ub_off);
                     for (uint32_t i = 0u; i < n; ++i) {
                         const uint32_t s = i * 4u;
                         dst64[i] = pack_wire_meta_8b(ub_src[s + 0u], ub_src[s + 2u]);
@@ -1142,7 +1152,7 @@ struct DeviceIO {
                 pipe_fence<PIPE_S, PIPE_MTE2>(6u);
                 auto* dst_gm = reinterpret_cast<__gm__ uint8_t*>(
                     static_cast<uintptr_t>(dst_addr + static_cast<uint64_t>(base) * meta_b));
-                copy_ub_to_gm(dst_gm, reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(dst_ub_off)),
+                copy_ub_to_gm(dst_gm, ub_at<uint8_t>(dst_ub_off),
                               1u, dst_bytes, dst_bytes, kWriteThroughShare);
                 meta_cursor += (dst_bytes + 31u) & ~31u;
             }
@@ -1247,7 +1257,7 @@ struct DeviceIO {
             const uint32_t cnt_stride_u64 = ((cnt_bytes + 31u) & ~31u) / 8u;
             const uint64_t rel_off = inbox_count_rel_off(l, r, 0u);
             if (static_cast<uint64_t>(n_mte_peers) * cnt_stride_u64 * 8u <= 16384u) {
-                auto* ub_cnts = reinterpret_cast<__ubuf__ uint64_t*>(static_cast<uintptr_t>(kUbS2CntOff));
+                auto* ub_cnts = ub_at<uint64_t>(kUbS2CntOff);
                 for (uint32_t pi = 0u; pi < n_mte_peers; ++pi) {
                     const uint32_t peer = owned_mte_peers[pi];
                     auto* pbuf = ub_cnts + pi * cnt_stride_u64;
@@ -1272,8 +1282,7 @@ struct DeviceIO {
                         err_observed = io_error;
                         return false;
                     }
-                    auto* src_ub = reinterpret_cast<__ubuf__ uint8_t*>(
-                        static_cast<uintptr_t>(kUbS2CntOff + pi * cnt_stride_u64 * 8u));
+                    auto* src_ub = ub_at<uint8_t>(kUbS2CntOff + pi * cnt_stride_u64 * 8u);
                     copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(dst_addr)),
                                   src_ub, 1u, cnt_bytes, cnt_bytes, kWriteThroughShare);
                 }
@@ -1494,10 +1503,10 @@ struct DeviceIO {
             constexpr uint32_t kUbSimtErrOff = 18432u;
             constexpr uint32_t kUbSimtOwnOff = 18496u;
             constexpr uint32_t kUbSimtCntOff = 22592u;
-            auto* ub_descs = reinterpret_cast<__ubuf__ UbPeerMetaDesc*>(static_cast<uintptr_t>(kUbSimtPeerDescOff));
-            auto* ub_err = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbSimtErrOff));
-            auto* ub_own = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbSimtOwnOff));
-            auto* ub_cnt = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbSimtCntOff));
+            auto* ub_descs = ub_at<UbPeerMetaDesc>(kUbSimtPeerDescOff);
+            auto* ub_err = ub_at<uint32_t>(kUbSimtErrOff);
+            auto* ub_own = ub_at<uint8_t>(kUbSimtOwnOff);
+            auto* ub_cnt = ub_at<uint32_t>(kUbSimtCntOff);
             for (uint32_t peer = 0u; peer < R; ++peer) {
                 ub_descs[peer].remote_meta_base = 0u;
                 ub_descs[peer].remote_count_base = 0u;
@@ -1541,14 +1550,14 @@ struct DeviceIO {
         constexpr uint32_t kUbS1TouchedOff = 82176u;  //  8 KiB: 2048 x u32
         constexpr uint32_t kUbS1RoutesOff = 90368u;   // 32 KiB: 2048 x 16 B SrcRouteEntry
 
-        auto* ub_idx = reinterpret_cast<__ubuf__ const int64_t*>(static_cast<uintptr_t>(kUbS1IdxOff));
-        auto* ub_wgt = reinterpret_cast<__ubuf__ const uint32_t*>(static_cast<uintptr_t>(kUbS1WgtOff));
-        auto* ub_ret = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbS1RetOff));
-        auto* ub_exp = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbS1ExpOff));
-        auto* ub_cnt = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbS1CntOff));
-        auto* ub_off = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbS1OffOff));
-        auto* ub_touched = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbS1TouchedOff));
-        auto* ub_routes = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbS1RoutesOff));
+        auto* ub_idx = ub_at<const int64_t>(kUbS1IdxOff);
+        auto* ub_wgt = ub_at<const uint32_t>(kUbS1WgtOff);
+        auto* ub_ret = ub_at<uint32_t>(kUbS1RetOff);
+        auto* ub_exp = ub_at<uint32_t>(kUbS1ExpOff);
+        auto* ub_cnt = ub_at<uint32_t>(kUbS1CntOff);
+        auto* ub_off = ub_at<uint32_t>(kUbS1OffOff);
+        auto* ub_touched = ub_at<uint32_t>(kUbS1TouchedOff);
+        auto* ub_routes = ub_at<uint32_t>(kUbS1RoutesOff);
 
         for (uint32_t e = 0u; e < E; ++e) ub_cnt[e] = 0u;
 
@@ -1569,11 +1578,11 @@ struct DeviceIO {
             const uint32_t wgt_bytes = ntp * static_cast<uint32_t>(sizeof(uint32_t));
 
             copy_gm_to_ub(
-                reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbS1IdxOff)),
+                ub_at<uint8_t>(kUbS1IdxOff),
                 reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.topk_idx + flat_base * sizeof(int64_t))),
                 1u, idx_bytes, idx_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
             copy_gm_to_ub(
-                reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbS1WgtOff)),
+                ub_at<uint8_t>(kUbS1WgtOff),
                 reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.topk_weights + flat_base * sizeof(float))),
                 1u, wgt_bytes, wgt_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
             pipe_fence<PIPE_MTE2, PIPE_S>(6u);
@@ -1660,12 +1669,12 @@ struct DeviceIO {
             // Burst-write expect_mask[t0..t0+nt) and return_map[flat_base..flat_base+ntp).
             auto* exp_gm = region_ptr<uint8_t>(
                 run.workspace_base, run.regions.expect_mask, static_cast<uint64_t>(t0) * sizeof(uint32_t));
-            copy_ub_to_gm(exp_gm, reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbS1ExpOff)),
+            copy_ub_to_gm(exp_gm, ub_at<uint8_t>(kUbS1ExpOff),
                           1u, nt * static_cast<uint32_t>(sizeof(uint32_t)),
                           nt * static_cast<uint32_t>(sizeof(uint32_t)), kWriteThroughShare);
             auto* ret_gm = region_ptr<uint8_t>(
                 run.workspace_base, run.regions.return_map, flat_base * sizeof(uint32_t));
-            copy_ub_to_gm(ret_gm, reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbS1RetOff)),
+            copy_ub_to_gm(ret_gm, ub_at<uint8_t>(kUbS1RetOff),
                           1u, wgt_bytes, wgt_bytes, kWriteThroughShare);
 
             // Reserve one contiguous GM slice per touched expert and burst-write its SrcRouteEntries.
@@ -1684,8 +1693,8 @@ struct DeviceIO {
                     return false;
                 }
                 auto* dst_gm = reinterpret_cast<__gm__ uint8_t*>(src_route_ptr(l, eu, gm_slot));
-                auto* src_ub = reinterpret_cast<__ubuf__ uint8_t*>(
-                    static_cast<uintptr_t>(kUbS1RoutesOff + read_cursor * static_cast<uint32_t>(sizeof(SrcRouteEntry))));
+                auto* src_ub = ub_at<uint8_t>(
+                    kUbS1RoutesOff + read_cursor * static_cast<uint32_t>(sizeof(SrcRouteEntry)));
                 const uint32_t rbytes = cnt * static_cast<uint32_t>(sizeof(SrcRouteEntry));
                 copy_ub_to_gm(dst_gm, src_ub, 1u, rbytes, rbytes, kWriteThroughShare);
                 read_cursor += (cnt + 1u) & ~1u;
@@ -1702,15 +1711,15 @@ struct DeviceIO {
         const DispatchPrivateLayout& l, uint32_t e_local, uint32_t e_global, uint32_t src, uint32_t cnt, uint32_t epoch
     ) {
         constexpr uint32_t kChunk = 128u;  // 128 * 16B = 2048B <= kUbCopyScratchOff (4096B) & kUbRowBufOff (2560B)
-        auto* ub_src = reinterpret_cast<__ubuf__ const uint32_t*>(static_cast<uintptr_t>(kUbCopyScratchOff));
-        auto* ub_dst32 = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(kUbRowBufOff));
-        auto* ub_dst64 = reinterpret_cast<__ubuf__ uint64_t*>(static_cast<uintptr_t>(kUbRowBufOff));
+        auto* ub_src = ub_at<const uint32_t>(kUbCopyScratchOff);
+        auto* ub_dst32 = ub_at<uint32_t>(kUbRowBufOff);
+        auto* ub_dst64 = ub_at<uint64_t>(kUbRowBufOff);
 
         for (uint32_t base = 0u; base < cnt; base += kChunk) {
             const uint32_t n = (cnt - base < kChunk) ? (cnt - base) : kChunk;
             const uint32_t src_bytes = n * static_cast<uint32_t>(sizeof(SrcRouteEntry));
             copy_gm_to_ub(
-                reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbCopyScratchOff)),
+                ub_at<uint8_t>(kUbCopyScratchOff),
                 reinterpret_cast<__gm__ uint8_t*>(src_route_ptr(l, e_global, base)),
                 1u, src_bytes, src_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
             pipe_fence<PIPE_MTE2, PIPE_S>(6u);
@@ -1735,7 +1744,7 @@ struct DeviceIO {
             const uint32_t dst_bytes = n * l.meta_entry_bytes;
             const uint64_t dst_off = inbox_meta_rel_off(l, e_local, src, base);
             auto* dst_gm = region_ptr<uint8_t>(run.workspace_base, run.regions.d_recv_inbox, dst_off);
-            copy_ub_to_gm(dst_gm, reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbRowBufOff)),
+            copy_ub_to_gm(dst_gm, ub_at<uint8_t>(kUbRowBufOff),
                           1u, dst_bytes, dst_bytes, kWriteThroughShare);
             pipe_fence<PIPE_MTE3, PIPE_S>(6u);
         }
@@ -1757,12 +1766,12 @@ struct DeviceIO {
         }
         const uint64_t off = inbox_meta_rel_off(l, e_local, src, idx_begin);
         auto* src_gm = region_ptr<uint8_t>(run.workspace_base, run.regions.d_recv_inbox, off);
-        copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbCopyScratchOff)),
+        copy_gm_to_ub(ub_at<uint8_t>(kUbCopyScratchOff),
                       src_gm, 1u, bytes, bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
         pipe_fence<PIPE_MTE2, PIPE_S>(6u);
 
         if (l.compact_return_id) {
-            auto* ub32 = reinterpret_cast<__ubuf__ const uint32_t*>(static_cast<uintptr_t>(kUbCopyScratchOff));
+            auto* ub32 = ub_at<const uint32_t>(kUbCopyScratchOff);
             for (uint32_t i = 0u; i < count; ++i) {
                 const uint32_t s = i * 4u;
                 if (ub32[s + 3u] != expected_epoch) return false;
@@ -1773,7 +1782,7 @@ struct DeviceIO {
             }
             return true;
         }
-        auto* ub64 = reinterpret_cast<__ubuf__ const uint64_t*>(static_cast<uintptr_t>(kUbCopyScratchOff));
+        auto* ub64 = ub_at<const uint64_t>(kUbCopyScratchOff);
         for (uint32_t i = 0u; i < count; ++i) {
             const uint64_t rec = ub64[i];
             if ((static_cast<uint32_t>(rec) & kWireArrivalBit) == 0u) return false;
@@ -1836,14 +1845,14 @@ struct DeviceIO {
 
         if (ch->backend == static_cast<uint32_t>(CommBackend::kMte)) {
             constexpr uint32_t kChunk = 128u;
-            auto* ub_src = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbCopyScratchOff));
-            auto* ub_dst32 = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbRowBufOff));
-            auto* ub_dst64 = reinterpret_cast<__ubuf__ volatile uint64_t*>(static_cast<uintptr_t>(kUbRowBufOff));
+            auto* ub_src = ub_at<volatile uint32_t>(kUbCopyScratchOff);
+            auto* ub_dst32 = ub_at<volatile uint32_t>(kUbRowBufOff);
+            auto* ub_dst64 = ub_at<volatile uint64_t>(kUbRowBufOff);
             for (uint32_t base = 0u; base < cnt; base += kChunk) {
                 const uint32_t n = (cnt - base < kChunk) ? (cnt - base) : kChunk;
                 const uint32_t src_bytes = n * static_cast<uint32_t>(sizeof(SrcRouteEntry));
                 copy_gm_to_ub(
-                    reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbCopyScratchOff)),
+                    ub_at<uint8_t>(kUbCopyScratchOff),
                     reinterpret_cast<__gm__ uint8_t*>(src_route_ptr(l, e_global, base)),
                     1u, src_bytes, src_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
                 pipe_fence<PIPE_MTE2, PIPE_S>(6u);
@@ -1866,7 +1875,7 @@ struct DeviceIO {
                 const uint32_t dst_bytes = n * l.meta_entry_bytes;
                 auto* dst_gm = reinterpret_cast<__gm__ uint8_t*>(
                     static_cast<uintptr_t>(dst_addr + static_cast<uint64_t>(base) * l.meta_entry_bytes));
-                copy_ub_to_gm(dst_gm, reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbRowBufOff)),
+                copy_ub_to_gm(dst_gm, ub_at<uint8_t>(kUbRowBufOff),
                               1u, dst_bytes, dst_bytes, kWriteThroughShare);
                 pipe_fence<PIPE_MTE3, PIPE_S>(6u);
             }
@@ -1965,8 +1974,8 @@ struct DeviceIO {
                 const uint32_t st = src_row_seq & 1u;
                 const uint32_t ub_x_off = kUbSendOff + st * 8192u;
                 const uint32_t ub_sf_off = ub_x_off + 7168u;
-                auto* ub_x = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(ub_x_off));
-                auto* ub_sf = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(ub_sf_off));
+                auto* ub_x = ub_at<uint8_t>(ub_x_off);
+                auto* ub_sf = ub_at<uint8_t>(ub_sf_off);
                 copy_gm_to_ub(ub_x, reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(src_x)),
                               1u, H, H, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
                 copy_gm_to_ub(ub_sf, reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(src_sf)),
@@ -1978,8 +1987,8 @@ struct DeviceIO {
                               ub_sf, 1u, sf_bytes, sf_bytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
                 pipe_fence<PIPE_MTE3, PIPE_MTE2>(3u + st);
             } else {
-                mte_copy_bytes(src_x, dst_addr, H);
-                mte_copy_bytes(src_sf, dst_addr + H, sf_bytes);
+                mte_copy_bytes(ub_base, src_x, dst_addr, H);
+                mte_copy_bytes(ub_base, src_sf, dst_addr + H, sf_bytes);
             }
             return true;
         }
@@ -2007,8 +2016,8 @@ struct DeviceIO {
             run.workspace_base + run.regions.d_send_staging.offset + l.send_payload_staging_off +
             static_cast<uint64_t>(local_id) * worker_rows * l.row_payload_stride;
         const uint64_t stg_row = worker_base + static_cast<uint64_t>(local_slot) * l.row_payload_stride;
-        mte_copy_bytes(src_x, stg_row, H);
-        mte_copy_bytes(src_sf, stg_row + H, sf_bytes);
+        mte_copy_bytes(ub_base, src_x, stg_row, H);
+        mte_copy_bytes(ub_base, src_sf, stg_row + H, sf_bytes);
         return q->write(*ch, stg_row, dst_addr, static_cast<uint32_t>(l.row_payload_stride));
     }
 
@@ -2082,7 +2091,7 @@ struct DeviceIO {
         const DispatchPrivateLayout& l, uint32_t slot, uint32_t valid,
         const uint32_t* row_src, const uint32_t* row_token, const uint32_t* row_payload_seq
     ) {
-        mte_copy_routed_block_payload(run, l, slot, valid, row_src, row_token, row_payload_seq,
+        mte_copy_routed_block_payload(ub_base, run, l, slot, valid, row_src, row_token, row_payload_seq,
                                       /*push_payload_for_remote=*/true);
     }
 
@@ -2137,10 +2146,14 @@ __aicore__ inline void run_dispatch_pool_impl(
     const RunConfig& run, uint32_t local_id, uint32_t pool_size,
     __gm__ uint64_t* external_trace_buf = nullptr, uint32_t external_trace_cap = 0u
 ) {
-    dispatch::DeviceIO io(run, local_id, pool_size);
-    dispatch::Engine<dispatch::DeviceIO, kEnableTrace> engine(
-        run, local_id, pool_size, io, external_trace_buf, external_trace_cap);
-    engine.run();
+    if ASCEND_IS_AIV {
+        // Declare a spanning UB window so dav-c310 SIMT LDS/STS bounds cover all UB/SIMT scratch.
+        alignas(64) __ubuf__ uint8_t ub_window[dispatch::kUbDispatchWindowBytes];
+        dispatch::DeviceIO io(run, local_id, pool_size, ub_window);
+        dispatch::Engine<dispatch::DeviceIO, kEnableTrace> engine(
+            run, local_id, pool_size, io, external_trace_buf, external_trace_cap);
+        engine.run();
+    }
 }
 
 __aicore__ inline void run_dispatch_pool_traced(

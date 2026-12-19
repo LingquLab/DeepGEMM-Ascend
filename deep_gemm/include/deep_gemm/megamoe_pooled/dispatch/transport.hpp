@@ -48,6 +48,7 @@ inline constexpr uint32_t kUbFastWqeScratchOff = 143360u;    // 4096 B: 64 BBs x
 inline constexpr uint32_t kUbFastWqeRangesOff = 147456u;     // 2048 B: 32 x 64 B DispatchFastWqeRange
 inline constexpr uint32_t kUbFastWqePeerCacheOff = 149504u;  // 4096 B: 64 x 64 B DispatchTileXRPeerCacheEntry
 inline constexpr uint32_t kUbFastWqePeerPrefOff = 153600u;   // 4352 B: 64 x 17 x 4 B per-peer expert prefixes
+inline constexpr uint32_t kUbDispatchWindowBytes = 158016u;  // 64B-aligned spanning window covering all UB/SIMT regions
 
 // 256-thread SIMT VF constructing a batch of 2-Row/4-SGE URMA Fast-WQEs + optional trailing
 // chunk_ready WQE directly in UB (absorbed from 391685e::dispatch_wqe.hpp, generalized to any L <= 16).
@@ -123,13 +124,14 @@ __aicore__ __forceinline__ void pipe_fence(uint32_t event_id = 0u) {
 
 // Generic byte copy via UB scratch (used for MTE peer copies / registered send staging).
 __aicore__ inline void mte_copy_bytes(
+    __ubuf__ uint8_t* ub_base,
     uint64_t src_addr,
     uint64_t dst_addr,
     uint64_t total_bytes,
     asc_load_l2_cache_mode load_mode = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
     asc_store_l2_cache_mode store_mode = asc_store_l2_cache_mode::NOTALLOC_CLEAN
 ) {
-    auto* ub = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbCopyScratchOff));
+    auto* ub = ub_base + kUbCopyScratchOff;
     for (uint64_t off = 0u; off < total_bytes; off += 4096u) {
         const uint32_t chunk = (total_bytes - off < 4096u)
                                    ? static_cast<uint32_t>(total_bytes - off)
@@ -154,6 +156,7 @@ __aicore__ inline void mte_copy_bytes(
 //      direct from peer's registered input_x / input_x_sf (0 SendPayloadBatch, 0 RecvInboxWait!)
 //   3. Remote Push Inbox (kTileXrUrma / kUrma / kMte without DirectPull): from local d_recv_inbox
 __aicore__ inline void mte_copy_routed_block_payload(
+    __ubuf__ uint8_t* ub_base,
     const RunConfig& run,
     const DispatchPrivateLayout& layout,
     uint32_t slot,
@@ -222,8 +225,8 @@ __aicore__ inline void mte_copy_routed_block_payload(
             }
             const auto l2_ld = (src != run.shape.rank) ? asc_load_l2_cache_mode::NOTALLOC_DROP
                                                        : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
-            mte_copy_bytes(src_x, x1_slot_base + static_cast<uint64_t>(m) * H, H, l2_ld, kWriteThroughShare);
-            mte_copy_bytes(src_sf, sf1_slot_base + static_cast<uint64_t>(m) * sf_bytes, sf_bytes,
+            mte_copy_bytes(ub_base, src_x, x1_slot_base + static_cast<uint64_t>(m) * H, H, l2_ld, kWriteThroughShare);
+            mte_copy_bytes(ub_base, src_sf, sf1_slot_base + static_cast<uint64_t>(m) * sf_bytes, sf_bytes,
                            l2_ld, kWriteThroughShare);
         }
         return;
@@ -256,10 +259,8 @@ __aicore__ inline void mte_copy_routed_block_payload(
             ++run_len;
         }
 
-        auto* ub_x = reinterpret_cast<__ubuf__ uint8_t*>(
-            static_cast<uintptr_t>(kUbPullXOff + stage * kUbPullXStageBytes));
-        auto* ub_sf = reinterpret_cast<__ubuf__ uint8_t*>(
-            static_cast<uintptr_t>(kUbPullSfOff + stage * kUbPullSfStageBytes));
+        auto* ub_x = ub_base + kUbPullXOff + stage * kUbPullXStageBytes;
+        auto* ub_sf = ub_base + kUbPullSfOff + stage * kUbPullSfStageBytes;
         const auto l2_ld = (src != run.shape.rank) ? asc_load_l2_cache_mode::NOTALLOC_DROP
                                                    : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
 
@@ -342,8 +343,8 @@ struct DispatchQueue {
     uint32_t error = 0u, qp = 0u, domain = 0u, device = 0u, physical_sq = 0u, physical_cq = 0u;
 
     __aicore__ DispatchQueue() = default;
-    __aicore__ explicit DispatchQueue(uint32_t ub_offset)
-        : scratch(reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(ub_offset))) {}
+    __aicore__ explicit DispatchQueue(__ubuf__ uint8_t* ub_scratch)
+        : scratch(ub_scratch) {}
 
     __aicore__ bool is_bound() const { return sq != nullptr; }
     __aicore__ bool matches(const CommChannelDesc& desc) const {
@@ -553,7 +554,7 @@ struct DispatchQueue {
     bool has_fast_cache = false;
     static constexpr uint32_t kOrderedCompletionFlags = 0u;
     __aicore__ DispatchQueue() = default;
-    __aicore__ explicit DispatchQueue(uint32_t) {}
+    __aicore__ explicit DispatchQueue(__ubuf__ uint8_t*) {}
     __aicore__ bool is_bound() const { return false; }
     __aicore__ bool matches(const CommChannelDesc&) const { return false; }
     __aicore__ uint32_t sq_depth() const { return 0u; }

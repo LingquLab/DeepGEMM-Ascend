@@ -224,7 +224,7 @@ __aicore__ constexpr uint32_t barrier_tag_phase(uint64_t tag) {
     return static_cast<uint32_t>(tag & 0xffffffffu);
 }
 
-DG_DISPATCH_SIMT_CALLEE constexpr uint64_t pack_epoch_count(uint32_t epoch, uint32_t count) {
+__aicore__ constexpr uint64_t pack_epoch_count(uint32_t epoch, uint32_t count) {
     return (static_cast<uint64_t>(epoch) << 32u) | static_cast<uint64_t>(count);
 }
 
@@ -236,10 +236,23 @@ __aicore__ constexpr uint32_t epoch_count_value(uint64_t packed) {
     return static_cast<uint32_t>(packed & 0xffffffffu);
 }
 
+__aicore__ constexpr uint64_t pack_wire_meta_8b(uint32_t token_topk_idx, uint32_t alpha_bits) {
+    return (static_cast<uint64_t>(alpha_bits) << 32u) |
+           static_cast<uint64_t>(kWireArrivalBit | (token_topk_idx & kWireIdxMask));
+}
+
+namespace simt {
+
+DG_DISPATCH_SIMT_CALLEE constexpr uint64_t pack_epoch_count(uint32_t epoch, uint32_t count) {
+    return (static_cast<uint64_t>(epoch) << 32u) | static_cast<uint64_t>(count);
+}
+
 DG_DISPATCH_SIMT_CALLEE constexpr uint64_t pack_wire_meta_8b(uint32_t token_topk_idx, uint32_t alpha_bits) {
     return (static_cast<uint64_t>(alpha_bits) << 32u) |
            static_cast<uint64_t>(kWireArrivalBit | (token_topk_idx & kWireIdxMask));
 }
+
+}  // namespace simt
 
 __aicore__ constexpr void unpack_wire_meta_8b(
     uint64_t rec, uint32_t& out_token_topk_idx, uint32_t& out_alpha_bits

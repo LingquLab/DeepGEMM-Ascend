@@ -423,6 +423,7 @@ struct DeviceWgsContext {
         host_cfg.workspace_bytes = rt.total_bytes;
         host_cfg.activation_clamp = clamp_val;
         host_cfg.gmm_dynamic_l2_evict = 1u;
+        host_cfg.gmm_deferred_fix_publish = 1u;
 
         dev_cfg = host_cfg;
         dev_cfg.workspace_base = reinterpret_cast<uint64_t>(d_ws);
@@ -881,6 +882,77 @@ static void run_benchmark(aclrtFuncHandle fn_wgs, aclrtStream stream) {
             std::printf("[BENCH] Stage 2 W+G+S (32 AIC G + 16 AIV0 W + 18 AIV1 S) | "
                         "H=%u I=%u L=%u F=%u blocks=%u | %s | mean=%.2f us, p50=%.2f us, p95=%.2f us\n",
                         H, I, L, F, total_blocks, cold_l2 ? "Cold L2 (256MiB)" : "Hot L2", mean, p50, p95);
+
+            ACL_CHECK(aclrtDestroyEvent(ev0));
+            ACL_CHECK(aclrtDestroyEvent(ev1));
+        }
+
+        ACL_CHECK(aclrtFree(d_sig_template));
+        ctx.free_all();
+    }
+
+    // Also benchmark EP64 per-rank BS=1024, TopK=6, E=384 (L=6, F=0, 48 routed blocks = 6144 rows)
+    {
+        const uint32_t total_blocks = L * 8u;  // 48 blocks (1024 rows/expert)
+        const uint32_t B = total_blocks + 2u;
+        DeviceWgsContext ctx;
+        ctx.allocate(L, 0u, 1024u, 1024u, H, I, B, 32u, 16u, 18u, 7u, 7.0f);
+        std::memset(region_ptr<uint8_t>(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.sf1, 0u),
+                    0x7f, ctx.host_cfg.regions.sf1.bytes);
+        std::vector<BlockSpec> blocks;
+        blocks.reserve(total_blocks);
+        for (uint32_t e = 0u; e < L; ++e) {
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                blocks.push_back({0u, e, k * 128u, 128u, std::vector<float>(128u, 0.5f)});
+            }
+        }
+        ctx.prepare_dispatch_snapshot(blocks);
+        ctx.upload_all(stream);
+
+        const uint64_t sig_off = ctx.host_cfg.regions.local_signal_zero_begin;
+        const uint64_t sig_len = ctx.host_cfg.regions.local_signal_zero_bytes;
+        void* d_sig_template = nullptr;
+        ACL_CHECK(aclrtMalloc(&d_sig_template, sig_len, ACL_MEM_MALLOC_HUGE_FIRST));
+        ACL_CHECK(aclrtMemcpyAsync(d_sig_template, sig_len, ctx.h_ws.data() + sig_off, sig_len,
+                                   ACL_MEMCPY_HOST_TO_DEVICE, stream));
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+
+        for (bool cold_l2 : {false, true}) {
+            constexpr int kWarmup = 10;
+            constexpr int kIters = 30;
+            std::vector<float> times_us;
+            times_us.reserve(kIters);
+
+            aclrtEvent ev0 = nullptr, ev1 = nullptr;
+            ACL_CHECK(aclrtCreateEvent(&ev0));
+            ACL_CHECK(aclrtCreateEvent(&ev1));
+
+            for (int it = -kWarmup; it < kIters; ++it) {
+                ACL_CHECK(aclrtMemcpyAsync(static_cast<uint8_t*>(ctx.d_ws) + sig_off, sig_len,
+                                           d_sig_template, sig_len, ACL_MEMCPY_DEVICE_TO_DEVICE, stream));
+                if (cold_l2) {
+                    ACL_CHECK(aclrtMemsetAsync(d_flush, flush_bytes, (it & 0xff), flush_bytes, stream));
+                }
+                ACL_CHECK(aclrtRecordEvent(ev0, stream));
+                launch_kernel(fn_wgs, ctx.dev_cfg, stream);
+                ACL_CHECK(aclrtRecordEvent(ev1, stream));
+                ACL_CHECK(aclrtSynchronizeEvent(ev1));
+                float ms = 0.0f;
+                ACL_CHECK(aclrtEventElapsedTime(&ms, ev0, ev1));
+                if (it >= 0) times_us.push_back(ms * 1000.0f);
+            }
+            ctx.download_ws(stream);
+            CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.w_end, 0u) == 7u);
+            CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.s_end, 0u) == 7u);
+            CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.g_end, 0u) == 7u);
+
+            std::sort(times_us.begin(), times_us.end());
+            const double mean = std::accumulate(times_us.begin(), times_us.end(), 0.0) / times_us.size();
+            const float p50 = times_us[times_us.size() / 2u];
+            const float p95 = times_us[(times_us.size() * 95u) / 100u];
+            std::printf("[BENCH] Stage 2 W+G+S (32 AIC G + 16 AIV0 W + 18 AIV1 S) | "
+                        "H=%u I=%u L=%u F=0 blocks=%u (BS1024/rank TopK=6) | %s | mean=%.2f us, p50=%.2f us, p95=%.2f us\n",
+                        H, I, L, total_blocks, cold_l2 ? "Cold L2 (256MiB)" : "Hot L2", mean, p50, p95);
 
             ACL_CHECK(aclrtDestroyEvent(ev0));
             ACL_CHECK(aclrtDestroyEvent(ev1));

@@ -1,22 +1,22 @@
 #pragma once
 
 // Copyright (c) 2026, DeepGEMM Ascend contributors.
-// MegaMoE v2 GMM pool cooperative scheduler and state machine.
+// MegaMoE v2 GMM pool decentralized lock-free Block-Job Ring scheduler and state machine.
 //
-// Design (aligned with MM-001..MM-016 and confirmed I-01..I-07):
-//   - Zero-CAS, zero-dedicated-core-waste: worker 0 cooperatively pumps schedule_step()
-//     between its own Cube GEMM tiles and owns all per-block/per-expert state transitions,
-//     error publication (MM-005 single publisher), GDone, W1Free/W2Free, and GEnd.
-//   - Per-worker lock-free SPSC inbox & completion queues (128 B isolated indices):
-//     works with any G pool size N_G in [1, 32] without fixed-32-core assumptions.
-//   - Dual Locality Domain affinity: assigns n < N_tiles/2 preferentially to domain-0 AICs
-//     (phys_aic < 16) and n >= N_tiles/2 to domain-1 AICs (phys_aic >= 16), overflowing to
-//     idle workers in the other domain for dynamic load balance.
-//   - Shared-first priority: shared GMM1/GMM2 (zero-copy X/X_SF + FP8 weights) run first to
-//     hide Dispatch communication and W-pool pre-expansion of routed experts 0, 1, 2.
-//   - Strict lockstep 3+3 weight pool release (A2): for every routed expert e (including
-//     empty experts with ExpertBlockCount[e] == 0), G observes W{1,2}Ready[e%3] == 1+e/3
-//     before publishing W{1,2}Free[e%3] == 1+e/3, preventing skipped generations.
+// Design (aligned with MM-001..MM-017 and P0+P1 Ascend A5 performance optimization):
+//   - Two-level decentralized dispatch eliminates single-core SPSC serialization:
+//       * Worker 0 manages block-level lifecycle (PlanReady/XReady/ExpertBlockCount/DEnd,
+//         3+3 weight pool WReady/WFree lockstep, GDone, GEnd, first-error publication) and
+//         publishes coarse GmmBlockJob entries (~10x fewer GM writes than per-tile SPSC).
+//       * ALL N_G AIC cores (including AIC 0 when >= 2 jobs are active) claim N512 tiles
+//         in parallel via 128 B isolated hardware atomic counters (claim_dom0 / claim_dom1),
+//         preserving Dual Locality Domain L2 affinity with automatic cross-domain work stealing.
+//   - Dual-layer deferred Fixpipe support (P1 / Opt-4): AicTileExecutor can attach
+//     &job.done_tiles to PendingFix so PIPE_FIX retirement, GUReady/ZReady release, and
+//     done_tiles atomic increment overlap behind the next tile's MTE2/MMA without ever
+//     violating MM-002 (GDone/WFree wait until all tiles' PIPE_FIX + signals retire).
+//   - Ring wraparound ABA safety: kGmmJobRingCap = 256 (0 wraparounds up to 128 blocks),
+//     plus lazy per-worker cursor tracking when job_tail >= kGmmJobRingCap.
 
 #include <cstdint>
 
@@ -24,19 +24,16 @@
 
 namespace deep_gemm::megamoe_pooled {
 
-inline constexpr uint32_t kGmmWorkerQueueCap = 32u;
-inline constexpr uint32_t kGmmWorkerQueueMask = kGmmWorkerQueueCap - 1u;
-static_assert((kGmmWorkerQueueCap & kGmmWorkerQueueMask) == 0u);
+inline constexpr uint32_t kGmmJobRingCap = 256u;
+inline constexpr uint32_t kGmmJobRingMask = kGmmJobRingCap - 1u;
+static_assert((kGmmJobRingCap & kGmmJobRingMask) == 0u);
 
 enum class GmmTaskFlags : uint32_t {
     kNone = 0u,
     kIsLastWeightReader = 1u << 0,
 };
 
-// Avoid alignas(>8) on device stack structs: Bisheng 15.0.5 AIC backend can place
-// alignas(32) locals at 8-byte-only stack offsets while LLVM lowers field offsets
-// with bitwise OR, silently corrupting fields. GM arrays remain 64 B aligned inside
-// alignas(128) GmmWorkerChannel.
+// Avoid alignas(>8) on device stack structs (Bisheng 15.0.5 AIC stack alignment quirk).
 struct GmmTask {
     uint32_t slot;        // Row-block slot s = b % B
     uint32_t gen;         // Generation g = 1 + b / B
@@ -66,96 +63,88 @@ struct GmmDoneRecord {
 };
 static_assert(sizeof(GmmDoneRecord) == 64u);
 
-// 64 B aligned 64-bit word slot for strict-aliasing-safe, device-coherent SPSC entries.
-struct GmmQueueSlot64 {
-    uint64_t words[8];
+struct GmmBlockJobMeta {
+    uint32_t slot;
+    uint32_t gen;
+    uint32_t b;
+    uint32_t expert;
+    uint32_t first;
+    uint32_t valid;
+    uint32_t num_tiles;
+    uint32_t split_n;
+    uint32_t layer;     // 1 = GMM1, 2 = GMM2
+    uint32_t kind;      // 0 = routed, 1 = shared
+    uint32_t flags;     // GmmTaskFlags
+    uint32_t allow_w0;  // 1 if worker 0 may execute tiles from this job without risking ActReady stall
 };
-static_assert(sizeof(GmmQueueSlot64) == 64u);
+
+static_assert(kBlockM <= 511u, "valid fits in 9 bits");
 
 __aicore__ inline uint64_t pack_u32_pair(uint32_t lo, uint32_t hi) {
     return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32u);
 }
 
-// Device-coherent packed 64-bit helpers for cross-AIC __gm__ SPSC queue entries
-// (Bisheng forbids direct __gm__ <-> local struct copy/assign and requires uncached
-// device loads/stores across distinct AIC cores).
-// Packing GmmTask into 3 x uint64_t minimizes uncached GM transactions while preserving
-// full 32-bit range for slot, gen, b, expert, and first.
-static_assert(kBlockM <= 511u, "valid fits in 9 bits");
+inline constexpr uint32_t kGmmClaimDoneSentinel = 0x80000000u;
+
+// 128 B cache-line-isolated block-layer job entry (512 B total: metadata + dom0 claim + dom1 claim + done).
+// claim_dom0 is initialized to (kGmmClaimDoneSentinel - split_n); claim_dom1 to
+// (kGmmClaimDoneSentinel - (num_tiles - split_n)). A single load32 >= kGmmClaimDoneSentinel
+// skips exhausted jobs without reading words[0..2].
+struct alignas(128) GmmBlockJob {
+    uint64_t words[16];     // Line 0 (128 B): immutable packed GmmBlockJobMeta in words[0..2]
+    SignalSlot claim_dom0;  // Line 1 (128 B): atomic tile claim for Domain 0 [0, split_n)
+    SignalSlot claim_dom1;  // Line 2 (128 B): atomic tile claim for Domain 1 [split_n, num_tiles)
+    SignalSlot done_tiles;  // Line 3 (128 B): atomic completed tile count [0, num_tiles]
+};
+static_assert(sizeof(GmmBlockJob) == 512u);
 
 template <typename MemOps>
-__aicore__ inline void store_gmm_task(__gm__ GmmQueueSlot64* dst, const GmmTask& src) {
-    const uint32_t meta = (src.n_tile & 0xffffu) |
-                          ((src.valid & 0x1ffu) << 16u) |
-                          ((src.layer & 0x3u) << 25u) |
-                          ((src.kind & 0x1u) << 27u) |
-                          ((src.flags & 0xfu) << 28u);
-    MemOps::store64(&dst->words[0], pack_u32_pair(src.slot, src.gen));
-    MemOps::store64(&dst->words[1], pack_u32_pair(src.b, src.expert));
-    MemOps::store64(&dst->words[2], pack_u32_pair(src.first, meta));
+__aicore__ inline void store_block_job_meta(__gm__ GmmBlockJob* dst, const GmmBlockJobMeta& m) {
+    const uint32_t meta = (m.valid & 0x1ffu) |
+                          ((m.num_tiles & 0x7fu) << 9u) |
+                          ((m.split_n & 0x7fu) << 16u) |
+                          ((m.layer & 0x3u) << 23u) |
+                          ((m.kind & 0x1u) << 25u) |
+                          ((m.flags & 0xfu) << 26u) |
+                          ((m.allow_w0 & 0x1u) << 30u);
+    MemOps::store64(&dst->words[0], pack_u32_pair(m.slot, m.gen));
+    MemOps::store64(&dst->words[1], pack_u32_pair(m.b, m.expert));
+    MemOps::store64(&dst->words[2], pack_u32_pair(m.first, meta));
 }
 
 template <typename MemOps>
-__aicore__ inline GmmTask load_gmm_task(const __gm__ GmmQueueSlot64* src) {
-    GmmTask dst{};
+__aicore__ inline GmmBlockJobMeta load_block_job_meta(const __gm__ GmmBlockJob* src) {
+    GmmBlockJobMeta m{};
     const uint64_t w0 = MemOps::load64(&src->words[0]);
     const uint64_t w1 = MemOps::load64(&src->words[1]);
     const uint64_t w2 = MemOps::load64(&src->words[2]);
-    dst.slot = static_cast<uint32_t>(w0);
-    dst.gen = static_cast<uint32_t>(w0 >> 32u);
-    dst.b = static_cast<uint32_t>(w1);
-    dst.expert = static_cast<uint32_t>(w1 >> 32u);
-    dst.first = static_cast<uint32_t>(w2);
+    m.slot = static_cast<uint32_t>(w0);
+    m.gen = static_cast<uint32_t>(w0 >> 32u);
+    m.b = static_cast<uint32_t>(w1);
+    m.expert = static_cast<uint32_t>(w1 >> 32u);
+    m.first = static_cast<uint32_t>(w2);
     const uint32_t meta = static_cast<uint32_t>(w2 >> 32u);
-    dst.n_tile = meta & 0xffffu;
-    dst.valid = (meta >> 16u) & 0x1ffu;
-    dst.layer = (meta >> 25u) & 0x3u;
-    dst.kind = (meta >> 27u) & 0x1u;
-    dst.flags = (meta >> 28u) & 0xfu;
-    return dst;
+    m.valid = meta & 0x1ffu;
+    m.num_tiles = (meta >> 9u) & 0x7fu;
+    m.split_n = (meta >> 16u) & 0x7fu;
+    m.layer = (meta >> 23u) & 0x3u;
+    m.kind = (meta >> 25u) & 0x1u;
+    m.flags = (meta >> 26u) & 0xfu;
+    m.allow_w0 = (meta >> 30u) & 0x1u;
+    return m;
 }
 
-template <typename MemOps>
-__aicore__ inline void store_gmm_done(__gm__ GmmQueueSlot64* dst, const GmmDoneRecord& src) {
-    MemOps::store64(&dst->words[0], pack_u32_pair(src.slot, src.gen));
-    MemOps::store64(&dst->words[1], pack_u32_pair(src.layer, src.err_code));
-    if (src.err_code != static_cast<uint32_t>(ErrorCode::kOk)) {
-        MemOps::store64(&dst->words[2], pack_u32_pair(src.err_obj_kind, src.err_obj_id));
-        MemOps::store64(&dst->words[3], pack_u32_pair(src.err_expected, src.err_observed));
-    }
-}
-
-template <typename MemOps>
-__aicore__ inline GmmDoneRecord load_gmm_done(const __gm__ GmmQueueSlot64* src) {
-    GmmDoneRecord dst{};
-    const uint64_t w0 = MemOps::load64(&src->words[0]);
-    const uint64_t w1 = MemOps::load64(&src->words[1]);
-    dst.slot = static_cast<uint32_t>(w0);
-    dst.gen = static_cast<uint32_t>(w0 >> 32u);
-    dst.layer = static_cast<uint32_t>(w1);
-    dst.err_code = static_cast<uint32_t>(w1 >> 32u);
-    if (dst.err_code != static_cast<uint32_t>(ErrorCode::kOk)) {
-        const uint64_t w2 = MemOps::load64(&src->words[2]);
-        const uint64_t w3 = MemOps::load64(&src->words[3]);
-        dst.err_obj_kind = static_cast<uint32_t>(w2);
-        dst.err_obj_id = static_cast<uint32_t>(w2 >> 32u);
-        dst.err_expected = static_cast<uint32_t>(w3);
-        dst.err_observed = static_cast<uint32_t>(w3 >> 32u);
-    }
-    return dst;
-}
-
-struct alignas(128) GmmWorkerChannel {
-    SignalSlot inbox_tail;  // Written by worker 0, read by worker w
-    SignalSlot inbox_head;  // Written by worker w, reserved/diagnostic
-    SignalSlot done_tail;   // Written by worker w, read by worker 0
-    SignalSlot done_head;   // Written by worker 0, read by worker w
-    GmmQueueSlot64 inbox[kGmmWorkerQueueCap];
-    GmmQueueSlot64 done[kGmmWorkerQueueCap];
+// 128 B isolated per-worker error slot (written only on rare fault path, read by worker 0).
+struct alignas(128) GmmWorkerErrorSlot {
+    uint32_t has_err;
+    uint32_t err_code;
+    uint32_t err_obj_kind;
+    uint32_t err_obj_id;
+    uint32_t err_expected;
+    uint32_t err_observed;
+    uint32_t reserved[26];
 };
-static_assert(sizeof(GmmWorkerChannel) % 128u == 0u);
-static_assert(offsetof(GmmWorkerChannel, inbox) % 64u == 0u);
-static_assert(offsetof(GmmWorkerChannel, done) % 64u == 0u);
+static_assert(sizeof(GmmWorkerErrorSlot) == 128u);
 
 enum class BlockTrackPhase : uint32_t {
     kFree = 0u,
@@ -174,7 +163,7 @@ struct BlockTrack {
     uint32_t expert;
     uint32_t first;
     uint32_t valid;
-    uint32_t next_n;
+    uint32_t next_n;        // Unused by decentralized ring, kept for layout stability
     uint32_t gu_done;
     uint32_t z_done;
     uint32_t all_act_seen;
@@ -194,16 +183,25 @@ struct ExpertTrack {
 };
 static_assert(sizeof(ExpertTrack) == 32u);
 
-// Worker-0-private FIFO metadata shadow so normal-path completions need zero GM record reads.
-struct GmmSentMeta {
+// Worker-0 private shadow of each ring job (zero GM metadata re-reads on retirement).
+struct GmmJobShadow {
     uint32_t slot;
     uint32_t gen;
     uint32_t layer;
+    uint32_t num_tiles;
+    uint32_t retired;
+    uint32_t reserved;
 };
 
 struct alignas(128) GmmPoolHeader {
-    SignalSlot pool_shutdown;  // 0 = active, 1 = normal exit, 2 = aborted
-    GmmWorkerChannel workers[kMaxAICores];
+    SignalSlot pool_shutdown;                    // 0 = active, 1 = normal exit, 2 = aborted
+    SignalSlot job_tail;                         // Published monotonically by worker 0
+    SignalSlot job_head;                         // Retired head published monotonically by worker 0
+    SignalSlot worker_err_flag;                  // Non-zero when any worker recorded an error
+    SignalSlot aborted_workers;                  // Count of peer workers drained on abort exit
+    SignalSlot worker_cursor[kMaxAICores];       // Lazy worker scan_head (for wraparound ABA guard)
+    GmmWorkerErrorSlot worker_err[kMaxAICores];  // Error details (fault path only)
+    GmmBlockJob jobs[kGmmJobRingCap];            // Lock-free block-job ring (256 * 512 B = 128 KiB)
     // Worker-0 private persistent scheduler state follows in GM (zero-initialized before epoch):
     uint32_t initialized;
     uint32_t d_end_seen;
@@ -213,13 +211,16 @@ struct alignas(128) GmmPoolHeader {
     uint32_t aborted;
     uint32_t cur_expert[2][kWeightPoolSlots];
     uint32_t slot_ready_seen[2][kWeightPoolSlots];
-    uint32_t worker_in_flight[kMaxAICores];
-    uint32_t worker_domain[kMaxAICores];
-    uint32_t inbox_tail_shadow[kMaxAICores];
-    uint32_t done_head_shadow[kMaxAICores];
     uint32_t num_workers;
-    uint32_t rr_cursor[kNumLocalityDomains];
-    GmmSentMeta sent_meta[kMaxAICores][kGmmWorkerQueueCap];
+    uint32_t job_head_shadow;
+    uint32_t job_tail_shadow;
+    uint32_t active_jobs;
+    uint32_t unknown_experts;
+    uint32_t wait_x_count;
+    uint32_t ready_gmm1_count;
+    uint32_t ready_gmm2_count;
+    uint32_t step_iter;
+    GmmJobShadow job_shadow[kGmmJobRingCap];
 };
 
 // Required bytes for RegionTable::g_private given (B, L)
@@ -246,7 +247,7 @@ __aicore__ inline __gm__ ExpertTrack* gmm_expert_tracks_ptr(const RunConfig& cfg
 }
 
 // -----------------------------------------------------------------------------
-// Worker-0 cooperative scheduler engine
+// Worker-0 block-level lifecycle manager (publishes coarse GmmBlockJobs)
 // -----------------------------------------------------------------------------
 
 template <typename MemOps>
@@ -276,20 +277,6 @@ public:
     __aicore__ void init() {
         const uint32_t ng = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)];
         hdr->num_workers = ng;
-        for (uint32_t w = 0u; w < ng; ++w) {
-            hdr->worker_in_flight[w] = 0u;
-            hdr->worker_domain[w] = 0u;
-            hdr->inbox_tail_shadow[w] = 0u;
-            hdr->done_head_shadow[w] = 0u;
-        }
-        for (uint32_t phys = 0u; phys < kMaxAICores; ++phys) {
-            if (cfg.pool_map.aic_pool[phys] == static_cast<uint32_t>(PoolId::kG)) {
-                const uint32_t lid = cfg.pool_map.aic_local_id[phys];
-                if (lid < ng) {
-                    hdr->worker_domain[lid] = phys / kNumAICoresPerDomain;
-                }
-            }
-        }
         for (uint32_t s = 0u; s < B; ++s) {
             blocks[s].expected_gen = 1u;
             blocks[s].phase = static_cast<uint32_t>(BlockTrackPhase::kFree);
@@ -310,13 +297,19 @@ public:
                 hdr->slot_ready_seen[layer][slot] = 0u;
             }
         }
-        hdr->rr_cursor[0] = 0u;
-        hdr->rr_cursor[1] = 0u;
         hdr->d_end_seen = 0u;
         hdr->nblocks = 0u;
         hdr->discovered_blocks = 0u;
         hdr->completed_blocks = 0u;
         hdr->aborted = 0u;
+        hdr->job_head_shadow = 0u;
+        hdr->job_tail_shadow = 0u;
+        hdr->active_jobs = 0u;
+        hdr->unknown_experts = L;
+        hdr->wait_x_count = 0u;
+        hdr->ready_gmm1_count = 0u;
+        hdr->ready_gmm2_count = 0u;
+        hdr->step_iter = 0u;
         hdr->initialized = 1u;
     }
 
@@ -331,218 +324,226 @@ public:
         MemOps::store32(&hdr->pool_shutdown.value, 2u);
     }
 
-    __aicore__ bool check_external_abort() {
+    __aicore__ bool check_external_abort(bool force_full = false) {
         if (hdr->aborted != 0u) return true;
-        if (any_abort_active<MemOps>(cfg)) {
+        if (MemOps::load32(&hdr->worker_err_flag.value) != 0u) {
+            MemOps::barrier_ddr();
+            for (uint32_t w = 0u; w < hdr->num_workers; ++w) {
+                if (MemOps::load32(&hdr->worker_err[w].has_err) != 0u) {
+                    MemOps::barrier_ddr();
+                    trigger_abort(
+                        static_cast<ErrorCode>(MemOps::load32(&hdr->worker_err[w].err_code)),
+                        static_cast<ObjectKind>(MemOps::load32(&hdr->worker_err[w].err_obj_kind)),
+                        MemOps::load32(&hdr->worker_err[w].err_obj_id),
+                        MemOps::load32(&hdr->worker_err[w].err_expected),
+                        MemOps::load32(&hdr->worker_err[w].err_observed));
+                    return true;
+                }
+            }
+        }
+        if (MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.local_stop, 0u)) == cfg.epoch) {
             trigger_abort(ErrorCode::kOk, ObjectKind::kNone, kNone, 0u, 0u);
             return true;
+        }
+        if (force_full || ((hdr->step_iter & 31u) == 31u)) {
+            if (any_abort_active<MemOps>(cfg)) {
+                trigger_abort(ErrorCode::kOk, ObjectKind::kNone, kNone, 0u, 0u);
+                return true;
+            }
         }
         return false;
     }
 
-    __aicore__ uint32_t total_in_flight() const {
-        uint32_t sum = 0u;
-        for (uint32_t w = 0u; w < hdr->num_workers; ++w) sum += hdr->worker_in_flight[w];
-        return sum;
-    }
+    // Retire completed block-layer jobs from [job_head_shadow .. job_tail_shadow).
+    // Scans at most active_jobs (~10-48 entries, 10x fewer than per-tile polling).
+    __aicore__ bool retire_completed_jobs() {
+        bool progressed = false;
+        const uint32_t head = hdr->job_head_shadow;
+        const uint32_t tail = hdr->job_tail_shadow;
+        for (uint32_t seq = head; seq < tail; ++seq) {
+            const uint32_t idx = seq & kGmmJobRingMask;
+            auto& sh = hdr->job_shadow[idx];
+            if (sh.retired != 0u) continue;
+            const uint32_t done = MemOps::load32(&hdr->jobs[idx].done_tiles.value);
+            if (done < sh.num_tiles) continue;
 
-    // Drain all SPSC completion rings from workers 0..N_G-1.
-    // done_tail encodes (count << 1) | sticky_has_err: normal completions read FIFO
-    // metadata from worker-0-private L1D-cached sent_meta with zero GM record loads.
-    __aicore__ void drain_completions() {
-        const uint32_t ng = hdr->num_workers;
-        for (uint32_t w = 0u; w < ng; ++w) {
-            if (hdr->worker_in_flight[w] == 0u) continue;
-            auto& ch = hdr->workers[w];
-            const uint32_t raw_tail = MemOps::load32(&ch.done_tail.value);
-            const uint32_t d_tail = raw_tail >> 1u;
-            const bool has_err = (raw_tail & 1u) != 0u;
-            uint32_t d_head = hdr->done_head_shadow[w];
-            if (d_head == d_tail) continue;
-            if (has_err) MemOps::barrier_ddr();
-            while (d_head != d_tail) {
-                const uint32_t idx = d_head & kGmmWorkerQueueMask;
-                const uint32_t s = hdr->sent_meta[w][idx].slot;
-                const uint32_t g = hdr->sent_meta[w][idx].gen;
-                const uint32_t layer = hdr->sent_meta[w][idx].layer;
-                ++d_head;
-                if (hdr->worker_in_flight[w] > 0u) --hdr->worker_in_flight[w];
+            sh.retired = 1u;
+            if (hdr->active_jobs > 0u) --hdr->active_jobs;
+            progressed = true;
 
-                if (has_err) {
-                    const GmmDoneRecord rec = load_gmm_done<MemOps>(&ch.done[idx]);
-                    if (rec.err_code != static_cast<uint32_t>(ErrorCode::kOk)) {
-                        trigger_abort(static_cast<ErrorCode>(rec.err_code),
-                                      static_cast<ObjectKind>(rec.err_obj_kind),
-                                      rec.err_obj_id, rec.err_expected, rec.err_observed);
-                        continue;
-                    }
+            if (hdr->aborted != 0u || sh.slot >= B) continue;
+            auto& bt = blocks[sh.slot];
+            if (bt.expected_gen != sh.gen) continue;
+
+            if (sh.layer == 1u) {
+                if (bt.kind == static_cast<uint32_t>(BlockKind::kRouted)) {
+                    ++experts[bt.expert].w1_retired_blocks;
                 }
-                if (hdr->aborted != 0u || s >= B) continue;
-
-                auto& bt = blocks[s];
-                if (bt.expected_gen != g) continue;
-
-                if (layer == 1u) {
-                    const uint32_t need_a = bt.kind == static_cast<uint32_t>(BlockKind::kShared) ? A_shared : A_routed;
-                    ++bt.gu_done;
-                    if (bt.gu_done == need_a) {
-                        if (bt.kind == static_cast<uint32_t>(BlockKind::kRouted)) {
-                            ++experts[bt.expert].w1_retired_blocks;
-                        }
-                        bt.next_n = 0u;
-                        bt.all_act_seen = 0u;
-                        bt.phase = static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2);
-                    }
-                } else if (layer == 2u) {
-                    ++bt.z_done;
-                    if (bt.z_done == O) {
-                        if (bt.kind == static_cast<uint32_t>(BlockKind::kRouted)) {
-                            ++experts[bt.expert].w2_retired_blocks;
-                        }
-                        // All O ZReady[s,j]=g and all PIPE_MTE2/PIPE_FIX retired before GDone[s]=g
-                        MemOps::barrier_ddr();
-                        MemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.g_done, s), g);
-                        ++hdr->completed_blocks;
-                        ++bt.expected_gen;
-                        bt.all_act_seen = 0u;
-                        bt.phase = static_cast<uint32_t>(BlockTrackPhase::kFree);
-                    }
+                bt.all_act_seen = 0u;
+                bt.phase = static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2);
+                ++hdr->ready_gmm2_count;
+            } else if (sh.layer == 2u) {
+                if (bt.kind == static_cast<uint32_t>(BlockKind::kRouted)) {
+                    ++experts[bt.expert].w2_retired_blocks;
                 }
-            }
-            hdr->done_head_shadow[w] = d_head;
-        }
-    }
-
-    // Discover newly arrived PlanReady[s], XReady[s], ExpertBlockCount[e], DEnd.
-    __aicore__ void poll_upstream_signals() {
-        // 1. Poll ExpertBlockCount[0..L-1] (128 B slots: {count, ready_epoch})
-        for (uint32_t e = 0u; e < L; ++e) {
-            if (experts[e].count_known != 0u) continue;
-            auto* ec_slot = expert_count_slot_ptr(cfg.workspace_base, cfg.regions, e);
-            const uint32_t rep = MemOps::load32(&ec_slot->ready_epoch);
-            if (rep == cfg.epoch) {
+                // All O ZReady[s,j]=g and all PIPE_MTE2/PIPE_FIX retired before GDone[s]=g
                 MemOps::barrier_ddr();
-                const uint32_t cnt = MemOps::load32(&ec_slot->count);
-                experts[e].total_blocks = cnt;
-                experts[e].count_known = 1u;
-                if (experts[e].discovered_blocks > cnt) {
-                    trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock,
-                                  e, cnt, experts[e].discovered_blocks);
-                    return;
-                }
-            } else if (rep != 0u) {
-                trigger_abort(ErrorCode::kGenerationError, ObjectKind::kWeightSlot, e, cfg.epoch, rep);
-                return;
+                MemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.g_done, sh.slot), sh.gen);
+                ++hdr->completed_blocks;
+                ++bt.expected_gen;
+                bt.all_act_seen = 0u;
+                bt.phase = static_cast<uint32_t>(BlockTrackPhase::kFree);
             }
         }
+        uint32_t new_head = head;
+        while (new_head < tail && hdr->job_shadow[new_head & kGmmJobRingMask].retired != 0u) {
+            ++new_head;
+        }
+        if (new_head != head) {
+            hdr->job_head_shadow = new_head;
+            MemOps::store32(&hdr->job_head.value, new_head);
+        }
+        return progressed;
+    }
 
-        // 2. Poll PlanReady[s] and XReady[s]
-        for (uint32_t s = 0u; s < B; ++s) {
-            auto& bt = blocks[s];
-            const uint32_t phase = bt.phase;
-            if (phase == static_cast<uint32_t>(BlockTrackPhase::kFree)) {
-                const uint32_t exp_g = bt.expected_gen;
-                const uint32_t pr = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.plan_ready, s));
-                if (pr == 0u || pr + 1u == exp_g) continue;
-                if (pr != exp_g) {
-                    trigger_abort(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, s, exp_g, pr);
-                    return;
-                }
-                MemOps::barrier_ddr();
-                auto* bslot = block_slot_ptr(cfg.workspace_base, cfg.regions, s);
-                const uint32_t d_epoch = MemOps::load32(&bslot->desc.epoch);
-                const uint32_t d_b = MemOps::load32(&bslot->desc.b);
-                const uint32_t d_kind = MemOps::load32(&bslot->desc.kind);
-                const uint32_t d_expert = MemOps::load32(&bslot->desc.expert);
-                const uint32_t d_first = MemOps::load32(&bslot->desc.first);
-                const uint32_t d_valid = MemOps::load32(&bslot->desc.valid);
-
-                const uint32_t expected_b = (exp_g - 1u) * B + s;
-                if (d_epoch != cfg.epoch) {
-                    trigger_abort(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, expected_b, cfg.epoch, d_epoch);
-                    return;
-                }
-                if (d_b != expected_b) {
-                    trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, s, expected_b, d_b);
-                    return;
-                }
-                if (d_valid == 0u || d_valid > kBlockM || d_kind > 1u) {
-                    trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, d_b, kBlockM, d_valid);
-                    return;
-                }
-                if (d_kind == static_cast<uint32_t>(BlockKind::kShared)) {
-                    if (cfg.shape.num_shared_experts == 0u || d_expert != kNone ||
-                        d_first > cfg.shape.num_tokens || d_valid > cfg.shape.num_tokens - d_first) {
-                        trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, d_b,
-                                      cfg.shape.num_tokens, d_first + d_valid);
-                        return;
-                    }
-                } else {
-                    if (d_expert >= L) {
-                        trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, d_b, L, d_expert);
-                        return;
-                    }
-                    ++experts[d_expert].discovered_blocks;
-                    if (experts[d_expert].count_known != 0u &&
-                        experts[d_expert].discovered_blocks > experts[d_expert].total_blocks) {
-                        trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, d_b,
-                                      experts[d_expert].total_blocks, experts[d_expert].discovered_blocks);
-                        return;
-                    }
-                }
-                bt.b = d_b;
-                bt.kind = d_kind;
-                bt.expert = d_expert;
-                bt.first = d_first;
-                bt.valid = d_valid;
-                bt.next_n = 0u;
-                bt.gu_done = 0u;
-                bt.z_done = 0u;
-                bt.phase = static_cast<uint32_t>(BlockTrackPhase::kWaitX);
-                ++hdr->discovered_blocks;
-                if (hdr->d_end_seen != 0u && hdr->discovered_blocks > hdr->nblocks) {
-                    trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, d_b,
-                                  hdr->nblocks, hdr->discovered_blocks);
-                    return;
-                }
-            }
-
-            if (bt.phase == static_cast<uint32_t>(BlockTrackPhase::kWaitX)) {
-                const uint32_t exp_g = bt.expected_gen;
-                const uint32_t xr = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.x_ready, s));
-                if (xr == exp_g) {
+    __aicore__ bool poll_upstream_signals() {
+        bool progressed = false;
+        if (hdr->unknown_experts != 0u) {
+            for (uint32_t e = 0u; e < L; ++e) {
+                if (experts[e].count_known != 0u) continue;
+                auto* ec_slot = expert_count_slot_ptr(cfg.workspace_base, cfg.regions, e);
+                const uint32_t rep = MemOps::load32(&ec_slot->ready_epoch);
+                if (rep == cfg.epoch) {
                     MemOps::barrier_ddr();
-                    bt.phase = static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1);
-                } else if (xr != 0u && xr + 1u != exp_g) {
-                    trigger_abort(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, bt.b, exp_g, xr);
-                    return;
+                    const uint32_t cnt = MemOps::load32(&ec_slot->count);
+                    experts[e].total_blocks = cnt;
+                    experts[e].count_known = 1u;
+                    --hdr->unknown_experts;
+                    progressed = true;
+                    if (experts[e].discovered_blocks > cnt) {
+                        trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock,
+                                      e, cnt, experts[e].discovered_blocks);
+                        return progressed;
+                    }
+                } else if (rep != 0u) {
+                    trigger_abort(ErrorCode::kGenerationError, ObjectKind::kWeightSlot, e, cfg.epoch, rep);
+                    return progressed;
                 }
             }
         }
 
-        // 3. Poll DEnd
+        const bool need_plan_poll = !(hdr->d_end_seen != 0u && hdr->discovered_blocks == hdr->nblocks);
+        if (need_plan_poll || hdr->wait_x_count != 0u) {
+            for (uint32_t s = 0u; s < B; ++s) {
+                auto& bt = blocks[s];
+                const uint32_t phase = bt.phase;
+                if (need_plan_poll && phase == static_cast<uint32_t>(BlockTrackPhase::kFree)) {
+                    const uint32_t exp_g = bt.expected_gen;
+                    const uint32_t pr = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.plan_ready, s));
+                    if (pr == 0u || pr + 1u == exp_g) continue;
+                    if (pr != exp_g) {
+                        trigger_abort(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, s, exp_g, pr);
+                        return progressed;
+                    }
+                    MemOps::barrier_ddr();
+                    auto* bslot = block_slot_ptr(cfg.workspace_base, cfg.regions, s);
+                    const uint32_t d_epoch = MemOps::load32(&bslot->desc.epoch);
+                    const uint32_t d_b = MemOps::load32(&bslot->desc.b);
+                    const uint32_t d_kind = MemOps::load32(&bslot->desc.kind);
+                    const uint32_t d_expert = MemOps::load32(&bslot->desc.expert);
+                    const uint32_t d_first = MemOps::load32(&bslot->desc.first);
+                    const uint32_t d_valid = MemOps::load32(&bslot->desc.valid);
+
+                    const uint32_t expected_b = (exp_g - 1u) * B + s;
+                    if (d_epoch != cfg.epoch) {
+                        trigger_abort(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, expected_b, cfg.epoch, d_epoch);
+                        return progressed;
+                    }
+                    if (d_b != expected_b) {
+                        trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, s, expected_b, d_b);
+                        return progressed;
+                    }
+                    if (d_valid == 0u || d_valid > kBlockM || d_kind > 1u) {
+                        trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, d_b, kBlockM, d_valid);
+                        return progressed;
+                    }
+                    if (d_kind == static_cast<uint32_t>(BlockKind::kShared)) {
+                        if (cfg.shape.num_shared_experts == 0u || d_expert != kNone ||
+                            d_first > cfg.shape.num_tokens || d_valid > cfg.shape.num_tokens - d_first) {
+                            trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, d_b,
+                                          cfg.shape.num_tokens, d_first + d_valid);
+                            return progressed;
+                        }
+                    } else {
+                        if (d_expert >= L) {
+                            trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, d_b, L, d_expert);
+                            return progressed;
+                        }
+                        ++experts[d_expert].discovered_blocks;
+                        if (experts[d_expert].count_known != 0u &&
+                            experts[d_expert].discovered_blocks > experts[d_expert].total_blocks) {
+                            trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, d_b,
+                                          experts[d_expert].total_blocks, experts[d_expert].discovered_blocks);
+                            return progressed;
+                        }
+                    }
+                    bt.b = d_b;
+                    bt.kind = d_kind;
+                    bt.expert = d_expert;
+                    bt.first = d_first;
+                    bt.valid = d_valid;
+                    bt.gu_done = 0u;
+                    bt.z_done = 0u;
+                    bt.phase = static_cast<uint32_t>(BlockTrackPhase::kWaitX);
+                    ++hdr->wait_x_count;
+                    ++hdr->discovered_blocks;
+                    progressed = true;
+                    if (hdr->d_end_seen != 0u && hdr->discovered_blocks > hdr->nblocks) {
+                        trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, d_b,
+                                      hdr->nblocks, hdr->discovered_blocks);
+                        return progressed;
+                    }
+                }
+
+                if (bt.phase == static_cast<uint32_t>(BlockTrackPhase::kWaitX)) {
+                    const uint32_t exp_g = bt.expected_gen;
+                    const uint32_t xr = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.x_ready, s));
+                    if (xr == exp_g) {
+                        MemOps::barrier_ddr();
+                        bt.phase = static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1);
+                        --hdr->wait_x_count;
+                        ++hdr->ready_gmm1_count;
+                        progressed = true;
+                    } else if (xr != 0u && xr + 1u != exp_g) {
+                        trigger_abort(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, bt.b, exp_g, xr);
+                        return progressed;
+                    }
+                }
+            }
+        }
+
         if (hdr->d_end_seen == 0u) {
             const uint32_t de = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.d_end, 0u));
             if (de == cfg.epoch) {
                 MemOps::barrier_ddr();
                 hdr->nblocks = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.nblocks, 0u));
                 hdr->d_end_seen = 1u;
+                progressed = true;
                 if (hdr->discovered_blocks > hdr->nblocks) {
                     trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock,
                                   0u, hdr->nblocks, hdr->discovered_blocks);
-                    return;
+                    return progressed;
                 }
             } else if (de != 0u) {
                 trigger_abort(ErrorCode::kGenerationError, ObjectKind::kNone, 0u, cfg.epoch, de);
-                return;
+                return progressed;
             }
         }
+        return progressed;
     }
 
-    // Advance fixed 3+3 weight pools: observe W{1,2}Ready[slot]==round, and when
-    // ExpertBlockCount[e] is known and all blocks for e retired (including 0 empty blocks),
-    // publish W{1,2}Free[slot]=round in strict lockstep.
-    __aicore__ void advance_weight_pools() {
+    __aicore__ bool advance_weight_pools() {
+        bool progressed = false;
         for (uint32_t layer = 0u; layer < 2u; ++layer) {
             const auto& ready_reg = (layer == 0u) ? cfg.regions.w1_ready : cfg.regions.w2_ready;
             const auto& free_reg = (layer == 0u) ? cfg.regions.w1_free : cfg.regions.w2_free;
@@ -557,14 +558,13 @@ public:
                         if (wr != round) {
                             trigger_abort(ErrorCode::kGenerationError, ObjectKind::kWeightSlot,
                                           layer * kWeightPoolSlots + slot, round, wr);
-                            return;
+                            return progressed;
                         }
                         MemOps::barrier_ddr();
                         hdr->slot_ready_seen[layer][slot] = 1u;
+                        progressed = true;
                     }
 
-                    // Only release slot once WReady==round was seen AND ExpertBlockCount[e] is known
-                    // AND all blocks of expert e retired MTE2 reads (0 == 0 for empty experts).
                     if (experts[e].count_known == 0u) break;
                     const uint32_t retired = (layer == 0u) ? experts[e].w1_retired_blocks
                                                            : experts[e].w2_retired_blocks;
@@ -574,77 +574,11 @@ public:
                     MemOps::store32(signal_ptr(cfg.workspace_base, free_reg, slot), round);
                     hdr->cur_expert[layer][slot] = e + kWeightPoolSlots;
                     hdr->slot_ready_seen[layer][slot] = 0u;
+                    progressed = true;
                 }
             }
         }
-    }
-
-    // Pick least-loaded worker with preference for preferred_domain; avoid overloading
-    // worker 0 so dispatcher stays responsive (dedicated coordinator for N_G >= 16,
-    // buffered helper capped at 1 in-flight tile for 1 < N_G < 16).
-    // Zero uncached GM loads: worker_in_flight[w] < kMaxQueueDepthPerWorker < kGmmWorkerQueueCap
-    // strictly bounds both inbox and done ring occupancy in worker-0-private cached state.
-    __aicore__ uint32_t pick_worker(uint32_t preferred_domain, bool allow_worker0) {
-        const uint32_t ng = hdr->num_workers;
-        const bool dedicate_w0 = (ng >= 16u);
-        const uint32_t start_w = (ng == 1u || (allow_worker0 && !dedicate_w0)) ? 0u : 1u;
-        const uint32_t max_worker_depth = dedicate_w0 ? 2u : 4u;
-        static_assert(4u < kGmmWorkerQueueCap);
-
-        uint32_t best_w = kNone;
-        uint32_t best_score = ~uint32_t{0};
-
-        // Pass over workers starting from round-robin cursor for balanced spread
-        uint32_t w = hdr->rr_cursor[preferred_domain & 1u];
-        if (w >= ng) w = 0u;
-        for (uint32_t i = 0u; i < ng; ++i) {
-            if (w >= start_w) {
-                const uint32_t inflight = hdr->worker_in_flight[w];
-                const uint32_t max_depth = (w == 0u && ng > 1u) ? 1u : max_worker_depth;
-                if (inflight < max_depth) {
-                    const uint32_t domain_penalty = (hdr->worker_domain[w] == preferred_domain) ? 0u : 2u;
-                    // For 1 < N_G < 16, let workers 1..ng-1 buffer 2 tiles before worker 0 executes
-                    // one so workers never stall waiting on dispatch and tail tiles stay balanced.
-                    const uint32_t w0_penalty = (w == 0u && ng > 1u) ? 9u : 0u;
-                    const uint32_t score = inflight * 4u + domain_penalty + w0_penalty;
-                    if (score < best_score) {
-                        best_score = score;
-                        best_w = w;
-                        if (score == 0u) break;
-                    }
-                }
-            }
-            if (++w == ng) w = 0u;
-        }
-        if (best_w != kNone) {
-            uint32_t next_rr = best_w + 1u;
-            if (next_rr == ng) next_rr = 0u;
-            hdr->rr_cursor[preferred_domain & 1u] = next_rr;
-        }
-        return best_w;
-    }
-
-    // Stage task payload into worker w's inbox without publishing inbox_tail yet.
-    // Caller MUST issue MemOps::barrier_ddr() and publish inbox_tail for all staged entries.
-    __aicore__ uint32_t stage_task(uint32_t w, const GmmTask& task) {
-        auto& ch = hdr->workers[w];
-        const uint32_t tail = hdr->inbox_tail_shadow[w];
-        const uint32_t idx = tail & kGmmWorkerQueueMask;
-        const uint32_t next_tail = tail + 1u;
-        hdr->inbox_tail_shadow[w] = next_tail;
-        hdr->sent_meta[w][idx].slot = task.slot;
-        hdr->sent_meta[w][idx].gen = task.gen;
-        hdr->sent_meta[w][idx].layer = task.layer;
-        store_gmm_task<MemOps>(&ch.inbox[idx], task);
-        ++hdr->worker_in_flight[w];
-        return next_tail;
-    }
-
-    __aicore__ bool enqueue_task(uint32_t w, const GmmTask& task) {
-        const uint32_t next_tail = stage_task(w, task);
-        MemOps::barrier_ddr();
-        MemOps::store32(&hdr->workers[w].inbox_tail.value, next_tail);
-        return true;
+        return progressed;
     }
 
     __aicore__ bool is_weight_ready_for_block(uint32_t layer_idx, uint32_t expert) const {
@@ -663,14 +597,26 @@ public:
         return true;
     }
 
-    // Dispatch ready GEMM tiles in priority order:
-    //   1. Shared GMM1 & Shared GMM2 (zero-copy, highest priority)
-    //   2. Routed GMM2 (frees W2Pool & row-block slots)
-    //   3. Routed GMM1 (feeds SwiGLU & frees W1Pool)
-    __aicore__ void dispatch_ready_tasks() {
-        const uint32_t Amax = cfg.shape.a_max();
+    // Wraparound ABA safety guard: zero cost when job_tail < kGmmJobRingCap (256 jobs = 128 blocks).
+    __aicore__ bool can_push_job() const {
+        const uint32_t tail = hdr->job_tail_shadow;
+        if (tail - hdr->job_head_shadow >= kGmmJobRingCap) return false;
+        if (tail < kGmmJobRingCap) return true;
+        const uint32_t oldest_reused_seq = tail - kGmmJobRingCap;
+        for (uint32_t w = 0u; w < hdr->num_workers; ++w) {
+            if (MemOps::load32(&hdr->worker_cursor[w].value) <= oldest_reused_seq) return false;
+        }
+        return true;
+    }
 
-        auto dispatch_block_layer = [&](uint32_t s, uint32_t layer, uint32_t num_tiles, bool allow_w0) __aicore__ {
+    // Publish all ready block-layer jobs into the shared ring with ONE batched DSB_DDR + job_tail store.
+    __aicore__ bool publish_ready_jobs() {
+        if (hdr->ready_gmm1_count == 0u && hdr->ready_gmm2_count == 0u) return false;
+        const uint32_t Amax = cfg.shape.a_max();
+        const uint32_t start_tail = hdr->job_tail_shadow;
+
+        auto stage_block_job = [&](uint32_t s, uint32_t layer, uint32_t num_tiles, bool allow_w0) __aicore__ -> bool {
+            if (!can_push_job()) return false;
             auto& bt = blocks[s];
             const bool is_routed = (bt.kind == static_cast<uint32_t>(BlockKind::kRouted));
             uint32_t task_flags = 0u;
@@ -681,46 +627,39 @@ public:
                     task_flags |= static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader);
                 }
             }
-            constexpr uint32_t kDispatchBatchCap = 16u;
-            uint32_t batch_w[kDispatchBatchCap];
-            uint32_t batch_tail[kDispatchBatchCap];
-            uint32_t batch_cnt = 0u;
+            const uint32_t seq = hdr->job_tail_shadow;
+            const uint32_t idx = seq & kGmmJobRingMask;
+            const uint32_t split_n = (num_tiles + 1u) / 2u;
 
-            auto flush_batch = [&]() __aicore__ {
-                if (batch_cnt == 0u) return;
-                MemOps::barrier_ddr();
-                for (uint32_t i = 0u; i < batch_cnt; ++i) {
-                    MemOps::store32(&hdr->workers[batch_w[i]].inbox_tail.value, batch_tail[i]);
-                }
-                batch_cnt = 0u;
-            };
+            GmmBlockJobMeta m{};
+            m.slot = s;
+            m.gen = bt.expected_gen;
+            m.b = bt.b;
+            m.expert = bt.expert;
+            m.first = bt.first;
+            m.valid = bt.valid;
+            m.num_tiles = num_tiles;
+            m.split_n = split_n;
+            m.layer = layer;
+            m.kind = bt.kind;
+            m.flags = task_flags;
+            m.allow_w0 = allow_w0 ? 1u : 0u;
 
-            while (bt.next_n < num_tiles) {
-                const uint32_t n = bt.next_n;
-                const uint32_t pref_dom = (n * kNumLocalityDomains < num_tiles) ? 0u : 1u;
-                const uint32_t w = pick_worker(pref_dom, allow_w0);
-                if (w == kNone) {
-                    flush_batch();
-                    return;
-                }
-                GmmTask t{};
-                t.slot = s;
-                t.gen = bt.expected_gen;
-                t.b = bt.b;
-                t.layer = layer;
-                t.kind = bt.kind;
-                t.expert = bt.expert;
-                t.first = bt.first;
-                t.valid = bt.valid;
-                t.n_tile = n;
-                t.flags = task_flags;
-                batch_w[batch_cnt] = w;
-                batch_tail[batch_cnt] = stage_task(w, t);
-                ++batch_cnt;
-                if (batch_cnt == kDispatchBatchCap) flush_batch();
-                ++bt.next_n;
-            }
-            flush_batch();
+            auto& job = hdr->jobs[idx];
+            store_block_job_meta<MemOps>(&job, m);
+            MemOps::store32(&job.claim_dom0.value, kGmmClaimDoneSentinel - split_n);
+            MemOps::store32(&job.claim_dom1.value, kGmmClaimDoneSentinel - (num_tiles - split_n));
+            MemOps::store32(&job.done_tiles.value, 0u);
+
+            hdr->job_shadow[idx].slot = s;
+            hdr->job_shadow[idx].gen = bt.expected_gen;
+            hdr->job_shadow[idx].layer = layer;
+            hdr->job_shadow[idx].num_tiles = num_tiles;
+            hdr->job_shadow[idx].retired = 0u;
+
+            hdr->job_tail_shadow = seq + 1u;
+            ++hdr->active_jobs;
+
             if (is_routed) {
                 if (layer == 1u) {
                     ++experts[bt.expert].w1_dispatched_blocks;
@@ -728,64 +667,77 @@ public:
                     ++experts[bt.expert].w2_dispatched_blocks;
                 }
             }
-            bt.phase = (layer == 1u) ? static_cast<uint32_t>(BlockTrackPhase::kGmm1Inflight)
-                                     : static_cast<uint32_t>(BlockTrackPhase::kGmm2Inflight);
+            if (layer == 1u) {
+                --hdr->ready_gmm1_count;
+                bt.phase = static_cast<uint32_t>(BlockTrackPhase::kGmm1Inflight);
+            } else {
+                --hdr->ready_gmm2_count;
+                bt.phase = static_cast<uint32_t>(BlockTrackPhase::kGmm2Inflight);
+            }
+            return true;
         };
 
         // Priority 1: Shared GMM1 & Shared GMM2
-        for (uint32_t s = 0u; s < B; ++s) {
-            auto& bt = blocks[s];
-            if (bt.kind != static_cast<uint32_t>(BlockKind::kShared)) continue;
-            if (bt.phase == static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1)) {
-                dispatch_block_layer(s, 1u, A_shared, true);
-            } else if (bt.phase == static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2)) {
-                if (bt.all_act_seen != 0u) {
-                    dispatch_block_layer(s, 2u, O, true);
-                } else {
-                    const uint32_t a0 = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
-                                                                  act_ready_flat_idx(s, 0u, Amax)));
-                    if (a0 == bt.expected_gen) {
-                        // When N_G >= 16 worker 0 never executes tiles, so scanning ActReady[1..A-1]
-                        // to gate allow_worker0 is unnecessary; workers check ActReady per K-block.
-                        const bool all_ok = (hdr->num_workers >= 16u)
-                                                ? true
-                                                : all_act_ready(s, bt.expected_gen, A_shared, 1u);
-                        if (all_ok) bt.all_act_seen = 1u;
-                        dispatch_block_layer(s, 2u, O, all_ok);
+        if (cfg.shape.num_shared_experts != 0u) {
+            for (uint32_t s = 0u; s < B; ++s) {
+                auto& bt = blocks[s];
+                if (bt.kind != static_cast<uint32_t>(BlockKind::kShared)) continue;
+                if (bt.phase == static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1)) {
+                    if (!stage_block_job(s, 1u, A_shared, true)) break;
+                } else if (bt.phase == static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2)) {
+                    if (bt.all_act_seen != 0u) {
+                        if (!stage_block_job(s, 2u, O, true)) break;
+                    } else {
+                        const uint32_t a0 = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
+                                                                      act_ready_flat_idx(s, 0u, Amax)));
+                        if (a0 == bt.expected_gen) {
+                            const bool all_ok = all_act_ready(s, bt.expected_gen, A_shared, 1u);
+                            if (all_ok) bt.all_act_seen = 1u;
+                            if (!stage_block_job(s, 2u, O, all_ok)) break;
+                        }
                     }
                 }
             }
         }
 
         // Priority 2: Routed GMM2
-        for (uint32_t s = 0u; s < B; ++s) {
-            auto& bt = blocks[s];
-            if (bt.kind != static_cast<uint32_t>(BlockKind::kRouted)) continue;
-            if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2)) continue;
-            if (!is_weight_ready_for_block(1u, bt.expert)) continue;
-            if (bt.all_act_seen != 0u) {
-                dispatch_block_layer(s, 2u, O, true);
-            } else {
-                const uint32_t a0 = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
-                                                              act_ready_flat_idx(s, 0u, Amax)));
-                if (a0 == bt.expected_gen) {
-                    const bool all_ok = (hdr->num_workers >= 16u)
-                                            ? true
-                                            : all_act_ready(s, bt.expected_gen, A_routed, 1u);
-                    if (all_ok) bt.all_act_seen = 1u;
-                    dispatch_block_layer(s, 2u, O, all_ok);
+        if (hdr->ready_gmm2_count != 0u) {
+            for (uint32_t s = 0u; s < B; ++s) {
+                auto& bt = blocks[s];
+                if (bt.kind != static_cast<uint32_t>(BlockKind::kRouted)) continue;
+                if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2)) continue;
+                if (!is_weight_ready_for_block(1u, bt.expert)) continue;
+                if (bt.all_act_seen != 0u) {
+                    if (!stage_block_job(s, 2u, O, true)) break;
+                } else {
+                    const uint32_t a0 = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
+                                                                  act_ready_flat_idx(s, 0u, Amax)));
+                    if (a0 == bt.expected_gen) {
+                        const bool all_ok = all_act_ready(s, bt.expected_gen, A_routed, 1u);
+                        if (all_ok) bt.all_act_seen = 1u;
+                        if (!stage_block_job(s, 2u, O, all_ok)) break;
+                    }
                 }
             }
         }
 
         // Priority 3: Routed GMM1
-        for (uint32_t s = 0u; s < B; ++s) {
-            auto& bt = blocks[s];
-            if (bt.kind != static_cast<uint32_t>(BlockKind::kRouted)) continue;
-            if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1)) continue;
-            if (!is_weight_ready_for_block(0u, bt.expert)) continue;
-            dispatch_block_layer(s, 1u, A_routed, true);
+        if (hdr->ready_gmm1_count != 0u) {
+            for (uint32_t s = 0u; s < B; ++s) {
+                auto& bt = blocks[s];
+                if (bt.kind != static_cast<uint32_t>(BlockKind::kRouted)) continue;
+                if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1)) continue;
+                if (!is_weight_ready_for_block(0u, bt.expert)) continue;
+                if (!stage_block_job(s, 1u, A_routed, true)) break;
+            }
         }
+
+        if (hdr->job_tail_shadow != start_tail) {
+            MemOps::barrier_ddr();
+            MemOps::store32(&hdr->job_tail.value, hdr->job_tail_shadow);
+            return true;
+        }
+        return false;
     }
 
     __aicore__ bool all_experts_released() const {
@@ -797,24 +749,31 @@ public:
         return true;
     }
 
-    // Run one cooperative scheduler step. Returns true when the entire G pool should exit.
-    __aicore__ bool step() {
+    __aicore__ bool step(bool& out_progressed, bool force_full_abort_scan = false) {
         if (hdr->initialized == 0u) init();
-        drain_completions();
-        if (check_external_abort()) {
-            // Wait for all workers' in-flight tiles to drain before exiting
-            return total_in_flight() == 0u;
+        ++hdr->step_iter;
+        bool progressed = retire_completed_jobs();
+        if (check_external_abort(force_full_abort_scan)) {
+            out_progressed = true;
+            return MemOps::load32(&hdr->aborted_workers.value) + 1u >= hdr->num_workers;
         }
-        poll_upstream_signals();
-        if (hdr->aborted != 0u) return total_in_flight() == 0u;
-        advance_weight_pools();
-        if (hdr->aborted != 0u) return total_in_flight() == 0u;
-        dispatch_ready_tasks();
+        if (poll_upstream_signals()) progressed = true;
+        if (hdr->aborted != 0u) {
+            out_progressed = true;
+            return MemOps::load32(&hdr->aborted_workers.value) + 1u >= hdr->num_workers;
+        }
+        if (advance_weight_pools()) progressed = true;
+        if (hdr->aborted != 0u) {
+            out_progressed = true;
+            return MemOps::load32(&hdr->aborted_workers.value) + 1u >= hdr->num_workers;
+        }
+        if (publish_ready_jobs()) progressed = true;
+        out_progressed = progressed;
 
         if (hdr->d_end_seen != 0u &&
             hdr->completed_blocks == hdr->nblocks &&
             all_experts_released() &&
-            total_in_flight() == 0u) {
+            hdr->active_jobs == 0u) {
             MemOps::barrier_ddr();
             MemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.g_end, 0u), cfg.epoch);
             MemOps::store32(&hdr->pool_shutdown.value, 1u);
@@ -822,10 +781,24 @@ public:
         }
         return false;
     }
+
+    __aicore__ bool step() {
+        bool ignored = false;
+        return step(ignored, true);
+    }
+};
+
+// Trait hook allowing Ascend A5 AicTileExecutor to defer job done_tiles atomic increment
+// alongside PIPE_FIX completion without altering the 4-argument CPU test executor contract.
+template <typename TileExecutor, typename = void>
+struct GmmExecutorDeferredDone {
+    __aicore__ static inline bool try_attach_atomic(TileExecutor&, __gm__ uint32_t*) {
+        return false;
+    }
 };
 
 // -----------------------------------------------------------------------------
-// Generic G-pool worker loop (shared by Ascend A5 AIC and Host CPU tests)
+// Generic decentralized G-pool worker loop (shared by Ascend A5 AIC & Host CPU)
 // -----------------------------------------------------------------------------
 
 template <typename MemOps, typename TileExecutor>
@@ -833,23 +806,177 @@ __aicore__ inline void run_gmm_worker(
     const RunConfig& cfg, uint32_t worker_id, TileExecutor& executor
 ) {
     auto* hdr = gmm_header_ptr(cfg);
-    auto& ch = hdr->workers[worker_id];
-    uint32_t local_head = 0u;
-    uint32_t local_done_tail = 0u;
-    uint32_t local_has_err = 0u;
+    auto* const local_stop_sig = signal_ptr(cfg.workspace_base, cfg.regions.local_stop, 0u);
+    const uint32_t ng = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)];
+
+    // Resolve this worker's Locality Domain [0, 1] directly from PoolMap (zero GM traffic)
+    uint32_t my_dom = 0u;
+    for (uint32_t phys = 0u; phys < kMaxAICores; ++phys) {
+        if (cfg.pool_map.aic_pool[phys] == static_cast<uint32_t>(PoolId::kG) &&
+            cfg.pool_map.aic_local_id[phys] == worker_id) {
+            my_dom = phys / kNumAICoresPerDomain;
+            break;
+        }
+    }
+
+    uint32_t scan_head = 0u;
+    uint32_t dom_scan_head = 0u;
+    uint32_t known_tail = 0u;
+    uint32_t published_cursor = 0u;
+
+    auto sync_cursor = [&](bool force) __aicore__ {
+        if (force || (scan_head >= published_cursor + 32u)) {
+            published_cursor = scan_head;
+            MemOps::store32(&hdr->worker_cursor[worker_id].value, published_cursor);
+        }
+    };
+
+    auto record_worker_fault = [&](const GmmDoneRecord& rec) __aicore__ {
+        auto& es = hdr->worker_err[worker_id];
+        if (MemOps::load32(&es.has_err) == 0u) {
+            MemOps::store32(&es.err_code, rec.err_code);
+            MemOps::store32(&es.err_obj_kind, rec.err_obj_kind);
+            MemOps::store32(&es.err_obj_id, rec.err_obj_id);
+            MemOps::store32(&es.err_expected, rec.err_expected);
+            MemOps::store32(&es.err_observed, rec.err_observed);
+            MemOps::barrier_ddr();
+            MemOps::store32(&es.has_err, 1u);
+            MemOps::store32(&hdr->worker_err_flag.value, 1u);
+        }
+    };
+
+    // Claim one tile with two-pass Locality Domain affinity:
+    //   Pass 0: scan ONLY home domain across [dom_scan_head .. known_tail) with 4-way stagger
+    //           (avoids 32-way atomic stampede and keeps each domain on its own N512 weight half).
+    //   Pass 1: only if home domain has zero unclaimed tiles, steal from peer domain [scan_head .. known_tail).
+    // Fast-skip exhausted jobs with a SINGLE load32 >= kGmmClaimDoneSentinel (zero metadata loads).
+    auto try_claim_tile = [&](GmmTask& out_task, uint32_t& out_job_idx, bool is_w0_multi) __aicore__ -> bool {
+        const uint32_t h_now = MemOps::load32(&hdr->job_head.value);
+        if (h_now > scan_head) {
+            scan_head = h_now;
+            if (dom_scan_head < scan_head) dom_scan_head = scan_head;
+            sync_cursor(false);
+        }
+        if (dom_scan_head >= known_tail) {
+            const uint32_t t_now = MemOps::load32(&hdr->job_tail.value);
+            if (t_now != known_tail) {
+                MemOps::barrier_ddr();
+                known_tail = t_now;
+            }
+        }
+        if (scan_head >= known_tail) return false;
+
+        auto try_job_dom = [&](uint32_t seq, uint32_t d) __aicore__ -> bool {
+            const uint32_t idx = seq & kGmmJobRingMask;
+            auto* job = &hdr->jobs[idx];
+            __gm__ uint32_t* claim_ptr = (d == 0u) ? &job->claim_dom0.value : &job->claim_dom1.value;
+            if (MemOps::load32(claim_ptr) >= kGmmClaimDoneSentinel) return false;
+            const GmmBlockJobMeta m = load_block_job_meta<MemOps>(job);
+            if (is_w0_multi && m.allow_w0 == 0u) return false;
+            const uint32_t raw = MemOps::fetch_add32(claim_ptr, 1u);
+            if (raw < kGmmClaimDoneSentinel) {
+                const uint32_t dom_cnt = (d == 0u) ? m.split_n : (m.num_tiles - m.split_n);
+                const uint32_t dom_base = (d == 0u) ? 0u : m.split_n;
+                const uint32_t tile_n = dom_base + (raw - (kGmmClaimDoneSentinel - dom_cnt));
+                out_task.slot = m.slot;
+                out_task.gen = m.gen;
+                out_task.b = m.b;
+                out_task.layer = m.layer;
+                out_task.kind = m.kind;
+                out_task.expert = m.expert;
+                out_task.first = m.first;
+                out_task.valid = m.valid;
+                out_task.n_tile = tile_n;
+                out_task.flags = m.flags;
+                out_job_idx = idx;
+                return true;
+            }
+            return false;
+        };
+
+        // Pass 0: Home Locality Domain — eagerly advance dom_scan_head past exhausted jobs (O(1) amortized,
+        // zero integer modulo), then probe from a 4-way staggered cursor to prevent atomic stampede.
+        if (!is_w0_multi) {
+            while (dom_scan_head < known_tail) {
+                auto* job = &hdr->jobs[dom_scan_head & kGmmJobRingMask];
+                __gm__ uint32_t* cp = (my_dom == 0u) ? &job->claim_dom0.value : &job->claim_dom1.value;
+                if (MemOps::load32(cp) < kGmmClaimDoneSentinel) break;
+                ++dom_scan_head;
+            }
+        }
+        const uint32_t avail_home = known_tail - dom_scan_head;
+        if (avail_home > 0u) {
+            const uint32_t stagger = (avail_home >= 4u) ? (worker_id & 3u) : 0u;
+            uint32_t seq = dom_scan_head + stagger;
+            for (uint32_t off = 0u; off < avail_home; ++off) {
+                if (try_job_dom(seq, my_dom)) return true;
+                if (++seq == known_tail) seq = dom_scan_head;
+            }
+            if (!is_w0_multi) {
+                dom_scan_head = known_tail;
+            }
+        }
+
+        // Pass 1: Cross-domain work stealing when home domain has no remaining tiles
+        const uint32_t other_dom = my_dom ^ 1u;
+        if (!is_w0_multi) {
+            while (scan_head < dom_scan_head) {
+                auto* job = &hdr->jobs[scan_head & kGmmJobRingMask];
+                __gm__ uint32_t* ocp = (other_dom == 0u) ? &job->claim_dom0.value : &job->claim_dom1.value;
+                if (MemOps::load32(ocp) < kGmmClaimDoneSentinel) break;
+                ++scan_head;
+                sync_cursor(false);
+            }
+        }
+        for (uint32_t seq = scan_head; seq < known_tail; ++seq) {
+            if (try_job_dom(seq, other_dom)) return true;
+            if (!is_w0_multi && seq == scan_head && seq < dom_scan_head) {
+                ++scan_head;
+                sync_cursor(false);
+            }
+        }
+        return false;
+    };
+
+    auto complete_tile = [&](const GmmDoneRecord& rec, uint32_t job_idx, bool allow_defer) __aicore__ {
+        __gm__ uint32_t* done_ptr = &hdr->jobs[job_idx].done_tiles.value;
+        if (rec.err_code != static_cast<uint32_t>(ErrorCode::kOk)) {
+            executor.flush_pending();
+            record_worker_fault(rec);
+            MemOps::fetch_add32(done_ptr, 1u);
+            return;
+        }
+        if (!allow_defer || !GmmExecutorDeferredDone<TileExecutor>::try_attach_atomic(executor, done_ptr)) {
+            executor.flush_pending();
+            MemOps::barrier_ddr();
+            MemOps::fetch_add32(done_ptr, 1u);
+        }
+    };
 
     if (worker_id == 0u) {
         GmmDispatcher<MemOps> dispatcher(cfg);
         dispatcher.init();
+        uint32_t idle_spins = 0u;
 
         while (true) {
-            const bool done = dispatcher.step();
-            const uint32_t tail = hdr->inbox_tail_shadow[0];
-            if (local_head != tail) {
-                MemOps::barrier_ddr();
-                const GmmTask task = load_gmm_task<MemOps>(&ch.inbox[local_head & kGmmWorkerQueueMask]);
-                ++local_head;
+            bool progressed = false;
+            const bool force_abort = (idle_spins != 0u && ((idle_spins & 7u) == 1u));
+            const bool done = dispatcher.step(progressed, force_abort);
+            if (done) break;
+            if (hdr->aborted != 0u) {
+                executor.flush_pending();
+                sync_cursor(true);
+                MemOps::backoff(16u);
+                continue;
+            }
 
+            // Worker 0 executes tiles alongside peers whenever >= 2 jobs are active (or ng == 1),
+            // stepping back during single-job tail so WFree/GDone/GEnd publish with zero delay.
+            const bool can_work = (ng == 1u) || (hdr->active_jobs >= 2u);
+            GmmTask task{};
+            uint32_t job_idx = 0u;
+            if (can_work && try_claim_tile(task, job_idx, ng > 1u)) {
+                idle_spins = 0u;
                 GmmDoneRecord rec{};
                 rec.slot = task.slot;
                 rec.gen = task.gen;
@@ -857,76 +984,93 @@ __aicore__ inline void run_gmm_worker(
                 rec.n_tile = task.n_tile;
                 rec.err_code = static_cast<uint32_t>(ErrorCode::kOk);
 
-                // Execute tile (with cooperative abort polling callback)
                 executor.execute(cfg, task, rec, [&]() __aicore__ -> bool {
-                    return any_abort_active<MemOps>(cfg) ||
-                           MemOps::load32(&hdr->pool_shutdown.value) == 2u;
+                    return MemOps::load32(local_stop_sig) == cfg.epoch ||
+                           MemOps::load32(&hdr->pool_shutdown.value) == 2u ||
+                           any_abort_active<MemOps>(cfg);
                 });
-
-                if (rec.err_code != static_cast<uint32_t>(ErrorCode::kOk)) local_has_err = 1u;
-                if (local_has_err != 0u) {
-                    store_gmm_done<MemOps>(&ch.done[local_done_tail & kGmmWorkerQueueMask], rec);
-                    MemOps::barrier_ddr();
-                }
-                ++local_done_tail;
-                MemOps::store32(&ch.done_tail.value, (local_done_tail << 1u) | local_has_err);
+                // Flush worker 0 completion immediately so dispatcher.step() sees latest progress
+                complete_tile(rec, job_idx, false);
+                sync_cursor(false);
                 continue;
             }
-            if (done) break;
+
             executor.flush_pending();
-            MemOps::backoff(32u);
+            sync_cursor(true);
+            if (!progressed) {
+                ++idle_spins;
+                MemOps::backoff(idle_spins < 8u ? 16u : 32u);
+            } else {
+                idle_spins = 0u;
+            }
         }
         executor.flush_pending();
+        sync_cursor(true);
         return;
     }
 
-    // Workers 1..N_G-1: lock-free SPSC consumer loop
-    uint32_t known_tail = 0u;
+    // Workers 1..N_G-1: lock-free parallel tile consumers with dual-layer deferred Fixpipe
+    bool have_prefetched = false;
+    GmmTask cur_task{};
+    uint32_t cur_job_idx = 0u;
+
     while (true) {
-        if (local_head == known_tail) {
-            const uint32_t tail = MemOps::load32(&ch.inbox_tail.value);
-            if (tail != local_head) {
-                MemOps::barrier_ddr();
-                known_tail = tail;
+        if (MemOps::load32(&hdr->pool_shutdown.value) == 2u) break;
+        if (!have_prefetched) {
+            if (!try_claim_tile(cur_task, cur_job_idx, false)) {
+                executor.flush_pending();
+                sync_cursor(true);
+                const uint32_t shut = MemOps::load32(&hdr->pool_shutdown.value);
+                if (shut != 0u) {
+                    // Drain any last-published job before exiting
+                    if (shut == 2u || !try_claim_tile(cur_task, cur_job_idx, false)) break;
+                    have_prefetched = true;
+                } else {
+                    MemOps::backoff(16u);
+                    continue;
+                }
+            } else {
+                have_prefetched = true;
             }
         }
-        if (local_head != known_tail) {
-            const GmmTask task = load_gmm_task<MemOps>(&ch.inbox[local_head & kGmmWorkerQueueMask]);
-            ++local_head;
 
-            GmmDoneRecord rec{};
-            rec.slot = task.slot;
-            rec.gen = task.gen;
-            rec.layer = task.layer;
-            rec.n_tile = task.n_tile;
-            rec.err_code = static_cast<uint32_t>(ErrorCode::kOk);
+        const GmmTask task = cur_task;
+        const uint32_t job_idx = cur_job_idx;
+        have_prefetched = false;
 
-            if (MemOps::load32(&hdr->pool_shutdown.value) != 2u && !any_abort_active<MemOps>(cfg)) {
-                executor.execute(cfg, task, rec, [&]() __aicore__ -> bool {
-                    return any_abort_active<MemOps>(cfg) ||
-                           MemOps::load32(&hdr->pool_shutdown.value) == 2u;
-                });
-            }
+        GmmDoneRecord rec{};
+        rec.slot = task.slot;
+        rec.gen = task.gen;
+        rec.layer = task.layer;
+        rec.n_tile = task.n_tile;
+        rec.err_code = static_cast<uint32_t>(ErrorCode::kOk);
 
-            if (rec.err_code != static_cast<uint32_t>(ErrorCode::kOk)) local_has_err = 1u;
-            if (local_has_err != 0u) {
-                store_gmm_done<MemOps>(&ch.done[local_done_tail & kGmmWorkerQueueMask], rec);
-                MemOps::barrier_ddr();
-            }
-            ++local_done_tail;
-            MemOps::store32(&ch.done_tail.value, (local_done_tail << 1u) | local_has_err);
-            continue;
-        }
-        executor.flush_pending();
-        const uint32_t shut = MemOps::load32(&hdr->pool_shutdown.value);
-        if (shut != 0u) {
-            // Re-check tail once after observing shutdown to drain any last-dispatched task
-            if (MemOps::load32(&ch.inbox_tail.value) == local_head) break;
+        const bool stopped = (MemOps::load32(&hdr->pool_shutdown.value) == 2u) ||
+                             (MemOps::load32(local_stop_sig) == cfg.epoch);
+        if (!stopped) {
+            executor.execute(cfg, task, rec, [&]() __aicore__ -> bool {
+                return MemOps::load32(&hdr->pool_shutdown.value) == 2u ||
+                       MemOps::load32(local_stop_sig) == cfg.epoch;
+            });
         } else {
-            MemOps::backoff(32u);
+            executor.flush_pending();
         }
+
+        // Immediately try claiming the next tile BEFORE flushing PIPE_FIX:
+        // if another tile is ready, attach done_tiles atomic increment to PendingFix so
+        // PIPE_FIX + GUReady/ZReady + done_tiles overlap completely behind the next tile's MMA!
+        if (!stopped && rec.err_code == static_cast<uint32_t>(ErrorCode::kOk)) {
+            have_prefetched = try_claim_tile(cur_task, cur_job_idx, false);
+        }
+        complete_tile(rec, job_idx, have_prefetched);
     }
+
     executor.flush_pending();
+    sync_cursor(true);
+    if (MemOps::load32(&hdr->pool_shutdown.value) == 2u) {
+        MemOps::barrier_ddr();
+        MemOps::fetch_add32(&hdr->aborted_workers.value, 1u);
+    }
 }
 
 }  // namespace deep_gemm::megamoe_pooled

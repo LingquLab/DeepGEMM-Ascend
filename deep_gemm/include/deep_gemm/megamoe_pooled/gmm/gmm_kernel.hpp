@@ -167,8 +167,12 @@ public:
 private:
     struct PendingFix {
         bool active = false;
+        bool is_linear1 = false;
+        uint32_t slot = 0u;
         __gm__ uint32_t* sig_ptr = nullptr;
         uint32_t value = 0u;
+        __gm__ uint32_t* done_sig = nullptr;
+        uint32_t done_val = 0u;
         event_t evt = static_cast<event_t>(0);
     };
 
@@ -202,9 +206,20 @@ public:
         asc_sync_wait(PIPE_FIX, PIPE_S, pending_fix_.evt);
         asc_sync_data_barrier(DSB_DDR);
         asc_store_dev(pending_fix_.sig_ptr, pending_fix_.value);
+        if (pending_fix_.done_sig != nullptr) {
+            asc_sync_data_barrier(DSB_DDR);
+            asc_atomic_add(pending_fix_.done_sig, 1u);
+        }
         const uint64_t t1 = trace_.now();
         trace_.record(t0, t1, GmmTraceKind::kFixSync, 0u, 0u, pending_fix_.value);
         pending_fix_.active = false;
+        pending_fix_.done_sig = nullptr;
+    }
+
+    __aicore__ inline bool try_attach_deferred_done_atomic(__gm__ uint32_t* done_tiles_ptr) {
+        if (!pending_fix_.active) return false;
+        pending_fix_.done_sig = done_tiles_ptr;
+        return true;
     }
 
     __aicore__ inline void finish() {
@@ -220,8 +235,9 @@ public:
         const bool is_shared = (task.kind == static_cast<uint32_t>(BlockKind::kShared));
         const bool is_linear1 = (task.layer == 1u);
 
-        // Flush any deferred GMM1 GUReady before entering GMM2 so ActReady can never stall on us.
-        if (!is_linear1) {
+        // Only flush a deferred GMM1 GUReady up front if this GMM2 task consumes the SAME block slot
+        // (avoids stalling SwiGLU->ActReady on our own block while keeping cross-block/same-layer Fixpipe overlapped).
+        if (!is_linear1 && pending_fix_.active && pending_fix_.is_linear1 && pending_fix_.slot == task.slot) {
             flush_pending();
         }
 
@@ -382,6 +398,10 @@ public:
                                                       act_ready_flat_idx(task.slot, k_block, Amax));
                 uint32_t obs = asc_load_dev(act_sig);
                 if (obs != task.gen) {
+                    // Never hold a deferred GUReady/ZReady/done_tail while spinning on ActReady.
+                    if (pending_fix_.active) {
+                        flush_pending();
+                    }
                     const uint64_t wt0 = trace_.now();
                     while (obs != task.gen) {
                         if (obs != 0u && obs + 1u != task.gen) {
@@ -522,13 +542,19 @@ public:
             return;
         }
 
-        // MM-002: Publish GUReady / ZReady after PIPE_FIX retires to GM + DSB_DDR
+        // MM-002: Publish GUReady / ZReady after PIPE_FIX retires to GM + DSB_DDR.
+        // When Opt-4 (gmm_deferred_fix_publish) is enabled, both GMM1 and GMM2 defer the PIPE_FIX
+        // wait + ready/done_tail publication behind the next queued tile's MTE2/MMA loop.
         const event_t fev = next_fix_event();
-        if (is_linear1 && cfg.gmm_deferred_fix_publish != 0u) {
+        if (cfg.gmm_deferred_fix_publish != 0u) {
             asc_sync_notify(PIPE_FIX, PIPE_S, fev);
             pending_fix_.active = true;
+            pending_fix_.is_linear1 = is_linear1;
+            pending_fix_.slot = task.slot;
             pending_fix_.sig_ptr = ready_sig;
             pending_fix_.value = task.gen;
+            pending_fix_.done_sig = nullptr;
+            pending_fix_.done_val = 0u;
             pending_fix_.evt = fev;
         } else {
             const uint64_t ft0 = trace_.now();
@@ -541,6 +567,15 @@ public:
                                     ? (is_linear1 ? GmmTraceKind::kSharedGmm1Tile : GmmTraceKind::kSharedGmm2Tile)
                                     : (is_linear1 ? GmmTraceKind::kGmm1Tile : GmmTraceKind::kGmm2Tile);
         trace_.record(tile_t0, trace_.now(), tk, task.slot, task.n_tile, task.expert);
+    }
+};
+
+template <bool kEnableTrace>
+struct GmmExecutorDeferredDone<AicTileExecutor<kEnableTrace>, void> {
+    __aicore__ static inline bool try_attach_atomic(
+        AicTileExecutor<kEnableTrace>& exec, __gm__ uint32_t* done_tiles_ptr
+    ) {
+        return exec.try_attach_deferred_done_atomic(done_tiles_ptr);
     }
 };
 

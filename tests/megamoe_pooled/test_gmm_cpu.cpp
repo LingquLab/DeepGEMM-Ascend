@@ -47,6 +47,9 @@ struct HostAtomicMemOps {
     static inline void store64(uint64_t* ptr, uint64_t value) {
         std::atomic_ref<uint64_t>(*ptr).store(value, std::memory_order_release);
     }
+    static inline uint32_t fetch_add32(uint32_t* ptr, uint32_t delta) {
+        return std::atomic_ref<uint32_t>(*ptr).fetch_add(delta, std::memory_order_acq_rel);
+    }
     static inline void barrier_ddr() {
         std::atomic_thread_fence(std::memory_order_seq_cst);
     }

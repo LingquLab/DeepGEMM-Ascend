@@ -3,10 +3,12 @@
 - **模块**：① Dispatch 数据传输模块（D 池，AIV）
 - **基线提交**：基于 `origin/codex/megamoe-pooled-dev`（`651d025`，含 v2 定稿 `MM-001`~`MM-016` 与阶段 0 公共头 `common.hpp`）
 - **代码位置**：
+  - `deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/trace.hpp`
   - `deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/config.hpp`
   - `deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/engine.hpp`
   - `deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/transport.hpp`
   - `deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/dispatch.hpp`
+  - `deep_gemm/mega/dispatch_pooled_trace.py`
 - **测试位置**：
   - `tests/megamoe_pooled/test_dispatch.cpp`
   - `tests/megamoe_pooled/run_dispatch.sh`
@@ -35,13 +37,14 @@
 
 | 验证项 | 编译选项 | 结果 | 覆盖范围 |
 |---|---|---|---|
-| 10 个头文件自包含检查 | `g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsyntax-only` | **PASS** | 6 个 Stage 0 公共头 + 4 个 Dispatch 模块头 |
+| 11 个头文件自包含检查 | `g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsyntax-only` | **PASS** | 6 个 Stage 0 公共头 + 5 个 Dispatch 模块头（含 `trace.hpp`） |
 | Stage 0 布局回归 | `test_common_layout.cpp` (`-O2 -Wall -Wextra -Werror`) | **PASS** | ABI 尺寸/偏移、RegionTable 无重叠、`validate_run_config` |
-| Dispatch 全量功能与协议测试（O2） | `test_dispatch.cpp` (`-O2 -Wall -Wextra -Werror -pthread`) | **PASS (9/9)** | 见下表 |
-| AddressSanitizer + UBSan | `test_dispatch.cpp` (`-O1 -g -fsanitize=address,undefined`) | **PASS (9/9)** | 越界、空指针、`P=32` 移位 UB、内存安全 |
-| ThreadSanitizer | `test_dispatch.cpp` (`-O1 -g -fsanitize=thread`, `setarch -R`) | **PASS (9/9)** | 多核并发、`N_D=1..8`、`R=1..4`、无数据竞争 |
+| Dispatch 全量功能与打点测试（O2） | `test_dispatch.cpp` (`-O2 -Wall -Wextra -Werror -pthread`) | **PASS (10/10)** | 见下表（含 Send/Recv 打点与合并等待验证） |
+| Python `PhaseTrace` 解码校验 | `python3 deep_gemm/mega/dispatch_pooled_trace.py` | **PASS** | 魔数/schema 校验、Send/Recv 包络、TTFB 与 Chrome JSON 导出 |
+| AddressSanitizer + UBSan | `test_dispatch.cpp` (`-O1 -g -fsanitize=address,undefined`) | **PASS (10/10)** | 越界、空指针、`P=32` 移位 UB、内存安全 |
+| ThreadSanitizer | `test_dispatch.cpp` (`-O1 -g -fsanitize=thread`, `setarch -R`) | **PASS (10/10)** | 多核并发、`N_D=1..8`、`R=1..4`、无数据竞争 |
 
-### 9 组测试用例明细
+### 10 组测试用例明细
 1. `test_common_acceptance_example`：`README.md` 共同验收样例（`R=1, E=1, T=1, P=1, F=0, B=1, H=5120, I=2304, epoch=7`）。
 2. `test_duplicate_expert_and_skip_neg1`：`TopK=[13, -1, 13]`，`Expect=0b101`，插桩验证位置 1 权重绝对不被读取。
 3. `test_compact_return_id_and_p32`：`P=32` 全有效（`Expect=0xffffffffu`）与 `R=1/4` 非默认紧凑 `return_id`（16 B 线元数据）。
@@ -51,6 +54,7 @@
 7. `test_multirank_concurrency_and_deadlock_freedom`：`R=4`、`N_D∈{1,4,8}`、`B∈{1,2,4}`、`F=1`、含空专家与 `alpha=0.0f`、延迟/乱序 `Free` 与远端延迟注入，零死锁且逐字节校验通过。
 8. `test_multi_round_reuse_and_cumulative_stats`：同 workspace 连续 3 轮（`epoch=7 → 12 → 19`）仅清零局部信号、不清零 `d_send_staging`/`d_recv_inbox`，验证 `[T[r], Tmax)` 尾部不触碰且累计统计准确。
 9. `test_errors_aborts_and_config_validation`：64 位非法 `topk_idx`（含 `0x1_00000000` / `0x1_FFFFFFFF` / `-2` / `E`）、`src_slot_cap` 超限、多卡 `PeerAbort` 广播、外部池 `Abort` 触发转发、传输错误注入及 `validate_dispatch_config` 负向拦截。
+10. `test_dispatch_trace_send_recv_and_zero_overhead`：编译期关闭零开销静态断言、多卡延迟发送/延迟 `Free` 下的全量 Send/Recv `PhaseTrace` 采集（`kPhaseTraceMagic` 校验、`dropped==0`、`start<=begin<=end<=stop`、Send/Recv 包络与 TTFB 锚点）、`B=1` 扣住 `Free[0]` 15 ms 仅生成 1 条合并 `kRecvFreeWait` 记录（零刷屏）、以及二进制导出与 Python 解码器联动验证。
 
 ---
 

@@ -8,6 +8,7 @@
 #include <cstdint>
 
 #include <deep_gemm/megamoe_pooled/common.hpp>
+#include <deep_gemm/megamoe_pooled/dispatch/trace.hpp>
 
 #ifndef __CCE__
 #include <cstring>
@@ -20,9 +21,13 @@ namespace deep_gemm::megamoe_pooled::dispatch {
 // Dispatch-internal constants & RunConfig::flags bits
 // -----------------------------------------------------------------------------
 
-// Optional RunConfig::flags bit: allocate dense unique return_id in [0, P*Tmax)
+// Optional RunConfig::flags bit 0: allocate dense unique return_id in [0, P*Tmax)
 // instead of default p * Tmax + t, and transmit explicit 16 B wire metadata.
 inline constexpr uint32_t kFlagCompactReturnId = 1u << 0;
+
+// Optional RunConfig::flags bit 1: reserve & activate in-workspace Dispatch cycle trace
+// at the tail of d_send_staging (zero overhead when bit is 0 or compile-time disabled).
+inline constexpr uint32_t kFlagEnableTrace = 1u << 1;
 
 // Bit 31 in 8 B default wire metadata marks valid route arrival.
 inline constexpr uint32_t kWireArrivalBit = 1u << 31;
@@ -129,6 +134,10 @@ __aicore__ constexpr bool is_compact_return_id(const RunConfig& run) {
     return (run.flags & kFlagCompactReturnId) != 0u;
 }
 
+__aicore__ constexpr bool is_trace_enabled(const RunConfig& run) {
+    return (run.flags & kFlagEnableTrace) != 0u;
+}
+
 // -----------------------------------------------------------------------------
 // Private GM sub-layout inside d_send_staging and d_recv_inbox
 // -----------------------------------------------------------------------------
@@ -143,6 +152,8 @@ struct DispatchPrivateLayout {
     uint32_t max_batches_per_src = 0u;
     uint32_t send_staging_rows = 0u;
     uint32_t recv_payload_rows_per_src = 0u;
+    uint32_t trace_lane_capacity = 0u;
+    uint32_t trace_num_lanes = 0u;
     uint64_t meta_entry_bytes = 8u;
     uint64_t row_payload_stride = 0u;
 
@@ -155,6 +166,8 @@ struct DispatchPrivateLayout {
     uint64_t expert_plan_off = 0u;
     uint64_t expert_src_prefix_off = 0u;
     uint64_t send_payload_staging_off = 0u;
+    uint64_t trace_buf_off = 0u;
+    uint64_t trace_buf_bytes = 0u;
     uint64_t send_staging_total_bytes = 0u;
 
     // Offsets relative to regions.d_recv_inbox.offset
@@ -189,7 +202,9 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
     uint32_t src_slot_cap_override = 0u,
     uint32_t recv_slot_cap_override = 0u,
     uint32_t send_staging_rows_override = 0u,
-    uint32_t payload_batch_rows = kDefaultPayloadBatchRows
+    uint32_t payload_batch_rows = kDefaultPayloadBatchRows,
+    uint32_t trace_lane_capacity = 0u,
+    uint32_t trace_num_lanes = kMaxAIVCores
 ) {
     DispatchPrivateLayout l{};
     if (!validate_shape(s) || payload_batch_rows == 0u) return l;
@@ -213,6 +228,8 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
     l.recv_payload_rows_per_src = (R > 1u) ? default_cap : 0u;
     l.max_batches_per_src = (R > 1u) ? ceil_div_u32(l.recv_payload_rows_per_src, payload_batch_rows) : 0u;
     l.send_staging_rows = (R > 1u) ? send_staging_rows_override : 0u;
+    l.trace_lane_capacity = trace_lane_capacity;
+    l.trace_num_lanes = (trace_lane_capacity > 0u) ? trace_num_lanes : 0u;
 
     // 1. Sub-regions inside d_send_staging
     uint64_t c_send = 0u;
@@ -232,6 +249,12 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
 
     if (!detail::alloc_subregion(c_send, l.send_staging_rows, l.row_payload_stride, l.send_payload_staging_off)) {
         return l;
+    }
+    if (l.trace_lane_capacity > 0u) {
+        if (l.trace_num_lanes == 0u || l.trace_num_lanes > kMaxAIVCores) return l;
+        const uint64_t tbytes = trace_buffer_bytes(l.trace_num_lanes, l.trace_lane_capacity);
+        if (!detail::alloc_subregion(c_send, tbytes, 1u, l.trace_buf_off)) return l;
+        l.trace_buf_bytes = tbytes;
     }
     if (!checked_align_up_u64(c_send, kRegionAlignBytes, l.send_staging_total_bytes)) return l;
 
@@ -316,11 +339,14 @@ inline PoolPrivateSizes recommended_dispatch_private_sizes(
     uint32_t src_slot_cap = 0u,
     uint32_t recv_slot_cap = 0u,
     uint32_t send_staging_rows = 0u,
-    uint32_t payload_batch_rows = kDefaultPayloadBatchRows
+    uint32_t payload_batch_rows = kDefaultPayloadBatchRows,
+    uint32_t trace_lane_capacity = 0u,
+    uint32_t trace_num_lanes = kMaxAIVCores
 ) {
     PoolPrivateSizes priv{};
     const auto layout = compute_private_layout(
-        shape, compact_return_id, src_slot_cap, recv_slot_cap, send_staging_rows, payload_batch_rows);
+        shape, compact_return_id, src_slot_cap, recv_slot_cap, send_staging_rows,
+        payload_batch_rows, trace_lane_capacity, trace_num_lanes);
     if (layout.ok) {
         priv.d_send_staging_bytes = layout.send_staging_total_bytes;
         priv.d_recv_inbox_bytes = layout.recv_inbox_total_bytes;
@@ -345,7 +371,8 @@ inline void validate_dispatch_config(
     uint32_t src_slot_cap = 0u,
     uint32_t recv_slot_cap = 0u,
     uint32_t send_staging_rows = 0u,
-    uint32_t payload_batch_rows = kDefaultPayloadBatchRows
+    uint32_t payload_batch_rows = kDefaultPayloadBatchRows,
+    uint32_t trace_lane_capacity = 0u
 ) {
     validate_run_config(run, require_comm_table);
 
@@ -368,8 +395,12 @@ inline void validate_dispatch_config(
         }
     }
 
+    const uint32_t eff_trace_cap =
+        (trace_lane_capacity > 0u) ? trace_lane_capacity
+                                   : (is_trace_enabled(run) ? kDefaultTraceLaneCapacity : 0u);
     const auto layout = compute_private_layout(
-        s, is_compact_return_id(run), src_slot_cap, recv_slot_cap, send_staging_rows, payload_batch_rows);
+        s, is_compact_return_id(run), src_slot_cap, recv_slot_cap, send_staging_rows,
+        payload_batch_rows, eff_trace_cap, d_workers);
     if (!layout.ok) {
         throw std::invalid_argument("Dispatch private layout overflow");
     }

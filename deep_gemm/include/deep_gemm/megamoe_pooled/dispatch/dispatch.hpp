@@ -6,6 +6,10 @@
 
 #include <deep_gemm/megamoe_pooled/dispatch/engine.hpp>
 
+#ifndef DEEP_GEMM_POOLED_DISPATCH_TRACE
+#define DEEP_GEMM_POOLED_DISPATCH_TRACE 0
+#endif
+
 #ifdef __CCE__
 
 #include <deep_gemm/megamoe_pooled/dispatch/transport.hpp>
@@ -27,6 +31,7 @@ struct DeviceIO {
     __aicore__ uint32_t recv_slot_cap_override() const { return 0u; }
     __aicore__ uint32_t send_staging_rows_override() const { return 0u; }
     __aicore__ uint32_t payload_batch_rows() const { return kDefaultPayloadBatchRows; }
+    __aicore__ uint32_t trace_lane_capacity_override() const { return 0u; }
 
     __aicore__ void barrier_ddr() const { DeviceMemOps::barrier_ddr(); }
     __aicore__ void backoff() const { DeviceMemOps::backoff(64u); }
@@ -641,10 +646,32 @@ struct DeviceIO {
 
 namespace deep_gemm::megamoe_pooled {
 
-__aicore__ void run_dispatch_pool(const RunConfig& run, uint32_t local_id, uint32_t pool_size) {
+template <bool kEnableTrace>
+__aicore__ inline void run_dispatch_pool_impl(
+    const RunConfig& run, uint32_t local_id, uint32_t pool_size,
+    __gm__ uint64_t* external_trace_buf = nullptr, uint32_t external_trace_cap = 0u
+) {
     dispatch::DeviceIO io(run, local_id, pool_size);
-    dispatch::Engine<dispatch::DeviceIO> engine(run, local_id, pool_size, io);
+    dispatch::Engine<dispatch::DeviceIO, kEnableTrace> engine(
+        run, local_id, pool_size, io, external_trace_buf, external_trace_cap);
     engine.run();
+}
+
+__aicore__ inline void run_dispatch_pool_traced(
+    const RunConfig& run, uint32_t local_id, uint32_t pool_size,
+    __gm__ uint64_t* external_trace_buf = nullptr, uint32_t external_trace_cap = 0u
+) {
+    run_dispatch_pool_impl<true>(run, local_id, pool_size, external_trace_buf, external_trace_cap);
+}
+
+__aicore__ void run_dispatch_pool(const RunConfig& run, uint32_t local_id, uint32_t pool_size) {
+#if DEEP_GEMM_POOLED_DISPATCH_TRACE
+    if (dispatch::is_trace_enabled(run)) {
+        run_dispatch_pool_impl<true>(run, local_id, pool_size);
+        return;
+    }
+#endif
+    run_dispatch_pool_impl<false>(run, local_id, pool_size);
 }
 
 }  // namespace deep_gemm::megamoe_pooled

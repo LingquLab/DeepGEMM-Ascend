@@ -220,13 +220,31 @@ flowchart TD
 
 ```text
 deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/
+├── trace.hpp         # 零开销 PhaseTrace 兼容发送/接收侧细粒度打点与 Host 汇总/Chrome JSON 导出
 ├── config.hpp        # D 池私有布局计算、DispatchOptions、Host 校验 validate_dispatch_config、64 位越界检查
 ├── transport.hpp     # A5 设备侧 MTE 3-stage 搬运流水 + TileXR UDMA SQ/CQ 发送与 PeerAbort 控制发信
-├── engine.hpp        # Host/Device 共用核心状态机（模板化 IO/MemOps，覆盖 Stage 0..4、非阻塞协同循环、双模式元数据）
-└── dispatch.hpp      # 标准设备入口 run_dispatch_pool(run, local_id, pool_size)（#ifdef __CCE__ DeviceIO 适配）
+├── engine.hpp        # Host/Device 共用核心状态机（模板化 IO/kEnableTrace，覆盖 Stage 0..4、非阻塞协同循环、双模式元数据）
+└── dispatch.hpp      # 标准设备入口 run_dispatch_pool / run_dispatch_pool_traced（#ifdef __CCE__ DeviceIO 适配）
+
+deep_gemm/mega/
+└── dispatch_pooled_trace.py   # PhaseTrace 二进制解码、Send/Recv 包络与 TTFB 汇总、Chrome/Perfetto 导出
 
 tests/megamoe_pooled/
-├── test_dispatch.cpp          # WSL/CPU 全量功能、接口、边界、多核多线程、多 rank 模拟、乱序/延迟 Free 与异常单测
-├── dispatch_snapshot.asc      # Ascend A5 单卡独立核函数编译入口（支持可配 N_D / B）
-└── dispatch_snapshot_host.cpp # Ascend A5 单卡实机运行与冷/热 L2 计时 Harness
+├── test_dispatch.cpp          # WSL/CPU 全量功能、接口、边界、多核多线程、多 rank 模拟、打点与异常单测
+├── run_dispatch.sh            # WSL 一键验证脚本（自包含头检查 + Stage 0 + O2 + Python 解码 + ASan/UBSan + TSan）
+├── dispatch_snapshot.asc      # Ascend A5 单卡独立核函数编译入口（零开销基准入口 + 独立 traced 入口）
+└── dispatch_snapshot_host.cpp # Ascend A5 单卡实机运行、冷/热 L2 计时与独立打点采集 Harness
 ```
+
+### 9. 无侵入发送/接收侧打点设计（接入仓库 `PhaseTrace` 体系）
+
+对照仓库既有两套打点工具（`tilexr/main` 耦合版 96-lane `PipelineTimer` 与 `ep64_dispatch/phase_trace.hpp` 通用按核 append-only `PhaseTrace`），池化 Dispatch 核数可变（`N_D ∈ [1, 64]`，无固定 `1 AIC + 2 AIV` 绑定），因此直接沿用仓库 `PhaseTrace` 二进制格式（`kPhaseTraceMagic = 0x44474d4d54524333ULL`，64 B/行，每核独立 128 B 对齐 lane），并遵守四条无失真铁律：
+
+1. **编译期零开销（`template <bool kEnableTrace>`）**：默认生产入口 `run_dispatch_pool`（`DEEP_GEMM_POOLED_DISPATCH_TRACE=0`）实例化 `Engine<DeviceIO, false>`，时间状态结构体为空（1 B），**0 条额外指令、0 额外寄存器、0 GM 流量**；实机计时与打点严格分轮运行（参考 `docs/megamoe-clock-align.md`）。
+2. **严禁为打点额外排空或插屏障**：绝不为取时间戳插入额外 `DSB_DDR`、`pipe_fence`、`data_q.flush()` 或 `data_q.drained()`，仅在真实热路径的自然边界记录 1 cycle 的 `asc_get_system_cycle()`，向本核私有 GM lane 顺序写记录（零原子、零跨核竞争），退出时写一次 64 B lane 头（由 Host 在 stream 完成后读取）。
+3. **自旋等待合并打点（杜绝刷屏与溢写）**：`kPoolBarrierWait`、`kRecvCountWait`、`kRecvFreeWait`、`kRecvInboxWait`、`kSendSqBackpressure`、`kStage4SendDrain` 均只在**首次未就绪→最终就绪**时合并输出 **1 条记录**（附 `poll_iters`），首次即命中时不写 0-cycle 噪声记录。
+4. **发送侧 vs 接收侧细粒度拆解（快速定位瓶颈）**：
+   - **Send 侧（`kTraceSideSend`）**：`kSendMetaIssue`（元数据发包）、`kSendCountIssue`（源计数发包）、`kSendPeerFlush`（Doorbell 提交）、`kSendPayloadBatch`（载荷批下发 + `chunk_ready`）、`kSendSqBackpressure`（SQ/CQ 满反压）、`kStage4SendDrain`（Stage 4 自然排空尾延迟）；
+   - **Recv 侧（`kTraceSideRecv`）**：`kRecvCountWait`（跨卡慢源计数等待）、`kRecvExpertPlanPub`（`ExpertBlockCount[e]` 发布）、`kRecvFreeWait`（下游 C 槽位反压）、`kRecvPlanEmit`（解码 `Block`/`Row` + `PlanReady`）、`kRecvInboxWait`（跨卡载荷 `INBOX_WAIT`）、`kRecvPayloadCopy`（`X1`/`SF1` 搬运 + `XReady`）、`kRecvBlockEnvelope`（整块端到端包络）；
+   - **关键 TTFB 锚点**：`kRouteReadyPublish`、`kSharedBlockEmit`（零拷贝首块）、`kRecvExpertPlanPub`、`kRecvPlanEmit`、`kRecvPayloadCopy`、`kDEndPublish`。
+

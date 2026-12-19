@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include <deep_gemm/megamoe_pooled/common.hpp>
@@ -40,7 +41,7 @@ using namespace deep_gemm::megamoe_pooled::dispatch;
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr,
-                     "Usage: %s <dispatch_snapshot.o> [device_id=0] [N_D=8] [T=256] [P=6] [E=6] [F=1] [warmup=5] [iters=20]\n",
+                     "Usage: %s <dispatch_snapshot.o> [device_id=0] [N_D=8] [T=256] [P=6] [E=6] [F=1] [warmup=5] [iters=20] [trace_prefix]\n",
                      argv[0]);
         return 1;
     }
@@ -54,6 +55,7 @@ int main(int argc, char** argv) {
     const uint32_t F = argc > 7 ? static_cast<uint32_t>(std::atoi(argv[7])) : 1u;
     const uint32_t warmup = argc > 8 ? static_cast<uint32_t>(std::atoi(argv[8])) : 5u;
     const uint32_t iters = argc > 9 ? static_cast<uint32_t>(std::atoi(argv[9])) : 20u;
+    const char* trace_prefix = argc > 10 ? argv[10] : nullptr;
 
     const uint32_t H = 5120u;
     const uint32_t I = 2304u;
@@ -197,6 +199,44 @@ int main(int argc, char** argv) {
     std::printf("[BENCH-HOT] N_D=%u T=%u P=%u E=%u F=%u warmup=%u iters=%u mean=%.2f us p50=%.2f us p95=%.2f us\n",
                 N_D, T, P, E, F, warmup, iters, sum / iters, us_list[iters / 2],
                 us_list[static_cast<size_t>(iters * 0.95)]);
+
+    // Optional separate traced run (strictly outside timed benchmark, per megamoe-clock-align.md)
+    if (trace_prefix != nullptr) {
+        aclrtFuncHandle traced_func = nullptr;
+        ACL_CHECK(aclrtBinaryGetFunction(bin_handle, "dispatch_snapshot_traced_kernel", &traced_func));
+        const uint32_t lane_cap = kDefaultTraceLaneCapacity;
+        const size_t tbytes = static_cast<size_t>(trace_buffer_bytes(N_D, lane_cap));
+        void* d_trace = nullptr;
+        ACL_CHECK(aclrtMalloc(&d_trace, tbytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        ACL_CHECK(aclrtMemset(d_trace, tbytes, 0, tbytes));
+
+        run.epoch = ep++;
+        ACL_CHECK(aclrtMemset(static_cast<uint8_t*>(d_ws) + run.regions.local_signal_zero_begin,
+                              static_cast<size_t>(run.regions.local_signal_zero_bytes), 0,
+                              static_cast<size_t>(run.regions.local_signal_zero_bytes)));
+        ACL_CHECK(aclrtMemcpy(d_run, sizeof(RunConfig), &run, sizeof(RunConfig), ACL_MEMCPY_HOST_TO_DEVICE));
+        struct TracedArgs {
+            void* run_ptr;
+            void* trace_buf;
+            uint32_t cap;
+        } targs{d_run, d_trace, lane_cap};
+        ACL_CHECK(aclrtLaunchKernel(traced_func, block_dim, &targs, sizeof(targs), stream));
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+
+        std::vector<uint64_t> h_trace(tbytes / sizeof(uint64_t), 0u);
+        ACL_CHECK(aclrtMemcpy(h_trace.data(), tbytes, d_trace, tbytes, ACL_MEMCPY_DEVICE_TO_HOST));
+        const auto tsum = summarize_dispatch_trace(h_trace.data(), N_D, lane_cap);
+        print_dispatch_trace_summary(tsum);
+
+        std::string bin_out = std::string(trace_prefix) + ".bin";
+        if (FILE* fp = std::fopen(bin_out.c_str(), "wb")) {
+            std::fwrite(h_trace.data(), 1, tbytes, fp);
+            std::fclose(fp);
+        }
+        std::string json_out = std::string(trace_prefix) + ".chrome.json";
+        export_dispatch_chrome_trace_json(h_trace.data(), N_D, lane_cap, json_out.c_str());
+        ACL_CHECK(aclrtFree(d_trace));
+    }
 
     ACL_CHECK(aclrtFree(d_run));
     ACL_CHECK(aclrtFree(d_w));

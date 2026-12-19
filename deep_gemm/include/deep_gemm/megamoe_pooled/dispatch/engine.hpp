@@ -4,7 +4,8 @@
 // MegaMoE v2 Dispatch pool core state machine (Host/Device shared via IO policy).
 // Implements Stage 0..4, 64-bit topk_idx validation, default & compact return_id,
 // shared zero-copy (MM-012), ExpertBlockCount (MM-016), optional stats (MM-010),
-// non-blocking Send/Recv/Shared cooperative loop (MM-013), and PeerAbort Scheme A (MM-006).
+// non-blocking Send/Recv/Shared cooperative loop (MM-013), PeerAbort Scheme A (MM-006),
+// and compile-time zero-overhead Send/Recv cycle tracing (dispatch/trace.hpp).
 
 #include <cstdint>
 
@@ -12,25 +13,38 @@
 
 namespace deep_gemm::megamoe_pooled::dispatch {
 
-template <typename IO>
+template <typename IO, bool kEnableTrace = false>
 class Engine {
 public:
-    __aicore__ Engine(const RunConfig& run, uint32_t local_id, uint32_t pool_size, IO& io)
+    __aicore__ Engine(
+        const RunConfig& run, uint32_t local_id, uint32_t pool_size, IO& io,
+        __gm__ uint64_t* external_trace_buf = nullptr, uint32_t external_trace_cap = 0u
+    )
         : run_(run),
           local_id_(local_id),
           pool_size_(pool_size),
           io_(io),
-          compact_rid_(is_compact_return_id(run)) {}
+          compact_rid_(is_compact_return_id(run)),
+          external_trace_buf_(external_trace_buf),
+          external_trace_cap_(external_trace_cap) {}
 
     __aicore__ void run() {
         if (pool_size_ == 0u || local_id_ >= pool_size_) return;
+
+        const uint32_t in_ws_trace_cap =
+            (external_trace_buf_ == nullptr && is_trace_enabled(run_))
+                ? (io_.trace_lane_capacity_override() > 0u ? io_.trace_lane_capacity_override()
+                                                           : kDefaultTraceLaneCapacity)
+                : 0u;
 
         layout_ = compute_private_layout(
             run_.shape, compact_rid_,
             io_.src_slot_cap_override(),
             io_.recv_slot_cap_override(),
             io_.send_staging_rows_override(),
-            io_.payload_batch_rows());
+            io_.payload_batch_rows(),
+            in_ws_trace_cap,
+            pool_size_);
         if (!layout_.ok ||
             run_.regions.d_send_staging.bytes < layout_.send_staging_total_bytes ||
             run_.regions.d_recv_inbox.bytes < layout_.recv_inbox_total_bytes) {
@@ -41,8 +55,25 @@ public:
             return;
         }
 
+        if constexpr (kEnableTrace) {
+            __gm__ uint64_t* tbuf = external_trace_buf_;
+            uint32_t tcap = external_trace_cap_;
+            if (tbuf == nullptr && layout_.trace_lane_capacity > 0u) {
+                tbuf = region_ptr<uint64_t>(
+                    run_.workspace_base, run_.regions.d_send_staging, layout_.trace_buf_off);
+                tcap = layout_.trace_lane_capacity;
+            }
+            trace_.open(tbuf, local_id_, tcap, run_.epoch, run_.shape.rank, pool_size_);
+        }
+
         // Stage 0: Reset per-epoch private state in d_send_staging (not zeroed by host reset).
-        stage0_reset_private();
+        {
+            const uint64_t t0 = trace_.now();
+            stage0_reset_private();
+            if constexpr (kEnableTrace) {
+                trace_.end(TraceEvent::kStage0Reset, t0, 0u, run_.shape.num_experts, 0u, kTraceSideLifecycle);
+            }
+        }
         if (!pool_barrier(1u)) {
             handle_abort_and_exit();
             return;
@@ -59,7 +90,11 @@ public:
             return;
         }
         if (local_id_ == 0u) {
+            const uint64_t t0 = trace_.now();
             io_.publish_route_ready(run_.epoch);
+            if constexpr (kEnableTrace) {
+                trace_.end(TraceEvent::kRouteReadyPublish, t0, run_.epoch, 0u, 0u, kTraceSideMeta);
+            }
         }
 
         // Stage 1b: Prioritize shared blocks with zero-copy (MM-012) while respecting small B.
@@ -112,6 +147,8 @@ public:
             handle_abort_and_exit();
             return;
         }
+
+        trace_.close();
     }
 
 private:
@@ -125,11 +162,14 @@ private:
         uint32_t expert = kNone;
         uint32_t first = 0u;
         uint32_t valid = 0u;
+        uint32_t remote_rows = 0u;
 
         // Per-row decoded metadata for routed block payload phase
         uint32_t row_src[kBlockM]{};
         uint32_t row_token[kBlockM]{};
         uint32_t row_payload_seq[kBlockM]{};
+
+        PendingTraceState<kEnableTrace> ts{};
     };
 
     struct SendCursor {
@@ -143,16 +183,14 @@ private:
         uint32_t batch_id = 0u;
         uint32_t rows_in_batch = 0u;
         uint32_t cur_expert_count = 0u;
+
+        SendTraceState<kEnableTrace> ts{};
     };
 
     __aicore__ uint32_t compute_early_shared_cap(uint32_t total_shared_blocks) const {
         if (total_shared_blocks == 0u) return 0u;
         const uint32_t B = run_.shape.num_block_slots;
         if (B >= total_shared_blocks) {
-            // When B is large enough to hold all shared blocks without wrapping,
-            // leave room for routed if B == total_shared_blocks and B > 1?
-            // If B == 1, emitting 1 shared block still frees immediately when C runs,
-            // and Send never blocks on Free. For B >= total_shared_blocks, emit all.
             return total_shared_blocks;
         }
         const uint32_t half = B / 2u;
@@ -181,8 +219,18 @@ private:
     __aicore__ bool pool_barrier(uint32_t phase) {
         io_.barrier_ddr();
         io_.store_barrier_tag(layout_, local_id_, pack_barrier_tag(run_.epoch, phase));
+        uint64_t wait_begin = 0ull;
+        uint32_t wait_iters = 0u;
         for (;;) {
-            if (io_.stopped()) return false;
+            if (io_.stopped()) {
+                if constexpr (kEnableTrace) {
+                    if (wait_begin != 0ull) {
+                        trace_.end(TraceEvent::kPoolBarrierWait, wait_begin, phase, pool_size_,
+                                   wait_iters, kTraceSideLifecycle);
+                    }
+                }
+                return false;
+            }
             io_.poll_send_queues();
             if (io_.transport_error() != 0u) {
                 fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, local_id_, 0u, io_.transport_error());
@@ -198,7 +246,17 @@ private:
             }
             if (all_arrived) {
                 io_.barrier_ddr();
+                if constexpr (kEnableTrace) {
+                    if (wait_begin != 0ull) {
+                        trace_.end(TraceEvent::kPoolBarrierWait, wait_begin, phase, pool_size_,
+                                   wait_iters, kTraceSideLifecycle);
+                    }
+                }
                 return true;
+            }
+            if constexpr (kEnableTrace) {
+                if (wait_begin == 0ull) wait_begin = trace_.now();
+                ++wait_iters;
             }
             io_.backoff();
         }
@@ -211,6 +269,7 @@ private:
         }
         // Best-effort bounded drain of any in-flight D queues; never forge Ready/DEnd.
         io_.drain_on_abort();
+        trace_.close();
     }
 
     // -------------------------------------------------------------------------
@@ -242,6 +301,7 @@ private:
         const uint32_t T = run_.shape.num_tokens;
         if (T == 0u) return;
 
+        const uint64_t t0 = trace_.now();
         const uint32_t Tmax = run_.shape.num_max_tokens_per_rank;
         const uint32_t P = run_.shape.num_topk;
         const uint32_t E = run_.shape.num_experts;
@@ -249,6 +309,7 @@ private:
 
         const uint32_t t_begin = (T * local_id_) / pool_size_;
         const uint32_t t_end = (T * (local_id_ + 1u)) / pool_size_;
+        uint32_t valid_routes = 0u;
 
         for (uint32_t t = t_begin; t < t_end; ++t) {
             if (io_.stopped()) return;
@@ -292,8 +353,16 @@ private:
                 }
                 const SrcRouteEntry entry{static_cast<uint32_t>(flat_tp), rid, alpha_bits, 0u};
                 io_.store_src_route(layout_, exp_u32, slot, entry);
+                ++valid_routes;
             }
             io_.store_expect(t, mask);
+        }
+
+        if constexpr (kEnableTrace) {
+            if (t_end > t_begin) {
+                trace_.end(TraceEvent::kStage1RouteScan, t0, t_begin, t_end - t_begin,
+                           valid_routes, kTraceSideMeta);
+            }
         }
     }
 
@@ -309,10 +378,20 @@ private:
         const uint32_t rem = run_.shape.num_tokens - first;
         const uint32_t valid = rem < kBlockM ? rem : kBlockM;
 
-        // Wait for Free[s] == g - 1 (always immediately true for early_shared_cap <= B).
+        uint64_t wait_begin = 0ull;
+        uint32_t wait_iters = 0u;
         while (!io_.acquire_block_free(s, g - 1u)) {
             if (io_.stopped()) return false;
+            if constexpr (kEnableTrace) {
+                if (wait_begin == 0ull) wait_begin = trace_.now();
+                ++wait_iters;
+            }
             io_.backoff();
+        }
+        if constexpr (kEnableTrace) {
+            if (wait_begin != 0ull) {
+                trace_.end(TraceEvent::kRecvFreeWait, wait_begin, b, s, wait_iters, kTraceSideRecv);
+            }
         }
         emit_shared_block_payload(b, s, g, first, valid);
         return true;
@@ -321,6 +400,7 @@ private:
     __aicore__ void emit_shared_block_payload(
         uint32_t b, uint32_t s, uint32_t g, uint32_t first, uint32_t valid
     ) {
+        const uint64_t t0 = trace_.now();
         BlockDesc desc{};
         desc.epoch = run_.epoch;
         desc.b = b;
@@ -341,6 +421,9 @@ private:
         io_.publish_plan_ready(s, g);
         // MM-012: Shared blocks skip X1/SF1 copy completely and publish XReady directly.
         io_.publish_x_ready(s, g);
+        if constexpr (kEnableTrace) {
+            trace_.end(TraceEvent::kSharedBlockEmit, t0, b, s, valid, kTraceSideShared);
+        }
     }
 
     __aicore__ bool stage1b_emit_early_shared(uint32_t early_shared_cap) {
@@ -396,6 +479,7 @@ private:
                         return false;
                     }
                     if (cnt > 0u) {
+                        const uint64_t t_meta = trace_.now();
                         if (!io_.send_peer_meta(layout_, peer, e_local, e_global, cnt, run_.epoch)) {
                             if (!io_.stopped()) {
                                 fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue,
@@ -403,16 +487,31 @@ private:
                             }
                             return false;
                         }
-                    }
-                    if (!io_.send_peer_count(layout_, peer, e_local, pack_epoch_count(run_.epoch, cnt))) {
-                        if (!io_.stopped()) {
-                            fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue,
-                                 peer, 0u, io_.transport_error());
+                        if constexpr (kEnableTrace) {
+                            trace_.end(TraceEvent::kSendMetaIssue, t_meta, peer, e_local, cnt, kTraceSideSend);
                         }
-                        return false;
+                    }
+                    {
+                        const uint64_t t_cnt = trace_.now();
+                        if (!io_.send_peer_count(layout_, peer, e_local, pack_epoch_count(run_.epoch, cnt))) {
+                            if (!io_.stopped()) {
+                                fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue,
+                                     peer, 0u, io_.transport_error());
+                            }
+                            return false;
+                        }
+                        if constexpr (kEnableTrace) {
+                            trace_.end(TraceEvent::kSendCountIssue, t_cnt, peer, e_local, cnt, kTraceSideSend);
+                        }
                     }
                 }
-                io_.flush_peer_send(peer);
+                {
+                    const uint64_t t_fl = trace_.now();
+                    io_.flush_peer_send(peer);
+                    if constexpr (kEnableTrace) {
+                        trace_.end(TraceEvent::kSendPeerFlush, t_fl, peer, 0u, L, kTraceSideSend);
+                    }
+                }
             }
         }
 
@@ -423,6 +522,8 @@ private:
             io_.store_expert_src_prefix(layout_, e_local, 0u, 0u);
             for (uint32_t src = 0u; src < R; ++src) {
                 uint64_t packed = 0u;
+                uint64_t wait_begin = 0ull;
+                uint32_t wait_iters = 0u;
                 for (;;) {
                     if (io_.stopped()) return false;
                     io_.poll_send_queues();
@@ -434,7 +535,17 @@ private:
                     packed = io_.load_local_inbox_count(layout_, src, e_local);
                     if (epoch_count_epoch(packed) == run_.epoch) {
                         io_.barrier_ddr();
+                        if constexpr (kEnableTrace) {
+                            if (wait_begin != 0ull) {
+                                trace_.end(TraceEvent::kRecvCountWait, wait_begin, src, e_local,
+                                           wait_iters, kTraceSideRecv);
+                            }
+                        }
                         break;
+                    }
+                    if constexpr (kEnableTrace) {
+                        if (wait_begin == 0ull) wait_begin = trace_.now();
+                        ++wait_iters;
                     }
                     io_.backoff();
                 }
@@ -453,6 +564,7 @@ private:
                 }
             }
 
+            const uint64_t t_pub = trace_.now();
             const uint32_t total_rows = prefix;
             const uint32_t num_blocks = ceil_div_u32(total_rows, kBlockM);
             const ExpertPlanEntry plan{total_rows, num_blocks, 0u, 0u};
@@ -464,6 +576,9 @@ private:
             // MM-010: Optional cumulative routed recv stats (added exactly once per epoch).
             if (run_.cumulative_local_expert_recv_stats != 0u) {
                 io_.add_cumulative_recv_stat(e_local, static_cast<int32_t>(total_rows));
+            }
+            if constexpr (kEnableTrace) {
+                trace_.end(TraceEvent::kRecvExpertPlanPub, t_pub, e_local, num_blocks, total_rows, kTraceSideRecv);
             }
         }
         return true;
@@ -513,6 +628,11 @@ private:
                 sc.rows_in_batch = 0u;
                 sc.cur_expert_count =
                     (L > 0u) ? io_.load_src_expert_count(layout_, sc.peer_rank * L) : 0u;
+                if constexpr (kEnableTrace) {
+                    sc.ts.batch_begin = 0ull;
+                    sc.ts.backpressure_begin = 0ull;
+                    sc.ts.backpressure_retries = 0u;
+                }
             }
 
             // Advance past empty experts for this peer
@@ -535,6 +655,11 @@ private:
                         return false;
                     }
                     io_.flush_peer_send(sc.peer_rank);
+                    if constexpr (kEnableTrace) {
+                        trace_.end(TraceEvent::kSendPayloadBatch, sc.ts.batch_begin, sc.peer_rank,
+                                   sc.batch_id, sc.rows_in_batch, kTraceSideSend);
+                        sc.ts.batch_begin = 0ull;
+                    }
                     ++sc.batch_id;
                     sc.rows_in_batch = 0u;
                 }
@@ -556,6 +681,12 @@ private:
                 }
                 if (sc.e_local >= L) break;
 
+                if constexpr (kEnableTrace) {
+                    if (sc.rows_in_batch == 0u && sc.ts.batch_begin == 0ull) {
+                        sc.ts.batch_begin = trace_.now();
+                    }
+                }
+
                 const uint32_t e_global = sc.peer_rank * L + sc.e_local;
                 const SrcRouteEntry entry = io_.load_src_route(layout_, e_global, sc.row_in_expert);
                 const uint32_t token = entry.token_topk_idx / run_.shape.num_topk;
@@ -563,8 +694,19 @@ private:
                     if (io_.transport_error() != 0u) {
                         fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue,
                              sc.peer_rank, 0u, io_.transport_error());
+                    } else if constexpr (kEnableTrace) {
+                        if (sc.ts.backpressure_begin == 0ull) sc.ts.backpressure_begin = trace_.now();
+                        ++sc.ts.backpressure_retries;
                     }
                     return made_progress;
+                }
+                if constexpr (kEnableTrace) {
+                    if (sc.ts.backpressure_begin != 0ull) {
+                        trace_.end(TraceEvent::kSendSqBackpressure, sc.ts.backpressure_begin, sc.peer_rank,
+                                   sc.batch_id, sc.ts.backpressure_retries, kTraceSideSend);
+                        sc.ts.backpressure_begin = 0ull;
+                        sc.ts.backpressure_retries = 0u;
+                    }
                 }
                 ++sc.row_in_expert;
                 ++sc.src_row_seq;
@@ -582,6 +724,11 @@ private:
                         return made_progress;
                     }
                     io_.flush_peer_send(sc.peer_rank);
+                    if constexpr (kEnableTrace) {
+                        trace_.end(TraceEvent::kSendPayloadBatch, sc.ts.batch_begin, sc.peer_rank,
+                                   sc.batch_id, sc.rows_in_batch, kTraceSideSend);
+                        sc.ts.batch_begin = 0ull;
+                    }
                     ++sc.batch_id;
                     sc.rows_in_batch = 0u;
                 }
@@ -648,6 +795,11 @@ private:
                         pb.expert = kNone;
                         pb.first = first;
                         pb.valid = rem < kBlockM ? rem : kBlockM;
+                        pb.remote_rows = 0u;
+                        if constexpr (kEnableTrace) {
+                            pb.ts = PendingTraceState<true>{};
+                            pb.ts.block_begin = trace_.now();
+                        }
                         prefer_shared = false;
                         return true;
                     }
@@ -672,6 +824,11 @@ private:
                         pb.expert = e_local;
                         pb.first = first;
                         pb.valid = valid;
+                        pb.remote_rows = 0u;
+                        if constexpr (kEnableTrace) {
+                            pb.ts = PendingTraceState<true>{};
+                            pb.ts.block_begin = trace_.now();
+                        }
                         prefer_shared = true;
                         return true;
                     }
@@ -687,7 +844,21 @@ private:
 
         // Shared block: non-blocking Free check -> Block/Row -> PlanReady -> XReady (zero-copy).
         if (pb.is_shared) {
-            if (!io_.acquire_block_free(pb.s, pb.g - 1u)) return false;
+            if (!io_.acquire_block_free(pb.s, pb.g - 1u)) {
+                if constexpr (kEnableTrace) {
+                    if (pb.ts.free_wait_begin == 0ull) pb.ts.free_wait_begin = trace_.now();
+                    ++pb.ts.free_wait_iters;
+                }
+                return false;
+            }
+            if constexpr (kEnableTrace) {
+                if (pb.ts.free_wait_begin != 0ull) {
+                    trace_.end(TraceEvent::kRecvFreeWait, pb.ts.free_wait_begin, pb.b, pb.s,
+                               pb.ts.free_wait_iters, kTraceSideRecv);
+                    pb.ts.free_wait_begin = 0ull;
+                    pb.ts.free_wait_iters = 0u;
+                }
+            }
             emit_shared_block_payload(pb.b, pb.s, pb.g, pb.first, pb.valid);
             pb.active = false;
             return true;
@@ -695,8 +866,23 @@ private:
 
         // Routed block Phase A: wait for Free[s]==g-1, decode metadata, emit Block/Row & PlanReady.
         if (!pb.plan_published) {
-            if (!io_.acquire_block_free(pb.s, pb.g - 1u)) return false;
+            if (!io_.acquire_block_free(pb.s, pb.g - 1u)) {
+                if constexpr (kEnableTrace) {
+                    if (pb.ts.free_wait_begin == 0ull) pb.ts.free_wait_begin = trace_.now();
+                    ++pb.ts.free_wait_iters;
+                }
+                return false;
+            }
+            if constexpr (kEnableTrace) {
+                if (pb.ts.free_wait_begin != 0ull) {
+                    trace_.end(TraceEvent::kRecvFreeWait, pb.ts.free_wait_begin, pb.b, pb.s,
+                               pb.ts.free_wait_iters, kTraceSideRecv);
+                    pb.ts.free_wait_begin = 0ull;
+                    pb.ts.free_wait_iters = 0u;
+                }
+            }
 
+            const uint64_t t_plan = trace_.now();
             const uint32_t R = run_.shape.num_ranks;
             const uint32_t P = run_.shape.num_topk;
             const uint32_t Tmax = run_.shape.num_max_tokens_per_rank;
@@ -716,6 +902,7 @@ private:
             uint32_t cur_src_end = io_.load_expert_src_prefix(layout_, pb.expert, 1u);
             uint32_t cur_src_payload_base = 0u;
             bool cur_src_base_valid = false;
+            uint32_t remote_cnt = 0u;
 
             for (uint32_t m = 0u; m < pb.valid; ++m) {
                 const uint32_t exp_row = pb.first + m;
@@ -765,10 +952,15 @@ private:
                 pb.row_src[m] = cur_src;
                 pb.row_token[m] = token;
                 pb.row_payload_seq[m] = cur_src_payload_base + local_idx;
+                if (cur_src != run_.shape.rank) ++remote_cnt;
             }
+            pb.remote_rows = remote_cnt;
 
             io_.write_block_and_rows(pb.s, desc, rows, pb.valid);
             io_.publish_plan_ready(pb.s, pb.g);
+            if constexpr (kEnableTrace) {
+                trace_.end(TraceEvent::kRecvPlanEmit, t_plan, pb.b, pb.s, pb.valid, kTraceSideRecv);
+            }
             pb.plan_published = true;
             // Fall through immediately to check if payload is already ready!
         }
@@ -779,13 +971,40 @@ private:
             if (src != run_.shape.rank && io_.src_uses_push_payload(src)) {
                 const uint32_t batch_id = pb.row_payload_seq[m] / layout_.payload_batch_rows;
                 if (!io_.acquire_inbox_chunk_ready(layout_, src, batch_id, run_.epoch)) {
+                    if constexpr (kEnableTrace) {
+                        if (pb.ts.inbox_wait_begin == 0ull) {
+                            pb.ts.inbox_wait_begin = trace_.now();
+                            pb.ts.inbox_wait_src = src;
+                            pb.ts.inbox_wait_batch = batch_id;
+                        }
+                        ++pb.ts.inbox_wait_iters;
+                    }
                     return false;  // Yield back to cooperative loop so Send progresses!
                 }
             }
         }
+        if constexpr (kEnableTrace) {
+            if (pb.ts.inbox_wait_begin != 0ull) {
+                const uint64_t src_batch =
+                    (static_cast<uint64_t>(pb.ts.inbox_wait_src) << 16u) | pb.ts.inbox_wait_batch;
+                trace_.end(TraceEvent::kRecvInboxWait, pb.ts.inbox_wait_begin, pb.b, src_batch,
+                           pb.ts.inbox_wait_iters, kTraceSideRecv);
+                pb.ts.inbox_wait_begin = 0ull;
+                pb.ts.inbox_wait_iters = 0u;
+            }
+        }
 
+        const uint64_t t_copy = trace_.now();
         io_.copy_routed_block_payload(layout_, pb.s, pb.valid, pb.row_src, pb.row_token, pb.row_payload_seq);
         io_.publish_x_ready(pb.s, pb.g);
+        if constexpr (kEnableTrace) {
+            const uint64_t t_done = trace_.now();
+            const uint64_t slot_remote = (static_cast<uint64_t>(pb.s) << 16u) | pb.remote_rows;
+            const uint64_t slot_exp = (static_cast<uint64_t>(pb.s) << 16u) | pb.expert;
+            trace_.record(TraceEvent::kRecvPayloadCopy, t_copy, t_done, pb.b, slot_remote, pb.valid, kTraceSideRecv);
+            trace_.record(TraceEvent::kRecvBlockEnvelope, pb.ts.block_begin, t_done, pb.b, slot_exp,
+                          pb.valid, kTraceSideRecv);
+        }
         pb.active = false;
         return true;
     }
@@ -842,8 +1061,14 @@ private:
     // -------------------------------------------------------------------------
 
     __aicore__ bool stage4_drain_and_finish() {
+        uint64_t drain_begin = 0ull;
+        uint32_t drain_iters = 0u;
         while (!io_.all_send_queues_drained()) {
             if (io_.stopped()) return false;
+            if constexpr (kEnableTrace) {
+                if (drain_begin == 0ull) drain_begin = trace_.now();
+                ++drain_iters;
+            }
             io_.poll_send_queues();
             if (io_.transport_error() != 0u) {
                 fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue,
@@ -852,15 +1077,24 @@ private:
             }
             io_.backoff();
         }
+        if constexpr (kEnableTrace) {
+            if (drain_begin != 0ull) {
+                trace_.end(TraceEvent::kStage4SendDrain, drain_begin, local_id_, 0u, drain_iters, kTraceSideSend);
+            }
+        }
 
         if (!pool_barrier(5u)) return false;
         if (has_local_error_ || io_.stopped()) return false;
 
         if (local_id_ == 0u) {
+            const uint64_t t0 = trace_.now();
             const uint32_t total_blocks =
                 io_.load_ctrl(layout_, kCtrlTotalRoutedBlocks) +
                 io_.load_ctrl(layout_, kCtrlTotalSharedBlocks);
             io_.publish_nblocks_and_d_end(total_blocks, run_.epoch);
+            if constexpr (kEnableTrace) {
+                trace_.end(TraceEvent::kDEndPublish, t0, total_blocks, run_.epoch, 0u, kTraceSideLifecycle);
+            }
         }
         return true;
     }
@@ -879,7 +1113,10 @@ private:
     IO& io_;
     bool compact_rid_ = false;
     bool has_local_error_ = false;
+    __gm__ uint64_t* external_trace_buf_ = nullptr;
+    uint32_t external_trace_cap_ = 0u;
     DispatchPrivateLayout layout_{};
+    DispatchTrace<kEnableTrace> trace_{};
 };
 
 }  // namespace deep_gemm::megamoe_pooled::dispatch

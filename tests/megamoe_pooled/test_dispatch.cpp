@@ -80,6 +80,7 @@ struct RankContext {
     uint32_t recv_slot_cap_override = 0u;
     uint32_t send_staging_rows_override = 0u;
     uint32_t payload_batch_rows = kDefaultPayloadBatchRows;
+    uint32_t trace_lane_capacity_override = 0u;
     uint32_t inject_transport_error_on_peer = kNone;
 
     uint8_t* ws_ptr() const { return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(cfg.workspace_base)); }
@@ -105,6 +106,7 @@ struct HostIO {
     uint32_t recv_slot_cap_override() const { return ctx.recv_slot_cap_override; }
     uint32_t send_staging_rows_override() const { return ctx.send_staging_rows_override; }
     uint32_t payload_batch_rows() const { return ctx.payload_batch_rows; }
+    uint32_t trace_lane_capacity_override() const { return ctx.trace_lane_capacity_override; }
 
     void barrier_ddr() const { HostMemOps::barrier_ddr(); }
     void backoff() const { std::this_thread::yield(); }
@@ -1571,6 +1573,169 @@ void test_errors_aborts_and_config_validation() {
     std::printf("[PASS] test_errors_aborts_and_config_validation\n");
 }
 
+// -----------------------------------------------------------------------------
+// Test 10: Non-intrusive Send/Recv PhaseTrace (zero-overhead off, full Send/Recv on)
+// -----------------------------------------------------------------------------
+
+void test_dispatch_trace_send_recv_and_zero_overhead() {
+    // 10a: Compile-time zero-overhead guarantees when kEnableTrace == false
+    static_assert(sizeof(DispatchTrace<false>) == 1u);
+    static_assert(sizeof(PendingTraceState<false>) == 1u);
+    static_assert(sizeof(SendTraceState<false>) == 1u);
+
+    // 10b: Multi-rank (R=2, N_D=4, B=2, F=1) with delayed remote delivery & delayed Free
+    //      using in-workspace trace tail (kFlagEnableTrace) + binary dump for Python decoder.
+    const uint32_t R = 2u;
+    const uint32_t N_D = 4u;
+    const uint32_t lane_cap = 512u;
+    auto cl = build_cluster(R, 4u, 1u, {20u, 20u}, 32u, 4u, 1024u, 512u, 2u, N_D, 41u,
+                            kFlagEnableTrace, true, 0u, 0u, 8u);
+    cl.delay_remote_delivery = true;
+
+    // Re-allocate workspace with in-workspace trace tail sized for lane_cap
+    for (uint32_t r = 0u; r < R; ++r) {
+        auto& ctx = *cl.ranks[r];
+        auto& cfg = ctx.cfg;
+        ctx.trace_lane_capacity_override = lane_cap;
+        PoolPrivateSizes priv = recommended_dispatch_private_sizes(
+            cfg.shape, false, 0u, 0u, 0u, 8u, lane_cap, N_D);
+        priv.g_private_bytes = 256u;
+        priv.c_private_progress_bytes = 256u;
+        priv.c_send_staging_bytes = 256u;
+        priv.c_return_ctrl_bytes = 256u;
+        CHECK(build_region_table(cfg.shape, priv, cfg.regions));
+        ctx.ws_storage.assign(static_cast<size_t>(cfg.regions.total_bytes + kRegionAlignBytes), 0u);
+        const uintptr_t raw = reinterpret_cast<uintptr_t>(ctx.ws_storage.data());
+        cfg.workspace_base = static_cast<uint64_t>((raw + kRegionAlignBytes - 1u) & ~(kRegionAlignBytes - 1u));
+        cfg.workspace_bytes = cfg.regions.total_bytes;
+        zero_local_signals_host(ctx.ws_ptr(), cfg.regions);
+        reset_dispatch_private_host(ctx.ws_ptr(), cfg.regions);
+
+        for (uint32_t t = 0u; t < 20u; ++t) {
+            for (uint32_t p = 0u; p < 4u; ++p) {
+                ctx.topk_idx[t * 4u + p] = static_cast<int64_t>((r + t + p) % 4u);
+                ctx.topk_weights[t * 4u + p] = 0.25f;
+            }
+        }
+    }
+    // Re-point remote channel bases after realloc
+    for (uint32_t r = 0u; r < R; ++r) {
+        auto& ctx = *cl.ranks[r];
+        for (auto& ch : ctx.channels) {
+            const auto& peer_cfg = cl.ranks[ch.peer_rank]->cfg;
+            ch.remote_reg_base = peer_cfg.workspace_base;
+            ch.remote_reg_bytes = peer_cfg.workspace_bytes;
+            if (ch.direction == static_cast<uint32_t>(CommDirection::kDispatchInput)) {
+                ch.remote_active_offset = peer_cfg.regions.d_recv_inbox.offset;
+                ch.remote_active_bytes = peer_cfg.regions.d_recv_inbox.bytes;
+            } else {
+                ch.remote_ctrl_offset = peer_cfg.regions.peer_abort.offset;
+                ch.remote_ctrl_bytes = peer_cfg.regions.peer_abort.bytes;
+            }
+        }
+        validate_dispatch_config(ctx.cfg, true, 0u, 0u, 0u, 8u, lane_cap);
+    }
+
+    // Launch traced Dispatch workers + delayed MockConsumer
+    std::vector<std::unique_ptr<MockConsumer>> consumers;
+    std::vector<std::thread> cthreads;
+    for (uint32_t r = 0u; r < R; ++r) {
+        auto mc = std::make_unique<MockConsumer>(*cl.ranks[r], /*free_delay_us=*/300u, false);
+        auto* ptr = mc.get();
+        consumers.push_back(std::move(mc));
+        cthreads.emplace_back([ptr]() { ptr->run(); });
+    }
+    std::vector<std::thread> wthreads;
+    for (uint32_t r = 0u; r < R; ++r) {
+        auto& ctx = *cl.ranks[r];
+        for (uint32_t lid = 0u; lid < N_D; ++lid) {
+            wthreads.emplace_back([&cl, &ctx, lid, N_D]() {
+                HostIO io(cl, ctx, lid, N_D);
+                Engine<HostIO, true> eng(ctx.cfg, lid, N_D, io);
+                eng.run();
+            });
+        }
+    }
+    for (auto& th : wthreads) th.join();
+    for (auto& mc : consumers) mc->stop_requested.store(true, std::memory_order_release);
+    for (auto& th : cthreads) th.join();
+
+    verify_cluster_outputs(cl, consumers, {{0, 0}, {0, 0}});
+
+    // Verify Send-side and Recv-side trace completeness, schema, TTFB milestones, and export
+    for (uint32_t r = 0u; r < R; ++r) {
+        const auto& cfg = cl.ranks[r]->cfg;
+        const auto layout = compute_private_layout(cfg.shape, false, 0u, 0u, 0u, 8u, lane_cap, N_D);
+        const auto* tbuf = region_ptr<uint64_t>(cfg.workspace_base, cfg.regions.d_send_staging, layout.trace_buf_off);
+        const auto sum = summarize_dispatch_trace(tbuf, N_D, lane_cap);
+        CHECK(sum.valid);
+        CHECK(sum.complete);  // Zero dropped records!
+        CHECK(sum.total_records > 0u);
+        CHECK(sum.send_envelope_cycles() > 0u);
+        CHECK(sum.recv_envelope_cycles() > 0u);
+
+        // Must have Send-side events
+        CHECK(sum.find_stat(TraceEvent::kSendMetaIssue) != nullptr);
+        CHECK(sum.find_stat(TraceEvent::kSendCountIssue) != nullptr);
+        CHECK(sum.find_stat(TraceEvent::kSendPeerFlush) != nullptr);
+        CHECK(sum.find_stat(TraceEvent::kSendPayloadBatch) != nullptr);
+        // Must have Recv-side events
+        CHECK(sum.find_stat(TraceEvent::kRecvExpertPlanPub) != nullptr);
+        CHECK(sum.find_stat(TraceEvent::kRecvPlanEmit) != nullptr);
+        CHECK(sum.find_stat(TraceEvent::kRecvPayloadCopy) != nullptr);
+        CHECK(sum.find_stat(TraceEvent::kRecvBlockEnvelope) != nullptr);
+        // Must have Meta, Shared, and Lifecycle anchors
+        CHECK(sum.find_stat(TraceEvent::kStage0Reset) != nullptr);
+        CHECK(sum.find_stat(TraceEvent::kStage1RouteScan) != nullptr);
+        CHECK(sum.find_stat(TraceEvent::kRouteReadyPublish) != nullptr);
+        CHECK(sum.find_stat(TraceEvent::kSharedBlockEmit) != nullptr);
+        CHECK(sum.find_stat(TraceEvent::kDEndPublish) != nullptr);
+
+        if (r == 0u) {
+            print_dispatch_trace_summary(sum);
+            // Dump rank 0 trace for offline Python decoder verification in run_dispatch.sh
+            if (FILE* fp = std::fopen("/tmp/test_dispatch_trace_r0.bin", "wb")) {
+                std::fwrite(tbuf, 1, static_cast<size_t>(layout.trace_buf_bytes), fp);
+                std::fclose(fp);
+            }
+            CHECK(export_dispatch_chrome_trace_json(tbuf, N_D, lane_cap, "/tmp/test_dispatch_trace_r0.chrome.json"));
+        }
+    }
+
+    // 10c: Verify consolidated FreeWait (1 single consolidated event per blocked block, NOT spin-flooded!)
+    {
+        auto cl1 = build_cluster(1u, 2u, 0u, {129u}, 129u, 1u, 1024u, 512u, 1u, 2u, 42u);
+        auto& ctx = *cl1.ranks[0];
+        for (uint32_t t = 0u; t < 129u; ++t) {
+            ctx.topk_idx[t] = 0;
+            ctx.topk_weights[t] = 1.0f;
+        }
+        std::vector<uint64_t> ext_trace(trace_buffer_bytes(2u, 256u) / sizeof(uint64_t), 0u);
+        std::vector<std::thread> ths;
+        for (uint32_t lid = 0u; lid < 2u; ++lid) {
+            ths.emplace_back([&cl1, &ctx, &ext_trace, lid]() {
+                HostIO io(cl1, ctx, lid, 2u);
+                Engine<HostIO, true> eng(ctx.cfg, lid, 2u, io, ext_trace.data(), 256u);
+                eng.run();
+            });
+        }
+        while (HostMemOps::load32(signal_ptr(ctx.cfg.workspace_base, ctx.cfg.regions.x_ready, 0u)) != 1u) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        HostMemOps::store32(signal_ptr(ctx.cfg.workspace_base, ctx.cfg.regions.block_free, 0u), 1u);
+        for (auto& th : ths) th.join();
+
+        const auto sum = summarize_dispatch_trace(ext_trace.data(), 2u, 256u);
+        CHECK(sum.valid && sum.complete);
+        const auto* fw = sum.find_stat(TraceEvent::kRecvFreeWait);
+        CHECK(fw != nullptr);
+        CHECK(fw->count == 1u);  // Strictly ONE consolidated wait record (zero spin flooding)!
+        CHECK(fw->max_cycles >= 10000000ull);  // >= 10 ms captured in steady_clock ns
+    }
+    std::printf("[PASS] test_dispatch_trace_send_recv_and_zero_overhead\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1583,6 +1748,7 @@ int main() {
     test_multirank_concurrency_and_deadlock_freedom();
     test_multi_round_reuse_and_cumulative_stats();
     test_errors_aborts_and_config_validation();
+    test_dispatch_trace_send_recv_and_zero_overhead();
     std::printf("ALL MegaMoE v2 Dispatch host tests PASSED.\n");
     return 0;
 }

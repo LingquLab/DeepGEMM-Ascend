@@ -40,14 +40,15 @@ import torch_npu
 TORCH_NPU_DIR = os.path.dirname(torch_npu.__file__)
 
 # Compiler flags
+current_dir = os.path.dirname(os.path.realpath(__file__))
 cxx_flags = [
     '-std=c++20', '-O3', '-g1', '-fPIC', '-Wno-psabi', '-Wno-deprecated-declarations',
     '-fvisibility=hidden', '-fno-gnu-unique',
-    f'-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}'
+    f'-D_GLIBCXX_USE_CXX11_ABI={int(torch.compiled_with_cxx11_abi())}',
+    '-idirafter', os.path.join(current_dir, 'csrc/compat'),
 ]
 
 # Sources
-current_dir = os.path.dirname(os.path.realpath(__file__))
 sources = [ 'csrc/python_api.cpp' ]
 POD_HEADERS = ['include/' + name for name in kernel_headers(Path(current_dir) / 'deep_gemm/include')]
 build_include_dirs = [

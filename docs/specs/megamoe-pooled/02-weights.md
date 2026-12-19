@@ -60,21 +60,22 @@ v2 取消原 v1 的“G 临时写 `Req[u]` → W 被动接单 → 按片发 `WRe
 - **目录、编译与头文件约束（沿用旧版 DeepGEMM 单 TU 头文件内联经验，收口 `W-V2-C7`）**：遵守 `README.md` §6.2 与 §7.1，W 模块实现位于 `deep_gemm/include/deep_gemm/megamoe_pooled/weights/`，唯一公共依赖为 `#include <deep_gemm/megamoe_pooled/common.hpp>`，采用 **单 TU header-only `inline __aicore__` 编译形态**（与仓库既有 `deep_gemm/include/deep_gemm/mega_moe.hpp` 保持一致，不走多 `.rel.o` 跨翻译单元链接），不保留旧 `deep_gemm/pooled/weights/contract.hpp` 等私有协议副本，不使用设备侧静态可变全局变量。
 - **标准池入口与低成本传参（收口 `W-V2-C7`）**：实现 `entry.hpp` 声明的 `inline __aicore__ void run_weights_pool(const RunConfig& run, uint32_t local_id, uint32_t pool_size)`（与 GMM/Combine 的单 TU 内联实现对齐，可直接接入 `dispatch_pooled_kernel`），同时提供 `__gm__ const RunConfig*` 重载入口；设备侧进入后仅显式标量读取本池所需的 `epoch`、`shape`、`w4_l1`/`w4_l2` 与相关 `RegionEntry` 字段到轻量局部计划结构（约 160 B），避免 2 KiB 栈拷贝与 CCE 禁止从 `__gm__` lvalue 聚合拷贝的限制。不假定物理 AIC/AIV 核号、固定起始核号或同 locality domain（`make_pool_map` 分配下 W 的 16 个 AIV 可能横跨 domain 0 与 domain 1）。
 - **Host 启动校验口径（收口 `W-V2-C2`）**：`validate_run_config_status` 补齐 `w4_l1`/`w4_l2` 非空及 128 B 对齐校验；`validate_pool_map` 增加 `uint32_t required_pool_mask` 参数——全五池运行默认要求 `D/W/G/S/C` 全部 `>= 1`，阶段 1 单模块测试仅要求被测池及启用的 Mock 池 `>= 1`。
-- **默认配置与通用性**：沿用用户指定的 **16 个 W AIV core、K128 双缓冲流水** 为开发与联调配置，同时支持 `1 <= pool_size <= 64` 任意配置（覆盖 `1, 3, 7, 16` 等非整除核数），保留 K64/K256 对照模板路径。
-- **片上资源**：W 仅使用 AIV 向量与搬运资源，不占用 AIC、L1、L0A/B/C。每核 UB 数据暂存固定 192 KiB（`<= 256 KiB`），内部 PipeEvent ID 完全模块私有。
+- **默认配置与通用性**：默认采用实测最优的 **16 个不同 AIC 对应的 AIV0（推荐双域均衡 `AIC 0..7 + 16..23`）、连续双缓冲 `K160`（`kDefaultMaxChunkK32 = 5u`，240 KiB UB）**，同时支持 `1 <= pool_size <= 64` 任意配置（覆盖 `1, 3, 7, 16` 等非整除核数），保留 `K128`（192 KiB UB）与 `K64` 对照模板路径。
+- **片上资源**：W 仅使用 AIV 向量与搬运资源，不占用 AIC、L1、L0A/B/C。默认 K160 每核 UB 数据暂存 240 KiB（`<= 256 KiB`，已在 `dav-3510` 实机编译与单卡验证通过；K128 备选为 192 KiB），内部 PipeEvent ID 完全模块私有。
 
-### 4.2 W 池私有状态区 `w_private`（待 Stage 0 头文件补齐，见 `W-V2-C1`）
+### 4.2 W 池私有状态区 `w_private`（方案 A 已于 `59a8eee` 获批，待 ③ 统一落地 `dev`）
 
-因 `README.md` §7.2 严禁设备侧可变全局变量，且 W 池多核需跨 locality domain 完成槽级汇合、空专家决策广播、首错上报与 `WEnd` 退出汇合，W 池必须在 `RegionTable` 中拥有独立私有区 `w_private`（由 `PoolPrivateSizes::w_private_bytes` 声明，归入 `local_signal_zero` 每轮清零范围，128 B 对齐）：
+因 `README.md` §7.2 严禁设备侧可变全局变量，且 W 池多核需跨 locality domain 完成槽级汇合、空专家决策广播、首错上报与退出协调，W 池在 `RegionTable` 中拥有独立私有区 `w_private`（由 `PoolPrivateSizes::w_private_bytes` 声明，归入 `local_signal_zero` 每轮清零范围，128 B 对齐）：
 
 | 子区域 | 尺寸与隔离 | 写方 → 读方 | 用途 |
 |---|---|---|---|
-| `CoordinatorSlot` | 1 × 128 B | `local_id == 0` → 全体 W worker | 发布当前激活任务槽单字命令 `(step_seq, layer, expert, skip_flag, stop_flag)`，保证全池同步推进且空专家跳过决策一致 |
-| `WorkerDoneSlot[pool_size]` | `pool_size` × 128 B | worker `i` → `local_id == 0` | worker `i` 完成本步所有子片并 `PIPE_MTE3 -> PIPE_S` 排空后写 `done_step = step_seq`；最终退出前写 `exit_epoch = epoch` |
-| `WorkerErrorSlot[pool_size]` | `pool_size` × 128 B | worker `i` → `local_id == 0` | worker `i` 发现异常/超时时先写 `code, obj_kind, obj_id, expected, observed`，再以 `release_signal_after_pipe_s` 写 `err_epoch = epoch`；由 `local_id == 0` 汇总首错并唯一调用 `publish_pool_error` |
-| `WorkerTimingSlot[pool_size]`（可选） | `pool_size` × 128 B | worker `i` → Host（单模块微基准） | 仅独立微基准开启，记录 `begin_cycle, end_cycle, expanded_bytes, tiles` |
+| `CoordinatorSlot` | 1 × 128 B | `local_id == 0` → 全体 W worker | 发布当前激活槽命令 `(step_seq, cmd_kind, layer_idx, expert, slot, round, stop_epoch)`；末槽直接下发 `kCmdExpandAndFinish` 合并退出 |
+| `BarrierDoneCount`（复用 `WorkerDoneSlot[0]`） | 1 × 128 B | worker `1..pool_size-1`（`asc_atomic_add`）→ `local_id == 0` | 独立 128 B 隔离单字到达计数器，避免 15 槽顺序轮询；到达 `expand_seq × (pool_size - 1)` 后立即发布 `WReady`（末槽紧随同一次 `DSB_DDR` 融合发布 `WEnd`，将退出尾耗压至 `0.10 µs`） |
+| `WorkerDoneSlot[1..pool_size-1]` | `(pool_size - 1)` × 128 B | worker `i` → 诊断记录 | 记录各 worker 退出 `exit_epoch` |
+| `WorkerErrorSlot[pool_size]` | `pool_size` × 128 B | worker `i` → `local_id == 0` | worker `i` 发现异常/超时时先写明细再发布 `err_epoch = epoch`；由 `local_id == 0` 汇总首错并唯一调用 `publish_pool_error` |
+| `WorkerTimingSlot[pool_size]`（可选） | `pool_size` × 128 B | worker `i` → Host（单模块微基准） | 仅独立微基准开启，记录 `begin_cycle, end_cycle, expanded_bytes, k32_strips` 及物理核审计信息 |
 
-以 16 个 W worker 计，核心运行期 `w_private` 仅占 `(1 + 2 × 16) × 128 B = 4,224 B`（约 4.1 KiB），即使 64 核满配也仅 `16.1 KiB`，对总 workspace 几乎无开销。
+以 16 个 W worker 计，核心运行期 `w_private` 仅占 `(1 + 2 × 16) × 128 B = 4,224 B`（约 4.1 KiB），开启微基准计时为 `6,272 B`。
 
 ### 4.3 跨槽调度顺序与槽内任务切分
 
@@ -114,19 +115,19 @@ v2 取消原 v1 的“G 临时写 `Req[u]` → W 被动接单 → 按片发 `WRe
 - 在 v1 中，每展开 1 个 `K256` 片都必须 `PIPE_MTE3 -> PIPE_S` + `DSB_DDR` 并写一次 GM `WReady[u,n,k]`，片间无法重叠且全层产生 180/90 次 GM 同步与标量写；
 - 在 v2 中，整槽仅在末尾发 1 次 `WReady[slot] = round`，因此每个 worker 可在自己的 `n ∈ [0, n_count)` × `k32 ∈ [k32_begin, k32_end)` 序列上运行**跨 chunk 与跨列块连续双缓冲流水（`buf = step & 1`）**：
   - 将每列块内的 `k32_count` 条 `K32` 贪心拆分为连续 chunk，每 chunk 为 `c ∈ [1, kMaxChunkK32]` 条 `K32`（`c × 8 KiB` 读、`c × 16 KiB` 写），调用编译期特化的 `vf_cast_fp4_to_fp8_scaled<c * 512 * 32>` 零余数展开；
-  - **默认 192 KiB 安全上限配置（`kMaxChunkK32 = 4`，即最大 `K128`）**：分配 `packed[0..1]`（各 `32 KiB`）与 `expanded[0..1]`（各 `64 KiB`），总计 `192 KiB <= 256 KiB`：
-    - GMM1（16 核，每列 `10 × K32` = 320 行）：拆为 `K128 + K128 + K64`（3 步/列，共 27 步/核）；
-    - GMM2（16 核，每列 `5` 或 `4 × K32`）：拆为 `K128 + K32`（2 步/列）或 `K128`（1 步/列）；
-  - **可选 240 KiB 对照配置（`kMaxChunkK32 = 5`，即最大 `K160`）**：`packed[0..1]` 各 `40 KiB`、`expanded[0..1]` 各 `80 KiB`（共 `240 KiB`），GMM1 每列刚好 `2 × K160`（18 步/核）、GMM2 每列刚好 `1 × K160` 或 `1 × K128`（10 步/核），搬运次数最少（需实机编译验证剩余 16 KiB UB 足够）；
-  - 环内严格配对 4 组私有事件：`PIPE_MTE2 -> PIPE_V`、`PIPE_V -> PIPE_MTE2`、`PIPE_V -> PIPE_MTE3`、`PIPE_MTE3 -> PIPE_V`，跨列块 `n → n+1` 不断流；
-  - 每隔若干步（如每完成 1 列 `n`）检查一次 `LocalStop` / `CoordinatorSlot.stop_flag` 响应快速中止；
-  - 仅在完成本核全部列块后执行 **1 次** `release_signal_after_mte3(&worker_done[local_id], step_seq)`；`local_id == 0` 汇合全部 `pool_size` 个 worker 后调用 `release_signal_after_pipe_s(w_ready_ptr, round)` 发布整槽就绪信号。
+  - **默认 240 KiB 配置（`kMaxChunkK32 = 5`，即最大 `K160`，已实测通过且比 K128 快 13%~14%）**：`packed[0..1]` 各 `40 KiB`、`expanded[0..1]` 各 `80 KiB`（共 `240 KiB <= 256 KiB`），GMM1 每列刚好 `2 × K160`（18 步/核，零尾片）、GMM2 每列刚好 `1 × K160` 或 `1 × K128`（10 步/核，零尾片），搬运次数最少；
+  - **备选 192 KiB 配置（`kMaxChunkK32 = 4`，即最大 `K128`）**：分配 `packed[0..1]`（各 `32 KiB`）与 `expanded[0..1]`（各 `64 KiB`），总计 `192 KiB`：GMM1 每列拆为 `K128 + K128 + K64`（27 步/核），GMM2 每列拆为 `K128 + K32` 或 `K128`；
+  - 环内严格配对 4 组私有事件：`PIPE_MTE2 -> PIPE_V`、`PIPE_V -> PIPE_MTE2`、`PIPE_V -> PIPE_MTE3`、`PIPE_MTE3 -> PIPE_V`，跨列块 `n → n+1` 不断流，循环结束无条件消费尾部 4 个令牌保证 1:1 平衡；
+  - 每完成 1 列 `n` 检查一次 `stop_epoch` / `LocalStop` 响应快速中止；
+  - 仅在完成本核全部列块后执行 **1 次** `PIPE_MTE3 -> PIPE_S` + `DSB_DDR` 并对隔离单字计数器执行 `asc_atomic_add(..., 1u)`；`local_id == 0` 轮询该单字到达 `expand_seq × (pool_size - 1)` 后发布整槽 `WReady[slot] = round`，末槽直接融合发布 `WEnd = epoch`。
+
+GMM1 离线重排前后 GM 布局与单核 AIV 输入/输出映射示意图见 [gmm1-weight-layout-aiv-mapping.drawio](gmm1-weight-layout-aiv-mapping.drawio)。
 
 | 内部流水候选 | UB 数据量 | 16 核下每列 chunk 划分（GMM1 320 行 / GMM2 160,128 行） | 定位 |
 |---|---:|---|---|
-| 连续双缓冲 `max=K128`（默认） | `2 × (32 + 64) = 192 KiB` | GMM1: `128+128+64`；GMM2: `128+32` / `128` | 默认开发与交付配置，沿用已验证 192 KiB UB 预算 |
-| 连续双缓冲 `max=K160`（对照） | `2 × (40 + 80) = 240 KiB` | GMM1: `160+160`；GMM2: `160` / `128` | 搬运次数最少对照候选，需实机核对 UB 余量 |
-| 连续双缓冲 `max=K64`（对照） | `2 × (16 + 32) = 96 KiB` | GMM1: `5 × 64`；GMM2: `64+64+32` / `64+64` | 小 UB 占用对照候选 |
+| **连续双缓冲 `max=K160`（默认）** | `2 × (40 + 80) = 240 KiB` | GMM1: `160+160`；GMM2: `160` / `128` | **默认交付配置**，零尾片、搬运次数最少，实测 3+3 满槽 `121.70 µs`（`1308.6 GB/s`） |
+| 连续双缓冲 `max=K128`（对照） | `2 × (32 + 64) = 192 KiB` | GMM1: `128+128+64`；GMM2: `128+32` / `128` | 低 UB 预算对照配置，实测 3+3 满槽 `140.95 µs`（`1129.8 GB/s`） |
+| 连续双缓冲 `max=K64`（对照） | `2 × (16 + 32) = 96 KiB` | GMM1: `5 × 64`；GMM2: `64+64+32` / `64+64` | 极小 UB 占用对照候选 |
 
 缓存模式按 `MM-004` 与协议解耦：初版沿用已验证的 `NOTALLOC_KEEP`（读只读 `W4`）与 `NORMAL_FIRST_VICTIM`（写 `W1Pool`/`W2Pool`），端到端跑通后再与 G 联合做 L2 命中率消融实验。
 
@@ -144,11 +145,13 @@ v2 取消原 v1 的“G 临时写 `Req[u]` → W 被动接单 → 按片发 `WRe
      - 性能微基准记录全 6 专家（`303.75 MiB`）与单对 W1/W2（`50.625 MiB`）固定地址/轮转工作集耗时，明确区分模块设备时间与完整算子端到端耗时，不设置 240 µs 单模块门槛。
 3. **阶段 2（单卡 `W + G + S` 实核串联）**：验证跨 domain 多 AIV 写入 → worker 0 汇合发布 `W1Ready`/`W2Ready` → 32 AIC 并发 `MTE2` 消费 → `AIC(MTE2 -> PIPE_S)` 读退役发 `W1Free`/`W2Free` 的真机跨引擎可见性，覆盖 `L = 6/7` 槽轮转与空专家。
 
-## 6. 历史基线说明（v1 阶段记录，不作为 v2 验收证据）
+## 6. 本轮 v2 实测结果与历史 v1 基线
 
-本分支早先提交 `17070d9` 在旧 v1 动态 `Req` 协议下完成了 16 AIV / K128 离线构建、单卡 69 项模拟检查及 270 片（1×W1 + 1×W2，50.625 MiB）微基准采集（K128 固定地址均值 `177.40865 µs`，四工作集轮转 `179.64075 µs`），详见 [v1 验证与性能报告](results/02-weights-20261218.md)。
-
-该报告仅作为 **FP4→FP8 K128 UB 展开内核本身的计算与搬运基线参考**，不代表 v2 3+3 固定池协议、`common.hpp` 集成或真实 G/AIC 联调已通过。
+- **v2 阶段 1 实测已通过（2026-12-19，`a5-31221` 空闲 NPU 4，16 × 不同 AIC 的 AIV0 双域均衡，默认 `K160`）**：
+  - 本机 CPU `test_common_layout` 与 `test_weights_cpu`（含 ASan+UBSan、ThreadSanitizer 零数据竞争）全绿；
+  - Ascend A5 单卡全部 9 项功能检查（K160 与 K128）100% 逐字节通过；
+  - K160 实测：稳态单专家 GMM1 **`19.15 µs`**、GMM2 **`14.62 µs`**、`WEnd_tail` **`0.10 µs`**；3+3 满槽预填（`101.25 MiB` 写出 / `151.875 MiB` 总读写）固定地址 **`121.70 µs`**（`1308.6 GB/s`）、4 集轮转（`607.5 MiB`）**`125.45 µs`**（`1269.4 GB/s`）；全 6 专家（`303.75 MiB`）**`221.93 µs`**（`1435.1 GB/s`）。完整数据与边界见 [v2 单卡验证与实测报告](results/02-weights-v2-20261219.md)。
+- **历史 v1 基线说明**：本分支早先提交 `17070d9` 在旧 v1 动态 `Req` 协议下记录了 270 片（`50.625 MiB`）16 核 K128 均值 `177.41 µs`（[v1 报告](results/02-weights-20261218.md)），仅保留为历史参考，不作为 v2 验收证据。
 
 ## 7. v2 接口对齐审查结论索引
 

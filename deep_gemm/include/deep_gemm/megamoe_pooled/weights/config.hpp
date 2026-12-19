@@ -17,7 +17,7 @@ inline constexpr uint32_t kCmdFinish = 2u;
 inline constexpr uint32_t kCmdAbort = 3u;
 inline constexpr uint32_t kCmdExpandAndFinish = 4u;
 
-inline constexpr uint32_t kDefaultMaxChunkK32 = 4u;  // K128 -> 192 KiB double-buffered UB
+inline constexpr uint32_t kDefaultMaxChunkK32 = 5u;  // K160 -> 240 KiB double-buffered UB (verified on A5)
 
 // 128 B isolated private slot written by coordinator (local_id == 0), read by all W workers.
 // Coordinator writes payload fields -> barrier_ddr -> store32(&step_seq, next_seq).

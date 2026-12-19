@@ -741,22 +741,41 @@ struct DeviceIO {
         if (!remote_address(*ch, false, rel_off, bytes, dst_addr)) { io_error = 2u; return false; }
 
         if (ch->backend == static_cast<uint32_t>(CommBackend::kMte)) {
-            for (uint32_t k = 0u; k < cnt; ++k) {
-                const SrcRouteEntry entry = load_src_route(l, e_global, k);
+            constexpr uint32_t kChunk = 128u;
+            auto* ub_src = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbCopyScratchOff));
+            auto* ub_dst32 = reinterpret_cast<__ubuf__ volatile uint32_t*>(static_cast<uintptr_t>(kUbRowBufOff));
+            auto* ub_dst64 = reinterpret_cast<__ubuf__ volatile uint64_t*>(static_cast<uintptr_t>(kUbRowBufOff));
+            for (uint32_t base = 0u; base < cnt; base += kChunk) {
+                const uint32_t n = (cnt - base < kChunk) ? (cnt - base) : kChunk;
+                const uint32_t src_bytes = n * static_cast<uint32_t>(sizeof(SrcRouteEntry));
+                copy_gm_to_ub(
+                    reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbCopyScratchOff)),
+                    reinterpret_cast<__gm__ uint8_t*>(src_route_ptr(l, e_global, base)),
+                    1u, src_bytes, src_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                pipe_fence<PIPE_MTE2, PIPE_S>(6u);
                 if (l.compact_return_id) {
-                    auto* dst = reinterpret_cast<__gm__ WireRoute16*>(
-                        static_cast<uintptr_t>(dst_addr + static_cast<uint64_t>(k) * sizeof(WireRoute16)));
-                    DeviceMemOps::store32(&dst->token_topk_idx, entry.token_topk_idx);
-                    DeviceMemOps::store32(&dst->return_id, entry.return_id);
-                    DeviceMemOps::store32(&dst->alpha_bits, entry.alpha_bits);
-                    DeviceMemOps::store32(&dst->epoch, epoch);
+                    for (uint32_t i = 0u; i < n; ++i) {
+                        const uint32_t s = i * 4u;
+                        ub_dst32[s + 0u] = ub_src[s + 0u];
+                        ub_dst32[s + 1u] = ub_src[s + 1u];
+                        ub_dst32[s + 2u] = ub_src[s + 2u];
+                        ub_dst32[s + 3u] = epoch;
+                    }
                 } else {
-                    auto* dst = reinterpret_cast<__gm__ uint64_t*>(
-                        static_cast<uintptr_t>(dst_addr + static_cast<uint64_t>(k) * sizeof(uint64_t)));
-                    DeviceMemOps::store64(dst, pack_wire_meta_8b(entry.token_topk_idx, entry.alpha_bits));
+                    for (uint32_t i = 0u; i < n; ++i) {
+                        const uint32_t s = i * 4u;
+                        ub_dst64[i] = pack_wire_meta_8b(ub_src[s + 0u], ub_src[s + 2u]);
+                    }
                 }
+                asc_sync_data_barrier(DSB_UB);
+                pipe_fence<PIPE_S, PIPE_MTE3>(6u);
+                const uint32_t dst_bytes = n * l.meta_entry_bytes;
+                auto* dst_gm = reinterpret_cast<__gm__ uint8_t*>(
+                    static_cast<uintptr_t>(dst_addr + static_cast<uint64_t>(base) * l.meta_entry_bytes));
+                copy_ub_to_gm(dst_gm, reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(kUbRowBufOff)),
+                              1u, dst_bytes, dst_bytes, kWriteThroughShare);
+                pipe_fence<PIPE_MTE3, PIPE_S>(6u);
             }
-            DeviceMemOps::barrier_ddr();
             return true;
         }
 
@@ -848,8 +867,27 @@ struct DeviceIO {
         const uint64_t src_sf = run.input_x_sf + static_cast<uint64_t>(token) * sf_bytes;
 
         if (ch->backend == static_cast<uint32_t>(CommBackend::kMte)) {
-            mte_copy_bytes(src_x, dst_addr, H);
-            mte_copy_bytes(src_sf, dst_addr + H, sf_bytes);
+            constexpr uint32_t kUbSendOff = 90112u;  // 2 x 8192B ping-pong, disjoint from pull/WQE/row UB
+            if (H <= 7168u && sf_bytes <= 1024u) {
+                const uint32_t st = src_row_seq & 1u;
+                const uint32_t ub_x_off = kUbSendOff + st * 8192u;
+                const uint32_t ub_sf_off = ub_x_off + 7168u;
+                auto* ub_x = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(ub_x_off));
+                auto* ub_sf = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(ub_sf_off));
+                copy_gm_to_ub(ub_x, reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(src_x)),
+                              1u, H, H, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                copy_gm_to_ub(ub_sf, reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(src_sf)),
+                              1u, sf_bytes, sf_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                pipe_fence<PIPE_MTE2, PIPE_MTE3>(3u + st);
+                copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(dst_addr)),
+                              ub_x, 1u, H, H, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(dst_addr + H)),
+                              ub_sf, 1u, sf_bytes, sf_bytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                pipe_fence<PIPE_MTE3, PIPE_MTE2>(3u + st);
+            } else {
+                mte_copy_bytes(src_x, dst_addr, H);
+                mte_copy_bytes(src_sf, dst_addr + H, sf_bytes);
+            }
             return true;
         }
 
@@ -891,6 +929,7 @@ struct DeviceIO {
         if (!remote_address(*ch, false, rel_off, sizeof(uint32_t), dst_addr)) { io_error = 2u; return false; }
 
         if (ch->backend == static_cast<uint32_t>(CommBackend::kMte)) {
+            pipe_fence<PIPE_MTE3, PIPE_S>(6u);
             DeviceMemOps::barrier_ddr();
             DeviceMemOps::store32(reinterpret_cast<__gm__ uint32_t*>(static_cast<uintptr_t>(dst_addr)), epoch);
             return true;

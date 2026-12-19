@@ -464,6 +464,236 @@ bool verify_b1_mock_c(aclrtBinHandle bin_handle, aclrtStream stream) {
     return true;
 }
 
+bool run_bench_point(
+    aclrtBinHandle bin_handle,
+    aclrtFuncHandle func_handle,
+    aclrtStream stream,
+    void* d_flush,
+    size_t flush_bytes,
+    uint32_t N_D,
+    uint32_t T,
+    uint32_t P,
+    uint32_t E,
+    uint32_t F,
+    uint32_t warmup,
+    uint32_t iters,
+    bool cold_l2,
+    const char* trace_prefix,
+    bool run_timing = true
+) {
+    const uint32_t Tmax = T > 0u ? T : 1u;
+    const uint32_t B = E * ceil_div_u32(T * P, kBlockM) + (F > 0u ? ceil_div_u32(T, kBlockM) : 0u) + E + 4u;
+
+    RunConfig run{};
+    run.protocol_version = kProtocolVersion;
+    run.epoch = 7u;
+    run.shape.num_ranks = 1u;
+    run.shape.rank = 0u;
+    run.shape.num_experts = E;
+    run.shape.num_shared_experts = F;
+    run.shape.num_tokens = T;
+    run.shape.num_max_tokens_per_rank = Tmax;
+    run.shape.num_topk = P;
+    run.shape.hidden = kH;
+    run.shape.intermediate_hidden = kI;
+    run.shape.num_block_slots = B;
+    run.pool_map = make_pool_map(1u, N_D, 1u, 1u, 1u);
+
+    PoolPrivateSizes priv = recommended_dispatch_private_sizes(run.shape, false);
+    if (!build_region_table(run.shape, priv, run.regions)) {
+        std::fprintf(stderr, "Failed to build RegionTable\n");
+        return false;
+    }
+
+    const size_t x_bytes = static_cast<size_t>(Tmax) * kH;
+    const size_t sf_bytes = static_cast<size_t>(Tmax) * static_cast<size_t>(sf1_row_bytes(kH));
+    const size_t idx_bytes = static_cast<size_t>(Tmax) * P * sizeof(int64_t);
+    const size_t w_bytes = static_cast<size_t>(Tmax) * P * sizeof(float);
+
+    void *d_ws = nullptr, *d_x = nullptr, *d_sf = nullptr, *d_idx = nullptr, *d_w = nullptr, *d_run = nullptr;
+    ACL_CHECK(aclrtMalloc(&d_ws, static_cast<size_t>(run.regions.total_bytes), ACL_MEM_MALLOC_HUGE_FIRST));
+    ACL_CHECK(aclrtMalloc(&d_x, x_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+    ACL_CHECK(aclrtMalloc(&d_sf, sf_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+    ACL_CHECK(aclrtMalloc(&d_idx, idx_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+    ACL_CHECK(aclrtMalloc(&d_w, w_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+    ACL_CHECK(aclrtMalloc(&d_run, sizeof(RunConfig), ACL_MEM_MALLOC_HUGE_FIRST));
+    ACL_CHECK(aclrtMemset(d_ws, static_cast<size_t>(run.regions.total_bytes), 0,
+                          static_cast<size_t>(run.regions.total_bytes)));
+
+    std::vector<uint8_t> h_x(x_bytes);
+    std::vector<int16_t> h_sf(sf_bytes / sizeof(int16_t));
+    std::vector<int64_t> h_idx(static_cast<size_t>(Tmax) * P, -1);
+    std::vector<float> h_w(static_cast<size_t>(Tmax) * P, 0.0f);
+    for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = static_cast<uint8_t>((i * 13u + 7u) & 0xffu);
+    for (size_t i = 0; i < h_sf.size(); ++i) h_sf[i] = static_cast<int16_t>(0x7f7f);
+    for (uint32_t t = 0u; t < T; ++t) {
+        for (uint32_t p = 0u; p < P; ++p) {
+            h_idx[static_cast<size_t>(t) * P + p] = static_cast<int64_t>((t + p) % E);
+            h_w[static_cast<size_t>(t) * P + p] = 1.0f / static_cast<float>(P);
+        }
+    }
+    ACL_CHECK(aclrtMemcpy(d_x, x_bytes, h_x.data(), x_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+    ACL_CHECK(aclrtMemcpy(d_sf, sf_bytes, h_sf.data(), sf_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+    ACL_CHECK(aclrtMemcpy(d_idx, idx_bytes, h_idx.data(), idx_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+    ACL_CHECK(aclrtMemcpy(d_w, w_bytes, h_w.data(), w_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+
+    run.workspace_base = reinterpret_cast<uint64_t>(d_ws);
+    run.workspace_bytes = run.regions.total_bytes;
+    run.input_x = reinterpret_cast<uint64_t>(d_x);
+    run.input_x_sf = reinterpret_cast<uint64_t>(d_sf);
+    run.topk_idx = reinterpret_cast<uint64_t>(d_idx);
+    run.topk_weights = reinterpret_cast<uint64_t>(d_w);
+    run.wsf_l1 = 0x1000ull;
+    run.wsf_l2 = 0x2000ull;
+    if (F > 0u) {
+        run.shared_w1 = 0x3000ull;
+        run.shared_wsf1 = 0x4000ull;
+        run.shared_w2 = 0x5000ull;
+        run.shared_wsf2 = 0x6000ull;
+    }
+    validate_dispatch_config(run, /*require_comm_table=*/false);
+
+    const uint32_t block_dim = kMaxAICores;
+    auto launch_one = [&](uint32_t ep) {
+        run.epoch = ep;
+        ACL_CHECK(aclrtMemset(static_cast<uint8_t*>(d_ws) + run.regions.local_signal_zero_begin,
+                              static_cast<size_t>(run.regions.local_signal_zero_bytes), 0,
+                              static_cast<size_t>(run.regions.local_signal_zero_bytes)));
+        ACL_CHECK(aclrtMemcpy(d_run, sizeof(RunConfig), &run, sizeof(RunConfig), ACL_MEMCPY_HOST_TO_DEVICE));
+        struct { void* run_ptr; } args{d_run};
+        aclrtLaunchKernelAttr kattr{};
+        kattr.id = ACL_RT_LAUNCH_KERNEL_ATTR_TIMEOUT;
+        kattr.value.timeout = 10u;
+        aclrtLaunchKernelCfg kcfg{&kattr, 1u};
+        ACL_CHECK(aclrtLaunchKernelWithHostArgs(func_handle, block_dim, stream, &kcfg, &args, sizeof(args), nullptr, 0));
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+    };
+
+    uint32_t ep = 100u;
+    if (run_timing) {
+        launch_one(7u);
+        uint32_t h_d_end = 0u, h_nblocks = 0u, h_route_ready = 0u;
+        ACL_CHECK(aclrtMemcpy(&h_d_end, sizeof(uint32_t),
+                              static_cast<uint8_t*>(d_ws) + run.regions.d_end.offset,
+                              sizeof(uint32_t), ACL_MEMCPY_DEVICE_TO_HOST));
+        ACL_CHECK(aclrtMemcpy(&h_nblocks, sizeof(uint32_t),
+                              static_cast<uint8_t*>(d_ws) + run.regions.nblocks.offset,
+                              sizeof(uint32_t), ACL_MEMCPY_DEVICE_TO_HOST));
+        ACL_CHECK(aclrtMemcpy(&h_route_ready, sizeof(uint32_t),
+                              static_cast<uint8_t*>(d_ws) + run.regions.route_ready.offset,
+                              sizeof(uint32_t), ACL_MEMCPY_DEVICE_TO_HOST));
+        if (h_route_ready != 7u || h_d_end != 7u) {
+            std::fprintf(stderr, "FAIL: RouteReady=%u DEnd=%u (expected 7)\n", h_route_ready, h_d_end);
+            return false;
+        }
+
+        aclrtEvent ev_start = nullptr, ev_end = nullptr;
+        ACL_CHECK(aclrtCreateEvent(&ev_start));
+        ACL_CHECK(aclrtCreateEvent(&ev_end));
+
+        for (uint32_t w = 0u; w < warmup; ++w) launch_one(ep++);
+
+        std::vector<double> ev_us_list, wall_us_list;
+        ev_us_list.reserve(iters);
+        wall_us_list.reserve(iters);
+        for (uint32_t it = 0u; it < iters; ++it) {
+            run.epoch = ep++;
+            ACL_CHECK(aclrtMemset(static_cast<uint8_t*>(d_ws) + run.regions.local_signal_zero_begin,
+                                  static_cast<size_t>(run.regions.local_signal_zero_bytes), 0,
+                                  static_cast<size_t>(run.regions.local_signal_zero_bytes)));
+            ACL_CHECK(aclrtMemcpy(d_run, sizeof(RunConfig), &run, sizeof(RunConfig), ACL_MEMCPY_HOST_TO_DEVICE));
+            if (cold_l2 && d_flush != nullptr) {
+                ACL_CHECK(aclrtMemsetAsync(d_flush, flush_bytes, static_cast<int32_t>(it & 0xffu), flush_bytes, stream));
+                ACL_CHECK(aclrtSynchronizeStream(stream));
+            }
+            struct { void* run_ptr; } args{d_run};
+            aclrtLaunchKernelAttr kattr{};
+            kattr.id = ACL_RT_LAUNCH_KERNEL_ATTR_TIMEOUT;
+            kattr.value.timeout = 10u;
+            aclrtLaunchKernelCfg kcfg{&kattr, 1u};
+            const auto t0 = std::chrono::steady_clock::now();
+            ACL_CHECK(aclrtRecordEvent(ev_start, stream));
+            ACL_CHECK(aclrtLaunchKernelWithHostArgs(func_handle, block_dim, stream, &kcfg, &args, sizeof(args), nullptr, 0));
+            ACL_CHECK(aclrtRecordEvent(ev_end, stream));
+            ACL_CHECK(aclrtSynchronizeStream(stream));
+            const auto t1 = std::chrono::steady_clock::now();
+            float ms = 0.0f;
+            ACL_CHECK(aclrtEventElapsedTime(&ms, ev_start, ev_end));
+            ev_us_list.push_back(static_cast<double>(ms) * 1000.0);
+            wall_us_list.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+        std::sort(ev_us_list.begin(), ev_us_list.end());
+        std::sort(wall_us_list.begin(), wall_us_list.end());
+        double ev_sum = 0.0;
+        for (double v : ev_us_list) ev_sum += v;
+        std::printf("[%s] N_D=%u T=%u P=%u E=%u F=%u nblocks=%u warmup=%u iters=%u ev_mean=%.2f ev_p50=%.2f ev_p95=%.2f wall_p50=%.2f us\n",
+                    cold_l2 ? "BENCH-COLD" : "BENCH-HOT",
+                    N_D, T, P, E, F, h_nblocks, warmup, iters,
+                    ev_sum / iters, ev_us_list[iters / 2], ev_us_list[static_cast<size_t>(iters * 0.95)],
+                    wall_us_list[iters / 2]);
+        std::fflush(stdout);
+
+        ACL_CHECK(aclrtDestroyEvent(ev_end));
+        ACL_CHECK(aclrtDestroyEvent(ev_start));
+    }
+
+    if (trace_prefix != nullptr) {
+        aclrtFuncHandle traced_func = nullptr;
+        ACL_CHECK(aclrtBinaryGetFunction(bin_handle, "dispatch_snapshot_traced_kernel", &traced_func));
+        for (uint32_t w = 0u; w < warmup; ++w) launch_one(ep++);
+        const uint32_t lane_cap = kDefaultTraceLaneCapacity;
+        const size_t tbytes = static_cast<size_t>(trace_buffer_bytes(N_D, lane_cap));
+        void* d_trace = nullptr;
+        ACL_CHECK(aclrtMalloc(&d_trace, tbytes, ACL_MEM_MALLOC_HUGE_FIRST));
+        ACL_CHECK(aclrtMemset(d_trace, tbytes, 0, tbytes));
+
+        run.epoch = ep++;
+        ACL_CHECK(aclrtMemset(static_cast<uint8_t*>(d_ws) + run.regions.local_signal_zero_begin,
+                              static_cast<size_t>(run.regions.local_signal_zero_bytes), 0,
+                              static_cast<size_t>(run.regions.local_signal_zero_bytes)));
+        ACL_CHECK(aclrtMemcpy(d_run, sizeof(RunConfig), &run, sizeof(RunConfig), ACL_MEMCPY_HOST_TO_DEVICE));
+        if (cold_l2 && d_flush != nullptr) {
+            ACL_CHECK(aclrtMemsetAsync(d_flush, flush_bytes, 0x55, flush_bytes, stream));
+            ACL_CHECK(aclrtSynchronizeStream(stream));
+        }
+        struct TracedArgs {
+            void* run_ptr;
+            void* trace_buf;
+            uint32_t cap;
+        } targs{d_run, d_trace, lane_cap};
+        aclrtLaunchKernelAttr kattr{};
+        kattr.id = ACL_RT_LAUNCH_KERNEL_ATTR_TIMEOUT;
+        kattr.value.timeout = 10u;
+        aclrtLaunchKernelCfg kcfg{&kattr, 1u};
+        ACL_CHECK(aclrtLaunchKernelWithHostArgs(traced_func, block_dim, stream, &kcfg, &targs, sizeof(targs), nullptr, 0));
+        ACL_CHECK(aclrtSynchronizeStream(stream));
+
+        std::vector<uint64_t> h_trace(tbytes / sizeof(uint64_t), 0u);
+        ACL_CHECK(aclrtMemcpy(h_trace.data(), tbytes, d_trace, tbytes, ACL_MEMCPY_DEVICE_TO_HOST));
+        const auto tsum = summarize_dispatch_trace(h_trace.data(), N_D, lane_cap);
+        std::printf("[TRACE-TAG] %s (N_D=%u T=%u %s)\n", trace_prefix, N_D, T, cold_l2 ? "COLD" : "HOT");
+        print_dispatch_trace_summary(tsum);
+        std::fflush(stdout);
+
+        std::string bin_out = std::string(trace_prefix) + ".bin";
+        if (FILE* fp = std::fopen(bin_out.c_str(), "wb")) {
+            std::fwrite(h_trace.data(), 1, tbytes, fp);
+            std::fclose(fp);
+        }
+        std::string json_out = std::string(trace_prefix) + ".chrome.json";
+        export_dispatch_chrome_trace_json(h_trace.data(), N_D, lane_cap, json_out.c_str());
+        ACL_CHECK(aclrtFree(d_trace));
+    }
+
+    ACL_CHECK(aclrtFree(d_run));
+    ACL_CHECK(aclrtFree(d_w));
+    ACL_CHECK(aclrtFree(d_idx));
+    ACL_CHECK(aclrtFree(d_sf));
+    ACL_CHECK(aclrtFree(d_x));
+    ACL_CHECK(aclrtFree(d_ws));
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -471,16 +701,19 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "Usage:\n"
                      "  %s <dispatch_snapshot.o> --verify [device_id=0]\n"
+                     "  %s <dispatch_snapshot.o> --sweep [device_id=0] [trace_dir]\n"
                      "  %s <dispatch_snapshot.o> [device_id=0] [N_D=8] [T=256] [P=6] [E=6] [F=1] [warmup=5] [iters=20] [trace_prefix] [--cold-l2]\n",
-                     argv[0], argv[0]);
+                     argv[0], argv[0], argv[0]);
         return 1;
     }
 
     const char* bin_path = argv[1];
     const bool verify_suite = (argc > 2 && std::strcmp(argv[2], "--verify") == 0);
+    const bool sweep_suite = (argc > 2 && std::strcmp(argv[2], "--sweep") == 0);
 
-    if (verify_suite) {
+    if (verify_suite || sweep_suite) {
         const int device_id = argc > 3 ? std::atoi(argv[3]) : 0;
+        const char* trace_dir = (sweep_suite && argc > 4 && std::strlen(argv[4]) > 0) ? argv[4] : nullptr;
         ACL_CHECK(aclInit(nullptr));
         ACL_CHECK(aclrtSetDevice(device_id));
         aclrtStream stream = nullptr;
@@ -508,13 +741,52 @@ int main(int argc, char** argv) {
         if (all_ok) {
             all_ok = verify_b1_mock_c(bin_handle, stream);
         }
+        if (all_ok) {
+            std::printf("[VERIFY-SUITE] ALL_6_CASES_PASS\n");
+            std::fflush(stdout);
+        }
+
+        if (all_ok && sweep_suite) {
+            void* d_flush = nullptr;
+            constexpr size_t kFlushBytes = 256ull * 1024ull * 1024ull;
+            ACL_CHECK(aclrtMalloc(&d_flush, kFlushBytes, ACL_MEM_MALLOC_HUGE_FIRST));
+
+            const uint32_t nd_list[] = {4u, 8u, 12u, 16u};
+            for (uint32_t nd : nd_list) {
+                all_ok &= run_bench_point(bin_handle, func_handle, stream, d_flush, kFlushBytes,
+                                          nd, 256u, 6u, 6u, 1u, 10u, 30u, false, nullptr);
+                all_ok &= run_bench_point(bin_handle, func_handle, stream, d_flush, kFlushBytes,
+                                          nd, 256u, 6u, 6u, 1u, 10u, 30u, true, nullptr);
+            }
+            const uint32_t t_list[] = {64u, 128u, 512u, 1024u};
+            for (uint32_t t : t_list) {
+                all_ok &= run_bench_point(bin_handle, func_handle, stream, d_flush, kFlushBytes,
+                                          8u, t, 6u, 6u, 1u, 10u, 30u, false, nullptr);
+                all_ok &= run_bench_point(bin_handle, func_handle, stream, d_flush, kFlushBytes,
+                                          8u, t, 6u, 6u, 1u, 10u, 30u, true, nullptr);
+            }
+            if (trace_dir != nullptr && all_ok) {
+                const std::string td(trace_dir);
+                const std::string p1 = td + "/trace_t256_nd8_hot";
+                const std::string p2 = td + "/trace_t256_nd8_cold";
+                const std::string p3 = td + "/trace_t1024_nd8_hot";
+                const std::string p4 = td + "/trace_t1024_nd8_cold";
+                all_ok &= run_bench_point(bin_handle, func_handle, stream, d_flush, kFlushBytes,
+                                          8u, 256u, 6u, 6u, 1u, 5u, 0u, false, p1.c_str(), false);
+                all_ok &= run_bench_point(bin_handle, func_handle, stream, d_flush, kFlushBytes,
+                                          8u, 256u, 6u, 6u, 1u, 5u, 0u, true, p2.c_str(), false);
+                all_ok &= run_bench_point(bin_handle, func_handle, stream, d_flush, kFlushBytes,
+                                          8u, 1024u, 6u, 6u, 1u, 5u, 0u, false, p3.c_str(), false);
+                all_ok &= run_bench_point(bin_handle, func_handle, stream, d_flush, kFlushBytes,
+                                          8u, 1024u, 6u, 6u, 1u, 5u, 0u, true, p4.c_str(), false);
+            }
+            ACL_CHECK(aclrtFree(d_flush));
+        }
 
         ACL_CHECK(aclrtDestroyStream(stream));
         ACL_CHECK(aclrtResetDevice(device_id));
         ACL_CHECK(aclFinalize());
-        if (!all_ok) return 1;
-        std::printf("[VERIFY-SUITE] ALL_6_CASES_PASS\n");
-        return 0;
+        return all_ok ? 0 : 1;
     }
 
     bool cold_l2 = false;

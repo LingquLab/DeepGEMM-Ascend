@@ -462,7 +462,8 @@ __aicore__ inline void mte_push_peer_rows(
     uint32_t row0,
     uint32_t n_rows,
     uint32_t& expert,
-    bool emit_done_event = true
+    bool emit_done_event = true,
+    uint32_t meta_slot = 0u
 ) {
     if (n_rows == 0u) return;
     const uint32_t r = run.shape.rank;
@@ -499,7 +500,8 @@ __aicore__ inline void mte_push_peer_rows(
         while (expert + 1u < L && pref[expert + 1u] <= cur_row0) ++expert;
         const bool single = cur_end <= pref[expert + 1u];
         const bool batched = batch_metadata(run);
-        auto* meta = reinterpret_cast<__ubuf__ uint64_t*>(ub_base + kUbMetaOff);
+        auto* meta = reinterpret_cast<__ubuf__ uint64_t*>(ub_base + kUbMetaOff) +
+                     meta_slot * kDefaultPayloadBatchRows;
         if (single) {
             const uint64_t offset = static_cast<uint64_t>(expert) * layout.src_slot_cap + cur_row0 - pref[expert];
             const uint32_t bytes = cur_n * sizeof(SrcRouteEntry);

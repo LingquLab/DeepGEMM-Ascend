@@ -1703,7 +1703,8 @@ struct DeviceIO {
                     const bool is_last_in_batch = (mte_cnt + 1u == max_peers) ||
                                                   !(lanes.active & (1u << qi)) || (pi == last_mte_peer);
                     mte_push_peer_rows(payload, ub_base, ub_pref, run, l, src_routes, peer,
-                                       st.peer_active_off[pi], row0, n, st.peer_cursor[pi], is_last_in_batch);
+                                       st.peer_active_off[pi], row0, n, st.peer_cursor[pi],
+                                       is_last_in_batch, mte_cnt);
                     total_n += n;
                     ++mte_cnt;
                     if (is_last_in_batch) break;

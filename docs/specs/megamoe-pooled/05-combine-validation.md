@@ -559,5 +559,120 @@ Both `run_combine.sh` and `run_combine_distributed.sh` passed in `cpu` and
 empty segments, independent CQ budgets, a 4/4/1 token tail and stops during
 and at the end of a batch. A temporary CPU check using TileXR `f7508411`
 stubs exercised the production poll loop across SQ/CQ wrap, an unavailable
-owner bit and a CQE status error. A5 compilation, EP16 device correctness
-and latency for the combined changes remain unverified.
+owner bit and a CQE status error. At the time of that commit, A5 compilation,
+EP16 device correctness and latency for the combined changes were unverified;
+the subsequent exact-commit target validation follows below.
+
+### f874482 target performance and stage profiling on .59/.61: PASS (2026-12-20)
+
+The user requested the exact commit
+`f874482cffa6406d118b50a528e9ddab43654daf` on POD3 `.59/.61`.
+The strict local Combine/common CPU suite passed again at that HEAD. No
+production code was changed by this validation task. The complete tracked LF
+snapshot was deployed to both hosts at
+`/home/cyj/DeepGEMM-Ascend-combine-f874482cffa6-5961-lf`.
+
+Both hosts passed environment checks: aarch64, Ascend950DT, CANN 9.2.0, eight
+healthy devices, valid own RootInfo/topology, matching installed TileXR SDK,
+supported msprof options and free selected bootstrap ports. Both plain and
+trace device/Host builds passed, with matching corresponding artifacts:
+
+| Mode | Device ELF bytes / SHA256 | Native Host bytes / SHA256 |
+|---|---|---|
+| Plain | 61200 / `ddc59e2f93fd517e33fc8f3b7491aa31ae7d65e662002537cd9f0e2f908a544d` | 82008 / `716c196e8154c187aef0e70b08e2e330ac716abc5a000a8c28fe4753e3638b4b` |
+| Trace | 65712 / `a70327f9effddc37fab6563a0f878cf45963c8df0d06f8b42d230aa91721c27f` | 82360 / `1c2e4c98afe8bee9a9e5f847f6a8364fbb1db7b97437df54d9103e026a14a749` |
+
+TileXR library hash remains
+`ce5567f8e3d117a7b443095f49a37917ebcc0450d4ceb094c0afed3b6619104b`.
+No target dependencies were installed. The first profile request stopped at
+the occupancy gate with `.59` busy and launched no NPU. A later read-only
+check observed all sixteen devices idle after about 15.6 seconds; iteration 2
+then performed the three phases, checking occupancy again before each launch.
+
+The case and measurement method match the previous run: EP16, 256 tokens per
+rank, H5120, TopK6, BF16, 16 C AIVs split 8 Send / 8 Reduce, Shared=0, RMS off,
+same-host MTE and cross-host URMA Z direct. The unprofiled two-epoch gate
+passed 32 rank-rounds. Plain msprof task-time sampling passed all 960
+rank-rounds, discarding ten warmups and retaining 50 tasks per rank. Trace
+sampling with PipeUtilization passed all 208 rank-rounds, discarding three
+warmups and retaining ten tasks per rank. Every rank passed; both launchers
+returned zero in every phase, with no cleanup errors or owned native ranks
+remaining. All 3328 AIV records passed, with 2560 retained after warmup.
+
+The primary metric remains the per-iteration maximum named-kernel official
+Task Duration over sixteen ranks; it is not a cross-rank wall-clock span.
+
+| Statistic | Plain baseline (us), n=50 | Diagnostic trace (us), n=10 |
+|---|---:|---:|
+| Minimum | 1041.777 | 1068.537 |
+| Mean | 1079.490 | 1088.127 |
+| Median / P50 | 1075.8625 | 1082.802 |
+| P95 | 1117.863 | 1118.143 |
+| Maximum | 1159.003 | 1118.143 |
+| Population standard deviation | 19.486 | 14.394 |
+
+Trace P50 is 6.9395 us (0.645%) higher than the plain baseline. The windows,
+sample sizes and profiler settings differ, so this is not a calibration of
+observer overhead. The 950DT 1000-ticks/us conversion passed every retained
+rank/epoch check against official duration; per-rank median span ratios are
+0.998225–0.998638. Rank 3 on `.59` has the largest diagnostic rank median,
+1079.0715 us.
+
+For context, the previous `e629650` plain P50 on `.62/.63` was 1595.223 us;
+the new observed P50 is 32.56% lower. Host pairs differ, and no matched-host
+old/new A/B or individual-change ablation was run. Do not attribute that
+percentage exclusively to code or assign gains separately to the three changes.
+
+The rank-3 stage medians below use the same trace schema and sample grouping
+(eight workers per role over ten retained epochs). The columns are separate
+host-pair observations; overlapping stages must not be added.
+
+| Rank 3 interval | e629650, .62/.63 (us) | f874482, .59/.61 (us) |
+|---|---:|---:|
+| Send initialized to DataDone | 1093.380 | 696.572 |
+| DataDone to NotifyDone | 44.190 | 33.024 |
+| NotifyDone to Send exit | 366.004 | 255.638 |
+| Reduce initialized to first reduce call | 1254.885 | 847.452 |
+| First reduce call to ReduceDone | 257.390 | 141.922 |
+| ReduceDone to exit | 16.481 | 9.919 |
+
+The current rank-3 mean Send data phase is 694.648 us. The accumulated send,
+queue-service and MTE-drain calls account for 56.939, 3.582 and 16.746 us;
+617.382 us (88.88%) remains outside those measured call families. The Reduce
+phase mean is 142.086 us while its reduce-call accumulation remains 76.798 us,
+leaving 65.288 us outside the calls, versus 181.033 us previously. This pattern
+is consistent with reduced state/progress work, but the residuals still include
+unmeasured polling, metadata access and observer work, not pure NIC timing.
+
+Reported rank-3 mean AIV ratios are Scalar 98.71%, MTE2 3.27%, MTE3 4.42% and
+Vector 0.80%. Corresponding mean pipeline times are 1066.791, 35.3069,
+47.6404 and 8.6934 us. MTE and Vector absolute times are close to the earlier
+capture while the complete task is shorter; ratios have a different denominator
+and remain overlapping metrics. Scalar control/progress is still a candidate
+for further timing subdivision. The capture does not isolate stop polling,
+slot/task loads or individual barriers.
+
+Representative rank-3 epoch 9 has official duration 1077.755 us. Relative to
+its earliest AIV entry, Send workers reach DataDone at 779.442–797.545 us and
+NotifyDone at 815.846–834.224 us. Reduce starts at 918.868–919.284 us and
+finishes at 1062.641–1064.490 us. S0 publishes CEnd at 1071.892 us; the last
+AIV exits at 1076.122 us.
+
+![f874482 representative 16-AIV timeline](../../testing/results/combine-ep16-bs256-5961-f874482-stage-timeline.svg)
+
+The [selected numeric evidence](../../testing/results/combine-ep16-bs256-5961-f874482-20261220.json)
+retains the task identity, statistics, artifact hashes and representative
+milestones. Raw profiler artifacts remain on `.59` and `.61` under
+`/home/cyj/combine-5961-bs256-profile-344239521bb2/{correctness,baseline,trace}/`,
+with the same receipt/node-summary/native-log/profiler layout as above.
+Master is `.59`, domain 0; ports are 29852/29853/29854 respectively. Green
+retains `combine-5961-prepared.json` and `combine-5961-performance-summary.json`.
+The actual sampling script pin is
+`b5f5b2704cc47c79bb7993c382a08894f0331316`, entry
+`combine_5961_profile.py`, task `combine-5961-bs256-profile-f874482-20261220`,
+iteration 2. Both target build modes were verified before that run.
+
+This evidence covers the stated C-only preloaded Mock D/G fixture, not
+concurrent GMM, dynamic slot refill, other Shapes, failure injection on the
+NPU, exclusive occupancy throughout the run or network bandwidth. The kernel
+and public synchronization protocol were not altered during measurement.

@@ -191,3 +191,11 @@ Send 初始化完成至 DataDone 约 1093 us。这些并行区间不能相加。
 [验证记录](../../docs/specs/megamoe-pooled/05-combine-validation.md)，
 复现脚本及新 Bridge 启动方式见
 [绿区交接](../../docs/testing/megamoe-pooled-combine-green-zone.md)。
+
+随后已在 `.59/.61` 验证提交 `f874482cffa6406d118b50a528e9ddab43654daf`：
+同一 Shape 普通版 P50 为 **1075.8625 us**，平均 1079.48972 us，P95 为
+1117.863 us；trace P50 为 1082.802 us。全部 16 rank、三个阶段通过，
+保留 2560 条有效 AIV 记录，无本任务残留。rank 3 的 Send 数据阶段中位数为
+696.572 us，Reduce Ready 等待为 847.4515 us，Reduce 阶段为 141.9215 us。
+相对旧数据的变化涉及不同机器组合，不是严格同机 A/B；完整数值、阶段范围、
+原始日志路径及复现步骤仍见上述验证记录和交接文档。

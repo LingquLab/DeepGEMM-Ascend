@@ -1,0 +1,561 @@
+{
+  "evidence": {
+    "date_utc": "2026-12-20",
+    "task_id": "combine-5961-bs256-profile-f874482-20261220",
+    "event_id": "green-98369704517d4eed9bcfb9ba04504d42",
+    "revision": "f874482cffa6406d118b50a528e9ddab43654daf",
+    "script_revision": "b5f5b2704cc47c79bb7993c382a08894f0331316",
+    "status": "PASS",
+    "kind": "Selected numeric evidence returned by CrossZone; not raw profiler export",
+    "iteration": 2
+  },
+  "case": {
+    "hosts": [
+      "7.248.102.59",
+      "7.248.102.61"
+    ],
+    "world": 16,
+    "tokens_per_rank": 256,
+    "hidden": 5120,
+    "topk": 6,
+    "dtype": "BF16",
+    "aivs": 16,
+    "send_aivs": 8,
+    "reduce_aivs": 8,
+    "shared": 0,
+    "rms": false,
+    "cross_host": "URMA Z direct",
+    "same_host": "MTE"
+  },
+  "checked_rank_rounds": {
+    "correctness": 32,
+    "baseline": 960,
+    "trace": 208
+  },
+  "all_launchers_exit_code": 0,
+  "cleanup_errors": [],
+  "owned_native_pids_remaining": [],
+  "log_root_on_each_host": "/home/cyj/combine-5961-bs256-profile-344239521bb2",
+  "metric": "msprof named kernel Task Duration(us); maximum over 16 ranks at each iteration",
+  "baseline": {
+    "warmup": 10,
+    "statistics": {
+      "samples": 50,
+      "min_us": 1041.777,
+      "mean_us": 1079.48972,
+      "median_us": 1075.8625,
+      "p95_us": 1117.863,
+      "max_us": 1159.003,
+      "stddev_us": 19.4858079278638
+    },
+    "rank_medians_us": [
+      1011.563,
+      1072.118,
+      1071.95,
+      1072.318,
+      1065.9375,
+      1057.4265,
+      1042.6875,
+      1037.0595,
+      1009.1755,
+      1006.416,
+      1012.188,
+      1015.0415,
+      1010.186,
+      994.549,
+      995.104,
+      982.0155
+    ],
+    "profiler": "task-time=on ai-core=off aicpu=off"
+  },
+  "trace": {
+    "warmup": 3,
+    "statistics": {
+      "samples": 10,
+      "min_us": 1068.537,
+      "mean_us": 1088.1271,
+      "median_us": 1082.802,
+      "p95_us": 1118.143,
+      "max_us": 1118.143,
+      "stddev_us": 14.39388610799742
+    },
+    "rank_medians_us": [
+      1018.623,
+      1078.546,
+      1078.5215,
+      1079.0715,
+      1075.468,
+      1060.943,
+      1057.817,
+      1056.2265,
+      1015.0065,
+      1032.712,
+      1031.923,
+      1029.3445,
+      1020.614,
+      1023.825,
+      999.481,
+      1006.9415
+    ],
+    "profiler": "task-time=on ai-core=on aic-metrics=PipeUtilization aicpu=off",
+    "retained_aiv_records": 2560,
+    "system_ticks_per_us": 1000,
+    "per_rank_median_span_to_msprof_ratio_range": [
+      0.99822476796162,
+      0.9986380348004411
+    ],
+    "rank_with_largest_median": 3,
+    "rank3_stage_us": {
+      "initialize": {
+        "mean": 83.4315125,
+        "median": 81.028,
+        "p95": 101.093
+      },
+      "send_data": {
+        "mean": 694.64775,
+        "median": 696.572,
+        "p95": 703.008
+      },
+      "send_notify": {
+        "mean": 31.6638375,
+        "median": 33.024,
+        "p95": 39.076
+      },
+      "send_tail": {
+        "mean": 257.212275,
+        "median": 255.6375,
+        "p95": 297.305
+      },
+      "reduce_ready_gate": {
+        "mean": 849.8035375,
+        "median": 847.4515,
+        "p95": 876.491
+      },
+      "reduce_active": {
+        "mean": 142.0857625,
+        "median": 141.9215,
+        "p95": 144.959
+      },
+      "reduce_tail": {
+        "mean": 11.4157625,
+        "median": 9.9185,
+        "p95": 14.726
+      },
+      "send_submit_calls": {
+        "mean": 56.9389375,
+        "median": 57.143,
+        "p95": 59.782
+      },
+      "queue_service_calls": {
+        "mean": 3.581525,
+        "median": 3.5485,
+        "p95": 4.152
+      },
+      "mte_drain_calls": {
+        "mean": 16.7457,
+        "median": 16.758,
+        "p95": 17.401
+      },
+      "reduce_calls": {
+        "mean": 76.7976,
+        "median": 76.906,
+        "p95": 77.748
+      },
+      "send_unattributed": {
+        "mean": 617.3815875,
+        "median": 618.7975,
+        "p95": 625.001
+      }
+    },
+    "rank3_pipeline_means": {
+      "aiv_scalar_ratio": 0.9871,
+      "aiv_mte2_ratio": 0.0327,
+      "aiv_mte3_ratio": 0.0442,
+      "aiv_vec_ratio": 0.008,
+      "aiv_scalar_time_us": 1066.791,
+      "aiv_mte2_time_us": 35.3069,
+      "aiv_mte3_time_us": 47.6404,
+      "aiv_vec_time_us": 8.6934
+    },
+    "representative": {
+      "rank": 3,
+      "epoch": 9,
+      "task_duration_us": 1077.755,
+      "points": [
+        "entry",
+        "initialized",
+        "first_send",
+        "data_done",
+        "notify_done",
+        "first_reduce",
+        "reduce_done",
+        "c_end",
+        "exit"
+      ],
+      "points_unit": "us relative to the earliest AIV entry on this rank",
+      "work": [
+        "send_submit",
+        "queue_service",
+        "mte_drain",
+        "reduce_call"
+      ],
+      "work_unit": "us cumulative scalar call duration",
+      "lanes": [
+        {
+          "worker": 0,
+          "points_us": [
+            0.123,
+            88.53,
+            101.68,
+            795.549,
+            834.224,
+            null,
+            null,
+            1071.892,
+            1071.913
+          ],
+          "work_us": [
+            57.227,
+            3.664,
+            16.757,
+            0.0
+          ]
+        },
+        {
+          "worker": 1,
+          "points_us": [
+            0.151,
+            95.637,
+            103.654,
+            785.761,
+            818.703,
+            null,
+            null,
+            null,
+            1074.096
+          ],
+          "work_us": [
+            53.596,
+            3.552,
+            16.759,
+            0.0
+          ]
+        },
+        {
+          "worker": 2,
+          "points_us": [
+            0.06,
+            95.78,
+            103.88,
+            789.955,
+            819.35,
+            null,
+            null,
+            null,
+            1075.844
+          ],
+          "work_us": [
+            56.34,
+            3.746,
+            16.65,
+            0.0
+          ]
+        },
+        {
+          "worker": 3,
+          "points_us": [
+            0.24,
+            98.17,
+            106.175,
+            797.545,
+            815.846,
+            null,
+            null,
+            null,
+            1076.122
+          ],
+          "work_us": [
+            57.332,
+            3.504,
+            16.096,
+            0.0
+          ]
+        },
+        {
+          "worker": 4,
+          "points_us": [
+            0.212,
+            99.975,
+            107.964,
+            779.442,
+            816.864,
+            null,
+            null,
+            null,
+            1072.746
+          ],
+          "work_us": [
+            54.279,
+            3.545,
+            16.612,
+            0.0
+          ]
+        },
+        {
+          "worker": 5,
+          "points_us": [
+            0.287,
+            99.762,
+            107.633,
+            786.969,
+            819.658,
+            null,
+            null,
+            null,
+            1074.937
+          ],
+          "work_us": [
+            59.475,
+            3.138,
+            16.203,
+            0.0
+          ]
+        },
+        {
+          "worker": 6,
+          "points_us": [
+            0.096,
+            84.941,
+            95.936,
+            785.872,
+            818.978,
+            null,
+            null,
+            null,
+            1075.659
+          ],
+          "work_us": [
+            59.503,
+            3.49,
+            17.304,
+            0.0
+          ]
+        },
+        {
+          "worker": 7,
+          "points_us": [
+            0.179,
+            87.243,
+            96.231,
+            787.426,
+            820.768,
+            null,
+            null,
+            null,
+            1072.655
+          ],
+          "work_us": [
+            57.067,
+            3.679,
+            16.896,
+            0.0
+          ]
+        },
+        {
+          "worker": 8,
+          "points_us": [
+            0.002,
+            67.703,
+            null,
+            null,
+            null,
+            919.256,
+            1062.641,
+            null,
+            1072.499
+          ],
+          "work_us": [
+            0.0,
+            0.0,
+            0.0,
+            77.188
+          ]
+        },
+        {
+          "worker": 9,
+          "points_us": [
+            0.002,
+            79.248,
+            null,
+            null,
+            null,
+            919.181,
+            1062.829,
+            null,
+            1072.545
+          ],
+          "work_us": [
+            0.0,
+            0.0,
+            0.0,
+            77.276
+          ]
+        },
+        {
+          "worker": 10,
+          "points_us": [
+            0.003,
+            70.661,
+            null,
+            null,
+            null,
+            919.039,
+            1063.114,
+            null,
+            1072.64
+          ],
+          "work_us": [
+            0.0,
+            0.0,
+            0.0,
+            76.415
+          ]
+        },
+        {
+          "worker": 11,
+          "points_us": [
+            0.003,
+            69.857,
+            null,
+            null,
+            null,
+            919.127,
+            1064.086,
+            null,
+            1073.605
+          ],
+          "work_us": [
+            0.0,
+            0.0,
+            0.0,
+            77.663
+          ]
+        },
+        {
+          "worker": 12,
+          "points_us": [
+            0.0,
+            78.689,
+            null,
+            null,
+            null,
+            919.089,
+            1064.355,
+            null,
+            1074.322
+          ],
+          "work_us": [
+            0.0,
+            0.0,
+            0.0,
+            77.748
+          ]
+        },
+        {
+          "worker": 13,
+          "points_us": [
+            0.0,
+            78.727,
+            null,
+            null,
+            null,
+            918.868,
+            1064.303,
+            null,
+            1074.156
+          ],
+          "work_us": [
+            0.0,
+            0.0,
+            0.0,
+            77.568
+          ]
+        },
+        {
+          "worker": 14,
+          "points_us": [
+            0.002,
+            80.663,
+            null,
+            null,
+            null,
+            919.284,
+            1064.49,
+            null,
+            1074.399
+          ],
+          "work_us": [
+            0.0,
+            0.0,
+            0.0,
+            77.654
+          ]
+        },
+        {
+          "worker": 15,
+          "points_us": [
+            0.002,
+            81.059,
+            null,
+            null,
+            null,
+            918.957,
+            1064.445,
+            null,
+            1074.289
+          ],
+          "work_us": [
+            0.0,
+            0.0,
+            0.0,
+            77.088
+          ]
+        }
+      ]
+    }
+  },
+  "limitations": [
+    "Preloaded Mock D/G C-only fixture; no concurrent GMM or dynamic ring refill.",
+    "No shared rank clock: the primary metric is not a cross-rank wall-clock span.",
+    "Stage statistics aggregate per-AIV samples; overlapping phases and medians are not additive.",
+    "Unattributed Send time is outside the three measured call families; it is not measured NIC time.",
+    "Pipeline ratios may overlap; scalar includes control and polling.",
+    "Baseline and trace use separate 50/10-sample windows and profiler settings; their difference is not isolated observer overhead.",
+    "The e629650 comparison ran on .62/.63; f874482 ran on .59/.61. This is not a matched-host A/B experiment or per-change ablation."
+  ],
+  "artifacts": {
+    "baseline": {
+      "kernel_bytes": 61200,
+      "kernel_sha256": "ddc59e2f93fd517e33fc8f3b7491aa31ae7d65e662002537cd9f0e2f908a544d",
+      "host_bytes": 82008,
+      "host_sha256": "716c196e8154c187aef0e70b08e2e330ac716abc5a000a8c28fe4753e3638b4b"
+    },
+    "trace": {
+      "kernel_bytes": 65712,
+      "kernel_sha256": "a70327f9effddc37fab6563a0f878cf45963c8df0d06f8b42d230aa91721c27f",
+      "host_bytes": 82360,
+      "host_sha256": "1c2e4c98afe8bee9a9e5f847f6a8364fbb1db7b97437df54d9103e026a14a749"
+    },
+    "tilexr_library_sha256": "ce5567f8e3d117a7b443095f49a37917ebcc0450d4ceb094c0afed3b6619104b"
+  },
+  "descriptive_previous_run_comparison": {
+    "previous_revision": "e62965095c58f77f7922f2ac360677d163002999",
+    "previous_hosts": [
+      "7.248.102.62",
+      "7.248.102.63"
+    ],
+    "previous_baseline_median_us": 1595.223,
+    "observed_median_lower_pct": 32.55723494458142,
+    "controlled_code_speedup": false
+  }
+}

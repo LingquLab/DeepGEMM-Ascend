@@ -44,6 +44,19 @@ __aicore__ inline bool batch_metadata(const RunConfig& run) {
     return (run.flags & kFlagBatchMetadata) != 0u;
 }
 
+// All ranks must agree. Use 4-row expert-wave Ready batches (batch_rows = 4) instead of 16,
+// letting T=128 send 2-expert waves (e0..e1 -> e2..e3 -> e4..e5) across all peers first.
+inline constexpr uint32_t kFlagSmallBatch4 = 1u << 5;
+__aicore__ inline bool small_batch4(const RunConfig& run) {
+    return (run.flags & kFlagSmallBatch4) != 0u;
+}
+__aicore__ inline uint32_t effective_batch_shift(const RunConfig& run) {
+    return small_batch4(run) ? 2u : 4u;
+}
+__aicore__ inline uint32_t effective_batch_rows(const RunConfig& run) {
+    return small_batch4(run) ? 4u : 16u;
+}
+
 inline constexpr uint64_t kDispatchTileXRFastMagic = 0x4447465751453034ULL;  // "DGFWQE04"
 inline constexpr uint32_t kSimtWarpSize = 32u;
 inline constexpr uint32_t kDispatchSimtMetaThreads = 512u;

@@ -701,9 +701,9 @@ void vf_probe_arrivals(
     __gm__ uint64_t* counts, __gm__ uint32_t* ready, __gm__ uint32_t* stats,
     uint32_t R, uint32_t L, uint32_t self, uint32_t epoch, uint32_t expert,
     uint32_t first, uint32_t known_total, uint32_t init, uint32_t cap,
-    uint32_t batches, uint32_t selected, uint32_t nseg, bool partial
+    uint32_t batches, uint32_t selected, uint32_t nseg, bool partial, uint32_t batch_shift
 ) {
-    constexpr uint32_t batch_rows = kDefaultPayloadBatchRows;  // DeviceIO::payload_batch_rows
+    const uint32_t batch_rows = 1u << batch_shift;
     constexpr uint32_t kSignalWords = kSignalStrideBytes / sizeof(uint32_t);
     const uint32_t lane = threadIdx.x;
     uint32_t available[2] = {};
@@ -762,10 +762,10 @@ void vf_probe_arrivals(
         uint32_t end = p->arrived;
         if (end < count && end - p->used < kBlockM) {
             const uint32_t seq = p->base + end;
-            const uint32_t batch = seq / batch_rows;
+            const uint32_t batch = seq >> batch_shift;
             const uint64_t slot = static_cast<uint64_t>(r) * batches + batch;
             if (asc_ldcg(ready + slot * kSignalWords) == epoch) {
-                const uint32_t next = (batch + 1u) * batch_rows - p->base;
+                const uint32_t next = ((batch + 1u) << batch_shift) - p->base;
                 end = next < count ? next : count;
                 p->arrived = end;
                 if constexpr (kTrace) seen[group] = 1u;
@@ -1642,9 +1642,21 @@ struct DeviceIO {
             st.epoch_src_addr =
                 run.workspace_base + run.regions.d_send_staging.offset + l.barrier_slots_off +
                 static_cast<uint64_t>(local_id) * kSignalStrideBytes + kCtrlSlotEpochOff;
+            // No barrier_ddr() needed here: build_and_submit issues DSB_DDR before ringing DB.
             DeviceMemOps::store32(reinterpret_cast<__gm__ uint32_t*>(static_cast<uintptr_t>(st.epoch_src_addr)),
                                   run.epoch);
-            DeviceMemOps::barrier_ddr();
+#if DG_DISPATCH_HAS_TILEXR_UDMA
+            // Kick off MTE2 peer_cache prefetch early so it overlaps with init_arrivals & range build.
+            if (num_data_qs * R <= kMaxRanks) {
+                auto* ub_cache_base = ub_at<DispatchTileXRPeerCacheEntry>(kUbFastWqePeerCacheOff);
+                for (uint32_t qi = 0u; qi < num_data_qs; ++qi) {
+                    if ((st.lanes.active & (1u << qi)) && !(st.cached_queues & (1u << qi))) {
+                        data_qs[qi].load_peer_cache_to_ub(ub_cache_base + qi * R, R);
+                        st.cached_queues |= (1u << qi);
+                    }
+                }
+            }
+#endif
         }
         return true;
     }
@@ -1687,14 +1699,15 @@ struct DeviceIO {
                 uint32_t mte_cnt = 0u;
                 uint32_t total_n = 0u;
                 const uint32_t last_mte_peer = lanes.tail[qi];
+                const uint32_t b_rows = effective_batch_rows(run);
+                const uint32_t b_shift = effective_batch_shift(run);
                 while (mte_cnt < max_peers && (lanes.active & (1u << qi))) {
                     const uint32_t pi = lanes.head[qi];
                     const uint32_t row0 = st.peer_sent_rows[pi];
                     const uint32_t rem = st.peer_total_rows[pi] - row0;
-                    const uint32_t n = rem < l.payload_batch_rows ? rem : l.payload_batch_rows;
+                    const uint32_t n = rem < b_rows ? rem : b_rows;
                     const uint32_t peer = st.peer_rank[pi];
-                    const uint32_t batch = l.payload_batch_rows == kDefaultPayloadBatchRows
-                        ? row0 / kDefaultPayloadBatchRows : row0 / l.payload_batch_rows;
+                    const uint32_t batch = row0 >> b_shift;
                     ready_addrs[mte_cnt] = st.peer_active_off[pi] + inbox_chunk_ready_rel_off(l, r, batch);
                     ready_peers[mte_cnt] = peer;
                     ready_batches[mte_cnt] = batch;
@@ -1765,14 +1778,15 @@ struct DeviceIO {
             // NIC SQ fences), then emit all Ready WQEs as a tail burst (STRONG_ORDER|FENCE on the
             // first and last Ready, COMPLETION only on the final BB of the batch).
             uint32_t nr = 0u, jobs = 0u, data_meta_bbs = 0u, ready_bbs = 0u, total_rows_staged = 0u;
+            const uint32_t b_rows = effective_batch_rows(run);
+            const uint32_t b_shift = effective_batch_shift(run);
             const uint32_t last_peer = lanes.tail[qi];
             for (;;) {
                 const uint32_t pi = lanes.head[qi];
                 const uint32_t rem_peer = st.peer_total_rows[pi] - st.peer_sent_rows[pi];
                 const uint32_t row0 = st.peer_sent_rows[pi];
-                const uint32_t batch_id = l.payload_batch_rows == kDefaultPayloadBatchRows
-                    ? row0 / kDefaultPayloadBatchRows : row0 / l.payload_batch_rows;
-                const uint32_t batch_cap = payload_batch_remaining(row0, batch_id, l.payload_batch_rows);
+                const uint32_t batch_id = row0 >> b_shift;
+                const uint32_t batch_cap = payload_batch_remaining(row0, batch_id, b_rows);
                 const uint32_t batch_rem = rem_peer < batch_cap ? rem_peer : batch_cap;
 
                 const uint32_t used_bb = data_meta_bbs + ready_bbs;
@@ -1802,7 +1816,7 @@ struct DeviceIO {
                 rg->job_end = jobs;
                 rg->ready = is_batch_end ? 1u : 0u;
                 rg->flags = 0u;
-                rg->meta_rows = batched && is_batch_end ? row0 + n - batch_id * l.payload_batch_rows : 0u;
+                rg->meta_rows = batched && is_batch_end ? row0 + n - (batch_id << b_shift) : 0u;
                 data_meta_bbs += dm_bb;
                 if (is_batch_end) ++ready_bbs;
                 total_rows_staged += n;
@@ -1874,7 +1888,7 @@ struct DeviceIO {
                     for (uint32_t i = 0u; i < nr; ++i) {
                         if (ub_ranges[i].ready != 0u) {
                             trace.record(TraceEvent::kSendReadyIssue, issued, issued,
-                                         ub_ranges[i].peer, ub_ranges[i].row_begin / l.payload_batch_rows,
+                                         ub_ranges[i].peer, ub_ranges[i].row_begin >> b_shift,
                                          qi, kTraceSideSend);
                         }
                     }
@@ -2040,7 +2054,7 @@ struct DeviceIO {
             reinterpret_cast<__gm__ uint32_t*>(static_cast<uintptr_t>(run.expert_recv_stats)),
             run.shape.num_ranks, run.shape.local_experts(), run.shape.rank, run.epoch, e,
             first, total, static_cast<uint32_t>(init), l.recv_slot_cap, l.max_batches_per_src,
-            block.rows, block.segments, partial);
+            block.rows, block.segments, partial, effective_batch_shift(run));
         pipe_fence<PIPE_V, PIPE_S>(5u);
         arrival_segments = result->segments;
         const uint32_t rows = result->valid;
@@ -2106,7 +2120,7 @@ struct DeviceIO {
         for (uint32_t group = 0u; group < 2u; ++group) {
             for (uint32_t mask = masks[group]; mask; mask &= mask - 1u) {
                 const uint32_t src = group * kSimtWarpSize + __builtin_ctz(mask);
-                const uint32_t batch = (state[src].base + state[src].arrived - 1u) / l.payload_batch_rows;
+                const uint32_t batch = (state[src].base + state[src].arrived - 1u) >> effective_batch_shift(run);
                 for (uint32_t n = masks[kProbeMasks + src]; n; --n)
                     trace.record(TraceEvent::kRecvProgress, observed, observed, e, src, batch + 1u - n, kTraceSideRecv);
             }

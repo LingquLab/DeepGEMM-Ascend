@@ -1144,8 +1144,9 @@ private:
                     pb.remote_rows -= n;
                     continue;
                 }
-                const uint32_t last = (seg.payload_row + n - 1u) / layout_.payload_batch_rows;
-                for (uint32_t batch = seg.payload_row / layout_.payload_batch_rows; batch <= last; ++batch)
+                const uint32_t b_rows = effective_batch_rows(run_);
+                const uint32_t last = (seg.payload_row + n - 1u) / b_rows;
+                for (uint32_t batch = seg.payload_row / b_rows; batch <= last; ++batch)
                     trace_.record(TraceEvent::kRecvBlockBatch, observed, observed, pb.b, seg.src, batch, kTraceSideRecv);
             }
         }

@@ -588,7 +588,7 @@ struct TileXRDomainState {
                 peer_urma_base[peer] = rm.addr + kPayloadOff;
             } else {
                 const uint32_t w = peer % N_D;
-                const uint32_t qp_slot = shared_qp_slot(w);
+                const uint32_t qp_slot = shared_qp_slot((w + rank) % N_D);
                 const auto& rm = remote_table[static_cast<size_t>(peer) * info.count + world + qp_slot];
                 if (!fill_cache_entry(rm, h_net_cache[static_cast<size_t>(w) * kMaxRanks + peer], 0u)) {
                     std::fprintf(stderr, "[rank %u] Missing Network WRITE resource for peer %u slot %u (qp_slot %u)\n",
@@ -616,7 +616,7 @@ struct TileXRDomainState {
             const bool same_node = (peer / 8u == rank / 8u);
             if (same_node && !intra_node_urma) continue;
             const uint32_t w = peer % N_D;
-            const uint32_t qp_slot = shared_qp_slot(w);
+            const uint32_t qp_slot = shared_qp_slot((w + rank) % N_D);
             auto& c = h_txr_ch[peer];
             c.info = (same_node && intra_node_urma) ? mesh_info : udma_info;
             c.remote_base = peer_urma_base[peer];
@@ -1052,6 +1052,11 @@ int main(int argc, char** argv) {
                              double* ev_us_out, double* skew_us_out = nullptr, bool* missed_out = nullptr) {
         run.epoch = ep;
         run.shape.num_tokens = T_use;
+        if (use_batch_meta && !sentinel_x1 && T_use == 128u) {
+            run.flags |= kFlagSmallBatch4;
+        } else {
+            run.flags &= ~kFlagSmallBatch4;
+        }
         if (T_use == 0u) {
             run.input_x = reinterpret_cast<uint64_t>(d_x);  // F=1 requires non-null input_x
         }

@@ -1,0 +1,1395 @@
+{
+  "case": {
+    "hosts": [
+      "7.248.102.61",
+      "7.248.102.62"
+    ],
+    "world": 16,
+    "tokens_per_rank": 256,
+    "hidden": 5120,
+    "topk": 6,
+    "dtype": "BF16",
+    "aivs": 16,
+    "send_aivs": 8,
+    "reduce_aivs": 8,
+    "shared": 0,
+    "rms": false,
+    "cross_host": "URMA Z direct",
+    "same_host": "MTE"
+  },
+  "all_launchers_exit_code": 0,
+  "cleanup_errors": [],
+  "owned_native_pids_remaining": [],
+  "metric": "msprof named kernel Task Duration(us); maximum over 16 ranks at each iteration; nearest-rank P95",
+  "evidence": {
+    "date_utc": "2026-12-20",
+    "status": "PASS",
+    "kind": "Selected numeric CrossZone evidence; not raw profiler export",
+    "task_id": "combine-pod3-29637e1-profile-20261220",
+    "iteration": 1,
+    "event_id": "green-f045e186f705484da7c8b5ada03b1318",
+    "revision": "29637e1ede7603d8071837ef9b5969e3b26c03c1",
+    "script_revision": "8ea9126706ed2c4e8bba155430a4d3949e1da812",
+    "entry": "combine_pod3_29637e1_wait_profile.py",
+    "prepare_task_id": "combine-pod3-29637e1-prepare-20261220",
+    "prepare_script_revision": "6b56d0dc407ff599aaa2fc539f7dcac88e7b7fc8"
+  },
+  "deployment": {
+    "source_on_each_host": "/home/cyj/DeepGEMM-Ascend-combine-29637e1ede76-pod3-lf",
+    "archive_eol": "LF",
+    "cann_root": "/usr/local/Ascend/cann-9.2.0",
+    "device_model": "Ascend950DT",
+    "dependencies_installed": false,
+    "selection_utc": "2026-12-20T09:33:30.771336+00:00",
+    "selection_was_idle": true,
+    "per_phase_idle_gate_passed": true
+  },
+  "artifacts": {
+    "baseline": {
+      "kernel_bytes": 103712,
+      "kernel_sha256": "1bcf291f92afe9b750e7bf60382de2239128c4d1e6444b278b99504c8ec2d01e",
+      "host_bytes": 147896,
+      "host_sha256": "dfc10c57f60ea6e269a0efe903ba8ccafeec49072bff81fd17d9164f454a8e56"
+    },
+    "trace": {
+      "kernel_bytes": 96232,
+      "kernel_sha256": "7a832437325e37d7e67a81e832366a6fe52b729ef0123149c68586d6b7745fe1",
+      "host_bytes": 149544,
+      "host_sha256": "7c573e084a01716213e557f92dd6a66ab09b1831ce40671dfe93db617d0816b0"
+    },
+    "tilexr_library_sha256": "ce5567f8e3d117a7b443095f49a37917ebcc0450d4ceb094c0afed3b6619104b",
+    "corresponding_hashes_match_on_both_hosts": true
+  },
+  "checked_rank_rounds": {
+    "correctness": 32,
+    "baseline": 960,
+    "trace": 848
+  },
+  "log_root_on_each_host": "/home/cyj/combine-pod3-29637e1-bs256-profile-82645692835e",
+  "green_summary": "combine-pod3-29637e1-performance-summary.json",
+  "bootstrap": {
+    "master": "7.248.102.61",
+    "domain": 0,
+    "ports": {
+      "correctness": 29882,
+      "baseline": 29883,
+      "trace": 29884
+    }
+  },
+  "baseline": {
+    "iterations": 60,
+    "warmup": 10,
+    "clock_align": 1,
+    "statistics": {
+      "samples": 50,
+      "min_us": 259.614,
+      "mean_us": 372.57948,
+      "median_us": 334.851,
+      "p95_us": 630.613,
+      "max_us": 869.927,
+      "stddev_us": 109.33384106528774
+    },
+    "rank_with_largest_median": 1,
+    "rank_medians_us": [
+      259.797,
+      331.2,
+      330.0795,
+      327.8985,
+      321.325,
+      310.8045,
+      301.0395,
+      292.2015,
+      272.351,
+      274.162,
+      267.567,
+      268.5405,
+      260.797,
+      237.2655,
+      259.0695,
+      244.573
+    ],
+    "profiler": "task-time=on ai-core=off aicpu=off; only named Combine tasks counted"
+  },
+  "clock_alignment": {
+    "enabled": 1,
+    "calibrations_per_rank_per_phase": 1,
+    "default_lead_us": 200000,
+    "bidirectional_ipc_and_release_passed": true,
+    "system_ticks_per_us": 1000,
+    "phases": {
+      "correctness": {
+        "calibration_epoch": 1,
+        "warmup_explicit": 0,
+        "reference_tick": 62609261000000,
+        "release_skew_us": 0.001,
+        "error_halfwidth_max_us": 3.153
+      },
+      "baseline": {
+        "calibration_epoch": 11,
+        "warmup_explicit": 10,
+        "reference_tick": 62639329000000,
+        "release_skew_us": 0.001,
+        "error_halfwidth_max_us": 2.765
+      },
+      "trace": {
+        "calibration_epoch": 4,
+        "warmup_explicit": 3,
+        "reference_tick": 62676794000000,
+        "release_skew_us": 0.001,
+        "error_halfwidth_max_us": 2.838
+      }
+    },
+    "caveat": "Model-reported release/entry differences do not establish nanosecond physical synchronization. Calibration halfwidth and subsequent unmeasured drift remain."
+  },
+  "trace": {
+    "iterations": 53,
+    "warmup": 3,
+    "clock_align": 1,
+    "statistics": {
+      "samples": 50,
+      "min_us": 270.901,
+      "mean_us": 378.65148,
+      "median_us": 348.7395,
+      "p95_us": 627.208,
+      "max_us": 747.633,
+      "stddev_us": 89.41496524279144
+    },
+    "record_bytes": 512,
+    "detail_names": [
+      "peer_init_ticks",
+      "stop_poll_ticks",
+      "local_stop_ticks",
+      "row_metadata_ticks",
+      "slot_scan_ticks",
+      "task_load_store_ticks",
+      "stop_poll_count",
+      "local_stop_count",
+      "row_batches",
+      "slot_scan_count",
+      "task_load_count",
+      "task_store_count",
+      "cq_poll_count",
+      "cq_retired_count",
+      "last_rank_ready_tick",
+      "last_ready_rank"
+    ],
+    "progress_names": [
+      "stop_step",
+      "stop_segment",
+      "stop_ack",
+      "stop_free",
+      "stop_notify",
+      "stop_reduce",
+      "stop_finish",
+      "reduce_stop_ticks",
+      "reduce_local_count",
+      "submitted_blocks",
+      "bypass_blocks",
+      "peak_pending",
+      "nonempty_drains",
+      "last_data_wqe_tick",
+      "last_data_cqe_tick",
+      "last_ack_tick"
+    ],
+    "diagnostic_names": [
+      "config_loaded_tick",
+      "io_built_tick",
+      "peers_done_tick",
+      "first_poll_tick",
+      "last_poll_tick",
+      "inner_polls",
+      "inner_cqes"
+    ],
+    "ready_stamp_bytes": 128,
+    "ready_observation_stride_bytes_per_aiv": 128,
+    "output_bytes_per_rank_epoch": 12288,
+    "checked_aiv_records": 13568,
+    "retained_aiv_records": 12800,
+    "ready_stamps_checked": 13568,
+    "ready_observations_checked": 108544,
+    "rank_with_largest_median": 1,
+    "rank_medians_us": [
+      278.4405,
+      345.9155,
+      340.0325,
+      335.472,
+      330.851,
+      323.1415,
+      317.237,
+      311.025,
+      275.9015,
+      276.537,
+      275.0035,
+      268.6545,
+      271.5905,
+      261.9775,
+      261.566,
+      261.3875
+    ],
+    "profiler": "task-time=on ai-core=on aic-metrics=PipeUtilization aicpu=off; clock kernels excluded",
+    "per_rank_median_span_to_msprof_ratio_range": [
+      0.9842383861673693,
+      0.9888845504991017
+    ],
+    "rank1_stage_us": {
+      "initialize": {
+        "mean": 9.5628925,
+        "median": 9.302,
+        "p95": 14.704
+      },
+      "send_data": {
+        "mean": 166.61319,
+        "median": 166.5345,
+        "p95": 170.482
+      },
+      "send_notify": {
+        "mean": 18.0392225,
+        "median": 18.4225,
+        "p95": 21.857
+      },
+      "send_tail": {
+        "mean": 168.5435125,
+        "median": 143.742,
+        "p95": 331.277
+      },
+      "reduce_ready_gate": {
+        "mean": 303.0169775,
+        "median": 278.0375,
+        "p95": 464.26
+      },
+      "reduce_active": {
+        "mean": 49.25722,
+        "median": 49.274,
+        "p95": 50.356
+      },
+      "reduce_tail": {
+        "mean": 10.4091075,
+        "median": 10.1145,
+        "p95": 11.925
+      },
+      "send_submit_calls": {
+        "mean": 30.45487,
+        "median": 30.43,
+        "p95": 30.763
+      },
+      "queue_service_calls": {
+        "mean": 4.7453675,
+        "median": 4.72,
+        "p95": 5.364
+      },
+      "mte_drain_calls": {
+        "mean": 29.16911,
+        "median": 29.2345,
+        "p95": 31.64
+      },
+      "reduce_calls": {
+        "mean": 4.6061425,
+        "median": 4.626,
+        "p95": 4.664
+      },
+      "send_unattributed": {
+        "mean": 102.2438425,
+        "median": 102.162,
+        "p95": 105.818
+      }
+    },
+    "rank1_detail_us": {
+      "local_stop": {
+        "mean": 0.512855,
+        "median": 0.513,
+        "p95": 0.517,
+        "samples": 400
+      },
+      "peer_init_reduce": {
+        "mean": 0.2525275,
+        "median": 0.244,
+        "p95": 0.305,
+        "samples": 400
+      },
+      "peer_init_send": {
+        "mean": 9.7291775,
+        "median": 9.694,
+        "p95": 10.275,
+        "samples": 400
+      },
+      "row_metadata": {
+        "mean": 10.68648,
+        "median": 10.6165,
+        "p95": 11.628,
+        "samples": 400
+      },
+      "slot_scan": {
+        "mean": 149.7677175,
+        "median": 150.0875,
+        "p95": 152.052,
+        "samples": 400
+      },
+      "stop_poll": {
+        "mean": 51.18237,
+        "median": 51.146,
+        "p95": 53.23,
+        "samples": 400
+      },
+      "task_load_store": {
+        "mean": 0,
+        "median": 0,
+        "p95": 0,
+        "samples": 400
+      }
+    },
+    "rank1_detail_counts": {
+      "cq_poll_count": {
+        "mean": 9.39,
+        "median": 9,
+        "p95": 10,
+        "samples": 400
+      },
+      "cq_retired_count": {
+        "mean": 6,
+        "median": 6,
+        "p95": 6,
+        "samples": 400
+      },
+      "local_stop_count": {
+        "mean": 168,
+        "median": 168,
+        "p95": 168,
+        "samples": 400
+      },
+      "row_batches": {
+        "mean": 12,
+        "median": 12,
+        "p95": 12,
+        "samples": 400
+      },
+      "slot_scan_count": {
+        "mean": 12,
+        "median": 12,
+        "p95": 12,
+        "samples": 400
+      },
+      "stop_poll_count": {
+        "mean": 40.7175,
+        "median": 41,
+        "p95": 42,
+        "samples": 400
+      },
+      "task_load_count": {
+        "mean": 0,
+        "median": 0,
+        "p95": 0,
+        "samples": 400
+      },
+      "task_store_count": {
+        "mean": 0,
+        "median": 0,
+        "p95": 0,
+        "samples": 400
+      }
+    },
+    "rank1_progress_counts_by_role": {
+      "send": {
+        "stop_step": {
+          "mean": 107.3725,
+          "median": 98,
+          "p95": 220,
+          "samples": 400
+        },
+        "stop_segment": {
+          "mean": 24,
+          "median": 24,
+          "p95": 24,
+          "samples": 400
+        },
+        "stop_ack": {
+          "mean": 12,
+          "median": 12,
+          "p95": 12,
+          "samples": 400
+        },
+        "stop_free": {
+          "mean": 1.5,
+          "median": 1.5,
+          "p95": 2,
+          "samples": 400
+        },
+        "stop_notify": {
+          "mean": 4,
+          "median": 4,
+          "p95": 4,
+          "samples": 400
+        },
+        "stop_reduce": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 400
+        },
+        "stop_finish": {
+          "mean": 0.125,
+          "median": 0,
+          "p95": 1,
+          "samples": 400
+        },
+        "reduce_local_count": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 400
+        },
+        "submitted_blocks": {
+          "mean": 12,
+          "median": 12,
+          "p95": 12,
+          "samples": 400
+        },
+        "bypass_blocks": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 400
+        },
+        "peak_pending": {
+          "mean": 6,
+          "median": 6,
+          "p95": 6,
+          "samples": 400
+        },
+        "nonempty_drains": {
+          "mean": 12,
+          "median": 12,
+          "p95": 12,
+          "samples": 400
+        }
+      },
+      "reduce": {
+        "stop_step": {
+          "mean": 106.0075,
+          "median": 93,
+          "p95": 185,
+          "samples": 400
+        },
+        "stop_segment": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 400
+        },
+        "stop_ack": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 400
+        },
+        "stop_free": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 400
+        },
+        "stop_notify": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 400
+        },
+        "stop_reduce": {
+          "mean": 5,
+          "median": 5,
+          "p95": 5,
+          "samples": 400
+        },
+        "stop_finish": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 400
+        },
+        "reduce_local_count": {
+          "mean": 32,
+          "median": 32,
+          "p95": 32,
+          "samples": 400
+        },
+        "submitted_blocks": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 400
+        },
+        "bypass_blocks": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 400
+        },
+        "peak_pending": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 400
+        },
+        "nonempty_drains": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 400
+        }
+      }
+    },
+    "rank1_init_breakdown_us_by_role": {
+      "send": {
+        "entry_to_config_loaded": {
+          "mean": 4.1668675,
+          "median": 4.1505,
+          "p95": 4.337,
+          "samples": 400
+        },
+        "config_to_io_built": {
+          "mean": 0.22975,
+          "median": 0.228,
+          "p95": 0.235,
+          "samples": 400
+        },
+        "io_to_peers_done": {
+          "mean": 9.7316075,
+          "median": 9.696,
+          "p95": 10.277,
+          "samples": 400
+        },
+        "peers_to_initialized": {
+          "mean": 0.0606225,
+          "median": 0.061,
+          "p95": 0.061,
+          "samples": 400
+        }
+      },
+      "reduce": {
+        "entry_to_config_loaded": {
+          "mean": 4.393675,
+          "median": 4.401,
+          "p95": 4.55,
+          "samples": 400
+        },
+        "config_to_io_built": {
+          "mean": 0.227345,
+          "median": 0.227,
+          "p95": 0.228,
+          "samples": 400
+        },
+        "io_to_peers_done": {
+          "mean": 0.25497,
+          "median": 0.247,
+          "p95": 0.307,
+          "samples": 400
+        },
+        "peers_to_initialized": {
+          "mean": 0.0609475,
+          "median": 0.061,
+          "p95": 0.061,
+          "samples": 400
+        }
+      }
+    },
+    "rank1_inner_cq_counts": {
+      "inner_polls": {
+        "mean": 8,
+        "median": 8,
+        "p95": 8,
+        "samples": 400
+      },
+      "inner_cqes": {
+        "mean": 5,
+        "median": 5,
+        "p95": 5,
+        "samples": 400
+      }
+    },
+    "rank1_reduce_stop_us": {
+      "mean": 7.09585,
+      "median": 7.0845,
+      "p95": 7.383,
+      "samples": 400
+    },
+    "rank1_ready_to_first_reduce_us": {
+      "mean": 2.6866625,
+      "median": 2.681,
+      "p95": 3.016,
+      "samples": 400
+    },
+    "rank1_last_ready_observation_counts": {
+      "0": 51,
+      "2": 8,
+      "3": 8,
+      "6": 8,
+      "8": 55,
+      "9": 40,
+      "10": 25,
+      "11": 112,
+      "12": 8,
+      "13": 16,
+      "14": 69
+    },
+    "rank1_send_leaf_mean_us": {
+      "Full Stop / Abort poll": 51.18237,
+      "MTE drain": 29.16911,
+      "Send submission": 30.45487,
+      "Row metadata": 10.68648,
+      "Queue service": 4.7453675,
+      "LocalStop": 0.512855,
+      "SlotTask load/store": 0.0,
+      "Other / observer overhead": 39.8621375
+    },
+    "rank1_milestone_interval_us": {
+      "last_wqe_to_last_cqe": {
+        "mean": 16.5228375,
+        "median": 16.6985,
+        "p95": 18.731,
+        "samples": 400
+      },
+      "last_cqe_to_last_ack": {
+        "mean": 4.2636775,
+        "median": 4.091,
+        "p95": 5.58,
+        "samples": 400
+      },
+      "last_ack_to_data_done": {
+        "mean": 2.29636,
+        "median": 2.168,
+        "p95": 4.261,
+        "samples": 400
+      },
+      "data_done_to_ready_submit": {
+        "mean": 7.8893525,
+        "median": 8.158,
+        "p95": 11.077,
+        "samples": 800
+      },
+      "ready_submit_to_notify_done": {
+        "mean": 10.14987,
+        "median": 10.007,
+        "p95": 12.8,
+        "samples": 800
+      }
+    },
+    "rank1_pipeline_means": {
+      "task_duration_us": 372.30126,
+      "aiv_time_us": 372.03,
+      "aiv_total_cycles": 9786915.18,
+      "aiv_scalar_ratio": 0.93608,
+      "aiv_mte2_ratio": 0.0955,
+      "aiv_mte3_ratio": 0.09102,
+      "aiv_vec_ratio": 0.02418,
+      "aiv_scalar_time_us": 348.83352,
+      "aiv_mte2_time_us": 34.44162,
+      "aiv_mte3_time_us": 32.82952,
+      "aiv_vec_time_us": 8.70574
+    },
+    "representative": {
+      "rank": 1,
+      "epoch": 25,
+      "task_duration_us": 346.951,
+      "point_order": [
+        "entry",
+        "initialized",
+        "first_send",
+        "data_done",
+        "notify_done",
+        "first_reduce",
+        "reduce_done",
+        "c_end",
+        "exit"
+      ],
+      "point_unit": "us relative to earliest AIV entry on this rank in this epoch",
+      "work_order": [
+        "send_submit",
+        "queue_service",
+        "mte_drain",
+        "reduce_call"
+      ],
+      "work_unit": "us cumulative scalar call duration",
+      "lanes": [
+        {
+          "worker": 0,
+          "points_us": [
+            0.153,
+            14.52,
+            23.936,
+            181.033,
+            202.561,
+            null,
+            null,
+            341.224,
+            341.248
+          ],
+          "work_us": [
+            30.343,
+            4.353,
+            28.754,
+            0
+          ]
+        },
+        {
+          "worker": 1,
+          "points_us": [
+            0.061,
+            13.977,
+            21.19,
+            178.515,
+            194.219,
+            null,
+            null,
+            null,
+            341.524
+          ],
+          "work_us": [
+            30.41,
+            5.045,
+            25.32,
+            0
+          ]
+        },
+        {
+          "worker": 2,
+          "points_us": [
+            0.083,
+            13.718,
+            20.911,
+            181.649,
+            195.751,
+            null,
+            null,
+            null,
+            342.226
+          ],
+          "work_us": [
+            30.499,
+            5.169,
+            28.201,
+            0
+          ]
+        },
+        {
+          "worker": 3,
+          "points_us": [
+            0.206,
+            14.73,
+            20.852,
+            178.065,
+            198.333,
+            null,
+            null,
+            null,
+            342.594
+          ],
+          "work_us": [
+            30.41,
+            4.331,
+            28.204,
+            0
+          ]
+        },
+        {
+          "worker": 4,
+          "points_us": [
+            0.183,
+            14.022,
+            21.429,
+            178.784,
+            197.23,
+            null,
+            null,
+            null,
+            342.63
+          ],
+          "work_us": [
+            30.369,
+            4.463,
+            29.426,
+            0
+          ]
+        },
+        {
+          "worker": 5,
+          "points_us": [
+            0.126,
+            14.787,
+            21.302,
+            175.891,
+            196.691,
+            null,
+            null,
+            null,
+            341.768
+          ],
+          "work_us": [
+            30.219,
+            4.91,
+            27.958,
+            0
+          ]
+        },
+        {
+          "worker": 6,
+          "points_us": [
+            0,
+            14.319,
+            21.463,
+            178.133,
+            197.098,
+            null,
+            null,
+            null,
+            342.302
+          ],
+          "work_us": [
+            30.193,
+            4.911,
+            28.858,
+            0
+          ]
+        },
+        {
+          "worker": 7,
+          "points_us": [
+            0.03,
+            13.684,
+            21.579,
+            177.887,
+            195.071,
+            null,
+            null,
+            null,
+            341.694
+          ],
+          "work_us": [
+            30.751,
+            4.607,
+            29.406,
+            0
+          ]
+        },
+        {
+          "worker": 8,
+          "points_us": [
+            0.095,
+            5.104,
+            null,
+            null,
+            null,
+            283.761,
+            332.713,
+            null,
+            342.675
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            4.562
+          ]
+        },
+        {
+          "worker": 9,
+          "points_us": [
+            0.122,
+            5.165,
+            null,
+            null,
+            null,
+            283.794,
+            332.813,
+            null,
+            341.664
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            4.556
+          ]
+        },
+        {
+          "worker": 10,
+          "points_us": [
+            0.257,
+            5.007,
+            null,
+            null,
+            null,
+            283.685,
+            332.901,
+            null,
+            342.869
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            4.554
+          ]
+        },
+        {
+          "worker": 11,
+          "points_us": [
+            0.199,
+            5.204,
+            null,
+            null,
+            null,
+            283.658,
+            333.338,
+            null,
+            341.626
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            4.545
+          ]
+        },
+        {
+          "worker": 12,
+          "points_us": [
+            0.062,
+            5.024,
+            null,
+            null,
+            null,
+            283.736,
+            333.886,
+            null,
+            342.539
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            4.539
+          ]
+        },
+        {
+          "worker": 13,
+          "points_us": [
+            0.031,
+            5.063,
+            null,
+            null,
+            null,
+            283.567,
+            333.78,
+            null,
+            342.236
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            4.561
+          ]
+        },
+        {
+          "worker": 14,
+          "points_us": [
+            0.219,
+            5.229,
+            null,
+            null,
+            null,
+            283.532,
+            333.867,
+            null,
+            342.505
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            4.554
+          ]
+        },
+        {
+          "worker": 15,
+          "points_us": [
+            0.158,
+            5.143,
+            null,
+            null,
+            null,
+            283.616,
+            333.748,
+            null,
+            342.306
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            4.559
+          ]
+        }
+      ]
+    },
+    "entry_skew_summary_us": {
+      "samples": 50,
+      "min": 0.106,
+      "mean": 128.29482,
+      "median": 102.402,
+      "p95": 368.303,
+      "max": 483.26
+    },
+    "entry_skew_after_first_us": {
+      "samples": 49,
+      "min": 72.287,
+      "mean": 130.91091836734694,
+      "median": 104.166,
+      "p95": 368.303,
+      "max": 483.26
+    },
+    "entry_skew_duration_pearson_r": 0.99638103068847,
+    "first_measured_epoch": {
+      "epoch": 4,
+      "entry_skew_us": 0.106,
+      "critical_rank": 4,
+      "critical_duration_us": 270.901,
+      "first_rank": 14,
+      "last_rank": 2
+    },
+    "selected_slow_epochs": [
+      {
+        "epoch": 31,
+        "critical_rank": 3,
+        "critical_duration_us": 747.633,
+        "critical_entry_delay_us": 10.321,
+        "first_rank": 1,
+        "last_rank": 0,
+        "entry_skew_us": 483.26,
+        "late_source_task_duration_us": 256.259,
+        "late_source_ready_us_after_own_entry": 193.157,
+        "late_source_data_done_local_us_range": [
+          182.738,
+          187.617
+        ],
+        "late_source_notify_done_local_us_range": [
+          200.53,
+          203.474
+        ],
+        "late_source_to_critical_ready_submit_corrected_us": 676.417,
+        "first_ready_observation_corrected_us": 690.749,
+        "last_ready_observation_corrected_us": 691.994,
+        "calibration_error_sum_us": 1.245,
+        "critical_send_data_done_local_us_range": [
+          178.544,
+          183.857
+        ],
+        "critical_notify_done_local_us_range": [
+          197.219,
+          203.293
+        ],
+        "critical_first_reduce_local_us_range": [
+          683.272,
+          684.163
+        ],
+        "critical_reduce_done_local_us_range": [
+          732.942,
+          733.408
+        ]
+      },
+      {
+        "epoch": 52,
+        "critical_rank": 1,
+        "critical_duration_us": 681.716,
+        "critical_entry_delay_us": 0.0,
+        "first_rank": 1,
+        "last_rank": 0,
+        "entry_skew_us": 414.99,
+        "late_source_task_duration_us": 257.055,
+        "late_source_ready_us_after_own_entry": 193.584
+      },
+      {
+        "epoch": 20,
+        "critical_rank": 2,
+        "critical_duration_us": 627.208,
+        "critical_entry_delay_us": 2.046,
+        "first_rank": 3,
+        "last_rank": 11,
+        "entry_skew_us": 368.303,
+        "late_source_task_duration_us": 253.169,
+        "late_source_ready_us_after_own_entry": 183.078
+      }
+    ],
+    "late_negative_difference_example": {
+      "epoch": 52,
+      "target_rank": 1,
+      "source_rank": 2,
+      "observation_minus_submit_us": -25.22,
+      "initial_calibration_error_sum_us": 2.428
+    }
+  },
+  "saved_summary_analysis": {
+    "task_id": "combine-29637e1-post-analysis-20261220",
+    "iteration": 1,
+    "event_id": "green-ed186cc888fb4e22bbbdd1bcc1048d57",
+    "script_revision": "4068c3d3ca66ee198ff1da94078af8742a430c11",
+    "read_only": true,
+    "npu_launched": false,
+    "baseline_statistics_recomputed": true,
+    "baseline_critical_rank_counts": {
+      "1": 16,
+      "2": 26,
+      "3": 6,
+      "4": 1,
+      "11": 1
+    },
+    "baseline_maxima_above_us": {
+      "400": 8,
+      "500": 6,
+      "750": 1,
+      "1000": 0
+    },
+    "baseline_top5": [
+      {
+        "epoch": 59,
+        "max_ranks": [
+          1
+        ],
+        "max_us": 869.927,
+        "min_rank_duration_us": 232.141,
+        "ranks_above_500us": 15,
+        "ranks_above_750us": 15
+      },
+      {
+        "epoch": 18,
+        "max_ranks": [
+          1
+        ],
+        "max_us": 692.823,
+        "min_rank_duration_us": 235.268,
+        "ranks_above_500us": 15,
+        "ranks_above_750us": 0
+      },
+      {
+        "epoch": 37,
+        "max_ranks": [
+          1
+        ],
+        "max_us": 630.613,
+        "min_rank_duration_us": 235.447,
+        "ranks_above_500us": 12,
+        "ranks_above_750us": 0
+      },
+      {
+        "epoch": 41,
+        "max_ranks": [
+          1
+        ],
+        "max_us": 593.306,
+        "min_rank_duration_us": 245.001,
+        "ranks_above_500us": 13,
+        "ranks_above_750us": 0
+      },
+      {
+        "epoch": 17,
+        "max_ranks": [
+          1
+        ],
+        "max_us": 537.247,
+        "min_rank_duration_us": 232.262,
+        "ranks_above_500us": 6,
+        "ranks_above_750us": 0
+      }
+    ],
+    "selected_same_host_timings": [
+      {
+        "host": "7.248.102.61",
+        "epoch": 31,
+        "ranks": [
+          {
+            "rank": 0,
+            "barrier_us": 104.971,
+            "submit_us": 105.021,
+            "return_us": 540.292
+          },
+          {
+            "rank": 1,
+            "barrier_us": 0,
+            "submit_us": 0.38,
+            "return_us": 49.39
+          },
+          {
+            "rank": 2,
+            "barrier_us": 9.73,
+            "submit_us": 10.11,
+            "return_us": 49.37
+          },
+          {
+            "rank": 3,
+            "barrier_us": 12.59,
+            "submit_us": 12.65,
+            "return_us": 48.98
+          },
+          {
+            "rank": 4,
+            "barrier_us": 23.44,
+            "submit_us": 23.84,
+            "return_us": 54.511
+          },
+          {
+            "rank": 5,
+            "barrier_us": 32.47,
+            "submit_us": 32.88,
+            "return_us": 61.031
+          },
+          {
+            "rank": 6,
+            "barrier_us": 33.48,
+            "submit_us": 33.51,
+            "return_us": 315.651
+          },
+          {
+            "rank": 7,
+            "barrier_us": 43.53,
+            "submit_us": 43.87,
+            "return_us": 74.291
+          }
+        ]
+      },
+      {
+        "host": "7.248.102.61",
+        "epoch": 52,
+        "ranks": [
+          {
+            "rank": 0,
+            "barrier_us": 69.181,
+            "submit_us": 69.431,
+            "return_us": 463.672
+          },
+          {
+            "rank": 1,
+            "barrier_us": 0,
+            "submit_us": 0.03,
+            "return_us": 39.081
+          },
+          {
+            "rank": 2,
+            "barrier_us": 5.77,
+            "submit_us": 5.83,
+            "return_us": 50.401
+          },
+          {
+            "rank": 3,
+            "barrier_us": 12.35,
+            "submit_us": 12.38,
+            "return_us": 55.301
+          },
+          {
+            "rank": 4,
+            "barrier_us": 16.55,
+            "submit_us": 16.61,
+            "return_us": 59.371
+          },
+          {
+            "rank": 5,
+            "barrier_us": 22.65,
+            "submit_us": 22.68,
+            "return_us": 65.071
+          },
+          {
+            "rank": 6,
+            "barrier_us": 36.621,
+            "submit_us": 36.771,
+            "return_us": 91.921
+          },
+          {
+            "rank": 7,
+            "barrier_us": 37.651,
+            "submit_us": 37.811,
+            "return_us": 78.741
+          }
+        ]
+      },
+      {
+        "host": "7.248.102.62",
+        "epoch": 20,
+        "ranks": [
+          {
+            "rank": 8,
+            "barrier_us": 0,
+            "submit_us": 0.03,
+            "return_us": 259.891
+          },
+          {
+            "rank": 9,
+            "barrier_us": 5.32,
+            "submit_us": 5.35,
+            "return_us": 28.311
+          },
+          {
+            "rank": 10,
+            "barrier_us": 13.32,
+            "submit_us": 13.35,
+            "return_us": 36.771
+          },
+          {
+            "rank": 11,
+            "barrier_us": 19.19,
+            "submit_us": 19.22,
+            "return_us": 343.631
+          },
+          {
+            "rank": 12,
+            "barrier_us": 23.16,
+            "submit_us": 23.19,
+            "return_us": 57.401
+          },
+          {
+            "rank": 13,
+            "barrier_us": 23.88,
+            "submit_us": 23.91,
+            "return_us": 58.601
+          },
+          {
+            "rank": 14,
+            "barrier_us": 28.131,
+            "submit_us": 28.171,
+            "return_us": 123.221
+          },
+          {
+            "rank": 15,
+            "barrier_us": 21.19,
+            "submit_us": 21.22,
+            "return_us": 51.391
+          }
+        ]
+      }
+    ],
+    "host_origin": "Earliest barrier return on the specified host in that epoch; independent of device-clock plot origin."
+  },
+  "descriptive_previous_run_comparison": {
+    "previous_revision": "072162acc8091eacebc7081e7332d9e5f0fbdb29",
+    "previous_hosts": [
+      "7.248.102.59",
+      "7.248.102.61"
+    ],
+    "previous_baseline_median_us": 463.7125,
+    "observed_median_lower_pct": 27.789093457691994,
+    "controlled_code_speedup": false,
+    "differences": "Host pair changed; explicit warmup and one-time clock alignment added; diagnostic sample count and schema changed."
+  },
+  "limitations": [
+    "C-only preloaded Mock D/G fixture; no concurrent GMM, dynamic ring refill, other Shapes or NPU failure injection.",
+    "Idle checks passed before each phase, without a whole-run exclusivity or stable-clock guarantee.",
+    "Previous revision used another host pair and timing protocol; no matched A/B or individual-change ablation.",
+    "Primary metric is maximum kernel Task Duration per epoch, not synchronized wall-clock duration. Clock kernels excluded.",
+    "Only the first measured epoch is time-gated; following Host barriers and launches are not synchronized gates.",
+    "Initial calibration halfwidth is not a bound on later drift or post-call timestamp delay. Negative cross-card differences are not network latencies.",
+    "Host steady-clock times are compared only within the same host; Host and device plot origins differ.",
+    "Long Host launch calls identify a boundary, not the Runtime/OS/device-queue cause of the delay.",
+    "Send/Reduce stages overlap; slot_scan includes nested calls and C6 poll time also contributes to queue_service.",
+    "D1 Send details stop at DataDone; D3 stop-site counts cover the full kernel. Counts are not durations.",
+    "Ready submission and observation timestamps are not direct NIC arrival measurements.",
+    "Correlated AIV records are not independent kernel runs. Pipeline activity metrics overlap.",
+    "Observer exit precedes final record stores; span ratios need not equal one."
+  ]
+}

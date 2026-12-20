@@ -2,7 +2,10 @@
 
 ## 2026-12-20 单次时钟对齐和 S2、I1、C6、N1、D4
 
-本轮基于 `bed02c9`。下方 `072162a` 及更早的 EP16 结果均来自旧版本。本机没有 CANN 和 NPU，本轮没有 A5 编译、设备正确性、时钟误差或性能实测结果。
+本轮实现基于 `bed02c9`，实现提交时本机没有 CANN 和 NPU。随后已对准确提交
+`29637e1` 在 POD3 `.61/.62` 完成两端构建、EP16 正确性、单次时钟对齐和性能测试，
+结果见本文末尾。下方 `072162a` 及更早结果仍只适用于各自版本；时钟估计量不代表
+实际同步精度保证，后续轮次漂移未测量。
 
 - `run_combine.sh cpu` 和 `sanitize` 通过，覆盖公共 ABI、逐项注入 LocalStop、五个池 Abort 和所有 PeerAbort、空任务、尾块和多代复用。Stop 规模为 1、3、8、16、17、32、64、256 rank。使用 TileXR `f7508411` 头文件和单测桩对照 WQE。
 - 立即和延迟 CQ 回放均通过。构造用例中提前回收时待确认块峰值为 4，延迟时可达 16。N1 在目标 2 注入背压，先提交前两个目标，恢复后 8 个目标各收到一次通知。这里的队列深度来自 CPU 模型。
@@ -1060,3 +1063,203 @@ iteration 1. Saved-tail analysis used `8ab3345d8616073a330cc77a4264e2f4cfba2d50`
 entry `combine_072162a_saved_analysis.py`, task `combine-072162a-saved-tail-20261220`,
 iteration 1, without launching NPU work. The C-only fixture, occupancy,
 clock, attribution and untested Shape/failure/concurrency limits remain.
+
+### 29637e1 EP16 with explicit warmup and one-time clock alignment: PASS (2026-12-20)
+
+The exact candidate is `29637e1ede7603d8071837ef9b5969e3b26c03c1`.
+Both local CPU commands `run_combine.sh cpu` and
+`run_combine_distributed.sh cpu` passed, including logical clock exchange and
+five launcher tests. No production code was changed during measurement.
+POD3 `.61/.62` were selected idle because `.59` was busy. Both received the
+complete LF snapshot at `/home/cyj/DeepGEMM-Ascend-combine-29637e1ede76-pod3-lf`.
+Host and device were rebuilt in both modes, including the clock kernels;
+corresponding artifacts match across hosts:
+
+| Mode | Device ELF bytes / SHA256 | Native Host bytes / SHA256 |
+|---|---|---|
+| Plain | 103712 / `1bcf291f92afe9b750e7bf60382de2239128c4d1e6444b278b99504c8ec2d01e` | 147896 / `dfc10c57f60ea6e269a0efe903ba8ccafeec49072bff81fd17d9164f454a8e56` |
+| Trace | 96232 / `7a832437325e37d7e67a81e832366a6fe52b729ef0123149c68586d6b7745fe1` | 149544 / `7c573e084a01716213e557f92dd6a66ab09b1831ce40671dfe93db617d0816b0` |
+
+Hardware remains Ascend950DT / aarch64, CANN 9.2.0, with the installed TileXR
+library hash `ce5567f8e3d117a7b443095f49a37917ebcc0450d4ceb094c0afed3b6619104b`.
+No dependencies were installed. Every phase checked all sixteen devices idle
+before concurrent launch. The case remains EP16, **256 tokens per rank**,
+H5120, TopK6, BF16, eight Send and eight Reduce AIVs, Shared=0, RMS off,
+same-host MTE and cross-host URMA Z direct.
+
+Correctness used two rounds with explicit warmup 0. Plain used
+`--iterations 60 --warmup 10 --clock-align 1`; Trace used
+`--iterations 53 --warmup 3 --clock-align 1`. Every phase passed on all ranks:
+32 correctness, 960 plain and 848 trace rank-rounds. Both launchers exited
+zero each time, with no cleanup error or owned native rank remaining.
+Bidirectional rank-0 IPC mapping, mailbox calibration and deadline release
+passed on this pair. This validates the stated rank-0 calibration exchanges,
+not arbitrary IPC mappings between every pair.
+
+Each rank emitted exactly one accepted `COMBINE_CLOCK` per phase, at epoch
+1, 11 and 4 respectively. Host warmup flags and all epoch counts passed.
+The two clock kernels were excluded by name from Combine task statistics.
+The trace ABI is now 512 B per AIV plus 128 B per target and 128 B of Ready
+observations per AIV at EP16: 12288 B total per rank. All 13568 AIV records,
+13568 target stamps and 108544 per-source Ready observations passed;
+12800 AIV records remained after warmup. Every retained clock/span check and
+all 50 native `COMBINE_START` records matched the merged clock models.
+
+| Statistic | Plain baseline (us), n=50 | Diagnostic trace (us), n=50 |
+|---|---:|---:|
+| Minimum | 259.614 | 270.901 |
+| Mean | 372.57948 | 378.65148 |
+| Median / P50 | 334.851 | 348.7395 |
+| P95, nearest-rank | 630.613 | 627.208 |
+| Maximum | 869.927 | 747.633 |
+| Population standard deviation | 109.334 | 89.415 |
+
+The primary metric remains the per-epoch maximum official Combine Task
+Duration across sixteen ranks, not synchronized wall-clock duration.
+Trace P50 is 13.8885 us (4.148%) higher, across different profiler settings
+and windows; this is not calibrated observer overhead. Per-rank median
+AIV-span/task-duration ratios are 0.984238–0.988885; exit markers precede the
+final record writes. The previous `072162a` plain P50 was 463.7125 us, so the
+new observed value is 27.79% lower. Host pair, explicit warmup and alignment
+conditions also changed. This is not a controlled code-speedup comparison.
+
+Read-only recomputation of all 800 saved plain samples matches every
+statistic. Eight epoch maxima exceed 400 us, six exceed 500 us, one exceeds
+750 us and none exceeds 1 ms. Epoch 59 is slowest at 869.927 us on rank 1;
+fifteen ranks exceed 750 us, while the shortest rank is 232.141 us. Plain
+and trace are separate runs; do not match their outliers by epoch number.
+
+#### Single release versus subsequent entry skew
+
+The alignment gate executes only before the first measured epoch. The
+model-reported release skew is 0.001 us in every phase, while maximum initial
+RTT-derived error halfwidth is 3.153 us for correctness, 2.765 us for plain
+and 2.838 us for Trace. These quantities do not demonstrate nanosecond physical
+synchronization. Later oscillator drift is not measured or bounded by that
+initial halfwidth.
+
+The first measured Trace epoch, epoch 4, has model-corrected entry skew
+0.106 us and critical duration 270.901 us. Across all fifty epochs the
+entry-skew median is 102.402 us, mean 128.29482 us, P95 368.303 us and
+maximum 483.260 us. Excluding the first gated epoch, the remaining 49 have
+median 104.166 us and minimum 72.287 us. The one-time gate therefore does
+not synchronize subsequent Host launches. Across fifty paired Trace epochs,
+entry skew and critical Task Duration have Pearson r=0.996381. Correlation
+alone is not a root-cause proof; the targeted Host evidence below narrows
+the observed boundary.
+
+| Trace epoch | Critical rank / duration (us) | Latest entrant | Entry skew (us) | Late source's own duration (us) |
+|---|---|---:|---:|---:|
+| 31 | rank 3 / 747.633 | rank 0 | 483.260 | 256.259 |
+| 52 | rank 1 / 681.716 | rank 0 | 414.990 | 257.055 |
+| 20 | rank 2 / 627.208 | rank 11 | 368.303 | 253.169 |
+
+In epoch 31, using the earliest corrected device entry (rank 1) as origin,
+rank 3 enters at 10.321 us and finishes its local Send notifications by
+213.614 us. Rank 0 enters at 483.260 us. It submits Ready to rank 3 at
+676.417 us, 193.157 us after its own entry. Rank 3 first observes that Ready
+at 690.749 us and begins reducing at 693.593 us. The late source's own
+kernel is short; the earlier-entered rank waits for its readiness. The
+14.332 us corrected submit-to-first-observation difference includes local
+submission/observation timing, calibration error and unmeasured drift;
+it is not a pure network-latency measurement.
+
+Read-only extraction of selected `COMBINE_HOST` lines establishes a slow
+Host launch boundary in these same Trace epochs. Compare Host steady-clock
+values only on the same machine; never align them directly to device ticks:
+
+| Epoch / host | Rank | Barrier return (us) | Launch-call entry (us) | Launch-call return (us) | Call duration (us) |
+|---|---:|---:|---:|---:|---:|
+| 31 / .61 | 0 | 104.971 | 105.021 | 540.292 | 435.271 |
+| 31 / .61 | 1 | 0.000 | 0.380 | 49.390 | 49.010 |
+| 31 / .61 | 3 | 12.590 | 12.650 | 48.980 | 36.330 |
+| 52 / .61 | 0 | 69.181 | 69.431 | 463.672 | 394.241 |
+| 20 / .62 | 11 | 19.190 | 19.220 | 343.631 | 324.411 |
+
+Each host/epoch uses its own earliest barrier return as origin. The API is
+`aclrtLaunchKernelWithHostArgs`. Rank 6 on `.61` also spends 282.141 us in
+that call in epoch 31. The evidence identifies delayed barrier returns and
+long launch calls before late device entries; it does not isolate Runtime,
+OS scheduling or device-queue internals. The measured long tail includes
+collective waiting for late ranks and cannot be assigned entirely to
+transport or Reduce computation.
+
+![29637e1 slow epoch Host and corrected device timelines](../../testing/results/combine-ep16-bs256-6162-29637e1-clock-timeline.svg)
+
+Late cross-card differences also expose the precision limit of one-time
+models: in epoch 52, source 2 to target 1 has observation-minus-submission
+-25.220 us, versus an initial combined halfwidth of 2.428 us. The submit
+stamp follows the call, observation order is sampled, and later drift is
+unmeasured. Preserve the negative value; do not treat it as network latency
+or use it to claim a specific timing fault.
+
+#### Kernel stages and new diagnostics
+
+Rank 1 has the largest diagnostic rank median, 345.9155 us. Role statistics
+use 400 correlated AIV records across fifty epochs; initialization uses 800.
+Send and Reduce intervals overlap and must not be added:
+
+| Rank 1 interval | Mean (us) | Median (us) |
+|---|---:|---:|
+| Initialize, all AIVs | 9.563 | 9.302 |
+| Send initialized to DataDone | 166.613 | 166.535 |
+| DataDone to NotifyDone | 18.039 | 18.423 |
+| NotifyDone to Send exit | 168.544 | 143.742 |
+| Reduce initialized to first reduce call | 303.017 | 278.038 |
+| First reduce call to ReduceDone | 49.257 | 49.274 |
+| ReduceDone to exit | 10.409 | 10.115 |
+
+D4 splits initialization: entry-to-config-loaded means are 4.167 us on Send
+and 4.394 us on Reduce; IO construction about 0.23 us; peer initialization
+9.732 / 0.255 us respectively; final Engine/mark gap about 0.061 us. Summed
+role means are 14.189 us for Send and 4.937 us for Reduce. These are observed
+call intervals, not individual-change speedups.
+
+Mean Send accumulation is full Stop 51.182 us, send calls 30.455 us,
+MTE drain 29.169 us, Row metadata 10.686 us, queue service 4.745 us and
+LocalStop 0.513 us. Full Stop is 30.72% of the mean Send data interval.
+Disjoint leaf calls leave 39.862 us for other control and observer work.
+`slot_scan` averages 149.768 us and contains nested transfer and inner CQ
+service work; never add it to those children. Each Send still uses twelve
+Row batches/probes and zero GM SlotTask accesses. Mean full pre-DataDone
+Stop count is 40.7175; LocalStop count 168. Six data CQEs retire in 9.39 mean
+attempts, including eight inner-loop attempts that retire five CQEs. Pending
+peak is six; twelve blocks submit, twelve nonempty MTE drains occur and
+bypass count is zero in these samples. Pending-capacity/stalled-ring paths
+remain outside this preloaded device fixture.
+
+Mean local completion intervals are last doorbell to last observed CQE
+16.523 us, last CQE to last SendDone 4.264 us, SendDone to DataDone 2.296 us,
+DataDone to each target Ready submission 7.889 us, and submission to NotifyDone
+10.150 us. Last observed Ready to first reduce averages 2.687 us. These are
+progress/observation intervals, not exclusive DMA/NIC times. Mean Reduce
+stop time is 7.096 us and reduce-call accumulation 4.606 us; Vector pipeline
+time is 8.70574 us, so the call value is not standalone compute latency.
+
+Representative rank-1 epoch 25 has official duration 346.951 us. DataDone
+is at 175.891–181.649 us, NotifyDone at 194.219–202.561 us, Reduce begins
+at 283.532–283.794 us and finishes at 332.713–333.886 us; S0 CEnd is at
+341.224 us and the last AIV exits at 342.869 us. Mean pipeline activity
+ratios are Scalar 93.608%, MTE2 9.550%, MTE3 9.102% and Vector 2.418%,
+with overlapping mean times 348.834, 34.44162, 32.82952 and 8.70574 us.
+
+![29637e1 representative AIV stages and call timings](../../testing/results/combine-ep16-bs256-6162-29637e1-stage-timeline.svg)
+
+The [selected numeric evidence](../../testing/results/combine-ep16-bs256-6162-29637e1-20261220.json)
+contains measurement identity, hashes, phase/clock statistics, local milestones
+and the selected same-host submission timings. Full raw artifacts remain on
+both hosts at
+`/home/cyj/combine-pod3-29637e1-bs256-profile-82645692835e/{correctness,baseline,trace}/`.
+Master is `.61`, domain 0, ports 29882/29883/29884. Green retains
+`combine-pod3-29637e1-prepared.json`, `combine-pod3-29637e1-availability.json`,
+`combine-pod3-29637e1-performance-summary.json` and
+`combine-29637e1-post-analysis.json`.
+Preparation used CrossZoneScript `6b56d0dc407ff599aaa2fc539f7dcac88e7b7fc8`.
+Sampling used `8ea9126706ed2c4e8bba155430a4d3949e1da812`, entry
+`combine_pod3_29637e1_wait_profile.py`, task `combine-pod3-29637e1-profile-20261220`,
+iteration 1. Read-only post-analysis used
+`4068c3d3ca66ee198ff1da94078af8742a430c11`, entry
+`combine_29637e1_saved_analysis.py`, task `combine-29637e1-post-analysis-20261220`,
+iteration 1; it launched no NPU work. This C-only fixture still excludes
+concurrent GMM, dynamic refill, other Shapes and device failure injection;
+pre-launch occupancy checks do not prove whole-run exclusivity or clock stability.

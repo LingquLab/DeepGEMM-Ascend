@@ -276,7 +276,7 @@ Reduce Ready 门控中位等待 438.535 us，与 Send 并行；Reduce 阶段 143
 [本轮数值证据](../../docs/testing/results/combine-ep16-bs256-5961-92bb096-20261220.json)
 及[阶段与明细图](../../docs/testing/results/combine-ep16-bs256-5961-92bb096-stage-timeline.svg)。
 
-最新 `072162acc8091eacebc7081e7332d9e5f0fbdb29` 已在 `.59/.61` 重编 Host/device，
+历史 `072162acc8091eacebc7081e7332d9e5f0fbdb29` 已在 `.59/.61` 重编 Host/device，
 通过同一 EP16 BS256 三阶段验证。普通版 50 轮逐轮最大值的 P50 为
 **463.7125 us**、平均 **569.99078 us**、P95 **982.058 us**、最大 **2538.889 us**；
 Trace P50 为 **471.934 us**。全部 16 rank 通过，384 B AIV 记录和每目标
@@ -289,3 +289,29 @@ rank 2 的 Send 阶段平均 194.581 us，完整 Stop 轮询累计 84.228 us；�
 epoch 编号对齐。P50 相比同机上一版观察下降 28.79%，最大值更高，尚无交错 A/B。
 原始路径和口径见[本轮数值证据](../../docs/testing/results/combine-ep16-bs256-5961-072162a-20261220.json)
 及[时间线和本地完成里程碑](../../docs/testing/results/combine-ep16-bs256-5961-072162a-stage-timeline.svg)。
+
+最新 `29637e1ede7603d8071837ef9b5969e3b26c03c1` 已在 `.61/.62` 同步重编
+普通版/Trace 的 Host、设备端和时钟算子，并通过相同 Shape 的 EP16 三阶段测试。
+普通版显式使用 `--iterations 60 --warmup 10 --clock-align 1`，Trace 使用
+`--iterations 53 --warmup 3 --clock-align 1`，两者各保留 50 个逐轮 16 rank
+最大值。正确性使用 2 轮、显式 warmup 0、clock-align 1。全部 16 rank 通过，
+两端正常退出，无本任务残留。
+
+普通版 P50 **334.851 us**、平均 **372.57948 us**、P95 **630.613 us**、最大
+**869.927 us**；Trace P50 **348.7395 us**。两个时钟算子按入口名从统计排除。
+512 B AIV 记录、每目标 128 B 时间戳及逐源 Ready 观测均通过解析校验；EP16
+每 rank 每轮 Trace 输出 12288 B，全部 13568 条 AIV 记录校验，保留 12800 条。
+
+每卡每阶段只校准一次，rank 0 双向 IPC 邮箱交换和定时放行实际通过。Trace
+首个正式 epoch 4 的模型校正入口偏差为 0.106 us，后续 49 轮中位偏差
+104.166 us、最大 483.260 us；单次放行不约束后续 Host 启动。逐轮入口偏差与
+最大耗时相关系数为 0.996381。选定慢轮中较晚进入的源 rank 自身约 253–257 us，
+同轮可见较长的 Host 启动调用，支持启动偏差对 collective 等待的贡献，未确定
+Runtime/OS/设备队列内部原因。Host 时间只能在同一主机比较，初始校准误差不涵盖
+后续漂移，Ready 提交与观测时间差不能直接作为网络时延。
+
+该轮与上一版的机器组合和时钟/预热条件不同，不能据 P50 变化宣称单项代码加速。
+完整产物哈希、命令、统计和范围见
+[本轮验证记录](../../docs/specs/megamoe-pooled/05-combine-validation.md#29637e1-ep16-with-explicit-warmup-and-one-time-clock-alignment-pass-2026-12-20)、
+[数值证据](../../docs/testing/results/combine-ep16-bs256-6162-29637e1-20261220.json)和
+[Host / 校正设备时间线](../../docs/testing/results/combine-ep16-bs256-6162-29637e1-clock-timeline.svg)。

@@ -224,7 +224,10 @@ void vf_build_dispatch_fast_wqes(
         }
         if ((is_meta || is_ready) && lane >= kFastWqeWordsPerBb) continue;
 
-        const uint32_t bb = r->bb_begin + job_in_range * kFastWqeDataBbs - (is_ready && r->meta_rows);
+        const uint32_t ready_bb_off = r->ready >> 16u;
+        const uint32_t bb = (is_ready && ready_bb_off != 0u)
+            ? (ready_bb_off - 1u)
+            : (r->bb_begin + job_in_range * kFastWqeDataBbs - (is_ready && r->meta_rows));
         out[bb * kFastWqeWordsPerBb + lane] = build_fast_wqe_word(
             r, cache + r->peer, job_in_range, lane, head, sq_depth, token_hi,
             hidden, sf_bytes, x_base, sf_base, token_for_sge,

@@ -1551,6 +1551,7 @@ struct DeviceIO {
         bool done = false;
         SendLanes lanes;
         uint32_t cached_queues = 0u;
+        uint32_t wave_sent_mask = 0u;
         uint32_t wqe_buf_idx = 0u;
         uint64_t epoch_src_addr = 0u;
         uint32_t peer_rank[kMaxRanks]{};
@@ -1707,7 +1708,9 @@ struct DeviceIO {
             auto* ub_cache = ub_at<DispatchTileXRPeerCacheEntry>(kUbFastWqePeerCacheOff) + (separate ? qi * R : 0u);
             DispatchQueue& q = data_qs[qi];
             if (q.staged) q.flush();
-            if (q.free_sq_bbs() < kFastWqeMaxBatchBbs || q.free_cq_slots() < 2u) {
+            const uint32_t wave_cap = (st.wave_sent_mask & (1u << qi))
+                ? kFastWqeMaxBatchBbs : kFastWqeWave0BatchBbs;
+            if (q.free_sq_bbs() < wave_cap || q.free_cq_slots() < 2u) {
                 q.poll();
                 if (q.error) return false;
             }
@@ -1727,7 +1730,11 @@ struct DeviceIO {
                 st.cached_queues = (separate ? st.cached_queues : 0u) | (1u << qi);
             }
 
-            uint32_t nr = 0u, jobs = 0u, bb = 0u, total_rows_staged = 0u;
+            // Data+Meta-First / Ready-Tail WQE layout:
+            // Pack all Data + Meta WQEs contiguously at the front of the batch (flag=0, zero mid-batch
+            // NIC SQ fences), then emit all Ready WQEs as a tail burst (STRONG_ORDER|FENCE on the
+            // first and last Ready, COMPLETION only on the final BB of the batch).
+            uint32_t nr = 0u, jobs = 0u, data_meta_bbs = 0u, ready_bbs = 0u, total_rows_staged = 0u;
             const uint32_t last_peer = lanes.tail[qi];
             for (;;) {
                 const uint32_t pi = lanes.head[qi];
@@ -1738,14 +1745,15 @@ struct DeviceIO {
                 const uint32_t batch_cap = payload_batch_remaining(row0, batch_id, l.payload_batch_rows);
                 const uint32_t batch_rem = rem_peer < batch_cap ? rem_peer : batch_cap;
 
-                const uint32_t ub_room_bb = kFastWqeMaxBatchBbs - bb;
-                const uint32_t sq_room_bb = (free_bb > bb) ? (free_bb - bb) : 0u;
+                const uint32_t used_bb = data_meta_bbs + ready_bbs;
+                const uint32_t ub_room_bb = (wave_cap > used_bb) ? (wave_cap - used_bb) : 0u;
+                const uint32_t sq_room_bb = (free_bb > used_bb) ? (free_bb - used_bb) : 0u;
                 const uint32_t room_bb = (ub_room_bb < sq_room_bb) ? ub_room_bb : sq_room_bb;
                 if (nr >= kFastWqeMaxRanges || room_bb < min_bb) break;
                 const uint32_t n = fit_data_rows(room_bb, batch_rem, batched);
                 const bool is_batch_end = (n == batch_rem);
                 const uint32_t data_jobs = (n + kFastWqeRowsPerJob - 1u) / kFastWqeRowsPerJob;
-                const uint32_t needed_bb = data_jobs * kFastWqeDataBbs + (is_batch_end ? trailer : 0u);
+                const uint32_t dm_bb = data_jobs * kFastWqeDataBbs + ((batched && is_batch_end) ? 1u : 0u);
                 const uint32_t peer = st.peer_rank[pi];
                 const uint64_t active_off = st.peer_active_off[pi];
 
@@ -1758,24 +1766,42 @@ struct DeviceIO {
                 rg->peer_slot = peer;
                 rg->row_begin = row0;
                 rg->rows = n;
-                rg->bb_begin = bb;
+                rg->bb_begin = data_meta_bbs;
                 rg->job_begin = jobs;
                 jobs += data_jobs + (is_batch_end ? trailer : 0u);
                 rg->job_end = jobs;
                 rg->ready = is_batch_end ? 1u : 0u;
-                // Keep STRONG_ORDER on every range's Ready WQE, and request only 1 CQE on the
-                // final range of the doorbell batch (completion_span reclaims all BBs in one shot).
-                rg->flags = DispatchQueue::kOrderedFlags;
+                rg->flags = 0u;
                 rg->meta_rows = batched && is_batch_end ? row0 + n - batch_id * l.payload_batch_rows : 0u;
-                bb += needed_bb;
+                data_meta_bbs += dm_bb;
+                if (is_batch_end) ++ready_bbs;
                 total_rows_staged += n;
                 st.peer_sent_rows[pi] += n;
                 if (!is_batch_end) break;
                 lanes.advance(qi, n < rem_peer);
                 if (pi == last_peer) break;
             }
-            if (nr > 0u) ub_ranges[nr - 1u].flags = DispatchQueue::kOrderedCompletionFlags;
+            const uint32_t bb = data_meta_bbs + ready_bbs;
+            if (ready_bbs > 0u) {
+                uint32_t r_idx = 0u;
+                for (uint32_t i = 0u; i < nr; ++i) {
+                    if (ub_ranges[i].ready == 0u) continue;
+                    const uint32_t r_bb = data_meta_bbs + r_idx;
+                    ub_ranges[i].ready = 1u | ((r_bb + 1u) << 16u);
+                    if (r_idx + 1u == ready_bbs) {
+                        ub_ranges[i].flags = DispatchQueue::kOrderedCompletionFlags;
+                    } else if (r_idx == 0u) {
+                        ub_ranges[i].flags = DispatchQueue::kOrderedFlags;
+                    } else {
+                        ub_ranges[i].flags = 0u;
+                    }
+                    ++r_idx;
+                }
+            } else if (nr > 0u) {
+                ub_ranges[nr - 1u].flags = DispatchQueue::kOrderedCompletionFlags;
+            }
             const uint32_t comps = (nr > 0u) ? 1u : 0u;
+            st.wave_sent_mask |= (1u << qi);
 
             {
                 const uint32_t buf_idx = st.wqe_buf_idx;

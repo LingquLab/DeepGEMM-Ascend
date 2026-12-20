@@ -2346,6 +2346,14 @@ void test_fast_wqe_bit_layout_and_channel_abi() {
     CHECK(word(3u, 5u) == pc.remote_base + rg.ready_dst_rel);
     CHECK(word(3u, 6u) == (token_hi | 4u));
     CHECK(word(3u, 7u) == rg.epoch_addr);
+
+    // Data+Meta-First / Ready-Tail relocation: ready upper 16 bits carry (ready_bb + 1).
+    rg.ready = 1u | ((10u + 1u) << 16u);
+    CHECK(word(2u, 0u) == (pc.word0_base | 2ull));  // meta stays at bb 4 -> (254+4)&255 = 2
+    CHECK(word(3u, 0u) == (pc.word0_base | ((head + 10u) & (sq_depth - 1u)) | (uint64_t{rg.flags} << 16u)));
+    CHECK(word(3u, 5u) == pc.remote_base + rg.ready_dst_rel);
+    rg.ready = 1u;
+
     rg.meta_rows = 0u;
     rg.row_begin = 0u;
     rg.job_end = 3u;

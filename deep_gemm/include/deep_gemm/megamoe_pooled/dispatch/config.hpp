@@ -51,7 +51,8 @@ inline constexpr uint32_t kDispatchSimtWqeThreads = 256u;
 inline constexpr uint32_t kDispatchSimtEmitThreads = kBlockM;
 inline constexpr uint32_t kDispatchSimtPeerThreads = kMaxRanks;
 inline constexpr uint32_t kMaxFastExperts = 4096u;
-inline constexpr uint32_t kFastWqeMaxBatchBbs = 64u;
+inline constexpr uint32_t kFastWqeMaxBatchBbs = 128u;
+inline constexpr uint32_t kFastWqeWave0BatchBbs = 36u;
 inline constexpr uint32_t kFastWqeMaxRanges = 32u;
 inline constexpr uint32_t kFastWqeMaxLocalExperts = 16u;
 inline constexpr uint32_t kFastWqeLanesPerJob = 16u;
@@ -196,7 +197,10 @@ DG_DISPATCH_SIMT_CALLEE inline uint64_t build_fast_wqe_word(
     const bool meta = r->meta_rows && r->job_begin + job_in_range + 2u == r->job_end;
     const uint32_t count = (is_ready || meta) ? 1u : kFastWqeSgesPerRow *
         ((row + 1u < r->rows) ? kFastWqeRowsPerJob : 1u);
-    const uint32_t bb = r->bb_begin + job_in_range * kFastWqeDataBbs - (is_ready && r->meta_rows);
+    const uint32_t ready_bb_off = r->ready >> 16u;
+    const uint32_t bb = (is_ready && ready_bb_off != 0u)
+        ? (ready_bb_off - 1u)
+        : (r->bb_begin + job_in_range * kFastWqeDataBbs - (is_ready && r->meta_rows));
     const uint32_t stride = hidden + sf_bytes;
 
     if (lane == 0u) {

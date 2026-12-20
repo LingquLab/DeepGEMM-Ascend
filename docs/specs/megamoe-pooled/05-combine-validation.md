@@ -547,3 +547,17 @@ concurrent GMM production, dynamic ring refill, other Shapes or EP sizes,
 exclusive occupancy throughout the measurement, network bandwidth or a
 performance optimization. No production kernel or synchronization change was
 made for this analysis.
+
+### Combined scheduling changes after the EP16 baseline (2026-12-20)
+
+The earlier EP16 timings apply to `e629650`. The subsequent combined change
+skips unchanged SlotTask stores, polls up to eight CQEs per queue per step
+and reduces up to four tokens per step after the full Ready gate.
+
+Both `run_combine.sh` and `run_combine_distributed.sh` passed in `cpu` and
+`sanitize` modes. Tests include first-row backpressure, delayed completion,
+empty segments, independent CQ budgets, a 4/4/1 token tail and stops during
+and at the end of a batch. A temporary CPU check using TileXR `f7508411`
+stubs exercised the production poll loop across SQ/CQ wrap, an unavailable
+owner bit and a CQE status error. A5 compilation, EP16 device correctness
+and latency for the combined changes remain unverified.

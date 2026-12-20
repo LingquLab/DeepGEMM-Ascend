@@ -98,7 +98,12 @@ struct DeviceIO {
         publish_pool_error(run, PoolId::kC, static_cast<ErrorCode>(e.code),
             static_cast<ObjectKind>(e.object_kind), e.object_id, e.expected, e.observed);
     }
-    __aicore__ void service() { data.flush(); control.flush(); data.poll(); control.poll(); }
+    __aicore__ void service() {
+        data.flush();
+        control.flush();
+        poll_completions(data);
+        poll_completions(control);
+    }
     __aicore__ uint32_t transport_error() const {
         return configuration_error ? configuration_error : (data.error ? data.error : control.error);
     }

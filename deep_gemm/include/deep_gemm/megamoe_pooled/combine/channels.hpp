@@ -6,6 +6,14 @@
 #include <deep_gemm/megamoe_pooled/combine/config.hpp>
 
 namespace deep_gemm::megamoe_pooled::combine {
+// Give each CQ its own budget so a busy data queue cannot starve Abort.
+inline constexpr uint32_t kCqPollBudget = 8u;
+template <class Queue>
+__aicore__ inline void poll_completions(Queue& queue) {
+    for (uint32_t i = 0; i < kCqPollBudget; ++i)
+        if (!queue.poll_one()) break;
+}
+
 template <class MemOps>
 struct PeerChannels {
     const RunConfig& run;

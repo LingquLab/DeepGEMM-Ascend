@@ -7,6 +7,7 @@
 
 namespace deep_gemm::megamoe_pooled::combine {
 enum class Progress { pending, complete, stopped };
+inline constexpr uint32_t kReduceTokensPerStep = 4u;
 
 template <class IO>
 struct Engine {
@@ -16,7 +17,8 @@ struct Engine {
     PrivateLayout p;
     uint32_t next_token, next_peer, abort_peer = 0, cursor = 0;
     uint32_t hits[(kMaxRanks + 31u) / 32u]{};
-    bool data_done = false, notified = false, releases_done = false, reduced = false, failed = false;
+    bool data_done = false, notified = false, releases_done = false;
+    bool reduce_ready = false, reduced = false, failed = false;
 
     __aicore__ Engine(IO& adapter, uint32_t local_id, uint32_t pool_size)
         : io(adapter), id(local_id), workers(pool_size), g(groups(pool_size)),
@@ -83,7 +85,8 @@ struct Engine {
         }
         if (done != ready) return;
         auto task = io.task(s, id);
-        if (task.generation != ready) {
+        const bool new_generation = task.generation != ready;
+        if (new_generation) {
             const auto block = io.block(s);
             const uint64_t b = uint64_t{ready - 1u} * shape.num_block_slots + s;
             if (block.epoch != io.run.epoch || block.b != b || block.kind > 1u ||
@@ -97,6 +100,7 @@ struct Engine {
             const auto segment = partition(block.valid, block.b, id, g.send);
             task = {ready, segment.begin, segment.end, block.kind, 0u};
         }
+        const uint32_t first_unsent = task.next;
         // A segment has at most M rows. Submit a useful batch while retaining
         // a stop check on every row; backpressure yields to the outer loop.
         while (task.next < task.end && !io.stopped()) {
@@ -122,8 +126,10 @@ struct Engine {
         io.drain_mte();
         if (io.transport_error())
             fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
-        io.set_task(s, id, task);
-        if (!failed && !io.stopped() && task.next == task.end && io.completed(task.completion)) {
+        // A new generation also owns empty segments. Only a successful send
+        // can advance the cursor or its URMA completion sequence thereafter.
+        if (new_generation || task.next != first_unsent) io.set_task(s, id, task);
+        if (!failed && task.next == task.end && io.completed(task.completion) && !io.stopped()) {
             // No Block/Row/Z access is permitted after this publication.
             io.private_store(ack_index, ready);
         }
@@ -173,8 +179,15 @@ struct Engine {
     }
 
     __aicore__ void reduce() {
-        if (reduced || io.load(io.run.regions.route_ready) != io.run.epoch || !all_ready()) return;
-        if (next_token < io.run.shape.num_tokens) {
+        if (reduced) return;
+        // Both gates are monotonic within this Engine's epoch.
+        if (!reduce_ready) {
+            if (io.load(io.run.regions.route_ready) != io.run.epoch || !all_ready()) return;
+            reduce_ready = true;
+        }
+        // The reducer checks stop before every token. Bound the batch so that
+        // even a single-AIV worker returns to queue and abort progress.
+        for (uint32_t i = 0; i < kReduceTokensPerStep && next_token < io.run.shape.num_tokens; ++i) {
             uint32_t ids[kMaxTopk], count = 0;
             const uint32_t mask = io.expect(next_token);
             if (io.run.shape.num_topk < 32u && mask >> io.run.shape.num_topk) {
@@ -195,6 +208,7 @@ struct Engine {
         }
         if (next_token >= io.run.shape.num_tokens) {
             io.finish_reduce();
+            if (io.stopped()) return;
             io.private_store(p.reduce_done + (workers == 1u ? 0u : id - g.send), io.run.epoch);
             reduced = true;
         }
@@ -230,7 +244,7 @@ struct Engine {
                 for (uint32_t j = 0; j < slots && !failed && !io.stopped(); ++j) {
                     const uint32_t s = (cursor + j) % slots;
                     transfer(s);
-                    if (!failed && !io.stopped() && s % g.send == id) release(s);
+                    if (!failed && s % g.send == id && !io.stopped()) release(s);
                 }
                 cursor = (cursor + 1u) % slots;
             } else if (!releases_done) {
@@ -242,7 +256,7 @@ struct Engine {
                 finish_releases();
             }
         }
-        if (!failed && !io.stopped() && (workers == 1u || id >= g.send)) reduce();
+        if (!failed && (workers == 1u || id >= g.send) && !reduced && !io.stopped()) reduce();
         if (id == 0u && !failed && !io.stopped() &&
             io.load(io.run.regions.d_end) == io.run.epoch &&
             all_private(p.notify_done, g.send) && all_private(p.reduce_done, g.reduce) && all_ready()) {

@@ -120,28 +120,28 @@ struct Queue {
         return true;
     }
 
-    // One CQE snapshot per step. No waiting on an unavailable completion, so
-    // the caller can keep progressing other slots and the abort control QP.
-    __aicore__ void poll() {
-        if (!sq || error || tail == committed) return;
+    // Continue the bounded poll only after retiring a valid, available CQE.
+    __aicore__ bool poll_one() {
+        if (!sq || error || tail == committed) return false;
         auto* entry = reinterpret_cast<__gm__ TileXR::UDMACqeCtx*>(
             cq->bufAddr + uint64_t{1u << cq->baseBkShift} * (cq_tail % cq->depth));
         TileXR::UDMACleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(entry), sizeof(*entry));
         const bool previous_owner = ((cq_tail / cq->depth) & 1u) != 0u;
-        if ((entry->owner != 0u) == previous_owner) return;
+        if ((entry->owner != 0u) == previous_owner) return false;
         if (entry->status || entry->substatus) {
             error = (static_cast<uint32_t>(entry->status) << 8) | entry->substatus;
-            return;
+            return false;
         }
         uint32_t delta = 0;
         if (!completion_span(tail, committed, entry->entryIdx, sq->depth, delta) || posted_cq == cq_tail) {
-            error = TileXR::TILEXR_UDMA_STATUS_INVALID; return;
+            error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
         }
         tail += delta;
         retired += delta;
         ++cq_tail;
         TileXR::UDMAPollCQUpdateInfo(cq_tail, tail, cq, sq);
         asc_sync_data_barrier(DSB_DDR);
+        return true;
     }
     __aicore__ bool drained() const { return !error && !staged && tail == head; }
 };

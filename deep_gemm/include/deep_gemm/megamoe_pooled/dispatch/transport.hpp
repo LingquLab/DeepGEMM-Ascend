@@ -235,7 +235,7 @@ void vf_build_dispatch_fast_wqes(
         for (uint32_t s = 0u; s < kFastWqeRowsPerJob; ++s) {
             const uint32_t tok_s = asc_shfl(token, job_base + kFirstAddr + 2u * s);
             if (is_data && row + s < r->rows) {
-                auto* src_sf_p = reinterpret_cast<__gm__ const uint64_t*>(sf_base + uint64_t{tok_s} * sf_bytes);
+                auto* src_sf_p = reinterpret_cast<__gm__ uint64_t*>(sf_base + uint64_t{tok_s} * sf_bytes);
                 auto* dst_sf_p = reinterpret_cast<__gm__ uint64_t*>(
                     sf_src_base + (uint64_t{r->peer} * rows_per_peer + first + s) * sf_bytes);
                 for (uint32_t u = lane; u < sf_u64; u += kFastWqeLanesPerJob) {

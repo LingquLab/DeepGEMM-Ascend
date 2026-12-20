@@ -65,8 +65,9 @@ inline constexpr uint32_t kDispatchSimtEmitThreads = kBlockM;
 inline constexpr uint32_t kDispatchSimtPeerThreads = kMaxRanks;
 inline constexpr uint32_t kMaxFastExperts = 4096u;
 inline constexpr uint32_t kFastWqeMaxBatchBbs = 128u;
-// Two complete 16-row batched ranges (2 * 11 = 22 BBs) with zero partial-range splitting on Wave 0.
-inline constexpr uint32_t kFastWqeWave0BatchBbs = 22u;
+// Four complete 16-row batched ranges (4 * 11 = 44 BBs <= 48) so N_D=16 Wave 0
+// delivers batch 0 of all 4 owned peers in 1 Doorbell without partial-range splits.
+inline constexpr uint32_t kFastWqeWave0BatchBbs = 48u;
 inline constexpr uint32_t kFastWqeMaxRanges = 32u;
 inline constexpr uint32_t kFastWqeMaxLocalExperts = 16u;
 inline constexpr uint32_t kFastWqeLanesPerJob = 16u;
@@ -147,6 +148,19 @@ struct DispatchTileXRChannel {
     uint64_t magic;         // kDispatchTileXRFastMagic
 };
 static_assert(sizeof(DispatchTileXRChannel) == 48u);
+
+// Deterministic per-src_rank cyclic shift of local expert send order [0..L-1].
+// Eliminates e4/e5 tail starvation at T=256/512 by spreading Wave-0/1/2 traffic
+// evenly across all L local experts so all 6 owners copy blocks in parallel.
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t expert_send_shift(uint32_t src_rank, uint32_t L) {
+    if (L <= 2u) return 0u;
+    const uint32_t groups = (L + 1u) / 2u;  // L=6 -> 3 groups of 2: shift in {0, 2, 4}
+    return ((src_rank % groups) * 2u) % L;
+}
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t send_pos_to_expert(uint32_t pos, uint32_t shift, uint32_t L) {
+    const uint32_t e = pos + shift;
+    return e < L ? e : e - L;
+}
 
 // A 1-SGE Data WQE occupies 1 BB (64 B) on TileXR UDMA; 2..4 SGEs occupy 2 BBs (128 B).
 DG_DISPATCH_SIMT_CALLEE constexpr uint32_t fast_wqe_data_bbs(uint32_t rows) {

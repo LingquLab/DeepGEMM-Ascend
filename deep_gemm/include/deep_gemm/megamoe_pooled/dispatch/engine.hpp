@@ -899,8 +899,9 @@ private:
                 sc.src_row_seq = 0u;
                 sc.batch_id = 0u;
                 sc.rows_in_batch = 0u;
+                const uint32_t send_shift = expert_send_shift(run_.shape.rank, L);
                 sc.cur_expert_count =
-                    (L > 0u) ? io_.load_src_expert_count(layout_, sc.peer_rank * L) : 0u;
+                    (L > 0u) ? io_.load_src_expert_count(layout_, sc.peer_rank * L + send_pos_to_expert(0u, send_shift, L)) : 0u;
                 if constexpr (kEnableTrace) {
                     sc.ts.batch_begin = 0ull;
                     sc.ts.backpressure_begin = 0ull;
@@ -908,12 +909,14 @@ private:
                 }
             }
 
+            const uint32_t send_shift = expert_send_shift(run_.shape.rank, L);
             // Advance past empty experts for this peer
             while (sc.e_local < L && sc.row_in_expert >= sc.cur_expert_count) {
                 ++sc.e_local;
                 sc.row_in_expert = 0u;
                 if (sc.e_local < L) {
-                    sc.cur_expert_count = io_.load_src_expert_count(layout_, sc.peer_rank * L + sc.e_local);
+                    const uint32_t el = send_pos_to_expert(sc.e_local, send_shift, L);
+                    sc.cur_expert_count = io_.load_src_expert_count(layout_, sc.peer_rank * L + el);
                 }
             }
 
@@ -951,8 +954,9 @@ private:
                     ++sc.e_local;
                     sc.row_in_expert = 0u;
                     if (sc.e_local < L) {
+                        const uint32_t el = send_pos_to_expert(sc.e_local, send_shift, L);
                         sc.cur_expert_count =
-                            io_.load_src_expert_count(layout_, sc.peer_rank * L + sc.e_local);
+                            io_.load_src_expert_count(layout_, sc.peer_rank * L + el);
                     }
                 }
                 if (sc.e_local >= L) break;
@@ -963,7 +967,7 @@ private:
                     }
                 }
 
-                const uint32_t e_global = sc.peer_rank * L + sc.e_local;
+                const uint32_t e_global = sc.peer_rank * L + send_pos_to_expert(sc.e_local, send_shift, L);
                 const SrcRouteEntry entry = io_.load_src_route(layout_, e_global, sc.row_in_expert);
                 const uint32_t token = entry.token_topk_idx / run_.shape.num_topk;
                 if (!io_.try_send_peer_payload_row(layout_, sc.peer_rank, token, sc.src_row_seq)) {
@@ -1060,8 +1064,12 @@ private:
     }
 
     __aicore__ uint32_t src_expert_payload_base(uint32_t src_rank, uint32_t e_local) {
+        const uint32_t L = run_.shape.local_experts();
+        const uint32_t shift = expert_send_shift(src_rank, L);
+        const uint32_t target_pos = e_local >= shift ? (e_local - shift) : (e_local + L - shift);
         uint32_t base = 0u;
-        for (uint32_t prev = 0u; prev < e_local; ++prev) {
+        for (uint32_t pos = 0u; pos < target_pos; ++pos) {
+            const uint32_t prev = send_pos_to_expert(pos, shift, L);
             const uint64_t packed = io_.load_local_inbox_count(layout_, src_rank, prev);
             base += epoch_count_value(packed);
         }

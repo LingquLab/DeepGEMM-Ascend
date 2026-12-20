@@ -604,8 +604,12 @@ struct ArrivalHostIO : HostIO {
                 bool ready = epoch_count_epoch(packed) == run.epoch;
                 uint32_t base = 0u;
                 if (ready && r != run.shape.rank && epoch_count_value(packed)) {
-                    for (uint32_t j = 0u; j < e; ++j) {
-                        const auto prev = load_local_inbox_count(l, r, j);
+                    const uint32_t L = run.shape.local_experts();
+                    const uint32_t shift = expert_send_shift(r, L);
+                    const uint32_t target_pos = e >= shift ? (e - shift) : (e + L - shift);
+                    for (uint32_t j = 0u; j < target_pos; ++j) {
+                        const uint32_t prev_el = send_pos_to_expert(j, shift, L);
+                        const auto prev = load_local_inbox_count(l, r, prev_el);
                         ready &= epoch_count_epoch(prev) == run.epoch;
                         base += epoch_count_value(prev);
                     }

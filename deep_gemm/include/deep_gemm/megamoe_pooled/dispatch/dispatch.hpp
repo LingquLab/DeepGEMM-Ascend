@@ -206,8 +206,11 @@ void vf_route_counts(__ubuf__ const UbPeerInfo* peers, __ubuf__ uint8_t* own, __
                 cnt[e] = 0u;
             }
         } else {
+            const uint32_t shift = expert_send_shift(self, L);
             const uint32_t n = lane < L ? cnt[e] : 0u;
-            const uint32_t end = simt::warp_prefix_sum(n, lane);
+            const uint32_t el_pos = lane < L ? send_pos_to_expert(lane, shift, L) : 0u;
+            const uint32_t n_pos = lane < L ? cnt[peer * L + el_pos] : 0u;
+            const uint32_t end = simt::warp_prefix_sum(n_pos, lane);
             if (lane < L && own[e]) {
                 auto* dst = reinterpret_cast<__gm__ uint64_t*>(peers[peer].remote_active_base + count_off);
                 asc_stcg(dst + lane, simt::pack_epoch_count(epoch, n));
@@ -410,12 +413,14 @@ void vf_stage12a_simt(
     constexpr uint32_t kSendFlags = kPeerFlagOwned | kPeerFlagPushPayload;
     if (ub_send_prefix != nullptr && tid < R && L <= kFastWqeMaxLocalExperts &&
         (ub_peers[tid].flags & kSendFlags) == kSendFlags) {
+        const uint32_t shift = expert_send_shift(r, L);
         auto* pref = ub_send_prefix + tid * (L + 1u);
         pref[0] = 0u;
         uint32_t sent = 0u;
-        for (uint32_t el = 0u; el < L; ++el) {
+        for (uint32_t pos = 0u; pos < L; ++pos) {
+            const uint32_t el = send_pos_to_expert(pos, shift, L);
             sent += ub_cnt[tid * L + el];
-            pref[el + 1u] = sent;
+            pref[pos + 1u] = sent;
         }
     }
     asc_threadfence();
@@ -641,6 +646,7 @@ void vf_cache_stage3_tables(
     __gm__ uint32_t* send_counts,
     uint32_t R,
     uint32_t L,
+    uint32_t self_rank,
     uint32_t compute_payload_base
 ) {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
@@ -651,20 +657,24 @@ void vf_cache_stage3_tables(
     asc_syncthreads();
     if (tid >= R || compute_payload_base == 0u) return;
     const uint32_t flags = peers[tid].flags;
+    const uint32_t shift_src = expert_send_shift(tid, L);
     uint32_t running = 0u;
-    for (uint32_t el = 0u; el < L; ++el) {
+    for (uint32_t pos = 0u; pos < L; ++pos) {
+        const uint32_t el = send_pos_to_expert(pos, shift_src, L);
         ub_src_payload_base[tid * L + el] = running;
         auto* pref = ub_exp_prefix + el * (R + 1u) + tid;
         running += pref[1] - pref[0];
     }
     constexpr uint32_t kSendFlags = kPeerFlagOwned | kPeerFlagPushPayload;
     if (send_counts != nullptr && (flags & kSendFlags) == kSendFlags) {
+        const uint32_t shift_self = expert_send_shift(self_rank, L);
         auto* pref = ub_send_prefix + tid * (L + 1u);
         pref[0] = 0u;
         uint32_t sent = 0u;
-        for (uint32_t el = 0u; el < L; ++el) {
+        for (uint32_t pos = 0u; pos < L; ++pos) {
+            const uint32_t el = send_pos_to_expert(pos, shift_self, L);
             sent += asc_ldcg(send_counts + tid * L + el);
-            pref[el + 1u] = sent;
+            pref[pos + 1u] = sent;
         }
     }
 }
@@ -781,14 +791,17 @@ void vf_probe_arrivals(
             // Until count is valid, arrived is the first unresolved prefix entry.
             uint32_t base = p->base;
             if (count && r != self) {
-                uint32_t e = p->arrived;
-                for (; e < expert; ++e) {
-                    const uint64_t prev = asc_ldcg(src + e);
+                const uint32_t shift = expert_send_shift(r, L);
+                const uint32_t target_pos = expert >= shift ? (expert - shift) : (expert + L - shift);
+                uint32_t pos = p->arrived;
+                for (; pos < target_pos; ++pos) {
+                    const uint32_t prev_el = send_pos_to_expert(pos, shift, L);
+                    const uint64_t prev = asc_ldcg(src + prev_el);
                     if (simt::epoch_count_epoch(prev) != epoch) break;
                     base += simt::epoch_count_value(prev);
                 }
-                if (e < expert) {
-                    p->arrived = e;
+                if (pos < target_pos) {
+                    p->arrived = pos;
                     p->base = base;
                     missing = true;
                     continue;
@@ -1652,12 +1665,14 @@ struct DeviceIO {
             if ((pf & kPeerFlagOwned) == 0u || (pf & kPeerFlagPushPayload) == 0u) continue;
 
             if (!send_prefix_ub_ready) {
+                const uint32_t shift = expert_send_shift(r, L);
                 auto* pref = ub_pref + peer * pref_stride;
                 pref[0] = 0u;
                 uint32_t sent = 0u;
-                for (uint32_t el = 0u; el < L; ++el) {
+                for (uint32_t pos = 0u; pos < L; ++pos) {
+                    const uint32_t el = send_pos_to_expert(pos, shift, L);
                     sent += load_src_expert_count(l, peer * L + el);
-                    pref[el + 1u] = sent;
+                    pref[pos + 1u] = sent;
                 }
             }
 
@@ -1895,9 +1910,9 @@ struct DeviceIO {
                 st.peer_sent_rows[pi] += n;
                 if (!is_batch_end) break;
                 lanes.advance(qi, n < rem_peer);
-                // Wave 0 stops after 1 pass over peers for fast TTFB; Wave 1+ packs all remaining
-                // batches up to wave_cap (128 BBs) into a single doorbell so e4/e5 fly out early.
-                if (is_wave0 && pi == last_peer) break;
+                // Complete 1 round over all owned peers per wave (1 batch_id per Doorbell)
+                // so Wave 0/1/2 Ready signals overlap cleanly with RX copies across all 6 experts.
+                if (pi == last_peer) break;
             }
             const uint32_t bb = data_meta_bbs + ready_bbs;
             if (ready_bbs > 0u) {
@@ -1942,7 +1957,7 @@ struct DeviceIO {
                     run.input_x, run.input_x_sf,
                     jobs, q.head, q.sq_depth(), q.local_token_hi, meta, src_base,
                     meta_off - data_off, l.recv_payload_rows_per_src,
-                    sf_src_base, sf_dst_off - data_off);
+                    sf_src_base, sf_dst_off - data_off, expert_send_shift(r, L));
                 notify<PIPE_V, PIPE_MTE3>(PipeEvent<PIPE_V, PIPE_MTE3>{DispatchQueue::kEvFastWqeBase + buf_idx});
                 // Cover VF construction with one RX group, then put the SQ marker
                 // ahead of the rest of the ring so the DB need not wait for those writes.
@@ -2273,7 +2288,7 @@ struct DeviceIO {
             dim3(kDispatchSimtPeerThreads, 1, 1),
             ub_at<uint32_t>(kUbExpPrefixOff), ub_at<uint32_t>(kUbSrcPayloadBaseOff),
             ub_at<uint32_t>(kUbFastWqePeerPrefOff), ub_at<const UbPeerInfo>(kUbPeerTableOff),
-            exp_pref, send_counts, R, L, any_push_payload ? 1u : 0u);
+            exp_pref, send_counts, R, L, run.shape.rank, any_push_payload ? 1u : 0u);
         pipe_fence<PIPE_V, PIPE_S>(5u);
         if (send_counts != nullptr) send_prefix_ub_ready = true;
         stage3_ub_tables_ready = true;

@@ -174,7 +174,8 @@ void vf_build_dispatch_fast_wqes(
     uint32_t sq_depth,
     uint64_t token_hi, __ubuf__ uint64_t* meta, uint64_t src_base, uint64_t dst_delta,
     uint32_t rows_per_peer,
-    uint64_t sf_src_base, uint64_t sf_dst_delta
+    uint64_t sf_src_base, uint64_t sf_dst_delta,
+    uint32_t send_shift
 ) {
     const uint32_t lane = static_cast<uint32_t>(threadIdx.x) % kFastWqeLanesPerJob;
     static_assert(kFastWqeMaxLocalExperts <= kFastWqeLanesPerJob);
@@ -222,8 +223,9 @@ void vf_build_dispatch_fast_wqes(
             const uint32_t sge = (lane - kFirstAddr) >> 1u;
             if (row + sge < r->rows) {
                 const uint32_t mask = (sge == 0u) ? m0 : ((sge == 1u) ? m1 : ((sge == 2u) ? m2 : m3));
-                const uint32_t el = __popc((mask >> job_base) & kJobMask);
-                const uint32_t slot = first + sge - pref[el];
+                const uint32_t pos = __popc((mask >> job_base) & kJobMask);
+                const uint32_t el = send_pos_to_expert(pos, send_shift, local_experts);
+                const uint32_t slot = first + sge - pref[pos];
                 const uint64_t expert = static_cast<uint64_t>(r->peer) * local_experts + el;
                 auto* entry = src_routes + expert * src_slot_cap + slot;
                 token = asc_ldcg(&entry->reserved);
@@ -249,9 +251,10 @@ void vf_build_dispatch_fast_wqes(
         // from immutable route entries, never from the live TopK arrays.
         if (is_meta && lane < prefix_rows) {
             const uint32_t pos = seq + lane;
-            uint32_t el = 0u;
-            while (pref[el + 1u] <= pos) ++el;
-            auto* entry = src_routes + (uint64_t{r->peer} * local_experts + el) * src_slot_cap + pos - pref[el];
+            uint32_t pos_idx = 0u;
+            while (pref[pos_idx + 1u] <= pos) ++pos_idx;
+            const uint32_t el = send_pos_to_expert(pos_idx, send_shift, local_experts);
+            auto* entry = src_routes + (uint64_t{r->peer} * local_experts + el) * src_slot_cap + pos - pref[pos_idx];
             asc_stcg(gm_meta + lane,
                 simt::pack_wire_meta_8b(asc_ldcg(&entry->token_topk_idx), asc_ldcg(&entry->alpha_bits)));
         }
@@ -380,7 +383,7 @@ template <int = 0>
 __simt_vf__ __aicore__ __launch_bounds__(kMtePushMaxBatchRows)
 void vf_route_tokens_scattered(__ubuf__ const uint32_t* pref, __gm__ SrcRouteEntry* routes,
                                __ubuf__ uint32_t* tokens, uint32_t L, uint32_t cap,
-                               uint32_t first, uint32_t rows, __ubuf__ uint64_t* meta) {
+                               uint32_t first, uint32_t rows, __ubuf__ uint64_t* meta, uint32_t send_shift) {
     const uint32_t i = threadIdx.x;
     if (i >= rows) return;
     const uint32_t row = first + i;
@@ -390,7 +393,8 @@ void vf_route_tokens_scattered(__ubuf__ const uint32_t* pref, __gm__ SrcRouteEnt
         if (row >= pref[mid]) lo = mid;
         else hi = mid;
     }
-    auto* entry = routes + static_cast<uint64_t>(lo) * cap + row - pref[lo];
+    const uint32_t el = send_pos_to_expert(lo, send_shift, L);
+    auto* entry = routes + static_cast<uint64_t>(el) * cap + row - pref[lo];
     tokens[i] = asc_ldcg(&entry->reserved);
     if (meta) meta[i] = simt::pack_wire_meta_8b(asc_ldcg(&entry->token_topk_idx), asc_ldcg(&entry->alpha_bits));
 }
@@ -499,12 +503,14 @@ __aicore__ inline void mte_push_peer_rows(
         const uint32_t cur_end = cur_row0 + cur_n;
 
         while (expert + 1u < L && pref[expert + 1u] <= cur_row0) ++expert;
+        const uint32_t send_shift = expert_send_shift(r, L);
         const bool single = cur_end <= pref[expert + 1u];
         const bool batched = batch_metadata(run);
         auto* meta = reinterpret_cast<__ubuf__ uint64_t*>(ub_base + kUbMetaOff) +
                      meta_slot * kDefaultPayloadBatchRows;
         if (single) {
-            const uint64_t offset = static_cast<uint64_t>(expert) * layout.src_slot_cap + cur_row0 - pref[expert];
+            const uint32_t el = send_pos_to_expert(expert, send_shift, L);
+            const uint64_t offset = static_cast<uint64_t>(el) * layout.src_slot_cap + cur_row0 - pref[expert];
             const uint32_t bytes = cur_n * sizeof(SrcRouteEntry);
             copy_gm_to_ub(ub_base + kUbCopyScratchOff, reinterpret_cast<__gm__ uint8_t*>(routes + offset),
                           1u, bytes, bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
@@ -513,7 +519,7 @@ __aicore__ inline void mte_push_peer_rows(
         } else {
             asc_vf_call<vf_route_tokens_scattered<>>(
                 dim3(kMtePushMaxBatchRows, 1, 1), pref, routes, ub_tok, L, layout.src_slot_cap, cur_row0, cur_n,
-                batched ? meta : nullptr);
+                batched ? meta : nullptr, send_shift);
         }
         const bool strides = batched && k_pack == 4u && cur_n > 1u;
         if (strides) asc_vf_call<vf_stride_prefix<>>(dim3(kSimtWarpSize, 1, 1), ub_tok, cur_n);

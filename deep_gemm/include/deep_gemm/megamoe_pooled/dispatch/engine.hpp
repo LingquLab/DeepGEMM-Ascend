@@ -1645,6 +1645,9 @@ private:
                          local_id_, 0u, io_.transport_error());
                     return false;
                 }
+                if constexpr (requires(IO& io) { io.help_copy(layout_); }) {
+                    if (io_.help_copy(layout_)) continue;
+                }
                 io_.backoff();
             }
             if constexpr (kEnableTrace) {

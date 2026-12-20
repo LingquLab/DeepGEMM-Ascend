@@ -252,18 +252,20 @@ void vf_build_dispatch_fast_wqes(
             auto* entry = src_routes + (uint64_t{r->peer} * local_experts + el) * src_slot_cap + pos - pref[el];
             packed[lane] = simt::pack_wire_meta_8b(asc_ldcg(&entry->token_topk_idx), asc_ldcg(&entry->alpha_bits));
         }
-        if ((is_sf || is_meta || is_ready) && lane >= kFastWqeWordsPerBb) continue;
+        const bool is_1bb_data = is_data && (r->rows - row == 1u);
+        if ((is_1bb_data || is_sf || is_meta || is_ready) && lane >= kFastWqeWordsPerBb) continue;
 
+        const uint32_t data_bbs = fast_wqe_data_bbs(r->rows);
         const uint32_t ready_bb_off = r->ready >> 16u;
         uint32_t bb = r->bb_begin + job_in_range * kFastWqeDataBbs;
         if (is_sf) {
-            bb = r->bb_begin + data_jobs * kFastWqeDataBbs;
+            bb = r->bb_begin + data_bbs;
         } else if (is_meta) {
-            bb = r->bb_begin + data_jobs * kFastWqeDataBbs + 1u;
+            bb = r->bb_begin + data_bbs + 1u;
         } else if (is_ready) {
             bb = (ready_bb_off != 0u)
                 ? (ready_bb_off - 1u)
-                : (r->bb_begin + data_jobs * kFastWqeDataBbs + 1u + (r->meta_rows != 0u ? 1u : 0u));
+                : (r->bb_begin + data_bbs + 1u + (r->meta_rows != 0u ? 1u : 0u));
         }
         const uint64_t inbox_row0_base = r->inbox_rel - uint64_t{r->row_begin} * hidden;
         out[bb * kFastWqeWordsPerBb + lane] = build_fast_wqe_word(

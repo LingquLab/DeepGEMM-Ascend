@@ -2320,31 +2320,31 @@ void test_fast_wqe_bit_layout_and_channel_abi() {
     CHECK(w1[6] == (token_hi | H) && w1[7] == x_base + 99ull * H);
     for (uint32_t lane = 8u; lane < 16u; ++lane) CHECK(w1[lane] == 0ull);
 
-    // Job 2: 1-BB packed SF WQE, bb=4, h=258 -> slot=2, owner=0, flags=0
+    // Job 2: 1-BB packed SF WQE, bb=3 (job 1 is 1-SGE = 1 BB!), h=257 -> slot=1, owner=0, flags=0
     uint64_t wsf[8]{};
     for (uint32_t lane = 0u; lane < 8u; ++lane) {
         wsf[lane] = build_fast_wqe_word(&rg, &pc, 2u, lane, head, sq_depth, token_hi, H, sf_b,
                                         x_base, sf_base, 0u, 0u, 0u, sf_src, sf_dst, 5u);
     }
-    CHECK(wsf[0] == (pc.word0_base | 2ull));
+    CHECK(wsf[0] == (pc.word0_base | 1ull));
     CHECK(wsf[1] == pc.word1);
     CHECK(wsf[5] == pc.remote_base + sf_dst);
     CHECK(wsf[6] == (token_hi | (5ull * sf_b)));
     CHECK(wsf[7] == sf_src);
 
-    // Job 3: trailing 1-BB chunk_ready WQE, bb=5, h=259 -> slot=3, owner=0, flags=rg.flags
+    // Job 3: trailing 1-BB chunk_ready WQE, bb=4, h=258 -> slot=2, owner=0, flags=rg.flags
     uint64_t wr[8]{};
     for (uint32_t lane = 0u; lane < 8u; ++lane) {
         wr[lane] = build_fast_wqe_word(&rg, &pc, 3u, lane, head, sq_depth, token_hi, H, sf_b,
                                        x_base, sf_base, 0u, 0u, 0u, sf_src, sf_dst, 5u);
     }
-    CHECK(wr[0] == (pc.word0_base | 3ull | (uint64_t{rg.flags} << 16u)));
+    CHECK(wr[0] == (pc.word0_base | 2ull | (uint64_t{rg.flags} << 16u)));
     CHECK(wr[1] == pc.word1);
     CHECK(wr[5] == pc.remote_base + rg.ready_dst_rel);
     CHECK(wr[6] == (token_hi | sizeof(uint32_t)));
     CHECK(wr[7] == rg.epoch_addr);
 
-    // Batched continuation: job 2 = SF(15 rows), job 3 = Meta(15 rows), job 4 = Ready.
+    // Batched continuation: job 2 = SF(15 rows, bb=3->slot 1), job 3 = Meta(bb=4->slot 2), job 4 = Ready(bb=5->slot 3).
     rg.meta_rows = 15u;
     rg.row_begin = 10u;
     rg.job_end = 5u;
@@ -2353,20 +2353,20 @@ void test_fast_wqe_bit_layout_and_channel_abi() {
                                    x_base, sf_base, 99u, 0x700001000ull, 0x30000ull,
                                    sf_src, sf_dst, 15u);
     };
-    CHECK(word(2u, 0u) == (pc.word0_base | 2ull));
+    CHECK(word(2u, 0u) == (pc.word0_base | 1ull));
     CHECK(word(2u, 6u) == (token_hi | (15ull * sf_b)));
-    CHECK(word(3u, 0u) == (pc.word0_base | 3ull));
+    CHECK(word(3u, 0u) == (pc.word0_base | 2ull));
     CHECK(word(3u, 5u) == pc.remote_base + 0x30000ull);
     CHECK(word(3u, 6u) == (token_hi | 120u));
     CHECK(word(3u, 7u) == 0x700001000ull);
-    CHECK(word(4u, 0u) == (pc.word0_base | 4ull | (uint64_t{rg.flags} << 16u)));
+    CHECK(word(4u, 0u) == (pc.word0_base | 3ull | (uint64_t{rg.flags} << 16u)));
     CHECK(word(4u, 5u) == pc.remote_base + rg.ready_dst_rel);
     CHECK(word(4u, 6u) == (token_hi | 4u));
     CHECK(word(4u, 7u) == rg.epoch_addr);
 
     // Data+SF+Meta-First / Ready-Tail relocation: ready upper 16 bits carry (ready_bb + 1).
     rg.ready = 1u | ((10u + 1u) << 16u);
-    CHECK(word(3u, 0u) == (pc.word0_base | 3ull));
+    CHECK(word(3u, 0u) == (pc.word0_base | 2ull));
     CHECK(word(4u, 0u) == (pc.word0_base | ((head + 10u) & (sq_depth - 1u)) | (uint64_t{rg.flags} << 16u)));
     CHECK(word(4u, 5u) == pc.remote_base + rg.ready_dst_rel);
     rg.ready = 1u;

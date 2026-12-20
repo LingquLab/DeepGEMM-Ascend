@@ -1753,7 +1753,7 @@ struct DeviceIO {
                 const uint32_t n = fit_data_rows(room_bb, batch_rem, batched);
                 const bool is_batch_end = (n == batch_rem);
                 const uint32_t data_jobs = (n + kFastWqeRowsPerJob - 1u) / kFastWqeRowsPerJob;
-                const uint32_t dm_bb = data_jobs * kFastWqeDataBbs + (is_batch_end ? (batched ? 2u : 1u) : 0u);
+                const uint32_t dm_bb = fast_wqe_data_bbs(n) + (is_batch_end ? (batched ? 2u : 1u) : 0u);
                 const uint32_t peer = st.peer_rank[pi];
                 const uint64_t active_off = st.peer_active_off[pi];
 

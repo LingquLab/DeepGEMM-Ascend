@@ -134,6 +134,13 @@ struct DispatchTileXRChannel {
 };
 static_assert(sizeof(DispatchTileXRChannel) == 48u);
 
+// A 1-SGE Data WQE occupies 1 BB (64 B) on TileXR UDMA; 2..4 SGEs occupy 2 BBs (128 B).
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t fast_wqe_data_bbs(uint32_t rows) {
+    const uint32_t full = rows / kFastWqeRowsPerJob;
+    const uint32_t rem = rows % kFastWqeRowsPerJob;
+    return full * kFastWqeDataBbs + (rem == 0u ? 0u : (rem == 1u ? 1u : kFastWqeDataBbs));
+}
+
 // Reserve the entire trailer (SF + optional Meta + Ready) even when SQ pressure forces a partial checkpoint.
 __aicore__ constexpr uint32_t fit_data_rows(uint32_t room, uint32_t remaining, bool batched) {
     const uint32_t trailer = kFastWqeSfBbs + kFastWqeReadyBbs + static_cast<uint32_t>(batched);
@@ -204,16 +211,17 @@ DG_DISPATCH_SIMT_CALLEE inline uint64_t build_fast_wqe_word(
     const uint32_t count = is_data
         ? (rem_rows < kFastWqeRowsPerJob ? rem_rows : kFastWqeRowsPerJob)
         : 1u;
+    const uint32_t data_bbs = fast_wqe_data_bbs(r->rows);
     const uint32_t ready_bb_off = r->ready >> 16u;
     uint32_t bb = r->bb_begin + job_in_range * kFastWqeDataBbs;
     if (is_sf) {
-        bb = r->bb_begin + data_jobs * kFastWqeDataBbs;
+        bb = r->bb_begin + data_bbs;
     } else if (meta) {
-        bb = r->bb_begin + data_jobs * kFastWqeDataBbs + 1u;
+        bb = r->bb_begin + data_bbs + 1u;
     } else if (is_ready) {
         bb = (ready_bb_off != 0u)
             ? (ready_bb_off - 1u)
-            : (r->bb_begin + data_jobs * kFastWqeDataBbs + 1u + (r->meta_rows != 0u ? 1u : 0u));
+            : (r->bb_begin + data_bbs + 1u + (r->meta_rows != 0u ? 1u : 0u));
     }
 
     if (lane == 0u) {

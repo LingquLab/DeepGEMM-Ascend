@@ -112,12 +112,13 @@ distributed fixtures and launcher tests. The new cases cover these paths.
   stamps. A separate CPU check parsed the emitted JSON for worker 6 of
   eight senders at EP16, including its notifications to ranks 6 and 14.
 
-No CANN compiler or visible NPU was available for this revision. A5 compilation,
-event ordering, device correctness and latency remain unmeasured. Rebuild the
-trace kernel and Host together for 384 B per AIV plus 128 B per destination.
-For comparisons with `92bb096` use the same plain EP16 fixture and a separate
-diagnostic run. Collect enough diagnostic epochs to observe slow iterations
-in that run. See the [trace field definitions](../../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#可选阶段诊断构建).
+At implementation time no CANN compiler or visible NPU was available. The
+subsequent exact-commit `072162a` target compilation and EP16 measurements
+are recorded at the end of this document. Trace Host and device were rebuilt
+together for 384 B per AIV plus 128 B per destination. The plain and separate
+diagnostic runs cover the stated fixture; the baseline outlier did not recur
+in the diagnostic sample. Other event/failure cases remain outside that
+measurement. See the [trace field definitions](../../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#可选阶段诊断构建).
 
 ## A4, B1, B2, C2 and D1 combined regression (2026-12-20)
 
@@ -886,3 +887,165 @@ iteration 1. Read-only tail analysis used
 `combine_92bb_saved_analysis.py`, task `combine-92bb-saved-tail-20261220`,
 iteration 1; it launched no NPU. The stated C-only fixture and occupancy,
 concurrency, failure-injection and attribution limits above still apply.
+
+### 072162a target performance and 384 B progress profiling: PASS (2026-12-20)
+
+The exact user-specified candidate is
+`072162acc8091eacebc7081e7332d9e5f0fbdb29`. Both local CPU commands
+`run_combine.sh cpu` and `run_combine_distributed.sh cpu` passed at this HEAD.
+No production code was changed during validation. POD3 `.57`–`.64` passed
+environment checks; `.59/.61` were selected idle, preserving the previous
+host pair. Both received the complete LF snapshot at
+`/home/cyj/DeepGEMM-Ascend-combine-072162acc809-pod3-lf`. Both Host and device
+were rebuilt in each mode; corresponding hashes match across hosts:
+
+| Mode | Device ELF bytes / SHA256 | Native Host bytes / SHA256 |
+|---|---|---|
+| Plain | 61192 / `347993271a2e9c91b891b8f59409af193c806d008c2bc90fd72e973d8aaa10ac` | 82040 / `8e4b6e662e9d595d2954f00be916f9c5a50958cb365ea137b15fb5ee7907d4d5` |
+| Trace | 74368 / `f00c8e7e2ca9154c5df71159593842b0f0c5cd8b638cee335f2d0e3accf8487c` | 148576 / `a935b074a4fce6b44ffb284941d4f88bdc9afdeb1f6707771f24ed657d953007` |
+
+Both hosts used Ascend950DT, CANN 9.2.0 and the previously recorded matching
+TileXR library hash `ce5567f8e3d117a7b443095f49a37917ebcc0450d4ceb094c0afed3b6619104b`.
+No dependencies were installed. The trace buffer contains sixteen 384 B AIV
+records followed by sixteen 128 B target Ready stamps: 8192 B per rank per
+epoch. The parser checks all 16 `detail` and 16 `progress` fields, target
+ownership, submission bounds and data doorbell/CQE/SendDone ordering.
+
+Every phase checked all sixteen devices idle immediately before concurrent
+launch. The case is EP16, **256 tokens per rank**, H5120, TopK6, BF16,
+8 Send + 8 Reduce AIVs, Shared=0, RMS off, same-host MTE and cross-host URMA
+Z direct. Correctness passed 32 rank-rounds; plain profiling passed 960;
+trace profiling passed 208. Every rank passed, every launcher exited zero,
+with no cleanup errors or owned native ranks remaining. All 3328 AIV records
+and 3328 target stamps passed; 2560 AIV records remain after trace warmup.
+
+| Statistic | Plain baseline (us), n=50 | Diagnostic trace (us), n=10 |
+|---|---:|---:|
+| Minimum | 428.396 | 463.993 |
+| Mean | 569.99078 | 476.6743 |
+| Median / P50 | 463.7125 | 471.934 |
+| P95, nearest-rank | 982.058 | 528.016 |
+| Maximum | 2538.889 | 528.016 |
+| Population standard deviation | 318.497 | 17.841 |
+
+The primary metric is the per-epoch maximum of official kernel Task Duration
+across sixteen ranks, not synchronized cross-rank wall time. Plain discards
+10 of 60 tasks per rank; trace discards 3 of 13. Trace P50 is 8.2215 us
+(1.773%) higher, but its mean is lower because it lacks the large baseline
+outlier. Different sample sizes, windows and profiler settings do not isolate
+observer overhead. The 1000-ticks/us conversion passed every retained
+epoch/rank comparison; per-rank median span ratios range 0.989423–0.992059.
+The observer exit timestamp precedes the enlarged final record stores.
+
+Relative to `92bb096` on the same pair, observed plain P50 is 28.79% lower,
+mean 20.54% lower and P95 6.87% lower; the maximum is **87.80% higher**.
+These are separate windows, without interleaved A/B, controlled clocks or
+per-change ablations. They do not establish uniform improvement or an
+individual optimization's speedup.
+
+Read-only recomputation from all 800 saved baseline samples matches every
+statistic. Of 50 epoch maxima, ten exceed 500 us, eight exceed 750 us and one
+exceeds 1 ms. The maximum occurs in epoch 30 on rank 1 at 2538.889 us; fifteen
+ranks exceed 1 ms while the shortest rank duration is 313.154 us. Epochs 20
+and 56 reach 982.608 and 982.058 us. These are multi-rank slowdowns in the same
+logical epochs, without synchronized starts or an established root cause.
+
+Rank 2 has the largest diagnostic rank median, 470.9685 us. Stage summaries
+use 80 correlated role-specific AIV records across ten epochs; initialization
+uses 160 records. Overlapping role intervals must not be added:
+
+| Rank 2 interval | Mean (us) | Median (us) |
+|---|---:|---:|
+| Initialize | 74.674 | 73.831 |
+| Send initialized to DataDone | 194.581 | 193.449 |
+| DataDone to NotifyDone | 33.398 | 33.834 |
+| NotifyDone to Send exit | 158.392 | 157.861 |
+| Reduce initialized to first reduce call | 332.341 | 332.542 |
+| First reduce call to ReduceDone | 52.280 | 52.458 |
+| ReduceDone to exit | 11.659 | 12.333 |
+
+Rank-2 mean Send call accumulation is full Stop/Abort polling 84.228 us,
+Send submission 30.515 us, MTE drain 25.516 us, Row metadata 10.961 us,
+queue service 4.102 us and LocalStop 1.831 us. The measured full poll is
+43.29% of Send data time, versus 54.83% previously. `slot_scan` averages
+146.987 us and includes nested transfer work, but now excludes independent
+Free and pending-retirement checks; it is not directly the old scan interval.
+Do not add it to its children. Disjoint leaf calls leave 37.428 us for other
+control and observer work, not pure NIC latency. Peer initialization remains
+outside this interval: Send 9.482 us, Reduce 0.192 us mean.
+
+Before DataDone, each Send records 12 Row batches and 12 slot probes;
+GM SlotTask loads, stores and their time are all zero. Mean full Stop count
+is 41.2375, versus 82.6625 in the previous capture; LocalStop count stays 168.
+CQ polling is seven attempts and six retired CQEs; CQEs can cover many WQEs.
+The new whole-kernel Send counters average 74.2375 `stop_step`, 24
+`stop_segment`, 12 `stop_ack`, 1.5 `stop_free`, 5.125 `stop_notify` and 0.125
+`stop_finish`. Their full-kernel scope differs from pre-DataDone D1 counters.
+Each Send submits 12 blocks, reaches peak pending 12 and drains nonempty MTE
+12 times. Bypass count is zero in these rank-2 samples: this preloaded fixture
+does not exercise stalled-slot bypass or a 16-entry pending queue at capacity.
+
+Reduce records 32 local checks and five `stop_reduce` checks per worker, plus
+88.2625 mean `stop_step` checks over the full kernel. Its batch/local stop
+time totals 11.632 us mean. The accumulated reduce-call time is now 4.437 us,
+versus 76.914 us previously: the source moved `poll_any_stop` out of
+`Reducer::reduce` into Engine batch/local checks, changing that call boundary.
+This is not a measurement of complete vector-compute latency. Mean reported
+Vector time remains 8.7108 us, versus 8.6978 us previously. The observed
+complete Reduce stage is shorter; attribution needs a separate ablation.
+
+The new rank-local milestone intervals are:
+
+| Rank 2 interval | Mean (us) | Median (us) | Samples |
+|---|---:|---:|---:|
+| Last data doorbell to last observed data CQE | 36.120 | 36.366 | 80 |
+| Last data CQE to last SendDone | 6.515 | 6.369 | 80 |
+| Last SendDone to DataDone | 3.997 | 3.118 | 80 |
+| DataDone to target Ready submission | 17.700 | 17.661 | 160 |
+| Target Ready submission to NotifyDone | 15.698 | 17.015 | 160 |
+
+These are local progress/observation intervals, not pure network latency.
+URMA Ready stamps mean enqueue succeeded; MTE/self stamps mean the write call
+returned. Remote visibility still follows the established transport completion
+conditions. Cross-rank clocks are uncalibrated, so source Ready submission
+cannot be subtracted from another rank's Ready observation.
+
+The slowest retained **trace** epoch is epoch 5 on rank 1, 528.016 us. On that
+rank's local timeline, the last data doorbells occur at 224.699–226.688 us,
+CQ observations at 261.615–266.510 us, SendDone at 268.048–274.268 us,
+DataDone at 270.732–277.222 us and NotifyDone at 297.619–305.995 us. Target
+Ready submissions occur at 280.197–289.797 us. Reduce's last Ready observation
+is at 455.028–455.609 us, first reduce at 458.723–459.248 us and completion
+at 510.875–512.342 us. Thus 152.728 us separates the latest local NotifyDone
+and earliest Reduce call. That interval includes waiting for incoming rank
+readiness; it does not identify which peer or transport caused the wait.
+
+The baseline's 2.539 ms epoch 30 did **not** recur in this separate ten-epoch
+trace. Equal epoch numbers across plain and trace are different executions.
+The captured trace cannot explain that baseline outlier. Across 1280 Reduce
+records, source rank 14 is last observed 1104 times (86.25%); scan-order bias
+still prevents treating this as arrival order or a source-rank bottleneck.
+
+Representative rank-2 epoch 4 has official duration 470.338 us. DataDone is
+at 271.608–286.446 us, NotifyDone at 308.064–315.435 us, Reduce starts at
+398.216–398.674 us and finishes at 450.901–452.104 us. S0 publishes CEnd at
+463.846 us; the last AIV exits at 466.126 us. Mean rank-2 pipeline ratios are
+Scalar 95.82%, MTE2 7.18%, MTE3 6.47% and Vector 1.85%, with overlapping
+mean times 451.182, 33.8349, 30.4581 and 8.7108 us.
+
+![072162a local timeline, completion stamps and detail timings](../../testing/results/combine-ep16-bs256-5961-072162a-stage-timeline.svg)
+
+The [selected numeric evidence](../../testing/results/combine-ep16-bs256-5961-072162a-20261220.json)
+contains hashes, timings, counts, local milestones and baseline tail evidence.
+Raw artifacts stay on both hosts under
+`/home/cyj/combine-pod3-072162a-bs256-profile-aad584a91946/{correctness,baseline,trace}/`.
+Master is `.59`, domain 0, ports 29872/29873/29874. Green retains
+`combine-pod3-072162a-prepared.json`, `combine-pod3-072162a-availability.json`
+and `combine-pod3-072162a-performance-summary.json`.
+Preparation used script `402f457352b5bb72933ea9979ba4546b67f65724`;
+actual sampling used `d236b1b7ea9c3fa1876e4f1a514b3440c41eb04b`, entry
+`combine_pod3_072162a_wait_profile.py`, task `combine-pod3-072162a-profile-20261220`,
+iteration 1. Saved-tail analysis used `8ab3345d8616073a330cc77a4264e2f4cfba2d50`,
+entry `combine_072162a_saved_analysis.py`, task `combine-072162a-saved-tail-20261220`,
+iteration 1, without launching NPU work. The C-only fixture, occupancy,
+clock, attribution and untested Shape/failure/concurrency limits remain.

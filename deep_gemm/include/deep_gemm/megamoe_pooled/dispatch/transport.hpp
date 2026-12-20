@@ -151,11 +151,10 @@ inline constexpr uint32_t kMetaBufBytes = kFastWqeMaxRanges * kDefaultPayloadBat
 inline constexpr uint32_t kUbMetaOff = kUbRowSrcOff - kNumFastWqeBufs * kMetaBufBytes;
 static_assert(kUbDispatchWindowBytes <= UBSizeBytes, "Dispatch UB window exceeds A5 UB capacity");
 
-// 256-thread SIMT VF constructing a batch of 2-Row/4-SGE URMA Fast-WQEs + optional trailing
-// chunk_ready WQE directly in UB (absorbed from 391685e::dispatch_wqe.hpp, generalized to any L <= 16).
 // 256-thread SIMT VF constructing a batch of 4-Row/4-SGE X-Only URMA Fast-WQEs +
-// 1-BB contiguous packed-SF WQE + optional Meta WQE + tail-relocated Ready WQE directly in UB.
-template <int = 0>
+// either 1-BB contiguous packed-SF WQE (kZeroCopySf=false, large BS) or zero-copy 4-Row/4-SGE
+// SF WQE directly from input_x_sf (kZeroCopySf=true, T<=128) + optional Meta + Ready WQE in UB.
+template <bool kZeroCopySf = false>
 __simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtWqeThreads)
 void vf_build_dispatch_fast_wqes(
     __ubuf__ const DispatchFastWqeRange* ranges,
@@ -196,8 +195,9 @@ void vf_build_dispatch_fast_wqes(
         const uint32_t row = job_in_range * kFastWqeRowsPerJob;
         const bool is_data = (job_in_range < data_jobs);
         const bool last = (i + 1u == r->job_end);
-        const bool is_sf = !is_data && (r->ready != 0u) && (job_in_range == data_jobs);
-        const bool is_meta = !is_data && (r->meta_rows != 0u) && (job_in_range == data_jobs + 1u);
+        const bool is_sf = !kZeroCopySf && !is_data && (r->ready != 0u) && (job_in_range == data_jobs);
+        const bool is_meta = !is_data && (r->meta_rows != 0u) &&
+                             (job_in_range == (kZeroCopySf ? data_jobs : (data_jobs + 1u)));
         const bool is_ready = last && (r->ready != 0u);
         const uint32_t sf_rows = r->meta_rows != 0u
             ? r->meta_rows
@@ -233,17 +233,19 @@ void vf_build_dispatch_fast_wqes(
                     simt::pack_wire_meta_8b(asc_ldcg(&entry->token_topk_idx), asc_ldcg(&entry->alpha_bits)));
             }
         }
-        // Coalesced SIMT SF packing into immutable batch_sf_src[peer, seq] (eliminates tiny 128B/160B SGEs).
-        // Keep asc_shfl warp-uniform across both 16-lane jobs sharing a 32-lane warp.
-        #pragma unroll
-        for (uint32_t s = 0u; s < kFastWqeRowsPerJob; ++s) {
-            const uint32_t tok_s = asc_shfl(token, job_base + kFirstAddr + 2u * s);
-            if (is_data && row + s < r->rows) {
-                auto* src_sf_p = reinterpret_cast<__gm__ uint64_t*>(sf_base + uint64_t{tok_s} * sf_bytes);
-                auto* dst_sf_p = reinterpret_cast<__gm__ uint64_t*>(
-                    sf_src_base + (uint64_t{r->peer} * rows_per_peer + first + s) * sf_bytes);
-                for (uint32_t u = lane; u < sf_u64; u += kFastWqeLanesPerJob) {
-                    asc_stcg(dst_sf_p + u, asc_ldcg(src_sf_p + u));
+        if constexpr (!kZeroCopySf) {
+            // Coalesced SIMT SF packing into immutable batch_sf_src[peer, seq] (eliminates tiny 128B/160B SGEs).
+            // Keep asc_shfl warp-uniform across both 16-lane jobs sharing a 32-lane warp.
+            #pragma unroll
+            for (uint32_t s = 0u; s < kFastWqeRowsPerJob; ++s) {
+                const uint32_t tok_s = asc_shfl(token, job_base + kFirstAddr + 2u * s);
+                if (is_data && row + s < r->rows) {
+                    auto* src_sf_p = reinterpret_cast<__gm__ uint64_t*>(sf_base + uint64_t{tok_s} * sf_bytes);
+                    auto* dst_sf_p = reinterpret_cast<__gm__ uint64_t*>(
+                        sf_src_base + (uint64_t{r->peer} * rows_per_peer + first + s) * sf_bytes);
+                    for (uint32_t u = lane; u < sf_u64; u += kFastWqeLanesPerJob) {
+                        asc_stcg(dst_sf_p + u, asc_ldcg(src_sf_p + u));
+                    }
                 }
             }
         }
@@ -266,24 +268,43 @@ void vf_build_dispatch_fast_wqes(
         const uint32_t data_bbs = fast_wqe_data_bbs(r->rows);
         const uint32_t ready_bb_off = r->ready >> 16u;
         uint32_t bb = r->bb_begin + job_in_range * kFastWqeDataBbs;
-        if (is_sf) {
-            bb = r->bb_begin + data_bbs;
-        } else if (is_meta) {
-            bb = r->bb_begin + data_bbs + 1u;
-        } else if (is_ready) {
-            bb = (ready_bb_off != 0u)
-                ? (ready_bb_off - 1u)
-                : (r->bb_begin + data_bbs + 1u + (r->meta_rows != 0u ? 1u : 0u));
+        if constexpr (kZeroCopySf) {
+            if (is_meta) {
+                bb = r->bb_begin + 2u * data_bbs;
+            } else if (is_ready) {
+                bb = (ready_bb_off != 0u)
+                    ? (ready_bb_off - 1u)
+                    : (r->bb_begin + 2u * data_bbs + (r->meta_rows != 0u ? 1u : 0u));
+            }
+        } else {
+            if (is_sf) {
+                bb = r->bb_begin + data_bbs;
+            } else if (is_meta) {
+                bb = r->bb_begin + data_bbs + 1u;
+            } else if (is_ready) {
+                bb = (ready_bb_off != 0u)
+                    ? (ready_bb_off - 1u)
+                    : (r->bb_begin + data_bbs + 1u + (r->meta_rows != 0u ? 1u : 0u));
+            }
         }
         const uint64_t inbox_row0_base = r->inbox_rel - uint64_t{r->row_begin} * hidden;
-        out[bb * kFastWqeWordsPerBb + lane] = build_fast_wqe_word(
+        const uint64_t meta_src_addr = src_base + (uint64_t{r->peer} * rows_per_peer + seq) * sizeof(uint64_t);
+        const uint64_t meta_dst_rel = inbox_row0_base + dst_delta + seq * sizeof(uint64_t);
+        const uint64_t sf_src_addr = sf_src_base + (uint64_t{r->peer} * rows_per_peer + seq) * sf_bytes;
+        const uint64_t sf_dst_rel = inbox_row0_base + sf_dst_delta + uint64_t{kZeroCopySf ? r->row_begin : seq} * sf_bytes;
+        out[bb * kFastWqeWordsPerBb + lane] = build_fast_wqe_word<kZeroCopySf>(
             r, cache + r->peer, job_in_range, lane, head, sq_depth, token_hi,
             hidden, sf_bytes, x_base, sf_base, token,
-            src_base + (uint64_t{r->peer} * rows_per_peer + seq) * sizeof(uint64_t),
-            inbox_row0_base + dst_delta + seq * sizeof(uint64_t),
-            sf_src_base + (uint64_t{r->peer} * rows_per_peer + seq) * sf_bytes,
-            inbox_row0_base + sf_dst_delta + uint64_t{seq} * sf_bytes,
-            sf_rows);
+            meta_src_addr, meta_dst_rel, sf_src_addr, sf_dst_rel, sf_rows, false);
+        if constexpr (kZeroCopySf) {
+            if (is_data) {
+                const uint32_t bb_sf = r->bb_begin + data_bbs + job_in_range * kFastWqeDataBbs;
+                out[bb_sf * kFastWqeWordsPerBb + lane] = build_fast_wqe_word<true>(
+                    r, cache + r->peer, job_in_range, lane, head, sq_depth, token_hi,
+                    hidden, sf_bytes, x_base, sf_base, token,
+                    meta_src_addr, meta_dst_rel, sf_src_addr, sf_dst_rel, sf_rows, true);
+            }
+        }
     }
     asc_threadfence();
 }

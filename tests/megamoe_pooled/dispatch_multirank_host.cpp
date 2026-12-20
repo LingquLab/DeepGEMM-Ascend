@@ -680,6 +680,11 @@ int main(int argc, char** argv) {
     std::string tilexr_prefix = (env_txr != nullptr && env_txr[0] != '\0') ? std::string(env_txr) : "/usr/local/tilexr";
     bool enable_clock_align = (world > 1u);
     uint64_t clock_align_lead_us = 50000ull;
+    std::string phase = "all";
+    std::string t_list_arg;
+    std::string trace_dir;
+    uint32_t warmup_override = 0u;
+    uint32_t iters_override = 20u;
 
     int pos_idx = 0;
     for (int i = 7; i < argc; ++i) {
@@ -713,10 +718,45 @@ int main(int argc, char** argv) {
             enable_clock_align = (std::atoi(argv[++i]) != 0) && (world > 1u);
         } else if (std::strcmp(argv[i], "--clock-align-lead-us") == 0 && i + 1 < argc) {
             clock_align_lead_us = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
+        } else if (std::strcmp(argv[i], "--phase") == 0 && i + 1 < argc) {
+            phase = argv[++i];
+        } else if (std::strcmp(argv[i], "--t-list") == 0 && i + 1 < argc) {
+            t_list_arg = argv[++i];
+        } else if (std::strcmp(argv[i], "--trace-dir") == 0 && i + 1 < argc) {
+            trace_dir = argv[++i];
+        } else if (std::strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) {
+            warmup_override = static_cast<uint32_t>(std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--iters") == 0 && i + 1 < argc) {
+            iters_override = static_cast<uint32_t>(std::atoi(argv[++i]));
         } else if (argv[i][0] != '-') {
             if (pos_idx == 0) N_D = static_cast<uint32_t>(std::atoi(argv[i]));
             else if (pos_idx == 1) Tmax = static_cast<uint32_t>(std::atoi(argv[i]));
             ++pos_idx;
+        }
+    }
+    const bool run_verify = (phase == "all" || phase == "trace");
+    const bool run_bench = (phase == "all" || phase == "msprof");
+    const bool run_trace = (phase == "all" || phase == "trace");
+    const uint32_t bench_warmup = (warmup_override > 0u) ? warmup_override : ((phase == "msprof") ? 10u : 5u);
+    const uint32_t bench_iters = iters_override;
+    std::vector<uint32_t> t_list;
+    if (!t_list_arg.empty()) {
+        size_t pos = 0;
+        while (pos < t_list_arg.size()) {
+            size_t comma = t_list_arg.find(',', pos);
+            std::string tok = (comma == std::string::npos) ? t_list_arg.substr(pos) : t_list_arg.substr(pos, comma - pos);
+            if (!tok.empty()) {
+                uint32_t tv = static_cast<uint32_t>(std::atoi(tok.c_str()));
+                if (tv > 0u && tv <= Tmax) t_list.push_back(tv);
+            }
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+    } else if (Tmax >= 512u) {
+        t_list = {32u, 64u, 128u, 256u, 512u};
+    } else {
+        for (uint32_t tv : {64u, 128u, 256u}) {
+            if (tv <= Tmax) t_list.push_back(tv);
         }
     }
     g_rank = rank;
@@ -1098,189 +1138,202 @@ int main(int argc, char** argv) {
         coord.barrier();
     };
 
-    // === TEST 1 & 2: Multi-rank byte-exact verify (with empty last rank + 3-round reuse ep=7,12,19) ===
-    const uint32_t verify_T = (world > 1u && rank == world - 1u) ? 0u : std::min<uint32_t>(64u, Tmax);
-    uint32_t local_err = 0u;
-    const uint32_t epochs[3] = {7u, 12u, 19u};
-    for (uint32_t ri = 0u; ri < 3u; ++ri) {
-        fill_balanced_routes(verify_T, ri * 3u);
-        run_one_round(epochs[ri], verify_T, /*sentinel_x1=*/true, /*use_clock_align_round=*/false, nullptr);
-
-        uint32_t h_dend = 0u, h_nblocks = 0u, h_rr = 0u;
-        ACL_CHECK(aclrtMemcpy(&h_dend, 4, static_cast<uint8_t*>(d_ws) + run.regions.d_end.offset, 4, ACL_MEMCPY_DEVICE_TO_HOST));
-        ACL_CHECK(aclrtMemcpy(&h_nblocks, 4, static_cast<uint8_t*>(d_ws) + run.regions.nblocks.offset, 4, ACL_MEMCPY_DEVICE_TO_HOST));
-        ACL_CHECK(aclrtMemcpy(&h_rr, 4, static_cast<uint8_t*>(d_ws) + run.regions.route_ready.offset, 4, ACL_MEMCPY_DEVICE_TO_HOST));
-        if (h_dend != epochs[ri] || h_rr != epochs[ri]) {
-            if (rank == 0u) {
-                ErrorRecord er{};
-                ACL_CHECK(aclrtMemcpy(&er, sizeof(er),
-                                      static_cast<uint8_t*>(d_ws) + run.regions.error_slots.offset +
-                                          static_cast<uint32_t>(PoolId::kD) * sizeof(ErrorSlot),
-                                      sizeof(er), ACL_MEMCPY_DEVICE_TO_HOST));
-                std::printf("[DIAG r=0 ep=%u] dend=%u rr=%u nblocks=%u err(code=%u kind=%u id=%u exp=%u obs=%u)\n",
-                            epochs[ri], h_dend, h_rr, h_nblocks, er.code, er.object_kind, er.object_id, er.expected, er.observed);
-                std::fflush(stdout);
-            }
-            ++local_err;
-        }
-        if (rank == 0u && ri == 0u) {
-            std::printf("[DIAG r=0 ep=%u] dend=%u rr=%u nblocks=%u\n", epochs[ri], h_dend, h_rr, h_nblocks);
-            std::fflush(stdout);
-        }
-
-        // Verify every emitted block: BlockDesc (128B-strided!), RowDesc, X1/SF1 byte-exact, shared 0xA5 sentinel
-        std::vector<uint8_t> h_blks_raw(static_cast<size_t>(h_nblocks) * kBlockDescStrideBytes);
-        if (h_nblocks > 0u) {
-            ACL_CHECK(aclrtMemcpy(h_blks_raw.data(), h_blks_raw.size(),
-                                  static_cast<uint8_t*>(d_ws) + run.regions.block_desc.offset,
-                                  h_blks_raw.size(), ACL_MEMCPY_DEVICE_TO_HOST));
-        }
-        std::vector<RowDesc> h_rows(kBlockM);
-        std::vector<uint8_t> h_x1(static_cast<size_t>(kBlockM) * kH);
-        const uint32_t sf_row_b = static_cast<uint32_t>(sf1_row_bytes(kH));
-        std::vector<int16_t> h_sf1(static_cast<size_t>(kBlockM) * (sf_row_b / sizeof(int16_t)));
-        for (uint32_t s = 0u; s < h_nblocks; ++s) {
-            BlockDesc bd{};
-            std::memcpy(&bd, h_blks_raw.data() + static_cast<size_t>(s) * kBlockDescStrideBytes, sizeof(BlockDesc));
-            if (bd.epoch != epochs[ri] || bd.valid == 0u || bd.valid > kBlockM) { ++local_err; break; }
-            ACL_CHECK(aclrtMemcpy(h_rows.data(), bd.valid * sizeof(RowDesc),
-                                  static_cast<uint8_t*>(d_ws) + run.regions.row_desc.offset +
-                                      static_cast<uint64_t>(s) * kBlockM * sizeof(RowDesc),
-                                  bd.valid * sizeof(RowDesc), ACL_MEMCPY_DEVICE_TO_HOST));
-            ACL_CHECK(aclrtMemcpy(h_x1.data(), static_cast<size_t>(bd.valid) * kH,
-                                  static_cast<uint8_t*>(d_ws) + run.regions.x1.offset +
-                                      static_cast<uint64_t>(s) * kBlockM * kH,
-                                  static_cast<size_t>(bd.valid) * kH, ACL_MEMCPY_DEVICE_TO_HOST));
-            if (bd.kind == static_cast<uint32_t>(BlockKind::kShared)) {
-                for (size_t i = 0; i < static_cast<size_t>(bd.valid) * kH; i += 64) {
-                    if (h_x1[i] != 0xA5u) { ++local_err; break; }
-                }
-            } else {
-                ACL_CHECK(aclrtMemcpy(h_sf1.data(), static_cast<size_t>(bd.valid) * sf_row_b,
-                                      static_cast<uint8_t*>(d_ws) + run.regions.sf1.offset +
-                                          static_cast<uint64_t>(s) * kBlockM * sf_row_b,
-                                      static_cast<size_t>(bd.valid) * sf_row_b, ACL_MEMCPY_DEVICE_TO_HOST));
-                for (uint32_t m = 0u; m < bd.valid; ++m) {
-                    const uint32_t sr = h_rows[m].src_rank;
-                    const uint32_t tk = h_rows[m].token;
-                    for (uint32_t c = 0u; c < kH; c += 257u) {
-                        if (h_x1[static_cast<size_t>(m) * kH + c] != expected_x_byte(sr, tk, c)) { ++local_err; break; }
-                    }
-                    const uint32_t sf_cols = sf_row_b / static_cast<uint32_t>(sizeof(int16_t));
-                    if (h_sf1[static_cast<size_t>(m) * sf_cols] != expected_sf_word(sr, tk, 0u)) ++local_err;
-                }
-            }
-        }
-    }
-    const uint32_t total_err = coord.reduce_sum_u32(local_err);
     const char* mode_tag =
         use_urma_backend ? (intra_node_urma ? "urma-fullmesh" : "urma+mte-intra")
                          : "mte-write";
-    if (rank == 0u) {
-        std::printf("[MULTIRANK-VERIFY] world=%u N_D=%u E=%u mode=%s rounds=3 empty_last_rank=1 total_err=%u -> %s\n",
-                    world, N_D, E, mode_tag, total_err, total_err == 0u ? "PASS" : "FAIL");
-        std::fflush(stdout);
-    }
-    if (total_err != 0u) {
-        coord.close_all();
-        return 1;
-    }
 
-    // Calibrate inter-rank device clocks once before performance sweep
-    calibrate_clocks();
+    // === TEST 1 & 2: Multi-rank byte-exact verify (with empty last rank + 3-round reuse ep=7,12,19) ===
+    if (run_verify) {
+        uint32_t local_err = 0u;
+        const uint32_t epochs[3] = {7u, 12u, 19u};
+        const uint32_t verify_ts[3] = {std::min<uint32_t>(64u, Tmax), std::min<uint32_t>(128u, Tmax), Tmax};
+        for (uint32_t ri = 0u; ri < 3u; ++ri) {
+            const uint32_t verify_T = (world > 1u && rank == world - 1u && ri == 0u) ? 0u : verify_ts[ri];
+            fill_balanced_routes(verify_T, ri * 3u);
+            run_one_round(epochs[ri], verify_T, /*sentinel_x1=*/true, /*use_clock_align_round=*/false, nullptr);
 
-    // === TEST 3: Multi-rank performance sweep T in {64, 128, 256} (balanced routing) ===
-    const uint32_t t_list[] = {64u, 128u, 256u};
-    uint32_t ep = 100u;
-    for (uint32_t T_use : t_list) {
-        if (T_use > Tmax) continue;
-        fill_balanced_routes(T_use, 0u);
-        for (uint32_t w = 0u; w < 5u; ++w) run_one_round(ep++, T_use, false, false, nullptr);
-        constexpr uint32_t kIters = 20u;
-        std::vector<double> max_rank_us;
-        std::vector<double> mean_rank_us;
-        max_rank_us.reserve(kIters);
-        mean_rank_us.reserve(kIters);
-        double max_skew_us = 0.0;
-        uint32_t missed_deadlines = 0u;
-        for (uint32_t it = 0u; it < kIters; ++it) {
-            double us = 0.0;
-            double sk = 0.0;
-            bool missed = false;
-            run_one_round(ep++, T_use, false, enable_clock_align, &us, &sk, &missed);
-            const double mx = coord.reduce_max(us);
-            const double avg = coord.reduce_sum_double(us) / static_cast<double>(world);
-            if (rank == 0u) {
-                max_rank_us.push_back(mx);
-                mean_rank_us.push_back(avg);
-                if (sk > max_skew_us) max_skew_us = sk;
-                if (missed) ++missed_deadlines;
+            uint32_t h_dend = 0u, h_nblocks = 0u, h_rr = 0u;
+            ACL_CHECK(aclrtMemcpy(&h_dend, 4, static_cast<uint8_t*>(d_ws) + run.regions.d_end.offset, 4, ACL_MEMCPY_DEVICE_TO_HOST));
+            ACL_CHECK(aclrtMemcpy(&h_nblocks, 4, static_cast<uint8_t*>(d_ws) + run.regions.nblocks.offset, 4, ACL_MEMCPY_DEVICE_TO_HOST));
+            ACL_CHECK(aclrtMemcpy(&h_rr, 4, static_cast<uint8_t*>(d_ws) + run.regions.route_ready.offset, 4, ACL_MEMCPY_DEVICE_TO_HOST));
+            if (h_dend != epochs[ri] || h_rr != epochs[ri]) {
+                if (rank == 0u) {
+                    ErrorRecord er{};
+                    ACL_CHECK(aclrtMemcpy(&er, sizeof(er),
+                                          static_cast<uint8_t*>(d_ws) + run.regions.error_slots.offset +
+                                              static_cast<uint32_t>(PoolId::kD) * sizeof(ErrorSlot),
+                                          sizeof(er), ACL_MEMCPY_DEVICE_TO_HOST));
+                    std::printf("[DIAG r=0 ep=%u] dend=%u rr=%u nblocks=%u err(code=%u kind=%u id=%u exp=%u obs=%u)\n",
+                                epochs[ri], h_dend, h_rr, h_nblocks, er.code, er.object_kind, er.object_id, er.expected, er.observed);
+                    std::fflush(stdout);
+                }
+                ++local_err;
+            }
+            if (rank == 0u && ri == 0u) {
+                std::printf("[DIAG r=0 ep=%u] dend=%u rr=%u nblocks=%u\n", epochs[ri], h_dend, h_rr, h_nblocks);
+                std::fflush(stdout);
+            }
+
+            // Verify every emitted block: BlockDesc (128B-strided!), RowDesc, X1/SF1 byte-exact, shared 0xA5 sentinel
+            std::vector<uint8_t> h_blks_raw(static_cast<size_t>(h_nblocks) * kBlockDescStrideBytes);
+            if (h_nblocks > 0u) {
+                ACL_CHECK(aclrtMemcpy(h_blks_raw.data(), h_blks_raw.size(),
+                                      static_cast<uint8_t*>(d_ws) + run.regions.block_desc.offset,
+                                      h_blks_raw.size(), ACL_MEMCPY_DEVICE_TO_HOST));
+            }
+            std::vector<RowDesc> h_rows(kBlockM);
+            std::vector<uint8_t> h_x1(static_cast<size_t>(kBlockM) * kH);
+            const uint32_t sf_row_b = static_cast<uint32_t>(sf1_row_bytes(kH));
+            std::vector<int16_t> h_sf1(static_cast<size_t>(kBlockM) * (sf_row_b / sizeof(int16_t)));
+            for (uint32_t s = 0u; s < h_nblocks; ++s) {
+                BlockDesc bd{};
+                std::memcpy(&bd, h_blks_raw.data() + static_cast<size_t>(s) * kBlockDescStrideBytes, sizeof(BlockDesc));
+                if (bd.epoch != epochs[ri] || bd.valid == 0u || bd.valid > kBlockM) { ++local_err; break; }
+                ACL_CHECK(aclrtMemcpy(h_rows.data(), bd.valid * sizeof(RowDesc),
+                                      static_cast<uint8_t*>(d_ws) + run.regions.row_desc.offset +
+                                          static_cast<uint64_t>(s) * kBlockM * sizeof(RowDesc),
+                                      bd.valid * sizeof(RowDesc), ACL_MEMCPY_DEVICE_TO_HOST));
+                ACL_CHECK(aclrtMemcpy(h_x1.data(), static_cast<size_t>(bd.valid) * kH,
+                                      static_cast<uint8_t*>(d_ws) + run.regions.x1.offset +
+                                          static_cast<uint64_t>(s) * kBlockM * kH,
+                                      static_cast<size_t>(bd.valid) * kH, ACL_MEMCPY_DEVICE_TO_HOST));
+                if (bd.kind == static_cast<uint32_t>(BlockKind::kShared)) {
+                    for (size_t i = 0; i < static_cast<size_t>(bd.valid) * kH; i += 64) {
+                        if (h_x1[i] != 0xA5u) { ++local_err; break; }
+                    }
+                } else {
+                    ACL_CHECK(aclrtMemcpy(h_sf1.data(), static_cast<size_t>(bd.valid) * sf_row_b,
+                                          static_cast<uint8_t*>(d_ws) + run.regions.sf1.offset +
+                                              static_cast<uint64_t>(s) * kBlockM * sf_row_b,
+                                          static_cast<size_t>(bd.valid) * sf_row_b, ACL_MEMCPY_DEVICE_TO_HOST));
+                    for (uint32_t m = 0u; m < bd.valid; ++m) {
+                        const uint32_t sr = h_rows[m].src_rank;
+                        const uint32_t tk = h_rows[m].token;
+                        for (uint32_t c = 0u; c < kH; c += 257u) {
+                            if (h_x1[static_cast<size_t>(m) * kH + c] != expected_x_byte(sr, tk, c)) { ++local_err; break; }
+                        }
+                        const uint32_t sf_cols = sf_row_b / static_cast<uint32_t>(sizeof(int16_t));
+                        if (h_sf1[static_cast<size_t>(m) * sf_cols] != expected_sf_word(sr, tk, 0u)) ++local_err;
+                    }
+                }
             }
         }
+        const uint32_t total_err = coord.reduce_sum_u32(local_err);
         if (rank == 0u) {
-            std::sort(max_rank_us.begin(), max_rank_us.end());
-            std::sort(mean_rank_us.begin(), mean_rank_us.end());
-            double sum_max = 0.0, sum_mean = 0.0;
-            for (double v : max_rank_us) sum_max += v;
-            for (double v : mean_rank_us) sum_mean += v;
-            std::printf(
-                "[MULTIRANK-BENCH] world=%u N_D=%u T=%u P=%u E=%u F=%u mode=%s clock_align=%u "
-                "warmup=5 iters=%u max_rank_mean=%.2f p50=%.2f p95=%.2f mean_rank_p50=%.2f "
-                "max_skew=%.2f missed=%u us\n",
-                world, N_D, T_use, kP, E, kF, mode_tag,
-                enable_clock_align ? 1u : 0u, kIters,
-                sum_max / kIters, max_rank_us[kIters / 2], max_rank_us[static_cast<size_t>(kIters * 0.95)],
-                mean_rank_us[kIters / 2], max_skew_us, missed_deadlines);
+            std::printf("[MULTIRANK-VERIFY] world=%u N_D=%u E=%u mode=%s rounds=3 empty_last_rank=1 total_err=%u -> %s\n",
+                        world, N_D, E, mode_tag, total_err, total_err == 0u ? "PASS" : "FAIL");
             std::fflush(stdout);
+        }
+        if (total_err != 0u) {
+            coord.close_all();
+            return 1;
         }
     }
 
-    // === TEST 4: Independent Multi-Rank PhaseTrace at T=min(256, Tmax) ===
-    {
-        const uint32_t T_use = std::min<uint32_t>(256u, Tmax);
-        fill_balanced_routes(T_use, 0u);
+    // Calibrate inter-rank device clocks once before performance sweep / trace
+    calibrate_clocks();
+
+    // === TEST 3: Multi-rank performance sweep ===
+    uint32_t ep = 100u;
+    if (run_bench) {
+        for (uint32_t T_use : t_list) {
+            if (T_use > Tmax) continue;
+            fill_balanced_routes(T_use, 0u);
+            for (uint32_t w = 0u; w < bench_warmup; ++w) run_one_round(ep++, T_use, false, false, nullptr);
+            std::vector<double> max_rank_us;
+            std::vector<double> mean_rank_us;
+            max_rank_us.reserve(bench_iters);
+            mean_rank_us.reserve(bench_iters);
+            double max_skew_us = 0.0;
+            uint32_t missed_deadlines = 0u;
+            for (uint32_t it = 0u; it < bench_iters; ++it) {
+                double us = 0.0;
+                double sk = 0.0;
+                bool missed = false;
+                run_one_round(ep++, T_use, false, enable_clock_align, &us, &sk, &missed);
+                const double mx = coord.reduce_max(us);
+                const double avg = coord.reduce_sum_double(us) / static_cast<double>(world);
+                if (rank == 0u) {
+                    max_rank_us.push_back(mx);
+                    mean_rank_us.push_back(avg);
+                    if (sk > max_skew_us) max_skew_us = sk;
+                    if (missed) ++missed_deadlines;
+                }
+            }
+            if (rank == 0u && bench_iters > 0u) {
+                std::sort(max_rank_us.begin(), max_rank_us.end());
+                std::sort(mean_rank_us.begin(), mean_rank_us.end());
+                double sum_max = 0.0;
+                for (double v : max_rank_us) sum_max += v;
+                std::printf(
+                    "[MULTIRANK-BENCH] world=%u N_D=%u T=%u P=%u E=%u F=%u mode=%s clock_align=%u "
+                    "warmup=%u iters=%u max_rank_mean=%.2f p50=%.2f p95=%.2f mean_rank_p50=%.2f "
+                    "max_skew=%.2f missed=%u us\n",
+                    world, N_D, T_use, kP, E, kF, mode_tag,
+                    enable_clock_align ? 1u : 0u, bench_warmup, bench_iters,
+                    sum_max / bench_iters, max_rank_us[bench_iters / 2],
+                    max_rank_us[static_cast<size_t>(bench_iters * 0.95)],
+                    mean_rank_us[bench_iters / 2], max_skew_us, missed_deadlines);
+                std::fflush(stdout);
+            }
+        }
+    }
+
+    // === TEST 4: Independent Multi-Rank PhaseTrace ===
+    if (run_trace) {
+        const std::vector<uint32_t> trace_ts =
+            (phase == "trace") ? t_list : std::vector<uint32_t>{std::min<uint32_t>(256u, Tmax)};
         const uint32_t lane_cap = kDefaultTraceLaneCapacity;
         const size_t tbytes = static_cast<size_t>(trace_buffer_bytes(N_D, lane_cap));
         void* d_trace = nullptr;
         ACL_CHECK(aclrtMalloc(&d_trace, tbytes, ACL_MEM_MALLOC_HUGE_FIRST));
-        ACL_CHECK(aclrtMemset(d_trace, tbytes, 0, tbytes));
-        run.epoch = ep++;
-        run.shape.num_tokens = T_use;
-        ACL_CHECK(aclrtMemset(static_cast<uint8_t*>(d_ws) + run.regions.local_signal_zero_begin,
-                              static_cast<size_t>(run.regions.local_signal_zero_bytes), 0,
-                              static_cast<size_t>(run.regions.local_signal_zero_bytes)));
-        ACL_CHECK(aclrtMemcpy(d_run, sizeof(RunConfig), &run, sizeof(RunConfig), ACL_MEMCPY_HOST_TO_DEVICE));
-        ACL_CHECK(aclrtSynchronizeStream(stream));
-        coord.barrier();
+        for (uint32_t T_use : trace_ts) {
+            if (T_use > Tmax) continue;
+            fill_balanced_routes(T_use, 0u);
+            ACL_CHECK(aclrtMemset(d_trace, tbytes, 0, tbytes));
+            run.epoch = ep++;
+            run.shape.num_tokens = T_use;
+            ACL_CHECK(aclrtMemset(static_cast<uint8_t*>(d_ws) + run.regions.local_signal_zero_begin,
+                                  static_cast<size_t>(run.regions.local_signal_zero_bytes), 0,
+                                  static_cast<size_t>(run.regions.local_signal_zero_bytes)));
+            ACL_CHECK(aclrtMemcpy(d_run, sizeof(RunConfig), &run, sizeof(RunConfig), ACL_MEMCPY_HOST_TO_DEVICE));
+            ACL_CHECK(aclrtSynchronizeStream(stream));
+            coord.barrier();
 
-        int64_t ref_cycle = 0;
-        if (enable_clock_align) {
-            schedule_clock_release(ref_cycle);
-        }
+            int64_t ref_cycle = 0;
+            if (enable_clock_align) {
+                schedule_clock_release(ref_cycle);
+            }
 
-        struct { void* r; void* t; uint32_t c; } targs{d_run, d_trace, lane_cap};
-        aclrtLaunchKernelAttr kattr{};
-        kattr.id = ACL_RT_LAUNCH_KERNEL_ATTR_TIMEOUT;
-        kattr.value.timeout = 15u;
-        aclrtLaunchKernelCfg kcfg{&kattr, 1u};
-        ACL_CHECK(aclrtLaunchKernelWithHostArgs(traced_func, block_dim, stream, &kcfg, &targs, sizeof(targs), nullptr, 0));
-        ACL_CHECK(aclrtSynchronizeStream(stream));
-        double trace_skew_us = 0.0;
-        bool trace_missed = false;
-        if (enable_clock_align) {
-            check_clock_release_skew(ref_cycle, trace_skew_us, trace_missed);
-        }
-        coord.barrier();
+            struct { void* r; void* t; uint32_t c; } targs{d_run, d_trace, lane_cap};
+            aclrtLaunchKernelAttr kattr{};
+            kattr.id = ACL_RT_LAUNCH_KERNEL_ATTR_TIMEOUT;
+            kattr.value.timeout = 15u;
+            aclrtLaunchKernelCfg kcfg{&kattr, 1u};
+            ACL_CHECK(aclrtLaunchKernelWithHostArgs(traced_func, block_dim, stream, &kcfg, &targs, sizeof(targs), nullptr, 0));
+            ACL_CHECK(aclrtSynchronizeStream(stream));
+            double trace_skew_us = 0.0;
+            bool trace_missed = false;
+            if (enable_clock_align) {
+                check_clock_release_skew(ref_cycle, trace_skew_us, trace_missed);
+            }
+            coord.barrier();
 
-        if (rank == 0u) {
-            std::vector<uint64_t> h_trace(tbytes / sizeof(uint64_t), 0u);
-            ACL_CHECK(aclrtMemcpy(h_trace.data(), tbytes, d_trace, tbytes, ACL_MEMCPY_DEVICE_TO_HOST));
-            const auto tsum = summarize_dispatch_trace(h_trace.data(), N_D, lane_cap);
-            std::printf("[MULTIRANK-TRACE] world=%u N_D=%u T=%u mode=%s clock_align=%u skew=%.2f us rank=0\n",
-                        world, N_D, T_use, mode_tag,
-                        enable_clock_align ? 1u : 0u, trace_skew_us);
-            print_dispatch_trace_summary(tsum);
-            std::fflush(stdout);
+            if (rank == 0u) {
+                std::vector<uint64_t> h_trace(tbytes / sizeof(uint64_t), 0u);
+                ACL_CHECK(aclrtMemcpy(h_trace.data(), tbytes, d_trace, tbytes, ACL_MEMCPY_DEVICE_TO_HOST));
+                const auto tsum = summarize_dispatch_trace(h_trace.data(), N_D, lane_cap);
+                std::printf("[MULTIRANK-TRACE] world=%u N_D=%u T=%u mode=%s clock_align=%u skew=%.2f us rank=0\n",
+                            world, N_D, T_use, mode_tag,
+                            enable_clock_align ? 1u : 0u, trace_skew_us);
+                print_dispatch_trace_summary(tsum);
+                if (!trace_dir.empty()) {
+                    const std::string jpath = trace_dir + "/T" + std::to_string(T_use) + "_rank0000_trace.json";
+                    const bool ok = export_dispatch_chrome_trace_json(h_trace.data(), N_D, lane_cap, jpath.c_str());
+                    std::printf("[MULTIRANK-TRACE-JSON] path=%s ok=%u\n", jpath.c_str(), ok ? 1u : 0u);
+                }
+                std::fflush(stdout);
+            }
         }
         ACL_CHECK(aclrtFree(d_trace));
     }

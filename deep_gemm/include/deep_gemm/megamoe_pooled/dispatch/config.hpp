@@ -209,9 +209,9 @@ DG_DISPATCH_SIMT_CALLEE constexpr uint64_t batch_meta_index(uint32_t src, uint32
     return static_cast<uint64_t>(src) * L * cap + seq;
 }
 
-// Pure C++ 4-Row/4-SGE X-Only + Packed-SF Fast-WQE lane generator (shared by SIMT VF on A5 and Host unit tests).
+// Pure C++ 4-Row/4-SGE X-Only + Packed-SF (or Zero-Copy 4-Row SF) Fast-WQE lane generator.
 // Templated on pointer types so __ubuf__ address-space qualifiers are preserved verbatim under bisheng.
-template <typename RangePtr, typename PeerPtr>
+template <bool kZeroCopySf = false, typename RangePtr, typename PeerPtr>
 DG_DISPATCH_SIMT_CALLEE inline uint64_t build_fast_wqe_word(
     RangePtr r,
     PeerPtr peer,
@@ -223,17 +223,19 @@ DG_DISPATCH_SIMT_CALLEE inline uint64_t build_fast_wqe_word(
     uint32_t hidden,
     uint32_t sf_bytes,
     uint64_t x_base,
-    uint64_t /*sf_base*/,
+    uint64_t sf_base,
     uint32_t token_for_sge,
     uint64_t meta_src = 0u, uint64_t meta_dst = 0u,
-    uint64_t sf_src = 0u, uint64_t sf_dst = 0u, uint32_t sf_rows = 0u
+    uint64_t sf_src = 0u, uint64_t sf_dst = 0u, uint32_t sf_rows = 0u,
+    bool emit_zc_sf = false
 ) {
     const uint32_t data_jobs = (r->rows + kFastWqeRowsPerJob - 1u) / kFastWqeRowsPerJob;
     const uint32_t row = job_in_range * kFastWqeRowsPerJob;
     const bool is_data = (job_in_range < data_jobs);
-    const bool last = (r->job_begin + job_in_range + 1u == r->job_end);
-    const bool is_sf = !is_data && (r->ready != 0u) && (job_in_range == data_jobs);
-    const bool meta = !is_data && (r->meta_rows != 0u) && (job_in_range == data_jobs + 1u);
+    const bool last = !emit_zc_sf && (r->job_begin + job_in_range + 1u == r->job_end);
+    const bool is_sf = !kZeroCopySf && !is_data && (r->ready != 0u) && (job_in_range == data_jobs);
+    const bool meta = !is_data && (r->meta_rows != 0u) &&
+                      (job_in_range == (kZeroCopySf ? data_jobs : (data_jobs + 1u)));
     const bool is_ready = last && (r->ready != 0u);
     const uint32_t rem_rows = is_data ? (r->rows - row) : 0u;
     const uint32_t count = is_data
@@ -242,14 +244,26 @@ DG_DISPATCH_SIMT_CALLEE inline uint64_t build_fast_wqe_word(
     const uint32_t data_bbs = fast_wqe_data_bbs(r->rows);
     const uint32_t ready_bb_off = r->ready >> 16u;
     uint32_t bb = r->bb_begin + job_in_range * kFastWqeDataBbs;
-    if (is_sf) {
-        bb = r->bb_begin + data_bbs;
-    } else if (meta) {
-        bb = r->bb_begin + data_bbs + 1u;
-    } else if (is_ready) {
-        bb = (ready_bb_off != 0u)
-            ? (ready_bb_off - 1u)
-            : (r->bb_begin + data_bbs + 1u + (r->meta_rows != 0u ? 1u : 0u));
+    if constexpr (kZeroCopySf) {
+        if (emit_zc_sf) {
+            bb = r->bb_begin + data_bbs + job_in_range * kFastWqeDataBbs;
+        } else if (meta) {
+            bb = r->bb_begin + 2u * data_bbs;
+        } else if (is_ready) {
+            bb = (ready_bb_off != 0u)
+                ? (ready_bb_off - 1u)
+                : (r->bb_begin + 2u * data_bbs + (r->meta_rows != 0u ? 1u : 0u));
+        }
+    } else {
+        if (is_sf) {
+            bb = r->bb_begin + data_bbs;
+        } else if (meta) {
+            bb = r->bb_begin + data_bbs + 1u;
+        } else if (is_ready) {
+            bb = (ready_bb_off != 0u)
+                ? (ready_bb_off - 1u)
+                : (r->bb_begin + data_bbs + 1u + (r->meta_rows != 0u ? 1u : 0u));
+        }
     }
 
     if (lane == 0u) {
@@ -268,6 +282,7 @@ DG_DISPATCH_SIMT_CALLEE inline uint64_t build_fast_wqe_word(
         return peer->token_value;
     }
     if (lane == 5u) {
+        if (emit_zc_sf) return peer->remote_base + sf_dst + static_cast<uint64_t>(row) * sf_bytes;
         if (is_sf) return peer->remote_base + sf_dst;
         if (meta) return peer->remote_base + meta_dst;
         return peer->remote_base + (is_ready ? r->ready_dst_rel
@@ -287,6 +302,12 @@ DG_DISPATCH_SIMT_CALLEE inline uint64_t build_fast_wqe_word(
         return 0ull;
     }
     if (lane < kFastWqeHeaderWords + kFastWqeWordsPerSge * count) {
+        if (emit_zc_sf) {
+            if ((lane & 1u) != 0u) {
+                return sf_base + static_cast<uint64_t>(token_for_sge) * sf_bytes;
+            }
+            return token_hi | static_cast<uint64_t>(sf_bytes);
+        }
         if ((lane & 1u) != 0u) {
             return x_base + static_cast<uint64_t>(token_for_sge) * hidden;
         }
@@ -650,7 +671,11 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
     const uint64_t p_tmax = static_cast<uint64_t>(s.num_topk) * s.num_max_tokens_per_rank;
     if (p_tmax == 0u || p_tmax >= (uint64_t{1} << 31u)) return l;
 
-    const uint32_t default_cap = static_cast<uint32_t>(p_tmax);
+    const uint32_t raw_cap = static_cast<uint32_t>(p_tmax);
+    // For large worlds (R >= 32, e.g. EP64 Tmax=1024), cap per-source inbox capacity at 3072 rows
+    // (32x average load at T=1024, P=6, R=64) so d_recv_inbox stays ~1.0 GiB < TileXR 2 GiB limit,
+    // while keeping Tmax <= 512 (raw_cap <= 3072) and R < 32 100% bit-identical.
+    const uint32_t default_cap = (s.num_ranks >= 32u && raw_cap > 3072u) ? 3072u : raw_cap;
     l.compact_return_id = compact_return_id;
     l.src_slot_cap = (src_slot_cap_override > 0u) ? src_slot_cap_override : default_cap;
     l.recv_slot_cap = (recv_slot_cap_override > 0u) ? recv_slot_cap_override : default_cap;

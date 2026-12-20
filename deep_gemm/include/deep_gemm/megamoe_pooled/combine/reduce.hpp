@@ -68,7 +68,8 @@ struct Reducer {
     }
 
     __aicore__ bool reduce(uint32_t t, const uint32_t* ids, uint32_t count) {
-        if (!ub.ok || poll_any_stop(run)) return false;
+        // Engine owns batch and per-token stop checks for both adapters.
+        if (!ub.ok) return false;
         const uint32_t out = task_index % 2u;
         if (output_used[out]) {
             deep_gemm::wait<PIPE_MTE3, PIPE_V>(PipeEvent<PIPE_MTE3, PIPE_V>{out + 2u});

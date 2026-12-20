@@ -22,7 +22,7 @@ No shared v2 structure or other pool implementation is changed.
 - `transport.hpp`: registered Z direct WRITE, UB WQE batches of up to 16,
   tail flush, ordered batch completion and bounded CQ progress. One manager owns
   each physical SQ/CQ, including aliases across peers. S0 owns one independent
-  all-rank abort QP. Dedicated Send AIVs use two full-row UB buffers for local,
+  all-rank abort QP. Dedicated Send AIVs use up to three full-row UB buffers for local,
   shared and peer-memory payloads. Control words and single-AIV configurations
   retain the synchronous 4 KiB scratch path.
 - `mte.hpp`: shared Host/Device segment scheduler, alternating buffers by actual
@@ -49,11 +49,11 @@ together. The peer index uses the existing private allocation. Its self entry
 can hold the Host stamp. Controls and uncached writes use the GM index directly.
 
 Send UB retains the first 8 KiB for WQEs, control and RowDesc, followed
-by two `align_up(2*H,128)` buffers and an optional 64 B per peer for
-Return bases and WRITE templates. At H=5120 and EP16 this is 29 KiB. A transfer
+by three `align_up(2*H,128)` buffers (two under capacity pressure) and an optional
+64 B per peer for Return bases and WRITE templates. At H=5120 and EP16 this is 39 KiB. A transfer
 call drains outstanding reuse events, explicitly fences MTE2/MTE3 to Scalar and
 performs a DDR barrier before returning. No MTE work survives that segment, so
-the slot task retains one URMA completion sequence and no GM MTE state is added.
+the local FIFO needs only a logical block number and its URMA completion goal.
 WQE publication may serialize parts of the same MTE3 pipeline; no speedup claim
 is inferred from the reduced DMA instruction count.
 
@@ -87,6 +87,37 @@ On a local failure before DEnd, S0 keeps polling the responsibility handoff
 instead of exiting just before D publishes DEnd. If an aborted D never publishes
 DEnd, the bounded kernel timeout leaves Abort set and Host must isolate the
 workspace. No normal CEnd is fabricated on this path.
+
+## S1, A6, C3 and D3 combined regression (2026-12-20)
+
+Based on `2d055b2`. The shared v2 layouts, private workspace offsets and
+per-rank notification contract are unchanged. SlotTask space is reserved
+for compatibility. The kernel keeps its send cursor and completion FIFO on
+the worker. The FIFO holds up to 16 blocks. Probes rotate across up to four
+other slots per stalled step. MTE drains at the segment boundary.
+
+The four CPU commands below passed with GCC 15.2.0 and TileXR `f7508411`,
+including ASan/UBSan, the common ABI checks, the queue encoder comparison,
+distributed fixtures and launcher tests. The new cases cover these paths.
+
+- Delayed the preferred block in a 20-slot ring and exposed only slot 9.
+  The worker submitted it once, reached 16 pending goals with CQ held, and
+  withheld SendDone and Free until completion. Subsequent ring reuse and
+  numerical replay passed.
+- Checked Reduce batches of eight tokens (four on one AIV), including tails
+  and local, pool and peer stop injection after tokens 2, 8, 9 and 17.
+- Replayed three stages at H=5120 and the two-stage fallback at H=51200,
+  with delayed source reads, partial segments and repeated drain.
+- Validated trace bounds, impossible completion order and peer notification
+  stamps. A separate CPU check parsed the emitted JSON for worker 6 of
+  eight senders at EP16, including its notifications to ranks 6 and 14.
+
+No CANN compiler or visible NPU was available for this revision. A5 compilation,
+event ordering, device correctness and latency remain unmeasured. Rebuild the
+trace kernel and Host together for 384 B per AIV plus 128 B per destination.
+For comparisons with `92bb096` use the same plain EP16 fixture and a separate
+diagnostic run. Collect enough diagnostic epochs to observe slow iterations
+in that run. See the [trace field definitions](../../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#可选阶段诊断构建).
 
 ## A4, B1, B2, C2 and D1 combined regression (2026-12-20)
 

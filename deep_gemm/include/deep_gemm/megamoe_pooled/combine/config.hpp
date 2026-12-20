@@ -46,6 +46,8 @@ __aicore__ inline Segment partition(uint32_t valid, uint32_t b, uint32_t id, uin
     return {begin, begin + q + (i < rem ? 1u : 0u)};
 }
 
+// Reserved for compatibility with workspace images prepared before S1.
+// Send progress now lives entirely in the worker's Engine.
 struct SlotTask {
     uint32_t generation, next, end, reserved;
     uint64_t completion;
@@ -88,7 +90,7 @@ struct UBPlan {
 };
 
 struct SendUBPlan {
-    uint32_t row_bytes, stride, buffer[2], peers, used;
+    uint32_t row_bytes, stride, buffer[3], stages, peers, used;
     bool ok;
 };
 __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) {
@@ -102,6 +104,12 @@ __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) 
     p.stride = static_cast<uint32_t>(stride);
     p.buffer[0] = kScratchBytes;
     p.buffer[1] = kScratchBytes + p.stride;
+    p.stages = 2u;
+    if (stride <= UBSizeBytes - used) {
+        p.buffer[2] = static_cast<uint32_t>(used);
+        p.stages = 3u;
+        used += stride;
+    }
     p.used = static_cast<uint32_t>(used);
     const uint64_t peer_bytes = uint64_t{ranks} * sizeof(CachedPeer);
     if (ranks > 1u && ranks <= kMaxRanks && peer_bytes <= UBSizeBytes - used) {

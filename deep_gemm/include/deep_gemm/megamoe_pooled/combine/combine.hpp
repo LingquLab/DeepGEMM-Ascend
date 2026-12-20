@@ -71,8 +71,8 @@ struct DeviceIO {
     __aicore__ uint32_t private_load(uint64_t index) const { return load(run.regions.c_private_progress, index); }
     __aicore__ void private_store(uint64_t index, uint32_t value) { store(run.regions.c_private_progress, index, value); }
     __aicore__ uint32_t nblocks() const { return load(run.regions.nblocks); }
-    __aicore__ bool stopped() const { return poll_any_stop(run); }
-    __aicore__ bool local_stopped() const {
+    __aicore__ bool stopped(StopSite = StopSite::step) const { return poll_any_stop(run); }
+    __aicore__ bool local_stopped(bool = false) const {
         return DeviceMemOps::load32(signal_ptr(run.workspace_base, run.regions.local_stop)) == run.epoch;
     }
     __aicore__ void begin_slot() {}
@@ -108,25 +108,7 @@ struct DeviceIO {
         return {DeviceMemOps::load32(&r->src_rank), DeviceMemOps::load32(&r->token),
             DeviceMemOps::load32(&r->topk_pos), DeviceMemOps::load32(&r->return_id), 0.f};
     }
-    __aicore__ __gm__ SlotTask* task_ptr(uint32_t s, uint32_t worker) const {
-        const auto g = groups(run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)]);
-        return region_ptr<SlotTask>(run.workspace_base, run.regions.c_private_progress,
-            p.tasks + (uint64_t{s} * g.send + worker) * sizeof(SlotTask));
-    }
-    __aicore__ SlotTask task(uint32_t s, uint32_t worker) const {
-        auto* t = task_ptr(s, worker);
-        return {DeviceMemOps::load32(&t->generation), DeviceMemOps::load32(&t->next),
-            DeviceMemOps::load32(&t->end), DeviceMemOps::load32(&t->reserved),
-            DeviceMemOps::load64(&t->completion)};
-    }
-    __aicore__ void set_task(uint32_t s, uint32_t worker, const SlotTask& t) {
-        auto* dest = task_ptr(s, worker);
-        DeviceMemOps::store32(&dest->generation, t.generation);
-        DeviceMemOps::store32(&dest->next, t.next);
-        DeviceMemOps::store32(&dest->end, t.end);
-        DeviceMemOps::store32(&dest->reserved, t.reserved);
-        DeviceMemOps::store64(&dest->completion, t.completion);
-    }
+    __aicore__ void submitted_block(bool, uint32_t) {}
     __aicore__ ErrorRecord error(uint32_t worker) const {
         auto* src = region_ptr<ErrorRecord>(run.workspace_base, run.regions.c_private_progress,
             (p.errors + worker) * kSignalStrideBytes);

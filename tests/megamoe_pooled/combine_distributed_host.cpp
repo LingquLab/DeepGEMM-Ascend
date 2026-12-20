@@ -3,6 +3,7 @@
 // TileXR owns registered peer memory and queues until global retirement/close.
 #include "combine_distributed.hpp"
 #include <deep_gemm/megamoe_pooled/combine/channels.hpp>
+#include <deep_gemm/megamoe_pooled/combine/engine.hpp>
 #include <deep_gemm/comm/tilexr_channel.hpp>
 #include <acl/acl.h>
 #include <tilexr/comm/api.h>
@@ -209,7 +210,8 @@ std::vector<p::CommChannelDesc> make_channels(Runtime& runtime, const t::Snapsho
 }
 
 #ifdef DEEP_GEMM_COMBINE_TRACE
-void print_trace(const pooled_combine_trace::Record& record, const char* prefix) {
+void print_trace(const pooled_combine_trace::Record& record, const char* prefix,
+                 const std::vector<pooled_combine_trace::ReadyStamp>& stamps, uint32_t senders) {
     std::printf("%s {\"rank\":%u,\"epoch\":%u,\"worker\":%u,\"send_rows\":%u,\"reduce_tokens\":%u,\"ticks\":[",
                 prefix, record.rank, record.epoch, record.worker, record.send_rows, record.reduce_tokens);
     for (uint32_t i = 0; i < pooled_combine_trace::point_count; ++i)
@@ -221,6 +223,16 @@ void print_trace(const pooled_combine_trace::Record& record, const char* prefix)
     for (uint32_t i = 0; i < pooled_combine_trace::detail_count; ++i)
         std::printf("%s\"%s\":%llu", i ? "," : "", pooled_combine_trace::detail_names[i],
                     static_cast<unsigned long long>(record.detail[i]));
+    std::printf("},\"progress\":{");
+    for (uint32_t i = 0; i < pooled_combine_trace::metric_count; ++i)
+        std::printf("%s\"%s\":%llu", i ? "," : "", pooled_combine_trace::metric_names[i],
+                    static_cast<unsigned long long>(record.metrics[i]));
+    std::printf("},\"ready_submit_ticks\":{");
+    if (record.worker < senders) {
+        for (uint32_t peer = record.worker; peer < stamps.size(); peer += senders)
+            std::printf("%s\"%u\":%llu", peer == record.worker ? "" : ",", peer,
+                        static_cast<unsigned long long>(stamps[peer].tick));
+    }
     std::printf("}}\n");
 }
 #endif
@@ -241,8 +253,11 @@ void execute(Runtime& runtime, const t::Options& options) {
     runtime.weights.allocate(uint64_t{options.hidden} * (options.fp32 ? 4u : 2u));
     runtime.config.allocate(sizeof(p::RunConfig));
 #ifdef DEEP_GEMM_COMBINE_TRACE
-    runtime.traces.allocate(uint64_t{options.aivs} * sizeof(pooled_combine_trace::Record));
+    const size_t records_bytes = options.aivs * sizeof(pooled_combine_trace::Record);
+    const size_t stamps_bytes = options.world() * sizeof(pooled_combine_trace::ReadyStamp);
+    runtime.traces.allocate(records_bytes + stamps_bytes);
     std::vector<pooled_combine_trace::Record> traces(options.aivs);
+    std::vector<pooled_combine_trace::ReadyStamp> stamps(options.world());
 #endif
     const std::vector<uint32_t> weights(options.hidden, options.fp32 ? 0x3f800000u : 0x3f803f80u);
     runtime.weights.upload(weights.data(), runtime.weights.bytes);
@@ -282,14 +297,17 @@ void execute(Runtime& runtime, const t::Options& options) {
                              ACL_MEMCPY_DEVICE_TO_HOST), "read output");
         snapshot.verify(output);
 #ifdef DEEP_GEMM_COMBINE_TRACE
-        acl_check(aclrtMemcpy(traces.data(), runtime.traces.bytes, runtime.traces.data,
-                             runtime.traces.bytes, ACL_MEMCPY_DEVICE_TO_HOST), "read traces");
+        acl_check(aclrtMemcpy(traces.data(), records_bytes, runtime.traces.data,
+                             records_bytes, ACL_MEMCPY_DEVICE_TO_HOST), "read traces");
+        acl_check(aclrtMemcpy(stamps.data(), stamps_bytes,
+                             reinterpret_cast<void*>(runtime.traces.address() + records_bytes),
+                             stamps_bytes, ACL_MEMCPY_DEVICE_TO_HOST), "read Ready stamps");
         const auto group = c::groups(options.aivs);
         for (uint32_t worker = 0; worker < options.aivs; ++worker) {
             const auto& record = traces[worker];
             const bool sender = worker < group.send, reducer = options.aivs == 1 || !sender;
             if (!pooled_combine_trace::valid(record, epoch, options.rank(), worker, sender, reducer, options.world())) {
-                print_trace(record, "COMBINE_TRACE_INVALID");
+                print_trace(record, "COMBINE_TRACE_INVALID", stamps, group.send);
                 std::fflush(stdout);
                 t::require(false, "invalid trace identity or event order");
             }
@@ -304,7 +322,14 @@ void execute(Runtime& runtime, const t::Options& options) {
                 1u + (options.tokens - 1u - local) / group.reduce : 0u;
             t::require(record.send_rows == send_rows && record.reduce_tokens == reduce_tokens,
                        "trace row/token count mismatch");
-            print_trace(record, "COMBINE_TRACE");
+            if (sender) {
+                t::require(record.metrics[pooled_combine_trace::submitted_blocks] == snapshot.nblocks &&
+                           record.metrics[pooled_combine_trace::peak_pending] <= c::kPendingBlocks,
+                           "invalid submitted block or pending count");
+                for (uint32_t peer = worker; peer < options.world(); peer += group.send)
+                    t::require(pooled_combine_trace::valid_ready(record, stamps[peer]), "invalid Ready timestamp");
+            }
+            print_trace(record, "COMBINE_TRACE", stamps, group.send);
         }
 #endif
         runtime.barrier(uint64_t{epoch} * 4u + 3u);

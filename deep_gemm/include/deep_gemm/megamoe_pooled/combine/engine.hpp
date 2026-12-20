@@ -7,7 +7,22 @@
 
 namespace deep_gemm::megamoe_pooled::combine {
 enum class Progress { pending, complete, stopped };
-inline constexpr uint32_t kReduceTokensPerStep = 4u;
+inline constexpr uint32_t kReduceTokensPerStep = 8u;
+inline constexpr uint32_t kSingleAivTokensPerStep = 4u;
+inline constexpr uint32_t kPendingBlocks = 16u;
+inline constexpr uint32_t kLookahead = 4u;
+enum class StopSite { step, segment, ack, free_slot, notify, reduce, finish };
+
+struct CombinePushState {
+    uint32_t block, next, end, kind;
+    uint64_t completion;
+    bool active;
+};
+
+struct PendingCompletion {
+    uint64_t goal;
+    uint32_t block;
+};
 inline constexpr uint32_t kFullStopInterval = 8u;
 
 template <class IO>
@@ -16,7 +31,12 @@ struct Engine {
     uint32_t id, workers;
     Groups g;
     PrivateLayout p;
-    uint32_t next_token, next_peer, abort_peer = 0, cursor = 0;
+    uint32_t next_token, next_peer, abort_peer = 0;
+    CombinePushState push{};
+    PendingCompletion pending[kPendingBlocks];
+    uint32_t head = 0, pending_count = 0;
+    uint32_t next_block = 0, high_water = 0, submitted = 0, probe_offset = 1;
+    uint32_t release_cursor = 0;
     uint32_t hits[(kMaxRanks + 31u) / 32u]{};
     bool data_done = false, notified = false, releases_done = false;
     bool reduce_ready = false, reduced = false, failed = false;
@@ -73,48 +93,91 @@ struct Engine {
         return s < blocks ? 1u + (blocks - 1u - s) / io.run.shape.num_block_slots : 0u;
     }
 
-    __aicore__ void transfer(uint32_t s) {
+    // The single data QP retires in submission order. No slot reference
+    // except its logical block number survives the segment-local MTE drain.
+    __aicore__ bool acknowledge(uint32_t b) {
+        const uint32_t slots = io.run.shape.num_block_slots;
+        if (io.stopped(StopSite::ack)) return false;
+        io.private_store(p.send_done(block_slot(b, slots), id, g), block_gen(b, slots));
+        return true;
+    }
+
+    __aicore__ bool retire() {
+        while (pending_count && io.completed(pending[head].goal)) {
+            if (!acknowledge(pending[head].block)) return false;
+            head = (head + 1u) % kPendingBlocks;
+            --pending_count;
+        }
+        return true;
+    }
+
+    __aicore__ bool in_flight(uint32_t b) const {
+        if (b >= high_water) return false;
+        for (uint32_t i = 0; i < pending_count; ++i)
+            if (pending[(head + i) % kPendingBlocks].block == b) return true;
+        return false;
+    }
+
+    // The preferred cursor advances over blocks already submitted by a
+    // lookahead probe. An old generation in the same slot is never retried.
+    __aicore__ void probe(uint32_t s, bool preferred) {
         const auto& shape = io.run.shape;
-        const auto& r = io.run.regions;
-        const uint64_t ack_index = p.send_done(s, id, g);
-        const uint32_t ack = io.private_load(ack_index);
-        const uint32_t ready = io.load(r.plan_ready, s);
-        if (ready <= ack) return;
-        if (ready != ack + 1u || !ready) {
-            fail(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, s, ack + 1u, ready);
+        const uint32_t slots = shape.num_block_slots;
+        // In-order fast path knows the required generation from the cursor.
+        // Only probes and revisits need to distinguish a bypassed submission
+        // from a previous generation awaiting Free.
+        uint32_t wanted = block_gen(next_block, slots);
+        if (!preferred || next_block < high_water) {
+            const uint32_t ack = io.private_load(p.send_done(s, id, g));
+            if (preferred && (ack >= wanted || in_flight(next_block))) {
+                ++next_block;
+                return;
+            }
+            if (!preferred) {
+                if (ack == kNone) return;
+                wanted = ack + 1u;
+            }
+        }
+        const uint32_t ready = io.load(io.run.regions.plan_ready, s);
+        if (ready < wanted) return;
+        if (ready != wanted) {
+            fail(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, s, wanted, ready);
             return;
         }
-        const uint32_t done = io.load(r.g_done, s);
+        const uint64_t b = uint64_t{ready - 1u} * slots + s;
+        if (!preferred && (b < next_block || in_flight(static_cast<uint32_t>(b)))) return;
+        const uint32_t done = io.load(io.run.regions.g_done, s);
         if (done > ready) {
             fail(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, s, ready, done);
             return;
         }
         if (done != ready) return;
-        auto task = io.task(s, id);
-        const bool new_generation = task.generation != ready;
-        if (new_generation) {
-            const auto block = io.block(s);
-            const uint64_t b = uint64_t{ready - 1u} * shape.num_block_slots + s;
-            if (block.epoch != io.run.epoch || block.b != b || block.kind > 1u ||
-                !block.valid || block.valid > kBlockM ||
-                (block.kind == 0u ? block.expert >= shape.local_experts() :
-                    (!shape.num_shared_experts || block.expert != kNone ||
-                     uint64_t{block.first} + block.valid > shape.num_tokens))) {
-                fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, s, ready, block.b);
-                return;
-            }
-            const auto segment = partition(block.valid, block.b, id, g.send);
-            task = {ready, segment.begin, segment.end, block.kind, 0u};
+        const auto block = io.block(s);
+        if (b >= kNone || block.epoch != io.run.epoch || block.b != b || block.kind > 1u ||
+            !block.valid || block.valid > kBlockM ||
+            (block.kind == 0u ? block.expert >= shape.local_experts() :
+                (!shape.num_shared_experts || block.expert != kNone ||
+                 uint64_t{block.first} + block.valid > shape.num_tokens))) {
+            fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, s, ready, block.b);
+            return;
         }
+        const auto segment = partition(block.valid, block.b, id, g.send);
+        push = {block.b, segment.begin, segment.end, block.kind, 0u, true};
+    }
+
+    __aicore__ void transfer() {
+        const auto& shape = io.run.shape;
+        auto& task = push;
+        const uint32_t s = block_slot(task.block, shape.num_block_slots);
         const uint32_t first_unsent = task.next;
         // Resume only the unsent suffix. CQ-only retries and empty owners must
         // not touch Row. Restart the full stop cadence on every resume.
         if (first_unsent < task.end) io.prepare_rows(s, first_unsent, task.end);
         while (task.next < task.end) {
             const bool full = (task.next - first_unsent) % kFullStopInterval == 0u;
-            if (full ? io.stopped() : io.local_stopped()) break;
+            if (full ? io.stopped(StopSite::segment) : io.local_stopped()) break;
             const auto row = io.row(s, task.next);
-            const bool shared = task.reserved != 0u;
+            const bool shared = task.kind != 0u;
             if (row.src_rank >= shape.num_ranks || row.token >= shape.num_max_tokens_per_rank ||
                 (row.src_rank == shape.rank && row.token >= shape.num_tokens) ||
                 (shared ? (row.src_rank != shape.rank || row.topk_pos != kNone || row.return_id != kNone) :
@@ -135,12 +198,54 @@ struct Engine {
         io.drain_mte();
         if (io.transport_error())
             fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
-        // A new generation also owns empty segments. Only a successful send
-        // can advance the cursor or its URMA completion sequence thereafter.
-        if (new_generation || task.next != first_unsent) io.set_task(s, id, task);
-        if (!failed && task.next == task.end && io.completed(task.completion) && !io.stopped()) {
-            // No Block/Row/Z access is permitted after this publication.
-            io.private_store(ack_index, ready);
+        if (failed || task.next != task.end) return;
+        const uint32_t b = task.block;
+        if (io.completed(task.completion)) {
+            if (!acknowledge(b)) return;
+        } else {
+            pending[(head + pending_count) % kPendingBlocks] = {task.completion, b};
+            ++pending_count;
+        }
+        io.submitted_block(b != next_block, pending_count);
+        ++submitted;
+        if (b >= high_water) high_water = b + 1u;
+        if (b == next_block) ++next_block;
+        task.active = false;
+    }
+
+    __aicore__ void advance_push() {
+        if (!retire()) return;
+        const uint32_t slots = io.run.shape.num_block_slots;
+        const bool ended = io.load(io.run.regions.d_end) == io.run.epoch;
+        const uint32_t limit = ended ? io.nblocks() : kNone;
+        if (ended && high_water > limit) {
+            fail(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, id, limit, high_water);
+            return;
+        }
+        // Return to CQ/Abort service after a bounded burst, on backpressure,
+        // or when the queue of outstanding completion goals is full.
+        for (uint32_t i = 0; i < kPendingBlocks && pending_count < kPendingBlocks &&
+             submitted < limit && !failed; ++i) {
+            const uint32_t before = next_block;
+            io.begin_slot();
+            if (!push.active) probe(block_slot(next_block, slots), true);
+            if (push.active) transfer();
+            io.end_slot();
+            if (failed || push.active) return;
+            if (before != next_block) { probe_offset = 1u; continue; }
+            // Rotate over every other slot even if the preferred block is
+            // indefinitely delayed. A probe can only claim ack+1 in that slot.
+            for (uint32_t j = 1; j < slots && j <= kLookahead && !failed &&
+                 pending_count < kPendingBlocks && submitted < limit; ++j) {
+                const uint32_t s = (uint64_t{before} + probe_offset) % slots;
+                if (++probe_offset == slots) probe_offset = 1u;
+                io.begin_slot();
+                probe(s, false);
+                if (push.active) transfer();
+                io.end_slot();
+                if (push.active) return;
+            }
+            return;
         }
     }
 
@@ -150,27 +255,25 @@ struct Engine {
         if (!wanted || io.load(io.run.regions.g_done, s) != wanted) return;
         for (uint32_t i = 0; i < g.send; ++i)
             if (io.private_load(p.send_done(s, i, g)) != wanted) return;
-        if (!io.stopped()) io.store(io.run.regions.block_free, s, wanted);
+        if (!io.stopped(StopSite::free_slot)) io.store(io.run.regions.block_free, s, wanted);
     }
 
     __aicore__ void send_finish() {
         if (io.load(io.run.regions.d_end) != io.run.epoch) return;
         const uint32_t blocks = io.nblocks();
         if (!data_done) {
-            for (uint32_t s = 0; s < io.run.shape.num_block_slots; ++s) {
-                const uint32_t need = expected(s, blocks);
-                const uint32_t got = io.private_load(p.send_done(s, id, g));
-                if (got > need) {
-                    fail(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, s, need, got);
-                    return;
-                }
-                if (got != need) return;
+            // Exactly one submission per (slot,generation). All submitted
+            // block IDs must be in [0,blocks) before using the count as proof.
+            if (high_water > blocks || (push.active && push.block >= blocks)) {
+                fail(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, id, blocks, high_water);
+                return;
             }
-            if (!io.drained() || io.stopped()) return;
+            if (submitted != blocks || pending_count || push.active || !io.drained() ||
+                io.stopped(StopSite::notify)) return;
             io.private_store(p.data_done + id, io.run.epoch);
             data_done = true;
         }
-        if (!all_private(p.data_done, g.send) || io.stopped()) return;
+        if (!all_private(p.data_done, g.send) || io.stopped(StopSite::notify)) return;
         if (next_peer < io.run.shape.num_ranks) {
             if (io.notify(next_peer, false)) next_peer += g.send;
         } else if (!notified && io.drained()) {
@@ -192,11 +295,15 @@ struct Engine {
         // Both gates are monotonic within this Engine's epoch.
         if (!reduce_ready) {
             if (io.load(io.run.regions.route_ready) != io.run.epoch || !all_ready()) return;
+            if (workers > 1u && io.stopped(StopSite::reduce)) return;
             reduce_ready = true;
         }
-        // The reducer checks stop before every token. Bound the batch so that
-        // even a single-AIV worker returns to queue and abort progress.
-        for (uint32_t i = 0; i < kReduceTokensPerStep && next_token < io.run.shape.num_tokens; ++i) {
+        // Dedicated Reduce already ran the full step-entry check. A shared
+        // worker also checks after Send before switching roles.
+        if (workers == 1u && io.stopped(StopSite::reduce)) return;
+        const uint32_t budget = workers == 1u ? kSingleAivTokensPerStep : kReduceTokensPerStep;
+        for (uint32_t i = 0; i < budget && next_token < io.run.shape.num_tokens; ++i) {
+            if (io.local_stopped(true)) return;
             uint32_t ids[kMaxTopk], count = 0;
             const uint32_t mask = io.expect(next_token);
             if (io.run.shape.num_topk < 32u && mask >> io.run.shape.num_topk) {
@@ -217,7 +324,7 @@ struct Engine {
         }
         if (next_token >= io.run.shape.num_tokens) {
             io.finish_reduce();
-            if (io.stopped()) return;
+            if (io.stopped(StopSite::reduce)) return;
             io.private_store(p.reduce_done + (workers == 1u ? 0u : id - g.send), io.run.epoch);
             reduced = true;
         }
@@ -233,7 +340,8 @@ struct Engine {
                 if (error.epoch == io.run.epoch) { io.publish_error(error); break; }
             }
         }
-        if (failed || io.stopped()) {
+        const bool batch = workers > 1u && id >= g.send && reduce_ready && !reduced;
+        if (failed || io.stopped(batch ? StopSite::reduce : StopSite::step)) {
             if (id == 0u && io.load(io.run.regions.d_end) == io.run.epoch) {
                 if (abort_peer < io.run.shape.num_ranks) {
                     if (io.notify(abort_peer, true)) ++abort_peer;
@@ -248,36 +356,29 @@ struct Engine {
         }
         if (io.load(io.run.regions.c_end) == io.run.epoch) return Progress::complete;
         if (id < g.send) {
+            if (!data_done) advance_push();
+            // Free coordination is independent of the send cursor and CQ.
             const uint32_t slots = io.run.shape.num_block_slots;
-            if (!data_done) {
-                for (uint32_t j = 0; j < slots && !failed && !io.stopped(); ++j) {
-                    const uint32_t s = (cursor + j) % slots;
-                    io.begin_slot();
-                    transfer(s);
-                    if (!failed && s % g.send == id && !io.stopped()) release(s);
-                    io.end_slot();
-                }
-                cursor = (cursor + 1u) % slots;
-            } else if (!releases_done) {
-                for (uint32_t s = id; s < slots && !failed && !io.stopped(); s += g.send) {
-                    io.begin_slot();
-                    release(s);
-                    io.end_slot();
+            if (!failed && !releases_done && id < slots) {
+                const uint32_t owned = 1u + (slots - 1u - id) / g.send;
+                for (uint32_t j = 0; j < owned && j < kLookahead; ++j) {
+                    release(id + release_cursor * g.send);
+                    if (++release_cursor == owned) release_cursor = 0;
                 }
             }
-            if (!failed && !io.stopped()) {
+            if (!failed) {
                 if (!notified) send_finish();
                 finish_releases();
             }
         }
-        if (!failed && (workers == 1u || id >= g.send) && !reduced && !io.stopped()) reduce();
-        if (id == 0u && !failed && !io.stopped() &&
+        if (!failed && (workers == 1u || id >= g.send) && !reduced) reduce();
+        if (id == 0u && !failed && notified &&
             io.load(io.run.regions.d_end) == io.run.epoch &&
             all_private(p.notify_done, g.send) && all_private(p.reduce_done, g.reduce) && all_ready()) {
             const uint32_t blocks = io.nblocks();
             for (uint32_t s = 0; s < io.run.shape.num_block_slots; ++s)
                 if (io.load(io.run.regions.block_free, s) != expected(s, blocks)) return Progress::pending;
-            if (io.drained() && !io.stopped()) {
+            if (io.drained() && !io.stopped(StopSite::finish)) {
                 io.store(io.run.regions.c_end, 0, io.run.epoch);
                 return Progress::complete;
             }

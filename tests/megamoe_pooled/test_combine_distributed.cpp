@@ -150,10 +150,21 @@ void test_trace_record() {
     sender.ticks[trace::exit] = 1000;
     sender.work[trace::send_submit] = 300;
     sender.detail[trace::row_batches] = sender.detail[trace::slot_scan_count] = 12;
-    sender.detail[trace::task_load_count] = sender.detail[trace::task_store_count] = 12;
+    sender.metrics[trace::submitted_blocks] = sender.metrics[trace::stop_ack] = 12;
+    sender.metrics[trace::last_ack_tick] = 799;
+    sender.metrics[trace::last_data_wqe_tick] = 575;
+    sender.metrics[trace::last_data_cqe_tick] = 690;
     sender.detail[trace::stop_poll_count] = 48;
     sender.detail[trace::cq_poll_count] = 8;
     t::require(trace::valid(sender, 2, 3, 0, true, false, 16), "valid Send trace rejected");
+    t::require(trace::valid_ready(sender, {825}) && !trace::valid_ready(sender, {799}) &&
+               !trace::valid_ready(sender, {851}), "Ready timeline bounds");
+    sender.metrics[trace::last_data_cqe_tick] = 801;
+    t::require(!trace::valid(sender, 2, 3, 0, true, false, 16), "late data CQE accepted");
+    sender.metrics[trace::last_data_cqe_tick] = 690;
+    sender.metrics[trace::bypass_blocks] = 13;
+    t::require(!trace::valid(sender, 2, 3, 0, true, false, 16), "impossible bypass count");
+    sender.metrics[trace::bypass_blocks] = 3;
     t::require(!trace::valid(sender, 1, 3, 0, true, false, 16), "stale trace accepted");
     sender.detail[trace::cq_retired_count] = 9;
     t::require(!trace::valid(sender, 2, 3, 0, true, false, 16), "excessive CQ count accepted");
@@ -168,6 +179,7 @@ void test_trace_record() {
     reducer.ticks[trace::reduce_done] = 950;
     reducer.ticks[trace::exit] = 1000;
     reducer.detail[trace::last_rank_ready_tick] = 799;
+    reducer.metrics[trace::reduce_local_count] = 32;
     reducer.detail[trace::last_ready_rank] = 16;
     t::require(!trace::valid(reducer, 2, 3, 8, false, true, 16), "invalid ready peer accepted");
     reducer.detail[trace::last_ready_rank] = 5;

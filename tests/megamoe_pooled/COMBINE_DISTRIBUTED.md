@@ -166,7 +166,7 @@ python3 tests/megamoe_pooled/run_combine_distributed.py \
 ```
 
 另一端同时启动并设置 `--node-rank 1`。诊断入口使用原 Engine、DeviceIO 和队列，
-增加独立输出参数，每 AIV 在独立的 256 B 槽内直接记录事件，退休时写汇总，
+增加独立输出参数，每 AIV 在独立的 384 B 槽内直接记录事件，退休时写汇总，
 不参与跨核或跨 rank 同步。
 Host 保留原正确性检查，另验记录身份、阶段顺序及发送行数/归约 token 数，输出
 `COMBINE_TRACE` JSON 行。计数器为 `asc_get_system_cycle` 原始值；换算前须确认
@@ -186,10 +186,23 @@ Reduce、ReduceDone、S0 发布 CEnd、退出。`work` 依次累计发送提交�
 | `peer_init_ticks` | IO 构造后检查或构建索引并填充 peer 缓存的设备时间，Host 预构建时间在核外 |
 | `stop_poll_ticks/count`、`local_stop_ticks/count` | 分别累计 Send 在 DataDone 前完整检查和只查 LocalStop 的时间与次数，字段后缀分别为 `_ticks`、`_count` |
 | `row_metadata_ticks`、`row_batches` | 分段准备和行字段读取时间、非空尝试次数，背压恢复另计一次 |
-| `slot_scan_ticks`、`slot_scan_count` | DataDone 前访问一个槽的总时间和次数，包含该次 transfer 和可能的 Free 检查，与行、任务、停止及发送耗时存在重叠 |
-| `task_load_store_ticks`、`task_load_count`、`task_store_count` | SlotTask 读写总时间与各自次数 |
+| `slot_scan_ticks`、`slot_scan_count` | DataDone 前探测或恢复一个槽的总时间和次数，包含该次 transfer，不含独立的 Free 和待回收队列检查，与行、任务、停止及发送耗时存在重叠 |
+| `task_load_store_ticks`、`task_load_count`、`task_store_count` | 保留历史字段，S1 不再访问 GM SlotTask，三项均为 0 |
 | `cq_poll_count`、`cq_retired_count` | DataDone 前实际尝试读取 CQE 的次数及回收的 CQE 数，空队列不计，单个 CQE 可覆盖多个 WQE |
 | `last_rank_ready_tick`、`last_ready_rank` | Reduce 核最后一次新命中 RankReady 的本地时间和发送 rank。每轮遍历全部未命中槽，同轮多次命中取遍历顺序的最后一个。该观测受 RouteReady 及轮询周期影响，无法推断网络到达顺序。纯 Send 核分别填 0 和 UINT32_MAX |
+
+**D3 明细**　第三个 128 B 对应 `progress`。每轮还在全部 AIV 记录之后分配每个目标 128 B 的独立时间戳槽。Host 与设备 trace 必须一起重建。普通入口无这些输出。
+
+| 字段 | 定义 |
+|---|---|
+| `stop_step/segment/ack/free/notify/reduce/finish` | 全程完整检查次数，分别覆盖调度入口和等待、发送段、SendDone、Free、DataDone 与通知、Reduce 批次与末尾、CEnd。各字段均带 `stop_` 前缀 |
+| `reduce_stop_ticks`、`reduce_local_count` | Reduce 批首、批内和末尾的检查总 ticks，及批内 LocalStop 次数。门控等待单独计入 step |
+| `submitted_blocks`、`bypass_blocks`、`peak_pending` | 本核已提交块数、其中旁路提交块数、待回收项数峰值。空分段计入已提交块 |
+| `nonempty_drains` | MTE 实际有搬运需要排空的次数 |
+| `last_data_wqe_tick`、`last_data_cqe_tick`、`last_ack_tick` | 最后一次数据门铃提交、最后一次观测到数据 CQE 回收、最后一次发布 SendDone。未发生的事件留 0 |
+| 顶层 `ready_submit_ticks` | 由每个 Send 核导出其负责的目标 rank 到本地提交 tick 的映射。URMA 记录入队成功，MTE 与自环记录写入调用返回。跨卡可读性仍由传输完成条件保证 |
+
+长尾分析按同一 trace 采样的 rank 和 epoch 对齐 msprof 及 JSON。选取该轮最慢 rank，在其本地时间轴比较数据提交、CQ 回收、SendDone、逐目标 Ready 提交和 Reduce 开始时间。跨卡时钟未校准时不得相减。普通版和 trace 分开运行，即使 epoch 编号相同也无法一一对应慢轮。
 
 分布式快照在每轮 Host 校验后预构建通道索引。普通与 trace 两个入口都使用这份索引。
 单 AIV 的 RowDesc 和 peer 访问保留原路径，`row_batches` 仍统计非空尝试次数。

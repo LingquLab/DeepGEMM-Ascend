@@ -40,7 +40,8 @@ struct HostMteOps {
         std::vector<uint8_t> data;
     };
     const RunConfig& run;
-    Buffer buffers[2];
+    Buffer buffers[3];
+    uint32_t stages_count() const { return c::send_ub_plan(run.shape.hidden).stages; }
     uint32_t max_pending = 0, finishes = 0;
     bool stop_on_finish = false;
     std::vector<uint32_t> stages;
@@ -63,7 +64,7 @@ struct HostMteOps {
         REQUIRE(!b.pending && !b.signaled && bytes <= b.data.size());
         b.source = source; b.bytes = bytes; b.pending = true;
         stages.push_back(stage);
-        const uint32_t pending = buffers[0].pending + buffers[1].pending;
+        const uint32_t pending = buffers[0].pending + buffers[1].pending + buffers[2].pending;
         max_pending = std::max(max_pending, pending);
     }
     void write(uint32_t stage, uint64_t destination, uint32_t bytes) {
@@ -76,7 +77,7 @@ struct HostMteOps {
         buffers[stage].signaled = true;
     }
     void finish() {
-        REQUIRE(!buffers[0].pending && !buffers[1].pending);
+        REQUIRE(!buffers[0].pending && !buffers[1].pending && !buffers[2].pending);
         ++finishes;
         batches.push_back(stages); stages.clear();
         if (stop_on_finish)
@@ -90,11 +91,11 @@ struct IO {
     const RunConfig& run;
     uint32_t id;
     uint64_t issued = 0, retired = 0;
-    uint32_t fault = 0, pending_control = 0;
+    uint32_t fault = 0, pending_control = 0, queue_capacity = 4;
     uint32_t writes = 0, notifications = 0, outputs = 0;
     mutable uint64_t slot_reads = 0, send_done_reads = 0;
     uint32_t services = 0, send_attempts = 0, backpressure_at = kNone;
-    uint32_t task_writes = 0, stop_after_outputs = kNone;
+    uint32_t submitted = 0, bypassed = 0, peak_pending = 0, stop_after_outputs = kNone;
     uint32_t stop_after_writes = kNone, stop_kind = 0, last_ready = kNone;
     uint32_t row_slot = kNone, row_begin = 0, row_end = 0, row_batches = 0;
     RowDesc rows[kBlockM]{};
@@ -117,8 +118,8 @@ struct IO {
         store(run.regions.c_private_progress, i, value);
     }
     uint32_t nblocks() const { return load(run.regions.nblocks); }
-    bool stopped() const;
-    bool local_stopped() const { return load(run.regions.local_stop) == run.epoch; }
+    bool stopped(c::StopSite = c::StopSite::step) const;
+    bool local_stopped(bool = false) const { return load(run.regions.local_stop) == run.epoch; }
     void begin_slot() {}
     void end_slot() {}
     void observed_ready(uint32_t peer) { last_ready = peer; }
@@ -132,16 +133,10 @@ struct IO {
         REQUIRE(s == row_slot && m >= row_begin && m < row_end);
         return rows[m - row_begin];
     }
-    c::SlotTask* task_ptr(uint32_t s) const {
-        const uint32_t workers = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
-        const auto p = c::private_layout(run.shape.num_block_slots, workers, run.shape.num_ranks);
-        return region_ptr<c::SlotTask>(run.workspace_base, run.regions.c_private_progress,
-            p.tasks + (uint64_t{s} * c::groups(workers).send + id) * sizeof(c::SlotTask));
-    }
-    c::SlotTask task(uint32_t s, uint32_t) const { return *task_ptr(s); }
-    void set_task(uint32_t s, uint32_t, c::SlotTask value) {
-        ++task_writes;
-        *task_ptr(s) = value;
+    void submitted_block(bool bypass, uint32_t pending) {
+        ++submitted;
+        bypassed += bypass;
+        peak_pending = std::max(peak_pending, pending);
     }
     ErrorRecord error(uint32_t worker) const;
     void record_error(const ErrorRecord& e);
@@ -362,7 +357,7 @@ struct World {
 
 IO::IO(World& w, Rank& r, uint32_t worker)
     : world(w), rank(r), run(r.run), id(worker), mte_ops(run), mte(mte_ops) {}
-bool IO::stopped() const {
+bool IO::stopped(c::StopSite) const {
     if (load(run.regions.local_stop) == run.epoch) return true;
     for (uint32_t p = 0; p < kNumPools; ++p) if (load(run.regions.abort_slots, p) == run.epoch) return true;
     for (uint32_t r = 0; r < run.shape.num_ranks; ++r) if (load(run.regions.peer_abort, r) == run.epoch) return true;
@@ -389,7 +384,7 @@ bool IO::send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t&
         goal = 0;
     }
     else {
-        if (issued - retired >= 4u) return false;
+        if (issued - retired >= queue_capacity) return false;
         goal = ++issued;
         world.packets.push_back({this, goal, world.tick + 3u + id % 3u, run.shape.rank, row.src_rank,
             0u, source, target, run.shape.hidden * 2u});
@@ -416,7 +411,6 @@ bool IO::notify(uint32_t peer, bool abort) {
     return true;
 }
 bool IO::reduce(uint32_t t, const uint32_t* ids, uint32_t count) {
-    if (stopped()) return false; // Mirror the Device reducer's per-token check.
     std::vector<float> values(run.shape.hidden);
     float squares[64]{};
     const auto ub = c::ub_plan(run.shape, run.output_is_fp32, run.enable_rms_norm);
@@ -441,7 +435,11 @@ bool IO::reduce(uint32_t t, const uint32_t* ids, uint32_t count) {
         else reinterpret_cast<uint16_t*>(run.output_y)[index] = narrow(value);
     }
     ++outputs;
-    if (outputs == stop_after_outputs) store(run.regions.local_stop, 0, run.epoch);
+    if (outputs == stop_after_outputs) {
+        if (!stop_kind) store(run.regions.local_stop, 0, run.epoch);
+        else if (stop_kind == 1) store(run.regions.abort_slots, 0, run.epoch);
+        else store(run.regions.peer_abort, 0, run.epoch);
+    }
     return true;
 }
 
@@ -462,12 +460,12 @@ static void test_partition_and_capacity() {
     REQUIRE(c::ub_plan(s, true, true, 1024).ok);
     const auto send_ub = c::send_ub_plan(5120);
     REQUIRE(send_ub.ok && send_ub.row_bytes == 10240u && send_ub.stride == 10240u);
-    REQUIRE(send_ub.buffer[0] == 8192u && send_ub.buffer[1] == 18432u && send_ub.used == 28672u);
+    REQUIRE(send_ub.buffer[0] == 8192u && send_ub.buffer[1] == 18432u && send_ub.buffer[2] == 28672u && send_ub.used == 38912u && send_ub.stages == 3u);
     auto ep16 = c::send_ub_plan(5120, 16);
-    REQUIRE(ep16.peers == send_ub.used && ep16.used == 29696u);
-    REQUIRE(c::send_ub_plan(5120, kMaxRanks).used == 28672u + kMaxRanks * 64u);
+    REQUIRE(ep16.peers == send_ub.used && ep16.used == 39936u);
+    REQUIRE(c::send_ub_plan(5120, kMaxRanks).used == 38912u + kMaxRanks * 64u);
     auto tight = c::send_ub_plan((deep_gemm::UBSizeBytes - c::kScratchBytes) / 4u, kMaxRanks);
-    REQUIRE(tight.ok && !tight.peers);
+    REQUIRE(tight.ok && tight.stages == 2u && !tight.peers);
     REQUIRE(c::send_ub_plan(5136).stride == 10368u);
     REQUIRE(!c::send_ub_plan(deep_gemm::UBSizeBytes).ok);
     REQUIRE(!c::send_ub_plan(UINT32_MAX).ok);
@@ -480,8 +478,8 @@ static void test_partition_and_capacity() {
     REQUIRE(!c::completion_span(0, 17, 0, 16, span));
 }
 
-static void test_segment_mte() {
-    RunConfig run{}; run.shape.hidden = 5120;
+static void test_segment_mte(uint32_t hidden, uint32_t stages) {
+    RunConfig run{}; run.shape.hidden = hidden;
     const uint32_t bytes = run.shape.hidden * 2u;
     for (uint32_t rows : {0u, 1u, 2u, 3u, 5u, 16u}) {
         std::vector<uint8_t> source(bytes * rows), destination(bytes * rows, 0xcc);
@@ -489,7 +487,7 @@ static void test_segment_mte() {
         HostMteOps ops(run);
         c::SegmentMte<HostMteOps> pipeline(ops);
         // A second segment proves that drain consumes all reuse events and
-        // restarts ping/pong without a phantom wait on an unused buffer.
+        // restarts at stage zero without a phantom wait on an unused buffer.
         for (uint32_t segment = 0; segment < 2u; ++segment) {
             for (uint32_t row = 0; row < rows; ++row)
                 pipeline.submit(reinterpret_cast<uintptr_t>(source.data() + row * bytes),
@@ -498,10 +496,10 @@ static void test_segment_mte() {
             REQUIRE(pipeline.idle() && source == destination);
         }
         REQUIRE(ops.finishes == (rows ? 2u : 0u));
-        REQUIRE(ops.max_pending == std::min(rows, 2u));
+        REQUIRE(ops.max_pending == std::min(rows, stages));
         for (const auto& batch : ops.batches) {
             REQUIRE(batch.size() == rows);
-            for (size_t i = 0; i < batch.size(); ++i) REQUIRE(batch[i] == (i & 1u));
+            for (size_t i = 0; i < batch.size(); ++i) REQUIRE(batch[i] == (i % stages));
         }
     }
 }
@@ -532,7 +530,7 @@ static void test_mixed_mte_and_exit_paths() {
     for (const auto& rank : mixed.ranks) for (const auto& io : rank->adapters) {
         REQUIRE(io->mte.idle());
         for (const auto& batch : io->mte_ops.batches)
-            for (size_t i = 0; i < batch.size(); ++i) REQUIRE(batch[i] == (i & 1u));
+            for (size_t i = 0; i < batch.size(); ++i) REQUIRE(batch[i] == (i % 3u));
     }
     World urma(3, 8, 1, 0, 1, 2);
     urma.finish(); urma.verify();
@@ -574,7 +572,7 @@ static void test_stop_interval() {
     REQUIRE(io.writes == 11 && !io.private_load(0));
 }
 
-static void test_slot_task_writeback() {
+static void test_push_resume() {
     // Rank 1's first segment is entirely remote. The first attempt stalls
     // before row zero, then the same task waits for a delayed completion.
     World world(3, 3, 1, 0, 1, 2);
@@ -582,19 +580,52 @@ static void test_slot_task_writeback() {
     auto& io = *rank.adapters[0];
     io.backpressure_at = 0;
     for (uint32_t i = 0; i < 20 && !io.send_attempts; ++i) world.progress();
-    REQUIRE(io.task_writes == 1 && io.task(0, 0).generation == 1 && !io.issued);
+    REQUIRE(rank.engines[0]->push.active && !io.submitted && !io.issued);
     world.progress();
-    REQUIRE(io.task_writes == 2 && io.issued && !io.retired);
+    REQUIRE(io.submitted == 1 && io.peak_pending == 1 && io.issued && !io.retired);
     for (unsigned retry = 0; retry < 3; ++retry) rank.engines[0]->step();
-    REQUIRE(io.task_writes == 2 && !io.private_load(0) && io.row_batches == 2);
+    REQUIRE(io.submitted == 1 && !io.private_load(0) && io.row_batches == 2);
     REQUIRE(!io.load(rank.run.regions.block_free));
     world.finish(); world.verify();
-    REQUIRE(io.task_writes == rank.blocks.size() + 1);
+    REQUIRE(io.submitted == rank.blocks.size());
 
     World tail(1, 1, 1, 0, 1, 6);
     tail.finish(); tail.verify();
     auto& empty = *tail.ranks[0]->adapters[1];
-    REQUIRE(!empty.writes && !empty.row_batches && empty.task_writes == 1 && empty.task(0, 1).generation == 1);
+    REQUIRE(!empty.writes && !empty.row_batches && empty.submitted == 1 && empty.private_load(1) == 1);
+}
+
+static void test_rotating_probes_and_retirement() {
+    // Keep the preferred slot blocked and expose only a slot beyond the first
+    // two lookahead windows. Split real routes to force ring reuse afterwards.
+    constexpr uint32_t slots = 20;
+    World world(2, 64, 1, 0, slots, 2);
+    auto& rank = *world.ranks[1];
+    std::vector<RowDesc> rows;
+    for (const auto& block : rank.blocks) rows.insert(rows.end(), block.begin(), block.end());
+    REQUIRE(rows.size() > slots);
+    rank.blocks.clear();
+    for (const auto& row : rows) rank.blocks.push_back({row});
+    rank.shared.assign(rows.size(), false);
+    auto& io = *rank.adapters[0];
+    auto& engine = *rank.engines[0];
+    io.queue_capacity = 32;
+    world.hold_gdone = 1;
+    for (uint32_t step = 0; step < 2 * slots; ++step) world.progress();
+    REQUIRE(rank.published == slots && !io.issued);
+    io.store(rank.run.regions.g_done, 9, 1);
+    for (unsigned step = 0; step < 12; ++step) engine.step();
+    REQUIRE(io.submitted == 1 && io.bypassed == 1 && io.issued == 1);
+    REQUIRE(!io.private_load(9) && !io.load(rank.run.regions.block_free, 9));
+    for (unsigned s = 0; s < slots; ++s) io.store(rank.run.regions.g_done, s, 1);
+    for (unsigned step = 0; step < 8; ++step) engine.step();
+    REQUIRE(io.issued == c::kPendingBlocks && io.peak_pending == c::kPendingBlocks);
+    REQUIRE(!io.retired && !engine.data_done && !io.notifications);
+    for (unsigned s = 0; s < slots; ++s)
+        REQUIRE(!io.private_load(s) && !io.load(rank.run.regions.block_free, s));
+    world.hold_gdone = kNone;
+    world.finish(); world.verify();
+    REQUIRE(io.submitted == rows.size() && io.writes == rows.size() && !engine.pending_count);
 }
 
 static void test_cq_budget() {
@@ -642,20 +673,22 @@ static void test_reduce_batches() {
         for (unsigned i = 0; i < 20; ++i) world.progress();
         REQUIRE(!io.outputs && io.load(rank.run.regions.c_return_ctrl) == rank.run.epoch);
         world.hold_route = false;
-        for (unsigned expected : {4u, 8u, 9u}) {
+        for (unsigned expected = workers == 1u ? 4u : 8u; ; expected = std::min(9u, expected + 4u)) {
             world.progress();
             REQUIRE(io.outputs == expected);
             REQUIRE(rank.engines.back()->reduced == (expected == 9u));
+            if (expected == 9u) break;
         }
         world.finish(); world.verify();
     }
-    for (unsigned stop_after : {2u, 4u}) {
-        World world(1, 4, 1, 0, 1, 2);
+    for (unsigned kind : {0u, 1u, 2u}) for (unsigned stop_after : {2u, 8u, 9u, 17u}) {
+        World world(1, 17, 1, 0, 1, 2);
         auto& rank = *world.ranks[0];
         auto& io = *rank.adapters.back();
         io.stop_after_outputs = stop_after;
+        io.stop_kind = kind;
         for (unsigned i = 0; i < 20; ++i) world.progress();
-        REQUIRE(io.stopped() && io.outputs == stop_after);
+        REQUIRE(io.stopped() && io.outputs == (kind ? std::min(17u, (stop_after + 7u) / 8u * 8u) : stop_after));
         REQUIRE(!io.private_load(rank.engines.back()->p.reduce_done));
         REQUIRE(!io.load(rank.run.regions.c_end));
     }
@@ -1219,12 +1252,13 @@ static void test_waits_and_failures() {
 
 int main() {
     test_partition_and_capacity(); std::puts("PASS partition and UB capacity");
-    test_segment_mte(); std::puts("PASS whole-row ping/pong, odd segments, reuse and empty drains");
+    test_segment_mte(5120, 3); test_segment_mte(51200, 2); std::puts("PASS whole-row two and three-stage MTE, odd segments, reuse and empty drains");
     test_mixed_mte_and_exit_paths(); std::puts("PASS mixed MTE/URMA rows, backpressure, invalid row and stop during drain");
     test_stop_interval(); std::puts("PASS local/peer/pool stop cadence and unsent suffix after backpressure");
-    test_slot_task_writeback(); std::puts("PASS slot task writeback on generation and cursor changes only");
+    test_push_resume(); std::puts("PASS PushState resumes, CQ-only retry and empty owners");
+    test_rotating_probes_and_retirement(); std::puts("PASS lookahead, pending queue capacity, delayed CQ and slot reuse");
     test_cq_budget(); std::puts("PASS bounded CQ progress and independent control budget");
-    test_reduce_batches(); std::puts("PASS Reduce readiness, four-token batches, tails and stop");
+    test_reduce_batches(); std::puts("PASS Reduce readiness, 4 and 8 token batches, tails and stop");
     test_quiescent_send(); std::puts("PASS quiescent Send, final Free coordination, single-AIV Reduce and Abort");
     test_peer_channel_index(); std::puts("PASS per-Send peer indices, unified abort entry and constant-time lookup");
     test_udma_guards(); std::puts("PASS UDMA metadata, SQ/CQ, depth and remote EID guards");

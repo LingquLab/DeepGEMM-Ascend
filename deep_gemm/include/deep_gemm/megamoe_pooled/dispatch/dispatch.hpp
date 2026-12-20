@@ -282,7 +282,6 @@ void vf_route_tile(__ubuf__ uint64_t* idx, __ubuf__ const uint8_t* own, __ubuf__
         asc_stcg(&entry->alpha_bits, alpha);
         asc_stcg(&entry->reserved, t);
     }
-    asc_threadfence();
 }
 
 // 512-thread SIMT VF: fused Stage 1 + Stage 2a for pure-WRITE paths (MTE & URMA Peer-Mem Meta),

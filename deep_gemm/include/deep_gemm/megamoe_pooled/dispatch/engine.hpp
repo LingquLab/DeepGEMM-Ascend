@@ -397,7 +397,7 @@ private:
         io_.barrier_ddr();
         io_.store_barrier_tag(layout_, local_id_, pack_barrier_tag(run_.epoch, phase));
         uint64_t wait_begin = 0ull;
-        uint32_t wait_iters = 0u;
+        uint32_t wait_iters = 1u;
         uint32_t next_w = 0u;
         for (;;) {
             bool all_done = false;
@@ -416,12 +416,15 @@ private:
                 if constexpr (kEnableTrace) {
                     if (wait_begin != 0ull) {
                         trace_.end(TraceEvent::kPoolBarrierWait, wait_begin, phase, pool_size_,
-                                   wait_iters, kTraceSideLifecycle);
+                                   wait_iters - 1u, kTraceSideLifecycle);
                     }
                 }
-                return !io_.stopped();
+                return !io_.local_abort_active();
             }
-            if ((wait_iters & kStopPollMask) == 0u && io_.stopped()) {
+            if constexpr (kEnableTrace) {
+                if (wait_begin == 0ull) wait_begin = trace_.now();
+            }
+            if ((wait_iters & 15u) == 0u && io_.stopped()) {
                 if constexpr (kEnableTrace) {
                     if (wait_begin != 0ull) {
                         trace_.end(TraceEvent::kPoolBarrierWait, wait_begin, phase, pool_size_,
@@ -431,15 +434,16 @@ private:
                 return false;
             }
             if constexpr (requires(IO& io) { io.help_copy(layout_); }) {
-                if (phase == 5u) io_.help_copy(layout_);
+                if (phase == 5u && (local_id_ >= kMaxParallelOwners || wait_iters >= 2u)) {
+                    io_.help_copy(layout_);
+                }
             }
-            io_.poll_send_queues();
-            if (io_.transport_error() != 0u) {
-                fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, local_id_, 0u, io_.transport_error());
-                return false;
-            }
-            if constexpr (kEnableTrace) {
-                if (wait_begin == 0ull) wait_begin = trace_.now();
+            if (phase != 5u) {
+                io_.poll_send_queues();
+                if (io_.transport_error() != 0u) {
+                    fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, local_id_, 0u, io_.transport_error());
+                    return false;
+                }
             }
             ++wait_iters;
             io_.backoff();
@@ -1592,6 +1596,10 @@ private:
                     progressed |= step_emit_nonblocking(pending, use_fast_wqe && !fast_send.done);
                     if (has_local_error_) return false;
                 }
+                if (!route_pending_ && (use_fast_wqe ? fast_send.done : send_cursor.done) &&
+                    !pending.active && no_more_emit_work) {
+                    break;
+                }
 
                 if constexpr (requires(IO& io) { io.help_copy(layout_); }) {
                     if (!pending.active) progressed |= io_.help_copy(layout_);
@@ -1657,7 +1665,7 @@ private:
     __aicore__ bool stage4_drain_and_finish(uint32_t total_shared_blocks, uint32_t total_routed_blocks) {
         {
             uint64_t drain_begin = 0ull;
-            uint32_t drain_iters = 0u;
+            uint32_t drain_iters = 1u;
             while (!io_.all_send_queues_drained()) {
                 if ((drain_iters & 15u) == 0u && io_.stopped()) return false;
                 if constexpr (kEnableTrace) {

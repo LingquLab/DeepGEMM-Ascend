@@ -1834,10 +1834,10 @@ struct DeviceIO {
             auto* ub_cache = ub_at<DispatchTileXRPeerCacheEntry>(kUbFastWqePeerCacheOff) + (separate ? qi * R : 0u);
             DispatchQueue& q = data_qs[qi];
             if (q.staged) q.flush();
-            // For small/medium BS (T <= 128), all owned peers fit in 1 single doorbell (20..36 BBs),
-            // avoiding a 2nd VF + DSB_DDR + Doorbell + Fence round-trip that delays the tail peers.
+            // For T <= 256 (<= 24 rows/peer), all owned peers fit in 1 single doorbell (<= 60 BBs),
+            // while T >= 512 uses 40-BB Wave-0 (2 peers x 19 BBs = 38 BBs) for 50/50 RX-TX overlap.
             const bool is_wave0 = !(st.wave_sent_mask & (1u << qi));
-            const uint32_t wave_cap = (run.shape.num_tokens <= 128u || !is_wave0)
+            const uint32_t wave_cap = (run.shape.num_tokens <= 256u || !is_wave0)
                 ? kFastWqeMaxBatchBbs : kFastWqeWave0BatchBbs;
             if (q.free_sq_bbs() < wave_cap || q.free_cq_slots() < 2u) {
                 q.poll();

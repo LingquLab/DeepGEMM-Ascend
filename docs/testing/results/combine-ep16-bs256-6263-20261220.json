@@ -1,0 +1,534 @@
+{
+  "evidence": {
+    "date_utc": "2026-12-20",
+    "task_id": "combine-6263-bs256-profile-20261220",
+    "event_id": "green-f46cd13c5f784d8da4d49be01144aaef",
+    "revision": "e62965095c58f77f7922f2ac360677d163002999",
+    "script_revision": "68ed13d5ff0a9e9e6f1396c3980f48580fe81cb5",
+    "status": "PASS",
+    "kind": "Selected numeric evidence returned by CrossZone; not raw profiler export"
+  },
+  "case": {
+    "hosts": [
+      "7.248.102.62",
+      "7.248.102.63"
+    ],
+    "world": 16,
+    "tokens_per_rank": 256,
+    "hidden": 5120,
+    "topk": 6,
+    "dtype": "BF16",
+    "aivs": 16,
+    "send_aivs": 8,
+    "reduce_aivs": 8,
+    "shared": 0,
+    "rms": false,
+    "cross_host": "URMA Z direct",
+    "same_host": "MTE"
+  },
+  "checked_rank_rounds": {
+    "correctness": 32,
+    "baseline": 960,
+    "trace": 208
+  },
+  "all_launchers_exit_code": 0,
+  "cleanup_errors": [],
+  "owned_native_pids_remaining": [],
+  "log_root_on_each_host": "/home/cyj/combine-6263-bs256-profile-a1089f4b6d73",
+  "metric": "msprof named kernel Task Duration(us); maximum over 16 ranks at each iteration",
+  "baseline": {
+    "warmup": 10,
+    "statistics": {
+      "samples": 50,
+      "min_us": 1571.566,
+      "mean_us": 1642.06198,
+      "median_us": 1595.223,
+      "p95_us": 2049.523,
+      "max_us": 2256.808,
+      "stddev_us": 145.87288988533683
+    },
+    "rank_medians_us": [
+      1530.1545,
+      1589.881,
+      1589.3965,
+      1583.559,
+      1584.4505,
+      1578.489,
+      1569.571,
+      1566.24,
+      1540.9785,
+      1518.646,
+      1516.169,
+      1534.749,
+      1528.217,
+      1524.8745,
+      1512.342,
+      1523.023
+    ],
+    "profiler": "task-time=on ai-core=off aicpu=off"
+  },
+  "trace": {
+    "warmup": 3,
+    "statistics": {
+      "samples": 10,
+      "min_us": 1578.983,
+      "mean_us": 1604.9561,
+      "median_us": 1604.338,
+      "p95_us": 1648.124,
+      "max_us": 1648.124,
+      "stddev_us": 17.94643962712383
+    },
+    "rank_medians_us": [
+      1545.0295,
+      1598.695,
+      1599.691,
+      1602.517,
+      1592.487,
+      1593.3205,
+      1580.503,
+      1578.726,
+      1554.524,
+      1545.779,
+      1552.5825,
+      1539.9705,
+      1542.146,
+      1531.1995,
+      1506.135,
+      1530.339
+    ],
+    "profiler": "task-time=on ai-core=on aic-metrics=PipeUtilization aicpu=off",
+    "retained_aiv_records": 2560,
+    "system_ticks_per_us": 1000,
+    "per_rank_median_span_to_msprof_ratio_range": [
+      0.998877086234051,
+      0.9990895606526846
+    ],
+    "rank_with_largest_median": 3,
+    "rank3_stage_us": {
+      "initialize": {
+        "mean": 81.13266875,
+        "median": 81.54,
+        "p95": 102.499
+      },
+      "send_data": {
+        "mean": 1093.3019125,
+        "median": 1093.38,
+        "p95": 1107.466
+      },
+      "send_notify": {
+        "mean": 42.5315,
+        "median": 44.19,
+        "p95": 57.844
+      },
+      "send_tail": {
+        "mean": 366.479975,
+        "median": 366.0035,
+        "p95": 406.976
+      },
+      "reduce_ready_gate": {
+        "mean": 1256.996725,
+        "median": 1254.8845,
+        "p95": 1293.36
+      },
+      "reduce_active": {
+        "mean": 257.477625,
+        "median": 257.39,
+        "p95": 259.609
+      },
+      "reduce_tail": {
+        "mean": 17.0728375,
+        "median": 16.4805,
+        "p95": 21.317
+      },
+      "send_submit_calls": {
+        "mean": 57.4956375,
+        "median": 57.5425,
+        "p95": 60.466
+      },
+      "queue_service_calls": {
+        "mean": 3.3244,
+        "median": 3.266,
+        "p95": 3.871
+      },
+      "mte_drain_calls": {
+        "mean": 16.8388375,
+        "median": 16.7985,
+        "p95": 17.477
+      },
+      "reduce_calls": {
+        "mean": 76.4445,
+        "median": 76.743,
+        "p95": 77.805
+      },
+      "send_unattributed": {
+        "mean": 1015.6430375,
+        "median": 1013.5855,
+        "p95": 1029.463
+      }
+    },
+    "rank3_pipeline_means": {
+      "aiv_scalar_ratio": 0.99,
+      "aiv_mte2_ratio": 0.0217,
+      "aiv_mte3_ratio": 0.0296,
+      "aiv_vec_ratio": 0.0051,
+      "aiv_scalar_time_us": 1586.289,
+      "aiv_mte2_time_us": 34.6172,
+      "aiv_mte3_time_us": 47.4515,
+      "aiv_vec_time_us": 8.6765
+    },
+    "representative": {
+      "rank": 3,
+      "epoch": 10,
+      "task_duration_us": 1601.249,
+      "points": [
+        "entry",
+        "initialized",
+        "first_send",
+        "data_done",
+        "notify_done",
+        "first_reduce",
+        "reduce_done",
+        "c_end",
+        "exit"
+      ],
+      "points_unit": "us relative to the earliest AIV entry on this rank",
+      "work": [
+        "send_submit",
+        "queue_service",
+        "mte_drain",
+        "reduce_call"
+      ],
+      "work_unit": "us cumulative scalar call duration",
+      "lanes": [
+        {
+          "worker": 0,
+          "points_us": [
+            0.0,
+            89.457,
+            102.037,
+            1194.85,
+            1241.882,
+            null,
+            null,
+            1593.351,
+            1593.373
+          ],
+          "work_us": [
+            57.884,
+            3.934,
+            16.755,
+            0.0
+          ]
+        },
+        {
+          "worker": 1,
+          "points_us": [
+            0.204,
+            88.526,
+            97.862,
+            1173.18,
+            1231.376,
+            null,
+            null,
+            null,
+            1595.447
+          ],
+          "work_us": [
+            54.491,
+            3.43,
+            16.671,
+            0.0
+          ]
+        },
+        {
+          "worker": 2,
+          "points_us": [
+            0.302,
+            99.963,
+            107.904,
+            1186.1,
+            1230.075,
+            null,
+            null,
+            null,
+            1599.436
+          ],
+          "work_us": [
+            56.611,
+            3.573,
+            16.444,
+            0.0
+          ]
+        },
+        {
+          "worker": 3,
+          "points_us": [
+            0.0,
+            101.401,
+            109.456,
+            1199.105,
+            1236.429,
+            null,
+            null,
+            null,
+            1593.65
+          ],
+          "work_us": [
+            57.515,
+            3.817,
+            16.268,
+            0.0
+          ]
+        },
+        {
+          "worker": 4,
+          "points_us": [
+            0.231,
+            88.857,
+            97.784,
+            1170.565,
+            1228.409,
+            null,
+            null,
+            null,
+            1596.948
+          ],
+          "work_us": [
+            55.131,
+            4.07,
+            16.799,
+            0.0
+          ]
+        },
+        {
+          "worker": 5,
+          "points_us": [
+            0.125,
+            86.505,
+            97.54,
+            1175.76,
+            1226.674,
+            null,
+            null,
+            null,
+            1596.618
+          ],
+          "work_us": [
+            60.451,
+            3.388,
+            16.68,
+            0.0
+          ]
+        },
+        {
+          "worker": 6,
+          "points_us": [
+            0.057,
+            101.362,
+            109.257,
+            1196.249,
+            1228.236,
+            null,
+            null,
+            null,
+            1598.525
+          ],
+          "work_us": [
+            60.705,
+            3.482,
+            17.02,
+            0.0
+          ]
+        },
+        {
+          "worker": 7,
+          "points_us": [
+            0.256,
+            101.042,
+            109.261,
+            1202.523,
+            1227.93,
+            null,
+            null,
+            null,
+            1598.469
+          ],
+          "work_us": [
+            57.656,
+            4.043,
+            17.218,
+            0.0
+          ]
+        },
+        {
+          "worker": 8,
+          "points_us": [
+            0.015,
+            56.312,
+            null,
+            null,
+            null,
+            1321.896,
+            1577.671,
+            null,
+            1594.151
+          ],
+          "work_us": [
+            0.0,
+            0.0,
+            0.0,
+            76.802
+          ]
+        },
+        {
+          "worker": 9,
+          "points_us": [
+            0.015,
+            56.353,
+            null,
+            null,
+            null,
+            1320.67,
+            1577.724,
+            null,
+            1594.205
+          ],
+          "work_us": [
+            0.0,
+            0.0,
+            0.0,
+            76.886
+          ]
+        },
+        {
+          "worker": 10,
+          "points_us": [
+            0.016,
+            76.755,
+            null,
+            null,
+            null,
+            1320.615,
+            1576.641,
+            null,
+            1597.231
+          ],
+          "work_us": [
+            0.0,
+            0.0,
+            0.0,
+            74.598
+          ]
+        },
+        {
+          "worker": 11,
+          "points_us": [
+            0.016,
+            77.222,
+            null,
+            null,
+            null,
+            1320.642,
+            1577.888,
+            null,
+            1594.303
+          ],
+          "work_us": [
+            0.0,
+            0.0,
+            0.0,
+            77.169
+          ]
+        },
+        {
+          "worker": 12,
+          "points_us": [
+            0.013,
+            75.269,
+            null,
+            null,
+            null,
+            1320.702,
+            1578.394,
+            null,
+            1594.86
+          ],
+          "work_us": [
+            0.0,
+            0.0,
+            0.0,
+            77.018
+          ]
+        },
+        {
+          "worker": 13,
+          "points_us": [
+            0.013,
+            76.632,
+            null,
+            null,
+            null,
+            1320.595,
+            1578.34,
+            null,
+            1594.828
+          ],
+          "work_us": [
+            0.0,
+            0.0,
+            0.0,
+            77.085
+          ]
+        },
+        {
+          "worker": 14,
+          "points_us": [
+            0.015,
+            75.066,
+            null,
+            null,
+            null,
+            1320.567,
+            1576.508,
+            null,
+            1597.179
+          ],
+          "work_us": [
+            0.0,
+            0.0,
+            0.0,
+            74.065
+          ]
+        },
+        {
+          "worker": 15,
+          "points_us": [
+            0.015,
+            58.156,
+            null,
+            null,
+            null,
+            1320.744,
+            1577.947,
+            null,
+            1594.36
+          ],
+          "work_us": [
+            0.0,
+            0.0,
+            0.0,
+            77.19
+          ]
+        }
+      ]
+    }
+  },
+  "limitations": [
+    "Preloaded Mock D/G C-only fixture; no concurrent GMM or dynamic ring refill.",
+    "No shared rank clock: the primary metric is not a cross-rank wall-clock span.",
+    "Stage statistics aggregate per-AIV samples; overlapping phases and medians are not additive.",
+    "Unattributed Send time is outside the three measured call families; it is not measured NIC time.",
+    "Pipeline ratios may overlap; scalar includes control and polling.",
+    "Baseline and trace use separate 50/10-sample windows and profiler settings; their difference is not isolated observer overhead."
+  ]
+}

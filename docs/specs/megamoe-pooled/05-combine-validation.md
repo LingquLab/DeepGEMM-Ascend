@@ -421,3 +421,129 @@ same correctness/profile layout as above. Master is `.63`, domain 0, ports
 `combine-6364-performance-summary.json`. This capture gives whole-kernel task
 durations; stage attribution requires the separate opt-in trace build described
 in the runner guide. Its results must remain separate from this baseline.
+
+### Stage observer recovery and EP16 .62/.63 profiling: PASS (2026-12-20)
+
+Tested business candidate: `e62965095c58f77f7922f2ac360677d163002999`.
+The initial opt-in trace builds produced invalid identity fields and repeated
+counter values when exporting a local Record aggregate; typed retirement-time
+stores alone did not resolve this. These failed records are diagnostic evidence,
+not usable phase timings. The candidate records milestones directly into a
+private GM slot per AIV, following the existing flat PipelineTimer store pattern.
+The exact compiler cause of the failed aggregate export has not been established.
+
+The repaired observer first passed a one-epoch EP8 test on `.61`: all eight ranks
+and 128 AIV records passed identity, ordering and work-count validation. An EP16
+attempt on `.61/.62` later stopped after the 120-second occupancy wait because
+all eight `.61` devices were busy; no NPU was launched by that attempt. After
+the user selected idle `.62/.63`, both hosts received the same complete tracked
+LF snapshot at `/home/cyj/DeepGEMM-Ascend-combine-e62965095c58-6263-lf`.
+Plain and trace device/Host builds passed and corresponding hashes matched.
+
+| Mode | Device ELF bytes / SHA256 | Native Host bytes / SHA256 |
+|---|---|---|
+| Plain | 60240 / `440106ccff57711592faa0db9c2fc829673a89fae6f112fbf271194bae80c313` | 82008 / `716c196e8154c187aef0e70b08e2e330ac716abc5a000a8c28fe4753e3638b4b` |
+| Trace | 61512 / `cc5e2f3a0e5341bcb628da61fba1e45f88ec2c984dd791cdf524309853803caa` | 82360 / `1c2e4c98afe8bee9a9e5f847f6a8364fbb1db7b97437df54d9103e026a14a749` |
+
+The installed CANN/SDK and hardware are those above; TileXR library hash is
+`ce5567f8e3d117a7b443095f49a37917ebcc0450d4ceb094c0afed3b6619104b`
+on both hosts. The plain kernel matches the earlier device ELF, but this
+Host hash is recorded separately. No target dependency installation, device reset,
+clock change or unrelated process termination was used.
+
+Case: EP16, 256 tokens per rank, H5120, TopK6, BF16, eight Send and eight
+Reduce AIVs, no Shared or RMS. Each phase checked all devices idle before
+launch. The two-epoch unprofiled gate passed 32 rank-rounds. The plain build
+passed all 960 rank-rounds under task-time-only msprof; retain 50 of 60 tasks
+per rank after ten warmups. The trace build passed all 208 rank-rounds under
+`--task-time=on --ai-core=on --aic-metrics=PipeUtilization --aicpu=off`;
+retain ten of 13 tasks after three warmups. All 16 ranks passed every phase,
+both launchers returned zero for every phase, and there were no cleanup
+errors or owned native rank processes remaining.
+
+| Statistic of per-iteration maximum over 16 ranks | Plain baseline (us), n=50 | Diagnostic trace (us), n=10 |
+|---|---:|---:|
+| Minimum | 1571.566 | 1578.983 |
+| Mean | 1642.062 | 1604.956 |
+| Median / P50 | 1595.223 | 1604.338 |
+| P95 | 2049.523 | 1648.124 |
+| Maximum | 2256.808 | 1648.124 |
+| Population standard deviation | 145.873 | 17.946 |
+
+The formal baseline is the plain column. Trace P50 is 9.115 us (about 0.57%)
+higher, but the windows, sample counts and profiler settings differ; neither
+this difference nor the lower trace mean isolates observer overhead. These
+data also do not establish a code speedup over runs on different host pairs.
+
+All 3328 trace records passed the native identity/order/work checks; 2560
+records remain after warmup removal. Each Send AIV handled 192 rows and each
+Reduce AIV handled 32 tokens. The analyzer converted 950DT system ticks using
+1000 ticks/us and checked every retained rank/epoch span against its matching
+official task duration. Per-rank median ratios range from 0.998877 to 0.999090,
+supporting the time scale used here. Cross-rank timestamps are not merged into
+a common wall clock.
+
+Rank 3 on `.62` has the largest diagnostic rank median (1602.517 us). Its
+phase statistics below aggregate 80 Send-AIV samples or 80 Reduce-AIV samples
+(eight workers over ten retained epochs); they are not 80 independent runs.
+
+| Rank 3 interval | Mean (us) | Median (us) | Meaning |
+|---|---:|---:|---|
+| Send initialized to DataDone | 1093.302 | 1093.380 | Entire data phase, including state-machine work and waits |
+| DataDone to NotifyDone | 42.532 | 44.190 | Includes all-Send rendezvous and Ready publication |
+| NotifyDone to Send exit | 366.480 | 366.004 | Finishing/release checks and waiting for CEnd |
+| Reduce initialized to first reduce call | 1256.997 | 1254.885 | Ready gate and progress-loop work |
+| First reduce call to ReduceDone | 257.478 | 257.390 | Whole Reduce phase, including work between token calls |
+| ReduceDone to exit | 17.073 | 16.481 | Final rendezvous |
+
+The longest elapsed interval is the Reduce Ready gate, overlapping the Send
+data phase. It is waiting before reduction, not 1.25 ms of vector reduction.
+Send and Reduce rows run concurrently, and medians from different workers
+must not be added as sequential kernel phases.
+
+Rank 3's mean send/queue-service/MTE-drain call accumulations are 57.496,
+3.324 and 16.839 us. About 1015.643 us (92.90% of its mean Send data phase)
+lies outside those measured call families. The mean Reduce call accumulation
+is 76.445 us within a 257.478 us Reduce phase, leaving 181.033 us outside the
+calls. These residuals include unmeasured control, metadata access, polling
+and observer overhead; they do not measure pure NIC or DMA time.
+
+Official rank-3 mean pipeline ratios are AIV Scalar 99.00%, MTE2 2.17%,
+MTE3 2.96%, Vector 0.51%. Reported mean times are 1586.289, 34.617, 47.4515
+and 8.6765 us respectively. These are overlapping profiler metrics, not an
+exclusive decomposition. They support investigating scalar control/progress
+rather than treating the 257 us Reduce phase as vector arithmetic alone.
+
+Source inspection identifies concrete candidates for the unmeasured Send
+interval: per-row `io.stopped()`, scalar Row/Block/task loads, slot/completion
+checks and their acquire barriers. A no-abort `any_abort_active` at EP16 reads
+one LocalStop, five pool Abort and 16 PeerAbort words: 22 GM loads per check.
+The successful 192-row loop alone implies at least 4224 such flag reads per
+Send worker, before outer-loop checks. This is a static source count, not a
+measured attribution of the 1015.643 us. Further scoped timing would be needed
+before changing polling frequency, visibility barriers or the stop protocol.
+
+Representative rank-3 epoch 10 has official duration 1601.249 us. Relative to
+its earliest AIV entry, Send workers reach DataDone at 1170.565–1202.523 us,
+NotifyDone at 1226.674–1241.882 us; Reduce starts at 1320.567–1321.896 us and
+finishes at 1576.508–1578.394 us. S0 publishes CEnd at 1593.351 us and the last
+AIV exits at 1599.436 us. This is one representative local-rank timeline.
+
+![Representative 16-AIV stage timeline](../../testing/results/combine-ep16-bs256-6263-stage-timeline.svg)
+
+The [selected numeric evidence](../../testing/results/combine-ep16-bs256-6263-20261220.json)
+records the returned statistics, milestones and evidence identity. Raw profiler
+artifacts remain on their originating hosts under
+`/home/cyj/combine-6263-bs256-profile-a1089f4b6d73/{correctness,baseline,trace}/`.
+Each phase retains `receipt.json`, `node-summary.json`, native rank logs and,
+when enabled, `profiler/rank-<global-rank>/` raw/CSV data. Master is `.62`,
+domain 0, ports 29842/29843/29844 respectively. Green retains
+`combine-6263-performance-summary.json`; execution used CrossZoneScript
+`68ed13d5ff0a9e9e6f1396c3980f48580fe81cb5`, task
+`combine-6263-bs256-profile-20261220`, iteration 1.
+
+This remains a C-only preloaded Mock D/G fixture. It does not validate true
+concurrent GMM production, dynamic ring refill, other Shapes or EP sizes,
+exclusive occupancy throughout the measurement, network bandwidth or a
+performance optimization. No production kernel or synchronization change was
+made for this analysis.

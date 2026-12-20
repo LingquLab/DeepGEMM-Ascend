@@ -180,3 +180,14 @@ Reduce、ReduceDone、S0 发布 CEnd、退出。`work` 依次累计发送提交�
 
 插桩构建只用于诊断。报告其相对独立、未插桩基线的时间变化；不要把插桩结果
 替代性能基线。原始记录和 msprof 应按 rank、epoch 对齐，先剔除预热，再分析。
+
+2026-12-20 已在 `.62/.63` 完成同一 Shape 的普通版基线及阶段诊断，候选为
+`e62965095c58f77f7922f2ac360677d163002999`。普通版 P50 为 1595.223 us、
+P95 为 2049.523 us；trace P50 为 1604.338 us。全部 16 rank 通过，保留
+2560 条阶段记录，并通过与官方 Task Duration 的时间尺度校验。
+rank 3 的 Reduce Ready 等待中位数约 1255 us，Reduce 阶段约 257 us；
+Send 初始化完成至 DataDone 约 1093 us。这些并行区间不能相加。
+阶段表、调用区间残差、流水线指标和范围见
+[验证记录](../../docs/specs/megamoe-pooled/05-combine-validation.md)，
+复现脚本及新 Bridge 启动方式见
+[绿区交接](../../docs/testing/megamoe-pooled-combine-green-zone.md)。

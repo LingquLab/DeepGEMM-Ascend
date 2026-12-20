@@ -65,9 +65,9 @@ inline constexpr uint32_t kDispatchSimtEmitThreads = kBlockM;
 inline constexpr uint32_t kDispatchSimtPeerThreads = kMaxRanks;
 inline constexpr uint32_t kMaxFastExperts = 4096u;
 inline constexpr uint32_t kFastWqeMaxBatchBbs = 128u;
-// Four complete 32-row batched ranges (4 * 19 = 76 BBs <= 80) so N_D=16 Wave 0
-// delivers batch 0 of all 4 owned peers in 1 Doorbell (1 single wave at T=256, 2 waves at T=512).
-inline constexpr uint32_t kFastWqeWave0BatchBbs = 80u;
+// Two complete 32-row batched ranges (2 * 19 = 38 BBs <= 40 at T=512; 2 * 15 = 30 BBs at T=256)
+// so Wave 0 delivers 32/64 ranks immediately (all 6 experts form Block 0 and overlap copy with Wave 1!).
+inline constexpr uint32_t kFastWqeWave0BatchBbs = 40u;
 inline constexpr uint32_t kFastWqeMaxRanges = 32u;
 inline constexpr uint32_t kFastWqeMaxLocalExperts = 16u;
 inline constexpr uint32_t kFastWqeLanesPerJob = 16u;

@@ -468,12 +468,12 @@ struct HostIO {
         if (ch == nullptr) { io_error = 1u; return false; }
         const uint32_t H = run.shape.hidden;
         const uint32_t sf_bytes = static_cast<uint32_t>(sf1_row_bytes(H));
-        const uint64_t dst_rel =
-            l.inbox_payload_off +
-            (static_cast<uint64_t>(run.shape.rank) * l.recv_payload_rows_per_src + src_row_seq) *
-                l.row_payload_stride;
-        uint64_t dst_addr = 0u;
-        if (!remote_address(*ch, false, dst_rel, l.row_payload_stride, dst_addr)) {
+        const uint64_t row_idx = static_cast<uint64_t>(run.shape.rank) * l.recv_payload_rows_per_src + src_row_seq;
+        const uint64_t dst_x_rel = l.inbox_payload_off + row_idx * H;
+        const uint64_t dst_sf_rel = l.inbox_sf_off + row_idx * sf_bytes;
+        uint64_t dst_x_addr = 0u, dst_sf_addr = 0u;
+        if (!remote_address(*ch, false, dst_x_rel, H, dst_x_addr) ||
+            !remote_address(*ch, false, dst_sf_rel, sf_bytes, dst_sf_addr)) {
             io_error = 2u;
             return false;
         }
@@ -481,9 +481,8 @@ struct HostIO {
             static_cast<uintptr_t>(run.input_x + static_cast<uint64_t>(token) * H));
         const auto* src_sf = reinterpret_cast<const uint8_t*>(
             static_cast<uintptr_t>(run.input_x_sf + static_cast<uint64_t>(token) * sf_bytes));
-        auto* dst = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(dst_addr));
-        std::memcpy(dst, src_x, H);
-        std::memcpy(dst + H, src_sf, sf_bytes);
+        std::memcpy(reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(dst_x_addr)), src_x, H);
+        std::memcpy(reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(dst_sf_addr)), src_sf, sf_bytes);
         return true;
     }
 
@@ -517,8 +516,10 @@ struct HostIO {
         auto* x1_base = region_ptr<uint8_t>(run.workspace_base, run.regions.x1, x1_byte_offset(slot, 0u, 0u, H));
         auto* sf1_base = region_ptr<uint8_t>(
             run.workspace_base, run.regions.sf1, sf1_elem_offset(slot, 0u, 0u, H) * sizeof(int16_t));
-        const auto* inbox_payload = region_ptr<uint8_t>(
+        const auto* inbox_x = region_ptr<uint8_t>(
             run.workspace_base, run.regions.d_recv_inbox, l.inbox_payload_off);
+        const auto* inbox_sf = region_ptr<uint8_t>(
+            run.workspace_base, run.regions.d_recv_inbox, l.inbox_sf_off);
 
         for (uint32_t m = 0u; m < valid; ++m) {
             const uint32_t src = row_src[m];
@@ -530,11 +531,10 @@ struct HostIO {
                 std::memcpy(x1_base + static_cast<uint64_t>(m) * H, sx, H);
                 std::memcpy(sf1_base + static_cast<uint64_t>(m) * sf_bytes, ssf, sf_bytes);
             } else {
-                const uint64_t off =
-                    (static_cast<uint64_t>(src) * l.recv_payload_rows_per_src + row_payload_seq[m]) *
-                    l.row_payload_stride;
-                std::memcpy(x1_base + static_cast<uint64_t>(m) * H, inbox_payload + off, H);
-                std::memcpy(sf1_base + static_cast<uint64_t>(m) * sf_bytes, inbox_payload + off + H, sf_bytes);
+                const uint64_t row_idx =
+                    static_cast<uint64_t>(src) * l.recv_payload_rows_per_src + row_payload_seq[m];
+                std::memcpy(x1_base + static_cast<uint64_t>(m) * H, inbox_x + row_idx * H, H);
+                std::memcpy(sf1_base + static_cast<uint64_t>(m) * sf_bytes, inbox_sf + row_idx * sf_bytes, sf_bytes);
             }
         }
     }
@@ -2145,7 +2145,7 @@ void test_batch_protocol() {
     for (uint32_t room = 0; room <= 64; ++room) {
         for (uint32_t rows = 1u; rows <= kDefaultPayloadBatchRows; ++rows) {
             uint32_t sent = 0u;
-            if (room < 4u) {
+            if (room < kBatchMinBbs) {
                 CHECK(fit_data_rows(room, rows, true) == 0u);
                 continue;
             }
@@ -2153,7 +2153,7 @@ void test_batch_protocol() {
                 const uint32_t n = fit_data_rows(room, rows - sent, true);
                 CHECK(n > 0u && sent + n <= rows);
                 sent += n;
-                CHECK(2u * ((n + 1u) / 2u) + (sent == rows ? 2u : 0u) <= room);
+                CHECK(kFastWqeDataBbs * ((n + kFastWqeRowsPerJob - 1u) / kFastWqeRowsPerJob) + (sent == rows ? 3u : 0u) <= room);
             }
         }
     }
@@ -2266,7 +2266,8 @@ void test_fast_wqe_bit_layout_and_channel_abi() {
     pc.remote_base = 0x800000000ull;
     pc.bytes = 0x10000000ull;
 
-    // Range with 3 rows (odd): job 0 = 2-row 4-SGE, job 1 = 1-row 2-SGE, job 2 = 1-BB chunk_ready
+    // Range with 5 rows: job 0 = 4-row 4-SGE X-only, job 1 = 1-row 1-SGE X-only,
+    // job 2 = 1-BB packed SF, job 3 = 1-BB chunk_ready
     DispatchFastWqeRange rg{};
     rg.inbox_rel = 0x10000ull;
     rg.ready_dst_rel = 0x20000ull;
@@ -2274,10 +2275,10 @@ void test_fast_wqe_bit_layout_and_channel_abi() {
     rg.peer = 5u;
     rg.peer_slot = 0u;
     rg.row_begin = 0u;
-    rg.rows = 3u;
+    rg.rows = 5u;
     rg.bb_begin = 0u;
     rg.job_begin = 0u;
-    rg.job_end = 3u;
+    rg.job_end = 4u;
     rg.ready = 1u;
     rg.flags = 0x8du;
 
@@ -2288,9 +2289,11 @@ void test_fast_wqe_bit_layout_and_channel_abi() {
     const uint32_t sf_b = 160u;
     const uint64_t x_base = 0x600000000ull;
     const uint64_t sf_base = 0x610000000ull;
-    const uint32_t toks[4] = {10u, 10u, 27u, 27u};
+    const uint64_t sf_src = 0x700002000ull;
+    const uint64_t sf_dst = 0x40000ull;
+    const uint32_t toks[4] = {10u, 27u, 44u, 61u};
 
-    // Job 0: 2 rows (4 SGEs), bb=0, h=254 -> slot=254, owner=1 ((254 & 256) == 0), flags=0
+    // Job 0: 4 rows (4 X SGEs), bb=0, h=254 -> slot=254, owner=1 ((254 & 256) == 0), flags=0
     uint64_t w0[16]{};
     for (uint32_t lane = 0u; lane < 16u; ++lane) {
         const uint32_t tok = (lane >= 6u && lane < 14u) ? toks[(lane - 6u) / 2u] : 0u;
@@ -2301,66 +2304,79 @@ void test_fast_wqe_bit_layout_and_channel_abi() {
     CHECK(w0[2] == pc.eid[0] && w0[3] == pc.eid[1] && w0[4] == pc.token_value);
     CHECK(w0[5] == pc.remote_base + rg.inbox_rel);
     CHECK(w0[6] == (token_hi | H) && w0[7] == x_base + 10ull * H);
-    CHECK(w0[8] == (token_hi | sf_b) && w0[9] == sf_base + 10ull * sf_b);
-    CHECK(w0[10] == (token_hi | H) && w0[11] == x_base + 27ull * H);
-    CHECK(w0[12] == (token_hi | sf_b) && w0[13] == sf_base + 27ull * sf_b);
+    CHECK(w0[8] == (token_hi | H) && w0[9] == x_base + 27ull * H);
+    CHECK(w0[10] == (token_hi | H) && w0[11] == x_base + 44ull * H);
+    CHECK(w0[12] == (token_hi | H) && w0[13] == x_base + 61ull * H);
     CHECK(w0[14] == 0ull && w0[15] == 0ull);
 
-    // Job 1: trailing odd 1 row (2 SGEs), bb=2, h=256 -> slot=0, owner=0 ((256 & 256) != 0)
+    // Job 1: trailing 1 row (1 X SGE), bb=2, h=256 -> slot=0, owner=0 ((256 & 256) != 0)
     uint64_t w1[16]{};
     for (uint32_t lane = 0u; lane < 16u; ++lane) {
         w1[lane] = build_fast_wqe_word(&rg, &pc, 1u, lane, head, sq_depth, token_hi, H, sf_b, x_base, sf_base, 99u);
     }
     CHECK(w1[0] == (pc.word0_base | 0ull));  // owner flipped to 0!
-    CHECK(w1[1] == (pc.word1 + (1ull << 24u)));  // sge_num = 2
-    CHECK(w1[5] == pc.remote_base + rg.inbox_rel + 2ull * (H + sf_b));
+    CHECK(w1[1] == pc.word1);  // sge_num = 1
+    CHECK(w1[5] == pc.remote_base + rg.inbox_rel + 4ull * H);
     CHECK(w1[6] == (token_hi | H) && w1[7] == x_base + 99ull * H);
-    CHECK(w1[8] == (token_hi | sf_b) && w1[9] == sf_base + 99ull * sf_b);
-    for (uint32_t lane = 10u; lane < 16u; ++lane) CHECK(w1[lane] == 0ull);
+    for (uint32_t lane = 8u; lane < 16u; ++lane) CHECK(w1[lane] == 0ull);
 
-    // Job 2: trailing 1-BB chunk_ready WQE, bb=4, h=258 -> slot=2, owner=0, flags=rg.flags
+    // Job 2: 1-BB packed SF WQE, bb=4, h=258 -> slot=2, owner=0, flags=0
+    uint64_t wsf[8]{};
+    for (uint32_t lane = 0u; lane < 8u; ++lane) {
+        wsf[lane] = build_fast_wqe_word(&rg, &pc, 2u, lane, head, sq_depth, token_hi, H, sf_b,
+                                        x_base, sf_base, 0u, 0u, 0u, sf_src, sf_dst, 5u);
+    }
+    CHECK(wsf[0] == (pc.word0_base | 2ull));
+    CHECK(wsf[1] == pc.word1);
+    CHECK(wsf[5] == pc.remote_base + sf_dst);
+    CHECK(wsf[6] == (token_hi | (5ull * sf_b)));
+    CHECK(wsf[7] == sf_src);
+
+    // Job 3: trailing 1-BB chunk_ready WQE, bb=5, h=259 -> slot=3, owner=0, flags=rg.flags
     uint64_t wr[8]{};
     for (uint32_t lane = 0u; lane < 8u; ++lane) {
-        wr[lane] = build_fast_wqe_word(&rg, &pc, 2u, lane, head, sq_depth, token_hi, H, sf_b, x_base, sf_base, 0u);
+        wr[lane] = build_fast_wqe_word(&rg, &pc, 3u, lane, head, sq_depth, token_hi, H, sf_b,
+                                       x_base, sf_base, 0u, 0u, 0u, sf_src, sf_dst, 5u);
     }
-    CHECK(wr[0] == (pc.word0_base | 2ull | (uint64_t{rg.flags} << 16u)));
-    CHECK(wr[1] == pc.word1);  // sge_num = 1
+    CHECK(wr[0] == (pc.word0_base | 3ull | (uint64_t{rg.flags} << 16u)));
+    CHECK(wr[1] == pc.word1);
     CHECK(wr[5] == pc.remote_base + rg.ready_dst_rel);
     CHECK(wr[6] == (token_hi | sizeof(uint32_t)));
     CHECK(wr[7] == rg.epoch_addr);
 
-    // A final odd three-row continuation covers the prior twelve rows too.
+    // Batched continuation: job 2 = SF(15 rows), job 3 = Meta(15 rows), job 4 = Ready.
     rg.meta_rows = 15u;
-    rg.row_begin = 12u;
-    rg.job_end = 4u;
+    rg.row_begin = 10u;
+    rg.job_end = 5u;
     auto word = [&](uint32_t job, uint32_t lane) {
         return build_fast_wqe_word(&rg, &pc, job, lane, head, sq_depth, token_hi, H, sf_b,
-                                   x_base, sf_base, 99u, 0x700001000ull, 0x30000ull);
+                                   x_base, sf_base, 99u, 0x700001000ull, 0x30000ull,
+                                   sf_src, sf_dst, 15u);
     };
     CHECK(word(2u, 0u) == (pc.word0_base | 2ull));
-    CHECK(word(2u, 1u) == pc.word1);
-    CHECK(word(2u, 5u) == pc.remote_base + 0x30000ull);
-    CHECK(word(2u, 6u) == (token_hi | 120u));
-    CHECK(word(2u, 7u) == 0x700001000ull);
-    CHECK(word(3u, 0u) == (pc.word0_base | 3ull | (uint64_t{rg.flags} << 16u)));
-    CHECK(word(3u, 5u) == pc.remote_base + rg.ready_dst_rel);
-    CHECK(word(3u, 6u) == (token_hi | 4u));
-    CHECK(word(3u, 7u) == rg.epoch_addr);
+    CHECK(word(2u, 6u) == (token_hi | (15ull * sf_b)));
+    CHECK(word(3u, 0u) == (pc.word0_base | 3ull));
+    CHECK(word(3u, 5u) == pc.remote_base + 0x30000ull);
+    CHECK(word(3u, 6u) == (token_hi | 120u));
+    CHECK(word(3u, 7u) == 0x700001000ull);
+    CHECK(word(4u, 0u) == (pc.word0_base | 4ull | (uint64_t{rg.flags} << 16u)));
+    CHECK(word(4u, 5u) == pc.remote_base + rg.ready_dst_rel);
+    CHECK(word(4u, 6u) == (token_hi | 4u));
+    CHECK(word(4u, 7u) == rg.epoch_addr);
 
-    // Data+Meta-First / Ready-Tail relocation: ready upper 16 bits carry (ready_bb + 1).
+    // Data+SF+Meta-First / Ready-Tail relocation: ready upper 16 bits carry (ready_bb + 1).
     rg.ready = 1u | ((10u + 1u) << 16u);
-    CHECK(word(2u, 0u) == (pc.word0_base | 2ull));  // meta stays at bb 4 -> (254+4)&255 = 2
-    CHECK(word(3u, 0u) == (pc.word0_base | ((head + 10u) & (sq_depth - 1u)) | (uint64_t{rg.flags} << 16u)));
-    CHECK(word(3u, 5u) == pc.remote_base + rg.ready_dst_rel);
+    CHECK(word(3u, 0u) == (pc.word0_base | 3ull));
+    CHECK(word(4u, 0u) == (pc.word0_base | ((head + 10u) & (sq_depth - 1u)) | (uint64_t{rg.flags} << 16u)));
+    CHECK(word(4u, 5u) == pc.remote_base + rg.ready_dst_rel);
     rg.ready = 1u;
 
     rg.meta_rows = 0u;
     rg.row_begin = 0u;
-    rg.job_end = 3u;
+    rg.job_end = 2u;
 
-    // A checkpoint on partial data must address payload, never the Ready word.
+    // A checkpoint on partial data must address payload, never SF or Ready.
     rg.ready = 0u;
-    --rg.job_end;
     CHECK(build_fast_wqe_word(&rg, &pc, 1u, 0u, head, sq_depth, token_hi, H, sf_b, x_base, sf_base, 99u)
           == (w1[0] | (uint64_t{rg.flags} << 16u)));
     CHECK(build_fast_wqe_word(&rg, &pc, 1u, 5u, head, sq_depth, token_hi, H, sf_b, x_base, sf_base, 99u)

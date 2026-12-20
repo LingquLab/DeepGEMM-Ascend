@@ -1718,7 +1718,7 @@ struct DeviceIO {
             const uint32_t free_cq = q.free_cq_slots();
             const bool batched = batch_metadata(run);
             const uint32_t min_bb = batched ? kBatchMinBbs : kFastWqeMinBbs;
-            const uint32_t trailer = batched ? 2u : 1u;
+            const uint32_t trailer = batched ? 3u : 2u;  // SF + optional Meta + Ready
             if (free_bb < min_bb || !free_cq) {
                 out_backpressured = true;
                 out_q_idx = qi;
@@ -1753,13 +1753,13 @@ struct DeviceIO {
                 const uint32_t n = fit_data_rows(room_bb, batch_rem, batched);
                 const bool is_batch_end = (n == batch_rem);
                 const uint32_t data_jobs = (n + kFastWqeRowsPerJob - 1u) / kFastWqeRowsPerJob;
-                const uint32_t dm_bb = data_jobs * kFastWqeDataBbs + ((batched && is_batch_end) ? 1u : 0u);
+                const uint32_t dm_bb = data_jobs * kFastWqeDataBbs + (is_batch_end ? (batched ? 2u : 1u) : 0u);
                 const uint32_t peer = st.peer_rank[pi];
                 const uint64_t active_off = st.peer_active_off[pi];
 
                 auto* rg = ub_ranges + (nr++);
                 rg->inbox_rel = active_off + l.inbox_payload_off +
-                                (static_cast<uint64_t>(r) * l.recv_payload_rows_per_src + row0) * stride;
+                                (static_cast<uint64_t>(r) * l.recv_payload_rows_per_src + row0) * H;
                 rg->ready_dst_rel = active_off + inbox_chunk_ready_rel_off(l, r, batch_id);
                 rg->epoch_addr = st.epoch_src_addr;
                 rg->peer = peer;
@@ -1811,8 +1811,11 @@ struct DeviceIO {
                 pipe_fence<PIPE_S, PIPE_V>(5u);
                 const uint64_t src_base = run.workspace_base + run.regions.d_send_staging.offset +
                                           l.batch_meta_src_off;
+                const uint64_t sf_src_base = run.workspace_base + run.regions.d_send_staging.offset +
+                                             l.batch_sf_src_off;
                 const uint64_t meta_off = l.inbox_meta_off + uint64_t{r} * L * l.recv_slot_cap * sizeof(uint64_t);
-                const uint64_t data_off = l.inbox_payload_off + uint64_t{r} * l.recv_payload_rows_per_src * stride;
+                const uint64_t data_off = l.inbox_payload_off + uint64_t{r} * l.recv_payload_rows_per_src * H;
+                const uint64_t sf_dst_off = l.inbox_sf_off + uint64_t{r} * l.recv_payload_rows_per_src * sf_bytes;
                 auto* meta = ub_at<uint64_t>(kUbMetaOff + buf_idx * kMetaBufBytes);
                 asc_vf_call<vf_build_dispatch_fast_wqes<>>(
                     dim3(kDispatchSimtWqeThreads, 1, 1),
@@ -1820,7 +1823,8 @@ struct DeviceIO {
                     src_routes, l.src_slot_cap, L, H, sf_bytes,
                     run.input_x, run.input_x_sf,
                     jobs, q.head, q.sq_depth(), q.local_token_hi, meta, src_base,
-                    meta_off - data_off, l.recv_payload_rows_per_src);
+                    meta_off - data_off, l.recv_payload_rows_per_src,
+                    sf_src_base, sf_dst_off - data_off);
                 notify<PIPE_V, PIPE_MTE3>(PipeEvent<PIPE_V, PIPE_MTE3>{DispatchQueue::kEvFastWqeBase + buf_idx});
                 // Cover VF construction with one RX group, then put the SQ marker
                 // ahead of the rest of the ring so the DB need not wait for those writes.
@@ -3114,12 +3118,12 @@ struct DeviceIO {
 
         const uint32_t H = run.shape.hidden;
         const uint32_t sf_bytes = static_cast<uint32_t>(sf1_row_bytes(H));
-        const uint64_t dst_rel =
-            l.inbox_payload_off +
-            (static_cast<uint64_t>(run.shape.rank) * l.recv_payload_rows_per_src + src_row_seq) *
-                l.row_payload_stride;
-        uint64_t dst_addr = 0u;
-        if (!remote_address(*ch, false, dst_rel, l.row_payload_stride, dst_addr)) {
+        const uint64_t row_idx = static_cast<uint64_t>(run.shape.rank) * l.recv_payload_rows_per_src + src_row_seq;
+        const uint64_t dst_x_rel = l.inbox_payload_off + row_idx * H;
+        const uint64_t dst_sf_rel = l.inbox_sf_off + row_idx * sf_bytes;
+        uint64_t dst_x_addr = 0u, dst_sf_addr = 0u;
+        if (!remote_address(*ch, false, dst_x_rel, H, dst_x_addr) ||
+            !remote_address(*ch, false, dst_sf_rel, sf_bytes, dst_sf_addr)) {
             io_error = 2u;
             return false;
         }
@@ -3128,8 +3132,8 @@ struct DeviceIO {
         const uint64_t src_sf = run.input_x_sf + static_cast<uint64_t>(token) * sf_bytes;
 
         if (ch->backend == static_cast<uint32_t>(CommBackend::kMte)) {
-            mte_copy_bytes(ub_base, src_x, dst_addr, H);
-            mte_copy_bytes(ub_base, src_sf, dst_addr + H, sf_bytes);
+            mte_copy_bytes(ub_base, src_x, dst_x_addr, H);
+            mte_copy_bytes(ub_base, src_sf, dst_sf_addr, sf_bytes);
             return true;
         }
 
@@ -3138,8 +3142,8 @@ struct DeviceIO {
 
         // QP backend: zero-copy if input_x/input_x_sf are registered; else stage via per-worker d_send_staging.
         if (registered_source(*ch, src_x, H) && registered_source(*ch, src_sf, sf_bytes)) {
-            if (!q->write(*ch, src_x, dst_addr, H)) return false;
-            while (!q->write(*ch, src_sf, dst_addr + H, sf_bytes)) {
+            if (!q->write(*ch, src_x, dst_x_addr, H)) return false;
+            while (!q->write(*ch, src_sf, dst_sf_addr, sf_bytes)) {
                 if (q->error != 0u || stopped()) return false;
                 q->poll();
                 backoff();
@@ -3158,7 +3162,13 @@ struct DeviceIO {
         const uint64_t stg_row = worker_base + static_cast<uint64_t>(local_slot) * l.row_payload_stride;
         mte_copy_bytes(ub_base, src_x, stg_row, H);
         mte_copy_bytes(ub_base, src_sf, stg_row + H, sf_bytes);
-        return q->write(*ch, stg_row, dst_addr, static_cast<uint32_t>(l.row_payload_stride));
+        if (!q->write(*ch, stg_row, dst_x_addr, H)) return false;
+        while (!q->write(*ch, stg_row + H, dst_sf_addr, sf_bytes)) {
+            if (q->error != 0u || stopped()) return false;
+            q->poll();
+            backoff();
+        }
+        return true;
     }
 
     __aicore__ bool send_peer_chunk_ready(

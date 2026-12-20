@@ -152,6 +152,8 @@ static_assert(kUbDispatchWindowBytes <= UBSizeBytes, "Dispatch UB window exceeds
 
 // 256-thread SIMT VF constructing a batch of 2-Row/4-SGE URMA Fast-WQEs + optional trailing
 // chunk_ready WQE directly in UB (absorbed from 391685e::dispatch_wqe.hpp, generalized to any L <= 16).
+// 256-thread SIMT VF constructing a batch of 4-Row/4-SGE X-Only URMA Fast-WQEs +
+// 1-BB contiguous packed-SF WQE + optional Meta WQE + tail-relocated Ready WQE directly in UB.
 template <int = 0>
 __simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtWqeThreads)
 void vf_build_dispatch_fast_wqes(
@@ -170,7 +172,8 @@ void vf_build_dispatch_fast_wqes(
     uint32_t head,
     uint32_t sq_depth,
     uint64_t token_hi, __ubuf__ uint64_t* meta, uint64_t src_base, uint64_t dst_delta,
-    uint32_t rows_per_peer
+    uint32_t rows_per_peer,
+    uint64_t sf_src_base, uint64_t sf_dst_delta
 ) {
     const uint32_t lane = static_cast<uint32_t>(threadIdx.x) % kFastWqeLanesPerJob;
     static_assert(kFastWqeMaxLocalExperts <= kFastWqeLanesPerJob);
@@ -179,6 +182,7 @@ void vf_build_dispatch_fast_wqes(
     constexpr uint32_t kFirstAddr = kFastWqeHeaderWords + kFastWqeWordsPerSge - 1u;
     const uint32_t job_base = static_cast<uint32_t>(threadIdx.x) % kSimtWarpSize - lane;
     const uint32_t pref_stride = local_experts + 1u;
+    const uint32_t sf_u64 = sf_bytes / static_cast<uint32_t>(sizeof(uint64_t));
     uint32_t range = 0u;
 
     for (uint32_t i = static_cast<uint32_t>(threadIdx.x) / kFastWqeLanesPerJob; i < jobs;
@@ -186,33 +190,59 @@ void vf_build_dispatch_fast_wqes(
         while (i >= ranges[range].job_end) ++range;
         auto* r = ranges + range;
         const uint32_t job_in_range = i - r->job_begin;
+        const uint32_t data_jobs = (r->rows + kFastWqeRowsPerJob - 1u) / kFastWqeRowsPerJob;
         const uint32_t row = job_in_range * kFastWqeRowsPerJob;
+        const bool is_data = (job_in_range < data_jobs);
         const bool last = (i + 1u == r->job_end);
+        const bool is_sf = !is_data && (r->ready != 0u) && (job_in_range == data_jobs);
+        const bool is_meta = !is_data && (r->meta_rows != 0u) && (job_in_range == data_jobs + 1u);
         const bool is_ready = last && (r->ready != 0u);
-        const bool is_meta = r->meta_rows && i + 2u == r->job_end;
-        const uint32_t prefix_rows = r->meta_rows ? r->meta_rows - r->rows : 0u;
+        const uint32_t sf_rows = r->meta_rows != 0u
+            ? r->meta_rows
+            : (r->row_begin + r->rows - (r->row_begin / kDefaultPayloadBatchRows) * kDefaultPayloadBatchRows);
+        const uint32_t prefix_rows = (r->ready != 0u && sf_rows > r->rows) ? (sf_rows - r->rows) : 0u;
         const uint32_t seq = r->row_begin - prefix_rows;
         auto* packed = meta + range * kDefaultPayloadBatchRows;
-        // Compare all expert ends in parallel. Each job consumes only its own ballot bits.
+
+        // Compare all expert ends in parallel for all 4 rows in this Data WQE.
         auto* pref = peer_exp_prefix + r->peer_slot * pref_stride;
         const uint32_t end = lane < local_experts ? pref[lane + 1u] : kNone;
         const uint32_t first = r->row_begin + row;
-        const uint32_t mask_x = asc_ballot(end <= first);
-        const uint32_t mask_y = asc_ballot(end <= first + 1u);
-        const bool second = lane >= kFirstAddr + kFastWqeRowWords;
+        const uint32_t m0 = asc_ballot(end <= first);
+        const uint32_t m1 = asc_ballot(end <= first + 1u);
+        const uint32_t m2 = asc_ballot(end <= first + 2u);
+        const uint32_t m3 = asc_ballot(end <= first + 3u);
+
         uint32_t token = 0u;
-        if (!is_ready && !is_meta && (lane == kFirstAddr || (lane == kFirstAddr + kFastWqeRowWords && row + 1u < r->rows))) {
-            const uint32_t mask = second ? mask_y : mask_x;
-            const uint32_t el = __popc((mask >> job_base) & kJobMask);
-            const uint32_t slot = first + static_cast<uint32_t>(second) - pref[el];
-            const uint64_t expert = static_cast<uint64_t>(r->peer) * local_experts + el;
-            auto* entry = src_routes + expert * src_slot_cap + slot;
-            token = asc_ldcg(&entry->reserved);
-            if (r->meta_rows) packed[prefix_rows + row + second] =
-                simt::pack_wire_meta_8b(asc_ldcg(&entry->token_topk_idx), asc_ldcg(&entry->alpha_bits));
+        const bool is_addr_lane = (lane >= kFirstAddr) && (lane < kFirstAddr + 2u * kFastWqeRowsPerJob) &&
+                                  (((lane - kFirstAddr) & 1u) == 0u);
+        if (is_data && is_addr_lane) {
+            const uint32_t sge = (lane - kFirstAddr) >> 1u;
+            if (row + sge < r->rows) {
+                const uint32_t mask = (sge == 0u) ? m0 : ((sge == 1u) ? m1 : ((sge == 2u) ? m2 : m3));
+                const uint32_t el = __popc((mask >> job_base) & kJobMask);
+                const uint32_t slot = first + sge - pref[el];
+                const uint64_t expert = static_cast<uint64_t>(r->peer) * local_experts + el;
+                auto* entry = src_routes + expert * src_slot_cap + slot;
+                token = asc_ldcg(&entry->reserved);
+                if (r->meta_rows) packed[prefix_rows + row + sge] =
+                    simt::pack_wire_meta_8b(asc_ldcg(&entry->token_topk_idx), asc_ldcg(&entry->alpha_bits));
+            }
         }
-        // X and SF share one token lookup. Keep both half-warps active through the shuffle.
-        const uint32_t token_for_sge = asc_shfl(token, job_base + kFirstAddr + (second ? kFastWqeRowWords : 0u));
+        // Coalesced SIMT SF packing into immutable batch_sf_src[peer, seq] (eliminates tiny 128B/160B SGEs).
+        // Keep asc_shfl warp-uniform across both 16-lane jobs sharing a 32-lane warp.
+        #pragma unroll
+        for (uint32_t s = 0u; s < kFastWqeRowsPerJob; ++s) {
+            const uint32_t tok_s = asc_shfl(token, job_base + kFirstAddr + 2u * s);
+            if (is_data && row + s < r->rows) {
+                auto* src_sf_p = reinterpret_cast<__gm__ const uint64_t*>(sf_base + uint64_t{tok_s} * sf_bytes);
+                auto* dst_sf_p = reinterpret_cast<__gm__ uint64_t*>(
+                    sf_src_base + (uint64_t{r->peer} * rows_per_peer + first + s) * sf_bytes);
+                for (uint32_t u = lane; u < sf_u64; u += kFastWqeLanesPerJob) {
+                    asc_stcg(dst_sf_p + u, asc_ldcg(src_sf_p + u));
+                }
+            }
+        }
         // A split batch has only one metadata write. Rebuild its earlier rows
         // from immutable route entries, never from the live TopK arrays.
         if (is_meta && lane < prefix_rows) {
@@ -222,17 +252,28 @@ void vf_build_dispatch_fast_wqes(
             auto* entry = src_routes + (uint64_t{r->peer} * local_experts + el) * src_slot_cap + pos - pref[el];
             packed[lane] = simt::pack_wire_meta_8b(asc_ldcg(&entry->token_topk_idx), asc_ldcg(&entry->alpha_bits));
         }
-        if ((is_meta || is_ready) && lane >= kFastWqeWordsPerBb) continue;
+        if ((is_sf || is_meta || is_ready) && lane >= kFastWqeWordsPerBb) continue;
 
         const uint32_t ready_bb_off = r->ready >> 16u;
-        const uint32_t bb = (is_ready && ready_bb_off != 0u)
-            ? (ready_bb_off - 1u)
-            : (r->bb_begin + job_in_range * kFastWqeDataBbs - (is_ready && r->meta_rows));
+        uint32_t bb = r->bb_begin + job_in_range * kFastWqeDataBbs;
+        if (is_sf) {
+            bb = r->bb_begin + data_jobs * kFastWqeDataBbs;
+        } else if (is_meta) {
+            bb = r->bb_begin + data_jobs * kFastWqeDataBbs + 1u;
+        } else if (is_ready) {
+            bb = (ready_bb_off != 0u)
+                ? (ready_bb_off - 1u)
+                : (r->bb_begin + data_jobs * kFastWqeDataBbs + 1u + (r->meta_rows != 0u ? 1u : 0u));
+        }
+        const uint64_t inbox_row0_base = r->inbox_rel - uint64_t{r->row_begin} * hidden;
         out[bb * kFastWqeWordsPerBb + lane] = build_fast_wqe_word(
             r, cache + r->peer, job_in_range, lane, head, sq_depth, token_hi,
-            hidden, sf_bytes, x_base, sf_base, token_for_sge,
+            hidden, sf_bytes, x_base, sf_base, token,
             src_base + (uint64_t{r->peer} * rows_per_peer + seq) * sizeof(uint64_t),
-            r->inbox_rel + dst_delta - uint64_t{r->row_begin} * (hidden + sf_bytes) + seq * sizeof(uint64_t));
+            inbox_row0_base + dst_delta + seq * sizeof(uint64_t),
+            sf_src_base + (uint64_t{r->peer} * rows_per_peer + seq) * sf_bytes,
+            inbox_row0_base + sf_dst_delta + uint64_t{seq} * sf_bytes,
+            sf_rows);
     }
     asc_threadfence();
 }
@@ -424,9 +465,12 @@ __aicore__ inline void mte_push_peer_rows(
     const uint32_t H = run.shape.hidden;
     const uint32_t sf_bytes = static_cast<uint32_t>(sf1_row_bytes(H));
     const uint32_t stride = static_cast<uint32_t>(layout.row_payload_stride);
-    const uint64_t dst_peer_base =
+    const uint64_t dst_x_base =
         remote_active_base + layout.inbox_payload_off +
-        static_cast<uint64_t>(r) * layout.recv_payload_rows_per_src * layout.row_payload_stride;
+        static_cast<uint64_t>(r) * layout.recv_payload_rows_per_src * H;
+    const uint64_t dst_sf_base =
+        remote_active_base + layout.inbox_sf_off +
+        static_cast<uint64_t>(r) * layout.recv_payload_rows_per_src * sf_bytes;
     auto* pref = peer_exp_prefix + peer * (L + 1u);
 
     const bool fused_row = (H % kMteAlignBytes == 0u) && (sf_bytes % kMteAlignBytes == 0u) &&
@@ -477,10 +521,10 @@ __aicore__ inline void mte_push_peer_rows(
         if (!fused_row) {
             for (uint32_t i = 0u; i < cur_n; ++i) {
                 const uint32_t tok = ub_tok[i];
-                const uint64_t dst_row = dst_peer_base + static_cast<uint64_t>(cur_row0 + i) * layout.row_payload_stride;
-                mte_copy_bytes(ub_base, run.input_x + static_cast<uint64_t>(tok) * H, dst_row, H);
+                mte_copy_bytes(ub_base, run.input_x + static_cast<uint64_t>(tok) * H,
+                               dst_x_base + static_cast<uint64_t>(cur_row0 + i) * H, H);
                 mte_copy_bytes(ub_base, run.input_x_sf + static_cast<uint64_t>(tok) * sf_bytes,
-                               dst_row + H, sf_bytes);
+                               dst_sf_base + static_cast<uint64_t>(cur_row0 + i) * sf_bytes, sf_bytes);
             }
         }
 
@@ -488,37 +532,41 @@ __aicore__ inline void mte_push_peer_rows(
             const uint32_t pack_len = (cur_n - i < k_pack) ? (cur_n - i) : k_pack;
             const uint32_t in_st = ring.acquire();
             auto* ub_st = ub_base + kUbMtePushWindowOff + in_st * kUbMtePushStageBytes;
+            auto* ub_sf = ub_st + k_pack * H;
             const uint32_t prefix = strides ? ub_tok[kDefaultPayloadBatchRows + i / 4u] : 0u;
             if (prefix >= 2u) {
                 const uint32_t t = ub_tok[i];
                 const uint64_t delta = ub_tok[i + 1u] - t;
                 asc_copy_gm2ub_align(ub_st, reinterpret_cast<__gm__ uint8_t*>(run.input_x + uint64_t{t} * H),
                                      prefix, H, 0, 0, false, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
-                                     delta * H, stride);
-                asc_copy_gm2ub_align(ub_st + H,
+                                     delta * H, H);
+                asc_copy_gm2ub_align(ub_sf,
                                      reinterpret_cast<__gm__ uint8_t*>(run.input_x_sf + uint64_t{t} * sf_bytes),
                                      prefix, sf_bytes, 0, 0, false, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
-                                     delta * sf_bytes, stride);
+                                     delta * sf_bytes, sf_bytes);
             }
             for (uint32_t k = prefix; k < pack_len; ++k) {
                 const uint32_t tok = ub_tok[i + k];
-                auto* ub_row = ub_st + k * stride;
                 copy_gm_to_ub(
-                    ub_row,
+                    ub_st + k * H,
                     reinterpret_cast<__gm__ uint8_t*>(
                         static_cast<uintptr_t>(run.input_x + static_cast<uint64_t>(tok) * H)),
                     1u, H, H, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
                 copy_gm_to_ub(
-                    ub_row + H,
+                    ub_sf + k * sf_bytes,
                     reinterpret_cast<__gm__ uint8_t*>(
                         static_cast<uintptr_t>(run.input_x_sf + static_cast<uint64_t>(tok) * sf_bytes)),
                     1u, sf_bytes, sf_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
             }
             ring.handoff(in_st);
-            const uint64_t dst = dst_peer_base + static_cast<uint64_t>(cur_row0 + i) * layout.row_payload_stride;
-            const uint32_t bytes = pack_len * stride;
-            copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(dst)),
-                          ub_st, 1u, bytes, bytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+            const uint32_t x_bytes = pack_len * H;
+            const uint32_t s_bytes = pack_len * sf_bytes;
+            copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(
+                              static_cast<uintptr_t>(dst_x_base + static_cast<uint64_t>(cur_row0 + i) * H)),
+                          ub_st, 1u, x_bytes, x_bytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+            copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(
+                              static_cast<uintptr_t>(dst_sf_base + static_cast<uint64_t>(cur_row0 + i) * sf_bytes)),
+                          ub_sf, 1u, s_bytes, s_bytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
             ring.release(in_st);
             i += pack_len;
         }
@@ -558,8 +606,10 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
     const uint64_t x1_slot_base = run.workspace_base + run.regions.x1.offset + x1_byte_offset(slot, dst_row, 0u, H);
     const uint64_t sf1_slot_base =
         run.workspace_base + run.regions.sf1.offset + sf1_elem_offset(slot, dst_row, 0u, H) * sizeof(int16_t);
-    const uint64_t inbox_payload_base =
+    const uint64_t inbox_x_base =
         run.workspace_base + run.regions.d_recv_inbox.offset + layout.inbox_payload_off;
+    const uint64_t inbox_sf_base =
+        run.workspace_base + run.regions.d_recv_inbox.offset + layout.inbox_sf_off;
 
     // Large-H fallback (H > kUbPullXStageBytes): row-by-row copy via mte_copy_bytes.
     if (!capacity || H > kUbPullXStageBytes || sf_bytes > kUbPullSfStageBytes) {
@@ -569,11 +619,10 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
             uint64_t src_x = 0u;
             uint64_t src_sf = 0u;
             if (from_inbox) {
-                const uint64_t row_off =
-                    (static_cast<uint64_t>(src) * layout.recv_payload_rows_per_src + row_payload_seq[m]) *
-                    layout.row_payload_stride;
-                src_x = inbox_payload_base + row_off;
-                src_sf = src_x + H;
+                const uint64_t row_idx =
+                    static_cast<uint64_t>(src) * layout.recv_payload_rows_per_src + row_payload_seq[m];
+                src_x = inbox_x_base + row_idx * H;
+                src_sf = inbox_sf_base + row_idx * sf_bytes;
             } else {
                 src_x = run.input_x + static_cast<uint64_t>(row_token[m]) * H;
                 src_sf = run.input_x_sf + static_cast<uint64_t>(row_token[m]) * sf_bytes;
@@ -612,28 +661,16 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
                                       : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
 
         if (from_inbox) {
-            const uint64_t row0_off =
-                (static_cast<uint64_t>(src) * layout.recv_payload_rows_per_src + row_payload_seq[m]) *
-                layout.row_payload_stride;
-            const uint64_t src_x0 = inbox_payload_base + row0_off;
-            if (sf_aligned && H % kMteAlignBytes == 0u && layout.row_payload_stride == H + sf_bytes) {
-                const uint32_t stride = H + sf_bytes;
-                const uint32_t bytes = run_len * stride;
-                copy_gm_to_ub(ub_x, reinterpret_cast<__gm__ uint8_t*>(src_x0), 1u, bytes, bytes, l2_ld);
-                ring.handoff(in_st);
-                asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(x1_slot_base + uint64_t{m} * H),
-                                     ub_x, run_len, H, kWriteThroughShare, H, stride);
-                asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sf1_slot_base + uint64_t{m} * sf_bytes),
-                                     ub_x + H, run_len, sf_bytes, kWriteThroughShare, sf_bytes, stride);
-                ring.release(in_st);
-                m += run_len;
-                continue;
-            }
-            const uint64_t src_sf0 = src_x0 + H;
+            const uint64_t row0_idx =
+                static_cast<uint64_t>(src) * layout.recv_payload_rows_per_src + row_payload_seq[m];
+            const uint64_t src_x0 = inbox_x_base + row0_idx * H;
+            const uint64_t src_sf0 = inbox_sf_base + row0_idx * sf_bytes;
+            const uint32_t x_burst = run_len * H;
+            const uint32_t sf_burst = run_len * sf_bytes;
             copy_gm_to_ub(ub_x, reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(src_x0)),
-                          run_len, H, layout.row_payload_stride, l2_ld);
+                          1u, x_burst, x_burst, l2_ld);
             copy_gm_to_ub(ub_sf, reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(src_sf0)),
-                          run_len, sf_bytes, layout.row_payload_stride, l2_ld);
+                          1u, sf_burst, sf_burst, l2_ld);
         } else {
             const uint64_t src_x0 = run.input_x + static_cast<uint64_t>(row_token[m]) * H;
             const uint64_t src_sf0 = run.input_x_sf + static_cast<uint64_t>(row_token[m]) * sf_bytes;

@@ -52,19 +52,20 @@ inline constexpr uint32_t kDispatchSimtEmitThreads = kBlockM;
 inline constexpr uint32_t kDispatchSimtPeerThreads = kMaxRanks;
 inline constexpr uint32_t kMaxFastExperts = 4096u;
 inline constexpr uint32_t kFastWqeMaxBatchBbs = 128u;
-inline constexpr uint32_t kFastWqeWave0BatchBbs = 20u;
+inline constexpr uint32_t kFastWqeWave0BatchBbs = 16u;
 inline constexpr uint32_t kFastWqeMaxRanges = 32u;
 inline constexpr uint32_t kFastWqeMaxLocalExperts = 16u;
 inline constexpr uint32_t kFastWqeLanesPerJob = 16u;
 inline constexpr uint32_t kFastWqeWordsPerBb = 8u;
 inline constexpr uint32_t kFastWqeHeaderWords = 6u;
 inline constexpr uint32_t kFastWqeWordsPerSge = 2u;
-inline constexpr uint32_t kFastWqeSgesPerRow = 2u;  // X and SF
-inline constexpr uint32_t kFastWqeRowsPerJob = 2u;
+inline constexpr uint32_t kFastWqeSgesPerRow = 1u;  // X only; SF is packed per batch into 1 contiguous WQE
+inline constexpr uint32_t kFastWqeRowsPerJob = 4u;
 inline constexpr uint32_t kFastWqeRowWords = kFastWqeSgesPerRow * kFastWqeWordsPerSge;
 inline constexpr uint32_t kFastWqeDataBbs = kFastWqeLanesPerJob / kFastWqeWordsPerBb;
+inline constexpr uint32_t kFastWqeSfBbs = 1u;
 inline constexpr uint32_t kFastWqeReadyBbs = 1u;
-inline constexpr uint32_t kFastWqeMinBbs = kFastWqeDataBbs + kFastWqeReadyBbs;
+inline constexpr uint32_t kFastWqeMinBbs = kFastWqeDataBbs + kFastWqeSfBbs + kFastWqeReadyBbs;
 inline constexpr uint32_t kBatchMinBbs = kFastWqeMinBbs + 1u;
 inline constexpr uint32_t kFastWqeFirstWaveMergeJobs = 3u;
 inline constexpr uint32_t kMtePushStages = 3u;
@@ -133,9 +134,9 @@ struct DispatchTileXRChannel {
 };
 static_assert(sizeof(DispatchTileXRChannel) == 48u);
 
-// Reserve the entire trailer even when SQ pressure forces a partial data checkpoint.
+// Reserve the entire trailer (SF + optional Meta + Ready) even when SQ pressure forces a partial checkpoint.
 __aicore__ constexpr uint32_t fit_data_rows(uint32_t room, uint32_t remaining, bool batched) {
-    const uint32_t trailer = kFastWqeReadyBbs + static_cast<uint32_t>(batched);
+    const uint32_t trailer = kFastWqeSfBbs + kFastWqeReadyBbs + static_cast<uint32_t>(batched);
     if (room < kFastWqeDataBbs + trailer) return 0u;
     const uint32_t cap = (room - trailer) / kFastWqeDataBbs * kFastWqeRowsPerJob;
     return remaining < cap ? remaining : cap;
@@ -173,7 +174,7 @@ DG_DISPATCH_SIMT_CALLEE constexpr uint64_t batch_meta_index(uint32_t src, uint32
     return static_cast<uint64_t>(src) * L * cap + seq;
 }
 
-// Pure C++ 2-Row/4-SGE Fast-WQE lane generator (shared by SIMT VF on A5 and Host unit tests).
+// Pure C++ 4-Row/4-SGE X-Only + Packed-SF Fast-WQE lane generator (shared by SIMT VF on A5 and Host unit tests).
 // Templated on pointer types so __ubuf__ address-space qualifiers are preserved verbatim under bisheng.
 template <typename RangePtr, typename PeerPtr>
 DG_DISPATCH_SIMT_CALLEE inline uint64_t build_fast_wqe_word(
@@ -187,21 +188,33 @@ DG_DISPATCH_SIMT_CALLEE inline uint64_t build_fast_wqe_word(
     uint32_t hidden,
     uint32_t sf_bytes,
     uint64_t x_base,
-    uint64_t sf_base,
+    uint64_t /*sf_base*/,
     uint32_t token_for_sge,
-    uint64_t meta_src = 0u, uint64_t meta_dst = 0u
+    uint64_t meta_src = 0u, uint64_t meta_dst = 0u,
+    uint64_t sf_src = 0u, uint64_t sf_dst = 0u, uint32_t sf_rows = 0u
 ) {
+    const uint32_t data_jobs = (r->rows + kFastWqeRowsPerJob - 1u) / kFastWqeRowsPerJob;
     const uint32_t row = job_in_range * kFastWqeRowsPerJob;
+    const bool is_data = (job_in_range < data_jobs);
     const bool last = (r->job_begin + job_in_range + 1u == r->job_end);
+    const bool is_sf = !is_data && (r->ready != 0u) && (job_in_range == data_jobs);
+    const bool meta = !is_data && (r->meta_rows != 0u) && (job_in_range == data_jobs + 1u);
     const bool is_ready = last && (r->ready != 0u);
-    const bool meta = r->meta_rows && r->job_begin + job_in_range + 2u == r->job_end;
-    const uint32_t count = (is_ready || meta) ? 1u : kFastWqeSgesPerRow *
-        ((row + 1u < r->rows) ? kFastWqeRowsPerJob : 1u);
+    const uint32_t rem_rows = is_data ? (r->rows - row) : 0u;
+    const uint32_t count = is_data
+        ? (rem_rows < kFastWqeRowsPerJob ? rem_rows : kFastWqeRowsPerJob)
+        : 1u;
     const uint32_t ready_bb_off = r->ready >> 16u;
-    const uint32_t bb = (is_ready && ready_bb_off != 0u)
-        ? (ready_bb_off - 1u)
-        : (r->bb_begin + job_in_range * kFastWqeDataBbs - (is_ready && r->meta_rows));
-    const uint32_t stride = hidden + sf_bytes;
+    uint32_t bb = r->bb_begin + job_in_range * kFastWqeDataBbs;
+    if (is_sf) {
+        bb = r->bb_begin + data_jobs * kFastWqeDataBbs;
+    } else if (meta) {
+        bb = r->bb_begin + data_jobs * kFastWqeDataBbs + 1u;
+    } else if (is_ready) {
+        bb = (ready_bb_off != 0u)
+            ? (ready_bb_off - 1u)
+            : (r->bb_begin + data_jobs * kFastWqeDataBbs + 1u + (r->meta_rows != 0u ? 1u : 0u));
+    }
 
     if (lane == 0u) {
         const uint32_t h = head + bb;
@@ -219,9 +232,14 @@ DG_DISPATCH_SIMT_CALLEE inline uint64_t build_fast_wqe_word(
         return peer->token_value;
     }
     if (lane == 5u) {
+        if (is_sf) return peer->remote_base + sf_dst;
         if (meta) return peer->remote_base + meta_dst;
         return peer->remote_base + (is_ready ? r->ready_dst_rel
-                                             : (r->inbox_rel + static_cast<uint64_t>(row) * stride));
+                                             : (r->inbox_rel + static_cast<uint64_t>(row) * hidden));
+    }
+    if (is_sf) {
+        if (lane == kFastWqeHeaderWords) return token_hi | (static_cast<uint64_t>(sf_rows) * sf_bytes);
+        return lane == kFastWqeHeaderWords + 1u ? sf_src : 0ull;
     }
     if (meta) {
         if (lane == kFastWqeHeaderWords) return token_hi | (r->meta_rows * sizeof(uint64_t));
@@ -233,13 +251,10 @@ DG_DISPATCH_SIMT_CALLEE inline uint64_t build_fast_wqe_word(
         return 0ull;
     }
     if (lane < kFastWqeHeaderWords + kFastWqeWordsPerSge * count) {
-        const uint32_t sge = (lane - kFastWqeHeaderWords) / kFastWqeWordsPerSge;
         if ((lane & 1u) != 0u) {
-            return ((sge & 1u) != 0u)
-                       ? (sf_base + static_cast<uint64_t>(token_for_sge) * sf_bytes)
-                       : (x_base + static_cast<uint64_t>(token_for_sge) * hidden);
+            return x_base + static_cast<uint64_t>(token_for_sge) * hidden;
         }
-        return token_hi | static_cast<uint64_t>(((sge & 1u) != 0u) ? sf_bytes : hidden);
+        return token_hi | static_cast<uint64_t>(hidden);
     }
     return 0ull;
 }
@@ -531,6 +546,7 @@ struct DispatchPrivateLayout {
     uint64_t expert_plan_off = 0u;
     uint64_t expert_src_prefix_off = 0u;
     uint64_t batch_meta_src_off = 0u;
+    uint64_t batch_sf_src_off = 0u;
     uint64_t meta_send_staging_off = 0u;
     uint64_t send_payload_staging_off = 0u;
     uint64_t trace_buf_off = 0u;
@@ -543,6 +559,7 @@ struct DispatchPrivateLayout {
     uint64_t inbox_counts_off = 0u;
     uint64_t inbox_meta_off = 0u;
     uint64_t inbox_payload_off = 0u;
+    uint64_t inbox_sf_off = 0u;
     uint64_t inbox_chunk_ready_off = 0u;
     uint64_t recv_inbox_total_bytes = 0u;
 };
@@ -633,8 +650,10 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
 
     if (R > 1u) {
         // Each (peer, seq) is immutable until DEnd. SQ wrap and CQ lag cannot alias a live SGE.
-        if (!compact_return_id && R <= kArrivalRanks && L <= kFastWqeMaxLocalExperts &&
-            !detail::alloc_subregion(c_send, R * default_cap, sizeof(uint64_t), l.batch_meta_src_off)) return l;
+        if (!compact_return_id && R <= kArrivalRanks && L <= kFastWqeMaxLocalExperts) {
+            if (!detail::alloc_subregion(c_send, R * default_cap, sizeof(uint64_t), l.batch_meta_src_off)) return l;
+            if (!detail::alloc_subregion(c_send, R * default_cap, sf1_row_bytes(s.hidden), l.batch_sf_src_off)) return l;
+        }
         if (!detail::alloc_subregion(c_send, kMaxAIVCores, DispatchPrivateLayout::kMetaSendStagingPerWorkerBytes,
                                      l.meta_send_staging_off)) {
             return l;
@@ -663,7 +682,8 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
 
     uint64_t r_payload_rows = 0u;
     if (!detail::mul_u64_safe(R, l.recv_payload_rows_per_src, r_payload_rows)) return l;
-    if (!detail::alloc_subregion(c_recv, r_payload_rows, l.row_payload_stride, l.inbox_payload_off)) return l;
+    if (!detail::alloc_subregion(c_recv, r_payload_rows, s.hidden, l.inbox_payload_off)) return l;
+    if (!detail::alloc_subregion(c_recv, r_payload_rows, sf1_row_bytes(s.hidden), l.inbox_sf_off)) return l;
 
     uint64_t r_batches = 0u;
     if (!detail::mul_u64_safe(R, l.max_batches_per_src, r_batches)) return l;

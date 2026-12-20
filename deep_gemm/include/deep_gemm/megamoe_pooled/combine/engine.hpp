@@ -8,6 +8,7 @@
 namespace deep_gemm::megamoe_pooled::combine {
 enum class Progress { pending, complete, stopped };
 inline constexpr uint32_t kReduceTokensPerStep = 4u;
+inline constexpr uint32_t kFullStopInterval = 8u;
 
 template <class IO>
 struct Engine {
@@ -53,14 +54,19 @@ struct Engine {
     }
 
     __aicore__ bool all_ready() {
+        bool ready = true;
         for (uint32_t k = 0; k < io.run.shape.num_ranks; ++k) {
             const uint32_t bit = uint32_t{1} << (k % 32u);
             if (!(hits[k / 32u] & bit)) {
-                if (io.load(io.run.regions.c_return_ctrl, k) != io.run.epoch) return false;
+                if (io.load(io.run.regions.c_return_ctrl, k) != io.run.epoch) {
+                    ready = false;
+                    continue;
+                }
                 hits[k / 32u] |= bit;
+                io.observed_ready(k);
             }
         }
-        return true;
+        return ready;
     }
 
     __aicore__ uint32_t expected(uint32_t s, uint32_t blocks) const {
@@ -101,9 +107,12 @@ struct Engine {
             task = {ready, segment.begin, segment.end, block.kind, 0u};
         }
         const uint32_t first_unsent = task.next;
-        // A segment has at most M rows. Submit a useful batch while retaining
-        // a stop check on every row; backpressure yields to the outer loop.
-        while (task.next < task.end && !io.stopped()) {
+        // Resume only the unsent suffix. CQ-only retries and empty owners must
+        // not touch Row. Restart the full stop cadence on every resume.
+        if (first_unsent < task.end) io.prepare_rows(s, first_unsent, task.end);
+        while (task.next < task.end) {
+            const bool full = (task.next - first_unsent) % kFullStopInterval == 0u;
+            if (full ? io.stopped() : io.local_stopped()) break;
             const auto row = io.row(s, task.next);
             const bool shared = task.reserved != 0u;
             if (row.src_rank >= shape.num_ranks || row.token >= shape.num_max_tokens_per_rank ||
@@ -141,7 +150,7 @@ struct Engine {
         if (!wanted || io.load(io.run.regions.g_done, s) != wanted) return;
         for (uint32_t i = 0; i < g.send; ++i)
             if (io.private_load(p.send_done(s, i, g)) != wanted) return;
-        io.store(io.run.regions.block_free, s, wanted);
+        if (!io.stopped()) io.store(io.run.regions.block_free, s, wanted);
     }
 
     __aicore__ void send_finish() {
@@ -157,11 +166,11 @@ struct Engine {
                 }
                 if (got != need) return;
             }
-            if (!io.drained()) return;
+            if (!io.drained() || io.stopped()) return;
             io.private_store(p.data_done + id, io.run.epoch);
             data_done = true;
         }
-        if (!all_private(p.data_done, g.send)) return;
+        if (!all_private(p.data_done, g.send) || io.stopped()) return;
         if (next_peer < io.run.shape.num_ranks) {
             if (io.notify(next_peer, false)) next_peer += g.send;
         } else if (!notified && io.drained()) {
@@ -243,13 +252,18 @@ struct Engine {
             if (!data_done) {
                 for (uint32_t j = 0; j < slots && !failed && !io.stopped(); ++j) {
                     const uint32_t s = (cursor + j) % slots;
+                    io.begin_slot();
                     transfer(s);
                     if (!failed && s % g.send == id && !io.stopped()) release(s);
+                    io.end_slot();
                 }
                 cursor = (cursor + 1u) % slots;
             } else if (!releases_done) {
-                for (uint32_t s = id; s < slots && !failed && !io.stopped(); s += g.send)
+                for (uint32_t s = id; s < slots && !failed && !io.stopped(); s += g.send) {
+                    io.begin_slot();
                     release(s);
+                    io.end_slot();
+                }
             }
             if (!failed && !io.stopped()) {
                 if (!notified) send_finish();

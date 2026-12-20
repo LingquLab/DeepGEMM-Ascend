@@ -14,6 +14,16 @@ namespace deep_gemm::megamoe_pooled::combine {
 #define DEEP_GEMM_COMBINE_SLICE_CHANNELS 0
 #endif
 inline constexpr uint32_t kScratchBytes = 8192;
+// Dedicated Send AIVs use only the first 32 B of the synchronous copy
+// scratch for control. Single-AIV synchronous payloads need all 4096 B.
+inline constexpr uint32_t kRowCacheOffset = 4096u + 128u;
+static_assert(kRowCacheOffset + kRowSlotBytes <= kScratchBytes);
+struct CachedPeer {
+    uint64_t header[6];  // TileXR WRITE SQE, no per-row SGE
+    uint64_t return_base;
+    uint32_t backend, local_token;
+};
+static_assert(sizeof(CachedPeer) == 64u);
 inline constexpr uint64_t kWaitCycles = 60000000000ull;
 
 struct Groups {
@@ -78,10 +88,10 @@ struct UBPlan {
 };
 
 struct SendUBPlan {
-    uint32_t row_bytes, stride, buffer[2], used;
+    uint32_t row_bytes, stride, buffer[2], peers, used;
     bool ok;
 };
-__aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden) {
+__aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) {
     SendUBPlan p{};
     uint64_t row = 0, stride = 0, payload = 0, used = 0;
     if (!hidden || !checked_mul_u64(hidden, sizeof(uint16_t), row) ||
@@ -93,6 +103,11 @@ __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden) {
     p.buffer[0] = kScratchBytes;
     p.buffer[1] = kScratchBytes + p.stride;
     p.used = static_cast<uint32_t>(used);
+    const uint64_t peer_bytes = uint64_t{ranks} * sizeof(CachedPeer);
+    if (ranks > 1u && ranks <= kMaxRanks && peer_bytes <= UBSizeBytes - used) {
+        p.peers = p.used;
+        p.used += static_cast<uint32_t>(peer_bytes);
+    }
     p.ok = true;
     return p;
 }

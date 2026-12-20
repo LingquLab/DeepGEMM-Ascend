@@ -2,6 +2,7 @@
 // One ACL process per NPU runs the new pooled Combine with Mock D/G snapshots.
 // TileXR owns registered peer memory and queues until global retirement/close.
 #include "combine_distributed.hpp"
+#include <deep_gemm/megamoe_pooled/combine/channels.hpp>
 #include <deep_gemm/comm/tilexr_channel.hpp>
 #include <acl/acl.h>
 #include <tilexr/comm/api.h>
@@ -216,7 +217,11 @@ void print_trace(const pooled_combine_trace::Record& record, const char* prefix)
     std::printf("],\"work\":[");
     for (uint32_t i = 0; i < pooled_combine_trace::work_count; ++i)
         std::printf("%s%llu", i ? "," : "", static_cast<unsigned long long>(record.work[i]));
-    std::printf("]}\n");
+    std::printf("],\"detail\":{");
+    for (uint32_t i = 0; i < pooled_combine_trace::detail_count; ++i)
+        std::printf("%s\"%s\":%llu", i ? "," : "", pooled_combine_trace::detail_names[i],
+                    static_cast<unsigned long long>(record.detail[i]));
+    std::printf("}}\n");
 }
 #endif
 
@@ -252,6 +257,7 @@ void execute(Runtime& runtime, const t::Options& options) {
         snapshot.prepare(epoch, workspace);
         snapshot.run.comm_channels_ptr = reinterpret_cast<uintptr_t>(channels.data());
         c::validate(snapshot.run);
+        c::prepare_host_channels(snapshot.run, snapshot.image());
         snapshot.run.comm_channels_ptr = runtime.descriptors.address();
         acl_check(aclrtMemcpy(reinterpret_cast<void*>(workspace), snapshot.run.workspace_bytes,
                              snapshot.image(), snapshot.run.workspace_bytes, ACL_MEMCPY_HOST_TO_DEVICE), "upload snapshot");
@@ -282,7 +288,7 @@ void execute(Runtime& runtime, const t::Options& options) {
         for (uint32_t worker = 0; worker < options.aivs; ++worker) {
             const auto& record = traces[worker];
             const bool sender = worker < group.send, reducer = options.aivs == 1 || !sender;
-            if (!pooled_combine_trace::valid(record, epoch, options.rank(), worker, sender, reducer)) {
+            if (!pooled_combine_trace::valid(record, epoch, options.rank(), worker, sender, reducer, options.world())) {
                 print_trace(record, "COMBINE_TRACE_INVALID");
                 std::fflush(stdout);
                 t::require(false, "invalid trace identity or event order");

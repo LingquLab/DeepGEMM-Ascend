@@ -19,6 +19,8 @@ __aicore__ inline void fence(uint32_t id = 0u) {
 
 struct Queue {
     static constexpr uint32_t kBatch = 16, kWqeBytes = 64;
+    static_assert(sizeof(TileXR::UDMASqeCtx) == sizeof(CachedPeer::header));
+    static_assert(sizeof(TileXR::UDMASqeCtx) + sizeof(TileXR::UDMASgeCtx) == kWqeBytes);
     __gm__ TileXR::UDMAInfo* info = nullptr;
     __gm__ TileXR::UDMAWQCtx* sq = nullptr;
     __gm__ TileXR::UDMACQCtx* cq = nullptr;
@@ -94,35 +96,75 @@ struct Queue {
         staged = 0;
     }
 
-    __aicore__ bool write(__gm__ const CommChannelDesc& desc, uint64_t src, uint64_t dst,
-                          uint32_t bytes, uint64_t& sequence) {
-        if (error || !bind(desc)) return false;
-        if (staged == kBatch) flush();
-        if (head - tail >= sq->depth - 1u || posted_cq - cq_tail >= cq->depth - 1u) {
+    // bind() has verified both fixed depths. Reserve room for the completion
+    // of the current batch before accepting a new WQE.
+    __aicore__ bool reserve() {
+        if (head - tail >= TileXR::TILEXR_UDMA_SQ_BB_COUNT - 1u ||
+            posted_cq - cq_tail >= TileXR::TILEXR_UDMA_CQ_DEPTH - 1u) {
             flush();
             return false;
         }
+        return true;
+    }
+
+    __aicore__ bool submit(uint64_t src, uint32_t bytes, uint32_t token, uint64_t& sequence) {
+        auto* sge = scratch + staged * kWqeBytes + sizeof(TileXR::UDMASqeCtx);
+        TileXR::UDMAFillSgeCtx(reinterpret_cast<__ubuf__ TileXR::UDMASgeCtx*>(sge),
+            bytes, reinterpret_cast<__gm__ uint8_t*>(src), token);
+        ++head;
+        sequence = ++issued;
+        if (++staged == kBatch) flush();
+        return true;
+    }
+
+    __aicore__ bool fill_header(__gm__ const CommChannelDesc& desc, __ubuf__ uint8_t* wqe,
+                                uint64_t dst, uint32_t index) {
         // Peers sharing an SQ still have distinct routing metadata and EIDs.
         auto* remote = TileXR::UDMAGetRemoteMemInfo(info, desc.peer_rank, qp);
         if (!valid_remote_memory(remote)) {
             error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
         }
-        auto* wqe = scratch + staged * kWqeBytes;
-        TileXR::UDMAClearWqeScratch(wqe, kWqeBytes);
         TileXR::UDMAFillSqeCtx<TileXR::UDMAOpcode::WRITE>(
             reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe),
-            reinterpret_cast<__gm__ uint8_t*>(dst), remote, head, 0u);
-        TileXR::UDMAFillSgeCtx(reinterpret_cast<__ubuf__ TileXR::UDMASgeCtx*>(wqe + sizeof(TileXR::UDMASqeCtx)),
-            bytes, reinterpret_cast<__gm__ uint8_t*>(src), sq->localTokenId);
-        ++head;
-        ++staged;
-        sequence = ++issued;
+            reinterpret_cast<__gm__ uint8_t*>(dst), remote, index, 0u);
         return true;
     }
 
+    __aicore__ bool write(__gm__ const CommChannelDesc& desc, uint64_t src, uint64_t dst,
+                          uint32_t bytes, uint64_t& sequence) {
+        if (error || !bind(desc) || !reserve()) return false;
+        auto* wqe = scratch + staged * kWqeBytes;
+        TileXR::UDMAClearWqeScratch(wqe, kWqeBytes);
+        if (!fill_header(desc, wqe, dst, head)) return false;
+        return submit(src, bytes, sq->localTokenId, sequence);
+    }
+
+    __aicore__ bool cache_header(__gm__ const CommChannelDesc& desc, __ubuf__ CachedPeer* peer) {
+        if (error || !bind(desc)) return false;
+        peer->local_token = sq->localTokenId;
+        return fill_header(desc, reinterpret_cast<__ubuf__ uint8_t*>(peer->header), peer->return_base, 0u);
+    }
+
+    // The template comes from TileXR, including EID, token, flags and reserved
+    // fields. Only the SQ position/owner and remote address change per WRITE.
+    __aicore__ bool write_cached(__ubuf__ const CachedPeer* peer, uint64_t src, uint64_t dst,
+                                 uint32_t bytes, uint64_t& sequence) {
+        if (error || !reserve()) return false;
+        auto* words = reinterpret_cast<__ubuf__ uint64_t*>(scratch + staged * kWqeBytes);
+        for (uint32_t i = 0; i < sizeof(peer->header) / sizeof(uint64_t); ++i)
+            words[i] = peer->header[i];
+        auto* header = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(words);
+        header->sqeBbIdx = head % TileXR::TILEXR_UDMA_SQ_BB_COUNT;
+        header->owner = ((head / TileXR::TILEXR_UDMA_SQ_BB_COUNT) & 1u) == 0u;
+        header->rmtAddrLOrTokenId = static_cast<uint32_t>(dst);
+        header->rmtAddrHOrTokenValue = static_cast<uint32_t>(dst >> 32u);
+        return submit(src, bytes, peer->local_token, sequence);
+    }
+
     // Continue the bounded poll only after retiring a valid, available CQE.
+    __aicore__ bool can_poll() const { return sq && !error && tail != committed; }
     __aicore__ bool poll_one() {
-        if (!sq || error || tail == committed) return false;
+        if (!can_poll()) return false;
         auto* entry = reinterpret_cast<__gm__ TileXR::UDMACqeCtx*>(
             cq->bufAddr + uint64_t{1u << cq->baseBkShift} * (cq_tail % cq->depth));
         TileXR::UDMACleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(entry), sizeof(*entry));
@@ -148,7 +190,7 @@ struct Queue {
 
 struct MteRowOps {
     SendUBPlan ub;
-    __aicore__ explicit MteRowOps(uint32_t hidden) : ub(send_ub_plan(hidden)) {}
+    __aicore__ MteRowOps(uint32_t hidden, uint32_t ranks) : ub(send_ub_plan(hidden, ranks)) {}
     __aicore__ __ubuf__ uint8_t* buffer(uint32_t stage) const {
         return reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(ub.buffer[stage]));
     }

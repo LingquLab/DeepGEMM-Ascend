@@ -149,10 +149,17 @@ void test_trace_record() {
     sender.ticks[trace::c_end] = 990;
     sender.ticks[trace::exit] = 1000;
     sender.work[trace::send_submit] = 300;
-    t::require(trace::valid(sender, 2, 3, 0, true, false), "valid Send trace rejected");
-    t::require(!trace::valid(sender, 1, 3, 0, true, false), "stale trace accepted");
+    sender.detail[trace::row_batches] = sender.detail[trace::slot_scan_count] = 12;
+    sender.detail[trace::task_load_count] = sender.detail[trace::task_store_count] = 12;
+    sender.detail[trace::stop_poll_count] = 48;
+    sender.detail[trace::cq_poll_count] = 8;
+    t::require(trace::valid(sender, 2, 3, 0, true, false, 16), "valid Send trace rejected");
+    t::require(!trace::valid(sender, 1, 3, 0, true, false, 16), "stale trace accepted");
+    sender.detail[trace::cq_retired_count] = 9;
+    t::require(!trace::valid(sender, 2, 3, 0, true, false, 16), "excessive CQ count accepted");
+    sender.detail[trace::cq_retired_count] = 7;
     sender.ticks[trace::notify_done] = 700;
-    t::require(!trace::valid(sender, 2, 3, 0, true, false), "reversed Send interval accepted");
+    t::require(!trace::valid(sender, 2, 3, 0, true, false, 16), "reversed Send interval accepted");
     trace::Record reducer{};
     reducer.epoch = 2; reducer.rank = 3; reducer.worker = 8; reducer.reduce_tokens = 32;
     reducer.ticks[trace::entry] = 100;
@@ -160,9 +167,16 @@ void test_trace_record() {
     reducer.ticks[trace::first_reduce] = 800;
     reducer.ticks[trace::reduce_done] = 950;
     reducer.ticks[trace::exit] = 1000;
-    t::require(trace::valid(reducer, 2, 3, 8, false, true), "valid Reduce trace rejected");
+    reducer.detail[trace::last_rank_ready_tick] = 799;
+    reducer.detail[trace::last_ready_rank] = 16;
+    t::require(!trace::valid(reducer, 2, 3, 8, false, true, 16), "invalid ready peer accepted");
+    reducer.detail[trace::last_ready_rank] = 5;
+    reducer.detail[trace::last_rank_ready_tick] = 801;
+    t::require(!trace::valid(reducer, 2, 3, 8, false, true, 16), "late ready accepted");
+    reducer.detail[trace::last_rank_ready_tick] = 799;
+    t::require(trace::valid(reducer, 2, 3, 8, false, true, 16), "valid Reduce trace rejected");
     reducer.work[trace::reduce_call] = 1000;
-    t::require(!trace::valid(reducer, 2, 3, 8, false, true), "impossible work duration accepted");
+    t::require(!trace::valid(reducer, 2, 3, 8, false, true, 16), "impossible work duration accepted");
 }
 
 int main() {

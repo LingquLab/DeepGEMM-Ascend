@@ -16,10 +16,9 @@ No shared v2 structure or other pool implementation is changed.
   all-rank receive gate, token ownership, first error and stop propagation.
   After DataDone it stops transfer scans; after final owned Free generations it
   also stops release scans, retaining queue/error/CEnd and single-AIV Reduce work.
-- `channels.hpp`: each Send worker builds its own length-R peer index in one
-  startup scan of the public table. Each entry stores data/abort descriptor indices;
-  only S0 populates abort. Data writes, retries and RankReady use the data entry,
-  PeerAbort uses the paired abort entry, and Reduce-only AIVs do not build indices.
+- `channels.hpp` supports an optional Host-prepared per-Send index. Without
+  the epoch and descriptor-count stamp each Send worker builds its own index.
+  Only S0 populates remote abort entries. Reduce-only AIVs skip both paths.
 - `transport.hpp`: registered Z direct WRITE, UB WQE batches of up to 16,
   tail flush, ordered batch completion and bounded CQ progress. One manager owns
   each physical SQ/CQ, including aliases across peers. S0 owns one independent
@@ -46,11 +45,12 @@ Peer indices are stored after slot tasks in C-private GM, with a 128-byte-aligne
 slice per Send worker. The extra capacity is
 `Nsend * align_up(R * sizeof(PeerChannelIndex), 128)`, or 4 KiB at R=64, Nsend=8.
 The private sizing helper includes this storage; Host and Device must be rebuilt
-together. The peer index itself changes neither shared v2 ABI nor UB allocation. Each lookup loads one uint32
-index and accesses its descriptor directly, rather than searching the table.
+together. The peer index uses the existing private allocation. Its self entry
+can hold the Host stamp. Controls and uncached writes use the GM index directly.
 
-Send UB retains the first 8 KiB for WQEs and small synchronous copies, followed
-by two `align_up(2*H,128)` buffers. At H=5120 this is 28 KiB in total. A transfer
+Send UB retains the first 8 KiB for WQEs, control and RowDesc, followed
+by two `align_up(2*H,128)` buffers and an optional 64 B per peer for
+Return bases and WRITE templates. At H=5120 and EP16 this is 29 KiB. A transfer
 call drains outstanding reuse events, explicitly fences MTE2/MTE3 to Scalar and
 performs a DDR barrier before returning. No MTE work survives that segment, so
 the slot task retains one URMA completion sequence and no GM MTE state is added.
@@ -87,6 +87,48 @@ On a local failure before DEnd, S0 keeps polling the responsibility handoff
 instead of exiting just before D publishes DEnd. If an aborted D never publishes
 DEnd, the bounded kernel timeout leaves Abort set and Host must isolate the
 workspace. No normal CEnd is fabricated on this path.
+
+## A4, B1, B2, C2 and D1 combined regression (2026-12-20)
+
+Base commit `f61b793`. The implementation retains per-route Z writes, per-rank
+Ready, the all-rank gate and ordered TopK reduction. No public pool ABI changed.
+The distributed snapshot calls `prepare_host_channels` after validation and
+before uploading the Host image. Keep the descriptor table in the same order
+through upload. Other callers can keep the device-side index build.
+
+The following CPU tests passed on Linux with GCC 15.2.0, C++20, including
+the optional queue test against TileXR `f7508411`. Set `TILEXR_SOURCE_DIR` to
+the checkout containing both its headers and its UDMA unit-test stubs.
+
+```bash
+export TILEXR_SOURCE_DIR=/path/to/TileXR
+bash tests/megamoe_pooled/run_combine.sh cpu
+bash tests/megamoe_pooled/run_combine.sh sanitize
+bash tests/megamoe_pooled/run_combine_distributed.sh cpu
+bash tests/megamoe_pooled/run_combine_distributed.sh sanitize
+```
+
+- Injected local, pool and peer stops after rows 1, 8, 9 and 17. The local
+  check stopped the next row. Full checks bounded pool and peer detection
+  to one group of eight. No successful SendDone, Free, Ready or CEnd followed.
+- Forced a yield after three rows. The replay prepared only the unsent suffix
+  on resume. CQ-only retries and empty segments skipped metadata loads.
+- Checked Host-prepared indices, stale epochs, device fallback, tight UB
+  capacity, mixed routes, queue backpressure, numerical replay and common ABI.
+- Compared each 64 B WQE with TileXR's WRITE encoder for two alternating
+  peers, with and without the cache. Checked the doorbell at 16, a 3-WQE
+  tail, physical and uint32 wrap, and rejection of an invalid EID.
+  The CPU shim copies SQ bytes synchronously and emulates no NIC timing.
+- Checked the expanded trace schema, rejected inconsistent CQ counts and
+  invalid observations, and delayed a lower-numbered Ready slot. See
+  [diagnostic field definitions](../../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#可选阶段诊断构建).
+
+This revision has **no A5 measurement**. The environment lacks CANN and a
+visible NPU. Target compilation, MTE2 tail and event ordering, CQ visibility,
+and EP16 correctness and latency remain to be checked. Rebuild trace Host
+and kernel together for the 256 B record. Use the same uninstrumented EP16
+BS256 setup as the previous report for elapsed time. The measurements for
+earlier commits below apply only to those versions.
 
 ## Sources inspected
 

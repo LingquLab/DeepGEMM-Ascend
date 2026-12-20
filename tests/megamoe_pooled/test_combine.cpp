@@ -95,6 +95,9 @@ struct IO {
     mutable uint64_t slot_reads = 0, send_done_reads = 0;
     uint32_t services = 0, send_attempts = 0, backpressure_at = kNone;
     uint32_t task_writes = 0, stop_after_outputs = kNone;
+    uint32_t stop_after_writes = kNone, stop_kind = 0, last_ready = kNone;
+    uint32_t row_slot = kNone, row_begin = 0, row_end = 0, row_batches = 0;
+    RowDesc rows[kBlockM]{};
     HostMteOps mte_ops;
     c::SegmentMte<HostMteOps> mte;
     IO(World& w, Rank& r, uint32_t worker);
@@ -115,8 +118,20 @@ struct IO {
     }
     uint32_t nblocks() const { return load(run.regions.nblocks); }
     bool stopped() const;
+    bool local_stopped() const { return load(run.regions.local_stop) == run.epoch; }
+    void begin_slot() {}
+    void end_slot() {}
+    void observed_ready(uint32_t peer) { last_ready = peer; }
     BlockDesc block(uint32_t s) const { return *block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s); }
-    RowDesc row(uint32_t s, uint32_t m) const { return *row_desc_ptr(run.workspace_base, run.regions, s, m); }
+    void prepare_rows(uint32_t s, uint32_t begin, uint32_t end) {
+        REQUIRE(begin < end && end <= kBlockM);
+        row_slot = s; row_begin = begin; row_end = end; ++row_batches;
+        std::memcpy(rows, row_desc_ptr(run.workspace_base, run.regions, s, begin), (end - begin) * sizeof(RowDesc));
+    }
+    RowDesc row(uint32_t s, uint32_t m) const {
+        REQUIRE(s == row_slot && m >= row_begin && m < row_end);
+        return rows[m - row_begin];
+    }
     c::SlotTask* task_ptr(uint32_t s) const {
         const uint32_t workers = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
         const auto p = c::private_layout(run.shape.num_block_slots, workers, run.shape.num_ranks);
@@ -379,7 +394,11 @@ bool IO::send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t&
         world.packets.push_back({this, goal, world.tick + 3u + id % 3u, run.shape.rank, row.src_rank,
             0u, source, target, run.shape.hidden * 2u});
     }
-    ++writes;
+    if (++writes == stop_after_writes) {
+        if (stop_kind == 0) store(run.regions.local_stop, 0, run.epoch);
+        else if (stop_kind == 1) store(run.regions.abort_slots, 0, run.epoch);
+        else store(run.regions.peer_abort, 0, run.epoch);
+    }
     return true;
 }
 bool IO::notify(uint32_t peer, bool abort) {
@@ -444,6 +463,11 @@ static void test_partition_and_capacity() {
     const auto send_ub = c::send_ub_plan(5120);
     REQUIRE(send_ub.ok && send_ub.row_bytes == 10240u && send_ub.stride == 10240u);
     REQUIRE(send_ub.buffer[0] == 8192u && send_ub.buffer[1] == 18432u && send_ub.used == 28672u);
+    auto ep16 = c::send_ub_plan(5120, 16);
+    REQUIRE(ep16.peers == send_ub.used && ep16.used == 29696u);
+    REQUIRE(c::send_ub_plan(5120, kMaxRanks).used == 28672u + kMaxRanks * 64u);
+    auto tight = c::send_ub_plan((deep_gemm::UBSizeBytes - c::kScratchBytes) / 4u, kMaxRanks);
+    REQUIRE(tight.ok && !tight.peers);
     REQUIRE(c::send_ub_plan(5136).stride == 10368u);
     REQUIRE(!c::send_ub_plan(deep_gemm::UBSizeBytes).ok);
     REQUIRE(!c::send_ub_plan(UINT32_MAX).ok);
@@ -528,6 +552,28 @@ static void test_mixed_mte_and_exit_paths() {
     }
 }
 
+static void test_stop_interval() {
+    for (uint32_t kind : {0u, 1u, 2u}) for (uint32_t after : {1u, 8u, 9u, 17u}) {
+        World world(1, 17, 1, 0, 1, 2);
+        auto& rank = *world.ranks[0];
+        auto& io = *rank.adapters[0];
+        io.stop_kind = kind;
+        io.stop_after_writes = after;
+        for (unsigned i = 0; i < 20; ++i) world.progress();
+        REQUIRE(io.writes == (kind ? std::min(17u, (after + 7u) / 8u * 8u) : after));
+        REQUIRE(io.stopped() && io.mte.idle() && !io.private_load(0));
+        REQUIRE(!io.load(rank.run.regions.block_free) && !io.load(rank.run.regions.c_end));
+        REQUIRE(!io.load(rank.run.regions.c_return_ctrl));
+    }
+    World resume(1, 17, 1, 0, 1, 2);
+    auto& io = *resume.ranks[0]->adapters[0];
+    io.backpressure_at = 3;
+    io.stop_kind = 2; io.stop_after_writes = 4;
+    for (unsigned i = 0; i < 20; ++i) resume.progress();
+    REQUIRE(io.row_batches == 2 && io.row_begin == 3 && io.row_end == 17);
+    REQUIRE(io.writes == 11 && !io.private_load(0));
+}
+
 static void test_slot_task_writeback() {
     // Rank 1's first segment is entirely remote. The first attempt stalls
     // before row zero, then the same task waits for a delayed completion.
@@ -540,7 +586,7 @@ static void test_slot_task_writeback() {
     world.progress();
     REQUIRE(io.task_writes == 2 && io.issued && !io.retired);
     for (unsigned retry = 0; retry < 3; ++retry) rank.engines[0]->step();
-    REQUIRE(io.task_writes == 2 && !io.private_load(0));
+    REQUIRE(io.task_writes == 2 && !io.private_load(0) && io.row_batches == 2);
     REQUIRE(!io.load(rank.run.regions.block_free));
     world.finish(); world.verify();
     REQUIRE(io.task_writes == rank.blocks.size() + 1);
@@ -548,12 +594,13 @@ static void test_slot_task_writeback() {
     World tail(1, 1, 1, 0, 1, 6);
     tail.finish(); tail.verify();
     auto& empty = *tail.ranks[0]->adapters[1];
-    REQUIRE(!empty.writes && empty.task_writes == 1 && empty.task(0, 1).generation == 1);
+    REQUIRE(!empty.writes && !empty.row_batches && empty.task_writes == 1 && empty.task(0, 1).generation == 1);
 }
 
 static void test_cq_budget() {
     struct Queue {
         uint32_t available, retired = 0, attempts = 0;
+        bool can_poll() const { return true; }
         bool poll_one() {
             ++attempts;
             if (retired == available) return false;
@@ -562,8 +609,8 @@ static void test_cq_budget() {
         }
     };
     Queue data{11}, control{2};
-    c::poll_completions(data);
-    c::poll_completions(control);
+    REQUIRE(c::poll_completions(data) == 8);
+    REQUIRE(c::poll_completions(control) == 3);
     REQUIRE(data.retired == 8 && data.attempts == 8);
     REQUIRE(control.retired == 2 && control.attempts == 3);
     c::poll_completions(data);
@@ -573,6 +620,20 @@ static void test_cq_budget() {
 }
 
 static void test_reduce_batches() {
+    // A low-numbered missing peer must not hide later ready peers from the
+    // observation bitmap. The last observed peer can have any rank.
+    {
+        World world(3, 1, 1, 0, 1, 2);
+        auto& rank = *world.ranks[0];
+        auto& io = *rank.adapters.back();
+        const auto& ready = rank.run.regions.c_return_ctrl;
+        io.store(ready, 1, rank.run.epoch);
+        io.store(ready, 2, rank.run.epoch);
+        REQUIRE(!rank.engines.back()->all_ready() && io.last_ready == 2);
+        io.store(ready, 0, rank.run.epoch);
+        REQUIRE(rank.engines.back()->all_ready() && io.last_ready == 0);
+        REQUIRE(rank.engines.back()->all_ready() && io.last_ready == 0);
+    }
     for (uint32_t workers : {1u, 2u}) {
         World world(1, 9, 1, 0, 1, workers);
         world.hold_route = true;
@@ -714,11 +775,11 @@ static void check_peer_channel_index(uint32_t ranks, uint32_t workers, uint32_t 
     for (uint32_t id = 0; id < g.send; ++id)
         indices.push_back(std::make_unique<c::PeerChannels<ChannelMemOps>>(run, id, p));
 
-    auto initialize_and_verify = [&] {
+    auto initialize_and_verify = [&](bool prepared = false) {
         for (auto& index : indices) {
             ChannelMemOps::reset(run);
             index->initialize();
-            REQUIRE(ChannelMemOps::owner_loads == run.num_comm_channels);
+            REQUIRE(ChannelMemOps::owner_loads == (prepared ? 0u : run.num_comm_channels));
         }
         // Initializing other workers must not overwrite an earlier worker's index.
         for (uint32_t id = 0; id < g.send; ++id) for (uint32_t peer = 0; peer < ranks; ++peer) {
@@ -738,6 +799,10 @@ static void check_peer_channel_index(uint32_t ranks, uint32_t workers, uint32_t 
         }
     };
     initialize_and_verify();
+    c::prepare_host_channels(run, reinterpret_cast<void*>(run.workspace_base));
+    initialize_and_verify(true);
+    ++run.epoch;
+    initialize_and_verify(); // An old Host stamp must fall back to a fresh scan.
 
     // Data and RankReady share the data lookup; S0 abort uses the paired field.
     // Repeated sends/retries perform one index read and no descriptor matching.
@@ -1156,6 +1221,7 @@ int main() {
     test_partition_and_capacity(); std::puts("PASS partition and UB capacity");
     test_segment_mte(); std::puts("PASS whole-row ping/pong, odd segments, reuse and empty drains");
     test_mixed_mte_and_exit_paths(); std::puts("PASS mixed MTE/URMA rows, backpressure, invalid row and stop during drain");
+    test_stop_interval(); std::puts("PASS local/peer/pool stop cadence and unsent suffix after backpressure");
     test_slot_task_writeback(); std::puts("PASS slot task writeback on generation and cursor changes only");
     test_cq_budget(); std::puts("PASS bounded CQ progress and independent control budget");
     test_reduce_batches(); std::puts("PASS Reduce readiness, four-token batches, tails and stop");

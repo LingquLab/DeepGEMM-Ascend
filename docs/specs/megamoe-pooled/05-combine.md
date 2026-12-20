@@ -159,7 +159,7 @@ Host 通过 `PoolPrivateSizes` 向公共 `compute_workspace_layout` 提供字节
 
 - 这四组信号占 `A*((B+2)*Nsend+Nreduce)` 字节。其后按 128 B 对齐为每核首错记录、槽状态、在途请求和队列进度留空间。按实际队列深度和在途上限核算总量，不把信号表大小当作完整的 `c_private_progress_bytes`。每条在途记录至少能追溯 `(s,g)`、源类型、暂存位置、提交序号及尚欠的完成条件。
 - 初版 Z 直发，不分配整行发送暂存。`c_send_staging` 仅预留 `Nsend*A` 字节，保存每核一个本轮不可变的 epoch 通知源；该区须注册并保持到通知及异常控制队列排空。后续若引入整行暂存，须另计 `Nsend*W*align_up(2*H,A)` 容量，且未确认网卡源读结束前禁止复用。
-- 私有进度区的槽状态之后为每个 Send 核分配一份长度为 `R` 的 peer 索引。每项为 `uint32 {data, abort}`，保存公共通信表的描述符下标，无效项为 `kNone`；只有 S0 填充和使用 abort 字段，数据与 RankReady 共用 data 字段。每核索引切片按 128 B 对齐，占 `align_up(8*R,A)` 字节，EP64、8 个 Send 核合计 4 KiB。各 Send 核每次调用启动时扫描公共表一次构建索引，之后按 peer 直接读取；Reduce 核不构建索引。Host/Device 均通过 C 私有容量计算器计入该空间，不新增公共 ABI 字段。
+- 私有进度区的槽状态之后为每个 Send 核分配一份长度为 `R` 的 peer 索引。远端项为 `uint32 {data, abort}`，保存公共通信表的描述符下标，无效项为 `kNone`。只有 S0 填充和使用远端 abort 字段，数据与 RankReady 共用 data 字段。自环无需通道，其索引项可供 Host 标记预构建状态，详见 §4.4。每核索引切片按 128 B 对齐，占 `align_up(8*R,A)` 字节，EP64、8 个 Send 核合计 4 KiB。Reduce 核不构建索引。公共 ABI 和 C 私有区大小不变。
 - `c_return_ctrl_bytes ≥ R*A`。本地信号清零范围不包含这些 C 区域。第 6 章规定初始化时机，避免覆盖已到达的结果。
 
 ### 3.6 最终输出
@@ -193,13 +193,17 @@ end    = begin + q + (1 if i < rem else 0)
 
 每个 Send 核独立获取本代 Plan，核对 `epoch`、`b=(g-1)*B+s`、块类型、专家号和 `1≤valid≤M` 后才访问行。每核跟踪当前 `(s,g)` 和下一待发的行，确认该代后不再为相同 Plan 重复提交。空分段核也须结束对元数据的读取并参与 SendDone。槽协调者独占归还计数和 Free 的发布权。
 
-进入新一代或成功提交使行游标前进时才回写 `SlotTask`。新代空分段和首行遇到背压的分段也要保存初始状态。同一代仅等待 CQ 完成时保留原任务记录。先判定核角色和槽位归属，再执行对应的停止检查，保留逐行检查和发布前的检查。
+进入新一代或成功提交使行游标前进时才回写 `SlotTask`。新代空分段和首行遇到背压的分段也要保存初始状态。同一代仅等待 CQ 完成时保留原任务记录。
+
+**A4 停止检查**　每次进入或恢复分段时，从下一待发行开始计数。第 0、8、16… 行执行完整 `poll_any_stop`，其余行只读本轮 LocalStop。切槽、重新等待和成功信号发布前保留完整检查。LocalStop 逐行可见，池 Abort 和 PeerAbort 的段内检查间隔至多 8 行。发现停止后排空已提交的操作，禁止发布成功信号。Reduce 仍逐 token 检查。以 EP16 无异常的 16 行段为例，仅段内循环的逻辑读数从 `16×22=352` 降到 `2×22+14=58`，不含外层检查和硬件延迟。
 
 ### 4.2 Z 的读取与目的地址
 
 1. `PlanReady` 允许准备安全的元数据快照。routed 行检查 `src_rank<R`、`token<Tmax`、`topk_pos<P` 和返回地址。本地来源可进一步按 `T[r]` 检查。远端 token 不受计算卡本地 token 数限制。shared 行检查本地来源、`token<T[r]` 和 `kNone` 标记。
 2. C1 等同代整行可读。按③文档，`GDone` 发布前已汇合全部生产核、全部 ZReady 与本块读写退役，Send acquire 同代 `GDone` 后启动整行发送。GMM 继续保留逐片 ZReady，联调验证 GDone 兑现整块承诺。D 的 `RouteReady` 和 `DEnd` 都不阻塞首块发送。
 3. 每条有效 route 单独写 `2*H` 字节，即使相邻行去往相同 rank 也不合并。只保留后续完成检查所需的独立信息，禁止把 `Row` 指针挂到延迟处理的请求上。
+
+**B1 行元数据**　专用 Send 核在取得同代 GDone 后，以一次 MTE2 搬入 `RowDesc[next:end]`，按原字段校验每行。16 行为 320 B，最多 128 行为 2560 B。仅 UB 步长向上对齐至 32 B，GM 长度严格取 `20×(end-next)`。用事件 7 的 S → MTE2 和 MTE2 → S 保护缓冲复用与标量读取。背压恢复只重新搬入未发后缀，空段和只等 CQ 的重试不搬入。单 AIV 保留 GM 标量读。
 
 ### 4.3 本地与机内 MTE 路径
 
@@ -211,11 +215,13 @@ end    = begin + q + (1 if i < rem else 0)
 |---|---:|---:|
 | Data WQE | 0 | 2048 B |
 | Control WQE | 2048 | 2048 B |
-| 同步小数据 Scratch | 4096 | 4096 B |
+| 专用 Send 控制字 | 4096 | 保留 128 B，使用前 32 B |
+| 专用 Send RowDesc | 4224 | 最多 2560 B |
 | Ping | 8192 | stride |
 | Pong | 8192 + stride | stride |
+| 可选 peer 缓存 | 8192 + 2×stride | R×64 B |
 
-H=5120 时 row_bytes=stride=10240 B，总占用 28672 B（28 KiB）。每个缓冲只保存一个专家结果行，独立 Reduce AIV 的 UB 布局不变。单 AIV 交替执行 Send/Reduce 时保留原 4 KiB 同步分段搬运；Ready/PeerAbort 等控制字也保留同步路径。
+H=5120 时 row_bytes=stride=10240 B，基础占用 28 KiB，EP16 加上 peer 缓存共 29 KiB。每个缓冲只保存一个专家结果行，独立 Reduce AIV 的 UB 布局不变。单 AIV 交替执行 Send/Reduce 时保留原 [4096,8192) 的同步分段搬运区，关闭两种缓存。Ready/PeerAbort 等控制字保留同步 MTE 或原 URMA 路径。
 
 - 仅在实际提交 MTE 数据行时递增 `mte_issued`，按 `mte_issued & 1` 轮换缓冲。穿插的 URMA 行不占缓冲、不改变该序号，不能按原始 row 奇偶选择缓冲。
 - Ping/Pong 分别使用独立核内事件。`MTE2 → MTE3` 保证当前行读入后才能写出，`MTE3 → MTE2` 保证上一次写出后才能覆盖同一缓冲。提交后不做逐行 `PIPE_S` 等待，使下一行 MTE2 可以和上一行 MTE3 重叠。
@@ -235,9 +241,11 @@ H=5120 时 row_bytes=stride=10240 B，总占用 28672 B（28 KiB）。每个缓�
 
 按 `owner_pool=kC`、`direction=kCombineReturn`、核号和 peer 选择通道。按 `(device_id,domain_id)` 分别校验 D/C 的物理 SQ 集合和 CQ 集合互斥，包括控制队列。通信表中的跨 peer 别名只允许同池同管理者使用。在同一 QP 上切换 peer 时保留该队列的提交和回收进度。
 
-同一物理 QP 的所有 peer 描述符必须声明相同的 `queue_depth`，单位为 64 B 基本块。Host 分别校验数据 QP 和 Abort QP。设备首次绑定和复用时均核对实际 SQ 深度。首次绑定先校验 TileXR 的 QP 数量、索引及 SQ、SCQ、MemInfo 表基址，再获取并检查队列上下文。构造每条 WQE 前检查对应 peer 的内存描述符及 `eidAddr`。检查失败按传输错误处理，禁止推进该请求的提交序号。
+同一物理 QP 的所有 peer 描述符必须声明相同的 `queue_depth`，单位为 64 B 基本块。Host 分别校验数据 QP 和 Abort QP。设备首次绑定和复用时均核对实际 SQ 深度。首次绑定先校验 TileXR 的 QP 数量、索引及 SQ、SCQ、MemInfo 表基址，再获取并检查队列上下文。构造模板或直接编码 WQE 前检查对应 peer 的内存描述符及 `eidAddr`。检查失败按传输错误处理，禁止推进该请求的提交序号。
 
-每个 Send 核在启动时扫描一次公共通信表，将本核通道存入 `peer_channels[peer].data`；S0 同时存入 `peer_channels[peer].abort`。发送每行以及重试、发布 RankReady 和 PeerAbort 时都通过该索引取描述符，禁止逐行重扫公共通信表。公共表无需按 Row 或 peer 排序，调用期间保持只读有效；新调用重新构建索引。
+**B2 通道索引和 peer 缓存**　Host 每轮先清理私有区，使用 Host 通信表完成 `combine::validate` 后，可在上传前调用 `combine::prepare_host_channels(run, image)`。自环项记录 `{epoch,num_comm_channels}`。上传表的次序必须与预构建时一致。缺少匹配标记时，各 Send 核在设备侧各扫描一次公共表建索引。两种方式均要求通信表、注册与 peer 元数据在全局退休前保持有效且不变。
+
+专用 Send 核按索引检查每个远端的 Return 区间。对于 URMA，同时检查整段 Z 注册和物理队列归属，调用 TileXR 生成带 EID 的 48 B WRITE 头模板。每个 64 B 缓存项还保存 Return 基址、后端及源 token。发送时继续检查行偏移和长度，按当前逻辑 head 更新 SQ 下标、owner 和目的地址，再用 TileXR 写入源 SGE。队列进度始终由本核唯一的队列管理器维护。缓存放不下时使用原索引路径。RankReady 和独立 PeerAbort 仍查 GM 索引，不依赖数据缓存初始化成功。
 
 | 路径 | 选择条件 | 发送流程 |
 |---|---|---|
@@ -256,7 +264,7 @@ H=5120 时 row_bytes=stride=10240 B，总占用 28672 B（28 KiB）。每个缓�
 | 网卡已读完源 | 回收对应暂存位置或解除对 Z 的引用 | 数据写入在目的端可读 |
 | 目的端可读 | 将对应数据计入本核写入完成范围 | 所有核、所有路径均完成，才能发布 RankReady |
 
-批满、队列余量不足或当前已无可提交行时，及时提交尾批并推进 CQ。即使只有一行也不能等下一块凑批。按后端约定检查 CQE 的成功状态和覆盖范围。若批末完成不能覆盖前序请求，逐项取得完成证据。跨队尾回绕保留逻辑序号，不能仅比较环形下标。CQ 等待期间仍处理其他队列、槽位和异常。
+**C2 满批提交**　第 16 条 WQE 填好后立即给批末设置有序完成标记、搬入 SQ 并敲门铃。余量不足时提交已有批次，未满的尾批最迟在下一次 service 提交，无需等下一块。按后端约定检查 CQE 的成功状态和覆盖范围。若批末完成不能覆盖前序请求，逐项取得完成证据。跨队尾回绕保留逻辑序号，不能仅比较环形下标。CQ 等待期间仍处理其他队列、槽位和异常。
 
 每次调度分别为数据 CQ 和 Abort CQ 提供最多 8 个 CQE 的回收额度。逐项确认成功后更新完成序号和队尾，队列为空、下一项未就绪或发生错误时立即结束该队列的本次轮询。WQE 提交批量保持 16 条。
 

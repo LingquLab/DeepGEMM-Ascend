@@ -166,7 +166,7 @@ python3 tests/megamoe_pooled/run_combine_distributed.py \
 ```
 
 另一端同时启动并设置 `--node-rank 1`。诊断入口使用原 Engine、DeviceIO 和队列，
-增加独立输出参数，每 AIV 在独立的 128 B 槽内直接记录事件，退休时写汇总，
+增加独立输出参数，每 AIV 在独立的 256 B 槽内直接记录事件，退休时写汇总，
 不参与跨核或跨 rank 同步。
 Host 保留原正确性检查，另验记录身份、阶段顺序及发送行数/归约 token 数，输出
 `COMBINE_TRACE` JSON 行。计数器为 `asc_get_system_cycle` 原始值；换算前须确认
@@ -177,6 +177,22 @@ Reduce、ReduceDone、S0 发布 CEnd、退出。`work` 依次累计发送提交�
 队列 service、MTE 排空、Reduce 调用的返回耗时。这些是调用区间，不是 DMA/NIC
 独占硬件时间；跨 AIV 和异步搬运有重叠，不能简单累加。Reduce 开始前的区间
 包含 Ready 门控等待，不是归约计算耗时。IO 构造前的时间包含入口配置读取。
+
+**D1 明细**　原有 `ticks` 和 `work` 的顺序不变。第二个 128 B 存放以下
+`detail` 字段。升级后需要一起重新构建 trace Host 和设备入口。
+
+| 字段 | 统计范围 |
+|---|---|
+| `peer_init_ticks` | IO 构造后检查或构建索引并填充 peer 缓存的设备时间，Host 预构建时间在核外 |
+| `stop_poll_ticks/count`、`local_stop_ticks/count` | 分别累计 Send 在 DataDone 前完整检查和只查 LocalStop 的时间与次数，字段后缀分别为 `_ticks`、`_count` |
+| `row_metadata_ticks`、`row_batches` | 分段准备和行字段读取时间、非空尝试次数，背压恢复另计一次 |
+| `slot_scan_ticks`、`slot_scan_count` | DataDone 前访问一个槽的总时间和次数，包含该次 transfer 和可能的 Free 检查，与行、任务、停止及发送耗时存在重叠 |
+| `task_load_store_ticks`、`task_load_count`、`task_store_count` | SlotTask 读写总时间与各自次数 |
+| `cq_poll_count`、`cq_retired_count` | DataDone 前实际尝试读取 CQE 的次数及回收的 CQE 数，空队列不计，单个 CQE 可覆盖多个 WQE |
+| `last_rank_ready_tick`、`last_ready_rank` | Reduce 核最后一次新命中 RankReady 的本地时间和发送 rank。每轮遍历全部未命中槽，同轮多次命中取遍历顺序的最后一个。该观测受 RouteReady 及轮询周期影响，无法推断网络到达顺序。纯 Send 核分别填 0 和 UINT32_MAX |
+
+分布式快照在每轮 Host 校验后预构建通道索引。普通与 trace 两个入口都使用这份索引。
+单 AIV 的 RowDesc 和 peer 访问保留原路径，`row_batches` 仍统计非空尝试次数。
 
 插桩构建只用于诊断。报告其相对独立、未插桩基线的时间变化；不要把插桩结果
 替代性能基线。原始记录和 msprof 应按 rank、epoch 对齐，先剔除预热，再分析。

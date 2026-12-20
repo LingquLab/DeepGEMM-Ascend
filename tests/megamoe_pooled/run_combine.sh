@@ -16,6 +16,12 @@ case "$mode" in
         "$build_dir/replay"
         "${CXX:-g++}" "${flags[@]}" -Ideep_gemm/include tests/megamoe_pooled/test_common_layout.cpp -o "$build_dir/common"
         "$build_dir/common"
+        if [[ -n ${TILEXR_SOURCE_DIR:-} ]]; then
+            "${CXX:-g++}" "${flags[@]}" -Itests/megamoe_pooled/combine_queue_stubs \
+                -isystem "$TILEXR_SOURCE_DIR/include" -isystem "$TILEXR_SOURCE_DIR/tests/udma/unit/stubs" \
+                -Ideep_gemm/include tests/megamoe_pooled/test_combine_queue.cpp -o "$build_dir/queue"
+            "$build_dir/queue"
+        fi
         exit ;;
     compile|device) ;;
     *) echo "usage: $0 cpu|sanitize|compile|device DEVICE" >&2; exit 2 ;;

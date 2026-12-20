@@ -1052,11 +1052,7 @@ int main(int argc, char** argv) {
                              double* ev_us_out, double* skew_us_out = nullptr, bool* missed_out = nullptr) {
         run.epoch = ep;
         run.shape.num_tokens = T_use;
-        if (use_batch_meta && !sentinel_x1 && T_use == 128u) {
-            run.flags |= kFlagSmallBatch4;
-        } else {
-            run.flags &= ~kFlagSmallBatch4;
-        }
+        run.flags &= ~kFlagSmallBatch4;
         if (T_use == 0u) {
             run.input_x = reinterpret_cast<uint64_t>(d_x);  // F=1 requires non-null input_x
         }

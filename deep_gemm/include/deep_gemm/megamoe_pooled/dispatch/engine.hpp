@@ -1502,7 +1502,7 @@ private:
         PendingBlock pending;
         bool prefer_shared = false;  // Prioritize routed after Stage 1b early shared
         bool no_more_emit_work = false;
-        uint32_t stop_check_tick = 0u;
+        uint32_t stop_check_tick = 1u;
 
         if constexpr (HasFastWqeSend<IO>::value) {
             const bool use_fast_wqe = fast_send_ready;
@@ -1515,7 +1515,7 @@ private:
             while (route_pending_ || (use_fast_wqe ? !fast_send.done : !send_cursor.done) ||
                    pending.active || !no_more_emit_work) {
                 if (has_local_error_) return false;
-                if ((stop_check_tick++ & 7u) == 0u && io_.stopped()) return false;
+                if ((stop_check_tick++ & 31u) == 0u && io_.stopped()) return false;
 
                 bool progressed = false;
 
@@ -1641,11 +1641,11 @@ private:
             uint64_t drain_begin = 0ull;
             uint32_t drain_iters = 0u;
             while (!io_.all_send_queues_drained()) {
-                if (io_.stopped()) return false;
+                if ((drain_iters & 15u) == 0u && io_.stopped()) return false;
                 if constexpr (kEnableTrace) {
                     if (drain_begin == 0ull) drain_begin = trace_.now();
-                    ++drain_iters;
                 }
+                ++drain_iters;
                 io_.poll_send_queues();
                 if (io_.transport_error() != 0u) {
                     fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue,
@@ -1666,7 +1666,7 @@ private:
 
         if (!pool_barrier(5u)) return false;
         if constexpr (HasFastWqeSend<IO>::value) io_.close_payload();
-        if (has_local_error_ || io_.stopped()) return false;
+        if (has_local_error_) return false;
 
         if (local_id_ == 0u) {
             const uint64_t t0 = trace_.now();

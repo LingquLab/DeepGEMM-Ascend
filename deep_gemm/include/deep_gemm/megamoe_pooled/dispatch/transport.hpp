@@ -56,8 +56,9 @@ inline constexpr uint32_t kUbPeerTableOff =
     ub_align(kUbWqeAbortOff + kUbWqeQueueBytes);
 inline constexpr uint32_t kUbPeerSummaryOff =
     ub_align(kUbPeerTableOff + kMaxRanks * static_cast<uint32_t>(sizeof(UbPeerInfo)));
+inline constexpr uint32_t kUbStopResOff = ub_align(kUbPeerSummaryOff + kUbAlignBytes);
 inline constexpr uint32_t kUbFastWqePeerCacheOff =
-    ub_align(kUbPeerSummaryOff + kUbAlignBytes);
+    ub_align(kUbStopResOff + kUbAlignBytes);
 inline constexpr uint32_t kUbFastWqePeerPrefOff =
     ub_align(kUbFastWqePeerCacheOff +
              kMaxRanks * static_cast<uint32_t>(sizeof(DispatchTileXRPeerCacheEntry)));

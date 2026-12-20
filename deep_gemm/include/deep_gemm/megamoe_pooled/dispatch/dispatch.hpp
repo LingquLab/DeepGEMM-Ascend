@@ -134,6 +134,31 @@ void vf_init_peer_table(
     asc_syncthreads();
 }
 
+// 1-warp SIMT abort poll: replaces 1 + kNumPools + R (70) serial scalar asc_load_dev reads
+// (~10-11 us per call on A5) with 3 parallel asc_ldcg + asc_ballot (~0.4 us).
+template <int = 0>
+__simt_vf__ __aicore__ __launch_bounds__(kSimtWarpSize)
+void vf_poll_any_stop(
+    __gm__ uint32_t* local_stop_ptr,
+    __gm__ uint32_t* abort_slots_ptr,
+    __gm__ uint32_t* peer_abort_ptr,
+    uint32_t R, uint32_t epoch, __ubuf__ uint32_t* out_hit
+) {
+    constexpr uint32_t kSigWords = static_cast<uint32_t>(kSignalStrideBytes / sizeof(uint32_t));
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    bool hit = false;
+    if (lane == 0u) {
+        if (asc_ldcg(local_stop_ptr) == epoch) hit = true;
+    } else if (lane <= kNumPools) {
+        if (asc_ldcg(abort_slots_ptr + (lane - 1u) * kSigWords) == epoch) hit = true;
+    }
+    for (uint32_t r = lane; r < R; r += kSimtWarpSize) {
+        if (asc_ldcg(peer_abort_ptr + r * kSigWords) == epoch) hit = true;
+    }
+    const uint32_t mask = asc_ballot(hit);
+    if (lane == 0u) out_hit[0] = mask;
+}
+
 // One warp per peer. Only one worker owns each remote peer and each self expert.
 template <bool Publish>
 __simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtMetaThreads)
@@ -1174,7 +1199,17 @@ struct DeviceIO {
 
     __aicore__ void barrier_ddr() const { DeviceMemOps::barrier_ddr(); }
     __aicore__ void backoff() const { DeviceMemOps::backoff(kDefaultBackoffCycles); }
-    __aicore__ bool stopped() const { return poll_any_stop(run); }
+    __aicore__ bool stopped() const {
+        auto* out = ub_at<uint32_t>(kUbStopResOff);
+        asc_vf_call<vf_poll_any_stop<>>(
+            dim3(kSimtWarpSize, 1, 1),
+            signal_ptr(run.workspace_base, run.regions.local_stop, 0u),
+            signal_ptr(run.workspace_base, run.regions.abort_slots, 0u),
+            signal_ptr(run.workspace_base, run.regions.peer_abort, 0u),
+            run.shape.num_ranks, run.epoch, out);
+        pipe_fence<PIPE_V, PIPE_S>(5u);
+        return out[0] != 0u;
+    }
 
     __aicore__ bool local_abort_active() const {
         const uint32_t ep = run.epoch;

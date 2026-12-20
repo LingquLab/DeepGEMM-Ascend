@@ -113,13 +113,21 @@ __aicore__ inline void run(const p::RunConfig& config, uint32_t id, uint32_t wor
         if (stop_at && elapsed - stop_at > c::kWaitCycles) break;
     }
     trace.ticks[exit] = p::DeviceMemOps::now_cycle();
-    auto* source = reinterpret_cast<const uint8_t*>(&trace);
-    auto* destination = reinterpret_cast<__gm__ uint64_t*>(output + id);
-    for (uint32_t i = 0; i < sizeof(Record) / sizeof(uint64_t); ++i) {
-        uint64_t word;
-        __builtin_memcpy(&word, source + i * sizeof(word), sizeof(word));
-        p::DeviceMemOps::store64(destination + i, word);
-    }
+    // Keep scalar values typed through the store, as in the repository timers.
+    // Bytewise local-aggregate packing repeated the last counter value on A5.
+    auto* destination = output + id;
+    #pragma unroll
+    for (uint32_t i = 0; i < point_count; ++i)
+        p::DeviceMemOps::store64(&destination->ticks[i], trace.ticks[i]);
+    #pragma unroll
+    for (uint32_t i = 0; i < work_count; ++i)
+        p::DeviceMemOps::store64(&destination->work[i], trace.work[i]);
+    p::DeviceMemOps::store32(&destination->epoch, trace.epoch);
+    p::DeviceMemOps::store32(&destination->rank, trace.rank);
+    p::DeviceMemOps::store32(&destination->worker, trace.worker);
+    p::DeviceMemOps::store32(&destination->send_rows, trace.send_rows);
+    p::DeviceMemOps::store32(&destination->reduce_tokens, trace.reduce_tokens);
+    p::DeviceMemOps::store32(&destination->reserved, 0u);
     p::DeviceMemOps::barrier_ddr();
 }
 

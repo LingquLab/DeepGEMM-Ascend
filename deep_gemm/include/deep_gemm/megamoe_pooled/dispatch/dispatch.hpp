@@ -1807,6 +1807,7 @@ struct DeviceIO {
                     ++mte_cnt;
                     if (is_last_in_batch) break;
                 }
+                st.wave_sent_mask |= (1u << qi);
                 st.done = !lanes.active;
                 if (rx_valid) advance_rx(l, kNumPullStages);
                 wait<PIPE_MTE3, PIPE_S>(PipeEvent<PIPE_MTE3, PIPE_S>{kTxDone});
@@ -1965,6 +1966,7 @@ struct DeviceIO {
                 if (rx_valid) advance_rx(l, kBuildGroups);
                 wait<PIPE_V, PIPE_MTE3>(PipeEvent<PIPE_V, PIPE_MTE3>{DispatchQueue::kEvFastWqeBase + buf_idx});
                 q.flush_fast_wqe_bbs(ub_at<uint8_t>(scratch_off), buf_idx, bb, comps);
+                st.wave_sent_mask |= (1u << qi);
                 st.done = !lanes.active;
                 if (rx_row < rx_valid) advance_rx(l, kNumPullStages - kBuildGroups);
                 q.commit_fast_wqes(buf_idx);

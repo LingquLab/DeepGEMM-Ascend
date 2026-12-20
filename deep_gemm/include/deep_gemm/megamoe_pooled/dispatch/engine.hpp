@@ -1588,6 +1588,12 @@ private:
                     return false;
                 }
 
+                // Finish Wave-0 across all active send lanes (e.g. URMA + intra-node MTE on 3B)
+                // before entering RecvExpertPlanPub, so intra-node peers never trail URMA by +10 us.
+                if (use_fast_wqe && (fast_send.lanes.active & ~fast_send.wave_sent_mask) != 0u) {
+                    continue;
+                }
+
                 // 3. Claim / advance local emit task non-blockingly.
                 if (!pending.active && !no_more_emit_work) {
                     if (claim_next_emit_task(pending, total_shared_blocks, total_routed_blocks,

@@ -1575,8 +1575,11 @@ private:
                     if (!pending.active) progressed |= io_.help_copy(layout_);
                 }
                 if (!progressed) {
-                    // An idle receiver must still observe an asynchronous CQ failure.
-                    if (use_fast_wqe && fast_send.done) io_.poll_send_queues();
+                    // An idle receiver must still observe an asynchronous CQ failure, but throttle
+                    // CQ cache-line invalidation while actively polling arrivals.
+                    if (use_fast_wqe && fast_send.done && (!active_experts_ || (stop_check_tick & 7u) == 0u)) {
+                        io_.poll_send_queues();
+                    }
                     io_.backoff();
                 }
             }

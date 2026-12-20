@@ -1677,28 +1677,55 @@ struct DeviceIO {
             const uint32_t qi = lanes.choose(available);
             available &= ~(1u << qi);
             if (qi == SendLanes::kMte) {
-                const uint32_t pi = lanes.head[qi];
-                const uint32_t row0 = st.peer_sent_rows[pi];
-                const uint32_t rem = st.peer_total_rows[pi] - row0;
-                const uint32_t n = rem < l.payload_batch_rows ? rem : l.payload_batch_rows;
-                const uint32_t peer = st.peer_rank[pi];
-                const uint32_t batch = l.payload_batch_rows == kDefaultPayloadBatchRows
-                    ? row0 / kDefaultPayloadBatchRows : row0 / l.payload_batch_rows;
-                const uint64_t addr = st.peer_active_off[pi] + inbox_chunk_ready_rel_off(l, r, batch);
-                mte_push_peer_rows(payload, ub_base, ub_pref, run, l, src_routes, peer,
-                                   st.peer_active_off[pi], row0, n, st.peer_cursor[pi]);
-                st.peer_sent_rows[pi] += n;
-                lanes.advance(qi, n < rem);
+                // For small/medium BS (T <= 128), pipeline up to 4 MTE peers back-to-back into
+                // PayloadRing and share a single PIPE_MTE3->PIPE_S + DSB_DDR before Ready stores.
+                constexpr uint32_t kMaxMteBatch = 4u;
+                const uint32_t max_peers = (run.shape.num_tokens <= 128u) ? kMaxMteBatch : 1u;
+                uint64_t ready_addrs[kMaxMteBatch]{};
+                uint32_t ready_peers[kMaxMteBatch]{};
+                uint32_t ready_batches[kMaxMteBatch]{};
+                uint32_t mte_cnt = 0u;
+                uint32_t total_n = 0u;
+                const uint32_t last_mte_peer = lanes.tail[qi];
+                while (mte_cnt < max_peers && (lanes.active & (1u << qi))) {
+                    const uint32_t pi = lanes.head[qi];
+                    const uint32_t row0 = st.peer_sent_rows[pi];
+                    const uint32_t rem = st.peer_total_rows[pi] - row0;
+                    const uint32_t n = rem < l.payload_batch_rows ? rem : l.payload_batch_rows;
+                    const uint32_t peer = st.peer_rank[pi];
+                    const uint32_t batch = l.payload_batch_rows == kDefaultPayloadBatchRows
+                        ? row0 / kDefaultPayloadBatchRows : row0 / l.payload_batch_rows;
+                    ready_addrs[mte_cnt] = st.peer_active_off[pi] + inbox_chunk_ready_rel_off(l, r, batch);
+                    ready_peers[mte_cnt] = peer;
+                    ready_batches[mte_cnt] = batch;
+                    st.peer_sent_rows[pi] += n;
+                    lanes.advance(qi, n < rem);
+                    const bool is_last_in_batch = (mte_cnt + 1u == max_peers) ||
+                                                  !(lanes.active & (1u << qi)) || (pi == last_mte_peer);
+                    mte_push_peer_rows(payload, ub_base, ub_pref, run, l, src_routes, peer,
+                                       st.peer_active_off[pi], row0, n, st.peer_cursor[pi], is_last_in_batch);
+                    total_n += n;
+                    ++mte_cnt;
+                    if (is_last_in_batch) break;
+                }
                 st.done = !lanes.active;
                 if (rx_valid) advance_rx(l, kNumPullStages);
                 wait<PIPE_MTE3, PIPE_S>(PipeEvent<PIPE_MTE3, PIPE_S>{kTxDone});
-                release_signal_after_pipe_s(reinterpret_cast<__gm__ uint32_t*>(static_cast<uintptr_t>(addr)), run.epoch);
+                DeviceMemOps::barrier_ddr();
+                for (uint32_t k = 0u; k < mte_cnt; ++k) {
+                    DeviceMemOps::store32(reinterpret_cast<__gm__ uint32_t*>(static_cast<uintptr_t>(ready_addrs[k])),
+                                          run.epoch);
+                }
+                DeviceMemOps::barrier_ddr();
                 if constexpr (kTrace) {
                     const uint64_t issued = trace.now();
-                    trace.record(TraceEvent::kSendReadyIssue, issued, issued, peer, batch, kNone, kTraceSideSend);
+                    for (uint32_t k = 0u; k < mte_cnt; ++k) {
+                        trace.record(TraceEvent::kSendReadyIssue, issued, issued,
+                                     ready_peers[k], ready_batches[k], kNone, kTraceSideSend);
+                    }
                 }
-                out_q_idx = peer;
-                out_rows = n;
+                out_q_idx = ready_peers[0];
+                out_rows = total_n;
                 return true;
             }
 #if DG_DISPATCH_HAS_TILEXR_UDMA
@@ -1708,7 +1735,9 @@ struct DeviceIO {
             auto* ub_cache = ub_at<DispatchTileXRPeerCacheEntry>(kUbFastWqePeerCacheOff) + (separate ? qi * R : 0u);
             DispatchQueue& q = data_qs[qi];
             if (q.staged) q.flush();
-            const uint32_t wave_cap = (st.wave_sent_mask & (1u << qi))
+            // For small/medium BS (T <= 128), all owned peers fit in 1 single doorbell (20..36 BBs),
+            // avoiding a 2nd VF + DSB_DDR + Doorbell + Fence round-trip that delays the tail peers.
+            const uint32_t wave_cap = (run.shape.num_tokens <= 128u || (st.wave_sent_mask & (1u << qi)))
                 ? kFastWqeMaxBatchBbs : kFastWqeWave0BatchBbs;
             if (q.free_sq_bbs() < wave_cap || q.free_cq_slots() < 2u) {
                 q.poll();
@@ -1831,18 +1860,6 @@ struct DeviceIO {
                 constexpr uint32_t kBuildGroups = 1u;
                 if (rx_valid) advance_rx(l, kBuildGroups);
                 wait<PIPE_V, PIPE_MTE3>(PipeEvent<PIPE_V, PIPE_MTE3>{DispatchQueue::kEvFastWqeBase + buf_idx});
-                if (batched) {
-                    for (uint32_t j = 0u; j < nr; ++j) {
-                        auto* rg = ub_ranges + j;
-                        if (!rg->meta_rows) continue;
-                        const uint64_t pos = uint64_t{rg->peer} * l.recv_payload_rows_per_src +
-                                             rg->row_begin + rg->rows - rg->meta_rows;
-                        const uint32_t bytes = rg->meta_rows * sizeof(uint64_t);
-                        copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(src_base + pos * sizeof(uint64_t)),
-                                      reinterpret_cast<__ubuf__ uint8_t*>(meta + j * kDefaultPayloadBatchRows),
-                                      1u, bytes, bytes, kWriteThroughShare);
-                    }
-                }
                 q.flush_fast_wqe_bbs(ub_at<uint8_t>(scratch_off), buf_idx, bb, comps);
                 st.done = !lanes.active;
                 if (rx_row < rx_valid) advance_rx(l, kNumPullStages - kBuildGroups);

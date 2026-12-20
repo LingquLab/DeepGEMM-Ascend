@@ -202,7 +202,8 @@ void vf_build_dispatch_fast_wqes(
             : (r->row_begin + r->rows - (r->row_begin / kDefaultPayloadBatchRows) * kDefaultPayloadBatchRows);
         const uint32_t prefix_rows = (r->ready != 0u && sf_rows > r->rows) ? (sf_rows - r->rows) : 0u;
         const uint32_t seq = r->row_begin - prefix_rows;
-        auto* packed = meta + range * kDefaultPayloadBatchRows;
+        auto* gm_meta = reinterpret_cast<__gm__ uint64_t*>(
+            src_base + (uint64_t{r->peer} * rows_per_peer + seq) * sizeof(uint64_t));
 
         // Compare all expert ends in parallel for all 4 rows in this Data WQE.
         auto* pref = peer_exp_prefix + r->peer_slot * pref_stride;
@@ -225,8 +226,8 @@ void vf_build_dispatch_fast_wqes(
                 const uint64_t expert = static_cast<uint64_t>(r->peer) * local_experts + el;
                 auto* entry = src_routes + expert * src_slot_cap + slot;
                 token = asc_ldcg(&entry->reserved);
-                if (r->meta_rows) packed[prefix_rows + row + sge] =
-                    simt::pack_wire_meta_8b(asc_ldcg(&entry->token_topk_idx), asc_ldcg(&entry->alpha_bits));
+                if (r->meta_rows) asc_stcg(gm_meta + prefix_rows + row + sge,
+                    simt::pack_wire_meta_8b(asc_ldcg(&entry->token_topk_idx), asc_ldcg(&entry->alpha_bits)));
             }
         }
         // Coalesced SIMT SF packing into immutable batch_sf_src[peer, seq] (eliminates tiny 128B/160B SGEs).
@@ -250,7 +251,8 @@ void vf_build_dispatch_fast_wqes(
             uint32_t el = 0u;
             while (pref[el + 1u] <= pos) ++el;
             auto* entry = src_routes + (uint64_t{r->peer} * local_experts + el) * src_slot_cap + pos - pref[el];
-            packed[lane] = simt::pack_wire_meta_8b(asc_ldcg(&entry->token_topk_idx), asc_ldcg(&entry->alpha_bits));
+            asc_stcg(gm_meta + lane,
+                simt::pack_wire_meta_8b(asc_ldcg(&entry->token_topk_idx), asc_ldcg(&entry->alpha_bits)));
         }
         const bool is_1bb_data = is_data && (r->rows - row == 1u);
         if ((is_1bb_data || is_sf || is_meta || is_ready) && lane >= kFastWqeWordsPerBb) continue;
@@ -459,7 +461,8 @@ __aicore__ inline void mte_push_peer_rows(
     uint64_t remote_active_base,
     uint32_t row0,
     uint32_t n_rows,
-    uint32_t& expert
+    uint32_t& expert,
+    bool emit_done_event = true
 ) {
     if (n_rows == 0u) return;
     const uint32_t r = run.shape.rank;
@@ -581,7 +584,7 @@ __aicore__ inline void mte_push_peer_rows(
                           1u, bytes, bytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
         }
     }
-    notify<PIPE_MTE3, PIPE_S>(PipeEvent<PIPE_MTE3, PIPE_S>{kTxDone});
+    if (emit_done_event) notify<PIPE_MTE3, PIPE_S>(PipeEvent<PIPE_MTE3, PIPE_S>{kTxDone});
 }
 
 // True 3-stage asynchronous MTE2 || MTE3 UB pipeline copying valid routed rows into

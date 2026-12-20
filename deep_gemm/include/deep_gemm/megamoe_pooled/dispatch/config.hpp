@@ -51,10 +51,10 @@ __aicore__ inline bool small_batch4(const RunConfig& run) {
     return (run.flags & kFlagSmallBatch4) != 0u;
 }
 __aicore__ inline uint32_t effective_batch_shift(const RunConfig& run) {
-    return small_batch4(run) ? 2u : 4u;
+    return small_batch4(run) ? 2u : 5u;
 }
 __aicore__ inline uint32_t effective_batch_rows(const RunConfig& run) {
-    return small_batch4(run) ? 4u : 16u;
+    return small_batch4(run) ? 4u : 32u;
 }
 
 inline constexpr uint64_t kDispatchTileXRFastMagic = 0x4447465751453034ULL;  // "DGFWQE04"
@@ -65,9 +65,9 @@ inline constexpr uint32_t kDispatchSimtEmitThreads = kBlockM;
 inline constexpr uint32_t kDispatchSimtPeerThreads = kMaxRanks;
 inline constexpr uint32_t kMaxFastExperts = 4096u;
 inline constexpr uint32_t kFastWqeMaxBatchBbs = 128u;
-// Four complete 16-row batched ranges (4 * 11 = 44 BBs <= 48) so N_D=16 Wave 0
-// delivers batch 0 of all 4 owned peers in 1 Doorbell without partial-range splits.
-inline constexpr uint32_t kFastWqeWave0BatchBbs = 48u;
+// Four complete 32-row batched ranges (4 * 19 = 76 BBs <= 80) so N_D=16 Wave 0
+// delivers batch 0 of all 4 owned peers in 1 Doorbell (1 single wave at T=256, 2 waves at T=512).
+inline constexpr uint32_t kFastWqeWave0BatchBbs = 80u;
 inline constexpr uint32_t kFastWqeMaxRanges = 32u;
 inline constexpr uint32_t kFastWqeMaxLocalExperts = 16u;
 inline constexpr uint32_t kFastWqeLanesPerJob = 16u;

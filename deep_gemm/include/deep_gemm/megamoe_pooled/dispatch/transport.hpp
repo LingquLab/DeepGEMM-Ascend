@@ -249,14 +249,16 @@ void vf_build_dispatch_fast_wqes(
         }
         // A split batch has only one metadata write. Rebuild its earlier rows
         // from immutable route entries, never from the live TopK arrays.
-        if (is_meta && lane < prefix_rows) {
-            const uint32_t pos = seq + lane;
-            uint32_t pos_idx = 0u;
-            while (pref[pos_idx + 1u] <= pos) ++pos_idx;
-            const uint32_t el = send_pos_to_expert(pos_idx, send_shift, local_experts);
-            auto* entry = src_routes + (uint64_t{r->peer} * local_experts + el) * src_slot_cap + pos - pref[pos_idx];
-            asc_stcg(gm_meta + lane,
-                simt::pack_wire_meta_8b(asc_ldcg(&entry->token_topk_idx), asc_ldcg(&entry->alpha_bits)));
+        if (is_meta) {
+            for (uint32_t k = lane; k < prefix_rows; k += kFastWqeLanesPerJob) {
+                const uint32_t pos = seq + k;
+                uint32_t pos_idx = 0u;
+                while (pref[pos_idx + 1u] <= pos) ++pos_idx;
+                const uint32_t el = send_pos_to_expert(pos_idx, send_shift, local_experts);
+                auto* entry = src_routes + (uint64_t{r->peer} * local_experts + el) * src_slot_cap + pos - pref[pos_idx];
+                asc_stcg(gm_meta + k,
+                    simt::pack_wire_meta_8b(asc_ldcg(&entry->token_topk_idx), asc_ldcg(&entry->alpha_bits)));
+            }
         }
         const bool is_1bb_data = is_data && (r->rows - row == 1u);
         if ((is_1bb_data || is_sf || is_meta || is_ready) && lane >= kFastWqeWordsPerBb) continue;
@@ -413,7 +415,7 @@ void vf_stride_prefix(__ubuf__ uint32_t* tokens, uint32_t rows) {
     const uint32_t hits = asc_ballot(lane < rows && t1 > t0 && t >= t0 && t - t0 == offset * delta);
     if (!offset && start < rows) {
         const uint32_t mask = (hits >> start) & 15u;
-        tokens[kDefaultPayloadBatchRows + start / 4u] = __popc(mask & ~(mask + 1u));
+        tokens[32u + start / 4u] = __popc(mask & ~(mask + 1u));
     }
 }
 
@@ -507,7 +509,7 @@ __aicore__ inline void mte_push_peer_rows(
         const bool single = cur_end <= pref[expert + 1u];
         const bool batched = batch_metadata(run);
         auto* meta = reinterpret_cast<__ubuf__ uint64_t*>(ub_base + kUbMetaOff) +
-                     meta_slot * kDefaultPayloadBatchRows;
+                     meta_slot * 32u;
         if (single) {
             const uint32_t el = send_pos_to_expert(expert, send_shift, L);
             const uint64_t offset = static_cast<uint64_t>(el) * layout.src_slot_cap + cur_row0 - pref[expert];
@@ -547,7 +549,7 @@ __aicore__ inline void mte_push_peer_rows(
             const uint32_t in_st = ring.acquire();
             auto* ub_st = ub_base + kUbMtePushWindowOff + in_st * kUbMtePushStageBytes;
             auto* ub_sf = ub_st + k_pack * H;
-            const uint32_t prefix = strides ? ub_tok[kDefaultPayloadBatchRows + i / 4u] : 0u;
+            const uint32_t prefix = strides ? ub_tok[32u + i / 4u] : 0u;
             if (prefix >= 2u) {
                 const uint32_t t = ub_tok[i];
                 const uint64_t delta = ub_tok[i + 1u] - t;

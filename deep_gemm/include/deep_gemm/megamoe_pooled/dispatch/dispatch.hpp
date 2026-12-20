@@ -2349,10 +2349,11 @@ struct DeviceIO {
                 ready_row = end;
                 continue;
             }
+            const uint32_t b_rows = effective_batch_rows(run);
             const uint32_t seq = ub_seq[ready_row];
-            const uint32_t batch_id = seq / l.payload_batch_rows;
+            const uint32_t batch_id = seq / b_rows;
             if (!check_ready(src, batch_id)) return false;
-            const uint32_t next = ready_row + payload_batch_remaining(seq, batch_id, l.payload_batch_rows);
+            const uint32_t next = ready_row + payload_batch_remaining(seq, batch_id, b_rows);
             ready_row = next < end ? next : end;
         }
         return true;

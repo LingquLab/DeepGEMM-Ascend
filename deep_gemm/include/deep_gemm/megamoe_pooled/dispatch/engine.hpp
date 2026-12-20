@@ -956,7 +956,8 @@ private:
 
             // Push up to one payload batch (never waiting on local Free[s]!).
             bool made_progress = false;
-            while (sc.e_local < L && sc.rows_in_batch < layout_.payload_batch_rows) {
+            const uint32_t b_rows = effective_batch_rows(run_);
+            while (sc.e_local < L && sc.rows_in_batch < b_rows) {
                 while (sc.e_local < L && sc.row_in_expert >= sc.cur_expert_count) {
                     ++sc.e_local;
                     sc.row_in_expert = 0u;
@@ -1001,7 +1002,7 @@ private:
                 made_progress = true;
             }
 
-            if (sc.rows_in_batch == layout_.payload_batch_rows || sc.e_local >= L) {
+            if (sc.rows_in_batch == b_rows || sc.e_local >= L) {
                 if (sc.rows_in_batch > 0u) {
                     if (!io_.send_peer_chunk_ready(layout_, sc.peer_rank, sc.batch_id, run_.epoch)) {
                         if (io_.transport_error() != 0u) {
@@ -1479,7 +1480,7 @@ private:
                 for (uint32_t m = pb.ready_row; m < pb.valid; ++m) {
                     const uint32_t src = pb.row_src[m];
                     if (src != run_.shape.rank && io_.src_uses_push_payload(src)) {
-                        const uint32_t batch_id = pb.row_payload_seq[m] / layout_.payload_batch_rows;
+                        const uint32_t batch_id = pb.row_payload_seq[m] / effective_batch_rows(run_);
                         if (src == last_src && batch_id == last_batch) continue;
                         last_src = src;
                         last_batch = batch_id;

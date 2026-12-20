@@ -623,9 +623,10 @@ struct ArrivalHostIO : HostIO {
             }
             sum += p.count;
             if (p.arrived < p.count && p.arrived - p.used < kBlockM) {
-                const uint32_t batch = (p.base + p.arrived) / l.payload_batch_rows;
+                const uint32_t b_rows = effective_batch_rows(run);
+                const uint32_t batch = (p.base + p.arrived) / b_rows;
                 if (acquire_inbox_chunk_ready(l, r, batch, run.epoch)) {
-                    p.arrived = std::min(p.count, (batch + 1u) * l.payload_batch_rows - p.base);
+                    p.arrived = std::min(p.count, (batch + 1u) * b_rows - p.base);
                     if constexpr (kTrace) seen |= 1ull << r;
                 }
             }

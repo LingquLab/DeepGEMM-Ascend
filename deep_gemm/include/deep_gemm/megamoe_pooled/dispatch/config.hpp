@@ -38,6 +38,12 @@ inline constexpr uint32_t kFlagTileXRFastWqe = 1u << 2;
 // metadata/counts while payload uses URMA Fast-WQE (matches 391685e).
 inline constexpr uint32_t kFlagUrmaPeerMemMeta = 1u << 3;
 
+// All ranks must agree. Count advertises intervals only, Ready covers data AND metadata.
+inline constexpr uint32_t kFlagBatchMetadata = 1u << 4;
+__aicore__ inline bool batch_metadata(const RunConfig& run) {
+    return (run.flags & kFlagBatchMetadata) != 0u;
+}
+
 inline constexpr uint64_t kDispatchTileXRFastMagic = 0x4447465751453034ULL;  // "DGFWQE04"
 inline constexpr uint32_t kSimtWarpSize = 32u;
 inline constexpr uint32_t kDispatchSimtMetaThreads = 512u;
@@ -58,6 +64,7 @@ inline constexpr uint32_t kFastWqeRowWords = kFastWqeSgesPerRow * kFastWqeWordsP
 inline constexpr uint32_t kFastWqeDataBbs = kFastWqeLanesPerJob / kFastWqeWordsPerBb;
 inline constexpr uint32_t kFastWqeReadyBbs = 1u;
 inline constexpr uint32_t kFastWqeMinBbs = kFastWqeDataBbs + kFastWqeReadyBbs;
+inline constexpr uint32_t kBatchMinBbs = kFastWqeMinBbs + 1u;
 inline constexpr uint32_t kFastWqeFirstWaveMergeJobs = 3u;
 inline constexpr uint32_t kMtePushStages = 3u;
 inline constexpr uint32_t kMtePushMaxPackRows = 4u;
@@ -125,7 +132,15 @@ struct DispatchTileXRChannel {
 };
 static_assert(sizeof(DispatchTileXRChannel) == 48u);
 
-// One SIMT Fast-WQE range descriptor (64 B, 2-Row/4-SGE data + optional trailing chunk_ready WQE).
+// Reserve the entire trailer even when SQ pressure forces a partial data checkpoint.
+__aicore__ constexpr uint32_t fit_data_rows(uint32_t room, uint32_t remaining, bool batched) {
+    const uint32_t trailer = kFastWqeReadyBbs + static_cast<uint32_t>(batched);
+    if (room < kFastWqeDataBbs + trailer) return 0u;
+    const uint32_t cap = (room - trailer) / kFastWqeDataBbs * kFastWqeRowsPerJob;
+    return remaining < cap ? remaining : cap;
+}
+
+// Data jobs use two BBs, optional metadata and Ready each use one.
 struct alignas(64) DispatchFastWqeRange {
     uint64_t inbox_rel;      // remote offset from peer_cache[peer].remote_base to first payload row
     uint64_t ready_dst_rel;  // remote offset from peer_cache[peer].remote_base to chunk_ready[r, batch]
@@ -139,7 +154,7 @@ struct alignas(64) DispatchFastWqeRange {
     uint32_t job_end;        // exclusive SIMT job index (includes trailing ready job if ready != 0)
     uint32_t ready;          // 1 if trailing 1-BB chunk_ready WQE is emitted after data rows
     uint32_t flags;          // SQE flags on last WQE of this range (ordered | completion)
-    uint32_t reserved;
+    uint32_t meta_rows;      // full batch length, including a previously posted prefix
 };
 static_assert(sizeof(DispatchFastWqeRange) == 64u);
 
@@ -149,6 +164,12 @@ __aicore__ inline bool is_tilexr_fast_wqe_enabled(const RunConfig& run) {
 
 __aicore__ inline bool is_urma_peermem_meta_enabled(const RunConfig& run) {
     return (run.flags & kFlagUrmaPeerMemMeta) != 0u;
+}
+
+// Keep [src, expert, slot] capacity, addressed as [src, seq] on the wire.
+// The self partition uses expert * cap + local_row (no remote Ready).
+DG_DISPATCH_SIMT_CALLEE constexpr uint64_t batch_meta_index(uint32_t src, uint32_t L, uint32_t cap, uint64_t seq) {
+    return static_cast<uint64_t>(src) * L * cap + seq;
 }
 
 // Pure C++ 2-Row/4-SGE Fast-WQE lane generator (shared by SIMT VF on A5 and Host unit tests).
@@ -166,14 +187,16 @@ DG_DISPATCH_SIMT_CALLEE inline uint64_t build_fast_wqe_word(
     uint32_t sf_bytes,
     uint64_t x_base,
     uint64_t sf_base,
-    uint32_t token_for_sge
+    uint32_t token_for_sge,
+    uint64_t meta_src = 0u, uint64_t meta_dst = 0u
 ) {
     const uint32_t row = job_in_range * kFastWqeRowsPerJob;
     const bool last = (r->job_begin + job_in_range + 1u == r->job_end);
     const bool is_ready = last && (r->ready != 0u);
-    const uint32_t count = is_ready ? 1u : kFastWqeSgesPerRow *
+    const bool meta = r->meta_rows && r->job_begin + job_in_range + 2u == r->job_end;
+    const uint32_t count = (is_ready || meta) ? 1u : kFastWqeSgesPerRow *
         ((row + 1u < r->rows) ? kFastWqeRowsPerJob : 1u);
-    const uint32_t bb = r->bb_begin + job_in_range * kFastWqeDataBbs;
+    const uint32_t bb = r->bb_begin + job_in_range * kFastWqeDataBbs - (is_ready && r->meta_rows);
     const uint32_t stride = hidden + sf_bytes;
 
     if (lane == 0u) {
@@ -192,8 +215,13 @@ DG_DISPATCH_SIMT_CALLEE inline uint64_t build_fast_wqe_word(
         return peer->token_value;
     }
     if (lane == 5u) {
+        if (meta) return peer->remote_base + meta_dst;
         return peer->remote_base + (is_ready ? r->ready_dst_rel
                                              : (r->inbox_rel + static_cast<uint64_t>(row) * stride));
+    }
+    if (meta) {
+        if (lane == kFastWqeHeaderWords) return token_hi | (r->meta_rows * sizeof(uint64_t));
+        return lane == kFastWqeHeaderWords + 1u ? meta_src : 0ull;
     }
     if (is_ready) {
         if (lane == kFastWqeHeaderWords) return token_hi | static_cast<uint64_t>(sizeof(uint32_t));
@@ -289,6 +317,14 @@ struct SendLanes {
         active |= 1u << lane;
     }
 
+    // Build the initial wave in two priority classes, then use FIFO rotation.
+    __aicore__ inline void prepend(uint32_t lane, uint32_t peer) {
+        if (active & (1u << lane)) next[peer] = head[lane];
+        else tail[lane] = peer;
+        head[lane] = peer;
+        active |= 1u << lane;
+    }
+
     __aicore__ inline void advance(uint32_t lane, bool more) {
         const uint32_t peer = head[lane];
         if (peer == tail[lane]) {
@@ -314,6 +350,29 @@ struct SourceProgress {
 struct ArrivalSegment {
     uint32_t src, local_row, payload_row, dst_row;
 };
+
+// A task holds up to sixteen rows, split into DMA groups at source boundaries. GM task storage
+// aliases the unused legacy peer-metadata staging area of the owner.
+inline constexpr uint32_t kTaskRows = 16u;
+inline constexpr uint32_t kTaskSlots = 8u;
+struct alignas(64) CopyTask {
+    uint64_t state;
+    uint32_t begin, rows;
+    uint32_t src[kTaskRows], token[kTaskRows], seq[kTaskRows];
+};
+static_assert(sizeof(CopyTask) == 256u && kTaskSlots * kWeightPoolSlots <= kSimtWarpSize);
+
+DG_DISPATCH_SIMT_CALLEE constexpr uint64_t task_tag(uint32_t epoch, uint32_t b) {
+    return (uint64_t{epoch} << 32u) | (uint64_t{b} << 2u);
+}
+
+__aicore__ constexpr uint32_t copy_task_count(uint32_t rows, uint32_t workers) {
+    if (workers <= 1u) return 0u;
+    // Keep at least one full group on the owner whenever work is exported.
+    const uint32_t tasks = rows >= 2u * kTaskRows ? (rows - kTaskRows) / kTaskRows : 0u;
+    const uint32_t limit = workers > kTaskSlots ? kTaskSlots : workers - 1u;
+    return tasks < limit ? tasks : limit;
+}
 
 struct ArrivalResult {
     uint32_t total, valid, segments, overflow;
@@ -365,6 +424,16 @@ namespace simt {
 DG_DISPATCH_SIMT_CALLEE constexpr uint32_t arrival_block_rows(uint32_t pending, uint32_t first, uint32_t total) {
     if (pending >= kBlockM) return kBlockM;
     return total != kNone && first + pending == total ? pending : 0u;
+}
+
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t append_rows(uint32_t selected, uint32_t pending,
+                                                       uint32_t first, uint32_t total, bool partial) {
+    const uint32_t complete = arrival_block_rows(selected + pending, first, total);
+    return complete ? complete - selected : (partial ? pending : 0u);
+}
+
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t token_vote(uint32_t bits, uint32_t start, uint32_t p) {
+    return (bits >> start) & (~0u >> (kSimtWarpSize - p));
 }
 
 DG_DISPATCH_SIMT_CALLEE constexpr uint32_t take_rows(uint32_t pos, uint32_t available, uint32_t valid) {
@@ -457,6 +526,7 @@ struct DispatchPrivateLayout {
     uint64_t src_expert_routes_off = 0u;
     uint64_t expert_plan_off = 0u;
     uint64_t expert_src_prefix_off = 0u;
+    uint64_t batch_meta_src_off = 0u;
     uint64_t meta_send_staging_off = 0u;
     uint64_t send_payload_staging_off = 0u;
     uint64_t trace_buf_off = 0u;
@@ -558,6 +628,9 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
     if (!detail::alloc_subregion(c_send, l_rp1, sizeof(uint32_t), l.expert_src_prefix_off)) return l;
 
     if (R > 1u) {
+        // Each (peer, seq) is immutable until DEnd. SQ wrap and CQ lag cannot alias a live SGE.
+        if (!compact_return_id && R <= kArrivalRanks && L <= kFastWqeMaxLocalExperts &&
+            !detail::alloc_subregion(c_send, R * default_cap, sizeof(uint64_t), l.batch_meta_src_off)) return l;
         if (!detail::alloc_subregion(c_send, kMaxAIVCores, DispatchPrivateLayout::kMetaSendStagingPerWorkerBytes,
                                      l.meta_send_staging_off)) {
             return l;
@@ -725,6 +798,12 @@ inline void validate_dispatch_config(
         throw std::invalid_argument("Dispatch d_send_staging or d_recv_inbox smaller than required");
     }
 
+    if (batch_metadata(run) &&
+        (is_compact_return_id(run) || s.num_ranks <= 1u || s.num_ranks > kArrivalRanks ||
+         s.local_experts() > kFastWqeMaxLocalExperts || payload_batch_rows != kDefaultPayloadBatchRows ||
+         layout.src_slot_cap != layout.recv_slot_cap || layout.recv_slot_cap < layout.recv_payload_rows_per_src)) {
+        throw std::invalid_argument("Batch metadata requires dynamic blocks and full 8-byte source partitions");
+    }
     if (!require_comm_table || s.num_ranks <= 1u) return;
 
     const auto* channels = reinterpret_cast<const CommChannelDesc*>(static_cast<uintptr_t>(run.comm_channels_ptr));
@@ -764,6 +843,15 @@ inline void validate_dispatch_config(
         if (!remote_address(*data_ch, false, 0u, layout.recv_inbox_total_bytes, addr)) {
             throw std::invalid_argument("Dispatch remote inbox bounds invalid");
         }
+        if (batch_metadata(run)) {
+            const bool supported = comm_backend_uses_qp(data_ch->backend)
+                ? is_tilexr_fast_wqe_enabled(run) && is_urma_peermem_meta_enabled(run) &&
+                  data_ch->queue_depth >= kBatchMinBbs + 2u && abort_ch &&
+                  abort_ch->backend == static_cast<uint32_t>(CommBackend::kMte)
+                : data_ch->backend == static_cast<uint32_t>(CommBackend::kMte) &&
+                  data_ch->explicit_payload_base == 1u;
+            if (!supported) throw std::invalid_argument("Batch metadata requires MTE push or registered Fast-WQE");
+        }
         if (comm_backend_uses_qp(data_ch->backend)) {
             if (data_ch->channel_handle == 0u || data_ch->queue_depth == 0u) {
                 throw std::invalid_argument("Dispatch QP channel missing handle or depth");
@@ -780,7 +868,7 @@ inline void validate_dispatch_config(
                     registered_source(*data_ch, run.input_x, static_cast<uint64_t>(s.num_tokens) * s.hidden) &&
                     registered_source(*data_ch, run.input_x_sf,
                                       static_cast<uint64_t>(s.num_tokens) * sf1_row_bytes(s.hidden));
-                if (!x_reg && layout.send_staging_rows == 0u) {
+                if (!x_reg && (batch_metadata(run) || layout.send_staging_rows == 0u)) {
                     throw std::invalid_argument(
                         "Dispatch input_x/input_x_sf not registered and send_payload_staging is empty (MM-014)");
                 }

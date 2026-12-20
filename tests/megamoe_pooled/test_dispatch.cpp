@@ -2116,6 +2116,101 @@ void test_mte_pure_write_multiround_and_trace() {
 // Test 13: SIMT 2-Row/4-SGE Fast-WQE bit packing, TileXR channel ABI, and meta staging
 // -----------------------------------------------------------------------------
 
+void test_batch_protocol() {
+    // The padding lanes of a non-divisor TopK must never contribute a token.
+    for (uint32_t p = 1; p <= kSimtWarpSize; ++p) {
+        const uint32_t k = kSimtWarpSize / p;
+        for (uint32_t tail = 1; tail <= k; ++tail) {
+            for (uint32_t vote : {0u, ~0u, 0xaaaaaaaau, 0x80000001u, 0xdeadbeefu}) {
+                for (uint32_t token = 0; token < tail; ++token) {
+                    uint32_t expected = 0u;
+                    for (uint32_t i = 0u; i < p; ++i)
+                        expected |= ((vote >> (token * p + i)) & 1u) << i;
+                    CHECK(simt::token_vote(vote, token * p, p) == expected);
+                }
+            }
+        }
+    }
+    CHECK(simt::append_rows(0u, 96u, 0u, kNone, false) == 0u);
+    CHECK(simt::append_rows(0u, 96u, 0u, kNone, true) == 96u);
+    CHECK(simt::append_rows(96u, 0u, 0u, 96u, true) == 0u);
+    CHECK(simt::append_rows(96u, 33u, 0u, 129u, true) == 32u);
+    CHECK(simt::append_rows(0u, 1u, 128u, 129u, false) == 1u);
+    SendLanes priority{};
+    priority.append(0u, 0u);
+    priority.prepend(0u, 1u);
+    CHECK(priority.head[0] == 1u);
+    priority.advance(0u, true);
+    CHECK(priority.head[0] == 0u && priority.tail[0] == 1u);
+    for (uint32_t room = 0; room <= 64; ++room) {
+        for (uint32_t rows = 1u; rows <= kDefaultPayloadBatchRows; ++rows) {
+            uint32_t sent = 0u;
+            if (room < 4u) {
+                CHECK(fit_data_rows(room, rows, true) == 0u);
+                continue;
+            }
+            while (sent < rows) {
+                const uint32_t n = fit_data_rows(room, rows - sent, true);
+                CHECK(n > 0u && sent + n <= rows);
+                sent += n;
+                CHECK(2u * ((n + 1u) / 2u) + (sent == rows ? 2u : 0u) <= room);
+            }
+        }
+    }
+
+    // A single Ready spans e0, an empty e1, and e2. Count and Ready may
+    // arrive in either order. The stale epoch cannot authorize a read.
+    constexpr uint32_t L = 3u, cap = 32u;
+    const uint32_t prefix[L + 1u] = {0u, 7u, 7u, 21u};
+    uint64_t inbox[2u * L * cap]{};
+    for (uint32_t i = 0u; i < 21u; ++i)
+        inbox[batch_meta_index(1u, L, cap, i)] = pack_wire_meta_8b(i, 0x7fc00000u + i);
+    for (uint32_t e = 0u; e < L; ++e) {
+        SourceProgress progress{0u, 0u, 0u, 0u};
+        progress.base = prefix[e];
+        progress.count = prefix[e + 1u] - prefix[e];
+        for (bool count_first : {true, false}) {
+            progress.arrived = 0u;
+            uint64_t count = pack_epoch_count(7u, 21u);
+            uint32_t ready = 7u;
+            for (uint32_t step = 0u; step < 2u; ++step) {
+                if (count_first == (step == 0u)) count = pack_epoch_count(12u, progress.count);
+                else ready = 12u;
+                if (epoch_count_epoch(count) == 12u && ready == 12u)
+                    progress.arrived = simt::take_rows(progress.base, epoch_count_value(count), 16u);
+                const uint32_t expected = e == 0 ? 7u : e == 1 ? 0u : 9u;
+                CHECK(progress.arrived == (step ? expected : 0u));
+            }
+        }
+        for (uint32_t row = 0u; row < progress.count; ++row) {
+            const uint32_t seq = progress.base + row;
+            CHECK(inbox[batch_meta_index(1u, L, cap, seq)] == pack_wire_meta_8b(seq, 0x7fc00000u + seq));
+        }
+    }
+    CHECK(batch_meta_index(1u, L, cap, 0u) == batch_meta_index(0u, L, cap, L * cap - 1u) + 1u);
+
+    for (uint32_t workers : {1u, 2u, 3u, 8u, 64u}) {
+        for (uint32_t rows = 1u; rows <= kBlockM; ++rows) {
+            const uint32_t count = copy_task_count(rows, workers);
+            CHECK(count < workers && count <= kTaskSlots && count * kTaskRows < rows);
+            if (rows <= kTaskRows || workers == 1u) CHECK(count == 0u);
+        }
+    }
+    std::atomic<uint64_t> state{task_tag(12u, 5u) | 1u};
+    uint64_t stale = task_tag(7u, 5u) | 1u;
+    CHECK(!state.compare_exchange_strong(stale, task_tag(7u, 5u) | 2u));
+    std::atomic<uint32_t> winners{0u};
+    std::vector<std::thread> helpers;
+    for (uint32_t i = 0; i < 8; ++i) helpers.emplace_back([&]() {
+        uint64_t offered = task_tag(12u, 5u) | 1u;
+        if (state.compare_exchange_strong(offered, task_tag(12u, 5u) | 2u)) ++winners;
+    });
+    for (auto& t : helpers) t.join();
+    CHECK(winners == 1u);
+    CHECK(state == (task_tag(12u, 5u) | 2u));
+    std::printf("[PASS] test_batch_protocol\n");
+}
+
 void test_fast_wqe_bit_layout_and_channel_abi() {
     static_assert(sizeof(DispatchTileXRPeerCacheEntry) == 64u);
     static_assert(sizeof(DispatchTileXRChannel) == 48u);
@@ -2234,6 +2329,27 @@ void test_fast_wqe_bit_layout_and_channel_abi() {
     CHECK(wr[6] == (token_hi | sizeof(uint32_t)));
     CHECK(wr[7] == rg.epoch_addr);
 
+    // A final odd three-row continuation covers the prior twelve rows too.
+    rg.meta_rows = 15u;
+    rg.row_begin = 12u;
+    rg.job_end = 4u;
+    auto word = [&](uint32_t job, uint32_t lane) {
+        return build_fast_wqe_word(&rg, &pc, job, lane, head, sq_depth, token_hi, H, sf_b,
+                                   x_base, sf_base, 99u, 0x700001000ull, 0x30000ull);
+    };
+    CHECK(word(2u, 0u) == (pc.word0_base | 2ull));
+    CHECK(word(2u, 1u) == pc.word1);
+    CHECK(word(2u, 5u) == pc.remote_base + 0x30000ull);
+    CHECK(word(2u, 6u) == (token_hi | 120u));
+    CHECK(word(2u, 7u) == 0x700001000ull);
+    CHECK(word(3u, 0u) == (pc.word0_base | 3ull | (uint64_t{rg.flags} << 16u)));
+    CHECK(word(3u, 5u) == pc.remote_base + rg.ready_dst_rel);
+    CHECK(word(3u, 6u) == (token_hi | 4u));
+    CHECK(word(3u, 7u) == rg.epoch_addr);
+    rg.meta_rows = 0u;
+    rg.row_begin = 0u;
+    rg.job_end = 3u;
+
     // A checkpoint on partial data must address payload, never the Ready word.
     rg.ready = 0u;
     --rg.job_end;
@@ -2280,6 +2396,7 @@ int main() {
     test_16_and_32_rank_topologies();
     test_arrival_before_slow_count();
     test_mte_pure_write_multiround_and_trace();
+    test_batch_protocol();
     test_fast_wqe_bit_layout_and_channel_abi();
     std::printf("ALL MegaMoE v2 Dispatch host tests PASSED.\n");
     return 0;

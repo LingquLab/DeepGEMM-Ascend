@@ -55,6 +55,7 @@ EVENT_NAMES = {
     48: "RecvArrivalWait",
     49: "RecvBlockSelect",
     52: "RecvProgress",
+    53: "RecvEarlyIssue",
     51: "RecvBlockBatch",
     50: "DEndPublish",
 }

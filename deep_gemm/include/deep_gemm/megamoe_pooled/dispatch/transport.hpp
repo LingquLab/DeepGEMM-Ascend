@@ -144,7 +144,10 @@ inline constexpr uint32_t kUbS1End =
 inline constexpr uint32_t kUbDispatchWindowBytes =
     (kUbStage3End > kUbS1End ? (kUbStage3End > kUbS2End ? kUbStage3End : kUbS2End)
                              : (kUbS1End > kUbS2End ? kUbS1End : kUbS2End));
-static_assert(kUbSimtMetaEnd <= kUbDispatchWindowBytes);
+inline constexpr uint32_t kRouteTileBytes = kDispatchSimtMetaThreads * sizeof(uint64_t);
+static_assert(kUbSimtMetaEnd + 2u * kRouteTileBytes <= kUbStage3End);
+inline constexpr uint32_t kMetaBufBytes = kFastWqeMaxRanges * kDefaultPayloadBatchRows * sizeof(uint64_t);
+inline constexpr uint32_t kUbMetaOff = kUbRowSrcOff - kNumFastWqeBufs * kMetaBufBytes;
 static_assert(kUbDispatchWindowBytes <= UBSizeBytes, "Dispatch UB window exceeds A5 UB capacity");
 
 // 256-thread SIMT VF constructing a batch of 2-Row/4-SGE URMA Fast-WQEs + optional trailing
@@ -166,7 +169,8 @@ void vf_build_dispatch_fast_wqes(
     uint32_t jobs,
     uint32_t head,
     uint32_t sq_depth,
-    uint64_t token_hi
+    uint64_t token_hi, __ubuf__ uint64_t* meta, uint64_t src_base, uint64_t dst_delta,
+    uint32_t rows_per_peer
 ) {
     const uint32_t lane = static_cast<uint32_t>(threadIdx.x) % kFastWqeLanesPerJob;
     static_assert(kFastWqeMaxLocalExperts <= kFastWqeLanesPerJob);
@@ -185,6 +189,10 @@ void vf_build_dispatch_fast_wqes(
         const uint32_t row = job_in_range * kFastWqeRowsPerJob;
         const bool last = (i + 1u == r->job_end);
         const bool is_ready = last && (r->ready != 0u);
+        const bool is_meta = r->meta_rows && i + 2u == r->job_end;
+        const uint32_t prefix_rows = r->meta_rows ? r->meta_rows - r->rows : 0u;
+        const uint32_t seq = r->row_begin - prefix_rows;
+        auto* packed = meta + range * kDefaultPayloadBatchRows;
         // Compare all expert ends in parallel. Each job consumes only its own ballot bits.
         auto* pref = peer_exp_prefix + r->peer_slot * pref_stride;
         const uint32_t end = lane < local_experts ? pref[lane + 1u] : kNone;
@@ -193,21 +201,35 @@ void vf_build_dispatch_fast_wqes(
         const uint32_t mask_y = asc_ballot(end <= first + 1u);
         const bool second = lane >= kFirstAddr + kFastWqeRowWords;
         uint32_t token = 0u;
-        if (!is_ready && (lane == kFirstAddr || (lane == kFirstAddr + kFastWqeRowWords && row + 1u < r->rows))) {
+        if (!is_ready && !is_meta && (lane == kFirstAddr || (lane == kFirstAddr + kFastWqeRowWords && row + 1u < r->rows))) {
             const uint32_t mask = second ? mask_y : mask_x;
             const uint32_t el = __popc((mask >> job_base) & kJobMask);
             const uint32_t slot = first + static_cast<uint32_t>(second) - pref[el];
             const uint64_t expert = static_cast<uint64_t>(r->peer) * local_experts + el;
-            token = asc_ldcg(&src_routes[expert * src_slot_cap + slot].reserved);
+            auto* entry = src_routes + expert * src_slot_cap + slot;
+            token = asc_ldcg(&entry->reserved);
+            if (r->meta_rows) packed[prefix_rows + row + second] =
+                simt::pack_wire_meta_8b(asc_ldcg(&entry->token_topk_idx), asc_ldcg(&entry->alpha_bits));
         }
         // X and SF share one token lookup. Keep both half-warps active through the shuffle.
         const uint32_t token_for_sge = asc_shfl(token, job_base + kFirstAddr + (second ? kFastWqeRowWords : 0u));
-        if (is_ready && lane >= kFastWqeWordsPerBb) continue;
+        // A split batch has only one metadata write. Rebuild its earlier rows
+        // from immutable route entries, never from the live TopK arrays.
+        if (is_meta && lane < prefix_rows) {
+            const uint32_t pos = seq + lane;
+            uint32_t el = 0u;
+            while (pref[el + 1u] <= pos) ++el;
+            auto* entry = src_routes + (uint64_t{r->peer} * local_experts + el) * src_slot_cap + pos - pref[el];
+            packed[lane] = simt::pack_wire_meta_8b(asc_ldcg(&entry->token_topk_idx), asc_ldcg(&entry->alpha_bits));
+        }
+        if ((is_meta || is_ready) && lane >= kFastWqeWordsPerBb) continue;
 
-        const uint32_t bb = r->bb_begin + job_in_range * kFastWqeDataBbs;
+        const uint32_t bb = r->bb_begin + job_in_range * kFastWqeDataBbs - (is_ready && r->meta_rows);
         out[bb * kFastWqeWordsPerBb + lane] = build_fast_wqe_word(
             r, cache + r->peer, job_in_range, lane, head, sq_depth, token_hi,
-            hidden, sf_bytes, x_base, sf_base, token_for_sge);
+            hidden, sf_bytes, x_base, sf_base, token_for_sge,
+            src_base + (uint64_t{r->peer} * rows_per_peer + seq) * sizeof(uint64_t),
+            r->inbox_rel + dst_delta - uint64_t{r->row_begin} * (hidden + sf_bytes) + seq * sizeof(uint64_t));
     }
     asc_threadfence();
 }
@@ -248,6 +270,44 @@ __aicore__ inline void mte_copy_bytes(
     asc_sync_data_barrier(DSB_DDR);
 }
 
+// Gather token/alpha pairs or replace the reserved word with the compact epoch.
+template <bool kCompact>
+__simd_vf__ inline void vf_pack_route_meta(__ubuf__ uint32_t* src, __ubuf__ uint32_t* dst,
+                                          uint32_t rows, uint32_t epoch) {
+    using namespace __cce_simd;
+    constexpr uint32_t kSrcWords = sizeof(SrcRouteEntry) / sizeof(uint32_t);
+    constexpr uint32_t kDstWords = (kCompact ? sizeof(WireRoute16) : sizeof(uint64_t)) / sizeof(uint32_t);
+    constexpr uint32_t kWords = sizeof(vector_uint32_t) / sizeof(uint32_t);
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t lane, field, bits, indices, patch;
+    vector_bool replace;
+    asc_arange(reinterpret_cast<vector_int32_t&>(lane), 0);
+    asc_duplicate_scalar(bits, kDstWords - 1u);
+    asc_and(field, lane, bits, all);
+    if constexpr (kCompact) {
+        asc_eq_scalar(replace, field, kDstWords - 1u, all);
+        asc_duplicate_scalar(patch, epoch);
+    } else {
+        asc_mul_scalar(indices, lane, kSrcWords / kDstWords, all);
+        asc_shiftleft_scalar(patch, field, __builtin_ctz(kWireArrivalBit), all);
+        asc_duplicate_scalar(bits, kWireArrivalBit);
+        asc_xor(patch, patch, bits, all);
+    }
+    uint32_t remaining = rows * kDstWords;
+    for (uint32_t off = 0u; off < rows * kDstWords; off += kWords) {
+        const auto mask = asc_update_mask_b32(remaining);
+        vector_uint32_t words;
+        if constexpr (kCompact) {
+            asc_loadalign(words, src + off);
+            asc_select(words, patch, words, replace);
+        } else {
+            asc_gather(words, src + off * (kSrcWords / kDstWords), indices, mask);
+            asc_or(words, words, patch, mask);
+        }
+        asc_storealign(dst + off, words, mask);
+    }
+}
+
 // A single-expert span needs one MTE2 burst and one vector gather per register.
 template <int = 0>
 __simd_vf__ inline void vf_route_tokens(__ubuf__ uint32_t* src, __ubuf__ uint32_t* dst, uint32_t rows) {
@@ -271,7 +331,7 @@ template <int = 0>
 __simt_vf__ __aicore__ __launch_bounds__(kMtePushMaxBatchRows)
 void vf_route_tokens_scattered(__ubuf__ const uint32_t* pref, __gm__ SrcRouteEntry* routes,
                                __ubuf__ uint32_t* tokens, uint32_t L, uint32_t cap,
-                               uint32_t first, uint32_t rows) {
+                               uint32_t first, uint32_t rows, __ubuf__ uint64_t* meta) {
     const uint32_t i = threadIdx.x;
     if (i >= rows) return;
     const uint32_t row = first + i;
@@ -281,7 +341,27 @@ void vf_route_tokens_scattered(__ubuf__ const uint32_t* pref, __gm__ SrcRouteEnt
         if (row >= pref[mid]) lo = mid;
         else hi = mid;
     }
-    tokens[i] = asc_ldcg(&routes[static_cast<uint64_t>(lo) * cap + row - pref[lo]].reserved);
+    auto* entry = routes + static_cast<uint64_t>(lo) * cap + row - pref[lo];
+    tokens[i] = asc_ldcg(&entry->reserved);
+    if (meta) meta[i] = simt::pack_wire_meta_8b(asc_ldcg(&entry->token_topk_idx), asc_ldcg(&entry->alpha_bits));
+}
+
+// Find the longest positive arithmetic prefix per group. No access past the last token.
+template <int = 0>
+__simt_vf__ __aicore__ __launch_bounds__(kSimtWarpSize)
+void vf_stride_prefix(__ubuf__ uint32_t* tokens, uint32_t rows) {
+    const uint32_t lane = threadIdx.x;
+    const uint32_t start = lane & ~3u;
+    const uint32_t offset = lane - start;
+    const uint32_t t = lane < rows ? tokens[lane] : 0u;
+    const uint32_t t0 = asc_shfl(t, start);
+    const uint32_t t1 = asc_shfl(t, start + 1u);
+    const uint32_t delta = t1 - t0;
+    const uint32_t hits = asc_ballot(lane < rows && t1 > t0 && t >= t0 && t - t0 == offset * delta);
+    if (!offset && start < rows) {
+        const uint32_t mask = (hits >> start) & 15u;
+        tokens[kDefaultPayloadBatchRows + start / 4u] = __popc(mask & ~(mask + 1u));
+    }
 }
 
 // One event pair per physical stage, independent of the transfer direction.
@@ -347,7 +427,7 @@ __aicore__ inline void mte_push_peer_rows(
     auto* pref = peer_exp_prefix + peer * (L + 1u);
 
     const bool fused_row = (H % kMteAlignBytes == 0u) && (sf_bytes % kMteAlignBytes == 0u) &&
-                           (stride <= kUbMtePushStageBytes);
+                           (stride == H + sf_bytes && stride <= kUbMtePushStageBytes);
     uint32_t k_pack = fused_row ? (kUbMtePushStageBytes / stride) : 1u;
     if (k_pack > kMtePushMaxPackRows) k_pack = kMtePushMaxPackRows;
     if (k_pack == 0u) k_pack = 1u;
@@ -365,7 +445,10 @@ __aicore__ inline void mte_push_peer_rows(
         const uint32_t cur_end = cur_row0 + cur_n;
 
         while (expert + 1u < L && pref[expert + 1u] <= cur_row0) ++expert;
-        if (cur_end <= pref[expert + 1u]) {
+        const bool single = cur_end <= pref[expert + 1u];
+        const bool batched = batch_metadata(run);
+        auto* meta = reinterpret_cast<__ubuf__ uint64_t*>(ub_base + kUbMetaOff);
+        if (single) {
             const uint64_t offset = static_cast<uint64_t>(expert) * layout.src_slot_cap + cur_row0 - pref[expert];
             const uint32_t bytes = cur_n * sizeof(SrcRouteEntry);
             copy_gm_to_ub(ub_base + kUbCopyScratchOff, reinterpret_cast<__gm__ uint8_t*>(routes + offset),
@@ -374,9 +457,19 @@ __aicore__ inline void mte_push_peer_rows(
             asc_vf_call<vf_route_tokens<>>(ub_src, ub_tok, cur_n);
         } else {
             asc_vf_call<vf_route_tokens_scattered<>>(
-                dim3(kMtePushMaxBatchRows, 1, 1), pref, routes, ub_tok, L, layout.src_slot_cap, cur_row0, cur_n);
+                dim3(kMtePushMaxBatchRows, 1, 1), pref, routes, ub_tok, L, layout.src_slot_cap, cur_row0, cur_n,
+                batched ? meta : nullptr);
         }
+        const bool strides = batched && k_pack == 4u && cur_n > 1u;
+        if (strides) asc_vf_call<vf_stride_prefix<>>(dim3(kSimtWarpSize, 1, 1), ub_tok, cur_n);
         pipe_fence<PIPE_V, PIPE_S>(kTokenEvent);
+        if (batched) {
+            if (single) {
+                asc_vf_call<vf_pack_route_meta<false>>(ub_src, reinterpret_cast<__ubuf__ uint32_t*>(meta), cur_n, 0u);
+                if (!fused_row) pipe_fence<PIPE_V, PIPE_MTE2>(kTokenEvent);  // scratch reuse
+            }
+            notify<PIPE_V, PIPE_MTE3>(PipeEvent<PIPE_V, PIPE_MTE3>{kTokenEvent});
+        }
 
         if (!fused_row) {
             for (uint32_t i = 0u; i < cur_n; ++i) {
@@ -386,14 +479,25 @@ __aicore__ inline void mte_push_peer_rows(
                 mte_copy_bytes(ub_base, run.input_x_sf + static_cast<uint64_t>(tok) * sf_bytes,
                                dst_row + H, sf_bytes);
             }
-            continue;
         }
 
-        for (uint32_t i = 0u; i < cur_n; ) {
+        for (uint32_t i = 0u; fused_row && i < cur_n; ) {
             const uint32_t pack_len = (cur_n - i < k_pack) ? (cur_n - i) : k_pack;
             const uint32_t in_st = ring.acquire();
             auto* ub_st = ub_base + kUbMtePushWindowOff + in_st * kUbMtePushStageBytes;
-            for (uint32_t k = 0u; k < pack_len; ++k) {
+            const uint32_t prefix = strides ? ub_tok[kDefaultPayloadBatchRows + i / 4u] : 0u;
+            if (prefix >= 2u) {
+                const uint32_t t = ub_tok[i];
+                const uint64_t delta = ub_tok[i + 1u] - t;
+                asc_copy_gm2ub_align(ub_st, reinterpret_cast<__gm__ uint8_t*>(run.input_x + uint64_t{t} * H),
+                                     prefix, H, 0, 0, false, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+                                     delta * H, stride);
+                asc_copy_gm2ub_align(ub_st + H,
+                                     reinterpret_cast<__gm__ uint8_t*>(run.input_x_sf + uint64_t{t} * sf_bytes),
+                                     prefix, sf_bytes, 0, 0, false, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+                                     delta * sf_bytes, stride);
+            }
+            for (uint32_t k = prefix; k < pack_len; ++k) {
                 const uint32_t tok = ub_tok[i + k];
                 auto* ub_row = ub_st + k * stride;
                 copy_gm_to_ub(
@@ -415,6 +519,14 @@ __aicore__ inline void mte_push_peer_rows(
             ring.release(in_st);
             i += pack_len;
         }
+        if (batched) {
+            const uint64_t dst = remote_active_base + layout.inbox_meta_off +
+                (uint64_t{r} * L * layout.recv_slot_cap + cur_row0) * sizeof(uint64_t);
+            const uint32_t bytes = cur_n * sizeof(uint64_t);
+            wait<PIPE_V, PIPE_MTE3>(PipeEvent<PIPE_V, PIPE_MTE3>{kTokenEvent});
+            copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(dst), reinterpret_cast<__ubuf__ uint8_t*>(meta),
+                          1u, bytes, bytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+        }
     }
     notify<PIPE_MTE3, PIPE_S>(PipeEvent<PIPE_MTE3, PIPE_S>{kTxDone});
 }
@@ -432,7 +544,7 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
     uint32_t valid,
     RowArrPtr row_src,
     RowArrPtr row_token,
-    RowArrPtr row_payload_seq, __ubuf__ const uint32_t* segment_end = nullptr
+    RowArrPtr row_payload_seq, __ubuf__ const uint32_t* segment_end = nullptr, uint32_t dst_row = 0u
 ) {
     const uint32_t H = run.shape.hidden;
     const uint32_t r = run.shape.rank;
@@ -440,9 +552,9 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
     const uint32_t capacity = kUbMtePushStageBytes / (H + sf_bytes);
     const uint32_t k_rows = capacity < kPullMaxCoalesceRows ? capacity : kPullMaxCoalesceRows;
 
-    const uint64_t x1_slot_base = run.workspace_base + run.regions.x1.offset + x1_byte_offset(slot, 0u, 0u, H);
+    const uint64_t x1_slot_base = run.workspace_base + run.regions.x1.offset + x1_byte_offset(slot, dst_row, 0u, H);
     const uint64_t sf1_slot_base =
-        run.workspace_base + run.regions.sf1.offset + sf1_elem_offset(slot, 0u, 0u, H) * sizeof(int16_t);
+        run.workspace_base + run.regions.sf1.offset + sf1_elem_offset(slot, dst_row, 0u, H) * sizeof(int16_t);
     const uint64_t inbox_payload_base =
         run.workspace_base + run.regions.d_recv_inbox.offset + layout.inbox_payload_off;
 
@@ -501,6 +613,19 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
                 (static_cast<uint64_t>(src) * layout.recv_payload_rows_per_src + row_payload_seq[m]) *
                 layout.row_payload_stride;
             const uint64_t src_x0 = inbox_payload_base + row0_off;
+            if (sf_aligned && H % kMteAlignBytes == 0u && layout.row_payload_stride == H + sf_bytes) {
+                const uint32_t stride = H + sf_bytes;
+                const uint32_t bytes = run_len * stride;
+                copy_gm_to_ub(ub_x, reinterpret_cast<__gm__ uint8_t*>(src_x0), 1u, bytes, bytes, l2_ld);
+                ring.handoff(in_st);
+                asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(x1_slot_base + uint64_t{m} * H),
+                                     ub_x, run_len, H, kWriteThroughShare, H, stride);
+                asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sf1_slot_base + uint64_t{m} * sf_bytes),
+                                     ub_x + H, run_len, sf_bytes, kWriteThroughShare, sf_bytes, stride);
+                ring.release(in_st);
+                m += run_len;
+                continue;
+            }
             const uint64_t src_sf0 = src_x0 + H;
             copy_gm_to_ub(ub_x, reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(src_x0)),
                           run_len, H, layout.row_payload_stride, l2_ld);
@@ -645,7 +770,6 @@ struct DispatchQueue {
         uint32_t new_completions
     ) {
         const PipeEvent<PIPE_MTE3, PIPE_S> ev_done{kEvFastWqeBase + buf_idx};
-        wait<PIPE_V, PIPE_MTE3>(PipeEvent<PIPE_V, PIPE_MTE3>{kEvFastWqeBase + buf_idx});
         const uint32_t start = head & (sq->depth - 1u);
         const uint32_t first = (bb_count < (sq->depth - start)) ? bb_count : (sq->depth - start);
         asc_copy_ub2gm_align(

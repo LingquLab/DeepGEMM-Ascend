@@ -154,6 +154,13 @@ public:
             arrivals_ = io_.enable_arrival_blocks();
         }
 
+        if (batch_metadata(run_) && (!use_fused || !arrivals_ || layout_.src_slot_cap != layout_.recv_slot_cap ||
+            layout_.recv_slot_cap < layout_.recv_payload_rows_per_src || layout_.payload_batch_rows != kDefaultPayloadBatchRows)) {
+            fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kNone, local_id_, 1u, 0u);
+            handle_abort_and_exit();
+            return;
+        }
+
         // Stage 0: Reset per-epoch private state in d_send_staging.
         // On fused SIMT path, Stage 1+2a does not touch kCtrl* or src_expert_count, so
         // pool_barrier(1u) is completely eliminated!
@@ -253,6 +260,11 @@ public:
         // Dynamic kernels go directly to cooperative send / arrival probing.
         if constexpr (HasFastWqeSend<IO>::value) {
             fast_send_ready = io_.init_fast_wqe_send(layout_, fast_send);
+            if (batch_metadata(run_) && !fast_send_ready) {
+                fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, local_id_, 1u, 0u);
+                handle_abort_and_exit();
+                return;
+            }
             if (!arrivals_ && fast_send_ready && !fast_send.done) {
                 const uint64_t t = trace_.now();
                 uint32_t q = 0u, nr = 0u, rows = 0u;
@@ -406,6 +418,9 @@ private:
                     }
                 }
                 return false;
+            }
+            if constexpr (requires(IO& io) { io.help_copy(layout_); }) {
+                if (phase == 5u) io_.help_copy(layout_);
             }
             io_.poll_send_queues();
             if (io_.transport_error() != 0u) {
@@ -1047,7 +1062,7 @@ private:
     __aicore__ void init_arrivals(uint32_t shared, bool fused) {
         const uint32_t L = run_.shape.local_experts();
         const uint64_t max_rows = static_cast<uint64_t>(run_.shape.num_ranks) * layout_.recv_payload_rows_per_src;
-        chain_ = run_.shape.num_block_slots < shared + max_rows / kBlockM + L;
+        chain_ = batch_metadata(run_) || run_.shape.num_block_slots < shared + max_rows / kBlockM + L;
         const uint32_t limit = chain_ && L > kWeightPoolSlots ? kWeightPoolSlots : L;
         for (uint32_t e = local_id_; e < limit; e += pool_size_) active_experts_ |= 1u << e;
         ctrl_ready_ = !fused || local_id_ == 0u;
@@ -1097,7 +1112,10 @@ private:
         pb.active = true;
         pb.is_shared = false;
         pb.plan_published = false;
-        pb.b = io_.atomic_add_ctrl(layout_, kCtrlNextBlockB, 1u);
+        if constexpr (requires(IO& io) { io.claim_arrival_block(layout_); })
+            pb.b = io_.claim_arrival_block(layout_);
+        else
+            pb.b = io_.atomic_add_ctrl(layout_, kCtrlNextBlockB, 1u);
         pb.s = block_slot(pb.b, run_.shape.num_block_slots);
         pb.g = block_gen(pb.b, run_.shape.num_block_slots);
         pb.expert = e;
@@ -1553,13 +1571,15 @@ private:
                     if (has_local_error_) return false;
                 }
 
+                if constexpr (requires(IO& io) { io.help_copy(layout_); }) {
+                    if (!pending.active) progressed |= io_.help_copy(layout_);
+                }
                 if (!progressed) {
                     // An idle receiver must still observe an asynchronous CQ failure.
                     if (use_fast_wqe && fast_send.done) io_.poll_send_queues();
                     io_.backoff();
                 }
             }
-            io_.close_payload();
             return true;
         }
 
@@ -1635,6 +1655,7 @@ private:
         }
 
         if (!pool_barrier(5u)) return false;
+        if constexpr (HasFastWqeSend<IO>::value) io_.close_payload();
         if (has_local_error_ || io_.stopped()) return false;
 
         if (local_id_ == 0u) {

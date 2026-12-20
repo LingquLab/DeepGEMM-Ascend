@@ -12,7 +12,7 @@
 // Run (one process per rank):
 //   ./dispatch_multirank_host <dispatch_snapshot.o> <master_ip> <master_port> <world_size> <rank> <local_dev> \
 //     [N_D=8] [T_max=256] [--backend mte|urma] [--intra-node mte|urma] \
-//     [--tilexr-prefix <dir>] [--tilexr-domain 40] [--clock-align 0|1] [--clock-align-lead-us 50000]
+//     [--tilexr-prefix <dir>] [--tilexr-domain 40] [--batch-metadata 0|1] [--clock-align 0|1] [--clock-align-lead-us 50000]
 
 #include <arpa/inet.h>
 #include <dlfcn.h>
@@ -632,7 +632,7 @@ int main(int argc, char** argv) {
             stderr,
             "Usage: %s <dispatch_snapshot.o> <master_ip> <master_port> <world> <rank> <local_dev> "
             "[N_D=8] [T_max=256] [--backend mte|urma] [--intra-node mte|urma] "
-            "[--tilexr-prefix <dir>] [--tilexr-domain 40] [--clock-align 0|1] [--clock-align-lead-us 50000]\n",
+            "[--tilexr-prefix <dir>] [--tilexr-domain 40] [--batch-metadata 0|1] [--clock-align 0|1] [--clock-align-lead-us 50000]\n",
             argv[0]);
         return 1;
     }
@@ -645,6 +645,7 @@ int main(int argc, char** argv) {
     uint32_t N_D = 8u;
     uint32_t Tmax = 256u;
     bool use_urma_backend = false;
+    bool use_batch_meta = world > 1u && world <= kArrivalRanks;
     bool intra_node_urma = false;
     int tilexr_domain = 40;
     const char* env_txr = std::getenv("TILEXR_INSTALL");
@@ -678,6 +679,8 @@ int main(int argc, char** argv) {
             tilexr_prefix = argv[++i];
         } else if (std::strcmp(argv[i], "--tilexr-domain") == 0 && i + 1 < argc) {
             tilexr_domain = std::atoi(argv[++i]);
+        } else if (std::strcmp(argv[i], "--batch-metadata") == 0 && i + 1 < argc) {
+            use_batch_meta = std::atoi(argv[++i]) != 0;
         } else if (std::strcmp(argv[i], "--clock-align") == 0 && i + 1 < argc) {
             enable_clock_align = (std::atoi(argv[++i]) != 0) && (world > 1u);
         } else if (std::strcmp(argv[i], "--clock-align-lead-us") == 0 && i + 1 < argc) {
@@ -733,6 +736,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[rank %u] build_region_table failed\n", rank);
         return 1;
     }
+
+    if (use_batch_meta) run.flags |= kFlagBatchMetadata;
 
     const auto align128 = [](uint64_t v) -> uint64_t {
         return (v + kRegionAlignBytes - 1u) & ~(kRegionAlignBytes - 1u);

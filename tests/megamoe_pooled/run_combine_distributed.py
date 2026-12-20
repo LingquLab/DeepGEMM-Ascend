@@ -38,7 +38,11 @@ def parse_args(argv=None):
     parser.add_argument("--hidden", type=int, default=5120)
     parser.add_argument("--shared", type=int, choices=(0, 1, 2), default=0)
     parser.add_argument("--aivs", type=int, default=16, help="C-pool AIV count, 1 through 61")
-    parser.add_argument("--iterations", type=int, default=2)
+    parser.add_argument("--iterations", type=int, default=2, help="total rounds including warmup")
+    parser.add_argument("--warmup", type=int, default=0, help="rounds before the first measured launch")
+    parser.add_argument("--clock-align", type=int, choices=(0, 1), default=1,
+                        help="calibrate and release once before the first measured launch")
+    parser.add_argument("--clock-align-lead-us", type=int, default=200000)
     parser.add_argument("--timeout", type=int, default=180, help="positive integer seconds for this node's launch")
     parser.add_argument("--fp32", action="store_true")
     parser.add_argument("--rms", action="store_true")
@@ -69,6 +73,8 @@ def parse_args(argv=None):
         parser.error("--aivs must be in [1, 61]; other pool placeholders use three AIVs")
     if not 0 < args.iterations <= MAX_U32 or not 0 < args.timeout <= MAX_U32 // 1000:
         parser.error("--iterations must be a positive uint32; --timeout must fit uint32 milliseconds")
+    if not 0 <= args.warmup < args.iterations or not 1000 <= args.clock_align_lead_us <= 9000000:
+        parser.error("require 0 <= warmup < iterations and 1000 <= clock-align-lead-us <= 9000000")
     args.build_dir = args.build_dir.expanduser().resolve()
     if args.log_dir is not None:
         args.log_dir = args.log_dir.expanduser().resolve()
@@ -88,6 +94,8 @@ def launch_plan(args):
             ("tokens", args.tokens), ("topk", args.topk), ("hidden", args.hidden),
             ("shared", args.shared), ("aivs", args.aivs),
             ("iterations", args.iterations), ("timeout", args.timeout),
+            ("warmup", args.warmup), ("clock-align", args.clock_align),
+            ("clock-align-lead-us", args.clock_align_lead_us),
         ):
             command.extend(("--" + option, str(value)))
         if args.fp32:
@@ -100,7 +108,8 @@ def launch_plan(args):
             "world_size": args.nnodes * LOCAL_RANKS,
             "master_addr": args.master_addr, "master_port": args.master_port,
             "domain": args.domain, "bootstrap_port": args.master_port + args.domain,
-            "iterations": args.iterations, "processes": processes}
+            "iterations": args.iterations, "warmup": args.warmup, "clock_align": args.clock_align,
+            "clock_align_lead_us": args.clock_align_lead_us, "processes": processes}
 
 
 def stop_processes(processes):

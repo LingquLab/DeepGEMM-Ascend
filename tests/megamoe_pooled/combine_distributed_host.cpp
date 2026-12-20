@@ -2,6 +2,8 @@
 // One ACL process per NPU runs the new pooled Combine with Mock D/G snapshots.
 // TileXR owns registered peer memory and queues until global retirement/close.
 #include "combine_distributed.hpp"
+#include "combine_clock.hpp"
+#include <chrono>
 #include <deep_gemm/megamoe_pooled/combine/channels.hpp>
 #include <deep_gemm/megamoe_pooled/combine/engine.hpp>
 #include <deep_gemm/comm/tilexr_channel.hpp>
@@ -21,6 +23,7 @@
 namespace t = pooled_combine_test;
 namespace p = deep_gemm::megamoe_pooled;
 namespace c = p::combine;
+namespace pc = pooled_combine_clock;
 namespace {
 constexpr uint32_t kQps = 32;
 constexpr uint64_t kPayloadOffset = TileXR::TILEXR_FLAG_BUFF_BYTES;
@@ -62,9 +65,17 @@ struct Runtime {
     aclrtStream stream = nullptr;
     aclrtBinHandle binary = nullptr;
     aclrtFuncHandle kernel = nullptr;
+    aclrtFuncHandle sample_clock = nullptr, release_clock = nullptr;
+    Buffer clock_bases, clock_data;
+    uint64_t mailbox = 0;
+    int64_t reference = 0, deadline = 0;
+    pc::Model model{};
     Buffer output, weights, config, descriptors, handles;
 #ifdef DEEP_GEMM_COMBINE_TRACE
     Buffer traces;
+    static constexpr bool trace_enabled = true;
+#else
+    static constexpr bool trace_enabled = false;
 #endif
 
     template <class T> std::vector<T> gather(const T& value) const {
@@ -75,6 +86,88 @@ struct Runtime {
     }
     void barrier(uint64_t phase) const {
         for (const auto value : gather(phase)) t::require(value == phase, "collective phase mismatch");
+    }
+#ifdef DEEP_GEMM_COMBINE_TRACE
+    void trace_barrier(uint32_t epoch, const std::vector<pooled_combine_trace::Record>& traces) const {
+        const uint64_t phase = uint64_t{epoch} * 4u + 3u;
+        if (!model.valid) return barrier(phase);
+        uint64_t entry = UINT64_MAX;
+        for (const auto& record : traces) entry = std::min(entry, record.ticks[pooled_combine_trace::entry]);
+        // Local entry - local deadline = corrected entry - common reference.
+        // Piggyback on the existing verification barrier, with no new launch gate.
+        t::require(entry >= static_cast<uint64_t>(deadline), "trace entry precedes clock release");
+        const auto all = gather(std::array<uint64_t, 2>{phase, entry - deadline});
+        uint32_t first = 0, last = 0;
+        for (uint32_t k = 0; k < options.world(); ++k) {
+            t::require(all[k][0] == phase, "collective phase mismatch");
+            if (all[k][1] < all[first][1]) first = k;
+            if (all[k][1] > all[last][1]) last = k;
+        }
+        if (!options.rank())
+            std::printf("COMBINE_START epoch=%u first_rank=%u last_rank=%u entry_skew_ticks=%llu\n",
+                        epoch, first, last, static_cast<unsigned long long>(all[last][1] - all[first][1]));
+    }
+#endif
+    void prepare_clock(uint64_t workspace_bytes) {
+        if (!options.clock_align) return;
+        using Box = pc::ca::Mailbox;
+        const uint64_t world = options.world();
+        const uint64_t begin = (kPayloadOffset + workspace_bytes + alignof(Box) - 1) & ~(uint64_t{alignof(Box)} - 1);
+        bool valid = c::contains(args->peerMemBytes, begin, world * sizeof(Box));
+        std::vector<uint64_t> addresses(world);
+        for (uint32_t k = 0; k < world; ++k) {
+            // Only rank zero writes every peer. Other ranks only write rank zero.
+            if (options.rank() && k && k != options.rank()) continue;
+            const auto base = reinterpret_cast<uintptr_t>(args->peerMems[k]);
+            if (!base || base > UINT64_MAX - begin || (base + begin) % alignof(Box)) valid = false;
+            addresses[k] = base + begin;
+        }
+        for (auto ok : gather(uint32_t{valid}))
+            t::require(ok, "clock mailbox requires mapped peer memory and space after workspace");
+        mailbox = addresses[options.rank()];
+        clock_bases.allocate(world * sizeof(uint64_t));
+        clock_bases.upload(addresses.data(), clock_bases.bytes);
+        clock_data.allocate(sizeof(pc::Samples));
+        acl_check(aclrtBinaryGetFunction(binary, "pooled_clock_sample", &sample_clock), "find clock sampler");
+        acl_check(aclrtBinaryGetFunction(binary, "pooled_clock_release", &release_clock), "find clock release");
+    }
+    void align_once(uint32_t epoch) {
+        const auto bytes = options.world() * sizeof(pc::ca::Mailbox);
+        acl_check(aclrtMemset(reinterpret_cast<void*>(mailbox), bytes, 0, bytes), "clear clock mailbox");
+        acl_check(aclrtMemset(clock_data.data, clock_data.bytes, 0, clock_data.bytes), "clear clock samples");
+        acl_check(aclrtSynchronizeStream(stream), "before clock calibration");
+        barrier(uint64_t{epoch} << 32);
+        struct { void* bases; void* data; uint32_t rank, world; } sample{
+            clock_bases.data, clock_data.data, options.rank(), options.world()};
+        acl_check(aclrtLaunchKernelWithHostArgs(sample_clock, 1, stream, nullptr, &sample, sizeof(sample),
+                  nullptr, 0), "clock sample");
+        acl_check(aclrtSynchronizeStream(stream), "clock calibration");
+        const auto rows = read_device<pc::Samples>(clock_data.address());
+        model = pc::estimate(rows);
+        const auto all = gather(std::array<int64_t, 2>{model.valid, rows.back()[3]});
+        for (const auto& item : all) t::require(item[0], "incomplete clock calibration");
+        reference = pc::reference(all[0][1], options.lead_us);
+        t::require(reference && model.offset < reference &&
+                   model.offset >= reference - INT64_MAX, "invalid clock deadline");
+        deadline = reference - model.offset;
+        struct { uint64_t until; void* ticks; } release{static_cast<uint64_t>(deadline), clock_data.data};
+        // Do not synchronize here. Queue Combine immediately behind the gate.
+        acl_check(aclrtLaunchKernelWithHostArgs(release_clock, 1, stream, nullptr, &release, sizeof(release),
+                  nullptr, 0), "clock release");
+    }
+    void verify_release(uint32_t epoch) const {
+        const auto ticks = read_device<std::array<int64_t, 2>>(clock_data.address());
+        const auto all = gather(std::array<int64_t, 2>{
+            pc::on_time(ticks[0], ticks[1], deadline), ticks[1] - deadline});
+        int64_t lo = INT64_MAX, hi = 0;
+        for (const auto& item : all) {
+            t::require(item[0], "missed clock deadline, discard run or increase --clock-align-lead-us");
+            lo = std::min(lo, item[1]);
+            hi = std::max(hi, item[1]);
+        }
+        std::printf("COMBINE_CLOCK rank=%u epoch=%u reference=%lld offset=%lld error=%lld release_skew=%lld\n",
+                    options.rank(), epoch, static_cast<long long>(reference), static_cast<long long>(model.offset),
+                    static_cast<long long>(model.error), static_cast<long long>(hi - lo));
     }
     void initialize(const t::Options& o) {
         options = o;
@@ -124,6 +217,7 @@ struct Runtime {
     void close() {
         // All ranks reached the final verification barrier and every stream
         // retired before any registered storage or descriptor can be released.
+        clock_data.close(); clock_bases.close();
         descriptors.close(); handles.close(); config.close(); weights.close(); output.close();
 #ifdef DEEP_GEMM_COMBINE_TRACE
         traces.close();
@@ -211,7 +305,8 @@ std::vector<p::CommChannelDesc> make_channels(Runtime& runtime, const t::Snapsho
 
 #ifdef DEEP_GEMM_COMBINE_TRACE
 void print_trace(const pooled_combine_trace::Record& record, const char* prefix,
-                 const std::vector<pooled_combine_trace::ReadyStamp>& stamps, uint32_t senders) {
+                 const std::vector<pooled_combine_trace::ReadyStamp>& stamps, uint32_t senders,
+                 const uint64_t* observations) {
     std::printf("%s {\"rank\":%u,\"epoch\":%u,\"worker\":%u,\"send_rows\":%u,\"reduce_tokens\":%u,\"ticks\":[",
                 prefix, record.rank, record.epoch, record.worker, record.send_rows, record.reduce_tokens);
     for (uint32_t i = 0; i < pooled_combine_trace::point_count; ++i)
@@ -233,7 +328,15 @@ void print_trace(const pooled_combine_trace::Record& record, const char* prefix,
             std::printf("%s\"%u\":%llu", peer == record.worker ? "" : ",", peer,
                         static_cast<unsigned long long>(stamps[peer].tick));
     }
-    std::printf("}}\n");
+    std::printf("},\"diagnostics\":{");
+    for (uint32_t i = 0; i < pooled_combine_trace::diagnostic_count; ++i)
+        std::printf("%s\"%s\":%llu", i ? "," : "", pooled_combine_trace::diagnostic_names[i],
+                    static_cast<unsigned long long>(record.diagnostics[i]));
+    std::printf("},\"ready_observed_ticks\":[");
+    if (observations)
+        for (uint32_t peer = 0; peer < stamps.size(); ++peer)
+            std::printf("%s%llu", peer ? "," : "", static_cast<unsigned long long>(observations[peer]));
+    std::printf("]}\n");
 }
 #endif
 
@@ -244,18 +347,23 @@ void execute(Runtime& runtime, const t::Options& options) {
                "TileXR peer-memory capacity changed");
     const uint64_t workspace = reinterpret_cast<uintptr_t>(runtime.args->peerMems[options.rank()]) + kPayloadOffset;
     // Reject mismatched shapes/options before interpreting any remote region.
-    const std::array<uint64_t, 12> contract{options.nnodes, options.tokens, options.topk, options.hidden,
+    const std::array<uint64_t, 16> contract{options.nnodes, options.tokens, options.topk, options.hidden,
         options.shared, options.aivs, options.iterations, options.fp32, options.rms,
-        snapshot.run.workspace_bytes, kPayloadOffset, p::kProtocolVersion};
+        snapshot.run.workspace_bytes, kPayloadOffset, p::kProtocolVersion, options.clock_align,
+        options.warmup, options.lead_us, Runtime::trace_enabled};
     for (const auto& peer : runtime.gather(contract)) t::require(peer == contract, "rank test configuration mismatch");
     const auto channels = make_channels(runtime, snapshot);
+    runtime.prepare_clock(snapshot.run.workspace_bytes);
     runtime.output.allocate(snapshot.output_bytes() + 128u);
     runtime.weights.allocate(uint64_t{options.hidden} * (options.fp32 ? 4u : 2u));
     runtime.config.allocate(sizeof(p::RunConfig));
 #ifdef DEEP_GEMM_COMBINE_TRACE
     const size_t records_bytes = options.aivs * sizeof(pooled_combine_trace::Record);
     const size_t stamps_bytes = options.world() * sizeof(pooled_combine_trace::ReadyStamp);
-    runtime.traces.allocate(records_bytes + stamps_bytes);
+    const size_t pitch = (options.world() + 15u) & ~15u;
+    std::vector<uint64_t> observations(options.aivs * pitch);
+    const size_t observation_bytes = observations.size() * sizeof(uint64_t);
+    runtime.traces.allocate(records_bytes + stamps_bytes + observation_bytes);
     std::vector<pooled_combine_trace::Record> traces(options.aivs);
     std::vector<pooled_combine_trace::ReadyStamp> stamps(options.world());
 #endif
@@ -282,14 +390,25 @@ void execute(Runtime& runtime, const t::Options& options) {
         acl_check(aclrtMemset(runtime.traces.data, runtime.traces.bytes, 0, runtime.traces.bytes), "reset traces");
 #endif
         runtime.barrier(uint64_t{epoch} * 4u + 1u);
+        const auto barrier_exit = std::chrono::steady_clock::now();
+        if (options.align_before(iteration)) runtime.align_once(epoch);
 #ifdef DEEP_GEMM_COMBINE_TRACE
         struct { void* config; void* records; } parameters{runtime.config.data, runtime.traces.data};
 #else
         struct { void* config; } parameters{runtime.config.data};
 #endif
+        const auto launch_start = std::chrono::steady_clock::now();
         acl_check(aclrtLaunchKernelWithHostArgs(runtime.kernel, options.aivs, runtime.stream, nullptr,
                   &parameters, sizeof(parameters), nullptr, 0), "launch pooled Combine");
+        const auto launch_end = std::chrono::steady_clock::now();
         acl_check(aclrtSynchronizeStream(runtime.stream), "retire Combine stream");
+        if (options.align_before(iteration)) runtime.verify_release(epoch);
+        using Ns = std::chrono::nanoseconds;
+        std::printf("COMBINE_HOST rank=%u epoch=%u warmup=%u barrier_ns=%lld submit_ns=%lld return_ns=%lld\n",
+                    options.rank(), epoch, static_cast<unsigned>(iteration < options.warmup),
+                    static_cast<long long>(std::chrono::duration_cast<Ns>(barrier_exit.time_since_epoch()).count()),
+                    static_cast<long long>(std::chrono::duration_cast<Ns>(launch_start.time_since_epoch()).count()),
+                    static_cast<long long>(std::chrono::duration_cast<Ns>(launch_end.time_since_epoch()).count()));
         runtime.barrier(uint64_t{epoch} * 4u + 2u);
         acl_check(aclrtMemcpy(snapshot.image(), snapshot.run.workspace_bytes, reinterpret_cast<void*>(workspace),
                              snapshot.run.workspace_bytes, ACL_MEMCPY_DEVICE_TO_HOST), "read snapshot");
@@ -302,12 +421,16 @@ void execute(Runtime& runtime, const t::Options& options) {
         acl_check(aclrtMemcpy(stamps.data(), stamps_bytes,
                              reinterpret_cast<void*>(runtime.traces.address() + records_bytes),
                              stamps_bytes, ACL_MEMCPY_DEVICE_TO_HOST), "read Ready stamps");
+        acl_check(aclrtMemcpy(observations.data(), observation_bytes,
+                             reinterpret_cast<void*>(runtime.traces.address() + records_bytes + stamps_bytes),
+                             observation_bytes, ACL_MEMCPY_DEVICE_TO_HOST), "read Ready observations");
         const auto group = c::groups(options.aivs);
         for (uint32_t worker = 0; worker < options.aivs; ++worker) {
             const auto& record = traces[worker];
             const bool sender = worker < group.send, reducer = options.aivs == 1 || !sender;
+            const auto* observed = reducer ? observations.data() + worker * pitch : nullptr;
             if (!pooled_combine_trace::valid(record, epoch, options.rank(), worker, sender, reducer, options.world())) {
-                print_trace(record, "COMBINE_TRACE_INVALID", stamps, group.send);
+                print_trace(record, "COMBINE_TRACE_INVALID", stamps, group.send, observed);
                 std::fflush(stdout);
                 t::require(false, "invalid trace identity or event order");
             }
@@ -329,10 +452,21 @@ void execute(Runtime& runtime, const t::Options& options) {
                 for (uint32_t peer = worker; peer < options.world(); peer += group.send)
                     t::require(pooled_combine_trace::valid_ready(record, stamps[peer]), "invalid Ready timestamp");
             }
-            print_trace(record, "COMBINE_TRACE", stamps, group.send);
+            if (reducer) {
+                using namespace pooled_combine_trace;
+                for (uint32_t peer = 0; peer < options.world(); ++peer)
+                    t::require(observed[peer] >= record.ticks[initialized] &&
+                               observed[peer] <= record.detail[last_rank_ready_tick],
+                               "invalid per-peer Ready observation");
+                t::require(observed[record.detail[last_ready_rank]] == record.detail[last_rank_ready_tick],
+                           "last Ready observation mismatch");
+            }
+            print_trace(record, "COMBINE_TRACE", stamps, group.send, observed);
         }
-#endif
+        runtime.trace_barrier(epoch, traces);
+#else
         runtime.barrier(uint64_t{epoch} * 4u + 3u);
+#endif
         std::printf("ROUND_PASS rank=%u world=%u epoch=%u blocks=%u\n", options.rank(), options.world(), epoch, snapshot.nblocks);
         std::fflush(stdout);
     }

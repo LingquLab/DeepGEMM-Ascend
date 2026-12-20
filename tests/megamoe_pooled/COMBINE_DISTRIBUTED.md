@@ -92,7 +92,10 @@ EP24 使用 `--nnodes 3`，三端分别设置 `--node-rank 0/1/2`；其他规模
 | `--hidden` | 5120 | 1024 的正整数倍，受 UB 和注册 workspace 容量限制 |
 | `--shared` | 0 | 0、1、2，Mock 提供已完成共享专家结果 |
 | `--aivs` | 16 | C 池 AIV 数，1–61；默认 8 Send + 8 Reduce，1 时交替执行 |
-| `--iterations` | 2 | 使用不同 epoch 重复调用；每轮全局退休后才复用 workspace |
+| `--iterations` | 2 | 含预热的总轮数，每轮全局退休后才复用 workspace |
+| `--warmup` | 0 | 预热轮数，须小于总轮数。外部采集脚本也须传入相同的预热数 |
+| `--clock-align` | 1 | 1 在首个正式轮次前校准并定时放行一次，0 关闭 |
+| `--clock-align-lead-us` | 200000 | 校准结束后为 Host 交换结果和入队预留的时间，范围 1000–9000000 μs |
 | `--fp32` | 关闭 | 开启 FP32 输出，否则输出 BF16 |
 | `--rms` | 关闭 | 开启 RMSNorm，权重为 1、epsilon 为 1e-5 |
 | `--timeout` | 180 | 本机启动总期限（秒），同时传给 Host 有界 collective |
@@ -109,6 +112,25 @@ RankReady、CEnd 和 Abort。非 RMS 输出要求精确一致；RMS 的 FP32 相
 必须两端都通过，不能把一台的八个进程通过当成十六卡通过。** 日志目录包含
 `launch.json`、每个 `rank_*.log` 和 `result.json`。发生失败或超时时，启动器结束
 自己创建的进程组并返回非零；所有机器均退出后再处理失败轮次和重新启动。
+
+## 正式测量前的单次时钟对齐
+
+普通版和 trace 版使用相同规则。以 EP16、BS256 的 10 轮预热和 50 轮正式测量为例，两端分别设置自己的 `--node-rank`。
+
+```bash
+python3 tests/megamoe_pooled/run_combine_distributed.py \
+  --nnodes 2 --node-rank 0 --master-addr 192.0.2.10 \
+  --tokens 256 --topk 6 --hidden 5120 --aivs 16 \
+  --iterations 60 --warmup 10 --clock-align 1 --timeout 600
+```
+
+1. epoch 1–10 正常预热。所有轮次仍执行原有 Host 会合、快照准备和结果校验。
+2. epoch 11 启动前，在快照上传及 Host 会合后，所有 rank 各用一个 AIV 运行 `pooled_clock_sample`。按仓库四时间戳协议与 rank 0 交换，先丢弃 8 个校准样本，再从 64 个样本中选有效 RTT 最小的一组。有效样本须至少 48 个且最后一组完整。校准只估算时钟偏移，不改硬件时钟。
+3. 用 rank 0 最后采样时间加预留时间并向上取整到毫秒，换算为各卡本地截止时刻。在同一 stream 连续提交 `pooled_clock_release` 和 Combine。若有卡进入放行算子过晚或未等到截止时刻，则整组报错。epoch 12–60 不再校准或定时放行，后续 Host 调度仍可能产生偏差。
+
+启用时在每卡 workspace 之后独立预留 `128 × world` 字节对齐邮箱。rank 0 与每个 rank 之间须有双向可写的 TileXR IPC 映射。映射或空间不足会报错。仅有 URMA 注册地址时可显式使用 `--clock-align 0`，需在结果中标注。两端须重新构建 Host 和设备入口。
+
+每 rank 只输出一次 `COMBINE_CLOCK`，记录共同目标、偏移、最小 RTT 的半宽和组内放行时间差，单位为设备 tick。换算为参考时钟时用 `本地 tick + offset`。`COMBINE_HOST` 每轮记录本机 steady_clock 的会合返回、提交前后时间，不能跨机直接相减。msprof 只统计对应的 `pooled_combine_snapshot` 或 `pooled_combine_snapshot_trace`，先按名称筛选，再丢弃预热轮。两个时钟算子均不计入 Combine Task Duration。
 
 ## 通信、容量和覆盖边界
 
@@ -162,11 +184,11 @@ COMBINE_TRACE=1 bash tests/megamoe_pooled/run_combine_distributed.sh build
 python3 tests/megamoe_pooled/run_combine_distributed.py \
   --build-dir .build/pooled_combine_trace \
   --nnodes 2 --node-rank 0 --master-addr 192.0.2.10 \
-  --tokens 256 --topk 6 --hidden 5120 --aivs 16 --iterations 13
+  --tokens 256 --topk 6 --hidden 5120 --aivs 16 --iterations 53 --warmup 3 --timeout 600
 ```
 
 另一端同时启动并设置 `--node-rank 1`。诊断入口使用原 Engine、DeviceIO 和队列，
-增加独立输出参数，每 AIV 在独立的 384 B 槽内直接记录事件，退休时写汇总，
+增加独立输出参数，每 AIV 在独立的 512 B 槽内直接记录事件，退休时写汇总，
 不参与跨核或跨 rank 同步。
 Host 保留原正确性检查，另验记录身份、阶段顺序及发送行数/归约 token 数，输出
 `COMBINE_TRACE` JSON 行。计数器为 `asc_get_system_cycle` 原始值；换算前须确认
@@ -201,6 +223,17 @@ Reduce、ReduceDone、S0 发布 CEnd、退出。`work` 依次累计发送提交�
 | `nonempty_drains` | MTE 实际有搬运需要排空的次数 |
 | `last_data_wqe_tick`、`last_data_cqe_tick`、`last_ack_tick` | 最后一次数据门铃提交、最后一次观测到数据 CQE 回收、最后一次发布 SendDone。未发生的事件留 0 |
 | 顶层 `ready_submit_ticks` | 由每个 Send 核导出其负责的目标 rank 到本地提交 tick 的映射。URMA 记录入队成功，MTE 与自环记录写入调用返回。跨卡可读性仍由传输完成条件保证 |
+
+**D4 明细**　第四个 128 B 对应 `diagnostics`。前三个区域的偏移保持不变。
+
+| 字段 | 定义 |
+|---|---|
+| `config_loaded_tick`、`io_built_tick`、`peers_done_tick` | 入口配置读取和分支选择完成、IO 构造完成、peer 初始化完成 |
+| `first_poll_tick`、`last_poll_tick` | DataDone 前首次、末次实际尝试读数据 CQE 的轮询批次起点，未尝试时为 0 |
+| `inner_polls`、`inner_cqes` | 发送循环内 C6 的尝试和回收数，已计入总 CQ 计数。其耗时同时包含在槽位扫描和队列 service 中 |
+| 顶层 `ready_observed_ticks` | 每个 Reduce 核按发送 rank 排列的首次命中时间。每 AIV 在 ReadyStamp 之后占 `8 × align_up(world,16)` 字节，纯 Send 核输出空数组 |
+
+校准成功后，rank 0 在每个正式轮次输出 `COMBINE_START`，复用原校验会合汇总各 rank 最早的 AIV 入口 tick。`entry_skew_ticks` 是各卡入口校正后的最大值减最小值，受校准误差和后续时钟漂移影响。它和放行算子的 `release_skew` 分别反映实际入口与放行偏差。
 
 长尾分析按同一 trace 采样的 rank 和 epoch 对齐 msprof 及 JSON。选取该轮最慢 rank，在其本地时间轴比较数据提交、CQ 回收、SendDone、逐目标 Ready 提交和 Reduce 开始时间。跨卡时钟未校准时不得相减。普通版和 trace 分开运行，即使 epoch 编号相同也无法一一对应慢轮。
 

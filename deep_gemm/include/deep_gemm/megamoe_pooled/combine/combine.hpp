@@ -5,6 +5,7 @@
 // initializes private state and completes writable/retired rank handshakes.
 #include <deep_gemm/megamoe_pooled/combine/engine.hpp>
 #include <deep_gemm/megamoe_pooled/combine/channels.hpp>
+#include <deep_gemm/megamoe_pooled/combine/stop.hpp>
 #ifdef __CCE__
 #include <deep_gemm/megamoe_pooled/combine/reduce.hpp>
 
@@ -14,6 +15,7 @@ struct DeviceIO {
     const RunConfig& run;
     uint32_t id;
     PrivateLayout p;
+    StopSignals<DeviceMemOps> stop;
     PeerChannels<DeviceMemOps> peer_channels;
     Queue data{0u}, control{2048u};
     MteRowOps mte_ops;
@@ -26,7 +28,7 @@ struct DeviceIO {
 
     __aicore__ DeviceIO(const RunConfig& r, uint32_t worker, uint32_t size)
         : run(r), id(worker), p(private_layout(r.shape.num_block_slots, size, r.shape.num_ranks)),
-          peer_channels(r, worker, p), mte_ops(r.shape.hidden, r.shape.num_ranks), mte(mte_ops),
+          stop(r), peer_channels(r, worker, p), mte_ops(r.shape.hidden, r.shape.num_ranks), mte(mte_ops),
           async_mte(size > 1u), reducer(r) {}
 
     __aicore__ static bool is_mte(uint32_t backend) {
@@ -71,9 +73,9 @@ struct DeviceIO {
     __aicore__ uint32_t private_load(uint64_t index) const { return load(run.regions.c_private_progress, index); }
     __aicore__ void private_store(uint64_t index, uint32_t value) { store(run.regions.c_private_progress, index, value); }
     __aicore__ uint32_t nblocks() const { return load(run.regions.nblocks); }
-    __aicore__ bool stopped(StopSite = StopSite::step) const { return poll_any_stop(run); }
+    __aicore__ bool stopped(StopSite = StopSite::step) const { return stop.full(); }
     __aicore__ bool local_stopped(bool = false) const {
-        return DeviceMemOps::load32(signal_ptr(run.workspace_base, run.regions.local_stop)) == run.epoch;
+        return stop.local_only();
     }
     __aicore__ void begin_slot() {}
     __aicore__ void end_slot() {}
@@ -137,10 +139,12 @@ struct DeviceIO {
         publish_pool_error(run, PoolId::kC, static_cast<ErrorCode>(e.code),
             static_cast<ObjectKind>(e.object_kind), e.object_id, e.expected, e.observed);
     }
+    __aicore__ uint32_t poll_data() { return poll_completions(data); }
+    __aicore__ void flush_ready() { data.flush(); }
     __aicore__ uint32_t service() {
         data.flush();
         control.flush();
-        const uint32_t polls = poll_completions(data);
+        const uint32_t polls = poll_data();
         return polls + poll_completions(control);
     }
     __aicore__ uint32_t transport_error() const {

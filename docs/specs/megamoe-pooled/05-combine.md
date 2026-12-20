@@ -205,6 +205,8 @@ end    = begin + q + (1 if i < rem else 0)
 
 **停止检查**　调度入口完整检查本轮 LocalStop、池 Abort 及 PeerAbort。每段开始和背压恢复时从下一行重新计数，第 0、8、16… 行执行完整检查，其余行检查 LocalStop。空槽探测不再逐槽重复完整检查。SendDone、Free、DataDone、RankReady、NotifyDone 及 CEnd 发布前保留完整检查。停止后禁止继续发布成功信号，已发操作仍须排空或由 Host 隔离。
 
+**S2 停止信号读取**　每核初始化时只保存三个 GM 基址、rank 数和 epoch。完整检查每次重新读取信号，每组先发起四个相互独立的标量读再判断。EP8、16、32 采用固定循环边界，其余规模按四个一组加尾项处理。EP16 正常路径仍读 1 个 LocalStop、5 个池 Abort 和 16 个 PeerAbort，优化目标是地址计算和分支开销。检查点及成功发布条件保持不变。
+
 ### 4.2 Z 的读取与目的地址
 
 1. `PlanReady` 允许准备安全的元数据快照。routed 行检查 `src_rank<R`、`token<Tmax`、`topk_pos<P` 和返回地址。本地来源可进一步按 `T[r]` 检查。远端 token 不受计算卡本地 token 数限制。shared 行检查本地来源、`token<T[r]` 和 `kNone` 标记。
@@ -275,7 +277,9 @@ end    = begin + q + (1 if i < rem else 0)
 
 **C2 满批提交**　第 16 条 WQE 填好后立即给批末设置有序完成标记、搬入 SQ 并敲门铃。余量不足时提交已有批次，未满的尾批最迟在下一次 service 提交，无需等下一块。按后端约定检查 CQE 的成功状态和覆盖范围。若批末完成不能覆盖前序请求，逐项取得完成证据。跨队尾回绕保留逻辑序号，不能仅比较环形下标。CQ 等待期间仍处理其他队列、槽位和异常。
 
-每次调度分别为数据 CQ 和 Abort CQ 提供最多 8 个 CQE 的回收额度。逐项确认成功后更新完成序号和队尾，队列为空、下一项未就绪或发生错误时立即结束该队列的本次轮询。WQE 提交批量保持 16 条。
+每次外层调度分别为数据 CQ 和 Abort CQ 提供最多 8 个 CQE 的回收额度。逐项确认成功后更新完成序号和队尾，队列为空、下一项未就绪或发生错误时立即结束该队列的本次轮询。WQE 提交批量保持 16 条。
+
+**C6 发送中回收**　每核每提交 4 个逻辑块且存在待回收块时，额外尝试读取最多 8 个数据 CQE，只查询已提交的 WQE，保留未满的尾批。按原有完成序号从队首推进 SendDone，逐项复查停止信号。队列错误或停止立即结束本次发送。16 项待回收容量和外层 Abort 预算保持不变。
 
 **已确认的 URMA 契约**　采用现用 TileXR ordered-completion / SQ frontier 语义：覆盖目标提交边界的成功 PollCQ 证明此前对应数据对目的端 AIV 可读，同时解除相应 Z 源引用。实现使用相同 CQE owner、状态和 entryIdx 语义进行有界增量回收，不能把尚未出现的 CQE 当成功，或用任意一个 CQE 代表整卡完成。各核取得自身完成证明后才参与 DataDone 汇合。替换通信后端时须重新落实该契约；CPU 模型不构成网络硬件证明。
 
@@ -297,6 +301,8 @@ end    = begin + q + (1 if i < rem else 0)
 例如 EP64、`Nsend=8`、发送卡为 Rank 0 时，S0 负责 0、8、16、…、56，其中 0 为自环。S3 负责 3、11、19、…、59。即使只有 S0、S1 向 Rank 3 写过数据，仍由 S3 向 Rank 3 的 `RankReady[0]` 写一次。全卡共 63 次远端通知和 1 次本地发布。零路由卡对、`nblocks=0` 和 `T=0` 的卡同样参与。
 
 `DataDone` 与 `NotifyDone` 使用不同槽，避免快核完成通知后覆盖慢核尚未读到的状态。8 个 Send 核合计占 2 KiB。两组信号只写本地，不产生额外的远端握手。
+
+**N1 通知批次**　Send 核首次观察到全部 DataDone 后记住本轮汇合结果。每次调度最多处理 4 个归属自己的目标，逐目标检查停止状态。成功才推进游标，遇背压提交已成功的前缀，下一次从首个未发送目标恢复。全部目标已提交、通信排空且无错误或停止后发布 NotifyDone。EP16、8 Send 时每核负责两个目标，无背压时可一次提交两条通知。每个发送 rank 对每个目标仍只发布一次 RankReady。
 
 ## 5. Reduce 详细设计
 
@@ -422,7 +428,7 @@ C 的本地 GM 信号沿用 [sync.hpp](../../../deep_gemm/include/deep_gemm/mega
 
 **超时判定**　S0 负责最终汇合超时。其余 Send 核在 NotifyDone 和所属槽位的最终 Free 均完成后、Reduce 核在 ReduceDone 后，只等待本轮 CEnd 或停止信号。此时若到达超时边界，先复查 CEnd，未观察到完成则继续有界等待，不再写入私有超时错误。尚有本核任务的 AIV 仍负责上报超时。
 
-**异常退出**　所有等待点调用 `poll_any_stop(run)` 检查本轮 `local_stop`、各池 Abort 和 PeerAbort。检测到参数或路由非法、容量不足、代次错误、传输失败或超时时，发现核立即停止新提交并上报首错候选。建议每核独写私有错误记录，S0 持续轮询，唯一调用 `publish_pool_error(run, PoolId::kC, …)`，按 MM-005 保留首错，先写 `Error[4]` 再发 `Abort[4]=epoch`。停止状态下继续推进控制通知与在途访问的排空或安全取消，禁止补发成功的 Ready、Free、CEnd。无法证明排空时由 Host 隔离 workspace，本轮 Y 作废。
+**异常退出**　等待点使用与 `poll_any_stop(run)` 同语义的 `StopSignals::full()` 检查本轮 `local_stop`、各池 Abort 和 PeerAbort。检测到参数或路由非法、容量不足、代次错误、传输失败或超时时，发现核立即停止新提交并上报首错候选。建议每核独写私有错误记录，S0 持续轮询，唯一调用 `publish_pool_error(run, PoolId::kC, …)`，按 MM-005 保留首错，先写 `Error[4]` 再发 `Abort[4]=epoch`。停止状态下继续推进控制通知与在途访问的排空或安全取消，禁止补发成功的 Ready、Free、CEnd。无法证明排空时由 Host 隔离 workspace，本轮 Y 作废。
 
 | 异常出现时段 | 跨卡处理责任 |
 |---|---|
@@ -524,6 +530,10 @@ Z 直发的价值取决于减少的复制与增加的源区占用时间。对比
 2. 准备 `comm_channels_ptr` 和 `num_comm_channels`，调用公共 `validate_run_config`。另核对 C 配置实际需要的每核数据队列、所有目标的通知地址、源注册范围、返回区容量和 UB 片宽。现有入口的通用边界校验不能代替这些检查。
 3. 按 6.4 完成握手。公共入口通过 `dispatch_pooled_kernel` 将分配给 C 的 AIV 交给 `run_combine_pool`。联调时可由 Mock 提供其他池的 GM 载荷和信号，布局和发布顺序与真实上游一致。
 4. 成功时核对 CEnd、每槽最终 Free 值、Y 和保护区。失败时保留 Error、停止传播路径及在途状态。仅在全局退休后复用 workspace。
+
+**I1 独立入口**　普通和 trace 快照入口用单次 MTE2 把 `sizeof(RunConfig)` 字节从 GM 读入 UB 偏移 4096 的临时区，按 64 位字复制到核内结构。只对齐 UB 行距，GM 读取长度等于实际结构大小。用事件 7 完成 MTE2→S 和 S→MTE2 交接，建 IO 前结束临时区访问。仅影响独立测试入口，公共入口仍接收核内常量引用。
+
+**D4 诊断与对齐**　独立测试在预热结束、首次正式启动前校准并放行一次。之后 trace 在既有校验会合汇总逐轮入口偏差，配合初始化分段、CQ 轮询和逐源 RankReady 命中时间定位慢轮。普通版计时只取 Combine kernel。配置与输出字段见[多机测试说明](../../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md)。
 
 ### 9.2 最小输入与参考结果
 

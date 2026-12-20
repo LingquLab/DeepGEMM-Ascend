@@ -1,5 +1,16 @@
 # Combine v2 implementation and validation
 
+## 2026-12-20 单次时钟对齐和 S2、I1、C6、N1、D4
+
+本轮基于 `bed02c9`。下方 `072162a` 及更早的 EP16 结果均来自旧版本。本机没有 CANN 和 NPU，本轮没有 A5 编译、设备正确性、时钟误差或性能实测结果。
+
+- `run_combine.sh cpu` 和 `sanitize` 通过，覆盖公共 ABI、逐项注入 LocalStop、五个池 Abort 和所有 PeerAbort、空任务、尾块和多代复用。Stop 规模为 1、3、8、16、17、32、64、256 rank。使用 TileXR `f7508411` 头文件和单测桩对照 WQE。
+- 立即和延迟 CQ 回放均通过。构造用例中提前回收时待确认块峰值为 4，延迟时可达 16。N1 在目标 2 注入背压，先提交前两个目标，恢复后 8 个目标各收到一次通知。这里的队列深度来自 CPU 模型。
+- `run_combine_distributed.sh cpu` 和 `sanitize` 通过，含 2、16 rank 原子邮箱回放，运行两个时钟入口的 CPU 模拟，验证正负偏移、采样完整性、按时和过期放行。5 项 Python 启动器测试通过。60 轮、10 轮预热时只在 epoch 11 执行对齐，关闭后执行 0 次。
+- 普通与 trace 的 Host、快照入口以 C++ 替身做语法检查。替身不能验证设备地址空间、I1 的 MTE2 事件顺序、跨机可见性或 ACL 加载多个内核。
+
+实机复测按[独立多机测试说明](../../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md)重新构建两端。对比同机同 Shape 的普通版逐轮最慢 rank，另采 trace，检查 `COMBINE_CLOCK` 每 rank 一条和 `COMBINE_START` 每个正式 epoch 一条。先区分入口偏差和核内耗时，再按初始化、Stop、发送中 CQ 回收和逐源 Ready 分析尾部。时钟对齐仅改变首次正式启动条件，后续轮次的 Host 提交抖动和时钟漂移仍需观察。
+
 ## Implementation boundary
 
 Target: Ascend A5, repository C API / SIMD model, CANN 9.3.0 `dav-3510` direct

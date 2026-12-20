@@ -45,8 +45,22 @@ class LauncherTest(unittest.TestCase):
         default = self.invoke("--dry-run")
         self.assertEqual(json.loads(default.stdout)["master_addr"], "127.0.0.1")
 
+    def test_clock_at_measurement_boundary(self):
+        result = self.invoke("--dry-run", "--iterations", 60, "--warmup", 10,
+                             "--clock-align", 1, "--clock-align-lead-us", 50000)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for item in json.loads(result.stdout)["processes"]:
+            command = item["argv"]
+            for name, value in (("--iterations", 60), ("--warmup", 10),
+                                ("--clock-align", 1), ("--clock-align-lead-us", 50000)):
+                self.assertEqual(command[command.index(name) + 1], str(value))
+        disabled = self.invoke("--dry-run", "--clock-align", 0)
+        self.assertEqual(json.loads(disabled.stdout)["clock_align"], 0)
+
     def test_invalid_configuration(self):
-        for arguments in (("--nnodes", "0"), ("--nnodes", "33"), ("--node-rank", "-1"),
+        for arguments in (("--warmup", "-1"), ("--warmup", "2"), ("--clock-align", "2"),
+                          ("--clock-align-lead-us", "999"), ("--clock-align-lead-us", "9000001"),
+                          ("--nnodes", "0"), ("--nnodes", "33"), ("--node-rank", "-1"),
                           ("--node-rank", "1"), ("--nnodes", "2"),
                           ("--nnodes", "2", "--master-addr", "127.0.0.1"),
                           ("--master-addr", "0.0.0.0"), ("--master-addr", "::1"),

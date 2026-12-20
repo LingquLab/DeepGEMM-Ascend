@@ -4,6 +4,7 @@
 #include <deep_gemm/megamoe_pooled/combine/engine.hpp>
 #include <deep_gemm/megamoe_pooled/combine/channels.hpp>
 #include <deep_gemm/megamoe_pooled/combine/mte.hpp>
+#include <deep_gemm/megamoe_pooled/combine/stop.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -141,7 +142,11 @@ struct IO {
     ErrorRecord error(uint32_t worker) const;
     void record_error(const ErrorRecord& e);
     void publish_error(const ErrorRecord& e);
+    uint32_t data_polls = 0, ready_flushes = 0, stall_peer = kNone;
     void service() { ++services; }
+    bool fast_cq = false;
+    void poll_data();
+    void flush_ready() { ++ready_flushes; }
     uint32_t transport_error() const { return fault; }
     bool completed(uint64_t goal) const { return retired >= goal; }
     bool drained() const { return mte.idle() && issued == retired && !pending_control && !fault; }
@@ -357,11 +362,24 @@ struct World {
 
 IO::IO(World& w, Rank& r, uint32_t worker)
     : world(w), rank(r), run(r.run), id(worker), mte_ops(run), mte(mte_ops) {}
+struct CpuStopOps {
+    static uint32_t load32(const uint32_t* p) { return *p; }
+};
 bool IO::stopped(c::StopSite) const {
-    if (load(run.regions.local_stop) == run.epoch) return true;
-    for (uint32_t p = 0; p < kNumPools; ++p) if (load(run.regions.abort_slots, p) == run.epoch) return true;
-    for (uint32_t r = 0; r < run.shape.num_ranks; ++r) if (load(run.regions.peer_abort, r) == run.epoch) return true;
-    return false;
+    const bool stopped = c::StopSignals<CpuStopOps>(run).full();
+    REQUIRE(stopped == any_abort_active<CpuStopOps>(run));
+    return stopped;
+}
+void IO::poll_data() {
+    ++data_polls;
+    if (!fast_cq) return;
+    for (auto it = world.packets.begin(); it != world.packets.end();) {
+        if (it->owner != this || it->kind != 0) { ++it; continue; }
+        REQUIRE(it->sequence == retired + 1u);
+        std::memcpy(it->destination, it->source, it->bytes);
+        ++retired;
+        it = world.packets.erase(it);
+    }
 }
 ErrorRecord IO::error(uint32_t worker) const { return rank.errors[worker]; }
 void IO::record_error(const ErrorRecord& e) { if (!rank.errors[id].epoch) rank.errors[id] = e; }
@@ -397,6 +415,7 @@ bool IO::send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t&
     return true;
 }
 bool IO::notify(uint32_t peer, bool abort) {
+    if (!abort && peer == stall_peer) { stall_peer = kNone; return false; }
     auto& dst = world.ranks[peer]->run;
     auto* target = signal_ptr(dst.workspace_base, abort ? dst.regions.peer_abort : dst.regions.c_return_ctrl, run.shape.rank);
     if (peer == run.shape.rank) *target = run.epoch;
@@ -595,7 +614,7 @@ static void test_push_resume() {
     REQUIRE(!empty.writes && !empty.row_batches && empty.submitted == 1 && empty.private_load(1) == 1);
 }
 
-static void test_rotating_probes_and_retirement() {
+static void test_rotating_probes_and_retirement(bool fast_cq) {
     // Keep the preferred slot blocked and expose only a slot beyond the first
     // two lookahead windows. Split real routes to force ring reuse afterwards.
     constexpr uint32_t slots = 20;
@@ -610,6 +629,7 @@ static void test_rotating_probes_and_retirement() {
     auto& io = *rank.adapters[0];
     auto& engine = *rank.engines[0];
     io.queue_capacity = 32;
+    io.fast_cq = fast_cq;
     world.hold_gdone = 1;
     for (uint32_t step = 0; step < 2 * slots; ++step) world.progress();
     REQUIRE(rank.published == slots && !io.issued);
@@ -619,13 +639,47 @@ static void test_rotating_probes_and_retirement() {
     REQUIRE(!io.private_load(9) && !io.load(rank.run.regions.block_free, 9));
     for (unsigned s = 0; s < slots; ++s) io.store(rank.run.regions.g_done, s, 1);
     for (unsigned step = 0; step < 8; ++step) engine.step();
-    REQUIRE(io.issued == c::kPendingBlocks && io.peak_pending == c::kPendingBlocks);
-    REQUIRE(!io.retired && !engine.data_done && !io.notifications);
-    for (unsigned s = 0; s < slots; ++s)
-        REQUIRE(!io.private_load(s) && !io.load(rank.run.regions.block_free, s));
+    REQUIRE(io.data_polls && !engine.data_done && !io.notifications);
+    if (fast_cq) {
+        REQUIRE(io.retired == slots && io.peak_pending == c::kPollEveryBlocks);
+        REQUIRE(io.data_polls == slots / c::kPollEveryBlocks);
+    } else {
+        REQUIRE(io.issued == c::kPendingBlocks && io.peak_pending == c::kPendingBlocks);
+        REQUIRE(!io.retired);
+        for (unsigned s = 0; s < slots; ++s)
+            REQUIRE(!io.private_load(s) && !io.load(rank.run.regions.block_free, s));
+    }
     world.hold_gdone = kNone;
     world.finish(); world.verify();
     REQUIRE(io.submitted == rows.size() && io.writes == rows.size() && !engine.pending_count);
+}
+
+static void test_stop_and_notify() {
+    for (uint32_t n : {1u, 3u, 8u, 16u, 17u, 32u, 64u, 256u}) {
+        Rank rank({n, 0, n, 0, 0, 1, 1, 1024, 512, 1, 0}, 2, false, false);
+        const auto& r = rank.run;
+        c::StopSignals<CpuStopOps> signals(r);
+        auto inject = [&](const RegionEntry& region, uint32_t index) {
+            auto* word = signal_ptr(r.workspace_base, region, index);
+            *word = r.epoch + 1;
+            REQUIRE(!signals.full());
+            *word = r.epoch;
+            REQUIRE(signals.full() && any_abort_active<CpuStopOps>(r));
+            *word = 0;
+        };
+        inject(r.regions.local_stop, 0);
+        for (uint32_t i = 0; i < kNumPools; ++i) inject(r.regions.abort_slots, i);
+        for (uint32_t i = 0; i < n; ++i) inject(r.regions.peer_abort, i);
+    }
+    World world(8, 0, 1, 0, 1, 2);
+    auto& rank = *world.ranks[0];
+    auto& io = *rank.adapters[0];
+    io.stall_peer = 2;
+    world.progress();
+    REQUIRE(io.notifications == 2 && io.ready_flushes == 1 && rank.engines[0]->next_peer == 2);
+    REQUIRE(rank.engines[0]->all_data_done && !rank.engines[0]->notified);
+    world.finish(); world.verify();
+    REQUIRE(io.notifications == 8 && io.ready_flushes >= 2 && io.issued == io.retired);
 }
 
 static void test_cq_budget() {
@@ -1256,7 +1310,10 @@ int main() {
     test_mixed_mte_and_exit_paths(); std::puts("PASS mixed MTE/URMA rows, backpressure, invalid row and stop during drain");
     test_stop_interval(); std::puts("PASS local/peer/pool stop cadence and unsent suffix after backpressure");
     test_push_resume(); std::puts("PASS PushState resumes, CQ-only retry and empty owners");
-    test_rotating_probes_and_retirement(); std::puts("PASS lookahead, pending queue capacity, delayed CQ and slot reuse");
+    test_rotating_probes_and_retirement(false);
+    test_rotating_probes_and_retirement(true);
+    std::puts("PASS lookahead, early and delayed CQ, pending capacity and slot reuse");
+    test_stop_and_notify(); std::puts("PASS all Stop words, non-aligned rank counts and Ready burst retry");
     test_cq_budget(); std::puts("PASS bounded CQ progress and independent control budget");
     test_reduce_batches(); std::puts("PASS Reduce readiness, 4 and 8 token batches, tails and stop");
     test_quiescent_send(); std::puts("PASS quiescent Send, final Free coordination, single-AIV Reduce and Abort");

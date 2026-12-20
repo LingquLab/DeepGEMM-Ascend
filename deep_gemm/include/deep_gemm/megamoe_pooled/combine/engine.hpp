@@ -11,6 +11,8 @@ inline constexpr uint32_t kReduceTokensPerStep = 8u;
 inline constexpr uint32_t kSingleAivTokensPerStep = 4u;
 inline constexpr uint32_t kPendingBlocks = 16u;
 inline constexpr uint32_t kLookahead = 4u;
+inline constexpr uint32_t kPollEveryBlocks = 4u;
+inline constexpr uint32_t kNotifyBurst = 4u;
 enum class StopSite { step, segment, ack, free_slot, notify, reduce, finish };
 
 struct CombinePushState {
@@ -38,7 +40,7 @@ struct Engine {
     uint32_t next_block = 0, high_water = 0, submitted = 0, probe_offset = 1;
     uint32_t release_cursor = 0;
     uint32_t hits[(kMaxRanks + 31u) / 32u]{};
-    bool data_done = false, notified = false, releases_done = false;
+    bool data_done = false, all_data_done = false, notified = false, releases_done = false;
     bool reduce_ready = false, reduced = false, failed = false;
 
     __aicore__ Engine(IO& adapter, uint32_t local_id, uint32_t pool_size)
@@ -165,7 +167,8 @@ struct Engine {
         push = {block.b, segment.begin, segment.end, block.kind, 0u, true};
     }
 
-    __aicore__ void transfer() {
+    // False ends this burst on backpressure, a stop indication or an error.
+    __aicore__ bool transfer() {
         const auto& shape = io.run.shape;
         auto& task = push;
         const uint32_t s = block_slot(task.block, shape.num_block_slots);
@@ -198,10 +201,10 @@ struct Engine {
         io.drain_mte();
         if (io.transport_error())
             fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
-        if (failed || task.next != task.end) return;
+        if (failed || task.next != task.end) return false;
         const uint32_t b = task.block;
         if (io.completed(task.completion)) {
-            if (!acknowledge(b)) return;
+            if (!acknowledge(b)) return false;
         } else {
             pending[(head + pending_count) % kPendingBlocks] = {task.completion, b};
             ++pending_count;
@@ -211,6 +214,17 @@ struct Engine {
         if (b >= high_water) high_water = b + 1u;
         if (b == next_block) ++next_block;
         task.active = false;
+        // Inspect only committed data. Preserve any partial WQE batch and
+        // leave the independent Abort budget to the outer service loop.
+        if (pending_count && submitted % kPollEveryBlocks == 0u) {
+            io.poll_data();
+            if (io.transport_error()) {
+                fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
+                return false;
+            }
+            return retire();
+        }
+        return true;
     }
 
     __aicore__ void advance_push() {
@@ -229,9 +243,9 @@ struct Engine {
             const uint32_t before = next_block;
             io.begin_slot();
             if (!push.active) probe(block_slot(next_block, slots), true);
-            if (push.active) transfer();
+            const bool proceed = !push.active || transfer();
             io.end_slot();
-            if (failed || push.active) return;
+            if (failed || !proceed) return;
             if (before != next_block) { probe_offset = 1u; continue; }
             // Rotate over every other slot even if the preferred block is
             // indefinitely delayed. A probe can only claim ack+1 in that slot.
@@ -241,9 +255,9 @@ struct Engine {
                 if (++probe_offset == slots) probe_offset = 1u;
                 io.begin_slot();
                 probe(s, false);
-                if (push.active) transfer();
+                const bool bypass_ok = !push.active || transfer();
                 io.end_slot();
-                if (push.active) return;
+                if (!bypass_ok) return;
             }
             return;
         }
@@ -259,9 +273,9 @@ struct Engine {
     }
 
     __aicore__ void send_finish() {
-        if (io.load(io.run.regions.d_end) != io.run.epoch) return;
-        const uint32_t blocks = io.nblocks();
         if (!data_done) {
+            if (io.load(io.run.regions.d_end) != io.run.epoch) return;
+            const uint32_t blocks = io.nblocks();
             // Exactly one submission per (slot,generation). All submitted
             // block IDs must be in [0,blocks) before using the count as proof.
             if (high_water > blocks || (push.active && push.block >= blocks)) {
@@ -273,10 +287,18 @@ struct Engine {
             io.private_store(p.data_done + id, io.run.epoch);
             data_done = true;
         }
-        if (!all_private(p.data_done, g.send) || io.stopped(StopSite::notify)) return;
-        if (next_peer < io.run.shape.num_ranks) {
-            if (io.notify(next_peer, false)) next_peer += g.send;
-        } else if (!notified && io.drained()) {
+        if (!all_data_done) {
+            if (!all_private(p.data_done, g.send)) return;
+            all_data_done = true;
+        }
+        const uint32_t first = next_peer;
+        for (uint32_t n = 0; n < kNotifyBurst && next_peer < io.run.shape.num_ranks; ++n) {
+            if (io.stopped(StopSite::notify) || !io.notify(next_peer, false)) break;
+            next_peer += g.send;
+        }
+        if (first != next_peer) io.flush_ready();
+        if (next_peer >= io.run.shape.num_ranks && !notified && io.drained() &&
+            !io.transport_error() && !io.stopped(StopSite::notify)) {
             io.private_store(p.notify_done + id, io.run.epoch);
             notified = true;
         }

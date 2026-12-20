@@ -16,6 +16,9 @@ case "$mode" in
         "${CXX:-g++}" "${flags[@]}" -Ideep_gemm/include \
             tests/megamoe_pooled/test_combine_distributed.cpp -o "$check_dir/fixtures"
         "$check_dir/fixtures"
+        "${CXX:-g++}" "${flags[@]}" -pthread -Ideep_gemm/include \
+            tests/megamoe_pooled/test_combine_clock.cpp -o "$check_dir/clock"
+        "$check_dir/clock"
         if [[ "$mode" == cpu ]]; then
             python3 -m unittest discover -s tests/megamoe_pooled -p test_combine_launcher.py -v
         fi
@@ -50,8 +53,10 @@ if [[ ${COMBINE_TRACE:-0} == 1 ]]; then
 fi
 CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$sdk/bin/bisheng" "${kernel_flags[@]}" \
     -c tests/megamoe_pooled/combine_snapshot.asc -o "$build_dir/combine.rel.o"
+CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$sdk/bin/bisheng" "${kernel_flags[@]}" \
+    -c tests/megamoe_pooled/combine_clock.asc -o "$build_dir/clock.rel.o"
 "$sdk/bin/ld.lld" -m aicorelinux -Ttext 0 --no-mmap-output-file \
-    "$build_dir/combine.rel.o" -o "$build_dir/combine.o"
+    "$build_dir/combine.rel.o" "$build_dir/clock.rel.o" -o "$build_dir/combine.o"
 "${CXX:-g++}" "${host_flags[@]}" tests/megamoe_pooled/combine_distributed_host.cpp \
     -L"$tilexr_library" -ltile-comm -L"$sdk/lib64" -lascendcl -ldl \
     -Wl,-rpath,"$tilexr_library" -Wl,-rpath,"$sdk/lib64" \

@@ -6,6 +6,12 @@
 新一轮仍须核对最新 RESULT、保存回执和
 占用状态，不从历史成功推断设备仍空闲或新任务已经结束。
 
+## bed02c9 之后的新入口
+
+以下固定 `072162a` 的脚本用于复现历史测试。新入口须重新构建普通版和 trace 版的 Host 与设备二进制，trace 改为每 AIV 512 B，增加按发送 rank 记录的 Ready 命中时间。普通版传 `--iterations 60 --warmup 10`，trace 建议传 `--iterations 53 --warmup 3`。启动器的 `--warmup` 默认 0，若只在离线分析中丢弃预热轮，设备会在第一轮预热前就对齐。
+
+默认仅在首个正式 epoch 前校准并定时放行一次，要求 rank 0 与各卡有双向可写的 IPC 映射。msprof 按 Combine 入口名筛选，去掉两个时钟算子后再按 epoch 丢弃预热。每卡核对一次 `COMBINE_CLOCK`，trace 另核对 rank 0 的逐轮 `COMBINE_START`。详见[测试说明](../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md)。
+
 ## 从哪里开始
 
 1. 阅读当前安装的 `cross-zone-development`、`ascendc-npu-status` 技能；修改

@@ -2,6 +2,7 @@
 // Offline integration checks for distributed fixtures and their error oracle.
 #include "combine_distributed.hpp"
 #include "combine_trace.hpp"
+#include "combine_clock.hpp"
 #include <cstdio>
 #include <set>
 #include <tuple>
@@ -137,6 +138,35 @@ void test_queue_identities() {
     rejected([&] { sq_ids.identify(shared_control); });
 }
 
+void test_clock() {
+    namespace clock = pooled_combine_clock;
+    clock::Samples rows{};
+    rows.fill({100, 160, 162, 122});
+    rows[6] = {200, 254, 257, 211};
+    auto model = clock::estimate(rows);
+    t::require(model.valid && model.offset == 50 && model.error == 4, "minimum RTT");
+    rows[6] = {200, 153, 154, 208};
+    model = clock::estimate(rows);
+    t::require(model.valid && model.offset == -50 && model.error == 4, "negative offset");
+    for (unsigned i = 0; i < 16; ++i) rows[i] = {};
+    t::require(clock::estimate(rows).valid, "75 percent valid samples");
+    rows[16] = {};
+    t::require(!clock::estimate(rows).valid, "invalid sample count");
+    rows[0] = rows[1] = {100, 100, 100, 100};
+    rows.back() = {};
+    t::require(!clock::estimate(rows).valid, "incomplete last sample");
+    t::require(clock::reference(1000001, 200000) == 202000000 &&
+               clock::on_time(12, 21, 20) && !clock::on_time(20, 21, 20) &&
+               !clock::on_time(12, 12, 20), "release gate");
+    t::Options o;
+    o.iterations = 60; o.warmup = 10;
+    for (unsigned i = 0; i < 60; ++i) t::require(o.align_before(i) == (i == 10), "wrong alignment boundary");
+    o.clock_align = 0;
+    t::require(!o.align_before(10), "disabled alignment");
+    o.warmup = 60;
+    rejected([&] { o.validate(); });
+}
+
 void test_trace_record() {
     namespace trace = pooled_combine_trace;
     trace::Record sender{};
@@ -148,6 +178,9 @@ void test_trace_record() {
     sender.ticks[trace::notify_done] = 850;
     sender.ticks[trace::c_end] = 990;
     sender.ticks[trace::exit] = 1000;
+    sender.diagnostics[trace::config_loaded_tick] = 103;
+    sender.diagnostics[trace::io_built_tick] = 105;
+    sender.diagnostics[trace::peers_done_tick] = 108;
     sender.work[trace::send_submit] = 300;
     sender.detail[trace::row_batches] = sender.detail[trace::slot_scan_count] = 12;
     sender.metrics[trace::submitted_blocks] = sender.metrics[trace::stop_ack] = 12;
@@ -156,6 +189,8 @@ void test_trace_record() {
     sender.metrics[trace::last_data_cqe_tick] = 690;
     sender.detail[trace::stop_poll_count] = 48;
     sender.detail[trace::cq_poll_count] = 8;
+    sender.diagnostics[trace::first_poll_tick] = 400;
+    sender.diagnostics[trace::last_poll_tick] = 685;
     t::require(trace::valid(sender, 2, 3, 0, true, false, 16), "valid Send trace rejected");
     t::require(trace::valid_ready(sender, {825}) && !trace::valid_ready(sender, {799}) &&
                !trace::valid_ready(sender, {851}), "Ready timeline bounds");
@@ -178,6 +213,9 @@ void test_trace_record() {
     reducer.ticks[trace::first_reduce] = 800;
     reducer.ticks[trace::reduce_done] = 950;
     reducer.ticks[trace::exit] = 1000;
+    reducer.diagnostics[trace::config_loaded_tick] = 103;
+    reducer.diagnostics[trace::io_built_tick] = 105;
+    reducer.diagnostics[trace::peers_done_tick] = 108;
     reducer.detail[trace::last_rank_ready_tick] = 799;
     reducer.metrics[trace::reduce_local_count] = 32;
     reducer.detail[trace::last_ready_rank] = 16;
@@ -192,7 +230,7 @@ void test_trace_record() {
 }
 
 int main() {
-    test_routes(); test_oracle(); test_queue_identities(); test_trace_record();
+    test_routes(); test_oracle(); test_queue_identities(); test_trace_record(); test_clock();
     t::Options invalid; invalid.nnodes = 33; rejected([&] { invalid.validate(); });
     invalid = {}; invalid.aivs = 62; rejected([&] { invalid.validate(); });
     invalid = {}; invalid.tokens = UINT32_MAX; rejected([&] { invalid.validate(); });

@@ -21,8 +21,17 @@ enum Metric : uint32_t {
     reduce_stop_ticks, reduce_local_count, submitted_blocks, bypass_blocks, peak_pending,
     nonempty_drains, last_data_wqe_tick, last_data_cqe_tick, last_ack_tick, metric_count
 };
+enum Diagnostic : uint32_t {
+    config_loaded_tick, io_built_tick, peers_done_tick, first_poll_tick, last_poll_tick,
+    inner_polls, inner_cqes, diagnostic_count
+};
 struct alignas(128) ReadyStamp { uint64_t tick; };
 #ifndef __CCE__
+inline constexpr const char* diagnostic_names[] = {
+    "config_loaded_tick", "io_built_tick", "peers_done_tick", "first_poll_tick", "last_poll_tick",
+    "inner_polls", "inner_cqes"
+};
+static_assert(sizeof(diagnostic_names) / sizeof(*diagnostic_names) == diagnostic_count);
 inline constexpr const char* metric_names[] = {
     "stop_step", "stop_segment", "stop_ack", "stop_free", "stop_notify", "stop_reduce", "stop_finish",
     "reduce_stop_ticks", "reduce_local_count", "submitted_blocks", "bypass_blocks", "peak_pending",
@@ -43,8 +52,10 @@ struct alignas(128) Record {
     uint32_t epoch, rank, worker, send_rows, reduce_tokens, reserved;
     uint64_t detail[detail_count];
     uint64_t metrics[metric_count];
+    uint64_t diagnostics[diagnostic_count];
 };
-static_assert(offsetof(Record, detail) == 128 && offsetof(Record, metrics) == 256 && sizeof(Record) == 384);
+static_assert(offsetof(Record, detail) == 128 && offsetof(Record, metrics) == 256 &&
+              offsetof(Record, diagnostics) == 384 && sizeof(Record) == 512);
 
 inline bool valid_ready(const Record& r, const ReadyStamp& stamp) {
     return stamp.tick && stamp.tick >= r.ticks[data_done] && stamp.tick <= r.ticks[notify_done];
@@ -69,6 +80,13 @@ inline bool valid(const Record& r, uint32_t epoch, uint32_t rank, uint32_t worke
     if (d[peer_init_ticks] > r.ticks[initialized] - r.ticks[entry] ||
         d[cq_retired_count] > d[cq_poll_count] || d[task_store_count] || d[task_load_count] ||
         d[task_load_store_ticks] || d[row_batches] > d[slot_scan_count]) return false;
+    const auto* z = r.diagnostics;
+    if (z[config_loaded_tick] < r.ticks[entry] || z[io_built_tick] < z[config_loaded_tick] ||
+        z[peers_done_tick] < z[io_built_tick] || z[peers_done_tick] > r.ticks[initialized] ||
+        z[inner_cqes] > z[inner_polls] || z[inner_polls] > d[cq_poll_count] ||
+        z[inner_cqes] > d[cq_retired_count]) return false;
+    if (d[cq_poll_count] && (z[first_poll_tick] < r.ticks[initialized] ||
+        z[last_poll_tick] < z[first_poll_tick] || z[last_poll_tick] > r.ticks[data_done])) return false;
     const auto* m = r.metrics;
     if (m[bypass_blocks] > m[submitted_blocks] || m[peak_pending] > m[submitted_blocks] ||
         m[nonempty_drains] > d[row_batches] || m[stop_ack] != m[submitted_blocks] ||
@@ -104,6 +122,7 @@ struct Observer : c::DeviceIO<Out, RMS> {
     uint64_t slot_start = 0, slot_time = 0, ready_tick = 0;
     uint64_t full_calls = 0, local_calls = 0, batches = 0, scans = 0;
     uint64_t metrics[metric_count]{};
+    uint64_t diagnostics[diagnostic_count]{};
     uint64_t polls = 0, completions = 0;
     uint32_t ready_peer = p::kNone;
     bool sent = false, reducing = false, data_finished = false;
@@ -149,7 +168,13 @@ struct Observer : c::DeviceIO<Out, RMS> {
         if (!data_finished) { slot_time += now() - slot_start; ++scans; }
     }
     __aicore__ void observed_ready(uint32_t peer) {
-        if (workers == 1u || Base::id >= senders) { ready_tick = now(); ready_peer = peer; }
+        if (workers == 1u || Base::id >= senders) {
+            ready_tick = now();
+            ready_peer = peer;
+            const uint32_t ranks = Base::run.shape.num_ranks;
+            auto* matrix = reinterpret_cast<__gm__ uint64_t*>(ready_stamps + ranks);
+            p::DeviceMemOps::store64(matrix + Base::id * ((ranks + 15u) & ~15u) + peer, ready_tick);
+        }
     }
     __aicore__ void prepare_rows(uint32_t s, uint32_t begin, uint32_t end) {
         const auto start = now();
@@ -183,19 +208,36 @@ struct Observer : c::DeviceIO<Out, RMS> {
         if (result) ++send_rows;
         return result;
     }
+    __aicore__ void count_polls(bool inner) {
+        const auto before = Base::data.cq_tail;
+        const auto start = now();
+        const auto attempts = Base::poll_data();
+        if (!attempts) return;
+        const uint32_t retired = Base::data.cq_tail - before;
+        polls += attempts;
+        completions += retired;
+        if (!diagnostics[first_poll_tick]) diagnostics[first_poll_tick] = start;
+        diagnostics[last_poll_tick] = start;
+        if (inner) {
+            diagnostics[inner_polls] += attempts;
+            diagnostics[inner_cqes] += retired;
+        }
+        if (retired) metrics[last_data_cqe_tick] = now();
+    }
+    __aicore__ void poll_data() {
+        const auto start = now();
+        count_polls(true);
+        service_ticks += now() - start;
+    }
     __aicore__ void service() {
         if (Base::id < senders && !data_finished) {
             const auto start = now();
-            const uint32_t before = Base::data.cq_tail + Base::control.cq_tail;
-            const uint32_t staged = Base::data.staged;
-            const uint32_t tail = Base::data.cq_tail;
-            if (staged) {
-                Base::data.flush();
-                metrics[last_data_wqe_tick] = now();
-            }
-            polls += Base::service();
-            if (tail != Base::data.cq_tail) metrics[last_data_cqe_tick] = now();
-            completions += static_cast<uint32_t>(Base::data.cq_tail + Base::control.cq_tail - before);
+            const auto committed = Base::data.committed;
+            Base::data.flush();
+            if (committed != Base::data.committed) metrics[last_data_wqe_tick] = now();
+            Base::control.flush();
+            count_polls(false);
+            c::poll_completions(Base::control);
             service_ticks += now() - start;
         } else Base::service();
     }
@@ -263,6 +305,8 @@ struct Observer : c::DeviceIO<Out, RMS> {
         put(last_ready_rank, ready_peer);
         for (uint32_t i = 0; i < metric_count; ++i)
             p::DeviceMemOps::store64(trace_words + offsetof(Record, metrics) / sizeof(uint64_t) + i, metrics[i]);
+        for (uint32_t i = 0; i < diagnostic_count; ++i)
+            p::DeviceMemOps::store64(trace_words + offsetof(Record, diagnostics) / sizeof(uint64_t) + i, diagnostics[i]);
         p::DeviceMemOps::barrier_ddr();
     }
 };
@@ -272,8 +316,12 @@ __aicore__ inline void run(const p::RunConfig& config, uint32_t id, uint32_t wor
                            __gm__ Record* output, uint64_t entry_tick) {
     // Follow the existing PipelineTimer's flat GM stores. Keep no local
     // over-aligned aggregate whose address crosses observer/engine calls.
+    const auto loaded = p::DeviceMemOps::now_cycle();
     Observer<Out, RMS> io(config, id, workers, output);
+    io.diagnostics[config_loaded_tick] = loaded;
+    io.diagnostics[io_built_tick] = p::DeviceMemOps::now_cycle();
     io.initialize();
+    io.diagnostics[peers_done_tick] = p::DeviceMemOps::now_cycle();
     c::Engine<Observer<Out, RMS>> engine(io, id, workers);
     io.mark(entry, entry_tick);
     io.mark(initialized, p::DeviceMemOps::now_cycle());

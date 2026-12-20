@@ -54,6 +54,8 @@ struct Options {
     uint32_t nnodes = 1, node_rank = 0, local_rank = 0;
     uint32_t master_port = 29600, domain = 0, tokens = 8, topk = 6, hidden = 5120;
     uint32_t shared = 0, aivs = 16, iterations = 2, timeout = 180;
+    uint32_t warmup = 0, clock_align = 1, lead_us = 200000;
+    bool align_before(uint32_t iteration) const { return clock_align && iteration == warmup; }
     bool fp32 = false, rms = false;
     std::string master_addr = "127.0.0.1", binary;
     uint32_t world() const { return nnodes * kLocalRanks; }
@@ -71,6 +73,8 @@ struct Options {
         require(aivs >= 1 && aivs <= p::kMaxAIVCores - 3u && c::groups(aivs).send &&
                 c::groups(aivs).reduce && c::groups(aivs).send < 32u, "invalid C AIV count");
         require(iterations && timeout && timeout <= UINT32_MAX / 1000u, "invalid iterations/timeout");
+        require(warmup < iterations && clock_align <= 1 && lead_us >= 1000 && lead_us <= 9000000,
+                "invalid warmup or clock alignment settings");
     }
 };
 
@@ -104,6 +108,9 @@ inline Options parse(int argc, char** argv) {
             else if (key == "--shared") o.shared = n;
             else if (key == "--aivs") o.aivs = n;
             else if (key == "--iterations") o.iterations = n;
+            else if (key == "--warmup") o.warmup = n;
+            else if (key == "--clock-align") o.clock_align = n;
+            else if (key == "--clock-align-lead-us") o.lead_us = n;
             else if (key == "--timeout") o.timeout = n;
             else throw std::runtime_error("unknown option: " + key);
         }

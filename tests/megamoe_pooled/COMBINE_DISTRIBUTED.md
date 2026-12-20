@@ -166,7 +166,8 @@ python3 tests/megamoe_pooled/run_combine_distributed.py \
 ```
 
 另一端同时启动并设置 `--node-rank 1`。诊断入口使用原 Engine、DeviceIO 和队列，
-增加独立输出参数，每 AIV 退休时写一个 128 B 记录，不参与跨核或跨 rank 同步。
+增加独立输出参数，每 AIV 在独立的 128 B 槽内直接记录事件，退休时写汇总，
+不参与跨核或跨 rank 同步。
 Host 保留原正确性检查，另验记录身份、阶段顺序及发送行数/归约 token 数，输出
 `COMBINE_TRACE` JSON 行。计数器为 `asc_get_system_cycle` 原始值；换算前须确认
 目标型号/工具包频率，并以同轮官方 msprof Task Duration 检查时间尺度。

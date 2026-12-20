@@ -1615,6 +1615,7 @@ struct DeviceIO {
 
         uint32_t count = 0u;
         bool any_urma = false;
+        uint32_t reg_checked_mask = 0u;
         for (uint32_t step = 0u; step + 1u < R; ++step) {
             const uint32_t peer = (r + 1u + step) % R;
             const uint32_t pf = ub_peers[peer].flags;
@@ -1638,14 +1639,18 @@ struct DeviceIO {
 #else
                 if (!is_tilexr_fast_wqe_enabled(run)) return false;
                 const auto* ch = channel_for_peer(peer);
-                if (ch == nullptr || (run.shape.num_tokens &&
-                    (!registered_source(*ch, run.input_x, x_total) ||
-                     !registered_source(*ch, run.input_x_sf, sf_total)))) {
-                    return false;
-                }
+                if (ch == nullptr) return false;
                 const int32_t qi = select_data_queue_index(*ch);
                 if (qi < 0 || !data_qs[qi].has_fast_cache) return false;
-                if (batch_metadata(run) && data_qs[qi].sq_depth() < kBatchMinBbs + 2u) return false;
+                if (!(reg_checked_mask & (1u << qi))) {
+                    if (run.shape.num_tokens &&
+                        (!registered_source(*ch, run.input_x, x_total) ||
+                         !registered_source(*ch, run.input_x_sf, sf_total))) {
+                        return false;
+                    }
+                    if (batch_metadata(run) && data_qs[qi].sq_depth() < kBatchMinBbs + 2u) return false;
+                    reg_checked_mask |= (1u << qi);
+                }
                 q_idx = static_cast<uint32_t>(qi);
                 active_off = ub_peers[peer].remote_active_offset;
                 any_urma = true;
@@ -1786,7 +1791,8 @@ struct DeviceIO {
             if (q.staged) q.flush();
             // For small/medium BS (T <= 128), all owned peers fit in 1 single doorbell (20..36 BBs),
             // avoiding a 2nd VF + DSB_DDR + Doorbell + Fence round-trip that delays the tail peers.
-            const uint32_t wave_cap = (run.shape.num_tokens <= 128u || (st.wave_sent_mask & (1u << qi)))
+            const bool is_wave0 = !(st.wave_sent_mask & (1u << qi));
+            const uint32_t wave_cap = (run.shape.num_tokens <= 128u || !is_wave0)
                 ? kFastWqeMaxBatchBbs : kFastWqeWave0BatchBbs;
             if (q.free_sq_bbs() < wave_cap || q.free_cq_slots() < 2u) {
                 q.poll();
@@ -1817,6 +1823,7 @@ struct DeviceIO {
             const uint32_t b_shift = effective_batch_shift(run);
             const uint32_t last_peer = lanes.tail[qi];
             for (;;) {
+                if (!(lanes.active & (1u << qi))) break;
                 const uint32_t pi = lanes.head[qi];
                 const uint32_t rem_peer = st.peer_total_rows[pi] - st.peer_sent_rows[pi];
                 const uint32_t row0 = st.peer_sent_rows[pi];
@@ -1858,7 +1865,9 @@ struct DeviceIO {
                 st.peer_sent_rows[pi] += n;
                 if (!is_batch_end) break;
                 lanes.advance(qi, n < rem_peer);
-                if (pi == last_peer) break;
+                // Wave 0 stops after 1 pass over peers for fast TTFB; Wave 1+ packs all remaining
+                // batches up to wave_cap (128 BBs) into a single doorbell so e4/e5 fly out early.
+                if (is_wave0 && pi == last_peer) break;
             }
             const uint32_t bb = data_meta_bbs + ready_bbs;
             if (ready_bbs > 0u) {

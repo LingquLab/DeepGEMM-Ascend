@@ -144,7 +144,7 @@ void vf_route_counts(__ubuf__ const UbPeerInfo* peers, __ubuf__ uint8_t* own, __
     const uint32_t tid = threadIdx.x, lane = tid % kSimtWarpSize;
     if constexpr (!Publish) {
         if (tid < 8u) err[tid] = 0u;
-        if (worker < kWeightPoolSlots && tid < kTaskSlots) asc_stcg(&tasks[tid].state, uint64_t{0});
+        if (worker < kMaxParallelOwners && tid < kTaskSlots) asc_stcg(&tasks[tid].state, uint64_t{0});
     } else if (err[0]) return;
     for (uint32_t peer = tid / kSimtWarpSize; peer < R; peer += kDispatchSimtMetaThreads / kSimtWarpSize) {
         if (peer != self && !(peers[peer].flags & kPeerFlagOwned)) {
@@ -2012,7 +2012,10 @@ struct DeviceIO {
     __aicore__ bool enable_arrival_blocks() {
         stage3_ub_tables_ready = peer_table_ready && any_push_payload &&
             run.shape.num_ranks <= kArrivalRanks && run.shape.local_experts() <= kFastWqeMaxLocalExperts;
-        task_cursor = local_id % (pool_size < kWeightPoolSlots ? pool_size : kWeightPoolSlots) * kTaskSlots;
+        const uint32_t max_owners = run.shape.local_experts() < kMaxParallelOwners
+            ? run.shape.local_experts() : kMaxParallelOwners;
+        const uint32_t owners = pool_size < max_owners ? pool_size : max_owners;
+        task_cursor = (owners > 0u ? (local_id % owners) : 0u) * kTaskSlots;
         return stage3_ub_tables_ready;
     }
 
@@ -2020,10 +2023,13 @@ struct DeviceIO {
     __aicore__ ArrivalResult probe_arrivals(const DispatchPrivateLayout& l, uint32_t e, uint32_t first,
                                            uint32_t total, bool init) {
         if constexpr (kTrace) early_b = kNone;
-        const uint32_t chain = e % kWeightPoolSlots;
+        const uint32_t chain = (pool_size >= kWeightPoolSlots && run.shape.local_experts() <= kMaxParallelOwners)
+            ? (e / pool_size) : (e % kWeightPoolSlots);
         auto& block = open[chain];
         const uint32_t B = run.shape.num_block_slots;
-        const bool partial = batch_metadata(run) && B > kWeightPoolSlots;
+        const uint32_t max_owners = run.shape.local_experts() < kMaxParallelOwners
+            ? run.shape.local_experts() : kMaxParallelOwners;
+        const bool partial = batch_metadata(run) && B > max_owners;
         segment_off = kArrivalSegmentsOff + chain * kBlockM * sizeof(ArrivalSegment);
         auto* result = ub_at<ArrivalResult>(kArrivalResultOff);
         asc_vf_call<vf_probe_arrivals<kTrace>>(
@@ -2258,7 +2264,9 @@ struct DeviceIO {
     // for unclaimed tails, so forward progress never requires an idle peer.
     __aicore__ bool help_copy(const DispatchPrivateLayout& l) {
         if (!batch_metadata(run) || pool_size == 1u) return false;
-        const uint32_t owners = pool_size < kWeightPoolSlots ? pool_size : kWeightPoolSlots;
+        const uint32_t max_owners = run.shape.local_experts() < kMaxParallelOwners
+            ? run.shape.local_experts() : kMaxParallelOwners;
+        const uint32_t owners = pool_size < max_owners ? pool_size : max_owners;
         const uint32_t size = owners * kTaskSlots;
         auto* result = ub_at<uint64_t>(kUbMetaOff);
         auto* tasks = task_table(l);

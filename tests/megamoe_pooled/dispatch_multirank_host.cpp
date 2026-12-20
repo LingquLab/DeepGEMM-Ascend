@@ -415,8 +415,18 @@ struct TileXRDomainState {
             std::fprintf(stderr, "[rank %u] TileXR requires 1 <= N_D <= 32 and world <= 64\n", rank);
             return false;
         }
+        const bool mixed_ports = (world >= 32u);
+        const uint32_t six_port_qps = world + (mixed_ports ? 24u : 32u);
+        const uint32_t two_port_qps = mixed_ports ? 8u : 0u;
+        const uint32_t n_two = mixed_ports ? std::min<uint32_t>(8u, N_D / 4u) : 0u;
+        const uint32_t n_six = N_D - n_two;
+        auto shared_qp_slot = [&](uint32_t w) -> uint32_t {
+            return (w < n_six) ? w : (24u + (w - n_six));
+        };
+
         ::setenv("TILEXR_ENABLE_UDMA", "1", 1);
         ::setenv("TILEXR_UDMA_SHARED_QP_COUNT", std::to_string(world + kNumSharedQps).c_str(), 1);
+        ::setenv("TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT", std::to_string(six_port_qps).c_str(), 1);
         ::setenv("TILEXR_UDMA_USE_PEER_MEM", "1", 1);
 
         const std::string so_path = prefix + "/lib64/libtile-comm.so";
@@ -437,6 +447,22 @@ struct TileXRDomainState {
         if (st != 0 || comm == nullptr) {
             std::fprintf(stderr, "[rank %u] TileXRCommInitRankWithSharedQpDomain failed: %d\n", rank, st);
             return false;
+        }
+        using PortQueryFn = int (*)(void*, uint32_t*, uint32_t*);
+        auto port_query = reinterpret_cast<PortQueryFn>(::dlsym(lib, "TileXRUDMAGetSharedQpPortCounts"));
+        if (port_query != nullptr) {
+            uint32_t actual_six = 0u, actual_two = 0u;
+            const int pst = port_query(comm, &actual_six, &actual_two);
+            if (pst != 0 || actual_six != six_port_qps || actual_two != two_port_qps) {
+                std::fprintf(stderr, "[rank %u] TileXR port config mismatch: st=%d got=(%u,%u) exp=(%u,%u)\n",
+                             rank, pst, actual_six, actual_two, six_port_qps, two_port_qps);
+                return false;
+            }
+            if (rank == 0u) {
+                std::printf("[TILEXR-PORTS] world=%u N_D=%u six_port_qps=%u two_port_qps=%u worker_split=%u:%u\n",
+                            world, N_D, actual_six, actual_two, n_six, n_two);
+                std::fflush(stdout);
+            }
         }
 
         struct CommPrefix {
@@ -562,10 +588,11 @@ struct TileXRDomainState {
                 peer_urma_base[peer] = rm.addr + kPayloadOff;
             } else {
                 const uint32_t w = peer % N_D;
-                const auto& rm = remote_table[static_cast<size_t>(peer) * info.count + world + w];
+                const uint32_t qp_slot = shared_qp_slot(w);
+                const auto& rm = remote_table[static_cast<size_t>(peer) * info.count + world + qp_slot];
                 if (!fill_cache_entry(rm, h_net_cache[static_cast<size_t>(w) * kMaxRanks + peer], 0u)) {
-                    std::fprintf(stderr, "[rank %u] Missing Network WRITE resource for peer %u slot %u\n",
-                                 rank, peer, w);
+                    std::fprintf(stderr, "[rank %u] Missing Network WRITE resource for peer %u slot %u (qp_slot %u)\n",
+                                 rank, peer, w, qp_slot);
                     return false;
                 }
                 peer_urma_base[peer] = rm.addr + kPayloadOff;
@@ -589,12 +616,13 @@ struct TileXRDomainState {
             const bool same_node = (peer / 8u == rank / 8u);
             if (same_node && !intra_node_urma) continue;
             const uint32_t w = peer % N_D;
+            const uint32_t qp_slot = shared_qp_slot(w);
             auto& c = h_txr_ch[peer];
             c.info = (same_node && intra_node_urma) ? mesh_info : udma_info;
             c.remote_base = peer_urma_base[peer];
             c.bytes = sym_bytes;
             c.peer = peer;
-            c.qp = (same_node && intra_node_urma) ? (peer % 8u) : (world + w);
+            c.qp = (same_node && intra_node_urma) ? (peer % 8u) : (world + qp_slot);
             c.peer_cache = (same_node && intra_node_urma)
                                ? reinterpret_cast<uint64_t>(d_mesh_peer_cache)
                                : (reinterpret_cast<uint64_t>(d_net_peer_cache) +

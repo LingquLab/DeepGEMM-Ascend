@@ -1058,12 +1058,14 @@ private:
         return base;
     }
 
-    // One owner per expert. With recycled slots, keep the whole weight chain on
-    // that owner and admit the next expert only after its predecessor's last block.
+    // One owner per expert. With tight/recycled slots, serialize into kWeightPoolSlots
+    // chains and admit the next expert only after its predecessor's last block.
+    // With generous B (MM-007 Scheme 7A), let all L <= kMaxParallelOwners experts run in parallel.
     __aicore__ void init_arrivals(uint32_t shared, bool fused) {
         const uint32_t L = run_.shape.local_experts();
-        const uint64_t max_rows = static_cast<uint64_t>(run_.shape.num_ranks) * layout_.recv_payload_rows_per_src;
-        chain_ = batch_metadata(run_) || run_.shape.num_block_slots < shared + max_rows / kBlockM + L;
+        chain_ = (run_.shape.num_block_slots < shared + 2u * L) ||
+                 (pool_size_ < kWeightPoolSlots) ||
+                 (L > kMaxParallelOwners);
         const uint32_t limit = chain_ && L > kWeightPoolSlots ? kWeightPoolSlots : L;
         for (uint32_t e = local_id_; e < limit; e += pool_size_) active_experts_ |= 1u << e;
         ctrl_ready_ = !fused || local_id_ == 0u;

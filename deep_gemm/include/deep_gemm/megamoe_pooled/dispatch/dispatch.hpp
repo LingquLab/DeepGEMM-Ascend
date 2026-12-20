@@ -159,6 +159,27 @@ void vf_poll_any_stop(
     if (lane == 0u) out_hit[0] = mask;
 }
 
+// 1-warp SIMT barrier-tag check: replaces pool_size (16..32) serial scalar asc_load_dev reads
+// (~2.5-5.5 us on A5) with 1 parallel asc_ldcg + asc_ballot (~0.4 us).
+template <int = 0>
+__simt_vf__ __aicore__ __launch_bounds__(kSimtWarpSize)
+void vf_check_barrier_tags(
+    __gm__ uint64_t* tags, uint32_t pool_size, uint32_t epoch, uint32_t phase, __ubuf__ uint32_t* out_ready
+) {
+    constexpr uint32_t kSigWords64 = static_cast<uint32_t>(kSignalStrideBytes / sizeof(uint64_t));
+    const uint32_t lane = threadIdx.x;
+    bool pending = false;
+    for (uint32_t w = lane; w < pool_size; w += kSimtWarpSize) {
+        const uint64_t tag = asc_ldcg(tags + w * kSigWords64);
+        if (static_cast<uint32_t>(tag >> 32u) != epoch ||
+            static_cast<uint32_t>(tag & 0xffffffffu) < phase) {
+            pending = true;
+        }
+    }
+    const uint32_t mask = asc_ballot(pending);
+    if (lane == 0u) out_ready[0] = (mask == 0u) ? 1u : 0u;
+}
+
 // One warp per peer. Only one worker owns each remote peer and each self expert.
 template <bool Publish>
 __simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtMetaThreads)
@@ -1242,6 +1263,15 @@ struct DeviceIO {
 
     __aicore__ uint64_t load_barrier_tag(const DispatchPrivateLayout& l, uint32_t worker) const {
         return DeviceMemOps::load64(barrier_slot_ptr(l, worker));
+    }
+
+    __aicore__ bool all_barrier_tags_reached(const DispatchPrivateLayout& l, uint32_t phase) const {
+        auto* out = ub_at<uint32_t>(kUbStopResOff);
+        asc_vf_call<vf_check_barrier_tags<>>(
+            dim3(kSimtWarpSize, 1, 1),
+            barrier_slot_ptr(l, 0u), pool_size, run.epoch, phase, out);
+        pipe_fence<PIPE_V, PIPE_S>(5u);
+        return out[0] != 0u;
     }
 
     __aicore__ __gm__ uint32_t* ctrl_ptr(const DispatchPrivateLayout& l, CtrlScalarId id) const {

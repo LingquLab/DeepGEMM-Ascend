@@ -376,10 +376,14 @@ private:
     uint32_t next_tag_ = 0u;
 
     __aicore__ void advance_route_ready() {
-        while (next_tag_ < pool_size_) {
-            const uint64_t tag = io_.load_barrier_tag(layout_, next_tag_);
-            if (barrier_tag_epoch(tag) != run_.epoch || barrier_tag_phase(tag) < 2u) return;
-            ++next_tag_;
+        if constexpr (requires(IO& io) { io.all_barrier_tags_reached(layout_, 2u); }) {
+            if (!io_.all_barrier_tags_reached(layout_, 2u)) return;
+        } else {
+            while (next_tag_ < pool_size_) {
+                const uint64_t tag = io_.load_barrier_tag(layout_, next_tag_);
+                if (barrier_tag_epoch(tag) != run_.epoch || barrier_tag_phase(tag) < 2u) return;
+                ++next_tag_;
+            }
         }
         route_pending_ = false;
         const uint64_t t0 = trace_.now();
@@ -396,12 +400,18 @@ private:
         uint32_t wait_iters = 0u;
         uint32_t next_w = 0u;
         for (;;) {
-            while (next_w < pool_size_) {
-                const uint64_t tag = io_.load_barrier_tag(layout_, next_w);
-                if (barrier_tag_epoch(tag) != run_.epoch || barrier_tag_phase(tag) < phase) break;
-                ++next_w;
+            bool all_done = false;
+            if constexpr (requires(IO& io) { io.all_barrier_tags_reached(layout_, phase); }) {
+                all_done = io_.all_barrier_tags_reached(layout_, phase);
+            } else {
+                while (next_w < pool_size_) {
+                    const uint64_t tag = io_.load_barrier_tag(layout_, next_w);
+                    if (barrier_tag_epoch(tag) != run_.epoch || barrier_tag_phase(tag) < phase) break;
+                    ++next_w;
+                }
+                all_done = (next_w == pool_size_);
             }
-            if (next_w == pool_size_) {
+            if (all_done) {
                 io_.barrier_ddr();
                 if constexpr (kEnableTrace) {
                     if (wait_begin != 0ull) {

@@ -1554,12 +1554,12 @@ struct DeviceIO {
         uint32_t wave_sent_mask = 0u;
         uint32_t wqe_buf_idx = 0u;
         uint64_t epoch_src_addr = 0u;
-        uint32_t peer_rank[kMaxRanks]{};
-        uint32_t peer_total_rows[kMaxRanks]{};
-        uint32_t peer_sent_rows[kMaxRanks]{};
+        uint32_t peer_rank[kMaxRanks];
+        uint32_t peer_total_rows[kMaxRanks];
+        uint32_t peer_sent_rows[kMaxRanks];
         // Only MTE needs an expert cursor. Batch IDs follow the per-peer row offset.
-        uint32_t peer_cursor[kMaxRanks]{};
-        uint64_t peer_active_off[kMaxRanks]{};  // remote_active_offset (URMA) or remote_active_base (MTE)
+        uint32_t peer_cursor[kMaxRanks];
+        uint64_t peer_active_off[kMaxRanks];  // remote_active_offset (URMA) or remote_active_base (MTE)
     };
 
     __aicore__ bool init_fast_wqe_send(const DispatchPrivateLayout& l, FastWqeSendState& st) {

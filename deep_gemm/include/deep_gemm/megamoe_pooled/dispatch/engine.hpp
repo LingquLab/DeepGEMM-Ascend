@@ -148,7 +148,7 @@ public:
             use_fused = io_.can_use_fused_stage12a(layout_);
         }
 
-        typename FastSendStateOf<IO>::Type fast_send{};
+        typename FastSendStateOf<IO>::Type fast_send;
         bool fast_send_ready = false;
         if constexpr (requires(IO& io) { io.enable_arrival_blocks(); }) {
             arrivals_ = io_.enable_arrival_blocks();
@@ -319,10 +319,11 @@ private:
         uint32_t ready_row = 0u;
         uint32_t segments = 0u;
 
-        // Per-row decoded metadata for routed block payload phase
-        uint32_t row_src[kBlockM]{};
-        uint32_t row_token[kBlockM]{};
-        uint32_t row_payload_seq[kBlockM]{};
+        // Per-row decoded metadata for routed block payload phase (scalar fallback only;
+        // left uninitialized to avoid 1.5 KiB GM-stack zeroing before SendPayloadBatch).
+        uint32_t row_src[kBlockM];
+        uint32_t row_token[kBlockM];
+        uint32_t row_payload_seq[kBlockM];
 
         PendingTraceState<kEnableTrace> ts{};
     };
@@ -1495,7 +1496,7 @@ private:
         typename FastSendStateOf<IO>::Type& fast_send, bool fast_send_ready
     ) {
         SendCursor send_cursor{};
-        PendingBlock pending{};
+        PendingBlock pending;
         bool prefer_shared = false;  // Prioritize routed after Stage 1b early shared
         bool no_more_emit_work = false;
         uint32_t stop_check_tick = 0u;
@@ -1696,9 +1697,9 @@ private:
     uint32_t active_experts_ = 0u, visited_ = 0u, initialized_ = 0u;
     PendingTraceState<kEnableTrace> arrival_wait_[kEnableTrace ? kFastWqeMaxLocalExperts : 1u]{};
     uint32_t cached_local_experts_ = 0u;
-    uint32_t cached_plan_base_[kMaxCachedLocalExperts]{};
-    uint32_t cached_plan_blocks_[kMaxCachedLocalExperts]{};
-    uint32_t cached_plan_rows_[kMaxCachedLocalExperts]{};
+    uint32_t cached_plan_base_[kMaxCachedLocalExperts];
+    uint32_t cached_plan_blocks_[kMaxCachedLocalExperts];
+    uint32_t cached_plan_rows_[kMaxCachedLocalExperts];
     __gm__ uint64_t* external_trace_buf_ = nullptr;
     uint32_t external_trace_cap_ = 0u;
     DispatchPrivateLayout layout_{};

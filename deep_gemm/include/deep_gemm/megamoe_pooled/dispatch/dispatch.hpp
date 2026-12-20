@@ -66,63 +66,69 @@ void vf_init_peer_table(
         if (tid == r) {
             dst->remote_active_base = local_inbox_base;
             dst->flags = kPeerFlagSelf | kPeerFlagPeerMemMeta;
-        } else {
-            uint32_t d_idx = kNone;
-            uint32_t a_idx = kNone;
-            for (uint32_t i = 0u; i < num_channels; ++i) {
-                if (asc_ldcg(&channels[i].owner_pool) != static_cast<uint32_t>(PoolId::kD)) continue;
-                if (asc_ldcg(&channels[i].peer_rank) != tid) continue;
-                const uint32_t dir = asc_ldcg(&channels[i].direction);
-                if (dir == static_cast<uint32_t>(CommDirection::kDispatchInput)) d_idx = i;
-                else if (dir == static_cast<uint32_t>(CommDirection::kAbortControl)) a_idx = i;
-            }
-            dst->ch_idx = d_idx;
-            dst->abort_ch_idx = a_idx;
-            if (d_idx != kNone) {
-                const uint32_t backend = asc_ldcg(&channels[d_idx].backend);
-                const uint32_t owner = asc_ldcg(&channels[d_idx].owner_worker_id);
-                const uint64_t r_base = asc_ldcg(&channels[d_idx].remote_reg_base);
-                const uint64_t r_bytes = asc_ldcg(&channels[d_idx].remote_reg_bytes);
-                const uint64_t r_act_off = asc_ldcg(&channels[d_idx].remote_active_offset);
-                const uint64_t r_act_bytes = asc_ldcg(&channels[d_idx].remote_active_bytes);
-                const uint32_t exp_base = asc_ldcg(&channels[d_idx].explicit_payload_base);
+        }
+    }
+    asc_syncthreads();
 
-                dst->backend = backend;
-                dst->owner_worker_id = owner;
-                dst->remote_reg_base = r_base;
-                dst->remote_active_offset = r_act_off;
+    // Parallelize CommChannelDesc scan across all 64 SIMT threads (O(num_channels / 64) GM reads/thread).
+    for (uint32_t i = tid; i < num_channels; i += kDispatchSimtPeerThreads) {
+        if (asc_ldcg(&channels[i].owner_pool) != static_cast<uint32_t>(PoolId::kD)) continue;
+        const uint32_t p = asc_ldcg(&channels[i].peer_rank);
+        if (p >= R || p == r) continue;
+        const uint32_t dir = asc_ldcg(&channels[i].direction);
+        if (dir == static_cast<uint32_t>(CommDirection::kDispatchInput)) ub_peers[p].ch_idx = i;
+        else if (dir == static_cast<uint32_t>(CommDirection::kAbortControl)) ub_peers[p].abort_ch_idx = i;
+    }
+    asc_syncthreads();
 
-                uint32_t flags = 0u;
-                if (owner == local_id) flags |= kPeerFlagOwned;
-                const bool is_mte = (backend == static_cast<uint32_t>(CommBackend::kMte));
-                const bool is_qp = (backend == static_cast<uint32_t>(CommBackend::kUrma) ||
-                                    backend == static_cast<uint32_t>(CommBackend::kTileXrUrma));
-                if (is_qp) flags |= kPeerFlagUsesQp;
+    if (tid < R && tid != r) {
+        auto* dst = ub_peers + tid;
+        const uint32_t d_idx = dst->ch_idx;
+        const uint32_t a_idx = dst->abort_ch_idx;
+        if (d_idx != kNone) {
+            const uint32_t backend = asc_ldcg(&channels[d_idx].backend);
+            const uint32_t owner = asc_ldcg(&channels[d_idx].owner_worker_id);
+            const uint64_t r_base = asc_ldcg(&channels[d_idx].remote_reg_base);
+            const uint64_t r_bytes = asc_ldcg(&channels[d_idx].remote_reg_bytes);
+            const uint64_t r_act_off = asc_ldcg(&channels[d_idx].remote_active_offset);
+            const uint64_t r_act_bytes = asc_ldcg(&channels[d_idx].remote_active_bytes);
+            const uint32_t exp_base = asc_ldcg(&channels[d_idx].explicit_payload_base);
 
-                if (is_mte && exp_base == 1u && r_base != 0u) {
-                    dst->remote_active_base = r_base + r_act_off;
-                    flags |= kPeerFlagPeerMemMeta | kPeerFlagPushPayload;
-                } else if (backend != static_cast<uint32_t>(CommBackend::kLocalCopy)) {
-                    flags |= kPeerFlagPushPayload;
-                    if (allow_urma_peermem_meta != 0u && is_qp && a_idx != kNone &&
-                        asc_ldcg(&channels[a_idx].backend) == static_cast<uint32_t>(CommBackend::kMte)) {
-                        const uint64_t pm_base = asc_ldcg(&channels[a_idx].remote_reg_base);
-                        const uint64_t pm_bytes = asc_ldcg(&channels[a_idx].remote_reg_bytes);
-                        if (pm_base != 0u && r_act_off + r_act_bytes <= pm_bytes && r_act_bytes > 0u &&
-                            r_bytes >= r_act_off + r_act_bytes) {
-                            dst->remote_active_base = pm_base + r_act_off;
-                            flags |= kPeerFlagPeerMemMeta;
-                        }
+            dst->backend = backend;
+            dst->owner_worker_id = owner;
+            dst->remote_reg_base = r_base;
+            dst->remote_active_offset = r_act_off;
+
+            uint32_t flags = 0u;
+            if (owner == local_id) flags |= kPeerFlagOwned;
+            const bool is_mte = (backend == static_cast<uint32_t>(CommBackend::kMte));
+            const bool is_qp = (backend == static_cast<uint32_t>(CommBackend::kUrma) ||
+                                backend == static_cast<uint32_t>(CommBackend::kTileXrUrma));
+            if (is_qp) flags |= kPeerFlagUsesQp;
+
+            if (is_mte && exp_base == 1u && r_base != 0u) {
+                dst->remote_active_base = r_base + r_act_off;
+                flags |= kPeerFlagPeerMemMeta | kPeerFlagPushPayload;
+            } else if (backend != static_cast<uint32_t>(CommBackend::kLocalCopy)) {
+                flags |= kPeerFlagPushPayload;
+                if (allow_urma_peermem_meta != 0u && is_qp && a_idx != kNone &&
+                    asc_ldcg(&channels[a_idx].backend) == static_cast<uint32_t>(CommBackend::kMte)) {
+                    const uint64_t pm_base = asc_ldcg(&channels[a_idx].remote_reg_base);
+                    const uint64_t pm_bytes = asc_ldcg(&channels[a_idx].remote_reg_bytes);
+                    if (pm_base != 0u && r_act_off + r_act_bytes <= pm_bytes && r_act_bytes > 0u &&
+                        r_bytes >= r_act_off + r_act_bytes) {
+                        dst->remote_active_base = pm_base + r_act_off;
+                        flags |= kPeerFlagPeerMemMeta;
                     }
                 }
-                dst->flags = flags;
-
-                if ((flags & kPeerFlagPeerMemMeta) == 0u) ub_summary[0] = 0u;
-                if ((flags & kPeerFlagOwned) != 0u) asc_atomic_add(ub_summary + 1u, 1u);
-                if ((flags & kPeerFlagPushPayload) != 0u) ub_summary[2] = 1u;
-            } else {
-                ub_summary[0] = 0u;
             }
+            dst->flags = flags;
+
+            if ((flags & kPeerFlagPeerMemMeta) == 0u) ub_summary[0] = 0u;
+            if ((flags & kPeerFlagOwned) != 0u) asc_atomic_add(ub_summary + 1u, 1u);
+            if ((flags & kPeerFlagPushPayload) != 0u) ub_summary[2] = 1u;
+        } else {
+            ub_summary[0] = 0u;
         }
     }
     asc_syncthreads();
@@ -1701,7 +1707,7 @@ struct DeviceIO {
             auto* ub_cache = ub_at<DispatchTileXRPeerCacheEntry>(kUbFastWqePeerCacheOff) + (separate ? qi * R : 0u);
             DispatchQueue& q = data_qs[qi];
             if (q.staged) q.flush();
-            if (q.free_sq_bbs() < kFastWqeMaxBatchBbs || q.free_cq_slots() < kFastWqeMaxRanges) {
+            if (q.free_sq_bbs() < kFastWqeMaxBatchBbs || q.free_cq_slots() < 2u) {
                 q.poll();
                 if (q.error) return false;
             }
@@ -1721,7 +1727,7 @@ struct DeviceIO {
                 st.cached_queues = (separate ? st.cached_queues : 0u) | (1u << qi);
             }
 
-            uint32_t nr = 0u, jobs = 0u, bb = 0u, comps = 0u, total_rows_staged = 0u;
+            uint32_t nr = 0u, jobs = 0u, bb = 0u, total_rows_staged = 0u;
             const uint32_t last_peer = lanes.tail[qi];
             for (;;) {
                 const uint32_t pi = lanes.head[qi];
@@ -1735,7 +1741,7 @@ struct DeviceIO {
                 const uint32_t ub_room_bb = kFastWqeMaxBatchBbs - bb;
                 const uint32_t sq_room_bb = (free_bb > bb) ? (free_bb - bb) : 0u;
                 const uint32_t room_bb = (ub_room_bb < sq_room_bb) ? ub_room_bb : sq_room_bb;
-                if (nr >= kFastWqeMaxRanges || room_bb < min_bb || comps >= free_cq) break;
+                if (nr >= kFastWqeMaxRanges || room_bb < min_bb) break;
                 const uint32_t n = fit_data_rows(room_bb, batch_rem, batched);
                 const bool is_batch_end = (n == batch_rem);
                 const uint32_t data_jobs = (n + kFastWqeRowsPerJob - 1u) / kFastWqeRowsPerJob;
@@ -1757,11 +1763,10 @@ struct DeviceIO {
                 jobs += data_jobs + (is_batch_end ? trailer : 0u);
                 rg->job_end = jobs;
                 rg->ready = is_batch_end ? 1u : 0u;
-                // A partial range terminates the VF. Its final data WQE checkpoints the SQ
-                // without sending Ready, so complete peers never wait for the continuation.
-                rg->flags = DispatchQueue::kOrderedCompletionFlags;
+                // Keep STRONG_ORDER on every range's Ready WQE, and request only 1 CQE on the
+                // final range of the doorbell batch (completion_span reclaims all BBs in one shot).
+                rg->flags = DispatchQueue::kOrderedFlags;
                 rg->meta_rows = batched && is_batch_end ? row0 + n - batch_id * l.payload_batch_rows : 0u;
-                ++comps;
                 bb += needed_bb;
                 total_rows_staged += n;
                 st.peer_sent_rows[pi] += n;
@@ -1769,6 +1774,8 @@ struct DeviceIO {
                 lanes.advance(qi, n < rem_peer);
                 if (pi == last_peer) break;
             }
+            if (nr > 0u) ub_ranges[nr - 1u].flags = DispatchQueue::kOrderedCompletionFlags;
+            const uint32_t comps = (nr > 0u) ? 1u : 0u;
 
             {
                 const uint32_t buf_idx = st.wqe_buf_idx;

@@ -798,8 +798,10 @@ struct DispatchQueue {
         committed = head;
     }
 
+    static constexpr uint32_t kOrderedFlags =
+        TileXR::TILEXR_UDMA_SQE_FLAG_STRONG_ORDER | 0x04u | 0x08u;
     static constexpr uint32_t kOrderedCompletionFlags =
-        TileXR::TILEXR_UDMA_SQE_FLAG_STRONG_ORDER | 0x04u | 0x08u | TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION;
+        kOrderedFlags | TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION;
 
     __aicore__ void flush() {
         if (error != 0u) return;
@@ -858,24 +860,30 @@ struct DispatchQueue {
 
     __aicore__ void poll() {
         if (sq == nullptr || error != 0u || tail == committed) return;
-        auto* entry = reinterpret_cast<__gm__ TileXR::UDMACqeCtx*>(
-            static_cast<uintptr_t>(cq->bufAddr + uint64_t{1u << cq->baseBkShift} * (cq_tail % cq->depth)));
-        TileXR::UDMACleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(entry), sizeof(*entry));
-        const bool prev_owner = ((cq_tail / cq->depth) & 1u) != 0u;
-        if ((entry->owner != 0u) == prev_owner) return;
-        if (entry->status != 0u || entry->substatus != 0u) {
-            error = (static_cast<uint32_t>(entry->status) << 8u) | entry->substatus;
-            return;
+        uint32_t polled = 0u;
+        while (tail != committed) {
+            auto* entry = reinterpret_cast<__gm__ TileXR::UDMACqeCtx*>(
+                static_cast<uintptr_t>(cq->bufAddr + uint64_t{1u << cq->baseBkShift} * (cq_tail % cq->depth)));
+            TileXR::UDMACleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(entry), sizeof(*entry));
+            const bool prev_owner = ((cq_tail / cq->depth) & 1u) != 0u;
+            if ((entry->owner != 0u) == prev_owner) break;
+            if (entry->status != 0u || entry->substatus != 0u) {
+                error = (static_cast<uint32_t>(entry->status) << 8u) | entry->substatus;
+                break;
+            }
+            uint32_t delta = 0u;
+            if (!completion_span(tail, committed, entry->entryIdx, sq->depth, delta) || posted_cq == cq_tail) {
+                error = TileXR::TILEXR_UDMA_STATUS_INVALID;
+                break;
+            }
+            tail += delta;
+            ++cq_tail;
+            ++polled;
         }
-        uint32_t delta = 0u;
-        if (!completion_span(tail, committed, entry->entryIdx, sq->depth, delta) || posted_cq == cq_tail) {
-            error = TileXR::TILEXR_UDMA_STATUS_INVALID;
-            return;
+        if (polled > 0u) {
+            TileXR::UDMAPollCQUpdateInfo(cq_tail, tail, cq, sq);
+            asc_sync_data_barrier(DSB_DDR);
         }
-        tail += delta;
-        ++cq_tail;
-        TileXR::UDMAPollCQUpdateInfo(cq_tail, tail, cq, sq);
-        asc_sync_data_barrier(DSB_DDR);
     }
 
     __aicore__ bool drained() const { return error == 0u && staged == 0u && tail == head; }
@@ -888,6 +896,7 @@ struct DispatchQueue {
     uint32_t head = 0u;
     uint64_t local_token_hi = 0u;
     bool has_fast_cache = false;
+    static constexpr uint32_t kOrderedFlags = 0u;
     static constexpr uint32_t kOrderedCompletionFlags = 0u;
     __aicore__ DispatchQueue() = default;
     __aicore__ explicit DispatchQueue(__ubuf__ uint8_t*) {}

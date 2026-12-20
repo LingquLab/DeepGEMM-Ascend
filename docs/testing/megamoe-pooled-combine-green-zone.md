@@ -1,8 +1,8 @@
 # Pooled Combine 绿区连接与 EP16 测试交接
 
 更新于 2026-12-20。历史 `.61/.62`、`.63/.64` 的 EP16 正确性和 BS256
-性能基线均已完成；`.62/.63` 的 `e629650` 和用户新指定 `.59/.61` 的 `f874482`
-普通版基线及分阶段诊断也已通过，两个节点正常退出且无本任务残留 rank。
+性能基线均已完成；最新指定的 `92bb096` 已在 `.59/.61` 通过普通版性能和
+256 B 明细打点验证，两个节点正常退出且无本任务残留 rank。
 新一轮仍须核对最新 RESULT、保存回执和
 占用状态，不从历史成功推断设备仍空闲或新任务已经结束。
 
@@ -12,8 +12,9 @@
    AscendC 时使用最新 LingquLab AscendC 技能，运行失败时使用 `ascendc-runtime-debug`。
 2. 让绿区 Bridge 绑定**当前 HAPI 会话**，等该会话收到真实 OPEN。
 3. 取得下文已成功运行的操作脚本包，并发布到当前会话 UUID 同名分支。
-4. 复测历史 BS256 基线：依次执行 `combine_ep16_perf_preflight.py`、
-   `combine_ep16_perf.py`。当前 `.59/.61` 的普通版和打点版流程见后文。
+4. 复测最新 `92bb096`：使用后文 POD3 选择、构建和等待采样入口，不使用只支持
+   原 128 B 数据的旧分析器。旧 `30734fb` 基线才使用
+   `combine_ep16_perf_preflight.py`、`combine_ep16_perf.py`。
    通用新提交正确性入口为 `combine_ep16_correctness.py`。
 5. 只有两端全部 rank 通过、进程正常退出且无本任务残留，才能报告 EP16 通过。
 
@@ -55,8 +56,8 @@ ssh -T -p 8120 -i "$task_ssh_key" -o IdentitiesOnly=yes \
   'ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 root@7.248.102.59 true'
 ```
 
-POD3 `.57`–`.64` 均曾连通；历史测试使用 `.61/.62`、`.63/.64` 和 `.62/.63`，
-当前使用 `.59/.61`。用户另允许空闲时选择 `.57/.58`，但这两台尚无本轮部署或测试结果。
+POD3 `.57`–`.64` 本轮均通过环境核查；用户允许任选两台，当前使用 `.59/.61`。
+其他节点的环境核查不能代替本轮源码部署和 NPU 测试结果。
 已部署的 `.61`–`.64` 没有 Git。
 `/home/cyj/TileXR` 是源码目录，不能代替已安装 SDK。已核对节点的
 `libtile-comm.so` SHA256 为
@@ -93,11 +94,12 @@ bash /c/Users/c00838614/.codex/plugins/cache/lingqulab/cross-zone-development/1.
 
 脚本在 [LingquLab/CrossZoneScript](https://github.com/LingquLab/CrossZoneScript)，
 完整快照为
-[`6287c580ff44d8aac889971a9932dc02363b7e05`](https://github.com/LingquLab/CrossZoneScript/tree/6287c580ff44d8aac889971a9932dc02363b7e05)。
+[`74fcd6107c9a8bdf477bec2e04585d5a1eebb901`](https://github.com/LingquLab/CrossZoneScript/tree/74fcd6107c9a8bdf477bec2e04585d5a1eebb901)。
 不要依赖本轮蓝区 `/tmp`；下列模块相互 import，需要保留依赖包。
 历史基线模块以及 `.62/.63`、`.59/.61` 部署、两种构建和完整三阶段采样均已实际通过。
-本轮 `.59/.61` 实际 NPU 执行 pin 为 `b5f5b2704cc47c79bb7993c382a08894f0331316`；
-上述新包另包含只读空闲等待入口，未改变已通过的采样脚本。
+`92bb096` 实际 NPU 执行 pin 为 `d64db050929caa6d61282a278c76e3a3334ca303`；
+上述完整包另含已通过的保存样本只读分析。历史 `f874482` 采样 pin 为
+`b5f5b2704cc47c79bb7993c382a08894f0331316`。
 复测仍以本次对应 RESULT 为准，不能把脚本发布或构建成功视为 NPU 测试通过。
 
 | 文件 | 用途 / 注意事项 |
@@ -116,10 +118,15 @@ bash /c/Users/c00838614/.codex/plugins/cache/lingqulab/cross-zone-development/1.
 | `combine_6364_trace_analyze.py` | 核对 trace 身份、顺序、工作量、时间尺度，并按 rank/epoch 对齐官方耗时 |
 | `combine_6263_prepare.py` | 历史 `.62/.63` 独立快照、普通版/打点版构建和两端哈希检查 |
 | `combine_6263_profile.py` | 历史 `.62/.63` 正确性、普通版基线、分阶段采样，逐阶段检查空闲并保存结果 |
-| `combine_5961_environment.py` | 当前 `.59/.61` 环境、健康、SDK、RootInfo、profiler、磁盘和端口核查；不把编译可用当作设备空闲 |
-| `combine_5961_prepare.py` | 当前 `.59/.61` 完整 LF 快照及普通版/打点版构建 |
-| `combine_5961_profile.py` | 当前 `.59/.61` 的三阶段采样；每阶段先检查设备空闲 |
+| `combine_5961_environment.py` | 可复用环境、健康、SDK、RootInfo、profiler、磁盘和端口核查；不把编译可用当作设备空闲 |
+| `combine_5961_prepare.py` | 历史 `.59/.61` 完整 LF 快照及普通版/打点版构建 |
+| `combine_5961_profile.py` | 历史 `f874482` 三阶段采样；每阶段先检查设备空闲 |
 | `combine_5961_wait_pair.py` | 不启动 NPU，最多进行三轮有界空闲检查，逐轮保存观察结果 |
+| `combine_pod3_92bb_prepare.py` | 固定 `92bb096`；核查 POD3 八台，选同环境两台并重编 Host/device，核对 256 B / 16 字段 |
+| `combine_pod3_92bb_wait_profile.py` | 固定候选的有界空闲等待及三阶段入口；依赖同会话准备文件 |
+| `combine_pod3_92bb_profile.py` | 使用已选两台运行正确性、普通版、256 B 诊断，逐阶段空闲检查 |
+| `combine_92bb_trace_analyze.py` | 与旧分析模块组合，增加 16 项明细校验，区分计数、耗时和绝对时间戳 |
+| `combine_92bb_saved_analysis.py` | 只读已完成 `e9317e841fd8` 汇总，复算慢轮次及 Ready 观测计数；不启动 NPU |
 
 历史 `combine_ep16_perf.py` 固定引用已测 `30734fb` 目录和产物哈希。测试新代码或其他 Shape 时，
 在蓝区修改参数、路径、哈希及样本期望，发布新脚本 SHA；不能沿用旧版本后声称新提交通过。
@@ -134,7 +141,7 @@ git -C "$task_script_checkout" init --quiet
 git -C "$task_script_checkout" config --local user.name Codex
 git -C "$task_script_checkout" config --local user.email codex@openai.com
 git -C "$task_script_checkout" remote add origin https://github.com/LingquLab/CrossZoneScript.git
-git -C "$task_script_checkout" fetch --depth=1 origin 6287c580ff44d8aac889971a9932dc02363b7e05
+git -C "$task_script_checkout" fetch --depth=1 origin 74fcd6107c9a8bdf477bec2e04585d5a1eebb901
 git -C "$task_script_checkout" switch --detach FETCH_HEAD
 ```
 
@@ -184,7 +191,45 @@ CROSS_ZONE
 业务分支的历史上，并导出该 commit；分支继续推进也不改变已指定候选。
 旧包 `68ed13d` 的部署器仍要求等于分支 tip，不要混用旧部署行为。
 
-### 当前 .59/.61 的完整流程
+### 最新 92bb096：POD3 选择、构建及空闲后采样
+
+候选固定为 `92bb096ab0887f9480bdfb547a0ca9a91627f0ce`。从上述完整脚本包
+发布到当前会话后，依次发送两个 EXEC，均在 `execution.args.revision` 填完整
+候选 SHA；使用不同 task/event ID。第二个必须等待第一个 RESULT PASS：
+
+1. `combine_pod3_92bb_prepare.py`，执行上限 2100 秒。核查 `.57`–`.64` 的环境，
+   优先选匹配环境的空闲对；全部忙时可以先准备既有 `.59/.61`。不启动 NPU，
+   导出 LF 源码并分别重编普通版、打点版的 Host 和设备端。
+2. `combine_pod3_92bb_wait_profile.py`，执行上限 4200 秒。读取本会话刚生成的
+   `combine-pod3-92bb096-prepared.json`，最多三轮有界空闲等待，每轮最多
+   120 秒；状态不确定时停止。进入三阶段流程后，每阶段启动前再检查空闲。
+
+脚本固定候选、Shape 和输出模式，不能仅传入其他 SHA 就声称已适配新版。
+后续修改须在蓝区核对 ABI、参数、哈希和解析器，发布新的脚本 pin。不要在已有
+部署目录内混入旧 Host 或旧 trace kernel；128 B 与 256 B 记录不能混用。
+
+本轮两端快照：`/home/cyj/DeepGEMM-Ascend-combine-92bb096ab088-pod3-lf`。
+普通版 `.build/pooled_combine`；打点版 `.build/pooled_combine_trace`。产物哈希见
+[验证记录](../specs/megamoe-pooled/05-combine-validation.md#92bb096-target-performance-and-256-b-detail-profiling-pass-2026-12-20)。
+普通版 Host/device 为 82040/65544 B，打点版为 82608/90600 B，两端对应哈希一致。
+
+实际选择 `.59` 为 node 0 / master，`.61` 为 node 1，domain 0，三阶段端口
+29862/29863/29864。Shape 仍为 EP16、每 rank BS256、H5120、TopK6、BF16、
+16 AIV、Shared=0、RMS 关闭。正确性 2 轮；普通版 60 轮弃 10；打点版 13 轮弃 3。
+三阶段全部通过且无本任务残留。
+
+绿区完整汇总：`combine-pod3-92bb096-performance-summary.json`，空闲观察：
+`combine-pod3-92bb096-availability.json`。两端原始日志根目录：
+`/home/cyj/combine-pod3-92bb096-bs256-profile-e9317e841fd8`，包含三个阶段的回执、
+`node-summary.json`、rank 日志和各 rank 的 profiler raw/CSV。
+新会话先核对这些证据，不能为了恢复摘要而重复启动已完成的测试。
+
+最新解析器还校验 16 项 `detail`：时间字段按 1000 tick/us，次数字段不换算；
+`last_rank_ready_tick` 是本地绝对时刻，需先减本轮 origin，不能直接视为耗时。
+`slot_scan` 含子调用，不能与 Stop、Row、SlotTask 等相加。最后观察的 Ready
+来源受遍历顺序影响，不能视为同步到达顺序。完整字段定义见 Runner 指南。
+
+### 历史 f874482：.59/.61 的完整流程
 
 本轮已测候选为 `f874482cffa6406d118b50a528e9ddab43654daf`。先运行
 `combine_5961_prepare.py`，`args={"revision":"<待验证的完整业务 SHA>"}`，执行上限
@@ -260,7 +305,8 @@ idle 则停止，不抢占其他任务。节点 0 在 `.62`，节点 1 在 `.63`
 `.combine-deployment.json` 和 `.build/pooled_combine/` 产物。完整已测代码 SHA：
 `30734fba0783ca100ed870a3d8d99407ce8a6bc3`。这是历史基线，不代表当前分支 tip。
 历史诊断候选 `e62965095c58f77f7922f2ac360677d163002999` 包含独立打点入口，
-当前 `f874482cffa6406d118b50a528e9ddab43654daf` 保持相同打点格式。
+`f874482cffa6406d118b50a528e9ddab43654daf` 保持原 128 B 打点格式；最新已测
+`92bb096ab0887f9480bdfb547a0ca9a91627f0ce` 扩展至 256 B，Host 和设备端已同步重编。
 每次验证须记录实际运行的候选；文档提交本身不构成新一轮 NPU 验证。
 
 | 产物 | 字节数 | SHA256 |
@@ -325,7 +371,20 @@ Ready、Free、各核完成信号、CEnd、无 Abort；跨 rank 退休后才复�
 
 ## 性能口径、结果与日志
 
-当前 `.59/.61` 的 `f874482` 结果：普通版 P50 **1075.8625 us**、平均
+最新 `.59/.61` 的 `92bb096` 结果：普通版 P50 **651.1665 us**、平均
+**717.33674 us**、P95 **1054.448 us**、最大 **1351.907 us**，保留 50 个逐轮
+16 rank 最大值。trace P50 为 **667.089 us**，2560 条保留记录及 16 项明细校验通过，
+时间跨度中位比值范围 0.995051–0.996192。相对同机上一轮 P50 观察下降 39.47%，
+但 50 轮中 3 轮超过 1 ms，最大值更高，不能描述为尾延迟全面改善。
+
+rank 2 的 Send 阶段平均 305.555 us，其中完整 Stop/Abort 轮询累计 167.537 us
+（约 54.83%）；Row 元数据约 10.730 us。`slot_scan` 平均 211.802 us，包含子调用。
+Ready 门控中位等待 438.535 us，与 Send 并行；Reduce 阶段约 143.804 us。
+原始数据和解释范围见[最新数值证据](results/combine-ep16-bs256-5961-92bb096-20261220.json)
+及[阶段与明细图](results/combine-ep16-bs256-5961-92bb096-stage-timeline.svg)。
+上轮与本轮是同机、不同采样窗口，没有交错 A/B 或逐项消融。
+
+历史 `.59/.61` 的 `f874482` 结果：普通版 P50 **1075.8625 us**、平均
 **1079.48972 us**、P95 **1117.863 us**、最大 **1159.003 us**，保留 50 轮逐轮
 16 rank 最大耗时；trace P50 为 **1082.802 us**，保留 10 轮。两者采样窗口和
 profiler 设置不同，不视为单独校准的插桩开销。三阶段全部通过，保留 2560 条

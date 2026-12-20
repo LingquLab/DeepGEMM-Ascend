@@ -1846,7 +1846,7 @@ struct DeviceIO {
             const uint32_t free_bb = q.free_sq_bbs();
             const uint32_t free_cq = q.free_cq_slots();
             const bool batched = batch_metadata(run);
-            const bool zc_sf = (run.shape.num_tokens <= 128u);
+            const bool zc_sf = (run.shape.num_tokens <= 256u);
             const uint32_t min_bb = zc_sf
                 ? (2u * kFastWqeDataBbs + (batched ? 2u : 1u))
                 : (batched ? kBatchMinBbs : kFastWqeMinBbs);

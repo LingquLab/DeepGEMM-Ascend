@@ -41,7 +41,9 @@ def parse_args(argv=None):
     parser.add_argument("--iterations", type=int, default=2, help="total rounds including warmup")
     parser.add_argument("--warmup", type=int, default=0, help="rounds before the first measured launch")
     parser.add_argument("--clock-align", type=int, choices=(0, 1), default=1,
-                        help="calibrate and release once before the first measured launch")
+                        help="enable device clock calibration and release")
+    parser.add_argument("--clock-align-mode", choices=("each", "once"), default="each",
+                        help="gate each measured launch or only the first one")
     parser.add_argument("--clock-align-lead-us", type=int, default=200000)
     parser.add_argument("--timeout", type=int, default=180, help="positive integer seconds for this node's launch")
     parser.add_argument("--fp32", action="store_true")
@@ -95,7 +97,7 @@ def launch_plan(args):
             ("shared", args.shared), ("aivs", args.aivs),
             ("iterations", args.iterations), ("timeout", args.timeout),
             ("warmup", args.warmup), ("clock-align", args.clock_align),
-            ("clock-align-lead-us", args.clock_align_lead_us),
+            ("clock-align-lead-us", args.clock_align_lead_us), ("clock-align-mode", args.clock_align_mode),
         ):
             command.extend(("--" + option, str(value)))
         if args.fp32:
@@ -109,7 +111,7 @@ def launch_plan(args):
             "master_addr": args.master_addr, "master_port": args.master_port,
             "domain": args.domain, "bootstrap_port": args.master_port + args.domain,
             "iterations": args.iterations, "warmup": args.warmup, "clock_align": args.clock_align,
-            "clock_align_lead_us": args.clock_align_lead_us, "processes": processes}
+            "clock_align_mode": args.clock_align_mode, "clock_align_lead_us": args.clock_align_lead_us, "processes": processes}
 
 
 def stop_processes(processes):

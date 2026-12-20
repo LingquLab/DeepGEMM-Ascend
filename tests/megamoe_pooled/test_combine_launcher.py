@@ -54,11 +54,16 @@ class LauncherTest(unittest.TestCase):
             for name, value in (("--iterations", 60), ("--warmup", 10),
                                 ("--clock-align", 1), ("--clock-align-lead-us", 50000)):
                 self.assertEqual(command[command.index(name) + 1], str(value))
+        self.assertEqual(json.loads(result.stdout)["clock_align_mode"], "each")
+        once = self.invoke("--dry-run", "--clock-align-mode", "once")
+        for item in json.loads(once.stdout)["processes"]:
+            argv = item["argv"]
+            self.assertEqual(argv[argv.index("--clock-align-mode") + 1], "once")
         disabled = self.invoke("--dry-run", "--clock-align", 0)
         self.assertEqual(json.loads(disabled.stdout)["clock_align"], 0)
 
     def test_invalid_configuration(self):
-        for arguments in (("--warmup", "-1"), ("--warmup", "2"), ("--clock-align", "2"),
+        for arguments in (("--clock-align-mode", "bad"), ("--warmup", "-1"), ("--warmup", "2"), ("--clock-align", "2"),
                           ("--clock-align-lead-us", "999"), ("--clock-align-lead-us", "9000001"),
                           ("--nnodes", "0"), ("--nnodes", "33"), ("--node-rank", "-1"),
                           ("--node-rank", "1"), ("--nnodes", "2"),

@@ -131,7 +131,7 @@ struct Runtime {
         acl_check(aclrtBinaryGetFunction(binary, "pooled_clock_sample", &sample_clock), "find clock sampler");
         acl_check(aclrtBinaryGetFunction(binary, "pooled_clock_release", &release_clock), "find clock release");
     }
-    void align_once(uint32_t epoch) {
+    void align_epoch(uint32_t epoch) {
         const auto bytes = options.world() * sizeof(pc::ca::Mailbox);
         acl_check(aclrtMemset(reinterpret_cast<void*>(mailbox), bytes, 0, bytes), "clear clock mailbox");
         acl_check(aclrtMemset(clock_data.data, clock_data.bytes, 0, clock_data.bytes), "clear clock samples");
@@ -347,10 +347,10 @@ void execute(Runtime& runtime, const t::Options& options) {
                "TileXR peer-memory capacity changed");
     const uint64_t workspace = reinterpret_cast<uintptr_t>(runtime.args->peerMems[options.rank()]) + kPayloadOffset;
     // Reject mismatched shapes/options before interpreting any remote region.
-    const std::array<uint64_t, 16> contract{options.nnodes, options.tokens, options.topk, options.hidden,
+    const std::array<uint64_t, 17> contract{options.nnodes, options.tokens, options.topk, options.hidden,
         options.shared, options.aivs, options.iterations, options.fp32, options.rms,
         snapshot.run.workspace_bytes, kPayloadOffset, p::kProtocolVersion, options.clock_align,
-        options.warmup, options.lead_us, Runtime::trace_enabled};
+        options.warmup, options.lead_us, Runtime::trace_enabled, options.align_each};
     for (const auto& peer : runtime.gather(contract)) t::require(peer == contract, "rank test configuration mismatch");
     const auto channels = make_channels(runtime, snapshot);
     runtime.prepare_clock(snapshot.run.workspace_bytes);
@@ -391,7 +391,7 @@ void execute(Runtime& runtime, const t::Options& options) {
 #endif
         runtime.barrier(uint64_t{epoch} * 4u + 1u);
         const auto barrier_exit = std::chrono::steady_clock::now();
-        if (options.align_before(iteration)) runtime.align_once(epoch);
+        if (options.align_before(iteration)) runtime.align_epoch(epoch);
 #ifdef DEEP_GEMM_COMBINE_TRACE
         struct { void* config; void* records; } parameters{runtime.config.data, runtime.traces.data};
 #else

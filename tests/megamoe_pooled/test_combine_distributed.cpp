@@ -160,8 +160,10 @@ void test_clock() {
                !clock::on_time(12, 12, 20), "release gate");
     t::Options o;
     o.iterations = 60; o.warmup = 10;
+    for (unsigned i = 0; i < 60; ++i) t::require(o.align_before(i) == (i >= 10), "each measured epoch");
+    o.align_each = false;
     for (unsigned i = 0; i < 60; ++i) t::require(o.align_before(i) == (i == 10), "wrong alignment boundary");
-    o.clock_align = 0;
+    o.align_each = true; o.clock_align = 0;
     t::require(!o.align_before(10), "disabled alignment");
     o.warmup = 60;
     rejected([&] { o.validate(); });

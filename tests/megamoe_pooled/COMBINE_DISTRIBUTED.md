@@ -94,7 +94,8 @@ EP24 使用 `--nnodes 3`，三端分别设置 `--node-rank 0/1/2`；其他规模
 | `--aivs` | 16 | C 池 AIV 数，1–61；默认 8 Send + 8 Reduce，1 时交替执行 |
 | `--iterations` | 2 | 含预热的总轮数，每轮全局退休后才复用 workspace |
 | `--warmup` | 0 | 预热轮数，须小于总轮数。外部采集脚本也须传入相同的预热数 |
-| `--clock-align` | 1 | 1 在首个正式轮次前校准并定时放行一次，0 关闭 |
+| `--clock-align` | 1 | 1 启用，0 关闭 |
+| `--clock-align-mode` | each | each 对每轮正式测量校准和放行，once 仅在第一轮正式测量前执行 |
 | `--clock-align-lead-us` | 200000 | 校准结束后为 Host 交换结果和入队预留的时间，范围 1000–9000000 μs |
 | `--fp32` | 关闭 | 开启 FP32 输出，否则输出 BF16 |
 | `--rms` | 关闭 | 开启 RMSNorm，权重为 1、epsilon 为 1e-5 |
@@ -113,7 +114,7 @@ RankReady、CEnd 和 Abort。非 RMS 输出要求精确一致；RMS 的 FP32 相
 `launch.json`、每个 `rank_*.log` 和 `result.json`。发生失败或超时时，启动器结束
 自己创建的进程组并返回非零；所有机器均退出后再处理失败轮次和重新启动。
 
-## 正式测量前的单次时钟对齐
+## 正式测量的时钟对齐
 
 普通版和 trace 版使用相同规则。以 EP16、BS256 的 10 轮预热和 50 轮正式测量为例，两端分别设置自己的 `--node-rank`。
 
@@ -121,16 +122,16 @@ RankReady、CEnd 和 Abort。非 RMS 输出要求精确一致；RMS 的 FP32 相
 python3 tests/megamoe_pooled/run_combine_distributed.py \
   --nnodes 2 --node-rank 0 --master-addr 192.0.2.10 \
   --tokens 256 --topk 6 --hidden 5120 --aivs 16 \
-  --iterations 60 --warmup 10 --clock-align 1 --timeout 600
+  --iterations 60 --warmup 10 --clock-align 1 --clock-align-mode each --timeout 600
 ```
 
 1. epoch 1–10 正常预热。所有轮次仍执行原有 Host 会合、快照准备和结果校验。
-2. epoch 11 启动前，在快照上传及 Host 会合后，所有 rank 各用一个 AIV 运行 `pooled_clock_sample`。按仓库四时间戳协议与 rank 0 交换，先丢弃 8 个校准样本，再从 64 个样本中选有效 RTT 最小的一组。有效样本须至少 48 个且最后一组完整。校准只估算时钟偏移，不改硬件时钟。
-3. 用 rank 0 最后采样时间加预留时间并向上取整到毫秒，换算为各卡本地截止时刻。在同一 stream 连续提交 `pooled_clock_release` 和 Combine。若有卡进入放行算子过晚或未等到截止时刻，则整组报错。epoch 12–60 不再校准或定时放行，后续 Host 调度仍可能产生偏差。
+2. epoch 11–60 每次启动前，在快照上传及 Host 会合后，所有 rank 各用一个 AIV 运行 `pooled_clock_sample`。按仓库四时间戳协议与 rank 0 交换，先丢弃 8 个校准样本，再从 64 个样本中选有效 RTT 最小的一组。有效样本须至少 48 个且最后一组完整。校准只估算时钟偏移，不改硬件时钟。
+3. 用 rank 0 最后采样时间加预留时间并向上取整到毫秒，换算为各卡本地截止时刻。在同一 stream 连续提交 `pooled_clock_release` 和 Combine。若有卡进入放行算子过晚或未等到截止时刻，则整组报错。选择 `once` 时仅 epoch 11 执行对齐，epoch 12–60 不再校准或定时放行，后续 Host 调度仍可能产生偏差。
 
 启用时在每卡 workspace 之后独立预留 `128 × world` 字节对齐邮箱。rank 0 与每个 rank 之间须有双向可写的 TileXR IPC 映射。映射或空间不足会报错。仅有 URMA 注册地址时可显式使用 `--clock-align 0`，需在结果中标注。两端须重新构建 Host 和设备入口。
 
-每 rank 只输出一次 `COMBINE_CLOCK`，记录共同目标、偏移、最小 RTT 的半宽和组内放行时间差，单位为设备 tick。换算为参考时钟时用 `本地 tick + offset`。`COMBINE_HOST` 每轮记录本机 steady_clock 的会合返回、提交前后时间，不能跨机直接相减。msprof 只统计对应的 `pooled_combine_snapshot` 或 `pooled_combine_snapshot_trace`，先按名称筛选，再丢弃预热轮。两个时钟算子均不计入 Combine Task Duration。
+每 rank 每次成功对齐输出一条 `COMBINE_CLOCK`，按 rank 和 epoch 匹配。默认配置下 50 轮预留共约 10 秒，计入启动器超时。该日志记录共同目标、偏移、最小 RTT 的半宽和组内放行时间差，单位为设备 tick。换算为参考时钟时用 `本地 tick + offset`。`COMBINE_HOST` 每轮记录本机 steady_clock 的会合返回、提交前后时间，不能跨机直接相减。msprof 只统计对应的 `pooled_combine_snapshot` 或 `pooled_combine_snapshot_trace`，先按名称筛选，再丢弃预热轮。两个时钟算子均不计入 Combine Task Duration。
 
 ## 通信、容量和覆盖边界
 

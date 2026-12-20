@@ -55,7 +55,10 @@ struct Options {
     uint32_t master_port = 29600, domain = 0, tokens = 8, topk = 6, hidden = 5120;
     uint32_t shared = 0, aivs = 16, iterations = 2, timeout = 180;
     uint32_t warmup = 0, clock_align = 1, lead_us = 200000;
-    bool align_before(uint32_t iteration) const { return clock_align && iteration == warmup; }
+    bool align_each = true;
+    bool align_before(uint32_t iteration) const {
+        return clock_align && iteration >= warmup && (align_each || iteration == warmup);
+    }
     bool fp32 = false, rms = false;
     std::string master_addr = "127.0.0.1", binary;
     uint32_t world() const { return nnodes * kLocalRanks; }
@@ -95,6 +98,10 @@ inline Options parse(int argc, char** argv) {
         const std::string value = argv[++i];
         if (key == "--binary") o.binary = value;
         else if (key == "--master-addr") o.master_addr = value;
+        else if (key == "--clock-align-mode") {
+            require(value == "each" || value == "once", "invalid clock align mode");
+            o.align_each = value == "each";
+        }
         else {
             const uint32_t n = number(value);
             if (key == "--nnodes") o.nnodes = n;

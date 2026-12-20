@@ -235,15 +235,45 @@ void vf_build_dispatch_fast_wqes(
         }
         // Coalesced SIMT SF packing into immutable batch_sf_src[peer, seq] (eliminates tiny 128B/160B SGEs).
         // Keep asc_shfl warp-uniform across both 16-lane jobs sharing a 32-lane warp.
+        uint32_t tok_arr[kFastWqeRowsPerJob];
         #pragma unroll
         for (uint32_t s = 0u; s < kFastWqeRowsPerJob; ++s) {
-            const uint32_t tok_s = asc_shfl(token, job_base + kFirstAddr + 2u * s);
-            if (is_data && row + s < r->rows) {
-                auto* src_sf_p = reinterpret_cast<__gm__ uint64_t*>(sf_base + uint64_t{tok_s} * sf_bytes);
-                auto* dst_sf_p = reinterpret_cast<__gm__ uint64_t*>(
-                    sf_src_base + (uint64_t{r->peer} * rows_per_peer + first + s) * sf_bytes);
-                for (uint32_t u = lane; u < sf_u64; u += kFastWqeLanesPerJob) {
-                    asc_stcg(dst_sf_p + u, asc_ldcg(src_sf_p + u));
+            tok_arr[s] = asc_shfl(token, job_base + kFirstAddr + 2u * s);
+        }
+        if (is_data) {
+            if (sf_u64 <= 2u * kFastWqeLanesPerJob) {
+                uint64_t v0[kFastWqeRowsPerJob];
+                uint64_t v1[kFastWqeRowsPerJob];
+                const bool has0 = lane < sf_u64;
+                const bool has1 = (lane + kFastWqeLanesPerJob) < sf_u64;
+                #pragma unroll
+                for (uint32_t s = 0u; s < kFastWqeRowsPerJob; ++s) {
+                    if (row + s < r->rows) {
+                        auto* src_sf_p = reinterpret_cast<__gm__ uint64_t*>(sf_base + uint64_t{tok_arr[s]} * sf_bytes);
+                        if (has0) v0[s] = asc_ldcg(src_sf_p + lane);
+                        if (has1) v1[s] = asc_ldcg(src_sf_p + lane + kFastWqeLanesPerJob);
+                    }
+                }
+                #pragma unroll
+                for (uint32_t s = 0u; s < kFastWqeRowsPerJob; ++s) {
+                    if (row + s < r->rows) {
+                        auto* dst_sf_p = reinterpret_cast<__gm__ uint64_t*>(
+                            sf_src_base + (uint64_t{r->peer} * rows_per_peer + first + s) * sf_bytes);
+                        if (has0) asc_stcg(dst_sf_p + lane, v0[s]);
+                        if (has1) asc_stcg(dst_sf_p + lane + kFastWqeLanesPerJob, v1[s]);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (uint32_t s = 0u; s < kFastWqeRowsPerJob; ++s) {
+                    if (row + s < r->rows) {
+                        auto* src_sf_p = reinterpret_cast<__gm__ uint64_t*>(sf_base + uint64_t{tok_arr[s]} * sf_bytes);
+                        auto* dst_sf_p = reinterpret_cast<__gm__ uint64_t*>(
+                            sf_src_base + (uint64_t{r->peer} * rows_per_peer + first + s) * sf_bytes);
+                        for (uint32_t u = lane; u < sf_u64; u += kFastWqeLanesPerJob) {
+                            asc_stcg(dst_sf_p + u, asc_ldcg(src_sf_p + u));
+                        }
+                    }
                 }
             }
         }

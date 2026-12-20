@@ -65,9 +65,9 @@ inline constexpr uint32_t kDispatchSimtEmitThreads = kBlockM;
 inline constexpr uint32_t kDispatchSimtPeerThreads = kMaxRanks;
 inline constexpr uint32_t kMaxFastExperts = 4096u;
 inline constexpr uint32_t kFastWqeMaxBatchBbs = 128u;
-// Four complete 16-row batched ranges (4 * 11 = 44 BBs <= 48) so N_D=16 Wave 0
-// delivers batch 0 of all 4 owned peers in 1 Doorbell without partial-range splits.
-inline constexpr uint32_t kFastWqeWave0BatchBbs = 48u;
+// Two complete 16-row batched ranges (2 * 11 = 22 BBs) with zero partial-range splitting on Wave 0
+// so FirstRoutedX fires early on N_D=16 while Wave 1+ sends 1 full batch_id round per Doorbell.
+inline constexpr uint32_t kFastWqeWave0BatchBbs = 22u;
 inline constexpr uint32_t kFastWqeMaxRanges = 32u;
 inline constexpr uint32_t kFastWqeMaxLocalExperts = 16u;
 inline constexpr uint32_t kFastWqeLanesPerJob = 16u;
@@ -149,13 +149,13 @@ struct DispatchTileXRChannel {
 };
 static_assert(sizeof(DispatchTileXRChannel) == 48u);
 
-// Deterministic per-src_rank cyclic shift of local expert send order [0..L-1].
-// Eliminates e4/e5 tail starvation at T=256/512 by spreading Wave-0/1/2 traffic
-// evenly across all L local experts so all 6 owners copy blocks in parallel.
+// Deterministic 2-way per-src_rank cyclic shift of local expert send order [0..L-1].
+// For L=6: even ranks send (0,1,2,3,4,5), odd ranks send (3,4,5,0,1,2).
+// Gives e0/e3 100% rank coverage in batch 0 at T=256 and 4 experts (e0,e1,e3,e4)
+// full 128-row blocks in Wave 0 at T=512, combining fast FirstRoutedX with balanced tails.
 DG_DISPATCH_SIMT_CALLEE constexpr uint32_t expert_send_shift(uint32_t src_rank, uint32_t L) {
     if (L <= 2u) return 0u;
-    const uint32_t groups = (L + 1u) / 2u;  // L=6 -> 3 groups of 2: shift in {0, 2, 4}
-    return ((src_rank % groups) * 2u) % L;
+    return (src_rank & 1u) * (L / 2u);
 }
 DG_DISPATCH_SIMT_CALLEE constexpr uint32_t send_pos_to_expert(uint32_t pos, uint32_t shift, uint32_t L) {
     const uint32_t e = pos + shift;

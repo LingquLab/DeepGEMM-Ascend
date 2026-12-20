@@ -435,7 +435,10 @@ private:
             }
             if constexpr (requires(IO& io) { io.help_copy(layout_); }) {
                 if (phase == 5u && (local_id_ >= kMaxParallelOwners || wait_iters >= 2u)) {
-                    io_.help_copy(layout_);
+                    if (io_.help_copy(layout_)) {
+                        ++wait_iters;
+                        continue;
+                    }
                 }
             }
             if (phase != 5u) {

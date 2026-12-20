@@ -13,6 +13,7 @@ inline constexpr uint32_t kPendingBlocks = 16u;
 inline constexpr uint32_t kLookahead = 4u;
 inline constexpr uint32_t kPollEveryBlocks = 4u;
 inline constexpr uint32_t kNotifyBurst = 4u;
+enum class DrainReason { window, wait, pressure, abort, tail };
 enum class StopSite { step, segment, ack, free_slot, notify, reduce, finish };
 
 struct CombinePushState {
@@ -95,8 +96,7 @@ struct Engine {
         return s < blocks ? 1u + (blocks - 1u - s) / io.run.shape.num_block_slots : 0u;
     }
 
-    // The single data QP retires in submission order. No slot reference
-    // except its logical block number survives the segment-local MTE drain.
+    // Retirement follows the MTE window fence and the block's data QP goal.
     __aicore__ bool acknowledge(uint32_t b) {
         const uint32_t slots = io.run.shape.num_block_slots;
         if (io.stopped(StopSite::ack)) return false;
@@ -196,14 +196,13 @@ struct Engine {
                 if (completion > task.completion) task.completion = completion;
             } else break;
         }
-        // Segment-local MTE must finish on normal, backpressure and error exits.
-        // task.completion continues to track only the URMA frontier.
-        io.drain_mte();
+
         if (io.transport_error())
             fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
         if (failed || task.next != task.end) return false;
         const uint32_t b = task.block;
-        if (io.completed(task.completion)) {
+        // Queue even MTE-only owners while a window holds live stages.
+        if (io.mte.idle() && io.completed(task.completion)) {
             if (!acknowledge(b)) return false;
         } else {
             pending[(head + pending_count) % kPendingBlocks] = {task.completion, b};
@@ -217,6 +216,7 @@ struct Engine {
         // Inspect only committed data. Preserve any partial WQE batch and
         // leave the independent Abort budget to the outer service loop.
         if (pending_count && submitted % kPollEveryBlocks == 0u) {
+            if (!io.mte.idle()) io.drain_mte(DrainReason::window);
             io.poll_data();
             if (io.transport_error()) {
                 fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
@@ -236,6 +236,19 @@ struct Engine {
             fail(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, id, limit, high_water);
             return;
         }
+        const auto reason = push_burst(slots, limit);
+        const bool live = !io.mte.idle();
+        if (live) io.drain_mte(reason);
+        if (reason == DrainReason::abort) return;
+        io.flush_data(reason == DrainReason::wait ? 4u : 1u);
+        if (live) retire();
+    }
+
+    __aicore__ DrainReason interruption() const {
+        return failed || io.stopped(StopSite::step) ? DrainReason::abort : DrainReason::pressure;
+    }
+
+    __aicore__ DrainReason push_burst(uint32_t slots, uint32_t limit) {
         // Return to CQ/Abort service after a bounded burst, on backpressure,
         // or when the queue of outstanding completion goals is full.
         for (uint32_t i = 0; i < kPendingBlocks && pending_count < kPendingBlocks &&
@@ -245,8 +258,14 @@ struct Engine {
             if (!push.active) probe(block_slot(next_block, slots), true);
             const bool proceed = !push.active || transfer();
             io.end_slot();
-            if (failed || !proceed) return;
+            if (failed || !proceed) return interruption();
             if (before != next_block) { probe_offset = 1u; continue; }
+            // Don't hold an MTE reference across a stalled preferred slot.
+            if (!io.mte.idle()) {
+                io.drain_mte(DrainReason::wait);
+                if (!retire()) return DrainReason::abort;
+            }
+            io.flush_data(4u);
             // Rotate over every other slot even if the preferred block is
             // indefinitely delayed. A probe can only claim ack+1 in that slot.
             for (uint32_t j = 1; j < slots && j <= kLookahead && !failed &&
@@ -257,10 +276,12 @@ struct Engine {
                 probe(s, false);
                 const bool bypass_ok = !push.active || transfer();
                 io.end_slot();
-                if (!bypass_ok) return;
+                if (failed || !bypass_ok) return interruption();
             }
-            return;
+            if (submitted < limit && pending_count < kPendingBlocks) return DrainReason::wait;
+            break;
         }
+        return submitted == limit ? DrainReason::tail : DrainReason::pressure;
     }
 
     __aicore__ void release(uint32_t s) {
@@ -312,37 +333,90 @@ struct Engine {
         releases_done = true;
     }
 
+    // Only metadata is readable after RouteReady alone. The two plans
+    // correspond to the two input stages of the full-width BF16 path.
+    struct TokenPlan { uint32_t ids[6], count; };
+    TokenPlan plans[2];
+    bool plans_ready = false;
+
+    __aicore__ bool resolve_token(uint32_t token, uint32_t* ids, uint32_t& count) {
+        const auto& shape = io.run.shape;
+        const uint32_t mask = io.expect(token);
+        if (shape.num_topk < 32u && mask >> shape.num_topk) {
+            fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kReturnSlot, token, 0, mask);
+            return false;
+        }
+        count = 0;
+        for (uint32_t k = 0; k < shape.num_topk; ++k) {
+            if (!(mask & (uint32_t{1} << k))) continue;
+            const uint32_t u = io.mapping(token, k);
+            if (u >= uint64_t{shape.num_topk} * shape.num_max_tokens_per_rank) {
+                fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kReturnSlot, token, 0, u);
+                return false;
+            }
+            ids[count++] = u;
+        }
+        return true;
+    }
+
+    __aicore__ bool prime_plans() {
+        if (plans_ready) return true;
+        for (uint32_t i = 0; i < 2; ++i) {
+            const uint64_t token = uint64_t{next_token} + i * g.reduce;
+            if (token >= io.run.shape.num_tokens) break;
+            if (!resolve_token(static_cast<uint32_t>(token), plans[i].ids, plans[i].count)) return false;
+        }
+        plans_ready = true;
+        return true;
+    }
+
+    __aicore__ bool reduce_pipelined() {
+        // Each full batch consumes an even number of stages. Never issue
+        // an input across the next batch's full Stop check.
+        static_assert(kReduceTokensPerStep % 2u == 0u);
+        if (!prime_plans()) return false;
+        for (uint32_t i = 0; i < kReduceTokensPerStep && next_token < io.run.shape.num_tokens; ++i) {
+            if (io.local_stopped(true)) return false;
+            const auto stage = i & 1u;
+            auto& current = plans[stage];
+            if (!i) io.prefetch(stage, next_token, current.ids, current.count);
+            const uint64_t next = uint64_t{next_token} + g.reduce;
+            if (i + 1u < kReduceTokensPerStep && next < io.run.shape.num_tokens) {
+                auto& lookahead = plans[stage ^ 1u];
+                const auto token = static_cast<uint32_t>(next);
+                if (i && !resolve_token(token, lookahead.ids, lookahead.count)) return false;
+                io.prefetch(stage ^ 1u, token, lookahead.ids, lookahead.count);
+            }
+            if (!io.reduce(next_token, current.ids, current.count)) return false;
+            next_token += g.reduce;
+        }
+        plans_ready = false;
+        return true;
+    }
+
     __aicore__ void reduce() {
         if (reduced) return;
-        // Both gates are monotonic within this Engine's epoch.
+        const auto& run = io.run;
+        const bool pipeline = workers > 1u && run.shape.hidden == 5120u && run.shape.num_topk == 6u &&
+            !run.shape.num_shared_experts && !run.output_is_fp32 && !run.enable_rms_norm &&
+            (DEEP_GEMM_COMBINE_SLICE_CHANNELS == 0 || DEEP_GEMM_COMBINE_SLICE_CHANNELS == 5120);
         if (!reduce_ready) {
-            if (io.load(io.run.regions.route_ready) != io.run.epoch || !all_ready()) return;
-            if (workers > 1u && io.stopped(StopSite::reduce)) return;
+            if (io.load(run.regions.route_ready) != run.epoch) return;
+            if (pipeline && !prime_plans()) return;
+            if (!all_ready() || (workers > 1u && io.stopped(StopSite::reduce))) return;
             reduce_ready = true;
         }
-        // Dedicated Reduce already ran the full step-entry check. A shared
-        // worker also checks after Send before switching roles.
         if (workers == 1u && io.stopped(StopSite::reduce)) return;
-        const uint32_t budget = workers == 1u ? kSingleAivTokensPerStep : kReduceTokensPerStep;
-        for (uint32_t i = 0; i < budget && next_token < io.run.shape.num_tokens; ++i) {
-            if (io.local_stopped(true)) return;
-            uint32_t ids[kMaxTopk], count = 0;
-            const uint32_t mask = io.expect(next_token);
-            if (io.run.shape.num_topk < 32u && mask >> io.run.shape.num_topk) {
-                fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kReturnSlot, next_token, 0, mask);
-                return;
+        if (pipeline) {
+            if (!reduce_pipelined()) return;
+        } else {
+            const uint32_t budget = workers == 1u ? kSingleAivTokensPerStep : kReduceTokensPerStep;
+            for (uint32_t i = 0; i < budget && next_token < run.shape.num_tokens; ++i) {
+                if (io.local_stopped(true)) return;
+                uint32_t ids[kMaxTopk], count = 0;
+                if (!resolve_token(next_token, ids, count) || !io.reduce(next_token, ids, count)) return;
+                next_token += g.reduce;
             }
-            for (uint32_t k = 0; k < io.run.shape.num_topk; ++k) {
-                if (!(mask & (uint32_t{1} << k))) continue;
-                const uint32_t u = io.mapping(next_token, k);
-                if (u >= uint64_t{io.run.shape.num_topk} * io.run.shape.num_max_tokens_per_rank) {
-                    fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kReturnSlot, next_token, 0, u);
-                    return;
-                }
-                ids[count++] = u;
-            }
-            if (!io.reduce(next_token, ids, count)) return;
-            next_token += g.reduce;
         }
         if (next_token >= io.run.shape.num_tokens) {
             io.finish_reduce();

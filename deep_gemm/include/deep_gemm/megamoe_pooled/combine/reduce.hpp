@@ -42,7 +42,7 @@ struct Reducer {
     const RunConfig& run;
     UBPlan ub;
     uint32_t task_index = 0, slice_index = 0;
-    bool input_used[2]{}, output_used[2]{}, weight_loaded = false;
+    bool prefetched[2]{}, input_used[2]{}, output_used[2]{}, weight_loaded = false;
 
     __aicore__ explicit Reducer(const RunConfig& r)
         : run(r), ub(ub_plan(r.shape, std::is_same_v<Out, float>, RMS)) {}
@@ -67,6 +67,11 @@ struct Reducer {
         deep_gemm::notify<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{stage});
     }
 
+    __aicore__ void prefetch(uint32_t stage, uint32_t t, const uint32_t* ids, uint32_t count) {
+        load_input(stage, t, ids, count, 0, run.shape.hidden);
+        prefetched[stage] = true;
+    }
+
     __aicore__ bool reduce(uint32_t t, const uint32_t* ids, uint32_t count) {
         // Engine owns batch and per-token stop checks for both adapters.
         if (!ub.ok) return false;
@@ -88,7 +93,8 @@ struct Reducer {
         }
         uint32_t stage = slice_index % 2u;
         const uint32_t first_q = ub.q < run.shape.hidden ? ub.q : run.shape.hidden;
-        load_input(stage, t, ids, count, 0, first_q);
+        if (prefetched[stage]) prefetched[stage] = false;
+        else load_input(stage, t, ids, count, 0, first_q);
         for (uint32_t base = 0; base < run.shape.hidden; base += ub.q) {
             const uint32_t remaining = run.shape.hidden - base;
             const uint32_t q = remaining < ub.q ? remaining : ub.q;
@@ -118,6 +124,11 @@ struct Reducer {
 
     __aicore__ void finish() {
         for (uint32_t i = 0; i < 2u; ++i) {
+            // Stop or invalid metadata may leave a prefetched token unused.
+            if (prefetched[i]) {
+                deep_gemm::wait<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{i});
+                prefetched[i] = false;
+            }
             if (input_used[i]) {
                 deep_gemm::wait<PIPE_V, PIPE_MTE2>(PipeEvent<PIPE_V, PIPE_MTE2>{i});
                 input_used[i] = false;

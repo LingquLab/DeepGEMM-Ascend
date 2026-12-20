@@ -150,7 +150,13 @@ struct IO {
     uint32_t transport_error() const { return fault; }
     bool completed(uint64_t goal) const { return retired >= goal; }
     bool drained() const { return mte.idle() && issued == retired && !pending_control && !fault; }
-    void drain_mte() { mte.drain(); }
+    uint32_t drain_counts[6]{};
+    void drain_mte(c::DrainReason why) {
+        REQUIRE(!mte.idle());
+        ++drain_counts[static_cast<unsigned>(why)];
+        mte.drain();
+    }
+    void flush_data(uint32_t) {}
     bool send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t& goal);
     bool notify(uint32_t peer, bool abort);
     uint32_t expect(uint32_t t) const { return region_ptr<uint32_t>(run.workspace_base, run.regions.expect_mask)[t]; }
@@ -158,7 +164,19 @@ struct IO {
         return region_ptr<uint32_t>(run.workspace_base, run.regions.return_map)[uint64_t{t} * run.shape.num_topk + p];
     }
     bool reduce(uint32_t t, const uint32_t* ids, uint32_t count);
-    void finish_reduce() {}
+    uint32_t prefetches = 0, prefetched[2]{kNone, kNone}, max_prefetched = 0;
+    std::vector<uint32_t> saved_ids[2];
+    void prefetch(uint32_t stage, uint32_t token, const uint32_t* ids, uint32_t count) {
+        REQUIRE(prefetched[stage] == kNone && stage == prefetches % 2u);
+        REQUIRE(load(run.regions.route_ready) == run.epoch);
+        for (uint32_t k = 0; k < run.shape.num_ranks; ++k)
+            REQUIRE(load(run.regions.c_return_ctrl, k) == run.epoch);
+        prefetched[stage] = token;
+        saved_ids[stage].assign(ids, ids + count);
+        ++prefetches;
+        max_prefetched = std::max(max_prefetched, prefetches - outputs);
+    }
+    void finish_reduce() { prefetched[0] = prefetched[1] = kNone; }
 };
 
 struct Rank {
@@ -430,6 +448,11 @@ bool IO::notify(uint32_t peer, bool abort) {
     return true;
 }
 bool IO::reduce(uint32_t t, const uint32_t* ids, uint32_t count) {
+    if (prefetches) {
+        const uint32_t stage = outputs % 2u;
+        REQUIRE(prefetched[stage] == t && saved_ids[stage] == std::vector<uint32_t>(ids, ids + count));
+        prefetched[stage] = kNone;
+    }
     std::vector<float> values(run.shape.hidden);
     float squares[64]{};
     const auto ub = c::ub_plan(run.shape, run.output_is_fp32, run.enable_rms_norm);
@@ -479,10 +502,13 @@ static void test_partition_and_capacity() {
     REQUIRE(c::ub_plan(s, true, true, 1024).ok);
     const auto send_ub = c::send_ub_plan(5120);
     REQUIRE(send_ub.ok && send_ub.row_bytes == 10240u && send_ub.stride == 10240u);
-    REQUIRE(send_ub.buffer[0] == 8192u && send_ub.buffer[1] == 18432u && send_ub.buffer[2] == 28672u && send_ub.used == 38912u && send_ub.stages == 3u);
+    constexpr uint32_t start = c::kWqeBatch == 64u ? 12288u : 8192u;
+    REQUIRE(c::kQueueBytes * 2u <= c::kCopyOffset && c::kCopyOffset + 4096u == start);
+    REQUIRE(send_ub.buffer[0] == start && send_ub.buffer[1] == start + 10240u &&
+            send_ub.buffer[2] == start + 20480u && send_ub.used == start + 30720u && send_ub.stages == 3u);
     auto ep16 = c::send_ub_plan(5120, 16);
-    REQUIRE(ep16.peers == send_ub.used && ep16.used == 39936u);
-    REQUIRE(c::send_ub_plan(5120, kMaxRanks).used == 38912u + kMaxRanks * 64u);
+    REQUIRE(ep16.peers == send_ub.used && ep16.used == start + 31744u);
+    REQUIRE(c::send_ub_plan(5120, kMaxRanks).used == start + 30720u + kMaxRanks * 64u);
     auto tight = c::send_ub_plan((deep_gemm::UBSizeBytes - c::kScratchBytes) / 4u, kMaxRanks);
     REQUIRE(tight.ok && tight.stages == 2u && !tight.peers);
     REQUIRE(c::send_ub_plan(5136).stride == 10368u);
@@ -745,6 +771,70 @@ static void test_reduce_batches() {
         REQUIRE(io.stopped() && io.outputs == (kind ? std::min(17u, (stop_after + 7u) / 8u * 8u) : stop_after));
         REQUIRE(!io.private_load(rank.engines.back()->p.reduce_done));
         REQUIRE(!io.load(rank.run.regions.c_end));
+    }
+}
+
+static void test_mte_windows() {
+    for (unsigned mode : {0u, 1u, 2u, 3u}) {
+        World world(1, 13, 1, 0, 13, 2);
+        auto& rank = *world.ranks[0];
+        auto& io = *rank.adapters[0];
+        const auto rows = rank.blocks[0];
+        rank.blocks.clear();
+        for (const auto& row : rows) rank.blocks.push_back({row});
+        rank.shared.assign(rows.size(), false);
+        world.hold_gdone = 0;
+        for (unsigned i = 0; i < 20; ++i) world.progress();
+        REQUIRE(rank.published == 13 && !io.writes);
+        if (mode == 1) io.backpressure_at = 2;
+        if (mode == 2) io.stop_after_writes = 2;
+        if (mode == 3) {
+            io.store(rank.run.regions.g_done, 0, 1);
+            io.store(rank.run.regions.g_done, 1, 1);
+            world.progress();
+            REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::wait)] == 1);
+            REQUIRE(io.mte.idle() && io.private_load(0) == 1 && io.private_load(1) == 1);
+        }
+        world.hold_gdone = kNone;
+        world.progress();
+        REQUIRE(io.mte.idle());
+        if (mode == 2) {
+            REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::abort)] == 1);
+            REQUIRE(!io.private_load(0) && !io.load(rank.run.regions.block_free) && !io.notifications);
+            continue;
+        }
+        if (mode == 1) REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::pressure)] == 1);
+        world.finish(); world.verify();
+        REQUIRE(io.writes == 13);
+        if (!mode) {
+            REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::window)] == 3);
+            REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::tail)] == 1);
+        }
+    }
+}
+
+static void test_token_prefetch() {
+    for (unsigned mode : {0u, 1u, 2u, 3u}) {
+        World world(2, 19, 6, 0, 2, 4, mode == 2, mode == 3, 5120);
+        auto& rank = *world.ranks[0];
+        auto& io = *rank.adapters[2];
+        world.hold_ready = 1;
+        for (unsigned i = 0; i < 120; ++i) world.progress();
+        const bool pipeline = mode < 2 && c::ub_plan(rank.run.shape, false, false).q == 5120;
+        REQUIRE(rank.engines[2]->plans_ready == pipeline);
+        REQUIRE(!io.prefetches && !io.outputs);
+        if (mode == 1) io.stop_after_outputs = 1;
+        world.hold_ready = kNone;
+        if (mode == 1) {
+            for (unsigned i = 0; i < 20; ++i) world.progress();
+            REQUIRE(io.outputs == 1 && io.prefetches == (pipeline ? 2u : 0u));
+            REQUIRE(io.prefetched[0] == kNone && io.prefetched[1] == kNone);
+            REQUIRE(!io.load(rank.run.regions.c_end));
+        } else {
+            world.finish(); world.verify();
+            REQUIRE(io.outputs == 10 && io.prefetches == (pipeline ? 10u : 0u));
+            REQUIRE(io.max_prefetched == (pipeline ? 2u : 0u));
+        }
     }
 }
 
@@ -1316,6 +1406,8 @@ int main() {
     test_stop_and_notify(); std::puts("PASS all Stop words, non-aligned rank counts and Ready burst retry");
     test_cq_budget(); std::puts("PASS bounded CQ progress and independent control budget");
     test_reduce_batches(); std::puts("PASS Reduce readiness, 4 and 8 token batches, tails and stop");
+    test_mte_windows(); std::puts("PASS four-block MTE windows, partial tail, GDone stall, pressure and abort");
+    test_token_prefetch(); std::puts("PASS gated two-stage token prefetch, partial batch, stop and fallbacks");
     test_quiescent_send(); std::puts("PASS quiescent Send, final Free coordination, single-AIV Reduce and Abort");
     test_peer_channel_index(); std::puts("PASS per-Send peer indices, unified abort entry and constant-time lookup");
     test_udma_guards(); std::puts("PASS UDMA metadata, SQ/CQ, depth and remote EID guards");

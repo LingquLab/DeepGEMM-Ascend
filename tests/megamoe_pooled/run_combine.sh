@@ -3,12 +3,18 @@
 # Build CPU protocol replays or the standalone A5 v2 snapshot binary/runner.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+batch=${COMBINE_WQE_BATCH:-32}
+case "$batch" in
+    32|64) ;;
+    *) echo "COMBINE_WQE_BATCH must be 32 or 64" >&2; exit 2 ;;
+esac
+batch_flag="-DDEEP_GEMM_COMBINE_WQE_BATCH=$batch"
 mode=${1:-cpu}
 build_dir=$(mktemp -d /tmp/pooled-combine-v2.XXXXXX)
 trap 'rm -rf -- "$build_dir"' EXIT
 case "$mode" in
     cpu|sanitize)
-        flags=(-std=c++20 -Wall -Wextra -Werror -O2)
+        flags=("$batch_flag" -std=c++20 -Wall -Wextra -Werror -O2)
         if [[ "$mode" == sanitize ]]; then
             flags+=(-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer)
         fi
@@ -28,15 +34,15 @@ case "$mode" in
 esac
 sdk=${ASCEND_HOME_PATH:?load the target CANN environment first}
 tilexr=${TILEXR_INCLUDE_DIR:?set the include directory of the target TileXR build}
-compiler_flags=(-O2 --npu-arch=dav-3510 --cce-aicore-only
+compiler_flags=("$batch_flag" -O2 --npu-arch=dav-3510 --cce-aicore-only
     -mllvm -enable-hiipu-vf-loop-unroll -mllvm -cce-aicore-dcpreload-args=false
     --cce-disable-vf-stack-reserved-ubuf -Wno-deprecated-declarations -std=c++20
     -Ideep_gemm/include -I"$tilexr" -I"$sdk/aarch64-linux/asc/include/adv_api")
 if [[ -n ${COMBINE_SLICE_CHANNELS:-} ]]; then
     compiler_flags+=(-DDEEP_GEMM_COMBINE_SLICE_CHANNELS="$COMBINE_SLICE_CHANNELS")
-    host_flags=(-DDEEP_GEMM_COMBINE_SLICE_CHANNELS="$COMBINE_SLICE_CHANNELS")
+    host_flags=("$batch_flag" -DDEEP_GEMM_COMBINE_SLICE_CHANNELS="$COMBINE_SLICE_CHANNELS")
 else
-    host_flags=()
+    host_flags=("$batch_flag")
 fi
 CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$sdk/bin/bisheng" "${compiler_flags[@]}" \
     -c tests/megamoe_pooled/combine_snapshot.asc -o "$build_dir/combine.rel.o"

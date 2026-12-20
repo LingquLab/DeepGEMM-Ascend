@@ -18,7 +18,10 @@ __aicore__ inline void fence(uint32_t id = 0u) {
 }
 
 struct Queue {
-    static constexpr uint32_t kBatch = 16, kWqeBytes = 64;
+    static constexpr uint32_t kBatch = kWqeBatch, kWqeBytes = 64;
+    static_assert(kBatch * kWqeBytes == kQueueBytes);
+    static_assert(offsetof(TileXR::UDMASqeCtx, rmtAddrLOrTokenId) == 40 &&
+                  offsetof(TileXR::UDMASgeCtx, tokenId) == 4 && offsetof(TileXR::UDMASgeCtx, va) == 8);
     static_assert(sizeof(TileXR::UDMASqeCtx) == sizeof(CachedPeer::header));
     static_assert(sizeof(TileXR::UDMASqeCtx) + sizeof(TileXR::UDMASgeCtx) == kWqeBytes);
     __gm__ TileXR::UDMAInfo* info = nullptr;
@@ -107,10 +110,7 @@ struct Queue {
         return true;
     }
 
-    __aicore__ bool submit(uint64_t src, uint32_t bytes, uint32_t token, uint64_t& sequence) {
-        auto* sge = scratch + staged * kWqeBytes + sizeof(TileXR::UDMASqeCtx);
-        TileXR::UDMAFillSgeCtx(reinterpret_cast<__ubuf__ TileXR::UDMASgeCtx*>(sge),
-            bytes, reinterpret_cast<__gm__ uint8_t*>(src), token);
+    __aicore__ bool submit(uint64_t& sequence) {
         ++head;
         sequence = ++issued;
         if (++staged == kBatch) flush();
@@ -136,7 +136,9 @@ struct Queue {
         auto* wqe = scratch + staged * kWqeBytes;
         TileXR::UDMAClearWqeScratch(wqe, kWqeBytes);
         if (!fill_header(desc, wqe, dst, head)) return false;
-        return submit(src, bytes, sq->localTokenId, sequence);
+        TileXR::UDMAFillSgeCtx(reinterpret_cast<__ubuf__ TileXR::UDMASgeCtx*>(wqe + sizeof(TileXR::UDMASqeCtx)),
+            bytes, reinterpret_cast<__gm__ uint8_t*>(src), sq->localTokenId);
+        return submit(sequence);
     }
 
     __aicore__ bool cache_header(__gm__ const CommChannelDesc& desc, __ubuf__ CachedPeer* peer) {
@@ -145,20 +147,24 @@ struct Queue {
         return fill_header(desc, reinterpret_cast<__ubuf__ uint8_t*>(peer->header), peer->return_base, 0u);
     }
 
-    // The template comes from TileXR, including EID, token, flags and reserved
-    // fields. Only the SQ position/owner and remote address change per WRITE.
+    // C8: one store per 64-bit word. Keep TileXR's routing/token/reserved bits.
     __aicore__ bool write_cached(__ubuf__ const CachedPeer* peer, uint64_t src, uint64_t dst,
                                  uint32_t bytes, uint64_t& sequence) {
         if (error || !reserve()) return false;
         auto* words = reinterpret_cast<__ubuf__ uint64_t*>(scratch + staged * kWqeBytes);
-        for (uint32_t i = 0; i < sizeof(peer->header) / sizeof(uint64_t); ++i)
-            words[i] = peer->header[i];
-        auto* header = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(words);
-        header->sqeBbIdx = head % TileXR::TILEXR_UDMA_SQ_BB_COUNT;
-        header->owner = ((head / TileXR::TILEXR_UDMA_SQ_BB_COUNT) & 1u) == 0u;
-        header->rmtAddrLOrTokenId = static_cast<uint32_t>(dst);
-        header->rmtAddrHOrTokenValue = static_cast<uint32_t>(dst >> 32u);
-        return submit(src, bytes, peer->local_token, sequence);
+        constexpr uint32_t depth = TileXR::TILEXR_UDMA_SQ_BB_COUNT;
+        static_assert(depth <= 65536u && (depth & (depth - 1u)) == 0u);
+        constexpr uint64_t position = 0x8000ffffull;
+        const uint64_t owner = static_cast<uint64_t>((head & depth) == 0u) << 31u;
+        words[0] = (peer->header[0] & ~position) | owner | (head & (depth - 1u));
+        words[1] = peer->header[1];
+        words[2] = peer->header[2];
+        words[3] = peer->header[3];
+        words[4] = peer->header[4];
+        words[5] = dst;
+        words[6] = (uint64_t{peer->local_token} << 32u) | bytes;
+        words[7] = src;
+        return submit(sequence);
     }
 
     // Continue the bounded poll only after retiring a valid, available CQE.
@@ -219,7 +225,7 @@ struct MteRowOps {
 // Synchronous path for control messages and the single-AIV configuration.
 // URMA payload SGEs continue to reference registered Z directly.
 __aicore__ inline void mte_copy(uint64_t src, uint64_t dst, uint32_t bytes) {
-    auto* ub = reinterpret_cast<__ubuf__ uint8_t*>(uintptr_t{4096});
+    auto* ub = reinterpret_cast<__ubuf__ uint8_t*>(uintptr_t{kCopyOffset});
     for (uint32_t off = 0; off < bytes; off += 4096u) {
         const uint32_t n = bytes - off < 4096u ? bytes - off : 4096u;
         copy_gm_to_ub(ub, reinterpret_cast<__gm__ uint8_t*>(src + off), 1, n, n);

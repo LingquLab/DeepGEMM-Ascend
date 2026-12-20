@@ -17,7 +17,7 @@ struct DeviceIO {
     PrivateLayout p;
     StopSignals<DeviceMemOps> stop;
     PeerChannels<DeviceMemOps> peer_channels;
-    Queue data{0u}, control{2048u};
+    Queue data{0u}, control{kQueueBytes};
     MteRowOps mte_ops;
     SegmentMte<MteRowOps> mte;
     bool async_mte;
@@ -152,7 +152,10 @@ struct DeviceIO {
     }
     __aicore__ bool completed(uint64_t goal) const { return data.retired >= goal; }
     __aicore__ bool drained() const { return mte.idle() && data.drained() && control.drained(); }
-    __aicore__ void drain_mte() { mte.drain(); }
+    __aicore__ void drain_mte(DrainReason) { mte.drain(); }
+    __aicore__ void flush_data(uint32_t threshold) {
+        if (data.staged >= threshold) data.flush();
+    }
     __aicore__ void send_mte(uint64_t source, uint64_t destination, uint32_t bytes) {
         if (async_mte) mte.submit(source, destination, bytes);
         else mte_copy(source, destination, bytes);
@@ -229,6 +232,9 @@ struct DeviceIO {
     __aicore__ uint32_t mapping(uint32_t t, uint32_t k) const {
         return DeviceMemOps::load32(region_ptr<uint32_t>(run.workspace_base, run.regions.return_map) +
             uint64_t{t} * run.shape.num_topk + k);
+    }
+    __aicore__ void prefetch(uint32_t stage, uint32_t t, const uint32_t* ids, uint32_t count) {
+        reducer.prefetch(stage, t, ids, count);
     }
     __aicore__ bool reduce(uint32_t t, const uint32_t* ids, uint32_t count) { return reducer.reduce(t, ids, count); }
     __aicore__ void finish_reduce() { reducer.finish(); }

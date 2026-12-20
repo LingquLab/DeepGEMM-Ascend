@@ -1,5 +1,14 @@
 # Combine v2 implementation and validation
 
+## 逐轮对齐与 D5、M1、C7、C8、R1、S3-A
+
+对照提交 `57665ca` 保留 `29637e1` 的设备实现，增加每个正式 epoch 单独校准并放行的测试模式。本轮优化版保留这个入口。两版本的 A5 编译及 EP16 数据待实测，下方历史数据来自各自标注的旧版。当前环境无 CANN 和 NPU。
+
+- 以 TileXR `f7508411` 头文件及测试桩执行 `run_combine.sh` 和 `run_combine_distributed.sh`。32 和 64 条 WQE 的 CPU、ASan/UBSan 均通过，包含共享 ABI、TileXR WRITE 逐字节核对、SQ 与计数回绕、五项启动器测试和 2/16 rank 逻辑时钟回放。
+- 连续 13 块纯 MTE 回放记录 3 次四块排空、1 次尾部排空。另测首选 GDone 延迟、提交背压及中途停止，验证 SendDone 和 Free 时序。次数来自 CPU 模型。
+- H5120、TopK6、19 token 的双阶段回放扣住一个来源的 RankReady，验证只解析映射。释放后核对预取顺序、尾批、停止与 FP32、RMS 回退。另以强制 Q=1024 通过 CPU 回放。CPU 只验证调度和数值模型，设备事件时序仍需实测。
+- 普通及 trace 的 Host 和入口做过 C++ 替身语法检查。上机须重编两端，按[多机测试说明](../../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md)区分 once 与 each，不合并统计。
+
 ## 2026-12-20 单次时钟对齐和 S2、I1、C6、N1、D4
 
 本轮实现基于 `bed02c9`，实现提交时本机没有 CANN 和 NPU。随后已对准确提交
@@ -33,14 +42,14 @@ No shared v2 structure or other pool implementation is changed.
 - `channels.hpp` supports an optional Host-prepared per-Send index. Without
   the epoch and descriptor-count stamp each Send worker builds its own index.
   Only S0 populates remote abort entries. Reduce-only AIVs skip both paths.
-- `transport.hpp`: registered Z direct WRITE, UB WQE batches of up to 16,
+- `transport.hpp`: registered Z direct WRITE, UB WQE batches of 32 or 64,
   tail flush, ordered batch completion and bounded CQ progress. One manager owns
   each physical SQ/CQ, including aliases across peers. S0 owns one independent
   all-rank abort QP. Dedicated Send AIVs use up to three full-row UB buffers for local,
   shared and peer-memory payloads. Control words and single-AIV configurations
   retain the synchronous 4 KiB scratch path.
-- `mte.hpp`: shared Host/Device segment scheduler, alternating buffers by actual
-  MTE submissions, reuse dependencies and unified drain on all transfer exits.
+- `mte.hpp`: shared Host/Device window scheduler, alternating buffers by actual
+  MTE submissions, with reuse dependencies and bounded cross-block draining.
 - `reduce.hpp`: separate input/output ping/pong, vector-aligned H slices with
   tightly packed actual tail widths, existing `vf_combine_reduce`, runtime-H RMS
   with the existing instruction order and BF16 intermediate rounding.
@@ -62,11 +71,11 @@ The private sizing helper includes this storage; Host and Device must be rebuilt
 together. The peer index uses the existing private allocation. Its self entry
 can hold the Host stamp. Controls and uncached writes use the GM index directly.
 
-Send UB retains the first 8 KiB for WQEs, control and RowDesc, followed
+Send UB reserves 8 KiB (12 KiB with 64 WQEs) for queues, control and RowDesc, followed
 by three `align_up(2*H,128)` buffers (two under capacity pressure) and an optional
-64 B per peer for Return bases and WRITE templates. At H=5120 and EP16 this is 39 KiB. A transfer
-call drains outstanding reuse events, explicitly fences MTE2/MTE3 to Scalar and
-performs a DDR barrier before returning. No MTE work survives that segment, so
+64 B per peer for Return bases and WRITE templates. At H=5120 and EP16 this is 39 or 43 KiB. Each
+window drains outstanding reuse events, explicitly fences MTE2/MTE3 to Scalar and
+performs a DDR barrier before retirement. No MTE work survives that window, so
 the local FIFO needs only a logical block number and its URMA completion goal.
 WQE publication may serialize parts of the same MTE3 pipeline; no speedup claim
 is inferred from the reduced DMA instruction count.

@@ -14,6 +14,8 @@ static uint64_t addr(T* p) { return reinterpret_cast<uint64_t>(p); }
 int main() {
     alignas(64) static uint8_t ring[TILEXR_UDMA_SQ_BB_COUNT][64];
     alignas(64) uint8_t scratch[combine::Queue::kBatch * 64]{};
+    constexpr uint32_t batch = combine::Queue::kBatch;
+    constexpr uint32_t rows = batch + 3u;
     uint32_t head = 0, tail = 0, bell = 0, count = 0, cq_tail = 0;
     UDMAWQCtx sq[2]{};
     UDMACQCtx cq[2]{};
@@ -42,6 +44,10 @@ int main() {
         mem[i].eidAddr = addr(eid[i]);
         mem[i].rmtTokenValue = 0x123abc + i;
         mem[i].tid = i + 4;
+        mem[i].tpn = 0xfff123u + i;
+        mem[i].tokenValueValid = 1;
+        mem[i].targetHint = 123;
+        mem[i].rmtJettyType = 2;
         channels[i].info = addr(&info);
         channels[i].peer = desc[i].peer_rank = i;
         desc[i].channel_handle = addr(&channels[i]);
@@ -61,25 +67,25 @@ int main() {
                 for (unsigned i = 0; i < 2; ++i) assert(q.cache_header(desc[i], peers + i));
             }
             uint64_t seq = 0;
-            for (uint32_t i = 0; i < 19; ++i) {
+            for (uint32_t i = 0; i < rows; ++i) {
                 const uint64_t src = 0xabc000000ULL + i * 10240ULL;
                 const uint64_t dst = 0x9ffffffe0ULL + i * 10240ULL;
                 assert(cached ? q.write_cached(peers + i % 2, src, dst, 10240, seq)
                               : q.write(desc[i % 2], src, dst, 10240, seq));
                 assert(seq == i + 1);
-                if (i < 15) assert(count == 0 && q.staged == i + 1);
-                if (i == 15) assert(bell == start + 16 && count == 1 && q.staged == 0);
+                if (i + 1u < batch) assert(count == 0 && q.staged == i + 1);
+                if (i + 1u == batch) assert(bell == start + batch && count == 1 && q.staged == 0);
             }
             q.flush();
             q.flush();
-            assert(count == 2 && bell == start + 19 && head == bell && !q.staged && !q.drained());
-            for (uint32_t i = 0; i < 19; ++i) {
+            assert(count == 2 && bell == start + rows && head == bell && !q.staged && !q.drained());
+            for (uint32_t i = 0; i < rows; ++i) {
                 alignas(64) uint8_t ref[64]{};
                 const uint64_t src = 0xabc000000ULL + i * 10240ULL;
                 const uint64_t dst = 0x9ffffffe0ULL + i * 10240ULL;
                 UDMAFillSqeCtx<UDMAOpcode::WRITE>(reinterpret_cast<UDMASqeCtx*>(ref),
                     reinterpret_cast<uint8_t*>(dst), mem + i % 2, start + i,
-                    (i == 15 || i == 18) ? TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION : 0u);
+                    (i + 1u == batch || i + 1u == rows) ? TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION : 0u);
                 UDMAFillSgeCtx(reinterpret_cast<UDMASgeCtx*>(ref + sizeof(UDMASqeCtx)), 10240,
                                reinterpret_cast<uint8_t*>(src), 500);
                 assert(!std::memcmp(ref, ring[(start + i) % sq[0].depth], sizeof(ref)));

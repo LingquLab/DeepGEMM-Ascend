@@ -4,12 +4,18 @@
 set -euo pipefail
 repo_dir=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$repo_dir"
+batch=${COMBINE_WQE_BATCH:-32}
+case "$batch" in
+    32|64) ;;
+    *) echo "COMBINE_WQE_BATCH must be 32 or 64" >&2; exit 2 ;;
+esac
+batch_flag="-DDEEP_GEMM_COMBINE_WQE_BATCH=$batch"
 mode=${1:-build}
 case "$mode" in
     cpu|sanitize)
         check_dir=$(mktemp -d /tmp/pooled-combine-distributed.XXXXXX)
         trap 'rm -rf -- "$check_dir"' EXIT
-        flags=(-std=c++20 -O2 -Wall -Wextra -Werror)
+        flags=("$batch_flag" -std=c++20 -O2 -Wall -Wextra -Werror)
         if [[ "$mode" == sanitize ]]; then
             flags+=(-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer)
         fi
@@ -38,11 +44,11 @@ tilexr_include=${TILEXR_INCLUDE_DIR:-${TILEXR_PREFIX:?set TILEXR_PREFIX or TILEX
 tilexr_library=${TILEXR_LIBRARY_DIR:-${TILEXR_PREFIX:?set TILEXR_PREFIX or TILEXR_LIBRARY_DIR}/lib64}
 test -f "$tilexr_include/tilexr/comm/api.h"
 test -f "$tilexr_library/libtile-comm.so"
-kernel_flags=(-O2 --npu-arch=dav-3510 --cce-aicore-only
+kernel_flags=("$batch_flag" -O2 --npu-arch=dav-3510 --cce-aicore-only
     -mllvm -enable-hiipu-vf-loop-unroll -mllvm -cce-aicore-dcpreload-args=false
     --cce-disable-vf-stack-reserved-ubuf -Wno-deprecated-declarations -std=c++20
     -Ideep_gemm/include -I"$tilexr_include" -I"$sdk/aarch64-linux/asc/include/adv_api")
-host_flags=(-std=c++20 -O2 -Wall -Wextra -Werror -Ideep_gemm/include -I"$tilexr_include" -I"$sdk/include")
+host_flags=("$batch_flag" -std=c++20 -O2 -Wall -Wextra -Werror -Ideep_gemm/include -I"$tilexr_include" -I"$sdk/include")
 if [[ -n ${COMBINE_SLICE_CHANNELS:-} ]]; then
     kernel_flags+=(-DDEEP_GEMM_COMBINE_SLICE_CHANNELS="$COMBINE_SLICE_CHANNELS")
     host_flags+=(-DDEEP_GEMM_COMBINE_SLICE_CHANNELS="$COMBINE_SLICE_CHANNELS")

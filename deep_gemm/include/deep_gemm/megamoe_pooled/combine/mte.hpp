@@ -1,9 +1,9 @@
 #pragma once
 
 // Copyright (c) 2026, DeepGEMM Ascend contributors.
-// Segment-local two/three-stage scheduling shared by A5 and CPU replay.
+// Windowed two/three-stage scheduling shared by A5 and CPU replay.
 // drain consumes outstanding reuse events and retires all reads/writes; no MTE
-// work survives a transfer call or requires a GM completion sequence.
+// work survives a push burst or requires a GM completion sequence.
 #include <deep_gemm/megamoe_pooled/combine/config.hpp>
 
 namespace deep_gemm::megamoe_pooled::combine {

@@ -7,7 +7,13 @@ Host/device，通过 EP16 BS256 正确性、普通版性能和 512 B Trace profi
 新一轮仍须核对最新 RESULT、保存回执和
 占用状态，不从历史成功推断设备仍空闲或新任务已经结束。
 
-## 当前 29637e1 入口
+## 当前逐轮对齐入口
+
+先在相同机器上用 `57665ca` 采集旧内核逐轮对齐基线，再重建本轮优化版本。普通版传 `--iterations 60 --warmup 10 --clock-align 1 --clock-align-mode each`，trace 传 `--iterations 53 --warmup 3 --clock-align 1 --clock-align-mode each`。每卡应有 50 条 COMBINE_CLOCK，trace 的 rank 0 另有 50 条 COMBINE_START。以 rank 和 epoch 对应时钟模型。msprof 仅取同名 Combine 入口，排除校准和放行算子。默认预留时间会额外占用约 10 秒，计入 launcher 超时。
+
+新版本默认 32 条 WQE，64 条须设置 `COMBINE_WQE_BATCH=64` 重编。新 trace 保留 512 B 记录，diagnostics 有 16 项。复用历史脚本时需更新提交号、字段和时钟条数断言。详见[多机测试说明](../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md)。
+
+## 历史 29637e1 入口
 
 当前脚本固定 `29637e1`，重新构建普通版和 trace 版的 Host 与设备二进制，
 核对每 AIV 512 B、每目标 128 B 时间戳和逐发送 rank 的 Ready 命中记录。

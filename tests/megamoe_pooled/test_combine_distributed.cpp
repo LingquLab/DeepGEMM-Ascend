@@ -187,6 +187,9 @@ void test_trace_record() {
     sender.detail[trace::row_batches] = sender.detail[trace::slot_scan_count] = 12;
     sender.metrics[trace::submitted_blocks] = sender.metrics[trace::stop_ack] = 12;
     sender.metrics[trace::last_ack_tick] = 799;
+    sender.diagnostics[trace::first_data_wqe_tick] = 375;
+    sender.diagnostics[trace::data_wqes] = sender.send_rows;
+    sender.diagnostics[trace::data_doorbells] = 6;
     sender.metrics[trace::last_data_wqe_tick] = 575;
     sender.metrics[trace::last_data_cqe_tick] = 690;
     sender.detail[trace::stop_poll_count] = 48;
@@ -194,6 +197,12 @@ void test_trace_record() {
     sender.diagnostics[trace::first_poll_tick] = 400;
     sender.diagnostics[trace::last_poll_tick] = 685;
     t::require(trace::valid(sender, 2, 3, 0, true, false, 16), "valid Send trace rejected");
+    sender.diagnostics[trace::first_data_wqe_tick] = 576;
+    t::require(!trace::valid(sender, 2, 3, 0, true, false, 16), "reversed doorbell timestamps");
+    sender.diagnostics[trace::first_data_wqe_tick] = 375;
+    sender.diagnostics[trace::window_drains] = 1;
+    t::require(!trace::valid(sender, 2, 3, 0, true, false, 16), "excessive window drains");
+    sender.diagnostics[trace::window_drains] = 0;
     t::require(trace::valid_ready(sender, {825}) && !trace::valid_ready(sender, {799}) &&
                !trace::valid_ready(sender, {851}), "Ready timeline bounds");
     sender.metrics[trace::last_data_cqe_tick] = 801;

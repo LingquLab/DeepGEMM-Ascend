@@ -199,13 +199,13 @@ end    = begin + q + (1 if i < rem else 0)
 
 1. 发送游标从逻辑块 0 开始。正常顺推由 `b` 直接算出 `s=b%B`、`g=1+b/B`。顺序游标达到已提交块号上界时不读取 SendDone。一次调度最多尝试 16 次顺序推进。
 2. 当前块未就绪时，每轮额外探测最多 4 个其他物理槽，持续未就绪时轮转偏移，覆盖全部槽。旁路只能认领该核 `SendDone[s]+1` 对应的一代。通过本核已确认代次和待回收队列去重。顺序游标再次经过这些块时跳过已提交的块。
-3. MTE 在分段结束时排空。无未完成 URMA 的块直接确认。其余块把逻辑块号和 URMA 完成序号放入核内 16 项 FIFO。每核单数据 QP 按提交序号回收，FIFO 满时先推进 CQ。向 FIFO 提交后无需等 CQ 即可发送下一块。每项占 16 B，共 256 B。该容量和 WQE 批量分别控制不同资源。
+3. **M1** 连续发送最多 4 个逻辑块后排空 MTE。存在未排空的 MTE 或尚未完成的 URMA 时，把块号和本块 URMA 完成序号放入核内 16 项 FIFO。MTE 排空后按单数据 QP 的完成边界逐块确认。没有在途 MTE 且本块 URMA 已完成时可直接确认。FIFO 满时排空窗口、提交 WQE 尾批并返回外层推进 CQ。
 4. 协调核独立轮转检查自己负责的槽，每轮最多 4 个。只有同代 GDone 和全部 SendDone 成立才可发布 Free。即使发送游标停滞、尚未收到 DEnd 或已经发布 DataDone，仍推进未完成的 Free。
 5. 每核对每个逻辑块只计一次提交，空分段同样计数。收到 DEnd 后，要求最大已提交块号小于 nblocks，已提交块数等于 nblocks，当前段、待回收队列及传输队列全部排空，才能发布 DataDone。S0 发布 CEnd 前继续逐槽验证最终 Free 代次。
 
 **停止检查**　调度入口完整检查本轮 LocalStop、池 Abort 及 PeerAbort。每段开始和背压恢复时从下一行重新计数，第 0、8、16… 行执行完整检查，其余行检查 LocalStop。空槽探测不再逐槽重复完整检查。SendDone、Free、DataDone、RankReady、NotifyDone 及 CEnd 发布前保留完整检查。停止后禁止继续发布成功信号，已发操作仍须排空或由 Host 隔离。
 
-**S2 停止信号读取**　每核初始化时只保存三个 GM 基址、rank 数和 epoch。完整检查每次重新读取信号，每组先发起四个相互独立的标量读再判断。EP8、16、32 采用固定循环边界，其余规模按四个一组加尾项处理。EP16 正常路径仍读 1 个 LocalStop、5 个池 Abort 和 16 个 PeerAbort，优化目标是地址计算和分支开销。检查点及成功发布条件保持不变。
+**S2 停止信号读取**　每核初始化时只保存三个 GM 基址、rank 数和 epoch。完整检查每次重新读取信号，每组先发起四个相互独立的标量读再判断。EP8、16、32 采用固定循环边界，其余规模按四个一组加尾项处理。EP16 正常路径仍读 1 个 LocalStop、5 个池 Abort 和 16 个 PeerAbort，优化目标是地址计算和分支开销。检查点及成功发布条件保持不变。 **S3-A** 对 EP16 显式展开 4 组各 4 个 PeerAbort 读取，组间没有依赖分支，检查频率不变。
 
 ### 4.2 Z 的读取与目的地址
 
@@ -217,9 +217,9 @@ end    = begin + q + (1 if i < rem else 0)
 
 ### 4.3 本地与机内 MTE 路径
 
-自环将数据写入本地 Return，shared 写入本地 Shared。机内走 MTE 时按目标卡通道取得可写 GM 地址。专用 Send AIV 使用整行三缓冲，异步范围限制在当前 `transfer()` 调用内。
+自环将数据写入本地 Return，shared 写入本地 Shared。机内走 MTE 时按目标卡通道取得可写 GM 地址。专用 Send AIV 使用整行三缓冲，行缓冲可跨块轮换，异步范围限制在当前发送窗口内。
 
-令 `row_bytes=2*H`、`stride=align_up(row_bytes,128)`。Send 核 UB 布局如下，容量计算使用受检的 64 位运算，启动前拒绝无法放下两行的配置。
+令 `row_bytes=2*H`、`stride=align_up(row_bytes,128)`。Send 核 UB 布局如下，容量计算使用受检的 64 位运算，启动前拒绝无法放下两行的配置。 表中为默认 32 条 WQE 的布局。64 条时两个队列各占 4096 B，Control 起点为 4096，其余区域的起点整体增加 4096 B。
 
 | UB 区域 | 起始字节 | 容量 |
 |---|---:|---:|
@@ -232,12 +232,12 @@ end    = begin + q + (1 if i < rem else 0)
 | Stage 2（容量允许时） | 8192 + 2×stride | stride |
 | 可选 peer 缓存 | 8192 + stages×stride | R×64 B |
 
-**C3**　H=5120 时 row_bytes=stride=10240 B，三缓冲基础占用 38 KiB，EP16 加上 peer 缓存共 39 KiB。UB 只能容纳两行时回退到两个 Stage，剩余容量不足时通过 GM 索引访问 peer。每个缓冲只保存一个专家结果行，独立 Reduce AIV 的 UB 布局不变。单 AIV 交替执行 Send/Reduce 时保留原 [4096,8192) 的同步分段搬运区，关闭两种缓存。Ready/PeerAbort 等控制字保留同步 MTE 或原 URMA 路径。
+**C3**　H=5120 时 row_bytes=stride=10240 B，三缓冲基础占用 38 KiB，EP16 加上 peer 缓存共 39 KiB。UB 只能容纳两行时回退到两个 Stage，剩余容量不足时通过 GM 索引访问 peer。每个缓冲只保存一个专家结果行，独立 Reduce AIV 的 UB 布局不变。单 AIV 交替执行 Send/Reduce 时保留队列后的 4096 B同步分段搬运区，关闭两种缓存。Ready/PeerAbort 等控制字保留同步 MTE 或原 URMA 路径。
 
 - 仅在实际提交 MTE 数据行时递增 `mte_issued`，按 `mte_issued % stages` 轮换缓冲。穿插的 URMA 行不占缓冲、不改变该序号，不能按原始 row 奇偶选择缓冲。
 - 各 Stage 使用独立的核内事件 0、1、2。`MTE2 → MTE3` 保证当前行读入后才能写出，`MTE3 → MTE2` 保证上一次写出后才能覆盖同一缓冲。提交后不做逐行 `PIPE_S` 等待，使下一行 MTE2 可以和上一行 MTE3 重叠。
-- 当前分段正常结束、URMA SQ 背压、非法 Row 或停止信号退出时，统一 drain 本次已提交的 MTE：消费实际使用缓冲的复用事件，显式汇合 `PIPE_MTE2 → PIPE_S`、`PIPE_MTE3 → PIPE_S` 并执行 GM 可见性屏障。排空后才保存任务和判断 SendDone，异常或停止路径禁止发布成功状态。空段、纯 URMA 段不增加 MTE 排空等待。
-- MTE 不遗留到下一次 transfer 或其他槽位，因此 `CombinePushState.completion` 仍只记录 URMA 完成序号，不新增 GM 完成字段或跨模块同步信号。SendDone 必须同时满足本段 MTE 已完成、行全部提交、URMA 完成证据到达和未停止；Free、DataDone、RankReady 的公共条件不变。
+- 以核内累计提交块数的 4 的倍数为窗口边界。遇首选槽阻塞、提交背压、尾批、错误或停止时提前排空，消费使用过的各 Stage 复用事件，汇合 `PIPE_MTE2 → PIPE_S` 和 `PIPE_MTE3 → PIPE_S`，执行 GM 可见性屏障。纯 URMA 窗口无需 MTE 排空。
+- 窗口内没有 MTE 完成证据时不发布对应的 SendDone。排空后，各块仍须单独核对 URMA 完成序号和 Stop。停止或失败时禁止补发成功信号。保留未提交行游标和 URMA 边界，绝不重发已提交行。公共 Free、DataDone 和 RankReady 条件不变。
 - 机内远端写入还需满足所用后端对目的卡可见性的规定。只有通过本地可读检查或取得远端可读证明，才计入本轮 DataDone。URMA WQE 发布也使用 MTE3，可能压缩流水重叠空间，实际收益须在 A5 测量。
 
 ### 4.4 跨机 URMA 路径
@@ -275,9 +275,11 @@ end    = begin + q + (1 if i < rem else 0)
 | 网卡已读完源 | 回收对应暂存位置或解除对 Z 的引用 | 数据写入在目的端可读 |
 | 目的端可读 | 将对应数据计入本核写入完成范围 | 所有核、所有路径均完成，才能发布 RankReady |
 
-**C2 满批提交**　第 16 条 WQE 填好后立即给批末设置有序完成标记、搬入 SQ 并敲门铃。余量不足时提交已有批次，未满的尾批最迟在下一次 service 提交，无需等下一块。按后端约定检查 CQE 的成功状态和覆盖范围。若批末完成不能覆盖前序请求，逐项取得完成证据。跨队尾回绕保留逻辑序号，不能仅比较环形下标。CQ 等待期间仍处理其他队列、槽位和异常。
+**C7 批量提交**　默认每 32 条 WQE 提交一次，可用 `COMBINE_WQE_BATCH=64` 重建。批末按 TileXR 规则设置有序完成标记，搬入 SQ 并敲门铃。等待 GDone 时已有至少 4 条就提交，较小尾批最迟在下次 service 提交。遇背压、FIFO 满或结束时提交尾批。C6 轮询不强制截断跨窗口的大批次。
 
-每次外层调度分别为数据 CQ 和 Abort CQ 提供最多 8 个 CQE 的回收额度。逐项确认成功后更新完成序号和队尾，队列为空、下一项未就绪或发生错误时立即结束该队列的本次轮询。WQE 提交批量保持 16 条。
+**C8 描述符**　数据快速路径沿用 TileXR 产生的 peer 模板。按 8 个 64 位字写入位置与 owner、路由与 token、远端地址、长度与本地 token、源地址。未缓存路径和控制消息仍调用 TileXR 编码。用实际 TileXR 头文件逐字节比对两种批量的满批、尾批和回绕。
+
+每次外层调度分别为数据 CQ 和 Abort CQ 提供最多 8 个 CQE 的回收额度。逐项确认成功后更新完成序号和队尾，队列为空、下一项未就绪或发生错误时立即结束该队列的本次轮询。
 
 **C6 发送中回收**　每核每提交 4 个逻辑块且存在待回收块时，额外尝试读取最多 8 个数据 CQE，只查询已提交的 WQE，保留未满的尾批。按原有完成序号从队首推进 SendDone，逐项复查停止信号。队列错误或停止立即结束本次发送。16 项待回收容量和外层 Abort 预算保持不变。
 
@@ -317,6 +319,8 @@ end    = begin + q + (1 if i < rem else 0)
 核 a 依次处理 `t=a, a+Nreduce, … < T[r]`。设 t 是该核第 n 个任务（从 0 开始），则 `t=a+n*Nreduce`。一个 token 的所有通道均由该核完成。核间不传中间累加结果。
 
 本轮首次取得 RouteReady 和全部 RankReady 后，核内记录就绪状态。**A6**　专用 Reduce 核每批最多处理 8 个 token，单 AIV 交替执行时上限为 4。Engine 在批首完整检查停止信号，批内逐 token 读 LocalStop。池和对端 Abort 的检查间隔至多一批。尾批按剩余数量执行。末批写回排空后再次检查停止信号，确认正常才发布 ReduceDone。
+
+**R1 跨 token 预取**　多 AIV、BF16 输出、H5120、TopK6、无 Shared 和 RMS 且 Q=H 时，专用 Reduce 核取得 RouteReady 后可提前解析本核前两个 token 的 Expect 和 ReturnMap。全部 RankReady 命中并复查 Stop 后才发起 Return 读取。批内提前向另一输入 Stage 发射下一 token 的 MTE2，按有效 TopK 顺序归约，输出缓冲独立轮换。每批最多 8 个 token，预取不跨批，尾批不越界。停止或元数据错误时消费未使用的 MTE2 完成事件并清理输出流水。其他配置沿用原路径。
 
 1. 读取 `Expect[t]`，按 p 升序提取有效位并查 `ReturnMap[t,p]`。只对有效编号访问 `Return[u,:]`。无效位置不搬入。紧凑编号不保证行距一致，仅当实际地址满足等距条件时才合并 DMA。
 2. 若 `F>0`，把一行 `Shared[t,:]` 放在全部 routed 行之后。每个 token 的有效行地址可跨片复用。`P=32` 时使用完整 32 位掩码，shared 单独记录，不对 32 位整数左移 32 位。
@@ -531,9 +535,9 @@ Z 直发的价值取决于减少的复制与增加的源区占用时间。对比
 3. 按 6.4 完成握手。公共入口通过 `dispatch_pooled_kernel` 将分配给 C 的 AIV 交给 `run_combine_pool`。联调时可由 Mock 提供其他池的 GM 载荷和信号，布局和发布顺序与真实上游一致。
 4. 成功时核对 CEnd、每槽最终 Free 值、Y 和保护区。失败时保留 Error、停止传播路径及在途状态。仅在全局退休后复用 workspace。
 
-**I1 独立入口**　普通和 trace 快照入口用单次 MTE2 把 `sizeof(RunConfig)` 字节从 GM 读入 UB 偏移 4096 的临时区，按 64 位字复制到核内结构。只对齐 UB 行距，GM 读取长度等于实际结构大小。用事件 7 完成 MTE2→S 和 S→MTE2 交接，建 IO 前结束临时区访问。仅影响独立测试入口，公共入口仍接收核内常量引用。
+**I1 独立入口**　普通和 trace 快照入口用单次 MTE2 把 `sizeof(RunConfig)` 字节从 GM 读入 UB 中两个队列之后的临时区，按 64 位字复制到核内结构。只对齐 UB 行距，GM 读取长度等于实际结构大小。用事件 7 完成 MTE2→S 和 S→MTE2 交接，建 IO 前结束临时区访问。仅影响独立测试入口，公共入口仍接收核内常量引用。
 
-**D4 诊断与对齐**　独立测试在预热结束、首次正式启动前校准并放行一次。之后 trace 在既有校验会合汇总逐轮入口偏差，配合初始化分段、CQ 轮询和逐源 RankReady 命中时间定位慢轮。普通版计时只取 Combine kernel。配置与输出字段见[多机测试说明](../../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md)。
+**D5 诊断与对齐**　独立测试默认在每个正式轮次前校准并放行，`once` 可切换为只对齐首轮。 trace 在既有校验会合汇总逐轮入口偏差，配合初始化分段、CQ 轮询和逐源 RankReady 命中时间定位慢轮。普通版计时只取 Combine kernel。配置与输出字段见[多机测试说明](../../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md)。
 
 ### 9.2 最小输入与参考结果
 

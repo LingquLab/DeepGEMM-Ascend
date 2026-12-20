@@ -43,6 +43,8 @@ bash tests/megamoe_pooled/run_combine_distributed.sh build
 `COMBINE_SLICE_CHANNELS=1024` 可在构建时强制 Reduce 分片，Host/Kernel 同步使用
 该定义。更改定义后须重建，所有机器须使用一致产物。
 
+默认 `COMBINE_WQE_BATCH=32`，设置为 64 可构建大批量版本。两端 Host 和设备二进制须同时重建，跨 rank 启动时检查批量一致性。对比提交 `57665ca` 使用原 `29637e1` 设备实现和相同的逐轮对齐入口，该版本仍用原 16 条 WQE 批量。
+
 ## 启动 EP8、EP16 和其他 8 的倍数
 
 先查看 rank 映射和实际命令，`--dry-run` 不要求 CANN、NPU 或已构建的二进制：
@@ -233,6 +235,17 @@ Reduce、ReduceDone、S0 发布 CEnd、退出。`work` 依次累计发送提交�
 | `first_poll_tick`、`last_poll_tick` | DataDone 前首次、末次实际尝试读数据 CQE 的轮询批次起点，未尝试时为 0 |
 | `inner_polls`、`inner_cqes` | 发送循环内 C6 的尝试和回收数，已计入总 CQ 计数。其耗时同时包含在槽位扫描和队列 service 中 |
 | 顶层 `ready_observed_ticks` | 每个 Reduce 核按发送 rank 排列的首次命中时间。每 AIV 在 ReadyStamp 之后占 `8 × align_up(world,16)` 字节，纯 Send 核输出空数组 |
+
+**D5 明细**　每 AIV 的记录仍占 512 B。`diagnostics` 从 7 项扩展至 16 项，末尾新增字段如下。
+
+| 字段 | 统计范围 |
+|---|---|
+| `first_data_wqe_tick` | 首次数据 Doorbell 提交返回后的 tick，未提交为 0 |
+| `data_doorbells`、`data_wqes` | 实际数据批数及总条数，含尾批，排除 Ready 和 Abort。两者相除可得平均每批条数 |
+| `mte_send_ticks`、`urma_send_ticks` | 成功提交的 Send 调用分路径累计，含调用内的背压检查和满批提交。重试失败耗时只计入总 Send |
+| `window_drains`、`wait_drains`、`pressure_drains`、`abort_drains` | 非空 MTE 排空次数，分别来自四块边界、槽等待、提交压力和异常退出。用 `progress.nonempty_drains` 减这四项得到正常尾部次数。失败轮不进入正常统计 |
+
+R1 快速路径的首个 Reduce 打点在首次 Return 预取前，预取调用耗时也纳入 `work` 中的 Reduce 项。R1 只在 RouteReady 之后提前读取路由元数据，收齐全部 RankReady 后才读取数据。单次对齐时后续 epoch 使用首轮模型，逐轮对齐时每个 epoch 使用本轮模型。
 
 校准成功后，rank 0 在每个正式轮次输出 `COMBINE_START`，复用原校验会合汇总各 rank 最早的 AIV 入口 tick。`entry_skew_ticks` 是各卡入口校正后的最大值减最小值，受校准误差和后续时钟漂移影响。它和放行算子的 `release_skew` 分别反映实际入口与放行偏差。
 

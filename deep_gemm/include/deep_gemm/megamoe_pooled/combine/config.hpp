@@ -13,10 +13,17 @@ namespace deep_gemm::megamoe_pooled::combine {
 #ifndef DEEP_GEMM_COMBINE_SLICE_CHANNELS
 #define DEEP_GEMM_COMBINE_SLICE_CHANNELS 0
 #endif
-inline constexpr uint32_t kScratchBytes = 8192;
+#ifndef DEEP_GEMM_COMBINE_WQE_BATCH
+#define DEEP_GEMM_COMBINE_WQE_BATCH 32
+#endif
+inline constexpr uint32_t kWqeBatch = DEEP_GEMM_COMBINE_WQE_BATCH;
+static_assert(kWqeBatch == 32u || kWqeBatch == 64u);
+inline constexpr uint32_t kQueueBytes = kWqeBatch * 64u;
+inline constexpr uint32_t kCopyOffset = 2u * kQueueBytes;
+inline constexpr uint32_t kScratchBytes = kCopyOffset + 4096u;
 // Dedicated Send AIVs use only the first 32 B of the synchronous copy
 // scratch for control. Single-AIV synchronous payloads need all 4096 B.
-inline constexpr uint32_t kRowCacheOffset = 4096u + 128u;
+inline constexpr uint32_t kRowCacheOffset = kCopyOffset + 128u;
 static_assert(kRowCacheOffset + kRowSlotBytes <= kScratchBytes);
 struct CachedPeer {
     uint64_t header[6];  // TileXR WRITE SQE, no per-row SGE

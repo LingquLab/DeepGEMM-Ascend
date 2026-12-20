@@ -347,10 +347,10 @@ void execute(Runtime& runtime, const t::Options& options) {
                "TileXR peer-memory capacity changed");
     const uint64_t workspace = reinterpret_cast<uintptr_t>(runtime.args->peerMems[options.rank()]) + kPayloadOffset;
     // Reject mismatched shapes/options before interpreting any remote region.
-    const std::array<uint64_t, 17> contract{options.nnodes, options.tokens, options.topk, options.hidden,
+    const std::array<uint64_t, 18> contract{options.nnodes, options.tokens, options.topk, options.hidden,
         options.shared, options.aivs, options.iterations, options.fp32, options.rms,
         snapshot.run.workspace_bytes, kPayloadOffset, p::kProtocolVersion, options.clock_align,
-        options.warmup, options.lead_us, Runtime::trace_enabled, options.align_each};
+        options.warmup, options.lead_us, Runtime::trace_enabled, options.align_each, c::kWqeBatch};
     for (const auto& peer : runtime.gather(contract)) t::require(peer == contract, "rank test configuration mismatch");
     const auto channels = make_channels(runtime, snapshot);
     runtime.prepare_clock(snapshot.run.workspace_bytes);
@@ -449,6 +449,10 @@ void execute(Runtime& runtime, const t::Options& options) {
                 t::require(record.metrics[pooled_combine_trace::submitted_blocks] == snapshot.nblocks &&
                            record.metrics[pooled_combine_trace::peak_pending] <= c::kPendingBlocks,
                            "invalid submitted block or pending count");
+                const auto* diag = record.diagnostics;
+                t::require(diag[pooled_combine_trace::data_wqes] <=
+                           diag[pooled_combine_trace::data_doorbells] * c::kWqeBatch,
+                           "data batch exceeds configured WQE limit");
                 for (uint32_t peer = worker; peer < options.world(); peer += group.send)
                     t::require(pooled_combine_trace::valid_ready(record, stamps[peer]), "invalid Ready timestamp");
             }

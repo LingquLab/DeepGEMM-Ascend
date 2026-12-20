@@ -205,15 +205,13 @@ public:
             io_.store_barrier_tag(layout_, local_id_, pack_barrier_tag(run_.epoch, 2u));
             if (local_id_ == 0u) {
                 route_pending_ = true;
-                if (!arrivals_) {
-                    advance_route_ready();
-                    while (route_pending_) {
-                        if (io_.stopped()) {
-                            handle_abort_and_exit();
-                            return;
-                        }
-                        advance_route_ready();
+                advance_route_ready();
+                while (!arrivals_ && route_pending_) {
+                    if (io_.stopped()) {
+                        handle_abort_and_exit();
+                        return;
                     }
+                    advance_route_ready();
                 }
             }
             // Stage 1b: Wake 32 AICs immediately with zero-copy shared blocks.
@@ -1580,9 +1578,7 @@ private:
                     if (has_local_error_) return false;
                 }
 
-                if (route_pending_ && ((stop_check_tick & 3u) == 0u || (fast_send.done && no_more_emit_work))) {
-                    advance_route_ready();
-                }
+                if (route_pending_) advance_route_ready();
                 // Fast SQs poll on credit pressure and at shutdown.
                 if (!use_fast_wqe) io_.poll_send_queues();
                 if (io_.transport_error() != 0u) {

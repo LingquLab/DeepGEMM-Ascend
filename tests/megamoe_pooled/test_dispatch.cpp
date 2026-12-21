@@ -2610,6 +2610,33 @@ void test_skew_capacity_abort() {
     std::printf("[PASS] test_skew_capacity_abort\n");
 }
 
+void test_mte_send_cursor() {
+    // Enumerate holes at the head, inside either group and at the group boundary.
+    for (uint32_t mask = 1; mask < 64; ++mask) {
+        uint32_t pref[7] = {};
+        constexpr uint32_t counts[6] = {32, 1, 63, 4, 71, 16};
+        std::vector<uint32_t> reference;
+        for (uint32_t pos = 0; pos < 6; ++pos) {
+            if (mask & (1u << pos)) reference.insert(reference.end(), counts[pos], pos);
+            pref[pos + 1] = reference.size();
+        }
+        for (uint32_t batch : {4u, 32u}) {
+            uint32_t cursor = 0;
+            for (uint32_t start = 0; start < pref[6]; start += batch) {
+                const uint32_t end = std::min(start + batch, pref[6]);
+                CHECK(cursor <= reference[start]);
+                const bool single = end <= pref[cursor + 1];
+                for (uint32_t row = start; row < end; ++row) {
+                    const auto pos = single ? cursor : payload_send_pos(pref, 6, row);
+                    CHECK(pos == reference[row]);
+                    if (row + 1 == end) cursor = next_send_pos(pos, end, pref[pos + 1]);
+                }
+            }
+        }
+    }
+    std::printf("[PASS] test_mte_send_cursor\n");
+}
+
 void test_weight_round_send_order() {
     constexpr uint32_t order[3][6] = {{0, 1, 2, 3, 4, 5}, {1, 2, 0, 4, 5, 3}, {2, 0, 1, 5, 3, 4}};
     for (uint32_t src = 0; src < 64; ++src) {
@@ -2692,6 +2719,7 @@ int main() {
     test_zero_copy_sf_wqe();
     test_skew_capacity_abort();
     test_weight_round_send_order();
+    test_mte_send_cursor();
     test_seeded_route_reuse();
     std::printf("ALL MegaMoE v2 Dispatch host tests PASSED.\n");
     return 0;

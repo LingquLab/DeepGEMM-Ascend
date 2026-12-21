@@ -402,20 +402,21 @@ __simd_vf__ inline void vf_route_tokens(__ubuf__ uint32_t* src, __ubuf__ uint32_
 }
 
 // A batch can span several experts, including empty ones. Resolve rows in parallel.
+// One Ready batch uses at most a warp of tokens, then one stride per four rows.
+// The last active lane returns the next send position in the same UB allocation.
+inline constexpr uint32_t kMteNextPos = kSimtWarpSize + kSimtWarpSize / kMtePushMaxPackRows;
+static_assert(kMteNextPos < kMtePushMaxBatchRows);
+
 template <int = 0>
-__simt_vf__ __aicore__ __launch_bounds__(kMtePushMaxBatchRows)
+__simt_vf__ __aicore__ __launch_bounds__(kSimtWarpSize)
 void vf_route_tokens_scattered(__ubuf__ const uint32_t* pref, __gm__ SrcRouteEntry* routes,
                                __ubuf__ uint32_t* tokens, uint32_t L, uint32_t cap,
                                uint32_t first, uint32_t rows, __ubuf__ uint64_t* meta, uint32_t send_shift) {
     const uint32_t i = threadIdx.x;
     if (i >= rows) return;
     const uint32_t row = first + i;
-    uint32_t lo = 0u, hi = L;
-    while (lo + 1u < hi) {
-        const uint32_t mid = (lo + hi) >> 1u;
-        if (row >= pref[mid]) lo = mid;
-        else hi = mid;
-    }
+    const uint32_t lo = payload_send_pos(pref, L, row);
+    if (i + 1u == rows) tokens[kMteNextPos] = next_send_pos(lo, row + 1u, pref[lo + 1u]);
     const uint32_t el = send_pos_to_expert(lo, send_shift, L);
     auto* entry = routes + static_cast<uint64_t>(el) * cap + row - pref[lo];
     tokens[i] = asc_ldcg(&entry->reserved);
@@ -489,7 +490,7 @@ __aicore__ inline void mte_push_peer_rows(
     uint64_t remote_active_base,
     uint32_t row0,
     uint32_t n_rows,
-    uint32_t& expert,
+    uint32_t& send_pos,
     bool emit_done_event = true,
     uint32_t meta_slot = 0u
 ) {
@@ -518,22 +519,25 @@ __aicore__ inline void mte_push_peer_rows(
     auto* routes = src_routes + static_cast<uint64_t>(peer) * L * layout.src_slot_cap;
     constexpr uint32_t kTokenEvent = 5u;
 
-    for (uint32_t chunk_off = 0u; chunk_off < n_rows; chunk_off += kMtePushMaxBatchRows) {
+    const uint32_t send_shift = expert_send_shift(r, L);
+    for (uint32_t chunk_off = 0u; chunk_off < n_rows; chunk_off += kSimtWarpSize) {
         const uint32_t cur_row0 = row0 + chunk_off;
-        const uint32_t cur_n = (n_rows - chunk_off < kMtePushMaxBatchRows)
+        const uint32_t cur_n = (n_rows - chunk_off < kSimtWarpSize)
                                    ? (n_rows - chunk_off)
-                                   : kMtePushMaxBatchRows;
+                                   : kSimtWarpSize;
         const uint32_t cur_end = cur_row0 + cur_n;
 
-        while (expert + 1u < L && pref[expert + 1u] <= cur_row0) ++expert;
-        const uint32_t send_shift = expert_send_shift(r, L);
-        const bool single = cur_end <= pref[expert + 1u];
+        // An empty position only forces the scattered path. SIMT skips any
+        // number of equal prefix ends without a scalar walk or another fence.
+        const uint32_t pos_end = pref[send_pos + 1u];
+        const bool single = cur_end <= pos_end;
         const bool batched = batch_metadata(run);
         auto* meta = reinterpret_cast<__ubuf__ uint64_t*>(ub_base + kUbMetaOff) +
                      meta_slot * 32u;
         if (single) {
-            const uint32_t el = send_pos_to_expert(expert, send_shift, L);
-            const uint64_t offset = static_cast<uint64_t>(el) * layout.src_slot_cap + cur_row0 - pref[expert];
+            const uint32_t el = send_pos_to_expert(send_pos, send_shift, L);
+            const uint64_t offset = static_cast<uint64_t>(el) * layout.src_slot_cap + cur_row0 - pref[send_pos];
+            send_pos = next_send_pos(send_pos, cur_end, pos_end);
             const uint32_t bytes = cur_n * sizeof(SrcRouteEntry);
             copy_gm_to_ub(ub_base + kUbCopyScratchOff, reinterpret_cast<__gm__ uint8_t*>(routes + offset),
                           1u, bytes, bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
@@ -541,12 +545,13 @@ __aicore__ inline void mte_push_peer_rows(
             asc_vf_call<vf_route_tokens<>>(ub_src, ub_tok, cur_n);
         } else {
             asc_vf_call<vf_route_tokens_scattered<>>(
-                dim3(kMtePushMaxBatchRows, 1, 1), pref, routes, ub_tok, L, layout.src_slot_cap, cur_row0, cur_n,
+                dim3(kSimtWarpSize, 1, 1), pref, routes, ub_tok, L, layout.src_slot_cap, cur_row0, cur_n,
                 batched ? meta : nullptr, send_shift);
         }
         const bool strides = batched && k_pack == 4u && cur_n > 1u;
         if (strides) asc_vf_call<vf_stride_prefix<>>(dim3(kSimtWarpSize, 1, 1), ub_tok, cur_n);
         pipe_fence<PIPE_V, PIPE_S>(kTokenEvent);
+        if (!single) send_pos = ub_tok[kMteNextPos];
         if (batched) {
             if (single) {
                 asc_vf_call<vf_pack_route_meta<false>>(ub_src, reinterpret_cast<__ubuf__ uint32_t*>(meta), cur_n, 0u);

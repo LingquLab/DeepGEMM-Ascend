@@ -165,6 +165,22 @@ DG_DISPATCH_SIMT_CALLEE constexpr uint32_t expert_to_send_pos(uint32_t expert, u
     return send_pos_to_expert(expert, kWeightPoolSlots - shift, L);
 }
 
+// Upper bound on the row skips empty experts, including at a round boundary.
+template <typename Prefix>
+DG_DISPATCH_SIMT_CALLEE inline uint32_t payload_send_pos(Prefix pref, uint32_t L, uint32_t row) {
+    uint32_t lo = 0u, hi = L;
+    while (lo + 1u < hi) {
+        const uint32_t mid = (lo + hi) >> 1u;
+        if (row >= pref[mid]) lo = mid;
+        else hi = mid;
+    }
+    return lo;
+}
+
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t next_send_pos(uint32_t pos, uint32_t batch_end, uint32_t pos_end) {
+    return pos + (batch_end == pos_end);
+}
+
 // A 1-SGE Data WQE occupies 1 BB (64 B) on TileXR UDMA; 2..4 SGEs occupy 2 BBs (128 B).
 DG_DISPATCH_SIMT_CALLEE constexpr uint32_t fast_wqe_data_bbs(uint32_t rows) {
     const uint32_t full = rows / kFastWqeRowsPerJob;

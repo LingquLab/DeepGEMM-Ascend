@@ -111,6 +111,23 @@ COMBINE_F1=1 COMBINE_S6=1 COMBINE_B4=1 bash tests/megamoe_pooled/run_combine.sh 
 自定义组合也可用相同环境变量调用 `run_combine_distributed.sh build BUILD_DIR`，
 再通过 `run_combine_distributed.py --build-dir BUILD_DIR ...` 运行。
 
+准确提交 `a5b9d33` 已在 `.61/.62` 完成上述五组实测。单位 us，统计各正式轮次
+16 rank 最大的同名 msprof Combine task duration，每组 20 次：
+
+| 版本 | P50 | Mean | P95 | P50 相对 V1 |
+|---|---:|---:|---:|---:|
+| V1 | 195.2885 | 195.25725 | 197.262 | 0% |
+| V4 / F1 | 190.8685 | 190.967 | 192.719 | −2.26% |
+| V5 / S6 | 194.690 | 194.7073 | 195.843 | −0.31% |
+| V6 / B4 | 197.155 | 196.96355 | 198.083 | +0.96% |
+| **V7 / 三项组合** | **189.243** | **189.3484** | **190.655** | **−3.10%** |
+
+五组均首次通过，周期监控未观测到额外进程；最快 V7 的 D6 同样首次通过，
+正式 10 次 P50 **191.1775 us**、Mean **191.3341 us**、P95 / Max **192.679 us**。
+普通版和 D6 的采集设置不同，P50 相差 +1.02% 不能单独归因于打点开销。
+这是一次顺序窗口对照，S6 的小幅变化尚不证明稳定收益；周期观测也不代表设备独占。
+详见[实测报告](../../docs/specs/megamoe-pooled/05-combine-validation.md#a5b9d33-f1-s6-b4-and-fastest-v7-light-pass-2026-12-21)。
+
 ## 启动 EP8、EP16 和其他 8 的倍数
 
 先查看 rank 映射和实际命令，`--dry-run` 不要求 CANN、NPU 或已构建的二进制：

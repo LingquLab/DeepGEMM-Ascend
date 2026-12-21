@@ -1050,8 +1050,11 @@ std::vector<p::CommChannelDesc> build_unified_channels(
     if (o.batch_metadata == "1") {
         enable_batch_meta = true;
     } else if (o.batch_metadata == "auto") {
-        // Dispatch batch_metadata requires MTE or (Fast-WQE + UrmaPeerMemMeta + MTE abort).
-        enable_batch_meta = (world > 1u) && (world <= d::kArrivalRanks) && (!any_urma_dispatch || all_peers_mapped);
+        // Dispatch batch_metadata requires MTE or (Fast-WQE + UrmaPeerMemMeta + MTE abort)
+        // and L <= kFastWqeMaxLocalExperts.
+        enable_batch_meta = (world > 1u) && (world <= d::kArrivalRanks) &&
+                            (o.local_experts <= d::kFastWqeMaxLocalExperts) &&
+                            (!any_urma_dispatch || all_peers_mapped);
     }
     if (any_urma_dispatch) {
         run.flags |= d::kFlagTileXRFastWqe;
@@ -1559,7 +1562,7 @@ void execute(Runtime& rt, const Full5Options& o) {
     p::RunConfig dev_run = run;
     dev_run.comm_channels_ptr = rt.comm_descs.address();
     if (o.profile != 0u) {
-        dev_run.gmm_trace_enabled = 1u;
+        dev_run.gmm_trace_enabled = 0u;
         dev_run.gmm_trace_buf = rt.profile_buf.address() + offsetof(full5_profile::Full5ProfileBuffer, gmm_trace);
     }
 

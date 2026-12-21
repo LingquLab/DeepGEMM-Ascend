@@ -92,6 +92,13 @@ rank 内启动时间排序并丢弃预热，再按每轮 16 rank 最大 Task Dur
 P50、Mean、P95 和标准差，同时保留逐轮最大值。时钟算子、Host 校验及会合不计入
 kernel Task Duration。诊断模式与普通版是不同二进制，不能混合统计。
 
+2026-12-21，准确提交 `b45a6f4` 在 `.61/.62` 重编并完成 plain 30/10 实测：
+逐轮 16 rank 最大耗时的 P50 **189.2425 us**、Mean **189.3624 us**、P95
+**190.743 us**。480 rank-round 校验通过，624 次内置设备观测无额外 PID、
+未知状态或监控错误。首次请求在启动前因占用查询不确定被拒绝，未启动 NPU；
+只读诊断及重新空闲检查后接受第二次请求。本轮未测 light/full。
+[完整实测与历史 V8 参考](../../docs/specs/megamoe-pooled/05-combine-validation.md#b45a6f4-consolidated-v8-plain-pass-2026-12-21)。
+
 ## 启动 EP8、EP16 和其他 8 的倍数
 
 先查看 rank 映射和实际命令，`--dry-run` 不要求 CANN、NPU 或已构建的二进制：

@@ -11,18 +11,24 @@
 
 以下固定版本的实验脚本和历史结果保留其原始提交语义。旧 wrapper 依赖已删除的
 版本表和六开关 manifest，不能直接调用当前 profiler；复现 V0–V9 应使用 `0e5cfd6`。
-本次收敛没有重新测量 NPU，历史 V8 的 189.557 us 不能直接当作新提交的测量。
 
+2026-12-21，准确提交 `b45a6f4` 已在 `.61/.62` 完成两端 plain 重编及 30/10
+性能验证：P50 **189.2425 us**、Mean **189.3624 us**、P95 **190.743 us**。
+480 rank-round 校验通过；内置占用监控的 624 次设备观测无额外 PID、未知
+状态或监控错误。首次性能请求在 PRELAUNCH 因占用查询不确定被拒绝，没有
+启动 NPU；只读诊断和重新检查空闲后，iteration 2 的测量 attempt 1 接受。
+本轮只测普通版，历史 V8 的 189.557 us 仍属于 `378ec1b`，差值仅作历史参考。
+[当前实测](../specs/megamoe-pooled/05-combine-validation.md#b45a6f4-consolidated-v8-plain-pass-2026-12-21)。
 
-更新于 2026-12-21。准确候选 `378ec1b` 最终在 `.61/.62` 完成
+## 历史 V4 基线组合补测
+
+准确候选 `378ec1b` 最终在 `.61/.62` 完成
 V4/V8/V9/V7 四组普通版补测。每组正式 20 次，以 V4 为基线，V7 最快：
 P50 **188.9135 us**，较 V4 **190.6035 us** 低 **0.89%**。V8 为
 **189.557 us（−0.55%）**，V9 为 **191.923 us（+0.69%）**。
 接受的性能请求为 iteration 2，四组均接受 attempt 1；全部 16 rank 正确性通过，
 正常退出，无清理错误或本任务残留。1864 次设备观测未发现额外 PID 或未知状态。
 最初请求取消前尚未启动 NPU，退出核查通过；没有执行 `.57/.58` 部署或测试。
-
-## 历史 V4 基线组合补测
 
 固定 EP16、BS256/rank、H5120、TopK6、BF16、16 AIV、R3=1、M2=0、WQE32、
 逐轮时钟同步。选择 V4（F1）、V8（F1+S6）、V9（F1+B4）、V7（三项全开），
@@ -139,7 +145,7 @@ ssh -T -p 8120 -i "$task_ssh_key" -o IdentitiesOnly=yes \
   'ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 root@7.248.102.61 true'
 ```
 
-历史环境核查覆盖 POD3 `.57`–`.64`；当前 `378ec1b` 按最终指示沿用 `.61/.62`，仅核查并测试该对机器。
+历史环境核查覆盖 POD3 `.57`–`.64`；当前 `b45a6f4` 沿用 `.61/.62`，仅部署并测试该对机器。
 其他节点的环境核查不能代替本轮源码部署和 NPU 测试结果。
 已部署的 `.61`–`.64` 没有 Git。
 `/home/cyj/TileXR` 是源码目录，不能代替已安装 SDK。已核对节点的
@@ -176,7 +182,17 @@ bash /c/Users/c00838614/.codex/plugins/cache/lingqulab/cross-zone-development/1.
 ## 操作脚本包与固定版本
 
 脚本在 [LingquLab/CrossZoneScript](https://github.com/LingquLab/CrossZoneScript)，
-当前 `378ec1b` 的构建及接受的普通版采集固定在
+当前 `b45a6f4` 构建固定在
+[`bb59ef040248fc490bc71c6e2f69dacf32e58718`](https://github.com/LingquLab/CrossZoneScript/tree/bb59ef040248fc490bc71c6e2f69dacf32e58718)
+的 `combine_b45a6f4_prepare.py`；普通版采集固定在
+[`fb1c3a30ce2ea1b4cc21f877f947afb8771ecded`](https://github.com/LingquLab/CrossZoneScript/tree/fb1c3a30ce2ea1b4cc21f877f947afb8771ecded)
+的 `combine_b45a6f4_profile.py`（配套 `combine_b45a6f4_collect.py`）。
+只读占用诊断固定在
+[`21c64c6b3f38f96d584ac78ab0b274b5bfa3d807`](https://github.com/LingquLab/CrossZoneScript/tree/21c64c6b3f38f96d584ac78ab0b274b5bfa3d807)
+的 `combine_b45a6f4_occupancy_diagnostic.py`。当前采集读取原生 profiler 的
+占用证据及简化后的 manifest；不使用历史六开关格式。
+
+历史 `378ec1b` 的构建及接受的普通版采集固定在
 [`a07149c50d0a9a3574f509f155f86899531d55be`](https://github.com/LingquLab/CrossZoneScript/tree/a07149c50d0a9a3574f509f155f86899531d55be)，
 入口为 `combine_f1_combinations_variants_prepare.py` 和
 `combine_f1_combinations_variants_clean.py`。退出核查固定在
@@ -663,7 +679,29 @@ Ready、Free、各核完成信号、CEnd、无 Abort；跨 rank 退休后才复�
 
 ## 性能口径、结果与日志
 
-本轮 `378ec1b`，四组各正式 20 次，单位 us，先取同一 epoch 的 16 rank
+当前 `b45a6f4` plain，正式 20 次，逐轮 16 rank 最大同名 task duration：
+P50 **189.2425 us**、Mean **189.3624 us**、P95 **190.743 us**。时钟算子、
+校准等待和 Host 工作不在该指标中；它不是 collective 的物理 wall time。
+[完整报告](../specs/megamoe-pooled/05-combine-validation.md#b45a6f4-consolidated-v8-plain-pass-2026-12-21)、
+[数值 JSON](results/combine-ep16-bs256-6162-b45a6f4-plain-20261221.json)、
+[逐轮耗时图](results/combine-ep16-bs256-6162-b45a6f4-plain-performance.svg)。
+
+有效 run 为 `combine-6162-b45a6f4-plain-220ad612d19b`，准确快照为
+`/home/cyj/DeepGEMM-Ascend-combine-b45a6f449275-6162-profile-lf`。产物在其
+`.build/pooled_combine_profile/plain/`；两端原生日志分别在同级
+`node0-vtymcx94/`、`node1-m_h0ldli/`，含 node JSON、plain 占用观测及 rank CSV。
+外层日志在 `/home/cyj/<run>/attempt1-node<n>/`，`.61` 的
+`/home/cyj/<run>/native-summary/` 保存汇总输入输出。master `.61`、端口
+29930、domain 0。两端正常退出，无清理错误或本任务残留。
+
+绿区保存 `combine-6162-b45a6f4-profile-prepared.json`、
+`combine-6162-b45a6f4-plain-summary.json`（iteration 2 的有效结果）和
+`combine-6162-b45a6f4-occupancy-diagnostic.json`（含首次启动前阻塞的门控记录）。
+任务已结束；恢复时读取保存回执，不重复采集。
+
+### 历史 378ec1b 组合补测
+
+历史 `378ec1b`，四组各正式 20 次，单位 us，先取同一 epoch 的 16 rank
 最大同名 msprof Combine task duration，再统计：
 
 | 配置 | P50 | Mean | P95 | P50 相对 V4 |

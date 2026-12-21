@@ -1,6 +1,11 @@
 #pragma once
 // Copyright (c) 2026, DeepGEMM Ascend contributors.
-// 借用 TileXR memory 映射与 URMA Combine 队列信息，不创建 HCCL 域。
+/*
+ * 功能：查询 TileXR peer 映射、清零本 rank 的 payload，并生成 URMA Combine 通道描述。
+ * 调用关系：Python 通信域经 _C 调用本桥接，描述内容供 DeepGEMM kernel 访问 TileXR 队列。
+ * 资源与生命周期：communicator、注册内存和队列由外部持有；返回的描述 Tensor 由调用方保留，
+ * 直到使用它的 kernel 完成。
+ */
 #include <dlfcn.h>
 #include <deep_gemm/comm/tilexr_channel.hpp>
 #include "tilexr_topology.hpp"

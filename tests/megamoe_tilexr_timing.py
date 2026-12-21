@@ -1,5 +1,10 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-"""TileXR七模式的独立clock、原生GM timer、phase trace与正式event采样。"""
+"""功能：为统一阶段测试调用 clock 对齐、捕获原生 GM timer/phase trace，并执行 event 采样。
+调用关系：由 megamoe_tilexr_dispatch 创建，full 直接调用 _C，裁剪模式调用 modes，
+采样和导出分别使用 measure、timer 与 trace 模块。
+资源与生命周期：对象保留 Domain、权重和可选 timer；独立 phase capture 的临时 timer
+与正式采样的 timer 分开，调用方负责关闭 Domain。
+"""
 from contextlib import nullcontext
 
 

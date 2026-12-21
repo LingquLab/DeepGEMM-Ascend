@@ -1,5 +1,7 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-"""检查融合 combine 的首末事件包络，避免将并行 lane 的耗时累加。"""
+"""功能：用合成 timer 行检查 Combine 首末事件包络、事件名称和无效记录的拒绝条件。
+调用关系：由 unittest 运行，直接加载 mega/timer.py；无需 Torch 或 NPU。
+"""
 
 import importlib.util
 from pathlib import Path

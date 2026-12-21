@@ -1,5 +1,12 @@
 #pragma once
 
+/*
+ * 功能：从 HCCL 拓扑选择 UBC_CTP endpoint，注册 buffer 并建立原生 URMA Combine 通道表。
+ * 调用关系：由 HCCLSymmetricBuffer 创建，经 HCCL 交换连接信息，供 Device Jetty 读取。
+ * 资源与生命周期：UrmaChannels 持有 endpoint、注册 handle、channel 和 Device 通道表；
+ * 析构时调用释放接口。payload buffer 与 HCCL communicator 由外部持有。
+ */
+
 #include <algorithm>
 #include <array>
 #include <chrono>

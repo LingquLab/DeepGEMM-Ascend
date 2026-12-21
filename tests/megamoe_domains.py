@@ -1,5 +1,10 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-"""原生与 TileXR 工作区 owner；均使用本仓 MegaMoE kernel。"""
+"""功能：为统一阶段测试创建原生或 TileXR MTE workspace，并准备可选的 clock mailbox。
+调用关系：由 megamoe_tilexr_dispatch 选择 Domain；通过 _C 创建 handle 和切片，控制通信
+分别使用原有 HCCL 或同域 TileXR Host bootstrap。
+资源与生命周期：Domain 保留 handle、buffer 和 clock；close 同步设备后丢弃引用，并销毁
+自己创建的 communicator 或 group。收尾报错时保留首错及 Domain 引用。
+"""
 import ctypes as ct
 
 

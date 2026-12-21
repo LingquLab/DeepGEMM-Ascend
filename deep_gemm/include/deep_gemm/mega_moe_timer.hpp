@@ -1,5 +1,10 @@
 #pragma once
 
+/*
+ * 功能：定义 MegaMoE timer 的事件编号、协议版本和各 lane 的 buffer 偏移及容量。
+ * 调用关系：Host 参数检查与 Device timer 共用这些常量；Python timer 解码器维护对应布局。
+ */
+
 namespace AscendTimer {
 // v10 observes native producer publications, consumer readiness and URMA checkpoints.
 constexpr int TIMER_PROTOCOL_VERSION = 11;

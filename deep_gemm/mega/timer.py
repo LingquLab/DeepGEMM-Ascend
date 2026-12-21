@@ -1,5 +1,9 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-"""分配、解码原生 MegaMoE timer，并提取融合 combine 的逐轮时间包络。"""
+"""功能：分配和解码原生 MegaMoE timer，提取 Combine 包络，并导出 CSV 与 Perfetto trace。
+调用关系：测试采样和离线 CLI 共用解码器；buffer 布局对应 Device mega_moe_timer.hpp。
+资源与生命周期：调用方持有 timer Tensor，读取前须等待写入它的 stream 完成；离线入口读取
+已有快照，不启动 NPU kernel。
+"""
 
 import argparse
 from array import array

@@ -1,3 +1,8 @@
+/*
+ * 功能：在 CPU 上检查 Combine lane、通道表偏移、TileXR QP slot 和行分配规则。
+ * 调用关系：直接包含 Host 拓扑谓词与 Device 共用布局头，通过 main 中的断言验证索引。
+ */
+
 #include <deep_gemm/comm/combine_qp_layout.hpp>
 #include "../csrc/backends/tilexr_topology.hpp"
 

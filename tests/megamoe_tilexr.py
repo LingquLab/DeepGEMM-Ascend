@@ -1,5 +1,8 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-# 校验 TileXR SDK 参数与 DeepGEMM 统一阶段入口的结果；控制复用同域 Host bootstrap。
+"""功能：校验 TileXR 入口参数、拓扑、端口策略与逐 rank 结果，并生成汇总文件。
+调用关系：test_mega_moe 和集群 controller 使用本模块，复用 Combine 策略及配对统计函数。
+校验依据为 worker 保存的配置、正确性、clock/timer 和收尾记录，不在此创建 communicator。
+"""
 from functools import cache
 import importlib.util
 import json

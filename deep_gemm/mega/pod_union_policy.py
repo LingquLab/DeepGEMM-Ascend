@@ -1,3 +1,7 @@
+"""功能：按 rank 规模、token 数、low_latency 和显式开关选择 MTE 或 URMA V0 Combine。
+调用关系：原生测试和 TileXR 参数校验共用此策略；返回 backend 选择，不创建通信资源。
+"""
+
 from typing import Literal, NamedTuple
 
 

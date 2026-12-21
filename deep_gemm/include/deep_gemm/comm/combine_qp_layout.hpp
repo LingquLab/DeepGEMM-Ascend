@@ -1,5 +1,10 @@
 #pragma once
 
+/*
+ * 功能：根据 rank、AIV core 和端口模式计算 Combine lane、通道表偏移及 TileXR QP slot。
+ * 调用关系：原生 Host 通道建表、Device Jetty 和 TileXR Combine 适配共同使用这些索引规则。
+ */
+
 #include <deep_gemm/common.hpp>
 
 namespace deep_gemm::urma {

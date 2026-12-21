@@ -1,3 +1,8 @@
+"""功能：用合成计数与事件检查 timer 解码、trace 导出、clock offset 和集群采样记录校验。
+调用关系：由 unittest 运行，直接加载 timer 与 controller，提取部分推理和测试函数；
+通过替身和临时文件覆盖边界，不启动 NPU kernel。
+"""
+
 import ast
 from collections import Counter
 import csv

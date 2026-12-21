@@ -1,4 +1,6 @@
-"""原生 Domain 清零必须先于持久化 Combine bank 的 sentinel 初始化。"""
+"""功能：模拟原生 Domain 初始化，检查 buffer 清零后 prime 写入的 Combine sentinel 得以保留。
+调用关系：由 unittest 运行，用替身替换 Torch、HCCL 和 _C，执行 megamoe_domains 的构造路径。
+"""
 import importlib.util
 from pathlib import Path
 import sys

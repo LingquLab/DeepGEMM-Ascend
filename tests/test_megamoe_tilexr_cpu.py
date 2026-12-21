@@ -1,5 +1,8 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-# 无 NPU 的来源校验与入口拒绝测试，防止静默运行错误后端或旧 kernel。
+"""功能：检查 TileXR 参数与端口策略、Host 控制通信、收尾报错和结果来源的拒绝条件。
+调用关系：由 unittest 运行，以替身、临时结果和 CLI 参数检查执行测试辅助模块；
+不创建真实 TileXR communicator 或启动 NPU kernel。
+"""
 import importlib.util
 import importlib
 import json

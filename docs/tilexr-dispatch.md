@@ -46,13 +46,15 @@ Dispatch 使用本仓原生 MTE 实现。专用 URMA WRITE Dispatch kernel、布
 
 ## 按首错逐层定位
 
-1. **加载与ABI。** 保存实际`_C`、`libtile-comm.so`、CANN Host库与AICPU包路径/哈希。当前原样main对未使用`RaCtxQpBind/Unbind`的强制加载仍会让P257返回`-7`。这个UDMA初始化阻塞发生在数据kernel启动前，不代表MTE memory domain失败；不能将带补丁的SDK记为main，也不能无条件忽略缺失接口或单独混换`libra.so`。
+1. **加载与ABI。** 保存实际`_C`、`libtile-comm.so`、CANN Host库与AICPU包路径/哈希。早期main强制加载UDMA未使用的`RaCtxQpBind/Unbind`，在P257返回`-7`；PR279已移除这个依赖。当前验证基线`2fc73dd`的原样SDK在两机加载检查通过。加载成功不代表数据面通过，不能无条件忽略其他缺失接口或单独混换`libra.so`。
 2. **RA所有权。** `RaInit=328002`表示已初始化。独立TileXR不先启动HCCL；明确共存时才按SDK接口显式启用`TILEXR_UDMA_ATTACH_EXISTING_RA=1`，核对全rank附着状态一致，且不由附着方释放已有RA。
 3. **RootInfo和路由。** 使用本节点文件，检查device映射、EID、topology和端口宽度。默认文件不存在与不匹配的节点文件都应保留首错，不手工拼地址绕过检查。
 4. **Host控制。** `HostAllGatherTimeout`通过Host TCP交换CPU数据。各rank顺序和单rank字节宽度必须一致；单rank异常可能造成其他rank的次生超时，不能将最后一个错误当作首因。
 5. **设备与kernel。** 关联同一轮PID、device、stream、launch参数和第一条plog错误。同步点只是异步报告边界；看到HCCL/AICPU前置失败时，先独立跑TileXR确认范围，不直接归因于MegaMoE kernel。
 
 当前固定SDK的Host bootstrap可能仍通过已核对的C++导出绑定；若升级后公开同签名C入口则优先使用它，缺失或原型不符须明确拒绝。不能把某版修饰符号当成跨版本稳定ABI。
+
+仅Combine出现507014而full通过时，分别检查独立阶段、原用例顺序、全新JIT缓存、重复调用和域反复创建/关闭，保持端口及数值校验一致。可用Host时序记录区分准备、JIT和launch；未经校准的跨主机时间戳或共享文件系统mtime不能直接用于推算launch偏斜。当前六口首次失败后的这些有限复测及6+2对照均通过，原首因未闭环，不能据此宣称修复或将6+2当作已证明的修复方案。
 
 排查URMA时先做不调用设备初始化的加载器检查，再在空闲设备上检查通信域初始化、注册和数据传输。仅Host符号加载或两机各一卡的初始化/注册通过，不证明MegaMoE每机一卡可用，也不能替代16P数据面或长稳验收。
 

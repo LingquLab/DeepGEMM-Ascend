@@ -1,5 +1,9 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-"""TileXR 单次算子的 stream event 采样与按轮配对统计；不使用 task PMU。"""
+"""功能：用 NPU stream event 采样单次 launch，并按同一轮配对各 rank 的耗时。
+调用关系：timing 模块提供准备、提交和校验回调；结果校验模块调用统计函数生成分布。
+资源与生命周期：每轮保留 context 和输出，执行 synchronize 与结果校验后丢弃引用；
+event 区间从 ready callback 开始，到 launch 返回后的 end event 结束。
+"""
 from collections.abc import Mapping
 import math
 

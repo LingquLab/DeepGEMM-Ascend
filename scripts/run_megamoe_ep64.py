@@ -1,5 +1,10 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-"""从首节点启动 MegaMoE 融合或分步测试，汇总各 rank 的耗时与对齐记录。"""
+"""功能：打包并分发源码，从首节点启动多机 MegaMoE 测试，收集和校验逐 rank 结果。
+调用关系：由 shell wrapper 或 CLI 调用，经本地命令及 SSH 启动 test_mega_moe worker，
+按 backend 和运行模式调用对应的结果校验模块。
+资源与生命周期：持有本轮子进程和日志；退出路径尝试终止仍运行的 worker process group，
+等待本地子进程退出并关闭日志，不保证远端资源已释放。
+"""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import csv

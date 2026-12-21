@@ -1,4 +1,7 @@
-"""检查准备输入按expert分别补齐，且拒绝被ring覆盖的路由。"""
+"""功能：检查 no-dispatch 的逐 expert block 计数、ring 容量边界及原生 wrapper 参数转发。
+调用关系：由 unittest 运行，直接加载 no_dispatch 并提取 inference 的函数，以替身检查
+HCCL 初始化与内存注册的调用顺序；不启动 NPU kernel。
+"""
 import importlib.util
 import ast
 from pathlib import Path

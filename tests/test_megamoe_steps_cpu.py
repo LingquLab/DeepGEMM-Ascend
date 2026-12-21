@@ -1,5 +1,8 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-"""无需 Torch/NPU，检查对齐位置、逐轮语义和集群结果的合约。"""
+"""功能：检查分步测试的对齐位置、event 顺序、逐轮重置及集群结果的拒绝条件。
+调用关系：由 unittest 运行，以替身调用 StepRunner、通信 case 和 controller 校验函数；
+无需 Torch 或 NPU。
+"""
 
 from contextlib import contextmanager
 import importlib.util

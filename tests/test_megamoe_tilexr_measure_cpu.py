@@ -1,5 +1,7 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-"""不访问NPU，核对区间边界、轮数与跨rank配对统计。"""
+"""功能：检查采样中准备、JIT、clock 和 event 的调用顺序，以及各 rank 同轮配对与坏样本拒绝。
+调用关系：由 unittest 运行，为 measure 和 timing 注入 event、Torch 与 trace 替身；不访问 NPU。
+"""
 import unittest
 from pathlib import Path
 import sys

@@ -1,4 +1,13 @@
 #pragma once
+
+/*
+ * 功能：实现融合 MegaMoE 的 Dispatch、routed/shared GMM、SwiGLU 和 Combine 流水线，
+ * 并按编译模式裁剪阶段，选择 MTE、原生 URMA 或 TileXR URMA Combine。
+ * 调用关系：由 Host JIT launcher 实例化，依赖 layout、scheduler、SIMD 和通信适配。
+ * 资源与生命周期：kernel 借用 Host 传入的 workspace、权重、输出与通道；UB scratch 在各
+ * AIC/AIV 流水线内使用，Host owner 须保留底层资源至 stream 访问完成。
+ */
+
 #ifndef DEEP_GEMM_NATIVE_A4
 #define DEEP_GEMM_NATIVE_A4 0
 #endif

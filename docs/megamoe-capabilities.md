@@ -48,22 +48,27 @@ TileXR阶段选择如下；`baseline`是独立的DeepEP非融合路径，不属�
 
 ## 已做的功能抽样
 
-下表为兼容修正版SDK下的抽样范围。共用形状为H5120、I2304、384 experts、topk6、shared1、balanced、BF16、LL1，clock/timer关闭。每项seed0、seed1、seed0三轮。
+当前SDK验证基线为未修改的TileXR main `2fc73dd`（已合入PR279），DeepGEMM为删除专用WRITE Dispatch后的`1a33e56`。两机CANN 9.3.0.P257；SDK源码归档中1,169个文件构建前后哈希一致，加载器及DeepGEMM必需Host导出检查通过，无PR268依赖或额外SDK补丁。
 
-| 规模 | 配置 | 覆盖 |
+共用形状为H5120、I2304、384 experts、topk6、shared1、balanced、BF16、LL1，clock/timer关闭。每项seed0、seed1、seed0三轮，TileXR使用同域Host bootstrap、没有Torch进程组。
+
+| EP | TileXR配置 | 当前结果 |
 | --- | --- | --- |
-| 8P | full MTE/MTE，BS32和256 | 原生、TileXR |
-| 8P | full MTE/URMA V0 auto，BS32 | 原生 |
-| 8P | 仅Dispatch MTE、仅Combine MTE，BS128 | 原生融合裁剪、TileXR |
-| 16P | full MTE/MTE，BS32 | 原生、TileXR |
-| 16P | full MTE/URMA6，BS512 | 原生、TileXR |
-| 16P | 仅Dispatch MTE、仅Combine URMA6，BS128 | 原生融合裁剪、TileXR |
+| 8P | full MTE/MTE，BS32、256 | 两项三轮、全rank校验及域关闭通过 |
+| 8P | 仅Dispatch MTE，BS128 | 三轮、全rank校验及域关闭通过 |
+| 8P | 仅Combine MTE，BS128 | 三轮、全rank校验及域关闭通过 |
+| 16P | full MTE/MTE，BS32 | 三轮、全rank校验及该域关闭通过 |
+| 16P | full MTE/URMA6，BS512 | 三轮通过，逐rank输出与同域MTE Combine参考精确一致，该域关闭通过 |
+| 16P | 仅Dispatch MTE，BS128 | 三轮、全rank校验及该域关闭通过 |
+| 16P | 仅Combine URMA6，BS128 | 首次507014失败；后续独立、原顺序及30轮复用通过，原失败首因未闭环 |
+| 16P | full MTE/URMA6+2，BS512 | 三轮、全rank对拍及域关闭通过 |
+| 16P | 仅Combine URMA6+2，BS128 | 三轮、全rank校验及域关闭通过 |
 
-以上是兼容修正版SDK下8P九个和16P八个后端配置的有限功能覆盖，来自不同窗口，不能替代原样TileXR main的复测，也不能替代完整七模式、六BS、ABBA、性能、故障恢复或长稳验收。当前原样main在P257上的UDMA加载器因缺少`RaCtxQpBind/Unbind`返回`-7`，URMA数据面仍受此初始化条件阻塞；MTE独立核验。其他模型、路由、端口、timer/clock组合和更大规模需在目标环境重新验证。历史HCCL/AICPU间歇失败不能因后来单次通过就认定根治。
+首次16P串行窗口的前三项分别完成域关闭；最后一项首轮失败，整窗仍保留FAIL和失败域清理未确认状态。后续六口独立三轮、全新缓存原四项顺序、原始代码30轮复用、原四项顺序连续三遍，以及6+2两项对照均通过，共1392次rank轮次校验，各窗口正常退出、域关闭通过，无本轮worker残留。这些重复诊断不等价于完整参数矩阵或长期稳定性。
 
-切换为原样TileXR main后、删除专用WRITE Dispatch前，已重新核验上述8P九个配置及16P六个配置（原生四项、TileXR MTE两项），每项三轮通过；TileXR full MTE的逐rank输出指纹与同轮原生结果一致。TileXR两项URMA仍因上述加载器条件阻塞。删除与目录迁移后的验证需单独记录，不能用这批结果替代。
+原失败首错发生于DeepGEMM仅Combine的设备kernel，先于Host EOF。失败PC映射覆盖尾标记读取、归约轮询和CQ退休等等待位置，尚不能确定哪个条件首先失效。六口30轮复测的kernel指令段与失败窗口逐字节一致；没有修改SDK或Device算法来取得通过。两项Host时序观测窗口也未复现，但不能据此认定原失败是JIT偏斜。当前没有证据支持修改WQE/CQ协议；保留偶发问题，等待可复现触发条件。首次失败后的进程收尾和后查空闲不补记为正常设备清理，未reset设备。
 
-删除专用WRITE Dispatch并迁移目录后，67项CPU回归、Host扩展重编译通过；上述8P九个配置已用新扩展重新完成三轮校验，TileXR full MTE输出指纹与同轮原生逐rank一致。迁移后的TileXR Combine完成16P实例形状的Bisheng编译和链接；该检查不启动NPU，不能替代URMA数据面验证。本次整改未重新运行16P数据面。
+此前同一DeepGEMM版本在旧main上已完成8P原生五项与TileXR MTE四项抽样，67项CPU回归、Host扩展重编译及24项kernel头文件依赖闭包检查通过。历史兼容SDK下的16P通过不替代当前失败项。完整七模式、六BS、clock/timer矩阵、性能、ABBA、故障恢复和长稳未在当前SDK重测；历史HCCL/AICPU间歇失败未认定根治。
 
 ## 正确性与计时
 

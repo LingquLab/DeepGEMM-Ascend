@@ -1,5 +1,12 @@
 #pragma once
 
+/*
+ * 功能：解析 Hcomm opaque handle，构造原生 URMA Combine WQE，并提交、轮询 SQ/CQ。
+ * 调用关系：由 MegaMoE AIV1 调用；Host backend 提供通道表，QP 布局决定当前 core 的队列。
+ * 资源与生命周期：Jetty 借用 UB state、WQE staging 和可选的 GM cache；channel 与注册内存
+ * 由 Host owner 持有，本文件不创建或销毁这些 Host 资源。
+ */
+
 #include <deep_gemm/ascend.hpp>
 #include <deep_gemm/comm/combine_qp_layout.hpp>
 #include <hcomm/hcomm.h>

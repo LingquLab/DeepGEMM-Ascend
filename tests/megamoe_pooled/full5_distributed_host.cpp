@@ -1136,6 +1136,7 @@ std::vector<p::CommChannelDesc> build_unified_channels(
     std::vector<d::DispatchTileXRChannel> h_disp_handles;
     std::vector<deep_gemm::tilexr::TileXRChannel> h_comb_handles;
     std::vector<p::CommChannelDesc> descs;
+    std::vector<p::CommChannelDesc> c_descs;
 
     // Remember which indices in `descs` need handle patching after device upload.
     std::vector<std::pair<size_t, size_t>> disp_handle_patch;
@@ -1311,10 +1312,16 @@ std::vector<p::CommChannelDesc> build_unified_channels(
             }
             const size_t h_idx = h_comb_handles.size();
             h_comb_handles.push_back({info_addr, cd.remote_reg_base + kPayloadOffset, run.workspace_bytes, peer, qp});
-            comb_handle_patch.emplace_back(descs.size(), h_idx);
-            descs.push_back(cd);
+            comb_handle_patch.emplace_back(c_descs.size(), h_idx);
+            c_descs.push_back(cd);
         }
     }
+
+    // Keep all Pool D channels contiguous at the front so Dispatch MTE2 peer-table
+    // init finishes in a single 16 KiB tile without scanning Pool C channels.
+    const size_t d_desc_count = descs.size();
+    descs.insert(descs.end(), c_descs.begin(), c_descs.end());
+    for (auto& patch : comb_handle_patch) patch.first += d_desc_count;
 
     // Upload peer caches & channel handles to device and patch pointers.
     if (any_urma_dispatch) {

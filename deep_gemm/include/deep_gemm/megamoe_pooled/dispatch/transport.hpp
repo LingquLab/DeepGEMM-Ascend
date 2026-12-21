@@ -146,7 +146,19 @@ inline constexpr uint32_t kUbDispatchWindowBytes =
     (kUbStage3End > kUbS1End ? (kUbStage3End > kUbS2End ? kUbStage3End : kUbS2End)
                              : (kUbS1End > kUbS2End ? kUbS1End : kUbS2End));
 inline constexpr uint32_t kRouteTileBytes = kDispatchSimtMetaThreads * sizeof(uint64_t);
-static_assert(kUbSimtMetaEnd + 2u * kRouteTileBytes <= kUbStage3End);
+inline constexpr uint32_t kRouteWgtTileBytes = kDispatchSimtMetaThreads * sizeof(uint32_t);
+static_assert(kUbSimtMetaEnd + 2u * (kRouteTileBytes + kRouteWgtTileBytes) <= kUbStage3End);
+inline constexpr uint32_t kInitPeerTileCh = 128u;
+inline constexpr uint32_t kUbInitPeerChOff = kUbStage12BaseOff;
+inline constexpr uint32_t kUbInitPeerAbortBaseOff =
+    ub_align(kUbInitPeerChOff + kInitPeerTileCh * static_cast<uint32_t>(sizeof(CommChannelDesc)));
+inline constexpr uint32_t kUbInitPeerAbortBytesOff =
+    ub_align(kUbInitPeerAbortBaseOff + kMaxRanks * static_cast<uint32_t>(sizeof(uint64_t)));
+inline constexpr uint32_t kUbInitPeerActEndOff =
+    ub_align(kUbInitPeerAbortBytesOff + kMaxRanks * static_cast<uint32_t>(sizeof(uint64_t)));
+inline constexpr uint32_t kUbInitPeerEnd =
+    ub_align(kUbInitPeerActEndOff + kMaxRanks * static_cast<uint32_t>(sizeof(uint64_t)));
+static_assert(kUbInitPeerEnd <= kUbDispatchWindowBytes);
 inline constexpr uint32_t kMetaBufBytes = kFastWqeMaxRanges * kDefaultPayloadBatchRows * sizeof(uint64_t);
 inline constexpr uint32_t kUbMetaOff = kUbRowSrcOff - kNumFastWqeBufs * kMetaBufBytes;
 static_assert(kUbDispatchWindowBytes <= UBSizeBytes, "Dispatch UB window exceeds A5 UB capacity");

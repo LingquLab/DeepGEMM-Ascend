@@ -36,21 +36,18 @@ DG_DISPATCH_SIMT_CALLEE inline uint32_t warp_prefix_sum(uint32_t value, uint32_t
 // All cross-rank channels use pure WRITE (push) semantics into peer's d_recv_inbox.
 template <int = 0>
 __simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtPeerThreads)
-void vf_init_peer_table(
+void vf_init_peer_reset(
     __ubuf__ UbPeerInfo* ub_peers,
     __ubuf__ uint32_t* ub_summary,
-    __gm__ CommChannelDesc* channels,
-    uint32_t num_channels,
+    __ubuf__ uint64_t* ub_abort_base,
+    __ubuf__ uint64_t* ub_abort_bytes,
+    __ubuf__ uint64_t* ub_d_act_end,
     uint32_t R,
     uint32_t r,
-    uint32_t local_id,
-    uint32_t allow_urma_peermem_meta,
     uint64_t local_inbox_base
 ) {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    if (tid < 4u) ub_summary[tid] = (tid == 0u) ? 1u : 0u;
-    asc_syncthreads();
-
+    if (tid < 8u) ub_summary[tid] = (tid == 0u) ? 1u : 0u;
     if (tid < R) {
         auto* dst = ub_peers + tid;
         dst->remote_active_base = 0u;
@@ -62,68 +59,110 @@ void vf_init_peer_table(
         dst->flags = 0u;
         dst->abort_ch_idx = kNone;
         dst->pad = 0u;
-
+        ub_abort_base[tid] = 0u;
+        ub_abort_bytes[tid] = 0u;
+        ub_d_act_end[tid] = 0u;
         if (tid == r) {
             dst->remote_active_base = local_inbox_base;
             dst->flags = kPeerFlagSelf | kPeerFlagPeerMemMeta;
         }
     }
     asc_syncthreads();
+}
 
-    // Parallelize CommChannelDesc scan across all 64 SIMT threads (O(num_channels / 64) GM reads/thread).
-    for (uint32_t i = tid; i < num_channels; i += kDispatchSimtPeerThreads) {
-        if (asc_ldcg(&channels[i].owner_pool) != static_cast<uint32_t>(PoolId::kD)) continue;
-        const uint32_t p = asc_ldcg(&channels[i].peer_rank);
+template <int = 0>
+__simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtPeerThreads)
+void vf_scan_peer_tile(
+    __ubuf__ UbPeerInfo* ub_peers,
+    __ubuf__ uint32_t* ub_summary,
+    __ubuf__ const CommChannelDesc* tile,
+    __ubuf__ uint64_t* ub_abort_base,
+    __ubuf__ uint64_t* ub_abort_bytes,
+    __ubuf__ uint64_t* ub_d_act_end,
+    uint32_t tile_n,
+    uint32_t base_idx,
+    uint32_t R,
+    uint32_t r,
+    uint32_t local_id
+) {
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    for (uint32_t j = tid; j < tile_n; j += kDispatchSimtPeerThreads) {
+        const auto& ch = tile[j];
+        if (ch.owner_pool != static_cast<uint32_t>(PoolId::kD)) continue;
+        const uint32_t p = ch.peer_rank;
         if (p >= R || p == r) continue;
-        const uint32_t dir = asc_ldcg(&channels[i].direction);
-        if (dir == static_cast<uint32_t>(CommDirection::kDispatchInput)) ub_peers[p].ch_idx = i;
-        else if (dir == static_cast<uint32_t>(CommDirection::kAbortControl)) ub_peers[p].abort_ch_idx = i;
-    }
-    asc_syncthreads();
-
-    if (tid < R && tid != r) {
-        auto* dst = ub_peers + tid;
-        const uint32_t d_idx = dst->ch_idx;
-        const uint32_t a_idx = dst->abort_ch_idx;
-        if (d_idx != kNone) {
-            const uint32_t backend = asc_ldcg(&channels[d_idx].backend);
-            const uint32_t owner = asc_ldcg(&channels[d_idx].owner_worker_id);
-            const uint64_t r_base = asc_ldcg(&channels[d_idx].remote_reg_base);
-            const uint64_t r_bytes = asc_ldcg(&channels[d_idx].remote_reg_bytes);
-            const uint64_t r_act_off = asc_ldcg(&channels[d_idx].remote_active_offset);
-            const uint64_t r_act_bytes = asc_ldcg(&channels[d_idx].remote_active_bytes);
-            const uint32_t exp_base = asc_ldcg(&channels[d_idx].explicit_payload_base);
-
+        const uint32_t dir = ch.direction;
+        auto* dst = ub_peers + p;
+        if (dir == static_cast<uint32_t>(CommDirection::kDispatchInput)) {
+            if (dst->ch_idx == kNone) asc_atomic_add(ub_summary + 3u, 1u);
+            dst->ch_idx = base_idx + j;
+            const uint32_t backend = ch.backend;
+            const uint32_t owner = ch.owner_worker_id;
+            const uint64_t r_base = ch.remote_reg_base;
+            const uint64_t r_bytes = ch.remote_reg_bytes;
+            const uint64_t r_act_off = ch.remote_active_offset;
+            const uint64_t r_act_bytes = ch.remote_active_bytes;
+            const uint32_t exp_base = ch.explicit_payload_base;
             dst->backend = backend;
             dst->owner_worker_id = owner;
             dst->remote_reg_base = r_base;
             dst->remote_active_offset = r_act_off;
-
             uint32_t flags = 0u;
             if (owner == local_id) flags |= kPeerFlagOwned;
             const bool is_mte = (backend == static_cast<uint32_t>(CommBackend::kMte));
             const bool is_qp = (backend == static_cast<uint32_t>(CommBackend::kUrma) ||
                                 backend == static_cast<uint32_t>(CommBackend::kTileXrUrma));
             if (is_qp) flags |= kPeerFlagUsesQp;
-
             if (is_mte && exp_base == 1u && r_base != 0u) {
                 dst->remote_active_base = r_base + r_act_off;
                 flags |= kPeerFlagPeerMemMeta | kPeerFlagPushPayload;
             } else if (backend != static_cast<uint32_t>(CommBackend::kLocalCopy)) {
                 flags |= kPeerFlagPushPayload;
-                if (allow_urma_peermem_meta != 0u && is_qp && a_idx != kNone &&
-                    asc_ldcg(&channels[a_idx].backend) == static_cast<uint32_t>(CommBackend::kMte)) {
-                    const uint64_t pm_base = asc_ldcg(&channels[a_idx].remote_reg_base);
-                    const uint64_t pm_bytes = asc_ldcg(&channels[a_idx].remote_reg_bytes);
-                    if (pm_base != 0u && r_act_off + r_act_bytes <= pm_bytes && r_act_bytes > 0u &&
-                        r_bytes >= r_act_off + r_act_bytes) {
-                        dst->remote_active_base = pm_base + r_act_off;
-                        flags |= kPeerFlagPeerMemMeta;
-                    }
+                if (is_qp && r_act_bytes > 0u && r_bytes >= r_act_off + r_act_bytes) {
+                    ub_d_act_end[p] = r_act_off + r_act_bytes;
                 }
             }
             dst->flags = flags;
+        } else if (dir == static_cast<uint32_t>(CommDirection::kAbortControl)) {
+            if (dst->abort_ch_idx == kNone) asc_atomic_add(ub_summary + 4u, 1u);
+            dst->abort_ch_idx = base_idx + j;
+            if (ch.backend == static_cast<uint32_t>(CommBackend::kMte)) {
+                ub_abort_base[p] = ch.remote_reg_base;
+                ub_abort_bytes[p] = ch.remote_reg_bytes;
+            }
+        }
+    }
+    asc_syncthreads();
+}
 
+template <int = 0>
+__simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtPeerThreads)
+void vf_finalize_peer_table(
+    __ubuf__ UbPeerInfo* ub_peers,
+    __ubuf__ uint32_t* ub_summary,
+    __ubuf__ const uint64_t* ub_abort_base,
+    __ubuf__ const uint64_t* ub_abort_bytes,
+    __ubuf__ const uint64_t* ub_d_act_end,
+    uint32_t R,
+    uint32_t r,
+    uint32_t allow_urma_peermem_meta
+) {
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    if (tid < R && tid != r) {
+        auto* dst = ub_peers + tid;
+        if (dst->ch_idx != kNone) {
+            uint32_t flags = dst->flags;
+            if (allow_urma_peermem_meta != 0u && (flags & kPeerFlagUsesQp) != 0u &&
+                dst->abort_ch_idx != kNone) {
+                const uint64_t pm_base = ub_abort_base[tid];
+                const uint64_t pm_bytes = ub_abort_bytes[tid];
+                const uint64_t act_end = ub_d_act_end[tid];
+                if (pm_base != 0u && act_end > 0u && act_end <= pm_bytes) {
+                    dst->remote_active_base = pm_base + dst->remote_active_offset;
+                    flags |= kPeerFlagPeerMemMeta;
+                    dst->flags = flags;
+                }
+            }
             if ((flags & kPeerFlagPeerMemMeta) == 0u) ub_summary[0] = 0u;
             if ((flags & kPeerFlagOwned) != 0u) asc_atomic_add(ub_summary + 1u, 1u);
             if ((flags & kPeerFlagPushPayload) != 0u) ub_summary[2] = 1u;
@@ -231,8 +270,8 @@ void vf_route_counts(__ubuf__ const UbPeerInfo* peers, __ubuf__ uint8_t* own, __
 // Only complete tokens participate. Padding lanes still join the warp vote.
 template <uint32_t TopK>
 __simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtMetaThreads)
-void vf_route_tile(__ubuf__ uint64_t* idx, __ubuf__ const uint8_t* own, __ubuf__ uint32_t* cnt,
-                   __ubuf__ uint32_t* err, __gm__ uint32_t* weights, __gm__ uint32_t* expect,
+void vf_route_tile(__ubuf__ uint64_t* idx, __ubuf__ const uint32_t* wgt, __ubuf__ const uint8_t* own,
+                   __ubuf__ uint32_t* cnt, __ubuf__ uint32_t* err, __gm__ uint32_t* expect,
                    __gm__ uint32_t* ret, __gm__ SrcRouteEntry* routes, __gm__ uint64_t* self_meta,
                    uint32_t begin, uint32_t rows, uint32_t t0, uint32_t t1, uint32_t Tmax,
                    uint32_t runtime_p, uint32_t E, uint32_t self_first, uint32_t cap) {
@@ -273,7 +312,7 @@ void vf_route_tile(__ubuf__ uint64_t* idx, __ubuf__ const uint8_t* own, __ubuf__
         }
         return;
     }
-    const uint32_t alpha = asc_ldcg(weights + li);
+    const uint32_t alpha = (wgt != nullptr) ? wgt[i * P + p] : 0u;
     if (owner == 2u) {
         asc_stcg(self_meta + (e - self_first) * cap + slot, simt::pack_wire_meta_8b(li, alpha));
     } else {
@@ -282,7 +321,6 @@ void vf_route_tile(__ubuf__ uint64_t* idx, __ubuf__ const uint8_t* own, __ubuf__
         asc_stcg(&entry->alpha_bits, alpha);
         asc_stcg(&entry->reserved, t);
     }
-    asc_threadfence();
 }
 
 // 512-thread SIMT VF: fused Stage 1 + Stage 2a for pure-WRITE paths (MTE & URMA Peer-Mem Meta),
@@ -1160,23 +1198,45 @@ struct DeviceIO {
               DispatchQueue{ub + kUbWqeDataOff + 2u * kUbWqeQueueBytes},
               DispatchQueue{ub + kUbWqeDataOff + 3u * kUbWqeQueueBytes},
           },
-          abort_q{ub + kUbWqeAbortOff} {
-        init_peer_table();
-    }
+          abort_q{ub + kUbWqeAbortOff} {}
 
     __aicore__ void init_peer_table() {
         const uint32_t R = run.shape.num_ranks;
         if (R == 0u || R > kMaxRanks) return;
         auto* ub_peers = ub_at<UbPeerInfo>(kUbPeerTableOff);
         auto* ub_sum = ub_at<uint32_t>(kUbPeerSummaryOff);
-        auto* ch_ptr = reinterpret_cast<__gm__ CommChannelDesc*>(static_cast<uintptr_t>(run.comm_channels_ptr));
+        auto* ub_ch = ub_base + kUbInitPeerChOff;
+        auto* ub_ab_base = ub_at<uint64_t>(kUbInitPeerAbortBaseOff);
+        auto* ub_ab_bytes = ub_at<uint64_t>(kUbInitPeerAbortBytesOff);
+        auto* ub_act_end = ub_at<uint64_t>(kUbInitPeerActEndOff);
+        auto* ch_ptr = reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.comm_channels_ptr));
         const uint64_t local_inbox = run.workspace_base + run.regions.d_recv_inbox.offset;
+        const uint32_t allow_pm = is_urma_peermem_meta_enabled(run) ? 1u : 0u;
         pipe_fence<PIPE_S, PIPE_V>(5u);
-        asc_vf_call<vf_init_peer_table<>>(
+        asc_vf_call<vf_init_peer_reset<>>(
             dim3(kDispatchSimtPeerThreads, 1, 1),
-            ub_peers, ub_sum, ch_ptr, run.num_comm_channels,
-            R, run.shape.rank, local_id, is_urma_peermem_meta_enabled(run) ? 1u : 0u,
-            local_inbox);
+            ub_peers, ub_sum, ub_ab_base, ub_ab_bytes, ub_act_end, R, run.shape.rank, local_inbox);
+        if (R > 1u && ch_ptr != nullptr) {
+            const uint32_t need = R - 1u;
+            for (uint32_t base = 0u; base < run.num_comm_channels; base += kInitPeerTileCh) {
+                const uint32_t rem = run.num_comm_channels - base;
+                const uint32_t n = rem < kInitPeerTileCh ? rem : kInitPeerTileCh;
+                const uint32_t bytes = n * static_cast<uint32_t>(sizeof(CommChannelDesc));
+                copy_gm_to_ub(ub_ch, ch_ptr + static_cast<uint64_t>(base) * sizeof(CommChannelDesc),
+                              1u, bytes, bytes);
+                pipe_fence<PIPE_MTE2, PIPE_V>(5u);
+                asc_vf_call<vf_scan_peer_tile<>>(
+                    dim3(kDispatchSimtPeerThreads, 1, 1),
+                    ub_peers, ub_sum, reinterpret_cast<__ubuf__ const CommChannelDesc*>(ub_ch),
+                    ub_ab_base, ub_ab_bytes, ub_act_end, n, base, R, run.shape.rank, local_id);
+                pipe_fence<PIPE_V, PIPE_S>(5u);
+                if (ub_sum[3] >= need && (allow_pm == 0u || ub_sum[4] >= need)) break;
+                pipe_fence<PIPE_V, PIPE_MTE2>(5u);
+            }
+        }
+        asc_vf_call<vf_finalize_peer_table<>>(
+            dim3(kDispatchSimtPeerThreads, 1, 1),
+            ub_peers, ub_sum, ub_ab_base, ub_ab_bytes, ub_act_end, R, run.shape.rank, allow_pm);
         pipe_fence<PIPE_V, PIPE_S>(5u);
         all_peermem_meta = (ub_sum[0] != 0u);
         owned_remote_peers = ub_sum[1];
@@ -2046,27 +2106,48 @@ struct DeviceIO {
         auto* self = region_ptr<uint64_t>(run.workspace_base, run.regions.d_recv_inbox,
             l.inbox_meta_off + uint64_t{shape.rank} * L * l.recv_slot_cap * sizeof(uint64_t));
         auto* indices = reinterpret_cast<__gm__ uint8_t*>(run.topk_idx);
+        auto* weights_gm = reinterpret_cast<__gm__ uint8_t*>(run.topk_weights);
+        const bool has_wgt = (run.topk_weights != 0u);
         const PipeEvent<PIPE_MTE2, PIPE_V> full{0u};
         const PipeEvent<PIPE_V, PIPE_MTE2> empty{0u};
+        auto issue_tile = [&](uint32_t pos, uint32_t b) __aicore__ {
+            const uint32_t left = shape.num_tokens - pos;
+            const uint32_t rows = left < tile ? left : tile;
+            const uint32_t idx_bytes = rows * P * static_cast<uint32_t>(sizeof(uint64_t));
+            auto* idx = ub_base + kUbSimtMetaEnd + b * kRouteTileBytes;
+            copy_gm_to_ub(idx, indices + uint64_t{pos} * P * sizeof(uint64_t), 1u, idx_bytes, idx_bytes);
+            if (has_wgt) {
+                const uint32_t wgt_bytes = rows * P * static_cast<uint32_t>(sizeof(uint32_t));
+                auto* wgt = ub_base + kUbSimtMetaEnd + 2u * kRouteTileBytes + b * kRouteWgtTileBytes;
+                copy_gm_to_ub(wgt, weights_gm + uint64_t{pos} * P * sizeof(uint32_t), 1u, wgt_bytes, wgt_bytes);
+            }
+            notify<PIPE_MTE2, PIPE_V>(full, b);
+        };
+        if (shape.num_tokens == 0u) return;
+        issue_tile(0u, 0u);
         uint32_t buf = 0u;
         for (uint32_t begin = 0u; begin < shape.num_tokens; begin += tile, buf ^= 1u) {
+            const uint32_t next = begin + tile;
+            if (next < shape.num_tokens) {
+                if (begin >= tile) wait<PIPE_V, PIPE_MTE2>(empty, buf ^ 1u);
+                issue_tile(next, buf ^ 1u);
+            }
             const uint32_t left = shape.num_tokens - begin;
             const uint32_t rows = left < tile ? left : tile;
-            const uint32_t bytes = rows * P * sizeof(uint64_t);
             auto* idx = ub_base + kUbSimtMetaEnd + buf * kRouteTileBytes;
-            if (begin >= 2u * tile) wait<PIPE_V, PIPE_MTE2>(empty, buf);
-            copy_gm_to_ub(idx, indices + uint64_t{begin} * P * sizeof(uint64_t), 1u, bytes, bytes);
-            notify<PIPE_MTE2, PIPE_V>(full, buf);
+            auto* wgt = has_wgt
+                ? reinterpret_cast<__ubuf__ const uint32_t*>(
+                      ub_base + kUbSimtMetaEnd + 2u * kRouteTileBytes + buf * kRouteWgtTileBytes)
+                : nullptr;
             wait<PIPE_MTE2, PIPE_V>(full, buf);
             asc_vf_call<vf_route_tile<TopK>>(
-                dim3(kDispatchSimtMetaThreads, 1, 1), reinterpret_cast<__ubuf__ uint64_t*>(idx),
+                dim3(kDispatchSimtMetaThreads, 1, 1), reinterpret_cast<__ubuf__ uint64_t*>(idx), wgt,
                 ub_at<uint8_t>(kUbSimtOwnOff), ub_at<uint32_t>(kUbSimtCntOff), ub_at<uint32_t>(kUbSimtErrOff),
-                reinterpret_cast<__gm__ uint32_t*>(run.topk_weights),
                 region_ptr<uint32_t>(run.workspace_base, run.regions.expect_mask, 0u),
                 region_ptr<uint32_t>(run.workspace_base, run.regions.return_map, 0u), routes, self,
                 begin, rows, t0, t1, shape.num_max_tokens_per_rank, P, shape.num_experts,
                 shape.rank * L, l.src_slot_cap);
-            if (left > 2u * tile) notify<PIPE_V, PIPE_MTE2>(empty, buf);
+            if (begin + 2u * tile < shape.num_tokens) notify<PIPE_V, PIPE_MTE2>(empty, buf);
         }
     }
 

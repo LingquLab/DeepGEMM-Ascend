@@ -143,6 +143,18 @@ public:
                 : 0u;
         const uint32_t early_shared_cap = compute_early_shared_cap(total_shared_blocks);
 
+        // Fast-start (MM-012): Emit zero-copy shared blocks immediately at kernel entry
+        // before peer-table loading and route scanning so 32 AICs wake up at t ~ 2 us.
+        if (early_shared_cap > 0u) {
+            if (!stage1b_emit_early_shared(early_shared_cap)) {
+                handle_abort_and_exit();
+                return;
+            }
+        }
+        if constexpr (requires(IO& io) { io.init_peer_table(); }) {
+            io_.init_peer_table();
+        }
+
         bool use_fused = false;
         if constexpr (HasFusedStage12a<IO>::value) {
             use_fused = io_.can_use_fused_stage12a(layout_);
@@ -214,13 +226,6 @@ public:
                     advance_route_ready();
                 }
             }
-            // Stage 1b: Wake 32 AICs immediately with zero-copy shared blocks.
-            if (early_shared_cap > 0u) {
-                if (!stage1b_emit_early_shared(early_shared_cap)) {
-                    handle_abort_and_exit();
-                    return;
-                }
-            }
         } else {
             // Stage 1: Parallel 64-bit route scan, Expect/ReturnMap, source bucketing.
             stage1_scan_routes();
@@ -237,14 +242,6 @@ public:
                 io_.publish_route_ready(run_.epoch);
                 if constexpr (kEnableTrace) {
                     trace_.end(TraceEvent::kRouteReadyPublish, t0, run_.epoch, 0u, 0u, kTraceSideMeta);
-                }
-            }
-
-            // Stage 1b: Prioritize shared blocks with zero-copy (MM-012) while respecting small B.
-            if (early_shared_cap > 0u) {
-                if (!stage1b_emit_early_shared(early_shared_cap)) {
-                    handle_abort_and_exit();
-                    return;
                 }
             }
 

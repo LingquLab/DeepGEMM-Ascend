@@ -1074,7 +1074,7 @@ private:
     __aicore__ uint32_t src_expert_payload_base(uint32_t src_rank, uint32_t e_local) {
         const uint32_t L = run_.shape.local_experts();
         const uint32_t shift = expert_send_shift(src_rank, L);
-        const uint32_t target_pos = e_local >= shift ? (e_local - shift) : (e_local + L - shift);
+        const uint32_t target_pos = expert_to_send_pos(e_local, shift, L);
         uint32_t base = 0u;
         for (uint32_t pos = 0u; pos < target_pos; ++pos) {
             const uint32_t prev = send_pos_to_expert(pos, shift, L);

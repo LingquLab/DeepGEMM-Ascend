@@ -792,7 +792,7 @@ void vf_probe_arrivals(
             uint32_t base = p->base;
             if (count && r != self) {
                 const uint32_t shift = expert_send_shift(r, L);
-                const uint32_t target_pos = expert >= shift ? (expert - shift) : (expert + L - shift);
+                const uint32_t target_pos = expert_to_send_pos(expert, shift, L);
                 uint32_t pos = p->arrived;
                 for (; pos < target_pos; ++pos) {
                     const uint32_t prev_el = send_pos_to_expert(pos, shift, L);

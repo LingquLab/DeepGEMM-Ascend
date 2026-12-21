@@ -149,17 +149,20 @@ struct DispatchTileXRChannel {
 };
 static_assert(sizeof(DispatchTileXRChannel) == 48u);
 
-// Deterministic 3-way per-src_rank cyclic shift of local expert send order [0..L-1].
-// Eliminates e4/e5 tail starvation at T=256/512 by spreading Wave-0/1/2 traffic
-// evenly across all L local experts so all 6 owners copy blocks in parallel.
+// Each peer sends earlier weight rounds first. Stagger sources within each
+// complete round (L=6: 012|345, 120|453, 201|534). Keep a short tail in order.
 DG_DISPATCH_SIMT_CALLEE constexpr uint32_t expert_send_shift(uint32_t src_rank, uint32_t L) {
-    if (L <= 2u) return 0u;
-    const uint32_t groups = (L + 1u) / 2u;  // L=6 -> 3 groups of 2: shift in {0, 2, 4}
-    return ((src_rank % groups) * 2u) % L;
+    return L < kWeightPoolSlots ? 0u : src_rank % kWeightPoolSlots;
 }
 DG_DISPATCH_SIMT_CALLEE constexpr uint32_t send_pos_to_expert(uint32_t pos, uint32_t shift, uint32_t L) {
+    constexpr auto width = kWeightPoolSlots;
+    const uint32_t end = L == 2u * width ? (pos < width ? width : L) : pos - pos % width + width;
+    if (end > L) return pos;
     const uint32_t e = pos + shift;
-    return e < L ? e : e - L;
+    return e < end ? e : e - width;
+}
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t expert_to_send_pos(uint32_t expert, uint32_t shift, uint32_t L) {
+    return send_pos_to_expert(expert, kWeightPoolSlots - shift, L);
 }
 
 // A 1-SGE Data WQE occupies 1 BB (64 B) on TileXR UDMA; 2..4 SGEs occupy 2 BBs (128 B).

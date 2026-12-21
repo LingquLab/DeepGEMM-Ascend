@@ -1,5 +1,13 @@
 # MegaMoE v2 阶段 0（公共底座与跨引擎可见性探针）验证说明
 
+## Dispatch 独立回归
+
+在仓库根目录用 Linux 或 WSL 运行 `bash tests/megamoe_pooled/run_dispatch.sh`。需要 Bash、支持 C++20 和 ASan/UBSan/TSan 的 g++、Python 3 和可运行 `setarch -R` 的环境。无需 CANN、TileXR、NPU 或其他四池的实现。
+
+脚本依次检查头文件、公共布局、20 组 Dispatch 测试、Trace 解码、ASan/UBSan 和 TSan。退出码应为 0，末行应为 `ALL Dispatch WSL verification checks PASSED.`。脚本使用固定的 `/tmp/test_dispatch*` 文件，同一环境请串行运行。
+
+[验证范围与联调协议](../../docs/specs/megamoe-pooled/01-dispatch-validation.md) · [A5 单卡与 EP64 复测步骤](../../docs/specs/megamoe-pooled/01-dispatch-a5-handoff.md)
+
 本目录包含五模块共用的阶段 0 底座验收程序：
 
 1. **字节级布局与启动校验单测**：[test_common_layout.cpp](test_common_layout.cpp)

@@ -21,7 +21,12 @@ import run_combine_distributed as launcher
 
 
 # (R3, M2, WQE batch). Pin every switch, including the default R3.
-VARIANTS = {"v0": (0, 0, 32), "v1": (1, 0, 32), "v2": (0, 1, 32), "v3": (0, 0, 64)}
+VARIANTS = {"v0": (0, 0, 32), "v1": (1, 0, 32), "v2": (0, 1, 32), "v3": (0, 0, 64),
+            "v4": (1, 0, 32), "v5": (1, 0, 32), "v6": (1, 0, 32), "v7": (1, 0, 32)}
+# F1 / S6 / B4. Always pin all switches, including inherited environments.
+OPTIMIZATIONS = {"v0": (0, 0, 0), "v1": (0, 0, 0), "v2": (0, 0, 0), "v3": (0, 0, 0),
+                 "v4": (1, 0, 0), "v5": (0, 1, 0), "v6": (0, 0, 1), "v7": (1, 1, 1)}
+DEFAULT_VARIANTS = ("v1", "v4", "v5", "v6", "v7")
 BUILD = Path(__file__).with_name("run_combine_distributed.sh").resolve()
 ROOT = launcher.DEFAULT_BUILD_DIR / "variants"
 KERNEL = "pooled_combine_snapshot"
@@ -39,12 +44,15 @@ def hashes(folder):
 def build(name, light=False):
     r3, m2, batch = VARIANTS[name]
     folder = directory(name, light)
+    f1, s6, b4 = OPTIMIZATIONS[name]
     env = dict(os.environ, COMBINE_R3=str(r3), COMBINE_M2=str(m2), COMBINE_WQE_BATCH=str(batch),
-               COMBINE_SLICE_CHANNELS="0", COMBINE_TRACE="light" if light else "0")
-    print(f"Build {name} R3={r3} M2={m2} WQE={batch} light={light}", flush=True)
+               COMBINE_SLICE_CHANNELS="0", COMBINE_TRACE="light" if light else "0",
+               COMBINE_F1=str(f1), COMBINE_S6=str(s6), COMBINE_B4=str(b4))
+    print(f"Build {name} R3={r3} M2={m2} WQE={batch} F1={f1} S6={s6} B4={b4} light={light}", flush=True)
     subprocess.run(["bash", str(BUILD), "build", str(folder)], check=True, env=env)
     (folder / "variant.json").write_text(json.dumps(
-        {"variant": name, "flags": [r3, m2, batch], "light": light, "hashes": hashes(folder)}, indent=2) + "\n")
+        {"variant": name, "flags": [r3, m2, batch], "optimizations": [f1, s6, b4],
+         "light": light, "hashes": hashes(folder)}, indent=2) + "\n")
 
 
 def durations(folder, kernel, total, warmup):
@@ -75,7 +83,7 @@ def run_phase(args, name, root):
     light = args.light is not None
     folder = directory(name, light)
     total, warmup = (13, 3) if light else (30, 10)
-    port = args.port + (4 if light else list(VARIANTS).index(name))
+    port = args.port + list(VARIANTS).index(name) + (len(VARIANTS) if light else 0)
     opts = launcher.parse_args(["--nnodes", "2", "--node-rank", str(args.node_rank),
         "--master-addr", args.master_addr, "--master-port", str(port), "--build-dir", str(folder),
         "--tokens", "256", "--topk", "6", "--hidden", "5120", "--aivs", "16", "--timeout", "600",
@@ -89,10 +97,11 @@ def run_phase(args, name, root):
         if not args.dry_run:
             output.mkdir(parents=True)
     if args.dry_run:
-        print(json.dumps({"variant": name, "flags": VARIANTS[name], "plan": plan}))
+        print(json.dumps({"variant": name, "flags": VARIANTS[name], "optimizations": OPTIMIZATIONS[name], "plan": plan}))
         return
     manifest = json.loads((folder / "variant.json").read_text())
-    if manifest != {"variant": name, "flags": list(VARIANTS[name]), "light": light, "hashes": hashes(folder)}:
+    if manifest != {"variant": name, "flags": list(VARIANTS[name]), "optimizations": list(OPTIMIZATIONS[name]),
+                    "light": light, "hashes": hashes(folder)}:
         raise ValueError(f"Rebuild {folder} before profiling")
     print(f"Run {name} on node {args.node_rank} port {port}", flush=True)
     if launcher.run(opts, plan):
@@ -104,14 +113,18 @@ def run_phase(args, name, root):
             "samples_us": samples}
 
 
-def compare(paths):
+def compare(paths, baseline="v1"):
     reports = sorted((json.loads(p.read_text()) for p in paths), key=lambda r: r["node"])
     if [r["node"] for r in reports] != [0, 1] or reports[0]["master"] != reports[1]["master"]:
         raise ValueError("Expected reports for nodes 0 and 1 from one pair")
+    names = reports[0]["phases"].keys()
+    if set(names) != set(reports[1]["phases"]) or baseline not in names or not names:
+        raise ValueError("Expected matching phase sets containing the selected baseline")
     result = {}
-    for name, flags in VARIANTS.items():
+    for name in names:
+        flags = VARIANTS[name]
         a, b = (r["phases"][name] for r in reports)
-        if (a["flags"] != list(flags) or a["light"] or a["kernel"] != KERNEL or
+        if (a["flags"] != list(flags) or a["optimizations"] != list(OPTIMIZATIONS[name]) or a["light"] or a["kernel"] != KERNEL or
                 a["iterations"] != 30 or a["warmup"] != 10 or
                 any(a[k] != b[k] for k in a if k != "samples_us")):
             raise ValueError(f"Different builds or measurement settings for {name}")
@@ -126,30 +139,36 @@ def compare(paths):
         result[name] = {"p50_us": statistics.median(maxima), "mean_us": statistics.mean(maxima),
                         "p95_us": sorted(maxima)[math.ceil(.95 * len(maxima)) - 1]}
     for stats in result.values():
-        stats["change_pct"] = 100 * (stats["p50_us"] / result["v0"]["p50_us"] - 1)
-    print(json.dumps({"results": result, "fastest": min(result, key=lambda k: result[k]["p50_us"])}, indent=2))
+        stats["change_pct"] = 100 * (stats["p50_us"] / result[baseline]["p50_us"] - 1)
+    print(json.dumps({"baseline": baseline, "results": result, "fastest": min(result, key=lambda k: result[k]["p50_us"])}, indent=2))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser("build", help="build all four plain Host/device pairs")
-    run = commands.add_parser("run", help="profile all four plain variants or one light trace")
+    build_parser = commands.add_parser("build", help="build selected plain Host/device pairs")
+    build_parser.add_argument("--variants", nargs="+", choices=VARIANTS, default=DEFAULT_VARIANTS)
+    run = commands.add_parser("run", help="profile selected plain variants or one light trace")
     run.add_argument("node_rank", type=int, choices=(0, 1))
     run.add_argument("master_addr")
-    run.add_argument("--port", type=int, default=29930, help="first of five bootstrap ports")
+    run.add_argument("--port", type=int, default=29930, help="base port; reserve sixteen ports from this value")
+    run.add_argument("--variants", nargs="+", choices=VARIANTS)
     run.add_argument("--light", choices=VARIANTS, help="build and profile D6 for this variant only")
     run.add_argument("--dry-run", action="store_true")
-    commands.add_parser("summary").add_argument("reports", type=Path, nargs=2)
+    summary = commands.add_parser("summary")
+    summary.add_argument("reports", type=Path, nargs=2)
+    summary.add_argument("--baseline", choices=VARIANTS, default="v1")
     args = parser.parse_args()
     if args.action == "build":
-        for name in VARIANTS:
+        for name in dict.fromkeys(args.variants):
             build(name)
     elif args.action == "summary":
-        compare(args.reports)
+        compare(args.reports, args.baseline)
     else:
-        if not 1 <= args.port <= 65531:
-            parser.error("base port must be between 1 and 65531")
+        if args.light and args.variants:
+            parser.error("--light and --variants are mutually exclusive")
+        if not 1 <= args.port <= 65520:
+            parser.error("base port must be between 1 and 65520")
         root = ROOT
         if not args.dry_run:
             if not shutil.which("msprof"):
@@ -160,7 +179,7 @@ def main():
             root = Path(tempfile.mkdtemp(prefix=f"node{args.node_rank}-", dir=ROOT))
             print(f"Logs {root}", flush=True)
         phases = {}
-        for name in ([args.light] if args.light else VARIANTS):
+        for name in ([args.light] if args.light else dict.fromkeys(args.variants or DEFAULT_VARIANTS)):
             phases[name] = run_phase(args, name, root)
         if not args.dry_run:
             path = root / f"node{args.node_rank}.json"

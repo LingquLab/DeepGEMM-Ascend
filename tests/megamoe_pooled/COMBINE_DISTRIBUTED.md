@@ -45,6 +45,72 @@ bash tests/megamoe_pooled/run_combine_distributed.sh build
 
 默认 `COMBINE_WQE_BATCH=32`，设置为 64 可构建大批量版本。两端 Host 和设备二进制须同时重建，跨 rank 启动时检查批量一致性。对比提交 `57665ca` 使用原 `29637e1` 设备实现和相同的逐轮对齐入口，该版本仍用原 16 条 WQE 批量。
 
+## F1、S6、B4 单项和组合对照
+
+默认仍为 V1：R3=1、M2=0、WQE32，新增的 F1/S6/B4 默认全部关闭。
+三个环境变量 `COMBINE_F1`、`COMBINE_S6`、`COMBINE_B4` 分别取 0 或 1，
+支持任意组合；两端 Host/device 必须一起重编。启动时跨 rank 比较全部六项
+编译配置，`COMBINE_BUILD` 也记录这三个新开关。
+
+统一入口固定 EP16、BS256、H5120、TopK6、BF16、16 AIV、逐轮时钟对齐。
+普通版预热 10 轮、正式 20 轮；D6 预热 3 轮、正式 10 轮。
+
+| 名称 | 配置 |
+|---|---|
+| v1 | V1 基线 |
+| v4 | V1 + F1 提前收尾检查 |
+| v5 | V1 + S6 分组错误 epoch 读取 |
+| v6 | V1 + B4 RowDesc 双缓冲预取 |
+| v7 | V1 + F1 + S6 + B4 |
+
+在两台机器分别构建全部新候选（此步骤不启动 NPU）：
+
+```bash
+python3 tests/megamoe_pooled/run_combine_variants.py build
+```
+
+在机器 0、1 分别运行；将地址改成机器 0 的地址，两端选择相同版本和顺序：
+
+```bash
+# 机器 0
+python3 tests/megamoe_pooled/run_combine_variants.py run 0 192.0.2.10 --variants v1 v4 v5 v6 v7
+# 机器 1
+python3 tests/megamoe_pooled/run_combine_variants.py run 1 192.0.2.10 --variants v1 v4 v5 v6 v7
+```
+
+只测一项时，将两端的 `--variants` 改为 `v1 v4`、`v1 v5` 或 `v1 v6`。
+每次调用输出本次的 `node0.json` 或 `node1.json` 路径。将同一次双端运行的
+两个报告放到同一台机器后汇总：
+
+```bash
+python3 tests/megamoe_pooled/run_combine_variants.py summary /path/to/node0.json /path/to/node1.json
+```
+
+汇总默认相对 v1 计算变化率，仍按每轮 16 rank 最大值计算 P50/Mean/P95。
+`--baseline v0` 可用于显式选择的历史 V0–V3 对照。每个产物目录有开关及哈希
+清单；旧清单必须重建。普通版端口为 `29930 + 版本编号`，D6 再加 8；
+`--port` 可更换基址。测试应沿用外层逐组设备占用监控和干扰批次排除规则，
+此 CLI 本身不实现设备预留或占用监控。
+
+选出最快版本后，两端分别补测 D6，例如 v4：
+
+```bash
+# 机器 0；机器 1 将 0 改成 1。自动构建对应的 light Host/device。
+python3 tests/megamoe_pooled/run_combine_variants.py run 0 192.0.2.10 --light v4
+```
+
+本地 CPU 或 sanitizer 回归可直接用开关选择，不需要 CANN：
+
+```bash
+COMBINE_F1=1 bash tests/megamoe_pooled/run_combine.sh cpu
+COMBINE_S6=1 bash tests/megamoe_pooled/run_combine.sh cpu
+COMBINE_B4=1 bash tests/megamoe_pooled/run_combine.sh cpu
+COMBINE_F1=1 COMBINE_S6=1 COMBINE_B4=1 bash tests/megamoe_pooled/run_combine.sh sanitize
+```
+
+自定义组合也可用相同环境变量调用 `run_combine_distributed.sh build BUILD_DIR`，
+再通过 `run_combine_distributed.py --build-dir BUILD_DIR ...` 运行。
+
 ## 启动 EP8、EP16 和其他 8 的倍数
 
 先查看 rank 映射和实际命令，`--dry-run` 不要求 CANN、NPU 或已构建的二进制：
@@ -179,7 +245,7 @@ P50 为 1623.321 us，平均 1656.684 us，P95 为 1907.205 us。独立正确性
 
 ## V0 到 V3 统一对照
 
-在同一个提交上构建四套独立的 Host 和设备产物。每台机器执行一次 `build` 命令即可完成四次构建。单个二进制的 WQE 批量、UB 布局及读取策略在编译期确定。各版本的输出目录位于 `.build/pooled_combine/variants/` 下，分别保存 SHA256 和开关。普通构建脚本的默认值保持 V1。
+在同一个提交上构建四套独立的 Host 和设备产物。显式选择 `--variants v0 v1 v2 v3`，每台机器一次命令完成四次构建。单个二进制的 WQE 批量、UB 布局及读取策略在编译期确定。各版本的输出目录位于 `.build/pooled_combine/variants/` 下，分别保存 SHA256 和开关。普通构建脚本的默认值保持 V1。
 
 | 目录 | 对照内容 | COMBINE_R3 | COMBINE_M2 | COMBINE_WQE_BATCH |
 |---|---|---:|---:|---:|
@@ -188,18 +254,18 @@ P50 为 1623.321 us，平均 1656.684 us，P95 为 1907.205 us。独立正确性
 | v2 | 仅改变 Z 和 Return 的整行读取策略 | 0 | 1 | 32 |
 | v3 | 仅将 WQE 批量增至 64 | 0 | 0 | 64 |
 
-两台主机使用相同源码和工具链，按上文加载 CANN 并设置 `TILEXR_PREFIX`，确保 `msprof` 在 PATH 中。两端各设置 `NODE_RANK` 为 0 或 1，`MASTER_ADDR` 为节点 0 的 IPv4 地址。先完成两端构建，再在设备可用时两端同时运行。默认使用 29930 至 29934，可在两端的 run 后加相同的 `--port 起始端口`。加 `--dry-run` 可查看命令。
+两台主机使用相同源码和工具链，按上文加载 CANN 并设置 `TILEXR_PREFIX`，确保 `msprof` 在 PATH 中。两端各设置 `NODE_RANK` 为 0 或 1，`MASTER_ADDR` 为节点 0 的 IPv4 地址。先完成两端构建，再在设备可用时两端同时运行。普通组使用 29930 至 29933，轻量组使用 `29930 + 版本编号 + 8`，可在两端的 run 后加相同的 `--port 起始端口`。加 `--dry-run` 可查看命令。
 
 ```bash
 tool=tests/megamoe_pooled/run_combine_variants.py
-python3 "$tool" build
-python3 "$tool" run "$NODE_RANK" "$MASTER_ADDR"
+python3 "$tool" build --variants v0 v1 v2 v3
+python3 "$tool" run "$NODE_RANK" "$MASTER_ADDR" --variants v0 v1 v2 v3
 ```
 
-`run` 顺序启动 v0、v1、v2、v3。沿用下方 EP16 短测配置，每组预热 10 轮、正式 20 轮，逐轮校准和校验。每个 rank 独立采集 msprof，保留日志、CSV 和 `launch.json`。仅选择 `pooled_combine_snapshot`，按每卡任务时间排序后丢弃预热。每端最后打印本次报告路径。将本次两端的 JSON 放在同一台机器上运行汇总，路径以实际输出为准。
+以上 `run` 顺序启动 v0、v1、v2、v3。沿用下方 EP16 短测配置，每组预热 10 轮、正式 20 轮，逐轮校准和校验。每个 rank 独立采集 msprof，保留日志、CSV 和 `launch.json`。仅选择 `pooled_combine_snapshot`，按每卡任务时间排序后丢弃预热。每端最后打印本次报告路径。将本次两端的 JSON 放在同一台机器上运行汇总，路径以实际输出为准。
 
 ```bash
-python3 "$tool" summary /path/to/node0.json /path/to/node1.json
+python3 "$tool" summary /path/to/node0.json /path/to/node1.json --baseline v0
 ```
 
 汇总先比较两端产物哈希和配置，再按 epoch 取 16 rank 的最大 Task Duration，输出 P50、均值、P95、相对 V0 的耗时变化百分比及 P50 最低的版本 `fastest`。只对该版本在两端各补测一次 D6。以下示例假定最快版本为 v2，命令会单独构建对应的轻量版并采集 3 轮预热、10 轮正式数据。

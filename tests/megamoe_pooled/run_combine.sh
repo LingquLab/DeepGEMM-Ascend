@@ -15,6 +15,15 @@ if [[ ! $r3 =~ ^[01]$ || ! $m2 =~ ^[01]$ ]]; then
     exit 2
 fi
 variant_flags=("-DDEEP_GEMM_COMBINE_WQE_BATCH=$batch" "-DDEEP_GEMM_COMBINE_R3=$r3" "-DDEEP_GEMM_COMBINE_M2=$m2")
+for switch in F1 S6 B4; do
+    variable="COMBINE_$switch"
+    value=${!variable:-0}
+    if [[ ! $value =~ ^[01]$ ]]; then
+        echo "$variable must be 0 or 1" >&2
+        exit 2
+    fi
+    variant_flags+=("-DDEEP_GEMM_COMBINE_$switch=$value")
+done
 mode=${1:-cpu}
 build_dir=$(mktemp -d /tmp/pooled-combine-v2.XXXXXX)
 trap 'rm -rf -- "$build_dir"' EXIT

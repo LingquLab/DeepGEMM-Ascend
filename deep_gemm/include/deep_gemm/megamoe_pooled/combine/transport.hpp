@@ -196,7 +196,8 @@ struct Queue {
 
 struct MteRowOps {
     SendUBPlan ub;
-    __aicore__ MteRowOps(uint32_t hidden, uint32_t ranks) : ub(send_ub_plan(hidden, ranks)) {}
+    __aicore__ MteRowOps(uint32_t hidden, uint32_t ranks, uint32_t send_workers = 1u)
+        : ub(send_ub_plan(hidden, ranks, send_workers)) {}
     __aicore__ uint32_t stages_count() const { return ub.stages; }
     __aicore__ __ubuf__ uint8_t* buffer(uint32_t stage) const {
         return reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(ub.buffer[stage]));

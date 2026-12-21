@@ -1,5 +1,38 @@
 # Combine v2 implementation and validation
 
+## F1、S6、B4 开发验证（2026-12-21）
+
+基于 `489e02b` 开发工作区候选，尚未进行 CANN 目标编译或 NPU 实测。
+默认保持 V1（R3=1、M2=0、WQE32），新增 `COMBINE_F1/S6/B4` 默认均为 0。
+统一入口新增 v4=F1、v5=S6、v6=B4、v7=三项组合，默认构建和运行 v1/v4/v5/v6/v7；
+可用 `--variants` 选组，汇总默认相对 v1，历史 V0–V3 使用显式选择和 `--baseline v0`。
+[完整命令](../../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#f1s6b4-单项和组合对照)。
+
+- V1 上 F1/S6/B4 的全部八种开关组合通过 `run_combine.sh cpu`，覆盖公共 ABI、
+  动态槽位和代次复用、旁路发送、背压、空任务、精度及停止路径。
+- 三项全开的 `run_combine.sh sanitize` 通过 ASan/UBSan。新增回归分别扣住
+  NotifyDone、ReduceDone、RankReady 和最终代次 Free，并在条件缓存后注入 Abort；
+  S6 覆盖干净扫描、多错误竞争、过期 epoch 和不足四项的尾组。
+- B4 的 CPU 适配器延迟到等待事件时才读取 RowDesc 源，检查读取期间 PlanReady
+  代次未变且 Free 未提前。2/16 AIV 回放验证仅有 PlanReady 时预取元数据、
+  GDone 延迟时不发下一块载荷、背压后复用后缀、Abort 排空元数据及跨代槽位复用。
+  UB 回归确认 8 Send 核的两份 320 B 缓冲在原 scratch 内，载荷和 peer 缓存地址不变；
+  完整 128 行分段和 UB 空间紧张时的同步路径容量检查通过。
+- 三项全开的分布式 CPU 和 sanitizer 回归通过，覆盖 8/16/24/32/256 rank 快照及
+  2/16 rank 逻辑时钟。五项启动器、四项配置/筛选/汇总/命令选择测试通过；
+  两端下一轮完整候选的 dry-run 和非法开关拒绝检查通过。
+- WQE32/64 的实际 Queue 编码回归通过，使用本地 TileXR 头文件和测试桩，
+  额外提供 CPU 所需的缓存模式枚举声明。确认 WRITE/Ready 字节、SQ/CQ 背压、
+  短批、计数和队列回绕；这些结果不验证硬件通信可见性。
+- V1、v4、v5、v6、v7 的普通、D6 和完整 Trace 设备入口均通过 C++ 替身语法检查；
+  三项全开 Host 的三种模式也通过替身语法检查。替身沿用真实 engine、DeviceIO、
+  transport、Reducer 和 Trace 调用结构，用声明替代 CANN intrinsic/SIMD 与 ACL，
+  不代表 bisheng 支持、设备事件时序或性能已通过。
+
+上机须在两端重编全部对应 Host/device，并沿用逐组设备占用监控和干扰样本排除。
+普通版 10 次预热、20 次正式，逐轮对齐；最快版本再补测 D6。下方 195.052 us
+属于历史 `a1c7be3` V1，不是这些新增候选的测量结果。
+
 ## V0 至 V3 单项对照验证
 
 [统一测试入口](../../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#v0-到-v3-统一对照)在同一源码快照上分别构建基线、R3、M2 和 WQE64。V2 和 V3 均关闭 R3，V3 复用现有的 64 条 WQE 配置。普通版和 D6 分开构建。

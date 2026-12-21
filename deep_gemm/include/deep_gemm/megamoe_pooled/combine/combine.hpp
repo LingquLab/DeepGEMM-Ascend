@@ -6,6 +6,9 @@
 #include <deep_gemm/megamoe_pooled/combine/engine.hpp>
 #include <deep_gemm/megamoe_pooled/combine/channels.hpp>
 #include <deep_gemm/megamoe_pooled/combine/stop.hpp>
+#if DEEP_GEMM_COMBINE_B4
+#include <deep_gemm/megamoe_pooled/combine/rows.hpp>
+#endif
 #ifdef __CCE__
 #include <deep_gemm/megamoe_pooled/combine/reduce.hpp>
 
@@ -23,12 +26,17 @@ struct DeviceIO {
     bool async_mte;
     __ubuf__ CachedPeer* peers = nullptr;
     uint32_t first_row = 0;
+#if DEEP_GEMM_COMBINE_B4
+    RowPipeline<DeviceIO> row_pipeline{*this};
+    uint32_t row_stage = 0;
+#endif
     Reducer<Out, RMS> reducer;
     uint32_t configuration_error = 0;
 
     __aicore__ DeviceIO(const RunConfig& r, uint32_t worker, uint32_t size)
         : run(r), id(worker), p(private_layout(r.shape.num_block_slots, size, r.shape.num_ranks)),
-          stop(r), peer_channels(r, worker, p), mte_ops(r.shape.hidden, r.shape.num_ranks), mte(mte_ops),
+          stop(r), peer_channels(r, worker, p),
+          mte_ops(r.shape.hidden, r.shape.num_ranks, groups(size).send), mte(mte_ops),
           async_mte(size > 1u), reducer(r) {}
 
     __aicore__ static bool is_mte(uint32_t backend) {
@@ -87,7 +95,31 @@ struct DeviceIO {
             DeviceMemOps::load32(&b->kind), DeviceMemOps::load32(&b->expert),
             DeviceMemOps::load32(&b->first), DeviceMemOps::load32(&b->valid)};
     }
+#if DEEP_GEMM_COMBINE_B4
+    __aicore__ bool rows_enabled() const { return async_mte && mte_ops.ub.row_cache[1] != 0u; }
+    __aicore__ void start_rows(uint32_t stage, uint32_t s, uint32_t begin, uint32_t end) {
+        const uint32_t bytes = (end - begin) * sizeof(RowDesc);
+        auto* src = row_desc_ptr(run.workspace_base, run.regions, s, begin);
+        auto* dst = reinterpret_cast<__ubuf__ uint8_t*>(uintptr_t{mte_ops.ub.row_cache[stage]});
+        fence<PIPE_S, PIPE_MTE2>(6u + stage);
+        asc_copy_gm2ub_align(dst, reinterpret_cast<__gm__ uint8_t*>(src), 1, bytes, 0, 0,
+            false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, bytes, (bytes + 31u) & ~31u);
+        deep_gemm::notify<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{6u + stage});
+    }
+    __aicore__ void wait_rows(uint32_t stage) {
+        deep_gemm::wait<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{6u + stage});
+        asc_sync_data_barrier(DSB_UB);
+    }
+    __aicore__ void select_rows(uint32_t stage, uint32_t begin) { row_stage = stage; first_row = begin; }
+    __aicore__ void prefetch_rows(uint32_t b, uint32_t s, uint32_t begin, uint32_t end) {
+        row_pipeline.prefetch(b, s, begin, end);
+    }
+    __aicore__ void finish_rows() { row_pipeline.finish(); }
+    __aicore__ void prepare_rows(uint32_t s, uint32_t begin, uint32_t end, uint32_t block) {
+        if (rows_enabled()) { row_pipeline.prepare(block, s, begin, end); return; }
+#else
     __aicore__ void prepare_rows(uint32_t s, uint32_t begin, uint32_t end) {
+#endif
         if (!async_mte) return;
         first_row = begin;
         const uint32_t bytes = (end - begin) * sizeof(RowDesc);
@@ -103,7 +135,11 @@ struct DeviceIO {
     }
     __aicore__ RowDesc row(uint32_t s, uint32_t m) const {
         if (async_mte) {
-            auto* r = reinterpret_cast<__ubuf__ const RowDesc*>(uintptr_t{kRowCacheOffset}) + (m - first_row);
+            uint32_t offset = kRowCacheOffset;
+#if DEEP_GEMM_COMBINE_B4
+            if (rows_enabled()) offset = mte_ops.ub.row_cache[row_stage];
+#endif
+            auto* r = reinterpret_cast<__ubuf__ const RowDesc*>(uintptr_t{offset}) + (m - first_row);
             return {r->src_rank, r->token, r->topk_pos, r->return_id, 0.f};
         }
         auto* r = row_desc_ptr(run.workspace_base, run.regions, s, m);
@@ -111,6 +147,13 @@ struct DeviceIO {
             DeviceMemOps::load32(&r->topk_pos), DeviceMemOps::load32(&r->return_id), 0.f};
     }
     __aicore__ void submitted_block(bool, uint32_t) {}
+#if DEEP_GEMM_COMBINE_S6
+    __aicore__ uint32_t error_epoch(uint32_t worker) const {
+        auto* src = region_ptr<ErrorRecord>(run.workspace_base, run.regions.c_private_progress,
+            (p.errors + worker) * kSignalStrideBytes);
+        return DeviceMemOps::load32(&src->epoch);
+    }
+#endif
     __aicore__ ErrorRecord error(uint32_t worker) const {
         auto* src = region_ptr<ErrorRecord>(run.workspace_base, run.regions.c_private_progress,
             (p.errors + worker) * kSignalStrideBytes);

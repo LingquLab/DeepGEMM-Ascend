@@ -46,6 +46,16 @@ struct Engine {
     uint32_t hits[(kMaxRanks + 31u) / 32u]{};
     bool data_done = false, all_data_done = false, notified = false, releases_done = false;
     bool reduce_ready = false, reduced = false, failed = false;
+#if DEEP_GEMM_COMBINE_B4
+    BlockDesc row_lookahead{};
+    bool row_lookahead_ready = false;
+#endif
+#if DEEP_GEMM_COMBINE_F1
+    uint32_t notify_hits[(kMaxAIVCores + 31u) / 32u]{};
+    uint32_t reduce_hits[(kMaxAIVCores + 31u) / 32u]{};
+    uint32_t final_blocks = 0, final_free = 0;
+    bool finish_started = false, final_notifies = false, final_reduces = false, final_ready = false;
+#endif
 
     __aicore__ Engine(IO& adapter, uint32_t local_id, uint32_t pool_size)
         : io(adapter), id(local_id), workers(pool_size), g(groups(pool_size)),
@@ -99,6 +109,60 @@ struct Engine {
         return s < blocks ? 1u + (blocks - 1u - s) / io.run.shape.num_block_slots : 0u;
     }
 
+#if DEEP_GEMM_COMBINE_F1
+    __aicore__ bool collect_private(uint64_t first, uint32_t count, uint32_t* mask) {
+        bool complete = true;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t bit = uint32_t{1} << (i % 32u);
+            if (mask[i / 32u] & bit) continue;
+            if (io.private_load(first + i) == io.run.epoch) mask[i / 32u] |= bit;
+            else complete = false;
+        }
+        return complete;
+    }
+    __aicore__ bool advance_finish() {
+        if (!finish_started) {
+            if (io.load(io.run.regions.d_end) != io.run.epoch) return false;
+            final_blocks = io.nblocks();
+            finish_started = true;
+        }
+        if (!final_notifies) final_notifies = collect_private(p.notify_done, g.send, notify_hits);
+        if (!final_reduces) final_reduces = collect_private(p.reduce_done, g.reduce, reduce_hits);
+        if (!final_ready) final_ready = all_ready();
+        // DEnd fixes the final generation. Confirm each slot once, with a
+        // bounded budget even when all slots have already been released.
+        const uint32_t slots = io.run.shape.num_block_slots;
+        for (uint32_t n = 0; n < kLookahead && final_free < slots; ++n) {
+            if (io.load(io.run.regions.block_free, final_free) != expected(final_free, final_blocks)) break;
+            ++final_free;
+        }
+        return final_notifies && final_reduces && final_ready && final_free == slots;
+    }
+#endif
+
+    __aicore__ void scan_errors() {
+#if DEEP_GEMM_COMBINE_S6
+        uint32_t i = 0;
+        for (; i + 4u <= workers; i += 4u) {
+            const uint32_t a = io.error_epoch(i);
+            const uint32_t b = io.error_epoch(i + 1u);
+            const uint32_t c = io.error_epoch(i + 2u);
+            const uint32_t d = io.error_epoch(i + 3u);
+            const uint32_t epoch = io.run.epoch;
+            const uint32_t hit = a == epoch ? i : b == epoch ? i + 1u :
+                                 c == epoch ? i + 2u : d == epoch ? i + 3u : kNone;
+            if (hit != kNone) { io.publish_error(io.error(hit)); return; }
+        }
+        for (; i < workers; ++i)
+            if (io.error_epoch(i) == io.run.epoch) { io.publish_error(io.error(i)); return; }
+#else
+        for (uint32_t i = 0; i < workers; ++i) {
+            const auto error = io.error(i);
+            if (error.epoch == io.run.epoch) { io.publish_error(error); break; }
+        }
+#endif
+    }
+
     // Retirement follows the MTE window fence and the block's data QP goal.
     __aicore__ bool acknowledge(uint32_t b) {
         const uint32_t slots = io.run.shape.num_block_slots;
@@ -143,7 +207,16 @@ struct Engine {
                 wanted = ack + 1u;
             }
         }
+#if DEEP_GEMM_COMBINE_B4
+        // A prefetched plan stays immutable until this owner acknowledges
+        // that block. Reuse its acquire and descriptor, rather than doubling
+        // the scalar metadata work merely to overlap the Row DMA.
+        const bool cached = row_lookahead_ready &&
+            row_lookahead.b == uint64_t{wanted - 1u} * slots + s;
+        const uint32_t ready = cached ? wanted : io.load(io.run.regions.plan_ready, s);
+#else
         const uint32_t ready = io.load(io.run.regions.plan_ready, s);
+#endif
         if (ready < wanted) return;
         if (ready != wanted) {
             fail(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, s, wanted, ready);
@@ -157,7 +230,11 @@ struct Engine {
             return;
         }
         if (done != ready) return;
+#if DEEP_GEMM_COMBINE_B4
+        const auto block = cached ? row_lookahead : io.block(s);
+#else
         const auto block = io.block(s);
+#endif
         if (b >= kNone || block.epoch != io.run.epoch || block.b != b || block.kind > 1u ||
             !block.valid || block.valid > kBlockM ||
             (block.kind == 0u ? block.expert >= shape.local_experts() :
@@ -171,14 +248,49 @@ struct Engine {
     }
 
     // False ends this burst on backpressure, a stop indication or an error.
-    __aicore__ bool transfer() {
+#if DEEP_GEMM_COMBINE_B4
+    __aicore__ void prefetch_next_rows(uint32_t limit) {
+        if (!io.rows_enabled() || push.block + 1u >= limit) return;
+        const uint32_t b = push.block + 1u, slots = io.run.shape.num_block_slots;
+        const uint32_t s = block_slot(b, slots), gen = block_gen(b, slots);
+        if (row_lookahead_ready && row_lookahead.b == b) return;
+        // The current slot cannot hold two generations at once. Avoid even
+        // probing it when B=1. Bypassed/in-flight blocks have no new work.
+        if (s == block_slot(push.block, slots) ||
+            (b < high_water && (in_flight(b) || io.private_load(p.send_done(s, id, g)) >= gen)) ||
+            io.load(io.run.regions.plan_ready, s) != gen) return;
+        const auto block = io.block(s);
+        const auto& shape = io.run.shape;
+        if (block.epoch != io.run.epoch || block.b != b || block.kind > 1u ||
+            !block.valid || block.valid > kBlockM ||
+            (block.kind == 0u ? block.expert >= shape.local_experts() :
+                (!shape.num_shared_experts || block.expert != kNone ||
+                 uint64_t{block.first} + block.valid > shape.num_tokens))) return;
+        const auto segment = partition(block.valid, b, id, g.send);
+        if (segment.begin < segment.end) {
+            io.prefetch_rows(b, s, segment.begin, segment.end);
+            row_lookahead = block;
+            row_lookahead_ready = true;
+        }
+    }
+#endif
+
+    __aicore__ bool transfer(uint32_t limit = kNone) {
         const auto& shape = io.run.shape;
         auto& task = push;
         const uint32_t s = block_slot(task.block, shape.num_block_slots);
         const uint32_t first_unsent = task.next;
         // Resume only the unsent suffix. CQ-only retries and empty owners must
         // not touch Row. Restart the full stop cadence on every resume.
-        if (first_unsent < task.end) io.prepare_rows(s, first_unsent, task.end);
+        if (first_unsent < task.end) {
+#if DEEP_GEMM_COMBINE_B4
+            io.prepare_rows(s, first_unsent, task.end, task.block);
+            prefetch_next_rows(limit);
+#else
+            (void)limit;
+            io.prepare_rows(s, first_unsent, task.end);
+#endif
+        }
         while (task.next < task.end) {
             const bool full = (task.next - first_unsent) % kFullStopInterval == 0u;
             if (full ? io.stopped(StopSite::segment) : io.local_stopped()) break;
@@ -259,7 +371,7 @@ struct Engine {
             const uint32_t before = next_block;
             io.begin_slot();
             if (!push.active) probe(block_slot(next_block, slots), true);
-            const bool proceed = !push.active || transfer();
+            const bool proceed = !push.active || transfer(limit);
             io.end_slot();
             if (failed || !proceed) return interruption();
             if (before != next_block) { probe_offset = 1u; continue; }
@@ -277,7 +389,7 @@ struct Engine {
                 if (++probe_offset == slots) probe_offset = 1u;
                 io.begin_slot();
                 probe(s, false);
-                const bool bypass_ok = !push.active || transfer();
+                const bool bypass_ok = !push.active || transfer(limit);
                 io.end_slot();
                 if (failed || !bypass_ok) return interruption();
             }
@@ -493,12 +605,7 @@ struct Engine {
         io.service();
         if (io.transport_error())
             fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
-        if (id == 0u) {
-            for (uint32_t i = 0; i < workers; ++i) {
-                const auto error = io.error(i);
-                if (error.epoch == io.run.epoch) { io.publish_error(error); break; }
-            }
-        }
+        if (id == 0u) scan_errors();
         const bool batch = workers > 1u && id >= g.send && reduce_ready && !reduced;
         if (failed || io.stopped(batch ? StopSite::reduce : StopSite::step)) {
             if (id == 0u && io.load(io.run.regions.d_end) == io.run.epoch) {
@@ -506,6 +613,9 @@ struct Engine {
                     if (io.notify(abort_peer, true)) ++abort_peer;
                 }
             }
+#if DEEP_GEMM_COMBINE_B4
+            io.finish_rows();
+#endif
             io.finish_reduce();
             // S0 must not exit between its last DEnd read and D handing off
             // abort responsibility. Keep checking the handoff on a local stop;
@@ -513,7 +623,12 @@ struct Engine {
             return io.drained() && (id != 0u || abort_peer == io.run.shape.num_ranks) ?
                 Progress::stopped : Progress::pending;
         }
-        if (io.load(io.run.regions.c_end) == io.run.epoch) return Progress::complete;
+        if (io.load(io.run.regions.c_end) == io.run.epoch) {
+#if DEEP_GEMM_COMBINE_B4
+            io.finish_rows();
+#endif
+            return Progress::complete;
+        }
         if (id < g.send) {
             if (!data_done) advance_push();
             // Free coordination is independent of the send cursor and CQ.
@@ -532,11 +647,15 @@ struct Engine {
         }
         if (!failed && (workers == 1u || id >= g.send) && !reduced) reduce();
         if (id == 0u && !failed && notified &&
+#if DEEP_GEMM_COMBINE_F1
+            advance_finish()) {
+#else
             io.load(io.run.regions.d_end) == io.run.epoch &&
             all_private(p.notify_done, g.send) && all_private(p.reduce_done, g.reduce) && all_ready()) {
             const uint32_t blocks = io.nblocks();
             for (uint32_t s = 0; s < io.run.shape.num_block_slots; ++s)
                 if (io.load(io.run.regions.block_free, s) != expected(s, blocks)) return Progress::pending;
+#endif
             if (io.drained() && !io.stopped(StopSite::finish)) {
                 io.store(io.run.regions.c_end, 0, io.run.epoch);
                 return Progress::complete;

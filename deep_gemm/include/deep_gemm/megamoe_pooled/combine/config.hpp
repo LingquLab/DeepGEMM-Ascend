@@ -20,6 +20,18 @@ namespace deep_gemm::megamoe_pooled::combine {
 #ifndef DEEP_GEMM_COMBINE_M2
 #define DEEP_GEMM_COMBINE_M2 0
 #endif
+#ifndef DEEP_GEMM_COMBINE_F1
+#define DEEP_GEMM_COMBINE_F1 0
+#endif
+#ifndef DEEP_GEMM_COMBINE_S6
+#define DEEP_GEMM_COMBINE_S6 0
+#endif
+#ifndef DEEP_GEMM_COMBINE_B4
+#define DEEP_GEMM_COMBINE_B4 0
+#endif
+static_assert((DEEP_GEMM_COMBINE_F1 == 0 || DEEP_GEMM_COMBINE_F1 == 1) &&
+              (DEEP_GEMM_COMBINE_S6 == 0 || DEEP_GEMM_COMBINE_S6 == 1) &&
+              (DEEP_GEMM_COMBINE_B4 == 0 || DEEP_GEMM_COMBINE_B4 == 1));
 #ifndef DEEP_GEMM_COMBINE_WQE_BATCH
 #define DEEP_GEMM_COMBINE_WQE_BATCH 32
 #endif
@@ -116,9 +128,12 @@ struct UBPlan {
 
 struct SendUBPlan {
     uint32_t row_bytes, stride, buffer[3], stages, peers, used;
+#if DEEP_GEMM_COMBINE_B4
+    uint32_t row_cache[2];
+#endif
     bool ok;
 };
-__aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) {
+__aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u, uint32_t send_workers = 1u) {
     SendUBPlan p{};
     uint64_t row = 0, stride = 0, payload = 0, used = 0;
     if (!hidden || !checked_mul_u64(hidden, sizeof(uint16_t), row) ||
@@ -130,6 +145,23 @@ __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) 
     p.buffer[0] = kScratchBytes;
     p.buffer[1] = kScratchBytes + p.stride;
     p.stages = 2u;
+#if DEEP_GEMM_COMBINE_B4
+    p.row_cache[0] = kRowCacheOffset;
+    const uint32_t owners = send_workers ? send_workers : 1u;
+    const uint32_t rows = (kBlockM + owners - 1u) / owners;
+    const uint32_t metadata = (rows * sizeof(RowDesc) + 31u) & ~31u;
+    // EP16 needs two 320 B stages, both inside existing scratch. Preserve
+    // payload and peer-cache addresses for that comparison. Larger segments
+    // use a separate buffer, or synchronous metadata if it cannot fit.
+    if (2u * metadata <= kScratchBytes - kRowCacheOffset) {
+        p.row_cache[1] = kRowCacheOffset + metadata;
+    } else if (metadata <= UBSizeBytes - used) {
+        p.row_cache[1] = static_cast<uint32_t>(used);
+        used += metadata;
+    }
+#else
+    (void)send_workers;
+#endif
     if (stride <= UBSizeBytes - used) {
         p.buffer[2] = static_cast<uint32_t>(used);
         p.stages = 3u;

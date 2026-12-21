@@ -159,10 +159,13 @@ struct IO {
     void flush_data(uint32_t) {}
     bool send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t& goal);
     bool notify(uint32_t peer, bool abort);
+    uint32_t mask_reads = 0, map_reads = 0;
+#if DEEP_GEMM_COMBINE_R3
     c::TokenPlan cache[c::kPlanCapacity]{};
-    uint32_t plan_fences = 0, mask_reads = 0, map_reads = 0;
+    uint32_t plan_fences = 0;
     c::TokenPlan* plan_cache() { return cache; }
     void fence_plans() { REQUIRE(!plan_fences); ++plan_fences; }
+#endif
     uint32_t expect(uint32_t t) {
         REQUIRE(t < run.shape.num_tokens && load(run.regions.route_ready) == run.epoch);
         ++mask_reads;
@@ -832,8 +835,13 @@ static void test_token_prefetch() {
         world.hold_ready = 1;
         for (unsigned i = 0; i < 120; ++i) world.progress();
         const bool pipeline = mode < 2 && c::ub_plan(rank.run.shape, false, false).q == 5120;
+#if DEEP_GEMM_COMBINE_R3
         REQUIRE(rank.engines[2]->planned == (pipeline ? 10u : 0u));
         REQUIRE(io.mask_reads == (pipeline ? 10u : 0u) && !io.plan_fences);
+#else
+        REQUIRE(rank.engines[2]->plans_ready == pipeline);
+        REQUIRE(io.mask_reads == (pipeline ? 2u : 0u));
+#endif
         REQUIRE(!io.prefetches && !io.outputs);
         if (mode == 1) io.stop_after_outputs = 1;
         world.hold_ready = kNone;
@@ -847,11 +855,14 @@ static void test_token_prefetch() {
             REQUIRE(io.outputs == 10 && io.prefetches == (pipeline ? 10u : 0u));
             REQUIRE(io.max_prefetched == (pipeline ? 2u : 0u));
             REQUIRE(io.mask_reads == 10u && io.map_reads == 50u);
+#if DEEP_GEMM_COMBINE_R3
             REQUIRE(io.plan_fences == (pipeline ? 1u : 0u));
+#endif
         }
     }
 }
 
+#if DEEP_GEMM_COMBINE_R3
 static void test_route_planning() {
     if (c::ub_plan(ShapeConfig{1, 0, 2, 0, 1, 1, 6, 5120, 512, 1, 0}, false, false).q != 5120) return;
     // Hold the last notification. Release it immediately, halfway through
@@ -927,6 +938,7 @@ static void test_route_planning() {
     }
 }
 
+#endif
 static void test_quiescent_send() {
     for (uint32_t workers : {1u, 6u}) {
         World world(1, 5, 3, 1, 3, workers);
@@ -1497,7 +1509,9 @@ int main() {
     test_reduce_batches(); std::puts("PASS Reduce readiness, 4 and 8 token batches, tails and stop");
     test_mte_windows(); std::puts("PASS four-block MTE windows, partial tail, GDone stall, pressure and abort");
     test_token_prefetch(); std::puts("PASS gated two-stage token prefetch, partial batch, stop and fallbacks");
+#if DEEP_GEMM_COMBINE_R3
     test_route_planning(); std::puts("PASS bounded route planning, partial cache, spill, metadata gate and abort");
+#endif
     test_quiescent_send(); std::puts("PASS quiescent Send, final Free coordination, single-AIV Reduce and Abort");
     test_peer_channel_index(); std::puts("PASS per-Send peer indices, unified abort entry and constant-time lookup");
     test_udma_guards(); std::puts("PASS UDMA metadata, SQ/CQ, depth and remote EID guards");

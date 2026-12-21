@@ -226,10 +226,12 @@ struct DeviceIO {
         return write(channel(peer, abort), source, uint64_t{run.shape.rank} * kSignalStrideBytes,
             4, true, abort, goal);
     }
+#if DEEP_GEMM_COMBINE_R3
     __aicore__ __ubuf__ TokenPlan* plan_cache() const {
         return reinterpret_cast<__ubuf__ TokenPlan*>(uintptr_t{kPlanCacheOffset});
     }
     __aicore__ void fence_plans() const { asc_sync_data_barrier(DSB_UB); }
+#endif
     __aicore__ uint32_t expect(uint32_t t) const {
         return DeviceMemOps::load32(region_ptr<uint32_t>(run.workspace_base, run.regions.expect_mask) + t);
     }

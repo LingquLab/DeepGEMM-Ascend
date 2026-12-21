@@ -209,6 +209,8 @@ end    = begin + q + (1 if i < rem else 0)
 
 ### 4.2 Z 的读取与目的地址
 
+**M2 整行读取策略**　`COMBINE_M2=1` 时，专用 Send 核对 MTE 搬运的 Z 行、Reduce 核对 Q=H 的 Return 行使用 `NOTALLOC_DROP`。分片读取、SharedOut 读取、单核同步拷贝、控制区、元数据、MTE3 写入策略及 URMA 直发均沿用原路径。此实验仅改变缓存提示，完成证据及可见性要求不变。
+
 1. `PlanReady` 允许准备安全的元数据快照。routed 行检查 `src_rank<R`、`token<Tmax`、`topk_pos<P` 和返回地址。本地来源可进一步按 `T[r]` 检查。远端 token 不受计算卡本地 token 数限制。shared 行检查本地来源、`token<T[r]` 和 `kNone` 标记。
 2. C1 等同代整行可读。按③文档，`GDone` 发布前已汇合全部生产核、全部 ZReady 与本块读写退役，Send acquire 同代 `GDone` 后启动整行发送。GMM 继续保留逐片 ZReady，联调验证 GDone 兑现整块承诺。D 的 `RouteReady` 和 `DEnd` 都不阻塞首块发送。
 3. 每条有效 route 单独写 `2*H` 字节，即使相邻行去往相同 rank 也不合并。只保留后续完成检查所需的独立信息，禁止把 `Row` 指针挂到延迟处理的请求上。
@@ -320,7 +322,7 @@ end    = begin + q + (1 if i < rem else 0)
 
 本轮首次取得 RouteReady 和全部 RankReady 后，核内记录就绪状态。**A6**　专用 Reduce 核每批最多处理 8 个 token，单 AIV 交替执行时上限为 4。Engine 在批首完整检查停止信号，批内逐 token 读 LocalStop。池和对端 Abort 的检查间隔至多一批。尾批按剩余数量执行。末批写回排空后再次检查停止信号，确认正常才发布 ReduceDone。
 
-**R3 提前解析路由**　专用 Reduce 核在 BF16 输出、H5120、TopK6、无 Shared 和 RMS 且 Q=H 时使用此路径。先取得本轮 RouteReady，再查本地 RankReady。若通知尚未收齐，每次轮询最多解析本核后续 4 个 token 的 Expect 和 ReturnMap。每个 token 前检查 LocalStop，回到外层后再完整检查停止信号。只读取有效位对应的映射，按 TopK 顺序保存通过范围检查的编号及数量。此时不读取 Return 数据。
+**R3 提前解析路由**　`COMBINE_R3=0` 时沿用 R1，在 RouteReady 后预解析本核前两个 token 的映射。默认打开 R3。专用 Reduce 核在 BF16 输出、H5120、TopK6、无 Shared 和 RMS 且 Q=H 时使用此路径。先取得本轮 RouteReady，再查本地 RankReady。若通知尚未收齐，每次轮询最多解析本核后续 4 个 token 的 Expect 和 ReturnMap。每个 token 前检查 LocalStop，回到外层后再完整检查停止信号。只读取有效位对应的映射，按 TopK 顺序保存通过范围检查的编号及数量。此时不读取 Return 数据。
 
 专用 Reduce 核复用本核 UB 的行描述符临时区，从 `kCopyOffset + 128` 到 `kScratchBytes` 前共 3968 B，与 Send 核分属不同 AIV。快照入口在创建 Engine 前已用完配置临时区。每项 28 B，容量 141 项。BS256、8 个 Reduce 核时每核最多缓存 32 项，共 896 B，保留原有输入和输出缓冲布局。单 AIV、分片及其他配置沿用原来的逐 token 解析路径。
 

@@ -205,7 +205,13 @@ struct MteRowOps {
         deep_gemm::wait<PIPE_MTE3, PIPE_MTE2>(PipeEvent<PIPE_MTE3, PIPE_MTE2>{stage});
     }
     __aicore__ void load(uint32_t stage, uint64_t source, uint32_t bytes) {
+#if DEEP_GEMM_COMBINE_M2
+        // Only streaming Z rows. Control words and WQEs retain their own policies.
+        copy_gm_to_ub(buffer(stage), reinterpret_cast<__gm__ uint8_t*>(source), 1, bytes, bytes,
+                      asc_load_l2_cache_mode::NOTALLOC_DROP);
+#else
         copy_gm_to_ub(buffer(stage), reinterpret_cast<__gm__ uint8_t*>(source), 1, bytes, bytes);
+#endif
     }
     __aicore__ void write(uint32_t stage, uint64_t destination, uint32_t bytes) {
         fence<PIPE_MTE2, PIPE_MTE3>(stage);

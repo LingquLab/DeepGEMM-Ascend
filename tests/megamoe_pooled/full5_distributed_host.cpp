@@ -3,7 +3,7 @@
 // Host runner for the FULL 5-POOL MegaMoE v2 kernel:
 //   ① Dispatch + ② Weights + ③ GMM + ④ SwiGLU + ⑤ Combine (96 cores, zero mock).
 //
-// Uses one shared 32-QP TileXR communicator per rank with strictly disjoint
+// Routes all 32 shared network QPs over the six-port path, with strictly disjoint
 // physical SQ/CQ queues for Pool D (QP 0..N_D) and Pool C (QP N_D+1..N_D+1+senders).
 // Same-node peers use MTE (or optional FullMesh URMA); cross-node peers use
 // TileXR UDMA/URMA. Supports hardware clock alignment, optional 256 MiB Cold-L2
@@ -811,11 +811,15 @@ struct Runtime {
         acl_check(aclrtCreateStream(&stream), "aclrtCreateStream");
 
         const std::string endpoint = o.master_addr + ":" + std::to_string(o.master_port);
-        for (const auto& kv : std::array<std::pair<const char*, const char*>, 7>{{
+        // The six-port segment starts at QP 0. Extend it across the entire
+        // domain without moving Combine onto any Dispatch SQ/CQ.
+        const auto qp_count = std::to_string(kSharedQps);
+        for (const auto& kv : std::array<std::pair<const char*, const char*>, 8>{{
                  {"TILEXR_ENABLE_IPC", "1"},
                  {"TILEXR_ENABLE_UDMA", "1"},
                  {"TILEXR_UDMA_USE_PEER_MEM", "1"},
-                 {"TILEXR_UDMA_SHARED_QP_COUNT", "32"},
+                 {"TILEXR_UDMA_SHARED_QP_COUNT", qp_count.c_str()},
+                 {"TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT", qp_count.c_str()},
                  {"TILEXR_ENABLE_CREDIT_IPC", "0"},
                  {"TILEXR_ENABLE_RDMA", "0"},
                  {"TILEXR_ENABLE_SDMA", "0"}}}) {
@@ -828,6 +832,14 @@ struct Runtime {
                                                           static_cast<int>(o.world()),
                                                           static_cast<int>(o.rank()), &comm),
                      "TileXRCommInitRankWithSharedQpDomain");
+        uint32_t six_port_qps = 0, two_port_qps = 0;
+        tilexr_check(TileXRUDMAGetSharedQpPortCounts(comm, &six_port_qps, &two_port_qps),
+                     "TileXRUDMAGetSharedQpPortCounts");
+        require(six_port_qps == kSharedQps && two_port_qps == 0u,
+                "expected all 32 network QPs on six-port route, got six=" + std::to_string(six_port_qps) +
+                " two=" + std::to_string(two_port_qps));
+        std::printf("[FULL5-QP] rank=%u six_port_qps=%u two_port_qps=%u\n",
+                    o.rank(), six_port_qps, two_port_qps);
         tilexr_check(TileXRGetCommArgsHost(comm, args), "TileXRGetCommArgsHost");
         require(args != nullptr &&
                     args->rank == static_cast<int>(o.rank()) &&

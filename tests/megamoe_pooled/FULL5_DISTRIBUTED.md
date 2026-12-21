@@ -17,6 +17,18 @@ export TILEXR_PREFIX=/path/to/TileXR/install
 bash tests/megamoe_pooled/run_full5_distributed.sh build
 ```
 
+普通版和 profiling 版都使用 Combine V8（R3、F1、S6、WQE32）。五池 Host 在建域前将
+`TILEXR_UDMA_SHARED_QP_COUNT` 和 `TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT` 都设为 32。
+每个 rank 调用 `TileXRUDMAGetSharedQpPortCounts` 回读，预期日志为
+`[FULL5-QP] rank=0 six_port_qps=32 two_port_qps=0`（rank 随进程变化）。
+请使用提供该接口的 TileXR 头文件和库。回读不符时终止启动。
+
+默认 `--nd 16 --nc 16` 时，Dispatch 数据用 QP 0–15，Abort 预留 QP 16；
+Combine 数据和 Ready 用 QP 17–24，Abort 预留 QP 25。两池共用 6 口网络路径，
+各自独占队列。调整池大小时，Combine 从 `N_D + 1` 开始分配。
+机内 MTE、可选的 FullMesh 和物理队列隔离检查保持原样。回读结果只反映 SDK 路由配置，
+逐物理口流量需另行测量。下方历史实测早于此次路由切换。
+
 默认产物位于 `.build/pooled_full5/`：
 - `full5_distributed.o`（`full5_stage4_npu.asc` + `combine_clock.asc`，零开销纯计时/验证版）
 - `full5_distributed_profiled.o`（`full5_profiled_npu.asc` + `combine_clock.asc`，全五池 96 核统一打点版）

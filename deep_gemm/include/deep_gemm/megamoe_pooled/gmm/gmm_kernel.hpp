@@ -208,7 +208,7 @@ public:
         asc_store_dev(pending_fix_.sig_ptr, pending_fix_.value);
         if (pending_fix_.done_sig != nullptr) {
             asc_sync_data_barrier(DSB_DDR);
-            asc_atomic_add(pending_fix_.done_sig, 1u);
+            static_cast<void>(DeviceMemOps::atomic_add32(pending_fix_.done_sig, 1u));
         }
         const uint64_t t1 = trace_.now();
         trace_.record(t0, t1, GmmTraceKind::kFixSync, 0u, 0u, pending_fix_.value);

@@ -18,6 +18,7 @@
 #include <vector>
 
 #include <deep_gemm/megamoe_pooled/common.hpp>
+#include <deep_gemm/megamoe_pooled/dispatch/channel_policy.hpp>
 #include <deep_gemm/megamoe_pooled/dispatch/dispatch.hpp>
 
 using namespace deep_gemm::megamoe_pooled;
@@ -1941,6 +1942,33 @@ void test_16_and_32_rank_topologies() {
         cfg.num_comm_channels = static_cast<uint32_t>(chs.size());
         // 2 distinct QPs per worker (FullMesh + Network) <= kMaxDataQueuesPerWorker (4) -> PASS
         validate_dispatch_config(cfg, true, 0u, 0u, 32u);
+
+        auto hybrid = chs;
+        for (auto& d : hybrid) {
+            use_intra_node_mte(d, d.peer_rank < 8u, 0x600000000ull);
+        }
+        for (size_t i = 0; i < chs.size(); ++i) {
+            const auto& d = hybrid[i];
+            if (i % 2u != 0u || d.peer_rank >= 8u) {
+                CHECK(std::memcmp(&d, &chs[i], sizeof(d)) == 0);
+                continue;
+            }
+            CHECK(d.backend == static_cast<uint32_t>(CommBackend::kMte));
+            CHECK(d.remote_reg_base == 0x600000000ull && d.remote_active_offset == chs[i].remote_active_offset);
+            CHECK(d.channel_handle == 0u && d.queue_depth == 0u && d.local_reg_base == 0u);
+            CHECK(d.owner_worker_id == chs[i].owner_worker_id);
+        }
+        using Mode = IntraNodePolicy::Mode;
+        const IntraNodePolicy policy{Mode::kAuto};
+        CHECK(!IntraNodePolicy{Mode::kMte}.fullmesh(1024u));
+        CHECK(IntraNodePolicy{Mode::kUrma}.fullmesh(0u));
+        const IntraNodePolicy custom{Mode::kAuto, 384u};
+        CHECK(!custom.fullmesh(383u) && custom.fullmesh(384u));
+        for (uint32_t bs : {0u, 64u, 511u, 512u, 1024u, 256u, 512u}) {
+            CHECK(policy.fullmesh(bs) == (bs >= 512u));
+            cfg.comm_channels_ptr = reinterpret_cast<uint64_t>((policy.fullmesh(bs) ? chs : hybrid).data());
+            validate_dispatch_config(cfg, true, 0u, 0u, 32u);
+        }
 
         // Exceeding kMaxDataQueuesPerWorker (5 distinct QPs on worker 0) must throw
         for (uint32_t k = 0u; k < kMaxDataQueuesPerWorker + 1u; ++k) {

@@ -11,7 +11,7 @@
 //
 // Run (one process per rank):
 //   ./dispatch_multirank_host <dispatch_snapshot.o> <master_ip> <master_port> <world_size> <rank> <local_dev> \
-//     [N_D=8] [T_max=256] [--backend mte|urma] [--intra-node mte|urma] \
+//     [N_D=8] [T_max=256] [--backend mte|urma] [--intra-node mte|urma|auto] [--urma-min-bs 512] \
 //     [--tilexr-prefix <dir>] [--tilexr-domain 40] [--batch-metadata 0|1] [--clock-align 0|1] [--clock-align-lead-us 50000]
 
 #include <arpa/inet.h>
@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -41,6 +42,7 @@
 
 #include <deep_gemm/clock_align.hpp>
 #include <deep_gemm/megamoe_pooled/common.hpp>
+#include <deep_gemm/megamoe_pooled/dispatch/channel_policy.hpp>
 #include <deep_gemm/megamoe_pooled/dispatch/config.hpp>
 #include <deep_gemm/megamoe_pooled/dispatch/trace.hpp>
 
@@ -401,6 +403,7 @@ struct TileXRDomainState {
     void* d_sym = nullptr;
     std::vector<uint64_t> peer_sym;         // UBMEM pointers (args->peers[p] + 4 MiB)
     std::vector<uint64_t> peer_urma_base;   // URMA remote_base per peer (remote.addr + 4 MiB)
+    std::vector<uint32_t> peer_qp;
     void* d_net_peer_cache = nullptr;       // [N_D, kMaxRanks] DispatchTileXRPeerCacheEntry
     void* d_mesh_peer_cache = nullptr;      // [kMaxRanks] DispatchTileXRPeerCacheEntry
     void* d_txr_channels = nullptr;         // [world] DispatchTileXRChannel
@@ -574,6 +577,7 @@ struct TileXRDomainState {
                                                               DispatchTileXRPeerCacheEntry{});
         std::vector<DispatchTileXRPeerCacheEntry> h_mesh_cache(kMaxRanks, DispatchTileXRPeerCacheEntry{});
         peer_urma_base.assign(world, 0ull);
+        peer_qp.resize(world);
 
         for (uint32_t peer = 0u; peer < world; ++peer) {
             if (peer == rank) continue;
@@ -623,6 +627,7 @@ struct TileXRDomainState {
             c.bytes = sym_bytes;
             c.peer = peer;
             c.qp = (same_node && intra_node_urma) ? (peer % 8u) : (world + qp_slot);
+            peer_qp[peer] = c.qp;
             c.peer_cache = (same_node && intra_node_urma)
                                ? reinterpret_cast<uint64_t>(d_mesh_peer_cache)
                                : (reinterpret_cast<uint64_t>(d_net_peer_cache) +
@@ -659,7 +664,7 @@ int main(int argc, char** argv) {
         std::fprintf(
             stderr,
             "Usage: %s <dispatch_snapshot.o> <master_ip> <master_port> <world> <rank> <local_dev> "
-            "[N_D=8] [T_max=256] [--backend mte|urma] [--intra-node mte|urma] "
+            "[N_D=8] [T_max=256] [--backend mte|urma] [--intra-node mte|urma|auto] [--urma-min-bs 512] "
             "[--tilexr-prefix <dir>] [--tilexr-domain 40] [--batch-metadata 0|1] [--clock-align 0|1] [--clock-align-lead-us 50000]\n",
             argv[0]);
         return 1;
@@ -674,7 +679,9 @@ int main(int argc, char** argv) {
     uint32_t Tmax = 256u;
     bool use_urma_backend = false;
     bool use_batch_meta = world > 1u && world <= kArrivalRanks;
-    bool intra_node_urma = false;
+    IntraNodePolicy policy;
+    using Mode = IntraNodePolicy::Mode;
+    bool threshold_set = false;
     int tilexr_domain = 40;
     const char* env_txr = std::getenv("TILEXR_INSTALL");
     std::string tilexr_prefix = (env_txr != nullptr && env_txr[0] != '\0') ? std::string(env_txr) : "/usr/local/tilexr";
@@ -698,16 +705,27 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "Unknown --backend '%s' (expected mte|urma)\n", bk);
                 return 1;
             }
-        } else if (std::strcmp(argv[i], "--intra-node") == 0 && i + 1 < argc) {
-            const char* im = argv[++i];
+        } else if (std::strcmp(argv[i], "--intra-node") == 0) {
+            const char* im = ++i < argc ? argv[i] : "";
             if (std::strcmp(im, "mte") == 0) {
-                intra_node_urma = false;
+                policy.mode = Mode::kMte;
             } else if (std::strcmp(im, "urma") == 0) {
-                intra_node_urma = true;
+                policy.mode = Mode::kUrma;
+            } else if (std::strcmp(im, "auto") == 0) {
+                policy.mode = Mode::kAuto;
             } else {
-                std::fprintf(stderr, "Unknown --intra-node '%s' (expected mte|urma)\n", im);
+                std::fprintf(stderr, "Unknown --intra-node '%s' (expected mte|urma|auto)\n", im);
                 return 1;
             }
+        } else if (std::strcmp(argv[i], "--urma-min-bs") == 0) {
+            const char* value = ++i < argc ? argv[i] : "";
+            const char* end = value + std::strlen(value);
+            const auto result = std::from_chars(value, end, policy.urma_min_bs);
+            if (result.ec != std::errc{} || result.ptr != end || policy.urma_min_bs == 0u) {
+                std::fprintf(stderr, "--urma-min-bs requires a positive uint32\n");
+                return 1;
+            }
+            threshold_set = true;
         } else if (std::strcmp(argv[i], "--tilexr-prefix") == 0 && i + 1 < argc) {
             tilexr_prefix = argv[++i];
         } else if (std::strcmp(argv[i], "--tilexr-domain") == 0 && i + 1 < argc) {
@@ -734,6 +752,12 @@ int main(int argc, char** argv) {
             ++pos_idx;
         }
     }
+    const bool automatic = policy.mode == Mode::kAuto;
+    if ((automatic && !use_urma_backend) || (threshold_set && !automatic)) {
+        std::fprintf(stderr, "Use --backend urma --intra-node auto [--urma-min-bs N]\n");
+        return 1;
+    }
+    const bool intra_node_urma = policy.fullmesh(Tmax);
     const bool run_verify = (phase == "all" || phase == "trace");
     const bool run_bench = (phase == "all" || phase == "msprof");
     const bool run_trace = (phase == "all" || phase == "trace");
@@ -754,6 +778,7 @@ int main(int argc, char** argv) {
         }
     } else if (Tmax >= 512u) {
         t_list = {32u, 64u, 128u, 256u, 512u};
+        if (Tmax >= 1024u) t_list.push_back(1024u);
     } else {
         for (uint32_t tv : {64u, 128u, 256u}) {
             if (tv <= Tmax) t_list.push_back(tv);
@@ -763,6 +788,22 @@ int main(int argc, char** argv) {
 
     TcpCoord coord;
     coord.init(master_ip, master_port, world, rank);
+    // Catch inconsistent launch options before any rank creates its communication domain.
+    const std::array<uint32_t, 10> options{
+        use_urma_backend, static_cast<uint32_t>(policy.mode), policy.urma_min_bs, Tmax, N_D,
+        run_bench, run_trace, bench_warmup, bench_iters, static_cast<uint32_t>(t_list.size())};
+    auto root_options = options;
+    coord.bcast(root_options.data(), sizeof(root_options));
+    auto root_schedule = t_list;
+    root_schedule.resize(root_options.back());
+    coord.bcast(root_schedule.data(), root_schedule.size() * sizeof(uint32_t));
+    uint32_t mismatches = coord.reduce_sum_u32(options != root_options || root_schedule != t_list);
+    coord.bcast(&mismatches, sizeof(mismatches));
+    if (mismatches != 0u) {
+        std::fprintf(stderr, "Inconsistent Dispatch configuration or BS schedule across ranks\n");
+        coord.close_all();
+        return 1;
+    }
 
     ACL_CHECK(aclInit(nullptr));
     ACL_CHECK(aclrtSetDevice(local_dev));
@@ -857,11 +898,15 @@ int main(int argc, char** argv) {
         d.direction = static_cast<uint32_t>(CommDirection::kDispatchInput);
         d.peer_rank = peer;
         d.owner_worker_id = w;
+        d.remote_reg_bytes = sym_total_bytes;
+        d.remote_active_offset = run.regions.d_recv_inbox.offset;
+        d.remote_active_bytes = run.regions.d_recv_inbox.bytes;
+        d.explicit_payload_base = 1u;
         if (peer_uses_urma) {
             d.backend = static_cast<uint32_t>(CommBackend::kTileXrUrma);
             d.device_id = 0u;
             d.domain_id = same_node ? 1u : 0u;
-            d.physical_sq_id = same_node ? (peer % 8u) : (world + w);
+            d.physical_sq_id = txr.peer_qp[peer];
             d.physical_cq_id = d.physical_sq_id;
             d.queue_depth = 0xffffffffu;  // Auto-match TileXR hardware SQ depth in DispatchQueue::bind()
             d.channel_handle =
@@ -871,17 +916,9 @@ int main(int argc, char** argv) {
             d.local_src_offset = 0u;
             d.local_src_bytes = sym_total_bytes;
             d.remote_reg_base = txr.peer_urma_base[peer];
-            d.remote_reg_bytes = sym_total_bytes;
-            d.remote_active_offset = run.regions.d_recv_inbox.offset;
-            d.remote_active_bytes = run.regions.d_recv_inbox.bytes;
         } else {
-            d.backend = static_cast<uint32_t>(CommBackend::kMte);
-            d.remote_reg_base = peer_sym[peer];
-            d.remote_reg_bytes = sym_total_bytes;
-            d.remote_active_offset = run.regions.d_recv_inbox.offset;
-            d.remote_active_bytes = run.regions.d_recv_inbox.bytes;
+            d = mte_dispatch_input(d, peer_sym[peer]);
         }
-        d.explicit_payload_base = 1u;
         channels.push_back(d);
 
         CommChannelDesc ad{};
@@ -903,11 +940,24 @@ int main(int argc, char** argv) {
         channels.push_back(ac);
     }
 
+    // Keep immutable tables on device. Selecting a mode only changes RunConfig's pointer.
+    std::vector<CommChannelDesc> hybrid;
+    if (automatic && intra_node_urma) {
+        hybrid = channels;
+        for (auto& d : hybrid) {
+            use_intra_node_mte(d, d.peer_rank / 8u == rank / 8u, peer_sym[d.peer_rank]);
+        }
+    }
     void* d_ch = nullptr;
+    void* d_hybrid = nullptr;
     const size_t ch_bytes = channels.size() * sizeof(CommChannelDesc);
     if (ch_bytes > 0u) {
         ACL_CHECK(aclrtMalloc(&d_ch, ch_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
         ACL_CHECK(aclrtMemcpy(d_ch, ch_bytes, channels.data(), ch_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+        if (!hybrid.empty()) {
+            ACL_CHECK(aclrtMalloc(&d_hybrid, ch_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+            ACL_CHECK(aclrtMemcpy(d_hybrid, ch_bytes, hybrid.data(), ch_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+        }
     }
 
     // Clock-align device buffers
@@ -1088,6 +1138,16 @@ int main(int argc, char** argv) {
     ACL_CHECK(aclrtCreateEvent(&ev_s));
     ACL_CHECK(aclrtCreateEvent(&ev_e));
 
+    auto select_channels = [&](uint32_t scheduled_bs, uint32_t local_tokens) {
+        const bool fullmesh = policy.fullmesh(scheduled_bs);
+        const bool use_hybrid_table = d_hybrid != nullptr && !fullmesh;
+        run.shape.num_tokens = local_tokens;
+        run.comm_channels_ptr = reinterpret_cast<uint64_t>((use_hybrid_table ? hybrid : channels).data());
+        validate_dispatch_config(run, /*require_comm_table=*/world > 1u);
+        run.comm_channels_ptr = reinterpret_cast<uint64_t>(use_hybrid_table ? d_hybrid : d_ch);
+        return !use_urma_backend ? "mte-write" : (fullmesh ? "urma-fullmesh" : "urma+mte-intra");
+    };
+
     auto run_one_round = [&](uint32_t ep, uint32_t T_use, bool sentinel_x1, bool use_clock_align_round,
                              double* ev_us_out, double* skew_us_out = nullptr, bool* missed_out = nullptr) {
         run.epoch = ep;
@@ -1096,9 +1156,6 @@ int main(int argc, char** argv) {
         if (T_use == 0u) {
             run.input_x = reinterpret_cast<uint64_t>(d_x);  // F=1 requires non-null input_x
         }
-        run.comm_channels_ptr = reinterpret_cast<uint64_t>(channels.data());
-        validate_dispatch_config(run, /*require_comm_table=*/world > 1u);
-        run.comm_channels_ptr = reinterpret_cast<uint64_t>(d_ch);
         ACL_CHECK(aclrtMemset(static_cast<uint8_t*>(d_ws) + run.regions.local_signal_zero_begin,
                               static_cast<size_t>(run.regions.local_signal_zero_bytes), 0,
                               static_cast<size_t>(run.regions.local_signal_zero_bytes)));
@@ -1138,17 +1195,21 @@ int main(int argc, char** argv) {
         coord.barrier();
     };
 
-    const char* mode_tag =
-        use_urma_backend ? (intra_node_urma ? "urma-fullmesh" : "urma+mte-intra")
-                         : "mte-write";
-
-    // === TEST 1 & 2: Multi-rank byte-exact verify (with empty last rank + 3-round reuse ep=7,12,19) ===
+    // Empty last rank and epoch reuse. Auto adds a return to hybrid after the largest BS.
     if (run_verify) {
         uint32_t local_err = 0u;
-        const uint32_t epochs[3] = {7u, 12u, 19u};
-        const uint32_t verify_ts[3] = {std::min<uint32_t>(64u, Tmax), std::min<uint32_t>(128u, Tmax), Tmax};
-        for (uint32_t ri = 0u; ri < 3u; ++ri) {
+        const uint32_t epochs[] = {7u, 12u, 19u, 26u};
+        const uint32_t verify_ts[] = {std::min(64u, Tmax), std::min(128u, Tmax), Tmax,
+                                      std::min(policy.urma_min_bs - 1u, Tmax)};
+        const uint32_t rounds = automatic && intra_node_urma ? 4u : 3u;
+        const char* mode_tag = nullptr;
+        for (uint32_t ri = 0u; ri < rounds; ++ri) {
             const uint32_t verify_T = (world > 1u && rank == world - 1u && ri == 0u) ? 0u : verify_ts[ri];
+            mode_tag = select_channels(verify_ts[ri], verify_T);
+            if (automatic && rank == 0u) {
+                std::printf("[DISPATCH-AUTO] epoch=%u BS=%u min_bs=%u mode=%s\n",
+                            epochs[ri], verify_ts[ri], policy.urma_min_bs, mode_tag);
+            }
             fill_balanced_routes(verify_T, ri * 3u);
             run_one_round(epochs[ri], verify_T, /*sentinel_x1=*/true, /*use_clock_align_round=*/false, nullptr);
 
@@ -1218,10 +1279,11 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        const uint32_t total_err = coord.reduce_sum_u32(local_err);
+        uint32_t total_err = coord.reduce_sum_u32(local_err);
+        coord.bcast(&total_err, sizeof(total_err));
         if (rank == 0u) {
-            std::printf("[MULTIRANK-VERIFY] world=%u N_D=%u E=%u mode=%s rounds=3 empty_last_rank=1 total_err=%u -> %s\n",
-                        world, N_D, E, mode_tag, total_err, total_err == 0u ? "PASS" : "FAIL");
+            std::printf("[MULTIRANK-VERIFY] world=%u N_D=%u E=%u mode=%s rounds=%u empty_last_rank=1 total_err=%u -> %s\n",
+                        world, N_D, E, automatic ? "auto" : mode_tag, rounds, total_err, total_err == 0u ? "PASS" : "FAIL");
             std::fflush(stdout);
         }
         if (total_err != 0u) {
@@ -1238,6 +1300,7 @@ int main(int argc, char** argv) {
     if (run_bench) {
         for (uint32_t T_use : t_list) {
             if (T_use > Tmax) continue;
+            const char* mode_tag = select_channels(T_use, T_use);
             fill_balanced_routes(T_use, 0u);
             for (uint32_t w = 0u; w < bench_warmup; ++w) run_one_round(ep++, T_use, false, false, nullptr);
             std::vector<double> max_rank_us;
@@ -1289,6 +1352,7 @@ int main(int argc, char** argv) {
         ACL_CHECK(aclrtMalloc(&d_trace, tbytes, ACL_MEM_MALLOC_HUGE_FIRST));
         for (uint32_t T_use : trace_ts) {
             if (T_use > Tmax) continue;
+            const char* mode_tag = select_channels(T_use, T_use);
             fill_balanced_routes(T_use, 0u);
             ACL_CHECK(aclrtMemset(d_trace, tbytes, 0, tbytes));
             run.epoch = ep++;
@@ -1348,6 +1412,7 @@ int main(int argc, char** argv) {
     ACL_CHECK(aclrtFree(d_sym_offsets));
     if (owns_d_sym_alloc && d_sym != nullptr) ACL_CHECK(aclrtFree(d_sym));
     if (d_ch) ACL_CHECK(aclrtFree(d_ch));
+    if (d_hybrid) ACL_CHECK(aclrtFree(d_hybrid));
     ACL_CHECK(aclrtDestroyStream(stream));
     coord.barrier();
     coord.close_all();

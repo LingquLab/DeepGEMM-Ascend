@@ -1,5 +1,13 @@
 # Combine v2 implementation and validation
 
+## R3 等待 RankReady 时提前解析 ReturnMap
+
+以 `86482e8` 为对照，只修改专用 Reduce 核的路由解析时机。保留 8+8 默认分工、WQE32、D6 和原有通信协议。R3 不需要额外编译开关。
+
+- 在 WQE32 下，用 `run_combine.sh` 和 `run_combine_distributed.sh` 执行 CPU、ASan/UBSan 回归，公共 ABI、TileXR `f7508411` 编码、多机启动器和时钟回放均通过。强制 Q=1024 的 CPU 分片回退通过。普通、轻量和完整快照入口通过 C++ 替身语法检查。
+- 单 rank、BS256、H5120、TopK6、BF16、16 AIV 的 CPU 回放延迟 GDone。每个 Reduce 核在等待期间读取 32 个 Expect，按稀疏掩码读取 160 或 192 个有效编号，归约后读取次数不变。双 rank 回放检查延迟 RouteReady、通知立即到齐、仅缓存 4 项及缓存满后按需解析。补测非法编号及轮询之间的 PeerAbort，确认未发起数据预取或发布 ReduceDone。
+- 当前机器没有 CANN 和 NPU，尚无 R3 设备结果。实机以相同配置对比 `86482e8` 与 R3 的[普通版 EP16 短测](../../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#日常-ep16-短测)。D6 的首个 Reduce 打点仍在第一次数据预取前，等待区间包含提前解析映射的工作。
+
 ## 恢复 `c9ff990` 生产代码，保留 D6
 
 在 `7982970` 之后撤销 S4-A、C9、C10、N2。已核对 `deep_gemm/` 受版本管理的源码与 `c9ff990` 完全一致。D6 仍通过 `COMBINE_TRACE=light` 单独构建，完整 Trace 恢复原有的通知打点。保留历史报告和适用的队列回归用例。

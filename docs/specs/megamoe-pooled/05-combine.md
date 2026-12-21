@@ -320,7 +320,11 @@ end    = begin + q + (1 if i < rem else 0)
 
 本轮首次取得 RouteReady 和全部 RankReady 后，核内记录就绪状态。**A6**　专用 Reduce 核每批最多处理 8 个 token，单 AIV 交替执行时上限为 4。Engine 在批首完整检查停止信号，批内逐 token 读 LocalStop。池和对端 Abort 的检查间隔至多一批。尾批按剩余数量执行。末批写回排空后再次检查停止信号，确认正常才发布 ReduceDone。
 
-**R1 跨 token 预取**　多 AIV、BF16 输出、H5120、TopK6、无 Shared 和 RMS 且 Q=H 时，专用 Reduce 核取得 RouteReady 后可提前解析本核前两个 token 的 Expect 和 ReturnMap。全部 RankReady 命中并复查 Stop 后才发起 Return 读取。批内提前向另一输入 Stage 发射下一 token 的 MTE2，按有效 TopK 顺序归约，输出缓冲独立轮换。每批最多 8 个 token，预取不跨批，尾批不越界。停止或元数据错误时消费未使用的 MTE2 完成事件并清理输出流水。其他配置沿用原路径。
+**R3 提前解析路由**　专用 Reduce 核在 BF16 输出、H5120、TopK6、无 Shared 和 RMS 且 Q=H 时使用此路径。先取得本轮 RouteReady，再查本地 RankReady。若通知尚未收齐，每次轮询最多解析本核后续 4 个 token 的 Expect 和 ReturnMap。每个 token 前检查 LocalStop，回到外层后再完整检查停止信号。只读取有效位对应的映射，按 TopK 顺序保存通过范围检查的编号及数量。此时不读取 Return 数据。
+
+专用 Reduce 核复用本核 UB 的行描述符临时区，从 `kCopyOffset + 128` 到 `kScratchBytes` 前共 3968 B，与 Send 核分属不同 AIV。快照入口在创建 Engine 前已用完配置临时区。每项 28 B，容量 141 项。BS256、8 个 Reduce 核时每核最多缓存 32 项，共 896 B，保留原有输入和输出缓冲布局。单 AIV、分片及其他配置沿用原来的逐 token 解析路径。
+
+**R1 跨 token 预取**　收齐全部 RankReady 并复查 Stop 后，有缓存时执行一次 UB 屏障，按本核的 token 顺序跨批消费。通知提前到齐或缓存已满时，其余 token 在预取前按需解析，无需等待缓存填满。每批最多 8 个 token，在另一输入 Stage 提前发射下一 token 的 Return 读取，按有效 TopK 顺序归约，输出缓冲独立轮换。数据预取不跨批，尾批不越界。停止或元数据错误时消费未使用的 MTE2 完成事件并清理输出流水。
 
 1. 读取 `Expect[t]`，按 p 升序提取有效位并查 `ReturnMap[t,p]`。只对有效编号访问 `Return[u,:]`。无效位置不搬入。紧凑编号不保证行距一致，仅当实际地址满足等距条件时才合并 DMA。
 2. 若 `F>0`，把一行 `Shared[t,:]` 放在全部 routed 行之后。每个 token 的有效行地址可跨片复用。`P=32` 时使用完整 32 位掩码，shared 单独记录，不对 32 位整数左移 32 位。

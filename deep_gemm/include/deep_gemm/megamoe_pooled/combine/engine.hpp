@@ -8,6 +8,7 @@
 namespace deep_gemm::megamoe_pooled::combine {
 enum class Progress { pending, complete, stopped };
 inline constexpr uint32_t kReduceTokensPerStep = 8u;
+inline constexpr uint32_t kPlansPerPoll = 4u;
 inline constexpr uint32_t kSingleAivTokensPerStep = 4u;
 inline constexpr uint32_t kPendingBlocks = 16u;
 inline constexpr uint32_t kLookahead = 4u;
@@ -333,13 +334,12 @@ struct Engine {
         releases_done = true;
     }
 
-    // Only metadata is readable after RouteReady alone. The two plans
-    // correspond to the two input stages of the full-width BF16 path.
-    struct TokenPlan { uint32_t ids[6], count; };
-    TokenPlan plans[2];
-    bool plans_ready = false;
+    // Plans follow this worker's strided token order. The cache is written
+    // only while waiting for RankReady, then consumed once across R1 batches.
+    uint32_t planned = 0, plan_cursor = 0;
 
-    __aicore__ bool resolve_token(uint32_t token, uint32_t* ids, uint32_t& count) {
+    template <class IdPtr>
+    __aicore__ bool resolve_token(uint32_t token, IdPtr ids, uint32_t& count) {
         const auto& shape = io.run.shape;
         const uint32_t mask = io.expect(token);
         if (shape.num_topk < 32u && mask >> shape.num_topk) {
@@ -359,14 +359,25 @@ struct Engine {
         return true;
     }
 
-    __aicore__ bool prime_plans() {
-        if (plans_ready) return true;
-        for (uint32_t i = 0; i < 2; ++i) {
-            const uint64_t token = uint64_t{next_token} + i * g.reduce;
-            if (token >= io.run.shape.num_tokens) break;
-            if (!resolve_token(static_cast<uint32_t>(token), plans[i].ids, plans[i].count)) return false;
+    __aicore__ void prepare_plans() {
+        // next_token stays at the first owned token until the gate opens.
+        uint64_t token = next_token + uint64_t{planned} * g.reduce;
+        for (uint32_t i = 0; i < kPlansPerPoll && planned < kPlanCapacity &&
+             token < io.run.shape.num_tokens; ++i, token += g.reduce) {
+            if (io.local_stopped(true)) return;
+            auto* dst = io.plan_cache() + planned;
+            uint32_t count = 0;
+            if (!resolve_token(static_cast<uint32_t>(token), dst->ids, count)) return;
+            dst->count = count;
+            ++planned;
         }
-        plans_ready = true;
+    }
+
+    __aicore__ bool take_plan(uint32_t token, TokenPlan& plan) {
+        if (plan_cursor == planned) return resolve_token(token, plan.ids, plan.count);
+        const auto* src = io.plan_cache() + plan_cursor++;
+        plan.count = src->count;
+        for (uint32_t i = 0; i < plan.count; ++i) plan.ids[i] = src->ids[i];
         return true;
     }
 
@@ -374,23 +385,25 @@ struct Engine {
         // Each full batch consumes an even number of stages. Never issue
         // an input across the next batch's full Stop check.
         static_assert(kReduceTokensPerStep % 2u == 0u);
-        if (!prime_plans()) return false;
+        TokenPlan plans[2];
         for (uint32_t i = 0; i < kReduceTokensPerStep && next_token < io.run.shape.num_tokens; ++i) {
             if (io.local_stopped(true)) return false;
             const auto stage = i & 1u;
             auto& current = plans[stage];
-            if (!i) io.prefetch(stage, next_token, current.ids, current.count);
+            if (!i) {
+                if (!take_plan(next_token, current)) return false;
+                io.prefetch(stage, next_token, current.ids, current.count);
+            }
             const uint64_t next = uint64_t{next_token} + g.reduce;
             if (i + 1u < kReduceTokensPerStep && next < io.run.shape.num_tokens) {
                 auto& lookahead = plans[stage ^ 1u];
                 const auto token = static_cast<uint32_t>(next);
-                if (i && !resolve_token(token, lookahead.ids, lookahead.count)) return false;
+                if (!take_plan(token, lookahead)) return false;
                 io.prefetch(stage ^ 1u, token, lookahead.ids, lookahead.count);
             }
             if (!io.reduce(next_token, current.ids, current.count)) return false;
             next_token += g.reduce;
         }
-        plans_ready = false;
         return true;
     }
 
@@ -402,8 +415,12 @@ struct Engine {
             (DEEP_GEMM_COMBINE_SLICE_CHANNELS == 0 || DEEP_GEMM_COMBINE_SLICE_CHANNELS == 5120);
         if (!reduce_ready) {
             if (io.load(run.regions.route_ready) != run.epoch) return;
-            if (pipeline && !prime_plans()) return;
-            if (!all_ready() || (workers > 1u && io.stopped(StopSite::reduce))) return;
+            if (!all_ready()) {
+                if (pipeline) prepare_plans();
+                return;
+            }
+            if (workers > 1u && io.stopped(StopSite::reduce)) return;
+            if (planned) io.fence_plans();
             reduce_ready = true;
         }
         if (workers == 1u && io.stopped(StopSite::reduce)) return;

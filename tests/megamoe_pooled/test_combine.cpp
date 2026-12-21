@@ -159,8 +159,19 @@ struct IO {
     void flush_data(uint32_t) {}
     bool send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t& goal);
     bool notify(uint32_t peer, bool abort);
-    uint32_t expect(uint32_t t) const { return region_ptr<uint32_t>(run.workspace_base, run.regions.expect_mask)[t]; }
-    uint32_t mapping(uint32_t t, uint32_t p) const {
+    c::TokenPlan cache[c::kPlanCapacity]{};
+    uint32_t plan_fences = 0, mask_reads = 0, map_reads = 0;
+    c::TokenPlan* plan_cache() { return cache; }
+    void fence_plans() { REQUIRE(!plan_fences); ++plan_fences; }
+    uint32_t expect(uint32_t t) {
+        REQUIRE(t < run.shape.num_tokens && load(run.regions.route_ready) == run.epoch);
+        ++mask_reads;
+        return region_ptr<uint32_t>(run.workspace_base, run.regions.expect_mask)[t];
+    }
+    uint32_t mapping(uint32_t t, uint32_t p) {
+        REQUIRE(t < run.shape.num_tokens && p < run.shape.num_topk);
+        REQUIRE(load(run.regions.route_ready) == run.epoch);
+        ++map_reads;
         return region_ptr<uint32_t>(run.workspace_base, run.regions.return_map)[uint64_t{t} * run.shape.num_topk + p];
     }
     bool reduce(uint32_t t, const uint32_t* ids, uint32_t count);
@@ -821,7 +832,8 @@ static void test_token_prefetch() {
         world.hold_ready = 1;
         for (unsigned i = 0; i < 120; ++i) world.progress();
         const bool pipeline = mode < 2 && c::ub_plan(rank.run.shape, false, false).q == 5120;
-        REQUIRE(rank.engines[2]->plans_ready == pipeline);
+        REQUIRE(rank.engines[2]->planned == (pipeline ? 10u : 0u));
+        REQUIRE(io.mask_reads == (pipeline ? 10u : 0u) && !io.plan_fences);
         REQUIRE(!io.prefetches && !io.outputs);
         if (mode == 1) io.stop_after_outputs = 1;
         world.hold_ready = kNone;
@@ -834,7 +846,84 @@ static void test_token_prefetch() {
             world.finish(); world.verify();
             REQUIRE(io.outputs == 10 && io.prefetches == (pipeline ? 10u : 0u));
             REQUIRE(io.max_prefetched == (pipeline ? 2u : 0u));
+            REQUIRE(io.mask_reads == 10u && io.map_reads == 50u);
+            REQUIRE(io.plan_fences == (pipeline ? 1u : 0u));
         }
+    }
+}
+
+static void test_route_planning() {
+    if (c::ub_plan(ShapeConfig{1, 0, 2, 0, 1, 1, 6, 5120, 512, 1, 0}, false, false).q != 5120) return;
+    // Hold the last notification. Release it immediately, halfway through
+    // an eight-token batch, or after exhausting the bounded plan cache.
+    for (uint32_t polls : {0u, 1u, c::kPlanCapacity / c::kPlansPerPoll + 2u}) {
+        const uint32_t tokens = polls > 1u ? c::kPlanCapacity + 5u : 13u;
+        World world(2, tokens, 6, 0, 4, 2, false, false, 5120);
+        auto& rank = *world.ranks[0];
+        auto& io = *rank.adapters.back();
+        auto& engine = *rank.engines.back();
+        world.hold_route = true;
+        world.hold_ready = 1;
+        const auto last_held = [&] {
+            return io.load(rank.run.regions.c_return_ctrl, 0) == rank.run.epoch &&
+                   world.packets.size() == 1u && world.packets.front().kind == 1u &&
+                   world.packets.front().source_rank == 1u && world.packets.front().ready_at <= world.tick;
+        };
+        for (unsigned i = 0; i < 20000u && !last_held(); ++i) world.progress();
+        REQUIRE(last_held() && !io.mask_reads && !io.map_reads && !io.prefetches);
+        world.hold_route = false;
+        const uint32_t cached = std::min(c::kPlanCapacity, polls * c::kPlansPerPoll);
+        for (uint32_t i = 0; i < polls; ++i) {
+            world.progress();
+            REQUIRE(engine.planned == std::min(c::kPlanCapacity, (i + 1u) * c::kPlansPerPoll));
+            REQUIRE(!io.prefetches && !io.outputs && !io.plan_fences);
+        }
+        world.hold_ready = kNone;
+        world.progress();
+        REQUIRE(io.outputs == c::kReduceTokensPerStep && engine.planned == cached);
+        world.finish(); world.verify();
+        REQUIRE(engine.plan_cursor == cached && io.plan_fences == (cached ? 1u : 0u));
+        REQUIRE(io.mask_reads == tokens && io.map_reads == tokens * 6u - (tokens + 1u) / 2u);
+    }
+
+    // The 8+8 split resolves 32 noncontiguous tokens per reducer before
+    // any data is ready. No additional mapping reads are needed at Reduce.
+    {
+        World world(1, 256, 6, 0, 4, 16, false, false, 5120);
+        auto& rank = *world.ranks[0];
+        world.hold_gdone = 0;
+        for (unsigned i = 0; i < 12; ++i) world.progress();
+        for (unsigned i = 8; i < 16; ++i) {
+            const auto& io = *rank.adapters[i];
+            REQUIRE(io.mask_reads == 32 && io.map_reads == 32 * (5u + i % 2u));
+            REQUIRE(!io.prefetches && !io.outputs);
+        }
+        world.hold_gdone = kNone;
+        world.finish(); world.verify();
+        for (unsigned i = 8; i < 16; ++i) {
+            const auto& io = *rank.adapters[i];
+            REQUIRE(io.mask_reads == 32 && io.map_reads == 32 * (5u + i % 2u));
+            REQUIRE(io.outputs == 32 && io.plan_fences == 1);
+        }
+    }
+
+    // Invalid mapping beyond the initial pair, or a peer abort between
+    // polls. Neither may lead to a Return read or a successful ReduceDone.
+    for (bool abort : {false, true}) {
+        World world(1, 12, 6, 0, 1, 2, false, false, 5120);
+        auto& rank = *world.ranks[0];
+        auto& io = *rank.adapters.back();
+        auto& engine = *rank.engines.back();
+        world.hold_gdone = 0;
+        if (!abort)
+            region_ptr<uint32_t>(rank.run.workspace_base, rank.run.regions.return_map)[6 * 5] = kNone;
+        world.progress();
+        REQUIRE(io.mask_reads == c::kPlansPerPoll);
+        if (abort) io.store(rank.run.regions.peer_abort, 0, rank.run.epoch);
+        world.progress();
+        REQUIRE(io.mask_reads == (abort ? c::kPlansPerPoll : 6u));
+        if (!abort) REQUIRE(engine.failed && rank.errors[1].code == static_cast<uint32_t>(ErrorCode::kInvalidParamOrRoute));
+        REQUIRE(!io.prefetches && !io.outputs && !io.private_load(engine.p.reduce_done));
     }
 }
 
@@ -1408,6 +1497,7 @@ int main() {
     test_reduce_batches(); std::puts("PASS Reduce readiness, 4 and 8 token batches, tails and stop");
     test_mte_windows(); std::puts("PASS four-block MTE windows, partial tail, GDone stall, pressure and abort");
     test_token_prefetch(); std::puts("PASS gated two-stage token prefetch, partial batch, stop and fallbacks");
+    test_route_planning(); std::puts("PASS bounded route planning, partial cache, spill, metadata gate and abort");
     test_quiescent_send(); std::puts("PASS quiescent Send, final Free coordination, single-AIV Reduce and Abort");
     test_peer_channel_index(); std::puts("PASS per-Send peer indices, unified abort entry and constant-time lookup");
     test_udma_guards(); std::puts("PASS UDMA metadata, SQ/CQ, depth and remote EID guards");

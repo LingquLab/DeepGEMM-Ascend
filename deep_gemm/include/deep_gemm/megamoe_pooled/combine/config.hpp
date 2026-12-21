@@ -25,6 +25,15 @@ inline constexpr uint32_t kScratchBytes = kCopyOffset + 4096u;
 // scratch for control. Single-AIV synchronous payloads need all 4096 B.
 inline constexpr uint32_t kRowCacheOffset = kCopyOffset + 128u;
 static_assert(kRowCacheOffset + kRowSlotBytes <= kScratchBytes);
+
+// R3: dedicated Reduce workers can reuse the Send row area after the
+// snapshot's RunConfig copy. The two input stages start at kScratchBytes.
+struct TokenPlan { uint32_t ids[6], count; };
+static_assert(sizeof(TokenPlan) == 28u);
+inline constexpr uint32_t kPlanCacheOffset = kRowCacheOffset;
+inline constexpr uint32_t kPlanCapacity = (kScratchBytes - kPlanCacheOffset) / sizeof(TokenPlan);
+static_assert(kPlanCacheOffset % alignof(TokenPlan) == 0u && kPlanCapacity >= 32u);
+
 struct CachedPeer {
     uint64_t header[6];  // TileXR WRITE SQE, no per-row SGE
     uint64_t return_base;

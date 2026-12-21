@@ -9,6 +9,7 @@
 
 enum pipe_t { PIPE_S, PIPE_MTE2, PIPE_MTE3 };
 enum { DSB_UB, DSB_DDR };
+enum class asc_store_l2_cache_mode { NOTALLOC_CLEAN };
 inline void asc_sync_data_barrier(int) {}
 inline void asc_copy_ub2gm_align(uint8_t* dst, uint8_t* src, uint32_t n, uint32_t bytes,
                                 auto, uint32_t, uint32_t) {

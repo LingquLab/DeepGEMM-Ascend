@@ -28,7 +28,8 @@ struct DeviceIO {
 
     __aicore__ DeviceIO(const RunConfig& r, uint32_t worker, uint32_t size)
         : run(r), id(worker), p(private_layout(r.shape.num_block_slots, size, r.shape.num_ranks)),
-          stop(r), peer_channels(r, worker, p), mte_ops(r.shape.hidden, r.shape.num_ranks), mte(mte_ops),
+          stop(r), peer_channels(r, worker, p),
+          mte_ops(r.shape.hidden, r.shape.num_ranks), mte(mte_ops),
           async_mte(size > 1u), reducer(r) {}
 
     __aicore__ static bool is_mte(uint32_t backend) {
@@ -111,6 +112,11 @@ struct DeviceIO {
             DeviceMemOps::load32(&r->topk_pos), DeviceMemOps::load32(&r->return_id), 0.f};
     }
     __aicore__ void submitted_block(bool, uint32_t) {}
+    __aicore__ uint32_t error_epoch(uint32_t worker) const {
+        auto* src = region_ptr<ErrorRecord>(run.workspace_base, run.regions.c_private_progress,
+            (p.errors + worker) * kSignalStrideBytes);
+        return DeviceMemOps::load32(&src->epoch);
+    }
     __aicore__ ErrorRecord error(uint32_t worker) const {
         auto* src = region_ptr<ErrorRecord>(run.workspace_base, run.regions.c_private_progress,
             (p.errors + worker) * kSignalStrideBytes);
@@ -226,12 +232,10 @@ struct DeviceIO {
         return write(channel(peer, abort), source, uint64_t{run.shape.rank} * kSignalStrideBytes,
             4, true, abort, goal);
     }
-#if DEEP_GEMM_COMBINE_R3
     __aicore__ __ubuf__ TokenPlan* plan_cache() const {
         return reinterpret_cast<__ubuf__ TokenPlan*>(uintptr_t{kPlanCacheOffset});
     }
     __aicore__ void fence_plans() const { asc_sync_data_barrier(DSB_UB); }
-#endif
     __aicore__ uint32_t expect(uint32_t t) const {
         return DeviceMemOps::load32(region_ptr<uint32_t>(run.workspace_base, run.regions.expect_mask) + t);
     }

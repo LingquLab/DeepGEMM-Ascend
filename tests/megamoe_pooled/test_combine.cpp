@@ -42,7 +42,9 @@ struct HostMteOps {
     };
     const RunConfig& run;
     Buffer buffers[3];
-    uint32_t stages_count() const { return c::send_ub_plan(run.shape.hidden).stages; }
+    uint32_t stages_count() const {
+        return c::send_ub_plan(run.shape.hidden, run.shape.num_ranks).stages;
+    }
     uint32_t max_pending = 0, finishes = 0;
     bool stop_on_finish = false;
     std::vector<uint32_t> stages;
@@ -140,6 +142,8 @@ struct IO {
         peak_pending = std::max(peak_pending, pending);
     }
     ErrorRecord error(uint32_t worker) const;
+    uint32_t error_epoch(uint32_t worker) const;
+    mutable uint32_t epoch_reads = 0, error_reads = 0;
     void record_error(const ErrorRecord& e);
     void publish_error(const ErrorRecord& e);
     uint32_t data_polls = 0, ready_flushes = 0, stall_peer = kNone;
@@ -160,12 +164,10 @@ struct IO {
     bool send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t& goal);
     bool notify(uint32_t peer, bool abort);
     uint32_t mask_reads = 0, map_reads = 0;
-#if DEEP_GEMM_COMBINE_R3
     c::TokenPlan cache[c::kPlanCapacity]{};
     uint32_t plan_fences = 0;
     c::TokenPlan* plan_cache() { return cache; }
     void fence_plans() { REQUIRE(!plan_fences); ++plan_fences; }
-#endif
     uint32_t expect(uint32_t t) {
         REQUIRE(t < run.shape.num_tokens && load(run.regions.route_ready) == run.epoch);
         ++mask_reads;
@@ -413,7 +415,11 @@ void IO::poll_data() {
         it = world.packets.erase(it);
     }
 }
-ErrorRecord IO::error(uint32_t worker) const { return rank.errors[worker]; }
+ErrorRecord IO::error(uint32_t worker) const {
+    ++error_reads;
+    return rank.errors[worker];
+}
+uint32_t IO::error_epoch(uint32_t worker) const { ++epoch_reads; return rank.errors[worker].epoch; }
 void IO::record_error(const ErrorRecord& e) { if (!rank.errors[id].epoch) rank.errors[id] = e; }
 void IO::publish_error(const ErrorRecord& e) {
     if (load(run.regions.abort_slots, 4) == run.epoch) return;
@@ -516,10 +522,11 @@ static void test_partition_and_capacity() {
     REQUIRE(c::ub_plan(s, true, true, 1024).ok);
     const auto send_ub = c::send_ub_plan(5120);
     REQUIRE(send_ub.ok && send_ub.row_bytes == 10240u && send_ub.stride == 10240u);
-    constexpr uint32_t start = c::kWqeBatch == 64u ? 12288u : 8192u;
+    constexpr uint32_t start = 8192u;
     REQUIRE(c::kQueueBytes * 2u <= c::kCopyOffset && c::kCopyOffset + 4096u == start);
     REQUIRE(send_ub.buffer[0] == start && send_ub.buffer[1] == start + 10240u &&
-            send_ub.buffer[2] == start + 20480u && send_ub.used == start + 30720u && send_ub.stages == 3u);
+            send_ub.buffer[2] == start + 20480u &&
+            send_ub.used == start + 30720u && send_ub.stages == 3u);
     auto ep16 = c::send_ub_plan(5120, 16);
     REQUIRE(ep16.peers == send_ub.used && ep16.used == start + 31744u);
     REQUIRE(c::send_ub_plan(5120, kMaxRanks).used == start + 30720u + kMaxRanks * 64u);
@@ -627,7 +634,8 @@ static void test_stop_interval() {
     io.backpressure_at = 3;
     io.stop_kind = 2; io.stop_after_writes = 4;
     for (unsigned i = 0; i < 20; ++i) resume.progress();
-    REQUIRE(io.row_batches == 2 && io.row_begin == 3 && io.row_end == 17);
+    REQUIRE(io.row_batches == 2u &&
+            io.row_begin == 3u && io.row_end == 17);
     REQUIRE(io.writes == 11 && !io.private_load(0));
 }
 
@@ -643,7 +651,7 @@ static void test_push_resume() {
     world.progress();
     REQUIRE(io.submitted == 1 && io.peak_pending == 1 && io.issued && !io.retired);
     for (unsigned retry = 0; retry < 3; ++retry) rank.engines[0]->step();
-    REQUIRE(io.submitted == 1 && !io.private_load(0) && io.row_batches == 2);
+    REQUIRE(io.submitted == 1 && !io.private_load(0) && io.row_batches == 2u);
     REQUIRE(!io.load(rank.run.regions.block_free));
     world.finish(); world.verify();
     REQUIRE(io.submitted == rank.blocks.size());
@@ -835,13 +843,8 @@ static void test_token_prefetch() {
         world.hold_ready = 1;
         for (unsigned i = 0; i < 120; ++i) world.progress();
         const bool pipeline = mode < 2 && c::ub_plan(rank.run.shape, false, false).q == 5120;
-#if DEEP_GEMM_COMBINE_R3
         REQUIRE(rank.engines[2]->planned == (pipeline ? 10u : 0u));
         REQUIRE(io.mask_reads == (pipeline ? 10u : 0u) && !io.plan_fences);
-#else
-        REQUIRE(rank.engines[2]->plans_ready == pipeline);
-        REQUIRE(io.mask_reads == (pipeline ? 2u : 0u));
-#endif
         REQUIRE(!io.prefetches && !io.outputs);
         if (mode == 1) io.stop_after_outputs = 1;
         world.hold_ready = kNone;
@@ -855,14 +858,11 @@ static void test_token_prefetch() {
             REQUIRE(io.outputs == 10 && io.prefetches == (pipeline ? 10u : 0u));
             REQUIRE(io.max_prefetched == (pipeline ? 2u : 0u));
             REQUIRE(io.mask_reads == 10u && io.map_reads == 50u);
-#if DEEP_GEMM_COMBINE_R3
             REQUIRE(io.plan_fences == (pipeline ? 1u : 0u));
-#endif
         }
     }
 }
 
-#if DEEP_GEMM_COMBINE_R3
 static void test_route_planning() {
     if (c::ub_plan(ShapeConfig{1, 0, 2, 0, 1, 1, 6, 5120, 512, 1, 0}, false, false).q != 5120) return;
     // Hold the last notification. Release it immediately, halfway through
@@ -938,7 +938,61 @@ static void test_route_planning() {
     }
 }
 
-#endif
+static void test_final_gates() {
+    // Each completion gate is held separately after all others are complete.
+    // Four logical blocks in three slots also exercises a final generation >1.
+    for (uint32_t gate = 0; gate < 5u; ++gate) {
+        World world(1, 0, 1, 0, 3, 6);
+        auto& rank = *world.ranks[0];
+        auto& e = *rank.engines[0]; auto& io = *rank.adapters[0];
+        e.data_done = e.all_data_done = e.notified = e.releases_done = true;
+        io.store(rank.run.regions.nblocks, 0, 4u);
+        for (uint32_t i = 0; i < e.g.send; ++i)
+            io.private_store(e.p.notify_done + i, gate == 0u && i == 1u ? rank.run.epoch - 1u : rank.run.epoch);
+        for (uint32_t i = 0; i < e.g.reduce; ++i)
+            io.private_store(e.p.reduce_done + i, gate == 1u && i == 2u ? rank.run.epoch - 1u : rank.run.epoch);
+        io.store(rank.run.regions.c_return_ctrl, 0, gate == 2u ? 0u : rank.run.epoch);
+        for (uint32_t i = 0; i < 3u; ++i)
+            io.store(rank.run.regions.block_free, i, gate == 3u && i == 2u ? 0u : e.expected(i, 4u));
+        REQUIRE(e.step() == c::Progress::pending && !e.finish_started); // DEnd is still missing.
+        io.store(rank.run.regions.d_end, 0, rank.run.epoch);
+        if (gate == 4u) {
+            // Even fully cached successful gates must not mask a late Abort.
+            REQUIRE(e.advance_finish());
+            io.store(rank.run.regions.peer_abort, 0, rank.run.epoch);
+            REQUIRE(e.step() == c::Progress::stopped && !io.load(rank.run.regions.c_end));
+            continue;
+        }
+        for (uint32_t n = 0; n < 12u; ++n)
+            REQUIRE(e.step() == c::Progress::pending && !io.load(rank.run.regions.c_end));
+        if (gate == 0u) io.private_store(e.p.notify_done + 1u, rank.run.epoch);
+        if (gate == 1u) io.private_store(e.p.reduce_done + 2u, rank.run.epoch);
+        if (gate == 2u) io.store(rank.run.regions.c_return_ctrl, 0, rank.run.epoch);
+        if (gate == 3u) io.store(rank.run.regions.block_free, 2u, 1u);
+        REQUIRE(e.step() == c::Progress::complete && io.load(rank.run.regions.c_end) == rank.run.epoch);
+    }
+}
+
+static void test_grouped_errors() {
+    for (uint32_t workers : {1u, 3u, 6u, 16u}) for (bool tail : {false, true}) {
+        World world(1, 0, 1, 0, 1, workers);
+        auto& rank = *world.ranks[0]; auto& io = *rank.adapters[0];
+        rank.engines[0]->scan_errors();
+        REQUIRE(io.epoch_reads == workers && !io.error_reads && !io.stopped());
+        const uint32_t first = tail ? workers - 1u : std::min(1u, workers - 1u);
+        for (uint32_t i = 0; i < workers; ++i)
+            rank.errors[i] = {i >= first ? rank.run.epoch : rank.run.epoch - 1u,
+                static_cast<uint32_t>(ErrorCode::kTransportFailure),
+                static_cast<uint32_t>(ObjectKind::kCommQueue), i, 7u, 9u, 0u, 4u};
+        rank.engines[0]->scan_errors();
+        const auto& published = error_slot_ptr(rank.run.workspace_base, rank.run.regions, PoolId::kC)->record;
+        REQUIRE(io.stopped() && io.error_reads == 1u && published.epoch == rank.run.epoch);
+        REQUIRE(published.object_id == first && published.expected == 7u && published.observed == 9u);
+        REQUIRE(!io.load(rank.run.regions.c_end));
+    }
+}
+
+
 static void test_quiescent_send() {
     for (uint32_t workers : {1u, 6u}) {
         World world(1, 5, 3, 1, 3, workers);
@@ -1509,9 +1563,9 @@ int main() {
     test_reduce_batches(); std::puts("PASS Reduce readiness, 4 and 8 token batches, tails and stop");
     test_mte_windows(); std::puts("PASS four-block MTE windows, partial tail, GDone stall, pressure and abort");
     test_token_prefetch(); std::puts("PASS gated two-stage token prefetch, partial batch, stop and fallbacks");
-#if DEEP_GEMM_COMBINE_R3
     test_route_planning(); std::puts("PASS bounded route planning, partial cache, spill, metadata gate and abort");
-#endif
+    test_final_gates(); std::puts("PASS F1 delayed Notify/Reduce/Ready/final-generation Free and late Abort");
+    test_grouped_errors(); std::puts("PASS S6 clean epochs, competing errors, stale records and group tails");
     test_quiescent_send(); std::puts("PASS quiescent Send, final Free coordination, single-AIV Reduce and Abort");
     test_peer_channel_index(); std::puts("PASS per-Send peer indices, unified abort entry and constant-time lookup");
     test_udma_guards(); std::puts("PASS UDMA metadata, SQ/CQ, depth and remote EID guards");

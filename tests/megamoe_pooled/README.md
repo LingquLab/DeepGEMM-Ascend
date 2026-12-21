@@ -10,6 +10,10 @@
 
 ## Combine 独立回归
 
+Combine 已收敛为历史 V8 的 R3 + F1 + S6、WQE32。普通、D6 和 D5 模式使用
+`run_combine_profile.py --help` 查看构建、采集和汇总命令，含设备占用监控；
+详细命令见 [多机说明](COMBINE_DISTRIBUTED.md)。
+
 Combine v2 回归与设备快照入口已加入本目录。运行
 `bash tests/megamoe_pooled/run_combine.sh cpu` 或 `sanitize` 验证公共协议；
 目标环境设置 `ASCEND_HOME_PATH`、`TILEXR_INCLUDE_DIR` 后运行 `compile` 或

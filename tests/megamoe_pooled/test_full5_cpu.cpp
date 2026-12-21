@@ -543,11 +543,9 @@ struct Full5CombineIO {
     uint32_t row_begin = 0u;
     uint32_t fault = 0u;
     struct IdleMte { bool idle() const { return true; } } mte;
-#if DEEP_GEMM_COMBINE_R3
     comb::TokenPlan cache[comb::kPlanCapacity]{};
     comb::TokenPlan* plan_cache() { return cache; }
     void fence_plans() { HostAtomicMemOps::barrier_ddr(); }
-#endif
 
     Full5CombineIO(std::vector<std::unique_ptr<Full5Rank>>& cl, Full5Rank& r, uint32_t lid, uint32_t psz)
         : cluster(cl), ctx(r), run(r.cfg), id(lid), workers(psz),
@@ -584,6 +582,11 @@ struct Full5CombineIO {
     }
     RowDesc row(uint32_t, uint32_t m) const { return row_buf[m - row_begin]; }
     void submitted_block(bool, uint32_t) {}
+    uint32_t error_epoch(uint32_t worker) const {
+        const auto* src = region_ptr<ErrorRecord>(run.workspace_base, run.regions.c_private_progress,
+                                                  (p.errors + worker) * kSignalStrideBytes);
+        return HostAtomicMemOps::load32(&src->epoch);
+    }
     ErrorRecord error(uint32_t worker) const {
         const auto* src = region_ptr<ErrorRecord>(run.workspace_base, run.regions.c_private_progress,
                                                   (p.errors + worker) * kSignalStrideBytes);

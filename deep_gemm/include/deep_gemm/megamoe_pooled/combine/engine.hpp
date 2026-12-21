@@ -8,9 +8,7 @@
 namespace deep_gemm::megamoe_pooled::combine {
 enum class Progress { pending, complete, stopped };
 inline constexpr uint32_t kReduceTokensPerStep = 8u;
-#if DEEP_GEMM_COMBINE_R3
 inline constexpr uint32_t kPlansPerPoll = 4u;
-#endif
 inline constexpr uint32_t kSingleAivTokensPerStep = 4u;
 inline constexpr uint32_t kPendingBlocks = 16u;
 inline constexpr uint32_t kLookahead = 4u;
@@ -46,6 +44,10 @@ struct Engine {
     uint32_t hits[(kMaxRanks + 31u) / 32u]{};
     bool data_done = false, all_data_done = false, notified = false, releases_done = false;
     bool reduce_ready = false, reduced = false, failed = false;
+    uint32_t notify_hits[(kMaxAIVCores + 31u) / 32u]{};
+    uint32_t reduce_hits[(kMaxAIVCores + 31u) / 32u]{};
+    uint32_t final_blocks = 0, final_free = 0;
+    bool finish_started = false, final_notifies = false, final_reduces = false, final_ready = false;
 
     __aicore__ Engine(IO& adapter, uint32_t local_id, uint32_t pool_size)
         : io(adapter), id(local_id), workers(pool_size), g(groups(pool_size)),
@@ -97,6 +99,51 @@ struct Engine {
 
     __aicore__ uint32_t expected(uint32_t s, uint32_t blocks) const {
         return s < blocks ? 1u + (blocks - 1u - s) / io.run.shape.num_block_slots : 0u;
+    }
+
+    __aicore__ bool collect_private(uint64_t first, uint32_t count, uint32_t* mask) {
+        bool complete = true;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t bit = uint32_t{1} << (i % 32u);
+            if (mask[i / 32u] & bit) continue;
+            if (io.private_load(first + i) == io.run.epoch) mask[i / 32u] |= bit;
+            else complete = false;
+        }
+        return complete;
+    }
+    __aicore__ bool advance_finish() {
+        if (!finish_started) {
+            if (io.load(io.run.regions.d_end) != io.run.epoch) return false;
+            final_blocks = io.nblocks();
+            finish_started = true;
+        }
+        if (!final_notifies) final_notifies = collect_private(p.notify_done, g.send, notify_hits);
+        if (!final_reduces) final_reduces = collect_private(p.reduce_done, g.reduce, reduce_hits);
+        if (!final_ready) final_ready = all_ready();
+        // DEnd fixes the final generation. Confirm each slot once, with a
+        // bounded budget even when all slots have already been released.
+        const uint32_t slots = io.run.shape.num_block_slots;
+        for (uint32_t n = 0; n < kLookahead && final_free < slots; ++n) {
+            if (io.load(io.run.regions.block_free, final_free) != expected(final_free, final_blocks)) break;
+            ++final_free;
+        }
+        return final_notifies && final_reduces && final_ready && final_free == slots;
+    }
+
+    __aicore__ void scan_errors() {
+        uint32_t i = 0;
+        for (; i + 4u <= workers; i += 4u) {
+            const uint32_t a = io.error_epoch(i);
+            const uint32_t b = io.error_epoch(i + 1u);
+            const uint32_t c = io.error_epoch(i + 2u);
+            const uint32_t d = io.error_epoch(i + 3u);
+            const uint32_t epoch = io.run.epoch;
+            const uint32_t hit = a == epoch ? i : b == epoch ? i + 1u :
+                                 c == epoch ? i + 2u : d == epoch ? i + 3u : kNone;
+            if (hit != kNone) { io.publish_error(io.error(hit)); return; }
+        }
+        for (; i < workers; ++i)
+            if (io.error_epoch(i) == io.run.epoch) { io.publish_error(io.error(i)); return; }
     }
 
     // Retirement follows the MTE window fence and the block's data QP goal.
@@ -178,7 +225,9 @@ struct Engine {
         const uint32_t first_unsent = task.next;
         // Resume only the unsent suffix. CQ-only retries and empty owners must
         // not touch Row. Restart the full stop cadence on every resume.
-        if (first_unsent < task.end) io.prepare_rows(s, first_unsent, task.end);
+        if (first_unsent < task.end) {
+            io.prepare_rows(s, first_unsent, task.end);
+        }
         while (task.next < task.end) {
             const bool full = (task.next - first_unsent) % kFullStopInterval == 0u;
             if (full ? io.stopped(StopSite::segment) : io.local_stopped()) break;
@@ -336,22 +385,12 @@ struct Engine {
         releases_done = true;
     }
 
-#if DEEP_GEMM_COMBINE_R3
     // Plans follow this worker's strided token order. The cache is written
     // only while waiting for RankReady, then consumed once across R1 batches.
     uint32_t planned = 0, plan_cursor = 0;
 
     template <class IdPtr>
     __aicore__ bool resolve_token(uint32_t token, IdPtr ids, uint32_t& count) {
-#else
-    // Only metadata is readable after RouteReady alone. The two plans
-    // correspond to the two input stages of the full-width BF16 path.
-    struct TokenPlan { uint32_t ids[6], count; };
-    TokenPlan plans[2];
-    bool plans_ready = false;
-
-    __aicore__ bool resolve_token(uint32_t token, uint32_t* ids, uint32_t& count) {
-#endif
         const auto& shape = io.run.shape;
         const uint32_t mask = io.expect(token);
         if (shape.num_topk < 32u && mask >> shape.num_topk) {
@@ -371,7 +410,6 @@ struct Engine {
         return true;
     }
 
-#if DEEP_GEMM_COMBINE_R3
     __aicore__ void prepare_plans() {
         // next_token stays at the first owned token until the gate opens.
         uint64_t token = next_token + uint64_t{planned} * g.reduce;
@@ -394,57 +432,29 @@ struct Engine {
         return true;
     }
 
-#else
-    __aicore__ bool prime_plans() {
-        if (plans_ready) return true;
-        for (uint32_t i = 0; i < 2; ++i) {
-            const uint64_t token = uint64_t{next_token} + i * g.reduce;
-            if (token >= io.run.shape.num_tokens) break;
-            if (!resolve_token(static_cast<uint32_t>(token), plans[i].ids, plans[i].count)) return false;
-        }
-        plans_ready = true;
-        return true;
-    }
-
-#endif
     __aicore__ bool reduce_pipelined() {
         // Each full batch consumes an even number of stages. Never issue
         // an input across the next batch's full Stop check.
         static_assert(kReduceTokensPerStep % 2u == 0u);
-#if DEEP_GEMM_COMBINE_R3
         TokenPlan plans[2];
-#else
-        if (!prime_plans()) return false;
-#endif
         for (uint32_t i = 0; i < kReduceTokensPerStep && next_token < io.run.shape.num_tokens; ++i) {
             if (io.local_stopped(true)) return false;
             const auto stage = i & 1u;
             auto& current = plans[stage];
-#if DEEP_GEMM_COMBINE_R3
             if (!i) {
                 if (!take_plan(next_token, current)) return false;
                 io.prefetch(stage, next_token, current.ids, current.count);
             }
-#else
-            if (!i) io.prefetch(stage, next_token, current.ids, current.count);
-#endif
             const uint64_t next = uint64_t{next_token} + g.reduce;
             if (i + 1u < kReduceTokensPerStep && next < io.run.shape.num_tokens) {
                 auto& lookahead = plans[stage ^ 1u];
                 const auto token = static_cast<uint32_t>(next);
-#if DEEP_GEMM_COMBINE_R3
                 if (!take_plan(token, lookahead)) return false;
-#else
-                if (i && !resolve_token(token, lookahead.ids, lookahead.count)) return false;
-#endif
                 io.prefetch(stage ^ 1u, token, lookahead.ids, lookahead.count);
             }
             if (!io.reduce(next_token, current.ids, current.count)) return false;
             next_token += g.reduce;
         }
-#if !DEEP_GEMM_COMBINE_R3
-        plans_ready = false;
-#endif
         return true;
     }
 
@@ -456,17 +466,12 @@ struct Engine {
             (DEEP_GEMM_COMBINE_SLICE_CHANNELS == 0 || DEEP_GEMM_COMBINE_SLICE_CHANNELS == 5120);
         if (!reduce_ready) {
             if (io.load(run.regions.route_ready) != run.epoch) return;
-#if DEEP_GEMM_COMBINE_R3
             if (!all_ready()) {
                 if (pipeline) prepare_plans();
                 return;
             }
             if (workers > 1u && io.stopped(StopSite::reduce)) return;
             if (planned) io.fence_plans();
-#else
-            if (pipeline && !prime_plans()) return;
-            if (!all_ready() || (workers > 1u && io.stopped(StopSite::reduce))) return;
-#endif
             reduce_ready = true;
         }
         if (workers == 1u && io.stopped(StopSite::reduce)) return;
@@ -493,12 +498,7 @@ struct Engine {
         io.service();
         if (io.transport_error())
             fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
-        if (id == 0u) {
-            for (uint32_t i = 0; i < workers; ++i) {
-                const auto error = io.error(i);
-                if (error.epoch == io.run.epoch) { io.publish_error(error); break; }
-            }
-        }
+        if (id == 0u) scan_errors();
         const bool batch = workers > 1u && id >= g.send && reduce_ready && !reduced;
         if (failed || io.stopped(batch ? StopSite::reduce : StopSite::step)) {
             const bool d_ended = io.load(io.run.regions.d_end) == io.run.epoch;
@@ -529,7 +529,9 @@ struct Engine {
             }
             return io.drained() && abort_done ? Progress::stopped : Progress::pending;
         }
-        if (io.load(io.run.regions.c_end) == io.run.epoch) return Progress::complete;
+        if (io.load(io.run.regions.c_end) == io.run.epoch) {
+            return Progress::complete;
+        }
         if (id < g.send) {
             if (!data_done) advance_push();
             // Free coordination is independent of the send cursor and CQ.
@@ -548,11 +550,7 @@ struct Engine {
         }
         if (!failed && (workers == 1u || id >= g.send) && !reduced) reduce();
         if (id == 0u && !failed && notified &&
-            io.load(io.run.regions.d_end) == io.run.epoch &&
-            all_private(p.notify_done, g.send) && all_private(p.reduce_done, g.reduce) && all_ready()) {
-            const uint32_t blocks = io.nblocks();
-            for (uint32_t s = 0; s < io.run.shape.num_block_slots; ++s)
-                if (io.load(io.run.regions.block_free, s) != expected(s, blocks)) return Progress::pending;
+            advance_finish()) {
             if (io.drained() && !io.stopped(StopSite::finish)) {
                 io.store(io.run.regions.c_end, 0, io.run.epoch);
                 return Progress::complete;

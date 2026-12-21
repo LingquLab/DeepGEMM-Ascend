@@ -13,18 +13,7 @@ namespace deep_gemm::megamoe_pooled::combine {
 #ifndef DEEP_GEMM_COMBINE_SLICE_CHANNELS
 #define DEEP_GEMM_COMBINE_SLICE_CHANNELS 0
 #endif
-// R3 is the current default. The EP16 comparison opts into M2 independently.
-#ifndef DEEP_GEMM_COMBINE_R3
-#define DEEP_GEMM_COMBINE_R3 1
-#endif
-#ifndef DEEP_GEMM_COMBINE_M2
-#define DEEP_GEMM_COMBINE_M2 0
-#endif
-#ifndef DEEP_GEMM_COMBINE_WQE_BATCH
-#define DEEP_GEMM_COMBINE_WQE_BATCH 32
-#endif
-inline constexpr uint32_t kWqeBatch = DEEP_GEMM_COMBINE_WQE_BATCH;
-static_assert(kWqeBatch == 32u || kWqeBatch == 64u);
+inline constexpr uint32_t kWqeBatch = 32u;
 inline constexpr uint32_t kQueueBytes = kWqeBatch * 64u;
 inline constexpr uint32_t kCopyOffset = 2u * kQueueBytes;
 inline constexpr uint32_t kScratchBytes = kCopyOffset + 4096u;
@@ -33,7 +22,6 @@ inline constexpr uint32_t kScratchBytes = kCopyOffset + 4096u;
 inline constexpr uint32_t kRowCacheOffset = kCopyOffset + 128u;
 static_assert(kRowCacheOffset + kRowSlotBytes <= kScratchBytes);
 
-#if DEEP_GEMM_COMBINE_R3
 // R3: dedicated Reduce workers can reuse the Send row area after the
 // snapshot's RunConfig copy. The two input stages start at kScratchBytes.
 struct TokenPlan { uint32_t ids[6], count; };
@@ -42,7 +30,6 @@ inline constexpr uint32_t kPlanCacheOffset = kRowCacheOffset;
 inline constexpr uint32_t kPlanCapacity = (kScratchBytes - kPlanCacheOffset) / sizeof(TokenPlan);
 static_assert(kPlanCacheOffset % alignof(TokenPlan) == 0u && kPlanCapacity >= 32u);
 
-#endif
 struct CachedPeer {
     uint64_t header[6];  // TileXR WRITE SQE, no per-row SGE
     uint64_t return_base;

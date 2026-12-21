@@ -57,13 +57,7 @@ struct Reducer {
         for (uint32_t k = 0; k < count; ++k) {
             auto* source = region_ptr<bfloat16_t>(run.workspace_base, run.regions.return_buf) +
                 uint64_t{ids[k]} * run.shape.hidden + base;
-#if DEEP_GEMM_COMBINE_M2
-            const auto policy = q == run.shape.hidden ? asc_load_l2_cache_mode::NOTALLOC_DROP
-                                                      : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
-            copy_gm_to_ub(input + uint64_t{k} * q, source, 1, q, uint64_t{run.shape.hidden} * 2u, policy);
-#else
             copy_gm_to_ub(input + uint64_t{k} * q, source, 1, q, uint64_t{run.shape.hidden} * 2u);
-#endif
         }
         if (run.shape.num_shared_experts) {
             auto* source = region_ptr<bfloat16_t>(run.workspace_base, run.regions.shared_out) +

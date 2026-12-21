@@ -2,7 +2,12 @@
 
 ## 逐轮对齐与 D5、M1、C7、C8、R1、S3-A
 
-对照提交 `57665ca` 保留 `29637e1` 的设备实现，增加每个正式 epoch 单独校准并放行的测试模式。本轮优化版保留这个入口。两版本的 A5 编译及 EP16 数据待实测，下方历史数据来自各自标注的旧版。当前环境无 CANN 和 NPU。
+对照提交 `57665ca` 保留 `29637e1` 的设备实现，增加每个正式 epoch 单独校准
+并放行的测试模式。本轮优化版保留这个入口。实现提交时蓝区没有 CANN 和 NPU。
+随后已在 POD3 `.61/.62` 按先对照、后优化的顺序完成两版本的 Host/device 重编、
+EP16 正确性、性能和 Trace；普通版 P50 从 257.529 降至 214.406 us。详见
+[2026-12-21 对比结果](#57665ca-versus-c9ff990-ep16-with-per-epoch-clock-alignment-pass-2026-12-21)。
+下方历史数据仍只适用于各自标注的版本和对齐模式。
 
 - 以 TileXR `f7508411` 头文件及测试桩执行 `run_combine.sh` 和 `run_combine_distributed.sh`。32 和 64 条 WQE 的 CPU、ASan/UBSan 均通过，包含共享 ABI、TileXR WRITE 逐字节核对、SQ 与计数回绕、五项启动器测试和 2/16 rank 逻辑时钟回放。
 - 连续 13 块纯 MTE 回放记录 3 次四块排空、1 次尾部排空。另测首选 GDone 延迟、提交背压及中途停止，验证 SendDone 和 Free 时序。次数来自 CPU 模型。
@@ -1272,3 +1277,195 @@ iteration 1. Read-only post-analysis used
 iteration 1; it launched no NPU work. This C-only fixture still excludes
 concurrent GMM, dynamic refill, other Shapes and device failure injection;
 pre-launch occupancy checks do not prove whole-run exclusivity or clock stability.
+
+### 57665ca versus c9ff990 EP16 with per-epoch clock alignment: PASS (2026-12-21)
+
+Both requested candidates passed in the requested order on the same POD3 pair,
+`.61` (ranks 0–7) and `.62` (ranks 8–15). The unchanged-device baseline is
+`57665cac19a30792517a14469317aa35250eff8a`; the optimized candidate is
+`c9ff990497a45de5e06e658488e5e6767f80e101`. No production code was changed
+for measurement. The baseline plain and Trace device ELF hashes match those
+of `29637e1`, confirming that the control retains that device implementation.
+The control uses its fixed 16-WQE batch; the optimized build explicitly sets
+`COMBINE_WQE_BATCH=32`. Batch 64 was not tested on NPU in this comparison.
+
+Both candidates received separate full LF snapshots and fresh plain/Trace
+Host and device builds, including clock kernels. Corresponding hashes match
+on both hosts. Hardware is Ascend950DT / aarch64 with CANN 9.2.0 and the same
+installed TileXR library SHA256
+`ce5567f8e3d117a7b443095f49a37917ebcc0450d4ceb094c0afed3b6619104b`.
+The SDK source commit is not established by that library hash. No dependencies
+were installed. Blue CPU protocol and distributed-launcher checks passed on
+each exact candidate; parser/controller checks covered changing per-epoch
+models, malformed clock/D5 records and clock-task exclusion.
+
+| Candidate / mode | Device ELF bytes / SHA256 | Native Host bytes / SHA256 |
+|---|---|---|
+| 57665ca / baseline | 103712 / `1bcf291f92afe9b750e7bf60382de2239128c4d1e6444b278b99504c8ec2d01e` | 147896 / `7a0de34b48f3d333852ca16251b53f58fc0f43252a4f853d5c3eedbb36d86356` |
+| 57665ca / trace | 96232 / `7a832437325e37d7e67a81e832366a6fe52b729ef0123149c68586d6b7745fe1` | 149544 / `4baaf6c3274d155eb5d4323d6cb4e4df7330eaf9de138a3628c8778636cc4fe8` |
+| c9ff990 / baseline | 125960 / `f0c9110147a3e07471e87e66468e792e5475e5622ab28674c58a83a0252031f2` | 147896 / `bfcb32d95f248646bba25b0b2a20e8d884bbfec8fdf5d418f6586c969989651b` |
+| c9ff990 / trace | 97696 / `a9c218c0637b1c9fadbbf8e0ae5a1921ea59300a3977771b6f590b4ef50232c7` | 149544 / `3be83b8187a66f88105792d204ede6628a2f85208396c59ee3ace1ab4a461be2` |
+
+The Shape remains EP16, **BS256 per rank** (4096 global tokens), H5120,
+TopK6, BF16, sixteen AIVs (eight Send / eight Reduce), Shared=0, RMS off,
+same-host IPC/MTE and cross-host URMA Z direct. Each candidate used:
+
+| Phase | Explicit options | Retained measurement |
+|---|---|---|
+| Correctness | `--iterations 2 --warmup 0 --clock-align 1 --clock-align-mode each` | 32 checked rank-rounds |
+| Plain | `--iterations 60 --warmup 10 --clock-align 1 --clock-align-mode each` | 50 epoch maxima / 800 rank samples |
+| Trace | `--iterations 53 --warmup 3 --clock-align 1 --clock-align-mode each` | 50 epoch maxima / 800 rank samples |
+
+Every rank and round passed, both launchers exited zero in every phase, and
+there were no cleanup errors or owned native ranks remaining. Each phase
+required all sixteen devices idle before launch. Both first sampling attempts
+stopped at an indeterminate occupancy check **before any NPU launch**. Fresh
+read-only checks and the unchanged idle gates allowed iteration 2 to proceed.
+Those pre-launch blocks are not device correctness failures; the transient
+probe failure's internal cause was not established.
+
+#### Official performance comparison
+
+The metric is the maximum named Combine msprof Task Duration over sixteen
+ranks in each epoch. Plain uses task-time on / ai-core off; Trace additionally
+uses ai-core on / PipeUtilization. Both clock tasks are excluded by name.
+Calibration and deadline waits are excluded; this is not collective wall time
+including Host bootstrap, clock alignment, validation or transfers outside the kernel.
+
+| Mode / candidate | Minimum (us) | Mean (us) | P50 (us) | P95 (us) | Maximum (us) | Stddev (us) |
+|---|---:|---:|---:|---:|---:|---:|
+| baseline / 57665ca | 255.569 | 257.414 | 257.529 | 258.933 | 259.314 | 0.988 |
+| baseline / c9ff990 | 213.236 | 214.607 | 214.406 | 216.027 | 218.763 | 0.963 |
+| trace / 57665ca | 267.218 | 270.308 | 270.311 | 272.229 | 272.716 | 1.184 |
+| trace / c9ff990 | 264.160 | 266.774 | 266.387 | 269.551 | 271.391 | 1.420 |
+
+Read-only recomputation of all 800 rank samples per mode per candidate matches
+every original statistic. P95 uses nearest rank and standard deviation is
+population standard deviation. Plain P50 decreases by **43.123 us / 16.7449%**,
+a **1.20113x** speedup; mean decreases 16.6297%, P95 16.5703% and maximum
+15.6378%. All sampled epoch maxima are below 260 us before and 219 us after.
+The slowest plain epochs are baseline epoch 34 (rank 3, 259.314 us) and
+optimized epoch 33 (rank 4, 218.763 us).
+
+Trace P50 improves only 1.45166%, from 270.311 to 266.387 us. Its gap versus
+plain grows from 12.782 us (4.9633%) to 51.981 us (24.2442%). Different binaries,
+expanded observer diagnostics and profiler settings contribute to these gaps;
+they are not isolated instrumentation costs. Trace overall speedup must not
+replace the plain performance result. This is a same-pair, same-Shape,
+same-parameter ordered comparison in separate windows, without interleaved
+A/B or per-optimization ablations.
+
+![Each-mode official performance comparison](../../testing/results/combine-ep16-bs256-6162-57665ca-c9ff990-each-performance.svg)
+
+#### Per-epoch clock evidence
+
+Each card has 50 accepted `COMBINE_CLOCK` records in each sampling phase:
+plain epochs 11–60 and Trace epochs 4–53, 800 models per phase. Correctness
+has two calibrations per card. Both rank-0 bidirectional mailbox calibration
+and deadline release passed. Every Trace epoch uses its own rank offsets;
+all fifty merged entry-skew results match native `COMBINE_START` exactly.
+
+| Trace clock quantity (us) | 57665ca | c9ff990 |
+|---|---:|---:|
+| Entry skew median | 0.125 | 0.103 |
+| Entry skew P95 | 0.256 | 0.223 |
+| Entry skew maximum | 0.334 | 0.385 |
+| Maximum per-rank calibration halfwidth | 3.108 | 3.117 |
+| Maximum model-reported release skew | 0.001 | 0.001 |
+
+These small entry/release skews are corrected model estimates, not independent
+physical synchronization accuracy. Per-round calibration limits reuse of old
+models, but does not eliminate calibration error, within-round drift or the
+post-call/polling semantics of Ready timestamps. The previous once-mode
+`29637e1` P50 of 334.851 us is a different launch condition; the unchanged
+kernel's each-mode P50 of 257.529 us must not be counted as code optimization.
+
+#### Matched rank-3 Trace findings
+
+Both traces have their largest rank median on rank 3. The following means
+compare that same rank, using 400 correlated records per role over fifty
+epochs (initialization uses 800). Stages, nested calls and pipeline activity
+overlap and are not additive:
+
+| Rank-3 interval, mean (us) | 57665ca | c9ff990 |
+|---|---:|---:|
+| Initialize, all AIVs | 9.562 | 9.743 |
+| Send initialized to DataDone | 166.317 | 161.449 |
+| DataDone to NotifyDone | 17.323 | 19.664 |
+| Reduce initialized to first reduce | 199.338 | 191.656 |
+| First reduce to ReduceDone | 49.200 | 51.287 |
+| Send call accumulation | 30.455 | 26.481 |
+| MTE drain call accumulation | 28.098 | 6.601 |
+| Queue service accumulation | 4.854 | 3.724 |
+| Reduce call accumulation | 4.554 | 6.228 |
+| Full pre-DataDone Stop accumulation | 51.396 | 66.665 |
+
+Nonempty MTE drains fall from twelve to **three per Send AIV**, with drain-call
+accumulation falling 76.51%, from 28.098 to 6.601 us. Optimized D5 records
+three window drains, zero wait/pressure/abort drains and zero residual tail
+drains in these twelve-block samples. Data CQEs retired fall from six to
+three; inner attempts/retirements fall from 8/5 to 5/2. Optimized data batching
+records **96 WQEs / three doorbells = 32 WQEs per doorbell**. Pending peak rises
+from six to eight; all twelve blocks still submit and receive SendDone,
+with zero bypass blocks. These confirm the exercised batching/retirement
+path, not behavior under a full/stalled ring or concurrent GMM.
+
+Optimized successful Send calls split into 10.060235 us on MTE and
+16.42033 us on URMA, totaling 26.480565 us. First-to-last data doorbell
+span averages 86.6709475 us; it includes intervening scheduling, not just
+NIC service. These new path calls include child work. Slot-scan accumulation
+falls from 149.164 to 134.045 us, while full Stop accumulation rises from
+51.396 to 66.665 us and Row metadata from 10.777 to 11.725 us. This Trace
+does not establish an isolated S3-A stopping-cost win.
+
+Reduce active time rises from 49.200 to 51.287 us, and Reduce-call accumulation
+from 4.554 to 6.228 us; R1 now includes prefetch in its observed call range.
+Vector pipeline time remains about 8.7 us (8.71764 / 8.70338). These intervals
+do not demonstrate standalone R1 compute speedup. Last data doorbell to last
+observed CQE increases from 16.102 to 21.178 us, and last CQE to last SendDone
+from 4.270 to 8.488 us; neither is an isolated network latency measurement.
+
+The representative rank-3 epochs are baseline epoch 6 (268.423 us) and
+optimized epoch 45 (264.611 us), each chosen near that rank's median in its
+own run. The figure selects AIV 0 and AIV 8 with separate rank-local origins;
+epoch numbers across runs do not identify the same operation.
+
+![Matched rank-3 stages and diagnostics](../../testing/results/combine-ep16-bs256-6162-57665ca-c9ff990-each-profiling.svg)
+
+Each candidate validates 13568 AIV records, 13568 target stamps and 108544
+per-source Ready observations, retaining 12800 AIV records after warmup.
+The output layout is 512 B per AIV, 128 B per target and 128 B Ready observation
+stride per AIV at EP16, totaling 12288 B per rank per epoch. Diagnostic field
+count changes from seven to sixteen within the same 512 B ABI; Host/device
+and offline parser must match. Only the selected Shape and 32-WQE optimized
+build have these device results. Shared/RMS, other Shapes, dynamic refill,
+concurrent GMM and failure paths remain outside this NPU fixture.
+
+#### Artifacts and replay identity
+
+The [selected numeric evidence](../../testing/results/combine-ep16-bs256-6162-57665ca-c9ff990-each-20261221.json)
+contains exact identities, hashes, options and selected statistics, reconstructed
+from bounded CrossZone summaries rather than raw exported profiling records.
+Full artifacts remain on both hosts under:
+
+- `/home/cyj/combine-pod3-57665ca-each-bs256-profile-72ecee3403a6/{correctness,baseline,trace}/`
+- `/home/cyj/combine-pod3-c9ff990-each-bs256-profile-175f97d0b83d/{correctness,baseline,trace}/`
+
+These contain receipts, node summaries, native rank logs and profiler raw/CSV.
+Green saves `combine-pod3-<candidate>-each-{prepared,availability,performance-summary}.json`
+and `combine-each-57665ca-c9ff990-comparison.json`. Master is `.61`, domain 0;
+ports are 29902/29903/29904 before and 29912/29913/29914 after.
+
+Baseline preparation used CrossZoneScript `3d40252ff63176f0edda48f3979dde6c44eb0678`;
+its successful sampling used `50bb380e5d32ad36e88217fff66b2d22cc238786`, entry
+`combine_pod3_57665ca_each_wait_profile.py`, task
+`combine-pod3-57665ca-each-profile-20261221`, iteration 2. Optimized preparation
+used `702dcb06fafd6b95d4447b4bff4e28b8e4de7556`; successful sampling used
+`ae34c38befcf07465685dee96da1cd86696a69f7`, entry
+`combine_c9ff990_retry_after_probe.py`, task
+`combine-pod3-c9ff990-each-profile-20261221`, iteration 2. That entry first
+performs read-only occupancy recovery, then uses the unchanged sampling
+implementation from `702dcb06fafd6b95d4447b4bff4e28b8e4de7556`.
+Saved-only comparison used `0e4f25765e5db8305ee6ee77d0f07706df1d3a26`, entry
+`combine_each_comparison.py`, task
+`combine-each-57665ca-c9ff990-comparison-20261221`, iteration 1; it launched no NPU.

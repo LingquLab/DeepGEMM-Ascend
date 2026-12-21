@@ -1,9 +1,9 @@
 # Pooled Combine 绿区连接与 EP16 测试交接
 
-更新于 2026-12-20。最新指定的 `29637e1` 已在 `.61/.62` 同步重编两种模式的
-Host/device，通过 EP16 BS256 正确性、普通版性能和 512 B Trace profiling。
-显式 warmup、rank 0 双向 IPC 校准和首个正式轮次定时放行均通过；两个节点
-正常退出且无本任务残留 rank。
+更新于 2026-12-21。已在同一 `.61/.62` 按 `57665ca` → `c9ff990` 顺序完成
+两种模式的 Host/device 重编、EP16 BS256 正确性和逐轮对齐采样。两版全部
+16 rank 通过、正常退出且无本任务残留；普通版 P50 为 257.529 → 214.406 us，
+耗时下降 16.74%，约 1.20× 加速。Trace P50 为 270.311 → 266.387 us。
 新一轮仍须核对最新 RESULT、保存回执和
 占用状态，不从历史成功推断设备仍空闲或新任务已经结束。
 
@@ -15,13 +15,13 @@ Host/device，通过 EP16 BS256 正确性、普通版性能和 512 B Trace profi
 
 ## 历史 29637e1 入口
 
-当前脚本固定 `29637e1`，重新构建普通版和 trace 版的 Host 与设备二进制，
+该历史脚本固定 `29637e1`，重新构建普通版和 trace 版的 Host 与设备二进制，
 核对每 AIV 512 B、每目标 128 B 时间戳和逐发送 rank 的 Ready 命中记录。
 普通版显式传 `--iterations 60 --warmup 10 --clock-align 1`，Trace 显式传
 `--iterations 53 --warmup 3 --clock-align 1`，各保留 50 轮。启动器的 `--warmup`
 默认 0，只在离线分析丢弃预热不能代替传参，否则会在第一轮预热前对齐。
 
-默认仅在首个正式 epoch 前校准并定时放行一次，要求 rank 0 与各卡有双向可写的 IPC 映射。msprof 按 Combine 入口名筛选，去掉两个时钟算子后再按 epoch 丢弃预热。每卡核对一次 `COMBINE_CLOCK`，trace 另核对 rank 0 的逐轮 `COMBINE_START`。详见[测试说明](../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md)。
+该提交仅在首个正式 epoch 前校准并定时放行一次，要求 rank 0 与各卡有双向可写的 IPC 映射。msprof 按 Combine 入口名筛选，去掉两个时钟算子后再按 epoch 丢弃预热。每卡核对一次 `COMBINE_CLOCK`，trace 另核对 rank 0 的逐轮 `COMBINE_START`。详见[测试说明](../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md)。
 
 ## 从哪里开始
 
@@ -29,8 +29,9 @@ Host/device，通过 EP16 BS256 正确性、普通版性能和 512 B Trace profi
    AscendC 时使用最新 LingquLab AscendC 技能，运行失败时使用 `ascendc-runtime-debug`。
 2. 让绿区 Bridge 绑定**当前 HAPI 会话**，等该会话收到真实 OPEN。
 3. 取得下文已成功运行的操作脚本包，并发布到当前会话 UUID 同名分支。
-4. 复测最新 `29637e1`：使用后文 POD3 选择、构建和等待采样入口，不使用只支持
-   128 B、256 B 或 384 B 数据的旧分析器。旧 `30734fb` 基线才使用
+4. 当前对比先测 `57665ca`，其全部通过后才测 `c9ff990`，使用后文 each 入口。
+   核对 50 次校准以及 7 / 16 项诊断字段，不混用历史 once 或旧格式分析器。
+   旧 `30734fb` 基线才使用
    `combine_ep16_perf_preflight.py`、`combine_ep16_perf.py`。
    通用新提交正确性入口为 `combine_ep16_correctness.py`。
 5. 只有两端全部 rank 通过、进程正常退出且无本任务残留，才能报告 EP16 通过。
@@ -111,9 +112,13 @@ bash /c/Users/c00838614/.codex/plugins/cache/lingqulab/cross-zone-development/1.
 
 脚本在 [LingquLab/CrossZoneScript](https://github.com/LingquLab/CrossZoneScript)，
 完整快照为
-[`4068c3d3ca66ee198ff1da94078af8742a430c11`](https://github.com/LingquLab/CrossZoneScript/tree/4068c3d3ca66ee198ff1da94078af8742a430c11)。
+[`ae34c38befcf07465685dee96da1cd86696a69f7`](https://github.com/LingquLab/CrossZoneScript/tree/ae34c38befcf07465685dee96da1cd86696a69f7)。
 不要依赖本轮蓝区 `/tmp`；下列模块相互 import，需要保留依赖包。
-当前 `29637e1` 在 `.61/.62` 的准备 pin 为
+本轮对照准备 / 成功采样 pin 分别为 `3d40252ff63176f0edda48f3979dde6c44eb0678` /
+`50bb380e5d32ad36e88217fff66b2d22cc238786`，优化版为
+`702dcb06fafd6b95d4447b4bff4e28b8e4de7556` / `ae34c38befcf07465685dee96da1cd86696a69f7`。
+只读对比 pin 为 `0e4f25765e5db8305ee6ee77d0f07706df1d3a26`。
+历史 `29637e1` 在 `.61/.62` 的准备 pin 为
 `6b56d0dc407ff599aaa2fc539f7dcac88e7b7fc8`，实际采样 pin 为
 `8ea9126706ed2c4e8bba155430a4d3949e1da812`。完整包另含已通过的只读后分析。
 历史基线模块以及 `.62/.63`、`.59/.61` 的部署和三阶段采样也已通过。
@@ -153,13 +158,22 @@ bash /c/Users/c00838614/.codex/plugins/cache/lingqulab/cross-zone-development/1.
 | `combine_pod3_072162a_profile.py` | 正确性、普通版、384 B 诊断；保留同一 trace 轮次最慢 rank 的本地里程碑 |
 | `combine_072162a_trace_analyze.py` | 校验 progress、逐目标 Ready、门铃/CQ/SendDone 顺序；分别处理计数、耗时和绝对时刻 |
 | `combine_072162a_saved_analysis.py` | 只读已完成 `aad584a91946` 汇总，复核基线分布和慢轮次，不启动 NPU |
-| `combine_pod3_29637e1_prepare.py` | 当前候选的 POD3 选择、普通版/Trace Host/device 重编，核对 512 B ABI 和时钟算子 |
+| `combine_pod3_29637e1_prepare.py` | 历史候选的 POD3 选择、普通版/Trace Host/device 重编，核对 512 B ABI 和时钟算子 |
 | `combine_pod3_29637e1_wait_profile.py` | 有界空闲等待后进入三阶段；依赖本会话准备文件 |
 | `combine_pod3_29637e1_profile.py` | 显式 warmup/clock-align；正确性 2 轮、普通版 60/10、Trace 53/3，每阶段空闲检查 |
 | `combine_29637e1_trace_analyze.py` | 校验 512 B 字段、逐源 Ready 观测、初始化分解和本地阶段时间 |
 | `combine_29637e1_clock_analyze.py` | 校验各卡唯一 COMBINE_CLOCK、Host warmup 标记和轮数 |
 | `combine_29637e1_clock_merge.py` | 合并 16 卡模型，与全部 50 条 COMBINE_START 交叉核对；保留负时间差 |
 | `combine_29637e1_saved_analysis.py` | 只读已完成 `82645692835e` 汇总和所选 Host 日志，不启动 NPU |
+| `combine_pod3_57665ca_each_prepare.py` | 当前对照候选，POD3 选择、LF 部署和两模式 Host/device 重编；不启动 NPU |
+| `combine_pod3_57665ca_each_wait_profile.py` / `combine_pod3_57665ca_each_profile.py` | 对照版有界等待和正确性、普通版、Trace 三阶段 |
+| `combine_pod3_c9ff990_each_prepare.py` | 先验证对照已全部 PASS，再锁定同一对机器重编优化版 |
+| `combine_pod3_c9ff990_each_wait_profile.py` / `combine_pod3_c9ff990_each_profile.py` | 优化版三阶段；核对同一对机器、each 参数及 16 项诊断 |
+| `combine_each_clock_analyze.py` / `combine_each_clock_merge.py` | 每卡每正式 epoch 校准、放行及 Host 记录；逐 epoch 合并时钟模型 |
+| `combine_c9ff990_trace_analyze.py` | D5、路径耗时、门铃/WQE、排空分类和首末 WQE 校验 |
+| `combine_each_occupancy_diagnostic.py` | 只读排查历史 `.61/.62` 占用未知状态；不启动 NPU |
+| `combine_c9ff990_retry_after_probe.py` | 本轮恢复入口，先只读复查 `.61/.62`；状态可判定后仍执行原空闲等待和三阶段门禁 |
+| `combine_each_comparison.py` | 只读已完成的两版汇总，复算全部样本；固定本轮对照 run，后续 run 须适配 |
 
 历史 `combine_ep16_perf.py` 固定引用已测 `30734fb` 目录和产物哈希。测试新代码或其他 Shape 时，
 在蓝区修改参数、路径、哈希及样本期望，发布新脚本 SHA；不能沿用旧版本后声称新提交通过。
@@ -174,7 +188,7 @@ git -C "$task_script_checkout" init --quiet
 git -C "$task_script_checkout" config --local user.name Codex
 git -C "$task_script_checkout" config --local user.email codex@openai.com
 git -C "$task_script_checkout" remote add origin https://github.com/LingquLab/CrossZoneScript.git
-git -C "$task_script_checkout" fetch --depth=1 origin 4068c3d3ca66ee198ff1da94078af8742a430c11
+git -C "$task_script_checkout" fetch --depth=1 origin ae34c38befcf07465685dee96da1cd86696a69f7
 git -C "$task_script_checkout" switch --detach FETCH_HEAD
 ```
 
@@ -224,7 +238,56 @@ CROSS_ZONE
 业务分支的历史上，并导出该 commit；分支继续推进也不改变已指定候选。
 旧包 `68ed13d` 的部署器仍要求等于分支 tip，不要混用旧部署行为。
 
-### 最新 29637e1：显式预热、512 B Trace 和单次时钟对齐
+### 当前 57665ca → c9ff990：相同机器上的逐轮对齐对比
+
+准确候选为 `57665cac19a30792517a14469317aa35250eff8a` 和
+`c9ff990497a45de5e06e658488e5e6767f80e101`。发布上述完整包至当前会话 UUID
+分支后，按以下顺序发 EXEC，均在 `execution.args.revision` 填对应的完整 SHA，
+使用新的 task/event ID，并等待每一步 RESULT PASS：
+
+1. `combine_pod3_57665ca_each_prepare.py`，2100 秒；选择 POD3 两台并重编两模式。
+2. `combine_pod3_57665ca_each_wait_profile.py`，4200 秒；有界等待空闲并完成对照三阶段。
+3. `combine_pod3_c9ff990_each_prepare.py`，2100 秒；核对对照完整 PASS，沿用其机器。
+4. `combine_pod3_c9ff990_each_wait_profile.py`，4200 秒；同参数完成优化版三阶段。
+
+本轮实际机器为 `.61/.62`，master `.61`、domain 0。对照端口为
+29902/29903/29904，优化版为 29912/29913/29914。两端快照分别为
+`/home/cyj/DeepGEMM-Ascend-combine-57665cac19a3-pod3-lf` 和
+`/home/cyj/DeepGEMM-Ascend-combine-c9ff990497a4-pod3-lf`。对应 Host/device
+哈希一致，见[本轮验证记录](../specs/megamoe-pooled/05-combine-validation.md#57665ca-versus-c9ff990-ep16-with-per-epoch-clock-alignment-pass-2026-12-21)。
+对照设备 ELF 与 `29637e1` 相同；旧内核为固定 16 条 WQE，优化版显式构建 32 条。
+本轮没有运行优化版 64 条 WQE。
+
+Shape 为 EP16、每 rank BS256、H5120、TopK6、BF16、16 AIV、Shared=0、RMS 关闭。
+正确性传 iterations=2 / warmup=0；普通版 60/10；Trace 53/3；三阶段均显式
+`--clock-align 1 --clock-align-mode each`。普通版和 Trace 各保留 50 轮；每卡
+分别核对 epochs 11–60 / 4–53 的 50 条校准记录，按本轮模型合并时钟，排除
+msprof 的两个时钟算子后再丢弃预热。不能改回首轮模型或仅在离线分析中弃预热。
+
+两版 Trace 都为每 AIV 512 B，另含每目标 128 B 和每 AIV 128 B 的 Ready 观测，
+每 rank 每轮共 12288 B；对照 diagnostics 为 7 项，优化版为 16 项。
+每版全部 13568 条 AIV 记录、13568 个目标时间戳、108544 个逐源观测通过，
+保留 12800 条 AIV 记录。正确性 32、普通版 960、Trace 848 个 rank-round 均通过。
+
+两版首次采样均因占用未知在启动前停止，未启动 NPU；恢复时复用已构建产物，
+未重置设备或结束其他任务。对照第 2 次用原入口成功。优化版第 2 次用
+`combine_c9ff990_retry_after_probe.py` 先做新的只读探针，再调用原等待入口，
+每阶段仍须全部 idle。这个恢复入口固定历史 `.61/.62`；新机器对须先适配并发布新 pin。
+状态未知继续停止，不把恢复诊断 PASS 当成性能 PASS。
+
+绿区完整保存 `combine-pod3-57665ca-each-performance-summary.json` 和
+`combine-pod3-c9ff990-each-performance-summary.json`，及各自 prepared、availability
+文件。两端原始根目录为 `/home/cyj/` 下的：
+
+- `combine-pod3-57665ca-each-bs256-profile-72ecee3403a6`
+- `combine-pod3-c9ff990-each-bs256-profile-175f97d0b83d`
+
+每个根目录保留分阶段回执、node-summary、rank 日志和 profiler raw/CSV。
+只读 `combine_each_comparison.py` 复核了每版每模式的 800 个样本，写出
+`combine-each-57665ca-c9ff990-comparison.json`；不启动 NPU。恢复时先读回执和
+完成结果，不重复运行已完成阶段。换候选或新的 run，须适配固定身份并发布新 pin。
+
+### 历史 29637e1：显式预热、512 B Trace 和单次时钟对齐
 
 候选固定为 `29637e1ede7603d8071837ef9b5969e3b26c03c1`。将上述完整脚本包发布到
 当前会话 UUID 分支后，按顺序发送两个 EXEC；`execution.args.revision` 均填该完整
@@ -423,8 +486,9 @@ idle 则停止，不抢占其他任务。节点 0 在 `.62`，节点 1 在 `.63`
 历史诊断候选 `e62965095c58f77f7922f2ac360677d163002999` 包含独立打点入口，
 `f874482cffa6406d118b50a528e9ddab43654daf` 保持原 128 B 打点格式；
 `92bb096ab0887f9480bdfb547a0ca9a91627f0ce` 扩展至 256 B；
-`072162acc8091eacebc7081e7332d9e5f0fbdb29` 为 384 B 加每目标 128 B；最新
-`29637e1ede7603d8071837ef9b5969e3b26c03c1` 为 512 B，另含逐源 Ready 观测。
+`072162acc8091eacebc7081e7332d9e5f0fbdb29` 为 384 B 加每目标 128 B；
+`29637e1ede7603d8071837ef9b5969e3b26c03c1` 起为 512 B，另含逐源 Ready 观测。
+当前对照 `57665ca` 为每正式轮对齐，优化版 `c9ff990` 保持 512 B 并扩充至 16 项诊断。
 每个候选的 Host 和设备端均已同步重编，格式不能混用。
 每次验证须记录实际运行的候选；文档提交本身不构成新一轮 NPU 验证。
 
@@ -490,7 +554,22 @@ Ready、Free、各核完成信号、CEnd、无 Abort；跨 rank 退休后才复�
 
 ## 性能口径、结果与日志
 
-最新 `.61/.62` 的 `29637e1`：普通版 P50 **334.851 us**、平均 **372.57948 us**、
+本轮 `.61/.62` / each：先 `57665ca`，后 `c9ff990`，全部 16 rank 和三阶段通过。
+普通版 P50 **257.529 → 214.406 us**，平均 **257.414 → 214.607 us**，P95
+**258.933 → 216.027 us**，最大 **259.314 → 218.763 us**；P50 耗时下降
+**16.74%**、约 **1.20×** 加速。Trace P50 **270.311 → 266.387 us**，改善 1.45%。
+两种模式均按相同显式参数采样，各保留 50 个逐轮 16 rank 最大值，只读复算一致。
+
+rank 3 的每 Send AIV 非空 MTE 排空 **12 → 3 次**、排空累计 **28.098 → 6.601 us**；
+优化版记录 **96 条数据 WQE / 3 次门铃**，pending 峰值 **6 → 8**。Trace 中 Stop
+累计 **51.396 → 66.665 us**，Reduce 阶段 **49.200 → 51.287 us**；不能据这些
+观测断言所有优化项各自加速。Trace 与普通版的 P50 间距扩大，不能把 Trace 当作
+未插桩基线或将差值全归为纯打点开销。详细结果见
+[数值证据](results/combine-ep16-bs256-6162-57665ca-c9ff990-each-20261221.json)、
+[性能图](results/combine-ep16-bs256-6162-57665ca-c9ff990-each-performance.svg)和
+[rank 3 Trace 图](results/combine-ep16-bs256-6162-57665ca-c9ff990-each-profiling.svg)。
+
+历史 once 模式 `.61/.62` 的 `29637e1`：普通版 P50 **334.851 us**、平均 **372.57948 us**、
 P95 **630.613 us**、最大 **869.927 us**；Trace P50 **348.7395 us**。两种模式
 各保留 50 个逐轮 16 rank 最大值，全部 16 rank 和三阶段校验通过，无本任务残留。
 相对上一轮 463.7125 us 的 P50 观察下降 27.79%，但机器组合、显式预热和时钟协议

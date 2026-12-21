@@ -304,7 +304,7 @@ epoch 编号对齐。P50 相比同机上一版观察下降 28.79%，最大值更
 原始路径和口径见[本轮数值证据](../../docs/testing/results/combine-ep16-bs256-5961-072162a-20261220.json)
 及[时间线和本地完成里程碑](../../docs/testing/results/combine-ep16-bs256-5961-072162a-stage-timeline.svg)。
 
-最新 `29637e1ede7603d8071837ef9b5969e3b26c03c1` 已在 `.61/.62` 同步重编
+历史 once 模式 `29637e1ede7603d8071837ef9b5969e3b26c03c1` 已在 `.61/.62` 同步重编
 普通版/Trace 的 Host、设备端和时钟算子，并通过相同 Shape 的 EP16 三阶段测试。
 普通版显式使用 `--iterations 60 --warmup 10 --clock-align 1`，Trace 使用
 `--iterations 53 --warmup 3 --clock-align 1`，两者各保留 50 个逐轮 16 rank
@@ -329,3 +329,31 @@ Runtime/OS/设备队列内部原因。Host 时间只能在同一主机比较，�
 [本轮验证记录](../../docs/specs/megamoe-pooled/05-combine-validation.md#29637e1-ep16-with-explicit-warmup-and-one-time-clock-alignment-pass-2026-12-20)、
 [数值证据](../../docs/testing/results/combine-ep16-bs256-6162-29637e1-20261220.json)和
 [Host / 校正设备时间线](../../docs/testing/results/combine-ep16-bs256-6162-29637e1-clock-timeline.svg)。
+
+2026-12-21 已按 **`57665ca` → `c9ff990`** 在同一 `.61/.62` 完成逐轮对齐对比，
+两版 Host/device 均重新编译，正确性、普通版和 Trace 全部 16 rank 通过，无本任务残留。
+普通版使用 `--iterations 60 --warmup 10 --clock-align 1 --clock-align-mode each`；
+Trace 使用 `--iterations 53 --warmup 3 --clock-align 1 --clock-align-mode each`。
+各保留 50 个逐轮 16 rank 最大耗时，全部每卡 50 次校准和 Trace 的 50 条
+`COMBINE_START` 校验通过。统计排除两个时钟算子，不含校准及定时等待。
+
+| 模式 / 版本 | P50 (us) | 平均 (us) | P95 (us) | 最大 (us) |
+|---|---:|---:|---:|---:|
+| 普通版 / 57665ca | 257.529 | 257.414 | 258.933 | 259.314 |
+| 普通版 / c9ff990 | 214.406 | 214.607 | 216.027 | 218.763 |
+| Trace / 57665ca | 270.311 | 270.308 | 272.229 | 272.716 |
+| Trace / c9ff990 | 266.387 | 266.774 | 269.551 | 271.391 |
+
+普通版 P50 下降 **16.74%**，约 **1.20×** 加速；Trace P50 下降 1.45%。
+Trace 中 rank 3 每 Send AIV 非空 MTE 排空 12 → 3 次，累计 28.098 → 6.601 us；
+优化版为 96 条数据 WQE / 3 次门铃、3 次 window 排空，pending 峰值 6 → 8。
+优化版按默认 32 条 WQE 构建；本轮未测 64 条的 NPU 性能。
+
+两版均核对全部 13568 条 AIV 记录，保留 12800 条。记录仍为 512 B，但优化版
+诊断字段从 7 扩展到 16，需同步新 Host/device 和离线解析器。逐轮模型入口偏差
+中位为 0.125 / 0.103 us，而每卡校准误差半宽最大约 3.1 us，不能宣称物理亚微秒
+同步精度。两版在同机独立窗口顺序运行，没有交错 A/B 或单项消融；Trace 与普通版
+的差值不是纯打点开销。详见
+[本轮验证记录](../../docs/specs/megamoe-pooled/05-combine-validation.md#57665ca-versus-c9ff990-ep16-with-per-epoch-clock-alignment-pass-2026-12-21)、
+[数值证据](../../docs/testing/results/combine-ep16-bs256-6162-57665ca-c9ff990-each-20261221.json)和
+[Trace 对比图](../../docs/testing/results/combine-ep16-bs256-6162-57665ca-c9ff990-each-profiling.svg)。

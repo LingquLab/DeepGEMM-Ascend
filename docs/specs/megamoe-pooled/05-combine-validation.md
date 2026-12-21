@@ -2,7 +2,7 @@
 
 ## 2026-12-21 S4-A、C9、C10、N2 和 D6
 
-基于 `254f1ed`。本地执行 `run_combine.sh` 和 `run_combine_distributed.sh` 的 CPU 与 ASan/UBSan 回归，默认批量 32。覆盖 TileXR `f7508411` WRITE 和 4 B Ready 编码、SQ 短批及回绕、CQ 满后重试、有界收尾和错误注入、RankReady 顺序及背压、轻量阶段记录校验。普通、轻量和完整模式使用测试替身做 C++ 语法检查。当前机器没有 CANN 和 NPU，A5 编译、设备正确性与性能仍待实测。以下结果只适用于各自历史提交。
+基于 `254f1ed`。本地执行 `run_combine.sh` 和 `run_combine_distributed.sh` 的 CPU 与 ASan/UBSan 回归，默认批量 32。覆盖 TileXR `f7508411` WRITE 和 4 B Ready 编码、SQ 短批及回绕、CQ 满后重试、有界收尾和错误注入、RankReady 顺序及背压、轻量阶段记录校验。普通、轻量和完整模式使用测试替身做 C++ 语法检查。实现时蓝区没有 CANN 和 NPU；随后准确提交 `00d682d` 已在 `.61/.62` 完成两端 Host/device 重编和指定短测。普通版 20 次正式样本 P50 为 **231.411 us**，轻量版 10 次为 **238.2805 us**，全部 16 rank 逐轮校验通过，详见[本轮实测](#00d682d-ep16-plain-and-light-trace-pass-2026-12-21)。各节结果只适用于其标注的提交和配置。
 
 复测参数见[日常 EP16 短测](../../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#日常-ep16-短测)。
 
@@ -1475,3 +1475,164 @@ implementation from `702dcb06fafd6b95d4447b4bff4e28b8e4de7556`.
 Saved-only comparison used `0e4f25765e5db8305ee6ee77d0f07706df1d3a26`, entry
 `combine_each_comparison.py`, task
 `combine-each-57665ca-c9ff990-comparison-20261221`, iteration 1; it launched no NPU.
+
+### 00d682d EP16 plain and light Trace: PASS (2026-12-21)
+
+The exact candidate is `00d682d6f8579b20da13a8fd7ec59e7458772df3` on
+`codex/megamoe-pooled-combine`. The requested plain and light runs both passed
+on the previous POD3 pair, `.61` (ranks 0–7) and `.62` (ranks 8–15).
+The fixture remains EP16, BS256 **per rank** (4096 global tokens), H5120,
+TopK6, BF16, sixteen AIVs (eight Send / eight Reduce), WQE32, Shared=0 and
+RMS off. This run did not repeat old versions, full Trace, WQE64 or other
+resource configurations. No production code was changed for measurement.
+
+Both hosts received a fresh LF snapshot at
+`/home/cyj/DeepGEMM-Ascend-combine-00d682d6f857-6162-light-lf`, with separate
+plain and light Host/device builds. Corresponding hashes match across hosts:
+
+| Mode | Device ELF bytes / SHA256 | Native Host bytes / SHA256 |
+|---|---|---|
+| Plain | 126192 / `1c717521004c964700ee87347e7b5f30b388d514e363e20628c291c5c9ba575c` | 147896 / `bfcb32d95f248646bba25b0b2a20e8d884bbfec8fdf5d418f6586c969989651b` |
+| Light | 130840 / `90ebfa9214724305b8d0adbe2122ae49663f1df3218c99b4460b28073e8b7a36` | 148688 / `9bab72e98e7415854f2dd12cd682903c8c02a2dc0f50a5f590b53f2367b45156` |
+
+The environment remains Ascend950DT / aarch64, CANN 9.2.0 and the installed
+TileXR SDK at `/home/cyj/combine32-compare/install`. The library SHA256 is
+`ce5567f8e3d117a7b443095f49a37917ebcc0450d4ceb094c0afed3b6619104b`
+on both hosts; its source revision is not established. No dependencies were
+installed. Blue CPU protocol and distributed-launcher checks passed on the
+exact candidate archive at WQE32. Parser/controller checks exercised exact
+kernel filtering, malformed light records, stage ordering, coverage, time
+scale, changing per-epoch models and the two requested sample counts.
+
+#### Requested sampling and correctness
+
+Both modes explicitly use `--clock-align 1 --clock-align-mode each`.
+The normal build uses `.build/pooled_combine`; `COMBINE_TRACE=light` uses
+`.build/pooled_combine_light` and its matching native Host. The existing
+msprof wrapper and collection settings are retained:
+
+| Mode | Iterations / warmup | Exact msprof entry | Profiler settings | Formal samples |
+|---|---|---|---|---:|
+| Plain | `30 / 10` | `pooled_combine_snapshot` | task-time on, ai-core off, aicpu off | 20 epoch maxima / 320 rank samples |
+| Light | `13 / 3` | `pooled_combine_snapshot_light` | task-time on, ai-core on, PipeUtilization, aicpu off | 10 epoch maxima / 160 rank samples |
+
+The parser excludes clock tasks and matches the exact entry name, so plain
+selection cannot include `_light` or `_trace`. Warmup is passed to the native
+launcher and removed from official samples. Every warmup and formal round
+retains the native snapshot correctness checks; no separate correctness
+phase was added. Both nodes passed all their ranks: 240 checked rank-rounds
+per node for plain and 104 per node for light, totaling 480 and 208.
+All launcher exit codes are zero, with no cleanup errors or owned ranks
+remaining. Preparation observed busy devices but launched no NPU; each
+sampling phase subsequently required all sixteen devices idle before launch.
+
+#### Official task durations
+
+The statistic is the maximum exact named Combine msprof Task Duration over
+sixteen ranks in each formal epoch. Calibration tasks and deadline waits
+are excluded. This measures the named kernel, rather than collective wall
+time including Host setup, alignment and validation. P95 uses nearest rank;
+standard deviation is population standard deviation.
+
+| Mode | Samples | Minimum (us) | Mean (us) | P50 (us) | P95 (us) | Maximum (us) | Stddev (us) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Plain | 20 | 229.243 | 231.2982 | 231.411 | 232.047 | 232.492 | 0.715846 |
+| Light | 10 | 236.941 | 239.1625 | 238.2805 | 248.219 | 248.219 | 3.104861 |
+
+Light P50 exceeds plain by **6.8695 us / 2.9685%**; the mean gap is
+7.8643 us / 3.4001%. These are separate sampling windows with different
+binaries and profiler settings, so the gaps are not isolated observer costs.
+With only ten formal light samples, nearest-rank P95 equals the maximum.
+That maximum is epoch 11, rank 12 (248.219 us); the next two are epoch 10,
+rank 0 (239.650 us), and epoch 8, rank 2 (238.927 us). This short run does
+not establish a long-tail distribution.
+
+The historical `c9ff990` plain P50 is 214.406 us from fifty samples on the
+same pair/Shape/each/WQE32. The current plain P50 is **17.005 us / 7.9312%
+higher**. The old version was not rerun, and separate windows with different
+sample counts do not establish a current controlled regression comparison
+or identify which optimization caused the difference.
+
+![00d682d plain and light task durations](../../testing/results/combine-ep16-bs256-6162-00d682d-light-performance.svg)
+
+#### Light stages and coverage
+
+Light uses a 128 B record per AIV, or **2048 B per rank per epoch**, without
+the full Trace target stamps or Ready observation matrix. All 3328 records
+(13 epochs × 16 ranks × 16 AIVs) passed identity, stage-order, coverage and
+role checks; 2560 records remain after three warmups. Each Send AIV reports
+192 rows and each Reduce AIV 32 tokens. The nine timestamp fields are
+`entry`, `initialized`, `first_send`, `data_done`, `notify_done`,
+`first_reduce`, `reduce_done`, `c_end`, `exit`. CEnd belongs to worker 0.
+
+The largest rank median is rank 6 in plain and rank 3 in light; this is
+distinct from the critical rank of each epoch. Rank 3's light stage means
+use ten epochs, with 160 correlated AIV records for initialization and 80
+per Send or Reduce role:
+
+| Rank-3 interval | Mean (us) | P50 (us) | P95 (us) |
+|---|---:|---:|---:|
+| Entry → initialized, all AIVs | 9.9323 | 9.7155 | 15.527 |
+| Send initialized → DataDone | 142.0091 | 141.7345 | 145.111 |
+| DataDone → NotifyDone | 15.0943 | 15.373 | 18.313 |
+| Send NotifyDone → exit | 61.5817 | 61.762 | 64.957 |
+| Reduce initialized → first reduce | 169.6529 | 169.9065 | 170.895 |
+| First reduce → ReduceDone | 49.3445 | 49.406 | 50.079 |
+| ReduceDone → exit | 10.0925 | 10.040 | 12.187 |
+
+Send data includes work before the first Send call. The Reduce gate includes
+progress and Ready waiting; the active interval includes prefetch and
+reduction scheduling. Light provides no per-call timers, CQ/Stop attribution
+or Ready-source observations, so these intervals cannot identify an isolated
+network or stopping cost. Different workers overlap; their intervals and
+pipeline activity must not be added as exclusive kernel costs.
+
+The representative near-median rank-3 epoch is 7, with official task duration
+236.112 us. Its figure shows all sixteen AIVs using the earliest rank-local
+AIV entry as origin, which differs from msprof task start. Median AIV-span /
+official-duration ratios per rank range from 0.994326 to 0.995153, consistent
+with the 1000 ticks/us scale check. Rank-3 pipeline means are 32.9109 us
+MTE2, 31.8541 us MTE3, 8.7061 us vector and 223.9518 us scalar. Scalar
+activity includes polling and does not imply that scalar arithmetic is the
+exclusive bottleneck.
+
+![00d682d representative sixteen-AIV light stages](../../testing/results/combine-ep16-bs256-6162-00d682d-light-stages.svg)
+
+#### Per-epoch clock checks
+
+Plain has twenty accepted calibrations per rank, epochs 11–30, totaling
+320 models. Light has ten per rank, epochs 4–13, totaling 160 models.
+Each light epoch uses its own offsets; all ten merged entry results match
+native `COMBINE_START` exactly. Maximum calibration error halfwidth is
+3.082 us plain / 3.105 us light; maximum model-reported release skew is
+0.001 us in both. Light entry skew has median 0.101 us, P95 / maximum
+0.177 us, and mean 0.1211 us. These corrected model estimates are not an
+independent physical sub-microsecond synchronization guarantee.
+
+#### Evidence and artifacts
+
+The [selected numeric evidence](../../testing/results/combine-ep16-bs256-6162-00d682d-light-20261221.json)
+records exact candidate/script identities, build hashes, options, statistics,
+rank medians, selected light stages and the representative lanes. It is
+reconstructed from the bounded returned summaries, not a raw profiler export
+or a separate Blue recomputation of individual rank samples. Full node
+profiles and samples remain in the Green summary and on the originating hosts.
+
+Both hosts retain raw profiler/CSV and native rank logs under
+`/home/cyj/combine-6162-00d682d-bs256-light-114521f36b5b/{baseline,light}/`.
+The node log directories are recorded in the numeric evidence. Green saves
+`combine-6162-00d682d-light-{prepared,availability,performance-summary}.json`.
+Master is `.61`, domain 0; ports are 29922 plain / 29923 light.
+
+Preparation used CrossZoneScript `bbbfd17ad4e4b0fe7295b20d51f8990f2d307400`,
+entry `combine_00d682d_light_prepare.py`, task
+`combine-6162-00d682d-light-prepare-20261221`, iteration 1, result
+`green-9da7347268e047e893baca6ac638024f`. Sampling used the full dependency
+snapshot [`429425283bf5d9a594ada7c056a597b6b0af8ba0`](https://github.com/LingquLab/CrossZoneScript/tree/429425283bf5d9a594ada7c056a597b6b0af8ba0),
+entry `combine_00d682d_light_wait_profile.py`, task
+`combine-6162-00d682d-light-profile-20261221`, iteration 1, result
+`green-2060bb97b75c44a0abb6b1ff61eeffe0`. Both executions exited zero.
+Recovery should read these saved receipts and completed summaries before
+launching anything again. This is a C-only Mock Dispatch/GMM fixture;
+concurrent GMM, dynamic refill, other Shapes, Shared/RMS and injected failure
+paths remain outside this NPU result.

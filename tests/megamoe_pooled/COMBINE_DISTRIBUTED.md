@@ -188,6 +188,24 @@ P50 为 1623.321 us，平均 1656.684 us，P95 为 1907.205 us。独立正确性
 
 D6 每 AIV 使用 128 B，Host 输出 `COMBINE_TRACE_LIGHT` 和原有 `COMBINE_START`。每条 JSON 包含 rank、epoch、worker、send_rows、reduce_tokens 和下文相同顺序的 9 个 ticks。轻量版省略逐行、Stop、CQ 计时及逐源 Ready 矩阵。每个正式 epoch 每卡有一条 COMBINE_CLOCK，按本轮模型换算。完整诊断保留给定位具体问题。
 
+2026-12-21，准确提交 `00d682d6f8579b20da13a8fd7ec59e7458772df3` 已按该短测在
+`.61/.62` 通过，两端普通 / 轻量版 Host/device 分别重编、对应产物哈希一致。
+全部预热和正式轮次均执行原生正确性校验，两版均无本任务残留。
+
+| 模式 | 正式样本数 | P50 (us) | 平均 (us) | P95 (us) | 最大 (us) |
+|---|---:|---:|---:|---:|---:|
+| 普通版 | 20 | 231.411 | 231.2982 | 232.047 | 232.492 |
+| 轻量版 | 10 | 238.2805 | 239.1625 | 248.219 | 248.219 |
+
+均为逐轮 16 rank 最大 msprof 耗时，排除时钟任务和校准/放行等待。
+轻量版 P50 高 2.97%；采样窗口、二进制和 profiler 配置不同，差值不是纯打点开销。
+10 个样本的 nearest-rank P95 等于最大值。普通 / 轻量版分别有 320 / 160 个
+正式时钟模型，10 条轻量 COMBINE_START 全部一致；校正入口偏差不代表物理同步精度。
+轻量记录共校验 3328 条，正式保留 2560 条，每 Send AIV 192 行、每 Reduce AIV 32 token。
+本轮只测 WQE32 普通与轻量两项，详见
+[本轮验证记录](../../docs/specs/megamoe-pooled/05-combine-validation.md#00d682d-ep16-plain-and-light-trace-pass-2026-12-21)及
+[数值证据](../../docs/testing/results/combine-ep16-bs256-6162-00d682d-light-20261221.json)。
+
 ## 可选阶段诊断构建
 
 `COMBINE_TRACE=1` 构建独立的 `pooled_combine_snapshot_trace` 入口和匹配 Host，

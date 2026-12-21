@@ -1,5 +1,14 @@
 # Combine v2 implementation and validation
 
+## V4 基线上的组合补测（2026-12-21）
+
+准确提交 `378ec1bc55bc253fca10970147e1fc6cdd053d17` 已在 `.61/.62` 完成
+V4/V8/V9/V7 普通版测试，保持 R3=1、M2=0、WQE32、逐轮对齐，每组预热
+10 次、正式 20 次。V7 最快，P50 **188.9135 us**，较 V4 **190.6035 us**
+低 **0.89%**；V8 为 **189.557 us（−0.55%）**，V9 为 **191.923 us（+0.69%）**。
+全部接受组的 16 rank 校验通过，首次采集均被接受，周期监控未观测到额外进程。
+详见[完整实测](#378ec1b-v4-v8-v9-v7-f1-combinations-pass-2026-12-21)。
+
 ## F1、S6、B4 开发验证（2026-12-21）
 
 基于 `489e02b` 开发，准确提交 `a5b9d33a4d068cff40920be199aa730ca5fa0210`
@@ -2113,3 +2122,137 @@ V7 D6 正式 epoch 4–13、每卡 10 个模型，共 160 个，并逐轮核对�
 派发前四项候选 Python 测试通过，操作脚本及两端所有候选生成程序、嵌套 worker
 均通过语法及配置/动态端口核查。此前开发阶段的 CPU/sanitizer 结果见页首，
 这次目标编译和性能结论归属本节准确候选及硬件回执。
+
+### 378ec1b V4-V8-V9-V7 F1 combinations: PASS (2026-12-21)
+
+准确候选为 `378ec1bc55bc253fca10970147e1fc6cdd053d17`，分支
+`codex/megamoe-pooled-combine`。本提交新增 V8/V9 的测试配置及端口范围校验，
+内核实现沿用 `a5b9d33`。最终测试机器为 `.61/.62`，仅构建并测量
+V4/V8/V9/V7 普通版，四组全部通过。每组在实际性能任务 iteration 2 内的
+第 1 次采集被接受，无受干扰性能尝试、清理错误或本任务残留。
+
+#### 配置、环境与构建
+
+固定 EP16、每 rank BS256（全局 4096 token）、H5120、TopK6、BF16、16 AIV
+（8 Send + 8 Reduce）、Shared=0、RMS 关闭、R3=1、M2=0、WQE32，
+`--clock-align 1 --clock-align-mode each`。master 为 `7.248.102.61`，domain 0。
+
+| 版本 | F1 | S6 | B4 | 端口 |
+|---|---:|---:|---:|---:|
+| V4，新基线 | 1 | 0 | 0 | 29934 |
+| V8 | 1 | 1 | 0 | 29938 |
+| V9 | 1 | 0 | 1 | 29939 |
+| V7 | 1 | 1 | 1 | 29937 |
+
+两端均为 Linux aarch64、Ascend950DT，CANN 为 `/usr/local/Ascend/cann-9.2.0`，
+TileXR 为 `/home/cyj/combine32-compare/install`。库 `lib64/libtile-comm.so`
+SHA256 仍为 `ce5567f8e3d117a7b443095f49a37917ebcc0450d4ceb094c0afed3b6619104b`。
+未安装依赖，未记录 SDK 源码 commit。准确 LF 快照部署到两端：
+`/home/cyj/DeepGEMM-Ascend-combine-378ec1bc55bc-6162-f1-combinations-lf`。
+
+原生 `build --variants v4 v8 v9 v7` 仅生成这四套产物，全部六个编译开关在
+manifest 及 `COMBINE_BUILD` 中核对，对应 Host/device 哈希在两端一致。
+`combine.o` 的 V4/V8/V9/V7 大小分别为 125992 / 130088 / 130272 / 130272 B，
+Host 均为 147896 B。完整 SHA256、目录及开关见
+[选取的数值证据](../../testing/results/combine-ep16-bs256-6162-378ec1b-f1-combinations-20261221.json)。
+
+#### 空闲门禁与进程观测
+
+构建核查时两端均 busy。性能入口每组前等待两端设备 0–7 全部 idle，才并发
+调用原生未修改的 `run_phase`。busy 时在有界请求内继续等待，indeterminate
+不启动；运行期间周期查询 `npu-smi proc-mem`，以 worker 祖先关系辨别归属。
+额外 PID 或未知观测会使该尝试的性能作废；本轮未触发此情况。
+
+| 组 | `.61/.62` 轮询数 | 设备观测总数 | 最大实际轮询间隔（秒） |
+|---|---|---:|---:|
+| V4 | 38 / 38 | 608 | 1.327484 |
+| V8 | 25 / 25 | 400 | 1.238043 |
+| V9 | 27 / 26 | 424 | 1.281902 |
+| V7 | 28 / 26 | 432 | 1.581083 |
+
+合计 **1864 次设备观测**，额外 PID、未知观测和监控错误均为 0，两端每组均
+观测到设备 0–7 的本任务进程。监控线程均已结束。周期观测不代表独占资源，
+无法排除采样间隙的竞争。
+
+全部 16 rank 的逐轮及最终 PASS 通过，每组含预热的 480 rank-round，合计
+**1920 rank-round**。正式每组 320 个 rank task，共 **1280 个**；两端均
+正常退出、无清理错误、无本任务残留。Return/poison、Y/guard 及协议完成和
+退休状态由原生 Runner 每轮校验。
+
+#### 普通版结果与组合差异
+
+每组 `iterations=30,warmup=10`，精确筛选 `pooled_combine_snapshot` 的
+msprof `Task Duration(us)`，先取同一正式 epoch 的 16 rank 最大值，再汇总
+20 轮的 P50、Mean 和 nearest-rank P95；标准差为总体标准差。时钟采样、放行
+算子及校准等待不在该指标中，它不是跨卡同步 collective 的物理 wall time。
+
+| 版本 | P50（us） | Mean（us） | P95（us） | Max（us） | 标准差（us） | P50 相对 V4 |
+|---|---:|---:|---:|---:|---:|---:|
+| V4 / F1 | 190.6035 | 190.81905 | 191.998 | 192.992 | 0.75571 | 0% |
+| V8 / F1+S6 | 189.557 | 189.40505 | 190.440 | 190.696 | 0.73112 | −0.5490% |
+| V9 / F1+B4 | 191.923 | 192.1712 | 194.273 | 194.470 | 1.11507 | +0.6923% |
+| **V7 / 三项组合** | **188.9135** | **188.95715** | **190.051** | **190.128** | **0.62812** | **−0.8867%** |
+
+原生 `summary ... --baseline v4` 与蓝区对返回的 80 个逐轮最大值复算一致。
+V7 的 P50 比 V4 少 **1.6900 us**，Mean 低 **0.9757%**，P95 低 **1.0141%**。
+组合对照如下，正值为耗时增加；每行百分比以该行起始版本为分母：
+
+| 加入的开关 / 比较 | P50 差值（us） | P50 变化 | Mean 变化 | P95 变化 |
+|---|---:|---:|---:|---:|
+| S6 加到 F1：V4 → V8 | −1.0465 | −0.5490% | −0.7410% | −0.8115% |
+| B4 加到 F1：V4 → V9 | +1.3195 | +0.6923% | +0.7086% | +1.1849% |
+| S6 加到 F1+B4：V9 → V7 | −3.0095 | −1.5681% | −1.6725% | −2.1732% |
+| B4 加到 F1+S6：V8 → V7 | −0.6435 | −0.3395% | −0.2365% | −0.2043% |
+
+本轮 V7 仍最快，但比 V8 仅低 **0.34%**。在 F1 基础上，S6 对应小幅下降，
+B4 对应上升；B4 在已有 F1+S6 时则对应小幅下降。各开关的组合差异不能按
+单项结果简单相加，也不足以孤立归因于某个硬件机制。每组仅一个顺序窗口，
+未交错、随机化或独立重复；这些小幅差异尚不建立稳定收益。本轮不补测 Trace，
+也不把历史 V1/V5/V6 的数值混入 V4 基线的百分比。
+
+![378ec1b F1 combination performance](../../testing/results/combine-ep16-bs256-6162-378ec1b-f1-combinations-performance.svg)
+
+每组正式 epoch 11–30、每卡 20 个校准模型，共 320 个，四组合计 1280。
+V4/V8/V9/V7 的校准半宽最大值分别为 3.112 / 3.105 / 2.852 / 3.099 us，
+模型 release skew 最大值均为 0.001 us。模型估计包含校准误差和提交/轮询影响，
+没有独立测量物理时钟精度，不能宣称物理亚微秒同步保证。
+
+#### 回执、取消记录及日志
+
+普通版有效 run 为 `combine-6162-f1_combinations-clean-3657768284df`。
+最初性能任务 iteration 1 因机器选择变更被取消。随后只读退出核查显示旧 run
+`combine-6162-f1_combinations-clean-646c691633ee` 处于 PRELAUNCH，
+`npu_launched=false`、无完成组，且两端无匹配原生进程或阶段 worker。
+因此该取消请求没有性能样本；它与 iteration 2 内四组均接受 attempt 1 是不同层级。
+最终仍按用户指示在 `.61/.62` 测试，没有在 `.57/.58` 部署或启动任务。
+
+| 操作 | Task / iteration | RESULT event |
+|---|---|---|
+| 四组构建 | `combine-6162-378ec1b-f1-combinations-prepare-20261221` / 1 | `green-4507ff4ddaf14f15827bc4e46e0eb725` |
+| 取消的性能请求 | `combine-6162-378ec1b-f1-combinations-profile-20261221` / 1 | `green-49980d11d853450da4fcc4d8900d762b` |
+| 只读退出核查 | `combine-6162-378ec1b-f1-stop-check-20261221` / 1 | `green-d5eea076fd4a4e288cf16bc7c6ae6222` |
+| 接受的性能请求 | `combine-6162-378ec1b-f1-combinations-profile-20261221` / 2 | `green-0efc5b8abe684ecc972eff46b9291a68` |
+
+构建及接受的采集固定操作包
+[`a07149c50d0a9a3574f509f155f86899531d55be`](https://github.com/LingquLab/CrossZoneScript/tree/a07149c50d0a9a3574f509f155f86899531d55be)，
+入口分别为 `combine_f1_combinations_variants_prepare.py`、
+`combine_f1_combinations_variants_clean.py`；退出核查使用
+[`7059e2f10adf57f2cbaa940e8bb106434fa249b1`](https://github.com/LingquLab/CrossZoneScript/tree/7059e2f10adf57f2cbaa940e8bb106434fa249b1)
+的 `combine_6162_f1_stop_status.py`。三个完成操作均 exit 0、Direct PASS，
+无 AI review；取消回执为 CANCELLED / exit 1。
+
+原生 rank 日志、`launch.json`、CSV 与 node JSON 在快照的
+`.build/pooled_combine/variants/clean-<run>-<variant>-a1-node<n>/` 下。
+外层回执与进程观测在 `/home/cyj/<run>/<variant>-attempt1-node<n>/`，
+`.61` 的 `/home/cyj/<run>/native-summary/` 保存原生汇总输入和输出。
+[JSON 数值证据](../../testing/results/combine-ep16-bs256-6162-378ec1b-f1-combinations-20261221.json)
+保存精确路径、哈希、80 个返回的最大值、组合差值及进程观测。它由返回汇总中
+选取的数值重建，不是原始 CSV 导出；原始 per-rank CSV 在绿区经控制器核验。
+
+绿区保存 `combine-6162-f1_combinations-variants-prepared.json`、
+`combine-6162-f1_combinations-variants-clean-summary.json` 和
+`combine-6162-f1-combinations-stop-status.json`。实机任务均已结束，恢复时读取
+保存回执，不为取回输出重复 NPU 工作。派发前六项 Python 测试、两端四组
+30/10/each dry-run，以及生成的远端程序、嵌套 worker、busy→idle 等待及
+indeterminate 拒绝检查均通过。内核代码未随测试配置变更，未重复 CPU/sanitizer
+全套回归；本节目标编译及硬件回执属于准确提交 `378ec1b`。

@@ -208,6 +208,28 @@ python3 "$tool" summary /path/to/node0.json /path/to/node1.json
 python3 "$tool" run "$NODE_RANK" "$MASTER_ADDR" --light v2
 ```
 
+2026-12-21，准确提交 `a1c7be3d7a24a87c08a838880aad4ff231809bf0` 已在 `.61/.62`
+完成四组实测，每组正式 20 次，全部 16 rank 逐轮校验通过。接受样本的结果如下：
+
+| 配置 | P50 (us) | Mean (us) | P95 (us) | P50 相对 V0 |
+|---|---:|---:|---:|---:|
+| V0 | 214.590 | 214.7295 | 217.207 | 0% |
+| V1 | 195.052 | 195.41735 | 197.159 | −9.10% |
+| V2 | 213.1455 | 213.5392 | 216.001 | −0.67% |
+| V3 | 221.5285 | 221.47975 | 223.959 | +3.23% |
+
+本轮最快为 **V1**，以 `--light v1` 构建并补测，正式 10 次 P50 **197.4255 us**、
+Mean **197.6018 us**、P95 / Max **199.664 us**。轻量记录共校验 3328 条，保留 2560 条。
+轻量 P50 高 1.22%，包含二进制、采样窗口和 profiler 配置差异，不能单独解释为打点开销。
+
+统一 CLI 本身不检测并发任务。本轮操作层逐组等待两端空闲，调用未修改的 `run_phase`
+并观测 NPU PID；出现额外进程或未知状态即作废该组，等待空闲后重测。首轮受干扰批次
+整批排除，重测中 V0 和轻量版各自第一次尝试也因额外 PID 被排除。最终接受样本均无
+观测到的额外 PID 或未知状态，无本任务残留；周期采样不等于资源独占。
+详细配置、产物、进程观测和适用范围见
+[验证记录](../../docs/specs/megamoe-pooled/05-combine-validation.md#a1c7be3-v0-v3-and-fastest-v1-light-pass-2026-12-21)与
+[数值证据](../../docs/testing/results/combine-ep16-bs256-6162-a1c7be3-variants-20261221.json)。
+
 ## 日常 EP16 短测
 
 两端重新构建，使用相同端口和互异的 `--node-rank`。固定 `--nnodes 2 --tokens 256 --topk 6 --hidden 5120 --aivs 16 --clock-align 1 --clock-align-mode each`，默认 32 条 WQE。普通版每轮都校验输出及协议。只统计对应入口的 msprof Task Duration，按 epoch 取 16 卡最大值，比较 P50 和均值。

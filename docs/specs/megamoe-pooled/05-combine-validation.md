@@ -1,20 +1,22 @@
 # Combine v2 implementation and validation
 
-## V0 至 V3 单项对照准备
+## V0 至 V3 单项对照验证
 
 [统一测试入口](../../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#v0-到-v3-统一对照)在同一源码快照上分别构建基线、R3、M2 和 WQE64。V2 和 V3 均关闭 R3，V3 复用现有的 64 条 WQE 配置。普通版和 D6 分开构建。
 
 - 四组配置通过本地 CPU、ASan/UBSan、公共 ABI 和 TileXR `f7508411` 队列回归。分布式用例、启动器、候选配置、CSV 过滤和逐轮最大值汇总测试通过。
 - 四组的普通、轻量和完整入口以 C++ 测试替身检查 Host 和设备语法。替身下普通版设备预处理结果与相应基线核对，V0 对应 `86482e8`，V1 对应 `00dabe7`，V2 仅有两处读取策略变化，V3 对应 `86482e8` 的 WQE64 构建。
-- 已用编译器和 msprof 替身回放批量构建、两端各 8 个进程、采集汇总和单组 D6。当前机器没有 CANN 或 NPU，真实设备编译、msprof 采集和性能待验证。CPU 结果无法评价缓存策略的性能。
+- 已用编译器和 msprof 替身回放批量构建、两端各 8 个进程、采集汇总和单组 D6。实现时蓝区没有 CANN 或 NPU，CPU 结果无法评价缓存策略的性能。
+
+准确提交 `a1c7be3d7a24a87c08a838880aad4ff231809bf0` 随后已在 `.61/.62` 完成四套 Host/device 重编和逐组进程观测下的 EP16 测试。V1 最快：P50 **195.052 us**，较 V0 的 **214.590 us** 低 **9.10%**；V2 为 **213.1455 us**，V3 为 **221.5285 us**。最快 V1 的 D6 P50 为 **197.4255 us**。全部接受样本的 16 rank 校验通过；首轮受干扰批次、V0 和 D6 各自第一次受干扰尝试均已排除。详见[本轮实测](#a1c7be3-v0-v3-and-fastest-v1-light-pass-2026-12-21)。
 
 ## R3 等待 RankReady 时提前解析 ReturnMap
 
-以 `86482e8` 为对照，只修改专用 Reduce 核的路由解析时机。保留 8+8 默认分工、WQE32、D6 和原有通信协议。R3 不需要额外编译开关。
+以 `86482e8` 为对照，只修改专用 Reduce 核的路由解析时机。保留 8+8 默认分工、WQE32、D6 和原有通信协议。原始 R3 版本默认启用；当前统一对照通过 `COMBINE_R3` 独立控制。
 
 - 在 WQE32 下，用 `run_combine.sh` 和 `run_combine_distributed.sh` 执行 CPU、ASan/UBSan 回归，公共 ABI、TileXR `f7508411` 编码、多机启动器和时钟回放均通过。强制 Q=1024 的 CPU 分片回退通过。普通、轻量和完整快照入口通过 C++ 替身语法检查。
 - 单 rank、BS256、H5120、TopK6、BF16、16 AIV 的 CPU 回放延迟 GDone。每个 Reduce 核在等待期间读取 32 个 Expect，按稀疏掩码读取 160 或 192 个有效编号，归约后读取次数不变。双 rank 回放检查延迟 RouteReady、通知立即到齐、仅缓存 4 项及缓存满后按需解析。补测非法编号及轮询之间的 PeerAbort，确认未发起数据预取或发布 ReduceDone。
-- 当前机器没有 CANN 和 NPU，尚无 R3 设备结果。实机以相同配置对比 `86482e8` 与 R3 的[普通版 EP16 短测](../../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#日常-ep16-短测)。D6 的首个 Reduce 打点仍在第一次数据预取前，等待区间包含提前解析映射的工作。
+- 实现时蓝区没有 CANN 和 NPU；随后同提交 `a1c7be3` 的 V0/V1 开关对照已完成，见[本轮结果](#a1c7be3-v0-v3-and-fastest-v1-light-pass-2026-12-21)。D6 的首个 Reduce 打点仍在第一次数据预取前，等待区间包含提前解析映射的工作。
 
 ## 恢复 `c9ff990` 生产代码，保留 D6
 
@@ -22,7 +24,7 @@
 
 WQE32 的本地 CPU、ASan/UBSan、公共 ABI、TileXR `f7508411` 编码及多机启动器回归通过，覆盖 SQ 背压提交、4 B Ready 和 CQ 满后重试。使用 C++ 测试替身检查了普通版、轻量版和完整版的 Host 与设备入口语法，普通版设备入口的预处理结果与 `c9ff990` 一致。
 
-当前环境没有 CANN 和 NPU，恢复后的版本尚未在 A5 实测。下一批候选测试可用普通版做同批对照，沿用[日常 EP16 短测](../../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#日常-ep16-短测)。下方 `214.406 μs` 和 `231.411 μs` 分别属于历史版本 `c9ff990` 和 `00d682d`。
+恢复实现时蓝区没有 CANN 和 NPU。随后 `a1c7be3` 的 V0 已作为同批对照实测，设备 ELF 哈希与 `c9ff990` 相同，P50 为 **214.590 us**；该结果归属于 `a1c7be3` 的 V0 配置。下方 `214.406 μs` 和 `231.411 μs` 分别属于历史版本 `c9ff990` 和 `00d682d`。
 
 ## 2026-12-21 S4-A、C9、C10、N2 和 D6
 
@@ -1660,3 +1662,242 @@ Recovery should read these saved receipts and completed summaries before
 launching anything again. This is a C-only Mock Dispatch/GMM fixture;
 concurrent GMM, dynamic refill, other Shapes, Shared/RMS and injected failure
 paths remain outside this NPU result.
+
+### a1c7be3 V0-V3 and fastest V1 light: PASS (2026-12-21)
+
+The measured candidate is exactly `a1c7be3d7a24a87c08a838880aad4ff231809bf0`
+on `codex/megamoe-pooled-combine`. All four plain configurations and the
+fastest configuration's light Trace passed on `.61` (ranks 0–7) and `.62`
+(ranks 8–15). **V1 is the measured winner: 195.052 us P50 versus V0's
+214.590 us, a 9.1048% reduction / 1.10017x speedup.** The conclusions below
+use only accepted attempts after the reported process conflict was addressed.
+
+#### Builds and fixed workload
+
+Both hosts received the same full LF snapshot at
+`/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf` and ran the
+candidate's unified `run_combine_variants.py build`. That command builds all
+four distinct Host/device pairs and records their switches and hashes.
+There was no Git revision switching between variants. EP16, **BS256 per rank**
+(4096 global tokens), H5120, TopK6, BF16, sixteen AIVs (eight Send / eight
+Reduce), Shared=0 and RMS off were fixed throughout:
+
+| Variant | R3 | M2 | WQE batch | Plain port |
+|---|---:|---:|---:|---:|
+| V0 / baseline | 0 | 0 | 32 | 29930 |
+| V1 / early ReturnMap parsing | 1 | 0 | 32 | 29931 |
+| V2 / row-read cache policy | 0 | 1 | 32 | 29932 |
+| V3 / larger WQE batch | 0 | 0 | 64 | 29933 |
+
+The environment remained Ascend950DT / aarch64, CANN 9.2.0 and the installed
+TileXR SDK at `/home/cyj/combine32-compare/install`. Both library hashes are
+`ce5567f8e3d117a7b443095f49a37917ebcc0450d4ceb094c0afed3b6619104b`;
+the SDK source commit is not established by this hash. No dependencies were
+installed. Corresponding artifacts match on both hosts:
+
+| Build | Device ELF bytes / SHA256 | Native Host bytes / SHA256 |
+|---|---|---|
+| V0 | 125960 / `f0c9110147a3e07471e87e66468e792e5475e5622ab28674c58a83a0252031f2` | 147896 / `cd2d42136faece9cb898c0cce3a3af7cc2d67bd21b93ccf9114fbeb2a9366480` |
+| V1 | 125992 / `7c9213b6f9fc135ca089b92fcdfcaab693c6135fa6669366ecb3c9f30087937d` | 147896 / `ca02b1dca89ecf2b86b9933f8d84242a75f2c02088547f658e9b3b0980bdd0b6` |
+| V2 | 125960 / `819861ddb182d06f718686a90c5b7e03e65df54250768a32c71a42b29cc2fd45` | 147896 / `615e9297b022fbe6fa826865079bfc562e90fd63ee6b4d215a0cfdd49e0ae95e` |
+| V3 | 125960 / `697c978f885025e2bcf95f181f556e8af516048014f9947327ba10880352a2a7` | 147896 / `571362331f8be913d6288bfc0575a402f8c841d43556cbfbb0a2d5fd022d391e` |
+| V1 light | 126560 / `338227bc6a7266ec17158ee059612b057fe847f84d412224a87d1721af1e5924` | 148688 / `786069827aa77d40096f5da9c2a3a1d0cd0faeeb8dc35024ffa22976ba899193` |
+
+Plain build directories are `.build/pooled_combine/variants/v0` through `v3`;
+the winning light build is `variants/v1_light`. V0's device ELF hash matches
+the historical `c9ff990` kernel, consistent with restoring that baseline.
+Its Host includes the new build contract and switch logging. This observation
+does not substitute for testing another historical commit.
+
+#### Process-conflict exclusion and accepted attempts
+
+The initial unified batch `combine-6162-a1c7be3-variants-bc89a357de99` passed
+native correctness, but the user reported a process conflict. Its entire
+performance comparison was excluded. The accepted replacement run is
+`combine-6162-a1c7be3-clean-8862a41efb88`.
+
+The unified CLI does not reserve devices or detect other jobs. For the
+replacement, the operational wrapper waits for all sixteen devices idle
+before **each variant**, then invokes the candidate's unchanged `run_phase`
+with its original Shape, switches, iteration counts and profiler settings.
+During each worker it queries local devices 0–7 and identifies owned NPU PIDs
+by ancestry to that phase worker. Extra PIDs, unknown observations or monitor
+errors invalidate the whole attempt. Only an accepted attempt contributes
+samples; retries wait for idle again. Correctness or cleanup failures stop
+dependent work.
+
+Replacement V0 attempt 1 observed eight additional PIDs on each host and was
+excluded despite passing native correctness. After waiting, V0 attempt 2
+passed the observation gate. V1 light attempt 1 likewise observed sixteen
+additional PIDs per host during its wrapper interval, which includes automatic
+build and sampling; it was excluded and repeated after waiting.
+
+| Accepted phase | Attempt | Polls on .61 / .62 | Additional PIDs | Unknown device observations |
+|---|---:|---:|---:|---:|
+| V0 plain | 2 | 34 / 34 | 0 | 0 |
+| V1 plain | 1 | 26 / 27 | 0 | 0 |
+| V2 plain | 1 | 24 / 25 | 0 | 0 |
+| V3 plain | 1 | 27 / 27 | 0 | 0 |
+| V1 light | 2 | 48 / 49 | 0 | 0 |
+
+Accepted plain attempts contain 1792 device observations; accepted light has
+776, totaling **2568**. Each host observed its owned processes on every local
+device, all monitor threads stopped, and there were no monitor errors.
+The loop waits one second between probes; actual maximum accepted poll gap
+was 1.32414 seconds including query time. This is periodic evidence, not
+an exclusive reservation or proof that no short job ran between samples.
+The original and rejected attempts remain saved and are not pooled into the
+accepted statistics.
+
+#### Plain comparison
+
+Each variant uses `--iterations 30 --warmup 10 --clock-align 1
+--clock-align-mode each`. msprof has task-time on, ai-core off and aicpu off.
+The exact entry is `pooled_combine_snapshot`; clock tasks and other Combine
+entry names are excluded. The metric takes the maximum named Task Duration
+over sixteen ranks in each formal epoch, then computes P50, Mean and P95.
+Calibration tasks, deadline waits and Host validation are excluded, so this
+is not collective wall time. P95 is nearest rank and standard deviation is
+population standard deviation.
+
+| Variant | Formal epochs | Minimum (us) | Mean (us) | P50 (us) | P95 (us) | Maximum (us) | Stddev (us) | P50 vs V0 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| V0 | 20 | 213.279 | 214.7295 | 214.590 | 217.207 | 217.667 | 1.099812 | 0% |
+| V1 | 20 | 193.844 | 195.41735 | 195.052 | 197.159 | 197.663 | 0.979361 | −9.1048% |
+| V2 | 20 | 212.343 | 213.5392 | 213.1455 | 216.001 | 216.067 | 1.165010 | −0.6731% |
+| V3 | 20 | 219.010 | 221.47975 | 221.5285 | 223.959 | 224.225 | 1.558140 | +3.2334% |
+
+The unmodified native `summary` CLI received only the two nodes' accepted
+phase reports. Independent recomputation agrees with its P50, Mean, P95,
+relative P50 changes and `fastest=v1`. Blue additionally recomputed all eighty
+returned epoch maxima. The original per-rank CSV remains in Green; the Blue
+check does not claim to rebuild epoch maxima from all raw rank records.
+
+V1 reduces P50 by **19.538 us**, Mean by **8.9937%** and P95 by **9.2299%**
+versus V0. V2's P50 changes by −1.4445 us / −0.6731%, a small shift in this
+single ordered comparison that does not establish stable benefit. V3's P50
+is 6.9385 us / 3.2334% higher than V0. The measured choice for this workload
+is V1, `(R3,M2,WQE)=(1,0,32)`. Combinations of the switches were not tested.
+There is one accepted window per variant, rather than randomized/interleaved
+A/B or a repeated stability study.
+
+![a1c7be3 accepted V0-V3 performance](../../testing/results/combine-ep16-bs256-6162-a1c7be3-variants-performance.svg)
+
+All warmup and formal rounds retain native snapshot verification. Each
+accepted plain phase checks 480 rank-rounds and retains 320 formal rank
+samples; all four total 1920 checked rank-rounds / 1280 formal rank samples.
+Every rank's native build marker matches its R3, M2, WQE and trace-size
+contract. Both launchers passed with zero exit codes, no cleanup errors and
+no owned ranks remaining in every accepted phase.
+
+#### Fastest V1 light Trace
+
+Only V1 received light Trace. The unchanged unified `run ... --light v1`
+command automatically builds the matching D6 Host/device pair, then runs
+13 iterations with three warmups and ten formal epochs on port 29934.
+Clock alignment remains `each`; msprof additionally enables ai-core and
+PipeUtilization. Process observation and invalid-attempt retry remain active.
+
+| V1 mode | Formal epochs | Minimum (us) | Mean (us) | P50 (us) | P95 (us) | Maximum (us) | Stddev (us) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Plain | 20 | 193.844 | 195.41735 | 195.052 | 197.159 | 197.663 | 0.979361 |
+| Light | 10 | 196.034 | 197.6018 | 197.4255 | 199.664 | 199.664 | 1.055843 |
+
+Blue recomputed these ten returned light epoch maxima as well. Light P50 is
+**2.3735 us / 1.21685%** higher than plain. Different binaries, profiler
+settings and windows contribute to this gap; it is not isolated observer
+overhead. At ten samples, nearest-rank P95 equals the maximum: epoch 13,
+rank 2, 199.664 us. Each accepted light node passed all eight ranks and 104
+rank-rounds with no cleanup errors or owned ranks remaining.
+
+D6 is 128 B per AIV / 2048 B per rank per epoch. All 3328 records passed
+identity, event-order, role, row/token coverage and time-scale checks;
+2560 formal records remain after warmup. Each Send AIV reports 192 rows,
+and each Reduce AIV 32 tokens. Light has nine stage timestamps and no
+per-call timers, CQ/Stop attribution or Ready-source matrix.
+
+The largest light rank median belongs to rank 5. Its stage intervals use ten
+epochs, 160 correlated AIV records for initialization and 80 per Send/Reduce
+role; these are not 80 independent kernel executions:
+
+| Rank-5 interval | Mean (us) | P50 (us) | P95 (us) |
+|---|---:|---:|---:|
+| Entry → initialized, all AIVs | 9.6967 | 9.5485 | 15.039 |
+| Send initialized → DataDone | 126.3108 | 126.098 | 129.375 |
+| DataDone → NotifyDone | 15.0583 | 15.2525 | 18.545 |
+| Send NotifyDone → exit | 37.6182 | 37.634 | 40.952 |
+| Reduce initialized → first reduce | 152.3687 | 152.433 | 153.303 |
+| First reduce → ReduceDone | 26.6091 | 26.539 | 27.287 |
+| ReduceDone → exit | 10.0528 | 10.2105 | 12.091 |
+
+R3's early map preparation runs inside the gate interval before the first
+prefetch timestamp. Reduce active includes prefetch and later scheduling,
+not just vector computation. Rank-5 vector pipeline time averages 8.7043 us;
+MTE2 is 31.152 us, MTE3 36.2762 us and scalar 181.5623 us. Pipeline activity
+and worker intervals overlap and must not be added as exclusive costs.
+Only V1 light was measured, so this is not a V0/V1 stage ablation or an
+isolated explanation of the full R3 speedup.
+
+The representative rank-5 epoch is 11, official task duration 195.706 us.
+Its figure uses the earliest rank-local AIV entry as origin, separately from
+msprof task start. Median AIV-span / official-duration ratios per rank range
+from 0.993658 to 0.994296, consistent with 1000 ticks/us.
+
+![a1c7be3 V1 representative light stages](../../testing/results/combine-ep16-bs256-6162-a1c7be3-variants-v1-light-stages.svg)
+
+#### Clock evidence and scope
+
+Each accepted plain phase validates twenty calibrations per card, epochs
+11–30, totaling 320 models; the four phases total 1280. Accepted V1 light
+validates ten per card, epochs 4–13, totaling 160. All ten merged light
+entry results match native `COMBINE_START` exactly. Maximum calibration
+halfwidths are 3.104 / 3.105 / 3.109 / 2.845 us for V0–V3 and 3.093 us for
+V1 light. Maximum model-reported release skew is 0.001 us in all phases.
+Light entry skew has median 0.090 us, mean 0.1006 us and P95 / maximum
+0.162 us. These model-corrected estimates are not independent physical
+sub-microsecond synchronization accuracy.
+
+The results cover this C-only Mock Dispatch/GMM fixture, Shape and resource
+configuration. Concurrent GMM, dynamic refill, other Shapes, Shared/RMS and
+injected failure paths are outside this NPU result. No full Trace was run.
+The independent variant switches and WQE64 configuration are tested here;
+untested combinations cannot be inferred from their separate measurements.
+
+#### Evidence, logs and replay identity
+
+The [selected numeric evidence](../../testing/results/combine-ep16-bs256-6162-a1c7be3-variants-20261221.json)
+contains exact candidate, script and result identities, artifact hashes,
+accepted/discarded attempts, ninety returned epoch maxima, derived statistics,
+monitor counts, clock evidence and representative light lanes. It is selected
+numeric evidence reconstructed from returned summaries, not a raw CSV export.
+The two figures are standalone SVGs generated from these numbers.
+
+Each host retains native rank logs, `launch.json` and profiler CSV under
+its snapshot's `.build/pooled_combine/variants/`. The evidence JSON records
+all accepted run roots and exact node log directories. Wrapper receipts and
+PID observations remain under `/home/cyj/combine-6162-a1c7be3-clean-8862a41efb88/`
+and the corresponding `-light-attempt1` / `-light-attempt2` roots. The original
+unmonitored `bc89a357de99` run remains available but excluded. The accepted
+native summary inputs and output are under the replacement run's
+`native-summary/` on `.61`. Master is `.61`, domain 0, ports 29930–29934.
+
+Green saves `combine-6162-a1c7be3-variants-prepared.json`,
+`combine-6162-a1c7be3-variants-clean-summary.json`,
+`combine-6162-a1c7be3-excluded-runs.json` and
+`combine-6162-a1c7be3-fastest-light-summary.json`. Read completed receipts
+before recovery; do not repeat completed NPU work to recover output.
+
+| Operation | CrossZoneScript pin / entry | Task / iteration | Result |
+|---|---|---|---|
+| Four-pair build | `90044c883b112bf0ae8de9f1c4102d0aab6221be` / `combine_a1c7be3_variants_prepare.py` | `combine-6162-a1c7be3-variants-prepare-20261221` / 1 | `green-75752c15a79c47eab03645d826f905f3` |
+| Accepted plain retest | `20891cb197383e719de2d045f9a0caccc35c147c` / `combine_a1c7be3_variants_clean.py` | `combine-6162-a1c7be3-variants-clean-profile-20261221` / 1 | `green-7fca85d863ff431e99652bc31e0f4ac2` |
+| Fastest light | `e1133cb3de1d4b5491eaf2eeb1518604ada37772` / `combine_a1c7be3_fastest_light.py` | `combine-6162-a1c7be3-v1-light-20261221` / 1 | `green-6566532b5f544a089ff728c5e70cc783` |
+
+All three operations exited zero. The complete operational package is pinned
+at [`e1133cb3de1d4b5491eaf2eeb1518604ada37772`](https://github.com/LingquLab/CrossZoneScript/tree/e1133cb3de1d4b5491eaf2eeb1518604ada37772).
+Before dispatch, exact-archive Blue CPU protocol and distributed checks passed
+for all four switch sets; the candidate's variant unit tests and operational
+fixture checks covered switch isolation, sample filtering, epoch-max-first
+summary, changing clock models, malformed light records and foreign-PID
+invalidation/retry. Those checks establish controller behavior; the hardware
+receipts above establish the measured candidate's bounded device result.

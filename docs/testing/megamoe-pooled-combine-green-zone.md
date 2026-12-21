@@ -1,14 +1,29 @@
 # Pooled Combine 绿区连接与 EP16 测试交接
 
-更新于 2026-12-21。准确候选 `00d682d` 已沿用 `.61/.62` 完成普通版和轻量版
-Host/device 重编，固定 EP16、BS256、H5120、TopK6、BF16、16 AIV、WQE32 和
-逐轮时钟同步。普通版正式 20 次 P50 **231.411 us**，轻量版正式 10 次 P50
-**238.2805 us**。两版全部 16 rank 逐轮校验通过、正常退出且无本任务残留。
-本轮未重跑旧版、完整 Trace、WQE64 或其他资源配置。
+更新于 2026-12-21。准确候选 `a1c7be3` 已沿用 `.61/.62` 完成 V0～V3 四套
+Host/device 构建和逐轮对齐测试。各组正式 20 次，V1 最快：P50 **195.052 us**，
+较 V0 的 **214.590 us** 低 **9.10%**。最快 V1 的轻量 Trace 正式 10 次，P50
+**197.4255 us**。全部接受样本的 16 rank 校验通过，正常退出且无本任务残留。
+受干扰的首轮批次、V0 第一次尝试和轻量版第一次尝试均已排除；性能结论只使用接受样本。
 新一轮仍须核对最新 RESULT、保存回执和
 占用状态，不从历史成功推断设备仍空闲或新任务已经结束。
 
-## 当前短测入口
+## 当前 V0 到 V3 对照
+
+固定 EP16、BS256/rank、H5120、TopK6、BF16、16 AIV、逐轮时钟同步。
+同一提交内分别使用 `(R3,M2,WQE)=(0,0,32)、(1,0,32)、(0,1,32)、(0,0,64)`。
+两端各执行一次 `python3 tests/megamoe_pooled/run_combine_variants.py build`，生成四套产物。
+普通版每组 `30/10`，最快版本以 `--light v1` 自动编译对应 D6，使用 `13/3`。
+完整命令与参数见[统一 Runner 指南](../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#v0-到-v3-统一对照)。
+
+统一 CLI 本身不提供资源独占或并发进程检测。本轮操作层每组前等待两端全部设备
+idle，再逐组调用未修改的 `run_phase`；运行期间采样设备 0–7 的进程，通过父子关系
+区分本组进程。发现额外 PID 或无法判定的观测则整组作废，等待空闲后重试该组。
+原生 `summary` CLI 仅接收各组接受的两端报告，结果与独立复算一致。
+采样是周期观测，不代表独占资源；详细结果与限制见
+[本轮验证](../specs/megamoe-pooled/05-combine-validation.md#a1c7be3-v0-v3-and-fastest-v1-light-pass-2026-12-21)。
+
+## 单版本短测入口
 
 固定 EP16、BS256、H5120、TopK6、BF16、16 AIV 和 32 条 WQE，`--clock-align-mode each`。普通版使用 `--iterations 30 --warmup 10`，逐轮正确性校验，统计 20 轮最大 rank 耗时的 P50 和均值。对照 `c9ff990` 历史 P50 为 214.406 μs。
 
@@ -36,8 +51,8 @@ Host/device 重编，固定 EP16、BS256、H5120、TopK6、BF16、16 AIV、WQE32
    AscendC 时使用最新 LingquLab AscendC 技能，运行失败时使用 `ascendc-runtime-debug`。
 2. 让绿区 Bridge 绑定**当前 HAPI 会话**，等该会话收到真实 OPEN。
 3. 取得下文已成功运行的操作脚本包，并发布到当前会话 UUID 同名分支。
-4. 当前 `00d682d` 短测使用下文 plain/light 专用入口和匹配分析器。
-   分别核对每卡 20 / 10 次校准；轻量记录为 128 B，不能使用历史完整 Trace 分析器。
+4. 当前 `a1c7be3` 使用下文四版本构建、带进程观测的逐组重测和最快版本轻量入口。
+   各普通组每卡 20 次校准，轻量版每卡 10 次。轻量记录为 128 B，不能使用完整 Trace 分析器。
    旧 `30734fb` 基线才使用
    `combine_ep16_perf_preflight.py`、`combine_ep16_perf.py`。
    通用新提交正确性入口为 `combine_ep16_correctness.py`。
@@ -81,7 +96,7 @@ ssh -T -p 8120 -i "$task_ssh_key" -o IdentitiesOnly=yes \
   'ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 root@7.248.102.61 true'
 ```
 
-历史环境核查覆盖 POD3 `.57`–`.64`；当前 `00d682d` 按要求沿用 `.61/.62`，仅核查并测试该对机器。
+历史环境核查覆盖 POD3 `.57`–`.64`；当前 `a1c7be3` 按要求沿用 `.61/.62`，仅核查并测试该对机器。
 其他节点的环境核查不能代替本轮源码部署和 NPU 测试结果。
 已部署的 `.61`–`.64` 没有 Git。
 `/home/cyj/TileXR` 是源码目录，不能代替已安装 SDK。已核对节点的
@@ -118,7 +133,12 @@ bash /c/Users/c00838614/.codex/plugins/cache/lingqulab/cross-zone-development/1.
 ## 操作脚本包与固定版本
 
 脚本在 [LingquLab/CrossZoneScript](https://github.com/LingquLab/CrossZoneScript)，
-当前 `00d682d` 完整操作包为
+当前 `a1c7be3` 完整操作包为
+[`e1133cb3de1d4b5491eaf2eeb1518604ada37772`](https://github.com/LingquLab/CrossZoneScript/tree/e1133cb3de1d4b5491eaf2eeb1518604ada37772)。
+准备 pin 为 `90044c883b112bf0ae8de9f1c4102d0aab6221be`，接受的普通版重测 pin 为
+`20891cb197383e719de2d045f9a0caccc35c147c`。首轮未加期间观测的批次已排除，
+不可把其 PASS 作为本轮性能结论。操作入口固定此次候选、run 与排除记录，恢复时先读保存汇总。
+历史 `00d682d` 完整操作包为
 [`429425283bf5d9a594ada7c056a597b6b0af8ba0`](https://github.com/LingquLab/CrossZoneScript/tree/429425283bf5d9a594ada7c056a597b6b0af8ba0)，
 准备 pin 为 `bbbfd17ad4e4b0fe7295b20d51f8990f2d307400`。固定候选、模式、参数及依赖，
 不是任意版本的通用入口。历史 `57665ca` / `c9ff990` 完整快照为
@@ -140,6 +160,12 @@ bash /c/Users/c00838614/.codex/plugins/cache/lingqulab/cross-zone-development/1.
 
 | 文件 | 用途 / 注意事项 |
 |---|---|
+| `combine_a1c7be3_variants_prepare.py` | 固定 `.61/.62`、准确候选，调用统一 build，核对四套开关与两端产物哈希 |
+| `combine_a1c7be3_variants_clean.py` | 每组重新等待空闲；调用原 run_phase，作废并重试出现额外 PID 或未知观测的组，仅汇总接受样本 |
+| `combine_a1c7be3_conflict_watch.py` | 只读观测设备 0–7，以本组父子进程关系识别 PID；保留轮询间隔与未知状态 |
+| `combine_a1c7be3_variants_collect.py` | 校验原生构建开关、每轮 PASS、官方样本、时钟模型与单组日志 |
+| `combine_a1c7be3_variants_profile.py` | 首轮批次已排除；当前重测仅复用其中的原生 summary CLI 辅助函数 |
+| `combine_a1c7be3_fastest_light.py` / `combine_a1c7be3_light_collect.py` | 绑定接受的普通版汇总及最快版本，自动构建 D6；同样观测冲突并作废重试 |
 | `combine_00d682d_light_prepare.py` | 固定 `.61/.62` 和准确 `00d682d`，仅重编 plain/light 两模式 Host/device，核对 WQE32、128 B 及两端哈希 |
 | `combine_00d682d_light_wait_profile.py` / `combine_00d682d_light_profile.py` | 有界空闲等待；仅运行普通版 30/10、轻量版 13/3，原生逐轮校验 |
 | `combine_00d682d_light_analyze.py` | 精确入口名筛选，校验 128 B 轻量阶段、行/token 覆盖和时间尺度 |
@@ -503,8 +529,9 @@ idle 则停止，不抢占其他任务。节点 0 在 `.62`，节点 1 在 `.63`
 `072162acc8091eacebc7081e7332d9e5f0fbdb29` 为 384 B 加每目标 128 B；
 `29637e1ede7603d8071837ef9b5969e3b26c03c1` 起为 512 B，另含逐源 Ready 观测。
 历史对照 `57665ca` 为每正式轮对齐，优化版 `c9ff990` 保持 512 B 并扩充至 16 项诊断。
-当前 `00d682d` 本轮只测普通和轻量版；轻量记录为 128 B，每 rank 每轮共 2048 B，
+历史 `00d682d` 只测普通和轻量版；轻量记录为 128 B，每 rank 每轮共 2048 B，
 不分配完整 Trace 的 Ready 时间戳和观测矩阵。
+当前 `a1c7be3` 测四个普通配置及最快 V1 的轻量版；记录格式保持 128 B。
 每个候选的 Host 和设备端均已同步重编，格式不能混用。
 每次验证须记录实际运行的候选；文档提交本身不构成新一轮 NPU 验证。
 
@@ -570,7 +597,39 @@ Ready、Free、各核完成信号、CEnd、无 Abort；跨 rank 退休后才复�
 
 ## 性能口径、结果与日志
 
-本轮 `00d682d` / `.61/.62` / each / WQE32 的普通版 30/10 和轻量版 13/3 均通过。
+本轮 `a1c7be3` 的有效结果如下，单位 us，均为正式 epoch 内 16 rank 最大耗时：
+
+| 配置 | P50 | Mean | P95 | P50 相对 V0 |
+|---|---:|---:|---:|---:|
+| V0 / R3=0、M2=0、WQE32 | 214.590 | 214.7295 | 217.207 | 0% |
+| V1 / R3=1、M2=0、WQE32 | 195.052 | 195.41735 | 197.159 | −9.10% |
+| V2 / R3=0、M2=1、WQE32 | 213.1455 | 213.5392 | 216.001 | −0.67% |
+| V3 / R3=0、M2=0、WQE64 | 221.5285 | 221.47975 | 223.959 | +3.23% |
+
+V1 是本轮最快配置，约 1.10017× 加速。V2 变化较小，本轮单次顺序对照不能证明稳定收益。
+最快 V1 的轻量版 P50 **197.4255 us**、Mean **197.6018 us**、P95 / Max **199.664 us**，
+较同版普通 P50 高 1.22%；二进制和 profiler 设置不同，差值不是纯打点开销。
+10 个样本的 nearest-rank P95 等于最大值。详见
+[验证记录](../specs/megamoe-pooled/05-combine-validation.md#a1c7be3-v0-v3-and-fastest-v1-light-pass-2026-12-21)、
+[数值证据](results/combine-ep16-bs256-6162-a1c7be3-variants-20261221.json)、
+[性能图](results/combine-ep16-bs256-6162-a1c7be3-variants-performance.svg)和
+[V1 阶段图](results/combine-ep16-bs256-6162-a1c7be3-variants-v1-light-stages.svg)。
+
+接受的普通版 run 为 `combine-6162-a1c7be3-clean-8862a41efb88`，V0 接受第 2 次，
+其他三组接受第 1 次；轻量版接受第 2 次。普通版 1792 次设备观测、轻量版 776 次，
+均无额外 PID 或未知状态，所有设备均观测到本组进程，实际最大轮询间隔小于 1.325 秒。
+首轮 `bc89a357de99` 整批按用户报告排除；重测 V0 第一次和轻量版第一次分别观测到
+每端 8 / 16 个额外 PID，均已作废并等待后重测。
+
+准确源码目录为 `/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf`，
+实际 rank 日志 / CSV 位于其 `.build/pooled_combine/variants/` 下，接受的各组路径见 JSON。
+外层回执和进程观测位于 `/home/cyj/combine-6162-a1c7be3-clean-8862a41efb88/`
+及其 `-light-attempt1` / `-light-attempt2` 目录。绿区保留
+`combine-6162-a1c7be3-variants-{prepared,clean-summary}.json`、
+`combine-6162-a1c7be3-excluded-runs.json` 和 `combine-6162-a1c7be3-fastest-light-summary.json`。
+本轮测试已完成，恢复时先读取这些汇总和回执。Master 为 `.61`、domain 0，端口 29930–29934。
+
+历史 `00d682d` / `.61/.62` / each / WQE32 的普通版 30/10 和轻量版 13/3 均通过。
 普通版正式 20 个逐轮最大值：P50 **231.411 us**、平均 **231.2982 us**、P95
 **232.047 us**、最大 **232.492 us**；轻量版正式 10 个：P50 **238.2805 us**、
 平均 **239.1625 us**、P95 / 最大 **248.219 us**。轻量版 P50 相差 **+6.8695 us / 2.97%**，

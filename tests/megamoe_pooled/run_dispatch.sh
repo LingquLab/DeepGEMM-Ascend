@@ -6,7 +6,7 @@ cd "$ROOT_DIR"
 
 echo "=== 1. Header self-contained syntax checks ==="
 for h in constants.hpp types.hpp layout.hpp sync.hpp entry.hpp common.hpp \
-         dispatch/trace.hpp dispatch/config.hpp dispatch/engine.hpp dispatch/transport.hpp dispatch/dispatch.hpp; do
+         dispatch/channel_policy.hpp dispatch/trace.hpp dispatch/config.hpp dispatch/engine.hpp dispatch/transport.hpp dispatch/dispatch.hpp; do
   printf 'Checking %s ...\n' "$h"
   printf '#include <deep_gemm/megamoe_pooled/%s>\n' "$h" | \
     g++ -std=c++20 -O2 -Wall -Wextra -Werror -Ideep_gemm/include -x c++ -fsyntax-only -

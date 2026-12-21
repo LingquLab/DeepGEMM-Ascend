@@ -2,7 +2,7 @@
 
 在 `codex/megamoe-pooled-dispatch` 分支的仓库根目录执行。**带 TileXR 头文件编译一次，即可用同一个 `dispatch_snapshot.o` 测单卡、MTE 和 URMA。** 多卡 Host 通过 `--backend` 选择后端。仅测 MTE 时可以省略 TileXR 依赖，见下文。
 
-本轮已在 WSL x86_64、CANN 9.2.3 下完成 `dav-3510` 编译、链接和 [Host 回归](01-dispatch-validation.md)。A5 集群历史环境为 CANN 9.3.0.P257，本轮尚待实机复测。对照组用 `72a314d`，两组使用相同 CANN、TileXR、编译选项和运行参数。
+先在 Linux 或 WSL 运行 `bash tests/megamoe_pooled/run_dispatch.sh`，核对 [Host 回归与验收范围](01-dispatch-validation.md)。A5 集群历史环境为 CANN 9.3.0.P257。保留 `7eac99e` 的固定模式结果作为历史参考。对 Auto 的直接对照应使用同一提交编译的固定模式，保持拓扑、编译参数、路由和计时口径一致。
 
 ## 1. 编译
 
@@ -17,7 +17,7 @@ test -f "$TILEXR_INSTALL/include/tilexr/comm/udma/device/api.h"
 export CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts
 bisheng -O2 --npu-arch=dav-3510 --cce-aicore-only -std=c++20 \
   -mllvm -enable-hiipu-vf-loop-unroll -mllvm -cce-aicore-dcpreload-args=false \
-  -Wno-deprecated-declarations -Ideep_gemm/include \
+  -Wno-deprecated-declarations -Ideep_gemm/include -I"$ASCEND_HOME_PATH/include" \
   -I"$ASCEND_HOME_PATH/$(uname -m)-linux/asc/include/adv_api" \
   -I"$TILEXR_INSTALL/include" \
   -c tests/megamoe_pooled/dispatch_snapshot.asc -o /tmp/dispatch_snapshot.rel.o
@@ -25,8 +25,8 @@ ld.lld -m aicorelinux -Ttext 0 --no-mmap-output-file \
   /tmp/dispatch_snapshot.rel.o -o /tmp/dispatch_snapshot.o
 
 lib="$ASCEND_HOME_PATH/lib64"
-comm=(-lhccl)
-if [[ ! -f "$lib/libhccl.so" ]]; then comm=(-lhcomm -lc_sec); fi
+comm=(-lhcomm -lc_sec)
+if [[ -f "$lib/libhccl.so" ]]; then comm=(-lhccl "${comm[@]}"); fi
 for runner in dispatch_snapshot_host dispatch_multirank_host; do
   g++ -std=c++20 -O2 -pthread -Ideep_gemm/include -I"$ASCEND_HOME_PATH/include" \
     "tests/megamoe_pooled/$runner.cpp" -L"$lib" -Wl,-rpath,"$lib" \
@@ -50,23 +50,51 @@ python3 deep_gemm/mega/dispatch_pooled_trace.py /tmp/dispatch_t256_nd8.bin \
 
 先确认 `--verify` 全部通过，包括 `B=1` 槽位复用。计时参数顺序为 `device_id N_D T P E F warmup iters [trace_prefix]`。可用 `--sweep "$dev"` 扫描内置形状。Host 在计时后单独采集 trace，比较性能时分开记录冷、热 L2。
 
-## 3. 多卡正确性和计时
+## 3. EP64 单独验证和计时
 
-每卡启动一个进程，由启动器提供 `MASTER_ADDR`、`MASTER_PORT`、`WORLD_SIZE`、`RANK` 和 `LOCAL_RANK`。`LOCAL_RANK` 在这里是本进程可见的设备编号。所有 rank 使用相同的后端和参数，每轮只运行下面一个 `run_dispatch_case` 调用，上一轮全部退出再切换。示例使用 `N_D=8` 和 `Tmax=256`，复测时可将 `ND` 改为 12 或 16。
+8 机各 8 卡，rank 在机内连续编号。启动器每卡启动一个进程，提供 `MASTER_ADDR`、`MASTER_PORT`、`WORLD_SIZE=64`、`RANK`、`LOCAL_RANK` 及 TileXR 通信环境。所有 rank 选择相同的 `MODE`、`PHASE` 和 `DOMAIN`。每次只启动一组，全部退出后再启动下一组，使用独立的 TileXR domain。每轮记录提交、CANN、驱动、TileXR 版本、拓扑和端口分配。
+
+| MODE | 机内 / 跨机 | 预期 |
+| --- | --- | --- |
+| `mixed` | MTE / URMA | 全程混合 |
+| `full` | URMA / URMA | 全程全 URMA，补测 16 核 T=1024 |
+| `auto` | 随本轮 BS 选择 / URMA | BS<512 混合，BS≥512 全 URMA |
+| `mte` | MTE / MTE | 独立纯写对照 |
+
+### 3.1 每卡执行命令
+
+先设置 `PHASE=trace` 做校验和打点，再设置 `PHASE=msprof` 测无追踪内核。下列示例默认使用 16 个 D AIV、Tmax=1024、E=384、P=6、H=5120、I=2304、F=1。为每次启动设置新的 `RUN_DIR`，避免写入旧结果。
 
 ```bash
-run_dispatch_case() {
-  /tmp/dispatch_multirank_host /tmp/dispatch_snapshot.o \
-    "$MASTER_ADDR" "$MASTER_PORT" "$WORLD_SIZE" "$RANK" "$LOCAL_RANK" \
-    "${ND:-8}" 256 --clock-align 1 --clock-align-lead-us 50000 "$@"
-}
-run_dispatch_case --backend mte
-# run_dispatch_case --backend urma --intra-node mte --tilexr-prefix "$TILEXR_INSTALL" --tilexr-domain 40
-# run_dispatch_case --backend urma --intra-node urma --tilexr-prefix "$TILEXR_INSTALL" --tilexr-domain 41
+set -eu
+: "${MODE:?mixed/full/auto/mte}" "${PHASE:?trace/msprof}" "${RUN_DIR:?set output path}"
+out="$RUN_DIR/$MODE/$PHASE/rank$RANK"
+mkdir -p "$out"
+case "$MODE" in
+  mixed) args=(--backend urma --intra-node mte) ;;
+  full)  args=(--backend urma --intra-node urma) ;;
+  auto)  args=(--backend urma --intra-node auto --urma-min-bs 512) ;;
+  mte)   args=(--backend mte) ;;
+  *) exit 2 ;;
+esac
+if [[ "$MODE" != mte ]]; then
+  args+=(--tilexr-prefix "$TILEXR_INSTALL" --tilexr-domain "${DOMAIN:?set domain}")
+fi
+cmd=(/tmp/dispatch_multirank_host /tmp/dispatch_snapshot.o
+     "$MASTER_ADDR" "$MASTER_PORT" "$WORLD_SIZE" "$RANK" "$LOCAL_RANK"
+     16 1024 --clock-align 1 --clock-align-lead-us 50000
+     --phase "$PHASE" --warmup 10 --iters 20
+     --t-list 32,64,128,256,320,384,448,511,512,513,1024,256 "${args[@]}")
+case "$PHASE" in
+  trace)  "${cmd[@]}" --trace-dir "$out" ;;
+  msprof) msprof --ai-core=off --task-time=l0 --output="$out" --application="${cmd[*]}" ;;
+  *) exit 2 ;;
+esac
 ```
 
-- 所有跨卡后端统一走**纯写（Push）+ 提前 Wave-0 + 消费序广度优先波次**：`--backend mte` 走 3-stage 4-row 聚合异步 `MTE2 || MTE3` 写对端 inbox，`--backend urma --intra-node mte` 为机内 MTE 写 + 跨机 TileXR URMA Fast-WQE 写，`--backend urma --intra-node urma` 为全 URMA Fast-WQE 写。
-- 先看 rank 0 的 `[MULTIRANK-VERIFY]`，三轮含末 rank 空输入，预期 `total_err=0 -> PASS`。验证拆批和混合路径需覆盖 MTE、URMA+MTE 混合与全 URMA。
-- 多卡 Host 扫描不超过 `Tmax` 的 `T=64/128/256`。记录跨 rank 最大耗时的 p50、p95、实际时钟对齐状态和偏差。校时失败会退回 TCP barrier，应分开比较。
-- 对比首批可用时间、`RecvInboxWait`、`RecvPayloadCopy` 和 SQ 背压。关注空专家、奇数尾行、跨批续发以及重复轮询。多卡程序通过只能覆盖本次输入实际触发的情况，不能证明出现过 SQ 拆批。
-- 回填 [验证报告](01-dispatch-validation.md) 时记录提交、硬件和工具链、拓扑、形状、核数、预热次数、采样次数和计时范围。历史对比见 [A5 基线与差距分析](01-dispatch-a5-gap-and-plan.md)。
+### 3.2 结果判读
+
+1. `trace` 先做独立逐字节校验。固定模式验证 64、128、1024 三轮，首轮末 rank 为空。Auto 追加 511 验证从全 URMA 切回混合。检查 `[DISPATCH-AUTO]` 及 `[MULTIRANK-VERIFY]` 的 `total_err=0 -> PASS`。随后按列表各采一轮 trace。列表中的 512 和 513 是打点样本，不能据此宣称逐字节校验。rank 0 的 JSON 按 T 命名，末次 256 会覆盖首次，比较两次请保留标准输出。
+2. `msprof` 跳过逐字节校验。每档 10 轮预热、20 轮采样。提取 64 个 rank 的 `dispatch_snapshot_kernel` Task Duration，逐档剔除预热，按启动序对齐每轮。分别记录整体 mean、逐轮最慢 rank 的 P50/P95。两次 256 分开统计。Host 日志中的 ACL Event 用于诊断。校时未开启或 missed 非零的结果单列。
+3. 用同提交固定模式对照 Auto，核对 511/512/513 边界与 1024→256 回切。结合 FirstRoutedX、DEnd、接收间隙和 SQ 背压判断收益。当前多卡入口复用输入，未提供强制冷 L2 选项。冷缓存另测并记录方法。单卡 `--cold-l2` 结果不能代替多卡冷缓存测量。
+4. 将校验、计时和异常记录分开回填 [验证报告](01-dispatch-validation.md)。均衡路由成功仅覆盖本次测试形状。上机前需单独确认极端路由下每个来源发往同一目标的总行数不超过 inbox 容量。

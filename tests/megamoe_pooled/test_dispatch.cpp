@@ -11,6 +11,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -2437,6 +2438,198 @@ void test_fast_wqe_bit_layout_and_channel_abi() {
     std::printf("[PASS] test_fast_wqe_bit_layout_and_channel_abi\n");
 }
 
+// Check EP64 address arithmetic without allocating a full workspace for each rank.
+void test_ep64_inbox_layout() {
+    ShapeConfig s{};
+    s.num_ranks = 64;
+    s.num_experts = 384;
+    s.num_shared_experts = 1;
+    s.num_topk = 6;
+    s.hidden = 5120;
+    s.intermediate_hidden = 2304;
+    s.num_block_slots = 84;
+    for (uint32_t t : {32u, 64u, 128u, 256u, 511u, 512u, 513u, 1024u}) {
+        s.num_tokens = s.num_max_tokens_per_rank = t;
+        const auto l = compute_private_layout(s, false);
+        const uint32_t cap = std::min(3072u, 6u * t);
+        CHECK(l.ok && l.src_slot_cap == cap && l.recv_slot_cap == cap);
+        CHECK(l.recv_payload_rows_per_src == cap);
+        CHECK(l.inbox_payload_off + 64ull * cap * 5120 <= l.inbox_sf_off);
+        CHECK(l.inbox_sf_off + 64ull * cap * 160 <= l.inbox_chunk_ready_off);
+        CHECK(l.inbox_chunk_ready_off + 64ull * l.max_batches_per_src * kSignalStrideBytes <=
+              l.recv_inbox_total_bytes);
+        RegionTable rt{};
+        CHECK(build_region_table(s, recommended_dispatch_private_sizes(s, false), rt));
+        CHECK(rt.d_recv_inbox.bytes >= l.recv_inbox_total_bytes);
+        // Registered buffer includes the TileXR prefix, X, SF and 64 clock mailboxes.
+        const uint64_t registered = (4ull << 20) + rt.total_bytes + uint64_t{t} * (5120 + 160) +
+                                    64u * 128u + 3u * (kRegionAlignBytes - 1u);
+        CHECK(registered <= (2ull << 30));
+    }
+    std::printf("[PASS] test_ep64_inbox_layout\n");
+}
+
+void test_ep64_auto_channels() {
+    const IntraNodePolicy policy{IntraNodePolicy::Mode::kAuto};
+    for (uint32_t rank = 0; rank < 64; ++rank) {
+        RunConfig cfg{};
+        cfg.shape.num_ranks = 64;
+        cfg.shape.rank = rank;
+        cfg.pool_map = make_pool_map(1, 16, 1, 1, 1);
+        std::vector<CommChannelDesc> mesh;
+        for (uint32_t peer = 0; peer < 64; ++peer) {
+            if (peer == rank) continue;
+            CommChannelDesc d{};
+            d.peer_rank = peer;
+            d.owner_pool = static_cast<uint32_t>(PoolId::kD);
+            d.direction = static_cast<uint32_t>(CommDirection::kDispatchInput);
+            d.backend = static_cast<uint32_t>(CommBackend::kTileXrUrma);
+            d.owner_worker_id = peer % 16;
+            d.domain_id = peer / 8 == rank / 8 ? 1 : 0;
+            d.physical_sq_id = d.physical_cq_id = d.domain_id ? peer % 8 : 64 + peer % 16;
+            d.explicit_payload_base = 1;
+            d.remote_reg_base = 0x10000000;
+            d.remote_reg_bytes = 4096;
+            d.remote_active_bytes = 2048;
+            mesh.push_back(d);
+            for (auto pool : {PoolId::kD, PoolId::kC}) {
+                CommChannelDesc abort{};
+                abort.owner_pool = static_cast<uint32_t>(pool);
+                abort.direction = static_cast<uint32_t>(CommDirection::kAbortControl);
+                abort.backend = static_cast<uint32_t>(CommBackend::kMte);
+                abort.peer_rank = peer;
+                abort.explicit_payload_base = 1;
+                abort.remote_reg_base = 0x20000000;
+                abort.remote_reg_bytes = abort.remote_ctrl_bytes = kSignalStrideBytes;
+                mesh.push_back(abort);
+            }
+        }
+        auto hybrid = mesh;
+        for (auto& d : hybrid) use_intra_node_mte(d, d.peer_rank / 8 == rank / 8, 0x30000000);
+        for (uint32_t bs : {32u, 64u, 128u, 256u, 511u, 512u, 513u, 1024u, 256u}) {
+            cfg.shape.num_tokens = rank == 63 ? 0 : bs;
+            const auto& table = policy.fullmesh(bs) ? mesh : hybrid;
+            cfg.comm_channels_ptr = reinterpret_cast<uint64_t>(table.data());
+            cfg.num_comm_channels = static_cast<uint32_t>(table.size());
+            CHECK(validate_comm_table(cfg) == ValidateStatus::kOk);
+            uint32_t mte_inputs = 0;
+            for (size_t i = 0; i < table.size(); ++i) {
+                const auto& d = table[i];
+                if (i % 3 == 0 && d.peer_rank / 8 == rank / 8 && bs < 512) {
+                    CHECK(d.backend == static_cast<uint32_t>(CommBackend::kMte));
+                    CHECK(d.remote_reg_base == 0x30000000);
+                    ++mte_inputs;
+                } else {
+                    CHECK(std::memcmp(&d, &mesh[i], sizeof(d)) == 0);
+                }
+            }
+            CHECK(mte_inputs == (bs < 512 ? 7u : 0u));
+        }
+        // A same-node C return may reuse a QP only when D uses MTE for that peer.
+        const auto it = std::find_if(mesh.begin(), mesh.end(), [](const auto& d) { return d.domain_id == 1; });
+        CHECK(it != mesh.end());
+        const auto local = *it;
+        for (bool collide_sq : {false, true}) {
+            auto c = local;
+            c.owner_pool = static_cast<uint32_t>(PoolId::kC);
+            c.direction = static_cast<uint32_t>(CommDirection::kCombineReturn);
+            c.owner_worker_id = 0;
+            if (collide_sq) c.physical_cq_id += 100;
+            else c.physical_sq_id += 100;
+            for (auto* table : {&mesh, &hybrid}) {
+                table->push_back(c);
+                cfg.comm_channels_ptr = reinterpret_cast<uint64_t>(table->data());
+                cfg.num_comm_channels = static_cast<uint32_t>(table->size());
+                CHECK(validate_comm_table(cfg) == (table == &mesh ? ValidateStatus::kCommQueueConflict
+                                                                  : ValidateStatus::kOk));
+                table->pop_back();
+            }
+        }
+    }
+    std::printf("[PASS] test_ep64_auto_channels\n");
+}
+
+void test_zero_copy_sf_wqe() {
+    DispatchTileXRPeerCacheEntry pc{};
+    pc.remote_base = 0x100000000ull;
+    constexpr uint64_t sf_base = 0x200000000ull, sf_dst = 0x40000ull, tag = 0x123400000000ull;
+    CHECK(sf1_row_bytes(5120) == 160u);
+    for (uint32_t n = 1; n <= 32; ++n) {
+        DispatchFastWqeRange r{};
+        r.rows = r.meta_rows = n;
+        r.ready = 1;
+        r.ready_dst_rel = 0x80000;
+        r.epoch_addr = 0x700000080ull;
+        const uint32_t jobs = (n + 3) / 4;
+        r.job_end = jobs + 2;
+        auto word = [&](uint32_t job, uint32_t lane, uint32_t token, bool sf) {
+            return build_fast_wqe_word<true>(&r, &pc, job, lane, 255, 256, tag, 5120, 160,
+                                             0x1000, sf_base, token, 0x2000, 0x3000, 0, sf_dst, n, sf);
+        };
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t token = 255 - 7 * i;  // Non-contiguous source rows.
+            const uint32_t job = i / 4, lane = 6 + 2 * (i % 4);
+            CHECK(word(job, 5, token, true) == pc.remote_base + sf_dst + (i / 4) * 4 * 160);
+            CHECK(word(job, lane, token, true) == (tag | 160u));
+            CHECK(word(job, lane + 1, token, true) == sf_base + token * 160);
+        }
+        if (n % 4) CHECK(word(jobs - 1, 6 + 2 * (n % 4), 0, true) == 0);
+        CHECK(word(jobs, 5, 0, false) == pc.remote_base + 0x3000);
+        CHECK(word(jobs, 6, 0, false) == (tag | (8 * n)));
+        CHECK(word(jobs + 1, 5, 0, false) == pc.remote_base + r.ready_dst_rel);
+        CHECK(word(jobs + 1, 7, 0, false) == r.epoch_addr);
+    }
+    std::printf("[PASS] test_zero_copy_sf_wqe\n");
+}
+
+void test_skew_capacity_abort() {
+    // Force the EP64 per-expert cap in a two-rank HostIO fixture. Rank 1 has no local input.
+    for (uint32_t rows : {3072u, 3073u}) {
+        auto cl = build_cluster(2, 12, 0, {513, 0}, 513, 6, 1024, 512, 2, 4, 71, 0, true, 3072, 3072);
+        auto& src = *cl.ranks[0];
+        std::fill_n(src.topk_idx.begin(), rows, 6);
+        std::fill_n(src.topk_weights.begin(), rows, 0.25f);
+        auto consumers = run_cluster_dispatch(cl, 10, true);
+        const auto& dst = cl.ranks[1]->cfg;
+        if (rows == 3072) {
+            verify_cluster_outputs(cl, consumers, std::vector<std::vector<int32_t>>(2, std::vector<int32_t>(6)));
+            CHECK(consumers[1]->captured.size() == 24);
+        } else {
+            const auto& cfg = src.cfg;
+            const auto& err = error_slot_ptr(cfg.workspace_base, cfg.regions, PoolId::kD)->record;
+            CHECK(err.code == static_cast<uint32_t>(ErrorCode::kInsufficientCapacity));
+            CHECK(err.expected == 3072 && err.observed == 3073);
+            CHECK(HostMemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.abort_slots, 0)) == cfg.epoch);
+            CHECK(HostMemOps::load32(signal_ptr(dst.workspace_base, dst.regions.peer_abort, 0)) == cfg.epoch);
+            for (const auto& rank : cl.ranks) {
+                CHECK(HostMemOps::load32(signal_ptr(rank->cfg.workspace_base, rank->cfg.regions.d_end, 0)) == 0);
+            }
+        }
+    }
+    std::printf("[PASS] test_skew_capacity_abort\n");
+}
+
+void test_seeded_route_reuse() {
+    std::mt19937 rng(20261221);
+    auto cl = build_cluster(4, 16, 1, {65, 65, 65, 65}, 65, 6, 1024, 512, 2, 4, 81, 0, false);
+    for (uint32_t round = 0; round < 8; ++round) {
+        cl.delay_remote_delivery = round % 2;
+        for (auto& rank : cl.ranks) {
+            auto& cfg = rank->cfg;
+            cfg.epoch = 81 + 3 * round;
+            cfg.shape.num_tokens = cfg.shape.rank == round % 4 ? 0 : 1 + rng() % 65;
+            zero_local_signals_host(rank->ws_ptr(), cfg.regions);
+            for (uint32_t i = 0; i < 6 * cfg.shape.num_tokens; ++i) {
+                rank->topk_idx[i] = rng() % 7 == 0 ? -1 : int64_t(rng() % (round == 0 ? 1 : 16));
+                rank->topk_weights[i] = float(rng() % 32) / 32.0f;
+            }
+        }
+        auto consumers = run_cluster_dispatch(cl, 1 + rng() % 80, true);
+        verify_cluster_outputs(cl, consumers, {});
+    }
+    std::printf("[PASS] test_seeded_route_reuse\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2455,6 +2648,11 @@ int main() {
     test_mte_pure_write_multiround_and_trace();
     test_batch_protocol();
     test_fast_wqe_bit_layout_and_channel_abi();
+    test_ep64_inbox_layout();
+    test_ep64_auto_channels();
+    test_zero_copy_sf_wqe();
+    test_skew_capacity_abort();
+    test_seeded_route_reuse();
     std::printf("ALL MegaMoE v2 Dispatch host tests PASSED.\n");
     return 0;
 }

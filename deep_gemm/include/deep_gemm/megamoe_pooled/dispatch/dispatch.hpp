@@ -721,22 +721,28 @@ void vf_claim_task(__gm__ CopyTask* tasks, __gm__ uint64_t* owner_tags, __ubuf__
                    uint32_t epoch, uint32_t owners, uint32_t cursor) {
     const uint32_t lane = threadIdx.x;
     const uint32_t size = owners * kTaskSlots;
-    const uint32_t pos = lane + cursor;
-    const uint32_t index = lane < size ? (pos < size ? pos : pos - size) : 0u;
-    auto* task = tasks + (index / kTaskSlots) * kTaskStride + index % kTaskSlots;
-    // The existing stage-1 tag proves initial state reset even on the first epoch.
-    const uint32_t owner = index / kTaskSlots;
-    const uint64_t started = asc_ldcg(owner_tags + owner * (kSignalStrideBytes / sizeof(uint64_t)));
-    const uint64_t tag = lane < size && (started >> 32u) == epoch ? asc_ldcg(&task->state) : 0ull;
-    const bool ready = (tag >> 32u) == epoch && (tag & 3u) == 1u;
-    const uint32_t best = asc_reduce_min(ready ? lane : kNone);
-    if (best == kNone) {
-        if (!lane) result[0] = 0u;
-    } else if (best == lane) {
-        const uint64_t claimed = tag + 1u;
-        const bool won = asc_atomic_cas(&task->state, tag, claimed) == tag;
-        result[0] = won ? claimed : 0u;
-        result[1] = index;
+    if (!lane) result[0] = 0u;
+    for (uint32_t base = 0u; base < size; base += kSimtWarpSize) {
+        const uint32_t step = base + lane;
+        const uint32_t pos = step + cursor;
+        const uint32_t index = step < size ? (pos < size ? pos : pos - size) : 0u;
+        const uint32_t owner = index / kTaskSlots;
+        auto* task = tasks + owner * kTaskStride + index % kTaskSlots;
+        // The existing stage-1 tag proves initial state reset even on the first epoch.
+        const uint64_t started = step < size
+            ? asc_ldcg(owner_tags + owner * (kSignalStrideBytes / sizeof(uint64_t))) : 0ull;
+        const uint64_t tag = step < size && (started >> 32u) == epoch ? asc_ldcg(&task->state) : 0ull;
+        const bool ready = (tag >> 32u) == epoch && (tag & 3u) == 1u;
+        const uint32_t best = asc_reduce_min(ready ? lane : kNone);
+        if (best != kNone) {
+            if (best == lane) {
+                const uint64_t claimed = tag + 1u;
+                const bool won = asc_atomic_cas(&task->state, tag, claimed) == tag;
+                result[0] = won ? claimed : 0u;
+                result[1] = index;
+            }
+            return;
+        }
     }
 }
 
@@ -2153,7 +2159,9 @@ struct DeviceIO {
     __aicore__ ArrivalResult probe_arrivals(const DispatchPrivateLayout& l, uint32_t e, uint32_t first,
                                            uint32_t total, bool init) {
         if constexpr (kTrace) early_b = kNone;
-        const uint32_t chain = (pool_size >= kWeightPoolSlots && run.shape.local_experts() <= kMaxParallelOwners)
+        const uint32_t chain = (pool_size >= kWeightPoolSlots &&
+                                run.shape.local_experts() <= kMaxParallelOwners &&
+                                run.shape.local_experts() <= pool_size * kWeightPoolSlots)
             ? (e / pool_size) : (e % kWeightPoolSlots);
         auto& block = open[chain];
         const uint32_t B = run.shape.num_block_slots;

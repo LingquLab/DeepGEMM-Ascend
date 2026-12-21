@@ -449,14 +449,14 @@ struct ArrivalSegment {
 // A task holds up to sixteen rows, split into DMA groups at source boundaries. GM task storage
 // aliases the unused legacy peer-metadata staging area of the owner.
 inline constexpr uint32_t kTaskRows = 20u;
-inline constexpr uint32_t kMaxParallelOwners = 6u;
+inline constexpr uint32_t kMaxParallelOwners = kFastWqeMaxLocalExperts;
 inline constexpr uint32_t kTaskSlots = 5u;
 struct alignas(64) CopyTask {
     uint64_t state;
     uint32_t begin, rows;
     uint32_t src[kTaskRows], token[kTaskRows], seq[kTaskRows];
 };
-static_assert(sizeof(CopyTask) == 256u && kTaskSlots * kMaxParallelOwners <= kSimtWarpSize);
+static_assert(sizeof(CopyTask) == 256u && kTaskSlots <= kSimtWarpSize);
 
 DG_DISPATCH_SIMT_CALLEE constexpr uint64_t task_tag(uint32_t epoch, uint32_t b) {
     return (uint64_t{epoch} << 32u) | (uint64_t{b} << 2u);

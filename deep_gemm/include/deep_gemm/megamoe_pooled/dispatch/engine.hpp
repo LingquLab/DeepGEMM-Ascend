@@ -434,7 +434,9 @@ private:
                 return false;
             }
             if constexpr (requires(IO& io) { io.help_copy(layout_); }) {
-                if (phase == 5u && (local_id_ >= kMaxParallelOwners || wait_iters >= 2u)) {
+                const uint32_t max_owners = run_.shape.local_experts() < kMaxParallelOwners
+                    ? run_.shape.local_experts() : kMaxParallelOwners;
+                if (phase == 5u && (local_id_ >= max_owners || wait_iters >= 2u)) {
                     if (io_.help_copy(layout_)) {
                         ++wait_iters;
                         continue;
@@ -1091,7 +1093,8 @@ private:
         const uint32_t L = run_.shape.local_experts();
         chain_ = (run_.shape.num_block_slots < shared + 2u * L) ||
                  (pool_size_ < kWeightPoolSlots) ||
-                 (L > kMaxParallelOwners);
+                 (L > kMaxParallelOwners) ||
+                 (L > pool_size_ * kWeightPoolSlots);
         const uint32_t limit = chain_ && L > kWeightPoolSlots ? kWeightPoolSlots : L;
         for (uint32_t e = local_id_; e < limit; e += pool_size_) active_experts_ |= 1u << e;
         ctrl_ready_ = !fused || local_id_ == 0u;

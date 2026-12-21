@@ -1,0 +1,1232 @@
+// Copyright (c) 2026, DeepGEMM Ascend contributors.
+// MegaMoE v2 Stage 4 CPU multi-threaded FULL 5-POOL integration test (ZERO mocks):
+//   ① Dispatch (real dispatch::Engine)
+// + ② Weights  (real weights::run_weights_worker)
+// + ③ GMM      (real run_gmm_worker with decentralized Block-Job Ring)
+// + ④ SwiGLU   (real swiglu::run_swiglu_pool_impl)
+// + ⑤ Combine  (real combine::Engine: Send + Reduce + Free + CEnd)
+//
+// End-to-end verification from raw inputs (input_x, topk_idx, topk_weights, W4, shared_W, rms_weight)
+// all the way to final output_y[T, H], including:
+//   - README §6 Examples #1 (zero) & #2 (0.375)
+//   - R=1, L=7 3-round W lockstep + F=2 dual shared + B=1 real Combine Free wraparound + RMSNorm + FP32 + multi-epoch 7->12->19
+//   - Multi-rank R=4 full 5-pool concurrent pipeline (with empty rank 3 T=0)
+//   - Multi-rank 5-pool Abort clean drain (invalid 64-bit topk_idx -> DEnd=WEnd=SEnd=GEnd=CEnd=0)
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <random>
+#include <thread>
+#include <vector>
+
+#include <deep_gemm/megamoe_pooled/common.hpp>
+#include <deep_gemm/megamoe_pooled/combine/combine.hpp>
+#include <deep_gemm/megamoe_pooled/dispatch/dispatch.hpp>
+#include <deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp>
+#include <deep_gemm/megamoe_pooled/swiglu/swiglu_scheduler.hpp>
+#include <deep_gemm/megamoe_pooled/weights/config.hpp>
+#include <deep_gemm/megamoe_pooled/weights/engine.hpp>
+#include "swiglu_ref.hpp"
+
+using namespace deep_gemm::megamoe_pooled;
+using namespace deep_gemm::megamoe_pooled::dispatch;
+using namespace deep_gemm::megamoe_pooled::test_ref;
+namespace comb = deep_gemm::megamoe_pooled::combine;
+
+namespace {
+
+#define CHECK(cond)                                                                      \
+    do {                                                                                 \
+        if (!(cond)) {                                                                   \
+            std::fprintf(stderr, "FAIL at %s:%d: %s\n", __FILE__, __LINE__, #cond);      \
+            std::exit(1);                                                                \
+        }                                                                                \
+    } while (0)
+
+struct HostAtomicMemOps {
+    static uint32_t load32(const uint32_t* p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+    static uint64_t load64(const uint64_t* p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+    static void store32(uint32_t* p, uint32_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+    static void store64(uint64_t* p, uint64_t v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+    static uint32_t fetch_add32(uint32_t* p, uint32_t d) { return __atomic_fetch_add(p, d, __ATOMIC_ACQ_REL); }
+    static uint32_t atomic_add32(uint32_t* p, uint32_t d) { return __atomic_fetch_add(p, d, __ATOMIC_ACQ_REL); }
+    static void barrier_ddr() {
+#if !defined(__SANITIZE_THREAD__)
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+    }
+    static void backoff(uint32_t) { std::this_thread::yield(); }
+    static uint64_t now_cycle() { return 0u; }
+};
+
+struct AlignedBytes {
+    std::vector<uint8_t> storage;
+    uint8_t* ptr = nullptr;
+    size_t sz = 0u;
+
+    void assign(size_t n, uint8_t v = 0u) {
+        sz = n;
+        storage.assign(n + kRegionAlignBytes, v);
+        const uintptr_t p = (reinterpret_cast<uintptr_t>(storage.data()) + kRegionAlignBytes - 1u) &
+                            ~(kRegionAlignBytes - 1u);
+        ptr = reinterpret_cast<uint8_t*>(p);
+    }
+    uint8_t* data() { return ptr; }
+    const uint8_t* data() const { return ptr; }
+};
+
+static inline float ue8m0_to_float(uint8_t e) {
+    return (e == 255u) ? 0.0f : std::ldexp(1.0f, static_cast<int>(e) - 127);
+}
+static inline uint8_t unpack_fp4_nibble_to_fp8(uint8_t v) {
+    return static_cast<uint8_t>(((v & 8u) << 4) | ((v & 7u) << 2));
+}
+static void set_w4_elem(uint8_t* w4_expert, uint32_t K, uint32_t d, uint32_t c, uint8_t nibble) {
+    const uint32_t n = c / kBlockN, c_in = c % kBlockN, k32 = d / 32u, d_in = d % 32u;
+    const uint64_t off = w4_k32_slice_byte_offset(n, k32, K) + static_cast<uint64_t>(c_in) * 16u + (d_in / 2u);
+    if ((d_in & 1u) == 0u) w4_expert[off] = static_cast<uint8_t>((w4_expert[off] & 0xf0u) | (nibble & 0x0fu));
+    else w4_expert[off] = static_cast<uint8_t>((w4_expert[off] & 0x0fu) | ((nibble & 0x0fu) << 4));
+}
+
+struct Full5Rank {
+    RunConfig cfg{};
+    AlignedBytes ws;
+    std::vector<uint8_t> input_x;
+    std::vector<uint16_t> input_x_sf;
+    std::vector<int64_t> topk_idx;
+    std::vector<float> topk_weights;
+    AlignedBytes w4_l1;
+    std::vector<uint16_t> wsf_l1;
+    AlignedBytes w4_l2;
+    std::vector<uint16_t> wsf_l2;
+    std::vector<uint8_t> shared_w1;
+    std::vector<uint16_t> shared_wsf1;
+    std::vector<uint8_t> shared_w2;
+    std::vector<uint16_t> shared_wsf2;
+    AlignedBytes output_y;
+    AlignedBytes rms_weight;
+    std::vector<CommChannelDesc> channels;
+};
+
+// -----------------------------------------------------------------------------
+// ① Dispatch CPU IO Adapter
+// -----------------------------------------------------------------------------
+struct Full5DispatchIO {
+    Full5Rank& ctx;
+    const RunConfig& run;
+    uint32_t local_id;
+    uint32_t pool_size;
+    uint32_t io_error = 0u;
+
+    Full5DispatchIO(Full5Rank& c, uint32_t lid, uint32_t psz)
+        : ctx(c), run(c.cfg), local_id(lid), pool_size(psz) {}
+
+    uint32_t src_slot_cap_override() const { return 0u; }
+    uint32_t recv_slot_cap_override() const { return 0u; }
+    uint32_t send_staging_rows_override() const { return 0u; }
+    uint32_t payload_batch_rows() const { return kDefaultPayloadBatchRows; }
+    uint32_t trace_lane_capacity_override() const { return 0u; }
+    void barrier_ddr() const { HostAtomicMemOps::barrier_ddr(); }
+    void backoff() const { std::this_thread::yield(); }
+    bool stopped() const { return any_abort_active<HostAtomicMemOps>(run); }
+    bool local_abort_active() const {
+        const uint32_t ep = run.epoch;
+        if (HostAtomicMemOps::load32(signal_ptr(run.workspace_base, run.regions.local_stop, 0u)) == ep) return true;
+        for (uint32_t p = 0u; p < kNumPools; ++p) {
+            if (HostAtomicMemOps::load32(signal_ptr(run.workspace_base, run.regions.abort_slots, p)) == ep) return true;
+        }
+        return false;
+    }
+    uint32_t transport_error() const { return io_error; }
+
+    uint64_t* barrier_slot_ptr(const DispatchPrivateLayout& l, uint32_t w) const {
+        return region_ptr<uint64_t>(run.workspace_base, run.regions.d_send_staging,
+                                    l.barrier_slots_off + static_cast<uint64_t>(w) * kSignalStrideBytes);
+    }
+    void store_barrier_tag(const DispatchPrivateLayout& l, uint32_t w, uint64_t tag) { HostAtomicMemOps::store64(barrier_slot_ptr(l, w), tag); }
+    uint64_t load_barrier_tag(const DispatchPrivateLayout& l, uint32_t w) const { return HostAtomicMemOps::load64(barrier_slot_ptr(l, w)); }
+    uint32_t* ctrl_ptr(const DispatchPrivateLayout& l, CtrlScalarId id) const {
+        return region_ptr<uint32_t>(run.workspace_base, run.regions.d_send_staging,
+                                    l.ctrl_scalars_off + static_cast<uint64_t>(id) * kSignalStrideBytes);
+    }
+    void store_ctrl(const DispatchPrivateLayout& l, CtrlScalarId id, uint32_t v) { HostAtomicMemOps::store32(ctrl_ptr(l, id), v); }
+    uint32_t load_ctrl(const DispatchPrivateLayout& l, CtrlScalarId id) const { return HostAtomicMemOps::load32(ctrl_ptr(l, id)); }
+    uint32_t atomic_add_ctrl(const DispatchPrivateLayout& l, CtrlScalarId id, uint32_t inc) { return HostAtomicMemOps::fetch_add32(ctrl_ptr(l, id), inc); }
+    ErrorSlot* worker_error_ptr(const DispatchPrivateLayout& l, uint32_t w) const {
+        return region_ptr<ErrorSlot>(run.workspace_base, run.regions.d_send_staging,
+                                     l.worker_errors_off + static_cast<uint64_t>(w) * kErrorStrideBytes);
+    }
+    void clear_worker_error(const DispatchPrivateLayout& l, uint32_t w) { HostAtomicMemOps::store32(&worker_error_ptr(l, w)->record.epoch, 0u); }
+    void record_worker_error(const DispatchPrivateLayout& l, uint32_t w, const ErrorRecord& rec) {
+        auto* dst = worker_error_ptr(l, w);
+        if (HostAtomicMemOps::load32(&dst->record.epoch) == run.epoch) return;
+        HostAtomicMemOps::store32(&dst->record.code, rec.code);
+        HostAtomicMemOps::store32(&dst->record.object_kind, rec.object_kind);
+        HostAtomicMemOps::store32(&dst->record.object_id, rec.object_id);
+        HostAtomicMemOps::store32(&dst->record.expected, rec.expected);
+        HostAtomicMemOps::store32(&dst->record.observed, rec.observed);
+        HostAtomicMemOps::store32(&dst->record.origin_rank, rec.origin_rank);
+        HostAtomicMemOps::store32(&dst->record.origin_pool, rec.origin_pool);
+        HostAtomicMemOps::barrier_ddr();
+        HostAtomicMemOps::store32(&dst->record.epoch, rec.epoch);
+    }
+    void publish_error_and_abort(const ErrorRecord& rec) {
+        publish_pool_error_and_abort<HostAtomicMemOps>(
+            run, PoolId::kD, static_cast<ErrorCode>(rec.code), static_cast<ObjectKind>(rec.object_kind),
+            rec.object_id, rec.expected, rec.observed);
+    }
+    uint32_t* src_expert_count_ptr(const DispatchPrivateLayout& l, uint32_t eg) const {
+        return region_ptr<uint32_t>(run.workspace_base, run.regions.d_send_staging,
+                                    l.src_expert_count_off + static_cast<uint64_t>(eg) * 4u);
+    }
+    void store_src_expert_count(const DispatchPrivateLayout& l, uint32_t eg, uint32_t v) { HostAtomicMemOps::store32(src_expert_count_ptr(l, eg), v); }
+    uint32_t load_src_expert_count(const DispatchPrivateLayout& l, uint32_t eg) const { return HostAtomicMemOps::load32(src_expert_count_ptr(l, eg)); }
+    uint32_t atomic_add_src_expert_count(const DispatchPrivateLayout& l, uint32_t eg, uint32_t inc) { return HostAtomicMemOps::fetch_add32(src_expert_count_ptr(l, eg), inc); }
+    SrcRouteEntry* src_route_ptr(const DispatchPrivateLayout& l, uint32_t eg, uint32_t slot) const {
+        return region_ptr<SrcRouteEntry>(run.workspace_base, run.regions.d_send_staging,
+                                         l.src_expert_routes_off + (static_cast<uint64_t>(eg) * l.src_slot_cap + slot) * sizeof(SrcRouteEntry));
+    }
+    void store_src_route(const DispatchPrivateLayout& l, uint32_t eg, uint32_t slot, const SrcRouteEntry& e) { *src_route_ptr(l, eg, slot) = e; }
+    SrcRouteEntry load_src_route(const DispatchPrivateLayout& l, uint32_t eg, uint32_t slot) const { return *src_route_ptr(l, eg, slot); }
+    ExpertPlanEntry* expert_plan_ptr(const DispatchPrivateLayout& l, uint32_t el) const {
+        return region_ptr<ExpertPlanEntry>(run.workspace_base, run.regions.d_send_staging,
+                                           l.expert_plan_off + static_cast<uint64_t>(el) * sizeof(ExpertPlanEntry));
+    }
+    void store_expert_plan(const DispatchPrivateLayout& l, uint32_t el, const ExpertPlanEntry& p) { *expert_plan_ptr(l, el) = p; }
+    ExpertPlanEntry load_expert_plan(const DispatchPrivateLayout& l, uint32_t el) const { return *expert_plan_ptr(l, el); }
+    uint32_t* expert_src_prefix_ptr(const DispatchPrivateLayout& l, uint32_t el, uint32_t idx) const {
+        return region_ptr<uint32_t>(run.workspace_base, run.regions.d_send_staging,
+                                    l.expert_src_prefix_off + (static_cast<uint64_t>(el) * (run.shape.num_ranks + 1u) + idx) * 4u);
+    }
+    void store_expert_src_prefix(const DispatchPrivateLayout& l, uint32_t el, uint32_t idx, uint32_t v) { HostAtomicMemOps::store32(expert_src_prefix_ptr(l, el, idx), v); }
+    uint32_t load_expert_src_prefix(const DispatchPrivateLayout& l, uint32_t el, uint32_t idx) const { return HostAtomicMemOps::load32(expert_src_prefix_ptr(l, el, idx)); }
+    int64_t load_topk_idx(uint64_t flat_tp) const { return reinterpret_cast<const int64_t*>(static_cast<uintptr_t>(run.topk_idx))[flat_tp]; }
+    uint32_t load_topk_weight_bits(uint64_t flat_tp) const { return reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(run.topk_weights))[flat_tp]; }
+    void store_expect(uint32_t t, uint32_t mask) {
+        HostAtomicMemOps::store32(region_ptr<uint32_t>(run.workspace_base, run.regions.expect_mask, static_cast<uint64_t>(t) * 4u), mask);
+    }
+    void store_return_map(uint64_t flat_tp, uint32_t rid) {
+        HostAtomicMemOps::store32(region_ptr<uint32_t>(run.workspace_base, run.regions.return_map, flat_tp * 4u), rid);
+    }
+    void publish_route_ready(uint32_t epoch) {
+        HostAtomicMemOps::barrier_ddr();
+        HostAtomicMemOps::store32(signal_ptr(run.workspace_base, run.regions.route_ready, 0u), epoch);
+    }
+    void publish_expert_block_count(uint32_t el, uint32_t nb, uint32_t epoch) {
+        auto* slot = expert_count_slot_ptr(run.workspace_base, run.regions, el);
+        HostAtomicMemOps::store32(&slot->count, nb);
+        HostAtomicMemOps::barrier_ddr();
+        HostAtomicMemOps::store32(&slot->ready_epoch, epoch);
+    }
+    void store_expert_recv_stat(uint32_t, uint32_t, uint32_t) {}
+    void add_cumulative_recv_stat(uint32_t, int32_t) {}
+    bool acquire_block_free(uint32_t s, uint32_t expected_gen) const {
+        if (HostAtomicMemOps::load32(signal_ptr(run.workspace_base, run.regions.block_free, s)) == expected_gen) {
+            HostAtomicMemOps::barrier_ddr();
+            return true;
+        }
+        return false;
+    }
+    void write_block_and_rows(uint32_t s, const BlockDesc& desc, const RowDesc* rows, uint32_t valid) {
+        *block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s) = desc;
+        std::memcpy(row_desc_ptr(run.workspace_base, run.regions, s, 0u), rows, static_cast<size_t>(valid) * sizeof(RowDesc));
+    }
+    void publish_plan_ready(uint32_t s, uint32_t g) {
+        HostAtomicMemOps::barrier_ddr();
+        HostAtomicMemOps::store32(signal_ptr(run.workspace_base, run.regions.plan_ready, s), g);
+    }
+    void publish_x_ready(uint32_t s, uint32_t g) {
+        HostAtomicMemOps::barrier_ddr();
+        HostAtomicMemOps::store32(signal_ptr(run.workspace_base, run.regions.x_ready, s), g);
+    }
+    void publish_nblocks_and_d_end(uint32_t total_blocks, uint32_t epoch) {
+        HostAtomicMemOps::store32(signal_ptr(run.workspace_base, run.regions.nblocks, 0u), total_blocks);
+        HostAtomicMemOps::barrier_ddr();
+        HostAtomicMemOps::store32(signal_ptr(run.workspace_base, run.regions.d_end, 0u), epoch);
+    }
+    uint64_t inbox_count_rel_off(const DispatchPrivateLayout& l, uint32_t src, uint32_t el) const {
+        return l.inbox_counts_off + (static_cast<uint64_t>(src) * run.shape.local_experts() + el) * 8u;
+    }
+    uint64_t inbox_meta_rel_off(const DispatchPrivateLayout& l, uint32_t el, uint32_t src, uint32_t idx) const {
+        return l.inbox_meta_off + ((static_cast<uint64_t>(el) * run.shape.num_ranks + src) * l.recv_slot_cap + idx) * l.meta_entry_bytes;
+    }
+    uint64_t inbox_chunk_ready_rel_off(const DispatchPrivateLayout& l, uint32_t src, uint32_t bid) const {
+        return l.inbox_chunk_ready_off + (static_cast<uint64_t>(src) * l.max_batches_per_src + bid) * kSignalStrideBytes;
+    }
+    void store_local_inbox_count(const DispatchPrivateLayout& l, uint32_t src, uint32_t el, uint64_t packed) {
+        HostAtomicMemOps::store64(region_ptr<uint64_t>(run.workspace_base, run.regions.d_recv_inbox, inbox_count_rel_off(l, src, el)), packed);
+    }
+    uint64_t load_local_inbox_count(const DispatchPrivateLayout& l, uint32_t src, uint32_t el) const {
+        return HostAtomicMemOps::load64(region_ptr<uint64_t>(run.workspace_base, run.regions.d_recv_inbox, inbox_count_rel_off(l, src, el)));
+    }
+    void store_local_inbox_meta(const DispatchPrivateLayout& l, uint32_t el, uint32_t src, uint32_t idx,
+                                const SrcRouteEntry& entry, uint32_t epoch) {
+        const uint64_t off = inbox_meta_rel_off(l, el, src, idx);
+        if (l.compact_return_id) {
+            auto* p = region_ptr<WireRoute16>(run.workspace_base, run.regions.d_recv_inbox, off);
+            p->token_topk_idx = entry.token_topk_idx; p->return_id = entry.return_id; p->alpha_bits = entry.alpha_bits; p->epoch = epoch;
+        } else {
+            HostAtomicMemOps::store64(region_ptr<uint64_t>(run.workspace_base, run.regions.d_recv_inbox, off),
+                                      pack_wire_meta_8b(entry.token_topk_idx, entry.alpha_bits));
+        }
+    }
+    bool load_local_inbox_meta(const DispatchPrivateLayout& l, uint32_t el, uint32_t src, uint32_t idx,
+                               uint32_t Tmax, uint32_t P, uint32_t expected_epoch, SrcRouteEntry& out) const {
+        const uint64_t off = inbox_meta_rel_off(l, el, src, idx);
+        if (l.compact_return_id) {
+            auto* p = region_ptr<WireRoute16>(run.workspace_base, run.regions.d_recv_inbox, off);
+            if (p->epoch != expected_epoch) return false;
+            out.token_topk_idx = p->token_topk_idx; out.return_id = p->return_id; out.alpha_bits = p->alpha_bits; out.reserved = 0u;
+            return true;
+        }
+        const uint64_t rec = HostAtomicMemOps::load64(region_ptr<uint64_t>(run.workspace_base, run.regions.d_recv_inbox, off));
+        if ((static_cast<uint32_t>(rec) & kWireArrivalBit) == 0u) return false;
+        unpack_wire_meta_8b(rec, out.token_topk_idx, out.alpha_bits);
+        out.return_id = (out.token_topk_idx % P) * Tmax + (out.token_topk_idx / P);
+        out.reserved = 0u;
+        return true;
+    }
+    bool acquire_inbox_chunk_ready(const DispatchPrivateLayout& l, uint32_t src, uint32_t bid, uint32_t epoch) const {
+        if (HostAtomicMemOps::load32(region_ptr<uint32_t>(run.workspace_base, run.regions.d_recv_inbox,
+                                                          inbox_chunk_ready_rel_off(l, src, bid))) == epoch) {
+            HostAtomicMemOps::barrier_ddr();
+            return true;
+        }
+        return false;
+    }
+    bool owns_dispatch_peer(uint32_t peer) const {
+        const auto* ch = find_dispatch_channel(run, CommDirection::kDispatchInput, peer);
+        return ch != nullptr && ch->owner_worker_id == local_id;
+    }
+    bool peer_uses_push_payload(uint32_t peer) const {
+        const auto* ch = find_dispatch_channel(run, CommDirection::kDispatchInput, peer);
+        return ch != nullptr && ch->backend != static_cast<uint32_t>(CommBackend::kLocalCopy);
+    }
+    bool src_uses_push_payload(uint32_t src) const { return src != run.shape.rank; }
+    bool send_peer_meta(const DispatchPrivateLayout& l, uint32_t peer, uint32_t el, uint32_t eg, uint32_t cnt, uint32_t epoch) {
+        const auto* ch = find_dispatch_channel(run, CommDirection::kDispatchInput, peer);
+        if (!ch) { io_error = 1u; return false; }
+        uint64_t dst = 0u;
+        if (!remote_address(*ch, false, inbox_meta_rel_off(l, el, run.shape.rank, 0u), static_cast<uint64_t>(cnt) * l.meta_entry_bytes, dst)) {
+            io_error = 2u; return false;
+        }
+        for (uint32_t k = 0u; k < cnt; ++k) {
+            const SrcRouteEntry e = load_src_route(l, eg, k);
+            if (l.compact_return_id) {
+                auto* d = reinterpret_cast<WireRoute16*>(static_cast<uintptr_t>(dst + k * sizeof(WireRoute16)));
+                d->token_topk_idx = e.token_topk_idx; d->return_id = e.return_id; d->alpha_bits = e.alpha_bits; d->epoch = epoch;
+            } else {
+                HostAtomicMemOps::store64(reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(dst + k * 8u)),
+                                          pack_wire_meta_8b(e.token_topk_idx, e.alpha_bits));
+            }
+        }
+        return true;
+    }
+    bool send_peer_count(const DispatchPrivateLayout& l, uint32_t peer, uint32_t el, uint64_t packed) {
+        const auto* ch = find_dispatch_channel(run, CommDirection::kDispatchInput, peer);
+        if (!ch) { io_error = 1u; return false; }
+        uint64_t dst = 0u;
+        if (!remote_address(*ch, false, inbox_count_rel_off(l, run.shape.rank, el), 8u, dst)) { io_error = 2u; return false; }
+        HostAtomicMemOps::barrier_ddr();
+        HostAtomicMemOps::store64(reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(dst)), packed);
+        return true;
+    }
+    bool try_send_peer_payload_row(const DispatchPrivateLayout& l, uint32_t peer, uint32_t token, uint32_t seq) {
+        const auto* ch = find_dispatch_channel(run, CommDirection::kDispatchInput, peer);
+        if (!ch) { io_error = 1u; return false; }
+        const uint32_t H = run.shape.hidden, sf_bytes = static_cast<uint32_t>(sf1_row_bytes(H));
+        const uint64_t row_idx = static_cast<uint64_t>(run.shape.rank) * l.recv_payload_rows_per_src + seq;
+        uint64_t dx = 0u, dsf = 0u;
+        if (!remote_address(*ch, false, l.inbox_payload_off + row_idx * H, H, dx) ||
+            !remote_address(*ch, false, l.inbox_sf_off + row_idx * sf_bytes, sf_bytes, dsf)) { io_error = 2u; return false; }
+        std::memcpy(reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(dx)),
+                    reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(run.input_x + static_cast<uint64_t>(token) * H)), H);
+        std::memcpy(reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(dsf)),
+                    reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(run.input_x_sf + static_cast<uint64_t>(token) * sf_bytes)), sf_bytes);
+        return true;
+    }
+    bool send_peer_chunk_ready(const DispatchPrivateLayout& l, uint32_t peer, uint32_t bid, uint32_t epoch) {
+        const auto* ch = find_dispatch_channel(run, CommDirection::kDispatchInput, peer);
+        if (!ch) { io_error = 1u; return false; }
+        uint64_t dst = 0u;
+        if (!remote_address(*ch, false, inbox_chunk_ready_rel_off(l, run.shape.rank, bid), 4u, dst)) { io_error = 2u; return false; }
+        HostAtomicMemOps::barrier_ddr();
+        HostAtomicMemOps::store32(reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(dst)), epoch);
+        return true;
+    }
+    void flush_peer_send(uint32_t) {}
+    void poll_send_queues() {}
+    bool all_send_queues_drained() const { return io_error == 0u; }
+    void copy_routed_block_payload(const DispatchPrivateLayout& l, uint32_t slot, uint32_t valid,
+                                   const uint32_t* row_src, const uint32_t* row_token, const uint32_t* row_seq) {
+        const uint32_t H = run.shape.hidden, sf_bytes = static_cast<uint32_t>(sf1_row_bytes(H));
+        auto* x1 = region_ptr<uint8_t>(run.workspace_base, run.regions.x1, x1_byte_offset(slot, 0u, 0u, H));
+        auto* sf1 = region_ptr<uint8_t>(run.workspace_base, run.regions.sf1, sf1_elem_offset(slot, 0u, 0u, H) * 2u);
+        const auto* in_x = region_ptr<uint8_t>(run.workspace_base, run.regions.d_recv_inbox, l.inbox_payload_off);
+        const auto* in_sf = region_ptr<uint8_t>(run.workspace_base, run.regions.d_recv_inbox, l.inbox_sf_off);
+        for (uint32_t m = 0u; m < valid; ++m) {
+            if (row_src[m] == run.shape.rank) {
+                std::memcpy(x1 + static_cast<uint64_t>(m) * H,
+                            reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(run.input_x + static_cast<uint64_t>(row_token[m]) * H)), H);
+                std::memcpy(sf1 + static_cast<uint64_t>(m) * sf_bytes,
+                            reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(run.input_x_sf + static_cast<uint64_t>(row_token[m]) * sf_bytes)), sf_bytes);
+            } else {
+                const uint64_t ri = static_cast<uint64_t>(row_src[m]) * l.recv_payload_rows_per_src + row_seq[m];
+                std::memcpy(x1 + static_cast<uint64_t>(m) * H, in_x + ri * H, H);
+                std::memcpy(sf1 + static_cast<uint64_t>(m) * sf_bytes, in_sf + ri * sf_bytes, sf_bytes);
+            }
+        }
+    }
+    void broadcast_peer_abort(uint32_t epoch) {
+        const uint32_t R = run.shape.num_ranks, r = run.shape.rank;
+        for (uint32_t peer = 0u; peer < R; ++peer) {
+            if (peer == r) continue;
+            const auto* ch = find_dispatch_channel(run, CommDirection::kAbortControl, peer);
+            if (!ch || ch->owner_worker_id != local_id) continue;
+            uint64_t dst = 0u;
+            if (!remote_address(*ch, true, static_cast<uint64_t>(r) * kSignalStrideBytes, 4u, dst)) continue;
+            HostAtomicMemOps::store32(reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(dst)), epoch);
+        }
+    }
+    void drain_on_abort() {}
+};
+
+// -----------------------------------------------------------------------------
+// ② Weights / ③ GMM / ④ SwiGLU CPU Backends
+// -----------------------------------------------------------------------------
+struct CpuWeightsExpander {
+    template <typename StopFn>
+    bool expand_worker_slice(const weights::WeightsPlan& plan, uint32_t layer_idx, uint32_t expert,
+                             uint32_t slot, weights::K32Range range, StopFn&& should_stop) {
+        if (range.count() == 0u) return true;
+        const uint32_t H = plan.hidden, I = plan.intermediate_hidden, N_blocks = plan.layer_n_blocks(layer_idx);
+        const uint8_t* w4 = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(layer_idx == 0u ? plan.w4_l1 : plan.w4_l2));
+        uint8_t* pool = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(
+            plan.workspace_base + (layer_idx == 0u ? plan.w1_pool.offset : plan.w2_pool.offset)));
+        for (uint32_t n = 0u; n < N_blocks; ++n) {
+            if (should_stop()) return false;
+            for (uint32_t k32 = range.begin; k32 < range.end; ++k32) {
+                const uint64_t so = (layer_idx == 0u) ? w4_l1_k32_slice_byte_offset(expert, n, k32, H, I)
+                                                      : w4_l2_k32_slice_byte_offset(expert, n, k32, H, I);
+                const uint64_t doff = (layer_idx == 0u) ? w1_pool_k32_slice_byte_offset(slot, n, k32, H, I)
+                                                        : w2_pool_k32_slice_byte_offset(slot, n, k32, H, I);
+                const uint8_t* s = w4 + so;
+                uint8_t* d = pool + doff;
+                for (uint32_t i = 0u; i < kBlockN * 16u; ++i) {
+                    const uint8_t p = s[i];
+                    d[2u * i] = unpack_fp4_nibble_to_fp8(p & 0x0fu);
+                    d[2u * i + 1u] = unpack_fp4_nibble_to_fp8((p >> 4) & 0x0fu);
+                }
+            }
+        }
+        return true;
+    }
+    void drain_writes() { HostAtomicMemOps::barrier_ddr(); }
+    void finish() { HostAtomicMemOps::barrier_ddr(); }
+};
+
+struct CpuGmmTileExecutor {
+    template <typename AbortFn>
+    void execute(const RunConfig& cfg, const GmmTask& task, GmmDoneRecord& rec, AbortFn&& should_abort) {
+        rec = GmmDoneRecord{};
+        rec.slot = task.slot; rec.gen = task.gen; rec.layer = task.layer; rec.n_tile = task.n_tile;
+        rec.err_code = static_cast<uint32_t>(ErrorCode::kOk);
+        rec.err_obj_kind = static_cast<uint32_t>(ObjectKind::kNone);
+        rec.err_obj_id = kNone;
+        const bool is_l1 = (task.layer == 1u), is_sh = (task.kind == static_cast<uint32_t>(BlockKind::kShared));
+        const uint32_t H = cfg.shape.hidden, I = cfg.shape.intermediate_hidden;
+        const uint32_t Jmax = cfg.shape.j_max(), Amax = cfg.shape.a_max(), O = cfg.shape.num_z_slices();
+        const uint32_t K = is_l1 ? H : (is_sh ? cfg.shape.shared_intermediate() : I);
+        const uint32_t num_k = K / kBlockK, num_n = is_l1 ? (is_sh ? cfg.shape.a_shared() : cfg.shape.a_routed()) : O;
+        const uint8_t* w_base = is_sh
+            ? reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(is_l1 ? cfg.shared_w1 : cfg.shared_w2))
+            : region_ptr<const uint8_t>(cfg.workspace_base, is_l1 ? cfg.regions.w1_pool : cfg.regions.w2_pool,
+                                        static_cast<uint64_t>(weight_slot(task.expert)) * (is_l1 ? w1_slot_bytes(H, I) : w2_slot_bytes(H, I)));
+        const uint16_t* wsf_base = reinterpret_cast<const uint16_t*>(static_cast<uintptr_t>(
+            is_sh ? (is_l1 ? cfg.shared_wsf1 : cfg.shared_wsf2) : (is_l1 ? cfg.wsf_l1 : cfg.wsf_l2)));
+        const uint32_t wsf_exp = is_sh ? 0u : task.expert;
+
+        std::vector<float> acc(static_cast<size_t>(task.valid) * kBlockN, 0.0f);
+        for (uint32_t kb = 0u; kb < num_k; ++kb) {
+            if (!is_l1) {
+                while (HostAtomicMemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
+                                                           act_ready_flat_idx(task.slot, kb, Amax))) != task.gen) {
+                    if (should_abort()) { rec.err_code = static_cast<uint32_t>(ErrorCode::kWaitTimeout); return; }
+                    std::this_thread::yield();
+                }
+                HostAtomicMemOps::barrier_ddr();
+            }
+            const uint8_t* wt = w_base + weight_tile_byte_offset(task.n_tile, kb, K);
+            for (uint32_t g32 = 0u; g32 < 8u; ++g32) {
+                const uint32_t d0 = kb * kBlockK + g32 * 32u, sp = d0 / 64u, hi = (d0 / 32u) & 1u;
+                const uint16_t* wsr = wsf_base + wsf_slice_elem_offset(wsf_exp, num_n, K, task.n_tile, sp);
+                float ws[kBlockN];
+                for (uint32_t c = 0u; c < kBlockN; ++c) ws[c] = ue8m0_to_float(static_cast<uint8_t>(hi ? (wsr[c] >> 8) : (wsr[c] & 0xffu)));
+                const uint8_t* wg = wt + static_cast<uint64_t>(g32) * kBlockN * 32u;
+                for (uint32_t m = 0u; m < task.valid; ++m) {
+                    const uint8_t* xr = nullptr; uint16_t xsp = 0u;
+                    if (is_l1) {
+                        if (is_sh) {
+                            const uint32_t tok = task.first + m;
+                            xr = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(cfg.input_x)) + static_cast<uint64_t>(tok) * H + d0;
+                            xsp = reinterpret_cast<const uint16_t*>(static_cast<uintptr_t>(cfg.input_x_sf))[static_cast<uint64_t>(tok) * (H / 64u) + sp];
+                        } else {
+                            xr = region_ptr<const uint8_t>(cfg.workspace_base, cfg.regions.x1, x1_byte_offset(task.slot, m, d0, H));
+                            xsp = *region_ptr<const uint16_t>(cfg.workspace_base, cfg.regions.sf1, sf1_elem_offset(task.slot, m, sp, H) * 2u);
+                        }
+                    } else {
+                        xr = region_ptr<const uint8_t>(cfg.workspace_base, cfg.regions.x2, x2_byte_offset(task.slot, m, kb, g32 * 32u, Jmax));
+                        xsp = *region_ptr<const uint16_t>(cfg.workspace_base, cfg.regions.sf2, sf2_byte_offset(task.slot, kb, g32 / 2u, m, Jmax));
+                    }
+                    const float xs = ue8m0_to_float(static_cast<uint8_t>(hi ? (xsp >> 8) : (xsp & 0xffu)));
+                    float xf[32];
+                    for (uint32_t i = 0u; i < 32u; ++i) xf[i] = e4m3fn_to_f32(xr[i]) * xs;
+                    for (uint32_t c = 0u; c < kBlockN; ++c) {
+                        float dot = 0.0f;
+                        const uint8_t* wc = wg + static_cast<uint64_t>(c) * 32u;
+                        for (uint32_t i = 0u; i < 32u; ++i) dot += xf[i] * e4m3fn_to_f32(wc[i]);
+                        acc[static_cast<size_t>(m) * kBlockN + c] += dot * ws[c];
+                    }
+                }
+            }
+        }
+        if (is_l1) {
+            uint16_t* gu = region_ptr<uint16_t>(cfg.workspace_base, cfg.regions.gu, 0u);
+            for (uint32_t m = 0u; m < task.valid; ++m)
+                for (uint32_t c = 0u; c < kBlockN; ++c)
+                    gu[gu_elem_offset(task.slot, task.n_tile, m, c, Amax)] = f32_to_bf16_rne(acc[static_cast<size_t>(m) * kBlockN + c]);
+            HostAtomicMemOps::barrier_ddr();
+            HostAtomicMemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.gu_ready, gu_ready_flat_idx(task.slot, task.n_tile, Amax)), task.gen);
+        } else {
+            uint16_t* z = region_ptr<uint16_t>(cfg.workspace_base, cfg.regions.z, 0u);
+            for (uint32_t m = 0u; m < task.valid; ++m)
+                for (uint32_t c = 0u; c < kBlockN; ++c)
+                    z[z_elem_offset(task.slot, m, task.n_tile, c, H)] = f32_to_bf16_rne(acc[static_cast<size_t>(m) * kBlockN + c]);
+            HostAtomicMemOps::barrier_ddr();
+            HostAtomicMemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.z_ready, z_ready_flat_idx(task.slot, task.n_tile, O)), task.gen);
+        }
+    }
+    void flush_pending() { HostAtomicMemOps::barrier_ddr(); }
+    bool try_attach_deferred_done_atomic(uint32_t*) { return false; }
+    void finish() { HostAtomicMemOps::barrier_ddr(); }
+};
+
+struct CpuSwigluTileEngine {
+    void operator()(const RunConfig& run, uint32_t, uint32_t s, uint32_t g,
+                    uint32_t kind, uint32_t valid, uint32_t a) const {
+        uint8_t* x2 = region_ptr<uint8_t>(run.workspace_base, run.regions.x2, 0u);
+        uint8_t* sf2 = region_ptr<uint8_t>(run.workspace_base, run.regions.sf2, 0u);
+        swiglu_quant_slice_ref(run, s, kind, valid, a, x2, sf2);
+        HostAtomicMemOps::barrier_ddr();
+        HostAtomicMemOps::store32(signal_ptr(run.workspace_base, run.regions.act_ready,
+                                             act_ready_flat_idx(s, a, run.shape.a_max())), g);
+    }
+};
+
+// -----------------------------------------------------------------------------
+// ⑤ Combine CPU IO Adapter (real combine::Engine with atomic GM visibility)
+// -----------------------------------------------------------------------------
+struct Full5CombineIO {
+    std::vector<std::unique_ptr<Full5Rank>>& cluster;
+    Full5Rank& ctx;
+    const RunConfig& run;
+    uint32_t id;
+    uint32_t workers;
+    comb::PrivateLayout p;
+    RowDesc row_buf[kBlockM]{};
+    uint32_t row_begin = 0u;
+    uint32_t fault = 0u;
+    struct IdleMte { bool idle() const { return true; } } mte;
+#if DEEP_GEMM_COMBINE_R3
+    comb::TokenPlan cache[comb::kPlanCapacity]{};
+    comb::TokenPlan* plan_cache() { return cache; }
+    void fence_plans() { HostAtomicMemOps::barrier_ddr(); }
+#endif
+
+    Full5CombineIO(std::vector<std::unique_ptr<Full5Rank>>& cl, Full5Rank& r, uint32_t lid, uint32_t psz)
+        : cluster(cl), ctx(r), run(r.cfg), id(lid), workers(psz),
+          p(comb::private_layout(r.cfg.shape.num_block_slots, psz, r.cfg.shape.num_ranks)) {}
+
+    uint32_t load(const RegionEntry& reg, uint64_t idx = 0u) const {
+        const uint32_t v = HostAtomicMemOps::load32(signal_ptr(run.workspace_base, reg, idx));
+        HostAtomicMemOps::barrier_ddr();
+        return v;
+    }
+    void store(const RegionEntry& reg, uint64_t idx, uint32_t val) {
+        HostAtomicMemOps::barrier_ddr();
+        HostAtomicMemOps::store32(signal_ptr(run.workspace_base, reg, idx), val);
+    }
+    uint32_t private_load(uint64_t idx) const { return load(run.regions.c_private_progress, idx); }
+    void private_store(uint64_t idx, uint32_t val) { store(run.regions.c_private_progress, idx, val); }
+    uint32_t nblocks() const { return load(run.regions.nblocks); }
+    bool stopped(comb::StopSite = comb::StopSite::step) const { return any_abort_active<HostAtomicMemOps>(run); }
+    bool local_stopped(bool = false) const {
+        const uint32_t ep = run.epoch;
+        if (load(run.regions.local_stop) == ep) return true;
+        for (uint32_t k = 0u; k < kNumPools; ++k) if (load(run.regions.abort_slots, k) == ep) return true;
+        return false;
+    }
+    void begin_slot() {}
+    void end_slot() {}
+    void observed_ready(uint32_t) {}
+    BlockDesc block(uint32_t s) const {
+        return *block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s);
+    }
+    void prepare_rows(uint32_t s, uint32_t begin, uint32_t end) {
+        row_begin = begin;
+        std::memcpy(row_buf, row_desc_ptr(run.workspace_base, run.regions, s, begin), (end - begin) * sizeof(RowDesc));
+    }
+    RowDesc row(uint32_t, uint32_t m) const { return row_buf[m - row_begin]; }
+    void submitted_block(bool, uint32_t) {}
+    ErrorRecord error(uint32_t worker) const {
+        const auto* src = region_ptr<ErrorRecord>(run.workspace_base, run.regions.c_private_progress,
+                                                  (p.errors + worker) * kSignalStrideBytes);
+        const uint32_t ep = HostAtomicMemOps::load32(&src->epoch);
+        if (ep != run.epoch) return {};
+        HostAtomicMemOps::barrier_ddr();
+        return *src;
+    }
+    void record_error(const ErrorRecord& e) {
+        auto* dst = region_ptr<ErrorRecord>(run.workspace_base, run.regions.c_private_progress,
+                                            (p.errors + id) * kSignalStrideBytes);
+        if (HostAtomicMemOps::load32(&dst->epoch) == run.epoch) return;
+        HostAtomicMemOps::store32(&dst->code, e.code);
+        HostAtomicMemOps::store32(&dst->object_kind, e.object_kind);
+        HostAtomicMemOps::store32(&dst->object_id, e.object_id);
+        HostAtomicMemOps::store32(&dst->expected, e.expected);
+        HostAtomicMemOps::store32(&dst->observed, e.observed);
+        HostAtomicMemOps::store32(&dst->origin_rank, e.origin_rank);
+        HostAtomicMemOps::store32(&dst->origin_pool, e.origin_pool);
+        HostAtomicMemOps::barrier_ddr();
+        HostAtomicMemOps::store32(&dst->epoch, e.epoch);
+    }
+    void publish_error(const ErrorRecord& e) {
+        publish_pool_error_and_abort<HostAtomicMemOps>(
+            run, PoolId::kC, static_cast<ErrorCode>(e.code), static_cast<ObjectKind>(e.object_kind),
+            e.object_id, e.expected, e.observed);
+    }
+    uint32_t poll_data() { return 0u; }
+    void flush_ready() {}
+    uint32_t service() { return 0u; }
+    uint32_t transport_error() const { return fault; }
+    bool completed(uint64_t) const { return true; }
+    bool drained() const { return fault == 0u; }
+    void drain_mte(comb::DrainReason) { HostAtomicMemOps::barrier_ddr(); }
+    void flush_data(uint32_t) {}
+
+    bool send(uint32_t s, uint32_t m, const RowDesc& r, bool shared, uint64_t& goal) {
+        const uint32_t H = run.shape.hidden;
+        const uint32_t bytes = H * 2u;
+        const uint8_t* src = region_ptr<const uint8_t>(run.workspace_base, run.regions.z, z_tile_byte_offset(s, m, 0u, H));
+        const uint64_t dst_off = static_cast<uint64_t>(shared ? r.token : r.return_id) * bytes;
+        if (shared || r.src_rank == run.shape.rank) {
+            const auto& reg = shared ? run.regions.shared_out : run.regions.return_buf;
+            std::memcpy(region_ptr<uint8_t>(run.workspace_base, reg, dst_off), src, bytes);
+        } else {
+            const auto& peer = *cluster[r.src_rank];
+            std::memcpy(region_ptr<uint8_t>(peer.cfg.workspace_base, peer.cfg.regions.return_buf, dst_off), src, bytes);
+        }
+        goal = 0u;
+        return true;
+    }
+    bool notify(uint32_t peer, bool abort) {
+        const auto& dst_rank = *cluster[peer];
+        HostAtomicMemOps::barrier_ddr();
+        const auto& reg = abort ? dst_rank.cfg.regions.peer_abort : dst_rank.cfg.regions.c_return_ctrl;
+        HostAtomicMemOps::store32(signal_ptr(dst_rank.cfg.workspace_base, reg, run.shape.rank), run.epoch);
+        return true;
+    }
+    uint32_t expect(uint32_t t) {
+        return HostAtomicMemOps::load32(region_ptr<uint32_t>(run.workspace_base, run.regions.expect_mask, static_cast<uint64_t>(t) * 4u));
+    }
+    uint32_t mapping(uint32_t t, uint32_t pos) {
+        return HostAtomicMemOps::load32(region_ptr<uint32_t>(run.workspace_base, run.regions.return_map,
+                                                             (static_cast<uint64_t>(t) * run.shape.num_topk + pos) * 4u));
+    }
+    void prefetch(uint32_t, uint32_t, const uint32_t*, uint32_t) {}
+    void finish_reduce() {}
+    bool reduce(uint32_t t, const uint32_t* ids, uint32_t count) {
+        const uint32_t H = run.shape.hidden;
+        const bool has_shared = (run.shape.num_shared_experts > 0u);
+        const uint16_t* ret = region_ptr<const uint16_t>(run.workspace_base, run.regions.return_buf, 0u);
+        const uint16_t* sh = has_shared ? region_ptr<const uint16_t>(run.workspace_base, run.regions.shared_out,
+                                                                     static_cast<uint64_t>(t) * H * 2u) : nullptr;
+        std::vector<float> sum(H, 0.0f);
+        for (uint32_t h = 0u; h < H; ++h) {
+            float acc = 0.0f;
+            for (uint32_t i = 0u; i < count; ++i) {
+                acc += bf16_to_f32(ret[static_cast<uint64_t>(ids[i]) * H + h]);
+            }
+            if (has_shared) acc += bf16_to_f32(sh[h]);
+            sum[h] = acc;
+        }
+        if (run.enable_rms_norm) {
+            float sq = 0.0f;
+            for (uint32_t h = 0u; h < H; ++h) {
+                const float x = run.output_is_fp32 ? sum[h] : bf16_to_f32(f32_to_bf16_rne(sum[h]));
+                sum[h] = x;
+                sq += x * x;
+            }
+            const float inv_rms = 1.0f / std::sqrt(sq / static_cast<float>(H) + run.rms_eps);
+            if (run.output_is_fp32) {
+                const float* w = reinterpret_cast<const float*>(static_cast<uintptr_t>(run.rms_weight));
+                float* out = reinterpret_cast<float*>(static_cast<uintptr_t>(run.output_y)) + static_cast<uint64_t>(t) * H;
+                for (uint32_t h = 0u; h < H; ++h) out[h] = sum[h] * inv_rms * w[h];
+            } else {
+                const uint16_t* w = reinterpret_cast<const uint16_t*>(static_cast<uintptr_t>(run.rms_weight));
+                uint16_t* out = reinterpret_cast<uint16_t*>(static_cast<uintptr_t>(run.output_y)) + static_cast<uint64_t>(t) * H;
+                for (uint32_t h = 0u; h < H; ++h) out[h] = f32_to_bf16_rne(sum[h] * inv_rms * bf16_to_f32(w[h]));
+            }
+        } else {
+            if (run.output_is_fp32) {
+                float* out = reinterpret_cast<float*>(static_cast<uintptr_t>(run.output_y)) + static_cast<uint64_t>(t) * H;
+                for (uint32_t h = 0u; h < H; ++h) out[h] = sum[h];
+            } else {
+                uint16_t* out = reinterpret_cast<uint16_t*>(static_cast<uintptr_t>(run.output_y)) + static_cast<uint64_t>(t) * H;
+                for (uint32_t h = 0u; h < H; ++h) out[h] = f32_to_bf16_rne(sum[h]);
+            }
+        }
+        return true;
+    }
+};
+
+// -----------------------------------------------------------------------------
+// Cluster setup, 5-pool launch, and independent golden MoE reference
+// -----------------------------------------------------------------------------
+static PoolMap make_full5_pool_map(uint32_t ng, uint32_t nd, uint32_t nw, uint32_t ns, uint32_t nc) {
+    PoolMap pm{};
+    for (uint32_t i = 0u; i < kMaxAICores; ++i) { pm.aic_pool[i] = kNone; pm.aic_local_id[i] = kNone; }
+    for (uint32_t i = 0u; i < kMaxAIVCores; ++i) { pm.aiv_pool[i] = kNone; pm.aiv_local_id[i] = kNone; }
+    pm.pool_size[static_cast<uint32_t>(PoolId::kG)] = ng;
+    for (uint32_t i = 0u; i < ng; ++i) { pm.aic_pool[i] = static_cast<uint32_t>(PoolId::kG); pm.aic_local_id[i] = i; }
+    uint32_t cur = 0u;
+    const uint32_t cnt[4] = {nd, nw, ns, nc};
+    const PoolId pid[4] = {PoolId::kD, PoolId::kW, PoolId::kS, PoolId::kC};
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        pm.pool_size[static_cast<uint32_t>(pid[k])] = cnt[k];
+        for (uint32_t i = 0u; i < cnt[k]; ++i, ++cur) {
+            pm.aiv_pool[cur] = static_cast<uint32_t>(pid[k]);
+            pm.aiv_local_id[cur] = i;
+        }
+    }
+    return pm;
+}
+
+static void init_rank(Full5Rank& st, uint32_t R, uint32_t r, uint32_t E, uint32_t F,
+                      uint32_t T, uint32_t Tmax, uint32_t P, uint32_t H, uint32_t I, uint32_t B,
+                      uint32_t ng, uint32_t nd, uint32_t nw, uint32_t ns, uint32_t nc,
+                      uint32_t epoch, bool fp32 = false, bool rms = false, float clamp_val = 7.0f) {
+    ShapeConfig sh{};
+    sh.num_ranks = R; sh.rank = r; sh.num_experts = E; sh.num_shared_experts = F;
+    sh.num_tokens = T; sh.num_max_tokens_per_rank = Tmax; sh.num_topk = P;
+    sh.hidden = H; sh.intermediate_hidden = I; sh.num_block_slots = B;
+
+    const auto d_priv = recommended_dispatch_private_sizes(sh, false);
+    const auto c_priv = comb::private_sizes(sh, nc);
+    PoolPrivateSizes priv{};
+    priv.d_send_staging_bytes = d_priv.d_send_staging_bytes;
+    priv.d_recv_inbox_bytes = d_priv.d_recv_inbox_bytes;
+    priv.w_private_bytes = weights::required_w_private_bytes(nw, false);
+    priv.g_private_bytes = gmm_private_bytes(B, sh.local_experts());
+    priv.s_private_bytes = kSwigluPrivateSyncBytes;
+    priv.c_private_progress_bytes = c_priv.c_private_progress_bytes;
+    priv.c_send_staging_bytes = c_priv.c_send_staging_bytes;
+    priv.c_return_ctrl_bytes = c_priv.c_return_ctrl_bytes;
+
+    RegionTable rt{};
+    CHECK(build_region_table(sh, priv, rt));
+    st.ws.assign(static_cast<size_t>(rt.total_bytes), 0u);
+    reset_dispatch_private_host(st.ws.data(), rt);
+    zero_local_signals_host(st.ws.data(), rt);
+
+    const uint32_t L = sh.local_experts();
+    st.input_x.assign(static_cast<size_t>(std::max(Tmax, 1u)) * H, 0u);
+    st.input_x_sf.assign(static_cast<size_t>(std::max(Tmax, 1u)) * (H / 64u), 0x7f7fu);
+    st.topk_idx.assign(static_cast<size_t>(std::max(Tmax, 1u)) * P, -1);
+    st.topk_weights.assign(static_cast<size_t>(std::max(Tmax, 1u)) * P, 0.0f);
+    st.w4_l1.assign(static_cast<size_t>(L) * I * H, 0u);
+    st.wsf_l1.assign(static_cast<size_t>(L) * sh.a_routed() * (H / 64u) * kBlockN, 0x8585u);
+    st.w4_l2.assign(static_cast<size_t>(L) * H * (I / 2u), 0u);
+    st.wsf_l2.assign(static_cast<size_t>(L) * sh.num_z_slices() * (I / 64u) * kBlockN, 0x8585u);
+    if (F > 0u) {
+        st.shared_w1.assign(static_cast<size_t>(F) * 2u * I * H, 0u);
+        st.shared_wsf1.assign(static_cast<size_t>(sh.a_shared()) * (H / 64u) * kBlockN, 0x7f7fu);
+        st.shared_w2.assign(static_cast<size_t>(F) * I * H, 0u);
+        st.shared_wsf2.assign(static_cast<size_t>(sh.num_z_slices()) * (F * I / 64u) * kBlockN, 0x7f7fu);
+    }
+    st.output_y.assign(static_cast<size_t>(std::max(Tmax, 1u)) * H * (fp32 ? 4u : 2u), 0xccu);
+    st.rms_weight.assign(static_cast<size_t>(H) * (fp32 ? 4u : 2u), 0u);
+    for (uint32_t h = 0u; h < H; ++h) {
+        const float wv = 1.0f + 0.0625f * static_cast<float>(h % 4u);
+        if (fp32) reinterpret_cast<float*>(st.rms_weight.data())[h] = wv;
+        else reinterpret_cast<uint16_t*>(st.rms_weight.data())[h] = f32_to_bf16_rne(wv);
+    }
+
+    st.cfg = RunConfig{};
+    st.cfg.protocol_version = kProtocolVersion;
+    st.cfg.epoch = epoch;
+    st.cfg.shape = sh;
+    st.cfg.pool_map = make_full5_pool_map(ng, nd, nw, ns, nc);
+    st.cfg.regions = rt;
+    st.cfg.workspace_base = reinterpret_cast<uint64_t>(st.ws.data());
+    st.cfg.workspace_bytes = rt.total_bytes;
+    st.cfg.activation_clamp = clamp_val;
+    st.cfg.output_y = reinterpret_cast<uint64_t>(st.output_y.data());
+    st.cfg.rms_weight = reinterpret_cast<uint64_t>(st.rms_weight.data());
+    st.cfg.rms_eps = 1e-5f;
+    st.cfg.output_is_fp32 = fp32 ? 1u : 0u;
+    st.cfg.enable_rms_norm = rms ? 1u : 0u;
+    st.cfg.input_x = reinterpret_cast<uint64_t>(st.input_x.data());
+    st.cfg.input_x_sf = reinterpret_cast<uint64_t>(st.input_x_sf.data());
+    st.cfg.topk_idx = reinterpret_cast<uint64_t>(st.topk_idx.data());
+    st.cfg.topk_weights = reinterpret_cast<uint64_t>(st.topk_weights.data());
+    st.cfg.w4_l1 = reinterpret_cast<uint64_t>(st.w4_l1.data());
+    st.cfg.wsf_l1 = reinterpret_cast<uint64_t>(st.wsf_l1.data());
+    st.cfg.w4_l2 = reinterpret_cast<uint64_t>(st.w4_l2.data());
+    st.cfg.wsf_l2 = reinterpret_cast<uint64_t>(st.wsf_l2.data());
+    if (F > 0u) {
+        st.cfg.shared_w1 = reinterpret_cast<uint64_t>(st.shared_w1.data());
+        st.cfg.shared_wsf1 = reinterpret_cast<uint64_t>(st.shared_wsf1.data());
+        st.cfg.shared_w2 = reinterpret_cast<uint64_t>(st.shared_w2.data());
+        st.cfg.shared_wsf2 = reinterpret_cast<uint64_t>(st.shared_wsf2.data());
+    }
+    comb::initialize_host_workspace(st.cfg, st.ws.data());
+}
+
+static void wire_full5_channels(std::vector<std::unique_ptr<Full5Rank>>& ranks, uint32_t nd, uint32_t nc) {
+    const uint32_t R = static_cast<uint32_t>(ranks.size());
+    const uint32_t c_send = comb::groups(nc).send;
+    for (uint32_t r = 0u; r < R; ++r) {
+        auto& st = *ranks[r];
+        st.channels.clear();
+        for (uint32_t peer = 0u; peer < R; ++peer) {
+            if (peer == r) continue;
+            const auto& pst = *ranks[peer];
+            // 1. D -> peer.d_recv_inbox
+            CommChannelDesc dch{};
+            dch.owner_pool = static_cast<uint32_t>(PoolId::kD);
+            dch.owner_worker_id = peer % nd;
+            dch.direction = static_cast<uint32_t>(CommDirection::kDispatchInput);
+            dch.peer_rank = peer;
+            dch.backend = static_cast<uint32_t>(CommBackend::kMte);
+            dch.local_reg_base = st.cfg.workspace_base; dch.local_reg_bytes = st.cfg.workspace_bytes;
+            dch.remote_reg_base = pst.cfg.workspace_base; dch.remote_reg_bytes = pst.cfg.workspace_bytes;
+            dch.remote_active_offset = pst.cfg.regions.d_recv_inbox.offset;
+            dch.remote_active_bytes = pst.cfg.regions.d_recv_inbox.bytes;
+            dch.remote_ctrl_offset = pst.cfg.regions.d_recv_inbox.offset;
+            dch.remote_ctrl_bytes = pst.cfg.regions.d_recv_inbox.bytes;
+            dch.explicit_payload_base = 1u; dch.queue_depth = 16u;
+            st.channels.push_back(dch);
+
+            // 2. D abort -> peer.peer_abort
+            CommChannelDesc dach{};
+            dach.owner_pool = static_cast<uint32_t>(PoolId::kD);
+            dach.owner_worker_id = 0u;
+            dach.direction = static_cast<uint32_t>(CommDirection::kAbortControl);
+            dach.peer_rank = peer;
+            dach.backend = static_cast<uint32_t>(CommBackend::kMte);
+            dach.local_reg_base = st.cfg.workspace_base; dach.local_reg_bytes = st.cfg.workspace_bytes;
+            dach.remote_reg_base = pst.cfg.workspace_base; dach.remote_reg_bytes = pst.cfg.workspace_bytes;
+            dach.remote_ctrl_offset = pst.cfg.regions.peer_abort.offset;
+            dach.remote_ctrl_bytes = pst.cfg.regions.peer_abort.bytes;
+            dach.explicit_payload_base = 1u; dach.queue_depth = 8u;
+            st.channels.push_back(dach);
+
+            // 3. C -> peer.return_buf & c_return_ctrl (one descriptor per Send worker)
+            for (uint32_t sw = 0u; sw < c_send; ++sw) {
+                CommChannelDesc cch{};
+                cch.owner_pool = static_cast<uint32_t>(PoolId::kC);
+                cch.owner_worker_id = sw;
+                cch.direction = static_cast<uint32_t>(CommDirection::kCombineReturn);
+                cch.peer_rank = peer;
+                cch.backend = static_cast<uint32_t>(CommBackend::kMte);
+                cch.local_reg_base = st.cfg.workspace_base; cch.local_reg_bytes = st.cfg.workspace_bytes;
+                cch.remote_reg_base = pst.cfg.workspace_base; cch.remote_reg_bytes = pst.cfg.workspace_bytes;
+                cch.remote_active_offset = pst.cfg.regions.return_buf.offset;
+                cch.remote_active_bytes = pst.cfg.regions.return_buf.bytes;
+                cch.remote_ctrl_offset = pst.cfg.regions.c_return_ctrl.offset;
+                cch.remote_ctrl_bytes = pst.cfg.regions.c_return_ctrl.bytes;
+                cch.explicit_payload_base = 1u; cch.queue_depth = 16u;
+                st.channels.push_back(cch);
+            }
+
+            // 4. C abort (worker 0) -> peer.peer_abort
+            CommChannelDesc cach{};
+            cach.owner_pool = static_cast<uint32_t>(PoolId::kC);
+            cach.owner_worker_id = 0u;
+            cach.direction = static_cast<uint32_t>(CommDirection::kAbortControl);
+            cach.peer_rank = peer;
+            cach.backend = static_cast<uint32_t>(CommBackend::kMte);
+            cach.local_reg_base = st.cfg.workspace_base; cach.local_reg_bytes = st.cfg.workspace_bytes;
+            cach.remote_reg_base = pst.cfg.workspace_base; cach.remote_reg_bytes = pst.cfg.workspace_bytes;
+            cach.remote_ctrl_offset = pst.cfg.regions.peer_abort.offset;
+            cach.remote_ctrl_bytes = pst.cfg.regions.peer_abort.bytes;
+            cach.explicit_payload_base = 1u; cach.queue_depth = 8u;
+            st.channels.push_back(cach);
+        }
+        st.cfg.comm_channels_ptr = st.channels.empty() ? 0u : reinterpret_cast<uint64_t>(st.channels.data());
+        st.cfg.num_comm_channels = static_cast<uint32_t>(st.channels.size());
+        CHECK(validate_run_config_status(st.cfg, true, kAllPoolsMask) == ValidateStatus::kOk);
+        comb::validate(st.cfg);
+    }
+}
+
+static void launch_cluster_full5(std::vector<std::unique_ptr<Full5Rank>>& ranks) {
+    std::vector<std::thread> threads;
+    for (auto& rp : ranks) {
+        Full5Rank* st = rp.get();
+        const uint32_t nd = st->cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kD)];
+        const uint32_t nw = st->cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)];
+        const uint32_t ng = st->cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)];
+        const uint32_t ns = st->cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kS)];
+        const uint32_t nc = st->cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
+
+        for (uint32_t i = 0u; i < nd; ++i) {
+            threads.emplace_back([st, i, nd]() {
+                Full5DispatchIO io(*st, i, nd);
+                dispatch::Engine<Full5DispatchIO, false> eng(st->cfg, i, nd, io, nullptr, 0u);
+                eng.run();
+            });
+        }
+        for (uint32_t i = 0u; i < nw; ++i) {
+            threads.emplace_back([st, i, nw]() {
+                weights::WeightsPlan plan{};
+                weights::load_weights_plan(st->cfg, plan);
+                CpuWeightsExpander exp{};
+                weights::run_weights_worker<HostAtomicMemOps>(plan, i, nw, exp);
+            });
+        }
+        for (uint32_t i = 0u; i < ng; ++i) {
+            threads.emplace_back([st, i]() {
+                CpuGmmTileExecutor exec{};
+                run_gmm_worker<HostAtomicMemOps>(st->cfg, i, exec);
+            });
+        }
+        for (uint32_t i = 0u; i < ns; ++i) {
+            threads.emplace_back([st, i, ns]() {
+                CpuSwigluTileEngine exec{};
+                swiglu::run_swiglu_pool_impl<HostAtomicMemOps>(st->cfg, i, ns, exec);
+            });
+        }
+        for (uint32_t i = 0u; i < nc; ++i) {
+            threads.emplace_back([&ranks, st, i, nc]() {
+                Full5CombineIO io(ranks, *st, i, nc);
+                comb::Engine<Full5CombineIO> eng(io, i, nc);
+                while (eng.step() == comb::Progress::pending) std::this_thread::yield();
+            });
+        }
+    }
+    for (auto& th : threads) th.join();
+}
+
+static std::vector<float> compute_golden_expert_row(
+    const Full5Rank& dst_rank, const Full5Rank& src_rank, bool is_shared,
+    uint32_t e_local, uint32_t token, float alpha
+) {
+    const uint32_t H = dst_rank.cfg.shape.hidden, I = dst_rank.cfg.shape.intermediate_hidden;
+    const uint32_t J = is_shared ? dst_rank.cfg.shape.shared_intermediate() : I;
+    const uint32_t num_a = J / (kBlockN / 2u), O = H / kBlockN;
+    std::vector<uint8_t> w1_fp8, w2_fp8;
+    const uint8_t *w1_ptr = nullptr, *w2_ptr = nullptr;
+    const uint16_t *wsf1_ptr = nullptr, *wsf2_ptr = nullptr;
+    uint32_t wsf_exp = 0u;
+    if (is_shared) {
+        w1_ptr = dst_rank.shared_w1.data(); w2_ptr = dst_rank.shared_w2.data();
+        wsf1_ptr = dst_rank.shared_wsf1.data(); wsf2_ptr = dst_rank.shared_wsf2.data();
+    } else {
+        const uint64_t w1_in = static_cast<uint64_t>(I) * H;
+        w1_fp8.resize(w1_in * 2u);
+        const uint8_t* s1 = dst_rank.w4_l1.data() + w4_l1_expert_byte_offset(e_local, H, I);
+        for (uint64_t i = 0u; i < w1_in; ++i) {
+            w1_fp8[2u * i] = unpack_fp4_nibble_to_fp8(s1[i] & 0x0fu);
+            w1_fp8[2u * i + 1u] = unpack_fp4_nibble_to_fp8((s1[i] >> 4) & 0x0fu);
+        }
+        const uint64_t w2_in = static_cast<uint64_t>(H) * (I / 2u);
+        w2_fp8.resize(w2_in * 2u);
+        const uint8_t* s2 = dst_rank.w4_l2.data() + w4_l2_expert_byte_offset(e_local, H, I);
+        for (uint64_t i = 0u; i < w2_in; ++i) {
+            w2_fp8[2u * i] = unpack_fp4_nibble_to_fp8(s2[i] & 0x0fu);
+            w2_fp8[2u * i + 1u] = unpack_fp4_nibble_to_fp8((s2[i] >> 4) & 0x0fu);
+        }
+        w1_ptr = w1_fp8.data(); w2_ptr = w2_fp8.data();
+        wsf1_ptr = dst_rank.wsf_l1.data(); wsf2_ptr = dst_rank.wsf_l2.data();
+        wsf_exp = e_local;
+    }
+    const uint8_t* x_row = src_rank.input_x.data() + static_cast<size_t>(token) * H;
+    const uint16_t* xsf_row = src_rank.input_x_sf.data() + static_cast<size_t>(token) * (H / 64u);
+    std::vector<uint8_t> x2_q(J, 0u);
+    std::vector<uint16_t> sf2_q(J / 64u, 0u);
+    const float lc = dst_rank.cfg.activation_clamp;
+    for (uint32_t a = 0u; a < num_a; ++a) {
+        float acc[kBlockN] = {};
+        for (uint32_t kb = 0u; kb < H / kBlockK; ++kb) {
+            const uint8_t* wt = w1_ptr + weight_tile_byte_offset(a, kb, H);
+            for (uint32_t g32 = 0u; g32 < 8u; ++g32) {
+                const uint32_t d0 = kb * kBlockK + g32 * 32u, sp = d0 / 64u, hi = (d0 / 32u) & 1u;
+                const float xs = ue8m0_to_float(static_cast<uint8_t>(hi ? (xsf_row[sp] >> 8) : (xsf_row[sp] & 0xffu)));
+                const uint16_t* wsr = wsf1_ptr + wsf_slice_elem_offset(wsf_exp, num_a, H, a, sp);
+                float xf[32];
+                for (uint32_t i = 0u; i < 32u; ++i) xf[i] = e4m3fn_to_f32(x_row[d0 + i]) * xs;
+                const uint8_t* wg = wt + static_cast<uint64_t>(g32) * kBlockN * 32u;
+                for (uint32_t c = 0u; c < kBlockN; ++c) {
+                    const float ws = ue8m0_to_float(static_cast<uint8_t>(hi ? (wsr[c] >> 8) : (wsr[c] & 0xffu)));
+                    float dot = 0.0f;
+                    for (uint32_t i = 0u; i < 32u; ++i) dot += xf[i] * e4m3fn_to_f32(wg[c * 32u + i]);
+                    acc[c] += dot * ws;
+                }
+            }
+        }
+        float zval[256];
+        for (uint32_t c = 0u; c < 256u; ++c) {
+            float gate = bf16_to_f32(f32_to_bf16_rne(acc[c]));
+            float up = bf16_to_f32(f32_to_bf16_rne(acc[256u + c]));
+            if (gate > lc) gate = lc;
+            if (up > lc) up = lc;
+            if (up < -lc) up = -lc;
+            const float v = (gate / (1.0f + std::exp(-gate))) * up;
+            zval[c] = is_shared ? v : (v * alpha);
+        }
+        for (uint32_t p = 0u; p < 4u; ++p) {
+            uint8_t sb[2] = {0u, 0u};
+            for (uint32_t half = 0u; half < 2u; ++half) {
+                const uint32_t c0 = p * 64u + half * 32u;
+                float amax = 0.0f;
+                for (uint32_t i = 0u; i < 32u; ++i) amax = std::max(amax, std::fabs(zval[c0 + i]));
+                float inv_s = 1.0f;
+                sb[half] = compute_ue8m0_scale(amax, inv_s);
+                for (uint32_t i = 0u; i < 32u; ++i) x2_q[a * 256u + c0 + i] = f32_to_e4m3fn_rn_sat(zval[c0 + i] * inv_s);
+            }
+            sf2_q[a * 4u + p] = static_cast<uint16_t>(sb[0]) | (static_cast<uint16_t>(sb[1]) << 8);
+        }
+    }
+    std::vector<float> out(H, 0.0f);
+    for (uint32_t j = 0u; j < O; ++j) {
+        float acc[kBlockN] = {};
+        for (uint32_t a = 0u; a < num_a; ++a) {
+            const uint8_t* wt = w2_ptr + weight_tile_byte_offset(j, a, J);
+            for (uint32_t g32 = 0u; g32 < 8u; ++g32) {
+                const uint32_t d0 = a * 256u + g32 * 32u, sp = d0 / 64u, hi = (d0 / 32u) & 1u;
+                const float xs = ue8m0_to_float(static_cast<uint8_t>(hi ? (sf2_q[sp] >> 8) : (sf2_q[sp] & 0xffu)));
+                const uint16_t* wsr = wsf2_ptr + wsf_slice_elem_offset(wsf_exp, O, J, j, sp);
+                float xf[32];
+                for (uint32_t i = 0u; i < 32u; ++i) xf[i] = e4m3fn_to_f32(x2_q[d0 + i]) * xs;
+                const uint8_t* wg = wt + static_cast<uint64_t>(g32) * kBlockN * 32u;
+                for (uint32_t c = 0u; c < kBlockN; ++c) {
+                    const float ws = ue8m0_to_float(static_cast<uint8_t>(hi ? (wsr[c] >> 8) : (wsr[c] & 0xffu)));
+                    float dot = 0.0f;
+                    for (uint32_t i = 0u; i < 32u; ++i) dot += xf[i] * e4m3fn_to_f32(wg[c * 32u + i]);
+                    acc[c] += dot * ws;
+                }
+            }
+        }
+        for (uint32_t c = 0u; c < kBlockN; ++c) out[j * kBlockN + c] = bf16_to_f32(f32_to_bf16_rne(acc[c]));
+    }
+    return out;
+}
+
+static void verify_cluster_output_y(const std::vector<std::unique_ptr<Full5Rank>>& ranks) {
+    for (uint32_t r = 0u; r < ranks.size(); ++r) {
+        const auto& st = *ranks[r];
+        const uint32_t T = st.cfg.shape.num_tokens, P = st.cfg.shape.num_topk;
+        const uint32_t H = st.cfg.shape.hidden, L = st.cfg.shape.local_experts();
+        const bool has_sh = (st.cfg.shape.num_shared_experts > 0u);
+        for (uint32_t t = 0u; t < T; ++t) {
+            std::vector<float> sum(H, 0.0f);
+            for (uint32_t p = 0u; p < P; ++p) {
+                const int64_t eg = st.topk_idx[t * P + p];
+                if (eg < 0) continue;
+                const uint32_t dst_r = static_cast<uint32_t>(eg) / L;
+                const uint32_t el = static_cast<uint32_t>(eg) % L;
+                const auto row_z = compute_golden_expert_row(*ranks[dst_r], st, false, el, t, st.topk_weights[t * P + p]);
+                for (uint32_t h = 0u; h < H; ++h) sum[h] += row_z[h];
+            }
+            if (has_sh) {
+                const auto sh_z = compute_golden_expert_row(st, st, true, 0u, t, 1.0f);
+                for (uint32_t h = 0u; h < H; ++h) sum[h] += sh_z[h];
+            }
+            if (st.cfg.enable_rms_norm) {
+                float sq = 0.0f;
+                for (uint32_t h = 0u; h < H; ++h) {
+                    const float x = st.cfg.output_is_fp32 ? sum[h] : bf16_to_f32(f32_to_bf16_rne(sum[h]));
+                    sum[h] = x; sq += x * x;
+                }
+                const float inv_rms = 1.0f / std::sqrt(sq / static_cast<float>(H) + st.cfg.rms_eps);
+                for (uint32_t h = 0u; h < H; ++h) {
+                    const float w = st.cfg.output_is_fp32
+                                        ? reinterpret_cast<const float*>(st.rms_weight.data())[h]
+                                        : bf16_to_f32(reinterpret_cast<const uint16_t*>(st.rms_weight.data())[h]);
+                    sum[h] = sum[h] * inv_rms * w;
+                }
+            }
+            for (uint32_t h = 0u; h < H; ++h) {
+                if (st.cfg.output_is_fp32) {
+                    const float got = reinterpret_cast<const float*>(st.output_y.data())[static_cast<size_t>(t) * H + h];
+                    CHECK(std::fabs(got - sum[h]) < 1e-5f);
+                } else {
+                    const float got = bf16_to_f32(reinterpret_cast<const uint16_t*>(st.output_y.data())[static_cast<size_t>(t) * H + h]);
+                    const float ref = bf16_to_f32(f32_to_bf16_rne(sum[h]));
+                    CHECK(got == ref);
+                }
+            }
+        }
+    }
+}
+
+// Case 1: README §6 Example #1 & #2 end-to-end across all 5 real pools -> Y[0,0]
+static void test_full5_readme_acceptance() {
+    for (int ex = 1; ex <= 2; ++ex) {
+        std::vector<std::unique_ptr<Full5Rank>> ranks;
+        ranks.push_back(std::make_unique<Full5Rank>());
+        init_rank(*ranks[0], 1u, 0u, 1u, 0u, 1u, 1u, 1u, 1024u, 512u, 1u, 4u, 2u, 2u, 2u, 4u, 7u);
+        auto& st = *ranks[0];
+        st.topk_idx[0] = 0; st.topk_weights[0] = 0.5f;
+        if (ex == 2) {
+            st.input_x[0] = 0x38u;
+            set_w4_elem(st.w4_l1.data(), 1024u, 0u, 0u, 0x2u);
+            set_w4_elem(st.w4_l1.data(), 1024u, 0u, 256u, 0x2u);
+            set_w4_elem(st.w4_l2.data(), 512u, 0u, 0u, 0x2u);
+        }
+        wire_full5_channels(ranks, 2u, 4u);
+        launch_cluster_full5(ranks);
+
+        CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.d_end, 0u) == 7u);
+        CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.w_end, 0u) == 7u);
+        CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.g_end, 0u) == 7u);
+        CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.s_end, 0u) == 7u);
+        CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.c_end, 0u) == 7u);
+        CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.block_free, 0u) == 1u);
+        const float expected = (ex == 1) ? 0.0f : 0.375f;
+        const auto* y = reinterpret_cast<const uint16_t*>(st.output_y.data());
+        CHECK(bf16_to_f32(y[0]) == expected);
+        for (uint32_t h = 1u; h < 1024u; ++h) CHECK(bf16_to_f32(y[h]) == 0.0f);
+    }
+    std::printf("[PASS] test_full5_readme_acceptance (#1 zero & #2 0.375 -> Y[0,0], all 5 End==7)\n");
+}
+
+// Case 2: R=1, L=7 3-round + F=2 + B=1 real Combine Free wraparound + RMSNorm + FP32/BF16 + multi-epoch 7->12->19
+static void test_full5_b1_f2_l7_rms_multi_epoch() {
+    for (bool fp32 : {false, true}) {
+        const uint32_t H = 1024u, I = 512u, L = 7u, F = 2u, T = 5u, P = 3u, B = 1u;
+        std::vector<std::unique_ptr<Full5Rank>> ranks;
+        ranks.push_back(std::make_unique<Full5Rank>());
+        init_rank(*ranks[0], 1u, 0u, L, F, T, T, P, H, I, B, 4u, 2u, 2u, 2u, 4u, 7u, fp32, /*rms=*/true);
+        auto& st = *ranks[0];
+        std::mt19937 rng(20261221u + (fp32 ? 1u : 0u));
+        const uint8_t fp8_vals[] = {0x38u, 0x3cu, 0xb8u, 0x30u};
+        const uint8_t fp4_vals[] = {0x0u, 0x1u, 0x2u, 0xau};
+        for (auto& v : st.input_x) v = fp8_vals[rng() % 4];
+        for (size_t i = 0u; i < st.w4_l1.sz; ++i) st.w4_l1.data()[i] = static_cast<uint8_t>(fp4_vals[rng() % 4] | (fp4_vals[rng() % 4] << 4));
+        for (size_t i = 0u; i < st.w4_l2.sz; ++i) st.w4_l2.data()[i] = static_cast<uint8_t>(fp4_vals[rng() % 4] | (fp4_vals[rng() % 4] << 4));
+        for (auto& v : st.shared_w1) v = fp8_vals[rng() % 4];
+        for (auto& v : st.shared_w2) v = fp8_vals[rng() % 4];
+        const int64_t routes[5][3] = {{1, -1, 6}, {2, 4, -1}, {1, 2, 6}, {4, -1, 1}, {6, 2, 4}};
+        for (uint32_t t = 0u; t < T; ++t) {
+            for (uint32_t p = 0u; p < P; ++p) {
+                st.topk_idx[t * P + p] = routes[t][p];
+                st.topk_weights[t * P + p] = (routes[t][p] < 0) ? 0.0f : (0.25f + 0.1f * static_cast<float>(p));
+            }
+        }
+        wire_full5_channels(ranks, 2u, 4u);
+
+        for (uint32_t ep : {7u, 12u, 19u}) {
+            st.cfg.epoch = ep;
+            zero_local_signals_host(st.ws.data(), st.cfg.regions);
+            comb::initialize_host_workspace(st.cfg, st.ws.data());
+            launch_cluster_full5(ranks);
+
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.d_end, 0u) == ep);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.w_end, 0u) == ep);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.g_end, 0u) == ep);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.s_end, 0u) == ep);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.c_end, 0u) == ep);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.block_free, 0u) == 5u);
+            verify_cluster_output_y(ranks);
+        }
+    }
+    std::printf("[PASS] test_full5_b1_f2_l7_rms_multi_epoch (B=1 real Free, L=7, F=2, BF16+FP32+RMS, ep 7->12->19)\n");
+}
+
+// Case 3: Multi-rank R=4 FULL 5-pool concurrent pipeline (with empty rank 3 T=0)
+static void test_full5_multirank_r4_end_to_end() {
+    const uint32_t R = 4u, L = 4u, E = R * L, F = 1u, Tmax = 6u, P = 4u, H = 1024u, I = 512u, B = 2u;
+    const uint32_t T_per_rank[4] = {5u, 4u, 3u, 0u};
+    std::vector<std::unique_ptr<Full5Rank>> ranks;
+    std::mt19937 rng(999u);
+    const uint8_t fp8_vals[] = {0x38u, 0x3cu, 0xb8u, 0x30u};
+    const uint8_t fp4_vals[] = {0x0u, 0x1u, 0x2u, 0xau};
+
+    for (uint32_t r = 0u; r < R; ++r) {
+        ranks.push_back(std::make_unique<Full5Rank>());
+        init_rank(*ranks[r], R, r, E, F, T_per_rank[r], Tmax, P, H, I, B, 4u, 2u, 2u, 2u, 4u, 9u, false, true);
+        auto& st = *ranks[r];
+        for (auto& v : st.input_x) v = fp8_vals[rng() % 4];
+        for (size_t i = 0u; i < st.w4_l1.sz; ++i) st.w4_l1.data()[i] = static_cast<uint8_t>(fp4_vals[rng() % 4] | (fp4_vals[rng() % 4] << 4));
+        for (size_t i = 0u; i < st.w4_l2.sz; ++i) st.w4_l2.data()[i] = static_cast<uint8_t>(fp4_vals[rng() % 4] | (fp4_vals[rng() % 4] << 4));
+        for (auto& v : st.shared_w1) v = fp8_vals[rng() % 4];
+        for (auto& v : st.shared_w2) v = fp8_vals[rng() % 4];
+        for (uint32_t t = 0u; t < T_per_rank[r]; ++t) {
+            for (uint32_t p = 0u; p < P; ++p) {
+                const int64_t eg = (p == 3u && (t & 1u)) ? -1 : static_cast<int64_t>((r * 5u + t * 3u + p * 4u) % E);
+                st.topk_idx[t * P + p] = eg;
+                st.topk_weights[t * P + p] = (eg < 0) ? 0.0f : (0.2f + 0.15f * static_cast<float>(p));
+            }
+        }
+    }
+    wire_full5_channels(ranks, 2u, 4u);
+    launch_cluster_full5(ranks);
+
+    for (uint32_t r = 0u; r < R; ++r) {
+        const auto& st = *ranks[r];
+        CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.d_end, 0u) == 9u);
+        CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.w_end, 0u) == 9u);
+        CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.g_end, 0u) == 9u);
+        CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.s_end, 0u) == 9u);
+        CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.c_end, 0u) == 9u);
+    }
+    verify_cluster_output_y(ranks);
+    std::printf("[PASS] test_full5_multirank_r4_end_to_end (R=4, B=2, empty rank 3, RMS=1, all 12 tokens Y exact)\n");
+}
+
+// Case 4: 5-Pool cross-rank Abort propagation (invalid 64-bit topk_idx -> all 5 pools drain, 0 forged End)
+static void test_full5_five_pool_abort() {
+    const uint32_t R = 2u, E = 4u, F = 0u, Tmax = 4u, P = 2u, H = 1024u, I = 512u, B = 2u;
+    std::vector<std::unique_ptr<Full5Rank>> ranks;
+    for (uint32_t r = 0u; r < R; ++r) {
+        ranks.push_back(std::make_unique<Full5Rank>());
+        init_rank(*ranks[r], R, r, E, F, 2u, Tmax, P, H, I, B, 2u, 2u, 2u, 2u, 4u, 11u);
+        for (uint32_t t = 0u; t < 2u; ++t) {
+            ranks[r]->topk_idx[t * P + 0u] = 0; ranks[r]->topk_idx[t * P + 1u] = 2;
+            ranks[r]->topk_weights[t * P + 0u] = 0.5f; ranks[r]->topk_weights[t * P + 1u] = 0.5f;
+        }
+    }
+    ranks[0]->topk_idx[1] = (1LL << 32);
+    wire_full5_channels(ranks, 2u, 4u);
+    launch_cluster_full5(ranks);
+
+    for (uint32_t r = 0u; r < R; ++r) {
+        const auto& st = *ranks[r];
+        CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.d_end, 0u) == 0u);
+        CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.w_end, 0u) == 0u);
+        CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.g_end, 0u) == 0u);
+        CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.s_end, 0u) == 0u);
+        CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.c_end, 0u) == 0u);
+    }
+    std::printf("[PASS] test_full5_five_pool_abort (2-rank 5-pool clean drain, DEnd=WEnd=SEnd=GEnd=CEnd=0)\n");
+}
+
+}  // namespace
+
+int main() {
+    test_full5_readme_acceptance();
+    test_full5_b1_f2_l7_rms_multi_epoch();
+    test_full5_multirank_r4_end_to_end();
+    test_full5_five_pool_abort();
+    std::printf("ALL Stage 4 FULL 5-POOL (D+W+G+S+C) CPU integration tests PASSED.\n");
+    return 0;
+}

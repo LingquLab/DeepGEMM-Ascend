@@ -501,17 +501,33 @@ struct Engine {
         }
         const bool batch = workers > 1u && id >= g.send && reduce_ready && !reduced;
         if (failed || io.stopped(batch ? StopSite::reduce : StopSite::step)) {
-            if (id == 0u && io.load(io.run.regions.d_end) == io.run.epoch) {
+            const bool d_ended = io.load(io.run.regions.d_end) == io.run.epoch;
+            if (id == 0u && d_ended) {
                 if (abort_peer < io.run.shape.num_ranks) {
                     if (io.notify(abort_peer, true)) ++abort_peer;
                 }
             }
             io.finish_reduce();
-            // S0 must not exit between its last DEnd read and D handing off
-            // abort responsibility. Keep checking the handoff on a local stop;
-            // an aborted D that never publishes DEnd is handled by Host timeout.
-            return io.drained() && (id != 0u || abort_peer == io.run.shape.num_ranks) ?
-                Progress::stopped : Progress::pending;
+            // S0 must wait for DEnd handoff only when a local non-D pool aborted
+            // before DEnd on a multi-rank run and no PeerAbort has arrived yet.
+            // When R <= 1, D itself aborted (Abort[kD] == epoch), or any PeerAbort
+            // is already visible (from a remote rank or D's abort broadcast), D
+            // will never publish DEnd and abort broadcast is already handled.
+            bool abort_done = (id != 0u) || (abort_peer == io.run.shape.num_ranks) ||
+                              (io.run.shape.num_ranks <= 1u);
+            if (!abort_done && !d_ended) {
+                if (io.load(io.run.regions.abort_slots, static_cast<uint32_t>(PoolId::kD)) == io.run.epoch) {
+                    abort_done = true;
+                } else {
+                    for (uint32_t r = 0u; r < io.run.shape.num_ranks; ++r) {
+                        if (io.load(io.run.regions.peer_abort, r) == io.run.epoch) {
+                            abort_done = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            return io.drained() && abort_done ? Progress::stopped : Progress::pending;
         }
         if (io.load(io.run.regions.c_end) == io.run.epoch) return Progress::complete;
         if (id < g.send) {

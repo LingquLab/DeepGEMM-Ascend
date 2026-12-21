@@ -144,3 +144,101 @@ g++ -std=c++20 -O2 -Ideep_gemm/include -I"${ASCEND_HOME_PATH}/include" \
 # 先用 ascendc-npu-status 确认目标 NPU 空闲，再执行 func / bench / all
 /tmp/wgs_stage2_npu_host /tmp/wgs_stage2_npu.o <idle_dev_id> all
 ```
+
+---
+
+## 5. 阶段 3 四池联调（① D + ② W + ③ G + ④ S，Mock Free）
+
+### 5.1 CPU 多线程四池联调（`-O2` / `ASan+UBSan` / `TSan`）
+
+```bash
+g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror -Ideep_gemm/include \
+  tests/megamoe_pooled/test_dwgs_cpu.cpp -o /tmp/test_dwgs_cpu && /tmp/test_dwgs_cpu
+
+g++ -std=c++20 -O1 -g -pthread -fsanitize=address,undefined -Wall -Wextra -Werror -Ideep_gemm/include \
+  tests/megamoe_pooled/test_dwgs_cpu.cpp -o /tmp/test_dwgs_asan && /tmp/test_dwgs_asan
+
+g++ -std=c++20 -O1 -g -pthread -fsanitize=thread -Wno-tsan -Wall -Wextra -Werror -Ideep_gemm/include \
+  tests/megamoe_pooled/test_dwgs_cpu.cpp -o /tmp/test_dwgs_tsan && /tmp/test_dwgs_tsan
+```
+
+### 5.2 Ascend A5 单卡四池实核联调（`dav-3510` + CANN 9.3.0）
+
+> 注意：引入 Dispatch 的 SIMT VF 后，**不要**传 `--cce-disable-vf-stack-reserved-ubuf`，保持默认 UB 栈预留即可让 `D + W + G + S` 统一编译通过。
+
+```bash
+export CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts
+bisheng -O2 --npu-arch=dav-3510 --cce-aicore-only \
+  -mllvm -enable-hiipu-vf-loop-unroll \
+  -mllvm -cce-aicore-dcpreload-args=false \
+  -Wno-deprecated-declarations -std=c++20 \
+  -Ideep_gemm/include -I"${ASCEND_HOME_PATH}/aarch64-linux/asc/include/adv_api" \
+  -c tests/megamoe_pooled/dwgs_stage3_npu.asc -o /tmp/dwgs_stage3_npu.rel.o
+
+ld.lld -m aicorelinux -Ttext 0 --no-mmap-output-file \
+  /tmp/dwgs_stage3_npu.rel.o -o /tmp/dwgs_stage3_npu.o
+
+g++ -std=c++20 -O2 -Ideep_gemm/include -I"${ASCEND_HOME_PATH}/include" \
+  tests/megamoe_pooled/dwgs_stage3_npu_host.cpp \
+  -L"${ASCEND_HOME_PATH}/lib64" -lascendcl -o /tmp/dwgs_stage3_npu_host
+
+/tmp/dwgs_stage3_npu_host /tmp/dwgs_stage3_npu.o <idle_dev_id> all
+```
+
+---
+
+## 6. 阶段 4 全五池完整算子联调（① D + ② W + ③ G + ④ S + ⑤ C，零 Mock）
+
+### 6.1 CPU 多线程五池端到端联调（`-O2` / `ASan+UBSan` / `TSan`）
+
+```bash
+g++ -std=c++20 -O2 -pthread -Wall -Wextra -Werror -Ideep_gemm/include \
+  tests/megamoe_pooled/test_full5_cpu.cpp -o /tmp/test_full5_cpu && /tmp/test_full5_cpu
+
+g++ -std=c++20 -O1 -g -pthread -fsanitize=address,undefined -Wall -Wextra -Werror -Ideep_gemm/include \
+  tests/megamoe_pooled/test_full5_cpu.cpp -o /tmp/test_full5_asan && /tmp/test_full5_asan
+
+g++ -std=c++20 -O1 -g -pthread -fsanitize=thread -Wno-tsan -Wall -Wextra -Werror -Ideep_gemm/include \
+  tests/megamoe_pooled/test_full5_cpu.cpp -o /tmp/test_full5_tsan && /tmp/test_full5_tsan
+```
+
+覆盖项：
+- README §6 示例 #1/#2 端到端 `X -> Y` 输出校验与五池 `End == epoch` 收敛；
+- `B=1` 由真实 Combine 驱动的 `Free` 环形复用、`L=7`、`F=2`、BF16+FP32+RMSNorm、多 epoch (`7 -> 12 -> 19`) 复用；
+- `R=4` 多 rank（含空 rank `T=0`）全五池端到端 `output_y` 校验；
+- 2-rank 全五池 pre-`DEnd` Abort 广播与干净退出（`DEnd=WEnd=SEnd=GEnd=CEnd=0`）。
+
+### 6.2 Ascend A5 96 核全五池实核联调与基准（`32G + 16W + 16D + 16S + 16C`，`dav-3510` + CANN 9.3.0）
+
+```bash
+export CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts
+bisheng -O2 --npu-arch=dav-3510 --cce-aicore-only \
+  -mllvm -enable-hiipu-vf-loop-unroll \
+  -mllvm -cce-aicore-dcpreload-args=false \
+  -Wno-deprecated-declarations -std=c++20 \
+  -Ideep_gemm/include -I"${TILEXR_INCLUDE_DIR}" \
+  -I"${ASCEND_HOME_PATH}/aarch64-linux/asc/include/adv_api" \
+  -c tests/megamoe_pooled/full5_stage4_npu.asc -o /tmp/full5_stage4_npu.rel.o
+
+ld.lld -m aicorelinux -Ttext 0 --no-mmap-output-file \
+  /tmp/full5_stage4_npu.rel.o -o /tmp/full5_stage4_npu.o
+
+g++ -std=c++20 -O2 -Ideep_gemm/include -I"${ASCEND_HOME_PATH}/include" \
+  tests/megamoe_pooled/full5_stage4_npu_host.cpp \
+  -L"${ASCEND_HOME_PATH}/lib64" -lascendcl -o /tmp/full5_stage4_npu_host
+
+/tmp/full5_stage4_npu_host /tmp/full5_stage4_npu.o <idle_dev_id> all
+```
+
+### 6.3 Ascend A5 实机实测记录（`a5-31221` NPU 7 / CANN `9.3.0.P257` / `dav-3510`）
+
+| 阶段 / 场景 | 核分配 | Cold L2 (256 MiB) mean | p50 | Hot L2 mean | 功能 / 精度 |
+|---|---|---:|---:|---:|---|
+| Stage 3 (`D+W+G+S`) `BS=256 L=6 F=1` | `32G+16W+12D+18S` | `314.07 us` | `313.50 us` | `317.84 us` | 5/5 PASS (`max_rel=0.00633`) |
+| Stage 3 (`D+W+G+S`) `BS=1024 L=6 F=0` | `32G+16W+16D+18S` | `679.69 us` | `679.63 us` | `681.87 us` | 5/5 PASS |
+| Stage 3 (`D+W+G+S`) `BS=1024 L=6 F=1` | `32G+16W+16D+18S` | `729.43 us` | `729.40 us` | `732.97 us` | 5/5 PASS |
+| Stage 4 (`D+W+G+S+C`) `BS=256 L=6 F=1 B=16` | `32G+16W+16D+16S+16C` (96c) | `388.72 us` | `390.56 us` | `392.70 us` | 5/5 PASS (`max_rel=0.00762`) |
+| Stage 4 (`D+W+G+S+C`) `BS=1024 L=6 F=0 B=52` | `32G+16W+16D+16S+16C` (96c) | `887.38 us` | `886.65 us` | `891.04 us` | 5/5 PASS |
+| Stage 4 (`D+W+G+S+C`) `BS=1024 L=6 F=1 B=60` | `32G+16W+16D+16S+16C` (96c) | `1045.63 us` | `1044.16 us` | `1047.66 us` | 5/5 PASS |
+| Stage 4 (`D+W+G+S+C`) `BS=1024 L=6 F=1 B=16 ring` | `32G+16W+16D+16S+16C` (96c) | `1323.04 us` | `1328.25 us` | `1326.50 us` | 5/5 PASS |
+

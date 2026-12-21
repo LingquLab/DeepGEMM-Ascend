@@ -72,7 +72,7 @@ python3 tests/megamoe_pooled/run_combine_profile.py run 1 192.0.2.10 --mode plai
 
 将两端的 `--mode plain` 同时改为 `light` 或 `full` 即可诊断；必须先构建对应模式。
 加 `--dry-run` 只查看计划，不要求 CANN、产物或 NPU。端口分别为 29930、29931、
-29932，`--port` 可更换三个模式的基址。自定义 Shape 使用下文低层启动器。
+29932，D7 和首 token 诊断使用 29933、29934，`--port` 可更换基址。自定义 Shape 使用下文低层启动器。
 
 每次正式启动前，按 120 秒窗口等待本地八张卡空闲，单次查询超时 6 秒；运行期间逐秒查询 `npu-smi`
 并按父子关系及进程启动时间识别本任务 PID。额外 PID、未知观测、查询错误或
@@ -98,6 +98,47 @@ kernel Task Duration。诊断模式与普通版是不同二进制，不能混合
 未知状态或监控错误。首次请求在启动前因占用查询不确定被拒绝，未启动 NPU；
 只读诊断及重新空闲检查后接受第二次请求。本轮未测 light/full。
 [完整实测与历史 V8 参考](../../docs/specs/megamoe-pooled/05-combine-validation.md#b45a6f4-consolidated-v8-plain-pass-2026-12-21)。
+
+## D7 通信时间线与首 token 测量
+
+用 `plain` 比较 8+8、10+6、12+4 的性能，再用 `d7` 分析同一核数配置下的发送与归约。
+`d7-token` 单独测量首 token 完成延迟，在第一次预取后和第一次输出写回发射后
+分别加入 MTE2→S、MTE3→S 等待。它会干扰预取流水，不能用该模式评估吞吐。
+两种 D7 模式限定上述 EP16 固定负载和全宽归约，均预热 3 轮、采集 10 轮。
+
+两端先用同一参数构建，再各自运行对应节点。改变核数后重编并保留原报告。
+
+```bash
+runner=tests/megamoe_pooled/run_combine_profile.py
+mode=d7  # 或 d7-token、plain
+COMBINE_SEND_WORKERS=8 python3 "$runner" build --mode "$mode"
+python3 "$runner" run "$NODE_RANK" "$MASTER_ADDR" --mode "$mode"
+```
+
+沿用上面的 `summary` 命令。两份节点报告的 `timeline` 保存正式轮次的逐核记录和
+对应时钟模型，原始日志包含预热轮。汇总新增 `intervals_us` 和 `critical`。
+前者按核、批次或发送与接收的配对统计，各项有自己的样本数。后者列出每轮
+最慢 rank、该 rank 最晚完成的 Reduce 核，以及该核最后观察到的来源。
+
+| 问题 | 汇总字段与口径 |
+|---|---|
+| 初始化做了多久 | `send.init/config/io/peers` 及对应的 `reduce.*` 分别记录总时间、配置加载、IO 构造和 Peer 准备 |
+| 首末 WQE 和门铃何时发生 | `send.entry_to_*` 从各 Send 核 Entry 起算，`send.init_to_*` 从初始化完成起算。WQE 取 UB 填写后进入 submit 的时间，DB 取门铃调用返回时间 |
+| 每批实际开销 | `data0` 为第一批，依次递增。`sq_copy` 覆盖含回绕在内的 SQ 搬运到同步完成，`doorbell` 为调用前后差值。`db_to_poll` 和 `db_to_cqe` 为返回到首次轮询及观察到有效完成的间隔 |
+| 何时收齐通知 | `reduce.local_last_db_to_all_ready` 从本 rank 最后数据门铃到本核收齐。`remote.last_data_db_to_all_ready` 从来源 rank 最后数据门铃算起，涵盖全卡汇合和其他来源拖尾 |
+| Ready 传递多久 | `remote.ready_db_to_seen` 和 `remote.ready_db_to_all_ready` 分别从真实 Ready 门铃返回算到接收核看到该来源和收齐全部来源。`reduce.ready_spread` 是同一核首末命中之差 |
+| 收齐后第一个 token 多久完成 | `reduce.ready_to_prefetch`、`reduce.ready_to_emit` 分别测到首次预取及首次矢量归约调用前。`d7-token` 的 `reduce.ready_to_first_output` 测到第一次写回完成被观察到。`reduce.active_per_token` 为活动区间除以 token 数 |
+
+设备日志以 `COMBINE_D7` 开头。每条记录沿用 D6 的九个阶段时间戳，扩展字段使用
+原始 tick（1000 tick/μs）。每核最多保存 16 批，超出容量、CQE 覆盖行数不符、
+来源缺失或事件倒序会使该次采集失败。每条 WQE 读钟更新本批末条时刻，批内只保留
+首末值，敲门铃后写出。每批 `ready_mask` 为零表示数据，非零表示 URMA 通知目标位图。
+同机 MTE 和自环仅记录 `ready_sent`，没有门铃。每个 Reduce 核的 `observed` 按来源编号排列。
+
+跨卡间隔按同一轮各自的 `本地 tick + offset` 计算。保留负值，结合
+`remote.clock_halfwidth`（两端估计误差半宽之和）解读。门铃到完成或 Ready 被观察
+到的间隔包含软件调度、轮询和打点开销。数据门铃只代表来源 rank 的整体发送边界，
+不能将它与某个目标的单条数据包一一对应。
 
 ## 启动 EP8、EP16 和其他 8 的倍数
 

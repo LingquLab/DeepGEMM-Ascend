@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-"""Build/profile consolidated Combine in plain, light or full mode on EP16."""
+"""Build/profile consolidated Combine and D7 timelines on EP16."""
 
 import argparse
 import csv
@@ -19,6 +19,7 @@ import tempfile
 import threading
 
 import combine_occupancy as occupancy
+import combine_timeline
 import run_combine_distributed as launcher
 
 
@@ -26,6 +27,8 @@ MODES = {
     "plain": {"trace": "0", "kernel": "pooled_combine_snapshot", "iterations": 30, "warmup": 10},
     "light": {"trace": "light", "kernel": "pooled_combine_snapshot_light", "iterations": 13, "warmup": 3},
     "full": {"trace": "1", "kernel": "pooled_combine_snapshot_trace", "iterations": 13, "warmup": 3},
+    "d7": {"trace": "d7", "kernel": "pooled_combine_snapshot_d7", "iterations": 13, "warmup": 3},
+    "d7-token": {"trace": "d7-token", "kernel": "pooled_combine_snapshot_d7_token", "iterations": 13, "warmup": 3},
 }
 BUILD = Path(__file__).with_name("run_combine_distributed.sh").resolve()
 ROOT = launcher.DEFAULT_BUILD_DIR.parent / "pooled_combine_profile"
@@ -123,9 +126,13 @@ def run_phase(args, root):
     samples = {str(item["rank"]): durations(opts.log_dir / f"prof_{item['rank']}", config["kernel"],
                                           config["iterations"], config["warmup"])
                for item in plan["processes"]}
-    return {**manifest, "node": args.node_rank, "master": args.master_addr, "port": port,
+    report = {**manifest, "node": args.node_rank, "master": args.master_addr, "port": port,
             "kernel": config["kernel"], "iterations": config["iterations"], "warmup": config["warmup"],
             "samples_us": samples, "monitor": monitor}
+    if mode.startswith("d7"):
+        report["timeline"] = combine_timeline.collect(opts.log_dir, map(int, samples),
+                                                       config["warmup"], config["iterations"])
+    return report
 
 
 def summarize(paths):
@@ -152,10 +159,13 @@ def summarize(paths):
                 raise ValueError(f"Invalid rank {rank} samples")
             ranks.append(values)
     maxima = [max(epoch) for epoch in zip(*ranks)]
-    return {"implementation": IMPLEMENTATION, "mode": a["mode"], "samples": count,
+    result = {"implementation": IMPLEMENTATION, "mode": a["mode"], "samples": count,
             "epoch_maxima_us": maxima, "min_us": min(maxima), "p50_us": statistics.median(maxima),
             "mean_us": statistics.mean(maxima), "p95_us": sorted(maxima)[math.ceil(.95 * count) - 1],
             "max_us": max(maxima), "stddev_us": statistics.pstdev(maxima)}
+    if a["mode"].startswith("d7"):
+        result.update(combine_timeline.summarize(reports))
+    return result
 
 
 def main():
@@ -167,7 +177,7 @@ def main():
     run.add_argument("node_rank", type=int, choices=(0, 1))
     run.add_argument("master_addr")
     run.add_argument("--mode", choices=MODES, default="plain")
-    run.add_argument("--port", type=int, default=29930, help="base of three mode ports")
+    run.add_argument("--port", type=int, default=29930, help="base of five mode ports")
     run.add_argument("--dry-run", action="store_true")
     commands.add_parser("summary").add_argument("reports", type=Path, nargs=2)
     args = parser.parse_args()
@@ -176,8 +186,8 @@ def main():
     elif args.action == "summary":
         print(json.dumps(summarize(args.reports), indent=2))
     else:
-        if not 1 <= args.port <= 65533:
-            parser.error("base port must be between 1 and 65533")
+        if not 1 <= args.port <= 65535 - list(MODES).index(args.mode):
+            parser.error("base port plus mode offset must fit a TCP port")
         if not args.dry_run and (not shutil.which("msprof") or not shutil.which("npu-smi")):
             parser.error("load CANN and add msprof and npu-smi to PATH")
         root = ROOT

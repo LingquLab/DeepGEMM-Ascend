@@ -81,6 +81,11 @@ struct DeviceIO {
     __aicore__ void begin_slot() {}
     __aicore__ void end_slot() {}
     __aicore__ void observed_ready(uint32_t) {}
+#ifdef DEEP_GEMM_COMBINE_D7
+    __aicore__ void mark_all_data_done() {
+        if (data.trace.out) DeviceMemOps::store64(&data.trace.out->all_data_done, DeviceMemOps::now_cycle());
+    }
+#endif
 
     __aicore__ BlockDesc block(uint32_t s) const {
         auto* b = block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s);

@@ -1,6 +1,7 @@
 // Copyright (c) 2026, DeepGEMM Ascend contributors.
 // Offline integration checks for distributed fixtures and their error oracle.
 #include "combine_distributed.hpp"
+#define DEEP_GEMM_COMBINE_D7 1
 #include "combine_trace.hpp"
 #include "combine_clock.hpp"
 #include <cstdio>
@@ -247,7 +248,54 @@ void test_trace_record() {
     t::require(!trace::valid(reducer, 2, 3, 8, false, true, 16), "impossible work duration accepted");
 }
 
+void test_d7() {
+    namespace trace = pooled_combine_trace;
+    trace::Output row{};
+    auto& d = row.timeline;
+    row.ticks[trace::entry] = 1;
+    d.config_loaded = 2;
+    d.io_built = 3;
+    d.peers_done = 4;
+    row.ticks[trace::initialized] = 5;
+    row.ticks[trace::first_send] = 6;
+    row.ticks[trace::data_done] = 20;
+    d.all_data_done = 21;
+    row.ticks[trace::notify_done] = 40;
+    d.ready_sent[0] = 22;
+    d.batches = 2;
+    d.batch[0] = {32, 0, 7, 8, 9, 10, 11, 12, 13, 1, 15, 32};
+    d.batch[1] = {1, 1u << 8, 23, 23, 24, 25, 26, 27, 28, 0, 29, 1};
+    auto valid = [&] { return trace::valid_timeline(row, 8, 32, false); };
+    t::require(valid(), "D7 data and Ready batches");
+    d.batch[0].retired = 31;
+    t::require(!valid(), "D7 incomplete CQE coverage");
+    d.batch[0].retired = 32;
+    d.batch[1].ready_mask = 1u << 9;
+    t::require(!valid(), "D7 wrong Ready owner");
+    d.batch[1].ready_mask = 1u << 8;
+    d.batch[0].db_begin = 9;
+    t::require(!valid(), "D7 doorbell before SQ copy");
+    d.batch[0].db_begin = 11;
+    d.batches = c::kTraceBatches + 1;
+    t::require(!valid(), "D7 overflow");
+
+    row.worker = 8;
+    d.batches = d.all_data_done = 0;
+    row.reduce_tokens = 32;
+    row.ticks[trace::first_reduce] = 25;
+    row.ticks[trace::reduce_done] = 60;
+    for (auto& tick : d.observed) tick = 24;
+    d.reduce_emit = 29;
+    t::require(valid() && !trace::valid_timeline(row, 8, 0, true), "D7 missing completion probe");
+    d.input_done = 28;
+    d.output_done = 31;
+    t::require(!valid() && trace::valid_timeline(row, 8, 0, true), "D7 token probe");
+    d.observed[15] = 26;
+    t::require(!trace::valid_timeline(row, 8, 0, true), "D7 prefetch before all Ready");
+}
+
 int main() {
+    test_d7();
     test_routes(); test_oracle(); test_queue_identities(); test_trace_record(); test_clock();
     t::Options invalid; invalid.nnodes = 33; rejected([&] { invalid.validate(); });
     invalid = {}; invalid.aivs = 62; rejected([&] { invalid.validate(); });

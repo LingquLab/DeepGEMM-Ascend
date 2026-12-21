@@ -363,6 +363,9 @@ struct Engine {
         if (!all_data_done) {
             if (!all_private(p.data_done, g.send)) return;
             all_data_done = true;
+#ifdef DEEP_GEMM_COMBINE_D7
+            io.mark_all_data_done();
+#endif
         }
         const uint32_t first = next_peer;
         for (uint32_t n = 0; n < kNotifyBurst && next_peer < io.run.shape.num_ranks; ++n) {

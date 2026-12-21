@@ -145,8 +145,25 @@ struct IO {
     uint32_t data_polls = 0, ready_flushes = 0, stall_peer = kNone;
     void service() { ++services; }
     bool fast_cq = false;
+    uint32_t tail_polls = 0, ready_on_poll = kNone, fail_on_poll = kNone;
+    void poll_tail() {
+        ++tail_polls;
+        if (tail_polls == fail_on_poll) fault = 0x1234;
+        if (tail_polls == ready_on_poll) { fast_cq = true; poll_data(); }
+    }
     void poll_data();
-    void flush_ready() { ++ready_flushes; }
+    std::vector<c::ReadyTarget> targets;
+    std::vector<uint32_t> ready_log;
+    c::ReadyTarget ready_target(uint32_t logical, uint32_t senders) const {
+        if (targets.empty()) return {0u, logical, c::ReadyPath::generic};
+        return targets.at(logical / senders);
+    }
+    bool notify_ready(const c::ReadyTarget& target) {
+        if (!notify(target.peer, false)) return false;
+        ready_log.push_back(target.peer);
+        return true;
+    }
+    void flush_ready() { ++ready_flushes; ready_log.push_back(kNone); }
     uint32_t transport_error() const { return fault; }
     bool completed(uint64_t goal) const { return retired >= goal; }
     bool drained() const { return mte.idle() && issued == retired && !pending_control && !fault; }
@@ -706,6 +723,56 @@ static void test_stop_and_notify() {
     REQUIRE(rank.engines[0]->all_data_done && !rank.engines[0]->notified);
     world.finish(); world.verify();
     REQUIRE(io.notifications == 8 && io.ready_flushes >= 2 && io.issued == io.retired);
+}
+
+static void test_tail_and_ready_order() {
+    for (uint32_t mode = 0; mode < 3u; ++mode) {
+        World world(2, 2, 1, 0, 1, 2);
+        auto& rank = *world.ranks[1];
+        auto& io = *rank.adapters.front();
+        if (mode == 0) io.ready_on_poll = 2;
+        if (mode == 2) io.fail_on_poll = 1;
+        for (uint32_t i = 0; i < 10 && !io.tail_polls; ++i) world.progress();
+        if (mode == 2) {
+            REQUIRE(io.tail_polls == 1 && rank.engines[0]->failed);
+            REQUIRE(!io.private_load(0) && !io.load(rank.run.regions.block_free) && !io.notifications);
+            continue;
+        }
+        if (mode == 0) REQUIRE(io.tail_polls == 2 && io.private_load(0) == 1);
+        else REQUIRE(io.tail_polls == c::kTailPollBudget && !io.private_load(0) && !io.notifications);
+        world.finish(); world.verify();
+    }
+    for (uint32_t n : {1u, 3u, 16u, 17u, 256u}) for (uint32_t id = 0; id < 8u; ++id) {
+        c::ReadyOrder order(n, id, 8u);
+        std::vector<bool> seen(order.back);
+        for (uint32_t k = id; k < n; k += 8u) {
+            const auto i = order.take(k % 3 ? c::ReadyPath::urma : c::ReadyPath::mapped);
+            REQUIRE(i < seen.size() && !seen[i]);
+            seen[i] = true;
+        }
+        REQUIRE(order.front == order.back);
+    }
+    CommChannelDesc desc{};
+    desc.remote_reg_base = 0x1000; desc.remote_reg_bytes = 1024;
+    desc.remote_ctrl_offset = 256; desc.remote_ctrl_bytes = 256;
+    desc.local_reg_base = 0x2000; desc.local_reg_bytes = desc.local_src_bytes = 128;
+    uint64_t address = 0;
+    REQUIRE(c::ready_address(desc, false, 1, 0x2000, address) && address == 0x1180);
+    REQUIRE(!c::ready_address(desc, false, 1, 0x207f, address));
+    REQUIRE(!c::ready_address(desc, true, 2, 0x2000, address));
+    desc.remote_ctrl_bytes = 132;
+    REQUIRE(c::ready_address(desc, false, 1, 0x2000, address));
+    REQUIRE(!c::ready_address(desc, true, 1, 0x2000, address));
+
+    World world(4, 0, 1, 0, 1, 2);
+    auto& io = *world.ranks[0]->adapters.front();
+    io.targets = {{0, 1, c::ReadyPath::urma}, {0, 3, c::ReadyPath::urma},
+                  {0, 2, c::ReadyPath::mapped}, {0, 0, c::ReadyPath::self}};
+    io.stall_peer = 3;
+    world.progress();
+    REQUIRE(io.ready_log == std::vector<uint32_t>({1, kNone}));
+    world.finish(); world.verify();
+    REQUIRE(io.ready_log == std::vector<uint32_t>({1, kNone, 3, kNone, 2, 0}));
 }
 
 static void test_cq_budget() {
@@ -1404,6 +1471,7 @@ int main() {
     test_rotating_probes_and_retirement(true);
     std::puts("PASS lookahead, early and delayed CQ, pending capacity and slot reuse");
     test_stop_and_notify(); std::puts("PASS all Stop words, non-aligned rank counts and Ready burst retry");
+    test_tail_and_ready_order(); std::puts("PASS bounded CQ tail, transport failure, Ready order, range and retry");
     test_cq_budget(); std::puts("PASS bounded CQ progress and independent control budget");
     test_reduce_batches(); std::puts("PASS Reduce readiness, 4 and 8 token batches, tails and stop");
     test_mte_windows(); std::puts("PASS four-block MTE windows, partial tail, GDone stall, pressure and abort");

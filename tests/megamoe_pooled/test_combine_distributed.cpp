@@ -171,6 +171,13 @@ void test_clock() {
 
 void test_trace_record() {
     namespace trace = pooled_combine_trace;
+    trace::LightRecord light{};
+    light.rank = 2; light.epoch = 3; light.worker = 0;
+    light.send_rows = 1; light.reduce_tokens = 8;
+    for (uint32_t i = 0; i < trace::point_count; ++i) light.ticks[i] = 10 + i;
+    t::require(trace::valid_stages(light, 3, 2, 0, true, true), "light trace rejected");
+    light.ticks[trace::notify_done] = 1;
+    t::require(!trace::valid_stages(light, 3, 2, 0, true, true), "early NotifyDone accepted");
     trace::Record sender{};
     sender.epoch = 2; sender.rank = 3; sender.worker = 0; sender.send_rows = 192;
     sender.ticks[trace::entry] = 100;

@@ -177,6 +177,17 @@ P50 为 1623.321 us，平均 1656.684 us，P95 为 1907.205 us。独立正确性
 全部 profiling 轮次均通过。该结果只覆盖预加载 Mock D/G 的独立 Combine；
 计时口径、工具参数、产物哈希、统计及原始日志位置见上述验证记录。
 
+## 日常 EP16 短测
+
+两端重新构建，使用相同端口和互异的 `--node-rank`。固定 `--nnodes 2 --tokens 256 --topk 6 --hidden 5120 --aivs 16 --clock-align 1 --clock-align-mode each`，默认 32 条 WQE。普通版每轮都校验输出及协议。只统计对应入口的 msprof Task Duration，按 epoch 取 16 卡最大值，比较 P50 和均值。
+
+| 用途 | 构建和输出目录 | 轮次 | msprof 入口 |
+|---|---|---|---|
+| 普通版 | 默认构建 | `--iterations 30 --warmup 10` | `pooled_combine_snapshot` |
+| 轻量阶段诊断 | `COMBINE_TRACE=light bash tests/megamoe_pooled/run_combine_distributed.sh build`，启动时加 `--build-dir .build/pooled_combine_light` | `--iterations 13 --warmup 3` | `pooled_combine_snapshot_light` |
+
+D6 每 AIV 使用 128 B，Host 输出 `COMBINE_TRACE_LIGHT` 和原有 `COMBINE_START`。每条 JSON 包含 rank、epoch、worker、send_rows、reduce_tokens 和下文相同顺序的 9 个 ticks。轻量版省略逐行、Stop、CQ 计时及逐源 Ready 矩阵。每个正式 epoch 每卡有一条 COMBINE_CLOCK，按本轮模型换算。完整诊断保留给定位具体问题。
+
 ## 可选阶段诊断构建
 
 `COMBINE_TRACE=1` 构建独立的 `pooled_combine_snapshot_trace` 入口和匹配 Host，

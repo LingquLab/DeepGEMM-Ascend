@@ -7,7 +7,13 @@
 新一轮仍须核对最新 RESULT、保存回执和
 占用状态，不从历史成功推断设备仍空闲或新任务已经结束。
 
-## 当前逐轮对齐入口
+## 当前短测入口
+
+固定 EP16、BS256、H5120、TopK6、BF16、16 AIV 和 32 条 WQE，`--clock-align-mode each`。普通版使用 `--iterations 30 --warmup 10`，逐轮正确性校验，统计 20 轮最大 rank 耗时的 P50 和均值。对照 `c9ff990` 历史 P50 为 214.406 μs。
+
+需要阶段诊断时以 `COMBINE_TRACE=light` 构建，传 `--build-dir .build/pooled_combine_light --iterations 13 --warmup 3`，仅采集 `pooled_combine_snapshot_light`。每轮校准并放行，正式 10 轮应保留 2560 条 `COMBINE_TRACE_LIGHT`，每 AIV 128 B。按轻量字段解析，详见[多机测试说明](../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md)。
+
+## 历史逐轮对齐入口
 
 先在相同机器上用 `57665ca` 采集旧内核逐轮对齐基线，再重建本轮优化版本。普通版传 `--iterations 60 --warmup 10 --clock-align 1 --clock-align-mode each`，trace 传 `--iterations 53 --warmup 3 --clock-align 1 --clock-align-mode each`。每卡应有 50 条 COMBINE_CLOCK，trace 的 rank 0 另有 50 条 COMBINE_START。以 rank 和 epoch 对应时钟模型。msprof 仅取同名 Combine 入口，排除校准和放行算子。默认预留时间会额外占用约 10 秒，计入 launcher 超时。
 

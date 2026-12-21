@@ -32,10 +32,12 @@ case "$mode" in
     build) ;;
     *) echo "usage: $0 build [BUILD_DIR] | cpu | sanitize" >&2; exit 2 ;;
 esac
-build_name=pooled_combine
-if [[ ${COMBINE_TRACE:-0} == 1 ]]; then
-    build_name=pooled_combine_trace
-fi
+case "${COMBINE_TRACE:-0}" in
+    0) build_name=pooled_combine ;;
+    1) build_name=pooled_combine_trace ;;
+    light) build_name=pooled_combine_light ;;
+    *) echo "COMBINE_TRACE must be 0, 1 or light" >&2; exit 2 ;;
+esac
 build_dir=${2:-"$repo_dir/.build/$build_name"}
 mkdir -p -- "$build_dir"
 build_dir=$(cd -- "$build_dir" && pwd)
@@ -53,9 +55,13 @@ if [[ -n ${COMBINE_SLICE_CHANNELS:-} ]]; then
     kernel_flags+=(-DDEEP_GEMM_COMBINE_SLICE_CHANNELS="$COMBINE_SLICE_CHANNELS")
     host_flags+=(-DDEEP_GEMM_COMBINE_SLICE_CHANNELS="$COMBINE_SLICE_CHANNELS")
 fi
-if [[ ${COMBINE_TRACE:-0} == 1 ]]; then
+if [[ ${COMBINE_TRACE:-0} != 0 ]]; then
     kernel_flags+=(-DDEEP_GEMM_COMBINE_TRACE=1)
     host_flags+=(-DDEEP_GEMM_COMBINE_TRACE=1)
+    if [[ $COMBINE_TRACE == light ]]; then
+        kernel_flags+=(-DDEEP_GEMM_COMBINE_TRACE_LIGHT=1)
+        host_flags+=(-DDEEP_GEMM_COMBINE_TRACE_LIGHT=1)
+    fi
 fi
 CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$sdk/bin/bisheng" "${kernel_flags[@]}" \
     -c tests/megamoe_pooled/combine_snapshot.asc -o "$build_dir/combine.rel.o"

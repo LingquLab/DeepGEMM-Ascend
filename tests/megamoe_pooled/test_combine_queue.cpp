@@ -92,11 +92,40 @@ int main() {
             }
         }
     }
+    // A partial reservation must flush on its last available SQ slot.
+    // Start just before counter wrap and use 4-byte Ready payloads.
+    {
+        head = tail = UINT32_MAX;
+        count = cq_tail = 0;
+        combine::Queue q{0};
+        q.scratch = scratch;
+        combine::CachedPeer cached{};
+        assert(q.cache_header(desc[0], &cached));
+        q.tail = q.head - (TILEXR_UDMA_SQ_BB_COUNT - 3u);
+        uint64_t seq = 0;
+        auto post = [&] { return q.write_cached(&cached, 0x11220000u, 0x33440000u, 4u, seq); };
+        assert(post() && q.batch_limit == 2u && q.staged == 1u);
+        assert(post() && !q.staged && count == 1 && head == 1u && seq == 2u);
+        assert(!post() && seq == 2u && q.head == head && count == 1);
+        alignas(64) uint8_t ref[64]{};
+        UDMAFillSqeCtx<UDMAOpcode::WRITE>(reinterpret_cast<UDMASqeCtx*>(ref),
+            reinterpret_cast<uint8_t*>(0x33440000u), mem, 0, TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION);
+        UDMAFillSgeCtx(reinterpret_cast<UDMASgeCtx*>(ref + sizeof(UDMASqeCtx)), 4u,
+                       reinterpret_cast<uint8_t*>(0x11220000u), 500);
+        assert(!std::memcmp(ref, ring[0], sizeof(ref)));
+        q.tail = q.head;
+        q.cq_tail = q.posted_cq - (TILEXR_UDMA_CQ_DEPTH - 1u);
+        assert(!post() && !q.staged && seq == 2u);
+        ++q.cq_tail;
+        assert(post() && q.batch_limit == batch);
+        q.flush();
+        assert(!post() && seq == 3u && count == 2);
+    }
     head = tail = 0;
     combine::Queue invalid{0};
     combine::CachedPeer peer{};
     mem[1].eidAddr = 0;
     assert(invalid.cache_header(desc[0], &peer));
     assert(!invalid.cache_header(desc[1], &peer) && invalid.error && !invalid.issued);
-    std::puts("PASS TileXR WRITE bytes, peer switch, invalid EID, full and tail batches, SQ and counter wrap");
+    std::puts("PASS TileXR WRITE/Ready bytes, SQ/CQ reservation limits, peer switch, invalid EID, full and tail batches, SQ and counter wrap");
 }

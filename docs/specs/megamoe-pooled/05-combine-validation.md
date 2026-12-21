@@ -1,5 +1,11 @@
 # Combine v2 implementation and validation
 
+## 2026-12-21 S4-A、C9、C10、N2 和 D6
+
+基于 `254f1ed`。本地执行 `run_combine.sh` 和 `run_combine_distributed.sh` 的 CPU 与 ASan/UBSan 回归，默认批量 32。覆盖 TileXR `f7508411` WRITE 和 4 B Ready 编码、SQ 短批及回绕、CQ 满后重试、有界收尾和错误注入、RankReady 顺序及背压、轻量阶段记录校验。普通、轻量和完整模式使用测试替身做 C++ 语法检查。当前机器没有 CANN 和 NPU，A5 编译、设备正确性与性能仍待实测。以下结果只适用于各自历史提交。
+
+复测参数见[日常 EP16 短测](../../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#日常-ep16-短测)。
+
 ## 逐轮对齐与 D5、M1、C7、C8、R1、S3-A
 
 对照提交 `57665ca` 保留 `29637e1` 的设备实现，增加每个正式 epoch 单独校准

@@ -209,7 +209,7 @@ end    = begin + q + (1 if i < rem else 0)
 
 ### 4.2 Z 的读取与目的地址
 
-**M2 整行读取策略**　`COMBINE_M2=1` 时，专用 Send 核对 MTE 搬运的 Z 行、Reduce 核对 Q=H 的 Return 行使用 `NOTALLOC_DROP`。分片读取、SharedOut 读取、单核同步拷贝、控制区、元数据、MTE3 写入策略及 URMA 直发均沿用原路径。此实验仅改变缓存提示，完成证据及可见性要求不变。
+Z 和 Return 的整行读取使用默认 Cache 策略。RowDesc 在取得同代 PlanReady、GDone 后按本核分段同步搬入 UB，不进行跨块元数据预取。
 
 1. `PlanReady` 允许准备安全的元数据快照。routed 行检查 `src_rank<R`、`token<Tmax`、`topk_pos<P` 和返回地址。本地来源可进一步按 `T[r]` 检查。远端 token 不受计算卡本地 token 数限制。shared 行检查本地来源、`token<T[r]` 和 `kNone` 标记。
 2. C1 等同代整行可读。按③文档，`GDone` 发布前已汇合全部生产核、全部 ZReady 与本块读写退役，Send acquire 同代 `GDone` 后启动整行发送。GMM 继续保留逐片 ZReady，联调验证 GDone 兑现整块承诺。D 的 `RouteReady` 和 `DEnd` 都不阻塞首块发送。
@@ -221,7 +221,7 @@ end    = begin + q + (1 if i < rem else 0)
 
 自环将数据写入本地 Return，shared 写入本地 Shared。机内走 MTE 时按目标卡通道取得可写 GM 地址。专用 Send AIV 使用整行三缓冲，行缓冲可跨块轮换，异步范围限制在当前发送窗口内。
 
-令 `row_bytes=2*H`、`stride=align_up(row_bytes,128)`。Send 核 UB 布局如下，容量计算使用受检的 64 位运算，启动前拒绝无法放下两行的配置。 表中为默认 32 条 WQE 的布局。64 条时两个队列各占 4096 B，Control 起点为 4096，其余区域的起点整体增加 4096 B。
+令 `row_bytes=2*H`、`stride=align_up(row_bytes,128)`。Send 核 UB 布局如下，容量计算使用受检的 64 位运算，启动前拒绝无法放下两行的配置。 表中为固定 32 条 WQE 的布局。
 
 | UB 区域 | 起始字节 | 容量 |
 |---|---:|---:|
@@ -277,7 +277,7 @@ end    = begin + q + (1 if i < rem else 0)
 | 网卡已读完源 | 回收对应暂存位置或解除对 Z 的引用 | 数据写入在目的端可读 |
 | 目的端可读 | 将对应数据计入本核写入完成范围 | 所有核、所有路径均完成，才能发布 RankReady |
 
-**C7 批量提交**　默认每 32 条 WQE 提交一次，可用 `COMBINE_WQE_BATCH=64` 重建。批末按 TileXR 规则设置有序完成标记，搬入 SQ 并敲门铃。等待 GDone 时已有至少 4 条就提交，较小尾批最迟在下次 service 提交。遇背压、FIFO 满或结束时提交尾批。C6 轮询不强制截断跨窗口的大批次。
+**C7 批量提交**　固定每 32 条 WQE 提交一次。批末按 TileXR 规则设置有序完成标记，搬入 SQ 并敲门铃。等待 GDone 时已有至少 4 条就提交，较小尾批最迟在下次 service 提交。遇背压、FIFO 满或结束时提交尾批。C6 轮询不强制截断跨窗口的大批次。
 
 **C8 描述符**　数据快速路径沿用 TileXR 产生的 peer 模板。按 8 个 64 位字写入位置与 owner、路由与 token、远端地址、长度与本地 token、源地址。未缓存路径和控制消息仍调用 TileXR 编码。用实际 TileXR 头文件逐字节比对两种批量的满批、尾批和回绕。
 
@@ -322,7 +322,7 @@ end    = begin + q + (1 if i < rem else 0)
 
 本轮首次取得 RouteReady 和全部 RankReady 后，核内记录就绪状态。**A6**　专用 Reduce 核每批最多处理 8 个 token，单 AIV 交替执行时上限为 4。Engine 在批首完整检查停止信号，批内逐 token 读 LocalStop。池和对端 Abort 的检查间隔至多一批。尾批按剩余数量执行。末批写回排空后再次检查停止信号，确认正常才发布 ReduceDone。
 
-**R3 提前解析路由**　`COMBINE_R3=0` 时沿用 R1，在 RouteReady 后预解析本核前两个 token 的映射。默认打开 R3。专用 Reduce 核在 BF16 输出、H5120、TopK6、无 Shared 和 RMS 且 Q=H 时使用此路径。先取得本轮 RouteReady，再查本地 RankReady。若通知尚未收齐，每次轮询最多解析本核后续 4 个 token 的 Expect 和 ReturnMap。每个 token 前检查 LocalStop，回到外层后再完整检查停止信号。只读取有效位对应的映射，按 TopK 顺序保存通过范围检查的编号及数量。此时不读取 Return 数据。
+**R3 提前解析路由**　固定使用等待期间提前解析映射的实现。专用 Reduce 核在 BF16 输出、H5120、TopK6、无 Shared 和 RMS 且 Q=H 时使用此路径。先取得本轮 RouteReady，再查本地 RankReady。若通知尚未收齐，每次轮询最多解析本核后续 4 个 token 的 Expect 和 ReturnMap。每个 token 前检查 LocalStop，回到外层后再完整检查停止信号。只读取有效位对应的映射，按 TopK 顺序保存通过范围检查的编号及数量。此时不读取 Return 数据。
 
 专用 Reduce 核复用本核 UB 的行描述符临时区，从 `kCopyOffset + 128` 到 `kScratchBytes` 前共 3968 B，与 Send 核分属不同 AIV。快照入口在创建 Engine 前已用完配置临时区。每项 28 B，容量 141 项。BS256、8 个 Reduce 核时每核最多缓存 32 项，共 896 B，保留原有输入和输出缓冲布局。单 AIV、分片及其他配置沿用原来的逐 token 解析路径。
 
@@ -485,11 +485,10 @@ C 的本地 GM 信号沿用 [sync.hpp](../../../deep_gemm/include/deep_gemm/mega
 - **消除循环等待**　已发布的数据批次可独立完成，Free 不等待整轮结束，发布己方通知不等待对端，队列满时仍可轮询 CQ 和控制通道。单核执行不能在发送未结束时阻塞等待本地 Ready。
 - **外部进展条件**　上游须兑现已发布 Plan 的数据生产承诺，通信后端须能返回成功或可识别的失败。若超时，记录具体槽、代次或队列并按 6.5 退出，不能跳过缺失数据。
 
-### 7.6 F1、S6、B4 可选候选
+### 7.6 固定的收尾与错误检查
 
-三个 C 内部开关默认关闭，可独立或组合构建，不改变公共结构或信号语义。
-基线保持 R3=1、M2=0、WQE32。测试入口见
-[多机说明](../../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#f1s6b4-单项和组合对照)。
+当前生产实现收敛到 `0e5cfd6` 的 V8：保留 R3、F1、S6 和 WQE32，删除实验开关。
+公共结构、信号、单个 CEnd 发布者和原有数据路径保持不变。
 
 - **F1**：S0 完成本核 NotifyDone 并取得 DEnd 后，在等待 ReduceDone 期间
   同时推进本核 RankReady 命中集合、NotifyDone/ReduceDone 位图，以及最终
@@ -498,15 +497,10 @@ C 的本地 GM 信号沿用 [sync.hpp](../../../deep_gemm/include/deep_gemm/mega
 - **S6**：S0 每次调度仍扫描私有错误，每组先读四个 epoch，再按 worker 编号
   选择第一个本轮记录。尾组逐项检查。命中后通过原 error() acquire 屏障读取
   完整记录；不缓存无错误状态，不改变异常交接和首错发布规则。
-- **B4**：专用 Send 核在发送当前块前，尝试预取下一逻辑块的本核 RowDesc
-  分段。只在取得同代 PlanReady 并验证 BlockDesc 后发起元数据 DMA；GDone
-  仍是载荷发送门槛。已取得的下一块描述可供实际 probe 复用，自己的 SendDone
-  发布前对应槽不可复用。双缓冲按逻辑块和行范围匹配，背压恢复复用已缓存后缀；
-  乱序块未命中时正常搬入，B=1 不跨代预取。Abort/退出等待未完成元数据 DMA。
-  元数据缓冲按最大分段计算并向 32 B 对齐。8 Send 核时两份各 320 B，均放在
-  既有 scratch 内，不改变载荷和 peer 缓存地址。较大分段的第二份缓冲放在
-  Send 载荷双缓冲之后、可选第三级之前；空间不足时保留同步元数据路径。
-  单个 Send 核支持 128 行的完整分段，Reduce UB 布局始终不变。
+
+D6、D5、逐轮时钟校准、msprof 及设备占用监控见
+[测试入口](../../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#普通轻量和完整采集入口)。
+历史消融实验使用 `0e5cfd6`，历史报告、JSON 和图表仍保留在验证文档中。
 
 ## 8. 性能分析与优化方向
 

@@ -43,9 +43,411 @@ bash tests/megamoe_pooled/run_combine_distributed.sh build
 `COMBINE_SLICE_CHANNELS=1024` 可在构建时强制 Reduce 分片，Host/Kernel 同步使用
 该定义。更改定义后须重建，所有机器须使用一致产物。
 
-默认 `COMBINE_WQE_BATCH=32`，设置为 64 可构建大批量版本。两端 Host 和设备二进制须同时重建，跨 rank 启动时检查批量一致性。对比提交 `57665ca` 使用原 `29637e1` 设备实现和相同的逐轮对齐入口，该版本仍用原 16 条 WQE 批量。
+当前生产实现固定为历史 V8：R3 + F1 + S6，WQE32。B4、M2 和 V0–V9 实验开关已删除。
+`COMBINE_SEND_WORKERS=6` 可为 16 AIV 构建 6 Send + 10 Reduce；默认值 0 使用均分。
+两端 Host/device 须一起重编，启动时核对有效 Send 数、Reduce 片宽、WQE 和 Trace 模式。
 
-## F1、S6、B4 单项和组合对照
+## 普通、轻量和完整采集入口
+
+加载上述 CANN 和 TileXR 环境后，两端按同一模式构建。普通模式用于性能，D6
+轻量模式用于日常阶段诊断，D5 完整模式用于专项诊断。产物分别放在
+`.build/pooled_combine_profile/plain`、`light`、`full`，各有模式、调优参数和哈希清单。
+
+```bash
+python3 tests/megamoe_pooled/run_combine_profile.py build --mode plain
+python3 tests/megamoe_pooled/run_combine_profile.py build --mode light
+python3 tests/megamoe_pooled/run_combine_profile.py build --mode full
+```
+
+EP16 短测固定 BS256、H5120、TopK6、BF16、16 AIV、每轮时钟校准及正确性校验。
+普通版 10 轮预热、20 轮正式；light/full 均为 3 轮预热、10 轮正式。
+在机器 0、1 分别执行，将地址改为机器 0 的地址：
+
+```bash
+# 机器 0
+python3 tests/megamoe_pooled/run_combine_profile.py run 0 192.0.2.10 --mode plain
+# 机器 1
+python3 tests/megamoe_pooled/run_combine_profile.py run 1 192.0.2.10 --mode plain
+```
+
+将两端的 `--mode plain` 同时改为 `light` 或 `full` 即可诊断；必须先构建对应模式。
+加 `--dry-run` 只查看计划，不要求 CANN、产物或 NPU。端口分别为 29930、29931、
+29932，`--port` 可更换三个模式的基址。自定义 Shape 使用下文低层启动器。
+
+每次正式启动前，按 120 秒窗口等待本地八张卡空闲，单次查询超时 6 秒；运行期间逐秒查询 `npu-smi`
+并按父子关系及进程启动时间识别本任务 PID。额外 PID、未知观测、查询错误或
+未观测到全部本任务设备都会使性能样本无效。原始观测和结论保存到模式日志目录的
+`occupancy.json`。这是原外层 wrapper 监控的本地入口，不能代替资源独占；无效轮
+需协调两端重新运行，不混入成功统计。
+
+每端打印本次 `node0.json` 或 `node1.json` 路径。把同一次运行、同一模式的两个
+报告放在同一台机器后汇总：
+
+```bash
+python3 tests/megamoe_pooled/run_combine_profile.py summary /path/to/node0.json /path/to/node1.json
+```
+
+汇总核对模式、二进制哈希、调优配置和占用结论。msprof 先按精确入口名筛选，按
+rank 内启动时间排序并丢弃预热，再按每轮 16 rank 最大 Task Duration 计算
+P50、Mean、P95 和标准差，同时保留逐轮最大值。时钟算子、Host 校验及会合不计入
+kernel Task Duration。诊断模式与普通版是不同二进制，不能混合统计。
+
+## 启动 EP8、EP16 和其他 8 的倍数
+
+先查看 rank 映射和实际命令，`--dry-run` 不要求 CANN、NPU 或已构建的二进制：
+
+```bash
+python3 tests/megamoe_pooled/run_combine_distributed.py --dry-run
+python3 tests/megamoe_pooled/run_combine_distributed.py --dry-run \
+  --nnodes 3 --node-rank 2 --master-addr 192.0.2.10
+```
+
+单机 8 卡：
+
+```bash
+python3 tests/megamoe_pooled/run_combine_distributed.py --nnodes 1
+```
+
+双机 16 卡：在机器 0、1 分别执行以下命令。将示例地址替换为机器 0 上所有参与
+机器均可达的 IPv4 地址；启动器不会通过 SSH 自动部署或连接其他机器。
+
+```bash
+# 机器 0：global rank 0..7，本地设备 0..7
+python3 tests/megamoe_pooled/run_combine_distributed.py \
+  --nnodes 2 --node-rank 0 --master-addr 192.0.2.10 --master-port 29600 \
+  --tokens 8 --topk 6 --hidden 5120 --aivs 16 --iterations 2 --timeout 180
+
+# 机器 1：global rank 8..15，本地设备 0..7
+python3 tests/megamoe_pooled/run_combine_distributed.py \
+  --nnodes 2 --node-rank 1 --master-addr 192.0.2.10 --master-port 29600 \
+  --tokens 8 --topk 6 --hidden 5120 --aivs 16 --iterations 2 --timeout 180
+```
+
+EP24 使用 `--nnodes 3`，三端分别设置 `--node-rank 0/1/2`；其他规模依此类推。
+所有参与设备应可用于该测试。不同测试选择不同的端口或 `--domain`，TileXR 实际
+监听端口为 `master-port + domain`，两者之和必须不超过 65535。
+
+跨机 URMA 需要各节点自己的 RootInfo。默认配置可用时直接沿用；否则使用平台已有
+生成器在实验目录生成每机文件，并通过 `TILEXR_UDMA_ROOTINFO_PATH` 指定，参见
+上述 PR #1 指南的设备与网络准备部分。各机的 device/local_id/EID 必须对应本机，
+启动器会继承这些 SDK 环境变量。
+
+## Case 参数与校验
+
+| 参数 | 默认值 | 范围或含义 |
+|---|---:|---|
+| `--tokens` | 8 | 每 rank 的 token 数，可为 0；Tmax=T+2，保留未使用 Return 尾区 |
+| `--topk` | 6 | 1–32，所有路由有效，使用逆序紧凑 Return 映射 |
+| `--hidden` | 5120 | 1024 的正整数倍，受 UB 和注册 workspace 容量限制 |
+| `--shared` | 0 | 0、1、2，Mock 提供已完成共享专家结果 |
+| `--aivs` | 16 | C 池 AIV 数，1–61；默认 8 Send + 8 Reduce，1 时交替执行 |
+| `--iterations` | 2 | 含预热的总轮数，每轮全局退休后才复用 workspace |
+| `--warmup` | 0 | 预热轮数，须小于总轮数。外部采集脚本也须传入相同的预热数 |
+| `--clock-align` | 1 | 1 启用，0 关闭 |
+| `--clock-align-mode` | each | each 对每轮正式测量校准和放行，once 仅在第一轮正式测量前执行 |
+| `--clock-align-lead-us` | 200000 | 校准结束后为 Host 交换结果和入队预留的时间，范围 1000–9000000 μs |
+| `--fp32` | 关闭 | 开启 FP32 输出，否则输出 BF16 |
+| `--rms` | 关闭 | 开启 RMSNorm，权重为 1、epsilon 为 1e-5 |
+| `--timeout` | 180 | 本机启动总期限（秒），同时传给 Host 有界 collective |
+| `--log-dir` | 产物目录下 `logs` | 日志父目录；每次运行创建独立子目录 |
+
+Host 为每个 token/TopK 位置构造确定性的专家结果，payload 包含源 rank、计算
+rank、token、TopK、通道及 epoch 的变化。比较全部有效 Return 行、未使用尾区、
+Shared、Y、输出 guard、SendDone、DataDone、NotifyDone、ReduceDone、Free、全部
+RankReady、CEnd 和 Abort。非 RMS 输出要求精确一致；RMS 的 FP32 相对/绝对容限
+为 1e-5，BF16 为 0.008，以覆盖设备求平方和/倒数平方根的舍入差异。
+
+启动器只在本机八个进程均退出 0，且各自输出与本次 rank/world/iterations 匹配
+的唯一 `POOLED_COMBINE_PASS` 标记后报告 `scope=local_node` 的 PASS。**EP16
+必须两端都通过，不能把一台的八个进程通过当成十六卡通过。** 日志目录包含
+`launch.json`、每个 `rank_*.log` 和 `result.json`。发生失败或超时时，启动器结束
+自己创建的进程组并返回非零；所有机器均退出后再处理失败轮次和重新启动。
+
+## 正式测量的时钟对齐
+
+普通版和 trace 版使用相同规则。以 EP16、BS256 的 10 轮预热和 50 轮正式测量为例，两端分别设置自己的 `--node-rank`。
+
+```bash
+python3 tests/megamoe_pooled/run_combine_distributed.py \
+  --nnodes 2 --node-rank 0 --master-addr 192.0.2.10 \
+  --tokens 256 --topk 6 --hidden 5120 --aivs 16 \
+  --iterations 60 --warmup 10 --clock-align 1 --clock-align-mode each --timeout 600
+```
+
+1. epoch 1–10 正常预热。所有轮次仍执行原有 Host 会合、快照准备和结果校验。
+2. epoch 11–60 每次启动前，在快照上传及 Host 会合后，所有 rank 各用一个 AIV 运行 `pooled_clock_sample`。按仓库四时间戳协议与 rank 0 交换，先丢弃 8 个校准样本，再从 64 个样本中选有效 RTT 最小的一组。有效样本须至少 48 个且最后一组完整。校准只估算时钟偏移，不改硬件时钟。
+3. 用 rank 0 最后采样时间加预留时间并向上取整到毫秒，换算为各卡本地截止时刻。在同一 stream 连续提交 `pooled_clock_release` 和 Combine。若有卡进入放行算子过晚或未等到截止时刻，则整组报错。选择 `once` 时仅 epoch 11 执行对齐，epoch 12–60 不再校准或定时放行，后续 Host 调度仍可能产生偏差。
+
+启用时在每卡 workspace 之后独立预留 `128 × world` 字节对齐邮箱。rank 0 与每个 rank 之间须有双向可写的 TileXR IPC 映射。映射或空间不足会报错。仅有 URMA 注册地址时可显式使用 `--clock-align 0`，需在结果中标注。两端须重新构建 Host 和设备入口。
+
+每 rank 每次成功对齐输出一条 `COMBINE_CLOCK`，按 rank 和 epoch 匹配。默认配置下 50 轮预留共约 10 秒，计入启动器超时。该日志记录共同目标、偏移、最小 RTT 的半宽和组内放行时间差，单位为设备 tick。换算为参考时钟时用 `本地 tick + offset`。`COMBINE_HOST` 每轮记录本机 steady_clock 的会合返回、提交前后时间，不能跨机直接相减。msprof 只统计对应的 `pooled_combine_snapshot` 或 `pooled_combine_snapshot_trace`，先按名称筛选，再丢弃预热轮。两个时钟算子均不计入 Combine Task Duration。
+
+## 通信、容量和覆盖边界
+
+Runner 借用 TileXR 自己分配并注册的 peer memory，显式保留其公开 flag 前缀。
+本地 Z/Return workspace 从该前缀之后开始；源注册、远端 Return、RankReady 和
+PeerAbort 描述均显式计入前缀，不在 device 端暗加偏移。同机 peer 使用实际 IPC
+映射走 MTE，跨机 peer 使用实际 UDMA 注册/队列元数据走 Z 直发。默认每 Send 核
+独占一个数据 QP，S0 另占一个 Abort QP；32-QP profile 与 world 大小无关。测试域
+不与 Dispatch 或其他工作负载共享队列。
+
+当前 TileXR shared-QP 域分配约 2 GiB peer memory / rank，额外还有输出和描述符。
+测试前须有相应可用内存。所有 rank 通过 Host bootstrap 比较 case 配置，并在
+初始化、kernel 退休、校验完成处会合。正常退出后才释放注册资源；异常退出不在
+仍可能有远端访问时主动注销该 workspace。
+
+所有 Mock 块在启动前预加载，B 至少为逻辑块数，因此本入口不覆盖真实 GMM 并行
+生产或硬件 ring 槽位动态填充；这些场景仍需单独集成验证。此入口验证功能与协议，
+不把包含 Host 拷贝和会合的总时长当作 Combine kernel 性能。
+
+## 无硬件回归
+
+```bash
+bash tests/megamoe_pooled/run_combine_distributed.sh cpu
+bash tests/megamoe_pooled/run_combine_distributed.sh sanitize
+bash tests/megamoe_pooled/run_combine.sh cpu
+# 可选：同时运行真实 Queue 的 TileXR 编码回归
+TILEXR_SOURCE_DIR=/path/to/TileXR bash tests/megamoe_pooled/run_combine.sh cpu
+```
+
+离线检查包含 8/16/24/32/256 rank 的路由与布局、空任务、尾块、epoch、精度和校验器
+反例，以及启动参数、八进程成功标记、失败/超时和进程组收尾。它们不能证明设备
+MTE/URMA 的可见性；真实多机结论必须来自目标环境全部 rank 的本次运行日志。
+
+已在 CANN 9.2.0、两机各 8 张 NPU 上通过 EP16 正确性测试：BF16、T=8、TopK=6、
+H=5120、16 AIV、两个 epoch，16/16 rank、32/32 轮次通过。测试代码版本为
+`30734fba0783ca100ed870a3d8d99407ce8a6bc3`，未启用 Shared 或 RMS。
+环境、产物哈希、日志位置、首次失败及 Runner 队列身份映射修正见
+[Combine 验证记录](../../docs/specs/megamoe-pooled/05-combine-validation.md)。
+
+EP16、每 rank BS256、H5120、TopK6、BF16、16 AIV 的官方 msprof 实测结果：
+预热 10 次后采样 50 次，每轮取 16 个 rank 中最大的 kernel Task Duration，
+P50 为 1623.321 us，平均 1656.684 us，P95 为 1907.205 us。独立正确性门禁及
+全部 profiling 轮次均通过。该结果只覆盖预加载 Mock D/G 的独立 Combine；
+计时口径、工具参数、产物哈希、统计及原始日志位置见上述验证记录。
+
+## 日常 EP16 短测
+
+当前推荐使用上面的三模式采集入口。以下低层入口和历史计时范围仍可用于专项回放；
+历史耗时只属于其标注提交，不能当作收敛后代码的实测结果。
+
+
+两端重新构建，使用相同端口和互异的 `--node-rank`。固定 `--nnodes 2 --tokens 256 --topk 6 --hidden 5120 --aivs 16 --clock-align 1 --clock-align-mode each`，默认 32 条 WQE。普通版每轮都校验输出及协议。只统计对应入口的 msprof Task Duration，按 epoch 取 16 卡最大值，比较 P50 和均值。
+
+| 用途 | 构建和输出目录 | 轮次 | msprof 入口 |
+|---|---|---|---|
+| 普通版 | 默认构建 | `--iterations 30 --warmup 10` | `pooled_combine_snapshot` |
+| 轻量阶段诊断 | `COMBINE_TRACE=light bash tests/megamoe_pooled/run_combine_distributed.sh build`，启动时加 `--build-dir .build/pooled_combine_light` | `--iterations 13 --warmup 3` | `pooled_combine_snapshot_light` |
+
+D6 每 AIV 使用 128 B，Host 输出 `COMBINE_TRACE_LIGHT` 和原有 `COMBINE_START`。每条 JSON 包含 rank、epoch、worker、send_rows、reduce_tokens 和下文相同顺序的 9 个 ticks。轻量版省略逐行、Stop、CQ 计时及逐源 Ready 矩阵。每个正式 epoch 每卡有一条 COMBINE_CLOCK，按本轮模型换算。完整诊断保留给定位具体问题。
+
+2026-12-21，准确提交 `00d682d6f8579b20da13a8fd7ec59e7458772df3` 已按该短测在
+`.61/.62` 通过，两端普通 / 轻量版 Host/device 分别重编、对应产物哈希一致。
+全部预热和正式轮次均执行原生正确性校验，两版均无本任务残留。
+
+| 模式 | 正式样本数 | P50 (us) | 平均 (us) | P95 (us) | 最大 (us) |
+|---|---:|---:|---:|---:|---:|
+| 普通版 | 20 | 231.411 | 231.2982 | 232.047 | 232.492 |
+| 轻量版 | 10 | 238.2805 | 239.1625 | 248.219 | 248.219 |
+
+均为逐轮 16 rank 最大 msprof 耗时，排除时钟任务和校准/放行等待。
+轻量版 P50 高 2.97%；采样窗口、二进制和 profiler 配置不同，差值不是纯打点开销。
+10 个样本的 nearest-rank P95 等于最大值。普通 / 轻量版分别有 320 / 160 个
+正式时钟模型，10 条轻量 COMBINE_START 全部一致；校正入口偏差不代表物理同步精度。
+轻量记录共校验 3328 条，正式保留 2560 条，每 Send AIV 192 行、每 Reduce AIV 32 token。
+本轮只测 WQE32 普通与轻量两项，详见
+[本轮验证记录](../../docs/specs/megamoe-pooled/05-combine-validation.md#00d682d-ep16-plain-and-light-trace-pass-2026-12-21)及
+[数值证据](../../docs/testing/results/combine-ep16-bs256-6162-00d682d-light-20261221.json)。
+
+## 可选阶段诊断构建
+
+`COMBINE_TRACE=1` 构建独立的 `pooled_combine_snapshot_trace` 入口和匹配 Host，
+默认输出到 `.build/pooled_combine_trace`。普通构建仍使用原入口和产物目录：
+
+```bash
+COMBINE_TRACE=1 bash tests/megamoe_pooled/run_combine_distributed.sh build
+python3 tests/megamoe_pooled/run_combine_distributed.py \
+  --build-dir .build/pooled_combine_trace \
+  --nnodes 2 --node-rank 0 --master-addr 192.0.2.10 \
+  --tokens 256 --topk 6 --hidden 5120 --aivs 16 --iterations 53 --warmup 3 --timeout 600
+```
+
+另一端同时启动并设置 `--node-rank 1`。诊断入口使用原 Engine、DeviceIO 和队列，
+增加独立输出参数，每 AIV 在独立的 512 B 槽内直接记录事件，退休时写汇总，
+不参与跨核或跨 rank 同步。
+Host 保留原正确性检查，另验记录身份、阶段顺序及发送行数/归约 token 数，输出
+`COMBINE_TRACE` JSON 行。计数器为 `asc_get_system_cycle` 原始值；换算前须确认
+目标型号/工具包频率，并以同轮官方 msprof Task Duration 检查时间尺度。
+
+`ticks` 依次为入口、IO 初始化完成、首次 Send、DataDone、NotifyDone、首次
+Reduce、ReduceDone、S0 发布 CEnd、退出。`work` 依次累计发送提交、DataDone 前
+队列 service、MTE 排空、Reduce 调用的返回耗时。这些是调用区间，不是 DMA/NIC
+独占硬件时间；跨 AIV 和异步搬运有重叠，不能简单累加。Reduce 开始前的区间
+包含 Ready 门控等待，不是归约计算耗时。IO 构造前的时间包含入口配置读取。
+
+**D1 明细**　原有 `ticks` 和 `work` 的顺序不变。第二个 128 B 存放以下
+`detail` 字段。升级后需要一起重新构建 trace Host 和设备入口。
+
+| 字段 | 统计范围 |
+|---|---|
+| `peer_init_ticks` | IO 构造后检查或构建索引并填充 peer 缓存的设备时间，Host 预构建时间在核外 |
+| `stop_poll_ticks/count`、`local_stop_ticks/count` | 分别累计 Send 在 DataDone 前完整检查和只查 LocalStop 的时间与次数，字段后缀分别为 `_ticks`、`_count` |
+| `row_metadata_ticks`、`row_batches` | 分段准备和行字段读取时间、非空尝试次数，背压恢复另计一次 |
+| `slot_scan_ticks`、`slot_scan_count` | DataDone 前探测或恢复一个槽的总时间和次数，包含该次 transfer，不含独立的 Free 和待回收队列检查，与行、任务、停止及发送耗时存在重叠 |
+| `task_load_store_ticks`、`task_load_count`、`task_store_count` | 保留历史字段，S1 不再访问 GM SlotTask，三项均为 0 |
+| `cq_poll_count`、`cq_retired_count` | DataDone 前实际尝试读取 CQE 的次数及回收的 CQE 数，空队列不计，单个 CQE 可覆盖多个 WQE |
+| `last_rank_ready_tick`、`last_ready_rank` | Reduce 核最后一次新命中 RankReady 的本地时间和发送 rank。每轮遍历全部未命中槽，同轮多次命中取遍历顺序的最后一个。该观测受 RouteReady 及轮询周期影响，无法推断网络到达顺序。纯 Send 核分别填 0 和 UINT32_MAX |
+
+**D3 明细**　第三个 128 B 对应 `progress`。每轮还在全部 AIV 记录之后分配每个目标 128 B 的独立时间戳槽。Host 与设备 trace 必须一起重建。普通入口无这些输出。
+
+| 字段 | 定义 |
+|---|---|
+| `stop_step/segment/ack/free/notify/reduce/finish` | 全程完整检查次数，分别覆盖调度入口和等待、发送段、SendDone、Free、DataDone 与通知、Reduce 批次与末尾、CEnd。各字段均带 `stop_` 前缀 |
+| `reduce_stop_ticks`、`reduce_local_count` | Reduce 批首、批内和末尾的检查总 ticks，及批内 LocalStop 次数。门控等待单独计入 step |
+| `submitted_blocks`、`bypass_blocks`、`peak_pending` | 本核已提交块数、其中旁路提交块数、待回收项数峰值。空分段计入已提交块 |
+| `nonempty_drains` | MTE 实际有搬运需要排空的次数 |
+| `last_data_wqe_tick`、`last_data_cqe_tick`、`last_ack_tick` | 最后一次数据门铃提交、最后一次观测到数据 CQE 回收、最后一次发布 SendDone。未发生的事件留 0 |
+| 顶层 `ready_submit_ticks` | 由每个 Send 核导出其负责的目标 rank 到本地提交 tick 的映射。URMA 记录入队成功，MTE 与自环记录写入调用返回。跨卡可读性仍由传输完成条件保证 |
+
+**D4 明细**　第四个 128 B 对应 `diagnostics`。前三个区域的偏移保持不变。
+
+| 字段 | 定义 |
+|---|---|
+| `config_loaded_tick`、`io_built_tick`、`peers_done_tick` | 入口配置读取和分支选择完成、IO 构造完成、peer 初始化完成 |
+| `first_poll_tick`、`last_poll_tick` | DataDone 前首次、末次实际尝试读数据 CQE 的轮询批次起点，未尝试时为 0 |
+| `inner_polls`、`inner_cqes` | 发送循环内 C6 的尝试和回收数，已计入总 CQ 计数。其耗时同时包含在槽位扫描和队列 service 中 |
+| 顶层 `ready_observed_ticks` | 每个 Reduce 核按发送 rank 排列的首次命中时间。每 AIV 在 ReadyStamp 之后占 `8 × align_up(world,16)` 字节，纯 Send 核输出空数组 |
+
+**D5 明细**　每 AIV 的记录仍占 512 B。`diagnostics` 从 7 项扩展至 16 项，末尾新增字段如下。
+
+| 字段 | 统计范围 |
+|---|---|
+| `first_data_wqe_tick` | 首次数据 Doorbell 提交返回后的 tick，未提交为 0 |
+| `data_doorbells`、`data_wqes` | 实际数据批数及总条数，含尾批，排除 Ready 和 Abort。两者相除可得平均每批条数 |
+| `mte_send_ticks`、`urma_send_ticks` | 成功提交的 Send 调用分路径累计，含调用内的背压检查和满批提交。重试失败耗时只计入总 Send |
+| `window_drains`、`wait_drains`、`pressure_drains`、`abort_drains` | 非空 MTE 排空次数，分别来自四块边界、槽等待、提交压力和异常退出。用 `progress.nonempty_drains` 减这四项得到正常尾部次数。失败轮不进入正常统计 |
+
+R3 路由准备后的首个 Reduce 打点在首次 Return 预取前，预取调用耗时也纳入 `work` 中的 Reduce 项。R3 只在 RouteReady 之后提前读取路由元数据，收齐全部 RankReady 后才读取数据。单次对齐时后续 epoch 使用首轮模型，逐轮对齐时每个 epoch 使用本轮模型。
+
+校准成功后，rank 0 在每个正式轮次输出 `COMBINE_START`，复用原校验会合汇总各 rank 最早的 AIV 入口 tick。`entry_skew_ticks` 是各卡入口校正后的最大值减最小值，受校准误差和后续时钟漂移影响。它和放行算子的 `release_skew` 分别反映实际入口与放行偏差。
+
+长尾分析按同一 trace 采样的 rank 和 epoch 对齐 msprof 及 JSON。选取该轮最慢 rank，在其本地时间轴比较数据提交、CQ 回收、SendDone、逐目标 Ready 提交和 Reduce 开始时间。跨卡时钟未校准时不得相减。普通版和 trace 分开运行，即使 epoch 编号相同也无法一一对应慢轮。
+
+分布式快照在每轮 Host 校验后预构建通道索引。普通与 trace 两个入口都使用这份索引。
+单 AIV 的 RowDesc 和 peer 访问保留原路径，`row_batches` 仍统计非空尝试次数。
+
+插桩构建只用于诊断。报告其相对独立、未插桩基线的时间变化；不要把插桩结果
+替代性能基线。原始记录和 msprof 应按 rank、epoch 对齐，先剔除预热，再分析。
+
+2026-12-20 已在 `.62/.63` 完成同一 Shape 的普通版基线及阶段诊断，候选为
+`e62965095c58f77f7922f2ac360677d163002999`。普通版 P50 为 1595.223 us、
+P95 为 2049.523 us；trace P50 为 1604.338 us。全部 16 rank 通过，保留
+2560 条阶段记录，并通过与官方 Task Duration 的时间尺度校验。
+rank 3 的 Reduce Ready 等待中位数约 1255 us，Reduce 阶段约 257 us；
+Send 初始化完成至 DataDone 约 1093 us。这些并行区间不能相加。
+阶段表、调用区间残差、流水线指标和范围见
+[验证记录](../../docs/specs/megamoe-pooled/05-combine-validation.md)，
+复现脚本及新 Bridge 启动方式见
+[绿区交接](../../docs/testing/megamoe-pooled-combine-green-zone.md)。
+
+随后已在 `.59/.61` 验证提交 `f874482cffa6406d118b50a528e9ddab43654daf`：
+同一 Shape 普通版 P50 为 **1075.8625 us**，平均 1079.48972 us，P95 为
+1117.863 us；trace P50 为 1082.802 us。全部 16 rank、三个阶段通过，
+保留 2560 条有效 AIV 记录，无本任务残留。rank 3 的 Send 数据阶段中位数为
+696.572 us，Reduce Ready 等待为 847.4515 us，Reduce 阶段为 141.9215 us。
+相对旧数据的变化涉及不同机器组合，不是严格同机 A/B；完整数值、阶段范围、
+原始日志路径及复现步骤仍见上述验证记录和交接文档。
+
+历史 `92bb096ab0887f9480bdfb547a0ca9a91627f0ce` 已在同一 `.59/.61` 重编
+普通版和 256 B 打点版的 Host、设备端，并在空闲后完成三阶段验证。普通版
+50 轮逐轮最大耗时 P50 为 **651.1665 us**、平均 **717.33674 us**、P95
+**1054.448 us**、最大 **1351.907 us**；trace P50 为 **667.089 us**。
+全部 16 rank 通过，保留 2560 条有效 AIV 记录，16 项明细校验通过。
+
+rank 2 的 Send 数据阶段平均 305.555 us，其中完整 Stop/Abort 轮询累计
+167.537 us；Row 元数据读取约 10.730 us。槽扫描 211.802 us 包含这些子调用。
+Reduce Ready 门控中位等待 438.535 us，与 Send 并行；Reduce 阶段 143.804 us。
+相对同机上一轮 P50 观察下降约 39.47%，但尾部波动增大：50 轮中 3 轮超过
+1 ms，最大值更高，且没有交错 A/B。结果和原始路径见
+[本轮数值证据](../../docs/testing/results/combine-ep16-bs256-5961-92bb096-20261220.json)
+及[阶段与明细图](../../docs/testing/results/combine-ep16-bs256-5961-92bb096-stage-timeline.svg)。
+
+历史 `072162acc8091eacebc7081e7332d9e5f0fbdb29` 已在 `.59/.61` 重编 Host/device，
+通过同一 EP16 BS256 三阶段验证。普通版 50 轮逐轮最大值的 P50 为
+**463.7125 us**、平均 **569.99078 us**、P95 **982.058 us**、最大 **2538.889 us**；
+Trace P50 为 **471.934 us**。全部 16 rank 通过，384 B AIV 记录和每目标
+128 B 时间戳全部校验通过，无本任务残留。
+
+rank 2 的 Send 阶段平均 194.581 us，完整 Stop 轮询累计 84.228 us；每核槽位
+探测 12 次，GM SlotTask 读写为 0。Reduce 阶段中位数 52.458 us，调用计时
+不再包含原有逐 token 完整停止检查，不能据调用值推断纯计算耗时。
+普通版有一轮达到 2.539 ms，独立十轮 Trace 没有复现它；两次运行不能按相同
+epoch 编号对齐。P50 相比同机上一版观察下降 28.79%，最大值更高，尚无交错 A/B。
+原始路径和口径见[本轮数值证据](../../docs/testing/results/combine-ep16-bs256-5961-072162a-20261220.json)
+及[时间线和本地完成里程碑](../../docs/testing/results/combine-ep16-bs256-5961-072162a-stage-timeline.svg)。
+
+历史 once 模式 `29637e1ede7603d8071837ef9b5969e3b26c03c1` 已在 `.61/.62` 同步重编
+普通版/Trace 的 Host、设备端和时钟算子，并通过相同 Shape 的 EP16 三阶段测试。
+普通版显式使用 `--iterations 60 --warmup 10 --clock-align 1`，Trace 使用
+`--iterations 53 --warmup 3 --clock-align 1`，两者各保留 50 个逐轮 16 rank
+最大值。正确性使用 2 轮、显式 warmup 0、clock-align 1。全部 16 rank 通过，
+两端正常退出，无本任务残留。
+
+普通版 P50 **334.851 us**、平均 **372.57948 us**、P95 **630.613 us**、最大
+**869.927 us**；Trace P50 **348.7395 us**。两个时钟算子按入口名从统计排除。
+512 B AIV 记录、每目标 128 B 时间戳及逐源 Ready 观测均通过解析校验；EP16
+每 rank 每轮 Trace 输出 12288 B，全部 13568 条 AIV 记录校验，保留 12800 条。
+
+每卡每阶段只校准一次，rank 0 双向 IPC 邮箱交换和定时放行实际通过。Trace
+首个正式 epoch 4 的模型校正入口偏差为 0.106 us，后续 49 轮中位偏差
+104.166 us、最大 483.260 us；单次放行不约束后续 Host 启动。逐轮入口偏差与
+最大耗时相关系数为 0.996381。选定慢轮中较晚进入的源 rank 自身约 253–257 us，
+同轮可见较长的 Host 启动调用，支持启动偏差对 collective 等待的贡献，未确定
+Runtime/OS/设备队列内部原因。Host 时间只能在同一主机比较，初始校准误差不涵盖
+后续漂移，Ready 提交与观测时间差不能直接作为网络时延。
+
+该轮与上一版的机器组合和时钟/预热条件不同，不能据 P50 变化宣称单项代码加速。
+完整产物哈希、命令、统计和范围见
+[本轮验证记录](../../docs/specs/megamoe-pooled/05-combine-validation.md#29637e1-ep16-with-explicit-warmup-and-one-time-clock-alignment-pass-2026-12-20)、
+[数值证据](../../docs/testing/results/combine-ep16-bs256-6162-29637e1-20261220.json)和
+[Host / 校正设备时间线](../../docs/testing/results/combine-ep16-bs256-6162-29637e1-clock-timeline.svg)。
+
+2026-12-21 已按 **`57665ca` → `c9ff990`** 在同一 `.61/.62` 完成逐轮对齐对比，
+两版 Host/device 均重新编译，正确性、普通版和 Trace 全部 16 rank 通过，无本任务残留。
+普通版使用 `--iterations 60 --warmup 10 --clock-align 1 --clock-align-mode each`；
+Trace 使用 `--iterations 53 --warmup 3 --clock-align 1 --clock-align-mode each`。
+各保留 50 个逐轮 16 rank 最大耗时，全部每卡 50 次校准和 Trace 的 50 条
+`COMBINE_START` 校验通过。统计排除两个时钟算子，不含校准及定时等待。
+
+| 模式 / 版本 | P50 (us) | 平均 (us) | P95 (us) | 最大 (us) |
+|---|---:|---:|---:|---:|
+| 普通版 / 57665ca | 257.529 | 257.414 | 258.933 | 259.314 |
+| 普通版 / c9ff990 | 214.406 | 214.607 | 216.027 | 218.763 |
+| Trace / 57665ca | 270.311 | 270.308 | 272.229 | 272.716 |
+| Trace / c9ff990 | 266.387 | 266.774 | 269.551 | 271.391 |
+
+普通版 P50 下降 **16.74%**，约 **1.20×** 加速；Trace P50 下降 1.45%。
+Trace 中 rank 3 每 Send AIV 非空 MTE 排空 12 → 3 次，累计 28.098 → 6.601 us；
+优化版为 96 条数据 WQE / 3 次门铃、3 次 window 排空，pending 峰值 6 → 8。
+优化版按默认 32 条 WQE 构建；本轮未测 64 条的 NPU 性能。
+
+两版均核对全部 13568 条 AIV 记录，保留 12800 条。记录仍为 512 B，但优化版
+诊断字段从 7 扩展到 16，需同步新 Host/device 和离线解析器。逐轮模型入口偏差
+中位为 0.125 / 0.103 us，而每卡校准误差半宽最大约 3.1 us，不能宣称物理亚微秒
+同步精度。两版在同机独立窗口顺序运行，没有交错 A/B 或单项消融；Trace 与普通版
+的差值不是纯打点开销。详见
+[本轮验证记录](../../docs/specs/megamoe-pooled/05-combine-validation.md#57665ca-versus-c9ff990-ep16-with-per-epoch-clock-alignment-pass-2026-12-21)、
+[数值证据](../../docs/testing/results/combine-ep16-bs256-6162-57665ca-c9ff990-each-20261221.json)和
+[Trace 对比图](../../docs/testing/results/combine-ep16-bs256-6162-57665ca-c9ff990-each-profiling.svg)。
+
+## 历史 V0–V9 实验
+
+以下实验说明、数值和表格保留原始记录。命令只适用于
+[`0e5cfd6`](https://github.com/LingquLab/DeepGEMM-Ascend/tree/0e5cfd6) 及其对应历史提交；
+当前分支已移除 `run_combine_variants.py`、实验环境变量和版本选择。
+历史完整入口见 [0e5cfd6 测试说明](https://github.com/LingquLab/DeepGEMM-Ascend/blob/0e5cfd6/tests/megamoe_pooled/COMBINE_DISTRIBUTED.md)。
+
+### F1、S6、B4 单项和组合对照
 
 默认仍为 V1：R3=1、M2=0、WQE32，新增的 F1/S6/B4 默认全部关闭。
 三个环境变量 `COMBINE_F1`、`COMBINE_S6`、`COMBINE_B4` 分别取 0 或 1，
@@ -163,139 +565,7 @@ COMBINE_F1=1 COMBINE_S6=1 COMBINE_B4=1 bash tests/megamoe_pooled/run_combine.sh 
 这是一次顺序窗口对照，S6 的小幅变化尚不证明稳定收益；周期观测也不代表设备独占。
 详见[实测报告](../../docs/specs/megamoe-pooled/05-combine-validation.md#a5b9d33-f1-s6-b4-and-fastest-v7-light-pass-2026-12-21)。
 
-## 启动 EP8、EP16 和其他 8 的倍数
-
-先查看 rank 映射和实际命令，`--dry-run` 不要求 CANN、NPU 或已构建的二进制：
-
-```bash
-python3 tests/megamoe_pooled/run_combine_distributed.py --dry-run
-python3 tests/megamoe_pooled/run_combine_distributed.py --dry-run \
-  --nnodes 3 --node-rank 2 --master-addr 192.0.2.10
-```
-
-单机 8 卡：
-
-```bash
-python3 tests/megamoe_pooled/run_combine_distributed.py --nnodes 1
-```
-
-双机 16 卡：在机器 0、1 分别执行以下命令。将示例地址替换为机器 0 上所有参与
-机器均可达的 IPv4 地址；启动器不会通过 SSH 自动部署或连接其他机器。
-
-```bash
-# 机器 0：global rank 0..7，本地设备 0..7
-python3 tests/megamoe_pooled/run_combine_distributed.py \
-  --nnodes 2 --node-rank 0 --master-addr 192.0.2.10 --master-port 29600 \
-  --tokens 8 --topk 6 --hidden 5120 --aivs 16 --iterations 2 --timeout 180
-
-# 机器 1：global rank 8..15，本地设备 0..7
-python3 tests/megamoe_pooled/run_combine_distributed.py \
-  --nnodes 2 --node-rank 1 --master-addr 192.0.2.10 --master-port 29600 \
-  --tokens 8 --topk 6 --hidden 5120 --aivs 16 --iterations 2 --timeout 180
-```
-
-EP24 使用 `--nnodes 3`，三端分别设置 `--node-rank 0/1/2`；其他规模依此类推。
-所有参与设备应可用于该测试。不同测试选择不同的端口或 `--domain`，TileXR 实际
-监听端口为 `master-port + domain`，两者之和必须不超过 65535。
-
-跨机 URMA 需要各节点自己的 RootInfo。默认配置可用时直接沿用；否则使用平台已有
-生成器在实验目录生成每机文件，并通过 `TILEXR_UDMA_ROOTINFO_PATH` 指定，参见
-上述 PR #1 指南的设备与网络准备部分。各机的 device/local_id/EID 必须对应本机，
-启动器会继承这些 SDK 环境变量。
-
-## Case 参数与校验
-
-| 参数 | 默认值 | 范围或含义 |
-|---|---:|---|
-| `--tokens` | 8 | 每 rank 的 token 数，可为 0；Tmax=T+2，保留未使用 Return 尾区 |
-| `--topk` | 6 | 1–32，所有路由有效，使用逆序紧凑 Return 映射 |
-| `--hidden` | 5120 | 1024 的正整数倍，受 UB 和注册 workspace 容量限制 |
-| `--shared` | 0 | 0、1、2，Mock 提供已完成共享专家结果 |
-| `--aivs` | 16 | C 池 AIV 数，1–61；默认 8 Send + 8 Reduce，1 时交替执行 |
-| `--iterations` | 2 | 含预热的总轮数，每轮全局退休后才复用 workspace |
-| `--warmup` | 0 | 预热轮数，须小于总轮数。外部采集脚本也须传入相同的预热数 |
-| `--clock-align` | 1 | 1 启用，0 关闭 |
-| `--clock-align-mode` | each | each 对每轮正式测量校准和放行，once 仅在第一轮正式测量前执行 |
-| `--clock-align-lead-us` | 200000 | 校准结束后为 Host 交换结果和入队预留的时间，范围 1000–9000000 μs |
-| `--fp32` | 关闭 | 开启 FP32 输出，否则输出 BF16 |
-| `--rms` | 关闭 | 开启 RMSNorm，权重为 1、epsilon 为 1e-5 |
-| `--timeout` | 180 | 本机启动总期限（秒），同时传给 Host 有界 collective |
-| `--log-dir` | 产物目录下 `logs` | 日志父目录；每次运行创建独立子目录 |
-
-Host 为每个 token/TopK 位置构造确定性的专家结果，payload 包含源 rank、计算
-rank、token、TopK、通道及 epoch 的变化。比较全部有效 Return 行、未使用尾区、
-Shared、Y、输出 guard、SendDone、DataDone、NotifyDone、ReduceDone、Free、全部
-RankReady、CEnd 和 Abort。非 RMS 输出要求精确一致；RMS 的 FP32 相对/绝对容限
-为 1e-5，BF16 为 0.008，以覆盖设备求平方和/倒数平方根的舍入差异。
-
-启动器只在本机八个进程均退出 0，且各自输出与本次 rank/world/iterations 匹配
-的唯一 `POOLED_COMBINE_PASS` 标记后报告 `scope=local_node` 的 PASS。**EP16
-必须两端都通过，不能把一台的八个进程通过当成十六卡通过。** 日志目录包含
-`launch.json`、每个 `rank_*.log` 和 `result.json`。发生失败或超时时，启动器结束
-自己创建的进程组并返回非零；所有机器均退出后再处理失败轮次和重新启动。
-
-## 正式测量的时钟对齐
-
-普通版和 trace 版使用相同规则。以 EP16、BS256 的 10 轮预热和 50 轮正式测量为例，两端分别设置自己的 `--node-rank`。
-
-```bash
-python3 tests/megamoe_pooled/run_combine_distributed.py \
-  --nnodes 2 --node-rank 0 --master-addr 192.0.2.10 \
-  --tokens 256 --topk 6 --hidden 5120 --aivs 16 \
-  --iterations 60 --warmup 10 --clock-align 1 --clock-align-mode each --timeout 600
-```
-
-1. epoch 1–10 正常预热。所有轮次仍执行原有 Host 会合、快照准备和结果校验。
-2. epoch 11–60 每次启动前，在快照上传及 Host 会合后，所有 rank 各用一个 AIV 运行 `pooled_clock_sample`。按仓库四时间戳协议与 rank 0 交换，先丢弃 8 个校准样本，再从 64 个样本中选有效 RTT 最小的一组。有效样本须至少 48 个且最后一组完整。校准只估算时钟偏移，不改硬件时钟。
-3. 用 rank 0 最后采样时间加预留时间并向上取整到毫秒，换算为各卡本地截止时刻。在同一 stream 连续提交 `pooled_clock_release` 和 Combine。若有卡进入放行算子过晚或未等到截止时刻，则整组报错。选择 `once` 时仅 epoch 11 执行对齐，epoch 12–60 不再校准或定时放行，后续 Host 调度仍可能产生偏差。
-
-启用时在每卡 workspace 之后独立预留 `128 × world` 字节对齐邮箱。rank 0 与每个 rank 之间须有双向可写的 TileXR IPC 映射。映射或空间不足会报错。仅有 URMA 注册地址时可显式使用 `--clock-align 0`，需在结果中标注。两端须重新构建 Host 和设备入口。
-
-每 rank 每次成功对齐输出一条 `COMBINE_CLOCK`，按 rank 和 epoch 匹配。默认配置下 50 轮预留共约 10 秒，计入启动器超时。该日志记录共同目标、偏移、最小 RTT 的半宽和组内放行时间差，单位为设备 tick。换算为参考时钟时用 `本地 tick + offset`。`COMBINE_HOST` 每轮记录本机 steady_clock 的会合返回、提交前后时间，不能跨机直接相减。msprof 只统计对应的 `pooled_combine_snapshot` 或 `pooled_combine_snapshot_trace`，先按名称筛选，再丢弃预热轮。两个时钟算子均不计入 Combine Task Duration。
-
-## 通信、容量和覆盖边界
-
-Runner 借用 TileXR 自己分配并注册的 peer memory，显式保留其公开 flag 前缀。
-本地 Z/Return workspace 从该前缀之后开始；源注册、远端 Return、RankReady 和
-PeerAbort 描述均显式计入前缀，不在 device 端暗加偏移。同机 peer 使用实际 IPC
-映射走 MTE，跨机 peer 使用实际 UDMA 注册/队列元数据走 Z 直发。默认每 Send 核
-独占一个数据 QP，S0 另占一个 Abort QP；32-QP profile 与 world 大小无关。测试域
-不与 Dispatch 或其他工作负载共享队列。
-
-当前 TileXR shared-QP 域分配约 2 GiB peer memory / rank，额外还有输出和描述符。
-测试前须有相应可用内存。所有 rank 通过 Host bootstrap 比较 case 配置，并在
-初始化、kernel 退休、校验完成处会合。正常退出后才释放注册资源；异常退出不在
-仍可能有远端访问时主动注销该 workspace。
-
-所有 Mock 块在启动前预加载，B 至少为逻辑块数，因此本入口不覆盖真实 GMM 并行
-生产或硬件 ring 槽位动态填充；这些场景仍需单独集成验证。此入口验证功能与协议，
-不把包含 Host 拷贝和会合的总时长当作 Combine kernel 性能。
-
-## 无硬件回归
-
-```bash
-bash tests/megamoe_pooled/run_combine_distributed.sh cpu
-bash tests/megamoe_pooled/run_combine_distributed.sh sanitize
-bash tests/megamoe_pooled/run_combine.sh cpu
-```
-
-离线检查包含 8/16/24/32/256 rank 的路由与布局、空任务、尾块、epoch、精度和校验器
-反例，以及启动参数、八进程成功标记、失败/超时和进程组收尾。它们不能证明设备
-MTE/URMA 的可见性；真实多机结论必须来自目标环境全部 rank 的本次运行日志。
-
-已在 CANN 9.2.0、两机各 8 张 NPU 上通过 EP16 正确性测试：BF16、T=8、TopK=6、
-H=5120、16 AIV、两个 epoch，16/16 rank、32/32 轮次通过。测试代码版本为
-`30734fba0783ca100ed870a3d8d99407ce8a6bc3`，未启用 Shared 或 RMS。
-环境、产物哈希、日志位置、首次失败及 Runner 队列身份映射修正见
-[Combine 验证记录](../../docs/specs/megamoe-pooled/05-combine-validation.md)。
-
-EP16、每 rank BS256、H5120、TopK6、BF16、16 AIV 的官方 msprof 实测结果：
-预热 10 次后采样 50 次，每轮取 16 个 rank 中最大的 kernel Task Duration，
-P50 为 1623.321 us，平均 1656.684 us，P95 为 1907.205 us。独立正确性门禁及
-全部 profiling 轮次均通过。该结果只覆盖预加载 Mock D/G 的独立 Combine；
-计时口径、工具参数、产物哈希、统计及原始日志位置见上述验证记录。
-
-## V0 到 V3 统一对照
+### V0 到 V3 统一对照
 
 在同一个提交上构建四套独立的 Host 和设备产物。显式选择 `--variants v0 v1 v2 v3`，每台机器一次命令完成四次构建。单个二进制的 WQE 批量、UB 布局及读取策略在编译期确定。各版本的输出目录位于 `.build/pooled_combine/variants/` 下，分别保存 SHA256 和开关。普通构建脚本的默认值保持 V1。
 
@@ -347,213 +617,3 @@ Mean **197.6018 us**、P95 / Max **199.664 us**。轻量记录共校验 3328 条
 详细配置、产物、进程观测和适用范围见
 [验证记录](../../docs/specs/megamoe-pooled/05-combine-validation.md#a1c7be3-v0-v3-and-fastest-v1-light-pass-2026-12-21)与
 [数值证据](../../docs/testing/results/combine-ep16-bs256-6162-a1c7be3-variants-20261221.json)。
-
-## 日常 EP16 短测
-
-两端重新构建，使用相同端口和互异的 `--node-rank`。固定 `--nnodes 2 --tokens 256 --topk 6 --hidden 5120 --aivs 16 --clock-align 1 --clock-align-mode each`，默认 32 条 WQE。普通版每轮都校验输出及协议。只统计对应入口的 msprof Task Duration，按 epoch 取 16 卡最大值，比较 P50 和均值。
-
-| 用途 | 构建和输出目录 | 轮次 | msprof 入口 |
-|---|---|---|---|
-| 普通版 | 默认构建 | `--iterations 30 --warmup 10` | `pooled_combine_snapshot` |
-| 轻量阶段诊断 | `COMBINE_TRACE=light bash tests/megamoe_pooled/run_combine_distributed.sh build`，启动时加 `--build-dir .build/pooled_combine_light` | `--iterations 13 --warmup 3` | `pooled_combine_snapshot_light` |
-
-D6 每 AIV 使用 128 B，Host 输出 `COMBINE_TRACE_LIGHT` 和原有 `COMBINE_START`。每条 JSON 包含 rank、epoch、worker、send_rows、reduce_tokens 和下文相同顺序的 9 个 ticks。轻量版省略逐行、Stop、CQ 计时及逐源 Ready 矩阵。每个正式 epoch 每卡有一条 COMBINE_CLOCK，按本轮模型换算。完整诊断保留给定位具体问题。
-
-2026-12-21，准确提交 `00d682d6f8579b20da13a8fd7ec59e7458772df3` 已按该短测在
-`.61/.62` 通过，两端普通 / 轻量版 Host/device 分别重编、对应产物哈希一致。
-全部预热和正式轮次均执行原生正确性校验，两版均无本任务残留。
-
-| 模式 | 正式样本数 | P50 (us) | 平均 (us) | P95 (us) | 最大 (us) |
-|---|---:|---:|---:|---:|---:|
-| 普通版 | 20 | 231.411 | 231.2982 | 232.047 | 232.492 |
-| 轻量版 | 10 | 238.2805 | 239.1625 | 248.219 | 248.219 |
-
-均为逐轮 16 rank 最大 msprof 耗时，排除时钟任务和校准/放行等待。
-轻量版 P50 高 2.97%；采样窗口、二进制和 profiler 配置不同，差值不是纯打点开销。
-10 个样本的 nearest-rank P95 等于最大值。普通 / 轻量版分别有 320 / 160 个
-正式时钟模型，10 条轻量 COMBINE_START 全部一致；校正入口偏差不代表物理同步精度。
-轻量记录共校验 3328 条，正式保留 2560 条，每 Send AIV 192 行、每 Reduce AIV 32 token。
-本轮只测 WQE32 普通与轻量两项，详见
-[本轮验证记录](../../docs/specs/megamoe-pooled/05-combine-validation.md#00d682d-ep16-plain-and-light-trace-pass-2026-12-21)及
-[数值证据](../../docs/testing/results/combine-ep16-bs256-6162-00d682d-light-20261221.json)。
-
-## 可选阶段诊断构建
-
-`COMBINE_TRACE=1` 构建独立的 `pooled_combine_snapshot_trace` 入口和匹配 Host，
-默认输出到 `.build/pooled_combine_trace`。普通构建仍使用原入口和产物目录：
-
-```bash
-COMBINE_TRACE=1 bash tests/megamoe_pooled/run_combine_distributed.sh build
-python3 tests/megamoe_pooled/run_combine_distributed.py \
-  --build-dir .build/pooled_combine_trace \
-  --nnodes 2 --node-rank 0 --master-addr 192.0.2.10 \
-  --tokens 256 --topk 6 --hidden 5120 --aivs 16 --iterations 53 --warmup 3 --timeout 600
-```
-
-另一端同时启动并设置 `--node-rank 1`。诊断入口使用原 Engine、DeviceIO 和队列，
-增加独立输出参数，每 AIV 在独立的 512 B 槽内直接记录事件，退休时写汇总，
-不参与跨核或跨 rank 同步。
-Host 保留原正确性检查，另验记录身份、阶段顺序及发送行数/归约 token 数，输出
-`COMBINE_TRACE` JSON 行。计数器为 `asc_get_system_cycle` 原始值；换算前须确认
-目标型号/工具包频率，并以同轮官方 msprof Task Duration 检查时间尺度。
-
-`ticks` 依次为入口、IO 初始化完成、首次 Send、DataDone、NotifyDone、首次
-Reduce、ReduceDone、S0 发布 CEnd、退出。`work` 依次累计发送提交、DataDone 前
-队列 service、MTE 排空、Reduce 调用的返回耗时。这些是调用区间，不是 DMA/NIC
-独占硬件时间；跨 AIV 和异步搬运有重叠，不能简单累加。Reduce 开始前的区间
-包含 Ready 门控等待，不是归约计算耗时。IO 构造前的时间包含入口配置读取。
-
-**D1 明细**　原有 `ticks` 和 `work` 的顺序不变。第二个 128 B 存放以下
-`detail` 字段。升级后需要一起重新构建 trace Host 和设备入口。
-
-| 字段 | 统计范围 |
-|---|---|
-| `peer_init_ticks` | IO 构造后检查或构建索引并填充 peer 缓存的设备时间，Host 预构建时间在核外 |
-| `stop_poll_ticks/count`、`local_stop_ticks/count` | 分别累计 Send 在 DataDone 前完整检查和只查 LocalStop 的时间与次数，字段后缀分别为 `_ticks`、`_count` |
-| `row_metadata_ticks`、`row_batches` | 分段准备和行字段读取时间、非空尝试次数，背压恢复另计一次 |
-| `slot_scan_ticks`、`slot_scan_count` | DataDone 前探测或恢复一个槽的总时间和次数，包含该次 transfer，不含独立的 Free 和待回收队列检查，与行、任务、停止及发送耗时存在重叠 |
-| `task_load_store_ticks`、`task_load_count`、`task_store_count` | 保留历史字段，S1 不再访问 GM SlotTask，三项均为 0 |
-| `cq_poll_count`、`cq_retired_count` | DataDone 前实际尝试读取 CQE 的次数及回收的 CQE 数，空队列不计，单个 CQE 可覆盖多个 WQE |
-| `last_rank_ready_tick`、`last_ready_rank` | Reduce 核最后一次新命中 RankReady 的本地时间和发送 rank。每轮遍历全部未命中槽，同轮多次命中取遍历顺序的最后一个。该观测受 RouteReady 及轮询周期影响，无法推断网络到达顺序。纯 Send 核分别填 0 和 UINT32_MAX |
-
-**D3 明细**　第三个 128 B 对应 `progress`。每轮还在全部 AIV 记录之后分配每个目标 128 B 的独立时间戳槽。Host 与设备 trace 必须一起重建。普通入口无这些输出。
-
-| 字段 | 定义 |
-|---|---|
-| `stop_step/segment/ack/free/notify/reduce/finish` | 全程完整检查次数，分别覆盖调度入口和等待、发送段、SendDone、Free、DataDone 与通知、Reduce 批次与末尾、CEnd。各字段均带 `stop_` 前缀 |
-| `reduce_stop_ticks`、`reduce_local_count` | Reduce 批首、批内和末尾的检查总 ticks，及批内 LocalStop 次数。门控等待单独计入 step |
-| `submitted_blocks`、`bypass_blocks`、`peak_pending` | 本核已提交块数、其中旁路提交块数、待回收项数峰值。空分段计入已提交块 |
-| `nonempty_drains` | MTE 实际有搬运需要排空的次数 |
-| `last_data_wqe_tick`、`last_data_cqe_tick`、`last_ack_tick` | 最后一次数据门铃提交、最后一次观测到数据 CQE 回收、最后一次发布 SendDone。未发生的事件留 0 |
-| 顶层 `ready_submit_ticks` | 由每个 Send 核导出其负责的目标 rank 到本地提交 tick 的映射。URMA 记录入队成功，MTE 与自环记录写入调用返回。跨卡可读性仍由传输完成条件保证 |
-
-**D4 明细**　第四个 128 B 对应 `diagnostics`。前三个区域的偏移保持不变。
-
-| 字段 | 定义 |
-|---|---|
-| `config_loaded_tick`、`io_built_tick`、`peers_done_tick` | 入口配置读取和分支选择完成、IO 构造完成、peer 初始化完成 |
-| `first_poll_tick`、`last_poll_tick` | DataDone 前首次、末次实际尝试读数据 CQE 的轮询批次起点，未尝试时为 0 |
-| `inner_polls`、`inner_cqes` | 发送循环内 C6 的尝试和回收数，已计入总 CQ 计数。其耗时同时包含在槽位扫描和队列 service 中 |
-| 顶层 `ready_observed_ticks` | 每个 Reduce 核按发送 rank 排列的首次命中时间。每 AIV 在 ReadyStamp 之后占 `8 × align_up(world,16)` 字节，纯 Send 核输出空数组 |
-
-**D5 明细**　每 AIV 的记录仍占 512 B。`diagnostics` 从 7 项扩展至 16 项，末尾新增字段如下。
-
-| 字段 | 统计范围 |
-|---|---|
-| `first_data_wqe_tick` | 首次数据 Doorbell 提交返回后的 tick，未提交为 0 |
-| `data_doorbells`、`data_wqes` | 实际数据批数及总条数，含尾批，排除 Ready 和 Abort。两者相除可得平均每批条数 |
-| `mte_send_ticks`、`urma_send_ticks` | 成功提交的 Send 调用分路径累计，含调用内的背压检查和满批提交。重试失败耗时只计入总 Send |
-| `window_drains`、`wait_drains`、`pressure_drains`、`abort_drains` | 非空 MTE 排空次数，分别来自四块边界、槽等待、提交压力和异常退出。用 `progress.nonempty_drains` 减这四项得到正常尾部次数。失败轮不进入正常统计 |
-
-R1 快速路径的首个 Reduce 打点在首次 Return 预取前，预取调用耗时也纳入 `work` 中的 Reduce 项。R1 只在 RouteReady 之后提前读取路由元数据，收齐全部 RankReady 后才读取数据。单次对齐时后续 epoch 使用首轮模型，逐轮对齐时每个 epoch 使用本轮模型。
-
-校准成功后，rank 0 在每个正式轮次输出 `COMBINE_START`，复用原校验会合汇总各 rank 最早的 AIV 入口 tick。`entry_skew_ticks` 是各卡入口校正后的最大值减最小值，受校准误差和后续时钟漂移影响。它和放行算子的 `release_skew` 分别反映实际入口与放行偏差。
-
-长尾分析按同一 trace 采样的 rank 和 epoch 对齐 msprof 及 JSON。选取该轮最慢 rank，在其本地时间轴比较数据提交、CQ 回收、SendDone、逐目标 Ready 提交和 Reduce 开始时间。跨卡时钟未校准时不得相减。普通版和 trace 分开运行，即使 epoch 编号相同也无法一一对应慢轮。
-
-分布式快照在每轮 Host 校验后预构建通道索引。普通与 trace 两个入口都使用这份索引。
-单 AIV 的 RowDesc 和 peer 访问保留原路径，`row_batches` 仍统计非空尝试次数。
-
-插桩构建只用于诊断。报告其相对独立、未插桩基线的时间变化；不要把插桩结果
-替代性能基线。原始记录和 msprof 应按 rank、epoch 对齐，先剔除预热，再分析。
-
-2026-12-20 已在 `.62/.63` 完成同一 Shape 的普通版基线及阶段诊断，候选为
-`e62965095c58f77f7922f2ac360677d163002999`。普通版 P50 为 1595.223 us、
-P95 为 2049.523 us；trace P50 为 1604.338 us。全部 16 rank 通过，保留
-2560 条阶段记录，并通过与官方 Task Duration 的时间尺度校验。
-rank 3 的 Reduce Ready 等待中位数约 1255 us，Reduce 阶段约 257 us；
-Send 初始化完成至 DataDone 约 1093 us。这些并行区间不能相加。
-阶段表、调用区间残差、流水线指标和范围见
-[验证记录](../../docs/specs/megamoe-pooled/05-combine-validation.md)，
-复现脚本及新 Bridge 启动方式见
-[绿区交接](../../docs/testing/megamoe-pooled-combine-green-zone.md)。
-
-随后已在 `.59/.61` 验证提交 `f874482cffa6406d118b50a528e9ddab43654daf`：
-同一 Shape 普通版 P50 为 **1075.8625 us**，平均 1079.48972 us，P95 为
-1117.863 us；trace P50 为 1082.802 us。全部 16 rank、三个阶段通过，
-保留 2560 条有效 AIV 记录，无本任务残留。rank 3 的 Send 数据阶段中位数为
-696.572 us，Reduce Ready 等待为 847.4515 us，Reduce 阶段为 141.9215 us。
-相对旧数据的变化涉及不同机器组合，不是严格同机 A/B；完整数值、阶段范围、
-原始日志路径及复现步骤仍见上述验证记录和交接文档。
-
-历史 `92bb096ab0887f9480bdfb547a0ca9a91627f0ce` 已在同一 `.59/.61` 重编
-普通版和 256 B 打点版的 Host、设备端，并在空闲后完成三阶段验证。普通版
-50 轮逐轮最大耗时 P50 为 **651.1665 us**、平均 **717.33674 us**、P95
-**1054.448 us**、最大 **1351.907 us**；trace P50 为 **667.089 us**。
-全部 16 rank 通过，保留 2560 条有效 AIV 记录，16 项明细校验通过。
-
-rank 2 的 Send 数据阶段平均 305.555 us，其中完整 Stop/Abort 轮询累计
-167.537 us；Row 元数据读取约 10.730 us。槽扫描 211.802 us 包含这些子调用。
-Reduce Ready 门控中位等待 438.535 us，与 Send 并行；Reduce 阶段 143.804 us。
-相对同机上一轮 P50 观察下降约 39.47%，但尾部波动增大：50 轮中 3 轮超过
-1 ms，最大值更高，且没有交错 A/B。结果和原始路径见
-[本轮数值证据](../../docs/testing/results/combine-ep16-bs256-5961-92bb096-20261220.json)
-及[阶段与明细图](../../docs/testing/results/combine-ep16-bs256-5961-92bb096-stage-timeline.svg)。
-
-历史 `072162acc8091eacebc7081e7332d9e5f0fbdb29` 已在 `.59/.61` 重编 Host/device，
-通过同一 EP16 BS256 三阶段验证。普通版 50 轮逐轮最大值的 P50 为
-**463.7125 us**、平均 **569.99078 us**、P95 **982.058 us**、最大 **2538.889 us**；
-Trace P50 为 **471.934 us**。全部 16 rank 通过，384 B AIV 记录和每目标
-128 B 时间戳全部校验通过，无本任务残留。
-
-rank 2 的 Send 阶段平均 194.581 us，完整 Stop 轮询累计 84.228 us；每核槽位
-探测 12 次，GM SlotTask 读写为 0。Reduce 阶段中位数 52.458 us，调用计时
-不再包含原有逐 token 完整停止检查，不能据调用值推断纯计算耗时。
-普通版有一轮达到 2.539 ms，独立十轮 Trace 没有复现它；两次运行不能按相同
-epoch 编号对齐。P50 相比同机上一版观察下降 28.79%，最大值更高，尚无交错 A/B。
-原始路径和口径见[本轮数值证据](../../docs/testing/results/combine-ep16-bs256-5961-072162a-20261220.json)
-及[时间线和本地完成里程碑](../../docs/testing/results/combine-ep16-bs256-5961-072162a-stage-timeline.svg)。
-
-历史 once 模式 `29637e1ede7603d8071837ef9b5969e3b26c03c1` 已在 `.61/.62` 同步重编
-普通版/Trace 的 Host、设备端和时钟算子，并通过相同 Shape 的 EP16 三阶段测试。
-普通版显式使用 `--iterations 60 --warmup 10 --clock-align 1`，Trace 使用
-`--iterations 53 --warmup 3 --clock-align 1`，两者各保留 50 个逐轮 16 rank
-最大值。正确性使用 2 轮、显式 warmup 0、clock-align 1。全部 16 rank 通过，
-两端正常退出，无本任务残留。
-
-普通版 P50 **334.851 us**、平均 **372.57948 us**、P95 **630.613 us**、最大
-**869.927 us**；Trace P50 **348.7395 us**。两个时钟算子按入口名从统计排除。
-512 B AIV 记录、每目标 128 B 时间戳及逐源 Ready 观测均通过解析校验；EP16
-每 rank 每轮 Trace 输出 12288 B，全部 13568 条 AIV 记录校验，保留 12800 条。
-
-每卡每阶段只校准一次，rank 0 双向 IPC 邮箱交换和定时放行实际通过。Trace
-首个正式 epoch 4 的模型校正入口偏差为 0.106 us，后续 49 轮中位偏差
-104.166 us、最大 483.260 us；单次放行不约束后续 Host 启动。逐轮入口偏差与
-最大耗时相关系数为 0.996381。选定慢轮中较晚进入的源 rank 自身约 253–257 us，
-同轮可见较长的 Host 启动调用，支持启动偏差对 collective 等待的贡献，未确定
-Runtime/OS/设备队列内部原因。Host 时间只能在同一主机比较，初始校准误差不涵盖
-后续漂移，Ready 提交与观测时间差不能直接作为网络时延。
-
-该轮与上一版的机器组合和时钟/预热条件不同，不能据 P50 变化宣称单项代码加速。
-完整产物哈希、命令、统计和范围见
-[本轮验证记录](../../docs/specs/megamoe-pooled/05-combine-validation.md#29637e1-ep16-with-explicit-warmup-and-one-time-clock-alignment-pass-2026-12-20)、
-[数值证据](../../docs/testing/results/combine-ep16-bs256-6162-29637e1-20261220.json)和
-[Host / 校正设备时间线](../../docs/testing/results/combine-ep16-bs256-6162-29637e1-clock-timeline.svg)。
-
-2026-12-21 已按 **`57665ca` → `c9ff990`** 在同一 `.61/.62` 完成逐轮对齐对比，
-两版 Host/device 均重新编译，正确性、普通版和 Trace 全部 16 rank 通过，无本任务残留。
-普通版使用 `--iterations 60 --warmup 10 --clock-align 1 --clock-align-mode each`；
-Trace 使用 `--iterations 53 --warmup 3 --clock-align 1 --clock-align-mode each`。
-各保留 50 个逐轮 16 rank 最大耗时，全部每卡 50 次校准和 Trace 的 50 条
-`COMBINE_START` 校验通过。统计排除两个时钟算子，不含校准及定时等待。
-
-| 模式 / 版本 | P50 (us) | 平均 (us) | P95 (us) | 最大 (us) |
-|---|---:|---:|---:|---:|
-| 普通版 / 57665ca | 257.529 | 257.414 | 258.933 | 259.314 |
-| 普通版 / c9ff990 | 214.406 | 214.607 | 216.027 | 218.763 |
-| Trace / 57665ca | 270.311 | 270.308 | 272.229 | 272.716 |
-| Trace / c9ff990 | 266.387 | 266.774 | 269.551 | 271.391 |
-
-普通版 P50 下降 **16.74%**，约 **1.20×** 加速；Trace P50 下降 1.45%。
-Trace 中 rank 3 每 Send AIV 非空 MTE 排空 12 → 3 次，累计 28.098 → 6.601 us；
-优化版为 96 条数据 WQE / 3 次门铃、3 次 window 排空，pending 峰值 6 → 8。
-优化版按默认 32 条 WQE 构建；本轮未测 64 条的 NPU 性能。
-
-两版均核对全部 13568 条 AIV 记录，保留 12800 条。记录仍为 512 B，但优化版
-诊断字段从 7 扩展到 16，需同步新 Host/device 和离线解析器。逐轮模型入口偏差
-中位为 0.125 / 0.103 us，而每卡校准误差半宽最大约 3.1 us，不能宣称物理亚微秒
-同步精度。两版在同机独立窗口顺序运行，没有交错 A/B 或单项消融；Trace 与普通版
-的差值不是纯打点开销。详见
-[本轮验证记录](../../docs/specs/megamoe-pooled/05-combine-validation.md#57665ca-versus-c9ff990-ep16-with-per-epoch-clock-alignment-pass-2026-12-21)、
-[数值证据](../../docs/testing/results/combine-ep16-bs256-6162-57665ca-c9ff990-each-20261221.json)和
-[Trace 对比图](../../docs/testing/results/combine-ep16-bs256-6162-57665ca-c9ff990-each-profiling.svg)。

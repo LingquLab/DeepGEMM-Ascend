@@ -8,9 +8,7 @@
 namespace deep_gemm::megamoe_pooled::combine {
 enum class Progress { pending, complete, stopped };
 inline constexpr uint32_t kReduceTokensPerStep = 8u;
-#if DEEP_GEMM_COMBINE_R3
 inline constexpr uint32_t kPlansPerPoll = 4u;
-#endif
 inline constexpr uint32_t kSingleAivTokensPerStep = 4u;
 inline constexpr uint32_t kPendingBlocks = 16u;
 inline constexpr uint32_t kLookahead = 4u;
@@ -46,16 +44,10 @@ struct Engine {
     uint32_t hits[(kMaxRanks + 31u) / 32u]{};
     bool data_done = false, all_data_done = false, notified = false, releases_done = false;
     bool reduce_ready = false, reduced = false, failed = false;
-#if DEEP_GEMM_COMBINE_B4
-    BlockDesc row_lookahead{};
-    bool row_lookahead_ready = false;
-#endif
-#if DEEP_GEMM_COMBINE_F1
     uint32_t notify_hits[(kMaxAIVCores + 31u) / 32u]{};
     uint32_t reduce_hits[(kMaxAIVCores + 31u) / 32u]{};
     uint32_t final_blocks = 0, final_free = 0;
     bool finish_started = false, final_notifies = false, final_reduces = false, final_ready = false;
-#endif
 
     __aicore__ Engine(IO& adapter, uint32_t local_id, uint32_t pool_size)
         : io(adapter), id(local_id), workers(pool_size), g(groups(pool_size)),
@@ -109,7 +101,6 @@ struct Engine {
         return s < blocks ? 1u + (blocks - 1u - s) / io.run.shape.num_block_slots : 0u;
     }
 
-#if DEEP_GEMM_COMBINE_F1
     __aicore__ bool collect_private(uint64_t first, uint32_t count, uint32_t* mask) {
         bool complete = true;
         for (uint32_t i = 0; i < count; ++i) {
@@ -138,10 +129,8 @@ struct Engine {
         }
         return final_notifies && final_reduces && final_ready && final_free == slots;
     }
-#endif
 
     __aicore__ void scan_errors() {
-#if DEEP_GEMM_COMBINE_S6
         uint32_t i = 0;
         for (; i + 4u <= workers; i += 4u) {
             const uint32_t a = io.error_epoch(i);
@@ -155,12 +144,6 @@ struct Engine {
         }
         for (; i < workers; ++i)
             if (io.error_epoch(i) == io.run.epoch) { io.publish_error(io.error(i)); return; }
-#else
-        for (uint32_t i = 0; i < workers; ++i) {
-            const auto error = io.error(i);
-            if (error.epoch == io.run.epoch) { io.publish_error(error); break; }
-        }
-#endif
     }
 
     // Retirement follows the MTE window fence and the block's data QP goal.
@@ -207,16 +190,7 @@ struct Engine {
                 wanted = ack + 1u;
             }
         }
-#if DEEP_GEMM_COMBINE_B4
-        // A prefetched plan stays immutable until this owner acknowledges
-        // that block. Reuse its acquire and descriptor, rather than doubling
-        // the scalar metadata work merely to overlap the Row DMA.
-        const bool cached = row_lookahead_ready &&
-            row_lookahead.b == uint64_t{wanted - 1u} * slots + s;
-        const uint32_t ready = cached ? wanted : io.load(io.run.regions.plan_ready, s);
-#else
         const uint32_t ready = io.load(io.run.regions.plan_ready, s);
-#endif
         if (ready < wanted) return;
         if (ready != wanted) {
             fail(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, s, wanted, ready);
@@ -230,11 +204,7 @@ struct Engine {
             return;
         }
         if (done != ready) return;
-#if DEEP_GEMM_COMBINE_B4
-        const auto block = cached ? row_lookahead : io.block(s);
-#else
         const auto block = io.block(s);
-#endif
         if (b >= kNone || block.epoch != io.run.epoch || block.b != b || block.kind > 1u ||
             !block.valid || block.valid > kBlockM ||
             (block.kind == 0u ? block.expert >= shape.local_experts() :
@@ -248,34 +218,7 @@ struct Engine {
     }
 
     // False ends this burst on backpressure, a stop indication or an error.
-#if DEEP_GEMM_COMBINE_B4
-    __aicore__ void prefetch_next_rows(uint32_t limit) {
-        if (!io.rows_enabled() || push.block + 1u >= limit) return;
-        const uint32_t b = push.block + 1u, slots = io.run.shape.num_block_slots;
-        const uint32_t s = block_slot(b, slots), gen = block_gen(b, slots);
-        if (row_lookahead_ready && row_lookahead.b == b) return;
-        // The current slot cannot hold two generations at once. Avoid even
-        // probing it when B=1. Bypassed/in-flight blocks have no new work.
-        if (s == block_slot(push.block, slots) ||
-            (b < high_water && (in_flight(b) || io.private_load(p.send_done(s, id, g)) >= gen)) ||
-            io.load(io.run.regions.plan_ready, s) != gen) return;
-        const auto block = io.block(s);
-        const auto& shape = io.run.shape;
-        if (block.epoch != io.run.epoch || block.b != b || block.kind > 1u ||
-            !block.valid || block.valid > kBlockM ||
-            (block.kind == 0u ? block.expert >= shape.local_experts() :
-                (!shape.num_shared_experts || block.expert != kNone ||
-                 uint64_t{block.first} + block.valid > shape.num_tokens))) return;
-        const auto segment = partition(block.valid, b, id, g.send);
-        if (segment.begin < segment.end) {
-            io.prefetch_rows(b, s, segment.begin, segment.end);
-            row_lookahead = block;
-            row_lookahead_ready = true;
-        }
-    }
-#endif
-
-    __aicore__ bool transfer(uint32_t limit = kNone) {
+    __aicore__ bool transfer() {
         const auto& shape = io.run.shape;
         auto& task = push;
         const uint32_t s = block_slot(task.block, shape.num_block_slots);
@@ -283,13 +226,7 @@ struct Engine {
         // Resume only the unsent suffix. CQ-only retries and empty owners must
         // not touch Row. Restart the full stop cadence on every resume.
         if (first_unsent < task.end) {
-#if DEEP_GEMM_COMBINE_B4
-            io.prepare_rows(s, first_unsent, task.end, task.block);
-            prefetch_next_rows(limit);
-#else
-            (void)limit;
             io.prepare_rows(s, first_unsent, task.end);
-#endif
         }
         while (task.next < task.end) {
             const bool full = (task.next - first_unsent) % kFullStopInterval == 0u;
@@ -371,7 +308,7 @@ struct Engine {
             const uint32_t before = next_block;
             io.begin_slot();
             if (!push.active) probe(block_slot(next_block, slots), true);
-            const bool proceed = !push.active || transfer(limit);
+            const bool proceed = !push.active || transfer();
             io.end_slot();
             if (failed || !proceed) return interruption();
             if (before != next_block) { probe_offset = 1u; continue; }
@@ -389,7 +326,7 @@ struct Engine {
                 if (++probe_offset == slots) probe_offset = 1u;
                 io.begin_slot();
                 probe(s, false);
-                const bool bypass_ok = !push.active || transfer(limit);
+                const bool bypass_ok = !push.active || transfer();
                 io.end_slot();
                 if (failed || !bypass_ok) return interruption();
             }
@@ -448,22 +385,12 @@ struct Engine {
         releases_done = true;
     }
 
-#if DEEP_GEMM_COMBINE_R3
     // Plans follow this worker's strided token order. The cache is written
     // only while waiting for RankReady, then consumed once across R1 batches.
     uint32_t planned = 0, plan_cursor = 0;
 
     template <class IdPtr>
     __aicore__ bool resolve_token(uint32_t token, IdPtr ids, uint32_t& count) {
-#else
-    // Only metadata is readable after RouteReady alone. The two plans
-    // correspond to the two input stages of the full-width BF16 path.
-    struct TokenPlan { uint32_t ids[6], count; };
-    TokenPlan plans[2];
-    bool plans_ready = false;
-
-    __aicore__ bool resolve_token(uint32_t token, uint32_t* ids, uint32_t& count) {
-#endif
         const auto& shape = io.run.shape;
         const uint32_t mask = io.expect(token);
         if (shape.num_topk < 32u && mask >> shape.num_topk) {
@@ -483,7 +410,6 @@ struct Engine {
         return true;
     }
 
-#if DEEP_GEMM_COMBINE_R3
     __aicore__ void prepare_plans() {
         // next_token stays at the first owned token until the gate opens.
         uint64_t token = next_token + uint64_t{planned} * g.reduce;
@@ -506,57 +432,29 @@ struct Engine {
         return true;
     }
 
-#else
-    __aicore__ bool prime_plans() {
-        if (plans_ready) return true;
-        for (uint32_t i = 0; i < 2; ++i) {
-            const uint64_t token = uint64_t{next_token} + i * g.reduce;
-            if (token >= io.run.shape.num_tokens) break;
-            if (!resolve_token(static_cast<uint32_t>(token), plans[i].ids, plans[i].count)) return false;
-        }
-        plans_ready = true;
-        return true;
-    }
-
-#endif
     __aicore__ bool reduce_pipelined() {
         // Each full batch consumes an even number of stages. Never issue
         // an input across the next batch's full Stop check.
         static_assert(kReduceTokensPerStep % 2u == 0u);
-#if DEEP_GEMM_COMBINE_R3
         TokenPlan plans[2];
-#else
-        if (!prime_plans()) return false;
-#endif
         for (uint32_t i = 0; i < kReduceTokensPerStep && next_token < io.run.shape.num_tokens; ++i) {
             if (io.local_stopped(true)) return false;
             const auto stage = i & 1u;
             auto& current = plans[stage];
-#if DEEP_GEMM_COMBINE_R3
             if (!i) {
                 if (!take_plan(next_token, current)) return false;
                 io.prefetch(stage, next_token, current.ids, current.count);
             }
-#else
-            if (!i) io.prefetch(stage, next_token, current.ids, current.count);
-#endif
             const uint64_t next = uint64_t{next_token} + g.reduce;
             if (i + 1u < kReduceTokensPerStep && next < io.run.shape.num_tokens) {
                 auto& lookahead = plans[stage ^ 1u];
                 const auto token = static_cast<uint32_t>(next);
-#if DEEP_GEMM_COMBINE_R3
                 if (!take_plan(token, lookahead)) return false;
-#else
-                if (i && !resolve_token(token, lookahead.ids, lookahead.count)) return false;
-#endif
                 io.prefetch(stage ^ 1u, token, lookahead.ids, lookahead.count);
             }
             if (!io.reduce(next_token, current.ids, current.count)) return false;
             next_token += g.reduce;
         }
-#if !DEEP_GEMM_COMBINE_R3
-        plans_ready = false;
-#endif
         return true;
     }
 
@@ -568,17 +466,12 @@ struct Engine {
             (DEEP_GEMM_COMBINE_SLICE_CHANNELS == 0 || DEEP_GEMM_COMBINE_SLICE_CHANNELS == 5120);
         if (!reduce_ready) {
             if (io.load(run.regions.route_ready) != run.epoch) return;
-#if DEEP_GEMM_COMBINE_R3
             if (!all_ready()) {
                 if (pipeline) prepare_plans();
                 return;
             }
             if (workers > 1u && io.stopped(StopSite::reduce)) return;
             if (planned) io.fence_plans();
-#else
-            if (pipeline && !prime_plans()) return;
-            if (!all_ready() || (workers > 1u && io.stopped(StopSite::reduce))) return;
-#endif
             reduce_ready = true;
         }
         if (workers == 1u && io.stopped(StopSite::reduce)) return;
@@ -613,9 +506,6 @@ struct Engine {
                     if (io.notify(abort_peer, true)) ++abort_peer;
                 }
             }
-#if DEEP_GEMM_COMBINE_B4
-            io.finish_rows();
-#endif
             io.finish_reduce();
             // S0 must not exit between its last DEnd read and D handing off
             // abort responsibility. Keep checking the handoff on a local stop;
@@ -624,9 +514,6 @@ struct Engine {
                 Progress::stopped : Progress::pending;
         }
         if (io.load(io.run.regions.c_end) == io.run.epoch) {
-#if DEEP_GEMM_COMBINE_B4
-            io.finish_rows();
-#endif
             return Progress::complete;
         }
         if (id < g.send) {
@@ -647,15 +534,7 @@ struct Engine {
         }
         if (!failed && (workers == 1u || id >= g.send) && !reduced) reduce();
         if (id == 0u && !failed && notified &&
-#if DEEP_GEMM_COMBINE_F1
             advance_finish()) {
-#else
-            io.load(io.run.regions.d_end) == io.run.epoch &&
-            all_private(p.notify_done, g.send) && all_private(p.reduce_done, g.reduce) && all_ready()) {
-            const uint32_t blocks = io.nblocks();
-            for (uint32_t s = 0; s < io.run.shape.num_block_slots; ++s)
-                if (io.load(io.run.regions.block_free, s) != expected(s, blocks)) return Progress::pending;
-#endif
             if (io.drained() && !io.stopped(StopSite::finish)) {
                 io.store(io.run.regions.c_end, 0, io.run.epoch);
                 return Progress::complete;

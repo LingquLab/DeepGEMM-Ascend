@@ -262,17 +262,9 @@ struct Observer : c::DeviceIO<Out, RMS> {
             p::DeviceMemOps::store64(matrix + Base::id * ((ranks + 15u) & ~15u) + peer, ready_tick);
         }
     }
-#if DEEP_GEMM_COMBINE_B4
-    __aicore__ void prepare_rows(uint32_t s, uint32_t begin, uint32_t end, uint32_t block) {
-#else
     __aicore__ void prepare_rows(uint32_t s, uint32_t begin, uint32_t end) {
-#endif
         const auto start = now();
-#if DEEP_GEMM_COMBINE_B4
-        Base::prepare_rows(s, begin, end, block);
-#else
         Base::prepare_rows(s, begin, end);
-#endif
         row_time += now() - start;
         ++batches;
     }

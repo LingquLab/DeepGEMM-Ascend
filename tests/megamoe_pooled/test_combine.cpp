@@ -5,9 +5,6 @@
 #include <deep_gemm/megamoe_pooled/combine/channels.hpp>
 #include <deep_gemm/megamoe_pooled/combine/mte.hpp>
 #include <deep_gemm/megamoe_pooled/combine/stop.hpp>
-#if DEEP_GEMM_COMBINE_B4
-#include <deep_gemm/megamoe_pooled/combine/rows.hpp>
-#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -46,8 +43,7 @@ struct HostMteOps {
     const RunConfig& run;
     Buffer buffers[3];
     uint32_t stages_count() const {
-        return c::send_ub_plan(run.shape.hidden, run.shape.num_ranks,
-            c::groups(run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)]).send).stages;
+        return c::send_ub_plan(run.shape.hidden, run.shape.num_ranks).stages;
     }
     uint32_t max_pending = 0, finishes = 0;
     bool stop_on_finish = false;
@@ -106,45 +102,6 @@ struct IO {
     uint32_t stop_after_writes = kNone, stop_kind = 0, last_ready = kNone;
     uint32_t row_slot = kNone, row_begin = 0, row_end = 0, row_batches = 0;
     RowDesc rows[kBlockM]{};
-#if DEEP_GEMM_COMBINE_B4
-    c::RowPipeline<IO> row_pipeline{*this};
-    struct RowStage {
-        const RowDesc* source = nullptr;
-        uint32_t slot = 0, begin = 0, end = 0, generation = 0;
-        RowDesc values[kBlockM]{};
-    } row_stages[2];
-    uint32_t row_active = 0, speculative_rows = 0, row_waits = 0;
-    bool rows_enabled() const {
-        return world_workers() > 1u && c::send_ub_plan(run.shape.hidden, run.shape.num_ranks,
-            c::groups(world_workers()).send).row_cache[1];
-    }
-    uint32_t world_workers() const { return run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)]; }
-    void start_rows(uint32_t stage, uint32_t s, uint32_t begin, uint32_t end) {
-        auto& b = row_stages[stage];
-        REQUIRE(!b.source && begin < end && end <= kBlockM);
-        b.source = row_desc_ptr(run.workspace_base, run.regions, s, begin);
-        b.slot = s; b.begin = begin; b.end = end;
-        b.generation = load(run.regions.plan_ready, s);
-        REQUIRE(b.generation && block(s).b == (b.generation - 1u) * run.shape.num_block_slots + s);
-        ++row_batches;
-    }
-    void wait_rows(uint32_t stage) {
-        auto& b = row_stages[stage];
-        REQUIRE(b.source && load(run.regions.plan_ready, b.slot) == b.generation);
-        REQUIRE(load(run.regions.block_free, b.slot) < b.generation);
-        std::memcpy(b.values, b.source, (b.end - b.begin) * sizeof(RowDesc));
-        b.source = nullptr; ++row_waits;
-    }
-    void select_rows(uint32_t stage, uint32_t begin) {
-        row_active = stage; row_slot = row_stages[stage].slot;
-        row_begin = begin; row_end = row_stages[stage].end;
-    }
-    void prefetch_rows(uint32_t b, uint32_t s, uint32_t begin, uint32_t end) {
-        ++speculative_rows;
-        row_pipeline.prefetch(b, s, begin, end);
-    }
-    void finish_rows() { row_pipeline.finish(); }
-#endif
     HostMteOps mte_ops;
     c::SegmentMte<HostMteOps> mte;
     IO(World& w, Rank& r, uint32_t worker);
@@ -170,21 +127,13 @@ struct IO {
     void end_slot() {}
     void observed_ready(uint32_t peer) { last_ready = peer; }
     BlockDesc block(uint32_t s) const { return *block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s); }
-#if DEEP_GEMM_COMBINE_B4
-    void prepare_rows(uint32_t s, uint32_t begin, uint32_t end, uint32_t b) {
-        if (rows_enabled()) { row_pipeline.prepare(b, s, begin, end); return; }
-#else
     void prepare_rows(uint32_t s, uint32_t begin, uint32_t end) {
-#endif
         REQUIRE(begin < end && end <= kBlockM);
         row_slot = s; row_begin = begin; row_end = end; ++row_batches;
         std::memcpy(rows, row_desc_ptr(run.workspace_base, run.regions, s, begin), (end - begin) * sizeof(RowDesc));
     }
     RowDesc row(uint32_t s, uint32_t m) const {
         REQUIRE(s == row_slot && m >= row_begin && m < row_end);
-#if DEEP_GEMM_COMBINE_B4
-        if (rows_enabled()) return row_stages[row_active].values[m - row_begin];
-#endif
         return rows[m - row_begin];
     }
     void submitted_block(bool bypass, uint32_t pending) {
@@ -193,10 +142,8 @@ struct IO {
         peak_pending = std::max(peak_pending, pending);
     }
     ErrorRecord error(uint32_t worker) const;
-#if DEEP_GEMM_COMBINE_S6
     uint32_t error_epoch(uint32_t worker) const;
     mutable uint32_t epoch_reads = 0, error_reads = 0;
-#endif
     void record_error(const ErrorRecord& e);
     void publish_error(const ErrorRecord& e);
     uint32_t data_polls = 0, ready_flushes = 0, stall_peer = kNone;
@@ -217,12 +164,10 @@ struct IO {
     bool send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t& goal);
     bool notify(uint32_t peer, bool abort);
     uint32_t mask_reads = 0, map_reads = 0;
-#if DEEP_GEMM_COMBINE_R3
     c::TokenPlan cache[c::kPlanCapacity]{};
     uint32_t plan_fences = 0;
     c::TokenPlan* plan_cache() { return cache; }
     void fence_plans() { REQUIRE(!plan_fences); ++plan_fences; }
-#endif
     uint32_t expect(uint32_t t) {
         REQUIRE(t < run.shape.num_tokens && load(run.regions.route_ready) == run.epoch);
         ++mask_reads;
@@ -471,14 +416,10 @@ void IO::poll_data() {
     }
 }
 ErrorRecord IO::error(uint32_t worker) const {
-#if DEEP_GEMM_COMBINE_S6
     ++error_reads;
-#endif
     return rank.errors[worker];
 }
-#if DEEP_GEMM_COMBINE_S6
 uint32_t IO::error_epoch(uint32_t worker) const { ++epoch_reads; return rank.errors[worker].epoch; }
-#endif
 void IO::record_error(const ErrorRecord& e) { if (!rank.errors[id].epoch) rank.errors[id] = e; }
 void IO::publish_error(const ErrorRecord& e) {
     if (load(run.regions.abort_slots, 4) == run.epoch) return;
@@ -581,25 +522,16 @@ static void test_partition_and_capacity() {
     REQUIRE(c::ub_plan(s, true, true, 1024).ok);
     const auto send_ub = c::send_ub_plan(5120);
     REQUIRE(send_ub.ok && send_ub.row_bytes == 10240u && send_ub.stride == 10240u);
-    constexpr uint32_t start = c::kWqeBatch == 64u ? 12288u : 8192u;
-    constexpr uint32_t row_extra = DEEP_GEMM_COMBINE_B4 ? kRowSlotBytes : 0u;
+    constexpr uint32_t start = 8192u;
     REQUIRE(c::kQueueBytes * 2u <= c::kCopyOffset && c::kCopyOffset + 4096u == start);
     REQUIRE(send_ub.buffer[0] == start && send_ub.buffer[1] == start + 10240u &&
-            send_ub.buffer[2] == start + 20480u + row_extra &&
-            send_ub.used == start + 30720u + row_extra && send_ub.stages == 3u);
+            send_ub.buffer[2] == start + 20480u &&
+            send_ub.used == start + 30720u && send_ub.stages == 3u);
     auto ep16 = c::send_ub_plan(5120, 16);
-    REQUIRE(ep16.peers == send_ub.used && ep16.used == start + 31744u + row_extra);
-    REQUIRE(c::send_ub_plan(5120, kMaxRanks).used == start + 30720u + row_extra + kMaxRanks * 64u);
+    REQUIRE(ep16.peers == send_ub.used && ep16.used == start + 31744u);
+    REQUIRE(c::send_ub_plan(5120, kMaxRanks).used == start + 30720u + kMaxRanks * 64u);
     auto tight = c::send_ub_plan((deep_gemm::UBSizeBytes - c::kScratchBytes) / 4u, kMaxRanks);
     REQUIRE(tight.ok && tight.stages == 2u && !tight.peers);
-#if DEEP_GEMM_COMBINE_B4
-    REQUIRE(send_ub.row_cache[0] == c::kRowCacheOffset && send_ub.row_cache[1] == start + 20480u);
-    REQUIRE(!tight.row_cache[1]);
-    const auto target = c::send_ub_plan(5120, 16, 8);
-    REQUIRE(target.row_cache[0] == c::kRowCacheOffset && target.row_cache[1] == c::kRowCacheOffset + 320u);
-    REQUIRE(target.buffer[2] == start + 20480u && target.peers == start + 30720u);
-    REQUIRE(target.used == start + 31744u);
-#endif
     REQUIRE(c::send_ub_plan(5136).stride == 10368u);
     REQUIRE(!c::send_ub_plan(deep_gemm::UBSizeBytes).ok);
     REQUIRE(!c::send_ub_plan(UINT32_MAX).ok);
@@ -702,8 +634,8 @@ static void test_stop_interval() {
     io.backpressure_at = 3;
     io.stop_kind = 2; io.stop_after_writes = 4;
     for (unsigned i = 0; i < 20; ++i) resume.progress();
-    REQUIRE(io.row_batches == (DEEP_GEMM_COMBINE_B4 ? 1u : 2u) &&
-            io.row_begin == (DEEP_GEMM_COMBINE_B4 ? 0u : 3u) && io.row_end == 17);
+    REQUIRE(io.row_batches == 2u &&
+            io.row_begin == 3u && io.row_end == 17);
     REQUIRE(io.writes == 11 && !io.private_load(0));
 }
 
@@ -719,7 +651,7 @@ static void test_push_resume() {
     world.progress();
     REQUIRE(io.submitted == 1 && io.peak_pending == 1 && io.issued && !io.retired);
     for (unsigned retry = 0; retry < 3; ++retry) rank.engines[0]->step();
-    REQUIRE(io.submitted == 1 && !io.private_load(0) && io.row_batches == (DEEP_GEMM_COMBINE_B4 ? 1u : 2u));
+    REQUIRE(io.submitted == 1 && !io.private_load(0) && io.row_batches == 2u);
     REQUIRE(!io.load(rank.run.regions.block_free));
     world.finish(); world.verify();
     REQUIRE(io.submitted == rank.blocks.size());
@@ -911,13 +843,8 @@ static void test_token_prefetch() {
         world.hold_ready = 1;
         for (unsigned i = 0; i < 120; ++i) world.progress();
         const bool pipeline = mode < 2 && c::ub_plan(rank.run.shape, false, false).q == 5120;
-#if DEEP_GEMM_COMBINE_R3
         REQUIRE(rank.engines[2]->planned == (pipeline ? 10u : 0u));
         REQUIRE(io.mask_reads == (pipeline ? 10u : 0u) && !io.plan_fences);
-#else
-        REQUIRE(rank.engines[2]->plans_ready == pipeline);
-        REQUIRE(io.mask_reads == (pipeline ? 2u : 0u));
-#endif
         REQUIRE(!io.prefetches && !io.outputs);
         if (mode == 1) io.stop_after_outputs = 1;
         world.hold_ready = kNone;
@@ -931,14 +858,11 @@ static void test_token_prefetch() {
             REQUIRE(io.outputs == 10 && io.prefetches == (pipeline ? 10u : 0u));
             REQUIRE(io.max_prefetched == (pipeline ? 2u : 0u));
             REQUIRE(io.mask_reads == 10u && io.map_reads == 50u);
-#if DEEP_GEMM_COMBINE_R3
             REQUIRE(io.plan_fences == (pipeline ? 1u : 0u));
-#endif
         }
     }
 }
 
-#if DEEP_GEMM_COMBINE_R3
 static void test_route_planning() {
     if (c::ub_plan(ShapeConfig{1, 0, 2, 0, 1, 1, 6, 5120, 512, 1, 0}, false, false).q != 5120) return;
     // Hold the last notification. Release it immediately, halfway through
@@ -1014,8 +938,6 @@ static void test_route_planning() {
     }
 }
 
-#endif
-#if DEEP_GEMM_COMBINE_F1
 static void test_final_gates() {
     // Each completion gate is held separately after all others are complete.
     // Four logical blocks in three slots also exercises a final generation >1.
@@ -1050,9 +972,7 @@ static void test_final_gates() {
         REQUIRE(e.step() == c::Progress::complete && io.load(rank.run.regions.c_end) == rank.run.epoch);
     }
 }
-#endif
 
-#if DEEP_GEMM_COMBINE_S6
 static void test_grouped_errors() {
     for (uint32_t workers : {1u, 3u, 6u, 16u}) for (bool tail : {false, true}) {
         World world(1, 0, 1, 0, 1, workers);
@@ -1071,43 +991,7 @@ static void test_grouped_errors() {
         REQUIRE(!io.load(rank.run.regions.c_end));
     }
 }
-#endif
 
-#if DEEP_GEMM_COMBINE_B4
-static void test_row_lookahead() {
-    for (uint32_t workers : {2u, 16u}) for (bool abort : {false, true}) {
-        World world(1, 256, 1, 0, 2, workers);
-        world.hold_gdone = 0;
-        world.progress(); world.progress(); // Both plans exist; neither payload is ready.
-        auto& rank = *world.ranks[0]; auto& io = *rank.adapters[0];
-        REQUIRE(rank.published == 2u && !io.row_batches);
-        io.store(rank.run.regions.g_done, 0, 1u);
-        io.backpressure_at = 0;
-        rank.engines[0]->step();
-        REQUIRE(io.speculative_rows && io.row_batches == 2u && !io.writes);
-        REQUIRE(io.row_stages[1].source && !io.load(rank.run.regions.g_done, 1));
-        if (abort) {
-            io.store(rank.run.regions.local_stop, 0, rank.run.epoch);
-            rank.engines[0]->step();
-            REQUIRE(!io.row_stages[0].source && !io.row_stages[1].source);
-            REQUIRE(io.row_waits == io.row_batches && !io.writes && !io.private_load(0));
-            REQUIRE(!io.load(rank.run.regions.block_free) && !io.load(rank.run.regions.c_end));
-        } else {
-            io.backpressure_at = kNone;
-            rank.engines[0]->step();
-            REQUIRE(io.writes == kBlockM / c::groups(workers).send);
-            REQUIRE(!io.load(rank.run.regions.block_free, 1));
-            world.hold_gdone = kNone;
-            world.finish(); world.verify();
-            for (const auto& adapter : rank.adapters)
-                REQUIRE(!adapter->row_stages[0].source && !adapter->row_stages[1].source);
-        }
-    }
-    World reuse(1, 400, 1, 0, 2, 2);
-    reuse.finish(); reuse.verify();
-    REQUIRE(reuse.ranks[0]->adapters[0]->row_waits == reuse.ranks[0]->adapters[0]->row_batches);
-}
-#endif
 
 static void test_quiescent_send() {
     for (uint32_t workers : {1u, 6u}) {
@@ -1679,18 +1563,9 @@ int main() {
     test_reduce_batches(); std::puts("PASS Reduce readiness, 4 and 8 token batches, tails and stop");
     test_mte_windows(); std::puts("PASS four-block MTE windows, partial tail, GDone stall, pressure and abort");
     test_token_prefetch(); std::puts("PASS gated two-stage token prefetch, partial batch, stop and fallbacks");
-#if DEEP_GEMM_COMBINE_R3
     test_route_planning(); std::puts("PASS bounded route planning, partial cache, spill, metadata gate and abort");
-#endif
-#if DEEP_GEMM_COMBINE_F1
     test_final_gates(); std::puts("PASS F1 delayed Notify/Reduce/Ready/final-generation Free and late Abort");
-#endif
-#if DEEP_GEMM_COMBINE_S6
     test_grouped_errors(); std::puts("PASS S6 clean epochs, competing errors, stale records and group tails");
-#endif
-#if DEEP_GEMM_COMBINE_B4
-    test_row_lookahead(); std::puts("PASS B4 PlanReady-only prefetch, backpressure, delayed GDone, Abort and slot reuse");
-#endif
     test_quiescent_send(); std::puts("PASS quiescent Send, final Free coordination, single-AIV Reduce and Abort");
     test_peer_channel_index(); std::puts("PASS per-Send peer indices, unified abort entry and constant-time lookup");
     test_udma_guards(); std::puts("PASS UDMA metadata, SQ/CQ, depth and remote EID guards");

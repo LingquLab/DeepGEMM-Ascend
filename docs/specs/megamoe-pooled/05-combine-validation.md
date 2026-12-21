@@ -1,5 +1,42 @@
 # Combine v2 implementation and validation
 
+## V8 代码收敛（2026-12-21，本地验证）
+
+基于 `0e5cfd6` 固化其 V8 生产选择：R3 + F1 + S6、WQE32，正常 Cache 策略。
+删除 R3/M2/F1/S6/B4/WQE64 的实验配置、旧归约路径、B4 状态/UB 规划和 `rows.hpp`。
+保留可配置 Send 分工、四块 MTE 窗口、整行三缓冲、Z 直发、WQE 模板、Reduce
+输入/输出双缓冲及全卡 RankReady 汇合。公共协议和布局未修改。
+
+测试入口改为 `run_combine_profile.py` 的 plain/light/full，分别使用原生普通、D6
+和 D5 入口，保留逐轮时钟同步、msprof 精确名称筛选及逐轮 rank 最大值统计。
+原外层 wrapper 的空闲检查、PID 归属采样和污染判定移入 `combine_occupancy.py`；
+原始观测保存在 `occupancy.json`，额外 PID、未知状态或监控错误拒绝性能样本。
+跨 rank 构建契约改为核对实际 Send 数、Reduce 片宽、WQE 和 Trace 模式。
+
+本地验证结果：
+
+- `run_combine.sh cpu` 和 `sanitize` 通过，包含公共 ABI、精度、R3 缓存满回退、
+  F1 延迟条件/晚到 Abort、S6 多错误竞争，以及动态槽位复用和异常退出。
+  配置本地 TileXR 源头文件及测试桩后，同一入口的 WQE32 编码回归也通过，
+  不再需要外加缓存枚举声明。
+- `run_combine_distributed.sh cpu` 和 `sanitize` 通过：8/16/24/32/256 rank 快照，
+  2/16 rank 时钟、五项启动器和七项三模式/采集/汇总/占用测试。首次与多个编译
+  并行时，未修改的启动器 1 秒门限用例遇到超时；确认启动器及其测试与 `0e5cfd6`
+  字节一致后，无并行编译负载重跑全部通过，未修改或放宽门限。
+- `COMBINE_SLICE_CHANNELS=1024 ... run_combine.sh cpu` 通过。6 Send + 10 Reduce
+  的独立 CPU 回放覆盖空 rank、延迟 RouteReady、尾块及 B=1/3 的复用，结果通过。
+- 普通、D6 和 D5 设备预处理结果与历史 V8 选择对照：忽略空白、已删除的常量
+  配置断言、32 的字面量后缀及无效形参/局部变量后，生产 token 序列相同。
+  三种模式的 Host 和设备入口均通过 C++ 替身语法检查。
+- 受版本管理的生产/测试代码已无六项实验宏或 B4 流水引用，历史 JSON/SVG
+  产物未修改；原有验证章节和数据继续保留。
+
+本机无 bisheng、msprof 或 NPU，本次没有 CANN 目标编译、设备 ELF 同一性核对或
+新的 NPU 性能结论。预处理和替身检查不验证设备事件时序。历史 V8 的
+189.557 us 属于 `378ec1b` 测量，不能作为收敛后提交的实测。历史 V0–V9 的
+完整开关、命令和复现代码使用 `0e5cfd6`，当前三模式命令见
+[测试说明](../../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#普通轻量和完整采集入口)。
+
 ## V4 基线上的组合补测（2026-12-21）
 
 准确提交 `378ec1bc55bc253fca10970147e1fc6cdd053d17` 已在 `.61/.62` 完成

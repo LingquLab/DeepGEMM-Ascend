@@ -355,17 +355,16 @@ void execute(Runtime& runtime, const t::Options& options) {
                "TileXR peer-memory capacity changed");
     const uint64_t workspace = reinterpret_cast<uintptr_t>(runtime.args->peerMems[options.rank()]) + kPayloadOffset;
     // Reject mismatched shapes/options before interpreting any remote region.
-    const std::array<uint64_t, 23> contract{options.nnodes, options.tokens, options.topk, options.hidden,
+    const auto groups = c::groups(options.aivs);
+    const auto slice = c::ub_plan(snapshot.run.shape, options.fp32, options.rms).q;
+    const std::array<uint64_t, 20> contract{options.nnodes, options.tokens, options.topk, options.hidden,
         options.shared, options.aivs, options.iterations, options.fp32, options.rms,
         snapshot.run.workspace_bytes, kPayloadOffset, p::kProtocolVersion, options.clock_align,
         options.warmup, options.lead_us, Runtime::trace_bytes, options.align_each, c::kWqeBatch,
-        DEEP_GEMM_COMBINE_R3, DEEP_GEMM_COMBINE_M2,
-        DEEP_GEMM_COMBINE_F1, DEEP_GEMM_COMBINE_S6, DEEP_GEMM_COMBINE_B4};
+        groups.send, slice};
     for (const auto& peer : runtime.gather(contract)) t::require(peer == contract, "rank test configuration mismatch");
-    std::printf("COMBINE_BUILD rank=%u r3=%u m2=%u wqe=%u f1=%u s6=%u b4=%u trace_bytes=%zu\n", options.rank(),
-                unsigned(DEEP_GEMM_COMBINE_R3), unsigned(DEEP_GEMM_COMBINE_M2), c::kWqeBatch,
-                unsigned(DEEP_GEMM_COMBINE_F1), unsigned(DEEP_GEMM_COMBINE_S6), unsigned(DEEP_GEMM_COMBINE_B4),
-                Runtime::trace_bytes);
+    std::printf("COMBINE_BUILD rank=%u wqe=%u send=%u reduce=%u slice=%u trace_bytes=%zu\n", options.rank(),
+                c::kWqeBatch, groups.send, groups.reduce, slice, Runtime::trace_bytes);
     const auto channels = make_channels(runtime, snapshot);
     runtime.prepare_clock(snapshot.run.workspace_bytes);
     runtime.output.allocate(snapshot.output_bytes() + 128u);

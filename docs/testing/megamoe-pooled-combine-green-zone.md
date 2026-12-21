@@ -1,5 +1,19 @@
 # Pooled Combine 绿区连接与 EP16 测试交接
 
+## 当前 V8 收敛代码
+
+当前 Combine 固定 R3 + F1 + S6、WQE32，已移除 V0–V9 实验开关和 B4/M2。
+两端加载下文 CANN/SDK 后，使用 `run_combine_profile.py build/run --mode plain|light|full`；
+完整命令见 [当前测试说明](../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#普通轻量和完整采集入口)。
+普通版 30/10、D6/D5 13/3，继续逐轮校准、原生校验及逐轮 rank 最大值统计。
+占用检查与 PID 监控已接入本地 profiler，原始观测保存在 `occupancy.json`；无效采样
+需两端协调重测。低层启动器仍可用于其他 Shape 和规模。
+
+以下固定版本的实验脚本和历史结果保留其原始提交语义。旧 wrapper 依赖已删除的
+版本表和六开关 manifest，不能直接调用当前 profiler；复现 V0–V9 应使用 `0e5cfd6`。
+本次收敛没有重新测量 NPU，历史 V8 的 189.557 us 不能直接当作新提交的测量。
+
+
 更新于 2026-12-21。准确候选 `378ec1b` 最终在 `.61/.62` 完成
 V4/V8/V9/V7 四组普通版补测。每组正式 20 次，以 V4 为基线，V7 最快：
 P50 **188.9135 us**，较 V4 **190.6035 us** 低 **0.89%**。V8 为
@@ -8,7 +22,7 @@ P50 **188.9135 us**，较 V4 **190.6035 us** 低 **0.89%**。V8 为
 正常退出，无清理错误或本任务残留。1864 次设备观测未发现额外 PID 或未知状态。
 最初请求取消前尚未启动 NPU，退出核查通过；没有执行 `.57/.58` 部署或测试。
 
-## 当前 V4 基线组合补测
+## 历史 V4 基线组合补测
 
 固定 EP16、BS256/rank、H5120、TopK6、BF16、16 AIV、R3=1、M2=0、WQE32、
 逐轮时钟同步。选择 V4（F1）、V8（F1+S6）、V9（F1+B4）、V7（三项全开），
@@ -65,7 +79,7 @@ idle，再逐组调用未修改的 `run_phase`；运行期间采样设备 0–7 
 
 先在相同机器上用 `57665ca` 采集旧内核逐轮对齐基线，再重建本轮优化版本。普通版传 `--iterations 60 --warmup 10 --clock-align 1 --clock-align-mode each`，trace 传 `--iterations 53 --warmup 3 --clock-align 1 --clock-align-mode each`。每卡应有 50 条 COMBINE_CLOCK，trace 的 rank 0 另有 50 条 COMBINE_START。以 rank 和 epoch 对应时钟模型。msprof 仅取同名 Combine 入口，排除校准和放行算子。默认预留时间会额外占用约 10 秒，计入 launcher 超时。
 
-新版本默认 32 条 WQE，64 条须设置 `COMBINE_WQE_BATCH=64` 重编。新 trace 保留 512 B 记录，diagnostics 有 16 项。复用历史脚本时需更新提交号、字段和时钟条数断言。详见[多机测试说明](../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md)。
+该历史版本默认 32 条 WQE，64 条实验需在历史代码上设置 `COMBINE_WQE_BATCH=64` 重编。新 trace 保留 512 B 记录，diagnostics 有 16 项。复用历史脚本时需更新提交号、字段和时钟条数断言。详见[多机测试说明](../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md)。
 
 ## 历史 29637e1 入口
 
@@ -83,12 +97,8 @@ idle，再逐组调用未修改的 `run_phase`；运行期间采样设备 0–7 
    AscendC 时使用最新 LingquLab AscendC 技能，运行失败时使用 `ascendc-runtime-debug`。
 2. 让绿区 Bridge 绑定**当前 HAPI 会话**，等该会话收到真实 OPEN。
 3. 取得下文已成功运行的操作脚本包，并发布到当前会话 UUID 同名分支。
-4. 当前 `378ec1b` 使用四组构建和带进程观测的普通版入口，显式选择 V4/V8/V9/V7，
-   相对 V4 汇总，每组每卡 20 次正式校准。本轮不补测 Trace。历史 `a5b9d33` 的
-   D6 每卡 10 次、128 B/AIV，不能使用完整 Trace 分析器。
-   旧 `30734fb` 基线才使用
-   `combine_ep16_perf_preflight.py`、`combine_ep16_perf.py`。
-   通用新提交正确性入口为 `combine_ep16_correctness.py`。
+4. 当前收敛代码使用上述三模式 profiler 和内置占用监控。历史 `378ec1b` 的
+   V4/V8/V9/V7 组合脚本只在该历史版本上使用；当前源码的构建清单和报告格式已简化。
 5. 只有两端全部 rank 通过、进程正常退出且无本任务残留，才能报告 EP16 通过。
 
 业务入口说明见 [Runner 指南](../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md)，

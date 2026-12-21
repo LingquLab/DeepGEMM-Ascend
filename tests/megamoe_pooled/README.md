@@ -242,3 +242,17 @@ g++ -std=c++20 -O2 -Ideep_gemm/include -I"${ASCEND_HOME_PATH}/include" \
 | Stage 4 (`D+W+G+S+C`) `BS=1024 L=6 F=1 B=60` | `32G+16W+16D+16S+16C` (96c) | `1045.63 us` | `1044.16 us` | `1047.66 us` | 5/5 PASS |
 | Stage 4 (`D+W+G+S+C`) `BS=1024 L=6 F=1 B=16 ring` | `32G+16W+16D+16S+16C` (96c) | `1323.04 us` | `1328.25 us` | `1326.50 us` | 5/5 PASS |
 
+### 6.4 多卡 / 多机全五池分布式测试（EP8 / EP16 / EP32 / EP64 / ... / EP256）
+
+原生多机构建、启动器、32P/64P 启动命令及 `a5-31221` 实测记录见 [FULL5_DISTRIBUTED.md](FULL5_DISTRIBUTED.md)：
+
+```bash
+# 构建全五池核函数 + 硬件时钟对齐 + 原生 TileXR Host Runner
+bash tests/megamoe_pooled/run_full5_distributed.sh build
+
+# 4 机 32P (E=384, L=12) / 8 机 64P (E=384, L=6) 启动器
+python3 tests/megamoe_pooled/run_full5_distributed.py --nnodes 4 --node-rank "$NODE_RANK" \
+  --master-addr "<MASTER_IP>" --tokens 1024 --local-experts 12 --shared 1 --cold-l2 1
+```
+
+

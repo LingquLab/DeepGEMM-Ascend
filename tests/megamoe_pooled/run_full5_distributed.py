@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026, DeepGEMM Ascend contributors.
+"""Launch native FULL 5-POOL (D+W+G+S+C) MegaMoE v2 ranks on one NPU host.
+
+Run once per host with identical shape/benchmark arguments and bootstrap address:
+  - EP8  (1 node  x 8 NPUs): --nnodes 1 --node-rank 0
+  - EP16 (2 nodes x 8 NPUs): --nnodes 2 --node-rank 0..1 --master-addr <IP0>
+  - EP32 (4 nodes x 8 NPUs): --nnodes 4 --node-rank 0..3 --master-addr <IP0>
+  - EP64 (8 nodes x 8 NPUs): --nnodes 8 --node-rank 0..7 --master-addr <IP0>
+
+No Torch, MPI, or HCCL required; uses Python 3 standard library + native ACL/TileXR binary.
+"""
+
+import argparse
+from datetime import datetime, timezone
+import ipaddress
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+
+MAX_U32 = (1 << 32) - 1
+DEFAULT_BUILD_DIR = Path(__file__).resolve().parents[2] / ".build" / "pooled_full5"
+
+
+def combine_send_workers(nc: int) -> int:
+    return 1 if nc == 1 else nc // 2
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--nnodes", type=int, default=1, help="number of hosts, 1..32 (4=32P, 8=64P)")
+    parser.add_argument("--node-rank", type=int, default=0, help="this host's index, 0..nnodes-1")
+    parser.add_argument("--local-ranks", type=int, default=8, help="NPUs per host, 1..8 (default 8)")
+    parser.add_argument("--device-ids", help="optional comma-separated physical NPU IDs (passed via --device-id)")
+    parser.add_argument("--master-addr", help="rank-zero host IPv4 address (defaults to 127.0.0.1 for 1 node)")
+    parser.add_argument("--master-port", type=int, default=29700, help="TileXR bootstrap base port")
+    parser.add_argument("--domain", type=int, default=0, help="TileXR domain added to base port")
+    parser.add_argument("--build-dir", type=Path, default=DEFAULT_BUILD_DIR)
+    parser.add_argument("--log-dir", type=Path, help="parent directory for this run's rank logs")
+
+    # MoE shape parameters
+    parser.add_argument("--tokens", type=int, default=256, help="BS per rank (e.g. 32, 256, 512, 1024)")
+    parser.add_argument("--tmax", type=int, default=0, help="max tokens per rank (0 = max(tokens, 64))")
+    parser.add_argument("--local-experts", type=int, default=6, help="L per rank (E = world * L; 6 for 64P/384E, 12 for 32P/384E)")
+    parser.add_argument("--topk", type=int, default=6, help="P (1..32)")
+    parser.add_argument("--shared", type=int, choices=(0, 1, 2), default=1, help="F shared experts (0, 1, 2)")
+    parser.add_argument("--hidden", type=int, default=5120, help="H (multiple of 512)")
+    parser.add_argument("--intermediate", type=int, default=2304, help="I (multiple of 256)")
+    parser.add_argument("--block-slots", type=int, default=0, help="B ring slots (0 = auto generous sizing)")
+    parser.add_argument("--route", choices=("balanced", "empty-last"), default="balanced")
+
+    # 96-core 5-pool split (default 32G + 16W + 16D + 16S + 16C = 96 cores, 0 idle)
+    parser.add_argument("--ng", type=int, default=32, help="Pool G AIC cores (1..32)")
+    parser.add_argument("--nw", type=int, default=16, help="Pool W AIV cores")
+    parser.add_argument("--nd", type=int, default=16, help="Pool D AIV cores")
+    parser.add_argument("--ns", type=int, default=16, help="Pool S AIV cores")
+    parser.add_argument("--nc", type=int, default=16, help="Pool C AIV cores")
+
+    # Communication & verification & timing options
+    parser.add_argument("--intra-node", choices=("mte", "urma"), default="mte")
+    parser.add_argument("--batch-metadata", choices=("auto", "0", "1"), default="auto")
+    parser.add_argument("--verify", type=int, choices=(0, 1), default=1,
+                        help="1 = run 2-epoch end-to-end X->Y verification before timing; 0 = timing only")
+    parser.add_argument("--warmup", type=int, default=2, help="unmeasured benchmark warmup rounds")
+    parser.add_argument("--iterations", type=int, default=5, help="total benchmark rounds including warmup")
+    parser.add_argument("--clock-align", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--clock-align-mode", choices=("each", "once"), default="each")
+    parser.add_argument("--clock-align-lead-us", type=int, default=200000)
+    parser.add_argument("--cold-l2", type=int, choices=(0, 1), default=0,
+                        help="1 = flush 256 MiB HBM buffer before each benchmark launch")
+    parser.add_argument("--timeout", type=int, default=300, help="per-node timeout in seconds")
+    parser.add_argument("--fp32", action="store_true", help="FP32 output_y instead of BF16")
+    parser.add_argument("--rms", action="store_true", help="enable Combine fused RMSNorm")
+    parser.add_argument("--force-urma", action="store_true",
+                        help="force cross-node 32-QP URMA path even for same-node peers (self-test)")
+    parser.add_argument("--msprof-dir", type=Path, help="optional directory to wrap each rank with msprof")
+    parser.add_argument("--dry-run", action="store_true", help="print launch plan JSON without executing")
+
+    args = parser.parse_args(argv)
+    if not 1 <= args.nnodes <= 32:
+        parser.error("--nnodes must be in [1, 32]")
+    if not 1 <= args.local_ranks <= 8:
+        parser.error("--local-ranks must be in [1, 8]")
+    world = args.nnodes * args.local_ranks
+    if world > 256:
+        parser.error("nnodes * local-ranks must be <= 256")
+    if not 0 <= args.node_rank < args.nnodes:
+        parser.error("--node-rank must be in [0, nnodes)")
+    if args.master_addr is None:
+        if args.nnodes != 1:
+            parser.error("--master-addr is required when --nnodes > 1")
+        args.master_addr = "127.0.0.1"
+    try:
+        master = ipaddress.IPv4Address(args.master_addr)
+    except ipaddress.AddressValueError:
+        parser.error("--master-addr must be an IPv4 address")
+    if master.is_unspecified or master.is_multicast or (args.nnodes > 1 and master.is_loopback):
+        parser.error("--master-addr must be a reachable unicast IPv4 address for multi-host runs")
+    args.master_addr = str(master)
+    if not 1 <= args.master_port <= 65535 or not 0 <= args.domain <= 65535 - args.master_port:
+        parser.error("--master-port + --domain must fit in [1, 65535]")
+    if not 0 <= args.tokens <= MAX_U32:
+        parser.error("--tokens out of uint32 range")
+    if args.tmax != 0 and args.tmax < args.tokens:
+        parser.error("--tmax must be 0 or >= --tokens")
+    if not 1 <= args.local_experts <= 512:
+        parser.error("--local-experts must be in [1, 512]")
+    if not 1 <= args.topk <= 32 or args.topk > world * args.local_experts:
+        parser.error("--topk must be in [1, min(32, world * local-experts)]")
+    if args.hidden <= 0 or args.hidden % 512 != 0:
+        parser.error("--hidden must be a positive multiple of 512")
+    if args.intermediate <= 0 or args.intermediate % 256 != 0:
+        parser.error("--intermediate must be a positive multiple of 256")
+    if not 1 <= args.ng <= 32:
+        parser.error("--ng must be in [1, 32]")
+    if any(x < 1 for x in (args.nw, args.nd, args.ns, args.nc)) or (args.nw + args.nd + args.ns + args.nc) > 64:
+        parser.error("require nw,nd,ns,nc >= 1 and nw + nd + ns + nc <= 64")
+    c_send = combine_send_workers(args.nc)
+    if args.nd + 1 + c_send + 1 > 32:
+        parser.error(f"nd ({args.nd}) + c_send ({c_send}) + 2 exceeds 32 shared TileXR QPs")
+    if not 1 <= args.iterations <= MAX_U32 or not 0 <= args.warmup < args.iterations:
+        parser.error("require 0 <= warmup < iterations")
+    if not 1000 <= args.clock_align_lead_us <= 9000000:
+        parser.error("--clock-align-lead-us must be in [1000, 9000000]")
+    if not 1 <= args.timeout <= MAX_U32 // 1000:
+        parser.error("--timeout out of range")
+    if args.device_ids is not None:
+        ids = [tok.strip() for tok in args.device_ids.split(",") if tok.strip()]
+        if len(ids) != args.local_ranks or any(not tok.isdigit() for tok in ids) or len(set(ids)) != len(ids):
+            parser.error("--device-ids must list exactly --local-ranks unique non-negative integer NPU IDs")
+        args.device_ids = ",".join(ids)
+    args.build_dir = args.build_dir.expanduser().resolve()
+    if args.log_dir is not None:
+        args.log_dir = args.log_dir.expanduser().resolve()
+    if args.msprof_dir is not None:
+        args.msprof_dir = args.msprof_dir.expanduser().resolve()
+    return args
+
+
+def launch_plan(args):
+    binary = args.build_dir / "full5_distributed.o"
+    runner = args.build_dir / "full5_distributed_host"
+    world = args.nnodes * args.local_ranks
+    processes = []
+    dev_list = [int(x) for x in args.device_ids.split(",")] if args.device_ids is not None else list(range(args.local_ranks))
+    for local_rank in range(args.local_ranks):
+        global_rank = args.node_rank * args.local_ranks + local_rank
+        dev_id = dev_list[local_rank]
+        cmd = [str(runner), "--binary", str(binary)]
+        for opt, val in (
+            ("nnodes", args.nnodes), ("node-rank", args.node_rank),
+            ("local-ranks", args.local_ranks), ("local-rank", local_rank),
+            ("device-id", dev_id),
+            ("master-addr", args.master_addr), ("master-port", args.master_port),
+            ("domain", args.domain), ("tokens", args.tokens), ("tmax", args.tmax),
+            ("local-experts", args.local_experts), ("topk", args.topk),
+            ("shared", args.shared), ("hidden", args.hidden),
+            ("intermediate", args.intermediate), ("block-slots", args.block_slots),
+            ("route", args.route), ("ng", args.ng), ("nw", args.nw),
+            ("nd", args.nd), ("ns", args.ns), ("nc", args.nc),
+            ("intra-node", args.intra_node), ("batch-metadata", args.batch_metadata),
+            ("verify", args.verify), ("warmup", args.warmup),
+            ("iterations", args.iterations), ("clock-align", args.clock_align),
+            ("clock-align-mode", args.clock_align_mode),
+            ("clock-align-lead-us", args.clock_align_lead_us),
+            ("cold-l2", args.cold_l2), ("timeout", args.timeout),
+        ):
+            cmd.extend((f"--{opt}", str(val)))
+        if args.fp32:
+            cmd.append("--fp32")
+        if args.rms:
+            cmd.append("--rms")
+        if args.force_urma:
+            cmd.append("--force-urma")
+
+        if args.msprof_dir is not None:
+            prof_out = args.msprof_dir / f"rank_{global_rank}"
+            argv = [
+                "msprof", "--ai-core=off", "--task-time=l0",
+                f"--output={prof_out}",
+                f"--application={' '.join(cmd)}",
+            ]
+        else:
+            argv = cmd
+        processes.append({"local_rank": local_rank, "rank": global_rank, "argv": argv})
+
+    return {
+        "nnodes": args.nnodes,
+        "node_rank": args.node_rank,
+        "local_ranks": args.local_ranks,
+        "world_size": world,
+        "total_experts": world * args.local_experts,
+        "master_addr": args.master_addr,
+        "master_port": args.master_port,
+        "domain": args.domain,
+        "bootstrap_port": args.master_port + args.domain,
+        "tokens": args.tokens,
+        "local_experts": args.local_experts,
+        "topk": args.topk,
+        "shared": args.shared,
+        "cores": {"G": args.ng, "W": args.nw, "D": args.nd, "S": args.ns, "C": args.nc},
+        "verify": args.verify,
+        "warmup": args.warmup,
+        "iterations": args.iterations,
+        "cold_l2": args.cold_l2,
+        "clock_align": args.clock_align,
+        "processes": processes,
+    }
+
+
+def stop_processes(processes):
+    errors = []
+    for proc in processes:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + 1.5
+    while any(proc.poll() is None for proc in processes) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    for proc in processes:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + 2.0
+    for proc in processes:
+        try:
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            errors.append(f"process {proc.pid} did not terminate")
+    return errors
+
+
+def check_pass(path: Path, rank: int, world: int, iterations: int) -> bool:
+    expected = f"POOLED_FULL5_PASS rank={rank} world={world} iterations={iterations}"
+    with path.open(encoding="utf-8", errors="replace") as log:
+        return sum(line.rstrip("\r\n") == expected for line in log) == 1
+
+
+def extract_rank0_summary(path: Path):
+    summary = {}
+    if not path.is_file():
+        return summary
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith(("FULL5_CONFIG ", "FULL5_VERIFY ", "FULL5_BENCH_SUMMARY ")):
+            key = line.split(" ", 1)[0]
+            summary.setdefault(key, []).append(line)
+    return summary
+
+
+def run(args, plan):
+    if os.name != "posix":
+        raise RuntimeError("run the native launcher on a Linux NPU host; --dry-run works anywhere")
+    runner = args.build_dir / "full5_distributed_host"
+    binary = args.build_dir / "full5_distributed.o"
+    if not runner.is_file() or not os.access(runner, os.X_OK) or not binary.is_file():
+        raise RuntimeError("build full5_distributed_host and full5_distributed.o first with run_full5_distributed.sh")
+
+    log_parent = args.log_dir if args.log_dir is not None else args.build_dir / "logs"
+    log_parent.mkdir(parents=True, exist_ok=True)
+    if args.msprof_dir is not None:
+        args.msprof_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    directory = Path(tempfile.mkdtemp(prefix=f"full5-node{args.node_rank}-{stamp}-", dir=log_parent))
+    (directory / "launch.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+
+    processes, logs, paths = [], [], []
+    deadline = time.monotonic() + args.timeout
+    try:
+        for item in plan["processes"]:
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"node launch exceeded {args.timeout}s deadline")
+            path = directory / f"rank_{item['rank']}.log"
+            log = path.open("wb")
+            logs.append(log)
+            paths.append(path)
+            env = {
+                **os.environ,
+                "RANK": str(item["rank"]),
+                "LOCAL_RANK": str(item["local_rank"]),
+                "RANK_SIZE": str(plan["world_size"]),
+                "WORLD_SIZE": str(plan["world_size"]),
+            }
+            processes.append(subprocess.Popen(
+                item["argv"], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                env=env, start_new_session=True,
+            ))
+
+        while True:
+            codes = [proc.poll() for proc in processes]
+            for item, code in zip(plan["processes"], codes):
+                if code is not None and code != 0:
+                    raise RuntimeError(f"rank {item['rank']} exited with status {code} (see {directory}/rank_{item['rank']}.log)")
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"node launch exceeded {args.timeout}s deadline")
+            if all(code is not None for code in codes):
+                for item, path in zip(plan["processes"], paths):
+                    if not check_pass(path, item["rank"], plan["world_size"], args.iterations):
+                        raise RuntimeError(f"rank {item['rank']} missing unique final PASS marker")
+                result = {
+                    "status": "PASS",
+                    "scope": "local_node",
+                    "node_rank": args.node_rank,
+                    "world_size": plan["world_size"],
+                    "iterations": args.iterations,
+                    "ranks": [item["rank"] for item in plan["processes"]],
+                    "log_dir": str(directory),
+                }
+                if args.node_rank == 0:
+                    result["summary"] = extract_rank0_summary(directory / "rank_0.log")
+                break
+            time.sleep(0.05)
+    except (OSError, RuntimeError, TimeoutError, KeyboardInterrupt) as error:
+        result = {
+            "status": "FAIL",
+            "scope": "local_node",
+            "node_rank": args.node_rank,
+            "reason": str(error) or "interrupted",
+            "log_dir": str(directory),
+        }
+        cleanup_errors = stop_processes(processes)
+        if cleanup_errors:
+            result["cleanup_errors"] = cleanup_errors
+    finally:
+        for log in logs:
+            log.close()
+
+    (directory / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(result, indent=2), file=sys.stdout if result["status"] == "PASS" else sys.stderr)
+    return 0 if result["status"] == "PASS" else 1
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    plan = launch_plan(args)
+    if args.dry_run:
+        print(json.dumps(plan, indent=2))
+        return 0
+
+    def interrupted(_signum, _frame):
+        raise KeyboardInterrupt
+
+    prev = signal.signal(signal.SIGTERM, interrupted)
+    try:
+        return run(args, plan)
+    except (OSError, RuntimeError) as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    finally:
+        signal.signal(signal.SIGTERM, prev)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

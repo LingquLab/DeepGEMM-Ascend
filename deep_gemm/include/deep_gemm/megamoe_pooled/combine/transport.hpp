@@ -20,6 +20,11 @@ __aicore__ inline void fence(uint32_t id = 0u) {
     wait<From, To>(event);
 }
 
+__aicore__ inline bool is_mte(uint32_t backend) {
+    return backend == static_cast<uint32_t>(CommBackend::kMte) ||
+           backend == static_cast<uint32_t>(CommBackend::kLocalCopy);
+}
+
 struct Queue {
     static constexpr uint32_t kBatch = kWqeBatch, kWqeBytes = 64;
     static_assert(kBatch * kWqeBytes == kQueueBytes);
@@ -170,6 +175,54 @@ struct Queue {
         if (error || !bind(desc)) return false;
         peer->local_token = sq->localTokenId;
         return fill_header(desc, reinterpret_cast<__ubuf__ uint8_t*>(peer->header), peer->return_base, 0u);
+    }
+
+    // Shared by V8 initialization and the standalone I5 setup kernel. Only
+    // setup exports the row to GM, including the unused self and MTE bytes.
+    template <class Channels>
+    __aicore__ bool build_peers(const RunConfig& run, const Channels& channels,
+                                __ubuf__ CachedPeer* cache, uint32_t* binding = nullptr) {
+        if (binding) {
+            *binding = kNone;
+            auto* words = reinterpret_cast<__ubuf__ uint64_t*>(cache);
+            for (uint32_t i = 0; i < run.shape.num_ranks * sizeof(CachedPeer) / sizeof(uint64_t); ++i)
+                words[i] = 0;
+        }
+        const uint64_t z = run.workspace_base + run.regions.z.offset;
+        constexpr auto urma = static_cast<uint32_t>(CommBackend::kTileXrUrma);
+        for (uint32_t k = 0; k < run.shape.num_ranks; ++k) {
+            if (k == run.shape.rank) continue;
+            const auto* c = channels.get(k, false);
+            uint64_t base = 0;
+            if (!c || c->peer_rank != k || c->backend > urma ||
+                !remote_address(*c, false, 0, run.regions.return_buf.bytes, base)) return false;
+            cache[k].return_base = base;
+            cache[k].backend = c->backend;
+            if (!is_mte(c->backend)) {
+                if (!registered_source(*c, z, run.regions.z.bytes) || !cache_header(*c, cache + k)) return false;
+                if (binding && *binding == kNone) *binding = k + 1u;
+            }
+        }
+        asc_sync_data_barrier(DSB_UB);
+        return true;
+    }
+
+    template <class Channels>
+    __aicore__ bool load_peers(const Channels& channels, __ubuf__ CachedPeer* cache,
+                               __gm__ CachedPeer* row, uint32_t bytes, uint32_t binding) {
+        asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(cache),
+            reinterpret_cast<__gm__ uint8_t*>(row), 1, bytes, 0, 0, false,
+            asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, bytes, bytes);
+        bool ok = true;
+        if (binding != kNone) {
+            const auto* desc = channels.get(binding - 1u, false);
+            ok = desc && desc->peer_rank == binding - 1u &&
+                 !is_mte(desc->backend) && bind(*desc);
+        }
+        // Drain MTE2 even when the live queue is invalid.
+        fence<PIPE_MTE2, PIPE_S>(7u);
+        asc_sync_data_barrier(DSB_UB);
+        return ok;
     }
 
     // C8: one store per 64-bit word. Keep TileXR's routing/token/reserved bits.

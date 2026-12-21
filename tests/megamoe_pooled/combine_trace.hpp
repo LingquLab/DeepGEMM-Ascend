@@ -317,9 +317,9 @@ struct Observer : c::DeviceIO<Out, RMS> {
           senders(c::groups(size).send), workers(size) {}
     __aicore__ static uint64_t now() { return p::DeviceMemOps::now_cycle(); }
     __aicore__ void mark(Point point, uint64_t tick) { p::DeviceMemOps::store64(trace_words + point, tick); }
-    __aicore__ void initialize() {
+    __aicore__ void initialize(__gm__ c::CachedPeer* table) {
         const auto start = now();
-        Base::initialize();
+        Base::initialize(table);
         init_time = now() - start;
     }
     __aicore__ bool stopped(c::StopSite site = c::StopSite::step) {
@@ -526,24 +526,24 @@ struct Observer : c::DeviceIO<Out, RMS> {
 
 template <typename Out, bool RMS>
 __aicore__ inline void run(const p::RunConfig& config, uint32_t id, uint32_t workers,
-                           __gm__ Output* output, uint64_t entry_tick) {
+                           __gm__ Output* output, uint64_t entry_tick, __gm__ c::CachedPeer* table) {
     // Follow the existing PipelineTimer's flat GM stores. Keep no local
     // over-aligned aggregate whose address crosses observer/engine calls.
 #ifdef DEEP_GEMM_COMBINE_D7
     const auto loaded = p::DeviceMemOps::now_cycle();
     Observer<Out, RMS> io(config, id, workers, output);
     const auto built = p::DeviceMemOps::now_cycle();
-    io.initialize();
+    io.initialize(table);
     const auto peers_done = p::DeviceMemOps::now_cycle();
 #elif defined(DEEP_GEMM_COMBINE_TRACE_LIGHT)
     Observer<Out, RMS> io(config, id, workers, output);
-    io.initialize();
+    io.initialize(table);
 #else
     const auto loaded = p::DeviceMemOps::now_cycle();
     Observer<Out, RMS> io(config, id, workers, output);
     io.diagnostics[config_loaded_tick] = loaded;
     io.diagnostics[io_built_tick] = p::DeviceMemOps::now_cycle();
-    io.initialize();
+    io.initialize(table);
     io.diagnostics[peers_done_tick] = p::DeviceMemOps::now_cycle();
 #endif
     c::Engine<Observer<Out, RMS>> engine(io, id, workers);
@@ -570,13 +570,13 @@ __aicore__ inline void run(const p::RunConfig& config, uint32_t id, uint32_t wor
 }
 
 __aicore__ inline void launch(const p::RunConfig& config, uint32_t id, uint32_t workers,
-                              __gm__ Output* output, uint64_t start) {
+                              __gm__ Output* output, uint64_t start, __gm__ c::CachedPeer* table) {
     if (config.output_is_fp32) {
-        if (config.enable_rms_norm) run<float, true>(config, id, workers, output, start);
-        else run<float, false>(config, id, workers, output, start);
+        if (config.enable_rms_norm) run<float, true>(config, id, workers, output, start, table);
+        else run<float, false>(config, id, workers, output, start, table);
     } else {
-        if (config.enable_rms_norm) run<bfloat16_t, true>(config, id, workers, output, start);
-        else run<bfloat16_t, false>(config, id, workers, output, start);
+        if (config.enable_rms_norm) run<bfloat16_t, true>(config, id, workers, output, start, table);
+        else run<bfloat16_t, false>(config, id, workers, output, start, table);
     }
 }
 #endif

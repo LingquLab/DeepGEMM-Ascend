@@ -532,6 +532,16 @@ static void test_partition_and_capacity() {
     REQUIRE(c::send_ub_plan(5120, kMaxRanks).used == start + 30720u + kMaxRanks * 64u);
     auto tight = c::send_ub_plan((deep_gemm::UBSizeBytes - c::kScratchBytes) / 4u, kMaxRanks);
     REQUIRE(tight.ok && tight.stages == 2u && !tight.peers);
+    RunConfig single{};
+    single.shape.num_ranks = 16;
+    single.shape.hidden = 5120;
+    auto& workers = single.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
+    workers = 1;
+    REQUIRE(!c::peer_table(single).bytes());
+    workers = 16;
+    REQUIRE(c::peer_table(single).row_bytes() == 1024u);
+    single.shape.hidden = tight.row_bytes / 2u;
+    REQUIRE(!c::peer_table(single).bytes());
     REQUIRE(c::send_ub_plan(5136).stride == 10368u);
     REQUIRE(!c::send_ub_plan(deep_gemm::UBSizeBytes).ok);
     REQUIRE(!c::send_ub_plan(UINT32_MAX).ok);

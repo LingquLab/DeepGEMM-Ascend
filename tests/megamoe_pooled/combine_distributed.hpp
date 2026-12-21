@@ -23,6 +23,16 @@ inline void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
 }
 
+// One Runtime owns a single communicator, registration and immutable
+// descriptor allocation. Only epoch and payload contents rotate in place.
+using PeerTableKey = std::array<uint64_t, 13>;
+inline PeerTableKey peer_table_key(const p::RunConfig& r) {
+    return {r.comm_channels_ptr, r.num_comm_channels, r.workspace_base,
+        r.workspace_bytes, r.regions.z.offset, r.regions.z.bytes, r.regions.return_buf.offset,
+        r.regions.return_buf.bytes, r.shape.rank, r.shape.num_ranks, r.shape.hidden,
+        r.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kC)], r.shape.num_block_slots};
+}
+
 // TileXR shared queues can all have wqn/cqn == 0. Descriptor IDs are
 // canonical Host labels for actual backing memory, not those hardware fields.
 struct QueueBacking {

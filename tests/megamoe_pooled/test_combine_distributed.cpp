@@ -19,6 +19,30 @@ template <class Function> void rejected(Function function) {
     t::require(failed, "invalid case was accepted");
 }
 
+void test_peer_table() {
+    t::Options options;
+    options.nnodes = 2;
+    options.aivs = 16;
+    options.tokens = 3;
+    t::Snapshot snapshot(options, kCapacity);
+    auto& run = snapshot.run;
+    snapshot.prepare(1, 0x400000000ull);
+    const auto key = t::peer_table_key(run);
+    const auto layout = c::peer_table(run);
+    t::require(layout.senders == c::groups(16).send && layout.row_bytes() == 1024u &&
+               layout.bytes() == layout.senders * 1028u, "I5 table size");
+    t::require(!layout.valid(0, 0) && !layout.valid(1, 0) && !layout.valid(17, 0) &&
+               layout.valid(1, 8) && layout.valid(9, 0) && layout.valid(p::kNone, 0), "I5 binding");
+    snapshot.prepare(2, 0x400000000ull);
+    t::require(t::peer_table_key(run) == key, "I5 epoch reuse");
+    for (auto* field : {&run.workspace_base, &run.comm_channels_ptr, &run.regions.z.offset,
+                        &run.regions.return_buf.bytes}) {
+        ++*field;
+        t::require(t::peer_table_key(run) != key, "I5 stale table");
+        --*field;
+    }
+}
+
 void test_routes() {
     for (uint32_t nodes : {1u, 2u, 3u, 4u, 32u}) for (bool last : {false, true}) {
         t::Options options;
@@ -295,6 +319,7 @@ void test_d7() {
 }
 
 int main() {
+    test_peer_table();
     test_d7();
     test_routes(); test_oracle(); test_queue_identities(); test_trace_record(); test_clock();
     t::Options invalid; invalid.nnodes = 33; rejected([&] { invalid.validate(); });

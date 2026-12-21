@@ -32,35 +32,26 @@ struct DeviceIO {
           mte_ops(r.shape.hidden, r.shape.num_ranks), mte(mte_ops),
           async_mte(size > 1u), reducer(r) {}
 
-    __aicore__ static bool is_mte(uint32_t backend) {
-        return backend == static_cast<uint32_t>(CommBackend::kMte) ||
-               backend == static_cast<uint32_t>(CommBackend::kLocalCopy);
-    }
-    __aicore__ void initialize() {
+    __aicore__ void initialize(__gm__ CachedPeer* table = nullptr) {
         if (!peer_channels.entries) return;
         peer_channels.initialize();
         if (!async_mte || !mte_ops.ub.peers) return;
         auto* cache = reinterpret_cast<__ubuf__ CachedPeer*>(static_cast<uintptr_t>(mte_ops.ub.peers));
-        const uint64_t z = run.workspace_base + run.regions.z.offset;
-        for (uint32_t k = 0; k < run.shape.num_ranks; ++k) {
-            if (k == run.shape.rank) continue;
-            const auto* c = channel(k, false);
-            uint64_t base = 0;
-            if (!c || c->peer_rank != k || c->backend > static_cast<uint32_t>(CommBackend::kTileXrUrma) ||
-                !remote_address(*c, false, 0, run.regions.return_buf.bytes, base)) {
-                configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID;
-                return;
-            }
-            cache[k].return_base = base;
-            cache[k].backend = c->backend;
-            if (!is_mte(c->backend) && (!registered_source(*c, z, run.regions.z.bytes) ||
-                                        !data.cache_header(*c, cache + k))) {
-                configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID;
+        if (table) {
+            // The registration is immutable, but SQ/CQ state changes every
+            // epoch. Overlap the single live bind with the row transfer.
+            const PeerTable layout{groups(run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)]).send,
+                                   run.shape.num_ranks};
+            const auto word = DeviceMemOps::load32(layout.bindings(table) + id);
+            if (layout.valid(word, run.shape.rank)) {
+                if (data.load_peers(peer_channels, cache, table + layout.offset(id), layout.row_bytes(), word))
+                    peers = cache;
+                else configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID;
                 return;
             }
         }
-        asc_sync_data_barrier(DSB_UB);
-        peers = cache;
+        if (data.build_peers(run, peer_channels, cache)) peers = cache;
+        else configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID;
     }
 
     __aicore__ uint32_t load(const RegionEntry& region, uint64_t index = 0) const {
@@ -256,9 +247,10 @@ struct DeviceIO {
 };
 
 template <typename Out, bool RMS>
-__aicore__ inline void run(const RunConfig& config, uint32_t id, uint32_t workers) {
+__aicore__ inline void run(const RunConfig& config, uint32_t id, uint32_t workers,
+                          __gm__ CachedPeer* table = nullptr) {
     DeviceIO<Out, RMS> io(config, id, workers);
-    io.initialize();
+    io.initialize(table);
     Engine<DeviceIO<Out, RMS>> engine(io, id, workers);
     const uint64_t start = DeviceMemOps::now_cycle();
     uint64_t stop_at = 0;
@@ -275,17 +267,22 @@ __aicore__ inline void run(const RunConfig& config, uint32_t id, uint32_t worker
         if (stop_at && elapsed - stop_at > kWaitCycles) return;
     }
 }
+
+__aicore__ inline void launch(const RunConfig& run, uint32_t local_id, uint32_t pool_size,
+                             __gm__ CachedPeer* table) {
+    if (run.output_is_fp32) {
+        if (run.enable_rms_norm) combine::run<float, true>(run, local_id, pool_size, table);
+        else combine::run<float, false>(run, local_id, pool_size, table);
+    } else {
+        if (run.enable_rms_norm) combine::run<bfloat16_t, true>(run, local_id, pool_size, table);
+        else combine::run<bfloat16_t, false>(run, local_id, pool_size, table);
+    }
+}
 }  // namespace deep_gemm::megamoe_pooled::combine
 
 namespace deep_gemm::megamoe_pooled {
 __aicore__ inline void run_combine_pool(const RunConfig& run, uint32_t local_id, uint32_t pool_size) {
-    if (run.output_is_fp32) {
-        if (run.enable_rms_norm) combine::run<float, true>(run, local_id, pool_size);
-        else combine::run<float, false>(run, local_id, pool_size);
-    } else {
-        if (run.enable_rms_norm) combine::run<bfloat16_t, true>(run, local_id, pool_size);
-        else combine::run<bfloat16_t, false>(run, local_id, pool_size);
-    }
+    combine::launch(run, local_id, pool_size, nullptr);
 }
 }  // namespace deep_gemm::megamoe_pooled
 #endif

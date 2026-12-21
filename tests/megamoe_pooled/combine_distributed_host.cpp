@@ -3,6 +3,7 @@
 // TileXR owns registered peer memory and queues until global retirement/close.
 #include "combine_distributed.hpp"
 #include "combine_clock.hpp"
+#include "combine_snapshot_entry.hpp"
 #include <chrono>
 #include <deep_gemm/megamoe_pooled/combine/channels.hpp>
 #include <deep_gemm/megamoe_pooled/combine/engine.hpp>
@@ -71,6 +72,42 @@ struct Runtime {
     int64_t reference = 0, deadline = 0;
     pc::Model model{};
     Buffer output, weights, config, descriptors, handles;
+#ifdef DEEP_GEMM_COMBINE_I5
+    static constexpr uint64_t table_version = 1;
+    Buffer peers;
+    t::PeerTableKey peer_key{};
+
+    // Called after retirement, host validation and upload, before the start
+    // barrier. A failed build cannot publish a partially initialized table.
+    void prepare_peers(const p::RunConfig& run) {
+        const auto key = t::peer_table_key(run);
+        if (peers.data && peer_key == key) return;
+        const auto start = std::chrono::steady_clock::now();
+        peers.close();
+        const auto layout = c::peer_table(run);
+        if (!layout.senders) return;
+        peers.allocate(layout.bytes());
+        acl_check(aclrtMemset(peers.data, peers.bytes, 0, peers.bytes), "clear peer table");
+        aclrtFuncHandle prepare = nullptr;
+        acl_check(aclrtBinaryGetFunction(binary, "pooled_combine_prepare_peers", &prepare), "find I5 setup");
+        struct { void* config; void* table; uint64_t bytes; } params{config.data, peers.data, peers.bytes};
+        acl_check(aclrtLaunchKernelWithHostArgs(prepare, layout.senders, stream, nullptr,
+                  &params, sizeof(params), nullptr, 0), "prepare I5 peers");
+        acl_check(aclrtSynchronizeStream(stream), "retire I5 setup");
+        std::vector<uint32_t> bindings(layout.senders);
+        const auto bytes = layout.senders * sizeof(uint32_t);
+        acl_check(aclrtMemcpy(bindings.data(), bytes, reinterpret_cast<void*>(peers.address() + layout.binding_offset()),
+                             bytes, ACL_MEMCPY_DEVICE_TO_HOST), "read I5 bindings");
+        for (auto word : bindings)
+            t::require(layout.valid(word, run.shape.rank), "I5 peer registration or queue validation failed");
+        peer_key = key;
+        const auto us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start);
+        std::printf("COMBINE_I5 rank=%u epoch=%u bytes=%u setup_host_us=%.3f\n",
+                    run.shape.rank, run.epoch, layout.bytes(), us.count());
+    }
+#else
+    static constexpr uint64_t table_version = 0;
+#endif
 #ifdef DEEP_GEMM_COMBINE_TRACE
     Buffer traces;
     static constexpr size_t trace_bytes = sizeof(pooled_combine_trace::Output);
@@ -208,22 +245,16 @@ struct Runtime {
         }
         t::require(all_gather, "TileXR SDK lacks HostAllGatherTimeout");
         acl_check(aclrtBinaryLoadFromFile(o.binary.c_str(), nullptr, &binary), "load kernel binary");
-#ifdef DEEP_GEMM_COMBINE_D7_TOKEN
-        acl_check(aclrtBinaryGetFunction(binary, "pooled_combine_snapshot_d7_token", &kernel), "find D7 token entry");
-#elif defined(DEEP_GEMM_COMBINE_D7)
-        acl_check(aclrtBinaryGetFunction(binary, "pooled_combine_snapshot_d7", &kernel), "find D7 entry");
-#elif defined(DEEP_GEMM_COMBINE_TRACE_LIGHT)
-        acl_check(aclrtBinaryGetFunction(binary, "pooled_combine_snapshot_light", &kernel), "find light trace entry");
-#elif defined(DEEP_GEMM_COMBINE_TRACE)
-        acl_check(aclrtBinaryGetFunction(binary, "pooled_combine_snapshot_trace", &kernel), "find trace entry");
-#else
-        acl_check(aclrtBinaryGetFunction(binary, "pooled_combine_snapshot", &kernel), "find C-only entry");
-#endif
+        acl_check(aclrtBinaryGetFunction(binary, COMBINE_STRINGIFY(COMBINE_SNAPSHOT_ENTRY), &kernel),
+                  "find Combine snapshot entry");
     }
     void close() {
         // All ranks reached the final verification barrier and every stream
         // retired before any registered storage or descriptor can be released.
         clock_data.close(); clock_bases.close();
+#ifdef DEEP_GEMM_COMBINE_I5
+        peers.close();
+#endif
         descriptors.close(); handles.close(); config.close(); weights.close(); output.close();
 #ifdef DEEP_GEMM_COMBINE_TRACE
         traces.close();
@@ -406,11 +437,11 @@ void execute(Runtime& runtime, const t::Options& options) {
 #else
     constexpr uint64_t token_probe = 0;
 #endif
-    const std::array<uint64_t, 21> contract{options.nnodes, options.tokens, options.topk, options.hidden,
+    const std::array<uint64_t, 22> contract{options.nnodes, options.tokens, options.topk, options.hidden,
         options.shared, options.aivs, options.iterations, options.fp32, options.rms,
         snapshot.run.workspace_bytes, kPayloadOffset, p::kProtocolVersion, options.clock_align,
         options.warmup, options.lead_us, Runtime::trace_bytes, options.align_each, c::kWqeBatch,
-        groups.send, slice, token_probe};
+        groups.send, slice, token_probe, Runtime::table_version};
     for (const auto& peer : runtime.gather(contract)) t::require(peer == contract, "rank test configuration mismatch");
 #ifdef DEEP_GEMM_COMBINE_D7
     t::require(options.world() == c::kTracePeers && options.aivs == 16u && options.tokens == 256u &&
@@ -456,6 +487,9 @@ void execute(Runtime& runtime, const t::Options& options) {
         acl_check(aclrtMemcpy(reinterpret_cast<void*>(workspace), snapshot.run.workspace_bytes,
                              snapshot.image(), snapshot.run.workspace_bytes, ACL_MEMCPY_HOST_TO_DEVICE), "upload snapshot");
         runtime.config.upload(&snapshot.run, sizeof(snapshot.run));
+#ifdef DEEP_GEMM_COMBINE_I5
+        runtime.prepare_peers(snapshot.run);
+#endif
         acl_check(aclrtMemset(runtime.output.data, runtime.output.bytes, 0xcc, runtime.output.bytes), "output guards");
 #ifdef DEEP_GEMM_COMBINE_TRACE
         acl_check(aclrtMemset(runtime.traces.data, runtime.traces.bytes, 0, runtime.traces.bytes), "reset traces");
@@ -463,14 +497,17 @@ void execute(Runtime& runtime, const t::Options& options) {
         runtime.barrier(uint64_t{epoch} * 4u + 1u);
         const auto barrier_exit = std::chrono::steady_clock::now();
         if (options.align_before(iteration)) runtime.align_epoch(epoch);
+        void* parameters[] = {runtime.config.data,
 #ifdef DEEP_GEMM_COMBINE_TRACE
-        struct { void* config; void* records; } parameters{runtime.config.data, runtime.traces.data};
-#else
-        struct { void* config; } parameters{runtime.config.data};
+            runtime.traces.data,
 #endif
+#ifdef DEEP_GEMM_COMBINE_I5
+            runtime.peers.data,
+#endif
+        };
         const auto launch_start = std::chrono::steady_clock::now();
         acl_check(aclrtLaunchKernelWithHostArgs(runtime.kernel, options.aivs, runtime.stream, nullptr,
-                  &parameters, sizeof(parameters), nullptr, 0), "launch pooled Combine");
+                  parameters, sizeof(parameters), nullptr, 0), "launch pooled Combine");
         const auto launch_end = std::chrono::steady_clock::now();
         acl_check(aclrtSynchronizeStream(runtime.stream), "retire Combine stream");
         if (options.align_before(iteration)) runtime.verify_release(epoch);

@@ -35,8 +35,19 @@ ROOT = launcher.DEFAULT_BUILD_DIR.parent / "pooled_combine_profile"
 IMPLEMENTATION = "pooled-combine-v8"
 
 
+def i5_enabled():
+    value = os.environ.get("COMBINE_I5", "0")
+    if value not in ("0", "1"):
+        raise ValueError("COMBINE_I5 must be 0 or 1")
+    return value == "1"
+
+
 def directory(mode):
-    return ROOT / mode
+    return ROOT / (mode + "_i5" if i5_enabled() else mode)
+
+
+def kernel_name(mode, settings):
+    return MODES[mode]["kernel"] + ("_i5" if settings.get("i5") else "")
 
 
 def hashes(folder):
@@ -48,6 +59,8 @@ def build(mode):
     folder = directory(mode)
     settings = {name: int(os.environ.get("COMBINE_" + name.upper(), "0"))
                 for name in ("send_workers", "slice_channels")}
+    if i5_enabled():
+        settings["i5"] = 1
     env = dict(os.environ, COMBINE_TRACE=MODES[mode]["trace"])
     print(f"Build {mode}", flush=True)
     subprocess.run(["bash", str(BUILD), "build", str(folder)], check=True, env=env)
@@ -80,6 +93,21 @@ def durations(folder, kernel, total, warmup):
     return [value for _, value in sorted(rows)[warmup:]]
 
 
+def setup_host_us(folder, rank):
+    logs = list(folder.glob(f"*/rank_{rank}.log"))
+    if len(logs) != 1:
+        raise ValueError(f"Expected one I5 log for rank {rank}")
+    rows = [line for line in logs[0].read_text(errors="replace").splitlines()
+            if line.startswith("COMBINE_I5 ")]
+    if len(rows) != 1:
+        raise ValueError(f"Expected one I5 setup for rank {rank}")
+    fields = dict(item.split("=") for item in rows[0].split()[1:])
+    value = float(fields["setup_host_us"])
+    if int(fields["rank"]) != int(rank) or fields["epoch"] != "1" or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"Invalid I5 setup for rank {rank}")
+    return value
+
+
 def run_phase(args, root):
     mode = args.mode
     config = MODES[mode]
@@ -103,8 +131,13 @@ def run_phase(args, root):
         return
     manifest = json.loads((folder / "build.json").read_text())
     if (manifest["implementation"] != IMPLEMENTATION or manifest["mode"] != mode or
-            manifest["hashes"] != hashes(folder)):
+            manifest["settings"].get("i5", 0) != int(i5_enabled()) or manifest["hashes"] != hashes(folder)):
         raise ValueError(f"Rebuild {folder} before profiling")
+
+    for name in ("send_workers", "slice_channels"):
+        value = os.environ.get("COMBINE_" + name.upper())
+        if value is not None and int(value) != manifest["settings"].get(name, 0):
+            raise ValueError(f"Rebuild {folder} with {name}={value} before profiling")
 
     preflight = occupancy.wait_idle()
     records = []
@@ -123,12 +156,20 @@ def run_phase(args, root):
         raise RuntimeError(f"Failed {mode} on node {args.node_rank}")
     if not monitor["performance_valid"]:
         raise RuntimeError(f"Invalid occupancy observations; see {opts.log_dir / 'occupancy.json'}")
-    samples = {str(item["rank"]): durations(opts.log_dir / f"prof_{item['rank']}", config["kernel"],
-                                          config["iterations"], config["warmup"])
-               for item in plan["processes"]}
+    kernel = kernel_name(mode, manifest["settings"])
+    all_samples = {str(item["rank"]): durations(opts.log_dir / f"prof_{item['rank']}", kernel,
+                                               config["iterations"], 0)
+                   for item in plan["processes"]}
+    samples = {rank: values[config["warmup"]:] for rank, values in all_samples.items()}
     report = {**manifest, "node": args.node_rank, "master": args.master_addr, "port": port,
-            "kernel": config["kernel"], "iterations": config["iterations"], "warmup": config["warmup"],
-            "samples_us": samples, "monitor": monitor}
+              "kernel": kernel, "iterations": config["iterations"], "warmup": config["warmup"],
+              "first_us": {rank: values[0] for rank, values in all_samples.items()},
+              "samples_us": samples, "monitor": monitor}
+    if i5_enabled():
+        report["setup_host_us"] = {rank: setup_host_us(opts.log_dir, rank) for rank in samples}
+        report["setup_device_us"] = {rank: durations(opts.log_dir / f"prof_{rank}",
+                                                     "pooled_combine_prepare_peers", 1, 0)[0]
+                                     for rank in samples}
     if mode.startswith("d7"):
         report["timeline"] = combine_timeline.collect(opts.log_dir, map(int, samples),
                                                        config["warmup"], config["iterations"])
@@ -144,7 +185,8 @@ def summarize(paths):
     if any(a[key] != b[key] for key in keys) or a["implementation"] != IMPLEMENTATION:
         raise ValueError("Different builds or measurement settings")
     config = MODES[a["mode"]]
-    if any(a[key] != config[key] for key in ("kernel", "iterations", "warmup")):
+    if (a["kernel"] != kernel_name(a["mode"], a["settings"]) or
+            any(a[key] != config[key] for key in ("iterations", "warmup"))):
         raise ValueError("Unexpected measurement settings")
     count = config["iterations"] - config["warmup"]
     ranks = []
@@ -163,6 +205,18 @@ def summarize(paths):
             "epoch_maxima_us": maxima, "min_us": min(maxima), "p50_us": statistics.median(maxima),
             "mean_us": statistics.mean(maxima), "p95_us": sorted(maxima)[math.ceil(.95 * count) - 1],
             "max_us": max(maxima), "stddev_us": statistics.pstdev(maxima)}
+    result["settings"] = a["settings"]
+    # Older V8 reports lack first-launch measurements. I5 must have
+    # exactly one setup and first invocation per rank, outside steady state.
+    metrics = ("first_us", "setup_host_us", "setup_device_us") if a["settings"].get("i5") else ("first_us",)
+    for metric in metrics:
+        if not a["settings"].get("i5") and all(metric not in r for r in reports):
+            continue
+        for report in reports:
+            if (set(report.get(metric, {})) != set(report["samples_us"]) or
+                    not all(math.isfinite(v) and v > 0 for v in report[metric].values())):
+                raise ValueError(f"Missing or invalid {metric}")
+        result[metric] = max(max(r[metric].values()) for r in reports)
     if a["mode"].startswith("d7"):
         result.update(combine_timeline.summarize(reports))
     return result

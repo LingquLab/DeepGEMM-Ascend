@@ -19,6 +19,11 @@ import run_combine_profile as profile
 
 
 class ProfileTests(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(os.environ, COMBINE_I5="0", COMBINE_SEND_WORKERS="0", COMBINE_SLICE_CHANNELS="0")
+        env.start()
+        self.addCleanup(env.stop)
+
     def test_build_modes(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(profile, "ROOT", Path(tmp)), \
                 patch.object(profile.subprocess, "run") as run, \
@@ -38,6 +43,54 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(manifest["mode"], mode)
                 self.assertEqual(manifest["settings"], {"send_workers": 6, "slice_channels": 1024})
                 self.assertEqual(manifest["hashes"], profile.hashes(folder))
+
+    def test_i5_build_and_setup(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(profile, "ROOT", Path(tmp)), \
+                patch.object(profile.subprocess, "run"), contextlib.redirect_stdout(io.StringIO()):
+            old = profile.directory("plain")
+            os.environ["COMBINE_I5"] = "1"
+            folder = profile.directory("plain")
+            self.assertNotEqual(old, folder)
+            folder.mkdir()
+            for file in ("combine.o", "combine_distributed_host"):
+                (folder / file).write_text("I5")
+            profile.build("plain")
+            manifest = json.loads((folder / "build.json").read_text())
+            self.assertEqual(manifest["settings"]["i5"], 1)
+            self.assertEqual(profile.kernel_name("d7-token", manifest["settings"]),
+                             "pooled_combine_snapshot_d7_token_i5")
+            log = folder / "rank_0.log"
+            line = "COMBINE_I5 rank=0 epoch=1 bytes=10280 setup_host_us=321.5\n"
+            log.write_text(line)
+            self.assertEqual(profile.setup_host_us(Path(tmp), 0), 321.5)
+            log.write_text(line * 2)
+            with self.assertRaises(ValueError):
+                profile.setup_host_us(Path(tmp), 0)
+            os.environ["COMBINE_I5"] = "2"
+            with self.assertRaises(ValueError):
+                profile.directory("plain")
+
+    def test_i5_measurements(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / f"node{i}.json" for i in range(2)]
+            for node, path in enumerate(paths):
+                ranks = range(8 * node, 8 * node + 8)
+                report = dict(node=node, master="192.0.2.1", port=29930,
+                              implementation=profile.IMPLEMENTATION, mode="plain",
+                              settings={"i5": 1, "send_workers": 10}, hashes={"combine.o": "matching"},
+                              kernel="pooled_combine_snapshot_i5", iterations=30, warmup=10,
+                              first_us={str(r): 20. + r for r in ranks},
+                              setup_device_us={str(r): 50. + r for r in ranks},
+                              setup_host_us={str(r): 200. + r for r in ranks},
+                              samples_us={str(r): [10.] * 20 for r in ranks}, monitor={"performance_valid": True})
+                path.write_text(json.dumps(report))
+            result = profile.summarize(paths)
+            self.assertEqual([result[k] for k in ("p50_us", "first_us", "setup_device_us", "setup_host_us")],
+                             [10., 35., 65., 215.])
+            del report["setup_device_us"]["9"]
+            paths[1].write_text(json.dumps(report))
+            with self.assertRaises(ValueError):
+                profile.summarize(paths)
 
     def test_filter_sort_trim(self):
         with tempfile.TemporaryDirectory() as tmp:

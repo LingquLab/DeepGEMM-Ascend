@@ -1,0 +1,258 @@
+// Copyright (c) 2026, DeepGEMM Ascend contributors.
+// Offline integration checks for distributed fixtures and their error oracle.
+#include "combine_distributed.hpp"
+#include "combine_trace.hpp"
+#include "combine_clock.hpp"
+#include <cstdio>
+#include <set>
+#include <tuple>
+
+namespace t = pooled_combine_test;
+namespace p = deep_gemm::megamoe_pooled;
+namespace c = p::combine;
+constexpr uint64_t kCapacity = 2044ull * 1024u * 1024u;
+
+template <class Function> void rejected(Function function) {
+    bool failed = false;
+    try { function(); } catch (const std::runtime_error&) { failed = true; }
+    t::require(failed, "invalid case was accepted");
+}
+
+void test_routes() {
+    for (uint32_t nodes : {1u, 2u, 3u, 4u, 32u}) for (bool last : {false, true}) {
+        t::Options options;
+        options.nnodes = nodes; options.node_rank = last ? nodes - 1u : 0u;
+        options.local_rank = last ? 7u : 0u; options.tokens = 3; options.hidden = 1024; options.shared = 1;
+        t::Snapshot snapshot(options, kCapacity);
+        snapshot.prepare(9u, 0x400000000ull);
+        using Key = std::tuple<uint32_t, uint32_t, uint32_t>;
+        std::set<Key> expected, actual;
+        // Enumerate forward routing independently of the fixture's inverse map.
+        for (uint32_t source = 0; source < options.world(); ++source)
+            for (uint32_t token = 0; token < options.tokens; ++token)
+                for (uint32_t k = 0; k < options.topk; ++k)
+                    if ((source + token * options.topk + k) % options.world() == options.rank())
+                        expected.emplace(source, token, k);
+        const auto base = snapshot.host_base(); const auto& regions = snapshot.run.regions;
+        for (uint32_t b = 0; b < snapshot.routed_blocks; ++b) {
+            const auto& block = *p::block_desc_ptr(base + regions.block_desc.offset, b);
+            for (uint32_t m = 0; m < block.valid; ++m) {
+                const auto row = *p::row_desc_ptr(base, regions, b, m);
+                t::require(actual.emplace(row.src_rank, row.token, row.topk_pos).second, "duplicate route");
+                const uint32_t position = row.token * options.topk + row.topk_pos;
+                t::require(row.return_id == options.topk * (options.tokens + 2u) - 1u - position, "bad compact map");
+            }
+        }
+        t::require(actual == expected && actual.size() == options.tokens * options.topk, "routing coverage mismatch");
+        t::require(snapshot.run.shape.num_ranks == nodes * 8u && snapshot.nblocks == 2u, "bad distributed geometry");
+    }
+}
+
+std::vector<uint8_t> successful_image(t::Snapshot& snapshot) {
+    const auto& o = snapshot.options; const auto& r = snapshot.run.regions;
+    const auto base = snapshot.host_base(); const uint32_t epoch = snapshot.run.epoch;
+    for (uint32_t token = 0; token < o.tokens; ++token) for (uint32_t k = 0; k < o.topk; ++k) {
+        const uint32_t owner = (o.rank() + token * o.topk + k) % o.world();
+        auto* returned = p::region_ptr<uint16_t>(base, r.return_buf) + uint64_t{snapshot.return_id(token, k)} * o.hidden;
+        for (uint32_t h = 0; h < o.hidden; ++h) returned[h] = t::bf16(t::routed(epoch, o.rank(), owner, token, k, h));
+    }
+    if (o.shared) for (uint32_t token = 0; token < o.tokens; ++token) for (uint32_t h = 0; h < o.hidden; ++h)
+        p::region_ptr<uint16_t>(base, r.shared_out)[uint64_t{token} * o.hidden + h] =
+            t::bf16(t::shared(epoch, o.rank(), o.shared, token, h));
+    for (uint32_t peer = 0; peer < o.world(); ++peer) *p::signal_ptr(base, r.c_return_ctrl, peer) = epoch;
+    for (uint32_t b = 0; b < snapshot.nblocks; ++b) *p::signal_ptr(base, r.block_free, b) = 1u;
+    *p::signal_ptr(base, r.c_end) = epoch;
+    const auto groups = c::groups(o.aivs);
+    const auto progress = c::private_layout(snapshot.run.shape.num_block_slots, o.aivs, o.world());
+    for (uint32_t i = 0; i < groups.send; ++i) {
+        *p::signal_ptr(base, r.c_private_progress, progress.data_done + i) = epoch;
+        *p::signal_ptr(base, r.c_private_progress, progress.notify_done + i) = epoch;
+        for (uint32_t b = 0; b < snapshot.nblocks; ++b)
+            *p::signal_ptr(base, r.c_private_progress, progress.send_done(b, i, groups)) = 1u;
+    }
+    for (uint32_t i = 0; i < groups.reduce; ++i)
+        *p::signal_ptr(base, r.c_private_progress, progress.reduce_done + i) = epoch;
+    std::vector<uint8_t> output(snapshot.output_bytes() + 128u, 0xcc);
+    for (uint32_t token = 0; token < o.tokens; ++token) {
+        const auto values = snapshot.reference(token);
+        for (uint32_t h = 0; h < o.hidden; ++h) {
+            const uint64_t index = uint64_t{token} * o.hidden + h;
+            if (o.fp32) std::memcpy(output.data() + index * 4u, &values[h], 4u);
+            else { const uint16_t bits = t::bf16(values[h]); std::memcpy(output.data() + index * 2u, &bits, 2u); }
+        }
+    }
+    return output;
+}
+
+void test_oracle() {
+    for (bool fp32 : {false, true}) for (bool rms : {false, true}) for (uint32_t tokens : {0u, 3u, 65u}) {
+        t::Options options;
+        options.nnodes = 3; options.node_rank = 2; options.local_rank = 7;
+        options.tokens = tokens; options.topk = 3; options.hidden = 1024; options.shared = 2;
+        options.fp32 = fp32; options.rms = rms;
+        t::Snapshot snapshot(options, kCapacity);
+        for (uint32_t epoch : {1u, 2u}) {
+            snapshot.prepare(epoch, 0x400000000ull);
+            auto output = successful_image(snapshot);
+            snapshot.verify(output);
+            output.back() ^= 1u;
+            rejected([&] { snapshot.verify(output); });
+            output.back() ^= 1u;
+            auto* returned = p::region_ptr<uint16_t>(snapshot.host_base(), snapshot.run.regions.return_buf);
+            returned[0] ^= 1u; // unused Return tail must remain poison
+            rejected([&] { snapshot.verify(output); });
+            returned[0] ^= 1u;
+            *p::signal_ptr(snapshot.host_base(), snapshot.run.regions.c_end) = 0;
+            rejected([&] { snapshot.verify(output); });
+        }
+    }
+}
+
+void test_queue_identities() {
+    t::QueueIdentities sq_ids, cq_ids;
+    auto backing = [](uint64_t base) {
+        return t::QueueBacking{{base, base + 128, base + 256, base + 384, 0, 0}, {0, 6, 1024, 1, 0, 0}};
+    };
+    p::CommChannelDesc channels[3]{};
+    for (uint32_t i = 0; i < 3; ++i) {
+        auto& channel = channels[i];
+        channel.owner_pool = static_cast<uint32_t>(p::PoolId::kC);
+        channel.backend = static_cast<uint32_t>(p::CommBackend::kTileXrUrma);
+        channel.direction = static_cast<uint32_t>(i == 2 ? p::CommDirection::kAbortControl : p::CommDirection::kCombineReturn);
+        channel.owner_worker_id = i == 2 ? 0 : i;
+        channel.peer_rank = 1; channel.explicit_payload_base = 1;
+        channel.remote_reg_base = 4096; channel.remote_reg_bytes = 4096; channel.remote_ctrl_bytes = 128;
+        channel.physical_sq_id = sq_ids.identify(backing(0x10000ull + i * 4096));
+        channel.physical_cq_id = cq_ids.identify(backing(0x20000ull + i * 4096));
+    }
+    // A peer alias of the same SQ is stable, even though every wqn is zero.
+    t::require(sq_ids.identify(backing(0x10000)) == channels[0].physical_sq_id, "unstable peer queue alias");
+    p::RunConfig run{}; run.shape.num_ranks = 2;
+    run.comm_channels_ptr = reinterpret_cast<uintptr_t>(channels); run.num_comm_channels = 3;
+    t::require(p::validate_comm_table(run) == p::ValidateStatus::kOk, "distinct zero-number queues rejected");
+    channels[1].physical_sq_id = channels[0].physical_sq_id;
+    t::require(p::validate_comm_table(run) == p::ValidateStatus::kCommQueueConflict, "cross-worker SQ sharing accepted");
+    auto inconsistent = backing(0x10000); inconsistent.addresses[1] += 8;
+    rejected([&] { sq_ids.identify(inconsistent); });
+    auto shared_control = backing(0x90000); shared_control.addresses[2] = 0x10000 + 256;
+    rejected([&] { sq_ids.identify(shared_control); });
+}
+
+void test_clock() {
+    namespace clock = pooled_combine_clock;
+    clock::Samples rows{};
+    rows.fill({100, 160, 162, 122});
+    rows[6] = {200, 254, 257, 211};
+    auto model = clock::estimate(rows);
+    t::require(model.valid && model.offset == 50 && model.error == 4, "minimum RTT");
+    rows[6] = {200, 153, 154, 208};
+    model = clock::estimate(rows);
+    t::require(model.valid && model.offset == -50 && model.error == 4, "negative offset");
+    for (unsigned i = 0; i < 16; ++i) rows[i] = {};
+    t::require(clock::estimate(rows).valid, "75 percent valid samples");
+    rows[16] = {};
+    t::require(!clock::estimate(rows).valid, "invalid sample count");
+    rows[0] = rows[1] = {100, 100, 100, 100};
+    rows.back() = {};
+    t::require(!clock::estimate(rows).valid, "incomplete last sample");
+    t::require(clock::reference(1000001, 200000) == 202000000 &&
+               clock::on_time(12, 21, 20) && !clock::on_time(20, 21, 20) &&
+               !clock::on_time(12, 12, 20), "release gate");
+    t::Options o;
+    o.iterations = 60; o.warmup = 10;
+    for (unsigned i = 0; i < 60; ++i) t::require(o.align_before(i) == (i >= 10), "each measured epoch");
+    o.align_each = false;
+    for (unsigned i = 0; i < 60; ++i) t::require(o.align_before(i) == (i == 10), "wrong alignment boundary");
+    o.align_each = true; o.clock_align = 0;
+    t::require(!o.align_before(10), "disabled alignment");
+    o.warmup = 60;
+    rejected([&] { o.validate(); });
+}
+
+void test_trace_record() {
+    namespace trace = pooled_combine_trace;
+    trace::LightRecord light{};
+    light.rank = 2; light.epoch = 3; light.worker = 0;
+    light.send_rows = 1; light.reduce_tokens = 8;
+    for (uint32_t i = 0; i < trace::point_count; ++i) light.ticks[i] = 10 + i;
+    t::require(trace::valid_stages(light, 3, 2, 0, true, true), "light trace rejected");
+    light.ticks[trace::notify_done] = 1;
+    t::require(!trace::valid_stages(light, 3, 2, 0, true, true), "early NotifyDone accepted");
+    trace::Record sender{};
+    sender.epoch = 2; sender.rank = 3; sender.worker = 0; sender.send_rows = 192;
+    sender.ticks[trace::entry] = 100;
+    sender.ticks[trace::initialized] = 110;
+    sender.ticks[trace::first_send] = 120;
+    sender.ticks[trace::data_done] = 800;
+    sender.ticks[trace::notify_done] = 850;
+    sender.ticks[trace::c_end] = 990;
+    sender.ticks[trace::exit] = 1000;
+    sender.diagnostics[trace::config_loaded_tick] = 103;
+    sender.diagnostics[trace::io_built_tick] = 105;
+    sender.diagnostics[trace::peers_done_tick] = 108;
+    sender.work[trace::send_submit] = 300;
+    sender.detail[trace::row_batches] = sender.detail[trace::slot_scan_count] = 12;
+    sender.metrics[trace::submitted_blocks] = sender.metrics[trace::stop_ack] = 12;
+    sender.metrics[trace::last_ack_tick] = 799;
+    sender.diagnostics[trace::first_data_wqe_tick] = 375;
+    sender.diagnostics[trace::data_wqes] = sender.send_rows;
+    sender.diagnostics[trace::data_doorbells] = 6;
+    sender.metrics[trace::last_data_wqe_tick] = 575;
+    sender.metrics[trace::last_data_cqe_tick] = 690;
+    sender.detail[trace::stop_poll_count] = 48;
+    sender.detail[trace::cq_poll_count] = 8;
+    sender.diagnostics[trace::first_poll_tick] = 400;
+    sender.diagnostics[trace::last_poll_tick] = 685;
+    t::require(trace::valid(sender, 2, 3, 0, true, false, 16), "valid Send trace rejected");
+    sender.diagnostics[trace::first_data_wqe_tick] = 576;
+    t::require(!trace::valid(sender, 2, 3, 0, true, false, 16), "reversed doorbell timestamps");
+    sender.diagnostics[trace::first_data_wqe_tick] = 375;
+    sender.diagnostics[trace::window_drains] = 1;
+    t::require(!trace::valid(sender, 2, 3, 0, true, false, 16), "excessive window drains");
+    sender.diagnostics[trace::window_drains] = 0;
+    t::require(trace::valid_ready(sender, {825}) && !trace::valid_ready(sender, {799}) &&
+               !trace::valid_ready(sender, {851}), "Ready timeline bounds");
+    sender.metrics[trace::last_data_cqe_tick] = 801;
+    t::require(!trace::valid(sender, 2, 3, 0, true, false, 16), "late data CQE accepted");
+    sender.metrics[trace::last_data_cqe_tick] = 690;
+    sender.metrics[trace::bypass_blocks] = 13;
+    t::require(!trace::valid(sender, 2, 3, 0, true, false, 16), "impossible bypass count");
+    sender.metrics[trace::bypass_blocks] = 3;
+    t::require(!trace::valid(sender, 1, 3, 0, true, false, 16), "stale trace accepted");
+    sender.detail[trace::cq_retired_count] = 9;
+    t::require(!trace::valid(sender, 2, 3, 0, true, false, 16), "excessive CQ count accepted");
+    sender.detail[trace::cq_retired_count] = 7;
+    sender.ticks[trace::notify_done] = 700;
+    t::require(!trace::valid(sender, 2, 3, 0, true, false, 16), "reversed Send interval accepted");
+    trace::Record reducer{};
+    reducer.epoch = 2; reducer.rank = 3; reducer.worker = 8; reducer.reduce_tokens = 32;
+    reducer.ticks[trace::entry] = 100;
+    reducer.ticks[trace::initialized] = 110;
+    reducer.ticks[trace::first_reduce] = 800;
+    reducer.ticks[trace::reduce_done] = 950;
+    reducer.ticks[trace::exit] = 1000;
+    reducer.diagnostics[trace::config_loaded_tick] = 103;
+    reducer.diagnostics[trace::io_built_tick] = 105;
+    reducer.diagnostics[trace::peers_done_tick] = 108;
+    reducer.detail[trace::last_rank_ready_tick] = 799;
+    reducer.metrics[trace::reduce_local_count] = 32;
+    reducer.detail[trace::last_ready_rank] = 16;
+    t::require(!trace::valid(reducer, 2, 3, 8, false, true, 16), "invalid ready peer accepted");
+    reducer.detail[trace::last_ready_rank] = 5;
+    reducer.detail[trace::last_rank_ready_tick] = 801;
+    t::require(!trace::valid(reducer, 2, 3, 8, false, true, 16), "late ready accepted");
+    reducer.detail[trace::last_rank_ready_tick] = 799;
+    t::require(trace::valid(reducer, 2, 3, 8, false, true, 16), "valid Reduce trace rejected");
+    reducer.work[trace::reduce_call] = 1000;
+    t::require(!trace::valid(reducer, 2, 3, 8, false, true, 16), "impossible work duration accepted");
+}
+
+int main() {
+    test_routes(); test_oracle(); test_queue_identities(); test_trace_record(); test_clock();
+    t::Options invalid; invalid.nnodes = 33; rejected([&] { invalid.validate(); });
+    invalid = {}; invalid.aivs = 62; rejected([&] { invalid.validate(); });
+    invalid = {}; invalid.tokens = UINT32_MAX; rejected([&] { invalid.validate(); });
+    invalid = {}; invalid.hidden = 65536; invalid.fp32 = true; invalid.rms = true;
+    rejected([&] { t::Snapshot snapshot(invalid, kCapacity); });
+    std::puts("PASS distributed 8/16/24/32/256 fixtures, tails, epochs, precision and failure oracle");
+}

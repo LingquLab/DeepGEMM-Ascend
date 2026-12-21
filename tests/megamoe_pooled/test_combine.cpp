@@ -1,0 +1,1523 @@
+// Copyright (c) 2026, DeepGEMM Ascend contributors.
+// Integration replay of the production v2 progress engine. Delayed network
+// reads keep referring to Z so an early Free/overwrite corrupts this test.
+#include <deep_gemm/megamoe_pooled/combine/engine.hpp>
+#include <deep_gemm/megamoe_pooled/combine/channels.hpp>
+#include <deep_gemm/megamoe_pooled/combine/mte.hpp>
+#include <deep_gemm/megamoe_pooled/combine/stop.hpp>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace deep_gemm::megamoe_pooled;
+namespace c = deep_gemm::megamoe_pooled::combine;
+#define REQUIRE(x) do { if (!(x)) throw std::runtime_error(std::string(#x) + " line " + std::to_string(__LINE__)); } while (0)
+
+static float widen(uint16_t bits) { uint32_t u = uint32_t{bits} << 16; float f; std::memcpy(&f, &u, 4); return f; }
+static uint16_t narrow(float f) {
+    uint32_t u; std::memcpy(&u, &f, 4);
+    if ((u & 0x7fffffffU) > 0x7f800000U) return static_cast<uint16_t>((u >> 16) | 0x40u);
+    return static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+static float sample(uint32_t rank, uint32_t token, uint32_t p, uint32_t h) {
+    return widen(narrow((rank + 1u) * .125f + (token % 7u) * .03125f + p * .015625f + (h % 5u) * .0078125f));
+}
+
+struct Rank;
+struct World;
+
+struct HostMteOps {
+    struct Buffer {
+        uint64_t source = 0, destination = 0;
+        uint32_t bytes = 0;
+        bool pending = false, signaled = false;
+        std::vector<uint8_t> data;
+    };
+    const RunConfig& run;
+    Buffer buffers[3];
+    uint32_t stages_count() const { return c::send_ub_plan(run.shape.hidden).stages; }
+    uint32_t max_pending = 0, finishes = 0;
+    bool stop_on_finish = false;
+    std::vector<uint32_t> stages;
+    std::vector<std::vector<uint32_t>> batches;
+    explicit HostMteOps(const RunConfig& config) : run(config) {
+        for (auto& b : buffers) b.data.resize(uint64_t{run.shape.hidden} * 2u);
+    }
+    void wait_reuse(uint32_t stage) {
+        auto& b = buffers[stage];
+        REQUIRE(b.pending && b.signaled && b.source && b.destination);
+        // Delay even the Z read until completion: no early Free can be hidden
+        // by a snapshot taken at submission time.
+        std::memcpy(b.data.data(), reinterpret_cast<const void*>(b.source), b.bytes);
+        std::memcpy(reinterpret_cast<void*>(b.destination), b.data.data(), b.bytes);
+        b.source = b.destination = 0;
+        b.bytes = 0; b.pending = b.signaled = false;
+    }
+    void load(uint32_t stage, uint64_t source, uint32_t bytes) {
+        auto& b = buffers[stage];
+        REQUIRE(!b.pending && !b.signaled && bytes <= b.data.size());
+        b.source = source; b.bytes = bytes; b.pending = true;
+        stages.push_back(stage);
+        const uint32_t pending = buffers[0].pending + buffers[1].pending + buffers[2].pending;
+        max_pending = std::max(max_pending, pending);
+    }
+    void write(uint32_t stage, uint64_t destination, uint32_t bytes) {
+        auto& b = buffers[stage];
+        REQUIRE(b.pending && b.bytes == bytes && !b.destination);
+        b.destination = destination;
+    }
+    void signal_reuse(uint32_t stage) {
+        REQUIRE(buffers[stage].pending && !buffers[stage].signaled);
+        buffers[stage].signaled = true;
+    }
+    void finish() {
+        REQUIRE(!buffers[0].pending && !buffers[1].pending && !buffers[2].pending);
+        ++finishes;
+        batches.push_back(stages); stages.clear();
+        if (stop_on_finish)
+            *signal_ptr(run.workspace_base, run.regions.local_stop) = run.epoch;
+    }
+};
+
+struct IO {
+    World& world;
+    Rank& rank;
+    const RunConfig& run;
+    uint32_t id;
+    uint64_t issued = 0, retired = 0;
+    uint32_t fault = 0, pending_control = 0, queue_capacity = 4;
+    uint32_t writes = 0, notifications = 0, outputs = 0;
+    mutable uint64_t slot_reads = 0, send_done_reads = 0;
+    uint32_t services = 0, send_attempts = 0, backpressure_at = kNone;
+    uint32_t submitted = 0, bypassed = 0, peak_pending = 0, stop_after_outputs = kNone;
+    uint32_t stop_after_writes = kNone, stop_kind = 0, last_ready = kNone;
+    uint32_t row_slot = kNone, row_begin = 0, row_end = 0, row_batches = 0;
+    RowDesc rows[kBlockM]{};
+    HostMteOps mte_ops;
+    c::SegmentMte<HostMteOps> mte;
+    IO(World& w, Rank& r, uint32_t worker);
+    uint32_t load(const RegionEntry& r, uint64_t i = 0) const {
+        if (r.offset == run.regions.plan_ready.offset || r.offset == run.regions.g_done.offset ||
+            r.offset == run.regions.block_free.offset) ++slot_reads;
+        return *signal_ptr(run.workspace_base, r, i);
+    }
+    void store(const RegionEntry& r, uint64_t i, uint32_t value) { *signal_ptr(run.workspace_base, r, i) = value; }
+    uint32_t private_load(uint64_t i) const {
+        const auto g = c::groups(run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)]);
+        if (i < uint64_t{run.shape.num_block_slots} * g.send) ++send_done_reads;
+        return load(run.regions.c_private_progress, i);
+    }
+    void private_store(uint64_t i, uint32_t value) {
+        REQUIRE(mte.idle());
+        store(run.regions.c_private_progress, i, value);
+    }
+    uint32_t nblocks() const { return load(run.regions.nblocks); }
+    bool stopped(c::StopSite = c::StopSite::step) const;
+    bool local_stopped(bool = false) const { return load(run.regions.local_stop) == run.epoch; }
+    void begin_slot() {}
+    void end_slot() {}
+    void observed_ready(uint32_t peer) { last_ready = peer; }
+    BlockDesc block(uint32_t s) const { return *block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s); }
+    void prepare_rows(uint32_t s, uint32_t begin, uint32_t end) {
+        REQUIRE(begin < end && end <= kBlockM);
+        row_slot = s; row_begin = begin; row_end = end; ++row_batches;
+        std::memcpy(rows, row_desc_ptr(run.workspace_base, run.regions, s, begin), (end - begin) * sizeof(RowDesc));
+    }
+    RowDesc row(uint32_t s, uint32_t m) const {
+        REQUIRE(s == row_slot && m >= row_begin && m < row_end);
+        return rows[m - row_begin];
+    }
+    void submitted_block(bool bypass, uint32_t pending) {
+        ++submitted;
+        bypassed += bypass;
+        peak_pending = std::max(peak_pending, pending);
+    }
+    ErrorRecord error(uint32_t worker) const;
+    void record_error(const ErrorRecord& e);
+    void publish_error(const ErrorRecord& e);
+    uint32_t data_polls = 0, ready_flushes = 0, stall_peer = kNone;
+    void service() { ++services; }
+    bool fast_cq = false;
+    void poll_data();
+    void flush_ready() { ++ready_flushes; }
+    uint32_t transport_error() const { return fault; }
+    bool completed(uint64_t goal) const { return retired >= goal; }
+    bool drained() const { return mte.idle() && issued == retired && !pending_control && !fault; }
+    uint32_t drain_counts[6]{};
+    void drain_mte(c::DrainReason why) {
+        REQUIRE(!mte.idle());
+        ++drain_counts[static_cast<unsigned>(why)];
+        mte.drain();
+    }
+    void flush_data(uint32_t) {}
+    bool send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t& goal);
+    bool notify(uint32_t peer, bool abort);
+    uint32_t mask_reads = 0, map_reads = 0;
+#if DEEP_GEMM_COMBINE_R3
+    c::TokenPlan cache[c::kPlanCapacity]{};
+    uint32_t plan_fences = 0;
+    c::TokenPlan* plan_cache() { return cache; }
+    void fence_plans() { REQUIRE(!plan_fences); ++plan_fences; }
+#endif
+    uint32_t expect(uint32_t t) {
+        REQUIRE(t < run.shape.num_tokens && load(run.regions.route_ready) == run.epoch);
+        ++mask_reads;
+        return region_ptr<uint32_t>(run.workspace_base, run.regions.expect_mask)[t];
+    }
+    uint32_t mapping(uint32_t t, uint32_t p) {
+        REQUIRE(t < run.shape.num_tokens && p < run.shape.num_topk);
+        REQUIRE(load(run.regions.route_ready) == run.epoch);
+        ++map_reads;
+        return region_ptr<uint32_t>(run.workspace_base, run.regions.return_map)[uint64_t{t} * run.shape.num_topk + p];
+    }
+    bool reduce(uint32_t t, const uint32_t* ids, uint32_t count);
+    uint32_t prefetches = 0, prefetched[2]{kNone, kNone}, max_prefetched = 0;
+    std::vector<uint32_t> saved_ids[2];
+    void prefetch(uint32_t stage, uint32_t token, const uint32_t* ids, uint32_t count) {
+        REQUIRE(prefetched[stage] == kNone && stage == prefetches % 2u);
+        REQUIRE(load(run.regions.route_ready) == run.epoch);
+        for (uint32_t k = 0; k < run.shape.num_ranks; ++k)
+            REQUIRE(load(run.regions.c_return_ctrl, k) == run.epoch);
+        prefetched[stage] = token;
+        saved_ids[stage].assign(ids, ids + count);
+        ++prefetches;
+        max_prefetched = std::max(max_prefetched, prefetches - outputs);
+    }
+    void finish_reduce() { prefetched[0] = prefetched[1] = kNone; }
+};
+
+struct Rank {
+    RunConfig run{};
+    std::vector<uint64_t> memory, y;
+    std::vector<ErrorRecord> errors;
+    std::vector<std::unique_ptr<IO>> adapters;
+    std::vector<std::unique_ptr<c::Engine<IO>>> engines;
+    std::vector<std::vector<RowDesc>> blocks;
+    std::vector<bool> shared;
+    std::vector<uint32_t> ready_at;
+    uint32_t published = 0;
+    explicit Rank(ShapeConfig shape, uint32_t workers, bool fp32, bool rms) {
+        run.shape = shape; run.epoch = 7; run.protocol_version = kProtocolVersion;
+        run.pool_map = make_pool_map(1, 1, 1, 1, workers);
+        const auto plan = compute_workspace_layout(shape, c::private_sizes(shape, workers));
+        REQUIRE(plan.ok);
+        memory.resize((plan.total_bytes + 128u) / 8u + 16u);
+        run.workspace_base = (reinterpret_cast<uintptr_t>(memory.data()) + 127u) & ~uintptr_t{127};
+        run.workspace_bytes = plan.total_bytes; run.regions = plan.regions;
+        const uint64_t output_bytes = uint64_t{shape.num_tokens} * shape.hidden * (fp32 ? 4u : 2u);
+        y.resize((output_bytes + 64u) / 8u + 8u, 0xccccccccccccccccull);
+        run.output_y = reinterpret_cast<uintptr_t>(y.data());
+        run.output_is_fp32 = fp32; run.enable_rms_norm = rms; run.rms_eps = 1e-5f;
+        errors.resize(workers); ready_at.resize(shape.num_block_slots);
+        c::initialize_host_workspace(run, reinterpret_cast<void*>(run.workspace_base));
+        std::memset(region_ptr<uint8_t>(run.workspace_base, run.regions.return_buf), 0xff,
+                    static_cast<size_t>(run.regions.return_buf.bytes));
+        std::memset(region_ptr<uint8_t>(run.workspace_base, run.regions.return_map), 0xff,
+                    static_cast<size_t>(run.regions.return_map.bytes));
+    }
+};
+
+struct Packet {
+    IO* owner;
+    uint64_t sequence;
+    uint32_t ready_at, source_rank, destination_rank, kind;
+    const uint8_t* source;
+    uint8_t* destination;
+    uint32_t bytes;
+};
+struct World {
+    std::vector<std::unique_ptr<Rank>> ranks;
+    std::deque<Packet> packets;
+    uint32_t tick = 0, workers, topk, hold_ready = kNone, hold_gdone = kNone;
+    bool route_late = false, fail_network = false, hold_dend = false, hold_route = false, peer_mte = false;
+    World(uint32_t size, uint32_t tokens, uint32_t p, uint32_t shared, uint32_t slots,
+          uint32_t n, bool fp32 = false, bool rms = false, uint32_t hidden = 1024) : workers(n), topk(p) {
+        for (uint32_t r = 0; r < size; ++r) {
+            const uint32_t t = size > 1u && r == 1u ? 0u : tokens;
+            ShapeConfig shape{size, r, size * 2u, shared, t, tokens ? tokens : 1u, p, hidden, 512, slots, 0};
+            ranks.push_back(std::make_unique<Rank>(shape, workers, fp32, rms));
+        }
+        for (auto& rank : ranks)
+            for (uint32_t i = 0; i < workers; ++i) {
+                rank->adapters.push_back(std::make_unique<IO>(*this, *rank, i));
+                rank->engines.push_back(std::make_unique<c::Engine<IO>>(*rank->adapters.back(), i, workers));
+            }
+        // Compact, deliberately non-affine ids. Unused mappings remain NONE.
+        for (uint32_t r = 0; r < size; ++r) {
+            auto& src = *ranks[r];
+            std::vector<std::vector<RowDesc>> rows(size);
+            for (uint32_t t = 0; t < src.run.shape.num_tokens; ++t) {
+                uint32_t mask = 0;
+                for (uint32_t k = 0; k < p; ++k) {
+                    if (p > 1u && k == 1u && t % 2u == 0u) continue;
+                    mask |= uint32_t{1} << k;
+                    const uint32_t u = p * src.run.shape.num_max_tokens_per_rank - 1u - (t * p + k);
+                    region_ptr<uint32_t>(src.run.workspace_base, src.run.regions.return_map)[uint64_t{t} * p + k] = u;
+                    rows[(r + t + k % 2u) % size].push_back({r, t, k, u, .5f});
+                }
+                region_ptr<uint32_t>(src.run.workspace_base, src.run.regions.expect_mask)[t] = mask;
+            }
+            for (uint32_t dst = 0; dst < size; ++dst)
+                for (size_t begin = 0; begin < rows[dst].size(); begin += kBlockM) {
+                    const size_t end = std::min(begin + kBlockM, rows[dst].size());
+                    ranks[dst]->blocks.emplace_back(rows[dst].begin() + begin, rows[dst].begin() + end);
+                    ranks[dst]->shared.push_back(false);
+                }
+            if (shared) {
+                for (uint32_t begin = 0; begin < src.run.shape.num_tokens; begin += kBlockM) {
+                    std::vector<RowDesc> local;
+                    for (uint32_t t = begin; t < std::min(begin + kBlockM, src.run.shape.num_tokens); ++t)
+                        local.push_back({r, t, kNone, kNone, 1.f});
+                    src.blocks.push_back(local); src.shared.push_back(true);
+                }
+            }
+        }
+    }
+
+    void progress() {
+        ++tick;
+        for (auto& ptr : ranks) {
+            auto& r = *ptr; const auto& run = r.run;
+            if (!run.shape.rank || tick % 2u) { // different rank publication schedules
+                if (r.published < r.blocks.size()) {
+                    const uint32_t b = r.published, s = block_slot(b, run.shape.num_block_slots);
+                    const uint32_t g = block_gen(b, run.shape.num_block_slots);
+                    if (*signal_ptr(run.workspace_base, run.regions.block_free, s) == g - 1u) {
+                        const auto& rows = r.blocks[b];
+                        *block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s) =
+                            {run.epoch, b, r.shared[b] ? 1u : 0u, r.shared[b] ? kNone : 0u,
+                             r.shared[b] ? rows[0].token : 0u, static_cast<uint32_t>(rows.size())};
+                        for (uint32_t m = 0; m < rows.size(); ++m) {
+                            *row_desc_ptr(run.workspace_base, run.regions, s, m) = rows[m];
+                            auto* z = region_ptr<uint16_t>(run.workspace_base, run.regions.z,
+                                z_tile_byte_offset(s, m, 0, run.shape.hidden));
+                            for (uint32_t h = 0; h < run.shape.hidden; ++h)
+                                z[h] = narrow(r.shared[b] ? .0625f : sample(rows[m].src_rank, rows[m].token, rows[m].topk_pos, h));
+                        }
+                        *signal_ptr(run.workspace_base, run.regions.plan_ready, s) = g;
+                        r.ready_at[s] = tick + 2u + b % 3u;
+                        ++r.published;
+                    }
+                }
+            }
+            for (uint32_t s = 0; s < run.shape.num_block_slots; ++s) {
+                const uint32_t g = *signal_ptr(run.workspace_base, run.regions.plan_ready, s);
+                if (g && tick >= r.ready_at[s] && run.shape.rank != hold_gdone) {
+                    for (uint32_t j = 0; j < run.shape.num_z_slices(); ++j)
+                        *signal_ptr(run.workspace_base, run.regions.z_ready, z_ready_flat_idx(s, j, run.shape.num_z_slices())) = g;
+                    *signal_ptr(run.workspace_base, run.regions.g_done, s) = g;
+                }
+            }
+            if (!hold_dend && r.published == r.blocks.size()) {
+                *signal_ptr(run.workspace_base, run.regions.nblocks) = static_cast<uint32_t>(r.blocks.size());
+                *signal_ptr(run.workspace_base, run.regions.d_end) = run.epoch;
+            }
+            if (!hold_route && (!route_late || tick > 80u))
+                *signal_ptr(run.workspace_base, run.regions.route_ready) = run.epoch;
+        }
+        for (auto it = packets.begin(); it != packets.end();) {
+            auto& packet = *it;
+            const bool held = packet.kind == 1u && packet.source_rank == hold_ready;
+            if (!held && tick >= packet.ready_at &&
+                (packet.kind == 2u || packet.sequence == packet.owner->retired + 1u)) {
+                if (packet.kind == 0u && fail_network) {
+                    packet.owner->fault = 0x1234; it = packets.erase(it); continue;
+                }
+                if (packet.kind == 0u) std::memcpy(packet.destination, packet.source, packet.bytes);
+                else *reinterpret_cast<uint32_t*>(packet.destination) = packet.owner->run.epoch;
+                if (packet.kind == 2u) --packet.owner->pending_control;
+                else packet.owner->retired = packet.sequence;
+                it = packets.erase(it);
+            } else ++it;
+        }
+        // Reverse order exposes asymmetric Send/Reduce and empty-segment races.
+        for (auto& r : ranks)
+            for (uint32_t i = workers; i > 0u; --i) r->engines[i - 1u]->step();
+    }
+    bool done() const {
+        for (const auto& r : ranks)
+            if (*signal_ptr(r->run.workspace_base, r->run.regions.c_end) != r->run.epoch) return false;
+        return true;
+    }
+    void finish() { for (uint32_t i = 0; i < 20000u && !done(); ++i) progress(); REQUIRE(done()); REQUIRE(packets.empty()); }
+    void verify() const {
+        for (const auto& r : ranks) {
+            const auto& run = r->run;
+            REQUIRE(!*signal_ptr(run.workspace_base, run.regions.abort_slots, 4));
+            for (uint32_t s = 0; s < run.shape.num_block_slots; ++s) {
+                const uint32_t n = static_cast<uint32_t>(r->blocks.size());
+                REQUIRE(*signal_ptr(run.workspace_base, run.regions.block_free, s) ==
+                    (s < n ? 1u + (n - 1u - s) / run.shape.num_block_slots : 0u));
+            }
+            for (uint32_t k = 0; k < ranks.size(); ++k)
+                REQUIRE(*signal_ptr(run.workspace_base, run.regions.c_return_ctrl, k) == run.epoch);
+            for (uint32_t t = 0; t < run.shape.num_tokens; ++t) {
+                std::vector<float> values(run.shape.hidden);
+                long double squares = 0;
+                const uint32_t mask = region_ptr<uint32_t>(run.workspace_base, run.regions.expect_mask)[t];
+                for (uint32_t h = 0; h < run.shape.hidden; ++h) {
+                    float sum = 0;
+                    for (uint32_t k = 0; k < topk; ++k) if (mask & (uint32_t{1} << k)) {
+                        const uint32_t u = region_ptr<uint32_t>(run.workspace_base, run.regions.return_map)[uint64_t{t} * topk + k];
+                        const uint16_t actual = region_ptr<uint16_t>(run.workspace_base, run.regions.return_buf)[uint64_t{u} * run.shape.hidden + h];
+                        REQUIRE(actual == narrow(sample(run.shape.rank, t, k, h)));
+                        sum += sample(run.shape.rank, t, k, h);
+                    }
+                    if (run.shape.num_shared_experts) sum += .0625f;
+                    values[h] = run.output_is_fp32 ? sum : widen(narrow(sum));
+                    squares += static_cast<long double>(values[h]) * values[h];
+                }
+                const float inv = 1.f / std::sqrt(static_cast<float>(squares / run.shape.hidden) + run.rms_eps);
+                for (uint32_t h = 0; h < run.shape.hidden; ++h) {
+                    float expected = run.enable_rms_norm ? values[h] * inv : values[h];
+                    if (!run.output_is_fp32) expected = widen(narrow(expected));
+                    const uint64_t index = uint64_t{t} * run.shape.hidden + h;
+                    const float actual = run.output_is_fp32 ? reinterpret_cast<const float*>(r->y.data())[index] :
+                        widen(reinterpret_cast<const uint16_t*>(r->y.data())[index]);
+                    REQUIRE(std::isfinite(actual));
+                    REQUIRE(std::abs(actual - expected) <= (run.output_is_fp32 ? 1e-6f + 1e-5f * std::abs(expected) : 0.f));
+                }
+            }
+            const size_t used = size_t{run.shape.num_tokens} * run.shape.hidden * (run.output_is_fp32 ? 4u : 2u);
+            for (size_t b = used; b < r->y.size() * 8u; ++b)
+                REQUIRE(reinterpret_cast<const uint8_t*>(r->y.data())[b] == 0xcc);
+        }
+    }
+};
+
+IO::IO(World& w, Rank& r, uint32_t worker)
+    : world(w), rank(r), run(r.run), id(worker), mte_ops(run), mte(mte_ops) {}
+struct CpuStopOps {
+    static uint32_t load32(const uint32_t* p) { return *p; }
+};
+bool IO::stopped(c::StopSite) const {
+    const bool stopped = c::StopSignals<CpuStopOps>(run).full();
+    REQUIRE(stopped == any_abort_active<CpuStopOps>(run));
+    return stopped;
+}
+void IO::poll_data() {
+    ++data_polls;
+    if (!fast_cq) return;
+    for (auto it = world.packets.begin(); it != world.packets.end();) {
+        if (it->owner != this || it->kind != 0) { ++it; continue; }
+        REQUIRE(it->sequence == retired + 1u);
+        std::memcpy(it->destination, it->source, it->bytes);
+        ++retired;
+        it = world.packets.erase(it);
+    }
+}
+ErrorRecord IO::error(uint32_t worker) const { return rank.errors[worker]; }
+void IO::record_error(const ErrorRecord& e) { if (!rank.errors[id].epoch) rank.errors[id] = e; }
+void IO::publish_error(const ErrorRecord& e) {
+    if (load(run.regions.abort_slots, 4) == run.epoch) return;
+    *error_slot_ptr(run.workspace_base, run.regions, PoolId::kC) = ErrorSlot{e, {}};
+    store(run.regions.abort_slots, 4, run.epoch); store(run.regions.local_stop, 0, run.epoch);
+}
+bool IO::send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t& goal) {
+    if (send_attempts++ == backpressure_at) return false;
+    const auto* source = region_ptr<uint8_t>(run.workspace_base, run.regions.z, z_tile_byte_offset(s, m, 0, run.shape.hidden));
+    auto& dst = world.ranks[row.src_rank]->run;
+    auto* target = region_ptr<uint8_t>(dst.workspace_base, shared ? dst.regions.shared_out : dst.regions.return_buf,
+        uint64_t{shared ? row.token : row.return_id} * run.shape.hidden * 2u);
+    const bool mapped_mte = world.peer_mte && row.src_rank == (run.shape.rank + 1u) % run.shape.num_ranks;
+    if (row.src_rank == run.shape.rank || mapped_mte) {
+        if (run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)] > 1u)
+            mte.submit(reinterpret_cast<uintptr_t>(source), reinterpret_cast<uintptr_t>(target), run.shape.hidden * 2u);
+        else std::memcpy(target, source, run.shape.hidden * 2u);
+        goal = 0;
+    }
+    else {
+        if (issued - retired >= queue_capacity) return false;
+        goal = ++issued;
+        world.packets.push_back({this, goal, world.tick + 3u + id % 3u, run.shape.rank, row.src_rank,
+            0u, source, target, run.shape.hidden * 2u});
+    }
+    if (++writes == stop_after_writes) {
+        if (stop_kind == 0) store(run.regions.local_stop, 0, run.epoch);
+        else if (stop_kind == 1) store(run.regions.abort_slots, 0, run.epoch);
+        else store(run.regions.peer_abort, 0, run.epoch);
+    }
+    return true;
+}
+bool IO::notify(uint32_t peer, bool abort) {
+    if (!abort && peer == stall_peer) { stall_peer = kNone; return false; }
+    auto& dst = world.ranks[peer]->run;
+    auto* target = signal_ptr(dst.workspace_base, abort ? dst.regions.peer_abort : dst.regions.c_return_ctrl, run.shape.rank);
+    if (peer == run.shape.rank) *target = run.epoch;
+    else {
+        if (!abort && issued - retired >= 4u) return false;
+        if (abort) ++pending_control;
+        const uint64_t seq = abort ? 0u : ++issued;
+        world.packets.push_back({this, seq, world.tick + 2u, run.shape.rank, peer, abort ? 2u : 1u,
+            nullptr, reinterpret_cast<uint8_t*>(target), 4});
+    }
+    ++notifications;
+    return true;
+}
+bool IO::reduce(uint32_t t, const uint32_t* ids, uint32_t count) {
+    if (prefetches) {
+        const uint32_t stage = outputs % 2u;
+        REQUIRE(prefetched[stage] == t && saved_ids[stage] == std::vector<uint32_t>(ids, ids + count));
+        prefetched[stage] = kNone;
+    }
+    std::vector<float> values(run.shape.hidden);
+    float squares[64]{};
+    const auto ub = c::ub_plan(run.shape, run.output_is_fp32, run.enable_rms_norm);
+    REQUIRE(ub.ok);
+    for (uint32_t base = 0; base < run.shape.hidden; base += ub.q) {
+        for (uint32_t h = base; h < std::min(base + ub.q, run.shape.hidden); ++h) {
+            float value = 0;
+            for (uint32_t k = 0; k < count; ++k)
+                value += widen(region_ptr<uint16_t>(run.workspace_base, run.regions.return_buf)[uint64_t{ids[k]} * run.shape.hidden + h]);
+            if (run.shape.num_shared_experts)
+                value += widen(region_ptr<uint16_t>(run.workspace_base, run.regions.shared_out)[uint64_t{t} * run.shape.hidden + h]);
+            values[h] = run.output_is_fp32 ? value : widen(narrow(value));
+            squares[h % 64u] += values[h] * values[h];
+        }
+    }
+    float total = 0; for (float square : squares) total += square;
+    const float inv = 1.f / std::sqrt(total / run.shape.hidden + run.rms_eps);
+    for (uint32_t h = 0; h < run.shape.hidden; ++h) {
+        const float value = run.enable_rms_norm ? values[h] * inv : values[h];
+        const uint64_t index = uint64_t{t} * run.shape.hidden + h;
+        if (run.output_is_fp32) reinterpret_cast<float*>(run.output_y)[index] = value;
+        else reinterpret_cast<uint16_t*>(run.output_y)[index] = narrow(value);
+    }
+    ++outputs;
+    if (outputs == stop_after_outputs) {
+        if (!stop_kind) store(run.regions.local_stop, 0, run.epoch);
+        else if (stop_kind == 1) store(run.regions.abort_slots, 0, run.epoch);
+        else store(run.regions.peer_abort, 0, run.epoch);
+    }
+    return true;
+}
+
+static void test_partition_and_capacity() {
+    for (uint32_t n : {1u, 3u, 8u}) for (uint32_t b = 0; b < 17; ++b)
+        for (uint32_t valid : {1u, 3u, 13u, 127u, 128u}) {
+            uint32_t visits[128]{};
+            for (uint32_t i = 0; i < n; ++i) {
+                const auto part = c::partition(valid, b, i, n);
+                for (uint32_t m = part.begin; m < part.end; ++m) ++visits[m];
+            }
+            for (uint32_t m = 0; m < 128; ++m) REQUIRE(visits[m] == (m < valid ? 1u : 0u));
+        }
+    ShapeConfig s{1, 0, 1, 2, 1, 1, 32, 5120, 2304, 1, 0};
+    const auto ub = c::ub_plan(s, true, true);
+    REQUIRE(ub.ok && ub.q < s.hidden && ub.used <= deep_gemm::UBSizeBytes);
+    REQUIRE(!c::ub_plan(s, true, true, 5120).ok);
+    REQUIRE(c::ub_plan(s, true, true, 1024).ok);
+    const auto send_ub = c::send_ub_plan(5120);
+    REQUIRE(send_ub.ok && send_ub.row_bytes == 10240u && send_ub.stride == 10240u);
+    constexpr uint32_t start = c::kWqeBatch == 64u ? 12288u : 8192u;
+    REQUIRE(c::kQueueBytes * 2u <= c::kCopyOffset && c::kCopyOffset + 4096u == start);
+    REQUIRE(send_ub.buffer[0] == start && send_ub.buffer[1] == start + 10240u &&
+            send_ub.buffer[2] == start + 20480u && send_ub.used == start + 30720u && send_ub.stages == 3u);
+    auto ep16 = c::send_ub_plan(5120, 16);
+    REQUIRE(ep16.peers == send_ub.used && ep16.used == start + 31744u);
+    REQUIRE(c::send_ub_plan(5120, kMaxRanks).used == start + 30720u + kMaxRanks * 64u);
+    auto tight = c::send_ub_plan((deep_gemm::UBSizeBytes - c::kScratchBytes) / 4u, kMaxRanks);
+    REQUIRE(tight.ok && tight.stages == 2u && !tight.peers);
+    REQUIRE(c::send_ub_plan(5136).stride == 10368u);
+    REQUIRE(!c::send_ub_plan(deep_gemm::UBSizeBytes).ok);
+    REQUIRE(!c::send_ub_plan(UINT32_MAX).ok);
+    s.hidden = 65536; REQUIRE(!c::ub_plan(s, true, true).ok);
+    uint32_t span = 0;
+    REQUIRE(c::completion_span(14, 19, 2, 16, span) && span == 5u);
+    REQUIRE(c::completion_span(UINT32_MAX - 2u, 2u, 1, 16, span) && span == 5u);
+    REQUIRE(!c::completion_span(14, 16, 2, 16, span));
+    REQUIRE(!c::completion_span(16, 16, 15, 16, span));
+    REQUIRE(!c::completion_span(0, 17, 0, 16, span));
+}
+
+static void test_segment_mte(uint32_t hidden, uint32_t stages) {
+    RunConfig run{}; run.shape.hidden = hidden;
+    const uint32_t bytes = run.shape.hidden * 2u;
+    for (uint32_t rows : {0u, 1u, 2u, 3u, 5u, 16u}) {
+        std::vector<uint8_t> source(bytes * rows), destination(bytes * rows, 0xcc);
+        for (size_t i = 0; i < source.size(); ++i) source[i] = static_cast<uint8_t>(i * 13u + i / bytes);
+        HostMteOps ops(run);
+        c::SegmentMte<HostMteOps> pipeline(ops);
+        // A second segment proves that drain consumes all reuse events and
+        // restarts at stage zero without a phantom wait on an unused buffer.
+        for (uint32_t segment = 0; segment < 2u; ++segment) {
+            for (uint32_t row = 0; row < rows; ++row)
+                pipeline.submit(reinterpret_cast<uintptr_t>(source.data() + row * bytes),
+                    reinterpret_cast<uintptr_t>(destination.data() + row * bytes), bytes);
+            pipeline.drain(); pipeline.drain();
+            REQUIRE(pipeline.idle() && source == destination);
+        }
+        REQUIRE(ops.finishes == (rows ? 2u : 0u));
+        REQUIRE(ops.max_pending == std::min(rows, stages));
+        for (const auto& batch : ops.batches) {
+            REQUIRE(batch.size() == rows);
+            for (size_t i = 0; i < batch.size(); ++i) REQUIRE(batch[i] == (i % stages));
+        }
+    }
+}
+
+static void test_mixed_mte_and_exit_paths() {
+    World mixed(3, 8, 1, 0, 1, 2, false, false, 5120);
+    mixed.peer_mte = true;
+    for (auto& rank : mixed.ranks) {
+        // Interleave local/mapped-MTE and URMA rows in the same routed block.
+        std::vector<RowDesc> rows;
+        for (size_t i = 0; ; ++i) {
+            const size_t before = rows.size();
+            for (const auto& block : rank->blocks) if (i < block.size()) rows.push_back(block[i]);
+            if (rows.size() == before) break;
+        }
+        REQUIRE(rows.size() <= kBlockM);
+        rank->blocks = {rows}; rank->shared = {false};
+    }
+    auto& first = *mixed.ranks[0]->adapters[0];
+    REQUIRE(mixed.ranks[0]->blocks[0][0].src_rank == 0u);
+    REQUIRE(mixed.ranks[0]->blocks[0][1].src_rank == 2u);
+    // Model SQ backpressure immediately after a local MTE submission.
+    first.backpressure_at = 1;
+    mixed.finish(); mixed.verify();
+    REQUIRE(first.mte_ops.batches.size() >= 2u && first.mte_ops.batches[0] == std::vector<uint32_t>{0u});
+    REQUIRE(first.issued && first.mte_ops.max_pending == 2u);
+    REQUIRE(mixed.ranks[1]->adapters[0]->mte_ops.finishes); // mapped peer MTE, no self rows
+    for (const auto& rank : mixed.ranks) for (const auto& io : rank->adapters) {
+        REQUIRE(io->mte.idle());
+        for (const auto& batch : io->mte_ops.batches)
+            for (size_t i = 0; i < batch.size(); ++i) REQUIRE(batch[i] == (i % 3u));
+    }
+    World urma(3, 8, 1, 0, 1, 2);
+    urma.finish(); urma.verify();
+    REQUIRE(urma.ranks[1]->adapters[0]->issued && !urma.ranks[1]->adapters[0]->mte_ops.finishes);
+
+    for (bool stop_during_drain : {false, true}) {
+        World bad(1, 3, 1, 0, 1, 2);
+        auto& rank = *bad.ranks[0];
+        auto& io = *rank.adapters[0];
+        if (stop_during_drain) io.mte_ops.stop_on_finish = true;
+        else rank.blocks[0][1].return_id = kNone; // fail after submitting the first MTE row
+        for (uint32_t i = 0; i < 30u; ++i) bad.progress();
+        REQUIRE(io.mte.idle() && io.mte_ops.finishes == 1u && io.stopped());
+        REQUIRE(!io.private_load(0)); // no SendDone after a failed/stopped drain
+        REQUIRE(!io.load(rank.run.regions.block_free) && !io.load(rank.run.regions.c_end));
+        REQUIRE(io.writes == (stop_during_drain ? 3u : 1u));
+    }
+}
+
+static void test_stop_interval() {
+    for (uint32_t kind : {0u, 1u, 2u}) for (uint32_t after : {1u, 8u, 9u, 17u}) {
+        World world(1, 17, 1, 0, 1, 2);
+        auto& rank = *world.ranks[0];
+        auto& io = *rank.adapters[0];
+        io.stop_kind = kind;
+        io.stop_after_writes = after;
+        for (unsigned i = 0; i < 20; ++i) world.progress();
+        REQUIRE(io.writes == (kind ? std::min(17u, (after + 7u) / 8u * 8u) : after));
+        REQUIRE(io.stopped() && io.mte.idle() && !io.private_load(0));
+        REQUIRE(!io.load(rank.run.regions.block_free) && !io.load(rank.run.regions.c_end));
+        REQUIRE(!io.load(rank.run.regions.c_return_ctrl));
+    }
+    World resume(1, 17, 1, 0, 1, 2);
+    auto& io = *resume.ranks[0]->adapters[0];
+    io.backpressure_at = 3;
+    io.stop_kind = 2; io.stop_after_writes = 4;
+    for (unsigned i = 0; i < 20; ++i) resume.progress();
+    REQUIRE(io.row_batches == 2 && io.row_begin == 3 && io.row_end == 17);
+    REQUIRE(io.writes == 11 && !io.private_load(0));
+}
+
+static void test_push_resume() {
+    // Rank 1's first segment is entirely remote. The first attempt stalls
+    // before row zero, then the same task waits for a delayed completion.
+    World world(3, 3, 1, 0, 1, 2);
+    auto& rank = *world.ranks[1];
+    auto& io = *rank.adapters[0];
+    io.backpressure_at = 0;
+    for (uint32_t i = 0; i < 20 && !io.send_attempts; ++i) world.progress();
+    REQUIRE(rank.engines[0]->push.active && !io.submitted && !io.issued);
+    world.progress();
+    REQUIRE(io.submitted == 1 && io.peak_pending == 1 && io.issued && !io.retired);
+    for (unsigned retry = 0; retry < 3; ++retry) rank.engines[0]->step();
+    REQUIRE(io.submitted == 1 && !io.private_load(0) && io.row_batches == 2);
+    REQUIRE(!io.load(rank.run.regions.block_free));
+    world.finish(); world.verify();
+    REQUIRE(io.submitted == rank.blocks.size());
+
+    World tail(1, 1, 1, 0, 1, 6);
+    tail.finish(); tail.verify();
+    auto& empty = *tail.ranks[0]->adapters[1];
+    REQUIRE(!empty.writes && !empty.row_batches && empty.submitted == 1 && empty.private_load(1) == 1);
+}
+
+static void test_rotating_probes_and_retirement(bool fast_cq) {
+    // Keep the preferred slot blocked and expose only a slot beyond the first
+    // two lookahead windows. Split real routes to force ring reuse afterwards.
+    constexpr uint32_t slots = 20;
+    World world(2, 64, 1, 0, slots, 2);
+    auto& rank = *world.ranks[1];
+    std::vector<RowDesc> rows;
+    for (const auto& block : rank.blocks) rows.insert(rows.end(), block.begin(), block.end());
+    REQUIRE(rows.size() > slots);
+    rank.blocks.clear();
+    for (const auto& row : rows) rank.blocks.push_back({row});
+    rank.shared.assign(rows.size(), false);
+    auto& io = *rank.adapters[0];
+    auto& engine = *rank.engines[0];
+    io.queue_capacity = 32;
+    io.fast_cq = fast_cq;
+    world.hold_gdone = 1;
+    for (uint32_t step = 0; step < 2 * slots; ++step) world.progress();
+    REQUIRE(rank.published == slots && !io.issued);
+    io.store(rank.run.regions.g_done, 9, 1);
+    for (unsigned step = 0; step < 12; ++step) engine.step();
+    REQUIRE(io.submitted == 1 && io.bypassed == 1 && io.issued == 1);
+    REQUIRE(!io.private_load(9) && !io.load(rank.run.regions.block_free, 9));
+    for (unsigned s = 0; s < slots; ++s) io.store(rank.run.regions.g_done, s, 1);
+    for (unsigned step = 0; step < 8; ++step) engine.step();
+    REQUIRE(io.data_polls && !engine.data_done && !io.notifications);
+    if (fast_cq) {
+        REQUIRE(io.retired == slots && io.peak_pending == c::kPollEveryBlocks);
+        REQUIRE(io.data_polls == slots / c::kPollEveryBlocks);
+    } else {
+        REQUIRE(io.issued == c::kPendingBlocks && io.peak_pending == c::kPendingBlocks);
+        REQUIRE(!io.retired);
+        for (unsigned s = 0; s < slots; ++s)
+            REQUIRE(!io.private_load(s) && !io.load(rank.run.regions.block_free, s));
+    }
+    world.hold_gdone = kNone;
+    world.finish(); world.verify();
+    REQUIRE(io.submitted == rows.size() && io.writes == rows.size() && !engine.pending_count);
+}
+
+static void test_stop_and_notify() {
+    for (uint32_t n : {1u, 3u, 8u, 16u, 17u, 32u, 64u, 256u}) {
+        Rank rank({n, 0, n, 0, 0, 1, 1, 1024, 512, 1, 0}, 2, false, false);
+        const auto& r = rank.run;
+        c::StopSignals<CpuStopOps> signals(r);
+        auto inject = [&](const RegionEntry& region, uint32_t index) {
+            auto* word = signal_ptr(r.workspace_base, region, index);
+            *word = r.epoch + 1;
+            REQUIRE(!signals.full());
+            *word = r.epoch;
+            REQUIRE(signals.full() && any_abort_active<CpuStopOps>(r));
+            *word = 0;
+        };
+        inject(r.regions.local_stop, 0);
+        for (uint32_t i = 0; i < kNumPools; ++i) inject(r.regions.abort_slots, i);
+        for (uint32_t i = 0; i < n; ++i) inject(r.regions.peer_abort, i);
+    }
+    World world(8, 0, 1, 0, 1, 2);
+    auto& rank = *world.ranks[0];
+    auto& io = *rank.adapters[0];
+    io.stall_peer = 2;
+    world.progress();
+    REQUIRE(io.notifications == 2 && io.ready_flushes == 1 && rank.engines[0]->next_peer == 2);
+    REQUIRE(rank.engines[0]->all_data_done && !rank.engines[0]->notified);
+    world.finish(); world.verify();
+    REQUIRE(io.notifications == 8 && io.ready_flushes >= 2 && io.issued == io.retired);
+}
+
+static void test_cq_budget() {
+    struct Queue {
+        uint32_t available, retired = 0, attempts = 0;
+        bool can_poll() const { return true; }
+        bool poll_one() {
+            ++attempts;
+            if (retired == available) return false;
+            ++retired;
+            return true;
+        }
+    };
+    Queue data{11}, control{2};
+    REQUIRE(c::poll_completions(data) == 8);
+    REQUIRE(c::poll_completions(control) == 3);
+    REQUIRE(data.retired == 8 && data.attempts == 8);
+    REQUIRE(control.retired == 2 && control.attempts == 3);
+    c::poll_completions(data);
+    REQUIRE(data.retired == 11 && data.attempts == 12);
+    c::poll_completions(data);
+    REQUIRE(data.attempts == 13); // No retry on an unavailable CQE.
+}
+
+static void test_reduce_batches() {
+    // A low-numbered missing peer must not hide later ready peers from the
+    // observation bitmap. The last observed peer can have any rank.
+    {
+        World world(3, 1, 1, 0, 1, 2);
+        auto& rank = *world.ranks[0];
+        auto& io = *rank.adapters.back();
+        const auto& ready = rank.run.regions.c_return_ctrl;
+        io.store(ready, 1, rank.run.epoch);
+        io.store(ready, 2, rank.run.epoch);
+        REQUIRE(!rank.engines.back()->all_ready() && io.last_ready == 2);
+        io.store(ready, 0, rank.run.epoch);
+        REQUIRE(rank.engines.back()->all_ready() && io.last_ready == 0);
+        REQUIRE(rank.engines.back()->all_ready() && io.last_ready == 0);
+    }
+    for (uint32_t workers : {1u, 2u}) {
+        World world(1, 9, 1, 0, 1, workers);
+        world.hold_route = true;
+        auto& rank = *world.ranks[0];
+        auto& io = *rank.adapters.back();
+        for (unsigned i = 0; i < 20; ++i) world.progress();
+        REQUIRE(!io.outputs && io.load(rank.run.regions.c_return_ctrl) == rank.run.epoch);
+        world.hold_route = false;
+        for (unsigned expected = workers == 1u ? 4u : 8u; ; expected = std::min(9u, expected + 4u)) {
+            world.progress();
+            REQUIRE(io.outputs == expected);
+            REQUIRE(rank.engines.back()->reduced == (expected == 9u));
+            if (expected == 9u) break;
+        }
+        world.finish(); world.verify();
+    }
+    for (unsigned kind : {0u, 1u, 2u}) for (unsigned stop_after : {2u, 8u, 9u, 17u}) {
+        World world(1, 17, 1, 0, 1, 2);
+        auto& rank = *world.ranks[0];
+        auto& io = *rank.adapters.back();
+        io.stop_after_outputs = stop_after;
+        io.stop_kind = kind;
+        for (unsigned i = 0; i < 20; ++i) world.progress();
+        REQUIRE(io.stopped() && io.outputs == (kind ? std::min(17u, (stop_after + 7u) / 8u * 8u) : stop_after));
+        REQUIRE(!io.private_load(rank.engines.back()->p.reduce_done));
+        REQUIRE(!io.load(rank.run.regions.c_end));
+    }
+}
+
+static void test_mte_windows() {
+    for (unsigned mode : {0u, 1u, 2u, 3u}) {
+        World world(1, 13, 1, 0, 13, 2);
+        auto& rank = *world.ranks[0];
+        auto& io = *rank.adapters[0];
+        const auto rows = rank.blocks[0];
+        rank.blocks.clear();
+        for (const auto& row : rows) rank.blocks.push_back({row});
+        rank.shared.assign(rows.size(), false);
+        world.hold_gdone = 0;
+        for (unsigned i = 0; i < 20; ++i) world.progress();
+        REQUIRE(rank.published == 13 && !io.writes);
+        if (mode == 1) io.backpressure_at = 2;
+        if (mode == 2) io.stop_after_writes = 2;
+        if (mode == 3) {
+            io.store(rank.run.regions.g_done, 0, 1);
+            io.store(rank.run.regions.g_done, 1, 1);
+            world.progress();
+            REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::wait)] == 1);
+            REQUIRE(io.mte.idle() && io.private_load(0) == 1 && io.private_load(1) == 1);
+        }
+        world.hold_gdone = kNone;
+        world.progress();
+        REQUIRE(io.mte.idle());
+        if (mode == 2) {
+            REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::abort)] == 1);
+            REQUIRE(!io.private_load(0) && !io.load(rank.run.regions.block_free) && !io.notifications);
+            continue;
+        }
+        if (mode == 1) REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::pressure)] == 1);
+        world.finish(); world.verify();
+        REQUIRE(io.writes == 13);
+        if (!mode) {
+            REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::window)] == 3);
+            REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::tail)] == 1);
+        }
+    }
+}
+
+static void test_token_prefetch() {
+    for (unsigned mode : {0u, 1u, 2u, 3u}) {
+        World world(2, 19, 6, 0, 2, 4, mode == 2, mode == 3, 5120);
+        auto& rank = *world.ranks[0];
+        auto& io = *rank.adapters[2];
+        world.hold_ready = 1;
+        for (unsigned i = 0; i < 120; ++i) world.progress();
+        const bool pipeline = mode < 2 && c::ub_plan(rank.run.shape, false, false).q == 5120;
+#if DEEP_GEMM_COMBINE_R3
+        REQUIRE(rank.engines[2]->planned == (pipeline ? 10u : 0u));
+        REQUIRE(io.mask_reads == (pipeline ? 10u : 0u) && !io.plan_fences);
+#else
+        REQUIRE(rank.engines[2]->plans_ready == pipeline);
+        REQUIRE(io.mask_reads == (pipeline ? 2u : 0u));
+#endif
+        REQUIRE(!io.prefetches && !io.outputs);
+        if (mode == 1) io.stop_after_outputs = 1;
+        world.hold_ready = kNone;
+        if (mode == 1) {
+            for (unsigned i = 0; i < 20; ++i) world.progress();
+            REQUIRE(io.outputs == 1 && io.prefetches == (pipeline ? 2u : 0u));
+            REQUIRE(io.prefetched[0] == kNone && io.prefetched[1] == kNone);
+            REQUIRE(!io.load(rank.run.regions.c_end));
+        } else {
+            world.finish(); world.verify();
+            REQUIRE(io.outputs == 10 && io.prefetches == (pipeline ? 10u : 0u));
+            REQUIRE(io.max_prefetched == (pipeline ? 2u : 0u));
+            REQUIRE(io.mask_reads == 10u && io.map_reads == 50u);
+#if DEEP_GEMM_COMBINE_R3
+            REQUIRE(io.plan_fences == (pipeline ? 1u : 0u));
+#endif
+        }
+    }
+}
+
+#if DEEP_GEMM_COMBINE_R3
+static void test_route_planning() {
+    if (c::ub_plan(ShapeConfig{1, 0, 2, 0, 1, 1, 6, 5120, 512, 1, 0}, false, false).q != 5120) return;
+    // Hold the last notification. Release it immediately, halfway through
+    // an eight-token batch, or after exhausting the bounded plan cache.
+    for (uint32_t polls : {0u, 1u, c::kPlanCapacity / c::kPlansPerPoll + 2u}) {
+        const uint32_t tokens = polls > 1u ? c::kPlanCapacity + 5u : 13u;
+        World world(2, tokens, 6, 0, 4, 2, false, false, 5120);
+        auto& rank = *world.ranks[0];
+        auto& io = *rank.adapters.back();
+        auto& engine = *rank.engines.back();
+        world.hold_route = true;
+        world.hold_ready = 1;
+        const auto last_held = [&] {
+            return io.load(rank.run.regions.c_return_ctrl, 0) == rank.run.epoch &&
+                   world.packets.size() == 1u && world.packets.front().kind == 1u &&
+                   world.packets.front().source_rank == 1u && world.packets.front().ready_at <= world.tick;
+        };
+        for (unsigned i = 0; i < 20000u && !last_held(); ++i) world.progress();
+        REQUIRE(last_held() && !io.mask_reads && !io.map_reads && !io.prefetches);
+        world.hold_route = false;
+        const uint32_t cached = std::min(c::kPlanCapacity, polls * c::kPlansPerPoll);
+        for (uint32_t i = 0; i < polls; ++i) {
+            world.progress();
+            REQUIRE(engine.planned == std::min(c::kPlanCapacity, (i + 1u) * c::kPlansPerPoll));
+            REQUIRE(!io.prefetches && !io.outputs && !io.plan_fences);
+        }
+        world.hold_ready = kNone;
+        world.progress();
+        REQUIRE(io.outputs == c::kReduceTokensPerStep && engine.planned == cached);
+        world.finish(); world.verify();
+        REQUIRE(engine.plan_cursor == cached && io.plan_fences == (cached ? 1u : 0u));
+        REQUIRE(io.mask_reads == tokens && io.map_reads == tokens * 6u - (tokens + 1u) / 2u);
+    }
+
+    // The 8+8 split resolves 32 noncontiguous tokens per reducer before
+    // any data is ready. No additional mapping reads are needed at Reduce.
+    {
+        World world(1, 256, 6, 0, 4, 16, false, false, 5120);
+        auto& rank = *world.ranks[0];
+        world.hold_gdone = 0;
+        for (unsigned i = 0; i < 12; ++i) world.progress();
+        for (unsigned i = 8; i < 16; ++i) {
+            const auto& io = *rank.adapters[i];
+            REQUIRE(io.mask_reads == 32 && io.map_reads == 32 * (5u + i % 2u));
+            REQUIRE(!io.prefetches && !io.outputs);
+        }
+        world.hold_gdone = kNone;
+        world.finish(); world.verify();
+        for (unsigned i = 8; i < 16; ++i) {
+            const auto& io = *rank.adapters[i];
+            REQUIRE(io.mask_reads == 32 && io.map_reads == 32 * (5u + i % 2u));
+            REQUIRE(io.outputs == 32 && io.plan_fences == 1);
+        }
+    }
+
+    // Invalid mapping beyond the initial pair, or a peer abort between
+    // polls. Neither may lead to a Return read or a successful ReduceDone.
+    for (bool abort : {false, true}) {
+        World world(1, 12, 6, 0, 1, 2, false, false, 5120);
+        auto& rank = *world.ranks[0];
+        auto& io = *rank.adapters.back();
+        auto& engine = *rank.engines.back();
+        world.hold_gdone = 0;
+        if (!abort)
+            region_ptr<uint32_t>(rank.run.workspace_base, rank.run.regions.return_map)[6 * 5] = kNone;
+        world.progress();
+        REQUIRE(io.mask_reads == c::kPlansPerPoll);
+        if (abort) io.store(rank.run.regions.peer_abort, 0, rank.run.epoch);
+        world.progress();
+        REQUIRE(io.mask_reads == (abort ? c::kPlansPerPoll : 6u));
+        if (!abort) REQUIRE(engine.failed && rank.errors[1].code == static_cast<uint32_t>(ErrorCode::kInvalidParamOrRoute));
+        REQUIRE(!io.prefetches && !io.outputs && !io.private_load(engine.p.reduce_done));
+    }
+}
+
+#endif
+static void test_quiescent_send() {
+    for (uint32_t workers : {1u, 6u}) {
+        World world(1, 5, 3, 1, 3, workers);
+        world.hold_route = true;
+        auto& rank = *world.ranks[0];
+        const uint32_t senders = c::groups(workers).send;
+        auto quiet = [&] {
+            for (uint32_t i = 0; i < senders; ++i) {
+                const auto& e = *rank.engines[i];
+                if (!e.data_done || !e.notified || !e.releases_done) return false;
+            }
+            return true;
+        };
+        for (uint32_t i = 0; i < 100u && !quiet(); ++i) world.progress();
+        REQUIRE(quiet() && !world.done());
+        std::vector<uint64_t> slots, acknowledgements;
+        std::vector<uint32_t> services;
+        for (uint32_t i = 0; i < senders; ++i) {
+            slots.push_back(rank.adapters[i]->slot_reads);
+            acknowledgements.push_back(rank.adapters[i]->send_done_reads);
+            services.push_back(rank.adapters[i]->services);
+        }
+        for (uint32_t i = 0; i < 32u; ++i) world.progress();
+        for (uint32_t i = 0; i < senders; ++i) {
+            const auto& io = *rank.adapters[i];
+            REQUIRE(io.slot_reads == slots[i] && io.send_done_reads == acknowledgements[i]);
+            REQUIRE(io.services > services[i]);
+        }
+        world.hold_route = false;
+        world.finish(); world.verify(); // single-AIV Send must still advance Reduce
+        if (workers == 1u) REQUIRE(!rank.adapters[0]->mte_ops.finishes);
+    }
+
+    // DataDone/NotifyDone alone cannot retire a worker's Free coordinator.
+    World pending_free(1, 0, 1, 0, 1, 6);
+    auto& rank = *pending_free.ranks[0];
+    auto& engine = *rank.engines[0];
+    auto& io = *rank.adapters[0];
+    engine.data_done = engine.notified = true;
+    io.store(rank.run.regions.nblocks, 0, 1u);
+    io.store(rank.run.regions.g_done, 0, 1u);
+    for (uint32_t i = 0; i < engine.g.send; ++i)
+        io.private_store(engine.p.send_done(0, i, engine.g), 1u);
+    REQUIRE(engine.step() == c::Progress::pending);
+    REQUIRE(io.load(rank.run.regions.block_free) == 1u && engine.releases_done);
+    const uint64_t reads = io.slot_reads;
+    engine.step();
+    REQUIRE(io.slot_reads == reads);
+    io.store(rank.run.regions.local_stop, 0, rank.run.epoch);
+    io.store(rank.run.regions.d_end, 0, rank.run.epoch);
+    REQUIRE(engine.step() == c::Progress::stopped);
+    REQUIRE(!io.load(rank.run.regions.c_end)); // quiescent Send still handles Abort
+}
+
+struct ChannelMemOps {
+    static inline uint64_t loads = 0, descriptor_loads = 0, owner_loads = 0;
+    static inline uintptr_t table_begin = 0, table_end = 0;
+    static void reset(const RunConfig& run) {
+        loads = descriptor_loads = owner_loads = 0;
+        table_begin = static_cast<uintptr_t>(run.comm_channels_ptr);
+        table_end = table_begin + uint64_t{run.num_comm_channels} * sizeof(CommChannelDesc);
+    }
+    static uint32_t load32(const uint32_t* ptr) {
+        ++loads;
+        const auto address = reinterpret_cast<uintptr_t>(ptr);
+        if (address >= table_begin && address < table_end) {
+            ++descriptor_loads;
+            if ((address - table_begin) % sizeof(CommChannelDesc) == offsetof(CommChannelDesc, owner_pool))
+                ++owner_loads;
+        }
+        return *ptr;
+    }
+    static void store32(uint32_t* ptr, uint32_t value) { *ptr = value; }
+    static void barrier_ddr() {}
+};
+
+static void check_peer_channel_index(uint32_t ranks, uint32_t workers, uint32_t self) {
+    const auto g = c::groups(workers);
+    Rank rank({ranks, self, ranks, 0, 0, 1, 1, 1024, 512, 3, 0}, workers, false, false);
+    auto& run = rank.run;
+    const auto p = c::private_layout(run.shape.num_block_slots, workers, ranks);
+    REQUIRE(p.peer_channel_stride == (ranks * sizeof(c::PeerChannelIndex) + 127u) / 128u * 128u);
+    REQUIRE(p.peer_channel_stride % kRegionAlignBytes == 0);
+    REQUIRE(p.peer_channels >= p.tasks + uint64_t{run.shape.num_block_slots} * g.send * sizeof(c::SlotTask));
+    REQUIRE(p.bytes == p.peer_channels + g.send * p.peer_channel_stride);
+    std::vector<CommChannelDesc> channels;
+    for (uint32_t peer = 0; peer < ranks; ++peer) {
+        if (peer == self) continue;
+        for (uint32_t id = 0; id < g.send; ++id) {
+            CommChannelDesc ch{};
+            ch.owner_pool = static_cast<uint32_t>(PoolId::kC);
+            ch.owner_worker_id = id; ch.peer_rank = peer;
+            ch.direction = static_cast<uint32_t>(CommDirection::kCombineReturn);
+            ch.physical_sq_id = ch.physical_cq_id = id;
+            channels.push_back(ch);
+        }
+        CommChannelDesc control{};
+        control.owner_pool = static_cast<uint32_t>(PoolId::kC);
+        control.owner_worker_id = 0; control.peer_rank = peer;
+        control.direction = static_cast<uint32_t>(CommDirection::kAbortControl);
+        control.physical_sq_id = control.physical_cq_id = 100;
+        channels.push_back(control);
+        // Dispatch descriptors have otherwise matching keys and must be ignored.
+        auto dispatch = control;
+        dispatch.owner_pool = static_cast<uint32_t>(PoolId::kD);
+        channels.push_back(dispatch);
+    }
+    std::reverse(channels.begin(), channels.end());
+    run.comm_channels_ptr = reinterpret_cast<uintptr_t>(channels.data());
+    run.num_comm_channels = static_cast<uint32_t>(channels.size());
+    std::vector<std::unique_ptr<c::PeerChannels<ChannelMemOps>>> indices;
+    for (uint32_t id = 0; id < g.send; ++id)
+        indices.push_back(std::make_unique<c::PeerChannels<ChannelMemOps>>(run, id, p));
+
+    auto initialize_and_verify = [&](bool prepared = false) {
+        for (auto& index : indices) {
+            ChannelMemOps::reset(run);
+            index->initialize();
+            REQUIRE(ChannelMemOps::owner_loads == (prepared ? 0u : run.num_comm_channels));
+        }
+        // Initializing other workers must not overwrite an earlier worker's index.
+        for (uint32_t id = 0; id < g.send; ++id) for (uint32_t peer = 0; peer < ranks; ++peer) {
+            const auto* data = indices[id]->get(peer, false);
+            const auto* control = indices[id]->get(peer, true);
+            if (peer == self) { REQUIRE(!data && !control); continue; }
+            REQUIRE(data && data->owner_pool == static_cast<uint32_t>(PoolId::kC));
+            REQUIRE(data->owner_worker_id == id && data->peer_rank == peer);
+            REQUIRE(data->direction == static_cast<uint32_t>(CommDirection::kCombineReturn));
+            REQUIRE(data->physical_sq_id == id && data->physical_cq_id == id);
+            if (id == 0u) {
+                REQUIRE(control && control->owner_pool == static_cast<uint32_t>(PoolId::kC));
+                REQUIRE(control->owner_worker_id == 0u && control->peer_rank == peer);
+                REQUIRE(control->direction == static_cast<uint32_t>(CommDirection::kAbortControl));
+                REQUIRE(control->physical_sq_id == 100u && control->physical_cq_id == 100u);
+            } else REQUIRE(!control);
+        }
+    };
+    initialize_and_verify();
+    c::prepare_host_channels(run, reinterpret_cast<void*>(run.workspace_base));
+    initialize_and_verify(true);
+    ++run.epoch;
+    initialize_and_verify(); // An old Host stamp must fall back to a fresh scan.
+
+    // Data and RankReady share the data lookup; S0 abort uses the paired field.
+    // Repeated sends/retries perform one index read and no descriptor matching.
+    ChannelMemOps::reset(run);
+    constexpr uint32_t lookups = 1536;
+    for (uint32_t i = 0; i < lookups; ++i) {
+        const uint32_t peer = i % ranks == self ? 0u : i % ranks;
+        REQUIRE(indices[i % g.send]->get(peer, false));
+        REQUIRE(indices[0]->get(peer, true));
+    }
+    REQUIRE(ChannelMemOps::loads == 2u * lookups);
+    REQUIRE(ChannelMemOps::descriptor_loads == 0u);
+
+    c::PeerChannels<ChannelMemOps> reduce_only(run, g.send, p);
+    ChannelMemOps::reset(run);
+    reduce_only.initialize();
+    REQUIRE(!reduce_only.entries && ChannelMemOps::loads == 0u);
+
+    // The previous call has retired: rebuild for a reordered table in a new epoch.
+    run.epoch = 9;
+    c::initialize_host_workspace(run, reinterpret_cast<void*>(run.workspace_base));
+    std::reverse(channels.begin(), channels.end());
+    initialize_and_verify();
+}
+
+static void test_peer_channel_index() {
+    check_peer_channel_index(3, 6, 1);
+    check_peer_channel_index(64, 16, 7);
+    check_peer_channel_index(kMaxRanks, 16, kMaxRanks - 1u);
+    Rank local({1, 0, 1, 0, 0, 1, 1, 1024, 512, 1, 0}, 1, false, false);
+    const auto local_layout = c::private_layout(1, 1, 1);
+    c::PeerChannels<ChannelMemOps> single(local.run, 0, local_layout);
+    single.initialize();
+    REQUIRE(!single.get(0, false) && !single.get(0, true));
+}
+
+static void test_udma_guards() {
+    // Exercise the same dereference guards as Queue without the CANN headers.
+    struct Info { uint32_t qpNum; uint64_t sqPtr, scqPtr, memPtr; };
+    constexpr uint32_t limit = 128;
+    Info info{limit, 1, 2, 3};
+    REQUIRE(c::valid_udma_info(&info, limit - 1, limit));
+    REQUIRE(!c::valid_udma_info<Info>(nullptr, 0, limit));
+    REQUIRE(!c::valid_udma_info(&info, limit, limit));
+    for (auto count : {0u, limit + 1u, UINT32_MAX}) {
+        auto bad = info;
+        bad.qpNum = count;
+        REQUIRE(!c::valid_udma_info(&bad, 0, limit));
+    }
+    for (auto base : {&Info::sqPtr, &Info::scqPtr, &Info::memPtr}) {
+        auto bad = info;
+        bad.*base = 0;
+        REQUIRE(!c::valid_udma_info(&bad, 0, limit));
+    }
+
+    struct SQ { uint32_t depth; } sq{16384};
+    struct CQ {} cq;
+    const SQ* no_sq = nullptr;
+    const CQ* no_cq = nullptr;
+    REQUIRE(c::valid_queue_pair(&sq, &cq, sq.depth));
+    REQUIRE(!c::valid_queue_pair(no_sq, &cq, sq.depth));
+    REQUIRE(!c::valid_queue_pair(&sq, no_cq, sq.depth));
+    REQUIRE(!c::valid_queue_pair(&sq, &cq, sq.depth / 2u));
+    struct Remote { uint64_t eidAddr; } remote{0};
+    REQUIRE(!c::valid_remote_memory<Remote>(nullptr));
+    REQUIRE(!c::valid_remote_memory(&remote));
+    remote.eidAddr = 128;
+    REQUIRE(c::valid_remote_memory(&remote));
+}
+
+static void test_launch_validation() {
+    World world(3, 1, 3, 0, 1, 6);
+    auto run = world.ranks[0]->run;
+    run.wsf_l1 = run.wsf_l2 = 128u;
+    std::vector<CommChannelDesc> channels;
+    const auto g = c::groups(6);
+    for (uint32_t worker = 0; worker < g.send; ++worker)
+        for (uint32_t peer = 1; peer < 3; ++peer) {
+            CommChannelDesc ch{};
+            ch.owner_pool = static_cast<uint32_t>(PoolId::kC);
+            ch.backend = static_cast<uint32_t>(CommBackend::kTileXrUrma);
+            ch.direction = static_cast<uint32_t>(CommDirection::kCombineReturn);
+            ch.owner_worker_id = worker; ch.peer_rank = peer; ch.explicit_payload_base = 1;
+            ch.device_id = ch.domain_id = 0;
+            ch.physical_sq_id = ch.physical_cq_id = worker;
+            ch.queue_depth = 16384; ch.channel_handle = 128;
+            ch.local_reg_base = run.workspace_base; ch.local_reg_bytes = ch.local_src_bytes = run.workspace_bytes;
+            const auto& remote = world.ranks[peer]->run;
+            ch.remote_reg_base = remote.workspace_base; ch.remote_reg_bytes = remote.workspace_bytes;
+            ch.remote_active_offset = remote.regions.return_buf.offset;
+            ch.remote_active_bytes = remote.regions.return_buf.bytes;
+            ch.remote_ctrl_offset = remote.regions.c_return_ctrl.offset;
+            ch.remote_ctrl_bytes = remote.regions.c_return_ctrl.bytes;
+            channels.push_back(ch);
+        }
+    for (uint32_t peer = 1; peer < 3; ++peer) {
+        auto ch = channels[peer - 1u];
+        ch.direction = static_cast<uint32_t>(CommDirection::kAbortControl);
+        ch.physical_sq_id = ch.physical_cq_id = 100;
+        ch.remote_ctrl_offset = world.ranks[peer]->run.regions.peer_abort.offset;
+        ch.remote_ctrl_bytes = world.ranks[peer]->run.regions.peer_abort.bytes;
+        channels.push_back(ch);
+    }
+    run.comm_channels_ptr = reinterpret_cast<uintptr_t>(channels.data());
+    run.num_comm_channels = static_cast<uint32_t>(channels.size());
+    c::validate(run);
+    auto rejected = [&]() {
+        try { c::validate(run); } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    const auto original = channels[0];
+    --channels[0].remote_active_bytes; REQUIRE(rejected()); channels[0] = original;
+    channels[0].local_src_bytes = run.regions.z.offset; REQUIRE(rejected()); channels[0] = original;
+    channels[0].owner_worker_id = 1; REQUIRE(rejected()); channels[0] = original;
+    channels[0].physical_cq_id = 100; REQUIRE(rejected()); channels[0] = original;
+    channels[0].peer_rank = 0; REQUIRE(rejected()); channels[0] = original;
+    const auto private_bytes = run.regions.c_private_progress.bytes;
+    run.regions.c_private_progress.bytes = 128; REQUIRE(rejected());
+    run.regions.c_private_progress.bytes = private_bytes;
+    const auto ready_bytes = run.regions.plan_ready.bytes;
+    run.regions.plan_ready.bytes = 0; REQUIRE(rejected()); run.regions.plan_ready.bytes = ready_bytes;
+    c::validate(run);
+
+    const auto valid_channels = channels;
+    const size_t abort_index = g.send * (run.shape.num_ranks - 1u);
+    const size_t next_worker = run.shape.num_ranks - 1u;
+    auto check_channels = [&](const char* name, auto change, bool must_reject = true) {
+        change();
+        const bool actual = rejected();
+        std::copy(valid_channels.begin(), valid_channels.end(), channels.begin());
+        if (actual != must_reject) throw std::runtime_error(std::string("channel validation: ") + name);
+    };
+    for (size_t peer : {0u, 1u}) {
+        check_channels("data QP aliases disagree on SQ depth", [&] {
+            channels[peer].queue_depth /= 2u;
+        });
+        check_channels("abort QP aliases disagree on SQ depth", [&] {
+            channels[abort_index + peer].queue_depth /= 2u;
+        });
+    }
+    check_channels("MTE peer does not share SQ depth", [&] {
+        channels[1].backend = static_cast<uint32_t>(CommBackend::kMte);
+        channels[1].queue_depth = 0;
+    }, false);
+    check_channels("Ready overlaps Return", [&] {
+        channels[0].remote_ctrl_offset = channels[0].remote_active_offset;
+    });
+    check_channels("Ready partially overlaps Return tail", [&] {
+        channels[0].remote_ctrl_offset = channels[0].remote_active_offset +
+            channels[0].remote_active_bytes - kSignalStrideBytes;
+    });
+    check_channels("Ready overlaps PeerAbort", [&] {
+        channels[0].remote_ctrl_offset = channels[abort_index].remote_ctrl_offset;
+    });
+    check_channels("PeerAbort overlaps Return", [&] {
+        channels[abort_index].remote_ctrl_offset = channels[0].remote_active_offset;
+    });
+    check_channels("rebased PeerAbort overlaps Ready", [&] {
+        auto& abort = channels[abort_index];
+        const uint64_t shift = abort.remote_ctrl_offset;
+        abort.remote_reg_base += shift;
+        abort.remote_reg_bytes -= shift;
+        abort.remote_active_bytes = 0;
+        abort.remote_active_offset = 0;
+        abort.remote_ctrl_offset = channels[0].remote_ctrl_offset - shift;
+    });
+    check_channels("unaligned Ready", [&] { channels[0].remote_ctrl_offset += 4u; });
+    check_channels("unaligned PeerAbort", [&] { channels[abort_index].remote_ctrl_offset += 4u; });
+    check_channels("aligned offset but unaligned target", [&] {
+        channels[0].remote_reg_base += 4u;
+    });
+    check_channels("Ready array truncated after sender slot", [&] {
+        channels[0].remote_ctrl_bytes = 4u;
+    });
+    check_channels("PeerAbort array truncated after sender slot", [&] {
+        channels[abort_index].remote_ctrl_bytes = kSignalStrideBytes;
+    });
+    check_channels("Send workers disagree on Return", [&] {
+        channels[next_worker].remote_active_offset -= kSignalStrideBytes;
+    });
+    check_channels("Send workers disagree on Ready", [&] {
+        channels[next_worker].remote_ctrl_offset += kSignalStrideBytes;
+    });
+    check_channels("Send workers disagree on Return capacity", [&] {
+        channels[next_worker].remote_active_bytes += kSignalStrideBytes;
+        channels[next_worker].remote_ctrl_offset += kSignalStrideBytes;
+    });
+    check_channels("Send workers disagree on Ready capacity", [&] {
+        channels[next_worker].remote_ctrl_bytes += kSignalStrideBytes;
+    });
+    check_channels("remote registration address overflow", [&] {
+        channels[0].remote_reg_base = UINT64_MAX - kSignalStrideBytes;
+    });
+    check_channels("different registration bases with identical targets", [&] {
+        auto& ch = channels[next_worker];
+        ch.remote_reg_base += kSignalStrideBytes;
+        ch.remote_reg_bytes -= kSignalStrideBytes;
+        ch.remote_active_offset -= kSignalStrideBytes;
+        ch.remote_ctrl_offset -= kSignalStrideBytes;
+    }, false);
+    check_channels("Return and PeerAbort registered as separate slices", [&] {
+        for (auto& ch : channels) {
+            const bool abort = ch.direction == static_cast<uint32_t>(CommDirection::kAbortControl);
+            const uint64_t shift = abort ? ch.remote_ctrl_offset : ch.remote_active_offset;
+            ch.remote_reg_base += shift;
+            ch.remote_reg_bytes -= shift;
+            ch.remote_ctrl_offset -= shift;
+            if (abort) ch.remote_active_bytes = 0;
+            ch.remote_active_offset = 0;
+        }
+    }, false);
+    check_channels("equal numeric addresses on different peers", [&] {
+        const uint64_t base = channels[0].remote_reg_base;
+        for (auto& ch : channels) ch.remote_reg_base = base;
+    }, false);
+    check_channels("valid MTE control slots", [&] {
+        for (auto& ch : channels) ch.backend = static_cast<uint32_t>(CommBackend::kMte);
+    }, false);
+    check_channels("MTE Ready only covers scalar notification", [&] {
+        channels[0].backend = static_cast<uint32_t>(CommBackend::kMte);
+        channels[0].remote_ctrl_bytes = sizeof(uint32_t);
+    });
+}
+
+static void test_epoch_reuse_and_empty_routes() {
+    World world(3, 3, 3, 2, 1, 6);
+    for (uint32_t epoch : {7u, 9u, 7u}) {
+        for (auto& rank : world.ranks) {
+            rank->run.last_used_epoch = rank->run.epoch;
+            rank->run.epoch = epoch;
+            rank->published = 0;
+            rank->engines.clear(); rank->adapters.clear();
+            std::fill(rank->errors.begin(), rank->errors.end(), ErrorRecord{});
+            std::fill(rank->ready_at.begin(), rank->ready_at.end(), 0u);
+            zero_local_signals_host(reinterpret_cast<void*>(rank->run.workspace_base), rank->run.regions);
+            // Live controls are cleared only here, after the prior round drained.
+            c::initialize_host_workspace(rank->run, reinterpret_cast<void*>(rank->run.workspace_base));
+            for (uint32_t i = 0; i < world.workers; ++i) {
+                rank->adapters.push_back(std::make_unique<IO>(world, *rank, i));
+                rank->engines.push_back(std::make_unique<c::Engine<IO>>(*rank->adapters.back(), i, world.workers));
+            }
+        }
+        world.finish(); world.verify();
+    }
+    for (uint32_t shared : {0u, 2u}) {
+        World empty(1, 3, 3, shared, 1, 1);
+        auto& rank = *empty.ranks[0];
+        for (size_t i = rank.blocks.size(); i > 0; --i) if (!rank.shared[i - 1u]) {
+            rank.blocks.erase(rank.blocks.begin() + (i - 1u));
+            rank.shared.erase(rank.shared.begin() + (i - 1u));
+        }
+        for (uint32_t t = 0; t < rank.run.shape.num_tokens; ++t)
+            region_ptr<uint32_t>(rank.run.workspace_base, rank.run.regions.expect_mask)[t] = 0;
+        empty.finish(); empty.verify();
+    }
+    World order(1, 1, 3, 0, 1, 1, true);
+    auto& rank = *order.ranks[0];
+    rank.blocks.clear(); rank.shared.clear();
+    region_ptr<uint32_t>(rank.run.workspace_base, rank.run.regions.expect_mask)[0] = 7;
+    const float values[] = {16777216.f, 1.f, -16777216.f};
+    for (uint32_t p = 0; p < 3; ++p) {
+        region_ptr<uint32_t>(rank.run.workspace_base, rank.run.regions.return_map)[p] = 2u - p;
+        auto* data = region_ptr<uint16_t>(rank.run.workspace_base, rank.run.regions.return_buf) + (2u - p) * 1024u;
+        std::fill(data, data + 1024, narrow(values[p]));
+    }
+    order.finish();
+    REQUIRE(reinterpret_cast<float*>(rank.y.data())[0] == 0.f);
+    World rounding(1, 1, 2, 0, 1, 1, false, true);
+    auto& round_rank = *rounding.ranks[0];
+    round_rank.blocks.clear(); round_rank.shared.clear();
+    region_ptr<uint32_t>(round_rank.run.workspace_base, round_rank.run.regions.expect_mask)[0] = 3;
+    for (uint32_t p = 0; p < 2; ++p) {
+        region_ptr<uint32_t>(round_rank.run.workspace_base, round_rank.run.regions.return_map)[p] = p;
+        auto* data = region_ptr<uint16_t>(round_rank.run.workspace_base, round_rank.run.regions.return_buf) + p * 1024u;
+        for (uint32_t h = 0; h < 1024; ++h) data[h] = narrow(p == 0u ? 1.f : (h < 512u ? .009765625f : 0.f));
+    }
+    rounding.finish();
+    REQUIRE(reinterpret_cast<uint16_t*>(round_rank.y.data())[0] == narrow(1.f));
+}
+
+static void test_replay() {
+    for (uint32_t workers : {1u, 3u, 6u, 16u})
+        for (uint32_t slots : {1u, 3u}) {
+            World world(3, 5, 3, 2, slots, workers); world.route_late = true;
+            world.finish(); world.verify();
+        }
+    for (bool fp32 : {false, true}) for (bool rms : {false, true}) {
+        World world(1, 3, 32, 1, 1, 3, fp32, rms, 5120); world.finish(); world.verify();
+    }
+    World tails(3, 65, 3, 0, 1, 16); tails.finish(); tails.verify();
+    World default_map(3, 3, 6, 1, 1, 6);
+    for (auto& r : default_map.ranks) {
+        for (auto& block : r->blocks) for (auto& row : block) {
+            if (row.topk_pos == kNone) continue;
+            auto& src = default_map.ranks[row.src_rank]->run;
+            row.return_id = row.topk_pos * src.shape.num_max_tokens_per_rank + row.token;
+            region_ptr<uint32_t>(src.workspace_base, src.regions.return_map)[
+                uint64_t{row.token} * src.shape.num_topk + row.topk_pos] = row.return_id;
+        }
+    }
+    default_map.finish(); default_map.verify();
+    World empty(3, 0, 1, 0, 1, 1); empty.finish(); empty.verify();
+    World ep64(64, 1, 1, 0, 1, 16); ep64.finish(); ep64.verify();
+}
+
+static void test_completion_at_timeout_boundary() {
+    for (uint32_t workers : {1u, 3u, 16u}) {
+        World world(1, 0, 1, 0, 1, workers);
+        auto& rank = *world.ranks[0];
+        auto& io = *rank.adapters[0];
+        auto& coordinator = *rank.engines[0];
+        io.store(rank.run.regions.route_ready, 0, rank.run.epoch);
+        io.store(rank.run.regions.d_end, 0, rank.run.epoch);
+        bool finished = false;
+        for (uint32_t iteration = 0; iteration < 20u && !finished; ++iteration) {
+            for (uint32_t i = workers; i > 1u; --i) {
+                auto& observer = *rank.engines[i - 1u];
+                REQUIRE(observer.step() == c::Progress::pending);
+                // A retired worker may reach the deadline just before S0.
+                if (observer.reduced || (observer.notified && observer.releases_done)) {
+                    REQUIRE(observer.on_wait_timeout() == c::Progress::pending);
+                    REQUIRE(!rank.errors[i - 1u].epoch);
+                }
+            }
+            const auto result = coordinator.step();
+            if (io.load(rank.run.regions.c_end) != rank.run.epoch) continue;
+            // Emulate run() crossing its timeout boundary after this step.
+            // A completed step must bypass that pending-only failure path.
+            if (result == c::Progress::pending) coordinator.on_wait_timeout();
+            coordinator.step();
+            REQUIRE(!io.load(rank.run.regions.abort_slots, 4));
+            REQUIRE(!io.load(rank.run.regions.peer_abort, 0));
+            REQUIRE(!rank.errors[0].epoch);
+            REQUIRE(result == c::Progress::complete);
+            for (uint32_t i = 1; i < workers; ++i) {
+                // S0 has just published CEnd between pending and the timeout check.
+                REQUIRE(rank.engines[i]->on_wait_timeout() == c::Progress::complete);
+                REQUIRE(!rank.errors[i].epoch);
+                REQUIRE(rank.engines[i]->step() == c::Progress::complete);
+            }
+            finished = true;
+        }
+        REQUIRE(finished);
+    }
+
+    // A timeout before completion must still take the failure path.
+    World waiting(1, 1, 1, 0, 1, 1);
+    waiting.hold_gdone = 0;
+    waiting.progress();
+    auto& rank = *waiting.ranks[0];
+    REQUIRE(rank.engines[0]->on_wait_timeout() == c::Progress::pending);
+    REQUIRE(rank.engines[0]->step() == c::Progress::stopped);
+    REQUIRE(!rank.adapters[0]->load(rank.run.regions.c_end));
+    REQUIRE(rank.adapters[0]->load(rank.run.regions.abort_slots, 4) == rank.run.epoch);
+    REQUIRE(rank.adapters[0]->load(rank.run.regions.peer_abort, 0) == rank.run.epoch);
+
+    // Non-coordinators still own their deadlines until their work is complete.
+    World active(1, 1, 1, 0, 2, 6);
+    auto& busy = *active.ranks[0];
+    // Send 1 has notified its peers but still owns the final Free of slot 1.
+    busy.engines[1]->data_done = busy.engines[1]->notified = true;
+    for (uint32_t i : {1u, 5u}) {
+        REQUIRE(busy.engines[i]->on_wait_timeout() == c::Progress::pending);
+        REQUIRE(busy.errors[i].code == static_cast<uint32_t>(ErrorCode::kWaitTimeout));
+    }
+    busy.engines[0]->step();
+    REQUIRE(busy.adapters[0]->load(busy.run.regions.abort_slots, 4) == busy.run.epoch);
+    REQUIRE(!busy.adapters[0]->load(busy.run.regions.c_end));
+}
+
+static void test_waits_and_failures() {
+    World hold(3, 1, 1, 0, 1, 6); hold.hold_ready = 1;
+    for (uint32_t i = 0; i < 80; ++i) hold.progress();
+    REQUIRE(!hold.done());
+    for (const auto& r : hold.ranks) for (const auto& io : r->adapters) REQUIRE(!io->outputs);
+    hold.hold_ready = kNone; hold.finish(); hold.verify();
+
+    World gdone(1, 1, 1, 0, 1, 16); gdone.hold_gdone = 0;
+    for (uint32_t i = 0; i < 10; ++i) gdone.progress();
+    for (const auto& io : gdone.ranks[0]->adapters) REQUIRE(!io->writes);
+    REQUIRE(!*signal_ptr(gdone.ranks[0]->run.workspace_base, gdone.ranks[0]->run.regions.block_free));
+    gdone.hold_gdone = kNone; gdone.finish(); gdone.verify();
+
+    World bad(1, 1, 1, 0, 1, 3); bad.progress();
+    auto& r = bad.ranks[0]->run;
+    row_desc_ptr(r.workspace_base, r.regions, 0)->return_id = kNone;
+    for (uint32_t i = 0; i < 30; ++i) bad.progress();
+    REQUIRE(*signal_ptr(r.workspace_base, r.regions.abort_slots, 4) == r.epoch);
+    REQUIRE(!*signal_ptr(r.workspace_base, r.regions.block_free));
+    REQUIRE(!*signal_ptr(r.workspace_base, r.regions.c_end));
+    REQUIRE(error_slot_ptr(r.workspace_base, r.regions, PoolId::kC)->record.code ==
+        static_cast<uint32_t>(ErrorCode::kInvalidParamOrRoute));
+
+    World failure(3, 2, 1, 0, 1, 6); failure.fail_network = true;
+    for (uint32_t i = 0; i < 100; ++i) failure.progress();
+    for (const auto& rank : failure.ranks) {
+        REQUIRE(!*signal_ptr(rank->run.workspace_base, rank->run.regions.c_end));
+        REQUIRE(rank->adapters[0]->stopped());
+    }
+
+    World handoff(3, 1, 1, 0, 1, 6); handoff.hold_dend = true;
+    for (uint32_t i = 0; i < 30; ++i) handoff.progress();
+    auto& origin = *handoff.ranks[0];
+    origin.engines[1]->fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, 1, 0, 1);
+    REQUIRE(origin.engines[0]->step() == c::Progress::pending);
+    REQUIRE(origin.adapters[0]->stopped());
+    handoff.hold_dend = false;
+    for (uint32_t i = 0; i < 50; ++i) handoff.progress();
+    for (const auto& rank : handoff.ranks) {
+        REQUIRE(rank->adapters[0]->stopped());
+        REQUIRE(!*signal_ptr(rank->run.workspace_base, rank->run.regions.c_end));
+    }
+}
+
+int main() {
+    test_partition_and_capacity(); std::puts("PASS partition and UB capacity");
+    test_segment_mte(5120, 3); test_segment_mte(51200, 2); std::puts("PASS whole-row two and three-stage MTE, odd segments, reuse and empty drains");
+    test_mixed_mte_and_exit_paths(); std::puts("PASS mixed MTE/URMA rows, backpressure, invalid row and stop during drain");
+    test_stop_interval(); std::puts("PASS local/peer/pool stop cadence and unsent suffix after backpressure");
+    test_push_resume(); std::puts("PASS PushState resumes, CQ-only retry and empty owners");
+    test_rotating_probes_and_retirement(false);
+    test_rotating_probes_and_retirement(true);
+    std::puts("PASS lookahead, early and delayed CQ, pending capacity and slot reuse");
+    test_stop_and_notify(); std::puts("PASS all Stop words, non-aligned rank counts and Ready burst retry");
+    test_cq_budget(); std::puts("PASS bounded CQ progress and independent control budget");
+    test_reduce_batches(); std::puts("PASS Reduce readiness, 4 and 8 token batches, tails and stop");
+    test_mte_windows(); std::puts("PASS four-block MTE windows, partial tail, GDone stall, pressure and abort");
+    test_token_prefetch(); std::puts("PASS gated two-stage token prefetch, partial batch, stop and fallbacks");
+#if DEEP_GEMM_COMBINE_R3
+    test_route_planning(); std::puts("PASS bounded route planning, partial cache, spill, metadata gate and abort");
+#endif
+    test_quiescent_send(); std::puts("PASS quiescent Send, final Free coordination, single-AIV Reduce and Abort");
+    test_peer_channel_index(); std::puts("PASS per-Send peer indices, unified abort entry and constant-time lookup");
+    test_udma_guards(); std::puts("PASS UDMA metadata, SQ/CQ, depth and remote EID guards");
+    test_launch_validation(); std::puts("PASS C-specific registration, channel and workspace rejection checks");
+    test_replay(); std::puts("PASS public-v2 delayed transport replay, single AIV, tails, EP64 and precision");
+    test_completion_at_timeout_boundary(); std::puts("PASS CEnd completion at timeout boundary and observer exit");
+    test_waits_and_failures(); std::puts("PASS GDone/RankReady waits and abort propagation with failed data queues");
+    test_epoch_reuse_and_empty_routes(); std::puts("PASS epoch 7/9/7 reuse, empty/shared-only routes and FP32 TopK order");
+}

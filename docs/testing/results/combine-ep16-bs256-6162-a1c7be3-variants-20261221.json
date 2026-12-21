@@ -1,0 +1,1652 @@
+{
+  "kind": "Selected CrossZone numeric evidence; returned epoch maxima independently recomputed on Blue, not a raw rank CSV export",
+  "date_utc": "2026-12-21",
+  "status": "PASS",
+  "revision": "a1c7be3d7a24a87c08a838880aad4ff231809bf0",
+  "branch": "codex/megamoe-pooled-combine",
+  "case": {
+    "hosts": [
+      "7.248.102.61",
+      "7.248.102.62"
+    ],
+    "world": 16,
+    "tokens_per_rank": 256,
+    "global_tokens": 4096,
+    "hidden": 5120,
+    "topk": 6,
+    "dtype": "BF16",
+    "aivs": 16,
+    "send_aivs": 8,
+    "reduce_aivs": 8,
+    "shared": 0,
+    "rms": false,
+    "clock_align": 1,
+    "clock_align_mode": "each"
+  },
+  "environment": {
+    "device_model": "Ascend950DT",
+    "architecture": "aarch64",
+    "cann": "/usr/local/Ascend/cann-9.2.0",
+    "tilexr_prefix": "/home/cyj/combine32-compare/install",
+    "tilexr_library_sha256": "ce5567f8e3d117a7b443095f49a37917ebcc0450d4ceb094c0afed3b6619104b",
+    "tilexr_source_revision": null,
+    "dependencies_installed": false,
+    "archive_eol": "LF",
+    "corresponding_hashes_match_on_both_hosts": true
+  },
+  "metric": "Exact named Combine msprof Task Duration(us), per-epoch maximum over 16 ranks; nearest-rank P95, population standard deviation",
+  "profiler": {
+    "plain": "task-time=on ai-core=off aicpu=off",
+    "light": "task-time=on ai-core=on aic-metrics=PipeUtilization aicpu=off"
+  },
+  "snapshot": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf",
+  "run_name": "combine-6162-a1c7be3-clean-8862a41efb88",
+  "fastest": "v1",
+  "phases": {
+    "v0": {
+      "status": "PASS",
+      "label": "Baseline",
+      "flags": [
+        0,
+        0,
+        32
+      ],
+      "port": 29930,
+      "kernel": "pooled_combine_snapshot",
+      "iterations": 30,
+      "warmup": 10,
+      "measured": 20,
+      "checked_rank_rounds": 480,
+      "retained_rank_samples": 320,
+      "statistics": {
+        "samples": 20,
+        "min_us": 213.279,
+        "mean_us": 214.7295,
+        "median_us": 214.59,
+        "p95_us": 217.207,
+        "max_us": 217.667,
+        "stddev_us": 1.0998118248136806
+      },
+      "epoch_maxima_us": [
+        215.628,
+        215.175,
+        214.192,
+        217.667,
+        214.226,
+        214.999,
+        214.877,
+        214.657,
+        213.786,
+        215.169,
+        214.523,
+        214.901,
+        214.271,
+        213.279,
+        213.898,
+        217.207,
+        213.543,
+        213.729,
+        213.714,
+        215.149
+      ],
+      "accepted_attempt": 2,
+      "performance_valid": true,
+      "artifacts": {
+        "kernel_bytes": 125960,
+        "kernel_sha256": "f0c9110147a3e07471e87e66468e792e5475e5622ab28674c58a83a0252031f2",
+        "host_bytes": 147896,
+        "host_sha256": "cd2d42136faece9cb898c0cce3a3af7cc2d67bd21b93ccf9114fbeb2a9366480"
+      },
+      "build_dir": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/v0",
+      "rank_medians_us": {
+        "0": 211.875,
+        "1": 212.9125,
+        "2": 212.8405,
+        "3": 213.0505,
+        "4": 212.178,
+        "5": 211.992,
+        "6": 212.842,
+        "7": 212.91,
+        "8": 211.881,
+        "9": 213.0445,
+        "10": 211.79,
+        "11": 212.4615,
+        "12": 211.793,
+        "13": 212.499,
+        "14": 211.659,
+        "15": 211.694
+      },
+      "nodes": [
+        {
+          "host": "7.248.102.61",
+          "node_rank": 0,
+          "status": "PASS",
+          "exit_code": 0,
+          "passed_ranks": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "round_passes": 240,
+          "cleanup_errors": [],
+          "own_ranks_remaining": [],
+          "log_root": "/home/cyj/combine-6162-a1c7be3-clean-8862a41efb88/v0-attempt2-node0",
+          "run_root": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v0-a2-node0",
+          "report_path": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v0-a2-node0/node0.json",
+          "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v0-a2-node0/v0/node0-20261221T043003Z-vbbh3brg",
+          "monitor": {
+            "polls": 34,
+            "device_observations": 272,
+            "foreign_pid_count": 0,
+            "indeterminate_observations": 0,
+            "monitor_errors": [],
+            "owned_devices_observed": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "performance_valid": true,
+            "thread_stopped": true,
+            "max_poll_gap_seconds": 1.3241381929983618
+          }
+        },
+        {
+          "host": "7.248.102.62",
+          "node_rank": 1,
+          "status": "PASS",
+          "exit_code": 0,
+          "passed_ranks": [
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15
+          ],
+          "round_passes": 240,
+          "cleanup_errors": [],
+          "own_ranks_remaining": [],
+          "log_root": "/home/cyj/combine-6162-a1c7be3-clean-8862a41efb88/v0-attempt2-node1",
+          "run_root": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v0-a2-node1",
+          "report_path": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v0-a2-node1/node1.json",
+          "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v0-a2-node1/v0/node1-20261221T043003Z-6w7bd2ts",
+          "monitor": {
+            "polls": 34,
+            "device_observations": 272,
+            "foreign_pid_count": 0,
+            "indeterminate_observations": 0,
+            "monitor_errors": [],
+            "owned_devices_observed": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "performance_valid": true,
+            "thread_stopped": true,
+            "max_poll_gap_seconds": 1.2990828399779275
+          }
+        }
+      ],
+      "clock_alignment": {
+        "enabled": 1,
+        "mode": "each",
+        "calibrations_per_rank": 20,
+        "model_count": 320,
+        "calibration_epochs_checked": [
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30
+        ],
+        "error_halfwidth_us": {
+          "samples": 320,
+          "min": 0.0,
+          "max": 3.104,
+          "mean": 1.616821875,
+          "median": 1.312,
+          "p95": 2.836
+        },
+        "release_skew_max_us": 0.001
+      },
+      "change_pct_vs_v0": {
+        "median_us": 0.0,
+        "mean_us": 0.0,
+        "p95_us": 0.0
+      },
+      "p50_speedup_vs_v0": 1.0
+    },
+    "v1": {
+      "status": "PASS",
+      "label": "R3 only",
+      "flags": [
+        1,
+        0,
+        32
+      ],
+      "port": 29931,
+      "kernel": "pooled_combine_snapshot",
+      "iterations": 30,
+      "warmup": 10,
+      "measured": 20,
+      "checked_rank_rounds": 480,
+      "retained_rank_samples": 320,
+      "statistics": {
+        "samples": 20,
+        "min_us": 193.844,
+        "mean_us": 195.41735,
+        "median_us": 195.05200000000002,
+        "p95_us": 197.159,
+        "max_us": 197.663,
+        "stddev_us": 0.9793609791593711
+      },
+      "epoch_maxima_us": [
+        197.663,
+        197.159,
+        194.933,
+        193.844,
+        194.549,
+        195.054,
+        194.745,
+        195.122,
+        196.548,
+        194.275,
+        195.404,
+        196.403,
+        194.921,
+        195.05,
+        194.956,
+        194.98,
+        195.002,
+        196.949,
+        195.159,
+        195.631
+      ],
+      "accepted_attempt": 1,
+      "performance_valid": true,
+      "artifacts": {
+        "kernel_bytes": 125992,
+        "kernel_sha256": "7c9213b6f9fc135ca089b92fcdfcaab693c6135fa6669366ecb3c9f30087937d",
+        "host_bytes": 147896,
+        "host_sha256": "ca02b1dca89ecf2b86b9933f8d84242a75f2c02088547f658e9b3b0980bdd0b6"
+      },
+      "build_dir": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/v1",
+      "rank_medians_us": {
+        "0": 193.663,
+        "1": 193.8065,
+        "2": 192.34,
+        "3": 193.34,
+        "4": 192.867,
+        "5": 193.08,
+        "6": 192.359,
+        "7": 192.4175,
+        "8": 192.2075,
+        "9": 192.991,
+        "10": 192.752,
+        "11": 193.1185,
+        "12": 193.2645,
+        "13": 193.3205,
+        "14": 192.747,
+        "15": 192.4555
+      },
+      "nodes": [
+        {
+          "host": "7.248.102.61",
+          "node_rank": 0,
+          "status": "PASS",
+          "exit_code": 0,
+          "passed_ranks": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "round_passes": 240,
+          "cleanup_errors": [],
+          "own_ranks_remaining": [],
+          "log_root": "/home/cyj/combine-6162-a1c7be3-clean-8862a41efb88/v1-attempt1-node0",
+          "run_root": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v1-a1-node0",
+          "report_path": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v1-a1-node0/node0.json",
+          "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v1-a1-node0/v1/node0-20261221T043044Z-0us3_y6f",
+          "monitor": {
+            "polls": 26,
+            "device_observations": 208,
+            "foreign_pid_count": 0,
+            "indeterminate_observations": 0,
+            "monitor_errors": [],
+            "owned_devices_observed": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "performance_valid": true,
+            "thread_stopped": true,
+            "max_poll_gap_seconds": 1.3210371999884956
+          }
+        },
+        {
+          "host": "7.248.102.62",
+          "node_rank": 1,
+          "status": "PASS",
+          "exit_code": 0,
+          "passed_ranks": [
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15
+          ],
+          "round_passes": 240,
+          "cleanup_errors": [],
+          "own_ranks_remaining": [],
+          "log_root": "/home/cyj/combine-6162-a1c7be3-clean-8862a41efb88/v1-attempt1-node1",
+          "run_root": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v1-a1-node1",
+          "report_path": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v1-a1-node1/node1.json",
+          "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v1-a1-node1/v1/node1-20261221T043044Z-ngr8xn8l",
+          "monitor": {
+            "polls": 27,
+            "device_observations": 216,
+            "foreign_pid_count": 0,
+            "indeterminate_observations": 0,
+            "monitor_errors": [],
+            "owned_devices_observed": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "performance_valid": true,
+            "thread_stopped": true,
+            "max_poll_gap_seconds": 1.3033651410369202
+          }
+        }
+      ],
+      "clock_alignment": {
+        "enabled": 1,
+        "mode": "each",
+        "calibrations_per_rank": 20,
+        "model_count": 320,
+        "calibration_epochs_checked": [
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30
+        ],
+        "error_halfwidth_us": {
+          "samples": 320,
+          "min": 0.0,
+          "max": 3.105,
+          "mean": 1.565565625,
+          "median": 1.3125,
+          "p95": 2.822
+        },
+        "release_skew_max_us": 0.001
+      },
+      "change_pct_vs_v0": {
+        "median_us": -9.10480451092781,
+        "mean_us": -8.993710691823898,
+        "p95_us": -9.22990511355527
+      },
+      "p50_speedup_vs_v0": 1.1001681602854623
+    },
+    "v2": {
+      "status": "PASS",
+      "label": "M2 only",
+      "flags": [
+        0,
+        1,
+        32
+      ],
+      "port": 29932,
+      "kernel": "pooled_combine_snapshot",
+      "iterations": 30,
+      "warmup": 10,
+      "measured": 20,
+      "checked_rank_rounds": 480,
+      "retained_rank_samples": 320,
+      "statistics": {
+        "samples": 20,
+        "min_us": 212.343,
+        "mean_us": 213.5392,
+        "median_us": 213.1455,
+        "p95_us": 216.001,
+        "max_us": 216.067,
+        "stddev_us": 1.1650095106907963
+      },
+      "epoch_maxima_us": [
+        212.825,
+        212.822,
+        213.419,
+        215.979,
+        213.12,
+        216.001,
+        213.171,
+        212.702,
+        214.233,
+        212.508,
+        212.345,
+        213.831,
+        216.067,
+        212.744,
+        213.822,
+        212.557,
+        213.87,
+        213.532,
+        212.343,
+        212.893
+      ],
+      "accepted_attempt": 1,
+      "performance_valid": true,
+      "artifacts": {
+        "kernel_bytes": 125960,
+        "kernel_sha256": "819861ddb182d06f718686a90c5b7e03e65df54250768a32c71a42b29cc2fd45",
+        "host_bytes": 147896,
+        "host_sha256": "615e9297b022fbe6fa826865079bfc562e90fd63ee6b4d215a0cfdd49e0ae95e"
+      },
+      "build_dir": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/v2",
+      "rank_medians_us": {
+        "0": 210.0445,
+        "1": 210.3395,
+        "2": 211.725,
+        "3": 211.956,
+        "4": 210.413,
+        "5": 211.0245,
+        "6": 210.7265,
+        "7": 211.2245,
+        "8": 210.899,
+        "9": 211.268,
+        "10": 211.868,
+        "11": 212.0015,
+        "12": 211.2675,
+        "13": 211.287,
+        "14": 210.0205,
+        "15": 210.9855
+      },
+      "nodes": [
+        {
+          "host": "7.248.102.61",
+          "node_rank": 0,
+          "status": "PASS",
+          "exit_code": 0,
+          "passed_ranks": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "round_passes": 240,
+          "cleanup_errors": [],
+          "own_ranks_remaining": [],
+          "log_root": "/home/cyj/combine-6162-a1c7be3-clean-8862a41efb88/v2-attempt1-node0",
+          "run_root": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v2-a1-node0",
+          "report_path": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v2-a1-node0/node0.json",
+          "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v2-a1-node0/v2/node0-20261221T043117Z-ei44ye_y",
+          "monitor": {
+            "polls": 24,
+            "device_observations": 192,
+            "foreign_pid_count": 0,
+            "indeterminate_observations": 0,
+            "monitor_errors": [],
+            "owned_devices_observed": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "performance_valid": true,
+            "thread_stopped": true,
+            "max_poll_gap_seconds": 1.2788008869974874
+          }
+        },
+        {
+          "host": "7.248.102.62",
+          "node_rank": 1,
+          "status": "PASS",
+          "exit_code": 0,
+          "passed_ranks": [
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15
+          ],
+          "round_passes": 240,
+          "cleanup_errors": [],
+          "own_ranks_remaining": [],
+          "log_root": "/home/cyj/combine-6162-a1c7be3-clean-8862a41efb88/v2-attempt1-node1",
+          "run_root": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v2-a1-node1",
+          "report_path": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v2-a1-node1/node1.json",
+          "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v2-a1-node1/v2/node1-20261221T043117Z-9b7x3qky",
+          "monitor": {
+            "polls": 25,
+            "device_observations": 200,
+            "foreign_pid_count": 0,
+            "indeterminate_observations": 0,
+            "monitor_errors": [],
+            "owned_devices_observed": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "performance_valid": true,
+            "thread_stopped": true,
+            "max_poll_gap_seconds": 1.215236076968722
+          }
+        }
+      ],
+      "clock_alignment": {
+        "enabled": 1,
+        "mode": "each",
+        "calibrations_per_rank": 20,
+        "model_count": 320,
+        "calibration_epochs_checked": [
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30
+        ],
+        "error_halfwidth_us": {
+          "samples": 320,
+          "min": 0.0,
+          "max": 3.109,
+          "mean": 1.51634375,
+          "median": 1.311,
+          "p95": 2.828
+        },
+        "release_skew_max_us": 0.001
+      },
+      "change_pct_vs_v0": {
+        "median_us": -0.6731441353278411,
+        "mean_us": -0.5543253255840486,
+        "p95_us": -0.5552307246083132
+      },
+      "p50_speedup_vs_v0": 1.0067770607401987
+    },
+    "v3": {
+      "status": "PASS",
+      "label": "WQE64 only",
+      "flags": [
+        0,
+        0,
+        64
+      ],
+      "port": 29933,
+      "kernel": "pooled_combine_snapshot",
+      "iterations": 30,
+      "warmup": 10,
+      "measured": 20,
+      "checked_rank_rounds": 480,
+      "retained_rank_samples": 320,
+      "statistics": {
+        "samples": 20,
+        "min_us": 219.01,
+        "mean_us": 221.47975,
+        "median_us": 221.5285,
+        "p95_us": 223.959,
+        "max_us": 224.225,
+        "stddev_us": 1.5581403619379108
+      },
+      "epoch_maxima_us": [
+        220.866,
+        220.025,
+        220.233,
+        223.358,
+        221.776,
+        222.822,
+        219.179,
+        220.556,
+        222.461,
+        220.037,
+        221.448,
+        222.524,
+        221.609,
+        222.604,
+        223.12,
+        219.962,
+        219.01,
+        219.821,
+        224.225,
+        223.959
+      ],
+      "accepted_attempt": 1,
+      "performance_valid": true,
+      "artifacts": {
+        "kernel_bytes": 125960,
+        "kernel_sha256": "697c978f885025e2bcf95f181f556e8af516048014f9947327ba10880352a2a7",
+        "host_bytes": 147896,
+        "host_sha256": "571362331f8be913d6288bfc0575a402f8c841d43556cbfbb0a2d5fd022d391e"
+      },
+      "build_dir": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/v3",
+      "rank_medians_us": {
+        "0": 218.0655,
+        "1": 218.4395,
+        "2": 218.726,
+        "3": 219.069,
+        "4": 218.42,
+        "5": 218.4535,
+        "6": 218.945,
+        "7": 218.5295,
+        "8": 219.047,
+        "9": 219.686,
+        "10": 219.3315,
+        "11": 219.0465,
+        "12": 219.538,
+        "13": 219.411,
+        "14": 219.3835,
+        "15": 220.145
+      },
+      "nodes": [
+        {
+          "host": "7.248.102.61",
+          "node_rank": 0,
+          "status": "PASS",
+          "exit_code": 0,
+          "passed_ranks": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "round_passes": 240,
+          "cleanup_errors": [],
+          "own_ranks_remaining": [],
+          "log_root": "/home/cyj/combine-6162-a1c7be3-clean-8862a41efb88/v3-attempt1-node0",
+          "run_root": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v3-a1-node0",
+          "report_path": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v3-a1-node0/node0.json",
+          "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v3-a1-node0/v3/node0-20261221T043148Z-up77c145",
+          "monitor": {
+            "polls": 27,
+            "device_observations": 216,
+            "foreign_pid_count": 0,
+            "indeterminate_observations": 0,
+            "monitor_errors": [],
+            "owned_devices_observed": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "performance_valid": true,
+            "thread_stopped": true,
+            "max_poll_gap_seconds": 1.2382797879981808
+          }
+        },
+        {
+          "host": "7.248.102.62",
+          "node_rank": 1,
+          "status": "PASS",
+          "exit_code": 0,
+          "passed_ranks": [
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15
+          ],
+          "round_passes": 240,
+          "cleanup_errors": [],
+          "own_ranks_remaining": [],
+          "log_root": "/home/cyj/combine-6162-a1c7be3-clean-8862a41efb88/v3-attempt1-node1",
+          "run_root": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v3-a1-node1",
+          "report_path": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v3-a1-node1/node1.json",
+          "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a1c7be3-clean-8862a41efb88-v3-a1-node1/v3/node1-20261221T043148Z-e0ch6hbn",
+          "monitor": {
+            "polls": 27,
+            "device_observations": 216,
+            "foreign_pid_count": 0,
+            "indeterminate_observations": 0,
+            "monitor_errors": [],
+            "owned_devices_observed": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "performance_valid": true,
+            "thread_stopped": true,
+            "max_poll_gap_seconds": 1.2143694049445912
+          }
+        }
+      ],
+      "clock_alignment": {
+        "enabled": 1,
+        "mode": "each",
+        "calibrations_per_rank": 20,
+        "model_count": 320,
+        "calibration_epochs_checked": [
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30
+        ],
+        "error_halfwidth_us": {
+          "samples": 320,
+          "min": 0.0,
+          "max": 2.845,
+          "mean": 1.513015625,
+          "median": 1.311,
+          "p95": 2.818
+        },
+        "release_skew_max_us": 0.001
+      },
+      "change_pct_vs_v0": {
+        "median_us": 3.2333752737778942,
+        "mean_us": 3.143606258106124,
+        "p95_us": 3.108555433296356
+      },
+      "p50_speedup_vs_v0": 0.9686789735857915
+    }
+  },
+  "source_receipts": {
+    "prepare": {
+      "task_id": "combine-6162-a1c7be3-variants-prepare-20261221",
+      "iteration": 1,
+      "event_id": "green-75752c15a79c47eab03645d826f905f3",
+      "script_revision": "90044c883b112bf0ae8de9f1c4102d0aab6221be",
+      "entry": "combine_a1c7be3_variants_prepare.py",
+      "npu_launched": false
+    },
+    "accepted_plain": {
+      "task_id": "combine-6162-a1c7be3-variants-clean-profile-20261221",
+      "iteration": 1,
+      "event_id": "green-7fca85d863ff431e99652bc31e0f4ac2",
+      "script_revision": "20891cb197383e719de2d045f9a0caccc35c147c",
+      "entry": "combine_a1c7be3_variants_clean.py",
+      "npu_launched": true,
+      "native_summary_cli_matched_independent_computation": true
+    },
+    "light": {
+      "task_id": "combine-6162-a1c7be3-v1-light-20261221",
+      "iteration": 1,
+      "event_id": "green-6566532b5f544a089ff728c5e70cc783",
+      "script_revision": "e1133cb3de1d4b5491eaf2eeb1518604ada37772",
+      "entry": "combine_a1c7be3_fastest_light.py",
+      "npu_launched": true
+    }
+  },
+  "discarded": [
+    {
+      "run_name": "combine-6162-a1c7be3-variants-bc89a357de99",
+      "performance_valid": false,
+      "reason": "USER_REPORTED_PROCESS_CONFLICT",
+      "scope": "Entire initial unmonitored batch excluded; native correctness had passed",
+      "task_id": "combine-6162-a1c7be3-variants-profile-20261221",
+      "iteration": 1,
+      "event_id": "green-6d0fc882457d48ce80f6f849f0be15a4",
+      "script_revision": "4a3448ba43888309dabeebc9df8f6139481fc826"
+    },
+    {
+      "run_name": "combine-6162-a1c7be3-clean-8862a41efb88",
+      "variant": "v0",
+      "attempt": 1,
+      "performance_valid": false,
+      "correctness_status": "PASS",
+      "reason": "ADDITIONAL_NPU_PIDS_OBSERVED",
+      "foreign_pid_counts": [
+        8,
+        8
+      ],
+      "polls_per_host": [
+        42,
+        42
+      ],
+      "indeterminate_observations": [
+        0,
+        0
+      ],
+      "own_ranks_remaining": [],
+      "log_roots": [
+        "/home/cyj/combine-6162-a1c7be3-clean-8862a41efb88/v0-attempt1-node0",
+        "/home/cyj/combine-6162-a1c7be3-clean-8862a41efb88/v0-attempt1-node1"
+      ]
+    },
+    {
+      "run_name": "combine-6162-a1c7be3-clean-8862a41efb88-light",
+      "variant": "v1",
+      "reason": "ADDITIONAL_NPU_PIDS_OBSERVED",
+      "attempt": 1,
+      "performance_valid": false,
+      "correctness_status": "PASS",
+      "foreign_pid_counts": [
+        16,
+        16
+      ],
+      "polls_per_host": [
+        46,
+        46
+      ],
+      "indeterminate_observations": [
+        0,
+        0
+      ],
+      "log_roots": [
+        "/home/cyj/combine-6162-a1c7be3-clean-8862a41efb88-light-attempt1/light-node0",
+        "/home/cyj/combine-6162-a1c7be3-clean-8862a41efb88-light-attempt1/light-node1"
+      ]
+    }
+  ],
+  "monitoring": {
+    "accepted_device_observations": 1792,
+    "nominal_interval_seconds": 1,
+    "accepted_max_poll_gap_seconds": 1.3241381929983618,
+    "scope": "All sixteen devices idle before each accepted attempt; periodic proc-mem observation while running; own PIDs classified by ancestry. No exclusive reservation and no visibility between samples.",
+    "accepted_device_observations_with_light": 2568
+  },
+  "checks": {
+    "accepted_plain_rank_rounds": 1920,
+    "accepted_plain_formal_rank_samples": 1280,
+    "accepted_plain_clock_models": 1280,
+    "returned_epoch_maxima_recomputed": 90,
+    "all_accepted_ranks_passed": true,
+    "all_accepted_launcher_exit_codes_zero": true,
+    "accepted_light_rank_rounds": 208,
+    "accepted_light_formal_rank_samples": 160,
+    "accepted_light_clock_models": 160
+  },
+  "green_files": [
+    "combine-6162-a1c7be3-variants-prepared.json",
+    "combine-6162-a1c7be3-variants-clean-summary.json",
+    "combine-6162-a1c7be3-excluded-runs.json",
+    "combine-6162-a1c7be3-fastest-light-summary.json"
+  ],
+  "limitations": [
+    "One accepted ordered window per variant, not randomized/interleaved A/B or a repeated stability study.",
+    "Only standalone V0/R3/M2/WQE64 switches; combinations were not tested.",
+    "Clock tasks and calibration/deadline waits are excluded; per-epoch maximum is not collective wall time.",
+    "Clock entry/release quantities are corrected-model estimates, not independent physical synchronization guarantees.",
+    "PID sampling does not establish exclusive resource reservation or absence of short jobs between samples.",
+    "Light and plain use different binaries and profiler settings; their gap is not isolated observer overhead.",
+    "C-only Mock Dispatch/GMM fixture; no concurrent GMM, dynamic refill, other Shapes, Shared/RMS or injected failure-path NPU coverage."
+  ],
+  "light": {
+    "status": "PASS",
+    "performance_valid": true,
+    "revision": "a1c7be3d7a24a87c08a838880aad4ff231809bf0",
+    "winner": "v1",
+    "flags": [
+      1,
+      0,
+      32
+    ],
+    "plain_run_name": "combine-6162-a1c7be3-clean-8862a41efb88",
+    "run_name": "combine-6162-a1c7be3-clean-8862a41efb88-light",
+    "accepted_attempt": 2,
+    "kernel": "pooled_combine_snapshot_light",
+    "build_dir": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/v1_light",
+    "port": 29934,
+    "iterations": 13,
+    "warmup": 3,
+    "measured": 10,
+    "clock_align": 1,
+    "clock_align_mode": "each",
+    "statistics": {
+      "samples": 10,
+      "min_us": 196.034,
+      "mean_us": 197.6018,
+      "median_us": 197.4255,
+      "p95_us": 199.664,
+      "max_us": 199.664,
+      "stddev_us": 1.0558430565192922
+    },
+    "epoch_maxima_us": [
+      198.832,
+      197.346,
+      197.159,
+      196.384,
+      198.074,
+      196.034,
+      197.505,
+      198.192,
+      196.828,
+      199.664
+    ],
+    "rank_medians_us": {
+      "0": 194.0635,
+      "1": 195.0945,
+      "2": 194.9975,
+      "3": 195.178,
+      "4": 195.45,
+      "5": 195.7655,
+      "6": 195.555,
+      "7": 195.0995,
+      "8": 193.499,
+      "9": 195.343,
+      "10": 195.749,
+      "11": 194.7375,
+      "12": 195.595,
+      "13": 195.4135,
+      "14": 193.4725,
+      "15": 195.3255
+    },
+    "critical_rank": 5,
+    "critical_rank_definition": "Largest rank median in the light run, not the critical rank of each epoch",
+    "clock_alignment": {
+      "enabled": 1,
+      "mode": "each",
+      "calibrations_per_rank": 10,
+      "model_count": 160,
+      "calibration_epochs_checked": [
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13
+      ],
+      "error_halfwidth_us": {
+        "samples": 160,
+        "min": 0.0,
+        "mean": 1.6738375,
+        "median": 1.319,
+        "p95": 2.83,
+        "max": 3.093
+      },
+      "release_skew_us": {
+        "samples": 10,
+        "min": 0.001,
+        "mean": 0.001,
+        "median": 0.001,
+        "p95": 0.001,
+        "max": 0.001
+      }
+    },
+    "entry_skew_summary_us": {
+      "samples": 10,
+      "min": 0.076,
+      "mean": 0.1006,
+      "median": 0.09,
+      "p95": 0.162,
+      "max": 0.162
+    },
+    "native_start_records_matched": 10,
+    "clock_ticks_per_us": 1000,
+    "trace_record_bytes": 128,
+    "output_bytes_per_rank_epoch": 2048,
+    "checked_trace_records": 3328,
+    "retained_trace_records": 2560,
+    "checked_rank_rounds": 208,
+    "retained_rank_samples": 160,
+    "artifacts": {
+      "kernel_bytes": 126560,
+      "kernel_sha256": "338227bc6a7266ec17158ee059612b057fe847f84d412224a87d1721af1e5924",
+      "host_bytes": 148688,
+      "host_sha256": "786069827aa77d40096f5da9c2a3a1d0cd0faeeb8dc35024ffa22976ba899193"
+    },
+    "critical_rank_stage_us": {
+      "initialize": {
+        "min": 4.619,
+        "mean": 9.69673125,
+        "median": 9.5485,
+        "p95": 15.039,
+        "max": 15.232,
+        "samples": 160
+      },
+      "send_data": {
+        "min": 123.004,
+        "mean": 126.31075,
+        "median": 126.098,
+        "p95": 129.375,
+        "max": 130.44,
+        "samples": 80
+      },
+      "send_notify": {
+        "min": 11.646,
+        "mean": 15.05825,
+        "median": 15.2525,
+        "p95": 18.545,
+        "max": 19.74,
+        "samples": 80
+      },
+      "send_tail": {
+        "min": 32.701,
+        "mean": 37.618225,
+        "median": 37.634,
+        "p95": 40.952,
+        "max": 43.022,
+        "samples": 80
+      },
+      "reduce_ready_gate": {
+        "min": 151.096,
+        "mean": 152.3687,
+        "median": 152.433,
+        "p95": 153.303,
+        "max": 153.611,
+        "samples": 80
+      },
+      "reduce_active": {
+        "min": 25.805,
+        "mean": 26.609125,
+        "median": 26.539,
+        "p95": 27.287,
+        "max": 27.464,
+        "samples": 80
+      },
+      "reduce_tail": {
+        "min": 7.783,
+        "mean": 10.052775,
+        "median": 10.2105,
+        "p95": 12.091,
+        "max": 12.327,
+        "samples": 80
+      }
+    },
+    "stage_scope": "Rank 5, ten formal epochs: 160 correlated initialization AIV records, 80 per Send or Reduce role. Intervals across workers overlap.",
+    "stage_tick_intervals": {
+      "initialize": [
+        "entry",
+        "initialized"
+      ],
+      "send_data": [
+        "initialized",
+        "data_done"
+      ],
+      "send_notify": [
+        "data_done",
+        "notify_done"
+      ],
+      "send_tail": [
+        "notify_done",
+        "exit"
+      ],
+      "reduce_ready_gate": [
+        "initialized",
+        "first_reduce"
+      ],
+      "reduce_active": [
+        "first_reduce",
+        "reduce_done"
+      ],
+      "reduce_tail": [
+        "reduce_done",
+        "exit"
+      ]
+    },
+    "representative": {
+      "rank": 5,
+      "epoch": 11,
+      "task_duration_us": 195.706,
+      "origin": "Earliest rank-local AIV entry, not msprof task start",
+      "lanes": [
+        {
+          "worker": 0,
+          "send_rows": 192,
+          "reduce_tokens": 0,
+          "points_us": [
+            0,
+            14.961,
+            22.967,
+            145.305,
+            160.801,
+            null,
+            null,
+            193.482,
+            193.502
+          ]
+        },
+        {
+          "worker": 1,
+          "send_rows": 192,
+          "reduce_tokens": 0,
+          "points_us": [
+            0.182,
+            14.621,
+            19.699,
+            140.254,
+            156.198,
+            null,
+            null,
+            null,
+            193.95
+          ]
+        },
+        {
+          "worker": 2,
+          "send_rows": 192,
+          "reduce_tokens": 0,
+          "points_us": [
+            0.114,
+            14.58,
+            19.553,
+            142.277,
+            157.633,
+            null,
+            null,
+            null,
+            194.097
+          ]
+        },
+        {
+          "worker": 3,
+          "send_rows": 192,
+          "reduce_tokens": 0,
+          "points_us": [
+            0.228,
+            15.267,
+            19.587,
+            139.481,
+            157.381,
+            null,
+            null,
+            null,
+            194.04
+          ]
+        },
+        {
+          "worker": 4,
+          "send_rows": 192,
+          "reduce_tokens": 0,
+          "points_us": [
+            0.141,
+            14.418,
+            19.724,
+            141.529,
+            156.748,
+            null,
+            null,
+            null,
+            194.271
+          ]
+        },
+        {
+          "worker": 5,
+          "send_rows": 192,
+          "reduce_tokens": 0,
+          "points_us": [
+            0.062,
+            15.064,
+            19.509,
+            140.103,
+            155.504,
+            null,
+            null,
+            null,
+            193.914
+          ]
+        },
+        {
+          "worker": 6,
+          "send_rows": 192,
+          "reduce_tokens": 0,
+          "points_us": [
+            0.194,
+            14.917,
+            19.219,
+            141.001,
+            156.627,
+            null,
+            null,
+            null,
+            194.509
+          ]
+        },
+        {
+          "worker": 7,
+          "send_rows": 192,
+          "reduce_tokens": 0,
+          "points_us": [
+            0.087,
+            14.216,
+            19.376,
+            138.801,
+            158.541,
+            null,
+            null,
+            null,
+            194.355
+          ]
+        },
+        {
+          "worker": 8,
+          "send_rows": 0,
+          "reduce_tokens": 32,
+          "points_us": [
+            0.013,
+            4.737,
+            null,
+            null,
+            null,
+            158.226,
+            184.485,
+            null,
+            193.971
+          ]
+        },
+        {
+          "worker": 9,
+          "send_rows": 0,
+          "reduce_tokens": 32,
+          "points_us": [
+            0.013,
+            4.698,
+            null,
+            null,
+            null,
+            157.885,
+            184.2,
+            null,
+            193.843
+          ]
+        },
+        {
+          "worker": 10,
+          "send_rows": 0,
+          "reduce_tokens": 32,
+          "points_us": [
+            0.014,
+            4.888,
+            null,
+            null,
+            null,
+            158.1,
+            185.258,
+            null,
+            193.936
+          ]
+        },
+        {
+          "worker": 11,
+          "send_rows": 0,
+          "reduce_tokens": 32,
+          "points_us": [
+            0.014,
+            4.663,
+            null,
+            null,
+            null,
+            158.274,
+            185.663,
+            null,
+            194.12
+          ]
+        },
+        {
+          "worker": 12,
+          "send_rows": 0,
+          "reduce_tokens": 32,
+          "points_us": [
+            0.012,
+            4.8,
+            null,
+            null,
+            null,
+            158.183,
+            185.315,
+            null,
+            193.904
+          ]
+        },
+        {
+          "worker": 13,
+          "send_rows": 0,
+          "reduce_tokens": 32,
+          "points_us": [
+            0.012,
+            4.839,
+            null,
+            null,
+            null,
+            157.981,
+            184.599,
+            null,
+            193.869
+          ]
+        },
+        {
+          "worker": 14,
+          "send_rows": 0,
+          "reduce_tokens": 32,
+          "points_us": [
+            0.014,
+            4.766,
+            null,
+            null,
+            null,
+            158.147,
+            185.168,
+            null,
+            194.472
+          ]
+        },
+        {
+          "worker": 15,
+          "send_rows": 0,
+          "reduce_tokens": 32,
+          "points_us": [
+            0.014,
+            4.921,
+            null,
+            null,
+            null,
+            157.786,
+            184.699,
+            null,
+            194.167
+          ]
+        }
+      ]
+    },
+    "span_to_msprof_ratios": {
+      "0": 0.9940275392566151,
+      "1": 0.9937083026537751,
+      "2": 0.9937442898693211,
+      "3": 0.9941790540593137,
+      "4": 0.9942004104698983,
+      "5": 0.9940254116969048,
+      "6": 0.9939446810775872,
+      "7": 0.9938271451466905,
+      "8": 0.9936866143684446,
+      "9": 0.9939406291547837,
+      "10": 0.9939969423627419,
+      "11": 0.9941318291133121,
+      "12": 0.9936581040923929,
+      "13": 0.9942935148841643,
+      "14": 0.9938881539759028,
+      "15": 0.9942962615451647
+    },
+    "pipeline_means": {
+      "Task Duration(us)": 195.4562,
+      "aiv_mte2_ratio": 0.1596,
+      "aiv_mte2_time(us)": 31.152,
+      "aiv_mte3_ratio": 0.1859,
+      "aiv_mte3_time(us)": 36.2762,
+      "aiv_scalar_ratio": 0.9304,
+      "aiv_scalar_time(us)": 181.5623,
+      "aiv_time(us)": 195.143,
+      "aiv_total_cycles": 5132826.9,
+      "aiv_vec_ratio": 0.0446,
+      "aiv_vec_time(us)": 8.7043,
+      "cube_utilization(%)": 0.0
+    },
+    "pipeline_scope": "Rank 5 means over ten formal named tasks; pipeline activities overlap and scalar activity includes polling.",
+    "source_receipt": {
+      "task_id": "combine-6162-a1c7be3-v1-light-20261221",
+      "iteration": 1,
+      "event_id": "green-6566532b5f544a089ff728c5e70cc783",
+      "script_revision": "e1133cb3de1d4b5491eaf2eeb1518604ada37772",
+      "entry": "combine_a1c7be3_fastest_light.py",
+      "npu_launched": true
+    },
+    "nodes": [
+      {
+        "host": "7.248.102.61",
+        "node_rank": 0,
+        "status": "PASS",
+        "correctness_status": "PASS",
+        "exit_code": 0,
+        "log_root": "/home/cyj/combine-6162-a1c7be3-clean-8862a41efb88-light-attempt2/light-node0",
+        "run_root": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/node0-z949qz4_",
+        "report_path": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/node0-z949qz4_/node0.json",
+        "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/node0-z949qz4_/v1/node0-20261221T043414Z-tbkk0qgm",
+        "passed_ranks": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "round_passes": 104,
+        "cleanup_errors": [],
+        "own_ranks_remaining": [],
+        "monitor": {
+          "polls": 48,
+          "device_observations": 384,
+          "foreign_pid_count": 0,
+          "indeterminate_observations": 0,
+          "monitor_errors": [],
+          "owned_devices_observed": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "performance_valid": true,
+          "thread_stopped": true,
+          "max_poll_gap_seconds": 1.2886390740022762
+        }
+      },
+      {
+        "host": "7.248.102.62",
+        "node_rank": 1,
+        "status": "PASS",
+        "correctness_status": "PASS",
+        "exit_code": 0,
+        "log_root": "/home/cyj/combine-6162-a1c7be3-clean-8862a41efb88-light-attempt2/light-node1",
+        "run_root": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/node1-cz1cv9h1",
+        "report_path": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/node1-cz1cv9h1/node1.json",
+        "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-a1c7be3d7a24-6162-variants-lf/.build/pooled_combine/variants/node1-cz1cv9h1/v1/node1-20261221T043413Z-djtvi1sc",
+        "passed_ranks": [
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15
+        ],
+        "round_passes": 104,
+        "cleanup_errors": [],
+        "own_ranks_remaining": [],
+        "monitor": {
+          "polls": 49,
+          "device_observations": 392,
+          "foreign_pid_count": 0,
+          "indeterminate_observations": 0,
+          "monitor_errors": [],
+          "owned_devices_observed": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "performance_valid": true,
+          "thread_stopped": true,
+          "max_poll_gap_seconds": 1.2944202149519697
+        }
+      }
+    ],
+    "aligned_slow_epochs": [
+      {
+        "epoch": 13,
+        "critical_rank": 2,
+        "critical_duration_us": 199.664,
+        "entry_skew_us": 0.084,
+        "critical_entry_delay_us": 0.084,
+        "first_rank": 11,
+        "last_rank": 2
+      },
+      {
+        "epoch": 4,
+        "critical_rank": 7,
+        "critical_duration_us": 198.832,
+        "entry_skew_us": 0.09,
+        "critical_entry_delay_us": 0.083,
+        "first_rank": 15,
+        "last_rank": 0
+      },
+      {
+        "epoch": 11,
+        "critical_rank": 12,
+        "critical_duration_us": 198.192,
+        "entry_skew_us": 0.09,
+        "critical_entry_delay_us": 0.024,
+        "first_rank": 10,
+        "last_rank": 5
+      }
+    ],
+    "scope": "Stage timestamps and row/token coverage; no per-call timers, CQ/Stop attribution or Ready-source observations.",
+    "discarded_attempt": {
+      "attempt": 1,
+      "performance_valid": false,
+      "correctness_status": "PASS",
+      "foreign_pid_counts": [
+        16,
+        16
+      ],
+      "polls_per_host": [
+        46,
+        46
+      ],
+      "indeterminate_observations": [
+        0,
+        0
+      ],
+      "log_roots": [
+        "/home/cyj/combine-6162-a1c7be3-clean-8862a41efb88-light-attempt1/light-node0",
+        "/home/cyj/combine-6162-a1c7be3-clean-8862a41efb88-light-attempt1/light-node1"
+      ]
+    },
+    "light_minus_plain_us": {
+      "median_us": 2.3734999999999786,
+      "mean_us": 2.1844499999999982,
+      "p95_us": 2.5049999999999955
+    },
+    "light_minus_plain_pct": {
+      "median_us": 1.2168549925148042,
+      "mean_us": 1.1178383086251076,
+      "p95_us": 1.2705481362758064
+    }
+  }
+}

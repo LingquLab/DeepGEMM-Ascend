@@ -1,0 +1,1339 @@
+{
+  "evidence": {
+    "date_utc": "2026-12-20",
+    "status": "PASS",
+    "kind": "Selected numeric evidence returned by CrossZone; not raw profiler export",
+    "task_id": "combine-pod3-072162a-profile-20261220",
+    "iteration": 1,
+    "event_id": "green-1515c0b5cc82474c825c9a536d854204",
+    "revision": "072162acc8091eacebc7081e7332d9e5f0fbdb29",
+    "script_revision": "d236b1b7ea9c3fa1876e4f1a514b3440c41eb04b",
+    "entry": "combine_pod3_072162a_wait_profile.py",
+    "prepare_task_id": "combine-pod3-072162a-prepare-20261220",
+    "prepare_script_revision": "402f457352b5bb72933ea9979ba4546b67f65724"
+  },
+  "case": {
+    "hosts": [
+      "7.248.102.59",
+      "7.248.102.61"
+    ],
+    "world": 16,
+    "tokens_per_rank": 256,
+    "hidden": 5120,
+    "topk": 6,
+    "dtype": "BF16",
+    "aivs": 16,
+    "send_aivs": 8,
+    "reduce_aivs": 8,
+    "shared": 0,
+    "rms": false,
+    "cross_host": "URMA Z direct",
+    "same_host": "MTE"
+  },
+  "deployment": {
+    "source_on_each_host": "/home/cyj/DeepGEMM-Ascend-combine-072162acc809-pod3-lf",
+    "archive_eol": "LF",
+    "cann_root": "/usr/local/Ascend/cann-9.2.0",
+    "device_model": "Ascend950DT",
+    "dependencies_installed": false,
+    "selected_from_pod3_hosts": [
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64
+    ],
+    "all_hosts_busy_at_selection": false,
+    "selection_utc": "2026-12-20T08:28:08.549007+00:00",
+    "per_phase_idle_gate_passed": true,
+    "selection_was_idle": true
+  },
+  "artifacts": {
+    "baseline": {
+      "kernel_bytes": 61192,
+      "kernel_sha256": "347993271a2e9c91b891b8f59409af193c806d008c2bc90fd72e973d8aaa10ac",
+      "host_bytes": 82040,
+      "host_sha256": "8e4b6e662e9d595d2954f00be916f9c5a50958cb365ea137b15fb5ee7907d4d5"
+    },
+    "trace": {
+      "kernel_bytes": 74368,
+      "kernel_sha256": "f00c8e7e2ca9154c5df71159593842b0f0c5cd8b638cee335f2d0e3accf8487c",
+      "host_bytes": 148576,
+      "host_sha256": "a935b074a4fce6b44ffb284941d4f88bdc9afdeb1f6707771f24ed657d953007"
+    },
+    "tilexr_library_sha256": "ce5567f8e3d117a7b443095f49a37917ebcc0450d4ceb094c0afed3b6619104b",
+    "corresponding_hashes_match_on_both_hosts": true
+  },
+  "checked_rank_rounds": {
+    "correctness": 32,
+    "baseline": 960,
+    "trace": 208
+  },
+  "all_launchers_exit_code": 0,
+  "cleanup_errors": [],
+  "owned_native_pids_remaining": [],
+  "log_root_on_each_host": "/home/cyj/combine-pod3-072162a-bs256-profile-aad584a91946",
+  "green_summary": "combine-pod3-072162a-performance-summary.json",
+  "bootstrap": {
+    "master": "7.248.102.59",
+    "domain": 0,
+    "ports": {
+      "correctness": 29872,
+      "baseline": 29873,
+      "trace": 29874
+    }
+  },
+  "metric": "msprof named kernel Task Duration(us); maximum over 16 ranks at each iteration; nearest-rank P95",
+  "baseline": {
+    "warmup": 10,
+    "statistics": {
+      "samples": 50,
+      "min_us": 428.396,
+      "mean_us": 569.99078,
+      "median_us": 463.7125,
+      "p95_us": 982.058,
+      "max_us": 2538.889,
+      "stddev_us": 318.4965674812393
+    },
+    "rank_medians_us": [
+      365.6535,
+      462.059,
+      459.7575,
+      454.458,
+      444.6785,
+      433.998,
+      422.525,
+      419.0345,
+      406.3885,
+      384.2455,
+      393.976,
+      390.87,
+      383.051,
+      375.7415,
+      368.164,
+      357.374
+    ],
+    "profiler": "task-time=on ai-core=off aicpu=off",
+    "rank_with_largest_median": 1
+  },
+  "trace": {
+    "warmup": 3,
+    "statistics": {
+      "samples": 10,
+      "min_us": 463.993,
+      "mean_us": 476.6743,
+      "median_us": 471.934,
+      "p95_us": 528.016,
+      "max_us": 528.016,
+      "stddev_us": 17.84146493452821
+    },
+    "record_bytes": 384,
+    "detail_names": [
+      "peer_init_ticks",
+      "stop_poll_ticks",
+      "local_stop_ticks",
+      "row_metadata_ticks",
+      "slot_scan_ticks",
+      "task_load_store_ticks",
+      "stop_poll_count",
+      "local_stop_count",
+      "row_batches",
+      "slot_scan_count",
+      "task_load_count",
+      "task_store_count",
+      "cq_poll_count",
+      "cq_retired_count",
+      "last_rank_ready_tick",
+      "last_ready_rank"
+    ],
+    "rank_medians_us": [
+      389.011,
+      469.041,
+      470.9685,
+      464.4245,
+      455.8365,
+      447.0895,
+      441.2775,
+      442.197,
+      414.221,
+      406.699,
+      405.5015,
+      386.5205,
+      389.337,
+      375.045,
+      366.8185,
+      375.1775
+    ],
+    "profiler": "task-time=on ai-core=on aic-metrics=PipeUtilization aicpu=off",
+    "checked_aiv_records": 3328,
+    "retained_aiv_records": 2560,
+    "system_ticks_per_us": 1000,
+    "per_rank_median_span_to_msprof_ratio_range": [
+      0.9894228290320662,
+      0.9920593756218161
+    ],
+    "rank_with_largest_median": 2,
+    "rank2_stage_us": {
+      "initialize": {
+        "mean": 74.67425,
+        "median": 73.8305,
+        "p95": 86.183
+      },
+      "send_data": {
+        "mean": 194.5807,
+        "median": 193.4485,
+        "p95": 200.087
+      },
+      "send_notify": {
+        "mean": 33.3976625,
+        "median": 33.834,
+        "p95": 42.597
+      },
+      "send_tail": {
+        "mean": 158.3924625,
+        "median": 157.8605,
+        "p95": 184.556
+      },
+      "reduce_ready_gate": {
+        "mean": 332.3411875,
+        "median": 332.5415,
+        "p95": 359.512
+      },
+      "reduce_active": {
+        "mean": 52.2800625,
+        "median": 52.4575,
+        "p95": 53.597
+      },
+      "reduce_tail": {
+        "mean": 11.6591375,
+        "median": 12.333,
+        "p95": 13.043
+      },
+      "send_submit_calls": {
+        "mean": 30.514825,
+        "median": 30.4885,
+        "p95": 30.823
+      },
+      "queue_service_calls": {
+        "mean": 4.1019625,
+        "median": 4.1005,
+        "p95": 4.49
+      },
+      "mte_drain_calls": {
+        "mean": 25.5160875,
+        "median": 25.209,
+        "p95": 27.337
+      },
+      "reduce_calls": {
+        "mean": 4.437325,
+        "median": 4.433,
+        "p95": 4.484
+      },
+      "send_unattributed": {
+        "mean": 134.447825,
+        "median": 133.534,
+        "p95": 139.924
+      }
+    },
+    "stage_samples": "80 role-specific AIV records; initialize uses 160 records; all drawn from 10 epochs",
+    "rank2_detail_us": {
+      "peer_init_send": {
+        "mean": 9.48155,
+        "median": 9.5105,
+        "p95": 10.105,
+        "samples": 80
+      },
+      "peer_init_reduce": {
+        "mean": 0.1919625,
+        "median": 0.192,
+        "p95": 0.209,
+        "samples": 80
+      },
+      "stop_poll": {
+        "mean": 84.227775,
+        "median": 83.6905,
+        "p95": 87.074,
+        "samples": 80
+      },
+      "local_stop": {
+        "mean": 1.831275,
+        "median": 1.831,
+        "p95": 1.838,
+        "samples": 80
+      },
+      "row_metadata": {
+        "mean": 10.9611375,
+        "median": 11.0165,
+        "p95": 11.76,
+        "samples": 80
+      },
+      "slot_scan": {
+        "mean": 146.987,
+        "median": 145.4625,
+        "p95": 151.721,
+        "samples": 80
+      },
+      "task_load_store": {
+        "mean": 0,
+        "median": 0,
+        "p95": 0,
+        "samples": 80
+      }
+    },
+    "rank2_detail_counts": {
+      "cq_poll_count": {
+        "mean": 7,
+        "median": 7,
+        "p95": 7,
+        "samples": 80
+      },
+      "cq_retired_count": {
+        "mean": 6,
+        "median": 6,
+        "p95": 6,
+        "samples": 80
+      },
+      "local_stop_count": {
+        "mean": 168,
+        "median": 168,
+        "p95": 168,
+        "samples": 80
+      },
+      "row_batches": {
+        "mean": 12,
+        "median": 12,
+        "p95": 12,
+        "samples": 80
+      },
+      "slot_scan_count": {
+        "mean": 12,
+        "median": 12,
+        "p95": 12,
+        "samples": 80
+      },
+      "stop_poll_count": {
+        "mean": 41.2375,
+        "median": 41,
+        "p95": 42,
+        "samples": 80
+      },
+      "task_load_count": {
+        "mean": 0,
+        "median": 0,
+        "p95": 0,
+        "samples": 80
+      },
+      "task_store_count": {
+        "mean": 0,
+        "median": 0,
+        "p95": 0,
+        "samples": 80
+      }
+    },
+    "rank2_ready_to_first_reduce_us": {
+      "mean": 3.5225875,
+      "median": 3.5235,
+      "p95": 3.806,
+      "samples": 80
+    },
+    "rank2_last_ready_observation_counts": {
+      "0": 8,
+      "14": 72
+    },
+    "rank2_send_leaf_mean_us": {
+      "Full Stop / Abort poll": 84.227775,
+      "MTE drain": 25.5160875,
+      "Send submission": 30.514825,
+      "Row metadata": 10.9611375,
+      "Queue service": 4.1019625,
+      "LocalStop": 1.831275,
+      "SlotTask load/store": 0.0,
+      "Other / observer overhead": 37.4276375
+    },
+    "rank2_pipeline_means": {
+      "task_duration_us": 471.1078,
+      "aiv_time_us": 470.84,
+      "aiv_total_cycles": 12393136.8,
+      "aiv_scalar_ratio": 0.9582,
+      "aiv_mte2_ratio": 0.0718,
+      "aiv_mte3_ratio": 0.0647,
+      "aiv_vec_ratio": 0.0185,
+      "aiv_scalar_time_us": 451.1818,
+      "aiv_mte2_time_us": 33.8349,
+      "aiv_mte3_time_us": 30.4581,
+      "aiv_vec_time_us": 8.7108
+    },
+    "representative": {
+      "rank": 2,
+      "epoch": 4,
+      "task_duration_us": 470.338,
+      "point_order": [
+        "entry",
+        "initialized",
+        "first_send",
+        "data_done",
+        "notify_done",
+        "first_reduce",
+        "reduce_done",
+        "c_end",
+        "exit"
+      ],
+      "point_unit": "us relative to earliest AIV entry on this rank in this epoch",
+      "work_order": [
+        "send_submit",
+        "queue_service",
+        "mte_drain",
+        "reduce_call"
+      ],
+      "work_unit": "us cumulative scalar call duration",
+      "lanes": [
+        {
+          "worker": 0,
+          "points_us": [
+            0.112,
+            86.939,
+            97.638,
+            286.446,
+            312.636,
+            null,
+            null,
+            463.846,
+            463.865
+          ],
+          "work_us": [
+            30.631,
+            4.141,
+            25.199,
+            0
+          ],
+          "last_rank_ready_us": null,
+          "last_ready_rank": null,
+          "ready_submit_us": {
+            "0": 290.392,
+            "8": 298.047
+          },
+          "progress_stamp_us": {
+            "last_data_wqe": 235.2,
+            "last_data_cqe": 275.855,
+            "last_ack": 283.534
+          }
+        },
+        {
+          "worker": 1,
+          "points_us": [
+            0.286,
+            86.007,
+            92.192,
+            280.022,
+            309.294,
+            null,
+            null,
+            null,
+            464.147
+          ],
+          "work_us": [
+            30.482,
+            4.264,
+            24.965,
+            0
+          ],
+          "last_rank_ready_us": null,
+          "last_ready_rank": null,
+          "ready_submit_us": {
+            "1": 292.257,
+            "9": 298.085
+          },
+          "progress_stamp_us": {
+            "last_data_wqe": 230.743,
+            "last_data_cqe": 267.926,
+            "last_ack": 274.13
+          }
+        },
+        {
+          "worker": 2,
+          "points_us": [
+            0.208,
+            86.391,
+            92.502,
+            277.96,
+            308.064,
+            null,
+            null,
+            null,
+            464.596
+          ],
+          "work_us": [
+            30.503,
+            4.229,
+            24.597,
+            0
+          ],
+          "last_rank_ready_us": null,
+          "last_ready_rank": null,
+          "ready_submit_us": {
+            "2": 290.262,
+            "10": 296.571
+          },
+          "progress_stamp_us": {
+            "last_data_wqe": 231.214,
+            "last_data_cqe": 268.411,
+            "last_ack": 274.777
+          }
+        },
+        {
+          "worker": 3,
+          "points_us": [
+            0.09,
+            83.559,
+            89.818,
+            275.337,
+            309.991,
+            null,
+            null,
+            null,
+            464.802
+          ],
+          "work_us": [
+            30.785,
+            4.227,
+            24.768,
+            0
+          ],
+          "last_rank_ready_us": null,
+          "last_ready_rank": null,
+          "ready_submit_us": {
+            "3": 292.122,
+            "11": 298.366
+          },
+          "progress_stamp_us": {
+            "last_data_wqe": 228.497,
+            "last_data_cqe": 265.892,
+            "last_ack": 272.357
+          }
+        },
+        {
+          "worker": 4,
+          "points_us": [
+            0.052,
+            72.937,
+            82.713,
+            272.638,
+            308.909,
+            null,
+            null,
+            null,
+            464.891
+          ],
+          "work_us": [
+            30.386,
+            4.105,
+            26.391,
+            0
+          ],
+          "last_rank_ready_us": null,
+          "last_ready_rank": null,
+          "ready_submit_us": {
+            "4": 292.17,
+            "12": 297.858
+          },
+          "progress_stamp_us": {
+            "last_data_wqe": 227.044,
+            "last_data_cqe": 263.66,
+            "last_ack": 269.906
+          }
+        },
+        {
+          "worker": 5,
+          "points_us": [
+            0.229,
+            85.345,
+            91.528,
+            274.937,
+            308.753,
+            null,
+            null,
+            null,
+            464.734
+          ],
+          "work_us": [
+            30.389,
+            3.946,
+            24.729,
+            0
+          ],
+          "last_rank_ready_us": null,
+          "last_ready_rank": null,
+          "ready_submit_us": {
+            "5": 291.707,
+            "13": 297.472
+          },
+          "progress_stamp_us": {
+            "last_data_wqe": 230.225,
+            "last_data_cqe": 265.855,
+            "last_ack": 272.186
+          }
+        },
+        {
+          "worker": 6,
+          "points_us": [
+            0.183,
+            73.497,
+            83.28,
+            271.608,
+            308.652,
+            null,
+            null,
+            null,
+            464.452
+          ],
+          "work_us": [
+            30.597,
+            4.087,
+            26.754,
+            0
+          ],
+          "last_rank_ready_us": null,
+          "last_ready_rank": null,
+          "ready_submit_us": {
+            "6": 291.279,
+            "14": 297.071
+          },
+          "progress_stamp_us": {
+            "last_data_wqe": 226.963,
+            "last_data_cqe": 259.8,
+            "last_ack": 266.148
+          }
+        },
+        {
+          "worker": 7,
+          "points_us": [
+            0.152,
+            72.898,
+            82.937,
+            272.838,
+            315.435,
+            null,
+            null,
+            null,
+            464.308
+          ],
+          "work_us": [
+            30.542,
+            3.806,
+            26.555,
+            0
+          ],
+          "last_rank_ready_us": null,
+          "last_ready_rank": null,
+          "ready_submit_us": {
+            "7": 292.417,
+            "15": 298.305
+          },
+          "progress_stamp_us": {
+            "last_data_wqe": 227.024,
+            "last_data_cqe": 260.623,
+            "last_ack": 267.011
+          }
+        },
+        {
+          "worker": 8,
+          "points_us": [
+            0.001,
+            71.877,
+            null,
+            null,
+            null,
+            398.402,
+            450.901,
+            null,
+            465.594
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            4.423
+          ],
+          "last_rank_ready_us": 394.695,
+          "last_ready_rank": 14,
+          "ready_submit_us": {},
+          "progress_stamp_us": {
+            "last_data_wqe": null,
+            "last_data_cqe": null,
+            "last_ack": null
+          }
+        },
+        {
+          "worker": 9,
+          "points_us": [
+            0.001,
+            61.965,
+            null,
+            null,
+            null,
+            398.605,
+            451.046,
+            null,
+            465.981
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            4.425
+          ],
+          "last_rank_ready_us": 394.932,
+          "last_ready_rank": 14,
+          "ready_submit_us": {},
+          "progress_stamp_us": {
+            "last_data_wqe": null,
+            "last_data_cqe": null,
+            "last_ack": null
+          }
+        },
+        {
+          "worker": 10,
+          "points_us": [
+            0.003,
+            61.916,
+            null,
+            null,
+            null,
+            398.674,
+            451.142,
+            null,
+            465.76
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            4.426
+          ],
+          "last_rank_ready_us": 395.012,
+          "last_ready_rank": 14,
+          "ready_submit_us": {},
+          "progress_stamp_us": {
+            "last_data_wqe": null,
+            "last_data_cqe": null,
+            "last_ack": null
+          }
+        },
+        {
+          "worker": 11,
+          "points_us": [
+            0.183,
+            70.135,
+            null,
+            null,
+            null,
+            398.371,
+            451.505,
+            null,
+            466.126
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            4.43
+          ],
+          "last_rank_ready_us": 394.624,
+          "last_ready_rank": 14,
+          "ready_submit_us": {},
+          "progress_stamp_us": {
+            "last_data_wqe": null,
+            "last_data_cqe": null,
+            "last_ack": null
+          }
+        },
+        {
+          "worker": 12,
+          "points_us": [
+            0.105,
+            62.234,
+            null,
+            null,
+            null,
+            398.486,
+            451.777,
+            null,
+            464.246
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            4.434
+          ],
+          "last_rank_ready_us": 394.757,
+          "last_ready_rank": 14,
+          "ready_submit_us": {},
+          "progress_stamp_us": {
+            "last_data_wqe": null,
+            "last_data_cqe": null,
+            "last_ack": null
+          }
+        },
+        {
+          "worker": 13,
+          "points_us": [
+            0,
+            71.687,
+            null,
+            null,
+            null,
+            398.449,
+            452.022,
+            null,
+            464.432
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            4.426
+          ],
+          "last_rank_ready_us": 394.903,
+          "last_ready_rank": 14,
+          "ready_submit_us": {},
+          "progress_stamp_us": {
+            "last_data_wqe": null,
+            "last_data_cqe": null,
+            "last_ack": null
+          }
+        },
+        {
+          "worker": 14,
+          "points_us": [
+            0.001,
+            64.173,
+            null,
+            null,
+            null,
+            398.216,
+            452.104,
+            null,
+            464.267
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            4.427
+          ],
+          "last_rank_ready_us": 394.657,
+          "last_ready_rank": 14,
+          "ready_submit_us": {},
+          "progress_stamp_us": {
+            "last_data_wqe": null,
+            "last_data_cqe": null,
+            "last_ack": null
+          }
+        },
+        {
+          "worker": 15,
+          "points_us": [
+            0.054,
+            69.537,
+            null,
+            null,
+            null,
+            398.278,
+            451.995,
+            null,
+            464.295
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            4.433
+          ],
+          "last_rank_ready_us": 394.868,
+          "last_ready_rank": 14,
+          "ready_submit_us": {},
+          "progress_stamp_us": {
+            "last_data_wqe": null,
+            "last_data_cqe": null,
+            "last_ack": null
+          }
+        }
+      ]
+    },
+    "ready_stamp_bytes": 128,
+    "ready_stamps_checked": 3328,
+    "output_bytes_per_rank_epoch": 8192,
+    "progress_names": [
+      "stop_step",
+      "stop_segment",
+      "stop_ack",
+      "stop_free",
+      "stop_notify",
+      "stop_reduce",
+      "stop_finish",
+      "reduce_stop_ticks",
+      "reduce_local_count",
+      "submitted_blocks",
+      "bypass_blocks",
+      "peak_pending",
+      "nonempty_drains",
+      "last_data_wqe_tick",
+      "last_data_cqe_tick",
+      "last_ack_tick"
+    ],
+    "rank2_progress_counts_by_role": {
+      "send": {
+        "stop_step": {
+          "mean": 74.2375,
+          "median": 78,
+          "p95": 90,
+          "samples": 80
+        },
+        "stop_segment": {
+          "mean": 24,
+          "median": 24,
+          "p95": 24,
+          "samples": 80
+        },
+        "stop_ack": {
+          "mean": 12,
+          "median": 12,
+          "p95": 12,
+          "samples": 80
+        },
+        "stop_free": {
+          "mean": 1.5,
+          "median": 1.5,
+          "p95": 2,
+          "samples": 80
+        },
+        "stop_notify": {
+          "mean": 5.125,
+          "median": 5,
+          "p95": 6,
+          "samples": 80
+        },
+        "stop_reduce": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 80
+        },
+        "stop_finish": {
+          "mean": 0.125,
+          "median": 0,
+          "p95": 1,
+          "samples": 80
+        },
+        "reduce_local_count": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 80
+        },
+        "submitted_blocks": {
+          "mean": 12,
+          "median": 12,
+          "p95": 12,
+          "samples": 80
+        },
+        "bypass_blocks": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 80
+        },
+        "peak_pending": {
+          "mean": 12,
+          "median": 12,
+          "p95": 12,
+          "samples": 80
+        },
+        "nonempty_drains": {
+          "mean": 12,
+          "median": 12,
+          "p95": 12,
+          "samples": 80
+        }
+      },
+      "reduce": {
+        "stop_step": {
+          "mean": 88.2625,
+          "median": 88,
+          "p95": 95,
+          "samples": 80
+        },
+        "stop_segment": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 80
+        },
+        "stop_ack": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 80
+        },
+        "stop_free": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 80
+        },
+        "stop_notify": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 80
+        },
+        "stop_reduce": {
+          "mean": 5,
+          "median": 5,
+          "p95": 5,
+          "samples": 80
+        },
+        "stop_finish": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 80
+        },
+        "reduce_local_count": {
+          "mean": 32,
+          "median": 32,
+          "p95": 32,
+          "samples": 80
+        },
+        "submitted_blocks": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 80
+        },
+        "bypass_blocks": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 80
+        },
+        "peak_pending": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 80
+        },
+        "nonempty_drains": {
+          "mean": 0,
+          "median": 0,
+          "p95": 0,
+          "samples": 80
+        }
+      }
+    },
+    "rank2_reduce_stop_us": {
+      "mean": 11.6322875,
+      "median": 11.636,
+      "p95": 11.855,
+      "samples": 80
+    },
+    "rank2_milestone_interval_us": {
+      "last_wqe_to_last_cqe": {
+        "mean": 36.12025,
+        "median": 36.3655,
+        "p95": 40.663,
+        "samples": 80
+      },
+      "last_cqe_to_last_ack": {
+        "mean": 6.5152375,
+        "median": 6.3685,
+        "p95": 7.738,
+        "samples": 80
+      },
+      "last_ack_to_data_done": {
+        "mean": 3.9968,
+        "median": 3.118,
+        "p95": 5.86,
+        "samples": 80
+      },
+      "data_done_to_ready_submit": {
+        "mean": 17.70004375,
+        "median": 17.661,
+        "p95": 25.472,
+        "samples": 160
+      },
+      "ready_submit_to_notify_done": {
+        "mean": 15.69761875,
+        "median": 17.015,
+        "p95": 22.637,
+        "samples": 160
+      }
+    },
+    "slowest_epoch_diagnostic": {
+      "rank": 1,
+      "epoch": 5,
+      "task_duration_us": 528.016,
+      "send_milestones": [
+        {
+          "worker": 0,
+          "last_data_wqe_us": 224.699,
+          "last_data_cqe_us": 266.51,
+          "last_ack_us": 274.268,
+          "data_done_us": 277.222,
+          "notify_done_us": 303.654,
+          "ready_submit_us": {
+            "0": 281.226,
+            "8": 289.161
+          },
+          "submitted_blocks": 12,
+          "bypass_blocks": 0,
+          "peak_pending": 12
+        },
+        {
+          "worker": 1,
+          "last_data_wqe_us": 225.116,
+          "last_data_cqe_us": 265.317,
+          "last_ack_us": 271.526,
+          "data_done_us": 274.492,
+          "notify_done_us": 297.619,
+          "ready_submit_us": {
+            "1": 280.197,
+            "9": 286.079
+          },
+          "submitted_blocks": 12,
+          "bypass_blocks": 0,
+          "peak_pending": 12
+        },
+        {
+          "worker": 2,
+          "last_data_wqe_us": 226.267,
+          "last_data_cqe_us": 263.288,
+          "last_ack_us": 269.618,
+          "data_done_us": 272.778,
+          "notify_done_us": 301.149,
+          "ready_submit_us": {
+            "2": 283.007,
+            "10": 289.324
+          },
+          "submitted_blocks": 12,
+          "bypass_blocks": 0,
+          "peak_pending": 12
+        },
+        {
+          "worker": 3,
+          "last_data_wqe_us": 226.539,
+          "last_data_cqe_us": 263.822,
+          "last_ack_us": 270.376,
+          "data_done_us": 273.336,
+          "notify_done_us": 301.283,
+          "ready_submit_us": {
+            "3": 283.509,
+            "11": 289.797
+          },
+          "submitted_blocks": 12,
+          "bypass_blocks": 0,
+          "peak_pending": 12
+        },
+        {
+          "worker": 4,
+          "last_data_wqe_us": 226.688,
+          "last_data_cqe_us": 262.154,
+          "last_ack_us": 268.495,
+          "data_done_us": 271.173,
+          "notify_done_us": 300.516,
+          "ready_submit_us": {
+            "4": 283.065,
+            "12": 289.02
+          },
+          "submitted_blocks": 12,
+          "bypass_blocks": 0,
+          "peak_pending": 12
+        },
+        {
+          "worker": 5,
+          "last_data_wqe_us": 224.923,
+          "last_data_cqe_us": 261.773,
+          "last_ack_us": 268.15,
+          "data_done_us": 270.91,
+          "notify_done_us": 305.995,
+          "ready_submit_us": {
+            "5": 283.048,
+            "13": 289.076
+          },
+          "submitted_blocks": 12,
+          "bypass_blocks": 0,
+          "peak_pending": 12
+        },
+        {
+          "worker": 6,
+          "last_data_wqe_us": 225.601,
+          "last_data_cqe_us": 261.615,
+          "last_ack_us": 268.048,
+          "data_done_us": 270.732,
+          "notify_done_us": 300.422,
+          "ready_submit_us": {
+            "6": 282.978,
+            "14": 288.903
+          },
+          "submitted_blocks": 12,
+          "bypass_blocks": 0,
+          "peak_pending": 12
+        },
+        {
+          "worker": 7,
+          "last_data_wqe_us": 226.021,
+          "last_data_cqe_us": 261.916,
+          "last_ack_us": 268.397,
+          "data_done_us": 271.382,
+          "notify_done_us": 301.102,
+          "ready_submit_us": {
+            "7": 283.682,
+            "15": 289.581
+          },
+          "submitted_blocks": 12,
+          "bypass_blocks": 0,
+          "peak_pending": 12
+        }
+      ],
+      "reduce_last_ready_us_range": [
+        455.028,
+        455.609
+      ],
+      "reduce_first_us_range": [
+        458.723,
+        459.248
+      ],
+      "reduce_done_us_range": [
+        510.875,
+        512.342
+      ],
+      "same_rank_notify_done_to_first_reduce_gap_us": 152.728
+    },
+    "next_slowest_epochs": [
+      {
+        "rank": 2,
+        "epoch": 9,
+        "task_duration_us": 478.718
+      },
+      {
+        "rank": 4,
+        "epoch": 6,
+        "task_duration_us": 477.624
+      }
+    ]
+  },
+  "saved_summary_analysis": {
+    "task_id": "combine-072162a-saved-tail-20261220",
+    "iteration": 1,
+    "event_id": "green-d245b5ff473c4931bd9912dc4d5306a8",
+    "script_revision": "8ab3345d8616073a330cc77a4264e2f4cfba2d50",
+    "read_only": true,
+    "npu_launched": false,
+    "baseline_statistics_recomputed": true,
+    "baseline_critical_rank_counts": {
+      "1": 22,
+      "2": 22,
+      "3": 5,
+      "4": 1
+    },
+    "baseline_maxima_above_us": {
+      "500": 10,
+      "750": 8,
+      "1000": 1,
+      "1500": 1,
+      "2000": 1
+    },
+    "baseline_top5": [
+      {
+        "epoch": 30,
+        "max_ranks": [
+          1
+        ],
+        "max_us": 2538.889,
+        "min_rank_duration_us": 313.154,
+        "ranks_above_1000us": 15,
+        "ranks_above_900us": 15
+      },
+      {
+        "epoch": 20,
+        "max_ranks": [
+          3
+        ],
+        "max_us": 982.608,
+        "min_rank_duration_us": 319.672,
+        "ranks_above_1000us": 0,
+        "ranks_above_900us": 13
+      },
+      {
+        "epoch": 56,
+        "max_ranks": [
+          2
+        ],
+        "max_us": 982.058,
+        "min_rank_duration_us": 314.924,
+        "ranks_above_1000us": 0,
+        "ranks_above_900us": 12
+      },
+      {
+        "epoch": 19,
+        "max_ranks": [
+          2
+        ],
+        "max_us": 884.358,
+        "min_rank_duration_us": 370.631,
+        "ranks_above_1000us": 0,
+        "ranks_above_900us": 0
+      },
+      {
+        "epoch": 55,
+        "max_ranks": [
+          2
+        ],
+        "max_us": 868.581,
+        "min_rank_duration_us": 350.138,
+        "ranks_above_1000us": 0,
+        "ranks_above_900us": 0
+      }
+    ],
+    "last_ready_observation_counts_all_ranks": {
+      "0": 174,
+      "14": 1104,
+      "15": 2
+    },
+    "last_ready_observations": 1280
+  },
+  "descriptive_previous_run_comparison": {
+    "previous_revision": "92bb096ab0887f9480bdfb547a0ca9a91627f0ce",
+    "previous_hosts": [
+      "7.248.102.59",
+      "7.248.102.61"
+    ],
+    "previous_baseline_statistics": {
+      "median_us": 651.1665,
+      "mean_us": 717.33674,
+      "p95_us": 1054.448,
+      "max_us": 1351.907
+    },
+    "observed_median_lower_pct": 28.787414585977633,
+    "controlled_code_speedup": false
+  },
+  "limitations": [
+    "C-only preloaded Mock D/G fixture; no concurrent GMM, dynamic ring refill, other Shapes, or NPU failure injection.",
+    "Idle checks precede each launch; no exclusive-occupancy or stable-clock guarantee throughout sampling.",
+    "Same hosts as the previous revision, separate windows without interleaved A/B or per-change ablation.",
+    "Plain and traced runs are separate; matching epoch numbers do not identify the same execution or outlier.",
+    "AIV stages overlap. slot_scan includes children but excludes independent Free and pending-retirement checks.",
+    "D1 Send detail times stop at DataDone; D3 stop-site counts cover the full kernel. Counts are not time.",
+    "Ready stamps mean local submission/call return, not remote visibility; only transport completion provides the latter.",
+    "Last Ready is local observation order and scan-biased; rank14 counts do not prove a source-rank bottleneck.",
+    "Subtract timestamps only on the same rank within one trace epoch; cross-rank clocks are uncalibrated.",
+    "Last-doorbell to last-observed-CQE interval includes queue service and observation latency, not pure network time.",
+    "Reduce-call duration changed because stop checks moved outside Base::reduce; it is not standalone vector-compute latency.",
+    "The baseline 2.539 ms outlier was not reproduced in the separate 10-epoch trace; its cause is unresolved.",
+    "Observer exit precedes final record stores; pipeline activity metrics overlap."
+  ]
+}

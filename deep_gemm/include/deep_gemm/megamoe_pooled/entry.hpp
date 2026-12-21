@@ -296,18 +296,22 @@ inline ValidateStatus validate_run_config_status(
     const auto rt_status = validate_region_table_non_overlap(cfg.regions, cfg.workspace_bytes);
     if (rt_status != ValidateStatus::kOk) return rt_status;
 
-    if (cfg.shape.num_shared_experts > 0u) {
-        if (cfg.input_x == 0u || cfg.input_x_sf == 0u ||
-            cfg.shared_w1 == 0u || cfg.shared_wsf1 == 0u ||
-            cfg.shared_w2 == 0u || cfg.shared_wsf2 == 0u) {
+    const bool require_wg =
+        (required_pool_mask & (pool_mask(PoolId::kW) | pool_mask(PoolId::kG))) != 0u;
+    if (require_wg) {
+        if (cfg.shape.num_shared_experts > 0u) {
+            if (cfg.input_x == 0u || cfg.input_x_sf == 0u ||
+                cfg.shared_w1 == 0u || cfg.shared_wsf1 == 0u ||
+                cfg.shared_w2 == 0u || cfg.shared_wsf2 == 0u) {
+                return ValidateStatus::kNullPointer;
+            }
+        }
+        if (cfg.w4_l1 == 0u || cfg.w4_l2 == 0u || cfg.wsf_l1 == 0u || cfg.wsf_l2 == 0u) {
             return ValidateStatus::kNullPointer;
         }
-    }
-    if (cfg.w4_l1 == 0u || cfg.w4_l2 == 0u || cfg.wsf_l1 == 0u || cfg.wsf_l2 == 0u) {
-        return ValidateStatus::kNullPointer;
-    }
-    if (cfg.w4_l1 % kRegionAlignBytes != 0u || cfg.w4_l2 % kRegionAlignBytes != 0u) {
-        return ValidateStatus::kRegionMisaligned;
+        if (cfg.w4_l1 % kRegionAlignBytes != 0u || cfg.w4_l2 % kRegionAlignBytes != 0u) {
+            return ValidateStatus::kRegionMisaligned;
+        }
     }
 
     if (cfg.expert_recv_stats != 0u && cfg.expert_recv_stats % kRegionAlignBytes != 0u) {

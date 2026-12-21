@@ -1,0 +1,862 @@
+{
+  "evidence": {
+    "date_utc": "2026-12-20",
+    "status": "PASS",
+    "kind": "Selected numeric evidence returned by CrossZone; not raw profiler export",
+    "task_id": "combine-pod3-92bb096-profile-20261220",
+    "iteration": 1,
+    "event_id": "green-660d59d3c3ea442e8f667b5261ddfe4f",
+    "revision": "92bb096ab0887f9480bdfb547a0ca9a91627f0ce",
+    "script_revision": "d64db050929caa6d61282a278c76e3a3334ca303",
+    "entry": "combine_pod3_92bb_wait_profile.py",
+    "prepare_task_id": "combine-pod3-92bb096-prepare-20261220",
+    "prepare_script_revision": "1b436d213b81ec62b7b9af1fc5de8b3809eb6ea8"
+  },
+  "case": {
+    "hosts": [
+      "7.248.102.59",
+      "7.248.102.61"
+    ],
+    "world": 16,
+    "tokens_per_rank": 256,
+    "hidden": 5120,
+    "topk": 6,
+    "dtype": "BF16",
+    "aivs": 16,
+    "send_aivs": 8,
+    "reduce_aivs": 8,
+    "shared": 0,
+    "rms": false,
+    "cross_host": "URMA Z direct",
+    "same_host": "MTE"
+  },
+  "deployment": {
+    "source_on_each_host": "/home/cyj/DeepGEMM-Ascend-combine-92bb096ab088-pod3-lf",
+    "archive_eol": "LF",
+    "cann_root": "/usr/local/Ascend/cann-9.2.0",
+    "device_model": "Ascend950DT",
+    "dependencies_installed": false,
+    "selected_from_pod3_hosts": [
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64
+    ],
+    "all_hosts_busy_at_selection": true,
+    "selection_utc": "2026-12-20T07:14:25.208361+00:00",
+    "per_phase_idle_gate_passed": true
+  },
+  "artifacts": {
+    "baseline": {
+      "kernel_bytes": 65544,
+      "kernel_sha256": "e2ca4c6d936db61a01a38927ab0857a484274191b29587aa4d9c538515db75d7",
+      "host_bytes": 82040,
+      "host_sha256": "6feb4611d8299d5ab87bb0a4ef821ec8104786178bcdbe531c39983dca6c46a4"
+    },
+    "trace": {
+      "kernel_bytes": 90600,
+      "kernel_sha256": "60e9c22d73b66129167d9d415d0e516baf285802315cb5f9c67556b0c31250c4",
+      "host_bytes": 82608,
+      "host_sha256": "6b1417fc60ef434859e1b69b944f259de71e995408722c0a451ebd5928257102"
+    },
+    "tilexr_library_sha256": "ce5567f8e3d117a7b443095f49a37917ebcc0450d4ceb094c0afed3b6619104b",
+    "corresponding_hashes_match_on_both_hosts": true
+  },
+  "checked_rank_rounds": {
+    "correctness": 32,
+    "baseline": 960,
+    "trace": 208
+  },
+  "all_launchers_exit_code": 0,
+  "cleanup_errors": [],
+  "owned_native_pids_remaining": [],
+  "log_root_on_each_host": "/home/cyj/combine-pod3-92bb096-bs256-profile-e9317e841fd8",
+  "green_summary": "combine-pod3-92bb096-performance-summary.json",
+  "bootstrap": {
+    "master": "7.248.102.59",
+    "domain": 0,
+    "ports": {
+      "correctness": 29862,
+      "baseline": 29863,
+      "trace": 29864
+    }
+  },
+  "metric": "msprof named kernel Task Duration(us); maximum over 16 ranks at each iteration; nearest-rank P95",
+  "baseline": {
+    "warmup": 10,
+    "statistics": {
+      "samples": 50,
+      "min_us": 628.143,
+      "mean_us": 717.33674,
+      "median_us": 651.1665,
+      "p95_us": 1054.448,
+      "max_us": 1351.907,
+      "stddev_us": 150.02309307207474
+    },
+    "rank_medians_us": [
+      584.081,
+      646.279,
+      650.235,
+      644.8905,
+      638.2855,
+      634.068,
+      624.666,
+      618.29,
+      592.0005,
+      586.4235,
+      587.271,
+      591.8965,
+      578.9135,
+      579.4395,
+      569.041,
+      570.1365
+    ],
+    "profiler": "task-time=on ai-core=off aicpu=off"
+  },
+  "trace": {
+    "warmup": 3,
+    "statistics": {
+      "samples": 10,
+      "min_us": 651.585,
+      "mean_us": 673.4523,
+      "median_us": 667.089,
+      "p95_us": 711.403,
+      "max_us": 711.403,
+      "stddev_us": 19.174969455255976
+    },
+    "record_bytes": 256,
+    "detail_names": [
+      "peer_init_ticks",
+      "stop_poll_ticks",
+      "local_stop_ticks",
+      "row_metadata_ticks",
+      "slot_scan_ticks",
+      "task_load_store_ticks",
+      "stop_poll_count",
+      "local_stop_count",
+      "row_batches",
+      "slot_scan_count",
+      "task_load_count",
+      "task_store_count",
+      "cq_poll_count",
+      "cq_retired_count",
+      "last_rank_ready_tick",
+      "last_ready_rank"
+    ],
+    "rank_medians_us": [
+      585.174,
+      666.1145,
+      666.3895,
+      656.831,
+      642.749,
+      631.5835,
+      644.4125,
+      624.267,
+      615.388,
+      594.584,
+      602.412,
+      596.1245,
+      594.8935,
+      582.487,
+      560.4615,
+      564.688
+    ],
+    "profiler": "task-time=on ai-core=on aic-metrics=PipeUtilization aicpu=off",
+    "checked_aiv_records": 3328,
+    "retained_aiv_records": 2560,
+    "system_ticks_per_us": 1000,
+    "per_rank_median_span_to_msprof_ratio_range": [
+      0.9950511172822,
+      0.9961920582146688
+    ],
+    "rank_with_largest_median": 2,
+    "rank2_stage_us": {
+      "initialize": {
+        "mean": 72.71385,
+        "median": 73.9485,
+        "p95": 85.408
+      },
+      "send_data": {
+        "mean": 305.555225,
+        "median": 309.793,
+        "p95": 322.257
+      },
+      "send_notify": {
+        "mean": 46.75425,
+        "median": 42.6615,
+        "p95": 81.723
+      },
+      "send_tail": {
+        "mean": 237.52755,
+        "median": 234.5795,
+        "p95": 275.618
+      },
+      "reduce_ready_gate": {
+        "mean": 440.1160125,
+        "median": 438.5345,
+        "p95": 473.939
+      },
+      "reduce_active": {
+        "mean": 143.58535,
+        "median": 143.804,
+        "p95": 146.771
+      },
+      "reduce_tail": {
+        "mean": 13.9952625,
+        "median": 13.4185,
+        "p95": 19.452
+      },
+      "send_submit_calls": {
+        "mean": 29.414925,
+        "median": 29.394,
+        "p95": 29.779
+      },
+      "queue_service_calls": {
+        "mean": 4.0047375,
+        "median": 4.0045,
+        "p95": 4.336
+      },
+      "mte_drain_calls": {
+        "mean": 39.5896375,
+        "median": 39.571,
+        "p95": 40.664
+      },
+      "reduce_calls": {
+        "mean": 76.9144875,
+        "median": 76.9655,
+        "p95": 78.24
+      },
+      "send_unattributed": {
+        "mean": 232.545925,
+        "median": 236.3975,
+        "p95": 249.617
+      }
+    },
+    "stage_samples": "80 role-specific AIV records; initialize uses 160 records; all drawn from 10 epochs",
+    "rank2_detail_us": {
+      "peer_init_send": {
+        "mean": 9.6337375,
+        "median": 9.66,
+        "p95": 10.186,
+        "samples": 80
+      },
+      "peer_init_reduce": {
+        "mean": 0.214025,
+        "median": 0.215,
+        "p95": 0.233,
+        "samples": 80
+      },
+      "stop_poll": {
+        "mean": 167.5371125,
+        "median": 170.459,
+        "p95": 177.962,
+        "samples": 80
+      },
+      "local_stop": {
+        "mean": 1.420625,
+        "median": 1.422,
+        "p95": 1.43,
+        "samples": 80
+      },
+      "row_metadata": {
+        "mean": 10.7300125,
+        "median": 10.7335,
+        "p95": 11.676,
+        "samples": 80
+      },
+      "slot_scan": {
+        "mean": 211.802325,
+        "median": 212.055,
+        "p95": 221.123,
+        "samples": 80
+      },
+      "task_load_store": {
+        "mean": 0.9245375,
+        "median": 0.927,
+        "p95": 0.943,
+        "samples": 80
+      }
+    },
+    "rank2_detail_counts": {
+      "cq_poll_count": {
+        "mean": 6.8625,
+        "median": 7,
+        "p95": 7,
+        "samples": 80
+      },
+      "cq_retired_count": {
+        "mean": 6,
+        "median": 6,
+        "p95": 6,
+        "samples": 80
+      },
+      "local_stop_count": {
+        "mean": 168,
+        "median": 168,
+        "p95": 168,
+        "samples": 80
+      },
+      "row_batches": {
+        "mean": 12,
+        "median": 12,
+        "p95": 12,
+        "samples": 80
+      },
+      "slot_scan_count": {
+        "mean": 34.35,
+        "median": 36,
+        "p95": 36,
+        "samples": 80
+      },
+      "stop_poll_count": {
+        "mean": 82.6625,
+        "median": 83,
+        "p95": 89,
+        "samples": 80
+      },
+      "task_load_count": {
+        "mean": 25.725,
+        "median": 26,
+        "p95": 26,
+        "samples": 80
+      },
+      "task_store_count": {
+        "mean": 12,
+        "median": 12,
+        "p95": 12,
+        "samples": 80
+      }
+    },
+    "rank2_ready_to_first_reduce_us": {
+      "mean": 0.9854,
+      "median": 0.9315,
+      "p95": 1.239,
+      "samples": 80
+    },
+    "rank2_last_ready_observation_counts": {
+      "0": 1,
+      "8": 2,
+      "10": 11,
+      "12": 8,
+      "13": 3,
+      "14": 47,
+      "15": 8
+    },
+    "rank2_send_leaf_mean_us": {
+      "Full Stop / Abort poll": 167.5371125,
+      "MTE drain": 39.5896375,
+      "Send submission": 29.414925,
+      "Row metadata": 10.7300125,
+      "Queue service": 4.0047375,
+      "LocalStop": 1.420625,
+      "SlotTask load/store": 0.9245375,
+      "Other / observer overhead": 51.9336375
+    },
+    "rank2_pipeline_means": {
+      "task_duration_us": 671.3859,
+      "aiv_time_us": 671.122,
+      "aiv_total_cycles": 17654330.4,
+      "aiv_scalar_ratio": 0.9599,
+      "aiv_mte2_ratio": 0.0514,
+      "aiv_mte3_ratio": 0.0523,
+      "aiv_vec_ratio": 0.0129,
+      "aiv_scalar_time_us": 644.2607,
+      "aiv_mte2_time_us": 34.4092,
+      "aiv_mte3_time_us": 35.0468,
+      "aiv_vec_time_us": 8.6978
+    },
+    "representative": {
+      "rank": 2,
+      "epoch": 7,
+      "task_duration_us": 670.42,
+      "point_order": [
+        "entry",
+        "initialized",
+        "first_send",
+        "data_done",
+        "notify_done",
+        "first_reduce",
+        "reduce_done",
+        "c_end",
+        "exit"
+      ],
+      "point_unit": "us relative to earliest AIV entry on this rank in this epoch",
+      "work_order": [
+        "send_submit",
+        "queue_service",
+        "mte_drain",
+        "reduce_call"
+      ],
+      "work_unit": "us cumulative scalar call duration",
+      "lanes": [
+        {
+          "worker": 0,
+          "points_us": [
+            0.087,
+            66.508,
+            79.085,
+            343.439,
+            433.981,
+            null,
+            null,
+            664.253,
+            664.278
+          ],
+          "work_us": [
+            29.111,
+            4.015,
+            39.733,
+            0
+          ],
+          "last_rank_ready_us": null,
+          "last_ready_rank": null
+        },
+        {
+          "worker": 1,
+          "points_us": [
+            0.254,
+            77.131,
+            85.392,
+            388.673,
+            416.752,
+            null,
+            null,
+            null,
+            667.871
+          ],
+          "work_us": [
+            29.479,
+            4.384,
+            39.093,
+            0
+          ],
+          "last_rank_ready_us": null,
+          "last_ready_rank": null
+        },
+        {
+          "worker": 2,
+          "points_us": [
+            0.147,
+            79.15,
+            87.34,
+            347.677,
+            419.317,
+            null,
+            null,
+            null,
+            665.679
+          ],
+          "work_us": [
+            29.406,
+            3.994,
+            38.159,
+            0
+          ],
+          "last_rank_ready_us": null,
+          "last_ready_rank": null
+        },
+        {
+          "worker": 3,
+          "points_us": [
+            0.241,
+            79.006,
+            87.163,
+            346.794,
+            419.696,
+            null,
+            null,
+            null,
+            667.528
+          ],
+          "work_us": [
+            29.216,
+            3.402,
+            39.015,
+            0
+          ],
+          "last_rank_ready_us": null,
+          "last_ready_rank": null
+        },
+        {
+          "worker": 4,
+          "points_us": [
+            0.067,
+            64.622,
+            75.782,
+            374.563,
+            416.749,
+            null,
+            null,
+            null,
+            665.529
+          ],
+          "work_us": [
+            29.199,
+            3.962,
+            40.332,
+            0
+          ],
+          "last_rank_ready_us": null,
+          "last_ready_rank": null
+        },
+        {
+          "worker": 5,
+          "points_us": [
+            0.197,
+            79.982,
+            87.847,
+            381.269,
+            419.624,
+            null,
+            null,
+            null,
+            666.472
+          ],
+          "work_us": [
+            29.349,
+            4.076,
+            38.677,
+            0
+          ],
+          "last_rank_ready_us": null,
+          "last_ready_rank": null
+        },
+        {
+          "worker": 6,
+          "points_us": [
+            0.11,
+            65.61,
+            75.905,
+            376.054,
+            419.658,
+            null,
+            null,
+            null,
+            666.549
+          ],
+          "work_us": [
+            29.303,
+            3.893,
+            39.643,
+            0
+          ],
+          "last_rank_ready_us": null,
+          "last_ready_rank": null
+        },
+        {
+          "worker": 7,
+          "points_us": [
+            0.169,
+            69.82,
+            78.001,
+            375.931,
+            419.518,
+            null,
+            null,
+            null,
+            666.386
+          ],
+          "work_us": [
+            29.358,
+            3.532,
+            38.552,
+            0
+          ],
+          "last_rank_ready_us": null,
+          "last_ready_rank": null
+        },
+        {
+          "worker": 8,
+          "points_us": [
+            0.002,
+            74.148,
+            null,
+            null,
+            null,
+            512.373,
+            653.027,
+            null,
+            665.37
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            76.829
+          ],
+          "last_rank_ready_us": 511.542,
+          "last_ready_rank": 12
+        },
+        {
+          "worker": 9,
+          "points_us": [
+            0.002,
+            73.08,
+            null,
+            null,
+            null,
+            512.193,
+            653.277,
+            null,
+            665.716
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            77.111
+          ],
+          "last_rank_ready_us": 511.346,
+          "last_ready_rank": 12
+        },
+        {
+          "worker": 10,
+          "points_us": [
+            0.004,
+            64.704,
+            null,
+            null,
+            null,
+            511.266,
+            653.188,
+            null,
+            665.394
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            74.925
+          ],
+          "last_rank_ready_us": 510.138,
+          "last_ready_rank": 12
+        },
+        {
+          "worker": 11,
+          "points_us": [
+            0.004,
+            58.032,
+            null,
+            null,
+            null,
+            511.236,
+            653.925,
+            null,
+            665.943
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            75.979
+          ],
+          "last_rank_ready_us": 510.2,
+          "last_ready_rank": 12
+        },
+        {
+          "worker": 12,
+          "points_us": [
+            0,
+            74.112,
+            null,
+            null,
+            null,
+            512.225,
+            654.044,
+            null,
+            666.272
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            76.844
+          ],
+          "last_rank_ready_us": 511.378,
+          "last_ready_rank": 12
+        },
+        {
+          "worker": 13,
+          "points_us": [
+            0,
+            73.987,
+            null,
+            null,
+            null,
+            512.209,
+            654.241,
+            null,
+            666.517
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            77.331
+          ],
+          "last_rank_ready_us": 511.413,
+          "last_ready_rank": 12
+        },
+        {
+          "worker": 14,
+          "points_us": [
+            0.001,
+            60.536,
+            null,
+            null,
+            null,
+            511.201,
+            654.335,
+            null,
+            666.598
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            75.811
+          ],
+          "last_rank_ready_us": 510.1,
+          "last_ready_rank": 12
+        },
+        {
+          "worker": 15,
+          "points_us": [
+            0.001,
+            60.601,
+            null,
+            null,
+            null,
+            511.25,
+            654.401,
+            null,
+            666.65
+          ],
+          "work_us": [
+            0,
+            0,
+            0,
+            75.714
+          ],
+          "last_rank_ready_us": 510.171,
+          "last_ready_rank": 12
+        }
+      ]
+    }
+  },
+  "saved_summary_analysis": {
+    "task_id": "combine-92bb-saved-tail-20261220",
+    "iteration": 1,
+    "event_id": "green-b35610eb45f34c9286b085866059e9c1",
+    "script_revision": "74fcd6107c9a8bdf477bec2e04585d5a1eebb901",
+    "read_only": true,
+    "npu_launched": false,
+    "baseline_statistics_recomputed": true,
+    "baseline_critical_rank_counts": {
+      "1": 16,
+      "2": 21,
+      "3": 11,
+      "4": 1,
+      "5": 1
+    },
+    "baseline_maxima_above_us": {
+      "800": 9,
+      "900": 7,
+      "1000": 3,
+      "1200": 1
+    },
+    "baseline_top5": [
+      {
+        "epoch": 40,
+        "max_ranks": [
+          1
+        ],
+        "max_us": 1351.907,
+        "min_rank_duration_us": 559.753,
+        "ranks_above_1000us": 14,
+        "ranks_above_900us": 15
+      },
+      {
+        "epoch": 21,
+        "max_ranks": [
+          2
+        ],
+        "max_us": 1114.905,
+        "min_rank_duration_us": 568.912,
+        "ranks_above_1000us": 15,
+        "ranks_above_900us": 15
+      },
+      {
+        "epoch": 42,
+        "max_ranks": [
+          1
+        ],
+        "max_us": 1054.448,
+        "min_rank_duration_us": 547.64,
+        "ranks_above_1000us": 2,
+        "ranks_above_900us": 15
+      },
+      {
+        "epoch": 39,
+        "max_ranks": [
+          2
+        ],
+        "max_us": 992.477,
+        "min_rank_duration_us": 546.054,
+        "ranks_above_1000us": 0,
+        "ranks_above_900us": 8
+      },
+      {
+        "epoch": 45,
+        "max_ranks": [
+          3
+        ],
+        "max_us": 943.185,
+        "min_rank_duration_us": 553.357,
+        "ranks_above_1000us": 0,
+        "ranks_above_900us": 7
+      }
+    ],
+    "last_ready_observation_counts_all_ranks": {
+      "0": 113,
+      "8": 17,
+      "10": 63,
+      "12": 128,
+      "13": 14,
+      "14": 817,
+      "15": 128
+    },
+    "last_ready_observations": 1280
+  },
+  "descriptive_previous_run_comparison": {
+    "previous_revision": "f874482cffa6406d118b50a528e9ddab43654daf",
+    "previous_hosts": [
+      "7.248.102.59",
+      "7.248.102.61"
+    ],
+    "previous_baseline_statistics": {
+      "median_us": 1075.8625,
+      "mean_us": 1079.48972,
+      "p95_us": 1117.863,
+      "max_us": 1159.003
+    },
+    "observed_median_lower_pct": 39.474932902671114,
+    "controlled_code_speedup": false
+  },
+  "limitations": [
+    "C-only preloaded Mock D/G fixture; no concurrent GMM, dynamic ring refill, other Shapes, or NPU failure injection.",
+    "Idle checks passed before launch; this does not prove exclusive occupancy or stable clocks throughout sampling.",
+    "Previous run used the same hosts, but separate windows and no interleaved A/B or per-change ablation.",
+    "Plain and traced runs have different sample counts and profiler settings; their delta is not calibrated observer overhead.",
+    "Stage intervals overlap between workers and roles; slot_scan includes nested calls. Never add slot_scan to its children.",
+    "Leaf mean residual excludes inclusive slot_scan and pre-DataDone peer initialization; includes unmeasured control and observer cost, not pure NIC time.",
+    "Counters are counts, not time. last_rank_ready_tick is an absolute local timestamp, not a duration.",
+    "Last Ready is observation order influenced by scan order; rank14 counts do not establish arrival order or a source-rank bottleneck.",
+    "Tail durations are paired by epoch, not synchronized cross-rank start/end timestamps; no root cause established.",
+    "Observer exit milestone precedes final record stores; span ratios need not equal one. Pipeline ratios overlap."
+  ]
+}

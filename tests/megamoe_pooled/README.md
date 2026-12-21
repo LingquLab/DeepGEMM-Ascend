@@ -8,6 +8,18 @@
 
 [验证范围与联调协议](../../docs/specs/megamoe-pooled/01-dispatch-validation.md) · [A5 单卡与 EP64 复测步骤](../../docs/specs/megamoe-pooled/01-dispatch-a5-handoff.md)
 
+## Combine 独立回归
+
+Combine v2 回归与设备快照入口已加入本目录。运行
+`bash tests/megamoe_pooled/run_combine.sh cpu` 或 `sanitize` 验证公共协议；
+目标环境设置 `ASCEND_HOME_PATH`、`TILEXR_INCLUDE_DIR` 后运行 `compile` 或
+`device DEVICE`。完整覆盖范围、集成条件和未测项见
+[Combine 验证记录](../../docs/specs/megamoe-pooled/05-combine-validation.md)。
+
+新 pooled Combine 的独立多机 Host Runner 支持每机 8 卡、1–32 台，包括 EP24 等
+非 power-of-two 配置。构建、EP8/EP16 启动命令、参数和校验范围见
+[独立多机测试说明](COMBINE_DISTRIBUTED.md)。
+
 本目录包含五模块共用的阶段 0 底座验收程序：
 
 1. **字节级布局与启动校验单测**：[test_common_layout.cpp](test_common_layout.cpp)

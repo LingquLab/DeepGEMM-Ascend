@@ -1,5 +1,13 @@
 # Combine v2 implementation and validation
 
+## V0 至 V3 单项对照准备
+
+[统一测试入口](../../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#v0-到-v3-统一对照)在同一源码快照上分别构建基线、R3、M2 和 WQE64。V2 和 V3 均关闭 R3，V3 复用现有的 64 条 WQE 配置。普通版和 D6 分开构建。
+
+- 四组配置通过本地 CPU、ASan/UBSan、公共 ABI 和 TileXR `f7508411` 队列回归。分布式用例、启动器、候选配置、CSV 过滤和逐轮最大值汇总测试通过。
+- 四组的普通、轻量和完整入口以 C++ 测试替身检查 Host 和设备语法。替身下普通版设备预处理结果与相应基线核对，V0 对应 `86482e8`，V1 对应 `00dabe7`，V2 仅有两处读取策略变化，V3 对应 `86482e8` 的 WQE64 构建。
+- 已用编译器和 msprof 替身回放批量构建、两端各 8 个进程、采集汇总和单组 D6。当前机器没有 CANN 或 NPU，真实设备编译、msprof 采集和性能待验证。CPU 结果无法评价缓存策略的性能。
+
 ## R3 等待 RankReady 时提前解析 ReturnMap
 
 以 `86482e8` 为对照，只修改专用 Reduce 核的路由解析时机。保留 8+8 默认分工、WQE32、D6 和原有通信协议。R3 不需要额外编译开关。

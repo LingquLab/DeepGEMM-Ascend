@@ -177,6 +177,37 @@ P50 为 1623.321 us，平均 1656.684 us，P95 为 1907.205 us。独立正确性
 全部 profiling 轮次均通过。该结果只覆盖预加载 Mock D/G 的独立 Combine；
 计时口径、工具参数、产物哈希、统计及原始日志位置见上述验证记录。
 
+## V0 到 V3 统一对照
+
+在同一个提交上构建四套独立的 Host 和设备产物。每台机器执行一次 `build` 命令即可完成四次构建。单个二进制的 WQE 批量、UB 布局及读取策略在编译期确定。各版本的输出目录位于 `.build/pooled_combine/variants/` 下，分别保存 SHA256 和开关。普通构建脚本的默认值保持 V1。
+
+| 目录 | 对照内容 | COMBINE_R3 | COMBINE_M2 | COMBINE_WQE_BATCH |
+|---|---|---:|---:|---:|
+| v0 | `86482e8` 基线 | 0 | 0 | 32 |
+| v1 | 仅提前解析 ReturnMap，对应 `00dabe7` | 1 | 0 | 32 |
+| v2 | 仅改变 Z 和 Return 的整行读取策略 | 0 | 1 | 32 |
+| v3 | 仅将 WQE 批量增至 64 | 0 | 0 | 64 |
+
+两台主机使用相同源码和工具链，按上文加载 CANN 并设置 `TILEXR_PREFIX`，确保 `msprof` 在 PATH 中。两端各设置 `NODE_RANK` 为 0 或 1，`MASTER_ADDR` 为节点 0 的 IPv4 地址。先完成两端构建，再在设备可用时两端同时运行。默认使用 29930 至 29934，可在两端的 run 后加相同的 `--port 起始端口`。加 `--dry-run` 可查看命令。
+
+```bash
+tool=tests/megamoe_pooled/run_combine_variants.py
+python3 "$tool" build
+python3 "$tool" run "$NODE_RANK" "$MASTER_ADDR"
+```
+
+`run` 顺序启动 v0、v1、v2、v3。沿用下方 EP16 短测配置，每组预热 10 轮、正式 20 轮，逐轮校准和校验。每个 rank 独立采集 msprof，保留日志、CSV 和 `launch.json`。仅选择 `pooled_combine_snapshot`，按每卡任务时间排序后丢弃预热。每端最后打印本次报告路径。将本次两端的 JSON 放在同一台机器上运行汇总，路径以实际输出为准。
+
+```bash
+python3 "$tool" summary /path/to/node0.json /path/to/node1.json
+```
+
+汇总先比较两端产物哈希和配置，再按 epoch 取 16 rank 的最大 Task Duration，输出 P50、均值、P95、相对 V0 的耗时变化百分比及 P50 最低的版本 `fastest`。只对该版本在两端各补测一次 D6。以下示例假定最快版本为 v2，命令会单独构建对应的轻量版并采集 3 轮预热、10 轮正式数据。
+
+```bash
+python3 "$tool" run "$NODE_RANK" "$MASTER_ADDR" --light v2
+```
+
 ## 日常 EP16 短测
 
 两端重新构建，使用相同端口和互异的 `--node-rank`。固定 `--nnodes 2 --tokens 256 --topk 6 --hidden 5120 --aivs 16 --clock-align 1 --clock-align-mode each`，默认 32 条 WQE。普通版每轮都校验输出及协议。只统计对应入口的 msprof Task Duration，按 epoch 取 16 卡最大值，比较 P50 和均值。

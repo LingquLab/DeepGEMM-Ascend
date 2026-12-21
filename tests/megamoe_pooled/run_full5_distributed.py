@@ -74,6 +74,10 @@ def parse_args(argv=None):
     parser.add_argument("--clock-align-lead-us", type=int, default=200000)
     parser.add_argument("--cold-l2", type=int, choices=(0, 1), default=0,
                         help="1 = flush 256 MiB HBM buffer before each benchmark launch")
+    parser.add_argument("--profile", type=int, choices=(0, 1), default=0,
+                        help="1 = run unified 5-pool (D+W+G+S+C) hardware cycle profiler on final iteration")
+    parser.add_argument("--profile-dir", type=Path,
+                        help="directory for cluster summary & Perfetto Chrome Trace JSONs (default: <run_log_dir>/profile)")
     parser.add_argument("--timeout", type=int, default=300, help="per-node timeout in seconds")
     parser.add_argument("--fp32", action="store_true", help="FP32 output_y instead of BF16")
     parser.add_argument("--rms", action="store_true", help="enable Combine fused RMSNorm")
@@ -140,11 +144,13 @@ def parse_args(argv=None):
         args.log_dir = args.log_dir.expanduser().resolve()
     if args.msprof_dir is not None:
         args.msprof_dir = args.msprof_dir.expanduser().resolve()
+    if args.profile_dir is not None:
+        args.profile_dir = args.profile_dir.expanduser().resolve()
     return args
 
 
-def launch_plan(args):
-    binary = args.build_dir / "full5_distributed.o"
+def launch_plan(args, resolved_profile_dir=None):
+    binary = args.build_dir / ("full5_distributed_profiled.o" if args.profile else "full5_distributed.o")
     runner = args.build_dir / "full5_distributed_host"
     world = args.nnodes * args.local_ranks
     processes = []
@@ -169,9 +175,12 @@ def launch_plan(args):
             ("iterations", args.iterations), ("clock-align", args.clock_align),
             ("clock-align-mode", args.clock_align_mode),
             ("clock-align-lead-us", args.clock_align_lead_us),
-            ("cold-l2", args.cold_l2), ("timeout", args.timeout),
+            ("cold-l2", args.cold_l2), ("profile", args.profile), ("timeout", args.timeout),
         ):
             cmd.extend((f"--{opt}", str(val)))
+        pdir = resolved_profile_dir if resolved_profile_dir is not None else args.profile_dir
+        if args.profile and pdir is not None:
+            cmd.extend(("--profile-dir", str(pdir)))
         if args.fp32:
             cmd.append("--fp32")
         if args.rms:
@@ -209,6 +218,7 @@ def launch_plan(args):
         "warmup": args.warmup,
         "iterations": args.iterations,
         "cold_l2": args.cold_l2,
+        "profile": args.profile,
         "clock_align": args.clock_align,
         "processes": processes,
     }
@@ -259,9 +269,9 @@ def run(args, plan):
     if os.name != "posix":
         raise RuntimeError("run the native launcher on a Linux NPU host; --dry-run works anywhere")
     runner = args.build_dir / "full5_distributed_host"
-    binary = args.build_dir / "full5_distributed.o"
+    binary = args.build_dir / ("full5_distributed_profiled.o" if args.profile else "full5_distributed.o")
     if not runner.is_file() or not os.access(runner, os.X_OK) or not binary.is_file():
-        raise RuntimeError("build full5_distributed_host and full5_distributed.o first with run_full5_distributed.sh")
+        raise RuntimeError(f"build {runner.name} and {binary.name} first with run_full5_distributed.sh")
 
     log_parent = args.log_dir if args.log_dir is not None else args.build_dir / "logs"
     log_parent.mkdir(parents=True, exist_ok=True)
@@ -269,6 +279,10 @@ def run(args, plan):
         args.msprof_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     directory = Path(tempfile.mkdtemp(prefix=f"full5-node{args.node_rank}-{stamp}-", dir=log_parent))
+    if args.profile:
+        pdir = args.profile_dir if args.profile_dir is not None else (directory / "profile")
+        pdir.mkdir(parents=True, exist_ok=True)
+        plan = launch_plan(args, resolved_profile_dir=pdir)
     (directory / "launch.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
 
     processes, logs, paths = [], [], []

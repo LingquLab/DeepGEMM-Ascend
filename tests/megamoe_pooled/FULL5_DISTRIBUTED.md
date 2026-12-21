@@ -18,7 +18,8 @@ bash tests/megamoe_pooled/run_full5_distributed.sh build
 ```
 
 默认产物位于 `.build/pooled_full5/`：
-- `full5_distributed.o`（`full5_stage4_npu.asc` + `combine_clock.asc` 合并链接）
+- `full5_distributed.o`（`full5_stage4_npu.asc` + `combine_clock.asc`，零开销纯计时/验证版）
+- `full5_distributed_profiled.o`（`full5_profiled_npu.asc` + `combine_clock.asc`，全五池 96 核统一打点版）
 - `full5_distributed_host`（原生 C++20 + ACL + TileXR 多卡 Host Runner）
 
 仅在开发机无 NPU 环境做启动器回归：
@@ -72,7 +73,32 @@ python3 tests/megamoe_pooled/run_full5_distributed.py \
   --verify 1 --warmup 5 --iterations 25 --clock-align 1 --cold-l2 1 --timeout 300
 ```
 
-### 2.4 配合 `msprof` 采集纯核函数耗时（跳过 Host 精度校验）
+### 2.4 开启全五池 96 核硬件 cycle 打点（32P/64P 性能瓶颈分析，推荐）
+
+只需在原 32P / 64P 命令中追加 **`--profile 1`**（无需改代码或单独编别的目标，`build` 已自动生成 `full5_distributed_profiled.o`）：
+
+```bash
+# 32P 性能瓶颈分析（最后一轮自动采集全五池 96 核打点，--profile 0 时保持零开销）
+python3 tests/megamoe_pooled/run_full5_distributed.py \
+  --nnodes 4 --node-rank "${NODE_RANK}" \
+  --master-addr "<MASTER_IP>" --master-port 29700 --domain 4 \
+  --tokens 1024 --local-experts 12 --topk 6 --shared 1 \
+  --verify 0 --warmup 3 --iterations 13 --clock-align 1 --cold-l2 1 \
+  --profile 1 --timeout 300
+```
+
+打点产物（默认保存在本轮日志目录 `<log_dir>/profile/`，也可用 `--profile-dir` 指定）：
+- **`rank_0.log`**：直接打印全集群均值 + **最慢 rank 与最快 rank 的完整五池时间线与 5 段关键路径拆解**：
+  - `Pool D`：`route_ready`、`first_shared_x`、`first_routed_x`、`d_end`、`send_env`、`recv_copy`、`wait_free`（立即判断 Dispatch 首块延迟与是否被 Combine `Free` 反压）；
+  - `Pool W`：`first_ready`、`last_ready`、`expand_mean/max`、`wait_wfree`、`util%`（判断权重展开是否卡 GMM）；
+  - `Pool G`：32 AIC 的 `first_tile`、`first_g2`、`last_tile`、`busy`（`g1 / g2 / sh`）、`aic_util%`、`act_wait`、`fix_sync`（判断 Cube 利用率及是否被 SwiGLU 阻塞）；
+  - `Pool S`：`first_gu`、`last_act`、`active_mean/max`、`util%`、`slices`；
+  - `Pool C`：`first_send`、`data_done`、`notify_done`、`first_reduce`、`reduce_done`、`c_end`；
+  - **5 段关键路径拆解**：`D->G startup` / `Compute span` / `G->C send` / `C net wait (notify->all RankReady)` / `C reduce+end`。
+- **`profile_cluster_summary.json`**（0 号机）：全 32 / 64 张卡的结构化打点指标，便于快速定位慢卡。
+- **`chrome_trace_slowest_rank<r>.json` / `chrome_trace_rank0_rank0.json`**：Chrome Trace / Perfetto 格式（直接拖入 `ui.perfetto.dev` 可视化查看全部 96 核泳道甘特图）。
+
+### 2.5 配合 `msprof` 采集纯核函数耗时（跳过 Host 精度校验）
 ```bash
 python3 tests/megamoe_pooled/run_full5_distributed.py \
   --nnodes 8 --node-rank "${NODE_RANK}" \
@@ -82,7 +108,7 @@ python3 tests/megamoe_pooled/run_full5_distributed.py \
   --msprof-dir "/tmp/full5_ep64_prof/node${NODE_RANK}"
 ```
 
-### 2.5 先做 `--dry-run` 预检参数与 rank 映射（无需 NPU）
+### 2.6 先做 `--dry-run` 预检参数与 rank 映射（无需 NPU）
 ```bash
 python3 tests/megamoe_pooled/run_full5_distributed.py --dry-run \
   --nnodes 8 --node-rank 7 --master-addr 192.0.2.10 --tokens 1024 --local-experts 6
@@ -107,6 +133,7 @@ python3 tests/megamoe_pooled/run_full5_distributed.py --dry-run \
 | `--batch-metadata` | `auto` | Dispatch 批量元数据开关：`auto` 根据 `peerMems` 自动开启或降级 |
 | `--verify` | `1` | `1` 在计时前执行 2 个 epoch 的全元素 `X->Y` 精度+复用验证；`0` 跳过 |
 | `--cold-l2` | `0` | `1` 在每轮计时前刷清 256 MiB HBM 缓冲以模拟冷 L2 |
+| `--profile` / `--profile-dir` | `0` / `<log_dir>/profile` | `1` 开启全五池 96 核统一 cycle 打点并输出关键路径报告 + JSON + Perfetto 甘特图 |
 | `--fp32` / `--rms` | 关闭 | 开启 FP32 输出 / Combine 融合 RMSNorm |
 | `--force-urma` | 关闭 | 强制机内 peer 也走跨机 32-QP URMA 路径（便于单机自验多机 32-QP Fast-WQE + Combine URMA） |
 

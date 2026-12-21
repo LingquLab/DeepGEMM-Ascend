@@ -12,6 +12,7 @@
 
 #include "combine_clock.hpp"
 #include "combine_distributed.hpp"
+#include "full5_profile_report.hpp"
 #include "swiglu_ref.hpp"
 
 #include <deep_gemm/comm/tilexr_channel.hpp>
@@ -40,6 +41,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -150,6 +152,7 @@ struct Buffer {
 struct Full5Options {
     std::string binary;
     std::string master_addr = "127.0.0.1";
+    std::string profile_dir;
     std::string route = "balanced";            // balanced | empty-last
     std::string intra_node = "mte";            // mte | urma
     std::string batch_metadata = "auto";       // auto | 0 | 1
@@ -184,6 +187,7 @@ struct Full5Options {
     uint32_t clock_align = 1u;
     uint32_t clock_align_lead_us = 200000u;
     uint32_t cold_l2 = 0u;
+    uint32_t profile = 0u;
     uint32_t timeout = 300u;
     bool fp32 = false;
     bool rms = false;
@@ -243,7 +247,8 @@ struct Full5Options {
         require(nd + 1u + c_send + 1u <= kSharedQps,
                 "nd + c_send + 2 exceeds 32 shared TileXR QPs (e.g. default 16 + 8 + 2 = 26 <= 32)");
         require(iterations >= 1u && warmup < iterations, "require 0 <= warmup < iterations");
-        require(verify <= 1u && clock_align <= 1u && cold_l2 <= 1u, "boolean flags must be 0 or 1");
+        require(verify <= 1u && clock_align <= 1u && cold_l2 <= 1u && profile <= 1u,
+                "boolean flags must be 0 or 1");
         require(clock_align_lead_us >= 1000u && clock_align_lead_us <= 9000000u,
                 "--clock-align-lead-us must be in [1000, 9000000]");
         require(timeout >= 1u && timeout <= UINT32_MAX / 1000u, "invalid --timeout");
@@ -261,6 +266,7 @@ Full5Options parse_args(int argc, char** argv) {
         const std::string v = argv[++i];
         if (k == "--binary") o.binary = v;
         else if (k == "--master-addr") o.master_addr = v;
+        else if (k == "--profile-dir") o.profile_dir = v;
         else if (k == "--route") o.route = v;
         else if (k == "--intra-node") o.intra_node = v;
         else if (k == "--batch-metadata") o.batch_metadata = v;
@@ -291,6 +297,7 @@ Full5Options parse_args(int argc, char** argv) {
         else if (k == "--clock-align") o.clock_align = parse_u32(v);
         else if (k == "--clock-align-lead-us") o.clock_align_lead_us = parse_u32(v);
         else if (k == "--cold-l2") o.cold_l2 = parse_u32(v);
+        else if (k == "--profile") o.profile = parse_u32(v);
         else if (k == "--timeout") o.timeout = parse_u32(v);
         else throw std::runtime_error("unknown option: " + k);
     }
@@ -771,6 +778,7 @@ struct Runtime {
     Buffer output_y, rms_weight;
     Buffer comm_descs, combine_handles, dispatch_handles, dispatch_net_cache, dispatch_mesh_cache;
     Buffer cold_l2_buf;
+    Buffer profile_buf;
 
     template <class T>
     std::vector<T> gather(const T& val) const {
@@ -837,8 +845,9 @@ struct Runtime {
         require(all_gather != nullptr, "TileXR SDK lacks TileXRCommHostAllGatherTimeout");
 
         acl_check(aclrtBinaryLoadFromFile(o.binary.c_str(), nullptr, &binary), "aclrtBinaryLoadFromFile");
-        acl_check(aclrtBinaryGetFunction(binary, "megamoe_pooled_full5_stage4", &full5_kernel),
-                  "find megamoe_pooled_full5_stage4");
+        const char* entry_name =
+            (o.profile != 0u) ? "megamoe_pooled_full5_stage4_profiled" : "megamoe_pooled_full5_stage4";
+        acl_check(aclrtBinaryGetFunction(binary, entry_name, &full5_kernel), "find full5 kernel entry");
         if (o.clock_align != 0u && o.world() > 1u) {
             acl_check(aclrtBinaryGetFunction(binary, "pooled_clock_sample", &sample_clock),
                       "find pooled_clock_sample");
@@ -921,6 +930,7 @@ struct Runtime {
     }
 
     void close() {
+        profile_buf.close();
         cold_l2_buf.close();
         dispatch_mesh_cache.close();
         dispatch_net_cache.close();
@@ -1375,10 +1385,10 @@ void execute(Runtime& rt, const Full5Options& o) {
     const uint32_t E = world * o.local_experts;
 
     // Cross-rank launch contract check before interpreting any remote regions.
-    const std::array<uint64_t, 22> contract{
+    const std::array<uint64_t, 23> contract{
         o.nnodes, o.local_ranks, o.tokens, Tmax, o.local_experts, o.topk, o.shared, o.hidden,
         o.intermediate, B, o.ng, o.nw, o.nd, o.ns, o.nc, o.verify, o.warmup, o.iterations,
-        o.clock_align, o.cold_l2, uint64_t{o.fp32}, uint64_t{o.rms}};
+        o.clock_align, o.cold_l2, o.profile, uint64_t{o.fp32}, uint64_t{o.rms}};
     for (const auto& peer : rt.gather(contract)) {
         require(peer == contract, "rank configuration mismatch across cluster");
     }
@@ -1407,7 +1417,7 @@ void execute(Runtime& rt, const Full5Options& o) {
     p::PoolPrivateSizes priv{};
     priv.d_send_staging_bytes = d_priv.d_send_staging_bytes;
     priv.d_recv_inbox_bytes = d_priv.d_recv_inbox_bytes;
-    priv.w_private_bytes = w::required_w_private_bytes(o.nw, false);
+    priv.w_private_bytes = w::required_w_private_bytes(o.nw, o.profile != 0u);
     priv.g_private_bytes = p::gmm_private_bytes(B, o.local_experts);
     priv.s_private_bytes = p::kSwigluPrivateSyncBytes;
     priv.c_private_progress_bytes = c_priv.c_private_progress_bytes;
@@ -1488,6 +1498,10 @@ void execute(Runtime& rt, const Full5Options& o) {
         rt.cold_l2_buf.allocate(kColdL2FlushBytes);
         rt.cold_l2_buf.zero();
     }
+    if (o.profile != 0u) {
+        rt.profile_buf.allocate(sizeof(full5_profile::Full5ProfileBuffer));
+        rt.profile_buf.zero();
+    }
 
     // Build & triple-validate unified Dispatch + Combine CommChannelDesc table!
     auto h_channels = build_unified_channels(rt, run, sym_total_bytes);
@@ -1502,6 +1516,28 @@ void execute(Runtime& rt, const Full5Options& o) {
     p::RunConfig host_run = run;  // keeps host comm_channels_ptr for prepare_host_channels
     p::RunConfig dev_run = run;
     dev_run.comm_channels_ptr = rt.comm_descs.address();
+    if (o.profile != 0u) {
+        dev_run.gmm_trace_enabled = 1u;
+        dev_run.gmm_trace_buf = rt.profile_buf.address() + offsetof(full5_profile::Full5ProfileBuffer, gmm_trace);
+    }
+
+    auto launch_full5_kernel = [&](const p::RunConfig& cfg, bool capture_profile) {
+        if (o.profile != 0u) {
+            static_assert(sizeof(p::RunConfig) % 8u == 0u, "RunConfig must be 8-byte aligned for host args");
+            struct {
+                p::RunConfig run;
+                void* prof;
+            } args{cfg, capture_profile ? rt.profile_buf.data : nullptr};
+            acl_check(aclrtLaunchKernelWithHostArgs(rt.full5_kernel, p::kMaxAICores, rt.stream, nullptr,
+                                                    &args, sizeof(args), nullptr, 0),
+                      "launch full5 profiled");
+        } else {
+            p::RunConfig arg = cfg;
+            acl_check(aclrtLaunchKernelWithHostArgs(rt.full5_kernel, p::kMaxAICores, rt.stream, nullptr,
+                                                    &arg, sizeof(arg), nullptr, 0),
+                      "launch full5");
+        }
+    };
 
     if (rank == 0u) {
         std::printf(
@@ -1556,9 +1592,7 @@ void execute(Runtime& rt, const Full5Options& o) {
             rt.barrier(0x10000ull + ep * 4u + 1u);
 
             dev_run.epoch = ep;
-            acl_check(aclrtLaunchKernelWithHostArgs(rt.full5_kernel, p::kMaxAICores, rt.stream, nullptr,
-                                                    &dev_run, sizeof(dev_run), nullptr, 0),
-                      "launch full5 verify");
+            launch_full5_kernel(dev_run, false);
             acl_check(aclrtSynchronizeStream(rt.stream), "sync full5 verify");
 
             check_five_pool_completion(ws_base, run.regions, ep, world, rank);
@@ -1593,11 +1627,18 @@ void execute(Runtime& rt, const Full5Options& o) {
 
     std::vector<double> slowest_us;
     std::vector<double> mean_all_us;
+    uint32_t profiled_epoch = 0u;
+    double profiled_acl_us = 0.0;
 
     for (uint32_t it = 0u; it < o.iterations; ++it) {
         const uint32_t ep = next_epoch++;
+        const bool is_profile_round = (o.profile != 0u) && (it + 1u == o.iterations);
         rt.barrier(0x20000ull + ep * 4u);
         reset_workspace_for_epoch(rt, host_run, ep, c_priv_img, c_stage_img);
+        if (is_profile_round) {
+            acl_check(aclrtMemsetAsync(rt.profile_buf.data, rt.profile_buf.bytes, 0, rt.profile_buf.bytes, rt.stream),
+                      "zero profile_buf");
+        }
         if (o.cold_l2 != 0u) {
             acl_check(aclrtMemsetAsync(rt.cold_l2_buf.data, rt.cold_l2_buf.bytes, static_cast<int>(ep & 0xffu),
                                        rt.cold_l2_buf.bytes, rt.stream),
@@ -1612,10 +1653,9 @@ void execute(Runtime& rt, const Full5Options& o) {
         }
 
         dev_run.epoch = ep;
+        dev_run.gmm_trace_enabled = is_profile_round ? 1u : 0u;
         acl_check(aclrtRecordEvent(ev_start, rt.stream), "record ev_start");
-        acl_check(aclrtLaunchKernelWithHostArgs(rt.full5_kernel, p::kMaxAICores, rt.stream, nullptr,
-                                                &dev_run, sizeof(dev_run), nullptr, 0),
-                  "launch full5 bench");
+        launch_full5_kernel(dev_run, is_profile_round);
         acl_check(aclrtRecordEvent(ev_end, rt.stream), "record ev_end");
         acl_check(aclrtSynchronizeStream(rt.stream), "sync full5 bench");
 
@@ -1627,6 +1667,10 @@ void execute(Runtime& rt, const Full5Options& o) {
         float ms = 0.0f;
         acl_check(aclrtEventElapsedTime(&ms, ev_start, ev_end), "aclrtEventElapsedTime");
         const double local_us = static_cast<double>(ms) * 1000.0;
+        if (is_profile_round) {
+            profiled_epoch = ep;
+            profiled_acl_us = local_us;
+        }
         const auto all_us = rt.gather(local_us);
 
         if (it >= o.warmup) {
@@ -1664,6 +1708,41 @@ void execute(Runtime& rt, const Full5Options& o) {
             world, o.tokens, o.local_experts, o.shared, B, o.cold_l2, slowest_us.size(),
             s_mean, p50, p95, a_mean);
         std::fflush(stdout);
+    }
+
+    if (o.profile != 0u && profiled_epoch != 0u) {
+        auto h_prof = std::make_unique<full5_profile::Full5ProfileBuffer>();
+        rt.profile_buf.download(h_prof.get(), sizeof(full5_profile::Full5ProfileBuffer));
+
+        std::vector<w::WorkerTimingSlot> w_timings(o.nw);
+        const uint64_t w_timing_off =
+            (1ull + 2ull * static_cast<uint64_t>(o.nw)) * p::kSignalStrideBytes;
+        acl_check(aclrtMemcpy(
+                      w_timings.data(), w_timings.size() * sizeof(w::WorkerTimingSlot),
+                      reinterpret_cast<void*>(static_cast<uintptr_t>(ws_base + run.regions.w_private.offset + w_timing_off)),
+                      w_timings.size() * sizeof(w::WorkerTimingSlot), ACL_MEMCPY_DEVICE_TO_HOST),
+                  "download weights WorkerTimingSlot");
+
+        const auto my_summary = full5_profile::summarize_rank_profile(
+            run, *h_prof, w_timings, profiled_epoch, profiled_acl_us);
+        const auto all_prof = rt.gather(my_summary);
+
+        uint32_t slowest_rank = 0u;
+        for (uint32_t r = 1u; r < world; ++r) {
+            if (all_prof[r].total_wall_us > all_prof[slowest_rank].total_wall_us) slowest_rank = r;
+        }
+        if (rank == 0u) {
+            full5_profile::print_cluster_profile_report(all_prof, stdout);
+            if (!o.profile_dir.empty()) {
+                full5_profile::write_cluster_summary_json(o.profile_dir + "/profile_cluster_summary.json", all_prof);
+            }
+        }
+        if (!o.profile_dir.empty() && (rank == 0u || rank == slowest_rank)) {
+            const std::string tag = (rank == slowest_rank) ? "slowest" : "rank0";
+            full5_profile::write_chrome_trace_json(
+                o.profile_dir + "/chrome_trace_" + tag + "_rank" + std::to_string(rank) + ".json",
+                run, *h_prof, profiled_epoch);
+        }
     }
 
     rt.barrier(0x90000ull);

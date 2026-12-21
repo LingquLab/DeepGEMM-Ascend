@@ -63,14 +63,17 @@ class Full5LauncherTest(unittest.TestCase):
     def test_device_ids_and_force_urma(self):
         args = launcher.parse_args([
             "--nnodes", "1", "--local-ranks", "4", "--device-ids", "4,5,6,7",
-            "--force-urma", "--dry-run",
+            "--force-urma", "--profile", "1", "--profile-dir", "/tmp/prof_out", "--dry-run",
         ])
         plan = launcher.launch_plan(args)
         self.assertEqual(len(plan["processes"]), 4)
+        self.assertEqual(plan["profile"], 1)
         for idx, dev in enumerate(("4", "5", "6", "7")):
             argv = plan["processes"][idx]["argv"]
-            pos = argv.index("--device-id")
-            self.assertEqual(argv[pos + 1], dev)
+            self.assertTrue(argv[argv.index("--binary") + 1].endswith("full5_distributed_profiled.o"))
+            self.assertEqual(argv[argv.index("--device-id") + 1], dev)
+            self.assertEqual(argv[argv.index("--profile") + 1], "1")
+            self.assertEqual(argv[argv.index("--profile-dir") + 1], "/tmp/prof_out")
             self.assertIn("--force-urma", argv)
 
 

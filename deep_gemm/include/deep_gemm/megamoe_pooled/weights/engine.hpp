@@ -213,6 +213,9 @@ __aicore__ inline void run_weights_worker(
 
     uint64_t total_expanded_bytes = 0u;
     uint64_t total_k32_strips = 0u;
+    uint64_t total_expand_cycles = 0u;
+    uint64_t first_ready_cycle = 0u;
+    uint64_t last_ready_cycle = 0u;
     bool failed = false;
 
     auto timed_out = [&]() __aicore__ -> bool {
@@ -337,10 +340,15 @@ __aicore__ inline void run_weights_worker(
 
                 const uint32_t K = plan.layer_k(best_layer);
                 const K32Range range = compute_k32_range(K, 0u, pool_size);
+                const uint64_t t_exp0 = (my_timing != nullptr) ? MemOps::now_cycle() : 0u;
                 const bool ok = expander.expand_worker_slice(
                     plan, best_layer, best_expert, best_slot, range, worker_should_stop
                 );
                 expander.drain_writes();
+                if (my_timing != nullptr) {
+                    const uint64_t t_exp1 = MemOps::now_cycle();
+                    total_expand_cycles += (t_exp1 >= t_exp0) ? (t_exp1 - t_exp0) : 0u;
+                }
                 if (!ok) {
                     failed = true;
                     break;
@@ -390,6 +398,11 @@ __aicore__ inline void run_weights_worker(
             auto* ready_sig = signal_ptr(plan.workspace_base, plan.layer_ready_region(best_layer), best_slot);
             MemOps::barrier_ddr();
             MemOps::store32(ready_sig, round);
+            if (my_timing != nullptr) {
+                const uint64_t t_rdy = MemOps::now_cycle();
+                if (first_ready_cycle == 0u) first_ready_cycle = t_rdy;
+                last_ready_cycle = t_rdy;
+            }
             if (is_last_slot && sent_finish) {
                 // Final slot barrier, MTE3 drain, and error check just succeeded;
                 // publish WEnd immediately without a redundant barrier or error scan.
@@ -410,6 +423,9 @@ __aicore__ inline void run_weights_worker(
                 MemOps::store64(&my_timing->end_cycle, MemOps::now_cycle());
                 MemOps::store64(&my_timing->expanded_bytes, total_expanded_bytes);
                 MemOps::store64(&my_timing->k32_strips, total_k32_strips);
+                MemOps::store64(&my_timing->reserved[0], total_expand_cycles);
+                MemOps::store64(&my_timing->reserved[1], first_ready_cycle);
+                MemOps::store64(&my_timing->reserved[2], last_ready_cycle);
             }
             return;
         }
@@ -479,11 +495,15 @@ __aicore__ inline void run_weights_worker(
         const uint32_t slot = MemOps::load32(&coord->slot);
         const uint32_t K = plan.layer_k(layer_idx);
         const K32Range range = compute_k32_range(K, local_id, pool_size);
-
+        const uint64_t t_exp0 = (my_timing != nullptr) ? MemOps::now_cycle() : 0u;
         const bool ok = expander.expand_worker_slice(
             plan, layer_idx, expert, slot, range, worker_should_stop
         );
         expander.drain_writes();
+        if (my_timing != nullptr) {
+            const uint64_t t_exp1 = MemOps::now_cycle();
+            total_expand_cycles += (t_exp1 >= t_exp0) ? (t_exp1 - t_exp0) : 0u;
+        }
         if (!ok) {
             failed = true;
             break;

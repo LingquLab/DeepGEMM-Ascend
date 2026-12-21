@@ -79,17 +79,23 @@ if [[ -n ${COMBINE_SLICE_CHANNELS:-} ]]; then
     host_flags+=(-DDEEP_GEMM_COMBINE_SLICE_CHANNELS="$COMBINE_SLICE_CHANNELS")
 fi
 
-echo "=== Compiling full5_stage4_npu.asc (dav-3510, 5 pools in __mix__(1,2) TU) ==="
+echo "=== Compiling full5_stage4_npu.asc (dav-3510, 5 pools zero-overhead) ==="
 CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$sdk/bin/bisheng" "${kernel_flags[@]}" \
     -c tests/megamoe_pooled/full5_stage4_npu.asc -o "$build_dir/full5.rel.o"
+
+echo "=== Compiling full5_profiled_npu.asc (dav-3510, 5 pools unified profiler) ==="
+CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$sdk/bin/bisheng" "${kernel_flags[@]}" \
+    -c tests/megamoe_pooled/full5_profiled_npu.asc -o "$build_dir/full5_profiled.rel.o"
 
 echo "=== Compiling combine_clock.asc (hardware clock alignment) ==="
 CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$sdk/bin/bisheng" "${kernel_flags[@]}" \
     -c tests/megamoe_pooled/combine_clock.asc -o "$build_dir/clock.rel.o"
 
-echo "=== Linking full5_distributed.o ==="
+echo "=== Linking full5_distributed.o & full5_distributed_profiled.o ==="
 "$sdk/bin/ld.lld" -m aicorelinux -Ttext 0 --no-mmap-output-file \
     "$build_dir/full5.rel.o" "$build_dir/clock.rel.o" -o "$build_dir/full5_distributed.o"
+"$sdk/bin/ld.lld" -m aicorelinux -Ttext 0 --no-mmap-output-file \
+    "$build_dir/full5_profiled.rel.o" "$build_dir/clock.rel.o" -o "$build_dir/full5_distributed_profiled.o"
 
 echo "=== Compiling full5_distributed_host ==="
 "${CXX:-g++}" "${host_flags[@]}" tests/megamoe_pooled/full5_distributed_host.cpp \
@@ -97,4 +103,4 @@ echo "=== Compiling full5_distributed_host ==="
     -Wl,-rpath,"$tilexr_library" -Wl,-rpath,"$sdk/lib64" \
     -o "$build_dir/full5_distributed_host"
 
-echo "Built $build_dir/full5_distributed.o and $build_dir/full5_distributed_host"
+echo "Built $build_dir/full5_distributed.o, $build_dir/full5_distributed_profiled.o, and $build_dir/full5_distributed_host"

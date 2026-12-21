@@ -145,8 +145,9 @@ inline constexpr uint32_t kUbS1End =
 inline constexpr uint32_t kUbDispatchWindowBytes =
     (kUbStage3End > kUbS1End ? (kUbStage3End > kUbS2End ? kUbStage3End : kUbS2End)
                              : (kUbS1End > kUbS2End ? kUbS1End : kUbS2End));
-inline constexpr uint32_t kRouteTileBytes = kDispatchSimtMetaThreads * sizeof(uint64_t);
-inline constexpr uint32_t kRouteWgtTileBytes = kDispatchSimtMetaThreads * sizeof(uint32_t);
+inline constexpr uint32_t kRouteTileMult = 4u;
+inline constexpr uint32_t kRouteTileBytes = kRouteTileMult * kDispatchSimtMetaThreads * sizeof(uint64_t);
+inline constexpr uint32_t kRouteWgtTileBytes = kRouteTileMult * kDispatchSimtMetaThreads * sizeof(uint32_t);
 static_assert(kUbSimtMetaEnd + 2u * (kRouteTileBytes + kRouteWgtTileBytes) <= kUbStage3End);
 inline constexpr uint32_t kInitPeerTileCh = 128u;
 inline constexpr uint32_t kUbInitPeerChOff = kUbStage12BaseOff;

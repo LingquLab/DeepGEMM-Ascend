@@ -1545,6 +1545,8 @@ private:
 
                 bool progressed = false;
 
+                if (route_pending_) advance_route_ready();
+
                 // 1. Send ALWAYS runs unconditionally (never blocked on local Free[s]!).
                 if (use_fast_wqe) {
                     if (!fast_send.done) {

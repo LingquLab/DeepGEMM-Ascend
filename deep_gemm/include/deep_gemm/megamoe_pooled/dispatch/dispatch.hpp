@@ -279,47 +279,51 @@ void vf_route_tile(__ubuf__ uint64_t* idx, __ubuf__ const uint32_t* wgt, __ubuf_
     const uint32_t K = kSimtWarpSize / P;
     const uint32_t lane = threadIdx.x % kSimtWarpSize;
     const uint32_t within = lane / P;
-    const uint32_t i = threadIdx.x / kSimtWarpSize * K + within;
     const uint32_t p = lane - within * P;
-    const bool active = within < K && i < rows;
-    const uint64_t e = active ? idx[i * P + p] : ~uint64_t{0};
-    const bool valid = e < E;
-    const uint32_t bits = asc_ballot(valid);
-    if (!active) return;
-    const uint32_t t = begin + i, li = t * P + p;
-    if (t >= t0 && t < t1) {
-        if (!p) asc_stcg(expect + t, simt::token_vote(bits, lane, P));
-        asc_stcg(ret + li, valid ? p * Tmax + t : kNone);
-    }
-    if (!valid) {
-        if (e != ~uint64_t{0} && asc_atomic_add(err, 1u) == 0u) {
-            err[1] = static_cast<uint32_t>(ErrorCode::kInvalidParamOrRoute);
-            err[2] = li;
-            err[3] = E;
-            err[4] = static_cast<uint32_t>(e);
+    const uint32_t step_rows = (kDispatchSimtMetaThreads / kSimtWarpSize) * K;
+    const uint32_t base_i = threadIdx.x / kSimtWarpSize * K + within;
+    for (uint32_t off = 0u; off < rows; off += step_rows) {
+        const uint32_t i = off + base_i;
+        const bool active = within < K && i < rows;
+        const uint64_t e = active ? idx[i * P + p] : ~uint64_t{0};
+        const bool valid = e < E;
+        const uint32_t bits = asc_ballot(valid);
+        if (!active) continue;
+        const uint32_t t = begin + i, li = t * P + p;
+        if (t >= t0 && t < t1) {
+            if (!p) asc_stcg(expect + t, simt::token_vote(bits, lane, P));
+            asc_stcg(ret + li, valid ? p * Tmax + t : kNone);
         }
-        return;
-    }
-    const uint32_t owner = own[e];
-    if (!owner) return;
-    const uint32_t slot = asc_atomic_add(cnt + e, 1u);
-    if (slot >= cap) {
-        if (asc_atomic_add(err, 1u) == 0u) {
-            err[1] = static_cast<uint32_t>(ErrorCode::kInsufficientCapacity);
-            err[2] = static_cast<uint32_t>(e);
-            err[3] = cap;
-            err[4] = slot + 1u;
+        if (!valid) {
+            if (e != ~uint64_t{0} && asc_atomic_add(err, 1u) == 0u) {
+                err[1] = static_cast<uint32_t>(ErrorCode::kInvalidParamOrRoute);
+                err[2] = li;
+                err[3] = E;
+                err[4] = static_cast<uint32_t>(e);
+            }
+            continue;
         }
-        return;
-    }
-    const uint32_t alpha = (wgt != nullptr) ? wgt[i * P + p] : 0u;
-    if (owner == 2u) {
-        asc_stcg(self_meta + (e - self_first) * cap + slot, simt::pack_wire_meta_8b(li, alpha));
-    } else {
-        auto* entry = routes + e * cap + slot;
-        asc_stcg(&entry->token_topk_idx, li);
-        asc_stcg(&entry->alpha_bits, alpha);
-        asc_stcg(&entry->reserved, t);
+        const uint32_t owner = own[e];
+        if (!owner) continue;
+        const uint32_t slot = asc_atomic_add(cnt + e, 1u);
+        if (slot >= cap) {
+            if (asc_atomic_add(err, 1u) == 0u) {
+                err[1] = static_cast<uint32_t>(ErrorCode::kInsufficientCapacity);
+                err[2] = static_cast<uint32_t>(e);
+                err[3] = cap;
+                err[4] = slot + 1u;
+            }
+            continue;
+        }
+        const uint32_t alpha = (wgt != nullptr) ? wgt[i * P + p] : 0u;
+        if (owner == 2u) {
+            asc_stcg(self_meta + (e - self_first) * cap + slot, simt::pack_wire_meta_8b(li, alpha));
+        } else {
+            auto* entry = routes + e * cap + slot;
+            asc_stcg(&entry->token_topk_idx, li);
+            const uint64_t hi_pair = (static_cast<uint64_t>(t) << 32u) | static_cast<uint64_t>(alpha);
+            asc_stcg(reinterpret_cast<__gm__ uint64_t*>(&entry->alpha_bits), hi_pair);
+        }
     }
 }
 
@@ -2099,7 +2103,7 @@ struct DeviceIO {
     __aicore__ void scan_tiles(const DispatchPrivateLayout& l, uint32_t t0, uint32_t t1) {
         const auto& shape = run.shape;
         const uint32_t P = TopK ? TopK : shape.num_topk;
-        const uint32_t tile = (kSimtWarpSize / P) * (kDispatchSimtMetaThreads / kSimtWarpSize);
+        const uint32_t tile = kRouteTileMult * (kSimtWarpSize / P) * (kDispatchSimtMetaThreads / kSimtWarpSize);
         const uint32_t L = shape.local_experts();
         auto* routes = region_ptr<SrcRouteEntry>(run.workspace_base, run.regions.d_send_staging,
                                                  l.src_expert_routes_off);

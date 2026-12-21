@@ -264,7 +264,12 @@ void vf_route_counts(__ubuf__ const UbPeerInfo* peers, __ubuf__ uint8_t* own, __
         const uint32_t local = worker + tid * workers;
         if (local < L) own[self * L + local] = 2u;
     }
-    asc_threadfence();
+    // No asc_threadfence() here:
+    // - For !Publish, tasks[].state resets are fenced by barrier_ddr() after scan_tiles before
+    //   store_barrier_tag(2u).
+    // - For Publish, remote PeerMem epoch_count writes drain asynchronously in parallel with
+    //   init_fast_wqe_send (vf_probe_arrivals handles count/ready in any order; DEnd barrier
+    //   and receiver completion guarantee full visibility before epoch reuse).
 }
 
 // Only complete tokens participate. Padding lanes still join the warp vote.

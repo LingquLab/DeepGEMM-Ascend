@@ -22,10 +22,12 @@ import run_combine_distributed as launcher
 
 # (R3, M2, WQE batch). Pin every switch, including the default R3.
 VARIANTS = {"v0": (0, 0, 32), "v1": (1, 0, 32), "v2": (0, 1, 32), "v3": (0, 0, 64),
-            "v4": (1, 0, 32), "v5": (1, 0, 32), "v6": (1, 0, 32), "v7": (1, 0, 32)}
+            "v4": (1, 0, 32), "v5": (1, 0, 32), "v6": (1, 0, 32), "v7": (1, 0, 32),
+            "v8": (1, 0, 32), "v9": (1, 0, 32)}
 # F1 / S6 / B4. Always pin all switches, including inherited environments.
 OPTIMIZATIONS = {"v0": (0, 0, 0), "v1": (0, 0, 0), "v2": (0, 0, 0), "v3": (0, 0, 0),
-                 "v4": (1, 0, 0), "v5": (0, 1, 0), "v6": (0, 0, 1), "v7": (1, 1, 1)}
+                 "v4": (1, 0, 0), "v5": (0, 1, 0), "v6": (0, 0, 1), "v7": (1, 1, 1),
+                 "v8": (1, 1, 0), "v9": (1, 0, 1)}
 DEFAULT_VARIANTS = ("v1", "v4", "v5", "v6", "v7")
 BUILD = Path(__file__).with_name("run_combine_distributed.sh").resolve()
 ROOT = launcher.DEFAULT_BUILD_DIR / "variants"
@@ -151,7 +153,8 @@ def main():
     run = commands.add_parser("run", help="profile selected plain variants or one light trace")
     run.add_argument("node_rank", type=int, choices=(0, 1))
     run.add_argument("master_addr")
-    run.add_argument("--port", type=int, default=29930, help="base port; reserve sixteen ports from this value")
+    port_count = 2 * len(VARIANTS)
+    run.add_argument("--port", type=int, default=29930, help=f"base port; reserve {port_count} ports from this value")
     run.add_argument("--variants", nargs="+", choices=VARIANTS)
     run.add_argument("--light", choices=VARIANTS, help="build and profile D6 for this variant only")
     run.add_argument("--dry-run", action="store_true")
@@ -167,8 +170,8 @@ def main():
     else:
         if args.light and args.variants:
             parser.error("--light and --variants are mutually exclusive")
-        if not 1 <= args.port <= 65520:
-            parser.error("base port must be between 1 and 65520")
+        if not 1 <= args.port <= 65536 - port_count:
+            parser.error(f"base port must be between 1 and {65536 - port_count}")
         root = ROOT
         if not args.dry_run:
             if not shutil.which("msprof"):

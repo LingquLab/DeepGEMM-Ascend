@@ -18,11 +18,12 @@ class VariantTests(unittest.TestCase):
     def test_build_selection(self):
         expected = {"v0": ("0", "0", "32"), "v1": ("1", "0", "32"),
                     "v2": ("0", "1", "32"), "v3": ("0", "0", "64"),
-                    **{f"v{i}": ("1", "0", "32") for i in range(4, 8)}}
+                    **{f"v{i}": ("1", "0", "32") for i in range(4, 10)}}
         optimizations = {"v0": ("0", "0", "0"), "v1": ("0", "0", "0"),
                          "v2": ("0", "0", "0"), "v3": ("0", "0", "0"),
                          "v4": ("1", "0", "0"), "v5": ("0", "1", "0"),
-                         "v6": ("0", "0", "1"), "v7": ("1", "1", "1")}
+                         "v6": ("0", "0", "1"), "v7": ("1", "1", "1"),
+                         "v8": ("1", "1", "0"), "v9": ("1", "0", "1")}
         with tempfile.TemporaryDirectory() as tmp, patch.object(variants, "ROOT", Path(tmp)), \
                 patch.object(variants.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
             for name, flags in expected.items():
@@ -98,9 +99,35 @@ class VariantTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 variants.compare(paths)
 
+    def test_f1_combination_summary(self):
+        factors = {"v4": 1., "v8": .9, "v9": 1.1, "v7": .8}
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / f"node{i}.json" for i in range(2)]
+            for node, path in enumerate(paths):
+                phases = {}
+                for name, factor in factors.items():
+                    samples = {str(r): [factor] * 20 for r in range(8 * node, 8 * node + 8)}
+                    samples[str(node * 8)] = [v * factor for v in ([10., 1.] if not node else [1., 12.]) * 10]
+                    phases[name] = dict(flags=list(variants.VARIANTS[name]),
+                                        optimizations=list(variants.OPTIMIZATIONS[name]), light=False,
+                                        kernel=variants.KERNEL, iterations=30, warmup=10, samples_us=samples)
+                path.write_text(json.dumps(dict(node=node, master="192.0.2.1", phases=phases)))
+            with contextlib.redirect_stdout(io.StringIO()) as result:
+                variants.compare(paths, baseline="v4")
+            report = json.loads(result.getvalue())
+            self.assertEqual((report["baseline"], report["fastest"]), ("v4", "v7"))
+            self.assertEqual(list(report["results"]), list(factors))
+            for name, factor in factors.items():
+                self.assertAlmostEqual(report["results"][name]["p50_us"], 11 * factor)
+                self.assertAlmostEqual(report["results"][name]["change_pct"], 100 * (factor - 1))
+            data = json.loads(paths[1].read_text())
+            data["phases"]["v8"]["optimizations"] = [1, 0, 1]
+            paths[1].write_text(json.dumps(data))
+            with self.assertRaises(ValueError):
+                variants.compare(paths, baseline="v4")
 
     def test_command_selection(self):
-        for name in ("v4", "v5", "v6", "v7"):
+        for name in ("v4", "v5", "v6", "v7", "v8", "v9"):
             result = subprocess.run([sys.executable, str(Path(variants.__file__)), "run", "0", "192.0.2.1",
                                      "--variants", "v1", name, "--dry-run"],
                                     check=True, text=True, capture_output=True)
@@ -113,6 +140,15 @@ class VariantTests(unittest.TestCase):
                                 check=True, text=True, capture_output=True)
         row = json.loads(result.stdout)
         self.assertEqual((row["variant"], row["optimizations"]), ("v7", [1, 1, 1]))
+
+    def test_port_range_includes_all_light_variants(self):
+        command = [sys.executable, str(Path(variants.__file__)), "run", "0", "192.0.2.1",
+                   "--light", "v9", "--dry-run", "--port"]
+        last_base = 65536 - 2 * len(variants.VARIANTS)
+        result = subprocess.run([*command, str(last_base)], check=True, text=True, capture_output=True)
+        self.assertEqual(json.loads(result.stdout)["plan"]["master_port"], 65535)
+        result = subprocess.run([*command, str(last_base + 1)], text=True, capture_output=True)
+        self.assertEqual(result.returncode, 2)
 
 
 if __name__ == "__main__":

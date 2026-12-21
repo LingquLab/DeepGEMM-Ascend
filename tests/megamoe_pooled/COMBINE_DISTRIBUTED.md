@@ -62,8 +62,10 @@ bash tests/megamoe_pooled/run_combine_distributed.sh build
 | v5 | V1 + S6 分组错误 epoch 读取 |
 | v6 | V1 + B4 RowDesc 双缓冲预取 |
 | v7 | V1 + F1 + S6 + B4 |
+| v8 | V1 + F1 + S6 |
+| v9 | V1 + F1 + B4 |
 
-在两台机器分别构建全部新候选（此步骤不启动 NPU）：
+在两台机器分别构建默认五组候选 v1/v4/v5/v6/v7（此步骤不启动 NPU）：
 
 ```bash
 python3 tests/megamoe_pooled/run_combine_variants.py build
@@ -88,8 +90,8 @@ python3 tests/megamoe_pooled/run_combine_variants.py summary /path/to/node0.json
 
 汇总默认相对 v1 计算变化率，仍按每轮 16 rank 最大值计算 P50/Mean/P95。
 `--baseline v0` 可用于显式选择的历史 V0–V3 对照。每个产物目录有开关及哈希
-清单；旧清单必须重建。普通版端口为 `29930 + 版本编号`，D6 再加 8；
-`--port` 可更换基址。测试应沿用外层逐组设备占用监控和干扰批次排除规则，
+清单；旧清单必须重建。普通版端口为 `29930 + 版本编号`，D6 再加 10；
+`--port` 可更换基址，应预留连续 20 个端口。测试应沿用外层逐组设备占用监控和干扰批次排除规则，
 此 CLI 本身不实现设备预留或占用监控。
 
 选出最快版本后，两端分别补测 D6，例如 v4：
@@ -98,6 +100,24 @@ python3 tests/megamoe_pooled/run_combine_variants.py summary /path/to/node0.json
 # 机器 0；机器 1 将 0 改成 1。自动构建对应的 light Host/device。
 python3 tests/megamoe_pooled/run_combine_variants.py run 0 192.0.2.10 --light v4
 ```
+
+### 以 V4 为基线补测组合
+
+本组固定 R3=1、M2=0、WQE32，选择 V4（F1）、V8（F1+S6）、V9（F1+B4）
+和 V7（三项全开），比较 S6、B4 在 F1 基础上的收益。仅构建和运行这四组普通版，
+每组预热 10 次、正式 20 次；逐组等待两端设备空闲并监控进程。
+
+```bash
+# 两端分别构建这四组
+python3 tests/megamoe_pooled/run_combine_variants.py build --variants v4 v8 v9 v7
+# 机器 0；机器 1 同时执行并将 0 改为 1
+python3 tests/megamoe_pooled/run_combine_variants.py run 0 192.0.2.10 --variants v4 v8 v9 v7
+# 合并两端报告，以 V4 为基线
+python3 tests/megamoe_pooled/run_combine_variants.py summary node0.json node1.json --baseline v4
+```
+
+这次补测只采集普通版。统一入口的默认候选和默认汇总基线仍为上述五组及 V1，
+因此本组须显式传入 `--variants` 和 `--baseline v4`。
 
 本地 CPU 或 sanitizer 回归可直接用开关选择，不需要 CANN：
 

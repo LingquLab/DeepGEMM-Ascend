@@ -1,5 +1,13 @@
 # Combine v2 implementation and validation
 
+## 恢复 `c9ff990` 生产代码，保留 D6
+
+在 `7982970` 之后撤销 S4-A、C9、C10、N2。已核对 `deep_gemm/` 受版本管理的源码与 `c9ff990` 完全一致。D6 仍通过 `COMBINE_TRACE=light` 单独构建，完整 Trace 恢复原有的通知打点。保留历史报告和适用的队列回归用例。
+
+WQE32 的本地 CPU、ASan/UBSan、公共 ABI、TileXR `f7508411` 编码及多机启动器回归通过，覆盖 SQ 背压提交、4 B Ready 和 CQ 满后重试。使用 C++ 测试替身检查了普通版、轻量版和完整版的 Host 与设备入口语法，普通版设备入口的预处理结果与 `c9ff990` 一致。
+
+当前环境没有 CANN 和 NPU，恢复后的版本尚未在 A5 实测。下一批候选测试可用普通版做同批对照，沿用[日常 EP16 短测](../../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#日常-ep16-短测)。下方 `214.406 μs` 和 `231.411 μs` 分别属于历史版本 `c9ff990` 和 `00d682d`。
+
 ## 2026-12-21 S4-A、C9、C10、N2 和 D6
 
 基于 `254f1ed`。本地执行 `run_combine.sh` 和 `run_combine_distributed.sh` 的 CPU 与 ASan/UBSan 回归，默认批量 32。覆盖 TileXR `f7508411` WRITE 和 4 B Ready 编码、SQ 短批及回绕、CQ 满后重试、有界收尾和错误注入、RankReady 顺序及背压、轻量阶段记录校验。普通、轻量和完整模式使用测试替身做 C++ 语法检查。实现时蓝区没有 CANN 和 NPU；随后准确提交 `00d682d` 已在 `.61/.62` 完成两端 Host/device 重编和指定短测。普通版 20 次正式样本 P50 为 **231.411 us**，轻量版 10 次为 **238.2805 us**，全部 16 rank 逐轮校验通过，详见[本轮实测](#00d682d-ep16-plain-and-light-trace-pass-2026-12-21)。各节结果只适用于其标注的提交和配置。

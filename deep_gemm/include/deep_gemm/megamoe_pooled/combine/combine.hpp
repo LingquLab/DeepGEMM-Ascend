@@ -22,7 +22,6 @@ struct DeviceIO {
     SegmentMte<MteRowOps> mte;
     bool async_mte;
     __ubuf__ CachedPeer* peers = nullptr;
-    __ubuf__ ReadyTarget* targets = nullptr;
     uint32_t first_row = 0;
     Reducer<Out, RMS> reducer;
     uint32_t configuration_error = 0;
@@ -36,31 +35,14 @@ struct DeviceIO {
         return backend == static_cast<uint32_t>(CommBackend::kMte) ||
                backend == static_cast<uint32_t>(CommBackend::kLocalCopy);
     }
-    __aicore__ uint64_t notify_source() const {
-        return run.workspace_base + run.regions.c_send_staging.offset + uint64_t{id} * kSignalStrideBytes;
-    }
     __aicore__ void initialize() {
         if (!peer_channels.entries) return;
         peer_channels.initialize();
         if (!async_mte || !mte_ops.ub.peers) return;
         auto* cache = reinterpret_cast<__ubuf__ CachedPeer*>(static_cast<uintptr_t>(mte_ops.ub.peers));
         const uint64_t z = run.workspace_base + run.regions.z.offset;
-        const uint32_t senders = groups(run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)]).send;
-        ReadyOrder order(run.shape.num_ranks, id, senders);
-        if (order.back && order.back * sizeof(ReadyTarget) <= UBSizeBytes - mte_ops.ub.used)
-            targets = reinterpret_cast<__ubuf__ ReadyTarget*>(static_cast<uintptr_t>(mte_ops.ub.used));
-        uint32_t owned = id;
         for (uint32_t k = 0; k < run.shape.num_ranks; ++k) {
-            if (k == run.shape.rank) {
-                if (targets && k == owned) {
-                    auto* target = targets + order.take(ReadyPath::self);
-                    target->destination = 0;
-                    target->peer = k;
-                    target->path = ReadyPath::self;
-                    owned += senders;
-                }
-                continue;
-            }
+            if (k == run.shape.rank) continue;
             const auto* c = channel(k, false);
             uint64_t base = 0;
             if (!c || c->peer_rank != k || c->backend > static_cast<uint32_t>(CommBackend::kTileXrUrma) ||
@@ -74,20 +56,6 @@ struct DeviceIO {
                                         !data.cache_header(*c, cache + k))) {
                 configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID;
                 return;
-            }
-            if (targets && k == owned) {
-                const bool mapped = is_mte(c->backend);
-                uint64_t destination = 0;
-                if (!ready_address(*c, mapped, run.shape.rank, notify_source(), destination)) {
-                    configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID;
-                    return;
-                }
-                const auto path = mapped ? ReadyPath::mapped : ReadyPath::urma;
-                auto* target = targets + order.take(path);
-                target->destination = destination;
-                target->peer = k;
-                target->path = path;
-                owned += senders;
             }
         }
         asc_sync_data_barrier(DSB_UB);
@@ -172,7 +140,6 @@ struct DeviceIO {
             static_cast<ObjectKind>(e.object_kind), e.object_id, e.expected, e.observed);
     }
     __aicore__ uint32_t poll_data() { return poll_completions(data); }
-    __aicore__ void poll_tail() { if (data.can_poll()) data.poll_one(); }
     __aicore__ void flush_ready() { data.flush(); }
     __aicore__ uint32_t service() {
         data.flush();
@@ -248,29 +215,15 @@ struct DeviceIO {
         goal = 0;
         return true;
     }
-    __aicore__ ReadyTarget ready_target(uint32_t logical, uint32_t senders) const {
-        if (!targets) return {0u, logical, ReadyPath::generic};
-        const auto* t = targets + logical / senders;
-        return {t->destination, t->peer, t->path};
-    }
-    __aicore__ bool notify_ready(const ReadyTarget& target) {
-        if (target.path == ReadyPath::urma) {
-            uint64_t goal = 0;
-            return data.write_cached(peers + target.peer, notify_source(), target.destination, 4u, goal);
-        }
-        if (target.path == ReadyPath::mapped) {
-            mte_copy(notify_source(), target.destination, 32u);
-            return true;
-        }
-        return notify(target.peer, false);
-    }
     __aicore__ bool notify(uint32_t peer, bool abort) {
         if (peer == run.shape.rank) {
             store(abort ? run.regions.peer_abort : run.regions.c_return_ctrl, run.shape.rank, run.epoch);
             return true;
         }
         uint64_t goal = 0;
-        return write(channel(peer, abort), notify_source(), uint64_t{run.shape.rank} * kSignalStrideBytes,
+        const uint64_t source = run.workspace_base + run.regions.c_send_staging.offset +
+            uint64_t{id} * kSignalStrideBytes;
+        return write(channel(peer, abort), source, uint64_t{run.shape.rank} * kSignalStrideBytes,
             4, true, abort, goal);
     }
     __aicore__ uint32_t expect(uint32_t t) const {

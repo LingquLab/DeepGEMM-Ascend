@@ -35,7 +35,6 @@ struct StopSignals {
         static_assert(kNumPools == 5u);
         if (local_only() || four(pools) || MemOps::load32(pools + 4u * stride) == epoch) return true;
         if (ranks == 8u) return fixed<8>();
-#if defined(DEEP_GEMM_COMBINE_UNROLL_EP16) && DEEP_GEMM_COMBINE_UNROLL_EP16
         if (ranks == 16u) {
             // S3-A: independent groups. Always sample all sixteen peer slots.
             const bool a = four(peers);
@@ -44,9 +43,6 @@ struct StopSignals {
             const bool d = four(peers + 12u * stride);
             return (a || b) || (c || d);
         }
-#else
-        if (ranks == 16u) return fixed<16>();
-#endif
         if (ranks == 32u) return fixed<32>();
         uint32_t i = 0;
         for (; i + 4u <= ranks; i += 4u)

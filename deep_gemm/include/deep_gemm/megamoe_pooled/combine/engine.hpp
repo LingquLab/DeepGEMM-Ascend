@@ -13,7 +13,6 @@ inline constexpr uint32_t kPendingBlocks = 16u;
 inline constexpr uint32_t kLookahead = 4u;
 inline constexpr uint32_t kPollEveryBlocks = 4u;
 inline constexpr uint32_t kNotifyBurst = 4u;
-inline constexpr uint32_t kTailPollBudget = 3u;
 enum class DrainReason { window, wait, pressure, abort, tail };
 enum class StopSite { step, segment, ack, free_slot, notify, reduce, finish };
 
@@ -242,20 +241,7 @@ struct Engine {
         if (live) io.drain_mte(reason);
         if (reason == DrainReason::abort) return;
         io.flush_data(reason == DrainReason::wait ? 4u : 1u);
-        if (live && !retire()) return;
-        // One short pass after the last flush, before the Free scan. A late
-        // NIC must still yield to Abort, slot progress and the driver timeout.
-        if (reason == DrainReason::tail && pending_count) {
-            for (uint32_t i = 0; i < kTailPollBudget && pending_count; ++i) {
-                if (io.local_stopped()) return;
-                io.poll_tail();
-                if (io.transport_error()) {
-                    fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
-                    return;
-                }
-                if (!retire()) return;
-            }
-        }
+        if (live) retire();
     }
 
     __aicore__ DrainReason interruption() const {
@@ -326,20 +312,12 @@ struct Engine {
             if (!all_private(p.data_done, g.send)) return;
             all_data_done = true;
         }
-        // next_peer is the logical owner cursor. The cached order may
-        // differ, so advance only after successfully posting the actual peer.
-        bool flush = false;
+        const uint32_t first = next_peer;
         for (uint32_t n = 0; n < kNotifyBurst && next_peer < io.run.shape.num_ranks; ++n) {
-            const auto target = io.ready_target(next_peer, g.send);
-            if (flush && (target.path == ReadyPath::mapped || target.path == ReadyPath::self)) {
-                io.flush_ready();  // let the NIC run during the synchronous local copies
-                flush = false;
-            }
-            if (io.stopped(StopSite::notify) || !io.notify_ready(target)) break;
-            flush = target.path == ReadyPath::urma || target.path == ReadyPath::generic;
+            if (io.stopped(StopSite::notify) || !io.notify(next_peer, false)) break;
             next_peer += g.send;
         }
-        if (flush) io.flush_ready();
+        if (first != next_peer) io.flush_ready();
         if (next_peer >= io.run.shape.num_ranks && !notified && io.drained() &&
             !io.transport_error() && !io.stopped(StopSite::notify)) {
             io.private_store(p.notify_done + id, io.run.epoch);

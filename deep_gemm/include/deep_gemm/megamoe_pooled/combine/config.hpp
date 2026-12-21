@@ -44,24 +44,6 @@ __aicore__ inline Groups groups(uint32_t n) {
     return s > 0u && s < n ? Groups{s, n - s} : Groups{};
 }
 
-// N2: private table for the Send worker's notification destinations.
-// Store URMA targets at the front, mapped and local targets at the back.
-enum class ReadyPath : uint32_t { generic, urma, mapped, self };
-struct ReadyTarget {
-    uint64_t destination;
-    uint32_t peer;
-    ReadyPath path;
-};
-static_assert(sizeof(ReadyTarget) == 16u);
-struct ReadyOrder {
-    uint32_t front = 0, back;
-    __aicore__ ReadyOrder(uint32_t ranks, uint32_t id, uint32_t senders)
-        : back(id < ranks ? 1u + (ranks - id - 1u) / senders : 0u) {}
-    __aicore__ uint32_t take(ReadyPath path) {
-        return path == ReadyPath::urma ? front++ : --back;
-    }
-};
-
 struct Segment { uint32_t begin, end; };
 __aicore__ inline Segment partition(uint32_t valid, uint32_t b, uint32_t id, uint32_t n) {
     const uint32_t q = valid / n, rem = valid % n;
@@ -222,13 +204,6 @@ __aicore__ inline bool remote_address(__gm__ const CommChannelDesc& c, bool cont
         checked_add_u64(c.remote_reg_base, c.remote_reg_bytes, end) &&
         checked_add_u64(c.remote_reg_base, active, address) &&
         checked_add_u64(address, off, address);
-}
-
-__aicore__ inline bool ready_address(__gm__ const CommChannelDesc& channel, bool mapped,
-                                    uint32_t source_rank, uint64_t source, uint64_t& destination) {
-    return remote_address(channel, true, uint64_t{source_rank} * kSignalStrideBytes,
-                          mapped ? 32u : 4u, destination) &&
-           (mapped || registered_source(channel, source, 4u));
 }
 
 #ifndef __CCE__

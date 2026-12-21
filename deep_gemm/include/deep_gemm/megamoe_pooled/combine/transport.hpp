@@ -29,7 +29,6 @@ struct Queue {
     __gm__ TileXR::UDMACQCtx* cq = nullptr;
     __ubuf__ uint8_t* scratch;
     uint32_t head = 0, committed = 0, tail = 0, cq_tail = 0, posted_cq = 0, staged = 0;
-    uint32_t batch_limit = 0;
     uint32_t error = 0, qp = 0, domain = 0, device = 0, physical_sq = 0, physical_cq = 0;
     uint64_t issued = 0, retired = 0;
 
@@ -100,23 +99,21 @@ struct Queue {
         staged = 0;
     }
 
-    // One producer per QP. Reserve one CQE and a bounded SQ prefix only
-    // when starting a batch. Polling can only increase the available space.
+    // bind() has verified both fixed depths. Reserve room for the completion
+    // of the current batch before accepting a new WQE.
     __aicore__ bool reserve() {
-        if (staged) return true;
-        constexpr uint32_t capacity = TileXR::TILEXR_UDMA_SQ_BB_COUNT - 1u;
-        const uint32_t used = head - tail;
-        if (used >= capacity || posted_cq - cq_tail >= TileXR::TILEXR_UDMA_CQ_DEPTH - 1u)
+        if (head - tail >= TileXR::TILEXR_UDMA_SQ_BB_COUNT - 1u ||
+            posted_cq - cq_tail >= TileXR::TILEXR_UDMA_CQ_DEPTH - 1u) {
+            flush();
             return false;
-        const uint32_t available = capacity - used;
-        batch_limit = available < kBatch ? available : kBatch;
+        }
         return true;
     }
 
     __aicore__ bool submit(uint64_t& sequence) {
         ++head;
         sequence = ++issued;
-        if (++staged == batch_limit) flush();
+        if (++staged == kBatch) flush();
         return true;
     }
 

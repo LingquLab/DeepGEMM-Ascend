@@ -279,9 +279,9 @@ struct Observer : c::DeviceIO<Out, RMS> {
         if (bypass) ++metrics[bypass_blocks];
         if (pending > metrics[peak_pending]) metrics[peak_pending] = pending;
     }
-    __aicore__ bool notify_ready(const c::ReadyTarget& target) {
-        const bool posted = Base::notify_ready(target);
-        if (posted) p::DeviceMemOps::store64(&ready_stamps[target.peer].tick, now());
+    __aicore__ bool notify(uint32_t peer, bool abort) {
+        const bool posted = Base::notify(peer, abort);
+        if (posted && !abort) p::DeviceMemOps::store64(&ready_stamps[peer].tick, now());
         return posted;
     }
     __aicore__ void record_commit(uint32_t before) {
@@ -331,20 +331,6 @@ struct Observer : c::DeviceIO<Out, RMS> {
     __aicore__ void poll_data() {
         const auto start = now();
         count_polls(true);
-        service_ticks += now() - start;
-    }
-    __aicore__ void poll_tail() {
-        if (!Base::data.can_poll()) return;
-        const auto start = now();
-        const auto before = Base::data.cq_tail;
-        Base::poll_tail();
-        ++polls;
-        if (!diagnostics[first_poll_tick]) diagnostics[first_poll_tick] = start;
-        diagnostics[last_poll_tick] = start;
-        if (before != Base::data.cq_tail) {
-            ++completions;
-            metrics[last_data_cqe_tick] = now();
-        }
         service_ticks += now() - start;
     }
     __aicore__ void service() {

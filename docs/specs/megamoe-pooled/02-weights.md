@@ -4,6 +4,8 @@
 
 直接对接 [GMM](03-gmm.md)，并读取 [Dispatch](01-dispatch.md) 发布的 `ExpertBlockCount` 以跳过已确认为 0 行的空专家。
 
+> 2026-12-19 新增用户授权的单模块6+6常驻优化，见[独立版本设计](02-weights-resident6.md)和[单卡验证报告](results/02-weights-resident6-20261219.md)。该入口不替代本文件公共v2 3+3协议，尚未接入真实GMM。
+
 ## 1. 交付边界与核心机制（`MM-008`/`MM-016`）
 
 > **合入与分支迁移约束**：本分支旧提交 `17070d9` 基于已废弃的 v1 动态 `Req` 协议与私有 `contract.hpp`，禁止直接合入 `codex/megamoe-pooled-dev`。Stage 0 公共头文件 `deep_gemm/include/deep_gemm/megamoe_pooled/common.hpp` 已在公共分支落地（`19c7d2c` / `651d025`）。W 模块需基于最新 `codex/megamoe-pooled-dev` 复用内部已验证的 K128 FP4→FP8 UB 展开内核，按下方 v2 协议以单 TU 头文件内联方式实现 `run_weights_pool` 并进入阶段 1 合入（见 [README §6、§7](README.md)）。

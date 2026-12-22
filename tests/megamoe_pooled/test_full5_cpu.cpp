@@ -937,17 +937,30 @@ static void launch_cluster_full5(std::vector<std::unique_ptr<Full5Rank>>& ranks)
                 weights::run_weights_worker<HostAtomicMemOps>(plan, i, nw, exp);
             });
         }
+        const bool ext_disp = (ns >= 2u);
         for (uint32_t i = 0u; i < ng; ++i) {
-            threads.emplace_back([st, i]() {
+            threads.emplace_back([st, i, ext_disp]() {
                 CpuGmmTileExecutor exec{};
-                run_gmm_worker<HostAtomicMemOps>(st->cfg, i, exec);
+                run_gmm_worker<HostAtomicMemOps>(st->cfg, i, exec, ext_disp);
             });
         }
-        for (uint32_t i = 0u; i < ns; ++i) {
-            threads.emplace_back([st, i, ns]() {
-                CpuSwigluTileEngine exec{};
-                swiglu::run_swiglu_pool_impl<HostAtomicMemOps>(st->cfg, i, ns, exec);
+        if (ext_disp) {
+            threads.emplace_back([st]() {
+                run_gmm_dispatcher_worker<HostAtomicMemOps>(st->cfg, false);
             });
+            for (uint32_t i = 0u; i < ns - 1u; ++i) {
+                threads.emplace_back([st, i, ns]() {
+                    CpuSwigluTileEngine exec{};
+                    swiglu::run_swiglu_pool_impl<HostAtomicMemOps>(st->cfg, i, ns - 1u, exec);
+                });
+            }
+        } else {
+            for (uint32_t i = 0u; i < ns; ++i) {
+                threads.emplace_back([st, i, ns]() {
+                    CpuSwigluTileEngine exec{};
+                    swiglu::run_swiglu_pool_impl<HostAtomicMemOps>(st->cfg, i, ns, exec);
+                });
+            }
         }
         for (uint32_t i = 0u; i < nc; ++i) {
             threads.emplace_back([&ranks, st, i, nc]() {

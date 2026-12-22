@@ -292,6 +292,7 @@ public:
     uint32_t O;
     uint32_t plan_scan_cursor = 0u;
     uint32_t abort_scan_cursor = 0u;
+    bool external_dispatcher = false;
 
     __aicore__ GmmDispatcher(const RunConfig& run_cfg)
         : cfg(run_cfg),
@@ -776,7 +777,9 @@ public:
 
         // Priority 2/3: Routed GMM1 & Routed GMM2 under bounded admission window + watermark.
         const uint32_t min_wave_routed = (A_routed != 0u) ? ((hdr->num_workers + A_routed - 1u) / A_routed) : 1u;
-        const uint32_t auto_routed_cap = (hdr->num_workers <= 1u) ? 1u : (min_wave_routed + 3u);
+        const uint32_t auto_routed_cap =
+            (hdr->num_workers <= 1u) ? 1u
+                                     : (external_dispatcher ? (2u * min_wave_routed) : (min_wave_routed + 3u));
         const uint32_t routed_cap = (kRoutedActiveCapOverride != 0u) ? kRoutedActiveCapOverride : auto_routed_cap;
 
         if (hdr->active_routed_jobs < routed_cap &&
@@ -929,20 +932,22 @@ public:
     __aicore__ bool step_traced(bool& out_progressed, bool force_full_abort_scan, OnWeightEvt&& on_evt) {
         if (hdr->initialized == 0u) init();
         ++hdr->step_iter;
+        const uint32_t target_aborted =
+            external_dispatcher ? hdr->num_workers : (hdr->num_workers > 0u ? hdr->num_workers - 1u : 0u);
         bool progressed = retire_completed_jobs();
         if (check_external_abort(force_full_abort_scan)) {
             out_progressed = true;
-            return MemOps::load32(&hdr->aborted_workers.value) + 1u >= hdr->num_workers;
+            return MemOps::load32(&hdr->aborted_workers.value) >= target_aborted;
         }
         if (poll_upstream_signals()) progressed = true;
         if (hdr->aborted != 0u) {
             out_progressed = true;
-            return MemOps::load32(&hdr->aborted_workers.value) + 1u >= hdr->num_workers;
+            return MemOps::load32(&hdr->aborted_workers.value) >= target_aborted;
         }
         if (advance_weight_pools_traced(on_evt)) progressed = true;
         if (hdr->aborted != 0u) {
             out_progressed = true;
-            return MemOps::load32(&hdr->aborted_workers.value) + 1u >= hdr->num_workers;
+            return MemOps::load32(&hdr->aborted_workers.value) >= target_aborted;
         }
         if (publish_ready_jobs()) progressed = true;
         out_progressed = progressed;
@@ -1004,9 +1009,51 @@ struct GmmExecutorPrefetch {
 // Generic decentralized G-pool worker loop (shared by Ascend A5 AIC & Host CPU)
 // -----------------------------------------------------------------------------
 
+// Dedicated external (AIV) GMM dispatcher loop: frees all N_G AIC cores for 100% Cube compute
+// while providing sub-microsecond retirement, WReady/WFree turnaround, and watermark replenishment.
+template <typename MemOps>
+__aicore__ inline void run_gmm_dispatcher_worker(
+    const RunConfig& cfg, bool publish_idle_diag = false
+) {
+    GmmDispatcher<MemOps> dispatcher(cfg);
+    dispatcher.external_dispatcher = true;
+    dispatcher.init();
+    auto* hdr = dispatcher.hdr;
+    uint32_t idle_spins = 0u;
+    uint32_t last_idle_diag = 0xffffffffu;
+
+    while (true) {
+        bool progressed = false;
+        const bool force_abort = (idle_spins >= 256u && ((idle_spins & 63u) == 0u));
+        const bool done = dispatcher.step(progressed, force_abort);
+        if (publish_idle_diag) {
+            const uint32_t diag = (hdr->ready_gmm1_count & 0xffu) |
+                                  ((hdr->ready_gmm2_count & 0xffu) << 8u) |
+                                  ((hdr->wait_x_count & 0xffu) << 16u) |
+                                  ((hdr->d_end_seen != 0u ? 1u : 0u) << 24u);
+            if (diag != last_idle_diag) {
+                last_idle_diag = diag;
+                MemOps::store32(&hdr->idle_diag.value, diag);
+            }
+        }
+        if (done) break;
+        if (hdr->aborted != 0u) {
+            MemOps::backoff(8u);
+            continue;
+        }
+        if (!progressed) {
+            ++idle_spins;
+            MemOps::backoff(idle_spins < 16u ? 4u : 8u);
+        } else {
+            idle_spins = 0u;
+        }
+    }
+}
+
 template <typename MemOps, typename TileExecutor>
 __aicore__ inline void run_gmm_worker(
-    const RunConfig& cfg, uint32_t worker_id, TileExecutor& executor
+    const RunConfig& cfg, uint32_t worker_id, TileExecutor& executor,
+    bool external_dispatcher = false
 ) {
     auto* hdr = gmm_header_ptr(cfg);
     auto* const local_stop_sig = signal_ptr(cfg.workspace_base, cfg.regions.local_stop, 0u);
@@ -1194,7 +1241,7 @@ __aicore__ inline void run_gmm_worker(
         }
     };
 
-    if (worker_id == 0u) {
+    if (!external_dispatcher && worker_id == 0u) {
         GmmDispatcher<MemOps> dispatcher(cfg);
         dispatcher.init();
         uint32_t idle_spins = 0u;

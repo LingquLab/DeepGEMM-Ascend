@@ -680,21 +680,40 @@ struct GmmExecutorTraceHook<AicTileExecutor<kEnableTrace>, void> {
 // Pool entry point (called from integrated 5-module mega-kernel or standalone)
 // -----------------------------------------------------------------------------
 
-// Standard pool-level device entry required by entry.hpp (README.md §6.2, §7.3)
-__aicore__ inline void run_gmm_pool(
-    const RunConfig& run, uint32_t local_id, uint32_t pool_size
+__aicore__ inline void run_gmm_pool_impl(
+    const RunConfig& run, uint32_t local_id, uint32_t pool_size, bool external_dispatcher
 ) {
     if (local_id >= pool_size || pool_size == 0u || pool_size > kMaxAICores) return;
     if (run.gmm_trace_enabled != 0u && run.gmm_trace_buf != 0u) {
         auto* tbuf = reinterpret_cast<__gm__ GmmTraceBuffer*>(static_cast<uintptr_t>(run.gmm_trace_buf));
         AicTileExecutor<true> executor(tbuf, local_id);
-        run_gmm_worker<DeviceMemOps>(run, local_id, executor);
+        run_gmm_worker<DeviceMemOps>(run, local_id, executor, external_dispatcher);
         executor.finish();
     } else {
         AicTileExecutor<false> executor(nullptr, local_id);
-        run_gmm_worker<DeviceMemOps>(run, local_id, executor);
+        run_gmm_worker<DeviceMemOps>(run, local_id, executor, external_dispatcher);
         executor.finish();
     }
+}
+
+// Standard pool-level device entry required by entry.hpp (README.md §6.2, §7.3)
+__aicore__ inline void run_gmm_pool(
+    const RunConfig& run, uint32_t local_id, uint32_t pool_size
+) {
+    run_gmm_pool_impl(run, local_id, pool_size, false);
+}
+
+// Pure-compute AIC entry paired with run_gmm_dispatcher_aiv (all N_G AICs compute 100%)
+__aicore__ inline void run_gmm_pool_external_dispatch(
+    const RunConfig& run, uint32_t local_id, uint32_t pool_size
+) {
+    run_gmm_pool_impl(run, local_id, pool_size, true);
+}
+
+// Dedicated AIV entry for external GMM scheduling (borrows 1 spare SwiGLU AIV so all 32 AICs compute)
+__aicore__ inline void run_gmm_dispatcher_aiv(const RunConfig& run, bool publish_idle_diag = false) {
+    run_gmm_dispatcher_worker<DeviceMemOps>(run, publish_idle_diag);
+    asc_sync_pipe(PIPE_ALL);
 }
 
 template <bool kEnableTrace = false>

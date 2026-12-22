@@ -95,7 +95,7 @@ std::vector<uint8_t> successful_image(t::Snapshot& snapshot) {
         for (uint32_t b = 0; b < snapshot.nblocks; ++b)
             *p::signal_ptr(base, r.c_private_progress, progress.send_done(b, i, groups)) = 1u;
     }
-    for (uint32_t i = 0; i < groups.reduce; ++i)
+    for (uint32_t i = 0; i < c::reduce_workers(o.aivs); ++i)
         *p::signal_ptr(base, r.c_private_progress, progress.reduce_done + i) = epoch;
     std::vector<uint8_t> output(snapshot.output_bytes() + 128u, 0xcc);
     for (uint32_t token = 0; token < o.tokens; ++token) {

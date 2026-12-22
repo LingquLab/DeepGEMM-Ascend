@@ -861,7 +861,8 @@ static void test_reduce_batches() {
         REQUIRE(rank.engines.back()->all_ready() && io.last_ready == 0);
     }
     for (uint32_t workers : {1u, 2u}) {
-        const uint32_t tokens = workers == 1u ? 9u : c::kReduceTokensPerStep + 9u;
+        const uint32_t owned = workers == 1u ? 9u : c::kReduceTokensPerStep + 9u;
+        const uint32_t tokens = workers == 1u ? owned : owned * 2u - 1u;
         World world(1, tokens, 1, 0, 1, workers);
         world.hold_route = true;
         auto& rank = *world.ranks[0];
@@ -870,16 +871,16 @@ static void test_reduce_batches() {
         REQUIRE(!io.outputs && io.load(rank.run.regions.c_return_ctrl) == rank.run.epoch);
         world.hold_route = false;
         const uint32_t step_tokens = workers == 1u ? c::kSingleAivTokensPerStep : c::kReduceTokensPerStep;
-        for (unsigned expected = step_tokens; ; expected = std::min(tokens, expected + step_tokens)) {
+        for (unsigned expected = step_tokens; ; expected = std::min(owned, expected + step_tokens)) {
             world.progress();
             REQUIRE(io.outputs == expected);
-            REQUIRE(rank.engines.back()->reduced == (expected == tokens));
-            if (expected == tokens) break;
+            REQUIRE(rank.engines.back()->reduced == (expected == owned));
+            if (expected == owned) break;
         }
         world.finish(); world.verify();
     }
     for (unsigned kind : {0u, 1u, 2u}) for (unsigned stop_after : {2u, 8u, 9u, 32u, 33u, 41u}) {
-        World world(1, 41, 1, 0, 1, 2);
+        World world(1, 81, 1, 0, 1, 2);
         auto& rank = *world.ranks[0];
         auto& io = *rank.adapters.back();
         io.stop_after_outputs = stop_after;
@@ -933,7 +934,7 @@ static void test_mte_windows() {
 
 static void test_token_prefetch() {
     for (unsigned mode : {0u, 1u, 2u, 3u}) {
-        World world(2, 19, 6, 0, 2, 4, mode == 2, mode == 3, 5120);
+        World world(2, 39, 6, 0, 2, 4, mode == 2, mode == 3, 5120);
         auto& rank = *world.ranks[0];
         auto& io = *rank.adapters[2];
         world.hold_ready = 1;
@@ -956,13 +957,16 @@ static void test_token_prefetch() {
             REQUIRE(io.max_prefetched == (pipeline ? 2u : 0u));
             REQUIRE(io.mask_reads == 10u && io.map_reads == 50u);
             REQUIRE(io.plan_fences == (pipeline ? 1u : 0u));
+            // Send workers also collaboratively reduce their share after NotifyDone.
+            REQUIRE(rank.adapters[0]->outputs == 10u && rank.adapters[1]->outputs == 9u);
         }
     }
     // P2: continuous prefetch across kReduceTokensPerStep boundary and clean
     // drain when a full Stop triggers right at the batch boundary.
     if (c::ub_plan(ShapeConfig{1, 0, 1, 0, 1, 1, 6, 5120, 512, 1, 0}, false, false).q == 5120) {
         for (bool stop_at_boundary : {false, true}) {
-            const uint32_t tokens = c::kReduceTokensPerStep + 5u;
+            const uint32_t owned = c::kReduceTokensPerStep + 5u;
+            const uint32_t tokens = owned * 2u - 1u;
             World world(1, tokens, 6, 0, 1, 2, false, false, 5120);
             auto& rank = *world.ranks[0];
             auto& io = *rank.adapters[1];
@@ -978,9 +982,10 @@ static void test_token_prefetch() {
                 REQUIRE(io.stopped() && io.prefetched[0] == kNone && io.prefetched[1] == kNone);
                 REQUIRE(!io.load(rank.run.regions.c_end));
             } else {
-                REQUIRE(io.prefetched[0] == c::kReduceTokensPerStep && io.prefetched[1] == kNone);
+                REQUIRE(io.prefetched[0] == c::kReduceTokensPerStep * 2u && io.prefetched[1] == kNone);
                 world.finish(); world.verify();
-                REQUIRE(io.outputs == tokens && io.prefetches == tokens && io.max_prefetched == 2u);
+                REQUIRE(io.outputs == owned && io.prefetches == owned && io.max_prefetched == 2u);
+                REQUIRE(rank.adapters[0]->outputs == tokens - owned);
             }
         }
     }
@@ -989,9 +994,10 @@ static void test_token_prefetch() {
 static void test_route_planning() {
     if (c::ub_plan(ShapeConfig{1, 0, 2, 0, 1, 1, 6, 5120, 512, 1, 0}, false, false).q != 5120) return;
     // Hold the last notification. Release it immediately, halfway through
-    // an eight-token batch, or after exhausting the bounded plan cache.
+    // a batch, or after exhausting the bounded plan cache.
     for (uint32_t polls : {0u, 1u, c::kPlanCapacity / c::kPlansPerPoll + 2u}) {
-        const uint32_t tokens = polls > 1u ? c::kPlanCapacity + 5u : 13u;
+        const uint32_t owned = polls > 1u ? c::kPlanCapacity + 5u : 13u;
+        const uint32_t tokens = owned * 2u - 1u;
         World world(2, tokens, 6, 0, 4, 2, false, false, 5120);
         auto& rank = *world.ranks[0];
         auto& io = *rank.adapters.back();
@@ -1014,14 +1020,15 @@ static void test_route_planning() {
         }
         world.hold_ready = kNone;
         world.progress();
-        REQUIRE(io.outputs == std::min(tokens, c::kReduceTokensPerStep) && engine.planned == cached);
+        REQUIRE(io.outputs == std::min(owned, c::kReduceTokensPerStep) && engine.planned == cached);
         world.finish(); world.verify();
         REQUIRE(engine.plan_cursor == cached && io.plan_fences == (cached ? 1u : 0u));
-        REQUIRE(io.mask_reads == tokens && io.map_reads == tokens * 6u - (tokens + 1u) / 2u);
+        REQUIRE(io.mask_reads == owned && io.map_reads == owned * 5u);
     }
 
-    // The 8+8 split resolves 32 noncontiguous tokens per reducer before
-    // any data is ready. No additional mapping reads are needed at Reduce.
+    // Collaborative 16-AIV Reduce splits 256 tokens evenly across all 16
+    // workers (16 tokens each). Dedicated reducers pre-plan all 16 tokens
+    // while waiting; Send workers join Reduce after NotifyDone.
     {
         World world(1, 256, 6, 0, 4, 16, false, false, 5120);
         auto& rank = *world.ranks[0];
@@ -1029,28 +1036,36 @@ static void test_route_planning() {
         for (unsigned i = 0; i < 12; ++i) world.progress();
         for (unsigned i = 8; i < 16; ++i) {
             const auto& io = *rank.adapters[i];
-            REQUIRE(io.mask_reads == 32 && io.map_reads == 32 * (5u + i % 2u));
+            REQUIRE(io.mask_reads == 16 && io.map_reads == 16 * (5u + i % 2u));
             REQUIRE(!io.prefetches && !io.outputs);
+        }
+        for (unsigned i = 0; i < 8; ++i) {
+            const auto& io = *rank.adapters[i];
+            REQUIRE(!io.mask_reads && !io.prefetches && !io.outputs);
         }
         world.hold_gdone = kNone;
         world.finish(); world.verify();
         for (unsigned i = 8; i < 16; ++i) {
             const auto& io = *rank.adapters[i];
-            REQUIRE(io.mask_reads == 32 && io.map_reads == 32 * (5u + i % 2u));
-            REQUIRE(io.outputs == 32 && io.plan_fences == 1);
+            REQUIRE(io.mask_reads == 16 && io.map_reads == 16 * (5u + i % 2u));
+            REQUIRE(io.outputs == 16 && io.plan_fences == 1);
+        }
+        for (unsigned i = 0; i < 8; ++i) {
+            const auto& io = *rank.adapters[i];
+            REQUIRE(io.outputs == 16 && io.mask_reads == 16);
         }
     }
 
     // Invalid mapping beyond the initial pair, or a peer abort between
     // polls. Neither may lead to a Return read or a successful ReduceDone.
     for (bool abort : {false, true}) {
-        World world(1, 12, 6, 0, 1, 2, false, false, 5120);
+        World world(1, 24, 6, 0, 1, 2, false, false, 5120);
         auto& rank = *world.ranks[0];
         auto& io = *rank.adapters.back();
         auto& engine = *rank.engines.back();
         world.hold_gdone = 0;
         if (!abort)
-            region_ptr<uint32_t>(rank.run.workspace_base, rank.run.regions.return_map)[6 * 5] = kNone;
+            region_ptr<uint32_t>(rank.run.workspace_base, rank.run.regions.return_map)[6 * 10] = kNone;
         world.progress();
         REQUIRE(io.mask_reads == c::kPlansPerPoll);
         if (abort) io.store(rank.run.regions.peer_abort, 0, rank.run.epoch);
@@ -1068,11 +1083,11 @@ static void test_final_gates() {
         World world(1, 0, 1, 0, 3, 6);
         auto& rank = *world.ranks[0];
         auto& e = *rank.engines[0]; auto& io = *rank.adapters[0];
-        e.data_done = e.all_data_done = e.notified = e.releases_done = true;
+        e.data_done = e.all_data_done = e.notified = e.releases_done = e.reduced = true;
         io.store(rank.run.regions.nblocks, 0, 4u);
         for (uint32_t i = 0; i < e.g.send; ++i)
             io.private_store(e.p.notify_done + i, gate == 0u && i == 1u ? rank.run.epoch - 1u : rank.run.epoch);
-        for (uint32_t i = 0; i < e.g.reduce; ++i)
+        for (uint32_t i = 0; i < e.reduce_stride; ++i)
             io.private_store(e.p.reduce_done + i, gate == 1u && i == 2u ? rank.run.epoch - 1u : rank.run.epoch);
         io.store(rank.run.regions.c_return_ctrl, 0, gate == 2u ? 0u : rank.run.epoch);
         for (uint32_t i = 0; i < 3u; ++i)

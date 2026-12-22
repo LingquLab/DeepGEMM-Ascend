@@ -301,7 +301,7 @@ struct Snapshot {
                 require(*p::signal_ptr(base, r.c_private_progress, progress.send_done(b, i, groups)) ==
                         (b < nblocks ? 1u : 0u), "incorrect SendDone");
         }
-        for (uint32_t i = 0; i < groups.reduce; ++i)
+        for (uint32_t i = 0; i < c::reduce_workers(options.aivs); ++i)
             require(*p::signal_ptr(base, r.c_private_progress, progress.reduce_done + i) == run.epoch, "missing ReduceDone");
         const auto* returned = p::region_ptr<uint16_t>(base, r.return_buf);
         const uint64_t capacity = uint64_t{options.topk} * run.shape.num_max_tokens_per_rank;

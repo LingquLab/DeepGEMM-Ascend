@@ -529,7 +529,7 @@ void execute(Runtime& runtime, const t::Options& options) {
         const auto group = c::groups(options.aivs);
         for (uint32_t worker = 0; worker < options.aivs; ++worker) {
             const auto& record = traces[worker];
-            const bool sender = worker < group.send, reducer = options.aivs == 1 || !sender;
+            const bool sender = worker < group.send, reducer = true;
 #ifdef DEEP_GEMM_COMBINE_D7
             if (!pooled_combine_trace::valid_stages(record, epoch, options.rank(), worker, sender, reducer)) {
                 print_trace(record, "COMBINE_TRACE_LIGHT_INVALID", options.world());
@@ -559,9 +559,10 @@ void execute(Runtime& runtime, const t::Options& options) {
                 }
 #endif
             }
-            const uint32_t local = options.aivs == 1 ? 0 : worker - group.send;
-            const uint32_t reduce_tokens = reducer && local < options.tokens ?
-                1u + (options.tokens - 1u - local) / group.reduce : 0u;
+            const uint32_t rslot = c::reduce_slot(worker, options.aivs);
+            const uint32_t rcount = c::reduce_workers(options.aivs);
+            const uint32_t reduce_tokens = rslot < options.tokens ?
+                1u + (options.tokens - 1u - rslot) / rcount : 0u;
             t::require(record.send_rows == send_rows && record.reduce_tokens == reduce_tokens,
                        "trace row/token count mismatch");
 #ifdef DEEP_GEMM_COMBINE_D7

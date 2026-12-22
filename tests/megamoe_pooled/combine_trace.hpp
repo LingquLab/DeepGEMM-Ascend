@@ -357,13 +357,11 @@ struct Observer : c::DeviceIO<Out, RMS> {
         if (!data_finished) { slot_time += now() - slot_start; ++scans; }
     }
     __aicore__ void observed_ready(uint32_t peer) {
-        if (workers == 1u || Base::id >= senders) {
-            ready_tick = now();
-            ready_peer = peer;
-            const uint32_t ranks = Base::run.shape.num_ranks;
-            auto* matrix = reinterpret_cast<__gm__ uint64_t*>(ready_stamps + ranks);
-            p::DeviceMemOps::store64(matrix + Base::id * ((ranks + 15u) & ~15u) + peer, ready_tick);
-        }
+        ready_tick = now();
+        ready_peer = peer;
+        const uint32_t ranks = Base::run.shape.num_ranks;
+        auto* matrix = reinterpret_cast<__gm__ uint64_t*>(ready_stamps + ranks);
+        p::DeviceMemOps::store64(matrix + Base::id * ((ranks + 15u) & ~15u) + peer, ready_tick);
     }
     __aicore__ void prepare_rows(uint32_t s, uint32_t begin, uint32_t end) {
         const auto start = now();
@@ -488,8 +486,7 @@ struct Observer : c::DeviceIO<Out, RMS> {
         if (Base::id < senders && index == Base::p.data_done + Base::id) {
             mark(data_done, now()); data_finished = true;
         } else if (Base::id < senders && index == Base::p.notify_done + Base::id) mark(notify_done, now());
-        else if ((workers == 1u || Base::id >= senders) &&
-                 index == Base::p.reduce_done + (workers == 1u ? 0u : Base::id - senders))
+        else if (index >= Base::p.reduce_done && index < Base::p.errors)
             mark(reduce_done, now());
     }
     __aicore__ void store(const p::RegionEntry& region, uint64_t index, uint32_t value) {

@@ -49,6 +49,16 @@ __aicore__ inline Groups groups(uint32_t n) {
     return s > 0u && s < n ? Groups{s, n - s} : Groups{};
 }
 
+// Collaborative Reduce: dedicated Reduce workers own slots [0, g.reduce) and
+// start immediately on RankReady; Send workers own slots [g.reduce, n) and
+// join Reduce once NotifyDone drains their Send UB/queues.
+__aicore__ inline uint32_t reduce_workers(uint32_t n) { return n; }
+__aicore__ inline uint32_t reduce_slot(uint32_t id, uint32_t n) {
+    if (n == 1u) return 0u;
+    const auto g = groups(n);
+    return id >= g.send ? id - g.send : g.reduce + id;
+}
+
 struct Segment { uint32_t begin, end; };
 __aicore__ inline Segment partition(uint32_t valid, uint32_t b, uint32_t id, uint32_t n) {
     const uint32_t q = valid / n, rem = valid % n;
@@ -86,7 +96,7 @@ __aicore__ inline PrivateLayout private_layout(uint32_t slots, uint32_t workers,
     p.data_done = uint64_t{slots} * g.send;
     p.notify_done = p.data_done + g.send;
     p.reduce_done = p.notify_done + g.send;
-    p.errors = p.reduce_done + g.reduce;
+    p.errors = p.reduce_done + reduce_workers(workers);
     p.tasks = (p.errors + workers) * kSignalStrideBytes;
     uint64_t bytes = 0;
     if (!checked_mul_u64(uint64_t{slots} * g.send, sizeof(SlotTask), bytes) ||

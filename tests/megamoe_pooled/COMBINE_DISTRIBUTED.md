@@ -101,42 +101,33 @@ kernel Task Duration。诊断模式与普通版是不同二进制，不能混合
 
 ## I5 静态 Peer 模板复用
 
-I5 只在独立多机测试入口启用。默认 `COMBINE_I5=0` 保持逐轮生成模板，公共
-`RunConfig`、`run_combine_pool` 和 16 AIV 默认 8+8 分配不变。以 EP16、
-BS256、H5120、TopK6 的 10+6 为主测，8+8 为对照。两台机器设置相同参数，
-按配置分别构建、运行并保存两端报告。每次切换核数都要重编。
+I5 是独立多机入口的默认实现，不再提供关闭编译分支。公共 RunConfig、
+run_combine_pool 和 16 AIV 默认 8+8 分配不变。以 EP16、BS256、H5120、
+TopK6 的 10+6 为主测，8+8 为对照。每次切换核数都要重编。
 
-```bash
-runner=tests/megamoe_pooled/run_combine_profile.py
-export COMBINE_SEND_WORKERS=10  # 对照组设 8
-export COMBINE_I5=1             # 同核数基线设 0，build 和 run 使用相同值
-mode=plain                      # 另跑 d7 定位 send.peers 与 send.init
-python3 "$runner" build --mode "$mode"
-python3 "$runner" run "$NODE_RANK" "$MASTER_ADDR" --mode "$mode"
-# 收齐同组两份报告后
-python3 "$runner" summary /path/to/node0.json /path/to/node1.json
-```
+    runner=tests/megamoe_pooled/run_combine_profile.py
+    export COMBINE_SEND_WORKERS=10  # 对照组设 8
+    mode=plain                      # 另跑 d7 定位 send.peers 与 send.init
+    python3 "$runner" build --mode "$mode"
+    python3 "$runner" run "$NODE_RANK" "$MASTER_ADDR" --mode "$mode"
+    python3 "$runner" summary /path/to/node0.json /path/to/node1.json
 
-I5 构建目录和主核符号增加 `_i5` 后缀。直接调用 `run_combine_distributed.sh build`
-时，plain 默认产物在 `.build/pooled_combine_i5`，启动器需传相应 `--build-dir`。
 所有 rank 在启动前核对表版本和 Send 数。每个进程的 Runtime 只持有一个通信域、
 一组不可变的注册、描述符与队列映射。变更这些资源需重新启动测试。首次校验和上传后，
 准备核按 Send 核生成模板，独立存储在 workspace 之外。EP16 每个 Send 核使用
 1024 B 模板和 4 B 绑定信息。每轮检查表对应的地址与布局，变化时在前一轮退役后重建。
 每个 Send 核一次搬入自己的模板，同时重新绑定数据队列并检查空队列。Ready 和
-Abort 沿用原路径。单核或 UB 放不下模板时回退，注册或队列校验失败会报错。
+Abort 沿用原路径。单核或 UB 放不下模板时自动回退到即时构表，注册或队列校验失败会报错。
 
 节点报告按 rank 保存以下时间，summary 分别取 16 rank 最大值，单位均为 μs。
 
-- `setup_host_us` 包含一次性分配、清零、准备核提交、同步和绑定校验。
-- `setup_device_us` 是准备核的 Task Duration，已包含在 Host 建表时间内。
-- `first_us` 是首轮 Combine 的 Task Duration，预热后再计算稳态 P50 和 P95。
+- setup_host_us 包含一次性分配、清零、准备核提交、同步和绑定校验。
+- setup_device_us 是准备核的 Task Duration，已包含在 Host 建表时间内。
+- first_us 是首轮 Combine 的 Task Duration，预热后再计算稳态 P50 和 P95。
 
-同一核数下用 plain 对比稳态。若 P50 降低，可用
-`ceil(setup_host_us / (P50_off - P50_on))` 粗估摊平建表成本的调用次数。
-该估算忽略首轮差异与主机间并行，仅用于判断复用规模。用 D7 检查
-`send.peers`、`send.init` 和最慢 rank 的 Reduce 尾部。两组先复测 P50 和 P95
-再决定是否调整默认核数。
+同一核数下用 plain 对比稳态。旧版关闭 I5 的数据只能作为历史对照，当前程序不再生成该分支。
+摊平次数可用 setup_host_us 除以开启前后的 P50 差值估算。该估算忽略首轮差异与主机间并行，
+仅用于判断复用规模。用 D7 检查 send.peers、send.init 和最慢 rank 的 Reduce 尾部。
 
 ## D7 通信时间线与首 token 测量
 

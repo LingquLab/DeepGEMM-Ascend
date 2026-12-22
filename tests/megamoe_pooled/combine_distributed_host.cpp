@@ -72,7 +72,6 @@ struct Runtime {
     int64_t reference = 0, deadline = 0;
     pc::Model model{};
     Buffer output, weights, config, descriptors, handles;
-#ifdef DEEP_GEMM_COMBINE_I5
     static constexpr uint64_t table_version = 1;
     Buffer peers;
     t::PeerTableKey peer_key{};
@@ -89,25 +88,22 @@ struct Runtime {
         peers.allocate(layout.bytes());
         acl_check(aclrtMemset(peers.data, peers.bytes, 0, peers.bytes), "clear peer table");
         aclrtFuncHandle prepare = nullptr;
-        acl_check(aclrtBinaryGetFunction(binary, "pooled_combine_prepare_peers", &prepare), "find I5 setup");
+        acl_check(aclrtBinaryGetFunction(binary, "pooled_combine_prepare_peers", &prepare), "find peer setup");
         struct { void* config; void* table; uint64_t bytes; } params{config.data, peers.data, peers.bytes};
         acl_check(aclrtLaunchKernelWithHostArgs(prepare, layout.senders, stream, nullptr,
-                  &params, sizeof(params), nullptr, 0), "prepare I5 peers");
+                  &params, sizeof(params), nullptr, 0), "prepare peer table");
         acl_check(aclrtSynchronizeStream(stream), "retire I5 setup");
         std::vector<uint32_t> bindings(layout.senders);
         const auto bytes = layout.senders * sizeof(uint32_t);
         acl_check(aclrtMemcpy(bindings.data(), bytes, reinterpret_cast<void*>(peers.address() + layout.binding_offset()),
-                             bytes, ACL_MEMCPY_DEVICE_TO_HOST), "read I5 bindings");
+                             bytes, ACL_MEMCPY_DEVICE_TO_HOST), "read peer bindings");
         for (auto word : bindings)
-            t::require(layout.valid(word, run.shape.rank), "I5 peer registration or queue validation failed");
+            t::require(layout.valid(word, run.shape.rank), "peer registration or queue validation failed");
         peer_key = key;
         const auto us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start);
-        std::printf("COMBINE_I5 rank=%u epoch=%u bytes=%u setup_host_us=%.3f\n",
+        std::printf("COMBINE_PEER_SETUP rank=%u epoch=%u bytes=%u setup_host_us=%.3f\n",
                     run.shape.rank, run.epoch, layout.bytes(), us.count());
     }
-#else
-    static constexpr uint64_t table_version = 0;
-#endif
 #ifdef DEEP_GEMM_COMBINE_TRACE
     Buffer traces;
     static constexpr size_t trace_bytes = sizeof(pooled_combine_trace::Output);
@@ -252,9 +248,7 @@ struct Runtime {
         // All ranks reached the final verification barrier and every stream
         // retired before any registered storage or descriptor can be released.
         clock_data.close(); clock_bases.close();
-#ifdef DEEP_GEMM_COMBINE_I5
         peers.close();
-#endif
         descriptors.close(); handles.close(); config.close(); weights.close(); output.close();
 #ifdef DEEP_GEMM_COMBINE_TRACE
         traces.close();
@@ -487,9 +481,7 @@ void execute(Runtime& runtime, const t::Options& options) {
         acl_check(aclrtMemcpy(reinterpret_cast<void*>(workspace), snapshot.run.workspace_bytes,
                              snapshot.image(), snapshot.run.workspace_bytes, ACL_MEMCPY_HOST_TO_DEVICE), "upload snapshot");
         runtime.config.upload(&snapshot.run, sizeof(snapshot.run));
-#ifdef DEEP_GEMM_COMBINE_I5
         runtime.prepare_peers(snapshot.run);
-#endif
         acl_check(aclrtMemset(runtime.output.data, runtime.output.bytes, 0xcc, runtime.output.bytes), "output guards");
 #ifdef DEEP_GEMM_COMBINE_TRACE
         acl_check(aclrtMemset(runtime.traces.data, runtime.traces.bytes, 0, runtime.traces.bytes), "reset traces");
@@ -501,9 +493,7 @@ void execute(Runtime& runtime, const t::Options& options) {
 #ifdef DEEP_GEMM_COMBINE_TRACE
             runtime.traces.data,
 #endif
-#ifdef DEEP_GEMM_COMBINE_I5
             runtime.peers.data,
-#endif
         };
         const auto launch_start = std::chrono::steady_clock::now();
         acl_check(aclrtLaunchKernelWithHostArgs(runtime.kernel, options.aivs, runtime.stream, nullptr,

@@ -14,11 +14,6 @@ for setting in SEND_WORKERS SLICE_CHANNELS; do
     fi
     tuning_flags+=("-DDEEP_GEMM_COMBINE_$setting=$value")
 done
-case "${COMBINE_I5:-0}" in
-    0) ;;
-    1) tuning_flags+=(-DDEEP_GEMM_COMBINE_I5=1) ;;
-    *) echo "COMBINE_I5 must be 0 or 1" >&2; exit 2 ;;
-esac
 mode=${1:-build}
 case "$mode" in
     cpu|sanitize)
@@ -49,7 +44,6 @@ case "${COMBINE_TRACE:-0}" in
     d7|d7-token) build_name=pooled_combine_$COMBINE_TRACE ;;
     *) echo "COMBINE_TRACE must be 0, 1, light, d7 or d7-token" >&2; exit 2 ;;
 esac
-if [[ ${COMBINE_I5:-0} == 1 ]]; then build_name+=_i5; fi
 build_dir=${2:-"$repo_dir/.build/$build_name"}
 mkdir -p -- "$build_dir"
 build_dir=$(cd -- "$build_dir" && pwd)

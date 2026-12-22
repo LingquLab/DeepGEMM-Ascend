@@ -20,7 +20,7 @@ import run_combine_profile as profile
 
 class ProfileTests(unittest.TestCase):
     def setUp(self):
-        env = patch.dict(os.environ, COMBINE_I5="0", COMBINE_SEND_WORKERS="0", COMBINE_SLICE_CHANNELS="0")
+        env = patch.dict(os.environ, COMBINE_SEND_WORKERS="0", COMBINE_SLICE_CHANNELS="0")
         env.start()
         self.addCleanup(env.stop)
 
@@ -47,28 +47,22 @@ class ProfileTests(unittest.TestCase):
     def test_i5_build_and_setup(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(profile, "ROOT", Path(tmp)), \
                 patch.object(profile.subprocess, "run"), contextlib.redirect_stdout(io.StringIO()):
-            old = profile.directory("plain")
-            os.environ["COMBINE_I5"] = "1"
             folder = profile.directory("plain")
-            self.assertNotEqual(old, folder)
             folder.mkdir()
             for file in ("combine.o", "combine_distributed_host"):
                 (folder / file).write_text("I5")
             profile.build("plain")
             manifest = json.loads((folder / "build.json").read_text())
-            self.assertEqual(manifest["settings"]["i5"], 1)
+            self.assertNotIn("i5", manifest["settings"])
             self.assertEqual(profile.kernel_name("d7-token", manifest["settings"]),
-                             "pooled_combine_snapshot_d7_token_i5")
+                             "pooled_combine_snapshot_d7_token")
             log = folder / "rank_0.log"
-            line = "COMBINE_I5 rank=0 epoch=1 bytes=10280 setup_host_us=321.5\n"
+            line = "COMBINE_PEER_SETUP rank=0 epoch=1 bytes=10280 setup_host_us=321.5\n"
             log.write_text(line)
             self.assertEqual(profile.setup_host_us(Path(tmp), 0), 321.5)
             log.write_text(line * 2)
             with self.assertRaises(ValueError):
                 profile.setup_host_us(Path(tmp), 0)
-            os.environ["COMBINE_I5"] = "2"
-            with self.assertRaises(ValueError):
-                profile.directory("plain")
 
     def test_i5_measurements(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -77,8 +71,8 @@ class ProfileTests(unittest.TestCase):
                 ranks = range(8 * node, 8 * node + 8)
                 report = dict(node=node, master="192.0.2.1", port=29930,
                               implementation=profile.IMPLEMENTATION, mode="plain",
-                              settings={"i5": 1, "send_workers": 10}, hashes={"combine.o": "matching"},
-                              kernel="pooled_combine_snapshot_i5", iterations=30, warmup=10,
+                              settings={"send_workers": 10}, hashes={"combine.o": "matching"},
+                              kernel="pooled_combine_snapshot", iterations=30, warmup=10,
                               first_us={str(r): 20. + r for r in ranks},
                               setup_device_us={str(r): 50. + r for r in ranks},
                               setup_host_us={str(r): 200. + r for r in ranks},
@@ -121,6 +115,9 @@ class ProfileTests(unittest.TestCase):
                                   implementation=profile.IMPLEMENTATION, mode=mode,
                                   settings={}, hashes={"combine.o": "matching"},
                                   kernel=config["kernel"], iterations=config["iterations"], warmup=config["warmup"],
+                                  first_us={str(r): 10. for r in range(8 * node, 8 * node + 8)},
+                                  setup_host_us={str(r): 20. for r in range(8 * node, 8 * node + 8)},
+                                  setup_device_us={str(r): 5. for r in range(8 * node, 8 * node + 8)},
                                   samples_us=samples, monitor={"performance_valid": True})
                     path.write_text(json.dumps(report))
                 result = profile.summarize(paths)
@@ -147,9 +144,14 @@ class ProfileTests(unittest.TestCase):
 
             def run(opts, plan):
                 for process in plan["processes"]:
-                    csv = opts.log_dir / f"prof_{process['rank']}" / "op_summary_0.csv"
-                    csv.write_text("Op Name,Task Start Time(us),Task Duration(us)\n" + "".join(
-                        f"pooled_combine_snapshot,{i},10\n" for i in range(30)))
+                    rank = process["rank"]
+                    csv = opts.log_dir / f"prof_{rank}" / "op_summary_0.csv"
+                    csv.write_text("Op Name,Task Start Time(us),Task Duration(us)\n"
+                                   "pooled_combine_prepare_peers,0,5\n" + "".join(
+                        f"pooled_combine_snapshot,{i + 1},10\n" for i in range(30)))
+                    log = opts.log_dir / f"trace_{rank}" / f"rank_{rank}.log"
+                    log.parent.mkdir(parents=True, exist_ok=True)
+                    log.write_text(f"COMBINE_PEER_SETUP rank={rank} epoch=1 bytes=10280 setup_host_us=20\n")
                 return 0
 
             for foreign in (False, True):

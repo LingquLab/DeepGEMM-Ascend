@@ -32,22 +32,15 @@ MODES = {
 }
 BUILD = Path(__file__).with_name("run_combine_distributed.sh").resolve()
 ROOT = launcher.DEFAULT_BUILD_DIR.parent / "pooled_combine_profile"
-IMPLEMENTATION = "pooled-combine-v8"
-
-
-def i5_enabled():
-    value = os.environ.get("COMBINE_I5", "0")
-    if value not in ("0", "1"):
-        raise ValueError("COMBINE_I5 must be 0 or 1")
-    return value == "1"
+IMPLEMENTATION = "pooled-combine-i5"
 
 
 def directory(mode):
-    return ROOT / (mode + "_i5" if i5_enabled() else mode)
+    return ROOT / mode
 
 
 def kernel_name(mode, settings):
-    return MODES[mode]["kernel"] + ("_i5" if settings.get("i5") else "")
+    return MODES[mode]["kernel"]
 
 
 def hashes(folder):
@@ -59,8 +52,6 @@ def build(mode):
     folder = directory(mode)
     settings = {name: int(os.environ.get("COMBINE_" + name.upper(), "0"))
                 for name in ("send_workers", "slice_channels")}
-    if i5_enabled():
-        settings["i5"] = 1
     env = dict(os.environ, COMBINE_TRACE=MODES[mode]["trace"])
     print(f"Build {mode}", flush=True)
     subprocess.run(["bash", str(BUILD), "build", str(folder)], check=True, env=env)
@@ -96,15 +87,15 @@ def durations(folder, kernel, total, warmup):
 def setup_host_us(folder, rank):
     logs = list(folder.glob(f"*/rank_{rank}.log"))
     if len(logs) != 1:
-        raise ValueError(f"Expected one I5 log for rank {rank}")
+        raise ValueError(f"Expected one peer setup log for rank {rank}")
     rows = [line for line in logs[0].read_text(errors="replace").splitlines()
-            if line.startswith("COMBINE_I5 ")]
+            if line.startswith("COMBINE_PEER_SETUP ")]
     if len(rows) != 1:
-        raise ValueError(f"Expected one I5 setup for rank {rank}")
+        raise ValueError(f"Expected one peer setup for rank {rank}")
     fields = dict(item.split("=") for item in rows[0].split()[1:])
     value = float(fields["setup_host_us"])
     if int(fields["rank"]) != int(rank) or fields["epoch"] != "1" or not math.isfinite(value) or value <= 0:
-        raise ValueError(f"Invalid I5 setup for rank {rank}")
+        raise ValueError(f"Invalid peer setup for rank {rank}")
     return value
 
 
@@ -131,7 +122,7 @@ def run_phase(args, root):
         return
     manifest = json.loads((folder / "build.json").read_text())
     if (manifest["implementation"] != IMPLEMENTATION or manifest["mode"] != mode or
-            manifest["settings"].get("i5", 0) != int(i5_enabled()) or manifest["hashes"] != hashes(folder)):
+            manifest["hashes"] != hashes(folder)):
         raise ValueError(f"Rebuild {folder} before profiling")
 
     for name in ("send_workers", "slice_channels"):
@@ -165,11 +156,10 @@ def run_phase(args, root):
               "kernel": kernel, "iterations": config["iterations"], "warmup": config["warmup"],
               "first_us": {rank: values[0] for rank, values in all_samples.items()},
               "samples_us": samples, "monitor": monitor}
-    if i5_enabled():
-        report["setup_host_us"] = {rank: setup_host_us(opts.log_dir, rank) for rank in samples}
-        report["setup_device_us"] = {rank: durations(opts.log_dir / f"prof_{rank}",
-                                                     "pooled_combine_prepare_peers", 1, 0)[0]
-                                     for rank in samples}
+    report["setup_host_us"] = {rank: setup_host_us(opts.log_dir, rank) for rank in samples}
+    report["setup_device_us"] = {rank: durations(opts.log_dir / f"prof_{rank}",
+                                                 "pooled_combine_prepare_peers", 1, 0)[0]
+                                 for rank in samples}
     if mode.startswith("d7"):
         report["timeline"] = combine_timeline.collect(opts.log_dir, map(int, samples),
                                                        config["warmup"], config["iterations"])
@@ -206,12 +196,10 @@ def summarize(paths):
             "mean_us": statistics.mean(maxima), "p95_us": sorted(maxima)[math.ceil(.95 * count) - 1],
             "max_us": max(maxima), "stddev_us": statistics.pstdev(maxima)}
     result["settings"] = a["settings"]
-    # Older V8 reports lack first-launch measurements. I5 must have
-    # exactly one setup and first invocation per rank, outside steady state.
-    metrics = ("first_us", "setup_host_us", "setup_device_us") if a["settings"].get("i5") else ("first_us",)
+    # The default implementation records setup and first invocation
+    # separately from the steady-state sample set.
+    metrics = ("first_us", "setup_host_us", "setup_device_us")
     for metric in metrics:
-        if not a["settings"].get("i5") and all(metric not in r for r in reports):
-            continue
         for report in reports:
             if (set(report.get(metric, {})) != set(report["samples_us"]) or
                     not all(math.isfinite(v) and v > 0 for v in report[metric].values())):

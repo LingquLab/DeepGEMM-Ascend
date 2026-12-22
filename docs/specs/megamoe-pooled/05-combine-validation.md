@@ -2507,3 +2507,14 @@ Stage 5A（8+8）刷新最优 `plain` P50 至 **`410.797 us`**（Min `408.455 us
 | **Stage 6** | **`f613432` (8+8, SIMT VF)** | **396.844 / 394.808 / 399.682** | **405.181** | **287.45 / 28.85 / 89.87** | **130.91 / 141.13** | **399.77 / 331.48 (`0.829`) / 41.02 (`0.1025`)** |
 
 Stage 6（`f613432`）一举打穿 400 μs 门槛：**`plain` P50 达到 `396.844 us`**（20/20 轮全部 < 400 us，较 Stage 5A 降 **-13.95 us / -3.40%**，较基线 `832.479 us` 累计加速 **2.10× / -52.33%**），`full` P50 降 **-28.42 us** 至 **`405.181 us`**；`urma_send_us` 暴降 **-71.3%**、`slot_scan_us` 暴降 **-59.2%**、`wqe_span` 腰斩（`264.90 → 130.91 us`），用 `+8.59 us` VEC 换取 `-63.91 us` Scalar，8 个 Send 核在 `151.70 us` 即发完全部 576 条跨机 WQE，后续 `141.13 us` 纯等待 6+2 口物理线速排空（窗口内单卡跨机有效吞吐 **`173.47 GB/s`**）。详见 [Stage 6 实测报告](../../testing/results/combine-ep32-bs1024-e6-stage6-20261222/ep32-bs1024-e6-stage6-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-stage6-20261222/ep32-bs1024-e6-stage6-selected-evidence.json)。
+
+### EP32 / BS1024 / TopK6 / 6 local experts Stage 7（`ccf6126` SIMT stop poll + 192T 0-spill WQE VF + 提前 Reduce，8+8）实测: PASS，377.4 μs (2026-12-22)
+
+同集群 4 机 32 张 Ascend950DT（CANN `9.2.2`，TileXR SDK `tilexr-sdk-2018be38c187`）上固定 `8+8`（`--qp-ports auto --intra-urma 0`），实测 `ccf6126`（1-warp SIMT `vf_poll_any_stop` + 零溢出 192 线程 WQE VF + `NOTALLOC_DROP` + 协同核提前进 Reduce 5:4 连续切片 + `kReduceTokensPerStep=96`）的 `plain`（10/20）与 `full`（3/10，含 `PipeUtilization` 与 52 项拆解），32 rank 一次全过且占用监控无外部干扰：
+
+| 阶段 | Commit | `plain` P50 / Min / Stddev (us) | `full` P50 (us) | `full` `send_data` / `urma_send` / `stop_poll` | `full` `reduce_active` / `reduce_stop` (专职) | node0 8卡 `aiv_time` / `scalar` / `vec` / `icache_miss` |
+|---|---|---:|---:|---|---|---|
+| Stage 6 | `f613432` | 396.844 / 394.808 / 1.166 | 405.181 | 287.45 / 28.85 / 72.35 | 67.82 / 10.49 | 399.77 / 331.48 (`0.829`) / 41.02 (`0.1025`) / `0.013` |
+| **Stage 7** | **`ccf6126`** | **377.389 / 376.155 / 0.965** | **383.866** | **280.83 / 21.59 / 29.41** | **59.64 / 1.73** | **379.76 / 277.28 (`0.7305`) / 72.00 (`0.190`) / `0.012`** |
+
+Stage 7（`ccf6126`）再降 **-19.46 us（-4.90%）** 突破 380 μs：**`plain` P50 达 `377.389 us`**（Min `376.155 us`，Stddev `0.965 us`，较基线 `832.479 us` 累计加速 **2.21× / -54.67%**，单卡总发送有效带宽 **`166.71 GB/s`** / 32 卡 **`5.33 TB/s`**），`full` P50 达 **`383.866 us`**；`detail.stop_poll_us` 暴降 `-59.4%`、`progress.reduce_stop_us` 暴降 `-83.5%`、`stage.reduce_active_us` 降至 `59.64 us`、`diagnostics.urma_send_us` 再降至 `21.59 us`，`aiv_scalar_ratio` 跌至 `73.05%`。详见 [Stage 7 实测报告](../../testing/results/combine-ep32-bs1024-e6-stage7-20261222/ep32-bs1024-e6-stage7-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-stage7-20261222/ep32-bs1024-e6-stage7-selected-evidence.json)。

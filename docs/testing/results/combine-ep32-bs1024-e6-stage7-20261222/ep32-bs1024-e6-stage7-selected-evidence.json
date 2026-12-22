@@ -1,0 +1,184 @@
+{
+  "schema_version": "1.0",
+  "date": "2026-12-22",
+  "cluster": {
+    "hardware": "4 nodes x 8 Ascend950DT (32P, superpod affinity)",
+    "cann_version": "9.2.2",
+    "tilexr_sdk": "tilexr-sdk-2018be38c187"
+  },
+  "workload": {
+    "implementation": "pooled-combine-i5",
+    "nnodes": 4,
+    "world_size": 32,
+    "tokens_per_rank": 1024,
+    "topk": 6,
+    "hidden": 5120,
+    "local_experts": 6,
+    "global_experts": 192,
+    "routed_blocks_per_rank": 48,
+    "shared_experts": 0,
+    "dtype": "bf16",
+    "rms_norm": false,
+    "aivs": 16,
+    "send_workers": 8,
+    "reduce_workers_dedicated": 8,
+    "intra_urma": 0,
+    "qp_ports": "auto",
+    "wqe_batch": 64,
+    "slice_channels": 0,
+    "clock_align_mode": "each",
+    "msprof_metrics_for_full": "--ai-core=on --aic-metrics=PipeUtilization"
+  },
+  "build": {
+    "task_id": "ep32-build-s7",
+    "iteration": 1,
+    "event_id": "green-f623edea124e40b1a339d7e4c8e70681",
+    "cache_refresh_rc": 0,
+    "commit": "ccf6126c0a272d17b32c39c797c53c9f05734f92",
+    "artifacts": {
+      "plain": {
+        "combine.o": "ab2a9a3a5e11e4c727716459d49aeef255aeaf7048f96b350a875b17c90d504d",
+        "combine_distributed_host": "ebc11437b00cdbfe7e263202b7f6ec83b69d8bba0b923593445852ac08df0ed2"
+      },
+      "full": {
+        "combine.o": "987ea82f6a77b02042ba598818977beda86faae68cd4441fcc78f622263557ae",
+        "combine_distributed_host": "e3ed2625726caa02deab1508f4d1fbd675604a7602a0b186de345431409b147f"
+      }
+    }
+  },
+  "runs": {
+    "s7_ccf6126_8x8": {
+      "label": "Stage 7: SIMT vf_poll_any_stop + zero-spill 192-thread WQE VF + NOTALLOC_DROP + early Reduce 5:4 contiguous slices (8+8, 6+2 ports)",
+      "commit": "ccf6126c0a272d17b32c39c797c53c9f05734f92",
+      "intra_urma": 0,
+      "qp_ports": "auto",
+      "task_id": "ep32-run-s7",
+      "iteration": 1,
+      "event_id": "green-1f83ec2710604c17b39e91cfae3974bb",
+      "occupancy_valid": true,
+      "plain": {
+        "samples": 20,
+        "epoch_maxima_us": [
+          376.675, 377.463, 377.973, 377.505, 376.57,
+          376.704, 378.456, 376.155, 377.776, 378.02,
+          377.315, 377.229, 377.131, 378.225, 376.164,
+          377.76, 377.731, 380.571, 376.482, 377.281
+        ],
+        "min_us": 376.155,
+        "p50_us": 377.389,
+        "mean_us": 377.4593,
+        "p95_us": 378.456,
+        "max_us": 380.571,
+        "stddev_us": 0.9651763103184899,
+        "first_us": 607.711,
+        "setup_host_us": 780.275,
+        "setup_device_us": 55.846
+      },
+      "full": {
+        "samples": 10,
+        "epoch_maxima_us": [
+          383.751, 384.88, 382.091, 384.54, 383.705,
+          383.981, 385.509, 382.917, 384.124, 383.458
+        ],
+        "min_us": 382.091,
+        "p50_us": 383.866,
+        "mean_us": 383.8956,
+        "p95_us": 385.509,
+        "max_us": 385.509,
+        "stddev_us": 0.9224849267061271,
+        "first_us": 599.177,
+        "setup_host_us": 616.345,
+        "setup_device_us": 56.746,
+        "pipe_utilization": {
+          "rank0": {
+            "rows": 10,
+            "pipe_median": {
+              "task duration(us)": 380.228,
+              "aiv_time(us)": 379.965,
+              "aiv_total_cycles": 9997022.5,
+              "aiv_vec_time(us)": 72.393,
+              "aiv_vec_ratio": 0.1905,
+              "aiv_scalar_time(us)": 278.202,
+              "aiv_scalar_ratio": 0.7325,
+              "aiv_mte2_time(us)": 74.7025,
+              "aiv_mte2_ratio": 0.197,
+              "aiv_mte3_time(us)": 50.284,
+              "aiv_mte3_ratio": 0.1325,
+              "aiv_icache_miss_rate": 0.012
+            }
+          },
+          "node0_all8": {
+            "rows": 80,
+            "pipe_median": {
+              "task duration(us)": 380.0215,
+              "aiv_time(us)": 379.755,
+              "aiv_total_cycles": 9993668.0,
+              "aiv_vec_time(us)": 72.003,
+              "aiv_vec_ratio": 0.19,
+              "aiv_scalar_time(us)": 277.2805,
+              "aiv_scalar_ratio": 0.7305,
+              "aiv_mte2_time(us)": 74.7885,
+              "aiv_mte2_ratio": 0.197,
+              "aiv_mte3_time(us)": 52.047,
+              "aiv_mte3_ratio": 0.137,
+              "aiv_icache_miss_rate": 0.012
+            }
+          }
+        },
+        "full_52metrics": {
+          "formal_records": 5120,
+          "send_p50": {
+            "stage.total_us": 374.391,
+            "stage.init_us": 6.953,
+            "stage.send_data_us": 280.828,
+            "stage.notify_us": 23.721,
+            "stage.reduce_active_us": 47.6,
+            "work.send_submit_us": 78.61,
+            "work.queue_service_us": 37.221,
+            "work.mte_drain_us": 2.226,
+            "work.reduce_call_us": 31.896,
+            "diagnostics.mte_send_us": 57.311,
+            "diagnostics.urma_send_us": 21.587,
+            "diagnostics.data_doorbells": 14.0,
+            "diagnostics.data_wqes": 576.0,
+            "diagnostics.inner_polls": 9.0,
+            "diagnostics.inner_cqes": 5.0,
+            "diagnostics.window_drains": 0.0,
+            "diagnostics.wait_drains": 0.0,
+            "diagnostics.pressure_drains": 0.0,
+            "detail.row_metadata_us": 3.946,
+            "detail.slot_scan_us": 81.749,
+            "detail.stop_poll_us": 29.405,
+            "detail.local_stop_us": 0.065,
+            "detail.cq_poll_count": 100.0,
+            "detail.cq_retired_count": 14.0,
+            "detail.row_batches": 5.0,
+            "detail.slot_scan_count": 5.0,
+            "progress.stop_step": 50.0,
+            "progress.stop_segment": 3.0,
+            "progress.stop_ack": 1.0,
+            "progress.stop_free": 1.0,
+            "progress.stop_notify": 0.0,
+            "progress.stop_reduce": 2.0,
+            "progress.stop_finish": 0.0,
+            "progress.reduce_stop_us": 1.482,
+            "progress.peak_pending": 48.0,
+            "progress.nonempty_drains": 1.0
+          },
+          "reduce_p50": {
+            "stage.total_us": 374.44,
+            "stage.init_us": 5.2,
+            "stage.reduce_active_us": 59.639,
+            "work.send_submit_us": 0.0,
+            "work.queue_service_us": 0.0,
+            "work.mte_drain_us": 0.0,
+            "work.reduce_call_us": 40.951,
+            "progress.stop_step": 59.0,
+            "progress.stop_reduce": 2.0,
+            "progress.reduce_stop_us": 1.729
+          }
+        }
+      }
+    }
+  }
+}

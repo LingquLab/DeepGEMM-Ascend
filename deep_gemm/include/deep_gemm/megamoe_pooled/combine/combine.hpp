@@ -23,7 +23,7 @@ struct DeviceIO {
     SegmentMte<MteRowOps> mte;
     bool async_mte;
     bool fullmesh_mode = false, dual_qp_mode = false;
-    uint32_t fm_peer = kNone, dual_salt = 0u, cross_scalar_seq = 0u;
+    uint32_t fm_peer = kNone, dual_salt = 0u, cross_scalar_seq = 0u, deferred_mte_count = 0u;
     __ubuf__ CachedPeer* peers = nullptr;
     __ubuf__ CachedPeer* peers2 = nullptr;
     uint32_t first_row = 0, row_base_offset = kRowCacheOffset, meta_map_offset = 0;
@@ -273,6 +273,12 @@ struct DeviceIO {
     __aicore__ uint32_t staged_data() const { return data.staged + data2.staged + fullmesh.staged; }
     __aicore__ bool uses_urma_first() const { return peers != nullptr; }
     __aicore__ bool uses_fullmesh() const { return fullmesh_mode; }
+    __aicore__ bool supports_simt_batch() const {
+        return async_mte && peers && mte_ops.ub.simt != 0u &&
+               (!fullmesh_mode || mte_ops.ub.full_rows != 0u) &&
+               (data.sq != nullptr || (fullmesh_mode && fm_peer != kNone && fullmesh.sq != nullptr));
+    }
+    __aicore__ bool mte_idle() const { return mte.idle() && !deferred_mte_count; }
     __aicore__ bool is_mte_peer(uint32_t peer) const {
         return peer == run.shape.rank || (peers && is_mte(peers[peer].backend));
     }
@@ -299,9 +305,26 @@ struct DeviceIO {
         return data.retired >= goal.data && data2.retired >= goal.data2 && fullmesh.retired >= goal.fullmesh;
     }
     __aicore__ bool drained() const {
-        return mte.idle() && data.drained() && data2.drained() && fullmesh.drained() && control.drained();
+        return mte_idle() && data.drained() && data2.drained() && fullmesh.drained() && control.drained();
     }
-    __aicore__ void drain_mte(DrainReason) { mte.drain(); }
+    __aicore__ __ubuf__ SimtMteJob* deferred_mte_jobs() const {
+        return reinterpret_cast<__ubuf__ SimtMteJob*>(
+            static_cast<uintptr_t>(mte_ops.ub.deferred_mte));
+    }
+    __aicore__ void drain_mte(DrainReason why) {
+        if (deferred_mte_count) {
+            const uint32_t count = deferred_mte_count;
+            deferred_mte_count = 0u;
+            if (why != DrainReason::abort) {
+                const uint32_t bytes = run.shape.hidden * 2u;
+                auto* jobs = deferred_mte_jobs();
+                for (uint32_t i = 0u; i < count; ++i) {
+                    mte.submit(jobs[i].src, jobs[i].dst, bytes);
+                }
+            }
+        }
+        mte.drain();
+    }
     __aicore__ void flush_data(uint32_t threshold) {
         if (data.staged >= threshold) data.flush();
         if (data2.sq && data2.staged >= threshold) data2.flush();
@@ -412,8 +435,10 @@ struct DeviceIO {
                                            uint32_t& six_count, uint32_t& two_count,
                                            uint32_t& fm_count, uint32_t& mte_count,
                                            CompletionGoal* block_goals,
-                                           uint64_t& vf_start, uint64_t& vf_end) {
-        if (!async_mte || !peers || !mte_ops.ub.simt || count < 2u || count > kRowBatchBlocks)
+                                           uint64_t& vf_start, uint64_t& vf_end,
+                                           bool defer_mte, bool& did_defer) {
+        did_defer = false;
+        if (!async_mte || !peers || !mte_ops.ub.simt || !count || count > kRowBatchBlocks)
             return false;
         if (fullmesh_mode && !mte_ops.ub.full_rows) return false;
         const bool use_dual = dual_qp_mode && peers2 && data2.sq;
@@ -435,11 +460,16 @@ struct DeviceIO {
         if (data.staged) data.flush();
         if (use_dual && data2.staged) data2.flush();
         if (use_fm && fullmesh.staged) fullmesh.flush();
-        const uint32_t max_batches = (total_rows + kWqeBatch - 1u) / kWqeBatch;
-        if (data.sq && !data.can_reserve_batch(total_rows, max_batches)) return false;
+        // Single-batch single-doorbell: each active plane consumes at most 1 CQE.
+        if (data.sq && !data.can_reserve_batch(total_rows, 1u)) return false;
         if (use_dual && !data2.can_reserve_batch(48u, 1u)) return false;
-        if (use_fm && (!fullmesh.sq || !fullmesh.can_reserve_batch(kSimtMaxRows, (kSimtMaxRows + kWqeBatch - 1u) / kWqeBatch)))
+        if (use_fm && (!fullmesh.sq || !fullmesh.can_reserve_batch(kSimtMaxRows, 1u)))
             return false;
+
+        const uint32_t max_mte = fullmesh_mode ? (use_fm ? total_rows : kSimtMaxRows) : total_rows;
+        did_defer = defer_mte && mte_ops.ub.deferred_mte &&
+                    (deferred_mte_count + max_mte <= kMaxDeferredMteJobs);
+        auto* mte_dst = did_defer ? (deferred_mte_jobs() + deferred_mte_count) : simt_mte_jobs();
 
         auto* hdr = simt_header();
         hdr->z_base = run.workspace_base + run.regions.z.offset;
@@ -495,7 +525,7 @@ struct DeviceIO {
             reinterpret_cast<__ubuf__ const uint8_t*>(uintptr_t{kRowCacheOffset}),
             reinterpret_cast<__ubuf__ const uint8_t*>(static_cast<uintptr_t>(mte_ops.ub.full_rows)),
             peers, peers2 ? peers2 : peers,
-            simt_scratch(), simt_mte_jobs(), simt_wqe_out(), simt_wqe_fm_out());
+            simt_scratch(), mte_dst, simt_wqe_out(), simt_wqe_fm_out());
         fence<PIPE_V, PIPE_MTE3>(6u);
         fence<PIPE_V, PIPE_S>(7u);
         asc_sync_data_barrier(DSB_UB);
@@ -505,12 +535,16 @@ struct DeviceIO {
 #else
         vf_end = 0u;
 #endif
-        if (hdr->bad_flag) return false;
+        if (hdr->bad_flag) {
+            did_defer = false;
+            return false;
+        }
         if (use_dual) dual_salt = (salt + 1u) & 3u;
         six_count = hdr->six_count;
         two_count = hdr->two_count;
         fm_count = hdr->fm_count;
         mte_count = hdr->mte_count;
+        if (did_defer) deferred_mte_count += mte_count;
         const uint64_t base_six = data.issued;
         const uint64_t base_two = data2.issued;
         const uint64_t base_fm = fullmesh.issued;
@@ -527,41 +561,35 @@ struct DeviceIO {
         return true;
     }
 
+    // Issue UB->GM WQE copies for all active planes (6-port, 2-port, FullMesh)
+    // back-to-back, synchronize once with a single PIPE_MTE3->PIPE_S + DSB_DDR
+    // barrier, then ring all doorbells in one burst (1 doorbell per plane).
     __aicore__ void flush_simt_urma(uint32_t six_count, uint32_t two_count, uint32_t fm_count,
                                     uint64_t vf_start, uint64_t vf_end) {
-        if (six_count) {
-            auto* wqe_out = simt_wqe_out();
-            for (uint32_t off = 0u; off < six_count; off += kWqeBatch) {
-                const uint32_t n = (six_count - off) < kWqeBatch ? (six_count - off) : kWqeBatch;
+        if (!six_count && !two_count && !fm_count) return;
 #ifdef DEEP_GEMM_COMBINE_D7
-                if (off == 0u) {
-                    data.trace.first_built = vf_start;
-                    data.trace.last_built = vf_end;
-                } else {
-                    const auto t = DeviceMemOps::now_cycle();
-                    data.trace.first_built = t;
-                    data.trace.last_built = t;
-                }
+        if (six_count) {
+            data.trace.first_built = vf_start;
+            data.trace.last_built = vf_end;
+        }
+        const auto copy_begin = DeviceMemOps::now_cycle();
 #else
-                (void)vf_start; (void)vf_end;
+        (void)vf_start; (void)vf_end;
+        const uint64_t copy_begin = 0u;
 #endif
-                data.flush_external(wqe_out + off * Queue::kWqeBytes, n, true);
-            }
-        }
-        if (two_count) {
-            auto* wqe_two = simt_wqe_two_out();
-            for (uint32_t off = 0u; off < two_count; off += kWqeBatch) {
-                const uint32_t n = (two_count - off) < kWqeBatch ? (two_count - off) : kWqeBatch;
-                data2.flush_external(wqe_two + off * Queue::kWqeBytes, n, true);
-            }
-        }
-        if (fm_count) {
-            auto* wqe_fm = simt_wqe_fm_out();
-            for (uint32_t off = 0u; off < fm_count; off += kWqeBatch) {
-                const uint32_t n = (fm_count - off) < kWqeBatch ? (fm_count - off) : kWqeBatch;
-                fullmesh.flush_external(wqe_fm + off * Queue::kWqeBytes, n, true);
-            }
-        }
+        if (six_count) data.stage_external_copy(simt_wqe_out(), six_count);
+        if (two_count) data2.stage_external_copy(simt_wqe_two_out(), two_count);
+        if (fm_count) fullmesh.stage_external_copy(simt_wqe_fm_out(), fm_count);
+        fence<PIPE_MTE3, PIPE_S>(6u);
+#ifdef DEEP_GEMM_COMBINE_D7
+        const auto copy_done = DeviceMemOps::now_cycle();
+#else
+        const uint64_t copy_done = 0u;
+#endif
+        asc_sync_data_barrier(DSB_DDR);
+        if (six_count) data.commit_external_doorbell(six_count, copy_begin, copy_done);
+        if (two_count) data2.commit_external_doorbell(two_count, copy_begin, copy_done);
+        if (fm_count) fullmesh.commit_external_doorbell(fm_count, copy_begin, copy_done);
     }
 
     __aicore__ void submit_simt_mte(uint32_t mte_count) {
@@ -573,17 +601,16 @@ struct DeviceIO {
     }
 
     __aicore__ bool send_prepared_batch(const PreparedBlock* batch, uint32_t count,
-                                        CompletionGoal* block_goals) {
+                                        CompletionGoal* block_goals, bool defer_mte = false) {
         uint32_t six_count = 0u, two_count = 0u, fm_count = 0u, mte_count = 0u;
         uint64_t vf_start = 0u, vf_end = 0u;
+        bool did_defer = false;
         if (!run_simt_prepare_batch(batch, count, six_count, two_count, fm_count, mte_count,
-                                    block_goals, vf_start, vf_end))
+                                    block_goals, vf_start, vf_end, defer_mte, did_defer))
             return false;
-        // Flush all URMA queues (6-port, 2-port, FullMesh) before emitting MTE3
-        // data copies so doorbells overlap with local MTE writes.
         if (six_count || two_count || fm_count)
             flush_simt_urma(six_count, two_count, fm_count, vf_start, vf_end);
-        if (mte_count) submit_simt_mte(mte_count);
+        if (mte_count && !did_defer) submit_simt_mte(mte_count);
         return true;
     }
     __aicore__ bool notify(uint32_t peer, bool abort) {

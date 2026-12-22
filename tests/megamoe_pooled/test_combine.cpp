@@ -167,9 +167,13 @@ struct IO {
         }
         if (copied) ++row_batches;
     }
-    uint32_t simt_batches = 0, simt_fallbacks = 0;
+    uint32_t simt_batches = 0, simt_fallbacks = 0, deferred_mte_flushes = 0;
     bool enable_simt_batch = false;
-    bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count, c::CompletionGoal* block_goals);
+    std::vector<std::pair<uintptr_t, uintptr_t>> deferred_mte;
+    bool supports_simt_batch() const { return enable_simt_batch; }
+    bool mte_idle() const { return mte.idle() && deferred_mte.empty(); }
+    bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
+                             c::CompletionGoal* block_goals, bool defer_mte = false);
     void select_rows(uint32_t s, uint32_t begin, uint32_t end, uint32_t ub_offset) {
         REQUIRE(begin < end && end <= kBlockM && ub_offset + (end - begin) * sizeof(RowDesc) <= c::kRowCacheBytes);
         row_slot = s; row_begin = begin; row_end = end; row_ub_offset = ub_offset; row_from_full = false;
@@ -213,13 +217,26 @@ struct IO {
         return retired >= goal.data && retired2 >= goal.data2 && retired_fm >= goal.fullmesh;
     }
     bool drained() const {
-        return mte.idle() && issued == retired && issued2 == retired2 &&
+        return mte_idle() && issued == retired && issued2 == retired2 &&
                issued_fm == retired_fm && !pending_control && !fault;
     }
     uint32_t drain_counts[6]{};
     void drain_mte(c::DrainReason why) {
-        REQUIRE(!mte.idle());
+        REQUIRE(!mte_idle());
         ++drain_counts[static_cast<unsigned>(why)];
+        if (!deferred_mte.empty()) {
+            const auto jobs = std::move(deferred_mte);
+            deferred_mte.clear();
+            if (why != c::DrainReason::abort) {
+                ++deferred_mte_flushes;
+                for (const auto& j : jobs) {
+                    if (run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)] > 1u)
+                        mte.submit(j.first, j.second, run.shape.hidden * 2u);
+                    else std::memcpy(reinterpret_cast<void*>(j.second), reinterpret_cast<const void*>(j.first),
+                                     run.shape.hidden * 2u);
+                }
+            }
+        }
         mte.drain();
     }
     void flush_data(uint32_t threshold) {
@@ -557,8 +574,9 @@ bool IO::send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, c::Comple
     }
     return true;
 }
-bool IO::send_prepared_batch(const c::PreparedBlock* batch, uint32_t count, c::CompletionGoal* block_goals) {
-    if (!enable_simt_batch || count < 2u || count > c::kRowBatchBlocks) return false;
+bool IO::send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
+                             c::CompletionGoal* block_goals, bool defer_mte) {
+    if (!enable_simt_batch || !count || count > c::kRowBatchBlocks) return false;
     uint32_t total_rows = 0u;
     for (uint32_t k = 0; k < count; ++k) total_rows += batch[k].end - batch[k].begin;
     if (!total_rows || total_rows > c::kSimtMaxRows) return false;
@@ -676,26 +694,30 @@ bool IO::send_prepared_batch(const c::PreparedBlock* batch, uint32_t count, c::C
         six_items = std::move(urma_items);
     }
     auto emit_plane = [&](const std::vector<UrmaItem>& items, uint64_t& plane_issued, uint32_t lane) {
-        for (uint32_t off = 0u; off < items.size(); off += c::kWqeBatch) {
-            const uint32_t n = std::min<uint32_t>(c::kWqeBatch, static_cast<uint32_t>(items.size()) - off);
-            for (uint32_t j = 0; j < n; ++j) {
-                const auto& u = items[off + j];
-                const uint64_t seq = ++plane_issued;
-                world.packets.push_back({this, seq, world.tick + 2u + lane + id % 3u, shape.rank, u.dst_rank,
-                    0u, u.src, u.dst, row_bytes, lane});
-                if (urma_first) send_order.push_back(1u);
-            }
-            ++data_flushes;
+        if (items.empty()) return;
+        for (const auto& u : items) {
+            const uint64_t seq = ++plane_issued;
+            world.packets.push_back({this, seq, world.tick + 2u + lane + id % 3u, shape.rank, u.dst_rank,
+                0u, u.src, u.dst, row_bytes, lane});
+            if (urma_first) send_order.push_back(1u);
         }
+        ++data_flushes;
     };
     emit_plane(six_items, issued, 0u);
     emit_plane(two_items, issued2, 1u);
     emit_plane(fm_items, issued_fm, 2u);
-    for (const auto& m : mte_items) {
-        if (run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)] > 1u)
-            mte.submit(m.src, m.dst, row_bytes);
-        else std::memcpy(reinterpret_cast<void*>(m.dst), reinterpret_cast<const void*>(m.src), row_bytes);
-        if (urma_first) send_order.push_back(0u);
+    if (defer_mte && deferred_mte.size() + mte_items.size() <= c::kMaxDeferredMteJobs) {
+        for (const auto& m : mte_items) {
+            deferred_mte.emplace_back(m.src, m.dst);
+            if (urma_first) send_order.push_back(0u);
+        }
+    } else {
+        for (const auto& m : mte_items) {
+            if (run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)] > 1u)
+                mte.submit(m.src, m.dst, row_bytes);
+            else std::memcpy(reinterpret_cast<void*>(m.dst), reinterpret_cast<const void*>(m.src), row_bytes);
+            if (urma_first) send_order.push_back(0u);
+        }
     }
     for (uint32_t k = 0; k < count; ++k) {
         const uint32_t b = block_urma_before[k], a = block_urma_after[k];
@@ -845,12 +867,14 @@ static void test_partition_and_capacity() {
     REQUIRE(ep16.queue2 == send_ub.used && ep16.queue_fm == ep16.queue2 + c::kQueueBytes &&
             ep16.peers == ep16.queue_fm + c::kQueueBytes && ep16.peers2 == ep16.peers + 1024u &&
             ep16.simt == ep16.peers2 + 1024u && ep16.full_rows == ep16.simt + c::kSimtWorkspaceBytes &&
-            ep16.used == ep16.full_rows + c::kFullmeshRowCacheBytes && ep16.used <= deep_gemm::UBSizeBytes);
+            ep16.deferred_mte == ep16.full_rows + c::kFullmeshRowCacheBytes &&
+            ep16.used == ep16.deferred_mte + c::kDeferredMteBytes && ep16.used <= deep_gemm::UBSizeBytes);
     auto ep256 = c::send_ub_plan(5120, kMaxRanks);
     REQUIRE(ep256.peers2 == ep256.peers + kMaxRanks * 64u &&
             ep256.simt == ep256.peers2 + kMaxRanks * 64u &&
             ep256.full_rows == ep256.simt + c::kSimtWorkspaceBytes &&
-            ep256.used == ep256.full_rows + c::kFullmeshRowCacheBytes && ep256.used <= deep_gemm::UBSizeBytes);
+            ep256.deferred_mte == ep256.full_rows + c::kFullmeshRowCacheBytes &&
+            ep256.used == ep256.deferred_mte + c::kDeferredMteBytes && ep256.used <= deep_gemm::UBSizeBytes);
     auto tight = c::send_ub_plan((deep_gemm::UBSizeBytes - c::kScratchBytes) / 4u, kMaxRanks);
     REQUIRE(tight.ok && tight.stages == 2u && !tight.peers && !tight.simt);
     RunConfig single{};
@@ -2120,9 +2144,10 @@ static void test_dual_qp_and_fullmesh() {
         }
         world.finish();
         world.verify();
-        uint64_t total_six = 0, total_two = 0, total_fm = 0, s0_fm = 0;
+        uint64_t total_six = 0, total_two = 0, total_fm = 0, s0_fm = 0, s0_defer = 0;
         for (auto& rank : world.ranks) {
             s0_fm += rank->adapters[0]->issued_fm;
+            s0_defer += rank->adapters[0]->deferred_mte_flushes;
             for (uint32_t w = 0; w < 8u; ++w) {
                 total_six += rank->adapters[w]->issued;
                 total_two += rank->adapters[w]->issued2;
@@ -2130,6 +2155,7 @@ static void test_dual_qp_and_fullmesh() {
             }
         }
         REQUIRE(s0_fm == 0u && total_six > 0u && total_two > 0u && total_fm > 0u);
+        if (simt) REQUIRE(s0_defer > 0u);
     }
     // 4. Host launch validation for Dual-QP + FullMesh 7x1 channel tables.
     {

@@ -395,7 +395,7 @@ struct Engine {
 
         const uint32_t b = task.block;
         // Queue even MTE-only owners while a window holds live stages.
-        if (io.mte.idle() && io.completed(task.completion)) {
+        if (io.mte_idle() && io.completed(task.completion)) {
             if (!acknowledge(b)) return false;
         } else {
             pending[(head + pending_count) % kPendingBlocks] = {task.completion, b};
@@ -412,7 +412,7 @@ struct Engine {
         const bool window = needs_window_drain();
         const uint32_t poll_stride = window ? kPollEveryBlocks : 2u * kPollEveryBlocks;
         if (pending_count && submitted % poll_stride == 0u) {
-            if (window && !io.mte.idle()) io.drain_mte(DrainReason::window);
+            if (window && !io.mte_idle()) io.drain_mte(DrainReason::window);
             io.poll_data();
             if (io.transport_error()) {
                 fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
@@ -433,7 +433,7 @@ struct Engine {
             return;
         }
         const auto reason = push_burst(slots, limit);
-        const bool live = !io.mte.idle();
+        const bool live = !io.mte_idle();
         if (live) io.drain_mte(reason);
         if (reason == DrainReason::abort) return;
         io.flush_data(reason == DrainReason::wait ? 4u : 1u);
@@ -458,25 +458,30 @@ struct Engine {
                     const uint32_t to_window = kPollEveryBlocks - (submitted % kPollEveryBlocks);
                     if (to_window < budget) budget = to_window;
                 }
-                // Keep block 0 (and block 1 if still awaiting ramp-up) single-probed
-                // so the first kFirstWqeBatch doorbell fires immediately without
-                // waiting to probe/copy a full 12-block batch.
-                if (!first_data_flushed && submitted < 2u && budget > 1u) budget = 1u;
+                // Ramp-up: launch the first small batch immediately so cross-node
+                // doorbells ring right away without waiting for 12 blocks.
+                // SIMT batching handles kRampUpBlocks (2 blocks) in one VF call;
+                // scalar fallback keeps single-block ramp-up for kFirstWqeBatch.
+                if (!first_data_flushed && submitted < 2u) {
+                    const uint32_t ramp = io.supports_simt_batch() ? kRampUpBlocks : 1u;
+                    if (budget > ramp) budget = ramp;
+                }
                 PreparedBlock batch[kRowBatchBlocks];
                 const uint32_t count = probe_batch(slots, limit, budget, batch);
                 if (failed) return interruption();
                 if (count) {
                     io.prepare_rows_batch(batch, count);
-                    if (count >= 2u && !failed) {
+                    if (io.supports_simt_batch() && !failed) {
                         if (rows_since_stop >= kFullStopInterval) {
                             rows_since_stop = 0;
                             if (io.stopped(StopSite::segment)) return interruption();
                         } else if (io.local_stopped()) {
                             return interruption();
                         }
+                        const bool window = needs_window_drain();
                         CompletionGoal block_goals[kRowBatchBlocks]{};
                         io.begin_slot();
-                        const bool batched = io.send_prepared_batch(batch, count, block_goals);
+                        const bool batched = io.send_prepared_batch(batch, count, block_goals, !window);
                         io.end_slot();
                         if (batched) {
                             if (io.transport_error()) {
@@ -491,7 +496,7 @@ struct Engine {
                                 const auto goal = block_goals[k];
                                 if (goal.any()) first_data_flushed = true;
                                 const uint32_t b = item.block;
-                                if (io.mte.idle() && io.completed(goal)) {
+                                if (io.mte_idle() && io.completed(goal)) {
                                     if (!acknowledge(b)) return interruption();
                                 } else {
                                     pending[(head + pending_count) % kPendingBlocks] = {goal, b};
@@ -503,9 +508,8 @@ struct Engine {
                                 if (b == next_block) ++next_block;
                             }
                             rows_since_stop += total_rows;
-                            const bool window = needs_window_drain();
                             if (pending_count && (!window || submitted % kPollEveryBlocks == 0u)) {
-                                if (window && !io.mte.idle()) io.drain_mte(DrainReason::window);
+                                if (window && !io.mte_idle()) io.drain_mte(DrainReason::window);
                                 io.poll_data();
                                 if (io.transport_error()) {
                                     fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0,
@@ -558,7 +562,7 @@ struct Engine {
                 if (before != next_block) { probe_offset = 1u; continue; }
             }
             // Don't hold an MTE reference across a stalled preferred slot.
-            if (!io.mte.idle()) {
+            if (!io.mte_idle()) {
                 io.drain_mte(DrainReason::wait);
                 if (!retire()) return DrainReason::abort;
             }
@@ -841,11 +845,12 @@ struct Engine {
         if (io.transport_error())
             fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
         if (id == 0u) scan_errors();
-        const bool can_reduce = workers == 1u || id >= g.send || (id > 0u && ready_posted && io.mte.idle());
+        const bool can_reduce = workers == 1u || id >= g.send || (id > 0u && ready_posted && io.mte_idle());
         const bool batch = workers > 1u && can_reduce && reduce_ready && !reduced;
         if (failed || io.stopped(batch ? StopSite::reduce : StopSite::step)) {
             prefetch_primed = false;
             io.finish_reduce();
+            if (!io.mte_idle()) io.drain_mte(DrainReason::abort);
             if (id == 0u && check_d_end()) {
                 if (abort_peer < io.run.shape.num_ranks) {
                     if (io.notify(abort_peer, true)) ++abort_peer;
@@ -867,7 +872,7 @@ struct Engine {
             // PeerAbort scans on the tail_wait -> data_done -> Ready path.
             bool step_stop_clean = true;
             const bool tail_wait = !data_done && d_ended && submitted == total_blocks &&
-                                   !push.active && io.mte.idle();
+                                   !push.active && io.mte_idle();
             if (!data_done) {
                 if (tail_wait) {
                     if (!io.drained()) io.poll_data_tail();
@@ -897,7 +902,7 @@ struct Engine {
                 finish_releases();
             }
         }
-        const bool ready_for_reduce = workers == 1u || id >= g.send || (id > 0u && ready_posted && io.mte.idle());
+        const bool ready_for_reduce = workers == 1u || id >= g.send || (id > 0u && ready_posted && io.mte_idle());
         if (!failed && ready_for_reduce && !reduced) reduce();
         if (id == 0u && !failed && notified && reduced &&
             advance_finish()) {

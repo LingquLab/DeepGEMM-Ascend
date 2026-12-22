@@ -131,6 +131,42 @@ struct Queue {
                (posted_cq - cq_tail + batches) < TileXR::TILEXR_UDMA_CQ_DEPTH;
     }
 
+    // Issue UB->GM copy into SQ ring for an externally built SIMT WQE batch
+    // without stalling on PIPE_MTE3->PIPE_S or DSB_DDR yet, allowing multiple
+    // queues (6-port, 2-port, FullMesh) to share one barrier before ringing.
+    __aicore__ void stage_external_copy(__ubuf__ uint8_t* buf, uint32_t rows) {
+        if (!rows || error) return;
+        const uint32_t start = committed % sq->depth;
+        const uint32_t first = rows < sq->depth - start ? rows : sq->depth - start;
+        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq->bufAddr + uint64_t{start} * kWqeBytes),
+            buf, 1, first * kWqeBytes, static_cast<asc_store_l2_cache_mode>(12),
+            first * kWqeBytes, first * kWqeBytes);
+        if (first != rows) {
+            const uint32_t bytes = (rows - first) * kWqeBytes;
+            asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq->bufAddr), buf + first * kWqeBytes,
+                1, bytes, static_cast<asc_store_l2_cache_mode>(12), bytes, bytes);
+        }
+    }
+
+    __aicore__ void commit_external_doorbell(uint32_t rows, uint64_t copy_begin = 0u, uint64_t copy_done = 0u) {
+        if (!rows || error) return;
+        head += rows;
+        issued += rows;
+        TileXR::UDMADeviceQueueState mem;
+        mem.Store(sq->headAddr, head);
+        mem.Store(sq->wqeCntAddr, ++posted_cq);
+#ifdef DEEP_GEMM_COMBINE_D7
+        const auto db_begin = DeviceMemOps::now_cycle();
+#else
+        (void)copy_begin; (void)copy_done;
+#endif
+        TileXR::UDMARingDoorbell(head, sq);
+#ifdef DEEP_GEMM_COMBINE_D7
+        trace.publish(rows, copy_begin, copy_done, db_begin, DeviceMemOps::now_cycle());
+#endif
+        committed = head;
+    }
+
     // Publish an externally built UB WQE slice (from SIMT VF) directly to GM SQ.
     // Caller must ensure staged == 0 and head == committed before calling.
     // When pre_flagged is true, the VF already set ORDERED_COMPLETION and
@@ -143,37 +179,20 @@ struct Queue {
             asc_sync_data_barrier(DSB_UB);
             fence<PIPE_S, PIPE_MTE3>(6u);
         }
-        const uint32_t start = committed % sq->depth;
-        const uint32_t first = rows < sq->depth - start ? rows : sq->depth - start;
 #ifdef DEEP_GEMM_COMBINE_D7
         const auto copy_begin = DeviceMemOps::now_cycle();
+#else
+        const uint64_t copy_begin = 0u;
 #endif
-        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq->bufAddr + uint64_t{start} * kWqeBytes),
-            buf, 1, first * kWqeBytes, static_cast<asc_store_l2_cache_mode>(12),
-            first * kWqeBytes, first * kWqeBytes);
-        if (first != rows) {
-            const uint32_t bytes = (rows - first) * kWqeBytes;
-            asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq->bufAddr), buf + first * kWqeBytes,
-                1, bytes, static_cast<asc_store_l2_cache_mode>(12), bytes, bytes);
-        }
+        stage_external_copy(buf, rows);
         fence<PIPE_MTE3, PIPE_S>(6u);
 #ifdef DEEP_GEMM_COMBINE_D7
         const auto copy_done = DeviceMemOps::now_cycle();
+#else
+        const uint64_t copy_done = 0u;
 #endif
         asc_sync_data_barrier(DSB_DDR);
-        head += rows;
-        issued += rows;
-        TileXR::UDMADeviceQueueState mem;
-        mem.Store(sq->headAddr, head);
-        mem.Store(sq->wqeCntAddr, ++posted_cq);
-#ifdef DEEP_GEMM_COMBINE_D7
-        const auto db_begin = DeviceMemOps::now_cycle();
-#endif
-        TileXR::UDMARingDoorbell(head, sq);
-#ifdef DEEP_GEMM_COMBINE_D7
-        trace.publish(rows, copy_begin, copy_done, db_begin, DeviceMemOps::now_cycle());
-#endif
-        committed = head;
+        commit_external_doorbell(rows, copy_begin, copy_done);
     }
 
     // bind() has verified both fixed depths. Reserve room for the completion
@@ -474,6 +493,20 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_poll_any_stop(
 // route validation, Dual-QP 3:1 splitting (6-port + 2-port), optional
 // FullMesh 7x1 intra-node peer extraction, and parallel 64-byte TileXR WRITE
 // WQE construction with pre-set ORDERED_COMPLETION flags.
+__simt_callee__ __aicore__ inline uint32_t simt_dual_qp_two_before(uint32_t u, uint32_t salt) {
+    const uint32_t g = u >> 3u;
+    const uint32_t r = u & 7u;
+    const uint32_t target = (3u - ((g + salt) & 3u)) & 3u;
+    return (g << 1u) + (r > target ? 1u : 0u) + (r > target + 4u ? 1u : 0u);
+}
+
+__simt_callee__ __aicore__ inline bool simt_dual_qp_is_two(uint32_t u, uint32_t salt) {
+    const uint32_t g = u >> 3u;
+    const uint32_t r = u & 7u;
+    const uint32_t target = (3u - ((g + salt) & 3u)) & 3u;
+    return r == target || r == target + 4u;
+}
+
 __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_send_batch_vf(
     __ubuf__ SimtBatchHeader* header,
     __ubuf__ const uint8_t* row_cache,
@@ -640,7 +673,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
     }
     const uint32_t total_urma = summary[0];
     const uint32_t phase1_mte = summary[1];
-    const uint32_t total_two = dual_qp ? dual_qp_two_before(total_urma, dual_salt) : 0u;
+    const uint32_t total_two = dual_qp ? simt_dual_qp_two_before(total_urma, dual_salt) : 0u;
     const uint32_t total_six = total_urma - total_two;
     constexpr uint32_t kSqDepth = TileXR::TILEXR_UDMA_SQ_BB_COUNT;
     constexpr uint64_t kPosMask = 0x8000ffffull;
@@ -649,8 +682,8 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
         const uint32_t u = warp_offsets[warp] + (lane ? prev_u : 0u);
         if (is_urma) {
             if (dual_qp) {
-                const uint32_t pos_two = dual_qp_two_before(u, dual_salt);
-                if (dual_qp_is_two(u, dual_salt)) {
+                const uint32_t pos_two = simt_dual_qp_two_before(u, dual_salt);
+                if (simt_dual_qp_is_two(u, dual_salt)) {
                     const auto* peer = peers2 + src_rank;
                     auto* wqe_bytes = wqe_out + kSimtWqeTwoRelOffset + pos_two * Queue::kWqeBytes;
                     auto* w = reinterpret_cast<__ubuf__ uint64_t*>(wqe_bytes);
@@ -665,7 +698,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
                     w[6] = (uint64_t{peer->local_token} << 32u) | row_bytes;
                     w[7] = src;
                     const uint32_t idx1 = pos_two + 1u;
-                    if ((idx1 % kWqeBatch) == 0u || idx1 == total_two) {
+                    if (idx1 == total_two) {
                         reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe_bytes)->flag =
                             TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
                     }
@@ -685,7 +718,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
                     w[6] = (uint64_t{peer->local_token} << 32u) | row_bytes;
                     w[7] = src;
                     const uint32_t idx1 = pos_six + 1u;
-                    if ((idx1 % kWqeBatch) == 0u || idx1 == total_six) {
+                    if (idx1 == total_six) {
                         reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe_bytes)->flag =
                             TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
                     }
@@ -705,7 +738,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
                 w[6] = (uint64_t{peer->local_token} << 32u) | row_bytes;
                 w[7] = src;
                 const uint32_t idx1 = u + 1u;
-                if ((idx1 % kWqeBatch) == 0u || idx1 == total_urma) {
+                if (idx1 == total_urma) {
                     reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe_bytes)->flag =
                         TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
                 }
@@ -725,8 +758,8 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
         const uint32_t before = start_row ? urma_prefix[start_row - 1u] : 0u;
         const uint32_t after = end_row ? urma_prefix[end_row - 1u] : 0u;
         if (dual_qp) {
-            const uint32_t tb = dual_qp_two_before(before, dual_salt);
-            const uint32_t ta = dual_qp_two_before(after, dual_salt);
+            const uint32_t tb = simt_dual_qp_two_before(before, dual_salt);
+            const uint32_t ta = simt_dual_qp_two_before(after, dual_salt);
             const uint32_t sb = before - tb;
             const uint32_t sa = after - ta;
             header->block_six_end[tid] = sa > sb ? sa : 0u;
@@ -843,7 +876,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
                         w[6] = (uint64_t{peer->local_token} << 32u) | row_bytes;
                         w[7] = f_src;
                         const uint32_t idx1 = tid + 1u;
-                        if ((idx1 % kWqeBatch) == 0u || idx1 == fm_total) {
+                        if (idx1 == fm_total) {
                             reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe_bytes)->flag =
                                 TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
                         }

@@ -206,9 +206,13 @@ struct UBPlan {
 // are reserved for synchronous mte_copy, Queue::flush, and metadata MTE2 loads.
 inline constexpr uint32_t kMaxSendMteStages = 5u;
 inline constexpr uint32_t kRowBatchBlocks = 12u;
+inline constexpr uint32_t kRampUpBlocks = 2u;
 inline constexpr uint32_t kSimtThreads = 192u;
 inline constexpr uint32_t kSimtWarps = kSimtThreads / 32u;
 inline constexpr uint32_t kSimtMaxRows = kSimtThreads;
+inline constexpr uint32_t kMaxDoorbellWqes = kSimtMaxRows;
+inline constexpr uint32_t kMaxDeferredMteJobs = 384u;
+inline constexpr uint32_t kDeferredMteBytes = kMaxDeferredMteJobs * 16u;
 inline constexpr uint32_t kSimtStopResultOffset = kCopyOffset + 64u;
 static_assert(kSimtStopResultOffset + 32u <= kRowCacheOffset);
 
@@ -263,7 +267,7 @@ static_assert(kFullmeshRowCacheBytes == 30720u && kFullmeshRowCacheBytes % 64u =
 
 struct SendUBPlan {
     uint32_t row_bytes, stride, buffer[kMaxSendMteStages], stages;
-    uint32_t queue2, queue_fm, peers, peers2, simt, full_rows, used;
+    uint32_t queue2, queue_fm, peers, peers2, simt, full_rows, deferred_mte, used;
     bool ok;
 };
 __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) {
@@ -309,6 +313,10 @@ __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) 
             if (kFullmeshRowCacheBytes <= UBSizeBytes - p.used) {
                 p.full_rows = p.used;
                 p.used += kFullmeshRowCacheBytes;
+            }
+            if (kDeferredMteBytes <= UBSizeBytes - p.used) {
+                p.deferred_mte = p.used;
+                p.used += kDeferredMteBytes;
             }
         }
     }
@@ -522,6 +530,8 @@ inline void validate(const RunConfig& run) {
         throw std::invalid_argument("Combine output/RMS parameters");
     const auto* channels = reinterpret_cast<const CommChannelDesc*>(run.comm_channels_ptr);
     RemoteRegion peer_return[kMaxRanks]{}, peer_ready[kMaxRanks]{};
+    uint64_t peer_reg_base[kMaxRanks]{};
+    uint32_t peer_backend[kMaxRanks]{};
     const uint64_t control_bytes = uint64_t{s.num_ranks} * kSignalStrideBytes;
     const uint32_t senders = groups(n).send;
     const uint32_t self_node = s.rank / kLocalNodeRanks;
@@ -580,6 +590,19 @@ inline void validate(const RunConfig& run) {
                 if (worker == 0u && &c == primary) {
                     peer_return[peer] = returns;
                     peer_ready[peer] = ready;
+                    peer_reg_base[peer] = c.remote_reg_base;
+                    peer_backend[peer] = c.backend;
+                } else if (fullmesh_mode && has_local_node && peer / kLocalNodeRanks == self_node &&
+                           peer == fm_peer && comm_backend_uses_qp(c.backend) &&
+                           !comm_backend_uses_qp(peer_backend[peer])) {
+                    // FullMesh owner addresses the same-node peer via remote registered VA while
+                    // non-owner workers use local IPC-mapped VA; verify identical relative extents.
+                    if (returns.begin - c.remote_reg_base != peer_return[peer].begin - peer_reg_base[peer] ||
+                        returns.end - returns.begin != peer_return[peer].end - peer_return[peer].begin)
+                        throw std::invalid_argument("Combine Send workers disagree on peer Return region");
+                    if (ready.begin - c.remote_reg_base != peer_ready[peer].begin - peer_reg_base[peer] ||
+                        ready.end - ready.begin != peer_ready[peer].end - peer_ready[peer].begin)
+                        throw std::invalid_argument("Combine Send workers disagree on peer RankReady region");
                 } else {
                     if (returns.begin != peer_return[peer].begin || returns.end != peer_return[peer].end)
                         throw std::invalid_argument("Combine Send workers disagree on peer Return region");

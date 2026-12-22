@@ -131,7 +131,7 @@ inline bool valid_timeline(const Output& r, uint32_t world, uint32_t senders,
         const auto& b = d.batch[i];
         const auto lo = b.ready_mask ? d.all_data_done : t[first_send];
         const auto hi = b.ready_mask ? t[notify_done] : t[data_done];
-        if (!b.rows || b.rows > c::kWqeBatch || b.retired != b.rows ||
+        if (!b.rows || b.rows > c::kMaxDoorbellWqes || b.retired != b.rows ||
             b.first_built < last_db || b.cqe < last_cqe ||
             !(lo <= b.first_built && b.first_built <= b.last_built && b.last_built <= b.copy_begin &&
               b.copy_begin <= b.copy_done && b.copy_done <= b.db_begin && b.db_begin <= b.db_end &&
@@ -250,17 +250,18 @@ struct Observer : c::DeviceIO<Out, RMS> {
         return posted;
     }
     __aicore__ bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
-                                        c::CompletionGoal* block_goals) {
+                                        c::CompletionGoal* block_goals, bool defer_mte = false) {
         if (!sending) { mark(first_send, p::DeviceMemOps::now_cycle()); sending = true; }
         uint32_t six_count = 0u, two_count = 0u, fm_count = 0u, mte_count = 0u;
         uint64_t vf_start = 0u, vf_end = 0u;
+        bool did_defer = false;
         if (!Base::run_simt_prepare_batch(batch, count, six_count, two_count, fm_count, mte_count,
-                                          block_goals, vf_start, vf_end))
+                                          block_goals, vf_start, vf_end, defer_mte, did_defer))
             return false;
         send_rows += six_count + two_count + fm_count + mte_count;
         if (six_count || two_count || fm_count)
             Base::flush_simt_urma(six_count, two_count, fm_count, vf_start, vf_end);
-        if (mte_count) Base::submit_simt_mte(mte_count);
+        if (mte_count && !did_defer) Base::submit_simt_mte(mte_count);
         return true;
     }
     __aicore__ void start_reduce() {
@@ -445,48 +446,29 @@ struct Observer : c::DeviceIO<Out, RMS> {
         return result;
     }
     __aicore__ bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
-                                        c::CompletionGoal* block_goals) {
+                                        c::CompletionGoal* block_goals, bool defer_mte = false) {
         const auto start = now();
         if (!sent) { mark(first_send, start); sent = true; }
         if (Base::staged_data()) flush_data(1u);
         uint32_t six_count = 0u, two_count = 0u, fm_count = 0u, mte_count = 0u;
         uint64_t vf_start = 0u, vf_end = 0u;
+        bool did_defer = false;
         if (!Base::run_simt_prepare_batch(batch, count, six_count, two_count, fm_count, mte_count,
-                                          block_goals, vf_start, vf_end))
+                                          block_goals, vf_start, vf_end, defer_mte, did_defer))
             return false;
         send_rows += six_count + two_count + fm_count + mte_count;
-        if (six_count) {
-            auto* wqe_out = Base::simt_wqe_out();
-            for (uint32_t off = 0u; off < six_count; off += c::kWqeBatch) {
-                const uint32_t n = (six_count - off) < c::kWqeBatch ? (six_count - off) : c::kWqeBatch;
-                const uint32_t before = Base::data.committed;
-                Base::data.flush_external(wqe_out + off * c::Queue::kWqeBytes, n, true);
-                record_queue_commit(Base::data, before);
-            }
-        }
-        if (two_count) {
-            auto* wqe_two = Base::simt_wqe_two_out();
-            for (uint32_t off = 0u; off < two_count; off += c::kWqeBatch) {
-                const uint32_t n = (two_count - off) < c::kWqeBatch ? (two_count - off) : c::kWqeBatch;
-                const uint32_t before = Base::data2.committed;
-                Base::data2.flush_external(wqe_two + off * c::Queue::kWqeBytes, n, true);
-                record_queue_commit(Base::data2, before);
-            }
-        }
-        if (fm_count) {
-            auto* wqe_fm = Base::simt_wqe_fm_out();
-            for (uint32_t off = 0u; off < fm_count; off += c::kWqeBatch) {
-                const uint32_t n = (fm_count - off) < c::kWqeBatch ? (fm_count - off) : c::kWqeBatch;
-                const uint32_t before = Base::fullmesh.committed;
-                Base::fullmesh.flush_external(wqe_fm + off * c::Queue::kWqeBytes, n, true);
-                record_queue_commit(Base::fullmesh, before);
-            }
+        if (six_count || two_count || fm_count) {
+            const uint32_t b1 = Base::data.committed, b2 = Base::data2.committed, b3 = Base::fullmesh.committed;
+            Base::flush_simt_urma(six_count, two_count, fm_count, vf_start, vf_end);
+            record_queue_commit(Base::data, b1);
+            record_queue_commit(Base::data2, b2);
+            record_queue_commit(Base::fullmesh, b3);
         }
         const auto after_urma = now();
         const auto urma_elapsed = after_urma - start;
         send_ticks += urma_elapsed;
         diagnostics[urma_send_ticks] += urma_elapsed;
-        if (mte_count) {
+        if (mte_count && !did_defer) {
             Base::submit_simt_mte(mte_count);
             const auto mte_elapsed = now() - after_urma;
             send_ticks += mte_elapsed;

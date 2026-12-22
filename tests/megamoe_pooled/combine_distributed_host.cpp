@@ -326,7 +326,7 @@ std::vector<p::CommChannelDesc> make_channels(Runtime& runtime, const t::Snapsho
     t::QueueIdentities sq_ids, cq_ids;
     auto push_desc = [&](uint32_t peer, uint32_t owner_worker, bool abort, bool mapped,
                          uint64_t qp_info_addr, const TileXR::UDMAInfo& qp_info, uint32_t qp,
-                         const TileXR::TileXRUDMARegion& remote) {
+                         const TileXR::TileXRUDMARegionDesc& remote) {
         p::CommChannelDesc desc{};
         desc.owner_pool = static_cast<uint32_t>(p::PoolId::kC);
         desc.backend = static_cast<uint32_t>(mapped ? p::CommBackend::kMte : p::CommBackend::kTileXrUrma);
@@ -688,7 +688,7 @@ void execute(Runtime& runtime, const t::Options& options) {
                            "invalid submitted block or pending count");
                 const auto* diag = record.diagnostics;
                 t::require(diag[pooled_combine_trace::data_wqes] <=
-                           diag[pooled_combine_trace::data_doorbells] * c::kWqeBatch,
+                           diag[pooled_combine_trace::data_doorbells] * c::kMaxDoorbellWqes,
                            "data batch exceeds configured WQE limit");
                 for (uint32_t peer = worker; peer < options.world(); peer += group.send)
                     t::require(pooled_combine_trace::valid_ready(record, stamps[peer]), "invalid Ready timestamp");

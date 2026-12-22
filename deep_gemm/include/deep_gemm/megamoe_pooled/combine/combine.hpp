@@ -54,13 +54,20 @@ struct DeviceIO {
         else configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID;
     }
 
+    __aicore__ uint32_t load_relaxed(const RegionEntry& region, uint64_t index = 0) const {
+        return DeviceMemOps::load32(signal_ptr(run.workspace_base, region, index));
+    }
+    __aicore__ void acquire_barrier() const { DeviceMemOps::barrier_ddr(); }
     __aicore__ uint32_t load(const RegionEntry& region, uint64_t index = 0) const {
-        const uint32_t value = DeviceMemOps::load32(signal_ptr(run.workspace_base, region, index));
-        DeviceMemOps::barrier_ddr();
+        const uint32_t value = load_relaxed(region, index);
+        acquire_barrier();
         return value;
     }
     __aicore__ void store(const RegionEntry& region, uint64_t index, uint32_t value) {
         release_signal_scalar(signal_ptr(run.workspace_base, region, index), value);
+    }
+    __aicore__ uint32_t private_load_relaxed(uint64_t index) const {
+        return load_relaxed(run.regions.c_private_progress, index);
     }
     __aicore__ uint32_t private_load(uint64_t index) const { return load(run.regions.c_private_progress, index); }
     __aicore__ void private_store(uint64_t index, uint32_t value) { store(run.regions.c_private_progress, index, value); }
@@ -79,10 +86,20 @@ struct DeviceIO {
 #endif
 
     __aicore__ BlockDesc block(uint32_t s) const {
-        auto* b = block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s);
-        return {DeviceMemOps::load32(&b->epoch), DeviceMemOps::load32(&b->b),
-            DeviceMemOps::load32(&b->kind), DeviceMemOps::load32(&b->expert),
-            DeviceMemOps::load32(&b->first), DeviceMemOps::load32(&b->valid)};
+        // BlockSlot is 128 B aligned with BlockDesc at offset 0 (24 B).
+        // Three 64-bit loads halve uncached DDR transactions per block.
+        static_assert(sizeof(BlockDesc) == 24u && offsetof(BlockDesc, epoch) == 0u &&
+                      offsetof(BlockDesc, b) == 4u && offsetof(BlockDesc, kind) == 8u &&
+                      offsetof(BlockDesc, expert) == 12u && offsetof(BlockDesc, first) == 16u &&
+                      offsetof(BlockDesc, valid) == 20u);
+        auto* words = reinterpret_cast<__gm__ const uint64_t*>(
+            block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s));
+        const uint64_t w0 = DeviceMemOps::load64(words);
+        const uint64_t w1 = DeviceMemOps::load64(words + 1u);
+        const uint64_t w2 = DeviceMemOps::load64(words + 2u);
+        return {static_cast<uint32_t>(w0), static_cast<uint32_t>(w0 >> 32u),
+                static_cast<uint32_t>(w1), static_cast<uint32_t>(w1 >> 32u),
+                static_cast<uint32_t>(w2), static_cast<uint32_t>(w2 >> 32u)};
     }
     __aicore__ void prepare_rows(uint32_t s, uint32_t begin, uint32_t end) {
         if (!async_mte) return;

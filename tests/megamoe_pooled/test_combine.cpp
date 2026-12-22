@@ -105,12 +105,15 @@ struct IO {
     HostMteOps mte_ops;
     c::SegmentMte<HostMteOps> mte;
     IO(World& w, Rank& r, uint32_t worker);
+    uint32_t load_relaxed(const RegionEntry& r, uint64_t i = 0) const { return load(r, i); }
+    void acquire_barrier() const {}
     uint32_t load(const RegionEntry& r, uint64_t i = 0) const {
         if (r.offset == run.regions.plan_ready.offset || r.offset == run.regions.g_done.offset ||
             r.offset == run.regions.block_free.offset) ++slot_reads;
         return *signal_ptr(run.workspace_base, r, i);
     }
     void store(const RegionEntry& r, uint64_t i, uint32_t value) { *signal_ptr(run.workspace_base, r, i) = value; }
+    uint32_t private_load_relaxed(uint64_t i) const { return private_load(i); }
     uint32_t private_load(uint64_t i) const {
         const auto g = c::groups(run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)]);
         if (i < uint64_t{run.shape.num_block_slots} * g.send) ++send_done_reads;
@@ -627,26 +630,40 @@ static void test_mixed_mte_and_exit_paths() {
 }
 
 static void test_stop_interval() {
-    for (uint32_t kind : {0u, 1u, 2u}) for (uint32_t after : {1u, 8u, 9u, 17u}) {
+    for (uint32_t kind : {0u, 1u, 2u}) for (uint32_t after : {1u, 16u, 17u}) {
         World world(1, 17, 1, 0, 1, 2);
         auto& rank = *world.ranks[0];
         auto& io = *rank.adapters[0];
         io.stop_kind = kind;
         io.stop_after_writes = after;
         for (unsigned i = 0; i < 20; ++i) world.progress();
-        REQUIRE(io.writes == (kind ? std::min(17u, (after + 7u) / 8u * 8u) : after));
+        const uint32_t expected = kind ? 17u :
+            std::min(17u, (after + c::kLocalStopInterval - 1u) / c::kLocalStopInterval * c::kLocalStopInterval);
+        REQUIRE(io.writes == expected);
         REQUIRE(io.stopped() && io.mte.idle() && !io.private_load(0));
         REQUIRE(!io.load(rank.run.regions.block_free) && !io.load(rank.run.regions.c_end));
         REQUIRE(!io.load(rank.run.regions.c_return_ctrl));
     }
-    World resume(1, 17, 1, 0, 1, 2);
+    // Cumulative full-stop check fires across blocks at kFullStopInterval rows.
+    for (uint32_t kind : {1u, 2u}) {
+        World world(1, 140, 1, 0, 2, 2);
+        auto& rank = *world.ranks[0];
+        auto& io = *rank.adapters[0];
+        io.stop_kind = kind;
+        io.stop_after_writes = 10;
+        for (unsigned i = 0; i < 30; ++i) world.progress();
+        REQUIRE(io.writes == c::kFullStopInterval);
+        REQUIRE(io.stopped() && io.mte.idle() && !io.private_load(0));
+        REQUIRE(!io.load(rank.run.regions.block_free) && !io.load(rank.run.regions.c_end));
+    }
+    World resume(1, 20, 1, 0, 1, 2);
     auto& io = *resume.ranks[0]->adapters[0];
     io.backpressure_at = 3;
-    io.stop_kind = 2; io.stop_after_writes = 4;
+    io.stop_kind = 0; io.stop_after_writes = 4;
     for (unsigned i = 0; i < 20; ++i) resume.progress();
     REQUIRE(io.row_batches == 2u &&
-            io.row_begin == 3u && io.row_end == 17);
-    REQUIRE(io.writes == 11 && !io.private_load(0));
+            io.row_begin == 3u && io.row_end == 20);
+    REQUIRE(io.writes == 3u + c::kLocalStopInterval && !io.private_load(0));
 }
 
 static void test_push_resume() {
@@ -778,29 +795,32 @@ static void test_reduce_batches() {
         REQUIRE(rank.engines.back()->all_ready() && io.last_ready == 0);
     }
     for (uint32_t workers : {1u, 2u}) {
-        World world(1, 9, 1, 0, 1, workers);
+        const uint32_t tokens = workers == 1u ? 9u : c::kReduceTokensPerStep + 9u;
+        World world(1, tokens, 1, 0, 1, workers);
         world.hold_route = true;
         auto& rank = *world.ranks[0];
         auto& io = *rank.adapters.back();
         for (unsigned i = 0; i < 20; ++i) world.progress();
         REQUIRE(!io.outputs && io.load(rank.run.regions.c_return_ctrl) == rank.run.epoch);
         world.hold_route = false;
-        for (unsigned expected = workers == 1u ? 4u : 8u; ; expected = std::min(9u, expected + 4u)) {
+        const uint32_t step_tokens = workers == 1u ? c::kSingleAivTokensPerStep : c::kReduceTokensPerStep;
+        for (unsigned expected = step_tokens; ; expected = std::min(tokens, expected + step_tokens)) {
             world.progress();
             REQUIRE(io.outputs == expected);
-            REQUIRE(rank.engines.back()->reduced == (expected == 9u));
-            if (expected == 9u) break;
+            REQUIRE(rank.engines.back()->reduced == (expected == tokens));
+            if (expected == tokens) break;
         }
         world.finish(); world.verify();
     }
-    for (unsigned kind : {0u, 1u, 2u}) for (unsigned stop_after : {2u, 8u, 9u, 17u}) {
-        World world(1, 17, 1, 0, 1, 2);
+    for (unsigned kind : {0u, 1u, 2u}) for (unsigned stop_after : {2u, 8u, 9u, 32u, 33u, 41u}) {
+        World world(1, 41, 1, 0, 1, 2);
         auto& rank = *world.ranks[0];
         auto& io = *rank.adapters.back();
         io.stop_after_outputs = stop_after;
         io.stop_kind = kind;
         for (unsigned i = 0; i < 20; ++i) world.progress();
-        REQUIRE(io.stopped() && io.outputs == (kind ? std::min(17u, (stop_after + 7u) / 8u * 8u) : stop_after));
+        const uint32_t cadence = kind ? c::kReduceTokensPerStep : c::kReduceLocalStopInterval;
+        REQUIRE(io.stopped() && io.outputs == std::min(41u, (stop_after + cadence - 1u) / cadence * cadence));
         REQUIRE(!io.private_load(rank.engines.back()->p.reduce_done));
         REQUIRE(!io.load(rank.run.regions.c_end));
     }
@@ -860,7 +880,8 @@ static void test_token_prefetch() {
         world.hold_ready = kNone;
         if (mode == 1) {
             for (unsigned i = 0; i < 20; ++i) world.progress();
-            REQUIRE(io.outputs == 1 && io.prefetches == (pipeline ? 2u : 0u));
+            REQUIRE(io.outputs == c::kReduceLocalStopInterval &&
+                    io.prefetches == (pipeline ? c::kReduceLocalStopInterval + 1u : 0u));
             REQUIRE(io.prefetched[0] == kNone && io.prefetched[1] == kNone);
             REQUIRE(!io.load(rank.run.regions.c_end));
         } else {
@@ -901,7 +922,7 @@ static void test_route_planning() {
         }
         world.hold_ready = kNone;
         world.progress();
-        REQUIRE(io.outputs == c::kReduceTokensPerStep && engine.planned == cached);
+        REQUIRE(io.outputs == std::min(tokens, c::kReduceTokensPerStep) && engine.planned == cached);
         world.finish(); world.verify();
         REQUIRE(engine.plan_cursor == cached && io.plan_fences == (cached ? 1u : 0u));
         REQUIRE(io.mask_reads == tokens && io.map_reads == tokens * 6u - (tokens + 1u) / 2u);

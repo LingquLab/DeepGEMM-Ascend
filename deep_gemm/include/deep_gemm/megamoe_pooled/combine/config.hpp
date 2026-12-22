@@ -57,42 +57,27 @@ struct ReduceRange {
     }
 };
 
-// Collaborative Reduce (Stage 2-fix / 7): S0 (id == 0 when n > 1) stays
-// dedicated to Send/Finish coordination so advance_finish() never waits on
-// Reduce. Dedicated Reduce workers [g.send, n) own slots [0, g.reduce) and
-// take 5:4 weight vs non-S0 Send workers [1, g.send) now that S1..S7 enter
-// Reduce immediately after posting Ready doorbells (before Ready CQE).
-// Both groups take contiguous slices (stride == 1) for coalesced output_y writes
-// and batch UB metadata prefetch.
-__aicore__ inline uint32_t reduce_workers(uint32_t n) { return n <= 1u ? 1u : n - 1u; }
+// Collaborative Reduce (Stage 9A): all N AIVs participate in Reduce, including
+// S0 (advance_finish() runs in parallel and only gates CEnd on reduced). With
+// Per-sender Piggyback Ready, Send workers post cross-node Ready early, drain
+// deferred MTE, pre-fetch token plans while waiting on all_ready(), and enter
+// Reduce simultaneously with dedicated Reduce workers, so an equal 1:1
+// contiguous split minimizes tail Reduce tokens per AIV (64 vs 76 on EP32).
+__aicore__ inline uint32_t reduce_workers(uint32_t n) { return n <= 1u ? 1u : n; }
 __aicore__ inline uint32_t reduce_slot(uint32_t id, uint32_t n) {
     if (n <= 1u) return 0u;
-    if (id == 0u) return kNone;
     const auto g = groups(n);
-    return id >= g.send ? id - g.send : g.reduce + (id - 1u);
+    return id >= g.send ? id - g.send : g.reduce + id;
 }
 __aicore__ inline ReduceRange reduce_range(uint32_t id, uint32_t n, uint32_t num_tokens) {
     if (!num_tokens) return {0u, 0u, 1u};
     if (n <= 1u) return {0u, num_tokens, 1u};
-    if (id == 0u) return {num_tokens, num_tokens, 1u};
     const auto g = groups(n);
     if (!g.send || !g.reduce) return {num_tokens, num_tokens, 1u};
-    const uint32_t collab = g.send - 1u;
-    const uint32_t weight_ded = 5u * g.reduce;
-    const uint32_t weight_all = weight_ded + 4u * collab;
-    const uint32_t split = (!collab || num_tokens <= g.reduce) ? num_tokens :
-        static_cast<uint32_t>((uint64_t{num_tokens} * weight_ded + (weight_all - 1u)) / weight_all);
-    if (id >= g.send) {
-        const uint32_t slot = id - g.send;
-        const uint32_t q = split / g.reduce, r = split % g.reduce;
-        const uint32_t begin = slot * q + (slot < r ? slot : r);
-        return {begin, begin + q + (slot < r ? 1u : 0u), 1u};
-    }
-    const uint32_t rem = num_tokens - split;
-    const uint32_t c_id = id - 1u;
-    const uint32_t q = rem / collab, r = rem % collab;
-    const uint32_t begin = split + c_id * q + (c_id < r ? c_id : r);
-    return {begin, begin + q + (c_id < r ? 1u : 0u), 1u};
+    const uint32_t slot = reduce_slot(id, n);
+    const uint32_t q = num_tokens / n, r = num_tokens % n;
+    const uint32_t begin = slot * q + (slot < r ? slot : r);
+    return {begin, begin + q + (slot < r ? 1u : 0u), 1u};
 }
 
 struct Segment { uint32_t begin, end; };
@@ -120,7 +105,7 @@ struct PeerChannelIndex {
 static_assert(sizeof(PeerChannelIndex) == 8u);
 
 struct PrivateLayout {
-    uint64_t data_done, notify_done, reduce_done, errors, tasks;
+    uint64_t data_done, notify_done, mte_done, reduce_done, errors, tasks;
     uint64_t peer_channels, peer_channel_stride, bytes;
     __aicore__ uint64_t send_done(uint32_t s, uint32_t i, Groups g) const {
         return uint64_t{s} * g.send + i;
@@ -131,7 +116,8 @@ __aicore__ inline PrivateLayout private_layout(uint32_t slots, uint32_t workers,
     PrivateLayout p{};
     p.data_done = uint64_t{slots} * g.send;
     p.notify_done = p.data_done + g.send;
-    p.reduce_done = p.notify_done + g.send;
+    p.mte_done = p.notify_done + g.send;
+    p.reduce_done = p.mte_done + g.send;
     p.errors = p.reduce_done + reduce_workers(workers);
     p.tasks = (p.errors + workers) * kSignalStrideBytes;
     uint64_t bytes = 0;
@@ -161,8 +147,11 @@ inline constexpr uint32_t kSimtMaxRows = kSimtThreads;
 inline constexpr uint32_t kMaxDoorbellWqes = kSimtMaxRows;
 inline constexpr uint32_t kMaxDeferredMteJobs = 384u;
 inline constexpr uint32_t kDeferredMteBytes = kMaxDeferredMteJobs * 16u;
+inline constexpr uint32_t kMaxPiggybackSenders = 8u;
 inline constexpr uint32_t kSimtStopResultOffset = kCopyOffset + 64u;
-static_assert(kSimtStopResultOffset + 32u <= kRowCacheOffset);
+inline constexpr uint32_t kSimtReadyResultOffset = kCopyOffset + 96u;
+static_assert(kSimtStopResultOffset + 32u <= kSimtReadyResultOffset);
+static_assert(kSimtReadyResultOffset + 32u <= kRowCacheOffset);
 
 struct PreparedBlock {
     uint32_t block, slot, begin, end, kind, ub_offset;
@@ -387,8 +376,10 @@ inline void initialize_host_workspace(const RunConfig& run, void* host_workspace
                 static_cast<size_t>(p.c_return_ctrl_bytes));
     std::memset(region_ptr<uint8_t>(host_base, run.regions.c_send_staging), 0,
                 static_cast<size_t>(p.c_send_staging_bytes));
-    for (uint32_t i = 0; i < groups(n).send; ++i)
-        *signal_ptr(host_base, run.regions.c_send_staging, i) = run.epoch;
+    for (uint32_t i = 0; i < groups(n).send; ++i) {
+        auto* slot = signal_ptr(host_base, run.regions.c_send_staging, i);
+        for (uint32_t w = 0; w < kMaxPiggybackSenders; ++w) slot[w] = run.epoch;
+    }
 }
 
 inline void validate(const RunConfig& run) {

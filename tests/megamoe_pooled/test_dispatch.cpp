@@ -2646,16 +2646,14 @@ void test_mte_send_cursor() {
 }
 
 void test_weight_round_send_order() {
-    constexpr uint32_t order[3][6] = {{0, 1, 2, 3, 4, 5}, {1, 2, 0, 4, 5, 3}, {2, 0, 1, 5, 3, 4}};
     for (uint32_t src = 0; src < 64; ++src) {
         for (uint32_t L = 1; L <= kFastWqeMaxLocalExperts; ++L) {
             const auto shift = expert_send_shift(src, L);
+            CHECK(shift == 0u);
             for (uint32_t pos = 0; pos < L; ++pos) {
                 const auto e = send_pos_to_expert(pos, shift, L);
-                CHECK(e < L && e / 3 == pos / 3);
+                CHECK(e == pos && e < L && e / 3 == pos / 3);
                 CHECK(expert_to_send_pos(e, shift, L) == pos);
-                if (L == 6) CHECK(e == order[src % 3][pos]);
-                if (pos >= L - L % 3) CHECK(e == pos);
             }
         }
     }

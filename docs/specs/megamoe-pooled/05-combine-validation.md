@@ -2437,3 +2437,16 @@ AI review；构建、诊断及接受的性能请求均 exit 0。
 - **`plain`（10 预热 / 20 正式）**：逐轮 32 rank 最大耗时 P50 **832.4785 us**、Mean **832.5182 us**、P95 **834.935 us**、Max **836.480 us**、Stddev **1.439 us**；`first_us` 1026.432 us，`setup_host_us` 632.417 us，`setup_device_us` 58.408 us。
 - **`d7`（3 预热 / 10 正式）**：逐轮 32 rank 最大耗时 P50 **857.557 us**、Mean **857.9376 us**、P95/Max **861.407 us**、Stddev **1.251 us**；`send.init` P50 6.592 us（`send.peers` 1.960 us），`send.data` P50 **668.700 us**，`send.gather` P50 12.497 us，`send.notify` P50 24.922 us，`reduce.ready_to_done` P50 **114.996 us**（`active_per_token` 0.875 us）。Rank 0 `PipeUtilization` 中位数：`aiv_scalar_ratio` 94.7%、`aiv_mte2_ratio` 10.4%、`aiv_mte3_ratio` 7.7%、`aiv_vec_ratio` 4.1%。
 - 完整报告与数值证据见 [EP32 BS1024 E6 报告](../../testing/results/combine-ep32-bs1024-e6-20261222/ep32-bs1024-e6-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-20261222/ep32-bs1024-e6-selected-evidence.json)。
+
+### EP32 / BS1024 / TopK6 / 6 local experts P0→P1→P2 递增消融（8+8）: PASS (2026-12-22)
+
+同集群 4 机 32 张 Ascend950DT（CANN `9.2.2`，TileXR SDK `tilexr-sdk-2018be38c187`）上依次叠加实测 `db56339`（P0）、`9ef7396`（P0+P1）与 `7acc102`（P0+P1+P2）的 `plain`（10/20）和 `d7`（3/10），全量 32 rank 校验通过且占用监控无外部干扰：
+
+| 阶段 | Commit | `plain` P50 (us) | 较 `a203138` | `d7` P50 (us) | `send.data` P50 | `send.gather` P50/P95 | `reduce.ready_spread` P50 | `reduce.ready_to_done` P50 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Baseline | `a203138` | 832.479 | — | 857.557 | 668.700 | 12.497 / 42.385 | 37.337 | 114.996 |
+| **+P0** | `db56339` | **547.083** | **-34.28% (1.52×)** | **570.359** | **374.975** | 11.427 / 42.348 | 53.255 | 108.935 |
+| +P0+P1 | `9ef7396` | 569.212 | -31.62% | 601.208 | 445.808 | 5.615 / 11.140 | 11.698 | 110.055 |
+| +P0+P1+P2 | `7acc102` | 569.450 | -31.60% | 597.448 | 445.865 | 5.356 / 12.443 | 11.247 | **107.843** |
+
+P0 贡献主要加速（`-285.40 us`）；P1 显著压缩 `send.gather`/`ready_spread`/`notify`，但 `send.data` 回退 `+70.83 us` 导致净回退 `+22.13 us`；P2 将 `reduce.ready_to_done` 进一步压至 `107.843 us`（`d7` `-3.76 us`）。详见 [P0→P1→P2 消融报告](../../testing/results/combine-ep32-bs1024-e6-p012-20261222/ep32-bs1024-e6-p012-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-p012-20261222/ep32-bs1024-e6-p012-selected-evidence.json)。

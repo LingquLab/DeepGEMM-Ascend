@@ -1,0 +1,346 @@
+{
+  "date": "2026-12-22",
+  "branch": "codex/megamoe-pooled-combine",
+  "implementation": "pooled-combine-i5",
+  "config": {
+    "nnodes": 4,
+    "world_size": 32,
+    "local_experts": 6,
+    "num_experts": 192,
+    "tokens_per_rank": 1024,
+    "global_tokens": 32768,
+    "topk": 6,
+    "hidden": 5120,
+    "dtype": "bf16",
+    "shared_experts": 0,
+    "rms_norm": false,
+    "aivs": 16,
+    "send_workers": 8,
+    "reduce_workers": 8,
+    "wqe_batch": 32,
+    "clock_align": 1,
+    "clock_align_mode": "each"
+  },
+  "environment": {
+    "hardware": "4 x 8 Ascend950DT (32P, hyperplane supernode)",
+    "cann": "9.2.2",
+    "tilexr_sdk": "tilexr-sdk-2018be38c187"
+  },
+  "build_event": "green-a30721ff617249dcae90783e0d7a3318",
+  "stages": {
+    "baseline_a203138": {
+      "commit": "a2031385a03fabc3e6de1184a8090c3eb16dc524",
+      "label": "Baseline (I5 default + EP32 BS1024 E6 adaptation)",
+      "artifacts": {
+        "plain": {
+          "combine.o": "6286d1d769bf95a632114a8935efefbaae36b3b1b844a65aad129b7d250a07bd",
+          "combine_distributed_host": "bc2c24307967d81d3584e895b776826c3e4daca96deef3d1f4e291c12184ec9b"
+        },
+        "d7": {
+          "combine.o": "10a8403d447d3e5fb99e626bb697635879c758e4e3e17866a9c2cc09d22e3f4c",
+          "combine_distributed_host": "ce0536dd927033665727a4c20549a830f36d87565f64e6cba8e045542c98f4a8"
+        }
+      },
+      "hapi_events": {
+        "plain": "green-873e85cd4d164432ba8feeb732956c67",
+        "d7": "green-cf4711848cfe4ba28ffb98de21068b00"
+      },
+      "plain": {
+        "samples": 20,
+        "min_us": 829.969,
+        "p50_us": 832.4785,
+        "mean_us": 832.5182,
+        "p95_us": 834.935,
+        "max_us": 836.48,
+        "stddev_us": 1.4385649655125072,
+        "first_us": 1026.432,
+        "setup_host_us": 632.417,
+        "setup_device_us": 58.408
+      },
+      "d7": {
+        "samples": 10,
+        "min_us": 856.947,
+        "p50_us": 857.557,
+        "mean_us": 857.9376,
+        "p95_us": 861.407,
+        "max_us": 861.407,
+        "stddev_us": 1.2509176791460122,
+        "first_us": 1094.768,
+        "setup_host_us": 1006.269,
+        "setup_device_us": 55.689,
+        "intervals_p50_us": {
+          "send.init": 6.5915,
+          "send.peers": 1.96,
+          "send.data": 668.7,
+          "send.first_wqe_to_db": 25.052,
+          "send.db_span": 599.3195,
+          "send.last_db_to_cqe": 21.3125,
+          "send.last_cqe_to_data_done": 12.474,
+          "send.gather": 12.4965,
+          "send.notify": 24.922,
+          "send.gather_to_ready_db": 12.5875,
+          "data0.db_to_poll": 13.935,
+          "data0.db_to_cqe": 55.4765,
+          "data1.db_to_cqe": 37.7325,
+          "reduce.init": 5.179,
+          "reduce.ready_spread": 37.3365,
+          "reduce.local_last_db_to_all_ready": 69.052,
+          "reduce.ready_to_done": 114.996,
+          "reduce.active_per_token": 0.8745,
+          "remote.ready_db_to_seen": 5.6015,
+          "remote.ready_db_to_all_ready": 26.3325,
+          "remote.clock_halfwidth": 3.6825
+        }
+      }
+    },
+    "p0_db56339": {
+      "commit": "db56339bdc8833d79a15dbdcab131d739aaa56a8",
+      "label": "P0: eliminate Combine scalar Stop and DDR barrier storm",
+      "artifacts": {
+        "plain": {
+          "combine.o": "e7c7465a977c5aa830aed6bbea2db4195a330f6d03da9fa4bd5bf3a69144a42b",
+          "combine_distributed_host": "bc2c24307967d81d3584e895b776826c3e4daca96deef3d1f4e291c12184ec9b"
+        },
+        "d7": {
+          "combine.o": "bf19d2f2ed2598cf6e71f0e6eeb8b17b386942aadcec2fe4ea41bad498c1d98d",
+          "combine_distributed_host": "ce0536dd927033665727a4c20549a830f36d87565f64e6cba8e045542c98f4a8"
+        }
+      },
+      "hapi_events": {
+        "combined_run": "green-57281c33a3d142ef89003167e300ed99"
+      },
+      "plain": {
+        "samples": 20,
+        "epoch_maxima_us": [
+          546.467, 547.073, 547.128, 547.654, 543.026, 555.251, 547.093, 545.41, 562.466, 545.703,
+          547.0, 547.546, 548.057, 546.08, 547.529, 545.614, 547.493, 545.552, 546.47, 547.45
+        ],
+        "min_us": 543.026,
+        "p50_us": 547.083,
+        "mean_us": 547.8031,
+        "p95_us": 555.251,
+        "max_us": 562.466,
+        "stddev_us": 4.015019749640095,
+        "first_us": 747.162,
+        "setup_host_us": 627.744,
+        "setup_device_us": 55.723
+      },
+      "d7": {
+        "samples": 10,
+        "epoch_maxima_us": [
+          568.023, 571.561, 572.346, 571.847, 573.159, 568.716, 569.141, 567.781, 569.907, 570.81
+        ],
+        "min_us": 567.781,
+        "p50_us": 570.3585,
+        "mean_us": 570.3291,
+        "p95_us": 573.159,
+        "max_us": 573.159,
+        "stddev_us": 1.7925354919777772,
+        "first_us": 838.724,
+        "setup_host_us": 587.192,
+        "setup_device_us": 55.67,
+        "critical": [
+          {"epoch": 4, "slowest_rank": 7, "last_reducer": 9, "last_source": 16},
+          {"epoch": 5, "slowest_rank": 22, "last_reducer": 11, "last_source": 24},
+          {"epoch": 6, "slowest_rank": 7, "last_reducer": 9, "last_source": 24},
+          {"epoch": 7, "slowest_rank": 7, "last_reducer": 11, "last_source": 16},
+          {"epoch": 8, "slowest_rank": 6, "last_reducer": 13, "last_source": 24},
+          {"epoch": 9, "slowest_rank": 31, "last_reducer": 9, "last_source": 0},
+          {"epoch": 10, "slowest_rank": 14, "last_reducer": 15, "last_source": 16},
+          {"epoch": 11, "slowest_rank": 23, "last_reducer": 15, "last_source": 24},
+          {"epoch": 12, "slowest_rank": 7, "last_reducer": 8, "last_source": 16},
+          {"epoch": 13, "slowest_rank": 24, "last_reducer": 8, "last_source": 0}
+        ],
+        "intervals_p50_us": {
+          "send.init": 6.689,
+          "send.peers": 2.087,
+          "send.data": 374.9745,
+          "send.first_wqe_to_db": 12.543,
+          "send.db_span": 313.4255,
+          "send.last_db_to_cqe": 27.71,
+          "send.last_cqe_to_data_done": 9.613,
+          "send.gather": 11.4265,
+          "send.notify": 20.085,
+          "send.gather_to_ready_db": 7.311,
+          "data0.db_to_poll": 7.8185,
+          "data0.db_to_cqe": 57.4475,
+          "data1.db_to_cqe": 63.9125,
+          "reduce.init": 4.903,
+          "reduce.ready_spread": 53.255,
+          "reduce.local_last_db_to_all_ready": 83.979,
+          "reduce.ready_to_done": 108.935,
+          "reduce.active_per_token": 0.8285,
+          "remote.ready_db_to_seen": 6.235,
+          "remote.ready_db_to_all_ready": 44.83,
+          "remote.clock_halfwidth": 3.638
+        }
+      }
+    },
+    "p1_9ef7396": {
+      "commit": "9ef73960c861c211fea7fb36e22a9a309c70f626",
+      "label": "P0+P1: balance Send rows, overlap URMA/MTE, and accelerate Notify",
+      "artifacts": {
+        "plain": {
+          "combine.o": "5b2e9ca0c5e48bd63287895562f4266fa87c83b291cd23a984ae89e6015c357f",
+          "combine_distributed_host": "bc2c24307967d81d3584e895b776826c3e4daca96deef3d1f4e291c12184ec9b"
+        },
+        "d7": {
+          "combine.o": "92e62ef721a9bc36efc771815aefd76130edbc1721cd700dde833b83769246d3",
+          "combine_distributed_host": "db4439210cbc88b1420ef41d672bb6b502e002c4d73dbd90c26b49fbd6cdc734"
+        }
+      },
+      "hapi_events": {
+        "combined_run": "green-8c093991f572419abb9d357ad90e6f55"
+      },
+      "plain": {
+        "samples": 20,
+        "epoch_maxima_us": [
+          571.482, 569.308, 568.536, 568.672, 568.798, 568.542, 570.662, 571.374, 571.286, 572.654,
+          567.786, 567.961, 570.904, 572.033, 568.403, 568.398, 568.116, 570.473, 570.916, 569.116
+        ],
+        "min_us": 567.786,
+        "p50_us": 569.212,
+        "mean_us": 569.771,
+        "p95_us": 572.033,
+        "max_us": 572.654,
+        "stddev_us": 1.4941147880936072,
+        "first_us": 767.981,
+        "setup_host_us": 622.014,
+        "setup_device_us": 56.284
+      },
+      "d7": {
+        "samples": 10,
+        "epoch_maxima_us": [
+          601.61, 600.923, 604.575, 601.537, 601.493, 599.083, 600.567, 601.982, 598.676, 599.611
+        ],
+        "min_us": 598.676,
+        "p50_us": 601.208,
+        "mean_us": 601.0057,
+        "p95_us": 604.575,
+        "max_us": 604.575,
+        "stddev_us": 1.6076923244203258,
+        "first_us": 824.61,
+        "setup_host_us": 1058.13,
+        "setup_device_us": 57.717,
+        "critical": [
+          {"epoch": 4, "slowest_rank": 31, "last_reducer": 10, "last_source": 5},
+          {"epoch": 5, "slowest_rank": 31, "last_reducer": 12, "last_source": 14},
+          {"epoch": 6, "slowest_rank": 15, "last_reducer": 8, "last_source": 2},
+          {"epoch": 7, "slowest_rank": 28, "last_reducer": 8, "last_source": 19},
+          {"epoch": 8, "slowest_rank": 7, "last_reducer": 10, "last_source": 24},
+          {"epoch": 9, "slowest_rank": 29, "last_reducer": 8, "last_source": 16},
+          {"epoch": 10, "slowest_rank": 23, "last_reducer": 12, "last_source": 2},
+          {"epoch": 11, "slowest_rank": 28, "last_reducer": 10, "last_source": 12},
+          {"epoch": 12, "slowest_rank": 7, "last_reducer": 15, "last_source": 9},
+          {"epoch": 13, "slowest_rank": 28, "last_reducer": 8, "last_source": 23}
+        ],
+        "intervals_p50_us": {
+          "send.init": 6.5265,
+          "send.peers": 1.872,
+          "send.data": 445.808,
+          "send.first_wqe_to_db": 3.867,
+          "send.db_span": 393.465,
+          "send.last_db_to_cqe": 27.1825,
+          "send.last_cqe_to_data_done": 9.6205,
+          "send.gather": 5.6145,
+          "send.notify": 18.32,
+          "send.gather_to_ready_db": 3.93,
+          "data0.db_to_poll": 55.707,
+          "data0.db_to_cqe": 56.1235,
+          "data1.db_to_cqe": 98.7405,
+          "reduce.init": 4.841,
+          "reduce.ready_spread": 11.6975,
+          "reduce.local_last_db_to_all_ready": 59.9275,
+          "reduce.ready_to_done": 110.0545,
+          "reduce.active_per_token": 0.8355,
+          "remote.ready_db_to_seen": 7.2235,
+          "remote.ready_db_to_all_ready": 12.523,
+          "remote.clock_halfwidth": 3.641
+        }
+      }
+    },
+    "p2_7acc102": {
+      "commit": "7acc10223da24555a002ac3401195db3e26e1b55",
+      "label": "P0+P1+P2: continuous Reduce prefetch and unrolled vf_combine_reduce",
+      "artifacts": {
+        "plain": {
+          "combine.o": "6f239e9cab0fa131458526f0d8eb7de272094dcc580978b10b9ec428e4a90094",
+          "combine_distributed_host": "bc2c24307967d81d3584e895b776826c3e4daca96deef3d1f4e291c12184ec9b"
+        },
+        "d7": {
+          "combine.o": "53eb1acc99cee6e82233eafdba2084d9693cab162eb5c3c781abea3351a86d05",
+          "combine_distributed_host": "db4439210cbc88b1420ef41d672bb6b502e002c4d73dbd90c26b49fbd6cdc734"
+        }
+      },
+      "hapi_events": {
+        "combined_run": "green-642a1d1654e840f79b6ef8ec9021b873"
+      },
+      "plain": {
+        "samples": 20,
+        "epoch_maxima_us": [
+          569.408, 569.568, 569.009, 569.7, 569.552, 568.96, 569.186, 567.287, 569.488, 569.431,
+          568.795, 571.766, 567.717, 570.391, 569.663, 569.453, 570.109, 569.273, 569.446, 571.868
+        ],
+        "min_us": 567.287,
+        "p50_us": 569.4495,
+        "mean_us": 569.5035,
+        "p95_us": 571.766,
+        "max_us": 571.868,
+        "stddev_us": 1.0309068095613672,
+        "first_us": 763.627,
+        "setup_host_us": 650.087,
+        "setup_device_us": 56.029
+      },
+      "d7": {
+        "samples": 10,
+        "epoch_maxima_us": [
+          597.656, 595.807, 598.848, 599.789, 597.239, 599.169, 594.815, 596.934, 596.803, 597.999
+        ],
+        "min_us": 594.815,
+        "p50_us": 597.4475,
+        "mean_us": 597.5059,
+        "p95_us": 599.789,
+        "max_us": 599.789,
+        "stddev_us": 1.4513764122376884,
+        "first_us": 854.914,
+        "setup_host_us": 689.657,
+        "setup_device_us": 57.503,
+        "critical": [
+          {"epoch": 4, "slowest_rank": 31, "last_reducer": 8, "last_source": 1},
+          {"epoch": 5, "slowest_rank": 7, "last_reducer": 11, "last_source": 12},
+          {"epoch": 6, "slowest_rank": 30, "last_reducer": 9, "last_source": 21},
+          {"epoch": 7, "slowest_rank": 24, "last_reducer": 8, "last_source": 10},
+          {"epoch": 8, "slowest_rank": 14, "last_reducer": 12, "last_source": 9},
+          {"epoch": 9, "slowest_rank": 7, "last_reducer": 8, "last_source": 27},
+          {"epoch": 10, "slowest_rank": 3, "last_reducer": 13, "last_source": 15},
+          {"epoch": 11, "slowest_rank": 30, "last_reducer": 10, "last_source": 17},
+          {"epoch": 12, "slowest_rank": 28, "last_reducer": 9, "last_source": 12},
+          {"epoch": 13, "slowest_rank": 30, "last_reducer": 8, "last_source": 11}
+        ],
+        "intervals_p50_us": {
+          "send.init": 6.633,
+          "send.peers": 1.936,
+          "send.data": 445.8645,
+          "send.first_wqe_to_db": 3.794,
+          "send.db_span": 394.478,
+          "send.last_db_to_cqe": 27.038,
+          "send.last_cqe_to_data_done": 9.562,
+          "send.gather": 5.3555,
+          "send.notify": 18.334,
+          "send.gather_to_ready_db": 3.835,
+          "data0.db_to_poll": 55.9975,
+          "data0.db_to_cqe": 56.4175,
+          "data1.db_to_cqe": 98.8945,
+          "reduce.init": 4.838,
+          "reduce.ready_spread": 11.2465,
+          "reduce.local_last_db_to_all_ready": 58.54,
+          "reduce.ready_to_done": 107.8425,
+          "reduce.active_per_token": 0.8187,
+          "remote.ready_db_to_seen": 6.9535,
+          "remote.ready_db_to_all_ready": 11.7795,
+          "remote.clock_halfwidth": 3.637
+        }
+      }
+    }
+  }
+}

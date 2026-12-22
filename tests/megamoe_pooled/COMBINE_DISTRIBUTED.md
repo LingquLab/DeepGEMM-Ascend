@@ -176,7 +176,7 @@ python3 "$runner" run "$NODE_RANK" "$MASTER_ADDR" --mode "$mode"
 完成 P50 为 3.4635 us。完整统计、阶段对照、监控及复测命令见
 [本轮报告](../../docs/testing/results/combine-ep16-bs256-6162-e562653-20261221/ep16-e562653-report.md)。
 
-2026-12-22 在 4 机 32 张 Ascend950DT 上完成 EP32、BS1024、TopK6、单卡 6 专家（192 全局专家）、8+8 核数的 `plain`（P50 **832.479 us**）与 `d7`（P50 **857.557 us**，`send.data` P50 668.700 us，`reduce.ready_to_done` P50 114.996 us）实测，全部 32 rank 通过。详见[EP32 BS1024 E6 报告](../../docs/testing/results/combine-ep32-bs1024-e6-20261222/ep32-bs1024-e6-report.md)。
+2026-12-22 在 4 机 32 张 Ascend950DT 上完成 EP32、BS1024、TopK6、单卡 6 专家（192 全局专家）、8+8 核数的 `plain`（P50 **832.479 us**）与 `d7`（P50 **857.557 us**，`send.data` P50 668.700 us，`reduce.ready_to_done` P50 114.996 us）实测，全部 32 rank 通过。详见[EP32 BS1024 E6 报告](../../docs/testing/results/combine-ep32-bs1024-e6-20261222/ep32-bs1024-e6-report.md)。随后同机完成 P0（`db56339`：plain P50 **547.083 us**，`-34.28%`）、P0+P1（`9ef7396`：`569.212 us`）与 P0+P1+P2（`7acc102`：`569.450 us`）递增消融实测，详见[P0→P1→P2 消融报告](../../docs/testing/results/combine-ep32-bs1024-e6-p012-20261222/ep32-bs1024-e6-p012-report.md)。
 
 ## 启动 EP8、EP16 和其他 8 的倍数
 

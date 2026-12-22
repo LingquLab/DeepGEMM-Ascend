@@ -313,6 +313,126 @@ public:
         hdr->initialized = 1u;
     }
 
+    // Shared-First fast-start: initialize hdr + early shared slots [0..early_sh) first,
+    // publish ready SharedGMM1 jobs immediately so 31 peer AICs wake up at t ~ 10-14 us,
+    // then lazily finish initializing blocks[early_sh..B) & experts[0..L) while AICs compute.
+    __aicore__ void init_fast_shared() {
+        const uint32_t ng = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)];
+        hdr->num_workers = ng;
+        hdr->d_end_seen = 0u;
+        hdr->nblocks = 0u;
+        hdr->discovered_blocks = 0u;
+        hdr->completed_blocks = 0u;
+        hdr->aborted = 0u;
+        hdr->job_head_shadow = 0u;
+        hdr->job_tail_shadow = 0u;
+        hdr->active_jobs = 0u;
+        hdr->unknown_experts = L;
+        hdr->wait_x_count = 0u;
+        hdr->ready_gmm1_count = 0u;
+        hdr->ready_gmm2_count = 0u;
+        hdr->step_iter = 0u;
+
+        const uint32_t total_sh = (cfg.shape.num_shared_experts > 0u && cfg.shape.num_tokens > 0u)
+            ? ((cfg.shape.num_tokens + kBlockM - 1u) / kBlockM) : 0u;
+        const uint32_t early_sh = (total_sh == 0u) ? 0u : (B >= total_sh ? total_sh : (B >= 2u ? B / 2u : 1u));
+
+        for (uint32_t s = 0u; s < early_sh; ++s) {
+            blocks[s].expected_gen = 1u;
+            blocks[s].phase = static_cast<uint32_t>(BlockTrackPhase::kFree);
+            blocks[s].all_act_seen = 0u;
+        }
+
+        auto try_publish_early_shared = [&]() __aicore__ -> bool {
+            if (early_sh == 0u) return false;
+            const uint32_t start_tail = hdr->job_tail_shadow;
+            for (uint32_t s = 0u; s < early_sh; ++s) {
+                auto& bt = blocks[s];
+                if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kFree)) continue;
+                if (MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.plan_ready, s)) != 1u) continue;
+                if (MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.x_ready, s)) != 1u) continue;
+                MemOps::barrier_ddr();
+                auto* bslot = block_slot_ptr(cfg.workspace_base, cfg.regions, s);
+                const uint32_t d_epoch = MemOps::load32(&bslot->desc.epoch);
+                const uint32_t d_b = MemOps::load32(&bslot->desc.b);
+                const uint32_t d_kind = MemOps::load32(&bslot->desc.kind);
+                const uint32_t d_expert = MemOps::load32(&bslot->desc.expert);
+                const uint32_t d_first = MemOps::load32(&bslot->desc.first);
+                const uint32_t d_valid = MemOps::load32(&bslot->desc.valid);
+                if (d_epoch != cfg.epoch || d_b != s || d_kind != static_cast<uint32_t>(BlockKind::kShared) ||
+                    d_expert != kNone || d_valid == 0u || d_valid > kBlockM || d_first > cfg.shape.num_tokens ||
+                    d_valid > cfg.shape.num_tokens - d_first) {
+                    continue;
+                }
+                bt.b = d_b;
+                bt.kind = d_kind;
+                bt.expert = d_expert;
+                bt.first = d_first;
+                bt.valid = d_valid;
+                bt.gu_done = 0u;
+                bt.z_done = 0u;
+                bt.phase = static_cast<uint32_t>(BlockTrackPhase::kGmm1Inflight);
+                ++hdr->discovered_blocks;
+
+                const uint32_t seq = hdr->job_tail_shadow;
+                const uint32_t idx = seq & kGmmJobRingMask;
+                const uint32_t split_n = (A_shared + 1u) / 2u;
+                GmmBlockJobMeta m{};
+                m.slot = s; m.gen = 1u; m.b = d_b; m.expert = kNone;
+                m.first = d_first; m.valid = d_valid;
+                m.num_tiles = A_shared; m.split_n = split_n;
+                m.layer = 1u; m.kind = static_cast<uint32_t>(BlockKind::kShared);
+                m.flags = 0u; m.allow_w0 = 1u;
+                auto& job = hdr->jobs[idx];
+                store_block_job_meta<MemOps>(&job, m);
+                MemOps::store32(&job.claim_dom0.value, kGmmClaimDoneSentinel - split_n);
+                MemOps::store32(&job.claim_dom1.value, kGmmClaimDoneSentinel - (A_shared - split_n));
+                MemOps::store32(&job.done_tiles.value, 0u);
+                hdr->job_shadow[idx].slot = s;
+                hdr->job_shadow[idx].gen = 1u;
+                hdr->job_shadow[idx].layer = 1u;
+                hdr->job_shadow[idx].num_tiles = A_shared;
+                hdr->job_shadow[idx].retired = 0u;
+                hdr->job_tail_shadow = seq + 1u;
+                ++hdr->active_jobs;
+            }
+            if (hdr->job_tail_shadow != start_tail) {
+                MemOps::barrier_ddr();
+                MemOps::store32(&hdr->job_tail.value, hdr->job_tail_shadow);
+                return true;
+            }
+            return false;
+        };
+
+        try_publish_early_shared();
+        for (uint32_t s = early_sh; s < B; ++s) {
+            blocks[s].expected_gen = 1u;
+            blocks[s].phase = static_cast<uint32_t>(BlockTrackPhase::kFree);
+            blocks[s].all_act_seen = 0u;
+            if (((s - early_sh) & 7u) == 7u && hdr->discovered_blocks < early_sh) {
+                try_publish_early_shared();
+            }
+        }
+        if (hdr->discovered_blocks < early_sh) try_publish_early_shared();
+
+        for (uint32_t e = 0u; e < L; ++e) {
+            experts[e].count_known = 0u;
+            experts[e].total_blocks = 0u;
+            experts[e].discovered_blocks = 0u;
+            experts[e].w1_dispatched_blocks = 0u;
+            experts[e].w2_dispatched_blocks = 0u;
+            experts[e].w1_retired_blocks = 0u;
+            experts[e].w2_retired_blocks = 0u;
+        }
+        for (uint32_t layer = 0u; layer < 2u; ++layer) {
+            for (uint32_t slot = 0u; slot < kWeightPoolSlots; ++slot) {
+                hdr->cur_expert[layer][slot] = slot;
+                hdr->slot_ready_seen[layer][slot] = 0u;
+            }
+        }
+        hdr->initialized = 1u;
+    }
+
     __aicore__ void trigger_abort(
         ErrorCode code, ObjectKind obj_kind, uint32_t obj_id, uint32_t expected, uint32_t observed
     ) {
@@ -825,7 +945,7 @@ __aicore__ inline void run_gmm_worker(
     uint32_t published_cursor = 0u;
 
     auto sync_cursor = [&](bool force) __aicore__ {
-        if (force || (scan_head >= published_cursor + 32u)) {
+        if ((force && published_cursor != scan_head) || (scan_head >= published_cursor + 32u)) {
             published_cursor = scan_head;
             MemOps::store32(&hdr->worker_cursor[worker_id].value, published_cursor);
         }
@@ -955,7 +1075,7 @@ __aicore__ inline void run_gmm_worker(
 
     if (worker_id == 0u) {
         GmmDispatcher<MemOps> dispatcher(cfg);
-        dispatcher.init();
+        dispatcher.init_fast_shared();
         uint32_t idle_spins = 0u;
 
         while (true) {
@@ -1026,7 +1146,7 @@ __aicore__ inline void run_gmm_worker(
                     if (shut == 2u || !try_claim_tile(cur_task, cur_job_idx, false)) break;
                     have_prefetched = true;
                 } else {
-                    MemOps::backoff(16u);
+                    MemOps::backoff(known_tail == 0u ? 4u : 16u);
                     continue;
                 }
             } else {

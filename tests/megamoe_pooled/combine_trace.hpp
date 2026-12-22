@@ -105,8 +105,7 @@ inline bool valid_stages(const R& r, uint32_t epoch, uint32_t rank, uint32_t wor
 
 #if defined(DEEP_GEMM_COMBINE_D7) && !defined(__CCE__)
 inline bool valid_timeline(const Output& r, uint32_t world, uint32_t senders,
-                           uint32_t expected_wqes, bool token_probe, bool intra_urma = false,
-                           bool multi_queue = false) {
+                           uint32_t expected_wqes, bool token_probe, bool intra_urma = false) {
     namespace c = deep_gemm::megamoe_pooled::combine;
     if (!world || world > c::kTracePeers) return false;
     const auto& d = r.timeline;
@@ -149,17 +148,15 @@ inline bool valid_timeline(const Output& r, uint32_t world, uint32_t senders,
     for (uint32_t peer = 0; peer < world; ++peer) {
         const bool mine = peer % senders == r.worker;
         const bool local = intra_urma ? (peer == r.rank) : (peer / 8u == r.rank / 8u);
-        const bool is_fm = multi_queue && !intra_urma &&
-            peer == c::fullmesh_peer_for_worker(r.rank, r.worker, senders, world);
         if (mine && !local) remote |= uint64_t{1} << peer;
         const auto stamp = d.ready_sent[peer];
-        if (mine && local && !is_fm) {
+        if (mine && local) {
             if (stamp < d.all_data_done || stamp > t[notify_done]) return false;
         } else if (stamp) return false;
     }
     for (uint32_t peer = world; peer < c::kTracePeers; ++peer)
         if (d.ready_sent[peer]) return false;
-    return (multi_queue ? (rows <= expected_wqes) : (rows == expected_wqes)) && ready == remote;
+    return rows == expected_wqes && ready == remote;
 }
 #endif
 
@@ -235,32 +232,31 @@ struct Observer : c::DeviceIO<Out, RMS> {
             p::DeviceMemOps::store64(timeline()->observed + peer, p::DeviceMemOps::now_cycle());
     }
     __aicore__ bool notify(uint32_t peer, bool abort) {
-        const auto before = Base::data.issued + Base::fullmesh.issued;
+        const auto before = Base::data.issued;
         const bool posted = Base::notify(peer, abort);
-        if (posted && !abort && before == Base::data.issued + Base::fullmesh.issued)
+        if (posted && !abort && before == Base::data.issued)
             p::DeviceMemOps::store64(timeline()->ready_sent + peer, p::DeviceMemOps::now_cycle());
         return posted;
     }
 #endif
     __aicore__ void mark(Point point, uint64_t tick) { p::DeviceMemOps::store64(words + point, tick); }
-    __aicore__ bool send(uint32_t s, uint32_t m, const p::RowDesc& row, bool shared, c::CompletionGoal& goal) {
+    __aicore__ bool send(uint32_t s, uint32_t m, const p::RowDesc& row, bool shared, uint64_t& goal) {
         if (!sending) { mark(first_send, p::DeviceMemOps::now_cycle()); sending = true; }
         const bool posted = Base::send(s, m, row, shared, goal);
         send_rows += posted;
         return posted;
     }
     __aicore__ bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
-                                        c::CompletionGoal* block_goals, bool defer_mte = false) {
+                                        uint64_t* block_goals, bool defer_mte = false) {
         if (!sending) { mark(first_send, p::DeviceMemOps::now_cycle()); sending = true; }
-        uint32_t six_count = 0u, two_count = 0u, fm_count = 0u, mte_count = 0u;
+        uint32_t total_rows = 0u, urma_count = 0u, mte_count = 0u;
         uint64_t vf_start = 0u, vf_end = 0u;
         bool did_defer = false;
-        if (!Base::run_simt_prepare_batch(batch, count, six_count, two_count, fm_count, mte_count,
+        if (!Base::run_simt_prepare_batch(batch, count, total_rows, urma_count, mte_count,
                                           block_goals, vf_start, vf_end, defer_mte, did_defer))
             return false;
-        send_rows += six_count + two_count + fm_count + mte_count;
-        if (six_count || two_count || fm_count)
-            Base::flush_simt_urma(six_count, two_count, fm_count, vf_start, vf_end);
+        send_rows += total_rows;
+        if (urma_count) Base::flush_simt_urma(urma_count, vf_start, vf_end);
         if (mte_count && !did_defer) Base::submit_simt_mte(mte_count);
         return true;
     }
@@ -394,7 +390,7 @@ struct Observer : c::DeviceIO<Out, RMS> {
         Base::prepare_rows_batch(items, count);
         row_time += now() - start;
         for (uint32_t i = 0; i < count; ++i) {
-            if (items[i].begin < items[i].end || items[i].full_valid) { ++batches; break; }
+            if (items[i].begin < items[i].end) { ++batches; break; }
         }
     }
     __aicore__ p::RowDesc row(uint32_t s, uint32_t m) {
@@ -413,8 +409,8 @@ struct Observer : c::DeviceIO<Out, RMS> {
         if (posted && !abort) p::DeviceMemOps::store64(&ready_stamps[peer].tick, now());
         return posted;
     }
-    __aicore__ void record_queue_commit(const c::Queue& q, uint32_t before) {
-        const uint32_t rows = q.committed - before;
+    __aicore__ void record_commit(uint32_t before) {
+        const uint32_t rows = Base::data.committed - before;
         if (!rows) return;
         const auto tick = now();
         if (!diagnostics[data_doorbells]) diagnostics[first_data_wqe_tick] = tick;
@@ -423,46 +419,40 @@ struct Observer : c::DeviceIO<Out, RMS> {
         metrics[last_data_wqe_tick] = tick;
     }
     __aicore__ void flush_data(uint32_t threshold) {
-        const auto b1 = Base::data.committed, b2 = Base::data2.committed, b3 = Base::fullmesh.committed;
+        const auto before = Base::data.committed;
         Base::flush_data(threshold);
-        record_queue_commit(Base::data, b1);
-        record_queue_commit(Base::data2, b2);
-        record_queue_commit(Base::fullmesh, b3);
+        record_commit(before);
     }
-    __aicore__ bool send(uint32_t s, uint32_t m, const p::RowDesc& row, bool shared, c::CompletionGoal& goal) {
+    __aicore__ bool send(uint32_t s, uint32_t m, const p::RowDesc& row, bool shared, uint64_t& goal) {
         const auto start = now();
         if (!sent) { mark(first_send, start); sent = true; }
-        const uint32_t b1 = Base::data.committed, b2 = Base::data2.committed, b3 = Base::fullmesh.committed;
+        const uint32_t committed = Base::data.committed;
         const bool result = Base::send(s, m, row, shared, goal);
-        record_queue_commit(Base::data, b1);
-        record_queue_commit(Base::data2, b2);
-        record_queue_commit(Base::fullmesh, b3);
+        record_commit(committed);
         const auto elapsed = now() - start;
         send_ticks += elapsed;
         if (result) {
             ++send_rows;
-            diagnostics[goal.any() ? urma_send_ticks : mte_send_ticks] += elapsed;
+            diagnostics[goal ? urma_send_ticks : mte_send_ticks] += elapsed;
         }
         return result;
     }
     __aicore__ bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
-                                        c::CompletionGoal* block_goals, bool defer_mte = false) {
+                                        uint64_t* block_goals, bool defer_mte = false) {
         const auto start = now();
         if (!sent) { mark(first_send, start); sent = true; }
-        if (Base::staged_data()) flush_data(1u);
-        uint32_t six_count = 0u, two_count = 0u, fm_count = 0u, mte_count = 0u;
+        if (Base::data.staged) flush_data(1u);
+        uint32_t total_rows = 0u, urma_count = 0u, mte_count = 0u;
         uint64_t vf_start = 0u, vf_end = 0u;
         bool did_defer = false;
-        if (!Base::run_simt_prepare_batch(batch, count, six_count, two_count, fm_count, mte_count,
+        if (!Base::run_simt_prepare_batch(batch, count, total_rows, urma_count, mte_count,
                                           block_goals, vf_start, vf_end, defer_mte, did_defer))
             return false;
-        send_rows += six_count + two_count + fm_count + mte_count;
-        if (six_count || two_count || fm_count) {
-            const uint32_t b1 = Base::data.committed, b2 = Base::data2.committed, b3 = Base::fullmesh.committed;
-            Base::flush_simt_urma(six_count, two_count, fm_count, vf_start, vf_end);
-            record_queue_commit(Base::data, b1);
-            record_queue_commit(Base::data2, b2);
-            record_queue_commit(Base::fullmesh, b3);
+        send_rows += total_rows;
+        if (urma_count) {
+            const uint32_t before = Base::data.committed;
+            Base::flush_simt_urma(urma_count, vf_start, vf_end);
+            record_commit(before);
         }
         const auto after_urma = now();
         const auto urma_elapsed = after_urma - start;
@@ -477,14 +467,11 @@ struct Observer : c::DeviceIO<Out, RMS> {
         return true;
     }
     __aicore__ void count_polls(bool inner, uint32_t budget = c::kCqPollBudget) {
-        const auto b1 = Base::data.cq_tail, b2 = Base::data2.cq_tail, b3 = Base::fullmesh.cq_tail;
+        const auto before = Base::data.cq_tail;
         const auto start = now();
-        uint32_t attempts = c::poll_completions(Base::data, budget);
-        if (Base::data2.sq) attempts += c::poll_completions(Base::data2, budget);
-        if (Base::fullmesh.sq) attempts += c::poll_completions(Base::fullmesh, budget);
+        const auto attempts = c::poll_completions(Base::data, budget);
         if (!attempts) return;
-        const uint32_t retired = (Base::data.cq_tail - b1) + (Base::data2.cq_tail - b2) +
-                                 (Base::fullmesh.cq_tail - b3);
+        const uint32_t retired = Base::data.cq_tail - before;
         polls += attempts;
         completions += retired;
         if (!diagnostics[first_poll_tick]) diagnostics[first_poll_tick] = start;
@@ -508,13 +495,9 @@ struct Observer : c::DeviceIO<Out, RMS> {
     __aicore__ void service() {
         if (Base::id < senders && !data_finished) {
             const auto start = now();
-            const auto b1 = Base::data.committed, b2 = Base::data2.committed, b3 = Base::fullmesh.committed;
+            const auto committed = Base::data.committed;
             Base::data.flush();
-            if (Base::data2.sq) Base::data2.flush();
-            if (Base::fullmesh.sq) Base::fullmesh.flush();
-            record_queue_commit(Base::data, b1);
-            record_queue_commit(Base::data2, b2);
-            record_queue_commit(Base::fullmesh, b3);
+            record_commit(committed);
             Base::control.flush();
             count_polls(false);
             c::poll_completions(Base::control);

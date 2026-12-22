@@ -97,7 +97,7 @@ class LauncherTest(unittest.TestCase):
                           ("--hidden", "4294967296"),
                           ("--aivs", "0"), ("--aivs", "62"), ("--iterations", "0"),
                           ("--iterations", "4294967296"), ("--timeout", "0"), ("--timeout", "4294968"),
-                          ("--intra-urma", "3"), ("--qp-ports", "bad")):
+                          ("--intra-urma", "2"), ("--qp-ports", "bad")):
             with self.subTest(arguments=arguments):
                 result = self.invoke("--dry-run", *arguments)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)

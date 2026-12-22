@@ -21,13 +21,12 @@ enum class StopSite { step, segment, ack, free_slot, notify, reduce, finish };
 
 struct CombinePushState {
     uint32_t block, next, end, kind;
-    uint32_t seg_begin, seg_end;
-    CompletionGoal completion{};
+    uint64_t completion;
     bool active;
 };
 
 struct PendingCompletion {
-    CompletionGoal goal{};
+    uint64_t goal;
     uint32_t block;
 };
 inline constexpr uint32_t kLocalStopInterval = 16u;
@@ -252,11 +251,7 @@ struct Engine {
             return;
         }
         const auto segment = partition(block.valid, block.b, id, g.send);
-        if (io.uses_fullmesh() && block.kind == 0u) {
-            push = {block.b, 0u, block.valid, block.kind, segment.begin, segment.end, {}, true};
-        } else {
-            push = {block.b, segment.begin, segment.end, block.kind, segment.begin, segment.end, {}, true};
-        }
+        push = {block.b, segment.begin, segment.end, block.kind, 0u, true};
     }
 
     __aicore__ bool needs_window_drain() const {
@@ -265,8 +260,7 @@ struct Engine {
 
     // In-order batch probe: amortize acquire_barrier() and prepare_rows() MTE2
     // fence across up to kRowBatchBlocks consecutive ready blocks that fit in
-    // the UB row cache (e.g., 12 x 320 B = 3840 B <= 3968 B on EP32 8-Send,
-    // or 12 x 2560 B = 30720 B in FullMesh 7x1 mode).
+    // the UB row cache (e.g., 12 x 320 B = 3840 B <= 3968 B on EP32 8-Send).
     __aicore__ uint32_t probe_batch(uint32_t slots, uint32_t limit, uint32_t max_blocks,
                                     PreparedBlock* out) {
         const auto& shape = io.run.shape;
@@ -295,8 +289,7 @@ struct Engine {
         }
         if (!ready_count) return 0;
         io.acquire_barrier();
-        const bool fm_mode = io.uses_fullmesh();
-        uint32_t count = 0, ub_used = 0, full_ub_used = 0;
+        uint32_t count = 0, ub_used = 0;
         for (uint32_t k = 0; k < ready_count; ++k) {
             const uint32_t b = next_block + k;
             const uint32_t s = ready_slots[k];
@@ -311,17 +304,9 @@ struct Engine {
             }
             const auto segment = partition(block.valid, block.b, id, g.send);
             const uint32_t stride = ((segment.end - segment.begin) * sizeof(RowDesc) + 31u) & ~31u;
-            const uint32_t full_stride = (block.valid * sizeof(RowDesc) + 31u) & ~31u;
-            if (fm_mode) {
-                if (count && full_ub_used + full_stride > kFullmeshRowCacheBytes) break;
-                out[count++] = {block.b, s, segment.begin, segment.end, block.kind, ub_used, block.valid, full_ub_used};
-                ub_used += stride;
-                full_ub_used += full_stride;
-            } else {
-                if (count && ub_used + stride > kRowCacheBytes) break;
-                out[count++] = {block.b, s, segment.begin, segment.end, block.kind, ub_used, 0u, 0u};
-                ub_used += stride;
-            }
+            if (count && ub_used + stride > kRowCacheBytes) break;
+            out[count++] = {block.b, s, segment.begin, segment.end, block.kind, ub_used};
+            ub_used += stride;
         }
         return count;
     }
@@ -333,7 +318,6 @@ struct Engine {
         const uint32_t s = block_slot(task.block, shape.num_block_slots);
         const uint32_t first_unsent = task.next;
         const bool shared = task.kind != 0u;
-        const bool fm_routed = io.uses_fullmesh() && !shared;
         const uint32_t num_ranks = shape.num_ranks;
         const uint32_t self_rank = shape.rank;
         const uint32_t max_tokens = shape.num_max_tokens_per_rank;
@@ -353,20 +337,6 @@ struct Engine {
                 if (io.local_stopped()) break;
             }
             const auto row = io.row(s, task.next);
-            if (fm_routed) {
-                const bool in_seg = task.next >= task.seg_begin && task.next < task.seg_end;
-                if (row.src_rank < num_ranks) {
-                    const uint32_t local_owner = fullmesh_owner_for_peer(self_rank, row.src_rank, g.send, num_ranks);
-                    const bool owned = local_owner != kNone ? (local_owner == id) : in_seg;
-                    if (!owned) {
-                        ++task.next;
-                        continue;
-                    }
-                } else if (!in_seg) {
-                    ++task.next;
-                    continue;
-                }
-            }
             const bool bad_route = row.src_rank >= num_ranks || row.token >= max_tokens ||
                 (row.src_rank == self_rank && row.token >= num_tokens) ||
                 (shared ? (row.src_rank != self_rank || row.topk_pos != kNone || row.return_id != kNone) :
@@ -376,11 +346,11 @@ struct Engine {
                      max_tokens, row.token);
                 break;
             }
-            CompletionGoal completion{};
+            uint64_t completion = 0;
             if (io.send(s, task.next, row, shared, completion)) {
                 ++task.next;
                 ++rows_since_stop;
-                task.completion.merge(completion);
+                if (completion > task.completion) task.completion = completion;
                 // Ramp-up: ring the initial URMA doorbell as soon as kFirstWqeBatch
                 // WQEs are staged without adding a second pass over the block.
                 if (!first_data_flushed && io.staged_data() >= kFirstWqeBatch) {
@@ -458,10 +428,9 @@ struct Engine {
                     const uint32_t to_window = kPollEveryBlocks - (submitted % kPollEveryBlocks);
                     if (to_window < budget) budget = to_window;
                 }
-                // Ramp-up: launch the first small batch immediately so cross-node
-                // doorbells ring right away without waiting for 12 blocks.
-                // SIMT batching handles kRampUpBlocks (2 blocks) in one VF call;
-                // scalar fallback keeps single-block ramp-up for kFirstWqeBatch.
+                // Ramp-up: launch the first 2 blocks immediately via SIMT VF
+                // (one doorbell) without waiting for a full 12-block batch.
+                // Scalar adapters keep single-block ramp-up for kFirstWqeBatch.
                 if (!first_data_flushed && submitted < 2u) {
                     const uint32_t ramp = io.supports_simt_batch() ? kRampUpBlocks : 1u;
                     if (budget > ramp) budget = ramp;
@@ -479,7 +448,7 @@ struct Engine {
                             return interruption();
                         }
                         const bool window = needs_window_drain();
-                        CompletionGoal block_goals[kRowBatchBlocks]{};
+                        uint64_t block_goals[kRowBatchBlocks]{};
                         io.begin_slot();
                         const bool batched = io.send_prepared_batch(batch, count, block_goals, !window);
                         io.end_slot();
@@ -493,8 +462,8 @@ struct Engine {
                             for (uint32_t k = 0; k < count; ++k) {
                                 const auto& item = batch[k];
                                 total_rows += item.end - item.begin;
-                                const auto goal = block_goals[k];
-                                if (goal.any()) first_data_flushed = true;
+                                const uint64_t goal = block_goals[k];
+                                if (goal) first_data_flushed = true;
                                 const uint32_t b = item.block;
                                 if (io.mte_idle() && io.completed(goal)) {
                                     if (!acknowledge(b)) return interruption();
@@ -523,27 +492,14 @@ struct Engine {
                             continue;
                         }
                     }
-                    const bool fm_mode = io.uses_fullmesh();
                     for (uint32_t k = 0; k < count; ++k) {
                         const auto& item = batch[k];
                         io.begin_slot();
-                        if (fm_mode && item.kind == 0u) {
-                            push = {item.block, 0u, item.full_valid, item.kind, item.begin, item.end, {}, true};
-                            const bool preloaded = io.select_full_rows(item.slot, item.full_valid, item.full_ub_offset);
-                            const bool proceed = transfer(preloaded);
-                            io.end_slot();
-                            if (failed || !proceed) return interruption();
-                        } else {
-                            push = {item.block, item.begin, item.end, item.kind, item.begin, item.end, {}, true};
-                            bool preloaded = true;
-                            if (item.begin < item.end) {
-                                if (fm_mode) preloaded = io.select_full_rows(item.slot, item.full_valid, item.full_ub_offset);
-                                else io.select_rows(item.slot, item.begin, item.end, item.ub_offset);
-                            }
-                            const bool proceed = transfer(preloaded);
-                            io.end_slot();
-                            if (failed || !proceed) return interruption();
-                        }
+                        push = {item.block, item.begin, item.end, item.kind, 0u, true};
+                        if (item.begin < item.end) io.select_rows(item.slot, item.begin, item.end, item.ub_offset);
+                        const bool proceed = transfer(true);
+                        io.end_slot();
+                        if (failed || !proceed) return interruption();
                     }
                     i += count;
                     probe_offset = 1u;

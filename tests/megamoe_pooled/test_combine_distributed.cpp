@@ -29,15 +29,10 @@ void test_peer_table() {
     snapshot.prepare(1, 0x400000000ull);
     const auto key = t::peer_table_key(run);
     const auto layout = c::peer_table(run);
-    t::require(layout.senders == c::groups(16).send && layout.tables == 2u &&
-               layout.row_bytes() == 2048u &&
-               layout.bytes() == layout.senders * (2048u + sizeof(c::PeerBinding)), "I5 dual-table size");
-    t::require(!layout.valid({0, p::kNone, p::kNone, 0}, 0) &&
-               !layout.valid({1, p::kNone, p::kNone, 0}, 0) &&
-               !layout.valid({17, p::kNone, p::kNone, 0}, 0) &&
-               layout.valid({1, 1, p::kNone, c::kPeerFlagDualQp}, 8) &&
-               layout.valid({9, 9, 2, c::kPeerFlagDualQp | c::kPeerFlagFullmesh}, 0) &&
-               layout.valid({p::kNone, p::kNone, p::kNone, 0}, 0), "I5 multi-queue binding");
+    t::require(layout.senders == c::groups(16).send && layout.row_bytes() == 1024u &&
+               layout.bytes() == layout.senders * 1028u, "I5 table size");
+    t::require(!layout.valid(0, 0) && !layout.valid(1, 0) && !layout.valid(17, 0) &&
+               layout.valid(1, 8) && layout.valid(9, 0) && layout.valid(p::kNone, 0), "I5 binding");
     snapshot.prepare(2, 0x400000000ull);
     t::require(t::peer_table_key(run) == key, "I5 epoch reuse");
     for (auto* field : {&run.workspace_base, &run.comm_channels_ptr, &run.regions.z.offset,
@@ -370,35 +365,17 @@ void test_qp_ports() {
     // EP16 auto stays on 6-port only (0..send-1 data, send abort).
     t::Options ep16;
     ep16.nnodes = 2; ep16.aivs = 16;
-    t::require(!ep16.uses_dual_qp() && !ep16.uses_mixed_ports() &&
-               ep16.six_port_workers() == default_send && ep16.two_port_workers() == 0u,
+    t::require(!ep16.uses_mixed_ports() && ep16.six_port_workers() == default_send && ep16.two_port_workers() == 0u,
                "EP16 auto stays six-port");
     for (uint32_t e = 0; e <= 8u; ++e)
         t::require(t::combine_shared_qp_index(e, 8u, 5u, 0u, 16u) == e, "six-port identity map");
 
-    // Stage 8: EP32 auto enables single-core Dual QP (8x6-port + 8x2-port = 16 QPs + abort QP 8).
+    // EP32 auto assigns 6-port + 2-port QPs according to groups(16).send (6+2 on 8+8,
+    // 8+2 on 10+6, 9+3 on 12+4), rotating across ranks so every Send worker sees balanced placement.
     t::Options ep32;
     ep32.nnodes = 4; ep32.aivs = 16;
-    t::require(ep32.uses_dual_qp() && !ep32.uses_mixed_ports() &&
-               ep32.six_port_workers() == default_send && ep32.two_port_workers() == default_send,
-               "EP32 auto uses single-core Dual QP");
-    {
-        std::set<uint32_t> qps;
-        for (uint32_t w = 0; w < 8u; ++w) {
-            const uint32_t q6 = t::combine_dual_qp_index(w, 8u, false, 16u);
-            const uint32_t q2 = t::combine_dual_qp_index(w, 8u, true, 16u);
-            t::require(q6 == w && q2 == 16u + w && qps.insert(q6).second && qps.insert(q2).second,
-                       "dual QP 6+2 disjoint assignment");
-        }
-        const uint32_t qa = t::combine_dual_qp_index(8u, 8u, false, 16u);
-        t::require(qa == 8u && qps.insert(qa).second && qps.size() == 17u, "dual QP disjoint abort");
-        rejected([&] { t::combine_dual_qp_index(8u, 8u, true, 16u); });
-    }
-    // Stage 4-7 worker-level 6+2 split remains available via --qp-ports split.
-    ep32.qp_ports = "split";
-    t::require(!ep32.uses_dual_qp() && ep32.uses_mixed_ports() &&
-               ep32.six_port_workers() == default_six && ep32.two_port_workers() == default_two,
-               "EP32 split uses worker-level 6+2");
+    t::require(ep32.uses_mixed_ports() && ep32.six_port_workers() == default_six && ep32.two_port_workers() == default_two,
+               "EP32 auto uses 6+2 split");
     uint32_t two_hits[8]{};
     for (uint32_t rank = 0; rank < 32u; ++rank) {
         std::set<uint32_t> qps;
@@ -417,30 +394,8 @@ void test_qp_ports() {
 
     // Explicit --qp-ports six disables 2-port split even on EP32.
     ep32.qp_ports = "six";
-    t::require(!ep32.uses_dual_qp() && !ep32.uses_mixed_ports() &&
-               ep32.six_port_workers() == default_send && ep32.two_port_workers() == 0u,
+    t::require(!ep32.uses_mixed_ports() && ep32.six_port_workers() == default_send && ep32.two_port_workers() == 0u,
                "EP32 explicit six-port");
-    // Explicit --qp-ports dual works on EP16 as well.
-    ep16.qp_ports = "dual";
-    t::require(ep16.uses_dual_qp(), "EP16 explicit dual");
-    // FullMesh 7x1 option validation.
-    ep32.intra_urma = 2u;
-    ep32.validate();
-    t::require(ep32.uses_fullmesh(), "FullMesh enabled");
-    for (uint32_t r = 0; r < 32u; ++r) {
-        std::set<uint32_t> peers;
-        for (uint32_t w = 1u; w < 8u; ++w) {
-            const uint32_t p = c::fullmesh_peer_for_worker(r, w, 8u, 32u);
-            t::require(p != p::kNone && p != r && p / 8u == r / 8u && peers.insert(p).second,
-                       "FullMesh 7x1 bijection");
-            t::require(c::fullmesh_owner_for_peer(r, p, 8u, 32u) == w, "FullMesh inverse map");
-        }
-        t::require(c::fullmesh_peer_for_worker(r, 0u, 8u, 32u) == p::kNone &&
-                   c::fullmesh_owner_for_peer(r, r, 8u, 32u) == 0u && peers.size() == 7u,
-                   "FullMesh S0 self ownership");
-    }
-    t::Options fm_small = ep32; fm_small.aivs = 8;
-    rejected([&] { fm_small.validate(); });
     // Verify 12+4 (exact 9x6-port + 3x2-port + abort 9) and 10+6 (8x6-port + 2x2-port + abort 8)
     // shared QP mappings used by Stage 5B core-split sweeps.
     for (auto [senders, two_w] : std::array<std::pair<uint32_t, uint32_t>, 2>{{{12u, 3u}, {10u, 2u}}}) {
@@ -459,7 +414,6 @@ void test_qp_ports() {
         }
     }
     rejected([&] { t::combine_shared_qp_index(0u, 8u, 0u, 2u, 6u); }); // 6+1 > 6 six-port QPs
-    rejected([&] { t::combine_dual_qp_index(0u, 8u, false, 8u); });     // 8+1 > 8 six-port QPs
 }
 
 int main() {
@@ -470,7 +424,7 @@ int main() {
     t::Options invalid; invalid.nnodes = 33; rejected([&] { invalid.validate(); });
     invalid = {}; invalid.aivs = 62; rejected([&] { invalid.validate(); });
     invalid = {}; invalid.tokens = UINT32_MAX; rejected([&] { invalid.validate(); });
-    invalid = {}; invalid.intra_urma = 3; rejected([&] { invalid.validate(); });
+    invalid = {}; invalid.intra_urma = 2; rejected([&] { invalid.validate(); });
     invalid = {}; invalid.qp_ports = "bad"; rejected([&] { invalid.validate(); });
     invalid = {}; invalid.hidden = 65536; invalid.fp32 = true; invalid.rms = true;
     rejected([&] { t::Snapshot snapshot(invalid, kCapacity); });

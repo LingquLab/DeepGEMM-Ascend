@@ -115,61 +115,9 @@ struct SlotTask {
 };
 
 struct PeerChannelIndex {
-    uint32_t data, data2, abort, flags;
+    uint32_t data, abort;
 };
-static_assert(sizeof(PeerChannelIndex) == 16u);
-
-inline constexpr uint32_t kLocalNodeRanks = 8u;
-
-// In FullMesh 7x1 mode (senders >= 8, num_ranks >= 8), S1..S7 each own one
-// same-node non-self peer exclusively (1-to-1 with its physical FullMesh SQ/CQ)
-// and S0 owns self-rank routed rows via local MTE so every Send AIV owns the
-// exact same share (1/8 cross-node + 1/8 intra-node) with zero SQ contention.
-__aicore__ inline uint32_t fullmesh_peer_for_worker(uint32_t self_rank, uint32_t worker,
-                                                    uint32_t senders, uint32_t num_ranks) {
-    if (senders < kLocalNodeRanks || num_ranks < kLocalNodeRanks ||
-        worker == 0u || worker >= kLocalNodeRanks) return kNone;
-    const uint32_t node_base = (self_rank / kLocalNodeRanks) * kLocalNodeRanks;
-    if (node_base + kLocalNodeRanks > num_ranks) return kNone;
-    return node_base + (self_rank + worker) % kLocalNodeRanks;
-}
-
-__aicore__ inline uint32_t fullmesh_owner_for_peer(uint32_t self_rank, uint32_t peer,
-                                                   uint32_t senders, uint32_t num_ranks) {
-    if (senders < kLocalNodeRanks || num_ranks < kLocalNodeRanks || peer >= num_ranks) return kNone;
-    const uint32_t node_base = (self_rank / kLocalNodeRanks) * kLocalNodeRanks;
-    if (node_base + kLocalNodeRanks > num_ranks) return kNone;
-    if (peer < node_base || peer >= node_base + kLocalNodeRanks) return kNone;
-    if (peer == self_rank) return 0u;
-    return (peer - node_base + kLocalNodeRanks - (self_rank % kLocalNodeRanks)) % kLocalNodeRanks;
-}
-
-// Closed-form 3:1 Dual-QP split (75% 6-port, 25% 2-port) with per-8-row
-// phase rotation so round-robin 24-peer traffic hits every remote rank with
-// exact 3:1 balance and zero extra prefix-sum pass inside SIMT VF.
-__aicore__ inline uint32_t dual_qp_two_before(uint32_t u, uint32_t salt) {
-    const uint32_t g = u >> 3u;
-    const uint32_t r = u & 7u;
-    const uint32_t target = (3u - ((g + salt) & 3u)) & 3u;
-    return (g << 1u) + (r > target ? 1u : 0u) + (r > target + 4u ? 1u : 0u);
-}
-
-__aicore__ inline bool dual_qp_is_two(uint32_t u, uint32_t salt) {
-    const uint32_t g = u >> 3u;
-    const uint32_t r = u & 7u;
-    const uint32_t target = (3u - ((g + salt) & 3u)) & 3u;
-    return r == target || r == target + 4u;
-}
-
-struct CompletionGoal {
-    uint64_t data = 0, data2 = 0, fullmesh = 0;
-    __aicore__ bool any() const { return data || data2 || fullmesh; }
-    __aicore__ void merge(const CompletionGoal& other) {
-        if (other.data > data) data = other.data;
-        if (other.data2 > data2) data2 = other.data2;
-        if (other.fullmesh > fullmesh) fullmesh = other.fullmesh;
-    }
-};
+static_assert(sizeof(PeerChannelIndex) == 8u);
 
 struct PrivateLayout {
     uint64_t data_done, notify_done, reduce_done, errors, tasks;
@@ -218,7 +166,6 @@ static_assert(kSimtStopResultOffset + 32u <= kRowCacheOffset);
 
 struct PreparedBlock {
     uint32_t block, slot, begin, end, kind, ub_offset;
-    uint32_t full_valid, full_ub_offset;
 };
 
 struct SimtMteJob {
@@ -233,41 +180,27 @@ struct alignas(64) SimtBatchHeader {
     uint64_t max_return_id;
     uint32_t row_bytes, num_ranks, self_rank, max_tokens, num_tokens, num_topk;
     uint32_t block_count, total_rows, start_head, uniform16;
-    uint32_t start_head_two, start_head_fm, dual_qp, dual_salt;
-    uint32_t fullmesh_mode, local_target, full_rows, uniform128;
     uint32_t slot[kRowBatchBlocks];
     uint32_t begin[kRowBatchBlocks];
     uint32_t kind[kRowBatchBlocks];
     uint32_t ub_offset[kRowBatchBlocks];
     uint32_t row_prefix[kRowBatchBlocks + 1u];
-    uint32_t full_valid[kRowBatchBlocks];
-    uint32_t full_ub_offset[kRowBatchBlocks];
-    uint32_t full_prefix[kRowBatchBlocks + 1u];
-    uint32_t bad_flag, six_count, two_count, fm_count;
-    uint32_t mte_count, reserved0, reserved1, reserved2;
-    uint32_t block_six_end[kRowBatchBlocks];
-    uint32_t block_two_end[kRowBatchBlocks];
-    uint32_t block_fm_end[kRowBatchBlocks];
+    uint32_t bad_flag, urma_count, mte_count, reserved;
+    uint32_t block_urma_end[kRowBatchBlocks];
 };
-static_assert(sizeof(SimtBatchHeader) <= 1024u);
+static_assert(sizeof(SimtBatchHeader) <= 512u);
 
 inline constexpr uint32_t kSimtHeaderOffset = 0u;
-inline constexpr uint32_t kSimtScratchOffset = 1024u;
-inline constexpr uint32_t kSimtMteJobsOffset = 3072u;
-inline constexpr uint32_t kSimtWqeOutOffset = 6144u;
-inline constexpr uint32_t kSimtWqeTwoRelOffset = 144u * 64u;
-inline constexpr uint32_t kSimtWqeFmOutOffset = kSimtWqeOutOffset + kSimtMaxRows * 64u;
-inline constexpr uint32_t kSimtWorkspaceBytes = kSimtWqeFmOutOffset + kSimtMaxRows * 64u;
-inline constexpr uint32_t kFullmeshRowCacheBytes = kRowBatchBlocks * kBlockM * sizeof(RowDesc);
-static_assert(kSimtScratchOffset + (kSimtMaxRows + 32u + kSimtMaxRows) * sizeof(uint32_t) <= kSimtMteJobsOffset);
+inline constexpr uint32_t kSimtScratchOffset = 512u;
+inline constexpr uint32_t kSimtMteJobsOffset = 1536u;
+inline constexpr uint32_t kSimtWqeOutOffset = 4608u;
+inline constexpr uint32_t kSimtWorkspaceBytes = kSimtWqeOutOffset + kSimtMaxRows * 64u;
+static_assert(kSimtScratchOffset + (kSimtMaxRows + 32u) * sizeof(uint32_t) <= kSimtMteJobsOffset);
 static_assert(kSimtMteJobsOffset + kSimtMaxRows * sizeof(SimtMteJob) == kSimtWqeOutOffset);
-static_assert(kSimtWqeTwoRelOffset + 48u * 64u == kSimtMaxRows * 64u);
-static_assert(kSimtWorkspaceBytes == 30720u && kSimtWorkspaceBytes % 64u == 0u);
-static_assert(kFullmeshRowCacheBytes == 30720u && kFullmeshRowCacheBytes % 64u == 0u);
+static_assert(kSimtWorkspaceBytes == 16896u && kSimtWorkspaceBytes % 64u == 0u);
 
 struct SendUBPlan {
-    uint32_t row_bytes, stride, buffer[kMaxSendMteStages], stages;
-    uint32_t queue2, queue_fm, peers, peers2, simt, full_rows, deferred_mte, used;
+    uint32_t row_bytes, stride, buffer[kMaxSendMteStages], stages, peers, simt, deferred_mte, used;
     bool ok;
 };
 __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) {
@@ -282,38 +215,20 @@ __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) 
     p.buffer[0] = kScratchBytes;
     p.buffer[1] = kScratchBytes + p.stride;
     p.stages = 2u;
-    const uint64_t single_peer_bytes = (ranks > 1u && ranks <= kMaxRanks) ? uint64_t{ranks} * sizeof(CachedPeer) : 0u;
-    const uint64_t peer_pair_bytes = 2u * single_peer_bytes;
-    const uint64_t aux_queues = single_peer_bytes ? 2u * uint64_t{kQueueBytes} : 0u;
-    const uint64_t essential = peer_pair_bytes + aux_queues;
-    const uint64_t reserve = essential && essential <= UBSizeBytes - used ? essential :
-                             (single_peer_bytes && single_peer_bytes <= UBSizeBytes - used ? single_peer_bytes : 0u);
+    const uint64_t peer_bytes = (ranks > 1u && ranks <= kMaxRanks) ? uint64_t{ranks} * sizeof(CachedPeer) : 0u;
+    const uint64_t reserve = peer_bytes && peer_bytes <= UBSizeBytes - used ? peer_bytes : 0u;
     while (p.stages < kMaxSendMteStages && stride <= UBSizeBytes - used - reserve) {
         p.buffer[p.stages] = static_cast<uint32_t>(used);
         ++p.stages;
         used += stride;
     }
     p.used = static_cast<uint32_t>(used);
-    if (single_peer_bytes && single_peer_bytes <= UBSizeBytes - p.used) {
-        if (2u * uint64_t{kQueueBytes} + peer_pair_bytes <= UBSizeBytes - p.used) {
-            p.queue2 = p.used;
-            p.used += kQueueBytes;
-            p.queue_fm = p.used;
-            p.used += kQueueBytes;
-            p.peers = p.used;
-            p.peers2 = p.used + static_cast<uint32_t>(single_peer_bytes);
-            p.used += static_cast<uint32_t>(peer_pair_bytes);
-        } else {
-            p.peers = p.used;
-            p.used += static_cast<uint32_t>(single_peer_bytes);
-        }
+    if (peer_bytes && peer_bytes <= UBSizeBytes - used) {
+        p.peers = p.used;
+        p.used += static_cast<uint32_t>(peer_bytes);
         if (kSimtWorkspaceBytes <= UBSizeBytes - p.used) {
             p.simt = p.used;
             p.used += kSimtWorkspaceBytes;
-            if (kFullmeshRowCacheBytes <= UBSizeBytes - p.used) {
-                p.full_rows = p.used;
-                p.used += kFullmeshRowCacheBytes;
-            }
             if (kDeferredMteBytes <= UBSizeBytes - p.used) {
                 p.deferred_mte = p.used;
                 p.used += kDeferredMteBytes;
@@ -324,43 +239,26 @@ __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) 
     return p;
 }
 
-// I5 standalone allocation: contiguous worker rows (primary + secondary peer
-// tables), followed by one PeerBinding per sender. Zero in `data` means
-// unpublished; kNone means that queue plane has no URMA peers; other values
-// encode first peer + 1 (peer zero is valid).
-struct PeerBinding {
-    uint32_t data, data2, fullmesh, flags;
-};
-static_assert(sizeof(PeerBinding) == 16u);
-inline constexpr uint32_t kPeerFlagFullmesh = 1u << 0u;
-inline constexpr uint32_t kPeerFlagDualQp = 1u << 1u;
-
+// I5 standalone allocation: contiguous worker rows, then one binding word
+// per sender. Zero means unpublished, kNone means all peers use MTE, and
+// other values encode the first URMA peer + 1 (peer zero is valid).
 struct PeerTable {
-    uint32_t senders, ranks, tables;
-    __aicore__ uint32_t row_entries() const { return tables * ranks; }
-    __aicore__ uint32_t row_bytes() const { return row_entries() * sizeof(CachedPeer); }
-    __aicore__ uint32_t offset(uint32_t worker) const { return worker * row_entries(); }
+    uint32_t senders, ranks;
+    __aicore__ uint32_t row_bytes() const { return ranks * sizeof(CachedPeer); }
+    __aicore__ uint32_t offset(uint32_t worker) const { return worker * ranks; }
     __aicore__ uint32_t binding_offset() const { return senders * row_bytes(); }
-    __aicore__ uint32_t bytes() const { return binding_offset() + senders * sizeof(PeerBinding); }
-    __aicore__ bool valid_word(uint32_t word, uint32_t self) const {
+    __aicore__ uint32_t bytes() const { return binding_offset() + senders * sizeof(uint32_t); }
+    __aicore__ bool valid(uint32_t word, uint32_t self) const {
         return word == kNone || (word && word <= ranks && word - 1u != self);
     }
-    __aicore__ bool valid(const PeerBinding& b, uint32_t self) const {
-        return valid_word(b.data, self) && valid_word(b.data2, self) &&
-               valid_word(b.fullmesh, self) &&
-               ((b.flags & ~(kPeerFlagFullmesh | kPeerFlagDualQp)) == 0u) &&
-               (tables >= 2u || b.data2 == kNone);
-    }
-    __aicore__ __gm__ PeerBinding* bindings(__gm__ CachedPeer* table) const {
-        return reinterpret_cast<__gm__ PeerBinding*>(table + offset(senders));
+    __aicore__ __gm__ uint32_t* bindings(__gm__ CachedPeer* table) const {
+        return reinterpret_cast<__gm__ uint32_t*>(table + offset(senders));
     }
 };
 __aicore__ inline PeerTable peer_table(const RunConfig& run) {
     const uint32_t n = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
-    if (n <= 1u) return {};
-    const auto ub = send_ub_plan(run.shape.hidden, run.shape.num_ranks);
-    if (!ub.peers) return {};
-    return {groups(n).send, run.shape.num_ranks, ub.peers2 ? 2u : 1u};
+    if (n <= 1u || !send_ub_plan(run.shape.hidden, run.shape.num_ranks).peers) return {};
+    return {groups(n).send, run.shape.num_ranks};
 }
 
 __aicore__ inline UBPlan ub_plan(const ShapeConfig& s, bool fp32, bool rms,
@@ -530,143 +428,50 @@ inline void validate(const RunConfig& run) {
         throw std::invalid_argument("Combine output/RMS parameters");
     const auto* channels = reinterpret_cast<const CommChannelDesc*>(run.comm_channels_ptr);
     RemoteRegion peer_return[kMaxRanks]{}, peer_ready[kMaxRanks]{};
-    uint64_t peer_reg_base[kMaxRanks]{};
-    uint32_t peer_backend[kMaxRanks]{};
     const uint64_t control_bytes = uint64_t{s.num_ranks} * kSignalStrideBytes;
-    const uint32_t senders = groups(n).send;
-    const uint32_t self_node = s.rank / kLocalNodeRanks;
-    const bool has_local_node = senders >= kLocalNodeRanks && s.num_ranks >= kLocalNodeRanks &&
-                                (self_node + 1u) * kLocalNodeRanks <= s.num_ranks;
-    bool fullmesh_mode = false;
-    if (has_local_node) {
-        uint32_t w1_local_qps = 0u;
-        const uint32_t w1_fm_peer = fullmesh_peer_for_worker(s.rank, 1u, senders, s.num_ranks);
-        bool w1_fm_qp = false;
-        for (uint32_t i = 0; i < run.num_comm_channels; ++i) {
-            const auto& c = channels[i];
-            if (c.owner_pool == static_cast<uint32_t>(PoolId::kC) &&
-                c.direction == static_cast<uint32_t>(CommDirection::kCombineReturn) &&
-                c.owner_worker_id == 1u && c.peer_rank != s.rank &&
-                c.peer_rank / kLocalNodeRanks == self_node && comm_backend_uses_qp(c.backend)) {
-                ++w1_local_qps;
-                if (c.peer_rank == w1_fm_peer) w1_fm_qp = true;
-            }
-        }
-        fullmesh_mode = (w1_local_qps == 1u && w1_fm_qp);
-    }
-    auto queues_disjoint = [](const CommChannelDesc& a, const CommChannelDesc& b) {
-        return a.device_id != b.device_id || a.domain_id != b.domain_id ||
-               (a.physical_sq_id != b.physical_sq_id && a.physical_cq_id != b.physical_cq_id);
-    };
-    for (uint32_t worker = 0; worker < senders; ++worker) {
+    for (uint32_t worker = 0; worker < groups(n).send; ++worker) {
         const CommChannelDesc* queue = nullptr;
-        const CommChannelDesc* queue2 = nullptr;
-        const CommChannelDesc* fm_queue = nullptr;
-        const uint32_t fm_peer = fullmesh_mode ?
-            fullmesh_peer_for_worker(s.rank, worker, senders, s.num_ranks) : kNone;
-        bool saw_cross_primary = false;
-        bool saw_cross_secondary = false;
         for (uint32_t peer = 0; peer < s.num_ranks; ++peer) {
             if (peer == s.rank) continue;
-            const CommChannelDesc* primary = nullptr;
-            const CommChannelDesc* secondary = nullptr;
+            const CommChannelDesc* channel = nullptr;
             for (uint32_t i = 0; i < run.num_comm_channels; ++i) {
                 const auto& c = channels[i];
                 if (c.owner_pool == static_cast<uint32_t>(PoolId::kC) &&
                     c.direction == static_cast<uint32_t>(CommDirection::kCombineReturn) &&
                     c.owner_worker_id == worker && c.peer_rank == peer) {
-                    if (!primary) primary = &c;
-                    else if (!secondary) secondary = &c;
-                    else throw std::invalid_argument("Combine duplicate peer channel");
+                    if (channel) throw std::invalid_argument("Combine duplicate peer channel");
+                    channel = &c;
                 }
             }
-            if (!primary)
+            if (!channel)
                 throw std::invalid_argument("Combine missing peer Return/Ready channel");
-            const auto check_channel = [&](const CommChannelDesc& c) {
-                const auto returns = remote_region(c, false, run.regions.return_buf.bytes);
-                const auto ready = remote_region(c, true, control_bytes);
-                if (overlaps(returns, ready))
-                    throw std::invalid_argument("Combine peer Return and RankReady overlap");
-                if (worker == 0u && &c == primary) {
-                    peer_return[peer] = returns;
-                    peer_ready[peer] = ready;
-                    peer_reg_base[peer] = c.remote_reg_base;
-                    peer_backend[peer] = c.backend;
-                } else if (fullmesh_mode && has_local_node && peer / kLocalNodeRanks == self_node &&
-                           peer == fm_peer && comm_backend_uses_qp(c.backend) &&
-                           !comm_backend_uses_qp(peer_backend[peer])) {
-                    // FullMesh owner addresses the same-node peer via remote registered VA while
-                    // non-owner workers use local IPC-mapped VA; verify identical relative extents.
-                    if (returns.begin - c.remote_reg_base != peer_return[peer].begin - peer_reg_base[peer] ||
-                        returns.end - returns.begin != peer_return[peer].end - peer_return[peer].begin)
-                        throw std::invalid_argument("Combine Send workers disagree on peer Return region");
-                    if (ready.begin - c.remote_reg_base != peer_ready[peer].begin - peer_reg_base[peer] ||
-                        ready.end - ready.begin != peer_ready[peer].end - peer_ready[peer].begin)
-                        throw std::invalid_argument("Combine Send workers disagree on peer RankReady region");
-                } else {
-                    if (returns.begin != peer_return[peer].begin || returns.end != peer_return[peer].end)
-                        throw std::invalid_argument("Combine Send workers disagree on peer Return region");
-                    if (ready.begin != peer_ready[peer].begin || ready.end != peer_ready[peer].end)
-                        throw std::invalid_argument("Combine Send workers disagree on peer RankReady region");
-                }
-                if (c.backend > static_cast<uint32_t>(CommBackend::kTileXrUrma))
-                    throw std::invalid_argument("Combine unsupported backend");
-                if (comm_backend_uses_qp(c.backend)) {
-                    if (!c.channel_handle || !c.queue_depth ||
-                        !registered_source(c, run.workspace_base + run.regions.z.offset, run.regions.z.bytes) ||
-                        !registered_source(c, run.workspace_base + run.regions.c_send_staging.offset +
-                            uint64_t{worker} * kSignalStrideBytes, 4))
-                        throw std::invalid_argument("Combine Z/epoch source registration");
-                }
-            };
-            check_channel(*primary);
-            if (secondary) {
-                if (!comm_backend_uses_qp(primary->backend) || !comm_backend_uses_qp(secondary->backend))
-                    throw std::invalid_argument("Combine secondary peer channel requires URMA");
-                check_channel(*secondary);
-            }
-            const bool same_node_peer = has_local_node && peer / kLocalNodeRanks == self_node;
-            if (fullmesh_mode && same_node_peer) {
-                if (secondary)
-                    throw std::invalid_argument("Combine FullMesh peer cannot carry secondary QP");
-                if (peer == fm_peer) {
-                    if (!comm_backend_uses_qp(primary->backend))
-                        throw std::invalid_argument("Combine FullMesh owner missing URMA channel");
-                    fm_queue = primary;
-                } else if (comm_backend_uses_qp(primary->backend)) {
-                    throw std::invalid_argument("Combine non-owner same-node peer cannot use QP in FullMesh mode");
-                }
+            const auto& c = *channel;
+            const auto returns = remote_region(c, false, run.regions.return_buf.bytes);
+            const auto ready = remote_region(c, true, control_bytes);
+            if (overlaps(returns, ready))
+                throw std::invalid_argument("Combine peer Return and RankReady overlap");
+            if (worker == 0u) {
+                peer_return[peer] = returns;
+                peer_ready[peer] = ready;
             } else {
-                if (comm_backend_uses_qp(primary->backend)) {
-                    if (queue && !same_queue(*queue, *primary))
-                        throw std::invalid_argument("Combine Send data QP or SQ depth mismatch");
-                    queue = primary;
-                    if (!same_node_peer) {
-                        if (saw_cross_primary && saw_cross_secondary != (secondary != nullptr))
-                            throw std::invalid_argument("Combine inconsistent Dual-QP coverage across peers");
-                        saw_cross_primary = true;
-                        saw_cross_secondary = (secondary != nullptr);
-                    }
-                    if (secondary) {
-                        if (same_node_peer)
-                            throw std::invalid_argument("Combine secondary QP reserved for cross-node peers");
-                        if (!queues_disjoint(*primary, *secondary))
-                            throw std::invalid_argument("Combine Dual-QP primary and secondary queues must be disjoint");
-                        if (queue2 && !same_queue(*queue2, *secondary))
-                            throw std::invalid_argument("Combine Send secondary data QP or SQ depth mismatch");
-                        queue2 = secondary;
-                    }
-                } else if (secondary) {
-                    throw std::invalid_argument("Combine MTE peer cannot carry secondary channel");
-                }
+                if (returns.begin != peer_return[peer].begin || returns.end != peer_return[peer].end)
+                    throw std::invalid_argument("Combine Send workers disagree on peer Return region");
+                if (ready.begin != peer_ready[peer].begin || ready.end != peer_ready[peer].end)
+                    throw std::invalid_argument("Combine Send workers disagree on peer RankReady region");
+            }
+            if (c.backend > static_cast<uint32_t>(CommBackend::kTileXrUrma))
+                throw std::invalid_argument("Combine unsupported backend");
+            if (comm_backend_uses_qp(c.backend)) {
+                if (!c.channel_handle || !c.queue_depth ||
+                    !registered_source(c, run.workspace_base + run.regions.z.offset, run.regions.z.bytes) ||
+                    !registered_source(c, run.workspace_base + run.regions.c_send_staging.offset +
+                        uint64_t{worker} * kSignalStrideBytes, 4))
+                    throw std::invalid_argument("Combine Z/epoch source registration");
+                if (queue && !same_queue(*queue, c))
+                    throw std::invalid_argument("Combine Send data QP or SQ depth mismatch");
+                queue = channel;
             }
         }
-        if (queue && queue2 && !queues_disjoint(*queue, *queue2))
-            throw std::invalid_argument("Combine Dual-QP primary and secondary queues conflict");
-        if (fm_queue && queue && !queues_disjoint(*fm_queue, *queue))
-            throw std::invalid_argument("Combine FullMesh queue conflicts with primary data queue");
-        if (fm_queue && queue2 && !queues_disjoint(*fm_queue, *queue2))
-            throw std::invalid_argument("Combine FullMesh queue conflicts with secondary data queue");
     }
     const CommChannelDesc* abort_queue = nullptr;
     for (uint32_t peer = 0; peer < s.num_ranks; ++peer) {

@@ -72,7 +72,7 @@ struct Runtime {
     int64_t reference = 0, deadline = 0;
     pc::Model model{};
     Buffer output, weights, config, descriptors, handles;
-    static constexpr uint64_t table_version = 2;
+    static constexpr uint64_t table_version = 1;
     uint32_t six_port_qps = 16u, two_port_qps = 16u;
     Buffer peers;
     t::PeerTableKey peer_key{};
@@ -94,12 +94,12 @@ struct Runtime {
         acl_check(aclrtLaunchKernelWithHostArgs(prepare, layout.senders, stream, nullptr,
                   &params, sizeof(params), nullptr, 0), "prepare peer table");
         acl_check(aclrtSynchronizeStream(stream), "retire I5 setup");
-        std::vector<c::PeerBinding> bindings(layout.senders);
-        const auto bytes = layout.senders * sizeof(c::PeerBinding);
+        std::vector<uint32_t> bindings(layout.senders);
+        const auto bytes = layout.senders * sizeof(uint32_t);
         acl_check(aclrtMemcpy(bindings.data(), bytes, reinterpret_cast<void*>(peers.address() + layout.binding_offset()),
                              bytes, ACL_MEMCPY_DEVICE_TO_HOST), "read peer bindings");
-        for (const auto& binding : bindings)
-            t::require(layout.valid(binding, run.shape.rank), "peer registration or queue validation failed");
+        for (auto word : bindings)
+            t::require(layout.valid(word, run.shape.rank), "peer registration or queue validation failed");
         peer_key = key;
         const auto us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start);
         std::printf("COMBINE_PEER_SETUP rank=%u epoch=%u bytes=%u setup_host_us=%.3f\n",
@@ -237,12 +237,8 @@ struct Runtime {
             six_port_qps = actual_six;
             two_port_qps = actual_two;
         }
-        if (o.qp_ports == "dual") {
-            t::require(o.uses_dual_qp(six_port_qps, two_port_qps),
-                       "TileXR shared QP 6+2 partition lacks capacity for dual-QP Send workers");
-        } else if (o.uses_mixed_ports(six_port_qps, two_port_qps)) {
-            t::require(o.six_port_workers(six_port_qps, two_port_qps) + 1u <= six_port_qps &&
-                       o.two_port_workers(six_port_qps, two_port_qps) <= two_port_qps,
+        if (o.uses_mixed_ports()) {
+            t::require(o.six_port_workers() + 1u <= six_port_qps && o.two_port_workers() <= two_port_qps,
                        "TileXR shared QP 6+2 partition lacks capacity for requested Send workers");
         }
         tilexr_check(TileXRGetCommArgsHost(comm, args), "query CommArgs");
@@ -293,104 +289,58 @@ std::vector<p::CommChannelDesc> make_channels(Runtime& runtime, const t::Snapsho
     const auto info = read_device<TileXR::UDMAInfo>(info_address);
     t::require(info.qpNum == kQps && info.sqPtr && info.scqPtr && info.memPtr, "unexpected shared-QP profile");
     const auto senders = c::groups(o.aivs).send;
-    const bool dual_qp = o.uses_dual_qp(runtime.six_port_qps, runtime.two_port_qps);
-    const bool use_fullmesh = o.uses_fullmesh();
-    uint64_t fm_info_address = 0u;
-    TileXR::UDMAInfo fm_info{};
-    if (use_fullmesh) {
-        // ABI-locked match to TileXR::TileXRUDMAFullmeshHostView (tilexr/comm/udma/fullmesh.h).
-        struct FullmeshHostView {
-            uint32_t version, slotCount, connectedCount, localRank, validPeerMask, registrationReady;
-            uint64_t registrationGeneration;
-            void* infoDev;
-            void* viewDev;
-        };
-        static_assert(sizeof(FullmeshHostView) == 48u);
-        using QueryMeshFn = int (*)(TileXRCommPtr, FullmeshHostView*);
-        auto query_mesh = reinterpret_cast<QueryMeshFn>(dlsym(RTLD_DEFAULT, "TileXRUDMAFullmeshQuery"));
-        t::require(query_mesh != nullptr, "TileXR SDK lacks TileXRUDMAFullmeshQuery for --intra-urma 2");
-        FullmeshHostView view{};
-        tilexr_check(query_mesh(runtime.comm, &view), "query FullMesh view");
-        const uint32_t expected_mask = ((1u << t::kLocalRanks) - 1u) & ~(1u << o.local_rank);
-        t::require(view.version == 1u && view.slotCount == t::kLocalRanks &&
-                   view.localRank == o.local_rank && view.connectedCount + 1u == t::kLocalRanks &&
-                   view.validPeerMask == expected_mask && view.registrationReady != 0u &&
-                   view.infoDev != nullptr, "TileXR FullMesh 7x1 view invalid or not ready");
-        fm_info_address = reinterpret_cast<uintptr_t>(view.infoDev);
-        fm_info = read_device<TileXR::UDMAInfo>(fm_info_address);
-        t::require(fm_info.qpNum == t::kLocalRanks && fm_info.sqPtr && fm_info.scqPtr && fm_info.memPtr,
-                   "unexpected TileXR FullMesh UDMAInfo profile");
-    }
     std::vector<deep_gemm::tilexr::TileXRChannel> channels;
     std::vector<p::CommChannelDesc> result;
     t::QueueIdentities sq_ids, cq_ids;
-    auto push_desc = [&](uint32_t peer, uint32_t owner_worker, bool abort, bool mapped,
-                         uint64_t qp_info_addr, const TileXR::UDMAInfo& qp_info, uint32_t qp,
-                         const TileXR::TileXRUDMARegionDesc& remote) {
-        p::CommChannelDesc desc{};
-        desc.owner_pool = static_cast<uint32_t>(p::PoolId::kC);
-        desc.backend = static_cast<uint32_t>(mapped ? p::CommBackend::kMte : p::CommBackend::kTileXrUrma);
-        desc.direction = static_cast<uint32_t>(abort ? p::CommDirection::kAbortControl : p::CommDirection::kCombineReturn);
-        desc.owner_worker_id = abort ? 0u : owner_worker;
-        desc.peer_rank = peer; desc.device_id = o.local_rank; desc.domain_id = o.domain;
-        desc.explicit_payload_base = 1;
-        desc.local_reg_base = reinterpret_cast<uintptr_t>(local.base); desc.local_reg_bytes = local.bytes;
-        desc.local_src_offset = kPayloadOffset; desc.local_src_bytes = run.workspace_bytes;
-        desc.remote_reg_base = reinterpret_cast<uintptr_t>(mapped ? args.peerMems[peer] : remote.base);
-        desc.remote_reg_bytes = remote.bytes;
-        desc.remote_active_offset = kPayloadOffset + run.regions.return_buf.offset;
-        desc.remote_active_bytes = run.regions.return_buf.bytes;
-        const auto& control = abort ? run.regions.peer_abort : run.regions.c_return_ctrl;
-        desc.remote_ctrl_offset = kPayloadOffset + control.offset; desc.remote_ctrl_bytes = control.bytes;
-        if (!mapped) {
-            const uint64_t index = uint64_t{peer} * qp_info.qpNum + qp;
-            const auto memory = read_device<TileXR::UDMAMemInfo>(qp_info.memPtr + index * sizeof(TileXR::UDMAMemInfo));
-            t::require(memory.addr == desc.remote_reg_base && memory.len >= remote.bytes && memory.eidAddr,
-                       "UDMA target mapping differs from registration");
-            const auto sq = read_device<TileXR::UDMAWQCtx>(qp_info.sqPtr + index * sizeof(TileXR::UDMAWQCtx));
-            const auto cq = read_device<TileXR::UDMACQCtx>(qp_info.scqPtr + index * sizeof(TileXR::UDMACQCtx));
-            desc.physical_sq_id = sq_ids.identify({
-                {sq.bufAddr, sq.headAddr, sq.tailAddr, sq.dbAddr, sq.wqeCntAddr, sq.amoAddr},
-                {sq.wqn, sq.baseBkShift, sq.depth, static_cast<uint32_t>(sq.dbMode), sq.sl, sq.localTokenId}});
-            desc.physical_cq_id = cq_ids.identify({
-                {cq.bufAddr, cq.headAddr, cq.tailAddr, cq.dbAddr, 0, 0},
-                {cq.cqn, cq.baseBkShift, cq.depth, static_cast<uint32_t>(cq.dbMode), 0, 0}});
-            desc.queue_depth = sq.depth;
-            t::require(sq.bufAddr && cq.bufAddr && sq.depth && cq.depth, "missing SQ/CQ backing memory");
-        }
-        channels.push_back({qp_info_addr, desc.remote_reg_base + kPayloadOffset, run.workspace_bytes, peer, qp});
-        result.push_back(desc);
-    };
     for (uint32_t peer = 0; peer < o.world(); ++peer) {
         if (peer == o.rank()) continue;
-        const bool same_node = (peer / t::kLocalRanks == o.node_rank);
+        // Stage 3B: opt-in intra-node UDMA (COMBINE_INTRA_URMA=1) routes the 7
+        // same-node peers through TileXR URMA instead of AIV MTE, leaving only
+        // self-rank on local MTE. Default (0) preserves same-node IPC MTE.
+        const bool mapped = !o.intra_urma && (peer / t::kLocalRanks == o.node_rank);
         const auto& remote = registry->regions[peer];
         t::require(remote.base && c::contains(remote.bytes, kPayloadOffset, run.workspace_bytes),
                    "peer registration does not cover workspace");
-        if (same_node && o.intra_urma != 1u) t::require(args.peerMems[peer], "missing same-host IPC mapping");
-        const uint32_t fm_owner = (use_fullmesh && same_node) ?
-            c::fullmesh_owner_for_peer(o.rank(), peer, senders, o.world()) : p::kNone;
+        if (mapped) t::require(args.peerMems[peer], "missing same-host IPC mapping");
         for (uint32_t entry = 0; entry <= senders; ++entry) {
             const bool abort = entry == senders;
-            if (same_node && use_fullmesh) {
-                if (!abort && entry == fm_owner) {
-                    push_desc(peer, entry, false, false, fm_info_address, fm_info, peer % t::kLocalRanks, remote);
-                } else {
-                    push_desc(peer, entry, abort, true, info_address, info, 0u, remote);
-                }
-                continue;
+            const uint32_t qp = t::combine_shared_qp_index(
+                entry, senders, o.rank(), o.two_port_workers(), runtime.six_port_qps, kQps);
+            p::CommChannelDesc desc{};
+            desc.owner_pool = static_cast<uint32_t>(p::PoolId::kC);
+            desc.backend = static_cast<uint32_t>(mapped ? p::CommBackend::kMte : p::CommBackend::kTileXrUrma);
+            desc.direction = static_cast<uint32_t>(abort ? p::CommDirection::kAbortControl : p::CommDirection::kCombineReturn);
+            desc.owner_worker_id = abort ? 0u : entry;
+            desc.peer_rank = peer; desc.device_id = o.local_rank; desc.domain_id = o.domain;
+            desc.explicit_payload_base = 1;
+            desc.local_reg_base = reinterpret_cast<uintptr_t>(local.base); desc.local_reg_bytes = local.bytes;
+            desc.local_src_offset = kPayloadOffset; desc.local_src_bytes = run.workspace_bytes;
+            desc.remote_reg_base = reinterpret_cast<uintptr_t>(mapped ? args.peerMems[peer] : remote.base);
+            desc.remote_reg_bytes = remote.bytes;
+            desc.remote_active_offset = kPayloadOffset + run.regions.return_buf.offset;
+            desc.remote_active_bytes = run.regions.return_buf.bytes;
+            const auto& control = abort ? run.regions.peer_abort : run.regions.c_return_ctrl;
+            desc.remote_ctrl_offset = kPayloadOffset + control.offset; desc.remote_ctrl_bytes = control.bytes;
+            if (!mapped) {
+                const uint64_t index = uint64_t{peer} * info.qpNum + qp;
+                const auto memory = read_device<TileXR::UDMAMemInfo>(info.memPtr + index * sizeof(TileXR::UDMAMemInfo));
+                t::require(memory.addr == desc.remote_reg_base && memory.len >= remote.bytes && memory.eidAddr,
+                           "UDMA target mapping differs from registration");
+                const auto sq = read_device<TileXR::UDMAWQCtx>(info.sqPtr + index * sizeof(TileXR::UDMAWQCtx));
+                const auto cq = read_device<TileXR::UDMACQCtx>(info.scqPtr + index * sizeof(TileXR::UDMACQCtx));
+                desc.physical_sq_id = sq_ids.identify({
+                    {sq.bufAddr, sq.headAddr, sq.tailAddr, sq.dbAddr, sq.wqeCntAddr, sq.amoAddr},
+                    {sq.wqn, sq.baseBkShift, sq.depth, static_cast<uint32_t>(sq.dbMode), sq.sl, sq.localTokenId}});
+                desc.physical_cq_id = cq_ids.identify({
+                    {cq.bufAddr, cq.headAddr, cq.tailAddr, cq.dbAddr, 0, 0},
+                    {cq.cqn, cq.baseBkShift, cq.depth, static_cast<uint32_t>(cq.dbMode), 0, 0}});
+                desc.queue_depth = sq.depth;
+                // validate() below also requires these physical queues to alias
+                // consistently across peers and remain disjoint across owners.
+                t::require(sq.bufAddr && cq.bufAddr && sq.depth && cq.depth, "missing SQ/CQ backing memory");
             }
-            const bool mapped = !o.intra_urma && same_node;
-            const uint32_t qp = dual_qp ?
-                t::combine_dual_qp_index(entry, senders, false, runtime.six_port_qps, kQps) :
-                t::combine_shared_qp_index(entry, senders, o.rank(),
-                    o.two_port_workers(runtime.six_port_qps, runtime.two_port_qps),
-                    runtime.six_port_qps, kQps);
-            push_desc(peer, entry, abort, mapped, info_address, info, qp, remote);
-            if (!abort && !mapped && !same_node && dual_qp) {
-                const uint32_t qp2 = t::combine_dual_qp_index(entry, senders, true, runtime.six_port_qps, kQps);
-                push_desc(peer, entry, false, false, info_address, info, qp2, remote);
-            }
+            channels.push_back({info_address, desc.remote_reg_base + kPayloadOffset, run.workspace_bytes, peer, qp});
+            result.push_back(desc);
         }
     }
     runtime.handles.allocate(channels.size() * sizeof(channels[0]));
@@ -501,15 +451,12 @@ void execute(Runtime& runtime, const t::Options& options) {
 #else
     constexpr uint64_t token_probe = 0;
 #endif
-    const bool dual_qp = options.uses_dual_qp(runtime.six_port_qps, runtime.two_port_qps);
-    const bool mixed_ports = options.uses_mixed_ports(runtime.six_port_qps, runtime.two_port_qps);
-    const std::array<uint64_t, 28> contract{options.nnodes, options.tokens, options.topk, options.hidden,
+    const std::array<uint64_t, 26> contract{options.nnodes, options.tokens, options.topk, options.hidden,
         options.local_experts, options.shared, options.aivs, options.iterations, options.fp32, options.rms,
         snapshot.run.workspace_bytes, kPayloadOffset, p::kProtocolVersion, options.clock_align,
         options.warmup, options.lead_us, Runtime::trace_bytes, options.align_each, c::kWqeBatch,
         groups.send, slice, token_probe, Runtime::table_version, options.intra_urma,
-        static_cast<uint64_t>(dual_qp), static_cast<uint64_t>(mixed_ports),
-        runtime.six_port_qps, runtime.two_port_qps};
+        static_cast<uint64_t>(options.uses_mixed_ports()), runtime.six_port_qps};
     for (const auto& peer : runtime.gather(contract)) t::require(peer == contract, "rank test configuration mismatch");
 #ifdef DEEP_GEMM_COMBINE_D7
     t::require(options.world() <= c::kTracePeers && options.aivs == 16u && options.tokens > 0u &&
@@ -517,12 +464,9 @@ void execute(Runtime& runtime, const t::Options& options) {
                !options.rms && slice == options.hidden, "D7 requires the full-width 16-AIV TopK6 H5120 BF16 profile");
 #endif
     std::printf("COMBINE_BUILD rank=%u wqe=%u send=%u reduce=%u slice=%u intra_urma=%u "
-                "qp_ports=%s dual_qp=%u fullmesh=%u six_workers=%u two_workers=%u six_qps=%u two_qps=%u trace_bytes=%zu\n",
+                "qp_ports=%s six_workers=%u two_workers=%u six_qps=%u two_qps=%u trace_bytes=%zu\n",
                 options.rank(), c::kWqeBatch, groups.send, groups.reduce, slice, options.intra_urma,
-                options.qp_ports.c_str(), static_cast<unsigned>(dual_qp),
-                static_cast<unsigned>(options.uses_fullmesh()),
-                options.six_port_workers(runtime.six_port_qps, runtime.two_port_qps),
-                options.two_port_workers(runtime.six_port_qps, runtime.two_port_qps),
+                options.qp_ports.c_str(), options.six_port_workers(), options.two_port_workers(),
                 runtime.six_port_qps, runtime.two_port_qps, Runtime::trace_bytes);
     const auto channels = make_channels(runtime, snapshot);
     runtime.prepare_clock(snapshot.run.workspace_bytes);
@@ -643,37 +587,21 @@ void execute(Runtime& runtime, const t::Options& options) {
             if (sender) for (uint32_t block = 0; block < snapshot.nblocks; ++block) {
                 const auto* desc = p::block_desc_ptr(snapshot.host_base() + snapshot.run.regions.block_desc.offset, block);
                 const auto segment = c::partition(desc->valid, desc->b, worker, group.send);
-                if (options.uses_fullmesh() && desc->kind == 0u) {
-                    for (uint32_t row = 0; row < desc->valid; ++row) {
-                        const auto* r = p::row_desc_ptr(snapshot.host_base(), snapshot.run.regions, block, row);
-                        const uint32_t local_owner = c::fullmesh_owner_for_peer(
-                            options.rank(), r->src_rank, group.send, options.world());
-                        const bool owned = local_owner != p::kNone ?
-                            (local_owner == worker) : (row >= segment.begin && row < segment.end);
-                        if (!owned) continue;
-                        ++send_rows;
+                send_rows += segment.end - segment.begin;
 #ifdef DEEP_GEMM_COMBINE_D7
-                        expected_wqes += (r->src_rank != options.rank());
-#endif
-                    }
-                } else {
-                    send_rows += segment.end - segment.begin;
-#ifdef DEEP_GEMM_COMBINE_D7
-                    for (uint32_t row = segment.begin; row < segment.end; ++row) {
-                        const auto* r = p::row_desc_ptr(snapshot.host_base(), snapshot.run.regions, block, row);
-                        expected_wqes += options.intra_urma ? (r->src_rank != options.rank())
-                                                            : (r->src_rank / t::kLocalRanks != options.node_rank);
-                    }
-#endif
+                for (uint32_t row = segment.begin; row < segment.end; ++row) {
+                    const auto* r = p::row_desc_ptr(snapshot.host_base(), snapshot.run.regions, block, row);
+                    expected_wqes += options.intra_urma ? (r->src_rank != options.rank())
+                                                        : (r->src_rank / t::kLocalRanks != options.node_rank);
                 }
+#endif
             }
             const uint32_t reduce_tokens = c::reduce_range(worker, options.aivs, options.tokens).count();
             t::require(record.send_rows == send_rows && record.reduce_tokens == reduce_tokens,
                        "trace row/token count mismatch");
 #ifdef DEEP_GEMM_COMBINE_D7
             if (!pooled_combine_trace::valid_timeline(record, options.world(), group.send, expected_wqes,
-                                                      token_probe, options.intra_urma == 1u,
-                                                      dual_qp || options.uses_fullmesh())) {
+                                                      token_probe, options.intra_urma != 0u)) {
                 print_trace(record, "COMBINE_D7_INVALID", options.world());
                 std::fflush(stdout);
                 t::require(false, "invalid D7 batch, Ready or token timeline");

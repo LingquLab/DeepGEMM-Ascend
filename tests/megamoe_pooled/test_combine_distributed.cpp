@@ -358,14 +358,54 @@ void test_d7() {
     t::require(!trace::valid_timeline(row32_intra, 32, 8, 744, false, false), "D7 intra-URMA rejected when disabled");
 }
 
+void test_qp_ports() {
+    // EP16 auto stays on 6-port only (0..7 data, 8 abort).
+    t::Options ep16;
+    ep16.nnodes = 2; ep16.aivs = 16;
+    t::require(!ep16.uses_mixed_ports() && ep16.six_port_workers() == 8u && ep16.two_port_workers() == 0u,
+               "EP16 auto stays six-port");
+    for (uint32_t e = 0; e <= 8u; ++e)
+        t::require(t::combine_shared_qp_index(e, 8u, 5u, 0u, 16u) == e, "six-port identity map");
+
+    // EP32 auto assigns 6 six-port QPs [0..5] + 2 two-port QPs [16..17] + abort QP 6,
+    // rotating across ranks so every Send worker sees balanced 6+2 placement.
+    t::Options ep32;
+    ep32.nnodes = 4; ep32.aivs = 16;
+    t::require(ep32.uses_mixed_ports() && ep32.six_port_workers() == 6u && ep32.two_port_workers() == 2u,
+               "EP32 auto uses 6+2 split");
+    uint32_t two_hits[8]{};
+    for (uint32_t rank = 0; rank < 32u; ++rank) {
+        std::set<uint32_t> qps;
+        uint32_t six_cnt = 0, two_cnt = 0;
+        for (uint32_t w = 0; w < 8u; ++w) {
+            const uint32_t qp = t::combine_shared_qp_index(w, 8u, rank, 2u, 16u);
+            t::require(qps.insert(qp).second, "duplicate data QP");
+            if (qp < 16u) ++six_cnt;
+            else { t::require(qp == 16u || qp == 17u, "2-port QP out of range"); ++two_cnt; ++two_hits[w]; }
+        }
+        const uint32_t abort_qp = t::combine_shared_qp_index(8u, 8u, rank, 2u, 16u);
+        t::require(abort_qp == 6u && qps.insert(abort_qp).second, "abort QP disjoint on 6-port");
+        t::require(six_cnt == 6u && two_cnt == 2u, "exact 6:2 worker split");
+    }
+    for (uint32_t w = 0; w < 8u; ++w) t::require(two_hits[w] == 8u, "uniform 2-port rank rotation");
+
+    // Explicit --qp-ports six disables 2-port split even on EP32.
+    ep32.qp_ports = "six";
+    t::require(!ep32.uses_mixed_ports() && ep32.six_port_workers() == 8u && ep32.two_port_workers() == 0u,
+               "EP32 explicit six-port");
+    rejected([&] { t::combine_shared_qp_index(0u, 8u, 0u, 2u, 6u); }); // 6+1 > 6 six-port QPs
+}
+
 int main() {
     test_peer_table();
+    test_qp_ports();
     test_d7();
     test_routes(); test_oracle(); test_queue_identities(); test_trace_record(); test_clock();
     t::Options invalid; invalid.nnodes = 33; rejected([&] { invalid.validate(); });
     invalid = {}; invalid.aivs = 62; rejected([&] { invalid.validate(); });
     invalid = {}; invalid.tokens = UINT32_MAX; rejected([&] { invalid.validate(); });
     invalid = {}; invalid.intra_urma = 2; rejected([&] { invalid.validate(); });
+    invalid = {}; invalid.qp_ports = "bad"; rejected([&] { invalid.validate(); });
     invalid = {}; invalid.hidden = 65536; invalid.fp32 = true; invalid.rms = true;
     rejected([&] { t::Snapshot snapshot(invalid, kCapacity); });
     std::puts("PASS distributed 8/16/24/32/256 fixtures, tails, epochs, precision and failure oracle");

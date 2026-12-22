@@ -72,9 +72,18 @@ struct Options {
         return clock_align && iteration >= warmup && (align_each || iteration == warmup);
     }
     bool fp32 = false, rms = false;
-    std::string master_addr = "127.0.0.1", binary;
+    std::string master_addr = "127.0.0.1", binary, qp_ports = "auto";
     uint32_t world() const { return nnodes * kLocalRanks; }
     uint32_t rank() const { return node_rank * kLocalRanks + local_rank; }
+    bool uses_mixed_ports() const {
+        return qp_ports == "auto" && world() >= 32u && c::groups(aivs).send >= 4u;
+    }
+    uint32_t two_port_workers() const {
+        return uses_mixed_ports() ? c::groups(aivs).send / 4u : 0u;
+    }
+    uint32_t six_port_workers() const {
+        return c::groups(aivs).send - two_port_workers();
+    }
     void validate() const {
         require(nnodes >= 1 && nnodes <= p::kMaxRanks / kLocalRanks, "nnodes must be 1..32");
         require(node_rank < nnodes && local_rank < kLocalRanks, "invalid node/local rank");
@@ -92,8 +101,27 @@ struct Options {
         require(warmup < iterations && clock_align <= 1 && lead_us >= 1000 && lead_us <= 9000000,
                 "invalid warmup or clock alignment settings");
         require(intra_urma <= 1, "invalid intra-urma setting");
+        require(qp_ports == "auto" || qp_ports == "six", "invalid qp-ports setting");
     }
 };
+
+// Map Send workers [0..senders-1] and S0 abort (entry == senders) onto
+// TileXR's 32-QP shared domain where [0..six_port_qps-1] are 6-port QPs and
+// [six_port_qps..31] are 2-port QPs. When two_workers > 0, rotate by rank to
+// balance 6-port and 2-port TX/RX traffic and prevent 2-port RX incast.
+inline uint32_t combine_shared_qp_index(uint32_t entry, uint32_t senders, uint32_t rank,
+                                        uint32_t two_workers, uint32_t six_port_qps,
+                                        uint32_t total_qps = 32u) {
+    require(entry <= senders && two_workers <= senders && six_port_qps <= total_qps,
+            "invalid shared QP mapping parameters");
+    if (!two_workers) return entry;
+    const uint32_t six_workers = senders - two_workers;
+    require(six_workers + 1u <= six_port_qps && two_workers <= total_qps - six_port_qps,
+            "shared QP 6+2 partition overflow");
+    if (entry == senders) return six_workers;  // Abort QP stays on 6-port plane
+    const uint32_t slot = (entry + rank) % senders;
+    return slot < six_workers ? slot : six_port_qps + (slot - six_workers);
+}
 
 inline uint32_t number(const std::string& text) {
     uint32_t value = 0;
@@ -107,6 +135,9 @@ inline Options parse(int argc, char** argv) {
     if (const char* env = std::getenv("COMBINE_INTRA_URMA")) {
         if (env[0] != '\0') o.intra_urma = number(env);
     }
+    if (const char* env = std::getenv("COMBINE_QP_PORTS")) {
+        if (env[0] != '\0') o.qp_ports = env;
+    }
     for (int i = 1; i < argc; ++i) {
         const std::string key = argv[i];
         if (key == "--fp32") { o.fp32 = true; continue; }
@@ -119,6 +150,7 @@ inline Options parse(int argc, char** argv) {
             require(value == "each" || value == "once", "invalid clock align mode");
             o.align_each = value == "each";
         }
+        else if (key == "--qp-ports") o.qp_ports = value;
         else {
             const uint32_t n = number(value);
             if (key == "--nnodes") o.nnodes = n;

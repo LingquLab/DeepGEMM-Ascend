@@ -73,6 +73,7 @@ struct Runtime {
     pc::Model model{};
     Buffer output, weights, config, descriptors, handles;
     static constexpr uint64_t table_version = 1;
+    uint32_t six_port_qps = 16u, two_port_qps = 16u;
     Buffer peers;
     t::PeerTableKey peer_key{};
 
@@ -226,7 +227,20 @@ struct Runtime {
             t::require(setenv(entry.first, entry.second, 1) == 0, "set TileXR environment");
         t::require(setenv("TILEXR_COMM_ID", endpoint.c_str(), 1) == 0, "set bootstrap endpoint");
         t::require(unsetenv("TILEXR_UDMA_QP_ROUTE_SPEC") == 0, "clear custom QP route");
+        t::require(unsetenv("TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT") == 0, "clear custom six-port QP count");
         tilexr_check(TileXRCommInitRankWithSharedQpDomain(o.domain, o.world(), o.rank(), &comm), "init shared QP domain");
+        using PortQueryFn = int (*)(void*, uint32_t*, uint32_t*);
+        if (auto port_query = reinterpret_cast<PortQueryFn>(dlsym(RTLD_DEFAULT, "TileXRUDMAGetSharedQpPortCounts"))) {
+            uint32_t actual_six = 0u, actual_two = 0u;
+            tilexr_check(port_query(comm, &actual_six, &actual_two), "query shared QP port counts");
+            t::require(actual_six + actual_two == kQps, "unexpected shared QP port partition total");
+            six_port_qps = actual_six;
+            two_port_qps = actual_two;
+        }
+        if (o.uses_mixed_ports()) {
+            t::require(o.six_port_workers() + 1u <= six_port_qps && o.two_port_workers() <= two_port_qps,
+                       "TileXR shared QP 6+2 partition lacks capacity for requested Send workers");
+        }
         tilexr_check(TileXRGetCommArgsHost(comm, args), "query CommArgs");
         t::require(args && args->rank == static_cast<int>(o.rank()) && args->rankSize == static_cast<int>(o.world()) &&
                    args->localRank == static_cast<int>(o.local_rank) && args->localRankSize == 8,
@@ -290,7 +304,8 @@ std::vector<p::CommChannelDesc> make_channels(Runtime& runtime, const t::Snapsho
         if (mapped) t::require(args.peerMems[peer], "missing same-host IPC mapping");
         for (uint32_t entry = 0; entry <= senders; ++entry) {
             const bool abort = entry == senders;
-            const uint32_t qp = entry;
+            const uint32_t qp = t::combine_shared_qp_index(
+                entry, senders, o.rank(), o.two_port_workers(), runtime.six_port_qps, kQps);
             p::CommChannelDesc desc{};
             desc.owner_pool = static_cast<uint32_t>(p::PoolId::kC);
             desc.backend = static_cast<uint32_t>(mapped ? p::CommBackend::kMte : p::CommBackend::kTileXrUrma);
@@ -436,20 +451,23 @@ void execute(Runtime& runtime, const t::Options& options) {
 #else
     constexpr uint64_t token_probe = 0;
 #endif
-    const std::array<uint64_t, 24> contract{options.nnodes, options.tokens, options.topk, options.hidden,
+    const std::array<uint64_t, 26> contract{options.nnodes, options.tokens, options.topk, options.hidden,
         options.local_experts, options.shared, options.aivs, options.iterations, options.fp32, options.rms,
         snapshot.run.workspace_bytes, kPayloadOffset, p::kProtocolVersion, options.clock_align,
         options.warmup, options.lead_us, Runtime::trace_bytes, options.align_each, c::kWqeBatch,
-        groups.send, slice, token_probe, Runtime::table_version, options.intra_urma};
+        groups.send, slice, token_probe, Runtime::table_version, options.intra_urma,
+        static_cast<uint64_t>(options.uses_mixed_ports()), runtime.six_port_qps};
     for (const auto& peer : runtime.gather(contract)) t::require(peer == contract, "rank test configuration mismatch");
 #ifdef DEEP_GEMM_COMBINE_D7
     t::require(options.world() <= c::kTracePeers && options.aivs == 16u && options.tokens > 0u &&
                options.topk == 6u && options.hidden == 5120u && !options.shared && !options.fp32 &&
                !options.rms && slice == options.hidden, "D7 requires the full-width 16-AIV TopK6 H5120 BF16 profile");
 #endif
-    std::printf("COMBINE_BUILD rank=%u wqe=%u send=%u reduce=%u slice=%u intra_urma=%u trace_bytes=%zu\n",
+    std::printf("COMBINE_BUILD rank=%u wqe=%u send=%u reduce=%u slice=%u intra_urma=%u "
+                "qp_ports=%s six_workers=%u two_workers=%u six_qps=%u two_qps=%u trace_bytes=%zu\n",
                 options.rank(), c::kWqeBatch, groups.send, groups.reduce, slice, options.intra_urma,
-                Runtime::trace_bytes);
+                options.qp_ports.c_str(), options.six_port_workers(), options.two_port_workers(),
+                runtime.six_port_qps, runtime.two_port_qps, Runtime::trace_bytes);
     const auto channels = make_channels(runtime, snapshot);
     runtime.prepare_clock(snapshot.run.workspace_bytes);
     runtime.output.allocate(snapshot.output_bytes() + 128u);

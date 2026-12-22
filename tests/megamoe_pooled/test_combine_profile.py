@@ -20,7 +20,8 @@ import run_combine_profile as profile
 
 class ProfileTests(unittest.TestCase):
     def setUp(self):
-        env = patch.dict(os.environ, COMBINE_SEND_WORKERS="0", COMBINE_SLICE_CHANNELS="0", COMBINE_INTRA_URMA="0")
+        env = patch.dict(os.environ, COMBINE_SEND_WORKERS="0", COMBINE_SLICE_CHANNELS="0",
+                         COMBINE_INTRA_URMA="0", COMBINE_QP_PORTS="auto")
         env.start()
         self.addCleanup(env.stop)
 
@@ -232,17 +233,19 @@ class ProfileTests(unittest.TestCase):
                 argv = row["plan"]["processes"][0]["argv"]
                 for value in (str(port), str(iterations), str(warmup), "each"):
                     self.assertIn(value, argv)
-        # EP32 BS1024 TopK6 6 local experts dry-run (default and --intra-urma 1)
+        # EP32 BS1024 TopK6 6 local experts dry-run (--intra-urma 1 and --qp-ports six)
         res32 = subprocess.run([sys.executable, profile.__file__, "run", "3", "192.0.2.1",
                                 "--nnodes", "4", "--tokens", "1024", "--topk", "6",
-                                "--local-experts", "6", "--mode", "d7", "--intra-urma", "1", "--dry-run"],
+                                "--local-experts", "6", "--mode", "d7", "--intra-urma", "1",
+                                "--qp-ports", "six", "--dry-run"],
                                check=True, text=True, capture_output=True)
         row32 = json.loads(res32.stdout)
         self.assertEqual(row32["plan"]["world_size"], 32)
         self.assertEqual(row32["plan"]["intra_urma"], 1)
+        self.assertEqual(row32["plan"]["qp_ports"], "six")
         argv32 = row32["plan"]["processes"][0]["argv"]
         for opt, val in (("--nnodes", "4"), ("--tokens", "1024"), ("--topk", "6"),
-                         ("--local-experts", "6"), ("--intra-urma", "1")):
+                         ("--local-experts", "6"), ("--intra-urma", "1"), ("--qp-ports", "six")):
             self.assertEqual(argv32[argv32.index(opt) + 1], val)
 
     def test_d7_intra_urma_correlates_same_node_peers(self):

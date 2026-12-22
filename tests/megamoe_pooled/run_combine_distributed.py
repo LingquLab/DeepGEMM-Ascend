@@ -48,6 +48,8 @@ def parse_args(argv=None):
     parser.add_argument("--clock-align-lead-us", type=int, default=200000)
     parser.add_argument("--intra-urma", type=int, choices=(0, 1), default=None,
                         help="route same-node peers over TileXR URMA instead of AIV MTE (defaults to COMBINE_INTRA_URMA or 0)")
+    parser.add_argument("--qp-ports", choices=("auto", "six"), default=None,
+                        help="cross-node QP port split: auto (6+2 on world>=32) or six (all 6-port); defaults to COMBINE_QP_PORTS or auto")
     parser.add_argument("--timeout", type=int, default=180, help="positive integer seconds for this node's launch")
     parser.add_argument("--fp32", action="store_true")
     parser.add_argument("--rms", action="store_true")
@@ -87,6 +89,11 @@ def parse_args(argv=None):
         if raw_intra not in ("0", "1"):
             parser.error("COMBINE_INTRA_URMA must be 0 or 1")
         args.intra_urma = int(raw_intra)
+    if args.qp_ports is None:
+        raw_ports = os.environ.get("COMBINE_QP_PORTS", "auto").strip() or "auto"
+        if raw_ports not in ("auto", "six"):
+            parser.error("COMBINE_QP_PORTS must be auto or six")
+        args.qp_ports = raw_ports
     args.build_dir = args.build_dir.expanduser().resolve()
     if args.log_dir is not None:
         args.log_dir = args.log_dir.expanduser().resolve()
@@ -109,7 +116,7 @@ def launch_plan(args):
             ("iterations", args.iterations), ("timeout", args.timeout),
             ("warmup", args.warmup), ("clock-align", args.clock_align),
             ("clock-align-lead-us", args.clock_align_lead_us), ("clock-align-mode", args.clock_align_mode),
-            ("intra-urma", args.intra_urma),
+            ("intra-urma", args.intra_urma), ("qp-ports", args.qp_ports),
         ):
             command.extend(("--" + option, str(value)))
         if args.fp32:
@@ -124,7 +131,7 @@ def launch_plan(args):
             "domain": args.domain, "bootstrap_port": args.master_port + args.domain,
             "iterations": args.iterations, "warmup": args.warmup, "clock_align": args.clock_align,
             "clock_align_mode": args.clock_align_mode, "clock_align_lead_us": args.clock_align_lead_us,
-            "intra_urma": args.intra_urma, "processes": processes}
+            "intra_urma": args.intra_urma, "qp_ports": args.qp_ports, "processes": processes}
 
 
 def stop_processes(processes):

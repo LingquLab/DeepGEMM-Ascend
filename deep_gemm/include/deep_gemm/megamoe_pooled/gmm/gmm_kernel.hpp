@@ -186,6 +186,8 @@ private:
         uint32_t value = 0u;
         __gm__ uint32_t* done_sig = nullptr;
         uint32_t done_val = 0u;
+        __gm__ uint32_t* gdone_sig = nullptr;
+        uint32_t gdone_val = 0u;
         event_t evt = static_cast<event_t>(0);
     };
 
@@ -235,17 +237,35 @@ public:
         asc_store_dev(pending_fix_.sig_ptr, pending_fix_.value);
         if (pending_fix_.done_sig != nullptr) {
             asc_sync_data_barrier(DSB_DDR);
-            static_cast<void>(DeviceMemOps::atomic_add32(pending_fix_.done_sig, 1u));
+            const uint32_t prev = DeviceMemOps::atomic_add32(pending_fix_.done_sig, 1u);
+            if (pending_fix_.gdone_sig != nullptr && prev + 1u == pending_fix_.done_val) {
+                asc_sync_data_barrier(DSB_DDR);
+                asc_store_dev(pending_fix_.gdone_sig, pending_fix_.gdone_val);
+            }
         }
         const uint64_t t1 = trace_.now();
         trace_.record(t0, t1, GmmTraceKind::kFixSync, 0u, 0u, pending_fix_.value);
         pending_fix_.active = false;
         pending_fix_.done_sig = nullptr;
+        pending_fix_.gdone_sig = nullptr;
     }
 
     __aicore__ inline bool try_attach_deferred_done_atomic(__gm__ uint32_t* done_tiles_ptr) {
         if (!pending_fix_.active) return false;
         pending_fix_.done_sig = done_tiles_ptr;
+        pending_fix_.gdone_sig = nullptr;
+        return true;
+    }
+
+    __aicore__ inline bool try_attach_deferred_gdone(
+        __gm__ uint32_t* z_done_ptr, uint32_t target_count,
+        __gm__ uint32_t* gdone_ptr, uint32_t gdone_val
+    ) {
+        if (!pending_fix_.active) return false;
+        pending_fix_.done_sig = z_done_ptr;
+        pending_fix_.done_val = target_count;
+        pending_fix_.gdone_sig = gdone_ptr;
+        pending_fix_.gdone_val = gdone_val;
         return true;
     }
 
@@ -618,6 +638,8 @@ public:
             pending_fix_.value = task.gen;
             pending_fix_.done_sig = nullptr;
             pending_fix_.done_val = 0u;
+            pending_fix_.gdone_sig = nullptr;
+            pending_fix_.gdone_val = 0u;
             pending_fix_.evt = fev;
         } else {
             const uint64_t ft0 = trace_.now();
@@ -661,6 +683,16 @@ struct GmmExecutorDeferredDone<AicTileExecutor<kEnableTrace>, void> {
 };
 
 template <bool kEnableTrace>
+struct GmmExecutorDeferredGdone<AicTileExecutor<kEnableTrace>, void> {
+    __aicore__ static inline bool try_attach(
+        AicTileExecutor<kEnableTrace>& exec, __gm__ uint32_t* z_done_ptr, uint32_t target_count,
+        __gm__ uint32_t* gdone_ptr, uint32_t gdone_val
+    ) {
+        return exec.try_attach_deferred_gdone(z_done_ptr, target_count, gdone_ptr, gdone_val);
+    }
+};
+
+template <bool kEnableTrace>
 struct GmmExecutorTraceHook<AicTileExecutor<kEnableTrace>, void> {
     static constexpr bool kEnabled = kEnableTrace;
     __aicore__ static inline uint64_t now(const AicTileExecutor<kEnableTrace>& exec) {
@@ -693,6 +725,23 @@ __aicore__ inline void run_gmm_pool(
     } else {
         AicTileExecutor<false> executor(nullptr, local_id);
         run_gmm_worker<DeviceMemOps>(run, local_id, executor);
+        executor.finish();
+    }
+}
+
+// Route 2 centerless static deterministic GMM pool entry (all N_G AICs compute symmetrically)
+__aicore__ inline void run_gmm_pool_static(
+    const RunConfig& run, uint32_t local_id, uint32_t pool_size
+) {
+    if (local_id >= pool_size || pool_size == 0u || pool_size > kMaxAICores) return;
+    if (run.gmm_trace_enabled != 0u && run.gmm_trace_buf != 0u) {
+        auto* tbuf = reinterpret_cast<__gm__ GmmTraceBuffer*>(static_cast<uintptr_t>(run.gmm_trace_buf));
+        AicTileExecutor<true> executor(tbuf, local_id);
+        run_gmm_static_worker<DeviceMemOps>(run, local_id, executor);
+        executor.finish();
+    } else {
+        AicTileExecutor<false> executor(nullptr, local_id);
+        run_gmm_static_worker<DeviceMemOps>(run, local_id, executor);
         executor.finish();
     }
 }

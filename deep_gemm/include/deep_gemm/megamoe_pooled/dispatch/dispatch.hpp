@@ -1539,6 +1539,14 @@ struct DeviceIO {
         release_signal_after_pipe_s(&slot->ready_epoch, epoch);
     }
 
+    __aicore__ bool acquire_expert_block_count(uint32_t e_local, uint32_t epoch, uint32_t& out_blocks) const {
+        auto* slot = expert_count_slot_ptr(run.workspace_base, run.regions, e_local);
+        if (DeviceMemOps::load32(&slot->ready_epoch) != epoch) return false;
+        DeviceMemOps::barrier_ddr();
+        out_blocks = DeviceMemOps::load32(&slot->count);
+        return true;
+    }
+
     __aicore__ void store_expert_recv_stat(uint32_t src, uint32_t e_local, uint32_t cnt) {
         const uint64_t flat = static_cast<uint64_t>(src) * run.shape.local_experts() + e_local;
         auto* p = reinterpret_cast<__gm__ uint32_t*>(
@@ -2287,12 +2295,18 @@ struct DeviceIO {
         block.segments = arrival_segments;
         if (block.issued != rows) {
             if (block.b == kNone) {
-                // A speculative reservation must see two free generations. A CAS loss
-                // leaves only UB state behind and never consumes a logical block.
-                const uint32_t b = load_ctrl(l, kCtrlNextBlockB);
-                if (!acquire_block_free(block_slot(b, B), block_gen(b, B) - 1u) ||
-                    !acquire_block_free(block_slot(b + 1u, B), block_gen(b + 1u, B) - 1u) ||
-                    asc_atomic_cas(ctrl_ptr(l, kCtrlNextBlockB), b, b + 1u) != b)
+                // Deterministic ascending-expert logical block id:
+                // b = total_shared_blocks + sum_{k < e} ExpertBlockCount[k] + (first / kBlockM).
+                const uint32_t n_shared = (run.shape.num_shared_experts > 0u && run.shape.num_tokens > 0u)
+                    ? ceil_div_u32(run.shape.num_tokens, kBlockM) : 0u;
+                uint32_t base_b = n_shared;
+                for (uint32_t k = 0u; k < e; ++k) {
+                    uint32_t cnt = 0u;
+                    if (!acquire_expert_block_count(k, run.epoch, cnt)) return {result->total, 0u, 0u, 0u};
+                    base_b += cnt;
+                }
+                const uint32_t b = base_b + (first / kBlockM);
+                if (!acquire_block_free(block_slot(b, B), block_gen(b, B) - 1u))
                     return {result->total, 0u, 0u, 0u};
                 block.b = b;
             } else {
@@ -2321,10 +2335,10 @@ struct DeviceIO {
         return {result->total, 0u, 0u, 0u};
     }
 
-    __aicore__ uint32_t claim_arrival_block(const DispatchPrivateLayout& l) {
+    __aicore__ uint32_t claim_arrival_block(const DispatchPrivateLayout& /*l*/) {
         const uint32_t b = reserved_b;
         reserved_b = kNone;
-        return b == kNone ? atomic_add_ctrl(l, kCtrlNextBlockB, 1u) : b;
+        return b;
     }
 
     __aicore__ void trace_progress(const DispatchPrivateLayout& l, DispatchTrace<true>& trace,

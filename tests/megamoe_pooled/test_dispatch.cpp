@@ -275,6 +275,14 @@ struct HostIO {
         HostMemOps::store32(&slot->ready_epoch, epoch);
     }
 
+    bool acquire_expert_block_count(uint32_t e_local, uint32_t epoch, uint32_t& out_blocks) const {
+        auto* slot = expert_count_slot_ptr(run.workspace_base, run.regions, e_local);
+        if (HostMemOps::load32(&slot->ready_epoch) != epoch) return false;
+        HostMemOps::barrier_ddr();
+        out_blocks = HostMemOps::load32(&slot->count);
+        return true;
+    }
+
     void store_expert_recv_stat(uint32_t src, uint32_t e_local, uint32_t cnt) {
         const uint64_t flat = static_cast<uint64_t>(src) * run.shape.local_experts() + e_local;
         auto* p = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(run.expert_recv_stats));

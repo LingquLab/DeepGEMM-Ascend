@@ -588,6 +588,7 @@ struct SimHooks {
     bool delay_w_release_check = false;
     int32_t withhold_act_block = -1;  // If >= 0, hold ActReady[withhold_act_block, last_a] briefly & verify 0 ZReady
     bool observed_premature_z = false;
+    bool use_static_gmm = false;
 };
 
 SimRunResult run_concurrent_sim(SimEnv& env, const std::vector<SimBlockSpec>& specs, SimHooks* hooks = nullptr) {
@@ -831,7 +832,11 @@ SimRunResult run_concurrent_sim(SimEnv& env, const std::vector<SimBlockSpec>& sp
             exec.completed_tiles = &completed_tiles;
             exec.jitter_us = (hooks != nullptr) ? hooks->g_jitter_us : 0u;
             exec.worker_id = w;
-            run_gmm_worker<HostAtomicMemOps>(cfg, w, exec);
+            if (hooks != nullptr && hooks->use_static_gmm) {
+                run_gmm_static_worker<HostAtomicMemOps>(cfg, w, exec);
+            } else {
+                run_gmm_worker<HostAtomicMemOps>(cfg, w, exec);
+            }
         });
     }
 
@@ -1509,6 +1514,105 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
     return 0;
 }
 
+// -----------------------------------------------------------------------------
+// Test 12: Centerless static deterministic GMM worker (Route 2)
+// -----------------------------------------------------------------------------
+
+int test_static_deterministic_gmm() {
+    const uint32_t H = 1024u, I = 512u;
+
+    // A) L=7 with consecutive empty experts on slot 0 (e=0, 3 empty; e=6 active), F=2, B=1/2/16, N_G=1/4/8/32
+    const uint32_t configs[][2] = {{1u, 1u}, {2u, 4u}, {2u, 8u}, {16u, 32u}};
+    std::vector<std::vector<uint16_t>> ref_z;
+    for (const auto& cfg_pair : configs) {
+        const uint32_t B = cfg_pair[0];
+        const uint32_t ng = cfg_pair[1];
+        SimEnv env;
+        env.init(1u, 7u, 2u, 145u, 256u, 4u, H, I, B, ng, 31u, /*deferred_fix=*/1u);
+        env.input_x[0] = f32_to_e4m3fn(1.0f);
+        env.input_x[static_cast<size_t>(128u) * H] = f32_to_e4m3fn(1.0f);
+        set_shared_w_elem(env.shared_w1.data(), H, 0u, 0u, f32_to_e4m3fn(1.0f));
+        set_shared_w_elem(env.shared_w1.data(), H, 0u, 256u, f32_to_e4m3fn(1.0f));
+        set_shared_w_elem(env.shared_w2.data(), 2u * I, 0u, 0u, f32_to_e4m3fn(1.0f));
+        for (uint32_t e : {1u, 4u, 6u}) {
+            set_w4_elem(env.w4_l1.data() + w4_l1_expert_byte_offset(e, H, I), 2u * I, H, 0u, 0u, 0x2u);
+            set_w4_elem(env.w4_l1.data() + w4_l1_expert_byte_offset(e, H, I), 2u * I, H, 0u, 256u, 0x2u);
+            set_w4_elem(env.w4_l2.data() + w4_l2_expert_byte_offset(e, H, I), H, I, 0u, 0u, 0x2u);
+        }
+
+        auto make_routed = [&](uint32_t e, uint32_t first, uint32_t valid) {
+            SimBlockSpec sp{};
+            sp.kind = static_cast<uint32_t>(BlockKind::kRouted);
+            sp.expert = e;
+            sp.first = first;
+            sp.valid = valid;
+            sp.x1_rows.assign(static_cast<size_t>(valid) * H, 0u);
+            sp.x1_rows[0] = f32_to_e4m3fn(1.0f);
+            sp.sf1_rows.assign(static_cast<size_t>(valid) * (H / 64u), 0x7f7fu);
+            sp.alphas.assign(valid, 0.5f);
+            return sp;
+        };
+        std::vector<SimBlockSpec> specs;
+        specs.push_back(SimBlockSpec{static_cast<uint32_t>(BlockKind::kShared), kNone, 0u, 128u, {}, {}, {}});
+        specs.push_back(SimBlockSpec{static_cast<uint32_t>(BlockKind::kShared), kNone, 128u, 17u, {}, {}, {}});
+        specs.push_back(make_routed(1u, 0u, 128u));
+        specs.push_back(make_routed(1u, 128u, 5u));
+        specs.push_back(make_routed(4u, 0u, 19u));
+        specs.push_back(make_routed(6u, 0u, 3u));
+
+        SimHooks hooks{};
+        hooks.use_static_gmm = true;
+        hooks.reverse_act_order = true;
+        hooks.g_jitter_us = (ng == 8u) ? 15u : 0u;
+        SimRunResult res = run_concurrent_sim(env, specs, &hooks);
+        CHECK(!res.aborted);
+        CHECK(res.z_order_violations == 0u);
+        CHECK(res.g_end_val == 31u);
+        CHECK(bf16_to_f32(res.block_z[0][0]) == 0.75f);
+        CHECK(bf16_to_f32(res.block_z[5][0]) == 0.375f);
+        CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_free, 0u)) == 3u);
+        CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_free, 0u)) == 3u);
+        if (ref_z.empty()) {
+            ref_z = res.block_z;
+        } else {
+            CHECK(res.block_z == ref_z);
+        }
+    }
+
+    // B) Static worker rejects out-of-order expert in BlockDesc and aborts cleanly (GEnd == 0)
+    {
+        SimEnv env;
+        env.init(1u, 2u, 0u, 8u, 8u, 1u, H, I, 4u, 8u, 32u);
+        for (uint32_t e = 0u; e < 2u; ++e) {
+            auto* ec = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, e);
+            ec->count = 1u;
+            ec->ready_epoch = 32u;
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e), 1u);
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e), 1u);
+        }
+        // Swap experts in BlockDesc (b=0 claims expert 1 instead of 0)
+        auto* bs0 = block_slot_ptr(env.cfg.workspace_base, env.cfg.regions, 0u);
+        bs0->desc = BlockDesc{32u, 0u, static_cast<uint32_t>(BlockKind::kRouted), 1u, 0u, 8u};
+        HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.plan_ready, 0u), 1u);
+        HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.x_ready, 0u), 1u);
+
+        std::vector<std::thread> ths;
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            ths.emplace_back([&, w]() {
+                CpuTileExecutor exec{};
+                exec.worker_id = w;
+                run_gmm_static_worker<HostAtomicMemOps>(env.cfg, w, exec);
+            });
+        }
+        for (auto& t : ths) t.join();
+        CHECK(any_abort_active<HostAtomicMemOps>(env.cfg));
+        CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u)) == 0u);
+    }
+
+    std::printf("[PASS] test_static_deterministic_gmm (L=7/F=2/B=1..16/N_G=1..32 + out-of-order abort)\n");
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1517,6 +1621,7 @@ int main() {
     if (test_protocol_edge_cases_and_rotation() != 0) return 1;
     if (test_error_and_abort_injection() != 0) return 1;
     if (test_gmm2_hysteresis_watermark_and_expert_order() != 0) return 1;
+    if (test_static_deterministic_gmm() != 0) return 1;
     std::printf("ALL GMM standalone CPU functional/protocol/concurrency/fault tests PASSED.\n");
     return 0;
 }

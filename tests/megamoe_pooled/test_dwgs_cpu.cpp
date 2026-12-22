@@ -894,7 +894,7 @@ static void launch_cluster_4pool(std::vector<std::unique_ptr<RankState>>& ranks)
         for (uint32_t i = 0u; i < ng; ++i) {
             threads.emplace_back([st, i]() {
                 CpuGmmTileExecutor exec{};
-                run_gmm_worker<HostAtomicMemOps>(st->cfg, i, exec);
+                run_gmm_static_worker<HostAtomicMemOps>(st->cfg, i, exec);
             });
         }
         for (uint32_t i = 0u; i < ns; ++i) {

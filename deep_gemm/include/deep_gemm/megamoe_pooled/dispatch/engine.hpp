@@ -141,6 +141,7 @@ public:
             (run_.shape.num_shared_experts > 0u && run_.shape.num_tokens > 0u)
                 ? ceil_div_u32(run_.shape.num_tokens, kBlockM)
                 : 0u;
+        total_shared_blocks_ = total_shared_blocks;
         const uint32_t early_shared_cap = compute_early_shared_cap(total_shared_blocks);
 
         // Fast-start (MM-012): Emit zero-copy shared blocks immediately at kernel entry
@@ -1094,8 +1095,31 @@ private:
                  (L > pool_size_ * kWeightPoolSlots);
         const uint32_t limit = chain_ && L > kWeightPoolSlots ? kWeightPoolSlots : L;
         for (uint32_t e = local_id_; e < limit; e += pool_size_) active_experts_ |= 1u << e;
+        const uint32_t cap = L < kMaxCachedLocalExperts ? L : kMaxCachedLocalExperts;
+        for (uint32_t e = 0u; e < cap; ++e) {
+            cached_plan_rows_[e] = kNone;
+            cached_expert_base_b_[e] = kNone;
+        }
         ctrl_ready_ = !fused || local_id_ == 0u;
         shared_done_ = shared == compute_early_shared_cap(shared);
+    }
+
+    __aicore__ bool try_resolve_expert_base_b(uint32_t e, uint32_t& out_base) {
+        if (e < kMaxCachedLocalExperts && cached_expert_base_b_[e] != kNone) {
+            out_base = cached_expert_base_b_[e];
+            return true;
+        }
+        uint32_t base = total_shared_blocks_;
+        if constexpr (requires(const IO& io, uint32_t& cnt) { io.acquire_expert_block_count(0u, 0u, cnt); }) {
+            for (uint32_t k = 0u; k < e; ++k) {
+                uint32_t cnt = 0u;
+                if (!io_.acquire_expert_block_count(k, run_.epoch, cnt)) return false;
+                base += cnt;
+            }
+        }
+        if (e < kMaxCachedLocalExperts) cached_expert_base_b_[e] = base;
+        out_base = base;
+        return true;
     }
 
     __aicore__ bool claim_arrival(PendingBlock& pb) {
@@ -1104,6 +1128,17 @@ private:
         const uint32_t e = __builtin_ctz(choices ? choices : active_experts_);
         const uint32_t bit = 1u << e;
         visited_ |= bit;
+        // Enforce deterministic ascending-expert order without deadlock when one worker owns
+        // multiple experts: wait for smaller owned experts to publish ExpertBlockCount (or
+        // finish completely in tight-slot chain_ mode) before pulling rows for e.
+        const uint32_t lower_mask = active_experts_ & (bit - 1u);
+        if (lower_mask != 0u) {
+            if (chain_) return false;
+            for (uint32_t m = lower_mask; m; m &= m - 1u) {
+                const uint32_t k = __builtin_ctz(m);
+                if (cached_plan_rows_[k] == kNone) return false;
+            }
+        }
         const bool init = !(initialized_ & bit);
         initialized_ |= bit;
         const uint32_t first = init ? 0u : cached_plan_base_[e];
@@ -1141,12 +1176,22 @@ private:
         pb.active = true;
         pb.is_shared = false;
         pb.plan_published = false;
+        pb.b = kNone;
         if constexpr (requires(IO& io) { io.claim_arrival_block(layout_); })
             pb.b = io_.claim_arrival_block(layout_);
-        else
-            pb.b = io_.atomic_add_ctrl(layout_, kCtrlNextBlockB, 1u);
-        pb.s = block_slot(pb.b, run_.shape.num_block_slots);
-        pb.g = block_gen(pb.b, run_.shape.num_block_slots);
+        if (pb.b == kNone) {
+            uint32_t base_b = 0u;
+            if (try_resolve_expert_base_b(e, base_b)) {
+                pb.b = base_b + (first / kBlockM);
+            }
+        }
+        if (pb.b != kNone) {
+            pb.s = block_slot(pb.b, run_.shape.num_block_slots);
+            pb.g = block_gen(pb.b, run_.shape.num_block_slots);
+        } else {
+            pb.s = 0u;
+            pb.g = 0u;
+        }
         pb.expert = e;
         pb.first = first;
         pb.valid = hit.valid;
@@ -1191,75 +1236,72 @@ private:
             io_.barrier_ddr();
             ctrl_ready_ = true;
         }
-        for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
-            const bool try_shared = (attempt == 0u) ? prefer_shared : !prefer_shared;
-            if (try_shared) {
-                if (shared_done_) continue;
-                if (io_.load_ctrl(layout_, kCtrlSharedCursor) < total_shared_blocks) {
-                    const uint32_t s_idx = io_.atomic_add_ctrl(layout_, kCtrlSharedCursor, 1u);
-                    if (s_idx < total_shared_blocks) {
-                        const uint32_t b = io_.atomic_add_ctrl(layout_, kCtrlNextBlockB, 1u);
-                        const uint32_t first = s_idx * kBlockM;
-                        const uint32_t rem = run_.shape.num_tokens - first;
-                        pb.active = true;
-                        pb.is_shared = true;
-                        pb.plan_published = false;
-                        pb.b = b;
-                        pb.s = block_slot(b, B);
-                        pb.g = block_gen(b, B);
-                        pb.expert = kNone;
-                        pb.first = first;
-                        pb.valid = rem < kBlockM ? rem : kBlockM;
-                        pb.remote_rows = 0u;
-                        if constexpr (kEnableTrace) {
-                            pb.ts = PendingTraceState<true>{};
-                            pb.ts.block_begin = trace_.now();
-                        }
-                        prefer_shared = false;
-                        return true;
+        // Always claim remaining shared blocks (b = s_idx < total_shared_blocks) before
+        // routed blocks (b >= total_shared_blocks) so tight-slot B=1 wraparound never deadlocks.
+        if (!shared_done_) {
+            if (io_.load_ctrl(layout_, kCtrlSharedCursor) < total_shared_blocks) {
+                const uint32_t s_idx = io_.atomic_add_ctrl(layout_, kCtrlSharedCursor, 1u);
+                if (s_idx < total_shared_blocks) {
+                    const uint32_t b = s_idx;
+                    const uint32_t first = s_idx * kBlockM;
+                    const uint32_t rem = run_.shape.num_tokens - first;
+                    pb.active = true;
+                    pb.is_shared = true;
+                    pb.plan_published = false;
+                    pb.b = b;
+                    pb.s = block_slot(b, B);
+                    pb.g = block_gen(b, B);
+                    pb.expert = kNone;
+                    pb.first = first;
+                    pb.valid = rem < kBlockM ? rem : kBlockM;
+                    pb.remote_rows = 0u;
+                    if constexpr (kEnableTrace) {
+                        pb.ts = PendingTraceState<true>{};
+                        pb.ts.block_begin = trace_.now();
                     }
+                    prefer_shared = false;
+                    return true;
                 }
-                shared_done_ = true;
-            } else {
-                if constexpr (requires(IO& io) { io.enable_arrival_blocks(); }) {
-                    if (arrivals_) {
-                        if (active_experts_ && claim_arrival(pb)) {
-                            prefer_shared = true;
-                            return true;
-                        }
-                        if (has_local_error_) return false;
-                        continue;
-                    }
+            }
+            shared_done_ = true;
+        }
+        (void)prefer_shared;
+        if constexpr (requires(IO& io) { io.enable_arrival_blocks(); }) {
+            if (arrivals_) {
+                if (active_experts_ && claim_arrival(pb)) {
+                    return true;
                 }
-                if (io_.load_ctrl(layout_, kCtrlRoutedCursor) < total_routed_blocks) {
-                    const uint32_t r_idx = io_.atomic_add_ctrl(layout_, kCtrlRoutedCursor, 1u);
-                    if (r_idx < total_routed_blocks) {
-                        uint32_t e_local = 0u, first = 0u, valid = 0u;
-                        if (!locate_routed_task(r_idx, e_local, first, valid)) {
-                            fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock,
-                                 r_idx, total_routed_blocks, r_idx);
-                            return false;
-                        }
-                        const uint32_t b = io_.atomic_add_ctrl(layout_, kCtrlNextBlockB, 1u);
-                        pb.active = true;
-                        pb.is_shared = false;
-                        pb.ready_row = 0u;
-                        pb.plan_published = false;
-                        pb.b = b;
-                        pb.s = block_slot(b, B);
-                        pb.g = block_gen(b, B);
-                        pb.expert = e_local;
-                        pb.first = first;
-                        pb.valid = valid;
-                        pb.remote_rows = 0u;
-                        if constexpr (kEnableTrace) {
-                            pb.ts = PendingTraceState<true>{};
-                            pb.ts.block_begin = trace_.now();
-                        }
-                        prefer_shared = true;
-                        return true;
-                    }
+                if (has_local_error_) return false;
+                no_more_emit_work = !active_experts_;
+                return false;
+            }
+        }
+        if (io_.load_ctrl(layout_, kCtrlRoutedCursor) < total_routed_blocks) {
+            const uint32_t r_idx = io_.atomic_add_ctrl(layout_, kCtrlRoutedCursor, 1u);
+            if (r_idx < total_routed_blocks) {
+                uint32_t e_local = 0u, first = 0u, valid = 0u;
+                if (!locate_routed_task(r_idx, e_local, first, valid)) {
+                    fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock,
+                         r_idx, total_routed_blocks, r_idx);
+                    return false;
                 }
+                const uint32_t b = total_shared_blocks + r_idx;
+                pb.active = true;
+                pb.is_shared = false;
+                pb.ready_row = 0u;
+                pb.plan_published = false;
+                pb.b = b;
+                pb.s = block_slot(b, B);
+                pb.g = block_gen(b, B);
+                pb.expert = e_local;
+                pb.first = first;
+                pb.valid = valid;
+                pb.remote_rows = 0u;
+                if constexpr (kEnableTrace) {
+                    pb.ts = PendingTraceState<true>{};
+                    pb.ts.block_begin = trace_.now();
+                }
+                return true;
             }
         }
         no_more_emit_work = !active_experts_;
@@ -1291,8 +1333,16 @@ private:
             return true;
         }
 
-        // Routed block Phase A: wait for Free[s]==g-1, decode metadata, emit Block/Row & PlanReady.
+        // Routed block Phase A: wait for deterministic b (if deferred) and Free[s]==g-1,
+        // decode metadata, emit Block/Row & PlanReady.
         if (!pb.plan_published) {
+            if (pb.b == kNone) {
+                uint32_t base_b = 0u;
+                if (!try_resolve_expert_base_b(pb.expert, base_b)) return false;
+                pb.b = base_b + (pb.first / kBlockM);
+                pb.s = block_slot(pb.b, run_.shape.num_block_slots);
+                pb.g = block_gen(pb.b, run_.shape.num_block_slots);
+            }
             if (!io_.acquire_block_free(pb.s, pb.g - 1u)) {
                 if constexpr (kEnableTrace) {
                     if (pb.ts.free_wait_begin == 0ull) pb.ts.free_wait_begin = trace_.now();
@@ -1702,8 +1752,19 @@ private:
 
         if (local_id_ == 0u) {
             const uint64_t t0 = trace_.now();
-            const uint32_t total_blocks = arrivals_ ? io_.load_ctrl(layout_, kCtrlNextBlockB)
-                                                    : total_routed_blocks + total_shared_blocks;
+            uint32_t total_blocks = total_shared_blocks;
+            if (arrivals_) {
+                if constexpr (requires(const IO& io, uint32_t& cnt) {
+                    io.acquire_expert_block_count(0u, 0u, cnt);
+                }) {
+                    for (uint32_t e = 0u; e < run_.shape.local_experts(); ++e) {
+                        uint32_t cnt = 0u;
+                        if (io_.acquire_expert_block_count(e, run_.epoch, cnt)) total_blocks += cnt;
+                    }
+                }
+            } else {
+                total_blocks += total_routed_blocks;
+            }
             io_.publish_nblocks_and_d_end(total_blocks, run_.epoch);
             if constexpr (kEnableTrace) {
                 trace_.end(TraceEvent::kDEndPublish, t0, total_blocks, run_.epoch, 0u, kTraceSideLifecycle);
@@ -1732,9 +1793,11 @@ private:
     uint32_t active_experts_ = 0u, visited_ = 0u, initialized_ = 0u;
     PendingTraceState<kEnableTrace> arrival_wait_[kEnableTrace ? kFastWqeMaxLocalExperts : 1u]{};
     uint32_t cached_local_experts_ = 0u;
+    uint32_t total_shared_blocks_ = 0u;
     uint32_t cached_plan_base_[kMaxCachedLocalExperts];
     uint32_t cached_plan_blocks_[kMaxCachedLocalExperts];
     uint32_t cached_plan_rows_[kMaxCachedLocalExperts];
+    uint32_t cached_expert_base_b_[kMaxCachedLocalExperts];
     __gm__ uint64_t* external_trace_buf_ = nullptr;
     uint32_t external_trace_cap_ = 0u;
     DispatchPrivateLayout layout_{};

@@ -47,11 +47,16 @@ static_assert((kGmmJobRingCap & kGmmJobRingMask) == 0u);
 #ifndef MEGAMOE_POOLED_ROUTED_ACTIVE_CAP
 #define MEGAMOE_POOLED_ROUTED_ACTIVE_CAP 0u
 #endif
+#ifndef MEGAMOE_POOLED_STATIC_CHUNK_BLOCKS
+#define MEGAMOE_POOLED_STATIC_CHUNK_BLOCKS 8u
+#endif
 
 inline constexpr uint32_t kGmm2WatermarkHi = MEGAMOE_POOLED_GMM2_WATERMARK_HI;
 inline constexpr uint32_t kGmm1FinishGuard = MEGAMOE_POOLED_GMM1_FINISH_GUARD;
 inline constexpr uint32_t kRoutedActiveCapOverride = MEGAMOE_POOLED_ROUTED_ACTIVE_CAP;
+inline constexpr uint32_t kStaticGmmChunkBlocks = MEGAMOE_POOLED_STATIC_CHUNK_BLOCKS;
 static_assert(kGmm2WatermarkHi >= 1u);
+static_assert(kStaticGmmChunkBlocks >= 1u);
 
 enum class GmmTaskFlags : uint32_t {
     kNone = 0u,
@@ -251,12 +256,52 @@ struct alignas(128) GmmPoolHeader {
     GmmJobShadow job_shadow[kGmmJobRingCap];
 };
 
-// Required bytes for RegionTable::g_private given (B, L)
+// Centerless static deterministic GMM pool header (reuses g_private when static mode is active).
+struct alignas(128) GmmStaticPoolHeader {
+    SignalSlot pool_shutdown;                    // 0 = active, 2 = aborted
+    SignalSlot checkout_count;                   // Count of workers finished cleanly
+    SignalSlot aborted_workers;                  // Count of workers drained on abort
+    SignalSlot worker_err_flag;                  // Non-zero when any worker recorded an error
+    GmmWorkerErrorSlot worker_err[kMaxAICores];  // Error details (fault path only)
+};
+
+__aicore__ constexpr uint64_t gmm_static_private_bytes(uint32_t num_block_slots, uint32_t num_local_experts) {
+    const uint64_t hdr = aligned(static_cast<uint64_t>(sizeof(GmmStaticPoolHeader)), kRegionAlignBytes);
+    const uint64_t zd = aligned(static_cast<uint64_t>(num_block_slots) * sizeof(SignalSlot), kRegionAlignBytes);
+    const uint64_t wd = aligned(static_cast<uint64_t>(num_local_experts) * sizeof(SignalSlot), kRegionAlignBytes);
+    return hdr + zd + 2u * wd;
+}
+
+__aicore__ inline __gm__ GmmStaticPoolHeader* gmm_static_header_ptr(const RunConfig& cfg) {
+    return region_ptr<GmmStaticPoolHeader>(cfg.workspace_base, cfg.regions.g_private, 0u);
+}
+
+__aicore__ inline __gm__ SignalSlot* gmm_static_z_done_ptr(const RunConfig& cfg) {
+    const uint64_t hdr = aligned(static_cast<uint64_t>(sizeof(GmmStaticPoolHeader)), kRegionAlignBytes);
+    return region_ptr<SignalSlot>(cfg.workspace_base, cfg.regions.g_private, hdr);
+}
+
+__aicore__ inline __gm__ SignalSlot* gmm_static_w1_done_ptr(const RunConfig& cfg) {
+    const uint64_t hdr = aligned(static_cast<uint64_t>(sizeof(GmmStaticPoolHeader)), kRegionAlignBytes);
+    const uint64_t zd = aligned(static_cast<uint64_t>(cfg.shape.num_block_slots) * sizeof(SignalSlot), kRegionAlignBytes);
+    return region_ptr<SignalSlot>(cfg.workspace_base, cfg.regions.g_private, hdr + zd);
+}
+
+__aicore__ inline __gm__ SignalSlot* gmm_static_w2_done_ptr(const RunConfig& cfg) {
+    const uint64_t hdr = aligned(static_cast<uint64_t>(sizeof(GmmStaticPoolHeader)), kRegionAlignBytes);
+    const uint64_t zd = aligned(static_cast<uint64_t>(cfg.shape.num_block_slots) * sizeof(SignalSlot), kRegionAlignBytes);
+    const uint64_t wd = aligned(static_cast<uint64_t>(cfg.shape.local_experts()) * sizeof(SignalSlot), kRegionAlignBytes);
+    return region_ptr<SignalSlot>(cfg.workspace_base, cfg.regions.g_private, hdr + zd + wd);
+}
+
+// Required bytes for RegionTable::g_private given (B, L) (covers both dynamic & static GMM modes)
 __aicore__ constexpr uint64_t gmm_private_bytes(uint32_t num_block_slots, uint32_t num_local_experts) {
     const uint64_t hdr = aligned(static_cast<uint64_t>(sizeof(GmmPoolHeader)), kRegionAlignBytes);
     const uint64_t blk = aligned(static_cast<uint64_t>(num_block_slots) * sizeof(BlockTrack), kRegionAlignBytes);
     const uint64_t exp = aligned(static_cast<uint64_t>(num_local_experts) * sizeof(ExpertTrack), kRegionAlignBytes);
-    return hdr + blk + exp;
+    const uint64_t dyn_bytes = hdr + blk + exp;
+    const uint64_t st_bytes = gmm_static_private_bytes(num_block_slots, num_local_experts);
+    return dyn_bytes > st_bytes ? dyn_bytes : st_bytes;
 }
 
 __aicore__ inline __gm__ GmmPoolHeader* gmm_header_ptr(const RunConfig& cfg) {
@@ -979,6 +1024,17 @@ struct GmmExecutorDeferredDone {
     }
 };
 
+// Trait hook allowing Ascend A5 AicTileExecutor to defer static-mode z_done atomic increment
+// and conditional GDone[s]=g publication alongside PIPE_FIX completion.
+template <typename TileExecutor, typename = void>
+struct GmmExecutorDeferredGdone {
+    __aicore__ static inline bool try_attach(
+        TileExecutor&, __gm__ uint32_t*, uint32_t, __gm__ uint32_t*, uint32_t
+    ) {
+        return false;
+    }
+};
+
 // Trait hook for optional compile-time scheduler & idle-cause tracing (zero cost when disabled).
 template <typename TileExecutor, typename = void>
 struct GmmExecutorTraceHook {
@@ -1375,6 +1431,453 @@ __aicore__ inline void run_gmm_worker(
     executor.flush_pending();
     sync_cursor(true);
     if (MemOps::load32(&hdr->pool_shutdown.value) == 2u) {
+        MemOps::barrier_ddr();
+        MemOps::fetch_add32(&hdr->aborted_workers.value, 1u);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Centerless static deterministic G-pool worker loop (Route 2)
+// -----------------------------------------------------------------------------
+// Requires Dispatch to publish logical block IDs in strict ascending order:
+//   [Shared: 0 .. n_shared - 1] -> [Routed e=0] -> [Routed e=1] -> ... -> [Routed e=L-1]
+// Zero central dispatcher, zero job ring, zero tile-claim atomics: all N_G AICs compute
+// the identical flattened tile stream with Locality Domain L2 affinity (balanced middle-tile
+// alternation by expert parity) and atomic retirement for W1Free / W2Free / GDone / GEnd.
+
+template <typename MemOps, typename TileExecutor>
+__aicore__ inline void run_gmm_static_worker(
+    const RunConfig& cfg, uint32_t worker_id, TileExecutor& executor
+) {
+    const uint32_t ng = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)];
+    if (worker_id >= ng || ng == 0u || ng > kMaxAICores) return;
+
+    auto* const hdr = gmm_static_header_ptr(cfg);
+    auto* const z_done = gmm_static_z_done_ptr(cfg);
+    auto* const w1_done = gmm_static_w1_done_ptr(cfg);
+    auto* const w2_done = gmm_static_w2_done_ptr(cfg);
+    auto* const local_stop_sig = signal_ptr(cfg.workspace_base, cfg.regions.local_stop, 0u);
+
+    const uint32_t B = cfg.shape.num_block_slots;
+    const uint32_t L = cfg.shape.local_experts();
+    const uint32_t A_routed = cfg.shape.a_routed();
+    const uint32_t A_shared = cfg.shape.a_shared();
+    const uint32_t Amax = cfg.shape.a_max();
+    const uint32_t O = cfg.shape.num_z_slices();
+    const uint32_t T = cfg.shape.num_tokens;
+    const uint32_t F = cfg.shape.num_shared_experts;
+    const uint32_t n_shared = (F > 0u && T > 0u) ? ((T + kBlockM - 1u) / kBlockM) : 0u;
+
+    // Resolve this worker's Locality Domain and in-domain rank directly from PoolMap.
+    uint32_t my_dom = 0u;
+    uint32_t dom_cnt[2] = {0u, 0u};
+    bool found_self = false;
+    for (uint32_t phys = 0u; phys < kMaxAICores; ++phys) {
+        if (cfg.pool_map.aic_pool[phys] != static_cast<uint32_t>(PoolId::kG)) continue;
+        const uint32_t lid = cfg.pool_map.aic_local_id[phys];
+        if (lid >= ng) continue;
+        const uint32_t d = phys / kNumAICoresPerDomain;
+        ++dom_cnt[d];
+        if (lid == worker_id) {
+            my_dom = d;
+            found_self = true;
+        }
+    }
+    if (!found_self) return;
+    uint32_t my_dom_rank = 0u;
+    for (uint32_t phys = 0u; phys < kMaxAICores; ++phys) {
+        if (cfg.pool_map.aic_pool[phys] != static_cast<uint32_t>(PoolId::kG)) continue;
+        const uint32_t lid = cfg.pool_map.aic_local_id[phys];
+        if (lid >= ng) continue;
+        if ((phys / kNumAICoresPerDomain) == my_dom && lid < worker_id) {
+            ++my_dom_rank;
+        }
+    }
+    const bool split_domains = (dom_cnt[0] > 0u && dom_cnt[1] > 0u);
+    const uint32_t group_size = split_domains ? dom_cnt[my_dom] : ng;
+    const uint32_t group_rank = split_domains ? my_dom_rank : worker_id;
+
+    bool aborted = false;
+    uint32_t poll_tick = 0u;
+
+    auto fail_and_abort = [&](ErrorCode code, ObjectKind obj_kind, uint32_t obj_id,
+                              uint32_t expected, uint32_t observed) __aicore__ {
+        if (code != ErrorCode::kOk) {
+            auto& es = hdr->worker_err[worker_id];
+            if (MemOps::load32(&es.has_err) == 0u) {
+                MemOps::store32(&es.err_code, static_cast<uint32_t>(code));
+                MemOps::store32(&es.err_obj_kind, static_cast<uint32_t>(obj_kind));
+                MemOps::store32(&es.err_obj_id, obj_id);
+                MemOps::store32(&es.err_expected, expected);
+                MemOps::store32(&es.err_observed, observed);
+                MemOps::barrier_ddr();
+                MemOps::store32(&es.has_err, 1u);
+                MemOps::store32(&hdr->worker_err_flag.value, 1u);
+            }
+            publish_pool_error_and_abort<MemOps>(cfg, PoolId::kG, code, obj_kind, obj_id, expected, observed);
+        }
+        MemOps::barrier_ddr();
+        MemOps::store32(&hdr->pool_shutdown.value, 2u);
+        aborted = true;
+    };
+
+    auto check_external_abort = [&](bool allow_full) __aicore__ -> bool {
+        if (aborted) return true;
+        if (MemOps::load32(&hdr->pool_shutdown.value) == 2u ||
+            MemOps::load32(&hdr->worker_err_flag.value) != 0u ||
+            MemOps::load32(local_stop_sig) == cfg.epoch) {
+            MemOps::store32(&hdr->pool_shutdown.value, 2u);
+            aborted = true;
+            return true;
+        }
+        if (allow_full && any_abort_active<MemOps>(cfg)) {
+            MemOps::store32(&hdr->pool_shutdown.value, 2u);
+            aborted = true;
+            return true;
+        }
+        return false;
+    };
+
+    // Wait helper that flushes pending deferred Fixpipe on first miss (prevents B=1 deadlock)
+    // and optionally records hardware idle intervals when kEnableTrace is active.
+    auto wait_signal_eq = [&](const __gm__ uint32_t* sig, uint32_t expected,
+                              ObjectKind obj_kind, uint32_t obj_id,
+                              uint32_t idle_cause, uint32_t trace_expert,
+                              bool check_prev_gen) __aicore__ -> bool {
+        uint32_t v = MemOps::load32(sig);
+        if (v == expected) {
+            MemOps::barrier_ddr();
+            return true;
+        }
+        executor.flush_pending();
+        const uint64_t t0 = GmmExecutorTraceHook<TileExecutor>::now(executor);
+        uint32_t spins = 0u;
+        while (v != expected) {
+            if (check_prev_gen) {
+                // In centerless static mode, a worker can legally run ahead by >= 2 rounds/gens
+                // (e.g. skipping consecutive empty experts on the same weight slot, or B=1 wraparound
+                // where another worker is still on g-1). Only v > expected is a generation error.
+                if (v > expected) {
+                    fail_and_abort(ErrorCode::kGenerationError, obj_kind, obj_id, expected, v);
+                    return false;
+                }
+            } else {
+                if (v != 0u) {
+                    fail_and_abort(ErrorCode::kGenerationError, obj_kind, obj_id, expected, v);
+                    return false;
+                }
+            }
+            ++spins;
+            if (check_external_abort((spins & 31u) == 0u)) return false;
+            MemOps::backoff(spins < 8u ? 16u : 32u);
+            v = MemOps::load32(sig);
+        }
+        MemOps::barrier_ddr();
+        if constexpr (GmmExecutorTraceHook<TileExecutor>::kEnabled) {
+            const uint64_t t1 = GmmExecutorTraceHook<TileExecutor>::now(executor);
+            if (t1 >= t0 + 500u) {
+                GmmExecutorTraceHook<TileExecutor>::record(executor, t0, t1, 12u, idle_cause, obj_id, trace_expert);
+            }
+        } else {
+            (void)t0;
+            (void)idle_cause;
+            (void)trace_expert;
+        }
+        return true;
+    };
+
+    // Small per-AIC caches to avoid re-reading immutable BlockDesc / WReady across tiles
+    uint32_t cached_desc_b = kNone;
+    uint32_t cached_desc_first = 0u;
+    uint32_t cached_desc_valid = 0u;
+    uint32_t cached_w1_ready_expert = kNone;
+    uint32_t cached_w2_ready_expert = kNone;
+
+    auto ensure_block_desc = [&](uint32_t b, uint32_t s, uint32_t g,
+                                 bool is_shared, uint32_t exp_expert,
+                                 uint32_t& out_first, uint32_t& out_valid) __aicore__ -> bool {
+        if (cached_desc_b == b) {
+            out_first = cached_desc_first;
+            out_valid = cached_desc_valid;
+            return true;
+        }
+        if (!wait_signal_eq(signal_ptr(cfg.workspace_base, cfg.regions.plan_ready, s), g,
+                            ObjectKind::kLogicalBlock, b, 4u, is_shared ? kNone : exp_expert, true)) {
+            return false;
+        }
+        auto* bslot = block_slot_ptr(cfg.workspace_base, cfg.regions, s);
+        const uint32_t d_epoch = MemOps::load32(&bslot->desc.epoch);
+        const uint32_t d_b = MemOps::load32(&bslot->desc.b);
+        const uint32_t d_kind = MemOps::load32(&bslot->desc.kind);
+        const uint32_t d_expert = MemOps::load32(&bslot->desc.expert);
+        const uint32_t d_first = MemOps::load32(&bslot->desc.first);
+        const uint32_t d_valid = MemOps::load32(&bslot->desc.valid);
+
+        const uint32_t exp_kind = is_shared ? static_cast<uint32_t>(BlockKind::kShared)
+                                            : static_cast<uint32_t>(BlockKind::kRouted);
+        if (d_epoch != cfg.epoch) {
+            fail_and_abort(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, b, cfg.epoch, d_epoch);
+            return false;
+        }
+        if (d_b != b) {
+            fail_and_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, s, b, d_b);
+            return false;
+        }
+        if (d_kind != exp_kind || d_valid == 0u || d_valid > kBlockM) {
+            fail_and_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, b, exp_kind, d_kind);
+            return false;
+        }
+        if (is_shared) {
+            if (F == 0u || d_expert != kNone || d_first > T || d_valid > T - d_first) {
+                fail_and_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, b, T, d_first + d_valid);
+                return false;
+            }
+        } else {
+            if (d_expert != exp_expert) {
+                fail_and_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, b, exp_expert, d_expert);
+                return false;
+            }
+        }
+        cached_desc_b = b;
+        cached_desc_first = d_first;
+        cached_desc_valid = d_valid;
+        out_first = d_first;
+        out_valid = d_valid;
+        return true;
+    };
+
+    auto domain_tile_range = [&](uint32_t num_tiles, bool is_shared, uint32_t b, uint32_t expert,
+                                 uint32_t& out_begin, uint32_t& out_end) __aicore__ {
+        if (!split_domains) {
+            out_begin = 0u;
+            out_end = num_tiles;
+            return;
+        }
+        if (dom_cnt[0] == dom_cnt[1]) {
+            const uint32_t half = num_tiles / 2u;
+            const bool odd = (num_tiles & 1u) != 0u;
+            const uint32_t mid_dom = is_shared ? (b & 1u) : (expert & 1u);
+            const uint32_t split = half + ((odd && mid_dom == 0u) ? 1u : 0u);
+            out_begin = (my_dom == 0u) ? 0u : split;
+            out_end = (my_dom == 0u) ? split : num_tiles;
+        } else {
+            const uint32_t split = (num_tiles * dom_cnt[0] + ng - 1u) / ng;
+            out_begin = (my_dom == 0u) ? 0u : split;
+            out_end = (my_dom == 0u) ? split : num_tiles;
+        }
+    };
+
+    uint64_t dom_seq = 0ull;
+
+    auto run_layer_chunk = [&](uint32_t b_begin, uint32_t b_end, uint32_t layer, bool is_shared,
+                               uint32_t expert, uint32_t exp_total_blocks, uint32_t exp_end_b) __aicore__ -> bool {
+        const uint32_t num_tiles = (layer == 1u) ? (is_shared ? A_shared : A_routed) : O;
+        const uint32_t wslot = is_shared ? 0u : weight_slot_for_expert(expert);
+        const uint32_t wround = is_shared ? 0u : weight_round_for_expert(expert);
+
+        for (uint32_t b = b_begin; b < b_end; ++b) {
+            uint32_t n_begin = 0u, n_end = 0u;
+            domain_tile_range(num_tiles, is_shared, b, expert, n_begin, n_end);
+
+            for (uint32_t n = n_begin; n < n_end; ++n) {
+                const uint64_t seq = dom_seq++;
+                if ((seq % group_size) != group_rank) continue;
+
+                if (check_external_abort(((poll_tick++) & 7u) == 0u)) return false;
+
+                const uint32_t s = block_slot(b, B);
+                const uint32_t g = block_gen(b, B);
+                uint32_t d_first = 0u, d_valid = 0u;
+                if (!ensure_block_desc(b, s, g, is_shared, expert, d_first, d_valid)) return false;
+
+                if (layer == 1u) {
+                    if (!wait_signal_eq(signal_ptr(cfg.workspace_base, cfg.regions.x_ready, s), g,
+                                        ObjectKind::kLogicalBlock, b, 4u, is_shared ? kNone : expert, true)) {
+                        return false;
+                    }
+                    if (!is_shared && cached_w1_ready_expert != expert) {
+                        if (!wait_signal_eq(signal_ptr(cfg.workspace_base, cfg.regions.w1_ready, wslot), wround,
+                                            ObjectKind::kWeightSlot, wslot, 1u, expert, true)) {
+                            return false;
+                        }
+                        cached_w1_ready_expert = expert;
+                    }
+                } else {
+                    if (!is_shared && cached_w2_ready_expert != expert) {
+                        if (!wait_signal_eq(signal_ptr(cfg.workspace_base, cfg.regions.w2_ready, wslot), wround,
+                                            ObjectKind::kWeightSlot, kWeightPoolSlots + wslot, 2u, expert, true)) {
+                            return false;
+                        }
+                        cached_w2_ready_expert = expert;
+                    }
+                    // Wait for ActReady[s, 0] == g before invoking executor (flushes deferred Fixpipe if stalled)
+                    if (!wait_signal_eq(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
+                                                   act_ready_flat_idx(s, 0u, Amax)), g,
+                                        ObjectKind::kLogicalBlock, b, 5u, is_shared ? kNone : expert, true)) {
+                        return false;
+                    }
+                }
+
+                GmmTask task{};
+                task.slot = s;
+                task.gen = g;
+                task.b = b;
+                task.layer = layer;
+                task.kind = is_shared ? static_cast<uint32_t>(BlockKind::kShared)
+                                      : static_cast<uint32_t>(BlockKind::kRouted);
+                task.expert = is_shared ? kNone : expert;
+                task.first = d_first;
+                task.valid = d_valid;
+                task.n_tile = n;
+                task.flags = (!is_shared && (b + 1u == exp_end_b))
+                                 ? static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader)
+                                 : 0u;
+
+                GmmDoneRecord rec{};
+                rec.slot = s;
+                rec.gen = g;
+                rec.layer = layer;
+                rec.n_tile = n;
+                rec.err_code = static_cast<uint32_t>(ErrorCode::kOk);
+
+                executor.execute(cfg, task, rec, [&]() __aicore__ -> bool {
+                    return MemOps::load32(&hdr->pool_shutdown.value) == 2u ||
+                           MemOps::load32(&hdr->worker_err_flag.value) != 0u ||
+                           MemOps::load32(local_stop_sig) == cfg.epoch;
+                });
+
+                if (rec.err_code != static_cast<uint32_t>(ErrorCode::kOk)) {
+                    executor.flush_pending();
+                    fail_and_abort(static_cast<ErrorCode>(rec.err_code),
+                                   static_cast<ObjectKind>(rec.err_obj_kind),
+                                   rec.err_obj_id, rec.err_expected, rec.err_observed);
+                    return false;
+                }
+                if (check_external_abort(false)) {
+                    executor.flush_pending();
+                    return false;
+                }
+
+                // Weight pool retirement (PIPE_MTE2 already retired inside executor.execute):
+                if (!is_shared) {
+                    if (layer == 1u) {
+                        MemOps::barrier_ddr();
+                        const uint32_t prev = MemOps::fetch_add32(&w1_done[expert].value, 1u);
+                        if (prev + 1u == exp_total_blocks * A_routed) {
+                            MemOps::barrier_ddr();
+                            MemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.w1_free, wslot), wround);
+                            if constexpr (GmmExecutorTraceHook<TileExecutor>::kEnabled) {
+                                const uint64_t t = GmmExecutorTraceHook<TileExecutor>::now(executor);
+                                GmmExecutorTraceHook<TileExecutor>::record(executor, t, t + 150u, 10u, wslot, wround, expert);
+                            }
+                        }
+                    } else {
+                        MemOps::barrier_ddr();
+                        const uint32_t prev = MemOps::fetch_add32(&w2_done[expert].value, 1u);
+                        if (prev + 1u == exp_total_blocks * O) {
+                            MemOps::barrier_ddr();
+                            MemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.w2_free, wslot), wround);
+                            if constexpr (GmmExecutorTraceHook<TileExecutor>::kEnabled) {
+                                const uint64_t t = GmmExecutorTraceHook<TileExecutor>::now(executor);
+                                GmmExecutorTraceHook<TileExecutor>::record(executor, t, t + 150u, 11u, wslot, wround, expert);
+                            }
+                        }
+                    }
+                }
+
+                // GDone[s] = g retirement (must follow PIPE_FIX + ZReady[s, n] = g):
+                if (layer == 2u) {
+                    __gm__ uint32_t* zd_ptr = &z_done[s].value;
+                    __gm__ uint32_t* gd_ptr = signal_ptr(cfg.workspace_base, cfg.regions.g_done, s);
+                    const uint32_t target = g * O;
+                    if (!GmmExecutorDeferredGdone<TileExecutor>::try_attach(executor, zd_ptr, target, gd_ptr, g)) {
+                        executor.flush_pending();
+                        MemOps::barrier_ddr();
+                        const uint32_t prev = MemOps::fetch_add32(zd_ptr, 1u);
+                        if (prev + 1u == target) {
+                            MemOps::barrier_ddr();
+                            MemOps::store32(gd_ptr, g);
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    };
+
+    // Phase 0: Shared blocks [0 .. n_shared - 1] (known immediately at t=0 from RunConfig::shape)
+    if (n_shared > 0u && !aborted) {
+        const uint32_t sh_chunk = (kStaticGmmChunkBlocks < B) ? kStaticGmmChunkBlocks : B;
+        for (uint32_t c0 = 0u; c0 < n_shared && !aborted; c0 += sh_chunk) {
+            const uint32_t c1 = (c0 + sh_chunk < n_shared) ? (c0 + sh_chunk) : n_shared;
+            if (!run_layer_chunk(c0, c1, 1u, true, kNone, 0u, n_shared)) break;
+            if (!run_layer_chunk(c0, c1, 2u, true, kNone, 0u, n_shared)) break;
+        }
+    }
+
+    // Phase 1: Routed experts e = 0 .. L - 1 in strict ascending expert order
+    uint32_t cur_b = n_shared;
+    const uint32_t rt_chunk = (kStaticGmmChunkBlocks < B) ? kStaticGmmChunkBlocks : B;
+    for (uint32_t e = 0u; e < L && !aborted; ++e) {
+        auto* ec_slot = expert_count_slot_ptr(cfg.workspace_base, cfg.regions, e);
+        if (!wait_signal_eq(&ec_slot->ready_epoch, cfg.epoch,
+                            ObjectKind::kWeightSlot, e, 4u, e, false)) {
+            break;
+        }
+        const uint32_t cnt = MemOps::load32(&ec_slot->count);
+        if (cnt == 0u) {
+            // Empty expert: worker 0 maintains strict I-04 weight pool lockstep WReady -> WFree.
+            if (worker_id == 0u) {
+                const uint32_t wslot = weight_slot_for_expert(e);
+                const uint32_t wround = weight_round_for_expert(e);
+                if (!wait_signal_eq(signal_ptr(cfg.workspace_base, cfg.regions.w1_ready, wslot), wround,
+                                    ObjectKind::kWeightSlot, wslot, 1u, e, true)) {
+                    break;
+                }
+                MemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.w1_free, wslot), wround);
+                if (!wait_signal_eq(signal_ptr(cfg.workspace_base, cfg.regions.w2_ready, wslot), wround,
+                                    ObjectKind::kWeightSlot, kWeightPoolSlots + wslot, 2u, e, true)) {
+                    break;
+                }
+                MemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.w2_free, wslot), wround);
+            }
+            continue;
+        }
+
+        const uint32_t e_end = cur_b + cnt;
+        for (uint32_t c0 = cur_b; c0 < e_end && !aborted; c0 += rt_chunk) {
+            const uint32_t c1 = (c0 + rt_chunk < e_end) ? (c0 + rt_chunk) : e_end;
+            if (!run_layer_chunk(c0, c1, 1u, false, e, cnt, e_end)) break;
+            if (!run_layer_chunk(c0, c1, 2u, false, e, cnt, e_end)) break;
+        }
+        cur_b = e_end;
+    }
+
+    // Flush any final deferred GUReady / ZReady / GDone before DEnd check & GEnd checkout
+    executor.flush_pending();
+
+    // Wait for DEnd == epoch (validates total nblocks and prevents GEnd before DEnd on empty ranks)
+    if (!aborted) {
+        if (wait_signal_eq(signal_ptr(cfg.workspace_base, cfg.regions.d_end, 0u), cfg.epoch,
+                           ObjectKind::kNone, 0u, 5u, kNone, false)) {
+            const uint32_t d_nblocks = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.nblocks, 0u));
+            if (d_nblocks != cur_b) {
+                fail_and_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, 0u, cur_b, d_nblocks);
+            }
+        }
+    }
+
+    if (!aborted && !check_external_abort(true)) {
+        MemOps::barrier_ddr();
+        if (MemOps::fetch_add32(&hdr->checkout_count.value, 1u) + 1u == ng) {
+            if (MemOps::load32(&hdr->pool_shutdown.value) != 2u &&
+                MemOps::load32(&hdr->worker_err_flag.value) == 0u &&
+                !any_abort_active<MemOps>(cfg)) {
+                MemOps::barrier_ddr();
+                MemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.g_end, 0u), cfg.epoch);
+            }
+        }
+    } else {
         MemOps::barrier_ddr();
         MemOps::fetch_add32(&hdr->aborted_workers.value, 1u);
     }

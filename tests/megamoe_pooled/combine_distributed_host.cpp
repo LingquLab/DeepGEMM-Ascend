@@ -335,7 +335,9 @@ std::vector<p::CommChannelDesc> make_channels(Runtime& runtime, const t::Snapsho
 }
 
 #ifdef DEEP_GEMM_COMBINE_TRACE
-#ifdef DEEP_GEMM_COMBINE_TRACE_LIGHT
+#ifdef DEEP_GEMM_COMBINE_D7
+void print_trace(const pooled_combine_trace::Output& record, const char* prefix, uint32_t world) {
+#elif defined(DEEP_GEMM_COMBINE_TRACE_LIGHT)
 void print_trace(const pooled_combine_trace::Output& record, const char* prefix) {
 #else
 void print_trace(const pooled_combine_trace::Output& record, const char* prefix,
@@ -359,9 +361,9 @@ void print_trace(const pooled_combine_trace::Output& record, const char* prefix,
     field("input_done", d.input_done);
     field("reduce_emit", d.reduce_emit);
     field("output_done", d.output_done);
-    auto peers = [](const char* name, const uint64_t* ticks) {
+    auto peers = [world](const char* name, const uint64_t* ticks) {
         std::printf(",\"%s\":[", name);
-        for (uint32_t i = 0; i < c::kTracePeers; ++i)
+        for (uint32_t i = 0; i < world && i < c::kTracePeers; ++i)
             std::printf("%s%llu", i ? "," : "", static_cast<unsigned long long>(ticks[i]));
         std::printf("]");
     };
@@ -431,16 +433,16 @@ void execute(Runtime& runtime, const t::Options& options) {
 #else
     constexpr uint64_t token_probe = 0;
 #endif
-    const std::array<uint64_t, 22> contract{options.nnodes, options.tokens, options.topk, options.hidden,
-        options.shared, options.aivs, options.iterations, options.fp32, options.rms,
+    const std::array<uint64_t, 23> contract{options.nnodes, options.tokens, options.topk, options.hidden,
+        options.local_experts, options.shared, options.aivs, options.iterations, options.fp32, options.rms,
         snapshot.run.workspace_bytes, kPayloadOffset, p::kProtocolVersion, options.clock_align,
         options.warmup, options.lead_us, Runtime::trace_bytes, options.align_each, c::kWqeBatch,
         groups.send, slice, token_probe, Runtime::table_version};
     for (const auto& peer : runtime.gather(contract)) t::require(peer == contract, "rank test configuration mismatch");
 #ifdef DEEP_GEMM_COMBINE_D7
-    t::require(options.world() == c::kTracePeers && options.aivs == 16u && options.tokens == 256u &&
+    t::require(options.world() <= c::kTracePeers && options.aivs == 16u && options.tokens > 0u &&
                options.topk == 6u && options.hidden == 5120u && !options.shared && !options.fp32 &&
-               !options.rms && slice == options.hidden, "D7 requires the full-width EP16 BS256 profile");
+               !options.rms && slice == options.hidden, "D7 requires the full-width 16-AIV TopK6 H5120 BF16 profile");
 #endif
     std::printf("COMBINE_BUILD rank=%u wqe=%u send=%u reduce=%u slice=%u trace_bytes=%zu\n", options.rank(),
                 c::kWqeBatch, groups.send, groups.reduce, slice, Runtime::trace_bytes);
@@ -528,7 +530,10 @@ void execute(Runtime& runtime, const t::Options& options) {
         for (uint32_t worker = 0; worker < options.aivs; ++worker) {
             const auto& record = traces[worker];
             const bool sender = worker < group.send, reducer = options.aivs == 1 || !sender;
-#ifdef DEEP_GEMM_COMBINE_TRACE_LIGHT
+#ifdef DEEP_GEMM_COMBINE_D7
+            if (!pooled_combine_trace::valid_stages(record, epoch, options.rank(), worker, sender, reducer)) {
+                print_trace(record, "COMBINE_TRACE_LIGHT_INVALID", options.world());
+#elif defined(DEEP_GEMM_COMBINE_TRACE_LIGHT)
             if (!pooled_combine_trace::valid_stages(record, epoch, options.rank(), worker, sender, reducer)) {
                 print_trace(record, "COMBINE_TRACE_LIGHT_INVALID");
 #else
@@ -560,12 +565,12 @@ void execute(Runtime& runtime, const t::Options& options) {
             t::require(record.send_rows == send_rows && record.reduce_tokens == reduce_tokens,
                        "trace row/token count mismatch");
 #ifdef DEEP_GEMM_COMBINE_D7
-            if (!pooled_combine_trace::valid_timeline(record, group.send, expected_wqes, token_probe)) {
-                print_trace(record, "COMBINE_D7_INVALID");
+            if (!pooled_combine_trace::valid_timeline(record, options.world(), group.send, expected_wqes, token_probe)) {
+                print_trace(record, "COMBINE_D7_INVALID", options.world());
                 std::fflush(stdout);
                 t::require(false, "invalid D7 batch, Ready or token timeline");
             }
-            print_trace(record, "COMBINE_D7");
+            print_trace(record, "COMBINE_D7", options.world());
 #elif defined(DEEP_GEMM_COMBINE_TRACE_LIGHT)
             print_trace(record, "COMBINE_TRACE_LIGHT");
 #else

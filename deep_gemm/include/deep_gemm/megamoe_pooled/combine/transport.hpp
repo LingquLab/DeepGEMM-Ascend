@@ -166,7 +166,7 @@ struct Queue {
             bytes, reinterpret_cast<__gm__ uint8_t*>(src), sq->localTokenId);
 #ifdef DEEP_GEMM_COMBINE_D7
         // Only a Ready WRITE on the data queue carries a 4-byte payload.
-        if (bytes == 4u && desc.peer_rank < kTracePeers) trace.ready_mask |= 1u << desc.peer_rank;
+        if (bytes == 4u && desc.peer_rank < kTracePeers) trace.ready_mask |= uint64_t{1} << desc.peer_rank;
 #endif
         return submit(sequence);
     }

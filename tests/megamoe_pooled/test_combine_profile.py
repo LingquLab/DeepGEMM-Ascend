@@ -232,6 +232,16 @@ class ProfileTests(unittest.TestCase):
                 argv = row["plan"]["processes"][0]["argv"]
                 for value in (str(port), str(iterations), str(warmup), "each"):
                     self.assertIn(value, argv)
+        # EP32 BS1024 TopK6 6 local experts dry-run
+        res32 = subprocess.run([sys.executable, profile.__file__, "run", "3", "192.0.2.1",
+                                "--nnodes", "4", "--tokens", "1024", "--topk", "6",
+                                "--local-experts", "6", "--mode", "d7", "--dry-run"],
+                               check=True, text=True, capture_output=True)
+        row32 = json.loads(res32.stdout)
+        self.assertEqual(row32["plan"]["world_size"], 32)
+        argv32 = row32["plan"]["processes"][0]["argv"]
+        for opt, val in (("--nnodes", "4"), ("--tokens", "1024"), ("--topk", "6"), ("--local-experts", "6")):
+            self.assertEqual(argv32[argv32.index(opt) + 1], val)
 
 
 class OccupancyTests(unittest.TestCase):

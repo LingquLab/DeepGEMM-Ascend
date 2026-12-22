@@ -2428,3 +2428,12 @@ AI review；构建、诊断及接受的性能请求均 exit 0。
 `combine-6162-b45a6f4-profile-prepared.json`、`combine-6162-b45a6f4-plain-summary.json`
 及 `combine-6162-b45a6f4-occupancy-diagnostic.json`。任务已结束，恢复时读取
 完成回执，不重复 NPU 工作。
+
+### EP32 / BS1024 / TopK6 / 6 local experts (8+8) plain & D7: PASS (2026-12-22)
+
+在 `codex/megamoe-pooled-combine`（基于 `1827f4935b97df298afcaa0df541cbb6e7c0aab2`）完成 32P、BS1024、单卡多专家（`--local-experts`）及 D7 64-peer/64-batch 扩展后，离线 CPU 与 ASan/UBSan 回归全过，并在 4 机 32 张 Ascend950DT（CANN `9.2.2`，TileXR SDK `tilexr-sdk-2018be38c187`）上完成 8+8 核数配置实测。
+
+- 负载：EP32（`nnodes=4`）、单卡 6 专家（`num_experts=192`，48 routed blocks/rank）、BS1024/rank、TopK6、H5120、BF16、16 AIV（8 Send + 8 Reduce）、逐轮时钟对齐。全部 32 rank 正确性校验通过，占用监控无外部干扰。
+- **`plain`（10 预热 / 20 正式）**：逐轮 32 rank 最大耗时 P50 **832.4785 us**、Mean **832.5182 us**、P95 **834.935 us**、Max **836.480 us**、Stddev **1.439 us**；`first_us` 1026.432 us，`setup_host_us` 632.417 us，`setup_device_us` 58.408 us。
+- **`d7`（3 预热 / 10 正式）**：逐轮 32 rank 最大耗时 P50 **857.557 us**、Mean **857.9376 us**、P95/Max **861.407 us**、Stddev **1.251 us**；`send.init` P50 6.592 us（`send.peers` 1.960 us），`send.data` P50 **668.700 us**，`send.gather` P50 12.497 us，`send.notify` P50 24.922 us，`reduce.ready_to_done` P50 **114.996 us**（`active_per_token` 0.875 us）。Rank 0 `PipeUtilization` 中位数：`aiv_scalar_ratio` 94.7%、`aiv_mte2_ratio` 10.4%、`aiv_mte3_ratio` 7.7%、`aiv_vec_ratio` 4.1%。
+- 完整报告与数值证据见 [EP32 BS1024 E6 报告](../../testing/results/combine-ep32-bs1024-e6-20261222/ep32-bs1024-e6-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-20261222/ep32-bs1024-e6-selected-evidence.json)。

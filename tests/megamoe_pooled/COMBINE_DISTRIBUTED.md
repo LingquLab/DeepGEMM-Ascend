@@ -134,7 +134,7 @@ Abort 沿用原路径。单核或 UB 放不下模板时自动回退到即时构�
 用 `plain` 比较 8+8、10+6、12+4 的性能，再用 `d7` 分析同一核数配置下的发送与归约。
 `d7-token` 单独测量首 token 完成延迟，在第一次预取后和第一次输出写回发射后
 分别加入 MTE2→S、MTE3→S 等待。它会干扰预取流水，不能用该模式评估吞吐。
-两种 D7 模式限定上述 EP16 固定负载和全宽归约，均预热 3 轮、采集 10 轮。
+两种 D7 模式支持最多 64 rank（`kTracePeers=64`、`kTraceBatches=64`）的 16-AIV 全宽 BF16 TopK6 H5120 负载，均预热 3 轮、采集 10 轮。`run_combine_profile.py run` 可通过 `--nnodes`、`--tokens`、`--local-experts` 扩展到 EP32 / BS1024 / 单卡多专家，`summary` 支持汇总任意节点数报告。
 
 两端先用同一参数构建，再各自运行对应节点。改变核数后重编并保留原报告。
 
@@ -160,7 +160,7 @@ python3 "$runner" run "$NODE_RANK" "$MASTER_ADDR" --mode "$mode"
 | 收齐后第一个 token 多久完成 | `reduce.ready_to_prefetch`、`reduce.ready_to_emit` 分别测到首次预取及首次矢量归约调用前。`d7-token` 的 `reduce.ready_to_first_output` 测到第一次写回完成被观察到。`reduce.active_per_token` 为活动区间除以 token 数 |
 
 设备日志以 `COMBINE_D7` 开头。每条记录沿用 D6 的九个阶段时间戳，扩展字段使用
-原始 tick（1000 tick/μs）。每核最多保存 16 批，超出容量、CQE 覆盖行数不符、
+原始 tick（1000 tick/μs）。每核最多保存 64 批，超出容量、CQE 覆盖行数不符、
 来源缺失或事件倒序会使该次采集失败。每条 WQE 读钟更新本批末条时刻，批内只保留
 首末值，敲门铃后写出。每批 `ready_mask` 为零表示数据，非零表示 URMA 通知目标位图。
 同机 MTE 和自环仅记录 `ready_sent`，没有门铃。每个 Reduce 核的 `observed` 按来源编号排列。
@@ -175,6 +175,8 @@ python3 "$runner" run "$NODE_RANK" "$MASTER_ADDR" --mode "$mode"
 184.4650、193.8785 us；10+6 较 8+8 低 2.22%。8+8 的收齐 Ready 到首输出
 完成 P50 为 3.4635 us。完整统计、阶段对照、监控及复测命令见
 [本轮报告](../../docs/testing/results/combine-ep16-bs256-6162-e562653-20261221/ep16-e562653-report.md)。
+
+2026-12-22 在 4 机 32 张 Ascend950DT 上完成 EP32、BS1024、TopK6、单卡 6 专家（192 全局专家）、8+8 核数的 `plain`（P50 **832.479 us**）与 `d7`（P50 **857.557 us**，`send.data` P50 668.700 us，`reduce.ready_to_done` P50 114.996 us）实测，全部 32 rank 通过。详见[EP32 BS1024 E6 报告](../../docs/testing/results/combine-ep32-bs1024-e6-20261222/ep32-bs1024-e6-report.md)。
 
 ## 启动 EP8、EP16 和其他 8 的倍数
 

@@ -104,11 +104,26 @@ def run_phase(args, root):
     config = MODES[mode]
     folder = directory(mode)
     port = args.port + list(MODES).index(mode)
-    opts = launcher.parse_args(["--nnodes", "2", "--node-rank", str(args.node_rank),
+    nnodes = getattr(args, "nnodes", 2)
+    tokens = getattr(args, "tokens", 256)
+    topk = getattr(args, "topk", 6)
+    hidden = getattr(args, "hidden", 5120)
+    local_experts = getattr(args, "local_experts", 1)
+    aivs = getattr(args, "aivs", 16)
+    iterations = getattr(args, "iterations", None)
+    if iterations is None:
+        iterations = config["iterations"]
+    warmup = getattr(args, "warmup", None)
+    if warmup is None:
+        warmup = config["warmup"]
+    clock_align = getattr(args, "clock_align", 1)
+    timeout = getattr(args, "timeout", 600)
+    opts = launcher.parse_args(["--nnodes", str(nnodes), "--node-rank", str(args.node_rank),
         "--master-addr", args.master_addr, "--master-port", str(port), "--build-dir", str(folder),
-        "--tokens", "256", "--topk", "6", "--hidden", "5120", "--aivs", "16", "--timeout", "600",
-        "--iterations", str(config["iterations"]), "--warmup", str(config["warmup"]),
-        "--clock-align", "1", "--clock-align-mode", "each"])
+        "--tokens", str(tokens), "--topk", str(topk), "--hidden", str(hidden),
+        "--local-experts", str(local_experts), "--aivs", str(aivs), "--timeout", str(timeout),
+        "--iterations", str(iterations), "--warmup", str(warmup),
+        "--clock-align", str(clock_align), "--clock-align-mode", "each"])
     plan = launcher.launch_plan(opts)
     opts.log_dir = root / mode
     for item in plan["processes"]:
@@ -149,11 +164,13 @@ def run_phase(args, root):
         raise RuntimeError(f"Invalid occupancy observations; see {opts.log_dir / 'occupancy.json'}")
     kernel = kernel_name(mode, manifest["settings"])
     all_samples = {str(item["rank"]): durations(opts.log_dir / f"prof_{item['rank']}", kernel,
-                                               config["iterations"], 0)
+                                               iterations, 0)
                    for item in plan["processes"]}
-    samples = {rank: values[config["warmup"]:] for rank, values in all_samples.items()}
-    report = {**manifest, "node": args.node_rank, "master": args.master_addr, "port": port,
-              "kernel": kernel, "iterations": config["iterations"], "warmup": config["warmup"],
+    samples = {rank: values[warmup:] for rank, values in all_samples.items()}
+    report = {**manifest, "node": args.node_rank, "nnodes": nnodes, "master": args.master_addr, "port": port,
+              "tokens": tokens, "topk": topk, "hidden": hidden, "local_experts": local_experts,
+              "aivs": aivs, "clock_align": clock_align,
+              "kernel": kernel, "iterations": iterations, "warmup": warmup,
               "first_us": {rank: values[0] for rank, values in all_samples.items()},
               "samples_us": samples, "monitor": monitor}
     report["setup_host_us"] = {rank: setup_host_us(opts.log_dir, rank) for rank in samples}
@@ -162,23 +179,26 @@ def run_phase(args, root):
                                  for rank in samples}
     if mode.startswith("d7"):
         report["timeline"] = combine_timeline.collect(opts.log_dir, map(int, samples),
-                                                       config["warmup"], config["iterations"])
+                                                       warmup, iterations)
     return report
 
 
 def summarize(paths):
     reports = sorted((json.loads(p.read_text()) for p in paths), key=lambda r: r["node"])
-    if [r["node"] for r in reports] != [0, 1]:
-        raise ValueError("Expected reports for nodes 0 and 1")
-    a, b = reports
+    nnodes = reports[0].get("nnodes", len(reports)) if reports else 0
+    if not reports or len(reports) != nnodes or [r["node"] for r in reports] != list(range(nnodes)):
+        raise ValueError(f"Expected reports for nodes 0..{nnodes - 1}")
+    a = reports[0]
     keys = ("implementation", "mode", "master", "port", "settings", "hashes", "kernel", "iterations", "warmup")
-    if any(a[key] != b[key] for key in keys) or a["implementation"] != IMPLEMENTATION:
+    opt_keys = ("nnodes", "tokens", "topk", "hidden", "local_experts", "aivs", "clock_align")
+    for b in reports[1:]:
+        if any(a[key] != b[key] for key in keys) or any(a.get(key) != b.get(key) for key in opt_keys):
+            raise ValueError("Different builds or measurement settings")
+    if a["implementation"] != IMPLEMENTATION:
         raise ValueError("Different builds or measurement settings")
-    config = MODES[a["mode"]]
-    if (a["kernel"] != kernel_name(a["mode"], a["settings"]) or
-            any(a[key] != config[key] for key in ("iterations", "warmup"))):
+    if a["kernel"] != kernel_name(a["mode"], a["settings"]) or a["iterations"] <= a["warmup"] or a["warmup"] < 0:
         raise ValueError("Unexpected measurement settings")
-    count = config["iterations"] - config["warmup"]
+    count = a["iterations"] - a["warmup"]
     ranks = []
     for node, report in enumerate(reports):
         if not report["monitor"]["performance_valid"]:
@@ -191,7 +211,9 @@ def summarize(paths):
                 raise ValueError(f"Invalid rank {rank} samples")
             ranks.append(values)
     maxima = [max(epoch) for epoch in zip(*ranks)]
-    result = {"implementation": IMPLEMENTATION, "mode": a["mode"], "samples": count,
+    result = {"implementation": IMPLEMENTATION, "mode": a["mode"], "nnodes": nnodes, "world_size": nnodes * 8,
+            "tokens": a.get("tokens", 256), "topk": a.get("topk", 6), "hidden": a.get("hidden", 5120),
+            "local_experts": a.get("local_experts", 1), "aivs": a.get("aivs", 16), "samples": count,
             "epoch_maxima_us": maxima, "min_us": min(maxima), "p50_us": statistics.median(maxima),
             "mean_us": statistics.mean(maxima), "p95_us": sorted(maxima)[math.ceil(.95 * count) - 1],
             "max_us": max(maxima), "stddev_us": statistics.pstdev(maxima)}
@@ -216,18 +238,30 @@ def main():
     build_parser = commands.add_parser("build", help="build one Host/device mode")
     build_parser.add_argument("--mode", choices=MODES, default="plain")
     run = commands.add_parser("run", help="profile one mode with occupancy monitoring")
-    run.add_argument("node_rank", type=int, choices=(0, 1))
+    run.add_argument("node_rank", type=int)
     run.add_argument("master_addr")
+    run.add_argument("--nnodes", type=int, default=2)
+    run.add_argument("--tokens", type=int, default=256)
+    run.add_argument("--topk", type=int, default=6)
+    run.add_argument("--hidden", type=int, default=5120)
+    run.add_argument("--local-experts", type=int, default=1)
+    run.add_argument("--aivs", type=int, default=16)
+    run.add_argument("--iterations", type=int)
+    run.add_argument("--warmup", type=int)
+    run.add_argument("--clock-align", type=int, choices=(0, 1), default=1)
+    run.add_argument("--timeout", type=int, default=600)
     run.add_argument("--mode", choices=MODES, default="plain")
     run.add_argument("--port", type=int, default=29930, help="base of five mode ports")
     run.add_argument("--dry-run", action="store_true")
-    commands.add_parser("summary").add_argument("reports", type=Path, nargs=2)
+    commands.add_parser("summary").add_argument("reports", type=Path, nargs="+")
     args = parser.parse_args()
     if args.action == "build":
         build(args.mode)
     elif args.action == "summary":
         print(json.dumps(summarize(args.reports), indent=2))
     else:
+        if not 1 <= args.nnodes <= 32 or not 0 <= args.node_rank < args.nnodes:
+            parser.error("require 1 <= nnodes <= 32 and 0 <= node_rank < nnodes")
         if not 1 <= args.port <= 65535 - list(MODES).index(args.mode):
             parser.error("base port plus mode offset must fit a TCP port")
         if not args.dry_run and (not shutil.which("msprof") or not shutil.which("npu-smi")):

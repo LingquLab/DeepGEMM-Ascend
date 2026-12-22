@@ -104,16 +104,19 @@ inline bool valid_stages(const R& r, uint32_t epoch, uint32_t rank, uint32_t wor
 }
 
 #if defined(DEEP_GEMM_COMBINE_D7) && !defined(__CCE__)
-inline bool valid_timeline(const Output& r, uint32_t senders, uint32_t expected_wqes, bool token_probe) {
+inline bool valid_timeline(const Output& r, uint32_t world, uint32_t senders, uint32_t expected_wqes, bool token_probe) {
     namespace c = deep_gemm::megamoe_pooled::combine;
+    if (!world || world > c::kTracePeers) return false;
     const auto& d = r.timeline;
     const auto* t = r.ticks;
     if (!(t[entry] <= d.config_loaded && d.config_loaded <= d.io_built &&
           d.io_built <= d.peers_done && d.peers_done <= t[initialized])) return false;
     if (r.worker >= senders) {
         if (d.batches || d.all_data_done || !r.reduce_tokens) return false;
-        for (const auto tick : d.observed)
-            if (tick < t[initialized] || tick > t[first_reduce]) return false;
+        for (uint32_t peer = 0; peer < world; ++peer)
+            if (d.observed[peer] < t[initialized] || d.observed[peer] > t[first_reduce]) return false;
+        for (uint32_t peer = world; peer < c::kTracePeers; ++peer)
+            if (d.observed[peer]) return false;
         if (d.reduce_emit < t[first_reduce] || d.reduce_emit > t[reduce_done]) return false;
         if (!token_probe) return !d.input_done && !d.output_done;
         return t[first_reduce] <= d.input_done && d.input_done <= d.reduce_emit &&
@@ -141,7 +144,7 @@ inline bool valid_timeline(const Output& r, uint32_t senders, uint32_t expected_
         }
     }
     uint64_t remote = 0;
-    for (uint32_t peer = 0; peer < c::kTracePeers; ++peer) {
+    for (uint32_t peer = 0; peer < world; ++peer) {
         const bool mine = peer % senders == r.worker;
         const bool local = peer / 8u == r.rank / 8u;
         if (mine && !local) remote |= uint64_t{1} << peer;
@@ -150,6 +153,8 @@ inline bool valid_timeline(const Output& r, uint32_t senders, uint32_t expected_
             if (stamp < d.all_data_done || stamp > t[notify_done]) return false;
         } else if (stamp) return false;
     }
+    for (uint32_t peer = world; peer < c::kTracePeers; ++peer)
+        if (d.ready_sent[peer]) return false;
     return rows == expected_wqes && ready == remote;
 }
 #endif

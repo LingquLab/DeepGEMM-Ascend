@@ -5,7 +5,7 @@
 #include <cstdint>
 
 namespace deep_gemm::megamoe_pooled::combine {
-inline constexpr uint32_t kTracePeers = 16, kTraceBatches = 16;
+inline constexpr uint32_t kTracePeers = 64, kTraceBatches = 64;
 struct BatchTrace {
     uint64_t rows, ready_mask, first_built, last_built, copy_begin, copy_done, db_begin, db_end;
     uint64_t first_poll, misses, cqe, retired;
@@ -23,7 +23,8 @@ struct Timeline {
 // each. Preserve the actual retirement span so the Host can verify pairing.
 struct QueueTrace {
     __gm__ Timeline* out = nullptr;
-    uint32_t posted = 0, completed = 0, ready_mask = 0, attempts = 0;
+    uint32_t posted = 0, completed = 0, attempts = 0;
+    uint64_t ready_mask = 0;
     uint64_t first_built = 0, last_built = 0, first_poll = 0;
 
     __aicore__ void built(uint32_t staged) {

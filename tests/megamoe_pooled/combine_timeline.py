@@ -38,9 +38,9 @@ def collect(folder, ranks, warmup, iterations):
     return rows
 
 
-def intervals(group, senders, token_probe):
+def intervals(group, senders, token_probe, world=16):
     """Match destination observations to the actual source SQ and Ready batch."""
-    if set(group) != set(range(16)) or len({r["clock"]["reference"] for r in group.values()}) != 1:
+    if set(group) != set(range(world)) or len({r["clock"]["reference"] for r in group.values()}) != 1:
         raise ValueError("Incomplete or mismatched D7 clock group")
     # Use a rank-wide data boundary: any Send worker can return rows to
     # the destination, whereas Ready ownership is assigned by rank % senders.
@@ -129,8 +129,9 @@ def summarize(reports):
         raise ValueError("Missing D7 epoch")
     durations, critical = defaultdict(list), []
     senders = a["settings"]["send_workers"] or 8
+    world = len(samples)
     for epoch, group in sorted(epochs.items()):
-        for name, ticks in intervals(group, senders, a["mode"] == "d7-token"):
+        for name, ticks in intervals(group, senders, a["mode"] == "d7-token", world=world):
             durations[name].append(ticks / 1000)
         index = epoch - a["warmup"] - 1
         rank = max(group, key=lambda r: samples[str(r)][index])

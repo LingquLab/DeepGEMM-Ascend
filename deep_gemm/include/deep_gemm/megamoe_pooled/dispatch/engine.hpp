@@ -1502,16 +1502,19 @@ private:
             if (!pb.ts.copy_begin) pb.ts.copy_begin = trace_.now();
             t_copy = pb.ts.copy_begin;
         }
+        bool async_xready = false;
         if constexpr (HasSimtEmit<IO>::value) {
             if (io_.can_use_simt_emit()) {
-                if (!io_.copy_routed_block_payload_ub(layout_, pb.s, pb.valid, interleave, trace_)) return true;
+                const uint32_t rc = io_.copy_routed_block_payload_ub(layout_, pb.s, pb.g, pb.valid, interleave, trace_);
+                if (rc == 0u) return true;
+                async_xready = (rc == 2u);
             } else {
                 io_.copy_routed_block_payload(layout_, pb.s, pb.valid, pb.row_src, pb.row_token, pb.row_payload_seq);
             }
         } else {
             io_.copy_routed_block_payload(layout_, pb.s, pb.valid, pb.row_src, pb.row_token, pb.row_payload_seq);
         }
-        io_.publish_x_ready(pb.s, pb.g);
+        if (!async_xready) io_.publish_x_ready(pb.s, pb.g);
         if constexpr (kEnableTrace) {
             const uint64_t t_done = trace_.now();
             const uint64_t slot_remote = (static_cast<uint64_t>(pb.s) << 16u) | pb.remote_rows;
@@ -1612,7 +1615,7 @@ private:
                 }
 
                 if constexpr (requires(IO& io) { io.help_copy(layout_, trace_); }) {
-                    if (!pending.active) progressed |= io_.help_copy(layout_, trace_);
+                    if (!pending.active && ctrl_ready_) progressed |= io_.help_copy(layout_, trace_);
                 }
                 if (!progressed) {
                     // An idle receiver must still observe an asynchronous CQ failure, but throttle
@@ -1700,6 +1703,12 @@ private:
             }
         }
 
+        if constexpr (requires(IO& io) { io.all_async_copies_drained(layout_); }) {
+            while (!io_.all_async_copies_drained(layout_)) {
+                if (io_.stopped()) return false;
+                if (!io_.help_copy(layout_, trace_)) io_.backoff();
+            }
+        }
         if (!pool_barrier(5u)) return false;
         if constexpr (HasFastWqeSend<IO>::value) io_.close_payload();
         if (has_local_error_) return false;

@@ -361,7 +361,8 @@ enum CtrlScalarId : uint32_t {
     kCtrlPeerAbortSent = 5u,
     kCtrlTotalRoutedBlocks = 6u,
     kCtrlTotalSharedBlocks = 7u,
-    kNumCtrlScalars = 8u,
+    kCtrlAnyCopyTaskOffered = 8u,
+    kNumCtrlScalars = 9u,
 };
 
 // -----------------------------------------------------------------------------
@@ -447,10 +448,13 @@ struct ArrivalSegment {
 };
 
 // A task holds up to 32 rows (1/4 block), split into DMA groups at source boundaries. GM task
-// storage aliases the unused legacy peer-metadata staging area of the owner (3 x 448 B <= 8 KiB).
+// storage aliases the unused legacy peer-metadata staging area of the owner:
+// 4 in-flight blocks x 4 tasks x 448 B = 7168 B + 4 x 128 B ring_rem = 7680 B <= 8192 B.
 inline constexpr uint32_t kTaskRows = 32u;
 inline constexpr uint32_t kMaxParallelOwners = kFastWqeMaxLocalExperts;
-inline constexpr uint32_t kTaskSlots = 3u;
+inline constexpr uint32_t kBlockTaskSlots = 4u;
+inline constexpr uint32_t kAsyncCopyRingDepth = 4u;
+inline constexpr uint32_t kTaskSlots = kAsyncCopyRingDepth * kBlockTaskSlots;
 
 // Place arrival/recv expert owners on the half of Pool D opposite to intra-node MTE send
 // (same-node peers map to peer % N_D), avoiding MTE send/recv contention on even nodes.
@@ -461,6 +465,8 @@ __aicore__ constexpr uint32_t arrival_owner_base(uint32_t rank, uint32_t pool_si
 struct alignas(64) CopyTask {
     uint64_t state;
     uint32_t begin, rows;
+    uint32_t slot, gen;
+    uint32_t ring_idx, pad0;
     uint32_t src[kTaskRows], token[kTaskRows], seq[kTaskRows];
 };
 static_assert(sizeof(CopyTask) == 448u && kTaskSlots <= kSimtWarpSize);

@@ -736,25 +736,33 @@ inline constexpr uint32_t kProbeMasks = kArrivalRanks / kSimtWarpSize;
 static_assert(kArrivalResultOff + sizeof(ArrivalResult) +
               (kProbeMasks + kArrivalRanks) * sizeof(uint32_t) <= kUbMetaOff);
 
-inline constexpr uint32_t kTaskStride = DispatchPrivateLayout::kMetaSendStagingPerWorkerBytes / sizeof(CopyTask);
-static_assert(kTaskStride >= kTaskSlots);
+inline constexpr uint64_t kWorkerTaskAreaBytes = DispatchPrivateLayout::kMetaSendStagingPerWorkerBytes;
+inline constexpr uint64_t kRingRemBaseOff = kTaskSlots * sizeof(CopyTask);
+static_assert(kRingRemBaseOff + kAsyncCopyRingDepth * kSignalStrideBytes <= kWorkerTaskAreaBytes);
 
-// Only the tail that other workers can copy is exported. Each lane writes one
-// immutable source reference. No live receiver UB is shared between workers.
 template <int = 0>
-__simt_vf__ __aicore__ __launch_bounds__(kTaskRows * kTaskSlots)
-void vf_offer_tasks(__gm__ CopyTask* tasks, uint32_t begin, uint32_t count, uint64_t tag,
-                    __ubuf__ uint32_t* src, __ubuf__ uint32_t* tokens, __ubuf__ uint32_t* seq) {
+__simt_vf__ __aicore__ __launch_bounds__(kTaskRows * kBlockTaskSlots)
+void vf_offer_block_tasks(__gm__ CopyTask* tasks, uint32_t begin, uint32_t total_rows, uint32_t count,
+                          uint32_t slot, uint32_t gen, uint32_t ring_idx, uint64_t tag,
+                          __ubuf__ uint32_t* src, __ubuf__ uint32_t* tokens, __ubuf__ uint32_t* seq) {
     const uint32_t tid = threadIdx.x, j = tid / kTaskRows, i = tid % kTaskRows;
     if (j < count) {
         auto* task = tasks + j;
+        const uint32_t row0 = j * kTaskRows;
+        const uint32_t rem = total_rows - row0;
+        const uint32_t n = rem < kTaskRows ? rem : kTaskRows;
         if (!i) {
-            asc_stcg(&task->begin, begin + tid);
-            asc_stcg(&task->rows, kTaskRows);
+            asc_stcg(&task->begin, begin + row0);
+            asc_stcg(&task->rows, n);
+            asc_stcg(&task->slot, slot);
+            asc_stcg(&task->gen, gen);
+            asc_stcg(&task->ring_idx, ring_idx);
         }
-        asc_stcg(task->src + i, src[begin + tid]);
-        asc_stcg(task->token + i, tokens[begin + tid]);
-        asc_stcg(task->seq + i, seq[begin + tid]);
+        if (i < n) {
+            asc_stcg(task->src + i, src[begin + row0 + i]);
+            asc_stcg(task->token + i, tokens[begin + row0 + i]);
+            asc_stcg(task->seq + i, seq[begin + row0 + i]);
+        }
     }
     asc_threadfence();
     asc_syncthreads();
@@ -764,7 +772,7 @@ void vf_offer_tasks(__gm__ CopyTask* tasks, uint32_t begin, uint32_t count, uint
 
 template <int = 0>
 __simt_vf__ __aicore__ __launch_bounds__(kSimtWarpSize)
-void vf_claim_task(__gm__ CopyTask* tasks, __gm__ uint64_t* owner_tags, __ubuf__ uint64_t* result,
+void vf_claim_task(__gm__ uint8_t* task_base, __gm__ uint64_t* owner_tags, __ubuf__ uint64_t* result,
                    uint32_t epoch, uint32_t owners, uint32_t owner_base, uint32_t pool_size, uint32_t cursor) {
     const uint32_t lane = threadIdx.x;
     const uint32_t size = owners * kTaskSlots;
@@ -775,7 +783,8 @@ void vf_claim_task(__gm__ CopyTask* tasks, __gm__ uint64_t* owner_tags, __ubuf__
         const uint32_t index = step < size ? (pos < size ? pos : pos - size) : 0u;
         const uint32_t o = owner_base + index / kTaskSlots;
         const uint32_t owner = o < pool_size ? o : o - pool_size;
-        auto* task = tasks + owner * kTaskStride + index % kTaskSlots;
+        auto* task = reinterpret_cast<__gm__ CopyTask*>(
+            task_base + static_cast<uint64_t>(owner) * kWorkerTaskAreaBytes) + (index % kTaskSlots);
         // The existing stage-1 tag proves initial state reset even on the first epoch.
         const uint64_t started = step < size
             ? asc_ldcg(owner_tags + owner * (kSignalStrideBytes / sizeof(uint64_t))) : 0ull;
@@ -1173,9 +1182,9 @@ struct DeviceIO {
     PayloadRing payload;
     uint32_t rx_slot = 0u, rx_valid = 0u, rx_row = 0u;
     bool rx_advanced = false;
-    uint32_t task_count = 0u, task_cursor = 0u;
+    uint32_t task_count = 0u, task_cursor = 0u, next_ring_slot = 0u;
     uint64_t task_generation = 0u;
-    bool local_done = false;
+    bool local_done = false, offered_any_flag = false;
 
     template <typename T>
     __aicore__ __ubuf__ T* ub_at(uint32_t off) const {
@@ -2202,7 +2211,7 @@ struct DeviceIO {
         if (batch_metadata(run)) {
             asc_vf_call<vf_route_counts<false>>(dim3(kDispatchSimtMetaThreads, 1, 1),
                 ub_peers, ub_own, ub_cnt, ub_err, ub_send_pref, R, L, r, local_id, pool_size, inbox_cnt_r_off, epoch,
-                task_table(l) + local_id * kTaskStride);
+                worker_tasks(l, local_id));
             switch (P) {
                 case 6u: scan_tiles<6u>(l, t_begin, t_end); break;
                 case 8u: scan_tiles<8u>(l, t_begin, t_end); break;
@@ -2214,7 +2223,12 @@ struct DeviceIO {
             DeviceMemOps::barrier_ddr();
             asc_vf_call<vf_route_counts<true>>(dim3(kDispatchSimtMetaThreads, 1, 1),
                 ub_peers, ub_own, ub_cnt, ub_err, ub_send_pref, R, L, r, local_id, pool_size, inbox_cnt_r_off, epoch,
-                task_table(l) + local_id * kTaskStride);
+                worker_tasks(l, local_id));
+            for (uint32_t ri = 0u; ri < kAsyncCopyRingDepth; ++ri) {
+                DeviceMemOps::store32(ring_rem_ptr(l, local_id, ri), 0u);
+            }
+            next_ring_slot = 0u;
+            offered_any_flag = false;
         } else {
             asc_vf_call<vf_stage12a_simt<>>(
                 dim3(kDispatchSimtMetaThreads, 1, 1),
@@ -2491,8 +2505,24 @@ struct DeviceIO {
         return true;
     }
 
-    __aicore__ __gm__ CopyTask* task_table(const DispatchPrivateLayout& l) const {
-        return region_ptr<CopyTask>(run.workspace_base, run.regions.d_send_staging, l.meta_send_staging_off);
+    __aicore__ __gm__ uint8_t* task_base_bytes(const DispatchPrivateLayout& l) const {
+        return region_ptr<uint8_t>(run.workspace_base, run.regions.d_send_staging, l.meta_send_staging_off);
+    }
+    __aicore__ __gm__ CopyTask* worker_tasks(const DispatchPrivateLayout& l, uint32_t owner) const {
+        return reinterpret_cast<__gm__ CopyTask*>(
+            task_base_bytes(l) + static_cast<uint64_t>(owner) * kWorkerTaskAreaBytes);
+    }
+    __aicore__ __gm__ uint32_t* ring_rem_ptr(const DispatchPrivateLayout& l, uint32_t owner, uint32_t r) const {
+        return reinterpret_cast<__gm__ uint32_t*>(
+            task_base_bytes(l) + static_cast<uint64_t>(owner) * kWorkerTaskAreaBytes +
+            kRingRemBaseOff + static_cast<uint64_t>(r) * kSignalStrideBytes);
+    }
+    __aicore__ bool all_async_copies_drained(const DispatchPrivateLayout& l) const {
+        if (!batch_metadata(run) || pool_size == 1u) return true;
+        for (uint32_t r = 0u; r < kAsyncCopyRingDepth; ++r) {
+            if (DeviceMemOps::load32(ring_rem_ptr(l, local_id, r)) != 0u) return false;
+        }
+        return true;
     }
 
     // MTE and SQ issue have consumed their metadata scratch before this visit.
@@ -2501,23 +2531,26 @@ struct DeviceIO {
     template <bool kEnableTrace>
     __aicore__ bool help_copy(const DispatchPrivateLayout& l, DispatchTrace<kEnableTrace>& trace) {
         if (!batch_metadata(run) || pool_size == 1u) return false;
+        if (load_ctrl(l, kCtrlAnyCopyTaskOffered) == 0u) return false;
         const uint32_t max_owners = run.shape.local_experts() < kMaxParallelOwners
             ? run.shape.local_experts() : kMaxParallelOwners;
         const uint32_t owners = pool_size < max_owners ? pool_size : max_owners;
         const uint32_t owner_base = arrival_owner_base(run.shape.rank, pool_size, run.shape.local_experts());
         const uint32_t size = owners * kTaskSlots;
         auto* result = ub_at<uint64_t>(kUbMetaOff);
-        auto* tasks = task_table(l);
         asc_vf_call<vf_claim_task<>>(dim3(kSimtWarpSize, 1, 1),
-            tasks, barrier_slot_ptr(l, 0u), result, run.epoch, owners, owner_base, pool_size, task_cursor);
+            task_base_bytes(l), barrier_slot_ptr(l, 0u), result, run.epoch, owners, owner_base, pool_size, task_cursor);
         pipe_fence<PIPE_V, PIPE_S>(5u);
         const uint64_t tag = result[0];
-        task_cursor = task_cursor + 1u < size ? task_cursor + 1u : 0u;
-        if (!tag) return false;
+        if (!tag) {
+            task_cursor = task_cursor + 1u < size ? task_cursor + 1u : 0u;
+            return false;
+        }
         const uint32_t index = static_cast<uint32_t>(result[1]);
+        task_cursor = index + 1u < size ? index + 1u : 0u;
         const uint32_t o = owner_base + index / kTaskSlots;
         const uint32_t owner = o < pool_size ? o : o - pool_size;
-        auto* task = tasks + owner * kTaskStride + index % kTaskSlots;
+        auto* task = worker_tasks(l, owner) + (index % kTaskSlots);
         DeviceMemOps::barrier_ddr();
         auto* desc = ub_at<CopyTask>(kUbMetaOff);
         copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(desc), reinterpret_cast<__gm__ uint8_t*>(task),
@@ -2526,12 +2559,18 @@ struct DeviceIO {
         const uint64_t t_help = trace.now();
         const uint32_t b = static_cast<uint32_t>(tag) >> 2u;
         const uint32_t rows = desc->rows;
+        const uint32_t s = desc->slot;
+        const uint32_t g = desc->gen;
+        const uint32_t r = desc->ring_idx;
         mte_copy_routed_block_payload(payload, 0u, kTaskRows, ub_base, run, l,
-            block_slot(b, run.shape.num_block_slots), rows, desc->src, desc->token, desc->seq,
-            nullptr, desc->begin);
+            s, rows, desc->src, desc->token, desc->seq, nullptr, desc->begin);
         pipe_fence<PIPE_MTE3, PIPE_S>(5u);
         DeviceMemOps::barrier_ddr();
         DeviceMemOps::store64(&task->state, tag + 1u);
+        const uint32_t prev = asc_atomic_add(ring_rem_ptr(l, owner, r), ~0u);
+        if (prev == 1u) {
+            publish_x_ready(s, g);
+        }
         if constexpr (kEnableTrace) {
             trace.record(TraceEvent::kRecvHelpCopy, t_help, trace.now(), b, owner, rows, kTraceSideRecv);
         }
@@ -2548,48 +2587,63 @@ struct DeviceIO {
         if (rx_row == rx_valid) notify<PIPE_MTE3, PIPE_S>(PipeEvent<PIPE_MTE3, PIPE_S>{kRxDone});
     }
 
+    // Returns: 0 = in progress, 1 = completed inline (caller publishes XReady),
+    //          2 = async offered (last helper publishes XReady).
     template <bool kEnableTrace>
-    __aicore__ bool copy_routed_block_payload_ub(
-        const DispatchPrivateLayout& l, uint32_t slot, uint32_t valid, bool interleave,
+    __aicore__ uint32_t copy_routed_block_payload_ub(
+        const DispatchPrivateLayout& l, uint32_t slot, uint32_t gen, uint32_t valid, bool interleave,
         DispatchTrace<kEnableTrace>& trace
     ) {
         if (!rx_valid && !local_done) {
+            const uint32_t rem_rows = valid - issued_prefix;
+            if (batch_metadata(run) && task_generation && pool_size > 1u && rem_rows > kTaskRows) {
+                uint32_t r = kNone;
+                for (uint32_t k = 0u; k < kAsyncCopyRingDepth; ++k) {
+                    const uint32_t cand = (next_ring_slot + k) % kAsyncCopyRingDepth;
+                    if (DeviceMemOps::load32(ring_rem_ptr(l, local_id, cand)) == 0u) {
+                        r = cand;
+                        break;
+                    }
+                }
+                if (r == kNone) {
+                    help_copy(l, trace);
+                    return 0u;
+                }
+                if (issued_prefix > 0u) {
+                    pipe_fence<PIPE_MTE3, PIPE_S>(5u);
+                    DeviceMemOps::barrier_ddr();
+                }
+                const uint32_t n_tasks = ceil_div_u32(rem_rows, kTaskRows);
+                DeviceMemOps::store32(ring_rem_ptr(l, local_id, r), n_tasks);
+                DeviceMemOps::barrier_ddr();
+                asc_vf_call<vf_offer_block_tasks<>>(dim3(kBlockTaskSlots * kTaskRows, 1, 1),
+                    worker_tasks(l, local_id) + r * kBlockTaskSlots,
+                    issued_prefix, rem_rows, n_tasks, slot, gen, r, task_generation,
+                    ub_at<uint32_t>(kUbRowSrcOff), ub_at<uint32_t>(kUbRowTokenOff), ub_at<uint32_t>(kUbRowSeqOff));
+                pipe_fence<PIPE_V, PIPE_S>(5u);
+                if (!offered_any_flag) {
+                    store_ctrl(l, kCtrlAnyCopyTaskOffered, 1u);
+                    offered_any_flag = true;
+                }
+                next_ring_slot = (r + 1u) % kAsyncCopyRingDepth;
+                issued_prefix = 0u;
+                return 2u;
+            }
             rx_slot = slot;
             rx_valid = valid;
-            if (batch_metadata(run) && task_generation) {
-                task_count = copy_task_count(valid - issued_prefix, pool_size);
-                if (task_count) {
-                    rx_valid -= task_count * kTaskRows;
-                    asc_vf_call<vf_offer_tasks<>>(dim3(kTaskSlots * kTaskRows, 1, 1),
-                        task_table(l) + local_id * kTaskStride, rx_valid, task_count, task_generation,
-                        ub_at<uint32_t>(kUbRowSrcOff), ub_at<uint32_t>(kUbRowTokenOff), ub_at<uint32_t>(kUbRowSeqOff));
-                }
-            }
             rx_row = issued_prefix;
             issued_prefix = 0u;
         }
         if (!local_done) {
             if (!rx_advanced) advance_rx(l, interleave ? kNumPullStages : kBlockM);
             rx_advanced = false;
-            if (rx_row != rx_valid) return false;
+            if (rx_row != rx_valid) return 0u;
             wait<PIPE_MTE3, PIPE_S>(PipeEvent<PIPE_MTE3, PIPE_S>{kRxDone});
             rx_valid = 0u;
             local_done = true;
         }
-        if (task_count) {
-            auto* mask = ub_at<uint32_t>(kUbMetaOff);
-            asc_vf_call<vf_tasks_complete<>>(dim3(kSimtWarpSize, 1, 1),
-                task_table(l) + local_id * kTaskStride, mask, task_generation, task_count);
-            pipe_fence<PIPE_V, PIPE_S>(5u);
-            if (*mask) {
-                help_copy(l, trace);
-                return false;
-            }
-            DeviceMemOps::barrier_ddr();
-            task_count = 0u;
-        }
         local_done = false;
-        return true;
+        return 1u;
     }
 
     __aicore__ void close_payload() {

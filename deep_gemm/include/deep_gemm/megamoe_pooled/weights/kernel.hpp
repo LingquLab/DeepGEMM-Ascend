@@ -135,10 +135,11 @@ struct AivK32DoubleBufferExpander {
 
 template <uint32_t kMaxChunkK32 = kDefaultMaxChunkK32>
 __aicore__ inline void run_weights_pool_with_plan(
-    const WeightsPlan& plan, uint32_t local_id, uint32_t pool_size
+    const WeightsPlan& plan, uint32_t local_id, uint32_t pool_size,
+    __gm__ WeightsTraceBuffer* trace_buf = nullptr
 ) {
     AivK32DoubleBufferExpander<kMaxChunkK32> expander{};
-    run_weights_worker<DeviceMemOps>(plan, local_id, pool_size, expander);
+    run_weights_worker<DeviceMemOps>(plan, local_id, pool_size, expander, trace_buf);
 }
 
 }  // namespace deep_gemm::megamoe_pooled::weights
@@ -152,6 +153,16 @@ __aicore__ inline void run_weights_pool(
     weights::WeightsPlan plan{};
     weights::load_weights_plan(run, plan);
     weights::run_weights_pool_with_plan<weights::kDefaultMaxChunkK32>(plan, local_id, pool_size);
+}
+
+// Traced entry used only by --profile 1 kernel (zero overhead when omitted).
+__aicore__ inline void run_weights_pool_traced(
+    const RunConfig& run, uint32_t local_id, uint32_t pool_size,
+    __gm__ weights::WeightsTraceBuffer* trace_buf
+) {
+    weights::WeightsPlan plan{};
+    weights::load_weights_plan(run, plan);
+    weights::run_weights_pool_with_plan<weights::kDefaultMaxChunkK32>(plan, local_id, pool_size, trace_buf);
 }
 
 // Low-overhead GM pointer overload (W-V2-C7): avoids 2 KiB stack copy & CCE GM aggregate copy.

@@ -189,6 +189,7 @@ struct Full5Options {
     uint32_t clock_align_lead_us = 200000u;
     uint32_t cold_l2 = 0u;
     uint32_t profile = 0u;
+    uint32_t gmm_opt = 0u;
     uint32_t timeout = 300u;
     bool fp32 = false;
     bool rms = false;
@@ -301,6 +302,7 @@ Full5Options parse_args(int argc, char** argv) {
         else if (k == "--clock-align-lead-us") o.clock_align_lead_us = parse_u32(v);
         else if (k == "--cold-l2") o.cold_l2 = parse_u32(v);
         else if (k == "--profile") o.profile = parse_u32(v);
+        else if (k == "--gmm-opt") o.gmm_opt = parse_u32(v);
         else if (k == "--timeout") o.timeout = parse_u32(v);
         else throw std::runtime_error("unknown option: " + k);
     }
@@ -1468,6 +1470,9 @@ void execute(Runtime& rt, const Full5Options& o) {
     run.enable_rms_norm = o.rms ? 1u : 0u;
     run.rms_eps = 1e-5f;
     run.activation_clamp = 7.0f;
+    run.gmm_deferred_fix_publish = (o.gmm_opt & 1u) ? 1u : 0u;
+    run.gmm_dynamic_l2_evict = (o.gmm_opt & 2u) ? 1u : 0u;
+    run.reserved = o.gmm_opt & ~3u;
 
     const auto d_priv = d::recommended_dispatch_private_sizes(run.shape, false);
     const auto c_priv = c::private_sizes(run.shape, o.nc);

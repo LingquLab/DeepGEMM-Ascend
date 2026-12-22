@@ -78,6 +78,8 @@ def parse_args(argv=None):
                         help="1 = flush 256 MiB HBM buffer before each benchmark launch")
     parser.add_argument("--profile", type=int, choices=(0, 1), default=0,
                         help="1 = run unified 5-pool (D+W+G+S+C) hardware cycle profiler on final iteration")
+    parser.add_argument("--gmm-opt", type=int, default=0,
+                        help="bitmask: 1=deferred_fix, 2=l2_evict, 4=w0_dedicated, 8=w0_gmm2_only, 16=w1_first, 32=gmm1_first")
     parser.add_argument("--profile-dir", type=Path,
                         help="directory for cluster summary & Perfetto Chrome Trace JSONs (default: <run_log_dir>/profile)")
     parser.add_argument("--timeout", type=int, default=300, help="per-node timeout in seconds")
@@ -177,7 +179,7 @@ def launch_plan(args, resolved_profile_dir=None):
             ("iterations", args.iterations), ("clock-align", args.clock_align),
             ("clock-align-mode", args.clock_align_mode),
             ("clock-align-lead-us", args.clock_align_lead_us),
-            ("cold-l2", args.cold_l2), ("profile", args.profile), ("timeout", args.timeout),
+            ("cold-l2", args.cold_l2), ("profile", args.profile), ("gmm-opt", args.gmm_opt), ("timeout", args.timeout),
         ):
             cmd.extend((f"--{opt}", str(val)))
         pdir = resolved_profile_dir if resolved_profile_dir is not None else args.profile_dir

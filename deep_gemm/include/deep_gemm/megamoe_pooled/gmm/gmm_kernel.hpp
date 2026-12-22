@@ -46,6 +46,19 @@ enum class GmmTraceKind : uint32_t {
     kActReadyWait = 5u,
     kFixSync = 6u,
     kMte2Retire = 7u,
+    kW1ReadySeen = 8u,
+    kW2ReadySeen = 9u,
+    kW1FreePub = 10u,
+    kW2FreePub = 11u,
+    kIdleWait = 12u,
+};
+
+enum class GmmIdleCause : uint32_t {
+    kWaitW1Ready = 1u,
+    kWaitW2Ready = 2u,
+    kWaitW1AndW2 = 3u,
+    kWaitXReady = 4u,
+    kWaitTailDrain = 5u,
 };
 
 struct alignas(32) GmmTraceEvent {
@@ -220,6 +233,14 @@ public:
         if (!pending_fix_.active) return false;
         pending_fix_.done_sig = done_tiles_ptr;
         return true;
+    }
+
+    __aicore__ inline uint64_t trace_now() const { return trace_.now(); }
+
+    __aicore__ inline void trace_record_raw(
+        uint64_t t0, uint64_t t1, uint32_t kind, uint32_t slot, uint32_t n_tile, uint32_t expert
+    ) {
+        trace_.record(t0, t1, static_cast<GmmTraceKind>(kind), slot, n_tile, expert);
     }
 
     __aicore__ inline void finish() {
@@ -576,6 +597,22 @@ struct GmmExecutorDeferredDone<AicTileExecutor<kEnableTrace>, void> {
         AicTileExecutor<kEnableTrace>& exec, __gm__ uint32_t* done_tiles_ptr
     ) {
         return exec.try_attach_deferred_done_atomic(done_tiles_ptr);
+    }
+};
+
+template <bool kEnableTrace>
+struct GmmExecutorTraceHook<AicTileExecutor<kEnableTrace>, void> {
+    static constexpr bool kEnabled = kEnableTrace;
+    __aicore__ static inline uint64_t now(const AicTileExecutor<kEnableTrace>& exec) {
+        return exec.trace_now();
+    }
+    __aicore__ static inline void record(
+        AicTileExecutor<kEnableTrace>& exec, uint64_t t0, uint64_t t1,
+        uint32_t kind, uint32_t slot, uint32_t n_tile, uint32_t expert
+    ) {
+        if constexpr (kEnableTrace) {
+            exec.trace_record_raw(t0, t1, kind, slot, n_tile, expert);
+        }
     }
 };
 

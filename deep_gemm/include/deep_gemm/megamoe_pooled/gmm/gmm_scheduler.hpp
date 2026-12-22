@@ -542,7 +542,8 @@ public:
         return progressed;
     }
 
-    __aicore__ bool advance_weight_pools() {
+    template <typename OnWeightEvt>
+    __aicore__ bool advance_weight_pools_traced(OnWeightEvt&& on_evt) {
         bool progressed = false;
         for (uint32_t layer = 0u; layer < 2u; ++layer) {
             const auto& ready_reg = (layer == 0u) ? cfg.regions.w1_ready : cfg.regions.w2_ready;
@@ -562,6 +563,7 @@ public:
                         }
                         MemOps::barrier_ddr();
                         hdr->slot_ready_seen[layer][slot] = 1u;
+                        on_evt(layer == 0u ? 8u : 9u, slot, round, e);
                         progressed = true;
                     }
 
@@ -572,6 +574,7 @@ public:
 
                     MemOps::barrier_ddr();
                     MemOps::store32(signal_ptr(cfg.workspace_base, free_reg, slot), round);
+                    on_evt(layer == 0u ? 10u : 11u, slot, round, e);
                     hdr->cur_expert[layer][slot] = e + kWeightPoolSlots;
                     hdr->slot_ready_seen[layer][slot] = 0u;
                     progressed = true;
@@ -579,6 +582,10 @@ public:
             }
         }
         return progressed;
+    }
+
+    __aicore__ bool advance_weight_pools() {
+        return advance_weight_pools_traced([](uint32_t, uint32_t, uint32_t, uint32_t) __aicore__ {});
     }
 
     __aicore__ bool is_weight_ready_for_block(uint32_t layer_idx, uint32_t expert) const {
@@ -700,8 +707,11 @@ public:
             }
         }
 
-        // Priority 2: Routed GMM2
-        if (hdr->ready_gmm2_count != 0u) {
+        const bool gmm1_first = (cfg.reserved & 32u) != 0u;
+        const bool w0_gmm2_only = (cfg.reserved & 8u) != 0u;
+
+        auto stage_routed_gmm2 = [&]() __aicore__ {
+            if (hdr->ready_gmm2_count == 0u) return;
             for (uint32_t s = 0u; s < B; ++s) {
                 auto& bt = blocks[s];
                 if (bt.kind != static_cast<uint32_t>(BlockKind::kRouted)) continue;
@@ -719,17 +729,25 @@ public:
                     }
                 }
             }
-        }
+        };
 
-        // Priority 3: Routed GMM1
-        if (hdr->ready_gmm1_count != 0u) {
+        auto stage_routed_gmm1 = [&]() __aicore__ {
+            if (hdr->ready_gmm1_count == 0u) return;
             for (uint32_t s = 0u; s < B; ++s) {
                 auto& bt = blocks[s];
                 if (bt.kind != static_cast<uint32_t>(BlockKind::kRouted)) continue;
                 if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1)) continue;
                 if (!is_weight_ready_for_block(0u, bt.expert)) continue;
-                if (!stage_block_job(s, 1u, A_routed, true)) break;
+                if (!stage_block_job(s, 1u, A_routed, !w0_gmm2_only)) break;
             }
+        };
+
+        if (gmm1_first) {
+            stage_routed_gmm1();
+            stage_routed_gmm2();
+        } else {
+            stage_routed_gmm2();
+            stage_routed_gmm1();
         }
 
         if (hdr->job_tail_shadow != start_tail) {
@@ -749,7 +767,8 @@ public:
         return true;
     }
 
-    __aicore__ bool step(bool& out_progressed, bool force_full_abort_scan = false) {
+    template <typename OnWeightEvt>
+    __aicore__ bool step_traced(bool& out_progressed, bool force_full_abort_scan, OnWeightEvt&& on_evt) {
         if (hdr->initialized == 0u) init();
         ++hdr->step_iter;
         bool progressed = retire_completed_jobs();
@@ -762,7 +781,7 @@ public:
             out_progressed = true;
             return MemOps::load32(&hdr->aborted_workers.value) + 1u >= hdr->num_workers;
         }
-        if (advance_weight_pools()) progressed = true;
+        if (advance_weight_pools_traced(on_evt)) progressed = true;
         if (hdr->aborted != 0u) {
             out_progressed = true;
             return MemOps::load32(&hdr->aborted_workers.value) + 1u >= hdr->num_workers;
@@ -782,6 +801,11 @@ public:
         return false;
     }
 
+    __aicore__ bool step(bool& out_progressed, bool force_full_abort_scan = false) {
+        return step_traced(out_progressed, force_full_abort_scan,
+                           [](uint32_t, uint32_t, uint32_t, uint32_t) __aicore__ {});
+    }
+
     __aicore__ bool step() {
         bool ignored = false;
         return step(ignored, true);
@@ -795,6 +819,14 @@ struct GmmExecutorDeferredDone {
     __aicore__ static inline bool try_attach_atomic(TileExecutor&, __gm__ uint32_t*) {
         return false;
     }
+};
+
+// Trait hook for optional compile-time scheduler & idle-cause tracing (zero cost when disabled).
+template <typename TileExecutor, typename = void>
+struct GmmExecutorTraceHook {
+    static constexpr bool kEnabled = false;
+    __aicore__ static inline uint64_t now(const TileExecutor&) { return 0ull; }
+    __aicore__ static inline void record(TileExecutor&, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
 };
 
 // -----------------------------------------------------------------------------
@@ -895,26 +927,44 @@ __aicore__ inline void run_gmm_worker(
         };
 
         // Pass 0: Home Locality Domain — eagerly advance dom_scan_head past exhausted jobs (O(1) amortized,
-        // zero integer modulo), then probe from a 4-way staggered cursor to prevent atomic stampede.
-        if (!is_w0_multi) {
-            while (dom_scan_head < known_tail) {
-                auto* job = &hdr->jobs[dom_scan_head & kGmmJobRingMask];
-                __gm__ uint32_t* cp = (my_dom == 0u) ? &job->claim_dom0.value : &job->claim_dom1.value;
-                if (MemOps::load32(cp) < kGmmClaimDoneSentinel) break;
-                ++dom_scan_head;
-            }
-        }
-        const uint32_t avail_home = known_tail - dom_scan_head;
-        if (avail_home > 0u) {
-            const uint32_t stagger = (avail_home >= 4u) ? (worker_id & 3u) : 0u;
-            uint32_t seq = dom_scan_head + stagger;
-            for (uint32_t off = 0u; off < avail_home; ++off) {
-                if (try_job_dom(seq, my_dom)) return true;
-                if (++seq == known_tail) seq = dom_scan_head;
-            }
+        // zero integer modulo), refresh job_tail if caught up so prefetch never false-misses on stale tail,
+        // then probe from a 4-way staggered cursor to prevent atomic stampede.
+        auto advance_and_refresh_home = [&]() __aicore__ {
             if (!is_w0_multi) {
-                dom_scan_head = known_tail;
+                while (dom_scan_head < known_tail) {
+                    auto* job = &hdr->jobs[dom_scan_head & kGmmJobRingMask];
+                    __gm__ uint32_t* cp = (my_dom == 0u) ? &job->claim_dom0.value : &job->claim_dom1.value;
+                    if (MemOps::load32(cp) < kGmmClaimDoneSentinel) break;
+                    ++dom_scan_head;
+                }
             }
+            if (dom_scan_head >= known_tail) {
+                const uint32_t t_now = MemOps::load32(&hdr->job_tail.value);
+                if (t_now != known_tail) {
+                    MemOps::barrier_ddr();
+                    known_tail = t_now;
+                }
+            }
+        };
+
+        advance_and_refresh_home();
+        for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
+            const uint32_t avail_home = known_tail - dom_scan_head;
+            if (avail_home > 0u) {
+                const uint32_t stagger = (avail_home >= 4u) ? (worker_id & 3u) : 0u;
+                uint32_t seq = dom_scan_head + stagger;
+                for (uint32_t off = 0u; off < avail_home; ++off) {
+                    if (try_job_dom(seq, my_dom)) return true;
+                    if (++seq == known_tail) seq = dom_scan_head;
+                }
+                if (!is_w0_multi) {
+                    dom_scan_head = known_tail;
+                }
+            }
+            const uint32_t t_now = MemOps::load32(&hdr->job_tail.value);
+            if (t_now == known_tail) break;
+            MemOps::barrier_ddr();
+            known_tail = t_now;
         }
 
         // Pass 1: Cross-domain work stealing when home domain has no remaining tiles
@@ -961,7 +1011,14 @@ __aicore__ inline void run_gmm_worker(
         while (true) {
             bool progressed = false;
             const bool force_abort = (idle_spins != 0u && ((idle_spins & 7u) == 1u));
-            const bool done = dispatcher.step(progressed, force_abort);
+            const bool done = dispatcher.step_traced(
+                progressed, force_abort,
+                [&](uint32_t kind, uint32_t slot, uint32_t round, uint32_t expert) __aicore__ {
+                    if constexpr (GmmExecutorTraceHook<TileExecutor>::kEnabled) {
+                        const uint64_t t = GmmExecutorTraceHook<TileExecutor>::now(executor);
+                        GmmExecutorTraceHook<TileExecutor>::record(executor, t, t + 150u, kind, slot, round, expert);
+                    }
+                });
             if (done) break;
             if (hdr->aborted != 0u) {
                 executor.flush_pending();
@@ -971,8 +1028,9 @@ __aicore__ inline void run_gmm_worker(
             }
 
             // Worker 0 executes tiles alongside peers whenever >= 2 jobs are active (or ng == 1),
-            // stepping back during single-job tail so WFree/GDone/GEnd publish with zero delay.
-            const bool can_work = (ng == 1u) || (hdr->active_jobs >= 2u);
+            // unless cfg.reserved bit 2 (4) dedicates worker 0 purely to scheduling.
+            const bool w0_dedicated = (cfg.reserved & 4u) != 0u;
+            const bool can_work = (ng == 1u) || (!w0_dedicated && hdr->active_jobs >= 2u);
             GmmTask task{};
             uint32_t job_idx = 0u;
             if (can_work && try_claim_tile(task, job_idx, ng > 1u)) {
@@ -1013,6 +1071,23 @@ __aicore__ inline void run_gmm_worker(
     bool have_prefetched = false;
     GmmTask cur_task{};
     uint32_t cur_job_idx = 0u;
+    uint64_t idle_t0 = 0u;
+    uint32_t idle_cause = 0u;
+    uint32_t idle_backlog = 0u;
+    bool seen_first_tile = false;
+
+    auto classify_idle_cause = [&](uint32_t& out_backlog) __aicore__ -> uint32_t {
+        const uint32_t rg1 = MemOps::load32(&hdr->ready_gmm1_count);
+        const uint32_t rg2 = MemOps::load32(&hdr->ready_gmm2_count);
+        const uint32_t wx = MemOps::load32(&hdr->wait_x_count);
+        const uint32_t de = MemOps::load32(&hdr->d_end_seen);
+        out_backlog = (rg1 & 0xffu) | ((rg2 & 0xffu) << 8u);
+        if (rg1 > 0u && rg2 > 0u) return 3u;  // kWaitW1AndW2
+        if (rg1 > 0u) return 1u;              // kWaitW1Ready
+        if (rg2 > 0u) return 2u;              // kWaitW2Ready
+        if (wx > 0u || de == 0u) return 4u;   // kWaitXReady
+        return 5u;                            // kWaitTailDrain
+    };
 
     while (true) {
         if (MemOps::load32(&hdr->pool_shutdown.value) == 2u) break;
@@ -1020,6 +1095,12 @@ __aicore__ inline void run_gmm_worker(
             if (!try_claim_tile(cur_task, cur_job_idx, false)) {
                 executor.flush_pending();
                 sync_cursor(true);
+                if constexpr (GmmExecutorTraceHook<TileExecutor>::kEnabled) {
+                    if (seen_first_tile && idle_t0 == 0u) {
+                        idle_t0 = GmmExecutorTraceHook<TileExecutor>::now(executor);
+                        idle_cause = classify_idle_cause(idle_backlog);
+                    }
+                }
                 const uint32_t shut = MemOps::load32(&hdr->pool_shutdown.value);
                 if (shut != 0u) {
                     // Drain any last-published job before exiting
@@ -1032,6 +1113,17 @@ __aicore__ inline void run_gmm_worker(
             } else {
                 have_prefetched = true;
             }
+        }
+        if constexpr (GmmExecutorTraceHook<TileExecutor>::kEnabled) {
+            if (idle_t0 != 0u) {
+                const uint64_t idle_t1 = GmmExecutorTraceHook<TileExecutor>::now(executor);
+                if (idle_t1 >= idle_t0 + 500u) {
+                    GmmExecutorTraceHook<TileExecutor>::record(
+                        executor, idle_t0, idle_t1, 12u, idle_cause, idle_backlog, cur_task.expert);
+                }
+                idle_t0 = 0u;
+            }
+            seen_first_tile = true;
         }
 
         const GmmTask task = cur_task;

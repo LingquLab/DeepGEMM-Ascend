@@ -93,7 +93,10 @@ def intervals(group, senders, token_probe, world=16):
             yield "reduce.ready_to_prefetch", first - last
             yield "reduce.ready_to_emit", w["reduce_emit"] - last
             yield "reduce.ready_to_done", done - last
-            yield "reduce.all_ready_to_done", max(x["ticks"][6] for x in record["workers"]) - last
+            yield "reduce.all_ready_to_done", max(x["ticks"][6] for x in record["workers"] if x["ticks"][6]) - last
+            collab_done = [x["ticks"][6] for x in record["workers"][1:senders] if x["ticks"][6]]
+            if collab_done:
+                yield "reduce.collab_ready_to_done", max(collab_done) - last
             yield "reduce.active_per_token", (done - first) / w["reduce_tokens"]
             if token_probe:
                 yield "reduce.prefetch_to_input_done", w["input_done"] - first

@@ -49,14 +49,46 @@ __aicore__ inline Groups groups(uint32_t n) {
     return s > 0u && s < n ? Groups{s, n - s} : Groups{};
 }
 
-// Collaborative Reduce: dedicated Reduce workers own slots [0, g.reduce) and
-// start immediately on RankReady; Send workers own slots [g.reduce, n) and
-// join Reduce once NotifyDone drains their Send UB/queues.
-__aicore__ inline uint32_t reduce_workers(uint32_t n) { return n; }
+struct ReduceRange {
+    uint32_t begin, end, stride;
+    __aicore__ uint32_t count() const {
+        return begin < end ? 1u + (end - 1u - begin) / stride : 0u;
+    }
+};
+
+// Collaborative Reduce (Stage 2-fix): S0 (id == 0 when n > 1) stays dedicated
+// to Send/Finish coordination so advance_finish() never waits on Reduce.
+// Dedicated Reduce workers [g.send, n) own slots [0, g.reduce) and take ~2x
+// weight (strided over [0, split)) with pre-planning while waiting for
+// RankReady. Non-S0 Send workers [1, g.send) own slots [g.reduce, n - 1) and
+// take contiguous slices of [split, num_tokens) so their expect_mask and
+// return_map metadata can be batch-loaded into UB before pipelined Reduce.
+__aicore__ inline uint32_t reduce_workers(uint32_t n) { return n <= 1u ? 1u : n - 1u; }
 __aicore__ inline uint32_t reduce_slot(uint32_t id, uint32_t n) {
-    if (n == 1u) return 0u;
+    if (n <= 1u) return 0u;
+    if (id == 0u) return kNone;
     const auto g = groups(n);
-    return id >= g.send ? id - g.send : g.reduce + id;
+    return id >= g.send ? id - g.send : g.reduce + (id - 1u);
+}
+__aicore__ inline ReduceRange reduce_range(uint32_t id, uint32_t n, uint32_t num_tokens) {
+    if (!num_tokens) return {0u, 0u, 1u};
+    if (n <= 1u) return {0u, num_tokens, 1u};
+    if (id == 0u) return {num_tokens, num_tokens, 1u};
+    const auto g = groups(n);
+    const uint32_t collab = g.send - 1u;
+    const uint32_t weight_ded = 2u * g.reduce;
+    const uint32_t weight_all = weight_ded + collab;
+    const uint32_t split = (!collab || num_tokens <= g.reduce) ? num_tokens :
+        static_cast<uint32_t>((uint64_t{num_tokens} * weight_ded + (weight_all - 1u)) / weight_all);
+    if (id >= g.send) {
+        const uint32_t slot = id - g.send;
+        return {slot, split, g.reduce};
+    }
+    const uint32_t rem = num_tokens - split;
+    const uint32_t c_id = id - 1u;
+    const uint32_t q = rem / collab, r = rem % collab;
+    const uint32_t begin = split + c_id * q + (c_id < r ? c_id : r);
+    return {begin, begin + q + (c_id < r ? 1u : 0u), 1u};
 }
 
 struct Segment { uint32_t begin, end; };

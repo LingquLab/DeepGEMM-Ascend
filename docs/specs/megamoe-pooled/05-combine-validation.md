@@ -2518,3 +2518,18 @@ Stage 6（`f613432`）一举打穿 400 μs 门槛：**`plain` P50 达到 `396.84
 | **Stage 7** | **`ccf6126`** | **377.389 / 376.155 / 0.965** | **383.866** | **280.83 / 21.59 / 29.41** | **59.64 / 1.73** | **379.76 / 277.28 (`0.7305`) / 72.00 (`0.190`) / `0.012`** |
 
 Stage 7（`ccf6126`）再降 **-19.46 us（-4.90%）** 突破 380 μs：**`plain` P50 达 `377.389 us`**（Min `376.155 us`，Stddev `0.965 us`，较基线 `832.479 us` 累计加速 **2.21× / -54.67%**，单卡总发送有效带宽 **`166.71 GB/s`** / 32 卡 **`5.33 TB/s`**），`full` P50 达 **`383.866 us`**；`detail.stop_poll_us` 暴降 `-59.4%`、`progress.reduce_stop_us` 暴降 `-83.5%`、`stage.reduce_active_us` 降至 `59.64 us`、`diagnostics.urma_send_us` 再降至 `21.59 us`，`aiv_scalar_ratio` 跌至 `73.05%`。详见 [Stage 7 实测报告](../../testing/results/combine-ep32-bs1024-e6-stage7-20261222/ep32-bs1024-e6-stage7-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-stage7-20261222/ep32-bs1024-e6-stage7-selected-evidence.json)。
+
+### EP32 / BS1024 / TopK6 / 6 local experts Stage 8（`a323f76` Dual-QP + FullMesh 7×1 与 `dea0144` defer MTE + 单门铃批 + 2-block ramp-up，8+8）实测: PASS，新纪录 376.1 μs (2026-12-22)
+
+同集群 4 机 32 张 Ascend950DT（CANN `9.2.2`，TileXR SDK `tilexr-sdk-2018be38c187`）上固定 `8+8`（`COMBINE_SEND_WORKERS=0`），先修复 `a323f76` 的 3 处编译/校验问题（`transport.hpp` `__simt_callee__`、`combine_distributed_host.cpp` `TileXRUDMARegionDesc`、`config.hpp` FullMesh 跨地址空间校验，均已正式合入 `dea0144`），系统实测 `a323f76`（Stage 8A `auto+iu0`、Stage 8B `auto+iu2`）与 `dea0144`（`split+iu0`、`auto+iu0`、`auto+iu2`）共 5 组构型的 `plain`（10/20）与 `full`（3/10，含 `PipeUtilization` 与 52 项拆解），全部 32 rank 通过且 0 外部干扰：
+
+| 阶段 | Commit / 构型 | `plain` P50 / Min / Stddev (us) | `full` P50 (us) | `full` `send_data` / `slot_scan` / `queue_svc` | `doorbells` / `cq_poll` | node0 8卡 `scalar` / `vec` / `mte3` (`full`, us) |
+|---|---|---:|---:|---|---:|---|
+| Stage 7 | `ccf6126` (`split + iu0`) | 377.389 / 376.155 / 0.965 | 383.866 | 280.83 / 81.75 / 37.22 | 9 / 100 | 277.28 (`0.7305`) / 72.00 / 52.05 |
+| Stage 8A | `a323f76` (`auto + iu0`) | 385.688 / 383.080 / 2.741 | 394.771 | 285.42 / 89.38 / 50.43 | 14 / 124 | 284.57 (`0.728`) / 69.87 / 52.02 |
+| Stage 8B | `a323f76` (`auto + iu2`) | 404.962 / 401.668 / 3.373 | 414.558 | 304.01 / 70.22 / 66.71 | 19 / 161 | 312.33 (`0.761`) / 83.73 / **17.84** |
+| **Stage 8B-opt** | **`dea0144` (`split + iu0`)** | **376.054 / 373.362 / 1.686** | **384.666** | **274.55 / 24.16 / 29.42** | **5 / 69** | **270.25 (`0.7095`)** / 71.34 / 50.13 |
+| Stage 8B-opt | `dea0144` (`auto + iu0`) | 378.152 / 376.416 / **0.967** | 386.219 | 276.80 / 24.98 / 43.45 | 10 / 115 | 273.84 (`0.715`) / 70.62 / 49.95 |
+| Stage 8B-opt | `dea0144` (`auto + iu2`) | 389.938 / 387.283 / 1.419 | 397.273 | 287.09 / 51.63 / 67.25 | 15 / 178 | 298.44 (`0.757`) / 87.43 / **16.68** |
+
+`dea0144` 的 defer MTE + 单门铃批 + 2-block SIMT ramp-up 在所有构型上全部显著提速（`auto+iu0` `-7.54 us`、`auto+iu2` `-15.02 us`、`split+iu0` `-1.34 us` 刷新历史最佳 **`376.054 us`** / Min **`373.362 us`**，累计加速 **2.21× / -54.83%**，`stage.send_data_us` 首破 275 us 至 **`274.55 us`**，`data_doorbells` 压至 **5** 次，`aiv_scalar_ratio` 降至 **`70.95%`**）。对比确认：8-QP `split` 优于 16-QP Dual-QP（快 `2.10 us`），延后同机 MTE（`--intra-urma 0`）显著优于 FullMesh 7×1（快 `11.79 us`）。详见 [Stage 8 实测报告](../../testing/results/combine-ep32-bs1024-e6-stage8-20261222/ep32-bs1024-e6-stage8-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-stage8-20261222/ep32-bs1024-e6-stage8-selected-evidence.json)。

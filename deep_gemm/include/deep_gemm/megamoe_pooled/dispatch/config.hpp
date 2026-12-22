@@ -149,10 +149,10 @@ struct DispatchTileXRChannel {
 };
 static_assert(sizeof(DispatchTileXRChannel) == 48u);
 
-// Each peer sends earlier weight rounds first. Stagger sources within each
-// complete round (L=6: 012|345, 120|453, 201|534). Keep a short tail in order.
-DG_DISPATCH_SIMT_CALLEE constexpr uint32_t expert_send_shift(uint32_t src_rank, uint32_t L) {
-    return L < kWeightPoolSlots ? 0u : src_rank % kWeightPoolSlots;
+// Send local experts in strict ascending order (0, 1, 2, ..., L-1) across all peers so
+// lower experts (e.g. e=0, e=1 on EP64 BS1024) complete in Batch 0 without stalling GMM.
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t expert_send_shift(uint32_t /*src_rank*/, uint32_t /*L*/) {
+    return 0u;
 }
 DG_DISPATCH_SIMT_CALLEE constexpr uint32_t send_pos_to_expert(uint32_t pos, uint32_t shift, uint32_t L) {
     constexpr auto width = kWeightPoolSlots;

@@ -275,6 +275,14 @@ struct HostIO {
         HostMemOps::store32(&slot->ready_epoch, epoch);
     }
 
+    bool acquire_expert_block_count(uint32_t e_local, uint32_t epoch, uint32_t& out_blocks) const {
+        auto* slot = expert_count_slot_ptr(run.workspace_base, run.regions, e_local);
+        if (HostMemOps::load32(&slot->ready_epoch) != epoch) return false;
+        HostMemOps::barrier_ddr();
+        out_blocks = HostMemOps::load32(&slot->count);
+        return true;
+    }
+
     void store_expert_recv_stat(uint32_t src, uint32_t e_local, uint32_t cnt) {
         const uint64_t flat = static_cast<uint64_t>(src) * run.shape.local_experts() + e_local;
         auto* p = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(run.expert_recv_stats));
@@ -2638,16 +2646,14 @@ void test_mte_send_cursor() {
 }
 
 void test_weight_round_send_order() {
-    constexpr uint32_t order[3][6] = {{0, 1, 2, 3, 4, 5}, {1, 2, 0, 4, 5, 3}, {2, 0, 1, 5, 3, 4}};
     for (uint32_t src = 0; src < 64; ++src) {
         for (uint32_t L = 1; L <= kFastWqeMaxLocalExperts; ++L) {
             const auto shift = expert_send_shift(src, L);
+            CHECK(shift == 0u);
             for (uint32_t pos = 0; pos < L; ++pos) {
                 const auto e = send_pos_to_expert(pos, shift, L);
-                CHECK(e < L && e / 3 == pos / 3);
+                CHECK(e == pos && e < L && e / 3 == pos / 3);
                 CHECK(expert_to_send_pos(e, shift, L) == pos);
-                if (L == 6) CHECK(e == order[src % 3][pos]);
-                if (pos >= L - L % 3) CHECK(e == pos);
             }
         }
     }

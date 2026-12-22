@@ -52,22 +52,13 @@ __aicore__ inline Groups groups(uint32_t n) {
 struct Segment { uint32_t begin, end; };
 __aicore__ inline Segment partition(uint32_t valid, uint32_t b, uint32_t id, uint32_t n) {
     const uint32_t q = valid / n, rem = valid % n;
-    const uint32_t first = rem ? b % n : 0u;
+    // Rotate starting worker every block even when valid % n == 0 so
+    // contiguous 16-row segments balance MTE and URMA rows across all Send
+    // workers on EP32/EP64 while keeping prepare_rows() compact (320 B/block).
+    const uint32_t first = b % n;
     const uint32_t i = (id + n - first) % n;
     const uint32_t begin = i * q + (i < rem ? i : rem);
     return {begin, begin + q + (i < rem ? 1u : 0u)};
-}
-
-// Strided per-block row partition balances same-node MTE and cross-node URMA
-// rows evenly across all Send workers and QPs on EP32/EP64 and grouped routes.
-struct RowSlice { uint32_t begin, end, stride; };
-__aicore__ inline RowSlice row_partition(uint32_t valid, uint32_t b, uint32_t id, uint32_t n) {
-    const uint32_t rem = valid % n;
-    const uint32_t first = rem ? b % n : 0u;
-    const uint32_t i = (id + n - first) % n;
-    if (i >= valid) return {valid, valid, n};
-    const uint32_t last = i + ((valid - 1u - i) / n) * n;
-    return {i, last + 1u, n};
 }
 
 // Reserved for compatibility with workspace images prepared before S1.

@@ -119,6 +119,8 @@ struct IO {
         if (i < uint64_t{run.shape.num_block_slots} * g.send) ++send_done_reads;
         return load(run.regions.c_private_progress, i);
     }
+    void release_barrier() const {}
+    void private_store_relaxed(uint64_t i, uint32_t value) { private_store(i, value); }
     void private_store(uint64_t i, uint32_t value) {
         REQUIRE(mte.idle());
         store(run.regions.c_private_progress, i, value);
@@ -525,31 +527,29 @@ bool IO::reduce(uint32_t t, const uint32_t* ids, uint32_t count) {
 static void test_partition_and_capacity() {
     for (uint32_t n : {1u, 3u, 8u}) for (uint32_t b = 0; b < 17; ++b)
         for (uint32_t valid : {1u, 3u, 13u, 127u, 128u}) {
-            uint32_t visits[128]{}, strided_visits[128]{};
+            uint32_t visits[128]{};
             for (uint32_t i = 0; i < n; ++i) {
                 const auto part = c::partition(valid, b, i, n);
                 for (uint32_t m = part.begin; m < part.end; ++m) ++visits[m];
-                const auto slice = c::row_partition(valid, b, i, n);
-                REQUIRE(slice.end <= valid && slice.stride == n);
-                for (uint32_t m = slice.begin; m < slice.end; m += slice.stride) ++strided_visits[m];
             }
-            for (uint32_t m = 0; m < 128; ++m) {
-                REQUIRE(visits[m] == (m < valid ? 1u : 0u));
-                REQUIRE(strided_visits[m] == (m < valid ? 1u : 0u));
-            }
+            for (uint32_t m = 0; m < 128; ++m) REQUIRE(visits[m] == (m < valid ? 1u : 0u));
         }
-    // Verify EP32 8-sender strided load balance across every local_rank (0..7).
+    // Verify EP32 8-sender block-rotating contiguous partition balances URMA
+    // and MTE rows across all 48 blocks for every local_rank (0..7).
     for (uint32_t rank : {0u, 3u, 7u, 16u, 24u, 31u}) {
         const uint32_t node = rank / 8u;
         for (uint32_t id = 0; id < 8u; ++id) {
-            const auto slice = c::row_partition(128u, 0u, id, 8u);
             uint32_t urma = 0, local = 0;
-            for (uint32_t m = slice.begin; m < slice.end; m += slice.stride) {
-                const uint32_t src = (rank + 32u - (m % 32u)) % 32u;
-                if (src / 8u == node) ++local;
-                else ++urma;
+            for (uint32_t b = 0; b < 48u; ++b) {
+                const auto seg = c::partition(128u, b, id, 8u);
+                REQUIRE(seg.end - seg.begin == 16u);
+                for (uint32_t m = seg.begin; m < seg.end; ++m) {
+                    const uint32_t src = (rank + 32u - (m % 32u)) % 32u;
+                    if (src / 8u == node) ++local;
+                    else ++urma;
+                }
             }
-            REQUIRE(urma == 12u && local == 4u);
+            REQUIRE(urma == 576u && local == 192u);
         }
     }
     ShapeConfig s{1, 0, 1, 2, 1, 1, 32, 5120, 2304, 1, 0};
@@ -649,8 +649,7 @@ static void test_mixed_mte_and_exit_paths() {
     urma.finish(); urma.verify();
     REQUIRE(urma.ranks[1]->adapters[0]->issued && !urma.ranks[1]->adapters[0]->mte_ops.finishes);
 
-    // P1: URMA-first 2-pass transfer, ramp-up first doorbell, backpressure
-    // resume reloading earlier MTE rows, and URMA-first Ready notification.
+    // Stage 1: single-pass ramp-up first doorbell and URMA-first Ready notification.
     {
         World opt(4, 16, 1, 0, 1, 2, false, false, 5120);
         opt.peer_mte = true;
@@ -666,19 +665,10 @@ static void test_mixed_mte_and_exit_paths() {
             rank->adapters[0]->urma_first = true;
             rank->adapters[0]->queue_capacity = 32;
         }
-        // Stall mid-URMA pass on rank 0 so pass 1 must reload row 0 (MTE).
         auto& r0 = *opt.ranks[0]->adapters[0];
         r0.backpressure_at = 2;
         r0.stall_peer = 3;
         opt.finish(); opt.verify();
-        // Every block sends all URMA rows (1) before any MTE rows (0).
-        bool seen_mte = false;
-        uint32_t urma_rows = 0, mte_rows = 0;
-        for (uint32_t kind : r0.send_order) {
-            if (!kind) { seen_mte = true; ++mte_rows; }
-            else { REQUIRE(!seen_mte); ++urma_rows; }
-        }
-        REQUIRE(urma_rows >= c::kFirstWqeBatch && mte_rows > 0u);
         REQUIRE(r0.data_flushes >= 1u);
         // Remote URMA Ready notifications precede local MTE/self Ready.
         bool seen_local_notify = false;
@@ -778,7 +768,7 @@ static void test_rotating_probes_and_retirement(bool fast_cq) {
     rank.shared.assign(rows.size(), false);
     auto& io = *rank.adapters[0];
     auto& engine = *rank.engines[0];
-    io.queue_capacity = 32;
+    io.queue_capacity = 80;
     io.fast_cq = fast_cq;
     world.hold_gdone = 1;
     for (uint32_t step = 0; step < 2 * slots; ++step) world.progress();
@@ -794,7 +784,8 @@ static void test_rotating_probes_and_retirement(bool fast_cq) {
         REQUIRE(io.retired == slots && io.peak_pending == c::kPollEveryBlocks);
         REQUIRE(io.data_polls == slots / c::kPollEveryBlocks);
     } else {
-        REQUIRE(io.issued == c::kPendingBlocks && io.peak_pending == c::kPendingBlocks);
+        const uint32_t expected_pending = std::min(slots, c::kPendingBlocks);
+        REQUIRE(io.issued == expected_pending && io.peak_pending == expected_pending);
         REQUIRE(!io.retired);
         for (unsigned s = 0; s < slots; ++s)
             REQUIRE(!io.private_load(s) && !io.load(rank.run.regions.block_free, s));

@@ -550,14 +550,14 @@ void execute(Runtime& runtime, const t::Options& options) {
             uint32_t send_rows = 0;
             if (sender) for (uint32_t block = 0; block < snapshot.nblocks; ++block) {
                 const auto* desc = p::block_desc_ptr(snapshot.host_base() + snapshot.run.regions.block_desc.offset, block);
-                const auto slice = c::row_partition(desc->valid, desc->b, worker, group.send);
-                for (uint32_t row = slice.begin; row < slice.end; row += slice.stride) {
-                    ++send_rows;
+                const auto segment = c::partition(desc->valid, desc->b, worker, group.send);
+                send_rows += segment.end - segment.begin;
 #ifdef DEEP_GEMM_COMBINE_D7
+                for (uint32_t row = segment.begin; row < segment.end; ++row) {
                     const auto* r = p::row_desc_ptr(snapshot.host_base(), snapshot.run.regions, block, row);
                     expected_wqes += r->src_rank / t::kLocalRanks != options.node_rank;
-#endif
                 }
+#endif
             }
             const uint32_t local = options.aivs == 1 ? 0 : worker - group.send;
             const uint32_t reduce_tokens = reducer && local < options.tokens ?

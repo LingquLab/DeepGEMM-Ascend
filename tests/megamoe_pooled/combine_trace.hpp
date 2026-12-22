@@ -477,6 +477,10 @@ struct Observer : c::DeviceIO<Out, RMS> {
         if (result) ++reduce_tokens;
         return result;
     }
+    __aicore__ void private_store_relaxed(uint64_t index, uint32_t value) {
+        Base::private_store_relaxed(index, value);
+        if (index < Base::p.data_done) metrics[last_ack_tick] = now();
+    }
     __aicore__ void private_store(uint64_t index, uint32_t value) {
         Base::private_store(index, value);
         if (index < Base::p.data_done) metrics[last_ack_tick] = now();

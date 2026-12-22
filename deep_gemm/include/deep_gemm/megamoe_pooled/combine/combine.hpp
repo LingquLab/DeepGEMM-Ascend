@@ -70,6 +70,10 @@ struct DeviceIO {
         return load_relaxed(run.regions.c_private_progress, index);
     }
     __aicore__ uint32_t private_load(uint64_t index) const { return load(run.regions.c_private_progress, index); }
+    __aicore__ void release_barrier() const { DeviceMemOps::barrier_ddr(); }
+    __aicore__ void private_store_relaxed(uint64_t index, uint32_t value) {
+        DeviceMemOps::store32(signal_ptr(run.workspace_base, run.regions.c_private_progress, index), value);
+    }
     __aicore__ void private_store(uint64_t index, uint32_t value) { store(run.regions.c_private_progress, index, value); }
     __aicore__ uint32_t nblocks() const { return load(run.regions.nblocks); }
     __aicore__ bool stopped(StopSite = StopSite::step) const { return stop.full(); }

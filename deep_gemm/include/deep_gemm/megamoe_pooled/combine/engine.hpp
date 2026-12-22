@@ -11,18 +11,18 @@ inline constexpr uint32_t kReduceTokensPerStep = 32u;
 inline constexpr uint32_t kReduceLocalStopInterval = 8u;
 inline constexpr uint32_t kPlansPerPoll = 4u;
 inline constexpr uint32_t kSingleAivTokensPerStep = 4u;
-inline constexpr uint32_t kPendingBlocks = 16u;
+inline constexpr uint32_t kPendingBlocks = 64u;
 inline constexpr uint32_t kLookahead = 4u;
-inline constexpr uint32_t kPollEveryBlocks = 8u;
+inline constexpr uint32_t kPollEveryBlocks = 4u;
 inline constexpr uint32_t kFirstWqeBatch = 8u;
 inline constexpr uint32_t kNotifyBurst = 4u;
 enum class DrainReason { window, wait, pressure, abort, tail };
 enum class StopSite { step, segment, ack, free_slot, notify, reduce, finish };
 
 struct CombinePushState {
-    uint32_t block, first, next, end, stride, kind;
+    uint32_t block, next, end, kind;
     uint64_t completion;
-    bool active, mte_pass, has_mte;
+    bool active;
 };
 
 struct PendingCompletion {
@@ -169,14 +169,15 @@ struct Engine {
     }
 
     // Retirement follows the MTE window fence and the block's data QP goal.
-    __aicore__ void write_ack(uint32_t b) {
+    __aicore__ void write_ack_relaxed(uint32_t b) {
         const uint32_t slots = io.run.shape.num_block_slots;
-        io.private_store(p.send_done(block_slot(b, slots), id, g), block_gen(b, slots));
+        io.private_store_relaxed(p.send_done(block_slot(b, slots), id, g), block_gen(b, slots));
     }
     __aicore__ bool acknowledge(uint32_t b) {
         if (io.stopped(StopSite::ack)) return false;
         rows_since_stop = 0;
-        write_ack(b);
+        io.release_barrier();
+        write_ack_relaxed(b);
         return true;
     }
 
@@ -184,8 +185,9 @@ struct Engine {
         if (!pending_count || !io.completed(pending[head].goal)) return true;
         if (io.stopped(StopSite::ack)) return false;
         rows_since_stop = 0;
+        io.release_barrier();
         while (pending_count && io.completed(pending[head].goal)) {
-            write_ack(pending[head].block);
+            write_ack_relaxed(pending[head].block);
             head = (head + 1u) % kPendingBlocks;
             --pending_count;
         }
@@ -243,10 +245,8 @@ struct Engine {
             fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, s, ready, block.b);
             return;
         }
-        const auto slice = row_partition(block.valid, block.b, id, g.send);
-        const bool single_pass = block.kind != 0u || !io.uses_urma_first();
-        push = {block.b, slice.begin, slice.begin, slice.end, slice.stride, block.kind, 0u,
-                true, single_pass, false};
+        const auto segment = partition(block.valid, block.b, id, g.send);
+        push = {block.b, segment.begin, segment.end, block.kind, 0u, true};
     }
 
     // False ends this burst on backpressure, a stop indication or an error.
@@ -254,76 +254,46 @@ struct Engine {
         const auto& shape = io.run.shape;
         auto& task = push;
         const uint32_t s = block_slot(task.block, shape.num_block_slots);
-        const bool shared = task.kind != 0u;
+        const uint32_t first_unsent = task.next;
         // Resume only the unsent suffix. CQ-only retries and empty owners must
         // not touch Row.
-        if (task.next < task.end) {
-            io.prepare_rows(s, task.next, task.end);
+        if (first_unsent < task.end) {
+            io.prepare_rows(s, first_unsent, task.end);
         }
-        for (;;) {
-            const uint32_t pass_start = task.next;
-            uint32_t pass_rows = 0;
-            while (task.next < task.end) {
-                if (rows_since_stop >= kFullStopInterval) {
-                    rows_since_stop = 0;
-                    if (io.stopped(StopSite::segment)) break;
-                } else if (pass_rows % kLocalStopInterval == 0u) {
-                    if (io.local_stopped()) break;
-                }
-                const auto row = io.row(s, task.next);
-                const bool mte_row = !shared && row.src_rank < shape.num_ranks &&
-                                     io.is_mte_peer(row.src_rank);
-                if (!task.mte_pass && mte_row) {
-                    task.has_mte = true;
-                    task.next += task.stride;
-                    ++pass_rows;
-                    continue;
-                }
-                if (task.mte_pass && task.has_mte && !mte_row) {
-                    task.next += task.stride;
-                    ++pass_rows;
-                    continue;
-                }
-                if (row.src_rank >= shape.num_ranks || row.token >= shape.num_max_tokens_per_rank ||
-                    (row.src_rank == shape.rank && row.token >= shape.num_tokens) ||
-                    (shared ? (row.src_rank != shape.rank || row.topk_pos != kNone || row.return_id != kNone) :
-                        (row.topk_pos >= shape.num_topk ||
-                         row.return_id >= uint64_t{shape.num_topk} * shape.num_max_tokens_per_rank))) {
-                    fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kReturnSlot, row.return_id,
-                         shape.num_max_tokens_per_rank, row.token);
-                    break;
-                }
-                uint64_t completion = 0;
-                if (io.send(s, task.next, row, shared, completion)) {
-                    task.next += task.stride;
-                    ++pass_rows;
-                    ++rows_since_stop;
-                    if (completion > task.completion) task.completion = completion;
-                } else break;
+        while (task.next < task.end) {
+            if (rows_since_stop >= kFullStopInterval) {
+                rows_since_stop = 0;
+                if (io.stopped(StopSite::segment)) break;
+            } else if ((task.next - first_unsent) % kLocalStopInterval == 0u) {
+                if (io.local_stopped()) break;
             }
-            if (io.transport_error())
-                fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
-            if (failed || task.next < task.end) return false;
-            if (!task.mte_pass) {
-                // Ramp-up: ring the first URMA doorbell as soon as the initial
-                // URMA pass has staged enough WQEs, before MTE copies run.
+            const auto row = io.row(s, task.next);
+            const bool shared = task.kind != 0u;
+            if (row.src_rank >= shape.num_ranks || row.token >= shape.num_max_tokens_per_rank ||
+                (row.src_rank == shape.rank && row.token >= shape.num_tokens) ||
+                (shared ? (row.src_rank != shape.rank || row.topk_pos != kNone || row.return_id != kNone) :
+                    (row.topk_pos >= shape.num_topk ||
+                     row.return_id >= uint64_t{shape.num_topk} * shape.num_max_tokens_per_rank))) {
+                fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kReturnSlot, row.return_id,
+                     shape.num_max_tokens_per_rank, row.token);
+                break;
+            }
+            uint64_t completion = 0;
+            if (io.send(s, task.next, row, shared, completion)) {
+                ++task.next;
+                ++rows_since_stop;
+                if (completion > task.completion) task.completion = completion;
+                // Ramp-up: ring the initial URMA doorbell as soon as kFirstWqeBatch
+                // WQEs are staged without adding a second pass over the block.
                 if (!first_data_flushed && io.staged_data() >= kFirstWqeBatch) {
                     io.flush_data(kFirstWqeBatch);
                     first_data_flushed = true;
                 }
-                if (task.has_mte) {
-                    task.mte_pass = true;
-                    task.next = task.first;
-                    if (pass_start > task.first && task.next < task.end) {
-                        // A prior URMA backpressure resume only loaded [pass_start, end).
-                        // Reload from task.first so pass 1 sees earlier MTE rows.
-                        io.prepare_rows(s, task.first, task.end);
-                    }
-                    continue;
-                }
-            }
-            break;
+            } else break;
         }
+        if (io.transport_error())
+            fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
+        if (failed || task.next != task.end) return false;
 
         const uint32_t b = task.block;
         // Queue even MTE-only owners while a window holds live stages.
@@ -644,8 +614,10 @@ struct Engine {
             return Progress::complete;
         }
         if (id < g.send) {
+            const bool tail_wait = !data_done && d_ended && submitted == total_blocks &&
+                                   !push.active && io.mte.idle();
             if (!data_done) {
-                if (d_ended && submitted == total_blocks && !push.active && io.mte.idle()) {
+                if (tail_wait) {
                     io.poll_data_tail();
                     if (io.transport_error())
                         fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
@@ -654,6 +626,9 @@ struct Engine {
                     advance_push();
                 }
             }
+            // Prioritize DataDone/Ready publication before BlockFree checks once
+            // all blocks are submitted so Free polling never delays RankReady.
+            if (!failed && (tail_wait || data_done) && !notified) send_finish();
             // Free coordination is independent of the send cursor and CQ.
             const uint32_t slots = io.run.shape.num_block_slots;
             if (!failed && !releases_done && id < slots) {

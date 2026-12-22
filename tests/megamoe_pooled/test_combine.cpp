@@ -967,6 +967,32 @@ static void test_token_prefetch() {
             REQUIRE(io.plan_fences == (pipeline ? 1u : 0u));
         }
     }
+    // P2: continuous prefetch across kReduceTokensPerStep boundary and clean
+    // drain when a full Stop triggers right at the batch boundary.
+    if (c::ub_plan(ShapeConfig{1, 0, 1, 0, 1, 1, 6, 5120, 512, 1, 0}, false, false).q == 5120) {
+        for (bool stop_at_boundary : {false, true}) {
+            const uint32_t tokens = c::kReduceTokensPerStep + 5u;
+            World world(1, tokens, 6, 0, 1, 2, false, false, 5120);
+            auto& rank = *world.ranks[0];
+            auto& io = *rank.adapters[1];
+            world.hold_route = true;
+            for (unsigned i = 0; i < 20; ++i) world.progress();
+            world.hold_route = false;
+            if (stop_at_boundary) { io.stop_kind = 1; io.stop_after_outputs = c::kReduceTokensPerStep; }
+            world.progress();
+            REQUIRE(io.outputs == c::kReduceTokensPerStep &&
+                    io.prefetches == c::kReduceTokensPerStep + 1u);
+            if (stop_at_boundary) {
+                world.progress();
+                REQUIRE(io.stopped() && io.prefetched[0] == kNone && io.prefetched[1] == kNone);
+                REQUIRE(!io.load(rank.run.regions.c_end));
+            } else {
+                REQUIRE(io.prefetched[0] == c::kReduceTokensPerStep && io.prefetched[1] == kNone);
+                world.finish(); world.verify();
+                REQUIRE(io.outputs == tokens && io.prefetches == tokens && io.max_prefetched == 2u);
+            }
+        }
+    }
 }
 
 static void test_route_planning() {

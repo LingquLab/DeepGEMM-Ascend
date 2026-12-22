@@ -57,15 +57,17 @@ struct Reducer {
             input_used[stage] = false;
         }
         auto* input = reinterpret_cast<__ubuf__ bfloat16_t*>(static_cast<uintptr_t>(ub.input[stage]));
+        const uint64_t hidden = run.shape.hidden;
+        const uint64_t stride_bytes = hidden * 2u;
+        auto* return_base = region_ptr<bfloat16_t>(run.workspace_base, run.regions.return_buf) + base;
         for (uint32_t k = 0; k < count; ++k) {
-            auto* source = region_ptr<bfloat16_t>(run.workspace_base, run.regions.return_buf) +
-                uint64_t{ids[k]} * run.shape.hidden + base;
-            copy_gm_to_ub(input + uint64_t{k} * q, source, 1, q, uint64_t{run.shape.hidden} * 2u);
+            copy_gm_to_ub(input + uint64_t{k} * q, return_base + uint64_t{ids[k]} * hidden,
+                          1, q, stride_bytes);
         }
         if (run.shape.num_shared_experts) {
             auto* source = region_ptr<bfloat16_t>(run.workspace_base, run.regions.shared_out) +
-                uint64_t{t} * run.shape.hidden + base;
-            copy_gm_to_ub(input + uint64_t{count} * q, source, 1, q, uint64_t{run.shape.hidden} * 2u);
+                uint64_t{t} * hidden + base;
+            copy_gm_to_ub(input + uint64_t{count} * q, source, 1, q, stride_bytes);
         }
         deep_gemm::notify<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{stage});
     }

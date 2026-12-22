@@ -503,6 +503,9 @@ struct Engine {
     // Plans follow this worker's strided token order. The cache is written
     // only while waiting for RankReady, then consumed once across R1 batches.
     uint32_t planned = 0, plan_cursor = 0;
+    bool prefetch_primed = false;
+    uint32_t prefetch_stage = 0;
+    TokenPlan prefetched_plan{};
 
     template <class IdPtr>
     __aicore__ bool resolve_token(uint32_t token, IdPtr ids, uint32_t& count) {
@@ -548,24 +551,28 @@ struct Engine {
     }
 
     __aicore__ bool reduce_pipelined() {
-        // Each full batch consumes an even number of stages. Never issue
-        // an input across the next batch's full Stop check.
+        // Keep the 2-stage MTE2/V double buffer primed continuously across
+        // kReduceTokensPerStep boundaries. Stop/Abort paths drain any unused
+        // prefetched stage via io.finish_reduce().
         static_assert(kReduceTokensPerStep % 2u == 0u);
-        TokenPlan plans[2];
         for (uint32_t i = 0; i < kReduceTokensPerStep && next_token < io.run.shape.num_tokens; ++i) {
             if (i % kReduceLocalStopInterval == 0u && io.local_stopped(true)) return false;
-            const auto stage = i & 1u;
-            auto& current = plans[stage];
-            if (!i) {
-                if (!take_plan(next_token, current)) return false;
-                io.prefetch(stage, next_token, current.ids, current.count);
+            if (!prefetch_primed) {
+                if (!take_plan(next_token, prefetched_plan)) return false;
+                prefetch_stage = 0u;
+                io.prefetch(prefetch_stage, next_token, prefetched_plan.ids, prefetched_plan.count);
+                prefetch_primed = true;
             }
+            const TokenPlan current = prefetched_plan;
+            const uint32_t stage = prefetch_stage;
             const uint64_t next = uint64_t{next_token} + g.reduce;
-            if (i + 1u < kReduceTokensPerStep && next < io.run.shape.num_tokens) {
-                auto& lookahead = plans[stage ^ 1u];
+            if (next < io.run.shape.num_tokens) {
                 const auto token = static_cast<uint32_t>(next);
-                if (!take_plan(token, lookahead)) return false;
-                io.prefetch(stage ^ 1u, token, lookahead.ids, lookahead.count);
+                if (!take_plan(token, prefetched_plan)) return false;
+                prefetch_stage = stage ^ 1u;
+                io.prefetch(prefetch_stage, token, prefetched_plan.ids, prefetched_plan.count);
+            } else {
+                prefetch_primed = false;
             }
             if (!io.reduce(next_token, current.ids, current.count)) return false;
             next_token += g.reduce;
@@ -603,6 +610,7 @@ struct Engine {
             }
         }
         if (next_token >= io.run.shape.num_tokens) {
+            prefetch_primed = false;
             io.finish_reduce();
             if (io.stopped(StopSite::reduce)) return;
             io.private_store(p.reduce_done + (workers == 1u ? 0u : id - g.send), io.run.epoch);
@@ -622,6 +630,7 @@ struct Engine {
                     if (io.notify(abort_peer, true)) ++abort_peer;
                 }
             }
+            prefetch_primed = false;
             io.finish_reduce();
             // S0 must not exit between its last DEnd read and D handing off
             // abort responsibility. Keep checking the handoff on a local stop;

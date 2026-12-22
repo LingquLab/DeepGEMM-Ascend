@@ -20,6 +20,91 @@ inline constexpr uint32_t kMaxWindowSlots = 32u;
 // Maximum slices A = J / 256 supported by the 64-bit per-block slice bitmask (J <= 16384).
 inline constexpr uint32_t kMaxSlicesPerBlock = 64u;
 
+// Optional zero-overhead per-worker timeline trace buffer (allocated externally only when --profile 1).
+inline constexpr uint32_t kSwigluTraceCapPerWorker = 512u;
+
+enum class SwigluTraceKind : uint32_t {
+    kNone = 0u,
+    kWaitPlan = 1u,
+    kWaitGU = 2u,
+    kSlice = 3u,
+    kRowAlpha = 4u,
+    kTilePipe = 5u,
+    kRetirePub = 6u,
+    kCheckoutEnd = 7u,
+};
+
+struct alignas(32) SwigluTraceEvent {
+    uint64_t begin_cycle;
+    uint64_t end_cycle;
+    uint32_t kind;
+    uint32_t block_b;
+    uint32_t slice_a;
+    uint32_t valid_m;
+};
+static_assert(sizeof(SwigluTraceEvent) == 32u);
+
+struct alignas(128) SwigluWorkerTrace {
+    uint32_t count;
+    uint32_t overflow;
+    uint32_t reserved[30];
+    SwigluTraceEvent events[kSwigluTraceCapPerWorker];
+};
+static_assert(sizeof(SwigluWorkerTrace) % 128u == 0u);
+
+struct alignas(128) SwigluTraceBuffer {
+    SwigluWorkerTrace workers[kMaxAIVCores];
+};
+
+template <typename MemOps, bool kEnableTrace>
+struct SwigluTraceRecorder {
+    __aicore__ SwigluTraceRecorder(__gm__ SwigluTraceBuffer*, uint32_t) {}
+    __aicore__ inline uint64_t now() const { return 0ull; }
+    __aicore__ inline void record(uint64_t, uint64_t, SwigluTraceKind, uint32_t = 0u, uint32_t = 0u, uint32_t = 0u) {}
+    __aicore__ inline void flush() {}
+};
+
+template <typename MemOps>
+struct SwigluTraceRecorder<MemOps, true> {
+    __gm__ SwigluWorkerTrace* wt = nullptr;
+    uint32_t count = 0u;
+    uint32_t overflow = 0u;
+
+    __aicore__ SwigluTraceRecorder(__gm__ SwigluTraceBuffer* buf, uint32_t local_id)
+        : wt((buf != nullptr && local_id < kMaxAIVCores) ? &buf->workers[local_id] : nullptr) {}
+
+    __aicore__ inline uint64_t now() const {
+        return (wt != nullptr) ? MemOps::now_cycle() : 0ull;
+    }
+
+    __aicore__ inline void record(
+        uint64_t t0, uint64_t t1, SwigluTraceKind kind,
+        uint32_t block_b = 0u, uint32_t slice_a = 0u, uint32_t valid_m = 0u
+    ) {
+        if (wt == nullptr || t1 < t0) return;
+        if (count < kSwigluTraceCapPerWorker) {
+            auto& ev = wt->events[count];
+            MemOps::store64(&ev.begin_cycle, t0);
+            MemOps::store64(&ev.end_cycle, t1);
+            MemOps::store32(&ev.kind, static_cast<uint32_t>(kind));
+            MemOps::store32(&ev.block_b, block_b);
+            MemOps::store32(&ev.slice_a, slice_a);
+            MemOps::store32(&ev.valid_m, valid_m);
+            ++count;
+        } else {
+            ++overflow;
+        }
+    }
+
+    __aicore__ inline void flush() {
+        if (wt == nullptr) return;
+        MemOps::barrier_ddr();
+        MemOps::store32(&wt->count, count);
+        MemOps::store32(&wt->overflow, overflow);
+        MemOps::barrier_ddr();
+    }
+};
+
 struct WindowEntry {
     bool discovered = false;
     uint32_t b = 0u;
@@ -96,13 +181,14 @@ __aicore__ constexpr uint64_t build_worker_slice_mask(
 //   - static uint32_t fetch_add32(__gm__ uint32_t* ptr, uint32_t delta)  (used iff done_counter != nullptr)
 //   - static void     barrier_ddr()
 //   - static void     backoff(uint64_t cycles)
-template <typename MemOps, typename TileComputeFn>
+template <typename MemOps, typename TileComputeFn, bool kEnableTrace = false>
 __aicore__ inline bool run_swiglu_pool_impl(
     const RunConfig& run,
     uint32_t local_id,
     uint32_t pool_size,
     TileComputeFn&& compute_slice,
-    __gm__ uint32_t* done_counter = nullptr
+    __gm__ uint32_t* done_counter = nullptr,
+    SwigluTraceRecorder<MemOps, kEnableTrace>* trace = nullptr
 ) {
     if (pool_size == 0u || local_id >= pool_size) return true;
 
@@ -149,6 +235,22 @@ __aicore__ inline bool run_swiglu_pool_impl(
     uint32_t group_nblocks = 0u;
     uint32_t idle_spins = 0u;
     uint32_t outer_iters = 0u;
+    uint64_t wait_t0 = 0u;
+    SwigluTraceKind wait_kind = SwigluTraceKind::kNone;
+    uint32_t wait_b = 0u;
+
+    auto flush_wait = [&]() __aicore__ {
+        if constexpr (kEnableTrace) {
+            if (trace != nullptr && wait_t0 != 0u) {
+                const uint64_t wt1 = trace->now();
+                if (wt1 >= wait_t0 + 500u) {
+                    trace->record(wait_t0, wt1, wait_kind, wait_b, 0u, 0u);
+                }
+                wait_t0 = 0u;
+                wait_kind = SwigluTraceKind::kNone;
+            }
+        }
+    };
 
     auto* const d_end_sig = signal_ptr(run.workspace_base, run.regions.d_end, 0u);
     auto* const nblocks_sig = signal_ptr(run.workspace_base, run.regions.nblocks, 0u);
@@ -177,6 +279,7 @@ __aicore__ inline bool run_swiglu_pool_impl(
         }
 
         if (dend_seen && k_head >= group_nblocks) {
+            flush_wait();
             break;
         }
 
@@ -299,6 +402,7 @@ __aicore__ inline bool run_swiglu_pool_impl(
         }
 
         if (any_gu_block_mask != 0u) {
+            flush_wait();
             MemOps::barrier_ddr();
             uint32_t bm = any_gu_block_mask;
             while (bm != 0u) {
@@ -334,8 +438,28 @@ __aicore__ inline bool run_swiglu_pool_impl(
         }
 
         if (made_progress) {
+            flush_wait();
             idle_spins = 0u;
         } else {
+            if constexpr (kEnableTrace) {
+                if (trace != nullptr && wait_t0 == 0u) {
+                    bool any_disc_rem = false;
+                    uint32_t first_b = wa.group_id + k_head * wa.num_groups;
+                    for (uint32_t offset = 0u; offset < win_cap; ++offset) {
+                        const uint32_t k = k_head + offset;
+                        if (dend_seen && k >= group_nblocks) break;
+                        const WindowEntry& we = win[k % win_cap];
+                        if (we.discovered && we.remaining_mask != 0ull) {
+                            any_disc_rem = true;
+                            first_b = we.b;
+                            break;
+                        }
+                    }
+                    wait_t0 = trace->now();
+                    wait_kind = any_disc_rem ? SwigluTraceKind::kWaitGU : SwigluTraceKind::kWaitPlan;
+                    wait_b = first_b;
+                }
+            }
             ++idle_spins;
             MemOps::backoff(idle_spins < 16u ? 16u : 64u);
         }
@@ -344,17 +468,25 @@ __aicore__ inline bool run_swiglu_pool_impl(
     // 4. Single-publisher SEnd fan-in.
     // Fast path (done_counter != nullptr, e.g. 128 B s_private slot): each active worker checks out
     // once with atomic fetch_add(1); the last worker to reach active_total publishes SEnd = epoch.
+    const uint64_t checkout_t0 = (kEnableTrace && trace != nullptr) ? trace->now() : 0ull;
     if (done_counter != nullptr) {
         if (wa.active_total == 1u) {
             MemOps::barrier_ddr();
             MemOps::store32(signal_ptr(run.workspace_base, run.regions.s_end, 0u), ep);
+            if constexpr (kEnableTrace) {
+                if (trace != nullptr) trace->record(checkout_t0, trace->now(), SwigluTraceKind::kCheckoutEnd, 1u, 1u, 0u);
+            }
             return true;
         }
         MemOps::barrier_ddr();
         const uint32_t prev = MemOps::fetch_add32(done_counter, 1u);
-        if (prev + 1u == wa.active_total) {
+        const uint32_t is_last = (prev + 1u == wa.active_total) ? 1u : 0u;
+        if (is_last != 0u) {
             MemOps::barrier_ddr();
             MemOps::store32(signal_ptr(run.workspace_base, run.regions.s_end, 0u), ep);
+        }
+        if constexpr (kEnableTrace) {
+            if (trace != nullptr) trace->record(checkout_t0, trace->now(), SwigluTraceKind::kCheckoutEnd, prev + 1u, is_last, 0u);
         }
         return true;
     }

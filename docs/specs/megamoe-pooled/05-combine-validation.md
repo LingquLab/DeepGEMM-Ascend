@@ -2450,3 +2450,14 @@ AI review；构建、诊断及接受的性能请求均 exit 0。
 | +P0+P1+P2 | `7acc102` | 569.450 | -31.60% | 597.448 | 445.865 | 5.356 / 12.443 | 11.247 | **107.843** |
 
 P0 贡献主要加速（`-285.40 us`）；P1 显著压缩 `send.gather`/`ready_spread`/`notify`，但 `send.data` 回退 `+70.83 us` 导致净回退 `+22.13 us`；P2 将 `reduce.ready_to_done` 进一步压至 `107.843 us`（`d7` `-3.76 us`）。详见 [P0→P1→P2 消融报告](../../testing/results/combine-ep32-bs1024-e6-p012-20261222/ep32-bs1024-e6-p012-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-p012-20261222/ep32-bs1024-e6-p012-selected-evidence.json)。
+
+### EP32 / BS1024 / TopK6 / 6 local experts Stage 1 → Stage 2 递增消融（8+8，含 PipeUtilization）: PASS (2026-12-22)
+
+同集群 4 机 32 张 Ascend950DT（CANN `9.2.2`，TileXR SDK `tilexr-sdk-2018be38c187`）上依次叠加实测 Stage 1（`bace079`：P1-clean 修正 + Send 流水线二次解堵）与 Stage 2（`be27228`：+16 AIV 协同 Reduce）的 `plain`（10/20）和 `d7`（3/10，启用 `--ai-core=on --aic-metrics=PipeUtilization`），全量 32 rank 校验通过且占用监控无外部干扰：
+
+| 阶段 | Commit | `plain` P50 / Min (us) | `d7` P50 (us) | `send.data` P50 | `send.db_span` P50 | `send.gather` P95 | `reduce.ready_spread` | `reduce.ready_to_done` / `all_ready_to_done` | node0 8卡 `scalar` / `mte2` / `mte3` ratio |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **Stage 1** | `bace079` | **543.458 / 518.021** | **522.918** | **363.997** | **314.004** | 15.176 | 16.787 | 109.396 / — | `0.880` / `0.168` / `0.1335` |
+| Stage 2 | `be27228` | 563.475 / 544.026 | 547.890 | 364.542 | 314.210 | 15.173 | 16.260 | **56.502** / 94.458 | `0.921` / `0.172` / `0.129` |
+
+Stage 1 彻底修复 P1 回退并刷新最佳成绩（`d7` P50 `522.918 us`，`send.data` `363.997 us`，`send.last_cqe_to_data_done` `7.962 us`）；Stage 2 将专用 Reduce 核压至 `56.502 us`（全核 `94.458 us`），但受 `S0` 将 `advance_finish()` 串行卡在 `reduced` 之后、50/50 均分导致专用 Reduce 核空等 ~38 us 以及 Send 核缺 `prepare_plans()` 冷读 GM 影响，`aiv_scalar_time` 增 `+40.25 us`，端到端反升 `+20.02 us`（`plain`）/ `+24.97 us`（`d7`）。详见 [Stage 1→Stage 2 消融报告](../../testing/results/combine-ep32-bs1024-e6-stage12-20261222/ep32-bs1024-e6-stage12-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-stage12-20261222/ep32-bs1024-e6-stage12-selected-evidence.json)。

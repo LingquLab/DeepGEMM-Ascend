@@ -2245,7 +2245,10 @@ struct DeviceIO {
         const uint32_t max_owners = run.shape.local_experts() < kMaxParallelOwners
             ? run.shape.local_experts() : kMaxParallelOwners;
         const uint32_t owners = pool_size < max_owners ? pool_size : max_owners;
-        task_cursor = (owners > 0u ? (local_id % owners) : 0u) * kTaskSlots;
+        const uint32_t total_slots = owners * kTaskSlots;
+        task_cursor = total_slots > 0u
+            ? ((local_id % owners) * kTaskSlots + (local_id % kTaskSlots)) % total_slots
+            : 0u;
         return stage3_ub_tables_ready;
     }
 
@@ -2286,7 +2289,7 @@ struct DeviceIO {
 
         block.rows = rows;
         block.segments = arrival_segments;
-        if (block.issued != rows) {
+        if (block.issued != rows && (rows - block.issued) < kTaskRows) {
             if (block.b == kNone) {
                 // A speculative reservation must see two free generations. A CAS loss
                 // leaves only UB state behind and never consumes a logical block.
@@ -2495,7 +2498,8 @@ struct DeviceIO {
     // MTE and SQ issue have consumed their metadata scratch before this visit.
     // Helpers can run even during the final rendezvous. The owner also competes
     // for unclaimed tails, so forward progress never requires an idle peer.
-    __aicore__ bool help_copy(const DispatchPrivateLayout& l) {
+    template <bool kEnableTrace>
+    __aicore__ bool help_copy(const DispatchPrivateLayout& l, DispatchTrace<kEnableTrace>& trace) {
         if (!batch_metadata(run) || pool_size == 1u) return false;
         const uint32_t max_owners = run.shape.local_experts() < kMaxParallelOwners
             ? run.shape.local_experts() : kMaxParallelOwners;
@@ -2519,13 +2523,18 @@ struct DeviceIO {
         copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(desc), reinterpret_cast<__gm__ uint8_t*>(task),
                       1u, sizeof(CopyTask), sizeof(CopyTask));
         pipe_fence<PIPE_MTE2, PIPE_S>(5u);
+        const uint64_t t_help = trace.now();
         const uint32_t b = static_cast<uint32_t>(tag) >> 2u;
+        const uint32_t rows = desc->rows;
         mte_copy_routed_block_payload(payload, 0u, kTaskRows, ub_base, run, l,
-            block_slot(b, run.shape.num_block_slots), desc->rows, desc->src, desc->token, desc->seq,
+            block_slot(b, run.shape.num_block_slots), rows, desc->src, desc->token, desc->seq,
             nullptr, desc->begin);
         pipe_fence<PIPE_MTE3, PIPE_S>(5u);
         DeviceMemOps::barrier_ddr();
         DeviceMemOps::store64(&task->state, tag + 1u);
+        if constexpr (kEnableTrace) {
+            trace.record(TraceEvent::kRecvHelpCopy, t_help, trace.now(), b, owner, rows, kTraceSideRecv);
+        }
         return true;
     }
 
@@ -2539,8 +2548,10 @@ struct DeviceIO {
         if (rx_row == rx_valid) notify<PIPE_MTE3, PIPE_S>(PipeEvent<PIPE_MTE3, PIPE_S>{kRxDone});
     }
 
+    template <bool kEnableTrace>
     __aicore__ bool copy_routed_block_payload_ub(
-        const DispatchPrivateLayout& l, uint32_t slot, uint32_t valid, bool interleave
+        const DispatchPrivateLayout& l, uint32_t slot, uint32_t valid, bool interleave,
+        DispatchTrace<kEnableTrace>& trace
     ) {
         if (!rx_valid && !local_done) {
             rx_slot = slot;
@@ -2571,7 +2582,7 @@ struct DeviceIO {
                 task_table(l) + local_id * kTaskStride, mask, task_generation, task_count);
             pipe_fence<PIPE_V, PIPE_S>(5u);
             if (*mask) {
-                help_copy(l);
+                help_copy(l, trace);
                 return false;
             }
             DeviceMemOps::barrier_ddr();

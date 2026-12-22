@@ -446,11 +446,11 @@ struct ArrivalSegment {
     uint32_t src, local_row, payload_row, dst_row;
 };
 
-// A task holds up to sixteen rows, split into DMA groups at source boundaries. GM task storage
-// aliases the unused legacy peer-metadata staging area of the owner.
-inline constexpr uint32_t kTaskRows = 20u;
+// A task holds up to 32 rows (1/4 block), split into DMA groups at source boundaries. GM task
+// storage aliases the unused legacy peer-metadata staging area of the owner (3 x 448 B <= 8 KiB).
+inline constexpr uint32_t kTaskRows = 32u;
 inline constexpr uint32_t kMaxParallelOwners = kFastWqeMaxLocalExperts;
-inline constexpr uint32_t kTaskSlots = 5u;
+inline constexpr uint32_t kTaskSlots = 3u;
 
 // Place arrival/recv expert owners on the half of Pool D opposite to intra-node MTE send
 // (same-node peers map to peer % N_D), avoiding MTE send/recv contention on even nodes.
@@ -463,7 +463,7 @@ struct alignas(64) CopyTask {
     uint32_t begin, rows;
     uint32_t src[kTaskRows], token[kTaskRows], seq[kTaskRows];
 };
-static_assert(sizeof(CopyTask) == 256u && kTaskSlots <= kSimtWarpSize);
+static_assert(sizeof(CopyTask) == 448u && kTaskSlots <= kSimtWarpSize);
 
 DG_DISPATCH_SIMT_CALLEE constexpr uint64_t task_tag(uint32_t epoch, uint32_t b) {
     return (uint64_t{epoch} << 32u) | (uint64_t{b} << 2u);

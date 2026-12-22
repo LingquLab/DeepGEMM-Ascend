@@ -430,13 +430,13 @@ private:
                 }
                 return false;
             }
-            if constexpr (requires(IO& io) { io.help_copy(layout_); }) {
+            if constexpr (requires(IO& io) { io.help_copy(layout_, trace_); }) {
                 const uint32_t max_owners = run_.shape.local_experts() < kMaxParallelOwners
                     ? run_.shape.local_experts() : kMaxParallelOwners;
                 const uint32_t owner_base = arrival_owner_base(run_.shape.rank, pool_size_, run_.shape.local_experts());
                 const uint32_t rel = local_id_ >= owner_base ? (local_id_ - owner_base) : (local_id_ + pool_size_ - owner_base);
                 if (phase == 5u && (rel >= max_owners || wait_iters >= 2u)) {
-                    if (io_.help_copy(layout_)) {
+                    if (io_.help_copy(layout_, trace_)) {
                         ++wait_iters;
                         continue;
                     }
@@ -1504,7 +1504,7 @@ private:
         }
         if constexpr (HasSimtEmit<IO>::value) {
             if (io_.can_use_simt_emit()) {
-                if (!io_.copy_routed_block_payload_ub(layout_, pb.s, pb.valid, interleave)) return true;
+                if (!io_.copy_routed_block_payload_ub(layout_, pb.s, pb.valid, interleave, trace_)) return true;
             } else {
                 io_.copy_routed_block_payload(layout_, pb.s, pb.valid, pb.row_src, pb.row_token, pb.row_payload_seq);
             }
@@ -1611,8 +1611,8 @@ private:
                     break;
                 }
 
-                if constexpr (requires(IO& io) { io.help_copy(layout_); }) {
-                    if (!pending.active) progressed |= io_.help_copy(layout_);
+                if constexpr (requires(IO& io) { io.help_copy(layout_, trace_); }) {
+                    if (!pending.active) progressed |= io_.help_copy(layout_, trace_);
                 }
                 if (!progressed) {
                     // An idle receiver must still observe an asynchronous CQ failure, but throttle
@@ -1688,8 +1688,8 @@ private:
                          local_id_, 0u, io_.transport_error());
                     return false;
                 }
-                if constexpr (requires(IO& io) { io.help_copy(layout_); }) {
-                    if (io_.help_copy(layout_)) continue;
+                if constexpr (requires(IO& io) { io.help_copy(layout_, trace_); }) {
+                    if (io_.help_copy(layout_, trace_)) continue;
                 }
                 io_.backoff();
             }

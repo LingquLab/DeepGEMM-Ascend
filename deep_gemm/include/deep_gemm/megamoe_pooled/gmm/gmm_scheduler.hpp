@@ -463,6 +463,18 @@ public:
                 hdr->slot_ready_seen[layer][slot] = 0u;
             }
         }
+        // Bounded tight catch for SharedBlockEmit (t ~ 7-9 us) BEFORE entering the full
+        // B-slot cold-L2 plan_ready[0..B-1] scan in poll_upstream_signals().
+        if (early_sh > 0u && hdr->discovered_blocks < early_sh) {
+            auto* const stop_sig = signal_ptr(cfg.workspace_base, cfg.regions.local_stop, 0u);
+            auto* const dend_sig = signal_ptr(cfg.workspace_base, cfg.regions.d_end, 0u);
+            for (uint32_t sp = 0u; sp < 64u && hdr->discovered_blocks < early_sh; ++sp) {
+                try_publish_early_shared();
+                if (hdr->discovered_blocks >= early_sh) break;
+                if (MemOps::load32(stop_sig) == cfg.epoch || MemOps::load32(dend_sig) == cfg.epoch) break;
+                MemOps::backoff(4u);
+            }
+        }
         hdr->initialized = 1u;
     }
 

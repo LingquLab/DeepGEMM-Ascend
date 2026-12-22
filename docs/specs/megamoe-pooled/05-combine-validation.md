@@ -2496,3 +2496,14 @@ Stage 4（6+2 口）相对同份二进制纯 6 口将 `plain` P50 暴降 **-93.1
 | Stage 5B | `ee5ee94` (12+4, WQE64) | 412.756 / 410.427 | — | **421.687** | **296.42 / 151.39** / 50.96 | 74.88 | **375.10** / 79.78 / 61.29 |
 
 Stage 5A（8+8）刷新最优 `plain` P50 至 **`410.797 us`**（Min `408.455 us`，较基线 `832.479 us` 累计加速 **2.03× / -50.65%**），`d7` 骤降 `-18.81 us` 至 **`423.805 us`**（`send.db_span -24.01 us`，`send.last_cqe_to_data_done 8.03 → 1.16 us`，`data_doorbells 19 → 10`）；Stage 5B（12+4）将 `slot_scan` 砍掉 `-68.64 us` 并把 `send_data` 压至 6+2 口跨机线速上限 `296.42 us`，但 12 Send 核尾等增加（`stop_poll +14.75 us`）且 4 专职 Reduce 核增 `+7.43 us`，综合选型保持 `8+8` 默认。详见 [Stage 4 `full` 与 Stage 5A/5B 实测报告](../../testing/results/combine-ep32-bs1024-e6-stage5-20261222/ep32-bs1024-e6-stage5-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-stage5-20261222/ep32-bs1024-e6-stage5-selected-evidence.json)。
+
+### EP32 / BS1024 / TopK6 / 6 local experts Stage 6（`f613432` SIMT VF + URMA-first，8+8）实测: PASS，突破 400 μs (2026-12-22)
+
+同集群 4 机 32 张 Ascend950DT（CANN `9.2.2`，TileXR SDK `tilexr-sdk-2018be38c187`）上固定 `8+8`（`--qp-ports auto --intra-urma 0`），实测 `f613432`（SIMT VF 64 线程并行构造 WQE 批 + URMA-first 与同机 MTE 重叠）的 `plain`（10/20）与 `full`（3/10，含 `PipeUtilization` 与 52 项拆解）。首次运行暴露 `tests/megamoe_pooled/combine_distributed_host.cpp` 启动 SIMT 内核未传 `ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE` 导致 A5 硬件报 `ACL status 507035` / 错误码 `341`（UB 越界）；补齐该 Host 启动配置（保持 `f613432` 设备 `combine.o` 逐字节不变）后全部 32 rank 一次通过且占用监控无外部干扰：
+
+| 阶段 | Commit / 配比 | `plain` P50 / Min / Max (us) | `full` P50 (us) | `full` `send_data` / `urma_send` / `slot_scan` | `full` `wqe_span` / `last_wqe_to_cqe` | node0 8卡 `aiv_time` / `scalar` / `vec` (us) |
+|---|---|---:|---:|---|---|---|
+| Stage 5A | `ee5ee94` (8+8, WQE64) | 410.797 / 408.455 / 413.209 | 433.602 | 319.08 / 100.43 / 220.03 | 264.90 / 39.22 | 429.12 / 395.39 (`0.922`) / 32.43 (`0.076`) |
+| **Stage 6** | **`f613432` (8+8, SIMT VF)** | **396.844 / 394.808 / 399.682** | **405.181** | **287.45 / 28.85 / 89.87** | **130.91 / 141.13** | **399.77 / 331.48 (`0.829`) / 41.02 (`0.1025`)** |
+
+Stage 6（`f613432`）一举打穿 400 μs 门槛：**`plain` P50 达到 `396.844 us`**（20/20 轮全部 < 400 us，较 Stage 5A 降 **-13.95 us / -3.40%**，较基线 `832.479 us` 累计加速 **2.10× / -52.33%**），`full` P50 降 **-28.42 us** 至 **`405.181 us`**；`urma_send_us` 暴降 **-71.3%**、`slot_scan_us` 暴降 **-59.2%**、`wqe_span` 腰斩（`264.90 → 130.91 us`），用 `+8.59 us` VEC 换取 `-63.91 us` Scalar，8 个 Send 核在 `151.70 us` 即发完全部 576 条跨机 WQE，后续 `141.13 us` 纯等待 6+2 口物理线速排空（窗口内单卡跨机有效吞吐 **`173.47 GB/s`**）。详见 [Stage 6 实测报告](../../testing/results/combine-ep32-bs1024-e6-stage6-20261222/ep32-bs1024-e6-stage6-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-stage6-20261222/ep32-bs1024-e6-stage6-selected-evidence.json)。

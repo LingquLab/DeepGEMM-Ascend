@@ -2001,6 +2001,9 @@ struct DeviceIO {
                 st.peer_sent_rows[pi] += n;
                 if (!is_batch_end) break;
                 lanes.advance(qi, n < rem_peer);
+                // Wave-0 fast-start for T >= 256: ring the first doorbell immediately after
+                // the first peer's batch so routed rows hit the wire without waiting for peer 2..N.
+                if (is_wave0 && run.shape.num_tokens >= 256u) break;
                 // Complete 1 round over all owned peers per wave (1 batch_id per Doorbell)
                 // so Wave 0/1/2 Ready signals overlap cleanly with RX copies across all 6 experts.
                 if (pi == last_peer) break;

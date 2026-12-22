@@ -177,7 +177,7 @@ inline bool valid(const Record& r, uint32_t epoch, uint32_t rank, uint32_t worke
         z[last_poll_tick] < z[first_poll_tick] || z[last_poll_tick] > r.ticks[data_done])) return false;
     const auto* m = r.metrics;
     if (m[bypass_blocks] > m[submitted_blocks] || m[peak_pending] > m[submitted_blocks] ||
-        m[nonempty_drains] > d[row_batches] || m[stop_ack] > m[submitted_blocks] ||
+        m[nonempty_drains] > d[slot_scan_count] || m[stop_ack] > m[submitted_blocks] ||
         m[reduce_stop_ticks] > r.ticks[exit] - r.ticks[entry] || m[reduce_local_count] > r.reduce_tokens)
         return false;
     if (z[data_wqes] > r.send_rows || z[data_doorbells] > z[data_wqes] ||
@@ -368,6 +368,14 @@ struct Observer : c::DeviceIO<Out, RMS> {
         Base::prepare_rows(s, begin, end);
         row_time += now() - start;
         ++batches;
+    }
+    __aicore__ void prepare_rows_batch(const c::PreparedBlock* items, uint32_t count) {
+        const auto start = now();
+        Base::prepare_rows_batch(items, count);
+        row_time += now() - start;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (items[i].begin < items[i].end) { ++batches; break; }
+        }
     }
     __aicore__ p::RowDesc row(uint32_t s, uint32_t m) {
         const auto start = now();

@@ -331,13 +331,13 @@ void test_d7() {
     row32.ticks[trace::initialized] = 5; row32.ticks[trace::first_send] = 6;
     row32.ticks[trace::data_done] = 200; d32.all_data_done = 201; row32.ticks[trace::notify_done] = 250;
     d32.ready_sent[0] = 202;
-    d32.batches = 19;
-    for (uint32_t i = 0; i < 18; ++i) {
+    d32.batches = 10;
+    for (uint32_t i = 0; i < 9; ++i) {
         const uint64_t t0 = 10 + i * 10;
-        d32.batch[i] = {32, 0, t0, t0 + 1, t0 + 2, t0 + 3, t0 + 4, t0 + 5, t0 + 6, 0, t0 + 7, 32};
+        d32.batch[i] = {64, 0, t0, t0 + 1, t0 + 2, t0 + 3, t0 + 4, t0 + 5, t0 + 6, 0, t0 + 7, 64};
     }
-    d32.batch[18] = {3, (1ull << 8) | (1ull << 16) | (1ull << 24), 210, 211, 212, 213, 214, 215, 216, 0, 217, 3};
-    t::require(trace::valid_timeline(row32, 32, 8, 576, false), "D7 EP32 19-batch sender");
+    d32.batch[9] = {3, (1ull << 8) | (1ull << 16) | (1ull << 24), 210, 211, 212, 213, 214, 215, 216, 0, 217, 3};
+    t::require(trace::valid_timeline(row32, 32, 8, 576, false), "D7 EP32 10-batch sender (WQE64)");
 }
 
 int main() {

@@ -14,10 +14,15 @@ inline constexpr uint32_t kSingleAivTokensPerStep = 4u;
 inline constexpr uint32_t kPendingBlocks = 64u;
 inline constexpr uint32_t kLookahead = 4u;
 inline constexpr uint32_t kPollEveryBlocks = 4u;
+inline constexpr uint32_t kRowBatchBlocks = 12u;
 inline constexpr uint32_t kFirstWqeBatch = 8u;
 inline constexpr uint32_t kNotifyBurst = 4u;
 enum class DrainReason { window, wait, pressure, abort, tail };
 enum class StopSite { step, segment, ack, free_slot, notify, reduce, finish };
+
+struct PreparedBlock {
+    uint32_t block, slot, begin, end, kind, ub_offset;
+};
 
 struct CombinePushState {
     uint32_t block, next, end, kind;
@@ -254,15 +259,72 @@ struct Engine {
         push = {block.b, segment.begin, segment.end, block.kind, 0u, true};
     }
 
+    __aicore__ bool needs_window_drain() const {
+        return !d_ended || total_blocks > io.run.shape.num_block_slots || total_blocks > kPendingBlocks;
+    }
+
+    // In-order batch probe: amortize acquire_barrier() and prepare_rows() MTE2
+    // fence across up to kRowBatchBlocks consecutive ready blocks that fit in
+    // the UB row cache (e.g., 12 x 320 B = 3840 B <= 3968 B on EP32 8-Send).
+    __aicore__ uint32_t probe_batch(uint32_t slots, uint32_t limit, uint32_t max_blocks,
+                                    PreparedBlock* out) {
+        const auto& shape = io.run.shape;
+        if (max_blocks > kRowBatchBlocks) max_blocks = kRowBatchBlocks;
+        if (max_blocks > slots) max_blocks = slots;
+        uint32_t ready_slots[kRowBatchBlocks]{};
+        uint32_t ready_count = 0;
+        for (uint32_t k = 0; k < max_blocks; ++k) {
+            const uint32_t b = next_block + k;
+            if (b >= limit) break;
+            const uint32_t s = block_slot(b, slots);
+            const uint32_t wanted = block_gen(b, slots);
+            const uint32_t ready = io.load_relaxed(io.run.regions.plan_ready, s);
+            if (ready < wanted) break;
+            if (ready != wanted) {
+                fail(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, s, wanted, ready);
+                return 0;
+            }
+            const uint32_t done = io.load_relaxed(io.run.regions.g_done, s);
+            if (done > ready) {
+                fail(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, s, ready, done);
+                return 0;
+            }
+            if (done != ready) break;
+            ready_slots[ready_count++] = s;
+        }
+        if (!ready_count) return 0;
+        io.acquire_barrier();
+        uint32_t count = 0, ub_used = 0;
+        for (uint32_t k = 0; k < ready_count; ++k) {
+            const uint32_t b = next_block + k;
+            const uint32_t s = ready_slots[k];
+            const auto block = io.block(s);
+            if (b >= kNone || block.epoch != io.run.epoch || block.b != b || block.kind > 1u ||
+                !block.valid || block.valid > kBlockM ||
+                (block.kind == 0u ? block.expert >= shape.local_experts() :
+                    (!shape.num_shared_experts || block.expert != kNone ||
+                     uint64_t{block.first} + block.valid > shape.num_tokens))) {
+                fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, s, block_gen(b, slots), block.b);
+                return 0;
+            }
+            const auto segment = partition(block.valid, block.b, id, g.send);
+            const uint32_t stride = ((segment.end - segment.begin) * sizeof(RowDesc) + 31u) & ~31u;
+            if (count && ub_used + stride > kRowCacheBytes) break;
+            out[count++] = {block.b, s, segment.begin, segment.end, block.kind, ub_used};
+            ub_used += stride;
+        }
+        return count;
+    }
+
     // False ends this burst on backpressure, a stop indication or an error.
-    __aicore__ bool transfer() {
+    __aicore__ bool transfer(bool rows_prepared = false) {
         const auto& shape = io.run.shape;
         auto& task = push;
         const uint32_t s = block_slot(task.block, shape.num_block_slots);
         const uint32_t first_unsent = task.next;
         // Resume only the unsent suffix. CQ-only retries and empty owners must
         // not touch Row.
-        if (first_unsent < task.end) {
+        if (!rows_prepared && first_unsent < task.end) {
             io.prepare_rows(s, first_unsent, task.end);
         }
         while (task.next < task.end) {
@@ -313,9 +375,10 @@ struct Engine {
         if (b >= high_water) high_water = b + 1u;
         if (b == next_block) ++next_block;
         task.active = false;
-        // Inspect only committed data. Preserve any partial WQE batch and
-        // leave the independent Abort budget to the outer service loop.
-        if (pending_count && submitted % kPollEveryBlocks == 0u) {
+        // Inspect only committed data when ring reuse or pending overflow
+        // requires periodic slot retirement. When DEnd fixes total_blocks <=
+        // slots and <= kPendingBlocks, stream continuously until DrainReason::tail.
+        if (pending_count && needs_window_drain() && submitted % kPollEveryBlocks == 0u) {
             if (!io.mte.idle()) io.drain_mte(DrainReason::window);
             io.poll_data();
             if (io.transport_error()) {
@@ -352,14 +415,46 @@ struct Engine {
         // Return to CQ/Abort service after a bounded burst, on backpressure,
         // or when the queue of outstanding completion goals is full.
         for (uint32_t i = 0; i < kPendingBlocks && pending_count < kPendingBlocks &&
-             submitted < limit && !failed; ++i) {
+             submitted < limit && !failed; ) {
             const uint32_t before = next_block;
-            io.begin_slot();
-            if (!push.active) probe(block_slot(next_block, slots), true);
-            const bool proceed = !push.active || transfer();
-            io.end_slot();
-            if (failed || !proceed) return interruption();
-            if (before != next_block) { probe_offset = 1u; continue; }
+            if (!push.active && next_block >= high_water) {
+                uint32_t budget = kPendingBlocks - i;
+                if (kPendingBlocks - pending_count < budget) budget = kPendingBlocks - pending_count;
+                if (limit - submitted < budget) budget = limit - submitted;
+                if (needs_window_drain()) {
+                    const uint32_t to_window = kPollEveryBlocks - (submitted % kPollEveryBlocks);
+                    if (to_window < budget) budget = to_window;
+                }
+                PreparedBlock batch[kRowBatchBlocks];
+                const uint32_t count = probe_batch(slots, limit, budget, batch);
+                if (failed) return interruption();
+                if (count) {
+                    io.prepare_rows_batch(batch, count);
+                    for (uint32_t k = 0; k < count; ++k) {
+                        const auto& item = batch[k];
+                        io.begin_slot();
+                        push = {item.block, item.begin, item.end, item.kind, 0u, true};
+                        if (item.begin < item.end) io.select_rows(item.slot, item.begin, item.end, item.ub_offset);
+                        const bool proceed = transfer(true);
+                        io.end_slot();
+                        if (failed || !proceed) return interruption();
+                    }
+                    i += count;
+                    probe_offset = 1u;
+                    continue;
+                }
+                // Count a stalled in-order probe for slot_scan_count accounting.
+                io.begin_slot();
+                io.end_slot();
+            } else {
+                io.begin_slot();
+                if (!push.active) probe(block_slot(next_block, slots), true);
+                const bool proceed = !push.active || transfer(false);
+                io.end_slot();
+                if (failed || !proceed) return interruption();
+                ++i;
+                if (before != next_block) { probe_offset = 1u; continue; }
+            }
             // Don't hold an MTE reference across a stalled preferred slot.
             if (!io.mte.idle()) {
                 io.drain_mte(DrainReason::wait);
@@ -374,7 +469,7 @@ struct Engine {
                 if (++probe_offset == slots) probe_offset = 1u;
                 io.begin_slot();
                 probe(s, false);
-                const bool bypass_ok = !push.active || transfer();
+                const bool bypass_ok = !push.active || transfer(false);
                 io.end_slot();
                 if (failed || !bypass_ok) return interruption();
             }

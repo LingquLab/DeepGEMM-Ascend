@@ -13,13 +13,14 @@ namespace deep_gemm::megamoe_pooled::combine {
 #ifndef DEEP_GEMM_COMBINE_SLICE_CHANNELS
 #define DEEP_GEMM_COMBINE_SLICE_CHANNELS 0
 #endif
-inline constexpr uint32_t kWqeBatch = 32u;
+inline constexpr uint32_t kWqeBatch = 64u;
 inline constexpr uint32_t kQueueBytes = kWqeBatch * 64u;
 inline constexpr uint32_t kCopyOffset = 2u * kQueueBytes;
 inline constexpr uint32_t kScratchBytes = kCopyOffset + 4096u;
 // Dedicated Send AIVs use only the first 32 B of the synchronous copy
 // scratch for control. Single-AIV synchronous payloads need all 4096 B.
 inline constexpr uint32_t kRowCacheOffset = kCopyOffset + 128u;
+inline constexpr uint32_t kRowCacheBytes = kScratchBytes - kRowCacheOffset;
 static_assert(kRowCacheOffset + kRowSlotBytes <= kScratchBytes);
 
 // R3: dedicated Reduce workers can reuse the Send row area after the
@@ -146,8 +147,11 @@ struct UBPlan {
     bool ok;
 };
 
+// Send MTE uses hardware PipeEvent IDs [0, kMaxSendMteStages); IDs 5, 6, 7
+// are reserved for synchronous mte_copy, Queue::flush, and metadata MTE2 loads.
+inline constexpr uint32_t kMaxSendMteStages = 5u;
 struct SendUBPlan {
-    uint32_t row_bytes, stride, buffer[3], stages, peers, used;
+    uint32_t row_bytes, stride, buffer[kMaxSendMteStages], stages, peers, used;
     bool ok;
 };
 __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) {
@@ -162,14 +166,15 @@ __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) 
     p.buffer[0] = kScratchBytes;
     p.buffer[1] = kScratchBytes + p.stride;
     p.stages = 2u;
-    if (stride <= UBSizeBytes - used) {
-        p.buffer[2] = static_cast<uint32_t>(used);
-        p.stages = 3u;
+    const uint64_t peer_bytes = (ranks > 1u && ranks <= kMaxRanks) ? uint64_t{ranks} * sizeof(CachedPeer) : 0u;
+    const uint64_t reserve = peer_bytes && peer_bytes <= UBSizeBytes - used ? peer_bytes : 0u;
+    while (p.stages < kMaxSendMteStages && stride <= UBSizeBytes - used - reserve) {
+        p.buffer[p.stages] = static_cast<uint32_t>(used);
+        ++p.stages;
         used += stride;
     }
     p.used = static_cast<uint32_t>(used);
-    const uint64_t peer_bytes = uint64_t{ranks} * sizeof(CachedPeer);
-    if (ranks > 1u && ranks <= kMaxRanks && peer_bytes <= UBSizeBytes - used) {
+    if (peer_bytes && peer_bytes <= UBSizeBytes - used) {
         p.peers = p.used;
         p.used += static_cast<uint32_t>(peer_bytes);
     }

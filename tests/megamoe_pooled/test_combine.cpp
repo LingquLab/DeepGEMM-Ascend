@@ -41,7 +41,7 @@ struct HostMteOps {
         std::vector<uint8_t> data;
     };
     const RunConfig& run;
-    Buffer buffers[3];
+    Buffer buffers[c::kMaxSendMteStages];
     uint32_t stages_count() const {
         return c::send_ub_plan(run.shape.hidden, run.shape.num_ranks).stages;
     }
@@ -67,7 +67,8 @@ struct HostMteOps {
         REQUIRE(!b.pending && !b.signaled && bytes <= b.data.size());
         b.source = source; b.bytes = bytes; b.pending = true;
         stages.push_back(stage);
-        const uint32_t pending = buffers[0].pending + buffers[1].pending + buffers[2].pending;
+        uint32_t pending = 0;
+        for (const auto& buf : buffers) pending += buf.pending;
         max_pending = std::max(max_pending, pending);
     }
     void write(uint32_t stage, uint64_t destination, uint32_t bytes) {
@@ -80,7 +81,7 @@ struct HostMteOps {
         buffers[stage].signaled = true;
     }
     void finish() {
-        REQUIRE(!buffers[0].pending && !buffers[1].pending && !buffers[2].pending);
+        for (const auto& buf : buffers) REQUIRE(!buf.pending);
         ++finishes;
         batches.push_back(stages); stages.clear();
         if (stop_on_finish)
@@ -100,8 +101,8 @@ struct IO {
     uint32_t services = 0, send_attempts = 0, backpressure_at = kNone;
     uint32_t submitted = 0, bypassed = 0, peak_pending = 0, stop_after_outputs = kNone;
     uint32_t stop_after_writes = kNone, stop_kind = 0, last_ready = kNone;
-    uint32_t row_slot = kNone, row_begin = 0, row_end = 0, row_batches = 0;
-    RowDesc rows[kBlockM]{};
+    uint32_t row_slot = kNone, row_begin = 0, row_end = 0, row_batches = 0, row_ub_offset = 0;
+    alignas(32) uint8_t row_cache[c::kRowCacheBytes]{};
     HostMteOps mte_ops;
     c::SegmentMte<HostMteOps> mte;
     IO(World& w, Rank& r, uint32_t worker);
@@ -134,12 +135,30 @@ struct IO {
     BlockDesc block(uint32_t s) const { return *block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s); }
     void prepare_rows(uint32_t s, uint32_t begin, uint32_t end) {
         REQUIRE(begin < end && end <= kBlockM);
-        row_slot = s; row_begin = begin; row_end = end; ++row_batches;
-        std::memcpy(rows, row_desc_ptr(run.workspace_base, run.regions, s, begin), (end - begin) * sizeof(RowDesc));
+        row_slot = s; row_begin = begin; row_end = end; row_ub_offset = 0; ++row_batches;
+        std::memcpy(row_cache, row_desc_ptr(run.workspace_base, run.regions, s, begin), (end - begin) * sizeof(RowDesc));
+    }
+    void prepare_rows_batch(const c::PreparedBlock* items, uint32_t count) {
+        bool copied = false;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (items[i].begin >= items[i].end) continue;
+            const uint32_t bytes = (items[i].end - items[i].begin) * sizeof(RowDesc);
+            REQUIRE(items[i].end <= kBlockM && items[i].ub_offset + bytes <= c::kRowCacheBytes);
+            std::memcpy(row_cache + items[i].ub_offset,
+                        row_desc_ptr(run.workspace_base, run.regions, items[i].slot, items[i].begin), bytes);
+            copied = true;
+        }
+        if (copied) ++row_batches;
+    }
+    void select_rows(uint32_t s, uint32_t begin, uint32_t end, uint32_t ub_offset) {
+        REQUIRE(begin < end && end <= kBlockM && ub_offset + (end - begin) * sizeof(RowDesc) <= c::kRowCacheBytes);
+        row_slot = s; row_begin = begin; row_end = end; row_ub_offset = ub_offset;
     }
     RowDesc row(uint32_t s, uint32_t m) const {
         REQUIRE(s == row_slot && m >= row_begin && m < row_end);
-        return rows[m - row_begin];
+        RowDesc value{};
+        std::memcpy(&value, row_cache + row_ub_offset + (m - row_begin) * sizeof(RowDesc), sizeof(RowDesc));
+        return value;
     }
     void submitted_block(bool bypass, uint32_t pending) {
         ++submitted;
@@ -597,14 +616,16 @@ static void test_partition_and_capacity() {
     REQUIRE(c::ub_plan(s, true, true, 1024).ok);
     const auto send_ub = c::send_ub_plan(5120);
     REQUIRE(send_ub.ok && send_ub.row_bytes == 10240u && send_ub.stride == 10240u);
-    constexpr uint32_t start = 8192u;
+    constexpr uint32_t start = c::kScratchBytes;
+    REQUIRE(c::kWqeBatch == 64u && start == 12288u);
     REQUIRE(c::kQueueBytes * 2u <= c::kCopyOffset && c::kCopyOffset + 4096u == start);
-    REQUIRE(send_ub.buffer[0] == start && send_ub.buffer[1] == start + 10240u &&
-            send_ub.buffer[2] == start + 20480u &&
-            send_ub.used == start + 30720u && send_ub.stages == 3u);
+    REQUIRE(send_ub.stages == c::kMaxSendMteStages && send_ub.stages == 5u);
+    for (uint32_t st = 0; st < send_ub.stages; ++st)
+        REQUIRE(send_ub.buffer[st] == start + st * 10240u);
+    REQUIRE(send_ub.used == start + 51200u);
     auto ep16 = c::send_ub_plan(5120, 16);
-    REQUIRE(ep16.peers == send_ub.used && ep16.used == start + 31744u);
-    REQUIRE(c::send_ub_plan(5120, kMaxRanks).used == start + 30720u + kMaxRanks * 64u);
+    REQUIRE(ep16.peers == send_ub.used && ep16.used == start + 52224u);
+    REQUIRE(c::send_ub_plan(5120, kMaxRanks).used == start + 51200u + kMaxRanks * 64u);
     auto tight = c::send_ub_plan((deep_gemm::UBSizeBytes - c::kScratchBytes) / 4u, kMaxRanks);
     REQUIRE(tight.ok && tight.stages == 2u && !tight.peers);
     RunConfig single{};
@@ -680,8 +701,9 @@ static void test_mixed_mte_and_exit_paths() {
     REQUIRE(mixed.ranks[1]->adapters[0]->mte_ops.finishes); // mapped peer MTE, no self rows
     for (const auto& rank : mixed.ranks) for (const auto& io : rank->adapters) {
         REQUIRE(io->mte.idle());
+        const uint32_t stages = io->mte_ops.stages_count();
         for (const auto& batch : io->mte_ops.batches)
-            for (size_t i = 0; i < batch.size(); ++i) REQUIRE(batch[i] == (i % 3u));
+            for (size_t i = 0; i < batch.size(); ++i) REQUIRE(batch[i] == (i % stages));
     }
     World urma(3, 8, 1, 0, 1, 2);
     urma.finish(); urma.verify();
@@ -932,8 +954,9 @@ static void test_reduce_batches() {
 }
 
 static void test_mte_windows() {
-    for (unsigned mode : {0u, 1u, 2u, 3u}) {
-        World world(1, 13, 1, 0, 13, 2);
+    for (unsigned mode : {0u, 1u, 2u, 3u, 4u}) {
+        const uint32_t slots = mode == 4u ? 12u : 13u;
+        World world(1, 13, 1, 0, slots, 2);
         auto& rank = *world.ranks[0];
         auto& io = *rank.adapters[0];
         const auto rows = rank.blocks[0];
@@ -942,7 +965,7 @@ static void test_mte_windows() {
         rank.shared.assign(rows.size(), false);
         world.hold_gdone = 0;
         for (unsigned i = 0; i < 20; ++i) world.progress();
-        REQUIRE(rank.published == 13 && !io.writes);
+        REQUIRE(rank.published == slots && !io.writes);
         if (mode == 1) io.backpressure_at = 2;
         if (mode == 2) io.stop_after_writes = 2;
         if (mode == 3) {
@@ -963,9 +986,19 @@ static void test_mte_windows() {
         if (mode == 1) REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::pressure)] == 1);
         world.finish(); world.verify();
         REQUIRE(io.writes == 13);
-        if (!mode) {
+        if (mode == 0) {
+            // Stage 3A: when DEnd fixes total_blocks <= slots <= kPendingBlocks,
+            // no mid-stream window drain is needed; stream straight to tail and
+            // amortize prepare_rows into ceil(13 / kRowBatchBlocks) = 2 batches.
+            REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::window)] == 0u);
+            REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::tail)] == 1u);
+            REQUIRE(io.row_batches == 2u);
+        }
+        if (mode == 4) {
+            // When total_blocks > slots (ring reuse), periodic window drains
+            // remain active so slot Free retirement never stalls D/G.
             REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::window)] == 13u / c::kPollEveryBlocks);
-            REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::tail)] == 1);
+            REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::tail)] == 1u);
         }
     }
 }
@@ -1767,7 +1800,7 @@ static void test_waits_and_failures() {
 
 int main() {
     test_partition_and_capacity(); std::puts("PASS partition and UB capacity");
-    test_segment_mte(5120, 3); test_segment_mte(51200, 2); std::puts("PASS whole-row two and three-stage MTE, odd segments, reuse and empty drains");
+    test_segment_mte(5120, 5); test_segment_mte(51200, 2); std::puts("PASS whole-row two to five-stage MTE, odd segments, reuse and empty drains");
     test_mixed_mte_and_exit_paths(); std::puts("PASS mixed MTE/URMA rows, backpressure, invalid row and stop during drain");
     test_stop_interval(); std::puts("PASS local/peer/pool stop cadence and unsent suffix after backpressure");
     test_push_resume(); std::puts("PASS PushState resumes, CQ-only retry and empty owners");

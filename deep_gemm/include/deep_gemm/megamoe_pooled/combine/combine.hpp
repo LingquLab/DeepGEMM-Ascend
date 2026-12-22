@@ -22,7 +22,7 @@ struct DeviceIO {
     SegmentMte<MteRowOps> mte;
     bool async_mte;
     __ubuf__ CachedPeer* peers = nullptr;
-    uint32_t first_row = 0, meta_map_offset = 0;
+    uint32_t first_row = 0, row_base_offset = kRowCacheOffset, meta_map_offset = 0;
     Reducer<Out, RMS> reducer;
     uint32_t configuration_error = 0;
 
@@ -107,6 +107,7 @@ struct DeviceIO {
     }
     __aicore__ void prepare_rows(uint32_t s, uint32_t begin, uint32_t end) {
         if (!async_mte) return;
+        row_base_offset = kRowCacheOffset;
         first_row = begin;
         const uint32_t bytes = (end - begin) * sizeof(RowDesc);
         auto* src = row_desc_ptr(run.workspace_base, run.regions, s, begin);
@@ -119,9 +120,35 @@ struct DeviceIO {
         fence<PIPE_MTE2, PIPE_S>(7u);
         asc_sync_data_barrier(DSB_UB);
     }
+    __aicore__ void prepare_rows_batch(const PreparedBlock* items, uint32_t count) {
+        if (!async_mte) return;
+        bool copied = false;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (items[i].begin >= items[i].end) continue;
+            if (!copied) {
+                fence<PIPE_S, PIPE_MTE2>(7u);
+                copied = true;
+            }
+            const uint32_t bytes = (items[i].end - items[i].begin) * sizeof(RowDesc);
+            auto* src = row_desc_ptr(run.workspace_base, run.regions, items[i].slot, items[i].begin);
+            auto* dst = reinterpret_cast<__ubuf__ uint8_t*>(
+                static_cast<uintptr_t>(kRowCacheOffset + items[i].ub_offset));
+            asc_copy_gm2ub_align(dst, reinterpret_cast<__gm__ uint8_t*>(src), 1, bytes, 0, 0,
+                false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, bytes, (bytes + 31u) & ~31u);
+        }
+        if (copied) {
+            fence<PIPE_MTE2, PIPE_S>(7u);
+            asc_sync_data_barrier(DSB_UB);
+        }
+    }
+    __aicore__ void select_rows(uint32_t, uint32_t begin, uint32_t, uint32_t ub_offset) {
+        row_base_offset = kRowCacheOffset + ub_offset;
+        first_row = begin;
+    }
     __aicore__ RowDesc row(uint32_t s, uint32_t m) const {
         if (async_mte) {
-            auto* r = reinterpret_cast<__ubuf__ const RowDesc*>(uintptr_t{kRowCacheOffset}) + (m - first_row);
+            auto* r = reinterpret_cast<__ubuf__ const RowDesc*>(
+                static_cast<uintptr_t>(row_base_offset)) + (m - first_row);
             return {r->src_rank, r->token, r->topk_pos, r->return_id, 0.f};
         }
         auto* r = row_desc_ptr(run.workspace_base, run.regions, s, m);

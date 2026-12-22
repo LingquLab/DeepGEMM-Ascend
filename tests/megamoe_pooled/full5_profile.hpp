@@ -17,7 +17,9 @@
 
 #include <deep_gemm/megamoe_pooled/common.hpp>
 #include <deep_gemm/megamoe_pooled/dispatch/trace.hpp>
+#include <deep_gemm/megamoe_pooled/weights/config.hpp>
 #include <deep_gemm/megamoe_pooled/gmm/gmm_kernel.hpp>
+#include <deep_gemm/megamoe_pooled/swiglu/swiglu_scheduler.hpp>
 
 #ifndef DEEP_GEMM_COMBINE_TRACE_LIGHT
 #define DEEP_GEMM_COMBINE_TRACE_LIGHT 1
@@ -53,6 +55,8 @@ static_assert(sizeof(WorkerEnvelope) == 128u);
 struct alignas(128) Full5ProfileBuffer {
     WorkerEnvelope env[p::kNumPools][kMaxProfileWorkersPerPool];
     pooled_combine_trace::LightRecord combine_light[kMaxProfileWorkersPerPool];
+    p::weights::WeightsTraceBuffer weights_trace;
+    p::swiglu::SwigluTraceBuffer swiglu_trace;
     p::GmmTraceBuffer gmm_trace;
     alignas(128) uint64_t dispatch_trace[kDispatchTraceWords];
 };
@@ -95,6 +99,10 @@ struct RankProfileSummary {
     double w_expand_max_us;
     double w_wait_wfree_mean_us;
     double w_util_pct;
+    double w_w1_expand_sum_us;
+    double w_w2_expand_sum_us;
+    double w_barrier_sum_us;
+    double w_wait_free_trace_us;
     uint64_t w_expanded_bytes;
 
     // Pool G (GMM, 32 AIC)
@@ -110,6 +118,11 @@ struct RankProfileSummary {
     double g_mte2_retire_mean_us;
     double g_fix_sync_mean_us;
     double g_aic_util_pct;
+    double g_idle_wait_w1_us;
+    double g_idle_wait_w2_us;
+    double g_idle_wait_w1w2_us;
+    double g_idle_wait_x_us;
+    double g_idle_wait_tail_us;
     uint32_t g_gmm1_tiles;
     uint32_t g_gmm2_tiles;
     uint32_t g_shared_tiles;
@@ -121,6 +134,11 @@ struct RankProfileSummary {
     double s_active_mean_us;
     double s_active_max_us;
     double s_util_pct;
+    double s_wait_plan_mean_us;
+    double s_wait_gu_mean_us;
+    double s_row_alpha_mean_us;
+    double s_tile_pipe_mean_us;
+    double s_retire_pub_mean_us;
     uint64_t s_total_slices;
 
     // Pool C (Combine)

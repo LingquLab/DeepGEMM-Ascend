@@ -68,6 +68,42 @@ struct alignas(128) WorkerTimingSlot {
 };
 static_assert(sizeof(WorkerTimingSlot) == 128u);
 
+// Optional zero-overhead per-worker timeline trace buffer (allocated externally only when --profile 1).
+inline constexpr uint32_t kWeightsTraceCapPerWorker = 256u;
+
+enum class WeightsTraceKind : uint32_t {
+    kNone = 0u,
+    kW1Expand = 1u,
+    kW2Expand = 2u,
+    kWaitWFree = 3u,
+    kBarrierWait = 4u,
+    kW1ReadyPub = 5u,
+    kW2ReadyPub = 6u,
+    kWaitCmd = 7u,
+};
+
+struct alignas(32) WeightsTraceEvent {
+    uint64_t begin_cycle;
+    uint64_t end_cycle;
+    uint32_t kind;
+    uint32_t expert;
+    uint32_t slot;
+    uint32_t layer;
+};
+static_assert(sizeof(WeightsTraceEvent) == 32u);
+
+struct alignas(128) WeightsWorkerTrace {
+    uint32_t count;
+    uint32_t overflow;
+    uint32_t reserved[30];
+    WeightsTraceEvent events[kWeightsTraceCapPerWorker];
+};
+static_assert(sizeof(WeightsWorkerTrace) % 128u == 0u);
+
+struct alignas(128) WeightsTraceBuffer {
+    WeightsWorkerTrace workers[kMaxAIVCores];
+};
+
 __aicore__ constexpr uint64_t required_w_private_bytes(uint32_t pool_size, bool with_timing = false) {
     const uint64_t slots_per_worker = with_timing ? 3ull : 2ull;
     return (1ull + slots_per_worker * static_cast<uint64_t>(pool_size)) * kSignalStrideBytes;
@@ -211,7 +247,7 @@ __aicore__ inline void load_weights_plan(const RunConfig& run, WeightsPlan& plan
     plan.local_experts = run.shape.num_ranks != 0u ? (run.shape.num_experts / run.shape.num_ranks) : 0u;
     plan.hidden = run.shape.hidden;
     plan.intermediate_hidden = run.shape.intermediate_hidden;
-    plan.reserved = 0u;
+    plan.reserved = run.reserved;
 
     plan.workspace_base = run.workspace_base;
     plan.w4_l1 = run.w4_l1;
@@ -242,7 +278,7 @@ __aicore__ inline void load_weights_plan_gm(__gm__ const RunConfig* run, Weights
     plan.local_experts = plan.num_ranks != 0u ? (num_experts / plan.num_ranks) : 0u;
     plan.hidden = run->shape.hidden;
     plan.intermediate_hidden = run->shape.intermediate_hidden;
-    plan.reserved = 0u;
+    plan.reserved = run->reserved;
 
     plan.workspace_base = run->workspace_base;
     plan.w4_l1 = run->w4_l1;

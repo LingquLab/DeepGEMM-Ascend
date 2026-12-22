@@ -9,6 +9,7 @@
 #include <cstdint>
 
 #include <deep_gemm/megamoe_pooled/common.hpp>
+#include <deep_gemm/megamoe_pooled/swiglu/swiglu_scheduler.hpp>
 
 #ifdef __CCE__
 #include <deep_gemm/ascend.hpp>
@@ -360,11 +361,17 @@ struct SwigluTileEngine {
     uint32_t cached_alpha_b = 0u;
     uint32_t cached_alpha_g = 0u;
 
-    __aicore__ inline void operator()(
+    template <bool kEnableTrace = false, typename Recorder = void>
+    __aicore__ inline void run_slice(
         const RunConfig& run,
         uint32_t b, uint32_t s, uint32_t g,
-        uint32_t kind, uint32_t valid, uint32_t a
+        uint32_t kind, uint32_t valid, uint32_t a,
+        Recorder* trace = nullptr
     ) {
+        uint64_t t_slice0 = 0ull;
+        if constexpr (kEnableTrace) {
+            if (trace != nullptr) t_slice0 = trace->now();
+        }
         const bool is_shared = (kind == static_cast<uint32_t>(BlockKind::kShared));
         const bool need_alpha_load =
             (!is_shared) && !(cached_alpha_valid && cached_alpha_b == b && cached_alpha_g == g);
@@ -390,6 +397,10 @@ struct SwigluTileEngine {
 
         // Issue Row MTE2 load (if needed) immediately followed by GU Tile 0 MTE2 load so Row
         // vector extraction on PIPE_V overlaps with GU Tile 0 transfer on PIPE_MTE2.
+        uint64_t t_ra0 = 0ull;
+        if constexpr (kEnableTrace) {
+            if (need_alpha_load && trace != nullptr) t_ra0 = trace->now();
+        }
         if (need_alpha_load) {
             const uint32_t raw_bytes = static_cast<uint32_t>(
                 aligned(static_cast<uint64_t>(valid) * kRowDescBytes, static_cast<uint64_t>(kDataBlockBytes)));
@@ -413,6 +424,9 @@ struct SwigluTileEngine {
             cached_alpha_valid = true;
             cached_alpha_b = b;
             cached_alpha_g = g;
+            if constexpr (kEnableTrace) {
+                if (trace != nullptr) trace->record(t_ra0, trace->now(), SwigluTraceKind::kRowAlpha, b, a, valid);
+            }
         }
 
         const uint32_t clamp_bits = float_to_u32_bits(clamp_val);
@@ -421,6 +435,10 @@ struct SwigluTileEngine {
         const bfloat16_t clamp_pos_bf16 = u16_bits_to_bf16(clamp_pos_raw);
         const bfloat16_t clamp_neg_bf16 = u16_bits_to_bf16(static_cast<uint16_t>(clamp_pos_raw ^ 0x8000u));
 
+        uint64_t t_tp0 = 0ull;
+        if constexpr (kEnableTrace) {
+            if (trace != nullptr) t_tp0 = trace->now();
+        }
         for (uint32_t tile = 0u; tile < num_tiles; ++tile) {
             const uint32_t st = tile & 1u;
             const uint32_t m0 = tile * kTileM;
@@ -481,6 +499,13 @@ struct SwigluTileEngine {
                 notify<PIPE_MTE3, PIPE_V>(kOutEmpty, st);
             }
         }
+        uint64_t t_rp0 = 0ull;
+        if constexpr (kEnableTrace) {
+            if (trace != nullptr) {
+                t_rp0 = trace->now();
+                trace->record(t_tp0, t_rp0, SwigluTraceKind::kTilePipe, b, a, valid);
+            }
+        }
 
         // MM-002 dual retirement before publishing ActReady[s, a] = g:
         //   1) PIPE_MTE3 -> PIPE_S ensures X2 and all 4 SF2 pairs are written;
@@ -492,6 +517,21 @@ struct SwigluTileEngine {
 
         const uint64_t act_idx = act_ready_flat_idx(s, a, a_max);
         release_signal_after_pipe_s(signal_ptr(run.workspace_base, run.regions.act_ready, act_idx), g);
+        if constexpr (kEnableTrace) {
+            if (trace != nullptr) {
+                const uint64_t t_end = trace->now();
+                trace->record(t_rp0, t_end, SwigluTraceKind::kRetirePub, b, a, valid);
+                trace->record(t_slice0, t_end, SwigluTraceKind::kSlice, b, a, valid);
+            }
+        }
+    }
+
+    __aicore__ inline void operator()(
+        const RunConfig& run,
+        uint32_t b, uint32_t s, uint32_t g,
+        uint32_t kind, uint32_t valid, uint32_t a
+    ) {
+        run_slice<false>(run, b, s, g, kind, valid, a);
     }
 };
 

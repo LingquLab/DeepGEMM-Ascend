@@ -1,0 +1,307 @@
+{
+  "schema_version": "1.0",
+  "date": "2026-12-22",
+  "cluster": {
+    "hardware": "4 nodes x 8 Ascend950DT (32P, superpod affinity)",
+    "cann_version": "9.2.2",
+    "tilexr_sdk": "tilexr-sdk-2018be38c187"
+  },
+  "workload": {
+    "implementation": "pooled-combine-i5",
+    "nnodes": 4,
+    "world_size": 32,
+    "tokens_per_rank": 1024,
+    "topk": 6,
+    "hidden": 5120,
+    "local_experts": 6,
+    "global_experts": 192,
+    "routed_blocks_per_rank": 48,
+    "shared_experts": 0,
+    "dtype": "bf16",
+    "rms_norm": false,
+    "aivs": 16,
+    "send_workers": 8,
+    "reduce_workers_dedicated": 8,
+    "wqe_batch": 32,
+    "slice_channels": 0,
+    "clock_align_mode": "each",
+    "d7_msprof_metrics": "--ai-core=on --aic-metrics=PipeUtilization"
+  },
+  "reference_runs": {
+    "baseline_a203138": {
+      "commit": "a2031385a03fabc3e6de1184a8090c3eb16dc524",
+      "plain_p50_us": 832.4785,
+      "d7_p50_us": 857.557,
+      "rank0_pipe_median": {
+        "task duration(us)": 851.721,
+        "aiv_time(us)": 851.42,
+        "aiv_vec_ratio": 0.041,
+        "aiv_scalar_ratio": 0.947,
+        "aiv_mte2_ratio": 0.104,
+        "aiv_mte3_ratio": 0.077,
+        "aiv_icache_miss_rate": 0.005
+      }
+    },
+    "p0_db56339": {
+      "commit": "db56339bdc8833d79a15dbdcab131d739aaa56a8",
+      "plain_p50_us": 547.083,
+      "d7_p50_us": 570.3585
+    },
+    "p2_7acc102": {
+      "commit": "7acc10223da24555a002ac3401195db3e26e1b55",
+      "plain_p50_us": 569.4495,
+      "d7_p50_us": 597.4475
+    }
+  },
+  "build": {
+    "task_id": "ep32-build-stage12",
+    "iteration": 3,
+    "event_id": "green-234cc537f8114465add5b5a433e1ac55",
+    "cache_refresh_rc": 0,
+    "artifacts": {
+      "s1_bace079": {
+        "commit": "bace079f6d2694300c4a4cd8de2c323018197e48",
+        "plain": {
+          "combine.o": "9ade26bc9e953fbe8a62b773e07833e5fd6995189903e676dd1f7d330d0b06a5",
+          "combine_distributed_host": "bc2c24307967d81d3584e895b776826c3e4daca96deef3d1f4e291c12184ec9b"
+        },
+        "d7": {
+          "combine.o": "8f8827c1bc697aa6cbad06a5c50a288739a2a2b8e921a04167b2f76ded047ba7",
+          "combine_distributed_host": "b97fcbd71332717eedf5d97be910581d104266150d7d901ae6352f5908e6b9d9"
+        }
+      },
+      "s2_be27228": {
+        "commit": "be27228b7121c99f024f31e8d6f38b4ceefe44a3",
+        "plain": {
+          "combine.o": "00a9cf1b7270b9eeb2954544c2ec75378855915d791a29c0c6c68b569465b4c6",
+          "combine_distributed_host": "6ef0fb8c90859545b714e8e2a6895b50c76be5946e9ed70304e23ece04065de0"
+        },
+        "d7": {
+          "combine.o": "8aa742d32a6b31d838f2604c5baec7962b3e9b396edc363659ed2dadade37980",
+          "combine_distributed_host": "f71bccf1d7075cc4815e3a92c10dc9b1e86ab8e69c1767298146afe1d4b2b855"
+        }
+      }
+    }
+  },
+  "runs": {
+    "s1_bace079": {
+      "label": "Stage 1: P1-clean + Send pipeline unblock",
+      "commit": "bace079f6d2694300c4a4cd8de2c323018197e48",
+      "task_id": "ep32-run-s1",
+      "iteration": 3,
+      "event_id": "green-1489d8821e2f422bb60580f5a7326a74",
+      "discarded_attempts": [
+        {
+          "iteration": 1,
+          "event_id": "green-b1b0bc0ab1d14fdcb9f30fd8d1adfd18",
+          "reason": "occupancy monitor rejected plain run due to concurrent external 8-node job"
+        },
+        {
+          "iteration": 2,
+          "event_id": "green-d1ab0c12e6a5488fa029a90e8b81e51a",
+          "reason": "occupancy monitor rejected plain run (foreign_pid_count=16 during external 8-node job)"
+        }
+      ],
+      "occupancy_valid": true,
+      "plain": {
+        "samples": 20,
+        "epoch_maxima_us": [
+          533.644, 550.384, 547.375, 552.57, 546.678,
+          538.24, 544.719, 540.394, 529.679, 540.71,
+          552.835, 552.516, 535.964, 518.021, 542.426,
+          556.134, 534.761, 544.49, 541.962, 552.581
+        ],
+        "min_us": 518.021,
+        "p50_us": 543.458,
+        "mean_us": 542.80415,
+        "p95_us": 552.835,
+        "max_us": 556.134,
+        "stddev_us": 9.157467091259472,
+        "first_us": 714.478,
+        "setup_host_us": 581.674,
+        "setup_device_us": 56.788
+      },
+      "d7": {
+        "samples": 10,
+        "epoch_maxima_us": [
+          522.946, 522.781, 521.244, 522.89, 523.674,
+          523.665, 531.592, 520.163, 533.124, 520.994
+        ],
+        "min_us": 520.163,
+        "p50_us": 522.918,
+        "mean_us": 524.3073,
+        "p95_us": 533.124,
+        "max_us": 533.124,
+        "stddev_us": 4.18739926565404,
+        "first_us": 724.979,
+        "setup_host_us": 603.984,
+        "setup_device_us": 58.072,
+        "key_intervals_us": {
+          "send.init": {"p50": 6.904, "p95": 7.295},
+          "send.peers": {"p50": 1.981, "p95": 2.313},
+          "send.data": {"p50": 363.9965, "mean": 365.3794, "p95": 378.461},
+          "send.first_wqe_to_db": {"p50": 2.1445, "p95": 3.267},
+          "send.db_span": {"p50": 314.0035, "mean": 315.3227, "p95": 337.642},
+          "send.last_db_to_cqe": {"p50": 29.616, "p95": 48.626},
+          "send.last_cqe_to_data_done": {"p50": 7.962, "mean": 7.0946, "p95": 8.573},
+          "data0.db_to_poll": {"p50": 20.684, "p95": 22.554},
+          "data0.db_to_cqe": {"p50": 21.105, "p95": 22.981},
+          "data1.db_to_cqe": {"p50": 54.6055, "p95": 61.381},
+          "data17.db_to_cqe": {"p50": 40.8735, "p95": 59.404},
+          "send.gather": {"p50": 6.226, "mean": 7.3485, "p95": 15.176},
+          "send.gather_to_ready_db": {"p50": 3.757, "p95": 4.009},
+          "send.notify": {"p50": 18.078, "p95": 20.877},
+          "ready.db_to_cqe": {"p50": 8.5625, "p95": 11.448},
+          "reduce.ready_spread": {"p50": 16.787, "p95": 26.128},
+          "reduce.local_last_db_to_all_ready": {"p50": 59.4065, "p95": 74.397},
+          "remote.ready_db_to_seen": {"p50": 7.558, "p95": 12.281},
+          "remote.ready_db_to_all_ready": {"p50": 15.3555, "p95": 23.073},
+          "reduce.ready_to_prefetch": {"p50": 3.426, "p95": 3.764},
+          "reduce.ready_to_emit": {"p50": 4.201, "p95": 4.776},
+          "reduce.ready_to_done": {"p50": 109.3955, "mean": 109.5535, "p95": 112.225},
+          "reduce.active_per_token": {"p50": 0.8277, "p95": 0.8494}
+        },
+        "pipe_utilization": {
+          "rank0": {
+            "rows": 10,
+            "pipe_median": {
+              "task duration(us)": 516.339,
+              "aiv_time(us)": 516.085,
+              "aiv_total_cycles": 13581036.5,
+              "aiv_vec_time(us)": 32.3435,
+              "aiv_vec_ratio": 0.063,
+              "aiv_scalar_time(us)": 443.969,
+              "aiv_scalar_ratio": 0.86,
+              "aiv_mte2_time(us)": 86.9285,
+              "aiv_mte2_ratio": 0.168,
+              "aiv_mte3_time(us)": 64.814,
+              "aiv_mte3_ratio": 0.125,
+              "aiv_icache_miss_rate": 0.009
+            }
+          },
+          "node0_all8": {
+            "rows": 80,
+            "pipe_median": {
+              "task duration(us)": 516.752,
+              "aiv_time(us)": 516.46,
+              "aiv_total_cycles": 13591712.5,
+              "aiv_vec_time(us)": 32.3515,
+              "aiv_vec_ratio": 0.063,
+              "aiv_scalar_time(us)": 454.775,
+              "aiv_scalar_ratio": 0.88,
+              "aiv_mte2_time(us)": 87.4305,
+              "aiv_mte2_ratio": 0.168,
+              "aiv_mte3_time(us)": 69.843,
+              "aiv_mte3_ratio": 0.1335,
+              "aiv_icache_miss_rate": 0.009
+            }
+          }
+        }
+      }
+    },
+    "s2_be27228": {
+      "label": "Stage 2: Stage 1 + 16-AIV collaborative Reduce",
+      "commit": "be27228b7121c99f024f31e8d6f38b4ceefe44a3",
+      "task_id": "ep32-run-s2",
+      "iteration": 1,
+      "event_id": "green-e9beb90997c74ff3a87de347182b5a86",
+      "occupancy_valid": true,
+      "plain": {
+        "samples": 20,
+        "epoch_maxima_us": [
+          567.926, 553.958, 560.166, 567.27, 554.525,
+          568.39, 552.531, 552.072, 573.104, 564.969,
+          555.112, 573.0, 564.245, 549.813, 557.025,
+          563.154, 563.796, 544.026, 578.818, 565.715
+        ],
+        "min_us": 544.026,
+        "p50_us": 563.475,
+        "mean_us": 561.48075,
+        "p95_us": 573.104,
+        "max_us": 578.818,
+        "stddev_us": 8.699455304069346,
+        "first_us": 731.106,
+        "setup_host_us": 781.503,
+        "setup_device_us": 55.549
+      },
+      "d7": {
+        "samples": 10,
+        "epoch_maxima_us": [
+          547.224, 553.716, 547.667, 546.23, 548.741,
+          550.155, 547.14, 550.899, 547.904, 547.876
+        ],
+        "min_us": 546.23,
+        "p50_us": 547.89,
+        "mean_us": 548.7552,
+        "p95_us": 553.716,
+        "max_us": 553.716,
+        "stddev_us": 2.125484641205384,
+        "first_us": 749.84,
+        "setup_host_us": 678.13,
+        "setup_device_us": 57.196,
+        "key_intervals_us": {
+          "send.init": {"p50": 7.195, "p95": 7.953},
+          "send.peers": {"p50": 2.233, "p95": 2.97},
+          "send.data": {"p50": 364.5415, "mean": 365.1895, "p95": 373.416},
+          "send.first_wqe_to_db": {"p50": 2.338, "p95": 3.262},
+          "send.db_span": {"p50": 314.2095, "mean": 315.6945, "p95": 338.622},
+          "send.last_db_to_cqe": {"p50": 29.6675, "p95": 39.72},
+          "send.last_cqe_to_data_done": {"p50": 8.027, "mean": 7.1937, "p95": 8.612},
+          "data0.db_to_poll": {"p50": 20.675, "p95": 22.734},
+          "data0.db_to_cqe": {"p50": 21.0715, "p95": 23.099},
+          "data1.db_to_cqe": {"p50": 54.633, "p95": 61.304},
+          "data17.db_to_cqe": {"p50": 40.7195, "p95": 50.849},
+          "send.gather": {"p50": 6.2525, "mean": 7.2549, "p95": 15.173},
+          "send.gather_to_ready_db": {"p50": 3.857, "p95": 4.159},
+          "send.notify": {"p50": 17.1565, "p95": 21.344},
+          "ready.db_to_cqe": {"p50": 7.406, "p95": 11.718},
+          "reduce.ready_spread": {"p50": 16.26, "p95": 20.348},
+          "reduce.local_last_db_to_all_ready": {"p50": 58.3315, "p95": 65.443},
+          "remote.ready_db_to_seen": {"p50": 6.313, "p95": 10.253},
+          "remote.ready_db_to_all_ready": {"p50": 13.888, "p95": 20.61},
+          "reduce.ready_to_prefetch": {"p50": 3.078, "p95": 3.487},
+          "reduce.ready_to_emit": {"p50": 3.726, "p95": 4.217},
+          "reduce.ready_to_done": {"p50": 56.502, "mean": 56.555, "p95": 57.846},
+          "reduce.all_ready_to_done": {"p50": 94.458, "mean": 94.7585, "p95": 101.546},
+          "reduce.active_per_token": {"p50": 0.8343, "p95": 0.8547}
+        },
+        "pipe_utilization": {
+          "rank0": {
+            "rows": 10,
+            "pipe_median": {
+              "task duration(us)": 545.931,
+              "aiv_time(us)": 545.665,
+              "aiv_total_cycles": 14364748.0,
+              "aiv_vec_time(us)": 32.4155,
+              "aiv_vec_ratio": 0.059,
+              "aiv_scalar_time(us)": 492.8545,
+              "aiv_scalar_ratio": 0.903,
+              "aiv_mte2_time(us)": 93.177,
+              "aiv_mte2_ratio": 0.17,
+              "aiv_mte3_time(us)": 64.6505,
+              "aiv_mte3_ratio": 0.1185,
+              "aiv_icache_miss_rate": 0.005
+            }
+          },
+          "node0_all8": {
+            "rows": 80,
+            "pipe_median": {
+              "task duration(us)": 538.455,
+              "aiv_time(us)": 538.175,
+              "aiv_total_cycles": 14169237.0,
+              "aiv_vec_time(us)": 32.4375,
+              "aiv_vec_ratio": 0.06,
+              "aiv_scalar_time(us)": 495.0285,
+              "aiv_scalar_ratio": 0.921,
+              "aiv_mte2_time(us)": 93.4135,
+              "aiv_mte2_ratio": 0.172,
+              "aiv_mte3_time(us)": 69.8965,
+              "aiv_mte3_ratio": 0.129,
+              "aiv_icache_miss_rate": 0.005
+            }
+          }
+        }
+      }
+    }
+  }
+}

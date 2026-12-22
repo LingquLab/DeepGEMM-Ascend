@@ -2484,3 +2484,15 @@ Stage 2-fix（`cdc8cc8`）刷新最佳成绩（`d7` 跌破 500 us 达 `485.670 u
 | **Stage 4（6+2 口）** | **`0f662ee` (`--qp-ports auto`)** | **413.922 / 1.068** | **442.614 / 0.961** | **329.678** | 282.429 | **26.063** | **71.893 / 67.419** | **402.15** / 77.35 / 56.15 |
 
 Stage 4（6+2 口）相对同份二进制纯 6 口将 `plain` P50 暴降 **-93.15 us（-18.37%）** 至 **`413.922 us`**（Min `412.645 us`，Stddev `1.068 us`，较基线 `832.479 us` 累计加速 **2.01× / -50.28%**），`d7` P50 降至 **`442.614 us`**（Stddev `0.961 us`），`send.last_db_to_cqe` 骤降 `-69.69 us` 至 `26.063 us`，`reduce.all_ready_to_done` 稳定在 `71.893 us`。详见 [Stage 3A-fix→Stage 4 实测报告](../../testing/results/combine-ep32-bs1024-e6-stage4-20261222/ep32-bs1024-e6-stage4-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-stage4-20261222/ep32-bs1024-e6-stage4-selected-evidence.json)。
+
+### EP32 / BS1024 / TopK6 / 6 local experts Stage 4 `full` 与 Stage 5A（8+8）/ Stage 5B（12+4）实测（6+2 口）: PASS (2026-12-22)
+
+同集群 4 机 32 张 Ascend950DT（CANN `9.2.2`，TileXR SDK `tilexr-sdk-2018be38c187`）上保持 `--qp-ports auto --intra-urma 0`，补测 Stage 4（`0f662ee`，8+8，WQE32）的 `full` 模式（同步修复 `tests/megamoe_pooled/combine_trace.hpp` 中协同 Reduce 下的 Host 侧 `reduce_local_count` 校验上界，设备 `combine.o` 哈希不变），并实测 Stage 5（`ee5ee94`：WQE64 + 批量 CQ commit + `tail_wait` stop 去重）的 `8+8`（`plain + d7 + full`）与 `12+4`（`plain + full`），全量 32 rank 校验通过且占用监控无外部干扰（`10+6` 已编译，按用户指令暂缓实测）：
+
+| 阶段 | Commit / 配比 | `plain` P50 / Min (us) | `d7` P50 (us) | `full` P50 (us) | `full` `send_data` / `slot_scan` / `stop_poll` | `full` `reduce_active` (专职) | node0 8卡 `scalar` / `mte2` / `mte3` (`full`, us) |
+|---|---|---:|---:|---:|---|---:|---|
+| Stage 4 | `0f662ee` (8+8, WQE32) | 413.922 / 412.645 | 442.614 | 438.966 | 319.17 / 227.90 / 36.20 | 67.83 | 399.78 / 77.91 / 56.38 |
+| **Stage 5A** | **`ee5ee94` (8+8, WQE64)** | **410.797 / 408.455** | **423.805** | 433.602 | 319.08 / 220.03 / 36.20 | **67.46** | 395.39 / 78.03 / 56.09 |
+| Stage 5B | `ee5ee94` (12+4, WQE64) | 412.756 / 410.427 | — | **421.687** | **296.42 / 151.39** / 50.96 | 74.88 | **375.10** / 79.78 / 61.29 |
+
+Stage 5A（8+8）刷新最优 `plain` P50 至 **`410.797 us`**（Min `408.455 us`，较基线 `832.479 us` 累计加速 **2.03× / -50.65%**），`d7` 骤降 `-18.81 us` 至 **`423.805 us`**（`send.db_span -24.01 us`，`send.last_cqe_to_data_done 8.03 → 1.16 us`，`data_doorbells 19 → 10`）；Stage 5B（12+4）将 `slot_scan` 砍掉 `-68.64 us` 并把 `send_data` 压至 6+2 口跨机线速上限 `296.42 us`，但 12 Send 核尾等增加（`stop_poll +14.75 us`）且 4 专职 Reduce 核增 `+7.43 us`，综合选型保持 `8+8` 默认。详见 [Stage 4 `full` 与 Stage 5A/5B 实测报告](../../testing/results/combine-ep32-bs1024-e6-stage5-20261222/ep32-bs1024-e6-stage5-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-stage5-20261222/ep32-bs1024-e6-stage5-selected-evidence.json)。

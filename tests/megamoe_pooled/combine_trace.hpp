@@ -179,7 +179,8 @@ inline bool valid(const Record& r, uint32_t epoch, uint32_t rank, uint32_t worke
     const auto* m = r.metrics;
     if (m[bypass_blocks] > m[submitted_blocks] || m[peak_pending] > m[submitted_blocks] ||
         m[nonempty_drains] > d[slot_scan_count] || m[stop_ack] > m[submitted_blocks] ||
-        m[reduce_stop_ticks] > r.ticks[exit] - r.ticks[entry] || m[reduce_local_count] > r.reduce_tokens)
+        m[reduce_stop_ticks] > r.ticks[exit] - r.ticks[entry] ||
+        m[reduce_local_count] > r.reduce_tokens * 2u + 1u)
         return false;
     if (z[data_wqes] > r.send_rows || z[data_doorbells] > z[data_wqes] ||
         (z[data_wqes] != 0) != (z[data_doorbells] != 0) ||

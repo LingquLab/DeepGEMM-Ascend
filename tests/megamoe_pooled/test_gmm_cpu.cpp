@@ -1318,6 +1318,168 @@ int test_error_and_abort_injection() {
     return 0;
 }
 
+// -----------------------------------------------------------------------------
+// Test 11: Dual-Queue Hysteresis Watermark, Ascending-Expert & Shared-Tail Order
+// -----------------------------------------------------------------------------
+
+struct RecordedOp {
+    uint32_t layer;
+    uint32_t b;
+    uint32_t expert;
+    uint32_t kind;
+};
+
+struct RecordingTileExecutor {
+    std::vector<RecordedOp> ops;
+    uint32_t gu_done[64]{};
+    uint32_t z_done[64]{};
+
+    void flush_pending() {}
+
+    template <typename AbortFn>
+    void execute(const RunConfig& cfg, const GmmTask& task, GmmDoneRecord& rec, AbortFn&&) {
+        rec.err_code = static_cast<uint32_t>(ErrorCode::kOk);
+        const uint32_t Amax = cfg.shape.a_max();
+        if (task.layer == 1u) {
+            const uint32_t num_a =
+                (task.kind == static_cast<uint32_t>(BlockKind::kShared)) ? cfg.shape.a_shared() : cfg.shape.a_routed();
+            HostAtomicMemOps::store32(
+                signal_ptr(cfg.workspace_base, cfg.regions.gu_ready, gu_ready_flat_idx(task.slot, task.n_tile, Amax)),
+                task.gen);
+            ++gu_done[task.slot];
+            if (gu_done[task.slot] == num_a) {
+                ops.push_back(RecordedOp{task.layer, task.b, task.expert, task.kind});
+                for (uint32_t a = 0u; a < num_a; ++a) {
+                    HostAtomicMemOps::store32(
+                        signal_ptr(cfg.workspace_base, cfg.regions.act_ready, act_ready_flat_idx(task.slot, a, Amax)),
+                        task.gen);
+                }
+                gu_done[task.slot] = 0u;
+            }
+        } else {
+            const uint32_t O = cfg.shape.num_z_slices();
+            HostAtomicMemOps::store32(
+                signal_ptr(cfg.workspace_base, cfg.regions.z_ready, z_ready_flat_idx(task.slot, task.n_tile, O)),
+                task.gen);
+            ++z_done[task.slot];
+            if (z_done[task.slot] == O) {
+                ops.push_back(RecordedOp{task.layer, task.b, task.expert, task.kind});
+                z_done[task.slot] = 0u;
+            }
+        }
+    }
+};
+
+int test_gmm2_hysteresis_watermark_and_expert_order() {
+    const uint32_t H = 1024u, I = 512u;
+
+    // A) Exact 3 x GMM1 -> 3 x GMM2 -> 3 x GMM1 -> 3 x GMM2 hysteresis watermark sequence
+    if constexpr (kGmm2WatermarkHi == 3u && kGmm2WatermarkLo == 0u) {
+        SimEnv env;
+        env.init(1u, 1u, 0u, 8u, 8u, 1u, H, I, 8u, 1u, 21u);
+        auto* ec = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, 0u);
+        ec->count = 6u;
+        ec->ready_epoch = 21u;
+        HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, 0u), 1u);
+        HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, 0u), 1u);
+        for (uint32_t b = 0u; b < 6u; ++b) {
+            auto* bs = block_slot_ptr(env.cfg.workspace_base, env.cfg.regions, b);
+            bs->desc = BlockDesc{21u, b, static_cast<uint32_t>(BlockKind::kRouted), 0u, 0u, 16u};
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.plan_ready, b), 1u);
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.x_ready, b), 1u);
+        }
+        HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.nblocks, 0u), 6u);
+        HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.d_end, 0u), 21u);
+
+        RecordingTileExecutor exec{};
+        run_gmm_worker<HostAtomicMemOps>(env.cfg, 0u, exec);
+        CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u)) == 21u);
+        CHECK(exec.ops.size() == 12u);
+        const uint32_t exp_layer[12] = {1u, 1u, 1u, 2u, 2u, 2u, 1u, 1u, 1u, 2u, 2u, 2u};
+        const uint32_t exp_block[12] = {0u, 1u, 2u, 0u, 1u, 2u, 3u, 4u, 5u, 3u, 4u, 5u};
+        for (uint32_t i = 0u; i < 12u; ++i) {
+            CHECK(exec.ops[i].layer == exp_layer[i]);
+            CHECK(exec.ops[i].b == exp_block[i]);
+        }
+    }
+
+    // B) Ascending active-expert ordering even when slots arrive out-of-order (e2, e0, e1)
+    {
+        SimEnv env;
+        env.init(1u, 3u, 0u, 8u, 8u, 1u, H, I, 8u, 1u, 22u);
+        const uint32_t slot_exp[3] = {2u, 0u, 1u};
+        for (uint32_t e = 0u; e < 3u; ++e) {
+            auto* ec = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, e);
+            ec->count = 1u;
+            ec->ready_epoch = 22u;
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e), 1u);
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e), 1u);
+        }
+        for (uint32_t s = 0u; s < 3u; ++s) {
+            auto* bs = block_slot_ptr(env.cfg.workspace_base, env.cfg.regions, s);
+            bs->desc = BlockDesc{22u, s, static_cast<uint32_t>(BlockKind::kRouted), slot_exp[s], 0u, 16u};
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.plan_ready, s), 1u);
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.x_ready, s), 1u);
+        }
+        HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.nblocks, 0u), 3u);
+        HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.d_end, 0u), 22u);
+
+        RecordingTileExecutor exec{};
+        run_gmm_worker<HostAtomicMemOps>(env.cfg, 0u, exec);
+        CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u)) == 22u);
+        CHECK(exec.ops.size() == 6u);
+        // GMM1 runs e0 -> e1 -> e2, then GMM2 runs e0 -> e1 -> e2
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            CHECK(exec.ops[i].layer == 1u && exec.ops[i].expert == i);
+            CHECK(exec.ops[3u + i].layer == 2u && exec.ops[3u + i].expert == i);
+        }
+    }
+
+    // C) Routed work executes ahead of Shared GMM2 when B is spacious (tail Combine overlap)
+    {
+        SimEnv env;
+        env.init(1u, 1u, 1u, 256u, 256u, 1u, H, I, 16u, 1u, 23u);
+        auto* ec = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, 0u);
+        ec->count = 4u;
+        ec->ready_epoch = 23u;
+        HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, 0u), 1u);
+        HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, 0u), 1u);
+        for (uint32_t s = 0u; s < 2u; ++s) {
+            auto* bs = block_slot_ptr(env.cfg.workspace_base, env.cfg.regions, s);
+            bs->desc = BlockDesc{23u, s, static_cast<uint32_t>(BlockKind::kShared), kNone, s * 128u, 128u};
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.plan_ready, s), 1u);
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.x_ready, s), 1u);
+        }
+        for (uint32_t s = 2u; s < 6u; ++s) {
+            auto* bs = block_slot_ptr(env.cfg.workspace_base, env.cfg.regions, s);
+            bs->desc = BlockDesc{23u, s, static_cast<uint32_t>(BlockKind::kRouted), 0u, 0u, 16u};
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.plan_ready, s), 1u);
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.x_ready, s), 1u);
+        }
+        HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.nblocks, 0u), 6u);
+        HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.d_end, 0u), 23u);
+
+        RecordingTileExecutor exec{};
+        run_gmm_worker<HostAtomicMemOps>(env.cfg, 0u, exec);
+        CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u)) == 23u);
+        CHECK(exec.ops.size() == 12u);
+        uint32_t last_routed_idx = 0u;
+        uint32_t first_shared_gmm2_idx = 100u;
+        for (uint32_t i = 0u; i < exec.ops.size(); ++i) {
+            if (exec.ops[i].kind == static_cast<uint32_t>(BlockKind::kRouted)) {
+                last_routed_idx = i;
+            } else if (exec.ops[i].layer == 2u && first_shared_gmm2_idx == 100u) {
+                first_shared_gmm2_idx = i;
+            }
+        }
+        CHECK(last_routed_idx < first_shared_gmm2_idx);
+    }
+
+    std::printf("[PASS] test_gmm2_hysteresis_watermark_and_expert_order (HI=%u/LO=%u, expert-ASC, shared-tail)\n",
+                kGmm2WatermarkHi, kGmm2WatermarkLo);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1325,6 +1487,7 @@ int main() {
     if (test_numerical_and_layout_f2_and_tails() != 0) return 1;
     if (test_protocol_edge_cases_and_rotation() != 0) return 1;
     if (test_error_and_abort_injection() != 0) return 1;
+    if (test_gmm2_hysteresis_watermark_and_expert_order() != 0) return 1;
     std::printf("ALL GMM standalone CPU functional/protocol/concurrency/fault tests PASSED.\n");
     return 0;
 }

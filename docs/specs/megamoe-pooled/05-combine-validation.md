@@ -2473,3 +2473,14 @@ Stage 1 彻底修复 P1 回退并刷新最佳成绩（`d7` P50 `522.918 us`，`s
 | Stage 3B | `36481b5` (`--intra-urma 1`) | 543.993 / 538.316 | 548.279 | 420.162 | 265.786 | 78.291 / **56.227** | 509.72 / **56.63** / **18.02** |
 
 Stage 2-fix（`cdc8cc8`）刷新最佳成绩（`d7` 跌破 500 us 达 `485.670 us`，较 Stage 1 降 `-37.25 us`；`plain` `508.367 us` / Min `486.944 us`，较基线累计加速 `1.64×`）；Stage 3A 将 `send.db_span` 压降 `-64.13 us` 且大幅降低 MTE 时间，但首门铃延后 `+10.97 us` 且提交期未收 CQE（`last_db_to_cqe 108.22 us`）导致 `send.data +25.44 us`；Stage 3B 验证 TileXR 支持同机 UDMA 并把 `aiv_mte3_time` 压至 `18.02 us`，但额外同机流量拥塞跨机 URMA 出口导致端到端反升 `+34.4 us`，结论保持默认 `--intra-urma 0`。详见 [Stage 2-fix→Stage 3A/3B 实测报告](../../testing/results/combine-ep32-bs1024-e6-stage23-20261222/ep32-bs1024-e6-stage23-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-stage23-20261222/ep32-bs1024-e6-stage23-selected-evidence.json)。
+
+### EP32 / BS1024 / TopK6 / 6 local experts Stage 3A-fix → Stage 4（6+2 口）实测（8+8，含 PipeUtilization）: PASS (2026-12-22)
+
+同集群 4 机 32 张 Ascend950DT（CANN `9.2.2`，TileXR SDK `tilexr-sdk-2018be38c187`）上仅编译一次 `0f662ee`（与 `7da1de3` 设备二进制等价），保持默认 `--intra-urma 0`，依次用 `--qp-ports six`（Stage 3A-fix，纯 6 口）与 `--qp-ports auto`（Stage 4，6+2 口按 rank 轮转）实测 `plain`（10/20）和 `d7`（3/10，启用 `--ai-core=on --aic-metrics=PipeUtilization`），全量 32 rank 校验通过且占用监控无外部干扰：
+
+| 阶段 | Commit / 开关 | `plain` P50 / Stddev (us) | `d7` P50 / Stddev (us) | `send.data` P50 | `send.db_span` P50 | `send.last_db_to_cqe` | `reduce.all_ready_to_done` / `collab` | node0 8卡 `scalar` / `mte2` / `mte3` time (us) |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| Stage 3A-fix | `0f662ee` (`--qp-ports six`) | 507.073 / 5.502 | 516.953 / 9.556 | 394.841 | **279.368** | 95.757 | 71.927 / 65.520 | 476.40 / 77.12 / 55.79 |
+| **Stage 4（6+2 口）** | **`0f662ee` (`--qp-ports auto`)** | **413.922 / 1.068** | **442.614 / 0.961** | **329.678** | 282.429 | **26.063** | **71.893 / 67.419** | **402.15** / 77.35 / 56.15 |
+
+Stage 4（6+2 口）相对同份二进制纯 6 口将 `plain` P50 暴降 **-93.15 us（-18.37%）** 至 **`413.922 us`**（Min `412.645 us`，Stddev `1.068 us`，较基线 `832.479 us` 累计加速 **2.01× / -50.28%**），`d7` P50 降至 **`442.614 us`**（Stddev `0.961 us`），`send.last_db_to_cqe` 骤降 `-69.69 us` 至 `26.063 us`，`reduce.all_ready_to_done` 稳定在 `71.893 us`。详见 [Stage 3A-fix→Stage 4 实测报告](../../testing/results/combine-ep32-bs1024-e6-stage4-20261222/ep32-bs1024-e6-stage4-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-stage4-20261222/ep32-bs1024-e6-stage4-selected-evidence.json)。

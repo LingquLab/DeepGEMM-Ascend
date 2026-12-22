@@ -86,6 +86,7 @@ enum class TraceEvent : uint64_t {
     kRecvBlockSelect = 49u,
     kRecvProgress = 52u,    // expert, src, batch observed by a probe
     kRecvEarlyIssue = 53u,  // block, first row, issued rows (not completion)
+    kRecvHelpCopy = 54u,    // block, owner worker, copied rows (helper steal)
     kRecvBlockBatch = 51u,  // block, src, batch actually selected
 
     // Completion anchor
@@ -267,6 +268,7 @@ inline const char* trace_event_name(TraceEvent ev) {
         case TraceEvent::kRecvProgress: return "RecvProgress";
         case TraceEvent::kRecvBlockBatch: return "RecvBlockBatch";
         case TraceEvent::kRecvEarlyIssue: return "RecvEarlyIssue";
+        case TraceEvent::kRecvHelpCopy: return "RecvHelpCopy";
         case TraceEvent::kRecvBlockSelect: return "RecvBlockSelect";
         case TraceEvent::kRecvReadyObserved: return "RecvReadyObserved";
         case TraceEvent::kDEndPublish: return "DEndPublish";

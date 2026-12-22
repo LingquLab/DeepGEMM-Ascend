@@ -154,7 +154,7 @@ struct Full5Options {
     std::string master_addr = "127.0.0.1";
     std::string profile_dir;
     std::string route = "balanced";            // balanced | empty-last
-    std::string intra_node = "mte";            // mte | urma
+    std::string intra_node = "auto";           // auto | mte | urma
     std::string qp_ports = "auto";             // auto (6+2 on world>=32) | six (all 32 six-port)
     std::string batch_metadata = "auto";       // auto | 0 | 1
     std::string clock_align_mode = "each";     // each | once
@@ -227,7 +227,8 @@ struct Full5Options {
         require(master_port >= 1u && master_port <= 65535u && domain <= 65535u - master_port,
                 "master-port + domain must fit in [1, 65535]");
         require(route == "balanced" || route == "empty-last", "--route must be balanced or empty-last");
-        require(intra_node == "mte" || intra_node == "urma", "--intra-node must be mte or urma");
+        require(intra_node == "auto" || intra_node == "mte" || intra_node == "urma",
+                "--intra-node must be auto, mte, or urma");
         require(qp_ports == "auto" || qp_ports == "six", "--qp-ports must be auto or six");
         require(batch_metadata == "auto" || batch_metadata == "0" || batch_metadata == "1",
                 "--batch-metadata must be auto, 0, or 1");
@@ -1044,7 +1045,37 @@ std::vector<p::CommChannelDesc> build_unified_channels(
         if (m == 0u) all_peers_mapped = false;
     }
 
-    const bool intra_node_urma = (o.intra_node == "urma") && !o.force_urma;
+    // Optional FullMesh query for --intra-node urma or auto (tokens >= 256).
+    uint64_t mesh_info_addr = 0u;
+    TileXR::UDMAInfo mesh_info{};
+    bool intra_node_urma = false;
+    const bool want_intra_urma = !o.force_urma && o.local_ranks > 1u &&
+        (o.intra_node == "urma" || (o.intra_node == "auto" && o.tokens >= 256u));
+    if (want_intra_urma) {
+        struct MeshView {
+            uint32_t version, slots, connected, local, mask, ready;
+            uint64_t generation, info, view;
+        } mesh{};
+        static_assert(sizeof(MeshView) == 48u);
+        using QueryMeshFn = int (*)(void*, MeshView*);
+        auto query_mesh = reinterpret_cast<QueryMeshFn>(::dlsym(RTLD_DEFAULT, "TileXRUDMAFullmeshQuery"));
+        const bool mesh_ok = (query_mesh != nullptr) &&
+            (query_mesh(rt.comm, &mesh) == 0 && mesh.version == 1u && mesh.ready != 0u && mesh.info != 0u);
+        if (o.intra_node == "urma") {
+            require(query_mesh != nullptr, "--intra-node urma requires TileXRUDMAFullmeshQuery");
+            require(mesh_ok, "TileXR FullMesh is not ready");
+        }
+        bool all_mesh_ok = true;
+        for (auto ok : rt.gather(uint32_t{mesh_ok})) {
+            if (ok == 0u) all_mesh_ok = false;
+        }
+        if (all_mesh_ok) {
+            intra_node_urma = true;
+            mesh_info_addr = mesh.info;
+            mesh_info = read_device<TileXR::UDMAInfo>(mesh_info_addr);
+        }
+    }
+
     bool any_urma_dispatch = false;
     for (uint32_t peer = 0u; peer < world; ++peer) {
         if (peer == rank) continue;
@@ -1071,24 +1102,6 @@ std::vector<p::CommChannelDesc> build_unified_channels(
             throw std::runtime_error("--batch-metadata 1 requires peerMems mapped for URMA peers");
         }
         run.flags |= d::kFlagBatchMetadata;
-    }
-
-    // Optional FullMesh query if --intra-node urma is requested.
-    uint64_t mesh_info_addr = 0u;
-    TileXR::UDMAInfo mesh_info{};
-    if (intra_node_urma && o.local_ranks > 1u) {
-        struct MeshView {
-            uint32_t version, slots, connected, local, mask, ready;
-            uint64_t generation, info, view;
-        } mesh{};
-        static_assert(sizeof(MeshView) == 48u);
-        using QueryMeshFn = int (*)(void*, MeshView*);
-        auto query_mesh = reinterpret_cast<QueryMeshFn>(::dlsym(RTLD_DEFAULT, "TileXRUDMAFullmeshQuery"));
-        require(query_mesh != nullptr, "--intra-node urma requires TileXRUDMAFullmeshQuery");
-        require(query_mesh(rt.comm, &mesh) == 0 && mesh.version == 1u && mesh.ready != 0u && mesh.info != 0u,
-                "TileXR FullMesh is not ready");
-        mesh_info_addr = mesh.info;
-        mesh_info = read_device<TileXR::UDMAInfo>(mesh_info_addr);
     }
 
     std::unordered_map<uint64_t, std::array<uint64_t, 2>> eid_cache;

@@ -3,6 +3,7 @@
 // TileXR owns registered peer memory and queues until global retirement/close.
 #include "combine_distributed.hpp"
 #include "combine_clock.hpp"
+#include "combine_snapshot_entry.hpp"
 #include <chrono>
 #include <deep_gemm/megamoe_pooled/combine/channels.hpp>
 #include <deep_gemm/megamoe_pooled/combine/engine.hpp>
@@ -71,6 +72,38 @@ struct Runtime {
     int64_t reference = 0, deadline = 0;
     pc::Model model{};
     Buffer output, weights, config, descriptors, handles;
+    static constexpr uint64_t table_version = 1;
+    Buffer peers;
+    t::PeerTableKey peer_key{};
+
+    // Called after retirement, host validation and upload, before the start
+    // barrier. A failed build cannot publish a partially initialized table.
+    void prepare_peers(const p::RunConfig& run) {
+        const auto key = t::peer_table_key(run);
+        if (peers.data && peer_key == key) return;
+        const auto start = std::chrono::steady_clock::now();
+        peers.close();
+        const auto layout = c::peer_table(run);
+        if (!layout.senders) return;
+        peers.allocate(layout.bytes());
+        acl_check(aclrtMemset(peers.data, peers.bytes, 0, peers.bytes), "clear peer table");
+        aclrtFuncHandle prepare = nullptr;
+        acl_check(aclrtBinaryGetFunction(binary, "pooled_combine_prepare_peers", &prepare), "find peer setup");
+        struct { void* config; void* table; uint64_t bytes; } params{config.data, peers.data, peers.bytes};
+        acl_check(aclrtLaunchKernelWithHostArgs(prepare, layout.senders, stream, nullptr,
+                  &params, sizeof(params), nullptr, 0), "prepare peer table");
+        acl_check(aclrtSynchronizeStream(stream), "retire I5 setup");
+        std::vector<uint32_t> bindings(layout.senders);
+        const auto bytes = layout.senders * sizeof(uint32_t);
+        acl_check(aclrtMemcpy(bindings.data(), bytes, reinterpret_cast<void*>(peers.address() + layout.binding_offset()),
+                             bytes, ACL_MEMCPY_DEVICE_TO_HOST), "read peer bindings");
+        for (auto word : bindings)
+            t::require(layout.valid(word, run.shape.rank), "peer registration or queue validation failed");
+        peer_key = key;
+        const auto us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start);
+        std::printf("COMBINE_PEER_SETUP rank=%u epoch=%u bytes=%u setup_host_us=%.3f\n",
+                    run.shape.rank, run.epoch, layout.bytes(), us.count());
+    }
 #ifdef DEEP_GEMM_COMBINE_TRACE
     Buffer traces;
     static constexpr size_t trace_bytes = sizeof(pooled_combine_trace::Output);
@@ -208,18 +241,14 @@ struct Runtime {
         }
         t::require(all_gather, "TileXR SDK lacks HostAllGatherTimeout");
         acl_check(aclrtBinaryLoadFromFile(o.binary.c_str(), nullptr, &binary), "load kernel binary");
-#ifdef DEEP_GEMM_COMBINE_TRACE_LIGHT
-        acl_check(aclrtBinaryGetFunction(binary, "pooled_combine_snapshot_light", &kernel), "find light trace entry");
-#elif defined(DEEP_GEMM_COMBINE_TRACE)
-        acl_check(aclrtBinaryGetFunction(binary, "pooled_combine_snapshot_trace", &kernel), "find trace entry");
-#else
-        acl_check(aclrtBinaryGetFunction(binary, "pooled_combine_snapshot", &kernel), "find C-only entry");
-#endif
+        acl_check(aclrtBinaryGetFunction(binary, COMBINE_STRINGIFY(COMBINE_SNAPSHOT_ENTRY), &kernel),
+                  "find Combine snapshot entry");
     }
     void close() {
         // All ranks reached the final verification barrier and every stream
         // retired before any registered storage or descriptor can be released.
         clock_data.close(); clock_bases.close();
+        peers.close();
         descriptors.close(); handles.close(); config.close(); weights.close(); output.close();
 #ifdef DEEP_GEMM_COMBINE_TRACE
         traces.close();
@@ -306,7 +335,9 @@ std::vector<p::CommChannelDesc> make_channels(Runtime& runtime, const t::Snapsho
 }
 
 #ifdef DEEP_GEMM_COMBINE_TRACE
-#ifdef DEEP_GEMM_COMBINE_TRACE_LIGHT
+#ifdef DEEP_GEMM_COMBINE_D7
+void print_trace(const pooled_combine_trace::Output& record, const char* prefix, uint32_t world) {
+#elif defined(DEEP_GEMM_COMBINE_TRACE_LIGHT)
 void print_trace(const pooled_combine_trace::Output& record, const char* prefix) {
 #else
 void print_trace(const pooled_combine_trace::Output& record, const char* prefix,
@@ -317,7 +348,47 @@ void print_trace(const pooled_combine_trace::Output& record, const char* prefix,
                 prefix, record.rank, record.epoch, record.worker, record.send_rows, record.reduce_tokens);
     for (uint32_t i = 0; i < pooled_combine_trace::point_count; ++i)
         std::printf("%s%llu", i ? "," : "", static_cast<unsigned long long>(record.ticks[i]));
-#ifndef DEEP_GEMM_COMBINE_TRACE_LIGHT
+#ifdef DEEP_GEMM_COMBINE_D7
+    const auto& d = record.timeline;
+    auto field = [](const char* name, uint64_t value) {
+        std::printf(",\"%s\":%llu", name, static_cast<unsigned long long>(value));
+    };
+    std::printf("]");
+    field("config_loaded", d.config_loaded);
+    field("io_built", d.io_built);
+    field("peers_done", d.peers_done);
+    field("all_data_done", d.all_data_done);
+    field("input_done", d.input_done);
+    field("reduce_emit", d.reduce_emit);
+    field("output_done", d.output_done);
+    auto peers = [world](const char* name, const uint64_t* ticks) {
+        std::printf(",\"%s\":[", name);
+        for (uint32_t i = 0; i < world && i < c::kTracePeers; ++i)
+            std::printf("%s%llu", i ? "," : "", static_cast<unsigned long long>(ticks[i]));
+        std::printf("]");
+    };
+    peers("ready_sent", d.ready_sent);
+    peers("observed", d.observed);
+    field("batch_count", d.batches);
+    std::printf(",\"batches\":[");
+    for (uint32_t i = 0; i < d.batches && i < c::kTraceBatches; ++i) {
+        const auto& b = d.batch[i];
+        std::printf("%s{\"index\":%u", i ? "," : "", i);
+        field("rows", b.rows);
+        field("ready_mask", b.ready_mask);
+        field("first_built", b.first_built);
+        field("last_built", b.last_built);
+        field("copy_begin", b.copy_begin);
+        field("copy_done", b.copy_done);
+        field("db_begin", b.db_begin);
+        field("db_end", b.db_end);
+        field("first_poll", b.first_poll);
+        field("misses", b.misses);
+        field("cqe", b.cqe);
+        field("retired", b.retired);
+        std::printf("}");
+    }
+#elif !defined(DEEP_GEMM_COMBINE_TRACE_LIGHT)
     std::printf("],\"work\":[");
     for (uint32_t i = 0; i < pooled_combine_trace::work_count; ++i)
         std::printf("%s%llu", i ? "," : "", static_cast<unsigned long long>(record.work[i]));
@@ -355,14 +426,26 @@ void execute(Runtime& runtime, const t::Options& options) {
                "TileXR peer-memory capacity changed");
     const uint64_t workspace = reinterpret_cast<uintptr_t>(runtime.args->peerMems[options.rank()]) + kPayloadOffset;
     // Reject mismatched shapes/options before interpreting any remote region.
-    const std::array<uint64_t, 20> contract{options.nnodes, options.tokens, options.topk, options.hidden,
-        options.shared, options.aivs, options.iterations, options.fp32, options.rms,
+    const auto groups = c::groups(options.aivs);
+    const auto slice = c::ub_plan(snapshot.run.shape, options.fp32, options.rms).q;
+#ifdef DEEP_GEMM_COMBINE_D7_TOKEN
+    constexpr uint64_t token_probe = 1;
+#else
+    constexpr uint64_t token_probe = 0;
+#endif
+    const std::array<uint64_t, 23> contract{options.nnodes, options.tokens, options.topk, options.hidden,
+        options.local_experts, options.shared, options.aivs, options.iterations, options.fp32, options.rms,
         snapshot.run.workspace_bytes, kPayloadOffset, p::kProtocolVersion, options.clock_align,
         options.warmup, options.lead_us, Runtime::trace_bytes, options.align_each, c::kWqeBatch,
-        DEEP_GEMM_COMBINE_R3, DEEP_GEMM_COMBINE_M2};
+        groups.send, slice, token_probe, Runtime::table_version};
     for (const auto& peer : runtime.gather(contract)) t::require(peer == contract, "rank test configuration mismatch");
-    std::printf("COMBINE_BUILD rank=%u r3=%u m2=%u wqe=%u trace_bytes=%zu\n", options.rank(),
-                unsigned(DEEP_GEMM_COMBINE_R3), unsigned(DEEP_GEMM_COMBINE_M2), c::kWqeBatch, Runtime::trace_bytes);
+#ifdef DEEP_GEMM_COMBINE_D7
+    t::require(options.world() <= c::kTracePeers && options.aivs == 16u && options.tokens > 0u &&
+               options.topk == 6u && options.hidden == 5120u && !options.shared && !options.fp32 &&
+               !options.rms && slice == options.hidden, "D7 requires the full-width 16-AIV TopK6 H5120 BF16 profile");
+#endif
+    std::printf("COMBINE_BUILD rank=%u wqe=%u send=%u reduce=%u slice=%u trace_bytes=%zu\n", options.rank(),
+                c::kWqeBatch, groups.send, groups.reduce, slice, Runtime::trace_bytes);
     const auto channels = make_channels(runtime, snapshot);
     runtime.prepare_clock(snapshot.run.workspace_bytes);
     runtime.output.allocate(snapshot.output_bytes() + 128u);
@@ -400,6 +483,7 @@ void execute(Runtime& runtime, const t::Options& options) {
         acl_check(aclrtMemcpy(reinterpret_cast<void*>(workspace), snapshot.run.workspace_bytes,
                              snapshot.image(), snapshot.run.workspace_bytes, ACL_MEMCPY_HOST_TO_DEVICE), "upload snapshot");
         runtime.config.upload(&snapshot.run, sizeof(snapshot.run));
+        runtime.prepare_peers(snapshot.run);
         acl_check(aclrtMemset(runtime.output.data, runtime.output.bytes, 0xcc, runtime.output.bytes), "output guards");
 #ifdef DEEP_GEMM_COMBINE_TRACE
         acl_check(aclrtMemset(runtime.traces.data, runtime.traces.bytes, 0, runtime.traces.bytes), "reset traces");
@@ -407,14 +491,15 @@ void execute(Runtime& runtime, const t::Options& options) {
         runtime.barrier(uint64_t{epoch} * 4u + 1u);
         const auto barrier_exit = std::chrono::steady_clock::now();
         if (options.align_before(iteration)) runtime.align_epoch(epoch);
+        void* parameters[] = {runtime.config.data,
 #ifdef DEEP_GEMM_COMBINE_TRACE
-        struct { void* config; void* records; } parameters{runtime.config.data, runtime.traces.data};
-#else
-        struct { void* config; } parameters{runtime.config.data};
+            runtime.traces.data,
 #endif
+            runtime.peers.data,
+        };
         const auto launch_start = std::chrono::steady_clock::now();
         acl_check(aclrtLaunchKernelWithHostArgs(runtime.kernel, options.aivs, runtime.stream, nullptr,
-                  &parameters, sizeof(parameters), nullptr, 0), "launch pooled Combine");
+                  parameters, sizeof(parameters), nullptr, 0), "launch pooled Combine");
         const auto launch_end = std::chrono::steady_clock::now();
         acl_check(aclrtSynchronizeStream(runtime.stream), "retire Combine stream");
         if (options.align_before(iteration)) runtime.verify_release(epoch);
@@ -445,7 +530,10 @@ void execute(Runtime& runtime, const t::Options& options) {
         for (uint32_t worker = 0; worker < options.aivs; ++worker) {
             const auto& record = traces[worker];
             const bool sender = worker < group.send, reducer = options.aivs == 1 || !sender;
-#ifdef DEEP_GEMM_COMBINE_TRACE_LIGHT
+#ifdef DEEP_GEMM_COMBINE_D7
+            if (!pooled_combine_trace::valid_stages(record, epoch, options.rank(), worker, sender, reducer)) {
+                print_trace(record, "COMBINE_TRACE_LIGHT_INVALID", options.world());
+#elif defined(DEEP_GEMM_COMBINE_TRACE_LIGHT)
             if (!pooled_combine_trace::valid_stages(record, epoch, options.rank(), worker, sender, reducer)) {
                 print_trace(record, "COMBINE_TRACE_LIGHT_INVALID");
 #else
@@ -456,18 +544,34 @@ void execute(Runtime& runtime, const t::Options& options) {
                 std::fflush(stdout);
                 t::require(false, "invalid trace identity or event order");
             }
+#ifdef DEEP_GEMM_COMBINE_D7
+            uint32_t expected_wqes = 0;
+#endif
             uint32_t send_rows = 0;
             if (sender) for (uint32_t block = 0; block < snapshot.nblocks; ++block) {
                 const auto* desc = p::block_desc_ptr(snapshot.host_base() + snapshot.run.regions.block_desc.offset, block);
                 const auto segment = c::partition(desc->valid, desc->b, worker, group.send);
                 send_rows += segment.end - segment.begin;
+#ifdef DEEP_GEMM_COMBINE_D7
+                for (uint32_t row = segment.begin; row < segment.end; ++row) {
+                    const auto* r = p::row_desc_ptr(snapshot.host_base(), snapshot.run.regions, block, row);
+                    expected_wqes += r->src_rank / t::kLocalRanks != options.node_rank;
+                }
+#endif
             }
             const uint32_t local = options.aivs == 1 ? 0 : worker - group.send;
             const uint32_t reduce_tokens = reducer && local < options.tokens ?
                 1u + (options.tokens - 1u - local) / group.reduce : 0u;
             t::require(record.send_rows == send_rows && record.reduce_tokens == reduce_tokens,
                        "trace row/token count mismatch");
-#ifdef DEEP_GEMM_COMBINE_TRACE_LIGHT
+#ifdef DEEP_GEMM_COMBINE_D7
+            if (!pooled_combine_trace::valid_timeline(record, options.world(), group.send, expected_wqes, token_probe)) {
+                print_trace(record, "COMBINE_D7_INVALID", options.world());
+                std::fflush(stdout);
+                t::require(false, "invalid D7 batch, Ready or token timeline");
+            }
+            print_trace(record, "COMBINE_D7", options.world());
+#elif defined(DEEP_GEMM_COMBINE_TRACE_LIGHT)
             print_trace(record, "COMBINE_TRACE_LIGHT");
 #else
             if (sender) {

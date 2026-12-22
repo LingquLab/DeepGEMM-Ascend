@@ -1,0 +1,1805 @@
+{
+  "status": "PASS",
+  "date_utc": "2026-12-21",
+  "revision": "a5b9d33a4d068cff40920be199aa730ca5fa0210",
+  "branch": "codex/megamoe-pooled-combine",
+  "hosts": [
+    "7.248.102.61",
+    "7.248.102.62"
+  ],
+  "snapshot": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf",
+  "run_name": "combine-6162-a5b9d33-clean-780c721c5de4",
+  "baseline": "v1",
+  "fastest": "v7",
+  "world": 16,
+  "tokens_per_rank": 256,
+  "hidden": 5120,
+  "topk": 6,
+  "dtype": "BF16",
+  "aivs": 16,
+  "wqe_batch": 32,
+  "shared": 0,
+  "rms": false,
+  "clock_align": 1,
+  "clock_align_mode": "each",
+  "metric": "Exact named Combine msprof Task Duration(us), per-epoch maximum over 16 ranks",
+  "environment": {
+    "device_model": "Ascend950DT",
+    "arch": "aarch64",
+    "cann_root": "/usr/local/Ascend/cann-9.2.0",
+    "tilexr_prefix": "/home/cyj/combine32-compare/install",
+    "tilexr_library_sha256": "ce5567f8e3d117a7b443095f49a37917ebcc0450d4ceb094c0afed3b6619104b",
+    "tilexr_source_commit": null,
+    "dependencies_installed": false,
+    "archive_eol": "LF"
+  },
+  "provenance": "Selected numeric evidence reconstructed from returned cross-zone RESULT summaries; not a raw CSV export.",
+  "receipts": [
+    {
+      "phase": "prepare",
+      "task_id": "combine-6162-a5b9d33-variants-prepare-20261221",
+      "iteration": 1,
+      "result_event_id": "green-7ee27884f79c4f04b912fc243b680f77",
+      "status": "PASS",
+      "execution_exit_code": 0,
+      "script_commit": "0d0246f72e21fac0d5c6d0e5b7e2066dff60a380",
+      "script_entry": "combine_a5b9d33_variants_prepare.py",
+      "ai_review": false
+    },
+    {
+      "phase": "plain",
+      "task_id": "combine-6162-a5b9d33-variants-clean-profile-20261221",
+      "iteration": 1,
+      "result_event_id": "green-a4d7e60974af450a83e38c6b265fdab5",
+      "status": "PASS",
+      "execution_exit_code": 0,
+      "script_commit": "0d0246f72e21fac0d5c6d0e5b7e2066dff60a380",
+      "script_entry": "combine_a5b9d33_variants_clean.py",
+      "ai_review": false
+    },
+    {
+      "phase": "light",
+      "task_id": "combine-6162-a5b9d33-v7-light-20261221",
+      "iteration": 1,
+      "result_event_id": "green-a31b8e18cf00474d9c7f1272040f4b2e",
+      "status": "PASS",
+      "execution_exit_code": 0,
+      "script_commit": "0d0246f72e21fac0d5c6d0e5b7e2066dff60a380",
+      "script_entry": "combine_a5b9d33_fastest_light.py",
+      "ai_review": false
+    }
+  ],
+  "phases": {
+    "v1": {
+      "status": "PASS",
+      "label": "V1 baseline",
+      "flags": [
+        1,
+        0,
+        32
+      ],
+      "optimizations": [
+        0,
+        0,
+        0
+      ],
+      "port": 29931,
+      "kernel": "pooled_combine_snapshot",
+      "iterations": 30,
+      "warmup": 10,
+      "measured": 20,
+      "checked_rank_rounds": 480,
+      "retained_rank_samples": 320,
+      "accepted_attempt": 1,
+      "performance_valid": true,
+      "build_dir": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/v1",
+      "artifacts": {
+        "combine.o": {
+          "bytes": 125992,
+          "sha256": "78831724f79dec46fdbf10bf3a1348bfbb2b320a318acb7e6030133da77774fd"
+        },
+        "combine_distributed_host": {
+          "bytes": 147896,
+          "sha256": "a54e9801e252fb9dfa5c7d1042500c0490514e99097d1b3161469c14cedb0aeb"
+        },
+        "matching_on_both_hosts": true
+      },
+      "epoch_maxima_us": [
+        193.452,
+        195.317,
+        196.005,
+        195.135,
+        194.52,
+        197.262,
+        195.26,
+        195.909,
+        194.563,
+        195.587,
+        195.447,
+        195.991,
+        193.696,
+        194.977,
+        195.153,
+        193.689,
+        193.487,
+        196.446,
+        197.75,
+        195.499
+      ],
+      "statistics": {
+        "samples": 20,
+        "min_us": 193.452,
+        "mean_us": 195.25725,
+        "median_us": 195.2885,
+        "p95_us": 197.262,
+        "max_us": 197.75,
+        "stddev_us": 1.135660727286104
+      },
+      "rank_medians_us": {
+        "0": 193.36,
+        "1": 192.8965,
+        "2": 192.856,
+        "3": 192.875,
+        "4": 192.445,
+        "5": 192.9105,
+        "6": 192.2295,
+        "7": 192.4575,
+        "8": 192.5985,
+        "9": 192.609,
+        "10": 192.5065,
+        "11": 192.967,
+        "12": 192.4855,
+        "13": 193.799,
+        "14": 191.954,
+        "15": 193.247
+      },
+      "clock_alignment": {
+        "enabled": 1,
+        "mode": "each",
+        "calibrations_per_rank": 20,
+        "model_count": 320,
+        "calibration_epochs_checked": [
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30
+        ],
+        "warmup_explicit": 10,
+        "error_halfwidth_us": {
+          "max": 3.206,
+          "mean": 1.51985,
+          "median": 1.3095,
+          "min": 0.0,
+          "p95": 2.823,
+          "samples": 320
+        },
+        "release_skew_us": {
+          "max": 0.001,
+          "mean": 0.001,
+          "median": 0.001,
+          "min": 0.001,
+          "p95": 0.001,
+          "samples": 20
+        }
+      },
+      "nodes": [
+        {
+          "host": "7.248.102.61",
+          "node_rank": 0,
+          "status": "PASS",
+          "correctness_status": "PASS",
+          "exit_code": 0,
+          "passed_ranks": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "round_passes": 240,
+          "cleanup_errors": [],
+          "own_ranks_remaining": [],
+          "run_root": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v1-a1-node0",
+          "report_path": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v1-a1-node0/node0.json",
+          "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v1-a1-node0/v1/node0-20261221T065919Z-nv9g1vev",
+          "log_root": "/home/cyj/combine-6162-a5b9d33-clean-780c721c5de4/v1-attempt1-node0",
+          "monitor": {
+            "polls": 38,
+            "device_observations": 304,
+            "foreign_pid_count": 0,
+            "foreign_pids": [],
+            "indeterminate_observations": 0,
+            "monitor_errors": [],
+            "owned_devices_observed": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "performance_valid": true,
+            "thread_stopped": true,
+            "max_poll_gap_seconds": 1.2815503620076925
+          }
+        },
+        {
+          "host": "7.248.102.62",
+          "node_rank": 1,
+          "status": "PASS",
+          "correctness_status": "PASS",
+          "exit_code": 0,
+          "passed_ranks": [
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15
+          ],
+          "round_passes": 240,
+          "cleanup_errors": [],
+          "own_ranks_remaining": [],
+          "run_root": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v1-a1-node1",
+          "report_path": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v1-a1-node1/node1.json",
+          "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v1-a1-node1/v1/node1-20261221T065919Z-a1tx9vqx",
+          "log_root": "/home/cyj/combine-6162-a5b9d33-clean-780c721c5de4/v1-attempt1-node1",
+          "monitor": {
+            "polls": 38,
+            "device_observations": 304,
+            "foreign_pid_count": 0,
+            "foreign_pids": [],
+            "indeterminate_observations": 0,
+            "monitor_errors": [],
+            "owned_devices_observed": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "performance_valid": true,
+            "thread_stopped": true,
+            "max_poll_gap_seconds": 1.310896768933162
+          }
+        }
+      ],
+      "change_pct_vs_v1": {
+        "median_us": 0.0,
+        "mean_us": 0.0,
+        "p95_us": 0.0
+      },
+      "p50_speedup_vs_v1": 1.0
+    },
+    "v4": {
+      "status": "PASS",
+      "label": "V1 + F1",
+      "flags": [
+        1,
+        0,
+        32
+      ],
+      "optimizations": [
+        1,
+        0,
+        0
+      ],
+      "port": 29934,
+      "kernel": "pooled_combine_snapshot",
+      "iterations": 30,
+      "warmup": 10,
+      "measured": 20,
+      "checked_rank_rounds": 480,
+      "retained_rank_samples": 320,
+      "accepted_attempt": 1,
+      "performance_valid": true,
+      "build_dir": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/v4",
+      "artifacts": {
+        "combine.o": {
+          "bytes": 125992,
+          "sha256": "7291c17172754bf8b3df76474a2f431ae820eaf92041c2e5ff831c8e58a31de8"
+        },
+        "combine_distributed_host": {
+          "bytes": 147896,
+          "sha256": "ca9799aa6d8ec899c0428e49030d8ec39c84f9d7de08cc228b3da8c4eb2a254b"
+        },
+        "matching_on_both_hosts": true
+      },
+      "epoch_maxima_us": [
+        191.496,
+        189.343,
+        191.562,
+        192.719,
+        191.369,
+        190.825,
+        190.765,
+        189.926,
+        191.129,
+        192.152,
+        191.015,
+        190.809,
+        190.069,
+        190.912,
+        193.078,
+        191.637,
+        190.076,
+        189.756,
+        190.484,
+        190.218
+      ],
+      "statistics": {
+        "samples": 20,
+        "min_us": 189.343,
+        "mean_us": 190.96699999999998,
+        "median_us": 190.86849999999998,
+        "p95_us": 192.719,
+        "max_us": 193.078,
+        "stddev_us": 0.9453591381057278
+      },
+      "rank_medians_us": {
+        "0": 188.7175,
+        "1": 189.096,
+        "2": 189.656,
+        "3": 189.121,
+        "4": 188.423,
+        "5": 188.5565,
+        "6": 188.445,
+        "7": 188.385,
+        "8": 187.619,
+        "9": 188.862,
+        "10": 187.802,
+        "11": 188.963,
+        "12": 189.026,
+        "13": 188.758,
+        "14": 188.011,
+        "15": 187.923
+      },
+      "clock_alignment": {
+        "enabled": 1,
+        "mode": "each",
+        "calibrations_per_rank": 20,
+        "model_count": 320,
+        "calibration_epochs_checked": [
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30
+        ],
+        "warmup_explicit": 10,
+        "error_halfwidth_us": {
+          "max": 3.098,
+          "mean": 1.551453125,
+          "median": 1.309,
+          "min": 0.0,
+          "p95": 2.809,
+          "samples": 320
+        },
+        "release_skew_us": {
+          "max": 0.001,
+          "mean": 0.001,
+          "median": 0.001,
+          "min": 0.001,
+          "p95": 0.001,
+          "samples": 20
+        }
+      },
+      "nodes": [
+        {
+          "host": "7.248.102.61",
+          "node_rank": 0,
+          "status": "PASS",
+          "correctness_status": "PASS",
+          "exit_code": 0,
+          "passed_ranks": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "round_passes": 240,
+          "cleanup_errors": [],
+          "own_ranks_remaining": [],
+          "run_root": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v4-a1-node0",
+          "report_path": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v4-a1-node0/node0.json",
+          "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v4-a1-node0/v4/node0-20261221T070006Z-63jai8nv",
+          "log_root": "/home/cyj/combine-6162-a5b9d33-clean-780c721c5de4/v4-attempt1-node0",
+          "monitor": {
+            "polls": 27,
+            "device_observations": 216,
+            "foreign_pid_count": 0,
+            "foreign_pids": [],
+            "indeterminate_observations": 0,
+            "monitor_errors": [],
+            "owned_devices_observed": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "performance_valid": true,
+            "thread_stopped": true,
+            "max_poll_gap_seconds": 1.2323682580026798
+          }
+        },
+        {
+          "host": "7.248.102.62",
+          "node_rank": 1,
+          "status": "PASS",
+          "correctness_status": "PASS",
+          "exit_code": 0,
+          "passed_ranks": [
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15
+          ],
+          "round_passes": 240,
+          "cleanup_errors": [],
+          "own_ranks_remaining": [],
+          "run_root": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v4-a1-node1",
+          "report_path": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v4-a1-node1/node1.json",
+          "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v4-a1-node1/v4/node1-20261221T070006Z-ym2jhd5m",
+          "log_root": "/home/cyj/combine-6162-a5b9d33-clean-780c721c5de4/v4-attempt1-node1",
+          "monitor": {
+            "polls": 27,
+            "device_observations": 216,
+            "foreign_pid_count": 0,
+            "foreign_pids": [],
+            "indeterminate_observations": 0,
+            "monitor_errors": [],
+            "owned_devices_observed": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "performance_valid": true,
+            "thread_stopped": true,
+            "max_poll_gap_seconds": 1.2067202869802713
+          }
+        }
+      ],
+      "change_pct_vs_v1": {
+        "median_us": -2.2633181165301663,
+        "mean_us": -2.197229552295765,
+        "p95_us": -2.3030284596120887
+      },
+      "p50_speedup_vs_v1": 1.0231573046364382
+    },
+    "v5": {
+      "status": "PASS",
+      "label": "V1 + S6",
+      "flags": [
+        1,
+        0,
+        32
+      ],
+      "optimizations": [
+        0,
+        1,
+        0
+      ],
+      "port": 29935,
+      "kernel": "pooled_combine_snapshot",
+      "iterations": 30,
+      "warmup": 10,
+      "measured": 20,
+      "checked_rank_rounds": 480,
+      "retained_rank_samples": 320,
+      "accepted_attempt": 1,
+      "performance_valid": true,
+      "build_dir": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/v5",
+      "artifacts": {
+        "combine.o": {
+          "bytes": 125992,
+          "sha256": "56ff5f85ec44468f95e5af1e4b939d78f001b7a6814dc7f55a1882ce8b28e642"
+        },
+        "combine_distributed_host": {
+          "bytes": 147896,
+          "sha256": "4b7fedb231e0f00813faac844db76b3e069bcfcadb572f9fc5cf094d04321a0b"
+        },
+        "matching_on_both_hosts": true
+      },
+      "epoch_maxima_us": [
+        195.668,
+        196.137,
+        194.322,
+        193.211,
+        195.843,
+        194.232,
+        193.565,
+        195.18,
+        195.089,
+        194.559,
+        193.923,
+        193.253,
+        195.131,
+        195.819,
+        194.657,
+        194.59,
+        194.723,
+        195.358,
+        193.964,
+        194.922
+      ],
+      "statistics": {
+        "samples": 20,
+        "min_us": 193.211,
+        "mean_us": 194.7073,
+        "median_us": 194.69,
+        "p95_us": 195.843,
+        "max_us": 196.137,
+        "stddev_us": 0.8291596408412549
+      },
+      "rank_medians_us": {
+        "0": 192.802,
+        "1": 193.096,
+        "2": 193.0635,
+        "3": 192.82,
+        "4": 192.68,
+        "5": 192.6445,
+        "6": 192.463,
+        "7": 192.4835,
+        "8": 190.961,
+        "9": 192.306,
+        "10": 192.41,
+        "11": 192.637,
+        "12": 192.707,
+        "13": 192.6745,
+        "14": 192.313,
+        "15": 192.014
+      },
+      "clock_alignment": {
+        "enabled": 1,
+        "mode": "each",
+        "calibrations_per_rank": 20,
+        "model_count": 320,
+        "calibration_epochs_checked": [
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30
+        ],
+        "warmup_explicit": 10,
+        "error_halfwidth_us": {
+          "max": 3.1,
+          "mean": 1.568496875,
+          "median": 1.3105,
+          "min": 0.0,
+          "p95": 2.825,
+          "samples": 320
+        },
+        "release_skew_us": {
+          "max": 0.001,
+          "mean": 0.001,
+          "median": 0.001,
+          "min": 0.001,
+          "p95": 0.001,
+          "samples": 20
+        }
+      },
+      "nodes": [
+        {
+          "host": "7.248.102.61",
+          "node_rank": 0,
+          "status": "PASS",
+          "correctness_status": "PASS",
+          "exit_code": 0,
+          "passed_ranks": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "round_passes": 240,
+          "cleanup_errors": [],
+          "own_ranks_remaining": [],
+          "run_root": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v5-a1-node0",
+          "report_path": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v5-a1-node0/node0.json",
+          "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v5-a1-node0/v5/node0-20261221T070039Z-875by7ta",
+          "log_root": "/home/cyj/combine-6162-a5b9d33-clean-780c721c5de4/v5-attempt1-node0",
+          "monitor": {
+            "polls": 26,
+            "device_observations": 208,
+            "foreign_pid_count": 0,
+            "foreign_pids": [],
+            "indeterminate_observations": 0,
+            "monitor_errors": [],
+            "owned_devices_observed": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "performance_valid": true,
+            "thread_stopped": true,
+            "max_poll_gap_seconds": 1.2674809160234872
+          }
+        },
+        {
+          "host": "7.248.102.62",
+          "node_rank": 1,
+          "status": "PASS",
+          "correctness_status": "PASS",
+          "exit_code": 0,
+          "passed_ranks": [
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15
+          ],
+          "round_passes": 240,
+          "cleanup_errors": [],
+          "own_ranks_remaining": [],
+          "run_root": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v5-a1-node1",
+          "report_path": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v5-a1-node1/node1.json",
+          "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v5-a1-node1/v5/node1-20261221T070039Z-ca4mg5cp",
+          "log_root": "/home/cyj/combine-6162-a5b9d33-clean-780c721c5de4/v5-attempt1-node1",
+          "monitor": {
+            "polls": 27,
+            "device_observations": 216,
+            "foreign_pid_count": 0,
+            "foreign_pids": [],
+            "indeterminate_observations": 0,
+            "monitor_errors": [],
+            "owned_devices_observed": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "performance_valid": true,
+            "thread_stopped": true,
+            "max_poll_gap_seconds": 1.2691982409451157
+          }
+        }
+      ],
+      "change_pct_vs_v1": {
+        "median_us": -0.30646965899169265,
+        "mean_us": -0.28165407430453815,
+        "p95_us": -0.7193478723727886
+      },
+      "p50_speedup_vs_v1": 1.0030741178283424
+    },
+    "v6": {
+      "status": "PASS",
+      "label": "V1 + B4",
+      "flags": [
+        1,
+        0,
+        32
+      ],
+      "optimizations": [
+        0,
+        0,
+        1
+      ],
+      "port": 29936,
+      "kernel": "pooled_combine_snapshot",
+      "iterations": 30,
+      "warmup": 10,
+      "measured": 20,
+      "checked_rank_rounds": 480,
+      "retained_rank_samples": 320,
+      "accepted_attempt": 1,
+      "performance_valid": true,
+      "build_dir": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/v6",
+      "artifacts": {
+        "combine.o": {
+          "bytes": 130272,
+          "sha256": "176880e6c12263e692344258bb46dac32d95a298f597f549d60c97566ac1924a"
+        },
+        "combine_distributed_host": {
+          "bytes": 147896,
+          "sha256": "ba19031cb8108dad266669a8262c77b577a9d04caf478a4eac6c409b20972a2a"
+        },
+        "matching_on_both_hosts": true
+      },
+      "epoch_maxima_us": [
+        197.341,
+        197.193,
+        197.199,
+        195.831,
+        196.229,
+        196.337,
+        196.315,
+        197.999,
+        197.658,
+        198.083,
+        197.145,
+        196.475,
+        197.165,
+        197.245,
+        197.691,
+        195.472,
+        196.078,
+        198.847,
+        196.694,
+        196.274
+      ],
+      "statistics": {
+        "samples": 20,
+        "min_us": 195.472,
+        "mean_us": 196.96355,
+        "median_us": 197.155,
+        "p95_us": 198.083,
+        "max_us": 198.847,
+        "stddev_us": 0.8282082754355944
+      },
+      "rank_medians_us": {
+        "0": 194.031,
+        "1": 194.4085,
+        "2": 195.474,
+        "3": 195.0895,
+        "4": 195.232,
+        "5": 194.6645,
+        "6": 194.8005,
+        "7": 194.1735,
+        "8": 193.4985,
+        "9": 193.932,
+        "10": 193.9485,
+        "11": 194.637,
+        "12": 193.0615,
+        "13": 193.7635,
+        "14": 192.537,
+        "15": 194.2245
+      },
+      "clock_alignment": {
+        "enabled": 1,
+        "mode": "each",
+        "calibrations_per_rank": 20,
+        "model_count": 320,
+        "calibration_epochs_checked": [
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30
+        ],
+        "warmup_explicit": 10,
+        "error_halfwidth_us": {
+          "max": 3.109,
+          "mean": 1.599878125,
+          "median": 1.3125,
+          "min": 0.0,
+          "p95": 2.827,
+          "samples": 320
+        },
+        "release_skew_us": {
+          "max": 0.001,
+          "mean": 0.00095,
+          "median": 0.001,
+          "min": 0.0,
+          "p95": 0.001,
+          "samples": 20
+        }
+      },
+      "nodes": [
+        {
+          "host": "7.248.102.61",
+          "node_rank": 0,
+          "status": "PASS",
+          "correctness_status": "PASS",
+          "exit_code": 0,
+          "passed_ranks": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "round_passes": 240,
+          "cleanup_errors": [],
+          "own_ranks_remaining": [],
+          "run_root": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v6-a1-node0",
+          "report_path": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v6-a1-node0/node0.json",
+          "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v6-a1-node0/v6/node0-20261221T070112Z-gtmzxaks",
+          "log_root": "/home/cyj/combine-6162-a5b9d33-clean-780c721c5de4/v6-attempt1-node0",
+          "monitor": {
+            "polls": 27,
+            "device_observations": 216,
+            "foreign_pid_count": 0,
+            "foreign_pids": [],
+            "indeterminate_observations": 0,
+            "monitor_errors": [],
+            "owned_devices_observed": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "performance_valid": true,
+            "thread_stopped": true,
+            "max_poll_gap_seconds": 1.2356591259886045
+          }
+        },
+        {
+          "host": "7.248.102.62",
+          "node_rank": 1,
+          "status": "PASS",
+          "correctness_status": "PASS",
+          "exit_code": 0,
+          "passed_ranks": [
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15
+          ],
+          "round_passes": 240,
+          "cleanup_errors": [],
+          "own_ranks_remaining": [],
+          "run_root": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v6-a1-node1",
+          "report_path": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v6-a1-node1/node1.json",
+          "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v6-a1-node1/v6/node1-20261221T070111Z-4dkdyfz0",
+          "log_root": "/home/cyj/combine-6162-a5b9d33-clean-780c721c5de4/v6-attempt1-node1",
+          "monitor": {
+            "polls": 26,
+            "device_observations": 208,
+            "foreign_pid_count": 0,
+            "foreign_pids": [],
+            "indeterminate_observations": 0,
+            "monitor_errors": [],
+            "owned_devices_observed": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "performance_valid": true,
+            "thread_stopped": true,
+            "max_poll_gap_seconds": 1.2398137369891629
+          }
+        }
+      ],
+      "change_pct_vs_v1": {
+        "median_us": 0.9557654444578123,
+        "mean_us": 0.8738728011379759,
+        "p95_us": 0.4161977471585976
+      },
+      "p50_speedup_vs_v1": 0.9905328294996323
+    },
+    "v7": {
+      "status": "PASS",
+      "label": "V1 + F1 + S6 + B4",
+      "flags": [
+        1,
+        0,
+        32
+      ],
+      "optimizations": [
+        1,
+        1,
+        1
+      ],
+      "port": 29937,
+      "kernel": "pooled_combine_snapshot",
+      "iterations": 30,
+      "warmup": 10,
+      "measured": 20,
+      "checked_rank_rounds": 480,
+      "retained_rank_samples": 320,
+      "accepted_attempt": 1,
+      "performance_valid": true,
+      "build_dir": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/v7",
+      "artifacts": {
+        "combine.o": {
+          "bytes": 130272,
+          "sha256": "05ec4e1980b3e9f3349c793758a6e545f468eae8cc9c77c23399a40534d31318"
+        },
+        "combine_distributed_host": {
+          "bytes": 147896,
+          "sha256": "2a9fe9679ec31bbb0d6fb3e1625f9655ef3d9514ea6597b13b7de50ed31ae473"
+        },
+        "matching_on_both_hosts": true
+      },
+      "epoch_maxima_us": [
+        189.752,
+        188.584,
+        189.066,
+        189.87,
+        188.438,
+        188.046,
+        188.12,
+        189.805,
+        190.63,
+        188.646,
+        189.181,
+        189.759,
+        189.422,
+        189.207,
+        189.118,
+        189.279,
+        190.655,
+        191.053,
+        189.501,
+        188.836
+      ],
+      "statistics": {
+        "samples": 20,
+        "min_us": 188.046,
+        "mean_us": 189.3484,
+        "median_us": 189.243,
+        "p95_us": 190.655,
+        "max_us": 191.053,
+        "stddev_us": 0.7954884285770605
+      },
+      "rank_medians_us": {
+        "0": 188.462,
+        "1": 188.262,
+        "2": 188.427,
+        "3": 188.172,
+        "4": 187.843,
+        "5": 187.8685,
+        "6": 187.3295,
+        "7": 187.691,
+        "8": 186.761,
+        "9": 187.3965,
+        "10": 186.883,
+        "11": 188.078,
+        "12": 187.5155,
+        "13": 187.4485,
+        "14": 186.711,
+        "15": 187.1535
+      },
+      "clock_alignment": {
+        "enabled": 1,
+        "mode": "each",
+        "calibrations_per_rank": 20,
+        "model_count": 320,
+        "calibration_epochs_checked": [
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30
+        ],
+        "warmup_explicit": 10,
+        "error_halfwidth_us": {
+          "max": 3.109,
+          "mean": 1.589340625,
+          "median": 1.314,
+          "min": 0.0,
+          "p95": 2.829,
+          "samples": 320
+        },
+        "release_skew_us": {
+          "max": 0.001,
+          "mean": 0.001,
+          "median": 0.001,
+          "min": 0.001,
+          "p95": 0.001,
+          "samples": 20
+        }
+      },
+      "nodes": [
+        {
+          "host": "7.248.102.61",
+          "node_rank": 0,
+          "status": "PASS",
+          "correctness_status": "PASS",
+          "exit_code": 0,
+          "passed_ranks": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "round_passes": 240,
+          "cleanup_errors": [],
+          "own_ranks_remaining": [],
+          "run_root": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v7-a1-node0",
+          "report_path": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v7-a1-node0/node0.json",
+          "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v7-a1-node0/v7/node0-20261221T070144Z-qnv21d1k",
+          "log_root": "/home/cyj/combine-6162-a5b9d33-clean-780c721c5de4/v7-attempt1-node0",
+          "monitor": {
+            "polls": 26,
+            "device_observations": 208,
+            "foreign_pid_count": 0,
+            "foreign_pids": [],
+            "indeterminate_observations": 0,
+            "monitor_errors": [],
+            "owned_devices_observed": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "performance_valid": true,
+            "thread_stopped": true,
+            "max_poll_gap_seconds": 1.2465607099875342
+          }
+        },
+        {
+          "host": "7.248.102.62",
+          "node_rank": 1,
+          "status": "PASS",
+          "correctness_status": "PASS",
+          "exit_code": 0,
+          "passed_ranks": [
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15
+          ],
+          "round_passes": 240,
+          "cleanup_errors": [],
+          "own_ranks_remaining": [],
+          "run_root": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v7-a1-node1",
+          "report_path": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v7-a1-node1/node1.json",
+          "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/clean-combine-6162-a5b9d33-clean-780c721c5de4-v7-a1-node1/v7/node1-20261221T070144Z-enbb3tta",
+          "log_root": "/home/cyj/combine-6162-a5b9d33-clean-780c721c5de4/v7-attempt1-node1",
+          "monitor": {
+            "polls": 26,
+            "device_observations": 208,
+            "foreign_pid_count": 0,
+            "foreign_pids": [],
+            "indeterminate_observations": 0,
+            "monitor_errors": [],
+            "owned_devices_observed": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7
+            ],
+            "performance_valid": true,
+            "thread_stopped": true,
+            "max_poll_gap_seconds": 1.2179337919224054
+          }
+        }
+      ],
+      "change_pct_vs_v1": {
+        "median_us": -3.0956763967156298,
+        "mean_us": -3.0261872478486773,
+        "p95_us": -3.34935263760886
+      },
+      "p50_speedup_vs_v1": 1.0319456994446294
+    }
+  },
+  "light": {
+    "status": "PASS",
+    "winner": "v7",
+    "flags": [
+      1,
+      0,
+      32
+    ],
+    "optimizations": [
+      1,
+      1,
+      1
+    ],
+    "run_name": "combine-6162-a5b9d33-clean-780c721c5de4-light",
+    "plain_run_name": "combine-6162-a5b9d33-clean-780c721c5de4",
+    "kernel": "pooled_combine_snapshot_light",
+    "port": 29945,
+    "iterations": 13,
+    "warmup": 3,
+    "measured": 10,
+    "checked_rank_rounds": 208,
+    "retained_rank_samples": 160,
+    "accepted_attempt": 1,
+    "performance_valid": true,
+    "trace_record_bytes": 128,
+    "output_bytes_per_rank_epoch": 2048,
+    "clock_ticks_per_us": 1000,
+    "checked_trace_records": 3328,
+    "retained_trace_records": 2560,
+    "artifacts": {
+      "combine.o": {
+        "bytes": 134952,
+        "sha256": "8f2cac6fbc033718e17eb92e52223488cef43a130bf1291993862ce777db042a"
+      },
+      "combine_distributed_host": {
+        "bytes": 148688,
+        "sha256": "c79a3d4bf325a905fc7bb7563b153469dc784098e6fc5896dddc072a8a30f25c"
+      },
+      "matching_on_both_hosts": true
+    },
+    "epoch_maxima_us": [
+      190.416,
+      190.716,
+      192.169,
+      192.679,
+      191.865,
+      191.616,
+      191.322,
+      190.77,
+      190.755,
+      191.033
+    ],
+    "statistics": {
+      "samples": 10,
+      "min_us": 190.416,
+      "mean_us": 191.3341,
+      "median_us": 191.1775,
+      "p95_us": 192.679,
+      "max_us": 192.679,
+      "stddev_us": 0.695446971378842
+    },
+    "plain_statistics": {
+      "samples": 20,
+      "min_us": 188.046,
+      "mean_us": 189.3484,
+      "median_us": 189.243,
+      "p95_us": 190.655,
+      "max_us": 191.053,
+      "stddev_us": 0.7954884285770605
+    },
+    "light_minus_plain_pct": {
+      "median_us": 1.0222306769603229,
+      "mean_us": 1.0487017582403668,
+      "p95_us": 1.0616034197896695
+    },
+    "critical_rank": 11,
+    "critical_rank_stage_us": {
+      "initialize": {
+        "mean": 9.68521875,
+        "median": 9.518,
+        "p95": 14.658,
+        "min": 4.809,
+        "max": 14.828,
+        "samples": 160
+      },
+      "send_data": {
+        "mean": 128.06985,
+        "median": 127.9335,
+        "p95": 131.029,
+        "min": 124.2,
+        "max": 132.904,
+        "samples": 80
+      },
+      "send_notify": {
+        "mean": 14.272375,
+        "median": 14.207,
+        "p95": 16.996,
+        "min": 10.226,
+        "max": 19.085,
+        "samples": 80
+      },
+      "send_tail": {
+        "mean": 31.6602375,
+        "median": 31.8135,
+        "p95": 33.653,
+        "min": 27.835,
+        "max": 34.114,
+        "samples": 80
+      },
+      "reduce_ready_gate": {
+        "mean": 151.81405,
+        "median": 151.8025,
+        "p95": 153.423,
+        "min": 149.789,
+        "max": 153.624,
+        "samples": 80
+      },
+      "reduce_active": {
+        "mean": 26.6423625,
+        "median": 26.624,
+        "p95": 27.299,
+        "min": 25.92,
+        "max": 27.961,
+        "samples": 80
+      },
+      "reduce_tail": {
+        "mean": 5.0336,
+        "median": 5.121,
+        "p95": 6.127,
+        "min": 3.129,
+        "max": 6.255,
+        "samples": 80
+      }
+    },
+    "representative": {
+      "rank": 11,
+      "epoch": 8,
+      "task_duration_us": 190.67,
+      "lanes": [
+        {
+          "worker": 0,
+          "points_us": [
+            0.061,
+            14.511,
+            21.022,
+            147.415,
+            160.11,
+            null,
+            null,
+            188.311,
+            188.334
+          ],
+          "send_rows": 192,
+          "reduce_tokens": 0
+        },
+        {
+          "worker": 1,
+          "points_us": [
+            0.195,
+            14.047,
+            20.584,
+            145.249,
+            159.91,
+            null,
+            null,
+            null,
+            188.89
+          ],
+          "send_rows": 192,
+          "reduce_tokens": 0
+        },
+        {
+          "worker": 2,
+          "points_us": [
+            0.256,
+            14.37,
+            20.728,
+            143.156,
+            159.008,
+            null,
+            null,
+            null,
+            188.806
+          ],
+          "send_rows": 192,
+          "reduce_tokens": 0
+        },
+        {
+          "worker": 3,
+          "points_us": [
+            0.134,
+            14.868,
+            20.445,
+            143.076,
+            157.596,
+            null,
+            null,
+            null,
+            189.142
+          ],
+          "send_rows": 192,
+          "reduce_tokens": 0
+        },
+        {
+          "worker": 4,
+          "points_us": [
+            0.232,
+            14.387,
+            21.075,
+            142.32,
+            158.619,
+            null,
+            null,
+            null,
+            189.248
+          ],
+          "send_rows": 192,
+          "reduce_tokens": 0
+        },
+        {
+          "worker": 5,
+          "points_us": [
+            0.186,
+            14.752,
+            20.509,
+            143.83,
+            158.754,
+            null,
+            null,
+            null,
+            189.365
+          ],
+          "send_rows": 192,
+          "reduce_tokens": 0
+        },
+        {
+          "worker": 6,
+          "points_us": [
+            0.051,
+            14.653,
+            20.41,
+            142.442,
+            159.12,
+            null,
+            null,
+            null,
+            188.77
+          ],
+          "send_rows": 192,
+          "reduce_tokens": 0
+        },
+        {
+          "worker": 7,
+          "points_us": [
+            0.107,
+            14.447,
+            20.987,
+            143.515,
+            159.482,
+            null,
+            null,
+            null,
+            189.003
+          ],
+          "send_rows": 192,
+          "reduce_tokens": 0
+        },
+        {
+          "worker": 8,
+          "points_us": [
+            0.214,
+            5.094,
+            null,
+            null,
+            null,
+            157.381,
+            183.724,
+            null,
+            188.905
+          ],
+          "send_rows": 0,
+          "reduce_tokens": 32
+        },
+        {
+          "worker": 9,
+          "points_us": [
+            0.003,
+            5.055,
+            null,
+            null,
+            null,
+            157.751,
+            184.37,
+            null,
+            189.358
+          ],
+          "send_rows": 0,
+          "reduce_tokens": 32
+        },
+        {
+          "worker": 10,
+          "points_us": [
+            0.11,
+            5.239,
+            null,
+            null,
+            null,
+            157.639,
+            184.186,
+            null,
+            189.301
+          ],
+          "send_rows": 0,
+          "reduce_tokens": 32
+        },
+        {
+          "worker": 11,
+          "points_us": [
+            0.156,
+            5.163,
+            null,
+            null,
+            null,
+            157.818,
+            184.438,
+            null,
+            188.745
+          ],
+          "send_rows": 0,
+          "reduce_tokens": 32
+        },
+        {
+          "worker": 12,
+          "points_us": [
+            0.0,
+            5.015,
+            null,
+            null,
+            null,
+            157.861,
+            184.482,
+            null,
+            188.711
+          ],
+          "send_rows": 0,
+          "reduce_tokens": 32
+        },
+        {
+          "worker": 13,
+          "points_us": [
+            0.086,
+            5.19,
+            null,
+            null,
+            null,
+            157.489,
+            184.254,
+            null,
+            189.399
+          ],
+          "send_rows": 0,
+          "reduce_tokens": 32
+        },
+        {
+          "worker": 14,
+          "points_us": [
+            0.002,
+            5.131,
+            null,
+            null,
+            null,
+            157.587,
+            185.009,
+            null,
+            189.043
+          ],
+          "send_rows": 0,
+          "reduce_tokens": 32
+        },
+        {
+          "worker": 15,
+          "points_us": [
+            0.173,
+            5.285,
+            null,
+            null,
+            null,
+            157.783,
+            185.744,
+            null,
+            188.873
+          ],
+          "send_rows": 0,
+          "reduce_tokens": 32
+        }
+      ]
+    },
+    "rank_medians_us": {
+      "0": 190.0765,
+      "1": 189.5745,
+      "2": 189.8805,
+      "3": 189.9205,
+      "4": 190.092,
+      "5": 190.002,
+      "6": 189.7125,
+      "7": 189.6885,
+      "8": 189.774,
+      "9": 189.937,
+      "10": 188.5855,
+      "11": 190.535,
+      "12": 189.715,
+      "13": 189.875,
+      "14": 189.6135,
+      "15": 189.2965
+    },
+    "span_to_msprof_ratio_range": [
+      0.993393927868159,
+      0.994162230563878
+    ],
+    "pipeline_means": {
+      "Task Duration(us)": 190.2399,
+      "aiv_time(us)": 189.955,
+      "aiv_total_cycles": 4994953.2,
+      "aiv_scalar_ratio": 0.9361,
+      "aiv_scalar_time(us)": 177.8342,
+      "aiv_mte2_ratio": 0.1617,
+      "aiv_mte2_time(us)": 30.7558,
+      "aiv_mte3_ratio": 0.1767,
+      "aiv_mte3_time(us)": 33.58,
+      "aiv_vec_ratio": 0.0458,
+      "aiv_vec_time(us)": 8.6925,
+      "cube_utilization(%)": 0.0
+    },
+    "clock_alignment": {
+      "enabled": 1,
+      "mode": "each",
+      "calibrations_per_rank": 10,
+      "model_count": 160,
+      "calibration_epochs_checked": [
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13
+      ],
+      "warmup_explicit": 3,
+      "error_halfwidth_us": {
+        "max": 3.092,
+        "mean": 1.4759875,
+        "median": 1.315,
+        "min": 0.0,
+        "p95": 2.798,
+        "samples": 160
+      },
+      "release_skew_us": {
+        "max": 0.001,
+        "mean": 0.0009,
+        "median": 0.001,
+        "min": 0.0,
+        "p95": 0.001,
+        "samples": 10
+      }
+    },
+    "entry_skew_summary_us": {
+      "max": 0.11,
+      "mean": 0.0966,
+      "median": 0.0995,
+      "min": 0.076,
+      "p95": 0.11,
+      "samples": 10
+    },
+    "nodes": [
+      {
+        "host": "7.248.102.61",
+        "node_rank": 0,
+        "status": "PASS",
+        "correctness_status": "PASS",
+        "exit_code": 0,
+        "passed_ranks": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "round_passes": 104,
+        "cleanup_errors": [],
+        "own_ranks_remaining": [],
+        "run_root": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/node0-1hofzjkl",
+        "report_path": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/node0-1hofzjkl/node0.json",
+        "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/node0-1hofzjkl/v7/node0-20261221T070303Z-hjejjnt3",
+        "log_root": "/home/cyj/combine-6162-a5b9d33-clean-780c721c5de4-light-attempt1/light-node0",
+        "monitor": {
+          "polls": 37,
+          "device_observations": 296,
+          "foreign_pid_count": 0,
+          "foreign_pids": [],
+          "indeterminate_observations": 0,
+          "monitor_errors": [],
+          "owned_devices_observed": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "performance_valid": true,
+          "thread_stopped": true,
+          "max_poll_gap_seconds": 1.2323858349991497
+        }
+      },
+      {
+        "host": "7.248.102.62",
+        "node_rank": 1,
+        "status": "PASS",
+        "correctness_status": "PASS",
+        "exit_code": 0,
+        "passed_ranks": [
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15
+        ],
+        "round_passes": 104,
+        "cleanup_errors": [],
+        "own_ranks_remaining": [],
+        "run_root": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/node1-l9zlip3o",
+        "report_path": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/node1-l9zlip3o/node1.json",
+        "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf/.build/pooled_combine/variants/node1-l9zlip3o/v7/node1-20261221T070303Z-nflmg5__",
+        "log_root": "/home/cyj/combine-6162-a5b9d33-clean-780c721c5de4-light-attempt1/light-node1",
+        "monitor": {
+          "polls": 37,
+          "device_observations": 296,
+          "foreign_pid_count": 0,
+          "foreign_pids": [],
+          "indeterminate_observations": 0,
+          "monitor_errors": [],
+          "owned_devices_observed": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ],
+          "performance_valid": true,
+          "thread_stopped": true,
+          "max_poll_gap_seconds": 1.226042031077668
+        }
+      }
+    ],
+    "scope": "Stage timestamps and row/token coverage only; no per-call timers, CQ/Stop attribution or Ready-source observations. Plain and light use different profiler settings."
+  },
+  "excluded_attempts": [],
+  "monitoring": {
+    "plain_device_observations": 2304,
+    "light_device_observations": 592,
+    "accepted_device_observations": 2896,
+    "foreign_pid_count": 0,
+    "indeterminate_observations": 0,
+    "max_poll_gap_seconds": 1.310896768933162,
+    "scope": "Periodic proc-mem observations on devices 0-7 per host. Ownership established by ancestry to the phase worker. No exclusive reservation or guarantee between samples."
+  },
+  "checks": {
+    "returned_epoch_maxima_recomputed": 110,
+    "native_summary_agrees": true,
+    "both_host_hashes_match": true,
+    "all_accepted_rank_rounds": 2608,
+    "all_formal_rank_samples": 1760,
+    "clock_models_checked": 1760
+  },
+  "caveats": [
+    "Variants were measured once in ordered separate windows, without interleaved A/B or randomized repetitions.",
+    "Per-epoch maximum named task duration excludes clock sampling, release tasks and calibration waits; it is not synchronized collective wall time.",
+    "Clock alignment values are model-corrected estimates, not independently measured physical synchronization accuracy.",
+    "Only V7 light was measured; its stages do not establish a V1/V7 ablation or an isolated F1/S6/B4 attribution.",
+    "Plain and light use different binaries, profiler settings and windows; their difference is not isolated instrumentation overhead.",
+    "Hardware pipeline and worker intervals overlap. S6-only small differences are not established stable gains; untested partial combinations cannot be inferred."
+  ]
+}

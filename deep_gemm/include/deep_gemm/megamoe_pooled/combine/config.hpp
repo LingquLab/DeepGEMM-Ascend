@@ -13,18 +13,7 @@ namespace deep_gemm::megamoe_pooled::combine {
 #ifndef DEEP_GEMM_COMBINE_SLICE_CHANNELS
 #define DEEP_GEMM_COMBINE_SLICE_CHANNELS 0
 #endif
-// R3 is the current default. The EP16 comparison opts into M2 independently.
-#ifndef DEEP_GEMM_COMBINE_R3
-#define DEEP_GEMM_COMBINE_R3 1
-#endif
-#ifndef DEEP_GEMM_COMBINE_M2
-#define DEEP_GEMM_COMBINE_M2 0
-#endif
-#ifndef DEEP_GEMM_COMBINE_WQE_BATCH
-#define DEEP_GEMM_COMBINE_WQE_BATCH 32
-#endif
-inline constexpr uint32_t kWqeBatch = DEEP_GEMM_COMBINE_WQE_BATCH;
-static_assert(kWqeBatch == 32u || kWqeBatch == 64u);
+inline constexpr uint32_t kWqeBatch = 32u;
 inline constexpr uint32_t kQueueBytes = kWqeBatch * 64u;
 inline constexpr uint32_t kCopyOffset = 2u * kQueueBytes;
 inline constexpr uint32_t kScratchBytes = kCopyOffset + 4096u;
@@ -33,7 +22,6 @@ inline constexpr uint32_t kScratchBytes = kCopyOffset + 4096u;
 inline constexpr uint32_t kRowCacheOffset = kCopyOffset + 128u;
 static_assert(kRowCacheOffset + kRowSlotBytes <= kScratchBytes);
 
-#if DEEP_GEMM_COMBINE_R3
 // R3: dedicated Reduce workers can reuse the Send row area after the
 // snapshot's RunConfig copy. The two input stages start at kScratchBytes.
 struct TokenPlan { uint32_t ids[6], count; };
@@ -42,9 +30,8 @@ inline constexpr uint32_t kPlanCacheOffset = kRowCacheOffset;
 inline constexpr uint32_t kPlanCapacity = (kScratchBytes - kPlanCacheOffset) / sizeof(TokenPlan);
 static_assert(kPlanCacheOffset % alignof(TokenPlan) == 0u && kPlanCapacity >= 32u);
 
-#endif
 struct CachedPeer {
-    uint64_t header[6];  // TileXR WRITE SQE, no per-row SGE
+    uint64_t header[6];  // header[0..4]: TileXR WRITE SQE; header[5]: validated remote ctrl_base
     uint64_t return_base;
     uint32_t backend, local_token;
 };
@@ -65,7 +52,10 @@ __aicore__ inline Groups groups(uint32_t n) {
 struct Segment { uint32_t begin, end; };
 __aicore__ inline Segment partition(uint32_t valid, uint32_t b, uint32_t id, uint32_t n) {
     const uint32_t q = valid / n, rem = valid % n;
-    const uint32_t first = rem ? b % n : 0u;
+    // Rotate starting worker every block even when valid % n == 0 so
+    // contiguous 16-row segments balance MTE and URMA rows across all Send
+    // workers on EP32/EP64 while keeping prepare_rows() compact (320 B/block).
+    const uint32_t first = b % n;
     const uint32_t i = (id + n - first) % n;
     const uint32_t begin = i * q + (i < rem ? i : rem);
     return {begin, begin + q + (i < rem ? 1u : 0u)};
@@ -144,6 +134,29 @@ __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) 
     p.ok = true;
     return p;
 }
+
+// I5 standalone allocation: contiguous worker rows, then one binding word
+// per sender. Zero means unpublished, kNone means all peers use MTE, and
+// other values encode the first URMA peer + 1 (peer zero is valid).
+struct PeerTable {
+    uint32_t senders, ranks;
+    __aicore__ uint32_t row_bytes() const { return ranks * sizeof(CachedPeer); }
+    __aicore__ uint32_t offset(uint32_t worker) const { return worker * ranks; }
+    __aicore__ uint32_t binding_offset() const { return senders * row_bytes(); }
+    __aicore__ uint32_t bytes() const { return binding_offset() + senders * sizeof(uint32_t); }
+    __aicore__ bool valid(uint32_t word, uint32_t self) const {
+        return word == kNone || (word && word <= ranks && word - 1u != self);
+    }
+    __aicore__ __gm__ uint32_t* bindings(__gm__ CachedPeer* table) const {
+        return reinterpret_cast<__gm__ uint32_t*>(table + offset(senders));
+    }
+};
+__aicore__ inline PeerTable peer_table(const RunConfig& run) {
+    const uint32_t n = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
+    if (n <= 1u || !send_ub_plan(run.shape.hidden, run.shape.num_ranks).peers) return {};
+    return {groups(n).send, run.shape.num_ranks};
+}
+
 __aicore__ inline UBPlan ub_plan(const ShapeConfig& s, bool fp32, bool rms,
                                  uint32_t forced_q = DEEP_GEMM_COMBINE_SLICE_CHANNELS) {
     UBPlan p{};

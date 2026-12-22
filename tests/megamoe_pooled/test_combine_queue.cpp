@@ -27,7 +27,7 @@ int main() {
     info.scqPtr = addr(cq);
     info.memPtr = addr(mem);
     deep_gemm::tilexr::TileXRChannel channels[2]{};
-    CommChannelDesc desc[2]{};
+    CommChannelDesc desc[3]{};
     for (uint32_t i = 0; i < 2; ++i) {
         sq[i].bufAddr = addr(ring);
         sq[i].headAddr = addr(&head);
@@ -54,31 +54,64 @@ int main() {
         desc[i].queue_depth = sq[i].depth;
     }
 
-    for (bool cached : {false, true}) {
+    // Two URMA peers alias this worker's queue. A third peer uses MTE.
+    struct Channels {
+        CommChannelDesc* entries;
+        const CommChannelDesc* get(uint32_t peer, bool abort) const {
+            assert(!abort && peer < 3u);
+            return entries + peer;
+        }
+    } routes{desc};
+    RunConfig run{};
+    run.shape.rank = 3;
+    run.shape.num_ranks = 4;
+    run.regions.z.bytes = run.regions.return_buf.bytes = 10240;
+    for (uint32_t i = 0; i < 3; ++i) {
+        desc[i].peer_rank = i;
+        desc[i].backend = static_cast<uint32_t>(i == 2 ? CommBackend::kMte : CommBackend::kTileXrUrma);
+        desc[i].remote_reg_base = 0x40000000ull * (i + 1u);
+        desc[i].local_reg_bytes = desc[i].local_src_bytes = 10240;
+        desc[i].remote_reg_bytes = desc[i].remote_active_bytes = 10240;
+    }
+    const combine::PeerTable layout{2, 4};
+    combine::CachedPeer table[8]{};
+    auto* row = table + layout.offset(1);
+    std::memset(row, 0xab, layout.row_bytes());
+    combine::Queue setup{0};
+    uint32_t binding;
+    assert(setup.build_peers(run, routes, row, &binding) && binding == 1u && !setup.issued);
+    const combine::CachedPeer zero{};
+    assert(!std::memcmp(row + 3, &zero, sizeof(zero)) && !std::memcmp(table, &zero, sizeof(zero)));
+    assert(row[2].return_base == desc[2].remote_reg_base && !row[2].local_token);
+    assert(std::memcmp(row[0].header, row[1].header, sizeof(row[0].header)));
+    for (unsigned mode : {0u, 1u, 2u}) {
         for (uint32_t start : {0u, static_cast<uint32_t>(sq[0].depth - 7u), UINT32_MAX - 8u}) {
             head = tail = start;
             bell = count = 0;
             std::memset(ring, 0xff, sizeof(ring));
             combine::Queue q{0};
             q.scratch = scratch;
-            combine::CachedPeer peers[2];
-            std::memset(peers, 0xab, sizeof(peers));
-            if (cached) {
-                for (unsigned i = 0; i < 2; ++i) assert(q.cache_header(desc[i], peers + i));
+            combine::CachedPeer peers[4]{};
+            cq_tail = start + 7u;
+            if (mode == 1u) assert(q.build_peers(run, routes, peers));
+            if (mode == 2u) {
+                assert(q.load_peers(routes, peers, row, layout.row_bytes(), binding));
+                assert(!std::memcmp(peers, row, sizeof(peers)));
+                assert(q.cq_tail == cq_tail && q.head == start && q.tail == start);
             }
             uint64_t seq = 0;
             for (uint32_t i = 0; i < rows; ++i) {
                 const uint64_t src = 0xabc000000ULL + i * 10240ULL;
                 const uint64_t dst = 0x9ffffffe0ULL + i * 10240ULL;
-                assert(cached ? q.write_cached(peers + i % 2, src, dst, 10240, seq)
+                assert(mode ? q.write_cached(peers + i % 2, src, dst, 10240, seq)
                               : q.write(desc[i % 2], src, dst, 10240, seq));
                 assert(seq == i + 1);
                 if (i + 1u < batch) assert(count == 0 && q.staged == i + 1);
-                if (i + 1u == batch) assert(bell == start + batch && count == 1 && q.staged == 0);
+                if (i + 1u == batch) assert(bell == start + batch && count == cq_tail + 1u && q.staged == 0);
             }
             q.flush();
             q.flush();
-            assert(count == 2 && bell == start + rows && head == bell && !q.staged && !q.drained());
+            assert(count == cq_tail + 2u && bell == start + rows && head == bell && !q.staged && !q.drained());
             for (uint32_t i = 0; i < rows; ++i) {
                 alignas(64) uint8_t ref[64]{};
                 const uint64_t src = 0xabc000000ULL + i * 10240ULL;
@@ -92,6 +125,19 @@ int main() {
             }
         }
     }
+    combine::CachedPeer cache[4]{};
+    combine::Queue busy{0};
+    assert(head != tail && !busy.load_peers(routes, cache, row, layout.row_bytes(), binding));
+    head = tail = 0;
+    combine::Queue bad_mapping{0};
+    --desc[1].local_src_bytes;
+    assert(!bad_mapping.build_peers(run, routes, cache, &binding));
+    ++desc[1].local_src_bytes;
+    for (auto& item : desc) item.backend = static_cast<uint32_t>(CommBackend::kMte);
+    combine::Queue local{0};
+    assert(local.build_peers(run, routes, row, &binding) && binding == kNone);
+    assert(local.load_peers(routes, cache, row, layout.row_bytes(), binding) && !local.sq);
+    desc[0].backend = desc[1].backend = static_cast<uint32_t>(CommBackend::kTileXrUrma);
     // On SQ backpressure the pending prefix must flush without accepting the next write.
     // Start just before counter wrap and use 4-byte Ready payloads.
     {
@@ -126,5 +172,5 @@ int main() {
     mem[1].eidAddr = 0;
     assert(invalid.cache_header(desc[0], &peer));
     assert(!invalid.cache_header(desc[1], &peer) && invalid.error && !invalid.issued);
-    std::puts("PASS TileXR WRITE/Ready bytes, SQ/CQ reservation limits, peer switch, invalid EID, full and tail batches, SQ and counter wrap");
+    std::puts("PASS TileXR raw/V8/I5 WRITE/Ready bytes, SQ/CQ reservation limits, peer switch, invalid EID, full and tail batches, SQ and counter wrap");
 }

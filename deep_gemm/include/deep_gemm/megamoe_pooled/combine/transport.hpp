@@ -8,6 +8,9 @@
 #include <deep_gemm/megamoe_pooled/combine/config.hpp>
 #include <deep_gemm/megamoe_pooled/combine/mte.hpp>
 #include <tilexr/comm/udma/device/api.h>
+#ifdef DEEP_GEMM_COMBINE_D7
+#include <deep_gemm/megamoe_pooled/combine/timeline.hpp>
+#endif
 
 namespace deep_gemm::megamoe_pooled::combine {
 template <pipe_t From, pipe_t To>
@@ -15,6 +18,11 @@ __aicore__ inline void fence(uint32_t id = 0u) {
     const PipeEvent<From, To> event{id};
     notify<From, To>(event);
     wait<From, To>(event);
+}
+
+__aicore__ inline bool is_mte(uint32_t backend) {
+    return backend == static_cast<uint32_t>(CommBackend::kMte) ||
+           backend == static_cast<uint32_t>(CommBackend::kLocalCopy);
 }
 
 struct Queue {
@@ -31,6 +39,9 @@ struct Queue {
     uint32_t head = 0, committed = 0, tail = 0, cq_tail = 0, posted_cq = 0, staged = 0;
     uint32_t error = 0, qp = 0, domain = 0, device = 0, physical_sq = 0, physical_cq = 0;
     uint64_t issued = 0, retired = 0;
+#ifdef DEEP_GEMM_COMBINE_D7
+    QueueTrace trace;
+#endif
 
     __aicore__ explicit Queue(uint32_t ub_offset)
         : scratch(reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(ub_offset))) {}
@@ -81,6 +92,9 @@ struct Queue {
         fence<PIPE_S, PIPE_MTE3>(6u);
         const uint32_t start = committed % sq->depth;
         const uint32_t first = staged < sq->depth - start ? staged : sq->depth - start;
+#ifdef DEEP_GEMM_COMBINE_D7
+        const auto copy_begin = DeviceMemOps::now_cycle();
+#endif
         asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq->bufAddr + uint64_t{start} * kWqeBytes),
             scratch, 1, first * kWqeBytes, static_cast<asc_store_l2_cache_mode>(12),
             first * kWqeBytes, first * kWqeBytes);
@@ -90,11 +104,20 @@ struct Queue {
                 1, bytes, static_cast<asc_store_l2_cache_mode>(12), bytes, bytes);
         }
         fence<PIPE_MTE3, PIPE_S>(6u);
+#ifdef DEEP_GEMM_COMBINE_D7
+        const auto copy_done = DeviceMemOps::now_cycle();
+#endif
         asc_sync_data_barrier(DSB_DDR);
         TileXR::UDMADeviceQueueState mem;
         mem.Store(sq->headAddr, head);
         mem.Store(sq->wqeCntAddr, ++posted_cq);
+#ifdef DEEP_GEMM_COMBINE_D7
+        const auto db_begin = DeviceMemOps::now_cycle();
+#endif
         TileXR::UDMARingDoorbell(head, sq);
+#ifdef DEEP_GEMM_COMBINE_D7
+        trace.publish(staged, copy_begin, copy_done, db_begin, DeviceMemOps::now_cycle());
+#endif
         committed = head;
         staged = 0;
     }
@@ -111,6 +134,9 @@ struct Queue {
     }
 
     __aicore__ bool submit(uint64_t& sequence) {
+#ifdef DEEP_GEMM_COMBINE_D7
+        trace.built(staged);
+#endif
         ++head;
         sequence = ++issued;
         if (++staged == kBatch) flush();
@@ -138,6 +164,10 @@ struct Queue {
         if (!fill_header(desc, wqe, dst, head)) return false;
         TileXR::UDMAFillSgeCtx(reinterpret_cast<__ubuf__ TileXR::UDMASgeCtx*>(wqe + sizeof(TileXR::UDMASqeCtx)),
             bytes, reinterpret_cast<__gm__ uint8_t*>(src), sq->localTokenId);
+#ifdef DEEP_GEMM_COMBINE_D7
+        // Only a Ready WRITE on the data queue carries a 4-byte payload.
+        if (bytes == 4u && desc.peer_rank < kTracePeers) trace.ready_mask |= uint64_t{1} << desc.peer_rank;
+#endif
         return submit(sequence);
     }
 
@@ -147,9 +177,65 @@ struct Queue {
         return fill_header(desc, reinterpret_cast<__ubuf__ uint8_t*>(peer->header), peer->return_base, 0u);
     }
 
+    // Shared by V8 initialization and the standalone I5 setup kernel. Only
+    // setup exports the row to GM, including the unused self and MTE bytes.
+    template <class Channels>
+    __aicore__ bool build_peers(const RunConfig& run, const Channels& channels,
+                                __ubuf__ CachedPeer* cache, uint32_t* binding = nullptr) {
+        if (binding) {
+            *binding = kNone;
+            auto* words = reinterpret_cast<__ubuf__ uint64_t*>(cache);
+            for (uint32_t i = 0; i < run.shape.num_ranks * sizeof(CachedPeer) / sizeof(uint64_t); ++i)
+                words[i] = 0;
+        }
+        const uint64_t z = run.workspace_base + run.regions.z.offset;
+        const uint64_t staging = run.workspace_base + run.regions.c_send_staging.offset;
+        const uint64_t ctrl_bytes = uint64_t{run.shape.num_ranks} * kSignalStrideBytes;
+        constexpr auto urma = static_cast<uint32_t>(CommBackend::kTileXrUrma);
+        for (uint32_t k = 0; k < run.shape.num_ranks; ++k) {
+            if (k == run.shape.rank) continue;
+            const auto* c = channels.get(k, false);
+            uint64_t base = 0;
+            if (!c || c->peer_rank != k || c->backend > urma ||
+                !remote_address(*c, false, 0, run.regions.return_buf.bytes, base)) return false;
+            cache[k].return_base = base;
+            cache[k].backend = c->backend;
+            uint64_t ctrl_base = 0;
+            bool ctrl_ok = remote_address(*c, true, 0, ctrl_bytes, ctrl_base);
+            if (!is_mte(c->backend)) {
+                if (!registered_source(*c, z, run.regions.z.bytes) || !cache_header(*c, cache + k)) return false;
+                if (ctrl_ok && (!run.regions.c_send_staging.bytes ||
+                                !registered_source(*c, staging, run.regions.c_send_staging.bytes)))
+                    ctrl_ok = false;
+                if (binding && *binding == kNone) *binding = k + 1u;
+            }
+            cache[k].header[5] = ctrl_ok ? ctrl_base : 0u;
+        }
+        asc_sync_data_barrier(DSB_UB);
+        return true;
+    }
+
+    template <class Channels>
+    __aicore__ bool load_peers(const Channels& channels, __ubuf__ CachedPeer* cache,
+                               __gm__ CachedPeer* row, uint32_t bytes, uint32_t binding) {
+        asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(cache),
+            reinterpret_cast<__gm__ uint8_t*>(row), 1, bytes, 0, 0, false,
+            asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, bytes, bytes);
+        bool ok = true;
+        if (binding != kNone) {
+            const auto* desc = channels.get(binding - 1u, false);
+            ok = desc && desc->peer_rank == binding - 1u &&
+                 !is_mte(desc->backend) && bind(*desc);
+        }
+        // Drain MTE2 even when the live queue is invalid.
+        fence<PIPE_MTE2, PIPE_S>(7u);
+        asc_sync_data_barrier(DSB_UB);
+        return ok;
+    }
+
     // C8: one store per 64-bit word. Keep TileXR's routing/token/reserved bits.
     __aicore__ bool write_cached(__ubuf__ const CachedPeer* peer, uint64_t src, uint64_t dst,
-                                 uint32_t bytes, uint64_t& sequence) {
+                                 uint32_t bytes, uint64_t& sequence, uint32_t ready_peer = kNone) {
         if (error || !reserve()) return false;
         auto* words = reinterpret_cast<__ubuf__ uint64_t*>(scratch + staged * kWqeBytes);
         constexpr uint32_t depth = TileXR::TILEXR_UDMA_SQ_BB_COUNT;
@@ -164,6 +250,11 @@ struct Queue {
         words[5] = dst;
         words[6] = (uint64_t{peer->local_token} << 32u) | bytes;
         words[7] = src;
+#ifdef DEEP_GEMM_COMBINE_D7
+        if (ready_peer < kTracePeers) trace.ready_mask |= uint64_t{1} << ready_peer;
+#else
+        (void)ready_peer;
+#endif
         return submit(sequence);
     }
 
@@ -171,6 +262,9 @@ struct Queue {
     __aicore__ bool can_poll() const { return sq && !error && tail != committed; }
     __aicore__ bool poll_one() {
         if (!can_poll()) return false;
+#ifdef DEEP_GEMM_COMBINE_D7
+        if (!trace.attempts++) trace.first_poll = DeviceMemOps::now_cycle();
+#endif
         auto* entry = reinterpret_cast<__gm__ TileXR::UDMACqeCtx*>(
             cq->bufAddr + uint64_t{1u << cq->baseBkShift} * (cq_tail % cq->depth));
         TileXR::UDMACleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(entry), sizeof(*entry));
@@ -184,6 +278,9 @@ struct Queue {
         if (!completion_span(tail, committed, entry->entryIdx, sq->depth, delta) || posted_cq == cq_tail) {
             error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
         }
+#ifdef DEEP_GEMM_COMBINE_D7
+        trace.retire(delta);
+#endif
         tail += delta;
         retired += delta;
         ++cq_tail;
@@ -205,13 +302,7 @@ struct MteRowOps {
         deep_gemm::wait<PIPE_MTE3, PIPE_MTE2>(PipeEvent<PIPE_MTE3, PIPE_MTE2>{stage});
     }
     __aicore__ void load(uint32_t stage, uint64_t source, uint32_t bytes) {
-#if DEEP_GEMM_COMBINE_M2
-        // Only streaming Z rows. Control words and WQEs retain their own policies.
-        copy_gm_to_ub(buffer(stage), reinterpret_cast<__gm__ uint8_t*>(source), 1, bytes, bytes,
-                      asc_load_l2_cache_mode::NOTALLOC_DROP);
-#else
         copy_gm_to_ub(buffer(stage), reinterpret_cast<__gm__ uint8_t*>(source), 1, bytes, bytes);
-#endif
     }
     __aicore__ void write(uint32_t stage, uint64_t destination, uint32_t bytes) {
         fence<PIPE_MTE2, PIPE_MTE3>(stage);

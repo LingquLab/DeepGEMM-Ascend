@@ -94,7 +94,7 @@ static void snapshot(aclrtFuncHandle kernel, aclrtStream stream, uint32_t worker
         shape.hidden * (fp ? 4u : 2u), ACL_MEMCPY_HOST_TO_DEVICE));
     check(aclrtMemset(output.pointer, ybytes + 128u, 0xcc, ybytes + 128u));
     check(aclrtMemcpy(args.pointer, sizeof(run), &run, sizeof(run), ACL_MEMCPY_HOST_TO_DEVICE));
-    struct { void* config; } parameters{args.pointer};
+    struct { void* config; void* table; } parameters{args.pointer, nullptr};
     check(aclrtLaunchKernelWithHostArgs(kernel, workers, stream, nullptr, &parameters, sizeof(parameters), nullptr, 0));
     check(aclrtSynchronizeStream(stream));
     check(aclrtMemcpy(reinterpret_cast<void*>(host_base), plan.total_bytes, workspace.pointer,

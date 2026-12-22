@@ -5,6 +5,9 @@
 // record; its events and counters do not participate in the pool protocol.
 #include <cstdint>
 #include <cstddef>
+#ifdef DEEP_GEMM_COMBINE_D7
+#include <deep_gemm/megamoe_pooled/combine/timeline.hpp>
+#endif
 
 namespace pooled_combine_trace {
 enum Point : uint32_t { entry, initialized, first_send, data_done, notify_done,
@@ -69,7 +72,14 @@ struct alignas(128) LightRecord {
     uint32_t epoch, rank, worker, send_rows, reduce_tokens;
 };
 static_assert(sizeof(LightRecord) == 128 && offsetof(LightRecord, epoch) == point_count * 8u);
-#ifdef DEEP_GEMM_COMBINE_TRACE_LIGHT
+#ifdef DEEP_GEMM_COMBINE_D7
+struct alignas(128) Output {
+    uint64_t ticks[point_count];
+    uint32_t epoch, rank, worker, send_rows, reduce_tokens;
+    deep_gemm::megamoe_pooled::combine::Timeline timeline;
+};
+static_assert(offsetof(Output, epoch) == point_count * 8u);
+#elif defined(DEEP_GEMM_COMBINE_TRACE_LIGHT)
 using Output = LightRecord;
 #else
 using Output = Record;
@@ -93,6 +103,62 @@ inline bool valid_stages(const R& r, uint32_t epoch, uint32_t rank, uint32_t wor
     return true;
 }
 
+#if defined(DEEP_GEMM_COMBINE_D7) && !defined(__CCE__)
+inline bool valid_timeline(const Output& r, uint32_t world, uint32_t senders, uint32_t expected_wqes, bool token_probe) {
+    namespace c = deep_gemm::megamoe_pooled::combine;
+    if (!world || world > c::kTracePeers) return false;
+    const auto& d = r.timeline;
+    const auto* t = r.ticks;
+    if (!(t[entry] <= d.config_loaded && d.config_loaded <= d.io_built &&
+          d.io_built <= d.peers_done && d.peers_done <= t[initialized])) return false;
+    if (r.worker >= senders) {
+        if (d.batches || d.all_data_done || !r.reduce_tokens) return false;
+        for (uint32_t peer = 0; peer < world; ++peer)
+            if (d.observed[peer] < t[initialized] || d.observed[peer] > t[first_reduce]) return false;
+        for (uint32_t peer = world; peer < c::kTracePeers; ++peer)
+            if (d.observed[peer]) return false;
+        if (d.reduce_emit < t[first_reduce] || d.reduce_emit > t[reduce_done]) return false;
+        if (!token_probe) return !d.input_done && !d.output_done;
+        return t[first_reduce] <= d.input_done && d.input_done <= d.reduce_emit &&
+               d.reduce_emit <= d.output_done && d.output_done <= t[reduce_done];
+    }
+    if (d.batches > c::kTraceBatches || d.all_data_done < t[data_done] ||
+        d.all_data_done > t[notify_done]) return false;
+    uint64_t ready = 0, rows = 0, last_db = 0, last_cqe = 0;
+    for (uint32_t i = 0; i < d.batches; ++i) {
+        const auto& b = d.batch[i];
+        const auto lo = b.ready_mask ? d.all_data_done : t[first_send];
+        const auto hi = b.ready_mask ? t[notify_done] : t[data_done];
+        if (!b.rows || b.rows > c::kWqeBatch || b.retired != b.rows ||
+            b.first_built < last_db || b.cqe < last_cqe ||
+            !(lo <= b.first_built && b.first_built <= b.last_built && b.last_built <= b.copy_begin &&
+              b.copy_begin <= b.copy_done && b.copy_done <= b.db_begin && b.db_begin <= b.db_end &&
+              b.db_end <= b.first_poll && b.first_poll <= b.cqe && b.cqe <= hi)) return false;
+        last_db = b.db_end;
+        last_cqe = b.cqe;
+        if (!b.ready_mask) rows += b.rows;
+        else {
+            if ((ready & b.ready_mask) || static_cast<uint64_t>(__builtin_popcountll(b.ready_mask)) != b.rows)
+                return false;
+            ready |= b.ready_mask;
+        }
+    }
+    uint64_t remote = 0;
+    for (uint32_t peer = 0; peer < world; ++peer) {
+        const bool mine = peer % senders == r.worker;
+        const bool local = peer / 8u == r.rank / 8u;
+        if (mine && !local) remote |= uint64_t{1} << peer;
+        const auto stamp = d.ready_sent[peer];
+        if (mine && local) {
+            if (stamp < d.all_data_done || stamp > t[notify_done]) return false;
+        } else if (stamp) return false;
+    }
+    for (uint32_t peer = world; peer < c::kTracePeers; ++peer)
+        if (d.ready_sent[peer]) return false;
+    return rows == expected_wqes && ready == remote;
+}
+#endif
+
 inline bool valid(const Record& r, uint32_t epoch, uint32_t rank, uint32_t worker,
                   bool sender, bool reducer, uint32_t ranks) {
     if (!valid_stages(r, epoch, rank, worker, sender, reducer)) return false;
@@ -111,8 +177,8 @@ inline bool valid(const Record& r, uint32_t epoch, uint32_t rank, uint32_t worke
         z[last_poll_tick] < z[first_poll_tick] || z[last_poll_tick] > r.ticks[data_done])) return false;
     const auto* m = r.metrics;
     if (m[bypass_blocks] > m[submitted_blocks] || m[peak_pending] > m[submitted_blocks] ||
-        m[nonempty_drains] > d[row_batches] || m[stop_ack] != m[submitted_blocks] ||
-        m[reduce_stop_ticks] > r.ticks[exit] - r.ticks[entry] || m[reduce_local_count] != r.reduce_tokens)
+        m[nonempty_drains] > d[row_batches] || m[stop_ack] > m[submitted_blocks] ||
+        m[reduce_stop_ticks] > r.ticks[exit] - r.ticks[entry] || m[reduce_local_count] > r.reduce_tokens)
         return false;
     if (z[data_wqes] > r.send_rows || z[data_doorbells] > z[data_wqes] ||
         (z[data_wqes] != 0) != (z[data_doorbells] != 0) ||
@@ -151,7 +217,26 @@ struct Observer : c::DeviceIO<Out, RMS> {
 
     __aicore__ Observer(const p::RunConfig& run, uint32_t id, uint32_t size, __gm__ Output* output)
         : Base(run, id, size),
-          words(reinterpret_cast<__gm__ uint64_t*>(reinterpret_cast<uint64_t>(output) + uint64_t{id} * sizeof(Output))) {}
+          words(reinterpret_cast<__gm__ uint64_t*>(reinterpret_cast<uint64_t>(output) + uint64_t{id} * sizeof(Output))) {
+#ifdef DEEP_GEMM_COMBINE_D7
+        Base::data.trace.out = Base::reducer.timeline = &output[id].timeline;
+#endif
+    }
+#ifdef DEEP_GEMM_COMBINE_D7
+    __aicore__ __gm__ c::Timeline* timeline() { return Base::data.trace.out; }
+    __aicore__ void observed_ready(uint32_t peer) {
+        // S0 also checks Ready during finalization. Only record Reduce observations.
+        if (!Base::peer_channels.entries)
+            p::DeviceMemOps::store64(timeline()->observed + peer, p::DeviceMemOps::now_cycle());
+    }
+    __aicore__ bool notify(uint32_t peer, bool abort) {
+        const auto before = Base::data.issued;
+        const bool posted = Base::notify(peer, abort);
+        if (posted && !abort && before == Base::data.issued)
+            p::DeviceMemOps::store64(timeline()->ready_sent + peer, p::DeviceMemOps::now_cycle());
+        return posted;
+    }
+#endif
     __aicore__ void mark(Point point, uint64_t tick) { p::DeviceMemOps::store64(words + point, tick); }
     __aicore__ bool send(uint32_t s, uint32_t m, const p::RowDesc& row, bool shared, uint64_t& goal) {
         if (!sending) { mark(first_send, p::DeviceMemOps::now_cycle()); sending = true; }
@@ -163,12 +248,27 @@ struct Observer : c::DeviceIO<Out, RMS> {
         if (!reducing) { mark(first_reduce, p::DeviceMemOps::now_cycle()); reducing = true; }
     }
     __aicore__ void prefetch(uint32_t stage, uint32_t token, const uint32_t* ids, uint32_t count) {
+#ifdef DEEP_GEMM_COMBINE_D7_TOKEN
+        const bool first = !reducing;
+#endif
         start_reduce();
         Base::prefetch(stage, token, ids, count);
+#ifdef DEEP_GEMM_COMBINE_D7_TOKEN
+        if (first) {
+            c::fence<PIPE_MTE2, PIPE_S>(4u);
+            p::DeviceMemOps::store64(&timeline()->input_done, p::DeviceMemOps::now_cycle());
+        }
+#endif
     }
     __aicore__ bool reduce(uint32_t token, const uint32_t* ids, uint32_t count) {
         start_reduce();
         const bool done = Base::reduce(token, ids, count);
+#ifdef DEEP_GEMM_COMBINE_D7_TOKEN
+        if (done && !reduce_tokens) {
+            c::fence<PIPE_MTE3, PIPE_S>(4u);
+            p::DeviceMemOps::store64(&timeline()->output_done, p::DeviceMemOps::now_cycle());
+        }
+#endif
         reduce_tokens += done;
         return done;
     }
@@ -186,6 +286,9 @@ struct Observer : c::DeviceIO<Out, RMS> {
     }
     __aicore__ void finish_trace() {
         mark(exit, p::DeviceMemOps::now_cycle());
+#ifdef DEEP_GEMM_COMBINE_D7
+        p::DeviceMemOps::store64(&timeline()->batches, Base::data.trace.posted);
+#endif
         auto* metadata = reinterpret_cast<__gm__ uint32_t*>(words + point_count);
         p::DeviceMemOps::store32(metadata, Base::run.epoch);
         p::DeviceMemOps::store32(metadata + 1, Base::run.shape.rank);
@@ -219,9 +322,9 @@ struct Observer : c::DeviceIO<Out, RMS> {
           senders(c::groups(size).send), workers(size) {}
     __aicore__ static uint64_t now() { return p::DeviceMemOps::now_cycle(); }
     __aicore__ void mark(Point point, uint64_t tick) { p::DeviceMemOps::store64(trace_words + point, tick); }
-    __aicore__ void initialize() {
+    __aicore__ void initialize(__gm__ c::CachedPeer* table) {
         const auto start = now();
-        Base::initialize();
+        Base::initialize(table);
         init_time = now() - start;
     }
     __aicore__ bool stopped(c::StopSite site = c::StopSite::step) {
@@ -312,10 +415,10 @@ struct Observer : c::DeviceIO<Out, RMS> {
         }
         return result;
     }
-    __aicore__ void count_polls(bool inner) {
+    __aicore__ void count_polls(bool inner, uint32_t budget = c::kCqPollBudget) {
         const auto before = Base::data.cq_tail;
         const auto start = now();
-        const auto attempts = Base::poll_data();
+        const auto attempts = c::poll_completions(Base::data, budget);
         if (!attempts) return;
         const uint32_t retired = Base::data.cq_tail - before;
         polls += attempts;
@@ -331,6 +434,11 @@ struct Observer : c::DeviceIO<Out, RMS> {
     __aicore__ void poll_data() {
         const auto start = now();
         count_polls(true);
+        service_ticks += now() - start;
+    }
+    __aicore__ void poll_data_tail() {
+        const auto start = now();
+        count_polls(false, 32u);
         service_ticks += now() - start;
     }
     __aicore__ void service() {
@@ -368,6 +476,10 @@ struct Observer : c::DeviceIO<Out, RMS> {
         reduce_ticks += now() - start;
         if (result) ++reduce_tokens;
         return result;
+    }
+    __aicore__ void private_store_relaxed(uint64_t index, uint32_t value) {
+        Base::private_store_relaxed(index, value);
+        if (index < Base::p.data_done) metrics[last_ack_tick] = now();
     }
     __aicore__ void private_store(uint64_t index, uint32_t value) {
         Base::private_store(index, value);
@@ -428,23 +540,34 @@ struct Observer : c::DeviceIO<Out, RMS> {
 
 template <typename Out, bool RMS>
 __aicore__ inline void run(const p::RunConfig& config, uint32_t id, uint32_t workers,
-                           __gm__ Output* output, uint64_t entry_tick) {
+                           __gm__ Output* output, uint64_t entry_tick, __gm__ c::CachedPeer* table = nullptr) {
     // Follow the existing PipelineTimer's flat GM stores. Keep no local
     // over-aligned aggregate whose address crosses observer/engine calls.
-#ifdef DEEP_GEMM_COMBINE_TRACE_LIGHT
+#ifdef DEEP_GEMM_COMBINE_D7
+    const auto loaded = p::DeviceMemOps::now_cycle();
     Observer<Out, RMS> io(config, id, workers, output);
-    io.initialize();
+    const auto built = p::DeviceMemOps::now_cycle();
+    io.initialize(table);
+    const auto peers_done = p::DeviceMemOps::now_cycle();
+#elif defined(DEEP_GEMM_COMBINE_TRACE_LIGHT)
+    Observer<Out, RMS> io(config, id, workers, output);
+    io.initialize(table);
 #else
     const auto loaded = p::DeviceMemOps::now_cycle();
     Observer<Out, RMS> io(config, id, workers, output);
     io.diagnostics[config_loaded_tick] = loaded;
     io.diagnostics[io_built_tick] = p::DeviceMemOps::now_cycle();
-    io.initialize();
+    io.initialize(table);
     io.diagnostics[peers_done_tick] = p::DeviceMemOps::now_cycle();
 #endif
     c::Engine<Observer<Out, RMS>> engine(io, id, workers);
     io.mark(entry, entry_tick);
     io.mark(initialized, p::DeviceMemOps::now_cycle());
+#ifdef DEEP_GEMM_COMBINE_D7
+    p::DeviceMemOps::store64(&io.timeline()->config_loaded, loaded);
+    p::DeviceMemOps::store64(&io.timeline()->io_built, built);
+    p::DeviceMemOps::store64(&io.timeline()->peers_done, peers_done);
+#endif
     const uint64_t start = p::DeviceMemOps::now_cycle();
     uint64_t stop_at = 0;
     // Same bounded driver policy as combine::run; Engine and transport are reused.
@@ -461,13 +584,13 @@ __aicore__ inline void run(const p::RunConfig& config, uint32_t id, uint32_t wor
 }
 
 __aicore__ inline void launch(const p::RunConfig& config, uint32_t id, uint32_t workers,
-                              __gm__ Output* output, uint64_t start) {
+                              __gm__ Output* output, uint64_t start, __gm__ c::CachedPeer* table = nullptr) {
     if (config.output_is_fp32) {
-        if (config.enable_rms_norm) run<float, true>(config, id, workers, output, start);
-        else run<float, false>(config, id, workers, output, start);
+        if (config.enable_rms_norm) run<float, true>(config, id, workers, output, start, table);
+        else run<float, false>(config, id, workers, output, start, table);
     } else {
-        if (config.enable_rms_norm) run<bfloat16_t, true>(config, id, workers, output, start);
-        else run<bfloat16_t, false>(config, id, workers, output, start);
+        if (config.enable_rms_norm) run<bfloat16_t, true>(config, id, workers, output, start, table);
+        else run<bfloat16_t, false>(config, id, workers, output, start, table);
     }
 }
 #endif

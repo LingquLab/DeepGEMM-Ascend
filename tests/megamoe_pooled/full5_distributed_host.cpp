@@ -3,7 +3,7 @@
 // Host runner for the FULL 5-POOL MegaMoE v2 kernel:
 //   ① Dispatch + ② Weights + ③ GMM + ④ SwiGLU + ⑤ Combine (96 cores, zero mock).
 //
-// Uses one shared 32-QP TileXR communicator per rank with strictly disjoint
+// Routes all 32 shared network QPs over the six-port path, with strictly disjoint
 // physical SQ/CQ queues for Pool D (QP 0..N_D) and Pool C (QP N_D+1..N_D+1+senders).
 // Same-node peers use MTE (or optional FullMesh URMA); cross-node peers use
 // TileXR UDMA/URMA. Supports hardware clock alignment, optional 256 MiB Cold-L2
@@ -155,6 +155,7 @@ struct Full5Options {
     std::string profile_dir;
     std::string route = "balanced";            // balanced | empty-last
     std::string intra_node = "auto";           // auto | mte | urma
+    std::string qp_ports = "auto";             // auto (6+2 on world>=32) | six (all 32 six-port)
     std::string batch_metadata = "auto";       // auto | 0 | 1
     std::string clock_align_mode = "each";     // each | once
 
@@ -227,6 +228,7 @@ struct Full5Options {
         require(route == "balanced" || route == "empty-last", "--route must be balanced or empty-last");
         require(intra_node == "auto" || intra_node == "mte" || intra_node == "urma",
                 "--intra-node must be auto, mte, or urma");
+        require(qp_ports == "auto" || qp_ports == "six", "--qp-ports must be auto or six");
         require(batch_metadata == "auto" || batch_metadata == "0" || batch_metadata == "1",
                 "--batch-metadata must be auto, 0, or 1");
         require(clock_align_mode == "each" || clock_align_mode == "once",
@@ -270,6 +272,7 @@ Full5Options parse_args(int argc, char** argv) {
         else if (k == "--profile-dir") o.profile_dir = v;
         else if (k == "--route") o.route = v;
         else if (k == "--intra-node") o.intra_node = v;
+        else if (k == "--qp-ports") o.qp_ports = v;
         else if (k == "--batch-metadata") o.batch_metadata = v;
         else if (k == "--clock-align-mode") o.clock_align_mode = v;
         else if (k == "--nnodes") o.nnodes = parse_u32(v);
@@ -813,7 +816,7 @@ struct Runtime {
 
         const std::string endpoint = o.master_addr + ":" + std::to_string(o.master_port);
         const uint32_t c_send = c::groups(o.nc).send;
-        const bool mixed_ports = (o.world() >= 32u);
+        const bool mixed_ports = (o.qp_ports == "auto") && (o.world() >= 32u);
         const uint32_t d_two = mixed_ports ? (o.nd / 4u) : 0u;
         const uint32_t c_two = mixed_ports ? (c_send / 4u) : 0u;
         const uint32_t two_port_qps = d_two + c_two;
@@ -848,8 +851,9 @@ struct Runtime {
                         std::to_string(two_port_qps) + ")");
             if (o.rank() == 0u) {
                 std::printf(
-                    "[TILEXR-PORTS] world=%u N_D=%u C_send=%u six_port_qps=%u two_port_qps=%u d_split=%u:%u c_split=%u:%u\n",
-                    o.world(), o.nd, c_send, actual_six, actual_two, o.nd - d_two, d_two, c_send - c_two, c_two);
+                    "[TILEXR-PORTS] mode=%s world=%u N_D=%u C_send=%u six_port_qps=%u two_port_qps=%u d_split=%u:%u c_split=%u:%u\n",
+                    o.qp_ports.c_str(), o.world(), o.nd, c_send, actual_six, actual_two,
+                    o.nd - d_two, d_two, c_send - c_two, c_two);
                 std::fflush(stdout);
             }
         }
@@ -1159,7 +1163,7 @@ std::vector<p::CommChannelDesc> build_unified_channels(
     // Partition the 32 shared QPs into [0..six_port_qps-1] (6-port) and [six_port_qps..31] (2-port),
     // giving both Pool D and Pool C an independent 3:1 (6-port : 2-port) split on world >= 32 with
     // per-rank rotation to keep TX/RX balanced and prevent 2-port RX incast.
-    const bool mixed_ports = (world >= 32u);
+    const bool mixed_ports = (o.qp_ports == "auto") && (world >= 32u);
     const uint32_t d_two = mixed_ports ? (N_D / 4u) : 0u;
     const uint32_t d_six = N_D - d_two;
     const uint32_t c_two = mixed_ports ? (senders / 4u) : 0u;
@@ -1450,10 +1454,11 @@ void execute(Runtime& rt, const Full5Options& o) {
     const uint32_t E = world * o.local_experts;
 
     // Cross-rank launch contract check before interpreting any remote regions.
-    const std::array<uint64_t, 23> contract{
+    const std::array<uint64_t, 24> contract{
         o.nnodes, o.local_ranks, o.tokens, Tmax, o.local_experts, o.topk, o.shared, o.hidden,
         o.intermediate, B, o.ng, o.nw, o.nd, o.ns, o.nc, o.verify, o.warmup, o.iterations,
-        o.clock_align, o.cold_l2, o.profile, uint64_t{o.fp32}, uint64_t{o.rms}};
+        o.clock_align, o.cold_l2, o.profile, uint64_t{o.fp32}, uint64_t{o.rms},
+        uint64_t{o.qp_ports == "six"}};
     for (const auto& peer : rt.gather(contract)) {
         require(peer == contract, "rank configuration mismatch across cluster");
     }

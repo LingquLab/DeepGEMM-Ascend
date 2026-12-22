@@ -1,20 +1,72 @@
 # Pooled Combine 绿区连接与 EP16 测试交接
 
-更新于 2026-12-21。准确候选 `a1c7be3` 已沿用 `.61/.62` 完成 V0～V3 四套
-Host/device 构建和逐轮对齐测试。各组正式 20 次，V1 最快：P50 **195.052 us**，
-较 V0 的 **214.590 us** 低 **9.10%**。最快 V1 的轻量 Trace 正式 10 次，P50
-**197.4255 us**。全部接受样本的 16 rank 校验通过，正常退出且无本任务残留。
-受干扰的首轮批次、V0 第一次尝试和轻量版第一次尝试均已排除；性能结论只使用接受样本。
-新一轮仍须核对最新 RESULT、保存回执和
-占用状态，不从历史成功推断设备仍空闲或新任务已经结束。
+## 当前 V8 收敛代码
 
-## 当前 V0 到 V3 对照
+当前 Combine 固定 R3 + F1 + S6、WQE32，已移除 V0–V9 实验开关和 B4/M2。
+两端加载下文 CANN/SDK 后，使用 `run_combine_profile.py build/run --mode plain|light|full`；
+完整命令见 [当前测试说明](../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#普通轻量和完整采集入口)。
+普通版 30/10、D6/D5 13/3，继续逐轮校准、原生校验及逐轮 rank 最大值统计。
+占用检查与 PID 监控已接入本地 profiler，原始观测保存在 `occupancy.json`；无效采样
+需两端协调重测。低层启动器仍可用于其他 Shape 和规模。
+
+以下固定版本的实验脚本和历史结果保留其原始提交语义。旧 wrapper 依赖已删除的
+版本表和六开关 manifest，不能直接调用当前 profiler；复现 V0–V9 应使用 `0e5cfd6`。
+
+2026-12-21，准确提交 `b45a6f4` 已在 `.61/.62` 完成两端 plain 重编及 30/10
+性能验证：P50 **189.2425 us**、Mean **189.3624 us**、P95 **190.743 us**。
+480 rank-round 校验通过；内置占用监控的 624 次设备观测无额外 PID、未知
+状态或监控错误。首次性能请求在 PRELAUNCH 因占用查询不确定被拒绝，没有
+启动 NPU；只读诊断和重新检查空闲后，iteration 2 的测量 attempt 1 接受。
+本轮只测普通版，历史 V8 的 189.557 us 仍属于 `378ec1b`，差值仅作历史参考。
+[当前实测](../specs/megamoe-pooled/05-combine-validation.md#b45a6f4-consolidated-v8-plain-pass-2026-12-21)。
+
+## 历史 V4 基线组合补测
+
+准确候选 `378ec1b` 最终在 `.61/.62` 完成
+V4/V8/V9/V7 四组普通版补测。每组正式 20 次，以 V4 为基线，V7 最快：
+P50 **188.9135 us**，较 V4 **190.6035 us** 低 **0.89%**。V8 为
+**189.557 us（−0.55%）**，V9 为 **191.923 us（+0.69%）**。
+接受的性能请求为 iteration 2，四组均接受 attempt 1；全部 16 rank 正确性通过，
+正常退出，无清理错误或本任务残留。1864 次设备观测未发现额外 PID 或未知状态。
+最初请求取消前尚未启动 NPU，退出核查通过；没有执行 `.57/.58` 部署或测试。
+
+固定 EP16、BS256/rank、H5120、TopK6、BF16、16 AIV、R3=1、M2=0、WQE32、
+逐轮时钟同步。选择 V4（F1）、V8（F1+S6）、V9（F1+B4）、V7（三项全开），
+两端使用原生 `build --variants v4 v8 v9 v7`，六个开关和对应哈希均核对一致。
+普通版每组 30/10；原生汇总显式传 `--baseline v4`。本轮只跑四组普通版。
+[命令说明](../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#以-v4-为基线补测组合)。
+
+操作层每组前等待两端设备 0–7 全部 idle，再并发调用未修改的 `run_phase`；
+运行中周期查询进程，以 worker 祖先关系识别归属。额外 PID 或未知状态使该次
+性能作废，随后重新等空闲。本轮实际采集没有触发作废，全部 attempt 1 接受。
+周期观测不代表独占；小幅组合差值还需要独立重复确认。完整证据见
+[本轮实测](../specs/megamoe-pooled/05-combine-validation.md#378ec1b-v4-v8-v9-v7-f1-combinations-pass-2026-12-21)。
+
+## 历史 F1、S6、B4 单项对照
+
+准确提交 `a5b9d33` 在同一对机器完成过五组及最快 V7 D6。普通 V7 P50
+189.243 us，相对当批 V1 低 3.10%；D6 P50 191.1775 us。下述内容归属该历史提交。
+
+固定 EP16、BS256/rank、H5120、TopK6、BF16、16 AIV、WQE32、逐轮时钟同步。
+所有组 R3=1、M2=0；V1 关闭三个新开关，V4/V5/V6 分别仅开 F1/S6/B4，
+V7 全开。两端执行原生统一 build，各自生成五套 Host/device；清单及原生输出
+校验全部六项开关，两端对应二进制哈希一致。
+
+普通版每组 30/10，D6 以 `--light v7` 自动构建，使用 13/3。
+[原生命令说明](../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#f1s6b4-单项和组合对照)。
+CLI 本身不预留设备或检测并发。操作层每组前等待两端设备 0–7 全部 idle，
+逐组调用未修改的 `run_phase`，期间以父子关系识别本任务 PID；额外或未知进程
+使该尝试作废，等空闲后重试该组。本轮所有首次尝试被接受。原生 `summary`
+仅汇总接受报告，基线为 V1，统计与独立复算一致。监控是周期观测，不代表独占。
+[完整实测及限制](../specs/megamoe-pooled/05-combine-validation.md#a5b9d33-f1-s6-b4-and-fastest-v7-light-pass-2026-12-21)。
+
+## 历史 V0 到 V3 对照
 
 固定 EP16、BS256/rank、H5120、TopK6、BF16、16 AIV、逐轮时钟同步。
 同一提交内分别使用 `(R3,M2,WQE)=(0,0,32)、(1,0,32)、(0,1,32)、(0,0,64)`。
-两端各执行一次 `python3 tests/megamoe_pooled/run_combine_variants.py build`，生成四套产物。
+在历史 `a1c7be3` 中两端各执行一次 `python3 tests/megamoe_pooled/run_combine_variants.py build`，生成四套产物。
 普通版每组 `30/10`，最快版本以 `--light v1` 自动编译对应 D6，使用 `13/3`。
-完整命令与参数见[统一 Runner 指南](../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#v0-到-v3-统一对照)。
+完整命令与参数见[历史 Runner 指南](https://github.com/LingquLab/DeepGEMM-Ascend/blob/a1c7be3d7a24a87c08a838880aad4ff231809bf0/tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#v0-到-v3-统一对照)。
 
 统一 CLI 本身不提供资源独占或并发进程检测。本轮操作层每组前等待两端全部设备
 idle，再逐组调用未修改的 `run_phase`；运行期间采样设备 0–7 的进程，通过父子关系
@@ -33,7 +85,7 @@ idle，再逐组调用未修改的 `run_phase`；运行期间采样设备 0–7 
 
 先在相同机器上用 `57665ca` 采集旧内核逐轮对齐基线，再重建本轮优化版本。普通版传 `--iterations 60 --warmup 10 --clock-align 1 --clock-align-mode each`，trace 传 `--iterations 53 --warmup 3 --clock-align 1 --clock-align-mode each`。每卡应有 50 条 COMBINE_CLOCK，trace 的 rank 0 另有 50 条 COMBINE_START。以 rank 和 epoch 对应时钟模型。msprof 仅取同名 Combine 入口，排除校准和放行算子。默认预留时间会额外占用约 10 秒，计入 launcher 超时。
 
-新版本默认 32 条 WQE，64 条须设置 `COMBINE_WQE_BATCH=64` 重编。新 trace 保留 512 B 记录，diagnostics 有 16 项。复用历史脚本时需更新提交号、字段和时钟条数断言。详见[多机测试说明](../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md)。
+该历史版本默认 32 条 WQE，64 条实验需在历史代码上设置 `COMBINE_WQE_BATCH=64` 重编。新 trace 保留 512 B 记录，diagnostics 有 16 项。复用历史脚本时需更新提交号、字段和时钟条数断言。详见[多机测试说明](../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md)。
 
 ## 历史 29637e1 入口
 
@@ -51,11 +103,8 @@ idle，再逐组调用未修改的 `run_phase`；运行期间采样设备 0–7 
    AscendC 时使用最新 LingquLab AscendC 技能，运行失败时使用 `ascendc-runtime-debug`。
 2. 让绿区 Bridge 绑定**当前 HAPI 会话**，等该会话收到真实 OPEN。
 3. 取得下文已成功运行的操作脚本包，并发布到当前会话 UUID 同名分支。
-4. 当前 `a1c7be3` 使用下文四版本构建、带进程观测的逐组重测和最快版本轻量入口。
-   各普通组每卡 20 次校准，轻量版每卡 10 次。轻量记录为 128 B，不能使用完整 Trace 分析器。
-   旧 `30734fb` 基线才使用
-   `combine_ep16_perf_preflight.py`、`combine_ep16_perf.py`。
-   通用新提交正确性入口为 `combine_ep16_correctness.py`。
+4. 当前收敛代码使用上述三模式 profiler 和内置占用监控。历史 `378ec1b` 的
+   V4/V8/V9/V7 组合脚本只在该历史版本上使用；当前源码的构建清单和报告格式已简化。
 5. 只有两端全部 rank 通过、进程正常退出且无本任务残留，才能报告 EP16 通过。
 
 业务入口说明见 [Runner 指南](../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md)，
@@ -96,7 +145,7 @@ ssh -T -p 8120 -i "$task_ssh_key" -o IdentitiesOnly=yes \
   'ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 root@7.248.102.61 true'
 ```
 
-历史环境核查覆盖 POD3 `.57`–`.64`；当前 `a1c7be3` 按要求沿用 `.61/.62`，仅核查并测试该对机器。
+历史环境核查覆盖 POD3 `.57`–`.64`；当前 `b45a6f4` 沿用 `.61/.62`，仅部署并测试该对机器。
 其他节点的环境核查不能代替本轮源码部署和 NPU 测试结果。
 已部署的 `.61`–`.64` 没有 Git。
 `/home/cyj/TileXR` 是源码目录，不能代替已安装 SDK。已核对节点的
@@ -133,7 +182,32 @@ bash /c/Users/c00838614/.codex/plugins/cache/lingqulab/cross-zone-development/1.
 ## 操作脚本包与固定版本
 
 脚本在 [LingquLab/CrossZoneScript](https://github.com/LingquLab/CrossZoneScript)，
-当前 `a1c7be3` 完整操作包为
+当前 `b45a6f4` 构建固定在
+[`bb59ef040248fc490bc71c6e2f69dacf32e58718`](https://github.com/LingquLab/CrossZoneScript/tree/bb59ef040248fc490bc71c6e2f69dacf32e58718)
+的 `combine_b45a6f4_prepare.py`；普通版采集固定在
+[`fb1c3a30ce2ea1b4cc21f877f947afb8771ecded`](https://github.com/LingquLab/CrossZoneScript/tree/fb1c3a30ce2ea1b4cc21f877f947afb8771ecded)
+的 `combine_b45a6f4_profile.py`（配套 `combine_b45a6f4_collect.py`）。
+只读占用诊断固定在
+[`21c64c6b3f38f96d584ac78ab0b274b5bfa3d807`](https://github.com/LingquLab/CrossZoneScript/tree/21c64c6b3f38f96d584ac78ab0b274b5bfa3d807)
+的 `combine_b45a6f4_occupancy_diagnostic.py`。当前采集读取原生 profiler 的
+占用证据及简化后的 manifest；不使用历史六开关格式。
+
+历史 `378ec1b` 的构建及接受的普通版采集固定在
+[`a07149c50d0a9a3574f509f155f86899531d55be`](https://github.com/LingquLab/CrossZoneScript/tree/a07149c50d0a9a3574f509f155f86899531d55be)，
+入口为 `combine_f1_combinations_variants_prepare.py` 和
+`combine_f1_combinations_variants_clean.py`。退出核查固定在
+[`7059e2f10adf57f2cbaa940e8bb106434fa249b1`](https://github.com/LingquLab/CrossZoneScript/tree/7059e2f10adf57f2cbaa940e8bb106434fa249b1)
+的 `combine_6162_f1_stop_status.py`。该包还包含未执行的 `.57/.58` 适配入口，
+不能把文件存在当作已部署或已测试。
+
+历史 `a5b9d33` 三次实际执行均固定在完整操作包
+[`0d0246f72e21fac0d5c6d0e5b7e2066dff60a380`](https://github.com/LingquLab/CrossZoneScript/tree/0d0246f72e21fac0d5c6d0e5b7e2066dff60a380)。
+准备、普通版和 D6 入口分别为 `combine_a5b9d33_variants_prepare.py`、
+`combine_a5b9d33_variants_clean.py`、`combine_a5b9d33_fastest_light.py`；三次 exit 0，
+事件身份见数值证据。普通版 run 为 `combine-6162-a5b9d33-clean-780c721c5de4`，
+D6 为该 run 加 `-light`，接受 attempt 1；三项新增开关也在 manifest 和原生输出中校验。
+
+历史 `a1c7be3` 完整操作包为
 [`e1133cb3de1d4b5491eaf2eeb1518604ada37772`](https://github.com/LingquLab/CrossZoneScript/tree/e1133cb3de1d4b5491eaf2eeb1518604ada37772)。
 准备 pin 为 `90044c883b112bf0ae8de9f1c4102d0aab6221be`，接受的普通版重测 pin 为
 `20891cb197383e719de2d045f9a0caccc35c147c`。首轮未加期间观测的批次已排除，
@@ -160,6 +234,14 @@ bash /c/Users/c00838614/.codex/plugins/cache/lingqulab/cross-zone-development/1.
 
 | 文件 | 用途 / 注意事项 |
 |---|---|
+| `combine_f1_combinations_variants_prepare.py` | 固定 `378ec1b` 与 `.61/.62`，只构建 V4/V8/V9/V7，核对全部开关和对应哈希 |
+| `combine_f1_combinations_variants_clean.py` / `combine_f1_combinations_conflict_watch.py` | 逐组等空闲并监控进程；本轮接受 iteration 2，各组 attempt 1 |
+| `combine_f1_combinations_variants_collect.py` / `combine_f1_combinations_variants_summary.py` | 核对六开关、样本、正确性与逐轮模型，原生 summary 显式以 V4 为基线 |
+| `combine_6162_f1_stop_status.py` | 只读核查取消请求的原生/worker 进程及保存进度；本轮确认 PRELAUNCH、未启动 NPU、无残留 |
+| `combine_a5b9d33_variants_prepare.py` | 固定新候选和 `.61/.62`，原生统一 build，核对五组全部开关与哈希；不启动 NPU |
+| `combine_a5b9d33_variants_clean.py` / `combine_a5b9d33_conflict_watch.py` | 每组空闲检查及进程观测，受干扰仅重试该组；本轮五组首次均接受 |
+| `combine_a5b9d33_variants_collect.py` / `combine_a5b9d33_variants_summary.py` | 原生六开关、样本及每轮时钟校验，再执行原生 summary，相对 V1 汇总 |
+| `combine_a5b9d33_fastest_light.py` / `combine_a5b9d33_light_collect.py` | 绑定本次普通版最快版本，动态校验 D6 端口、三项新开关和轻量记录；本轮为 V7 / 29945 |
 | `combine_a1c7be3_variants_prepare.py` | 固定 `.61/.62`、准确候选，调用统一 build，核对四套开关与两端产物哈希 |
 | `combine_a1c7be3_variants_clean.py` | 每组重新等待空闲；调用原 run_phase，作废并重试出现额外 PID 或未知观测的组，仅汇总接受样本 |
 | `combine_a1c7be3_conflict_watch.py` | 只读观测设备 0–7，以本组父子进程关系识别 PID；保留轮询间隔与未知状态 |
@@ -597,7 +679,101 @@ Ready、Free、各核完成信号、CEnd、无 Abort；跨 rank 退休后才复�
 
 ## 性能口径、结果与日志
 
-本轮 `a1c7be3` 的有效结果如下，单位 us，均为正式 epoch 内 16 rank 最大耗时：
+当前 `b45a6f4` plain，正式 20 次，逐轮 16 rank 最大同名 task duration：
+P50 **189.2425 us**、Mean **189.3624 us**、P95 **190.743 us**。时钟算子、
+校准等待和 Host 工作不在该指标中；它不是 collective 的物理 wall time。
+[完整报告](../specs/megamoe-pooled/05-combine-validation.md#b45a6f4-consolidated-v8-plain-pass-2026-12-21)、
+[数值 JSON](results/combine-ep16-bs256-6162-b45a6f4-plain-20261221.json)、
+[逐轮耗时图](results/combine-ep16-bs256-6162-b45a6f4-plain-performance.svg)。
+
+有效 run 为 `combine-6162-b45a6f4-plain-220ad612d19b`，准确快照为
+`/home/cyj/DeepGEMM-Ascend-combine-b45a6f449275-6162-profile-lf`。产物在其
+`.build/pooled_combine_profile/plain/`；两端原生日志分别在同级
+`node0-vtymcx94/`、`node1-m_h0ldli/`，含 node JSON、plain 占用观测及 rank CSV。
+外层日志在 `/home/cyj/<run>/attempt1-node<n>/`，`.61` 的
+`/home/cyj/<run>/native-summary/` 保存汇总输入输出。master `.61`、端口
+29930、domain 0。两端正常退出，无清理错误或本任务残留。
+
+绿区保存 `combine-6162-b45a6f4-profile-prepared.json`、
+`combine-6162-b45a6f4-plain-summary.json`（iteration 2 的有效结果）和
+`combine-6162-b45a6f4-occupancy-diagnostic.json`（含首次启动前阻塞的门控记录）。
+任务已结束；恢复时读取保存回执，不重复采集。
+
+### 历史 378ec1b 组合补测
+
+历史 `378ec1b`，四组各正式 20 次，单位 us，先取同一 epoch 的 16 rank
+最大同名 msprof Combine task duration，再统计：
+
+| 配置 | P50 | Mean | P95 | P50 相对 V4 |
+|---|---:|---:|---:|---:|
+| V4 / F1 | 190.6035 | 190.81905 | 191.998 | 0% |
+| V8 / F1+S6 | 189.557 | 189.40505 | 190.440 | −0.55% |
+| V9 / F1+B4 | 191.923 | 192.1712 | 194.273 | +0.69% |
+| **V7 / 三项组合** | **188.9135** | **188.95715** | **190.051** | **−0.89%** |
+
+S6 加到 F1，P50 少 1.0465 us；B4 加到 F1，多 1.3195 us。
+B4 加到 F1+S6，P50 少 0.6435 us（0.34%）。V7 本轮仍最快，但领先 V8 很小；
+仅一次顺序窗口，不能断言稳定收益或将单项效果相加归因。
+[完整报告](../specs/megamoe-pooled/05-combine-validation.md#378ec1b-v4-v8-v9-v7-f1-combinations-pass-2026-12-21)、
+[数值 JSON](results/combine-ep16-bs256-6162-378ec1b-f1-combinations-20261221.json)、
+[性能及组合差值图](results/combine-ep16-bs256-6162-378ec1b-f1-combinations-performance.svg)。
+
+普通版 run 为 `combine-6162-f1_combinations-clean-3657768284df`，所有采集组
+均接受 attempt 1；1864 次设备观测无额外 PID、未知状态或监控错误，最大实际
+轮询间隔小于 1.582 秒。退出及全部 1920 rank-round 校验通过。
+准确快照为 `/home/cyj/DeepGEMM-Ascend-combine-378ec1bc55bc-6162-f1-combinations-lf`。
+原生日志 / CSV 在其 `.build/pooled_combine/variants/`，精确路径见 JSON；
+外层观测及回执在 `/home/cyj/<run>/<variant>-attempt1-node<n>/`，`.61` 的
+`/home/cyj/<run>/native-summary/` 保存汇总输入和输出。端口为 29934、29938、
+29939、29937，domain 0、master `.61`。
+
+最初性能 iteration 1 返回 CANCELLED，退出核查确认旧 run `646c691633ee` 尚未
+启动 NPU、无完成组或残留；本轮有效结果属于 iteration 2，不重复或混用旧请求。
+绿区保存 `combine-6162-f1_combinations-variants-prepared.json`、
+`combine-6162-f1_combinations-variants-clean-summary.json` 和
+`combine-6162-f1-combinations-stop-status.json`。任务已结束，恢复时读取完成回执。
+
+### 历史 a5b9d33 单项对照
+
+历史 `a5b9d33`，每组 20 个正式轮次，单位 us，先取逐轮 16 rank 最大同名
+msprof Combine task duration，再计算统计。时钟算子及校准等待不在样本内。
+
+| 配置 | P50 | Mean | P95 | P50 相对 V1 |
+|---|---:|---:|---:|---:|
+| V1 | 195.2885 | 195.25725 | 197.262 | 0% |
+| V4 / F1 | 190.8685 | 190.967 | 192.719 | −2.26% |
+| V5 / S6 | 194.690 | 194.7073 | 195.843 | −0.31% |
+| V6 / B4 | 197.155 | 196.96355 | 198.083 | +0.96% |
+| **V7 / 三项组合** | **189.243** | **189.3484** | **190.655** | **−3.10%** |
+
+V7 D6 正式 10 次：P50 **191.1775 us**、Mean **191.3341 us**、P95 / Max
+**192.679 us**，相对普通 V7 P50 +1.02%。二进制、profiler 和窗口不同，不能将
+差值单独归因于打点；nearest-rank P95 在十次时等于最大值。每组只有一个顺序
+窗口，S6 的小幅变化不建立稳定收益，也不能由单项推断未测组合。
+
+普通版 2304 次、D6 592 次设备观测，合计 2896；均无额外 PID、未知状态或监控
+错误，全部设备观测到本组进程，最大实际轮询间隔小于 1.311 秒。全部六组第 1 次
+被接受，无本轮排除尝试。正式 D6 保留 2560 条记录，完整检查 3328 条，128 B/AIV。
+rank 11 的 Reduce active 平均 26.6424 us、尾段 5.0336 us；只测 V7 D6，
+不能将历史 V1 阶段当成同批消融。完整数据和图见：
+[报告](../specs/megamoe-pooled/05-combine-validation.md#a5b9d33-f1-s6-b4-and-fastest-v7-light-pass-2026-12-21)、
+[JSON](results/combine-ep16-bs256-6162-a5b9d33-variants-20261221.json)、
+[性能图](results/combine-ep16-bs256-6162-a5b9d33-variants-performance.svg)、
+[V7 阶段图](results/combine-ep16-bs256-6162-a5b9d33-variants-v7-light-stages.svg)。
+
+准确快照 `/home/cyj/DeepGEMM-Ascend-combine-a5b9d33a4d06-6162-variants-lf`，
+rank 日志 / CSV 留在 `.build/pooled_combine/variants/` 下；逐组精确路径见 JSON。
+外层回执和观测在 `/home/cyj/combine-6162-a5b9d33-clean-780c721c5de4/` 及其
+`-light-attempt1` 目录；`.61` 的 `native-summary/` 保存原生汇总输入输出。
+普通版端口 29931、29934–29937，D6 为 29945。绿区保存
+`combine-6162-a5b9d33-variants-prepared.json`、
+`combine-6162-a5b9d33-variants-clean-summary.json`、
+`combine-6162-a5b9d33-fastest-light-summary.json`。本轮已结束，恢复时先读保存回执，
+不要为取回输出重复已完成的 NPU 工作。
+
+### 历史 a1c7be3 对照
+
+历史 `a1c7be3` 的有效结果如下，单位 us，均为正式 epoch 内 16 rank 最大耗时：
 
 | 配置 | P50 | Mean | P95 | P50 相对 V0 |
 |---|---:|---:|---:|---:|

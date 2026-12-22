@@ -1,0 +1,437 @@
+{
+  "status": "PASS",
+  "date_utc": "2026-12-21",
+  "revision": "b45a6f449275117e88976319e0145ec86e6a300c",
+  "branch": "codex/megamoe-pooled-combine",
+  "hosts": [
+    "7.248.102.61",
+    "7.248.102.62"
+  ],
+  "snapshot": "/home/cyj/DeepGEMM-Ascend-combine-b45a6f449275-6162-profile-lf",
+  "run_name": "combine-6162-b45a6f4-plain-220ad612d19b",
+  "mode": "plain",
+  "implementation": "pooled-combine-v8",
+  "world": 16,
+  "tokens_per_rank": 256,
+  "hidden": 5120,
+  "topk": 6,
+  "dtype": "BF16",
+  "aivs": 16,
+  "send_aivs": 8,
+  "reduce_aivs": 8,
+  "slice_channels": 5120,
+  "wqe_batch": 32,
+  "shared": 0,
+  "rms": false,
+  "clock_align": 1,
+  "clock_align_mode": "each",
+  "settings": {
+    "send_workers": 0,
+    "slice_channels": 0
+  },
+  "iterations": 30,
+  "warmup": 10,
+  "measured": 20,
+  "accepted_attempt": 1,
+  "launch_state": "REMOTE_RESULTS_RECEIVED",
+  "npu_launched": true,
+  "performance_valid": true,
+  "checked_rank_rounds": 480,
+  "retained_rank_samples": 320,
+  "kernel": "pooled_combine_snapshot",
+  "master_addr": "7.248.102.61",
+  "master_port": 29930,
+  "domain": 0,
+  "profiler_options": [
+    "--task-time=on",
+    "--aicpu=off",
+    "--ai-core=off"
+  ],
+  "metric": "Exact named Combine msprof Task Duration(us), per-epoch maximum over 16 ranks",
+  "provenance": "Selected numeric evidence reconstructed from returned cross-zone RESULT summaries; not a raw per-rank CSV export.",
+  "environment": {
+    "device_model": "Ascend950DT",
+    "arch": "aarch64",
+    "cann_root": "/usr/local/Ascend/cann-9.2.0",
+    "tilexr_prefix": "/home/cyj/combine32-compare/install",
+    "tilexr_library_sha256": "ce5567f8e3d117a7b443095f49a37917ebcc0450d4ceb094c0afed3b6619104b",
+    "tilexr_source_commit": null,
+    "dependencies_installed": false,
+    "archive_eol": "LF",
+    "occupancy_during_preparation": [
+      "busy",
+      "busy"
+    ]
+  },
+  "build_dir": "/home/cyj/DeepGEMM-Ascend-combine-b45a6f449275-6162-profile-lf/.build/pooled_combine_profile/plain",
+  "artifacts": {
+    "combine.o": {
+      "bytes": 130088,
+      "sha256": "61de53f1b401e71b3d512718527c136823e8898840eb9f4f0fe6ff436a4c02b9"
+    },
+    "combine_distributed_host": {
+      "bytes": 147992,
+      "sha256": "4b323620f890725d4038e98e5918e1e9c986ddb3cabbabcca88e18f451ebdfb5"
+    }
+  },
+  "manifest": {
+    "implementation": "pooled-combine-v8",
+    "mode": "plain",
+    "settings": {
+      "send_workers": 0,
+      "slice_channels": 0
+    },
+    "hashes": {
+      "combine.o": "61de53f1b401e71b3d512718527c136823e8898840eb9f4f0fe6ff436a4c02b9",
+      "combine_distributed_host": "4b323620f890725d4038e98e5918e1e9c986ddb3cabbabcca88e18f451ebdfb5"
+    }
+  },
+  "artifacts_matching_on_both_hosts": true,
+  "receipts": [
+    {
+      "phase": "prepare",
+      "task_id": "combine-6162-b45a6f4-plain-prepare-20261221",
+      "iteration": 1,
+      "result_event_id": "green-6a1a1ab990b94de6ae9f0d7ab52e5716",
+      "status": "PASS",
+      "execution_exit_code": 0,
+      "script_commit": "bb59ef040248fc490bc71c6e2f69dacf32e58718",
+      "script_entry": "combine_b45a6f4_prepare.py",
+      "ai_review": false
+    },
+    {
+      "phase": "plain",
+      "task_id": "combine-6162-b45a6f4-plain-profile-20261221",
+      "iteration": 2,
+      "result_event_id": "green-f6284ff798bd48f7bd90974b668892f7",
+      "status": "PASS",
+      "execution_exit_code": 0,
+      "script_commit": "fb1c3a30ce2ea1b4cc21f877f947afb8771ecded",
+      "script_entry": "combine_b45a6f4_profile.py",
+      "ai_review": false
+    }
+  ],
+  "request_history": {
+    "profile_iteration_1": {
+      "phase": "plain_prelaunch",
+      "task_id": "combine-6162-b45a6f4-plain-profile-20261221",
+      "iteration": 1,
+      "result_event_id": "green-384716c5babd40b8be0cdc4634325688",
+      "status": "FAIL",
+      "execution_exit_code": 1,
+      "script_commit": "fb1c3a30ce2ea1b4cc21f877f947afb8771ecded",
+      "script_entry": "combine_b45a6f4_profile.py",
+      "ai_review": false,
+      "run_name": "combine-6162-b45a6f4-plain-1ed7f350254b",
+      "saved_status": "BLOCKED",
+      "reason": "OCCUPANCY_INDETERMINATE",
+      "launch_state": "PRELAUNCH",
+      "npu_launched": false,
+      "nodes": [],
+      "performance_samples": 0,
+      "gate_summary": [
+        "Both hosts remained busy through the first 120-second wait.",
+        "A later query found .61 idle; .62 returned unknown for all eight devices (npu_smi_failed_or_unrecognized)."
+      ],
+      "root_cause": "Not independently established."
+    },
+    "diagnostic": {
+      "phase": "read_only_diagnostic",
+      "task_id": "combine-6162-b45a6f4-occupancy-diagnostic-20261221",
+      "iteration": 1,
+      "result_event_id": "green-36c3921e0e2a40c08aa4bf169780b91a",
+      "status": "PASS",
+      "execution_exit_code": 0,
+      "script_commit": "21c64c6b3f38f96d584ac78ab0b274b5bfa3d807",
+      "script_entry": "combine_b45a6f4_occupancy_diagnostic.py",
+      "ai_review": false,
+      "read_only": true,
+      "npu_launched": false,
+      "both_sources_idle": true,
+      "devices_idle": 16,
+      "checker_exit_codes": [
+        0,
+        0
+      ],
+      "checker_sha256": "7b7b4658bc974bf43b333756a1ac4cf590e73e9fa37139d0de9e59202d96e0b9"
+    },
+    "accepted_profile_iteration": 2,
+    "accepted_measurement_attempt": 1
+  },
+  "epochs": [
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    28,
+    29,
+    30
+  ],
+  "epoch_maxima_us": [
+    188.021,
+    187.58,
+    188.124,
+    189.743,
+    189.793,
+    190.701,
+    189.07,
+    188.157,
+    188.309,
+    189.091,
+    188.958,
+    189.643,
+    190.159,
+    190.066,
+    189.25,
+    190.341,
+    189.235,
+    191.231,
+    189.033,
+    190.743
+  ],
+  "statistics": {
+    "min_us": 187.58,
+    "median_us": 189.2425,
+    "mean_us": 189.3624,
+    "p95_us": 190.743,
+    "max_us": 191.231,
+    "samples": 20,
+    "stddev_us": 0.9802679939689948
+  },
+  "statistics_recomputed": {
+    "min_us": 187.58,
+    "median_us": 189.2425,
+    "mean_us": 189.3624,
+    "p95_us": 190.743,
+    "max_us": 191.231,
+    "samples": 20,
+    "stddev_us": 0.9802679939689948
+  },
+  "percentile_method": "Nearest rank: sorted values[ceil(0.95*n)-1]; population standard deviation.",
+  "rank_medians_us": {
+    "0": 187.5565,
+    "1": 188.135,
+    "2": 187.8575,
+    "3": 188.0865,
+    "4": 188.096,
+    "5": 188.272,
+    "6": 187.672,
+    "7": 187.8905,
+    "8": 186.6215,
+    "9": 187.615,
+    "10": 187.2005,
+    "11": 186.8695,
+    "12": 186.9695,
+    "13": 187.3545,
+    "14": 186.37,
+    "15": 186.679
+  },
+  "native_summary_agrees": true,
+  "clock_alignment": {
+    "enabled": 1,
+    "mode": "each",
+    "calibration_epochs_checked": [
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30
+    ],
+    "calibrations_per_rank": 20,
+    "model_count": 320,
+    "warmup_explicit": 10,
+    "error_halfwidth_us": {
+      "max": 3.11,
+      "mean": 1.5955125000000001,
+      "median": 1.31,
+      "min": 0.0,
+      "p95": 2.823,
+      "samples": 320
+    },
+    "release_skew_us": {
+      "max": 0.001,
+      "mean": 0.0009,
+      "median": 0.001,
+      "min": 0.0,
+      "p95": 0.001,
+      "samples": 20
+    },
+    "caveat": "Every measured epoch has its own calibration and deadline gate. Initial model error, post-call stamping and polling remain; no independent physical clock accuracy measurement."
+  },
+  "nodes": [
+    {
+      "host": "7.248.102.61",
+      "node_rank": 0,
+      "status": "PASS",
+      "correctness_status": "PASS",
+      "exit_code": 0,
+      "round_passes": 240,
+      "passed_ranks": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "cleanup_errors": [],
+      "own_ranks_remaining": [],
+      "run_root": "/home/cyj/DeepGEMM-Ascend-combine-b45a6f449275-6162-profile-lf/.build/pooled_combine_profile/node0-vtymcx94",
+      "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-b45a6f449275-6162-profile-lf/.build/pooled_combine_profile/node0-vtymcx94/plain/node0-20261221T091728Z-v7jbdquu",
+      "report_path": "/home/cyj/DeepGEMM-Ascend-combine-b45a6f449275-6162-profile-lf/.build/pooled_combine_profile/node0-vtymcx94/node0.json",
+      "occupancy_path": "/home/cyj/DeepGEMM-Ascend-combine-b45a6f449275-6162-profile-lf/.build/pooled_combine_profile/node0-vtymcx94/plain/occupancy.json",
+      "log_root": "/home/cyj/combine-6162-b45a6f4-plain-220ad612d19b/attempt1-node0",
+      "monitor_origin": "candidate combine_occupancy",
+      "native_preflight_polls": 1,
+      "native_preflight_last_all_idle": true,
+      "monitor": {
+        "polls": 39,
+        "device_observations": 312,
+        "foreign_pid_count": 0,
+        "foreign_pids": [],
+        "indeterminate_observations": 0,
+        "monitor_errors": [],
+        "owned_devices_observed": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "max_poll_gap_seconds": 1.289584793994436,
+        "performance_valid": true,
+        "scope": "Periodic proc-mem samples of devices 0-7; own PIDs identified by ancestry. Not an exclusive device reservation."
+      }
+    },
+    {
+      "host": "7.248.102.62",
+      "node_rank": 1,
+      "status": "PASS",
+      "correctness_status": "PASS",
+      "exit_code": 0,
+      "round_passes": 240,
+      "passed_ranks": [
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15
+      ],
+      "cleanup_errors": [],
+      "own_ranks_remaining": [],
+      "run_root": "/home/cyj/DeepGEMM-Ascend-combine-b45a6f449275-6162-profile-lf/.build/pooled_combine_profile/node1-m_h0ldli",
+      "log_dir": "/home/cyj/DeepGEMM-Ascend-combine-b45a6f449275-6162-profile-lf/.build/pooled_combine_profile/node1-m_h0ldli/plain/node1-20261221T091728Z-j4ft9sfj",
+      "report_path": "/home/cyj/DeepGEMM-Ascend-combine-b45a6f449275-6162-profile-lf/.build/pooled_combine_profile/node1-m_h0ldli/node1.json",
+      "occupancy_path": "/home/cyj/DeepGEMM-Ascend-combine-b45a6f449275-6162-profile-lf/.build/pooled_combine_profile/node1-m_h0ldli/plain/occupancy.json",
+      "log_root": "/home/cyj/combine-6162-b45a6f4-plain-220ad612d19b/attempt1-node1",
+      "monitor_origin": "candidate combine_occupancy",
+      "native_preflight_polls": 1,
+      "native_preflight_last_all_idle": true,
+      "monitor": {
+        "polls": 39,
+        "device_observations": 312,
+        "foreign_pid_count": 0,
+        "foreign_pids": [],
+        "indeterminate_observations": 0,
+        "monitor_errors": [],
+        "owned_devices_observed": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "max_poll_gap_seconds": 1.4307694159215316,
+        "performance_valid": true,
+        "scope": "Periodic proc-mem samples of devices 0-7; own PIDs identified by ancestry. Not an exclusive device reservation."
+      }
+    }
+  ],
+  "monitoring_totals": {
+    "polls": 78,
+    "device_observations": 624,
+    "foreign_pid_count": 0,
+    "indeterminate_observations": 0,
+    "monitor_errors": [],
+    "max_poll_gap_seconds": 1.4307694159215316
+  },
+  "historical_reference": {
+    "revision": "378ec1bc55bc253fca10970147e1fc6cdd053d17",
+    "variant": "v8",
+    "evidence_file": "combine-ep16-bs256-6162-378ec1b-f1-combinations-20261221.json",
+    "statistics": {
+      "samples": 20,
+      "min_us": 187.706,
+      "median_us": 189.55700000000002,
+      "mean_us": 189.40505000000002,
+      "p95_us": 190.44,
+      "max_us": 190.696,
+      "stddev_us": 0.7311200636694362
+    },
+    "delta_us": {
+      "median_us": -0.31450000000000955,
+      "mean_us": -0.04265000000000896,
+      "p95_us": 0.30299999999999727
+    },
+    "change_pct": {
+      "median_us": -0.16591315540972484,
+      "mean_us": -0.02251787901115243,
+      "p95_us": 0.15910522999369459
+    },
+    "caveat": "Different binaries and separate measurement windows; historical code was not retested. Reference only, not a controlled A/B comparison or a formal non-regression proof."
+  },
+  "source_checks": {
+    "revision": "b45a6f449275117e88976319e0145ec86e6a300c",
+    "blue_cpu": [
+      "run_combine.sh cpu: PASS",
+      "run_combine_distributed.sh cpu: PASS",
+      "test_combine_profile.py: 7 tests PASS"
+    ],
+    "operational_fixtures": "Synthetic manifest, occupancy rejection, build-contract rejection, generated-program syntax and native summary fixtures passed; not hardware measurements."
+  },
+  "caveats": [
+    "Clock sampling/release tasks, calibration waits and Host correctness work are excluded from Combine Task Duration; per-epoch maximum is not synchronized collective wall time.",
+    "Periodic occupancy observations do not reserve devices exclusively or exclude contention between samples.",
+    "Clock model skew is an estimate with calibration error, not an independent physical synchronization measurement.",
+    "Only plain was built and measured in this round; no light/full or stage attribution is reported."
+  ]
+}

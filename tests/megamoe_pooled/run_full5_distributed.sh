@@ -8,22 +8,11 @@ set -euo pipefail
 repo_dir=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$repo_dir"
 
-batch=${COMBINE_WQE_BATCH:-32}
-case "$batch" in
-    32|64) ;;
-    *) echo "COMBINE_WQE_BATCH must be 32 or 64" >&2; exit 2 ;;
-esac
-r3=${COMBINE_R3:-1}
-m2=${COMBINE_M2:-0}
-if [[ ! $r3 =~ ^[01]$ || ! $m2 =~ ^[01]$ ]]; then
-    echo "COMBINE_R3 and COMBINE_M2 must be 0 or 1" >&2
+# V8 fixes the queue batch, route planning and cache policy for both binaries.
+if [[ ${COMBINE_WQE_BATCH:-32} != 32 || ${COMBINE_R3:-1} != 1 || ${COMBINE_M2:-0} != 0 ]]; then
+    echo "Combine V8 requires WQE_BATCH=32, R3=1 and M2=0" >&2
     exit 2
 fi
-variant_flags=(
-    "-DDEEP_GEMM_COMBINE_WQE_BATCH=$batch"
-    "-DDEEP_GEMM_COMBINE_R3=$r3"
-    "-DDEEP_GEMM_COMBINE_M2=$m2"
-)
 
 mode=${1:-build}
 case "$mode" in
@@ -57,7 +46,6 @@ test -f "$tilexr_library/libtile-comm.so"
 # NOTE: Omit --cce-disable-vf-stack-reserved-ubuf because Dispatch SIMT VF
 # (vf_stage12a_simt) requires default VF UB stack reservation, while all 5 pools fit cleanly.
 kernel_flags=(
-    "${variant_flags[@]}"
     -O2 --npu-arch=dav-3510 --cce-aicore-only
     -mllvm -enable-hiipu-vf-loop-unroll
     -mllvm -cce-aicore-dcpreload-args=false
@@ -67,7 +55,6 @@ kernel_flags=(
     -I"$sdk/aarch64-linux/asc/include/adv_api"
 )
 host_flags=(
-    "${variant_flags[@]}"
     -std=c++20 -O2 -Wall -Wextra -Werror
     -Ideep_gemm/include
     -I"$tilexr_include"

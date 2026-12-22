@@ -159,6 +159,12 @@ struct DeviceIO {
             static_cast<ObjectKind>(e.object_kind), e.object_id, e.expected, e.observed);
     }
     __aicore__ uint32_t poll_data() { return poll_completions(data); }
+    __aicore__ uint32_t poll_data_tail() { return poll_completions(data, 32u); }
+    __aicore__ uint32_t staged_data() const { return data.staged; }
+    __aicore__ bool uses_urma_first() const { return peers != nullptr; }
+    __aicore__ bool is_mte_peer(uint32_t peer) const {
+        return peer == run.shape.rank || (peers && is_mte(peers[peer].backend));
+    }
     __aicore__ void flush_ready() { data.flush(); }
     __aicore__ uint32_t service() {
         data.flush();
@@ -242,8 +248,20 @@ struct DeviceIO {
         uint64_t goal = 0;
         const uint64_t source = run.workspace_base + run.regions.c_send_staging.offset +
             uint64_t{id} * kSignalStrideBytes;
-        return write(channel(peer, abort), source, uint64_t{run.shape.rank} * kSignalStrideBytes,
-            4, true, abort, goal);
+        const uint64_t offset = uint64_t{run.shape.rank} * kSignalStrideBytes;
+        if (!abort && peers) {
+            const auto* entry = peers + peer;
+            const uint64_t ctrl_base = entry->header[5];
+            if (ctrl_base) {
+                const uint64_t dst = ctrl_base + offset;
+                if (is_mte(entry->backend)) {
+                    mte_copy(source, dst, 32u);
+                    return true;
+                }
+                return data.write_cached(entry, source, dst, 4u, goal, peer);
+            }
+        }
+        return write(channel(peer, abort), source, offset, 4, true, abort, goal);
     }
     __aicore__ __ubuf__ TokenPlan* plan_cache() const {
         return reinterpret_cast<__ubuf__ TokenPlan*>(uintptr_t{kPlanCacheOffset});

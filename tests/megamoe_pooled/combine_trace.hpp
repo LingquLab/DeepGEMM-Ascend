@@ -415,10 +415,10 @@ struct Observer : c::DeviceIO<Out, RMS> {
         }
         return result;
     }
-    __aicore__ void count_polls(bool inner) {
+    __aicore__ void count_polls(bool inner, uint32_t budget = c::kCqPollBudget) {
         const auto before = Base::data.cq_tail;
         const auto start = now();
-        const auto attempts = Base::poll_data();
+        const auto attempts = c::poll_completions(Base::data, budget);
         if (!attempts) return;
         const uint32_t retired = Base::data.cq_tail - before;
         polls += attempts;
@@ -434,6 +434,11 @@ struct Observer : c::DeviceIO<Out, RMS> {
     __aicore__ void poll_data() {
         const auto start = now();
         count_polls(true);
+        service_ticks += now() - start;
+    }
+    __aicore__ void poll_data_tail() {
+        const auto start = now();
+        count_polls(false, 32u);
         service_ticks += now() - start;
     }
     __aicore__ void service() {

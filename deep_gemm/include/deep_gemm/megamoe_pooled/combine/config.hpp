@@ -31,7 +31,7 @@ inline constexpr uint32_t kPlanCapacity = (kScratchBytes - kPlanCacheOffset) / s
 static_assert(kPlanCacheOffset % alignof(TokenPlan) == 0u && kPlanCapacity >= 32u);
 
 struct CachedPeer {
-    uint64_t header[6];  // TileXR WRITE SQE, no per-row SGE
+    uint64_t header[6];  // header[0..4]: TileXR WRITE SQE; header[5]: validated remote ctrl_base
     uint64_t return_base;
     uint32_t backend, local_token;
 };
@@ -56,6 +56,18 @@ __aicore__ inline Segment partition(uint32_t valid, uint32_t b, uint32_t id, uin
     const uint32_t i = (id + n - first) % n;
     const uint32_t begin = i * q + (i < rem ? i : rem);
     return {begin, begin + q + (i < rem ? 1u : 0u)};
+}
+
+// Strided per-block row partition balances same-node MTE and cross-node URMA
+// rows evenly across all Send workers and QPs on EP32/EP64 and grouped routes.
+struct RowSlice { uint32_t begin, end, stride; };
+__aicore__ inline RowSlice row_partition(uint32_t valid, uint32_t b, uint32_t id, uint32_t n) {
+    const uint32_t rem = valid % n;
+    const uint32_t first = rem ? b % n : 0u;
+    const uint32_t i = (id + n - first) % n;
+    if (i >= valid) return {valid, valid, n};
+    const uint32_t last = i + ((valid - 1u - i) / n) * n;
+    return {i, last + 1u, n};
 }
 
 // Reserved for compatibility with workspace images prepared before S1.

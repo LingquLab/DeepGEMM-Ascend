@@ -149,10 +149,16 @@ struct IO {
     mutable uint32_t epoch_reads = 0, error_reads = 0;
     void record_error(const ErrorRecord& e);
     void publish_error(const ErrorRecord& e);
-    uint32_t data_polls = 0, ready_flushes = 0, stall_peer = kNone;
-    void service() { ++services; }
+    uint32_t data_polls = 0, ready_flushes = 0, data_flushes = 0, staged = 0, stall_peer = kNone;
+    bool urma_first = false;
+    std::vector<uint32_t> send_order, notify_order;
+    void service() { ++services; staged = 0; }
     bool fast_cq = false;
     void poll_data();
+    void poll_data_tail() { poll_data(); }
+    uint32_t staged_data() const { return staged; }
+    bool uses_urma_first() const { return urma_first; }
+    bool is_mte_peer(uint32_t peer) const;
     void flush_ready() { ++ready_flushes; }
     uint32_t transport_error() const { return fault; }
     bool completed(uint64_t goal) const { return retired >= goal; }
@@ -163,7 +169,9 @@ struct IO {
         ++drain_counts[static_cast<unsigned>(why)];
         mte.drain();
     }
-    void flush_data(uint32_t) {}
+    void flush_data(uint32_t threshold) {
+        if (staged >= threshold) { ++data_flushes; staged = 0; }
+    }
     bool send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t& goal);
     bool notify(uint32_t peer, bool abort);
     uint32_t mask_reads = 0, map_reads = 0;
@@ -429,6 +437,9 @@ void IO::publish_error(const ErrorRecord& e) {
     *error_slot_ptr(run.workspace_base, run.regions, PoolId::kC) = ErrorSlot{e, {}};
     store(run.regions.abort_slots, 4, run.epoch); store(run.regions.local_stop, 0, run.epoch);
 }
+bool IO::is_mte_peer(uint32_t peer) const {
+    return peer == run.shape.rank || (world.peer_mte && peer == (run.shape.rank + 1u) % run.shape.num_ranks);
+}
 bool IO::send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t& goal) {
     if (send_attempts++ == backpressure_at) return false;
     const auto* source = region_ptr<uint8_t>(run.workspace_base, run.regions.z, z_tile_byte_offset(s, m, 0, run.shape.hidden));
@@ -445,9 +456,11 @@ bool IO::send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t&
     else {
         if (issued - retired >= queue_capacity) return false;
         goal = ++issued;
+        ++staged;
         world.packets.push_back({this, goal, world.tick + 3u + id % 3u, run.shape.rank, row.src_rank,
             0u, source, target, run.shape.hidden * 2u});
     }
+    if (urma_first) send_order.push_back(goal ? 1u : 0u);
     if (++writes == stop_after_writes) {
         if (stop_kind == 0) store(run.regions.local_stop, 0, run.epoch);
         else if (stop_kind == 1) store(run.regions.abort_slots, 0, run.epoch);
@@ -467,6 +480,7 @@ bool IO::notify(uint32_t peer, bool abort) {
         world.packets.push_back({this, seq, world.tick + 2u, run.shape.rank, peer, abort ? 2u : 1u,
             nullptr, reinterpret_cast<uint8_t*>(target), 4});
     }
+    if (urma_first && !abort) notify_order.push_back(is_mte_peer(peer) ? 0u : 1u);
     ++notifications;
     return true;
 }
@@ -511,13 +525,33 @@ bool IO::reduce(uint32_t t, const uint32_t* ids, uint32_t count) {
 static void test_partition_and_capacity() {
     for (uint32_t n : {1u, 3u, 8u}) for (uint32_t b = 0; b < 17; ++b)
         for (uint32_t valid : {1u, 3u, 13u, 127u, 128u}) {
-            uint32_t visits[128]{};
+            uint32_t visits[128]{}, strided_visits[128]{};
             for (uint32_t i = 0; i < n; ++i) {
                 const auto part = c::partition(valid, b, i, n);
                 for (uint32_t m = part.begin; m < part.end; ++m) ++visits[m];
+                const auto slice = c::row_partition(valid, b, i, n);
+                REQUIRE(slice.end <= valid && slice.stride == n);
+                for (uint32_t m = slice.begin; m < slice.end; m += slice.stride) ++strided_visits[m];
             }
-            for (uint32_t m = 0; m < 128; ++m) REQUIRE(visits[m] == (m < valid ? 1u : 0u));
+            for (uint32_t m = 0; m < 128; ++m) {
+                REQUIRE(visits[m] == (m < valid ? 1u : 0u));
+                REQUIRE(strided_visits[m] == (m < valid ? 1u : 0u));
+            }
         }
+    // Verify EP32 8-sender strided load balance across every local_rank (0..7).
+    for (uint32_t rank : {0u, 3u, 7u, 16u, 24u, 31u}) {
+        const uint32_t node = rank / 8u;
+        for (uint32_t id = 0; id < 8u; ++id) {
+            const auto slice = c::row_partition(128u, 0u, id, 8u);
+            uint32_t urma = 0, local = 0;
+            for (uint32_t m = slice.begin; m < slice.end; m += slice.stride) {
+                const uint32_t src = (rank + 32u - (m % 32u)) % 32u;
+                if (src / 8u == node) ++local;
+                else ++urma;
+            }
+            REQUIRE(urma == 12u && local == 4u);
+        }
+    }
     ShapeConfig s{1, 0, 1, 2, 1, 1, 32, 5120, 2304, 1, 0};
     const auto ub = c::ub_plan(s, true, true);
     REQUIRE(ub.ok && ub.q < s.hidden && ub.used <= deep_gemm::UBSizeBytes);
@@ -615,6 +649,47 @@ static void test_mixed_mte_and_exit_paths() {
     urma.finish(); urma.verify();
     REQUIRE(urma.ranks[1]->adapters[0]->issued && !urma.ranks[1]->adapters[0]->mte_ops.finishes);
 
+    // P1: URMA-first 2-pass transfer, ramp-up first doorbell, backpressure
+    // resume reloading earlier MTE rows, and URMA-first Ready notification.
+    {
+        World opt(4, 16, 1, 0, 1, 2, false, false, 5120);
+        opt.peer_mte = true;
+        for (auto& rank : opt.ranks) {
+            std::vector<RowDesc> rows;
+            for (size_t i = 0; ; ++i) {
+                const size_t before = rows.size();
+                for (const auto& block : rank->blocks) if (i < block.size()) rows.push_back(block[i]);
+                if (rows.size() == before) break;
+            }
+            REQUIRE(rows.size() <= kBlockM);
+            rank->blocks = {rows}; rank->shared = {false};
+            rank->adapters[0]->urma_first = true;
+            rank->adapters[0]->queue_capacity = 32;
+        }
+        // Stall mid-URMA pass on rank 0 so pass 1 must reload row 0 (MTE).
+        auto& r0 = *opt.ranks[0]->adapters[0];
+        r0.backpressure_at = 2;
+        r0.stall_peer = 3;
+        opt.finish(); opt.verify();
+        // Every block sends all URMA rows (1) before any MTE rows (0).
+        bool seen_mte = false;
+        uint32_t urma_rows = 0, mte_rows = 0;
+        for (uint32_t kind : r0.send_order) {
+            if (!kind) { seen_mte = true; ++mte_rows; }
+            else { REQUIRE(!seen_mte); ++urma_rows; }
+        }
+        REQUIRE(urma_rows >= c::kFirstWqeBatch && mte_rows > 0u);
+        REQUIRE(r0.data_flushes >= 1u);
+        // Remote URMA Ready notifications precede local MTE/self Ready.
+        bool seen_local_notify = false;
+        uint32_t remote_ready = 0, local_ready = 0;
+        for (uint32_t kind : r0.notify_order) {
+            if (!kind) { seen_local_notify = true; ++local_ready; }
+            else { REQUIRE(!seen_local_notify); ++remote_ready; }
+        }
+        REQUIRE(remote_ready == 2u && local_ready == 2u && r0.ready_flushes >= 1u);
+    }
+
     for (bool stop_during_drain : {false, true}) {
         World bad(1, 3, 1, 0, 1, 2);
         auto& rank = *bad.ranks[0];
@@ -692,7 +767,7 @@ static void test_push_resume() {
 static void test_rotating_probes_and_retirement(bool fast_cq) {
     // Keep the preferred slot blocked and expose only a slot beyond the first
     // two lookahead windows. Split real routes to force ring reuse afterwards.
-    constexpr uint32_t slots = 20;
+    constexpr uint32_t slots = 24;
     World world(2, 64, 1, 0, slots, 2);
     auto& rank = *world.ranks[1];
     std::vector<RowDesc> rows;
@@ -859,7 +934,7 @@ static void test_mte_windows() {
         world.finish(); world.verify();
         REQUIRE(io.writes == 13);
         if (!mode) {
-            REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::window)] == 3);
+            REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::window)] == 13u / c::kPollEveryBlocks);
             REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::tail)] == 1);
         }
     }

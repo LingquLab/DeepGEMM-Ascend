@@ -189,6 +189,8 @@ struct Queue {
                 words[i] = 0;
         }
         const uint64_t z = run.workspace_base + run.regions.z.offset;
+        const uint64_t staging = run.workspace_base + run.regions.c_send_staging.offset;
+        const uint64_t ctrl_bytes = uint64_t{run.shape.num_ranks} * kSignalStrideBytes;
         constexpr auto urma = static_cast<uint32_t>(CommBackend::kTileXrUrma);
         for (uint32_t k = 0; k < run.shape.num_ranks; ++k) {
             if (k == run.shape.rank) continue;
@@ -198,10 +200,16 @@ struct Queue {
                 !remote_address(*c, false, 0, run.regions.return_buf.bytes, base)) return false;
             cache[k].return_base = base;
             cache[k].backend = c->backend;
+            uint64_t ctrl_base = 0;
+            bool ctrl_ok = remote_address(*c, true, 0, ctrl_bytes, ctrl_base);
             if (!is_mte(c->backend)) {
                 if (!registered_source(*c, z, run.regions.z.bytes) || !cache_header(*c, cache + k)) return false;
+                if (ctrl_ok && (!run.regions.c_send_staging.bytes ||
+                                !registered_source(*c, staging, run.regions.c_send_staging.bytes)))
+                    ctrl_ok = false;
                 if (binding && *binding == kNone) *binding = k + 1u;
             }
+            cache[k].header[5] = ctrl_ok ? ctrl_base : 0u;
         }
         asc_sync_data_barrier(DSB_UB);
         return true;
@@ -227,7 +235,7 @@ struct Queue {
 
     // C8: one store per 64-bit word. Keep TileXR's routing/token/reserved bits.
     __aicore__ bool write_cached(__ubuf__ const CachedPeer* peer, uint64_t src, uint64_t dst,
-                                 uint32_t bytes, uint64_t& sequence) {
+                                 uint32_t bytes, uint64_t& sequence, uint32_t ready_peer = kNone) {
         if (error || !reserve()) return false;
         auto* words = reinterpret_cast<__ubuf__ uint64_t*>(scratch + staged * kWqeBytes);
         constexpr uint32_t depth = TileXR::TILEXR_UDMA_SQ_BB_COUNT;
@@ -242,6 +250,11 @@ struct Queue {
         words[5] = dst;
         words[6] = (uint64_t{peer->local_token} << 32u) | bytes;
         words[7] = src;
+#ifdef DEEP_GEMM_COMBINE_D7
+        if (ready_peer < kTracePeers) trace.ready_mask |= uint64_t{1} << ready_peer;
+#else
+        (void)ready_peer;
+#endif
         return submit(sequence);
     }
 

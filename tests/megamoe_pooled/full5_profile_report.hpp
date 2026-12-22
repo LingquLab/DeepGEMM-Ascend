@@ -146,6 +146,26 @@ inline RankProfileSummary summarize_rank_profile(
             s.w_util_pct = (w_wall > 0.0) ? std::min(100.0, 100.0 * s.w_expand_mean_us / w_wall) : 0.0;
         }
     }
+    // Pool W fine-grained trace summary (coordinator worker 0)
+    if (s.num_w > 0u) {
+        const auto& wt0 = prof.weights_trace.workers[0];
+        const uint32_t cnt = std::min<uint32_t>(wt0.count, w::kWeightsTraceCapPerWorker);
+        uint64_t w1_cyc = 0u, w2_cyc = 0u, bar_cyc = 0u, wf_cyc = 0u;
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            const auto& ev = wt0.events[i];
+            if (ev.end_cycle < ev.begin_cycle) continue;
+            const uint64_t dur = ev.end_cycle - ev.begin_cycle;
+            const auto kind = static_cast<w::WeightsTraceKind>(ev.kind);
+            if (kind == w::WeightsTraceKind::kW1Expand) w1_cyc += dur;
+            else if (kind == w::WeightsTraceKind::kW2Expand) w2_cyc += dur;
+            else if (kind == w::WeightsTraceKind::kBarrierWait) bar_cyc += dur;
+            else if (kind == w::WeightsTraceKind::kWaitWFree) wf_cyc += dur;
+        }
+        s.w_w1_expand_sum_us = cyc_to_us(w1_cyc, cycles_per_us);
+        s.w_w2_expand_sum_us = cyc_to_us(w2_cyc, cycles_per_us);
+        s.w_barrier_sum_us = cyc_to_us(bar_cyc, cycles_per_us);
+        s.w_wait_free_trace_us = cyc_to_us(wf_cyc, cycles_per_us);
+    }
 
     // 4. Pool G (GMM 32 AIC) tile-level utilization & stall summary.
     {
@@ -155,6 +175,7 @@ inline RankProfileSummary summarize_rank_profile(
         uint64_t gmm1_cyc = 0u, gmm2_cyc = 0u, shared_cyc = 0u;
         uint64_t act_wait_cyc = 0u, act_wait_max = 0u;
         uint64_t mte2_cyc = 0u, fix_cyc = 0u;
+        uint64_t idle_w1_cyc = 0u, idle_w2_cyc = 0u, idle_w1w2_cyc = 0u, idle_x_cyc = 0u, idle_tail_cyc = 0u;
         for (uint32_t aic = 0u; aic < s.num_g && aic < p::kMaxAICores; ++aic) {
             const auto& wt = prof.gmm_trace.workers[aic];
             if (wt.overflow != 0u) ++s.g_overflow_workers;
@@ -189,6 +210,15 @@ inline RankProfileSummary summarize_rank_profile(
                     mte2_cyc += dur;
                 } else if (kind == p::GmmTraceKind::kFixSync) {
                     fix_cyc += dur;
+                } else if (kind == p::GmmTraceKind::kIdleWait) {
+                    switch (static_cast<p::GmmIdleCause>(ev.slot)) {
+                        case p::GmmIdleCause::kWaitW1Ready: idle_w1_cyc += dur; break;
+                        case p::GmmIdleCause::kWaitW2Ready: idle_w2_cyc += dur; break;
+                        case p::GmmIdleCause::kWaitW1AndW2: idle_w1w2_cyc += dur; break;
+                        case p::GmmIdleCause::kWaitXReady: idle_x_cyc += dur; break;
+                        case p::GmmIdleCause::kWaitTailDrain: idle_tail_cyc += dur; break;
+                        default: break;
+                    }
                 }
             }
             act_wait_max = std::max(act_wait_max, aic_act_wait);
@@ -202,6 +232,7 @@ inline RankProfileSummary summarize_rank_profile(
         }
         if (s.num_g > 0u) {
             const double ng = static_cast<double>(s.num_g);
+            const double ng_peers = (s.num_g > 1u) ? static_cast<double>(s.num_g - 1u) : 1.0;
             s.g_gmm1_mean_us = cyc_to_us(gmm1_cyc, cycles_per_us) / ng;
             s.g_gmm2_mean_us = cyc_to_us(gmm2_cyc, cycles_per_us) / ng;
             s.g_shared_mean_us = cyc_to_us(shared_cyc, cycles_per_us) / ng;
@@ -210,6 +241,11 @@ inline RankProfileSummary summarize_rank_profile(
             s.g_act_wait_max_us = cyc_to_us(act_wait_max, cycles_per_us);
             s.g_mte2_retire_mean_us = cyc_to_us(mte2_cyc, cycles_per_us) / ng;
             s.g_fix_sync_mean_us = cyc_to_us(fix_cyc, cycles_per_us) / ng;
+            s.g_idle_wait_w1_us = cyc_to_us(idle_w1_cyc, cycles_per_us) / ng_peers;
+            s.g_idle_wait_w2_us = cyc_to_us(idle_w2_cyc, cycles_per_us) / ng_peers;
+            s.g_idle_wait_w1w2_us = cyc_to_us(idle_w1w2_cyc, cycles_per_us) / ng_peers;
+            s.g_idle_wait_x_us = cyc_to_us(idle_x_cyc, cycles_per_us) / ng_peers;
+            s.g_idle_wait_tail_us = cyc_to_us(idle_tail_cyc, cycles_per_us) / ng_peers;
             const double g_wall = s.pool_wall_us[static_cast<uint32_t>(p::PoolId::kG)];
             s.g_aic_util_pct = (g_wall > 0.0) ? std::min(100.0, 100.0 * s.g_busy_mean_us / g_wall) : 0.0;
         }
@@ -242,6 +278,31 @@ inline RankProfileSummary summarize_rank_profile(
             s.s_total_slices = slices_sum;
             const double s_wall = s.pool_wall_us[sid];
             s.s_util_pct = (s_wall > 0.0) ? std::min(100.0, 100.0 * s.s_active_mean_us / s_wall) : 0.0;
+
+            uint64_t wp_cyc = 0u, wg_cyc = 0u, ra_cyc = 0u, tp_cyc = 0u, rp_cyc = 0u;
+            for (uint32_t i = 0u; i < s.num_s && i < p::kMaxAIVCores; ++i) {
+                const auto& st = prof.swiglu_trace.workers[i];
+                const uint32_t cnt = std::min<uint32_t>(st.count, p::swiglu::kSwigluTraceCapPerWorker);
+                for (uint32_t j = 0u; j < cnt; ++j) {
+                    const auto& ev = st.events[j];
+                    if (ev.end_cycle < ev.begin_cycle) continue;
+                    const uint64_t dur = ev.end_cycle - ev.begin_cycle;
+                    switch (static_cast<p::swiglu::SwigluTraceKind>(ev.kind)) {
+                        case p::swiglu::SwigluTraceKind::kWaitPlan: wp_cyc += dur; break;
+                        case p::swiglu::SwigluTraceKind::kWaitGU: wg_cyc += dur; break;
+                        case p::swiglu::SwigluTraceKind::kRowAlpha: ra_cyc += dur; break;
+                        case p::swiglu::SwigluTraceKind::kTilePipe: tp_cyc += dur; break;
+                        case p::swiglu::SwigluTraceKind::kRetirePub: rp_cyc += dur; break;
+                        default: break;
+                    }
+                }
+            }
+            const double ns = static_cast<double>(s.num_s);
+            s.s_wait_plan_mean_us = cyc_to_us(wp_cyc, cycles_per_us) / ns;
+            s.s_wait_gu_mean_us = cyc_to_us(wg_cyc, cycles_per_us) / ns;
+            s.s_row_alpha_mean_us = cyc_to_us(ra_cyc, cycles_per_us) / ns;
+            s.s_tile_pipe_mean_us = cyc_to_us(tp_cyc, cycles_per_us) / ns;
+            s.s_retire_pub_mean_us = cyc_to_us(rp_cyc, cycles_per_us) / ns;
         }
     }
 
@@ -311,29 +372,37 @@ inline void print_single_rank_profile(const RankProfileSummary& s, const char* l
                  static_cast<unsigned long long>(s.d_trace_dropped));
     std::fprintf(out,
                  "  Pool W (%2u AIV): %6.1f -> %7.1f us (wall=%6.1f, w=[%5.1f..%5.1f]) | "
-                 "first_rdy=%5.1f last_rdy=%6.1f | expand_mean=%5.1f max=%5.1f wait_wfree=%5.1f util=%4.1f%% (%.1f MiB)\n",
+                 "first_rdy=%5.1f last_rdy=%6.1f | expand_mean=%5.1f max=%5.1f wait_wfree=%5.1f util=%4.1f%% (%.1f MiB) "
+                 "[w1_exp=%5.1f w2_exp=%5.1f bar=%4.1f wf_tr=%5.1f]\n",
                  s.num_w, s.pool_start_us[kW], s.pool_end_us[kW], s.pool_wall_us[kW],
                  s.pool_worker_min_us[kW], s.pool_worker_max_us[kW],
                  s.w_first_ready_us, s.w_last_ready_us, s.w_expand_mean_us, s.w_expand_max_us,
                  s.w_wait_wfree_mean_us, s.w_util_pct,
-                 static_cast<double>(s.w_expanded_bytes) / (1024.0 * 1024.0));
+                 static_cast<double>(s.w_expanded_bytes) / (1024.0 * 1024.0),
+                 s.w_w1_expand_sum_us, s.w_w2_expand_sum_us, s.w_barrier_sum_us, s.w_wait_free_trace_us);
     std::fprintf(out,
                  "  Pool G (%2u AIC): %6.1f -> %7.1f us (wall=%6.1f, w=[%5.1f..%5.1f]) | "
                  "first_tile=%5.1f first_g2=%5.1f last_tile=%6.1f | busy=%5.1f (%4.1f%%) [g1=%5.1f g2=%5.1f sh=%5.1f] "
-                 "act_wait=%5.1f(max %5.1f) fix=%4.1f tiles=(%u/%u/%u ovf=%u)\n",
+                 "act_wait=%5.1f(max %5.1f) fix=%4.1f tiles=(%u/%u/%u ovf=%u)\n"
+                 "    G Bubble Causes (peer AIC mean): wait_W1=%5.1f us | wait_W2=%5.1f us | wait_W1+W2=%5.1f us | wait_X=%5.1f us | tail=%5.1f us\n",
                  s.num_g, s.pool_start_us[kG], s.pool_end_us[kG], s.pool_wall_us[kG],
                  s.pool_worker_min_us[kG], s.pool_worker_max_us[kG],
                  s.g_first_tile_us, s.g_first_gmm2_us, s.g_last_tile_us, s.g_busy_mean_us, s.g_aic_util_pct,
                  s.g_gmm1_mean_us, s.g_gmm2_mean_us, s.g_shared_mean_us,
                  s.g_act_wait_mean_us, s.g_act_wait_max_us, s.g_fix_sync_mean_us,
-                 s.g_gmm1_tiles, s.g_gmm2_tiles, s.g_shared_tiles, s.g_overflow_workers);
+                 s.g_gmm1_tiles, s.g_gmm2_tiles, s.g_shared_tiles, s.g_overflow_workers,
+                 s.g_idle_wait_w1_us, s.g_idle_wait_w2_us, s.g_idle_wait_w1w2_us,
+                 s.g_idle_wait_x_us, s.g_idle_wait_tail_us);
     std::fprintf(out,
                  "  Pool S (%2u AIV): %6.1f -> %7.1f us (wall=%6.1f, w=[%5.1f..%5.1f]) | "
-                 "first_gu=%5.1f last_act=%6.1f | active_mean=%5.1f max=%5.1f util=%4.1f%% slices=%llu\n",
+                 "first_gu=%5.1f last_act=%6.1f | active_mean=%5.1f max=%5.1f util=%4.1f%% slices=%llu "
+                 "[wait_plan=%5.1f wait_gu=%5.1f | alpha=%4.1f pipe=%5.1f retire=%4.1f]\n",
                  s.num_s, s.pool_start_us[kS], s.pool_end_us[kS], s.pool_wall_us[kS],
                  s.pool_worker_min_us[kS], s.pool_worker_max_us[kS],
                  s.s_first_slice_us, s.s_last_slice_us, s.s_active_mean_us, s.s_active_max_us,
-                 s.s_util_pct, static_cast<unsigned long long>(s.s_total_slices));
+                 s.s_util_pct, static_cast<unsigned long long>(s.s_total_slices),
+                 s.s_wait_plan_mean_us, s.s_wait_gu_mean_us,
+                 s.s_row_alpha_mean_us, s.s_tile_pipe_mean_us, s.s_retire_pub_mean_us);
     std::fprintf(out,
                  "  Pool C (%2u AIV): %6.1f -> %7.1f us (wall=%6.1f, w=[%5.1f..%5.1f]) | "
                  "first_send=%5.1f data_done=%6.1f notify=%6.1f first_red=%6.1f red_done=%6.1f c_end=%6.1f "
@@ -523,7 +592,30 @@ inline void write_chrome_trace_json(
         }
     }
 
-    // Pool G 32-AIC tile events
+    // Pool W fine-grained expand / wait_wfree / ready_pub events
+    const uint32_t nw = run.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kW)];
+    for (uint32_t wid = 0u; wid < nw && wid < p::kMaxAIVCores; ++wid) {
+        const auto& wt = prof.weights_trace.workers[wid];
+        const uint32_t cnt = std::min<uint32_t>(wt.count, w::kWeightsTraceCapPerWorker);
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            const auto& ev = wt.events[i];
+            const char* nm = "W_Other";
+            switch (static_cast<w::WeightsTraceKind>(ev.kind)) {
+                case w::WeightsTraceKind::kW1Expand: nm = "W1_Expand"; break;
+                case w::WeightsTraceKind::kW2Expand: nm = "W2_Expand"; break;
+                case w::WeightsTraceKind::kWaitWFree: nm = "W_WaitWFree"; break;
+                case w::WeightsTraceKind::kBarrierWait: nm = "W_BarrierWait"; break;
+                case w::WeightsTraceKind::kW1ReadyPub: nm = "W1_ReadyPub"; break;
+                case w::WeightsTraceKind::kW2ReadyPub: nm = "W2_ReadyPub"; break;
+                case w::WeightsTraceKind::kWaitCmd: nm = "W_WaitCmd"; break;
+                default: break;
+            }
+            emit_x(nm, "W", static_cast<uint32_t>(p::PoolId::kW), wid, ev.begin_cycle, ev.end_cycle,
+                   ev.expert, ev.slot);
+        }
+    }
+
+    // Pool G 32-AIC tile, weight-sync, and idle-cause events
     const uint32_t ng = run.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kG)];
     for (uint32_t aic = 0u; aic < ng && aic < p::kMaxAICores; ++aic) {
         const auto& wt = prof.gmm_trace.workers[aic];
@@ -531,6 +623,8 @@ inline void write_chrome_trace_json(
         for (uint32_t i = 0u; i < cnt; ++i) {
             const auto& ev = wt.events[i];
             const char* nm = "GmmOther";
+            uint32_t a0 = ev.slot;
+            uint32_t a1 = ev.n_tile;
             switch (static_cast<p::GmmTraceKind>(ev.kind)) {
                 case p::GmmTraceKind::kGmm1Tile: nm = "GMM1"; break;
                 case p::GmmTraceKind::kGmm2Tile: nm = "GMM2"; break;
@@ -539,10 +633,46 @@ inline void write_chrome_trace_json(
                 case p::GmmTraceKind::kActReadyWait: nm = "ActWait"; break;
                 case p::GmmTraceKind::kMte2Retire: nm = "Mte2Retire"; break;
                 case p::GmmTraceKind::kFixSync: nm = "FixSync"; break;
+                case p::GmmTraceKind::kW1ReadySeen: nm = "G_W1ReadySeen"; a0 = ev.expert; a1 = ev.slot; break;
+                case p::GmmTraceKind::kW2ReadySeen: nm = "G_W2ReadySeen"; a0 = ev.expert; a1 = ev.slot; break;
+                case p::GmmTraceKind::kW1FreePub: nm = "G_W1FreePub"; a0 = ev.expert; a1 = ev.slot; break;
+                case p::GmmTraceKind::kW2FreePub: nm = "G_W2FreePub"; a0 = ev.expert; a1 = ev.slot; break;
+                case p::GmmTraceKind::kIdleWait:
+                    switch (static_cast<p::GmmIdleCause>(ev.slot)) {
+                        case p::GmmIdleCause::kWaitW1Ready: nm = "G_Idle_WaitW1"; break;
+                        case p::GmmIdleCause::kWaitW2Ready: nm = "G_Idle_WaitW2"; break;
+                        case p::GmmIdleCause::kWaitW1AndW2: nm = "G_Idle_WaitW1W2"; break;
+                        case p::GmmIdleCause::kWaitXReady: nm = "G_Idle_WaitX"; break;
+                        case p::GmmIdleCause::kWaitTailDrain: nm = "G_Idle_Tail"; break;
+                        default: nm = "G_Idle_Other"; break;
+                    }
+                    break;
                 default: break;
             }
-            emit_x(nm, "G", static_cast<uint32_t>(p::PoolId::kG), aic, ev.begin_cycle, ev.end_cycle,
-                   ev.slot, ev.n_tile);
+            emit_x(nm, "G", static_cast<uint32_t>(p::PoolId::kG), aic, ev.begin_cycle, ev.end_cycle, a0, a1);
+        }
+    }
+
+    // Pool S SwiGLU fine-grained schedule + slice pipeline events
+    const uint32_t ns = run.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kS)];
+    for (uint32_t wid = 0u; wid < ns && wid < p::kMaxAIVCores; ++wid) {
+        const auto& st = prof.swiglu_trace.workers[wid];
+        const uint32_t cnt = std::min<uint32_t>(st.count, p::swiglu::kSwigluTraceCapPerWorker);
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            const auto& ev = st.events[i];
+            const char* nm = "S_Other";
+            switch (static_cast<p::swiglu::SwigluTraceKind>(ev.kind)) {
+                case p::swiglu::SwigluTraceKind::kWaitPlan: nm = "S_WaitPlan"; break;
+                case p::swiglu::SwigluTraceKind::kWaitGU: nm = "S_WaitGU"; break;
+                case p::swiglu::SwigluTraceKind::kSlice: nm = "S_Slice"; break;
+                case p::swiglu::SwigluTraceKind::kRowAlpha: nm = "S_RowAlpha"; break;
+                case p::swiglu::SwigluTraceKind::kTilePipe: nm = "S_TilePipe"; break;
+                case p::swiglu::SwigluTraceKind::kRetirePub: nm = "S_RetirePub"; break;
+                case p::swiglu::SwigluTraceKind::kCheckoutEnd: nm = "S_CheckoutEnd"; break;
+                default: break;
+            }
+            emit_x(nm, "S", static_cast<uint32_t>(p::PoolId::kS), wid, ev.begin_cycle, ev.end_cycle,
+                   ev.block_b, ev.slice_a);
         }
     }
 

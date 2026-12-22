@@ -1374,7 +1374,7 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
     const uint32_t H = 1024u, I = 512u;
 
     // A) Exact 3 x GMM1 -> 3 x GMM2 -> 3 x GMM1 -> 3 x GMM2 hysteresis watermark sequence
-    if constexpr (kGmm2WatermarkHi == 3u && kGmm2WatermarkLo == 0u) {
+    if constexpr (kGmm2WatermarkHi == 3u && kGmm1FinishGuard == 2u) {
         SimEnv env;
         env.init(1u, 1u, 0u, 8u, 8u, 1u, H, I, 8u, 1u, 21u);
         auto* ec = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, 0u);
@@ -1428,14 +1428,13 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
         run_gmm_worker<HostAtomicMemOps>(env.cfg, 0u, exec);
         CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u)) == 22u);
         CHECK(exec.ops.size() == 6u);
-        // GMM1 runs e0 -> e1 -> e2, then GMM2 runs e0 -> e1 -> e2
         for (uint32_t i = 0u; i < 3u; ++i) {
             CHECK(exec.ops[i].layer == 1u && exec.ops[i].expert == i);
             CHECK(exec.ops[3u + i].layer == 2u && exec.ops[3u + i].expert == i);
         }
     }
 
-    // C) Routed work executes ahead of Shared GMM2 when B is spacious (tail Combine overlap)
+    // C) Shared GMM1 & Shared GMM2 remain Priority 1 (reverted to original unbounded scheduling)
     {
         SimEnv env;
         env.init(1u, 1u, 1u, 256u, 256u, 1u, H, I, 16u, 1u, 23u);
@@ -1463,20 +1462,50 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
         run_gmm_worker<HostAtomicMemOps>(env.cfg, 0u, exec);
         CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u)) == 23u);
         CHECK(exec.ops.size() == 12u);
-        uint32_t last_routed_idx = 0u;
-        uint32_t first_shared_gmm2_idx = 100u;
+        uint32_t last_shared_gmm2_idx = 0u;
+        uint32_t first_routed_gmm2_idx = 100u;
         for (uint32_t i = 0u; i < exec.ops.size(); ++i) {
-            if (exec.ops[i].kind == static_cast<uint32_t>(BlockKind::kRouted)) {
-                last_routed_idx = i;
-            } else if (exec.ops[i].layer == 2u && first_shared_gmm2_idx == 100u) {
-                first_shared_gmm2_idx = i;
+            if (exec.ops[i].kind == static_cast<uint32_t>(BlockKind::kShared) && exec.ops[i].layer == 2u) {
+                last_shared_gmm2_idx = i;
+            } else if (exec.ops[i].kind == static_cast<uint32_t>(BlockKind::kRouted) &&
+                       exec.ops[i].layer == 2u && first_routed_gmm2_idx == 100u) {
+                first_routed_gmm2_idx = i;
             }
         }
-        CHECK(last_routed_idx < first_shared_gmm2_idx);
+        CHECK(last_shared_gmm2_idx < first_routed_gmm2_idx);
     }
 
-    std::printf("[PASS] test_gmm2_hysteresis_watermark_and_expert_order (HI=%u/LO=%u, expert-ASC, shared-tail)\n",
-                kGmm2WatermarkHi, kGmm2WatermarkLo);
+    // D) Expert-closing W1Free guard: 5 blocks for e=0 finishes remaining 2 GMM1 blocks
+    //    (5 - 3 <= kGmm1FinishGuard=2) to release W1Free immediately before running 5 x GMM2
+    if constexpr (kGmm2WatermarkHi == 3u && kGmm1FinishGuard == 2u) {
+        SimEnv env;
+        env.init(1u, 1u, 0u, 8u, 8u, 1u, H, I, 8u, 1u, 24u);
+        auto* ec = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, 0u);
+        ec->count = 5u;
+        ec->ready_epoch = 24u;
+        HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, 0u), 1u);
+        HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, 0u), 1u);
+        for (uint32_t b = 0u; b < 5u; ++b) {
+            auto* bs = block_slot_ptr(env.cfg.workspace_base, env.cfg.regions, b);
+            bs->desc = BlockDesc{24u, b, static_cast<uint32_t>(BlockKind::kRouted), 0u, 0u, 16u};
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.plan_ready, b), 1u);
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.x_ready, b), 1u);
+        }
+        HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.nblocks, 0u), 5u);
+        HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.d_end, 0u), 24u);
+
+        RecordingTileExecutor exec{};
+        run_gmm_worker<HostAtomicMemOps>(env.cfg, 0u, exec);
+        CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u)) == 24u);
+        CHECK(exec.ops.size() == 10u);
+        for (uint32_t i = 0u; i < 5u; ++i) {
+            CHECK(exec.ops[i].layer == 1u && exec.ops[i].b == i);
+            CHECK(exec.ops[5u + i].layer == 2u && exec.ops[5u + i].b == i);
+        }
+    }
+
+    std::printf("[PASS] test_gmm2_hysteresis_watermark_and_expert_order (HI=%u, guard=%u, expert-ASC, shared-P1)\n",
+                kGmm2WatermarkHi, kGmm1FinishGuard);
     return 0;
 }
 

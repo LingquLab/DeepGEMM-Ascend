@@ -551,16 +551,25 @@ struct Full5CombineIO {
         : cluster(cl), ctx(r), run(r.cfg), id(lid), workers(psz),
           p(comb::private_layout(r.cfg.shape.num_block_slots, psz, r.cfg.shape.num_ranks)) {}
 
+    uint32_t load_relaxed(const RegionEntry& reg, uint64_t idx = 0u) const {
+        return HostAtomicMemOps::load32(signal_ptr(run.workspace_base, reg, idx));
+    }
+    void acquire_barrier() const { HostAtomicMemOps::barrier_ddr(); }
     uint32_t load(const RegionEntry& reg, uint64_t idx = 0u) const {
-        const uint32_t v = HostAtomicMemOps::load32(signal_ptr(run.workspace_base, reg, idx));
-        HostAtomicMemOps::barrier_ddr();
+        const uint32_t v = load_relaxed(reg, idx);
+        acquire_barrier();
         return v;
     }
     void store(const RegionEntry& reg, uint64_t idx, uint32_t val) {
         HostAtomicMemOps::barrier_ddr();
         HostAtomicMemOps::store32(signal_ptr(run.workspace_base, reg, idx), val);
     }
+    uint32_t private_load_relaxed(uint64_t idx) const { return load_relaxed(run.regions.c_private_progress, idx); }
     uint32_t private_load(uint64_t idx) const { return load(run.regions.c_private_progress, idx); }
+    void release_barrier() const { HostAtomicMemOps::barrier_ddr(); }
+    void private_store_relaxed(uint64_t idx, uint32_t val) {
+        HostAtomicMemOps::store32(signal_ptr(run.workspace_base, run.regions.c_private_progress, idx), val);
+    }
     void private_store(uint64_t idx, uint32_t val) { store(run.regions.c_private_progress, idx, val); }
     uint32_t nblocks() const { return load(run.regions.nblocks); }
     bool stopped(comb::StopSite = comb::StopSite::step) const { return any_abort_active<HostAtomicMemOps>(run); }
@@ -615,6 +624,10 @@ struct Full5CombineIO {
             e.object_id, e.expected, e.observed);
     }
     uint32_t poll_data() { return 0u; }
+    uint32_t poll_data_tail() { return 0u; }
+    uint32_t staged_data() const { return 0u; }
+    bool uses_urma_first() const { return false; }
+    bool is_mte_peer(uint32_t peer) const { return peer == run.shape.rank; }
     void flush_ready() {}
     uint32_t service() { return 0u; }
     uint32_t transport_error() const { return fault; }

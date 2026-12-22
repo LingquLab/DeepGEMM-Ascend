@@ -23,6 +23,16 @@ inline void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
 }
 
+// One Runtime owns a single communicator, registration and immutable
+// descriptor allocation. Only epoch and payload contents rotate in place.
+using PeerTableKey = std::array<uint64_t, 13>;
+inline PeerTableKey peer_table_key(const p::RunConfig& r) {
+    return {r.comm_channels_ptr, r.num_comm_channels, r.workspace_base,
+        r.workspace_bytes, r.regions.z.offset, r.regions.z.bytes, r.regions.return_buf.offset,
+        r.regions.return_buf.bytes, r.shape.rank, r.shape.num_ranks, r.shape.hidden,
+        r.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kC)], r.shape.num_block_slots};
+}
+
 // TileXR shared queues can all have wqn/cqn == 0. Descriptor IDs are
 // canonical Host labels for actual backing memory, not those hardware fields.
 struct QueueBacking {
@@ -53,6 +63,7 @@ struct QueueIdentities {
 struct Options {
     uint32_t nnodes = 1, node_rank = 0, local_rank = 0;
     uint32_t master_port = 29600, domain = 0, tokens = 8, topk = 6, hidden = 5120;
+    uint32_t local_experts = 1;
     uint32_t shared = 0, aivs = 16, iterations = 2, timeout = 180;
     uint32_t warmup = 0, clock_align = 1, lead_us = 200000;
     bool align_each = true;
@@ -71,6 +82,7 @@ struct Options {
         require(!master_addr.empty(), "missing master address");
         require(topk >= 1 && topk <= p::kMaxTopk && shared <= p::kMaxSharedExperts,
                 "invalid topk/shared");
+        require(local_experts >= 1 && local_experts <= p::kMaxLocalExperts, "invalid local-experts");
         require(hidden && hidden % 1024 == 0, "hidden must be a positive multiple of 1024");
         require(tokens <= UINT32_MAX - 2u, "token count overflows Tmax");
         require(aivs >= 1 && aivs <= p::kMaxAIVCores - 3u && c::groups(aivs).send &&
@@ -112,6 +124,7 @@ inline Options parse(int argc, char** argv) {
             else if (key == "--tokens") o.tokens = n;
             else if (key == "--topk") o.topk = n;
             else if (key == "--hidden") o.hidden = n;
+            else if (key == "--local-experts") o.local_experts = n;
             else if (key == "--shared") o.shared = n;
             else if (key == "--aivs") o.aivs = n;
             else if (key == "--iterations") o.iterations = n;
@@ -146,20 +159,45 @@ inline float shared(uint32_t epoch, uint32_t source, uint32_t count, uint32_t to
 }
 
 struct Snapshot {
+    struct BlockSpec {
+        bool is_shared;
+        uint32_t expert;
+        uint64_t expert_first;
+        uint64_t flat_first;
+        uint32_t valid;
+    };
     Options options;
     p::RunConfig run{};
     uint32_t nblocks, routed_blocks;
+    std::vector<BlockSpec> block_specs;
     std::vector<uint64_t> storage;
 
     Snapshot(const Options& o, uint64_t capacity) : options(o) {
         o.validate();
         const uint64_t rows = uint64_t{o.tokens} * o.topk;
-        const uint64_t routed_count = (rows + p::kBlockM - 1u) / p::kBlockM;
-        const uint64_t blocks = routed_count + (o.shared ? (uint64_t{o.tokens} + p::kBlockM - 1u) / p::kBlockM : 0u);
+        const uint64_t per_expert = rows / o.local_experts;
+        const uint64_t rem = rows % o.local_experts;
+        uint64_t flat_cursor = 0;
+        for (uint32_t e = 0; e < o.local_experts; ++e) {
+            const uint64_t erows = per_expert + (e < rem ? 1u : 0u);
+            for (uint64_t off = 0; off < erows; off += p::kBlockM) {
+                const uint32_t valid = static_cast<uint32_t>(std::min<uint64_t>(erows - off, p::kBlockM));
+                block_specs.push_back({false, e, off, flat_cursor + off, valid});
+            }
+            flat_cursor += erows;
+        }
+        const uint64_t routed_count = block_specs.size();
+        if (o.shared) {
+            for (uint64_t off = 0; off < o.tokens; off += p::kBlockM) {
+                const uint32_t valid = static_cast<uint32_t>(std::min<uint64_t>(o.tokens - off, p::kBlockM));
+                block_specs.push_back({true, p::kNone, off, off, valid});
+            }
+        }
+        const uint64_t blocks = block_specs.size();
         require(blocks <= UINT32_MAX, "too many snapshot blocks");
         nblocks = static_cast<uint32_t>(blocks); routed_blocks = static_cast<uint32_t>(routed_count);
         run.protocol_version = p::kProtocolVersion;
-        run.shape = {o.world(), o.rank(), o.world(), o.shared, o.tokens, o.tokens + 2u, o.topk,
+        run.shape = {o.world(), o.rank(), o.world() * o.local_experts, o.shared, o.tokens, o.tokens + 2u, o.topk,
                      o.hidden, 2304, std::max(nblocks, 1u), 0};
         run.pool_map = p::make_pool_map(1, 1, 1, 1, o.aivs);
         const auto plan = p::compute_workspace_layout(run.shape, c::private_sizes(run.shape, o.aivs));
@@ -201,15 +239,15 @@ struct Snapshot {
                 p::region_ptr<uint32_t>(base, r.return_map)[uint64_t{t} * options.topk + k] = return_id(t, k);
         }
         for (uint32_t b = 0; b < nblocks; ++b) {
-            const bool is_shared = b >= routed_blocks;
-            const uint64_t first = uint64_t{is_shared ? b - routed_blocks : b} * p::kBlockM;
-            const uint64_t count = is_shared ? options.tokens : uint64_t{options.tokens} * options.topk;
-            const uint32_t valid = static_cast<uint32_t>(std::min<uint64_t>(count - first, p::kBlockM));
+            const auto& spec = block_specs[b];
+            const bool is_shared = spec.is_shared;
+            const uint32_t valid = spec.valid;
             *p::block_desc_ptr(base + r.block_desc.offset, b) =
-                {epoch, b, is_shared ? 1u : 0u, is_shared ? p::kNone : 0u, static_cast<uint32_t>(first), valid};
+                {epoch, b, is_shared ? 1u : 0u, spec.expert, static_cast<uint32_t>(spec.expert_first), valid};
             for (uint32_t m = 0; m < valid; ++m) {
-                const uint32_t t = static_cast<uint32_t>(is_shared ? first + m : (first + m) / options.topk);
-                const uint32_t k = static_cast<uint32_t>((first + m) % options.topk);
+                const uint64_t flat = spec.flat_first + m;
+                const uint32_t t = static_cast<uint32_t>(is_shared ? flat : flat / options.topk);
+                const uint32_t k = static_cast<uint32_t>(flat % options.topk);
                 const auto route = is_shared ? p::RowDesc{options.rank(), t, p::kNone, p::kNone, 1.f} : row(t, k);
                 *p::row_desc_ptr(base, r, b, m) = route;
                 auto* z = p::region_ptr<uint16_t>(base, r.z, p::z_tile_byte_offset(b, m, 0, options.hidden));

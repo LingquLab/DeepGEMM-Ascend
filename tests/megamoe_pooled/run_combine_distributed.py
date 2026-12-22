@@ -36,6 +36,7 @@ def parse_args(argv=None):
     parser.add_argument("--tokens", type=int, default=8)
     parser.add_argument("--topk", type=int, default=6)
     parser.add_argument("--hidden", type=int, default=5120)
+    parser.add_argument("--local-experts", type=int, default=1)
     parser.add_argument("--shared", type=int, choices=(0, 1, 2), default=0)
     parser.add_argument("--aivs", type=int, default=16, help="C-pool AIV count, 1 through 61")
     parser.add_argument("--iterations", type=int, default=2, help="total rounds including warmup")
@@ -71,6 +72,8 @@ def parse_args(argv=None):
         parser.error("--tokens must be in [0, UINT32_MAX-2] and --topk must be in [1, 32]")
     if not 0 < args.hidden <= MAX_U32 or args.hidden % 1024:
         parser.error("--hidden must be a positive uint32 multiple of 1024")
+    if not 1 <= args.local_experts <= 512:
+        parser.error("--local-experts must be in [1, 512]")
     if not 1 <= args.aivs <= 61:
         parser.error("--aivs must be in [1, 61]; other pool placeholders use three AIVs")
     if not 0 < args.iterations <= MAX_U32 or not 0 < args.timeout <= MAX_U32 // 1000:
@@ -94,6 +97,7 @@ def launch_plan(args):
             ("local-rank", local_rank), ("master-addr", args.master_addr),
             ("master-port", args.master_port), ("domain", args.domain),
             ("tokens", args.tokens), ("topk", args.topk), ("hidden", args.hidden),
+            ("local-experts", args.local_experts),
             ("shared", args.shared), ("aivs", args.aivs),
             ("iterations", args.iterations), ("timeout", args.timeout),
             ("warmup", args.warmup), ("clock-align", args.clock_align),

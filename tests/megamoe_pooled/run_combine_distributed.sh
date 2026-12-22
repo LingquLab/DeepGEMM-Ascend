@@ -41,7 +41,8 @@ case "${COMBINE_TRACE:-0}" in
     0) build_name=pooled_combine ;;
     1) build_name=pooled_combine_trace ;;
     light) build_name=pooled_combine_light ;;
-    *) echo "COMBINE_TRACE must be 0, 1 or light" >&2; exit 2 ;;
+    d7|d7-token) build_name=pooled_combine_$COMBINE_TRACE ;;
+    *) echo "COMBINE_TRACE must be 0, 1, light, d7 or d7-token" >&2; exit 2 ;;
 esac
 build_dir=${2:-"$repo_dir/.build/$build_name"}
 mkdir -p -- "$build_dir"
@@ -59,10 +60,18 @@ host_flags=("${tuning_flags[@]}" -std=c++20 -O2 -Wall -Wextra -Werror -Ideep_gem
 if [[ ${COMBINE_TRACE:-0} != 0 ]]; then
     kernel_flags+=(-DDEEP_GEMM_COMBINE_TRACE=1)
     host_flags+=(-DDEEP_GEMM_COMBINE_TRACE=1)
-    if [[ $COMBINE_TRACE == light ]]; then
-        kernel_flags+=(-DDEEP_GEMM_COMBINE_TRACE_LIGHT=1)
-        host_flags+=(-DDEEP_GEMM_COMBINE_TRACE_LIGHT=1)
+    trace_flags=()
+    if [[ $COMBINE_TRACE == light || $COMBINE_TRACE == d7* ]]; then
+        trace_flags+=(-DDEEP_GEMM_COMBINE_TRACE_LIGHT=1)
     fi
+    if [[ $COMBINE_TRACE == d7* ]]; then
+        trace_flags+=(-DDEEP_GEMM_COMBINE_D7=1)
+    fi
+    if [[ $COMBINE_TRACE == d7-token ]]; then
+        trace_flags+=(-DDEEP_GEMM_COMBINE_D7_TOKEN=1)
+    fi
+    kernel_flags+=("${trace_flags[@]}")
+    host_flags+=("${trace_flags[@]}")
 fi
 CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$sdk/bin/bisheng" "${kernel_flags[@]}" \
     -c tests/megamoe_pooled/combine_snapshot.asc -o "$build_dir/combine.rel.o"

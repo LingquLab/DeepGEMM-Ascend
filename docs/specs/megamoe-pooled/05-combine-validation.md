@@ -1,5 +1,34 @@
 # Combine v2 implementation and validation
 
+## D7 通信与核数配比实测（2026-12-21）
+
+准确提交 `e562653e08e617d60de3538bc542fd0b25655206` 已在 POD3 `.61/.62`
+完成两端部署、七组 Host/device 重编及 EP16 实测。固定 BS256/rank、H5120、
+TopK6、BF16、16 AIV、WQE32 和逐轮时钟校准；两端对应产物哈希一致。
+
+| Send+Reduce | plain P50（us） | plain P95（us） | d7 P50（us） |
+|---|---:|---:|---:|
+| 8+8 | 188.6585 | 194.157 | 194.9180 |
+| 10+6 | **184.4650** | **185.585** | **189.9595** |
+| 12+4 | 193.8785 | 194.776 | 197.8145 |
+
+普通版每组预热 10 轮、正式 20 轮；D7 和 8+8 的 D7-token 均预热 3 轮、正式
+10 轮。kernel 指标按每轮 16 rank 最大 msprof Task Duration 汇总。本批 10+6
+的 plain P50 较 8+8 低 **2.22%**。D7 显示增大 Send 分工时发送推进变快，
+但 Reduce 拖尾增加；各阶段为分布统计，不能直接相加为同一关键路径。
+
+8+8 D7-token 的“收齐 Ready 到首个输出写回完成被观察到”P50 为 **3.4635 us**、
+P95 为 **3.820 us**，不代表从 kernel 或模型请求开始计算的首 token 延迟。
+合计 **2272 rank-round** 校验通过，**2808 次**设备观测未发现额外 PID、未知
+状态或监控错误；周期观测不能证明资源独占。12+4 首次在启动前受端口绑定检查
+阻塞，未启动 NPU，保留回执后使用独立端口完成；已通过组未重复执行。
+
+[完整报告、阶段分析和复测命令](../../testing/results/combine-ep16-bs256-6162-e562653-20261221/ep16-e562653-report.md)、
+[选定数值证据](../../testing/results/combine-ep16-bs256-6162-e562653-20261221/ep16-e562653-selected-evidence.json)
+与报告同目录的 CSV/SVG 一并保存。原始 rank 日志、完整时间线、占用和 profiler
+数据保留在绿区，准确路径见报告。对应代码及 D7 指标口径见
+[测试说明](../../../tests/megamoe_pooled/COMBINE_DISTRIBUTED.md#d7-通信时间线与首-token-测量)。
+
 ## V8 代码收敛（2026-12-21）
 
 基于 `0e5cfd6` 固化其 V8 生产选择：R3 + F1 + S6、WQE32，正常 Cache 策略。
@@ -2399,3 +2428,25 @@ AI review；构建、诊断及接受的性能请求均 exit 0。
 `combine-6162-b45a6f4-profile-prepared.json`、`combine-6162-b45a6f4-plain-summary.json`
 及 `combine-6162-b45a6f4-occupancy-diagnostic.json`。任务已结束，恢复时读取
 完成回执，不重复 NPU 工作。
+
+### EP32 / BS1024 / TopK6 / 6 local experts (8+8) plain & D7: PASS (2026-12-22)
+
+在 `codex/megamoe-pooled-combine`（基于 `1827f4935b97df298afcaa0df541cbb6e7c0aab2`）完成 32P、BS1024、单卡多专家（`--local-experts`）及 D7 64-peer/64-batch 扩展后，离线 CPU 与 ASan/UBSan 回归全过，并在 4 机 32 张 Ascend950DT（CANN `9.2.2`，TileXR SDK `tilexr-sdk-2018be38c187`）上完成 8+8 核数配置实测。
+
+- 负载：EP32（`nnodes=4`）、单卡 6 专家（`num_experts=192`，48 routed blocks/rank）、BS1024/rank、TopK6、H5120、BF16、16 AIV（8 Send + 8 Reduce）、逐轮时钟对齐。全部 32 rank 正确性校验通过，占用监控无外部干扰。
+- **`plain`（10 预热 / 20 正式）**：逐轮 32 rank 最大耗时 P50 **832.4785 us**、Mean **832.5182 us**、P95 **834.935 us**、Max **836.480 us**、Stddev **1.439 us**；`first_us` 1026.432 us，`setup_host_us` 632.417 us，`setup_device_us` 58.408 us。
+- **`d7`（3 预热 / 10 正式）**：逐轮 32 rank 最大耗时 P50 **857.557 us**、Mean **857.9376 us**、P95/Max **861.407 us**、Stddev **1.251 us**；`send.init` P50 6.592 us（`send.peers` 1.960 us），`send.data` P50 **668.700 us**，`send.gather` P50 12.497 us，`send.notify` P50 24.922 us，`reduce.ready_to_done` P50 **114.996 us**（`active_per_token` 0.875 us）。Rank 0 `PipeUtilization` 中位数：`aiv_scalar_ratio` 94.7%、`aiv_mte2_ratio` 10.4%、`aiv_mte3_ratio` 7.7%、`aiv_vec_ratio` 4.1%。
+- 完整报告与数值证据见 [EP32 BS1024 E6 报告](../../testing/results/combine-ep32-bs1024-e6-20261222/ep32-bs1024-e6-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-20261222/ep32-bs1024-e6-selected-evidence.json)。
+
+### EP32 / BS1024 / TopK6 / 6 local experts P0→P1→P2 递增消融（8+8）: PASS (2026-12-22)
+
+同集群 4 机 32 张 Ascend950DT（CANN `9.2.2`，TileXR SDK `tilexr-sdk-2018be38c187`）上依次叠加实测 `db56339`（P0）、`9ef7396`（P0+P1）与 `7acc102`（P0+P1+P2）的 `plain`（10/20）和 `d7`（3/10），全量 32 rank 校验通过且占用监控无外部干扰：
+
+| 阶段 | Commit | `plain` P50 (us) | 较 `a203138` | `d7` P50 (us) | `send.data` P50 | `send.gather` P50/P95 | `reduce.ready_spread` P50 | `reduce.ready_to_done` P50 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Baseline | `a203138` | 832.479 | — | 857.557 | 668.700 | 12.497 / 42.385 | 37.337 | 114.996 |
+| **+P0** | `db56339` | **547.083** | **-34.28% (1.52×)** | **570.359** | **374.975** | 11.427 / 42.348 | 53.255 | 108.935 |
+| +P0+P1 | `9ef7396` | 569.212 | -31.62% | 601.208 | 445.808 | 5.615 / 11.140 | 11.698 | 110.055 |
+| +P0+P1+P2 | `7acc102` | 569.450 | -31.60% | 597.448 | 445.865 | 5.356 / 12.443 | 11.247 | **107.843** |
+
+P0 贡献主要加速（`-285.40 us`）；P1 显著压缩 `send.gather`/`ready_spread`/`notify`，但 `send.data` 回退 `+70.83 us` 导致净回退 `+22.13 us`；P2 将 `reduce.ready_to_done` 进一步压至 `107.843 us`（`d7` `-3.76 us`）。详见 [P0→P1→P2 消融报告](../../testing/results/combine-ep32-bs1024-e6-p012-20261222/ep32-bs1024-e6-p012-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-p012-20261222/ep32-bs1024-e6-p012-selected-evidence.json)。

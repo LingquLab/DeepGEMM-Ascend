@@ -1,5 +1,5 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-"""Checks for three-mode profiling, epoch statistics and occupancy gates."""
+"""Checks for D7 and V8 profiling, epoch statistics and occupancy gates."""
 
 import contextlib
 import io
@@ -14,16 +14,23 @@ import unittest
 from unittest.mock import patch
 
 import combine_occupancy as occupancy
+import combine_timeline
 import run_combine_profile as profile
 
 
 class ProfileTests(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(os.environ, COMBINE_SEND_WORKERS="0", COMBINE_SLICE_CHANNELS="0")
+        env.start()
+        self.addCleanup(env.stop)
+
     def test_build_modes(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(profile, "ROOT", Path(tmp)), \
                 patch.object(profile.subprocess, "run") as run, \
                 patch.dict(os.environ, COMBINE_SEND_WORKERS="6", COMBINE_SLICE_CHANNELS="1024"), \
                 contextlib.redirect_stdout(io.StringIO()):
-            for mode, trace in (("plain", "0"), ("light", "light"), ("full", "1")):
+            for mode, trace in (("plain", "0"), ("light", "light"), ("full", "1"),
+                                ("d7", "d7"), ("d7-token", "d7-token")):
                 folder = profile.directory(mode)
                 folder.mkdir()
                 for file in ("combine.o", "combine_distributed_host"):
@@ -36,6 +43,48 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(manifest["mode"], mode)
                 self.assertEqual(manifest["settings"], {"send_workers": 6, "slice_channels": 1024})
                 self.assertEqual(manifest["hashes"], profile.hashes(folder))
+
+    def test_i5_build_and_setup(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(profile, "ROOT", Path(tmp)), \
+                patch.object(profile.subprocess, "run"), contextlib.redirect_stdout(io.StringIO()):
+            folder = profile.directory("plain")
+            folder.mkdir()
+            for file in ("combine.o", "combine_distributed_host"):
+                (folder / file).write_text("I5")
+            profile.build("plain")
+            manifest = json.loads((folder / "build.json").read_text())
+            self.assertNotIn("i5", manifest["settings"])
+            self.assertEqual(profile.kernel_name("d7-token", manifest["settings"]),
+                             "pooled_combine_snapshot_d7_token")
+            log = folder / "rank_0.log"
+            line = "COMBINE_PEER_SETUP rank=0 epoch=1 bytes=10280 setup_host_us=321.5\n"
+            log.write_text(line)
+            self.assertEqual(profile.setup_host_us(Path(tmp), 0), 321.5)
+            log.write_text(line * 2)
+            with self.assertRaises(ValueError):
+                profile.setup_host_us(Path(tmp), 0)
+
+    def test_i5_measurements(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / f"node{i}.json" for i in range(2)]
+            for node, path in enumerate(paths):
+                ranks = range(8 * node, 8 * node + 8)
+                report = dict(node=node, master="192.0.2.1", port=29930,
+                              implementation=profile.IMPLEMENTATION, mode="plain",
+                              settings={"send_workers": 10}, hashes={"combine.o": "matching"},
+                              kernel="pooled_combine_snapshot", iterations=30, warmup=10,
+                              first_us={str(r): 20. + r for r in ranks},
+                              setup_device_us={str(r): 50. + r for r in ranks},
+                              setup_host_us={str(r): 200. + r for r in ranks},
+                              samples_us={str(r): [10.] * 20 for r in ranks}, monitor={"performance_valid": True})
+                path.write_text(json.dumps(report))
+            result = profile.summarize(paths)
+            self.assertEqual([result[k] for k in ("p50_us", "first_us", "setup_device_us", "setup_host_us")],
+                             [10., 35., 65., 215.])
+            del report["setup_device_us"]["9"]
+            paths[1].write_text(json.dumps(report))
+            with self.assertRaises(ValueError):
+                profile.summarize(paths)
 
     def test_filter_sort_trim(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -56,7 +105,8 @@ class ProfileTests(unittest.TestCase):
     def test_epoch_maximum_before_statistics(self):
         with tempfile.TemporaryDirectory() as tmp:
             paths = [Path(tmp) / f"node{i}.json" for i in range(2)]
-            for mode, config in profile.MODES.items():
+            for mode in ("plain", "light", "full"):
+                config = profile.MODES[mode]
                 count = config["iterations"] - config["warmup"]
                 for node, path in enumerate(paths):
                     samples = {str(r): [1.] * count for r in range(8 * node, 8 * node + 8)}
@@ -65,6 +115,9 @@ class ProfileTests(unittest.TestCase):
                                   implementation=profile.IMPLEMENTATION, mode=mode,
                                   settings={}, hashes={"combine.o": "matching"},
                                   kernel=config["kernel"], iterations=config["iterations"], warmup=config["warmup"],
+                                  first_us={str(r): 10. for r in range(8 * node, 8 * node + 8)},
+                                  setup_host_us={str(r): 20. for r in range(8 * node, 8 * node + 8)},
+                                  setup_device_us={str(r): 5. for r in range(8 * node, 8 * node + 8)},
                                   samples_us=samples, monitor={"performance_valid": True})
                     path.write_text(json.dumps(report))
                 result = profile.summarize(paths)
@@ -91,9 +144,14 @@ class ProfileTests(unittest.TestCase):
 
             def run(opts, plan):
                 for process in plan["processes"]:
-                    csv = opts.log_dir / f"prof_{process['rank']}" / "op_summary_0.csv"
-                    csv.write_text("Op Name,Task Start Time(us),Task Duration(us)\n" + "".join(
-                        f"pooled_combine_snapshot,{i},10\n" for i in range(30)))
+                    rank = process["rank"]
+                    csv = opts.log_dir / f"prof_{rank}" / "op_summary_0.csv"
+                    csv.write_text("Op Name,Task Start Time(us),Task Duration(us)\n"
+                                   "pooled_combine_prepare_peers,0,5\n" + "".join(
+                        f"pooled_combine_snapshot,{i + 1},10\n" for i in range(30)))
+                    log = opts.log_dir / f"trace_{rank}" / f"rank_{rank}.log"
+                    log.parent.mkdir(parents=True, exist_ok=True)
+                    log.write_text(f"COMBINE_PEER_SETUP rank={rank} epoch=1 bytes=10280 setup_host_us=20\n")
                 return 0
 
             for foreign in (False, True):
@@ -120,10 +178,52 @@ class ProfileTests(unittest.TestCase):
                 monitor = json.loads((root / "plain/occupancy.json").read_text())
                 self.assertEqual(monitor["summary"]["performance_valid"], not foreign)
 
-    def test_three_mode_commands(self):
+    def test_d7_correlates_ready_and_clock_by_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "logs"
+            path.mkdir()
+            for rank in range(16):
+                lines = [f"COMBINE_CLOCK rank={rank} epoch=1 reference=1 offset={rank * 10} error=2"]
+                for worker in range(16):
+                    peer = (rank + 8) % 16
+                    mask = sum(1 << dst for dst in range(worker, 16, 10) if dst // 8 == peer // 8)
+                    batches = [dict(ready_mask=mask, copy_begin=90, copy_done=95, db_begin=98,
+                                    db_end=100, first_poll=101, cqe=102)] if mask else []
+                    if worker < 10:
+                        batches.insert(0, dict(index=0, ready_mask=0, first_built=7, last_built=11,
+                                               copy_begin=14, copy_done=16, db_begin=17, db_end=18,
+                                               first_poll=19, cqe=22))
+                    row = dict(rank=rank, epoch=1, worker=worker, ticks=[1, 5, 6, 70, 110, 150, 210, 0, 230],
+                               config_loaded=2, io_built=3, peers_done=4, all_data_done=80,
+                               batch_count=len(batches), batches=batches, observed=[130] * 16,
+                               reduce_tokens=42, reduce_emit=175, output_done=180, input_done=170)
+                    lines.append("COMBINE_D7 " + json.dumps(row))
+                (path / f"rank_{rank}.log").write_text("\n".join(lines))
+            reports = [dict(settings={"send_workers": 10}, mode="d7-token", iterations=1, warmup=0,
+                            samples_us={str(i): [i + 1] for i in ranks},
+                            timeline=combine_timeline.collect(Path(tmp), ranks, 0, 1))
+                       for ranks in (range(8), range(8, 16))]
+            result = combine_timeline.summarize(reports)
+            self.assertEqual(result["critical"][0]["slowest_rank"], 15)
+            stats = result["intervals_us"]
+            self.assertEqual(stats["send.init_to_first_wqe"]["mean"], .002)
+            self.assertEqual(stats["remote.last_data_db_to_all_ready"]["min"], -.038)
+            self.assertEqual(stats["remote.ready_db_to_seen"]["min"], -0.120)
+            self.assertEqual(stats["remote.ready_db_to_seen"]["count"], 16 * 6 * 8)
+            self.assertEqual(stats["reduce.ready_to_first_output"]["mean"], .05)
+            reports[0]["timeline"][0]["workers"][0]["batches"].clear()
+            with self.assertRaisesRegex(ValueError, "Ready doorbell"):
+                combine_timeline.summarize(reports)
+            with (path / "rank_0.log").open("a") as stream:
+                stream.write("\n" + lines[-1])
+            with self.assertRaises(ValueError):
+                combine_timeline.collect(Path(tmp), [0], 0, 1)
+
+    def test_mode_commands(self):
         for node in (0, 1):
             for mode, (port, iterations, warmup) in {
-                    "plain": (29930, 30, 10), "light": (29931, 13, 3), "full": (29932, 13, 3)}.items():
+                    "plain": (29930, 30, 10), "light": (29931, 13, 3), "full": (29932, 13, 3),
+                    "d7": (29933, 13, 3), "d7-token": (29934, 13, 3)}.items():
                 result = subprocess.run([sys.executable, profile.__file__, "run", str(node), "192.0.2.1",
                                          "--mode", mode, "--dry-run"], check=True, text=True, capture_output=True)
                 row = json.loads(result.stdout)
@@ -132,6 +232,16 @@ class ProfileTests(unittest.TestCase):
                 argv = row["plan"]["processes"][0]["argv"]
                 for value in (str(port), str(iterations), str(warmup), "each"):
                     self.assertIn(value, argv)
+        # EP32 BS1024 TopK6 6 local experts dry-run
+        res32 = subprocess.run([sys.executable, profile.__file__, "run", "3", "192.0.2.1",
+                                "--nnodes", "4", "--tokens", "1024", "--topk", "6",
+                                "--local-experts", "6", "--mode", "d7", "--dry-run"],
+                               check=True, text=True, capture_output=True)
+        row32 = json.loads(res32.stdout)
+        self.assertEqual(row32["plan"]["world_size"], 32)
+        argv32 = row32["plan"]["processes"][0]["argv"]
+        for opt, val in (("--nnodes", "4"), ("--tokens", "1024"), ("--topk", "6"), ("--local-experts", "6")):
+            self.assertEqual(argv32[argv32.index(opt) + 1], val)
 
 
 class OccupancyTests(unittest.TestCase):

@@ -1,6 +1,6 @@
 # 新 pooled Combine 独立多机测试
 
-本测试直接调用 `run_combine_pool`，由 Host 注入 Mock Dispatch/GMM 的
+本测试与 `run_combine_pool` 共用 Combine 执行路径，由 Host 注入 Mock Dispatch/GMM 的
 Block、Row、Z、映射和完成信号，不运行其他四个池，也不调用旧 MegaMoE
 `--op-mode combine`。每机启动 8 个进程，每进程使用一张本地 NPU。
 
@@ -72,7 +72,7 @@ python3 tests/megamoe_pooled/run_combine_profile.py run 1 192.0.2.10 --mode plai
 
 将两端的 `--mode plain` 同时改为 `light` 或 `full` 即可诊断；必须先构建对应模式。
 加 `--dry-run` 只查看计划，不要求 CANN、产物或 NPU。端口分别为 29930、29931、
-29932，`--port` 可更换三个模式的基址。自定义 Shape 使用下文低层启动器。
+29932，D7 和首 token 诊断使用 29933、29934，`--port` 可更换基址。自定义 Shape 使用下文低层启动器。
 
 每次正式启动前，按 120 秒窗口等待本地八张卡空闲，单次查询超时 6 秒；运行期间逐秒查询 `npu-smi`
 并按父子关系及进程启动时间识别本任务 PID。额外 PID、未知观测、查询错误或
@@ -98,6 +98,85 @@ kernel Task Duration。诊断模式与普通版是不同二进制，不能混合
 未知状态或监控错误。首次请求在启动前因占用查询不确定被拒绝，未启动 NPU；
 只读诊断及重新空闲检查后接受第二次请求。本轮未测 light/full。
 [完整实测与历史 V8 参考](../../docs/specs/megamoe-pooled/05-combine-validation.md#b45a6f4-consolidated-v8-plain-pass-2026-12-21)。
+
+## I5 静态 Peer 模板复用
+
+I5 是独立多机入口的默认实现，不再提供关闭编译分支。公共 RunConfig、
+run_combine_pool 和 16 AIV 默认 8+8 分配不变。以 EP16、BS256、H5120、
+TopK6 的 10+6 为主测，8+8 为对照。每次切换核数都要重编。
+
+    runner=tests/megamoe_pooled/run_combine_profile.py
+    export COMBINE_SEND_WORKERS=10  # 对照组设 8
+    mode=plain                      # 另跑 d7 定位 send.peers 与 send.init
+    python3 "$runner" build --mode "$mode"
+    python3 "$runner" run "$NODE_RANK" "$MASTER_ADDR" --mode "$mode"
+    python3 "$runner" summary /path/to/node0.json /path/to/node1.json
+
+所有 rank 在启动前核对表版本和 Send 数。每个进程的 Runtime 只持有一个通信域、
+一组不可变的注册、描述符与队列映射。变更这些资源需重新启动测试。首次校验和上传后，
+准备核按 Send 核生成模板，独立存储在 workspace 之外。EP16 每个 Send 核使用
+1024 B 模板和 4 B 绑定信息。每轮检查表对应的地址与布局，变化时在前一轮退役后重建。
+每个 Send 核一次搬入自己的模板，同时重新绑定数据队列并检查空队列。Ready 和
+Abort 沿用原路径。单核或 UB 放不下模板时自动回退到即时构表，注册或队列校验失败会报错。
+
+节点报告按 rank 保存以下时间，summary 分别取 16 rank 最大值，单位均为 μs。
+
+- setup_host_us 包含一次性分配、清零、准备核提交、同步和绑定校验。
+- setup_device_us 是准备核的 Task Duration，已包含在 Host 建表时间内。
+- first_us 是首轮 Combine 的 Task Duration，预热后再计算稳态 P50 和 P95。
+
+同一核数下用 plain 对比稳态。旧版关闭 I5 的数据只能作为历史对照，当前程序不再生成该分支。
+摊平次数可用 setup_host_us 除以开启前后的 P50 差值估算。该估算忽略首轮差异与主机间并行，
+仅用于判断复用规模。用 D7 检查 send.peers、send.init 和最慢 rank 的 Reduce 尾部。
+
+## D7 通信时间线与首 token 测量
+
+用 `plain` 比较 8+8、10+6、12+4 的性能，再用 `d7` 分析同一核数配置下的发送与归约。
+`d7-token` 单独测量首 token 完成延迟，在第一次预取后和第一次输出写回发射后
+分别加入 MTE2→S、MTE3→S 等待。它会干扰预取流水，不能用该模式评估吞吐。
+两种 D7 模式支持最多 64 rank（`kTracePeers=64`、`kTraceBatches=64`）的 16-AIV 全宽 BF16 TopK6 H5120 负载，均预热 3 轮、采集 10 轮。`run_combine_profile.py run` 可通过 `--nnodes`、`--tokens`、`--local-experts` 扩展到 EP32 / BS1024 / 单卡多专家，`summary` 支持汇总任意节点数报告。
+
+两端先用同一参数构建，再各自运行对应节点。改变核数后重编并保留原报告。
+
+```bash
+runner=tests/megamoe_pooled/run_combine_profile.py
+mode=d7  # 或 d7-token、plain
+COMBINE_SEND_WORKERS=8 python3 "$runner" build --mode "$mode"
+python3 "$runner" run "$NODE_RANK" "$MASTER_ADDR" --mode "$mode"
+```
+
+沿用上面的 `summary` 命令。两份节点报告的 `timeline` 保存正式轮次的逐核记录和
+对应时钟模型，原始日志包含预热轮。汇总新增 `intervals_us` 和 `critical`。
+前者按核、批次或发送与接收的配对统计，各项有自己的样本数。后者列出每轮
+最慢 rank、该 rank 最晚完成的 Reduce 核，以及该核最后观察到的来源。
+
+| 问题 | 汇总字段与口径 |
+|---|---|
+| 初始化做了多久 | `send.init/config/io/peers` 及对应的 `reduce.*` 分别记录总时间、配置加载、IO 构造和 Peer 准备 |
+| 首末 WQE 和门铃何时发生 | `send.entry_to_*` 从各 Send 核 Entry 起算，`send.init_to_*` 从初始化完成起算。WQE 取 UB 填写后进入 submit 的时间，DB 取门铃调用返回时间 |
+| 每批实际开销 | `data0` 为第一批，依次递增。`sq_copy` 覆盖含回绕在内的 SQ 搬运到同步完成，`doorbell` 为调用前后差值。`db_to_poll` 和 `db_to_cqe` 为返回到首次轮询及观察到有效完成的间隔 |
+| 何时收齐通知 | `reduce.local_last_db_to_all_ready` 从本 rank 最后数据门铃到本核收齐。`remote.last_data_db_to_all_ready` 从来源 rank 最后数据门铃算起，涵盖全卡汇合和其他来源拖尾 |
+| Ready 传递多久 | `remote.ready_db_to_seen` 和 `remote.ready_db_to_all_ready` 分别从真实 Ready 门铃返回算到接收核看到该来源和收齐全部来源。`reduce.ready_spread` 是同一核首末命中之差 |
+| 收齐后第一个 token 多久完成 | `reduce.ready_to_prefetch`、`reduce.ready_to_emit` 分别测到首次预取及首次矢量归约调用前。`d7-token` 的 `reduce.ready_to_first_output` 测到第一次写回完成被观察到。`reduce.active_per_token` 为活动区间除以 token 数 |
+
+设备日志以 `COMBINE_D7` 开头。每条记录沿用 D6 的九个阶段时间戳，扩展字段使用
+原始 tick（1000 tick/μs）。每核最多保存 64 批，超出容量、CQE 覆盖行数不符、
+来源缺失或事件倒序会使该次采集失败。每条 WQE 读钟更新本批末条时刻，批内只保留
+首末值，敲门铃后写出。每批 `ready_mask` 为零表示数据，非零表示 URMA 通知目标位图。
+同机 MTE 和自环仅记录 `ready_sent`，没有门铃。每个 Reduce 核的 `observed` 按来源编号排列。
+
+跨卡间隔按同一轮各自的 `本地 tick + offset` 计算。保留负值，结合
+`remote.clock_halfwidth`（两端估计误差半宽之和）解读。门铃到完成或 Ready 被观察
+到的间隔包含软件调度、轮询和打点开销。数据门铃只代表来源 rank 的整体发送边界，
+不能将它与某个目标的单条数据包一一对应。
+
+准确提交 `e562653` 已在 POD3 `.61/.62` 完成七组实测：8+8 的 plain/d7/d7-token，
+以及 10+6、12+4 的 plain/d7，全部通过。本批 plain P50 分别为 188.6585、
+184.4650、193.8785 us；10+6 较 8+8 低 2.22%。8+8 的收齐 Ready 到首输出
+完成 P50 为 3.4635 us。完整统计、阶段对照、监控及复测命令见
+[本轮报告](../../docs/testing/results/combine-ep16-bs256-6162-e562653-20261221/ep16-e562653-report.md)。
+
+2026-12-22 在 4 机 32 张 Ascend950DT 上完成 EP32、BS1024、TopK6、单卡 6 专家（192 全局专家）、8+8 核数的 `plain`（P50 **832.479 us**）与 `d7`（P50 **857.557 us**，`send.data` P50 668.700 us，`reduce.ready_to_done` P50 114.996 us）实测，全部 32 rank 通过。详见[EP32 BS1024 E6 报告](../../docs/testing/results/combine-ep32-bs1024-e6-20261222/ep32-bs1024-e6-report.md)。随后同机完成 P0（`db56339`：plain P50 **547.083 us**，`-34.28%`）、P0+P1（`9ef7396`：`569.212 us`）与 P0+P1+P2（`7acc102`：`569.450 us`）递增消融实测，详见[P0→P1→P2 消融报告](../../docs/testing/results/combine-ep32-bs1024-e6-p012-20261222/ep32-bs1024-e6-p012-report.md)。
 
 ## 启动 EP8、EP16 和其他 8 的倍数
 

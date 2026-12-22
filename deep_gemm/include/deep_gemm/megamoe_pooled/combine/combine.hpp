@@ -32,46 +32,48 @@ struct DeviceIO {
           mte_ops(r.shape.hidden, r.shape.num_ranks), mte(mte_ops),
           async_mte(size > 1u), reducer(r) {}
 
-    __aicore__ static bool is_mte(uint32_t backend) {
-        return backend == static_cast<uint32_t>(CommBackend::kMte) ||
-               backend == static_cast<uint32_t>(CommBackend::kLocalCopy);
-    }
-    __aicore__ void initialize() {
+    __aicore__ void initialize(__gm__ CachedPeer* table = nullptr) {
         if (!peer_channels.entries) return;
         peer_channels.initialize();
         if (!async_mte || !mte_ops.ub.peers) return;
         auto* cache = reinterpret_cast<__ubuf__ CachedPeer*>(static_cast<uintptr_t>(mte_ops.ub.peers));
-        const uint64_t z = run.workspace_base + run.regions.z.offset;
-        for (uint32_t k = 0; k < run.shape.num_ranks; ++k) {
-            if (k == run.shape.rank) continue;
-            const auto* c = channel(k, false);
-            uint64_t base = 0;
-            if (!c || c->peer_rank != k || c->backend > static_cast<uint32_t>(CommBackend::kTileXrUrma) ||
-                !remote_address(*c, false, 0, run.regions.return_buf.bytes, base)) {
-                configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID;
-                return;
-            }
-            cache[k].return_base = base;
-            cache[k].backend = c->backend;
-            if (!is_mte(c->backend) && (!registered_source(*c, z, run.regions.z.bytes) ||
-                                        !data.cache_header(*c, cache + k))) {
-                configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID;
+        if (table) {
+            // The registration is immutable, but SQ/CQ state changes every
+            // epoch. Overlap the single live bind with the row transfer.
+            const PeerTable layout{groups(run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)]).send,
+                                   run.shape.num_ranks};
+            const auto word = DeviceMemOps::load32(layout.bindings(table) + id);
+            if (layout.valid(word, run.shape.rank)) {
+                if (data.load_peers(peer_channels, cache, table + layout.offset(id), layout.row_bytes(), word))
+                    peers = cache;
+                else configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID;
                 return;
             }
         }
-        asc_sync_data_barrier(DSB_UB);
-        peers = cache;
+        if (data.build_peers(run, peer_channels, cache)) peers = cache;
+        else configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID;
     }
 
+    __aicore__ uint32_t load_relaxed(const RegionEntry& region, uint64_t index = 0) const {
+        return DeviceMemOps::load32(signal_ptr(run.workspace_base, region, index));
+    }
+    __aicore__ void acquire_barrier() const { DeviceMemOps::barrier_ddr(); }
     __aicore__ uint32_t load(const RegionEntry& region, uint64_t index = 0) const {
-        const uint32_t value = DeviceMemOps::load32(signal_ptr(run.workspace_base, region, index));
-        DeviceMemOps::barrier_ddr();
+        const uint32_t value = load_relaxed(region, index);
+        acquire_barrier();
         return value;
     }
     __aicore__ void store(const RegionEntry& region, uint64_t index, uint32_t value) {
         release_signal_scalar(signal_ptr(run.workspace_base, region, index), value);
     }
+    __aicore__ uint32_t private_load_relaxed(uint64_t index) const {
+        return load_relaxed(run.regions.c_private_progress, index);
+    }
     __aicore__ uint32_t private_load(uint64_t index) const { return load(run.regions.c_private_progress, index); }
+    __aicore__ void release_barrier() const { DeviceMemOps::barrier_ddr(); }
+    __aicore__ void private_store_relaxed(uint64_t index, uint32_t value) {
+        DeviceMemOps::store32(signal_ptr(run.workspace_base, run.regions.c_private_progress, index), value);
+    }
     __aicore__ void private_store(uint64_t index, uint32_t value) { store(run.regions.c_private_progress, index, value); }
     __aicore__ uint32_t nblocks() const { return load(run.regions.nblocks); }
     __aicore__ bool stopped(StopSite = StopSite::step) const { return stop.full(); }
@@ -81,12 +83,27 @@ struct DeviceIO {
     __aicore__ void begin_slot() {}
     __aicore__ void end_slot() {}
     __aicore__ void observed_ready(uint32_t) {}
+#ifdef DEEP_GEMM_COMBINE_D7
+    __aicore__ void mark_all_data_done() {
+        if (data.trace.out) DeviceMemOps::store64(&data.trace.out->all_data_done, DeviceMemOps::now_cycle());
+    }
+#endif
 
     __aicore__ BlockDesc block(uint32_t s) const {
-        auto* b = block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s);
-        return {DeviceMemOps::load32(&b->epoch), DeviceMemOps::load32(&b->b),
-            DeviceMemOps::load32(&b->kind), DeviceMemOps::load32(&b->expert),
-            DeviceMemOps::load32(&b->first), DeviceMemOps::load32(&b->valid)};
+        // BlockSlot is 128 B aligned with BlockDesc at offset 0 (24 B).
+        // Three 64-bit loads halve uncached DDR transactions per block.
+        static_assert(sizeof(BlockDesc) == 24u && offsetof(BlockDesc, epoch) == 0u &&
+                      offsetof(BlockDesc, b) == 4u && offsetof(BlockDesc, kind) == 8u &&
+                      offsetof(BlockDesc, expert) == 12u && offsetof(BlockDesc, first) == 16u &&
+                      offsetof(BlockDesc, valid) == 20u);
+        auto* words = reinterpret_cast<__gm__ const uint64_t*>(
+            block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s));
+        const uint64_t w0 = DeviceMemOps::load64(words);
+        const uint64_t w1 = DeviceMemOps::load64(words + 1u);
+        const uint64_t w2 = DeviceMemOps::load64(words + 2u);
+        return {static_cast<uint32_t>(w0), static_cast<uint32_t>(w0 >> 32u),
+                static_cast<uint32_t>(w1), static_cast<uint32_t>(w1 >> 32u),
+                static_cast<uint32_t>(w2), static_cast<uint32_t>(w2 >> 32u)};
     }
     __aicore__ void prepare_rows(uint32_t s, uint32_t begin, uint32_t end) {
         if (!async_mte) return;
@@ -146,6 +163,12 @@ struct DeviceIO {
             static_cast<ObjectKind>(e.object_kind), e.object_id, e.expected, e.observed);
     }
     __aicore__ uint32_t poll_data() { return poll_completions(data); }
+    __aicore__ uint32_t poll_data_tail() { return poll_completions(data, 32u); }
+    __aicore__ uint32_t staged_data() const { return data.staged; }
+    __aicore__ bool uses_urma_first() const { return peers != nullptr; }
+    __aicore__ bool is_mte_peer(uint32_t peer) const {
+        return peer == run.shape.rank || (peers && is_mte(peers[peer].backend));
+    }
     __aicore__ void flush_ready() { data.flush(); }
     __aicore__ uint32_t service() {
         data.flush();
@@ -229,8 +252,20 @@ struct DeviceIO {
         uint64_t goal = 0;
         const uint64_t source = run.workspace_base + run.regions.c_send_staging.offset +
             uint64_t{id} * kSignalStrideBytes;
-        return write(channel(peer, abort), source, uint64_t{run.shape.rank} * kSignalStrideBytes,
-            4, true, abort, goal);
+        const uint64_t offset = uint64_t{run.shape.rank} * kSignalStrideBytes;
+        if (!abort && peers) {
+            const auto* entry = peers + peer;
+            const uint64_t ctrl_base = entry->header[5];
+            if (ctrl_base) {
+                const uint64_t dst = ctrl_base + offset;
+                if (is_mte(entry->backend)) {
+                    mte_copy(source, dst, 32u);
+                    return true;
+                }
+                return data.write_cached(entry, source, dst, 4u, goal, peer);
+            }
+        }
+        return write(channel(peer, abort), source, offset, 4, true, abort, goal);
     }
     __aicore__ __ubuf__ TokenPlan* plan_cache() const {
         return reinterpret_cast<__ubuf__ TokenPlan*>(uintptr_t{kPlanCacheOffset});
@@ -251,9 +286,10 @@ struct DeviceIO {
 };
 
 template <typename Out, bool RMS>
-__aicore__ inline void run(const RunConfig& config, uint32_t id, uint32_t workers) {
+__aicore__ inline void run(const RunConfig& config, uint32_t id, uint32_t workers,
+                          __gm__ CachedPeer* table = nullptr) {
     DeviceIO<Out, RMS> io(config, id, workers);
-    io.initialize();
+    io.initialize(table);
     Engine<DeviceIO<Out, RMS>> engine(io, id, workers);
     const uint64_t start = DeviceMemOps::now_cycle();
     uint64_t stop_at = 0;
@@ -270,17 +306,22 @@ __aicore__ inline void run(const RunConfig& config, uint32_t id, uint32_t worker
         if (stop_at && elapsed - stop_at > kWaitCycles) return;
     }
 }
+
+__aicore__ inline void launch(const RunConfig& run, uint32_t local_id, uint32_t pool_size,
+                             __gm__ CachedPeer* table) {
+    if (run.output_is_fp32) {
+        if (run.enable_rms_norm) combine::run<float, true>(run, local_id, pool_size, table);
+        else combine::run<float, false>(run, local_id, pool_size, table);
+    } else {
+        if (run.enable_rms_norm) combine::run<bfloat16_t, true>(run, local_id, pool_size, table);
+        else combine::run<bfloat16_t, false>(run, local_id, pool_size, table);
+    }
+}
 }  // namespace deep_gemm::megamoe_pooled::combine
 
 namespace deep_gemm::megamoe_pooled {
 __aicore__ inline void run_combine_pool(const RunConfig& run, uint32_t local_id, uint32_t pool_size) {
-    if (run.output_is_fp32) {
-        if (run.enable_rms_norm) combine::run<float, true>(run, local_id, pool_size);
-        else combine::run<float, false>(run, local_id, pool_size);
-    } else {
-        if (run.enable_rms_norm) combine::run<bfloat16_t, true>(run, local_id, pool_size);
-        else combine::run<bfloat16_t, false>(run, local_id, pool_size);
-    }
+    combine::launch(run, local_id, pool_size, nullptr);
 }
 }  // namespace deep_gemm::megamoe_pooled
 #endif

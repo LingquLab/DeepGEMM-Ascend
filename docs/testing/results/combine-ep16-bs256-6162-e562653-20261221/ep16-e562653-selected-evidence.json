@@ -1,0 +1,525 @@
+{
+  "status": "PASS",
+  "revision": "e562653e08e617d60de3538bc542fd0b25655206",
+  "branch": "codex/megamoe-pooled-combine",
+  "session": "e8dd1c22-6384-49e1-be94-2a16c29e4522",
+  "source_result_event": "green-f35383f113e3472e845c308659f3031e",
+  "source_task": "ep16-e562653-final-collect",
+  "source_iteration": 1,
+  "source_manifest_sha256": "e908277fd652f8b7712504743827b1da22659d3c0260b061234810becc44c54d",
+  "hosts": [
+    "7.248.102.61",
+    "7.248.102.62"
+  ],
+  "cann": "/usr/local/Ascend/cann-9.2.0",
+  "device_model": "Ascend950DT",
+  "tilexr_prefix": "/home/cyj/combine32-compare/install",
+  "tilexr_library_sha256": "ce5567f8e3d117a7b443095f49a37917ebcc0450d4ceb094c0afed3b6619104b",
+  "case": {
+    "world": 16,
+    "tokens_per_rank": 256,
+    "global_tokens": 4096,
+    "hidden": 5120,
+    "topk": 6,
+    "dtype": "BF16",
+    "aivs": 16,
+    "wqe_batch": 32,
+    "clock_align_mode": "each"
+  },
+  "metric": "Exact named Combine msprof Task Duration; each measured epoch maximum over all 16 ranks",
+  "evidence_scope": "Selected numeric evidence from the HAPI final RESULT; native logs, timelines and full final JSON remain in green.",
+  "phases": [
+    {
+      "send": 8,
+      "reduce": 8,
+      "mode": "plain",
+      "status": "PASS",
+      "accepted_attempt": 1,
+      "statistics": {
+        "samples": 20,
+        "min_us": 187.227,
+        "p50_us": 188.6585,
+        "mean_us": 189.1219,
+        "p95_us": 194.157,
+        "max_us": 196.122,
+        "stddev_us": 2.1299255127820818
+      },
+      "checked_rank_rounds": 480,
+      "device_observations": 640,
+      "foreign_pid_count": 0,
+      "monitor_errors": 0,
+      "indeterminate_observations": 0,
+      "own_ranks_remaining": [],
+      "max_clock_error_us": 3.106,
+      "max_release_skew_us": 0.001,
+      "run_name": "combine-e562653-e8dd1c22-s8-plain-faf81bf827",
+      "summary_dir": "/home/cyj/combine-e562653-e8dd1c22-s8-plain-faf81bf827/summary-attempt1",
+      "source_dir": "/home/cyj/DeepGEMM-Ascend-e562653e08e6-e8dd1c22-s8",
+      "base_port": 29930
+    },
+    {
+      "send": 8,
+      "reduce": 8,
+      "mode": "d7",
+      "status": "PASS",
+      "accepted_attempt": 1,
+      "statistics": {
+        "samples": 10,
+        "min_us": 193.938,
+        "p50_us": 194.918,
+        "mean_us": 195.0145,
+        "p95_us": 196.718,
+        "max_us": 196.718,
+        "stddev_us": 0.8297141977813823
+      },
+      "checked_rank_rounds": 208,
+      "device_observations": 320,
+      "foreign_pid_count": 0,
+      "monitor_errors": 0,
+      "indeterminate_observations": 0,
+      "own_ranks_remaining": [],
+      "max_clock_error_us": 3.11,
+      "max_release_skew_us": 0.001,
+      "run_name": "combine-e562653-e8dd1c22-s8-d7-c62e5fd646",
+      "summary_dir": "/home/cyj/combine-e562653-e8dd1c22-s8-d7-c62e5fd646/summary-attempt1",
+      "source_dir": "/home/cyj/DeepGEMM-Ascend-e562653e08e6-e8dd1c22-s8",
+      "base_port": 29930
+    },
+    {
+      "send": 8,
+      "reduce": 8,
+      "mode": "d7-token",
+      "status": "PASS",
+      "accepted_attempt": 1,
+      "statistics": {
+        "samples": 10,
+        "min_us": 194.54,
+        "p50_us": 195.53699999999998,
+        "mean_us": 195.7088,
+        "p95_us": 196.739,
+        "max_us": 196.739,
+        "stddev_us": 0.788579837429288
+      },
+      "checked_rank_rounds": 208,
+      "device_observations": 320,
+      "foreign_pid_count": 0,
+      "monitor_errors": 0,
+      "indeterminate_observations": 0,
+      "own_ranks_remaining": [],
+      "max_clock_error_us": 3.084,
+      "max_release_skew_us": 0.001,
+      "run_name": "combine-e562653-e8dd1c22-s8-d7-token-b14c9da470",
+      "summary_dir": "/home/cyj/combine-e562653-e8dd1c22-s8-d7-token-b14c9da470/summary-attempt1",
+      "source_dir": "/home/cyj/DeepGEMM-Ascend-e562653e08e6-e8dd1c22-s8",
+      "base_port": 29930
+    },
+    {
+      "send": 10,
+      "reduce": 6,
+      "mode": "plain",
+      "status": "PASS",
+      "accepted_attempt": 1,
+      "statistics": {
+        "samples": 20,
+        "min_us": 183.322,
+        "p50_us": 184.46499999999997,
+        "mean_us": 184.4444,
+        "p95_us": 185.585,
+        "max_us": 185.832,
+        "stddev_us": 0.7144511459855063
+      },
+      "checked_rank_rounds": 480,
+      "device_observations": 448,
+      "foreign_pid_count": 0,
+      "monitor_errors": 0,
+      "indeterminate_observations": 0,
+      "own_ranks_remaining": [],
+      "max_clock_error_us": 3.266,
+      "max_release_skew_us": 0.001,
+      "run_name": "combine-e562653-e8dd1c22-s10-plain-2666db487f",
+      "summary_dir": "/home/cyj/combine-e562653-e8dd1c22-s10-plain-2666db487f/summary-attempt1",
+      "source_dir": "/home/cyj/DeepGEMM-Ascend-e562653e08e6-e8dd1c22-s10",
+      "base_port": 29930
+    },
+    {
+      "send": 10,
+      "reduce": 6,
+      "mode": "d7",
+      "status": "PASS",
+      "accepted_attempt": 1,
+      "statistics": {
+        "samples": 10,
+        "min_us": 189.274,
+        "p50_us": 189.9595,
+        "mean_us": 190.13150000000002,
+        "p95_us": 191.07,
+        "max_us": 191.07,
+        "stddev_us": 0.4959996471772908
+      },
+      "checked_rank_rounds": 208,
+      "device_observations": 320,
+      "foreign_pid_count": 0,
+      "monitor_errors": 0,
+      "indeterminate_observations": 0,
+      "own_ranks_remaining": [],
+      "max_clock_error_us": 3.262,
+      "max_release_skew_us": 0.001,
+      "run_name": "combine-e562653-e8dd1c22-s10-d7-10c897312c",
+      "summary_dir": "/home/cyj/combine-e562653-e8dd1c22-s10-d7-10c897312c/summary-attempt1",
+      "source_dir": "/home/cyj/DeepGEMM-Ascend-e562653e08e6-e8dd1c22-s10",
+      "base_port": 29930
+    },
+    {
+      "send": 12,
+      "reduce": 4,
+      "mode": "plain",
+      "status": "PASS",
+      "accepted_attempt": 1,
+      "statistics": {
+        "samples": 20,
+        "min_us": 192.181,
+        "p50_us": 193.8785,
+        "mean_us": 193.8021,
+        "p95_us": 194.776,
+        "max_us": 195.02,
+        "stddev_us": 0.6422973532562641
+      },
+      "checked_rank_rounds": 480,
+      "device_observations": 432,
+      "foreign_pid_count": 0,
+      "monitor_errors": 0,
+      "indeterminate_observations": 0,
+      "own_ranks_remaining": [],
+      "max_clock_error_us": 3.174,
+      "max_release_skew_us": 0.001,
+      "run_name": "combine-e562653-e8dd1c22-s12-plain-0001c0da1a",
+      "summary_dir": "/home/cyj/combine-e562653-e8dd1c22-s12-plain-0001c0da1a/summary-attempt1",
+      "source_dir": "/home/cyj/DeepGEMM-Ascend-e562653e08e6-e8dd1c22-s12",
+      "base_port": 30200
+    },
+    {
+      "send": 12,
+      "reduce": 4,
+      "mode": "d7",
+      "status": "PASS",
+      "accepted_attempt": 1,
+      "statistics": {
+        "samples": 10,
+        "min_us": 197.401,
+        "p50_us": 197.8145,
+        "mean_us": 197.83679999999998,
+        "p95_us": 198.974,
+        "max_us": 198.974,
+        "stddev_us": 0.4360478872784474
+      },
+      "checked_rank_rounds": 208,
+      "device_observations": 328,
+      "foreign_pid_count": 0,
+      "monitor_errors": 0,
+      "indeterminate_observations": 0,
+      "own_ranks_remaining": [],
+      "max_clock_error_us": 3.173,
+      "max_release_skew_us": 0.001,
+      "run_name": "combine-e562653-e8dd1c22-s12-d7-1824b215a9",
+      "summary_dir": "/home/cyj/combine-e562653-e8dd1c22-s12-d7-1824b215a9/summary-attempt1",
+      "source_dir": "/home/cyj/DeepGEMM-Ascend-e562653e08e6-e8dd1c22-s12",
+      "base_port": 30200
+    }
+  ],
+  "d7_intervals_us": {
+    "8": {
+      "send.init": {
+        "count": 1280,
+        "p50": 14.66,
+        "p95": 15.246
+      },
+      "send.config": {
+        "count": 1280,
+        "p50": 4.2509999999999994,
+        "p95": 4.523
+      },
+      "send.peers": {
+        "count": 1280,
+        "p50": 9.6915,
+        "p95": 10.239
+      },
+      "send.data": {
+        "count": 1280,
+        "p50": 129.7065,
+        "p95": 133.076
+      },
+      "send.gather": {
+        "count": 1280,
+        "p50": 3.8745000000000003,
+        "p95": 6.913
+      },
+      "send.notify": {
+        "count": 1280,
+        "p50": 11.293,
+        "p95": 12.685
+      },
+      "send.first_wqe_to_db": {
+        "count": 1280,
+        "p50": 26.003,
+        "p95": 27.864
+      },
+      "data0.sq_copy": {
+        "count": 1280,
+        "p50": 0.212,
+        "p95": 0.619
+      },
+      "data0.doorbell": {
+        "count": 1280,
+        "p50": 0.004,
+        "p95": 0.004
+      },
+      "data0.db_to_cqe": {
+        "count": 1280,
+        "p50": 36.769000000000005,
+        "p95": 40.249
+      },
+      "data1.db_to_cqe": {
+        "count": 1280,
+        "p50": 39.885000000000005,
+        "p95": 44.347
+      },
+      "reduce.init": {
+        "count": 1280,
+        "p50": 5.111,
+        "p95": 5.352
+      },
+      "reduce.local_last_db_to_all_ready": {
+        "count": 1280,
+        "p50": 40.762,
+        "p95": 42.966
+      },
+      "reduce.ready_to_done": {
+        "count": 1280,
+        "p50": 28.113,
+        "p95": 28.96
+      },
+      "reduce.active_per_token": {
+        "count": 1280,
+        "p50": 0.83115625,
+        "p95": 0.85775
+      },
+      "remote.ready_db_to_seen": {
+        "count": 10240,
+        "p50": 3.943,
+        "p95": 5.743
+      },
+      "remote.clock_halfwidth": {
+        "count": 10240,
+        "p50": 3.12,
+        "p95": 4.033
+      }
+    },
+    "10": {
+      "send.init": {
+        "count": 1600,
+        "p50": 14.606,
+        "p95": 15.223
+      },
+      "send.config": {
+        "count": 1600,
+        "p50": 4.277,
+        "p95": 4.524
+      },
+      "send.peers": {
+        "count": 1600,
+        "p50": 9.6375,
+        "p95": 10.217
+      },
+      "send.data": {
+        "count": 1600,
+        "p50": 115.689,
+        "p95": 119.423
+      },
+      "send.gather": {
+        "count": 1600,
+        "p50": 5.452999999999999,
+        "p95": 11.432
+      },
+      "send.notify": {
+        "count": 1600,
+        "p50": 10.439499999999999,
+        "p95": 12.705
+      },
+      "send.first_wqe_to_db": {
+        "count": 1600,
+        "p50": 31.5405,
+        "p95": 36.587
+      },
+      "data0.sq_copy": {
+        "count": 1600,
+        "p50": 0.2755,
+        "p95": 2.528
+      },
+      "data0.doorbell": {
+        "count": 1600,
+        "p50": 0.004,
+        "p95": 0.004
+      },
+      "data0.db_to_cqe": {
+        "count": 1600,
+        "p50": 22.414,
+        "p95": 47.19
+      },
+      "data1.db_to_cqe": {
+        "count": 1600,
+        "p50": 24.7795,
+        "p95": 27.409
+      },
+      "reduce.init": {
+        "count": 960,
+        "p50": 5.084,
+        "p95": 5.337
+      },
+      "reduce.local_last_db_to_all_ready": {
+        "count": 960,
+        "p50": 34.111999999999995,
+        "p95": 37.634
+      },
+      "reduce.ready_to_done": {
+        "count": 960,
+        "p50": 36.415499999999994,
+        "p95": 37.615
+      },
+      "reduce.active_per_token": {
+        "count": 960,
+        "p50": 0.8170119047619047,
+        "p95": 0.8440697674418605
+      },
+      "remote.ready_db_to_seen": {
+        "count": 7680,
+        "p50": 3.9385000000000003,
+        "p95": 5.58
+      },
+      "remote.clock_halfwidth": {
+        "count": 7680,
+        "p50": 3.355,
+        "p95": 3.964
+      }
+    },
+    "12": {
+      "send.init": {
+        "count": 1920,
+        "p50": 14.738,
+        "p95": 15.436
+      },
+      "send.config": {
+        "count": 1920,
+        "p50": 4.33,
+        "p95": 4.561
+      },
+      "send.peers": {
+        "count": 1920,
+        "p50": 9.798,
+        "p95": 10.436
+      },
+      "send.data": {
+        "count": 1920,
+        "p50": 108.638,
+        "p95": 112.765
+      },
+      "send.gather": {
+        "count": 1920,
+        "p50": 5.876,
+        "p95": 10.49
+      },
+      "send.notify": {
+        "count": 1920,
+        "p50": 9.2595,
+        "p95": 12.143
+      },
+      "send.first_wqe_to_db": {
+        "count": 1920,
+        "p50": 35.2215,
+        "p95": 39.42
+      },
+      "data0.sq_copy": {
+        "count": 1920,
+        "p50": 0.271,
+        "p95": 2.182
+      },
+      "data0.doorbell": {
+        "count": 1920,
+        "p50": 0.004,
+        "p95": 0.004
+      },
+      "data0.db_to_cqe": {
+        "count": 1920,
+        "p50": 39.070499999999996,
+        "p95": 43.304
+      },
+      "data1.db_to_cqe": {
+        "count": 1920,
+        "p50": 21.9975,
+        "p95": 24.149
+      },
+      "reduce.init": {
+        "count": 640,
+        "p50": 5.0615000000000006,
+        "p95": 5.33
+      },
+      "reduce.local_last_db_to_all_ready": {
+        "count": 640,
+        "p50": 42.4245,
+        "p95": 44.967
+      },
+      "reduce.ready_to_done": {
+        "count": 640,
+        "p50": 52.4905,
+        "p95": 53.732
+      },
+      "reduce.active_per_token": {
+        "count": 640,
+        "p50": 0.79740625,
+        "p95": 0.8158125
+      },
+      "remote.ready_db_to_seen": {
+        "count": 5120,
+        "p50": 3.9859999999999998,
+        "p95": 5.856
+      },
+      "remote.clock_halfwidth": {
+        "count": 5120,
+        "p50": 3.498,
+        "p95": 4.292
+      }
+    }
+  },
+  "first_output_after_all_ready_us": {
+    "send": 8,
+    "reduce": 8,
+    "mode": "d7-token",
+    "count": 1280,
+    "p50": 3.4635,
+    "mean": 3.46759765625,
+    "p95": 3.82
+  },
+  "first_input_prefetch_to_done_us": {
+    "count": 1280,
+    "p50": 0.9635,
+    "p95": 1.148
+  },
+  "total_checked_rank_rounds": 2272,
+  "total_device_observations": 2808,
+  "rejected_attempts": [],
+  "prelaunch_only_block": {
+    "send": 12,
+    "mode": "plain",
+    "npu_launched": false,
+    "reason": "29930 socket bind gate failed",
+    "saved_report": "ep16-e562653-s12-plain-prelaunch-871575c6c0.json",
+    "recovered_ports": [
+      30200,
+      30203
+    ]
+  },
+  "plain_p50_change_vs_8_percent": {
+    "8": 0.0,
+    "10": -2.2227993967936954,
+    "12": 2.7669042211191153
+  }
+}

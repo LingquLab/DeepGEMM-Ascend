@@ -9,12 +9,12 @@ namespace deep_gemm::megamoe_pooled::combine {
 // Give each CQ its own budget so a busy data queue cannot starve Abort.
 inline constexpr uint32_t kCqPollBudget = 8u;
 template <class Queue>
-__aicore__ inline uint32_t poll_completions(Queue& queue) {
-    for (uint32_t i = 0; i < kCqPollBudget; ++i) {
+__aicore__ inline uint32_t poll_completions(Queue& queue, uint32_t budget = kCqPollBudget) {
+    for (uint32_t i = 0; i < budget; ++i) {
         if (!queue.can_poll()) return i;
         if (!queue.poll_one()) return i + 1u;
     }
-    return kCqPollBudget;
+    return budget;
 }
 
 template <class MemOps>

@@ -45,27 +45,69 @@ struct PeerChannels {
     __aicore__ void build() {
         for (uint32_t peer = 0; peer < run.shape.num_ranks; ++peer) {
             MemOps::store32(&entries[peer].data, kNone);
+            MemOps::store32(&entries[peer].data2, kNone);
             MemOps::store32(&entries[peer].abort, kNone);
+            MemOps::store32(&entries[peer].flags, 0u);
         }
+        const uint32_t senders = groups(run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)]).send;
+        const uint32_t self_rank = run.shape.rank;
+        const uint32_t self_node = self_rank / kLocalNodeRanks;
+        const uint32_t w1_fm_peer = fullmesh_peer_for_worker(self_rank, 1u, senders, run.shape.num_ranks);
+        uint32_t w1_local_qps = 0u;
+        bool w1_fm_qp = false;
+        bool has_dual_qp = false;
         auto* channels = reinterpret_cast<__gm__ const CommChannelDesc*>(run.comm_channels_ptr);
         for (uint32_t i = 0; i < run.num_comm_channels; ++i) {
             const auto* c = channels + i;
-            if (MemOps::load32(&c->owner_pool) != static_cast<uint32_t>(PoolId::kC) ||
-                MemOps::load32(&c->owner_worker_id) != worker) continue;
+            if (MemOps::load32(&c->owner_pool) != static_cast<uint32_t>(PoolId::kC)) continue;
+            const uint32_t owner = MemOps::load32(&c->owner_worker_id);
             const uint32_t peer = MemOps::load32(&c->peer_rank);
-            if (peer == run.shape.rank) continue;
+            if (peer == self_rank) continue;
             const uint32_t direction = MemOps::load32(&c->direction);
-            if (direction == static_cast<uint32_t>(CommDirection::kCombineReturn))
-                MemOps::store32(&entries[peer].data, i);
-            else if (worker == 0u && direction == static_cast<uint32_t>(CommDirection::kAbortControl))
+            if (w1_fm_peer != kNone && owner == 1u &&
+                direction == static_cast<uint32_t>(CommDirection::kCombineReturn) &&
+                peer / kLocalNodeRanks == self_node) {
+                const uint32_t backend = MemOps::load32(&c->backend);
+                if (backend == static_cast<uint32_t>(CommBackend::kUrma) ||
+                    backend == static_cast<uint32_t>(CommBackend::kTileXrUrma)) {
+                    ++w1_local_qps;
+                    if (peer == w1_fm_peer) w1_fm_qp = true;
+                }
+            }
+            if (owner != worker) continue;
+            if (direction == static_cast<uint32_t>(CommDirection::kCombineReturn)) {
+                if (MemOps::load32(&entries[peer].data) == kNone) {
+                    MemOps::store32(&entries[peer].data, i);
+                } else if (MemOps::load32(&entries[peer].data2) == kNone) {
+                    MemOps::store32(&entries[peer].data2, i);
+                    has_dual_qp = true;
+                }
+            } else if (worker == 0u && direction == static_cast<uint32_t>(CommDirection::kAbortControl)) {
                 MemOps::store32(&entries[peer].abort, i);
+            }
         }
+        uint32_t mode_flags = 0u;
+        if (w1_local_qps == 1u && w1_fm_qp) mode_flags |= kPeerFlagFullmesh;
+        if (has_dual_qp) mode_flags |= kPeerFlagDualQp;
+        MemOps::store32(&entries[self_rank].flags, mode_flags);
         MemOps::barrier_ddr();
     }
+
+    __aicore__ uint32_t mode_flags() const {
+        return entries ? MemOps::load32(&entries[run.shape.rank].flags) : 0u;
+    }
+    __aicore__ bool uses_fullmesh() const { return (mode_flags() & kPeerFlagFullmesh) != 0u; }
+    __aicore__ bool uses_dual_qp() const { return (mode_flags() & kPeerFlagDualQp) != 0u; }
 
     __aicore__ __gm__ const CommChannelDesc* get(uint32_t peer, bool abort) const {
         if (!entries || peer >= run.shape.num_ranks || peer == run.shape.rank) return nullptr;
         const uint32_t index = MemOps::load32(abort ? &entries[peer].abort : &entries[peer].data);
+        if (index >= run.num_comm_channels) return nullptr;
+        return reinterpret_cast<__gm__ const CommChannelDesc*>(run.comm_channels_ptr) + index;
+    }
+    __aicore__ __gm__ const CommChannelDesc* get_secondary(uint32_t peer) const {
+        if (!entries || peer >= run.shape.num_ranks || peer == run.shape.rank) return nullptr;
+        const uint32_t index = MemOps::load32(&entries[peer].data2);
         if (index >= run.num_comm_channels) return nullptr;
         return reinterpret_cast<__gm__ const CommChannelDesc*>(run.comm_channels_ptr) + index;
     }
@@ -89,7 +131,8 @@ inline void prepare_host_channels(const RunConfig& validated, void* image) {
     for (uint32_t i = 0; i < groups(n).send; ++i) {
         PeerChannels<HostOps> channels(run, i, p);
         channels.build();
-        channels.entries[run.shape.rank] = {run.epoch, run.num_comm_channels};
+        const uint32_t mode_flags = channels.entries[run.shape.rank].flags;
+        channels.entries[run.shape.rank] = {run.epoch, 0u, run.num_comm_channels, mode_flags};
     }
 }
 #endif

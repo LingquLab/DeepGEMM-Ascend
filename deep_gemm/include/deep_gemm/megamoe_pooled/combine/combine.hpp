@@ -19,9 +19,13 @@ struct DeviceIO {
     PeerChannels<DeviceMemOps> peer_channels;
     Queue data{0u}, control{kQueueBytes};
     MteRowOps mte_ops;
+    Queue data2, fullmesh;
     SegmentMte<MteRowOps> mte;
     bool async_mte;
+    bool fullmesh_mode = false, dual_qp_mode = false;
+    uint32_t fm_peer = kNone, dual_salt = 0u, cross_scalar_seq = 0u;
     __ubuf__ CachedPeer* peers = nullptr;
+    __ubuf__ CachedPeer* peers2 = nullptr;
     uint32_t first_row = 0, row_base_offset = kRowCacheOffset, meta_map_offset = 0;
     Reducer<Out, RMS> reducer;
     uint32_t configuration_error = 0;
@@ -29,29 +33,58 @@ struct DeviceIO {
     __aicore__ DeviceIO(const RunConfig& r, uint32_t worker, uint32_t size)
         : run(r), id(worker), p(private_layout(r.shape.num_block_slots, size, r.shape.num_ranks)),
           stop(r), peer_channels(r, worker, p),
-          mte_ops(r.shape.hidden, r.shape.num_ranks), mte(mte_ops),
+          mte_ops(r.shape.hidden, r.shape.num_ranks),
+          data2(mte_ops.ub.queue2), fullmesh(mte_ops.ub.queue_fm), mte(mte_ops),
           async_mte(size > 1u), reducer(r) {}
 
     __aicore__ void initialize(__gm__ CachedPeer* table = nullptr) {
         if (!peer_channels.entries) return;
         peer_channels.initialize();
+        const uint32_t senders = groups(run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)]).send;
+        fullmesh_mode = peer_channels.uses_fullmesh();
+        dual_qp_mode = peer_channels.uses_dual_qp();
+        fm_peer = fullmesh_mode ?
+            fullmesh_peer_for_worker(run.shape.rank, id, senders, run.shape.num_ranks) : kNone;
+        dual_salt = (id + run.shape.rank) & 3u;
         if (!async_mte || !mte_ops.ub.peers) return;
         auto* cache = reinterpret_cast<__ubuf__ CachedPeer*>(static_cast<uintptr_t>(mte_ops.ub.peers));
+        auto* cache2 = mte_ops.ub.peers2 ?
+            reinterpret_cast<__ubuf__ CachedPeer*>(static_cast<uintptr_t>(mte_ops.ub.peers2)) : nullptr;
+        Queue* q2 = mte_ops.ub.queue2 ? &data2 : nullptr;
+        Queue* qfm = mte_ops.ub.queue_fm ? &fullmesh : nullptr;
         if (table) {
             // The registration is immutable, but SQ/CQ state changes every
-            // epoch. Overlap the single live bind with the row transfer.
-            const PeerTable layout{groups(run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)]).send,
-                                   run.shape.num_ranks};
-            const auto word = DeviceMemOps::load32(layout.bindings(table) + id);
-            if (layout.valid(word, run.shape.rank)) {
-                if (data.load_peers(peer_channels, cache, table + layout.offset(id), layout.row_bytes(), word))
-                    peers = cache;
-                else configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID;
-                return;
+            // epoch. Overlap live binds with the peer table DMA transfer.
+            const PeerTable layout = peer_table(run);
+            if (layout.senders) {
+                const auto* bptr = layout.bindings(table) + id;
+                const PeerBinding binding{
+                    DeviceMemOps::load32(&bptr->data),
+                    DeviceMemOps::load32(&bptr->data2),
+                    DeviceMemOps::load32(&bptr->fullmesh),
+                    DeviceMemOps::load32(&bptr->flags),
+                };
+                if (layout.valid(binding, run.shape.rank)) {
+                    if (data.load_peers_multi(peer_channels, cache, table + layout.offset(id),
+                                              layout.row_bytes(), binding, q2, qfm)) {
+                        peers = cache;
+                        peers2 = (binding.data2 != kNone && cache2) ? cache2 : nullptr;
+                        dual_qp_mode = (peers2 != nullptr && data2.sq != nullptr);
+                        fullmesh_mode = (binding.flags & kPeerFlagFullmesh) != 0u;
+                    } else {
+                        configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID;
+                    }
+                    return;
+                }
             }
         }
-        if (data.build_peers(run, peer_channels, cache)) peers = cache;
-        else configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID;
+        if (data.build_peers_multi(run, peer_channels, cache, cache2, q2, qfm, id)) {
+            peers = cache;
+            peers2 = (cache2 && data2.sq) ? cache2 : nullptr;
+            dual_qp_mode = (peers2 != nullptr && data2.sq != nullptr);
+        } else {
+            configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID;
+        }
     }
 
     __aicore__ uint32_t load_relaxed(const RegionEntry& region, uint64_t index = 0) const {
@@ -137,18 +170,34 @@ struct DeviceIO {
     __aicore__ void prepare_rows_batch(const PreparedBlock* items, uint32_t count) {
         if (!async_mte) return;
         bool copied = false;
-        for (uint32_t i = 0; i < count; ++i) {
-            if (items[i].begin >= items[i].end) continue;
-            if (!copied) {
-                fence<PIPE_S, PIPE_MTE2>(7u);
-                copied = true;
+        if (fullmesh_mode && mte_ops.ub.full_rows) {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (!items[i].full_valid) continue;
+                if (!copied) {
+                    fence<PIPE_S, PIPE_MTE2>(7u);
+                    copied = true;
+                }
+                const uint32_t bytes = items[i].full_valid * sizeof(RowDesc);
+                auto* src = row_desc_ptr(run.workspace_base, run.regions, items[i].slot, 0u);
+                auto* dst = reinterpret_cast<__ubuf__ uint8_t*>(
+                    static_cast<uintptr_t>(mte_ops.ub.full_rows + items[i].full_ub_offset));
+                asc_copy_gm2ub_align(dst, reinterpret_cast<__gm__ uint8_t*>(src), 1, bytes, 0, 0,
+                    false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, bytes, (bytes + 31u) & ~31u);
             }
-            const uint32_t bytes = (items[i].end - items[i].begin) * sizeof(RowDesc);
-            auto* src = row_desc_ptr(run.workspace_base, run.regions, items[i].slot, items[i].begin);
-            auto* dst = reinterpret_cast<__ubuf__ uint8_t*>(
-                static_cast<uintptr_t>(kRowCacheOffset + items[i].ub_offset));
-            asc_copy_gm2ub_align(dst, reinterpret_cast<__gm__ uint8_t*>(src), 1, bytes, 0, 0,
-                false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, bytes, (bytes + 31u) & ~31u);
+        } else {
+            for (uint32_t i = 0; i < count; ++i) {
+                if (items[i].begin >= items[i].end) continue;
+                if (!copied) {
+                    fence<PIPE_S, PIPE_MTE2>(7u);
+                    copied = true;
+                }
+                const uint32_t bytes = (items[i].end - items[i].begin) * sizeof(RowDesc);
+                auto* src = row_desc_ptr(run.workspace_base, run.regions, items[i].slot, items[i].begin);
+                auto* dst = reinterpret_cast<__ubuf__ uint8_t*>(
+                    static_cast<uintptr_t>(kRowCacheOffset + items[i].ub_offset));
+                asc_copy_gm2ub_align(dst, reinterpret_cast<__gm__ uint8_t*>(src), 1, bytes, 0, 0,
+                    false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, bytes, (bytes + 31u) & ~31u);
+            }
         }
         if (copied) {
             fence<PIPE_MTE2, PIPE_S>(7u);
@@ -158,6 +207,12 @@ struct DeviceIO {
     __aicore__ void select_rows(uint32_t, uint32_t begin, uint32_t, uint32_t ub_offset) {
         row_base_offset = kRowCacheOffset + ub_offset;
         first_row = begin;
+    }
+    __aicore__ bool select_full_rows(uint32_t, uint32_t, uint32_t full_ub_offset) {
+        if (!async_mte || !mte_ops.ub.full_rows) return false;
+        row_base_offset = mte_ops.ub.full_rows + full_ub_offset;
+        first_row = 0u;
+        return true;
     }
     __aicore__ RowDesc row(uint32_t s, uint32_t m) const {
         if (async_mte) {
@@ -203,28 +258,54 @@ struct DeviceIO {
         publish_pool_error(run, PoolId::kC, static_cast<ErrorCode>(e.code),
             static_cast<ObjectKind>(e.object_kind), e.object_id, e.expected, e.observed);
     }
-    __aicore__ uint32_t poll_data() { return poll_completions(data); }
-    __aicore__ uint32_t poll_data_tail() { return poll_completions(data, 32u); }
-    __aicore__ uint32_t staged_data() const { return data.staged; }
+    __aicore__ uint32_t poll_data() {
+        uint32_t polls = poll_completions(data);
+        if (data2.sq) polls += poll_completions(data2);
+        if (fullmesh.sq) polls += poll_completions(fullmesh);
+        return polls;
+    }
+    __aicore__ uint32_t poll_data_tail() {
+        uint32_t polls = poll_completions(data, 32u);
+        if (data2.sq) polls += poll_completions(data2, 32u);
+        if (fullmesh.sq) polls += poll_completions(fullmesh, 32u);
+        return polls;
+    }
+    __aicore__ uint32_t staged_data() const { return data.staged + data2.staged + fullmesh.staged; }
     __aicore__ bool uses_urma_first() const { return peers != nullptr; }
+    __aicore__ bool uses_fullmesh() const { return fullmesh_mode; }
     __aicore__ bool is_mte_peer(uint32_t peer) const {
         return peer == run.shape.rank || (peers && is_mte(peers[peer].backend));
     }
-    __aicore__ void flush_ready() { data.flush(); }
+    __aicore__ void flush_ready() {
+        data.flush();
+        if (fullmesh.sq) fullmesh.flush();
+    }
     __aicore__ uint32_t service() {
         data.flush();
+        if (data2.sq) data2.flush();
+        if (fullmesh.sq) fullmesh.flush();
         control.flush();
         const uint32_t polls = poll_data();
         return polls + poll_completions(control);
     }
     __aicore__ uint32_t transport_error() const {
-        return configuration_error ? configuration_error : (data.error ? data.error : control.error);
+        if (configuration_error) return configuration_error;
+        if (data.error) return data.error;
+        if (data2.error) return data2.error;
+        if (fullmesh.error) return fullmesh.error;
+        return control.error;
     }
-    __aicore__ bool completed(uint64_t goal) const { return data.retired >= goal; }
-    __aicore__ bool drained() const { return mte.idle() && data.drained() && control.drained(); }
+    __aicore__ bool completed(const CompletionGoal& goal) const {
+        return data.retired >= goal.data && data2.retired >= goal.data2 && fullmesh.retired >= goal.fullmesh;
+    }
+    __aicore__ bool drained() const {
+        return mte.idle() && data.drained() && data2.drained() && fullmesh.drained() && control.drained();
+    }
     __aicore__ void drain_mte(DrainReason) { mte.drain(); }
     __aicore__ void flush_data(uint32_t threshold) {
         if (data.staged >= threshold) data.flush();
+        if (data2.sq && data2.staged >= threshold) data2.flush();
+        if (fullmesh.sq && fullmesh.staged >= threshold) fullmesh.flush();
     }
     __aicore__ void send_mte(uint64_t source, uint64_t destination, uint32_t bytes) {
         if (async_mte) mte.submit(source, destination, bytes);
@@ -235,7 +316,8 @@ struct DeviceIO {
         return peer_channels.get(peer, abort);
     }
     __aicore__ bool write(__gm__ const CommChannelDesc* c, uint64_t source,
-                          uint64_t offset, uint32_t bytes, bool control_word, bool abort, uint64_t& goal) {
+                          uint64_t offset, uint32_t bytes, bool control_word, bool abort,
+                          CompletionGoal& goal, bool use_fullmesh = false) {
         uint64_t destination = 0;
         if (!c || !remote_address(*c, control_word, offset, bytes, destination)) {
             configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
@@ -248,16 +330,19 @@ struct DeviceIO {
             }
             if (control_word) mte_copy(source, destination, 32u);
             else send_mte(source, destination, bytes);
-            goal = 0;
+            goal = {};
             return true;
         }
         if (!registered_source(*c, source, bytes)) {
             configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
         }
-        return abort ? control.write(*c, source, destination, bytes, goal) :
-                       data.write(*c, source, destination, bytes, goal);
+        goal = {};
+        if (abort) return control.write(*c, source, destination, bytes, goal.data);
+        if (use_fullmesh) return fullmesh.write(*c, source, destination, bytes, goal.fullmesh);
+        return data.write(*c, source, destination, bytes, goal.data);
     }
-    __aicore__ bool send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t& goal) {
+    __aicore__ bool send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, CompletionGoal& goal) {
+        goal = {};
         const uint64_t z_offset = z_tile_byte_offset(s, m, 0, run.shape.hidden);
         const uint64_t source = run.workspace_base + run.regions.z.offset + z_offset;
         const uint32_t bytes = run.shape.hidden * 2u;
@@ -268,10 +353,12 @@ struct DeviceIO {
                 configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
             }
             send_mte(source, run.workspace_base + region.offset + offset, bytes);
-            goal = 0;
             return true;
         }
-        if (!peers) return write(channel(row.src_rank, false), source, offset, bytes, false, false, goal);
+        if (!peers) {
+            const bool use_fm = fullmesh_mode && row.src_rank == fm_peer;
+            return write(channel(row.src_rank, false), source, offset, bytes, false, false, goal, use_fm);
+        }
         // Initialization validated the complete Z and Return spans. Keep both
         // per-row bounds checks even when registration lookup is cached.
         if (!contains(run.regions.z.bytes, z_offset, bytes) ||
@@ -280,10 +367,20 @@ struct DeviceIO {
         }
         const auto* peer = peers + row.src_rank;
         const uint64_t destination = peer->return_base + offset;
-        if (!is_mte(peer->backend)) return data.write_cached(peer, source, destination, bytes, goal);
-        send_mte(source, destination, bytes);
-        goal = 0;
-        return true;
+        if (is_mte(peer->backend)) {
+            send_mte(source, destination, bytes);
+            return true;
+        }
+        if (fullmesh_mode && row.src_rank == fm_peer) {
+            return fullmesh.write_cached(peer, source, destination, bytes, goal.fullmesh);
+        }
+        if (dual_qp_mode && peers2 && data2.sq) {
+            const uint32_t seq = cross_scalar_seq++;
+            if (dual_qp_is_two(seq, dual_salt)) {
+                return data2.write_cached(peers2 + row.src_rank, source, destination, bytes, goal.data2);
+            }
+        }
+        return data.write_cached(peer, source, destination, bytes, goal.data);
     }
 
     __aicore__ __ubuf__ SimtBatchHeader* simt_header() const {
@@ -302,24 +399,47 @@ struct DeviceIO {
         return reinterpret_cast<__ubuf__ uint8_t*>(
             static_cast<uintptr_t>(mte_ops.ub.simt + kSimtWqeOutOffset));
     }
+    __aicore__ __ubuf__ uint8_t* simt_wqe_two_out() const {
+        return reinterpret_cast<__ubuf__ uint8_t*>(
+            static_cast<uintptr_t>(mte_ops.ub.simt + kSimtWqeOutOffset + kSimtWqeTwoRelOffset));
+    }
+    __aicore__ __ubuf__ uint8_t* simt_wqe_fm_out() const {
+        return reinterpret_cast<__ubuf__ uint8_t*>(
+            static_cast<uintptr_t>(mte_ops.ub.simt + kSimtWqeFmOutOffset));
+    }
 
     __aicore__ bool run_simt_prepare_batch(const PreparedBlock* batch, uint32_t count,
-                                           uint32_t& total_rows, uint32_t& urma_count,
-                                           uint32_t& mte_count, uint64_t* block_goals,
+                                           uint32_t& six_count, uint32_t& two_count,
+                                           uint32_t& fm_count, uint32_t& mte_count,
+                                           CompletionGoal* block_goals,
                                            uint64_t& vf_start, uint64_t& vf_end) {
-        if (!async_mte || !peers || !data.sq || data.error || !mte_ops.ub.simt ||
-            count < 2u || count > kRowBatchBlocks) return false;
-        total_rows = 0u;
-        bool uniform16 = true;
+        if (!async_mte || !peers || !mte_ops.ub.simt || count < 2u || count > kRowBatchBlocks)
+            return false;
+        if (fullmesh_mode && !mte_ops.ub.full_rows) return false;
+        const bool use_dual = dual_qp_mode && peers2 && data2.sq;
+        const bool use_fm = fullmesh_mode && fm_peer != kNone;
+        if (!data.sq && !use_fm) return false;
+        if (data.error || data2.error || fullmesh.error) return false;
+        uint32_t total_rows = 0u, full_rows = 0u;
+        bool uniform16 = true, uniform128 = true;
         for (uint32_t k = 0; k < count; ++k) {
             const uint32_t n = batch[k].end - batch[k].begin;
             if (n != 16u) uniform16 = false;
             total_rows += n;
+            if (fullmesh_mode) {
+                if (batch[k].full_valid != kBlockM) uniform128 = false;
+                full_rows += batch[k].full_valid;
+            }
         }
         if (!total_rows || total_rows > kSimtMaxRows) return false;
         if (data.staged) data.flush();
+        if (use_dual && data2.staged) data2.flush();
+        if (use_fm && fullmesh.staged) fullmesh.flush();
         const uint32_t max_batches = (total_rows + kWqeBatch - 1u) / kWqeBatch;
-        if (!data.can_reserve_batch(total_rows, max_batches)) return false;
+        if (data.sq && !data.can_reserve_batch(total_rows, max_batches)) return false;
+        if (use_dual && !data2.can_reserve_batch(48u, 1u)) return false;
+        if (use_fm && (!fullmesh.sq || !fullmesh.can_reserve_batch(kSimtMaxRows, (kSimtMaxRows + kWqeBatch - 1u) / kWqeBatch)))
+            return false;
 
         auto* hdr = simt_header();
         hdr->z_base = run.workspace_base + run.regions.z.offset;
@@ -339,8 +459,18 @@ struct DeviceIO {
         hdr->total_rows = total_rows;
         hdr->start_head = data.head;
         hdr->uniform16 = uniform16 ? 1u : 0u;
-        uint32_t prefix = 0u;
+        hdr->start_head_two = use_dual ? data2.head : 0u;
+        hdr->start_head_fm = use_fm ? fullmesh.head : 0u;
+        hdr->dual_qp = use_dual ? 1u : 0u;
+        const uint32_t salt = dual_salt;
+        hdr->dual_salt = salt;
+        hdr->fullmesh_mode = fullmesh_mode ? 1u : 0u;
+        hdr->local_target = use_fm ? fm_peer : run.shape.rank;
+        hdr->full_rows = full_rows;
+        hdr->uniform128 = (fullmesh_mode && uniform128) ? 1u : 0u;
+        uint32_t prefix = 0u, full_prefix = 0u;
         hdr->row_prefix[0] = 0u;
+        hdr->full_prefix[0] = 0u;
         for (uint32_t k = 0; k < count; ++k) {
             hdr->slot[k] = batch[k].slot;
             hdr->begin[k] = batch[k].begin;
@@ -348,6 +478,10 @@ struct DeviceIO {
             hdr->ub_offset[k] = batch[k].ub_offset;
             prefix += batch[k].end - batch[k].begin;
             hdr->row_prefix[k + 1u] = prefix;
+            hdr->full_valid[k] = batch[k].full_valid;
+            hdr->full_ub_offset[k] = batch[k].full_ub_offset;
+            full_prefix += batch[k].full_valid;
+            hdr->full_prefix[k + 1u] = full_prefix;
         }
         asc_sync_data_barrier(DSB_UB);
         fence<PIPE_S, PIPE_V>(7u);
@@ -357,8 +491,11 @@ struct DeviceIO {
         vf_start = 0u;
 #endif
         asc_vf_call<simt_build_send_batch_vf>(cce::dim3(kSimtThreads),
-            hdr, reinterpret_cast<__ubuf__ const uint8_t*>(uintptr_t{kRowCacheOffset}),
-            peers, simt_scratch(), simt_mte_jobs(), simt_wqe_out());
+            hdr,
+            reinterpret_cast<__ubuf__ const uint8_t*>(uintptr_t{kRowCacheOffset}),
+            reinterpret_cast<__ubuf__ const uint8_t*>(static_cast<uintptr_t>(mte_ops.ub.full_rows)),
+            peers, peers2 ? peers2 : peers,
+            simt_scratch(), simt_mte_jobs(), simt_wqe_out(), simt_wqe_fm_out());
         fence<PIPE_V, PIPE_MTE3>(6u);
         fence<PIPE_V, PIPE_S>(7u);
         asc_sync_data_barrier(DSB_UB);
@@ -369,33 +506,61 @@ struct DeviceIO {
         vf_end = 0u;
 #endif
         if (hdr->bad_flag) return false;
-        urma_count = hdr->urma_count;
+        if (use_dual) dual_salt = (salt + 1u) & 3u;
+        six_count = hdr->six_count;
+        two_count = hdr->two_count;
+        fm_count = hdr->fm_count;
         mte_count = hdr->mte_count;
-        const uint64_t base_issued = data.issued;
+        const uint64_t base_six = data.issued;
+        const uint64_t base_two = data2.issued;
+        const uint64_t base_fm = fullmesh.issued;
         for (uint32_t k = 0; k < count; ++k) {
-            const uint32_t end_u = hdr->block_urma_end[k];
-            block_goals[k] = end_u ? (base_issued + end_u) : 0u;
+            const uint32_t e_six = hdr->block_six_end[k];
+            const uint32_t e_two = hdr->block_two_end[k];
+            const uint32_t e_fm = hdr->block_fm_end[k];
+            block_goals[k] = {
+                e_six ? (base_six + e_six) : 0u,
+                e_two ? (base_two + e_two) : 0u,
+                e_fm ? (base_fm + e_fm) : 0u,
+            };
         }
         return true;
     }
 
-    __aicore__ void flush_simt_urma(uint32_t urma_count, uint64_t vf_start, uint64_t vf_end) {
-        auto* wqe_out = simt_wqe_out();
-        for (uint32_t off = 0u; off < urma_count; off += kWqeBatch) {
-            const uint32_t n = (urma_count - off) < kWqeBatch ? (urma_count - off) : kWqeBatch;
+    __aicore__ void flush_simt_urma(uint32_t six_count, uint32_t two_count, uint32_t fm_count,
+                                    uint64_t vf_start, uint64_t vf_end) {
+        if (six_count) {
+            auto* wqe_out = simt_wqe_out();
+            for (uint32_t off = 0u; off < six_count; off += kWqeBatch) {
+                const uint32_t n = (six_count - off) < kWqeBatch ? (six_count - off) : kWqeBatch;
 #ifdef DEEP_GEMM_COMBINE_D7
-            if (off == 0u) {
-                data.trace.first_built = vf_start;
-                data.trace.last_built = vf_end;
-            } else {
-                const auto t = DeviceMemOps::now_cycle();
-                data.trace.first_built = t;
-                data.trace.last_built = t;
-            }
+                if (off == 0u) {
+                    data.trace.first_built = vf_start;
+                    data.trace.last_built = vf_end;
+                } else {
+                    const auto t = DeviceMemOps::now_cycle();
+                    data.trace.first_built = t;
+                    data.trace.last_built = t;
+                }
 #else
-            (void)vf_start; (void)vf_end;
+                (void)vf_start; (void)vf_end;
 #endif
-            data.flush_external(wqe_out + off * Queue::kWqeBytes, n, true);
+                data.flush_external(wqe_out + off * Queue::kWqeBytes, n, true);
+            }
+        }
+        if (two_count) {
+            auto* wqe_two = simt_wqe_two_out();
+            for (uint32_t off = 0u; off < two_count; off += kWqeBatch) {
+                const uint32_t n = (two_count - off) < kWqeBatch ? (two_count - off) : kWqeBatch;
+                data2.flush_external(wqe_two + off * Queue::kWqeBytes, n, true);
+            }
+        }
+        if (fm_count) {
+            auto* wqe_fm = simt_wqe_fm_out();
+            for (uint32_t off = 0u; off < fm_count; off += kWqeBatch) {
+                const uint32_t n = (fm_count - off) < kWqeBatch ? (fm_count - off) : kWqeBatch;
+                fullmesh.flush_external(wqe_fm + off * Queue::kWqeBytes, n, true);
+            }
         }
     }
 
@@ -408,16 +573,16 @@ struct DeviceIO {
     }
 
     __aicore__ bool send_prepared_batch(const PreparedBlock* batch, uint32_t count,
-                                        uint64_t* block_goals) {
-        uint32_t total_rows = 0u, urma_count = 0u, mte_count = 0u;
+                                        CompletionGoal* block_goals) {
+        uint32_t six_count = 0u, two_count = 0u, fm_count = 0u, mte_count = 0u;
         uint64_t vf_start = 0u, vf_end = 0u;
-        if (!run_simt_prepare_batch(batch, count, total_rows, urma_count, mte_count,
+        if (!run_simt_prepare_batch(batch, count, six_count, two_count, fm_count, mte_count,
                                     block_goals, vf_start, vf_end))
             return false;
-        // Flush URMA WQEs before emitting MTE3 data copies so Queue::flush_external
-        // never stalls behind in-flight 10 KB MTE3 writes and cross-node URMA
-        // overlaps with intra-node MTE.
-        if (urma_count) flush_simt_urma(urma_count, vf_start, vf_end);
+        // Flush all URMA queues (6-port, 2-port, FullMesh) before emitting MTE3
+        // data copies so doorbells overlap with local MTE writes.
+        if (six_count || two_count || fm_count)
+            flush_simt_urma(six_count, two_count, fm_count, vf_start, vf_end);
         if (mte_count) submit_simt_mte(mte_count);
         return true;
     }
@@ -426,7 +591,7 @@ struct DeviceIO {
             store(abort ? run.regions.peer_abort : run.regions.c_return_ctrl, run.shape.rank, run.epoch);
             return true;
         }
-        uint64_t goal = 0;
+        CompletionGoal goal{};
         const uint64_t source = run.workspace_base + run.regions.c_send_staging.offset +
             uint64_t{id} * kSignalStrideBytes;
         const uint64_t offset = uint64_t{run.shape.rank} * kSignalStrideBytes;
@@ -439,10 +604,14 @@ struct DeviceIO {
                     mte_copy(source, dst, 32u);
                     return true;
                 }
-                return data.write_cached(entry, source, dst, 4u, goal, peer);
+                if (fullmesh_mode && peer == fm_peer) {
+                    return fullmesh.write_cached(entry, source, dst, 4u, goal.fullmesh, peer);
+                }
+                return data.write_cached(entry, source, dst, 4u, goal.data, peer);
             }
         }
-        return write(channel(peer, abort), source, offset, 4, true, abort, goal);
+        const bool use_fm = !abort && fullmesh_mode && peer == fm_peer;
+        return write(channel(peer, abort), source, offset, 4, true, abort, goal, use_fm);
     }
     __aicore__ __ubuf__ TokenPlan* plan_cache() const {
         return reinterpret_cast<__ubuf__ TokenPlan*>(uintptr_t{kPlanCacheOffset});

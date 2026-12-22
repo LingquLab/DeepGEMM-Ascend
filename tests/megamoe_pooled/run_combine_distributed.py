@@ -46,10 +46,10 @@ def parse_args(argv=None):
     parser.add_argument("--clock-align-mode", choices=("each", "once"), default="each",
                         help="gate each measured launch or only the first one")
     parser.add_argument("--clock-align-lead-us", type=int, default=200000)
-    parser.add_argument("--intra-urma", type=int, choices=(0, 1), default=None,
-                        help="route same-node peers over TileXR URMA instead of AIV MTE (defaults to COMBINE_INTRA_URMA or 0)")
-    parser.add_argument("--qp-ports", choices=("auto", "six"), default=None,
-                        help="cross-node QP port split: auto (6+2 on world>=32) or six (all 6-port); defaults to COMBINE_QP_PORTS or auto")
+    parser.add_argument("--intra-urma", type=int, choices=(0, 1, 2), default=None,
+                        help="same-node transport: 0=MTE, 1=shared-domain URMA, 2=FullMesh 7x1 (defaults to COMBINE_INTRA_URMA or 0)")
+    parser.add_argument("--qp-ports", choices=("auto", "dual", "split", "six"), default=None,
+                        help="cross-node QP mode: auto (dual 6+2 per core on world>=32), dual, split (worker-level 6+2), or six")
     parser.add_argument("--timeout", type=int, default=180, help="positive integer seconds for this node's launch")
     parser.add_argument("--fp32", action="store_true")
     parser.add_argument("--rms", action="store_true")
@@ -86,13 +86,13 @@ def parse_args(argv=None):
         parser.error("require 0 <= warmup < iterations and 1000 <= clock-align-lead-us <= 9000000")
     if args.intra_urma is None:
         raw_intra = os.environ.get("COMBINE_INTRA_URMA", "0").strip() or "0"
-        if raw_intra not in ("0", "1"):
-            parser.error("COMBINE_INTRA_URMA must be 0 or 1")
+        if raw_intra not in ("0", "1", "2"):
+            parser.error("COMBINE_INTRA_URMA must be 0, 1, or 2")
         args.intra_urma = int(raw_intra)
     if args.qp_ports is None:
         raw_ports = os.environ.get("COMBINE_QP_PORTS", "auto").strip() or "auto"
-        if raw_ports not in ("auto", "six"):
-            parser.error("COMBINE_QP_PORTS must be auto or six")
+        if raw_ports not in ("auto", "dual", "split", "six"):
+            parser.error("COMBINE_QP_PORTS must be auto, dual, split, or six")
         args.qp_ports = raw_ports
     args.build_dir = args.build_dir.expanduser().resolve()
     if args.log_dir is not None:

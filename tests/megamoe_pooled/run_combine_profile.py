@@ -120,14 +120,14 @@ def run_phase(args, root):
     intra_urma = getattr(args, "intra_urma", None)
     if intra_urma is None:
         raw_intra = os.environ.get("COMBINE_INTRA_URMA", "0").strip() or "0"
-        if raw_intra not in ("0", "1"):
-            raise ValueError("COMBINE_INTRA_URMA must be 0 or 1")
+        if raw_intra not in ("0", "1", "2"):
+            raise ValueError("COMBINE_INTRA_URMA must be 0, 1, or 2")
         intra_urma = int(raw_intra)
     qp_ports = getattr(args, "qp_ports", None)
     if qp_ports is None:
         raw_ports = os.environ.get("COMBINE_QP_PORTS", "auto").strip() or "auto"
-        if raw_ports not in ("auto", "six"):
-            raise ValueError("COMBINE_QP_PORTS must be auto or six")
+        if raw_ports not in ("auto", "dual", "split", "six"):
+            raise ValueError("COMBINE_QP_PORTS must be auto, dual, split, or six")
         qp_ports = raw_ports
     timeout = getattr(args, "timeout", 600)
     opts = launcher.parse_args(["--nnodes", str(nnodes), "--node-rank", str(args.node_rank),
@@ -264,10 +264,10 @@ def main():
     run.add_argument("--iterations", type=int)
     run.add_argument("--warmup", type=int)
     run.add_argument("--clock-align", type=int, choices=(0, 1), default=1)
-    run.add_argument("--intra-urma", type=int, choices=(0, 1), default=None,
-                     help="route same-node peers over TileXR URMA (defaults to COMBINE_INTRA_URMA or 0)")
-    run.add_argument("--qp-ports", choices=("auto", "six"), default=None,
-                     help="cross-node QP port split: auto (6+2 on world>=32) or six (all 6-port)")
+    run.add_argument("--intra-urma", type=int, choices=(0, 1, 2), default=None,
+                     help="same-node transport: 0=MTE, 1=shared-domain URMA, 2=FullMesh 7x1")
+    run.add_argument("--qp-ports", choices=("auto", "dual", "split", "six"), default=None,
+                     help="cross-node QP mode: auto (dual 6+2 per core on world>=32), dual, split, or six")
     run.add_argument("--timeout", type=int, default=600)
     run.add_argument("--mode", choices=MODES, default="plain")
     run.add_argument("--port", type=int, default=29930, help="base of five mode ports")

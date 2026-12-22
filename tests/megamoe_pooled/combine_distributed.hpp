@@ -75,14 +75,24 @@ struct Options {
     std::string master_addr = "127.0.0.1", binary, qp_ports = "auto";
     uint32_t world() const { return nnodes * kLocalRanks; }
     uint32_t rank() const { return node_rank * kLocalRanks + local_rank; }
-    bool uses_mixed_ports() const {
-        return qp_ports == "auto" && world() >= 32u && c::groups(aivs).send >= 4u;
+    bool uses_fullmesh() const { return intra_urma == 2u; }
+    bool uses_dual_qp(uint32_t six_qps = 16u, uint32_t two_qps = 16u) const {
+        const uint32_t s = c::groups(aivs).send;
+        if (s + 1u > six_qps || s > two_qps) return false;
+        if (qp_ports == "dual") return true;
+        return qp_ports == "auto" && world() >= 32u && s >= 4u;
     }
-    uint32_t two_port_workers() const {
-        return uses_mixed_ports() ? c::groups(aivs).send / 4u : 0u;
+    bool uses_mixed_ports(uint32_t six_qps = 16u, uint32_t two_qps = 16u) const {
+        if (uses_dual_qp(six_qps, two_qps)) return false;
+        return (qp_ports == "split" || qp_ports == "auto") && world() >= 32u && c::groups(aivs).send >= 4u;
     }
-    uint32_t six_port_workers() const {
-        return c::groups(aivs).send - two_port_workers();
+    uint32_t two_port_workers(uint32_t six_qps = 16u, uint32_t two_qps = 16u) const {
+        if (uses_dual_qp(six_qps, two_qps)) return c::groups(aivs).send;
+        return uses_mixed_ports(six_qps, two_qps) ? c::groups(aivs).send / 4u : 0u;
+    }
+    uint32_t six_port_workers(uint32_t six_qps = 16u, uint32_t two_qps = 16u) const {
+        if (uses_dual_qp(six_qps, two_qps)) return c::groups(aivs).send;
+        return c::groups(aivs).send - two_port_workers(six_qps, two_qps);
     }
     void validate() const {
         require(nnodes >= 1 && nnodes <= p::kMaxRanks / kLocalRanks, "nnodes must be 1..32");
@@ -100,10 +110,30 @@ struct Options {
         require(iterations && timeout && timeout <= UINT32_MAX / 1000u, "invalid iterations/timeout");
         require(warmup < iterations && clock_align <= 1 && lead_us >= 1000 && lead_us <= 9000000,
                 "invalid warmup or clock alignment settings");
-        require(intra_urma <= 1, "invalid intra-urma setting");
-        require(qp_ports == "auto" || qp_ports == "six", "invalid qp-ports setting");
+        require(intra_urma <= 2u, "invalid intra-urma setting");
+        require(intra_urma != 2u || c::groups(aivs).send >= kLocalRanks,
+                "FullMesh 7x1 requires at least 8 Send workers");
+        require(qp_ports == "auto" || qp_ports == "dual" || qp_ports == "split" || qp_ports == "six",
+                "invalid qp-ports setting");
+        require(qp_ports != "dual" || c::groups(aivs).send < 16u,
+                "dual QP mode requires fewer than 16 Send workers");
     }
 };
+
+// Map Send workers [0..senders-1] to 1 six-port QP (entry) + 1 two-port QP
+// (six_port_qps + entry) on TileXR's 32-QP shared domain, keeping S0 abort on
+// six-port QP `senders` so all 2*senders + 1 QPs are strictly disjoint.
+inline uint32_t combine_dual_qp_index(uint32_t entry, uint32_t senders, bool secondary,
+                                      uint32_t six_port_qps, uint32_t total_qps = 32u) {
+    require(entry <= senders && six_port_qps <= total_qps &&
+            senders + 1u <= six_port_qps && senders <= total_qps - six_port_qps,
+            "invalid dual QP mapping parameters");
+    if (entry == senders) {
+        require(!secondary, "abort QP cannot be secondary");
+        return senders;
+    }
+    return secondary ? (six_port_qps + entry) : entry;
+}
 
 // Map Send workers [0..senders-1] and S0 abort (entry == senders) onto
 // TileXR's 32-QP shared domain where [0..six_port_qps-1] are 6-port QPs and

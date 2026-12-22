@@ -247,6 +247,16 @@ class ProfileTests(unittest.TestCase):
         for opt, val in (("--nnodes", "4"), ("--tokens", "1024"), ("--topk", "6"),
                          ("--local-experts", "6"), ("--intra-urma", "1"), ("--qp-ports", "six")):
             self.assertEqual(argv32[argv32.index(opt) + 1], val)
+        # Stage 8: Dual QP + FullMesh 7x1 dry-run (--intra-urma 2 and --qp-ports dual/split)
+        for qp_mode in ("auto", "dual", "split"):
+            res8 = subprocess.run([sys.executable, profile.__file__, "run", "0", "192.0.2.1",
+                                   "--nnodes", "4", "--tokens", "1024", "--topk", "6",
+                                   "--local-experts", "6", "--mode", "plain", "--intra-urma", "2",
+                                   "--qp-ports", qp_mode, "--dry-run"],
+                                  check=True, text=True, capture_output=True)
+            row8 = json.loads(res8.stdout)
+            self.assertEqual(row8["plan"]["intra_urma"], 2)
+            self.assertEqual(row8["plan"]["qp_ports"], qp_mode)
 
     def test_d7_intra_urma_correlates_same_node_peers(self):
         with tempfile.TemporaryDirectory() as tmp:

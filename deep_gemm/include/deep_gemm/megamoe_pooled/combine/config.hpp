@@ -151,8 +151,48 @@ struct UBPlan {
 // Send MTE uses hardware PipeEvent IDs [0, kMaxSendMteStages); IDs 5, 6, 7
 // are reserved for synchronous mte_copy, Queue::flush, and metadata MTE2 loads.
 inline constexpr uint32_t kMaxSendMteStages = 5u;
+inline constexpr uint32_t kRowBatchBlocks = 12u;
+inline constexpr uint32_t kSimtThreads = 64u;
+inline constexpr uint32_t kSimtRowsPerThread = 3u;
+inline constexpr uint32_t kSimtMaxRows = kSimtThreads * kSimtRowsPerThread;
+
+struct PreparedBlock {
+    uint32_t block, slot, begin, end, kind, ub_offset;
+};
+
+struct SimtMteJob {
+    uint64_t src, dst;
+};
+static_assert(sizeof(SimtMteJob) == 16u);
+
+struct alignas(64) SimtBatchHeader {
+    uint64_t z_base, z_bytes;
+    uint64_t self_return_base, return_bytes;
+    uint64_t shared_out_base, shared_out_bytes;
+    uint64_t max_return_id;
+    uint32_t row_bytes, num_ranks, self_rank, max_tokens, num_tokens, num_topk;
+    uint32_t block_count, total_rows, start_head, uniform16;
+    uint32_t slot[kRowBatchBlocks];
+    uint32_t begin[kRowBatchBlocks];
+    uint32_t kind[kRowBatchBlocks];
+    uint32_t ub_offset[kRowBatchBlocks];
+    uint32_t row_prefix[kRowBatchBlocks + 1u];
+    uint32_t bad_flag, urma_count, mte_count, reserved;
+    uint32_t block_urma_end[kRowBatchBlocks];
+};
+static_assert(sizeof(SimtBatchHeader) <= 512u);
+
+inline constexpr uint32_t kSimtHeaderOffset = 0u;
+inline constexpr uint32_t kSimtScratchOffset = 512u;
+inline constexpr uint32_t kSimtMteJobsOffset = 1536u;
+inline constexpr uint32_t kSimtWqeOutOffset = 4608u;
+inline constexpr uint32_t kSimtWorkspaceBytes = kSimtWqeOutOffset + kSimtMaxRows * 64u;
+static_assert(kSimtScratchOffset + (kSimtMaxRows + 8u) * sizeof(uint32_t) <= kSimtMteJobsOffset);
+static_assert(kSimtMteJobsOffset + kSimtMaxRows * sizeof(SimtMteJob) == kSimtWqeOutOffset);
+static_assert(kSimtWorkspaceBytes == 16896u && kSimtWorkspaceBytes % 64u == 0u);
+
 struct SendUBPlan {
-    uint32_t row_bytes, stride, buffer[kMaxSendMteStages], stages, peers, used;
+    uint32_t row_bytes, stride, buffer[kMaxSendMteStages], stages, peers, simt, used;
     bool ok;
 };
 __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) {
@@ -178,6 +218,10 @@ __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) 
     if (peer_bytes && peer_bytes <= UBSizeBytes - used) {
         p.peers = p.used;
         p.used += static_cast<uint32_t>(peer_bytes);
+        if (kSimtWorkspaceBytes <= UBSizeBytes - p.used) {
+            p.simt = p.used;
+            p.used += kSimtWorkspaceBytes;
+        }
     }
     p.ok = true;
     return p;

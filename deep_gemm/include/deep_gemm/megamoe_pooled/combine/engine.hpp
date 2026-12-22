@@ -14,15 +14,10 @@ inline constexpr uint32_t kSingleAivTokensPerStep = 4u;
 inline constexpr uint32_t kPendingBlocks = 64u;
 inline constexpr uint32_t kLookahead = 4u;
 inline constexpr uint32_t kPollEveryBlocks = 4u;
-inline constexpr uint32_t kRowBatchBlocks = 12u;
 inline constexpr uint32_t kFirstWqeBatch = 8u;
 inline constexpr uint32_t kNotifyBurst = 4u;
 enum class DrainReason { window, wait, pressure, abort, tail };
 enum class StopSite { step, segment, ack, free_slot, notify, reduce, finish };
-
-struct PreparedBlock {
-    uint32_t block, slot, begin, end, kind, ub_offset;
-};
 
 struct CombinePushState {
     uint32_t block, next, end, kind;
@@ -442,6 +437,58 @@ struct Engine {
                 if (failed) return interruption();
                 if (count) {
                     io.prepare_rows_batch(batch, count);
+                    if (count >= 2u && !failed) {
+                        if (rows_since_stop >= kFullStopInterval) {
+                            rows_since_stop = 0;
+                            if (io.stopped(StopSite::segment)) return interruption();
+                        } else if (io.local_stopped()) {
+                            return interruption();
+                        }
+                        uint64_t block_goals[kRowBatchBlocks]{};
+                        io.begin_slot();
+                        const bool batched = io.send_prepared_batch(batch, count, block_goals);
+                        io.end_slot();
+                        if (batched) {
+                            if (io.transport_error()) {
+                                fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0,
+                                     io.transport_error());
+                                return interruption();
+                            }
+                            uint32_t total_rows = 0u;
+                            for (uint32_t k = 0; k < count; ++k) {
+                                const auto& item = batch[k];
+                                total_rows += item.end - item.begin;
+                                const uint64_t goal = block_goals[k];
+                                if (goal) first_data_flushed = true;
+                                const uint32_t b = item.block;
+                                if (io.mte.idle() && io.completed(goal)) {
+                                    if (!acknowledge(b)) return interruption();
+                                } else {
+                                    pending[(head + pending_count) % kPendingBlocks] = {goal, b};
+                                    ++pending_count;
+                                }
+                                io.submitted_block(false, pending_count);
+                                ++submitted;
+                                if (b >= high_water) high_water = b + 1u;
+                                if (b == next_block) ++next_block;
+                            }
+                            rows_since_stop += total_rows;
+                            const bool window = needs_window_drain();
+                            if (pending_count && (!window || submitted % kPollEveryBlocks == 0u)) {
+                                if (window && !io.mte.idle()) io.drain_mte(DrainReason::window);
+                                io.poll_data();
+                                if (io.transport_error()) {
+                                    fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0,
+                                         io.transport_error());
+                                    return interruption();
+                                }
+                                if (window && !retire()) return interruption();
+                            }
+                            i += count;
+                            probe_offset = 1u;
+                            continue;
+                        }
+                    }
                     for (uint32_t k = 0; k < count; ++k) {
                         const auto& item = batch[k];
                         io.begin_slot();

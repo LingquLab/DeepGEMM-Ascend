@@ -246,6 +246,19 @@ struct Observer : c::DeviceIO<Out, RMS> {
         send_rows += posted;
         return posted;
     }
+    __aicore__ bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
+                                        uint64_t* block_goals) {
+        if (!sending) { mark(first_send, p::DeviceMemOps::now_cycle()); sending = true; }
+        uint32_t total_rows = 0u, urma_count = 0u, mte_count = 0u;
+        uint64_t vf_start = 0u, vf_end = 0u;
+        if (!Base::run_simt_prepare_batch(batch, count, total_rows, urma_count, mte_count,
+                                          block_goals, vf_start, vf_end))
+            return false;
+        send_rows += total_rows;
+        if (urma_count) Base::flush_simt_urma(urma_count, vf_start, vf_end);
+        if (mte_count) Base::submit_simt_mte(mte_count);
+        return true;
+    }
     __aicore__ void start_reduce() {
         if (!reducing) { mark(first_reduce, p::DeviceMemOps::now_cycle()); reducing = true; }
     }
@@ -422,6 +435,38 @@ struct Observer : c::DeviceIO<Out, RMS> {
             diagnostics[goal ? urma_send_ticks : mte_send_ticks] += elapsed;
         }
         return result;
+    }
+    __aicore__ bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
+                                        uint64_t* block_goals) {
+        const auto start = now();
+        if (!sent) { mark(first_send, start); sent = true; }
+        if (Base::data.staged) flush_data(1u);
+        uint32_t total_rows = 0u, urma_count = 0u, mte_count = 0u;
+        uint64_t vf_start = 0u, vf_end = 0u;
+        if (!Base::run_simt_prepare_batch(batch, count, total_rows, urma_count, mte_count,
+                                          block_goals, vf_start, vf_end))
+            return false;
+        send_rows += total_rows;
+        if (urma_count) {
+            auto* wqe_out = Base::simt_wqe_out();
+            for (uint32_t off = 0u; off < urma_count; off += c::kWqeBatch) {
+                const uint32_t n = (urma_count - off) < c::kWqeBatch ? (urma_count - off) : c::kWqeBatch;
+                const uint32_t before = Base::data.committed;
+                Base::data.flush_external(wqe_out + off * c::Queue::kWqeBytes, n);
+                record_commit(before);
+            }
+        }
+        const auto after_urma = now();
+        const auto urma_elapsed = after_urma - start;
+        send_ticks += urma_elapsed;
+        diagnostics[urma_send_ticks] += urma_elapsed;
+        if (mte_count) {
+            Base::submit_simt_mte(mte_count);
+            const auto mte_elapsed = now() - after_urma;
+            send_ticks += mte_elapsed;
+            diagnostics[mte_send_ticks] += mte_elapsed;
+        }
+        return true;
     }
     __aicore__ void count_polls(bool inner, uint32_t budget = c::kCqPollBudget) {
         const auto before = Base::data.cq_tail;

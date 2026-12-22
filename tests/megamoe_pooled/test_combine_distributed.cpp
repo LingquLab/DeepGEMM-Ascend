@@ -331,13 +331,13 @@ void test_d7() {
     row32.ticks[trace::initialized] = 5; row32.ticks[trace::first_send] = 6;
     row32.ticks[trace::data_done] = 200; d32.all_data_done = 201; row32.ticks[trace::notify_done] = 250;
     d32.ready_sent[0] = 202;
-    d32.batches = 10;
-    for (uint32_t i = 0; i < 9; ++i) {
+    d32.batches = 19;
+    for (uint32_t i = 0; i < 18; ++i) {
         const uint64_t t0 = 10 + i * 10;
-        d32.batch[i] = {64, 0, t0, t0 + 1, t0 + 2, t0 + 3, t0 + 4, t0 + 5, t0 + 6, 0, t0 + 7, 64};
+        d32.batch[i] = {32, 0, t0, t0 + 1, t0 + 2, t0 + 3, t0 + 4, t0 + 5, t0 + 6, 0, t0 + 7, 32};
     }
-    d32.batch[9] = {3, (1ull << 8) | (1ull << 16) | (1ull << 24), 210, 211, 212, 213, 214, 215, 216, 0, 217, 3};
-    t::require(trace::valid_timeline(row32, 32, 8, 576, false), "D7 EP32 10-batch sender (WQE64)");
+    d32.batch[18] = {3, (1ull << 8) | (1ull << 16) | (1ull << 24), 210, 211, 212, 213, 214, 215, 216, 0, 217, 3};
+    t::require(trace::valid_timeline(row32, 32, 8, 576, false), "D7 EP32 19-batch sender (WQE32)");
     // Stage 3B: with intra_urma=true, same-node non-self peers also use URMA Ready.
     // On rank 0, worker 1 owns peers {1, 9, 17, 25} (all non-self -> all URMA Ready).
     trace::Output row32_intra{};
@@ -345,15 +345,15 @@ void test_d7() {
     auto& di = row32_intra.timeline;
     row32_intra.ticks[trace::entry] = 1; di.config_loaded = 2; di.io_built = 3; di.peers_done = 4;
     row32_intra.ticks[trace::initialized] = 5; row32_intra.ticks[trace::first_send] = 6;
-    row32_intra.ticks[trace::data_done] = 200; di.all_data_done = 201; row32_intra.ticks[trace::notify_done] = 250;
-    di.batches = 13;
-    for (uint32_t i = 0; i < 11; ++i) {
+    row32_intra.ticks[trace::data_done] = 300; di.all_data_done = 301; row32_intra.ticks[trace::notify_done] = 350;
+    di.batches = 25;
+    for (uint32_t i = 0; i < 23; ++i) {
         const uint64_t t0 = 10 + i * 10;
-        di.batch[i] = {64, 0, t0, t0 + 1, t0 + 2, t0 + 3, t0 + 4, t0 + 5, t0 + 6, 0, t0 + 7, 64};
+        di.batch[i] = {32, 0, t0, t0 + 1, t0 + 2, t0 + 3, t0 + 4, t0 + 5, t0 + 6, 0, t0 + 7, 32};
     }
-    di.batch[11] = {40, 0, 120, 121, 122, 123, 124, 125, 126, 0, 127, 40};
-    di.batch[12] = {4, (1ull << 1) | (1ull << 9) | (1ull << 17) | (1ull << 25),
-                    210, 211, 212, 213, 214, 215, 216, 0, 217, 4};
+    di.batch[23] = {8, 0, 240, 241, 242, 243, 244, 245, 246, 0, 247, 8};
+    di.batch[24] = {4, (1ull << 1) | (1ull << 9) | (1ull << 17) | (1ull << 25),
+                    310, 311, 312, 313, 314, 315, 316, 0, 317, 4};
     t::require(trace::valid_timeline(row32_intra, 32, 8, 744, false, true), "D7 EP32 intra-URMA sender");
     t::require(!trace::valid_timeline(row32_intra, 32, 8, 744, false, false), "D7 intra-URMA rejected when disabled");
 }

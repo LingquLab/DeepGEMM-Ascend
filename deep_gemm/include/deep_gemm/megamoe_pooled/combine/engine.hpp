@@ -375,17 +375,18 @@ struct Engine {
         if (b >= high_water) high_water = b + 1u;
         if (b == next_block) ++next_block;
         task.active = false;
-        // Inspect only committed data when ring reuse or pending overflow
-        // requires periodic slot retirement. When DEnd fixes total_blocks <=
-        // slots and <= kPendingBlocks, stream continuously until DrainReason::tail.
-        if (pending_count && needs_window_drain() && submitted % kPollEveryBlocks == 0u) {
-            if (!io.mte.idle()) io.drain_mte(DrainReason::window);
+        // Reclaim completed CQEs periodically without stalling MTE when no
+        // slot reuse is needed. Full MTE window drain + retire runs only when
+        // ring reuse or pending overflow requires advancing BlockFree.
+        if (pending_count && submitted % kPollEveryBlocks == 0u) {
+            const bool window = needs_window_drain();
+            if (window && !io.mte.idle()) io.drain_mte(DrainReason::window);
             io.poll_data();
             if (io.transport_error()) {
                 fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
                 return false;
             }
-            return retire();
+            return window ? retire() : true;
         }
         return true;
     }
@@ -425,6 +426,10 @@ struct Engine {
                     const uint32_t to_window = kPollEveryBlocks - (submitted % kPollEveryBlocks);
                     if (to_window < budget) budget = to_window;
                 }
+                // Keep block 0 (and block 1 if still awaiting ramp-up) single-probed
+                // so the first kFirstWqeBatch doorbell fires immediately without
+                // waiting to probe/copy a full 12-block batch.
+                if (!first_data_flushed && submitted < 2u && budget > 1u) budget = 1u;
                 PreparedBlock batch[kRowBatchBlocks];
                 const uint32_t count = probe_batch(slots, limit, budget, batch);
                 if (failed) return interruption();

@@ -603,11 +603,11 @@ static void test_partition_and_capacity() {
             }
             for (uint32_t t = 0; t < tokens; ++t) REQUIRE(seen[t] == 1u);
         }
-    // On EP32 BS1024 16-AIV: 8 dedicated reducers take ~70% (~89-90 tokens),
-    // 7 collaborative Send workers (S1..S7) take ~30% (~44-45 contiguous tokens),
+    // On EP32 BS1024 16-AIV: 8 dedicated reducers take ~63% (80-81 tokens),
+    // 7 collaborative Send workers (S1..S7) take ~37% (53-54 contiguous tokens),
     // and S0 takes 0 tokens.
     REQUIRE(c::reduce_workers(16u) == 15u && c::reduce_range(0u, 16u, 1024u).count() == 0u);
-    REQUIRE(c::reduce_range(8u, 16u, 1024u).count() == 90u && c::reduce_range(1u, 16u, 1024u).count() == 45u);
+    REQUIRE(c::reduce_range(8u, 16u, 1024u).count() == 81u && c::reduce_range(1u, 16u, 1024u).count() == 54u);
     REQUIRE(c::reduce_range(1u, 16u, 1024u).stride == 1u);
     ShapeConfig s{1, 0, 1, 2, 1, 1, 32, 5120, 2304, 1, 0};
     const auto ub = c::ub_plan(s, true, true);
@@ -617,7 +617,7 @@ static void test_partition_and_capacity() {
     const auto send_ub = c::send_ub_plan(5120);
     REQUIRE(send_ub.ok && send_ub.row_bytes == 10240u && send_ub.stride == 10240u);
     constexpr uint32_t start = c::kScratchBytes;
-    REQUIRE(c::kWqeBatch == 64u && start == 12288u);
+    REQUIRE(c::kWqeBatch == 32u && start == 8192u);
     REQUIRE(c::kQueueBytes * 2u <= c::kCopyOffset && c::kCopyOffset + 4096u == start);
     REQUIRE(send_ub.stages == c::kMaxSendMteStages && send_ub.stages == 5u);
     for (uint32_t st = 0; st < send_ub.stages; ++st)
@@ -987,12 +987,14 @@ static void test_mte_windows() {
         world.finish(); world.verify();
         REQUIRE(io.writes == 13);
         if (mode == 0) {
-            // Stage 3A: when DEnd fixes total_blocks <= slots <= kPendingBlocks,
-            // no mid-stream window drain is needed; stream straight to tail and
-            // amortize prepare_rows into ceil(13 / kRowBatchBlocks) = 2 batches.
+            // Stage 3A-fix: when DEnd fixes total_blocks <= slots <= kPendingBlocks,
+            // no mid-stream window MTE drain occurs (only lightweight poll_data()
+            // every kPollEveryBlocks); blocks 0..1 stay single-probed until ramp-up,
+            // then blocks 2..12 batch together (3 row batches total).
             REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::window)] == 0u);
             REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::tail)] == 1u);
-            REQUIRE(io.row_batches == 2u);
+            REQUIRE(io.data_polls == 13u / c::kPollEveryBlocks);
+            REQUIRE(io.row_batches == 3u);
         }
         if (mode == 4) {
             // When total_blocks > slots (ring reuse), periodic window drains

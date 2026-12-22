@@ -13,7 +13,7 @@ namespace deep_gemm::megamoe_pooled::combine {
 #ifndef DEEP_GEMM_COMBINE_SLICE_CHANNELS
 #define DEEP_GEMM_COMBINE_SLICE_CHANNELS 0
 #endif
-inline constexpr uint32_t kWqeBatch = 64u;
+inline constexpr uint32_t kWqeBatch = 32u;
 inline constexpr uint32_t kQueueBytes = kWqeBatch * 64u;
 inline constexpr uint32_t kCopyOffset = 2u * kQueueBytes;
 inline constexpr uint32_t kScratchBytes = kCopyOffset + 4096u;
@@ -57,13 +57,13 @@ struct ReduceRange {
     }
 };
 
-// Collaborative Reduce (Stage 2-fix): S0 (id == 0 when n > 1) stays dedicated
-// to Send/Finish coordination so advance_finish() never waits on Reduce.
-// Dedicated Reduce workers [g.send, n) own slots [0, g.reduce) and take ~2x
-// weight (strided over [0, split)) with pre-planning while waiting for
-// RankReady. Non-S0 Send workers [1, g.send) own slots [g.reduce, n - 1) and
-// take contiguous slices of [split, num_tokens) so their expect_mask and
-// return_map metadata can be batch-loaded into UB before pipelined Reduce.
+// Collaborative Reduce (Stage 2-fix / 3A-fix): S0 (id == 0 when n > 1) stays
+// dedicated to Send/Finish coordination so advance_finish() never waits on
+// Reduce. Dedicated Reduce workers [g.send, n) own slots [0, g.reduce) and
+// take 3:2 weight vs non-S0 Send workers [1, g.send) (~63:37 on 8+7) so both
+// groups finish together despite the Send workers' ~20 us entry lag. Non-S0
+// Send workers take contiguous slices of [split, num_tokens) so their
+// expect_mask and return_map metadata can be batch-loaded into UB.
 __aicore__ inline uint32_t reduce_workers(uint32_t n) { return n <= 1u ? 1u : n - 1u; }
 __aicore__ inline uint32_t reduce_slot(uint32_t id, uint32_t n) {
     if (n <= 1u) return 0u;
@@ -77,8 +77,8 @@ __aicore__ inline ReduceRange reduce_range(uint32_t id, uint32_t n, uint32_t num
     if (id == 0u) return {num_tokens, num_tokens, 1u};
     const auto g = groups(n);
     const uint32_t collab = g.send - 1u;
-    const uint32_t weight_ded = 2u * g.reduce;
-    const uint32_t weight_all = weight_ded + collab;
+    const uint32_t weight_ded = 3u * g.reduce;
+    const uint32_t weight_all = weight_ded + 2u * collab;
     const uint32_t split = (!collab || num_tokens <= g.reduce) ? num_tokens :
         static_cast<uint32_t>((uint64_t{num_tokens} * weight_ded + (weight_all - 1u)) / weight_all);
     if (id >= g.send) {

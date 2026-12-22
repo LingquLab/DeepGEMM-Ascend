@@ -1185,6 +1185,8 @@ struct DeviceIO {
     uint32_t task_count = 0u, task_cursor = 0u, next_ring_slot = 0u;
     uint64_t task_generation = 0u;
     bool local_done = false, offered_any_flag = false;
+    uint32_t prechecked_reg_mask = 0u, preloaded_queues = 0u;
+    bool single_qp_ready = false;
 
     template <typename T>
     __aicore__ __ubuf__ T* ub_at(uint32_t off) const {
@@ -1725,6 +1727,69 @@ struct DeviceIO {
         uint64_t peer_active_off[kMaxRanks];  // remote_active_offset (URMA) or remote_active_base (MTE)
     };
 
+    // Overlap DispatchQueue::bind() + registered_source() GM loads on PIPE_S behind scan_tiles()
+    // running asynchronously on PIPE_V (zero dependency on route counts or scan_tiles UB).
+    __aicore__ void prefetch_bind_fast_wqe_queues() {
+#if DG_DISPATCH_HAS_TILEXR_UDMA
+        const uint32_t R = run.shape.num_ranks;
+        const uint32_t r = run.shape.rank;
+        const uint32_t L = run.shape.local_experts();
+        if (!peer_table_ready || R <= 1u || L == 0u || L > kFastWqeMaxLocalExperts ||
+            !is_tilexr_fast_wqe_enabled(run)) {
+            return;
+        }
+        const uint32_t tokens = run.shape.num_tokens;
+        const uint32_t H = run.shape.hidden;
+        const uint64_t x_total = static_cast<uint64_t>(tokens) * H;
+        const uint64_t sf_total = static_cast<uint64_t>(tokens) * sf1_row_bytes(H);
+        auto* ub_peers = ub_at<const UbPeerInfo>(kUbPeerTableOff);
+        bool all_ok = true;
+        bool saw_qp = false;
+        for (uint32_t step = 0u; step + 1u < R; ++step) {
+            const uint32_t peer = (r + 1u + step) % R;
+            const uint32_t pf = ub_peers[peer].flags;
+            if ((pf & kPeerFlagOwned) == 0u || (pf & kPeerFlagPushPayload) == 0u ||
+                (pf & kPeerFlagUsesQp) == 0u) {
+                continue;
+            }
+            const auto* ch = channel_for_peer(peer);
+            if (ch == nullptr) { all_ok = false; break; }
+            const int32_t qi = select_data_queue_index(*ch);
+            if (qi < 0 || !data_qs[qi].has_fast_cache) { all_ok = false; break; }
+            if (!(prechecked_reg_mask & (1u << qi))) {
+                if (tokens &&
+                    (!registered_source(*ch, run.input_x, x_total) ||
+                     !registered_source(*ch, run.input_x_sf, sf_total))) {
+                    all_ok = false;
+                    break;
+                }
+                if (batch_metadata(run) && data_qs[qi].sq_depth() < kBatchMinBbs + 2u) {
+                    all_ok = false;
+                    break;
+                }
+                prechecked_reg_mask |= (1u << qi);
+            }
+            saw_qp = true;
+        }
+        single_qp_ready = all_ok && saw_qp && (num_data_qs == 1u);
+#endif
+    }
+
+    // Overlap 2 KB MTE2 peer_cache load into persistent kUbFastWqePeerCacheOff behind vf_route_counts<true>.
+    __aicore__ void prefetch_fast_wqe_peer_cache() {
+#if DG_DISPATCH_HAS_TILEXR_UDMA
+        const uint32_t R = run.shape.num_ranks;
+        if (num_data_qs == 0u || num_data_qs * R > kMaxRanks) return;
+        auto* ub_cache_base = ub_at<DispatchTileXRPeerCacheEntry>(kUbFastWqePeerCacheOff);
+        for (uint32_t qi = 0u; qi < num_data_qs; ++qi) {
+            if (data_qs[qi].has_fast_cache && !(preloaded_queues & (1u << qi))) {
+                data_qs[qi].load_peer_cache_to_ub(ub_cache_base + qi * R, R);
+                preloaded_queues |= (1u << qi);
+            }
+        }
+#endif
+    }
+
     __aicore__ bool init_fast_wqe_send(const DispatchPrivateLayout& l, FastWqeSendState& st) {
         const uint32_t R = run.shape.num_ranks;
         const uint32_t r = run.shape.rank;
@@ -1743,7 +1808,8 @@ struct DeviceIO {
 
         uint32_t count = 0u;
         bool any_urma = false;
-        uint32_t reg_checked_mask = 0u;
+        uint32_t reg_checked_mask = prechecked_reg_mask;
+        st.cached_queues = preloaded_queues;
         for (uint32_t step = 0u; step + 1u < R; ++step) {
             const uint32_t peer = (r + 1u + step) % R;
             const uint32_t pf = ub_peers[peer].flags;
@@ -1767,23 +1833,29 @@ struct DeviceIO {
 #if !DG_DISPATCH_HAS_TILEXR_UDMA
                 return false;
 #else
-                if (!is_tilexr_fast_wqe_enabled(run)) return false;
-                const auto* ch = channel_for_peer(peer);
-                if (ch == nullptr) return false;
-                const int32_t qi = select_data_queue_index(*ch);
-                if (qi < 0 || !data_qs[qi].has_fast_cache) return false;
-                if (!(reg_checked_mask & (1u << qi))) {
-                    if (run.shape.num_tokens &&
-                        (!registered_source(*ch, run.input_x, x_total) ||
-                         !registered_source(*ch, run.input_x_sf, sf_total))) {
-                        return false;
+                if (single_qp_ready) {
+                    q_idx = 0u;
+                    active_off = ub_peers[peer].remote_active_offset;
+                    any_urma = true;
+                } else {
+                    if (!is_tilexr_fast_wqe_enabled(run)) return false;
+                    const auto* ch = channel_for_peer(peer);
+                    if (ch == nullptr) return false;
+                    const int32_t qi = select_data_queue_index(*ch);
+                    if (qi < 0 || !data_qs[qi].has_fast_cache) return false;
+                    if (!(reg_checked_mask & (1u << qi))) {
+                        if (run.shape.num_tokens &&
+                            (!registered_source(*ch, run.input_x, x_total) ||
+                             !registered_source(*ch, run.input_x_sf, sf_total))) {
+                            return false;
+                        }
+                        if (batch_metadata(run) && data_qs[qi].sq_depth() < kBatchMinBbs + 2u) return false;
+                        reg_checked_mask |= (1u << qi);
                     }
-                    if (batch_metadata(run) && data_qs[qi].sq_depth() < kBatchMinBbs + 2u) return false;
-                    reg_checked_mask |= (1u << qi);
+                    q_idx = static_cast<uint32_t>(qi);
+                    active_off = ub_peers[peer].remote_active_offset;
+                    any_urma = true;
                 }
-                q_idx = static_cast<uint32_t>(qi);
-                active_off = ub_peers[peer].remote_active_offset;
-                any_urma = true;
 #endif
             } else {
                 active_off = ub_peers[peer].remote_active_base;
@@ -2218,12 +2290,16 @@ struct DeviceIO {
                 case 32u: scan_tiles<32u>(l, t_begin, t_end); break;
                 default: scan_tiles<0u>(l, t_begin, t_end); break;
             }
+            // Overlap TileXR QP bind() & registered_source() GM loads on PIPE_S behind scan_tiles() on PIPE_V.
+            prefetch_bind_fast_wqe_queues();
             // Publish self rows and mappings before their Count and per-worker tag.
             pipe_fence<PIPE_V, PIPE_S>(5u);
             DeviceMemOps::barrier_ddr();
             asc_vf_call<vf_route_counts<true>>(dim3(kDispatchSimtMetaThreads, 1, 1),
                 ub_peers, ub_own, ub_cnt, ub_err, ub_send_pref, R, L, r, local_id, pool_size, inbox_cnt_r_off, epoch,
                 worker_tasks(l, local_id));
+            // Overlap 2 KB MTE2 peer_cache prefetch behind vf_route_counts<true> on PIPE_V.
+            prefetch_fast_wqe_peer_cache();
             for (uint32_t ri = 0u; ri < kAsyncCopyRingDepth; ++ri) {
                 DeviceMemOps::store32(ring_rem_ptr(l, local_id, ri), 0u);
             }

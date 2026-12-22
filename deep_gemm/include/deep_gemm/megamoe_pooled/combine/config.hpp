@@ -20,6 +20,7 @@ inline constexpr uint32_t kScratchBytes = kCopyOffset + 4096u;
 // Dedicated Send AIVs use only the first 32 B of the synchronous copy
 // scratch for control. Single-AIV synchronous payloads need all 4096 B.
 inline constexpr uint32_t kRowCacheOffset = kCopyOffset + 128u;
+inline constexpr uint32_t kRowCacheBytes = kScratchBytes - kRowCacheOffset;
 static_assert(kRowCacheOffset + kRowSlotBytes <= kScratchBytes);
 
 // R3: dedicated Reduce workers can reuse the Send row area after the
@@ -47,6 +48,48 @@ __aicore__ inline Groups groups(uint32_t n) {
     const uint32_t s = DEEP_GEMM_COMBINE_SEND_WORKERS != 0 ?
         DEEP_GEMM_COMBINE_SEND_WORKERS : n / 2u;
     return s > 0u && s < n ? Groups{s, n - s} : Groups{};
+}
+
+struct ReduceRange {
+    uint32_t begin, end, stride;
+    __aicore__ uint32_t count() const {
+        return begin < end ? 1u + (end - 1u - begin) / stride : 0u;
+    }
+};
+
+// Collaborative Reduce (Stage 2-fix / 3A-fix): S0 (id == 0 when n > 1) stays
+// dedicated to Send/Finish coordination so advance_finish() never waits on
+// Reduce. Dedicated Reduce workers [g.send, n) own slots [0, g.reduce) and
+// take 3:2 weight vs non-S0 Send workers [1, g.send) (~63:37 on 8+7) so both
+// groups finish together despite the Send workers' ~20 us entry lag. Non-S0
+// Send workers take contiguous slices of [split, num_tokens) so their
+// expect_mask and return_map metadata can be batch-loaded into UB.
+__aicore__ inline uint32_t reduce_workers(uint32_t n) { return n <= 1u ? 1u : n - 1u; }
+__aicore__ inline uint32_t reduce_slot(uint32_t id, uint32_t n) {
+    if (n <= 1u) return 0u;
+    if (id == 0u) return kNone;
+    const auto g = groups(n);
+    return id >= g.send ? id - g.send : g.reduce + (id - 1u);
+}
+__aicore__ inline ReduceRange reduce_range(uint32_t id, uint32_t n, uint32_t num_tokens) {
+    if (!num_tokens) return {0u, 0u, 1u};
+    if (n <= 1u) return {0u, num_tokens, 1u};
+    if (id == 0u) return {num_tokens, num_tokens, 1u};
+    const auto g = groups(n);
+    const uint32_t collab = g.send - 1u;
+    const uint32_t weight_ded = 3u * g.reduce;
+    const uint32_t weight_all = weight_ded + 2u * collab;
+    const uint32_t split = (!collab || num_tokens <= g.reduce) ? num_tokens :
+        static_cast<uint32_t>((uint64_t{num_tokens} * weight_ded + (weight_all - 1u)) / weight_all);
+    if (id >= g.send) {
+        const uint32_t slot = id - g.send;
+        return {slot, split, g.reduce};
+    }
+    const uint32_t rem = num_tokens - split;
+    const uint32_t c_id = id - 1u;
+    const uint32_t q = rem / collab, r = rem % collab;
+    const uint32_t begin = split + c_id * q + (c_id < r ? c_id : r);
+    return {begin, begin + q + (c_id < r ? 1u : 0u), 1u};
 }
 
 struct Segment { uint32_t begin, end; };
@@ -86,7 +129,7 @@ __aicore__ inline PrivateLayout private_layout(uint32_t slots, uint32_t workers,
     p.data_done = uint64_t{slots} * g.send;
     p.notify_done = p.data_done + g.send;
     p.reduce_done = p.notify_done + g.send;
-    p.errors = p.reduce_done + g.reduce;
+    p.errors = p.reduce_done + reduce_workers(workers);
     p.tasks = (p.errors + workers) * kSignalStrideBytes;
     uint64_t bytes = 0;
     if (!checked_mul_u64(uint64_t{slots} * g.send, sizeof(SlotTask), bytes) ||
@@ -104,8 +147,11 @@ struct UBPlan {
     bool ok;
 };
 
+// Send MTE uses hardware PipeEvent IDs [0, kMaxSendMteStages); IDs 5, 6, 7
+// are reserved for synchronous mte_copy, Queue::flush, and metadata MTE2 loads.
+inline constexpr uint32_t kMaxSendMteStages = 5u;
 struct SendUBPlan {
-    uint32_t row_bytes, stride, buffer[3], stages, peers, used;
+    uint32_t row_bytes, stride, buffer[kMaxSendMteStages], stages, peers, used;
     bool ok;
 };
 __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) {
@@ -120,14 +166,15 @@ __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) 
     p.buffer[0] = kScratchBytes;
     p.buffer[1] = kScratchBytes + p.stride;
     p.stages = 2u;
-    if (stride <= UBSizeBytes - used) {
-        p.buffer[2] = static_cast<uint32_t>(used);
-        p.stages = 3u;
+    const uint64_t peer_bytes = (ranks > 1u && ranks <= kMaxRanks) ? uint64_t{ranks} * sizeof(CachedPeer) : 0u;
+    const uint64_t reserve = peer_bytes && peer_bytes <= UBSizeBytes - used ? peer_bytes : 0u;
+    while (p.stages < kMaxSendMteStages && stride <= UBSizeBytes - used - reserve) {
+        p.buffer[p.stages] = static_cast<uint32_t>(used);
+        ++p.stages;
         used += stride;
     }
     p.used = static_cast<uint32_t>(used);
-    const uint64_t peer_bytes = uint64_t{ranks} * sizeof(CachedPeer);
-    if (ranks > 1u && ranks <= kMaxRanks && peer_bytes <= UBSizeBytes - used) {
+    if (peer_bytes && peer_bytes <= UBSizeBytes - used) {
         p.peers = p.used;
         p.used += static_cast<uint32_t>(peer_bytes);
     }

@@ -1,0 +1,399 @@
+{
+  "schema_version": "1.0",
+  "date": "2026-12-22",
+  "cluster": {
+    "hardware": "4 nodes x 8 Ascend950DT (32P, superpod affinity)",
+    "cann_version": "9.2.2",
+    "tilexr_sdk": "tilexr-sdk-2018be38c187"
+  },
+  "workload": {
+    "implementation": "pooled-combine-i5",
+    "nnodes": 4,
+    "world_size": 32,
+    "tokens_per_rank": 1024,
+    "topk": 6,
+    "hidden": 5120,
+    "local_experts": 6,
+    "global_experts": 192,
+    "routed_blocks_per_rank": 48,
+    "shared_experts": 0,
+    "dtype": "bf16",
+    "rms_norm": false,
+    "aivs": 16,
+    "send_workers": 8,
+    "reduce_workers_dedicated": 8,
+    "slice_channels": 0,
+    "clock_align_mode": "each",
+    "d7_msprof_metrics": "--ai-core=on --aic-metrics=PipeUtilization"
+  },
+  "build": {
+    "task_id": "ep32-build-stage23",
+    "iteration": 1,
+    "event_id": "green-77cff43d17fd469e806cb1ce9aeaf782",
+    "cache_refresh_rc": 0,
+    "note": "36481b5 touches only tests/megamoe_pooled/* relative to a5388b2 (device binary identical); Stage 3A (--intra-urma 0) and Stage 3B (--intra-urma 1) reuse the exact same built binary.",
+    "artifacts": {
+      "s2fix_cdc8cc8": {
+        "commit": "cdc8cc86c16a973fcfc1893f6e08ef55d54e3559",
+        "plain": {
+          "combine.o": "8a937227e613b3c2de2cd64d55be35bcc422df84b485d199740021f8771decb6",
+          "combine_distributed_host": "8c4ff19712b8150294f057e7dd76e5ffefcd22ab6b397156ef71de41b22cb2de"
+        },
+        "d7": {
+          "combine.o": "9700806bdba6a551b8fb2b90e3d07a8647b1cf971cfa910b49a4dd0c12d15de1",
+          "combine_distributed_host": "63aa78661e200ec36efff5b2af4ebf48192fa8f474602db50eccc2a2b44ce19d"
+        }
+      },
+      "s3_36481b5": {
+        "commit": "36481b54c89ea8d89e87a6071bb81a8a3806dcf3",
+        "device_equivalent_commit": "a5388b2e57c7109474da859ffe7788e21fdd2664",
+        "plain": {
+          "combine.o": "2822eb70ce38813b13f475f04cec92d7791354ff2e5a148528d1d9f7eb9f1676",
+          "combine_distributed_host": "76e13f95dea0159d3da3d9aeb805c80aa9171f5e42ee956e5a0b454a323998b1"
+        },
+        "d7": {
+          "combine.o": "54faafc18ec10131c1adbb7d998ff75b1e346e8206854333aeaaaee2d44a7bcf",
+          "combine_distributed_host": "a6f8ed6147857691cb1ffd2834a5425f0694eb359fae9ddd73d23435628cc182"
+        }
+      }
+    }
+  },
+  "runs": {
+    "s2fix_cdc8cc8": {
+      "label": "Stage 2-fix: collaborative Reduce fix",
+      "commit": "cdc8cc86c16a973fcfc1893f6e08ef55d54e3559",
+      "intra_urma": 0,
+      "task_id": "ep32-run-s2fix",
+      "iteration": 2,
+      "event_id": "green-45f581ab24d94dfba853fcddef0d1208",
+      "discarded_attempts": [
+        {
+          "iteration": 1,
+          "event_id": "green-890df21cc27b4ce48b7aacf67e3bb3a6",
+          "reason": "occupancy monitor rejected plain run (foreign_pid_count=24 during external job)"
+        }
+      ],
+      "occupancy_valid": true,
+      "plain": {
+        "samples": 20,
+        "epoch_maxima_us": [
+          494.622, 492.145, 511.282, 486.944, 510.289,
+          513.242, 505.982, 510.545, 506.444, 518.135,
+          523.858, 494.229, 501.191, 504.029, 502.646,
+          487.788, 516.527, 512.599, 511.896, 516.374
+        ],
+        "min_us": 486.944,
+        "p50_us": 508.3665,
+        "mean_us": 506.03835,
+        "p95_us": 518.135,
+        "max_us": 523.858,
+        "stddev_us": 10.187063753972483,
+        "first_us": 709.79,
+        "setup_host_us": 696.206,
+        "setup_device_us": 56.022
+      },
+      "d7": {
+        "samples": 10,
+        "epoch_maxima_us": [
+          485.929, 489.212, 485.677, 487.067, 486.947,
+          485.178, 484.717, 485.276, 485.662, 485.178
+        ],
+        "min_us": 484.717,
+        "p50_us": 485.6695,
+        "mean_us": 486.0843,
+        "p95_us": 489.212,
+        "max_us": 489.212,
+        "stddev_us": 1.2659551374357623,
+        "first_us": 679.734,
+        "setup_host_us": 1297.843,
+        "setup_device_us": 56.808,
+        "remote_sample_count": 61440,
+        "key_intervals_us": {
+          "send.init": {"p50": 6.947, "p95": 7.336},
+          "send.peers": {"p50": 2.019, "p95": 2.352},
+          "send.entry_to_first_wqe": {"p50": 17.283, "p95": 18.576},
+          "send.entry_to_first_db": {"p50": 19.409, "p95": 21.442},
+          "send.entry_to_last_db": {"p50": 334.2325, "p95": 356.08},
+          "send.entry_to_first_cqe": {"p50": 40.6475, "p95": 42.601},
+          "send.entry_to_last_cqe": {"p50": 362.8275, "p95": 370.361},
+          "send.first_wqe_to_db": {"p50": 2.133, "p95": 3.262},
+          "send.db_span": {"p50": 314.3045, "mean": 315.7345, "p95": 337.043},
+          "send.last_db_to_cqe": {"p50": 29.1395, "p95": 36.932},
+          "send.last_cqe_to_data_done": {"p50": 7.935, "p95": 8.53},
+          "send.data": {"p50": 363.194, "mean": 363.523, "p95": 370.737},
+          "data0.db_to_poll": {"p50": 20.8415, "p95": 22.537},
+          "data0.db_to_cqe": {"p50": 21.189, "p95": 22.868},
+          "data1.db_to_cqe": {"p50": 54.623, "p95": 60.841},
+          "send.gather": {"p50": 6.141, "mean": 6.7041, "p95": 12.993},
+          "send.gather_to_ready_db": {"p50": 3.782, "p95": 4.02},
+          "send.notify": {"p50": 17.2635, "p95": 21.276},
+          "reduce.ready_spread": {"p50": 14.6445, "p95": 18.959},
+          "reduce.local_last_db_to_all_ready": {"p50": 55.957, "p95": 61.934},
+          "remote.ready_db_to_all_ready": {"p50": 13.052, "p95": 19.294},
+          "reduce.ready_to_done": {"p50": 76.935, "mean": 77.011, "p95": 78.742},
+          "reduce.collab_ready_to_done": {"p50": 58.378, "mean": 58.5341, "p95": 63.578},
+          "reduce.all_ready_to_done": {"p50": 78.167, "mean": 78.3707, "p95": 80.312},
+          "reduce.active_per_token": {"p50": 0.8277, "p95": 0.8469}
+        },
+        "pipe_utilization": {
+          "rank0": {
+            "rows": 10,
+            "pipe_median": {
+              "task duration(us)": 482.264,
+              "aiv_time(us)": 481.935,
+              "aiv_total_cycles": 12685355.0,
+              "aiv_vec_time(us)": 32.444,
+              "aiv_vec_ratio": 0.067,
+              "aiv_scalar_time(us)": 419.0765,
+              "aiv_scalar_ratio": 0.87,
+              "aiv_mte2_time(us)": 86.8415,
+              "aiv_mte2_ratio": 0.18,
+              "aiv_mte3_time(us)": 63.988,
+              "aiv_mte3_ratio": 0.132,
+              "aiv_icache_miss_rate": 0.005
+            }
+          },
+          "node0_all8": {
+            "rows": 80,
+            "pipe_median": {
+              "task duration(us)": 482.1,
+              "aiv_time(us)": 481.835,
+              "aiv_total_cycles": 12681801.0,
+              "aiv_vec_time(us)": 32.498,
+              "aiv_vec_ratio": 0.067,
+              "aiv_scalar_time(us)": 428.296,
+              "aiv_scalar_ratio": 0.89,
+              "aiv_mte2_time(us)": 87.403,
+              "aiv_mte2_ratio": 0.181,
+              "aiv_mte3_time(us)": 69.617,
+              "aiv_mte3_ratio": 0.1445,
+              "aiv_icache_miss_rate": 0.005
+            }
+          }
+        }
+      }
+    },
+    "s3a_36481b5_iu0": {
+      "label": "Stage 3A: batch probe + 5-stage MTE + WQE64 (--intra-urma 0)",
+      "commit": "36481b54c89ea8d89e87a6071bb81a8a3806dcf3",
+      "device_equivalent_commit": "a5388b2e57c7109474da859ffe7788e21fdd2664",
+      "intra_urma": 0,
+      "task_id": "ep32-run-s3a",
+      "iteration": 2,
+      "event_id": "green-be891fca896b46c8ae86ec1706b7b422",
+      "discarded_attempts": [
+        {
+          "iteration": 1,
+          "event_id": "green-d51221cf45c94c338e690b0eaacb83f2",
+          "reason": "occupancy monitor rejected plain run (foreign_pid_count=16 during external a5_clock_bench)"
+        }
+      ],
+      "occupancy_valid": true,
+      "plain": {
+        "samples": 20,
+        "epoch_maxima_us": [
+          505.283, 509.834, 506.954, 506.054, 505.13,
+          506.989, 509.433, 517.767, 510.326, 512.157,
+          514.205, 518.564, 500.489, 511.725, 515.045,
+          512.895, 500.335, 500.944, 520.741, 497.278
+        ],
+        "min_us": 497.278,
+        "p50_us": 509.6335,
+        "mean_us": 509.1074,
+        "p95_us": 518.564,
+        "max_us": 520.741,
+        "stddev_us": 6.325801723101983,
+        "first_us": 642.501,
+        "setup_host_us": 689.092,
+        "setup_device_us": 56.308
+      },
+      "d7": {
+        "samples": 10,
+        "epoch_maxima_us": [
+          512.635, 513.736, 512.022, 515.501, 514.05,
+          515.964, 517.878, 516.822, 504.554, 508.11
+        ],
+        "min_us": 504.554,
+        "p50_us": 513.893,
+        "mean_us": 513.1272,
+        "p95_us": 517.878,
+        "max_us": 517.878,
+        "stddev_us": 3.8892414118951364,
+        "first_us": 707.758,
+        "setup_host_us": 852.706,
+        "setup_device_us": 56.903,
+        "remote_sample_count": 61440,
+        "key_intervals_us": {
+          "send.init": {"p50": 7.138, "p95": 7.624},
+          "send.peers": {"p50": 2.091, "p95": 2.431},
+          "send.entry_to_first_wqe": {"p50": 28.169, "p95": 29.639},
+          "send.entry_to_first_db": {"p50": 30.383, "p95": 31.866},
+          "send.entry_to_last_db": {"p50": 280.5595, "p95": 282.826},
+          "send.entry_to_first_cqe": {"p50": 284.889, "p95": 287.262},
+          "send.entry_to_last_cqe": {"p50": 388.878, "p95": 398.209},
+          "send.first_wqe_to_db": {"p50": 2.216, "p95": 2.31},
+          "send.db_span": {"p50": 250.172, "mean": 250.0858, "p95": 252.002},
+          "send.last_db_to_cqe": {"p50": 108.219, "p95": 117.917},
+          "send.last_cqe_to_data_done": {"p50": 7.894, "p95": 8.468},
+          "send.data": {"p50": 388.6365, "mean": 387.5896, "p95": 398.894},
+          "data0.db_to_poll": {"p50": 254.137, "p95": 255.997},
+          "data0.db_to_cqe": {"p50": 254.5395, "p95": 256.419},
+          "data1.db_to_cqe": {"p50": 232.8635, "p95": 234.729},
+          "send.gather": {"p50": 6.671, "mean": 8.1181, "p95": 17.265},
+          "send.gather_to_ready_db": {"p50": 3.832, "p95": 4.065},
+          "send.notify": {"p50": 17.546, "p95": 20.879},
+          "reduce.ready_spread": {"p50": 19.144, "p95": 29.758},
+          "reduce.local_last_db_to_all_ready": {"p50": 139.679, "p95": 145.255},
+          "remote.ready_db_to_all_ready": {"p50": 12.83, "p95": 23.539},
+          "reduce.ready_to_done": {"p50": 77.067, "mean": 77.174, "p95": 78.856},
+          "reduce.collab_ready_to_done": {"p50": 58.479, "mean": 58.6172, "p95": 64.638},
+          "reduce.all_ready_to_done": {"p50": 78.377, "mean": 78.5046, "p95": 80.427},
+          "reduce.active_per_token": {"p50": 0.8283, "p95": 0.8474}
+        },
+        "pipe_utilization": {
+          "rank0": {
+            "rows": 10,
+            "pipe_median": {
+              "task duration(us)": 507.758,
+              "aiv_time(us)": 507.485,
+              "aiv_total_cycles": 13360250.0,
+              "aiv_vec_time(us)": 32.5365,
+              "aiv_vec_ratio": 0.064,
+              "aiv_scalar_time(us)": 472.6765,
+              "aiv_scalar_ratio": 0.931,
+              "aiv_mte2_time(us)": 76.433,
+              "aiv_mte2_ratio": 0.151,
+              "aiv_mte3_time(us)": 50.9715,
+              "aiv_mte3_ratio": 0.1005,
+              "aiv_icache_miss_rate": 0.005
+            }
+          },
+          "node0_all8": {
+            "rows": 80,
+            "pipe_median": {
+              "task duration(us)": 509.327,
+              "aiv_time(us)": 509.09,
+              "aiv_total_cycles": 13395008.5,
+              "aiv_vec_time(us)": 32.381,
+              "aiv_vec_ratio": 0.064,
+              "aiv_scalar_time(us)": 473.5065,
+              "aiv_scalar_ratio": 0.93,
+              "aiv_mte2_time(us)": 76.774,
+              "aiv_mte2_ratio": 0.152,
+              "aiv_mte3_time(us)": 55.507,
+              "aiv_mte3_ratio": 0.109,
+              "aiv_icache_miss_rate": 0.005
+            }
+          }
+        }
+      }
+    },
+    "s3b_36481b5_iu1": {
+      "label": "Stage 3B: same-node UDMA enabled (--intra-urma 1, same binary as Stage 3A)",
+      "commit": "36481b54c89ea8d89e87a6071bb81a8a3806dcf3",
+      "intra_urma": 1,
+      "task_id": "ep32-run-s3b",
+      "iteration": 1,
+      "event_id": "green-e6e1f3fbe6724ea79d9f8b7e5796ed88",
+      "occupancy_valid": true,
+      "plain": {
+        "samples": 20,
+        "epoch_maxima_us": [
+          538.316, 544.544, 539.313, 547.062, 543.034,
+          542.009, 546.396, 547.799, 545.359, 541.385,
+          545.505, 540.07, 543.441, 541.386, 540.958,
+          549.729, 538.551, 544.683, 546.552, 549.58
+        ],
+        "min_us": 538.316,
+        "p50_us": 543.9925,
+        "mean_us": 543.7836,
+        "p95_us": 549.58,
+        "max_us": 549.729,
+        "stddev_us": 3.402237402063531,
+        "first_us": 749.473,
+        "setup_host_us": 783.732,
+        "setup_device_us": 61.351
+      },
+      "d7": {
+        "samples": 10,
+        "epoch_maxima_us": [
+          553.12, 547.086, 553.192, 547.817, 545.441,
+          547.815, 551.828, 551.719, 540.162, 548.74
+        ],
+        "min_us": 540.162,
+        "p50_us": 548.2785,
+        "mean_us": 548.692,
+        "p95_us": 553.192,
+        "max_us": 553.192,
+        "stddev_us": 3.82492619536638,
+        "first_us": 692.304,
+        "setup_host_us": 587.894,
+        "setup_device_us": 62.04,
+        "remote_sample_count": 79360,
+        "key_intervals_us": {
+          "send.init": {"p50": 6.942, "p95": 7.4},
+          "send.peers": {"p50": 1.94, "p95": 2.222},
+          "send.entry_to_first_wqe": {"p50": 27.807, "p95": 28.779},
+          "send.entry_to_first_db": {"p50": 30.014, "p95": 30.981},
+          "send.entry_to_last_db": {"p50": 295.841, "p95": 297.602},
+          "send.entry_to_first_cqe": {"p50": 300.224, "p95": 302.033},
+          "send.entry_to_last_cqe": {"p50": 420.0305, "p95": 432.333},
+          "send.first_wqe_to_db": {"p50": 2.198, "p95": 2.269},
+          "send.db_span": {"p50": 265.7855, "mean": 265.8179, "p95": 267.3},
+          "send.last_db_to_cqe": {"p50": 124.152, "p95": 137.036},
+          "send.last_cqe_to_data_done": {"p50": 7.817, "p95": 8.436},
+          "send.data": {"p50": 420.1615, "mean": 420.2882, "p95": 432.644},
+          "data0.db_to_poll": {"p50": 269.7665, "p95": 271.332},
+          "data0.db_to_cqe": {"p50": 270.1735, "p95": 271.738},
+          "data1.db_to_cqe": {"p50": 251.802, "p95": 253.334},
+          "send.gather": {"p50": 6.634, "mean": 7.7459, "p95": 16.059},
+          "send.gather_to_ready_db": {"p50": 4.06, "p95": 4.284},
+          "send.notify": {"p50": 18.144, "p95": 20.344},
+          "reduce.ready_spread": {"p50": 20.484, "p95": 30.182},
+          "reduce.local_last_db_to_all_ready": {"p50": 160.1575, "p95": 165.766},
+          "remote.ready_db_to_all_ready": {"p50": 17.081, "p95": 27.954},
+          "reduce.ready_to_done": {"p50": 77.0535, "mean": 77.0853, "p95": 78.738},
+          "reduce.collab_ready_to_done": {"p50": 56.227, "mean": 57.141, "p95": 65.717},
+          "reduce.all_ready_to_done": {"p50": 78.291, "mean": 78.3834, "p95": 80.011},
+          "reduce.active_per_token": {"p50": 0.8282, "p95": 0.8461}
+        },
+        "pipe_utilization": {
+          "rank0": {
+            "rows": 10,
+            "pipe_median": {
+              "task duration(us)": 544.441,
+              "aiv_time(us)": 544.175,
+              "aiv_total_cycles": 14328328.0,
+              "aiv_vec_time(us)": 32.5245,
+              "aiv_vec_ratio": 0.06,
+              "aiv_scalar_time(us)": 509.7695,
+              "aiv_scalar_ratio": 0.937,
+              "aiv_mte2_time(us)": 56.4855,
+              "aiv_mte2_ratio": 0.104,
+              "aiv_mte3_time(us)": 18.1395,
+              "aiv_mte3_ratio": 0.0335,
+              "aiv_icache_miss_rate": 0.0045
+            }
+          },
+          "node0_all8": {
+            "rows": 80,
+            "pipe_median": {
+              "task duration(us)": 544.5005,
+              "aiv_time(us)": 544.24,
+              "aiv_total_cycles": 14323764.5,
+              "aiv_vec_time(us)": 32.3815,
+              "aiv_vec_ratio": 0.059,
+              "aiv_scalar_time(us)": 509.7165,
+              "aiv_scalar_ratio": 0.937,
+              "aiv_mte2_time(us)": 56.627,
+              "aiv_mte2_ratio": 0.104,
+              "aiv_mte3_time(us)": 18.018,
+              "aiv_mte3_ratio": 0.033,
+              "aiv_icache_miss_rate": 0.005
+            }
+          }
+        }
+      }
+    }
+  }
+}

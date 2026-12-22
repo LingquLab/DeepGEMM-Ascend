@@ -539,13 +539,17 @@ struct Full5CombineIO {
     uint32_t id;
     uint32_t workers;
     comb::PrivateLayout p;
-    RowDesc row_buf[kBlockM]{};
-    uint32_t row_begin = 0u;
+    alignas(32) uint8_t row_cache[comb::kRowCacheBytes]{};
+    uint32_t row_begin = 0u, row_ub_offset = 0u, meta_begin = 0u;
     uint32_t fault = 0u;
     struct IdleMte { bool idle() const { return true; } } mte;
     comb::TokenPlan cache[comb::kPlanCapacity]{};
     comb::TokenPlan* plan_cache() { return cache; }
     void fence_plans() { HostAtomicMemOps::barrier_ddr(); }
+    void prepare_token_meta(uint32_t begin, uint32_t) { meta_begin = begin; }
+    uint32_t expect_cached(uint32_t i) { return expect(meta_begin + i); }
+    uint32_t mapping_cached(uint32_t i, uint32_t pos) { return mapping(meta_begin + i, pos); }
+    void finish_token_meta() { HostAtomicMemOps::barrier_ddr(); }
 
     Full5CombineIO(std::vector<std::unique_ptr<Full5Rank>>& cl, Full5Rank& r, uint32_t lid, uint32_t psz)
         : cluster(cl), ctx(r), run(r.cfg), id(lid), workers(psz),
@@ -586,10 +590,25 @@ struct Full5CombineIO {
         return *block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s);
     }
     void prepare_rows(uint32_t s, uint32_t begin, uint32_t end) {
-        row_begin = begin;
-        std::memcpy(row_buf, row_desc_ptr(run.workspace_base, run.regions, s, begin), (end - begin) * sizeof(RowDesc));
+        row_begin = begin; row_ub_offset = 0u;
+        std::memcpy(row_cache, row_desc_ptr(run.workspace_base, run.regions, s, begin), (end - begin) * sizeof(RowDesc));
     }
-    RowDesc row(uint32_t, uint32_t m) const { return row_buf[m - row_begin]; }
+    void prepare_rows_batch(const comb::PreparedBlock* items, uint32_t count) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (items[i].begin >= items[i].end) continue;
+            const uint32_t bytes = (items[i].end - items[i].begin) * sizeof(RowDesc);
+            std::memcpy(row_cache + items[i].ub_offset,
+                        row_desc_ptr(run.workspace_base, run.regions, items[i].slot, items[i].begin), bytes);
+        }
+    }
+    void select_rows(uint32_t, uint32_t begin, uint32_t, uint32_t ub_offset) {
+        row_begin = begin; row_ub_offset = ub_offset;
+    }
+    RowDesc row(uint32_t, uint32_t m) const {
+        RowDesc v{};
+        std::memcpy(&v, row_cache + row_ub_offset + (m - row_begin) * sizeof(RowDesc), sizeof(RowDesc));
+        return v;
+    }
     void submitted_block(bool, uint32_t) {}
     uint32_t error_epoch(uint32_t worker) const {
         const auto* src = region_ptr<ErrorRecord>(run.workspace_base, run.regions.c_private_progress,

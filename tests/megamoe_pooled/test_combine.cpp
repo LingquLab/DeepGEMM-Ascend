@@ -41,7 +41,7 @@ struct HostMteOps {
         std::vector<uint8_t> data;
     };
     const RunConfig& run;
-    Buffer buffers[3];
+    Buffer buffers[c::kMaxSendMteStages];
     uint32_t stages_count() const {
         return c::send_ub_plan(run.shape.hidden, run.shape.num_ranks).stages;
     }
@@ -67,7 +67,8 @@ struct HostMteOps {
         REQUIRE(!b.pending && !b.signaled && bytes <= b.data.size());
         b.source = source; b.bytes = bytes; b.pending = true;
         stages.push_back(stage);
-        const uint32_t pending = buffers[0].pending + buffers[1].pending + buffers[2].pending;
+        uint32_t pending = 0;
+        for (const auto& buf : buffers) pending += buf.pending;
         max_pending = std::max(max_pending, pending);
     }
     void write(uint32_t stage, uint64_t destination, uint32_t bytes) {
@@ -80,7 +81,7 @@ struct HostMteOps {
         buffers[stage].signaled = true;
     }
     void finish() {
-        REQUIRE(!buffers[0].pending && !buffers[1].pending && !buffers[2].pending);
+        for (const auto& buf : buffers) REQUIRE(!buf.pending);
         ++finishes;
         batches.push_back(stages); stages.clear();
         if (stop_on_finish)
@@ -100,8 +101,8 @@ struct IO {
     uint32_t services = 0, send_attempts = 0, backpressure_at = kNone;
     uint32_t submitted = 0, bypassed = 0, peak_pending = 0, stop_after_outputs = kNone;
     uint32_t stop_after_writes = kNone, stop_kind = 0, last_ready = kNone;
-    uint32_t row_slot = kNone, row_begin = 0, row_end = 0, row_batches = 0;
-    RowDesc rows[kBlockM]{};
+    uint32_t row_slot = kNone, row_begin = 0, row_end = 0, row_batches = 0, row_ub_offset = 0;
+    alignas(32) uint8_t row_cache[c::kRowCacheBytes]{};
     HostMteOps mte_ops;
     c::SegmentMte<HostMteOps> mte;
     IO(World& w, Rank& r, uint32_t worker);
@@ -134,12 +135,30 @@ struct IO {
     BlockDesc block(uint32_t s) const { return *block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s); }
     void prepare_rows(uint32_t s, uint32_t begin, uint32_t end) {
         REQUIRE(begin < end && end <= kBlockM);
-        row_slot = s; row_begin = begin; row_end = end; ++row_batches;
-        std::memcpy(rows, row_desc_ptr(run.workspace_base, run.regions, s, begin), (end - begin) * sizeof(RowDesc));
+        row_slot = s; row_begin = begin; row_end = end; row_ub_offset = 0; ++row_batches;
+        std::memcpy(row_cache, row_desc_ptr(run.workspace_base, run.regions, s, begin), (end - begin) * sizeof(RowDesc));
+    }
+    void prepare_rows_batch(const c::PreparedBlock* items, uint32_t count) {
+        bool copied = false;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (items[i].begin >= items[i].end) continue;
+            const uint32_t bytes = (items[i].end - items[i].begin) * sizeof(RowDesc);
+            REQUIRE(items[i].end <= kBlockM && items[i].ub_offset + bytes <= c::kRowCacheBytes);
+            std::memcpy(row_cache + items[i].ub_offset,
+                        row_desc_ptr(run.workspace_base, run.regions, items[i].slot, items[i].begin), bytes);
+            copied = true;
+        }
+        if (copied) ++row_batches;
+    }
+    void select_rows(uint32_t s, uint32_t begin, uint32_t end, uint32_t ub_offset) {
+        REQUIRE(begin < end && end <= kBlockM && ub_offset + (end - begin) * sizeof(RowDesc) <= c::kRowCacheBytes);
+        row_slot = s; row_begin = begin; row_end = end; row_ub_offset = ub_offset;
     }
     RowDesc row(uint32_t s, uint32_t m) const {
         REQUIRE(s == row_slot && m >= row_begin && m < row_end);
-        return rows[m - row_begin];
+        RowDesc value{};
+        std::memcpy(&value, row_cache + row_ub_offset + (m - row_begin) * sizeof(RowDesc), sizeof(RowDesc));
+        return value;
     }
     void submitted_block(bool bypass, uint32_t pending) {
         ++submitted;
@@ -176,11 +195,26 @@ struct IO {
     }
     bool send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t& goal);
     bool notify(uint32_t peer, bool abort);
-    uint32_t mask_reads = 0, map_reads = 0;
+    uint32_t mask_reads = 0, map_reads = 0, meta_batches = 0, meta_begin = 0, meta_count = 0;
+    bool meta_active = false;
     c::TokenPlan cache[c::kPlanCapacity]{};
     uint32_t plan_fences = 0;
     c::TokenPlan* plan_cache() { return cache; }
     void fence_plans() { REQUIRE(!plan_fences); ++plan_fences; }
+    void prepare_token_meta(uint32_t begin, uint32_t count) {
+        REQUIRE(!meta_active && count && begin + count <= run.shape.num_tokens);
+        REQUIRE(load(run.regions.route_ready) == run.epoch);
+        meta_begin = begin; meta_count = count; meta_active = true; ++meta_batches;
+    }
+    uint32_t expect_cached(uint32_t i) {
+        REQUIRE(meta_active && i < meta_count);
+        return expect(meta_begin + i);
+    }
+    uint32_t mapping_cached(uint32_t i, uint32_t p) {
+        REQUIRE(meta_active && i < meta_count);
+        return mapping(meta_begin + i, p);
+    }
+    void finish_token_meta() { REQUIRE(meta_active); meta_active = false; }
     uint32_t expect(uint32_t t) {
         REQUIRE(t < run.shape.num_tokens && load(run.regions.route_ready) == run.epoch);
         ++mask_reads;
@@ -552,6 +586,29 @@ static void test_partition_and_capacity() {
             REQUIRE(urma == 576u && local == 192u);
         }
     }
+    // Verify Stage 2-fix asymmetric reduce_range() partitions [0, num_tokens)
+    // with zero overlap/gaps and excludes S0 whenever workers > 1.
+    for (uint32_t n : {1u, 2u, 3u, 4u, 6u, 16u})
+        for (uint32_t tokens : {0u, 1u, 7u, 8u, 9u, 39u, 256u, 1024u}) {
+            std::vector<uint32_t> seen(tokens, 0u);
+            for (uint32_t id = 0; id < n; ++id) {
+                const auto r = c::reduce_range(id, n, tokens);
+                if (n > 1u && id == 0u) REQUIRE(r.count() == 0u && c::reduce_slot(id, n) == kNone);
+                uint32_t cnt = 0;
+                for (uint32_t t = r.begin; t < r.end; t += r.stride) {
+                    REQUIRE(t < tokens);
+                    ++seen[t]; ++cnt;
+                }
+                REQUIRE(cnt == r.count());
+            }
+            for (uint32_t t = 0; t < tokens; ++t) REQUIRE(seen[t] == 1u);
+        }
+    // On EP32 BS1024 16-AIV: 8 dedicated reducers take ~63% (80-81 tokens),
+    // 7 collaborative Send workers (S1..S7) take ~37% (53-54 contiguous tokens),
+    // and S0 takes 0 tokens.
+    REQUIRE(c::reduce_workers(16u) == 15u && c::reduce_range(0u, 16u, 1024u).count() == 0u);
+    REQUIRE(c::reduce_range(8u, 16u, 1024u).count() == 81u && c::reduce_range(1u, 16u, 1024u).count() == 54u);
+    REQUIRE(c::reduce_range(1u, 16u, 1024u).stride == 1u);
     ShapeConfig s{1, 0, 1, 2, 1, 1, 32, 5120, 2304, 1, 0};
     const auto ub = c::ub_plan(s, true, true);
     REQUIRE(ub.ok && ub.q < s.hidden && ub.used <= deep_gemm::UBSizeBytes);
@@ -559,14 +616,16 @@ static void test_partition_and_capacity() {
     REQUIRE(c::ub_plan(s, true, true, 1024).ok);
     const auto send_ub = c::send_ub_plan(5120);
     REQUIRE(send_ub.ok && send_ub.row_bytes == 10240u && send_ub.stride == 10240u);
-    constexpr uint32_t start = 8192u;
+    constexpr uint32_t start = c::kScratchBytes;
+    REQUIRE(c::kWqeBatch == 32u && start == 8192u);
     REQUIRE(c::kQueueBytes * 2u <= c::kCopyOffset && c::kCopyOffset + 4096u == start);
-    REQUIRE(send_ub.buffer[0] == start && send_ub.buffer[1] == start + 10240u &&
-            send_ub.buffer[2] == start + 20480u &&
-            send_ub.used == start + 30720u && send_ub.stages == 3u);
+    REQUIRE(send_ub.stages == c::kMaxSendMteStages && send_ub.stages == 5u);
+    for (uint32_t st = 0; st < send_ub.stages; ++st)
+        REQUIRE(send_ub.buffer[st] == start + st * 10240u);
+    REQUIRE(send_ub.used == start + 51200u);
     auto ep16 = c::send_ub_plan(5120, 16);
-    REQUIRE(ep16.peers == send_ub.used && ep16.used == start + 31744u);
-    REQUIRE(c::send_ub_plan(5120, kMaxRanks).used == start + 30720u + kMaxRanks * 64u);
+    REQUIRE(ep16.peers == send_ub.used && ep16.used == start + 52224u);
+    REQUIRE(c::send_ub_plan(5120, kMaxRanks).used == start + 51200u + kMaxRanks * 64u);
     auto tight = c::send_ub_plan((deep_gemm::UBSizeBytes - c::kScratchBytes) / 4u, kMaxRanks);
     REQUIRE(tight.ok && tight.stages == 2u && !tight.peers);
     RunConfig single{};
@@ -642,8 +701,9 @@ static void test_mixed_mte_and_exit_paths() {
     REQUIRE(mixed.ranks[1]->adapters[0]->mte_ops.finishes); // mapped peer MTE, no self rows
     for (const auto& rank : mixed.ranks) for (const auto& io : rank->adapters) {
         REQUIRE(io->mte.idle());
+        const uint32_t stages = io->mte_ops.stages_count();
         for (const auto& batch : io->mte_ops.batches)
-            for (size_t i = 0; i < batch.size(); ++i) REQUIRE(batch[i] == (i % 3u));
+            for (size_t i = 0; i < batch.size(); ++i) REQUIRE(batch[i] == (i % stages));
     }
     World urma(3, 8, 1, 0, 1, 2);
     urma.finish(); urma.verify();
@@ -861,7 +921,8 @@ static void test_reduce_batches() {
         REQUIRE(rank.engines.back()->all_ready() && io.last_ready == 0);
     }
     for (uint32_t workers : {1u, 2u}) {
-        const uint32_t tokens = workers == 1u ? 9u : c::kReduceTokensPerStep + 9u;
+        const uint32_t owned = workers == 1u ? 9u : c::kReduceTokensPerStep + 9u;
+        const uint32_t tokens = owned;
         World world(1, tokens, 1, 0, 1, workers);
         world.hold_route = true;
         auto& rank = *world.ranks[0];
@@ -870,11 +931,11 @@ static void test_reduce_batches() {
         REQUIRE(!io.outputs && io.load(rank.run.regions.c_return_ctrl) == rank.run.epoch);
         world.hold_route = false;
         const uint32_t step_tokens = workers == 1u ? c::kSingleAivTokensPerStep : c::kReduceTokensPerStep;
-        for (unsigned expected = step_tokens; ; expected = std::min(tokens, expected + step_tokens)) {
+        for (unsigned expected = step_tokens; ; expected = std::min(owned, expected + step_tokens)) {
             world.progress();
             REQUIRE(io.outputs == expected);
-            REQUIRE(rank.engines.back()->reduced == (expected == tokens));
-            if (expected == tokens) break;
+            REQUIRE(rank.engines.back()->reduced == (expected == owned));
+            if (expected == owned) break;
         }
         world.finish(); world.verify();
     }
@@ -893,8 +954,9 @@ static void test_reduce_batches() {
 }
 
 static void test_mte_windows() {
-    for (unsigned mode : {0u, 1u, 2u, 3u}) {
-        World world(1, 13, 1, 0, 13, 2);
+    for (unsigned mode : {0u, 1u, 2u, 3u, 4u}) {
+        const uint32_t slots = mode == 4u ? 12u : 13u;
+        World world(1, 13, 1, 0, slots, 2);
         auto& rank = *world.ranks[0];
         auto& io = *rank.adapters[0];
         const auto rows = rank.blocks[0];
@@ -903,7 +965,7 @@ static void test_mte_windows() {
         rank.shared.assign(rows.size(), false);
         world.hold_gdone = 0;
         for (unsigned i = 0; i < 20; ++i) world.progress();
-        REQUIRE(rank.published == 13 && !io.writes);
+        REQUIRE(rank.published == slots && !io.writes);
         if (mode == 1) io.backpressure_at = 2;
         if (mode == 2) io.stop_after_writes = 2;
         if (mode == 3) {
@@ -924,23 +986,37 @@ static void test_mte_windows() {
         if (mode == 1) REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::pressure)] == 1);
         world.finish(); world.verify();
         REQUIRE(io.writes == 13);
-        if (!mode) {
+        if (mode == 0) {
+            // Stage 3A-fix: when DEnd fixes total_blocks <= slots <= kPendingBlocks,
+            // no mid-stream window MTE drain occurs (only lightweight poll_data()
+            // every kPollEveryBlocks); blocks 0..1 stay single-probed until ramp-up,
+            // then blocks 2..12 batch together (3 row batches total).
+            REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::window)] == 0u);
+            REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::tail)] == 1u);
+            REQUIRE(io.data_polls == 13u / c::kPollEveryBlocks);
+            REQUIRE(io.row_batches == 3u);
+        }
+        if (mode == 4) {
+            // When total_blocks > slots (ring reuse), periodic window drains
+            // remain active so slot Free retirement never stalls D/G.
             REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::window)] == 13u / c::kPollEveryBlocks);
-            REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::tail)] == 1);
+            REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::tail)] == 1u);
         }
     }
 }
 
 static void test_token_prefetch() {
     for (unsigned mode : {0u, 1u, 2u, 3u}) {
-        World world(2, 19, 6, 0, 2, 4, mode == 2, mode == 3, 5120);
+        World world(2, 39, 6, 0, 2, 4, mode == 2, mode == 3, 5120);
         auto& rank = *world.ranks[0];
         auto& io = *rank.adapters[2];
+        const uint32_t ded_owned = c::reduce_range(2u, 4u, 39u).count();
+        const uint32_t collab_owned = c::reduce_range(1u, 4u, 39u).count();
         world.hold_ready = 1;
         for (unsigned i = 0; i < 120; ++i) world.progress();
         const bool pipeline = mode < 2 && c::ub_plan(rank.run.shape, false, false).q == 5120;
-        REQUIRE(rank.engines[2]->planned == (pipeline ? 10u : 0u));
-        REQUIRE(io.mask_reads == (pipeline ? 10u : 0u) && !io.plan_fences);
+        REQUIRE(rank.engines[2]->planned == (pipeline ? ded_owned : 0u));
+        REQUIRE(io.mask_reads == (pipeline ? ded_owned : 0u) && !io.plan_fences);
         REQUIRE(!io.prefetches && !io.outputs);
         if (mode == 1) io.stop_after_outputs = 1;
         world.hold_ready = kNone;
@@ -952,17 +1028,22 @@ static void test_token_prefetch() {
             REQUIRE(!io.load(rank.run.regions.c_end));
         } else {
             world.finish(); world.verify();
-            REQUIRE(io.outputs == 10 && io.prefetches == (pipeline ? 10u : 0u));
+            REQUIRE(io.outputs == ded_owned && io.prefetches == (pipeline ? ded_owned : 0u));
             REQUIRE(io.max_prefetched == (pipeline ? 2u : 0u));
-            REQUIRE(io.mask_reads == 10u && io.map_reads == 50u);
+            REQUIRE(io.mask_reads == ded_owned && io.map_reads == ded_owned * 5u);
             REQUIRE(io.plan_fences == (pipeline ? 1u : 0u));
+            // S0 stays dedicated to Finish coordination; S1 collaboratively reduces its slice
+            // (already pre-planned while waiting for held RankReady).
+            REQUIRE(rank.adapters[0]->outputs == 0u && rank.adapters[1]->outputs == collab_owned);
+            REQUIRE(rank.engines[1]->planned == (pipeline ? collab_owned : 0u));
         }
     }
     // P2: continuous prefetch across kReduceTokensPerStep boundary and clean
     // drain when a full Stop triggers right at the batch boundary.
     if (c::ub_plan(ShapeConfig{1, 0, 1, 0, 1, 1, 6, 5120, 512, 1, 0}, false, false).q == 5120) {
         for (bool stop_at_boundary : {false, true}) {
-            const uint32_t tokens = c::kReduceTokensPerStep + 5u;
+            const uint32_t owned = c::kReduceTokensPerStep + 5u;
+            const uint32_t tokens = owned;
             World world(1, tokens, 6, 0, 1, 2, false, false, 5120);
             auto& rank = *world.ranks[0];
             auto& io = *rank.adapters[1];
@@ -980,7 +1061,8 @@ static void test_token_prefetch() {
             } else {
                 REQUIRE(io.prefetched[0] == c::kReduceTokensPerStep && io.prefetched[1] == kNone);
                 world.finish(); world.verify();
-                REQUIRE(io.outputs == tokens && io.prefetches == tokens && io.max_prefetched == 2u);
+                REQUIRE(io.outputs == owned && io.prefetches == owned && io.max_prefetched == 2u);
+                REQUIRE(rank.adapters[0]->outputs == 0u);
             }
         }
     }
@@ -989,9 +1071,10 @@ static void test_token_prefetch() {
 static void test_route_planning() {
     if (c::ub_plan(ShapeConfig{1, 0, 2, 0, 1, 1, 6, 5120, 512, 1, 0}, false, false).q != 5120) return;
     // Hold the last notification. Release it immediately, halfway through
-    // an eight-token batch, or after exhausting the bounded plan cache.
+    // a batch, or after exhausting the bounded plan cache.
     for (uint32_t polls : {0u, 1u, c::kPlanCapacity / c::kPlansPerPoll + 2u}) {
-        const uint32_t tokens = polls > 1u ? c::kPlanCapacity + 5u : 13u;
+        const uint32_t owned = polls > 1u ? c::kPlanCapacity + 5u : 13u;
+        const uint32_t tokens = owned;
         World world(2, tokens, 6, 0, 4, 2, false, false, 5120);
         auto& rank = *world.ranks[0];
         auto& io = *rank.adapters.back();
@@ -1014,14 +1097,15 @@ static void test_route_planning() {
         }
         world.hold_ready = kNone;
         world.progress();
-        REQUIRE(io.outputs == std::min(tokens, c::kReduceTokensPerStep) && engine.planned == cached);
+        REQUIRE(io.outputs == std::min(owned, c::kReduceTokensPerStep) && engine.planned == cached);
         world.finish(); world.verify();
         REQUIRE(engine.plan_cursor == cached && io.plan_fences == (cached ? 1u : 0u));
-        REQUIRE(io.mask_reads == tokens && io.map_reads == tokens * 6u - (tokens + 1u) / 2u);
+        REQUIRE(io.mask_reads == owned && io.map_reads == owned * 5u + owned / 2u);
     }
 
-    // The 8+8 split resolves 32 noncontiguous tokens per reducer before
-    // any data is ready. No additional mapping reads are needed at Reduce.
+    // Stage 2-fix: 15-AIV asymmetric collaborative Reduce (S0 excluded, 8
+    // dedicated reducers take ~70% strided, 7 Send workers S1..S7 take ~30%
+    // contiguous with batch UB metadata prefetch).
     {
         World world(1, 256, 6, 0, 4, 16, false, false, 5120);
         auto& rank = *world.ranks[0];
@@ -1029,22 +1113,49 @@ static void test_route_planning() {
         for (unsigned i = 0; i < 12; ++i) world.progress();
         for (unsigned i = 8; i < 16; ++i) {
             const auto& io = *rank.adapters[i];
-            REQUIRE(io.mask_reads == 32 && io.map_reads == 32 * (5u + i % 2u));
+            const uint32_t expected = c::reduce_range(i, 16u, 256u).count();
+            REQUIRE(io.mask_reads == expected && io.map_reads == expected * (5u + i % 2u));
             REQUIRE(!io.prefetches && !io.outputs);
+        }
+        for (unsigned i = 0; i < 8; ++i) {
+            const auto& io = *rank.adapters[i];
+            REQUIRE(!io.mask_reads && !io.prefetches && !io.outputs);
         }
         world.hold_gdone = kNone;
         world.finish(); world.verify();
+        REQUIRE(rank.adapters[0]->outputs == 0u && !rank.adapters[0]->meta_batches);
         for (unsigned i = 8; i < 16; ++i) {
             const auto& io = *rank.adapters[i];
-            REQUIRE(io.mask_reads == 32 && io.map_reads == 32 * (5u + i % 2u));
-            REQUIRE(io.outputs == 32 && io.plan_fences == 1);
+            const uint32_t expected = c::reduce_range(i, 16u, 256u).count();
+            REQUIRE(io.mask_reads == expected && io.outputs == expected && io.plan_fences == 1u);
         }
+        for (unsigned i = 1; i < 8; ++i) {
+            const auto& io = *rank.adapters[i];
+            const uint32_t expected = c::reduce_range(i, 16u, 256u).count();
+            REQUIRE(io.outputs == expected && io.mask_reads == expected);
+            REQUIRE(io.meta_batches == 1u && io.plan_fences == 1u);
+        }
+    }
+
+    // Invalid route in a collaborative Send worker's contiguous slice must be
+    // rejected during prepare_contiguous_plans() before any prefetch/reduce.
+    {
+        World bad_collab(1, 39, 6, 0, 2, 4, false, false, 5120);
+        auto& rank = *bad_collab.ranks[0];
+        const auto r = c::reduce_range(1u, 4u, 39u);
+        REQUIRE(r.count() > 2u);
+        region_ptr<uint32_t>(rank.run.workspace_base, rank.run.regions.return_map)[6u * (r.begin + 1u)] = kNone;
+        for (unsigned i = 0; i < 80; ++i) bad_collab.progress();
+        REQUIRE(rank.engines[1]->failed && rank.adapters[1]->meta_batches == 1u);
+        REQUIRE(rank.errors[1].code == static_cast<uint32_t>(ErrorCode::kInvalidParamOrRoute));
+        REQUIRE(!rank.adapters[1]->prefetches && !rank.adapters[1]->outputs);
+        REQUIRE(!rank.adapters[0]->load(rank.run.regions.c_end));
     }
 
     // Invalid mapping beyond the initial pair, or a peer abort between
     // polls. Neither may lead to a Return read or a successful ReduceDone.
     for (bool abort : {false, true}) {
-        World world(1, 12, 6, 0, 1, 2, false, false, 5120);
+        World world(1, 24, 6, 0, 1, 2, false, false, 5120);
         auto& rank = *world.ranks[0];
         auto& io = *rank.adapters.back();
         auto& engine = *rank.engines.back();
@@ -1069,10 +1180,11 @@ static void test_final_gates() {
         auto& rank = *world.ranks[0];
         auto& e = *rank.engines[0]; auto& io = *rank.adapters[0];
         e.data_done = e.all_data_done = e.notified = e.releases_done = true;
+        REQUIRE(e.reduced); // S0 does not reduce when workers > 1.
         io.store(rank.run.regions.nblocks, 0, 4u);
         for (uint32_t i = 0; i < e.g.send; ++i)
             io.private_store(e.p.notify_done + i, gate == 0u && i == 1u ? rank.run.epoch - 1u : rank.run.epoch);
-        for (uint32_t i = 0; i < e.g.reduce; ++i)
+        for (uint32_t i = 0; i < e.reduce_count; ++i)
             io.private_store(e.p.reduce_done + i, gate == 1u && i == 2u ? rank.run.epoch - 1u : rank.run.epoch);
         io.store(rank.run.regions.c_return_ctrl, 0, gate == 2u ? 0u : rank.run.epoch);
         for (uint32_t i = 0; i < 3u; ++i)
@@ -1093,6 +1205,22 @@ static void test_final_gates() {
         if (gate == 2u) io.store(rank.run.regions.c_return_ctrl, 0, rank.run.epoch);
         if (gate == 3u) io.store(rank.run.regions.block_free, 2u, 1u);
         REQUIRE(e.step() == c::Progress::complete && io.load(rank.run.regions.c_end) == rank.run.epoch);
+    }
+    // Stage 2-fix: S0 scans all 48 already-released block_free slots in one
+    // advance_finish() call rather than capping at kLookahead=4 per step.
+    {
+        World wide(1, 0, 1, 0, 48, 16);
+        auto& rank = *wide.ranks[0];
+        auto& e = *rank.engines[0]; auto& io = *rank.adapters[0];
+        e.data_done = e.all_data_done = e.notified = e.releases_done = true;
+        io.store(rank.run.regions.nblocks, 0, 48u);
+        io.store(rank.run.regions.d_end, 0, rank.run.epoch);
+        for (uint32_t i = 0; i < e.g.send; ++i) io.private_store(e.p.notify_done + i, rank.run.epoch);
+        for (uint32_t i = 0; i < e.reduce_count; ++i) io.private_store(e.p.reduce_done + i, rank.run.epoch);
+        io.store(rank.run.regions.c_return_ctrl, 0, rank.run.epoch);
+        for (uint32_t s = 0; s < 48u; ++s) io.store(rank.run.regions.block_free, s, 1u);
+        REQUIRE(e.step() == c::Progress::complete && e.final_free == 48u &&
+                io.load(rank.run.regions.c_end) == rank.run.epoch);
     }
 }
 
@@ -1674,7 +1802,7 @@ static void test_waits_and_failures() {
 
 int main() {
     test_partition_and_capacity(); std::puts("PASS partition and UB capacity");
-    test_segment_mte(5120, 3); test_segment_mte(51200, 2); std::puts("PASS whole-row two and three-stage MTE, odd segments, reuse and empty drains");
+    test_segment_mte(5120, 5); test_segment_mte(51200, 2); std::puts("PASS whole-row two to five-stage MTE, odd segments, reuse and empty drains");
     test_mixed_mte_and_exit_paths(); std::puts("PASS mixed MTE/URMA rows, backpressure, invalid row and stop during drain");
     test_stop_interval(); std::puts("PASS local/peer/pool stop cadence and unsent suffix after backpressure");
     test_push_resume(); std::puts("PASS PushState resumes, CQ-only retry and empty owners");

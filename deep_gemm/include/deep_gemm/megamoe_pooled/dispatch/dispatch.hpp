@@ -765,7 +765,7 @@ void vf_offer_tasks(__gm__ CopyTask* tasks, uint32_t begin, uint32_t count, uint
 template <int = 0>
 __simt_vf__ __aicore__ __launch_bounds__(kSimtWarpSize)
 void vf_claim_task(__gm__ CopyTask* tasks, __gm__ uint64_t* owner_tags, __ubuf__ uint64_t* result,
-                   uint32_t epoch, uint32_t owners, uint32_t cursor) {
+                   uint32_t epoch, uint32_t owners, uint32_t owner_base, uint32_t pool_size, uint32_t cursor) {
     const uint32_t lane = threadIdx.x;
     const uint32_t size = owners * kTaskSlots;
     if (!lane) result[0] = 0u;
@@ -773,7 +773,8 @@ void vf_claim_task(__gm__ CopyTask* tasks, __gm__ uint64_t* owner_tags, __ubuf__
         const uint32_t step = base + lane;
         const uint32_t pos = step + cursor;
         const uint32_t index = step < size ? (pos < size ? pos : pos - size) : 0u;
-        const uint32_t owner = index / kTaskSlots;
+        const uint32_t o = owner_base + index / kTaskSlots;
+        const uint32_t owner = o < pool_size ? o : o - pool_size;
         auto* task = tasks + owner * kTaskStride + index % kTaskSlots;
         // The existing stage-1 tag proves initial state reset even on the first epoch.
         const uint64_t started = step < size
@@ -2499,17 +2500,20 @@ struct DeviceIO {
         const uint32_t max_owners = run.shape.local_experts() < kMaxParallelOwners
             ? run.shape.local_experts() : kMaxParallelOwners;
         const uint32_t owners = pool_size < max_owners ? pool_size : max_owners;
+        const uint32_t owner_base = arrival_owner_base(run.shape.rank, pool_size, run.shape.local_experts());
         const uint32_t size = owners * kTaskSlots;
         auto* result = ub_at<uint64_t>(kUbMetaOff);
         auto* tasks = task_table(l);
         asc_vf_call<vf_claim_task<>>(dim3(kSimtWarpSize, 1, 1),
-            tasks, barrier_slot_ptr(l, 0u), result, run.epoch, owners, task_cursor);
+            tasks, barrier_slot_ptr(l, 0u), result, run.epoch, owners, owner_base, pool_size, task_cursor);
         pipe_fence<PIPE_V, PIPE_S>(5u);
         const uint64_t tag = result[0];
         task_cursor = task_cursor + 1u < size ? task_cursor + 1u : 0u;
         if (!tag) return false;
-        const uint32_t index = result[1];
-        auto* task = tasks + (index / kTaskSlots) * kTaskStride + index % kTaskSlots;
+        const uint32_t index = static_cast<uint32_t>(result[1]);
+        const uint32_t o = owner_base + index / kTaskSlots;
+        const uint32_t owner = o < pool_size ? o : o - pool_size;
+        auto* task = tasks + owner * kTaskStride + index % kTaskSlots;
         DeviceMemOps::barrier_ddr();
         auto* desc = ub_at<CopyTask>(kUbMetaOff);
         copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(desc), reinterpret_cast<__gm__ uint8_t*>(task),

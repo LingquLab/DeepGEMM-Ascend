@@ -63,7 +63,8 @@ def parse_args(argv=None):
     parser.add_argument("--nc", type=int, default=16, help="Pool C AIV cores")
 
     # Communication & verification & timing options
-    parser.add_argument("--intra-node", choices=("mte", "urma"), default="mte")
+    parser.add_argument("--intra-node", choices=("auto", "mte", "urma"), default="auto",
+                        help="auto (urma for tokens>=256 when FullMesh is ready, else mte) | mte | urma")
     parser.add_argument("--batch-metadata", choices=("auto", "0", "1"), default="auto")
     parser.add_argument("--verify", type=int, choices=(0, 1), default=1,
                         help="1 = run 2-epoch end-to-end X->Y verification before timing; 0 = timing only")

@@ -433,7 +433,9 @@ private:
             if constexpr (requires(IO& io) { io.help_copy(layout_); }) {
                 const uint32_t max_owners = run_.shape.local_experts() < kMaxParallelOwners
                     ? run_.shape.local_experts() : kMaxParallelOwners;
-                if (phase == 5u && (local_id_ >= max_owners || wait_iters >= 2u)) {
+                const uint32_t owner_base = arrival_owner_base(run_.shape.rank, pool_size_, run_.shape.local_experts());
+                const uint32_t rel = local_id_ >= owner_base ? (local_id_ - owner_base) : (local_id_ + pool_size_ - owner_base);
+                if (phase == 5u && (rel >= max_owners || wait_iters >= 2u)) {
                     if (io_.help_copy(layout_)) {
                         ++wait_iters;
                         continue;
@@ -1093,7 +1095,9 @@ private:
                  (L > kMaxParallelOwners) ||
                  (L > pool_size_ * kWeightPoolSlots);
         const uint32_t limit = chain_ && L > kWeightPoolSlots ? kWeightPoolSlots : L;
-        for (uint32_t e = local_id_; e < limit; e += pool_size_) active_experts_ |= 1u << e;
+        const uint32_t owner_base = arrival_owner_base(run_.shape.rank, pool_size_, L);
+        const uint32_t rel = local_id_ >= owner_base ? (local_id_ - owner_base) : (local_id_ + pool_size_ - owner_base);
+        for (uint32_t e = rel; e < limit; e += pool_size_) active_experts_ |= 1u << e;
         ctrl_ready_ = !fused || local_id_ == 0u;
         shared_done_ = shared == compute_early_shared_cap(shared);
     }

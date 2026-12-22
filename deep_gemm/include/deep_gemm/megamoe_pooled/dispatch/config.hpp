@@ -451,6 +451,13 @@ struct ArrivalSegment {
 inline constexpr uint32_t kTaskRows = 20u;
 inline constexpr uint32_t kMaxParallelOwners = kFastWqeMaxLocalExperts;
 inline constexpr uint32_t kTaskSlots = 5u;
+
+// Place arrival/recv expert owners on the half of Pool D opposite to intra-node MTE send
+// (same-node peers map to peer % N_D), avoiding MTE send/recv contention on even nodes.
+__aicore__ constexpr uint32_t arrival_owner_base(uint32_t rank, uint32_t pool_size, uint32_t local_experts) {
+    return (pool_size >= 16u && local_experts <= pool_size / 2u && ((rank / 8u) & 1u) == 0u)
+        ? (pool_size / 2u) : 0u;
+}
 struct alignas(64) CopyTask {
     uint64_t state;
     uint32_t begin, rows;

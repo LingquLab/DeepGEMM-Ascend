@@ -391,6 +391,65 @@ struct Queue {
         return cursor >= num_ranks;
     }
 
+    // Append up to max_ready 4-byte cross-node Ready WRITE WQEs directly behind
+    // base_count data WQEs in an external UB WQE buffer so Data + Ready flush in
+    // one single doorbell and one CQE. Returns number of Ready WQEs appended, or
+    // kNone if the peer count exceeds max_ready or a peer lacks ctrl_base.
+    __aicore__ uint32_t append_ready_wqes(__ubuf__ uint8_t* wqe_buf, uint32_t base_count,
+                                          uint32_t max_ready, __ubuf__ const CachedPeer* peers,
+                                          uint32_t num_ranks, uint32_t self_rank,
+                                          uint32_t worker_id, uint32_t word_base,
+                                          uint64_t staging_src) {
+        if (error) return kNone;
+        uint32_t chunk = 0u;
+        for (uint32_t k = 0u; k < num_ranks; ++k) {
+            if (k == self_rank || is_mte(peers[k].backend)) continue;
+            if (!peers[k].header[5]) {
+                error = TileXR::TILEXR_UDMA_STATUS_INVALID;
+                return kNone;
+            }
+            ++chunk;
+        }
+        if (chunk > max_ready) return kNone;
+        if (!chunk) {
+            if (base_count) {
+                auto* last = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(
+                    wqe_buf + (base_count - 1u) * kWqeBytes);
+                last->flag = TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
+            }
+            return 0u;
+        }
+        constexpr uint32_t depth = TileXR::TILEXR_UDMA_SQ_BB_COUNT;
+        constexpr uint64_t position = 0x8000ffffull;
+        const uint64_t rel_offset = uint64_t{self_rank} * kSignalStrideBytes +
+                                    uint64_t{word_base + worker_id} * sizeof(uint32_t);
+        uint32_t emitted = 0u;
+        for (uint32_t k = 0u; k < num_ranks; ++k) {
+            if (k == self_rank || is_mte(peers[k].backend)) continue;
+            const auto* peer = peers + k;
+            const uint32_t seq_head = head + base_count + emitted;
+            auto* wqe_bytes = wqe_buf + (base_count + emitted) * kWqeBytes;
+            auto* words = reinterpret_cast<__ubuf__ uint64_t*>(wqe_bytes);
+            const uint64_t owner = static_cast<uint64_t>((seq_head & depth) == 0u) << 31u;
+            words[0] = (peer->header[0] & ~position) | owner | (seq_head & (depth - 1u));
+            words[1] = peer->header[1];
+            words[2] = peer->header[2];
+            words[3] = peer->header[3];
+            words[4] = peer->header[4];
+            words[5] = peer->header[5] + rel_offset;
+            words[6] = (uint64_t{peer->local_token} << 32u) | 4u;
+            words[7] = staging_src;
+            reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe_bytes)->flag =
+                (emitted + 1u == chunk) ? TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION
+                                        : TileXR::TILEXR_UDMA_SQE_FLAG_STRONG_ORDER;
+#ifdef DEEP_GEMM_COMBINE_D7
+            if (k < kTracePeers) trace.ready_mask |= uint64_t{1} << k;
+#endif
+            ++emitted;
+        }
+        return chunk;
+    }
+
     // Continue the bounded poll only after retiring a valid, available CQE.
     __aicore__ bool can_poll() const { return sq && !error && tail != committed; }
     __aicore__ bool poll_one() {
@@ -655,6 +714,200 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
         header->bad_flag = 0u;
         header->urma_count = total_urma;
         header->mte_count = total_rows - total_urma;
+    }
+}
+
+// 192-thread (6-warp, zero register spill) chunked SIMT VF for 4-Wave token
+// streaming: filters all <=1024 rows owned by this Send worker for
+// token in [wave_lo, wave_hi), validates all rows when validate_all != 0,
+// emits cross-node URMA WQEs into wqe_out and intra-node MTE jobs into mte_jobs.
+__simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_wave_vf(
+    __ubuf__ SimtWaveHeader* header,
+    __ubuf__ const uint8_t* row_cache,
+    __ubuf__ const CachedPeer* peers,
+    __ubuf__ uint32_t* scratch,
+    __ubuf__ SimtMteJob* mte_jobs,
+    __ubuf__ uint8_t* wqe_out) {
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t warp = tid >> 5u;
+    const uint32_t lane = tid & 31u;
+    const uint32_t total_rows = header->total_rows;
+    const uint32_t block_count = header->block_count;
+    const uint32_t row_bytes = header->row_bytes;
+    const uint32_t num_ranks = header->num_ranks;
+    const uint32_t self_rank = header->self_rank;
+    const uint32_t max_tokens = header->max_tokens;
+    const uint32_t num_tokens = header->num_tokens;
+    const uint32_t num_topk = header->num_topk;
+    const uint32_t start_head = header->start_head;
+    const uint32_t uniform16 = header->uniform16;
+    const uint32_t wave_lo = header->wave_lo;
+    const uint32_t wave_hi = header->wave_hi;
+    const uint32_t validate_all = header->validate_all;
+    const uint32_t max_wqes = header->max_wqes;
+    const uint32_t max_mte = header->max_mte;
+    const uint64_t z_base = header->z_base;
+    const uint64_t z_bytes = header->z_bytes;
+    const uint64_t self_return_base = header->self_return_base;
+    const uint64_t return_bytes = header->return_bytes;
+    const uint64_t max_return_id = header->max_return_id;
+
+    __ubuf__ uint32_t* warp_u = scratch;
+    __ubuf__ uint32_t* warp_m = scratch + 8u;
+    __ubuf__ uint32_t* warp_u_off = scratch + 16u;
+    __ubuf__ uint32_t* warp_m_off = scratch + 24u;
+    __ubuf__ uint32_t* warp_bad = scratch + 32u;
+    __ubuf__ uint32_t* summary = scratch + 40u;
+
+    constexpr uint32_t kSqDepth = TileXR::TILEXR_UDMA_SQ_BB_COUNT;
+    constexpr uint64_t kPosMask = 0x8000ffffull;
+
+    uint32_t urma_total = 0u;
+    uint32_t mte_total = 0u;
+
+    for (uint32_t base = 0u; base < total_rows; base += kSimtThreads) {
+        const uint32_t idx = base + tid;
+        uint32_t is_urma = 0u;
+        uint32_t is_mte = 0u;
+        uint32_t local_bad = 0u;
+        uint32_t src_rank = 0u;
+        uint64_t src = 0u;
+        uint64_t dst = 0u;
+
+        if (idx < total_rows) {
+            uint32_t k = 0u;
+            uint32_t local_row = 0u;
+            if (uniform16) {
+                k = idx >> 4u;
+                local_row = idx & 15u;
+            } else {
+                for (; k + 1u < block_count; ++k) {
+                    if (idx < header->row_prefix[k + 1u]) break;
+                }
+                local_row = idx - header->row_prefix[k];
+            }
+            auto* row_ptr = reinterpret_cast<__ubuf__ const RowDesc*>(
+                row_cache + header->ub_offset[k]) + local_row;
+            src_rank = row_ptr->src_rank;
+            const uint32_t token = row_ptr->token;
+            const uint32_t topk_pos = row_ptr->topk_pos;
+            const uint32_t return_id = row_ptr->return_id;
+            const bool in_wave = token >= wave_lo && token < wave_hi;
+            if (in_wave || validate_all) {
+                const bool bad_route = src_rank >= num_ranks || token >= max_tokens ||
+                    (src_rank == self_rank && token >= num_tokens) ||
+                    topk_pos >= num_topk || return_id >= max_return_id;
+                if (bad_route) {
+                    local_bad = 1u;
+                } else {
+                    const uint32_t slot = header->slot[k];
+                    const uint32_t m = header->begin[k] + local_row;
+                    const uint64_t z_offset = (uint64_t{slot} * kBlockM + m) * row_bytes;
+                    const uint64_t offset = uint64_t{return_id} * row_bytes;
+                    if (z_offset > z_bytes || row_bytes > z_bytes - z_offset ||
+                        offset > return_bytes || row_bytes > return_bytes - offset) {
+                        local_bad = 1u;
+                    } else if (in_wave) {
+                        src = z_base + z_offset;
+                        if (src_rank == self_rank) {
+                            dst = self_return_base + offset;
+                            is_mte = 1u;
+                        } else {
+                            const auto* peer = peers + src_rank;
+                            dst = peer->return_base + offset;
+                            const uint32_t backend = peer->backend;
+                            const bool mte_backend = backend == static_cast<uint32_t>(CommBackend::kMte) ||
+                                                     backend == static_cast<uint32_t>(CommBackend::kLocalCopy);
+                            if (mte_backend) is_mte = 1u;
+                            else is_urma = 1u;
+                        }
+                    }
+                }
+            }
+        }
+
+        uint32_t wu = is_urma;
+        uint32_t wm = is_mte;
+        #pragma unroll
+        for (uint32_t delta = 1u; delta < 32u; delta <<= 1u) {
+            const uint32_t pu = asc_shfl_up(wu, delta);
+            const uint32_t pm = asc_shfl_up(wm, delta);
+            if (lane >= delta) { wu += pu; wm += pm; }
+        }
+        const uint32_t prev_wu = asc_shfl_up(wu, 1u);
+        const uint32_t prev_wm = asc_shfl_up(wm, 1u);
+        const uint32_t bad_mask = asc_ballot(local_bad != 0u);
+        if (lane == 31u) {
+            warp_u[warp] = wu;
+            warp_m[warp] = wm;
+            warp_bad[warp] = bad_mask;
+        }
+        asc_syncthreads();
+
+        if (warp == 0u) {
+            uint32_t su = lane < kSimtWarps ? warp_u[lane] : 0u;
+            uint32_t sm = lane < kSimtWarps ? warp_m[lane] : 0u;
+            uint32_t sb = lane < kSimtWarps ? warp_bad[lane] : 0u;
+            #pragma unroll
+            for (uint32_t delta = 1u; delta < 8u; delta <<= 1u) {
+                const uint32_t pu = asc_shfl_up(su, delta);
+                const uint32_t pm = asc_shfl_up(sm, delta);
+                const uint32_t pb = asc_shfl_up(sb, delta);
+                if (lane >= delta) { su += pu; sm += pm; sb |= pb; }
+            }
+            const uint32_t prev_su = asc_shfl_up(su, 1u);
+            const uint32_t prev_sm = asc_shfl_up(sm, 1u);
+            if (lane < kSimtWarps) {
+                warp_u_off[lane] = lane ? prev_su : 0u;
+                warp_m_off[lane] = lane ? prev_sm : 0u;
+            }
+            if (lane == kSimtWarps - 1u) {
+                summary[0] = su;
+                summary[1] = sm;
+                summary[2] = sb;
+            }
+        }
+        asc_syncthreads();
+
+        if (summary[2]) {
+            if (tid == 0u) header->bad_flag = 1u;
+            return;
+        }
+        const uint32_t chunk_u = summary[0];
+        const uint32_t chunk_m = summary[1];
+        if (urma_total + chunk_u > max_wqes || mte_total + chunk_m > max_mte) {
+            if (tid == 0u) header->bad_flag = 2u;
+            return;
+        }
+        if (is_urma) {
+            const uint32_t pos = urma_total + warp_u_off[warp] + (lane ? prev_wu : 0u);
+            const auto* peer = peers + src_rank;
+            auto* wqe_bytes = wqe_out + pos * Queue::kWqeBytes;
+            auto* w = reinterpret_cast<__ubuf__ uint64_t*>(wqe_bytes);
+            const uint32_t seq_head = start_head + pos;
+            const uint64_t owner = static_cast<uint64_t>((seq_head & kSqDepth) == 0u) << 31u;
+            w[0] = (peer->header[0] & ~kPosMask) | owner | (seq_head & (kSqDepth - 1u));
+            w[1] = peer->header[1];
+            w[2] = peer->header[2];
+            w[3] = peer->header[3];
+            w[4] = peer->header[4];
+            w[5] = dst;
+            w[6] = (uint64_t{peer->local_token} << 32u) | row_bytes;
+            w[7] = src;
+        } else if (is_mte) {
+            const uint32_t pos = mte_total + warp_m_off[warp] + (lane ? prev_wm : 0u);
+            mte_jobs[pos].src = src;
+            mte_jobs[pos].dst = dst;
+        }
+        urma_total += chunk_u;
+        mte_total += chunk_m;
+        asc_syncthreads();
+    }
+
+    if (tid == 0u) {
+        header->bad_flag = 0u;
+        header->urma_count = urma_total;
+        header->mte_count = mte_total;
     }
 }
 #endif

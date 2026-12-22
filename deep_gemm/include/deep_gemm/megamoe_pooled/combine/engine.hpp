@@ -49,9 +49,18 @@ struct Engine {
     uint32_t hits[(kMaxRanks + 31u) / 32u]{};
     bool data_done = false, all_data_done = false, ready_posted = false, notified = false, releases_done = false;
     bool cross_ready_posted = false, mte_done_local = false, all_mte_done = false, local_ready_posted = false;
+    bool wave_reduce_mode = false, wave_send_checked = false, wave_send_active = false, wave_ack_pending = false;
+    bool wave_mte_local_done = false, wave_mte_all_done = false;
+    bool wave_ready_flags[kNumWaves]{};
     bool reduce_ready = false, reduced = false, failed = false;
     bool d_ended = false, first_data_flushed = false, notify_local_pass = false;
     uint32_t total_blocks = kNone, piggyback_peer = 0u, mte_notify_peer = 0u;
+    uint32_t cur_wave = 0u, wave_plan_wave = 0u, wave_plan_next = 0u, plans_fenced = 0u;
+    uint32_t wave_issued = 0u, wave_mte_step = 0u, wave_mte_peer = 0u, wave_block_count = 0u;
+    uint64_t wave_all_goal = 0u;
+    PreparedBlock wave_blocks[kMaxWaveBlocks]{};
+    uint32_t wave_hits[kNumWaves][(kMaxRanks + 31u) / 32u]{};
+    uint32_t wave_mte_hits[kNumWaves][(kMaxAIVCores + 31u) / 32u]{};
     uint32_t data_done_hits[(kMaxAIVCores + 31u) / 32u]{};
     uint32_t mte_done_hits[(kMaxAIVCores + 31u) / 32u]{};
     uint32_t notify_hits[(kMaxAIVCores + 31u) / 32u]{};
@@ -63,9 +72,14 @@ struct Engine {
         : io(adapter), id(local_id), workers(pool_size), g(groups(pool_size)),
           p(private_layout(io.run.shape.num_block_slots, pool_size, io.run.shape.num_ranks)),
           reduce_id(reduce_slot(local_id, pool_size)), reduce_count(reduce_workers(pool_size)),
-          tokens(reduce_range(local_id, pool_size, io.run.shape.num_tokens)),
+          tokens((wave_reduce_enabled(io.run.shape, pool_size) && adapter.ready_senders() > 1u)
+                 ? wave_reduce_range(local_id, pool_size, io.run.shape.num_tokens,
+                                     io.run.shape.num_max_tokens_per_rank, 0u)
+                 : reduce_range(local_id, pool_size, io.run.shape.num_tokens)),
           next_token(tokens.begin), next_peer(local_id),
-          reduced(reduce_id == kNone), mte_notify_peer(local_id) {}
+          wave_reduce_mode(wave_reduce_enabled(io.run.shape, pool_size) && adapter.ready_senders() > 1u),
+          reduced(reduce_id == kNone), mte_notify_peer(local_id),
+          wave_plan_next(tokens.begin) {}
 
     __aicore__ void fail(ErrorCode code, ObjectKind kind, uint32_t obj,
                          uint32_t expected, uint32_t observed) {
@@ -130,6 +144,41 @@ struct Engine {
                 }
                 hits[k / 32u] |= bit;
                 io.observed_ready(k);
+            }
+        }
+        if (ready) io.acquire_barrier();
+        return ready;
+    }
+
+    __aicore__ bool wave_ready(uint32_t wave) {
+        if (wave + 1u == kNumWaves) return all_ready();
+        const uint32_t senders = io.ready_senders();
+        const uint32_t wb = wave_ctrl_word_base(wave);
+        bool fast_ready = false;
+        if (io.poll_all_ready_fast(wb, senders, fast_ready)) {
+            if (!fast_ready) return false;
+            io.acquire_barrier();
+            if (wave == 0u) io.observed_ready(0u);
+            return true;
+        }
+        bool ready = true;
+        for (uint32_t k = 0u; k < io.run.shape.num_ranks; ++k) {
+            const uint32_t bit = uint32_t{1} << (k % 32u);
+            if (!(wave_hits[wave][k / 32u] & bit)) {
+                bool peer_ready = true;
+                for (uint32_t w = 0u; w < senders; ++w) {
+                    if (io.load_ready_word(k, wb + w) != io.run.epoch &&
+                        io.load_ready_word(k, w) != io.run.epoch) {
+                        peer_ready = false;
+                        break;
+                    }
+                }
+                if (!peer_ready) {
+                    ready = false;
+                    continue;
+                }
+                wave_hits[wave][k / 32u] |= bit;
+                if (wave == 0u) io.observed_ready(k);
             }
         }
         if (ready) io.acquire_barrier();
@@ -204,6 +253,13 @@ struct Engine {
     }
 
     __aicore__ bool retire(bool step_stop_clean = false) {
+        if (wave_ack_pending && io.mte_idle() && io.completed(wave_all_goal)) {
+            if (step_stop_clean ? io.local_stopped() : io.stopped(StopSite::ack)) return false;
+            rows_since_stop = 0;
+            io.release_barrier();
+            for (uint32_t k = 0u; k < wave_block_count; ++k) write_ack_relaxed(wave_blocks[k].block);
+            wave_ack_pending = false;
+        }
         if (!pending_count || !io.completed(pending[head].goal)) return true;
         if (step_stop_clean ? io.local_stopped() : io.stopped(StopSite::ack)) return false;
         rows_since_stop = 0;
@@ -410,9 +466,111 @@ struct Engine {
         return true;
     }
 
+    __aicore__ bool try_start_wave_send(uint32_t slots) {
+        if (!io.supports_wave_send() || !check_d_end()) return false;
+        if (!total_blocks || total_blocks > kMaxWaveBlocks || total_blocks > slots) return false;
+        for (uint32_t b = 0u; b < total_blocks; ++b) {
+            if (io.load_relaxed(io.run.regions.plan_ready, b) != 1u ||
+                io.load_relaxed(io.run.regions.g_done, b) != 1u) return false;
+        }
+        io.acquire_barrier();
+        uint32_t ub_used = 0u, total_rows = 0u;
+        for (uint32_t b = 0u; b < total_blocks; ++b) {
+            const auto desc = io.block(b);
+            if (desc.epoch != io.run.epoch || desc.b != b || desc.kind != 0u ||
+                !desc.valid || desc.valid > kBlockM) return false;
+            const auto seg = partition(desc.valid, desc.b, id, g.send);
+            const uint32_t rows = seg.end - seg.begin;
+            const uint32_t stride = (rows * sizeof(RowDesc) + 31u) & ~31u;
+            if (total_rows + rows > kMaxWaveRows || ub_used + stride > kWaveRowCacheBytes) return false;
+            wave_blocks[b] = {desc.b, b, seg.begin, seg.end, desc.kind, ub_used};
+            ub_used += stride;
+            total_rows += rows;
+        }
+        wave_block_count = total_blocks;
+        io.prepare_wave_rows(wave_blocks, wave_block_count);
+        wave_send_active = true;
+        return true;
+    }
+
+    __aicore__ void advance_wave_send() {
+        while (wave_issued < kNumWaves && !failed) {
+            if (wave_issued > 0u && io.local_stopped()) return;
+            io.begin_slot();
+            uint32_t u = 0u, m = 0u;
+            const int32_t rc = io.send_wave(wave_blocks, wave_block_count, wave_issued, u, m);
+            io.end_slot();
+            if (io.transport_error()) {
+                fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
+                return;
+            }
+            if (rc == 0) return;
+            if (rc < 0) {
+                if (wave_issued == 0u) {
+                    wave_send_active = false;
+                    return;
+                }
+                fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, wave_issued, 0u);
+                return;
+            }
+            ++wave_issued;
+        }
+        if (wave_issued == kNumWaves && !cross_ready_posted) {
+            wave_all_goal = io.data_issued();
+            wave_ack_pending = true;
+            for (uint32_t k = 0u; k < wave_block_count; ++k) io.submitted_block(false, 1u);
+            submitted = total_blocks;
+            high_water = total_blocks;
+            next_block = total_blocks;
+            cross_ready_posted = true;
+        }
+        while (wave_issued == kNumWaves && wave_mte_step < kNumWaves && !failed) {
+            const uint32_t v = wave_mte_step;
+            const uint32_t wb = wave_ctrl_word_base(v);
+            if (!wave_mte_local_done) {
+                io.drain_mte_wave(v);
+                if (io.local_stopped()) return;
+                io.store_ready_word(io.run.shape.rank, wb + id, io.run.epoch);
+                io.private_store(p.mte_done + uint64_t{v} * g.send + id, io.run.epoch);
+                wave_mte_local_done = true;
+            }
+            if (!wave_mte_all_done) {
+                if (!collect_private(p.mte_done + uint64_t{v} * g.send, g.send, wave_mte_hits[v])) return;
+                wave_mte_all_done = true;
+                wave_mte_peer = id;
+            }
+            while (wave_mte_peer < io.run.shape.num_ranks) {
+                if (wave_mte_peer == io.run.shape.rank || !io.is_mte_peer(wave_mte_peer)) {
+                    wave_mte_peer += g.send;
+                    continue;
+                }
+                if (io.local_stopped() || !io.notify_mte_peer_all(wave_mte_peer, wb)) return;
+                wave_mte_peer += g.send;
+            }
+            ++wave_mte_step;
+            wave_mte_local_done = false;
+            wave_mte_all_done = false;
+        }
+        if (wave_mte_step == kNumWaves) {
+            mte_done_local = all_mte_done = local_ready_posted = ready_posted = true;
+            retire();
+        }
+    }
+
     __aicore__ void advance_push() {
         if (!retire()) return;
         const uint32_t slots = io.run.shape.num_block_slots;
+        if (wave_send_active) {
+            advance_wave_send();
+            return;
+        }
+        if (submitted == 0u && !wave_send_checked) {
+            wave_send_checked = true;
+            if (try_start_wave_send(slots)) {
+                advance_wave_send();
+                if (wave_send_active || failed) return;
+            }
+        }
         const bool ended = check_d_end();
         const uint32_t limit = ended ? total_blocks : kNone;
         if (ended && high_water > limit) {
@@ -639,7 +797,8 @@ struct Engine {
                     ready_posted = true;
                 }
             }
-            if (ready_posted && !notified && !pending_count && io.drained() && !io.transport_error() &&
+            if (ready_posted && !notified && !wave_ack_pending && !pending_count && io.drained() &&
+                !io.transport_error() &&
                 !(step_stop_clean ? io.local_stopped() : io.stopped(StopSite::notify))) {
                 if (!data_done) {
                     io.private_store(p.data_done + id, io.run.epoch);
@@ -812,6 +971,55 @@ struct Engine {
         return true;
     }
 
+    __aicore__ bool prepare_wave_plans() {
+        const auto& shape = io.run.shape;
+        while (wave_plan_wave < kNumWaves && planned < kPlanCapacity) {
+            const auto r = wave_reduce_range(id, workers, shape.num_tokens,
+                                             shape.num_max_tokens_per_rank, wave_plan_wave);
+            if (wave_plan_next < r.begin) wave_plan_next = r.begin;
+            if (wave_plan_next >= r.end) {
+                ++wave_plan_wave;
+                if (wave_plan_wave < kNumWaves)
+                    wave_plan_next = wave_reduce_range(id, workers, shape.num_tokens,
+                                                       shape.num_max_tokens_per_rank, wave_plan_wave).begin;
+                continue;
+            }
+            const uint32_t remaining = r.end - wave_plan_next;
+            const uint32_t space = kPlanCapacity - planned;
+            const uint32_t batch = remaining < space ? remaining : space;
+            if (io.local_stopped(true)) return false;
+            io.prepare_token_meta(wave_plan_next, batch);
+            bool ok = true;
+            for (uint32_t i = 0u; i < batch; ++i) {
+                if (i % kReduceLocalStopInterval == 0u && io.local_stopped(true)) { ok = false; break; }
+                const uint32_t token = wave_plan_next + i;
+                const uint32_t mask = io.expect_cached(i);
+                if (shape.num_topk < 32u && mask >> shape.num_topk) {
+                    fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kReturnSlot, token, 0, mask);
+                    ok = false; break;
+                }
+                auto* dst = io.plan_cache() + planned + i;
+                uint32_t count = 0u;
+                for (uint32_t k = 0u; k < shape.num_topk; ++k) {
+                    if (!(mask & (uint32_t{1} << k))) continue;
+                    const uint32_t u = io.mapping_cached(i, k);
+                    if (u >= uint64_t{shape.num_topk} * shape.num_max_tokens_per_rank) {
+                        fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kReturnSlot, token, 0, u);
+                        ok = false; break;
+                    }
+                    dst->ids[count++] = u;
+                }
+                if (!ok) break;
+                dst->count = count;
+            }
+            io.finish_token_meta();
+            if (!ok) return false;
+            planned += batch;
+            wave_plan_next += batch;
+        }
+        return true;
+    }
+
     __aicore__ bool take_plan(uint32_t token, TokenPlan& plan) {
         if (plan_cursor == planned) return resolve_token(token, plan.ids, plan.count);
         const auto* src = io.plan_cache() + plan_cursor++;
@@ -856,6 +1064,53 @@ struct Engine {
         const bool pipeline = workers > 1u && run.shape.hidden == 5120u && run.shape.num_topk == 6u &&
             !run.shape.num_shared_experts && !run.output_is_fp32 && !run.enable_rms_norm &&
             (DEEP_GEMM_COMBINE_SLICE_CHANNELS == 0 || DEEP_GEMM_COMBINE_SLICE_CHANNELS == 5120);
+        if (wave_reduce_mode) {
+            if (io.load_relaxed(run.regions.route_ready) != run.epoch) return;
+            io.acquire_barrier();
+            while (cur_wave < kNumWaves) {
+                if (!wave_ready_flags[cur_wave]) {
+                    if (!wave_ready(cur_wave)) {
+                        if (pipeline) prepare_wave_plans();
+                        return;
+                    }
+                    if (io.stopped(StopSite::reduce)) return;
+                    wave_ready_flags[cur_wave] = true;
+                    if (cur_wave + 1u == kNumWaves) reduce_ready = true;
+                    if (pipeline) {
+                        if (!prepare_wave_plans()) return;
+                        if (planned > plans_fenced) {
+                            io.fence_plans();
+                            plans_fenced = planned;
+                        }
+                    }
+                }
+                if (next_token < tokens.end) {
+                    if (pipeline) {
+                        if (!reduce_pipelined()) return;
+                    } else {
+                        for (uint32_t i = 0u; i < kReduceTokensPerStep && next_token < tokens.end; ++i) {
+                            if (i % kReduceLocalStopInterval == 0u && io.local_stopped(true)) return;
+                            uint32_t ids[kMaxTopk], count = 0u;
+                            if (!resolve_token(next_token, ids, count) || !io.reduce(next_token, ids, count)) return;
+                            next_token += tokens.stride;
+                        }
+                    }
+                    if (next_token < tokens.end) return;
+                }
+                prefetch_primed = false;
+                io.finish_reduce();
+                ++cur_wave;
+                if (cur_wave < kNumWaves) {
+                    tokens = wave_reduce_range(id, workers, run.shape.num_tokens,
+                                               run.shape.num_max_tokens_per_rank, cur_wave);
+                    next_token = tokens.begin;
+                }
+            }
+            if (io.stopped(StopSite::reduce)) return;
+            io.private_store(p.reduce_done + reduce_id, io.run.epoch);
+            reduced = true;
+            return;
+        }
         if (!reduce_ready) {
             if (io.load_relaxed(run.regions.route_ready) != run.epoch) return;
             io.acquire_barrier();
@@ -922,7 +1177,8 @@ struct Engine {
             // StopSite::step just succeeded above; avoid redundant 32-rank
             // PeerAbort scans on the tail_wait -> data_done -> Ready path.
             bool step_stop_clean = true;
-            const bool tail_wait = !data_done && d_ended && submitted == total_blocks &&
+            const bool wave_pending = wave_send_active && !ready_posted;
+            const bool tail_wait = !data_done && !wave_pending && d_ended && submitted == total_blocks &&
                                    !push.active && io.mte_idle();
             if (!data_done) {
                 if (tail_wait) {
@@ -937,8 +1193,9 @@ struct Engine {
             }
             // Prioritize DataDone/Ready publication before BlockFree checks once
             // all blocks are submitted so Free polling never delays RankReady.
+            const bool wave_active_mte = wave_send_active && !ready_posted;
             bool finish_ran = false;
-            if (!failed && !notified &&
+            if (!failed && !notified && !wave_active_mte &&
                 (tail_wait || data_done ||
                  (io.ready_senders() > 1u && d_ended && submitted == total_blocks && !push.active))) {
                 send_finish(step_stop_clean);
@@ -955,7 +1212,7 @@ struct Engine {
                 }
             }
             if (!failed) {
-                if (!notified && !finish_ran) send_finish(false);
+                if (!notified && !finish_ran && !wave_active_mte) send_finish(false);
                 finish_releases();
             }
         }

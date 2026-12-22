@@ -21,7 +21,8 @@ struct DeviceIO {
     MteRowOps mte_ops;
     SegmentMte<MteRowOps> mte;
     bool async_mte;
-    uint32_t deferred_mte_count = 0u;
+    uint32_t deferred_mte_count = 0u, deferred_mte_cursor = 0u;
+    uint32_t wave_mte_begin[kNumWaves]{}, wave_mte_end[kNumWaves]{};
     __ubuf__ CachedPeer* peers = nullptr;
     uint32_t first_row = 0, row_base_offset = kRowCacheOffset, meta_map_offset = 0;
     Reducer<Out, RMS> reducer;
@@ -226,7 +227,13 @@ struct DeviceIO {
     __aicore__ bool supports_simt_batch() const {
         return async_mte && peers && data.sq && mte_ops.ub.simt != 0u;
     }
-    __aicore__ bool mte_idle() const { return mte.idle() && !deferred_mte_count; }
+    __aicore__ bool supports_wave_send() const {
+        const uint32_t n = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
+        return async_mte && peers && mte_ops.ub.simt != 0u && mte_ops.ub.wave != 0u &&
+               mte_ops.ub.deferred_mte != 0u && wave_reduce_enabled(run.shape, n);
+    }
+    __aicore__ uint64_t data_issued() const { return data.issued; }
+    __aicore__ bool mte_idle() const { return mte.idle() && deferred_mte_cursor >= deferred_mte_count; }
     __aicore__ bool is_mte_peer(uint32_t peer) const {
         return peer == run.shape.rank || (peers && is_mte(peers[peer].backend));
     }
@@ -295,17 +302,32 @@ struct DeviceIO {
             static_cast<uintptr_t>(mte_ops.ub.deferred_mte));
     }
     __aicore__ void drain_mte(DrainReason why) {
-        if (deferred_mte_count) {
-            const uint32_t count = deferred_mte_count;
-            deferred_mte_count = 0u;
+        if (deferred_mte_cursor < deferred_mte_count) {
+            const uint32_t begin = deferred_mte_cursor;
+            const uint32_t end = deferred_mte_count;
+            deferred_mte_cursor = deferred_mte_count = 0u;
             if (why != DrainReason::abort) {
                 const uint32_t bytes = run.shape.hidden * 2u;
                 auto* jobs = deferred_mte_jobs();
-                for (uint32_t i = 0u; i < count; ++i) {
+                for (uint32_t i = begin; i < end; ++i) {
                     mte.submit(jobs[i].src, jobs[i].dst, bytes);
                 }
             }
         }
+        mte.drain();
+    }
+    __aicore__ void drain_mte_wave(uint32_t wave) {
+        const uint32_t begin = wave_mte_begin[wave];
+        const uint32_t end = wave_mte_end[wave];
+        if (begin < end) {
+            const uint32_t bytes = run.shape.hidden * 2u;
+            auto* jobs = deferred_mte_jobs();
+            for (uint32_t i = begin; i < end; ++i) {
+                mte.submit(jobs[i].src, jobs[i].dst, bytes);
+            }
+        }
+        if (end > deferred_mte_cursor) deferred_mte_cursor = end;
+        if (deferred_mte_cursor >= deferred_mte_count) deferred_mte_cursor = deferred_mte_count = 0u;
         mte.drain();
     }
     __aicore__ void flush_data(uint32_t threshold) {
@@ -386,6 +408,150 @@ struct DeviceIO {
     __aicore__ __ubuf__ uint8_t* simt_wqe_out() const {
         return reinterpret_cast<__ubuf__ uint8_t*>(
             static_cast<uintptr_t>(mte_ops.ub.simt + kSimtWqeOutOffset));
+    }
+    __aicore__ __ubuf__ SimtWaveHeader* wave_header() const {
+        return reinterpret_cast<__ubuf__ SimtWaveHeader*>(
+            static_cast<uintptr_t>(mte_ops.ub.wave + kWaveHeaderOffset));
+    }
+    __aicore__ __ubuf__ uint8_t* wave_row_cache() const {
+        return reinterpret_cast<__ubuf__ uint8_t*>(
+            static_cast<uintptr_t>(mte_ops.ub.wave + kWaveRowCacheOffset));
+    }
+    __aicore__ __ubuf__ uint8_t* wave_wqe_out() const {
+        return reinterpret_cast<__ubuf__ uint8_t*>(
+            static_cast<uintptr_t>(mte_ops.ub.wave + kWaveWqeOutOffset));
+    }
+
+    __aicore__ void prepare_wave_rows(const PreparedBlock* items, uint32_t count) {
+        if (!async_mte || !mte_ops.ub.wave) return;
+        bool copied = false;
+        auto* cache = wave_row_cache();
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (items[i].begin >= items[i].end) continue;
+            if (!copied) {
+                fence<PIPE_S, PIPE_MTE2>(7u);
+                copied = true;
+            }
+            const uint32_t bytes = (items[i].end - items[i].begin) * sizeof(RowDesc);
+            auto* src = row_desc_ptr(run.workspace_base, run.regions, items[i].slot, items[i].begin);
+            asc_copy_gm2ub_align(cache + items[i].ub_offset, reinterpret_cast<__gm__ uint8_t*>(src),
+                1, bytes, 0, 0, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                bytes, (bytes + 31u) & ~31u);
+        }
+        if (copied) {
+            fence<PIPE_MTE2, PIPE_S>(7u);
+            asc_sync_data_barrier(DSB_UB);
+        }
+    }
+
+    // Build and flush one Wave of cross-node URMA data WQEs + Piggyback Wave Ready WQEs
+    // in a single fused doorbell (for <=64 cross-node peers), deferring intra-node MTE
+    // jobs into wave_mte_begin[wave]..wave_mte_end[wave].
+    // Returns: 1 = wave issued, 0 = SQ/CQ pressure (retry after poll), -1 = abort/fallback.
+    __aicore__ int32_t send_wave(const PreparedBlock* items, uint32_t count, uint32_t wave,
+                                 uint32_t& urma_out, uint32_t& mte_out) {
+        urma_out = mte_out = 0u;
+        if (!supports_wave_send() || !count || count > kMaxWaveBlocks || data.error) return -1;
+        uint32_t total_rows = 0u;
+        bool uniform16 = true;
+        for (uint32_t k = 0u; k < count; ++k) {
+            const uint32_t n = items[k].end - items[k].begin;
+            if (n != 16u) uniform16 = false;
+            total_rows += n;
+        }
+        if (total_rows > kMaxWaveRows) return -1;
+        uint32_t cross_peers = 0u;
+        for (uint32_t r = 0u; r < run.shape.num_ranks; ++r)
+            if (r != run.shape.rank && !is_mte(peers[r].backend)) ++cross_peers;
+        if (cross_peers > kWaveMaxReadyWqes) return -1;
+        if (cross_peers > 0u && !data.sq) return -1;
+        if (cross_peers > 0u && data.staged) data.flush();
+
+        const uint32_t stride = (run.shape.num_max_tokens_per_rank + kNumWaves - 1u) / kNumWaves;
+        const uint32_t w_lo = wave * stride;
+        const uint32_t w_hi = w_lo + stride;
+        auto* hdr = wave_header();
+        if (wave == 0u) {
+            hdr->z_base = run.workspace_base + run.regions.z.offset;
+            hdr->z_bytes = run.regions.z.bytes;
+            hdr->self_return_base = run.workspace_base + run.regions.return_buf.offset;
+            hdr->return_bytes = run.regions.return_buf.bytes;
+            hdr->max_return_id = uint64_t{run.shape.num_topk} * run.shape.num_max_tokens_per_rank;
+            hdr->row_bytes = run.shape.hidden * 2u;
+            hdr->num_ranks = run.shape.num_ranks;
+            hdr->self_rank = run.shape.rank;
+            hdr->max_tokens = run.shape.num_max_tokens_per_rank;
+            hdr->num_tokens = run.shape.num_tokens;
+            hdr->num_topk = run.shape.num_topk;
+            hdr->block_count = count;
+            hdr->total_rows = total_rows;
+            hdr->uniform16 = uniform16 ? 1u : 0u;
+            uint32_t prefix = 0u;
+            hdr->row_prefix[0] = 0u;
+            for (uint32_t k = 0u; k < count; ++k) {
+                hdr->slot[k] = items[k].slot;
+                hdr->begin[k] = items[k].begin;
+                hdr->ub_offset[k] = items[k].ub_offset;
+                prefix += items[k].end - items[k].begin;
+                hdr->row_prefix[k + 1u] = prefix;
+            }
+        }
+        hdr->start_head = data.head;
+        hdr->wave_lo = w_lo;
+        hdr->wave_hi = w_hi;
+        hdr->validate_all = (wave == 0u) ? 1u : 0u;
+        hdr->max_wqes = kWaveMaxWqes;
+        hdr->max_mte = kMaxDeferredMteJobs - deferred_mte_count;
+        asc_sync_data_barrier(DSB_UB);
+        fence<PIPE_S, PIPE_V>(7u);
+#ifdef DEEP_GEMM_COMBINE_D7
+        const uint64_t vf_start = DeviceMemOps::now_cycle();
+#endif
+        asc_vf_call<simt_build_wave_vf>(cce::dim3(kSimtThreads),
+            hdr, wave_row_cache(), peers, simt_scratch(),
+            deferred_mte_jobs() + deferred_mte_count, wave_wqe_out());
+        fence<PIPE_V, PIPE_S>(7u);
+        asc_sync_data_barrier(DSB_UB);
+        __asm__ __volatile__("" ::: "memory");
+#ifdef DEEP_GEMM_COMBINE_D7
+        const uint64_t vf_end = DeviceMemOps::now_cycle();
+#endif
+        if (hdr->bad_flag) return -1;
+        const uint32_t built_urma = hdr->urma_count;
+        const uint32_t built_mte = hdr->mte_count;
+        if (cross_peers > 0u && !data.can_reserve_batch(built_urma + cross_peers, 2u)) return 0;
+
+        urma_out = built_urma;
+        mte_out = built_mte;
+        wave_mte_begin[wave] = deferred_mte_count;
+        deferred_mte_count += mte_out;
+        wave_mte_end[wave] = deferred_mte_count;
+
+        if (cross_peers > 0u) {
+            const uint32_t word_base = wave_ctrl_word_base(wave);
+            const uint64_t staging_src = run.workspace_base + run.regions.c_send_staging.offset +
+                uint64_t{id} * kSignalStrideBytes;
+#ifdef DEEP_GEMM_COMBINE_D7
+            if (urma_out) {
+                data.trace.first_built = vf_start;
+                data.trace.last_built = vf_end;
+                data.flush_external(wave_wqe_out(), urma_out, false);
+            }
+            uint32_t rcur = 0u;
+            data.post_ready_burst(peers, run.shape.num_ranks, run.shape.rank, id, word_base, staging_src, rcur);
+#else
+            const uint32_t ready_n = data.append_ready_wqes(wave_wqe_out(), urma_out, kWaveMaxReadyWqes,
+                peers, run.shape.num_ranks, run.shape.rank, id, word_base, staging_src);
+            if (ready_n == kNone) return -1;
+            const uint32_t total_flush = urma_out + ready_n;
+            if (total_flush) {
+                asc_sync_data_barrier(DSB_UB);
+                fence<PIPE_S, PIPE_MTE3>(6u);
+                data.flush_external(wave_wqe_out(), total_flush, true);
+            }
+#endif
+        }
+        return 1;
     }
 
     __aicore__ bool run_simt_prepare_batch(const PreparedBlock* batch, uint32_t count,

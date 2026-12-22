@@ -596,7 +596,7 @@ void execute(Runtime& runtime, const t::Options& options) {
                 }
 #endif
             }
-            const uint32_t reduce_tokens = c::reduce_range(worker, options.aivs, options.tokens).count();
+            const uint32_t reduce_tokens = c::reduce_total_tokens(worker, options.aivs, snapshot.run.shape);
             t::require(record.send_rows == send_rows && record.reduce_tokens == reduce_tokens,
                        "trace row/token count mismatch");
 #ifdef DEEP_GEMM_COMBINE_D7

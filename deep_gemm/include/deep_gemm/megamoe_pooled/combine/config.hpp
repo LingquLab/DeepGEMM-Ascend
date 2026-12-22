@@ -80,6 +80,47 @@ __aicore__ inline ReduceRange reduce_range(uint32_t id, uint32_t n, uint32_t num
     return {begin, begin + q + (slot < r ? 1u : 0u), 1u};
 }
 
+inline constexpr uint32_t kNumWaves = 4u;
+inline constexpr uint32_t kWaveMinMaxTokens = 64u;
+inline constexpr uint32_t kMaxPiggybackSenders = 8u;
+inline constexpr uint32_t kMaxWaveBlocks = 64u;
+inline constexpr uint32_t kMaxWaveRows = 1024u;
+inline constexpr uint32_t kWaveMaxWqes = 576u;
+inline constexpr uint32_t kWaveMaxReadyWqes = kWqeBatch;
+
+__aicore__ inline bool wave_reduce_enabled(const ShapeConfig& s, uint32_t workers) {
+    const auto g = groups(workers);
+    return workers > 1u && g.send > 1u && g.send <= kMaxPiggybackSenders &&
+           s.num_max_tokens_per_rank >= kWaveMinMaxTokens && !s.num_shared_experts;
+}
+__aicore__ inline uint32_t wave_ctrl_word_base(uint32_t wave) {
+    // Final wave (kNumWaves - 1) lives at words [0, 8) for 100% compatibility
+    // with 1-wave Piggyback Ready and Host checks; early waves 0..2 live at
+    // 32-byte-aligned words 8, 16, 24 inside the 128 B c_return_ctrl slot.
+    return (wave + 1u == kNumWaves) ? 0u : (wave + 1u) * kMaxPiggybackSenders;
+}
+__aicore__ inline ReduceRange wave_reduce_range(uint32_t id, uint32_t n, uint32_t num_tokens,
+                                                uint32_t max_tokens, uint32_t wave) {
+    const uint32_t stride = (max_tokens + kNumWaves - 1u) / kNumWaves;
+    uint32_t w_begin = wave * stride;
+    uint32_t w_end = w_begin + stride;
+    if (w_begin > num_tokens) w_begin = num_tokens;
+    if (w_end > num_tokens) w_end = num_tokens;
+    const uint32_t count = w_end - w_begin;
+    if (!count) return {w_begin, w_begin, 1u};
+    const uint32_t slot = reduce_slot(id, n);
+    const uint32_t q = count / n, r = count % n;
+    const uint32_t begin = w_begin + slot * q + (slot < r ? slot : r);
+    return {begin, begin + q + (slot < r ? 1u : 0u), 1u};
+}
+__aicore__ inline uint32_t reduce_total_tokens(uint32_t id, uint32_t n, const ShapeConfig& s) {
+    if (!wave_reduce_enabled(s, n)) return reduce_range(id, n, s.num_tokens).count();
+    uint32_t total = 0u;
+    for (uint32_t w = 0u; w < kNumWaves; ++w)
+        total += wave_reduce_range(id, n, s.num_tokens, s.num_max_tokens_per_rank, w).count();
+    return total;
+}
+
 struct Segment { uint32_t begin, end; };
 __aicore__ inline Segment partition(uint32_t valid, uint32_t b, uint32_t id, uint32_t n) {
     const uint32_t q = valid / n, rem = valid % n;
@@ -117,7 +158,7 @@ __aicore__ inline PrivateLayout private_layout(uint32_t slots, uint32_t workers,
     p.data_done = uint64_t{slots} * g.send;
     p.notify_done = p.data_done + g.send;
     p.mte_done = p.notify_done + g.send;
-    p.reduce_done = p.mte_done + g.send;
+    p.reduce_done = p.mte_done + uint64_t{kNumWaves} * g.send;
     p.errors = p.reduce_done + reduce_workers(workers);
     p.tasks = (p.errors + workers) * kSignalStrideBytes;
     uint64_t bytes = 0;
@@ -144,14 +185,37 @@ inline constexpr uint32_t kRampUpBlocks = 2u;
 inline constexpr uint32_t kSimtThreads = 192u;
 inline constexpr uint32_t kSimtWarps = kSimtThreads / 32u;
 inline constexpr uint32_t kSimtMaxRows = kSimtThreads;
-inline constexpr uint32_t kMaxDoorbellWqes = kSimtMaxRows;
-inline constexpr uint32_t kMaxDeferredMteJobs = 384u;
+inline constexpr uint32_t kMaxDoorbellWqes = kWaveMaxWqes;
+inline constexpr uint32_t kMaxDeferredMteJobs = 512u;
 inline constexpr uint32_t kDeferredMteBytes = kMaxDeferredMteJobs * 16u;
-inline constexpr uint32_t kMaxPiggybackSenders = 8u;
 inline constexpr uint32_t kSimtStopResultOffset = kCopyOffset + 64u;
 inline constexpr uint32_t kSimtReadyResultOffset = kCopyOffset + 96u;
 static_assert(kSimtStopResultOffset + 32u <= kSimtReadyResultOffset);
 static_assert(kSimtReadyResultOffset + 32u <= kRowCacheOffset);
+
+struct alignas(64) SimtWaveHeader {
+    uint64_t z_base, z_bytes;
+    uint64_t self_return_base, return_bytes;
+    uint64_t max_return_id;
+    uint32_t row_bytes, num_ranks, self_rank, max_tokens, num_tokens, num_topk;
+    uint32_t block_count, total_rows, start_head, uniform16;
+    uint32_t wave_lo, wave_hi, validate_all, max_wqes, max_mte, reserved0;
+    uint32_t slot[kMaxWaveBlocks];
+    uint32_t begin[kMaxWaveBlocks];
+    uint32_t ub_offset[kMaxWaveBlocks];
+    uint32_t row_prefix[kMaxWaveBlocks + 1u];
+    uint32_t bad_flag, urma_count, mte_count, reserved1;
+};
+static_assert(sizeof(SimtWaveHeader) <= 1536u);
+
+inline constexpr uint32_t kWaveHeaderOffset = 0u;
+inline constexpr uint32_t kWaveRowCacheOffset = 1536u;
+inline constexpr uint32_t kWaveRowCacheBytes = kMaxWaveRows * sizeof(RowDesc) + kMaxWaveBlocks * 32u;
+inline constexpr uint32_t kWaveWqeOutOffset = kWaveRowCacheOffset + kWaveRowCacheBytes;
+inline constexpr uint32_t kWaveWqeOutBytes = (kWaveMaxWqes + kWaveMaxReadyWqes) * 64u;
+inline constexpr uint32_t kWaveWorkspaceBytes = kWaveWqeOutOffset + kWaveWqeOutBytes;
+static_assert(kWaveRowCacheOffset % 64u == 0u && kWaveWqeOutOffset % 64u == 0u &&
+              kWaveWorkspaceBytes % 64u == 0u);
 
 struct PreparedBlock {
     uint32_t block, slot, begin, end, kind, ub_offset;
@@ -189,7 +253,7 @@ static_assert(kSimtMteJobsOffset + kSimtMaxRows * sizeof(SimtMteJob) == kSimtWqe
 static_assert(kSimtWorkspaceBytes == 16896u && kSimtWorkspaceBytes % 64u == 0u);
 
 struct SendUBPlan {
-    uint32_t row_bytes, stride, buffer[kMaxSendMteStages], stages, peers, simt, deferred_mte, used;
+    uint32_t row_bytes, stride, buffer[kMaxSendMteStages], stages, peers, simt, deferred_mte, wave, used;
     bool ok;
 };
 __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) {
@@ -221,6 +285,10 @@ __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) 
             if (kDeferredMteBytes <= UBSizeBytes - p.used) {
                 p.deferred_mte = p.used;
                 p.used += kDeferredMteBytes;
+                if (kWaveWorkspaceBytes <= UBSizeBytes - p.used) {
+                    p.wave = p.used;
+                    p.used += kWaveWorkspaceBytes;
+                }
             }
         }
     }

@@ -152,9 +152,19 @@ struct IO {
     }
     uint32_t simt_batches = 0, simt_fallbacks = 0, deferred_mte_flushes = 0;
     uint32_t piggyback_ready_bursts = 0, mte_ready_all_writes = 0;
-    bool enable_simt_batch = false, enable_piggyback_ready = false;
+    uint32_t wave_sends = 0, wave_mte_drains = 0;
+    bool enable_simt_batch = false, enable_piggyback_ready = false, enable_wave_send = false;
     std::vector<std::pair<uintptr_t, uintptr_t>> deferred_mte;
+    uint32_t deferred_mte_cursor = 0u;
+    uint32_t wave_mte_begin[c::kNumWaves]{}, wave_mte_end[c::kNumWaves]{};
+    std::vector<RowDesc> wave_row_cache_vec;
     bool supports_simt_batch() const { return enable_simt_batch; }
+    bool supports_wave_send() const {
+        const uint32_t n = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
+        return enable_simt_batch && enable_piggyback_ready && enable_wave_send &&
+               c::wave_reduce_enabled(run.shape, n);
+    }
+    uint64_t data_issued() const { return issued; }
     uint32_t ready_senders() const {
         const uint32_t n = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
         const uint32_t senders = c::groups(n).send;
@@ -172,7 +182,11 @@ struct IO {
     }
     bool post_piggyback_ready(uint32_t& cursor, uint32_t word_base = 0u);
     bool notify_mte_peer_all(uint32_t peer, uint32_t word_base = 0u);
-    bool mte_idle() const { return mte.idle() && deferred_mte.empty(); }
+    void prepare_wave_rows(const c::PreparedBlock* items, uint32_t count);
+    int32_t send_wave(const c::PreparedBlock* items, uint32_t count, uint32_t wave,
+                      uint32_t& urma_out, uint32_t& mte_out);
+    void drain_mte_wave(uint32_t wave);
+    bool mte_idle() const { return mte.idle() && deferred_mte_cursor >= deferred_mte.size(); }
     bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
                              uint64_t* block_goals, bool defer_mte = false);
     void select_rows(uint32_t s, uint32_t begin, uint32_t end, uint32_t ub_offset) {
@@ -213,12 +227,15 @@ struct IO {
     void drain_mte(c::DrainReason why) {
         REQUIRE(!mte_idle());
         ++drain_counts[static_cast<unsigned>(why)];
-        if (!deferred_mte.empty()) {
+        if (deferred_mte_cursor < deferred_mte.size()) {
+            const uint32_t begin = deferred_mte_cursor;
             const auto jobs = std::move(deferred_mte);
             deferred_mte.clear();
+            deferred_mte_cursor = 0u;
             if (why != c::DrainReason::abort) {
                 ++deferred_mte_flushes;
-                for (const auto& j : jobs) {
+                for (size_t i = begin; i < jobs.size(); ++i) {
+                    const auto& j = jobs[i];
                     if (run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)] > 1u)
                         mte.submit(j.first, j.second, run.shape.hidden * 2u);
                     else std::memcpy(reinterpret_cast<void*>(j.second), reinterpret_cast<const void*>(j.first),
@@ -270,8 +287,14 @@ struct IO {
     void prefetch(uint32_t stage, uint32_t token, const uint32_t* ids, uint32_t count) {
         REQUIRE(prefetched[stage] == kNone && stage == prefetches % 2u);
         REQUIRE(load(run.regions.route_ready) == run.epoch);
+        const uint32_t senders = ready_senders();
+        const uint32_t n = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
+        const bool wave_mode = senders > 1u && c::wave_reduce_enabled(run.shape, n);
+        const uint32_t stride = (run.shape.num_max_tokens_per_rank + c::kNumWaves - 1u) / c::kNumWaves;
+        const uint32_t wb = wave_mode ? c::wave_ctrl_word_base(token / stride) : 0u;
         for (uint32_t k = 0; k < run.shape.num_ranks; ++k)
-            REQUIRE(load(run.regions.c_return_ctrl, k) == run.epoch);
+            for (uint32_t w = 0u; w < senders; ++w)
+                REQUIRE(load_ready_word(k, wb + w) == run.epoch || load_ready_word(k, w) == run.epoch);
         prefetched[stage] = token;
         saved_ids[stage].assign(ids, ids + count);
         ++prefetches;
@@ -365,6 +388,34 @@ struct World {
                     src.blocks.push_back(local); src.shared.push_back(true);
                 }
             }
+        }
+    }
+
+    void publish_snapshot() {
+        for (auto& ptr : ranks) {
+            auto& r = *ptr; const auto& run = r.run;
+            REQUIRE(r.blocks.size() <= run.shape.num_block_slots);
+            for (uint32_t b = 0u; b < r.blocks.size(); ++b) {
+                const auto& rows = r.blocks[b];
+                *block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, b) =
+                    {run.epoch, b, r.shared[b] ? 1u : 0u, r.shared[b] ? kNone : 0u,
+                     r.shared[b] ? rows[0].token : 0u, static_cast<uint32_t>(rows.size())};
+                for (uint32_t m = 0u; m < rows.size(); ++m) {
+                    *row_desc_ptr(run.workspace_base, run.regions, b, m) = rows[m];
+                    auto* z = region_ptr<uint16_t>(run.workspace_base, run.regions.z,
+                        z_tile_byte_offset(b, m, 0, run.shape.hidden));
+                    for (uint32_t h = 0u; h < run.shape.hidden; ++h)
+                        z[h] = narrow(r.shared[b] ? .0625f : sample(rows[m].src_rank, rows[m].token, rows[m].topk_pos, h));
+                }
+                *signal_ptr(run.workspace_base, run.regions.plan_ready, b) = 1u;
+                for (uint32_t j = 0u; j < run.shape.num_z_slices(); ++j)
+                    *signal_ptr(run.workspace_base, run.regions.z_ready, z_ready_flat_idx(b, j, run.shape.num_z_slices())) = 1u;
+                *signal_ptr(run.workspace_base, run.regions.g_done, b) = 1u;
+            }
+            r.published = static_cast<uint32_t>(r.blocks.size());
+            *signal_ptr(run.workspace_base, run.regions.nblocks) = static_cast<uint32_t>(r.blocks.size());
+            *signal_ptr(run.workspace_base, run.regions.d_end) = run.epoch;
+            *signal_ptr(run.workspace_base, run.regions.route_ready) = run.epoch;
         }
     }
 
@@ -677,6 +728,99 @@ bool IO::notify_mte_peer_all(uint32_t peer, uint32_t word_base) {
     ++notifications;
     return true;
 }
+void IO::prepare_wave_rows(const c::PreparedBlock* items, uint32_t count) {
+    wave_row_cache_vec.clear();
+    for (uint32_t k = 0u; k < count; ++k) {
+        for (uint32_t m = items[k].begin; m < items[k].end; ++m)
+            wave_row_cache_vec.push_back(*row_desc_ptr(run.workspace_base, run.regions, items[k].slot, m));
+    }
+    ++row_batches;
+}
+int32_t IO::send_wave(const c::PreparedBlock* items, uint32_t count, uint32_t wave,
+                      uint32_t& urma_out, uint32_t& mte_out) {
+    urma_out = mte_out = 0u;
+    if (!supports_wave_send() || !count || count > c::kMaxWaveBlocks) return -1;
+    const auto& shape = run.shape;
+    const uint32_t row_bytes = shape.hidden * 2u;
+    const uint64_t max_return_id = uint64_t{shape.num_topk} * shape.num_max_tokens_per_rank;
+    const uint32_t stride = (shape.num_max_tokens_per_rank + c::kNumWaves - 1u) / c::kNumWaves;
+    const uint32_t w_lo = wave * stride, w_hi = w_lo + stride;
+    struct Item { uint32_t dst_rank; const uint8_t* src; uint8_t* dst; };
+    std::vector<Item> urma_items;
+    std::vector<std::pair<uintptr_t, uintptr_t>> mte_items;
+    size_t idx = 0u;
+    for (uint32_t k = 0u; k < count; ++k) {
+        for (uint32_t m = items[k].begin; m < items[k].end; ++m, ++idx) {
+            const auto& r = wave_row_cache_vec[idx];
+            const bool in_wave = r.token >= w_lo && r.token < w_hi;
+            if (in_wave || wave == 0u) {
+                const bool bad = r.src_rank >= shape.num_ranks || r.token >= shape.num_max_tokens_per_rank ||
+                    (r.src_rank == shape.rank && r.token >= shape.num_tokens) ||
+                    r.topk_pos >= shape.num_topk || r.return_id >= max_return_id;
+                if (bad) return -1;
+                if (in_wave) {
+                    const auto* src = region_ptr<uint8_t>(run.workspace_base, run.regions.z,
+                        z_tile_byte_offset(items[k].slot, m, 0, shape.hidden));
+                    auto& dst_run = world.ranks[r.src_rank]->run;
+                    auto* dst = region_ptr<uint8_t>(dst_run.workspace_base, dst_run.regions.return_buf,
+                        uint64_t{r.return_id} * row_bytes);
+                    if (is_mte_peer(r.src_rank))
+                        mte_items.emplace_back(reinterpret_cast<uintptr_t>(src), reinterpret_cast<uintptr_t>(dst));
+                    else
+                        urma_items.push_back({r.src_rank, src, dst});
+                }
+            }
+        }
+    }
+    uint32_t cross_peers = 0u;
+    for (uint32_t p = 0u; p < shape.num_ranks; ++p)
+        if (p != shape.rank && !is_mte_peer(p)) ++cross_peers;
+    if (cross_peers > c::kWaveMaxReadyWqes) return -1;
+    if (urma_items.size() > c::kWaveMaxWqes ||
+        deferred_mte.size() + mte_items.size() > c::kMaxDeferredMteJobs) return -1;
+    if (issued - retired + urma_items.size() + cross_peers > queue_capacity) return 0;
+    if (staged) flush_data(1u);
+    for (const auto& u : urma_items) {
+        const uint64_t seq = ++issued;
+        world.packets.push_back({this, seq, world.tick + 3u + wave * 4u + id % 3u, shape.rank, u.dst_rank,
+            0u, u.src, u.dst, row_bytes});
+    }
+    const uint32_t wb = c::wave_ctrl_word_base(wave);
+    for (uint32_t p = 0u; p < shape.num_ranks; ++p) {
+        if (p == shape.rank || is_mte_peer(p)) continue;
+        auto& dst_run = world.ranks[p]->run;
+        auto* target = signal_ptr(dst_run.workspace_base, dst_run.regions.c_return_ctrl, shape.rank) + wb + id;
+        const uint64_t seq = ++issued;
+        world.packets.push_back({this, seq, world.tick + 3u + wave * 4u + id % 3u, shape.rank, p,
+            1u, nullptr, reinterpret_cast<uint8_t*>(target), 4u});
+        ++notifications;
+    }
+    if (!urma_items.empty() || cross_peers) ++data_flushes;
+    wave_mte_begin[wave] = static_cast<uint32_t>(deferred_mte.size());
+    for (const auto& m : mte_items) deferred_mte.push_back(m);
+    wave_mte_end[wave] = static_cast<uint32_t>(deferred_mte.size());
+    urma_out = static_cast<uint32_t>(urma_items.size());
+    mte_out = static_cast<uint32_t>(mte_items.size());
+    send_attempts += urma_out + mte_out;
+    writes += urma_out + mte_out;
+    ++wave_sends;
+    return 1;
+}
+void IO::drain_mte_wave(uint32_t wave) {
+    const uint32_t begin = wave_mte_begin[wave];
+    const uint32_t end = wave_mte_end[wave];
+    for (uint32_t i = begin; i < end; ++i) {
+        const auto& j = deferred_mte[i];
+        mte.submit(j.first, j.second, run.shape.hidden * 2u);
+    }
+    if (end > deferred_mte_cursor) deferred_mte_cursor = end;
+    if (deferred_mte_cursor >= deferred_mte.size()) {
+        deferred_mte.clear();
+        deferred_mte_cursor = 0u;
+    }
+    mte.drain();
+    ++wave_mte_drains;
+}
 bool IO::reduce(uint32_t t, const uint32_t* ids, uint32_t count) {
     if (prefetches) {
         const uint32_t stage = outputs % 2u;
@@ -782,11 +926,13 @@ static void test_partition_and_capacity() {
     auto ep16 = c::send_ub_plan(5120, 16);
     REQUIRE(ep16.peers == send_ub.used && ep16.simt == ep16.peers + 1024u &&
             ep16.deferred_mte == ep16.simt + c::kSimtWorkspaceBytes &&
-            ep16.used == ep16.deferred_mte + c::kDeferredMteBytes);
+            ep16.wave == ep16.deferred_mte + c::kDeferredMteBytes &&
+            ep16.used == ep16.wave + c::kWaveWorkspaceBytes);
     auto ep256 = c::send_ub_plan(5120, kMaxRanks);
     REQUIRE(ep256.simt == ep256.peers + kMaxRanks * 64u &&
             ep256.deferred_mte == ep256.simt + c::kSimtWorkspaceBytes &&
-            ep256.used == ep256.deferred_mte + c::kDeferredMteBytes);
+            ep256.wave == ep256.deferred_mte + c::kDeferredMteBytes &&
+            ep256.used == ep256.wave + c::kWaveWorkspaceBytes);
     auto tight = c::send_ub_plan((deep_gemm::UBSizeBytes - c::kScratchBytes) / 4u, kMaxRanks);
     REQUIRE(tight.ok && tight.stages == 2u && !tight.peers && !tight.simt);
     RunConfig single{};
@@ -2096,10 +2242,171 @@ static void test_piggyback_ready() {
     }
 }
 
+static void test_wave_streaming_overlap() {
+    // 1. Verify wave_reduce_range() partitions [0, num_tokens) cleanly with zero
+    //    overlap/gaps across all (wave, worker) pairs for arbitrary shapes.
+    for (uint32_t n : {4u, 8u, 16u})
+        for (uint32_t max_t : {64u, 128u, 1024u})
+            for (uint32_t num_t : {0u, 1u, 37u, max_t / 2u, max_t}) {
+                std::vector<uint32_t> seen(num_t, 0u);
+                for (uint32_t w = 0u; w < c::kNumWaves; ++w)
+                    for (uint32_t id = 0u; id < n; ++id) {
+                        const auto r = c::wave_reduce_range(id, n, num_t, max_t, w);
+                        for (uint32_t t = r.begin; t < r.end; ++t) {
+                            REQUIRE(t < num_t);
+                            ++seen[t];
+                        }
+                    }
+                for (uint32_t t = 0u; t < num_t; ++t) REQUIRE(seen[t] == 1u);
+            }
+
+    // 2. 16-rank, 16-AIV (8+8) 4-Wave streaming overlap: assert Wave 0 tokens are
+    //    already reduced BEFORE Wave 3 (final) Ready arrives, and full output is bit-exact.
+    {
+        World world(16, 128, 6, 0, 32, 16, false, false, 5120);
+        world.peer_mte = true;
+        world.publish_snapshot();
+        for (auto& rank : world.ranks) {
+            rank->engines.clear();
+            for (uint32_t i = 0u; i < world.workers; ++i) {
+                auto& io = rank->adapters[i];
+                io->enable_simt_batch = true;
+                io->enable_piggyback_ready = true;
+                io->enable_wave_send = true;
+                io->queue_capacity = 2048;
+                rank->engines.push_back(std::make_unique<c::Engine<IO>>(*io, i, world.workers));
+            }
+        }
+        bool saw_early_wave_reduce = false;
+        for (uint32_t step = 0u; step < 20000u && !world.done(); ++step) {
+            world.progress();
+            const auto& r0 = *world.ranks[0];
+            bool all_final = true;
+            for (uint32_t peer = 0u; peer < 16u; ++peer)
+                if (r0.adapters[8]->load_ready_word(peer, 0u) != r0.run.epoch) all_final = false;
+            if (!all_final && r0.adapters[8]->outputs > 0u) saw_early_wave_reduce = true;
+        }
+        REQUIRE(world.done() && world.packets.empty());
+        REQUIRE(saw_early_wave_reduce);
+        world.verify();
+        uint32_t total_wave_sends = 0u, total_wave_mte = 0u;
+        for (const auto& rank : world.ranks) {
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                total_wave_sends += rank->adapters[w]->wave_sends;
+                total_wave_mte += rank->adapters[w]->wave_mte_drains;
+            }
+            for (uint32_t w = 0u; w < 16u; ++w)
+                REQUIRE(rank->adapters[w]->outputs == c::reduce_total_tokens(w, 16u, rank->run.shape));
+        }
+        REQUIRE(total_wave_sends == 16u * 8u * c::kNumWaves);
+        REQUIRE(total_wave_mte == 16u * 8u * c::kNumWaves);
+    }
+
+    // 3. Mixed 4-Wave + 1-Wave fallback ranks (rank 0 disables wave send, ranks 1..7
+    //    run 4-Wave) must never deadlock and must produce bit-exact outputs.
+    {
+        World world(8, 64, 6, 0, 24, 8, false, false, 5120);
+        world.peer_mte = true;
+        world.publish_snapshot();
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            world.ranks[r]->engines.clear();
+            for (uint32_t i = 0u; i < world.workers; ++i) {
+                auto& io = world.ranks[r]->adapters[i];
+                io->enable_simt_batch = true;
+                io->enable_piggyback_ready = true;
+                io->enable_wave_send = (r != 0u);
+                io->queue_capacity = 1024;
+                world.ranks[r]->engines.push_back(std::make_unique<c::Engine<IO>>(*io, i, world.workers));
+            }
+        }
+        world.finish();
+        world.verify();
+        REQUIRE(world.ranks[0]->adapters[0]->wave_sends == 0u);
+        REQUIRE(world.ranks[1]->adapters[0]->wave_sends == c::kNumWaves);
+    }
+
+    // 4. Bad route in a late wave is caught on Wave 0 before emitting any WQE and
+    //    falls back cleanly to report exact kInvalidParamOrRoute.
+    {
+        World world(8, 64, 6, 0, 24, 8, false, false, 5120);
+        world.peer_mte = true;
+        for (auto& rank : world.ranks) {
+            rank->engines.clear();
+            for (uint32_t i = 0u; i < world.workers; ++i) {
+                auto& io = rank->adapters[i];
+                io->enable_simt_batch = true;
+                io->enable_piggyback_ready = true;
+                io->enable_wave_send = true;
+                io->queue_capacity = 1024;
+                rank->engines.push_back(std::make_unique<c::Engine<IO>>(*io, i, world.workers));
+            }
+        }
+        auto& r = *world.ranks[0];
+        REQUIRE(!r.blocks.empty() && !r.blocks.back().empty());
+        r.blocks.back().back().return_id = 999999u;
+        world.publish_snapshot();
+        for (uint32_t step = 0u; step < 80u; ++step) world.progress();
+        REQUIRE(r.adapters[0]->stopped());
+        REQUIRE(error_slot_ptr(r.run.workspace_base, r.run.regions, PoolId::kC)->record.code ==
+                static_cast<uint32_t>(ErrorCode::kInvalidParamOrRoute));
+    }
+
+    // 5. Multi-epoch reuse (7 -> 9 -> 7) in 4-Wave streaming mode.
+    {
+        World world(8, 64, 6, 0, 24, 8, false, false, 5120);
+        world.peer_mte = true;
+        for (uint32_t epoch : {7u, 9u, 7u}) {
+            for (auto& rank : world.ranks) {
+                rank->run.last_used_epoch = rank->run.epoch;
+                rank->run.epoch = epoch;
+                rank->published = 0;
+                rank->engines.clear(); rank->adapters.clear();
+                std::fill(rank->errors.begin(), rank->errors.end(), ErrorRecord{});
+                std::fill(rank->ready_at.begin(), rank->ready_at.end(), 0u);
+                zero_local_signals_host(reinterpret_cast<void*>(rank->run.workspace_base), rank->run.regions);
+                c::initialize_host_workspace(rank->run, reinterpret_cast<void*>(rank->run.workspace_base));
+                for (uint32_t i = 0; i < world.workers; ++i) {
+                    rank->adapters.push_back(std::make_unique<IO>(world, *rank, i));
+                    rank->adapters.back()->enable_simt_batch = true;
+                    rank->adapters.back()->enable_piggyback_ready = true;
+                    rank->adapters.back()->enable_wave_send = true;
+                    rank->adapters.back()->queue_capacity = 1024;
+                    rank->engines.push_back(std::make_unique<c::Engine<IO>>(*rank->adapters.back(), i, world.workers));
+                }
+            }
+            world.publish_snapshot();
+            world.finish();
+            world.verify();
+        }
+    }
+
+    // 6. Live streaming D->G->C arrival (d_end not set at t=0): cleanly falls back
+    //    to 1-Wave Piggyback Ready without deadlocking Wave Reduce.
+    {
+        World world(8, 64, 6, 0, 24, 8, false, false, 5120);
+        world.peer_mte = true;
+        for (auto& rank : world.ranks) {
+            rank->engines.clear();
+            for (uint32_t i = 0u; i < world.workers; ++i) {
+                auto& io = rank->adapters[i];
+                io->enable_simt_batch = true;
+                io->enable_piggyback_ready = true;
+                io->enable_wave_send = true;
+                io->queue_capacity = 1024;
+                rank->engines.push_back(std::make_unique<c::Engine<IO>>(*io, i, world.workers));
+            }
+        }
+        world.finish();
+        world.verify();
+        REQUIRE(world.ranks[0]->adapters[0]->wave_sends == 0u);
+    }
+}
+
 int main() {
     test_partition_and_capacity(); std::puts("PASS partition and UB capacity");
     test_simt_batch_send(); std::puts("PASS SIMT batch send, URMA-first overlap, backpressure and bad-route fallback");
     test_piggyback_ready(); std::puts("PASS per-sender Piggyback Ready, 16-AIV Reduce, epoch reuse and abort");
+    test_wave_streaming_overlap(); std::puts("PASS 4-Wave token streaming overlap, mixed fallback, bad-route and epoch reuse");
     test_segment_mte(5120, 5); test_segment_mte(51200, 2); std::puts("PASS whole-row two to five-stage MTE, odd segments, reuse and empty drains");
     test_mixed_mte_and_exit_paths(); std::puts("PASS mixed MTE/URMA rows, backpressure, invalid row and stop during drain");
     test_stop_interval(); std::puts("PASS local/peer/pool stop cadence and unsent suffix after backpressure");

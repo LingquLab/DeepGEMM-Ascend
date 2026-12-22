@@ -414,11 +414,11 @@ public:
         for (uint32_t seq = head; seq < tail; ++seq) {
             const uint32_t idx = seq & kGmmJobRingMask;
             auto& sh = hdr->job_shadow[idx];
-            if (sh.retired != 0u) continue;
+            if ((sh.retired & 1u) != 0u) continue;
             const uint32_t done = MemOps::load32(&hdr->jobs[idx].done_tiles.value);
             if (done < sh.num_tiles) continue;
 
-            sh.retired = 1u;
+            sh.retired |= 1u;
             if (hdr->active_jobs > 0u) --hdr->active_jobs;
             if (sh.kind == static_cast<uint32_t>(BlockKind::kRouted) && hdr->active_routed_jobs > 0u) {
                 --hdr->active_routed_jobs;
@@ -450,7 +450,7 @@ public:
             }
         }
         uint32_t new_head = head;
-        while (new_head < tail && hdr->job_shadow[new_head & kGmmJobRingMask].retired != 0u) {
+        while (new_head < tail && (hdr->job_shadow[new_head & kGmmJobRingMask].retired & 1u) != 0u) {
             ++new_head;
         }
         if (new_head != head) {
@@ -723,14 +723,41 @@ public:
         return true;
     }
 
+    // Count published Routed jobs still having at least one unclaimed tile in the single FIFO ring.
+    // Cache bit 1 (0x2u) in job_shadow[idx].retired once both domains are fully claimed so
+    // already-claimed executing / Opt-4 deferred-FixSync blocks spend ZERO DDR loads on future
+    // steps and never starve the ring admission window.
+    __aicore__ uint32_t count_unclaimed_routed_jobs() {
+        uint32_t cnt = 0u;
+        const uint32_t head = hdr->job_head_shadow;
+        const uint32_t tail = hdr->job_tail_shadow;
+        for (uint32_t seq = head; seq < tail; ++seq) {
+            const uint32_t idx = seq & kGmmJobRingMask;
+            auto& sh = hdr->job_shadow[idx];
+            if ((sh.retired & 3u) != 0u) continue;
+            const auto* job = &hdr->jobs[idx];
+            if (MemOps::load32(&job->claim_dom0.value) < kGmmClaimDoneSentinel ||
+                MemOps::load32(&job->claim_dom1.value) < kGmmClaimDoneSentinel) {
+                if (sh.kind == static_cast<uint32_t>(BlockKind::kRouted)) {
+                    ++cnt;
+                }
+            } else {
+                sh.retired |= 2u;  // permanently claimed; skip on future steps
+            }
+        }
+        return cnt;
+    }
+
     // Publish ready block-layer jobs into the single FIFO ring with ONE batched DSB_DDR + job_tail store:
     //   - Priority 1: Shared GMM1 & Shared GMM2 (unchanged from d8fe77f, fills Dispatch startup)
-    //   - Priority 2/3: Routed GMM1 & GMM2 under bounded admission (`routed_cap`), ascending-expert
-    //     locality, expert-closing W1Free guard, and hysteresis watermark (kGmm2WatermarkHi).
+    //   - Priority 2/3: Routed GMM1 & GMM2 under bounded UNCLAIMED admission (`routed_cap`),
+    //     ascending-expert locality, Wave-0 bridge cushion, expert-closing W1Free guard,
+    //     and hysteresis watermark (kGmm2WatermarkHi).
     __aicore__ bool publish_ready_jobs() {
         if (hdr->ready_gmm1_count == 0u && hdr->ready_gmm2_count == 0u) return false;
         const uint32_t Amax = cfg.shape.a_max();
         const uint32_t start_tail = hdr->job_tail_shadow;
+        uint32_t routed_queued = 0u;
 
         auto stage_block_job = [&](uint32_t s, uint32_t layer, uint32_t num_tiles, bool allow_w0) __aicore__ -> bool {
             if (!can_push_job()) return false;
@@ -779,6 +806,7 @@ public:
             ++hdr->active_jobs;
             if (is_routed) {
                 ++hdr->active_routed_jobs;
+                ++routed_queued;
                 if (layer == 1u) {
                     ++experts[bt.expert].w1_dispatched_blocks;
                 } else {
@@ -818,12 +846,15 @@ public:
             }
         }
 
-        // Priority 2/3: Routed GMM1 & Routed GMM2 under bounded admission window + watermark.
+        // Priority 2/3: Routed GMM1 & Routed GMM2 under bounded UNCLAIMED admission window + watermark.
+        // Multi-worker caps unclaimed Routed blocks (not active_routed_jobs) so already-claimed MMA
+        // blocks and Opt-4 deferred-FixSync blocks never starve workers of next-tile prefetch work.
         const uint32_t min_wave_routed = (A_routed != 0u) ? ((hdr->num_workers + A_routed - 1u) / A_routed) : 1u;
-        const uint32_t auto_routed_cap = (hdr->num_workers <= 1u) ? 1u : (min_wave_routed + 3u);
+        const uint32_t auto_routed_cap = (hdr->num_workers <= 1u) ? 1u : (min_wave_routed + 2u);
         const uint32_t routed_cap = (kRoutedActiveCapOverride != 0u) ? kRoutedActiveCapOverride : auto_routed_cap;
+        routed_queued = (hdr->num_workers <= 1u) ? hdr->active_routed_jobs : count_unclaimed_routed_jobs();
 
-        if (hdr->active_routed_jobs < routed_cap &&
+        if (routed_queued < routed_cap &&
             (hdr->ready_gmm1_count != 0u || hdr->ready_gmm2_count != 0u)) {
             auto sorted_active_experts = [&](uint32_t layer_idx, uint32_t (&ord)[kWeightPoolSlots]) __aicore__ {
                 for (uint32_t i = 0u; i < kWeightPoolSlots; ++i) {
@@ -869,12 +900,12 @@ public:
             auto publish_routed_gmm2 = [&](uint32_t& io_runnable, uint32_t min_reserve) __aicore__ {
                 if (hdr->ready_gmm2_count == 0u || io_runnable <= min_reserve) return;
                 for (uint32_t k = 0u; k < kWeightPoolSlots && hdr->ready_gmm2_count != 0u &&
-                                      hdr->active_routed_jobs < routed_cap &&
+                                      routed_queued < routed_cap &&
                                       io_runnable > min_reserve; ++k) {
                     const uint32_t e = exp2_ord[k];
                     if (e >= L || !is_weight_ready_for_block(1u, e)) continue;
                     for (uint32_t s = 0u; s < B && hdr->ready_gmm2_count != 0u &&
-                                          hdr->active_routed_jobs < routed_cap &&
+                                          routed_queued < routed_cap &&
                                           io_runnable > min_reserve; ++s) {
                         auto& bt = blocks[s];
                         if (bt.kind != static_cast<uint32_t>(BlockKind::kRouted)) continue;
@@ -900,7 +931,7 @@ public:
             auto publish_routed_gmm1_for_expert = [&](uint32_t e) __aicore__ {
                 if (e >= L || !is_weight_ready_for_block(0u, e)) return;
                 for (uint32_t s = 0u; s < B && hdr->ready_gmm1_count != 0u &&
-                                      hdr->active_routed_jobs < routed_cap; ++s) {
+                                      routed_queued < routed_cap; ++s) {
                     auto& bt = blocks[s];
                     if (bt.kind != static_cast<uint32_t>(BlockKind::kRouted)) continue;
                     if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1)) continue;
@@ -943,7 +974,7 @@ public:
                 (hdr->num_workers > 1u && hdr->d_end_seen != 0u && !w1_has_next_wave &&
                  hdr->ready_gmm1_count > 0u && hdr->ready_gmm1_count <= 8u);
             if (hdr->ready_gmm1_count != 0u) {
-                for (uint32_t k = 0u; k < kWeightPoolSlots && hdr->active_routed_jobs < routed_cap; ++k) {
+                for (uint32_t k = 0u; k < kWeightPoolSlots && routed_queued < routed_cap; ++k) {
                     const uint32_t e = exp1_ord[k];
                     if (e >= L || !is_weight_ready_for_block(0u, e)) continue;
                     const bool wave_unblock =
@@ -973,7 +1004,7 @@ public:
                     hdr->gmm2_burst_active = 0u;
                 }
 
-                if (hdr->gmm2_burst_active != 0u && hdr->active_routed_jobs < routed_cap) {
+                if (hdr->gmm2_burst_active != 0u && routed_queued < routed_cap) {
                     publish_routed_gmm2(runnable_gmm2, wm_lo);
                     if (runnable_gmm2 <= wm_lo) {
                         hdr->gmm2_burst_active = 0u;
@@ -983,16 +1014,16 @@ public:
 
             // 2c. Default (or after GMM2 burst drains): publish Routed GMM1 in ascending expert order.
             if (hdr->gmm2_burst_active == 0u && hdr->ready_gmm1_count != 0u &&
-                hdr->active_routed_jobs < routed_cap) {
+                routed_queued < routed_cap) {
                 for (uint32_t k = 0u; k < kWeightPoolSlots && hdr->ready_gmm1_count != 0u &&
-                                      hdr->active_routed_jobs < routed_cap; ++k) {
+                                      routed_queued < routed_cap; ++k) {
                     publish_routed_gmm1_for_expert(exp1_ord[k]);
                 }
             }
 
             // 2d. Fallback: if no more Routed GMM1 is ready (waiting on Dispatch/W1 or tail),
             //     immediately publish any runnable Routed GMM2 (min_reserve=0) to keep AICs 100% busy.
-            if (hdr->active_routed_jobs < routed_cap && runnable_gmm2 > 0u) {
+            if (routed_queued < routed_cap && runnable_gmm2 > 0u) {
                 publish_routed_gmm2(runnable_gmm2, 0u);
             }
         }

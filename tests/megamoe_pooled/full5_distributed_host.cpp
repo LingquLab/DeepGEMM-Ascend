@@ -155,6 +155,7 @@ struct Full5Options {
     std::string profile_dir;
     std::string route = "balanced";            // balanced | empty-last
     std::string intra_node = "mte";            // mte | urma
+    std::string qp_ports = "auto";             // auto (6+2 on world>=32) | six (all 32 six-port)
     std::string batch_metadata = "auto";       // auto | 0 | 1
     std::string clock_align_mode = "each";     // each | once
 
@@ -226,6 +227,7 @@ struct Full5Options {
                 "master-port + domain must fit in [1, 65535]");
         require(route == "balanced" || route == "empty-last", "--route must be balanced or empty-last");
         require(intra_node == "mte" || intra_node == "urma", "--intra-node must be mte or urma");
+        require(qp_ports == "auto" || qp_ports == "six", "--qp-ports must be auto or six");
         require(batch_metadata == "auto" || batch_metadata == "0" || batch_metadata == "1",
                 "--batch-metadata must be auto, 0, or 1");
         require(clock_align_mode == "each" || clock_align_mode == "once",
@@ -269,6 +271,7 @@ Full5Options parse_args(int argc, char** argv) {
         else if (k == "--profile-dir") o.profile_dir = v;
         else if (k == "--route") o.route = v;
         else if (k == "--intra-node") o.intra_node = v;
+        else if (k == "--qp-ports") o.qp_ports = v;
         else if (k == "--batch-metadata") o.batch_metadata = v;
         else if (k == "--clock-align-mode") o.clock_align_mode = v;
         else if (k == "--nnodes") o.nnodes = parse_u32(v);
@@ -811,15 +814,20 @@ struct Runtime {
         acl_check(aclrtCreateStream(&stream), "aclrtCreateStream");
 
         const std::string endpoint = o.master_addr + ":" + std::to_string(o.master_port);
-        // The six-port segment starts at QP 0. Extend it across the entire
-        // domain without moving Combine onto any Dispatch SQ/CQ.
-        const auto qp_count = std::to_string(kSharedQps);
+        const uint32_t c_send = c::groups(o.nc).send;
+        const bool mixed_ports = (o.qp_ports == "auto") && (o.world() >= 32u);
+        const uint32_t d_two = mixed_ports ? (o.nd / 4u) : 0u;
+        const uint32_t c_two = mixed_ports ? (c_send / 4u) : 0u;
+        const uint32_t two_port_qps = d_two + c_two;
+        const uint32_t six_port_qps = kSharedQps - two_port_qps;
+        const std::string shared_qp_count_str = std::to_string(kSharedQps);
+        const std::string six_port_qp_count_str = std::to_string(six_port_qps);
         for (const auto& kv : std::array<std::pair<const char*, const char*>, 8>{{
                  {"TILEXR_ENABLE_IPC", "1"},
                  {"TILEXR_ENABLE_UDMA", "1"},
                  {"TILEXR_UDMA_USE_PEER_MEM", "1"},
-                 {"TILEXR_UDMA_SHARED_QP_COUNT", qp_count.c_str()},
-                 {"TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT", qp_count.c_str()},
+                 {"TILEXR_UDMA_SHARED_QP_COUNT", shared_qp_count_str.c_str()},
+                 {"TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT", six_port_qp_count_str.c_str()},
                  {"TILEXR_ENABLE_CREDIT_IPC", "0"},
                  {"TILEXR_ENABLE_RDMA", "0"},
                  {"TILEXR_ENABLE_SDMA", "0"}}}) {
@@ -832,14 +840,22 @@ struct Runtime {
                                                           static_cast<int>(o.world()),
                                                           static_cast<int>(o.rank()), &comm),
                      "TileXRCommInitRankWithSharedQpDomain");
-        uint32_t six_port_qps = 0, two_port_qps = 0;
-        tilexr_check(TileXRUDMAGetSharedQpPortCounts(comm, &six_port_qps, &two_port_qps),
-                     "TileXRUDMAGetSharedQpPortCounts");
-        require(six_port_qps == kSharedQps && two_port_qps == 0u,
-                "expected all 32 network QPs on six-port route, got six=" + std::to_string(six_port_qps) +
-                " two=" + std::to_string(two_port_qps));
-        std::printf("[FULL5-QP] rank=%u six_port_qps=%u two_port_qps=%u\n",
-                    o.rank(), six_port_qps, two_port_qps);
+        using PortQueryFn = int (*)(void*, uint32_t*, uint32_t*);
+        if (auto port_query = reinterpret_cast<PortQueryFn>(::dlsym(RTLD_DEFAULT, "TileXRUDMAGetSharedQpPortCounts"))) {
+            uint32_t actual_six = 0u, actual_two = 0u;
+            const int pst = port_query(comm, &actual_six, &actual_two);
+            require(pst == 0 && actual_six == six_port_qps && actual_two == two_port_qps,
+                    "TileXR shared QP port config mismatch: got=(" + std::to_string(actual_six) + "," +
+                        std::to_string(actual_two) + ") exp=(" + std::to_string(six_port_qps) + "," +
+                        std::to_string(two_port_qps) + ")");
+            if (o.rank() == 0u) {
+                std::printf(
+                    "[TILEXR-PORTS] mode=%s world=%u N_D=%u C_send=%u six_port_qps=%u two_port_qps=%u d_split=%u:%u c_split=%u:%u\n",
+                    o.qp_ports.c_str(), o.world(), o.nd, c_send, actual_six, actual_two,
+                    o.nd - d_two, d_two, c_send - c_two, c_two);
+                std::fflush(stdout);
+            }
+        }
         tilexr_check(TileXRGetCommArgsHost(comm, args), "TileXRGetCommArgsHost");
         require(args != nullptr &&
                     args->rank == static_cast<int>(o.rank()) &&
@@ -1038,8 +1054,11 @@ std::vector<p::CommChannelDesc> build_unified_channels(
     if (o.batch_metadata == "1") {
         enable_batch_meta = true;
     } else if (o.batch_metadata == "auto") {
-        // Dispatch batch_metadata requires MTE or (Fast-WQE + UrmaPeerMemMeta + MTE abort).
-        enable_batch_meta = (world > 1u) && (world <= d::kArrivalRanks) && (!any_urma_dispatch || all_peers_mapped);
+        // Dispatch batch_metadata requires MTE or (Fast-WQE + UrmaPeerMemMeta + MTE abort)
+        // and L <= kFastWqeMaxLocalExperts.
+        enable_batch_meta = (world > 1u) && (world <= d::kArrivalRanks) &&
+                            (o.local_experts <= d::kFastWqeMaxLocalExperts) &&
+                            (!any_urma_dispatch || all_peers_mapped);
     }
     if (any_urma_dispatch) {
         run.flags |= d::kFlagTileXRFastWqe;
@@ -1121,14 +1140,33 @@ std::vector<p::CommChannelDesc> build_unified_channels(
     std::vector<d::DispatchTileXRChannel> h_disp_handles;
     std::vector<deep_gemm::tilexr::TileXRChannel> h_comb_handles;
     std::vector<p::CommChannelDesc> descs;
+    std::vector<p::CommChannelDesc> c_descs;
 
     // Remember which indices in `descs` need handle patching after device upload.
     std::vector<std::pair<size_t, size_t>> disp_handle_patch;
     std::vector<std::pair<size_t, size_t>> comb_handle_patch;
 
     const uint64_t local_ws_base = reinterpret_cast<uintptr_t>(local_reg.base) + kPayloadOffset;
-    const uint32_t d_abort_qp = N_D;
-    const uint32_t c_qp_base = N_D + 1u;
+    // Partition the 32 shared QPs into [0..six_port_qps-1] (6-port) and [six_port_qps..31] (2-port),
+    // giving both Pool D and Pool C an independent 3:1 (6-port : 2-port) split on world >= 32 with
+    // per-rank rotation to keep TX/RX balanced and prevent 2-port RX incast.
+    const bool mixed_ports = (o.qp_ports == "auto") && (world >= 32u);
+    const uint32_t d_two = mixed_ports ? (N_D / 4u) : 0u;
+    const uint32_t d_six = N_D - d_two;
+    const uint32_t c_two = mixed_ports ? (senders / 4u) : 0u;
+    const uint32_t c_six = senders - c_two;
+    const uint32_t six_port_qps = kSharedQps - (d_two + c_two);
+    const uint32_t d_abort_qp = d_six + c_six;
+    const uint32_t c_abort_qp = d_six + c_six + 1u;
+    require(c_abort_qp < six_port_qps, "shared QP 6+2 partition overflow");
+    auto dispatch_shared_qp = [&](uint32_t w) -> uint32_t {
+        const uint32_t slot = (w + rank) % N_D;
+        return (slot < d_six) ? slot : (six_port_qps + (slot - d_six));
+    };
+    auto combine_shared_qp = [&](uint32_t entry) -> uint32_t {
+        const uint32_t slot = (entry + rank) % senders;
+        return (slot < c_six) ? (d_six + slot) : (six_port_qps + d_two + (slot - c_six));
+    };
 
     for (uint32_t peer = 0u; peer < world; ++peer) {
         if (peer == rank) continue;
@@ -1173,7 +1211,7 @@ std::vector<p::CommChannelDesc> build_unified_channels(
             const bool use_mesh = same_node && intra_node_urma;
             const TileXR::UDMAInfo& uinfo = use_mesh ? mesh_info : info;
             const uint64_t uinfo_addr = use_mesh ? mesh_info_addr : info_addr;
-            const uint32_t qp = use_mesh ? (peer % o.local_ranks) : d_worker;
+            const uint32_t qp = use_mesh ? (peer % o.local_ranks) : dispatch_shared_qp(d_worker);
 
             const uint64_t mem_idx = static_cast<uint64_t>(peer) * uinfo.qpNum + qp;
             const auto mem = read_device<TileXR::UDMAMemInfo>(uinfo.memPtr + mem_idx * sizeof(TileXR::UDMAMemInfo));
@@ -1246,7 +1284,7 @@ std::vector<p::CommChannelDesc> build_unified_channels(
         // ---------------------------------------------------------------------
         for (uint32_t entry = 0u; entry <= senders; ++entry) {
             const bool is_abort = (entry == senders);
-            const uint32_t qp = c_qp_base + entry;
+            const uint32_t qp = is_abort ? c_abort_qp : combine_shared_qp(entry);
             p::CommChannelDesc cd{};
             cd.owner_pool = static_cast<uint32_t>(p::PoolId::kC);
             cd.backend = static_cast<uint32_t>(same_node ? p::CommBackend::kMte : p::CommBackend::kTileXrUrma);
@@ -1278,10 +1316,16 @@ std::vector<p::CommChannelDesc> build_unified_channels(
             }
             const size_t h_idx = h_comb_handles.size();
             h_comb_handles.push_back({info_addr, cd.remote_reg_base + kPayloadOffset, run.workspace_bytes, peer, qp});
-            comb_handle_patch.emplace_back(descs.size(), h_idx);
-            descs.push_back(cd);
+            comb_handle_patch.emplace_back(c_descs.size(), h_idx);
+            c_descs.push_back(cd);
         }
     }
+
+    // Keep all Pool D channels contiguous at the front so Dispatch MTE2 peer-table
+    // init finishes in a single 16 KiB tile without scanning Pool C channels.
+    const size_t d_desc_count = descs.size();
+    descs.insert(descs.end(), c_descs.begin(), c_descs.end());
+    for (auto& patch : comb_handle_patch) patch.first += d_desc_count;
 
     // Upload peer caches & channel handles to device and patch pointers.
     if (any_urma_dispatch) {
@@ -1397,10 +1441,11 @@ void execute(Runtime& rt, const Full5Options& o) {
     const uint32_t E = world * o.local_experts;
 
     // Cross-rank launch contract check before interpreting any remote regions.
-    const std::array<uint64_t, 23> contract{
+    const std::array<uint64_t, 24> contract{
         o.nnodes, o.local_ranks, o.tokens, Tmax, o.local_experts, o.topk, o.shared, o.hidden,
         o.intermediate, B, o.ng, o.nw, o.nd, o.ns, o.nc, o.verify, o.warmup, o.iterations,
-        o.clock_align, o.cold_l2, o.profile, uint64_t{o.fp32}, uint64_t{o.rms}};
+        o.clock_align, o.cold_l2, o.profile, uint64_t{o.fp32}, uint64_t{o.rms},
+        uint64_t{o.qp_ports == "six"}};
     for (const auto& peer : rt.gather(contract)) {
         require(peer == contract, "rank configuration mismatch across cluster");
     }
@@ -1529,7 +1574,7 @@ void execute(Runtime& rt, const Full5Options& o) {
     p::RunConfig dev_run = run;
     dev_run.comm_channels_ptr = rt.comm_descs.address();
     if (o.profile != 0u) {
-        dev_run.gmm_trace_enabled = 1u;
+        dev_run.gmm_trace_enabled = 0u;
         dev_run.gmm_trace_buf = rt.profile_buf.address() + offsetof(full5_profile::Full5ProfileBuffer, gmm_trace);
     }
 

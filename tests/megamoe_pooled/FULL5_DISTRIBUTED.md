@@ -18,16 +18,12 @@ bash tests/megamoe_pooled/run_full5_distributed.sh build
 ```
 
 普通版和 profiling 版都使用 Combine V8（R3、F1、S6、WQE32）。五池 Host 在建域前将
-`TILEXR_UDMA_SHARED_QP_COUNT` 和 `TILEXR_UDMA_SHARED_QP_SIX_PORT_COUNT` 都设为 32。
-每个 rank 调用 `TileXRUDMAGetSharedQpPortCounts` 回读，预期日志为
-`[FULL5-QP] rank=0 six_port_qps=32 two_port_qps=0`（rank 随进程变化）。
-请使用提供该接口的 TileXR 头文件和库。回读不符时终止启动。
-
-默认 `--nd 16 --nc 16` 时，Dispatch 数据用 QP 0–15，Abort 预留 QP 16；
-Combine 数据和 Ready 用 QP 17–24，Abort 预留 QP 25。两池共用 6 口网络路径，
-各自独占队列。调整池大小时，Combine 从 `N_D + 1` 开始分配。
-机内 MTE、可选的 FullMesh 和物理队列隔离检查保持原样。回读结果只反映 SDK 路由配置，
-逐物理口流量需另行测量。下方历史实测早于此次路由切换。
+`TILEXR_UDMA_SHARED_QP_COUNT` 设为 32，并支持 `--qp-ports auto|six` 两种网络口策略：
+- `--qp-ports auto`（默认）：`world < 32` 时 32 条 QP 全走 6-port；`world >= 32`（32P/64P）时
+  Pool D 与 Pool C 各自按 **3:1（6-port : 2-port）** 独立切分并按 rank 轮转（默认 `N_D=16, C_send=8` 时
+  `d_split=12:4, c_split=6:2`，`six_port_qps=26, two_port_qps=6`），吃满 6+2 全部 8 个物理口；
+- `--qp-ports six`：全规模强制全部 32 条共享 QP 走 6-port（`six_port_qps=32, two_port_qps=0`），便于同集群 A/B 对比。
+启动时若 TileXR SDK 导出 `TileXRUDMAGetSharedQpPortCounts` 会自动回读校验并打印 `[TILEXR-PORTS]`。
 
 默认产物位于 `.build/pooled_full5/`：
 - `full5_distributed.o`（`full5_stage4_npu.asc` + `combine_clock.asc`，零开销纯计时/验证版）

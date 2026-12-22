@@ -608,7 +608,7 @@ struct ArrivalHostIO : HostIO {
                 if (ready && r != run.shape.rank && epoch_count_value(packed)) {
                     const uint32_t L = run.shape.local_experts();
                     const uint32_t shift = expert_send_shift(r, L);
-                    const uint32_t target_pos = e >= shift ? (e - shift) : (e + L - shift);
+                    const uint32_t target_pos = expert_to_send_pos(e, shift, L);
                     for (uint32_t j = 0u; j < target_pos; ++j) {
                         const uint32_t prev_el = send_pos_to_expert(j, shift, L);
                         const auto prev = load_local_inbox_count(l, r, prev_el);
@@ -923,6 +923,7 @@ struct MockConsumer {
 };
 
 // Launch all ranks' D-pool threads + mock consumers and join cleanly
+template <typename IO = HostIO>
 std::vector<std::unique_ptr<MockConsumer>> run_cluster_dispatch(
     ClusterContext& cl, uint32_t free_delay_us = 0u, bool out_of_order_free = false,
     bool run_consumers = true
@@ -946,8 +947,8 @@ std::vector<std::unique_ptr<MockConsumer>> run_cluster_dispatch(
         const uint32_t N_D = ctx.cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kD)];
         for (uint32_t lid = 0u; lid < N_D; ++lid) {
             worker_threads.emplace_back([&cl, &ctx, lid, N_D]() {
-                HostIO io(cl, ctx, lid, N_D);
-                Engine<HostIO> eng(ctx.cfg, lid, N_D, io);
+                IO io(cl, ctx, lid, N_D);
+                Engine<IO> eng(ctx.cfg, lid, N_D, io);
                 eng.run();
             });
         }
@@ -2609,6 +2610,71 @@ void test_skew_capacity_abort() {
     std::printf("[PASS] test_skew_capacity_abort\n");
 }
 
+void test_mte_send_cursor() {
+    // Enumerate holes at the head, inside either group and at the group boundary.
+    for (uint32_t mask = 1; mask < 64; ++mask) {
+        uint32_t pref[7] = {};
+        constexpr uint32_t counts[6] = {32, 1, 63, 4, 71, 16};
+        std::vector<uint32_t> reference;
+        for (uint32_t pos = 0; pos < 6; ++pos) {
+            if (mask & (1u << pos)) reference.insert(reference.end(), counts[pos], pos);
+            pref[pos + 1] = reference.size();
+        }
+        for (uint32_t batch : {4u, 32u}) {
+            uint32_t cursor = 0;
+            for (uint32_t start = 0; start < pref[6]; start += batch) {
+                const uint32_t end = std::min(start + batch, pref[6]);
+                CHECK(cursor <= reference[start]);
+                const bool single = end <= pref[cursor + 1];
+                for (uint32_t row = start; row < end; ++row) {
+                    const auto pos = single ? cursor : payload_send_pos(pref, 6, row);
+                    CHECK(pos == reference[row]);
+                    if (row + 1 == end) cursor = next_send_pos(pos, end, pref[pos + 1]);
+                }
+            }
+        }
+    }
+    std::printf("[PASS] test_mte_send_cursor\n");
+}
+
+void test_weight_round_send_order() {
+    constexpr uint32_t order[3][6] = {{0, 1, 2, 3, 4, 5}, {1, 2, 0, 4, 5, 3}, {2, 0, 1, 5, 3, 4}};
+    for (uint32_t src = 0; src < 64; ++src) {
+        for (uint32_t L = 1; L <= kFastWqeMaxLocalExperts; ++L) {
+            const auto shift = expert_send_shift(src, L);
+            for (uint32_t pos = 0; pos < L; ++pos) {
+                const auto e = send_pos_to_expert(pos, shift, L);
+                CHECK(e < L && e / 3 == pos / 3);
+                CHECK(expert_to_send_pos(e, shift, L) == pos);
+                if (L == 6) CHECK(e == order[src % 3][pos]);
+                if (pos >= L - L % 3) CHECK(e == pos);
+            }
+        }
+    }
+
+    // Exercise nonuniform prefixes, empty experts, remote rows across Ready batches
+    // and both receiver paths. B=1 forces weight chains, B=16 allows all owners.
+    for (uint32_t slots : {1u, 16u}) {
+        for (bool arrival : {false, true}) {
+            auto cl = build_cluster(4, 24, 0, {65, 65, 65, 65}, 65, 6, 1024, 512, slots, 6, 91, 0, false);
+            for (auto& rank : cl.ranks) {
+                for (uint32_t t = 0; t < 65; ++t) {
+                    const uint32_t dst = (rank->cfg.shape.rank + 1 + t % 3) % 4;
+                    for (uint32_t e = 0; e < 6; ++e) {
+                        const uint32_t i = t * 6 + e;
+                        rank->topk_idx[i] = t % 7 < e || (dst == 0 && e == 1) ? -1 : int64_t(dst * 6 + e);
+                        rank->topk_weights[i] = (e + 1) / 8.0f;
+                    }
+                }
+            }
+            auto consumers = arrival ? run_cluster_dispatch<ArrivalHostIO>(cl, 20, true)
+                                     : run_cluster_dispatch(cl, 20, true);
+            verify_cluster_outputs(cl, consumers, {});
+        }
+    }
+    std::printf("[PASS] test_weight_round_send_order\n");
+}
+
 void test_seeded_route_reuse() {
     std::mt19937 rng(20261221);
     auto cl = build_cluster(4, 16, 1, {65, 65, 65, 65}, 65, 6, 1024, 512, 2, 4, 81, 0, false);
@@ -2652,6 +2718,8 @@ int main() {
     test_ep64_auto_channels();
     test_zero_copy_sf_wqe();
     test_skew_capacity_abort();
+    test_weight_round_send_order();
+    test_mte_send_cursor();
     test_seeded_route_reuse();
     std::printf("ALL MegaMoE v2 Dispatch host tests PASSED.\n");
     return 0;

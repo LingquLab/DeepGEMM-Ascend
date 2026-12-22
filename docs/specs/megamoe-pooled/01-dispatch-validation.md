@@ -2,7 +2,7 @@
 
 ## 独立交付状态
 
-2026-12-21 在 `5e3829f` 基础上扩展 Host 回归，20 组用例通过。运行 [独立测试脚本](../../../tests/megamoe_pooled/run_dispatch.sh) 无需其他四池或 NPU。设备端验收见 [A5 编译与复测](01-dispatch-a5-handoff.md)。
+2026-12-21 在融合分支 `99f2e41` 基础上验证专家组内轮转与 MTE 游标，22 组 Host 用例通过。运行 [独立测试脚本](../../../tests/megamoe_pooled/run_dispatch.sh) 无需其他四池或 NPU。设备端验收见 [A5 编译与复测](01-dispatch-a5-handoff.md)。
 
 | 验收项 | Host 证据 | 尚需实机或联调验证 |
 | --- | --- | --- |
@@ -83,12 +83,12 @@
 |---|---|---|---|
 | 12 个头文件自包含检查 | `g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsyntax-only` | **PASS** | 6 个公共头及 6 个 Dispatch 头，含 `channel_policy.hpp` |
 | Stage 0 布局回归 | `test_common_layout.cpp` (`-O2 -Wall -Wextra -Werror`) | **PASS** | ABI 尺寸/偏移、RegionTable 无重叠、`validate_run_config` |
-| Dispatch 功能与打点 | `test_dispatch.cpp` (`-O2 -Wall -Wextra -Werror -pthread`) | **PASS (20/20)** | CPU 多线程模拟、描述符和布局检查 |
+| Dispatch 功能与打点 | `test_dispatch.cpp` (`-O2 -Wall -Wextra -Werror -pthread`) | **PASS (22/22)** | CPU 多线程模拟、描述符和布局检查 |
 | Python `PhaseTrace` 解码校验 | `python3 deep_gemm/mega/dispatch_pooled_trace.py` | **PASS** | 魔数/schema 校验、Send/Recv 包络、TTFB 与 Chrome JSON 导出 |
-| AddressSanitizer + UBSan | `test_dispatch.cpp` (`-O1 -g -fsanitize=address,undefined`) | **PASS (20/20)** | 本轮未报告越界、非法移位或其他未定义行为 |
-| ThreadSanitizer | `test_dispatch.cpp` (`-O1 -g -fsanitize=thread`, `setarch -R`) | **PASS (20/20)** | 本轮模拟线程未报告数据竞争 |
+| AddressSanitizer + UBSan | `test_dispatch.cpp` (`-O1 -g -fsanitize=address,undefined`) | **PASS (22/22)** | 本轮未报告越界、非法移位或其他未定义行为 |
+| ThreadSanitizer | `test_dispatch.cpp` (`-O1 -g -fsanitize=thread`, `setarch -R`) | **PASS (22/22)** | 本轮模拟线程未报告数据竞争 |
 
-### 20 组测试用例明细
+### 22 组测试用例明细
 1. `test_common_acceptance_example`：`README.md` 共同验收样例（`R=1, E=1, T=1, P=1, F=0, B=1, H=5120, I=2304, epoch=7`）。
 2. `test_duplicate_expert_and_skip_neg1`：`TopK=[13, -1, 13]`，`Expect=0b101`，插桩验证位置 1 权重绝对不被读取。
 3. `test_compact_return_id_and_p32`：`P=32` 全有效（`Expect=0xffffffffu`）与 `R=1/4` 非默认紧凑 `return_id`（16 B 线元数据）。
@@ -110,7 +110,12 @@
 19. `test_skew_capacity_abort` 用 R=2、Tmax=513、P=6、H=1024、N_D=4、B=2 固定单专家容量 3072。向无本地输入的 rank 发送 3072 行产生 24 块。再单独发送 3073 行，检查容量错误、源 Abort、对端 PeerAbort 和两端未发布 DEnd。
 20. `test_seeded_route_reuse` 用固定种子 20261221 运行 8 轮，轮换空 rank、改变每卡 T、路由、权重、远端送达和 Free 延迟。第一轮集中到专家 0，复用工作区时仅清本地信号。
 
-本轮 WSL 使用 CANN 9.2.3。带 TileXR 和不带 TileXR 头文件的 `dav-3510` 编译链接均通过，单卡、多卡 Host 程序均链接成功。CPU 模拟另做了 3,200 组 WQE 逐字对比、1,026 组元数据打包对比和 10,000 组混合路径边界对比。这些检查不覆盖设备端可见性、实际队列背压或时延。
+21. `test_weight_round_send_order` 核对 64 个来源、1～16 个本地专家的排列和逆映射。四个 rank 各有六个专家时，对固定前缀和按到达成块两条路径分别验证 B=1、16 的数据与路由身份。
+22. `test_mte_send_cursor` 枚举六个专家的 63 种非空掩码，按 4 行和 32 行分批，逐行核对跨组、空专家和批次边界处的游标。
+
+五池 CPU 集成测试 4 组通过。WSL 使用 CANN 9.2.3 编译并链接了带和不带 TileXR 的 `dispatch_snapshot.asc` 及带 TileXR 的 `full5_profiled_npu.asc`。游标测试在 Host 验证索引计算，SIMT 执行、UB 可见性和时延仍需 A5 实测。
+
+此前 WSL 使用 CANN 9.2.3。带 TileXR 和不带 TileXR 头文件的 `dav-3510` 编译链接均通过，单卡、多卡 Host 程序均链接成功。CPU 模拟另做了 3,200 组 WQE 逐字对比、1,026 组元数据打包对比和 10,000 组混合路径边界对比。这些检查不覆盖设备端可见性、实际队列背压或时延。
 
 ---
 

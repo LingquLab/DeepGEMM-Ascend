@@ -64,6 +64,8 @@ def parse_args(argv=None):
 
     # Communication & verification & timing options
     parser.add_argument("--intra-node", choices=("mte", "urma"), default="mte")
+    parser.add_argument("--qp-ports", choices=("auto", "six"), default="auto",
+                        help="auto = 6+2 split on world>=32 (all 6-port on <32); six = all 32 QPs on 6-port")
     parser.add_argument("--batch-metadata", choices=("auto", "0", "1"), default="auto")
     parser.add_argument("--verify", type=int, choices=(0, 1), default=1,
                         help="1 = run 2-epoch end-to-end X->Y verification before timing; 0 = timing only")
@@ -170,7 +172,7 @@ def launch_plan(args, resolved_profile_dir=None):
             ("intermediate", args.intermediate), ("block-slots", args.block_slots),
             ("route", args.route), ("ng", args.ng), ("nw", args.nw),
             ("nd", args.nd), ("ns", args.ns), ("nc", args.nc),
-            ("intra-node", args.intra_node), ("batch-metadata", args.batch_metadata),
+            ("intra-node", args.intra_node), ("qp-ports", args.qp_ports), ("batch-metadata", args.batch_metadata),
             ("verify", args.verify), ("warmup", args.warmup),
             ("iterations", args.iterations), ("clock-align", args.clock_align),
             ("clock-align-mode", args.clock_align_mode),

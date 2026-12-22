@@ -143,6 +143,18 @@ public:
                 : 0u;
         const uint32_t early_shared_cap = compute_early_shared_cap(total_shared_blocks);
 
+        // Fast-start (MM-012): Emit zero-copy shared blocks immediately at kernel entry
+        // before peer-table loading and route scanning so 32 AICs wake up at t ~ 2 us.
+        if (early_shared_cap > 0u) {
+            if (!stage1b_emit_early_shared(early_shared_cap)) {
+                handle_abort_and_exit();
+                return;
+            }
+        }
+        if constexpr (requires(IO& io) { io.init_peer_table(); }) {
+            io_.init_peer_table();
+        }
+
         bool use_fused = false;
         if constexpr (HasFusedStage12a<IO>::value) {
             use_fused = io_.can_use_fused_stage12a(layout_);
@@ -214,13 +226,6 @@ public:
                     advance_route_ready();
                 }
             }
-            // Stage 1b: Wake 32 AICs immediately with zero-copy shared blocks.
-            if (early_shared_cap > 0u) {
-                if (!stage1b_emit_early_shared(early_shared_cap)) {
-                    handle_abort_and_exit();
-                    return;
-                }
-            }
         } else {
             // Stage 1: Parallel 64-bit route scan, Expect/ReturnMap, source bucketing.
             stage1_scan_routes();
@@ -237,14 +242,6 @@ public:
                 io_.publish_route_ready(run_.epoch);
                 if constexpr (kEnableTrace) {
                     trace_.end(TraceEvent::kRouteReadyPublish, t0, run_.epoch, 0u, 0u, kTraceSideMeta);
-                }
-            }
-
-            // Stage 1b: Prioritize shared blocks with zero-copy (MM-012) while respecting small B.
-            if (early_shared_cap > 0u) {
-                if (!stage1b_emit_early_shared(early_shared_cap)) {
-                    handle_abort_and_exit();
-                    return;
                 }
             }
 
@@ -434,7 +431,9 @@ private:
                 return false;
             }
             if constexpr (requires(IO& io) { io.help_copy(layout_); }) {
-                if (phase == 5u && (local_id_ >= kMaxParallelOwners || wait_iters >= 2u)) {
+                const uint32_t max_owners = run_.shape.local_experts() < kMaxParallelOwners
+                    ? run_.shape.local_experts() : kMaxParallelOwners;
+                if (phase == 5u && (local_id_ >= max_owners || wait_iters >= 2u)) {
                     if (io_.help_copy(layout_)) {
                         ++wait_iters;
                         continue;
@@ -1074,7 +1073,7 @@ private:
     __aicore__ uint32_t src_expert_payload_base(uint32_t src_rank, uint32_t e_local) {
         const uint32_t L = run_.shape.local_experts();
         const uint32_t shift = expert_send_shift(src_rank, L);
-        const uint32_t target_pos = e_local >= shift ? (e_local - shift) : (e_local + L - shift);
+        const uint32_t target_pos = expert_to_send_pos(e_local, shift, L);
         uint32_t base = 0u;
         for (uint32_t pos = 0u; pos < target_pos; ++pos) {
             const uint32_t prev = send_pos_to_expert(pos, shift, L);
@@ -1091,7 +1090,8 @@ private:
         const uint32_t L = run_.shape.local_experts();
         chain_ = (run_.shape.num_block_slots < shared + 2u * L) ||
                  (pool_size_ < kWeightPoolSlots) ||
-                 (L > kMaxParallelOwners);
+                 (L > kMaxParallelOwners) ||
+                 (L > pool_size_ * kWeightPoolSlots);
         const uint32_t limit = chain_ && L > kWeightPoolSlots ? kWeightPoolSlots : L;
         for (uint32_t e = local_id_; e < limit; e += pool_size_) active_experts_ |= 1u << e;
         ctrl_ready_ = !fused || local_id_ == 0u;
@@ -1544,6 +1544,8 @@ private:
                 if ((stop_check_tick++ & 31u) == 0u && io_.stopped()) return false;
 
                 bool progressed = false;
+
+                if (route_pending_) advance_route_ready();
 
                 // 1. Send ALWAYS runs unconditionally (never blocked on local Free[s]!).
                 if (use_fast_wqe) {

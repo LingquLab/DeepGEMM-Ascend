@@ -498,7 +498,7 @@ public:
             trigger_abort(ErrorCode::kOk, ObjectKind::kNone, kNone, 0u, 0u);
             return true;
         }
-        if (force_full || ((hdr->step_iter & 31u) == 31u)) {
+        if (force_full || ((hdr->step_iter & 63u) == 63u)) {
             if (any_abort_active<MemOps>(cfg)) {
                 trigger_abort(ErrorCode::kOk, ObjectKind::kNone, kNone, 0u, 0u);
                 return true;
@@ -1277,7 +1277,7 @@ __aicore__ inline void run_gmm_worker(
 
         while (true) {
             bool progressed = false;
-            const bool force_abort = (idle_spins != 0u && ((idle_spins & 7u) == 1u));
+            const bool force_abort = (idle_spins >= 64u && ((idle_spins & 63u) == 0u));
             const bool done = dispatcher.step(progressed, force_abort);
             if (done) break;
             if (hdr->aborted != 0u) {
@@ -1317,7 +1317,7 @@ __aicore__ inline void run_gmm_worker(
             sync_cursor(true);
             if (!progressed) {
                 ++idle_spins;
-                MemOps::backoff(idle_spins < 8u ? 16u : 32u);
+                MemOps::backoff(hdr->discovered_blocks == 0u ? 4u : (idle_spins < 8u ? 16u : 32u));
             } else {
                 idle_spins = 0u;
             }

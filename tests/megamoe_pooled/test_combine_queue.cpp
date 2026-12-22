@@ -167,6 +167,50 @@ int main() {
         assert(!post() && seq == 3u && count == 2);
     }
     head = tail = 0;
+    // Verify flush_external() matches TileXR WRITE bytes across SQ and counter wrap.
+    {
+        for (uint32_t start : {0u, static_cast<uint32_t>(sq[0].depth - 5u), UINT32_MAX - 6u}) {
+            head = tail = start;
+            bell = count = cq_tail = 0;
+            std::memset(ring, 0xff, sizeof(ring));
+            combine::Queue q{0};
+            q.scratch = scratch;
+            combine::CachedPeer peers[4]{};
+            assert(q.build_peers(run, routes, peers));
+            alignas(64) uint8_t ext[10 * 64]{};
+            constexpr uint32_t n = 10u;
+            assert(q.can_reserve_batch(n, 1u));
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint64_t src = 0xdef000000ULL + i * 10240ULL;
+                const uint64_t dst = 0x8ffffffe0ULL + i * 10240ULL;
+                const uint32_t seq_head = start + i;
+                const auto* peer = peers + (i % 2);
+                auto* w = reinterpret_cast<uint64_t*>(ext + i * 64u);
+                const uint64_t owner = static_cast<uint64_t>((seq_head & sq[0].depth) == 0u) << 31u;
+                w[0] = (peer->header[0] & ~0x8000ffffull) | owner | (seq_head & (sq[0].depth - 1u));
+                w[1] = peer->header[1]; w[2] = peer->header[2];
+                w[3] = peer->header[3]; w[4] = peer->header[4];
+                w[5] = dst;
+                w[6] = (uint64_t{peer->local_token} << 32u) | 10240u;
+                w[7] = src;
+            }
+            q.flush_external(ext, n);
+            assert(bell == start + n && head == bell && q.committed == bell &&
+                   q.issued == n && count == 1u && !q.staged);
+            for (uint32_t i = 0; i < n; ++i) {
+                alignas(64) uint8_t ref[64]{};
+                const uint64_t src = 0xdef000000ULL + i * 10240ULL;
+                const uint64_t dst = 0x8ffffffe0ULL + i * 10240ULL;
+                UDMAFillSqeCtx<UDMAOpcode::WRITE>(reinterpret_cast<UDMASqeCtx*>(ref),
+                    reinterpret_cast<uint8_t*>(dst), mem + i % 2, start + i,
+                    (i + 1u == n) ? TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION : 0u);
+                UDMAFillSgeCtx(reinterpret_cast<UDMASgeCtx*>(ref + sizeof(UDMASqeCtx)), 10240,
+                               reinterpret_cast<uint8_t*>(src), 500);
+                assert(!std::memcmp(ref, ring[(start + i) % sq[0].depth], sizeof(ref)));
+            }
+        }
+    }
+    head = tail = 0;
     combine::Queue invalid{0};
     combine::CachedPeer peer{};
     mem[1].eidAddr = 0;

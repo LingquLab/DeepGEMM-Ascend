@@ -13,7 +13,7 @@ namespace deep_gemm::megamoe_pooled::combine {
 #ifndef DEEP_GEMM_COMBINE_SLICE_CHANNELS
 #define DEEP_GEMM_COMBINE_SLICE_CHANNELS 0
 #endif
-inline constexpr uint32_t kWqeBatch = 32u;
+inline constexpr uint32_t kWqeBatch = 64u;
 inline constexpr uint32_t kQueueBytes = kWqeBatch * 64u;
 inline constexpr uint32_t kCopyOffset = 2u * kQueueBytes;
 inline constexpr uint32_t kScratchBytes = kCopyOffset + 4096u;
@@ -57,13 +57,13 @@ struct ReduceRange {
     }
 };
 
-// Collaborative Reduce (Stage 2-fix / 3A-fix): S0 (id == 0 when n > 1) stays
+// Collaborative Reduce (Stage 2-fix / 7): S0 (id == 0 when n > 1) stays
 // dedicated to Send/Finish coordination so advance_finish() never waits on
 // Reduce. Dedicated Reduce workers [g.send, n) own slots [0, g.reduce) and
-// take 3:2 weight vs non-S0 Send workers [1, g.send) (~63:37 on 8+7) so both
-// groups finish together despite the Send workers' ~20 us entry lag. Non-S0
-// Send workers take contiguous slices of [split, num_tokens) so their
-// expect_mask and return_map metadata can be batch-loaded into UB.
+// take 5:4 weight vs non-S0 Send workers [1, g.send) now that S1..S7 enter
+// Reduce immediately after posting Ready doorbells (before Ready CQE).
+// Both groups take contiguous slices (stride == 1) for coalesced output_y writes
+// and batch UB metadata prefetch.
 __aicore__ inline uint32_t reduce_workers(uint32_t n) { return n <= 1u ? 1u : n - 1u; }
 __aicore__ inline uint32_t reduce_slot(uint32_t id, uint32_t n) {
     if (n <= 1u) return 0u;
@@ -76,14 +76,17 @@ __aicore__ inline ReduceRange reduce_range(uint32_t id, uint32_t n, uint32_t num
     if (n <= 1u) return {0u, num_tokens, 1u};
     if (id == 0u) return {num_tokens, num_tokens, 1u};
     const auto g = groups(n);
+    if (!g.send || !g.reduce) return {num_tokens, num_tokens, 1u};
     const uint32_t collab = g.send - 1u;
-    const uint32_t weight_ded = 3u * g.reduce;
-    const uint32_t weight_all = weight_ded + 2u * collab;
+    const uint32_t weight_ded = 5u * g.reduce;
+    const uint32_t weight_all = weight_ded + 4u * collab;
     const uint32_t split = (!collab || num_tokens <= g.reduce) ? num_tokens :
         static_cast<uint32_t>((uint64_t{num_tokens} * weight_ded + (weight_all - 1u)) / weight_all);
     if (id >= g.send) {
         const uint32_t slot = id - g.send;
-        return {slot, split, g.reduce};
+        const uint32_t q = split / g.reduce, r = split % g.reduce;
+        const uint32_t begin = slot * q + (slot < r ? slot : r);
+        return {begin, begin + q + (slot < r ? 1u : 0u), 1u};
     }
     const uint32_t rem = num_tokens - split;
     const uint32_t c_id = id - 1u;
@@ -150,8 +153,50 @@ struct UBPlan {
 // Send MTE uses hardware PipeEvent IDs [0, kMaxSendMteStages); IDs 5, 6, 7
 // are reserved for synchronous mte_copy, Queue::flush, and metadata MTE2 loads.
 inline constexpr uint32_t kMaxSendMteStages = 5u;
+inline constexpr uint32_t kRowBatchBlocks = 12u;
+inline constexpr uint32_t kSimtThreads = 192u;
+inline constexpr uint32_t kSimtWarps = kSimtThreads / 32u;
+inline constexpr uint32_t kSimtMaxRows = kSimtThreads;
+inline constexpr uint32_t kSimtStopResultOffset = kCopyOffset + 64u;
+static_assert(kSimtStopResultOffset + 32u <= kRowCacheOffset);
+
+struct PreparedBlock {
+    uint32_t block, slot, begin, end, kind, ub_offset;
+};
+
+struct SimtMteJob {
+    uint64_t src, dst;
+};
+static_assert(sizeof(SimtMteJob) == 16u);
+
+struct alignas(64) SimtBatchHeader {
+    uint64_t z_base, z_bytes;
+    uint64_t self_return_base, return_bytes;
+    uint64_t shared_out_base, shared_out_bytes;
+    uint64_t max_return_id;
+    uint32_t row_bytes, num_ranks, self_rank, max_tokens, num_tokens, num_topk;
+    uint32_t block_count, total_rows, start_head, uniform16;
+    uint32_t slot[kRowBatchBlocks];
+    uint32_t begin[kRowBatchBlocks];
+    uint32_t kind[kRowBatchBlocks];
+    uint32_t ub_offset[kRowBatchBlocks];
+    uint32_t row_prefix[kRowBatchBlocks + 1u];
+    uint32_t bad_flag, urma_count, mte_count, reserved;
+    uint32_t block_urma_end[kRowBatchBlocks];
+};
+static_assert(sizeof(SimtBatchHeader) <= 512u);
+
+inline constexpr uint32_t kSimtHeaderOffset = 0u;
+inline constexpr uint32_t kSimtScratchOffset = 512u;
+inline constexpr uint32_t kSimtMteJobsOffset = 1536u;
+inline constexpr uint32_t kSimtWqeOutOffset = 4608u;
+inline constexpr uint32_t kSimtWorkspaceBytes = kSimtWqeOutOffset + kSimtMaxRows * 64u;
+static_assert(kSimtScratchOffset + (kSimtMaxRows + 32u) * sizeof(uint32_t) <= kSimtMteJobsOffset);
+static_assert(kSimtMteJobsOffset + kSimtMaxRows * sizeof(SimtMteJob) == kSimtWqeOutOffset);
+static_assert(kSimtWorkspaceBytes == 16896u && kSimtWorkspaceBytes % 64u == 0u);
+
 struct SendUBPlan {
-    uint32_t row_bytes, stride, buffer[kMaxSendMteStages], stages, peers, used;
+    uint32_t row_bytes, stride, buffer[kMaxSendMteStages], stages, peers, simt, used;
     bool ok;
 };
 __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) {
@@ -177,6 +222,10 @@ __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) 
     if (peer_bytes && peer_bytes <= UBSizeBytes - used) {
         p.peers = p.used;
         p.used += static_cast<uint32_t>(peer_bytes);
+        if (kSimtWorkspaceBytes <= UBSizeBytes - p.used) {
+            p.simt = p.used;
+            p.used += kSimtWorkspaceBytes;
+        }
     }
     p.ok = true;
     return p;

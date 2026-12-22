@@ -10,11 +10,14 @@ namespace deep_gemm::megamoe_pooled::combine {
 inline constexpr uint32_t kCqPollBudget = 8u;
 template <class Queue>
 __aicore__ inline uint32_t poll_completions(Queue& queue, uint32_t budget = kCqPollBudget) {
-    for (uint32_t i = 0; i < budget; ++i) {
-        if (!queue.can_poll()) return i;
-        if (!queue.poll_one()) return i + 1u;
+    uint32_t retired = 0, attempts = 0;
+    for (; attempts < budget; ++attempts) {
+        if (!queue.can_poll()) break;
+        if (!queue.poll_one()) { ++attempts; break; }
+        ++retired;
     }
-    return budget;
+    if (retired) queue.commit_poll();
+    return attempts;
 }
 
 template <class MemOps>

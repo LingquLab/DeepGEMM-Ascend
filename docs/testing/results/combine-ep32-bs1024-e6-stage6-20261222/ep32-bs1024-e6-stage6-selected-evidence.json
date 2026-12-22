@@ -1,0 +1,224 @@
+{
+  "schema_version": "1.0",
+  "date": "2026-12-22",
+  "cluster": {
+    "hardware": "4 nodes x 8 Ascend950DT (32P, superpod affinity)",
+    "cann_version": "9.2.2",
+    "tilexr_sdk": "tilexr-sdk-2018be38c187"
+  },
+  "workload": {
+    "implementation": "pooled-combine-i5",
+    "nnodes": 4,
+    "world_size": 32,
+    "tokens_per_rank": 1024,
+    "topk": 6,
+    "hidden": 5120,
+    "local_experts": 6,
+    "global_experts": 192,
+    "routed_blocks_per_rank": 48,
+    "shared_experts": 0,
+    "dtype": "bf16",
+    "rms_norm": false,
+    "aivs": 16,
+    "send_workers": 8,
+    "reduce_workers_dedicated": 8,
+    "intra_urma": 0,
+    "qp_ports": "auto",
+    "wqe_batch": 64,
+    "slice_channels": 0,
+    "clock_align_mode": "each",
+    "msprof_metrics_for_full": "--ai-core=on --aic-metrics=PipeUtilization"
+  },
+  "build": {
+    "initial_build_task": {
+      "task_id": "ep32-build-s6",
+      "iteration": 1,
+      "event_id": "green-30d8611462f84295b4b01fc5d91851eb",
+      "cache_refresh_rc": 0
+    },
+    "host_launch_cfg_fix": {
+      "task_id": "ep32-patch-s6-host",
+      "iteration": 4,
+      "event_id": "green-5592c38afa5e4035a8e8f05897d4ed85",
+      "cache_refresh_rc": 0,
+      "root_cause": "Initial run (ep32-run-s6 iter 1, green-bbd1b4e40ac04f03be747ad36f76cb42) hit ACL_ERROR_RT_VECTOR_CORE_EXCEPTION (507035) on all Send AIVs at simt_build_send_batch_vf+0x28 (0x193b0: LDS.b128 R44, [S4], error code 341: The address for VEC to access UB is out of bounds) because combine_distributed_host.cpp launched aclrtLaunchKernelWithHostArgs with cfg=nullptr instead of setting ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE.",
+      "note": "Host-only launch cfg fix in tests/megamoe_pooled/combine_distributed_host.cpp; device combine.o ELFs from f613432 remained bit-for-bit identical."
+    },
+    "commit": "f6134328778032cbfef97932e9c92cadd3b7b19f",
+    "artifacts": {
+      "plain": {
+        "combine.o": "2cf5be22a8c0b7b677171e201f68fcafda2105ba822e3cb46f95c471502364df",
+        "combine_distributed_host": "ebc11437b00cdbfe7e263202b7f6ec83b69d8bba0b923593445852ac08df0ed2"
+      },
+      "full": {
+        "combine.o": "c820a8f35c16f969fff75ebecc0d5d722c84a42635e775f22e985542d63f32eb",
+        "combine_distributed_host": "b3b78019e124dbaeb0981508db5541f90209d57a0263074f951bb3523f692337"
+      }
+    }
+  },
+  "runs": {
+    "s6_f613432_simt_8x8": {
+      "label": "Stage 6: SIMT VF parallel WQE batch construction + URMA-first overlap (8+8, 6+2 ports)",
+      "commit": "f6134328778032cbfef97932e9c92cadd3b7b19f",
+      "intra_urma": 0,
+      "qp_ports": "auto",
+      "occupancy_valid": true,
+      "plain": {
+        "source_task": {
+          "task_id": "ep32-run-s6",
+          "iteration": 2,
+          "read_event_id": "green-b98c17d311c1400693d9f9e5b216ca0d",
+          "note": "plain completed all 30 iterations (10 warmup + 20 formal) with 32/32 ranks PASS and valid occupancy; full in iter 2 was rejected by occupancy monitor and re-run cleanly in ep32-run-s6-full iter 1."
+        },
+        "samples": 20,
+        "epoch_maxima_us": [
+          396.024, 396.657, 398.551, 396.978, 397.156,
+          396.21, 395.888, 396.164, 395.867, 399.682,
+          397.62, 398.824, 395.851, 397.03, 395.837,
+          397.205, 398.038, 394.808, 397.593, 396.71
+        ],
+        "min_us": 394.808,
+        "p50_us": 396.844,
+        "mean_us": 396.93465,
+        "p95_us": 398.824,
+        "max_us": 399.682,
+        "stddev_us": 1.1661199455887947,
+        "first_us": 601.5,
+        "setup_host_us": 638.332,
+        "setup_device_us": 56.207
+      },
+      "full": {
+        "source_task": {
+          "task_id": "ep32-run-s6-full",
+          "iteration": 1,
+          "event_id": "green-300aa82d37244f809cb469195be2631a",
+          "wqespan_extract_event_id": "green-d82f63b3f0104e07a4d5a2f768b69a3b"
+        },
+        "samples": 10,
+        "epoch_maxima_us": [
+          405.689, 403.672, 405.287, 405.075, 404.245,
+          404.776, 404.159, 406.302, 405.84, 406.596
+        ],
+        "min_us": 403.672,
+        "p50_us": 405.181,
+        "mean_us": 405.1641,
+        "p95_us": 406.596,
+        "max_us": 406.596,
+        "stddev_us": 0.912825991084827,
+        "first_us": 598.641,
+        "setup_host_us": 1232.703,
+        "setup_device_us": 57.807,
+        "pipe_utilization": {
+          "rank0": {
+            "rows": 10,
+            "pipe_median": {
+              "task duration(us)": 400.532,
+              "aiv_time(us)": 400.26,
+              "aiv_total_cycles": 10511796.0,
+              "aiv_vec_time(us)": 41.0235,
+              "aiv_vec_ratio": 0.1025,
+              "aiv_scalar_time(us)": 332.9505,
+              "aiv_scalar_ratio": 0.833,
+              "aiv_mte2_time(us)": 76.3545,
+              "aiv_mte2_ratio": 0.191,
+              "aiv_mte3_time(us)": 50.8775,
+              "aiv_mte3_ratio": 0.127,
+              "aiv_icache_miss_rate": 0.013
+            }
+          },
+          "node0_all8": {
+            "rows": 80,
+            "pipe_median": {
+              "task duration(us)": 400.016,
+              "aiv_time(us)": 399.765,
+              "aiv_total_cycles": 10503861.0,
+              "aiv_vec_time(us)": 41.0225,
+              "aiv_vec_ratio": 0.1025,
+              "aiv_scalar_time(us)": 331.4765,
+              "aiv_scalar_ratio": 0.829,
+              "aiv_mte2_time(us)": 76.2445,
+              "aiv_mte2_ratio": 0.191,
+              "aiv_mte3_time(us)": 52.64,
+              "aiv_mte3_ratio": 0.132,
+              "aiv_icache_miss_rate": 0.013
+            }
+          }
+        },
+        "full_52metrics": {
+          "formal_records": 5120,
+          "send_p50": {
+            "stage.total_us": 394.163,
+            "stage.init_us": 7.148,
+            "stage.send_data_us": 287.452,
+            "stage.notify_us": 19.372,
+            "stage.reduce_active_us": 47.1,
+            "work.send_submit_us": 86.941,
+            "work.queue_service_us": 24.495,
+            "work.mte_drain_us": 2.197,
+            "work.reduce_call_us": 26.393,
+            "diagnostics.mte_send_us": 58.32,
+            "diagnostics.urma_send_us": 28.852,
+            "diagnostics.data_doorbells": 14.0,
+            "diagnostics.data_wqes": 576.0,
+            "diagnostics.inner_polls": 10.0,
+            "diagnostics.inner_cqes": 6.0,
+            "diagnostics.window_drains": 0.0,
+            "diagnostics.wait_drains": 0.0,
+            "diagnostics.pressure_drains": 0.0,
+            "detail.row_metadata_us": 3.866,
+            "detail.slot_scan_us": 89.873,
+            "detail.stop_poll_us": 72.345,
+            "detail.local_stop_us": 0.062,
+            "detail.cq_poll_count": 64.0,
+            "detail.cq_retired_count": 14.0,
+            "detail.row_batches": 5.0,
+            "detail.slot_scan_count": 5.0,
+            "progress.stop_step": 34.0,
+            "progress.stop_segment": 3.0,
+            "progress.stop_ack": 1.0,
+            "progress.stop_free": 1.0,
+            "progress.stop_notify": 0.0,
+            "progress.stop_reduce": 3.0,
+            "progress.stop_finish": 0.0,
+            "progress.reduce_stop_us": 7.428,
+            "progress.peak_pending": 48.0,
+            "progress.nonempty_drains": 1.0
+          },
+          "reduce_p50": {
+            "stage.total_us": 394.332,
+            "stage.init_us": 4.885,
+            "stage.reduce_active_us": 67.815,
+            "work.send_submit_us": 0.0,
+            "work.queue_service_us": 0.0,
+            "work.mte_drain_us": 0.0,
+            "work.reduce_call_us": 39.901,
+            "progress.stop_step": 36.0,
+            "progress.stop_reduce": 4.0,
+            "progress.reduce_stop_us": 10.492
+          }
+        },
+        "send_wqe_timeline_us": {
+          "note": "Derived from full COMBINE_TRACE tick fields (1 GHz = 1 ns/tick, 2560 formal Send worker records across 32 ranks x 10 epochs).",
+          "stage5a_ee5ee94_full": {
+            "entry_to_first_wqe": {"p50": 20.09, "mean": 20.283, "p95": 21.86},
+            "entry_to_last_wqe": {"p50": 285.042, "mean": 285.08, "p95": 287.246},
+            "wqe_span": {"p50": 264.904, "mean": 264.798, "p95": 266.715},
+            "last_wqe_to_cqe": {"p50": 39.222, "mean": 39.194, "p95": 41.512},
+            "last_cqe_to_data_done": {"p50": 1.037, "mean": 1.783, "p95": 3.419},
+            "last_cqe_to_ack": {"p50": 0.685, "mean": 1.468, "p95": 2.978},
+            "entry_to_data_done": {"p50": 326.024, "mean": 326.058, "p95": 328.863}
+          },
+          "stage6_f613432_full": {
+            "entry_to_first_wqe": {"p50": 20.693, "mean": 20.944, "p95": 22.881},
+            "entry_to_last_wqe": {"p50": 151.703, "mean": 151.969, "p95": 156.395},
+            "wqe_span": {"p50": 130.908, "mean": 131.025, "p95": 134.012},
+            "last_wqe_to_cqe": {"p50": 141.134, "mean": 140.825, "p95": 146.572},
+            "last_cqe_to_data_done": {"p50": 0.771, "mean": 1.644, "p95": 3.462},
+            "last_cqe_to_ack": {"p50": 0.463, "mean": 1.372, "p95": 3.211},
+            "entry_to_data_done": {"p50": 294.581, "mean": 294.438, "p95": 299.277}
+          }
+        }
+      }
+    }
+  }
+}

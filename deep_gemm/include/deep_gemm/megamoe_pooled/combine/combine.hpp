@@ -76,7 +76,21 @@ struct DeviceIO {
     }
     __aicore__ void private_store(uint64_t index, uint32_t value) { store(run.regions.c_private_progress, index, value); }
     __aicore__ uint32_t nblocks() const { return load(run.regions.nblocks); }
-    __aicore__ bool stopped(StopSite = StopSite::step) const { return stop.full(); }
+    __aicore__ bool stopped(StopSite = StopSite::step) const {
+        if (async_mte && mte_ops.ub.simt) {
+            auto* out = reinterpret_cast<__ubuf__ uint32_t*>(uintptr_t{kSimtStopResultOffset});
+            asc_vf_call<vf_poll_any_stop>(cce::dim3(32u),
+                const_cast<__gm__ uint32_t*>(stop.local),
+                const_cast<__gm__ uint32_t*>(stop.pools),
+                const_cast<__gm__ uint32_t*>(stop.peers),
+                stop.ranks, stop.epoch, out);
+            fence<PIPE_V, PIPE_S>(7u);
+            asc_sync_data_barrier(DSB_UB);
+            __asm__ __volatile__("" ::: "memory");
+            return out[0] != 0u;
+        }
+        return stop.full();
+    }
     __aicore__ bool local_stopped(bool = false) const {
         return stop.local_only();
     }
@@ -269,6 +283,142 @@ struct DeviceIO {
         if (!is_mte(peer->backend)) return data.write_cached(peer, source, destination, bytes, goal);
         send_mte(source, destination, bytes);
         goal = 0;
+        return true;
+    }
+
+    __aicore__ __ubuf__ SimtBatchHeader* simt_header() const {
+        return reinterpret_cast<__ubuf__ SimtBatchHeader*>(
+            static_cast<uintptr_t>(mte_ops.ub.simt + kSimtHeaderOffset));
+    }
+    __aicore__ __ubuf__ uint32_t* simt_scratch() const {
+        return reinterpret_cast<__ubuf__ uint32_t*>(
+            static_cast<uintptr_t>(mte_ops.ub.simt + kSimtScratchOffset));
+    }
+    __aicore__ __ubuf__ SimtMteJob* simt_mte_jobs() const {
+        return reinterpret_cast<__ubuf__ SimtMteJob*>(
+            static_cast<uintptr_t>(mte_ops.ub.simt + kSimtMteJobsOffset));
+    }
+    __aicore__ __ubuf__ uint8_t* simt_wqe_out() const {
+        return reinterpret_cast<__ubuf__ uint8_t*>(
+            static_cast<uintptr_t>(mte_ops.ub.simt + kSimtWqeOutOffset));
+    }
+
+    __aicore__ bool run_simt_prepare_batch(const PreparedBlock* batch, uint32_t count,
+                                           uint32_t& total_rows, uint32_t& urma_count,
+                                           uint32_t& mte_count, uint64_t* block_goals,
+                                           uint64_t& vf_start, uint64_t& vf_end) {
+        if (!async_mte || !peers || !data.sq || data.error || !mte_ops.ub.simt ||
+            count < 2u || count > kRowBatchBlocks) return false;
+        total_rows = 0u;
+        bool uniform16 = true;
+        for (uint32_t k = 0; k < count; ++k) {
+            const uint32_t n = batch[k].end - batch[k].begin;
+            if (n != 16u) uniform16 = false;
+            total_rows += n;
+        }
+        if (!total_rows || total_rows > kSimtMaxRows) return false;
+        if (data.staged) data.flush();
+        const uint32_t max_batches = (total_rows + kWqeBatch - 1u) / kWqeBatch;
+        if (!data.can_reserve_batch(total_rows, max_batches)) return false;
+
+        auto* hdr = simt_header();
+        hdr->z_base = run.workspace_base + run.regions.z.offset;
+        hdr->z_bytes = run.regions.z.bytes;
+        hdr->self_return_base = run.workspace_base + run.regions.return_buf.offset;
+        hdr->return_bytes = run.regions.return_buf.bytes;
+        hdr->shared_out_base = run.workspace_base + run.regions.shared_out.offset;
+        hdr->shared_out_bytes = run.regions.shared_out.bytes;
+        hdr->max_return_id = uint64_t{run.shape.num_topk} * run.shape.num_max_tokens_per_rank;
+        hdr->row_bytes = run.shape.hidden * 2u;
+        hdr->num_ranks = run.shape.num_ranks;
+        hdr->self_rank = run.shape.rank;
+        hdr->max_tokens = run.shape.num_max_tokens_per_rank;
+        hdr->num_tokens = run.shape.num_tokens;
+        hdr->num_topk = run.shape.num_topk;
+        hdr->block_count = count;
+        hdr->total_rows = total_rows;
+        hdr->start_head = data.head;
+        hdr->uniform16 = uniform16 ? 1u : 0u;
+        uint32_t prefix = 0u;
+        hdr->row_prefix[0] = 0u;
+        for (uint32_t k = 0; k < count; ++k) {
+            hdr->slot[k] = batch[k].slot;
+            hdr->begin[k] = batch[k].begin;
+            hdr->kind[k] = batch[k].kind;
+            hdr->ub_offset[k] = batch[k].ub_offset;
+            prefix += batch[k].end - batch[k].begin;
+            hdr->row_prefix[k + 1u] = prefix;
+        }
+        asc_sync_data_barrier(DSB_UB);
+        fence<PIPE_S, PIPE_V>(7u);
+#ifdef DEEP_GEMM_COMBINE_D7
+        vf_start = DeviceMemOps::now_cycle();
+#else
+        vf_start = 0u;
+#endif
+        asc_vf_call<simt_build_send_batch_vf>(cce::dim3(kSimtThreads),
+            hdr, reinterpret_cast<__ubuf__ const uint8_t*>(uintptr_t{kRowCacheOffset}),
+            peers, simt_scratch(), simt_mte_jobs(), simt_wqe_out());
+        fence<PIPE_V, PIPE_MTE3>(6u);
+        fence<PIPE_V, PIPE_S>(7u);
+        asc_sync_data_barrier(DSB_UB);
+        __asm__ __volatile__("" ::: "memory");
+#ifdef DEEP_GEMM_COMBINE_D7
+        vf_end = DeviceMemOps::now_cycle();
+#else
+        vf_end = 0u;
+#endif
+        if (hdr->bad_flag) return false;
+        urma_count = hdr->urma_count;
+        mte_count = hdr->mte_count;
+        const uint64_t base_issued = data.issued;
+        for (uint32_t k = 0; k < count; ++k) {
+            const uint32_t end_u = hdr->block_urma_end[k];
+            block_goals[k] = end_u ? (base_issued + end_u) : 0u;
+        }
+        return true;
+    }
+
+    __aicore__ void flush_simt_urma(uint32_t urma_count, uint64_t vf_start, uint64_t vf_end) {
+        auto* wqe_out = simt_wqe_out();
+        for (uint32_t off = 0u; off < urma_count; off += kWqeBatch) {
+            const uint32_t n = (urma_count - off) < kWqeBatch ? (urma_count - off) : kWqeBatch;
+#ifdef DEEP_GEMM_COMBINE_D7
+            if (off == 0u) {
+                data.trace.first_built = vf_start;
+                data.trace.last_built = vf_end;
+            } else {
+                const auto t = DeviceMemOps::now_cycle();
+                data.trace.first_built = t;
+                data.trace.last_built = t;
+            }
+#else
+            (void)vf_start; (void)vf_end;
+#endif
+            data.flush_external(wqe_out + off * Queue::kWqeBytes, n, true);
+        }
+    }
+
+    __aicore__ void submit_simt_mte(uint32_t mte_count) {
+        const uint32_t bytes = run.shape.hidden * 2u;
+        auto* jobs = simt_mte_jobs();
+        for (uint32_t i = 0u; i < mte_count; ++i) {
+            mte.submit(jobs[i].src, jobs[i].dst, bytes);
+        }
+    }
+
+    __aicore__ bool send_prepared_batch(const PreparedBlock* batch, uint32_t count,
+                                        uint64_t* block_goals) {
+        uint32_t total_rows = 0u, urma_count = 0u, mte_count = 0u;
+        uint64_t vf_start = 0u, vf_end = 0u;
+        if (!run_simt_prepare_batch(batch, count, total_rows, urma_count, mte_count,
+                                    block_goals, vf_start, vf_end))
+            return false;
+        // Flush URMA WQEs before emitting MTE3 data copies so Queue::flush_external
+        // never stalls behind in-flight 10 KB MTE3 writes and cross-node URMA
+        // overlaps with intra-node MTE.
+        if (urma_count) flush_simt_urma(urma_count, vf_start, vf_end);
+        if (mte_count) submit_simt_mte(mte_count);
         return true;
     }
     __aicore__ bool notify(uint32_t peer, bool abort) {

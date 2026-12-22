@@ -604,6 +604,7 @@ struct Full5CombineIO {
     void select_rows(uint32_t, uint32_t begin, uint32_t, uint32_t ub_offset) {
         row_begin = begin; row_ub_offset = ub_offset;
     }
+    bool send_prepared_batch(const comb::PreparedBlock*, uint32_t, uint64_t*) { return false; }
     RowDesc row(uint32_t, uint32_t m) const {
         RowDesc v{};
         std::memcpy(&v, row_cache + row_ub_offset + (m - row_begin) * sizeof(RowDesc), sizeof(RowDesc));

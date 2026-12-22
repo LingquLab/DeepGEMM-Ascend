@@ -617,7 +617,7 @@ static void test_partition_and_capacity() {
     const auto send_ub = c::send_ub_plan(5120);
     REQUIRE(send_ub.ok && send_ub.row_bytes == 10240u && send_ub.stride == 10240u);
     constexpr uint32_t start = c::kScratchBytes;
-    REQUIRE(c::kWqeBatch == 32u && start == 8192u);
+    REQUIRE(c::kWqeBatch == 64u && start == 12288u);
     REQUIRE(c::kQueueBytes * 2u <= c::kCopyOffset && c::kCopyOffset + 4096u == start);
     REQUIRE(send_ub.stages == c::kMaxSendMteStages && send_ub.stages == 5u);
     for (uint32_t st = 0; st < send_ub.stages; ++st)
@@ -885,7 +885,7 @@ static void test_stop_and_notify() {
 
 static void test_cq_budget() {
     struct Queue {
-        uint32_t available, retired = 0, attempts = 0;
+        uint32_t available, retired = 0, attempts = 0, commits = 0;
         bool can_poll() const { return true; }
         bool poll_one() {
             ++attempts;
@@ -893,16 +893,17 @@ static void test_cq_budget() {
             ++retired;
             return true;
         }
+        void commit_poll() { ++commits; }
     };
     Queue data{11}, control{2};
     REQUIRE(c::poll_completions(data) == 8);
     REQUIRE(c::poll_completions(control) == 3);
-    REQUIRE(data.retired == 8 && data.attempts == 8);
-    REQUIRE(control.retired == 2 && control.attempts == 3);
+    REQUIRE(data.retired == 8 && data.attempts == 8 && data.commits == 1);
+    REQUIRE(control.retired == 2 && control.attempts == 3 && control.commits == 1);
     c::poll_completions(data);
-    REQUIRE(data.retired == 11 && data.attempts == 12);
+    REQUIRE(data.retired == 11 && data.attempts == 12 && data.commits == 2);
     c::poll_completions(data);
-    REQUIRE(data.attempts == 13); // No retry on an unavailable CQE.
+    REQUIRE(data.attempts == 13 && data.commits == 2); // No retry or commit on an unavailable CQE.
 }
 
 static void test_reduce_batches() {
@@ -987,13 +988,13 @@ static void test_mte_windows() {
         world.finish(); world.verify();
         REQUIRE(io.writes == 13);
         if (mode == 0) {
-            // Stage 3A-fix: when DEnd fixes total_blocks <= slots <= kPendingBlocks,
+            // Stage 5A: when DEnd fixes total_blocks <= slots <= kPendingBlocks,
             // no mid-stream window MTE drain occurs (only lightweight poll_data()
-            // every kPollEveryBlocks); blocks 0..1 stay single-probed until ramp-up,
-            // then blocks 2..12 batch together (3 row batches total).
+            // every 2*kPollEveryBlocks to match WQE64 cadence); blocks 0..1 stay
+            // single-probed until ramp-up, then blocks 2..12 batch together.
             REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::window)] == 0u);
             REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::tail)] == 1u);
-            REQUIRE(io.data_polls == 13u / c::kPollEveryBlocks);
+            REQUIRE(io.data_polls == 13u / (2u * c::kPollEveryBlocks));
             REQUIRE(io.row_batches == 3u);
         }
         if (mode == 4) {

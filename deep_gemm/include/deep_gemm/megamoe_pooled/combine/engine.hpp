@@ -191,9 +191,9 @@ struct Engine {
         return true;
     }
 
-    __aicore__ bool retire() {
+    __aicore__ bool retire(bool step_stop_clean = false) {
         if (!pending_count || !io.completed(pending[head].goal)) return true;
-        if (io.stopped(StopSite::ack)) return false;
+        if (step_stop_clean ? io.local_stopped() : io.stopped(StopSite::ack)) return false;
         rows_since_stop = 0;
         io.release_barrier();
         while (pending_count && io.completed(pending[head].goal)) {
@@ -322,6 +322,13 @@ struct Engine {
         auto& task = push;
         const uint32_t s = block_slot(task.block, shape.num_block_slots);
         const uint32_t first_unsent = task.next;
+        const bool shared = task.kind != 0u;
+        const uint32_t num_ranks = shape.num_ranks;
+        const uint32_t self_rank = shape.rank;
+        const uint32_t max_tokens = shape.num_max_tokens_per_rank;
+        const uint32_t num_tokens = shape.num_tokens;
+        const uint32_t num_topk = shape.num_topk;
+        const uint64_t max_return_id = uint64_t{num_topk} * max_tokens;
         // Resume only the unsent suffix. CQ-only retries and empty owners must
         // not touch Row.
         if (!rows_prepared && first_unsent < task.end) {
@@ -335,14 +342,13 @@ struct Engine {
                 if (io.local_stopped()) break;
             }
             const auto row = io.row(s, task.next);
-            const bool shared = task.kind != 0u;
-            if (row.src_rank >= shape.num_ranks || row.token >= shape.num_max_tokens_per_rank ||
-                (row.src_rank == shape.rank && row.token >= shape.num_tokens) ||
-                (shared ? (row.src_rank != shape.rank || row.topk_pos != kNone || row.return_id != kNone) :
-                    (row.topk_pos >= shape.num_topk ||
-                     row.return_id >= uint64_t{shape.num_topk} * shape.num_max_tokens_per_rank))) {
+            const bool bad_route = row.src_rank >= num_ranks || row.token >= max_tokens ||
+                (row.src_rank == self_rank && row.token >= num_tokens) ||
+                (shared ? (row.src_rank != self_rank || row.topk_pos != kNone || row.return_id != kNone) :
+                    (row.topk_pos >= num_topk || row.return_id >= max_return_id));
+            if (bad_route) {
                 fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kReturnSlot, row.return_id,
-                     shape.num_max_tokens_per_rank, row.token);
+                     max_tokens, row.token);
                 break;
             }
             uint64_t completion = 0;
@@ -376,10 +382,11 @@ struct Engine {
         if (b == next_block) ++next_block;
         task.active = false;
         // Reclaim completed CQEs periodically without stalling MTE when no
-        // slot reuse is needed. Full MTE window drain + retire runs only when
-        // ring reuse or pending overflow requires advancing BlockFree.
-        if (pending_count && submitted % kPollEveryBlocks == 0u) {
-            const bool window = needs_window_drain();
+        // slot reuse is needed (every 2*kPollEveryBlocks to match WQE64 cadence).
+        // Full MTE window drain + retire runs only when ring reuse requires it.
+        const bool window = needs_window_drain();
+        const uint32_t poll_stride = window ? kPollEveryBlocks : 2u * kPollEveryBlocks;
+        if (pending_count && submitted % poll_stride == 0u) {
             if (window && !io.mte.idle()) io.drain_mte(DrainReason::window);
             io.poll_data();
             if (io.transport_error()) {
@@ -405,7 +412,7 @@ struct Engine {
         if (live) io.drain_mte(reason);
         if (reason == DrainReason::abort) return;
         io.flush_data(reason == DrainReason::wait ? 4u : 1u);
-        if (live) retire();
+        if (live || reason == DrainReason::tail) retire();
     }
 
     __aicore__ DrainReason interruption() const {
@@ -500,7 +507,7 @@ struct Engine {
         return true;
     }
 
-    __aicore__ void send_finish() {
+    __aicore__ void send_finish(bool step_stop_clean = false) {
         if (!data_done) {
             if (!check_d_end()) return;
             const uint32_t blocks = total_blocks;
@@ -511,7 +518,7 @@ struct Engine {
                 return;
             }
             if (submitted != blocks || pending_count || push.active || !io.drained() ||
-                io.stopped(StopSite::notify)) return;
+                (step_stop_clean ? io.local_stopped() : io.stopped(StopSite::notify))) return;
             io.private_store(p.data_done + id, io.run.epoch);
             data_done = true;
         }
@@ -524,8 +531,9 @@ struct Engine {
         }
         const bool split_notify = io.uses_urma_first();
         if (next_peer < io.run.shape.num_ranks) {
-            if (io.stopped(StopSite::notify)) return;
+            if (step_stop_clean ? io.local_stopped() : io.stopped(StopSite::notify)) return;
             const uint32_t first = next_peer;
+            bool posted_any = false;
             if (split_notify && !notify_local_pass) {
                 uint32_t sent = 0;
                 while (sent < kNotifyBurst && next_peer < io.run.shape.num_ranks) {
@@ -537,7 +545,7 @@ struct Engine {
                     next_peer += g.send;
                     ++sent;
                 }
-                if (sent) io.flush_ready();
+                if (sent) { io.flush_ready(); posted_any = true; }
                 if (next_peer >= io.run.shape.num_ranks) {
                     notify_local_pass = true;
                     next_peer = id;
@@ -554,13 +562,16 @@ struct Engine {
                     next_peer += g.send;
                     ++sent;
                 }
+                if (sent) posted_any = true;
                 if (!split_notify && first != next_peer) io.flush_ready();
             }
+            if (posted_any) step_stop_clean = false;
         }
         const bool all_peers_notified = next_peer >= io.run.shape.num_ranks &&
                                         (!split_notify || notify_local_pass);
         if (all_peers_notified && !notified && io.drained() &&
-            !io.transport_error() && !io.stopped(StopSite::notify)) {
+            !io.transport_error() &&
+            !(step_stop_clean ? io.local_stopped() : io.stopped(StopSite::notify))) {
             io.private_store(p.notify_done + id, io.run.epoch);
             notified = true;
         }
@@ -761,33 +772,37 @@ struct Engine {
             return Progress::complete;
         }
         if (id < g.send) {
+            // StopSite::step just succeeded above; avoid redundant 32-rank
+            // PeerAbort scans on the tail_wait -> data_done -> Ready path.
+            bool step_stop_clean = true;
             const bool tail_wait = !data_done && d_ended && submitted == total_blocks &&
                                    !push.active && io.mte.idle();
             if (!data_done) {
                 if (tail_wait) {
-                    io.poll_data_tail();
+                    if (!io.drained()) io.poll_data_tail();
                     if (io.transport_error())
                         fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
-                    else retire();
+                    else retire(step_stop_clean);
                 } else {
+                    step_stop_clean = false;
                     advance_push();
                 }
             }
             // Prioritize DataDone/Ready publication before BlockFree checks once
             // all blocks are submitted so Free polling never delays RankReady.
-            if (!failed && (tail_wait || data_done) && !notified) send_finish();
+            if (!failed && (tail_wait || data_done) && !notified) send_finish(step_stop_clean);
             // Free coordination is independent of the send cursor and CQ.
             const uint32_t slots = io.run.shape.num_block_slots;
             if (!failed && !releases_done && id < slots) {
                 const uint32_t owned = 1u + (slots - 1u - id) / g.send;
-                bool stop_checked = false;
+                bool stop_checked = step_stop_clean;
                 for (uint32_t j = 0; j < owned && j < kLookahead; ++j) {
                     if (!release(id + release_cursor * g.send, stop_checked)) break;
                     if (++release_cursor == owned) release_cursor = 0;
                 }
             }
             if (!failed) {
-                if (!notified) send_finish();
+                if (!notified) send_finish(false);
                 finish_releases();
             }
         }

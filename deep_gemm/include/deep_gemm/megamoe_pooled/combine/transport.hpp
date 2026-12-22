@@ -284,9 +284,11 @@ struct Queue {
         tail += delta;
         retired += delta;
         ++cq_tail;
+        return true;
+    }
+    __aicore__ void commit_poll() {
         TileXR::UDMAPollCQUpdateInfo(cq_tail, tail, cq, sq);
         asc_sync_data_barrier(DSB_DDR);
-        return true;
     }
     __aicore__ bool drained() const { return !error && !staged && tail == head; }
 };

@@ -20,7 +20,7 @@ import run_combine_profile as profile
 
 class ProfileTests(unittest.TestCase):
     def setUp(self):
-        env = patch.dict(os.environ, COMBINE_SEND_WORKERS="0", COMBINE_SLICE_CHANNELS="0")
+        env = patch.dict(os.environ, COMBINE_SEND_WORKERS="0", COMBINE_SLICE_CHANNELS="0", COMBINE_INTRA_URMA="0")
         env.start()
         self.addCleanup(env.stop)
 
@@ -232,16 +232,46 @@ class ProfileTests(unittest.TestCase):
                 argv = row["plan"]["processes"][0]["argv"]
                 for value in (str(port), str(iterations), str(warmup), "each"):
                     self.assertIn(value, argv)
-        # EP32 BS1024 TopK6 6 local experts dry-run
+        # EP32 BS1024 TopK6 6 local experts dry-run (default and --intra-urma 1)
         res32 = subprocess.run([sys.executable, profile.__file__, "run", "3", "192.0.2.1",
                                 "--nnodes", "4", "--tokens", "1024", "--topk", "6",
-                                "--local-experts", "6", "--mode", "d7", "--dry-run"],
+                                "--local-experts", "6", "--mode", "d7", "--intra-urma", "1", "--dry-run"],
                                check=True, text=True, capture_output=True)
         row32 = json.loads(res32.stdout)
         self.assertEqual(row32["plan"]["world_size"], 32)
+        self.assertEqual(row32["plan"]["intra_urma"], 1)
         argv32 = row32["plan"]["processes"][0]["argv"]
-        for opt, val in (("--nnodes", "4"), ("--tokens", "1024"), ("--topk", "6"), ("--local-experts", "6")):
+        for opt, val in (("--nnodes", "4"), ("--tokens", "1024"), ("--topk", "6"),
+                         ("--local-experts", "6"), ("--intra-urma", "1")):
             self.assertEqual(argv32[argv32.index(opt) + 1], val)
+
+    def test_d7_intra_urma_correlates_same_node_peers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "logs"
+            path.mkdir()
+            for rank in range(16):
+                lines = [f"COMBINE_CLOCK rank={rank} epoch=1 reference=1 offset={rank * 10} error=2"]
+                for worker in range(16):
+                    mask = sum(1 << dst for dst in range(worker, 16, 8) if dst != rank) if worker < 8 else 0
+                    batches = [dict(ready_mask=mask, copy_begin=90, copy_done=95, db_begin=98,
+                                    db_end=100, first_poll=101, cqe=102)] if mask else []
+                    if worker < 8:
+                        batches.insert(0, dict(index=0, ready_mask=0, first_built=7, last_built=11,
+                                               copy_begin=14, copy_done=16, db_begin=17, db_end=18,
+                                               first_poll=19, cqe=22))
+                    row = dict(rank=rank, epoch=1, worker=worker, ticks=[1, 5, 6, 70, 110, 150, 210 if worker else 0, 0, 230],
+                               config_loaded=2, io_built=3, peers_done=4, all_data_done=80,
+                               batch_count=len(batches), batches=batches, observed=[130] * 16,
+                               reduce_tokens=0 if not worker else 42, reduce_emit=175, output_done=180, input_done=170)
+                    lines.append("COMBINE_D7 " + json.dumps(row))
+                (path / f"rank_{rank}.log").write_text("\n".join(lines))
+            reports = [dict(settings={"send_workers": 8}, intra_urma=1, mode="d7", iterations=1, warmup=0,
+                            samples_us={str(i): [i + 1] for i in ranks},
+                            timeline=combine_timeline.collect(Path(tmp), ranks, 0, 1))
+                       for ranks in (range(8), range(8, 16))]
+            result = combine_timeline.summarize(reports)
+            # Every rank correlates 15 non-self peers (including 7 same-node peers) across 8 dedicated reducers.
+            self.assertEqual(result["intervals_us"]["remote.ready_db_to_seen"]["count"], 16 * 8 * 15)
 
 
 class OccupancyTests(unittest.TestCase):

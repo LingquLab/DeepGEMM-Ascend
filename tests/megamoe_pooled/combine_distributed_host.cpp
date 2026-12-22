@@ -280,7 +280,10 @@ std::vector<p::CommChannelDesc> make_channels(Runtime& runtime, const t::Snapsho
     t::QueueIdentities sq_ids, cq_ids;
     for (uint32_t peer = 0; peer < o.world(); ++peer) {
         if (peer == o.rank()) continue;
-        const bool mapped = peer / t::kLocalRanks == o.node_rank;
+        // Stage 3B: opt-in intra-node UDMA (COMBINE_INTRA_URMA=1) routes the 7
+        // same-node peers through TileXR URMA instead of AIV MTE, leaving only
+        // self-rank on local MTE. Default (0) preserves same-node IPC MTE.
+        const bool mapped = !o.intra_urma && (peer / t::kLocalRanks == o.node_rank);
         const auto& remote = registry->regions[peer];
         t::require(remote.base && c::contains(remote.bytes, kPayloadOffset, run.workspace_bytes),
                    "peer registration does not cover workspace");
@@ -433,19 +436,20 @@ void execute(Runtime& runtime, const t::Options& options) {
 #else
     constexpr uint64_t token_probe = 0;
 #endif
-    const std::array<uint64_t, 23> contract{options.nnodes, options.tokens, options.topk, options.hidden,
+    const std::array<uint64_t, 24> contract{options.nnodes, options.tokens, options.topk, options.hidden,
         options.local_experts, options.shared, options.aivs, options.iterations, options.fp32, options.rms,
         snapshot.run.workspace_bytes, kPayloadOffset, p::kProtocolVersion, options.clock_align,
         options.warmup, options.lead_us, Runtime::trace_bytes, options.align_each, c::kWqeBatch,
-        groups.send, slice, token_probe, Runtime::table_version};
+        groups.send, slice, token_probe, Runtime::table_version, options.intra_urma};
     for (const auto& peer : runtime.gather(contract)) t::require(peer == contract, "rank test configuration mismatch");
 #ifdef DEEP_GEMM_COMBINE_D7
     t::require(options.world() <= c::kTracePeers && options.aivs == 16u && options.tokens > 0u &&
                options.topk == 6u && options.hidden == 5120u && !options.shared && !options.fp32 &&
                !options.rms && slice == options.hidden, "D7 requires the full-width 16-AIV TopK6 H5120 BF16 profile");
 #endif
-    std::printf("COMBINE_BUILD rank=%u wqe=%u send=%u reduce=%u slice=%u trace_bytes=%zu\n", options.rank(),
-                c::kWqeBatch, groups.send, groups.reduce, slice, Runtime::trace_bytes);
+    std::printf("COMBINE_BUILD rank=%u wqe=%u send=%u reduce=%u slice=%u intra_urma=%u trace_bytes=%zu\n",
+                options.rank(), c::kWqeBatch, groups.send, groups.reduce, slice, options.intra_urma,
+                Runtime::trace_bytes);
     const auto channels = make_channels(runtime, snapshot);
     runtime.prepare_clock(snapshot.run.workspace_bytes);
     runtime.output.allocate(snapshot.output_bytes() + 128u);
@@ -556,7 +560,8 @@ void execute(Runtime& runtime, const t::Options& options) {
 #ifdef DEEP_GEMM_COMBINE_D7
                 for (uint32_t row = segment.begin; row < segment.end; ++row) {
                     const auto* r = p::row_desc_ptr(snapshot.host_base(), snapshot.run.regions, block, row);
-                    expected_wqes += r->src_rank / t::kLocalRanks != options.node_rank;
+                    expected_wqes += options.intra_urma ? (r->src_rank != options.rank())
+                                                        : (r->src_rank / t::kLocalRanks != options.node_rank);
                 }
 #endif
             }
@@ -564,7 +569,8 @@ void execute(Runtime& runtime, const t::Options& options) {
             t::require(record.send_rows == send_rows && record.reduce_tokens == reduce_tokens,
                        "trace row/token count mismatch");
 #ifdef DEEP_GEMM_COMBINE_D7
-            if (!pooled_combine_trace::valid_timeline(record, options.world(), group.send, expected_wqes, token_probe)) {
+            if (!pooled_combine_trace::valid_timeline(record, options.world(), group.send, expected_wqes,
+                                                      token_probe, options.intra_urma != 0u)) {
                 print_trace(record, "COMBINE_D7_INVALID", options.world());
                 std::fflush(stdout);
                 t::require(false, "invalid D7 batch, Ready or token timeline");

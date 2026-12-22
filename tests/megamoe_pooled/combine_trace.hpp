@@ -104,7 +104,8 @@ inline bool valid_stages(const R& r, uint32_t epoch, uint32_t rank, uint32_t wor
 }
 
 #if defined(DEEP_GEMM_COMBINE_D7) && !defined(__CCE__)
-inline bool valid_timeline(const Output& r, uint32_t world, uint32_t senders, uint32_t expected_wqes, bool token_probe) {
+inline bool valid_timeline(const Output& r, uint32_t world, uint32_t senders,
+                           uint32_t expected_wqes, bool token_probe, bool intra_urma = false) {
     namespace c = deep_gemm::megamoe_pooled::combine;
     if (!world || world > c::kTracePeers) return false;
     const auto& d = r.timeline;
@@ -146,7 +147,7 @@ inline bool valid_timeline(const Output& r, uint32_t world, uint32_t senders, ui
     uint64_t remote = 0;
     for (uint32_t peer = 0; peer < world; ++peer) {
         const bool mine = peer % senders == r.worker;
-        const bool local = peer / 8u == r.rank / 8u;
+        const bool local = intra_urma ? (peer == r.rank) : (peer / 8u == r.rank / 8u);
         if (mine && !local) remote |= uint64_t{1} << peer;
         const auto stamp = d.ready_sent[peer];
         if (mine && local) {

@@ -117,13 +117,20 @@ def run_phase(args, root):
     if warmup is None:
         warmup = config["warmup"]
     clock_align = getattr(args, "clock_align", 1)
+    intra_urma = getattr(args, "intra_urma", None)
+    if intra_urma is None:
+        raw_intra = os.environ.get("COMBINE_INTRA_URMA", "0").strip() or "0"
+        if raw_intra not in ("0", "1"):
+            raise ValueError("COMBINE_INTRA_URMA must be 0 or 1")
+        intra_urma = int(raw_intra)
     timeout = getattr(args, "timeout", 600)
     opts = launcher.parse_args(["--nnodes", str(nnodes), "--node-rank", str(args.node_rank),
         "--master-addr", args.master_addr, "--master-port", str(port), "--build-dir", str(folder),
         "--tokens", str(tokens), "--topk", str(topk), "--hidden", str(hidden),
         "--local-experts", str(local_experts), "--aivs", str(aivs), "--timeout", str(timeout),
         "--iterations", str(iterations), "--warmup", str(warmup),
-        "--clock-align", str(clock_align), "--clock-align-mode", "each"])
+        "--clock-align", str(clock_align), "--clock-align-mode", "each",
+        "--intra-urma", str(intra_urma)])
     plan = launcher.launch_plan(opts)
     opts.log_dir = root / mode
     for item in plan["processes"]:
@@ -169,7 +176,7 @@ def run_phase(args, root):
     samples = {rank: values[warmup:] for rank, values in all_samples.items()}
     report = {**manifest, "node": args.node_rank, "nnodes": nnodes, "master": args.master_addr, "port": port,
               "tokens": tokens, "topk": topk, "hidden": hidden, "local_experts": local_experts,
-              "aivs": aivs, "clock_align": clock_align,
+              "aivs": aivs, "clock_align": clock_align, "intra_urma": intra_urma,
               "kernel": kernel, "iterations": iterations, "warmup": warmup,
               "first_us": {rank: values[0] for rank, values in all_samples.items()},
               "samples_us": samples, "monitor": monitor}
@@ -190,7 +197,7 @@ def summarize(paths):
         raise ValueError(f"Expected reports for nodes 0..{nnodes - 1}")
     a = reports[0]
     keys = ("implementation", "mode", "master", "port", "settings", "hashes", "kernel", "iterations", "warmup")
-    opt_keys = ("nnodes", "tokens", "topk", "hidden", "local_experts", "aivs", "clock_align")
+    opt_keys = ("nnodes", "tokens", "topk", "hidden", "local_experts", "aivs", "clock_align", "intra_urma")
     for b in reports[1:]:
         if any(a[key] != b[key] for key in keys) or any(a.get(key) != b.get(key) for key in opt_keys):
             raise ValueError("Different builds or measurement settings")
@@ -213,7 +220,8 @@ def summarize(paths):
     maxima = [max(epoch) for epoch in zip(*ranks)]
     result = {"implementation": IMPLEMENTATION, "mode": a["mode"], "nnodes": nnodes, "world_size": nnodes * 8,
             "tokens": a.get("tokens", 256), "topk": a.get("topk", 6), "hidden": a.get("hidden", 5120),
-            "local_experts": a.get("local_experts", 1), "aivs": a.get("aivs", 16), "samples": count,
+            "local_experts": a.get("local_experts", 1), "aivs": a.get("aivs", 16),
+            "intra_urma": a.get("intra_urma", 0), "samples": count,
             "epoch_maxima_us": maxima, "min_us": min(maxima), "p50_us": statistics.median(maxima),
             "mean_us": statistics.mean(maxima), "p95_us": sorted(maxima)[math.ceil(.95 * count) - 1],
             "max_us": max(maxima), "stddev_us": statistics.pstdev(maxima)}
@@ -249,6 +257,8 @@ def main():
     run.add_argument("--iterations", type=int)
     run.add_argument("--warmup", type=int)
     run.add_argument("--clock-align", type=int, choices=(0, 1), default=1)
+    run.add_argument("--intra-urma", type=int, choices=(0, 1), default=None,
+                     help="route same-node peers over TileXR URMA (defaults to COMBINE_INTRA_URMA or 0)")
     run.add_argument("--timeout", type=int, default=600)
     run.add_argument("--mode", choices=MODES, default="plain")
     run.add_argument("--port", type=int, default=29930, help="base of five mode ports")

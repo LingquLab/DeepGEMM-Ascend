@@ -8,6 +8,7 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -65,7 +66,7 @@ struct Options {
     uint32_t master_port = 29600, domain = 0, tokens = 8, topk = 6, hidden = 5120;
     uint32_t local_experts = 1;
     uint32_t shared = 0, aivs = 16, iterations = 2, timeout = 180;
-    uint32_t warmup = 0, clock_align = 1, lead_us = 200000;
+    uint32_t warmup = 0, clock_align = 1, lead_us = 200000, intra_urma = 0;
     bool align_each = true;
     bool align_before(uint32_t iteration) const {
         return clock_align && iteration >= warmup && (align_each || iteration == warmup);
@@ -90,6 +91,7 @@ struct Options {
         require(iterations && timeout && timeout <= UINT32_MAX / 1000u, "invalid iterations/timeout");
         require(warmup < iterations && clock_align <= 1 && lead_us >= 1000 && lead_us <= 9000000,
                 "invalid warmup or clock alignment settings");
+        require(intra_urma <= 1, "invalid intra-urma setting");
     }
 };
 
@@ -102,6 +104,9 @@ inline uint32_t number(const std::string& text) {
 
 inline Options parse(int argc, char** argv) {
     Options o;
+    if (const char* env = std::getenv("COMBINE_INTRA_URMA")) {
+        if (env[0] != '\0') o.intra_urma = number(env);
+    }
     for (int i = 1; i < argc; ++i) {
         const std::string key = argv[i];
         if (key == "--fp32") { o.fp32 = true; continue; }
@@ -131,6 +136,7 @@ inline Options parse(int argc, char** argv) {
             else if (key == "--warmup") o.warmup = n;
             else if (key == "--clock-align") o.clock_align = n;
             else if (key == "--clock-align-lead-us") o.lead_us = n;
+            else if (key == "--intra-urma") o.intra_urma = n;
             else if (key == "--timeout") o.timeout = n;
             else throw std::runtime_error("unknown option: " + key);
         }

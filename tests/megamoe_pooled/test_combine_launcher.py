@@ -61,6 +61,16 @@ class LauncherTest(unittest.TestCase):
             self.assertEqual(argv[argv.index("--clock-align-mode") + 1], "once")
         disabled = self.invoke("--dry-run", "--clock-align", 0)
         self.assertEqual(json.loads(disabled.stdout)["clock_align"], 0)
+        self.assertEqual(json.loads(disabled.stdout)["intra_urma"], 0)
+        intra_env = self.invoke("--dry-run", env={**os.environ, "COMBINE_INTRA_URMA": "1"})
+        self.assertEqual(intra_env.returncode, 0, intra_env.stderr)
+        plan_intra = json.loads(intra_env.stdout)
+        self.assertEqual(plan_intra["intra_urma"], 1)
+        for item in plan_intra["processes"]:
+            argv = item["argv"]
+            self.assertEqual(argv[argv.index("--intra-urma") + 1], "1")
+        intra_cli = self.invoke("--dry-run", "--intra-urma", "0", env={**os.environ, "COMBINE_INTRA_URMA": "1"})
+        self.assertEqual(json.loads(intra_cli.stdout)["intra_urma"], 0)
 
     def test_invalid_configuration(self):
         for arguments in (("--clock-align-mode", "bad"), ("--warmup", "-1"), ("--warmup", "2"), ("--clock-align", "2"),
@@ -76,7 +86,8 @@ class LauncherTest(unittest.TestCase):
                           ("--hidden", "0"), ("--hidden", "1025"), ("--shared", "3"),
                           ("--hidden", "4294967296"),
                           ("--aivs", "0"), ("--aivs", "62"), ("--iterations", "0"),
-                          ("--iterations", "4294967296"), ("--timeout", "0"), ("--timeout", "4294968")):
+                          ("--iterations", "4294967296"), ("--timeout", "0"), ("--timeout", "4294968"),
+                          ("--intra-urma", "2")):
             with self.subTest(arguments=arguments):
                 result = self.invoke("--dry-run", *arguments)
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)

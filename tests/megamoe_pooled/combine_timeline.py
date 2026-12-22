@@ -38,7 +38,7 @@ def collect(folder, ranks, warmup, iterations):
     return rows
 
 
-def intervals(group, senders, token_probe, world=16):
+def intervals(group, senders, token_probe, world=16, intra_urma=False):
     """Match destination observations to the actual source SQ and Ready batch."""
     if set(group) != set(range(world)) or len({r["clock"]["reference"] for r in group.values()}) != 1:
         raise ValueError("Incomplete or mismatched D7 clock group")
@@ -102,7 +102,7 @@ def intervals(group, senders, token_probe, world=16):
                 yield "reduce.prefetch_to_input_done", w["input_done"] - first
                 yield "reduce.ready_to_first_output", w["output_done"] - last
             for source, tick in enumerate(observed):
-                if source // 8 == rank // 8:
+                if (source == rank) if intra_urma else (source // 8 == rank // 8):
                     continue
                 sender = group[source]["workers"][rank % senders]
                 ready = [b for b in sender["batches"] if b["ready_mask"] & (1 << rank)]
@@ -134,8 +134,10 @@ def summarize(reports):
     durations, critical = defaultdict(list), []
     senders = a["settings"]["send_workers"] or 8
     world = len(samples)
+    intra_urma = bool(a.get("intra_urma", a["settings"].get("intra_urma", 0)))
     for epoch, group in sorted(epochs.items()):
-        for name, ticks in intervals(group, senders, a["mode"] == "d7-token", world=world):
+        for name, ticks in intervals(group, senders, a["mode"] == "d7-token",
+                                     world=world, intra_urma=intra_urma):
             durations[name].append(ticks / 1000)
         index = epoch - a["warmup"] - 1
         rank = max(group, key=lambda r: samples[str(r)][index])

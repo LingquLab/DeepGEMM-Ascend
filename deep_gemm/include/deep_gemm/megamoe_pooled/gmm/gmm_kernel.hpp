@@ -189,6 +189,19 @@ private:
         event_t evt = static_cast<event_t>(0);
     };
 
+    struct ShapeCache {
+        bool valid = false;
+        uint32_t H = 0u;
+        uint32_t H_sf = 0u;
+        uint32_t I = 0u;
+        uint32_t F = 0u;
+        uint32_t Jmax = 0u;
+        uint32_t Amax = 0u;
+        uint32_t A_routed = 0u;
+        uint32_t A_shared = 0u;
+        uint32_t O = 0u;
+    };
+
     GmmTrace<kEnableTrace> trace_;
     uint32_t l1_stage_idx_ = 0u;
     uint32_t sf_stage_idx_ = 0u;
@@ -197,6 +210,7 @@ private:
     bool wait_before_l0a_load_ = true;
     uint32_t fix_evt_toggle_ = 0u;
     PendingFix pending_fix_{};
+    ShapeCache shape_cache_{};
 
     __aicore__ inline event_t next_fix_event() {
         const event_t ev = static_cast<event_t>(fix_evt_toggle_);
@@ -249,9 +263,10 @@ public:
         asc_sync_pipe(PIPE_ALL);
     }
 
-    template <typename AbortFn>
-    __aicore__ void execute(
-        const RunConfig& cfg, const GmmTask& task, GmmDoneRecord& rec, AbortFn&& should_abort
+    template <typename AbortFn, typename PrefetchFn>
+    __aicore__ void execute_with_prefetch(
+        const RunConfig& cfg, const GmmTask& task, GmmDoneRecord& rec,
+        AbortFn&& should_abort, PrefetchFn&& prefetch_next
     ) {
         const bool is_shared = (task.kind == static_cast<uint32_t>(BlockKind::kShared));
         const bool is_linear1 = (task.layer == 1u);
@@ -262,14 +277,27 @@ public:
             flush_pending();
         }
 
-        const uint32_t H = cfg.shape.hidden;
-        const uint32_t I = cfg.shape.intermediate_hidden;
-        const uint32_t F = cfg.shape.num_shared_experts;
-        const uint32_t Jmax = cfg.shape.j_max();
-        const uint32_t Amax = cfg.shape.a_max();
-        const uint32_t A_routed = cfg.shape.a_routed();
-        const uint32_t A_shared = cfg.shape.a_shared();
-        const uint32_t O = cfg.shape.num_z_slices();
+        if (!shape_cache_.valid) {
+            shape_cache_.H = cfg.shape.hidden;
+            shape_cache_.H_sf = cfg.shape.hidden / MX_SF_DIVISOR;
+            shape_cache_.I = cfg.shape.intermediate_hidden;
+            shape_cache_.F = cfg.shape.num_shared_experts;
+            shape_cache_.Jmax = cfg.shape.j_max();
+            shape_cache_.Amax = cfg.shape.a_max();
+            shape_cache_.A_routed = cfg.shape.a_routed();
+            shape_cache_.A_shared = cfg.shape.a_shared();
+            shape_cache_.O = cfg.shape.num_z_slices();
+            shape_cache_.valid = true;
+        }
+        const uint32_t H = shape_cache_.H;
+        const uint32_t H_sf = shape_cache_.H_sf;
+        const uint32_t I = shape_cache_.I;
+        const uint32_t F = shape_cache_.F;
+        const uint32_t Jmax = shape_cache_.Jmax;
+        const uint32_t Amax = shape_cache_.Amax;
+        const uint32_t A_routed = shape_cache_.A_routed;
+        const uint32_t A_shared = shape_cache_.A_shared;
+        const uint32_t O = shape_cache_.O;
 
         const uint32_t num_k = is_linear1 ? H : (is_shared ? (F * I) : I);
         const uint32_t num_sf_pairs = num_k / MX_SF_DIVISOR;
@@ -287,7 +315,7 @@ public:
                 x_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.input_x)) +
                          static_cast<uint64_t>(task.first) * H;
                 x_sf_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.input_x_sf)) +
-                            static_cast<uint64_t>(task.first) * (H / MX_SF_DIVISOR);
+                            static_cast<uint64_t>(task.first) * H_sf;
             } else {
                 x_base = region_ptr<const uint8_t>(cfg.workspace_base, cfg.regions.x1,
                                                    x1_byte_offset(task.slot, 0u, 0u, H));
@@ -295,7 +323,7 @@ public:
                                                       sf1_elem_offset(task.slot, 0u, 0u, H) * sizeof(int16_t));
             }
             x_row_stride = H;
-            x_sf_stride = H / MX_SF_DIVISOR;
+            x_sf_stride = H_sf;
         } else {
             // MM-003: X2 & SF2 always use physical stride Jmax even for routed blocks
             x_base = region_ptr<const uint8_t>(cfg.workspace_base, cfg.regions.x2,
@@ -381,6 +409,11 @@ public:
 
         const uint64_t tile_t0 = trace_.now();
         bool aborted_mid_tile = false;
+        // Early mid-tile Opt-4 flush: after issuing 4 K-blocks for GMM1 (~10 us MMA queued)
+        // or 3 K-blocks for GMM2 (~6 us MMA queued), the previous tile's ~3 us PIPE_FIX has
+        // completely drained. Publishing GUReady/ZReady + done_tiles here preserves 100% FixSync
+        // overlap (minimal FixSync wait) while waking SwiGLU and WFree ~15 us earlier than is_last_k.
+        const uint32_t early_flush_k = is_linear1 ? (3u * kBlockK) : (2u * kBlockK);
 
         // Deterministic ascending K-block loop
         for (uint32_t k_idx = 0u; k_idx < num_k; k_idx += kBlockK) {
@@ -546,13 +579,22 @@ public:
                 notify<PIPE_MTE1, PIPE_MTE2>(kSFEmpty, sf_stage_idx_);
                 sf_stage_idx_ = (sf_stage_idx_ + 1u) % kNumSFStages;
             }
+            if (pending_fix_.active && k_idx == early_flush_k) {
+                flush_pending();
+            }
         }
 
         // MM-002: Explicitly retire all PIPE_MTE2 GM reads before reporting completion
         // (protects W1Free/W2Free/GDone from racing in-flight GM->L1 DMA).
+        // Issue the MTE2->S notify FIRST, then run prefetch_next() on PIPE_S while hardware
+        // PIPE_MTE2 / PIPE_M are still draining this tile's final K-block — completely hiding
+        // next-tile GM claim + atomic latency behind useful compute!
         {
-            const uint64_t mt0 = trace_.now();
             notify<PIPE_MTE2, PIPE_S>(kMte2Retire);
+            if (!aborted_mid_tile) {
+                prefetch_next();
+            }
+            const uint64_t mt0 = trace_.now();
             wait<PIPE_MTE2, PIPE_S>(kMte2Retire);
             trace_.record(mt0, trace_.now(), GmmTraceKind::kMte2Retire,
                           task.slot, task.n_tile, task.expert);
@@ -588,6 +630,24 @@ public:
                                     ? (is_linear1 ? GmmTraceKind::kSharedGmm1Tile : GmmTraceKind::kSharedGmm2Tile)
                                     : (is_linear1 ? GmmTraceKind::kGmm1Tile : GmmTraceKind::kGmm2Tile);
         trace_.record(tile_t0, trace_.now(), tk, task.slot, task.n_tile, task.expert);
+    }
+
+    template <typename AbortFn>
+    __aicore__ void execute(
+        const RunConfig& cfg, const GmmTask& task, GmmDoneRecord& rec, AbortFn&& should_abort
+    ) {
+        execute_with_prefetch(cfg, task, rec, should_abort, []() __aicore__ {});
+    }
+};
+
+template <bool kEnableTrace>
+struct GmmExecutorPrefetch<AicTileExecutor<kEnableTrace>, void> {
+    template <typename AbortFn, typename PrefetchFn>
+    __aicore__ static inline void execute(
+        AicTileExecutor<kEnableTrace>& exec, const RunConfig& cfg, const GmmTask& task,
+        GmmDoneRecord& rec, AbortFn&& should_abort, PrefetchFn&& prefetch_next
+    ) {
+        exec.execute_with_prefetch(cfg, task, rec, should_abort, prefetch_next);
     }
 };
 

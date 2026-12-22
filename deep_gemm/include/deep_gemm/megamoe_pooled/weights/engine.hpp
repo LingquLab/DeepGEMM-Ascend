@@ -80,6 +80,9 @@ __aicore__ inline void record_worker_error(
     MemOps::store32(&slot->observed, observed);
     MemOps::barrier_ddr();
     MemOps::store32(&slot->err_epoch, plan.epoch);
+    // Notify coordinator via single-word epoch-tagged flag so fast path avoids scanning all workers.
+    auto* coord = coordinator_slot_ptr(plan.workspace_base, plan.w_private);
+    MemOps::store32(&coord->reserved[0], plan.epoch);
     MemOps::barrier_ddr();
 }
 
@@ -101,6 +104,35 @@ __aicore__ inline bool forward_worker_errors(const WeightsPlan& plan, uint32_t p
         return true;
     }
     return false;
+}
+
+template <typename MemOps>
+__aicore__ inline bool plan_any_stop_incremental(const WeightsPlan& plan, uint32_t& scan_pos, uint32_t stride = 2u) {
+    const uint32_t ep = plan.epoch;
+    if (MemOps::load32(signal_ptr(plan.workspace_base, plan.local_stop, 0u)) == ep) {
+        return true;
+    }
+    const uint32_t total = kNumPools + plan.num_ranks;
+    const uint32_t n = (stride < total) ? stride : total;
+    for (uint32_t i = 0u; i < n; ++i) {
+        const uint32_t idx = scan_pos;
+        scan_pos = (idx + 1u < total) ? (idx + 1u) : 0u;
+        if (idx < kNumPools) {
+            if (MemOps::load32(signal_ptr(plan.workspace_base, plan.abort_slots, idx)) == ep) return true;
+        } else {
+            if (MemOps::load32(signal_ptr(plan.workspace_base, plan.peer_abort, idx - kNumPools)) == ep) return true;
+        }
+    }
+    return false;
+}
+
+template <typename MemOps>
+__aicore__ inline bool forward_worker_errors_fast(
+    const WeightsPlan& plan, uint32_t pool_size, __gm__ CoordinatorSlot* coord, uint32_t& abort_scan
+) {
+    if (plan_any_stop_incremental<MemOps>(plan, abort_scan, 2u)) return true;
+    if (MemOps::load32(&coord->reserved[0]) != plan.epoch) return false;
+    return forward_worker_errors<MemOps>(plan, pool_size);
 }
 
 template <typename MemOps>
@@ -268,9 +300,10 @@ __aicore__ inline void run_weights_worker(
         bool sent_finish = false;
         const uint32_t L = plan.local_experts;
         uint64_t wait_free_t0 = 0u;
+        uint32_t abort_scan = 0u;
 
         while (!failed) {
-            if (forward_worker_errors<MemOps>(plan, pool_size)) {
+            if (forward_worker_errors_fast<MemOps>(plan, pool_size, coord, abort_scan)) {
                 failed = true;
                 break;
             }
@@ -416,8 +449,8 @@ __aicore__ inline void run_weights_worker(
                             failed = true;
                             break;
                         }
-                        if ((spin & 15u) == 0u) {
-                            if (forward_worker_errors<MemOps>(plan, pool_size)) {
+                        if ((spin & 63u) == 63u) {
+                            if (forward_worker_errors_fast<MemOps>(plan, pool_size, coord, abort_scan)) {
                                 failed = true;
                                 break;
                             }
@@ -446,8 +479,13 @@ __aicore__ inline void run_weights_worker(
             }
 
             // Final abort check before publishing WReady[best_slot] = round (never forge Ready).
-            if (MemOps::load32(local_stop_sig) == plan.epoch ||
-                forward_worker_errors<MemOps>(plan, pool_size)) {
+            // Use full scan on the last slot (which may also publish WEnd); use O(1) fast check
+            // on intermediate slots so 64P PeerAbort[0..63] polling never adds ~9 us per weight wave.
+            const bool stop_now = is_last_slot
+                ? (MemOps::load32(local_stop_sig) == plan.epoch ||
+                   forward_worker_errors<MemOps>(plan, pool_size))
+                : forward_worker_errors_fast<MemOps>(plan, pool_size, coord, abort_scan);
+            if (stop_now) {
                 failed = true;
                 break;
             }

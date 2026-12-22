@@ -16,7 +16,9 @@
 namespace deep_gemm::megamoe_pooled::swiglu {
 
 // Maximum live blocks tracked simultaneously per worker group (clamped to ceil(B / num_groups)).
-inline constexpr uint32_t kMaxWindowSlots = 32u;
+// 128 slots covers B <= 128 even on 1-group (e.g. ns=8, a_routed=9) and B <= 256 on 2-group (ns=16),
+// eliminating head-of-line blocking when early Wave-1 blocks wait behind Wave-0 weight rotation.
+inline constexpr uint32_t kMaxWindowSlots = 128u;
 // Maximum slices A = J / 256 supported by the 64-bit per-block slice bitmask (J <= 16384).
 inline constexpr uint32_t kMaxSlicesPerBlock = 64u;
 
@@ -106,14 +108,13 @@ struct SwigluTraceRecorder<MemOps, true> {
 };
 
 struct WindowEntry {
-    bool discovered = false;
+    uint64_t remaining_mask = 0ull;
     uint32_t b = 0u;
     uint32_t s = 0u;
     uint32_t g = 0u;
-    uint32_t kind = 0u;
-    uint32_t valid = 0u;
-    uint32_t num_a = 0u;
-    uint64_t remaining_mask = 0ull;
+    uint16_t valid = 0u;
+    uint8_t kind = 0u;
+    uint8_t discovered = 0u;
 };
 
 struct WorkerGroupAssignment {
@@ -215,7 +216,7 @@ __aicore__ inline bool run_swiglu_pool_impl(
 
     WindowEntry win[kMaxWindowSlots];
     for (uint32_t i = 0u; i < win_cap; ++i) {
-        win[i].discovered = false;
+        win[i].discovered = 0u;
         win[i].remaining_mask = 0ull;
     }
 
@@ -230,6 +231,9 @@ __aicore__ inline bool run_swiglu_pool_impl(
     }
 
     uint32_t k_head = 0u;
+    uint32_t k_disc_head = 0u;
+    uint32_t k_disc_hi = 0u;
+    uint32_t plan_fb_cursor = 0u;
     bool dend_seen = false;
     uint32_t total_nblocks = 0u;
     uint32_t group_nblocks = 0u;
@@ -285,14 +289,25 @@ __aicore__ inline bool run_swiglu_pool_impl(
 
         bool made_progress = false;
 
-        // 1. Batch-discover newly ready blocks in [k_head, k_head + win_cap) with a SINGLE DSB_DDR.
-        uint32_t ready_plan_mask = 0u;
-        for (uint32_t offset = 0u; offset < win_cap; ++offset) {
-            const uint32_t k = k_head + offset;
-            if (dend_seen && k >= group_nblocks) break;
+        // 1. Frontier-batched PlanReady discovery: advance k_disc_head past already-discovered
+        //    blocks and probe up to 8 undiscovered blocks from the frontier with a SINGLE DSB_DDR.
+        //    (Periodic fallback sweep covers synthetic out-of-order PlanReady tests beyond +8.)
+        const uint32_t win_end = k_head + win_cap;
+        const uint32_t k_limit = (dend_seen && group_nblocks < win_end) ? group_nblocks : win_end;
+        if (k_disc_head < k_head) k_disc_head = k_head;
+        while (k_disc_head < k_limit && win[k_disc_head % win_cap].discovered != 0u) {
+            ++k_disc_head;
+        }
+        if (k_disc_hi < k_disc_head) k_disc_hi = k_disc_head;
 
+        constexpr uint32_t kPlanProbeWin = 8u;
+        uint32_t plan_k_list[kPlanProbeWin];
+        uint32_t ready_plan_cnt = 0u;
+
+        const uint32_t probe_end = (k_disc_head + kPlanProbeWin < k_limit) ? (k_disc_head + kPlanProbeWin) : k_limit;
+        for (uint32_t k = k_disc_head; k < probe_end; ++k) {
             WindowEntry& e = win[k % win_cap];
-            if (e.discovered) continue;
+            if (e.discovered != 0u) continue;
 
             const uint32_t b = wa.group_id + k * wa.num_groups;
             const uint32_t s = block_slot(b, B);
@@ -300,7 +315,7 @@ __aicore__ inline bool run_swiglu_pool_impl(
             auto* const plan_sig = signal_ptr(run.workspace_base, run.regions.plan_ready, s);
             const uint32_t obs_g = MemOps::load32(plan_sig);
             if (obs_g == g) {
-                ready_plan_mask |= (uint32_t{1} << offset);
+                plan_k_list[ready_plan_cnt++] = k;
             } else if (obs_g > g) {
                 publish_pool_error_and_abort<MemOps>(
                     run, PoolId::kS, ErrorCode::kGenerationError,
@@ -309,13 +324,39 @@ __aicore__ inline bool run_swiglu_pool_impl(
             }
         }
 
-        if (ready_plan_mask != 0u) {
+        if (ready_plan_cnt == 0u && probe_end < k_limit && ((outer_iters & 15u) == 15u)) {
+            if (plan_fb_cursor < probe_end || plan_fb_cursor >= k_limit) {
+                plan_fb_cursor = probe_end;
+            }
+            uint32_t fb_checked = 0u;
+            uint32_t k = plan_fb_cursor;
+            while (fb_checked < kPlanProbeWin && k < k_limit) {
+                WindowEntry& e = win[k % win_cap];
+                if (e.discovered == 0u) {
+                    ++fb_checked;
+                    const uint32_t b = wa.group_id + k * wa.num_groups;
+                    const uint32_t s = block_slot(b, B);
+                    const uint32_t g = block_gen(b, B);
+                    auto* const plan_sig = signal_ptr(run.workspace_base, run.regions.plan_ready, s);
+                    const uint32_t obs_g = MemOps::load32(plan_sig);
+                    if (obs_g == g) {
+                        plan_k_list[ready_plan_cnt++] = k;
+                    } else if (obs_g > g) {
+                        publish_pool_error_and_abort<MemOps>(
+                            run, PoolId::kS, ErrorCode::kGenerationError,
+                            ObjectKind::kLogicalBlock, b, g, obs_g);
+                        return false;
+                    }
+                }
+                ++k;
+            }
+            plan_fb_cursor = (k < k_limit) ? k : probe_end;
+        }
+
+        if (ready_plan_cnt != 0u) {
             MemOps::barrier_ddr();
-            uint32_t pm = ready_plan_mask;
-            while (pm != 0u) {
-                const uint32_t offset = static_cast<uint32_t>(__builtin_ctz(pm));
-                pm &= (pm - 1u);
-                const uint32_t k = k_head + offset;
+            for (uint32_t pi = 0u; pi < ready_plan_cnt; ++pi) {
+                const uint32_t k = plan_k_list[pi];
                 const uint32_t b = wa.group_id + k * wa.num_groups;
                 const uint32_t s = block_slot(b, B);
                 const uint32_t g = block_gen(b, B);
@@ -350,14 +391,14 @@ __aicore__ inline bool run_swiglu_pool_impl(
                 const uint32_t num_a =
                     (blk_kind == static_cast<uint32_t>(BlockKind::kShared)) ? a_shared : a_routed;
                 WindowEntry& e = win[k % win_cap];
-                e.discovered = true;
+                e.discovered = 1u;
                 e.b = b;
                 e.s = s;
                 e.g = g;
-                e.kind = blk_kind;
-                e.valid = blk_valid;
-                e.num_a = num_a;
+                e.kind = static_cast<uint8_t>(blk_kind);
+                e.valid = static_cast<uint16_t>(blk_valid);
                 e.remaining_mask = build_worker_slice_mask(wa.group_lid, wa.group_size, num_a, k);
+                if (k + 1u > k_disc_hi) k_disc_hi = k + 1u;
                 if (done_counter == nullptr && local_id == 0u && wa.num_groups == 1u && s < kMaxLocalSlotCache) {
                     slot_num_a[s] = static_cast<uint8_t>(num_a);
                 }
@@ -365,15 +406,17 @@ __aicore__ inline bool run_swiglu_pool_impl(
             }
         }
 
-        // 2. Scan ALL ready GU slices across the entire window, then issue ONE DSB_DDR for the batch.
-        uint64_t ready_gu_masks[kMaxWindowSlots];
-        uint32_t any_gu_block_mask = 0u;
-        for (uint32_t offset = 0u; offset < win_cap; ++offset) {
-            const uint32_t k = k_head + offset;
-            if (dend_seen && k >= group_nblocks) break;
-
-            WindowEntry& e = win[k % win_cap];
-            if (!e.discovered || e.remaining_mask == 0ull) continue;
+        // 2. Scan ready GU slices across ALL discovered live blocks [k_head, k_disc_hi),
+        //    collecting up to 16 ready blocks per batch with a SINGLE DSB_DDR.
+        constexpr uint32_t kMaxReadyBatch = 16u;
+        uint64_t ready_masks[kMaxReadyBatch];
+        uint16_t ready_slots[kMaxReadyBatch];
+        uint32_t ready_cnt = 0u;
+        const uint32_t gu_end = (k_disc_hi < k_limit) ? k_disc_hi : k_limit;
+        for (uint32_t k = k_head; k < gu_end && ready_cnt < kMaxReadyBatch; ++k) {
+            const uint32_t slot_idx = k % win_cap;
+            WindowEntry& e = win[slot_idx];
+            if (e.discovered == 0u || e.remaining_mask == 0ull) continue;
 
             uint64_t ready_mask = 0ull;
             uint64_t rem = e.remaining_mask;
@@ -396,28 +439,25 @@ __aicore__ inline bool run_swiglu_pool_impl(
             }
 
             if (ready_mask != 0ull) {
-                ready_gu_masks[offset] = ready_mask;
-                any_gu_block_mask |= (uint32_t{1} << offset);
+                ready_masks[ready_cnt] = ready_mask;
+                ready_slots[ready_cnt] = static_cast<uint16_t>(slot_idx);
+                ++ready_cnt;
             }
         }
 
-        if (any_gu_block_mask != 0u) {
+        if (ready_cnt != 0u) {
             flush_wait();
             MemOps::barrier_ddr();
-            uint32_t bm = any_gu_block_mask;
-            while (bm != 0u) {
-                const uint32_t offset = static_cast<uint32_t>(__builtin_ctz(bm));
-                bm &= (bm - 1u);
-                const uint32_t k = k_head + offset;
-                WindowEntry& e = win[k % win_cap];
-
-                uint64_t rm = ready_gu_masks[offset];
+            for (uint32_t ri = 0u; ri < ready_cnt; ++ri) {
+                WindowEntry& e = win[ready_slots[ri]];
+                uint64_t rm = ready_masks[ri];
                 while (rm != 0ull) {
                     const uint32_t a = static_cast<uint32_t>(__builtin_ctzll(rm));
                     const uint64_t bit = uint64_t{1} << a;
                     rm &= ~bit;
 
-                    compute_slice(run, e.b, e.s, e.g, e.kind, e.valid, a);
+                    compute_slice(run, e.b, e.s, e.g, static_cast<uint32_t>(e.kind),
+                                  static_cast<uint32_t>(e.valid), a);
                     e.remaining_mask &= ~bit;
                     made_progress = true;
 
@@ -431,8 +471,8 @@ __aicore__ inline bool run_swiglu_pool_impl(
         // 3. Advance window head past contiguous completed blocks owned by this group.
         while (!dend_seen || k_head < group_nblocks) {
             WindowEntry& head_e = win[k_head % win_cap];
-            if (!head_e.discovered || head_e.remaining_mask != 0ull) break;
-            head_e.discovered = false;
+            if (head_e.discovered == 0u || head_e.remaining_mask != 0ull) break;
+            head_e.discovered = 0u;
             ++k_head;
             made_progress = true;
         }
@@ -445,11 +485,9 @@ __aicore__ inline bool run_swiglu_pool_impl(
                 if (trace != nullptr && wait_t0 == 0u) {
                     bool any_disc_rem = false;
                     uint32_t first_b = wa.group_id + k_head * wa.num_groups;
-                    for (uint32_t offset = 0u; offset < win_cap; ++offset) {
-                        const uint32_t k = k_head + offset;
-                        if (dend_seen && k >= group_nblocks) break;
+                    for (uint32_t k = k_head; k < gu_end; ++k) {
                         const WindowEntry& we = win[k % win_cap];
-                        if (we.discovered && we.remaining_mask != 0ull) {
+                        if (we.discovered != 0u && we.remaining_mask != 0ull) {
                             any_disc_rem = true;
                             first_b = we.b;
                             break;

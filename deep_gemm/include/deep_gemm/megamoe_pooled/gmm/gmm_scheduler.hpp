@@ -723,12 +723,13 @@ public:
         return true;
     }
 
-    // Count published Routed jobs still having at least one unclaimed tile in the single FIFO ring.
-    // Cache bit 1 (0x2u) in job_shadow[idx].retired once both domains are fully claimed so
-    // already-claimed executing / Opt-4 deferred-FixSync blocks spend ZERO DDR loads on future
-    // steps and never starve the ring admission window.
-    __aicore__ uint32_t count_unclaimed_routed_jobs() {
-        uint32_t cnt = 0u;
+    // Count published jobs still having at least one unclaimed tile in the single FIFO ring
+    // (both total and Routed-only in one pass). Cache bit 1 (0x2u) in job_shadow[idx].retired once
+    // both domains are fully claimed so already-claimed executing / Opt-4 deferred-FixSync blocks
+    // spend ZERO DDR loads on future steps and never starve the ring admission window.
+    __aicore__ void count_unclaimed_jobs_pair(uint32_t& out_all, uint32_t& out_routed) {
+        uint32_t all_cnt = 0u;
+        uint32_t routed_cnt = 0u;
         const uint32_t head = hdr->job_head_shadow;
         const uint32_t tail = hdr->job_tail_shadow;
         for (uint32_t seq = head; seq < tail; ++seq) {
@@ -738,14 +739,16 @@ public:
             const auto* job = &hdr->jobs[idx];
             if (MemOps::load32(&job->claim_dom0.value) < kGmmClaimDoneSentinel ||
                 MemOps::load32(&job->claim_dom1.value) < kGmmClaimDoneSentinel) {
+                ++all_cnt;
                 if (sh.kind == static_cast<uint32_t>(BlockKind::kRouted)) {
-                    ++cnt;
+                    ++routed_cnt;
                 }
             } else {
                 sh.retired |= 2u;  // permanently claimed; skip on future steps
             }
         }
-        return cnt;
+        out_all = all_cnt;
+        out_routed = routed_cnt;
     }
 
     // Publish ready block-layer jobs into the single FIFO ring with ONE batched DSB_DDR + job_tail store:
@@ -757,7 +760,14 @@ public:
         if (hdr->ready_gmm1_count == 0u && hdr->ready_gmm2_count == 0u) return false;
         const uint32_t Amax = cfg.shape.a_max();
         const uint32_t start_tail = hdr->job_tail_shadow;
+        uint32_t unclaimed_all = 0u;
         uint32_t routed_queued = 0u;
+        if (hdr->num_workers <= 1u) {
+            routed_queued = hdr->active_routed_jobs;
+            unclaimed_all = hdr->active_jobs;
+        } else {
+            count_unclaimed_jobs_pair(unclaimed_all, routed_queued);
+        }
 
         auto stage_block_job = [&](uint32_t s, uint32_t layer, uint32_t num_tiles, bool allow_w0) __aicore__ -> bool {
             if (!can_push_job()) return false;
@@ -804,6 +814,7 @@ public:
 
             hdr->job_tail_shadow = seq + 1u;
             ++hdr->active_jobs;
+            ++unclaimed_all;
             if (is_routed) {
                 ++hdr->active_routed_jobs;
                 ++routed_queued;
@@ -823,14 +834,24 @@ public:
             return true;
         };
 
-        // Priority 1: Shared GMM1 & Shared GMM2 (reverted to original unbounded scheduling)
+        // Priority 1: Shared GMM1 (always fills Dispatch cold start); Shared GMM2 also runs at P1
+        // for single-worker (preserves unit test contract C) or when block slots are tight.
+        // For multi-worker with spacious B, Shared GMM2 yields to newly arrived Routed work so the
+        // first Routed GMM2 reaches Combine ~25-30 us earlier, while still firing full-wave bursts
+        // whenever no Routed work is queued (e.g. startup 90..120 us and Dispatch gaps).
+        const bool more_blocks_coming = !(hdr->d_end_seen != 0u && hdr->discovered_blocks == hdr->nblocks);
+        const uint32_t occupied_slots_pre =
+            hdr->wait_x_count + hdr->ready_gmm1_count + hdr->ready_gmm2_count + hdr->active_jobs;
+        const bool slots_tight_pre = more_blocks_coming && (B <= occupied_slots_pre + 4u);
+        const bool shared_gmm2_p1 = (hdr->num_workers <= 1u) || slots_tight_pre;
+
         if (cfg.shape.num_shared_experts != 0u) {
             for (uint32_t s = 0u; s < B; ++s) {
                 auto& bt = blocks[s];
                 if (bt.kind != static_cast<uint32_t>(BlockKind::kShared)) continue;
                 if (bt.phase == static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1)) {
                     if (!stage_block_job(s, 1u, A_shared, true)) break;
-                } else if (bt.phase == static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2)) {
+                } else if (shared_gmm2_p1 && bt.phase == static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2)) {
                     if (bt.all_act_seen != 0u) {
                         if (!stage_block_job(s, 2u, O, true)) break;
                     } else {
@@ -852,7 +873,6 @@ public:
         const uint32_t min_wave_routed = (A_routed != 0u) ? ((hdr->num_workers + A_routed - 1u) / A_routed) : 1u;
         const uint32_t auto_routed_cap = (hdr->num_workers <= 1u) ? 1u : (min_wave_routed + 2u);
         const uint32_t routed_cap = (kRoutedActiveCapOverride != 0u) ? kRoutedActiveCapOverride : auto_routed_cap;
-        routed_queued = (hdr->num_workers <= 1u) ? hdr->active_routed_jobs : count_unclaimed_routed_jobs();
 
         if (routed_queued < routed_cap &&
             (hdr->ready_gmm1_count != 0u || hdr->ready_gmm2_count != 0u)) {
@@ -1025,6 +1045,44 @@ public:
             //     immediately publish any runnable Routed GMM2 (min_reserve=0) to keep AICs 100% busy.
             if (routed_queued < routed_cap && runnable_gmm2 > 0u) {
                 publish_routed_gmm2(runnable_gmm2, 0u);
+            }
+        }
+
+        // Priority 4 (multi-worker): Routed-first Shared GMM2 full-wave fill-in.
+        // Whenever no Routed work is queued (startup 90..120 us, Dispatch gaps, or wave switches),
+        // launch up to 1 full AIC wave (ceil(num_workers/O) = 4 blocks = 40 tiles) of Shared GMM2;
+        // once all Routed GMM2 blocks have been dispatched, drain all remaining Shared GMM2 at tail
+        // to overlap Combine's final network transfer + Reduce.
+        if (cfg.shape.num_shared_experts != 0u && !shared_gmm2_p1 && hdr->ready_gmm2_count != 0u) {
+            bool all_routed_gmm2_dispatched = (hdr->unknown_experts == 0u);
+            if (all_routed_gmm2_dispatched) {
+                for (uint32_t e = 0u; e < L; ++e) {
+                    if (experts[e].w2_dispatched_blocks < experts[e].total_blocks) {
+                        all_routed_gmm2_dispatched = false;
+                        break;
+                    }
+                }
+            }
+            const uint32_t shared_gmm2_wave = (O != 0u) ? ((hdr->num_workers + O - 1u) / O) : 1u;
+            const uint32_t shared_cap = all_routed_gmm2_dispatched ? B : shared_gmm2_wave;
+            if (all_routed_gmm2_dispatched || (routed_queued == 0u && unclaimed_all < shared_cap)) {
+                for (uint32_t s = 0u; s < B && hdr->ready_gmm2_count != 0u &&
+                                      (all_routed_gmm2_dispatched || unclaimed_all < shared_cap); ++s) {
+                    auto& bt = blocks[s];
+                    if (bt.kind != static_cast<uint32_t>(BlockKind::kShared)) continue;
+                    if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2)) continue;
+                    if (bt.all_act_seen != 0u) {
+                        if (!stage_block_job(s, 2u, O, true)) break;
+                    } else {
+                        const uint32_t a0 = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
+                                                                      act_ready_flat_idx(s, 0u, Amax)));
+                        if (a0 == bt.expected_gen) {
+                            const bool all_ok = all_act_ready(s, bt.expected_gen, A_shared, 1u);
+                            if (all_ok) bt.all_act_seen = 1u;
+                            if (!stage_block_job(s, 2u, O, all_ok)) break;
+                        }
+                    }
+                }
             }
         }
 

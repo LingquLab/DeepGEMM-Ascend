@@ -76,7 +76,21 @@ struct DeviceIO {
     }
     __aicore__ void private_store(uint64_t index, uint32_t value) { store(run.regions.c_private_progress, index, value); }
     __aicore__ uint32_t nblocks() const { return load(run.regions.nblocks); }
-    __aicore__ bool stopped(StopSite = StopSite::step) const { return stop.full(); }
+    __aicore__ bool stopped(StopSite = StopSite::step) const {
+        if (async_mte && mte_ops.ub.simt) {
+            auto* out = reinterpret_cast<__ubuf__ uint32_t*>(uintptr_t{kSimtStopResultOffset});
+            asc_vf_call<vf_poll_any_stop>(cce::dim3(32u),
+                const_cast<__gm__ uint32_t*>(stop.local),
+                const_cast<__gm__ uint32_t*>(stop.pools),
+                const_cast<__gm__ uint32_t*>(stop.peers),
+                stop.ranks, stop.epoch, out);
+            fence<PIPE_V, PIPE_S>(7u);
+            asc_sync_data_barrier(DSB_UB);
+            __asm__ __volatile__("" ::: "memory");
+            return out[0] != 0u;
+        }
+        return stop.full();
+    }
     __aicore__ bool local_stopped(bool = false) const {
         return stop.local_only();
     }
@@ -345,6 +359,7 @@ struct DeviceIO {
         asc_vf_call<simt_build_send_batch_vf>(cce::dim3(kSimtThreads),
             hdr, reinterpret_cast<__ubuf__ const uint8_t*>(uintptr_t{kRowCacheOffset}),
             peers, simt_scratch(), simt_mte_jobs(), simt_wqe_out());
+        fence<PIPE_V, PIPE_MTE3>(6u);
         fence<PIPE_V, PIPE_S>(7u);
         asc_sync_data_barrier(DSB_UB);
         __asm__ __volatile__("" ::: "memory");
@@ -380,7 +395,7 @@ struct DeviceIO {
 #else
             (void)vf_start; (void)vf_end;
 #endif
-            data.flush_external(wqe_out + off * Queue::kWqeBytes, n);
+            data.flush_external(wqe_out + off * Queue::kWqeBytes, n, true);
         }
     }
 

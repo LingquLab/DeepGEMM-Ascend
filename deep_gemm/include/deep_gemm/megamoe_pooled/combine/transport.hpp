@@ -133,12 +133,16 @@ struct Queue {
 
     // Publish an externally built UB WQE slice (from SIMT VF) directly to GM SQ.
     // Caller must ensure staged == 0 and head == committed before calling.
-    __aicore__ void flush_external(__ubuf__ uint8_t* buf, uint32_t rows) {
+    // When pre_flagged is true, the VF already set ORDERED_COMPLETION and
+    // PIPE_V -> PIPE_MTE3 ordering was established, avoiding a PIPE_S stall.
+    __aicore__ void flush_external(__ubuf__ uint8_t* buf, uint32_t rows, bool pre_flagged = false) {
         if (!rows || error) return;
-        auto* last = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(buf + (rows - 1u) * kWqeBytes);
-        last->flag = TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
-        asc_sync_data_barrier(DSB_UB);
-        fence<PIPE_S, PIPE_MTE3>(6u);
+        if (!pre_flagged) {
+            auto* last = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(buf + (rows - 1u) * kWqeBytes);
+            last->flag = TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
+            asc_sync_data_barrier(DSB_UB);
+            fence<PIPE_S, PIPE_MTE3>(6u);
+        }
         const uint32_t start = committed % sq->depth;
         const uint32_t first = rows < sq->depth - start ? rows : sq->depth - start;
 #ifdef DEEP_GEMM_COMBINE_D7
@@ -344,10 +348,32 @@ struct Queue {
 };
 
 #ifdef __CCE__
-// SIMT VF batch route validation, URMA/MTE prefix-sum classification, and
-// parallel 64-byte TileXR WRITE WQE construction in UB (inspired by TileXR
-// MoonEpCombineV2/MoonEpDispatch). 64 threads handle up to 192 rows (3 rows
-// per thread) in two UB barriers with zero scalar WQE-construction loops.
+// 1-warp SIMT abort poll (borrowed from megamoe_pooled/dispatch): replaces
+// 1 + kNumPools + ranks serial scalar uncached DDR loads with parallel
+// asc_ldcg + asc_ballot (~0.4 us vs ~2.6-10 us).
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_poll_any_stop(
+    __gm__ uint32_t* local_stop_ptr,
+    __gm__ uint32_t* abort_slots_ptr,
+    __gm__ uint32_t* peer_abort_ptr,
+    uint32_t ranks, uint32_t epoch, __ubuf__ uint32_t* out_hit) {
+    constexpr uint32_t kSigWords = static_cast<uint32_t>(kSignalStrideBytes / sizeof(uint32_t));
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    bool hit = false;
+    if (lane == 0u) {
+        if (asc_ldcg(local_stop_ptr) == epoch) hit = true;
+    } else if (lane <= kNumPools) {
+        if (asc_ldcg(abort_slots_ptr + (lane - 1u) * kSigWords) == epoch) hit = true;
+    }
+    for (uint32_t r = lane; r < ranks; r += 32u) {
+        if (asc_ldcg(peer_abort_ptr + r * kSigWords) == epoch) hit = true;
+    }
+    const uint32_t mask = asc_ballot(hit);
+    if (lane == 0u) out_hit[0] = mask;
+}
+
+// 192-thread (6-warp, 1 row/thread, zero register spill) SIMT VF for batch
+// route validation, URMA/MTE prefix-sum classification, and parallel 64-byte
+// TileXR WRITE WQE construction with pre-set ORDERED_COMPLETION flags.
 __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_send_batch_vf(
     __ubuf__ SimtBatchHeader* header,
     __ubuf__ const uint8_t* row_cache,
@@ -376,34 +402,29 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
     const uint64_t shared_out_bytes = header->shared_out_bytes;
     const uint64_t max_return_id = header->max_return_id;
 
-    uint32_t r_is_urma[kSimtRowsPerThread]{};
-    uint32_t r_src_rank[kSimtRowsPerThread]{};
-    uint64_t r_src[kSimtRowsPerThread]{};
-    uint64_t r_dst[kSimtRowsPerThread]{};
+    uint32_t is_urma = 0u;
+    uint32_t src_rank = 0u;
     uint32_t local_bad = 0u;
-    uint32_t my_urma = 0u;
-    const uint32_t row_base = tid * kSimtRowsPerThread;
+    uint64_t src = 0u;
+    uint64_t dst = 0u;
 
-    #pragma unroll
-    for (uint32_t i = 0u; i < kSimtRowsPerThread; ++i) {
-        const uint32_t idx = row_base + i;
-        if (idx >= total_rows) continue;
+    if (tid < total_rows) {
         uint32_t k = 0u;
         uint32_t local_row = 0u;
         if (uniform16) {
-            k = idx >> 4u;
-            local_row = idx & 15u;
+            k = tid >> 4u;
+            local_row = tid & 15u;
         } else {
             for (; k + 1u < block_count; ++k) {
-                if (idx < header->row_prefix[k + 1u]) break;
+                if (tid < header->row_prefix[k + 1u]) break;
             }
-            local_row = idx - header->row_prefix[k];
+            local_row = tid - header->row_prefix[k];
         }
         const uint32_t slot = header->slot[k];
         const uint32_t m = header->begin[k] + local_row;
         const bool shared = header->kind[k] != 0u;
         auto* row_ptr = reinterpret_cast<__ubuf__ const RowDesc*>(row_cache + header->ub_offset[k]) + local_row;
-        const uint32_t src_rank = row_ptr->src_rank;
+        src_rank = row_ptr->src_rank;
         const uint32_t token = row_ptr->token;
         const uint32_t topk_pos = row_ptr->topk_pos;
         const uint32_t return_id = row_ptr->return_id;
@@ -414,37 +435,33 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
                 (topk_pos >= num_topk || return_id >= max_return_id));
         if (bad_route) {
             local_bad = 1u;
-            continue;
-        }
-        const uint64_t z_offset = (uint64_t{slot} * kBlockM + m) * row_bytes;
-        const uint64_t offset = uint64_t{shared ? token : return_id} * row_bytes;
-        const uint64_t dst_cap = shared ? shared_out_bytes : return_bytes;
-        if (z_offset > z_bytes || row_bytes > z_bytes - z_offset ||
-            offset > dst_cap || row_bytes > dst_cap - offset) {
-            local_bad = 1u;
-            continue;
-        }
-        r_src[i] = z_base + z_offset;
-        r_src_rank[i] = src_rank;
-        if (shared) {
-            r_dst[i] = shared_out_base + offset;
-        } else if (src_rank == self_rank) {
-            r_dst[i] = self_return_base + offset;
         } else {
-            const auto* peer = peers + src_rank;
-            r_dst[i] = peer->return_base + offset;
-            const uint32_t backend = peer->backend;
-            const bool mte_backend = backend == static_cast<uint32_t>(CommBackend::kMte) ||
-                                     backend == static_cast<uint32_t>(CommBackend::kLocalCopy);
-            if (!mte_backend) {
-                r_is_urma[i] = 1u;
-                ++my_urma;
+            const uint64_t z_offset = (uint64_t{slot} * kBlockM + m) * row_bytes;
+            const uint64_t offset = uint64_t{shared ? token : return_id} * row_bytes;
+            const uint64_t dst_cap = shared ? shared_out_bytes : return_bytes;
+            if (z_offset > z_bytes || row_bytes > z_bytes - z_offset ||
+                offset > dst_cap || row_bytes > dst_cap - offset) {
+                local_bad = 1u;
+            } else {
+                src = z_base + z_offset;
+                if (shared) {
+                    dst = shared_out_base + offset;
+                } else if (src_rank == self_rank) {
+                    dst = self_return_base + offset;
+                } else {
+                    const auto* peer = peers + src_rank;
+                    dst = peer->return_base + offset;
+                    const uint32_t backend = peer->backend;
+                    const bool mte_backend = backend == static_cast<uint32_t>(CommBackend::kMte) ||
+                                             backend == static_cast<uint32_t>(CommBackend::kLocalCopy);
+                    if (!mte_backend) is_urma = 1u;
+                }
             }
         }
     }
 
-    // Two-warp inclusive prefix sum of URMA counts and bad-route reduction.
-    uint32_t warp_incl = my_urma;
+    // Two-level prefix sum across 6 warps (192 threads).
+    uint32_t warp_incl = is_urma;
     uint32_t warp_bad_incl = local_bad;
     #pragma unroll
     for (uint32_t delta = 1u; delta < 32u; delta <<= 1u) {
@@ -457,29 +474,47 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
     }
     const uint32_t prev_lane_incl = asc_shfl_up(warp_incl, 1u);
     __ubuf__ uint32_t* warp_sums = urma_prefix + kSimtMaxRows;
-    __ubuf__ uint32_t* warp_bad = warp_sums + 2u;
+    __ubuf__ uint32_t* warp_bad = warp_sums + 8u;
+    __ubuf__ uint32_t* warp_offsets = warp_sums + 16u;
+    __ubuf__ uint32_t* summary = warp_sums + 24u;
     if (lane == 31u) {
         warp_sums[warp] = warp_incl;
         warp_bad[warp] = warp_bad_incl;
     }
     asc_syncthreads();
 
-    if (warp_bad[0] + warp_bad[1]) {
+    if (warp == 0u) {
+        uint32_t ws = lane < kSimtWarps ? warp_sums[lane] : 0u;
+        uint32_t wb = lane < kSimtWarps ? warp_bad[lane] : 0u;
+        #pragma unroll
+        for (uint32_t delta = 1u; delta < 8u; delta <<= 1u) {
+            const uint32_t pu = asc_shfl_up(ws, delta);
+            const uint32_t pb = asc_shfl_up(wb, delta);
+            if (lane >= delta) { ws += pu; wb += pb; }
+        }
+        const uint32_t prev_ws = asc_shfl_up(ws, 1u);
+        if (lane < kSimtWarps) warp_offsets[lane] = lane ? prev_ws : 0u;
+        if (lane == kSimtWarps - 1u) {
+            summary[0] = ws;
+            summary[1] = wb;
+        }
+    }
+    asc_syncthreads();
+
+    if (summary[1]) {
         if (tid == 0u) header->bad_flag = 1u;
         return;
     }
-    const uint32_t total_urma = warp_sums[0] + warp_sums[1];
-    uint32_t u = (warp ? warp_sums[0] : 0u) + (lane ? prev_lane_incl : 0u);
+    const uint32_t total_urma = summary[0];
     constexpr uint32_t kSqDepth = TileXR::TILEXR_UDMA_SQ_BB_COUNT;
     constexpr uint64_t kPosMask = 0x8000ffffull;
 
-    #pragma unroll
-    for (uint32_t i = 0u; i < kSimtRowsPerThread; ++i) {
-        const uint32_t idx = row_base + i;
-        if (idx >= total_rows) continue;
-        if (r_is_urma[i]) {
-            const auto* peer = peers + r_src_rank[i];
-            auto* w = reinterpret_cast<__ubuf__ uint64_t*>(wqe_out + u * Queue::kWqeBytes);
+    if (tid < total_rows) {
+        uint32_t u = warp_offsets[warp] + (lane ? prev_lane_incl : 0u);
+        if (is_urma) {
+            const auto* peer = peers + src_rank;
+            auto* wqe_bytes = wqe_out + u * Queue::kWqeBytes;
+            auto* w = reinterpret_cast<__ubuf__ uint64_t*>(wqe_bytes);
             const uint32_t seq_head = start_head + u;
             const uint64_t owner = static_cast<uint64_t>((seq_head & kSqDepth) == 0u) << 31u;
             w[0] = (peer->header[0] & ~kPosMask) | owner | (seq_head & (kSqDepth - 1u));
@@ -487,16 +522,20 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
             w[2] = peer->header[2];
             w[3] = peer->header[3];
             w[4] = peer->header[4];
-            w[5] = r_dst[i];
+            w[5] = dst;
             w[6] = (uint64_t{peer->local_token} << 32u) | row_bytes;
-            w[7] = r_src[i];
+            w[7] = src;
             ++u;
+            if ((u % kWqeBatch) == 0u || u == total_urma) {
+                reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe_bytes)->flag =
+                    TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
+            }
         } else {
-            const uint32_t m_pos = idx - u;
-            mte_jobs[m_pos].src = r_src[i];
-            mte_jobs[m_pos].dst = r_dst[i];
+            const uint32_t m_pos = tid - u;
+            mte_jobs[m_pos].src = src;
+            mte_jobs[m_pos].dst = dst;
         }
-        urma_prefix[idx] = u;
+        urma_prefix[tid] = u;
     }
     asc_syncthreads();
 
@@ -526,7 +565,8 @@ struct MteRowOps {
         deep_gemm::wait<PIPE_MTE3, PIPE_MTE2>(PipeEvent<PIPE_MTE3, PIPE_MTE2>{stage});
     }
     __aicore__ void load(uint32_t stage, uint64_t source, uint32_t bytes) {
-        copy_gm_to_ub(buffer(stage), reinterpret_cast<__gm__ uint8_t*>(source), 1, bytes, bytes);
+        copy_gm_to_ub(buffer(stage), reinterpret_cast<__gm__ uint8_t*>(source), 1, bytes, bytes,
+            asc_load_l2_cache_mode::NOTALLOC_DROP);
     }
     __aicore__ void write(uint32_t stage, uint64_t destination, uint32_t bytes) {
         fence<PIPE_MTE2, PIPE_MTE3>(stage);

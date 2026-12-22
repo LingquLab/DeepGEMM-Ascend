@@ -7,7 +7,7 @@
 
 namespace deep_gemm::megamoe_pooled::combine {
 enum class Progress { pending, complete, stopped };
-inline constexpr uint32_t kReduceTokensPerStep = 32u;
+inline constexpr uint32_t kReduceTokensPerStep = 96u;
 inline constexpr uint32_t kReduceLocalStopInterval = 8u;
 inline constexpr uint32_t kPlansPerPoll = 4u;
 inline constexpr uint32_t kSingleAivTokensPerStep = 4u;
@@ -47,7 +47,7 @@ struct Engine {
     uint32_t next_block = 0, high_water = 0, submitted = 0, probe_offset = 1;
     uint32_t release_cursor = 0, rows_since_stop = 0;
     uint32_t hits[(kMaxRanks + 31u) / 32u]{};
-    bool data_done = false, all_data_done = false, notified = false, releases_done = false;
+    bool data_done = false, all_data_done = false, ready_posted = false, notified = false, releases_done = false;
     bool reduce_ready = false, reduced = false, failed = false;
     bool d_ended = false, first_data_flushed = false, notify_local_pass = false;
     uint32_t total_blocks = kNone;
@@ -616,6 +616,7 @@ struct Engine {
         }
         const bool all_peers_notified = next_peer >= io.run.shape.num_ranks &&
                                         (!split_notify || notify_local_pass);
+        if (all_peers_notified) ready_posted = true;
         if (all_peers_notified && !notified && io.drained() &&
             !io.transport_error() &&
             !(step_stop_clean ? io.local_stopped() : io.stopped(StopSite::notify))) {
@@ -797,7 +798,7 @@ struct Engine {
         if (io.transport_error())
             fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
         if (id == 0u) scan_errors();
-        const bool can_reduce = workers == 1u || id >= g.send || (id > 0u && notified && io.drained());
+        const bool can_reduce = workers == 1u || id >= g.send || (id > 0u && ready_posted && io.mte.idle());
         const bool batch = workers > 1u && can_reduce && reduce_ready && !reduced;
         if (failed || io.stopped(batch ? StopSite::reduce : StopSite::step)) {
             prefetch_primed = false;
@@ -853,7 +854,7 @@ struct Engine {
                 finish_releases();
             }
         }
-        const bool ready_for_reduce = workers == 1u || id >= g.send || (id > 0u && notified && io.drained());
+        const bool ready_for_reduce = workers == 1u || id >= g.send || (id > 0u && ready_posted && io.mte.idle());
         if (!failed && ready_for_reduce && !reduced) reduce();
         if (id == 0u && !failed && notified && reduced &&
             advance_finish()) {

@@ -688,12 +688,12 @@ static void test_partition_and_capacity() {
             }
             for (uint32_t t = 0; t < tokens; ++t) REQUIRE(seen[t] == 1u);
         }
-    // On EP32 BS1024 16-AIV: 8 dedicated reducers take ~63% (80-81 tokens),
-    // 7 collaborative Send workers (S1..S7) take ~37% (53-54 contiguous tokens),
-    // and S0 takes 0 tokens.
+    // On EP32 BS1024 16-AIV (5:4 weight, contiguous slices): 8 dedicated reducers
+    // take 603 tokens (75-76 each), 7 collaborative Send workers (S1..S7) take
+    // 421 tokens (60-61 each), and S0 takes 0 tokens.
     REQUIRE(c::reduce_workers(16u) == 15u && c::reduce_range(0u, 16u, 1024u).count() == 0u);
-    REQUIRE(c::reduce_range(8u, 16u, 1024u).count() == 81u && c::reduce_range(1u, 16u, 1024u).count() == 54u);
-    REQUIRE(c::reduce_range(1u, 16u, 1024u).stride == 1u);
+    REQUIRE(c::reduce_range(8u, 16u, 1024u).count() == 76u && c::reduce_range(1u, 16u, 1024u).count() == 61u);
+    REQUIRE(c::reduce_range(8u, 16u, 1024u).stride == 1u && c::reduce_range(1u, 16u, 1024u).stride == 1u);
     ShapeConfig s{1, 0, 1, 2, 1, 1, 32, 5120, 2304, 1, 0};
     const auto ub = c::ub_plan(s, true, true);
     REQUIRE(ub.ok && ub.q < s.hidden && ub.used <= deep_gemm::UBSizeBytes);
@@ -1119,7 +1119,10 @@ static void test_token_prefetch() {
             world.finish(); world.verify();
             REQUIRE(io.outputs == ded_owned && io.prefetches == (pipeline ? ded_owned : 0u));
             REQUIRE(io.max_prefetched == (pipeline ? 2u : 0u));
-            REQUIRE(io.mask_reads == ded_owned && io.map_reads == ded_owned * 5u);
+            const auto ded_r = c::reduce_range(2u, 4u, 39u);
+            uint32_t ded_maps = 0u;
+            for (uint32_t t = ded_r.begin; t < ded_r.end; t += ded_r.stride) ded_maps += 5u + (t & 1u);
+            REQUIRE(io.mask_reads == ded_owned && io.map_reads == ded_maps);
             REQUIRE(io.plan_fences == (pipeline ? 1u : 0u));
             // S0 stays dedicated to Finish coordination; S1 collaboratively reduces its slice
             // (already pre-planned while waiting for held RankReady).
@@ -1137,7 +1140,8 @@ static void test_token_prefetch() {
             auto& rank = *world.ranks[0];
             auto& io = *rank.adapters[1];
             world.hold_route = true;
-            for (unsigned i = 0; i < 20; ++i) world.progress();
+            for (unsigned i = 0; i < 200u && io.load(rank.run.regions.c_return_ctrl, 0) != rank.run.epoch; ++i)
+                world.progress();
             world.hold_route = false;
             if (stop_at_boundary) { io.stop_kind = 1; io.stop_after_outputs = c::kReduceTokensPerStep; }
             world.progress();
@@ -1202,8 +1206,11 @@ static void test_route_planning() {
         for (unsigned i = 0; i < 12; ++i) world.progress();
         for (unsigned i = 8; i < 16; ++i) {
             const auto& io = *rank.adapters[i];
-            const uint32_t expected = c::reduce_range(i, 16u, 256u).count();
-            REQUIRE(io.mask_reads == expected && io.map_reads == expected * (5u + i % 2u));
+            const auto r = c::reduce_range(i, 16u, 256u);
+            const uint32_t expected = r.count();
+            uint32_t expected_maps = 0u;
+            for (uint32_t t = r.begin; t < r.end; t += r.stride) expected_maps += 5u + (t & 1u);
+            REQUIRE(io.mask_reads == expected && io.map_reads == expected_maps);
             REQUIRE(!io.prefetches && !io.outputs);
         }
         for (unsigned i = 0; i < 8; ++i) {

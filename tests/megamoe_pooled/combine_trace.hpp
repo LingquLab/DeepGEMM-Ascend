@@ -452,7 +452,7 @@ struct Observer : c::DeviceIO<Out, RMS> {
             for (uint32_t off = 0u; off < urma_count; off += c::kWqeBatch) {
                 const uint32_t n = (urma_count - off) < c::kWqeBatch ? (urma_count - off) : c::kWqeBatch;
                 const uint32_t before = Base::data.committed;
-                Base::data.flush_external(wqe_out + off * c::Queue::kWqeBytes, n);
+                Base::data.flush_external(wqe_out + off * c::Queue::kWqeBytes, n, true);
                 record_commit(before);
             }
         }

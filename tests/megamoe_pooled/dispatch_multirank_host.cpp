@@ -409,6 +409,7 @@ struct TileXRDomainState {
     std::vector<uint32_t> split32_sq_rep_peer; // [31] representative peer_rank for bind()
     std::vector<uint64_t> split32_sq_rem_base; // [31] representative remote_reg_base
     std::vector<uint32_t> split32_sq_is_fm;    // [31] 1 for FullMesh SQ, 0 for CLOS SQ
+    std::vector<DispatchTileXRPeerCacheEntry> host_sq_cache;  // [31 * 64] Split32 SQ peer cache
     void* d_net_peer_cache = nullptr;          // [N_D or 31, kMaxRanks] DispatchTileXRPeerCacheEntry
     void* d_mesh_peer_cache = nullptr;         // [kMaxRanks] DispatchTileXRPeerCacheEntry
     void* d_txr_channels = nullptr;            // [world or 31] DispatchTileXRChannel
@@ -702,6 +703,7 @@ struct TileXRDomainState {
                     fill_compact_qp(h_sq_ch[idx], info, rep_clos_peer, qp);
                 }
             }
+            host_sq_cache = h_sq_cache;
             const size_t sq_cache_bytes = h_sq_cache.size() * sizeof(DispatchTileXRPeerCacheEntry);
             ACL_CHECK(aclrtMalloc(&d_net_peer_cache, sq_cache_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
             ACL_CHECK(aclrtMemcpy(d_net_peer_cache, sq_cache_bytes, h_sq_cache.data(), sq_cache_bytes,
@@ -1068,7 +1070,10 @@ int main(int argc, char** argv) {
         const auto s32_layout = compute_private_layout(
             run.shape, false, 0u, 0u, 0u, kDefaultPayloadBatchRows, 0u, kMaxAIVCores, true);
         std::vector<Split32TxStaticTable> h_static(kSplit32TxWorkers);
-        populate_split32_tx_static_tables(h_static.data(), send_order, world, kL, rank);
+        const void* sq_cache_ptr = !txr.host_sq_cache.empty()
+            ? static_cast<const void*>(txr.host_sq_cache.data())
+            : nullptr;
+        populate_split32_tx_static_tables(h_static.data(), send_order, world, kL, rank, sq_cache_ptr);
         ACL_CHECK(aclrtMemcpy(
             static_cast<uint8_t*>(d_ws) + run.regions.d_send_staging.offset + s32_layout.static_route_table_off,
             h_static.size() * sizeof(Split32TxStaticTable),

@@ -4378,8 +4378,15 @@ struct DeviceIO {
 
     template <bool kEnableTrace>
     __aicore__ bool split32_pool_barrier_5(const DispatchPrivateLayout& l, DispatchTrace<kEnableTrace>& trace) {
+        if (local_id != 0u) {
+            uint32_t init_wait = 0u;
+            while (barrier_tag_epoch(load_barrier_tag(l, 0u)) != run.epoch) {
+                if ((++init_wait & 15u) == 0u && stopped()) return false;
+                backoff();
+            }
+        }
         DeviceMemOps::barrier_ddr();
-        store_barrier_tag(l, local_id, pack_barrier_tag(run.epoch, 5u));
+        atomic_add_ctrl(l, kCtrlBarrier5DoneCount, 1u);
         uint64_t wait_begin = 0ull;
         uint32_t wait_iters = 1u;
         for (;;) {
@@ -4387,7 +4394,7 @@ struct DeviceIO {
                 ++wait_iters;
                 continue;
             }
-            if (all_barrier_tags_reached(l, 5u)) {
+            if (load_ctrl(l, kCtrlBarrier5DoneCount) >= pool_size) {
                 DeviceMemOps::barrier_ddr();
                 if constexpr (kEnableTrace) {
                     if (wait_begin != 0ull) {
@@ -4488,31 +4495,33 @@ struct DeviceIO {
         }
         num_data_qs = sq_count;
 
-        // Overlap MTE2 peer_cache prefetch (disjoint UB region) behind pure-UB scan VF!
-        // On FullMesh SQ (w=8..14, s=1), load ONLY the single 64 B fm_peer entry instead of 4 KiB!
-        auto* ub_cache_base = ub_at<DispatchTileXRPeerCacheEntry>(kUbS32PeerCacheOff);
-        for (uint32_t s = 0u; s < sq_count; ++s) {
-            if (local_id >= 8u && s == 1u) {
-                const uint32_t fm_peer = (r & ~7u) | (((r & 7u) + 1u + (local_id - 8u)) & 7u);
-                copy_gm_to_ub(
-                    reinterpret_cast<__ubuf__ uint8_t*>(ub_cache_base + s * R + fm_peer),
-                    reinterpret_cast<__gm__ uint8_t*>(
-                        static_cast<uintptr_t>(data_qs[s].peer_cache_gm +
-                                               static_cast<uint64_t>(fm_peer) * sizeof(DispatchTileXRPeerCacheEntry))),
-                    1u, static_cast<uint32_t>(sizeof(DispatchTileXRPeerCacheEntry)),
-                    static_cast<uint32_t>(sizeof(DispatchTileXRPeerCacheEntry)));
-            } else {
-                data_qs[s].load_peer_cache_to_ub(ub_cache_base + s * R, R);
-            }
-        }
-
         // Check host-precomputed static table (already landed in UB during SQ bind!).
+        // When static_peer_cache_ok is true, the <= 8 owned peer_cache entries per SQ are ALREADY
+        // embedded in ub_st->peer_cache — ZERO extra load_peer_cache_to_ub MTE2 and ZERO extra fence!
         wait<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{1u});
         auto* ub_st = ub_at<const Split32TxStaticTable>(kUbS32StaticTableOff);
         const bool static_ok = (ub_st->magic == kSplit32StaticTableMagic &&
                                 ub_st->mode == static_cast<uint32_t>(mode) &&
                                 ub_st->num_ranks == R && ub_st->local_experts == L &&
                                 ub_st->self_rank == r && ub_st->worker_id == local_id);
+        const bool static_peer_cache_ok = static_ok && (ub_st->peer_cache_valid != 0u);
+        auto* ub_cache_base = ub_at<DispatchTileXRPeerCacheEntry>(kUbS32PeerCacheOff);
+        if (!static_peer_cache_ok) {
+            for (uint32_t s = 0u; s < sq_count; ++s) {
+                if (local_id >= 8u && s == 1u) {
+                    const uint32_t fm_peer = (r & ~7u) | (((r & 7u) + 1u + (local_id - 8u)) & 7u);
+                    copy_gm_to_ub(
+                        reinterpret_cast<__ubuf__ uint8_t*>(ub_cache_base + s * R + fm_peer),
+                        reinterpret_cast<__gm__ uint8_t*>(
+                            static_cast<uintptr_t>(data_qs[s].peer_cache_gm +
+                                                   static_cast<uint64_t>(fm_peer) * sizeof(DispatchTileXRPeerCacheEntry))),
+                        1u, static_cast<uint32_t>(sizeof(DispatchTileXRPeerCacheEntry)),
+                        static_cast<uint32_t>(sizeof(DispatchTileXRPeerCacheEntry)));
+                } else {
+                    data_qs[s].load_peer_cache_to_ub(ub_cache_base + s * R, R);
+                }
+            }
+        }
         if (!static_ok) {
             asc_vf_call<vf_split32_tx_init_map<>>(
                 dim3(kDispatchSimtMetaThreads, 1, 1),
@@ -4530,7 +4539,9 @@ struct DeviceIO {
         }
 
         pipe_fence<PIPE_V, PIPE_S>(5u);
-        pipe_fence<PIPE_MTE2, PIPE_V>(5u);
+        if (!static_peer_cache_ok) {
+            pipe_fence<PIPE_MTE2, PIPE_V>(5u);
+        }
         if constexpr (kEnableTrace) {
             trace.end(TraceEvent::kFusedRouteMetaCount, t_scan, run.shape.num_tokens, P, local_id, kTraceSideMeta);
         }
@@ -4578,7 +4589,9 @@ struct DeviceIO {
         auto submit_sq_experts = [&](uint32_t sq_slot, uint32_t ph, uint32_t e_begin, uint32_t e_end) __aicore__ -> bool {
             if (sq_slot >= sq_count) return true;
             DispatchQueue& q = data_qs[sq_slot];
-            auto* ub_cache = ub_cache_base + sq_slot * R;
+            auto* ub_cache = static_peer_cache_ok
+                ? reinterpret_cast<__ubuf__ const DispatchTileXRPeerCacheEntry*>(ub_st->peer_cache[sq_slot])
+                : (ub_cache_base + sq_slot * R);
             const uint64_t act_off = remote_active_off[sq_slot];
 
             uint32_t cur_e = e_begin;
@@ -4666,6 +4679,7 @@ struct DeviceIO {
                             jobs += 1u;
                             rg->job_end = jobs;
                             rg->ready_flags = 0u;
+                            rg->cache_idx = static_peer_cache_ok ? static_cast<uint32_t>(bi.cache_idx) : bi.peer;
                             ++exp_ready_cnt;
                             ++cur_b;
                             cur_row = 0u;
@@ -4704,6 +4718,7 @@ struct DeviceIO {
                             jobs += 2u * data_jobs + 2u;  // ZC-X + ZC-SF + Meta + Ready
                             rg->job_end = jobs;
                             rg->ready_flags = 0u;
+                            rg->cache_idx = static_peer_cache_ok ? static_cast<uint32_t>(bi.cache_idx) : bi.peer;
                             exp_dm_bbs += dm_bb;
                             ++exp_ready_cnt;
                             exp_any_data = true;

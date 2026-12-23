@@ -98,6 +98,7 @@ inline constexpr uint32_t kSplit32TxWorkers = 16u;
 inline constexpr uint32_t kSplit32RxWorkers = 16u;
 inline constexpr uint32_t kSplit32NumSqs = 31u;  // 16 six-port + 8 two-port + 7 fullmesh
 inline constexpr uint32_t kSplit32MaxSqsPerTx = 2u;
+inline constexpr uint32_t kSplit32MaxPeersPerSq = 8u;
 inline constexpr uint32_t kSplit32Ranks = 64u;
 inline constexpr uint32_t kSplit32ReadyStrideBytes = 64u;  // 64 B RX slot stride, 8 B wire payload
 inline constexpr uint32_t kSplit32MaxBuckets = 64u;
@@ -322,9 +323,17 @@ struct alignas(16) Split32BucketInfo {
     uint32_t peer;
     uint32_t e_local;
     uint32_t phase;
-    uint32_t sq_slot;
+    uint16_t sq_slot;
+    uint16_t cache_idx;
 };
 static_assert(sizeof(Split32BucketInfo) == 16u);
+
+// 64 B raw peer cache slot (bit-identical to DispatchTileXRPeerCacheEntry) embedded in
+// Split32TxStaticTable so each TX worker loads ONLY its <= 8 owned peers per SQ (1 KiB vs 8 KiB).
+struct alignas(64) Split32PeerCacheRaw {
+    uint64_t words[8];
+};
+static_assert(sizeof(Split32PeerCacheRaw) == 64u);
 
 inline constexpr uint32_t kSplit32StaticTableMagic = 0x53333254u;  // "S32T"
 
@@ -337,12 +346,14 @@ struct alignas(64) Split32TxStaticTable {
     uint32_t local_experts;
     uint32_t self_rank;
     uint32_t worker_id;
-    uint32_t reserved[10];
+    uint32_t peer_cache_valid;
+    uint32_t reserved[9];
     uint8_t own_map[kSplit32Ranks * kFastWqeMaxLocalExperts];
     Split32BucketInfo bucket_info[kSplit32MaxBuckets];
     uint32_t group_span[2u * kSplit32MaxSqsPerTx * kFastWqeMaxLocalExperts * 2u];
+    Split32PeerCacheRaw peer_cache[kSplit32MaxSqsPerTx][kSplit32MaxPeersPerSq];
 };
-static_assert(sizeof(Split32TxStaticTable) == 2624u);
+static_assert(sizeof(Split32TxStaticTable) == 3648u);
 
 #ifndef __CCE__
 inline void populate_split32_tx_static_tables(
@@ -350,9 +361,11 @@ inline void populate_split32_tx_static_tables(
     SendOrderMode mode,
     uint32_t R,
     uint32_t L,
-    uint32_t self
+    uint32_t self,
+    const void* sq_peer_cache_flat = nullptr
 ) {
     const uint32_t num_phases = (mode == SendOrderMode::kFlat) ? 1u : 2u;
+    const auto* flat_cache = static_cast<const Split32PeerCacheRaw*>(sq_peer_cache_flat);
     for (uint32_t w = 0u; w < kSplit32TxWorkers; ++w) {
         auto& tbl = out_tables[w];
         std::memset(&tbl, 0, sizeof(tbl));
@@ -363,6 +376,9 @@ inline void populate_split32_tx_static_tables(
         tbl.self_rank = self;
         tbl.worker_id = w;
         std::memset(tbl.own_map, 0xff, sizeof(tbl.own_map));
+        uint32_t sq_peer_id[kSplit32MaxSqsPerTx][kSplit32MaxPeersPerSq] = {};
+        uint32_t sq_peer_cnt[kSplit32MaxSqsPerTx] = {0u, 0u};
+        bool cache_ok = (flat_cache != nullptr);
         uint32_t cursor = 0u;
         for (uint32_t ph = 0u; ph < num_phases; ++ph) {
             for (uint32_t sq = 0u; sq < kSplit32MaxSqsPerTx; ++sq) {
@@ -372,9 +388,32 @@ inline void populate_split32_tx_static_tables(
                         if (p == self) continue;
                         const auto tgt = split32_route_target(mode, self, p, el);
                         if (tgt.worker == w && tgt.sq_slot == sq && tgt.phase == ph) {
+                            uint32_t cidx = sq_peer_cnt[sq];
+                            for (uint32_t k = 0u; k < sq_peer_cnt[sq]; ++k) {
+                                if (sq_peer_id[sq][k] == p) {
+                                    cidx = k;
+                                    break;
+                                }
+                            }
+                            if (cidx == sq_peer_cnt[sq]) {
+                                if (cidx < kSplit32MaxPeersPerSq) {
+                                    sq_peer_id[sq][cidx] = p;
+                                    sq_peer_cnt[sq] = cidx + 1u;
+                                    if (flat_cache != nullptr) {
+                                        const uint32_t sq_idx = w * kSplit32MaxSqsPerTx + sq;
+                                        if (sq_idx < kSplit32NumSqs) {
+                                            tbl.peer_cache[sq][cidx] =
+                                                flat_cache[static_cast<size_t>(sq_idx) * kSplit32Ranks + p];
+                                        }
+                                    }
+                                } else {
+                                    cache_ok = false;
+                                }
+                            }
                             if (cursor < kSplit32MaxBuckets) {
                                 tbl.own_map[p * L + el] = static_cast<uint8_t>(cursor);
-                                tbl.bucket_info[cursor] = Split32BucketInfo{p, el, ph, sq};
+                                tbl.bucket_info[cursor] = Split32BucketInfo{
+                                    p, el, ph, static_cast<uint16_t>(sq), static_cast<uint16_t>(cidx)};
                             }
                             ++cursor;
                         }
@@ -385,13 +424,14 @@ inline void populate_split32_tx_static_tables(
                 }
             }
         }
+        tbl.peer_cache_valid = cache_ok ? 1u : 0u;
     }
 }
 #endif
 
 // 64 B WQE range descriptor for Split32 expert-indexed count-in-Ready path.
 struct alignas(64) Split32WqeRange {
-    uint64_t x_dst_rel;       // remote offset from peer_cache[peer].remote_base to first X row
+    uint64_t x_dst_rel;       // remote offset from peer_cache[cache_idx].remote_base to first X row
     uint64_t sf_dst_rel;      // remote offset to first SF row
     uint64_t meta_dst_rel;    // remote offset to first Meta entry
     uint64_t ready_dst_rel;   // remote offset to inbox_ready[e_local, r] (64 B stride)
@@ -407,6 +447,7 @@ struct alignas(64) Split32WqeRange {
     uint32_t job_begin;       // first SIMT job index
     uint32_t job_end;         // exclusive SIMT job index
     uint32_t ready_flags;     // SQE flags on Ready WQE (kOrderedFlags / kOrderedCompletionFlags / 0)
+    uint32_t cache_idx;       // index into compact ub_cache [0..7] (or peer [0..63] on fallback)
 };
 static_assert(sizeof(Split32WqeRange) == 128u);
 DG_DISPATCH_SIMT_CALLEE constexpr uint32_t send_pos_to_expert(uint32_t pos, uint32_t shift, uint32_t L) {
@@ -618,7 +659,8 @@ enum CtrlScalarId : uint32_t {
     kCtrlTotalRoutedBlocks = 5u,
     kCtrlAnyCopyTaskOffered = 6u,
     kCtrlRouteDoneCount = 7u,
-    kNumCtrlScalars = 8u,
+    kCtrlBarrier5DoneCount = 8u,
+    kNumCtrlScalars = 9u,
 };
 
 // -----------------------------------------------------------------------------

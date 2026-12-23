@@ -201,6 +201,8 @@ inline constexpr uint32_t kUbS32ErrOff =
 inline constexpr uint32_t kUbS32RangesOff = ub_align(kUbS32ErrOff + kUbAlignBytes);
 inline constexpr uint32_t kUbS32RoutesOff =
     ub_align(kUbS32RangesOff + kFastWqeMaxRanges * static_cast<uint32_t>(sizeof(Split32WqeRange)));
+static_assert(sizeof(Split32PeerCacheRaw) == sizeof(DispatchTileXRPeerCacheEntry),
+              "Split32PeerCacheRaw must match DispatchTileXRPeerCacheEntry size");
 inline constexpr uint32_t kUbS32TxEnd =
     ub_align(kUbS32RoutesOff + kSplit32MaxBuckets * kSplit32UbRouteCap * static_cast<uint32_t>(sizeof(UbRouteEntry)));
 static_assert(kUbS32TxEnd <= kUbMetaOff, "Split32 TX UB tables overlap kUbMetaOff / CopyTask scratch");
@@ -309,7 +311,7 @@ void vf_build_split32_wqes(
         else if (is_meta) bb = r->bb_begin + 2u * data_bbs;
         else if (is_ready) bb = r->ready_bb;
 
-        auto* peer = cache + r->peer;
+        auto* peer = cache + r->cache_idx;
         const uint32_t rem_rows = (is_data || is_sf) ? (rows - row) : 0u;
         const uint32_t count = (is_data || is_sf)
             ? (rem_rows < kFastWqeRowsPerJob ? rem_rows : kFastWqeRowsPerJob)

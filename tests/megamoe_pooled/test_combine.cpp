@@ -787,11 +787,15 @@ static void test_partition_and_capacity() {
     REQUIRE(c::reduce_workers(16u) == 15u && c::reduce_range(0u, 16u, 1024u).count() == 0u);
     REQUIRE(c::reduce_range(8u, 16u, 1024u).count() == 72u && c::reduce_range(1u, 16u, 1024u).count() == 64u);
     REQUIRE(c::reduce_range(8u, 16u, 1024u).stride == 1u && c::reduce_range(1u, 16u, 1024u).stride == 1u);
-    // On 32-AIV (8 Send + 24 Reduce) BS1024: 9-token head-start yields 35..36
-    // dedicated tokens vs 26 collab tokens (31 active reducers, 9 QPs unchanged).
+    // On 24-AIV (8 Send + 16 Reduce) and 32-AIV (8 Send + 24 Reduce) BS1024:
+    // 4-token head-start yields 45..46 vs 41..42 (24-AIV) and 33..34 vs 29..30
+    // (32-AIV) so dedicated and collaborative reducers finish within <0.5 us.
+    REQUIRE(c::reduce_workers(24u) == 23u && c::reduce_range(0u, 24u, 1024u).count() == 0u);
+    REQUIRE(c::reduce_range(8u, 24u, 1024u).count() == 46u && c::reduce_range(23u, 24u, 1024u).count() == 45u);
+    REQUIRE(c::reduce_range(1u, 24u, 1024u).count() == 42u && c::reduce_range(7u, 24u, 1024u).count() == 41u);
     REQUIRE(c::reduce_workers(32u) == 31u && c::reduce_range(0u, 32u, 1024u).count() == 0u);
-    REQUIRE(c::reduce_range(8u, 32u, 1024u).count() == 36u && c::reduce_range(31u, 32u, 1024u).count() == 35u);
-    REQUIRE(c::reduce_range(1u, 32u, 1024u).count() == 26u && c::reduce_range(7u, 32u, 1024u).count() == 26u);
+    REQUIRE(c::reduce_range(8u, 32u, 1024u).count() == 34u && c::reduce_range(31u, 32u, 1024u).count() == 33u);
+    REQUIRE(c::reduce_range(1u, 32u, 1024u).count() == 30u && c::reduce_range(7u, 32u, 1024u).count() == 29u);
     ShapeConfig s{1, 0, 1, 2, 1, 1, 32, 5120, 2304, 1, 0};
     const auto ub = c::ub_plan(s, true, true);
     REQUIRE(ub.ok && ub.q < s.hidden && ub.used <= deep_gemm::UBSizeBytes);

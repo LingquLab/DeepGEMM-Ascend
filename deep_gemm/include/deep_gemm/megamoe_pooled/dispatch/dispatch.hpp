@@ -4422,7 +4422,7 @@ struct DeviceIO {
                 ub_idx, weights_gm,
                 ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<UbRouteEntry>(kUbS32RoutesOff),
                 ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff),
-                routes, pos, cnt, P, shape.num_experts, l.src_slot_cap);
+                routes, pos, cnt, P, shape.num_experts, l.src_slot_cap, 0u, 0u, 0u);
         }
     }
 

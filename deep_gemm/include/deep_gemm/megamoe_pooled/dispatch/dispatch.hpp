@@ -5054,11 +5054,11 @@ struct DeviceIO {
 
                 for (uint32_t t = 0u; t < simd_nt; ++t) {
                     const uint32_t cnt = cnts[t];
-                    const Split32BucketInfo bi = ub_info[simd_b0 + t];
-                    auto* peer = ub_cache + bi.cache_idx;
-                    const uint64_t flat_row0 = (static_cast<uint64_t>(bi.e_local) * R + r) * cap_per_exp;
+                    auto* bi = ub_info + (simd_b0 + t);
+                    auto* peer = ub_cache + bi->cache_idx;
+                    const uint64_t flat_row0 = (static_cast<uint64_t>(bi->e_local) * R + r) * cap_per_exp;
                     ready_dsts[t] = peer->remote_base + act_off + l.inbox_chunk_ready_off +
-                                    (static_cast<uint64_t>(bi.e_local) * R + r) * kSplit32ReadyStrideBytes;
+                                    (static_cast<uint64_t>(bi->e_local) * R + r) * kSplit32ReadyStrideBytes;
                     ready_addrs[t] = ready_val_slot_addr(l, local_id, ready_seq++);
                     DeviceMemOps::store64(
                         reinterpret_cast<__gm__ uint64_t*>(static_cast<uintptr_t>(ready_addrs[t])),
@@ -5068,7 +5068,7 @@ struct DeviceIO {
                     const auto* li_arr = out_li_base + t * kSimdLiSliceElems;
                     auto* meta_ub = ub_meta_stage + t * 128u;
                     meta_gm_dsts[t] = meta_src_base +
-                                      (static_cast<uint64_t>(bi.peer) * L + bi.e_local) * cap_per_exp * sizeof(uint64_t);
+                                      (static_cast<uint64_t>(bi->peer) * L + bi->e_local) * cap_per_exp * sizeof(uint64_t);
 
                     const uint32_t data_bbs = fast_wqe_data_bbs(cnt);
                     const uint32_t x_bb0 = bb_cur;
@@ -5109,8 +5109,8 @@ struct DeviceIO {
 
                 // Ready-Tail WQEs with SO|FENCE on first/last and COMPLETION on final BB.
                 for (uint32_t t = 0u; t < simd_nt; ++t) {
-                    const Split32BucketInfo bi = ub_info[simd_b0 + t];
-                    auto* peer = ub_cache + bi.cache_idx;
+                    auto* bi = ub_info + (simd_b0 + t);
+                    auto* peer = ub_cache + bi->cache_idx;
                     uint64_t fl = 0ull;
                     if (exp_any_data && (t == 0u || t + 1u == simd_nt)) fl |= DispatchQueue::kOrderedFlags;
                     if (t + 1u == simd_nt) fl |= TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION;

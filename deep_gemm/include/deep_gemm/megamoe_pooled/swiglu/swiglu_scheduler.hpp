@@ -256,6 +256,19 @@ __aicore__ inline bool run_swiglu_pool_impl(
         }
     };
 
+    auto flush_engine_pending = [&]() __aicore__ {
+        if constexpr (requires { compute_slice.flush_pending(); }) {
+            compute_slice.flush_pending();
+        }
+    };
+    auto finalize_engine = [&]() __aicore__ {
+        if constexpr (requires { compute_slice.finalize(); }) {
+            compute_slice.finalize();
+        } else {
+            flush_engine_pending();
+        }
+    };
+
     auto* const d_end_sig = signal_ptr(run.workspace_base, run.regions.d_end, 0u);
     auto* const nblocks_sig = signal_ptr(run.workspace_base, run.regions.nblocks, 0u);
     auto* const local_stop_sig = signal_ptr(run.workspace_base, run.regions.local_stop, 0u);
@@ -264,10 +277,12 @@ __aicore__ inline bool run_swiglu_pool_impl(
         // Fast single-word stop check every iteration; full Abort[5]+PeerAbort[R] scan only when
         // idling or periodically (prevents 70-read EP64 polling overhead on the active hot path).
         if (MemOps::load32(local_stop_sig) == ep) {
+            finalize_engine();
             return false;
         }
         if ((idle_spins != 0u && ((idle_spins & 15u) == 1u)) || ((outer_iters & 31u) == 31u)) {
             if (any_abort_active<MemOps>(run)) {
+                finalize_engine();
                 return false;
             }
         }
@@ -283,6 +298,7 @@ __aicore__ inline bool run_swiglu_pool_impl(
         }
 
         if (dend_seen && k_head >= group_nblocks) {
+            finalize_engine();
             flush_wait();
             break;
         }
@@ -317,6 +333,7 @@ __aicore__ inline bool run_swiglu_pool_impl(
             if (obs_g == g) {
                 plan_k_list[ready_plan_cnt++] = k;
             } else if (obs_g > g) {
+                finalize_engine();
                 publish_pool_error_and_abort<MemOps>(
                     run, PoolId::kS, ErrorCode::kGenerationError,
                     ObjectKind::kLogicalBlock, b, g, obs_g);
@@ -342,6 +359,7 @@ __aicore__ inline bool run_swiglu_pool_impl(
                     if (obs_g == g) {
                         plan_k_list[ready_plan_cnt++] = k;
                     } else if (obs_g > g) {
+                        finalize_engine();
                         publish_pool_error_and_abort<MemOps>(
                             run, PoolId::kS, ErrorCode::kGenerationError,
                             ObjectKind::kLogicalBlock, b, g, obs_g);
@@ -380,6 +398,7 @@ __aicore__ inline bool run_swiglu_pool_impl(
                 const bool bad_valid = (blk_valid == 0u || blk_valid > kBlockM);
 
                 if (bad_epoch || bad_b || bad_kind || bad_valid) {
+                    finalize_engine();
                     const uint32_t exp_val = bad_epoch ? ep : (bad_b ? b : (bad_valid ? kBlockM : 0u));
                     const uint32_t obs_val = bad_epoch ? blk_epoch : (bad_b ? blk_b : (bad_valid ? blk_valid : blk_kind));
                     publish_pool_error_and_abort<MemOps>(
@@ -431,6 +450,7 @@ __aicore__ inline bool run_swiglu_pool_impl(
                 if (obs_gu == e.g) {
                     ready_mask |= bit;
                 } else if (obs_gu > e.g) {
+                    finalize_engine();
                     publish_pool_error_and_abort<MemOps>(
                         run, PoolId::kS, ErrorCode::kGenerationError,
                         ObjectKind::kLogicalBlock, e.b, e.g, obs_gu);
@@ -448,6 +468,7 @@ __aicore__ inline bool run_swiglu_pool_impl(
         if (ready_cnt != 0u) {
             flush_wait();
             MemOps::barrier_ddr();
+            uint32_t batch_slices = 0u;
             for (uint32_t ri = 0u; ri < ready_cnt; ++ri) {
                 WindowEntry& e = win[ready_slots[ri]];
                 uint64_t rm = ready_masks[ri];
@@ -460,12 +481,16 @@ __aicore__ inline bool run_swiglu_pool_impl(
                                   static_cast<uint32_t>(e.valid), a);
                     e.remaining_mask &= ~bit;
                     made_progress = true;
+                    ++batch_slices;
 
-                    if (MemOps::load32(local_stop_sig) == ep) {
+                    if ((batch_slices & 3u) == 0u && MemOps::load32(local_stop_sig) == ep) {
+                        finalize_engine();
                         return false;
                     }
                 }
             }
+        } else {
+            flush_engine_pending();
         }
 
         // 3. Advance window head past contiguous completed blocks owned by this group.

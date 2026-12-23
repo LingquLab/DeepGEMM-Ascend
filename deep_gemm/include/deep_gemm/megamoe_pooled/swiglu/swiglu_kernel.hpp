@@ -90,15 +90,19 @@ __aicore__ inline bfloat16_t u16_bits_to_bf16(uint16_t bits) {
 
 // Cross-row software-pipelined V0 SwiGLU + MXFP8 quantization VF (bit-exact with vf_swiglu_quant).
 // Key Ascend A5 (dav-3510) microarchitectural optimizations:
-//   1. Cross-row pipelining: overlaps Row m SwiGLU (VEXPDIF / VDIV on SFU) with Row m-1
-//      quantization (VCMAX / VDUP / VCVTFF / VSTI / VSTS) to hide ~15-cycle SFU & ~8-cycle VDUP latency.
-//   2. BF16 pre-widen clamp (when activation_clamp is exact in BF16, i.e. low 16 bits == 0, e.g. 7.0f):
+//   1. Quartet-interleaved row layout via asc_loadalign_deintlv + asc_bfloat162float/_v2:
+//      lane k of vector q in {0..3} holds column 4*k + q, so each 8-lane datablock spans
+//      exactly one 32-element MXFP8 group across all 4 vectors.
+//   2. Single-instruction datablock group-max + 8-way vectorized UE8M0 scale math:
+//      replaces 8x single-lane VCMAX + 32x scalar-lane scale ops + 8x VDUP/VDUP_MERGE +
+//      8x 1-byte VSTS with 1x asc_reduce_max_datablock + 5x vector ops + 1x asc_gather +
+//      2x asc_pack_to_low + 1x 4-lane asc_scatter (~62% fewer quant vector ops).
+//   3. 4-way FP8 conversion + single 256 B full-vector X2 store:
+//      asc_float2e4m3_rn_sat{,_v2,_v3,_v4} + tree asc_or + 1x asc_storealign (replaces 4x pack_quarter).
+//   4. Cross-row pipelining: overlaps Row m SwiGLU (VEXPDIF / VDIV on SFU) with Row m-1
+//      quantization to hide ~15-cycle SFU latency while staying <= 24 vector registers (zero spill).
+//   5. BF16 pre-widen clamp (when activation_clamp is exact in BF16, e.g. 7.0f):
 //      cuts 12 FP32 clamps to 6 BF16 clamps.
-//   3. Zero-gather / zero-VINTLV SF2 packing: computes 3-op exponent scale on lane 0 of r_lo / r_hi
-//      before VDUP+VDUP_MERGE (eliminating VSEL, slow VSELR gather, VDUP_HIGHEST, and VINTLV.b8),
-//      then writes lo/hi UE8M0 bytes directly via fast 1-byte asc_storealign_1st (VSTS).
-//   4. Collapsed 4-op scale exponent math: combines (+0x001fffff) and (-0x04000000) into (+0xfc1fffff)
-//      before masking 0x7f800000 (bit-exact for all finite/inf inputs).
 template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M, bool kExactBf16Clamp = true>
 __simd_vf__ inline void vf_swiglu_quant_pipelined(
     __ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,
@@ -107,218 +111,260 @@ __simd_vf__ inline void vf_swiglu_quant_pipelined(
     bfloat16_t clamp_pos_bf16, bfloat16_t clamp_neg_bf16
 ) {
     if (valid_m == 0u) return;
-    constexpr uint32_t kNumPairsPerRow = (kBlockN / 2u) / kMxSfDivisor;  // 4
-    constexpr uint32_t kNumChannelsPerLoad = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);  // 128
-    static_assert(kBlockN == 512u && kNumPairsPerRow == 4u && kNumChannelsPerLoad == 128u);
+    constexpr uint32_t kNumQuartets = 4u;
+    static_assert(kBlockN == 512u && kMxSfDivisor == 64u);
 
-    const vector_bool bf16_mask = asc_create_mask_b16(PAT_ALL);
-    const vector_bool group_mask_b32 = asc_create_mask_b32(PAT_VL32);
-    const vector_bool pair_mask_b32 = asc_create_mask_b32(PAT_VL64);
-    const auto high_group_mask_b32 = asc_not(group_mask_b32, pair_mask_b32);
-    vector_bfloat16_t zero_bf16;
-    asc_duplicate_scalar(zero_bf16, 0);
+    const vector_bool mask_b8 = asc_create_mask_b8(PAT_ALL);
+    const vector_bool mask_b16 = asc_create_mask_b16(PAT_ALL);
+    const vector_bool mask_b32 = asc_create_mask_b32(PAT_ALL);
+    const vector_bool sf_store_mask = asc_create_mask_b16(PAT_VL4);
+
+    vector_float zero_f;
+    asc_duplicate_scalar(zero_f, 0.0f);
     vector_uint32_t exponent_mask, inv_scale_bias;
     asc_duplicate_scalar(exponent_mask, 0x7f800000u);
     asc_duplicate_scalar(inv_scale_bias, 0x7f000000u);  // (2 * 127) << 23
 
-    auto* const out_base = reinterpret_cast<__ubuf__ uint8_t*>(output);
-    auto* const out_sf_u8 = reinterpret_cast<__ubuf__ uint8_t*>(output_sf);
+    // group_idx[k] = k >> 3 maps each lane k in [0, 64) to its MX32 group g in [0, 8).
+    vector_int32_t arange_i32;
+    asc_arange(arange_i32, 0);
+    vector_uint32_t group_idx;
+    asc_shiftright_scalar(group_idx, reinterpret_cast<vector_uint32_t&>(arange_i32), 3, mask_b32);
 
-    // Prologue: compute Row 0 SwiGLU into prev[0..3]
-    vector_float prev[kNumPairsPerRow];
+    // sf_store_idx[p] = p * STORE_BLOCK_M for p in [0, 4) (uint16 element offsets into ub_sf).
+    vector_int16_t arange_i16;
+    asc_arange(arange_i16, static_cast<int16_t>(0));
+    vector_uint16_t sf_store_idx;
+    asc_mul_scalar(sf_store_idx, reinterpret_cast<vector_uint16_t&>(arange_i16),
+                   static_cast<uint16_t>(STORE_BLOCK_M), mask_b16);
+
+    auto* const out_base = reinterpret_cast<__ubuf__ uint8_t*>(output);
+    auto* const out_sf_u16 = reinterpret_cast<__ubuf__ uint16_t*>(output_sf);
+
+    // Prologue: compute Row 0 SwiGLU into prev[0..3] (quartet layout: prev[q][k] = col 4*k + q).
+    vector_float prev[kNumQuartets];
     {
-        auto gate_ptr = input;
-        auto up_ptr = gate_ptr + (kBlockN / 2u);
+        auto* const gate_ptr = input;
+        auto* const up_ptr = gate_ptr + (kBlockN / 2u);
         vector_float rw;
         if constexpr (kApplyRouteWeight) {
             asc_loadalign_brc_postupdate(rw, route_weights, 1);
         }
-        vector_float gate[kNumPairsPerRow], up[kNumPairsPerRow];
-        #pragma unroll
-        for (uint32_t f = 0u; f < 2u; ++f) {
-            const uint32_t pi = f * 2u;
-            vector_bfloat16_t gb, ub;
-            asc_loadalign_postupdate(gb, gate_ptr, kNumChannelsPerLoad);
-            asc_loadalign_postupdate(ub, up_ptr, kNumChannelsPerLoad);
-            if constexpr (kExactBf16Clamp) {
-                gb = asc_min_scalar(gb, clamp_pos_bf16, bf16_mask);
-                ub = asc_min_scalar(ub, clamp_pos_bf16, bf16_mask);
-                ub = asc_max_scalar(ub, clamp_neg_bf16, bf16_mask);
-            }
-            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(gate[pi]),
-                      reinterpret_cast<vector_bfloat16_t&>(gate[pi + 1u]), zero_bf16, gb);
-            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(up[pi]),
-                      reinterpret_cast<vector_bfloat16_t&>(up[pi + 1u]), zero_bf16, ub);
+        vector_bfloat16_t g_even, g_odd, u_even, u_odd;
+        asc_loadalign_deintlv(g_even, g_odd, gate_ptr);
+        asc_loadalign_deintlv(u_even, u_odd, up_ptr);
+        if constexpr (kExactBf16Clamp) {
+            g_even = asc_min_scalar(g_even, clamp_pos_bf16, mask_b16);
+            g_odd  = asc_min_scalar(g_odd,  clamp_pos_bf16, mask_b16);
+            u_even = asc_min_scalar(u_even, clamp_pos_bf16, mask_b16);
+            u_odd  = asc_min_scalar(u_odd,  clamp_pos_bf16, mask_b16);
+            u_even = asc_max_scalar(u_even, clamp_neg_bf16, mask_b16);
+            u_odd  = asc_max_scalar(u_odd,  clamp_neg_bf16, mask_b16);
         }
+        vector_float gate[kNumQuartets], up[kNumQuartets];
+        asc_bfloat162float(gate[0], g_even, mask_b16);
+        asc_bfloat162float(gate[1], g_odd,  mask_b16);
+        asc_bfloat162float_v2(gate[2], g_even, mask_b16);
+        asc_bfloat162float_v2(gate[3], g_odd,  mask_b16);
+        asc_bfloat162float(up[0], u_even, mask_b16);
+        asc_bfloat162float(up[1], u_odd,  mask_b16);
+        asc_bfloat162float_v2(up[2], u_even, mask_b16);
+        asc_bfloat162float_v2(up[3], u_odd,  mask_b16);
         if constexpr (!kExactBf16Clamp) {
             #pragma unroll
-            for (uint32_t p = 0u; p < kNumPairsPerRow; ++p) {
-                asc_min_scalar(gate[p], gate[p], activation_clamp, pair_mask_b32);
-                asc_min_scalar(up[p], up[p], activation_clamp, pair_mask_b32);
-                asc_max_scalar(up[p], up[p], -activation_clamp, pair_mask_b32);
+            for (uint32_t q = 0u; q < kNumQuartets; ++q) {
+                asc_min_scalar(gate[q], gate[q], activation_clamp, mask_b32);
+                asc_min_scalar(up[q], up[q], activation_clamp, mask_b32);
+                asc_max_scalar(up[q], up[q], -activation_clamp, mask_b32);
             }
         }
         #pragma unroll
-        for (uint32_t p = 0u; p < kNumPairsPerRow; ++p) {
-            asc_exp_sub(prev[p], reinterpret_cast<vector_float&>(zero_bf16), gate[p], pair_mask_b32);
+        for (uint32_t q = 0u; q < kNumQuartets; ++q) {
+            asc_exp_sub(prev[q], zero_f, gate[q], mask_b32);
         }
         #pragma unroll
-        for (uint32_t p = 0u; p < kNumPairsPerRow; ++p) {
-            asc_add_scalar(prev[p], prev[p], 1.0f, pair_mask_b32);
+        for (uint32_t q = 0u; q < kNumQuartets; ++q) {
+            asc_add_scalar(prev[q], prev[q], 1.0f, mask_b32);
         }
         #pragma unroll
-        for (uint32_t p = 0u; p < kNumPairsPerRow; ++p) {
-            asc_div(prev[p], gate[p], prev[p], pair_mask_b32);
+        for (uint32_t q = 0u; q < kNumQuartets; ++q) {
+            asc_div(prev[q], gate[q], prev[q], mask_b32);
         }
         #pragma unroll
-        for (uint32_t p = 0u; p < kNumPairsPerRow; ++p) {
-            asc_mul(prev[p], prev[p], up[p], pair_mask_b32);
+        for (uint32_t q = 0u; q < kNumQuartets; ++q) {
+            asc_mul(prev[q], prev[q], up[q], mask_b32);
         }
         if constexpr (kApplyRouteWeight) {
             #pragma unroll
-            for (uint32_t p = 0u; p < kNumPairsPerRow; ++p) {
-                asc_mul(prev[p], prev[p], rw, pair_mask_b32);
+            for (uint32_t q = 0u; q < kNumQuartets; ++q) {
+                asc_mul(prev[q], prev[q], rw, mask_b32);
             }
         }
     }
 
-    // Steady state: fine-grained per-pair interleave of Row m SwiGLU with Row (m - 1) quantization.
+    // Steady state: overlap Row m SwiGLU (VEXPDIF / VDIV) with Row (m - 1) quartet MXFP8 quant.
     for (uint32_t m = 1u; m < valid_m; ++m) {
         const uint32_t pm = m - 1u;
-        auto gate_ptr = input + m * kBlockN;
-        auto up_ptr = gate_ptr + (kBlockN / 2u);
+        auto* const gate_ptr = input + m * kBlockN;
+        auto* const up_ptr = gate_ptr + (kBlockN / 2u);
         auto* const out_row = out_base + pm * (kBlockN / 2u);
         vector_float rw;
         if constexpr (kApplyRouteWeight) {
             asc_loadalign_brc_postupdate(rw, route_weights, 1);
         }
 
-        vector_float gate[kNumPairsPerRow], up[kNumPairsPerRow], cur[kNumPairsPerRow];
-        vector_uint32_t r_lo[kNumPairsPerRow], r_hi[kNumPairsPerRow];
+        vector_bfloat16_t g_even, g_odd, u_even, u_odd;
+        vector_float gate[kNumQuartets], up[kNumQuartets], cur[kNumQuartets];
+        vector_uint32_t a0, a1, a2, a3, sf_exp;
+        vector_float sf_inv;
 
-        // Phase 1: Row m Load/Clamp/Widen + VEXPDIF interleaved with Row m-1 VABS + VCMAX.
-        #pragma unroll
-        for (uint32_t f = 0u; f < 2u; ++f) {
-            const uint32_t pi = f * 2u;
-            vector_bfloat16_t gb, ub;
-            asc_loadalign_postupdate(gb, gate_ptr, kNumChannelsPerLoad);
-            asc_loadalign_postupdate(ub, up_ptr, kNumChannelsPerLoad);
-            asc_abs(reinterpret_cast<vector_float&>(r_lo[pi]), prev[pi], pair_mask_b32);
-            asc_abs(reinterpret_cast<vector_float&>(r_lo[pi + 1u]), prev[pi + 1u], pair_mask_b32);
-            if constexpr (kExactBf16Clamp) {
-                gb = asc_min_scalar(gb, clamp_pos_bf16, bf16_mask);
-                ub = asc_min_scalar(ub, clamp_pos_bf16, bf16_mask);
-                ub = asc_max_scalar(ub, clamp_neg_bf16, bf16_mask);
+        // Phase 1: Load Row m gate/up + widen gate + launch VEXPDIF early,
+        //          interleaved with Row m-1 VABS + 4-way max + VCGMAX.
+        asc_loadalign_deintlv(g_even, g_odd, gate_ptr);
+        asc_loadalign_deintlv(u_even, u_odd, up_ptr);
+        asc_abs(reinterpret_cast<vector_float&>(a0), prev[0], mask_b32);
+        asc_abs(reinterpret_cast<vector_float&>(a1), prev[1], mask_b32);
+        asc_abs(reinterpret_cast<vector_float&>(a2), prev[2], mask_b32);
+        asc_abs(reinterpret_cast<vector_float&>(a3), prev[3], mask_b32);
+        if constexpr (kExactBf16Clamp) {
+            g_even = asc_min_scalar(g_even, clamp_pos_bf16, mask_b16);
+            g_odd  = asc_min_scalar(g_odd,  clamp_pos_bf16, mask_b16);
+        }
+        asc_max(a0, a0, a1, mask_b32);
+        asc_max(a2, a2, a3, mask_b32);
+        asc_bfloat162float(gate[0], g_even, mask_b16);
+        asc_bfloat162float(gate[1], g_odd,  mask_b16);
+        asc_bfloat162float_v2(gate[2], g_even, mask_b16);
+        asc_bfloat162float_v2(gate[3], g_odd,  mask_b16);
+        asc_max(a0, a0, a2, mask_b32);
+        if constexpr (!kExactBf16Clamp) {
+            #pragma unroll
+            for (uint32_t q = 0u; q < kNumQuartets; ++q) {
+                asc_min_scalar(gate[q], gate[q], activation_clamp, mask_b32);
             }
-            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(gate[pi]),
-                      reinterpret_cast<vector_bfloat16_t&>(gate[pi + 1u]), zero_bf16, gb);
-            asc_reduce_max(r_hi[pi], r_lo[pi], high_group_mask_b32);
-            asc_reduce_max(r_lo[pi], r_lo[pi], group_mask_b32);
-            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(up[pi]),
-                      reinterpret_cast<vector_bfloat16_t&>(up[pi + 1u]), zero_bf16, ub);
-            asc_reduce_max(r_hi[pi + 1u], r_lo[pi + 1u], high_group_mask_b32);
-            asc_reduce_max(r_lo[pi + 1u], r_lo[pi + 1u], group_mask_b32);
-            if constexpr (!kExactBf16Clamp) {
-                asc_min_scalar(gate[pi], gate[pi], activation_clamp, pair_mask_b32);
-                asc_min_scalar(gate[pi + 1u], gate[pi + 1u], activation_clamp, pair_mask_b32);
-                asc_min_scalar(up[pi], up[pi], activation_clamp, pair_mask_b32);
-                asc_max_scalar(up[pi], up[pi], -activation_clamp, pair_mask_b32);
-                asc_min_scalar(up[pi + 1u], up[pi + 1u], activation_clamp, pair_mask_b32);
-                asc_max_scalar(up[pi + 1u], up[pi + 1u], -activation_clamp, pair_mask_b32);
+        }
+        #pragma unroll
+        for (uint32_t q = 0u; q < kNumQuartets; ++q) {
+            asc_exp_sub(cur[q], zero_f, gate[q], mask_b32);
+        }
+        asc_reduce_max_datablock(sf_exp, a0, mask_b32);
+
+        // Phase 2 (VEXPDIF shadow): Row m up clamp/widen + Row m-1 8-group scale math & SF2 scatter.
+        if constexpr (kExactBf16Clamp) {
+            u_even = asc_min_scalar(u_even, clamp_pos_bf16, mask_b16);
+            u_odd  = asc_min_scalar(u_odd,  clamp_pos_bf16, mask_b16);
+            u_even = asc_max_scalar(u_even, clamp_neg_bf16, mask_b16);
+            u_odd  = asc_max_scalar(u_odd,  clamp_neg_bf16, mask_b16);
+        }
+        asc_max_scalar(sf_exp, sf_exp, 0x38d1b717u, mask_b32);
+        asc_bfloat162float(up[0], u_even, mask_b16);
+        asc_bfloat162float(up[1], u_odd,  mask_b16);
+        asc_add_scalar(sf_exp, sf_exp, 0xfc1fffffu, mask_b32);
+        asc_bfloat162float_v2(up[2], u_even, mask_b16);
+        asc_bfloat162float_v2(up[3], u_odd,  mask_b16);
+        asc_and(sf_exp, sf_exp, exponent_mask, mask_b32);
+        if constexpr (!kExactBf16Clamp) {
+            #pragma unroll
+            for (uint32_t q = 0u; q < kNumQuartets; ++q) {
+                asc_min_scalar(up[q], up[q], activation_clamp, mask_b32);
+                asc_max_scalar(up[q], up[q], -activation_clamp, mask_b32);
             }
-            asc_exp_sub(cur[pi], reinterpret_cast<vector_float&>(zero_bf16), gate[pi], pair_mask_b32);
-            asc_exp_sub(cur[pi + 1u], reinterpret_cast<vector_float&>(zero_bf16), gate[pi + 1u], pair_mask_b32);
         }
+        asc_sub(reinterpret_cast<vector_uint32_t&>(sf_inv), inv_scale_bias, sf_exp, mask_b32);
+        asc_shiftright_scalar(sf_exp, sf_exp, 23, mask_b32);
+        #pragma unroll
+        for (uint32_t q = 0u; q < kNumQuartets; ++q) {
+            asc_add_scalar(cur[q], cur[q], 1.0f, mask_b32);
+        }
+        asc_gather(reinterpret_cast<vector_uint32_t&>(sf_inv),
+                   reinterpret_cast<vector_uint32_t&>(sf_inv), group_idx);
+        vector_uint16_t sf_u16;
+        vector_uint8_t sf_bytes;
+        asc_pack_to_low(sf_u16, sf_exp);
+        asc_pack_to_low(sf_bytes, sf_u16);
+        asc_scatter(out_sf_u16 + pm, reinterpret_cast<vector_uint16_t&>(sf_bytes),
+                    sf_store_idx, sf_store_mask);
 
-        // Phase 2: Row m-1 collapsed scale exponent math in VEXPDIF shadow + Row m VADDS.
+        // Phase 3 (VDIV shadow): launch Row m VDIV early, then Row m-1 scale + FP8 convert + 256 B store.
         #pragma unroll
-        for (uint32_t p = 0u; p < kNumPairsPerRow; ++p) {
-            asc_max_scalar(r_lo[p], r_lo[p], 0x38d1b717u, pair_mask_b32);
-            asc_max_scalar(r_hi[p], r_hi[p], 0x38d1b717u, pair_mask_b32);
+        for (uint32_t q = 0u; q < kNumQuartets; ++q) {
+            asc_div(cur[q], gate[q], cur[q], mask_b32);
         }
         #pragma unroll
-        for (uint32_t p = 0u; p < kNumPairsPerRow; ++p) {
-            asc_add_scalar(r_lo[p], r_lo[p], 0xfc1fffffu, pair_mask_b32);
-            asc_add_scalar(r_hi[p], r_hi[p], 0xfc1fffffu, pair_mask_b32);
+        for (uint32_t q = 0u; q < kNumQuartets; ++q) {
+            asc_mul(prev[q], prev[q], sf_inv, mask_b32);
         }
-        #pragma unroll
-        for (uint32_t p = 0u; p < kNumPairsPerRow; ++p) {
-            asc_add_scalar(cur[p], cur[p], 1.0f, pair_mask_b32);
-            asc_and(r_lo[p], r_lo[p], exponent_mask, pair_mask_b32);
-            asc_and(r_hi[p], r_hi[p], exponent_mask, pair_mask_b32);
-        }
+        vector_fp8_e4m3fn_t fp8[kNumQuartets];
+        asc_float2e4m3_rn_sat(fp8[0], prev[0], mask_b8);
+        asc_float2e4m3_rn_sat_v2(fp8[1], prev[1], mask_b8);
+        asc_float2e4m3_rn_sat_v3(fp8[2], prev[2], mask_b8);
+        asc_float2e4m3_rn_sat_v4(fp8[3], prev[3], mask_b8);
+        vector_uint8_t packed01, packed23, packed;
+        asc_or(packed01, reinterpret_cast<vector_uint8_t&>(fp8[0]),
+               reinterpret_cast<vector_uint8_t&>(fp8[1]), mask_b8);
+        asc_or(packed23, reinterpret_cast<vector_uint8_t&>(fp8[2]),
+               reinterpret_cast<vector_uint8_t&>(fp8[3]), mask_b8);
+        asc_or(packed, packed01, packed23, mask_b8);
+        asc_storealign(out_row, packed, mask_b8);
 
-        // Phase 3: Row m VDIV interleaved with Row m-1 VDUP/VDUP_MERGE + direct u8 SF2 VSTS.
-        auto& sc = reinterpret_cast<vector_uint32_t(&)[kNumPairsPerRow]>(gate);
+        // Phase 4: finish Row m VMUL(up) / VMUL(rw) into prev[0..3].
         #pragma unroll
-        for (uint32_t p = 0u; p < kNumPairsPerRow; ++p) {
-            asc_div(cur[p], gate[p], cur[p], pair_mask_b32);
-            asc_duplicate(sc[p], r_lo[p], group_mask_b32);
-            asc_shiftright_scalar(r_lo[p], r_lo[p], 23, pair_mask_b32);
+        for (uint32_t q = 0u; q < kNumQuartets; ++q) {
+            asc_mul(cur[q], cur[q], up[q], mask_b32);
         }
         #pragma unroll
-        for (uint32_t p = 0u; p < kNumPairsPerRow; ++p) {
-            asc_duplicate_merge(sc[p], r_hi[p], high_group_mask_b32);
-            asc_shiftright_scalar(r_hi[p], r_hi[p], 23, pair_mask_b32);
-            asc_storealign_1st(out_sf_u8 + p * (2u * STORE_BLOCK_M),
-                               reinterpret_cast<vector_uint8_t&>(r_lo[p]), 2u * pm);
-        }
-        #pragma unroll
-        for (uint32_t p = 0u; p < kNumPairsPerRow; ++p) {
-            asc_sub(sc[p], inv_scale_bias, sc[p], pair_mask_b32);
-            asc_storealign_1st(out_sf_u8 + p * (2u * STORE_BLOCK_M),
-                               reinterpret_cast<vector_uint8_t&>(r_hi[p]), 2u * pm + 1u);
-        }
-
-        // Phase 4: Row m VMUL(up)/VMUL(rw) interleaved with Row m-1 scale-mul + FP8 convert + X2 store.
-        #pragma unroll
-        for (uint32_t p = 0u; p < kNumPairsPerRow; ++p) {
-            asc_mul(cur[p], cur[p], up[p], pair_mask_b32);
-            asc_mul(prev[p], prev[p], reinterpret_cast<vector_float&>(sc[p]), pair_mask_b32);
-        }
-        #pragma unroll
-        for (uint32_t p = 0u; p < kNumPairsPerRow; ++p) {
-            vector_fp8_e4m3fn_t vfp8;
-            asc_float2e4m3_rn_sat(vfp8, prev[p], pair_mask_b32, ASC_DISPERSE_FIRST_QUARTER);
-            asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(out_row + p * kMxSfDivisor),
-                                        reinterpret_cast<vector_uint32_t&>(vfp8), pair_mask_b32);
+        for (uint32_t q = 0u; q < kNumQuartets; ++q) {
             if constexpr (kApplyRouteWeight) {
-                asc_mul(prev[p], cur[p], rw, pair_mask_b32);
+                asc_mul(prev[q], cur[q], rw, mask_b32);
             } else {
-                prev[p] = cur[p];
+                prev[q] = cur[q];
             }
         }
     }
 
     // Epilogue: quantize final row (valid_m - 1).
-    const uint32_t last = valid_m - 1u;
-    auto* const out_last = out_base + last * (kBlockN / 2u);
-    #pragma unroll
-    for (uint32_t p = 0u; p < kNumPairsPerRow; ++p) {
-        vector_uint32_t r_lo, r_hi, sc;
-        asc_abs(reinterpret_cast<vector_float&>(r_lo), prev[p], pair_mask_b32);
-        asc_reduce_max(r_hi, r_lo, high_group_mask_b32);
-        asc_reduce_max(r_lo, r_lo, group_mask_b32);
-        asc_max_scalar(r_lo, r_lo, 0x38d1b717u, pair_mask_b32);
-        asc_max_scalar(r_hi, r_hi, 0x38d1b717u, pair_mask_b32);
-        asc_add_scalar(r_lo, r_lo, 0xfc1fffffu, pair_mask_b32);
-        asc_add_scalar(r_hi, r_hi, 0xfc1fffffu, pair_mask_b32);
-        asc_and(r_lo, r_lo, exponent_mask, pair_mask_b32);
-        asc_and(r_hi, r_hi, exponent_mask, pair_mask_b32);
-        asc_duplicate(sc, r_lo, group_mask_b32);
-        asc_duplicate_merge(sc, r_hi, high_group_mask_b32);
-        asc_shiftright_scalar(r_lo, r_lo, 23, pair_mask_b32);
-        asc_shiftright_scalar(r_hi, r_hi, 23, pair_mask_b32);
-        asc_storealign_1st(out_sf_u8 + p * (2u * STORE_BLOCK_M),
-                           reinterpret_cast<vector_uint8_t&>(r_lo), 2u * last);
-        asc_storealign_1st(out_sf_u8 + p * (2u * STORE_BLOCK_M),
-                           reinterpret_cast<vector_uint8_t&>(r_hi), 2u * last + 1u);
-        asc_sub(sc, inv_scale_bias, sc, pair_mask_b32);
-        asc_mul(prev[p], prev[p], reinterpret_cast<vector_float&>(sc), pair_mask_b32);
-        vector_fp8_e4m3fn_t vfp8;
-        asc_float2e4m3_rn_sat(vfp8, prev[p], pair_mask_b32, ASC_DISPERSE_FIRST_QUARTER);
-        asc_storealign_pack_quarter(reinterpret_cast<__ubuf__ uint32_t*>(out_last + p * kMxSfDivisor),
-                                    reinterpret_cast<vector_uint32_t&>(vfp8), pair_mask_b32);
+    {
+        const uint32_t last = valid_m - 1u;
+        auto* const out_last = out_base + last * (kBlockN / 2u);
+        vector_uint32_t a0, a1, a2, a3, sf_exp;
+        vector_float sf_inv;
+        asc_abs(reinterpret_cast<vector_float&>(a0), prev[0], mask_b32);
+        asc_abs(reinterpret_cast<vector_float&>(a1), prev[1], mask_b32);
+        asc_abs(reinterpret_cast<vector_float&>(a2), prev[2], mask_b32);
+        asc_abs(reinterpret_cast<vector_float&>(a3), prev[3], mask_b32);
+        asc_max(a0, a0, a1, mask_b32);
+        asc_max(a2, a2, a3, mask_b32);
+        asc_max(a0, a0, a2, mask_b32);
+        asc_reduce_max_datablock(sf_exp, a0, mask_b32);
+        asc_max_scalar(sf_exp, sf_exp, 0x38d1b717u, mask_b32);
+        asc_add_scalar(sf_exp, sf_exp, 0xfc1fffffu, mask_b32);
+        asc_and(sf_exp, sf_exp, exponent_mask, mask_b32);
+        asc_sub(reinterpret_cast<vector_uint32_t&>(sf_inv), inv_scale_bias, sf_exp, mask_b32);
+        asc_shiftright_scalar(sf_exp, sf_exp, 23, mask_b32);
+        asc_gather(reinterpret_cast<vector_uint32_t&>(sf_inv),
+                   reinterpret_cast<vector_uint32_t&>(sf_inv), group_idx);
+        vector_uint16_t sf_u16;
+        vector_uint8_t sf_bytes;
+        asc_pack_to_low(sf_u16, sf_exp);
+        asc_pack_to_low(sf_bytes, sf_u16);
+        asc_scatter(out_sf_u16 + last, reinterpret_cast<vector_uint16_t&>(sf_bytes),
+                    sf_store_idx, sf_store_mask);
+        #pragma unroll
+        for (uint32_t q = 0u; q < kNumQuartets; ++q) {
+            asc_mul(prev[q], prev[q], sf_inv, mask_b32);
+        }
+        vector_fp8_e4m3fn_t fp8[kNumQuartets];
+        asc_float2e4m3_rn_sat(fp8[0], prev[0], mask_b8);
+        asc_float2e4m3_rn_sat_v2(fp8[1], prev[1], mask_b8);
+        asc_float2e4m3_rn_sat_v3(fp8[2], prev[2], mask_b8);
+        asc_float2e4m3_rn_sat_v4(fp8[3], prev[3], mask_b8);
+        vector_uint8_t packed01, packed23, packed;
+        asc_or(packed01, reinterpret_cast<vector_uint8_t&>(fp8[0]),
+               reinterpret_cast<vector_uint8_t&>(fp8[1]), mask_b8);
+        asc_or(packed23, reinterpret_cast<vector_uint8_t&>(fp8[2]),
+               reinterpret_cast<vector_uint8_t&>(fp8[3]), mask_b8);
+        asc_or(packed, packed01, packed23, mask_b8);
+        asc_storealign(out_last, packed, mask_b8);
     }
 }
 
@@ -354,12 +400,40 @@ struct SwigluTileEngine {
     static constexpr PipeEvent<PIPE_V, PIPE_MTE3> kOutFull{0u};
     static constexpr PipeEvent<PIPE_MTE3, PIPE_V> kOutEmpty{0u};
     static constexpr PipeEvent<PIPE_MTE2, PIPE_V> kRowLoadDone{2u};
+    static constexpr PipeEvent<PIPE_V, PIPE_MTE2> kRowEmpty{2u};
     static constexpr PipeEvent<PIPE_MTE2, PIPE_S> kMte2Retire{3u};
     static constexpr PipeEvent<PIPE_MTE3, PIPE_S> kMte3Retire{3u};
 
     bool cached_alpha_valid = false;
     uint32_t cached_alpha_b = 0u;
     uint32_t cached_alpha_g = 0u;
+    bool row_raw_in_use = false;
+    uint32_t global_tile = 0u;
+    bool pending_act = false;
+    __gm__ uint32_t* pending_act_ptr = nullptr;
+    uint32_t pending_act_g = 0u;
+
+    __aicore__ inline void flush_pending() {
+        if (!pending_act) return;
+        wait<PIPE_MTE3, PIPE_S>(kMte3Retire);
+        wait<PIPE_MTE2, PIPE_S>(kMte2Retire);
+        release_signal_after_pipe_s(pending_act_ptr, pending_act_g);
+        pending_act = false;
+    }
+
+    __aicore__ inline void finalize() {
+        flush_pending();
+        const uint32_t live_stages = global_tile < kNumStages ? global_tile : kNumStages;
+        for (uint32_t st = 0u; st < live_stages; ++st) {
+            wait<PIPE_V, PIPE_MTE2>(kGuEmpty, st);
+            wait<PIPE_MTE3, PIPE_V>(kOutEmpty, st);
+        }
+        if (row_raw_in_use) {
+            wait<PIPE_V, PIPE_MTE2>(kRowEmpty);
+            row_raw_in_use = false;
+        }
+        global_tile = 0u;
+    }
 
     template <bool kEnableTrace = false, typename Recorder = void>
     __aicore__ inline void run_slice(
@@ -395,13 +469,17 @@ struct SwigluTileEngine {
             notify<PIPE_MTE2, PIPE_V>(kGuFull, stage_idx);
         };
 
-        // Issue Row MTE2 load (if needed) immediately followed by GU Tile 0 MTE2 load so Row
-        // vector extraction on PIPE_V overlaps with GU Tile 0 transfer on PIPE_MTE2.
+        // Issue Row MTE2 load (if needed) immediately followed by GU Tile 0 MTE2 load BEFORE
+        // draining the previous slice's deferred MTE3/MTE2 retire + ActReady publish.
         uint64_t t_ra0 = 0ull;
         if constexpr (kEnableTrace) {
             if (need_alpha_load && trace != nullptr) t_ra0 = trace->now();
         }
         if (need_alpha_load) {
+            if (row_raw_in_use) {
+                wait<PIPE_V, PIPE_MTE2>(kRowEmpty);
+                row_raw_in_use = false;
+            }
             const uint32_t raw_bytes = static_cast<uint32_t>(
                 aligned(static_cast<uint64_t>(valid) * kRowDescBytes, static_cast<uint64_t>(kDataBlockBytes)));
             auto* const row_gm = reinterpret_cast<__gm__ uint8_t*>(
@@ -411,8 +489,15 @@ struct SwigluTileEngine {
             notify<PIPE_MTE2, PIPE_V>(kRowLoadDone);
         }
 
-        // Prologue: issue MTE2 load for tile 0 right away.
-        load_gu_tile(0u, 0u);
+        // Prologue: issue MTE2 load for tile 0 into the next continuous UB stage right away.
+        // pending_act from the previous slice is flushed inside tile 0 right BEFORE issuing
+        // tile 0's MTE3, so PIPE_V already has row_alpha + tile 0 queued (zero bubble between
+        // Slice i's last tile and Slice i+1's tile 0) while ActReady[i] still publishes ASAP.
+        const uint32_t st0 = global_tile & 1u;
+        if (global_tile >= kNumStages) {
+            wait<PIPE_V, PIPE_MTE2>(kGuEmpty, st0);
+        }
+        load_gu_tile(0u, st0);
 
         // Extract alpha on PIPE_V while GU Tile 0 is in flight on PIPE_MTE2.
         if (need_alpha_load) {
@@ -420,6 +505,8 @@ struct SwigluTileEngine {
             vf_extract_row_alpha(reinterpret_cast<__ubuf__ uint32_t*>(ub_row_raw.ptr()),
                                  reinterpret_cast<__ubuf__ uint32_t*>(ub_alpha.ptr()),
                                  valid);
+            notify<PIPE_V, PIPE_MTE2>(kRowEmpty);
+            row_raw_in_use = true;
             asc_sync_pipe(PIPE_V);
             cached_alpha_valid = true;
             cached_alpha_b = b;
@@ -440,14 +527,16 @@ struct SwigluTileEngine {
             if (trace != nullptr) t_tp0 = trace->now();
         }
         for (uint32_t tile = 0u; tile < num_tiles; ++tile) {
-            const uint32_t st = tile & 1u;
+            const uint32_t gt = global_tile + tile;
+            const uint32_t st = gt & 1u;
             const uint32_t m0 = tile * kTileM;
             const uint32_t tile_m = (valid - m0) < kTileM ? (valid - m0) : kTileM;
 
             // Prefetch next tile into the alternate UB stage while computing current tile.
             if (tile + 1u < num_tiles) {
-                const uint32_t next_st = (tile + 1u) & 1u;
-                if (tile + 1u >= kNumStages) {
+                const uint32_t next_gt = gt + 1u;
+                const uint32_t next_st = next_gt & 1u;
+                if (next_gt >= kNumStages) {
                     wait<PIPE_V, PIPE_MTE2>(kGuEmpty, next_st);
                 }
                 load_gu_tile(tile + 1u, next_st);
@@ -455,7 +544,7 @@ struct SwigluTileEngine {
 
             // Compute current tile on PIPE_V.
             wait<PIPE_MTE2, PIPE_V>(kGuFull, st);
-            if (tile >= kNumStages) {
+            if (gt >= kNumStages) {
                 wait<PIPE_MTE3, PIPE_V>(kOutEmpty, st);
             }
             if (is_shared) {
@@ -479,10 +568,13 @@ struct SwigluTileEngine {
                         ub_alpha.ptr() + m0, tile_m, clamp_val, clamp_pos_bf16, clamp_neg_bf16);
                 }
             }
-            if (tile + kNumStages < num_tiles) {
-                notify<PIPE_V, PIPE_MTE2>(kGuEmpty, st);
-            }
+            notify<PIPE_V, PIPE_MTE2>(kGuEmpty, st);
             notify<PIPE_V, PIPE_MTE3>(kOutFull, st);
+
+            // Flush previous slice's deferred ActReady right before issuing this slice's first MTE3.
+            if (tile == 0u) {
+                flush_pending();
+            }
 
             // Store X2 and SF2 for current tile on PIPE_MTE3 using MM-003 fixed Jmax strides.
             wait<PIPE_V, PIPE_MTE3>(kOutFull, st);
@@ -494,11 +586,10 @@ struct SwigluTileEngine {
             copy_ub_to_gm(dst_x2, ub_x2[st], tile_m, kNumOutCols, j_max, kWriteThroughShare);
             copy_ub_to_gm(dst_sf, ub_sf[st], kNumSFPairs, tile_m,
                           static_cast<uint64_t>(kBlockM) * sizeof(int16_t), kWriteThroughShare);
-
-            if (tile + kNumStages < num_tiles) {
-                notify<PIPE_MTE3, PIPE_V>(kOutEmpty, st);
-            }
+            notify<PIPE_MTE3, PIPE_V>(kOutEmpty, st);
         }
+        global_tile += num_tiles;
+
         uint64_t t_rp0 = 0ull;
         if constexpr (kEnableTrace) {
             if (trace != nullptr) {
@@ -507,17 +598,17 @@ struct SwigluTileEngine {
             }
         }
 
-        // MM-002 dual retirement before publishing ActReady[s, a] = g:
-        //   1) PIPE_MTE3 -> PIPE_S ensures X2 and all 4 SF2 pairs are written;
-        //   2) PIPE_MTE2 -> PIPE_S ensures all GU and Row reads for this slice have retired.
+        // Queue MM-002 dual retirement events for this slice; defer PIPE_S wait + ActReady publish
+        // until the next slice has queued its GU Tile 0 + PIPE_V (or until scheduler flushes).
         notify<PIPE_MTE3, PIPE_S>(kMte3Retire);
-        wait<PIPE_MTE3, PIPE_S>(kMte3Retire);
         notify<PIPE_MTE2, PIPE_S>(kMte2Retire);
-        wait<PIPE_MTE2, PIPE_S>(kMte2Retire);
-
         const uint64_t act_idx = act_ready_flat_idx(s, a, a_max);
-        release_signal_after_pipe_s(signal_ptr(run.workspace_base, run.regions.act_ready, act_idx), g);
+        pending_act_ptr = signal_ptr(run.workspace_base, run.regions.act_ready, act_idx);
+        pending_act_g = g;
+        pending_act = true;
+
         if constexpr (kEnableTrace) {
+            flush_pending();
             if (trace != nullptr) {
                 const uint64_t t_end = trace->now();
                 trace->record(t_rp0, t_end, SwigluTraceKind::kRetirePub, b, a, valid);

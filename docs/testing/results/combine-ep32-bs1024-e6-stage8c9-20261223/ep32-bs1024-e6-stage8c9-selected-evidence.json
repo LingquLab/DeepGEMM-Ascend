@@ -361,6 +361,139 @@
       },
       "build_event_id": "green-03afc570697e4e6d8015ac82b06c75f2",
       "event_id": "green-f0cdc40bdc114a7fa75c2b75aecfab38"
+    },
+    "stage9c_a093551_auto_iu0": {
+      "commit": "a0935516f2c675e22af998d68902e8c60993dd13",
+      "description": "Stage 9C: pure 16-AIV equal Reduce (64 tokens/AIV including S0) on top of 3ff84b7 (no Piggyback Ready, no SIMT Ready poll, no L2 bypass hints).",
+      "status": "PASS",
+      "qp_ports": "auto",
+      "intra_urma": 0,
+      "build_hashes": {
+        "plain": {
+          "combine.o": "55c2129a329faf5462e26e180aec7eb0d3e2e4426a0aa8dc72a494e2a52ec8be",
+          "combine_distributed_host": "86b2ea3de5a925c6d0cc2684c7609e57d721dc87d5bbc589f11f9906b4d8e607"
+        },
+        "full": {
+          "combine.o": "d43682195f2593b90cf511fdb7234d7b0cecec54ee3894d15eaac2afcaa5e230",
+          "combine_distributed_host": "4da4ed1ba242161e5ffcd94fe8dd80ba7a155a879513b2b8519446f8b518c44b"
+        }
+      },
+      "plain": {
+        "samples": 20,
+        "epoch_maxima_us": [
+          380.47, 377.605, 378.839, 376.129, 377.825,
+          374.919, 376.132, 379.615, 378.971, 377.56,
+          376.43, 377.778, 382.108, 374.66, 375.337,
+          378.903, 376.86, 376.342, 375.305, 375.668
+        ],
+        "min_us": 374.66,
+        "p50_us": 377.21,
+        "mean_us": 377.3728,
+        "p95_us": 380.47,
+        "max_us": 382.108,
+        "stddev_us": 1.9307,
+        "first_us": 554.581,
+        "setup_host_us": 728.522,
+        "setup_device_us": 55.706,
+        "delta_vs_stage8c_3ff84b7_us": 9.423,
+        "delta_vs_stage8c_3ff84b7_pct": 2.56,
+        "delta_vs_stage9a_lite_0f2e805_us": 5.265
+      },
+      "full": {
+        "samples": 10,
+        "epoch_maxima_us": [
+          384.758, 387.936, 384.962, 384.316, 384.801,
+          385.812, 384.274, 382.737, 386.444, 388.671
+        ],
+        "min_us": 382.737,
+        "p50_us": 384.8815,
+        "mean_us": 385.4711,
+        "p95_us": 388.671,
+        "max_us": 388.671,
+        "stddev_us": 1.6982,
+        "first_us": 516.091,
+        "setup_host_us": 725.486,
+        "setup_device_us": 60.273
+      },
+      "pipe_utilization_full": {
+        "rank0": {
+          "rows": 10,
+          "task duration(us)": 381.131,
+          "aiv_time(us)": 380.87,
+          "aiv_total_cycles": 10018986.0,
+          "aiv_vec_time(us)": 77.745,
+          "aiv_vec_ratio": 0.204,
+          "aiv_scalar_time(us)": 268.049,
+          "aiv_scalar_ratio": 0.7055,
+          "aiv_mte2_time(us)": 76.2745,
+          "aiv_mte2_ratio": 0.2005,
+          "aiv_mte3_time(us)": 48.484,
+          "aiv_mte3_ratio": 0.127,
+          "aiv_icache_miss_rate": 0.012
+        },
+        "node0_all8": {
+          "rows": 80,
+          "task duration(us)": 380.372,
+          "aiv_time(us)": 380.11,
+          "aiv_total_cycles": 10003990.5,
+          "aiv_vec_time(us)": 77.6575,
+          "aiv_vec_ratio": 0.204,
+          "aiv_scalar_time(us)": 266.7505,
+          "aiv_scalar_ratio": 0.7015,
+          "aiv_mte2_time(us)": 76.145,
+          "aiv_mte2_ratio": 0.2,
+          "aiv_mte3_time(us)": 50.1135,
+          "aiv_mte3_ratio": 0.1315,
+          "aiv_icache_miss_rate": 0.012
+        }
+      },
+      "full_52metrics": {
+        "formal_records": 5120,
+        "send_p50": {
+          "stage.total_us": 374.656,
+          "stage.init_us": 6.792,
+          "stage.send_data_us": 269.332,
+          "stage.notify_us": 25.248,
+          "stage.reduce_active_us": 50.672,
+          "work.send_submit_us": 19.178,
+          "work.queue_service_us": 28.404,
+          "work.mte_drain_us": 70.814,
+          "work.reduce_call_us": 34.379,
+          "diagnostics.mte_send_us": 0.0,
+          "diagnostics.urma_send_us": 19.178,
+          "diagnostics.data_doorbells": 5.0,
+          "diagnostics.data_wqes": 576.0,
+          "diagnostics.inner_polls": 6.0,
+          "diagnostics.inner_cqes": 1.0,
+          "detail.row_metadata_us": 3.468,
+          "detail.slot_scan_us": 19.543,
+          "detail.stop_poll_us": 24.935,
+          "detail.local_stop_us": 0.05,
+          "detail.cq_poll_count": 80.0,
+          "detail.cq_retired_count": 5.0,
+          "detail.row_batches": 5.0,
+          "detail.slot_scan_count": 5.0,
+          "progress.stop_step": 48.0,
+          "progress.stop_segment": 3.0,
+          "progress.stop_ack": 1.0,
+          "progress.stop_reduce": 2.0,
+          "progress.reduce_stop_us": 1.449,
+          "progress.peak_pending": 48.0,
+          "progress.nonempty_drains": 1.0
+        },
+        "reduce_p50": {
+          "stage.total_us": 374.692,
+          "stage.init_us": 5.171,
+          "stage.reduce_active_us": 50.923,
+          "work.reduce_call_us": 34.63,
+          "progress.stop_step": 79.0,
+          "progress.stop_reduce": 2.0,
+          "progress.reduce_stop_us": 1.682
+        }
+      },
+      "root_cause": "Equal 1:1 16-AIV Reduce cuts dedicated Reduce active time from 59.614 to 50.923 us (-8.691 us), but Send workers (especially S0, which also posts Ready and coordinates advance_finish) enter Reduce ~22 us later than dedicated Reduce workers. Dedicated Reduce workers finish ~22 us early and spin idle (reduce_p50.progress.stop_step jumps from 59 to 79), while the late-starting Send/S0 64-token Reduce becomes the critical path (+8.5 to +9.4 us end-to-end). Meanwhile 0f2e805 (371.945 us) beats a093551 (377.210 us) by -5.265 us, isolating a ~5.3 us net gain from L2 cache hints + SIMT Ready poll.",
+      "build_event_id": "green-2e727838924c46ba99ef7d80710e7fd4",
+      "event_id": "green-cc353acc1ee04f32b3054789b80ca61a"
     }
   },
   "build_event_id": "green-686c5ce82d214c17930daf36c6c20d4c"

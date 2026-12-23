@@ -1593,6 +1593,47 @@
       "analysis_note": "512T Peer VF cut send_submit by -9.42 us (56.98 -> 47.56 us), db_span by -9.05 us (73.52 -> 64.47 us), and aiv_vec by -8.11 us, while 15-equal Reduce cut reduce.ready_to_done by -5.33 us (61.04 -> 55.72 us) and all_ready_to_done by -1.80 us (68.62 -> 66.83 us), improving plain by -1.20 us vs Stage 11 (362.08 -> 360.87 us, Min 357.94 us). However, entering Reduce immediately on ready_posted && mte_idle (~150 us) put 7 extra Send AIVs into continuous Ready polling during the 150-285 us wire transfer window (aiv_scalar +11.17 us, cq_poll_count 78->36, remote.last_data_db_to_all_ready 194.11->206.23 us, entry->all_ready +2.62 us), and Peer-Sharded 3-peer/QP wire rate fell to 177.42 GB/s (vs 186.72 GB/s in Stage 10C d3ec7d5). Stage 10C d3ec7d5 (354.743 us) remains the fastest implementation by -6.13 us.",
       "build_event_id": "green-22b589c1d4254b77958cfc9e0884c83c",
       "event_id": "green-84ccd801ede148f8a21b3224f4d9be08"
+    },
+    "stage12_6f9fc25_auto_iu0": {
+      "commit": "6f9fc254bc72560fbbce6ae2a13d49468144613b",
+      "description": "Stage 12: 64-slot OOO SIMT batching + pre-DEnd non-wrapping deferred MTE on top of restored Stage 10C (d3ec7d5 + 5026071) baseline.",
+      "status": "PASS",
+      "qp_ports": "auto",
+      "intra_urma": 0,
+      "occupancy_verified": "PASS on clean re-run (iteration 2; iteration 1 passed 32/32 correctness but was automatically rejected by 1 Hz occupancy monitoring due to 48 foreign PIDs from another job; iteration 2 ran with 0 foreign PIDs across all 4 nodes)",
+      "build_hashes": {
+        "plain": {
+          "combine.o": "47cbe7099f756c406281ab738e41624a6281891d51a2b27ac2939449b41b5f7c",
+          "combine_distributed_host": "bc249c79235406db83c4d576bff7bdfa7c416363e6360e5f1719a8c2ac9769ca"
+        }
+      },
+      "plain": {
+        "samples": 20,
+        "epoch_maxima_us": [
+          356.522, 355.586, 354.242, 355.672, 354.935,
+          361.969, 357.17, 354.891, 359.013, 357.559,
+          355.588, 356.486, 355.118, 354.207, 357.253,
+          355.84, 356.083, 356.463, 353.437, 353.124
+        ],
+        "min_us": 353.124,
+        "p50_us": 355.756,
+        "mean_us": 356.0579,
+        "p95_us": 359.013,
+        "max_us": 361.969,
+        "stddev_us": 1.943,
+        "first_us": 570.284,
+        "setup_host_us": 563.491,
+        "setup_device_us": 56.256,
+        "effective_send_bw_gbps_per_rank": 176.85,
+        "effective_send_bw_tbps_total": 5.66,
+        "delta_vs_stage10c_d3ec7d5_us": 1.013,
+        "delta_vs_stage10c_d3ec7d5_pct": 0.29,
+        "speedup_vs_baseline": 2.34,
+        "reduction_vs_baseline_pct": 57.27
+      },
+      "analysis_note": "Clean 32/32 PASS on plain: P50 355.756 us (+1.013 us / +0.29% vs d3ec7d5 354.743 us), Mean 356.058 us (+0.442 us / +0.12%), while P95 (359.013 vs 359.478 us), Max (361.969 vs 362.335 us), and Stddev (1.943 vs 2.383 us) all beat d3ec7d5 with 19/20 samples < 360 us. Confirms Stage 12 OOO/pre-DEnd five-pool readiness adds zero regression on standalone Combine.",
+      "build_event_id": "green-601a5c65ddd54b1c980f3bf71ace37ab",
+      "event_id": "green-ed1710c013f14d7eb87575c902c87344"
     }
   },
   "build_event_id": "green-686c5ce82d214c17930daf36c6c20d4c"

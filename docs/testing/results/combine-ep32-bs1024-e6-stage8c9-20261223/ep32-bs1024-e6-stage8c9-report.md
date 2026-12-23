@@ -1,6 +1,6 @@
-# EP32 / BS1024 / TopK6 / 单卡 6 专家 Stage 8C → Stage 11B（`d3ec7d5` 纪录 354.7 μs / Stage 11B `d707bf8` 360.9 μs）全系列消融实测
+# EP32 / BS1024 / TopK6 / 单卡 6 专家 Stage 8C → Stage 12（`d3ec7d5` 354.7 μs / `6f9fc25` 355.8 μs）全系列消融实测
 
-在单 64P 超节点/机柜内的同组 4 机 32 张 Ascend950DT（CANN `9.2.2`，TileXR SDK `tilexr-sdk-2018be38c187`）上，固定 `8+8`（`COMBINE_SEND_WORKERS=0`，`--qp-ports auto --intra-urma 0`，EP32 / BS1024 / TopK6 / E6 / H5120 / BF16 / 16 AIV），系统完成 Stage 8C（`3ff84b7`）→ Stage 11B（`d707bf8`）共 13 个提交的同节点对照实测（`plain` 10 预热 + 20 正式，`d7`/`full` 3 预热 + 10 正式，全部通过内置 1 Hz `occupancy` 零外部进程校验）。
+在单 64P 超节点/机柜内的同组 4 机 32 张 Ascend950DT（CANN `9.2.2`，TileXR SDK `tilexr-sdk-2018be38c187`）上，固定 `8+8`（`COMBINE_SEND_WORKERS=0`，`--qp-ports auto --intra-urma 0`，EP32 / BS1024 / TopK6 / E6 / H5120 / BF16 / 16 AIV），系统完成 Stage 8C（`3ff84b7`）→ Stage 12（`6f9fc25`）共 14 个提交的同节点对照实测（`plain` 10 预热 + 20 正式，`d7`/`full` 3 预热 + 10 正式，全部通过内置 1 Hz `occupancy` 零外部进程校验）。
 
 ## 全系列 `plain` 对照汇总（同机柜同 4 节点，32P，8+8，μs）
 
@@ -22,6 +22,7 @@
 | **Stage 10C（最新最佳）** | **`d3ec7d5`** (`8+8`) | **纯 `vf_probe_batch` + 恢复每批 `ordered_cqe`（去除 unsignaled 中间批）+ `full` 补齐 D7/6+2 口分平面统计** | **32/32 PASS** | **354.743** | **352.494** | **355.616** | **359.478** | **362.335** | **2.383** | **-13.044（较 `bbb61d2` `-5.375` / 较 `b7da4bb` `-7.452`）** | **2.35× (-57.39%)** |
 | Stage 11 | `72df99e` (`8+8`) | Peer-Sharded Send（3 远端 peer/QP）+ 尾部融合 Ready（修复 `8aadc66` `__ubuf__ SimtMteJob` 逐字段拷贝） | 32/32 PASS | 362.075 | 359.752 | 362.392 | 365.154 | 366.764 | 1.630 | -5.713（较 `d3ec7d5` **`+7.332`**） | 2.30× (-56.51%) |
 | Stage 11B | `d707bf8` (`8+8`) | 512T 零溢出 Peer VF + 1-block ramp-up + 即时 15 核均分 Reduce | 32/32 PASS | 360.875 | 357.938 | 361.472 | 366.455 | 367.443 | 2.441 | -6.913（较 `72df99e` `-1.200` / 较 `d3ec7d5` **`+6.132`**） | 2.31× (-56.65%) |
+| **Stage 12** | **`6f9fc25`** (`8+8`) | **基于 Stage 10C 恢复基线叠加 64-slot OOO SIMT 组批 + pre-DEnd 非回绕延后 MTE** | **32/32 PASS** | **355.756** | **353.124** | **356.058** | **359.013** | **361.969** | **1.943** | **-12.031（较 `d3ec7d5` `+1.013`，P95/Max/Stddev 更优）** | **2.34× (-57.27%)** |
 
 - **`b7da4bb`（Stage 9D）精准兑现消融预测，创下 EP32 `plain` / `full` 双项历史新低**：
   - `plain` P50 达到 **`362.195 μs`**（Min **`360.107 μs`**，Mean `362.774 μs`，Max `367.320 μs` —— **20/20 轮全部快于 `3ff84b7` 的 P50 `367.787 μs`**），较 `3ff84b7` 再降 **`-5.593 μs`（`-1.52%`）**，较 Stage 8 `dea0144`（`376.054 μs`）降 **`-13.86 μs`**，较基线 `832.479 μs` 累计加速 **`2.30×`（`-56.49%`）**，单卡端到端总发送有效带宽达 **`173.70 GB/s`**（32 卡总计 **`5.56 TB/s`**）。
@@ -103,3 +104,4 @@
   - `d3ec7d5` Stage 10C：构建 `green-57a87fed56784597829b6bdb918535cc` / 实测 `plain + full` `green-75e2f34058214215a8bcbbfc15fa7085`（`train_restore` 全部 `TRAIN_EXACT=8`）
   - `72df99e` Stage 11（修复 `8aadc66` `__ubuf__ SimtMteJob`）：构建 `green-dcc327ce3f2d4c809f9cabbec94f64b0` / 实测 `plain + full` `green-0617f332e1684fcea633e367c83625b2`（`train_restore` 全部 `TRAIN_EXACT=8`）
   - `d707bf8` Stage 11B：构建 `green-22b589c1d4254b77958cfc9e0884c83c` / 实测 `plain + full` `green-84ccd801ede148f8a21b3224f4d9be08`（内置 1 Hz `occupancy` 零干扰通过，`train_restore` 全部 `TRAIN_EXACT=8`）
+  - `6f9fc25` Stage 12：构建 `green-601a5c65ddd54b1c980f3bf71ace37ab`（`plain`）/ 实测 `plain` `green-ed1710c013f14d7eb87575c902c87344`（首轮因外部作业侵入 48 foreign PIDs 由 `occupancy` 自动拒收，第二轮零干扰 32/32 PASS，`train_restore` 全部 `TRAIN_EXACT=8`）

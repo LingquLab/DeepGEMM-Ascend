@@ -2533,3 +2533,15 @@ Stage 7（`ccf6126`）再降 **-19.46 us（-4.90%）** 突破 380 μs：**`plain
 | Stage 8B-opt | `dea0144` (`auto + iu2`) | 389.938 / 387.283 / 1.419 | 397.273 | 287.09 / 51.63 / 67.25 | 15 / 178 | 298.44 (`0.757`) / 87.43 / **16.68** |
 
 `dea0144` 的 defer MTE + 单门铃批 + 2-block SIMT ramp-up 在所有构型上全部显著提速（`auto+iu0` `-7.54 us`、`auto+iu2` `-15.02 us`、`split+iu0` `-1.34 us` 刷新历史最佳 **`376.054 us`** / Min **`373.362 us`**，累计加速 **2.21× / -54.83%**，`stage.send_data_us` 首破 275 us 至 **`274.55 us`**，`data_doorbells` 压至 **5** 次，`aiv_scalar_ratio` 降至 **`70.95%`**）。对比确认：8-QP `split` 优于 16-QP Dual-QP（快 `2.10 us`），延后同机 MTE（`--intra-urma 0`）显著优于 FullMesh 7×1（快 `11.79 us`）。详见 [Stage 8 实测报告](../../testing/results/combine-ep32-bs1024-e6-stage8-20261222/ep32-bs1024-e6-stage8-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-stage8-20261222/ep32-bs1024-e6-stage8-selected-evidence.json)。
+
+### EP32 / BS1024 / TopK6 / 6 local experts Stage 8C（`3ff84b7`，367.8 μs 新纪录）与 Stage 9A/9B（`35bf509` / `3beb4a5`）`plain` 二分实测 (2026-12-23)
+
+在单 64P 超节点/机柜内的同组 4 机 32 张 Ascend950DT（CANN `9.2.2`，TileXR SDK `tilexr-sdk-2018be38c187`）上固定 `8+8`（`COMBINE_SEND_WORKERS=0`，`--qp-ports auto --intra-urma 0`），按“先测 `3beb4a5` `plain`，异常/回退再二分回测 `35bf509` 与 `3ff84b7` `plain`、暂不跑 `full`”完成三版本实测（10/20，0 外部干扰）：
+
+| 阶段 | Commit | 状态 | `plain` P50 / Min / Stddev (us) | 较 `3ff84b7` | 备注 / 定位结论 |
+|---|---|---|---:|---:|---|
+| **Stage 8C** | **`3ff84b7`** | **32/32 PASS** | **367.787 / 365.146 / 1.343** | 基线 | **刷新历史最低延迟**（较 Stage 8 `376.054` 快 `-8.27 us`，较 `832.479` 加速 **2.26× / -55.82%**，单卡总发送有效带宽 `171.06 GB/s`） |
+| Stage 9A | `35bf509` | 32/32 PASS | 418.667 / 416.111 / 1.900 | **`+50.880`** | `post_ready_burst()` 给全部 24 条 Ready WQE 均设置 `STRONG_ORDER`，导致单 QP 上 24 条 Ready 串行 fence 等待；应参照 `ep64_dispatch/fast_wqe_tilexr.hpp` 仅首尾设 fence、中间并行 |
+| Stage 9B | `3beb4a5` | **FAIL（核内挂起）** | — | — | `TileXRCommInit 0/32 success` 后 32 卡核内死锁（`plog` 无 `[ERROR]`，SQ 深度 `16384` 未溢出）；`append_ready_wqes()` 亦存在全量 `STRONG_ORDER` 串行化 |
+
+详见 [Stage 8C / Stage 9A/9B `plain` 二分报告](../../testing/results/combine-ep32-bs1024-e6-stage8c9-20261223/ep32-bs1024-e6-stage8c9-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-stage8c9-20261223/ep32-bs1024-e6-stage8c9-selected-evidence.json)。

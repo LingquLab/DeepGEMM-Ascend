@@ -1,0 +1,141 @@
+{
+  "date": "2026-12-23",
+  "environment": {
+    "hardware": "4 nodes x 8 Ascend950DT inside a single 64P supernode rack (EP32, 32 NPUs)",
+    "cann": "9.2.2",
+    "tilexr_sdk": "tilexr-sdk-2018be38c187",
+    "tilexr_udma_constants": {
+      "TILEXR_UDMA_SQ_DEPTH": 4096,
+      "TILEXR_UDMA_MAX_SQE_BB_NUM": 4,
+      "TILEXR_UDMA_SQ_BB_COUNT": 16384,
+      "TILEXR_UDMA_CQ_DEPTH": 16384,
+      "TILEXR_UDMA_SQE_FLAG_STRONG_ORDER": "0x02U",
+      "TILEXR_UDMA_SQE_FLAG_COMPLETION": "0x20U",
+      "TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION": "0x22U"
+    },
+    "fixture": {
+      "nnodes": 4,
+      "world_size": 32,
+      "tokens": 1024,
+      "topk": 6,
+      "hidden": 5120,
+      "local_experts": 6,
+      "dtype": "bf16",
+      "aivs": 16,
+      "send_workers_env": 0,
+      "split": "8 Send + 8 Reduce",
+      "qp_ports": "auto (6+2 port split, single QP per Send AIV)",
+      "intra_urma": 0,
+      "modes_run": ["plain"],
+      "plain_warmup_formal": "10 / 20",
+      "clock_align": "each"
+    },
+    "occupancy_check": "PASS (all 4 nodes inside the same 64P supernode rack; 0 foreign PIDs before and during all runs; hung 3beb4a5 processes were cleaned up and verified idle before running 35bf509 and 3ff84b7)"
+  },
+  "baseline_reference": {
+    "baseline_a203138_plain_p50_us": 832.479,
+    "stage7_ccf6126_auto_iu0": {
+      "commit": "ccf6126c0a272d17b32c39c797c53c9f05734f92",
+      "plain_p50_us": 377.389,
+      "plain_min_us": 376.155,
+      "plain_stddev_us": 0.9652
+    },
+    "stage8_dea0144_split_iu0": {
+      "commit": "dea0144cc7539045c25b12ccb951bc5486383544",
+      "plain_p50_us": 376.054,
+      "plain_min_us": 373.362,
+      "plain_stddev_us": 1.6859
+    }
+  },
+  "runs": {
+    "stage8c_3ff84b7_auto_iu0": {
+      "commit": "3ff84b7fbb6c965c3da4250427432e568b0618f0",
+      "description": "Drop Stage 8 Dual-QP/FullMesh scaffolding and keep dea0144 launch optimizations (defer MTE, single-doorbell SIMT batch, 2-block ramp-up) on lean 8-QP split.",
+      "status": "PASS",
+      "qp_ports": "auto",
+      "intra_urma": 0,
+      "build_hashes": {
+        "plain": {
+          "combine.o": "4634a939f109024e9da7cfa1b0097ff73860cc81cd850581217e2fe75f5b9686",
+          "combine_distributed_host": "bc249c79235406db83c4d576bff7bdfa7c416363e6360e5f1719a8c2ac9769ca"
+        }
+      },
+      "plain": {
+        "samples": 20,
+        "epoch_maxima_us": [
+          368.729, 366.297, 368.253, 368.711, 368.949,
+          366.378, 367.552, 369.521, 370.915, 366.752,
+          366.965, 365.146, 368.462, 367.163, 367.521,
+          369.205, 367.111, 366.512, 368.022, 369.225
+        ],
+        "min_us": 365.146,
+        "p50_us": 367.787,
+        "mean_us": 367.8695,
+        "p95_us": 369.521,
+        "max_us": 370.915,
+        "stddev_us": 1.3431,
+        "first_us": 549.233,
+        "setup_host_us": 585.564,
+        "setup_device_us": 55.777,
+        "effective_send_bw_gbps_per_rank": 171.06,
+        "effective_send_bw_tbps_total": 5.47,
+        "delta_vs_stage8_dea0144_us": -8.267,
+        "delta_vs_stage7_ccf6126_us": -9.602,
+        "speedup_vs_baseline": 2.2635,
+        "reduction_vs_baseline_pct": 55.82
+      },
+      "event_id": "green-52d6ca68bda34f8ead451edf102d69c1"
+    },
+    "stage9a_35bf509_auto_iu0": {
+      "commit": "35bf509123014fdc546488e233a8232affc39bd8",
+      "description": "Stage 9A: per-sender Piggyback Ready, SIMT Ready poll, and 16-AIV collaborative Reduce.",
+      "status": "PASS",
+      "qp_ports": "auto",
+      "intra_urma": 0,
+      "build_hashes": {
+        "plain": {
+          "combine.o": "1bf3d6909459e0a90dab2e72c19e10a0661ce7b9f8cd4b4e5782b970371e4053",
+          "combine_distributed_host": "84784da3dae6239916434ebf2c5fb13c9213e2292520dab034f53061b21d2643"
+        }
+      },
+      "plain": {
+        "samples": 20,
+        "epoch_maxima_us": [
+          423.016, 417.533, 420.686, 418.468, 418.908,
+          422.013, 417.992, 417.997, 418.108, 418.154,
+          422.486, 421.806, 420.208, 419.937, 418.288,
+          417.13, 419.769, 418.865, 417.036, 416.111
+        ],
+        "min_us": 416.111,
+        "p50_us": 418.6665,
+        "mean_us": 419.2256,
+        "p95_us": 422.486,
+        "max_us": 423.016,
+        "stddev_us": 1.8999,
+        "first_us": 547.387,
+        "setup_host_us": 591.136,
+        "setup_device_us": 56.165,
+        "delta_vs_stage8c_3ff84b7_us": 50.8795,
+        "delta_vs_stage8c_3ff84b7_pct": 13.83
+      },
+      "root_cause": "transport.hpp post_ready_burst() sets TILEXR_UDMA_SQE_FLAG_STRONG_ORDER on every one of the 24 cross-node Ready WQEs per sender (and ORDERED_COMPLETION on the last), serializing 24 fenced Ready writes on each QP (~50 us). Reference ep64_dispatch/fast_wqe_tilexr.hpp + combine_tilexr.hpp fence only the first and last Ready WQE and leave the middle 22 WQEs unfenced.",
+      "event_id": "green-abb4d514e41f4bd7b5cccdf668d7403e"
+    },
+    "stage9b_3beb4a5_auto_iu0": {
+      "commit": "3beb4a59b2b340f46acc0d1b1bf71a2a7ec8fa02",
+      "description": "Stage 9B: 4-Wave token streaming overlap (fused data+Ready + wave MTE + early Reduce).",
+      "status": "FAIL_HANG",
+      "qp_ports": "auto",
+      "intra_urma": 0,
+      "build_hashes": {
+        "plain": {
+          "combine.o": "8bf7832509d153126a566517bb1789597f8512538744cccedc8a00d8cdc0c868",
+          "combine_distributed_host": "746152df8eb415f628bb8d53d416a4f812ec4eeb408d6482a7045423a4ba0d87"
+        }
+      },
+      "failure_observation": "Built cleanly and completed TileXRCommInit 0/32 success on all 4 nodes, then hung inside the device kernel across all 32 NPUs with zero [ERROR] entries in plog (ruling out vector core / UB exceptions; TILEXR_UDMA_SQ_BB_COUNT confirmed as 16384). Software deadlock in the 4-Wave path; append_ready_wqes() also inherits the per-WQE STRONG_ORDER serialization from Stage 9A.",
+      "event_id": "green-ab150b06050d406b85d3dd426f8d7e11"
+    }
+  },
+  "build_event_id": "green-686c5ce82d214c17930daf36c6c20d4c"
+}

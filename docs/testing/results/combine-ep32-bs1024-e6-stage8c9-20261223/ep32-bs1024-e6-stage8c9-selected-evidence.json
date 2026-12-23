@@ -135,6 +135,47 @@
       },
       "failure_observation": "Built cleanly and completed TileXRCommInit 0/32 success on all 4 nodes, then hung inside the device kernel across all 32 NPUs with zero [ERROR] entries in plog (ruling out vector core / UB exceptions; TILEXR_UDMA_SQ_BB_COUNT confirmed as 16384). Software deadlock in the 4-Wave path; append_ready_wqes() also inherits the per-WQE STRONG_ORDER serialization from Stage 9A.",
       "event_id": "green-ab150b06050d406b85d3dd426f8d7e11"
+    },
+    "stage9b_fix_1247030_auto_iu0": {
+      "commit": "124703005a9bb6dae6738cccffbb501eba5498d3",
+      "description": "Stage 9B-fix: fence only Ready burst endpoints (kOrderedFlags on WQE 0, flag=0 on middle Ready WQEs, kOrderedCompletionFlags on final Ready WQE) and reset Reducer slice_index=0 in finish() across Waves.",
+      "status": "PASS",
+      "qp_ports": "auto",
+      "intra_urma": 0,
+      "build_hashes": {
+        "plain": {
+          "combine.o": "dc67263ef503385cbb7ebc16ad860171a8976bfc0622f89df0ee7f49f801447c",
+          "combine_distributed_host": "746152df8eb415f628bb8d53d416a4f812ec4eeb408d6482a7045423a4ba0d87"
+        },
+        "full": {
+          "combine.o": "869627b456740660b1a395ed9f9a2d46d5cc57ad9de79f20d9cc006951129df8",
+          "combine_distributed_host": "ec16912d68cbd9eaa523369752332a9305a46857b3523e321eb9e928168e58d7"
+        }
+      },
+      "plain": {
+        "samples": 20,
+        "epoch_maxima_us": [
+          407.918, 401.112, 404.345, 403.073, 406.377,
+          403.217, 404.864, 402.126, 401.24, 405.758,
+          405.19, 402.035, 402.5, 402.801, 403.429,
+          402.743, 402.443, 407.909, 404.43, 403.616
+        ],
+        "min_us": 401.112,
+        "p50_us": 403.323,
+        "mean_us": 403.8563,
+        "p95_us": 407.909,
+        "max_us": 407.918,
+        "stddev_us": 1.9287,
+        "first_us": 540.246,
+        "setup_host_us": 576.346,
+        "setup_device_us": 56.27,
+        "delta_vs_stage8c_3ff84b7_us": 35.536,
+        "delta_vs_stage8c_3ff84b7_pct": 9.66,
+        "delta_vs_stage9a_35bf509_us": -15.3435
+      },
+      "notes": "Deadlock resolved (32/32 PASS), but plain P50 (403.323 us) remains +35.536 us slower than 3ff84b7 (367.787 us); skipped full/d7 per decision gate.",
+      "build_event_id": "green-6813a69a234842cb86f9389050ceef32",
+      "event_id": "green-ac1d95f542df46f3923d78183564efb6"
     }
   },
   "build_event_id": "green-686c5ce82d214c17930daf36c6c20d4c"

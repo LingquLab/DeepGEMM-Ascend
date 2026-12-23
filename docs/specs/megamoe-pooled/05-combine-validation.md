@@ -2543,5 +2543,6 @@ Stage 7（`ccf6126`）再降 **-19.46 us（-4.90%）** 突破 380 μs：**`plain
 | **Stage 8C** | **`3ff84b7`** | **32/32 PASS** | **367.787 / 365.146 / 1.343** | 基线 | **刷新历史最低延迟**（较 Stage 8 `376.054` 快 `-8.27 us`，较 `832.479` 加速 **2.26× / -55.82%**，单卡总发送有效带宽 `171.06 GB/s`） |
 | Stage 9A | `35bf509` | 32/32 PASS | 418.667 / 416.111 / 1.900 | **`+50.880`** | `post_ready_burst()` 给全部 24 条 Ready WQE 均设置 `STRONG_ORDER`，导致单 QP 上 24 条 Ready 串行 fence 等待；应参照 `ep64_dispatch/fast_wqe_tilexr.hpp` 仅首尾设 fence、中间并行 |
 | Stage 9B | `3beb4a5` | **FAIL（核内挂起）** | — | — | `TileXRCommInit 0/32 success` 后 32 卡核内死锁（`plog` 无 `[ERROR]`，SQ 深度 `16384` 未溢出）；`append_ready_wqes()` 亦存在全量 `STRONG_ORDER` 串行化 |
+| Stage 9B-fix | `1247030` | 32/32 PASS | 403.323 / 401.112 / 1.929 | **`+35.536`** | 仅首尾设 fence + 跨 Wave 重置 `Reducer::slice_index` 后彻底消除挂起、较 `35bf509` 快 `-15.34 us`，但 4-Wave 波间硬 fence 排空冒泡与 4× Ready 开销仍慢于 `3ff84b7`，未补跑 `full`/`d7` |
 
 详见 [Stage 8C / Stage 9A/9B `plain` 二分报告](../../testing/results/combine-ep32-bs1024-e6-stage8c9-20261223/ep32-bs1024-e6-stage8c9-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-stage8c9-20261223/ep32-bs1024-e6-stage8c9-selected-evidence.json)。

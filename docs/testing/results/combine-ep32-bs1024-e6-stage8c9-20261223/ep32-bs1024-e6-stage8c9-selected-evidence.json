@@ -3370,7 +3370,7 @@
     },
     "ep64_cross_chassis_f4d443c_aiv32_auto_iu0": {
       "commit": "f4d443ca5993571bc11643138a998ad9c1e526fa",
-      "description": "Cross-chassis 32+32 EP64 standalone Combine (8 nodes, 64 ranks, 384 experts, BS=1024, TopK=6, H=5120, BF16, --aivs 32 [8 Send + 24 Reduce], --qp-ports auto [6+2], --intra-urma 0). Plain P50 274.169 us (-51.23 us faster than single-chassis EP32 325.398 us), Min 272.422 us, Stddev 1.481 us, 229.47 GB/s/rank total (200.79 GB/s/rank CLOS), 14.69 TB/s 64-rank aggregate! Only 73.35 us above raw urma_bench cross-chassis 64P (200.818 us) including init, MTE, 64-peer Ready barrier, and 32-AIV BF16 Reduce. Note: subsequent full trace attempts were cleanly aborted by 1 Hz occupancy watch due to concurrent cluster jobs prior to scheduled reclaim.",
+      "description": "Cross-chassis 32+32 EP64 standalone Combine (8 nodes, 64 ranks, 384 experts, BS=1024, TopK=6, H=5120, BF16, --aivs 32 [8 Send + 24 Reduce], --qp-ports auto [6+2], --intra-urma 0). Plain P50 274.169 us (-51.23 us faster than single-chassis EP32 325.398 us, 229.47 GB/s/rank total / 200.79 GB/s/rank CLOS / 14.69 TB/s 64-rank aggregate). Full trace P50 291.274 us (Stddev 1.257 us, 20,480 formal records): send.data P50 210.263 us (261.82 GB/s/rank CLOS, 299.22 GB/s/rank total, 19.15 TB/s aggregate), pure wire window first_db->last_cqe = 199.495 us (275.95 GB/s/rank CLOS = 100.7% of raw urma_bench 64P 200.818 us / 274.13 GB/s!), 6-port vs 2-port skew 0.209 us (215.896 vs 215.688 us), reduce.all_ready_to_done 34.614 us vs collab 33.538 us.",
       "status": "PASS",
       "topology": "Cross-chassis 32+32 EP64 (8 nodes x 8 NPUs = 64 ranks)",
       "nnodes": 8,
@@ -3388,6 +3388,10 @@
         "plain": {
           "combine.o": "b9e3cd28b2468a607d1f37f23ecb362b70eb691f2d86bfe77bc6f53ec4439822",
           "combine_distributed_host": "844dd0405fd60e2a8230b3182d596701a6414a988e7dc7b27fd34c5e02d10d8e"
+        },
+        "full": {
+          "combine.o": "f9635e3814c7dd1acefcf831b23efea9770438991623225fe1d6c015d7291f8f",
+          "combine_distributed_host": "d4144918cfc2c8088d1d8cffae9b2d1218d72dfb2c850c43754b371f18364ed1"
         }
       },
       "plain": {
@@ -3429,6 +3433,127 @@
         "aggregate_64rank_tbps": 14.69,
         "delta_vs_ep32_edadd20_us": -51.229,
         "overhead_vs_urma_bench_ep64_us": 73.35
+      },
+      "full": {
+        "event_id": "green-767dca1bac254243974a64f763e2c52b",
+        "occupancy_verified": "PASS during full execution (preflight blocked_by_admin=false + all 8 nodes / 64 ranks passed built-in 1 Hz occupancy watch with 0 foreign PIDs across all 13 epochs, Stddev 1.257 us; post-processing check ~30s after completion observed an external job starting on 4 nodes)",
+        "samples": 10,
+        "aivs": 32,
+        "formal_records": 20480,
+        "min_us": 290.004,
+        "p50_us": 291.274,
+        "mean_us": 291.8696,
+        "p95_us": 293.749,
+        "max_us": 293.749,
+        "stddev_us": 1.257004152737771,
+        "first_us": 707.05,
+        "setup_host_us": 904.334,
+        "setup_device_us": 109.216,
+        "epoch_maxima_us": [
+          291.103,
+          293.749,
+          290.63,
+          293.031,
+          292.942,
+          290.004,
+          291.202,
+          291.346,
+          291.121,
+          293.568
+        ],
+        "derived_send_bw": {
+          "send_data_p50_us": 210.2625,
+          "send_data_clos_gbps_per_rank": 261.82,
+          "send_data_total_gbps_per_rank": 299.22,
+          "send_data_aggregate_64rank_tbps": 19.15,
+          "wire_first_db_to_last_cqe_us": 199.495,
+          "wire_clos_gbps_per_rank": 275.95,
+          "wire_pct_of_urma_bench_64p": 100.66,
+          "six_vs_two_port_delta_us": 0.2085
+        },
+        "intervals_p50_us": {
+          "send.init": 7.229,
+          "send.config": 4.259,
+          "send.io": 0.388,
+          "send.peers": 2.077,
+          "send.data": 210.2625,
+          "send.notify": 27.7005,
+          "send.entry_to_first_db": 16.3465,
+          "send.init_to_first_db": 9.0675,
+          "send.entry_to_last_db": 58.113,
+          "send.init_to_last_db": 50.884,
+          "send.entry_to_last_cqe": 215.841,
+          "send.init_to_last_cqe": 208.5925,
+          "send.db_span": 41.737,
+          "send.last_db_to_cqe": 157.6505,
+          "send.last_cqe_to_data_done": 1.994,
+          "send.six_port_entry_to_last_cqe": 215.896,
+          "send.six_port_last_db_to_cqe": 157.691,
+          "send.two_port_entry_to_last_cqe": 215.6875,
+          "send.two_port_last_db_to_cqe": 157.5565,
+          "send.data_done_to_first_ready": 4.53,
+          "send.first_ready_to_notify_done": 21.448,
+          "reduce.init": 5.397,
+          "reduce.ready_spread": 13.55,
+          "reduce.local_last_db_to_all_ready": 180.6465,
+          "reduce.ready_to_prefetch": 1.787,
+          "reduce.ready_to_done": 31.673,
+          "reduce.all_ready_to_done": 34.614,
+          "reduce.collab_ready_to_done": 33.538,
+          "reduce.active_per_token": 0.8791,
+          "remote.clock_halfwidth": 5.311,
+          "remote.last_data_db_to_all_ready": 180.644,
+          "remote.ready_db_to_seen": 10.457,
+          "remote.ready_db_to_all_ready": 15.972
+        },
+        "full_52metrics": {
+          "send_p50": {
+            "stage.total_us": 280.692,
+            "stage.init_us": 7.229,
+            "stage.send_data_us": 210.262,
+            "stage.notify_us": 27.701,
+            "stage.reduce_active_us": 26.605,
+            "work.send_submit_us": 20.805,
+            "work.queue_service_us": 25.922,
+            "work.mte_drain_us": 36.15,
+            "work.reduce_call_us": 16.306,
+            "diagnostics.urma_send_us": 20.805,
+            "diagnostics.data_doorbells": 5.0,
+            "diagnostics.data_wqes": 672.0,
+            "detail.row_metadata_us": 1.104,
+            "detail.slot_scan_us": 21.609,
+            "detail.stop_poll_us": 32.308,
+            "detail.cq_poll_count": 71.0,
+            "detail.cq_retired_count": 5.0,
+            "detail.row_batches": 5.0,
+            "progress.stop_step": 38.0,
+            "progress.reduce_stop_us": 1.966,
+            "progress.peak_pending": 48.0
+          },
+          "reduce_p50": {
+            "stage.total_us": 280.795,
+            "stage.init_us": 5.397,
+            "stage.reduce_active_us": 29.859,
+            "work.reduce_call_us": 18.825,
+            "progress.stop_step": 29.0,
+            "progress.reduce_stop_us": 2.205
+          }
+        },
+        "pipe_utilization_node0_all8": {
+          "rows": 80,
+          "task_duration_us": 288.108,
+          "aiv_time_us": 287.835,
+          "aiv_total_cycles": 15118196.5,
+          "aiv_vec_time_us": 53.326,
+          "aiv_vec_ratio": 0.185,
+          "aiv_scalar_time_us": 213.2895,
+          "aiv_scalar_ratio": 0.741,
+          "aiv_mte2_time_us": 33.752,
+          "aiv_mte2_ratio": 0.117,
+          "aiv_mte3_time_us": 15.4115,
+          "aiv_mte3_ratio": 0.053,
+          "aiv_icache_miss_rate": 0.017
+        }
       }
     }
   },

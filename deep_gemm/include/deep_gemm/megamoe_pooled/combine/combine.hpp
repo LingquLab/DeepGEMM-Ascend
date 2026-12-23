@@ -105,6 +105,59 @@ struct DeviceIO {
     }
 #endif
 
+    __aicore__ bool probe_seq_and_load_descs(uint32_t first_slot, uint32_t slots, uint32_t count,
+                                             uint32_t first_gen, uint32_t& ready_count, bool& any_bad) {
+        ready_count = 0u;
+        any_bad = false;
+        if (!async_mte || !mte_ops.ub.simt || !count || count > kRowBatchBlocks || count > slots) return false;
+        auto* out = reinterpret_cast<__ubuf__ uint32_t*>(
+            static_cast<uintptr_t>(mte_ops.ub.simt + kSimtWqeOutOffset));
+        auto* pr_base = signal_ptr(run.workspace_base, run.regions.plan_ready, 0u);
+        auto* gd_base = signal_ptr(run.workspace_base, run.regions.g_done, 0u);
+        auto* desc_base = reinterpret_cast<__gm__ uint32_t*>(
+            block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, 0u));
+        wait_rows_batch();
+        fence<PIPE_S, PIPE_V>(7u);
+        asc_vf_call<vf_probe_seq_and_load_descs>(cce::dim3(32u), pr_base, gd_base, desc_base,
+            first_slot, slots, count, first_gen, out);
+        fence<PIPE_V, PIPE_S>(7u);
+        asc_sync_data_barrier(DSB_UB);
+        __asm__ __volatile__("" ::: "memory");
+        ready_count = out[72u];
+        any_bad = out[73u] != 0u;
+        return true;
+    }
+    __aicore__ bool probe_ooo_and_load_descs(uint32_t first_slot, uint32_t slots, uint32_t window,
+                                             uint32_t first_gen, uint32_t max_blocks,
+                                             const uint64_t (&skip_mask)[2],
+                                             uint32_t* offsets_out, uint32_t& ready_count,
+                                             bool& any_bad) {
+        ready_count = 0u;
+        any_bad = false;
+        if (!async_mte || !mte_ops.ub.simt || !window || window > kOooWindow || window > slots ||
+            !max_blocks || max_blocks > kRowBatchBlocks) return false;
+        auto* out = reinterpret_cast<__ubuf__ uint32_t*>(
+            static_cast<uintptr_t>(mte_ops.ub.simt + kSimtWqeOutOffset));
+        auto* pr_base = signal_ptr(run.workspace_base, run.regions.plan_ready, 0u);
+        auto* gd_base = signal_ptr(run.workspace_base, run.regions.g_done, 0u);
+        auto* desc_base = reinterpret_cast<__gm__ uint32_t*>(
+            block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, 0u));
+        wait_rows_batch();
+        fence<PIPE_S, PIPE_V>(7u);
+        asc_vf_call<vf_probe_ooo_and_load_descs>(cce::dim3(32u), pr_base, gd_base, desc_base,
+            first_slot, slots, window, first_gen, max_blocks,
+            static_cast<uint32_t>(skip_mask[0]), static_cast<uint32_t>(skip_mask[0] >> 32u),
+            static_cast<uint32_t>(skip_mask[1]), static_cast<uint32_t>(skip_mask[1] >> 32u), out);
+        fence<PIPE_V, PIPE_S>(7u);
+        asc_sync_data_barrier(DSB_UB);
+        __asm__ __volatile__("" ::: "memory");
+        ready_count = out[72u];
+        any_bad = out[73u] != 0u;
+        if (!any_bad && ready_count) {
+            for (uint32_t k = 0u; k < ready_count; ++k) offsets_out[k] = out[74u + k];
+        }
+        return true;
+    }
     __aicore__ bool probe_ready_batch(uint32_t first_slot, uint32_t slots, uint32_t count,
                                       uint32_t* ready_vals, uint32_t* done_vals) const {
         if (!async_mte || !mte_ops.ub.simt || !count || count > kRowBatchBlocks) return false;

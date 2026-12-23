@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "date": "2026-12-23",
-  "title": "MegaMoE v2 Full 5-Pool (D+W+G+S+C) EP32 & Cross-Chassis EP64 A/B Validation (Stage 10C -> Stage 12 -> Stage 13B -> Stage 13C)",
+  "title": "MegaMoE v2 Full 5-Pool (D+W+G+S+C) EP32 & Cross-Chassis EP64 A/B Validation (Stage 10C -> Stage 12 -> Stage 13B -> Stage 13C -> Stage 14)",
   "environment": {
     "soc": "Ascend950DT",
     "cann": "9.2.2",
@@ -617,6 +617,153 @@
         "c_red_dur_us": -10.3,
         "post_g_combine_tail_us": -8.4,
         "skew_us": -3.97
+      }
+    },
+    {
+      "id": "ep64_cross_chassis_stage14_notify_burst16",
+      "topology": "Cross-Chassis 32+32 EP64 (2x64P Chassis, 8 nodes x 8 NPUs, E=384, ws_mib=1437.5, sym_mib=1442.7)",
+      "note": "kNotifyBurst=16 (single-doorbell EP64 Ready) + S1..S7 Reduce end io.service() flush NotifyDone. Cold L2 A/B and 96-Core Profile A/B each ran back-to-back on identical 8-node cross-chassis sets with zero foreign NPU interference.",
+      "baseline": {
+        "label": "dev_stage13c",
+        "branch": "codex/megamoe-pooled-dev",
+        "commit": "11d988d204af7e502a131e1b11ccc5f830eda788",
+        "cold_l2": {
+          "measured": 20,
+          "slowest_min_us": 952.83,
+          "slowest_p50_us": 959.96,
+          "slowest_mean_us": 958.86,
+          "slowest_p95_us": 964.2,
+          "all_ranks_mean_us": 952.94
+        },
+        "profile_96core": {
+          "measured": 10,
+          "slowest_min_us": 966.23,
+          "slowest_p50_us": 975.44,
+          "slowest_mean_us": 975.33,
+          "slowest_p95_us": 987.18,
+          "all_ranks_mean_us": 965.81,
+          "epoch13_cluster_mean": {
+            "d_end_us": 279.5,
+            "first_rt_x_us": 80.2,
+            "w_end_us": 564.5,
+            "w_util_pct": 21.4,
+            "g_end_us": 837.4,
+            "g_util_pct": 69.6,
+            "s_end_us": 789.3,
+            "s_util_pct": 18.3,
+            "c_data_done_us": 888.8,
+            "c_notify_us": 915.8,
+            "c_data_done_to_notify_us": 27.0,
+            "c_first_red_us": 916.5,
+            "c_net_wait_us": 4.6,
+            "c_red_dur_us": 52.2,
+            "c_end_us": 974.8,
+            "g_to_c_data_done_us": 51.4,
+            "post_g_combine_tail_us": 137.4,
+            "skew_us": 22.52
+          },
+          "epoch13_slowest_rank": {
+            "rank": 42,
+            "wall_us": 983.74,
+            "acl_event_us": 985.42,
+            "g_end_us": 866.5,
+            "g_to_c_data_done_us": 34.3,
+            "data_done_to_notify_us": 26.2,
+            "first_red_to_red_done_us": 56.0,
+            "red_done_to_c_end_us": 5.9
+          },
+          "epoch13_fastest_rank": {
+            "rank": 7,
+            "wall_us": 961.22,
+            "acl_event_us": 974.49,
+            "g_end_us": 824.6,
+            "g_to_c_data_done_us": 56.9,
+            "data_done_to_notify_us": 25.4,
+            "first_red_to_red_done_us": 52.5,
+            "red_done_to_c_end_us": 2.7
+          }
+        }
+      },
+      "candidate": {
+        "label": "combine_merge_stage14",
+        "branch": "combine-merge",
+        "commit": "95663c18a30f2abf301217be9332526eab7b2eb3",
+        "combine_branch_commit": "5b17a395b831191eadf7b3a91e40f9c302237667",
+        "verify": {
+          "status": "PASS",
+          "epochs": 2,
+          "checked_elems_per_epoch": 335544320,
+          "global_max_rel": 0.003891
+        },
+        "cold_l2": {
+          "measured": 20,
+          "slowest_min_us": 948.07,
+          "slowest_p50_us": 955.55,
+          "slowest_mean_us": 955.35,
+          "slowest_p95_us": 967.02,
+          "all_ranks_mean_us": 950.57
+        },
+        "profile_96core": {
+          "measured": 10,
+          "slowest_min_us": 968.09,
+          "slowest_p50_us": 978.84,
+          "slowest_mean_us": 980.98,
+          "slowest_p95_us": 1015.73,
+          "all_ranks_mean_us": 965.73,
+          "epoch13_cluster_mean": {
+            "d_end_us": 281.3,
+            "first_rt_x_us": 79.1,
+            "w_end_us": 564.0,
+            "w_util_pct": 21.5,
+            "g_end_us": 839.0,
+            "g_util_pct": 69.4,
+            "s_end_us": 789.4,
+            "s_util_pct": 18.3,
+            "c_data_done_us": 886.7,
+            "c_notify_us": 911.1,
+            "c_data_done_to_notify_us": 24.4,
+            "c_first_red_us": 921.8,
+            "c_net_wait_us": 11.7,
+            "c_red_dur_us": 51.1,
+            "c_end_us": 979.4,
+            "g_to_c_data_done_us": 47.7,
+            "post_g_combine_tail_us": 140.4,
+            "skew_us": 17.49
+          },
+          "epoch13_slowest_rank": {
+            "rank": 57,
+            "wall_us": 985.3,
+            "acl_event_us": 986.86,
+            "g_end_us": 832.9,
+            "g_to_c_data_done_us": 46.3,
+            "data_done_to_notify_us": 22.9,
+            "net_wait_us": 25.5,
+            "first_red_to_red_done_us": 50.6,
+            "red_done_to_c_end_us": 4.9
+          },
+          "epoch13_fastest_rank": {
+            "rank": 7,
+            "wall_us": 967.81,
+            "acl_event_us": 980.44,
+            "g_end_us": 835.7,
+            "g_to_c_data_done_us": 42.4,
+            "data_done_to_notify_us": 23.6,
+            "net_wait_us": 8.6,
+            "first_red_to_red_done_us": 51.8,
+            "red_done_to_c_end_us": 3.9
+          }
+        }
+      },
+      "delta": {
+        "cold_p50_us": -4.41,
+        "cold_mean_us": -3.51,
+        "cold_min_us": -4.76,
+        "cold_all_ranks_mean_us": -2.37,
+        "profile_c_data_done_to_notify_us": -2.6,
+        "profile_g_to_c_data_done_us": -3.7,
+        "profile_c_red_dur_us": -1.1,
+        "profile_slowest_red_done_to_c_end_us": -1.0,
+        "profile_skew_us": -5.03
       }
     }
   ]

@@ -29,7 +29,9 @@ DEFAULT_BUILD_DIR = Path(__file__).resolve().parents[2] / ".build" / "pooled_ful
 
 
 def combine_send_workers(nc: int) -> int:
-    return 1 if nc == 1 else nc // 2
+    if nc == 1:
+        return 1
+    return 8 if nc > 16 else nc // 2
 
 
 def parse_args(argv=None):

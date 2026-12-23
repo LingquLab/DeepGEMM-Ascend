@@ -111,6 +111,7 @@ struct IO {
     uint32_t load(const RegionEntry& r, uint64_t i = 0) const {
         if (r.offset == run.regions.plan_ready.offset || r.offset == run.regions.g_done.offset ||
             r.offset == run.regions.block_free.offset) ++slot_reads;
+        if (r.offset == run.regions.c_return_ctrl.offset) ++ready_ctrl_reads;
         return *signal_ptr(run.workspace_base, r, i);
     }
     void store(const RegionEntry& r, uint64_t i, uint32_t value) { *signal_ptr(run.workspace_base, r, i) = value; }
@@ -159,21 +160,22 @@ struct IO {
         return true;
     }
     bool probe_ooo_ready(uint32_t first_slot, uint32_t slots, uint32_t window,
-                         uint32_t first_gen, uint64_t skip_mask,
-                         uint64_t& ready_mask, bool& any_bad) {
-        ready_mask = 0u;
+                         uint32_t first_gen, const uint64_t (&skip_mask)[2],
+                         uint64_t (&ready_mask)[2], bool& any_bad) {
+        ready_mask[0] = 0u;
+        ready_mask[1] = 0u;
         any_bad = false;
         if (!enable_simt_batch || !window || window > c::kOooWindow || window > slots) return false;
         ++ooo_probe_calls;
         for (uint32_t d = 0u; d < window; ++d) {
-            if (skip_mask & (uint64_t{1} << d)) continue;
+            if (skip_mask[d >> 6u] & (uint64_t{1} << (d & 63u))) continue;
             uint32_t s = first_slot + d;
             uint32_t gen = first_gen;
             if (s >= slots) { s -= slots; ++gen; }
             const uint32_t pr = load_relaxed(run.regions.plan_ready, s);
             const uint32_t gd = load_relaxed(run.regions.g_done, s);
             if (pr > gen || gd > pr) any_bad = true;
-            else if (pr == gen && gd == gen) ready_mask |= uint64_t{1} << d;
+            else if (pr == gen && gd == gen) ready_mask[d >> 6u] |= uint64_t{1} << (d & 63u);
         }
         return true;
     }
@@ -234,11 +236,11 @@ struct IO {
     }
     ErrorRecord error(uint32_t worker) const;
     uint32_t error_epoch(uint32_t worker) const;
-    mutable uint32_t epoch_reads = 0, error_reads = 0;
+    mutable uint32_t epoch_reads = 0, error_reads = 0, ready_ctrl_reads = 0, full_stop_calls = 0;
     void record_error(const ErrorRecord& e);
     void publish_error(const ErrorRecord& e);
     uint32_t data_polls = 0, ready_flushes = 0, data_flushes = 0, staged = 0, stall_peer = kNone;
-    bool urma_first = false;
+    bool urma_first = false, aggregate_ready = false, aggregate_stop = false;
     std::vector<uint32_t> send_order, notify_order;
     void service() { ++services; staged = 0; }
     bool fast_cq = false;
@@ -246,6 +248,8 @@ struct IO {
     void poll_data_tail() { poll_data(); }
     uint32_t staged_data() const { return staged; }
     bool uses_urma_first() const { return urma_first; }
+    bool uses_aggregated_ready() const { return aggregate_ready; }
+    bool uses_aggregated_stop() const { return aggregate_stop; }
     bool is_mte_peer(uint32_t peer) const;
     void flush_ready() { ++ready_flushes; }
     uint32_t transport_error() const { return fault; }
@@ -410,7 +414,7 @@ struct World {
         }
     }
 
-    void progress() {
+    void progress(uint32_t active_workers = 0u) {
         ++tick;
         for (auto& ptr : ranks) {
             auto& r = *ptr; const auto& run = r.run;
@@ -467,8 +471,9 @@ struct World {
             } else ++it;
         }
         // Reverse order exposes asymmetric Send/Reduce and empty-segment races.
+        const uint32_t step_n = active_workers ? active_workers : workers;
         for (auto& r : ranks)
-            for (uint32_t i = workers; i > 0u; --i) r->engines[i - 1u]->step();
+            for (uint32_t i = step_n; i > 0u; --i) r->engines[i - 1u]->step();
     }
     bool done() const {
         for (const auto& r : ranks)
@@ -527,6 +532,7 @@ struct CpuStopOps {
     static uint32_t load32(const uint32_t* p) { return *p; }
 };
 bool IO::stopped(c::StopSite) const {
+    ++full_stop_calls;
     const bool stopped = c::StopSignals<CpuStopOps>(run).full();
     REQUIRE(stopped == any_abort_active<CpuStopOps>(run));
     return stopped;
@@ -754,9 +760,13 @@ static void test_partition_and_capacity() {
             REQUIRE(urma == 576u && local == 192u);
         }
     }
-    // Verify Stage 2-fix asymmetric reduce_range() partitions [0, num_tokens)
+    // Verify Stage 2-fix / 14 asymmetric reduce_range() partitions [0, num_tokens)
     // with zero overlap/gaps and excludes S0 whenever workers > 1.
-    for (uint32_t n : {1u, 2u, 3u, 4u, 6u, 16u})
+    REQUIRE(c::groups(16u).send == 8u && c::groups(16u).reduce == 8u);
+    REQUIRE(c::groups(24u).send == 8u && c::groups(24u).reduce == 16u);
+    REQUIRE(c::groups(32u).send == 8u && c::groups(32u).reduce == 24u);
+    REQUIRE(c::groups(40u).send == 8u && c::groups(40u).reduce == 32u);
+    for (uint32_t n : {1u, 2u, 3u, 4u, 6u, 16u, 24u, 32u, 40u})
         for (uint32_t tokens : {0u, 1u, 7u, 8u, 9u, 39u, 256u, 1024u}) {
             std::vector<uint32_t> seen(tokens, 0u);
             for (uint32_t id = 0; id < n; ++id) {
@@ -777,6 +787,11 @@ static void test_partition_and_capacity() {
     REQUIRE(c::reduce_workers(16u) == 15u && c::reduce_range(0u, 16u, 1024u).count() == 0u);
     REQUIRE(c::reduce_range(8u, 16u, 1024u).count() == 72u && c::reduce_range(1u, 16u, 1024u).count() == 64u);
     REQUIRE(c::reduce_range(8u, 16u, 1024u).stride == 1u && c::reduce_range(1u, 16u, 1024u).stride == 1u);
+    // On 32-AIV (8 Send + 24 Reduce) BS1024: 9-token head-start yields 35..36
+    // dedicated tokens vs 26 collab tokens (31 active reducers, 9 QPs unchanged).
+    REQUIRE(c::reduce_workers(32u) == 31u && c::reduce_range(0u, 32u, 1024u).count() == 0u);
+    REQUIRE(c::reduce_range(8u, 32u, 1024u).count() == 36u && c::reduce_range(31u, 32u, 1024u).count() == 35u);
+    REQUIRE(c::reduce_range(1u, 32u, 1024u).count() == 26u && c::reduce_range(7u, 32u, 1024u).count() == 26u);
     ShapeConfig s{1, 0, 1, 2, 1, 1, 32, 5120, 2304, 1, 0};
     const auto ub = c::ub_plan(s, true, true);
     REQUIRE(ub.ok && ub.q < s.hidden && ub.used <= deep_gemm::UBSizeBytes);
@@ -2184,9 +2199,134 @@ static void test_simt_batch_send() {
     }
 }
 
+static void test_stage14_32aiv_and_aggregation() {
+    // 1. 32-AIV (8 Send + 24 Reduce) full replay with R0 AllRankReady and S0 PeerAbort
+    //    single-point aggregation: only R0 (id==8) reads c_return_ctrl and only S0
+    //    (id==0) runs full stopped(), while all 31 other AIVs read 1 private slot.
+    {
+        World world(4, 256, 6, 0, 16, 32);
+        world.peer_mte = true;
+        for (auto& r : world.ranks)
+            for (auto& a : r->adapters) {
+                a->enable_simt_batch = true;
+                a->urma_first = true;
+                a->queue_capacity = 256u;
+                a->aggregate_ready = true;
+                a->aggregate_stop = true;
+            }
+        world.finish();
+        world.verify();
+        for (const auto& r : world.ranks) {
+            const auto p = c::private_layout(r->run.shape.num_block_slots, 32u, 4u);
+            REQUIRE(r->adapters[0]->private_load(p.all_rank_ready) == r->run.epoch);
+            REQUIRE(r->adapters[0]->private_load(p.pool_stop) == 0u);
+            for (uint32_t w = 0u; w < 32u; ++w) {
+                const auto& a = *r->adapters[w];
+                if (w == 8u) REQUIRE(a.ready_ctrl_reads > 0u);
+                else REQUIRE(a.ready_ctrl_reads == 0u);
+                if (w == 0u) REQUIRE(a.full_stop_calls > 0u);
+                else REQUIRE(a.full_stop_calls == 0u);
+            }
+        }
+    }
+    // 2. S0 single-point PeerAbort broadcast on 32-AIV: injecting PeerAbort stops
+    //    all 32 AIVs cleanly via p.pool_stop without any non-S0 worker polling
+    //    PeerAbort directly, and no CEnd is published.
+    {
+        World world(4, 128, 6, 0, 16, 32);
+        world.hold_gdone = 0u;
+        for (auto& r : world.ranks)
+            for (auto& a : r->adapters) {
+                a->aggregate_ready = true;
+                a->aggregate_stop = true;
+            }
+        for (uint32_t step = 0u; step < 4u; ++step) world.progress();
+        auto& r0 = *world.ranks[0];
+        *signal_ptr(r0.run.workspace_base, r0.run.regions.peer_abort, 2u) = r0.run.epoch;
+        bool all_stopped = false;
+        for (uint32_t step = 0u; step < 30u && !all_stopped; ++step) {
+            world.progress();
+            all_stopped = true;
+            for (uint32_t w = 0u; w < 32u; ++w)
+                if (r0.engines[w]->step() != c::Progress::stopped) all_stopped = false;
+        }
+        const auto p = c::private_layout(r0.run.shape.num_block_slots, 32u, 4u);
+        REQUIRE(all_stopped);
+        REQUIRE(r0.adapters[0]->private_load(p.pool_stop) == r0.run.epoch);
+        REQUIRE(*signal_ptr(r0.run.workspace_base, r0.run.regions.c_end) == 0u);
+        REQUIRE(r0.adapters[0]->full_stop_calls > 0u);
+        for (uint32_t w = 1u; w < 32u; ++w) REQUIRE(r0.adapters[w]->full_stop_calls == 0u);
+    }
+    // 3. Late-joining cross-pool Reduce helpers (ids 16..31 joining after Send has
+    //    already started on ids 0..15) complete 32-AIV Reduce bit-exact with zero
+    //    c_return_ctrl reads on all 16 helper workers.
+    {
+        World world(4, 256, 6, 0, 16, 32);
+        world.peer_mte = true;
+        for (auto& r : world.ranks)
+            for (auto& a : r->adapters) {
+                a->enable_simt_batch = true;
+                a->urma_first = true;
+                a->queue_capacity = 256u;
+                a->aggregate_ready = true;
+                a->aggregate_stop = true;
+            }
+        // Step only permanent Combine AIVs 0..15 while helpers 16..31 are still
+        // running another pool (e.g., Pool W / Pool S).
+        for (uint32_t step = 0u; step < 12u; ++step) world.progress(16u);
+        // Now helpers 16..31 join and complete Reduce alongside 0..15.
+        world.finish();
+        world.verify();
+        for (const auto& r : world.ranks) {
+            for (uint32_t w = 16u; w < 32u; ++w) {
+                REQUIRE(r->engines[w]->reduced);
+                REQUIRE(r->adapters[w]->ready_ctrl_reads == 0u);
+                REQUIRE(r->adapters[w]->full_stop_calls == 0u);
+            }
+        }
+    }
+    // 4. 128-slot OOO window beyond offset 64 + single-VF streaming miss:
+    //    hold block 0 while releasing blocks >= 64 on a B=80 ring before DEnd;
+    //    verify no wasted fast_probe_calls on stalled head and SIMT OOO covers d>=64.
+    {
+        constexpr uint32_t slots = 96u;
+        World world(1, 1600, 6, 0, slots, 4);
+        world.hold_gdone = 0u;
+        world.hold_dend = true;
+        auto& r0 = *world.ranks[0];
+        REQUIRE(r0.blocks.size() >= 68u && r0.blocks.size() <= slots);
+        for (auto& r : world.ranks)
+            for (auto& a : r->adapters) {
+                a->enable_simt_batch = true;
+                a->queue_capacity = 1024u;
+            }
+        for (uint32_t step = 0u; step < 90u && r0.published < r0.blocks.size(); ++step) world.progress();
+        REQUIRE(r0.published == r0.blocks.size());
+        // While head block 0 is stalled, probe_batch must be skipped (single VF miss).
+        REQUIRE(r0.adapters[0]->fast_probe_calls == 0u && r0.adapters[0]->ooo_probe_calls > 0u);
+        // Release blocks 64..67 (beyond old 64-slot OOO cliff) while holding block 0.
+        for (uint32_t b = 64u; b < 68u; ++b)
+            *signal_ptr(r0.run.workspace_base, r0.run.regions.g_done, b) = 1u;
+        for (uint32_t step = 0u; step < 4u; ++step) world.progress();
+        for (uint32_t i = 0u; i < c::groups(4).send; ++i) {
+            const auto& a = *r0.adapters[i];
+            REQUIRE(a.ooo_desc_calls > 0u && a.simt_batches > 0u && a.bypassed >= 4u);
+            REQUIRE(a.fast_probe_calls == 0u);
+            REQUIRE(r0.engines[i]->next_block == 0u && r0.engines[i]->high_water == 68u);
+            REQUIRE((r0.engines[i]->ooo_mask[1] & 0xfu) == 0xfu);
+        }
+        // Release remaining blocks and DEnd; verify full advancement and bit-exact Y.
+        world.hold_gdone = kNone;
+        world.hold_dend = false;
+        world.finish();
+        world.verify();
+    }
+}
+
 int main() {
     test_partition_and_capacity(); std::puts("PASS partition and UB capacity");
     test_simt_batch_send(); std::puts("PASS SIMT batch send, URMA-first overlap, backpressure and bad-route fallback");
+    test_stage14_32aiv_and_aggregation(); std::puts("PASS Stage 14 32-AIV (8+24), R0 AllRankReady, S0 PeerAbort and late Reduce helpers");
     test_segment_mte(5120, 5); test_segment_mte(51200, 2); std::puts("PASS whole-row two to five-stage MTE, odd segments, reuse and empty drains");
     test_mixed_mte_and_exit_paths(); std::puts("PASS mixed MTE/URMA rows, backpressure, invalid row and stop during drain");
     test_stop_interval(); std::puts("PASS local/peer/pool stop cadence and unsent suffix after backpressure");

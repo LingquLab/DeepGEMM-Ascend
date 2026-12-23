@@ -192,7 +192,7 @@ def run_phase(args, root):
                                  for rank in samples}
     if mode.startswith("d7"):
         report["timeline"] = combine_timeline.collect(opts.log_dir, map(int, samples),
-                                                       warmup, iterations)
+                                                       warmup, iterations, aivs=aivs)
     elif mode == "full":
         report["full_timeline"] = combine_timeline.collect_full(opts.log_dir, map(int, samples),
                                                                 warmup, iterations, aivs=aivs)

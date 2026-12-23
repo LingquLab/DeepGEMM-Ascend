@@ -46,7 +46,7 @@ __aicore__ inline Groups groups(uint32_t n) {
     if (!n || n > kMaxAIVCores) return {};
     if (n == 1u) return {1u, 1u};
     const uint32_t s = DEEP_GEMM_COMBINE_SEND_WORKERS != 0 ?
-        DEEP_GEMM_COMBINE_SEND_WORKERS : n / 2u;
+        DEEP_GEMM_COMBINE_SEND_WORKERS : (n > 16u ? 8u : n / 2u);
     return s > 0u && s < n ? Groups{s, n - s} : Groups{};
 }
 
@@ -57,14 +57,17 @@ struct ReduceRange {
     }
 };
 
-// Collaborative Reduce (Stage 13C): S0 (id == 0 when n > 1) stays dedicated to
-// Send/Finish coordination so advance_finish() never waits on Reduce.
-// Dedicated Reduce workers [g.send, n) own slots [0, g.reduce) and take 9:8
-// weight vs non-S0 Send workers [1, g.send) (exact 72 vs 64 on EP32 BS1024
-// 16-AIV), matching the measured ~8.0 us late-entry offset of S1..S7 once
-// S1..S7 pre-build TokenPlans in one shot during tail_wait.
+// Collaborative Reduce (Stage 13C / 14): S0 (id == 0 when n > 1) stays
+// dedicated to Send/Finish coordination so advance_finish() never waits on
+// Reduce. Dedicated Reduce workers [g.send, n) own slots [0, g.reduce).
+// When g.reduce <= g.send (including 16-AIV 8+8), keep the exact 9:8 weight
+// (72 vs 64 on BS1024). When g.reduce > g.send (e.g. 24-AIV 8+16, 32-AIV 8+24),
+// give each dedicated worker a fixed 9-token head-start matching S1..S7's ~8 us
+// late entry and split the remainder evenly across all (g.reduce + collab)
+// workers so both groups finish within <1 us across BS256/BS1024.
 // Both groups take contiguous slices (stride == 1) for coalesced output_y writes
 // and batch UB metadata prefetch.
+inline constexpr uint32_t kDedicatedReduceHeadStartTokens = 9u;
 __aicore__ inline uint32_t reduce_workers(uint32_t n) { return n <= 1u ? 1u : n - 1u; }
 __aicore__ inline uint32_t reduce_slot(uint32_t id, uint32_t n) {
     if (n <= 1u) return 0u;
@@ -79,10 +82,21 @@ __aicore__ inline ReduceRange reduce_range(uint32_t id, uint32_t n, uint32_t num
     const auto g = groups(n);
     if (!g.send || !g.reduce) return {num_tokens, num_tokens, 1u};
     const uint32_t collab = g.send - 1u;
-    const uint32_t weight_ded = 9u * g.reduce;
-    const uint32_t weight_all = weight_ded + 8u * collab;
-    const uint32_t split = (!collab || num_tokens <= g.reduce) ? num_tokens :
-        static_cast<uint32_t>((uint64_t{num_tokens} * weight_ded + (weight_all - 1u)) / weight_all);
+    uint32_t split = num_tokens;
+    if (collab && num_tokens > g.reduce) {
+        if (g.reduce <= g.send) {
+            const uint32_t weight_ded = 9u * g.reduce;
+            const uint32_t weight_all = weight_ded + 8u * collab;
+            split = static_cast<uint32_t>(
+                (uint64_t{num_tokens} * weight_ded + (weight_all - 1u)) / weight_all);
+        } else {
+            const uint64_t extra = uint64_t{g.reduce} * kDedicatedReduceHeadStartTokens;
+            if (num_tokens > extra) {
+                const uint64_t rem = (uint64_t{num_tokens - extra} * collab) / (g.reduce + collab);
+                split = num_tokens - static_cast<uint32_t>(rem);
+            }
+        }
+    }
     if (id >= g.send) {
         const uint32_t slot = id - g.send;
         const uint32_t q = split / g.reduce, r = split % g.reduce;
@@ -121,7 +135,7 @@ struct PeerChannelIndex {
 static_assert(sizeof(PeerChannelIndex) == 8u);
 
 struct PrivateLayout {
-    uint64_t data_done, notify_done, reduce_done, errors, tasks;
+    uint64_t data_done, notify_done, reduce_done, errors, all_rank_ready, pool_stop, tasks;
     uint64_t peer_channels, peer_channel_stride, bytes;
     __aicore__ uint64_t send_done(uint32_t s, uint32_t i, Groups g) const {
         return uint64_t{s} * g.send + i;
@@ -134,7 +148,9 @@ __aicore__ inline PrivateLayout private_layout(uint32_t slots, uint32_t workers,
     p.notify_done = p.data_done + g.send;
     p.reduce_done = p.notify_done + g.send;
     p.errors = p.reduce_done + reduce_workers(workers);
-    p.tasks = (p.errors + workers) * kSignalStrideBytes;
+    p.all_rank_ready = p.errors + workers;
+    p.pool_stop = p.all_rank_ready + 1u;
+    p.tasks = (p.pool_stop + 1u) * kSignalStrideBytes;
     uint64_t bytes = 0;
     if (!checked_mul_u64(uint64_t{slots} * g.send, sizeof(SlotTask), bytes) ||
         !checked_add_u64(p.tasks, bytes, bytes) ||
@@ -155,7 +171,7 @@ struct UBPlan {
 // are reserved for synchronous mte_copy, Queue::flush, and metadata MTE2 loads.
 inline constexpr uint32_t kMaxSendMteStages = 5u;
 inline constexpr uint32_t kRowBatchBlocks = 12u;
-inline constexpr uint32_t kOooWindow = 64u;
+inline constexpr uint32_t kOooWindow = 128u;
 inline constexpr uint32_t kRampUpBlocks = 2u;
 inline constexpr uint32_t kSimtThreads = 192u;
 inline constexpr uint32_t kSimtWarps = kSimtThreads / 32u;

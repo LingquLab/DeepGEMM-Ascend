@@ -26,9 +26,10 @@ struct PeerChannels {
     uint32_t worker;
     __gm__ PeerChannelIndex* entries = nullptr;
 
-    __aicore__ PeerChannels(const RunConfig& r, uint32_t id, const PrivateLayout& p)
+    __aicore__ PeerChannels(const RunConfig& r, uint32_t id, const PrivateLayout& p, uint32_t pool_size = 0u)
         : run(r), worker(id) {
-        if (id < groups(r.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)]).send)
+        const uint32_t n = pool_size ? pool_size : r.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
+        if (id < groups(n).send)
             entries = region_ptr<PeerChannelIndex>(r.workspace_base, r.regions.c_private_progress,
                 p.peer_channels + uint64_t{id} * p.peer_channel_stride);
     }

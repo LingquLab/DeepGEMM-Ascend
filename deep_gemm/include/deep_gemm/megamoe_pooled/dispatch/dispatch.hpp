@@ -1322,10 +1322,11 @@ void vf_claim_task(__gm__ uint8_t* task_base, __gm__ uint64_t* owner_tags, __ubu
         const uint32_t owner = o < pool_size ? o : o - pool_size;
         auto* task = reinterpret_cast<__gm__ CopyTask*>(
             task_base + static_cast<uint64_t>(owner) * kWorkerTaskAreaBytes) + (index % kTaskSlots);
-        // The existing stage-1 tag proves initial state reset even on the first epoch.
-        const uint64_t started = step < size
-            ? asc_ldcg(owner_tags + owner * (kSignalStrideBytes / sizeof(uint64_t))) : 0ull;
-        const uint64_t tag = step < size && (started >> 32u) == epoch ? asc_ldcg(&task->state) : 0ull;
+        // In Split32, owner_tags is nullptr (all owners cleared task states before RouteReady),
+        // cutting GM ldcg reads in half on every claim scan!
+        const bool owner_ok = (owner_tags == nullptr) ||
+            (step < size && (asc_ldcg(owner_tags + owner * (kSignalStrideBytes / sizeof(uint64_t))) >> 32u) == epoch);
+        const uint64_t tag = (step < size && owner_ok) ? asc_ldcg(&task->state) : 0ull;
         const bool ready = (tag >> 32u) == epoch && (tag & 3u) == 1u;
         uint32_t active_mask = asc_ballot(ready);
         while (active_mask != 0u) {
@@ -3172,7 +3173,8 @@ struct DeviceIO {
         const uint32_t size = owners * kTaskSlots;
         auto* result = ub_at<uint64_t>(kUbMetaOff);
         asc_vf_call<vf_claim_task<>>(dim3(kSimtWarpSize, 1, 1),
-            task_base_bytes(l), barrier_slot_ptr(l, 0u), result, run.epoch, owners, owner_base, pool_size, task_cursor);
+            task_base_bytes(l), split32 ? nullptr : barrier_slot_ptr(l, 0u), result,
+            run.epoch, owners, owner_base, pool_size, task_cursor);
         pipe_fence<PIPE_V, PIPE_S>(5u);
         const uint64_t tag = result[0];
         if (!tag) {
@@ -4983,7 +4985,11 @@ struct DeviceIO {
         }
 
         const uint32_t owners = L < kMaxParallelOwners ? L : kMaxParallelOwners;
-        task_cursor = (rx_id * (kTaskSlots + 1u)) % (owners * kTaskSlots);
+        // Start dedicated RX helpers on disjoint slots 0..6 of Owner 0 (e0) so Block 0's 7
+        // offloaded 16-row chunks are claimed in 1 warp pass with ZERO CAS conflict!
+        task_cursor = is_owner
+            ? ((rx_id * kTaskSlots) % (owners * kTaskSlots))
+            : ((rx_id - L) % (kBlockTaskSlots - 1u));
 
         if (!is_owner) {
             // Dedicated Copy Helper (10 cores at L=6): enter pool_barrier(5u) and copy CopyTasks nonstop!

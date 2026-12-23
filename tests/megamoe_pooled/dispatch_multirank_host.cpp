@@ -524,6 +524,7 @@ struct TileXRDomainState {
                               ACL_MEMCPY_DEVICE_TO_HOST));
 
         std::vector<RemoteMem> local_table;
+        UdmaInfoHdr local_hdr{};
         if (intra_node_urma) {
             struct MeshView {
                 uint32_t version, slots, connected, local, mask, ready;
@@ -543,7 +544,6 @@ struct TileXRDomainState {
                 return false;
             }
             mesh_info = mesh.info;
-            UdmaInfoHdr local_hdr{};
             ACL_CHECK(aclrtMemcpy(&local_hdr, sizeof(local_hdr), reinterpret_cast<void*>(mesh.info),
                                   sizeof(local_hdr), ACL_MEMCPY_DEVICE_TO_HOST));
             local_table.resize(static_cast<size_t>(world) * 8u);
@@ -597,6 +597,59 @@ struct TileXRDomainState {
             split32_sq_is_fm.assign(kSplit32NumSqs, 0u);
             peer_urma_base.assign(world, 0ull);
 
+            // Populate 128 B compact QP descriptor (kDispatchTileXRCompactMagic) for zero-pointer-chase bind().
+            struct HostWQCtx {
+                uint32_t wqn;
+                uint64_t bufAddr;
+                uint32_t baseBkShift;
+                uint32_t depth;
+                uint64_t headAddr;
+                uint64_t tailAddr;
+                uint32_t dbMode;
+                uint64_t dbAddr;
+                uint32_t sl;
+                uint32_t localTokenId;
+                uint64_t wqeCntAddr;
+                uint64_t amoAddr;
+            };
+            struct HostCQCtx {
+                uint32_t cqn;
+                uint64_t bufAddr;
+                uint32_t baseBkShift;
+                uint32_t depth;
+                uint64_t headAddr;
+                uint64_t tailAddr;
+                uint32_t dbMode;
+                uint64_t dbAddr;
+            };
+            auto fill_compact_qp = [&](DispatchTileXRChannel& ch, const UdmaInfoHdr& hdr,
+                                       uint32_t rep_peer, uint32_t qp_idx) {
+                const uint64_t entry = static_cast<uint64_t>(rep_peer) * hdr.count + qp_idx;
+                const uint64_t sq_addr = hdr.sq + entry * sizeof(HostWQCtx);
+                const uint64_t cq_addr = hdr.scq + entry * sizeof(HostCQCtx);
+                HostWQCtx wq{};
+                HostCQCtx cq{};
+                ACL_CHECK(aclrtMemcpy(&wq, sizeof(wq), reinterpret_cast<void*>(sq_addr), sizeof(wq), ACL_MEMCPY_DEVICE_TO_HOST));
+                ACL_CHECK(aclrtMemcpy(&cq, sizeof(cq), reinterpret_cast<void*>(cq_addr), sizeof(cq), ACL_MEMCPY_DEVICE_TO_HOST));
+                if (wq.bufAddr != 0u && wq.headAddr != 0u && wq.tailAddr != 0u && wq.wqeCntAddr != 0u &&
+                    wq.baseBkShift == 6u && cq.bufAddr != 0u && cq.tailAddr != 0u) {
+                    ch.sq_ctx = sq_addr;
+                    ch.cq_ctx = cq_addr;
+                    ch.sq_buf_addr = wq.bufAddr;
+                    ch.sq_head_addr = wq.headAddr;
+                    ch.sq_tail_addr = wq.tailAddr;
+                    ch.sq_wqe_cnt_addr = wq.wqeCntAddr;
+                    ch.cq_buf_addr = cq.bufAddr;
+                    ch.cq_tail_addr = cq.tailAddr;
+                    ch.local_token_hi = static_cast<uint64_t>(wq.localTokenId) << 32u;
+                    ch.sq_depth = wq.depth;
+                    ch.cq_depth = cq.depth;
+                    ch.magic = kDispatchTileXRCompactMagic;
+                } else {
+                    ch.magic = kDispatchTileXRFastMagic;
+                }
+            };
+
             const uint32_t rep_clos_peer = (rank + 8u) % world;
             for (uint32_t idx = 0u; idx < kSplit32NumSqs; ++idx) {
                 const uint32_t w = idx / kSplit32MaxSqsPerTx;
@@ -622,6 +675,7 @@ struct TileXRDomainState {
                     h_sq_ch[idx].bytes = sym_bytes;
                     h_sq_ch[idx].peer = fm_peer;
                     h_sq_ch[idx].qp = fm_qp;
+                    fill_compact_qp(h_sq_ch[idx], local_hdr, fm_peer, fm_qp);
                 } else {
                     uint32_t qp_slot = 0u;
                     if (w < 8u) qp_slot = (s == 0u) ? w : (8u + w);
@@ -645,8 +699,8 @@ struct TileXRDomainState {
                     h_sq_ch[idx].bytes = sym_bytes;
                     h_sq_ch[idx].peer = rep_clos_peer;
                     h_sq_ch[idx].qp = qp;
+                    fill_compact_qp(h_sq_ch[idx], info, rep_clos_peer, qp);
                 }
-                h_sq_ch[idx].magic = kDispatchTileXRFastMagic;
             }
             const size_t sq_cache_bytes = h_sq_cache.size() * sizeof(DispatchTileXRPeerCacheEntry);
             ACL_CHECK(aclrtMalloc(&d_net_peer_cache, sq_cache_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
@@ -1010,6 +1064,18 @@ int main(int argc, char** argv) {
     void* d_x = static_cast<uint8_t*>(d_sym) + x_off;
     void* d_sf = static_cast<uint8_t*>(d_sym) + sf_off;
     void* d_mailboxes = static_cast<uint8_t*>(d_sym) + mbox_off;
+    if (use_split32) {
+        const auto s32_layout = compute_private_layout(
+            run.shape, false, 0u, 0u, 0u, kDefaultPayloadBatchRows, 0u, kMaxAIVCores, true);
+        std::vector<Split32TxStaticTable> h_static(kSplit32TxWorkers);
+        populate_split32_tx_static_tables(h_static.data(), send_order, world, kL, rank);
+        ACL_CHECK(aclrtMemcpy(
+            static_cast<uint8_t*>(d_ws) + run.regions.d_send_staging.offset + s32_layout.static_route_table_off,
+            h_static.size() * sizeof(Split32TxStaticTable),
+            h_static.data(),
+            h_static.size() * sizeof(Split32TxStaticTable),
+            ACL_MEMCPY_HOST_TO_DEVICE));
+    }
 
     // Build CommChannelDesc table:
     //   - Split32: 31 indexed SQ channels at [0..30] (w*2 + s) + kAbortControl (kD & kC)

@@ -326,6 +326,69 @@ struct alignas(16) Split32BucketInfo {
 };
 static_assert(sizeof(Split32BucketInfo) == 16u);
 
+inline constexpr uint32_t kSplit32StaticTableMagic = 0x53333254u;  // "S32T"
+
+// Host-precomputed immutable per-TX-worker routing table (depends only on static topology
+// (mode, R, L, self, worker); reusable across unlimited rounds, T, and routing distributions).
+struct alignas(64) Split32TxStaticTable {
+    uint32_t magic;
+    uint32_t mode;
+    uint32_t num_ranks;
+    uint32_t local_experts;
+    uint32_t self_rank;
+    uint32_t worker_id;
+    uint32_t reserved[10];
+    uint8_t own_map[kSplit32Ranks * kFastWqeMaxLocalExperts];
+    Split32BucketInfo bucket_info[kSplit32MaxBuckets];
+    uint32_t group_span[2u * kSplit32MaxSqsPerTx * kFastWqeMaxLocalExperts * 2u];
+};
+static_assert(sizeof(Split32TxStaticTable) == 2624u);
+
+#ifndef __CCE__
+inline void populate_split32_tx_static_tables(
+    Split32TxStaticTable* out_tables,
+    SendOrderMode mode,
+    uint32_t R,
+    uint32_t L,
+    uint32_t self
+) {
+    const uint32_t num_phases = (mode == SendOrderMode::kFlat) ? 1u : 2u;
+    for (uint32_t w = 0u; w < kSplit32TxWorkers; ++w) {
+        auto& tbl = out_tables[w];
+        std::memset(&tbl, 0, sizeof(tbl));
+        tbl.magic = kSplit32StaticTableMagic;
+        tbl.mode = static_cast<uint32_t>(mode);
+        tbl.num_ranks = R;
+        tbl.local_experts = L;
+        tbl.self_rank = self;
+        tbl.worker_id = w;
+        std::memset(tbl.own_map, 0xff, sizeof(tbl.own_map));
+        uint32_t cursor = 0u;
+        for (uint32_t ph = 0u; ph < num_phases; ++ph) {
+            for (uint32_t sq = 0u; sq < kSplit32MaxSqsPerTx; ++sq) {
+                for (uint32_t el = 0u; el < L; ++el) {
+                    const uint32_t start = cursor;
+                    for (uint32_t p = 0u; p < R; ++p) {
+                        if (p == self) continue;
+                        const auto tgt = split32_route_target(mode, self, p, el);
+                        if (tgt.worker == w && tgt.sq_slot == sq && tgt.phase == ph) {
+                            if (cursor < kSplit32MaxBuckets) {
+                                tbl.own_map[p * L + el] = static_cast<uint8_t>(cursor);
+                                tbl.bucket_info[cursor] = Split32BucketInfo{p, el, ph, sq};
+                            }
+                            ++cursor;
+                        }
+                    }
+                    const uint32_t gidx = ((ph * kSplit32MaxSqsPerTx + sq) * L + el) * 2u;
+                    tbl.group_span[gidx + 0u] = start;
+                    tbl.group_span[gidx + 1u] = cursor;
+                }
+            }
+        }
+    }
+}
+#endif
+
 // 64 B WQE range descriptor for Split32 expert-indexed count-in-Ready path.
 struct alignas(64) Split32WqeRange {
     uint64_t x_dst_rel;       // remote offset from peer_cache[peer].remote_base to first X row
@@ -833,6 +896,7 @@ struct DispatchPrivateLayout {
     uint64_t batch_sf_src_off = 0u;
     uint64_t phase0_done_off = 0u;
     uint64_t ready_val_src_off = 0u;
+    uint64_t static_route_table_off = 0u;
     uint64_t meta_send_staging_off = 0u;
     uint64_t send_payload_staging_off = 0u;
     uint64_t trace_buf_off = 0u;
@@ -961,6 +1025,10 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
             if (!detail::alloc_subregion(c_send,
                                          static_cast<uint64_t>(kSplit32TxWorkers) * kSplit32MaxReadyValsPerWorker,
                                          sizeof(uint64_t), l.ready_val_src_off)) {
+                return l;
+            }
+            if (!detail::alloc_subregion(c_send, kSplit32TxWorkers, sizeof(Split32TxStaticTable),
+                                         l.static_route_table_off)) {
                 return l;
             }
         }

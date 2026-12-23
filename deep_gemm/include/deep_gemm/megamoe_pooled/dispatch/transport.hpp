@@ -185,16 +185,19 @@ static_assert(kUbDispatchWindowBytes <= UBSizeBytes, "Dispatch UB window exceeds
 
 // TX worker overlay (aliased over [kUbFastWqePeerCacheOff .. kUbMetaOff))
 inline constexpr uint32_t kUbS32PeerCacheOff = kUbFastWqePeerCacheOff;
-inline constexpr uint32_t kUbS32OwnMapOff =
+inline constexpr uint32_t kUbS32StaticTableOff =
     ub_align(kUbS32PeerCacheOff +
              kSplit32MaxSqsPerTx * kSplit32Ranks * static_cast<uint32_t>(sizeof(DispatchTileXRPeerCacheEntry)));
-inline constexpr uint32_t kUbS32BucketCntOff = ub_align(kUbS32OwnMapOff + kSplit32Ranks * kFastWqeMaxLocalExperts);
+inline constexpr uint32_t kUbS32OwnMapOff =
+    kUbS32StaticTableOff + static_cast<uint32_t>(offsetof(Split32TxStaticTable, own_map));
 inline constexpr uint32_t kUbS32BucketInfoOff =
-    ub_align(kUbS32BucketCntOff + kSplit32MaxBuckets * static_cast<uint32_t>(sizeof(uint32_t)));
+    kUbS32StaticTableOff + static_cast<uint32_t>(offsetof(Split32TxStaticTable, bucket_info));
 inline constexpr uint32_t kUbS32GroupSpanOff =
-    ub_align(kUbS32BucketInfoOff + kSplit32MaxBuckets * static_cast<uint32_t>(sizeof(Split32BucketInfo)));
+    kUbS32StaticTableOff + static_cast<uint32_t>(offsetof(Split32TxStaticTable, group_span));
+inline constexpr uint32_t kUbS32BucketCntOff =
+    ub_align(kUbS32StaticTableOff + static_cast<uint32_t>(sizeof(Split32TxStaticTable)));
 inline constexpr uint32_t kUbS32ErrOff =
-    ub_align(kUbS32GroupSpanOff + 2u * kSplit32MaxSqsPerTx * kFastWqeMaxLocalExperts * 2u * sizeof(uint32_t));
+    ub_align(kUbS32BucketCntOff + kSplit32MaxBuckets * static_cast<uint32_t>(sizeof(uint32_t)));
 inline constexpr uint32_t kUbS32RangesOff = ub_align(kUbS32ErrOff + kUbAlignBytes);
 inline constexpr uint32_t kUbS32RoutesOff =
     ub_align(kUbS32RangesOff + kFastWqeMaxRanges * static_cast<uint32_t>(sizeof(Split32WqeRange)));

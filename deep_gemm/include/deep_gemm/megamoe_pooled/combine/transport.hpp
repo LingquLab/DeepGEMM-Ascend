@@ -39,7 +39,7 @@ struct Queue {
     __gm__ TileXR::UDMAWQCtx* sq = nullptr;
     __gm__ TileXR::UDMACQCtx* cq = nullptr;
     __ubuf__ uint8_t* scratch;
-    uint32_t head = 0, committed = 0, tail = 0, cq_tail = 0, posted_cq = 0, staged = 0;
+    uint32_t head = 0, committed = 0, signaled_head = 0, tail = 0, cq_tail = 0, posted_cq = 0, staged = 0;
     uint32_t error = 0, qp = 0, domain = 0, device = 0, physical_sq = 0, physical_cq = 0;
     uint64_t issued = 0, retired = 0;
 #ifdef DEEP_GEMM_COMBINE_D7
@@ -78,7 +78,7 @@ struct Queue {
             error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
         }
         TileXR::UDMADeviceQueueState mem;
-        head = committed = mem.Load(sq->headAddr);
+        head = committed = signaled_head = mem.Load(sq->headAddr);
         tail = mem.Load(sq->tailAddr);
         cq_tail = posted_cq = mem.Load(cq->tailAddr);
         if (head != tail) { error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false; }
@@ -122,7 +122,42 @@ struct Queue {
         trace.publish(staged, copy_begin, copy_done, db_begin, DeviceMemOps::now_cycle());
 #endif
         committed = head;
+        signaled_head = head;
         staged = 0;
+    }
+
+    __aicore__ bool has_unsignaled() const { return sq && !error && committed != signaled_head; }
+
+    // Append one hardware-validated fencing NOP WQE (opcode 0x11) to retire
+    // prior unsignaled WRITEs when an epoch ends on an all-MTE tail or aborts.
+    __aicore__ bool flush_checkpoint_nop() {
+        if (!has_unsignaled() || staged) return true;
+        if (!can_reserve_batch(1u, 1u)) return false;
+        auto* wqe = scratch;
+        TileXR::UDMAClearWqeScratch(wqe, kWqeBytes);
+        auto* sqe = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe);
+        sqe->sqeBbIdx = head % sq->depth;
+        sqe->opcode = 0x11u;
+        sqe->flag = TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION | 0x0Du;
+        sqe->owner = ((head / sq->depth) & 1u) == 0u ? 1u : 0u;
+        asc_sync_data_barrier(DSB_UB);
+        fence<PIPE_S, PIPE_MTE3>(6u);
+        const uint32_t start = committed % sq->depth;
+        asc_copy_ub2gm_align(
+            reinterpret_cast<__gm__ uint8_t*>(sq->bufAddr + uint64_t{start} * kWqeBytes),
+            wqe, 1, kWqeBytes, static_cast<asc_store_l2_cache_mode>(12),
+            kWqeBytes, kWqeBytes);
+        fence<PIPE_MTE3, PIPE_S>(6u);
+        asc_sync_data_barrier(DSB_DDR);
+        ++head;
+        ++issued;
+        TileXR::UDMADeviceQueueState mem;
+        mem.Store(sq->headAddr, head);
+        mem.Store(sq->wqeCntAddr, ++posted_cq);
+        TileXR::UDMARingDoorbell(head, sq);
+        committed = head;
+        signaled_head = head;
+        return true;
     }
 
     __aicore__ bool can_reserve_batch(uint32_t wqes, uint32_t batches) const {
@@ -133,11 +168,15 @@ struct Queue {
 
     // Publish an externally built UB WQE slice (from SIMT VF) directly to GM SQ.
     // Caller must ensure staged == 0 and head == committed before calling.
-    // When pre_flagged is true, the VF already set ORDERED_COMPLETION and
-    // PIPE_V -> PIPE_MTE3 ordering was established, avoiding a PIPE_S stall.
-    __aicore__ void flush_external(__ubuf__ uint8_t* buf, uint32_t rows, bool pre_flagged = false) {
+    // When pre_flagged is true, the VF already set (or intentionally omitted)
+    // ORDERED_COMPLETION and PIPE_V -> PIPE_MTE3 ordering was established.
+    // When signaled is false, intermediate data batches ring the doorbell
+    // without STRONG_ORDER or CQE generation; a subsequent signaled batch (or
+    // flush_checkpoint_nop()) retires all prior WQEs in one CQE.
+    __aicore__ void flush_external(__ubuf__ uint8_t* buf, uint32_t rows,
+                                   bool pre_flagged = false, bool signaled = true) {
         if (!rows || error) return;
-        if (!pre_flagged) {
+        if (!pre_flagged && signaled) {
             auto* last = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(buf + (rows - 1u) * kWqeBytes);
             last->flag = TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
             asc_sync_data_barrier(DSB_UB);
@@ -165,7 +204,7 @@ struct Queue {
         issued += rows;
         TileXR::UDMADeviceQueueState mem;
         mem.Store(sq->headAddr, head);
-        mem.Store(sq->wqeCntAddr, ++posted_cq);
+        if (signaled) mem.Store(sq->wqeCntAddr, ++posted_cq);
 #ifdef DEEP_GEMM_COMBINE_D7
         const auto db_begin = DeviceMemOps::now_cycle();
 #endif
@@ -174,6 +213,7 @@ struct Queue {
         trace.publish(rows, copy_begin, copy_done, db_begin, DeviceMemOps::now_cycle());
 #endif
         committed = head;
+        if (signaled) signaled_head = head;
     }
 
     // bind() has verified both fixed depths. Reserve room for the completion
@@ -312,8 +352,8 @@ struct Queue {
         return submit(sequence);
     }
 
-    // Continue the bounded poll only after retiring a valid, available CQE.
-    __aicore__ bool can_poll() const { return sq && !error && tail != committed; }
+    // Continue the bounded poll only when at least one signaled CQE is pending.
+    __aicore__ bool can_poll() const { return sq && !error && tail != committed && posted_cq != cq_tail; }
     __aicore__ bool poll_one() {
         if (!can_poll()) return false;
 #ifdef DEEP_GEMM_COMBINE_D7
@@ -386,13 +426,14 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_poll_all_ready(
 }
 
 // 192-thread (6-warp, 1 row/thread, zero register spill) SIMT VF for batch
-// route validation, URMA/MTE prefix-sum classification, and parallel 64-byte
-// TileXR WRITE WQE construction with pre-set ORDERED_COMPLETION flags.
+// route validation, URMA/MTE classification, non-blocking 2D Ring peer
+// clustering (lock-free UB counting sort), and parallel 64-byte TileXR WRITE
+// WQE construction with optional ORDERED_COMPLETION on the final WQE.
 __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_send_batch_vf(
     __ubuf__ SimtBatchHeader* header,
     __ubuf__ const uint8_t* row_cache,
     __ubuf__ const CachedPeer* peers,
-    __ubuf__ uint32_t* urma_prefix,
+    __ubuf__ uint32_t* scratch_u32,
     __ubuf__ SimtMteJob* mte_jobs,
     __ubuf__ uint8_t* wqe_out) {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
@@ -416,8 +457,17 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
     const uint64_t shared_out_bytes = header->shared_out_bytes;
     const uint64_t max_return_id = header->max_return_id;
 
+    __ubuf__ uint32_t* row_bucket = scratch_u32;
+    __ubuf__ uint32_t* in_bucket_rank = row_bucket + kSimtMaxRows;
+    __ubuf__ uint32_t* bucket_off = in_bucket_rank + kSimtMaxRows;
+    __ubuf__ uint32_t* warp_sums = bucket_off + kMaxRanks;
+    __ubuf__ uint32_t* warp_bad = warp_sums + 8u;
+    __ubuf__ uint32_t* warp_offsets = warp_sums + 16u;
+    __ubuf__ uint32_t* summary = warp_sums + 24u;
+
     uint32_t is_urma = 0u;
     uint32_t src_rank = 0u;
+    uint32_t ring_idx = kMaxRanks;
     uint32_t local_bad = 0u;
     uint64_t src = 0u;
     uint64_t dst = 0u;
@@ -468,10 +518,14 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
                     const uint32_t backend = peer->backend;
                     const bool mte_backend = backend == static_cast<uint32_t>(CommBackend::kMte) ||
                                              backend == static_cast<uint32_t>(CommBackend::kLocalCopy);
-                    if (!mte_backend) is_urma = 1u;
+                    if (!mte_backend) {
+                        is_urma = 1u;
+                        ring_idx = ring_peer_bucket(src_rank, self_rank, num_ranks, header->worker_id);
+                    }
                 }
             }
         }
+        row_bucket[tid] = ring_idx;
     }
 
     // Two-level prefix sum across 6 warps (192 threads).
@@ -487,10 +541,6 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
         }
     }
     const uint32_t prev_lane_incl = asc_shfl_up(warp_incl, 1u);
-    __ubuf__ uint32_t* warp_sums = urma_prefix + kSimtMaxRows;
-    __ubuf__ uint32_t* warp_bad = warp_sums + 8u;
-    __ubuf__ uint32_t* warp_offsets = warp_sums + 16u;
-    __ubuf__ uint32_t* summary = warp_sums + 24u;
     if (lane == 31u) {
         warp_sums[warp] = warp_incl;
         warp_bad[warp] = warp_bad_incl;
@@ -520,16 +570,53 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
         return;
     }
     const uint32_t total_urma = summary[0];
+
+    // Lock-free UB counting sort by 2D Ring bucket (1 thread per bucket, zero
+    // atomics, disjoint writes to in_bucket_rank[i] and bucket_off[b]).
+    if (total_urma) {
+        for (uint32_t b = tid; b < num_ranks; b += kSimtThreads) {
+            uint32_t cnt = 0u;
+            for (uint32_t i = 0u; i < total_rows; ++i) {
+                if (row_bucket[i] == b) {
+                    in_bucket_rank[i] = cnt++;
+                }
+            }
+            bucket_off[b] = cnt;
+        }
+        asc_syncthreads();
+
+        // Exclusive prefix sum over bucket_off[0..num_ranks-1] in 32-bucket chunks
+        // (1 single warp pass for EP <= 32, up to 8 passes for EP256).
+        uint32_t running = 0u;
+        for (uint32_t base = 0u; base < num_ranks; base += 32u) {
+            if (warp == 0u) {
+                const uint32_t idx = base + lane;
+                uint32_t v = idx < num_ranks ? bucket_off[idx] : 0u;
+                #pragma unroll
+                for (uint32_t d = 1u; d < 32u; d <<= 1u) {
+                    const uint32_t prev = asc_shfl_up(v, d);
+                    if (lane >= d) v += prev;
+                }
+                const uint32_t prev = asc_shfl_up(v, 1u);
+                if (idx < num_ranks) bucket_off[idx] = running + (lane ? prev : 0u);
+                if (lane == 31u) summary[2] = v;
+            }
+            asc_syncthreads();
+            running += summary[2];
+        }
+    }
+
     constexpr uint32_t kSqDepth = TileXR::TILEXR_UDMA_SQ_BB_COUNT;
     constexpr uint64_t kPosMask = 0x8000ffffull;
 
     if (tid < total_rows) {
-        uint32_t u = warp_offsets[warp] + (lane ? prev_lane_incl : 0u);
+        const uint32_t u_excl = warp_offsets[warp] + (lane ? prev_lane_incl : 0u);
         if (is_urma) {
+            const uint32_t pos = bucket_off[ring_idx] + in_bucket_rank[tid];
             const auto* peer = peers + src_rank;
-            auto* wqe_bytes = wqe_out + u * Queue::kWqeBytes;
+            auto* wqe_bytes = wqe_out + pos * Queue::kWqeBytes;
             auto* w = reinterpret_cast<__ubuf__ uint64_t*>(wqe_bytes);
-            const uint32_t seq_head = start_head + u;
+            const uint32_t seq_head = start_head + pos;
             const uint64_t owner = static_cast<uint64_t>((seq_head & kSqDepth) == 0u) << 31u;
             w[0] = (peer->header[0] & ~kPosMask) | owner | (seq_head & (kSqDepth - 1u));
             w[1] = peer->header[1];
@@ -539,26 +626,28 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
             w[5] = dst;
             w[6] = (uint64_t{peer->local_token} << 32u) | row_bytes;
             w[7] = src;
-            ++u;
-            if (u == total_urma) {
+            if (header->ordered_cqe && pos + 1u == total_urma) {
                 reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe_bytes)->flag =
                     TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
             }
         } else {
-            const uint32_t m_pos = tid - u;
+            const uint32_t m_pos = tid - u_excl;
             mte_jobs[m_pos].src = src;
             mte_jobs[m_pos].dst = dst;
         }
-        urma_prefix[tid] = u;
+        // Safe reuse of row_bucket as urma_prefix after Ring counting sort.
+        row_bucket[tid] = u_excl + is_urma;
     }
     asc_syncthreads();
 
     if (tid < block_count) {
         const uint32_t start_row = header->row_prefix[tid];
         const uint32_t end_row = header->row_prefix[tid + 1u];
-        const uint32_t before = start_row ? urma_prefix[start_row - 1u] : 0u;
-        const uint32_t after = end_row ? urma_prefix[end_row - 1u] : 0u;
-        header->block_urma_end[tid] = after > before ? after : 0u;
+        const uint32_t before = start_row ? row_bucket[start_row - 1u] : 0u;
+        const uint32_t after = end_row ? row_bucket[end_row - 1u] : 0u;
+        // WQEs are Ring-reordered across blocks in this batch, so any block
+        // containing >= 1 URMA row retires only when the entire batch retires.
+        header->block_urma_end[tid] = after > before ? total_urma : 0u;
     }
     if (tid == 0u) {
         header->bad_flag = 0u;

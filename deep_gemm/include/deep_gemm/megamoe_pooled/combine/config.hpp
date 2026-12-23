@@ -175,13 +175,36 @@ struct SimtMteJob {
 };
 static_assert(sizeof(SimtMteJob) == 16u);
 
+// Conflict-free 2D Ring peer bucket in [0, num_ranks):
+// On 8-rank multi-node topologies (EP16/EP32/EP64/...), intra-node peers map
+// to node_delta == 0 and remote nodes map to 1..nnodes-1, while local_delta
+// staggers by (self_local + worker_id) & 7 so every rank and every Send QP
+// targets disjoint remote peers at each Ring phase (eliminating 8->1/32->1
+// RX incast). Non-8-multiple topologies fall back to 1D Ring order.
+__aicore__ inline uint32_t ring_peer_bucket(uint32_t src_rank, uint32_t self_rank,
+                                            uint32_t num_ranks, uint32_t worker_id) {
+    if (num_ranks >= 8u && (num_ranks & 7u) == 0u) {
+        const uint32_t nnodes = num_ranks >> 3u;
+        const uint32_t self_node = self_rank >> 3u;
+        const uint32_t self_local = self_rank & 7u;
+        const uint32_t dst_node = src_rank >> 3u;
+        const uint32_t dst_local = src_rank & 7u;
+        const uint32_t node_delta =
+            dst_node >= self_node ? (dst_node - self_node) : (dst_node + nnodes - self_node);
+        const uint32_t local_delta =
+            (dst_local + 8u - ((self_local + worker_id) & 7u)) & 7u;
+        return (node_delta << 3u) | local_delta;
+    }
+    return src_rank >= self_rank ? (src_rank - self_rank) : (src_rank + num_ranks - self_rank);
+}
+
 struct alignas(64) SimtBatchHeader {
     uint64_t z_base, z_bytes;
     uint64_t self_return_base, return_bytes;
     uint64_t shared_out_base, shared_out_bytes;
     uint64_t max_return_id;
     uint32_t row_bytes, num_ranks, self_rank, max_tokens, num_tokens, num_topk;
-    uint32_t block_count, total_rows, start_head, uniform16;
+    uint32_t block_count, total_rows, start_head, uniform16, worker_id, ordered_cqe;
     uint32_t slot[kRowBatchBlocks];
     uint32_t begin[kRowBatchBlocks];
     uint32_t kind[kRowBatchBlocks];
@@ -194,12 +217,20 @@ static_assert(sizeof(SimtBatchHeader) <= 512u);
 
 inline constexpr uint32_t kSimtHeaderOffset = 0u;
 inline constexpr uint32_t kSimtScratchOffset = 512u;
-inline constexpr uint32_t kSimtMteJobsOffset = 1536u;
-inline constexpr uint32_t kSimtWqeOutOffset = 4608u;
+// Scratch layout (uint32_t words):
+//   [0, kSimtMaxRows)                         : row_bucket / urma_prefix
+//   [kSimtMaxRows, 2*kSimtMaxRows)            : in_bucket_rank
+//   [2*kSimtMaxRows, 2*kSimtMaxRows+kMaxRanks): bucket_off
+//   [+0, +32)                                 : warp_sums/bad/offsets/summary
+inline constexpr uint32_t kSimtScratchWords = 2u * kSimtMaxRows + kMaxRanks + 32u;
+inline constexpr uint32_t kSimtMteJobsOffset =
+    kSimtScratchOffset + kSimtScratchWords * sizeof(uint32_t);
+inline constexpr uint32_t kSimtWqeOutOffset =
+    kSimtMteJobsOffset + kSimtMaxRows * sizeof(SimtMteJob);
 inline constexpr uint32_t kSimtWorkspaceBytes = kSimtWqeOutOffset + kSimtMaxRows * 64u;
-static_assert(kSimtScratchOffset + (kSimtMaxRows + 32u) * sizeof(uint32_t) <= kSimtMteJobsOffset);
-static_assert(kSimtMteJobsOffset + kSimtMaxRows * sizeof(SimtMteJob) == kSimtWqeOutOffset);
-static_assert(kSimtWorkspaceBytes == 16896u && kSimtWorkspaceBytes % 64u == 0u);
+static_assert(kSimtMteJobsOffset % 64u == 0u);
+static_assert(kSimtWqeOutOffset % 64u == 0u);
+static_assert(kSimtWorkspaceBytes == 18560u && kSimtWorkspaceBytes % 64u == 0u);
 
 struct SendUBPlan {
     uint32_t row_bytes, stride, buffer[kMaxSendMteStages], stages, peers, simt, deferred_mte, used;

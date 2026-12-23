@@ -267,6 +267,10 @@ struct DeviceIO {
     __aicore__ void flush_data(uint32_t threshold) {
         if (data.staged >= threshold) data.flush();
     }
+    __aicore__ void ensure_data_signaled() {
+        if (data.staged) data.flush();
+        else if (data.has_unsignaled()) data.flush_checkpoint_nop();
+    }
     __aicore__ void send_mte(uint64_t source, uint64_t destination, uint32_t bytes) {
         if (async_mte) mte.submit(source, destination, bytes);
         else mte_copy(source, destination, bytes);
@@ -348,7 +352,8 @@ struct DeviceIO {
                                            uint32_t& total_rows, uint32_t& urma_count,
                                            uint32_t& mte_count, uint64_t* block_goals,
                                            uint64_t& vf_start, uint64_t& vf_end,
-                                           bool defer_mte, bool& did_defer) {
+                                           bool defer_mte, bool& did_defer,
+                                           bool ordered_cqe = true) {
         did_defer = false;
         if (!async_mte || !peers || !data.sq || data.error || !mte_ops.ub.simt ||
             !count || count > kRowBatchBlocks) return false;
@@ -361,7 +366,8 @@ struct DeviceIO {
         }
         if (!total_rows || total_rows > kSimtMaxRows) return false;
         if (data.staged) data.flush();
-        // Single-batch single-doorbell: one CQE covers the entire SIMT batch.
+        // Reserve SQ space (strict < leaves >= 1 BB for a checkpoint NOP if
+        // needed) and 1 CQ slot for this batch or a subsequent checkpoint.
         if (!data.can_reserve_batch(total_rows, 1u)) return false;
 
         did_defer = defer_mte && mte_ops.ub.deferred_mte &&
@@ -386,6 +392,8 @@ struct DeviceIO {
         hdr->total_rows = total_rows;
         hdr->start_head = data.head;
         hdr->uniform16 = uniform16 ? 1u : 0u;
+        hdr->worker_id = id;
+        hdr->ordered_cqe = ordered_cqe ? 1u : 0u;
         uint32_t prefix = 0u;
         hdr->row_prefix[0] = 0u;
         for (uint32_t k = 0; k < count; ++k) {
@@ -430,7 +438,8 @@ struct DeviceIO {
         return true;
     }
 
-    __aicore__ void flush_simt_urma(uint32_t urma_count, uint64_t vf_start, uint64_t vf_end) {
+    __aicore__ void flush_simt_urma(uint32_t urma_count, uint64_t vf_start, uint64_t vf_end,
+                                    bool ordered_cqe = true) {
         if (!urma_count) return;
 #ifdef DEEP_GEMM_COMBINE_D7
         data.trace.first_built = vf_start;
@@ -438,7 +447,7 @@ struct DeviceIO {
 #else
         (void)vf_start; (void)vf_end;
 #endif
-        data.flush_external(simt_wqe_out(), urma_count, true);
+        data.flush_external(simt_wqe_out(), urma_count, true, ordered_cqe);
     }
 
     __aicore__ void submit_simt_mte(uint32_t mte_count) {
@@ -450,17 +459,19 @@ struct DeviceIO {
     }
 
     __aicore__ bool send_prepared_batch(const PreparedBlock* batch, uint32_t count,
-                                        uint64_t* block_goals, bool defer_mte = false) {
+                                        uint64_t* block_goals, bool defer_mte = false,
+                                        bool ordered_cqe = true) {
         uint32_t total_rows = 0u, urma_count = 0u, mte_count = 0u;
         uint64_t vf_start = 0u, vf_end = 0u;
         bool did_defer = false;
         if (!run_simt_prepare_batch(batch, count, total_rows, urma_count, mte_count,
-                                    block_goals, vf_start, vf_end, defer_mte, did_defer))
+                                    block_goals, vf_start, vf_end, defer_mte, did_defer,
+                                    ordered_cqe))
             return false;
         // Flush URMA WQEs before emitting MTE3 data copies so Queue::flush_external
         // never stalls behind in-flight 10 KB MTE3 writes and cross-node URMA
         // overlaps with intra-node MTE.
-        if (urma_count) flush_simt_urma(urma_count, vf_start, vf_end);
+        if (urma_count) flush_simt_urma(urma_count, vf_start, vf_end, ordered_cqe);
         if (mte_count && !did_defer) submit_simt_mte(mte_count);
         return true;
     }

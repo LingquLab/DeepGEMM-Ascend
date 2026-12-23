@@ -3186,6 +3186,187 @@
         "build": "green-73221fe7655848129fafc777830a825d",
         "run": "green-3778f39f12a8467ca04f0a674fd3f661"
       }
+    },
+    "stage14e_vf_ee21c2f_aiv32_auto_iu0": {
+      "commit": "ee21c2f205ee2b30bff5b3309b9eef061fe380de",
+      "description": "Stage 14E-VF negative ablation (32 AIV, 8+24): fused 1-warp seq/OOO probe+BlockDesc SIMT VF + S0 fast stop cadence. Regressed +1.97 us vs edadd20 (325.40 us) because 1-warp serial 6x asc_ldcg BlockDesc load widened db_span by +3.68 us (42.58 -> 46.26 us) and entry_to_first_db by +0.39 us (16.01 -> 16.40 us); superseded by keeping f4d443c/edadd20.",
+      "status": "PASS",
+      "aivs": 32,
+      "split": "8 Send + 24 Reduce",
+      "qp_ports": "auto",
+      "intra_urma": 0,
+      "occupancy_verified": "PASS (preflight + post-mode NPU process check + built-in 1 Hz occupancy watch across all 4 nodes passed on both plain and full; 0 foreign PIDs; keepalive restored to TRAIN_EXACT=8)",
+      "build_hashes": {
+        "plain": {
+          "combine.o": "4d6685d08ffb13c901437af56923360ddcc766a702fd04c64d75e1fa4771fab1",
+          "combine_distributed_host": "844dd0405fd60e2a8230b3182d596701a6414a988e7dc7b27fd34c5e02d10d8e"
+        },
+        "full": {
+          "combine.o": "29916ae1a024685f83beee513dcce115bb5ffea0b2b7b5dd9b02982842a10c8f",
+          "combine_distributed_host": "d4144918cfc2c8088d1d8cffae9b2d1218d72dfb2c850c43754b371f18364ed1"
+        }
+      },
+      "plain": {
+        "samples": 20,
+        "aivs": 32,
+        "epoch_maxima_us": [
+          327.978,
+          330.602,
+          329.118,
+          327.508,
+          330.913,
+          328.84,
+          326.843,
+          324.649,
+          323.577,
+          331.871,
+          327.231,
+          325.424,
+          330.903,
+          325.818,
+          327.996,
+          328.072,
+          325.666,
+          324.804,
+          325.38,
+          325.92
+        ],
+        "min_us": 323.577,
+        "p50_us": 327.3695,
+        "mean_us": 327.4557,
+        "p95_us": 330.913,
+        "max_us": 331.871,
+        "stddev_us": 2.3013,
+        "first_us": 545.049,
+        "setup_host_us": 619.479,
+        "setup_device_us": 57.297,
+        "effective_send_bw_gbps_per_rank": 192.18,
+        "effective_send_bw_tbps_total": 6.15,
+        "delta_vs_stage14d_edadd20_aiv32_p50_us": 1.972,
+        "speedup_vs_baseline": 2.543,
+        "reduction_vs_baseline_pct": 60.68
+      },
+      "full": {
+        "samples": 10,
+        "aivs": 32,
+        "epoch_maxima_us": [
+          338.771,
+          335.994,
+          339.247,
+          338.801,
+          341.001,
+          338.127,
+          338.155,
+          338.562,
+          337.029,
+          337.693
+        ],
+        "min_us": 335.994,
+        "p50_us": 338.3585,
+        "mean_us": 338.338,
+        "p95_us": 341.001,
+        "max_us": 341.001,
+        "stddev_us": 1.2677,
+        "first_us": 523.623,
+        "setup_host_us": 616.465,
+        "setup_device_us": 56.971,
+        "delta_vs_stage14c_e4c9d9b_full_p50_us": 0.384,
+        "intervals_p50_us": {
+          "send.init": 7.2005,
+          "send.config": 4.192,
+          "send.io": 0.393,
+          "send.peers": 2.075,
+          "send.data": 264.318,
+          "send.notify": 19.154,
+          "send.entry_to_first_db": 16.402,
+          "send.entry_to_last_db": 62.711,
+          "send.db_span": 46.2615,
+          "send.entry_to_last_cqe": 269.9565,
+          "send.last_db_to_cqe": 207.2125,
+          "send.last_cqe_to_data_done": 1.6825,
+          "send.six_port_entry_to_last_cqe": 270.096,
+          "send.six_port_last_db_to_cqe": 207.4095,
+          "send.two_port_entry_to_last_cqe": 269.612,
+          "send.two_port_last_db_to_cqe": 206.877,
+          "send.data_done_to_first_ready": 4.7635,
+          "send.first_ready_to_notify_done": 13.5945,
+          "remote.ready_db_to_seen": 6.407,
+          "remote.ready_db_to_all_ready": 10.545,
+          "reduce.ready_spread": 9.8135,
+          "reduce.ready_to_done": 31.109,
+          "reduce.all_ready_to_done": 33.6345,
+          "reduce.collab_ready_to_done": 33.4785,
+          "reduce.active_per_token": 0.8721
+        }
+      },
+      "pipe_utilization_full": {
+        "rank0": {
+          "rows": 10,
+          "task duration(us)": 333.3485,
+          "aiv_time(us)": 333.075,
+          "aiv_total_cycles": 17518809.0,
+          "aiv_vec_time(us)": 61.109,
+          "aiv_vec_ratio": 0.1835,
+          "aiv_scalar_time(us)": 250.0855,
+          "aiv_scalar_ratio": 0.75,
+          "aiv_mte2_time(us)": 39.8535,
+          "aiv_mte2_ratio": 0.12,
+          "aiv_mte3_time(us)": 23.0365,
+          "aiv_mte3_ratio": 0.069,
+          "aiv_icache_miss_rate": 0.0135
+        },
+        "node0_all8": {
+          "rows": 80,
+          "task duration(us)": 332.9065,
+          "aiv_time(us)": 332.64,
+          "aiv_total_cycles": 17490441.0,
+          "aiv_vec_time(us)": 60.233,
+          "aiv_vec_ratio": 0.181,
+          "aiv_scalar_time(us)": 248.6045,
+          "aiv_scalar_ratio": 0.747,
+          "aiv_mte2_time(us)": 39.847,
+          "aiv_mte2_ratio": 0.12,
+          "aiv_mte3_time(us)": 23.816,
+          "aiv_mte3_ratio": 0.071,
+          "aiv_icache_miss_rate": 0.014
+        }
+      },
+      "full_52metrics": {
+        "formal_records": 10240,
+        "send_p50": {
+          "stage.total_us": 327.684,
+          "stage.init_us": 7.2,
+          "stage.send_data_us": 264.318,
+          "stage.notify_us": 19.154,
+          "stage.reduce_active_us": 26.348,
+          "work.send_submit_us": 20.054,
+          "work.queue_service_us": 30.569,
+          "work.mte_drain_us": 70.552,
+          "work.reduce_call_us": 16.488,
+          "diagnostics.urma_send_us": 20.054,
+          "diagnostics.data_doorbells": 5.0,
+          "diagnostics.data_wqes": 576.0,
+          "detail.row_metadata_us": 1.086,
+          "detail.slot_scan_us": 20.734,
+          "detail.stop_poll_us": 28.631,
+          "detail.cq_poll_count": 88.0,
+          "detail.cq_retired_count": 5.0,
+          "progress.stop_step": 47.0,
+          "progress.reduce_stop_us": 1.365
+        },
+        "reduce_p50": {
+          "stage.total_us": 327.828,
+          "stage.init_us": 5.44,
+          "stage.reduce_active_us": 29.63,
+          "work.reduce_call_us": 19.062,
+          "progress.stop_step": 62.0,
+          "progress.reduce_stop_us": 1.683
+        }
+      },
+      "events": {
+        "build": "green-64d30989571343e98947453d6c6589c5",
+        "run": "green-e1fc9f701a4c4f6c9a0e8f9629de9d48"
+      }
     }
   },
   "build_event_id": "green-686c5ce82d214c17930daf36c6c20d4c"

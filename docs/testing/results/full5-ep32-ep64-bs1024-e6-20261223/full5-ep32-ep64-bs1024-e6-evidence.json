@@ -1556,6 +1556,115 @@
         "profile_slowest_red_done_to_c_end_us_vs_stage14c": -3.0,
         "profile_skew_us_vs_dev": -2.19
       }
+    },
+    {
+      "id": "ep64_cross_chassis_stage14e_vf_fusion_ablation",
+      "topology": "Cross-Chassis 32+32 EP64 (2x64P Chassis, 8 nodes x 8 NPUs, E=384, ws_mib=1437.6, sym_mib=1442.7)",
+      "pr": "#22 (ablation vs aeef1cb)",
+      "cores": "96 (32G+16W+16D+16S+16C, default; Pool W 32C dynamic helper)",
+      "note": "Negative ablation: fused 1-warp probe+BlockDesc SIMT VFs + S0 fast stop cadence (commit 61ed51d) vs golden 32C aeef1cb on identical 8 cross-chassis nodes (0 foreign NPU processes). Regressed +2.92 us Cold L2 P50 and +3.17 us Profile P50 (G_end->C_data_done +2.1 us) due to 1-warp serial 6x asc_ldcg replacing 96-thread parallel vf_load_block_descs_list, wait_rows_batch() blocking empty polls, and heavier hot-loop VF footprint. Keep aeef1cb as PR #22 winner.",
+      "events": {
+        "build_candidate": "green-31967b338fd644dbba5c6122953e9b73",
+        "run_ab": "green-e2fbe90158594eefb43654b23b8f4c4a"
+      },
+      "baseline": {
+        "label": "golden_32c_aeef1cb",
+        "branch": "combine-merge",
+        "commit": "aeef1cbeb3489c55255b81d4a9eebfd1b5a16eee",
+        "cold_l2": {
+          "measured": 20,
+          "slowest_min_us": 931.37,
+          "slowest_p50_us": 935.95,
+          "slowest_mean_us": 936.46,
+          "slowest_p95_us": 944.44,
+          "all_ranks_mean_us": 932.2
+        },
+        "profile_96core": {
+          "measured": 10,
+          "slowest_min_us": 938.5,
+          "slowest_p50_us": 941.03,
+          "slowest_mean_us": 942.22,
+          "slowest_p95_us": 957.51,
+          "all_ranks_mean_us": 938.16,
+          "epoch13_cluster_mean": {
+            "d_end_us": 279.5,
+            "first_rt_x_us": 79.7,
+            "w_end_us": 564.7,
+            "w_util_pct": 21.5,
+            "g_end_us": 836.5,
+            "g_util_pct": 69.6,
+            "s_end_us": 787.2,
+            "s_util_pct": 18.4,
+            "c_data_done_us": 887.0,
+            "c_notify_us": 906.1,
+            "c_data_done_to_notify_us": 19.1,
+            "c_first_red_us": 914.2,
+            "c_net_wait_us": 10.9,
+            "c_red_dur_us": 31.3,
+            "c_end_us": 952.3,
+            "g_to_c_data_done_us": 50.5,
+            "post_g_combine_tail_us": 115.8,
+            "skew_us": 6.17
+          }
+        }
+      },
+      "candidate": {
+        "label": "stage14e_vf_fusion_61ed51d",
+        "branch": "combine-merge",
+        "commit": "61ed51d495483dd523d923fdafae8e4c3f5b4205",
+        "combine_branch_commit": "ee21c2f205ee2b30bff5b3309b9eef061fe380de",
+        "verify": {
+          "status": "PASS",
+          "epochs": 2,
+          "checked_elems_per_epoch": 335544320,
+          "global_max_rel": 0.003891
+        },
+        "cold_l2": {
+          "measured": 20,
+          "slowest_min_us": 932.11,
+          "slowest_p50_us": 938.87,
+          "slowest_mean_us": 938.17,
+          "slowest_p95_us": 943.76,
+          "all_ranks_mean_us": 933.37
+        },
+        "profile_96core": {
+          "measured": 10,
+          "slowest_min_us": 941.78,
+          "slowest_p50_us": 944.2,
+          "slowest_mean_us": 945.65,
+          "slowest_p95_us": 961.33,
+          "all_ranks_mean_us": 941.44,
+          "epoch13_cluster_mean": {
+            "d_end_us": 278.5,
+            "first_rt_x_us": 80.4,
+            "w_end_us": 563.6,
+            "w_util_pct": 21.4,
+            "g_end_us": 838.5,
+            "g_util_pct": 69.4,
+            "s_end_us": 787.2,
+            "s_util_pct": 18.4,
+            "c_data_done_us": 891.1,
+            "c_notify_us": 908.9,
+            "c_data_done_to_notify_us": 17.8,
+            "c_first_red_us": 917.6,
+            "c_net_wait_us": 10.1,
+            "c_red_dur_us": 30.9,
+            "c_end_us": 955.5,
+            "g_to_c_data_done_us": 52.6,
+            "post_g_combine_tail_us": 117.0,
+            "skew_us": 6.78
+          }
+        }
+      },
+      "delta": {
+        "cold_p50_us_vs_aeef1cb": 2.92,
+        "cold_mean_us_vs_aeef1cb": 1.71,
+        "cold_all_ranks_mean_us_vs_aeef1cb": 1.17,
+        "profile_p50_us_vs_aeef1cb": 3.17,
+        "profile_mean_us_vs_aeef1cb": 3.43,
+        "profile_g_to_c_data_done_us_vs_aeef1cb": 2.1,
+        "profile_c_red_dur_us_vs_aeef1cb": -0.4
+      }
     }
   ]
 }

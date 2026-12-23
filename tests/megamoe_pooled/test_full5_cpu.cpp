@@ -586,6 +586,7 @@ struct Full5CombineIO {
     void begin_slot() {}
     void end_slot() {}
     void observed_ready(uint32_t) {}
+    void idle_backoff(uint32_t) const {}
     bool probe_ready_batch(uint32_t, uint32_t, uint32_t, uint32_t*, uint32_t*) const { return false; }
     bool prepare_blocks_batch(uint32_t, uint32_t, uint32_t) const { return false; }
     bool probe_ooo_ready(uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t&, bool&) const { return false; }

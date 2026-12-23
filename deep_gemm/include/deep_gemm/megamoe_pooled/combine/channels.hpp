@@ -75,7 +75,8 @@ struct PeerChannels {
 #ifndef __CCE__
 // Optional after validate(), before uploading the workspace and replacing the
 // Host table pointer with a device address. The same indices must be uploaded.
-inline void prepare_host_channels(const RunConfig& validated, void* image) {
+inline void prepare_host_channels(const RunConfig& validated, void* image,
+                                  uint32_t pool_size_override = 0u) {
     struct HostOps {
         static uint32_t load32(const uint32_t* ptr) { return *ptr; }
         static void store32(uint32_t* ptr, uint32_t value) { *ptr = value; }
@@ -83,12 +84,13 @@ inline void prepare_host_channels(const RunConfig& validated, void* image) {
     };
     RunConfig run = validated;
     run.workspace_base = reinterpret_cast<uintptr_t>(image);
-    const uint32_t n = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
+    const uint32_t n = pool_size_override ? pool_size_override :
+        run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
     const auto p = private_layout(run.shape.num_block_slots, n, run.shape.num_ranks);
     if (!image || !p.bytes || run.regions.c_private_progress.bytes < p.bytes)
         throw std::invalid_argument("Combine channel index image");
     for (uint32_t i = 0; i < groups(n).send; ++i) {
-        PeerChannels<HostOps> channels(run, i, p);
+        PeerChannels<HostOps> channels(run, i, p, n);
         channels.build();
         channels.entries[run.shape.rank] = {run.epoch, run.num_comm_channels};
     }

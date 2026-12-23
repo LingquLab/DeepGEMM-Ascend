@@ -766,6 +766,10 @@ static void test_partition_and_capacity() {
     REQUIRE(c::groups(24u).send == 8u && c::groups(24u).reduce == 16u);
     REQUIRE(c::groups(32u).send == 8u && c::groups(32u).reduce == 24u);
     REQUIRE(c::groups(40u).send == 8u && c::groups(40u).reduce == 32u);
+    REQUIRE(c::full5_combine_total_workers(16u, 16u) == 32u);
+    REQUIRE(c::full5_combine_total_workers(24u, 8u) == 32u);
+    REQUIRE(c::full5_combine_total_workers(16u, 0u) == 16u);
+    REQUIRE(c::full5_combine_total_workers(8u, 8u) == 8u);
     for (uint32_t n : {1u, 2u, 3u, 4u, 6u, 16u, 24u, 32u, 40u})
         for (uint32_t tokens : {0u, 1u, 7u, 8u, 9u, 39u, 256u, 1024u}) {
             std::vector<uint32_t> seen(tokens, 0u);

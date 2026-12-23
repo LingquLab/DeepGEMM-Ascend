@@ -2473,3 +2473,48 @@ Stage 1 彻底修复 P1 回退并刷新最佳成绩（`d7` P50 `522.918 us`，`s
 | Stage 3B | `36481b5` (`--intra-urma 1`) | 543.993 / 538.316 | 548.279 | 420.162 | 265.786 | 78.291 / **56.227** | 509.72 / **56.63** / **18.02** |
 
 Stage 2-fix（`cdc8cc8`）刷新最佳成绩（`d7` 跌破 500 us 达 `485.670 us`，较 Stage 1 降 `-37.25 us`；`plain` `508.367 us` / Min `486.944 us`，较基线累计加速 `1.64×`）；Stage 3A 将 `send.db_span` 压降 `-64.13 us` 且大幅降低 MTE 时间，但首门铃延后 `+10.97 us` 且提交期未收 CQE（`last_db_to_cqe 108.22 us`）导致 `send.data +25.44 us`；Stage 3B 验证 TileXR 支持同机 UDMA 并把 `aiv_mte3_time` 压至 `18.02 us`，但额外同机流量拥塞跨机 URMA 出口导致端到端反升 `+34.4 us`，结论保持默认 `--intra-urma 0`。详见 [Stage 2-fix→Stage 3A/3B 实测报告](../../testing/results/combine-ep32-bs1024-e6-stage23-20261222/ep32-bs1024-e6-stage23-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-stage23-20261222/ep32-bs1024-e6-stage23-selected-evidence.json)。
+
+### EP32 / BS1024 / TopK6 / 6 local experts Stage 3A-fix → Stage 4（6+2 口）实测（8+8，含 PipeUtilization）: PASS (2026-12-22)
+
+同集群 4 机 32 张 Ascend950DT（CANN `9.2.2`，TileXR SDK `tilexr-sdk-2018be38c187`）上仅编译一次 `0f662ee`（与 `7da1de3` 设备二进制等价），保持默认 `--intra-urma 0`，依次用 `--qp-ports six`（Stage 3A-fix，纯 6 口）与 `--qp-ports auto`（Stage 4，6+2 口按 rank 轮转）实测 `plain`（10/20）和 `d7`（3/10，启用 `--ai-core=on --aic-metrics=PipeUtilization`），全量 32 rank 校验通过且占用监控无外部干扰：
+
+| 阶段 | Commit / 开关 | `plain` P50 / Stddev (us) | `d7` P50 / Stddev (us) | `send.data` P50 | `send.db_span` P50 | `send.last_db_to_cqe` | `reduce.all_ready_to_done` / `collab` | node0 8卡 `scalar` / `mte2` / `mte3` time (us) |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| Stage 3A-fix | `0f662ee` (`--qp-ports six`) | 507.073 / 5.502 | 516.953 / 9.556 | 394.841 | **279.368** | 95.757 | 71.927 / 65.520 | 476.40 / 77.12 / 55.79 |
+| **Stage 4（6+2 口）** | **`0f662ee` (`--qp-ports auto`)** | **413.922 / 1.068** | **442.614 / 0.961** | **329.678** | 282.429 | **26.063** | **71.893 / 67.419** | **402.15** / 77.35 / 56.15 |
+
+Stage 4（6+2 口）相对同份二进制纯 6 口将 `plain` P50 暴降 **-93.15 us（-18.37%）** 至 **`413.922 us`**（Min `412.645 us`，Stddev `1.068 us`，较基线 `832.479 us` 累计加速 **2.01× / -50.28%**），`d7` P50 降至 **`442.614 us`**（Stddev `0.961 us`），`send.last_db_to_cqe` 骤降 `-69.69 us` 至 `26.063 us`，`reduce.all_ready_to_done` 稳定在 `71.893 us`。详见 [Stage 3A-fix→Stage 4 实测报告](../../testing/results/combine-ep32-bs1024-e6-stage4-20261222/ep32-bs1024-e6-stage4-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-stage4-20261222/ep32-bs1024-e6-stage4-selected-evidence.json)。
+
+### EP32 / BS1024 / TopK6 / 6 local experts Stage 4 `full` 与 Stage 5A（8+8）/ Stage 5B（12+4）实测（6+2 口）: PASS (2026-12-22)
+
+同集群 4 机 32 张 Ascend950DT（CANN `9.2.2`，TileXR SDK `tilexr-sdk-2018be38c187`）上保持 `--qp-ports auto --intra-urma 0`，补测 Stage 4（`0f662ee`，8+8，WQE32）的 `full` 模式（同步修复 `tests/megamoe_pooled/combine_trace.hpp` 中协同 Reduce 下的 Host 侧 `reduce_local_count` 校验上界，设备 `combine.o` 哈希不变），并实测 Stage 5（`ee5ee94`：WQE64 + 批量 CQ commit + `tail_wait` stop 去重）的 `8+8`（`plain + d7 + full`）与 `12+4`（`plain + full`），全量 32 rank 校验通过且占用监控无外部干扰（`10+6` 已编译，按用户指令暂缓实测）：
+
+| 阶段 | Commit / 配比 | `plain` P50 / Min (us) | `d7` P50 (us) | `full` P50 (us) | `full` `send_data` / `slot_scan` / `stop_poll` | `full` `reduce_active` (专职) | node0 8卡 `scalar` / `mte2` / `mte3` (`full`, us) |
+|---|---|---:|---:|---:|---|---:|---|
+| Stage 4 | `0f662ee` (8+8, WQE32) | 413.922 / 412.645 | 442.614 | 438.966 | 319.17 / 227.90 / 36.20 | 67.83 | 399.78 / 77.91 / 56.38 |
+| **Stage 5A** | **`ee5ee94` (8+8, WQE64)** | **410.797 / 408.455** | **423.805** | 433.602 | 319.08 / 220.03 / 36.20 | **67.46** | 395.39 / 78.03 / 56.09 |
+| Stage 5B | `ee5ee94` (12+4, WQE64) | 412.756 / 410.427 | — | **421.687** | **296.42 / 151.39** / 50.96 | 74.88 | **375.10** / 79.78 / 61.29 |
+
+Stage 5A（8+8）刷新最优 `plain` P50 至 **`410.797 us`**（Min `408.455 us`，较基线 `832.479 us` 累计加速 **2.03× / -50.65%**），`d7` 骤降 `-18.81 us` 至 **`423.805 us`**（`send.db_span -24.01 us`，`send.last_cqe_to_data_done 8.03 → 1.16 us`，`data_doorbells 19 → 10`）；Stage 5B（12+4）将 `slot_scan` 砍掉 `-68.64 us` 并把 `send_data` 压至 6+2 口跨机线速上限 `296.42 us`，但 12 Send 核尾等增加（`stop_poll +14.75 us`）且 4 专职 Reduce 核增 `+7.43 us`，综合选型保持 `8+8` 默认。详见 [Stage 4 `full` 与 Stage 5A/5B 实测报告](../../testing/results/combine-ep32-bs1024-e6-stage5-20261222/ep32-bs1024-e6-stage5-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-stage5-20261222/ep32-bs1024-e6-stage5-selected-evidence.json)。
+
+### EP32 / BS1024 / TopK6 / 6 local experts Stage 6（`f613432` SIMT VF + URMA-first，8+8）实测: PASS，突破 400 μs (2026-12-22)
+
+同集群 4 机 32 张 Ascend950DT（CANN `9.2.2`，TileXR SDK `tilexr-sdk-2018be38c187`）上固定 `8+8`（`--qp-ports auto --intra-urma 0`），实测 `f613432`（SIMT VF 64 线程并行构造 WQE 批 + URMA-first 与同机 MTE 重叠）的 `plain`（10/20）与 `full`（3/10，含 `PipeUtilization` 与 52 项拆解）。首次运行暴露 `tests/megamoe_pooled/combine_distributed_host.cpp` 启动 SIMT 内核未传 `ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE` 导致 A5 硬件报 `ACL status 507035` / 错误码 `341`（UB 越界）；补齐该 Host 启动配置（保持 `f613432` 设备 `combine.o` 逐字节不变）后全部 32 rank 一次通过且占用监控无外部干扰：
+
+| 阶段 | Commit / 配比 | `plain` P50 / Min / Max (us) | `full` P50 (us) | `full` `send_data` / `urma_send` / `slot_scan` | `full` `wqe_span` / `last_wqe_to_cqe` | node0 8卡 `aiv_time` / `scalar` / `vec` (us) |
+|---|---|---:|---:|---|---|---|
+| Stage 5A | `ee5ee94` (8+8, WQE64) | 410.797 / 408.455 / 413.209 | 433.602 | 319.08 / 100.43 / 220.03 | 264.90 / 39.22 | 429.12 / 395.39 (`0.922`) / 32.43 (`0.076`) |
+| **Stage 6** | **`f613432` (8+8, SIMT VF)** | **396.844 / 394.808 / 399.682** | **405.181** | **287.45 / 28.85 / 89.87** | **130.91 / 141.13** | **399.77 / 331.48 (`0.829`) / 41.02 (`0.1025`)** |
+
+Stage 6（`f613432`）一举打穿 400 μs 门槛：**`plain` P50 达到 `396.844 us`**（20/20 轮全部 < 400 us，较 Stage 5A 降 **-13.95 us / -3.40%**，较基线 `832.479 us` 累计加速 **2.10× / -52.33%**），`full` P50 降 **-28.42 us** 至 **`405.181 us`**；`urma_send_us` 暴降 **-71.3%**、`slot_scan_us` 暴降 **-59.2%**、`wqe_span` 腰斩（`264.90 → 130.91 us`），用 `+8.59 us` VEC 换取 `-63.91 us` Scalar，8 个 Send 核在 `151.70 us` 即发完全部 576 条跨机 WQE，后续 `141.13 us` 纯等待 6+2 口物理线速排空（窗口内单卡跨机有效吞吐 **`173.47 GB/s`**）。详见 [Stage 6 实测报告](../../testing/results/combine-ep32-bs1024-e6-stage6-20261222/ep32-bs1024-e6-stage6-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-stage6-20261222/ep32-bs1024-e6-stage6-selected-evidence.json)。
+
+### EP32 / BS1024 / TopK6 / 6 local experts Stage 7（`ccf6126` SIMT stop poll + 192T 0-spill WQE VF + 提前 Reduce，8+8）实测: PASS，377.4 μs (2026-12-22)
+
+同集群 4 机 32 张 Ascend950DT（CANN `9.2.2`，TileXR SDK `tilexr-sdk-2018be38c187`）上固定 `8+8`（`--qp-ports auto --intra-urma 0`），实测 `ccf6126`（1-warp SIMT `vf_poll_any_stop` + 零溢出 192 线程 WQE VF + `NOTALLOC_DROP` + 协同核提前进 Reduce 5:4 连续切片 + `kReduceTokensPerStep=96`）的 `plain`（10/20）与 `full`（3/10，含 `PipeUtilization` 与 52 项拆解），32 rank 一次全过且占用监控无外部干扰：
+
+| 阶段 | Commit | `plain` P50 / Min / Stddev (us) | `full` P50 (us) | `full` `send_data` / `urma_send` / `stop_poll` | `full` `reduce_active` / `reduce_stop` (专职) | node0 8卡 `aiv_time` / `scalar` / `vec` / `icache_miss` |
+|---|---|---:|---:|---|---|---|
+| Stage 6 | `f613432` | 396.844 / 394.808 / 1.166 | 405.181 | 287.45 / 28.85 / 72.35 | 67.82 / 10.49 | 399.77 / 331.48 (`0.829`) / 41.02 (`0.1025`) / `0.013` |
+| **Stage 7** | **`ccf6126`** | **377.389 / 376.155 / 0.965** | **383.866** | **280.83 / 21.59 / 29.41** | **59.64 / 1.73** | **379.76 / 277.28 (`0.7305`) / 72.00 (`0.190`) / `0.012`** |
+
+Stage 7（`ccf6126`）再降 **-19.46 us（-4.90%）** 突破 380 μs：**`plain` P50 达 `377.389 us`**（Min `376.155 us`，Stddev `0.965 us`，较基线 `832.479 us` 累计加速 **2.21× / -54.67%**，单卡总发送有效带宽 **`166.71 GB/s`** / 32 卡 **`5.33 TB/s`**），`full` P50 达 **`383.866 us`**；`detail.stop_poll_us` 暴降 `-59.4%`、`progress.reduce_stop_us` 暴降 `-83.5%`、`stage.reduce_active_us` 降至 `59.64 us`、`diagnostics.urma_send_us` 再降至 `21.59 us`，`aiv_scalar_ratio` 跌至 `73.05%`。详见 [Stage 7 实测报告](../../testing/results/combine-ep32-bs1024-e6-stage7-20261222/ep32-bs1024-e6-stage7-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-stage7-20261222/ep32-bs1024-e6-stage7-selected-evidence.json)。

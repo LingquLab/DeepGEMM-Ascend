@@ -30,6 +30,14 @@ __aicore__ inline bool is_mte(uint32_t backend) {
 
 struct Queue {
     static constexpr uint32_t kBatch = kWqeBatch, kWqeBytes = 64;
+    // Fence both endpoints of a Ready burst (matches ep64_dispatch/combine_tilexr.hpp
+    // and megamoe_pooled/dispatch/transport.hpp): WQE 0 waits for all prior data WQEs
+    // and prevents later Ready WQEs from bypassing it; middle Ready WQEs issue with
+    // flag=0 in parallel; the final Ready WQE fences the tail and generates one CQE.
+    static constexpr uint32_t kOrderedFlags =
+        TileXR::TILEXR_UDMA_SQE_FLAG_STRONG_ORDER | 0x04u | 0x08u;
+    static constexpr uint32_t kOrderedCompletionFlags =
+        kOrderedFlags | TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION;
     static_assert(kBatch * kWqeBytes == kQueueBytes);
     static_assert(offsetof(TileXR::UDMASqeCtx, rmtAddrLOrTokenId) == 40 &&
                   offsetof(TileXR::UDMASgeCtx, tokenId) == 4 && offsetof(TileXR::UDMASgeCtx, va) == 8);
@@ -312,6 +320,85 @@ struct Queue {
         return submit(sequence);
     }
 
+    // Per-sender ordered Piggyback Ready burst: build up to kBatch (64) 4-byte
+    // URMA WRITE WQEs to cross-node peers in scratch. Only the first and last
+    // Ready WQEs are fenced (kOrderedFlags / kOrderedCompletionFlags); middle
+    // Ready WQEs use flag=0 so the burst issues in parallel with 1 CQE + 1 doorbell.
+    // Advances cursor; returns true once cursor == num_ranks.
+    __aicore__ bool post_ready_burst(__ubuf__ const CachedPeer* peers, uint32_t num_ranks,
+                                     uint32_t self_rank, uint32_t worker_id, uint32_t word_base,
+                                     uint64_t staging_src, uint32_t& cursor) {
+        if (error) return false;
+        if (staged) flush();
+        if (cursor >= num_ranks) return true;
+        uint32_t chunk = 0u;
+        uint32_t scan = cursor;
+        while (scan < num_ranks && chunk < kBatch) {
+            if (scan != self_rank && !is_mte(peers[scan].backend)) {
+                if (!peers[scan].header[5]) {
+                    error = TileXR::TILEXR_UDMA_STATUS_INVALID;
+                    return false;
+                }
+                ++chunk;
+            }
+            ++scan;
+        }
+        if (!chunk) {
+            cursor = scan;
+            return cursor >= num_ranks;
+        }
+        if (!sq) {
+            error = TileXR::TILEXR_UDMA_STATUS_INVALID;
+            return false;
+        }
+        if (!can_reserve_batch(chunk, 1u)) return false;
+
+        constexpr uint32_t depth = TileXR::TILEXR_UDMA_SQ_BB_COUNT;
+        static_assert(depth <= 65536u && (depth & (depth - 1u)) == 0u);
+        constexpr uint64_t position = 0x8000ffffull;
+        const uint64_t rel_offset = uint64_t{self_rank} * kSignalStrideBytes +
+                                    uint64_t{word_base + worker_id} * sizeof(uint32_t);
+#ifdef DEEP_GEMM_COMBINE_D7
+        const auto build_start = DeviceMemOps::now_cycle();
+#endif
+        uint32_t emitted = 0u;
+        uint32_t k = cursor;
+        while (k < scan) {
+            if (k != self_rank && !is_mte(peers[k].backend)) {
+                const auto* peer = peers + k;
+                const uint32_t seq_head = head + emitted;
+                auto* wqe_bytes = scratch + emitted * kWqeBytes;
+                auto* words = reinterpret_cast<__ubuf__ uint64_t*>(wqe_bytes);
+                const uint64_t owner = static_cast<uint64_t>((seq_head & depth) == 0u) << 31u;
+                words[0] = (peer->header[0] & ~position) | owner | (seq_head & (depth - 1u));
+                words[1] = peer->header[1];
+                words[2] = peer->header[2];
+                words[3] = peer->header[3];
+                words[4] = peer->header[4];
+                words[5] = peer->header[5] + rel_offset;
+                words[6] = (uint64_t{peer->local_token} << 32u) | 4u;
+                words[7] = staging_src;
+                reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe_bytes)->flag =
+                    (emitted + 1u == chunk) ? kOrderedCompletionFlags
+                                            : (emitted == 0u ? kOrderedFlags : 0u);
+#ifdef DEEP_GEMM_COMBINE_D7
+                if (k < kTracePeers) trace.ready_mask |= uint64_t{1} << k;
+#endif
+                ++emitted;
+            }
+            ++k;
+        }
+#ifdef DEEP_GEMM_COMBINE_D7
+        trace.first_built = build_start;
+        trace.last_built = DeviceMemOps::now_cycle();
+#endif
+        asc_sync_data_barrier(DSB_UB);
+        fence<PIPE_S, PIPE_MTE3>(6u);
+        flush_external(scratch, chunk, true);
+        cursor = scan;
+        return cursor >= num_ranks;
+    }
+
     // Continue the bounded poll only after retiring a valid, available CQE.
     __aicore__ bool can_poll() const { return sq && !error && tail != committed; }
     __aicore__ bool poll_one() {
@@ -372,6 +459,9 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_poll_any_stop(
 }
 
 // 1-warp SIMT parallel poll of c_return_ctrl across all ranks and senders.
+// When word_base != 0 (early Wave Ready), either the wave slot OR the final
+// wave slot (offset 0) satisfies readiness for each sender so mixed 1-wave
+// fallback ranks never deadlock.
 __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_poll_all_ready(
     __gm__ uint32_t* ctrl_base,
     uint32_t num_ranks, uint32_t senders, uint32_t word_base,
@@ -383,8 +473,10 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_poll_all_ready(
         auto* slot = ctrl_base + r * kSigWords;
         for (uint32_t w = 0u; w < senders; ++w) {
             if (asc_ldcg(slot + word_base + w) != epoch) {
-                missing = true;
-                break;
+                if (word_base == 0u || asc_ldcg(slot + w) != epoch) {
+                    missing = true;
+                    break;
+                }
             }
         }
     }

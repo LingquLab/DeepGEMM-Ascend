@@ -48,10 +48,12 @@ struct Engine {
     uint32_t release_cursor = 0, rows_since_stop = 0;
     uint32_t hits[(kMaxRanks + 31u) / 32u]{};
     bool data_done = false, all_data_done = false, ready_posted = false, notified = false, releases_done = false;
+    bool cross_ready_posted = false, mte_done_local = false, all_mte_done = false, local_ready_posted = false;
     bool reduce_ready = false, reduced = false, failed = false;
     bool d_ended = false, first_data_flushed = false, notify_local_pass = false;
-    uint32_t total_blocks = kNone;
+    uint32_t total_blocks = kNone, piggyback_peer = 0u, mte_notify_peer = 0u;
     uint32_t data_done_hits[(kMaxAIVCores + 31u) / 32u]{};
+    uint32_t mte_done_hits[(kMaxAIVCores + 31u) / 32u]{};
     uint32_t notify_hits[(kMaxAIVCores + 31u) / 32u]{};
     uint32_t reduce_hits[(kMaxAIVCores + 31u) / 32u]{};
     uint32_t final_blocks = 0, final_free = 0;
@@ -63,7 +65,7 @@ struct Engine {
           reduce_id(reduce_slot(local_id, pool_size)), reduce_count(reduce_workers(pool_size)),
           tokens(reduce_range(local_id, pool_size, io.run.shape.num_tokens)),
           next_token(tokens.begin), next_peer(local_id),
-          reduced(reduce_id == kNone) {}
+          reduced(reduce_id == kNone), mte_notify_peer(local_id) {}
 
     __aicore__ void fail(ErrorCode code, ObjectKind kind, uint32_t obj,
                          uint32_t expected, uint32_t observed) {
@@ -103,8 +105,9 @@ struct Engine {
     }
 
     __aicore__ bool all_ready() {
+        const uint32_t senders = io.ready_senders();
         bool fast_ready = false;
-        if (io.poll_all_ready_fast(0u, 1u, fast_ready)) {
+        if (io.poll_all_ready_fast(0u, senders, fast_ready)) {
             if (!fast_ready) return false;
             io.acquire_barrier();
             io.observed_ready(0u);
@@ -114,7 +117,14 @@ struct Engine {
         for (uint32_t k = 0; k < io.run.shape.num_ranks; ++k) {
             const uint32_t bit = uint32_t{1} << (k % 32u);
             if (!(hits[k / 32u] & bit)) {
-                if (io.load_relaxed(io.run.regions.c_return_ctrl, k) != io.run.epoch) {
+                bool peer_ready = true;
+                for (uint32_t w = 0u; w < senders; ++w) {
+                    if (io.load_ready_word(k, w) != io.run.epoch) {
+                        peer_ready = false;
+                        break;
+                    }
+                }
+                if (!peer_ready) {
                     ready = false;
                     continue;
                 }
@@ -410,9 +420,25 @@ struct Engine {
             return;
         }
         const auto reason = push_burst(slots, limit);
+        if (reason == DrainReason::abort) {
+            if (!io.mte_idle()) io.drain_mte(DrainReason::abort);
+            return;
+        }
+        // Per-sender Piggyback Ready: flush final data and append ordered
+        // cross-node Ready WQEs BEFORE draining deferred MTE so Ready lands
+        // immediately behind the final data WQE on the wire.
+        if (reason == DrainReason::tail && ended && submitted == limit && !push.active &&
+            io.ready_senders() > 1u && !cross_ready_posted && !failed) {
+            io.flush_data(1u);
+            if (!io.local_stopped() && io.post_piggyback_ready(piggyback_peer, 0u))
+                cross_ready_posted = true;
+            if (io.transport_error()) {
+                fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
+                return;
+            }
+        }
         const bool live = !io.mte_idle();
         if (live) io.drain_mte(reason);
-        if (reason == DrainReason::abort) return;
         io.flush_data(reason == DrainReason::wait ? 4u : 1u);
         if (live || reason == DrainReason::tail) retire();
     }
@@ -565,6 +591,68 @@ struct Engine {
     }
 
     __aicore__ void send_finish(bool step_stop_clean = false) {
+        if (io.ready_senders() > 1u) {
+            if (!check_d_end()) return;
+            const uint32_t blocks = total_blocks;
+            if (high_water > blocks || (push.active && push.block >= blocks)) {
+                fail(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, id, blocks, high_water);
+                return;
+            }
+            if (submitted != blocks || push.active) return;
+            if (!cross_ready_posted) {
+                if (step_stop_clean ? io.local_stopped() : io.stopped(StopSite::notify)) return;
+                io.flush_data(1u);
+                if (io.post_piggyback_ready(piggyback_peer, 0u)) cross_ready_posted = true;
+                if (io.transport_error()) {
+                    fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
+                    return;
+                }
+                step_stop_clean = false;
+            }
+            if (cross_ready_posted && !mte_done_local) {
+                if (!io.mte_idle()) io.drain_mte(DrainReason::tail);
+                if (step_stop_clean ? io.local_stopped() : io.stopped(StopSite::notify)) return;
+                io.store_ready_word(io.run.shape.rank, id, io.run.epoch);
+                io.private_store(p.mte_done + id, io.run.epoch);
+                mte_done_local = true;
+                step_stop_clean = false;
+            }
+            if (mte_done_local && !local_ready_posted) {
+                if (!all_mte_done) {
+                    if (!collect_private(p.mte_done, g.send, mte_done_hits)) return;
+                    all_mte_done = true;
+                }
+                if (mte_notify_peer < io.run.shape.num_ranks) {
+                    if (step_stop_clean ? io.local_stopped() : io.stopped(StopSite::notify)) return;
+                    while (mte_notify_peer < io.run.shape.num_ranks) {
+                        if (mte_notify_peer == io.run.shape.rank || !io.is_mte_peer(mte_notify_peer)) {
+                            mte_notify_peer += g.send;
+                            continue;
+                        }
+                        if (io.local_stopped() || !io.notify_mte_peer_all(mte_notify_peer, 0u)) break;
+                        mte_notify_peer += g.send;
+                    }
+                    step_stop_clean = false;
+                }
+                if (mte_notify_peer >= io.run.shape.num_ranks) {
+                    local_ready_posted = true;
+                    ready_posted = true;
+                }
+            }
+            if (ready_posted && !notified && !pending_count && io.drained() && !io.transport_error() &&
+                !(step_stop_clean ? io.local_stopped() : io.stopped(StopSite::notify))) {
+                if (!data_done) {
+                    io.private_store(p.data_done + id, io.run.epoch);
+                    data_done = true;
+#ifdef DEEP_GEMM_COMBINE_D7
+                    io.mark_all_data_done();
+#endif
+                }
+                io.private_store(p.notify_done + id, io.run.epoch);
+                notified = true;
+            }
+            return;
+        }
         if (!data_done) {
             if (!check_d_end()) return;
             const uint32_t blocks = total_blocks;
@@ -849,7 +937,13 @@ struct Engine {
             }
             // Prioritize DataDone/Ready publication before BlockFree checks once
             // all blocks are submitted so Free polling never delays RankReady.
-            if (!failed && (tail_wait || data_done) && !notified) send_finish(step_stop_clean);
+            bool finish_ran = false;
+            if (!failed && !notified &&
+                (tail_wait || data_done ||
+                 (io.ready_senders() > 1u && d_ended && submitted == total_blocks && !push.active))) {
+                send_finish(step_stop_clean);
+                finish_ran = true;
+            }
             // Free coordination is independent of the send cursor and CQ.
             const uint32_t slots = io.run.shape.num_block_slots;
             if (!failed && !releases_done && id < slots) {
@@ -861,14 +955,13 @@ struct Engine {
                 }
             }
             if (!failed) {
-                if (!notified) send_finish(false);
+                if (!notified && !finish_ran) send_finish(false);
                 finish_releases();
             }
         }
         const bool ready_for_reduce = workers == 1u || id >= g.send || (ready_posted && io.mte_idle());
         if (!failed && ready_for_reduce && !reduced) reduce();
-        if (id == 0u && !failed && notified && reduced &&
-            advance_finish()) {
+        if (id == 0u && !failed && notified && reduced && advance_finish()) {
             if (io.drained() && !io.stopped(StopSite::finish)) {
                 io.store(io.run.regions.c_end, 0, io.run.epoch);
                 return Progress::complete;

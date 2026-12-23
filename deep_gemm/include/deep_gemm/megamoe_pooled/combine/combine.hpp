@@ -36,6 +36,14 @@ struct DeviceIO {
     __aicore__ void initialize(__gm__ CachedPeer* table = nullptr) {
         if (!peer_channels.entries) return;
         peer_channels.initialize();
+        if (async_mte && run.regions.c_send_staging.bytes >= (uint64_t{id} + 1u) * kSignalStrideBytes) {
+            auto* slot = signal_ptr(run.workspace_base, run.regions.c_send_staging, id);
+            if (DeviceMemOps::load32(slot + 1u) != run.epoch) {
+                for (uint32_t w = 0u; w < kMaxPiggybackSenders; ++w)
+                    DeviceMemOps::store32(slot + w, run.epoch);
+                DeviceMemOps::barrier_ddr();
+            }
+        }
         if (!async_mte || !mte_ops.ub.peers) return;
         auto* cache = reinterpret_cast<__ubuf__ CachedPeer*>(static_cast<uintptr_t>(mte_ops.ub.peers));
         if (table) {
@@ -208,12 +216,25 @@ struct DeviceIO {
     __aicore__ uint32_t poll_data_tail() { return poll_completions(data, 32u); }
     __aicore__ uint32_t staged_data() const { return data.staged; }
     __aicore__ bool uses_urma_first() const { return peers != nullptr; }
+    __aicore__ uint32_t ready_senders() const {
+        // Pure function of RunConfig/UBPlan so Send and dedicated Reduce AIVs
+        // always agree on the exact number of Ready words per source rank.
+        const uint32_t n = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
+        const uint32_t senders = groups(n).send;
+        return (async_mte && mte_ops.ub.peers != 0u && senders > 1u && senders <= kMaxPiggybackSenders) ? senders : 1u;
+    }
     __aicore__ bool supports_simt_batch() const {
         return async_mte && peers && data.sq && mte_ops.ub.simt != 0u;
     }
     __aicore__ bool mte_idle() const { return mte.idle() && !deferred_mte_count; }
     __aicore__ bool is_mte_peer(uint32_t peer) const {
         return peer == run.shape.rank || (peers && is_mte(peers[peer].backend));
+    }
+    __aicore__ uint32_t load_ready_word(uint32_t rank, uint32_t word) const {
+        return DeviceMemOps::load32(signal_ptr(run.workspace_base, run.regions.c_return_ctrl, rank) + word);
+    }
+    __aicore__ void store_ready_word(uint32_t rank, uint32_t word, uint32_t value) {
+        release_signal_scalar(signal_ptr(run.workspace_base, run.regions.c_return_ctrl, rank) + word, value);
     }
     __aicore__ bool poll_all_ready_fast(uint32_t word_base, uint32_t senders, bool& ready_out) const {
 #ifndef DEEP_GEMM_COMBINE_D7
@@ -233,6 +254,29 @@ struct DeviceIO {
 #endif
         ready_out = false;
         return false;
+    }
+    __aicore__ bool post_piggyback_ready(uint32_t& cursor, uint32_t word_base = 0u) {
+        if (!peers) return false;
+        const uint64_t source = run.workspace_base + run.regions.c_send_staging.offset +
+            uint64_t{id} * kSignalStrideBytes;
+        return data.post_ready_burst(peers, run.shape.num_ranks, run.shape.rank, id, word_base, source, cursor);
+    }
+    __aicore__ bool notify_mte_peer_all(uint32_t peer, uint32_t word_base = 0u) {
+        if (peer == run.shape.rank) return true;
+        const uint64_t source = run.workspace_base + run.regions.c_send_staging.offset +
+            uint64_t{id} * kSignalStrideBytes;
+        const uint64_t offset = uint64_t{run.shape.rank} * kSignalStrideBytes +
+                                uint64_t{word_base} * sizeof(uint32_t);
+        if (peers) {
+            const auto* entry = peers + peer;
+            const uint64_t ctrl_base = entry->header[5];
+            if (ctrl_base && is_mte(entry->backend)) {
+                mte_copy(source, ctrl_base + offset, 32u);
+                return true;
+            }
+        }
+        uint64_t goal = 0u;
+        return write(channel(peer, false), source, offset, 32u, true, false, goal);
     }
     __aicore__ void flush_ready() { data.flush(); }
     __aicore__ uint32_t service() {

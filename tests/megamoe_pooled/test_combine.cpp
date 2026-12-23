@@ -136,53 +136,6 @@ struct IO {
     BlockDesc cached_descs[c::kRowBatchBlocks]{};
     uint32_t cached_desc_count = 0, fast_probe_calls = 0, fast_desc_calls = 0;
     uint32_t ooo_probe_calls = 0, ooo_desc_calls = 0;
-    uint32_t fused_seq_calls = 0, fused_ooo_calls = 0;
-    bool enable_fused_probe = false;
-    bool probe_seq_and_load_descs(uint32_t first_slot, uint32_t slots, uint32_t count,
-                                  uint32_t first_gen, uint32_t& ready_count, bool& any_bad) {
-        ready_count = 0u;
-        any_bad = false;
-        if (!enable_simt_batch || !enable_fused_probe || !count || count > c::kRowBatchBlocks) return false;
-        ++fused_seq_calls;
-        for (uint32_t k = 0u; k < count; ++k) {
-            uint32_t s = first_slot + k;
-            uint32_t gen = first_gen;
-            if (s >= slots) { s -= slots; ++gen; }
-            const uint32_t pr = load_relaxed(run.regions.plan_ready, s);
-            const uint32_t gd = load_relaxed(run.regions.g_done, s);
-            if (pr > gen || gd > pr) { any_bad = true; ready_count = 0u; return true; }
-            if (pr != gen || gd != gen) break;
-            cached_descs[ready_count++] = block(s);
-        }
-        cached_desc_count = ready_count;
-        return true;
-    }
-    bool probe_ooo_and_load_descs(uint32_t first_slot, uint32_t slots, uint32_t window,
-                                  uint32_t first_gen, uint32_t max_blocks,
-                                  const uint64_t (&skip_mask)[2], uint32_t* offsets_out,
-                                  uint32_t& ready_count, bool& any_bad) {
-        ready_count = 0u;
-        any_bad = false;
-        if (!enable_simt_batch || !enable_fused_probe || !window || window > c::kOooWindow ||
-            window > slots || !max_blocks || max_blocks > c::kRowBatchBlocks) return false;
-        ++fused_ooo_calls;
-        for (uint32_t d = 0u; d < window; ++d) {
-            if (skip_mask[d >> 6u] & (uint64_t{1} << (d & 63u))) continue;
-            uint32_t s = first_slot + d;
-            uint32_t gen = first_gen;
-            if (s >= slots) { s -= slots; ++gen; }
-            const uint32_t pr = load_relaxed(run.regions.plan_ready, s);
-            const uint32_t gd = load_relaxed(run.regions.g_done, s);
-            if (pr > gen || gd > pr) { any_bad = true; ready_count = 0u; return true; }
-            if (pr == gen && gd == gen && ready_count < max_blocks) {
-                offsets_out[ready_count] = d;
-                cached_descs[ready_count] = block(s);
-                ++ready_count;
-            }
-        }
-        cached_desc_count = ready_count;
-        return true;
-    }
     bool probe_ready_batch(uint32_t first_slot, uint32_t slots, uint32_t count,
                            uint32_t* ready_vals, uint32_t* done_vals) {
         if (!enable_simt_batch || !count || count > c::kRowBatchBlocks) return false;
@@ -2378,64 +2331,6 @@ static void test_stage14_32aiv_and_aggregation() {
         world.hold_dend = false;
         world.finish();
         world.verify();
-    }
-    // 5. Stage 14E fused sequential + 128-slot OOO probe+BlockDesc VF + S0 fast stop cadence.
-    {
-        World world(1, 1600, 6, 0, 96, 4);
-        auto& r0 = *world.ranks[0];
-        REQUIRE(r0.blocks.size() > 67u);
-        world.hold_gdone = 0u;
-        world.hold_dend = true;
-        for (auto& a : r0.adapters) {
-            a->enable_simt_batch = true;
-            a->enable_fused_probe = true;
-            a->aggregate_ready = true;
-            a->aggregate_stop = true;
-            a->queue_capacity = 1024u;
-        }
-        // Release blocks 64..67 while holding block 0: fused OOO must bypass
-        // without calling split ooo_probe_calls/ooo_desc_calls/fast_probe_calls.
-        for (uint32_t step = 0u; step < 90u && r0.published < r0.blocks.size(); ++step) world.progress();
-        REQUIRE(r0.published == r0.blocks.size());
-        for (uint32_t b = 64u; b < 68u; ++b)
-            *signal_ptr(r0.run.workspace_base, r0.run.regions.g_done, b) = 1u;
-        for (uint32_t step = 0u; step < 4u; ++step) world.progress();
-        for (uint32_t i = 0u; i < c::groups(4).send; ++i) {
-            const auto& a = *r0.adapters[i];
-            REQUIRE(a.fused_ooo_calls > 0u && a.ooo_probe_calls == 0u && a.ooo_desc_calls == 0u);
-            REQUIRE(a.fast_probe_calls == 0u && a.fast_desc_calls == 0u);
-            REQUIRE(a.simt_batches > 0u && a.bypassed >= 4u);
-        }
-        // Now release block 0..63 and DEnd: fused sequential probe takes over
-        // with zero split probe/desc calls, and bit-exact Y completes cleanly.
-        world.hold_gdone = kNone;
-        world.hold_dend = false;
-        world.finish();
-        world.verify();
-        for (uint32_t i = 0u; i < c::groups(4).send; ++i) {
-            const auto& a = *r0.adapters[i];
-            REQUIRE(a.fused_seq_calls > 0u && a.fast_probe_calls == 0u && a.fast_desc_calls == 0u);
-            REQUIRE(a.ooo_probe_calls == 0u && a.ooo_desc_calls == 0u);
-        }
-        // S0 fast stop cadence must still catch PeerAbort within 4 steps on abort.
-        World abort_w(2, 16, 2, 0, 8, 4);
-        for (auto& r : abort_w.ranks)
-            for (auto& a : r->adapters) {
-                a->enable_simt_batch = true;
-                a->enable_fused_probe = true;
-                a->aggregate_ready = true;
-                a->aggregate_stop = true;
-            }
-        abort_w.hold_gdone = 0u;
-        abort_w.progress();
-        // Step 0 on S0 skipped full PeerAbort scan (fast first batch).
-        REQUIRE(abort_w.ranks[0]->adapters[0]->full_stop_calls == 0u);
-        const uint32_t ep = abort_w.ranks[0]->run.epoch;
-        abort_w.ranks[0]->adapters[0]->store(abort_w.ranks[0]->run.regions.peer_abort, 1u, ep);
-        for (uint32_t step = 0u; step < 8u; ++step) abort_w.progress();
-        REQUIRE(abort_w.ranks[0]->adapters[0]->full_stop_calls > 0u);
-        REQUIRE(abort_w.ranks[0]->adapters[0]->private_load(abort_w.ranks[0]->engines[0]->p.pool_stop) == ep);
-        REQUIRE(!abort_w.ranks[0]->adapters[0]->load(abort_w.ranks[0]->run.regions.c_end));
     }
 }
 

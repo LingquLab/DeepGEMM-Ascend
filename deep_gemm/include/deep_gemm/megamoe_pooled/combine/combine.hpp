@@ -21,6 +21,7 @@ struct DeviceIO {
     MteRowOps mte_ops;
     SegmentMte<MteRowOps> mte;
     bool async_mte;
+    bool rows_mte2_pending = false;
     uint32_t deferred_mte_count = 0u;
     __ubuf__ CachedPeer* peers = nullptr;
     uint32_t first_row = 0, row_base_offset = kRowCacheOffset, meta_map_offset = 0;
@@ -136,9 +137,10 @@ struct DeviceIO {
         return true;
     }
     __aicore__ bool probe_ooo_ready(uint32_t first_slot, uint32_t slots, uint32_t window,
-                                    uint32_t first_gen, uint64_t skip_mask,
-                                    uint64_t& ready_mask, bool& any_bad) const {
-        ready_mask = 0u;
+                                    uint32_t first_gen, const uint64_t (&skip_mask)[2],
+                                    uint64_t (&ready_mask)[2], bool& any_bad) const {
+        ready_mask[0] = 0u;
+        ready_mask[1] = 0u;
         any_bad = false;
         if (!async_mte || !mte_ops.ub.simt || !window || window > kOooWindow || window > slots) return false;
         auto* out = reinterpret_cast<__ubuf__ uint32_t*>(
@@ -148,12 +150,14 @@ struct DeviceIO {
         fence<PIPE_S, PIPE_V>(7u);
         asc_vf_call<vf_probe_ooo_ready>(cce::dim3(32u), pr_base, gd_base,
             first_slot, slots, window, first_gen,
-            static_cast<uint32_t>(skip_mask), static_cast<uint32_t>(skip_mask >> 32u), out);
+            static_cast<uint32_t>(skip_mask[0]), static_cast<uint32_t>(skip_mask[0] >> 32u),
+            static_cast<uint32_t>(skip_mask[1]), static_cast<uint32_t>(skip_mask[1] >> 32u), out);
         fence<PIPE_V, PIPE_S>(7u);
         asc_sync_data_barrier(DSB_UB);
         __asm__ __volatile__("" ::: "memory");
-        ready_mask = uint64_t{out[0]} | (uint64_t{out[1]} << 32u);
-        any_bad = out[2] != 0u;
+        ready_mask[0] = uint64_t{out[0]} | (uint64_t{out[1]} << 32u);
+        ready_mask[1] = uint64_t{out[2]} | (uint64_t{out[3]} << 32u);
+        any_bad = out[4] != 0u;
         return true;
     }
     __aicore__ bool prepare_blocks_list(const uint32_t* slot_list, uint32_t count) const {
@@ -164,6 +168,10 @@ struct DeviceIO {
         for (uint32_t k = 0; k < count; ++k) slots_ub[k] = slot_list[k];
         auto* desc_base = reinterpret_cast<__gm__ uint32_t*>(
             block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, 0u));
+        if (rows_mte2_pending) {
+            deep_gemm::wait<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{7u});
+            rows_mte2_pending = false;
+        }
         asc_sync_data_barrier(DSB_UB);
         fence<PIPE_S, PIPE_V>(7u);
         asc_vf_call<vf_load_block_descs_list>(cce::dim3(96u), desc_base, slots_ub, count, out);
@@ -193,8 +201,15 @@ struct DeviceIO {
                 static_cast<uint32_t>(w1), static_cast<uint32_t>(w1 >> 32u),
                 static_cast<uint32_t>(w2), static_cast<uint32_t>(w2 >> 32u)};
     }
+    __aicore__ void wait_rows_batch() {
+        if (!rows_mte2_pending) return;
+        deep_gemm::wait<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{7u});
+        asc_sync_data_barrier(DSB_UB);
+        rows_mte2_pending = false;
+    }
     __aicore__ void prepare_rows(uint32_t s, uint32_t begin, uint32_t end) {
         if (!async_mte) return;
+        wait_rows_batch();
         row_base_offset = kRowCacheOffset;
         first_row = begin;
         const uint32_t bytes = (end - begin) * sizeof(RowDesc);
@@ -210,6 +225,7 @@ struct DeviceIO {
     }
     __aicore__ void prepare_rows_batch(const PreparedBlock* items, uint32_t count) {
         if (!async_mte) return;
+        wait_rows_batch();
         bool copied = false;
         for (uint32_t i = 0; i < count; ++i) {
             if (items[i].begin >= items[i].end) continue;
@@ -225,11 +241,14 @@ struct DeviceIO {
                 false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, bytes, (bytes + 31u) & ~31u);
         }
         if (copied) {
-            fence<PIPE_MTE2, PIPE_S>(7u);
-            asc_sync_data_barrier(DSB_UB);
+            // Overlap GM->UB RowDesc MTE2 with PIPE_S SimtBatchHeader setup;
+            // consumed by run_simt_prepare_batch() or select_rows().
+            deep_gemm::notify<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{7u});
+            rows_mte2_pending = true;
         }
     }
     __aicore__ void select_rows(uint32_t, uint32_t begin, uint32_t, uint32_t ub_offset) {
+        wait_rows_batch();
         row_base_offset = kRowCacheOffset + ub_offset;
         first_row = begin;
     }
@@ -341,6 +360,7 @@ struct DeviceIO {
             static_cast<uintptr_t>(mte_ops.ub.deferred_mte));
     }
     __aicore__ void drain_mte(DrainReason why) {
+        wait_rows_batch();
         if (deferred_mte_count) {
             const uint32_t count = deferred_mte_count;
             deferred_mte_count = 0u;
@@ -486,6 +506,10 @@ struct DeviceIO {
             prefix += batch[k].end - batch[k].begin;
             hdr->row_prefix[k + 1u] = prefix;
         }
+        if (rows_mte2_pending) {
+            deep_gemm::wait<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{7u});
+            rows_mte2_pending = false;
+        }
         asc_sync_data_barrier(DSB_UB);
         fence<PIPE_S, PIPE_V>(7u);
 #ifdef DEEP_GEMM_COMBINE_D7
@@ -582,6 +606,7 @@ struct DeviceIO {
     }
     __aicore__ void fence_plans() const { asc_sync_data_barrier(DSB_UB); }
     __aicore__ void prepare_token_meta(uint32_t begin, uint32_t count) {
+        wait_rows_batch();
         const uint32_t mask_bytes = count * sizeof(uint32_t);
         const uint32_t mask_stride = (mask_bytes + 31u) & ~31u;
         const uint32_t map_bytes = count * run.shape.num_topk * sizeof(uint32_t);
@@ -621,7 +646,10 @@ struct DeviceIO {
         reducer.prefetch(stage, t, ids, count);
     }
     __aicore__ bool reduce(uint32_t t, const uint32_t* ids, uint32_t count) { return reducer.reduce(t, ids, count); }
-    __aicore__ void finish_reduce() { reducer.finish(); }
+    __aicore__ void finish_reduce() {
+        wait_rows_batch();
+        reducer.finish();
+    }
 };
 
 template <typename Out, bool RMS>

@@ -588,6 +588,8 @@ struct Full5CombineIO {
     void observed_ready(uint32_t) {}
     bool probe_ready_batch(uint32_t, uint32_t, uint32_t, uint32_t*, uint32_t*) const { return false; }
     bool prepare_blocks_batch(uint32_t, uint32_t, uint32_t) const { return false; }
+    bool probe_ooo_ready(uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t&, bool&) const { return false; }
+    bool prepare_blocks_list(const uint32_t*, uint32_t) const { return false; }
     BlockDesc block_cached(uint32_t) const { return {}; }
     BlockDesc block(uint32_t s) const {
         return *block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s);

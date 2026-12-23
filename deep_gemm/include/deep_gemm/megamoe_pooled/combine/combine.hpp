@@ -135,6 +135,43 @@ struct DeviceIO {
         __asm__ __volatile__("" ::: "memory");
         return true;
     }
+    __aicore__ bool probe_ooo_ready(uint32_t first_slot, uint32_t slots, uint32_t window,
+                                    uint32_t first_gen, uint64_t skip_mask,
+                                    uint64_t& ready_mask, bool& any_bad) const {
+        ready_mask = 0u;
+        any_bad = false;
+        if (!async_mte || !mte_ops.ub.simt || !window || window > kOooWindow || window > slots) return false;
+        auto* out = reinterpret_cast<__ubuf__ uint32_t*>(
+            static_cast<uintptr_t>(mte_ops.ub.simt + kSimtWqeOutOffset));
+        auto* pr_base = signal_ptr(run.workspace_base, run.regions.plan_ready, 0u);
+        auto* gd_base = signal_ptr(run.workspace_base, run.regions.g_done, 0u);
+        fence<PIPE_S, PIPE_V>(7u);
+        asc_vf_call<vf_probe_ooo_ready>(cce::dim3(32u), pr_base, gd_base,
+            first_slot, slots, window, first_gen,
+            static_cast<uint32_t>(skip_mask), static_cast<uint32_t>(skip_mask >> 32u), out);
+        fence<PIPE_V, PIPE_S>(7u);
+        asc_sync_data_barrier(DSB_UB);
+        __asm__ __volatile__("" ::: "memory");
+        ready_mask = uint64_t{out[0]} | (uint64_t{out[1]} << 32u);
+        any_bad = out[2] != 0u;
+        return true;
+    }
+    __aicore__ bool prepare_blocks_list(const uint32_t* slot_list, uint32_t count) const {
+        if (!async_mte || !mte_ops.ub.simt || !count || count > kRowBatchBlocks) return false;
+        auto* out = reinterpret_cast<__ubuf__ uint32_t*>(
+            static_cast<uintptr_t>(mte_ops.ub.simt + kSimtWqeOutOffset));
+        auto* slots_ub = out + 96u;
+        for (uint32_t k = 0; k < count; ++k) slots_ub[k] = slot_list[k];
+        auto* desc_base = reinterpret_cast<__gm__ uint32_t*>(
+            block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, 0u));
+        asc_sync_data_barrier(DSB_UB);
+        fence<PIPE_S, PIPE_V>(7u);
+        asc_vf_call<vf_load_block_descs_list>(cce::dim3(96u), desc_base, slots_ub, count, out);
+        fence<PIPE_V, PIPE_S>(7u);
+        asc_sync_data_barrier(DSB_UB);
+        __asm__ __volatile__("" ::: "memory");
+        return true;
+    }
     __aicore__ BlockDesc block_cached(uint32_t k) const {
         auto* d = reinterpret_cast<__ubuf__ const uint32_t*>(
             static_cast<uintptr_t>(mte_ops.ub.simt + kSimtWqeOutOffset)) + k * 6u;

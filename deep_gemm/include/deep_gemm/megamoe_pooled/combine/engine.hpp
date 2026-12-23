@@ -45,6 +45,7 @@ struct Engine {
     PendingCompletion pending[kPendingBlocks];
     uint32_t head = 0, pending_count = 0;
     uint32_t next_block = 0, high_water = 0, submitted = 0, probe_offset = 1;
+    uint64_t ooo_mask = 0u;
     uint32_t release_cursor = 0, rows_since_stop = 0;
     uint32_t hits[(kMaxRanks + 31u) / 32u]{};
     bool data_done = false, all_data_done = false, ready_posted = false, notified = false, releases_done = false;
@@ -213,6 +214,25 @@ struct Engine {
         return false;
     }
 
+    __aicore__ void advance_next_block() {
+        ++next_block;
+        ooo_mask >>= 1u;
+        while (ooo_mask & 1u) {
+            ++next_block;
+            ooo_mask >>= 1u;
+        }
+    }
+
+    __aicore__ void mark_submitted(uint32_t b) {
+        ++submitted;
+        if (b >= high_water) high_water = b + 1u;
+        if (b == next_block) {
+            advance_next_block();
+        } else if (b > next_block && b - next_block < kOooWindow) {
+            ooo_mask |= uint64_t{1} << (b - next_block);
+        }
+    }
+
     // The preferred cursor advances over blocks already submitted by a
     // lookahead probe. An old generation in the same slot is never retried.
     __aicore__ void probe(uint32_t s, bool preferred) {
@@ -225,7 +245,7 @@ struct Engine {
         if (!preferred || next_block < high_water) {
             const uint32_t ack = io.private_load_relaxed(p.send_done(s, id, g));
             if (preferred && (ack >= wanted || in_flight(next_block))) {
-                ++next_block;
+                advance_next_block();
                 return;
             }
             if (!preferred) {
@@ -262,7 +282,16 @@ struct Engine {
     }
 
     __aicore__ bool needs_window_drain() const {
-        return !d_ended || total_blocks > io.run.shape.num_block_slots || total_blocks > kPendingBlocks;
+        if (d_ended) {
+            return total_blocks > io.run.shape.num_block_slots || total_blocks > kPendingBlocks;
+        }
+        const uint32_t slots = io.run.shape.num_block_slots;
+        // Before DEnd, no block can wrap slot 0 until D reaches the final slot
+        // (slots - 1) of generation 1. Keeping window-drain off while plan_ready
+        // at slots - 1 is still 0 avoids unnecessary 4-block MTE stalls in
+        // 5-pool streaming where B > nblocks (e.g., B=68, nblocks=48).
+        return high_water >= slots || pending_count + kRowBatchBlocks >= kPendingBlocks ||
+               io.load_relaxed(io.run.regions.plan_ready, slots - 1u) != 0u;
     }
 
     // In-order batch probe: amortize acquire_barrier(), parallel SIMT signal +
@@ -309,6 +338,68 @@ struct Engine {
         uint32_t count = 0, ub_used = 0;
         for (uint32_t k = 0; k < ready_count; ++k) {
             const uint32_t b = next_block + k;
+            const uint32_t s = ready_slots[k];
+            const auto block = fast_descs ? io.block_cached(k) : io.block(s);
+            if (b >= kNone || block.epoch != io.run.epoch || block.b != b || block.kind > 1u ||
+                !block.valid || block.valid > kBlockM ||
+                (block.kind == 0u ? block.expert >= shape.local_experts() :
+                    (!shape.num_shared_experts || block.expert != kNone ||
+                     uint64_t{block.first} + block.valid > shape.num_tokens))) {
+                fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, s, block_gen(b, slots), block.b);
+                return 0;
+            }
+            const auto segment = partition(block.valid, block.b, id, g.send);
+            const uint32_t stride = ((segment.end - segment.begin) * sizeof(RowDesc) + 31u) & ~31u;
+            if (count && ub_used + stride > kRowCacheBytes) break;
+            out[count++] = {block.b, s, segment.begin, segment.end, block.kind, ub_used};
+            ub_used += stride;
+        }
+        return count;
+    }
+
+    // Out-of-order SIMT batch probe (5-pool streaming fast path): when
+    // next_block is stalled behind an earlier expert/wave, scan up to
+    // kOooWindow (64) logical blocks in 1 SIMT warp, gather up to
+    // kRowBatchBlocks ready blocks, and load their BlockDescs in parallel so
+    // OOO blocks still ride the 192T SIMT VF + single-doorbell + deferred-MTE
+    // path instead of falling back to scalar kLookahead=4 transfers.
+    __aicore__ uint32_t probe_ooo_batch(uint32_t slots, uint32_t limit, uint32_t max_blocks,
+                                        PreparedBlock* out, bool& probed_clean) {
+        probed_clean = false;
+        const auto& shape = io.run.shape;
+        if (!io.supports_simt_batch() || next_block >= limit || !max_blocks ||
+            high_water > next_block + kOooWindow) return 0;
+        if (max_blocks > kRowBatchBlocks) max_blocks = kRowBatchBlocks;
+        uint32_t window = slots < kOooWindow ? slots : kOooWindow;
+        if (limit != kNone && limit - next_block < window) window = limit - next_block;
+        if (!window) return 0;
+
+        uint64_t ready_mask = 0u;
+        bool any_bad = false;
+        if (!io.probe_ooo_ready(block_slot(next_block, slots), slots, window,
+                                block_gen(next_block, slots), ooo_mask, ready_mask, any_bad)) {
+            return 0;
+        }
+        if (any_bad) return 0;
+        probed_clean = true;
+        if (!ready_mask) return 0;
+
+        uint32_t ready_blocks[kRowBatchBlocks]{};
+        uint32_t ready_slots[kRowBatchBlocks]{};
+        uint32_t ready_count = 0u;
+        for (uint32_t d = 0u; d < window && ready_count < max_blocks; ++d) {
+            if (!(ready_mask & (uint64_t{1} << d))) continue;
+            const uint32_t b = next_block + d;
+            ready_blocks[ready_count] = b;
+            ready_slots[ready_count] = block_slot(b, slots);
+            ++ready_count;
+        }
+        if (!ready_count) return 0;
+        io.acquire_barrier();
+        const bool fast_descs = io.prepare_blocks_list(ready_slots, ready_count);
+        uint32_t count = 0u, ub_used = 0u;
+        for (uint32_t k = 0u; k < ready_count; ++k) {
+            const uint32_t b = ready_blocks[k];
             const uint32_t s = ready_slots[k];
             const auto block = fast_descs ? io.block_cached(k) : io.block(s);
             if (b >= kNone || block.epoch != io.run.epoch || block.b != b || block.kind > 1u ||
@@ -389,9 +480,7 @@ struct Engine {
             ++pending_count;
         }
         io.submitted_block(b != next_block, pending_count);
-        ++submitted;
-        if (b >= high_water) high_water = b + 1u;
-        if (b == next_block) ++next_block;
+        mark_submitted(b);
         task.active = false;
         // Reclaim completed CQEs periodically without stalling MTE when no
         // slot reuse is needed (every 2*kPollEveryBlocks to match WQE64 cadence).
@@ -437,11 +526,12 @@ struct Engine {
         for (uint32_t i = 0; i < kPendingBlocks && pending_count < kPendingBlocks &&
              submitted < limit && !failed; ) {
             const uint32_t before = next_block;
-            if (!push.active && next_block >= high_water) {
+            if (!push.active && (next_block >= high_water || io.supports_simt_batch())) {
                 uint32_t budget = kPendingBlocks - i;
                 if (kPendingBlocks - pending_count < budget) budget = kPendingBlocks - pending_count;
                 if (limit - submitted < budget) budget = limit - submitted;
-                if (needs_window_drain()) {
+                const bool window = needs_window_drain();
+                if (window) {
                     const uint32_t to_window = kPollEveryBlocks - (submitted % kPollEveryBlocks);
                     if (to_window < budget) budget = to_window;
                 }
@@ -453,7 +543,14 @@ struct Engine {
                     if (budget > ramp) budget = ramp;
                 }
                 PreparedBlock batch[kRowBatchBlocks];
-                const uint32_t count = probe_batch(slots, limit, budget, batch);
+                uint32_t count = 0u;
+                bool ooo_clean = false;
+                if (next_block >= high_water) {
+                    count = probe_batch(slots, limit, budget, batch);
+                }
+                if (!failed && !count && io.supports_simt_batch()) {
+                    count = probe_ooo_batch(slots, limit, budget, batch, ooo_clean);
+                }
                 if (failed) return interruption();
                 if (count) {
                     io.prepare_rows_batch(batch, count);
@@ -464,7 +561,6 @@ struct Engine {
                         } else if (io.local_stopped()) {
                             return interruption();
                         }
-                        const bool window = needs_window_drain();
                         uint64_t block_goals[kRowBatchBlocks]{};
                         io.begin_slot();
                         const bool batched = io.send_prepared_batch(batch, count, block_goals, !window);
@@ -488,10 +584,8 @@ struct Engine {
                                     pending[(head + pending_count) % kPendingBlocks] = {goal, b};
                                     ++pending_count;
                                 }
-                                io.submitted_block(false, pending_count);
-                                ++submitted;
-                                if (b >= high_water) high_water = b + 1u;
-                                if (b == next_block) ++next_block;
+                                io.submitted_block(b != next_block, pending_count);
+                                mark_submitted(b);
                             }
                             rows_since_stop += total_rows;
                             if (pending_count && (!window || submitted % kPollEveryBlocks == 0u)) {
@@ -522,9 +616,26 @@ struct Engine {
                     probe_offset = 1u;
                     continue;
                 }
-                // Count a stalled in-order probe for slot_scan_count accounting.
+                // Count a stalled probe for slot_scan_count accounting.
                 io.begin_slot();
                 io.end_slot();
+                // When the 64-slot SIMT OOO scan confirmed zero ready blocks and
+                // no blocks exist beyond the 64-slot horizon, return wait
+                // immediately instead of falling into scalar kLookahead scans.
+                if (ooo_clean) {
+                    const uint32_t rem = limit != kNone ? (limit - next_block) : slots;
+                    const bool all_covered = rem <= kOooWindow || slots <= kOooWindow ||
+                        io.load_relaxed(io.run.regions.plan_ready,
+                                        block_slot(next_block + kOooWindow, slots)) == 0u;
+                    if (all_covered) {
+                        if (!io.mte_idle()) {
+                            io.drain_mte(DrainReason::wait);
+                            if (!retire()) return DrainReason::abort;
+                        }
+                        io.flush_data(4u);
+                        return DrainReason::wait;
+                    }
+                }
             } else {
                 io.begin_slot();
                 if (!push.active) probe(block_slot(next_block, slots), true);

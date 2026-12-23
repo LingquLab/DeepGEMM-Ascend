@@ -302,7 +302,7 @@ void vf_split32_tx_init_map(
     }
 }
 
-#if defined(__CCE__) && defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#if defined(__CCE__) && (defined(__DAV_C310__) || (defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)))
 // Pure-SIMD (ZERO SIMT VF launch, ZERO scalar bitmask unpack!) hardware stream compaction
 // for one exact e0 expert ID on Phase 0 sq_first.
 // Uses asc_loadalign_deintlv + asc_eq_scalar + hardware vsqz/vstur (asc_squeeze_and_storeunalign)
@@ -4662,6 +4662,10 @@ struct DeviceIO {
         // Wait ONLY for the tiny 3.6 KiB static_table MTE2, then IMMEDIATELY enqueue
         // EITHER pure-SIMD e0 hardware squeeze on half_li (24 KiB!) OR 1024-thread SIMT scan!
         wait<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{1u});
+        const uint64_t t_st_done = trace.now();
+        if constexpr (kEnableTrace) {
+            trace.record(TraceEvent::kStage0Reset, t_scan, t_st_done, local_id, 0u, 0u, kTraceSideMeta);
+        }
         auto* ub_st = ub_at<const Split32TxStaticTable>(kUbS32StaticTableOff);
         const bool static_ok = (ub_st->magic == kSplit32StaticTableMagic &&
                                 ub_st->mode == static_cast<uint32_t>(mode) &&
@@ -4673,21 +4677,23 @@ struct DeviceIO {
         const uint32_t sq_second = 1u - sq_first;
 
         bool simd_e0_used = false;
+        bool simd_macro_ok = false;
         uint32_t simd_b0 = 0u, simd_nt = 0u;
         // Place out_cnt (256 B) + 3 x 2560 B out_li inside unused 8 KiB kUbS32PeerCacheOff
         // (100% disjoint from kUbS32RoutesOff; safe for half_li <= 3072 -> <= 512 hits/target + 256 B vstar tail!).
         constexpr uint32_t kSimdLiSliceElems = 640u;
         constexpr uint32_t kSimdCntStrideU32 = 8u;
-#if defined(__CCE__) && defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#if defined(__CCE__) && (defined(__DAV_C310__) || (defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)))
+        simd_macro_ok = true;
         if (static_peer_cache_ok && half_li > 0u && first_chunk_li == total_li &&
             (P == 6u || P == 8u) && half_li <= 3072u && total_li <= 6144u) {
             const uint32_t b0 = ub_st->group_span[(sq_first * L + 0u) * 2u + 0u];
             const uint32_t b1 = ub_st->group_span[(sq_first * L + 0u) * 2u + 1u];
             const uint32_t nt = (b1 > b0) ? (b1 - b0) : 0u;
+            simd_nt = nt;
             if (nt >= 1u && nt <= 3u) {
                 simd_e0_used = true;
                 simd_b0 = b0;
-                simd_nt = nt;
                 auto* out_cnt_base = ub_at<uint32_t>(kUbS32PeerCacheOff);
                 auto* out_li_base = ub_at<int32_t>(kUbS32PeerCacheOff + 256u);
                 wait<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{0u});
@@ -4725,6 +4731,7 @@ struct DeviceIO {
         // O(1) direct bind of SQs on PIPE_S — overlapped behind PIPE_MTE2 + PIPE_V!
         // When simd_e0_used is true, ONLY bind sq_first now; defer sq_second.bind() until AFTER
         // e0 Doorbell rings so sq_second.bind() is 100% hidden behind the e1..e5 SIMT scan!
+        const uint64_t t_bind0 = trace.now();
         auto* channels = reinterpret_cast<const CommChannelDesc*>(static_cast<uintptr_t>(run.comm_channels_ptr));
         uint64_t remote_active_off[kSplit32MaxSqsPerTx] = {0u, 0u};
         bool sq_second_deferred = false;
@@ -4750,6 +4757,9 @@ struct DeviceIO {
             }
         }
         num_data_qs = sq_count;
+        if constexpr (kEnableTrace) {
+            trace.record(TraceEvent::kSendMetaIssue, t_bind0, trace.now(), local_id, simd_e0_used ? 1u : 0u, 0u, kTraceSideMeta);
+        }
 
         auto* ub_cache_base = ub_at<DispatchTileXRPeerCacheEntry>(kUbS32PeerCacheOff);
         if (!static_peer_cache_ok) {
@@ -4773,9 +4783,12 @@ struct DeviceIO {
         if (!static_peer_cache_ok) {
             pipe_fence<PIPE_MTE2, PIPE_V>(5u);
         }
-
         if constexpr (kEnableTrace) {
-            trace.end(TraceEvent::kFusedRouteMetaCount, t_scan, run.shape.num_tokens, P, local_id, kTraceSideMeta);
+            const uint64_t t_v_done = trace.now();
+            if (simd_e0_used) {
+                trace.record(TraceEvent::kStage1RouteScan, t_st_done, t_v_done, local_id, simd_nt, half_li, kTraceSideMeta);
+            }
+            trace.record(TraceEvent::kFusedRouteMetaCount, t_scan, t_v_done, run.shape.num_tokens, P, local_id, kTraceSideMeta);
         }
         auto* ub_err = ub_at<uint32_t>(kUbS32ErrOff);
         if (!simd_e0_used && ub_err[0] != 0u) {
@@ -5019,7 +5032,14 @@ struct DeviceIO {
                 q.commit_fast_wqes(buf_idx);
                 if constexpr (kEnableTrace) {
                     const uint64_t issued = trace.now();
-                    trace.record(TraceEvent::kSendDoorbell, t_db, issued, sq_slot, ph,
+                    const uint32_t diag = (simd_macro_ok ? 1u : 0u) |
+                                          (static_ok ? 2u : 0u) |
+                                          (static_peer_cache_ok ? 4u : 0u) |
+                                          (simd_e0_used ? 8u : 0u) |
+                                          (chunk0_nonfinal ? 16u : 0u) |
+                                          ((simd_nt & 0xfu) << 8u);
+                    trace.record(TraceEvent::kSendDoorbell, t_db, issued, sq_slot,
+                                 (ph == 0u && e_begin == 0u) ? (ph | (diag << 16u)) : ph,
                                  total_rows_db * l.row_payload_stride, kTraceSideSend);
                 }
             }

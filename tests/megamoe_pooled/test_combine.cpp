@@ -2332,6 +2332,40 @@ static void test_stage14_32aiv_and_aggregation() {
         world.finish();
         world.verify();
     }
+    // 5. Stage 14F: shared=1 (5-pool default) unlocks TokenPlan prebuild +
+    // 2-stage prefetch pipeline on H=5120 TopK6 BF16, and S0 fast-stop cadence
+    // catches PeerAbort within 4 steps while skipping step 0 full scan.
+    {
+        World shared_pipe(2, 39, 6, 1, 2, 4, false, false, 5120);
+        auto& r0 = *shared_pipe.ranks[0];
+        const uint32_t ded_owned = c::reduce_range(2u, 4u, 39u).count();
+        REQUIRE(r0.engines[2]->is_reduce_pipeline());
+        shared_pipe.hold_ready = 1u;
+        for (unsigned i = 0u; i < 120u; ++i) shared_pipe.progress();
+        REQUIRE(r0.engines[2]->planned == ded_owned);
+        REQUIRE(!r0.adapters[2]->prefetches && !r0.adapters[2]->outputs);
+        shared_pipe.hold_ready = kNone;
+        shared_pipe.finish();
+        shared_pipe.verify();
+        REQUIRE(r0.adapters[2]->prefetches == ded_owned && r0.adapters[2]->outputs == ded_owned);
+        REQUIRE(r0.adapters[2]->max_prefetched == 2u && r0.adapters[2]->plan_fences == 1u);
+
+        World abort_w(2, 16, 2, 0, 8, 4);
+        for (auto& r : abort_w.ranks)
+            for (auto& a : r->adapters) {
+                a->aggregate_ready = true;
+                a->aggregate_stop = true;
+            }
+        abort_w.hold_gdone = 0u;
+        abort_w.progress();
+        REQUIRE(abort_w.ranks[0]->adapters[0]->full_stop_calls == 0u);
+        const uint32_t ep = abort_w.ranks[0]->run.epoch;
+        abort_w.ranks[0]->adapters[0]->store(abort_w.ranks[0]->run.regions.peer_abort, 1u, ep);
+        for (uint32_t step = 0u; step < 8u; ++step) abort_w.progress();
+        REQUIRE(abort_w.ranks[0]->adapters[0]->full_stop_calls > 0u);
+        REQUIRE(abort_w.ranks[0]->adapters[0]->private_load(abort_w.ranks[0]->engines[0]->p.pool_stop) == ep);
+        REQUIRE(!abort_w.ranks[0]->adapters[0]->load(abort_w.ranks[0]->run.regions.c_end));
+    }
 }
 
 int main() {

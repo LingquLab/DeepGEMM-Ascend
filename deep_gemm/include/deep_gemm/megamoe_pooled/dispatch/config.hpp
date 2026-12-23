@@ -51,13 +51,14 @@ __aicore__ inline bool small_batch4(const RunConfig& run) {
     return (run.flags & kFlagSmallBatch4) != 0u;
 }
 __aicore__ inline uint32_t effective_batch_shift(const RunConfig& run) {
-    return small_batch4(run) ? 2u : 5u;
+    return small_batch4(run) ? 2u : 4u;
 }
 __aicore__ inline uint32_t effective_batch_rows(const RunConfig& run) {
-    return small_batch4(run) ? 4u : 32u;
+    return small_batch4(run) ? 4u : 16u;
 }
 
-inline constexpr uint64_t kDispatchTileXRFastMagic = 0x4447465751453034ULL;  // "DGFWQE04"
+inline constexpr uint64_t kDispatchTileXRFastMagic = 0x4447465751453034ULL;     // "DGFWQE04"
+inline constexpr uint64_t kDispatchTileXRCompactMagic = 0x4447465751453035ULL;  // "DGFWQE05" (128 B compact QP)
 inline constexpr uint32_t kSimtWarpSize = 32u;
 inline constexpr uint32_t kDispatchSimtMetaThreads = 512u;
 inline constexpr uint32_t kDispatchSimtWqeThreads = 256u;
@@ -138,23 +139,38 @@ static_assert(sizeof(DispatchTileXRPeerCacheEntry) == 64u);
 // Binary-compatible superset of deep_gemm::tilexr::TileXRChannel (first 32 B identical).
 // Host passes a device pointer to DispatchTileXRChannel in CommChannelDesc::channel_handle
 // and sets kFlagTileXRFastWqe in RunConfig::flags to enable SIMT 2-Row/4-SGE Fast-WQE.
+// When magic == kDispatchTileXRCompactMagic, bytes [48..127] carry pre-packed immutable
+// SQ/CQ pointers & metadata so device bind() loads everything in one 128 B MTE2 burst.
 struct DispatchTileXRChannel {
-    uint64_t info;          // __gm__ TileXR::UDMAInfo* (network or fullmesh)
-    uint64_t remote_base;   // remote workspace/sym base
-    uint64_t bytes;         // remote registered bytes
-    uint32_t peer;          // peer_rank
-    uint32_t qp;            // qp index inside `info`
-    uint64_t peer_cache;    // __gm__ DispatchTileXRPeerCacheEntry* (kMaxRanks entries for this QP slot)
-    uint64_t magic;         // kDispatchTileXRFastMagic
+    uint64_t info;             // __gm__ TileXR::UDMAInfo* (network or fullmesh)
+    uint64_t remote_base;      // remote workspace/sym base
+    uint64_t bytes;            // remote registered bytes
+    uint32_t peer;             // peer_rank
+    uint32_t qp;               // qp index inside `info`
+    uint64_t peer_cache;       // __gm__ DispatchTileXRPeerCacheEntry* (kMaxRanks entries for this QP slot)
+    uint64_t magic;            // kDispatchTileXRFastMagic or kDispatchTileXRCompactMagic
+    uint64_t sq_ctx;           // __gm__ TileXR::UDMAWQCtx*
+    uint64_t cq_ctx;           // __gm__ TileXR::UDMACQCtx*
+    uint64_t sq_buf_addr;      // sq->bufAddr
+    uint64_t sq_head_addr;     // sq->headAddr
+    uint64_t sq_tail_addr;     // sq->tailAddr
+    uint64_t sq_wqe_cnt_addr;  // sq->wqeCntAddr
+    uint64_t cq_buf_addr;      // cq->bufAddr
+    uint64_t cq_tail_addr;     // cq->tailAddr
+    uint64_t local_token_hi;   // static_cast<uint64_t>(sq->localTokenId) << 32u
+    uint32_t sq_depth;         // sq->depth
+    uint32_t cq_depth;         // cq->depth
 };
-static_assert(sizeof(DispatchTileXRChannel) == 48u);
+static_assert(sizeof(DispatchTileXRChannel) == 128u);
 
-// Each peer sends earlier weight rounds first. Stagger sources within each
-// complete round (L=6: 012|345, 120|453, 201|534). Keep a short tail in order.
-DG_DISPATCH_SIMT_CALLEE constexpr uint32_t expert_send_shift(uint32_t src_rank, uint32_t L) {
-    return L < kWeightPoolSlots ? 0u : src_rank % kWeightPoolSlots;
+// Align payload send order strictly with Pool W's serial consumption wave order
+// (layout.hpp: consumption_wave_expert, 0 -> 1 -> 2 -> 3 -> 4 -> 5) so early batches
+// feed ready weights first and automatically adapt to any kWeightPoolSlots / L change.
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t expert_send_shift(uint32_t /*src_rank*/, uint32_t /*L*/) {
+    return 0u;
 }
 DG_DISPATCH_SIMT_CALLEE constexpr uint32_t send_pos_to_expert(uint32_t pos, uint32_t shift, uint32_t L) {
+    if (shift == 0u) return consumption_wave_expert(pos, L);
     constexpr auto width = kWeightPoolSlots;
     const uint32_t end = L == 2u * width ? (pos < width ? width : L) : pos - pos % width + width;
     if (end > L) return pos;
@@ -162,6 +178,7 @@ DG_DISPATCH_SIMT_CALLEE constexpr uint32_t send_pos_to_expert(uint32_t pos, uint
     return e < end ? e : e - width;
 }
 DG_DISPATCH_SIMT_CALLEE constexpr uint32_t expert_to_send_pos(uint32_t expert, uint32_t shift, uint32_t L) {
+    if (shift == 0u) return expert_to_consumption_pos(expert, L);
     return send_pos_to_expert(expert, kWeightPoolSlots - shift, L);
 }
 

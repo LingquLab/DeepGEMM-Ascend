@@ -88,10 +88,15 @@ enum class TraceEvent : uint64_t {
     kRecvEarlyIssue = 53u,  // block, first row, issued rows (not completion)
     kRecvHelpCopy = 54u,    // block, owner worker, copied rows (helper steal)
     kRecvBlockBatch = 51u,  // block, src, batch actually selected
+    kRecvXReadyPub = 55u,   // block, slot, is_helper (actual XReady publish timestamp)
 
     // Completion anchor
     kDEndPublish = 50u,
 };
+
+// Gate verbose per-src RecvProgress / RecvBlockBatch recording off by default so --profile 1
+// does not inject ~7-8 us of synchronous GM trace writes between RecvBlockSelect and RecvPlanEmit.
+inline constexpr bool kDispatchVerboseRecvTrace = false;
 
 __aicore__ constexpr uint64_t trace_lane_stride_words(uint32_t lane_capacity) {
     // Matches PhaseTrace: (capacity + 2) * 8 uint64_t words per lane (header + records + 1 pad row).
@@ -220,6 +225,7 @@ struct PendingTraceState<true> {
     uint32_t free_wait_iters = 0u;
     uint64_t inbox_wait_begin = 0ull;
     uint32_t inbox_wait_iters = 0u;
+    uint64_t last_probe_end = 0ull;
 };
 
 // Per-send-batch timing scratch: zero bytes when kEnableTrace == false.
@@ -269,6 +275,7 @@ inline const char* trace_event_name(TraceEvent ev) {
         case TraceEvent::kRecvBlockBatch: return "RecvBlockBatch";
         case TraceEvent::kRecvEarlyIssue: return "RecvEarlyIssue";
         case TraceEvent::kRecvHelpCopy: return "RecvHelpCopy";
+        case TraceEvent::kRecvXReadyPub: return "RecvXReadyPub";
         case TraceEvent::kRecvBlockSelect: return "RecvBlockSelect";
         case TraceEvent::kRecvReadyObserved: return "RecvReadyObserved";
         case TraceEvent::kDEndPublish: return "DEndPublish";

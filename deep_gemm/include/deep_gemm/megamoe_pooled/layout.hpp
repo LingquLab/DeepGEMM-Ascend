@@ -46,6 +46,21 @@ __aicore__ constexpr uint32_t block_gen(uint32_t b, uint32_t B) { return 1u + b 
 __aicore__ constexpr uint32_t weight_slot(uint32_t local_expert) { return local_expert % kWeightPoolSlots; }
 __aicore__ constexpr uint32_t weight_round(uint32_t local_expert) { return 1u + local_expert / kWeightPoolSlots; }
 
+// Canonical consumption-wave expert order shared by Pool W (serial weight expansion)
+// and Pool D (payload send order). Wave = pos / kWeightPoolSlots, slot = pos % kWeightPoolSlots.
+#ifdef __CCE__
+__simt_callee__
+#endif
+__aicore__ constexpr uint32_t consumption_wave_expert(uint32_t pos, uint32_t L) {
+    return pos < L ? pos : L;
+}
+#ifdef __CCE__
+__simt_callee__
+#endif
+__aicore__ constexpr uint32_t expert_to_consumption_pos(uint32_t local_expert, uint32_t L) {
+    return local_expert < L ? local_expert : L;
+}
+
 // Descriptive aliases
 __aicore__ constexpr uint32_t block_slot_for_b(uint32_t b, uint32_t B) { return block_slot(b, B); }
 __aicore__ constexpr uint32_t block_gen_for_b(uint32_t b, uint32_t B) { return block_gen(b, B); }

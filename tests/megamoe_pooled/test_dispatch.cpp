@@ -2109,8 +2109,11 @@ void test_mte_pure_write_multiround_and_trace() {
                 }
                 CHECK(sum.find_stat(TraceEvent::kRecvPayloadCopy) != nullptr);
                 CHECK(sum.find_stat(TraceEvent::kRecvBlockSelect) != nullptr);
-                CHECK(sum.find_stat(TraceEvent::kRecvProgress) != nullptr);
-                CHECK(sum.find_stat(TraceEvent::kRecvBlockBatch) != nullptr);
+                CHECK(sum.find_stat(TraceEvent::kRecvXReadyPub) != nullptr);
+                if constexpr (kDispatchVerboseRecvTrace) {
+                    CHECK(sum.find_stat(TraceEvent::kRecvProgress) != nullptr);
+                    CHECK(sum.find_stat(TraceEvent::kRecvBlockBatch) != nullptr);
+                }
                 if (r == 0u && ri == 0u) {
                     FILE* fp = std::fopen("/tmp/test_dispatch_arrival.bin", "wb");
                     CHECK(fp != nullptr);
@@ -2248,7 +2251,8 @@ void test_batch_protocol() {
 
 void test_fast_wqe_bit_layout_and_channel_abi() {
     static_assert(sizeof(DispatchTileXRPeerCacheEntry) == 64u);
-    static_assert(sizeof(DispatchTileXRChannel) == 48u);
+    static_assert(sizeof(DispatchTileXRChannel) == 128u);
+    static_assert(offsetof(DispatchTileXRChannel, magic) == 40u);
     static_assert(sizeof(DispatchFastWqeRange) == 64u);
 
     // A blocked SQ cannot starve the other SQ or MTE. Complete peers rotate
@@ -2642,12 +2646,20 @@ void test_weight_round_send_order() {
     for (uint32_t src = 0; src < 64; ++src) {
         for (uint32_t L = 1; L <= kFastWqeMaxLocalExperts; ++L) {
             const auto shift = expert_send_shift(src, L);
+            CHECK(shift == 0u);
             for (uint32_t pos = 0; pos < L; ++pos) {
                 const auto e = send_pos_to_expert(pos, shift, L);
-                CHECK(e < L && e / 3 == pos / 3);
+                CHECK(e == consumption_wave_expert(pos, L) && e == pos);
                 CHECK(expert_to_send_pos(e, shift, L) == pos);
-                if (L == 6) CHECK(e == order[src % 3][pos]);
-                if (pos >= L - L % 3) CHECK(e == pos);
+            }
+            for (uint32_t s = 0; s < kWeightPoolSlots; ++s) {
+                for (uint32_t pos = 0; pos < L; ++pos) {
+                    const auto e = send_pos_to_expert(pos, s, L);
+                    CHECK(e < L && e / kWeightPoolSlots == pos / kWeightPoolSlots);
+                    CHECK(expert_to_send_pos(e, s, L) == pos);
+                    if (L == 6) CHECK(e == order[s][pos]);
+                    if (pos >= L - L % kWeightPoolSlots) CHECK(e == pos);
+                }
             }
         }
     }

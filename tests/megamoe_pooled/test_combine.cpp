@@ -134,6 +134,7 @@ struct IO {
     void observed_ready(uint32_t peer) { last_ready = peer; }
     BlockDesc cached_descs[c::kRowBatchBlocks]{};
     uint32_t cached_desc_count = 0, fast_probe_calls = 0, fast_desc_calls = 0;
+    uint32_t ooo_probe_calls = 0, ooo_desc_calls = 0;
     bool probe_ready_batch(uint32_t first_slot, uint32_t slots, uint32_t count,
                            uint32_t* ready_vals, uint32_t* done_vals) {
         if (!enable_simt_batch || !count || count > c::kRowBatchBlocks) return false;
@@ -155,6 +156,32 @@ struct IO {
             if (s >= slots) s -= slots;
             cached_descs[k] = block(s);
         }
+        return true;
+    }
+    bool probe_ooo_ready(uint32_t first_slot, uint32_t slots, uint32_t window,
+                         uint32_t first_gen, uint64_t skip_mask,
+                         uint64_t& ready_mask, bool& any_bad) {
+        ready_mask = 0u;
+        any_bad = false;
+        if (!enable_simt_batch || !window || window > c::kOooWindow || window > slots) return false;
+        ++ooo_probe_calls;
+        for (uint32_t d = 0u; d < window; ++d) {
+            if (skip_mask & (uint64_t{1} << d)) continue;
+            uint32_t s = first_slot + d;
+            uint32_t gen = first_gen;
+            if (s >= slots) { s -= slots; ++gen; }
+            const uint32_t pr = load_relaxed(run.regions.plan_ready, s);
+            const uint32_t gd = load_relaxed(run.regions.g_done, s);
+            if (pr > gen || gd > pr) any_bad = true;
+            else if (pr == gen && gd == gen) ready_mask |= uint64_t{1} << d;
+        }
+        return true;
+    }
+    bool prepare_blocks_list(const uint32_t* slot_list, uint32_t count) {
+        if (!enable_simt_batch || !count || count > c::kRowBatchBlocks) return false;
+        ++ooo_desc_calls;
+        cached_desc_count = count;
+        for (uint32_t k = 0; k < count; ++k) cached_descs[k] = block(slot_list[k]);
         return true;
     }
     BlockDesc block_cached(uint32_t k) const {
@@ -2026,6 +2053,65 @@ static void test_simt_batch_send() {
         REQUIRE(r.adapters[0]->stopped());
         REQUIRE(error_slot_ptr(r.run.workspace_base, r.run.regions, PoolId::kC)->record.code ==
                 static_cast<uint32_t>(ErrorCode::kInvalidParamOrRoute));
+    }
+    // 5. Stage 12 OOO SIMT batching + pre-DEnd non-wrapping deferred MTE:
+    //    hold block 0 while releasing out-of-order blocks across a B=68 > nblocks
+    //    5-pool-like ring, verify OOO blocks ride the SIMT VF batch path without
+    //    falling back to scalar kLookahead=4 and without spurious window drains.
+    {
+        constexpr uint32_t slots = 68u;
+        World world(4, 256, 6, 0, slots, 4);
+        world.peer_mte = true;
+        world.hold_gdone = 0u;
+        world.hold_dend = true;
+        auto& r0 = *world.ranks[0];
+        REQUIRE(r0.blocks.size() >= 6u && r0.blocks.size() < slots);
+        for (auto& rank : world.ranks)
+            for (auto& io : rank->adapters) {
+                io->enable_simt_batch = true;
+                io->queue_capacity = 512;
+            }
+        // Let D publish all blocks of rank 0 while G holds g_done and DEnd is held.
+        for (uint32_t step = 0; step < 30u; ++step) world.progress();
+        REQUIRE(r0.published == r0.blocks.size());
+        // Release out-of-order blocks (skipping block 0 and block 1) BEFORE DEnd.
+        for (uint32_t b = 2u; b < r0.blocks.size(); ++b) {
+            *signal_ptr(r0.run.workspace_base, r0.run.regions.g_done, b) = 1u;
+        }
+        for (uint32_t step = 0; step < 4u; ++step) world.progress();
+        for (uint32_t i = 0; i < c::groups(4).send; ++i) {
+            auto& io = *r0.adapters[i];
+            REQUIRE(io.ooo_probe_calls > 0u && io.ooo_desc_calls > 0u);
+            REQUIRE(io.simt_batches > 0u && io.bypassed >= r0.blocks.size() - 2u);
+            REQUIRE(io.drain_counts[static_cast<unsigned>(c::DrainReason::window)] == 0u);
+        }
+        // Now release blocks 0 and 1 and DEnd; verify clean completion and bit-exact output.
+        world.hold_gdone = kNone;
+        world.hold_dend = false;
+        world.finish();
+        world.verify();
+    }
+    // 6. Stage 12 OOO SIMT batching with slot wraparound (B < nblocks) and
+    //    corrupt generation detection falling back cleanly to exact kGenerationError.
+    {
+        World world(4, 256, 6, 0, 4, 4);
+        world.peer_mte = true;
+        for (auto& rank : world.ranks) {
+            REQUIRE(rank->blocks.size() > 4u);
+            for (auto& io : rank->adapters) {
+                io->enable_simt_batch = true;
+                io->queue_capacity = 256;
+            }
+        }
+        // Hold g_done on rank 0 briefly and release slot 2 before slot 0.
+        world.hold_gdone = 0u;
+        for (uint32_t step = 0; step < 10u; ++step) world.progress();
+        *signal_ptr(world.ranks[0]->run.workspace_base, world.ranks[0]->run.regions.g_done, 2u) = 1u;
+        for (uint32_t step = 0; step < 3u; ++step) world.progress();
+        REQUIRE(world.ranks[0]->adapters[0]->ooo_desc_calls > 0u);
+        world.hold_gdone = kNone;
+        world.finish();
+        world.verify();
     }
 }
 

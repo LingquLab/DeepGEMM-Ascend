@@ -62,12 +62,13 @@ struct ReduceRange {
 // Reduce. Dedicated Reduce workers [g.send, n) own slots [0, g.reduce).
 // When g.reduce <= g.send (including 16-AIV 8+8), keep the exact 9:8 weight
 // (72 vs 64 on BS1024). When g.reduce > g.send (e.g. 24-AIV 8+16, 32-AIV 8+24),
-// give each dedicated worker a fixed 9-token head-start matching S1..S7's ~8 us
-// late entry and split the remainder evenly across all (g.reduce + collab)
-// workers so both groups finish within <1 us across BS256/BS1024.
+// give each dedicated worker a fixed 4-token head-start matching S1..S7's ~3.1 us
+// measured late entry after Stage 14B kNotifyBurst=16 + R0/S0 sync aggregation
+// (was 9 tokens, which left 24 dedicated reducers +5.48 us behind S1..S7 on
+// EP32 full_aiv32: 33.76 vs 28.28 us). Both groups finish within <0.5 us.
 // Both groups take contiguous slices (stride == 1) for coalesced output_y writes
 // and batch UB metadata prefetch.
-inline constexpr uint32_t kDedicatedReduceHeadStartTokens = 9u;
+inline constexpr uint32_t kDedicatedReduceHeadStartTokens = 4u;
 __aicore__ inline uint32_t reduce_workers(uint32_t n) { return n <= 1u ? 1u : n - 1u; }
 __aicore__ inline uint32_t reduce_slot(uint32_t id, uint32_t n) {
     if (n <= 1u) return 0u;

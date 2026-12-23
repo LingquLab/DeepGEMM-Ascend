@@ -316,7 +316,7 @@ inline RankProfileSummary summarize_rank_profile(
         uint64_t first_reduce = std::numeric_limits<uint64_t>::max();
         uint64_t max_reduce_done = 0u;
         uint64_t c_end_tick = 0u;
-        const uint32_t total_c = p::combine::full5_combine_total_workers(s.num_c, s.num_w);
+        const uint32_t total_c = p::combine::full5_combine_total_workers(s.num_c, s.num_w, s.num_s);
         for (uint32_t i = 0u; i < total_c && i < kMaxProfileWorkersPerPool; ++i) {
             const auto& r = prof.combine_light[i];
             if (r.epoch != epoch) continue;

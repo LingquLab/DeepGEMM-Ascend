@@ -134,7 +134,7 @@ struct DeviceFull5Context {
         sh.hidden = H; sh.intermediate_hidden = I; sh.num_block_slots = B;
 
         const auto d_priv = recommended_dispatch_private_sizes(sh, false);
-        const auto c_priv = comb::private_sizes(sh, comb::full5_combine_total_workers(nc, nw));
+        const auto c_priv = comb::private_sizes(sh, comb::full5_combine_total_workers(nc, nw, ns));
         PoolPrivateSizes priv{};
         priv.d_send_staging_bytes = d_priv.d_send_staging_bytes;
         priv.d_recv_inbox_bytes = d_priv.d_recv_inbox_bytes;

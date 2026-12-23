@@ -774,7 +774,7 @@ static void init_rank(Full5Rank& st, uint32_t R, uint32_t r, uint32_t E, uint32_
     sh.hidden = H; sh.intermediate_hidden = I; sh.num_block_slots = B;
 
     const auto d_priv = recommended_dispatch_private_sizes(sh, false);
-    const auto c_priv = comb::private_sizes(sh, comb::full5_combine_total_workers(nc, nw));
+    const auto c_priv = comb::private_sizes(sh, comb::full5_combine_total_workers(nc, nw, ns));
     PoolPrivateSizes priv{};
     priv.d_send_staging_bytes = d_priv.d_send_staging_bytes;
     priv.d_recv_inbox_bytes = d_priv.d_recv_inbox_bytes;
@@ -932,6 +932,7 @@ static void launch_cluster_full5(std::vector<std::unique_ptr<Full5Rank>>& ranks)
         const uint32_t ng = st->cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)];
         const uint32_t ns = st->cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kS)];
         const uint32_t nc = st->cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
+        const uint32_t after_w = comb::full5_combine_total_workers(nc, nw, 0u);
         const uint32_t c_total = comb::full5_combine_total_workers(st->cfg);
 
         for (uint32_t i = 0u; i < nd; ++i) {
@@ -942,12 +943,12 @@ static void launch_cluster_full5(std::vector<std::unique_ptr<Full5Rank>>& ranks)
             });
         }
         for (uint32_t i = 0u; i < nw; ++i) {
-            threads.emplace_back([&ranks, st, i, nw, nc, c_total]() {
+            threads.emplace_back([&ranks, st, i, nw, nc, after_w, c_total]() {
                 weights::WeightsPlan plan{};
                 weights::load_weights_plan(st->cfg, plan);
                 CpuWeightsExpander exp{};
                 weights::run_weights_worker<HostAtomicMemOps>(plan, i, nw, exp);
-                if (c_total > nc && i < c_total - nc) {
+                if (after_w > nc && i < after_w - nc) {
                     const uint32_t ep = st->cfg.epoch;
                     const auto p = comb::private_layout(st->cfg.shape.num_block_slots, c_total, st->cfg.shape.num_ranks);
                     for (;;) {
@@ -983,9 +984,14 @@ static void launch_cluster_full5(std::vector<std::unique_ptr<Full5Rank>>& ranks)
             });
         }
         for (uint32_t i = 0u; i < ns; ++i) {
-            threads.emplace_back([st, i, ns]() {
+            threads.emplace_back([&ranks, st, i, ns, after_w, c_total]() {
                 CpuSwigluTileEngine exec{};
                 swiglu::run_swiglu_pool_impl<HostAtomicMemOps>(st->cfg, i, ns, exec);
+                if (c_total > after_w && i < c_total - after_w) {
+                    Full5CombineIO io(ranks, *st, after_w + i, c_total);
+                    comb::Engine<Full5CombineIO> eng(io, after_w + i, c_total);
+                    while (eng.step() == comb::Progress::pending) std::this_thread::yield();
+                }
             });
         }
         for (uint32_t i = 0u; i < nc; ++i) {
@@ -1294,12 +1300,12 @@ static void test_full5_five_pool_abort() {
     std::printf("[PASS] test_full5_five_pool_abort (2-rank 5-pool clean drain, DEnd=WEnd=SEnd=GEnd=CEnd=0)\n");
 }
 
-// Case 5: Pool W dynamic Combine Reduce helper (nc=16, nw=8 -> 24 total Combine workers:
-// 8 Send + 16 Reduce, verifying both normal exact output_y and clean cross-rank abort).
+// Case 5: Pool W + Pool S dynamic Combine Reduce helpers (nc=16, nw=8, ns=8 ->
+// 32 total Combine workers: 8 Send + 24 Reduce, verifying exact output_y and clean abort).
 static void test_full5_pool_w_dynamic_reduce_helper() {
     const uint32_t R = 2u, L = 2u, E = R * L, F = 1u, T = 48u, Tmax = 48u, P = 2u, H = 1024u, I = 512u, B = 4u;
-    const uint32_t ng = 4u, nd = 4u, nw = 8u, ns = 4u, nc = 16u;
-    CHECK(comb::full5_combine_total_workers(nc, nw) == 24u);
+    const uint32_t ng = 4u, nd = 4u, nw = 8u, ns = 8u, nc = 16u;
+    CHECK(comb::full5_combine_total_workers(nc, nw, ns) == 32u);
     {
         std::vector<std::unique_ptr<Full5Rank>> ranks;
         std::mt19937 rng(20261223u);
@@ -1330,9 +1336,9 @@ static void test_full5_pool_w_dynamic_reduce_helper() {
             CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.g_end, 0u) == 13u);
             CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.s_end, 0u) == 13u);
             CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.c_end, 0u) == 13u);
-            const auto p = comb::private_layout(B, 24u, R);
-            for (uint32_t wid = 1u; wid < 24u; ++wid) {
-                const uint32_t rslot = comb::reduce_slot(wid, 24u);
+            const auto p = comb::private_layout(B, 32u, R);
+            for (uint32_t wid = 1u; wid < 32u; ++wid) {
+                const uint32_t rslot = comb::reduce_slot(wid, 32u);
                 CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.c_private_progress, p.reduce_done + rslot) == 13u);
             }
         }
@@ -1357,7 +1363,7 @@ static void test_full5_pool_w_dynamic_reduce_helper() {
             CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.d_end, 0u) == 0u);
         }
     }
-    std::printf("[PASS] test_full5_pool_w_dynamic_reduce_helper (R=2, nc=16+nw=8->24C exact Y + abort drain)\n");
+    std::printf("[PASS] test_full5_pool_w_dynamic_reduce_helper (R=2, nc=16+nw=8+ns=8->32C exact Y + abort drain)\n");
 }
 
 }  // namespace

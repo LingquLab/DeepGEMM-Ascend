@@ -7,7 +7,7 @@ import math
 import statistics
 
 
-def collect(folder, ranks, warmup, iterations):
+def collect(folder, ranks, warmup, iterations, aivs=16):
     """Keep raw, correlated records portable with the two node reports."""
     rows = []
     for rank in ranks:
@@ -31,10 +31,10 @@ def collect(folder, ranks, warmup, iterations):
         if set(clocks) != set(formal) or set(workers) != set(range(1, iterations + 1)):
             raise ValueError(f"Incomplete D7 clock or trace for rank {rank}")
         for epoch, group in sorted(workers.items()):
-            if set(group) != set(range(16)):
+            if set(group) != set(range(aivs)):
                 raise ValueError(f"Incomplete D7 workers for rank {rank}, epoch {epoch}")
             if epoch > warmup:
-                rows.append({"clock": clocks[epoch], "workers": [group[i] for i in range(16)]})
+                rows.append({"clock": clocks[epoch], "workers": [group[i] for i in range(aivs)]})
     return rows
 
 

@@ -660,7 +660,11 @@ enum CtrlScalarId : uint32_t {
     kCtrlAnyCopyTaskOffered = 6u,
     kCtrlRouteDoneCount = 7u,
     kCtrlBarrier5DoneCount = 8u,
-    kNumCtrlScalars = 9u,
+    kCtrlCopyTicketAlloc = 9u,
+    kCtrlCopyTicketReady = 10u,
+    kCtrlCopyTicketHead = 11u,
+    kCtrlCopyBlocksPending = 12u,
+    kNumCtrlScalars = 13u,
 };
 
 // -----------------------------------------------------------------------------
@@ -768,6 +772,39 @@ struct alignas(64) CopyTask {
     uint32_t src[kTaskRows], token[kTaskRows], seq[kTaskRows];
 };
 static_assert(sizeof(CopyTask) == 448u && kTaskSlots <= kSimtWarpSize);
+
+// Lock-free zero-VF Ticket Queue for Split32 RX block copies:
+//   - 32-deep global block ring (zero ring-full stall across 6 owners!)
+//   - 8 chunks x 16 rows per 128-row block (owner + 7 idle RX helpers in parallel, ~1.5 us copy)
+//   - Pure scalar PIPE_S ticket claim (ZERO vf_claim_task SIMT VF launch!)
+inline constexpr uint32_t kSplit32ChunkRows = 16u;
+inline constexpr uint32_t kSplit32JobRingDepth = 32u;
+inline constexpr uint32_t kSplit32TicketRingSize = 1024u;
+
+struct alignas(64) Split32BlockJob {
+    // Cache line 0: immutable block header
+    uint32_t epoch;
+    uint32_t b;
+    uint32_t slot;
+    uint32_t gen;
+    uint32_t valid;
+    uint32_t owner_id;
+    uint32_t pad0[10];
+    // Cache line 1: atomic remaining chunk counter (disjoint cache line from header)
+    uint32_t rem_chunks;
+    uint32_t pad1[15];
+    // Contiguous row arrays: helper DMAs ONLY its 16-row slice (3 x 64 B = 192 B!)
+    uint32_t row_src[kBlockM];
+    uint32_t row_token[kBlockM];
+    uint32_t row_seq[kBlockM];
+};
+static_assert(sizeof(Split32BlockJob) == 1664u);
+
+struct alignas(16) Split32TicketSlot {
+    uint64_t stamp;    // (epoch << 32) | ticket_idx
+    uint64_t payload;  // (job_idx << 8) | chunk_idx
+};
+static_assert(sizeof(Split32TicketSlot) == 16u);
 
 DG_DISPATCH_SIMT_CALLEE constexpr uint64_t task_tag(uint32_t epoch, uint32_t b) {
     return (uint64_t{epoch} << 32u) | (uint64_t{b} << 2u);
@@ -939,6 +976,8 @@ struct DispatchPrivateLayout {
     uint64_t phase0_done_off = 0u;
     uint64_t ready_val_src_off = 0u;
     uint64_t static_route_table_off = 0u;
+    uint64_t split32_job_ring_off = 0u;
+    uint64_t split32_ticket_ring_off = 0u;
     uint64_t meta_send_staging_off = 0u;
     uint64_t send_payload_staging_off = 0u;
     uint64_t trace_buf_off = 0u;
@@ -1071,6 +1110,14 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
             }
             if (!detail::alloc_subregion(c_send, kSplit32TxWorkers, sizeof(Split32TxStaticTable),
                                          l.static_route_table_off)) {
+                return l;
+            }
+            if (!detail::alloc_subregion(c_send, kSplit32JobRingDepth, sizeof(Split32BlockJob),
+                                         l.split32_job_ring_off)) {
+                return l;
+            }
+            if (!detail::alloc_subregion(c_send, kSplit32TicketRingSize, sizeof(Split32TicketSlot),
+                                         l.split32_ticket_ring_off)) {
                 return l;
             }
         }

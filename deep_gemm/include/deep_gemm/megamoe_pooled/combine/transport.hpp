@@ -428,48 +428,48 @@ __simt_vf__ __aicore__ __launch_bounds__(96) inline void vf_load_block_descs(
     }
 }
 
-// 1-warp SIMT parallel out-of-order probe over up to kOooWindow (64)
+// 1-warp SIMT parallel out-of-order probe over up to kOooWindow (128)
 // consecutive logical blocks starting at (first_slot, first_gen), skipping
-// already-submitted offsets in (skip_lo, skip_hi). Writes ready_lo, ready_hi,
-// and any_bad to out[0..2].
+// already-submitted offsets in skip0..skip3. Writes ready0..ready3 and
+// any_bad to out[0..4]. When window <= 64, offsets >= 64 perform zero loads.
 __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_ooo_ready(
     __gm__ uint32_t* plan_ready_base,
     __gm__ uint32_t* g_done_base,
     uint32_t first_slot, uint32_t slots, uint32_t window,
-    uint32_t first_gen, uint32_t skip_lo, uint32_t skip_hi,
+    uint32_t first_gen,
+    uint32_t skip0, uint32_t skip1, uint32_t skip2, uint32_t skip3,
     __ubuf__ uint32_t* out) {
-    static_assert(kOooWindow == 64u);
+    static_assert(kOooWindow == 128u);
     constexpr uint32_t kSigWords = static_cast<uint32_t>(kSignalStrideBytes / sizeof(uint32_t));
     const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
-    bool ok0 = false, ok1 = false, bad = false;
-    if (lane < window && !(skip_lo & (1u << lane))) {
-        uint32_t s = first_slot + lane;
-        uint32_t gen = first_gen;
-        if (s >= slots) { s -= slots; ++gen; }
-        const uint64_t off = uint64_t{s} * kSigWords;
-        const uint32_t pr = asc_ldcg(plan_ready_base + off);
-        const uint32_t gd = asc_ldcg(g_done_base + off);
-        if (pr > gen || gd > pr) bad = true;
-        else if (pr == gen && gd == gen) ok0 = true;
-    }
-    const uint32_t d1 = lane + 32u;
-    if (d1 < window && !(skip_hi & (1u << lane))) {
-        uint32_t s = first_slot + d1;
-        uint32_t gen = first_gen;
-        if (s >= slots) { s -= slots; ++gen; }
-        const uint64_t off = uint64_t{s} * kSigWords;
-        const uint32_t pr = asc_ldcg(plan_ready_base + off);
-        const uint32_t gd = asc_ldcg(g_done_base + off);
-        if (pr > gen || gd > pr) bad = true;
-        else if (pr == gen && gd == gen) ok1 = true;
-    }
-    const uint32_t ready_lo = asc_ballot(ok0);
-    const uint32_t ready_hi = asc_ballot(ok1);
+    bool ok0 = false, ok1 = false, ok2 = false, ok3 = false, bad = false;
+    auto probe_one = [&](uint32_t d, uint32_t skip_word, bool& ok) {
+        if (d < window && !(skip_word & (1u << lane))) {
+            uint32_t s = first_slot + d;
+            uint32_t gen = first_gen;
+            if (s >= slots) { s -= slots; ++gen; }
+            const uint64_t off = uint64_t{s} * kSigWords;
+            const uint32_t pr = asc_ldcg(plan_ready_base + off);
+            const uint32_t gd = asc_ldcg(g_done_base + off);
+            if (pr > gen || gd > pr) bad = true;
+            else if (pr == gen && gd == gen) ok = true;
+        }
+    };
+    probe_one(lane, skip0, ok0);
+    probe_one(lane + 32u, skip1, ok1);
+    probe_one(lane + 64u, skip2, ok2);
+    probe_one(lane + 96u, skip3, ok3);
+    const uint32_t ready0 = asc_ballot(ok0);
+    const uint32_t ready1 = asc_ballot(ok1);
+    const uint32_t ready2 = asc_ballot(ok2);
+    const uint32_t ready3 = asc_ballot(ok3);
     const uint32_t bad_mask = asc_ballot(bad);
     if (lane == 0u) {
-        out[0] = ready_lo;
-        out[1] = ready_hi;
-        out[2] = bad_mask;
+        out[0] = ready0;
+        out[1] = ready1;
+        out[2] = ready2;
+        out[3] = ready3;
+        out[4] = bad_mask;
     }
 }
 

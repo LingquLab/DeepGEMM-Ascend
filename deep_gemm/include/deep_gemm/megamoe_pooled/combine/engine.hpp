@@ -45,7 +45,7 @@ struct Engine {
     PendingCompletion pending[kPendingBlocks];
     uint32_t head = 0, pending_count = 0;
     uint32_t next_block = 0, high_water = 0, submitted = 0, probe_offset = 1;
-    uint64_t ooo_mask = 0u;
+    uint64_t ooo_mask[2]{};
     uint32_t release_cursor = 0, rows_since_stop = 0;
     uint32_t hits[(kMaxRanks + 31u) / 32u]{};
     bool data_done = false, all_data_done = false, ready_posted = false, notified = false, releases_done = false;
@@ -253,10 +253,12 @@ struct Engine {
 
     __aicore__ void advance_next_block() {
         ++next_block;
-        ooo_mask >>= 1u;
-        while (ooo_mask & 1u) {
+        ooo_mask[0] = (ooo_mask[0] >> 1u) | (ooo_mask[1] << 63u);
+        ooo_mask[1] >>= 1u;
+        while (ooo_mask[0] & 1u) {
             ++next_block;
-            ooo_mask >>= 1u;
+            ooo_mask[0] = (ooo_mask[0] >> 1u) | (ooo_mask[1] << 63u);
+            ooo_mask[1] >>= 1u;
         }
     }
 
@@ -266,7 +268,8 @@ struct Engine {
         if (b == next_block) {
             advance_next_block();
         } else if (b > next_block && b - next_block < kOooWindow) {
-            ooo_mask |= uint64_t{1} << (b - next_block);
+            const uint32_t d = b - next_block;
+            ooo_mask[d >> 6u] |= uint64_t{1} << (d & 63u);
         }
     }
 
@@ -395,11 +398,11 @@ struct Engine {
     }
 
     // Out-of-order SIMT batch probe (5-pool streaming fast path): when
-    // next_block is stalled behind an earlier expert/wave, scan up to
-    // kOooWindow (64) logical blocks in 1 SIMT warp, gather up to
-    // kRowBatchBlocks ready blocks, and load their BlockDescs in parallel so
-    // OOO blocks still ride the 192T SIMT VF + single-doorbell + deferred-MTE
-    // path instead of falling back to scalar kLookahead=4 transfers.
+    // next_block is stalled behind an earlier expert/wave (e.g., deferred
+    // Shared GMM2 at b=0..7 on B=68), scan up to kOooWindow (128) logical
+    // blocks in 1 SIMT warp, gather up to kRowBatchBlocks ready blocks, and
+    // load their BlockDescs in parallel so OOO blocks stay on the 192T SIMT
+    // VF + single-doorbell + deferred-MTE path.
     __aicore__ uint32_t probe_ooo_batch(uint32_t slots, uint32_t limit, uint32_t max_blocks,
                                         PreparedBlock* out, bool& probed_clean) {
         probed_clean = false;
@@ -411,7 +414,7 @@ struct Engine {
         if (limit != kNone && limit - next_block < window) window = limit - next_block;
         if (!window) return 0;
 
-        uint64_t ready_mask = 0u;
+        uint64_t ready_mask[2]{};
         bool any_bad = false;
         if (!io.probe_ooo_ready(block_slot(next_block, slots), slots, window,
                                 block_gen(next_block, slots), ooo_mask, ready_mask, any_bad)) {
@@ -419,17 +422,22 @@ struct Engine {
         }
         if (any_bad) return 0;
         probed_clean = true;
-        if (!ready_mask) return 0;
+        if (!(ready_mask[0] | ready_mask[1])) return 0;
 
         uint32_t ready_blocks[kRowBatchBlocks]{};
         uint32_t ready_slots[kRowBatchBlocks]{};
         uint32_t ready_count = 0u;
-        for (uint32_t d = 0u; d < window && ready_count < max_blocks; ++d) {
-            if (!(ready_mask & (uint64_t{1} << d))) continue;
-            const uint32_t b = next_block + d;
-            ready_blocks[ready_count] = b;
-            ready_slots[ready_count] = block_slot(b, slots);
-            ++ready_count;
+        for (uint32_t w = 0u; w < 2u && ready_count < max_blocks; ++w) {
+            const uint64_t m = ready_mask[w];
+            if (!m) continue;
+            const uint32_t base = w << 6u;
+            for (uint32_t bit = 0u; bit < 64u && base + bit < window && ready_count < max_blocks; ++bit) {
+                if (!(m & (uint64_t{1} << bit))) continue;
+                const uint32_t b = next_block + base + bit;
+                ready_blocks[ready_count] = b;
+                ready_slots[ready_count] = block_slot(b, slots);
+                ++ready_count;
+            }
         }
         if (!ready_count) return 0;
         io.acquire_barrier();
@@ -583,21 +591,31 @@ struct Engine {
                 uint32_t count = 0u;
                 bool ooo_clean = false;
                 if (next_block >= high_water) {
-                    count = probe_batch(slots, limit, budget, batch);
+                    // When SIMT OOO is available, peek g_done[next_block] in 1
+                    // scalar load so 5-pool streaming misses jump directly into
+                    // probe_ooo_batch() without wasting a 12-slot vf_probe_ready.
+                    const bool head_ready = !io.supports_simt_batch() ||
+                        io.load_relaxed(io.run.regions.g_done, block_slot(next_block, slots)) ==
+                            block_gen(next_block, slots);
+                    if (head_ready) {
+                        count = probe_batch(slots, limit, budget, batch);
+                    }
                 }
                 if (!failed && !count && io.supports_simt_batch()) {
                     count = probe_ooo_batch(slots, limit, budget, batch, ooo_clean);
                 }
                 if (failed) return interruption();
                 if (count) {
-                    io.prepare_rows_batch(batch, count);
-                    if (io.supports_simt_batch() && !failed) {
+                    if (io.supports_simt_batch()) {
                         if (rows_since_stop >= kFullStopInterval) {
                             rows_since_stop = 0;
                             if (worker_stopped(StopSite::segment)) return interruption();
                         } else if (io.local_stopped()) {
                             return interruption();
                         }
+                    }
+                    io.prepare_rows_batch(batch, count);
+                    if (io.supports_simt_batch() && !failed) {
                         uint64_t block_goals[kRowBatchBlocks]{};
                         io.begin_slot();
                         const bool batched = io.send_prepared_batch(batch, count, block_goals, !window);

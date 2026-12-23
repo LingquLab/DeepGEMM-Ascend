@@ -160,21 +160,22 @@ struct IO {
         return true;
     }
     bool probe_ooo_ready(uint32_t first_slot, uint32_t slots, uint32_t window,
-                         uint32_t first_gen, uint64_t skip_mask,
-                         uint64_t& ready_mask, bool& any_bad) {
-        ready_mask = 0u;
+                         uint32_t first_gen, const uint64_t (&skip_mask)[2],
+                         uint64_t (&ready_mask)[2], bool& any_bad) {
+        ready_mask[0] = 0u;
+        ready_mask[1] = 0u;
         any_bad = false;
         if (!enable_simt_batch || !window || window > c::kOooWindow || window > slots) return false;
         ++ooo_probe_calls;
         for (uint32_t d = 0u; d < window; ++d) {
-            if (skip_mask & (uint64_t{1} << d)) continue;
+            if (skip_mask[d >> 6u] & (uint64_t{1} << (d & 63u))) continue;
             uint32_t s = first_slot + d;
             uint32_t gen = first_gen;
             if (s >= slots) { s -= slots; ++gen; }
             const uint32_t pr = load_relaxed(run.regions.plan_ready, s);
             const uint32_t gd = load_relaxed(run.regions.g_done, s);
             if (pr > gen || gd > pr) any_bad = true;
-            else if (pr == gen && gd == gen) ready_mask |= uint64_t{1} << d;
+            else if (pr == gen && gd == gen) ready_mask[d >> 6u] |= uint64_t{1} << (d & 63u);
         }
         return true;
     }
@@ -2283,6 +2284,42 @@ static void test_stage14_32aiv_and_aggregation() {
                 REQUIRE(r->adapters[w]->full_stop_calls == 0u);
             }
         }
+    }
+    // 4. 128-slot OOO window beyond offset 64 + single-VF streaming miss:
+    //    hold block 0 while releasing blocks >= 64 on a B=80 ring before DEnd;
+    //    verify no wasted fast_probe_calls on stalled head and SIMT OOO covers d>=64.
+    {
+        constexpr uint32_t slots = 96u;
+        World world(1, 1600, 6, 0, slots, 4);
+        world.hold_gdone = 0u;
+        world.hold_dend = true;
+        auto& r0 = *world.ranks[0];
+        REQUIRE(r0.blocks.size() >= 68u && r0.blocks.size() <= slots);
+        for (auto& r : world.ranks)
+            for (auto& a : r->adapters) {
+                a->enable_simt_batch = true;
+                a->queue_capacity = 1024u;
+            }
+        for (uint32_t step = 0u; step < 90u && r0.published < r0.blocks.size(); ++step) world.progress();
+        REQUIRE(r0.published == r0.blocks.size());
+        // While head block 0 is stalled, probe_batch must be skipped (single VF miss).
+        REQUIRE(r0.adapters[0]->fast_probe_calls == 0u && r0.adapters[0]->ooo_probe_calls > 0u);
+        // Release blocks 64..67 (beyond old 64-slot OOO cliff) while holding block 0.
+        for (uint32_t b = 64u; b < 68u; ++b)
+            *signal_ptr(r0.run.workspace_base, r0.run.regions.g_done, b) = 1u;
+        for (uint32_t step = 0u; step < 4u; ++step) world.progress();
+        for (uint32_t i = 0u; i < c::groups(4).send; ++i) {
+            const auto& a = *r0.adapters[i];
+            REQUIRE(a.ooo_desc_calls > 0u && a.simt_batches > 0u && a.bypassed >= 4u);
+            REQUIRE(a.fast_probe_calls == 0u);
+            REQUIRE(r0.engines[i]->next_block == 0u && r0.engines[i]->high_water == 68u);
+            REQUIRE((r0.engines[i]->ooo_mask[1] & 0xfu) == 0xfu);
+        }
+        // Release remaining blocks and DEnd; verify full advancement and bit-exact Y.
+        world.hold_gdone = kNone;
+        world.hold_dend = false;
+        world.finish();
+        world.verify();
     }
 }
 

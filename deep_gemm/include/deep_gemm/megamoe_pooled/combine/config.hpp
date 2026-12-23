@@ -171,7 +171,7 @@ struct UBPlan {
 // are reserved for synchronous mte_copy, Queue::flush, and metadata MTE2 loads.
 inline constexpr uint32_t kMaxSendMteStages = 5u;
 inline constexpr uint32_t kRowBatchBlocks = 12u;
-inline constexpr uint32_t kOooWindow = 64u;
+inline constexpr uint32_t kOooWindow = 128u;
 inline constexpr uint32_t kRampUpBlocks = 2u;
 inline constexpr uint32_t kSimtThreads = 192u;
 inline constexpr uint32_t kSimtWarps = kSimtThreads / 32u;

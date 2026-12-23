@@ -678,7 +678,7 @@ bool IO::notify(uint32_t peer, bool abort) {
     auto* target = signal_ptr(dst.workspace_base, abort ? dst.regions.peer_abort : dst.regions.c_return_ctrl, run.shape.rank);
     if (peer == run.shape.rank) *target = run.epoch;
     else {
-        if (!abort && issued - retired >= 4u) return false;
+        if (!abort && issued - retired >= queue_capacity) return false;
         if (abort) ++pending_control;
         const uint64_t seq = abort ? 0u : ++issued;
         world.packets.push_back({this, seq, world.tick + 2u, run.shape.rank, peer, abort ? 2u : 1u,
@@ -1054,6 +1054,75 @@ static void test_stop_and_notify() {
     REQUIRE(rank.engines[0]->all_data_done && !rank.engines[0]->notified);
     world.finish(); world.verify();
     REQUIRE(io.notifications == 8 && io.ready_flushes >= 2 && io.issued == io.retired);
+
+    // Stage 13D: kNotifyBurst=16 posts all 7 remote EP64 Ready WQEs per Send
+    // worker in a single doorbell + single step (instead of splitting 4+3).
+    {
+        World ep64(64, 0, 1, 0, 1, 16);
+        ep64.peer_mte = true;
+        for (auto& r : ep64.ranks)
+            for (auto& a : r->adapters) { a->urma_first = true; a->queue_capacity = 32u; }
+        ep64.finish();
+        ep64.verify();
+        for (uint32_t w = 0; w < c::groups(16).send; ++w) {
+            const auto& a = *ep64.ranks[0]->adapters[w];
+            REQUIRE(a.notifications == 8u && a.ready_flushes == 1u);
+        }
+    }
+
+    // Stage 13D: collaborative Send worker (S1) that enters Reduce before its
+    // Ready CQE retires must retire Ready and publish NotifyDone at the end of
+    // Reduce in the same step (without waiting an extra step for S0 CEnd).
+    {
+        World w(2, 16, 1, 0, 2, 4);
+        auto& r0 = *w.ranks[0];
+        auto& e1 = *r0.engines[1];
+        auto& io1 = *r0.adapters[1];
+        // Drive S1 into ready_posted && !notified with all RankReady already visible.
+        e1.d_ended = true;
+        e1.total_blocks = 0u;
+        e1.data_done = true;
+        e1.all_data_done = true;
+        e1.ready_posted = true;
+        e1.next_peer = r0.run.shape.num_ranks;
+        e1.notify_local_pass = true;
+        e1.releases_done = true;
+        io1.store(r0.run.regions.route_ready, 0u, r0.run.epoch);
+        for (uint32_t k = 0; k < r0.run.shape.num_ranks; ++k)
+            io1.store(r0.run.regions.c_return_ctrl, k, r0.run.epoch);
+        // Simulate Ready CQE still pending before reduce() finishes, drained when service() runs.
+        io1.issued = 1u;
+        io1.retired = 1u;
+        const uint32_t services_before = io1.services;
+        e1.reduce();
+        REQUIRE(e1.reduced && e1.notified);
+        REQUIRE(io1.private_load(e1.p.reduce_done + e1.reduce_id) == r0.run.epoch);
+        REQUIRE(io1.private_load(e1.p.notify_done + 1u) == r0.run.epoch);
+        REQUIRE(io1.services == services_before);
+        // If transport fault appears while draining Ready at end of Reduce,
+        // NotifyDone must NOT be published and transport error must be recorded.
+        World wf(2, 16, 1, 0, 2, 4);
+        auto& rf = *wf.ranks[0];
+        auto& ef = *rf.engines[1];
+        auto& iof = *rf.adapters[1];
+        ef.d_ended = true;
+        ef.total_blocks = 0u;
+        ef.data_done = true;
+        ef.all_data_done = true;
+        ef.ready_posted = true;
+        ef.next_peer = rf.run.shape.num_ranks;
+        ef.notify_local_pass = true;
+        ef.releases_done = true;
+        iof.store(rf.run.regions.route_ready, 0u, rf.run.epoch);
+        for (uint32_t k = 0; k < rf.run.shape.num_ranks; ++k)
+            iof.store(rf.run.regions.c_return_ctrl, k, rf.run.epoch);
+        iof.issued = 1u;
+        iof.retired = 0u;
+        iof.fault = 0x55u;
+        ef.reduce();
+        REQUIRE(ef.reduced && ef.failed && !ef.notified);
+        REQUIRE(iof.private_load(ef.p.notify_done + 1u) == 0u);
+    }
 }
 
 static void test_cq_budget() {

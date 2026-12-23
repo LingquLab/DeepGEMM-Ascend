@@ -51,20 +51,27 @@ __aicore__ inline Groups groups(uint32_t n) {
 }
 
 // Dynamic cross-pool Combine Reduce helper sizing for 5-pool execution:
-// when Pool C already has >=16 native AIVs (Send fixed at 8, 9 QPs) and
-// Pool W is present, idle Pool W AIVs join after W_end/S_end as dedicated
-// Reduce helpers [nc, nc + nw) without changing Pool C's Send/QP count.
-__aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw) {
-    if (nc >= 16u && nw >= 1u && nc + nw <= kMaxAIVCores &&
-        groups(nc + nw).send == groups(nc).send) {
-        return nc + nw;
+// when Pool C already has >=16 native AIVs (Send fixed at 8, 9 QPs), idle
+// Pool W (after S_end) and Pool S (after run_swiglu_pool) AIVs join as
+// dedicated Reduce helpers [nc, nc + nw) and [nc + nw, nc + nw + ns)
+// without changing Pool C's Send/QP count or touching Pool D.
+__aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw, uint32_t ns = 0u) {
+    uint32_t total = nc;
+    if (nc >= 16u && nw >= 1u && total + nw <= kMaxAIVCores &&
+        groups(total + nw).send == groups(nc).send) {
+        total += nw;
     }
-    return nc;
+    if (nc >= 16u && ns >= 1u && total + ns <= kMaxAIVCores &&
+        groups(total + ns).send == groups(nc).send) {
+        total += ns;
+    }
+    return total;
 }
 __aicore__ inline uint32_t full5_combine_total_workers(const RunConfig& run) {
     return full5_combine_total_workers(
         run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)],
-        run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)]);
+        run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)],
+        run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kS)]);
 }
 
 struct ReduceRange {
@@ -153,7 +160,7 @@ struct PeerChannelIndex {
 static_assert(sizeof(PeerChannelIndex) == 8u);
 
 struct PrivateLayout {
-    uint64_t data_done, notify_done, reduce_done, errors, all_rank_ready, pool_stop, tasks;
+    uint64_t data_done, notify_done, reduce_done, errors, all_rank_ready, pool_stop, any_error, tasks;
     uint64_t peer_channels, peer_channel_stride, bytes;
     __aicore__ uint64_t send_done(uint32_t s, uint32_t i, Groups g) const {
         return uint64_t{s} * g.send + i;
@@ -168,7 +175,8 @@ __aicore__ inline PrivateLayout private_layout(uint32_t slots, uint32_t workers,
     p.errors = p.reduce_done + reduce_workers(workers);
     p.all_rank_ready = p.errors + workers;
     p.pool_stop = p.all_rank_ready + 1u;
-    p.tasks = (p.pool_stop + 1u) * kSignalStrideBytes;
+    p.any_error = p.pool_stop + 1u;
+    p.tasks = (p.any_error + 1u) * kSignalStrideBytes;
     uint64_t bytes = 0;
     if (!checked_mul_u64(uint64_t{slots} * g.send, sizeof(SlotTask), bytes) ||
         !checked_add_u64(p.tasks, bytes, bytes) ||

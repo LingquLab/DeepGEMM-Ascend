@@ -74,6 +74,7 @@ struct Engine {
         failed = true;
         io.record_error({io.run.epoch, static_cast<uint32_t>(code), static_cast<uint32_t>(kind),
                          obj, expected, observed, io.run.shape.rank, static_cast<uint32_t>(PoolId::kC)});
+        io.store(io.run.regions.c_private_progress, p.any_error, io.run.epoch);
     }
 
     // S0 can publish CEnd after another worker's pending step. Once that
@@ -203,6 +204,10 @@ struct Engine {
     }
 
     __aicore__ void scan_errors() {
+        if (workers > 1u && io.uses_aggregated_stop()) {
+            if (io.private_load_relaxed(p.any_error) != io.run.epoch) return;
+            io.acquire_barrier();
+        }
         uint32_t i = 0;
         for (; i + 4u <= workers; i += 4u) {
             const uint32_t a = io.error_epoch(i);
@@ -756,7 +761,11 @@ struct Engine {
             data_done = true;
         }
         if (!all_data_done) {
-            if (!collect_private(p.data_done, g.send, data_done_hits)) return;
+            bool done = collect_private(p.data_done, g.send, data_done_hits);
+            for (uint32_t spin = 0u; !done && spin < 16u && !io.local_stopped(); ++spin) {
+                done = collect_private(p.data_done, g.send, data_done_hits);
+            }
+            if (!done) return;
             all_data_done = true;
 #ifdef DEEP_GEMM_COMBINE_D7
             io.mark_all_data_done();
@@ -1094,9 +1103,24 @@ struct Engine {
         }
         const bool ready_for_reduce = workers == 1u || id >= g.send || (id > 0u && ready_posted && io.mte_idle());
         if (!failed && ready_for_reduce && !reduced) reduce();
-        if (id == 0u && !failed && notified && reduced &&
-            advance_finish()) {
-            if (io.drained() && !worker_stopped(StopSite::finish)) {
+        if (id == 0u && !failed && notified && reduced) {
+            bool finish_ready = advance_finish();
+            if (!finish_ready && final_notifies && final_ready && final_free == io.run.shape.num_block_slots) {
+                for (uint32_t spin = 0u; !final_reduces && spin < 32u; ++spin) {
+                    if ((spin & 3u) == 0u &&
+                        (io.local_stopped() ||
+                         (workers > 1u && io.uses_aggregated_stop() &&
+                          io.private_load_relaxed(p.any_error) == io.run.epoch))) {
+                        break;
+                    }
+                    final_reduces = collect_private(p.reduce_done, reduce_count, reduce_hits);
+                }
+                if (final_reduces) {
+                    io.acquire_barrier();
+                    finish_ready = true;
+                }
+            }
+            if (finish_ready && io.drained() && !worker_stopped(StopSite::finish)) {
                 io.store(io.run.regions.c_end, 0, io.run.epoch);
                 return Progress::complete;
             }

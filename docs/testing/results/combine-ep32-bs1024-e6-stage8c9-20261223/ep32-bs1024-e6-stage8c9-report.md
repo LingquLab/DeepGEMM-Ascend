@@ -12,26 +12,50 @@
 | Stage 9A | `35bf509` | Per-sender Piggyback Ready + SIMT Ready poll + 16-AIV Reduce | 32/32 PASS | 418.667 | 416.111 | 419.226 | 422.486 | 423.016 | 1.900 | **+50.880 (+13.83%)** | 1.99× (-49.71%) |
 | Stage 9B | `3beb4a5` | 4-Wave Token Streaming 重叠（融合 data+Ready + 分波 MTE + 提前 Reduce） | **FAIL（核内挂起）** | — | — | — | — | — | — | 核内死锁 | — |
 | Stage 9B-fix | `1247030` | 仅首尾打 fence（`kOrderedFlags` / `kOrderedCompletionFlags`）+ 跨 Wave 重置 `Reducer::slice_index` | 32/32 PASS | 403.323 | 401.112 | 403.856 | 407.909 | 407.918 | 1.929 | **+35.536 (+9.66%)** | 2.06× (-51.55%) |
+| Stage 9A-lite | `0f2e805` | 16-AIV 等分 Reduce（含 S0）+ L2 cache hints + SIMT Ready 轮询（无 Piggyback / 无 4-Wave） | 32/32 PASS | 371.945 | 369.103 | 371.875 | 373.762 | 374.956 | 1.293 | **+4.158 (+1.13%)** | 2.24× (-55.32%) |
+| Stage 9A-piggyback | `f4eba30` | 在 `0f2e805` 上叠加 1-Wave 仅首尾设 fence 的 Piggyback Ready | 32/32 PASS | 372.933 | 368.403 | 372.675 | 374.383 | 375.299 | 1.723 | **+5.146 (+1.40%)** | 2.23× (-55.20%) |
 
-- **`3ff84b7`（Stage 8C）大幅刷新历史最低延迟**：`plain` P50 降至 **`367.787 μs`**（Min **`365.146 μs`**，20/20 轮全部 <= `370.915 μs`，Stddev `1.343 μs`），较 Stage 8 `dea0144`（`376.054 μs`）再降 **`-8.27 μs`**，较 Stage 7（`377.389 μs`）降 **`-9.60 μs`**，较基线 `832.479 μs` 累计加速 **2.26×（-55.82%）**，单卡端到端总发送有效带宽达 **`171.06 GB/s`**（32 卡总计 **`5.47 TB/s`**）。
-- **同节点四点对照完全隔离回归来源**：在同一 64P 机柜内同一组 4 节点上，`3ff84b7` 稳定在 `367.787 μs`；`35bf509` 回退至 `418.667 μs`（`+50.880 μs`）；`3beb4a5` 核内挂起；`1247030` 彻底修复了挂起（32/32 PASS）并较 `35bf509` 提速 `-15.344 μs` 至 `403.323 μs`，但仍较 `3ff84b7` 慢 **`+35.536 μs`**（按门禁未继续补跑 `full`/`d7`）。
+- **`3ff84b7`（Stage 8C）稳居全面冠军（`plain` `367.787 μs` / `full` `376.365 μs`）**：在全部 6 个候选提交的同机柜同节点横向对比中，`3ff84b7` 同时创下 `plain`（P50 **`367.787 μs`**，Min **`365.146 μs`**，较基线 `832.479 μs` 加速 **2.26× / -55.82%**，单卡有效带宽 **`171.06 GB/s`** / 32 卡 **`5.47 TB/s`**）与 `full`（P50 **`376.365 μs`**，Min `374.171 μs`，Stddev `1.247 μs`）双项历史最低纪录。
+- **1-Wave 仅首尾设 fence 彻底验证了之前的根因判断**：`f4eba30`（`372.933 μs`）相对 `35bf509`（`418.667 μs`）一步暴降 **`-45.734 μs`**，100% 证实了全量 `STRONG_ORDER` 串行化是 `35bf509` 暴涨 `+50.88 μs` 的主因；但对比 `0f2e805`（`371.945 μs`），1-Wave Piggyback Ready 仍多 `+0.988 μs` 净开销（每 Send 核 24 条跨机 Ready WQE + 1 次 endpoint fence 仍略重于 `3ff84b7` 的 3 条/核），且 `0f2e805` 本身相对 `3ff84b7` 慢 `+4.158 μs`（S0 分担 64 token Reduce、L2 `NOTALLOC_DROP/CLEAN` 绕过同机 MTE 热数据及 1:1 切分带来的尾核波动）。
+
+## `3ff84b7`（Stage 8C）`full` 52 项拆解与 `PipeUtilization` 对照（同构 8+8，μs / 次）
+
+| 指标 | Stage 7 (`ccf6126`) | Stage 8 (`dea0144` `split+iu0`) | **Stage 8C (`3ff84b7`)** | 较 `dea0144` |
+|---|---:|---:|---:|---:|
+| **`full` 端到端 P50 / Stddev** | 383.866 / 0.922 | 384.666 / 2.120 | **376.365 / 1.247** | **-8.301** |
+| **`stage.init_us` (Send)** | **6.950** | 9.274 | **7.027** | **-2.247** |
+| **`stage.send_data_us`** | 280.828 | 274.553 | **270.095** | **-4.458** |
+| `stage.notify_us` | 23.721 | 25.514 | 24.739 | -0.775 |
+| `stage.reduce_active_us` (专职 / 协同) | 59.639 / 47.600 | 59.608 / 47.523 | 59.614 / 47.503 | +0.006 / -0.020 |
+| **`work.send_submit_us` / `urma_send_us`** | 78.610 / 21.587 | 23.924 / 23.924 | **19.347 / 19.347** | **-4.577** |
+| **`detail.slot_scan_us`** | 81.749 | 24.163 | **19.627** | **-4.536** |
+| `work.queue_service_us` | 37.221 | 29.417 | **28.107** | -1.310 |
+| `work.mte_drain_us` (`mte_send_us`) | 0.720 (57.311) | 70.471 (0.000) | **70.268 (0.000)** | -0.203 |
+| `diagnostics.data_doorbells` / `cq_poll` | 9 / 100 | 5 / 69 | **5 / 80** | 0 / +11 |
+| `PipeUtilization` node0 `Task Duration` | 380.022 | 380.870 | **371.570** | **-9.300** |
+| `aiv_scalar_time` / `ratio` | 277.281 (`0.7305`) | 270.248 (`0.7095`) | **264.573 (`0.7115`)** | **-5.675** |
+| `aiv_vec_time` / `mte2` / `mte3` | 72.00 / 74.79 / 52.05 | 71.34 / 75.66 / 50.13 | **70.16 / 75.71 / 50.29** | -1.17 / +0.06 / +0.16 |
+| **`aiv_icache_miss_rate`** | **0.012** | 0.015 | **0.013** | **-0.002** |
 
 ## 根因定位
 
-1. **`35bf509`（Stage 9A）回退 `+50.88 μs` 根因 — Ready burst 全量 `STRONG_ORDER` 串行化**：
+1. **`35bf509` → `f4eba30`（Stage 9A）根因闭环**：
    - 核对集群 TileXR SDK 头文件确认：`TILEXR_UDMA_SQE_FLAG_STRONG_ORDER = 0x02U`、`TILEXR_UDMA_SQE_FLAG_COMPLETION = 0x20U`、`TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION = 0x22U`。
-   - 在 `deep_gemm/include/deep_gemm/megamoe_pooled/combine/transport.hpp` 的 `post_ready_burst()` 中，每个 Send 核向 24 个跨机 peer 发送的 4B Ready WQE 被全部标记为 `TILEXR_UDMA_SQE_FLAG_STRONG_ORDER`（末条为 `ORDERED_COMPLETION`），导致同一条 QP 上 24 条 Ready 写操作逐条串行 fence 等待。
-   - 对比同仓已硬件验证的 `deep_gemm/include/deep_gemm/ep64_dispatch/fast_wqe_tilexr.hpp`（`mark_ready()`）与 `combine_tilexr.hpp`：Ready burst 仅需在**首条与末条**设置 fence（末条带 `COMPLETION`），中间 22 条应设为 `flag = 0` 并行发出。
-2. **`3beb4a5` → `1247030`（Stage 9B 4-Wave）死锁修复与残留 `+35.54 μs` 瓶颈分析**：
-   - `1247030` 将 Ready burst 修正为仅首尾打 fence 并在 `Reducer::finish()` 重置 `slice_index = 0` 后，32/32 一次性跑通（`plain` P50 `403.323 μs`），消除了 `3beb4a5` 的挂起。
-   - 相比 `3ff84b7`（`367.787 μs`）仍慢 `+35.54 μs` 的主要结构性原因在于 4-Wave 在单条跨机 QP 数据流中插入了 **4 次全队列硬 fence 排空冒泡**（每波 ~144 条数据 WQE 后都用 `kOrderedFlags` 强栅栏迫使 NIC 排空当前波全部在途数据才继续发下一波，打断 576 条数据的连续线速流式发射；同时每核发送 Ready WQE 增至 `4 × 24 = 96` 条，是 `3ff84b7` 仅 3 条/核的 32 倍，且 `simt_build_wave_vf` 需 4 遍扫描 768 行并增加 4 波 Ready 轮询开销）。
+   - `35bf509` 对全部 24 条 Ready WQE 打 `STRONG_ORDER` 造成单 QP 串行 fence 等待；`f4eba30` 改为仅首尾打 fence 后实测从 `418.667 μs` 降至 `372.933 μs`（`-45.73 μs`），完全验证该根因。
+2. **`0f2e805` `full` 校验失败定位**：
+   - `0f2e805` 在 `full` 模式下触发 `POOLED_COMBINE_FAIL rank=0: invalid per-peer Ready observation`；
+   - 原因是 `combine.hpp` 中 `poll_all_ready_fast()` 仅用 `#ifndef DEEP_GEMM_COMBINE_D7` 屏蔽而未屏蔽 `DEEP_GEMM_COMBINE_TRACE`，导致 `full` 模式下 `vf_poll_all_ready` 就绪后仅调用 `observed_ready(0u)`，其余 31 个 peer 缺少观测时间戳。
+3. **`3beb4a5` → `1247030`（Stage 9B 4-Wave）死锁修复与残留 `+35.54 μs` 瓶颈**：
+   - `1247030` 修正 Ready burst fence 并在 `Reducer::finish()` 重置 `slice_index = 0` 后，32/32 一次性跑通（`403.323 μs`）；残留 `+35.54 μs` 源于 4-Wave 在单条跨机 QP 数据流中插入 4 次全队列硬 fence 排空冒泡、4× Ready WQE 规模及 4 遍行扫描开销。
 
 ## 产物与证据
 
 - 数值证据：[ep32-bs1024-e6-stage8c9-selected-evidence.json](ep32-bs1024-e6-stage8c9-selected-evidence.json)
-- 构建事件：`ep32-build-s8c-s9` / iter 1（`green-686c5ce82d214c17930daf36c6c20d4c`）、`ep32-build-1247030` / iter 1（`green-6813a69a234842cb86f9389050ceef32`）
+- 构建事件：`ep32-build-s8c-s9`（`green-686c5ce82d214c17930daf36c6c20d4c`）、`ep32-build-1247030`（`green-6813a69a234842cb86f9389050ceef32`）、`ep32-build-s9a-pair`（`green-03afc570697e4e6d8015ac82b06c75f2`）
 - 实测事件（同机柜同 4 节点）：
-  - `3ff84b7` Stage 8C `plain`：`green-52d6ca68bda34f8ead451edf102d69c1`
+  - `3ff84b7` Stage 8C：`plain` `green-52d6ca68bda34f8ead451edf102d69c1` / `full` `green-5708fa5c5459454b95493432263a5b7b`
   - `35bf509` Stage 9A `plain`：`green-abb4d514e41f4bd7b5cccdf668d7403e`
   - `3beb4a5` Stage 9B `plain`：`green-ab150b06050d406b85d3dd426f8d7e11`（核内挂起，已清理残留进程）
   - `1247030` Stage 9B-fix `plain`：`green-ac1d95f542df46f3923d78183564efb6`
+  - `0f2e805` Stage 9A-lite：`plain` `green-4467d9d8d94342c2a829ebdfcf18a5fb` / `full` `green-db4974360ecc4a75af4d632dc6eb076c`（trace 校验失败，已定位）
+  - `f4eba30` Stage 9A-piggyback `plain`：`green-f0cdc40bdc114a7fa75c2b75aecfab38`

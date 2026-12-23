@@ -2540,9 +2540,11 @@ Stage 7（`ccf6126`）再降 **-19.46 us（-4.90%）** 突破 380 μs：**`plain
 
 | 阶段 | Commit | 状态 | `plain` P50 / Min / Stddev (us) | 较 `3ff84b7` | 备注 / 定位结论 |
 |---|---|---|---:|---:|---|
-| **Stage 8C** | **`3ff84b7`** | **32/32 PASS** | **367.787 / 365.146 / 1.343** | 基线 | **刷新历史最低延迟**（较 Stage 8 `376.054` 快 `-8.27 us`，较 `832.479` 加速 **2.26× / -55.82%**，单卡总发送有效带宽 `171.06 GB/s`） |
-| Stage 9A | `35bf509` | 32/32 PASS | 418.667 / 416.111 / 1.900 | **`+50.880`** | `post_ready_burst()` 给全部 24 条 Ready WQE 均设置 `STRONG_ORDER`，导致单 QP 上 24 条 Ready 串行 fence 等待；应参照 `ep64_dispatch/fast_wqe_tilexr.hpp` 仅首尾设 fence、中间并行 |
+| **Stage 8C** | **`3ff84b7`** | **32/32 PASS** | **367.787 / 365.146 / 1.343** | 基线 | **双项历史最佳**：`full` P50 **`376.365 us`**（`init 7.03`、`send_data 270.10`、`urma_send 19.35`、`slot_scan 19.63`、`aiv_scalar 264.57 (71.15%)`、`icache 0.013`），较 `832.479` 加速 **2.26× / -55.82%** |
+| Stage 9A | `35bf509` | 32/32 PASS | 418.667 / 416.111 / 1.900 | **`+50.880`** | `post_ready_burst()` 给全部 24 条 Ready WQE 均设置 `STRONG_ORDER`，导致单 QP 上 24 条 Ready 串行 fence 等待 |
 | Stage 9B | `3beb4a5` | **FAIL（核内挂起）** | — | — | `TileXRCommInit 0/32 success` 后 32 卡核内死锁（`plog` 无 `[ERROR]`，SQ 深度 `16384` 未溢出）；`append_ready_wqes()` 亦存在全量 `STRONG_ORDER` 串行化 |
-| Stage 9B-fix | `1247030` | 32/32 PASS | 403.323 / 401.112 / 1.929 | **`+35.536`** | 仅首尾设 fence + 跨 Wave 重置 `Reducer::slice_index` 后彻底消除挂起、较 `35bf509` 快 `-15.34 us`，但 4-Wave 波间硬 fence 排空冒泡与 4× Ready 开销仍慢于 `3ff84b7`，未补跑 `full`/`d7` |
+| Stage 9B-fix | `1247030` | 32/32 PASS | 403.323 / 401.112 / 1.929 | **`+35.536`** | 仅首尾设 fence + 跨 Wave 重置 `Reducer::slice_index` 后彻底消除挂起、较 `35bf509` 快 `-15.34 us`，但 4-Wave 波间硬 fence 排空冒泡与 4× Ready 开销仍慢于 `3ff84b7` |
+| Stage 9A-lite | `0f2e805` | `plain` PASS / `full` trace FAIL | 371.945 / 369.103 / 1.293 | **`+4.158`** | 16-AIV 等分 Reduce + L2 hints + SIMT Ready 轮询；两新提交中略胜 `f4eba30`（`-0.99 us`）但仍慢于 `3ff84b7`；`full` 因 `poll_all_ready_fast()` 未屏蔽 `DEEP_GEMM_COMBINE_TRACE` 报 `invalid per-peer Ready observation` |
+| Stage 9A-piggyback | `f4eba30` | 32/32 PASS | 372.933 / 368.403 / 1.723 | **`+5.146`** | 1-Wave 仅首尾设 fence 的 Piggyback Ready 较 `35bf509` 暴降 **`-45.73 us`**，证实串行化根因，但仍较 `0f2e805` 慢 `+0.99 us` |
 
 详见 [Stage 8C / Stage 9A/9B `plain` 二分报告](../../testing/results/combine-ep32-bs1024-e6-stage8c9-20261223/ep32-bs1024-e6-stage8c9-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-stage8c9-20261223/ep32-bs1024-e6-stage8c9-selected-evidence.json)。

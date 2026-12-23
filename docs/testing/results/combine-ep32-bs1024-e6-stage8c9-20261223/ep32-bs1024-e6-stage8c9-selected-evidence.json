@@ -26,8 +26,9 @@
       "split": "8 Send + 8 Reduce",
       "qp_ports": "auto (6+2 port split, single QP per Send AIV)",
       "intra_urma": 0,
-      "modes_run": ["plain"],
+      "modes_run": ["plain", "full"],
       "plain_warmup_formal": "10 / 20",
+      "full_warmup_formal": "3 / 10",
       "clock_align": "each"
     },
     "occupancy_check": "PASS (all 4 nodes inside the same 64P supernode rack; 0 foreign PIDs before and during all runs; hung 3beb4a5 processes were cleaned up and verified idle before running 35bf509 and 3ff84b7)"
@@ -58,6 +59,10 @@
         "plain": {
           "combine.o": "4634a939f109024e9da7cfa1b0097ff73860cc81cd850581217e2fe75f5b9686",
           "combine_distributed_host": "bc249c79235406db83c4d576bff7bdfa7c416363e6360e5f1719a8c2ac9769ca"
+        },
+        "full": {
+          "combine.o": "7174673c3c43f603e54e2da239bd97e9a5efc6e580fc00503fe05f3de99ca10f",
+          "combine_distributed_host": "5ecdc48688e87f72652b8f57800a746a5e5a8470292cf03e9102641182c1e15f"
         }
       },
       "plain": {
@@ -84,7 +89,106 @@
         "speedup_vs_baseline": 2.2635,
         "reduction_vs_baseline_pct": 55.82
       },
-      "event_id": "green-52d6ca68bda34f8ead451edf102d69c1"
+      "full": {
+        "samples": 10,
+        "epoch_maxima_us": [
+          374.303, 375.176, 378.081, 376.592, 377.414,
+          376.057, 376.137, 377.314, 376.791, 374.171
+        ],
+        "min_us": 374.171,
+        "p50_us": 376.3645,
+        "mean_us": 376.2036,
+        "p95_us": 378.081,
+        "max_us": 378.081,
+        "stddev_us": 1.2468,
+        "first_us": 814.126,
+        "setup_host_us": 615.871,
+        "setup_device_us": 56.845
+      },
+      "pipe_utilization_full": {
+        "rank0": {
+          "rows": 10,
+          "task duration(us)": 371.827,
+          "aiv_time(us)": 371.55,
+          "aiv_total_cycles": 9773573.0,
+          "aiv_vec_time(us)": 70.496,
+          "aiv_vec_ratio": 0.19,
+          "aiv_scalar_time(us)": 266.055,
+          "aiv_scalar_ratio": 0.715,
+          "aiv_mte2_time(us)": 75.952,
+          "aiv_mte2_ratio": 0.2045,
+          "aiv_mte3_time(us)": 48.7245,
+          "aiv_mte3_ratio": 0.131,
+          "aiv_icache_miss_rate": 0.013
+        },
+        "node0_all8": {
+          "rows": 80,
+          "task duration(us)": 371.5695,
+          "aiv_time(us)": 371.28,
+          "aiv_total_cycles": 9769148.0,
+          "aiv_vec_time(us)": 70.1645,
+          "aiv_vec_ratio": 0.189,
+          "aiv_scalar_time(us)": 264.5725,
+          "aiv_scalar_ratio": 0.7115,
+          "aiv_mte2_time(us)": 75.7115,
+          "aiv_mte2_ratio": 0.204,
+          "aiv_mte3_time(us)": 50.292,
+          "aiv_mte3_ratio": 0.1345,
+          "aiv_icache_miss_rate": 0.013
+        }
+      },
+      "full_52metrics": {
+        "formal_records": 5120,
+        "send_p50": {
+          "stage.total_us": 366.395,
+          "stage.init_us": 7.027,
+          "stage.send_data_us": 270.095,
+          "stage.notify_us": 24.739,
+          "stage.reduce_active_us": 47.503,
+          "work.send_submit_us": 19.347,
+          "work.queue_service_us": 28.107,
+          "work.mte_drain_us": 70.268,
+          "work.reduce_call_us": 31.833,
+          "diagnostics.mte_send_us": 0.0,
+          "diagnostics.urma_send_us": 19.347,
+          "diagnostics.data_doorbells": 5.0,
+          "diagnostics.data_wqes": 576.0,
+          "diagnostics.inner_polls": 6.0,
+          "diagnostics.inner_cqes": 1.0,
+          "diagnostics.window_drains": 0.0,
+          "diagnostics.wait_drains": 0.0,
+          "diagnostics.pressure_drains": 0.0,
+          "detail.row_metadata_us": 3.476,
+          "detail.slot_scan_us": 19.627,
+          "detail.stop_poll_us": 24.842,
+          "detail.local_stop_us": 0.042,
+          "detail.cq_poll_count": 80.0,
+          "detail.cq_retired_count": 5.0,
+          "detail.row_batches": 5.0,
+          "detail.slot_scan_count": 5.0,
+          "progress.stop_step": 44.0,
+          "progress.stop_segment": 3.0,
+          "progress.stop_ack": 1.0,
+          "progress.stop_free": 0.0,
+          "progress.stop_notify": 0.0,
+          "progress.stop_reduce": 2.0,
+          "progress.stop_finish": 0.0,
+          "progress.reduce_stop_us": 1.448,
+          "progress.peak_pending": 48.0,
+          "progress.nonempty_drains": 1.0
+        },
+        "reduce_p50": {
+          "stage.total_us": 366.484,
+          "stage.init_us": 5.209,
+          "stage.reduce_active_us": 59.614,
+          "work.reduce_call_us": 40.992,
+          "progress.stop_step": 59.0,
+          "progress.stop_reduce": 2.0,
+          "progress.reduce_stop_us": 1.752
+        }
+      },
+      "event_id": "green-52d6ca68bda34f8ead451edf102d69c1",
+      "full_event_id": "green-5708fa5c5459454b95493432263a5b7b"
     },
     "stage9a_35bf509_auto_iu0": {
       "commit": "35bf509123014fdc546488e233a8232affc39bd8",
@@ -176,6 +280,87 @@
       "notes": "Deadlock resolved (32/32 PASS), but plain P50 (403.323 us) remains +35.536 us slower than 3ff84b7 (367.787 us); skipped full/d7 per decision gate.",
       "build_event_id": "green-6813a69a234842cb86f9389050ceef32",
       "event_id": "green-ac1d95f542df46f3923d78183564efb6"
+    },
+    "stage9a_lite_0f2e805_auto_iu0": {
+      "commit": "0f2e80564ab8ffa8bfcb6f14f92c80126d58e7dc",
+      "description": "Stage 9A-lite: 16-AIV equal Reduce (including S0), L2 cache hints (NOTALLOC_DROP/NOTALLOC_CLEAN), and SIMT Ready poll on top of 3ff84b7 (no Piggyback Ready, no 4-Wave).",
+      "status": "PASS_PLAIN_FAIL_FULL_TRACE",
+      "qp_ports": "auto",
+      "intra_urma": 0,
+      "build_hashes": {
+        "plain": {
+          "combine.o": "d87ff45cfbe9079ba2f10a00e248fc1a87d0ff20ae3396a9474405966cfa1d5a",
+          "combine_distributed_host": "86b2ea3de5a925c6d0cc2684c7609e57d721dc87d5bbc589f11f9906b4d8e607"
+        },
+        "full": {
+          "combine.o": "9e85dae77b2445e9b9b4a8638fd0afe543081e7d10965b48c358c1ccb5f735fe",
+          "combine_distributed_host": "4da4ed1ba242161e5ffcd94fe8dd80ba7a155a879513b2b8519446f8b518c44b"
+        }
+      },
+      "plain": {
+        "samples": 20,
+        "epoch_maxima_us": [
+          371.121, 370.241, 370.931, 371.337, 374.956,
+          372.728, 373.119, 369.103, 371.957, 372.239,
+          371.933, 373.351, 373.762, 371.999, 370.859,
+          372.309, 372.139, 370.842, 370.72, 371.859
+        ],
+        "min_us": 369.103,
+        "p50_us": 371.945,
+        "mean_us": 371.8753,
+        "p95_us": 373.762,
+        "max_us": 374.956,
+        "stddev_us": 1.2934,
+        "first_us": 558.355,
+        "setup_host_us": 576.966,
+        "setup_device_us": 55.493,
+        "delta_vs_stage8c_3ff84b7_us": 4.158,
+        "delta_vs_stage8c_3ff84b7_pct": 1.13
+      },
+      "full_failure": "POOLED_COMBINE_FAIL rank=0: invalid per-peer Ready observation. combine.hpp poll_all_ready_fast() is only guarded by #ifndef DEEP_GEMM_COMBINE_D7 (not #ifndef DEEP_GEMM_COMBINE_TRACE), so in full trace mode vf_poll_all_ready reports only observed_ready(0u) and leaves peers 1..31 unrecorded.",
+      "build_event_id": "green-03afc570697e4e6d8015ac82b06c75f2",
+      "event_id": "green-4467d9d8d94342c2a829ebdfcf18a5fb",
+      "full_event_id": "green-db4974360ecc4a75af4d632dc6eb076c"
+    },
+    "stage9a_piggyback_f4eba30_auto_iu0": {
+      "commit": "f4eba300a65580b0daaab0d986238b4d76fa5f35",
+      "description": "Stage 9A-piggyback: 1-Wave endpoint-fenced Piggyback Ready on top of 0f2e805.",
+      "status": "PASS",
+      "qp_ports": "auto",
+      "intra_urma": 0,
+      "build_hashes": {
+        "plain": {
+          "combine.o": "e5fe06a2a5ce77f8567264092a7a16b1b0091a4af717c9feb92d4faed96f0004",
+          "combine_distributed_host": "84784da3dae6239916434ebf2c5fb13c9213e2292520dab034f53061b21d2643"
+        },
+        "full": {
+          "combine.o": "eaec36b4580c5f076c2260594dc9c8f8e7b6ec1db9443a7efdb87dcecb599043",
+          "combine_distributed_host": "d2e6452aa6d9f0e89bebf6c4c6e1714bfde3bfe15ee9c0a825c73bf0453ebbd1"
+        }
+      },
+      "plain": {
+        "samples": 20,
+        "epoch_maxima_us": [
+          368.403, 371.597, 374.019, 373.108, 373.528,
+          372.757, 371.174, 374.044, 368.81, 373.576,
+          375.299, 372.091, 373.894, 374.239, 372.73,
+          372.5, 373.817, 372.167, 374.383, 371.368
+        ],
+        "min_us": 368.403,
+        "p50_us": 372.9325,
+        "mean_us": 372.6752,
+        "p95_us": 374.383,
+        "max_us": 375.299,
+        "stddev_us": 1.7233,
+        "first_us": 571.964,
+        "setup_host_us": 610.677,
+        "setup_device_us": 56.222,
+        "delta_vs_stage8c_3ff84b7_us": 5.1455,
+        "delta_vs_stage9a_lite_0f2e805_us": 0.9875,
+        "delta_vs_stage9a_35bf509_us": -45.734
+      },
+      "build_event_id": "green-03afc570697e4e6d8015ac82b06c75f2",
+      "event_id": "green-f0cdc40bdc114a7fa75c2b75aecfab38"
     }
   },
   "build_event_id": "green-686c5ce82d214c17930daf36c6c20d4c"

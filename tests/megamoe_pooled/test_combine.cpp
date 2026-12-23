@@ -771,11 +771,11 @@ static void test_partition_and_capacity() {
             }
             for (uint32_t t = 0; t < tokens; ++t) REQUIRE(seen[t] == 1u);
         }
-    // On EP32 BS1024 16-AIV (5:4 weight, contiguous slices): 8 dedicated reducers
-    // take 603 tokens (75-76 each), 7 collaborative Send workers (S1..S7) take
-    // 421 tokens (60-61 each), and S0 takes 0 tokens.
+    // On EP32 BS1024 16-AIV (13:9 weight, contiguous slices): 8 dedicated reducers
+    // take 638 tokens (79-80 each), 7 collaborative Send workers (S1..S7) take
+    // 386 tokens (55-56 each), and S0 takes 0 tokens.
     REQUIRE(c::reduce_workers(16u) == 15u && c::reduce_range(0u, 16u, 1024u).count() == 0u);
-    REQUIRE(c::reduce_range(8u, 16u, 1024u).count() == 76u && c::reduce_range(1u, 16u, 1024u).count() == 61u);
+    REQUIRE(c::reduce_range(8u, 16u, 1024u).count() == 80u && c::reduce_range(1u, 16u, 1024u).count() == 56u);
     REQUIRE(c::reduce_range(8u, 16u, 1024u).stride == 1u && c::reduce_range(1u, 16u, 1024u).stride == 1u);
     ShapeConfig s{1, 0, 1, 2, 1, 1, 32, 5120, 2304, 1, 0};
     const auto ub = c::ub_plan(s, true, true);

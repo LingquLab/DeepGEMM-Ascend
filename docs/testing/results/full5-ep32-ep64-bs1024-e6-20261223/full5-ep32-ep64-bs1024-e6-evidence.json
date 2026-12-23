@@ -1,0 +1,623 @@
+{
+  "schema_version": "1.0",
+  "date": "2026-12-23",
+  "title": "MegaMoE v2 Full 5-Pool (D+W+G+S+C) EP32 & Cross-Chassis EP64 A/B Validation (Stage 10C -> Stage 12 -> Stage 13B -> Stage 13C)",
+  "environment": {
+    "soc": "Ascend950DT",
+    "cann": "9.2.2",
+    "tilexr_sdk": "tilexr-sdk-2018be38c187",
+    "cores": "96 (32G+16W+16D+16S+16C)",
+    "workload": {
+      "tokens": 1024,
+      "topk": 6,
+      "local_experts": 6,
+      "shared": 0,
+      "hidden": 5120,
+      "intermediate": 2304,
+      "block_slots": 68,
+      "dtype": "BF16",
+      "output_is_fp32": 0,
+      "enable_rms_norm": 0,
+      "route": "balanced",
+      "qp_ports": "auto (six_port_qps=26, two_port_qps=6, d_split=12:4, c_split=6:2)",
+      "intra_node": "auto",
+      "clock_align": 1,
+      "flags": "0x1c"
+    },
+    "cleanliness": "All included runs verified 0 foreign NPU processes before launch (and post-run per-stage check for Stage 13C EP32 & EP64); keepalive restored to TRAIN_EXACT=8 on all nodes after every batch."
+  },
+  "experiments": [
+    {
+      "id": "ep32_pr17_stage10c",
+      "topology": "Same-Chassis 32P (Chassis A, 4 nodes x 8 NPUs, E=192, ws_mib=912.5, sym_mib=917.7)",
+      "pr": "#17 (merged as 9081ac5)",
+      "baseline": {
+        "label": "dev_pre_pr17",
+        "branch": "codex/megamoe-pooled-dev",
+        "commit": "132861d9c2a93efb76dec0a8b4d0aafbdc50b3ff",
+        "verify": {
+          "status": "PASS",
+          "epochs": 2,
+          "checked_elems_per_epoch": 167772160,
+          "global_max_rel": 0.003891
+        },
+        "warm_l2": {
+          "measured": 20,
+          "slowest_min_us": 1001.11,
+          "slowest_p50_us": 1007.14,
+          "slowest_mean_us": 1006.84,
+          "slowest_p95_us": 1014.65,
+          "all_ranks_mean_us": 1002.23
+        },
+        "cold_l2": {
+          "measured": 20,
+          "slowest_min_us": 1000.51,
+          "slowest_p50_us": 1005.7,
+          "slowest_mean_us": 1006.2,
+          "slowest_p95_us": 1014.51,
+          "all_ranks_mean_us": 1001.06
+        },
+        "profile_96core": {
+          "measured": 10,
+          "slowest_min_us": 1007.6,
+          "slowest_p50_us": 1010.91,
+          "slowest_mean_us": 1013.27,
+          "slowest_p95_us": 1033.23,
+          "all_ranks_mean_us": 1009.33,
+          "epoch13_cluster_mean": {
+            "d_end_us": 305.1,
+            "first_rt_x_us": 68.8,
+            "w_end_us": 547.5,
+            "g_end_us": 824.8,
+            "g_util_pct": 70.4,
+            "s_end_us": 775.5,
+            "c_data_done_us": 924.3,
+            "c_notify_us": 946.0,
+            "c_first_red_us": 952.6,
+            "c_net_wait_us": 8.5,
+            "c_red_dur_us": 66.0,
+            "c_end_us": 1027.9,
+            "g_to_c_data_done_us": 99.5,
+            "post_g_combine_tail_us": 203.1,
+            "skew_us": 6.78
+          }
+        }
+      },
+      "candidate": {
+        "label": "combine_merge_stage10c",
+        "branch": "combine-merge",
+        "commit": "5026071097039f04a351095b53550d720edeba33",
+        "merged_commit": "9081ac504e5543fe199279b7bbc1af070de7734e",
+        "verify": {
+          "status": "PASS",
+          "epochs": 2,
+          "checked_elems_per_epoch": 167772160,
+          "global_max_rel": 0.003891
+        },
+        "warm_l2": {
+          "measured": 20,
+          "slowest_min_us": 967.71,
+          "slowest_p50_us": 972.59,
+          "slowest_mean_us": 972.93,
+          "slowest_p95_us": 980.74,
+          "all_ranks_mean_us": 967.56
+        },
+        "cold_l2": {
+          "measured": 20,
+          "slowest_min_us": 967.82,
+          "slowest_p50_us": 972.94,
+          "slowest_mean_us": 973.85,
+          "slowest_p95_us": 981.01,
+          "all_ranks_mean_us": 968.09
+        },
+        "profile_96core": {
+          "measured": 10,
+          "slowest_min_us": 984.49,
+          "slowest_p50_us": 989.09,
+          "slowest_mean_us": 990.56,
+          "slowest_p95_us": 1010.32,
+          "all_ranks_mean_us": 984.48,
+          "epoch13_cluster_mean": {
+            "d_end_us": 309.0,
+            "first_rt_x_us": 70.2,
+            "w_end_us": 552.2,
+            "g_end_us": 832.3,
+            "g_util_pct": 69.8,
+            "s_end_us": 777.1,
+            "c_data_done_us": 917.9,
+            "c_notify_us": 950.8,
+            "c_first_red_us": 939.1,
+            "c_net_wait_us": 4.3,
+            "c_red_dur_us": 57.2,
+            "c_end_us": 1001.8,
+            "g_to_c_data_done_us": 85.6,
+            "post_g_combine_tail_us": 169.5,
+            "skew_us": 13.52
+          }
+        }
+      },
+      "delta": {
+        "warm_p50_us": -34.55,
+        "cold_p50_us": -32.76,
+        "profile_p50_us": -21.82,
+        "post_g_combine_tail_us": -33.6
+      }
+    },
+    {
+      "id": "ep32_pr18_stage12",
+      "topology": "Same-Chassis 32P (Chassis A, 4 nodes x 8 NPUs, E=192)",
+      "pr": "#18 (merged as f36b819)",
+      "baseline": {
+        "label": "dev_stage10c",
+        "commit": "9081ac504e5543fe199279b7bbc1af070de7734e",
+        "warm_l2": {
+          "measured": 20,
+          "slowest_min_us": 965.56,
+          "slowest_p50_us": 974.12,
+          "slowest_mean_us": 973.58,
+          "slowest_p95_us": 980.03,
+          "all_ranks_mean_us": 968.65
+        },
+        "cold_l2": {
+          "measured": 20,
+          "slowest_min_us": 969.59,
+          "slowest_p50_us": 974.0,
+          "slowest_mean_us": 974.3,
+          "slowest_p95_us": 979.14,
+          "all_ranks_mean_us": 968.98
+        },
+        "profile_96core": {
+          "measured": 10,
+          "slowest_min_us": 1010.43,
+          "slowest_p50_us": 1020.5,
+          "slowest_mean_us": 1017.44,
+          "slowest_p95_us": 1026.02,
+          "all_ranks_mean_us": 1010.81,
+          "epoch13_cluster_mean": {
+            "d_end_us": 312.8,
+            "first_rt_x_us": 74.4,
+            "w_end_us": 555.8,
+            "g_end_us": 833.2,
+            "g_util_pct": 69.8,
+            "s_end_us": 782.1,
+            "c_data_done_us": 924.6,
+            "c_notify_us": 956.0,
+            "c_first_red_us": 943.8,
+            "c_net_wait_us": 3.4,
+            "c_red_dur_us": 60.7,
+            "c_end_us": 1009.7,
+            "g_to_c_data_done_us": 91.4,
+            "post_g_combine_tail_us": 176.5,
+            "skew_us": 27.26
+          }
+        }
+      },
+      "candidate": {
+        "label": "combine_merge_stage12",
+        "commit": "2b15c3fc884f59b82312cfc92aef16669fb9a9f5",
+        "merged_commit": "f36b819390df6dbeb997fbe6ff3207ab120f5f7f",
+        "verify": {
+          "status": "PASS",
+          "epochs": 2,
+          "checked_elems_per_epoch": 167772160,
+          "global_max_rel": 0.003891
+        },
+        "warm_l2": {
+          "measured": 20,
+          "slowest_min_us": 936.16,
+          "slowest_p50_us": 941.4,
+          "slowest_mean_us": 942.01,
+          "slowest_p95_us": 948.47,
+          "all_ranks_mean_us": 937.04
+        },
+        "cold_l2": {
+          "measured": 20,
+          "slowest_min_us": 934.45,
+          "slowest_p50_us": 939.9,
+          "slowest_mean_us": 938.8,
+          "slowest_p95_us": 943.52,
+          "all_ranks_mean_us": 934.65
+        },
+        "profile_96core": {
+          "measured": 10,
+          "slowest_min_us": 969.04,
+          "slowest_p50_us": 973.56,
+          "slowest_mean_us": 974.42,
+          "slowest_p95_us": 985.14,
+          "all_ranks_mean_us": 966.61,
+          "epoch13_cluster_mean": {
+            "d_end_us": 311.9,
+            "first_rt_x_us": 71.4,
+            "w_end_us": 555.5,
+            "g_end_us": 833.5,
+            "g_util_pct": 69.9,
+            "s_end_us": 781.0,
+            "c_data_done_us": 878.5,
+            "c_notify_us": 901.2,
+            "c_first_red_us": 900.1,
+            "c_net_wait_us": 3.8,
+            "c_red_dur_us": 56.2,
+            "c_end_us": 962.1,
+            "g_to_c_data_done_us": 45.0,
+            "post_g_combine_tail_us": 128.6,
+            "skew_us": 25.42
+          }
+        }
+      },
+      "delta": {
+        "warm_p50_us": -32.72,
+        "cold_p50_us": -34.1,
+        "profile_p50_us": -46.94,
+        "g_to_c_data_done_us": -46.4,
+        "post_g_combine_tail_us": -47.9
+      }
+    },
+    {
+      "id": "ep32_stage13b_ablation",
+      "topology": "Same-Chassis 32P (Chassis B, 4 nodes x 8 NPUs, E=192)",
+      "note": "Stage 13A+13B ablation; regressed on Warm/Cold/Profile and did not reduce G_end; superseded by Stage 13C.",
+      "baseline": {
+        "label": "dev_stage12",
+        "commit": "f36b819390df6dbeb997fbe6ff3207ab120f5f7f",
+        "warm_l2": {
+          "measured": 20,
+          "slowest_min_us": 934.07,
+          "slowest_p50_us": 941.32,
+          "slowest_mean_us": 941.41,
+          "slowest_p95_us": 946.1,
+          "all_ranks_mean_us": 936.83
+        },
+        "cold_l2": {
+          "measured": 20,
+          "slowest_min_us": 936.5,
+          "slowest_p50_us": 943.42,
+          "slowest_mean_us": 943.16,
+          "slowest_p95_us": 949.97,
+          "all_ranks_mean_us": 937.72
+        },
+        "profile_96core": {
+          "measured": 10,
+          "slowest_min_us": 947.31,
+          "slowest_p50_us": 951.97,
+          "slowest_mean_us": 952.57,
+          "slowest_p95_us": 968.96,
+          "all_ranks_mean_us": 946.46,
+          "epoch13_cluster_mean": {
+            "d_end_us": 310.7,
+            "w_end_us": 549.5,
+            "g_end_us": 829.2,
+            "s_end_us": 775.2,
+            "c_data_done_us": 879.9,
+            "c_notify_us": 908.5,
+            "c_first_red_us": 895.6,
+            "c_net_wait_us": 0.5,
+            "c_red_dur_us": 59.2,
+            "c_end_us": 959.9,
+            "skew_us": 12.06
+          }
+        }
+      },
+      "candidate": {
+        "label": "combine_merge_stage13b",
+        "commit": "12167343b778181d86f83d6c82e47fb787ea87e6",
+        "verify": {
+          "status": "PASS",
+          "epochs": 2,
+          "checked_elems_per_epoch": 167772160,
+          "global_max_rel": 0.003891
+        },
+        "warm_l2": {
+          "measured": 20,
+          "slowest_min_us": 937.76,
+          "slowest_p50_us": 943.11,
+          "slowest_mean_us": 943.72,
+          "slowest_p95_us": 951.61,
+          "all_ranks_mean_us": 940.62
+        },
+        "cold_l2": {
+          "measured": 20,
+          "slowest_min_us": 938.68,
+          "slowest_p50_us": 944.1,
+          "slowest_mean_us": 944.46,
+          "slowest_p95_us": 953.9,
+          "all_ranks_mean_us": 941.11
+        },
+        "profile_96core": {
+          "measured": 10,
+          "slowest_min_us": 966.44,
+          "slowest_p50_us": 972.91,
+          "slowest_mean_us": 975.99,
+          "slowest_p95_us": 1008.46,
+          "all_ranks_mean_us": 967.84,
+          "epoch13_cluster_mean": {
+            "d_end_us": 312.5,
+            "w_end_us": 551.6,
+            "g_end_us": 830.5,
+            "s_end_us": 776.5,
+            "c_data_done_us": 879.0,
+            "c_notify_us": 901.2,
+            "c_first_red_us": 898.2,
+            "c_net_wait_us": 5.3,
+            "c_red_dur_us": 58.3,
+            "c_end_us": 962.1,
+            "skew_us": 32.12
+          }
+        }
+      },
+      "delta": {
+        "warm_p50_us": 1.79,
+        "cold_p50_us": 0.68,
+        "profile_p50_us": 20.94,
+        "g_end_us": 1.3
+      }
+    },
+    {
+      "id": "ep32_pr19_stage13c",
+      "topology": "Same-Chassis 32P (Chassis A, 4 nodes x 8 NPUs, E=192)",
+      "pr": "#19 (open)",
+      "baseline": {
+        "label": "dev_stage12",
+        "commit": "f36b819390df6dbeb997fbe6ff3207ab120f5f7f",
+        "warm_l2": {
+          "measured": 20,
+          "slowest_min_us": 938.29,
+          "slowest_p50_us": 942.22,
+          "slowest_mean_us": 942.45,
+          "slowest_p95_us": 947.96,
+          "all_ranks_mean_us": 937.19
+        },
+        "cold_l2": {
+          "measured": 20,
+          "slowest_min_us": 938.47,
+          "slowest_p50_us": 942.63,
+          "slowest_mean_us": 942.51,
+          "slowest_p95_us": 952.06,
+          "all_ranks_mean_us": 937.95
+        },
+        "profile_96core": {
+          "measured": 10,
+          "slowest_min_us": 950.45,
+          "slowest_p50_us": 955.07,
+          "slowest_mean_us": 956.82,
+          "slowest_p95_us": 973.0,
+          "all_ranks_mean_us": 949.43,
+          "epoch13_cluster_mean": {
+            "d_end_us": 307.0,
+            "first_rt_x_us": 69.4,
+            "w_end_us": 549.4,
+            "g_end_us": 829.6,
+            "g_util_pct": 70.2,
+            "s_end_us": 780.8,
+            "c_data_done_us": 880.3,
+            "c_notify_us": 902.1,
+            "c_first_red_us": 900.3,
+            "c_net_wait_us": 3.9,
+            "c_red_dur_us": 57.4,
+            "c_end_us": 962.8,
+            "g_to_c_data_done_us": 50.7,
+            "post_g_combine_tail_us": 133.2,
+            "skew_us": 13.05
+          }
+        }
+      },
+      "candidate": {
+        "label": "combine_merge_stage13c",
+        "commit": "938ce9e870d7fe35b7b0ee4ffb63b5bc5578535b",
+        "combine_branch_commit": "d1fe89d",
+        "verify": {
+          "status": "PASS",
+          "epochs": 2,
+          "checked_elems_per_epoch": 167772160,
+          "global_max_rel": 0.003891
+        },
+        "warm_l2": {
+          "measured": 20,
+          "slowest_min_us": 933.65,
+          "slowest_p50_us": 941.72,
+          "slowest_mean_us": 942.04,
+          "slowest_p95_us": 952.64,
+          "all_ranks_mean_us": 938.8
+        },
+        "cold_l2": {
+          "measured": 20,
+          "slowest_min_us": 935.12,
+          "slowest_p50_us": 942.65,
+          "slowest_mean_us": 942.38,
+          "slowest_p95_us": 952.95,
+          "all_ranks_mean_us": 938.92
+        },
+        "profile_96core": {
+          "measured": 10,
+          "slowest_min_us": 943.18,
+          "slowest_p50_us": 948.46,
+          "slowest_mean_us": 949.62,
+          "slowest_p95_us": 964.3,
+          "all_ranks_mean_us": 944.85,
+          "epoch13_cluster_mean": {
+            "d_end_us": 310.3,
+            "first_rt_x_us": 70.0,
+            "w_end_us": 550.6,
+            "g_end_us": 829.9,
+            "g_util_pct": 70.1,
+            "s_end_us": 778.4,
+            "c_data_done_us": 879.9,
+            "c_notify_us": 896.5,
+            "c_first_red_us": 901.4,
+            "c_net_wait_us": 6.6,
+            "c_red_dur_us": 50.7,
+            "c_end_us": 957.7,
+            "g_to_c_data_done_us": 50.0,
+            "post_g_combine_tail_us": 127.8,
+            "skew_us": 7.35
+          }
+        }
+      },
+      "delta": {
+        "warm_p50_us": -0.5,
+        "cold_p50_us": 0.02,
+        "profile_p50_us": -6.61,
+        "c_red_dur_us": -6.7,
+        "post_g_combine_tail_us": -5.4
+      }
+    },
+    {
+      "id": "ep64_cross_chassis_pr19_stage13c",
+      "topology": "Cross-Chassis 32+32 EP64 (Chassis A 4 nodes + Chassis B 4 nodes = 8 nodes x 8 NPUs, E=384, ws_mib=1437.5, sym_mib=1442.7)",
+      "pr": "#19 (open)",
+      "baseline": {
+        "label": "dev_stage12",
+        "commit": "f36b819390df6dbeb997fbe6ff3207ab120f5f7f",
+        "warm_l2": {
+          "measured": 20,
+          "slowest_min_us": 957.06,
+          "slowest_p50_us": 963.84,
+          "slowest_mean_us": 963.96,
+          "slowest_p95_us": 969.52,
+          "all_ranks_mean_us": 957.78
+        },
+        "cold_l2": {
+          "measured": 20,
+          "slowest_min_us": 958.56,
+          "slowest_p50_us": 963.74,
+          "slowest_mean_us": 963.35,
+          "slowest_p95_us": 967.93,
+          "all_ranks_mean_us": 957.21
+        },
+        "profile_96core": {
+          "measured": 10,
+          "slowest_min_us": 969.92,
+          "slowest_p50_us": 977.21,
+          "slowest_mean_us": 978.04,
+          "slowest_p95_us": 993.72,
+          "all_ranks_mean_us": 969.04,
+          "epoch13_cluster_mean": {
+            "d_end_us": 278.6,
+            "first_rt_x_us": 79.8,
+            "w_end_us": 564.7,
+            "w_util_pct": 21.4,
+            "g_end_us": 839.6,
+            "g_util_pct": 69.4,
+            "s_end_us": 790.4,
+            "s_util_pct": 18.2,
+            "c_data_done_us": 889.8,
+            "c_notify_us": 922.3,
+            "c_first_red_us": 916.7,
+            "c_net_wait_us": 2.4,
+            "c_red_dur_us": 61.3,
+            "c_end_us": 983.3,
+            "g_to_c_data_done_us": 50.2,
+            "post_g_combine_tail_us": 143.7,
+            "skew_us": 18.15
+          },
+          "epoch13_slowest_rank": {
+            "rank": 2,
+            "wall_us": 992.22,
+            "acl_event_us": 993.72,
+            "g_end_us": 863.7,
+            "g_to_c_data_done_us": 38.7,
+            "data_done_to_notify_us": 79.1,
+            "first_red_to_red_done_us": 71.5,
+            "red_done_to_c_end_us": 3.8
+          },
+          "epoch13_fastest_rank": {
+            "rank": 13,
+            "wall_us": 974.07,
+            "acl_event_us": 975.82,
+            "g_end_us": 822.5,
+            "g_to_c_data_done_us": 47.6,
+            "data_done_to_notify_us": 28.8,
+            "net_wait_us": 14.2,
+            "first_red_to_red_done_us": 55.6,
+            "red_done_to_c_end_us": 3.5
+          }
+        }
+      },
+      "candidate": {
+        "label": "combine_merge_stage13c",
+        "commit": "938ce9e870d7fe35b7b0ee4ffb63b5bc5578535b",
+        "combine_branch_commit": "d1fe89d",
+        "verify": {
+          "status": "PASS",
+          "epochs": 2,
+          "checked_elems_per_epoch": 335544320,
+          "global_max_rel": 0.003891
+        },
+        "warm_l2": {
+          "measured": 20,
+          "slowest_min_us": 950.09,
+          "slowest_p50_us": 959.2,
+          "slowest_mean_us": 958.7,
+          "slowest_p95_us": 975.09,
+          "all_ranks_mean_us": 952.49
+        },
+        "cold_l2": {
+          "measured": 20,
+          "slowest_min_us": 951.96,
+          "slowest_p50_us": 957.37,
+          "slowest_mean_us": 957.9,
+          "slowest_p95_us": 967.6,
+          "all_ranks_mean_us": 951.95
+        },
+        "profile_96core": {
+          "measured": 10,
+          "slowest_min_us": 964.79,
+          "slowest_p50_us": 969.16,
+          "slowest_mean_us": 970.94,
+          "slowest_p95_us": 986.26,
+          "all_ranks_mean_us": 962.37,
+          "epoch13_cluster_mean": {
+            "d_end_us": 279.8,
+            "first_rt_x_us": 81.3,
+            "w_end_us": 565.7,
+            "w_util_pct": 21.3,
+            "g_end_us": 839.5,
+            "g_util_pct": 69.4,
+            "s_end_us": 791.2,
+            "s_util_pct": 18.2,
+            "c_data_done_us": 886.6,
+            "c_notify_us": 917.6,
+            "c_first_red_us": 917.0,
+            "c_net_wait_us": 5.7,
+            "c_red_dur_us": 51.0,
+            "c_end_us": 974.8,
+            "g_to_c_data_done_us": 47.1,
+            "post_g_combine_tail_us": 135.3,
+            "skew_us": 14.18
+          },
+          "epoch13_slowest_rank": {
+            "rank": 48,
+            "wall_us": 984.57,
+            "acl_event_us": 986.26,
+            "g_end_us": 872.0,
+            "g_to_c_data_done_us": 32.7,
+            "data_done_to_notify_us": 72.1,
+            "first_red_to_red_done_us": 56.3,
+            "red_done_to_c_end_us": 9.2
+          },
+          "epoch13_fastest_rank": {
+            "rank": 23,
+            "wall_us": 970.38,
+            "acl_event_us": 972.04,
+            "g_end_us": 820.7,
+            "g_to_c_data_done_us": 53.1,
+            "data_done_to_notify_us": 26.2,
+            "net_wait_us": 14.3,
+            "first_red_to_red_done_us": 50.7,
+            "red_done_to_c_end_us": 3.6
+          }
+        }
+      },
+      "delta": {
+        "warm_p50_us": -4.64,
+        "warm_mean_us": -5.26,
+        "cold_p50_us": -6.37,
+        "cold_mean_us": -5.45,
+        "profile_p50_us": -8.05,
+        "profile_mean_us": -7.1,
+        "c_red_dur_us": -10.3,
+        "post_g_combine_tail_us": -8.4,
+        "skew_us": -3.97
+      }
+    }
+  ]
+}

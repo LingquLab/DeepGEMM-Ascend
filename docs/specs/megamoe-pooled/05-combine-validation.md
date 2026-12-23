@@ -2573,3 +2573,20 @@ Stage 7（`ccf6126`）再降 **-19.46 us（-4.90%）** 突破 380 μs：**`plain
 
 - **开发参考结论**：① `6+2 / 8+4 / 16+8` 差距 `< 1.7%`，**QP 数量不是单柜 32P 线速停在 `~184–185 GB/s` 的原因**；② 单柜 4 机 32P 下 Combine Stage 10C（`d3ec7d5`，`full` 6 口/2 口 `268.6 / 268.3 us`）已接近 `6+2` 纯硬件极限（`260.1 us`，约 `97%`），后续应聚焦发包之外的 init / 尾同步 / Reduce 开销；③ 评估 EP64 或跨拓扑带宽时须明确区分单柜满框与跨柜 32+32 落点。
 - **完整报告与证据**：[urma-bench-ep32-vs-64p-report.md](../../testing/results/combine-urma-bench-ep32-vs-64p-20261223/urma-bench-ep32-vs-64p-report.md)、[urma-bench-ep32-vs-64p-evidence.json](../../testing/results/combine-urma-bench-ep32-vs-64p-20261223/urma-bench-ep32-vs-64p-evidence.json)（其中 32P `6+2 mem` 末轮存在外部作业碰边毛刺，已在报告与 JSON 中标明）。
+
+### 全五池（D+W+G+S+C，96 核）EP32 与跨柜 32+32 EP64 端到端 A/B 实测 (2026-12-23)
+
+在同集群（Ascend950DT，CANN `9.2.2`，TileXR SDK `tilexr-sdk-2018be38c187`）固定 `T=1024 / TopK=6 / L=6 / shared=0 / H=5120 / I=2304 / BF16 (fp32=0, rms=0) / --qp-ports auto (d_split=12:4, c_split=6:2) / --intra-node auto / --clock-align 1`，背靠背完成 Combine Stage 10C（PR #17）、Stage 12（PR #18）、Stage 13B 消融与 Stage 13C（PR #19）的全五池端到端 2-epoch 精度验证与零开销 / 96 核 Profile 实测（全部零外部干扰）：
+
+| 拓扑与阶段 | Commit / PR | Warm L2 P50 (us) | Cold L2 P50 (us) | 96-Core Profile P50 (us) | Cluster Mean `G_end → data_done` / `C_red_dur` / `C_end - G_end` (us) |
+|---|---|---:|---:|---:|---|
+| 同柜 EP32 基线（合 PR #17 前） | `132861d` | 1007.14 | 1005.70 | 1010.91 | `99.5` / `66.0` / `203.1` |
+| 同柜 EP32 Stage 10C | `5026071` / PR #17 (`9081ac5`) | 972.59 (`-34.55`) | 972.94 (`-32.76`) | 989.09 (`-21.82`) | `85.6` / `57.2` / `169.5` |
+| 同柜 EP32 Stage 12（64 槽 OOO SIMT） | `2b15c3f` / PR #18 (`f36b819`) | **941.40** (`-32.72`) | **939.90** (`-34.10`) | 973.56 (`-46.94`) | **`45.0`** / `56.2` / **`128.6`** |
+| 同柜 EP32 Stage 13B（消融回退） | `1216734`（弃用） | 943.11 (`+1.79`) | 944.10 (`+0.68`) | 972.91 (`+20.94`) | `48.5` / `58.3` / `131.6`（`G_end` 未降，`Skew 32.12`） |
+| 同柜 EP32 Stage 13C（9:8 + `tail_wait`） | `938ce9e` / PR #19 | **941.72** (`-0.50`) | **942.65** (`+0.02`) | **948.46** (`-6.61`) | `50.0` / **`50.7`** (`-6.7`) / **`127.8`** (`Skew 7.35`) |
+| 跨柜 32+32 EP64 基线（Stage 12） | `f36b819` (`dev`) | 963.84 | 963.74 | 977.21 | `50.2` / `61.3` / `143.7` (`Skew 18.15`) |
+| **跨柜 32+32 EP64 Stage 13C** | **`938ce9e` / PR #19** | **959.20** (`-4.64`) | **957.37** (`-6.37`) | **969.16** (`-8.05`) | **`47.1`** / **`51.0`** (`-10.3`) / **`135.3`** (`Skew 14.18`) |
+
+- **关键结论**：① Stage 10C + Stage 12 累计使 EP32 五池端到端提速 **`-65.8 μs`（`-6.5%`）**，`G_end → C_data_done` 从 `99.5` 压至 `45.0 μs`；② 跨柜 32+32 EP64（384 专家）相对同柜 EP32（192 专家）仅增 `~15–17 μs`（`+1.6% ~ +1.9%`），且 Stage 13C 将 EP64 `C_red_dur` 压降 **`-10.3 μs`（`-16.8%`）**，在 Warm / Cold / Profile 三种模式全面正向（`-4.64 ~ -8.05 μs`），64/64 卡 2-epoch 端到端精度校验全部 PASS（`335,544,320` elems/epoch，`global_max_rel = 0.003891`）。
+- **完整报告与证据**：[full5-ep32-ep64-bs1024-e6-report.md](../../testing/results/full5-ep32-ep64-bs1024-e6-20261223/full5-ep32-ep64-bs1024-e6-report.md)、[full5-ep32-ep64-bs1024-e6-evidence.json](../../testing/results/full5-ep32-ep64-bs1024-e6-20261223/full5-ep32-ep64-bs1024-e6-evidence.json)。

@@ -160,7 +160,7 @@ struct DeviceIO {
         any_bad = out[4] != 0u;
         return true;
     }
-    __aicore__ bool prepare_blocks_list(const uint32_t* slot_list, uint32_t count) const {
+    __aicore__ bool prepare_blocks_list(const uint32_t* slot_list, uint32_t count) {
         if (!async_mte || !mte_ops.ub.simt || !count || count > kRowBatchBlocks) return false;
         auto* out = reinterpret_cast<__ubuf__ uint32_t*>(
             static_cast<uintptr_t>(mte_ops.ub.simt + kSimtWqeOutOffset));

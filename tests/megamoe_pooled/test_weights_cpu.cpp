@@ -285,34 +285,15 @@ int run_normal_case(uint32_t L, uint32_t H, uint32_t I, uint32_t workers) {
 
     std::vector<std::thread> threads;
     env.launch_workers(threads, workers);
-
-    // Mock G: strict 1:1 lockstep across all L experts for both W1 and W2
-    uint32_t next_e[2][3] = {{0u, 1u, 2u}, {0u, 1u, 2u}};
-    uint32_t done_cnt = 0u;
-    const uint32_t target = 2u * L;
-    while (done_cnt < target) {
-        bool progressed = false;
-        for (uint32_t l = 0u; l < 2u; ++l) {
-            const auto& rreg = (l == 0u) ? env.cfg.regions.w1_ready : env.cfg.regions.w2_ready;
-            const auto& freg = (l == 0u) ? env.cfg.regions.w1_free : env.cfg.regions.w2_free;
-            for (uint32_t s = 0u; s < 3u; ++s) {
-                const uint32_t e = next_e[l][s];
-                if (e >= L) continue;
-                const uint32_t round = weight_round(e);
-                const uint32_t wr = CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, rreg, s));
-                if (wr != round) continue;
-                CpuMemOps::barrier_ddr();
-                CHECK(env.verify_slot_bytes(l, e, s));
-                CpuMemOps::store32(signal_ptr(env.cfg.workspace_base, freg, s), round);
-                next_e[l][s] = e + 3u;
-                ++done_cnt;
-                progressed = true;
-            }
-        }
-        if (!progressed) std::this_thread::yield();
-    }
-
     for (auto& t : threads) t.join();
+
+    // Full-L upfront expansion: every expert e has dedicated slot e with W1Ready[e]=W2Ready[e]=1 (zero WFree).
+    for (uint32_t e = 0u; e < L; ++e) {
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e)) == 1u);
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e)) == 1u);
+        CHECK(env.verify_slot_bytes(0u, e, e));
+        CHECK(env.verify_slot_bytes(1u, e, e));
+    }
 
     CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == env.cfg.epoch);
     CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.abort_slots,
@@ -334,56 +315,64 @@ int test_full_protocol_matrix() {
     return 0;
 }
 
-int test_delayed_wfree_and_independent_slots() {
-    WeightsTestEnv env{};
-    env.init(1u, 6u, 1024u, 512u, 16u);
-    std::vector<std::thread> threads;
-    env.launch_workers(threads, 16u);
+int test_pacing_modes_half_core_and_wait_dend() {
+    // A. Bit 5 (32): half-core pacing (pool_size / 2 active AIVs for expert >= 2), byte-exact across all L=6
+    {
+        WeightsTestEnv env{};
+        env.init(1u, 6u, 1024u, 512u, 16u);
+        env.cfg.reserved = 32u;
+        std::vector<std::thread> threads;
+        env.launch_workers(threads, 16u);
+        for (auto& t : threads) t.join();
 
-    auto wait_ready = [&](uint32_t layer_idx, uint32_t slot, uint32_t round) {
-        const auto& rreg = (layer_idx == 0u) ? env.cfg.regions.w1_ready : env.cfg.regions.w2_ready;
-        while (CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, rreg, slot)) != round) {
-            std::this_thread::yield();
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == env.cfg.epoch);
+        for (uint32_t e = 0u; e < 6u; ++e) {
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e)) == 1u);
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e)) == 1u);
+            CHECK(env.verify_slot_bytes(0u, e, e));
+            CHECK(env.verify_slot_bytes(1u, e, e));
         }
-        CpuMemOps::barrier_ddr();
-    };
+        const uint64_t active_bytes = CpuMemOps::load64(
+            &worker_timing_slot_ptr(env.cfg.workspace_base, env.cfg.regions.w_private, 16u, 0u)->expanded_bytes);
+        const uint64_t idle_tail_bytes = CpuMemOps::load64(
+            &worker_timing_slot_ptr(env.cfg.workspace_base, env.cfg.regions.w_private, 16u, 8u)->expanded_bytes);
+        CHECK(active_bytes > idle_tail_bytes && idle_tail_bytes > 0u);
+    }
 
-    // Wait for initial 6 slots (round == 1)
-    for (uint32_t l = 0u; l < 2u; ++l) {
-        for (uint32_t s = 0u; s < 3u; ++s) {
-            wait_ready(l, s, 1u);
-            CHECK(env.verify_slot_bytes(l, s, s));
+    // B. Bit 6 (64): wait Dispatch DEnd before expanding tail pair (expert >= 4), zero GMM/WFree coupling
+    {
+        WeightsTestEnv env{};
+        env.init(1u, 6u, 1024u, 512u, 8u);
+        env.cfg.reserved = 64u;
+        std::vector<std::thread> threads;
+        env.launch_workers(threads, 8u);
+
+        // Experts 0..3 must complete and publish W1Ready/W2Ready before DEnd arrives.
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            while (CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e)) != 1u ||
+                   CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e)) != 1u) {
+                std::this_thread::yield();
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, 4u)) == 0u);
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, 4u)) == 0u);
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == 0u);
+
+        // Publish DEnd -> experts 4..5 expand immediately and WEnd publishes.
+        CpuMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.d_end, 0u), env.cfg.epoch);
+        for (auto& t : threads) t.join();
+
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == env.cfg.epoch);
+        for (uint32_t e = 0u; e < 6u; ++e) {
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e)) == 1u);
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e)) == 1u);
+            CHECK(env.verify_slot_bytes(0u, e, e));
+            CHECK(env.verify_slot_bytes(1u, e, e));
         }
     }
 
-    // Release W1[1], W1[2], W2[0], W2[2], deliberately withholding W1[0] and W2[1]
-    CpuMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_free, 1u), 1u);
-    CpuMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_free, 2u), 1u);
-    CpuMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_free, 0u), 1u);
-    CpuMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_free, 2u), 1u);
-
-    // Independent slots MUST advance to round == 2
-    wait_ready(0u, 1u, 2u); CHECK(env.verify_slot_bytes(0u, 4u, 1u));
-    wait_ready(0u, 2u, 2u); CHECK(env.verify_slot_bytes(0u, 5u, 2u));
-    wait_ready(1u, 0u, 2u); CHECK(env.verify_slot_bytes(1u, 3u, 0u));
-    wait_ready(1u, 2u, 2u); CHECK(env.verify_slot_bytes(1u, 5u, 2u));
-
-    // Held slots W1[0] (expert 0) and W2[1] (expert 1) MUST remain untouched and WEnd == 0
-    CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, 0u)) == 1u);
-    CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, 1u)) == 1u);
-    CHECK(env.verify_slot_bytes(0u, 0u, 0u));
-    CHECK(env.verify_slot_bytes(1u, 1u, 1u));
-    CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == 0u);
-
-    // Release held slots -> round 2 completes and WEnd publishes
-    CpuMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_free, 0u), 1u);
-    CpuMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_free, 1u), 1u);
-    wait_ready(0u, 0u, 2u); CHECK(env.verify_slot_bytes(0u, 3u, 0u));
-    wait_ready(1u, 1u, 2u); CHECK(env.verify_slot_bytes(1u, 4u, 1u));
-
-    for (auto& t : threads) t.join();
-    CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == env.cfg.epoch);
-    std::printf("[PASS] test_delayed_wfree_and_independent_slots\n");
+    std::printf("[PASS] test_pacing_modes_half_core_and_wait_dend\n");
     return 0;
 }
 
@@ -397,34 +386,17 @@ int test_empty_experts_lockstep() {
 
         std::vector<std::thread> threads;
         env.launch_workers(threads, 16u);
-
-        uint32_t next_e[2][3] = {{0u, 1u, 2u}, {0u, 1u, 2u}};
-        uint32_t done = 0u;
-        while (done < 2u * L) {
-            bool progressed = false;
-            for (uint32_t l = 0u; l < 2u; ++l) {
-                const auto& rreg = (l == 0u) ? env.cfg.regions.w1_ready : env.cfg.regions.w2_ready;
-                const auto& freg = (l == 0u) ? env.cfg.regions.w1_free : env.cfg.regions.w2_free;
-                for (uint32_t s = 0u; s < 3u; ++s) {
-                    const uint32_t e = next_e[l][s];
-                    if (e >= L) continue;
-                    const uint32_t round = weight_round(e);
-                    if (CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, rreg, s)) != round) continue;
-                    CpuMemOps::barrier_ddr();
-                    if (counts[e] > 0u) {
-                        CHECK(env.verify_slot_bytes(l, e, s));
-                    }
-                    CpuMemOps::store32(signal_ptr(env.cfg.workspace_base, freg, s), round);
-                    next_e[l][s] = e + 3u;
-                    ++done;
-                    progressed = true;
-                }
-            }
-            if (!progressed) std::this_thread::yield();
-        }
-
         for (auto& t : threads) t.join();
+
         CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == env.cfg.epoch);
+        for (uint32_t e = 0u; e < L; ++e) {
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e)) == 1u);
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e)) == 1u);
+            if (counts[e] > 0u) {
+                CHECK(env.verify_slot_bytes(0u, e, e));
+                CHECK(env.verify_slot_bytes(1u, e, e));
+            }
+        }
         if (expect_zero_bytes) {
             uint64_t total_bytes = 0u;
             for (uint32_t i = 0u; i < 16u; ++i) {
@@ -436,9 +408,9 @@ int test_empty_experts_lockstep() {
         return 0;
     };
 
-    // Case A: consecutive same-slot empty experts e=0 & e=3, non-empty e=6 (L=7)
+    // Case A: sparse non-empty experts (L=7)
     CHECK(run_empty_pattern(7u, {0u, 2u, 1u, 0u, 3u, 0u, 1u}, false) == 0);
-    // Case B: e=0 non-empty, e=3 empty, e=6 non-empty
+    // Case B: mixed empty/non-empty experts (L=7)
     CHECK(run_empty_pattern(7u, {2u, 0u, 1u, 0u, 0u, 1u, 2u}, false) == 0);
     // Case C: all experts empty (zero routing) -> zero bytes expanded, still publishes WEnd
     CHECK(run_empty_pattern(6u, {0u, 0u, 0u, 0u, 0u, 0u}, true) == 0);
@@ -462,50 +434,114 @@ struct RecordingExpander {
 };
 
 int test_initial_priority_order() {
-    WeightsTestEnv env{};
-    env.init(1u, 3u, 1024u, 512u, 1u);
+    // 1. Default 2-expert pair order (L=6):
+    //    (0,W1),(1,W1),(0,W2),(1,W2), (2,W1),(3,W1),(2,W2),(3,W2), (4,W1),(5,W1),(4,W2),(5,W2)
+    {
+        WeightsTestEnv env{};
+        env.init(1u, 6u, 1024u, 512u, 1u);
+        std::vector<uint32_t> order;
+        WeightsPlan plan{};
+        load_weights_plan(env.cfg, plan);
+        RecordingExpander rec{{}, &order};
+        run_weights_worker<CpuMemOps>(plan, 0u, 1u, rec);
+        const std::vector<uint32_t> expected = {0u, 10u, 1u, 11u, 20u, 30u, 21u, 31u, 40u, 50u, 41u, 51u};
+        CHECK(order == expected);
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == env.cfg.epoch);
+    }
 
-    std::vector<uint32_t> order;
-    WeightsPlan plan{};
-    load_weights_plan(env.cfg, plan);
-    RecordingExpander rec{{}, &order};
-    run_weights_worker<CpuMemOps>(plan, 0u, 1u, rec);
+    // 2. Default 2-expert pair order with odd tail (L=3):
+    //    (0,W1),(1,W1),(0,W2),(1,W2), (2,W1),(2,W2)
+    {
+        WeightsTestEnv env{};
+        env.init(1u, 3u, 1024u, 512u, 1u);
+        std::vector<uint32_t> order;
+        WeightsPlan plan{};
+        load_weights_plan(env.cfg, plan);
+        RecordingExpander rec{{}, &order};
+        run_weights_worker<CpuMemOps>(plan, 0u, 1u, rec);
+        const std::vector<uint32_t> expected = {0u, 10u, 1u, 11u, 20u, 21u};
+        CHECK(order == expected);
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == env.cfg.epoch);
+    }
 
-    // Expected order: (e=0,W1), (e=0,W2), (e=1,W1), (e=1,W2), (e=2,W1), (e=2,W2)
-    const std::vector<uint32_t> expected = {0u, 1u, 10u, 11u, 20u, 21u};
-    CHECK(order == expected);
-    CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == env.cfg.epoch);
-    std::printf("[PASS] test_initial_priority_order\n");
+    // 3. Opt-in 1-by-1 alternating order (reserved bit 4 = 16, L=4):
+    //    (0,W1),(0,W2),(1,W1),(1,W2),(2,W1),(2,W2),(3,W1),(3,W2)
+    {
+        WeightsTestEnv env{};
+        env.init(1u, 4u, 1024u, 512u, 1u);
+        env.cfg.reserved = 16u;
+        std::vector<uint32_t> order;
+        WeightsPlan plan{};
+        load_weights_plan(env.cfg, plan);
+        RecordingExpander rec{{}, &order};
+        run_weights_worker<CpuMemOps>(plan, 0u, 1u, rec);
+        const std::vector<uint32_t> expected = {0u, 1u, 10u, 11u, 20u, 21u, 30u, 31u};
+        CHECK(order == expected);
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == env.cfg.epoch);
+    }
+
+    std::printf("[PASS] test_initial_priority_order (2-expert pair L=6/L=3 & bit4 1-by-1)\n");
     return 0;
 }
 
+struct GatedExpander {
+    CpuK32Expander inner;
+    std::atomic<bool>* hold_gate;
+    std::atomic<uint32_t>* hit_count;
+    uint32_t gate_expert;
+
+    template <typename StopFn>
+    bool expand_worker_slice(const WeightsPlan& plan, uint32_t layer_idx, uint32_t expert,
+                             uint32_t slot, K32Range range, StopFn&& stop) {
+        if (expert == gate_expert && layer_idx == 0u) {
+            hit_count->fetch_add(1u, std::memory_order_release);
+            while (hold_gate->load(std::memory_order_acquire)) {
+                if (stop()) return false;
+                std::this_thread::yield();
+            }
+        }
+        return inner.expand_worker_slice(plan, layer_idx, expert, slot, range, stop);
+    }
+    void drain_writes() { inner.drain_writes(); }
+    void finish() { inner.finish(); }
+};
+
 int test_abort_errors_and_timeout() {
-    // A. External Abort[kG] wakes blocked 16 workers waiting on WFree
+    // A. External Abort[kG] wakes 16 workers mid-expansion cleanly, WEnd == 0
     {
         WeightsTestEnv env{};
         env.init(4u, 6u, 1024u, 512u, 16u);
+        std::atomic<bool> hold{true};
+        std::atomic<uint32_t> hits{0u};
         std::vector<std::thread> threads;
-        env.launch_workers(threads, 16u);
-
-        // Wait until initial round completes and W blocks on WFree
-        while (CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, 2u)) != 1u) {
-            std::this_thread::yield();
+        for (uint32_t lid = 0u; lid < 16u; ++lid) {
+            threads.emplace_back([&, lid]() {
+                WeightsPlan plan{};
+                load_weights_plan_gm(&env.cfg, plan);
+                GatedExpander exp{{}, &hold, &hits, 1u};
+                run_weights_worker<CpuMemOps>(plan, lid, 16u, exp);
+            });
         }
+        while (hits.load(std::memory_order_acquire) < 16u) std::this_thread::yield();
         CpuMemOps::store32(
             signal_ptr(env.cfg.workspace_base, env.cfg.regions.abort_slots, static_cast<uint32_t>(PoolId::kG)),
             env.cfg.epoch
         );
+        // Also unblock worker 0's local gate via coordinator barrier timeout/abort path:
+        // peer workers see Abort[kG] -> Wait barrier sees Abort[kG] on worker 0 once worker 0 exits slice.
+        hold.store(false, std::memory_order_release);
         for (auto& t : threads) t.join();
         CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == 0u);
     }
 
-    // B. Remote PeerAbort[2] wakes blocked 16 workers
+    // B. Remote PeerAbort[2] wakes 16 workers waiting on DEnd (bit 6 = 64) cleanly, WEnd == 0
     {
         WeightsTestEnv env{};
         env.init(4u, 6u, 1024u, 512u, 16u);
+        env.cfg.reserved = 64u;
         std::vector<std::thread> threads;
         env.launch_workers(threads, 16u);
-        while (CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, 2u)) != 1u) {
+        while (CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, 3u)) != 1u) {
             std::this_thread::yield();
         }
         CpuMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.peer_abort, 2u), env.cfg.epoch);
@@ -513,35 +549,34 @@ int test_abort_errors_and_timeout() {
         CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == 0u);
     }
 
-    // C. Illegal W1Free[0] == 2 (skipping 1) -> Error[kW] + Abort[kW] + LocalStop, WEnd == 0
+    // C. Illegal ExpertBlockCount[0].ready_epoch == epoch + 1 -> Error[kW] + Abort[kW] + LocalStop, WEnd == 0
     {
         WeightsTestEnv env{};
         env.init(1u, 6u, 1024u, 512u, 16u);
+        auto* ec = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, 0u);
+        CpuMemOps::store32(&ec->count, 1u);
+        CpuMemOps::store32(&ec->ready_epoch, env.cfg.epoch + 1u);
         std::vector<std::thread> threads;
         env.launch_workers(threads, 16u);
-        while (CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, 2u)) != 1u) {
-            std::this_thread::yield();
-        }
-        CpuMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_free, 0u), 2u);
         for (auto& t : threads) t.join();
 
         auto* err = error_slot_ptr(env.cfg.workspace_base, env.cfg.regions, PoolId::kW);
         CHECK(err->record.epoch == env.cfg.epoch);
         CHECK(err->record.code == static_cast<uint32_t>(ErrorCode::kGenerationError));
         CHECK(err->record.object_kind == static_cast<uint32_t>(ObjectKind::kWeightSlot));
-        CHECK(err->record.object_id == weight_slot_object_id(0u, 0u));
-        CHECK(err->record.expected == 1u);
-        CHECK(err->record.observed == 2u);
+        CHECK(err->record.expected == env.cfg.epoch);
+        CHECK(err->record.observed == env.cfg.epoch + 1u);
         CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.abort_slots,
                                            static_cast<uint32_t>(PoolId::kW))) == env.cfg.epoch);
         CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.local_stop, 0u)) == env.cfg.epoch);
         CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == 0u);
     }
 
-    // D. Wait timeout -> Error[kW] == kWaitTimeout
+    // D. Wait timeout (waiting on DEnd under bit 6 = 64) -> Error[kW] == kWaitTimeout
     {
         WeightsTestEnv env{};
         env.init(1u, 6u, 1024u, 512u, 4u);
+        env.cfg.reserved = 64u;
         env.cfg.timeout_cycles = 2'000'000ull;  // 2 ms in steady_clock ns
         std::vector<std::thread> threads;
         env.launch_workers(threads, 4u);
@@ -574,7 +609,7 @@ int test_abort_errors_and_timeout() {
 int main() {
     if (test_k32_sharding_and_nibble_lut() != 0) return 1;
     if (test_full_protocol_matrix() != 0) return 1;
-    if (test_delayed_wfree_and_independent_slots() != 0) return 1;
+    if (test_pacing_modes_half_core_and_wait_dend() != 0) return 1;
     if (test_empty_experts_lockstep() != 0) return 1;
     if (test_initial_priority_order() != 0) return 1;
     if (test_abort_errors_and_timeout() != 0) return 1;

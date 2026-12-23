@@ -193,6 +193,7 @@ struct WeightsPlan {
     RegionEntry w2_ready;
     RegionEntry w1_free;
     RegionEntry w2_free;
+    RegionEntry d_end;
     RegionEntry w_end;
     RegionEntry error_slots;
     RegionEntry abort_slots;
@@ -261,6 +262,7 @@ __aicore__ inline void load_weights_plan(const RunConfig& run, WeightsPlan& plan
     copy_region_scalar(run.regions.w2_ready, plan.w2_ready);
     copy_region_scalar(run.regions.w1_free, plan.w1_free);
     copy_region_scalar(run.regions.w2_free, plan.w2_free);
+    copy_region_scalar(run.regions.d_end, plan.d_end);
     copy_region_scalar(run.regions.w_end, plan.w_end);
     copy_region_scalar(run.regions.error_slots, plan.error_slots);
     copy_region_scalar(run.regions.abort_slots, plan.abort_slots);
@@ -298,6 +300,7 @@ __aicore__ inline void load_weights_plan_gm(__gm__ const RunConfig* run, Weights
     copy_gm_region(run->regions.w2_ready, plan.w2_ready);
     copy_gm_region(run->regions.w1_free, plan.w1_free);
     copy_gm_region(run->regions.w2_free, plan.w2_free);
+    copy_gm_region(run->regions.d_end, plan.d_end);
     copy_gm_region(run->regions.w_end, plan.w_end);
     copy_gm_region(run->regions.error_slots, plan.error_slots);
     copy_gm_region(run->regions.abort_slots, plan.abort_slots);

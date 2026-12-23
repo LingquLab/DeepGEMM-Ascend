@@ -385,9 +385,52 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_poll_all_ready(
     if (lane == 0u) out_ready[0] = (miss_mask == 0u) ? 1u : 0u;
 }
 
+// 1-warp SIMT parallel probe of up to kRowBatchBlocks (12) consecutive
+// (plan_ready[s], g_done[s]) signal pairs via uncached asc_ldcg.
+// Writes plan_ready[k] to out[k] and g_done[k] to out[16 + k].
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_ready(
+    __gm__ uint32_t* plan_ready_base,
+    __gm__ uint32_t* g_done_base,
+    uint32_t first_slot, uint32_t slots, uint32_t count,
+    __ubuf__ uint32_t* out) {
+    static_assert(kRowBatchBlocks <= 16u);
+    constexpr uint32_t kSigWords = static_cast<uint32_t>(kSignalStrideBytes / sizeof(uint32_t));
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t k = lane & 15u;
+    if (k < count) {
+        uint32_t s = first_slot + k;
+        if (s >= slots) s -= slots;
+        const uint64_t off = uint64_t{s} * kSigWords;
+        if (lane < 16u) {
+            out[k] = asc_ldcg(plan_ready_base + off);
+        } else {
+            out[16u + k] = asc_ldcg(g_done_base + off);
+        }
+    }
+}
+
+// 96-thread (3-warp) SIMT parallel load of up to kRowBatchBlocks (12)
+// BlockDesc structs (6 x uint32_t each) via uncached asc_ldcg, preserving
+// strict coherency with st_dev writes across slot wraparound.
+__simt_vf__ __aicore__ __launch_bounds__(96) inline void vf_load_block_descs(
+    __gm__ uint32_t* block_desc_base,
+    uint32_t first_slot, uint32_t slots, uint32_t count,
+    __ubuf__ uint32_t* out) {
+    static_assert(kRowBatchBlocks * 8u <= 96u && sizeof(BlockDesc) == 24u);
+    constexpr uint32_t kDescWords = static_cast<uint32_t>(kBlockDescStrideBytes / sizeof(uint32_t));
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t k = tid >> 3u;
+    const uint32_t field = tid & 7u;
+    if (k < count && field < 6u) {
+        uint32_t s = first_slot + k;
+        if (s >= slots) s -= slots;
+        out[k * 6u + field] = asc_ldcg(block_desc_base + uint64_t{s} * kDescWords + field);
+    }
+}
+
 // 192-thread (6-warp, 1 row/thread, zero register spill) SIMT VF for batch
 // route validation, URMA/MTE prefix-sum classification, and parallel 64-byte
-// TileXR WRITE WQE construction with pre-set ORDERED_COMPLETION flags.
+// TileXR WRITE WQE construction with optional ORDERED_COMPLETION on the last WQE.
 __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_send_batch_vf(
     __ubuf__ SimtBatchHeader* header,
     __ubuf__ const uint8_t* row_cache,

@@ -193,6 +193,9 @@ def run_phase(args, root):
     if mode.startswith("d7"):
         report["timeline"] = combine_timeline.collect(opts.log_dir, map(int, samples),
                                                        warmup, iterations)
+    elif mode == "full":
+        report["full_timeline"] = combine_timeline.collect_full(opts.log_dir, map(int, samples),
+                                                                warmup, iterations, aivs=aivs)
     return report
 
 
@@ -244,6 +247,8 @@ def summarize(paths):
         result[metric] = max(max(r[metric].values()) for r in reports)
     if a["mode"].startswith("d7"):
         result.update(combine_timeline.summarize(reports))
+    elif a["mode"] == "full" and all("full_timeline" in r for r in reports):
+        result.update(combine_timeline.summarize_full(reports))
     return result
 
 

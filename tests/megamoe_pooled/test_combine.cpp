@@ -132,6 +132,35 @@ struct IO {
     void begin_slot() {}
     void end_slot() {}
     void observed_ready(uint32_t peer) { last_ready = peer; }
+    BlockDesc cached_descs[c::kRowBatchBlocks]{};
+    uint32_t cached_desc_count = 0, fast_probe_calls = 0, fast_desc_calls = 0;
+    bool probe_ready_batch(uint32_t first_slot, uint32_t slots, uint32_t count,
+                           uint32_t* ready_vals, uint32_t* done_vals) {
+        if (!enable_simt_batch || !count || count > c::kRowBatchBlocks) return false;
+        ++fast_probe_calls;
+        for (uint32_t k = 0; k < count; ++k) {
+            uint32_t s = first_slot + k;
+            if (s >= slots) s -= slots;
+            ready_vals[k] = load_relaxed(run.regions.plan_ready, s);
+            done_vals[k] = load_relaxed(run.regions.g_done, s);
+        }
+        return true;
+    }
+    bool prepare_blocks_batch(uint32_t first_slot, uint32_t slots, uint32_t count) {
+        if (!enable_simt_batch || !count || count > c::kRowBatchBlocks) return false;
+        ++fast_desc_calls;
+        cached_desc_count = count;
+        for (uint32_t k = 0; k < count; ++k) {
+            uint32_t s = first_slot + k;
+            if (s >= slots) s -= slots;
+            cached_descs[k] = block(s);
+        }
+        return true;
+    }
+    BlockDesc block_cached(uint32_t k) const {
+        REQUIRE(k < cached_desc_count);
+        return cached_descs[k];
+    }
     BlockDesc block(uint32_t s) const { return *block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s); }
     void prepare_rows(uint32_t s, uint32_t begin, uint32_t end) {
         REQUIRE(begin < end && end <= kBlockM);
@@ -1926,9 +1955,10 @@ static void test_waits_and_failures() {
 }
 
 static void test_simt_batch_send() {
-    // 1. Full 8-rank multi-block mixed URMA/MTE + shared-expert replay with SIMT batch path enabled.
+    // 1. Full 8-rank multi-block mixed URMA/MTE + shared-expert replay with SIMT batch path enabled:
+    //    verify parallel batch probe and deferred MTE drain.
     {
-        World world(8, 32, 3, 1, 24, 6);
+        World world(8, 128, 3, 1, 32, 6);
         world.peer_mte = true;
         for (auto& rank : world.ranks)
             for (auto& io : rank->adapters) {
@@ -1937,15 +1967,37 @@ static void test_simt_batch_send() {
             }
         world.finish();
         world.verify();
-        uint32_t total_simt = 0, total_defer = 0;
+        uint32_t total_simt = 0, total_defer = 0, total_probes = 0, total_descs = 0;
         for (auto& rank : world.ranks)
             for (uint32_t i = 0; i < c::groups(6).send; ++i) {
-                total_simt += rank->adapters[i]->simt_batches;
-                total_defer += rank->adapters[i]->deferred_mte_flushes;
+                auto& io = *rank->adapters[i];
+                total_simt += io.simt_batches;
+                total_defer += io.deferred_mte_flushes;
+                total_probes += io.fast_probe_calls;
+                total_descs += io.fast_desc_calls;
             }
-        REQUIRE(total_simt > 0u && total_defer > 0u);
+        REQUIRE(total_simt > 0u && total_defer > 0u && total_probes > 0u && total_descs > 0u);
     }
-    // 2. Odd segments + ring-reuse window drain + backpressure fallback to scalar.
+    // 2. Ring-reuse window drain (slots < nblocks) with parallel batch probe wraparound.
+    {
+        World world(4, 160, 3, 0, 2, 4);
+        world.peer_mte = true;
+        for (auto& rank : world.ranks) {
+            REQUIRE(rank->blocks.size() > 2u);
+            for (auto& io : rank->adapters) {
+                io->enable_simt_batch = true;
+                io->queue_capacity = 256;
+            }
+        }
+        world.finish();
+        world.verify();
+        uint32_t total_probes = 0;
+        for (auto& rank : world.ranks)
+            for (uint32_t i = 0; i < c::groups(4).send; ++i)
+                total_probes += rank->adapters[i]->fast_probe_calls;
+        REQUIRE(total_probes > 0u);
+    }
+    // 3. Backpressure fallback to scalar under small queue capacity.
     {
         World world(4, 160, 3, 0, 4, 4);
         world.peer_mte = true;
@@ -1962,15 +2014,15 @@ static void test_simt_batch_send() {
                 fallbacks += rank->adapters[i]->simt_fallbacks;
         REQUIRE(fallbacks > 0u);
     }
-    // 3. Invalid route inside a multi-block batch must cleanly fall back to scalar
+    // 4. Invalid route inside a multi-block batch must cleanly fall back to scalar
     //    and publish exact kInvalidParamOrRoute without corrupting completion state.
     {
-        World world(4, 160, 3, 0, 16, 4);
+        World world(8, 160, 3, 0, 32, 4);
         auto& r = *world.ranks[0];
         for (auto& io : r.adapters) { io->enable_simt_batch = true; io->queue_capacity = 256; }
-        REQUIRE(r.blocks.size() >= 3u && !r.blocks[2].empty());
+        REQUIRE(r.blocks.size() >= 4u && !r.blocks[2].empty());
         r.blocks[2][0].return_id = 999999u;
-        for (uint32_t step = 0; step < 60; ++step) world.progress();
+        for (uint32_t step = 0; step < 80; ++step) world.progress();
         REQUIRE(r.adapters[0]->stopped());
         REQUIRE(error_slot_ptr(r.run.workspace_base, r.run.regions, PoolId::kC)->record.code ==
                 static_cast<uint32_t>(ErrorCode::kInvalidParamOrRoute));

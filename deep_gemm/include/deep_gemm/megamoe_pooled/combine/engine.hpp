@@ -265,28 +265,37 @@ struct Engine {
         return !d_ended || total_blocks > io.run.shape.num_block_slots || total_blocks > kPendingBlocks;
     }
 
-    // In-order batch probe: amortize acquire_barrier() and prepare_rows() MTE2
-    // fence across up to kRowBatchBlocks consecutive ready blocks that fit in
-    // the UB row cache (e.g., 12 x 320 B = 3840 B <= 3968 B on EP32 8-Send).
+    // In-order batch probe: amortize acquire_barrier(), parallel SIMT signal +
+    // BlockDesc reads, and prepare_rows() MTE2 fence across up to
+    // kRowBatchBlocks consecutive ready blocks that fit in the UB row cache
+    // (e.g., 12 x 320 B = 3840 B <= 3968 B on EP32 8-Send).
     __aicore__ uint32_t probe_batch(uint32_t slots, uint32_t limit, uint32_t max_blocks,
                                     PreparedBlock* out) {
         const auto& shape = io.run.shape;
+        if (next_block >= limit) return 0;
         if (max_blocks > kRowBatchBlocks) max_blocks = kRowBatchBlocks;
         if (max_blocks > slots) max_blocks = slots;
+        if (limit != kNone && limit - next_block < max_blocks) max_blocks = limit - next_block;
+        if (!max_blocks) return 0;
+
+        const uint32_t first_slot = block_slot(next_block, slots);
+        uint32_t ready_vals[kRowBatchBlocks]{};
+        uint32_t done_vals[kRowBatchBlocks]{};
+        const bool fast_ready = io.probe_ready_batch(first_slot, slots, max_blocks, ready_vals, done_vals);
+
         uint32_t ready_slots[kRowBatchBlocks]{};
         uint32_t ready_count = 0;
         for (uint32_t k = 0; k < max_blocks; ++k) {
             const uint32_t b = next_block + k;
-            if (b >= limit) break;
             const uint32_t s = block_slot(b, slots);
             const uint32_t wanted = block_gen(b, slots);
-            const uint32_t ready = io.load_relaxed(io.run.regions.plan_ready, s);
+            const uint32_t ready = fast_ready ? ready_vals[k] : io.load_relaxed(io.run.regions.plan_ready, s);
             if (ready < wanted) break;
             if (ready != wanted) {
                 fail(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, s, wanted, ready);
                 return 0;
             }
-            const uint32_t done = io.load_relaxed(io.run.regions.g_done, s);
+            const uint32_t done = fast_ready ? done_vals[k] : io.load_relaxed(io.run.regions.g_done, s);
             if (done > ready) {
                 fail(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, s, ready, done);
                 return 0;
@@ -296,11 +305,12 @@ struct Engine {
         }
         if (!ready_count) return 0;
         io.acquire_barrier();
+        const bool fast_descs = io.prepare_blocks_batch(first_slot, slots, ready_count);
         uint32_t count = 0, ub_used = 0;
         for (uint32_t k = 0; k < ready_count; ++k) {
             const uint32_t b = next_block + k;
             const uint32_t s = ready_slots[k];
-            const auto block = io.block(s);
+            const auto block = fast_descs ? io.block_cached(k) : io.block(s);
             if (b >= kNone || block.epoch != io.run.epoch || block.b != b || block.kind > 1u ||
                 !block.valid || block.valid > kBlockM ||
                 (block.kind == 0u ? block.expert >= shape.local_experts() :

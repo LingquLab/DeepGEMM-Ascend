@@ -15,7 +15,7 @@ inline constexpr uint32_t kPendingBlocks = 64u;
 inline constexpr uint32_t kLookahead = 4u;
 inline constexpr uint32_t kPollEveryBlocks = 4u;
 inline constexpr uint32_t kFirstWqeBatch = 8u;
-inline constexpr uint32_t kNotifyBurst = 4u;
+inline constexpr uint32_t kNotifyBurst = 16u;
 enum class DrainReason { window, wait, pressure, abort, tail };
 enum class StopSite { step, segment, ack, free_slot, notify, reduce, finish };
 
@@ -926,6 +926,21 @@ struct Engine {
             if (io.stopped(StopSite::reduce)) return;
             io.private_store(p.reduce_done + reduce_id, io.run.epoch);
             reduced = true;
+            // S1..S7 may enter Reduce right after posting Ready doorbells before
+            // retiring the Ready CQE. Retire Ready and publish NotifyDone right
+            // after Reduce completes so S0 does not wait an extra step + full
+            // PeerAbort scan before publishing CEnd on the slowest rank.
+            if (id > 0u && id < g.send && ready_posted && !notified) {
+                if (!io.drained()) io.service();
+                if (io.transport_error()) {
+                    fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
+                    return;
+                }
+                if (io.drained()) {
+                    io.private_store(p.notify_done + id, io.run.epoch);
+                    notified = true;
+                }
+            }
         }
     }
 

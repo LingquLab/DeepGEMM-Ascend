@@ -12,7 +12,8 @@
 // Run (one process per rank):
 //   ./dispatch_multirank_host <dispatch_snapshot.o> <master_ip> <master_port> <world_size> <rank> <local_dev> \
 //     [N_D=8] [T_max=256] [--backend mte|urma] [--intra-node mte|urma|auto] [--urma-min-bs 512] \
-//     [--tilexr-prefix <dir>] [--tilexr-domain 40] [--batch-metadata 0|1] [--clock-align 0|1] [--clock-align-lead-us 50000]
+//     [--tilexr-prefix <dir>] [--tilexr-domain 40] [--batch-metadata 0|1] [--split32 0|1] \
+//     [--send-order flat|out_fm_first|in_first] [--rank-cq 0|1] [--clock-align 0|1] [--clock-align-lead-us 50000]
 
 #include <arpa/inet.h>
 #include <dlfcn.h>
@@ -404,13 +405,17 @@ struct TileXRDomainState {
     std::vector<uint64_t> peer_sym;         // UBMEM pointers (args->peers[p] + 4 MiB)
     std::vector<uint64_t> peer_urma_base;   // URMA remote_base per peer (remote.addr + 4 MiB)
     std::vector<uint32_t> peer_qp;
-    void* d_net_peer_cache = nullptr;       // [N_D, kMaxRanks] DispatchTileXRPeerCacheEntry
-    void* d_mesh_peer_cache = nullptr;      // [kMaxRanks] DispatchTileXRPeerCacheEntry
-    void* d_txr_channels = nullptr;         // [world] DispatchTileXRChannel
+    std::vector<uint32_t> split32_sq_qp;       // [31] physical QP index per Split32 SQ slot
+    std::vector<uint32_t> split32_sq_rep_peer; // [31] representative peer_rank for bind()
+    std::vector<uint64_t> split32_sq_rem_base; // [31] representative remote_reg_base
+    std::vector<uint32_t> split32_sq_is_fm;    // [31] 1 for FullMesh SQ, 0 for CLOS SQ
+    void* d_net_peer_cache = nullptr;          // [N_D or 31, kMaxRanks] DispatchTileXRPeerCacheEntry
+    void* d_mesh_peer_cache = nullptr;         // [kMaxRanks] DispatchTileXRPeerCacheEntry
+    void* d_txr_channels = nullptr;            // [world or 31] DispatchTileXRChannel
 
     bool init(
         const std::string& prefix, int domain_id, uint32_t world, uint32_t rank, uint32_t N_D,
-        uint64_t sym_bytes, bool intra_node_urma
+        uint64_t sym_bytes, bool intra_node_urma, bool split32_mode = false
     ) {
         constexpr uint64_t kPayloadOff = 4ull * 1024ull * 1024ull;
         constexpr uint32_t kNumSharedQps = 32u;
@@ -573,6 +578,92 @@ struct TileXRDomainState {
             return true;
         };
 
+        if (split32_mode) {
+            // Split32 16TX+16RX 16+8+7 SQ table (31 SQs indexed by w*2 + s):
+            //   w=0..7  : s=0 intra-cab 6-port (world+0..7),  s=1 inter-cab 6-port (world+8..15)
+            //   w=8..11 : s=0 intra-cab 2-port (world+24..27), s=1 FullMesh 0..3
+            //   w=12..14: s=0 inter-cab 2-port (world+28..30), s=1 FullMesh 4..6
+            //   w=15    : s=0 inter-cab 2-port (world+31)
+            if (world != kSplit32Ranks || N_D != kSplit32PoolSize || !intra_node_urma) {
+                std::fprintf(stderr, "[rank %u] Split32 requires world=64, N_D=32, --intra-node urma\n", rank);
+                return false;
+            }
+            std::vector<DispatchTileXRPeerCacheEntry> h_sq_cache(
+                static_cast<size_t>(kSplit32NumSqs) * kSplit32Ranks, DispatchTileXRPeerCacheEntry{});
+            std::vector<DispatchTileXRChannel> h_sq_ch(kSplit32NumSqs, DispatchTileXRChannel{});
+            split32_sq_qp.assign(kSplit32NumSqs, 0u);
+            split32_sq_rep_peer.assign(kSplit32NumSqs, 0u);
+            split32_sq_rem_base.assign(kSplit32NumSqs, 0ull);
+            split32_sq_is_fm.assign(kSplit32NumSqs, 0u);
+            peer_urma_base.assign(world, 0ull);
+
+            const uint32_t rep_clos_peer = (rank + 8u) % world;
+            for (uint32_t idx = 0u; idx < kSplit32NumSqs; ++idx) {
+                const uint32_t w = idx / kSplit32MaxSqsPerTx;
+                const uint32_t s = idx % kSplit32MaxSqsPerTx;
+                const bool is_fm = (w >= 8u && s == 1u);
+                split32_sq_is_fm[idx] = is_fm ? 1u : 0u;
+                auto* cache_row = h_sq_cache.data() + static_cast<size_t>(idx) * kSplit32Ranks;
+                if (is_fm) {
+                    const uint32_t fm_lane = w - 8u;
+                    const uint32_t fm_peer = (rank & ~7u) | (((rank & 7u) + 1u + fm_lane) & 7u);
+                    const uint32_t fm_qp = fm_peer & 7u;
+                    const auto& rm = local_table[static_cast<size_t>(fm_peer) * 8u + fm_qp];
+                    if (!fill_cache_entry(rm, cache_row[fm_peer], 0u)) {
+                        std::fprintf(stderr, "[rank %u] Missing Split32 FullMesh resource for peer %u\n", rank, fm_peer);
+                        return false;
+                    }
+                    peer_urma_base[fm_peer] = rm.addr + kPayloadOff;
+                    split32_sq_qp[idx] = fm_qp;
+                    split32_sq_rep_peer[idx] = fm_peer;
+                    split32_sq_rem_base[idx] = rm.addr + kPayloadOff;
+                    h_sq_ch[idx].info = mesh_info;
+                    h_sq_ch[idx].remote_base = rm.addr + kPayloadOff;
+                    h_sq_ch[idx].bytes = sym_bytes;
+                    h_sq_ch[idx].peer = fm_peer;
+                    h_sq_ch[idx].qp = fm_qp;
+                } else {
+                    uint32_t qp_slot = 0u;
+                    if (w < 8u) qp_slot = (s == 0u) ? w : (8u + w);
+                    else qp_slot = 24u + (w - 8u);
+                    const uint32_t qp = world + qp_slot;
+                    for (uint32_t peer = 0u; peer < world; ++peer) {
+                        if (peer == rank || same_node_8p(rank, peer)) continue;
+                        const auto& rm = remote_table[static_cast<size_t>(peer) * info.count + qp];
+                        if (!fill_cache_entry(rm, cache_row[peer], 0u)) {
+                            std::fprintf(stderr, "[rank %u] Missing Split32 CLOS resource peer=%u qp_slot=%u\n",
+                                         rank, peer, qp_slot);
+                            return false;
+                        }
+                        peer_urma_base[peer] = rm.addr + kPayloadOff;
+                    }
+                    split32_sq_qp[idx] = qp;
+                    split32_sq_rep_peer[idx] = rep_clos_peer;
+                    split32_sq_rem_base[idx] = peer_urma_base[rep_clos_peer];
+                    h_sq_ch[idx].info = udma_info;
+                    h_sq_ch[idx].remote_base = peer_urma_base[rep_clos_peer];
+                    h_sq_ch[idx].bytes = sym_bytes;
+                    h_sq_ch[idx].peer = rep_clos_peer;
+                    h_sq_ch[idx].qp = qp;
+                }
+                h_sq_ch[idx].magic = kDispatchTileXRFastMagic;
+            }
+            const size_t sq_cache_bytes = h_sq_cache.size() * sizeof(DispatchTileXRPeerCacheEntry);
+            ACL_CHECK(aclrtMalloc(&d_net_peer_cache, sq_cache_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+            ACL_CHECK(aclrtMemcpy(d_net_peer_cache, sq_cache_bytes, h_sq_cache.data(), sq_cache_bytes,
+                                  ACL_MEMCPY_HOST_TO_DEVICE));
+            for (uint32_t idx = 0u; idx < kSplit32NumSqs; ++idx) {
+                h_sq_ch[idx].peer_cache = reinterpret_cast<uint64_t>(d_net_peer_cache) +
+                                          static_cast<uint64_t>(idx) * kSplit32Ranks *
+                                              sizeof(DispatchTileXRPeerCacheEntry);
+            }
+            const size_t txr_ch_bytes = h_sq_ch.size() * sizeof(DispatchTileXRChannel);
+            ACL_CHECK(aclrtMalloc(&d_txr_channels, txr_ch_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+            ACL_CHECK(aclrtMemcpy(d_txr_channels, txr_ch_bytes, h_sq_ch.data(), txr_ch_bytes,
+                                  ACL_MEMCPY_HOST_TO_DEVICE));
+            return true;
+        }
+
         std::vector<DispatchTileXRPeerCacheEntry> h_net_cache(static_cast<size_t>(N_D) * kMaxRanks,
                                                               DispatchTileXRPeerCacheEntry{});
         std::vector<DispatchTileXRPeerCacheEntry> h_mesh_cache(kMaxRanks, DispatchTileXRPeerCacheEntry{});
@@ -679,6 +770,9 @@ int main(int argc, char** argv) {
     uint32_t Tmax = 256u;
     bool use_urma_backend = false;
     bool use_batch_meta = world > 1u && world <= kArrivalRanks;
+    int split32_arg = -1;  // -1 = auto (enabled when world==64 && N_D==32 && urma-fullmesh)
+    SendOrderMode send_order = SendOrderMode::kHalf16OutFmFirst;
+    bool enable_rank_cq = true;
     IntraNodePolicy policy;
     using Mode = IntraNodePolicy::Mode;
     bool threshold_set = false;
@@ -732,6 +826,22 @@ int main(int argc, char** argv) {
             tilexr_domain = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--batch-metadata") == 0 && i + 1 < argc) {
             use_batch_meta = std::atoi(argv[++i]) != 0;
+        } else if (std::strcmp(argv[i], "--split32") == 0 && i + 1 < argc) {
+            split32_arg = std::atoi(argv[++i]) != 0 ? 1 : 0;
+        } else if (std::strcmp(argv[i], "--send-order") == 0 && i + 1 < argc) {
+            const char* so = argv[++i];
+            if (std::strcmp(so, "flat") == 0) {
+                send_order = SendOrderMode::kFlat;
+            } else if (std::strcmp(so, "out_fm_first") == 0) {
+                send_order = SendOrderMode::kHalf16OutFmFirst;
+            } else if (std::strcmp(so, "in_first") == 0) {
+                send_order = SendOrderMode::kHalf16InFirst;
+            } else {
+                std::fprintf(stderr, "Unknown --send-order '%s' (expected flat|out_fm_first|in_first)\n", so);
+                return 1;
+            }
+        } else if (std::strcmp(argv[i], "--rank-cq") == 0 && i + 1 < argc) {
+            enable_rank_cq = std::atoi(argv[++i]) != 0;
         } else if (std::strcmp(argv[i], "--clock-align") == 0 && i + 1 < argc) {
             enable_clock_align = (std::atoi(argv[++i]) != 0) && (world > 1u);
         } else if (std::strcmp(argv[i], "--clock-align-lead-us") == 0 && i + 1 < argc) {
@@ -758,6 +868,14 @@ int main(int argc, char** argv) {
         return 1;
     }
     const bool intra_node_urma = policy.fullmesh(Tmax);
+    const bool use_split32 = (split32_arg >= 0)
+                                 ? (split32_arg != 0)
+                                 : (use_urma_backend && intra_node_urma && world == kSplit32Ranks &&
+                                    N_D == kSplit32PoolSize);
+    if (use_split32 && (!use_urma_backend || !intra_node_urma || world != kSplit32Ranks || N_D != kSplit32PoolSize)) {
+        std::fprintf(stderr, "--split32 1 requires world=64, N_D=32, --backend urma --intra-node urma\n");
+        return 1;
+    }
     const bool run_verify = (phase == "all" || phase == "trace");
     const bool run_bench = (phase == "all" || phase == "msprof");
     const bool run_trace = (phase == "all" || phase == "trace");
@@ -789,9 +907,11 @@ int main(int argc, char** argv) {
     TcpCoord coord;
     coord.init(master_ip, master_port, world, rank);
     // Catch inconsistent launch options before any rank creates its communication domain.
-    const std::array<uint32_t, 10> options{
+    const std::array<uint32_t, 13> options{
         use_urma_backend, static_cast<uint32_t>(policy.mode), policy.urma_min_bs, Tmax, N_D,
-        run_bench, run_trace, bench_warmup, bench_iters, static_cast<uint32_t>(t_list.size())};
+        run_bench, run_trace, bench_warmup, bench_iters, static_cast<uint32_t>(use_split32),
+        static_cast<uint32_t>(send_order), static_cast<uint32_t>(enable_rank_cq),
+        static_cast<uint32_t>(t_list.size())};
     auto root_options = options;
     coord.bcast(root_options.data(), sizeof(root_options));
     auto root_schedule = t_list;
@@ -840,13 +960,19 @@ int main(int argc, char** argv) {
     run.shape.num_block_slots = B;
     run.pool_map = make_pool_map(1u, N_D, 1u, 1u, 1u);
 
-    PoolPrivateSizes priv = recommended_dispatch_private_sizes(run.shape, false);
+    PoolPrivateSizes priv = recommended_dispatch_private_sizes(
+        run.shape, false, 0u, 0u, 0u, kDefaultPayloadBatchRows, 0u, kMaxAIVCores, use_split32);
     if (!build_region_table(run.shape, priv, run.regions)) {
         std::fprintf(stderr, "[rank %u] build_region_table failed\n", rank);
         return 1;
     }
 
-    if (use_batch_meta) run.flags |= kFlagBatchMetadata;
+    if (use_split32) {
+        run.flags |= kFlagSplit32Core16Tx16Rx | encode_send_order_flags(send_order);
+        if (!enable_rank_cq) run.flags |= kFlagDisableRankCqSync;
+    } else if (use_batch_meta) {
+        run.flags |= kFlagBatchMetadata;
+    }
 
     const auto align128 = [](uint64_t v) -> uint64_t {
         return (v + kRegionAlignBytes - 1u) & ~(kRegionAlignBytes - 1u);
@@ -866,13 +992,14 @@ int main(int argc, char** argv) {
     std::vector<uint64_t> peer_sym;
     TileXRDomainState txr{};
     if (use_urma_backend) {
-        if (!txr.init(tilexr_prefix, tilexr_domain, world, rank, N_D, sym_total_bytes, intra_node_urma)) {
+        if (!txr.init(tilexr_prefix, tilexr_domain, world, rank, N_D, sym_total_bytes, intra_node_urma, use_split32)) {
             coord.close_all();
             return 1;
         }
         d_sym = txr.d_sym;
         peer_sym = txr.peer_sym;
-        run.flags |= kFlagTileXRFastWqe | kFlagUrmaPeerMemMeta;
+        run.flags |= kFlagTileXRFastWqe;
+        if (!use_split32) run.flags |= kFlagUrmaPeerMemMeta;
     } else {
         ACL_CHECK(aclrtMalloc(&d_sym, static_cast<size_t>(sym_total_bytes), ACL_MEM_MALLOC_HUGE_FIRST));
         owns_d_sym_alloc = true;
@@ -884,60 +1011,111 @@ int main(int argc, char** argv) {
     void* d_sf = static_cast<uint8_t*>(d_sym) + sf_off;
     void* d_mailboxes = static_cast<uint8_t*>(d_sym) + mbox_off;
 
-    // Build CommChannelDesc table: kDispatchInput (kD) + kAbortControl (kD) + kAbortControl (kC)
+    // Build CommChannelDesc table:
+    //   - Split32: 31 indexed SQ channels at [0..30] (w*2 + s) + kAbortControl (kD & kC)
+    //   - Legacy:  kDispatchInput (kD) + kAbortControl (kD) + kAbortControl (kC) per peer
     std::vector<CommChannelDesc> channels;
-    channels.reserve(3u * (world - 1u));
-    for (uint32_t peer = 0u; peer < world; ++peer) {
-        if (peer == rank) continue;
-        const bool same_node = (peer / 8u == rank / 8u);
-        const bool peer_uses_urma = use_urma_backend && (!same_node || intra_node_urma);
-        const uint32_t w = peer % N_D;
-
-        CommChannelDesc d{};
-        d.owner_pool = static_cast<uint32_t>(PoolId::kD);
-        d.direction = static_cast<uint32_t>(CommDirection::kDispatchInput);
-        d.peer_rank = peer;
-        d.owner_worker_id = w;
-        d.remote_reg_bytes = sym_total_bytes;
-        d.remote_active_offset = run.regions.d_recv_inbox.offset;
-        d.remote_active_bytes = run.regions.d_recv_inbox.bytes;
-        d.explicit_payload_base = 1u;
-        if (peer_uses_urma) {
+    if (use_split32) {
+        channels.reserve(kSplit32NumSqs + 2u * (world - 1u));
+        for (uint32_t idx = 0u; idx < kSplit32NumSqs; ++idx) {
+            CommChannelDesc d{};
+            d.owner_pool = static_cast<uint32_t>(PoolId::kD);
             d.backend = static_cast<uint32_t>(CommBackend::kTileXrUrma);
+            d.direction = static_cast<uint32_t>(CommDirection::kDispatchInput);
+            d.peer_rank = txr.split32_sq_rep_peer[idx];
+            d.owner_worker_id = idx / kSplit32MaxSqsPerTx;
             d.device_id = 0u;
-            d.domain_id = same_node ? 1u : 0u;
-            d.physical_sq_id = txr.peer_qp[peer];
+            d.domain_id = txr.split32_sq_is_fm[idx] ? 1u : 0u;
+            d.physical_sq_id = txr.split32_sq_qp[idx];
             d.physical_cq_id = d.physical_sq_id;
-            d.queue_depth = 0xffffffffu;  // Auto-match TileXR hardware SQ depth in DispatchQueue::bind()
+            d.queue_depth = 0xffffffffu;
             d.channel_handle =
-                reinterpret_cast<uint64_t>(static_cast<DispatchTileXRChannel*>(txr.d_txr_channels) + peer);
+                reinterpret_cast<uint64_t>(static_cast<DispatchTileXRChannel*>(txr.d_txr_channels) + idx);
             d.local_reg_base = reinterpret_cast<uint64_t>(d_sym);
             d.local_reg_bytes = sym_total_bytes;
             d.local_src_offset = 0u;
             d.local_src_bytes = sym_total_bytes;
-            d.remote_reg_base = txr.peer_urma_base[peer];
-        } else {
-            d = mte_dispatch_input(d, peer_sym[peer]);
+            d.remote_reg_base = txr.split32_sq_rem_base[idx];
+            d.remote_reg_bytes = sym_total_bytes;
+            d.remote_active_offset = run.regions.d_recv_inbox.offset;
+            d.remote_active_bytes = run.regions.d_recv_inbox.bytes;
+            d.explicit_payload_base = 1u;
+            channels.push_back(d);
         }
-        channels.push_back(d);
+        for (uint32_t peer = 0u; peer < world; ++peer) {
+            if (peer == rank) continue;
+            CommChannelDesc ad{};
+            ad.owner_pool = static_cast<uint32_t>(PoolId::kD);
+            ad.backend = static_cast<uint32_t>(CommBackend::kMte);
+            ad.direction = static_cast<uint32_t>(CommDirection::kAbortControl);
+            ad.peer_rank = peer;
+            ad.owner_worker_id = peer % kSplit32TxWorkers;
+            ad.remote_reg_base = peer_sym[peer];
+            ad.remote_reg_bytes = sym_total_bytes;
+            ad.remote_ctrl_offset = run.regions.peer_abort.offset;
+            ad.remote_ctrl_bytes = run.regions.peer_abort.bytes;
+            ad.explicit_payload_base = 1u;
+            channels.push_back(ad);
 
-        CommChannelDesc ad{};
-        ad.owner_pool = static_cast<uint32_t>(PoolId::kD);
-        ad.backend = static_cast<uint32_t>(CommBackend::kMte);
-        ad.direction = static_cast<uint32_t>(CommDirection::kAbortControl);
-        ad.peer_rank = peer;
-        ad.owner_worker_id = w;
-        ad.remote_reg_base = peer_sym[peer];
-        ad.remote_reg_bytes = sym_total_bytes;
-        ad.remote_ctrl_offset = run.regions.peer_abort.offset;
-        ad.remote_ctrl_bytes = run.regions.peer_abort.bytes;
-        ad.explicit_payload_base = 1u;
-        channels.push_back(ad);
+            CommChannelDesc ac = ad;
+            ac.owner_pool = static_cast<uint32_t>(PoolId::kC);
+            ac.owner_worker_id = 0u;
+            channels.push_back(ac);
+        }
+    } else {
+        channels.reserve(3u * (world - 1u));
+        for (uint32_t peer = 0u; peer < world; ++peer) {
+            if (peer == rank) continue;
+            const bool same_node = (peer / 8u == rank / 8u);
+            const bool peer_uses_urma = use_urma_backend && (!same_node || intra_node_urma);
+            const uint32_t w = peer % N_D;
 
-        CommChannelDesc ac = ad;
-        ac.owner_pool = static_cast<uint32_t>(PoolId::kC);
-        ac.owner_worker_id = 0u;
-        channels.push_back(ac);
+            CommChannelDesc d{};
+            d.owner_pool = static_cast<uint32_t>(PoolId::kD);
+            d.direction = static_cast<uint32_t>(CommDirection::kDispatchInput);
+            d.peer_rank = peer;
+            d.owner_worker_id = w;
+            d.remote_reg_bytes = sym_total_bytes;
+            d.remote_active_offset = run.regions.d_recv_inbox.offset;
+            d.remote_active_bytes = run.regions.d_recv_inbox.bytes;
+            d.explicit_payload_base = 1u;
+            if (peer_uses_urma) {
+                d.backend = static_cast<uint32_t>(CommBackend::kTileXrUrma);
+                d.device_id = 0u;
+                d.domain_id = same_node ? 1u : 0u;
+                d.physical_sq_id = txr.peer_qp[peer];
+                d.physical_cq_id = d.physical_sq_id;
+                d.queue_depth = 0xffffffffu;  // Auto-match TileXR hardware SQ depth in DispatchQueue::bind()
+                d.channel_handle =
+                    reinterpret_cast<uint64_t>(static_cast<DispatchTileXRChannel*>(txr.d_txr_channels) + peer);
+                d.local_reg_base = reinterpret_cast<uint64_t>(d_sym);
+                d.local_reg_bytes = sym_total_bytes;
+                d.local_src_offset = 0u;
+                d.local_src_bytes = sym_total_bytes;
+                d.remote_reg_base = txr.peer_urma_base[peer];
+            } else {
+                d = mte_dispatch_input(d, peer_sym[peer]);
+            }
+            channels.push_back(d);
+
+            CommChannelDesc ad{};
+            ad.owner_pool = static_cast<uint32_t>(PoolId::kD);
+            ad.backend = static_cast<uint32_t>(CommBackend::kMte);
+            ad.direction = static_cast<uint32_t>(CommDirection::kAbortControl);
+            ad.peer_rank = peer;
+            ad.owner_worker_id = w;
+            ad.remote_reg_base = peer_sym[peer];
+            ad.remote_reg_bytes = sym_total_bytes;
+            ad.remote_ctrl_offset = run.regions.peer_abort.offset;
+            ad.remote_ctrl_bytes = run.regions.peer_abort.bytes;
+            ad.explicit_payload_base = 1u;
+            channels.push_back(ad);
+
+            CommChannelDesc ac = ad;
+            ac.owner_pool = static_cast<uint32_t>(PoolId::kC);
+            ac.owner_worker_id = 0u;
+            channels.push_back(ac);
+        }
     }
 
     // Keep immutable tables on device. Selecting a mode only changes RunConfig's pointer.
@@ -1140,11 +1318,20 @@ int main(int argc, char** argv) {
 
     auto select_channels = [&](uint32_t scheduled_bs, uint32_t local_tokens) {
         const bool fullmesh = policy.fullmesh(scheduled_bs);
-        const bool use_hybrid_table = d_hybrid != nullptr && !fullmesh;
+        const bool use_hybrid_table = !use_split32 && d_hybrid != nullptr && !fullmesh;
         run.shape.num_tokens = local_tokens;
         run.comm_channels_ptr = reinterpret_cast<uint64_t>((use_hybrid_table ? hybrid : channels).data());
         validate_dispatch_config(run, /*require_comm_table=*/world > 1u);
         run.comm_channels_ptr = reinterpret_cast<uint64_t>(use_hybrid_table ? d_hybrid : d_ch);
+        if (use_split32) {
+            if (send_order == SendOrderMode::kHalf16OutFmFirst) {
+                return enable_rank_cq ? "split32-out-fm-first-rankcq" : "split32-out-fm-first-perqp";
+            }
+            if (send_order == SendOrderMode::kHalf16InFirst) {
+                return enable_rank_cq ? "split32-in-first-rankcq" : "split32-in-first-perqp";
+            }
+            return "split32-flat";
+        }
         return !use_urma_backend ? "mte-write" : (fullmesh ? "urma-fullmesh" : "urma+mte-intra");
     };
 
@@ -1259,9 +1446,8 @@ int main(int argc, char** argv) {
                                           static_cast<uint64_t>(s) * kBlockM * kH,
                                       static_cast<size_t>(bd.valid) * kH, ACL_MEMCPY_DEVICE_TO_HOST));
                 if (bd.kind == static_cast<uint32_t>(BlockKind::kShared)) {
-                    for (size_t i = 0; i < static_cast<size_t>(bd.valid) * kH; i += 64) {
-                        if (h_x1[i] != 0xA5u) { ++local_err; break; }
-                    }
+                    // ShareGMM1 data prep is no longer performed by Dispatch.
+                    ++local_err;
                 } else {
                     ACL_CHECK(aclrtMemcpy(h_sf1.data(), static_cast<size_t>(bd.valid) * sf_row_b,
                                           static_cast<uint8_t*>(d_ws) + run.regions.sf1.offset +

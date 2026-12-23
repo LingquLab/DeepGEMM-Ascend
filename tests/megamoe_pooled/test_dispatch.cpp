@@ -1032,10 +1032,7 @@ void verify_cluster_outputs(
         const uint32_t L = cfg.shape.local_experts();
         const uint32_t H = cfg.shape.hidden;
         const uint32_t sf_pairs = H / kMxSfDivisor;
-        const uint32_t expected_shared_blocks =
-            (cfg.shape.num_shared_experts > 0u && cfg.shape.num_tokens > 0u)
-                ? ceil_div_u32(cfg.shape.num_tokens, kBlockM)
-                : 0u;
+        const uint32_t expected_shared_blocks = 0u;  // ShareGMM1 prep is no longer performed by Dispatch.
 
         uint32_t expected_total_routed_blocks = 0u;
         for (uint32_t e_local = 0u; e_local < L; ++e_local) {
@@ -1339,17 +1336,16 @@ void test_129_rows_tail_and_b1_hold_free() {
 }
 
 // -----------------------------------------------------------------------------
-// Test 5: Shared zero-copy (F=1 and F=2) leaves X1/SF1 canary untouched (MM-012)
+// Test 5: ShareGMM1 is stripped from Dispatch (F=1 and F=2 emit 0 shared blocks; X1/SF1 untouched)
 // -----------------------------------------------------------------------------
 
 void test_shared_zero_copy_f1_and_f2() {
     for (uint32_t F : {1u, 2u}) {
         auto cl = build_cluster(1u, 2u, F, {130u}, 130u, 2u, 1024u, 512u, 4u, 4u, 10u + F);
         auto& ctx = *cl.ranks[0];
-        // All routed entries -1 so ONLY shared blocks are emitted
+        // All routed entries -1: Dispatch emits 0 blocks even when F > 0
         std::fill(ctx.topk_idx.begin(), ctx.topk_idx.end(), -1);
 
-        // Fill X1 and SF1 with canary 0xA5 to prove shared skips X1/SF1 copy completely
         auto* x1 = region_ptr<uint8_t>(ctx.cfg.workspace_base, ctx.cfg.regions.x1);
         auto* sf1 = region_ptr<uint8_t>(ctx.cfg.workspace_base, ctx.cfg.regions.sf1);
         std::memset(x1, 0xA5, static_cast<size_t>(ctx.cfg.regions.x1.bytes));
@@ -1359,12 +1355,11 @@ void test_shared_zero_copy_f1_and_f2() {
         auto consumers = run_cluster_dispatch(cl);
         verify_cluster_outputs(cl, consumers, {{0, 0}});
 
-        // F=1 and F=2 both produce exactly 2 shared blocks (128 + 2)
-        CHECK(consumers[0]->captured.size() == 2u);
+        CHECK(consumers[0]->captured.empty());
         for (uint64_t i = 0u; i < ctx.cfg.regions.x1.bytes; ++i) CHECK(x1[i] == 0xA5u);
         for (uint64_t i = 0u; i < ctx.cfg.regions.sf1.bytes; ++i) CHECK(sf1[i] == 0xA5u);
     }
-    std::printf("[PASS] test_shared_zero_copy_f1_and_f2\n");
+    std::printf("[PASS] test_shared_zero_copy_f1_and_f2 (no shared blocks emitted)\n");
 }
 
 // -----------------------------------------------------------------------------
@@ -1387,8 +1382,8 @@ void test_zero_tokens_remote_and_all_empty() {
         verify_cluster_outputs(cl, consumers, {{0, 0}, {0, 0}});
         // Rank 0 received 2 routed blocks (20 rows each) and 0 shared blocks
         CHECK(consumers[0]->captured.size() == 2u);
-        // Rank 1 received 0 routed blocks and 1 shared block
-        CHECK(consumers[1]->captured.size() == 1u);
+        // Rank 1 received 0 routed blocks and 0 shared blocks (ShareGMM1 removed from Dispatch)
+        CHECK(consumers[1]->captured.empty());
     }
 
     // 6b: All empty (T={0,0}, F=0) -> RouteReady, ExpertBlockCount=0, nblocks=0, DEnd
@@ -1779,11 +1774,11 @@ void test_dispatch_trace_send_recv_and_zero_overhead() {
         CHECK(sum.find_stat(TraceEvent::kRecvPlanEmit) != nullptr);
         CHECK(sum.find_stat(TraceEvent::kRecvPayloadCopy) != nullptr);
         CHECK(sum.find_stat(TraceEvent::kRecvBlockEnvelope) != nullptr);
-        // Must have Meta, Shared, and Lifecycle anchors
+        // Must have Meta and Lifecycle anchors (ShareGMM1 is no longer emitted by Dispatch)
         CHECK(sum.find_stat(TraceEvent::kStage0Reset) != nullptr);
         CHECK(sum.find_stat(TraceEvent::kStage1RouteScan) != nullptr);
         CHECK(sum.find_stat(TraceEvent::kRouteReadyPublish) != nullptr);
-        CHECK(sum.find_stat(TraceEvent::kSharedBlockEmit) != nullptr);
+        CHECK(sum.find_stat(TraceEvent::kSharedBlockEmit) == nullptr);
         CHECK(sum.find_stat(TraceEvent::kDEndPublish) != nullptr);
 
         if (r == 0u) {
@@ -2708,6 +2703,235 @@ void test_seeded_route_reuse() {
     std::printf("[PASS] test_seeded_route_reuse\n");
 }
 
+void test_split32_half16_and_16_8_7_balance() {
+    constexpr uint32_t R = 64u;
+    constexpr uint32_t L = 6u;
+
+    // 1. Verify Group 0 = {0..15} U {32..47} and Group 1 = {16..31} U {48..63}.
+    uint32_t g0_cnt = 0u, g1_cnt = 0u;
+    for (uint32_t r = 0u; r < R; ++r) {
+        const uint32_t g = half16_group(r);
+        const bool expected_g0 = (r < 16u) || (r >= 32u && r < 48u);
+        CHECK((g == 0u) == expected_g0);
+        if (g == 0u) ++g0_cnt;
+        else ++g1_cnt;
+    }
+    CHECK(g0_cnt == 32u && g1_cnt == 32u);
+
+    // 2. Verify Option A (out_fm_first) & Option B (in_first) peer counts + exact 3:1 TX/RX + per-QP balance.
+    for (SendOrderMode mode : {SendOrderMode::kFlat, SendOrderMode::kHalf16OutFmFirst, SendOrderMode::kHalf16InFirst}) {
+        // Track RX 6-port vs 2-port counts per (target_peer, e_local) across all 64 senders.
+        uint32_t rx_six[R][L]{};
+        uint32_t rx_two[R][L]{};
+        uint32_t rx_fm[R][L]{};
+
+        for (uint32_t r = 0u; r < R; ++r) {
+            uint32_t p0_peers = 0u, p1_peers = 0u;
+            uint32_t p0_fm = 0u, p0_intra = 0u, p0_inter = 0u;
+            uint32_t p1_intra = 0u, p1_inter = 0u;
+            for (uint32_t p = 0u; p < R; ++p) {
+                if (p == r) continue;
+                const uint32_t ph = peer_send_phase(mode, r, p);
+                if (ph == 0u) {
+                    ++p0_peers;
+                    if (same_node_8p(r, p)) ++p0_fm;
+                    else if (same_cabinet_32p(r, p)) ++p0_intra;
+                    else ++p0_inter;
+                } else {
+                    ++p1_peers;
+                    CHECK(!same_node_8p(r, p));
+                    if (same_cabinet_32p(r, p)) ++p1_intra;
+                    else ++p1_inter;
+                }
+            }
+            if (mode == SendOrderMode::kFlat) {
+                CHECK(p0_peers == 63u && p1_peers == 0u);
+            } else if (mode == SendOrderMode::kHalf16OutFmFirst) {
+                // Option A: Phase 0 = 7 FM + 16 intra + 16 inter = 39; Phase 1 = 8 intra + 16 inter = 24.
+                CHECK(p0_peers == 39u && p0_fm == 7u && p0_intra == 16u && p0_inter == 16u);
+                CHECK(p1_peers == 24u && p1_intra == 8u && p1_inter == 16u);
+            } else {
+                // Option B: Phase 0 = 7 FM + 8 intra + 16 inter = 31; Phase 1 = 16 intra + 16 inter = 32.
+                CHECK(p0_peers == 31u && p0_fm == 7u && p0_intra == 8u && p0_inter == 16u);
+                CHECK(p1_peers == 32u && p1_intra == 16u && p1_inter == 16u);
+            }
+
+            // Per-expert and per-phase exact 3:1 balance + 31-SQ load balance.
+            uint32_t qp_tasks[2][kSplit32NumSqs]{};
+            for (uint32_t el = 0u; el < L; ++el) {
+                uint32_t tx_six[2]{}, tx_two[2]{}, tx_fm_cnt[2]{};
+                for (uint32_t p = 0u; p < R; ++p) {
+                    if (p == r) continue;
+                    const auto tgt = split32_route_target(mode, r, p, el);
+                    CHECK(tgt.worker < kSplit32TxWorkers);
+                    CHECK(tgt.sq_slot < kSplit32MaxSqsPerTx);
+                    CHECK(!(tgt.worker == 15u && tgt.sq_slot == 1u));
+                    const uint32_t sq_idx = static_cast<uint32_t>(tgt.worker) * kSplit32MaxSqsPerTx + tgt.sq_slot;
+                    CHECK(sq_idx < kSplit32NumSqs);
+                    ++qp_tasks[tgt.phase][sq_idx];
+                    if (tgt.is_fm) {
+                        CHECK(tgt.phase == 0u && tgt.worker >= 8u && tgt.worker <= 14u && tgt.sq_slot == 1u);
+                        ++tx_fm_cnt[tgt.phase];
+                        ++rx_fm[p][el];
+                    } else if (tgt.worker < 8u) {
+                        ++tx_six[tgt.phase];
+                        ++rx_six[p][el];
+                    } else {
+                        CHECK(tgt.sq_slot == 0u);
+                        ++tx_two[tgt.phase];
+                        ++rx_two[p][el];
+                    }
+                }
+                // Exact 3:1 CLOS ratio on EVERY SINGLE EXPERT in EVERY SINGLE PHASE!
+                CHECK(tx_six[0] == 3u * tx_two[0]);
+                CHECK(tx_fm_cnt[0] == 7u);
+                if (mode != SendOrderMode::kFlat) {
+                    CHECK(tx_six[1] == 3u * tx_two[1]);
+                    CHECK(tx_fm_cnt[1] == 0u);
+                }
+            }
+
+            // Verify 16+8+7 per-QP balance across all 6 experts in Phase 0 and Phase 1.
+            if (mode == SendOrderMode::kHalf16OutFmFirst) {
+                for (uint32_t w = 0u; w < 8u; ++w) {
+                    CHECK(qp_tasks[0][w * 2u + 0u] == 9u);  // Phase 0 intra 6-port: exact 9!
+                    CHECK(qp_tasks[0][w * 2u + 1u] == 9u);  // Phase 0 inter 6-port: exact 9!
+                    CHECK(qp_tasks[1][w * 2u + 0u] >= 4u && qp_tasks[1][w * 2u + 0u] <= 5u);  // Phase 1 intra (8p)
+                    CHECK(qp_tasks[1][w * 2u + 1u] == 9u);  // Phase 1 inter 6-port: exact 9!
+                }
+                for (uint32_t w = 8u; w < 15u; ++w) {
+                    CHECK(qp_tasks[0][w * 2u + 1u] == L);   // FM: exact L tasks!
+                }
+            }
+        }
+
+        // Verify exact 3:1 RX symmetry on EVERY rank and EVERY expert (zero 2-port RX incast!).
+        for (uint32_t p = 0u; p < R; ++p) {
+            for (uint32_t el = 0u; el < L; ++el) {
+                CHECK(rx_fm[p][el] == 7u);
+                CHECK(rx_six[p][el] == 42u);  // 56 * 3/4 = 42 exact!
+                CHECK(rx_two[p][el] == 14u);  // 56 * 1/4 = 14 exact!
+            }
+        }
+    }
+
+    // 3. Verify 64-bit count-in-Ready packing/unpacking & 64B-stride expert-indexed inbox layout.
+    {
+        const uint64_t r0 = pack_expert_ready_64(7u, 0u, true);
+        CHECK(expert_ready_epoch(r0) == 7u && expert_ready_final(r0) && expert_ready_rows(r0) == 0u);
+        const uint64_t r1 = pack_expert_ready_64(19u, 16u, false);
+        CHECK(expert_ready_epoch(r1) == 19u && !expert_ready_final(r1) && expert_ready_rows(r1) == 16u);
+        const uint64_t r2 = pack_expert_ready_64(42u, 512u, true);
+        CHECK(expert_ready_epoch(r2) == 42u && expert_ready_final(r2) && expert_ready_rows(r2) == 512u);
+
+        ShapeConfig s{};
+        s.num_ranks = 64u;
+        s.rank = 0u;
+        s.num_experts = 384u;
+        s.num_shared_experts = 1u;
+        s.num_tokens = 1024u;
+        s.num_max_tokens_per_rank = 1024u;
+        s.num_topk = 6u;
+        s.hidden = 5120u;
+        s.intermediate_hidden = 2304u;
+        s.num_block_slots = 64u;
+
+        const auto layout = compute_private_layout(
+            s, false, 0u, 0u, 0u, kDefaultPayloadBatchRows, 0u, kMaxAIVCores, /*split32_mode=*/true);
+        CHECK(layout.ok && layout.split32_mode);
+        CHECK(layout.src_slot_cap == 512u && layout.recv_slot_cap == 512u);
+        CHECK(layout.recv_payload_rows_per_src == 3072u);
+        CHECK(layout.recv_inbox_total_bytes < (1200ull << 20));  // ~992 MiB << 2 GiB
+        CHECK(layout.phase0_done_off > 0u && layout.ready_val_src_off > layout.phase0_done_off);
+
+        // Validate 31-SQ Split32 RunConfig acceptance & rejection of bad configs.
+        RunConfig run{};
+        run.protocol_version = kProtocolVersion;
+        run.epoch = 7u;
+        run.shape = s;
+        run.flags = kFlagSplit32Core16Tx16Rx | kFlagTileXRFastWqe |
+                    encode_send_order_flags(SendOrderMode::kHalf16OutFmFirst);
+        CHECK(is_split32_16tx16rx(run));
+        CHECK(send_order_mode(run) == SendOrderMode::kHalf16OutFmFirst);
+        CHECK(is_rank_cq_sync_enabled(run));
+        run.flags |= kFlagDisableRankCqSync;
+        CHECK(!is_rank_cq_sync_enabled(run));
+        run.flags &= ~kFlagDisableRankCqSync;
+
+        run.pool_map = make_pool_map(1u, 32u, 1u, 1u, 1u);
+        const PoolPrivateSizes priv = recommended_dispatch_private_sizes(
+            s, false, 0u, 0u, 0u, kDefaultPayloadBatchRows, 0u, kMaxAIVCores, true);
+        CHECK(build_region_table(s, priv, run.regions));
+        run.workspace_base = 0x100000000ull;
+        run.workspace_bytes = run.regions.total_bytes;
+        const uint64_t sym_bytes = run.regions.total_bytes + 0x2000000ull;
+        run.input_x = run.workspace_base + run.regions.total_bytes;
+        run.input_x_sf = run.input_x + 0x1000000ull;
+        run.topk_idx = 0x200000000ull;
+        run.topk_weights = 0x210000000ull;
+        run.w4_l1 = 0x220000000ull;
+        run.w4_l2 = 0x230000000ull;
+        run.wsf_l1 = 0x240000000ull;
+        run.wsf_l2 = 0x250000000ull;
+        run.shared_w1 = 0x260000000ull;
+        run.shared_wsf1 = 0x270000000ull;
+        run.shared_w2 = 0x280000000ull;
+        run.shared_wsf2 = 0x290000000ull;
+
+        std::vector<CommChannelDesc> chs;
+        for (uint32_t idx = 0u; idx < kSplit32NumSqs; ++idx) {
+            CommChannelDesc c{};
+            c.owner_pool = static_cast<uint32_t>(PoolId::kD);
+            c.backend = static_cast<uint32_t>(CommBackend::kTileXrUrma);
+            c.direction = static_cast<uint32_t>(CommDirection::kDispatchInput);
+            c.peer_rank = (idx % 63u) + 1u;
+            c.owner_worker_id = idx / kSplit32MaxSqsPerTx;
+            c.device_id = 0u;
+            c.domain_id = (c.owner_worker_id >= 8u && (idx & 1u) == 1u) ? 1u : 0u;
+            c.physical_sq_id = idx;
+            c.physical_cq_id = idx;
+            c.queue_depth = 512u;
+            c.channel_handle = 0x300000000ull + idx * 128u;
+            c.local_reg_base = run.workspace_base;
+            c.local_reg_bytes = sym_bytes;
+            c.local_src_offset = 0u;
+            c.local_src_bytes = sym_bytes;
+            c.remote_reg_base = 0x400000000ull;
+            c.remote_reg_bytes = sym_bytes;
+            c.remote_active_offset = run.regions.d_recv_inbox.offset;
+            c.remote_active_bytes = run.regions.d_recv_inbox.bytes;
+            c.explicit_payload_base = 1u;
+            chs.push_back(c);
+        }
+        for (uint32_t p = 1u; p < R; ++p) {
+            CommChannelDesc ac{};
+            ac.owner_pool = static_cast<uint32_t>(PoolId::kC);
+            ac.backend = static_cast<uint32_t>(CommBackend::kMte);
+            ac.direction = static_cast<uint32_t>(CommDirection::kAbortControl);
+            ac.peer_rank = p;
+            ac.owner_worker_id = 0u;
+            ac.remote_reg_base = 0x400000000ull;
+            ac.remote_reg_bytes = sym_bytes;
+            ac.remote_ctrl_offset = run.regions.peer_abort.offset;
+            ac.remote_ctrl_bytes = run.regions.peer_abort.bytes;
+            ac.explicit_payload_base = 1u;
+            chs.push_back(ac);
+        }
+        run.comm_channels_ptr = reinterpret_cast<uint64_t>(chs.data());
+        run.num_comm_channels = static_cast<uint32_t>(chs.size());
+        validate_dispatch_config(run, true);
+
+        // Must reject wrong pool_size (e.g., 16 instead of 32)
+        RunConfig bad = run;
+        bad.pool_map = make_pool_map(1u, 16u, 1u, 1u, 1u);
+        bool threw = false;
+        try { validate_dispatch_config(bad, true); } catch (const std::invalid_argument&) { threw = true; }
+        CHECK(threw);
+    }
+
+    std::printf("[PASS] test_split32_half16_and_16_8_7_balance\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2733,6 +2957,7 @@ int main() {
     test_weight_round_send_order();
     test_mte_send_cursor();
     test_seeded_route_reuse();
+    test_split32_half16_and_16_8_7_balance();
     std::printf("ALL MegaMoE v2 Dispatch host tests PASSED.\n");
     return 0;
 }

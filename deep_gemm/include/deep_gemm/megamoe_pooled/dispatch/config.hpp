@@ -57,6 +57,55 @@ __aicore__ inline uint32_t effective_batch_rows(const RunConfig& run) {
     return small_batch4(run) ? 4u : 16u;
 }
 
+// Optional RunConfig::flags bit 6: enable 32-core 16 TX + 16 RX (16+8+7 split-domain URMA,
+// expert-indexed inbox with 64 B stride / 8 B wire count-in-Ready) fast path for 64P.
+inline constexpr uint32_t kFlagSplit32Core16Tx16Rx = 1u << 6;
+
+// Optional RunConfig::flags bits 7..8: two-phase 64P half16 send-order selector.
+inline constexpr uint32_t kFlagSendOrderShift = 7u;
+inline constexpr uint32_t kFlagSendOrderMask = 3u << kFlagSendOrderShift;
+
+enum class SendOrderMode : uint32_t {
+    kFlat = 0u,             // All 63 peers in Phase 0
+    kHalf16OutFmFirst = 1u, // Option A: Phase 0 = FM(7) + external 32p (39p), Phase 1 = remaining 24p
+    kHalf16InFirst = 2u,    // Option B: Phase 0 = internal 32p (31p), Phase 1 = external 32p (32p)
+};
+
+// Optional RunConfig::flags bit 9: disable Phase-0->Phase-1 rank_cq barrier (default 0 = enabled).
+inline constexpr uint32_t kFlagDisableRankCqSync = 1u << 9;
+
+__aicore__ constexpr uint32_t encode_send_order_flags(SendOrderMode mode) {
+    return (static_cast<uint32_t>(mode) << kFlagSendOrderShift) & kFlagSendOrderMask;
+}
+
+__aicore__ inline bool is_split32_16tx16rx(const RunConfig& run) {
+    return (run.flags & kFlagSplit32Core16Tx16Rx) != 0u;
+}
+
+__aicore__ inline SendOrderMode send_order_mode(const RunConfig& run) {
+    const uint32_t raw = (run.flags & kFlagSendOrderMask) >> kFlagSendOrderShift;
+    return raw <= static_cast<uint32_t>(SendOrderMode::kHalf16InFirst)
+               ? static_cast<SendOrderMode>(raw)
+               : SendOrderMode::kFlat;
+}
+
+__aicore__ inline bool is_rank_cq_sync_enabled(const RunConfig& run) {
+    return (run.flags & kFlagDisableRankCqSync) == 0u;
+}
+
+inline constexpr uint32_t kSplit32PoolSize = 32u;
+inline constexpr uint32_t kSplit32TxWorkers = 16u;
+inline constexpr uint32_t kSplit32RxWorkers = 16u;
+inline constexpr uint32_t kSplit32NumSqs = 31u;  // 16 six-port + 8 two-port + 7 fullmesh
+inline constexpr uint32_t kSplit32MaxSqsPerTx = 2u;
+inline constexpr uint32_t kSplit32Ranks = 64u;
+inline constexpr uint32_t kSplit32ReadyStrideBytes = 64u;  // 64 B RX slot stride, 8 B wire payload
+inline constexpr uint32_t kSplit32MaxBuckets = 64u;
+inline constexpr uint32_t kSplit32UbRouteCap = 64u;        // 64 rows/bucket = 4x BS1024 avg
+inline constexpr uint32_t kSplit32MaxReadyValsPerWorker = 128u;
+inline constexpr uint32_t kSplit32ReadyFinalBit = 1u << 31;
+inline constexpr uint32_t kSplit32ReadyRowsMask = 0x7fffffffu;
+
 inline constexpr uint64_t kDispatchTileXRFastMagic = 0x4447465751453034ULL;     // "DGFWQE04"
 inline constexpr uint64_t kDispatchTileXRCompactMagic = 0x4447465751453035ULL;  // "DGFWQE05" (128 B compact QP)
 inline constexpr uint32_t kSimtWarpSize = 32u;
@@ -169,6 +218,134 @@ static_assert(sizeof(DispatchTileXRChannel) == 128u);
 DG_DISPATCH_SIMT_CALLEE constexpr uint32_t expert_send_shift(uint32_t /*src_rank*/, uint32_t /*L*/) {
     return 0u;
 }
+
+// -----------------------------------------------------------------------------
+// 64P half16 grouping & 16+8+7 deterministic (peer, e_local) -> (worker, sq, phase)
+// Group 0: {0..15} U {32..47} ((r >> 4) & 1 == 0)
+// Group 1: {16..31} U {48..63} ((r >> 4) & 1 == 1)
+// -----------------------------------------------------------------------------
+
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t half16_group(uint32_t r) {
+    return (r >> 4u) & 1u;
+}
+
+DG_DISPATCH_SIMT_CALLEE constexpr bool same_node_8p(uint32_t r, uint32_t p) {
+    return (r >> 3u) == (p >> 3u);
+}
+
+DG_DISPATCH_SIMT_CALLEE constexpr bool same_cabinet_32p(uint32_t r, uint32_t p) {
+    return (r >> 5u) == (p >> 5u);
+}
+
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t peer_send_phase(SendOrderMode mode, uint32_t r, uint32_t p) {
+    if (mode == SendOrderMode::kFlat) return 0u;
+    if (mode == SendOrderMode::kHalf16OutFmFirst) {
+        return (same_node_8p(r, p) || half16_group(r) != half16_group(p)) ? 0u : 1u;
+    }
+    return (half16_group(r) == half16_group(p)) ? 0u : 1u;
+}
+
+// Contiguous domain-local peer index for CLOS peers (!same_node_8p):
+// - Intra-cabinet: [0..7] = same-half16 other node, [8..23] = other-half16 two nodes
+// - Inter-cabinet: [0..15] = same-half16 two nodes, [16..31] = other-half16 two nodes
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t split32_domain_peer_slot(uint32_t r, uint32_t p) {
+    const uint32_t peer_node = p >> 3u;
+    const uint32_t lane8 = p & 7u;
+    const bool same_h16 = (half16_group(r) == half16_group(p));
+    if (same_cabinet_32p(r, p)) {
+        if (same_h16) return lane8;
+        return 8u + ((peer_node & 1u) << 3u) + lane8;
+    }
+    return (same_h16 ? 0u : 16u) + ((peer_node & 1u) << 3u) + lane8;
+}
+
+struct Split32RouteTarget {
+    uint8_t worker;   // TX worker id in [0..15]
+    uint8_t sq_slot;  // 0 or 1 within TX worker
+    uint8_t phase;    // 0 or 1
+    uint8_t is_fm;    // 1 for same-node FullMesh, 0 for CLOS
+};
+
+// Map each (rank, peer, e_local) atomically to 1 of 31 SQs across 16 TX workers:
+//   Workers 0..7  : sq0 = intra-cab 6-port (8 QPs), sq1 = inter-cab 6-port (8 QPs)
+//   Workers 8..11 : sq0 = intra-cab 2-port (4 QPs), sq1 = FullMesh 0..3 (4 QPs)
+//   Workers 12..14: sq0 = inter-cab 2-port (3 QPs), sq1 = FullMesh 4..6 (3 QPs)
+//   Worker  15    : sq0 = inter-cab 2-port (1 QP)
+// Guarantees exact 3:1 (6-port : 2-port) TX and RX traffic balance per phase and per expert.
+DG_DISPATCH_SIMT_CALLEE constexpr Split32RouteTarget split32_route_target(
+    SendOrderMode mode, uint32_t r, uint32_t p, uint32_t e_local
+) {
+    if (same_node_8p(r, p)) {
+        const uint32_t fm_lane = (((p & 7u) + 8u - (r & 7u)) & 7u) - 1u;
+        return Split32RouteTarget{static_cast<uint8_t>(8u + fm_lane), 1u, 0u, 1u};
+    }
+    const bool intra_cab = same_cabinet_32p(r, p);
+    const uint32_t slot = split32_domain_peer_slot(r, p);
+    const bool is_8p_group = intra_cab && (slot < 8u);
+    const uint32_t gmask = is_8p_group ? 7u : 15u;
+    const uint32_t local_s = is_8p_group ? slot : (intra_cab ? (slot - 8u) : (slot & 15u));
+    const uint32_t y = (local_s + e_local + r) & gmask;
+    const uint8_t ph = static_cast<uint8_t>(peer_send_phase(mode, r, p));
+    if ((y & 3u) == 0u) {
+        const uint32_t rot2 = is_8p_group ? (e_local * 2u) : e_local;
+        const uint32_t q2 = ((y >> 2u) + rot2 + r) & 3u;
+        const uint32_t w = intra_cab ? (8u + q2) : (12u + q2);
+        return Split32RouteTarget{static_cast<uint8_t>(w), 0u, ph, 0u};
+    }
+    const uint32_t idx6 = (y >> 2u) * 3u + ((y & 3u) - 1u);
+    const uint32_t rot6 = is_8p_group ? (e_local * 2u) : (e_local * 4u);
+    const uint32_t q6 = (idx6 + rot6 + r) & 7u;
+    return Split32RouteTarget{static_cast<uint8_t>(q6), static_cast<uint8_t>(intra_cab ? 0u : 1u), ph, 0u};
+}
+
+DG_DISPATCH_SIMT_CALLEE constexpr uint64_t pack_expert_ready_64(
+    uint32_t epoch, uint32_t arrived_rows, bool is_final
+) {
+    return (static_cast<uint64_t>(epoch) << 32u) |
+           (is_final ? static_cast<uint64_t>(kSplit32ReadyFinalBit) : 0ull) |
+           static_cast<uint64_t>(arrived_rows & kSplit32ReadyRowsMask);
+}
+
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t expert_ready_epoch(uint64_t packed) {
+    return static_cast<uint32_t>(packed >> 32u);
+}
+
+DG_DISPATCH_SIMT_CALLEE constexpr bool expert_ready_final(uint64_t packed) {
+    return (static_cast<uint32_t>(packed) & kSplit32ReadyFinalBit) != 0u;
+}
+
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t expert_ready_rows(uint64_t packed) {
+    return static_cast<uint32_t>(packed) & kSplit32ReadyRowsMask;
+}
+
+struct alignas(16) Split32BucketInfo {
+    uint32_t peer;
+    uint32_t e_local;
+    uint32_t phase;
+    uint32_t sq_slot;
+};
+static_assert(sizeof(Split32BucketInfo) == 16u);
+
+// 64 B WQE range descriptor for Split32 expert-indexed count-in-Ready path.
+struct alignas(64) Split32WqeRange {
+    uint64_t x_dst_rel;       // remote offset from peer_cache[peer].remote_base to first X row
+    uint64_t sf_dst_rel;      // remote offset to first SF row
+    uint64_t meta_dst_rel;    // remote offset to first Meta entry
+    uint64_t ready_dst_rel;   // remote offset to inbox_ready[e_local, r] (64 B stride)
+    uint64_t ready_src_addr;  // local immutable 8 B GM slot holding pack_expert_ready_64(...)
+    uint64_t ready_val;       // 64-bit (epoch, final, cumulative_rows)
+    uint32_t peer;            // destination peer rank
+    uint32_t e_local;         // destination local expert id
+    uint32_t bucket;          // local UB bucket index [0..63]
+    uint32_t row_begin;       // first row in this expert bucket covered by this range
+    uint32_t rows;            // number of data rows in this range (0 for empty-expert Ready)
+    uint32_t bb_begin;        // first BB index in UB WQE scratch [0..127] (for Data/SF/Meta)
+    uint32_t ready_bb;        // BB index for 1-BB 8B Ready WQE (kNone if no Ready in this range)
+    uint32_t job_begin;       // first SIMT job index
+    uint32_t job_end;         // exclusive SIMT job index
+    uint32_t ready_flags;     // SQE flags on Ready WQE (kOrderedFlags / kOrderedCompletionFlags / 0)
+};
+static_assert(sizeof(Split32WqeRange) == 128u);
 DG_DISPATCH_SIMT_CALLEE constexpr uint32_t send_pos_to_expert(uint32_t pos, uint32_t shift, uint32_t L) {
     if (shift == 0u) return consumption_wave_expert(pos, L);
     constexpr auto width = kWeightPoolSlots;
@@ -371,15 +548,14 @@ inline constexpr uint32_t kMaxDataQueuesPerWorker = 4u;
 // Control scalar slots (each isolated to kSignalStrideBytes = 128 B in d_send_staging).
 enum CtrlScalarId : uint32_t {
     kCtrlNextBlockB = 0u,
-    kCtrlSharedCursor = 1u,
-    kCtrlRoutedCursor = 2u,
-    kCtrlCompactRidCursor = 3u,
-    kCtrlErrorClaimed = 4u,
-    kCtrlPeerAbortSent = 5u,
-    kCtrlTotalRoutedBlocks = 6u,
-    kCtrlTotalSharedBlocks = 7u,
-    kCtrlAnyCopyTaskOffered = 8u,
-    kNumCtrlScalars = 9u,
+    kCtrlRoutedCursor = 1u,
+    kCtrlCompactRidCursor = 2u,
+    kCtrlErrorClaimed = 3u,
+    kCtrlPeerAbortSent = 4u,
+    kCtrlTotalRoutedBlocks = 5u,
+    kCtrlAnyCopyTaskOffered = 6u,
+    kCtrlRouteDoneCount = 7u,
+    kNumCtrlScalars = 8u,
 };
 
 // -----------------------------------------------------------------------------
@@ -632,6 +808,7 @@ __aicore__ constexpr bool is_trace_enabled(const RunConfig& run) {
 struct DispatchPrivateLayout {
     bool ok = false;
     bool compact_return_id = false;
+    bool split32_mode = false;
 
     uint32_t src_slot_cap = 0u;
     uint32_t recv_slot_cap = 0u;
@@ -654,6 +831,8 @@ struct DispatchPrivateLayout {
     uint64_t expert_src_prefix_off = 0u;
     uint64_t batch_meta_src_off = 0u;
     uint64_t batch_sf_src_off = 0u;
+    uint64_t phase0_done_off = 0u;
+    uint64_t ready_val_src_off = 0u;
     uint64_t meta_send_staging_off = 0u;
     uint64_t send_payload_staging_off = 0u;
     uint64_t trace_buf_off = 0u;
@@ -712,7 +891,8 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
     uint32_t send_staging_rows_override = 0u,
     uint32_t payload_batch_rows = kDefaultPayloadBatchRows,
     uint32_t trace_lane_capacity = 0u,
-    uint32_t trace_num_lanes = kMaxAIVCores
+    uint32_t trace_num_lanes = kMaxAIVCores,
+    bool split32_mode = false
 ) {
     DispatchPrivateLayout l{};
     if (!validate_shape(s) || payload_batch_rows == 0u) return l;
@@ -720,24 +900,34 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
     const uint64_t p_tmax = static_cast<uint64_t>(s.num_topk) * s.num_max_tokens_per_rank;
     if (p_tmax == 0u || p_tmax >= (uint64_t{1} << 31u)) return l;
 
+    const uint64_t R = s.num_ranks;
+    const uint64_t E = s.num_experts;
+    const uint64_t L = s.local_experts();
+    if (L == 0u) return l;
+
     const uint32_t raw_cap = static_cast<uint32_t>(p_tmax);
-    // For large worlds (R >= 32, e.g. EP64 Tmax=1024), cap per-source inbox capacity at 3072 rows
-    // (32x average load at T=1024, P=6, R=64) so d_recv_inbox stays ~1.0 GiB < TileXR 2 GiB limit,
-    // while keeping Tmax <= 512 (raw_cap <= 3072) and R < 32 100% bit-identical.
-    const uint32_t default_cap = (s.num_ranks >= 32u && raw_cap > 3072u) ? 3072u : raw_cap;
+    // For large worlds (R >= 32, e.g. EP64 Tmax=1024), cap per-source total inbox capacity at
+    // 3072 rows so d_recv_inbox stays ~1.0 GiB < TileXR 2 GiB limit.
+    // In split32_mode, each (e_local, src) gets its own independent fixed slice of cap_per_exp = 3072 / L
+    // rows (512 rows/expert at L=6, 32x BS1024 average load).
+    const uint32_t default_cap = split32_mode
+        ? ((s.num_ranks >= 32u && raw_cap > 3072u / static_cast<uint32_t>(L))
+               ? (3072u / static_cast<uint32_t>(L))
+               : raw_cap)
+        : ((s.num_ranks >= 32u && raw_cap > 3072u) ? 3072u : raw_cap);
+    if (default_cap == 0u) return l;
     l.compact_return_id = compact_return_id;
+    l.split32_mode = split32_mode;
     l.src_slot_cap = (src_slot_cap_override > 0u) ? src_slot_cap_override : default_cap;
     l.recv_slot_cap = (recv_slot_cap_override > 0u) ? recv_slot_cap_override : default_cap;
     l.payload_batch_rows = payload_batch_rows;
     l.meta_entry_bytes = compact_return_id ? sizeof(WireRoute16) : sizeof(uint64_t);
     l.row_payload_stride = row_payload_stride_bytes(s.hidden);
 
-    const uint64_t R = s.num_ranks;
-    const uint64_t E = s.num_experts;
-    const uint64_t L = s.local_experts();
-
-    // Multi-rank push inbox needs per-source payload capacity (at most p_tmax rows from any source).
-    l.recv_payload_rows_per_src = (R > 1u) ? default_cap : 0u;
+    // Multi-rank push inbox needs per-source payload capacity.
+    l.recv_payload_rows_per_src = (R > 1u)
+        ? (split32_mode ? static_cast<uint32_t>(L * l.recv_slot_cap) : default_cap)
+        : 0u;
     l.max_batches_per_src = (R > 1u) ? ceil_div_u32(l.recv_payload_rows_per_src, payload_batch_rows) : 0u;
     l.send_staging_rows = (R > 1u) ? send_staging_rows_override : 0u;
     l.trace_lane_capacity = trace_lane_capacity;
@@ -760,10 +950,19 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
     if (!detail::alloc_subregion(c_send, l_rp1, sizeof(uint32_t), l.expert_src_prefix_off)) return l;
 
     if (R > 1u) {
-        // Each (peer, seq) is immutable until DEnd. SQ wrap and CQ lag cannot alias a live SGE.
+        // Each (peer, seq) or (peer, e_local, row) is immutable until DEnd.
         if (!compact_return_id && R <= kArrivalRanks && L <= kFastWqeMaxLocalExperts) {
-            if (!detail::alloc_subregion(c_send, R * default_cap, sizeof(uint64_t), l.batch_meta_src_off)) return l;
-            if (!detail::alloc_subregion(c_send, R * default_cap, sf1_row_bytes(s.hidden), l.batch_sf_src_off)) return l;
+            const uint64_t batch_rows_total = split32_mode ? (R * L * l.src_slot_cap) : (R * default_cap);
+            if (!detail::alloc_subregion(c_send, batch_rows_total, sizeof(uint64_t), l.batch_meta_src_off)) return l;
+            if (!detail::alloc_subregion(c_send, batch_rows_total, sf1_row_bytes(s.hidden), l.batch_sf_src_off)) return l;
+        }
+        if (split32_mode) {
+            if (!detail::alloc_subregion(c_send, kSplit32TxWorkers, kSplit32ReadyStrideBytes, l.phase0_done_off)) return l;
+            if (!detail::alloc_subregion(c_send,
+                                         static_cast<uint64_t>(kSplit32TxWorkers) * kSplit32MaxReadyValsPerWorker,
+                                         sizeof(uint64_t), l.ready_val_src_off)) {
+                return l;
+            }
         }
         if (!detail::alloc_subregion(c_send, kMaxAIVCores, DispatchPrivateLayout::kMetaSendStagingPerWorkerBytes,
                                      l.meta_send_staging_off)) {
@@ -785,7 +984,9 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
     uint64_t c_recv = 0u;
     uint64_t r_l = 0u;
     if (!detail::mul_u64_safe(R, L, r_l)) return l;
-    if (!detail::alloc_subregion(c_recv, r_l, sizeof(uint64_t), l.inbox_counts_off)) return l;
+    if (!split32_mode) {
+        if (!detail::alloc_subregion(c_recv, r_l, sizeof(uint64_t), l.inbox_counts_off)) return l;
+    }
 
     uint64_t rl_cap = 0u;
     if (!detail::mul_u64_safe(r_l, l.recv_slot_cap, rl_cap)) return l;
@@ -796,9 +997,14 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
     if (!detail::alloc_subregion(c_recv, r_payload_rows, s.hidden, l.inbox_payload_off)) return l;
     if (!detail::alloc_subregion(c_recv, r_payload_rows, sf1_row_bytes(s.hidden), l.inbox_sf_off)) return l;
 
-    uint64_t r_batches = 0u;
-    if (!detail::mul_u64_safe(R, l.max_batches_per_src, r_batches)) return l;
-    if (!detail::alloc_subregion(c_recv, r_batches, kSignalStrideBytes, l.inbox_chunk_ready_off)) return l;
+    if (split32_mode) {
+        // 64 B isolated per-(e_local, src) 8 B count-in-Ready slots (6 * 64 * 64 B = 24 KiB).
+        if (!detail::alloc_subregion(c_recv, r_l, kSplit32ReadyStrideBytes, l.inbox_chunk_ready_off)) return l;
+    } else {
+        uint64_t r_batches = 0u;
+        if (!detail::mul_u64_safe(R, l.max_batches_per_src, r_batches)) return l;
+        if (!detail::alloc_subregion(c_recv, r_batches, kSignalStrideBytes, l.inbox_chunk_ready_off)) return l;
+    }
 
     if (!checked_align_up_u64(c_recv, kRegionAlignBytes, l.recv_inbox_total_bytes)) return l;
 
@@ -865,12 +1071,13 @@ inline PoolPrivateSizes recommended_dispatch_private_sizes(
     uint32_t send_staging_rows = 0u,
     uint32_t payload_batch_rows = kDefaultPayloadBatchRows,
     uint32_t trace_lane_capacity = 0u,
-    uint32_t trace_num_lanes = kMaxAIVCores
+    uint32_t trace_num_lanes = kMaxAIVCores,
+    bool split32_mode = false
 ) {
     PoolPrivateSizes priv{};
     const auto layout = compute_private_layout(
         shape, compact_return_id, src_slot_cap, recv_slot_cap, send_staging_rows,
-        payload_batch_rows, trace_lane_capacity, trace_num_lanes);
+        payload_batch_rows, trace_lane_capacity, trace_num_lanes, split32_mode);
     if (layout.ok) {
         priv.d_send_staging_bytes = layout.send_staging_total_bytes;
         priv.d_recv_inbox_bytes = layout.recv_inbox_total_bytes;
@@ -919,18 +1126,59 @@ inline void validate_dispatch_config(
         }
     }
 
+    const bool split32 = is_split32_16tx16rx(run);
     const uint32_t eff_trace_cap =
         (trace_lane_capacity > 0u) ? trace_lane_capacity
                                    : (is_trace_enabled(run) ? kDefaultTraceLaneCapacity : 0u);
     const auto layout = compute_private_layout(
         s, is_compact_return_id(run), src_slot_cap, recv_slot_cap, send_staging_rows,
-        payload_batch_rows, eff_trace_cap, d_workers);
+        payload_batch_rows, eff_trace_cap, d_workers, split32);
     if (!layout.ok) {
         throw std::invalid_argument("Dispatch private layout overflow");
     }
     if (run.regions.d_send_staging.bytes < layout.send_staging_total_bytes ||
         run.regions.d_recv_inbox.bytes < layout.recv_inbox_total_bytes) {
         throw std::invalid_argument("Dispatch d_send_staging or d_recv_inbox smaller than required");
+    }
+
+    if (split32) {
+        if (d_workers != kSplit32PoolSize || s.num_ranks != kSplit32Ranks ||
+            s.local_experts() == 0u || s.local_experts() > kFastWqeMaxLocalExperts ||
+            is_compact_return_id(run) || !is_tilexr_fast_wqe_enabled(run)) {
+            throw std::invalid_argument("Split32 16TX+16RX mode requires N_D=32, R=64, L<=16, non-compact Fast-WQE");
+        }
+        if (!require_comm_table) return;
+        if (run.num_comm_channels < kSplit32NumSqs) {
+            throw std::invalid_argument("Split32 16TX+16RX mode requires 31 indexed SQ channels at [0..30]");
+        }
+        const auto* channels = reinterpret_cast<const CommChannelDesc*>(static_cast<uintptr_t>(run.comm_channels_ptr));
+        for (uint32_t idx = 0u; idx < kSplit32NumSqs; ++idx) {
+            const auto& c = channels[idx];
+            const uint32_t w = idx / kSplit32MaxSqsPerTx;
+            if (c.owner_pool != static_cast<uint32_t>(PoolId::kD) ||
+                c.direction != static_cast<uint32_t>(CommDirection::kDispatchInput) ||
+                c.owner_worker_id != w ||
+                !comm_backend_uses_qp(c.backend) ||
+                c.channel_handle == 0u || c.queue_depth < kBatchMinBbs + 2u) {
+                throw std::invalid_argument("Split32 SQ channel layout invalid at index [0..30]");
+            }
+            uint64_t addr = 0u;
+            if (!remote_address(c, false, 0u, layout.recv_inbox_total_bytes, addr)) {
+                throw std::invalid_argument("Split32 SQ remote inbox bounds invalid");
+            }
+            if (!registered_source(c, run.workspace_base + run.regions.d_send_staging.offset,
+                                   layout.send_staging_total_bytes)) {
+                throw std::invalid_argument("Split32 d_send_staging not registered");
+            }
+            if (s.num_tokens > 0u) {
+                if (!registered_source(c, run.input_x, static_cast<uint64_t>(s.num_tokens) * s.hidden) ||
+                    !registered_source(c, run.input_x_sf,
+                                       static_cast<uint64_t>(s.num_tokens) * sf1_row_bytes(s.hidden))) {
+                    throw std::invalid_argument("Split32 input_x/input_x_sf not registered");
+                }
+            }
+        }
+        return;
     }
 
     if (batch_metadata(run) &&

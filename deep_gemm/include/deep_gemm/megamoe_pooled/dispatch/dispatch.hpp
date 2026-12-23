@@ -173,6 +173,481 @@ void vf_finalize_peer_table(
     asc_syncthreads();
 }
 
+// -----------------------------------------------------------------------------
+// Split32 (16 TX + 16 RX, 16+8+7 split-domain URMA, count-in-Ready) SIMT VFs
+// -----------------------------------------------------------------------------
+
+// 1-warp SIMT VF: deterministically compute this TX worker's owned (peer, e_local) buckets
+// sorted strictly by (phase, sq_slot, e_local, peer) in UB — ZERO GM channel scans!
+template <int = 0>
+__simt_vf__ __aicore__ __launch_bounds__(kSimtWarpSize)
+void vf_split32_init_own_map(
+    __ubuf__ uint8_t* ub_own_map,
+    __ubuf__ uint32_t* ub_bucket_cnt,
+    __ubuf__ Split32BucketInfo* ub_bucket_info,
+    __ubuf__ uint32_t* ub_group_span,
+    __ubuf__ uint32_t* ub_err,
+    uint32_t mode_u32,
+    uint32_t R,
+    uint32_t L,
+    uint32_t self,
+    uint32_t worker
+) {
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t E = R * L;
+    if (lane < 8u) ub_err[lane] = 0u;
+    for (uint32_t i = lane; i < E; i += kSimtWarpSize) ub_own_map[i] = uint8_t{0xffu};
+    for (uint32_t i = lane; i < kSplit32MaxBuckets; i += kSimtWarpSize) ub_bucket_cnt[i] = 0u;
+    const uint32_t span_words = 2u * kSplit32MaxSqsPerTx * L * 2u;
+    for (uint32_t i = lane; i < span_words; i += kSimtWarpSize) ub_group_span[i] = 0u;
+
+    const auto mode = static_cast<SendOrderMode>(mode_u32);
+    const uint32_t num_phases = (mode == SendOrderMode::kFlat) ? 1u : 2u;
+    const uint32_t lower = (1u << lane) - 1u;
+    uint32_t cursor = 0u;
+
+    for (uint32_t ph = 0u; ph < num_phases; ++ph) {
+        for (uint32_t sq = 0u; sq < kSplit32MaxSqsPerTx; ++sq) {
+            for (uint32_t el = 0u; el < L; ++el) {
+                const uint32_t p0 = lane;
+                const uint32_t p1 = lane + kSimtWarpSize;
+                bool hit0 = false;
+                bool hit1 = false;
+                if (p0 < R && p0 != self) {
+                    const auto tgt = split32_route_target(mode, self, p0, el);
+                    hit0 = (tgt.worker == worker && tgt.sq_slot == sq && tgt.phase == ph);
+                }
+                if (p1 < R && p1 != self) {
+                    const auto tgt = split32_route_target(mode, self, p1, el);
+                    hit1 = (tgt.worker == worker && tgt.sq_slot == sq && tgt.phase == ph);
+                }
+                const uint32_t m0 = asc_ballot(hit0);
+                const uint32_t m1 = asc_ballot(hit1);
+                const uint32_t cnt0 = __popc(m0);
+                const uint32_t total = cnt0 + __popc(m1);
+                if (hit0) {
+                    const uint32_t idx = cursor + __popc(m0 & lower);
+                    if (idx < kSplit32MaxBuckets) {
+                        ub_own_map[p0 * L + el] = static_cast<uint8_t>(idx);
+                        auto* bi = ub_bucket_info + idx;
+                        bi->peer = p0;
+                        bi->e_local = el;
+                        bi->phase = ph;
+                        bi->sq_slot = sq;
+                    }
+                }
+                if (hit1) {
+                    const uint32_t idx = cursor + cnt0 + __popc(m1 & lower);
+                    if (idx < kSplit32MaxBuckets) {
+                        ub_own_map[p1 * L + el] = static_cast<uint8_t>(idx);
+                        auto* bi = ub_bucket_info + idx;
+                        bi->peer = p1;
+                        bi->e_local = el;
+                        bi->phase = ph;
+                        bi->sq_slot = sq;
+                    }
+                }
+                if (lane == 0u) {
+                    const uint32_t gidx = ((ph * kSplit32MaxSqsPerTx + sq) * L + el) * 2u;
+                    ub_group_span[gidx + 0u] = cursor;
+                    ub_group_span[gidx + 1u] = cursor + total;
+                }
+                cursor += total;
+            }
+        }
+    }
+}
+
+// 512-thread SIMT VF: TX-only pure-UB route bucketing (zero expect_mask/return_map/self/GM writes!).
+template <uint32_t TopK>
+__simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtMetaThreads)
+void vf_split32_tx_route_tile(
+    __ubuf__ const uint64_t* idx,
+    __ubuf__ const uint32_t* wgt,
+    __ubuf__ const uint8_t* ub_own_map,
+    __ubuf__ UbRouteEntry* ub_routes,
+    __ubuf__ uint32_t* ub_bucket_cnt,
+    __ubuf__ uint32_t* ub_err,
+    __gm__ SrcRouteEntry* src_routes,
+    uint32_t begin,
+    uint32_t rows,
+    uint32_t runtime_p,
+    uint32_t E,
+    uint32_t cap_per_exp
+) {
+    const uint32_t P = TopK ? TopK : runtime_p;
+    const uint32_t K = kSimtWarpSize / P;
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x) % kSimtWarpSize;
+    const uint32_t within = lane / P;
+    const uint32_t p = lane - within * P;
+    const uint32_t step_rows = (kDispatchSimtMetaThreads / kSimtWarpSize) * K;
+    const uint32_t base_i = (static_cast<uint32_t>(threadIdx.x) / kSimtWarpSize) * K + within;
+
+    for (uint32_t off = 0u; off < rows; off += step_rows) {
+        const uint32_t i = off + base_i;
+        if (within >= K || i >= rows) continue;
+        const uint64_t e = idx[i * P + p];
+        if (e == ~uint64_t{0}) continue;
+        const uint32_t t = begin + i;
+        const uint32_t li = t * P + p;
+        if (e >= E) {
+            if (asc_atomic_add(ub_err, 1u) == 0u) {
+                ub_err[1] = static_cast<uint32_t>(ErrorCode::kInvalidParamOrRoute);
+                ub_err[2] = li;
+                ub_err[3] = E;
+                ub_err[4] = static_cast<uint32_t>(e);
+            }
+            continue;
+        }
+        const uint8_t bucket = ub_own_map[e];
+        if (bucket == uint8_t{0xffu}) continue;
+        const uint32_t slot = asc_atomic_add(ub_bucket_cnt + bucket, 1u);
+        if (slot >= cap_per_exp) {
+            if (asc_atomic_add(ub_err, 1u) == 0u) {
+                ub_err[1] = static_cast<uint32_t>(ErrorCode::kInsufficientCapacity);
+                ub_err[2] = static_cast<uint32_t>(e);
+                ub_err[3] = cap_per_exp;
+                ub_err[4] = slot + 1u;
+            }
+            continue;
+        }
+        const uint32_t alpha = (wgt != nullptr) ? wgt[i * P + p] : 0u;
+        if (slot < kSplit32UbRouteCap) {
+            auto* uent = ub_routes + static_cast<uint32_t>(bucket) * kSplit32UbRouteCap + slot;
+            uent->wire_meta = simt::pack_wire_meta_8b(li, alpha);
+            uent->token = t;
+        } else {
+            auto* entry = src_routes + e * cap_per_exp + slot;
+            asc_stcg(&entry->token_topk_idx, li);
+            const uint64_t hi_pair = (static_cast<uint64_t>(t) << 32u) | static_cast<uint64_t>(alpha);
+            asc_stcg(reinterpret_cast<__gm__ uint64_t*>(&entry->alpha_bits), hi_pair);
+        }
+    }
+}
+
+// 1-warp SIMT VF: 16-lane single-cycle check for Phase 0 rank_cq barrier across TX workers 0..15.
+template <int = 0>
+__simt_vf__ __aicore__ __launch_bounds__(kSimtWarpSize)
+void vf_split32_check_phase0_done(
+    __gm__ uint32_t* phase0_done_slots,
+    uint32_t epoch,
+    __ubuf__ uint32_t* out_ready
+) {
+    constexpr uint32_t kStrideU32 = static_cast<uint32_t>(kSplit32ReadyStrideBytes / sizeof(uint32_t));
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    const bool pending = (lane < kSplit32TxWorkers) && (asc_ldcg(phase0_done_slots + lane * kStrideU32) != epoch);
+    const uint32_t mask = asc_ballot(pending);
+    if (lane == 0u) out_ready[0] = (mask == 0u) ? 1u : 0u;
+}
+
+// 512-thread SIMT VF: RX Stage-1 route scan.
+// - All 16 RX cores write expect_mask & return_map for their disjoint [t0, t1) slice.
+// - Owner cores (CollectSelf=true) also collect self routes for self_global_e directly into UB!
+template <uint32_t TopK, bool CollectSelf>
+__simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtMetaThreads)
+void vf_split32_rx_route_tile(
+    __ubuf__ const uint64_t* idx,
+    __ubuf__ const uint32_t* wgt,
+    __ubuf__ UbRouteEntry* ub_self_routes,
+    __ubuf__ uint32_t* ub_self_cnt,
+    __ubuf__ uint32_t* ub_err,
+    __gm__ uint32_t* expect,
+    __gm__ uint32_t* ret,
+    __gm__ uint64_t* self_meta_gm,
+    uint32_t begin,
+    uint32_t rows,
+    uint32_t t0,
+    uint32_t t1,
+    uint32_t Tmax,
+    uint32_t runtime_p,
+    uint32_t E,
+    uint32_t self_global_e,
+    uint32_t cap_per_exp
+) {
+    const uint32_t P = TopK ? TopK : runtime_p;
+    const uint32_t K = kSimtWarpSize / P;
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x) % kSimtWarpSize;
+    const uint32_t within = lane / P;
+    const uint32_t p = lane - within * P;
+    const uint32_t step_rows = (kDispatchSimtMetaThreads / kSimtWarpSize) * K;
+    const uint32_t base_i = (static_cast<uint32_t>(threadIdx.x) / kSimtWarpSize) * K + within;
+
+    for (uint32_t off = 0u; off < rows; off += step_rows) {
+        const uint32_t i = off + base_i;
+        const bool active = (within < K && i < rows);
+        const uint64_t e = active ? idx[i * P + p] : ~uint64_t{0};
+        const bool valid = (e < E);
+        const uint32_t bits = asc_ballot(valid);
+        if (!active) continue;
+        const uint32_t t = begin + i;
+        const uint32_t li = t * P + p;
+        if (t >= t0 && t < t1) {
+            if (!p) asc_stcg(expect + t, simt::token_vote(bits, lane, P));
+            asc_stcg(ret + li, valid ? (p * Tmax + t) : kNone);
+        }
+        if (!valid) {
+            if (e != ~uint64_t{0} && asc_atomic_add(ub_err, 1u) == 0u) {
+                ub_err[1] = static_cast<uint32_t>(ErrorCode::kInvalidParamOrRoute);
+                ub_err[2] = li;
+                ub_err[3] = E;
+                ub_err[4] = static_cast<uint32_t>(e);
+            }
+            continue;
+        }
+        if constexpr (CollectSelf) {
+            if (static_cast<uint32_t>(e) == self_global_e) {
+                const uint32_t slot = asc_atomic_add(ub_self_cnt, 1u);
+                if (slot >= cap_per_exp) {
+                    if (asc_atomic_add(ub_err, 1u) == 0u) {
+                        ub_err[1] = static_cast<uint32_t>(ErrorCode::kInsufficientCapacity);
+                        ub_err[2] = self_global_e;
+                        ub_err[3] = cap_per_exp;
+                        ub_err[4] = slot + 1u;
+                    }
+                    continue;
+                }
+                const uint32_t alpha = (wgt != nullptr) ? wgt[i * P + p] : 0u;
+                const uint64_t wm = simt::pack_wire_meta_8b(li, alpha);
+                if (slot < kSplit32RxSelfUbCap) {
+                    ub_self_routes[slot].wire_meta = wm;
+                    ub_self_routes[slot].token = t;
+                } else {
+                    asc_stcg(self_meta_gm + slot, wm);
+                }
+            }
+        }
+    }
+}
+
+// 1-warp SIMT VF: zero RX owner/helper UB state + GM CopyTask states + ring_rem in parallel.
+template <int = 0>
+__simt_vf__ __aicore__ __launch_bounds__(kSimtWarpSize)
+void vf_split32_rx_init(
+    __ubuf__ SourceProgress* state,
+    __ubuf__ uint32_t* ub_final,
+    __ubuf__ uint32_t* ub_err,
+    __gm__ CopyTask* tasks,
+    __gm__ uint8_t* ring_rem_base,
+    uint32_t R,
+    uint32_t is_owner
+) {
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    if (lane < 8u) ub_err[lane] = 0u;
+    if (is_owner != 0u) {
+        if (lane < kTaskSlots) asc_stcg(&tasks[lane].state, uint64_t{0});
+        if (lane < kAsyncCopyRingDepth) {
+            auto* rem = reinterpret_cast<__gm__ uint32_t*>(ring_rem_base + static_cast<uint64_t>(lane) * kSignalStrideBytes);
+            asc_stcg(rem, 0u);
+        }
+        #pragma unroll
+        for (uint32_t group = 0u; group < 2u; ++group) {
+            const uint32_t src = lane + group * kSimtWarpSize;
+            if (src < R) {
+                auto* p = state + src;
+                p->base = 0u;
+                p->count = 0u;
+                p->arrived = 0u;
+                p->used = 0u;
+                ub_final[src] = 0u;
+            }
+        }
+        asc_threadfence();
+    }
+}
+
+// 1-warp SIMT VF: 2-pass parallel probe of 64-byte-strided 8-byte count-in-Ready slots for expert `my_e`.
+// Zero inbox_counts reads, zero 0..e-1 prefix sums, zero chunk_ready batch division!
+template <int = 0>
+__simt_vf__ __aicore__ __launch_bounds__(kSimtWarpSize)
+void vf_split32_probe_arrivals(
+    __ubuf__ SourceProgress* state,
+    __ubuf__ uint32_t* ub_final,
+    __ubuf__ ArrivalSegment* segments,
+    __ubuf__ ArrivalResult* result,
+    __gm__ uint64_t* ready_base,
+    __gm__ uint32_t* stats,
+    uint32_t R,
+    uint32_t L,
+    uint32_t self,
+    uint32_t epoch,
+    uint32_t my_e,
+    uint32_t first,
+    uint32_t known_total,
+    uint32_t cap_per_exp
+) {
+    constexpr uint32_t kStrideU64 = static_cast<uint32_t>(kSplit32ReadyStrideBytes / sizeof(uint64_t));
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    uint32_t available[2] = {0u, 0u};
+    uint32_t sum = 0u;
+    uint32_t overflow = 0u;
+    bool missing = false;
+
+    #pragma unroll
+    for (uint32_t group = 0u; group < 2u; ++group) {
+        const uint32_t src = lane + group * kSimtWarpSize;
+        if (src >= R) continue;
+        auto* p = state + src;
+        if (src != self && ub_final[src] == 0u) {
+            const uint64_t slot_idx = static_cast<uint64_t>(my_e) * R + src;
+            const uint64_t packed = asc_ldcg(ready_base + slot_idx * kStrideU64);
+            if (expert_ready_epoch(packed) == epoch) {
+                const uint32_t arr = expert_ready_rows(packed);
+                const bool fin = expert_ready_final(packed);
+                if (arr > cap_per_exp) {
+                    overflow = arr;
+                } else {
+                    if (arr > p->arrived) p->arrived = arr;
+                    if (fin) {
+                        p->count = arr;
+                        ub_final[src] = 1u;
+                        if (stats != nullptr) asc_stcg(stats + static_cast<uint64_t>(src) * L + my_e, arr);
+                    }
+                }
+            }
+        }
+        if (ub_final[src] != 0u) {
+            sum += p->count;
+        } else {
+            missing = true;
+        }
+        available[group] = p->arrived - p->used;
+    }
+
+    uint32_t total = known_total;
+    if (known_total == kNone) {
+        const uint32_t bad = asc_ballot(overflow != 0u);
+        if (bad != 0u) {
+            if (lane == 0u) {
+                result->total = kNone;
+                result->valid = 0u;
+                result->segments = 0u;
+            }
+            if (overflow != 0u && (bad & ((1u << lane) - 1u)) == 0u) result->overflow = overflow;
+            return;
+        }
+        if (asc_ballot(missing) == 0u) total = asc_reduce_add(sum);
+    }
+
+    const uint32_t pair = available[0] + available[1];
+    const uint32_t pending = asc_reduce_add(pair);
+    const uint32_t valid = simt::arrival_block_rows(pending, first, total);
+    if (lane == 0u) {
+        result->overflow = 0u;
+        result->total = total;
+        result->valid = valid;
+        result->segments = 0u;
+    }
+    if (valid == 0u) return;
+
+    const uint32_t pos = simt::warp_prefix_sum(pair, lane) - pair;
+    const uint32_t a = simt::take_rows(pos, available[0], valid);
+    const uint32_t b = simt::take_rows(pos + available[0], available[1], valid);
+    const uint32_t m0 = asc_ballot(a != 0u);
+    const uint32_t m1 = asc_ballot(b != 0u);
+    const uint32_t lower = (1u << lane) - 1u;
+    const uint32_t j = __popc(m0 & lower) + __popc(m1 & lower);
+    if (lane == 0u) result->segments = __popc(m0) + __popc(m1);
+    #pragma unroll
+    for (uint32_t group = 0u; group < 2u; ++group) {
+        const uint32_t take = group ? b : a;
+        if (take == 0u) continue;
+        const uint32_t src = lane + group * kSimtWarpSize;
+        auto* p = state + src;
+        auto* seg = segments + j + (group && a != 0u);
+        seg->src = src;
+        seg->local_row = p->used;
+        seg->payload_row = (my_e * R + src) * cap_per_exp + p->used;
+        seg->dst_row = pos + (group ? available[0] : 0u);
+        p->used += take;
+    }
+}
+
+// 128-thread SIMT VF: decode Split32 routed block (reading self rows directly from UB!).
+template <int = 0>
+__simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtEmitThreads)
+void vf_split32_emit_block_plan(
+    __ubuf__ const ArrivalSegment* segments,
+    uint32_t nseg,
+    __ubuf__ const UbRouteEntry* ub_self_routes,
+    __ubuf__ uint32_t* ub_row_src,
+    __ubuf__ uint32_t* ub_row_token,
+    __ubuf__ uint32_t* ub_row_seq,
+    __ubuf__ uint32_t* ub_src_end,
+    __ubuf__ uint32_t* ub_err,
+    __gm__ uint64_t* inbox_meta_gm,
+    __gm__ uint32_t* block_desc_gm,
+    __gm__ uint32_t* row_desc_gm,
+    uint32_t self_rank,
+    uint32_t P,
+    uint32_t Tmax,
+    uint32_t epoch,
+    uint32_t b,
+    uint32_t e_local,
+    uint32_t first,
+    uint32_t valid
+) {
+    const uint32_t m = static_cast<uint32_t>(threadIdx.x);
+    if (m < 8u) ub_err[m] = 0u;
+    asc_syncthreads();
+
+    if (m == 0u) {
+        asc_stcg(block_desc_gm + 0u, epoch);
+        asc_stcg(block_desc_gm + 1u, b);
+        asc_stcg(block_desc_gm + 2u, static_cast<uint32_t>(BlockKind::kRouted));
+        asc_stcg(block_desc_gm + 3u, e_local);
+        asc_stcg(block_desc_gm + 4u, first);
+        asc_stcg(block_desc_gm + 5u, valid);
+    }
+
+    if (m < valid) {
+        uint32_t lo = 0u, hi = nseg;
+        while (lo + 1u < hi) {
+            const uint32_t mid = (lo + hi) >> 1u;
+            if (m >= segments[mid].dst_row) lo = mid;
+            else hi = mid;
+        }
+        const uint32_t offset = m - segments[lo].dst_row;
+        const uint32_t cur_src = segments[lo].src;
+        const uint32_t local_idx = segments[lo].local_row + offset;
+        const uint32_t flat_row = segments[lo].payload_row + offset;
+
+        uint64_t rec = 0ull;
+        if (cur_src == self_rank && local_idx < kSplit32RxSelfUbCap) {
+            rec = ub_self_routes[local_idx].wire_meta;
+        } else {
+            rec = asc_ldcg(inbox_meta_gm + flat_row);
+        }
+        const bool ok = ((static_cast<uint32_t>(rec) & kWireArrivalBit) != 0u);
+        uint32_t tok_topk = 0u, alpha_bits = 0u;
+        simt::unpack_wire_meta_8b(rec, tok_topk, alpha_bits);
+        const uint32_t token = P == 6u ? tok_topk / 6u : P == 8u ? tok_topk / 8u :
+                               P == 32u ? tok_topk / 32u : tok_topk / P;
+        const uint32_t topk_pos = tok_topk - token * P;
+        const uint32_t rid = topk_pos * Tmax + token;
+        const uint64_t max_rids = static_cast<uint64_t>(P) * Tmax;
+        if (!ok || token >= Tmax || topk_pos >= P || static_cast<uint64_t>(rid) >= max_rids) {
+            if (asc_atomic_add(ub_err, 1u) == 0u) {
+                ub_err[1] = static_cast<uint32_t>(ErrorCode::kInvalidParamOrRoute);
+                ub_err[2] = b;
+                ub_err[3] = Tmax;
+                ub_err[4] = token;
+            }
+        } else {
+            const uint32_t rbase = m * 5u;
+            asc_stcg(row_desc_gm + rbase + 0u, cur_src);
+            asc_stcg(row_desc_gm + rbase + 1u, token);
+            asc_stcg(row_desc_gm + rbase + 2u, topk_pos);
+            asc_stcg(row_desc_gm + rbase + 3u, rid);
+            asc_stcg(row_desc_gm + rbase + 4u, alpha_bits);
+            ub_row_src[m] = cur_src;
+            ub_row_token[m] = token;
+            ub_row_seq[m] = flat_row;
+            ub_src_end[m] = (lo + 1u < nseg) ? segments[lo + 1u].dst_row : valid;
+        }
+    }
+    asc_threadfence();
+}
+
 // 1-warp SIMT abort poll: replaces 1 + kNumPools + R (70) serial scalar asc_load_dev reads
 // (~10-11 us per call on A5) with 3 parallel asc_ldcg + asc_ballot (~0.4 us).
 template <int = 0>
@@ -2626,7 +3101,7 @@ struct DeviceIO {
             kRingRemBaseOff + static_cast<uint64_t>(r) * kSignalStrideBytes);
     }
     __aicore__ bool all_async_copies_drained(const DispatchPrivateLayout& l) const {
-        if (!batch_metadata(run) || pool_size == 1u) return true;
+        if ((!batch_metadata(run) && !is_split32_16tx16rx(run)) || pool_size == 1u) return true;
         for (uint32_t r = 0u; r < kAsyncCopyRingDepth; ++r) {
             if (DeviceMemOps::load32(ring_rem_ptr(l, local_id, r)) != 0u) return false;
         }
@@ -2638,12 +3113,15 @@ struct DeviceIO {
     // for unclaimed tails, so forward progress never requires an idle peer.
     template <bool kEnableTrace>
     __aicore__ bool help_copy(const DispatchPrivateLayout& l, DispatchTrace<kEnableTrace>& trace) {
-        if (!batch_metadata(run) || pool_size == 1u) return false;
+        const bool split32 = is_split32_16tx16rx(run);
+        if ((!batch_metadata(run) && !split32) || pool_size == 1u) return false;
         if (load_ctrl(l, kCtrlAnyCopyTaskOffered) == 0u) return false;
         const uint32_t max_owners = run.shape.local_experts() < kMaxParallelOwners
             ? run.shape.local_experts() : kMaxParallelOwners;
         const uint32_t owners = pool_size < max_owners ? pool_size : max_owners;
-        const uint32_t owner_base = arrival_owner_base(run.shape.rank, pool_size, run.shape.local_experts());
+        const uint32_t owner_base = split32
+            ? kSplit32TxWorkers
+            : arrival_owner_base(run.shape.rank, pool_size, run.shape.local_experts());
         const uint32_t size = owners * kTaskSlots;
         auto* result = ub_at<uint64_t>(kUbMetaOff);
         asc_vf_call<vf_claim_task<>>(dim3(kSimtWarpSize, 1, 1),
@@ -2671,7 +3149,7 @@ struct DeviceIO {
         const uint32_t g = desc->gen;
         const uint32_t r = desc->ring_idx;
         mte_copy_routed_block_payload(payload, 0u, kTaskRows, ub_base, run, l,
-            s, rows, desc->src, desc->token, desc->seq, nullptr, desc->begin);
+            s, rows, desc->src, desc->token, desc->seq, nullptr, desc->begin, split32);
         pipe_fence<PIPE_MTE3, PIPE_S>(5u);
         DeviceMemOps::barrier_ddr();
         DeviceMemOps::store64(&task->state, tag + 1u);
@@ -3731,6 +4209,854 @@ struct DeviceIO {
             if (done) break;
             backoff();
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Split32 (32-core: 16 TX [0..15] + 16 RX [16..31], 16+8+7 split-domain URMA,
+    // expert-indexed inbox with 64 B stride / 8 B wire count-in-Ready)
+    // -------------------------------------------------------------------------
+
+    __aicore__ __gm__ uint32_t* phase0_done_ptr(const DispatchPrivateLayout& l, uint32_t tx_w) const {
+        return region_ptr<uint32_t>(
+            run.workspace_base, run.regions.d_send_staging,
+            l.phase0_done_off + static_cast<uint64_t>(tx_w) * kSplit32ReadyStrideBytes);
+    }
+
+    __aicore__ uint64_t ready_val_slot_addr(const DispatchPrivateLayout& l, uint32_t tx_w, uint32_t seq) const {
+        return run.workspace_base + run.regions.d_send_staging.offset + l.ready_val_src_off +
+               (static_cast<uint64_t>(tx_w) * kSplit32MaxReadyValsPerWorker + seq) * sizeof(uint64_t);
+    }
+
+    template <uint32_t TopK>
+    __aicore__ void split32_tx_scan_tiles(const DispatchPrivateLayout& l) {
+        const auto& shape = run.shape;
+        if (shape.num_tokens == 0u) return;
+        const uint32_t P = TopK ? TopK : shape.num_topk;
+        const uint32_t tile = kRouteTileMult * (kSimtWarpSize / P) * (kDispatchSimtMetaThreads / kSimtWarpSize);
+        auto* routes = region_ptr<SrcRouteEntry>(
+            run.workspace_base, run.regions.d_send_staging, l.src_expert_routes_off);
+        auto* indices = reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.topk_idx));
+        auto* weights_gm = reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.topk_weights));
+        const bool has_wgt = (run.topk_weights != 0u);
+        const PipeEvent<PIPE_MTE2, PIPE_V> full{0u};
+        const PipeEvent<PIPE_V, PIPE_MTE2> empty{0u};
+
+        auto issue_tile = [&](uint32_t pos, uint32_t b) __aicore__ {
+            const uint32_t left = shape.num_tokens - pos;
+            const uint32_t rows = left < tile ? left : tile;
+            const uint32_t idx_bytes = rows * P * static_cast<uint32_t>(sizeof(uint64_t));
+            auto* idx = ub_base + kUbS32TopkBufOff + b * kRouteTileBytes;
+            copy_gm_to_ub(idx, indices + uint64_t{pos} * P * sizeof(uint64_t), 1u, idx_bytes, idx_bytes);
+            if (has_wgt) {
+                const uint32_t wgt_bytes = rows * P * static_cast<uint32_t>(sizeof(uint32_t));
+                auto* wgt = ub_base + kUbS32TopkBufOff + 2u * kRouteTileBytes + b * kRouteWgtTileBytes;
+                copy_gm_to_ub(wgt, weights_gm + uint64_t{pos} * P * sizeof(uint32_t), 1u, wgt_bytes, wgt_bytes);
+            }
+            notify<PIPE_MTE2, PIPE_V>(full, b);
+        };
+
+        issue_tile(0u, 0u);
+        uint32_t buf = 0u;
+        for (uint32_t begin = 0u; begin < shape.num_tokens; begin += tile, buf ^= 1u) {
+            const uint32_t next = begin + tile;
+            if (next < shape.num_tokens) {
+                if (begin >= tile) wait<PIPE_V, PIPE_MTE2>(empty, buf ^ 1u);
+                issue_tile(next, buf ^ 1u);
+            }
+            const uint32_t left = shape.num_tokens - begin;
+            const uint32_t rows = left < tile ? left : tile;
+            auto* idx = ub_base + kUbS32TopkBufOff + buf * kRouteTileBytes;
+            auto* wgt = has_wgt
+                ? reinterpret_cast<__ubuf__ const uint32_t*>(
+                      ub_base + kUbS32TopkBufOff + 2u * kRouteTileBytes + buf * kRouteWgtTileBytes)
+                : nullptr;
+            wait<PIPE_MTE2, PIPE_V>(full, buf);
+            asc_vf_call<vf_split32_tx_route_tile<TopK>>(
+                dim3(kDispatchSimtMetaThreads, 1, 1),
+                reinterpret_cast<__ubuf__ const uint64_t*>(idx), wgt,
+                ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<UbRouteEntry>(kUbS32RoutesOff),
+                ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff),
+                routes, begin, rows, P, shape.num_experts, l.src_slot_cap);
+            if (begin + 2u * tile < shape.num_tokens) notify<PIPE_V, PIPE_MTE2>(empty, buf);
+        }
+    }
+
+    template <uint32_t TopK, bool CollectSelf>
+    __aicore__ void split32_rx_scan_tiles(
+        const DispatchPrivateLayout& l, uint32_t t0, uint32_t t1, uint32_t my_e
+    ) {
+        const auto& shape = run.shape;
+        const uint32_t scan_begin = CollectSelf ? 0u : t0;
+        const uint32_t scan_end = CollectSelf ? shape.num_tokens : t1;
+        if (scan_begin >= scan_end) return;
+
+        const uint32_t P = TopK ? TopK : shape.num_topk;
+        const uint32_t tile = kRouteTileMult * (kSimtWarpSize / P) * (kDispatchSimtMetaThreads / kSimtWarpSize);
+        const uint32_t L = shape.local_experts();
+        const uint32_t R = shape.num_ranks;
+        auto* self_meta_gm = region_ptr<uint64_t>(
+            run.workspace_base, run.regions.d_recv_inbox,
+            l.inbox_meta_off + (static_cast<uint64_t>(my_e) * R + shape.rank) * l.recv_slot_cap * sizeof(uint64_t));
+        auto* indices = reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.topk_idx));
+        auto* weights_gm = reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.topk_weights));
+        const bool has_wgt = CollectSelf && (run.topk_weights != 0u);
+        const PipeEvent<PIPE_MTE2, PIPE_V> full{0u};
+        const PipeEvent<PIPE_V, PIPE_MTE2> empty{0u};
+
+        auto issue_tile = [&](uint32_t pos, uint32_t b) __aicore__ {
+            const uint32_t left = scan_end - pos;
+            const uint32_t rows = left < tile ? left : tile;
+            const uint32_t idx_bytes = rows * P * static_cast<uint32_t>(sizeof(uint64_t));
+            auto* idx = ub_base + kUbS32TopkBufOff + b * kRouteTileBytes;
+            copy_gm_to_ub(idx, indices + uint64_t{pos} * P * sizeof(uint64_t), 1u, idx_bytes, idx_bytes);
+            if (has_wgt) {
+                const uint32_t wgt_bytes = rows * P * static_cast<uint32_t>(sizeof(uint32_t));
+                auto* wgt = ub_base + kUbS32TopkBufOff + 2u * kRouteTileBytes + b * kRouteWgtTileBytes;
+                copy_gm_to_ub(wgt, weights_gm + uint64_t{pos} * P * sizeof(uint32_t), 1u, wgt_bytes, wgt_bytes);
+            }
+            notify<PIPE_MTE2, PIPE_V>(full, b);
+        };
+
+        issue_tile(scan_begin, 0u);
+        uint32_t buf = 0u;
+        for (uint32_t begin = scan_begin; begin < scan_end; begin += tile, buf ^= 1u) {
+            const uint32_t next = begin + tile;
+            if (next < scan_end) {
+                if (begin >= scan_begin + tile) wait<PIPE_V, PIPE_MTE2>(empty, buf ^ 1u);
+                issue_tile(next, buf ^ 1u);
+            }
+            const uint32_t left = scan_end - begin;
+            const uint32_t rows = left < tile ? left : tile;
+            auto* idx = ub_base + kUbS32TopkBufOff + buf * kRouteTileBytes;
+            auto* wgt = has_wgt
+                ? reinterpret_cast<__ubuf__ const uint32_t*>(
+                      ub_base + kUbS32TopkBufOff + 2u * kRouteTileBytes + buf * kRouteWgtTileBytes)
+                : nullptr;
+            wait<PIPE_MTE2, PIPE_V>(full, buf);
+            asc_vf_call<vf_split32_rx_route_tile<TopK, CollectSelf>>(
+                dim3(kDispatchSimtMetaThreads, 1, 1),
+                reinterpret_cast<__ubuf__ const uint64_t*>(idx), wgt,
+                ub_at<UbRouteEntry>(kUbS32RxSelfRoutesOff),
+                ub_at<uint32_t>(kUbS32RxErrOff) + 6u,
+                ub_at<uint32_t>(kUbS32RxErrOff),
+                region_ptr<uint32_t>(run.workspace_base, run.regions.expect_mask, 0u),
+                region_ptr<uint32_t>(run.workspace_base, run.regions.return_map, 0u),
+                self_meta_gm, begin, rows, t0, t1, shape.num_max_tokens_per_rank,
+                P, shape.num_experts, shape.rank * L + my_e, l.recv_slot_cap);
+            if (begin + 2u * tile < scan_end) notify<PIPE_V, PIPE_MTE2>(empty, buf);
+        }
+    }
+
+    template <bool kEnableTrace>
+    __aicore__ bool split32_pool_barrier_5(const DispatchPrivateLayout& l, DispatchTrace<kEnableTrace>& trace) {
+        DeviceMemOps::barrier_ddr();
+        store_barrier_tag(l, local_id, pack_barrier_tag(run.epoch, 5u));
+        uint64_t wait_begin = 0ull;
+        uint32_t wait_iters = 1u;
+        for (;;) {
+            if (help_copy(l, trace)) {
+                ++wait_iters;
+                continue;
+            }
+            if (all_barrier_tags_reached(l, 5u)) {
+                DeviceMemOps::barrier_ddr();
+                if constexpr (kEnableTrace) {
+                    if (wait_begin != 0ull) {
+                        trace.end(TraceEvent::kPoolBarrierWait, wait_begin, 5u, pool_size,
+                                  wait_iters - 1u, kTraceSideLifecycle);
+                    }
+                }
+                return !local_abort_active();
+            }
+            if constexpr (kEnableTrace) {
+                if (wait_begin == 0ull) wait_begin = trace.now();
+            }
+            if ((wait_iters & 15u) == 0u && stopped()) {
+                return false;
+            }
+            ++wait_iters;
+            backoff();
+        }
+    }
+
+    template <bool kEnableTrace>
+    __aicore__ bool run_split32_tx(
+        const DispatchPrivateLayout& l,
+        DispatchTrace<kEnableTrace>& trace,
+        ErrorCode& err_code,
+        ObjectKind& err_kind,
+        uint32_t& err_obj_id,
+        uint32_t& err_expected,
+        uint32_t& err_observed
+    ) {
+#if !DG_DISPATCH_HAS_TILEXR_UDMA
+        (void)l; (void)trace;
+        err_code = ErrorCode::kTransportFailure;
+        err_kind = ObjectKind::kCommQueue;
+        err_obj_id = local_id;
+        err_expected = 1u;
+        err_observed = 0u;
+        return false;
+#else
+        const uint32_t R = run.shape.num_ranks;
+        const uint32_t r = run.shape.rank;
+        const uint32_t L = run.shape.local_experts();
+        const uint32_t H = run.shape.hidden;
+        const uint32_t P = run.shape.num_topk;
+        const uint32_t sf_bytes = static_cast<uint32_t>(sf1_row_bytes(H));
+        const SendOrderMode mode = send_order_mode(run);
+        const uint32_t cap_per_exp = l.src_slot_cap;
+
+        clear_worker_error(l, local_id);
+        if (local_id == 0u) {
+            for (uint32_t c = 0u; c < kNumCtrlScalars; ++c) {
+                store_ctrl(l, static_cast<CtrlScalarId>(c), 0u);
+            }
+            DeviceMemOps::barrier_ddr();
+            store_barrier_tag(l, 0u, pack_barrier_tag(run.epoch, 1u));
+        }
+
+        // O(1) direct bind of this TX worker's 1..2 compact SQs (zero channel table scan!).
+        auto* channels = reinterpret_cast<const CommChannelDesc*>(static_cast<uintptr_t>(run.comm_channels_ptr));
+        const uint32_t sq_count = (local_id + 1u < kSplit32TxWorkers) ? 2u : 1u;
+        uint64_t remote_active_off[kSplit32MaxSqsPerTx] = {0u, 0u};
+        for (uint32_t s = 0u; s < sq_count; ++s) {
+            const auto& ch = channels[local_id * kSplit32MaxSqsPerTx + s];
+            if (!data_qs[s].bind(ch, true) || !data_qs[s].has_fast_cache) {
+                err_code = ErrorCode::kTransportFailure;
+                err_kind = ObjectKind::kCommQueue;
+                err_obj_id = local_id * kSplit32MaxSqsPerTx + s;
+                err_expected = 0u;
+                err_observed = data_qs[s].error ? data_qs[s].error : 4u;
+                return false;
+            }
+            remote_active_off[s] = ch.remote_active_offset;
+        }
+        num_data_qs = sq_count;
+
+        // Overlap 4..8 KiB MTE2 peer_cache prefetch with 1-warp SIMT own-map build (0 GM reads).
+        auto* ub_cache_base = ub_at<DispatchTileXRPeerCacheEntry>(kUbS32PeerCacheOff);
+        for (uint32_t s = 0u; s < sq_count; ++s) {
+            data_qs[s].load_peer_cache_to_ub(ub_cache_base + s * R, R);
+        }
+        pipe_fence<PIPE_S, PIPE_V>(5u);
+        asc_vf_call<vf_split32_init_own_map<>>(
+            dim3(kSimtWarpSize, 1, 1),
+            ub_at<uint8_t>(kUbS32OwnMapOff), ub_at<uint32_t>(kUbS32BucketCntOff),
+            ub_at<Split32BucketInfo>(kUbS32BucketInfoOff), ub_at<uint32_t>(kUbS32GroupSpanOff),
+            ub_at<uint32_t>(kUbS32ErrOff),
+            static_cast<uint32_t>(mode), R, L, r, local_id);
+
+        // Stage 1: pure-UB single-pass route bucketing (0 GM writes unless extreme >4x skew).
+        const uint64_t t_scan = trace.now();
+        switch (P) {
+            case 6u: split32_tx_scan_tiles<6u>(l); break;
+            case 8u: split32_tx_scan_tiles<8u>(l); break;
+            case 32u: split32_tx_scan_tiles<32u>(l); break;
+            default: split32_tx_scan_tiles<0u>(l); break;
+        }
+        pipe_fence<PIPE_V, PIPE_S>(5u);
+        if constexpr (kEnableTrace) {
+            trace.end(TraceEvent::kFusedRouteMetaCount, t_scan, run.shape.num_tokens, P, local_id, kTraceSideMeta);
+        }
+        auto* ub_err = ub_at<uint32_t>(kUbS32ErrOff);
+        if (ub_err[0] != 0u) {
+            err_code = static_cast<ErrorCode>(ub_err[1]);
+            err_kind = ObjectKind::kNone;
+            err_obj_id = ub_err[2];
+            err_expected = ub_err[3];
+            err_observed = ub_err[4];
+            return false;
+        }
+
+        // Submit helper: pack experts [e_begin, e_end) on (phase, sq_slot) into <= 128-BB Doorbells
+        // with per-expert Data+SF+Meta-First / Ready-Tail (64 B stride, 8 B wire count-in-Ready).
+        auto* ub_cnt = ub_at<const uint32_t>(kUbS32BucketCntOff);
+        auto* ub_info = ub_at<const Split32BucketInfo>(kUbS32BucketInfoOff);
+        auto* ub_span = ub_at<const uint32_t>(kUbS32GroupSpanOff);
+        auto* ub_ranges = ub_at<Split32WqeRange>(kUbS32RangesOff);
+        auto* src_routes = region_ptr<SrcRouteEntry>(
+            run.workspace_base, run.regions.d_send_staging, l.src_expert_routes_off);
+        const uint64_t meta_src_base = run.workspace_base + run.regions.d_send_staging.offset + l.batch_meta_src_off;
+        const uint64_t sf_src_base = run.workspace_base + run.regions.d_send_staging.offset + l.batch_sf_src_off;
+
+        uint32_t wqe_buf_idx = 0u;
+        uint32_t ready_seq = 0u;
+
+        auto wait_sq_room = [&](DispatchQueue& q, uint32_t need_bb, uint32_t need_cq) __aicore__ -> bool {
+            uint32_t iters = 0u;
+            while (q.free_sq_bbs() < need_bb || q.free_cq_slots() < need_cq) {
+                q.poll();
+                if (q.error != 0u) {
+                    err_code = ErrorCode::kTransportFailure;
+                    err_kind = ObjectKind::kCommQueue;
+                    err_obj_id = local_id;
+                    err_expected = 0u;
+                    err_observed = q.error;
+                    return false;
+                }
+                if ((++iters & 15u) == 0u && stopped()) return false;
+                backoff();
+            }
+            return true;
+        };
+
+        auto submit_sq_experts = [&](uint32_t sq_slot, uint32_t ph, uint32_t e_begin, uint32_t e_end) __aicore__ -> bool {
+            if (sq_slot >= sq_count) return true;
+            DispatchQueue& q = data_qs[sq_slot];
+            auto* ub_cache = ub_cache_base + sq_slot * R;
+            const uint64_t act_off = remote_active_off[sq_slot];
+
+            uint32_t cur_e = e_begin;
+            uint32_t cur_b = ub_span[((ph * kSplit32MaxSqsPerTx + sq_slot) * L + cur_e) * 2u + 0u];
+            uint32_t cur_row = 0u;
+
+            while (cur_e < e_end) {
+                const uint32_t e_b_end = ub_span[((ph * kSplit32MaxSqsPerTx + sq_slot) * L + cur_e) * 2u + 1u];
+                if (cur_b >= e_b_end) {
+                    ++cur_e;
+                    if (cur_e < e_end) {
+                        cur_b = ub_span[((ph * kSplit32MaxSqsPerTx + sq_slot) * L + cur_e) * 2u + 0u];
+                        cur_row = 0u;
+                    }
+                    continue;
+                }
+
+                // Ensure immutable ready_val slots never alias live WQEs on any SQ of this TX worker.
+                if (ready_seq + kFastWqeMaxRanges > kSplit32MaxReadyValsPerWorker) {
+                    while (!all_send_queues_drained()) {
+                        if (transport_error() != 0u) {
+                            err_code = ErrorCode::kTransportFailure;
+                            err_kind = ObjectKind::kCommQueue;
+                            err_obj_id = local_id;
+                            err_expected = 0u;
+                            err_observed = transport_error();
+                            return false;
+                        }
+                        if (stopped()) return false;
+                        backoff();
+                    }
+                    ready_seq = 0u;
+                }
+
+                if (!wait_sq_room(q, kBatchMinBbs + 2u, 1u)) return false;
+                const uint32_t free_bb = q.free_sq_bbs();
+                const uint32_t max_bb = (free_bb < kFastWqeMaxBatchBbs) ? free_bb : kFastWqeMaxBatchBbs;
+
+                uint32_t nr = 0u;
+                uint32_t jobs = 0u;
+                uint32_t bb_cur = 0u;
+                uint32_t total_rows_db = 0u;
+
+                while (cur_e < e_end && nr < kFastWqeMaxRanges) {
+                    const uint32_t b_end = ub_span[((ph * kSplit32MaxSqsPerTx + sq_slot) * L + cur_e) * 2u + 1u];
+                    if (cur_b >= b_end) {
+                        ++cur_e;
+                        if (cur_e < e_end) {
+                            cur_b = ub_span[((ph * kSplit32MaxSqsPerTx + sq_slot) * L + cur_e) * 2u + 0u];
+                            cur_row = 0u;
+                        }
+                        continue;
+                    }
+
+                    // Pack one expert segment [exp_nr_begin .. nr): Data+SF+Meta contiguous, then Ready tail.
+                    const uint32_t exp_nr_begin = nr;
+                    uint32_t exp_dm_bbs = 0u;
+                    uint32_t exp_ready_cnt = 0u;
+                    bool exp_any_data = false;
+
+                    while (cur_b < b_end && nr < kFastWqeMaxRanges) {
+                        const uint32_t cnt = ub_cnt[cur_b];
+                        const uint32_t rem = (cnt > cur_row) ? (cnt - cur_row) : 0u;
+                        const uint32_t used_bb = bb_cur + exp_dm_bbs + exp_ready_cnt;
+                        const uint32_t room_bb = (max_bb > used_bb) ? (max_bb - used_bb) : 0u;
+                        if (rem == 0u) {
+                            if (room_bb < 1u) break;
+                            const auto& bi = ub_info[cur_b];
+                            auto* rg = ub_ranges + (nr++);
+                            rg->x_dst_rel = 0u;
+                            rg->sf_dst_rel = 0u;
+                            rg->meta_dst_rel = 0u;
+                            rg->ready_dst_rel = act_off + l.inbox_chunk_ready_off +
+                                                (static_cast<uint64_t>(bi.e_local) * R + r) * kSplit32ReadyStrideBytes;
+                            rg->ready_src_addr = ready_val_slot_addr(l, local_id, ready_seq++);
+                            rg->ready_val = pack_expert_ready_64(run.epoch, 0u, true);
+                            rg->peer = bi.peer;
+                            rg->e_local = bi.e_local;
+                            rg->bucket = cur_b;
+                            rg->row_begin = 0u;
+                            rg->rows = 0u;
+                            rg->bb_begin = bb_cur + exp_dm_bbs;
+                            rg->ready_bb = 0u;  // patched after expert segment
+                            rg->job_begin = jobs;
+                            jobs += 1u;
+                            rg->job_end = jobs;
+                            rg->ready_flags = 0u;
+                            ++exp_ready_cnt;
+                            ++cur_b;
+                            cur_row = 0u;
+                        } else {
+                            // Data + SF (1 BB) + Meta (1 BB) + Ready (1 BB)
+                            if (room_bb < 4u) break;
+                            const uint32_t avail_data_bbs = room_bb - 3u;
+                            const uint32_t max_rows = (avail_data_bbs / kFastWqeDataBbs) * kFastWqeRowsPerJob +
+                                                      ((avail_data_bbs % kFastWqeDataBbs) ? 1u : 0u);
+                            const uint32_t n = (rem < max_rows) ? rem : max_rows;
+                            if (n == 0u) break;
+                            const bool is_final = (cur_row + n == cnt);
+                            const uint32_t data_jobs = (n + kFastWqeRowsPerJob - 1u) / kFastWqeRowsPerJob;
+                            const uint32_t dm_bb = fast_wqe_data_bbs(n) + 2u;  // Data + SF + Meta
+                            const auto& bi = ub_info[cur_b];
+                            const uint64_t flat_row0 =
+                                (static_cast<uint64_t>(bi.e_local) * R + r) * cap_per_exp + cur_row;
+
+                            auto* rg = ub_ranges + (nr++);
+                            rg->x_dst_rel = act_off + l.inbox_payload_off + flat_row0 * H;
+                            rg->sf_dst_rel = act_off + l.inbox_sf_off + flat_row0 * sf_bytes;
+                            rg->meta_dst_rel = act_off + l.inbox_meta_off + flat_row0 * sizeof(uint64_t);
+                            rg->ready_dst_rel = act_off + l.inbox_chunk_ready_off +
+                                                (static_cast<uint64_t>(bi.e_local) * R + r) * kSplit32ReadyStrideBytes;
+                            rg->ready_src_addr = ready_val_slot_addr(l, local_id, ready_seq++);
+                            rg->ready_val = pack_expert_ready_64(run.epoch, cur_row + n, is_final);
+                            rg->peer = bi.peer;
+                            rg->e_local = bi.e_local;
+                            rg->bucket = cur_b;
+                            rg->row_begin = cur_row;
+                            rg->rows = n;
+                            rg->bb_begin = bb_cur + exp_dm_bbs;
+                            rg->ready_bb = 0u;  // patched after expert segment
+                            rg->job_begin = jobs;
+                            jobs += data_jobs + 3u;  // Data + SF + Meta + Ready
+                            rg->job_end = jobs;
+                            rg->ready_flags = 0u;
+                            exp_dm_bbs += dm_bb;
+                            ++exp_ready_cnt;
+                            exp_any_data = true;
+                            total_rows_db += n;
+                            cur_row += n;
+                            if (is_final) {
+                                ++cur_b;
+                                cur_row = 0u;
+                            } else {
+                                break;  // Split hot bucket -> flush this Doorbell
+                            }
+                        }
+                    }
+
+                    if (nr == exp_nr_begin) break;  // Doorbell full
+
+                    // Patch per-expert Ready-Tail BBs and SO|FENCE flags.
+                    const uint32_t ready_base_bb = bb_cur + exp_dm_bbs;
+                    for (uint32_t k = 0u; k < exp_ready_cnt; ++k) {
+                        auto* rg = ub_ranges + (exp_nr_begin + k);
+                        rg->ready_bb = ready_base_bb + k;
+                        if (exp_any_data && (k == 0u || k + 1u == exp_ready_cnt)) {
+                            rg->ready_flags = DispatchQueue::kOrderedFlags;
+                        }
+                    }
+                    bb_cur = ready_base_bb + exp_ready_cnt;
+
+                    if (cur_b < b_end) break;  // Room exhausted mid-expert -> flush Doorbell
+                }
+
+                if (nr == 0u) break;
+                // Mark completion on the very last Ready BB of the Doorbell.
+                ub_ranges[nr - 1u].ready_flags |= TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION;
+
+                const uint32_t buf_idx = wqe_buf_idx;
+                wqe_buf_idx = (buf_idx + 1u) % kNumFastWqeBufs;
+                const uint32_t scratch_off = kUbFastWqeScratchOff + buf_idx * kFastWqeBufBytes;
+                const uint64_t t_db = trace.now();
+                asc_sync_data_barrier(DSB_UB);
+                pipe_fence<PIPE_S, PIPE_V>(5u);
+                asc_vf_call<vf_build_split32_wqes<>>(
+                    dim3(kDispatchSimtWqeThreads, 1, 1),
+                    ub_ranges, ub_cache, ub_at<const UbRouteEntry>(kUbS32RoutesOff),
+                    ub_at<uint64_t>(scratch_off), src_routes, cap_per_exp, L, H, sf_bytes,
+                    run.input_x, run.input_x_sf, meta_src_base, sf_src_base,
+                    jobs, q.head, q.sq_depth(), q.local_token_hi);
+                pipe_fence<PIPE_V, PIPE_MTE3>(DispatchQueue::kEvFastWqeBase + buf_idx);
+                q.flush_fast_wqe_bbs(ub_at<uint8_t>(scratch_off), buf_idx, bb_cur, 1u);
+                q.commit_fast_wqes(buf_idx);
+                if constexpr (kEnableTrace) {
+                    const uint64_t issued = trace.now();
+                    trace.record(TraceEvent::kSendDoorbell, t_db, issued, sq_slot, ph,
+                                 total_rows_db * l.row_payload_stride, kTraceSideSend);
+                }
+            }
+            return true;
+        };
+
+        // Phase 0 send order:
+        //   - On FM+2port workers (8..14): sq_slot=1 (FullMesh) first, then sq_slot=0 (2-port CLOS)
+        //   - On 6-port workers (0..7): sq_slot=0 (intra 6-port), sq_slot=1 (inter 6-port)
+        //   - Doorbell cadence: local 0 alone -> local 1 alone -> local 2..L-1 merged (per-expert Ready)
+        const uint32_t sq_first = (local_id >= 8u && sq_count > 1u) ? 1u : 0u;
+        const uint32_t sq_second = 1u - sq_first;
+
+        auto run_phase0_wave = [&](uint32_t eb, uint32_t ee) __aicore__ -> bool {
+            if (eb >= ee) return true;
+            if (!submit_sq_experts(sq_first, 0u, eb, ee)) return false;
+            if (sq_count > 1u && !submit_sq_experts(sq_second, 0u, eb, ee)) return false;
+            return true;
+        };
+
+        if (!run_phase0_wave(0u, 1u)) return false;
+        if (L > 1u && !run_phase0_wave(1u, 2u)) return false;
+        if (L > 2u && !run_phase0_wave(2u, L)) return false;
+
+        // Phase 0 -> Phase 1 transition (rank_cq enabled by default; disable via kFlagDisableRankCqSync).
+        if (mode != SendOrderMode::kFlat) {
+            if (is_rank_cq_sync_enabled(run)) {
+                uint32_t iters = 0u;
+                for (;;) {
+                    bool drained = true;
+                    for (uint32_t s = 0u; s < sq_count; ++s) {
+                        data_qs[s].poll();
+                        if (data_qs[s].error != 0u) {
+                            err_code = ErrorCode::kTransportFailure;
+                            err_kind = ObjectKind::kCommQueue;
+                            err_obj_id = local_id;
+                            err_expected = 0u;
+                            err_observed = data_qs[s].error;
+                            return false;
+                        }
+                        if (!data_qs[s].drained()) drained = false;
+                    }
+                    if (drained) break;
+                    if ((++iters & 15u) == 0u && stopped()) return false;
+                    backoff();
+                }
+                release_signal_after_pipe_s(phase0_done_ptr(l, local_id), run.epoch);
+                uint32_t wait_iters = 0u;
+                auto* out_ready = ub_at<uint32_t>(kUbStopResOff);
+                for (;;) {
+                    asc_vf_call<vf_split32_check_phase0_done<>>(
+                        dim3(kSimtWarpSize, 1, 1), phase0_done_ptr(l, 0u), run.epoch, out_ready);
+                    pipe_fence<PIPE_V, PIPE_S>(5u);
+                    if (out_ready[0] != 0u) break;
+                    if ((++wait_iters & 15u) == 0u && stopped()) return false;
+                    backoff();
+                }
+                DeviceMemOps::barrier_ddr();
+            }
+
+            // Phase 1: send remaining CLOS peers (e0..L-1 merged 1 Doorbell per SQ, per-expert Ready).
+            if (!submit_sq_experts(0u, 1u, 0u, L)) return false;
+            if (sq_count > 1u && local_id < 8u && !submit_sq_experts(1u, 1u, 0u, L)) return false;
+        }
+
+        // Stage 4: Drain all SQs while immediately assisting RX with help_copy!
+        task_cursor = (local_id * kTaskSlots) % ((L < kMaxParallelOwners ? L : kMaxParallelOwners) * kTaskSlots);
+        {
+            uint32_t drain_iters = 1u;
+            while (!all_send_queues_drained()) {
+                if ((drain_iters & 15u) == 0u && stopped()) return false;
+                if (transport_error() != 0u) {
+                    err_code = ErrorCode::kTransportFailure;
+                    err_kind = ObjectKind::kCommQueue;
+                    err_obj_id = local_id;
+                    err_expected = 0u;
+                    err_observed = transport_error();
+                    return false;
+                }
+                if (help_copy(l, trace)) {
+                    ++drain_iters;
+                    continue;
+                }
+                ++drain_iters;
+                backoff();
+            }
+        }
+
+        if (!split32_pool_barrier_5(l, trace)) return false;
+        close_payload();
+
+        if (local_id == 0u) {
+            const uint64_t t_end = trace.now();
+            const uint32_t total_blocks = load_ctrl(l, kCtrlNextBlockB);
+            publish_nblocks_and_d_end(total_blocks, run.epoch);
+            if constexpr (kEnableTrace) {
+                trace.end(TraceEvent::kDEndPublish, t_end, total_blocks, run.epoch, 0u, kTraceSideLifecycle);
+            }
+        }
+        return true;
+#endif
+    }
+
+    template <bool kEnableTrace>
+    __aicore__ bool run_split32_rx(
+        const DispatchPrivateLayout& l,
+        DispatchTrace<kEnableTrace>& trace,
+        ErrorCode& err_code,
+        ObjectKind& err_kind,
+        uint32_t& err_obj_id,
+        uint32_t& err_expected,
+        uint32_t& err_observed
+    ) {
+        const uint32_t R = run.shape.num_ranks;
+        const uint32_t r = run.shape.rank;
+        const uint32_t T = run.shape.num_tokens;
+        const uint32_t P = run.shape.num_topk;
+        const uint32_t L = run.shape.local_experts();
+        const uint32_t B = run.shape.num_block_slots;
+        const uint32_t rx_id = local_id - kSplit32TxWorkers;  // [0..15]
+        const bool is_owner = (rx_id < L);
+        const uint32_t my_e = is_owner ? rx_id : 0u;
+
+        clear_worker_error(l, local_id);
+        auto* ub_err = ub_at<uint32_t>(kUbS32RxErrOff);
+        auto* state = ub_at<SourceProgress>(kUbS32RxStateOff);
+        auto* ub_final = ub_at<uint32_t>(kUbS32RxFinalOff);
+        pipe_fence<PIPE_S, PIPE_V>(5u);
+        asc_vf_call<vf_split32_rx_init<>>(
+            dim3(kSimtWarpSize, 1, 1),
+            state, ub_final, ub_err,
+            worker_tasks(l, local_id),
+            reinterpret_cast<__gm__ uint8_t*>(ring_rem_ptr(l, local_id, 0u)),
+            R, is_owner ? 1u : 0u);
+        if (is_owner) {
+            next_ring_slot = 0u;
+            offered_any_flag = false;
+            pipe_fence<PIPE_V, PIPE_S>(5u);
+            DeviceMemOps::barrier_ddr();
+            store_barrier_tag(l, local_id, pack_barrier_tag(run.epoch, 1u));
+        }
+
+        // Decoupled Stage 1 on RX cores:
+        //   - All 16 RX cores write disjoint expect_mask/return_map slices [t0, t1).
+        //   - Owner cores (rx_id < L) simultaneously collect self routes for my_e into UB.
+        const uint32_t t0 = static_cast<uint32_t>(static_cast<uint64_t>(T) * rx_id / kSplit32RxWorkers);
+        const uint32_t t1 = static_cast<uint32_t>(static_cast<uint64_t>(T) * (rx_id + 1u) / kSplit32RxWorkers);
+        if (is_owner) {
+            switch (P) {
+                case 6u: split32_rx_scan_tiles<6u, true>(l, t0, t1, my_e); break;
+                case 8u: split32_rx_scan_tiles<8u, true>(l, t0, t1, my_e); break;
+                case 32u: split32_rx_scan_tiles<32u, true>(l, t0, t1, my_e); break;
+                default: split32_rx_scan_tiles<0u, true>(l, t0, t1, my_e); break;
+            }
+        } else {
+            switch (P) {
+                case 6u: split32_rx_scan_tiles<6u, false>(l, t0, t1, 0u); break;
+                case 8u: split32_rx_scan_tiles<8u, false>(l, t0, t1, 0u); break;
+                case 32u: split32_rx_scan_tiles<32u, false>(l, t0, t1, 0u); break;
+                default: split32_rx_scan_tiles<0u, false>(l, t0, t1, 0u); break;
+            }
+        }
+        pipe_fence<PIPE_V, PIPE_S>(5u);
+        if (ub_err[0] != 0u) {
+            err_code = static_cast<ErrorCode>(ub_err[1]);
+            err_kind = ObjectKind::kNone;
+            err_obj_id = ub_err[2];
+            err_expected = ub_err[3];
+            err_observed = ub_err[4];
+            return false;
+        }
+        DeviceMemOps::barrier_ddr();
+
+        // Wait once for worker 0's ctrl_scalars reset (already done at t < 0.1 us), then atomically
+        // register Stage-1 completion; the 16th RX worker immediately publishes RouteReady!
+        uint32_t ctrl_wait = 0u;
+        while (barrier_tag_epoch(load_barrier_tag(l, 0u)) != run.epoch) {
+            if ((++ctrl_wait & 15u) == 0u && stopped()) return false;
+            backoff();
+        }
+        DeviceMemOps::barrier_ddr();
+        if (atomic_add_ctrl(l, kCtrlRouteDoneCount, 1u) + 1u == kSplit32RxWorkers) {
+            const uint64_t t_rr = trace.now();
+            publish_route_ready(run.epoch);
+            if constexpr (kEnableTrace) {
+                trace.end(TraceEvent::kRouteReadyPublish, t_rr, run.epoch, 0u, 0u, kTraceSideMeta);
+            }
+        }
+
+        const uint32_t owners = L < kMaxParallelOwners ? L : kMaxParallelOwners;
+        task_cursor = (rx_id * kTaskSlots) % (owners * kTaskSlots);
+
+        if (!is_owner) {
+            // Dedicated Copy Helper (10 cores at L=6): enter pool_barrier(5u) and copy CopyTasks nonstop!
+            if (!split32_pool_barrier_5(l, trace)) return false;
+            close_payload();
+            return true;
+        }
+
+        // RX Owner (rx_id < L): populate self rank's entry in UB SourceProgress (0 GM reads!).
+        const uint32_t self_cnt = ub_err[6];
+        auto* self_sp = state + r;
+        self_sp->base = 0u;
+        self_sp->count = self_cnt;
+        self_sp->arrived = self_cnt;
+        self_sp->used = 0u;
+        ub_final[r] = 1u;
+        asc_sync_data_barrier(DSB_UB);
+        if (run.expert_recv_stats != 0u) store_expert_recv_stat(r, my_e, self_cnt);
+
+        auto* ready_gm = region_ptr<uint64_t>(run.workspace_base, run.regions.d_recv_inbox, l.inbox_chunk_ready_off);
+        auto* inbox_meta_gm = region_ptr<uint64_t>(run.workspace_base, run.regions.d_recv_inbox, l.inbox_meta_off);
+        auto* stats_gm = reinterpret_cast<__gm__ uint32_t*>(static_cast<uintptr_t>(run.expert_recv_stats));
+        auto* segs = ub_at<ArrivalSegment>(kUbS32RxSegOff);
+        auto* res = ub_at<ArrivalResult>(kUbS32RxResOff);
+
+        uint32_t first = 0u;
+        uint32_t known_total = kNone;
+        uint32_t tick = 1u;
+
+        while (known_total == kNone || first < known_total) {
+            if ((tick++ & 31u) == 0u && stopped()) return false;
+
+            const uint64_t t_probe = trace.now();
+            pipe_fence<PIPE_S, PIPE_V>(5u);
+            asc_vf_call<vf_split32_probe_arrivals<>>(
+                dim3(kSimtWarpSize, 1, 1),
+                state, ub_final, segs, res, ready_gm, stats_gm,
+                R, L, r, run.epoch, my_e, first, known_total, l.recv_slot_cap);
+            pipe_fence<PIPE_V, PIPE_S>(5u);
+
+            if (res->overflow != 0u) {
+                err_code = ErrorCode::kInsufficientCapacity;
+                err_kind = ObjectKind::kNone;
+                err_obj_id = my_e;
+                err_expected = l.recv_slot_cap;
+                err_observed = res->overflow;
+                return false;
+            }
+            if (known_total == kNone && res->total != kNone) {
+                known_total = res->total;
+                const uint32_t nblks = ceil_div_u32(known_total, kBlockM);
+                publish_expert_block_count(my_e, nblks, run.epoch);
+                if (run.cumulative_local_expert_recv_stats != 0u) {
+                    add_cumulative_recv_stat(my_e, static_cast<int32_t>(known_total));
+                }
+                if constexpr (kEnableTrace) {
+                    trace.end(TraceEvent::kRecvExpertPlanPub, t_probe, my_e, nblks, known_total, kTraceSideRecv);
+                }
+                if (first == known_total) break;
+            }
+
+            const uint32_t valid = res->valid;
+            const uint32_t nseg = res->segments;
+            if (valid == 0u) {
+                if (!help_copy(l, trace)) backoff();
+                continue;
+            }
+
+            // Emit BlockDesc + RowDesc -> PlanReady, then immediately export CopyTasks to 10 idle RX helpers!
+            const uint32_t b = atomic_add_ctrl(l, kCtrlNextBlockB, 1u);
+            const uint32_t s = block_slot(b, B);
+            const uint32_t g = block_gen(b, B);
+            uint32_t free_wait = 0u;
+            while (!acquire_block_free(s, g - 1u)) {
+                if ((++free_wait & 15u) == 0u && stopped()) return false;
+                if (!help_copy(l, trace)) backoff();
+            }
+
+            const uint64_t t_plan = trace.now();
+            auto* blk_gm = reinterpret_cast<__gm__ uint32_t*>(
+                block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s));
+            auto* rows_gm = reinterpret_cast<__gm__ uint32_t*>(
+                row_desc_ptr(run.workspace_base, run.regions, s, 0u));
+            pipe_fence<PIPE_S, PIPE_V>(5u);
+            asc_vf_call<vf_split32_emit_block_plan<>>(
+                dim3(kDispatchSimtEmitThreads, 1, 1),
+                segs, nseg, ub_at<const UbRouteEntry>(kUbS32RxSelfRoutesOff),
+                ub_at<uint32_t>(kUbRowSrcOff), ub_at<uint32_t>(kUbRowTokenOff),
+                ub_at<uint32_t>(kUbRowSeqOff), ub_at<uint32_t>(kUbRowBufOff),
+                ub_err, inbox_meta_gm, blk_gm, rows_gm,
+                r, P, run.shape.num_max_tokens_per_rank, run.epoch, b, my_e, first, valid);
+            pipe_fence<PIPE_V, PIPE_S>(5u);
+            if (ub_err[0] != 0u) {
+                err_code = static_cast<ErrorCode>(ub_err[1]);
+                err_kind = ObjectKind::kLogicalBlock;
+                err_obj_id = ub_err[2];
+                err_expected = ub_err[3];
+                err_observed = ub_err[4];
+                return false;
+            }
+            publish_plan_ready(s, g);
+            if constexpr (kEnableTrace) {
+                trace.end(TraceEvent::kRecvPlanEmit, t_plan, b, s, valid, kTraceSideRecv);
+            }
+
+            // Export 4x32-row CopyTasks to dedicated RX helpers (or inline copy tiny <=32-row tail).
+            if (valid > kTaskRows && b < (1u << 30u)) {
+                uint32_t ring_idx = kNone;
+                for (;;) {
+                    for (uint32_t k = 0u; k < kAsyncCopyRingDepth; ++k) {
+                        const uint32_t cand = (next_ring_slot + k) % kAsyncCopyRingDepth;
+                        if (DeviceMemOps::load32(ring_rem_ptr(l, local_id, cand)) == 0u) {
+                            ring_idx = cand;
+                            break;
+                        }
+                    }
+                    if (ring_idx != kNone) break;
+                    if (stopped()) return false;
+                    if (!help_copy(l, trace)) backoff();
+                }
+                const uint32_t n_tasks = ceil_div_u32(valid, kTaskRows);
+                DeviceMemOps::store32(ring_rem_ptr(l, local_id, ring_idx), n_tasks);
+                DeviceMemOps::barrier_ddr();
+                asc_vf_call<vf_offer_block_tasks<>>(
+                    dim3(kBlockTaskSlots * kTaskRows, 1, 1),
+                    worker_tasks(l, local_id) + ring_idx * kBlockTaskSlots,
+                    0u, valid, n_tasks, s, g, ring_idx, task_tag(run.epoch, b),
+                    ub_at<uint32_t>(kUbRowSrcOff), ub_at<uint32_t>(kUbRowTokenOff), ub_at<uint32_t>(kUbRowSeqOff));
+                pipe_fence<PIPE_V, PIPE_S>(5u);
+                if (!offered_any_flag) {
+                    store_ctrl(l, kCtrlAnyCopyTaskOffered, 1u);
+                    offered_any_flag = true;
+                }
+                next_ring_slot = (ring_idx + 1u) % kAsyncCopyRingDepth;
+            } else {
+                const uint64_t t_cp = trace.now();
+                mte_copy_routed_block_payload(
+                    payload, 0u, kBlockM, ub_base, run, l, s, valid,
+                    ub_at<const uint32_t>(kUbRowSrcOff), ub_at<const uint32_t>(kUbRowTokenOff),
+                    ub_at<const uint32_t>(kUbRowSeqOff), ub_at<const uint32_t>(kUbRowBufOff),
+                    0u, /*flat_inbox_seq=*/true);
+                pipe_fence<PIPE_MTE3, PIPE_S>(kRxDone);
+                publish_x_ready(s, g);
+                if constexpr (kEnableTrace) {
+                    const uint64_t t_xr = trace.now();
+                    trace.record(TraceEvent::kRecvXReadyPub, t_xr, t_xr, b, s, 0u, kTraceSideRecv);
+                    trace.record(TraceEvent::kRecvPayloadCopy, t_cp, t_xr, b, s, valid, kTraceSideRecv);
+                }
+            }
+            first += valid;
+        }
+
+        // Wait for all exported CopyTasks of this owner to finish (helping meanwhile), then rendezvous.
+        while (!all_async_copies_drained(l)) {
+            if (stopped()) return false;
+            if (!help_copy(l, trace)) backoff();
+        }
+        if (!split32_pool_barrier_5(l, trace)) return false;
+        close_payload();
+        return true;
+    }
+
+    template <bool kEnableTrace>
+    __aicore__ bool run_split32_16tx16rx(
+        const DispatchPrivateLayout& l,
+        DispatchTrace<kEnableTrace>& trace,
+        ErrorCode& err_code,
+        ObjectKind& err_kind,
+        uint32_t& err_obj_id,
+        uint32_t& err_expected,
+        uint32_t& err_observed
+    ) {
+        if (pool_size != kSplit32PoolSize || run.shape.num_ranks != kSplit32Ranks ||
+            run.shape.local_experts() == 0u || run.shape.local_experts() > kFastWqeMaxLocalExperts) {
+            err_code = ErrorCode::kInvalidParamOrRoute;
+            err_kind = ObjectKind::kNone;
+            err_obj_id = local_id;
+            err_expected = kSplit32PoolSize;
+            err_observed = pool_size;
+            return false;
+        }
+        if (local_id < kSplit32TxWorkers) {
+            return run_split32_tx(l, trace, err_code, err_kind, err_obj_id, err_expected, err_observed);
+        }
+        return run_split32_rx(l, trace, err_code, err_kind, err_obj_id, err_expected, err_observed);
     }
 };
 

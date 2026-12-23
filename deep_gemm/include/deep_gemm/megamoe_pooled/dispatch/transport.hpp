@@ -812,9 +812,7 @@ struct DispatchQueue {
     __ubuf__ uint8_t* scratch = nullptr;
     uint64_t peer_cache_gm = 0u;
     uint64_t local_token_hi = 0u;
-    uint64_t sq_buf_addr = 0u, sq_head_addr = 0u, sq_tail_addr = 0u, sq_wqe_cnt_addr = 0u;
-    uint64_t cq_buf_addr = 0u, cq_tail_addr = 0u;
-    uint32_t sq_depth_val = 0u, cq_depth_val = 0u;
+    uint64_t sq_buf_addr = 0u, sq_head_addr = 0u, sq_wqe_cnt_addr = 0u;
     bool has_fast_cache = false;
     uint32_t head = 0u, committed = 0u, tail = 0u, cq_tail = 0u, posted_cq = 0u, staged = 0u;
     uint32_t error = 0u, qp = 0u, domain = 0u, device = 0u, physical_sq = 0u, physical_cq = 0u;
@@ -830,16 +828,22 @@ struct DispatchQueue {
                physical_sq == desc.physical_sq_id && physical_cq == desc.physical_cq_id;
     }
 
-    __aicore__ uint32_t sq_depth() const { return sq_depth_val; }
+    __aicore__ uint32_t sq_depth() const {
+        return sq != nullptr ? TileXR::TILEXR_UDMA_SQ_BB_COUNT : 0u;
+    }
     __aicore__ uint32_t free_sq_bbs() const {
-        if (sq_depth_val <= 2u) return 0u;
+        if (sq == nullptr || TileXR::TILEXR_UDMA_SQ_BB_COUNT <= 2u) return 0u;
         const uint32_t inflight = head - tail;
-        return (inflight + 2u < sq_depth_val) ? (sq_depth_val - 2u - inflight) : 0u;
+        return (inflight + 2u < TileXR::TILEXR_UDMA_SQ_BB_COUNT)
+                   ? (TileXR::TILEXR_UDMA_SQ_BB_COUNT - 2u - inflight)
+                   : 0u;
     }
     __aicore__ uint32_t free_cq_slots() const {
-        if (cq_depth_val <= 2u) return 0u;
+        if (cq == nullptr || TileXR::TILEXR_UDMA_CQ_DEPTH <= 2u) return 0u;
         const uint32_t inflight = posted_cq - cq_tail;
-        return (inflight + 2u < cq_depth_val) ? (cq_depth_val - 2u - inflight) : 0u;
+        return (inflight + 2u < TileXR::TILEXR_UDMA_CQ_DEPTH)
+                   ? (TileXR::TILEXR_UDMA_CQ_DEPTH - 2u - inflight)
+                   : 0u;
     }
 
     __aicore__ bool bind(const CommChannelDesc& desc, bool allow_fast_wqe = false) {
@@ -886,21 +890,16 @@ struct DispatchQueue {
                     cq = reinterpret_cast<__gm__ TileXR::UDMACQCtx*>(static_cast<uintptr_t>(f_cq));
                     sq_buf_addr = f_sbuf;
                     sq_head_addr = f_shead;
-                    sq_tail_addr = f_stail;
                     sq_wqe_cnt_addr = f_swqe;
-                    cq_buf_addr = f_cbuf;
-                    cq_tail_addr = f_ctail;
-                    sq_depth_val = f_sdep;
-                    cq_depth_val = f_cdep;
                     local_token_hi = f_tok;
                     if (f_pc != 0u) {
                         peer_cache_gm = f_pc;
                         has_fast_cache = true;
                     }
                     TileXR::UDMADeviceQueueState mem;
-                    head = committed = mem.Load(sq_head_addr);
-                    tail = mem.Load(sq_tail_addr);
-                    cq_tail = posted_cq = mem.Load(cq_tail_addr);
+                    head = committed = mem.Load(f_shead);
+                    tail = mem.Load(f_stail);
+                    cq_tail = posted_cq = mem.Load(f_ctail);
                     if (head != tail) { error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false; }
                     domain = desc.domain_id;
                     device = desc.device_id;
@@ -928,16 +927,11 @@ struct DispatchQueue {
         }
         sq_buf_addr = sq->bufAddr;
         sq_head_addr = sq->headAddr;
-        sq_tail_addr = sq->tailAddr;
         sq_wqe_cnt_addr = sq->wqeCntAddr;
-        cq_buf_addr = cq->bufAddr;
-        cq_tail_addr = cq->tailAddr;
-        sq_depth_val = sq->depth;
-        cq_depth_val = cq->depth;
         TileXR::UDMADeviceQueueState mem;
         head = committed = mem.Load(sq_head_addr);
-        tail = mem.Load(sq_tail_addr);
-        cq_tail = posted_cq = mem.Load(cq_tail_addr);
+        tail = mem.Load(sq->tailAddr);
+        cq_tail = posted_cq = mem.Load(cq->tailAddr);
         if (head != tail) { error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false; }
         local_token_hi = static_cast<uint64_t>(sq->localTokenId) << 32u;
         if (allow_fast_wqe) {
@@ -972,8 +966,9 @@ struct DispatchQueue {
         uint32_t new_completions
     ) {
         const PipeEvent<PIPE_MTE3, PIPE_S> ev_done{kEvFastWqeBase + buf_idx};
-        const uint32_t start = head & (sq_depth_val - 1u);
-        const uint32_t first = (bb_count < (sq_depth_val - start)) ? bb_count : (sq_depth_val - start);
+        constexpr uint32_t kSqDepth = TileXR::TILEXR_UDMA_SQ_BB_COUNT;
+        const uint32_t start = head & (kSqDepth - 1u);
+        const uint32_t first = (bb_count < (kSqDepth - start)) ? bb_count : (kSqDepth - start);
         asc_copy_ub2gm_align(
             reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(sq_buf_addr + uint64_t{start} * kWqeBytes)),
             fast_scratch, 1u, first * kWqeBytes, kWriteThroughShare, first * kWqeBytes, first * kWqeBytes);

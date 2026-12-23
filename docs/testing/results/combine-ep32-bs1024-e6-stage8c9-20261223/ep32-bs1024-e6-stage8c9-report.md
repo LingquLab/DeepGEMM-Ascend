@@ -15,7 +15,8 @@
 | Stage 9A-lite | `0f2e805` | 16-AIV 等分 Reduce（含 S0）+ L2 cache hints + SIMT Ready 轮询（无 Piggyback / 无 4-Wave） | 32/32 PASS | 371.945 | 369.103 | 371.875 | 373.762 | 374.956 | 1.293 | +4.158 (+1.13%) | 2.24× (-55.32%) |
 | Stage 9A-piggyback | `f4eba30` | 在 `0f2e805` 上叠加 1-Wave 仅首尾设 fence 的 Piggyback Ready | 32/32 PASS | 372.933 | 368.403 | 372.675 | 374.383 | 375.299 | 1.723 | +5.146 (+1.40%) | 2.23× (-55.20%) |
 | Stage 9C | `a093551` | 在 `3ff84b7` 上仅保留纯 16-AIV 等分 Reduce（含 S0，无 Piggyback / 无 SIMT Ready / 无 L2 hints） | 32/32 PASS | 377.210 | 374.660 | 377.373 | 380.470 | 382.108 | 1.931 | +9.423 (+2.56%) | 2.21× (-54.69%) |
-| **Stage 9D（最新最佳）** | **`b7da4bb`** | **在 `3ff84b7` 错峰 5:4 Reduce（`S0=0`）上叠加 L2 cache hints + SIMT Ready 轮询（`trace/d7` 自动回退）** | **32/32 PASS** | **362.195** | **360.107** | **362.774** | **365.831** | **367.320** | **1.955** | **-5.593 (-1.52%)** | **2.30× (-56.49%)** |
+| **Stage 9D（最新最佳）** | **`b7da4bb`** (`8+8`) | **在 `3ff84b7` 错峰 5:4 Reduce（`S0=0`）上叠加 L2 cache hints + SIMT Ready 轮询（`trace/d7` 自动回退）** | **32/32 PASS** | **362.195** | **360.107** | **362.774** | **365.831** | **367.320** | **1.955** | **-5.593 (-1.52%)** | **2.30× (-56.49%)** |
+| Stage 9D (`12+4`) | `b7da4bb` (`12+4`) | `COMBINE_SEND_WORKERS=12`（12 Send + 4 Reduce，5:4 切分为 80/64/`S0=0`） | 32/32 PASS | 367.522 | 365.533 | 367.635 | 369.077 | 371.840 | 1.266 | -0.266（较 `8+8` `+5.327`） | 2.27× (-55.85%) |
 
 - **`b7da4bb`（Stage 9D）精准兑现消融预测，创下 EP32 `plain` / `full` 双项历史新低**：
   - `plain` P50 达到 **`362.195 μs`**（Min **`360.107 μs`**，Mean `362.774 μs`，Max `367.320 μs` —— **20/20 轮全部快于 `3ff84b7` 的 P50 `367.787 μs`**），较 `3ff84b7` 再降 **`-5.593 μs`（`-1.52%`）**，较 Stage 8 `dea0144`（`376.054 μs`）降 **`-13.86 μs`**，较基线 `832.479 μs` 累计加速 **`2.30×`（`-56.49%`）**，单卡端到端总发送有效带宽达 **`173.70 GB/s`**（32 卡总计 **`5.56 TB/s`**）。
@@ -44,6 +45,16 @@
 | `aiv_vec_time` / `mte2` / **`mte3`** | 71.34 / 75.66 / 50.13 | **70.16** / 75.71 / 50.29 | 77.66 / 76.15 / 50.11 | 70.28 / **75.54 / 48.07** | +0.11 / -0.17 / **-2.22** |
 | `aiv_icache_miss_rate` | 0.015 | 0.013 | **0.012** | 0.013 | 0.000 |
 
+## `b7da4bb`（Stage 9D，`8+8`）`d7` 跨节点时序全景与 `12+4` 配比结论
+
+- **`12+4` vs `8+8`（同版本 `b7da4bb`）**：`12+4` `plain` P50 为 `367.522 μs`（Min `365.533` / Stddev `1.266 μs`），较 `8+8`（`362.195 μs`）慢 **`+5.327 μs`**（4 专职 Reduce 增至 80 tokens 且 12 QP 未突破 6+2 物理网口线速），**确认默认保持 `8+8`**。
+- **`b7da4bb` `8+8` `d7` 刷新历史最低**：`d7` P50 **`369.980 μs`**（Min `368.658` / Stddev `1.206 μs`；`PipeUtilization` `Task Duration = 366.078 μs`，`aiv_mte3 = 48.024 μs`，`aiv_icache_miss_rate = 0.010` 历史最低），关键端到端时序分解（P50，μs）：
+  - `send.init`: **`6.709`**（`config 4.213` + `io 0.257` + `peers 1.956`）
+  - `send.entry_to_first_db`: **`15.625`** → `send.entry_to_last_db`: **`86.812`**（`send.db_span = 71.164`，全部 576 条跨机 WQE 在 86.8 μs 即全部发完敲完门铃）
+  - `send.last_db_to_cqe`: **`187.029`**（`send.entry_to_last_cqe = 273.906`，`send.data = 268.937`；在 `first_db → last_cqe` 258.28 μs 窗口内单卡跨机有效线速高达 **`182.69 GB/s`**，同机 ~70 μs defer MTE 100% 隐藏在其中）
+  - `send.last_cqe_to_data_done`: **`1.912`** → `send.gather`: **`4.737`** → `send.gather_to_ready_db`: **`1.947`** → `remote.ready_db_to_seen`: **`5.868`** / `remote.ready_db_to_all_ready`: **`9.885`**（`reduce.ready_spread = 9.619`）
+  - `reduce.ready_to_done`: **`60.915`**（`0.790 μs/token`），且 **`reduce.all_ready_to_done == reduce.collab_ready_to_done == 68.464 μs`**（10/10 轮 `last_reducer` 均落在 `8..13` 专职核），表明 5:4 错峰切分（76 vs 60 tokens，`S0=0`）已达到亚微秒级完美对齐。
+
 ## 根因定位
 
 1. **`35bf509` → `f4eba30`（Stage 9A）根因闭环**：
@@ -67,4 +78,4 @@
   - `0f2e805` Stage 9A-lite：`plain` `green-4467d9d8d94342c2a829ebdfcf18a5fb` / `full` `green-db4974360ecc4a75af4d632dc6eb076c`（trace 校验失败，已定位）
   - `f4eba30` Stage 9A-piggyback `plain`：`green-f0cdc40bdc114a7fa75c2b75aecfab38`
   - `a093551` Stage 9C：`plain + full` `green-cc353acc1ee04f32b3054789b80ca61a`
-  - `b7da4bb` Stage 9D：`plain + full` `green-27c5572d919746b6a01332fe219d7d3b`（`train_restore` 全部 `TRAIN_EXACT=8`）
+  - `b7da4bb` Stage 9D：`plain + full` `green-27c5572d919746b6a01332fe219d7d3b` / `8+8 d7` `green-4a1e3f5bed424cec9be259a6ff83a3a4` / `12+4 plain` `green-7829de6d2f8843898441a6bf93592bd9`（`train_restore` 全部 `TRAIN_EXACT=8`）

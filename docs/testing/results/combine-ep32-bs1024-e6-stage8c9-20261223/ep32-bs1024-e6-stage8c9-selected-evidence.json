@@ -26,8 +26,9 @@
       "split": "8 Send + 8 Reduce",
       "qp_ports": "auto (6+2 port split, single QP per Send AIV)",
       "intra_urma": 0,
-      "modes_run": ["plain", "full"],
+      "modes_run": ["plain", "d7", "full"],
       "plain_warmup_formal": "10 / 20",
+      "d7_warmup_formal": "3 / 10",
       "full_warmup_formal": "3 / 10",
       "clock_align": "each"
     },
@@ -509,6 +510,10 @@
         "full": {
           "combine.o": "8857baa4a370a03aeae64117d4105e07185f7ea0d17278a980bb9f9b48fd2d4c",
           "combine_distributed_host": "5ecdc48688e87f72652b8f57800a746a5e5a8470292cf03e9102641182c1e15f"
+        },
+        "d7": {
+          "combine.o": "4ced6feacd906f7c1d23ee7b706c99eb88deb17ab01bbe6fe29b9b0464ef56af",
+          "combine_distributed_host": "fcfdcf3dd2e21053593a9f16dd07281e56bb48749fe9c728194663ddfc8950f6"
         }
       },
       "plain": {
@@ -630,7 +635,105 @@
         }
       },
       "build_event_id": "green-f3a34dc8a8d6482682f184d8f498af49",
-      "event_id": "green-27c5572d919746b6a01332fe219d7d3b"
+      "event_id": "green-27c5572d919746b6a01332fe219d7d3b",
+      "d7": {
+        "samples": 10,
+        "epoch_maxima_us": [
+          372.336, 368.95, 369.25, 370.486, 371.3,
+          369.557, 368.709, 370.402, 368.658, 371.326
+        ],
+        "min_us": 368.658,
+        "p50_us": 369.9795,
+        "mean_us": 370.0974,
+        "p95_us": 372.336,
+        "max_us": 372.336,
+        "stddev_us": 1.2057,
+        "first_us": 569.018,
+        "setup_host_us": 642.663,
+        "setup_device_us": 56.943,
+        "intervals_p50_us": {
+          "send.init": 6.709,
+          "send.config": 4.213,
+          "send.io": 0.257,
+          "send.peers": 1.956,
+          "send.data": 268.937,
+          "send.entry_to_first_wqe": 13.32,
+          "send.entry_to_first_db": 15.625,
+          "send.entry_to_last_db": 86.812,
+          "send.db_span": 71.164,
+          "send.last_db_to_cqe": 187.029,
+          "send.entry_to_last_cqe": 273.906,
+          "send.last_cqe_to_data_done": 1.912,
+          "send.gather": 4.737,
+          "send.gather_to_ready_db": 1.947,
+          "send.notify": 18.918,
+          "ready.db_to_cqe": 15.025,
+          "remote.clock_halfwidth": 3.767,
+          "remote.ready_db_to_seen": 5.868,
+          "remote.ready_db_to_all_ready": 9.885,
+          "reduce.ready_spread": 9.619,
+          "reduce.ready_to_prefetch": 1.397,
+          "reduce.ready_to_emit": 2.077,
+          "reduce.ready_to_done": 60.915,
+          "reduce.all_ready_to_done": 68.464,
+          "reduce.collab_ready_to_done": 68.464,
+          "reduce.active_per_token": 0.79
+        },
+        "sustained_cross_node_wire_gbps_per_rank": 182.69,
+        "pipe_utilization_node0_all8": {
+          "rows": 80,
+          "task duration(us)": 366.0775,
+          "aiv_time(us)": 365.8,
+          "aiv_total_cycles": 9639206.0,
+          "aiv_vec_time(us)": 71.4325,
+          "aiv_vec_ratio": 0.195,
+          "aiv_scalar_time(us)": 261.2685,
+          "aiv_scalar_ratio": 0.7135,
+          "aiv_mte2_time(us)": 75.3715,
+          "aiv_mte2_ratio": 0.206,
+          "aiv_mte3_time(us)": 48.0235,
+          "aiv_mte3_ratio": 0.1315,
+          "aiv_icache_miss_rate": 0.01
+        },
+        "build_event_id": "green-90d9fbb8c71c496ba63663ebba143ef3",
+        "event_id": "green-4a1e3f5bed424cec9be259a6ff83a3a4"
+      }
+    },
+    "stage9d_b7da4bb_12x4_auto_iu0": {
+      "commit": "b7da4bb3aa83099e23d7b553739b924ea6080f1f",
+      "description": "Stage 9D with COMBINE_SEND_WORKERS=12 (12 Send + 4 Reduce; 5:4 staggered split = 80 tokens per dedicated Reduce, 64 per collab Send, S0=0).",
+      "status": "PASS",
+      "send_workers": 12,
+      "qp_ports": "auto",
+      "intra_urma": 0,
+      "build_hashes": {
+        "plain": {
+          "combine.o": "5c8560f009c9348a4876eae08d4e936da10e259c3b7c6e2ecd1423eb6f87c824",
+          "combine_distributed_host": "3f9ed6c7f5d6bdce8ffa69481247da0949e40c2e4520408ddfadb5ecf908e8ba"
+        }
+      },
+      "plain": {
+        "samples": 20,
+        "epoch_maxima_us": [
+          367.971, 366.361, 366.774, 367.154, 368.611,
+          369.077, 367.847, 366.926, 367.443, 367.845,
+          368.073, 367.6, 365.533, 367.234, 366.529,
+          367.729, 368.441, 366.613, 371.84, 367.094
+        ],
+        "min_us": 365.533,
+        "p50_us": 367.5215,
+        "mean_us": 367.6348,
+        "p95_us": 369.077,
+        "max_us": 371.84,
+        "stddev_us": 1.2657,
+        "first_us": 620.182,
+        "setup_host_us": 636.106,
+        "setup_device_us": 56.623,
+        "delta_vs_8x8_b7da4bb_us": 5.327,
+        "delta_vs_8x8_b7da4bb_pct": 1.47
+      },
+      "build_event_id": "green-90d9fbb8c71c496ba63663ebba143ef3",
+      "event_id": "green-7829de6d2f8843898441a6bf93592bd9"
     }
   },
   "build_event_id": "green-686c5ce82d214c17930daf36c6c20d4c"

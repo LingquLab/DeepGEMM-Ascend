@@ -347,7 +347,7 @@ struct Engine {
     }
     template <class T>
     __aicore__ static bool try_probe_seq_fused(T&, uint32_t, uint32_t, uint32_t, uint32_t,
-        uint32_t&, bool&, ...) { return false; }
+        uint32_t&, bool&, long) { return false; }
 
     template <class T>
     __aicore__ static auto try_probe_ooo_fused(T& a, uint32_t first_slot, uint32_t slots,
@@ -361,7 +361,7 @@ struct Engine {
     }
     template <class T>
     __aicore__ static bool try_probe_ooo_fused(T&, uint32_t, uint32_t, uint32_t, uint32_t,
-        uint32_t, const uint64_t (&)[2], uint32_t*, uint32_t&, bool&, ...) { return false; }
+        uint32_t, const uint64_t (&)[2], uint32_t*, uint32_t&, bool&, long) { return false; }
 
     // In-order batch probe: amortize acquire_barrier(), parallel SIMT signal +
     // BlockDesc reads, and prepare_rows() MTE2 fence across up to

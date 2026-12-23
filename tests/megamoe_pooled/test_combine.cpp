@@ -102,7 +102,7 @@ struct IO {
     uint32_t submitted = 0, bypassed = 0, peak_pending = 0, stop_after_outputs = kNone;
     uint32_t stop_after_writes = kNone, stop_kind = 0, last_ready = kNone;
     uint32_t row_slot = kNone, row_begin = 0, row_end = 0, row_batches = 0, row_ub_offset = 0;
-    alignas(32) uint8_t row_cache[c::kRowCacheBytes]{};
+    alignas(32) uint8_t row_cache[c::kPeerRowCacheBytes]{};
     HostMteOps mte_ops;
     c::SegmentMte<HostMteOps> mte;
     IO(World& w, Rank& r, uint32_t worker);
@@ -162,17 +162,21 @@ struct IO {
         return cached_descs[k];
     }
     BlockDesc block(uint32_t s) const { return *block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s); }
+    uint32_t row_cache_capacity(bool peer_sharded) const {
+        return peer_sharded ? c::kPeerRowCacheBytes : c::kRowCacheBytes;
+    }
     void prepare_rows(uint32_t s, uint32_t begin, uint32_t end) {
         REQUIRE(begin < end && end <= kBlockM);
         row_slot = s; row_begin = begin; row_end = end; row_ub_offset = 0; ++row_batches;
         std::memcpy(row_cache, row_desc_ptr(run.workspace_base, run.regions, s, begin), (end - begin) * sizeof(RowDesc));
     }
-    void prepare_rows_batch(const c::PreparedBlock* items, uint32_t count) {
+    void prepare_rows_batch(const c::PreparedBlock* items, uint32_t count, bool peer_sharded = false) {
+        const uint32_t cap = row_cache_capacity(peer_sharded);
         bool copied = false;
         for (uint32_t i = 0; i < count; ++i) {
             if (items[i].begin >= items[i].end) continue;
             const uint32_t bytes = (items[i].end - items[i].begin) * sizeof(RowDesc);
-            REQUIRE(items[i].end <= kBlockM && items[i].ub_offset + bytes <= c::kRowCacheBytes);
+            REQUIRE(items[i].end <= kBlockM && items[i].ub_offset + bytes <= cap);
             std::memcpy(row_cache + items[i].ub_offset,
                         row_desc_ptr(run.workspace_base, run.regions, items[i].slot, items[i].begin), bytes);
             copied = true;
@@ -189,9 +193,12 @@ struct IO {
     }
     bool mte_idle() const { return mte.idle() && deferred_mte.empty(); }
     bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
-                             uint64_t* block_goals, bool defer_mte = false);
-    void select_rows(uint32_t s, uint32_t begin, uint32_t end, uint32_t ub_offset) {
-        REQUIRE(begin < end && end <= kBlockM && ub_offset + (end - begin) * sizeof(RowDesc) <= c::kRowCacheBytes);
+                             uint64_t* block_goals, bool defer_mte = false,
+                             bool peer_sharded = false);
+    void select_rows(uint32_t s, uint32_t begin, uint32_t end, uint32_t ub_offset,
+                     bool peer_sharded = false) {
+        const uint32_t cap = row_cache_capacity(peer_sharded);
+        REQUIRE(begin < end && end <= kBlockM && ub_offset + (end - begin) * sizeof(RowDesc) <= cap);
         row_slot = s; row_begin = begin; row_end = end; row_ub_offset = ub_offset;
     }
     RowDesc row(uint32_t s, uint32_t m) const {
@@ -210,7 +217,7 @@ struct IO {
     mutable uint32_t epoch_reads = 0, error_reads = 0;
     void record_error(const ErrorRecord& e);
     void publish_error(const ErrorRecord& e);
-    uint32_t data_polls = 0, ready_flushes = 0, data_flushes = 0, staged = 0, stall_peer = kNone;
+    uint32_t data_polls = 0, ready_flushes = 0, fenced_ready_flushes = 0, data_flushes = 0, staged = 0, stall_peer = kNone;
     bool urma_first = false;
     std::vector<uint32_t> send_order, notify_order;
     void service() { ++services; staged = 0; }
@@ -218,9 +225,11 @@ struct IO {
     void poll_data();
     void poll_data_tail() { poll_data(); }
     uint32_t staged_data() const { return staged; }
+    uint64_t data_issued() const { return issued; }
     bool uses_urma_first() const { return urma_first; }
     bool is_mte_peer(uint32_t peer) const;
-    void flush_ready() { ++ready_flushes; }
+    void flush_ready() { ++ready_flushes; staged = 0; }
+    void flush_ready_fenced() { ++fenced_ready_flushes; ++ready_flushes; staged = 0; }
     uint32_t transport_error() const { return fault; }
     bool completed(uint64_t goal) const { return retired >= goal; }
     bool drained() const { return mte_idle() && issued == retired && !pending_control && !fault; }
@@ -558,17 +567,13 @@ bool IO::send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t&
     return true;
 }
 bool IO::send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
-                             uint64_t* block_goals, bool defer_mte) {
+                             uint64_t* block_goals, bool defer_mte, bool peer_sharded) {
     if (!enable_simt_batch || !count || count > c::kRowBatchBlocks) return false;
     uint32_t total_rows = 0u;
     for (uint32_t k = 0; k < count; ++k) total_rows += batch[k].end - batch[k].begin;
-    if (!total_rows || total_rows > c::kSimtMaxRows) return false;
-    if (issued - retired + total_rows > queue_capacity ||
-        (backpressure_at != kNone && send_attempts <= backpressure_at &&
-         backpressure_at < send_attempts + total_rows)) {
-        ++simt_fallbacks;
-        return false;
-    }
+    const uint32_t max_input_rows = peer_sharded ? (c::kRowBatchBlocks * kBlockM) : c::kSimtMaxRows;
+    if (!total_rows || total_rows > max_input_rows) return false;
+    const uint32_t senders = c::groups(run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)]).send;
     const auto& shape = run.shape;
     const uint32_t row_bytes = shape.hidden * 2u;
     const uint64_t max_return_id = uint64_t{shape.num_topk} * shape.num_max_tokens_per_rank;
@@ -577,8 +582,8 @@ bool IO::send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
     std::vector<UrmaItem> urma_items;
     std::vector<MteItem> mte_items;
     uint32_t block_urma_end[c::kRowBatchBlocks]{};
-    // Mirrors simt_build_send_batch_vf: validate all rows and partition URMA vs MTE
-    // before mutating queue/MTE state; any bad route falls back cleanly to scalar.
+    // Mirrors simt_build_send_batch_vf / simt_build_send_batch_peer_vf: validate
+    // all owned rows and partition URMA vs MTE before mutating queue/MTE state.
     for (uint32_t k = 0; k < count; ++k) {
         const auto& item = batch[k];
         const bool shared = item.kind != 0u;
@@ -586,6 +591,7 @@ bool IO::send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
         for (uint32_t m = item.begin; m < item.end; ++m) {
             RowDesc row{};
             std::memcpy(&row, row_cache + item.ub_offset + (m - item.begin) * sizeof(RowDesc), sizeof(RowDesc));
+            if (peer_sharded && !shared && (row.src_rank % senders) != id) continue;
             const bool bad_route = row.src_rank >= shape.num_ranks || row.token >= shape.num_max_tokens_per_rank ||
                 (row.src_rank == shape.rank && row.token >= shape.num_tokens) ||
                 (shared ? (row.src_rank != shape.rank || row.topk_pos != kNone || row.return_id != kNone) :
@@ -611,6 +617,14 @@ bool IO::send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
         }
         const uint32_t after = static_cast<uint32_t>(urma_items.size());
         block_urma_end[k] = after > before ? after : 0u;
+    }
+    const uint32_t owned_rows = static_cast<uint32_t>(urma_items.size() + mte_items.size());
+    if (urma_items.size() > c::kSimtMaxRows || mte_items.size() > c::kSimtMaxRows ||
+        issued - retired + urma_items.size() > queue_capacity ||
+        (backpressure_at != kNone && send_attempts <= backpressure_at &&
+         backpressure_at < send_attempts + owned_rows)) {
+        ++simt_fallbacks;
+        return false;
     }
     // Flush staged WQEs first (mirrors DeviceIO::run_simt_prepare_batch).
     if (staged) flush_data(1u);
@@ -640,8 +654,8 @@ bool IO::send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
     }
     for (uint32_t k = 0; k < count; ++k)
         block_goals[k] = block_urma_end[k] ? (base_issued + block_urma_end[k]) : 0u;
-    send_attempts += total_rows;
-    writes += total_rows;
+    send_attempts += owned_rows;
+    writes += owned_rows;
     ++simt_batches;
     return true;
 }
@@ -651,8 +665,9 @@ bool IO::notify(uint32_t peer, bool abort) {
     auto* target = signal_ptr(dst.workspace_base, abort ? dst.regions.peer_abort : dst.regions.c_return_ctrl, run.shape.rank);
     if (peer == run.shape.rank) *target = run.epoch;
     else {
-        if (!abort && issued - retired >= 4u) return false;
+        if (!abort && issued - retired >= std::max<uint32_t>(4u, queue_capacity)) return false;
         if (abort) ++pending_control;
+        else ++staged;
         const uint64_t seq = abort ? 0u : ++issued;
         world.packets.push_back({this, seq, world.tick + 2u, run.shape.rank, peer, abort ? 2u : 1u,
             nullptr, reinterpret_cast<uint8_t*>(target), 4});
@@ -767,11 +782,15 @@ static void test_partition_and_capacity() {
     auto ep16 = c::send_ub_plan(5120, 16);
     REQUIRE(ep16.peers == send_ub.used && ep16.simt == ep16.peers + 1024u &&
             ep16.deferred_mte == ep16.simt + c::kSimtWorkspaceBytes &&
-            ep16.used == ep16.deferred_mte + c::kDeferredMteBytes);
+            ep16.peer_rows == ep16.deferred_mte + c::kDeferredMteBytes &&
+            ep16.used == ep16.peer_rows + c::kPeerRowCacheBytes);
     auto ep256 = c::send_ub_plan(5120, kMaxRanks);
     REQUIRE(ep256.simt == ep256.peers + kMaxRanks * 64u &&
             ep256.deferred_mte == ep256.simt + c::kSimtWorkspaceBytes &&
-            ep256.used == ep256.deferred_mte + c::kDeferredMteBytes);
+            ep256.peer_rows == ep256.deferred_mte + c::kDeferredMteBytes &&
+            ep256.used == ep256.peer_rows + c::kPeerRowCacheBytes);
+    REQUIRE(c::use_peer_sharded(32u, 8u) && c::use_peer_sharded(8u, 4u) &&
+            !c::use_peer_sharded(32u, 12u) && !c::use_peer_sharded(8u, 1u) && !c::use_peer_sharded(4u, 8u));
     auto tight = c::send_ub_plan((deep_gemm::UBSizeBytes - c::kScratchBytes) / 4u, kMaxRanks);
     REQUIRE(tight.ok && tight.stages == 2u && !tight.peers && !tight.simt);
     RunConfig single{};
@@ -2026,6 +2045,32 @@ static void test_simt_batch_send() {
         REQUIRE(r.adapters[0]->stopped());
         REQUIRE(error_slot_ptr(r.run.workspace_base, r.run.regions, PoolId::kC)->record.code ==
                 static_cast<uint32_t>(ErrorCode::kInvalidParamOrRoute));
+    }
+    // 5. Stage 11 Peer-Sharded Send + Trailing Fused Ready (both shared=0 and
+    //    shared=1 to validate deferred self-Ready with shared experts and B < nblocks).
+    for (uint32_t shared : {0u, 1u}) {
+        for (uint32_t slots : {32u, 2u}) {
+            World world(8, 128, 3, shared, slots, 8);
+            world.peer_mte = true;
+            for (auto& rank : world.ranks)
+                for (auto& io : rank->adapters) {
+                    io->enable_simt_batch = true;
+                    io->urma_first = true;
+                    io->queue_capacity = 512;
+                }
+            world.finish();
+            world.verify();
+            uint32_t total_simt = 0, total_fenced = 0, total_defer = 0;
+            for (auto& rank : world.ranks)
+                for (uint32_t i = 0; i < c::groups(8).send; ++i) {
+                    auto& io = *rank->adapters[i];
+                    total_simt += io.simt_batches;
+                    total_fenced += io.fenced_ready_flushes;
+                    total_defer += io.deferred_mte_flushes;
+                }
+            REQUIRE(total_simt > 0u && total_fenced > 0u);
+            if (slots == 32u) REQUIRE(total_defer > 0u);
+        }
     }
 }
 

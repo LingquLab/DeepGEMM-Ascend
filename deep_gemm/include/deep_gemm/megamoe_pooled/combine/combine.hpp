@@ -156,6 +156,12 @@ struct DeviceIO {
                 static_cast<uint32_t>(w1), static_cast<uint32_t>(w1 >> 32u),
                 static_cast<uint32_t>(w2), static_cast<uint32_t>(w2 >> 32u)};
     }
+    __aicore__ uint32_t row_cache_base(bool peer_sharded) const {
+        return (peer_sharded && async_mte && mte_ops.ub.peer_rows) ? mte_ops.ub.peer_rows : kRowCacheOffset;
+    }
+    __aicore__ uint32_t row_cache_capacity(bool peer_sharded) const {
+        return (peer_sharded && async_mte && mte_ops.ub.peer_rows) ? kPeerRowCacheBytes : kRowCacheBytes;
+    }
     __aicore__ void prepare_rows(uint32_t s, uint32_t begin, uint32_t end) {
         if (!async_mte) return;
         row_base_offset = kRowCacheOffset;
@@ -171,8 +177,10 @@ struct DeviceIO {
         fence<PIPE_MTE2, PIPE_S>(7u);
         asc_sync_data_barrier(DSB_UB);
     }
-    __aicore__ void prepare_rows_batch(const PreparedBlock* items, uint32_t count) {
+    __aicore__ void prepare_rows_batch(const PreparedBlock* items, uint32_t count,
+                                       bool peer_sharded = false) {
         if (!async_mte) return;
+        const uint32_t cache_base = row_cache_base(peer_sharded);
         bool copied = false;
         for (uint32_t i = 0; i < count; ++i) {
             if (items[i].begin >= items[i].end) continue;
@@ -183,7 +191,7 @@ struct DeviceIO {
             const uint32_t bytes = (items[i].end - items[i].begin) * sizeof(RowDesc);
             auto* src = row_desc_ptr(run.workspace_base, run.regions, items[i].slot, items[i].begin);
             auto* dst = reinterpret_cast<__ubuf__ uint8_t*>(
-                static_cast<uintptr_t>(kRowCacheOffset + items[i].ub_offset));
+                static_cast<uintptr_t>(cache_base + items[i].ub_offset));
             asc_copy_gm2ub_align(dst, reinterpret_cast<__gm__ uint8_t*>(src), 1, bytes, 0, 0,
                 false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, bytes, (bytes + 31u) & ~31u);
         }
@@ -192,8 +200,9 @@ struct DeviceIO {
             asc_sync_data_barrier(DSB_UB);
         }
     }
-    __aicore__ void select_rows(uint32_t, uint32_t begin, uint32_t, uint32_t ub_offset) {
-        row_base_offset = kRowCacheOffset + ub_offset;
+    __aicore__ void select_rows(uint32_t, uint32_t begin, uint32_t, uint32_t ub_offset,
+                                bool peer_sharded = false) {
+        row_base_offset = row_cache_base(peer_sharded) + ub_offset;
         first_row = begin;
     }
     __aicore__ RowDesc row(uint32_t s, uint32_t m) const {
@@ -243,6 +252,7 @@ struct DeviceIO {
     __aicore__ uint32_t poll_data() { return poll_completions(data); }
     __aicore__ uint32_t poll_data_tail() { return poll_completions(data, 32u); }
     __aicore__ uint32_t staged_data() const { return data.staged; }
+    __aicore__ uint64_t data_issued() const { return data.issued; }
     __aicore__ bool uses_urma_first() const { return peers != nullptr; }
     __aicore__ bool supports_simt_batch() const {
         return async_mte && peers && data.sq && mte_ops.ub.simt != 0u;
@@ -271,6 +281,7 @@ struct DeviceIO {
         return false;
     }
     __aicore__ void flush_ready() { data.flush(); }
+    __aicore__ void flush_ready_fenced() { data.flush_ready_fenced(); }
     __aicore__ uint32_t service() {
         data.flush();
         control.flush();
@@ -384,26 +395,32 @@ struct DeviceIO {
                                            uint32_t& total_rows, uint32_t& urma_count,
                                            uint32_t& mte_count, uint64_t* block_goals,
                                            uint64_t& vf_start, uint64_t& vf_end,
-                                           bool defer_mte, bool& did_defer) {
+                                           bool defer_mte, bool& did_defer,
+                                           bool peer_sharded = false) {
         did_defer = false;
         if (!async_mte || !peers || !data.sq || data.error || !mte_ops.ub.simt ||
             !count || count > kRowBatchBlocks) return false;
         total_rows = 0u;
         bool uniform16 = true;
+        bool uniform128 = true;
         for (uint32_t k = 0; k < count; ++k) {
             const uint32_t n = batch[k].end - batch[k].begin;
             if (n != 16u) uniform16 = false;
+            if (n != kBlockM) uniform128 = false;
             total_rows += n;
         }
-        if (!total_rows || total_rows > kSimtMaxRows) return false;
+        const uint32_t max_input_rows = peer_sharded ? (kRowBatchBlocks * kBlockM) : kSimtMaxRows;
+        if (!total_rows || total_rows > max_input_rows) return false;
         if (data.staged) data.flush();
         // Single-batch single-doorbell: one CQE covers the entire SIMT batch.
-        if (!data.can_reserve_batch(total_rows, 1u)) return false;
+        const uint32_t max_wqes = total_rows < kSimtMaxRows ? total_rows : kSimtMaxRows;
+        if (!data.can_reserve_batch(max_wqes, 1u)) return false;
 
-        did_defer = defer_mte && mte_ops.ub.deferred_mte &&
-                    (deferred_mte_count + total_rows <= kMaxDeferredMteJobs);
-        auto* mte_dst = did_defer ? (deferred_mte_jobs() + deferred_mte_count) : simt_mte_jobs();
+        const bool direct_defer = defer_mte && mte_ops.ub.deferred_mte &&
+            (deferred_mte_count + max_wqes <= kMaxDeferredMteJobs);
+        auto* mte_dst = direct_defer ? (deferred_mte_jobs() + deferred_mte_count) : simt_mte_jobs();
 
+        const uint32_t senders = groups(run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)]).send;
         auto* hdr = simt_header();
         hdr->z_base = run.workspace_base + run.regions.z.offset;
         hdr->z_bytes = run.regions.z.bytes;
@@ -422,6 +439,10 @@ struct DeviceIO {
         hdr->total_rows = total_rows;
         hdr->start_head = data.head;
         hdr->uniform16 = uniform16 ? 1u : 0u;
+        hdr->worker_id = id;
+        hdr->senders = senders;
+        hdr->senders_mask = (senders && (senders & (senders - 1u)) == 0u) ? (senders - 1u) : 0u;
+        hdr->uniform128 = uniform128 ? 1u : 0u;
         uint32_t prefix = 0u;
         hdr->row_prefix[0] = 0u;
         for (uint32_t k = 0; k < count; ++k) {
@@ -432,6 +453,8 @@ struct DeviceIO {
             prefix += batch[k].end - batch[k].begin;
             hdr->row_prefix[k + 1u] = prefix;
         }
+        auto* cache_ptr = reinterpret_cast<__ubuf__ const uint8_t*>(
+            static_cast<uintptr_t>(row_cache_base(peer_sharded)));
         asc_sync_data_barrier(DSB_UB);
         fence<PIPE_S, PIPE_V>(7u);
 #ifdef DEEP_GEMM_COMBINE_D7
@@ -439,9 +462,13 @@ struct DeviceIO {
 #else
         vf_start = 0u;
 #endif
-        asc_vf_call<simt_build_send_batch_vf>(cce::dim3(kSimtThreads),
-            hdr, reinterpret_cast<__ubuf__ const uint8_t*>(uintptr_t{kRowCacheOffset}),
-            peers, simt_scratch(), mte_dst, simt_wqe_out());
+        if (peer_sharded) {
+            asc_vf_call<simt_build_send_batch_peer_vf>(cce::dim3(kSimtThreads),
+                hdr, cache_ptr, peers, simt_scratch(), mte_dst, simt_wqe_out());
+        } else {
+            asc_vf_call<simt_build_send_batch_vf>(cce::dim3(kSimtThreads),
+                hdr, cache_ptr, peers, simt_scratch(), mte_dst, simt_wqe_out());
+        }
         fence<PIPE_V, PIPE_MTE3>(6u);
         fence<PIPE_V, PIPE_S>(7u);
         asc_sync_data_barrier(DSB_UB);
@@ -457,7 +484,17 @@ struct DeviceIO {
         }
         urma_count = hdr->urma_count;
         mte_count = hdr->mte_count;
-        if (did_defer) deferred_mte_count += mte_count;
+        if (direct_defer) {
+            deferred_mte_count += mte_count;
+            did_defer = true;
+        } else if (defer_mte && mte_ops.ub.deferred_mte &&
+                   deferred_mte_count + mte_count <= kMaxDeferredMteJobs) {
+            auto* dst_jobs = deferred_mte_jobs() + deferred_mte_count;
+            auto* src_jobs = simt_mte_jobs();
+            for (uint32_t i = 0u; i < mte_count; ++i) dst_jobs[i] = src_jobs[i];
+            deferred_mte_count += mte_count;
+            did_defer = true;
+        }
         const uint64_t base_issued = data.issued;
         for (uint32_t k = 0; k < count; ++k) {
             const uint32_t end_u = hdr->block_urma_end[k];
@@ -486,12 +523,14 @@ struct DeviceIO {
     }
 
     __aicore__ bool send_prepared_batch(const PreparedBlock* batch, uint32_t count,
-                                        uint64_t* block_goals, bool defer_mte = false) {
+                                        uint64_t* block_goals, bool defer_mte = false,
+                                        bool peer_sharded = false) {
         uint32_t total_rows = 0u, urma_count = 0u, mte_count = 0u;
         uint64_t vf_start = 0u, vf_end = 0u;
         bool did_defer = false;
         if (!run_simt_prepare_batch(batch, count, total_rows, urma_count, mte_count,
-                                    block_goals, vf_start, vf_end, defer_mte, did_defer))
+                                    block_goals, vf_start, vf_end, defer_mte, did_defer,
+                                    peer_sharded))
             return false;
         // Flush URMA WQEs before emitting MTE3 data copies so Queue::flush_external
         // never stalls behind in-flight 10 KB MTE3 writes and cross-node URMA

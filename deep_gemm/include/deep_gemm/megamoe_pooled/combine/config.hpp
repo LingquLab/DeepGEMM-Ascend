@@ -95,6 +95,10 @@ __aicore__ inline ReduceRange reduce_range(uint32_t id, uint32_t n, uint32_t num
     return {begin, begin + q + (c_id < r ? 1u : 0u), 1u};
 }
 
+__aicore__ inline bool use_peer_sharded(uint32_t num_ranks, uint32_t senders) {
+    return senders > 1u && num_ranks >= senders && (num_ranks % senders) == 0u;
+}
+
 struct Segment { uint32_t begin, end; };
 __aicore__ inline Segment partition(uint32_t valid, uint32_t b, uint32_t id, uint32_t n) {
     const uint32_t q = valid / n, rem = valid % n;
@@ -161,6 +165,8 @@ inline constexpr uint32_t kSimtMaxRows = kSimtThreads;
 inline constexpr uint32_t kMaxDoorbellWqes = kSimtMaxRows;
 inline constexpr uint32_t kMaxDeferredMteJobs = 384u;
 inline constexpr uint32_t kDeferredMteBytes = kMaxDeferredMteJobs * 16u;
+inline constexpr uint32_t kPeerRowCacheBytes = kRowBatchBlocks * kBlockM * sizeof(RowDesc);
+static_assert(kPeerRowCacheBytes % 64u == 0u);
 inline constexpr uint32_t kSimtStopResultOffset = kCopyOffset + 64u;
 inline constexpr uint32_t kSimtReadyResultOffset = kCopyOffset + 96u;
 static_assert(kSimtStopResultOffset + 32u <= kSimtReadyResultOffset);
@@ -182,6 +188,7 @@ struct alignas(64) SimtBatchHeader {
     uint64_t max_return_id;
     uint32_t row_bytes, num_ranks, self_rank, max_tokens, num_tokens, num_topk;
     uint32_t block_count, total_rows, start_head, uniform16;
+    uint32_t worker_id, senders, senders_mask, uniform128;
     uint32_t slot[kRowBatchBlocks];
     uint32_t begin[kRowBatchBlocks];
     uint32_t kind[kRowBatchBlocks];
@@ -202,7 +209,7 @@ static_assert(kSimtMteJobsOffset + kSimtMaxRows * sizeof(SimtMteJob) == kSimtWqe
 static_assert(kSimtWorkspaceBytes == 16896u && kSimtWorkspaceBytes % 64u == 0u);
 
 struct SendUBPlan {
-    uint32_t row_bytes, stride, buffer[kMaxSendMteStages], stages, peers, simt, deferred_mte, used;
+    uint32_t row_bytes, stride, buffer[kMaxSendMteStages], stages, peers, simt, deferred_mte, peer_rows, used;
     bool ok;
 };
 __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) {
@@ -234,6 +241,10 @@ __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) 
             if (kDeferredMteBytes <= UBSizeBytes - p.used) {
                 p.deferred_mte = p.used;
                 p.used += kDeferredMteBytes;
+                if (kPeerRowCacheBytes <= UBSizeBytes - p.used) {
+                    p.peer_rows = p.used;
+                    p.used += kPeerRowCacheBytes;
+                }
             }
         }
     }

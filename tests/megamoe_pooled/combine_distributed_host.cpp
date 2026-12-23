@@ -584,17 +584,30 @@ void execute(Runtime& runtime, const t::Options& options) {
             uint32_t expected_wqes = 0;
 #endif
             uint32_t send_rows = 0;
+            const bool peer_sharded = c::use_peer_sharded(options.world(), group.send);
             if (sender) for (uint32_t block = 0; block < snapshot.nblocks; ++block) {
                 const auto* desc = p::block_desc_ptr(snapshot.host_base() + snapshot.run.regions.block_desc.offset, block);
-                const auto segment = c::partition(desc->valid, desc->b, worker, group.send);
-                send_rows += segment.end - segment.begin;
+                if (peer_sharded && desc->kind == 0u) {
+                    for (uint32_t row = 0; row < desc->valid; ++row) {
+                        const auto* r = p::row_desc_ptr(snapshot.host_base(), snapshot.run.regions, block, row);
+                        if (r->src_rank % group.send != worker) continue;
+                        ++send_rows;
 #ifdef DEEP_GEMM_COMBINE_D7
-                for (uint32_t row = segment.begin; row < segment.end; ++row) {
-                    const auto* r = p::row_desc_ptr(snapshot.host_base(), snapshot.run.regions, block, row);
-                    expected_wqes += options.intra_urma ? (r->src_rank != options.rank())
-                                                        : (r->src_rank / t::kLocalRanks != options.node_rank);
-                }
+                        expected_wqes += options.intra_urma ? (r->src_rank != options.rank())
+                                                            : (r->src_rank / t::kLocalRanks != options.node_rank);
 #endif
+                    }
+                } else {
+                    const auto segment = c::partition(desc->valid, desc->b, worker, group.send);
+                    send_rows += segment.end - segment.begin;
+#ifdef DEEP_GEMM_COMBINE_D7
+                    for (uint32_t row = segment.begin; row < segment.end; ++row) {
+                        const auto* r = p::row_desc_ptr(snapshot.host_base(), snapshot.run.regions, block, row);
+                        expected_wqes += options.intra_urma ? (r->src_rank != options.rank())
+                                                            : (r->src_rank / t::kLocalRanks != options.node_rank);
+                    }
+#endif
+                }
             }
             const uint32_t reduce_tokens = c::reduce_range(worker, options.aivs, options.tokens).count();
             t::require(record.send_rows == send_rows && record.reduce_tokens == reduce_tokens,

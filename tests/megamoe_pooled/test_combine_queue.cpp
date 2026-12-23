@@ -211,6 +211,41 @@ int main() {
         }
     }
     head = tail = 0;
+    // Verify flush_ready_fenced() sets exact endpoint fence flags (0x0E / 0x00 / 0x2E)
+    // for 1, 2, and 3 trailing Ready WQEs across SQ wraparound.
+    {
+        for (uint32_t n : {1u, 2u, 3u}) {
+            for (uint32_t start : {0u, static_cast<uint32_t>(sq[0].depth - 1u), UINT32_MAX - 1u}) {
+                head = tail = start;
+                bell = count = cq_tail = 0;
+                std::memset(ring, 0xff, sizeof(ring));
+                combine::Queue q{0};
+                q.scratch = scratch;
+                combine::CachedPeer peers[4]{};
+                assert(q.build_peers(run, routes, peers));
+                uint64_t seq = 0;
+                for (uint32_t i = 0; i < n; ++i) {
+                    assert(q.write_cached(peers + (i % 2), 0x11220000ULL, 0x33440000ULL + i * 128u, 4u, seq));
+                    assert(seq == i + 1u && q.staged == i + 1u);
+                }
+                q.flush_ready_fenced();
+                assert(bell == start + n && head == bell && q.committed == bell &&
+                       q.issued == n && count == 1u && !q.staged);
+                for (uint32_t i = 0; i < n; ++i) {
+                    alignas(64) uint8_t ref[64]{};
+                    const uint32_t expected_flag = (i + 1u == n) ? combine::Queue::kOrderedCompletionFlags :
+                        (i == 0u ? combine::Queue::kOrderedFlags : 0u);
+                    UDMAFillSqeCtx<UDMAOpcode::WRITE>(reinterpret_cast<UDMASqeCtx*>(ref),
+                        reinterpret_cast<uint8_t*>(0x33440000ULL + i * 128u), mem + (i % 2), start + i,
+                        expected_flag);
+                    UDMAFillSgeCtx(reinterpret_cast<UDMASgeCtx*>(ref + sizeof(UDMASqeCtx)), 4u,
+                                   reinterpret_cast<uint8_t*>(0x11220000ULL), 500);
+                    assert(!std::memcmp(ref, ring[(start + i) % sq[0].depth], sizeof(ref)));
+                }
+            }
+        }
+    }
+    head = tail = 0;
     combine::Queue invalid{0};
     combine::CachedPeer peer{};
     mem[1].eidAddr = 0;

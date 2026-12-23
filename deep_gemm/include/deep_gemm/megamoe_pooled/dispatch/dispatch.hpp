@@ -4685,6 +4685,7 @@ struct DeviceIO {
         auto* src_routes = region_ptr<SrcRouteEntry>(
             run.workspace_base, run.regions.d_send_staging, l.src_expert_routes_off);
         const uint64_t meta_src_base = run.workspace_base + run.regions.d_send_staging.offset + l.batch_meta_src_off;
+        const uint64_t sf_src_base = run.workspace_base + run.regions.d_send_staging.offset + l.batch_sf_src_off;
 
         uint32_t wqe_buf_idx = 0u;
         uint32_t ready_seq = 0u;
@@ -4802,17 +4803,16 @@ struct DeviceIO {
                             ++cur_b;
                             cur_row = 0u;
                         } else {
-                            // Zero-Copy 4-SGE X + Zero-Copy 4-SGE SF + Meta (1 BB) + Ready (1 BB)
+                            // 4-SGE X + 1-BB contiguous packed SF + 1-BB Meta + 1-BB Ready
                             if (room_bb < 4u) break;
-                            const uint32_t avail_data_bbs = room_bb - 2u;
-                            const uint32_t pair_bb = 2u * kFastWqeDataBbs;
-                            const uint32_t max_rows = (avail_data_bbs / pair_bb) * kFastWqeRowsPerJob +
-                                                      (((avail_data_bbs % pair_bb) >= 2u) ? 1u : 0u);
+                            const uint32_t avail_data_bbs = room_bb - 3u;
+                            const uint32_t max_rows = (avail_data_bbs / kFastWqeDataBbs) * kFastWqeRowsPerJob +
+                                                      (((avail_data_bbs % kFastWqeDataBbs) >= 1u) ? 1u : 0u);
                             const uint32_t n = (rem < max_rows) ? rem : max_rows;
                             if (n == 0u) break;
                             const bool is_final = (cur_row + n == cnt);
                             const uint32_t data_jobs = (n + kFastWqeRowsPerJob - 1u) / kFastWqeRowsPerJob;
-                            const uint32_t dm_bb = 2u * fast_wqe_data_bbs(n) + 1u;  // ZC-X + ZC-SF + Meta
+                            const uint32_t dm_bb = fast_wqe_data_bbs(n) + 2u;  // 4-SGE X + 1-BB packed SF + 1-BB Meta
                             const auto& bi = ub_info[cur_b];
                             const uint64_t flat_row0 =
                                 (static_cast<uint64_t>(bi.e_local) * R + r) * cap_per_exp + cur_row;
@@ -4833,7 +4833,7 @@ struct DeviceIO {
                             rg->bb_begin = dm_bbs;
                             rg->ready_bb = 0u;  // patched at Doorbell tail
                             rg->job_begin = jobs;
-                            jobs += 2u * data_jobs + 2u;  // ZC-X + ZC-SF + Meta + Ready
+                            jobs += data_jobs + 3u;  // 4-SGE X + 1-BB packed SF + 1-BB Meta + 1-BB Ready
                             rg->job_end = jobs;
                             rg->ready_flags = 0u;
                             rg->cache_idx = static_peer_cache_ok ? static_cast<uint32_t>(bi.cache_idx) : bi.peer;
@@ -4880,7 +4880,7 @@ struct DeviceIO {
                         ? reinterpret_cast<__gm__ const uint32_t*>(static_cast<uintptr_t>(run.topk_weights))
                         : nullptr,
                     cap_per_exp, L, H, sf_bytes,
-                    run.input_x, run.input_x_sf, meta_src_base,
+                    run.input_x, run.input_x_sf, sf_src_base, meta_src_base,
                     jobs, q.head, q.sq_depth(), q.local_token_hi);
                 pipe_fence<PIPE_V, PIPE_MTE3>(DispatchQueue::kEvFastWqeBase + buf_idx);
                 q.flush_fast_wqe_bbs(ub_at<uint8_t>(scratch_off), buf_idx, bb_cur, 1u);

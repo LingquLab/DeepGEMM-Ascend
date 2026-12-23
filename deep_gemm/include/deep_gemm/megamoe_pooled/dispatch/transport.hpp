@@ -227,9 +227,9 @@ inline constexpr uint32_t kUbS32TopkBufOff = kUbPullXOff;
 static_assert(kUbS32TopkBufOff + 2u * (kRouteTileBytes + kRouteWgtTileBytes) <= kUbStage3End,
               "Split32 topk double buffer exceeds Stage3 window");
 
-// 256-thread SIMT VF constructing Split32 expert-indexed Zero-Copy Fast-WQEs:
+// 256-thread SIMT VF constructing Split32 expert-indexed Fast-WQEs:
 //   - 4-Row/4-SGE X-Only Data WQEs (1 BB for 1 row, 2 BBs for 2..4 rows)
-//   - 4-Row/4-SGE Zero-Copy SF WQEs directly from registered input_x_sf (ZERO AIV SF GM copy!)
+//   - 1-BB contiguous packed SF WQE (packs rows x sf_bytes into batch_sf_src; eliminates 640 B tiny SF WQEs!)
 //   - 1-BB contiguous packed Meta WQE (reads topk_weights only for this wave's rows!)
 //   - 1-BB 8-byte count-in-Ready WQE (from immutable ready_val_src, placed at range->ready_bb)
 template <int = 0>
@@ -247,6 +247,7 @@ void vf_build_split32_wqes(
     uint32_t sf_bytes,
     uint64_t x_base,
     uint64_t sf_base,
+    uint64_t sf_src_base,
     uint64_t meta_src_base,
     uint32_t jobs,
     uint32_t head,
@@ -265,18 +266,17 @@ void vf_build_split32_wqes(
         const uint32_t rows = r->rows;
         const uint32_t data_jobs = (rows + kFastWqeRowsPerJob - 1u) / kFastWqeRowsPerJob;
         const bool is_data = (rows > 0u) && (job_in_range < data_jobs);
-        const bool is_sf = (rows > 0u) && (job_in_range >= data_jobs) && (job_in_range < 2u * data_jobs);
-        const bool is_meta = (rows > 0u) && (job_in_range == 2u * data_jobs);
-        const bool is_ready = (rows == 0u) ? (job_in_range == 0u) : (job_in_range == 2u * data_jobs + 1u);
-        const uint32_t sub_job = is_sf ? (job_in_range - data_jobs) : job_in_range;
-        const uint32_t row = sub_job * kFastWqeRowsPerJob;
+        const bool is_sf = (rows > 0u) && (job_in_range == data_jobs);
+        const bool is_meta = (rows > 0u) && (job_in_range == data_jobs + 1u);
+        const bool is_ready = (rows == 0u) ? (job_in_range == 0u) : (job_in_range == data_jobs + 2u);
+        const uint32_t row = is_data ? (job_in_range * kFastWqeRowsPerJob) : 0u;
         const uint64_t exp_global = static_cast<uint64_t>(r->peer) * local_experts + r->e_local;
         const uint64_t flat_row0 = exp_global * cap_per_exp + r->row_begin;
 
         uint32_t token = 0u;
         const bool is_addr_lane = (lane >= kFirstAddr) && (lane < kFirstAddr + 2u * kFastWqeRowsPerJob) &&
                                   (((lane - kFirstAddr) & 1u) == 0u);
-        if ((is_data || is_sf) && is_addr_lane) {
+        if (is_data && is_addr_lane) {
             const uint32_t sge = (lane - kFirstAddr) >> 1u;
             if (row + sge < rows) {
                 const uint32_t slot = r->row_begin + row + sge;
@@ -290,11 +290,28 @@ void vf_build_split32_wqes(
                     token = asc_ldcg(&entry->reserved);
                     li = asc_ldcg(&entry->token_topk_idx);
                 }
-                if (is_data) {
-                    const uint32_t alpha = (topk_weights != nullptr) ? topk_weights[li] : 0u;
-                    auto* gm_meta = reinterpret_cast<__gm__ uint64_t*>(
-                        static_cast<uintptr_t>(meta_src_base + (flat_row0 + row + sge) * sizeof(uint64_t)));
-                    asc_stcg(gm_meta, simt::pack_wire_meta_8b(li, alpha));
+                const uint32_t alpha = (topk_weights != nullptr) ? topk_weights[li] : 0u;
+                auto* gm_meta = reinterpret_cast<__gm__ uint64_t*>(
+                    static_cast<uintptr_t>(meta_src_base + (flat_row0 + row + sge) * sizeof(uint64_t)));
+                asc_stcg(gm_meta, simt::pack_wire_meta_8b(li, alpha));
+            }
+        } else if (is_sf) {
+            // Pack rows x sf_bytes contiguously into sf_src_base across all 16 lanes of this job!
+            const uint32_t sf_words = sf_bytes / static_cast<uint32_t>(sizeof(uint64_t));
+            for (uint32_t rr = 0u; rr < rows; ++rr) {
+                const uint32_t slot = r->row_begin + rr;
+                uint32_t tok = 0u;
+                if (slot < kSplit32UbRouteCap) {
+                    tok = ub_routes[static_cast<uint32_t>(r->bucket) * kSplit32UbRouteCap + slot].token;
+                } else {
+                    tok = asc_ldcg(&(src_routes + exp_global * cap_per_exp + slot)->reserved);
+                }
+                auto* src_sf = reinterpret_cast<__gm__ const uint64_t*>(
+                    static_cast<uintptr_t>(sf_base + static_cast<uint64_t>(tok) * sf_bytes));
+                auto* dst_sf = reinterpret_cast<__gm__ uint64_t*>(
+                    static_cast<uintptr_t>(sf_src_base + (flat_row0 + rr) * sf_bytes));
+                for (uint32_t w = lane; w < sf_words; w += kFastWqeLanesPerJob) {
+                    asc_stcg(dst_sf + w, src_sf[w]);
                 }
             }
         }
@@ -302,18 +319,18 @@ void vf_build_split32_wqes(
             asc_stcg(reinterpret_cast<__gm__ uint64_t*>(static_cast<uintptr_t>(r->ready_src_addr)), r->ready_val);
         }
 
-        const bool is_1bb_vec = (is_data || is_sf) && (rows - row == 1u);
-        if ((is_1bb_vec || is_meta || is_ready) && lane >= kFastWqeWordsPerBb) continue;
+        const bool is_1bb_vec = is_data && (rows - row == 1u);
+        if ((is_1bb_vec || is_sf || is_meta || is_ready) && lane >= kFastWqeWordsPerBb) continue;
 
         const uint32_t data_bbs = fast_wqe_data_bbs(rows);
-        uint32_t bb = r->bb_begin + sub_job * kFastWqeDataBbs;
-        if (is_sf) bb = r->bb_begin + data_bbs + sub_job * kFastWqeDataBbs;
-        else if (is_meta) bb = r->bb_begin + 2u * data_bbs;
+        uint32_t bb = r->bb_begin + job_in_range * kFastWqeDataBbs;
+        if (is_sf) bb = r->bb_begin + data_bbs;
+        else if (is_meta) bb = r->bb_begin + data_bbs + 1u;
         else if (is_ready) bb = r->ready_bb;
 
         auto* peer = cache + r->cache_idx;
-        const uint32_t rem_rows = (is_data || is_sf) ? (rows - row) : 0u;
-        const uint32_t count = (is_data || is_sf)
+        const uint32_t rem_rows = is_data ? (rows - row) : 0u;
+        const uint32_t count = is_data
             ? (rem_rows < kFastWqeRowsPerJob ? rem_rows : kFastWqeRowsPerJob)
             : 1u;
         uint64_t word = 0ull;
@@ -329,10 +346,14 @@ void vf_build_split32_wqes(
         } else if (lane == 4u) {
             word = peer->token_value;
         } else if (lane == 5u) {
-            if (is_sf) word = peer->remote_base + r->sf_dst_rel + static_cast<uint64_t>(row) * sf_bytes;
+            if (is_sf) word = peer->remote_base + r->sf_dst_rel;
             else if (is_meta) word = peer->remote_base + r->meta_dst_rel;
             else if (is_ready) word = peer->remote_base + r->ready_dst_rel;
             else word = peer->remote_base + r->x_dst_rel + static_cast<uint64_t>(row) * hidden;
+        } else if (is_sf) {
+            word = (lane == kFastWqeHeaderWords)
+                       ? (token_hi | (static_cast<uint64_t>(rows) * sf_bytes))
+                       : (lane == kFastWqeHeaderWords + 1u ? (sf_src_base + flat_row0 * sf_bytes) : 0ull);
         } else if (is_meta) {
             word = (lane == kFastWqeHeaderWords)
                        ? (token_hi | (static_cast<uint64_t>(rows) * sizeof(uint64_t)))
@@ -342,10 +363,8 @@ void vf_build_split32_wqes(
                        ? (token_hi | static_cast<uint64_t>(sizeof(uint64_t)))
                        : (lane == kFastWqeHeaderWords + 1u ? r->ready_src_addr : 0ull);
         } else if (lane < kFastWqeHeaderWords + kFastWqeWordsPerSge * count) {
-            const uint32_t elem_b = is_sf ? sf_bytes : hidden;
-            const uint64_t src_b = is_sf ? sf_base : x_base;
-            word = ((lane & 1u) != 0u) ? (src_b + static_cast<uint64_t>(token) * elem_b)
-                                       : (token_hi | static_cast<uint64_t>(elem_b));
+            word = ((lane & 1u) != 0u) ? (x_base + static_cast<uint64_t>(token) * hidden)
+                                       : (token_hi | static_cast<uint64_t>(hidden));
         }
         out[bb * kFastWqeWordsPerBb + lane] = word;
     }

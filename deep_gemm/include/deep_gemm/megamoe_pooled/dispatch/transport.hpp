@@ -319,7 +319,9 @@ void vf_build_split32_wqes(
         uint64_t word = 0ull;
         if (lane == 0u) {
             const uint32_t h = head + bb;
-            const uint64_t fl = is_ready ? static_cast<uint64_t>(r->ready_flags) : 0ull;
+            // Data/SF/Meta carry 0x01 (URMA_RELAX_ORDER) so sibling writes run in parallel
+            // while establishing a strict UB/URMA ordering dependency with the tail SO Ready WQE.
+            const uint64_t fl = is_ready ? static_cast<uint64_t>(r->ready_flags) : 1ull;
             word = peer->word0_base | static_cast<uint64_t>(h & (sq_depth - 1u)) | (fl << 16u) |
                    (static_cast<uint64_t>((h & sq_depth) == 0u) << 31u);
         } else if (lane == 1u) {
@@ -1171,12 +1173,21 @@ struct DispatchQueue {
         committed = head;
     }
 
+    // UB/URMA JFS SQE flag bits (matches urma_jfs_wr_flag_t: bit[1:0]=place_order, bit[2]=comp_order,
+    // bit[3]=fence, bit[5]=complete_enable):
+    static constexpr uint32_t kRelaxOrderFlags = 0x01u;                              // 0x01: RO
+    static constexpr uint32_t kStrongOrderFlags =
+        TileXR::TILEXR_UDMA_SQE_FLAG_STRONG_ORDER;                                   // 0x02: SO
+    static constexpr uint32_t kCompletionFlags =
+        TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION;                                     // 0x20: COMPLETION
+    static constexpr uint32_t kRelaxCompletionFlags =
+        TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION | kRelaxOrderFlags;                  // 0x21: RO | COMPLETION
+    static constexpr uint32_t kStrongCompletionFlags =
+        TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;                             // 0x22: SO | COMPLETION
     static constexpr uint32_t kOrderedFlags =
         TileXR::TILEXR_UDMA_SQE_FLAG_STRONG_ORDER | 0x04u | 0x08u;
     static constexpr uint32_t kOrderedCompletionFlags =
         kOrderedFlags | TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION;
-    static constexpr uint32_t kFencedCompletionFlags =
-        TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION | 0x0du;  // 0x2D: FENCE+COMPLETION without second SO stall
 
     __aicore__ void flush() {
         if (error != 0u) return;
@@ -1271,9 +1282,13 @@ struct DispatchQueue {
     uint32_t head = 0u;
     uint64_t local_token_hi = 0u;
     bool has_fast_cache = false;
+    static constexpr uint32_t kRelaxOrderFlags = 0u;
+    static constexpr uint32_t kStrongOrderFlags = 0u;
+    static constexpr uint32_t kCompletionFlags = 0u;
+    static constexpr uint32_t kRelaxCompletionFlags = 0u;
+    static constexpr uint32_t kStrongCompletionFlags = 0u;
     static constexpr uint32_t kOrderedFlags = 0u;
     static constexpr uint32_t kOrderedCompletionFlags = 0u;
-    static constexpr uint32_t kFencedCompletionFlags = 0u;
     __aicore__ DispatchQueue() = default;
     __aicore__ explicit DispatchQueue(__ubuf__ uint8_t*) {}
     __aicore__ bool is_bound() const { return false; }

@@ -4871,24 +4871,28 @@ struct DeviceIO {
                 }
 
                 if (nr == 0u) break;
-                // Patch Doorbell-tail Ready BBs:
-                //   - Ready[0] = 0x0E (SO|FENCE): drains all prior Data+SF+Meta of this Doorbell.
-                //   - Ready[nr-1] = 0x2E (if nr==1) or 0x2D (FENCE|COMPLETION without second SO stall):
-                //     guarantees all sibling Ready WQEs finish before CQE without paying double SO RTT!
+                // Patch Doorbell-tail Ready BBs (strict UB/URMA RO -> SO -> RO, no unused FENCE / double SO):
+                //   - Data/SF/Meta WQEs carry 0x01 (RO): parallel on wire, strictly ordered before SO.
+                //   - nr == 1 (with data): Ready[0] = 0x22 (SO | COMPLETION).
+                //   - nr >  1 (with data): Ready[0] = 0x02 (SO), Ready[1..nr-2] = 0x01 (RO, cannot bypass SO),
+                //                          Ready[nr-1] = 0x21 (RO | COMPLETION, avoids second SO RTT).
+                //   - empty-only Doorbell (total_rows_db == 0): Ready[0..nr-2] = 0x01 (RO),
+                //                          Ready[nr-1] = 0x21 (RO | COMPLETION) if nr > 1 else 0x20 (COMPLETION).
                 for (uint32_t k = 0u; k < nr; ++k) {
                     ub_ranges[k].ready_bb = dm_bbs + k;
+                    ub_ranges[k].ready_flags = DispatchQueue::kRelaxOrderFlags;
                 }
                 if (total_rows_db > 0u) {
                     if (nr == 1u) {
-                        ub_ranges[0].ready_flags = DispatchQueue::kOrderedCompletionFlags;
+                        ub_ranges[0].ready_flags = DispatchQueue::kStrongCompletionFlags;
                     } else {
-                        ub_ranges[0].ready_flags = DispatchQueue::kOrderedFlags;
-                        ub_ranges[nr - 1u].ready_flags = DispatchQueue::kFencedCompletionFlags;
+                        ub_ranges[0].ready_flags = DispatchQueue::kStrongOrderFlags;
+                        ub_ranges[nr - 1u].ready_flags = DispatchQueue::kRelaxCompletionFlags;
                     }
                 } else {
                     ub_ranges[nr - 1u].ready_flags = (nr > 1u)
-                        ? DispatchQueue::kFencedCompletionFlags
-                        : TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION;
+                        ? DispatchQueue::kRelaxCompletionFlags
+                        : DispatchQueue::kCompletionFlags;
                 }
                 const uint32_t bb_cur = dm_bbs + nr;
 

@@ -1179,6 +1179,8 @@ int main(int argc, char** argv) {
     run.topk_weights = reinterpret_cast<uint64_t>(d_w);
     run.comm_channels_ptr = reinterpret_cast<uint64_t>(d_ch);
     run.num_comm_channels = static_cast<uint32_t>(channels.size());
+    run.w4_l1 = 0x800ull;
+    run.w4_l2 = 0x900ull;
     run.wsf_l1 = 0x1000ull;
     run.wsf_l2 = 0x2000ull;
     run.shared_w1 = 0x3000ull;

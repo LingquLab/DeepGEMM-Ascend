@@ -646,6 +646,10 @@ struct Full5CombineIO {
     uint32_t poll_data_tail() { return 0u; }
     uint32_t staged_data() const { return 0u; }
     bool uses_urma_first() const { return false; }
+    bool supports_simt_batch() const { return false; }
+    bool mte_idle() const { return true; }
+    bool poll_all_ready_fast(bool& ready_out) const { ready_out = false; return false; }
+    bool send_prepared_batch(const comb::PreparedBlock*, uint32_t, uint64_t*, bool = false) { return false; }
     bool is_mte_peer(uint32_t peer) const { return peer == run.shape.rank; }
     void flush_ready() {}
     uint32_t service() { return 0u; }

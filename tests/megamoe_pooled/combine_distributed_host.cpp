@@ -519,8 +519,21 @@ void execute(Runtime& runtime, const t::Options& options) {
 #endif
             runtime.peers.data,
         };
+        const auto send_ub = c::send_ub_plan(snapshot.run.shape.hidden, snapshot.run.shape.num_ranks);
+        const auto reduce_ub = c::ub_plan(snapshot.run.shape, options.fp32, options.rms);
+        constexpr uint32_t kMaxDynUbufBytes = 248u * 1024u;
+        uint32_t dyn_ubuf_bytes = send_ub.used > reduce_ub.used ? send_ub.used : reduce_ub.used;
+        if (send_ub.simt) {
+            dyn_ubuf_bytes = (dyn_ubuf_bytes + 1023u) & ~1023u;
+            if (dyn_ubuf_bytes > kMaxDynUbufBytes) dyn_ubuf_bytes = kMaxDynUbufBytes;
+        }
+        aclrtLaunchKernelAttr launch_attr{};
+        launch_attr.id = ACL_RT_LAUNCH_KERNEL_ATTR_DYN_UBUF_SIZE;
+        launch_attr.value.dynUBufSize = dyn_ubuf_bytes;
+        aclrtLaunchKernelCfg launch_cfg{&launch_attr, 1};
+        aclrtLaunchKernelCfg* launch_cfg_ptr = send_ub.simt ? &launch_cfg : nullptr;
         const auto launch_start = std::chrono::steady_clock::now();
-        acl_check(aclrtLaunchKernelWithHostArgs(runtime.kernel, options.aivs, runtime.stream, nullptr,
+        acl_check(aclrtLaunchKernelWithHostArgs(runtime.kernel, options.aivs, runtime.stream, launch_cfg_ptr,
                   parameters, sizeof(parameters), nullptr, 0), "launch pooled Combine");
         const auto launch_end = std::chrono::steady_clock::now();
         acl_check(aclrtSynchronizeStream(runtime.stream), "retire Combine stream");
@@ -603,7 +616,7 @@ void execute(Runtime& runtime, const t::Options& options) {
                            "invalid submitted block or pending count");
                 const auto* diag = record.diagnostics;
                 t::require(diag[pooled_combine_trace::data_wqes] <=
-                           diag[pooled_combine_trace::data_doorbells] * c::kWqeBatch,
+                           diag[pooled_combine_trace::data_doorbells] * c::kMaxDoorbellWqes,
                            "data batch exceeds configured WQE limit");
                 for (uint32_t peer = worker; peer < options.world(); peer += group.send)
                     t::require(pooled_combine_trace::valid_ready(record, stamps[peer]), "invalid Ready timestamp");

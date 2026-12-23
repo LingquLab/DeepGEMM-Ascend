@@ -9,7 +9,7 @@
 
 enum pipe_t { PIPE_S, PIPE_MTE2, PIPE_MTE3 };
 enum { DSB_UB, DSB_DDR };
-enum class asc_load_l2_cache_mode { NORMAL_FIRST_VICTIM };
+enum class asc_load_l2_cache_mode { NORMAL_FIRST_VICTIM, NOTALLOC_DROP };
 inline void asc_copy_gm2ub_align(uint8_t* dst, uint8_t* src, uint32_t n, uint32_t bytes,
                                 int, int, bool, auto, uint32_t, uint32_t) {
     std::memcpy(dst, src, n * bytes);

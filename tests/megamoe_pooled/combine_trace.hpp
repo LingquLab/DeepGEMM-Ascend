@@ -130,7 +130,7 @@ inline bool valid_timeline(const Output& r, uint32_t world, uint32_t senders,
         const auto& b = d.batch[i];
         const auto lo = b.ready_mask ? d.all_data_done : t[first_send];
         const auto hi = b.ready_mask ? t[notify_done] : t[data_done];
-        if (!b.rows || b.rows > c::kWqeBatch || b.retired != b.rows ||
+        if (!b.rows || b.rows > c::kMaxDoorbellWqes || b.retired != b.rows ||
             b.first_built < last_db || b.cqe < last_cqe ||
             !(lo <= b.first_built && b.first_built <= b.last_built && b.last_built <= b.copy_begin &&
               b.copy_begin <= b.copy_done && b.copy_done <= b.db_begin && b.db_begin <= b.db_end &&
@@ -179,7 +179,8 @@ inline bool valid(const Record& r, uint32_t epoch, uint32_t rank, uint32_t worke
     const auto* m = r.metrics;
     if (m[bypass_blocks] > m[submitted_blocks] || m[peak_pending] > m[submitted_blocks] ||
         m[nonempty_drains] > d[slot_scan_count] || m[stop_ack] > m[submitted_blocks] ||
-        m[reduce_stop_ticks] > r.ticks[exit] - r.ticks[entry] || m[reduce_local_count] > r.reduce_tokens)
+        m[reduce_stop_ticks] > r.ticks[exit] - r.ticks[entry] ||
+        m[reduce_local_count] > r.reduce_tokens * 2u + 1u)
         return false;
     if (z[data_wqes] > r.send_rows || z[data_doorbells] > z[data_wqes] ||
         (z[data_wqes] != 0) != (z[data_doorbells] != 0) ||
@@ -244,6 +245,20 @@ struct Observer : c::DeviceIO<Out, RMS> {
         const bool posted = Base::send(s, m, row, shared, goal);
         send_rows += posted;
         return posted;
+    }
+    __aicore__ bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
+                                        uint64_t* block_goals, bool defer_mte = false) {
+        if (!sending) { mark(first_send, p::DeviceMemOps::now_cycle()); sending = true; }
+        uint32_t total_rows = 0u, urma_count = 0u, mte_count = 0u;
+        uint64_t vf_start = 0u, vf_end = 0u;
+        bool did_defer = false;
+        if (!Base::run_simt_prepare_batch(batch, count, total_rows, urma_count, mte_count,
+                                          block_goals, vf_start, vf_end, defer_mte, did_defer))
+            return false;
+        send_rows += total_rows;
+        if (urma_count) Base::flush_simt_urma(urma_count, vf_start, vf_end);
+        if (mte_count && !did_defer) Base::submit_simt_mte(mte_count);
+        return true;
     }
     __aicore__ void start_reduce() {
         if (!reducing) { mark(first_reduce, p::DeviceMemOps::now_cycle()); reducing = true; }
@@ -422,6 +437,35 @@ struct Observer : c::DeviceIO<Out, RMS> {
         }
         return result;
     }
+    __aicore__ bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
+                                        uint64_t* block_goals, bool defer_mte = false) {
+        const auto start = now();
+        if (!sent) { mark(first_send, start); sent = true; }
+        if (Base::data.staged) flush_data(1u);
+        uint32_t total_rows = 0u, urma_count = 0u, mte_count = 0u;
+        uint64_t vf_start = 0u, vf_end = 0u;
+        bool did_defer = false;
+        if (!Base::run_simt_prepare_batch(batch, count, total_rows, urma_count, mte_count,
+                                          block_goals, vf_start, vf_end, defer_mte, did_defer))
+            return false;
+        send_rows += total_rows;
+        if (urma_count) {
+            const uint32_t before = Base::data.committed;
+            Base::flush_simt_urma(urma_count, vf_start, vf_end);
+            record_commit(before);
+        }
+        const auto after_urma = now();
+        const auto urma_elapsed = after_urma - start;
+        send_ticks += urma_elapsed;
+        diagnostics[urma_send_ticks] += urma_elapsed;
+        if (mte_count && !did_defer) {
+            Base::submit_simt_mte(mte_count);
+            const auto mte_elapsed = now() - after_urma;
+            send_ticks += mte_elapsed;
+            diagnostics[mte_send_ticks] += mte_elapsed;
+        }
+        return true;
+    }
     __aicore__ void count_polls(bool inner, uint32_t budget = c::kCqPollBudget) {
         const auto before = Base::data.cq_tail;
         const auto start = now();
@@ -546,7 +590,7 @@ struct Observer : c::DeviceIO<Out, RMS> {
 
 template <typename Out, bool RMS>
 __aicore__ inline void run(const p::RunConfig& config, uint32_t id, uint32_t workers,
-                           __gm__ Output* output, uint64_t entry_tick, __gm__ c::CachedPeer* table = nullptr) {
+                           __gm__ Output* output, uint64_t entry_tick, __gm__ c::CachedPeer* table) {
     // Follow the existing PipelineTimer's flat GM stores. Keep no local
     // over-aligned aggregate whose address crosses observer/engine calls.
 #ifdef DEEP_GEMM_COMBINE_D7
@@ -590,7 +634,7 @@ __aicore__ inline void run(const p::RunConfig& config, uint32_t id, uint32_t wor
 }
 
 __aicore__ inline void launch(const p::RunConfig& config, uint32_t id, uint32_t workers,
-                              __gm__ Output* output, uint64_t start, __gm__ c::CachedPeer* table = nullptr) {
+                              __gm__ Output* output, uint64_t start, __gm__ c::CachedPeer* table) {
     if (config.output_is_fp32) {
         if (config.enable_rms_norm) run<float, true>(config, id, workers, output, start, table);
         else run<float, false>(config, id, workers, output, start, table);

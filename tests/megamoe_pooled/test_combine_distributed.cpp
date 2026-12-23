@@ -331,13 +331,13 @@ void test_d7() {
     row32.ticks[trace::initialized] = 5; row32.ticks[trace::first_send] = 6;
     row32.ticks[trace::data_done] = 200; d32.all_data_done = 201; row32.ticks[trace::notify_done] = 250;
     d32.ready_sent[0] = 202;
-    d32.batches = 19;
-    for (uint32_t i = 0; i < 18; ++i) {
+    d32.batches = 10;
+    for (uint32_t i = 0; i < 9; ++i) {
         const uint64_t t0 = 10 + i * 10;
-        d32.batch[i] = {32, 0, t0, t0 + 1, t0 + 2, t0 + 3, t0 + 4, t0 + 5, t0 + 6, 0, t0 + 7, 32};
+        d32.batch[i] = {64, 0, t0, t0 + 1, t0 + 2, t0 + 3, t0 + 4, t0 + 5, t0 + 6, 0, t0 + 7, 64};
     }
-    d32.batch[18] = {3, (1ull << 8) | (1ull << 16) | (1ull << 24), 210, 211, 212, 213, 214, 215, 216, 0, 217, 3};
-    t::require(trace::valid_timeline(row32, 32, 8, 576, false), "D7 EP32 19-batch sender (WQE32)");
+    d32.batch[9] = {3, (1ull << 8) | (1ull << 16) | (1ull << 24), 210, 211, 212, 213, 214, 215, 216, 0, 217, 3};
+    t::require(trace::valid_timeline(row32, 32, 8, 576, false), "D7 EP32 10-batch sender (WQE64)");
     // Stage 3B: with intra_urma=true, same-node non-self peers also use URMA Ready.
     // On rank 0, worker 1 owns peers {1, 9, 17, 25} (all non-self -> all URMA Ready).
     trace::Output row32_intra{};
@@ -346,32 +346,35 @@ void test_d7() {
     row32_intra.ticks[trace::entry] = 1; di.config_loaded = 2; di.io_built = 3; di.peers_done = 4;
     row32_intra.ticks[trace::initialized] = 5; row32_intra.ticks[trace::first_send] = 6;
     row32_intra.ticks[trace::data_done] = 300; di.all_data_done = 301; row32_intra.ticks[trace::notify_done] = 350;
-    di.batches = 25;
-    for (uint32_t i = 0; i < 23; ++i) {
+    di.batches = 13;
+    for (uint32_t i = 0; i < 11; ++i) {
         const uint64_t t0 = 10 + i * 10;
-        di.batch[i] = {32, 0, t0, t0 + 1, t0 + 2, t0 + 3, t0 + 4, t0 + 5, t0 + 6, 0, t0 + 7, 32};
+        di.batch[i] = {64, 0, t0, t0 + 1, t0 + 2, t0 + 3, t0 + 4, t0 + 5, t0 + 6, 0, t0 + 7, 64};
     }
-    di.batch[23] = {8, 0, 240, 241, 242, 243, 244, 245, 246, 0, 247, 8};
-    di.batch[24] = {4, (1ull << 1) | (1ull << 9) | (1ull << 17) | (1ull << 25),
+    di.batch[11] = {40, 0, 120, 121, 122, 123, 124, 125, 126, 0, 127, 40};
+    di.batch[12] = {4, (1ull << 1) | (1ull << 9) | (1ull << 17) | (1ull << 25),
                     310, 311, 312, 313, 314, 315, 316, 0, 317, 4};
     t::require(trace::valid_timeline(row32_intra, 32, 8, 744, false, true), "D7 EP32 intra-URMA sender");
     t::require(!trace::valid_timeline(row32_intra, 32, 8, 744, false, false), "D7 intra-URMA rejected when disabled");
 }
 
 void test_qp_ports() {
-    // EP16 auto stays on 6-port only (0..7 data, 8 abort).
+    const uint32_t default_send = c::groups(16u).send;
+    const uint32_t default_two = default_send / 4u;
+    const uint32_t default_six = default_send - default_two;
+    // EP16 auto stays on 6-port only (0..send-1 data, send abort).
     t::Options ep16;
     ep16.nnodes = 2; ep16.aivs = 16;
-    t::require(!ep16.uses_mixed_ports() && ep16.six_port_workers() == 8u && ep16.two_port_workers() == 0u,
+    t::require(!ep16.uses_mixed_ports() && ep16.six_port_workers() == default_send && ep16.two_port_workers() == 0u,
                "EP16 auto stays six-port");
     for (uint32_t e = 0; e <= 8u; ++e)
         t::require(t::combine_shared_qp_index(e, 8u, 5u, 0u, 16u) == e, "six-port identity map");
 
-    // EP32 auto assigns 6 six-port QPs [0..5] + 2 two-port QPs [16..17] + abort QP 6,
-    // rotating across ranks so every Send worker sees balanced 6+2 placement.
+    // EP32 auto assigns 6-port + 2-port QPs according to groups(16).send (6+2 on 8+8,
+    // 8+2 on 10+6, 9+3 on 12+4), rotating across ranks so every Send worker sees balanced placement.
     t::Options ep32;
     ep32.nnodes = 4; ep32.aivs = 16;
-    t::require(ep32.uses_mixed_ports() && ep32.six_port_workers() == 6u && ep32.two_port_workers() == 2u,
+    t::require(ep32.uses_mixed_ports() && ep32.six_port_workers() == default_six && ep32.two_port_workers() == default_two,
                "EP32 auto uses 6+2 split");
     uint32_t two_hits[8]{};
     for (uint32_t rank = 0; rank < 32u; ++rank) {
@@ -391,8 +394,25 @@ void test_qp_ports() {
 
     // Explicit --qp-ports six disables 2-port split even on EP32.
     ep32.qp_ports = "six";
-    t::require(!ep32.uses_mixed_ports() && ep32.six_port_workers() == 8u && ep32.two_port_workers() == 0u,
+    t::require(!ep32.uses_mixed_ports() && ep32.six_port_workers() == default_send && ep32.two_port_workers() == 0u,
                "EP32 explicit six-port");
+    // Verify 12+4 (exact 9x6-port + 3x2-port + abort 9) and 10+6 (8x6-port + 2x2-port + abort 8)
+    // shared QP mappings used by Stage 5B core-split sweeps.
+    for (auto [senders, two_w] : std::array<std::pair<uint32_t, uint32_t>, 2>{{{12u, 3u}, {10u, 2u}}}) {
+        const uint32_t six_w = senders - two_w;
+        for (uint32_t rank = 0; rank < 32u; ++rank) {
+            std::set<uint32_t> qps;
+            uint32_t six_cnt = 0, two_cnt = 0;
+            for (uint32_t w = 0; w < senders; ++w) {
+                const uint32_t qp = t::combine_shared_qp_index(w, senders, rank, two_w, 16u);
+                t::require(qps.insert(qp).second, "duplicate data QP in sweep split");
+                if (qp < 16u) ++six_cnt; else ++two_cnt;
+            }
+            const uint32_t abort_qp = t::combine_shared_qp_index(senders, senders, rank, two_w, 16u);
+            t::require(abort_qp == six_w && qps.insert(abort_qp).second, "disjoint abort QP in sweep split");
+            t::require(six_cnt == six_w && two_cnt == two_w, "exact 6+2 counts in sweep split");
+        }
+    }
     rejected([&] { t::combine_shared_qp_index(0u, 8u, 0u, 2u, 6u); }); // 6+1 > 6 six-port QPs
 }
 

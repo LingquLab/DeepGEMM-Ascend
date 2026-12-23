@@ -62,12 +62,13 @@ struct Reducer {
         auto* return_base = region_ptr<bfloat16_t>(run.workspace_base, run.regions.return_buf) + base;
         for (uint32_t k = 0; k < count; ++k) {
             copy_gm_to_ub(input + uint64_t{k} * q, return_base + uint64_t{ids[k]} * hidden,
-                          1, q, stride_bytes);
+                          1, q, stride_bytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
         }
         if (run.shape.num_shared_experts) {
             auto* source = region_ptr<bfloat16_t>(run.workspace_base, run.regions.shared_out) +
                 uint64_t{t} * hidden + base;
-            copy_gm_to_ub(input + uint64_t{count} * q, source, 1, q, stride_bytes);
+            copy_gm_to_ub(input + uint64_t{count} * q, source, 1, q, stride_bytes,
+                          asc_load_l2_cache_mode::NOTALLOC_DROP);
         }
         deep_gemm::notify<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{stage});
     }
@@ -124,7 +125,8 @@ struct Reducer {
         if constexpr (RMS) rms_norm(output, weight, run.shape.hidden, run.rms_eps, square);
         fence<PIPE_V, PIPE_MTE3>(out + 2u);
         copy_ub_to_gm(reinterpret_cast<__gm__ Out*>(run.output_y) + uint64_t{t} * run.shape.hidden,
-            output, 1, run.shape.hidden, uint64_t{run.shape.hidden} * sizeof(Out));
+            output, 1, run.shape.hidden, uint64_t{run.shape.hidden} * sizeof(Out),
+            asc_store_l2_cache_mode::NOTALLOC_CLEAN);
         deep_gemm::notify<PIPE_MTE3, PIPE_V>(PipeEvent<PIPE_MTE3, PIPE_V>{out + 2u});
         output_used[out] = true;
         ++task_index;
@@ -149,6 +151,7 @@ struct Reducer {
         }
         fence<PIPE_MTE2, PIPE_S>(4u);
         fence<PIPE_MTE3, PIPE_S>(4u);
+        slice_index = 0u;
     }
 };
 }  // namespace deep_gemm::megamoe_pooled::combine

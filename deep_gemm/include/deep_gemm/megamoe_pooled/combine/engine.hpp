@@ -527,11 +527,11 @@ struct Engine {
                     const uint32_t to_window = kPollEveryBlocks - (submitted % kPollEveryBlocks);
                     if (to_window < budget) budget = to_window;
                 }
-                // Ramp-up: launch the first 2 blocks immediately via SIMT VF
-                // (one doorbell) without waiting for a full 12-block batch.
-                // Scalar adapters keep single-block ramp-up for kFirstWqeBatch.
+                // Ramp-up: launch the initial ramp batch immediately via SIMT VF
+                // (1 block = 128 rows = 1 SIMT pass under peer_sharded, 2 blocks
+                // otherwise) without waiting for a full 12-block batch.
                 if (!first_data_flushed && submitted < 2u) {
-                    const uint32_t ramp = io.supports_simt_batch() ? kRampUpBlocks : 1u;
+                    const uint32_t ramp = io.supports_simt_batch() ? (peer_sharded ? 1u : kRampUpBlocks) : 1u;
                     if (budget > ramp) budget = ramp;
                 }
                 PreparedBlock batch[kRowBatchBlocks];
@@ -942,7 +942,7 @@ struct Engine {
         if (io.transport_error())
             fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
         if (id == 0u) scan_errors();
-        const bool can_reduce = workers == 1u || id >= g.send || (id > 0u && data_done && ready_posted && io.mte_idle());
+        const bool can_reduce = workers == 1u || id >= g.send || (id > 0u && ready_posted && io.mte_idle());
         const bool batch = workers > 1u && can_reduce && reduce_ready && !reduced;
         if (failed || io.stopped(batch ? StopSite::reduce : StopSite::step)) {
             prefetch_primed = false;
@@ -1000,7 +1000,7 @@ struct Engine {
                 finish_releases();
             }
         }
-        const bool ready_for_reduce = workers == 1u || id >= g.send || (id > 0u && data_done && ready_posted && io.mte_idle());
+        const bool ready_for_reduce = workers == 1u || id >= g.send || (id > 0u && ready_posted && io.mte_idle());
         if (!failed && ready_for_reduce && !reduced) reduce();
         if (id == 0u && !failed && notified && reduced &&
             advance_finish()) {

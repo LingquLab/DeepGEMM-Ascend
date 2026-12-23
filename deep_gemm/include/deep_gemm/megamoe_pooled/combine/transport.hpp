@@ -635,11 +635,12 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
     }
 }
 
-// 192-thread (6-warp, 2-barrier) Peer-Sharded SIMT VF: scans up to 12 full
-// 128-row blocks (1536 rows), filters routed rows owned by src_rank % senders
-// == worker_id, validates routes/bounds, and builds 64-byte TileXR WRITE WQEs
-// targeting only this worker's fixed remote peers (3/QP on EP32 8+8).
-__simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_send_batch_peer_vf(
+// 512-thread (16-warp, 2-barrier, <=3 passes) Peer-Sharded SIMT VF: scans up to
+// 12 full 128-row blocks (1536 rows), filters routed rows owned by
+// src_rank % senders == worker_id via a single 4-byte UB load on the uniform128
+// fast path, keeps live registers minimal across barriers to avoid spill, and
+// builds 64-byte TileXR WRITE WQEs targeting only this worker's fixed remote peers.
+__simt_vf__ __aicore__ __launch_bounds__(kPeerSimtThreads) inline void simt_build_send_batch_peer_vf(
     __ubuf__ SimtBatchHeader* header,
     __ubuf__ const uint8_t* row_cache,
     __ubuf__ const CachedPeer* peers,
@@ -650,63 +651,59 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
     const uint32_t warp = tid >> 5u;
     const uint32_t lane = tid & 31u;
     const uint32_t total_rows = header->total_rows;
-    const uint32_t block_count = header->block_count;
-    const uint32_t row_bytes = header->row_bytes;
-    const uint32_t num_ranks = header->num_ranks;
-    const uint32_t self_rank = header->self_rank;
-    const uint32_t max_tokens = header->max_tokens;
-    const uint32_t num_tokens = header->num_tokens;
-    const uint32_t num_topk = header->num_topk;
-    const uint32_t start_head = header->start_head;
     const uint32_t worker_id = header->worker_id;
     const uint32_t senders = header->senders;
     const uint32_t senders_mask = header->senders_mask;
     const uint32_t uniform128 = header->uniform128;
-    const uint64_t z_base = header->z_base;
-    const uint64_t z_bytes = header->z_bytes;
-    const uint64_t self_return_base = header->self_return_base;
-    const uint64_t return_bytes = header->return_bytes;
-    const uint64_t shared_out_base = header->shared_out_base;
-    const uint64_t shared_out_bytes = header->shared_out_bytes;
-    const uint64_t max_return_id = header->max_return_id;
 
     uint32_t my_urma = 0u, my_mte = 0u, local_bad = 0u;
     uint32_t urma_mask = 0u, mte_mask = 0u, my_block_urma_mask = 0u;
-    for (uint32_t pass = 0u, r = tid; r < total_rows; ++pass, r += kSimtThreads) {
+    for (uint32_t pass = 0u, r = tid; r < total_rows; ++pass, r += kPeerSimtThreads) {
         uint32_t k = 0u;
         uint32_t local_row = 0u;
+        bool shared = false;
+        __ubuf__ const RowDesc* row_ptr = nullptr;
+        uint32_t src_rank = 0u;
         if (uniform128) {
+            row_ptr = reinterpret_cast<__ubuf__ const RowDesc*>(row_cache) + r;
+            src_rank = row_ptr->src_rank;
+            const uint32_t owner = senders_mask ? (src_rank & senders_mask) : (src_rank % senders);
+            if (owner != worker_id) continue;
             k = r >> 7u;
             local_row = r & 127u;
         } else {
+            const uint32_t block_count = header->block_count;
             for (; k + 1u < block_count; ++k) {
                 if (r < header->row_prefix[k + 1u]) break;
             }
             local_row = r - header->row_prefix[k];
-        }
-        const bool shared = header->kind[k] != 0u;
-        auto* row_ptr = reinterpret_cast<__ubuf__ const RowDesc*>(row_cache + header->ub_offset[k]) + local_row;
-        const uint32_t src_rank = row_ptr->src_rank;
-        if (!shared) {
-            const uint32_t owner = senders_mask ? (src_rank & senders_mask) : (src_rank % senders);
-            if (owner != worker_id) continue;
+            shared = header->kind[k] != 0u;
+            row_ptr = reinterpret_cast<__ubuf__ const RowDesc*>(row_cache + header->ub_offset[k]) + local_row;
+            src_rank = row_ptr->src_rank;
+            if (!shared) {
+                const uint32_t owner = senders_mask ? (src_rank & senders_mask) : (src_rank % senders);
+                if (owner != worker_id) continue;
+            }
         }
         const uint32_t token = row_ptr->token;
         const uint32_t topk_pos = row_ptr->topk_pos;
         const uint32_t return_id = row_ptr->return_id;
-        const bool bad_route = src_rank >= num_ranks || token >= max_tokens ||
-            (src_rank == self_rank && token >= num_tokens) ||
+        const uint32_t self_rank = header->self_rank;
+        const bool bad_route = src_rank >= header->num_ranks || token >= header->max_tokens ||
+            (src_rank == self_rank && token >= header->num_tokens) ||
             (shared ? (src_rank != self_rank || topk_pos != kNone || return_id != kNone) :
-                (topk_pos >= num_topk || return_id >= max_return_id));
+                (topk_pos >= header->num_topk || return_id >= header->max_return_id));
         if (bad_route) {
             local_bad = 1u;
             continue;
         }
+        const uint32_t row_bytes = header->row_bytes;
         const uint32_t slot = header->slot[k];
         const uint32_t m = header->begin[k] + local_row;
         const uint64_t z_offset = (uint64_t{slot} * kBlockM + m) * row_bytes;
         const uint64_t offset = uint64_t{shared ? token : return_id} * row_bytes;
-        const uint64_t dst_cap = shared ? shared_out_bytes : return_bytes;
+        const uint64_t dst_cap = shared ? header->shared_out_bytes : header->return_bytes;
+        const uint64_t z_bytes = header->z_bytes;
         if (z_offset > z_bytes || row_bytes > z_bytes - z_offset ||
             offset > dst_cap || row_bytes > dst_cap - offset) {
             local_bad = 1u;
@@ -750,19 +747,19 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
     const uint32_t prev_wm = asc_shfl_up(wm, 1u);
     if (lane == 31u) {
         scratch[warp] = wu;
-        scratch[8u + warp] = wm;
-        scratch[16u + warp] = wb;
-        scratch[24u + warp] = wbm;
+        scratch[16u + warp] = wm;
+        scratch[32u + warp] = wb;
+        scratch[48u + warp] = wbm;
     }
     asc_syncthreads();
 
     if (warp == 0u) {
-        uint32_t su = lane < kSimtWarps ? scratch[lane] : 0u;
-        uint32_t sm = lane < kSimtWarps ? scratch[8u + lane] : 0u;
-        uint32_t sb = lane < kSimtWarps ? scratch[16u + lane] : 0u;
-        uint32_t sbm = lane < kSimtWarps ? scratch[24u + lane] : 0u;
+        uint32_t su = lane < kPeerSimtWarps ? scratch[lane] : 0u;
+        uint32_t sm = lane < kPeerSimtWarps ? scratch[16u + lane] : 0u;
+        uint32_t sb = lane < kPeerSimtWarps ? scratch[32u + lane] : 0u;
+        uint32_t sbm = lane < kPeerSimtWarps ? scratch[48u + lane] : 0u;
         #pragma unroll
-        for (uint32_t delta = 1u; delta < 8u; delta <<= 1u) {
+        for (uint32_t delta = 1u; delta < kPeerSimtWarps; delta <<= 1u) {
             const uint32_t pu = asc_shfl_up(su, delta);
             const uint32_t pm = asc_shfl_up(sm, delta);
             const uint32_t pb = asc_shfl_up(sb, delta);
@@ -776,81 +773,91 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
         }
         const uint32_t prev_su = asc_shfl_up(su, 1u);
         const uint32_t prev_sm = asc_shfl_up(sm, 1u);
-        if (lane < kSimtWarps) {
-            scratch[32u + lane] = lane ? prev_su : 0u;
-            scratch[40u + lane] = lane ? prev_sm : 0u;
+        if (lane < kPeerSimtWarps) {
+            scratch[64u + lane] = lane ? prev_su : 0u;
+            scratch[80u + lane] = lane ? prev_sm : 0u;
         }
-        if (lane == kSimtWarps - 1u) {
-            scratch[48u] = su;
-            scratch[49u] = sm;
-            scratch[50u] = sb;
-            scratch[51u] = sbm;
+        if (lane == kPeerSimtWarps - 1u) {
+            scratch[96u] = su;
+            scratch[97u] = sm;
+            scratch[98u] = sb;
+            scratch[99u] = sbm;
         }
     }
     asc_syncthreads();
 
-    const uint32_t total_urma = scratch[48u];
-    const uint32_t total_mte = scratch[49u];
-    if (scratch[50u] || total_urma > kSimtMaxRows || total_mte > kSimtMaxRows) {
-        if (tid == 0u) header->bad_flag = scratch[50u] ? 1u : 2u;
+    const uint32_t total_urma = scratch[96u];
+    const uint32_t total_mte = scratch[97u];
+    if (scratch[98u] || total_urma > kSimtMaxRows || total_mte > kSimtMaxRows) {
+        if (tid == 0u) header->bad_flag = scratch[98u] ? 1u : 2u;
         return;
     }
 
-    constexpr uint32_t kSqDepth = TileXR::TILEXR_UDMA_SQ_BB_COUNT;
-    constexpr uint64_t kPosMask = 0x8000ffffull;
-    uint32_t u = scratch[32u + warp] + (lane ? prev_wu : 0u);
-    uint32_t m_pos = scratch[40u + warp] + (lane ? prev_wm : 0u);
     uint32_t emit_mask = urma_mask | mte_mask;
-    for (uint32_t pass = 0u; emit_mask; ++pass, emit_mask >>= 1u) {
-        if (!(emit_mask & 1u)) continue;
-        const uint32_t r = tid + pass * kSimtThreads;
-        uint32_t k = 0u;
-        uint32_t local_row = 0u;
-        if (uniform128) {
-            k = r >> 7u;
-            local_row = r & 127u;
-        } else {
-            for (; k + 1u < block_count; ++k) {
-                if (r < header->row_prefix[k + 1u]) break;
+    if (emit_mask) {
+        constexpr uint32_t kSqDepth = TileXR::TILEXR_UDMA_SQ_BB_COUNT;
+        constexpr uint64_t kPosMask = 0x8000ffffull;
+        const uint32_t row_bytes = header->row_bytes;
+        const uint32_t start_head = header->start_head;
+        const uint64_t z_base = header->z_base;
+        uint32_t u = scratch[64u + warp] + (lane ? prev_wu : 0u);
+        uint32_t m_pos = scratch[80u + warp] + (lane ? prev_wm : 0u);
+        for (uint32_t pass = 0u; emit_mask; ++pass, emit_mask >>= 1u) {
+            if (!(emit_mask & 1u)) continue;
+            const uint32_t r = tid + pass * kPeerSimtThreads;
+            uint32_t k = 0u;
+            uint32_t local_row = 0u;
+            bool shared = false;
+            __ubuf__ const RowDesc* row_ptr = nullptr;
+            if (uniform128) {
+                k = r >> 7u;
+                local_row = r & 127u;
+                row_ptr = reinterpret_cast<__ubuf__ const RowDesc*>(row_cache) + r;
+            } else {
+                const uint32_t block_count = header->block_count;
+                for (; k + 1u < block_count; ++k) {
+                    if (r < header->row_prefix[k + 1u]) break;
+                }
+                local_row = r - header->row_prefix[k];
+                shared = header->kind[k] != 0u;
+                row_ptr = reinterpret_cast<__ubuf__ const RowDesc*>(row_cache + header->ub_offset[k]) + local_row;
             }
-            local_row = r - header->row_prefix[k];
-        }
-        const uint32_t slot = header->slot[k];
-        const uint32_t m = header->begin[k] + local_row;
-        const bool shared = header->kind[k] != 0u;
-        auto* row_ptr = reinterpret_cast<__ubuf__ const RowDesc*>(row_cache + header->ub_offset[k]) + local_row;
-        const uint32_t src_rank = row_ptr->src_rank;
-        const uint64_t src = z_base + (uint64_t{slot} * kBlockM + m) * row_bytes;
-        const uint64_t offset = uint64_t{shared ? row_ptr->token : row_ptr->return_id} * row_bytes;
-        if (urma_mask & (1u << pass)) {
-            const auto* peer = peers + src_rank;
-            auto* wqe_bytes = wqe_out + u * Queue::kWqeBytes;
-            auto* w = reinterpret_cast<__ubuf__ uint64_t*>(wqe_bytes);
-            const uint32_t seq_head = start_head + u;
-            const uint64_t owner = static_cast<uint64_t>((seq_head & kSqDepth) == 0u) << 31u;
-            w[0] = (peer->header[0] & ~kPosMask) | owner | (seq_head & (kSqDepth - 1u));
-            w[1] = peer->header[1];
-            w[2] = peer->header[2];
-            w[3] = peer->header[3];
-            w[4] = peer->header[4];
-            w[5] = peer->return_base + offset;
-            w[6] = (uint64_t{peer->local_token} << 32u) | row_bytes;
-            w[7] = src;
-            ++u;
-            if (u == total_urma) {
-                reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe_bytes)->flag =
-                    TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
+            const uint32_t slot = header->slot[k];
+            const uint32_t m = header->begin[k] + local_row;
+            const uint32_t src_rank = row_ptr->src_rank;
+            const uint64_t src = z_base + (uint64_t{slot} * kBlockM + m) * row_bytes;
+            const uint64_t offset = uint64_t{shared ? row_ptr->token : row_ptr->return_id} * row_bytes;
+            if (urma_mask & (1u << pass)) {
+                const auto* peer = peers + src_rank;
+                auto* wqe_bytes = wqe_out + u * Queue::kWqeBytes;
+                auto* w = reinterpret_cast<__ubuf__ uint64_t*>(wqe_bytes);
+                const uint32_t seq_head = start_head + u;
+                const uint64_t owner = static_cast<uint64_t>((seq_head & kSqDepth) == 0u) << 31u;
+                w[0] = (peer->header[0] & ~kPosMask) | owner | (seq_head & (kSqDepth - 1u));
+                w[1] = peer->header[1];
+                w[2] = peer->header[2];
+                w[3] = peer->header[3];
+                w[4] = peer->header[4];
+                w[5] = peer->return_base + offset;
+                w[6] = (uint64_t{peer->local_token} << 32u) | row_bytes;
+                w[7] = src;
+                ++u;
+                if (u == total_urma) {
+                    reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe_bytes)->flag =
+                        TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
+                }
+            } else {
+                const uint64_t dst = shared ? (header->shared_out_base + offset) :
+                    (src_rank == header->self_rank ? (header->self_return_base + offset) :
+                                                     (peers[src_rank].return_base + offset));
+                mte_jobs[m_pos].src = src;
+                mte_jobs[m_pos].dst = dst;
+                ++m_pos;
             }
-        } else {
-            const uint64_t dst = shared ? (shared_out_base + offset) :
-                (src_rank == self_rank ? (self_return_base + offset) : (peers[src_rank].return_base + offset));
-            mte_jobs[m_pos].src = src;
-            mte_jobs[m_pos].dst = dst;
-            ++m_pos;
         }
     }
-    const uint32_t all_block_urma_mask = scratch[51u];
-    if (tid < block_count) {
+    const uint32_t all_block_urma_mask = scratch[99u];
+    if (tid < header->block_count) {
         header->block_urma_end[tid] = (all_block_urma_mask & (1u << tid)) ? total_urma : 0u;
     }
     if (tid == 0u) {

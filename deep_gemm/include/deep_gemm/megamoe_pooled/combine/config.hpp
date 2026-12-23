@@ -57,13 +57,14 @@ struct ReduceRange {
     }
 };
 
-// Collaborative Reduce (Stage 2-fix / 7): S0 (id == 0 when n > 1) stays
-// dedicated to Send/Finish coordination so advance_finish() never waits on
-// Reduce. Dedicated Reduce workers [g.send, n) own slots [0, g.reduce) and
-// take 5:4 weight vs non-S0 Send workers [1, g.send) now that S1..S7 enter
-// Reduce immediately after posting Ready doorbells (before Ready CQE).
-// Both groups take contiguous slices (stride == 1) for coalesced output_y writes
-// and batch UB metadata prefetch.
+// Collaborative Reduce (Stage 11B): S0 (id == 0 when n > 1) stays dedicated to
+// Send/Finish coordination so advance_finish() never waits on Reduce.
+// Dedicated Reduce workers [g.send, n) take slots [0, g.reduce) and
+// collaborative Send workers [1, g.send) take slots [g.reduce, n - 1).
+// With Peer-Sharded Send + trailing fused Ready, S1..S7 enter Reduce as soon as
+// ready_posted && mte_idle() alongside R0..R7, so all n - 1 workers split
+// [0, num_tokens) evenly in contiguous (stride == 1) slices (R0..R3 get 69 and
+// R4..R7 / S1..S7 get 68 on EP32 BS1024 16-AIV).
 __aicore__ inline uint32_t reduce_workers(uint32_t n) { return n <= 1u ? 1u : n - 1u; }
 __aicore__ inline uint32_t reduce_slot(uint32_t id, uint32_t n) {
     if (n <= 1u) return 0u;
@@ -75,24 +76,12 @@ __aicore__ inline ReduceRange reduce_range(uint32_t id, uint32_t n, uint32_t num
     if (!num_tokens) return {0u, 0u, 1u};
     if (n <= 1u) return {0u, num_tokens, 1u};
     if (id == 0u) return {num_tokens, num_tokens, 1u};
-    const auto g = groups(n);
-    if (!g.send || !g.reduce) return {num_tokens, num_tokens, 1u};
-    const uint32_t collab = g.send - 1u;
-    const uint32_t weight_ded = 5u * g.reduce;
-    const uint32_t weight_all = weight_ded + 4u * collab;
-    const uint32_t split = (!collab || num_tokens <= g.reduce) ? num_tokens :
-        static_cast<uint32_t>((uint64_t{num_tokens} * weight_ded + (weight_all - 1u)) / weight_all);
-    if (id >= g.send) {
-        const uint32_t slot = id - g.send;
-        const uint32_t q = split / g.reduce, r = split % g.reduce;
-        const uint32_t begin = slot * q + (slot < r ? slot : r);
-        return {begin, begin + q + (slot < r ? 1u : 0u), 1u};
-    }
-    const uint32_t rem = num_tokens - split;
-    const uint32_t c_id = id - 1u;
-    const uint32_t q = rem / collab, r = rem % collab;
-    const uint32_t begin = split + c_id * q + (c_id < r ? c_id : r);
-    return {begin, begin + q + (c_id < r ? 1u : 0u), 1u};
+    const uint32_t slot = reduce_slot(id, n);
+    const uint32_t total = reduce_workers(n);
+    if (slot == kNone || !total) return {num_tokens, num_tokens, 1u};
+    const uint32_t q = num_tokens / total, r = num_tokens % total;
+    const uint32_t begin = slot * q + (slot < r ? slot : r);
+    return {begin, begin + q + (slot < r ? 1u : 0u), 1u};
 }
 
 __aicore__ inline bool use_peer_sharded(uint32_t num_ranks, uint32_t senders) {
@@ -161,12 +150,14 @@ inline constexpr uint32_t kRowBatchBlocks = 12u;
 inline constexpr uint32_t kRampUpBlocks = 2u;
 inline constexpr uint32_t kSimtThreads = 192u;
 inline constexpr uint32_t kSimtWarps = kSimtThreads / 32u;
+inline constexpr uint32_t kPeerSimtThreads = 512u;
+inline constexpr uint32_t kPeerSimtWarps = kPeerSimtThreads / 32u;
 inline constexpr uint32_t kSimtMaxRows = kSimtThreads;
 inline constexpr uint32_t kMaxDoorbellWqes = kSimtMaxRows;
 inline constexpr uint32_t kMaxDeferredMteJobs = 384u;
 inline constexpr uint32_t kDeferredMteBytes = kMaxDeferredMteJobs * 16u;
 inline constexpr uint32_t kPeerRowCacheBytes = kRowBatchBlocks * kBlockM * sizeof(RowDesc);
-static_assert(kPeerRowCacheBytes % 64u == 0u);
+static_assert(kPeerRowCacheBytes % 64u == 0u && (kBlockM * sizeof(RowDesc)) % 32u == 0u);
 inline constexpr uint32_t kSimtStopResultOffset = kCopyOffset + 64u;
 inline constexpr uint32_t kSimtReadyResultOffset = kCopyOffset + 96u;
 static_assert(kSimtStopResultOffset + 32u <= kSimtReadyResultOffset);
@@ -205,6 +196,7 @@ inline constexpr uint32_t kSimtMteJobsOffset = 1536u;
 inline constexpr uint32_t kSimtWqeOutOffset = 4608u;
 inline constexpr uint32_t kSimtWorkspaceBytes = kSimtWqeOutOffset + kSimtMaxRows * 64u;
 static_assert(kSimtScratchOffset + (kSimtMaxRows + 32u) * sizeof(uint32_t) <= kSimtMteJobsOffset);
+static_assert(kSimtScratchOffset + (kPeerSimtWarps * 6u + 4u) * sizeof(uint32_t) <= kSimtMteJobsOffset);
 static_assert(kSimtMteJobsOffset + kSimtMaxRows * sizeof(SimtMteJob) == kSimtWqeOutOffset);
 static_assert(kSimtWorkspaceBytes == 16896u && kSimtWorkspaceBytes % 64u == 0u);
 

@@ -406,7 +406,7 @@ struct DeviceIO {
         for (uint32_t k = 0; k < count; ++k) {
             const uint32_t n = batch[k].end - batch[k].begin;
             if (n != 16u) uniform16 = false;
-            if (n != kBlockM) uniform128 = false;
+            if (n != kBlockM || batch[k].kind != 0u) uniform128 = false;
             total_rows += n;
         }
         const uint32_t max_input_rows = peer_sharded ? (kRowBatchBlocks * kBlockM) : kSimtMaxRows;
@@ -463,7 +463,7 @@ struct DeviceIO {
         vf_start = 0u;
 #endif
         if (peer_sharded) {
-            asc_vf_call<simt_build_send_batch_peer_vf>(cce::dim3(kSimtThreads),
+            asc_vf_call<simt_build_send_batch_peer_vf>(cce::dim3(kPeerSimtThreads),
                 hdr, cache_ptr, peers, simt_scratch(), mte_dst, simt_wqe_out());
         } else {
             asc_vf_call<simt_build_send_batch_vf>(cce::dim3(kSimtThreads),

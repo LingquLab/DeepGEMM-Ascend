@@ -1068,12 +1068,19 @@ int main(int argc, char** argv) {
         const auto s32_layout = compute_private_layout(
             run.shape, false, 0u, 0u, 0u, kDefaultPayloadBatchRows, 0u, kMaxAIVCores, true);
         std::vector<Split32TxStaticTable> h_static(kSplit32TxWorkers);
-        populate_split32_tx_static_tables(h_static.data(), send_order, world, kL, rank);
+        Split32GlobalRouteMap h_gmap{};
+        populate_split32_tx_static_tables(h_static.data(), send_order, world, kL, rank, &h_gmap);
         ACL_CHECK(aclrtMemcpy(
             static_cast<uint8_t*>(d_ws) + run.regions.d_send_staging.offset + s32_layout.static_route_table_off,
             h_static.size() * sizeof(Split32TxStaticTable),
             h_static.data(),
             h_static.size() * sizeof(Split32TxStaticTable),
+            ACL_MEMCPY_HOST_TO_DEVICE));
+        ACL_CHECK(aclrtMemcpy(
+            static_cast<uint8_t*>(d_ws) + run.regions.d_send_staging.offset + s32_layout.static_global_map_off,
+            sizeof(Split32GlobalRouteMap),
+            &h_gmap,
+            sizeof(Split32GlobalRouteMap),
             ACL_MEMCPY_HOST_TO_DEVICE));
     }
 

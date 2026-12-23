@@ -59,12 +59,27 @@ inline constexpr uint32_t kUbPeerSummaryOff =
 inline constexpr uint32_t kUbStopResOff = ub_align(kUbPeerSummaryOff + kUbAlignBytes);
 inline constexpr uint32_t kUbFastWqePeerCacheOff =
     ub_align(kUbStopResOff + kUbAlignBytes);
+struct alignas(16) UbRouteEntry {
+    uint64_t wire_meta;  // pre-packed simt::pack_wire_meta_8b(token_topk_idx, alpha_bits)
+    uint32_t token;
+    uint32_t pad;
+};
+static_assert(sizeof(UbRouteEntry) == 16u);
+
+inline constexpr uint32_t kUbRouteCacheMaxExperts = 32u;
+inline constexpr uint32_t kUbRouteCacheCap = 48u;  // 32 * 48 * 16 B = 24 KiB
+
 inline constexpr uint32_t kUbFastWqePeerPrefOff =
     ub_align(kUbFastWqePeerCacheOff +
              kMaxRanks * static_cast<uint32_t>(sizeof(DispatchTileXRPeerCacheEntry)));
-inline constexpr uint32_t kUbExpPrefixOff =
+inline constexpr uint32_t kUbRouteCacheMapOff =
     ub_align(kUbFastWqePeerPrefOff +
              kMaxRanks * (kFastWqeMaxLocalExperts + 1u) * static_cast<uint32_t>(sizeof(uint32_t)));
+inline constexpr uint32_t kUbRouteCacheOff =
+    ub_align(kUbRouteCacheMapOff + kMaxFastExperts);
+inline constexpr uint32_t kUbExpPrefixOff =
+    ub_align(kUbRouteCacheOff +
+             kUbRouteCacheMaxExperts * kUbRouteCacheCap * static_cast<uint32_t>(sizeof(UbRouteEntry)));
 inline constexpr uint32_t kUbSrcPayloadBaseOff =
     ub_align(kUbExpPrefixOff +
              kFastWqeMaxLocalExperts * (kMaxRanks + 1u) * static_cast<uint32_t>(sizeof(uint32_t)));
@@ -187,7 +202,9 @@ void vf_build_dispatch_fast_wqes(
     uint64_t token_hi, __ubuf__ uint64_t* meta, uint64_t src_base, uint64_t dst_delta,
     uint32_t rows_per_peer,
     uint64_t sf_src_base, uint64_t sf_dst_delta,
-    uint32_t send_shift
+    uint32_t send_shift,
+    __ubuf__ const uint8_t* ub_route_map = nullptr,
+    __ubuf__ const UbRouteEntry* ub_routes = nullptr
 ) {
     const uint32_t lane = static_cast<uint32_t>(threadIdx.x) % kFastWqeLanesPerJob;
     static_assert(kFastWqeMaxLocalExperts <= kFastWqeLanesPerJob);
@@ -240,10 +257,18 @@ void vf_build_dispatch_fast_wqes(
                 const uint32_t el = send_pos_to_expert(pos, send_shift, local_experts);
                 const uint32_t slot = first + sge - pref[pos];
                 const uint64_t expert = static_cast<uint64_t>(r->peer) * local_experts + el;
-                auto* entry = src_routes + expert * src_slot_cap + slot;
-                token = asc_ldcg(&entry->reserved);
-                if (r->meta_rows) asc_stcg(gm_meta + prefix_rows + row + sge,
-                    simt::pack_wire_meta_8b(asc_ldcg(&entry->token_topk_idx), asc_ldcg(&entry->alpha_bits)));
+                const uint8_t cmap = (ub_route_map != nullptr && expert < kMaxFastExperts)
+                    ? ub_route_map[expert] : uint8_t{0xffu};
+                if (cmap < kUbRouteCacheMaxExperts && slot < kUbRouteCacheCap) {
+                    auto* uent = ub_routes + static_cast<uint32_t>(cmap) * kUbRouteCacheCap + slot;
+                    token = uent->token;
+                    if (r->meta_rows) asc_stcg(gm_meta + prefix_rows + row + sge, uent->wire_meta);
+                } else {
+                    auto* entry = src_routes + expert * src_slot_cap + slot;
+                    token = asc_ldcg(&entry->reserved);
+                    if (r->meta_rows) asc_stcg(gm_meta + prefix_rows + row + sge,
+                        simt::pack_wire_meta_8b(asc_ldcg(&entry->token_topk_idx), asc_ldcg(&entry->alpha_bits)));
+                }
             }
         }
         if constexpr (!kZeroCopySf) {
@@ -270,9 +295,17 @@ void vf_build_dispatch_fast_wqes(
                 uint32_t pos_idx = 0u;
                 while (pref[pos_idx + 1u] <= pos) ++pos_idx;
                 const uint32_t el = send_pos_to_expert(pos_idx, send_shift, local_experts);
-                auto* entry = src_routes + (uint64_t{r->peer} * local_experts + el) * src_slot_cap + pos - pref[pos_idx];
-                asc_stcg(gm_meta + k,
-                    simt::pack_wire_meta_8b(asc_ldcg(&entry->token_topk_idx), asc_ldcg(&entry->alpha_bits)));
+                const uint32_t e_idx = r->peer * local_experts + el;
+                const uint32_t slot = pos - pref[pos_idx];
+                const uint8_t cmap = (ub_route_map != nullptr && e_idx < kMaxFastExperts)
+                    ? ub_route_map[e_idx] : uint8_t{0xffu};
+                if (cmap < kUbRouteCacheMaxExperts && slot < kUbRouteCacheCap) {
+                    asc_stcg(gm_meta + k, ub_routes[static_cast<uint32_t>(cmap) * kUbRouteCacheCap + slot].wire_meta);
+                } else {
+                    auto* entry = src_routes + static_cast<uint64_t>(e_idx) * src_slot_cap + slot;
+                    asc_stcg(gm_meta + k,
+                        simt::pack_wire_meta_8b(asc_ldcg(&entry->token_topk_idx), asc_ldcg(&entry->alpha_bits)));
+                }
             }
         }
         const bool is_1bb_data = is_data && (r->rows - row == 1u);

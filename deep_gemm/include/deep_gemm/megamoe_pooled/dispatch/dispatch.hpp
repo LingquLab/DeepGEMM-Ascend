@@ -624,8 +624,10 @@ void vf_split32_emit_block_plan(
     __gm__ uint32_t* row_desc_gm,
     __gm__ Split32BlockJob* job,
     __gm__ Split32TicketSlot* helper_rings,
-    uint32_t num_helpers,
+    uint32_t num_rx_helpers,
+    uint32_t total_helpers,
     uint32_t offload_chunks,
+    uint32_t self_prepacked,
     uint32_t slot,
     uint32_t gen,
     uint32_t job_idx,
@@ -700,24 +702,39 @@ void vf_split32_emit_block_plan(
             asc_stcg(row_desc_gm + rbase + 2u, topk_pos);
             asc_stcg(row_desc_gm + rbase + 3u, rid);
             asc_stcg(row_desc_gm + rbase + 4u, alpha_bits);
-            ub_row_src[m] = cur_src;
+            const uint32_t copy_src = (self_prepacked != 0u && cur_src == self_rank) ? kNone : cur_src;
+            ub_row_src[m] = copy_src;
             ub_row_token[m] = token;
             ub_row_seq[m] = flat_row;
             ub_src_end[m] = (lo + 1u < nseg) ? segments[lo + 1u].dst_row : valid;
             if (job != nullptr && m >= kSplit32ChunkRows) {
-                asc_stcg(job->row_src + m, cur_src);
+                asc_stcg(job->row_src + m, copy_src);
                 asc_stcg(job->row_token + m, token);
                 asc_stcg(job->row_seq + m, flat_row);
             }
         }
     }
     asc_threadfence();
-    if (helper_rings != nullptr && num_helpers > 0u) {
+    if (helper_rings != nullptr && total_helpers > 0u) {
         asc_syncthreads();
         if (ub_err[0] == 0u && m < kSplit32OffloadChunks) {
-            const uint32_t g_idx = b * kSplit32OffloadChunks + m;
-            const uint32_t h = g_idx % num_helpers;
-            const uint32_t seq = g_idx / num_helpers;
+            // Blocks [0 .. 2*num_rx_helpers) route ONLY to dedicated RX helpers (0..num_rx_helpers-1)
+            // so TX workers never delay early blocks while still sending Doorbells.
+            // Blocks >= 2*num_rx_helpers (arriving after TX finishes Doorbells) fan out across ALL
+            // total_helpers (RX helpers + 16 idle TX cores) with strictly monotonic per-ring seq!
+            const uint32_t rx_only_blocks = 2u * num_rx_helpers;
+            uint32_t h = 0u;
+            uint32_t seq = 0u;
+            if (b < rx_only_blocks) {
+                const uint32_t g_idx = b * kSplit32OffloadChunks + m;
+                h = g_idx % num_rx_helpers;
+                seq = g_idx / num_rx_helpers;
+            } else {
+                const uint32_t g2 = (b - rx_only_blocks) * kSplit32OffloadChunks + m;
+                h = g2 % total_helpers;
+                seq = (h < num_rx_helpers) ? (2u * kSplit32OffloadChunks + g2 / total_helpers)
+                                           : (g2 / total_helpers);
+            }
             auto* ts = helper_rings +
                        static_cast<uint64_t>(h) * kSplit32HelperRingDepth +
                        (seq & (kSplit32HelperRingDepth - 1u));
@@ -4493,7 +4510,7 @@ struct DeviceIO {
     template <bool kEnableTrace>
     __aicore__ bool split32_pool_barrier_5(
         const DispatchPrivateLayout& l, DispatchTrace<kEnableTrace>& trace,
-        bool is_dedicated_helper = false, uint32_t helper_id = 0u
+        bool is_dedicated_helper = false, uint32_t helper_id = 0u, uint32_t init_seq = 0u
     ) {
         if (local_id != 0u) {
             uint32_t init_wait = 0u;
@@ -4504,7 +4521,7 @@ struct DeviceIO {
         }
         DeviceMemOps::barrier_ddr();
         atomic_add_ctrl(l, kCtrlBarrier5DoneCount, 1u);
-        uint32_t my_seq = 0u;
+        uint32_t my_seq = init_seq;
         uint64_t wait_begin = 0ull;
         uint32_t wait_iters = 1u;
         for (;;) {
@@ -4685,7 +4702,6 @@ struct DeviceIO {
         auto* src_routes = region_ptr<SrcRouteEntry>(
             run.workspace_base, run.regions.d_send_staging, l.src_expert_routes_off);
         const uint64_t meta_src_base = run.workspace_base + run.regions.d_send_staging.offset + l.batch_meta_src_off;
-        const uint64_t sf_src_base = run.workspace_base + run.regions.d_send_staging.offset + l.batch_sf_src_off;
 
         uint32_t wqe_buf_idx = 0u;
         uint32_t ready_seq = 0u;
@@ -4803,16 +4819,17 @@ struct DeviceIO {
                             ++cur_b;
                             cur_row = 0u;
                         } else {
-                            // 4-SGE X + 1-BB contiguous packed SF + 1-BB Meta + 1-BB Ready
+                            // Zero-Copy 4-SGE X + Zero-Copy 4-SGE SF + Meta (1 BB) + Ready (1 BB)
                             if (room_bb < 4u) break;
-                            const uint32_t avail_data_bbs = room_bb - 3u;
-                            const uint32_t max_rows = (avail_data_bbs / kFastWqeDataBbs) * kFastWqeRowsPerJob +
-                                                      (((avail_data_bbs % kFastWqeDataBbs) >= 1u) ? 1u : 0u);
+                            const uint32_t avail_data_bbs = room_bb - 2u;
+                            const uint32_t pair_bb = 2u * kFastWqeDataBbs;
+                            const uint32_t max_rows = (avail_data_bbs / pair_bb) * kFastWqeRowsPerJob +
+                                                      (((avail_data_bbs % pair_bb) >= 2u) ? 1u : 0u);
                             const uint32_t n = (rem < max_rows) ? rem : max_rows;
                             if (n == 0u) break;
                             const bool is_final = (cur_row + n == cnt);
                             const uint32_t data_jobs = (n + kFastWqeRowsPerJob - 1u) / kFastWqeRowsPerJob;
-                            const uint32_t dm_bb = fast_wqe_data_bbs(n) + 2u;  // 4-SGE X + 1-BB packed SF + 1-BB Meta
+                            const uint32_t dm_bb = 2u * fast_wqe_data_bbs(n) + 1u;  // ZC-X + ZC-SF + Meta
                             const auto& bi = ub_info[cur_b];
                             const uint64_t flat_row0 =
                                 (static_cast<uint64_t>(bi.e_local) * R + r) * cap_per_exp + cur_row;
@@ -4833,7 +4850,7 @@ struct DeviceIO {
                             rg->bb_begin = dm_bbs;
                             rg->ready_bb = 0u;  // patched at Doorbell tail
                             rg->job_begin = jobs;
-                            jobs += data_jobs + 3u;  // 4-SGE X + 1-BB packed SF + 1-BB Meta + 1-BB Ready
+                            jobs += 2u * data_jobs + 2u;  // ZC-X + ZC-SF + Meta + Ready
                             rg->job_end = jobs;
                             rg->ready_flags = 0u;
                             rg->cache_idx = static_peer_cache_ok ? static_cast<uint32_t>(bi.cache_idx) : bi.peer;
@@ -4854,16 +4871,18 @@ struct DeviceIO {
                 }
 
                 if (nr == 0u) break;
-                // Patch Doorbell-tail Ready BBs: ONE SINGLE SO|FENCE on Ready[0] drains all prior
-                // Data+SF+Meta WQEs of this Doorbell before any Ready WQE issues!
+                // Patch Doorbell-tail Ready BBs: strict 0x0E/0x2E (SO|FENCE on Ready[0] drains all
+                // Data+SF+Meta; SO|FENCE|COMPLETION on Ready[nr-1] drains all sibling Ready WQEs
+                // before firing CQE, matching TileXR UDMA multi-peer ordering guarantees!).
                 for (uint32_t k = 0u; k < nr; ++k) {
                     ub_ranges[k].ready_bb = dm_bbs + k;
                 }
                 if (total_rows_db > 0u) {
                     ub_ranges[0].ready_flags = DispatchQueue::kOrderedFlags;
+                    ub_ranges[nr - 1u].ready_flags = DispatchQueue::kOrderedCompletionFlags;
+                } else {
+                    ub_ranges[nr - 1u].ready_flags = TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION;
                 }
-                // Mark completion on the very last Ready BB of the Doorbell.
-                ub_ranges[nr - 1u].ready_flags |= TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION;
                 const uint32_t bb_cur = dm_bbs + nr;
 
                 const uint32_t buf_idx = wqe_buf_idx;
@@ -4880,7 +4899,7 @@ struct DeviceIO {
                         ? reinterpret_cast<__gm__ const uint32_t*>(static_cast<uintptr_t>(run.topk_weights))
                         : nullptr,
                     cap_per_exp, L, H, sf_bytes,
-                    run.input_x, run.input_x_sf, sf_src_base, meta_src_base,
+                    run.input_x, run.input_x_sf, meta_src_base,
                     jobs, q.head, q.sq_depth(), q.local_token_hi);
                 pipe_fence<PIPE_V, PIPE_MTE3>(DispatchQueue::kEvFastWqeBase + buf_idx);
                 q.flush_fast_wqe_bbs(ub_at<uint8_t>(scratch_off), buf_idx, bb_cur, 1u);
@@ -4973,10 +4992,19 @@ struct DeviceIO {
             if (sq_count > 1u && local_id < 8u && !submit_sq_experts(1u, 1u, 0u, L)) return false;
         }
 
-        // Stage 4: Drain all SQs cleanly, then rendezvous at barrier 5.
+        // Stage 4: Drain all SQs cleanly while actively helping RX copy Phase-1 burst chunks
+        // (all 16 TX cores join the helper pool on ring ids [num_rx_helpers .. num_rx_helpers+15]
+        // as soon as their last Doorbell rings at t~58 us!), then rendezvous at barrier 5.
+        const uint32_t num_rx_helpers = (L < kSplit32RxWorkers) ? (kSplit32RxWorkers - L) : 0u;
+        const uint32_t tx_helper_id = num_rx_helpers + local_id;
+        uint32_t tx_my_seq = 0u;
         {
             uint32_t drain_iters = 1u;
             while (!all_send_queues_drained()) {
+                if (poll_helper_ring_split32(l, trace, tx_helper_id, tx_my_seq)) {
+                    ++drain_iters;
+                    continue;
+                }
                 if ((drain_iters & 15u) == 0u && stopped()) return false;
                 if (transport_error() != 0u) {
                     err_code = ErrorCode::kTransportFailure;
@@ -4991,7 +5019,7 @@ struct DeviceIO {
             }
         }
 
-        if (!split32_pool_barrier_5(l, trace)) return false;
+        if (!split32_pool_barrier_5(l, trace, /*is_dedicated_helper=*/true, tx_helper_id, tx_my_seq)) return false;
         close_payload();
 
         if (local_id == 0u) {
@@ -5120,6 +5148,55 @@ struct DeviceIO {
         asc_sync_data_barrier(DSB_UB);
         if (run.expert_recv_stats != 0u) store_expert_recv_stat(r, my_e, self_cnt);
 
+        // Pre-pack scattered self-rank rows into contiguous inbox[my_e, r] during the idle window
+        // (~10.5 -> ~22.2 us before Block 0 remote peers arrive!) so Block 0 Chunk 0 becomes a
+        // single contiguous 80 KiB burst (~2.2 us vs ~4.7 us scattered MTE2!).
+        const uint32_t H = run.shape.hidden;
+        const uint32_t sf_bytes = static_cast<uint32_t>(sf1_row_bytes(H));
+        const uint32_t self_cap = kUbMtePushStageBytes / (H + sf_bytes);
+        const bool self_prepacked =
+            (self_cnt <= kSplit32RxSelfUbCap && self_cap > 0u &&
+             H <= kUbPullXStageBytes && sf_bytes <= kUbPullSfStageBytes &&
+             (sf_bytes % kMteAlignBytes == 0u));
+        if (self_prepacked && self_cnt > 0u) {
+            const uint32_t k_rows = (self_cap < kPullMaxCoalesceRows) ? self_cap : kPullMaxCoalesceRows;
+            const uint64_t flat_self0 = (static_cast<uint64_t>(my_e) * R + r) * l.recv_slot_cap;
+            const uint64_t dst_x_base =
+                run.workspace_base + run.regions.d_recv_inbox.offset + l.inbox_payload_off + flat_self0 * H;
+            const uint64_t dst_sf_base =
+                run.workspace_base + run.regions.d_recv_inbox.offset + l.inbox_sf_off + flat_self0 * sf_bytes;
+            auto* self_routes = ub_at<const UbRouteEntry>(kUbS32RxSelfRoutesOff);
+            for (uint32_t j = 0u; j < self_cnt; j += k_rows) {
+                const uint32_t pack_len = (self_cnt - j < k_rows) ? (self_cnt - j) : k_rows;
+                const uint32_t in_st = payload.acquire();
+                auto* ub_x = ub_base + kUbPullXOff + in_st * kUbMtePushStageBytes;
+                auto* ub_sf = ub_x + k_rows * H;
+                for (uint32_t off = 0u; off < pack_len; ++off) {
+                    const uint32_t tok = self_routes[j + off].token;
+                    copy_gm_to_ub(ub_x + static_cast<uint64_t>(off) * H,
+                                  reinterpret_cast<__gm__ uint8_t*>(
+                                      static_cast<uintptr_t>(run.input_x + static_cast<uint64_t>(tok) * H)),
+                                  1u, H, H, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                    copy_gm_to_ub(ub_sf + static_cast<uint64_t>(off) * sf_bytes,
+                                  reinterpret_cast<__gm__ uint8_t*>(
+                                      static_cast<uintptr_t>(run.input_x_sf + static_cast<uint64_t>(tok) * sf_bytes)),
+                                  1u, sf_bytes, sf_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                }
+                payload.handoff(in_st);
+                const uint32_t x_bytes = pack_len * H;
+                const uint32_t s_bytes = pack_len * sf_bytes;
+                copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(
+                                  static_cast<uintptr_t>(dst_x_base + static_cast<uint64_t>(j) * H)),
+                              ub_x, 1u, x_bytes, x_bytes, kWriteThroughShare);
+                copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(
+                                  static_cast<uintptr_t>(dst_sf_base + static_cast<uint64_t>(j) * sf_bytes)),
+                              ub_sf, 1u, s_bytes, s_bytes, kWriteThroughShare);
+                payload.release(in_st);
+            }
+            pipe_fence<PIPE_MTE3, PIPE_S>(kRxDone);
+            DeviceMemOps::barrier_ddr();
+        }
+
         auto* ready_gm = region_ptr<uint64_t>(run.workspace_base, run.regions.d_recv_inbox, l.inbox_chunk_ready_off);
         auto* inbox_meta_gm = region_ptr<uint64_t>(run.workspace_base, run.regions.d_recv_inbox, l.inbox_meta_off);
         auto* stats_gm = reinterpret_cast<__gm__ uint32_t*>(static_cast<uintptr_t>(run.expert_recv_stats));
@@ -5179,12 +5256,13 @@ struct DeviceIO {
                 backoff();
             }
 
-            const uint32_t num_helpers = (L < kSplit32RxWorkers) ? (kSplit32RxWorkers - L) : 0u;
-            const bool do_offload = (num_helpers > 0u && valid > kSplit32ChunkRows && b < (1u << 30u));
+            const uint32_t num_rx_helpers = (L < kSplit32RxWorkers) ? (kSplit32RxWorkers - L) : 0u;
+            const uint32_t total_helpers = num_rx_helpers + kSplit32TxWorkers;
+            const bool do_offload = (total_helpers > 0u && valid > kSplit32ChunkRows && b < (1u << 30u));
             const uint32_t job_idx = b & (kSplit32JobRingDepth - 1u);
             uint32_t offload_chunks = 0u;
             __gm__ Split32BlockJob* offer_job = nullptr;
-            auto* helper_rings = (num_helpers > 0u)
+            auto* helper_rings = (total_helpers > 0u)
                 ? region_ptr<Split32TicketSlot>(run.workspace_base, run.regions.d_send_staging, l.split32_ticket_ring_off)
                 : nullptr;
             if (do_offload) {
@@ -5213,7 +5291,8 @@ struct DeviceIO {
                 ub_at<uint32_t>(kUbRowSrcOff), ub_at<uint32_t>(kUbRowTokenOff),
                 ub_at<uint32_t>(kUbRowSeqOff), ub_at<uint32_t>(kUbRowBufOff),
                 ub_err, inbox_meta_gm, blk_gm, rows_gm,
-                offer_job, helper_rings, num_helpers, offload_chunks, s, g, job_idx, local_id,
+                offer_job, helper_rings, num_rx_helpers, total_helpers, offload_chunks,
+                self_prepacked ? 1u : 0u, s, g, job_idx, local_id,
                 r, P, run.shape.num_max_tokens_per_rank, run.epoch, b, my_e, first, valid);
             pipe_fence<PIPE_V, PIPE_S>(5u);
             if (ub_err[0] != 0u) {

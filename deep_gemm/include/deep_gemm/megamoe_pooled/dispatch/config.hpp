@@ -1118,7 +1118,7 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
                 return l;
             }
             if (!detail::alloc_subregion(c_send,
-                                         static_cast<uint64_t>(kSplit32RxWorkers) * kSplit32HelperRingDepth,
+                                         static_cast<uint64_t>(kSplit32PoolSize) * kSplit32HelperRingDepth,
                                          sizeof(Split32TicketSlot), l.split32_ticket_ring_off)) {
                 return l;
             }

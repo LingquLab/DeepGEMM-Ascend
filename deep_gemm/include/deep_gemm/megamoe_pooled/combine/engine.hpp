@@ -49,7 +49,7 @@ struct Engine {
     uint32_t release_cursor = 0, rows_since_stop = 0;
     uint32_t hits[(kMaxRanks + 31u) / 32u]{};
     bool data_done = false, all_data_done = false, ready_posted = false, notified = false, releases_done = false;
-    bool reduce_ready = false, reduced = false, failed = false;
+    bool reduce_ready = false, reduced = false, failed = false, collab_preplanned = false;
     bool d_ended = false, first_data_flushed = false, notify_local_pass = false;
     uint32_t total_blocks = kNone;
     uint32_t data_done_hits[(kMaxAIVCores + 31u) / 32u]{};
@@ -883,12 +883,17 @@ struct Engine {
         return true;
     }
 
+    __aicore__ bool is_reduce_pipeline() const {
+        const auto& run = io.run;
+        return workers > 1u && run.shape.hidden == 5120u && run.shape.num_topk == 6u &&
+            !run.shape.num_shared_experts && !run.output_is_fp32 && !run.enable_rms_norm &&
+            (DEEP_GEMM_COMBINE_SLICE_CHANNELS == 0 || DEEP_GEMM_COMBINE_SLICE_CHANNELS == 5120);
+    }
+
     __aicore__ void reduce() {
         if (reduced) return;
         const auto& run = io.run;
-        const bool pipeline = workers > 1u && run.shape.hidden == 5120u && run.shape.num_topk == 6u &&
-            !run.shape.num_shared_experts && !run.output_is_fp32 && !run.enable_rms_norm &&
-            (DEEP_GEMM_COMBINE_SLICE_CHANNELS == 0 || DEEP_GEMM_COMBINE_SLICE_CHANNELS == 5120);
+        const bool pipeline = is_reduce_pipeline();
         if (!reduce_ready) {
             if (io.load_relaxed(run.regions.route_ready) != run.epoch) return;
             io.acquire_barrier();
@@ -963,6 +968,17 @@ struct Engine {
                     if (io.transport_error())
                         fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
                     else retire(step_stop_clean);
+                    // One-shot TokenPlan prebuild on S1..S7 while waiting for
+                    // URMA CQE drain (all blocks submitted and MTE idle, so
+                    // kScratchBytes[0..1.6KB] and kPlanCacheOffset are free;
+                    // zero all_ready polling so DDR/NIC wire is undisturbed).
+                    if (!failed && id > 0u && !collab_preplanned && !reduced &&
+                        is_reduce_pipeline() && tokens.stride == 1u &&
+                        next_token + planned < tokens.end &&
+                        io.load_relaxed(io.run.regions.route_ready) == io.run.epoch) {
+                        io.acquire_barrier();
+                        if (prepare_contiguous_plans() || failed) collab_preplanned = true;
+                    }
                 } else {
                     step_stop_clean = false;
                     advance_push();

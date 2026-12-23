@@ -2251,7 +2251,8 @@ void test_batch_protocol() {
 
 void test_fast_wqe_bit_layout_and_channel_abi() {
     static_assert(sizeof(DispatchTileXRPeerCacheEntry) == 64u);
-    static_assert(sizeof(DispatchTileXRChannel) == 48u);
+    static_assert(sizeof(DispatchTileXRChannel) == 128u);
+    static_assert(offsetof(DispatchTileXRChannel, magic) == 40u);
     static_assert(sizeof(DispatchFastWqeRange) == 64u);
 
     // A blocked SQ cannot starve the other SQ or MTE. Complete peers rotate

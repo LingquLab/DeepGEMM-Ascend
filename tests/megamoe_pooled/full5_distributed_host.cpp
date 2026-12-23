@@ -1135,10 +1135,13 @@ std::vector<p::CommChannelDesc> build_unified_channels(
 
     t::QueueIdentities sq_ids, cq_ids;
     auto identify_qp = [&](const TileXR::UDMAInfo& uinfo, uint32_t peer, uint32_t qp,
-                           uint32_t& out_sq_id, uint32_t& out_cq_id, uint32_t& out_depth) {
+                           uint32_t& out_sq_id, uint32_t& out_cq_id, uint32_t& out_depth,
+                           d::DispatchTileXRChannel* out_compact = nullptr) {
         const uint64_t idx = static_cast<uint64_t>(peer) * uinfo.qpNum + qp;
-        const auto sq = read_device<TileXR::UDMAWQCtx>(uinfo.sqPtr + idx * sizeof(TileXR::UDMAWQCtx));
-        const auto cq = read_device<TileXR::UDMACQCtx>(uinfo.scqPtr + idx * sizeof(TileXR::UDMACQCtx));
+        const uint64_t sq_addr = uinfo.sqPtr + idx * sizeof(TileXR::UDMAWQCtx);
+        const uint64_t cq_addr = uinfo.scqPtr + idx * sizeof(TileXR::UDMACQCtx);
+        const auto sq = read_device<TileXR::UDMAWQCtx>(sq_addr);
+        const auto cq = read_device<TileXR::UDMACQCtx>(cq_addr);
         require(sq.bufAddr && cq.bufAddr && sq.depth && cq.depth, "missing SQ/CQ backing memory");
         out_sq_id = sq_ids.identify({
             {sq.bufAddr, sq.headAddr, sq.tailAddr, sq.dbAddr, sq.wqeCntAddr, sq.amoAddr},
@@ -1147,6 +1150,22 @@ std::vector<p::CommChannelDesc> build_unified_channels(
             {cq.bufAddr, cq.headAddr, cq.tailAddr, cq.dbAddr, 0u, 0u},
             {cq.cqn, cq.baseBkShift, cq.depth, static_cast<uint32_t>(cq.dbMode), 0u, 0u}});
         out_depth = sq.depth;
+        if (out_compact != nullptr && sq.headAddr && sq.tailAddr && sq.dbAddr && sq.wqeCntAddr &&
+            sq.baseBkShift == 6u && cq.tailAddr && cq.dbAddr && cq.baseBkShift < 32u &&
+            (1u << cq.baseBkShift) >= sizeof(TileXR::UDMACqeCtx)) {
+            out_compact->sq_ctx = sq_addr;
+            out_compact->cq_ctx = cq_addr;
+            out_compact->sq_buf_addr = sq.bufAddr;
+            out_compact->sq_head_addr = sq.headAddr;
+            out_compact->sq_tail_addr = sq.tailAddr;
+            out_compact->sq_wqe_cnt_addr = sq.wqeCntAddr;
+            out_compact->cq_buf_addr = cq.bufAddr;
+            out_compact->cq_tail_addr = cq.tailAddr;
+            out_compact->local_token_hi = static_cast<uint64_t>(sq.localTokenId) << 32u;
+            out_compact->sq_depth = sq.depth;
+            out_compact->cq_depth = cq.depth;
+            out_compact->magic = d::kDispatchTileXRCompactMagic;
+        }
     };
 
     std::vector<d::DispatchTileXRPeerCacheEntry> h_net_cache(static_cast<size_t>(N_D) * p::kMaxRanks,
@@ -1237,8 +1256,6 @@ std::vector<p::CommChannelDesc> build_unified_channels(
             } else {
                 fill_fast_cache_entry(mem, remote_ws_urma, h_net_cache[static_cast<size_t>(d_worker) * p::kMaxRanks + peer]);
             }
-            identify_qp(uinfo, peer, qp, dd.physical_sq_id, dd.physical_cq_id, dd.queue_depth);
-
             d::DispatchTileXRChannel dch{};
             dch.info = uinfo_addr;
             dch.remote_base = remote_ws_urma;
@@ -1247,6 +1264,7 @@ std::vector<p::CommChannelDesc> build_unified_channels(
             dch.qp = qp;
             dch.peer_cache = 0u;  // patched once d_net_cache / d_mesh_cache are uploaded
             dch.magic = d::kDispatchTileXRFastMagic;
+            identify_qp(uinfo, peer, qp, dd.physical_sq_id, dd.physical_cq_id, dd.queue_depth, &dch);
             const size_t h_idx = h_disp_handles.size();
             h_disp_handles.push_back(dch);
             disp_handle_patch.emplace_back(descs.size(), h_idx);
@@ -1351,7 +1369,8 @@ std::vector<p::CommChannelDesc> build_unified_channels(
             rt.dispatch_mesh_cache.upload(h_mesh_cache.data(), rt.dispatch_mesh_cache.bytes);
         }
         for (auto& dch : h_disp_handles) {
-            if (dch.magic != d::kDispatchTileXRFastMagic) continue;
+            if (dch.magic != d::kDispatchTileXRFastMagic &&
+                dch.magic != d::kDispatchTileXRCompactMagic) continue;
             const bool use_mesh = (dch.info == mesh_info_addr && mesh_info_addr != 0u);
             if (use_mesh) {
                 dch.peer_cache = rt.dispatch_mesh_cache.address();

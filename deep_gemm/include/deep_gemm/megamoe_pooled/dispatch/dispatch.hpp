@@ -4753,9 +4753,12 @@ struct DeviceIO {
 
                 uint32_t nr = 0u;
                 uint32_t jobs = 0u;
-                uint32_t bb_cur = 0u;
+                uint32_t dm_bbs = 0u;
                 uint32_t total_rows_db = 0u;
 
+                // Pack ALL Data+SF+Meta WQEs of this Doorbell contiguously first, then emit ALL
+                // Ready-Tail WQEs at the Doorbell tail with a SINGLE SO|FENCE on Ready[0]
+                // (eliminates per-expert & redundant tail SO|FENCE drains: ~22 -> ~5 per SQ!).
                 while (cur_e < e_end && nr < kFastWqeMaxRanges) {
                     const uint32_t b_end = ub_span[((ph * kSplit32MaxSqsPerTx + sq_slot) * L + cur_e) * 2u + 1u];
                     if (cur_b >= b_end) {
@@ -4767,16 +4770,11 @@ struct DeviceIO {
                         continue;
                     }
 
-                    // Pack one expert segment [exp_nr_begin .. nr): Data+SF+Meta contiguous, then Ready tail.
                     const uint32_t exp_nr_begin = nr;
-                    uint32_t exp_dm_bbs = 0u;
-                    uint32_t exp_ready_cnt = 0u;
-                    bool exp_any_data = false;
-
                     while (cur_b < b_end && nr < kFastWqeMaxRanges) {
                         const uint32_t cnt = ub_cnt[cur_b];
                         const uint32_t rem = (cnt > cur_row) ? (cnt - cur_row) : 0u;
-                        const uint32_t used_bb = bb_cur + exp_dm_bbs + exp_ready_cnt;
+                        const uint32_t used_bb = dm_bbs + nr;
                         const uint32_t room_bb = (max_bb > used_bb) ? (max_bb - used_bb) : 0u;
                         if (rem == 0u) {
                             if (room_bb < 1u) break;
@@ -4794,14 +4792,13 @@ struct DeviceIO {
                             rg->bucket = cur_b;
                             rg->row_begin = 0u;
                             rg->rows = 0u;
-                            rg->bb_begin = bb_cur + exp_dm_bbs;
-                            rg->ready_bb = 0u;  // patched after expert segment
+                            rg->bb_begin = dm_bbs;
+                            rg->ready_bb = 0u;  // patched at Doorbell tail
                             rg->job_begin = jobs;
                             jobs += 1u;
                             rg->job_end = jobs;
                             rg->ready_flags = 0u;
                             rg->cache_idx = static_peer_cache_ok ? static_cast<uint32_t>(bi.cache_idx) : bi.peer;
-                            ++exp_ready_cnt;
                             ++cur_b;
                             cur_row = 0u;
                         } else {
@@ -4833,16 +4830,14 @@ struct DeviceIO {
                             rg->bucket = cur_b;
                             rg->row_begin = cur_row;
                             rg->rows = n;
-                            rg->bb_begin = bb_cur + exp_dm_bbs;
-                            rg->ready_bb = 0u;  // patched after expert segment
+                            rg->bb_begin = dm_bbs;
+                            rg->ready_bb = 0u;  // patched at Doorbell tail
                             rg->job_begin = jobs;
                             jobs += 2u * data_jobs + 2u;  // ZC-X + ZC-SF + Meta + Ready
                             rg->job_end = jobs;
                             rg->ready_flags = 0u;
                             rg->cache_idx = static_peer_cache_ok ? static_cast<uint32_t>(bi.cache_idx) : bi.peer;
-                            exp_dm_bbs += dm_bb;
-                            ++exp_ready_cnt;
-                            exp_any_data = true;
+                            dm_bbs += dm_bb;
                             total_rows_db += n;
                             cur_row += n;
                             if (is_final) {
@@ -4855,24 +4850,21 @@ struct DeviceIO {
                     }
 
                     if (nr == exp_nr_begin) break;  // Doorbell full
-
-                    // Patch per-expert Ready-Tail BBs and SO|FENCE flags.
-                    const uint32_t ready_base_bb = bb_cur + exp_dm_bbs;
-                    for (uint32_t k = 0u; k < exp_ready_cnt; ++k) {
-                        auto* rg = ub_ranges + (exp_nr_begin + k);
-                        rg->ready_bb = ready_base_bb + k;
-                        if (exp_any_data && (k == 0u || k + 1u == exp_ready_cnt)) {
-                            rg->ready_flags = DispatchQueue::kOrderedFlags;
-                        }
-                    }
-                    bb_cur = ready_base_bb + exp_ready_cnt;
-
-                    if (cur_b < b_end) break;  // Room exhausted mid-expert -> flush Doorbell
+                    if (cur_b < b_end) break;       // Room exhausted mid-expert -> flush Doorbell
                 }
 
                 if (nr == 0u) break;
+                // Patch Doorbell-tail Ready BBs: ONE SINGLE SO|FENCE on Ready[0] drains all prior
+                // Data+SF+Meta WQEs of this Doorbell before any Ready WQE issues!
+                for (uint32_t k = 0u; k < nr; ++k) {
+                    ub_ranges[k].ready_bb = dm_bbs + k;
+                }
+                if (total_rows_db > 0u) {
+                    ub_ranges[0].ready_flags = DispatchQueue::kOrderedFlags;
+                }
                 // Mark completion on the very last Ready BB of the Doorbell.
                 ub_ranges[nr - 1u].ready_flags |= TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION;
+                const uint32_t bb_cur = dm_bbs + nr;
 
                 const uint32_t buf_idx = wqe_buf_idx;
                 wqe_buf_idx = (buf_idx + 1u) % kNumFastWqeBufs;

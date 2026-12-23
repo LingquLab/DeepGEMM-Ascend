@@ -852,47 +852,62 @@ struct DispatchQueue {
         }
         if (desc.channel_handle == 0u) { error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false; }
 
-        // Fast compact path: one 128 B MTE2 burst loads all immutable SQ/CQ pointers & metadata
-        // into UB `scratch`, replacing ~22 dependent cold-DDR scalar pointer chases on PIPE_S.
-        if (allow_fast_wqe && scratch != nullptr) {
-            copy_gm_to_ub(scratch, reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(desc.channel_handle)),
-                          1u, sizeof(DispatchTileXRChannel), sizeof(DispatchTileXRChannel));
-            pipe_fence<PIPE_MTE2, PIPE_S>(5u);
-            auto* ufch = reinterpret_cast<__ubuf__ const DispatchTileXRChannel*>(scratch);
-            if (ufch->magic == kDispatchTileXRCompactMagic &&
-                ufch->info != 0u && ufch->sq_ctx != 0u && ufch->cq_ctx != 0u &&
-                ufch->sq_buf_addr != 0u && ufch->sq_head_addr != 0u && ufch->sq_tail_addr != 0u &&
-                ufch->sq_wqe_cnt_addr != 0u && ufch->cq_buf_addr != 0u && ufch->cq_tail_addr != 0u &&
-                ufch->sq_depth == TileXR::TILEXR_UDMA_SQ_BB_COUNT &&
-                (desc.queue_depth == 0xffffffffu || ufch->sq_depth == desc.queue_depth) &&
-                ufch->cq_depth == TileXR::TILEXR_UDMA_CQ_DEPTH) {
-                info = reinterpret_cast<__gm__ TileXR::UDMAInfo*>(static_cast<uintptr_t>(ufch->info));
-                qp = ufch->qp;
-                sq = reinterpret_cast<__gm__ TileXR::UDMAWQCtx*>(static_cast<uintptr_t>(ufch->sq_ctx));
-                cq = reinterpret_cast<__gm__ TileXR::UDMACQCtx*>(static_cast<uintptr_t>(ufch->cq_ctx));
-                sq_buf_addr = ufch->sq_buf_addr;
-                sq_head_addr = ufch->sq_head_addr;
-                sq_tail_addr = ufch->sq_tail_addr;
-                sq_wqe_cnt_addr = ufch->sq_wqe_cnt_addr;
-                cq_buf_addr = ufch->cq_buf_addr;
-                cq_tail_addr = ufch->cq_tail_addr;
-                sq_depth_val = ufch->sq_depth;
-                cq_depth_val = ufch->cq_depth;
-                local_token_hi = ufch->local_token_hi;
-                if (ufch->peer_cache != 0u) {
-                    peer_cache_gm = ufch->peer_cache;
-                    has_fast_cache = true;
+        // Fast compact path: read pre-packed 128 B DispatchTileXRChannel (2 contiguous cache lines)
+        // purely on PIPE_S so we eliminate all 6 dependent pointer chases (info -> sq -> cq)
+        // WITHOUT issuing PIPE_MTE2 / pipe_fence<PIPE_MTE2, PIPE_S> that would stall behind
+        // scan_tiles()'s multi-tile double-buffered MTE2 pipeline at BS >= 1024.
+        if (allow_fast_wqe) {
+            auto* fch = reinterpret_cast<__gm__ const DispatchTileXRChannel*>(
+                static_cast<uintptr_t>(desc.channel_handle));
+            if (fch->magic == kDispatchTileXRCompactMagic) {
+                const uint64_t f_info = fch->info;
+                const uint32_t f_qp = fch->qp;
+                const uint64_t f_pc = fch->peer_cache;
+                const uint64_t f_sq = fch->sq_ctx;
+                const uint64_t f_cq = fch->cq_ctx;
+                const uint64_t f_sbuf = fch->sq_buf_addr;
+                const uint64_t f_shead = fch->sq_head_addr;
+                const uint64_t f_stail = fch->sq_tail_addr;
+                const uint64_t f_swqe = fch->sq_wqe_cnt_addr;
+                const uint64_t f_cbuf = fch->cq_buf_addr;
+                const uint64_t f_ctail = fch->cq_tail_addr;
+                const uint64_t f_tok = fch->local_token_hi;
+                const uint32_t f_sdep = fch->sq_depth;
+                const uint32_t f_cdep = fch->cq_depth;
+                if (f_info != 0u && f_sq != 0u && f_cq != 0u &&
+                    f_sbuf != 0u && f_shead != 0u && f_stail != 0u &&
+                    f_swqe != 0u && f_cbuf != 0u && f_ctail != 0u &&
+                    f_sdep == TileXR::TILEXR_UDMA_SQ_BB_COUNT &&
+                    (desc.queue_depth == 0xffffffffu || f_sdep == desc.queue_depth) &&
+                    f_cdep == TileXR::TILEXR_UDMA_CQ_DEPTH) {
+                    info = reinterpret_cast<__gm__ TileXR::UDMAInfo*>(static_cast<uintptr_t>(f_info));
+                    qp = f_qp;
+                    sq = reinterpret_cast<__gm__ TileXR::UDMAWQCtx*>(static_cast<uintptr_t>(f_sq));
+                    cq = reinterpret_cast<__gm__ TileXR::UDMACQCtx*>(static_cast<uintptr_t>(f_cq));
+                    sq_buf_addr = f_sbuf;
+                    sq_head_addr = f_shead;
+                    sq_tail_addr = f_stail;
+                    sq_wqe_cnt_addr = f_swqe;
+                    cq_buf_addr = f_cbuf;
+                    cq_tail_addr = f_ctail;
+                    sq_depth_val = f_sdep;
+                    cq_depth_val = f_cdep;
+                    local_token_hi = f_tok;
+                    if (f_pc != 0u) {
+                        peer_cache_gm = f_pc;
+                        has_fast_cache = true;
+                    }
+                    TileXR::UDMADeviceQueueState mem;
+                    head = committed = mem.Load(sq_head_addr);
+                    tail = mem.Load(sq_tail_addr);
+                    cq_tail = posted_cq = mem.Load(cq_tail_addr);
+                    if (head != tail) { error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false; }
+                    domain = desc.domain_id;
+                    device = desc.device_id;
+                    physical_sq = desc.physical_sq_id;
+                    physical_cq = desc.physical_cq_id;
+                    return true;
                 }
-                TileXR::UDMADeviceQueueState mem;
-                head = committed = mem.Load(sq_head_addr);
-                tail = mem.Load(sq_tail_addr);
-                cq_tail = posted_cq = mem.Load(cq_tail_addr);
-                if (head != tail) { error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false; }
-                domain = desc.domain_id;
-                device = desc.device_id;
-                physical_sq = desc.physical_sq_id;
-                physical_cq = desc.physical_cq_id;
-                return true;
             }
         }
 

@@ -1201,7 +1201,7 @@ struct DeviceIO {
     uint32_t segment_off = kArrivalSegmentsOff, reserved_b = kNone, issued_prefix = 0u;
     uint32_t early_b = kNone, early_begin = 0u, early_end = 0u;
     PayloadRing payload;
-    uint32_t rx_slot = 0u, rx_valid = 0u, rx_row = 0u;
+    uint32_t rx_slot = 0u, rx_valid = 0u, rx_row = 0u, rx_inline_blocks = 0u;
     bool rx_advanced = false;
     uint32_t task_count = 0u, task_cursor = 0u, next_ring_slot = 0u;
     uint64_t task_generation = 0u;
@@ -2332,6 +2332,7 @@ struct DeviceIO {
             }
             next_ring_slot = 0u;
             offered_any_flag = false;
+            rx_inline_blocks = 0u;
         } else {
             asc_vf_call<vf_stage12a_simt<>>(
                 dim3(kDispatchSimtMetaThreads, 1, 1),
@@ -2705,9 +2706,14 @@ struct DeviceIO {
         const DispatchPrivateLayout& l, uint32_t slot, uint32_t gen, uint32_t valid, bool interleave,
         DispatchTrace<kEnableTrace>& trace
     ) {
+        // When senders are still active (interleave=true), all 16 D-AIVs are busy sending so
+        // no helper is idle to pick up async CopyTasks (~15-16.5 us stall on block 0).
+        // Inline-copy each Recv owner's first routed block in one shot (~4 us) to publish XReady
+        // immediately, then switch to the 4-block async CopyTask ring for all subsequent blocks.
+        const bool fast_inline = interleave && (rx_inline_blocks == 0u);
         if (!rx_valid && !local_done) {
             const uint32_t rem_rows = valid - issued_prefix;
-            if (batch_metadata(run) && task_generation && pool_size > 1u && rem_rows > kTaskRows) {
+            if (!fast_inline && batch_metadata(run) && task_generation && pool_size > 1u && rem_rows > kTaskRows) {
                 uint32_t r = kNone;
                 for (uint32_t k = 0u; k < kAsyncCopyRingDepth; ++k) {
                     const uint32_t cand = (next_ring_slot + k) % kAsyncCopyRingDepth;
@@ -2746,7 +2752,7 @@ struct DeviceIO {
             issued_prefix = 0u;
         }
         if (!local_done) {
-            if (!rx_advanced) advance_rx(l, interleave ? kNumPullStages : kBlockM);
+            if (!rx_advanced) advance_rx(l, (!fast_inline && interleave) ? kNumPullStages : kBlockM);
             rx_advanced = false;
             if (rx_row != rx_valid) return 0u;
             wait<PIPE_MTE3, PIPE_S>(PipeEvent<PIPE_MTE3, PIPE_S>{kRxDone});
@@ -2754,6 +2760,7 @@ struct DeviceIO {
             local_done = true;
         }
         local_done = false;
+        ++rx_inline_blocks;
         return 1u;
     }
 

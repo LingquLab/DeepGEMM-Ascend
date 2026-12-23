@@ -302,6 +302,50 @@ void vf_split32_tx_init_map(
     }
 }
 
+#if defined(__CCE__) && defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+// Pure-SIMD (ZERO SIMT VF launch!) fast filter for 1..3 exact e0 expert IDs on Phase 0 sq_first.
+// Uses hardware 64-lane deinterleave (asc_loadalign_deintlv) + asc_eq_scalar + asc_reduce_sum
+// bitmask extraction (~0.4 us for 6144 entries, completely eliminating SIMT VF launch before e0!).
+__simd_vf__ inline void simd_split32_scan_e0(
+    __ubuf__ uint32_t* ub_idx_u32,
+    __ubuf__ uint32_t* ub_bit_lo,
+    __ubuf__ uint32_t* ub_bit_hi,
+    uint32_t total_li,
+    uint32_t num_targets,
+    uint32_t e0, uint32_t e1, uint32_t e2,
+    __ubuf__ uint32_t* out_m0,
+    __ubuf__ uint32_t* out_m1,
+    __ubuf__ uint32_t* out_m2
+) {
+    constexpr uint32_t kVLen = asc_get_vf_len() / sizeof(uint32_t);  // 64 on dav-3510
+    const vector_uint32_t v_bit_lo = asc_loadalign(ub_bit_lo);
+    const vector_uint32_t v_bit_hi = asc_loadalign(ub_bit_hi);
+    uint32_t rem = total_li;
+    uint32_t iter = 0u;
+    for (uint32_t base = 0u; base < total_li; base += kVLen, ++iter) {
+        const vector_bool m_loop = asc_update_mask_b32(rem);
+        vector_uint32_t lo, hi;
+        asc_loadalign_deintlv(lo, hi, ub_idx_u32 + base * 2u);
+        const vector_bool m_valid = asc_eq_scalar(hi, 0u, m_loop);
+        {
+            const vector_bool m0 = asc_eq_scalar(lo, e0, m_valid);
+            asc_storealign_1st(out_m0 + iter * 2u + 0u, asc_reduce_sum(v_bit_lo, m0));
+            asc_storealign_1st(out_m0 + iter * 2u + 1u, asc_reduce_sum(v_bit_hi, m0));
+        }
+        if (num_targets > 1u) {
+            const vector_bool m1 = asc_eq_scalar(lo, e1, m_valid);
+            asc_storealign_1st(out_m1 + iter * 2u + 0u, asc_reduce_sum(v_bit_lo, m1));
+            asc_storealign_1st(out_m1 + iter * 2u + 1u, asc_reduce_sum(v_bit_hi, m1));
+        }
+        if (num_targets > 2u) {
+            const vector_bool m2 = asc_eq_scalar(lo, e2, m_valid);
+            asc_storealign_1st(out_m2 + iter * 2u + 0u, asc_reduce_sum(v_bit_lo, m2));
+            asc_storealign_1st(out_m2 + iter * 2u + 1u, asc_reduce_sum(v_bit_hi, m2));
+        }
+    }
+}
+#endif
+
 inline constexpr uint32_t kSplit32ScanThreads = 1024u;
 
 // 1024-thread pure-UB SIMT VF: scans single-shot MTE2-loaded topk_idx from UB (6 iters/thread @ 6144!).
@@ -4319,7 +4363,9 @@ struct DeviceIO {
     }
 
     template <uint32_t TopK>
-    __aicore__ void split32_tx_scan_ub(const DispatchPrivateLayout& l, uint32_t first_chunk_li, bool zero_counters) {
+    __aicore__ void split32_tx_scan_ub(
+        const DispatchPrivateLayout& l, uint32_t first_chunk_li, bool zero_counters, bool wait_mte2 = true
+    ) {
         const auto& shape = run.shape;
         const uint32_t P = TopK ? TopK : shape.num_topk;
         const uint32_t total_li = shape.num_tokens * P;
@@ -4343,7 +4389,9 @@ struct DeviceIO {
         auto* ub_idx = ub_at<const uint64_t>(kUbS32TopkBufOff);
 
         // First chunk (entire 48 KiB topk_idx for T<=1024, P<=6!) was already DMA'd on PIPE_MTE2.
-        wait<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{0u});
+        if (wait_mte2) {
+            wait<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{0u});
+        }
         if (zero_counters) {
             asc_vf_call<vf_split32_tx_route_ub<TopK, true>>(
                 dim3(kSplit32ScanThreads, 1, 1),
@@ -4596,9 +4644,8 @@ struct DeviceIO {
         }
 
         // Wait ONLY for the tiny 3.6 KiB static_table MTE2, then IMMEDIATELY enqueue
-        // 1024-thread vf_split32_tx_route_ub onto PIPE_V BEFORE data_qs[s].bind()!
-        // That overlaps all 34 scalar GM loads of bind(SQ0)+bind(SQ1) on PIPE_S 100%
-        // in parallel with 48 KiB topk_idx MTE2 + PIPE_V route scan!
+        // EITHER pure-SIMD e0 fast filter (0 SIMT VF launch!) OR 1024-thread SIMT route scan
+        // onto PIPE_V BEFORE data_qs[s].bind() so PIPE_S || PIPE_MTE2 || PIPE_V overlap 100%!
         wait<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{1u});
         auto* ub_st = ub_at<const Split32TxStaticTable>(kUbS32StaticTableOff);
         const bool static_ok = (ub_st->magic == kSplit32StaticTableMagic &&
@@ -4606,26 +4653,70 @@ struct DeviceIO {
                                 ub_st->num_ranks == R && ub_st->local_experts == L &&
                                 ub_st->self_rank == r && ub_st->worker_id == local_id);
         const bool static_peer_cache_ok = static_ok && (ub_st->peer_cache_valid != 0u);
-        if (!static_ok) {
-            asc_vf_call<vf_split32_tx_init_map<>>(
-                dim3(kDispatchSimtMetaThreads, 1, 1),
-                ub_at<uint8_t>(kUbS32OwnMapOff), ub_at<uint32_t>(kUbS32BucketCntOff),
-                ub_at<Split32BucketInfo>(kUbS32BucketInfoOff), ub_at<uint32_t>(kUbS32GroupSpanOff),
-                ub_at<uint32_t>(kUbS32ErrOff),
-                static_cast<uint32_t>(mode), R, L, r, local_id);
-        }
+        const uint32_t sq_count = (local_id + 1u < kSplit32TxWorkers) ? 2u : 1u;
+        const uint32_t sq_first = (local_id >= 8u && sq_count > 1u) ? 1u : 0u;
+        const uint32_t sq_second = 1u - sq_first;
 
-        switch (P) {
-            case 6u: split32_tx_scan_ub<6u>(l, first_chunk_li, static_ok); break;
-            case 8u: split32_tx_scan_ub<8u>(l, first_chunk_li, static_ok); break;
-            case 32u: split32_tx_scan_ub<32u>(l, first_chunk_li, static_ok); break;
-            default: split32_tx_scan_ub<0u>(l, first_chunk_li, static_ok); break;
+        bool simd_e0_used = false;
+        uint32_t simd_b0 = 0u, simd_nt = 0u;
+        uint32_t simd_nwords = 0u;
+#if defined(__CCE__) && defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+        if (static_peer_cache_ok && first_chunk_li > 0u && first_chunk_li == total_li &&
+            (P == 6u || P == 8u) && total_li <= 6144u) {
+            const uint32_t b0 = ub_st->group_span[(sq_first * L + 0u) * 2u + 0u];
+            const uint32_t b1 = ub_st->group_span[(sq_first * L + 0u) * 2u + 1u];
+            const uint32_t nt = (b1 > b0) ? (b1 - b0) : 0u;
+            if (nt >= 1u && nt <= 3u) {
+                simd_e0_used = true;
+                simd_b0 = b0;
+                simd_nt = nt;
+                simd_nwords = (total_li + 63u) >> 6u;
+                // Place 512 B bit tables + 3 x 768 B mask outputs inside unused 8 KiB kUbS32PeerCacheOff!
+                auto* ub_bit_lo = ub_at<uint32_t>(kUbS32PeerCacheOff);
+                auto* ub_bit_hi = ub_bit_lo + 64u;
+                for (uint32_t i = 0u; i < 32u; ++i) {
+                    const uint32_t bit = 1u << i;
+                    ub_bit_lo[i] = bit;
+                    ub_bit_lo[32u + i] = 0u;
+                    ub_bit_hi[i] = 0u;
+                    ub_bit_hi[32u + i] = bit;
+                }
+                const uint32_t te0 = ub_st->bucket_info[b0 + 0u].peer * L + ub_st->bucket_info[b0 + 0u].e_local;
+                const uint32_t te1 = (nt > 1u) ? (ub_st->bucket_info[b0 + 1u].peer * L + ub_st->bucket_info[b0 + 1u].e_local) : te0;
+                const uint32_t te2 = (nt > 2u) ? (ub_st->bucket_info[b0 + 2u].peer * L + ub_st->bucket_info[b0 + 2u].e_local) : te0;
+                auto* out_m0 = ub_bit_hi + 64u;
+                auto* out_m1 = out_m0 + 256u;
+                auto* out_m2 = out_m1 + 256u;
+                asc_sync_data_barrier(DSB_UB);
+                pipe_fence<PIPE_S, PIPE_V>(5u);
+                wait<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{0u});
+                simd_split32_scan_e0(
+                    ub_at<uint32_t>(kUbS32TopkBufOff), ub_bit_lo, ub_bit_hi,
+                    total_li, nt, te0, te1, te2, out_m0, out_m1, out_m2);
+            }
+        }
+#endif
+        if (!simd_e0_used) {
+            if (!static_ok) {
+                asc_vf_call<vf_split32_tx_init_map<>>(
+                    dim3(kDispatchSimtMetaThreads, 1, 1),
+                    ub_at<uint8_t>(kUbS32OwnMapOff), ub_at<uint32_t>(kUbS32BucketCntOff),
+                    ub_at<Split32BucketInfo>(kUbS32BucketInfoOff), ub_at<uint32_t>(kUbS32GroupSpanOff),
+                    ub_at<uint32_t>(kUbS32ErrOff),
+                    static_cast<uint32_t>(mode), R, L, r, local_id);
+            }
+
+            switch (P) {
+                case 6u: split32_tx_scan_ub<6u>(l, first_chunk_li, static_ok); break;
+                case 8u: split32_tx_scan_ub<8u>(l, first_chunk_li, static_ok); break;
+                case 32u: split32_tx_scan_ub<32u>(l, first_chunk_li, static_ok); break;
+                default: split32_tx_scan_ub<0u>(l, first_chunk_li, static_ok); break;
+            }
         }
 
         // O(1) direct bind of this TX worker's 1..2 compact SQs on PIPE_S — 100% overlapped
-        // behind PIPE_MTE2 (48 KiB topk_idx) and PIPE_V (vf_split32_tx_route_ub)!
+        // behind PIPE_MTE2 (48 KiB topk_idx) and PIPE_V (pure-SIMD e0 scan or SIMT scan)!
         auto* channels = reinterpret_cast<const CommChannelDesc*>(static_cast<uintptr_t>(run.comm_channels_ptr));
-        const uint32_t sq_count = (local_id + 1u < kSplit32TxWorkers) ? 2u : 1u;
         uint64_t remote_active_off[kSplit32MaxSqsPerTx] = {0u, 0u};
         for (uint32_t s = 0u; s < sq_count; ++s) {
             const auto& ch = channels[local_id * kSplit32MaxSqsPerTx + s];
@@ -4663,11 +4754,56 @@ struct DeviceIO {
         if (!static_peer_cache_ok) {
             pipe_fence<PIPE_MTE2, PIPE_V>(5u);
         }
+
+        // Unpack pure-SIMD e0 bitmasks into ub_routes (only ~16 hits/bucket, ~0.1 us on PIPE_S!).
+        bool simd_e0_ready = false;
+        if (simd_e0_used) {
+            auto* ub_cnt_mut = ub_at<uint32_t>(kUbS32BucketCntOff);
+            auto* ub_routes_mut = ub_at<UbRouteEntry>(kUbS32RoutesOff);
+            auto* out_base = ub_at<uint32_t>(kUbS32PeerCacheOff) + 128u;
+            bool fits_ub = true;
+            for (uint32_t t = 0u; t < simd_nt; ++t) {
+                const uint32_t bkt = simd_b0 + t;
+                auto* m_u32 = out_base + t * 256u;
+                uint32_t cnt = 0u;
+                for (uint32_t w = 0u; w < simd_nwords; ++w) {
+                    uint64_t bits = static_cast<uint64_t>(m_u32[w * 2u + 0u]) |
+                                    (static_cast<uint64_t>(m_u32[w * 2u + 1u]) << 32u);
+                    const uint32_t base_li = w << 6u;
+                    while (bits != 0ull) {
+                        const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bits));
+                        bits &= (bits - 1ull);
+                        if (cnt < kSplit32UbRouteCap) {
+                            const uint32_t li = base_li + bit;
+                            auto* uent = ub_routes_mut + bkt * kSplit32UbRouteCap + cnt;
+                            uent->wire_meta = static_cast<uint64_t>(li);
+                            uent->token = (P == 6u) ? (li / 6u) : (li >> 3u);
+                        } else {
+                            fits_ub = false;
+                        }
+                        ++cnt;
+                    }
+                }
+                ub_cnt_mut[bkt] = cnt;
+            }
+            if (fits_ub) {
+                simd_e0_ready = true;
+            } else {
+                // Skewed bucket overflowed UB cap -> fall back cleanly to full SIMT scan!
+                switch (P) {
+                    case 6u: split32_tx_scan_ub<6u>(l, first_chunk_li, true, /*wait_mte2=*/false); break;
+                    case 8u: split32_tx_scan_ub<8u>(l, first_chunk_li, true, /*wait_mte2=*/false); break;
+                    default: split32_tx_scan_ub<0u>(l, first_chunk_li, true, /*wait_mte2=*/false); break;
+                }
+                pipe_fence<PIPE_V, PIPE_S>(5u);
+            }
+        }
+
         if constexpr (kEnableTrace) {
             trace.end(TraceEvent::kFusedRouteMetaCount, t_scan, run.shape.num_tokens, P, local_id, kTraceSideMeta);
         }
         auto* ub_err = ub_at<uint32_t>(kUbS32ErrOff);
-        if (ub_err[0] != 0u) {
+        if (!simd_e0_ready && ub_err[0] != 0u) {
             err_code = static_cast<ErrorCode>(ub_err[1]);
             err_kind = ObjectKind::kNone;
             err_obj_id = ub_err[2];
@@ -4906,9 +5042,28 @@ struct DeviceIO {
         //   - On FM+2port workers (8..14): sq_slot=1 (FullMesh) first, then sq_slot=0 (2-port CLOS)
         //   - On 6-port workers (0..7): sq_slot=0 (intra 6-port), sq_slot=1 (inter 6-port)
         //   - Doorbell cadence: local 0 alone -> local 1 alone -> local 2..L-1 merged (per-expert Ready)
-        const uint32_t sq_first = (local_id >= 8u && sq_count > 1u) ? 1u : 0u;
-        const uint32_t sq_second = 1u - sq_first;
         uint32_t next_e[kSplit32MaxSqsPerTx] = {0u, 0u};
+
+        // If pure-SIMD e0 fast-start ran, IMMEDIATELY ring e0 Doorbell on sq_first FIRST,
+        // then run 1024-thread SIMT scan (0 extra MTE2, ub_idx already hot in UB!) while e0 flies!
+        if (simd_e0_ready) {
+            if (!submit_sq_experts(sq_first, 0u, 0u, 1u)) return false;
+            next_e[sq_first] = 1u;
+            switch (P) {
+                case 6u: split32_tx_scan_ub<6u>(l, first_chunk_li, true, /*wait_mte2=*/false); break;
+                case 8u: split32_tx_scan_ub<8u>(l, first_chunk_li, true, /*wait_mte2=*/false); break;
+                default: split32_tx_scan_ub<0u>(l, first_chunk_li, true, /*wait_mte2=*/false); break;
+            }
+            pipe_fence<PIPE_V, PIPE_S>(5u);
+            if (ub_err[0] != 0u) {
+                err_code = static_cast<ErrorCode>(ub_err[1]);
+                err_kind = ObjectKind::kNone;
+                err_obj_id = ub_err[2];
+                err_expected = ub_err[3];
+                err_observed = ub_err[4];
+                return false;
+            }
+        }
 
         auto sq_has_data = [&](uint32_t sq, uint32_t eb, uint32_t ee) __aicore__ -> bool {
             for (uint32_t e = eb; e < ee; ++e) {

@@ -64,8 +64,7 @@ static_assert(offsetof(Record, detail) == 128 && offsetof(Record, metrics) == 25
               offsetof(Record, diagnostics) == 384 && sizeof(Record) == 512);
 
 inline bool valid_ready(const Record& r, const ReadyStamp& stamp) {
-    const uint64_t lo = r.send_rows ? r.ticks[first_send] : r.ticks[initialized];
-    return stamp.tick && stamp.tick >= lo && stamp.tick <= r.ticks[notify_done];
+    return stamp.tick && stamp.tick >= r.ticks[data_done] && stamp.tick <= r.ticks[notify_done];
 }
 // D6: a separate binary writes just stage markers and coverage counts.
 struct alignas(128) LightRecord {
@@ -248,17 +247,15 @@ struct Observer : c::DeviceIO<Out, RMS> {
         return posted;
     }
     __aicore__ bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
-                                        uint64_t* block_goals, bool defer_mte = false,
-                                        bool peer_sharded = false) {
+                                        uint64_t* block_goals, bool defer_mte = false) {
         if (!sending) { mark(first_send, p::DeviceMemOps::now_cycle()); sending = true; }
         uint32_t total_rows = 0u, urma_count = 0u, mte_count = 0u;
         uint64_t vf_start = 0u, vf_end = 0u;
         bool did_defer = false;
         if (!Base::run_simt_prepare_batch(batch, count, total_rows, urma_count, mte_count,
-                                          block_goals, vf_start, vf_end, defer_mte, did_defer,
-                                          peer_sharded))
+                                          block_goals, vf_start, vf_end, defer_mte, did_defer))
             return false;
-        send_rows += urma_count + mte_count;
+        send_rows += total_rows;
         if (urma_count) Base::flush_simt_urma(urma_count, vf_start, vf_end);
         if (mte_count && !did_defer) Base::submit_simt_mte(mte_count);
         return true;
@@ -331,7 +328,7 @@ struct Observer : c::DeviceIO<Out, RMS> {
     uint64_t full_calls = 0, local_calls = 0, batches = 0, scans = 0;
     uint64_t metrics[metric_count]{};
     uint64_t diagnostics[diagnostic_count]{};
-    uint64_t polls = 0, completions = 0, data_wqe_seq = 0;
+    uint64_t polls = 0, completions = 0;
     uint32_t ready_peer = p::kNone;
     bool sent = false, reducing = false, data_finished = false;
     __aicore__ Observer(const p::RunConfig& run, uint32_t id, uint32_t size, __gm__ Record* output)
@@ -388,10 +385,9 @@ struct Observer : c::DeviceIO<Out, RMS> {
         row_time += now() - start;
         ++batches;
     }
-    __aicore__ void prepare_rows_batch(const c::PreparedBlock* items, uint32_t count,
-                                       bool peer_sharded = false) {
+    __aicore__ void prepare_rows_batch(const c::PreparedBlock* items, uint32_t count) {
         const auto start = now();
-        Base::prepare_rows_batch(items, count, peer_sharded);
+        Base::prepare_rows_batch(items, count);
         row_time += now() - start;
         for (uint32_t i = 0; i < count; ++i) {
             if (items[i].begin < items[i].end) { ++batches; break; }
@@ -421,7 +417,6 @@ struct Observer : c::DeviceIO<Out, RMS> {
         ++diagnostics[data_doorbells];
         diagnostics[data_wqes] += rows;
         metrics[last_data_wqe_tick] = tick;
-        data_wqe_seq = Base::data.issued;
     }
     __aicore__ void flush_data(uint32_t threshold) {
         const auto before = Base::data.committed;
@@ -443,8 +438,7 @@ struct Observer : c::DeviceIO<Out, RMS> {
         return result;
     }
     __aicore__ bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
-                                        uint64_t* block_goals, bool defer_mte = false,
-                                        bool peer_sharded = false) {
+                                        uint64_t* block_goals, bool defer_mte = false) {
         const auto start = now();
         if (!sent) { mark(first_send, start); sent = true; }
         if (Base::data.staged) flush_data(1u);
@@ -452,10 +446,9 @@ struct Observer : c::DeviceIO<Out, RMS> {
         uint64_t vf_start = 0u, vf_end = 0u;
         bool did_defer = false;
         if (!Base::run_simt_prepare_batch(batch, count, total_rows, urma_count, mte_count,
-                                          block_goals, vf_start, vf_end, defer_mte, did_defer,
-                                          peer_sharded))
+                                          block_goals, vf_start, vf_end, defer_mte, did_defer))
             return false;
-        send_rows += urma_count + mte_count;
+        send_rows += total_rows;
         if (urma_count) {
             const uint32_t before = Base::data.committed;
             Base::flush_simt_urma(urma_count, vf_start, vf_end);
@@ -475,7 +468,6 @@ struct Observer : c::DeviceIO<Out, RMS> {
     }
     __aicore__ void count_polls(bool inner, uint32_t budget = c::kCqPollBudget) {
         const auto before = Base::data.cq_tail;
-        const auto prev_retired = Base::data.retired;
         const auto start = now();
         const auto attempts = c::poll_completions(Base::data, budget);
         if (!attempts) return;
@@ -488,7 +480,7 @@ struct Observer : c::DeviceIO<Out, RMS> {
             diagnostics[inner_polls] += attempts;
             diagnostics[inner_cqes] += retired;
         }
-        if (retired && prev_retired < data_wqe_seq) metrics[last_data_cqe_tick] = now();
+        if (retired) metrics[last_data_cqe_tick] = now();
     }
     __aicore__ void poll_data() {
         const auto start = now();
@@ -598,7 +590,7 @@ struct Observer : c::DeviceIO<Out, RMS> {
 
 template <typename Out, bool RMS>
 __aicore__ inline void run(const p::RunConfig& config, uint32_t id, uint32_t workers,
-                           __gm__ Output* output, uint64_t entry_tick, __gm__ c::CachedPeer* table) {
+                           __gm__ Output* output, uint64_t entry_tick, __gm__ c::CachedPeer* table = nullptr) {
     // Follow the existing PipelineTimer's flat GM stores. Keep no local
     // over-aligned aggregate whose address crosses observer/engine calls.
 #ifdef DEEP_GEMM_COMBINE_D7
@@ -642,7 +634,7 @@ __aicore__ inline void run(const p::RunConfig& config, uint32_t id, uint32_t wor
 }
 
 __aicore__ inline void launch(const p::RunConfig& config, uint32_t id, uint32_t workers,
-                              __gm__ Output* output, uint64_t start, __gm__ c::CachedPeer* table) {
+                              __gm__ Output* output, uint64_t start, __gm__ c::CachedPeer* table = nullptr) {
     if (config.output_is_fp32) {
         if (config.enable_rms_norm) run<float, true>(config, id, workers, output, start, table);
         else run<float, false>(config, id, workers, output, start, table);

@@ -235,8 +235,8 @@ void test_trace_record() {
     sender.diagnostics[trace::window_drains] = 1;
     t::require(!trace::valid(sender, 2, 3, 0, true, false, 16), "excessive window drains");
     sender.diagnostics[trace::window_drains] = 0;
-    t::require(trace::valid_ready(sender, {825}) && trace::valid_ready(sender, {580}) &&
-               !trace::valid_ready(sender, {119}) && !trace::valid_ready(sender, {851}), "Ready timeline bounds");
+    t::require(trace::valid_ready(sender, {825}) && !trace::valid_ready(sender, {799}) &&
+               !trace::valid_ready(sender, {851}), "Ready timeline bounds");
     sender.metrics[trace::last_data_cqe_tick] = 801;
     t::require(!trace::valid(sender, 2, 3, 0, true, false, 16), "late data CQE accepted");
     sender.metrics[trace::last_data_cqe_tick] = 690;

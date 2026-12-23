@@ -46,7 +46,7 @@ struct Engine {
     uint32_t head = 0, pending_count = 0;
     uint32_t next_block = 0, high_water = 0, submitted = 0, probe_offset = 1;
     uint64_t ooo_mask[2]{};
-    uint32_t release_cursor = 0, rows_since_stop = 0;
+    uint32_t release_cursor = 0, rows_since_stop = 0, s0_stop_skip = 1u;
     uint32_t hits[(kMaxRanks + 31u) / 32u]{};
     bool data_done = false, all_data_done = false, ready_posted = false, notified = false, releases_done = false;
     bool reduce_ready = false, reduced = false, failed = false, collab_preplanned = false;
@@ -950,8 +950,8 @@ struct Engine {
     __aicore__ bool is_reduce_pipeline() const {
         const auto& run = io.run;
         return workers > 1u && run.shape.hidden == 5120u && run.shape.num_topk == 6u &&
-            !run.shape.num_shared_experts && !run.output_is_fp32 && !run.enable_rms_norm &&
-            (DEEP_GEMM_COMBINE_SLICE_CHANNELS == 0 || DEEP_GEMM_COMBINE_SLICE_CHANNELS == 5120);
+            !run.output_is_fp32 && !run.enable_rms_norm &&
+            ub_plan(run.shape, false, false).q == run.shape.hidden;
     }
 
     __aicore__ void reduce() {
@@ -1015,7 +1015,16 @@ struct Engine {
         if (id == 0u) scan_errors();
         const bool can_reduce = workers == 1u || id >= g.send || (id > 0u && ready_posted && io.mte_idle());
         const bool batch = workers > 1u && can_reduce && reduce_ready && !reduced;
-        if (failed || worker_stopped(batch ? StopSite::reduce : StopSite::step)) {
+        // On S0 during Send (plain / light aggregated-stop mode), skip the
+        // ~2.5 us vf_poll_any_stop on step 0 and 3 of 4 streaming steps so S0
+        // fires its first doorbell in unison with S1..S7 and trims
+        // data_done -> first_ready (-1.3..-1.5 us), while always polling
+        // PeerAbort at least every 4 steps and before send_finish().
+        const bool s0_fast_stop = id == 0u && workers > 1u && !data_done && io.uses_aggregated_stop() &&
+            ((s0_stop_skip++ & 3u) != 0u);
+        const bool stopped_now = failed || (s0_fast_stop ? io.local_stopped() :
+            worker_stopped(batch ? StopSite::reduce : StopSite::step));
+        if (stopped_now) {
             if (id == 0u && workers > 1u && io.uses_aggregated_stop() && !pool_stop_published) {
                 io.private_store(p.pool_stop, io.run.epoch);
                 pool_stop_published = true;
@@ -1040,9 +1049,10 @@ struct Engine {
             return Progress::complete;
         }
         if (id < g.send) {
-            // StopSite::step just succeeded above; avoid redundant 32-rank
+            // StopSite::step just succeeded above (unless s0_fast_stop deferred
+            // the full PeerAbort scan on S0). Avoid redundant 32/64-rank
             // PeerAbort scans on the tail_wait -> data_done -> Ready path.
-            bool step_stop_clean = true;
+            bool step_stop_clean = !s0_fast_stop;
             const bool tail_wait = !data_done && d_ended && submitted == total_blocks &&
                                    !push.active && io.mte_idle();
             if (!data_done) {

@@ -30,6 +30,14 @@ __aicore__ inline bool is_mte(uint32_t backend) {
 
 struct Queue {
     static constexpr uint32_t kBatch = kWqeBatch, kWqeBytes = 64;
+    // Fence both endpoints of a Ready burst (matches ep64_dispatch/combine_tilexr.hpp
+    // and megamoe_pooled/dispatch/transport.hpp): WQE 0 waits for all prior data WQEs
+    // and prevents later Ready WQEs from bypassing it; middle Ready WQEs issue with
+    // flag=0 in parallel; the final Ready WQE fences the tail and generates one CQE.
+    static constexpr uint32_t kOrderedFlags =
+        TileXR::TILEXR_UDMA_SQE_FLAG_STRONG_ORDER | 0x04u | 0x08u;
+    static constexpr uint32_t kOrderedCompletionFlags =
+        kOrderedFlags | TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION;
     static_assert(kBatch * kWqeBytes == kQueueBytes);
     static_assert(offsetof(TileXR::UDMASqeCtx, rmtAddrLOrTokenId) == 40 &&
                   offsetof(TileXR::UDMASgeCtx, tokenId) == 4 && offsetof(TileXR::UDMASgeCtx, va) == 8);
@@ -313,9 +321,9 @@ struct Queue {
     }
 
     // Per-sender ordered Piggyback Ready burst: build up to kBatch (64) 4-byte
-    // URMA WRITE WQEs to cross-node peers in scratch, each fenced with
-    // STRONG_ORDER so all prior data WQEs on this QP land before Ready, and
-    // ORDERED_COMPLETION on the final WQE of the burst for 1 CQE + 1 doorbell.
+    // URMA WRITE WQEs to cross-node peers in scratch. Only the first and last
+    // Ready WQEs are fenced (kOrderedFlags / kOrderedCompletionFlags); middle
+    // Ready WQEs use flag=0 so the burst issues in parallel with 1 CQE + 1 doorbell.
     // Advances cursor; returns true once cursor == num_ranks.
     __aicore__ bool post_ready_burst(__ubuf__ const CachedPeer* peers, uint32_t num_ranks,
                                      uint32_t self_rank, uint32_t worker_id, uint32_t word_base,
@@ -371,8 +379,8 @@ struct Queue {
                 words[6] = (uint64_t{peer->local_token} << 32u) | 4u;
                 words[7] = staging_src;
                 reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe_bytes)->flag =
-                    (emitted + 1u == chunk) ? TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION
-                                            : TileXR::TILEXR_UDMA_SQE_FLAG_STRONG_ORDER;
+                    (emitted + 1u == chunk) ? kOrderedCompletionFlags
+                                            : (emitted == 0u ? kOrderedFlags : 0u);
 #ifdef DEEP_GEMM_COMBINE_D7
                 if (k < kTracePeers) trace.ready_mask |= uint64_t{1} << k;
 #endif
@@ -440,8 +448,8 @@ struct Queue {
             words[6] = (uint64_t{peer->local_token} << 32u) | 4u;
             words[7] = staging_src;
             reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe_bytes)->flag =
-                (emitted + 1u == chunk) ? TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION
-                                        : TileXR::TILEXR_UDMA_SQE_FLAG_STRONG_ORDER;
+                (emitted + 1u == chunk) ? kOrderedCompletionFlags
+                                        : (emitted == 0u ? kOrderedFlags : 0u);
 #ifdef DEEP_GEMM_COMBINE_D7
             if (k < kTracePeers) trace.ready_mask |= uint64_t{1} << k;
 #endif

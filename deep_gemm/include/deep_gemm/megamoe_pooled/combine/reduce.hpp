@@ -151,6 +151,10 @@ struct Reducer {
         }
         fence<PIPE_MTE2, PIPE_S>(4u);
         fence<PIPE_MTE3, PIPE_S>(4u);
+        // Reset ping-pong input stage parity after draining all pipe events so
+        // the next Wave's reduce_pipelined() (starting at prefetch_stage = 0)
+        // stays synchronized even after odd-token Waves.
+        slice_index = 0u;
     }
 };
 }  // namespace deep_gemm::megamoe_pooled::combine

@@ -210,6 +210,136 @@ int main() {
             }
         }
     }
+    // Verify post_ready_burst() and append_ready_wqes() fence only the first and
+    // last Ready WQEs (middle Ready WQEs flag=0) across 4 cross-node peers + MTE peer.
+    {
+        alignas(64) static uint8_t rbuf[TILEXR_UDMA_SQ_BB_COUNT][64];
+        UDMAWQCtx rsq[4]{};
+        UDMACQCtx rcq[4]{};
+        UDMAMemInfo rmem[4]{};
+        uint64_t reid[4][2]{{11, 12}, {21, 22}, {31, 32}, {41, 42}};
+        UDMAInfo rinfo{};
+        rinfo.qpNum = 1;
+        rinfo.sqPtr = addr(rsq);
+        rinfo.scqPtr = addr(rcq);
+        rinfo.memPtr = addr(rmem);
+        deep_gemm::tilexr::TileXRChannel rch[4]{};
+        CommChannelDesc rdesc[6]{};
+        for (uint32_t i = 0; i < 4; ++i) {
+            rsq[i].bufAddr = addr(rbuf);
+            rsq[i].headAddr = addr(&head);
+            rsq[i].tailAddr = addr(&tail);
+            rsq[i].dbAddr = addr(&bell);
+            rsq[i].wqeCntAddr = addr(&count);
+            rsq[i].depth = TILEXR_UDMA_SQ_BB_COUNT;
+            rsq[i].baseBkShift = 6;
+            rsq[i].localTokenId = 777;
+            rcq[i].bufAddr = addr(rbuf);
+            rcq[i].tailAddr = rcq[i].dbAddr = addr(&cq_tail);
+            rcq[i].depth = TILEXR_UDMA_CQ_DEPTH;
+            rcq[i].baseBkShift = 6;
+            rmem[i].eidAddr = addr(reid[i]);
+            rmem[i].rmtTokenValue = 0x200000 + i;
+            rmem[i].tid = i + 10;
+            rmem[i].tpn = 0xeee100u + i;
+            rmem[i].tokenValueValid = 1;
+            rmem[i].targetHint = 77;
+            rmem[i].rmtJettyType = 2;
+            rch[i].info = addr(&rinfo);
+            rch[i].peer = i;
+            rdesc[i].peer_rank = i;
+            rdesc[i].backend = static_cast<uint32_t>(CommBackend::kTileXrUrma);
+            rdesc[i].channel_handle = addr(&rch[i]);
+            rdesc[i].queue_depth = rsq[i].depth;
+            rdesc[i].remote_reg_base = 0x50000000ull * (i + 1u);
+            rdesc[i].local_reg_bytes = rdesc[i].local_src_bytes = 65536;
+            rdesc[i].remote_reg_bytes = 256u * 1024u;
+            rdesc[i].remote_active_bytes = 65536;
+            rdesc[i].remote_ctrl_offset = 128u * 1024u;
+            rdesc[i].remote_ctrl_bytes = 65536;
+        }
+        rdesc[4].peer_rank = 4;
+        rdesc[4].backend = static_cast<uint32_t>(CommBackend::kMte);
+        rdesc[4].remote_reg_base = 0x90000000ull;
+        rdesc[4].local_reg_bytes = rdesc[4].local_src_bytes = 65536;
+        rdesc[4].remote_reg_bytes = 256u * 1024u;
+        rdesc[4].remote_active_bytes = 65536;
+        rdesc[4].remote_ctrl_offset = 128u * 1024u;
+        rdesc[4].remote_ctrl_bytes = 65536;
+        struct ReadyRoutes {
+            CommChannelDesc* entries;
+            const CommChannelDesc* get(uint32_t peer, bool abort) const {
+                assert(!abort && peer < 5u);
+                return entries + peer;
+            }
+        } rroutes{rdesc};
+        RunConfig rrun{};
+        rrun.shape.rank = 5;
+        rrun.shape.num_ranks = 6;
+        rrun.regions.z.bytes = rrun.regions.return_buf.bytes = 10240;
+        rrun.regions.c_send_staging.offset = 0;
+        rrun.regions.c_send_staging.bytes = 8u * kSignalStrideBytes;
+
+        const uint32_t start = rsq[0].depth - 2u;
+        head = tail = start;
+        bell = count = cq_tail = 0;
+        std::memset(rbuf, 0xff, sizeof(rbuf));
+        combine::Queue rq{0};
+        rq.scratch = scratch;
+        combine::CachedPeer rpeers[6]{};
+        assert(rq.build_peers(rrun, rroutes, rpeers));
+        uint32_t cursor = 0u;
+        constexpr uint64_t staging_src = 0xabcd0000ull;
+        constexpr uint32_t worker_id = 3u, word_base = 8u;
+        assert(rq.post_ready_burst(rpeers, 6u, 5u, worker_id, word_base, staging_src, cursor));
+        assert(cursor == 6u && bell == start + 4u && head == bell && count == 1u);
+        const uint64_t rel_off = uint64_t{5u} * kSignalStrideBytes +
+                                 uint64_t{word_base + worker_id} * sizeof(uint32_t);
+        for (uint32_t i = 0; i < 4u; ++i) {
+            alignas(64) uint8_t ref[64]{};
+            const uint32_t expected_flag = (i == 3u) ? combine::Queue::kOrderedCompletionFlags
+                                         : (i == 0u ? combine::Queue::kOrderedFlags : 0u);
+            UDMAFillSqeCtx<UDMAOpcode::WRITE>(reinterpret_cast<UDMASqeCtx*>(ref),
+                reinterpret_cast<uint8_t*>(rdesc[i].remote_reg_base + rdesc[i].remote_ctrl_offset + rel_off),
+                rmem + i, start + i, expected_flag);
+            UDMAFillSgeCtx(reinterpret_cast<UDMASgeCtx*>(ref + sizeof(UDMASqeCtx)), 4u,
+                           reinterpret_cast<uint8_t*>(staging_src), 777);
+            assert(!std::memcmp(ref, rbuf[(start + i) % rsq[0].depth], sizeof(ref)));
+        }
+
+        // Also test append_ready_wqes() behind 2 data WQEs in a single fused flush.
+        alignas(64) uint8_t fused[8 * 64]{};
+        const uint32_t fused_start = rq.head;
+        for (uint32_t i = 0; i < 2u; ++i) {
+            const uint32_t seq_head = fused_start + i;
+            auto* w = reinterpret_cast<uint64_t*>(fused + i * 64u);
+            const uint64_t owner = static_cast<uint64_t>((seq_head & rsq[0].depth) == 0u) << 31u;
+            w[0] = (rpeers[i].header[0] & ~0x8000ffffull) | owner | (seq_head & (rsq[0].depth - 1u));
+            w[1] = rpeers[i].header[1]; w[2] = rpeers[i].header[2];
+            w[3] = rpeers[i].header[3]; w[4] = rpeers[i].header[4];
+            w[5] = rdesc[i].remote_reg_base;
+            w[6] = (uint64_t{rpeers[i].local_token} << 32u) | 10240u;
+            w[7] = 0x11110000ull + i * 10240ull;
+        }
+        const uint32_t appended = rq.append_ready_wqes(fused, 2u, 64u, rpeers, 6u, 5u,
+                                                       worker_id, 0u, staging_src);
+        assert(appended == 4u);
+        rq.flush_external(fused, 6u, true);
+        assert(bell == fused_start + 6u && count == 2u);
+        const uint64_t final_rel_off = uint64_t{5u} * kSignalStrideBytes +
+                                       uint64_t{worker_id} * sizeof(uint32_t);
+        for (uint32_t i = 0; i < 4u; ++i) {
+            alignas(64) uint8_t ref[64]{};
+            const uint32_t expected_flag = (i == 3u) ? combine::Queue::kOrderedCompletionFlags
+                                         : (i == 0u ? combine::Queue::kOrderedFlags : 0u);
+            UDMAFillSqeCtx<UDMAOpcode::WRITE>(reinterpret_cast<UDMASqeCtx*>(ref),
+                reinterpret_cast<uint8_t*>(rdesc[i].remote_reg_base + rdesc[i].remote_ctrl_offset + final_rel_off),
+                rmem + i, fused_start + 2u + i, expected_flag);
+            UDMAFillSgeCtx(reinterpret_cast<UDMASgeCtx*>(ref + sizeof(UDMASqeCtx)), 4u,
+                           reinterpret_cast<uint8_t*>(staging_src), 777);
+            assert(!std::memcmp(ref, rbuf[(fused_start + 2u + i) % rsq[0].depth], sizeof(ref)));
+        }
+    }
     head = tail = 0;
     combine::Queue invalid{0};
     combine::CachedPeer peer{};

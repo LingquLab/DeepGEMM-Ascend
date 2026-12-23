@@ -282,10 +282,11 @@ struct IO {
         return region_ptr<uint32_t>(run.workspace_base, run.regions.return_map)[uint64_t{t} * run.shape.num_topk + p];
     }
     bool reduce(uint32_t t, const uint32_t* ids, uint32_t count);
-    uint32_t prefetches = 0, prefetched[2]{kNone, kNone}, max_prefetched = 0;
+    uint32_t prefetches = 0, prefetch_stage_counter = 0, reduce_stage_counter = 0;
+    uint32_t prefetched[2]{kNone, kNone}, max_prefetched = 0;
     std::vector<uint32_t> saved_ids[2];
     void prefetch(uint32_t stage, uint32_t token, const uint32_t* ids, uint32_t count) {
-        REQUIRE(prefetched[stage] == kNone && stage == prefetches % 2u);
+        REQUIRE(prefetched[stage] == kNone && stage == prefetch_stage_counter % 2u);
         REQUIRE(load(run.regions.route_ready) == run.epoch);
         const uint32_t senders = ready_senders();
         const uint32_t n = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
@@ -298,9 +299,14 @@ struct IO {
         prefetched[stage] = token;
         saved_ids[stage].assign(ids, ids + count);
         ++prefetches;
+        ++prefetch_stage_counter;
         max_prefetched = std::max(max_prefetched, prefetches - outputs);
     }
-    void finish_reduce() { prefetched[0] = prefetched[1] = kNone; }
+    void finish_reduce() {
+        prefetched[0] = prefetched[1] = kNone;
+        // Mirrors Reducer::finish() resetting slice_index = 0 across Wave boundaries.
+        prefetch_stage_counter = reduce_stage_counter = 0u;
+    }
 };
 
 struct Rank {
@@ -823,9 +829,10 @@ void IO::drain_mte_wave(uint32_t wave) {
 }
 bool IO::reduce(uint32_t t, const uint32_t* ids, uint32_t count) {
     if (prefetches) {
-        const uint32_t stage = outputs % 2u;
+        const uint32_t stage = reduce_stage_counter % 2u;
         REQUIRE(prefetched[stage] == t && saved_ids[stage] == std::vector<uint32_t>(ids, ids + count));
         prefetched[stage] = kNone;
+        ++reduce_stage_counter;
     }
     std::vector<float> values(run.shape.hidden);
     float squares[64]{};
@@ -2399,6 +2406,32 @@ static void test_wave_streaming_overlap() {
         world.finish();
         world.verify();
         REQUIRE(world.ranks[0]->adapters[0]->wave_sends == 0u);
+    }
+
+    // 7. Odd-token-per-wave pipelined 4-Wave Reduce (hidden=5120, tokens=68 ->
+    //    stride=17, slot 0 receives 3 odd tokens per wave across all 4 waves),
+    //    verifying ping-pong stage parity resets cleanly at every Wave boundary.
+    {
+        World world(8, 68, 6, 0, 24, 8, false, false, 5120);
+        world.peer_mte = true;
+        world.publish_snapshot();
+        for (auto& rank : world.ranks) {
+            rank->engines.clear();
+            for (uint32_t i = 0u; i < world.workers; ++i) {
+                auto& io = rank->adapters[i];
+                io->enable_simt_batch = true;
+                io->enable_piggyback_ready = true;
+                io->enable_wave_send = true;
+                io->queue_capacity = 1024;
+                rank->engines.push_back(std::make_unique<c::Engine<IO>>(*io, i, world.workers));
+            }
+        }
+        const auto w0 = c::wave_reduce_range(4u, 8u, 68u, 68u, 0u);
+        REQUIRE(w0.count() == 3u);
+        world.finish();
+        world.verify();
+        REQUIRE(world.ranks[0]->adapters[4]->prefetches == 12u);
+        REQUIRE(world.ranks[0]->adapters[4]->outputs == 12u);
     }
 }
 

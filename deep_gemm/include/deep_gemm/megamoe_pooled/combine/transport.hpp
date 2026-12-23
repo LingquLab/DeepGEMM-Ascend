@@ -423,7 +423,7 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_seq_and_load_d
     }
     const bool first_bad = (not_ready_mask != 0u) && ((bad_mask & (1u << ready_count)) != 0u);
     if (!first_bad && lane < ready_count) {
-        const __gm__ uint32_t* src = block_desc_base + uint64_t{s} * kDescWords;
+        __gm__ uint32_t* src = block_desc_base + uint64_t{s} * kDescWords;
         const uint32_t dst_base = lane * 6u;
         out[dst_base + 0u] = asc_ldcg(src + 0u);
         out[dst_base + 1u] = asc_ldcg(src + 1u);
@@ -519,7 +519,7 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_ooo_and_load_d
             const uint32_t idx = static_cast<uint32_t>(__popc(ready0 & lower));
             if (idx < count) {
                 out[74u + idx] = lane;
-                const __gm__ uint32_t* src = block_desc_base + uint64_t{s0} * kDescWords;
+                __gm__ uint32_t* src = block_desc_base + uint64_t{s0} * kDescWords;
                 const uint32_t dst_base = idx * 6u;
                 out[dst_base + 0u] = asc_ldcg(src + 0u);
                 out[dst_base + 1u] = asc_ldcg(src + 1u);
@@ -533,7 +533,7 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_ooo_and_load_d
             const uint32_t idx = c0 + static_cast<uint32_t>(__popc(ready1 & lower));
             if (idx < count) {
                 out[74u + idx] = lane + 32u;
-                const __gm__ uint32_t* src = block_desc_base + uint64_t{s1} * kDescWords;
+                __gm__ uint32_t* src = block_desc_base + uint64_t{s1} * kDescWords;
                 const uint32_t dst_base = idx * 6u;
                 out[dst_base + 0u] = asc_ldcg(src + 0u);
                 out[dst_base + 1u] = asc_ldcg(src + 1u);
@@ -547,7 +547,7 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_ooo_and_load_d
             const uint32_t idx = c0 + c1 + static_cast<uint32_t>(__popc(ready2 & lower));
             if (idx < count) {
                 out[74u + idx] = lane + 64u;
-                const __gm__ uint32_t* src = block_desc_base + uint64_t{s2} * kDescWords;
+                __gm__ uint32_t* src = block_desc_base + uint64_t{s2} * kDescWords;
                 const uint32_t dst_base = idx * 6u;
                 out[dst_base + 0u] = asc_ldcg(src + 0u);
                 out[dst_base + 1u] = asc_ldcg(src + 1u);
@@ -561,7 +561,7 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_ooo_and_load_d
             const uint32_t idx = c0 + c1 + c2 + static_cast<uint32_t>(__popc(ready3 & lower));
             if (idx < count) {
                 out[74u + idx] = lane + 96u;
-                const __gm__ uint32_t* src = block_desc_base + uint64_t{s3} * kDescWords;
+                __gm__ uint32_t* src = block_desc_base + uint64_t{s3} * kDescWords;
                 const uint32_t dst_base = idx * 6u;
                 out[dst_base + 0u] = asc_ldcg(src + 0u);
                 out[dst_base + 1u] = asc_ldcg(src + 1u);

@@ -181,6 +181,9 @@ static_assert(sizeof(SimtMteJob) == 16u);
 // staggers by (self_local + worker_id) & 7 so every rank and every Send QP
 // targets disjoint remote peers at each Ring phase (eliminating 8->1/32->1
 // RX incast). Non-8-multiple topologies fall back to 1D Ring order.
+#ifdef __CCE__
+__simt_callee__
+#endif
 __aicore__ inline uint32_t ring_peer_bucket(uint32_t src_rank, uint32_t self_rank,
                                             uint32_t num_ranks, uint32_t worker_id) {
     if (num_ranks >= 8u && (num_ranks & 7u) == 0u) {

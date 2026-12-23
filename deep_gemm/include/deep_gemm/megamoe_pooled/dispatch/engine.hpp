@@ -1135,8 +1135,11 @@ private:
             const uint32_t next = e + kWeightPoolSlots;
             if (chain_ && next < run_.shape.local_experts()) active_experts_ |= 1u << next;
         }
+        [[maybe_unused]] uint64_t probe_gap = 0ull;
         if constexpr (kEnableTrace) {
             auto& ts = arrival_wait_[e];
+            probe_gap = ts.last_probe_end ? (begin - ts.last_probe_end) : 0ull;
+            ts.last_probe_end = observed;
             if (!hit.valid && first != hit.total) {
                 if (!ts.inbox_wait_iters++) ts.inbox_wait_begin = begin;
             }
@@ -1164,20 +1167,23 @@ private:
                               e, ts.inbox_wait_iters, kTraceSideRecv);
                 ts.inbox_wait_iters = 0u;
             }
-            trace_.record(TraceEvent::kRecvBlockSelect, begin, observed, pb.b, e, hit.segments, kTraceSideRecv);
+            const uint64_t exp_segs = (static_cast<uint64_t>(hit.segments) << 16u) | (e & 0xffffu);
+            trace_.record(TraceEvent::kRecvBlockSelect, begin, observed, pb.b, exp_segs, probe_gap, kTraceSideRecv);
             pb.remote_rows = hit.valid;
-            for (uint32_t j = 0u; j < hit.segments; ++j) {
-                const auto seg = io_.arrival_segment(j);
-                const uint32_t end = j + 1u < hit.segments ? io_.arrival_segment(j + 1u).dst_row : hit.valid;
-                const uint32_t n = end - seg.dst_row;
-                if (seg.src == run_.shape.rank) {
-                    pb.remote_rows -= n;
-                    continue;
+            if constexpr (kDispatchVerboseRecvTrace) {
+                for (uint32_t j = 0u; j < hit.segments; ++j) {
+                    const auto seg = io_.arrival_segment(j);
+                    const uint32_t end = j + 1u < hit.segments ? io_.arrival_segment(j + 1u).dst_row : hit.valid;
+                    const uint32_t n = end - seg.dst_row;
+                    if (seg.src == run_.shape.rank) {
+                        pb.remote_rows -= n;
+                        continue;
+                    }
+                    const uint32_t b_rows = effective_batch_rows(run_);
+                    const uint32_t last = (seg.payload_row + n - 1u) / b_rows;
+                    for (uint32_t batch = seg.payload_row / b_rows; batch <= last; ++batch)
+                        trace_.record(TraceEvent::kRecvBlockBatch, observed, observed, pb.b, seg.src, batch, kTraceSideRecv);
                 }
-                const uint32_t b_rows = effective_batch_rows(run_);
-                const uint32_t last = (seg.payload_row + n - 1u) / b_rows;
-                for (uint32_t batch = seg.payload_row / b_rows; batch <= last; ++batch)
-                    trace_.record(TraceEvent::kRecvBlockBatch, observed, observed, pb.b, seg.src, batch, kTraceSideRecv);
             }
         }
         return true;
@@ -1514,7 +1520,13 @@ private:
         } else {
             io_.copy_routed_block_payload(layout_, pb.s, pb.valid, pb.row_src, pb.row_token, pb.row_payload_seq);
         }
-        if (!async_xready) io_.publish_x_ready(pb.s, pb.g);
+        if (!async_xready) {
+            io_.publish_x_ready(pb.s, pb.g);
+            if constexpr (kEnableTrace) {
+                const uint64_t t_xr = trace_.now();
+                trace_.record(TraceEvent::kRecvXReadyPub, t_xr, t_xr, pb.b, pb.s, 0u, kTraceSideRecv);
+            }
+        }
         if constexpr (kEnableTrace) {
             const uint64_t t_done = trace_.now();
             const uint64_t slot_remote = (static_cast<uint64_t>(pb.s) << 16u) | pb.remote_rows;

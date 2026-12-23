@@ -149,12 +149,14 @@ struct DispatchTileXRChannel {
 };
 static_assert(sizeof(DispatchTileXRChannel) == 48u);
 
-// Each peer sends earlier weight rounds first. Stagger sources within each
-// complete round (L=6: 012|345, 120|453, 201|534). Keep a short tail in order.
-DG_DISPATCH_SIMT_CALLEE constexpr uint32_t expert_send_shift(uint32_t src_rank, uint32_t L) {
-    return L < kWeightPoolSlots ? 0u : src_rank % kWeightPoolSlots;
+// Align payload send order strictly with Pool W's serial consumption wave order
+// (layout.hpp: consumption_wave_expert, 0 -> 1 -> 2 -> 3 -> 4 -> 5) so early batches
+// feed ready weights first and automatically adapt to any kWeightPoolSlots / L change.
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t expert_send_shift(uint32_t /*src_rank*/, uint32_t /*L*/) {
+    return 0u;
 }
 DG_DISPATCH_SIMT_CALLEE constexpr uint32_t send_pos_to_expert(uint32_t pos, uint32_t shift, uint32_t L) {
+    if (shift == 0u) return consumption_wave_expert(pos, L);
     constexpr auto width = kWeightPoolSlots;
     const uint32_t end = L == 2u * width ? (pos < width ? width : L) : pos - pos % width + width;
     if (end > L) return pos;
@@ -162,6 +164,7 @@ DG_DISPATCH_SIMT_CALLEE constexpr uint32_t send_pos_to_expert(uint32_t pos, uint
     return e < end ? e : e - width;
 }
 DG_DISPATCH_SIMT_CALLEE constexpr uint32_t expert_to_send_pos(uint32_t expert, uint32_t shift, uint32_t L) {
+    if (shift == 0u) return expert_to_consumption_pos(expert, L);
     return send_pos_to_expert(expert, kWeightPoolSlots - shift, L);
 }
 

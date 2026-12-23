@@ -289,16 +289,16 @@ __aicore__ inline void run_weights_worker(
     };
 
     if (local_id == 0u) {
+        const uint32_t L = plan.local_experts;
         uint32_t next_expert[kWeightLayers][kWeightPoolSlots];
         for (uint32_t l = 0u; l < kWeightLayers; ++l) {
             for (uint32_t s = 0u; s < kWeightPoolSlots; ++s) {
-                next_expert[l][s] = s;
+                next_expert[l][s] = consumption_wave_expert(s, L);
             }
         }
         uint32_t step_seq = 0u;
         uint32_t expand_seq = 0u;
         bool sent_finish = false;
-        const uint32_t L = plan.local_experts;
         uint64_t wait_free_t0 = 0u;
         uint32_t abort_scan = 0u;
 

@@ -2421,20 +2421,24 @@ struct DeviceIO {
         return b == kNone ? atomic_add_ctrl(l, kCtrlNextBlockB, 1u) : b;
     }
 
-    __aicore__ void trace_progress(const DispatchPrivateLayout& l, DispatchTrace<true>& trace,
+    __aicore__ void trace_progress(const DispatchPrivateLayout& /*l*/, DispatchTrace<true>& trace,
                                     uint32_t e, uint64_t observed) const {
         if (early_b != kNone)
             trace.record(TraceEvent::kRecvEarlyIssue, observed, observed, early_b, early_begin,
                          early_end - early_begin, kTraceSideRecv);
-        auto* masks = ub_at<uint32_t>(kArrivalResultOff + sizeof(ArrivalResult));
-        auto* state = ub_at<SourceProgress>(kArrivalStateOff) + e * kArrivalRanks;
-        for (uint32_t group = 0u; group < 2u; ++group) {
-            for (uint32_t mask = masks[group]; mask; mask &= mask - 1u) {
-                const uint32_t src = group * kSimtWarpSize + __builtin_ctz(mask);
-                const uint32_t batch = (state[src].base + state[src].arrived - 1u) >> effective_batch_shift(run);
-                for (uint32_t n = masks[kProbeMasks + src]; n; --n)
-                    trace.record(TraceEvent::kRecvProgress, observed, observed, e, src, batch + 1u - n, kTraceSideRecv);
+        if constexpr (kDispatchVerboseRecvTrace) {
+            auto* masks = ub_at<uint32_t>(kArrivalResultOff + sizeof(ArrivalResult));
+            auto* state = ub_at<SourceProgress>(kArrivalStateOff) + e * kArrivalRanks;
+            for (uint32_t group = 0u; group < 2u; ++group) {
+                for (uint32_t mask = masks[group]; mask; mask &= mask - 1u) {
+                    const uint32_t src = group * kSimtWarpSize + __builtin_ctz(mask);
+                    const uint32_t batch = (state[src].base + state[src].arrived - 1u) >> effective_batch_shift(run);
+                    for (uint32_t n = masks[kProbeMasks + src]; n; --n)
+                        trace.record(TraceEvent::kRecvProgress, observed, observed, e, src, batch + 1u - n, kTraceSideRecv);
+                }
             }
+        } else {
+            (void)e;
         }
     }
 
@@ -2646,6 +2650,10 @@ struct DeviceIO {
         const uint32_t prev = asc_atomic_add(ring_rem_ptr(l, owner, r), ~0u);
         if (prev == 1u) {
             publish_x_ready(s, g);
+            if constexpr (kEnableTrace) {
+                const uint64_t t_xr = trace.now();
+                trace.record(TraceEvent::kRecvXReadyPub, t_xr, t_xr, b, s, 1u, kTraceSideRecv);
+            }
         }
         if constexpr (kEnableTrace) {
             trace.record(TraceEvent::kRecvHelpCopy, t_help, trace.now(), b, owner, rows, kTraceSideRecv);

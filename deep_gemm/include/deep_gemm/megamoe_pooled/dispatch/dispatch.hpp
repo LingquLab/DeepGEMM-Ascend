@@ -604,7 +604,9 @@ void vf_split32_probe_arrivals(
     }
 }
 
-// 128-thread SIMT VF: decode Split32 routed block (reading self rows directly from UB!).
+// 128-thread SIMT VF: decode Split32 routed block (reading self rows directly from UB!)
+// AND fuse CopyTask offering for chunks [1..offload_tasks] in the SAME VF launch (eliminates
+// the separate ~1.6-2.0 us vf_offer_block_tasks launch and wakes idle RX helpers immediately!).
 template <int = 0>
 __simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtEmitThreads)
 void vf_split32_emit_block_plan(
@@ -619,6 +621,13 @@ void vf_split32_emit_block_plan(
     __gm__ uint64_t* inbox_meta_gm,
     __gm__ uint32_t* block_desc_gm,
     __gm__ uint32_t* row_desc_gm,
+    __gm__ CopyTask* tasks,
+    __gm__ uint32_t* ctrl_any_offered,
+    uint32_t offload_tasks,
+    uint32_t slot,
+    uint32_t gen,
+    uint32_t ring_idx,
+    uint64_t task_tag_val,
     uint32_t self_rank,
     uint32_t P,
     uint32_t Tmax,
@@ -685,9 +694,41 @@ void vf_split32_emit_block_plan(
             ub_row_token[m] = token;
             ub_row_seq[m] = flat_row;
             ub_src_end[m] = (lo + 1u < nseg) ? segments[lo + 1u].dst_row : valid;
+            if (tasks != nullptr && m >= kTaskRows) {
+                const uint32_t rel = m - kTaskRows;
+                const uint32_t j = rel / kTaskRows;
+                const uint32_t i = rel - j * kTaskRows;
+                if (j < offload_tasks) {
+                    auto* tk = tasks + j;
+                    if (i == 0u) {
+                        const uint32_t row0 = kTaskRows + j * kTaskRows;
+                        const uint32_t rem = valid - row0;
+                        asc_stcg(&tk->begin, row0);
+                        asc_stcg(&tk->rows, rem < kTaskRows ? rem : kTaskRows);
+                        asc_stcg(&tk->slot, slot);
+                        asc_stcg(&tk->gen, gen);
+                        asc_stcg(&tk->ring_idx, ring_idx);
+                    }
+                    asc_stcg(tk->src + i, cur_src);
+                    asc_stcg(tk->token + i, token);
+                    asc_stcg(tk->seq + i, flat_row);
+                }
+            }
         }
     }
     asc_threadfence();
+    if (tasks != nullptr) {
+        asc_syncthreads();
+        if (ub_err[0] == 0u) {
+            if (m < offload_tasks) asc_stcg(&tasks[m].state, task_tag_val | 1ull);
+            asc_threadfence();
+            if (ctrl_any_offered != nullptr) {
+                asc_syncthreads();
+                if (m == 0u) asc_stcg(ctrl_any_offered, 1u);
+                asc_threadfence();
+            }
+        }
+    }
 }
 
 // 1-warp SIMT abort poll: replaces 1 + kNumPools + R (70) serial scalar asc_load_dev reads
@@ -5068,6 +5109,34 @@ struct DeviceIO {
                 if (!help_copy(l, trace)) backoff();
             }
 
+            // Pre-acquire 4-deep async copy ring slot BEFORE fused PlanEmit+TaskOffer VF so chunks
+            // [1..n_tasks-1] are published to idle RX helpers inside the SAME 128-thread VF!
+            const bool do_offload = (valid > kTaskRows && b < (1u << 30u));
+            uint32_t ring_idx = kNone;
+            uint32_t offload_tasks = 0u;
+            __gm__ CopyTask* offer_tasks = nullptr;
+            __gm__ uint32_t* offer_any_ptr = nullptr;
+            if (do_offload) {
+                for (;;) {
+                    for (uint32_t k = 0u; k < kAsyncCopyRingDepth; ++k) {
+                        const uint32_t cand = (next_ring_slot + k) % kAsyncCopyRingDepth;
+                        if (DeviceMemOps::load32(ring_rem_ptr(l, local_id, cand)) == 0u) {
+                            ring_idx = cand;
+                            break;
+                        }
+                    }
+                    if (ring_idx != kNone) break;
+                    if (stopped()) return false;
+                    if (!help_copy(l, trace)) backoff();
+                }
+                const uint32_t n_tasks = ceil_div_u32(valid, kTaskRows);
+                offload_tasks = n_tasks - 1u;
+                DeviceMemOps::store32(ring_rem_ptr(l, local_id, ring_idx), n_tasks);
+                DeviceMemOps::barrier_ddr();
+                offer_tasks = worker_tasks(l, local_id) + ring_idx * kBlockTaskSlots;
+                if (!offered_any_flag) offer_any_ptr = ctrl_ptr(l, kCtrlAnyCopyTaskOffered);
+            }
+
             const uint64_t t_plan = trace.now();
             auto* blk_gm = reinterpret_cast<__gm__ uint32_t*>(
                 block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s));
@@ -5080,6 +5149,8 @@ struct DeviceIO {
                 ub_at<uint32_t>(kUbRowSrcOff), ub_at<uint32_t>(kUbRowTokenOff),
                 ub_at<uint32_t>(kUbRowSeqOff), ub_at<uint32_t>(kUbRowBufOff),
                 ub_err, inbox_meta_gm, blk_gm, rows_gm,
+                offer_tasks, offer_any_ptr, offload_tasks, s, g,
+                do_offload ? ring_idx : 0u, task_tag(run.epoch, b),
                 r, P, run.shape.num_max_tokens_per_rank, run.epoch, b, my_e, first, valid);
             pipe_fence<PIPE_V, PIPE_S>(5u);
             if (ub_err[0] != 0u) {
@@ -5095,44 +5166,17 @@ struct DeviceIO {
                 trace.end(TraceEvent::kRecvPlanEmit, t_plan, b, s, valid, kTraceSideRecv);
             }
 
-            // Export chunks [1..n_tasks-1] to dedicated RX helpers AND immediately inline-copy chunk 0
-            // (rows 0..31) right from hot UB metadata (eliminates GM CopyTask round-trip for chunk 0!).
-            if (valid > kTaskRows && b < (1u << 30u)) {
-                uint32_t ring_idx = kNone;
-                for (;;) {
-                    for (uint32_t k = 0u; k < kAsyncCopyRingDepth; ++k) {
-                        const uint32_t cand = (next_ring_slot + k) % kAsyncCopyRingDepth;
-                        if (DeviceMemOps::load32(ring_rem_ptr(l, local_id, cand)) == 0u) {
-                            ring_idx = cand;
-                            break;
-                        }
-                    }
-                    if (ring_idx != kNone) break;
-                    if (stopped()) return false;
-                    if (!help_copy(l, trace)) backoff();
-                }
-                const uint32_t n_tasks = ceil_div_u32(valid, kTaskRows);
-                const uint32_t offload_tasks = n_tasks - 1u;
-                DeviceMemOps::store32(ring_rem_ptr(l, local_id, ring_idx), n_tasks);
-                DeviceMemOps::barrier_ddr();
-                asc_vf_call<vf_offer_block_tasks<>>(
-                    dim3(kBlockTaskSlots * kTaskRows, 1, 1),
-                    worker_tasks(l, local_id) + ring_idx * kBlockTaskSlots,
-                    kTaskRows, valid - kTaskRows, offload_tasks, s, g, ring_idx, task_tag(run.epoch, b),
-                    ub_at<uint32_t>(kUbRowSrcOff), ub_at<uint32_t>(kUbRowTokenOff), ub_at<uint32_t>(kUbRowSeqOff));
-                pipe_fence<PIPE_V, PIPE_S>(5u);
-                if (!offered_any_flag) {
-                    store_ctrl(l, kCtrlAnyCopyTaskOffered, 1u);
-                    offered_any_flag = true;
-                }
+            if (do_offload) {
+                offered_any_flag = true;
                 next_ring_slot = (ring_idx + 1u) % kAsyncCopyRingDepth;
 
-                // Owner inline-copies chunk 0 (first 32 rows) in parallel with the 3 helpers!
+                // Owner immediately inline-copies chunk 0 (rows 0..31) in parallel with the 3 helpers!
                 const uint64_t t_cp = trace.now();
                 mte_copy_routed_block_payload(
                     payload, 0u, kTaskRows, ub_base, run, l, s, kTaskRows,
                     ub_at<const uint32_t>(kUbRowSrcOff), ub_at<const uint32_t>(kUbRowTokenOff),
-                    ub_at<const uint32_t>(kUbRowSeqOff), nullptr, 0u, /*flat_inbox_seq=*/true);
+                    ub_at<const uint32_t>(kUbRowSeqOff), ub_at<const uint32_t>(kUbRowBufOff),
+                    0u, /*flat_inbox_seq=*/true);
                 pipe_fence<PIPE_MTE3, PIPE_S>(kRxDone);
                 DeviceMemOps::barrier_ddr();
                 const uint32_t prev = asc_atomic_add(ring_rem_ptr(l, local_id, ring_idx), ~0u);

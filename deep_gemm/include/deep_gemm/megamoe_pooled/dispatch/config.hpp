@@ -745,13 +745,13 @@ struct ArrivalSegment {
     uint32_t src, local_row, payload_row, dst_row;
 };
 
-// A task holds up to 16 rows (1/8 block), so all 8 chunks (owner + 7 idle RX helpers) copy
-// a 128-row block in parallel (~1.5 us vs ~3.0 us). GM task storage aliases the unused legacy
-// peer-metadata staging area: 2 in-flight blocks x 8 tasks x 256 B = 4096 B + 2 x 128 B <= 8192 B.
-inline constexpr uint32_t kTaskRows = 16u;
+// A task holds up to 32 rows (1/4 block), split into DMA groups at source boundaries. GM task
+// storage aliases the unused legacy peer-metadata staging area of the owner:
+// 4 in-flight blocks x 4 tasks x 448 B = 7168 B + 4 x 128 B ring_rem = 7680 B <= 8192 B.
+inline constexpr uint32_t kTaskRows = 32u;
 inline constexpr uint32_t kMaxParallelOwners = kFastWqeMaxLocalExperts;
-inline constexpr uint32_t kBlockTaskSlots = 8u;
-inline constexpr uint32_t kAsyncCopyRingDepth = 2u;
+inline constexpr uint32_t kBlockTaskSlots = 4u;
+inline constexpr uint32_t kAsyncCopyRingDepth = 4u;
 inline constexpr uint32_t kTaskSlots = kAsyncCopyRingDepth * kBlockTaskSlots;
 
 // Place arrival/recv expert owners on the half of Pool D opposite to intra-node MTE send
@@ -767,7 +767,7 @@ struct alignas(64) CopyTask {
     uint32_t ring_idx, pad0;
     uint32_t src[kTaskRows], token[kTaskRows], seq[kTaskRows];
 };
-static_assert(sizeof(CopyTask) == 256u && kTaskSlots <= kSimtWarpSize);
+static_assert(sizeof(CopyTask) == 448u && kTaskSlots <= kSimtWarpSize);
 
 DG_DISPATCH_SIMT_CALLEE constexpr uint64_t task_tag(uint32_t epoch, uint32_t b) {
     return (uint64_t{epoch} << 32u) | (uint64_t{b} << 2u);

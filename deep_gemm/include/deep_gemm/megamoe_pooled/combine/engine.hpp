@@ -46,7 +46,7 @@ struct Engine {
     uint32_t head = 0, pending_count = 0;
     uint32_t next_block = 0, high_water = 0, submitted = 0, probe_offset = 1;
     uint64_t ooo_mask[2]{};
-    uint32_t release_cursor = 0, rows_since_stop = 0, s0_stop_skip = 1u;
+    uint32_t release_cursor = 0, rows_since_stop = 0;
     uint32_t hits[(kMaxRanks + 31u) / 32u]{};
     bool data_done = false, all_data_done = false, ready_posted = false, notified = false, releases_done = false;
     bool reduce_ready = false, reduced = false, failed = false, collab_preplanned = false;
@@ -339,30 +339,6 @@ struct Engine {
                io.load_relaxed(io.run.regions.plan_ready, slots - 1u) != 0u;
     }
 
-    template <class T>
-    __aicore__ static auto try_probe_seq_fused(T& a, uint32_t first_slot, uint32_t slots,
-        uint32_t count, uint32_t first_gen, uint32_t& ready_count, bool& any_bad, int)
-        -> decltype(a.probe_seq_and_load_descs(first_slot, slots, count, first_gen, ready_count, any_bad)) {
-        return a.probe_seq_and_load_descs(first_slot, slots, count, first_gen, ready_count, any_bad);
-    }
-    template <class T>
-    __aicore__ static bool try_probe_seq_fused(T&, uint32_t, uint32_t, uint32_t, uint32_t,
-        uint32_t&, bool&, long) { return false; }
-
-    template <class T>
-    __aicore__ static auto try_probe_ooo_fused(T& a, uint32_t first_slot, uint32_t slots,
-        uint32_t window, uint32_t first_gen, uint32_t max_blocks,
-        const uint64_t (&skip_mask)[2], uint32_t* offsets_out, uint32_t& ready_count,
-        bool& any_bad, int)
-        -> decltype(a.probe_ooo_and_load_descs(first_slot, slots, window, first_gen, max_blocks,
-                                               skip_mask, offsets_out, ready_count, any_bad)) {
-        return a.probe_ooo_and_load_descs(first_slot, slots, window, first_gen, max_blocks,
-                                          skip_mask, offsets_out, ready_count, any_bad);
-    }
-    template <class T>
-    __aicore__ static bool try_probe_ooo_fused(T&, uint32_t, uint32_t, uint32_t, uint32_t,
-        uint32_t, const uint64_t (&)[2], uint32_t*, uint32_t&, bool&, long) { return false; }
-
     // In-order batch probe: amortize acquire_barrier(), parallel SIMT signal +
     // BlockDesc reads, and prepare_rows() MTE2 fence across up to
     // kRowBatchBlocks consecutive ready blocks that fit in the UB row cache
@@ -377,47 +353,33 @@ struct Engine {
         if (!max_blocks) return 0;
 
         const uint32_t first_slot = block_slot(next_block, slots);
+        uint32_t ready_vals[kRowBatchBlocks]{};
+        uint32_t done_vals[kRowBatchBlocks]{};
+        const bool fast_ready = io.probe_ready_batch(first_slot, slots, max_blocks, ready_vals, done_vals);
+
         uint32_t ready_slots[kRowBatchBlocks]{};
         uint32_t ready_count = 0;
-        bool fast_descs = false;
-        bool fused_bad = false;
-        if (try_probe_seq_fused(io, first_slot, slots, max_blocks,
-                                block_gen(next_block, slots), ready_count, fused_bad, 0) &&
-            !fused_bad) {
-            if (!ready_count) return 0;
-            for (uint32_t k = 0u; k < ready_count; ++k) {
-                ready_slots[k] = block_slot(next_block + k, slots);
+        for (uint32_t k = 0; k < max_blocks; ++k) {
+            const uint32_t b = next_block + k;
+            const uint32_t s = block_slot(b, slots);
+            const uint32_t wanted = block_gen(b, slots);
+            const uint32_t ready = fast_ready ? ready_vals[k] : io.load_relaxed(io.run.regions.plan_ready, s);
+            if (ready < wanted) break;
+            if (ready != wanted) {
+                fail(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, s, wanted, ready);
+                return 0;
             }
-            io.acquire_barrier();
-            fast_descs = true;
-        } else {
-            uint32_t ready_vals[kRowBatchBlocks]{};
-            uint32_t done_vals[kRowBatchBlocks]{};
-            const bool fast_ready = io.probe_ready_batch(first_slot, slots, max_blocks, ready_vals, done_vals);
-
-            ready_count = 0;
-            for (uint32_t k = 0; k < max_blocks; ++k) {
-                const uint32_t b = next_block + k;
-                const uint32_t s = block_slot(b, slots);
-                const uint32_t wanted = block_gen(b, slots);
-                const uint32_t ready = fast_ready ? ready_vals[k] : io.load_relaxed(io.run.regions.plan_ready, s);
-                if (ready < wanted) break;
-                if (ready != wanted) {
-                    fail(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, s, wanted, ready);
-                    return 0;
-                }
-                const uint32_t done = fast_ready ? done_vals[k] : io.load_relaxed(io.run.regions.g_done, s);
-                if (done > ready) {
-                    fail(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, s, ready, done);
-                    return 0;
-                }
-                if (done != ready) break;
-                ready_slots[ready_count++] = s;
+            const uint32_t done = fast_ready ? done_vals[k] : io.load_relaxed(io.run.regions.g_done, s);
+            if (done > ready) {
+                fail(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, s, ready, done);
+                return 0;
             }
-            if (!ready_count) return 0;
-            io.acquire_barrier();
-            fast_descs = io.prepare_blocks_batch(first_slot, slots, ready_count);
+            if (done != ready) break;
+            ready_slots[ready_count++] = s;
         }
+        if (!ready_count) return 0;
+        io.acquire_barrier();
+        const bool fast_descs = io.prepare_blocks_batch(first_slot, slots, ready_count);
         uint32_t count = 0, ub_used = 0;
         for (uint32_t k = 0; k < ready_count; ++k) {
             const uint32_t b = next_block + k;
@@ -457,51 +419,34 @@ struct Engine {
         if (limit != kNone && limit - next_block < window) window = limit - next_block;
         if (!window) return 0;
 
+        uint64_t ready_mask[2]{};
+        bool any_bad = false;
+        if (!io.probe_ooo_ready(block_slot(next_block, slots), slots, window,
+                                block_gen(next_block, slots), ooo_mask, ready_mask, any_bad)) {
+            return 0;
+        }
+        if (any_bad) return 0;
+        probed_clean = true;
+        if (!(ready_mask[0] | ready_mask[1])) return 0;
+
         uint32_t ready_blocks[kRowBatchBlocks]{};
         uint32_t ready_slots[kRowBatchBlocks]{};
         uint32_t ready_count = 0u;
-        bool fast_descs = false;
-        bool any_bad = false;
-        uint32_t fused_offsets[kRowBatchBlocks]{};
-        if (try_probe_ooo_fused(io, block_slot(next_block, slots), slots, window,
-                                block_gen(next_block, slots), max_blocks, ooo_mask,
-                                fused_offsets, ready_count, any_bad, 0)) {
-            if (any_bad) return 0;
-            probed_clean = true;
-            if (!ready_count) return 0;
-            for (uint32_t k = 0u; k < ready_count; ++k) {
-                const uint32_t b = next_block + fused_offsets[k];
-                ready_blocks[k] = b;
-                ready_slots[k] = block_slot(b, slots);
+        for (uint32_t w = 0u; w < 2u && ready_count < max_blocks; ++w) {
+            const uint64_t m = ready_mask[w];
+            if (!m) continue;
+            const uint32_t base = w << 6u;
+            for (uint32_t bit = 0u; bit < 64u && base + bit < window && ready_count < max_blocks; ++bit) {
+                if (!(m & (uint64_t{1} << bit))) continue;
+                const uint32_t b = next_block + base + bit;
+                ready_blocks[ready_count] = b;
+                ready_slots[ready_count] = block_slot(b, slots);
+                ++ready_count;
             }
-            io.acquire_barrier();
-            fast_descs = true;
-        } else {
-            uint64_t ready_mask[2]{};
-            if (!io.probe_ooo_ready(block_slot(next_block, slots), slots, window,
-                                    block_gen(next_block, slots), ooo_mask, ready_mask, any_bad)) {
-                return 0;
-            }
-            if (any_bad) return 0;
-            probed_clean = true;
-            if (!(ready_mask[0] | ready_mask[1])) return 0;
-
-            for (uint32_t w = 0u; w < 2u && ready_count < max_blocks; ++w) {
-                const uint64_t m = ready_mask[w];
-                if (!m) continue;
-                const uint32_t base = w << 6u;
-                for (uint32_t bit = 0u; bit < 64u && base + bit < window && ready_count < max_blocks; ++bit) {
-                    if (!(m & (uint64_t{1} << bit))) continue;
-                    const uint32_t b = next_block + base + bit;
-                    ready_blocks[ready_count] = b;
-                    ready_slots[ready_count] = block_slot(b, slots);
-                    ++ready_count;
-                }
-            }
-            if (!ready_count) return 0;
-            io.acquire_barrier();
-            fast_descs = io.prepare_blocks_list(ready_slots, ready_count);
         }
+        if (!ready_count) return 0;
+        io.acquire_barrier();
+        const bool fast_descs = io.prepare_blocks_list(ready_slots, ready_count);
         uint32_t count = 0u, ub_used = 0u;
         for (uint32_t k = 0u; k < ready_count; ++k) {
             const uint32_t b = ready_blocks[k];
@@ -1070,16 +1015,7 @@ struct Engine {
         if (id == 0u) scan_errors();
         const bool can_reduce = workers == 1u || id >= g.send || (id > 0u && ready_posted && io.mte_idle());
         const bool batch = workers > 1u && can_reduce && reduce_ready && !reduced;
-        // On S0 during Send (plain / light aggregated-stop mode), skip the
-        // ~2.5 us vf_poll_any_stop on step 0 (fast first batch) and 3 of 4
-        // streaming steps so S0 fires its first doorbell in unison with S1..S7
-        // and catches the final GMM2 block without VF delay, while always
-        // polling PeerAbort at least every 4 steps even if submitted == 0.
-        const bool s0_fast_stop = id == 0u && workers > 1u && !data_done && io.uses_aggregated_stop() &&
-            ((s0_stop_skip++ & 3u) != 0u);
-        const bool stopped_now = failed || (s0_fast_stop ? io.local_stopped() :
-            worker_stopped(batch ? StopSite::reduce : StopSite::step));
-        if (stopped_now) {
+        if (failed || worker_stopped(batch ? StopSite::reduce : StopSite::step)) {
             if (id == 0u && workers > 1u && io.uses_aggregated_stop() && !pool_stop_published) {
                 io.private_store(p.pool_stop, io.run.epoch);
                 pool_stop_published = true;
@@ -1120,10 +1056,9 @@ struct Engine {
             return Progress::complete;
         }
         if (id < g.send) {
-            // StopSite::step just succeeded above (unless s0_fast_stop deferred
-            // the full PeerAbort scan on S0). Avoid redundant 32/64-rank
+            // StopSite::step just succeeded above; avoid redundant 32-rank
             // PeerAbort scans on the tail_wait -> data_done -> Ready path.
-            bool step_stop_clean = !s0_fast_stop;
+            bool step_stop_clean = true;
             const bool tail_wait = !data_done && d_ended && submitted == total_blocks &&
                                    !push.active && io.mte_idle();
             if (!data_done) {

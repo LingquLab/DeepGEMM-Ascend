@@ -491,7 +491,10 @@ struct DeviceIO {
                    deferred_mte_count + mte_count <= kMaxDeferredMteJobs) {
             auto* dst_jobs = deferred_mte_jobs() + deferred_mte_count;
             auto* src_jobs = simt_mte_jobs();
-            for (uint32_t i = 0u; i < mte_count; ++i) dst_jobs[i] = src_jobs[i];
+            for (uint32_t i = 0u; i < mte_count; ++i) {
+                dst_jobs[i].src = src_jobs[i].src;
+                dst_jobs[i].dst = src_jobs[i].dst;
+            }
             deferred_mte_count += mte_count;
             did_defer = true;
         }

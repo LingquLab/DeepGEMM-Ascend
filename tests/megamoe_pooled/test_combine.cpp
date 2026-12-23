@@ -151,27 +151,9 @@ struct IO {
         if (copied) ++row_batches;
     }
     uint32_t simt_batches = 0, simt_fallbacks = 0, deferred_mte_flushes = 0;
-    uint32_t piggyback_ready_bursts = 0, mte_ready_all_writes = 0;
-    bool enable_simt_batch = false, enable_piggyback_ready = false;
+    bool enable_simt_batch = false;
     std::vector<std::pair<uintptr_t, uintptr_t>> deferred_mte;
     bool supports_simt_batch() const { return enable_simt_batch; }
-    uint32_t ready_senders() const {
-        const uint32_t n = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
-        const uint32_t senders = c::groups(n).send;
-        return (enable_piggyback_ready && senders > 1u && senders <= c::kMaxPiggybackSenders) ? senders : 1u;
-    }
-    uint32_t load_ready_word(uint32_t rank, uint32_t word) const {
-        return signal_ptr(run.workspace_base, run.regions.c_return_ctrl, rank)[word];
-    }
-    void store_ready_word(uint32_t rank, uint32_t word, uint32_t value) {
-        signal_ptr(run.workspace_base, run.regions.c_return_ctrl, rank)[word] = value;
-    }
-    bool poll_all_ready_fast(uint32_t, uint32_t, bool& ready_out) const {
-        ready_out = false;
-        return false;
-    }
-    bool post_piggyback_ready(uint32_t& cursor, uint32_t word_base = 0u);
-    bool notify_mte_peer_all(uint32_t peer, uint32_t word_base = 0u);
     bool mte_idle() const { return mte.idle() && deferred_mte.empty(); }
     bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
                              uint64_t* block_goals, bool defer_mte = false);
@@ -646,37 +628,6 @@ bool IO::notify(uint32_t peer, bool abort) {
     ++notifications;
     return true;
 }
-bool IO::post_piggyback_ready(uint32_t& cursor, uint32_t word_base) {
-    if (cursor >= run.shape.num_ranks) return true;
-    uint32_t emitted = 0u;
-    while (cursor < run.shape.num_ranks && emitted < c::kWqeBatch) {
-        const uint32_t peer = cursor;
-        if (peer != run.shape.rank && !is_mte_peer(peer)) {
-            if (peer == stall_peer) { stall_peer = kNone; return false; }
-            auto& dst = world.ranks[peer]->run;
-            auto* target = signal_ptr(dst.workspace_base, dst.regions.c_return_ctrl, run.shape.rank) +
-                           word_base + id;
-            const uint64_t seq = ++issued;
-            world.packets.push_back({this, seq, world.tick + 2u, run.shape.rank, peer, 1u,
-                nullptr, reinterpret_cast<uint8_t*>(target), 4u});
-            ++emitted;
-            ++notifications;
-        }
-        ++cursor;
-    }
-    if (emitted) ++piggyback_ready_bursts;
-    return cursor >= run.shape.num_ranks;
-}
-bool IO::notify_mte_peer_all(uint32_t peer, uint32_t word_base) {
-    if (peer == run.shape.rank) return true;
-    auto& dst = world.ranks[peer]->run;
-    auto* target = signal_ptr(dst.workspace_base, dst.regions.c_return_ctrl, run.shape.rank) + word_base;
-    const uint32_t senders = ready_senders();
-    for (uint32_t w = 0u; w < senders; ++w) target[w] = run.epoch;
-    ++mte_ready_all_writes;
-    ++notifications;
-    return true;
-}
 bool IO::reduce(uint32_t t, const uint32_t* ids, uint32_t count) {
     if (prefetches) {
         const uint32_t stage = outputs % 2u;
@@ -743,7 +694,7 @@ static void test_partition_and_capacity() {
             REQUIRE(urma == 576u && local == 192u);
         }
     }
-    // Verify Stage 9A 16-AIV equal contiguous reduce_range() partitions [0, num_tokens)
+    // Verify Stage 9C 16-AIV equal contiguous reduce_range() partitions [0, num_tokens)
     // with zero overlap/gaps across ALL workers (including S0).
     for (uint32_t n : {1u, 2u, 3u, 4u, 6u, 16u})
         for (uint32_t tokens : {0u, 1u, 7u, 8u, 9u, 39u, 256u, 1024u}) {
@@ -2019,87 +1970,9 @@ static void test_simt_batch_send() {
     }
 }
 
-static void test_piggyback_ready() {
-    // 1. 16-rank, 16-AIV (8+8) multi-node mixed URMA/MTE replay with Per-sender
-    //    Piggyback Ready + SIMT batch + deferred MTE + all-16-AIV Reduce (including S0).
-    {
-        World world(16, 64, 6, 0, 24, 16, false, false, 5120);
-        world.peer_mte = true;
-        for (auto& rank : world.ranks)
-            for (auto& io : rank->adapters) {
-                io->enable_simt_batch = true;
-                io->enable_piggyback_ready = true;
-                io->queue_capacity = 512;
-            }
-        world.finish();
-        world.verify();
-        uint32_t bursts = 0u, mte_all = 0u;
-        for (const auto& rank : world.ranks) {
-            for (uint32_t w = 0u; w < 8u; ++w) {
-                bursts += rank->adapters[w]->piggyback_ready_bursts;
-                mte_all += rank->adapters[w]->mte_ready_all_writes;
-            }
-            for (uint32_t w = 0u; w < 16u; ++w)
-                REQUIRE(rank->adapters[w]->outputs == c::reduce_range(w, 16u, rank->run.shape.num_tokens).count());
-            for (uint32_t peer = 0u; peer < 16u; ++peer)
-                for (uint32_t w = 0u; w < 8u; ++w)
-                    REQUIRE(rank->adapters[0]->load_ready_word(peer, w) == rank->run.epoch);
-        }
-        REQUIRE(bursts == 16u * 8u && mte_all == 16u);
-    }
-    // 2. Multi-epoch reuse (7 -> 9 -> 7) with held Ready and Piggyback Ready.
-    {
-        World world(8, 32, 3, 0, 16, 8);
-        world.peer_mte = true;
-        for (uint32_t epoch : {7u, 9u, 7u}) {
-            for (auto& rank : world.ranks) {
-                rank->run.last_used_epoch = rank->run.epoch;
-                rank->run.epoch = epoch;
-                rank->published = 0;
-                rank->engines.clear(); rank->adapters.clear();
-                std::fill(rank->errors.begin(), rank->errors.end(), ErrorRecord{});
-                std::fill(rank->ready_at.begin(), rank->ready_at.end(), 0u);
-                zero_local_signals_host(reinterpret_cast<void*>(rank->run.workspace_base), rank->run.regions);
-                c::initialize_host_workspace(rank->run, reinterpret_cast<void*>(rank->run.workspace_base));
-                for (uint32_t i = 0; i < world.workers; ++i) {
-                    rank->adapters.push_back(std::make_unique<IO>(world, *rank, i));
-                    rank->adapters.back()->enable_simt_batch = true;
-                    rank->adapters.back()->enable_piggyback_ready = true;
-                    rank->adapters.back()->queue_capacity = 512;
-                    rank->engines.push_back(std::make_unique<c::Engine<IO>>(*rank->adapters.back(), i, world.workers));
-                }
-            }
-            world.hold_ready = 3u;
-            for (uint32_t step = 0u; step < 30u; ++step) world.progress();
-            REQUIRE(!world.done());
-            world.hold_ready = kNone;
-            world.finish();
-            world.verify();
-        }
-    }
-    // 3. Peer abort during Piggyback Ready must drain/stop cleanly without c_end.
-    {
-        World world(8, 32, 3, 0, 16, 8);
-        world.peer_mte = true;
-        for (auto& rank : world.ranks)
-            for (auto& io : rank->adapters) {
-                io->enable_simt_batch = true;
-                io->enable_piggyback_ready = true;
-                io->queue_capacity = 512;
-            }
-        world.hold_ready = 1u;
-        for (uint32_t step = 0u; step < 15u; ++step) world.progress();
-        *signal_ptr(world.ranks[0]->run.workspace_base, world.ranks[0]->run.regions.local_stop) = world.ranks[0]->run.epoch;
-        for (uint32_t step = 0u; step < 120u; ++step) world.progress();
-        for (const auto& rank : world.ranks)
-            REQUIRE(rank->adapters[0]->stopped() && !*signal_ptr(rank->run.workspace_base, rank->run.regions.c_end));
-    }
-}
-
 int main() {
     test_partition_and_capacity(); std::puts("PASS partition and UB capacity");
     test_simt_batch_send(); std::puts("PASS SIMT batch send, URMA-first overlap, backpressure and bad-route fallback");
-    test_piggyback_ready(); std::puts("PASS per-sender Piggyback Ready, 16-AIV Reduce, epoch reuse and abort");
     test_segment_mte(5120, 5); test_segment_mte(51200, 2); std::puts("PASS whole-row two to five-stage MTE, odd segments, reuse and empty drains");
     test_mixed_mte_and_exit_paths(); std::puts("PASS mixed MTE/URMA rows, backpressure, invalid row and stop during drain");
     test_stop_interval(); std::puts("PASS local/peer/pool stop cadence and unsent suffix after backpressure");

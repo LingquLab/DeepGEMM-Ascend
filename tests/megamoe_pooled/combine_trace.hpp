@@ -64,7 +64,7 @@ static_assert(offsetof(Record, detail) == 128 && offsetof(Record, metrics) == 25
               offsetof(Record, diagnostics) == 384 && sizeof(Record) == 512);
 
 inline bool valid_ready(const Record& r, const ReadyStamp& stamp) {
-    return stamp.tick && stamp.tick >= r.ticks[initialized] && stamp.tick <= r.ticks[notify_done];
+    return stamp.tick && stamp.tick >= r.ticks[data_done] && stamp.tick <= r.ticks[notify_done];
 }
 // D6: a separate binary writes just stage markers and coverage counts.
 struct alignas(128) LightRecord {
@@ -123,13 +123,12 @@ inline bool valid_timeline(const Output& r, uint32_t world, uint32_t senders,
         return t[first_reduce] <= d.input_done && d.input_done <= d.reduce_emit &&
                d.reduce_emit <= d.output_done && d.output_done <= t[reduce_done];
     }
-    const bool piggyback = senders > 1u && senders <= c::kMaxPiggybackSenders;
     if (d.batches > c::kTraceBatches || d.all_data_done < t[data_done] ||
         d.all_data_done > t[notify_done]) return false;
     uint64_t ready = 0, rows = 0, last_db = 0, last_cqe = 0;
     for (uint32_t i = 0; i < d.batches; ++i) {
         const auto& b = d.batch[i];
-        const auto lo = (b.ready_mask && !piggyback) ? d.all_data_done : t[first_send];
+        const auto lo = b.ready_mask ? d.all_data_done : t[first_send];
         const auto hi = b.ready_mask ? t[notify_done] : t[data_done];
         if (!b.rows || b.rows > c::kMaxDoorbellWqes || b.retired != b.rows ||
             b.first_built < last_db || b.cqe < last_cqe ||
@@ -145,24 +144,19 @@ inline bool valid_timeline(const Output& r, uint32_t world, uint32_t senders,
             ready |= b.ready_mask;
         }
     }
-    uint64_t remote_owned = 0, remote_all = 0;
+    uint64_t remote = 0;
     for (uint32_t peer = 0; peer < world; ++peer) {
         const bool mine = peer % senders == r.worker;
         const bool local = intra_urma ? (peer == r.rank) : (peer / 8u == r.rank / 8u);
-        if (!local) {
-            remote_all |= uint64_t{1} << peer;
-            if (mine) remote_owned |= uint64_t{1} << peer;
-        }
+        if (mine && !local) remote |= uint64_t{1} << peer;
         const auto stamp = d.ready_sent[peer];
         if (mine && local) {
-            const auto lo = piggyback ? t[initialized] : d.all_data_done;
-            if (stamp < lo || stamp > t[notify_done]) return false;
+            if (stamp < d.all_data_done || stamp > t[notify_done]) return false;
         } else if (stamp) return false;
     }
     for (uint32_t peer = world; peer < c::kTracePeers; ++peer)
         if (d.ready_sent[peer]) return false;
-    const bool ready_ok = (ready == remote_owned) || (piggyback && ready == remote_all);
-    return rows == expected_wqes && ready_ok;
+    return rows == expected_wqes && ready == remote;
 }
 #endif
 
@@ -244,18 +238,6 @@ struct Observer : c::DeviceIO<Out, RMS> {
             p::DeviceMemOps::store64(timeline()->ready_sent + peer, p::DeviceMemOps::now_cycle());
         return posted;
     }
-    __aicore__ void store_ready_word(uint32_t rank, uint32_t word, uint32_t value) {
-        Base::store_ready_word(rank, word, value);
-        const uint32_t senders = c::groups(Base::run.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kC)]).send;
-        if (rank % senders == Base::id)
-            p::DeviceMemOps::store64(timeline()->ready_sent + rank, p::DeviceMemOps::now_cycle());
-    }
-    __aicore__ bool notify_mte_peer_all(uint32_t peer, uint32_t word_base = 0u) {
-        const bool posted = Base::notify_mte_peer_all(peer, word_base);
-        if (posted && word_base == 0u)
-            p::DeviceMemOps::store64(timeline()->ready_sent + peer, p::DeviceMemOps::now_cycle());
-        return posted;
-    }
 #endif
     __aicore__ void mark(Point point, uint64_t tick) { p::DeviceMemOps::store64(words + point, tick); }
     __aicore__ bool send(uint32_t s, uint32_t m, const p::RowDesc& row, bool shared, uint64_t& goal) {
@@ -310,8 +292,8 @@ struct Observer : c::DeviceIO<Out, RMS> {
         Base::private_store(index, value);
         if (index < Base::p.data_done || value != Base::run.epoch) return;
         if (index < Base::p.notify_done) mark(data_done, p::DeviceMemOps::now_cycle());
-        else if (index < Base::p.mte_done) mark(notify_done, p::DeviceMemOps::now_cycle());
-        else if (index >= Base::p.reduce_done && index < Base::p.errors) mark(reduce_done, p::DeviceMemOps::now_cycle());
+        else if (index < Base::p.reduce_done) mark(notify_done, p::DeviceMemOps::now_cycle());
+        else if (index < Base::p.errors) mark(reduce_done, p::DeviceMemOps::now_cycle());
     }
     __aicore__ void store(const p::RegionEntry& region, uint64_t index, uint32_t value) {
         Base::store(region, index, value);
@@ -427,27 +409,6 @@ struct Observer : c::DeviceIO<Out, RMS> {
         const bool posted = Base::notify(peer, abort);
         if (posted && !abort) p::DeviceMemOps::store64(&ready_stamps[peer].tick, now());
         return posted;
-    }
-    __aicore__ void store_ready_word(uint32_t rank, uint32_t word, uint32_t value) {
-        Base::store_ready_word(rank, word, value);
-        if (rank % senders == Base::id) p::DeviceMemOps::store64(&ready_stamps[rank].tick, now());
-    }
-    __aicore__ bool notify_mte_peer_all(uint32_t peer, uint32_t word_base = 0u) {
-        const bool posted = Base::notify_mte_peer_all(peer, word_base);
-        if (posted && word_base == 0u) p::DeviceMemOps::store64(&ready_stamps[peer].tick, now());
-        return posted;
-    }
-    __aicore__ bool post_piggyback_ready(uint32_t& cursor, uint32_t word_base = 0u) {
-        const uint32_t before = cursor;
-        const bool done = Base::post_piggyback_ready(cursor, word_base);
-        if (word_base == 0u && cursor > before) {
-            const auto tick = now();
-            for (uint32_t k = before; k < cursor; ++k) {
-                if (k != Base::run.shape.rank && !Base::is_mte_peer(k) && (k % senders == Base::id))
-                    p::DeviceMemOps::store64(&ready_stamps[k].tick, tick);
-            }
-        }
-        return done;
     }
     __aicore__ void record_commit(uint32_t before) {
         const uint32_t rows = Base::data.committed - before;

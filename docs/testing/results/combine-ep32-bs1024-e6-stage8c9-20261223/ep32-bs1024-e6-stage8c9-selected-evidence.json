@@ -3065,6 +3065,127 @@
         "build": "green-b284d66186e846aba75fa34e2d731bda",
         "run": "green-7be1f3efb17f44f8997cdff0dc0a19b4"
       }
+    },
+    "stage14d_edadd20_aiv32_auto_iu0": {
+      "commit": "edadd20fa78992f9c8ea02fde7c79dbb5a0a4a14",
+      "description": "Stage 14D (32 AIV, 8+24): single-slot p.any_error error summary + tight-poll all_data_done (16x) and S0 advance_finish (32x).",
+      "status": "PASS",
+      "aivs": 32,
+      "split": "8 Send + 24 Reduce",
+      "qp_ports": "auto",
+      "intra_urma": 0,
+      "occupancy_verified": "PASS (preflight + post-mode NPU process check + built-in 1 Hz occupancy watch across all 4 nodes passed; 0 foreign PIDs; keepalive restored to TRAIN_EXACT=8)",
+      "build_hashes": {
+        "plain": {
+          "combine.o": "b9e3cd28b2468a607d1f37f23ecb362b70eb691f2d86bfe77bc6f53ec4439822",
+          "combine_distributed_host": "844dd0405fd60e2a8230b3182d596701a6414a988e7dc7b27fd34c5e02d10d8e"
+        }
+      },
+      "plain": {
+        "samples": 20,
+        "aivs": 32,
+        "epoch_maxima_us": [
+          323.182,
+          330.895,
+          325.313,
+          325.92,
+          324.804,
+          327.422,
+          321.675,
+          323.256,
+          325.482,
+          324.032,
+          325.803,
+          326.723,
+          325.031,
+          327.944,
+          323.972,
+          326.046,
+          323.115,
+          325.495,
+          324.029,
+          326.083
+        ],
+        "min_us": 321.675,
+        "p50_us": 325.3975,
+        "mean_us": 325.3111,
+        "p95_us": 327.944,
+        "max_us": 330.895,
+        "stddev_us": 1.9822,
+        "first_us": 573.327,
+        "setup_host_us": 663.809,
+        "setup_device_us": 57.477,
+        "effective_send_bw_gbps_per_rank": 193.35,
+        "effective_send_bw_tbps_total": 6.19,
+        "delta_vs_stage14c_e4c9d9b_aiv32_p50_us": -3.3685,
+        "delta_vs_stage14b_ff6523e_aiv32_p50_us": -2.1125,
+        "speedup_vs_baseline": 2.558,
+        "reduction_vs_baseline_pct": 60.91
+      },
+      "events": {
+        "build": "green-73221fe7655848129fafc777830a825d",
+        "run": "green-3778f39f12a8467ca04f0a674fd3f661"
+      }
+    },
+    "stage14d_edadd20_aiv48_auto_iu0": {
+      "commit": "edadd20fa78992f9c8ea02fde7c79dbb5a0a4a14",
+      "description": "Stage 14D (48 AIV, 8+40): 48-AIV scaling ablation on identical 4 nodes; +1.20 us slower than 32-AIV due to HBM/L2 contention and 48-slot reduce_done fan-in, confirming 32-AIV is the hardware sweet spot.",
+      "status": "PASS",
+      "aivs": 48,
+      "split": "8 Send + 40 Reduce",
+      "qp_ports": "auto",
+      "intra_urma": 0,
+      "occupancy_verified": "PASS (preflight + post-mode NPU process check + built-in 1 Hz occupancy watch across all 4 nodes passed; 0 foreign PIDs; keepalive restored to TRAIN_EXACT=8)",
+      "build_hashes": {
+        "plain": {
+          "combine.o": "b9e3cd28b2468a607d1f37f23ecb362b70eb691f2d86bfe77bc6f53ec4439822",
+          "combine_distributed_host": "844dd0405fd60e2a8230b3182d596701a6414a988e7dc7b27fd34c5e02d10d8e"
+        }
+      },
+      "plain": {
+        "samples": 20,
+        "aivs": 48,
+        "epoch_maxima_us": [
+          326.584,
+          326.555,
+          327.604,
+          326.994,
+          327.82,
+          329.814,
+          325.15,
+          326.271,
+          328.913,
+          326.34,
+          327.664,
+          326.608,
+          328.484,
+          325.21,
+          324.93,
+          324.895,
+          326.83,
+          325.933,
+          328.632,
+          326.127
+        ],
+        "min_us": 324.895,
+        "p50_us": 326.596,
+        "mean_us": 326.8679,
+        "p95_us": 328.913,
+        "max_us": 329.814,
+        "stddev_us": 1.3479,
+        "first_us": 566.881,
+        "setup_host_us": 618.404,
+        "setup_device_us": 56.607,
+        "effective_send_bw_gbps_per_rank": 192.64,
+        "effective_send_bw_tbps_total": 6.16,
+        "delta_vs_stage14d_edadd20_aiv32_p50_us": 1.1985,
+        "speedup_vs_baseline": 2.549,
+        "reduction_vs_baseline_pct": 60.77
+      },
+      "events": {
+        "build": "green-73221fe7655848129fafc777830a825d",
+        "run": "green-3778f39f12a8467ca04f0a674fd3f661"
+      }
     }
   },
   "build_event_id": "green-686c5ce82d214c17930daf36c6c20d4c"

@@ -1950,7 +1950,7 @@
       "status": "PASS",
       "qp_ports": "auto",
       "intra_urma": 0,
-      "occupancy_verified": "PASS (iteration 1 politely skipped due to blocked_by_admin on worker-13..15; iteration 2 ran after all 16 workers verified other_cnt=0, passing built-in 1 Hz occupancy monitoring on both plain and full)",
+      "occupancy_verified": "PASS (iteration 1 politely skipped due to blocked_by_admin on 3 target nodes; iteration 2 ran after all 16 nodes verified other_cnt=0, passing built-in 1 Hz occupancy monitoring on both plain and full)",
       "build_hashes": {
         "plain": {
           "combine.o": "4309a631b79407a8f98cb832c50d0f428fed2344e503211966ae38ddbfa6d78d",
@@ -3366,6 +3366,69 @@
       "events": {
         "build": "green-64d30989571343e98947453d6c6589c5",
         "run": "green-e1fc9f701a4c4f6c9a0e8f9629de9d48"
+      }
+    },
+    "ep64_cross_chassis_f4d443c_aiv32_auto_iu0": {
+      "commit": "f4d443ca5993571bc11643138a998ad9c1e526fa",
+      "description": "Cross-chassis 32+32 EP64 standalone Combine (8 nodes, 64 ranks, 384 experts, BS=1024, TopK=6, H=5120, BF16, --aivs 32 [8 Send + 24 Reduce], --qp-ports auto [6+2], --intra-urma 0). Plain P50 274.169 us (-51.23 us faster than single-chassis EP32 325.398 us), Min 272.422 us, Stddev 1.481 us, 229.47 GB/s/rank total (200.79 GB/s/rank CLOS), 14.69 TB/s 64-rank aggregate! Only 73.35 us above raw urma_bench cross-chassis 64P (200.818 us) including init, MTE, 64-peer Ready barrier, and 32-AIV BF16 Reduce. Note: subsequent full trace attempts were cleanly aborted by 1 Hz occupancy watch due to concurrent cluster jobs prior to scheduled reclaim.",
+      "status": "PASS",
+      "topology": "Cross-chassis 32+32 EP64 (8 nodes x 8 NPUs = 64 ranks)",
+      "nnodes": 8,
+      "world_size": 64,
+      "tokens": 1024,
+      "topk": 6,
+      "local_experts": 6,
+      "hidden": 5120,
+      "aivs": 32,
+      "split": "8 Send + 24 Reduce",
+      "qp_ports": "auto",
+      "intra_urma": 0,
+      "occupancy_verified": "PASS (preflight + post-mode NPU process check + built-in 1 Hz occupancy watch across all 8 nodes / 64 ranks passed with 0 foreign PIDs)",
+      "build_hashes": {
+        "plain": {
+          "combine.o": "b9e3cd28b2468a607d1f37f23ecb362b70eb691f2d86bfe77bc6f53ec4439822",
+          "combine_distributed_host": "844dd0405fd60e2a8230b3182d596701a6414a988e7dc7b27fd34c5e02d10d8e"
+        }
+      },
+      "plain": {
+        "samples": 20,
+        "aivs": 32,
+        "min_us": 272.422,
+        "p50_us": 274.1685,
+        "mean_us": 274.43455,
+        "p95_us": 276.538,
+        "max_us": 278.0,
+        "stddev_us": 1.4808607792429322,
+        "first_us": 670.921,
+        "setup_host_us": 799.929,
+        "setup_device_us": 107.39,
+        "epoch_maxima_us": [
+          276.376,
+          273.448,
+          275.055,
+          273.422,
+          273.257,
+          273.1,
+          278.0,
+          273.399,
+          274.784,
+          273.553,
+          275.268,
+          272.865,
+          272.422,
+          276.538,
+          275.191,
+          272.729,
+          275.005,
+          274.949,
+          276.087,
+          273.243
+        ],
+        "effective_total_bw_gbps_per_rank": 229.47,
+        "effective_clos_bw_gbps_per_rank": 200.79,
+        "aggregate_64rank_tbps": 14.69,
+        "delta_vs_ep32_edadd20_us": -51.229,
+        "overhead_vs_urma_bench_ep64_us": 73.35
       }
     }
   },

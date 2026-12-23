@@ -2564,6 +2564,7 @@ Stage 7（`ccf6126`）再降 **-19.46 us（-4.90%）** 突破 380 μs：**`plain
 | **Stage 14D（32 AIV，最新最佳）** | **`edadd20`** (`8+24`) | **32/32 PASS** | **325.398 / 321.675 / 1.982** | **`-42.390`**（同 4 机较 `e4c9d9b` **`-3.368`**） | **`p.any_error` 单槽汇总 + 紧耦合 `all_data_done` / `advance_finish`**：累计加速 **2.56× / -60.91%**（单卡 **`193.35 GB/s`** / 32 卡 **`6.19 TB/s`**），P95 `327.944 us`，Min **`321.675 us`** 创全系列新纪录 |
 | Stage 14D（48 AIV 消融） | `edadd20` (`8+40`) | 32/32 PASS | 326.596 / 324.895 / 1.348 | `-41.191`（较同版 32 AIV `+1.199`） | 8 Send + 40 Reduce 反慢于 32-AIV（Mean `326.87` vs `325.31 us`），与五池 48C 实测互相印证 32-AIV 为硬件甜点 |
 | Stage 14E-VF（32 AIV 负消融） | `ee21c2f` (`8+24`) | 32/32 PASS | 327.370 / 323.577 / 2.301 | `-40.418`（较 `edadd20` **`+1.972`**） | 融合 1-warp 串行 6× `asc_ldcg` 取代 96 线程并行 `vf_load_block_descs` 使 `full` `db_span` 涨 `+3.68 us`（`42.58→46.26 us`）、`entry_to_first_db` 涨 `+0.39 us`（`16.01→16.40 us`），两端一致放弃、保留 `edadd20` / `f4d443c` |
+| **跨柜 32+32 EP64（32 AIV 黄金版）** | **`f4d443c`** (`8+24`, 64P) | **64/64 PASS** | **274.169 / 272.422 / 1.481** | 较单柜 32P 还快 **`-51.229`** | 跨柜 32+32（384 专家）受益于双框 CLOS 带宽（单卡总 **`229.47 GB/s`** / CLOS `200.79 GB/s` / 64 卡聚合 **`14.69 TB/s`**），相对裸 `urma_bench` 跨柜 64P (`200.82 us`) 端到端仅多 `73.35 us`（含 init/MTE/64 卡 Ready/32-AIV Reduce） |
 
 详见 [Stage 8C / Stage 9A/9B `plain` 二分报告](../../testing/results/combine-ep32-bs1024-e6-stage8c9-20261223/ep32-bs1024-e6-stage8c9-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-stage8c9-20261223/ep32-bs1024-e6-stage8c9-selected-evidence.json)。
 

@@ -4724,7 +4724,20 @@ struct DeviceIO {
             return true;
         };
 
-        auto submit_sq_experts = [&](uint32_t sq_slot, uint32_t ph, uint32_t e_begin, uint32_t e_end) __aicore__ -> bool {
+        auto ensure_all_sqs_signaled = [&]() __aicore__ -> bool {
+            for (uint32_t s = 0u; s < sq_count; ++s) {
+                if (data_qs[s].has_unsignaled()) {
+                    if (!wait_sq_room(data_qs[s], 2u, 1u)) return false;
+                    const uint32_t bidx = wqe_buf_idx;
+                    wqe_buf_idx = (bidx + 1u) % kNumFastWqeBufs;
+                    data_qs[s].flush_cqe_nop(ub_at<uint8_t>(kUbFastWqeScratchOff + bidx * kFastWqeBufBytes), bidx);
+                }
+            }
+            return true;
+        };
+
+        auto submit_sq_experts = [&](uint32_t sq_slot, uint32_t ph, uint32_t e_begin, uint32_t e_end,
+                                     bool emit_final_cqe) __aicore__ -> bool {
             if (sq_slot >= sq_count) return true;
             DispatchQueue& q = data_qs[sq_slot];
             auto* ub_cache = static_peer_cache_ok
@@ -4749,6 +4762,7 @@ struct DeviceIO {
 
                 // Ensure immutable ready_val slots never alias live WQEs on any SQ of this TX worker.
                 if (ready_seq + kFastWqeMaxRanges > kSplit32MaxReadyValsPerWorker) {
+                    if (!ensure_all_sqs_signaled()) return false;
                     while (!all_send_queues_drained()) {
                         if (transport_error() != 0u) {
                             err_code = ErrorCode::kTransportFailure;
@@ -4871,30 +4885,31 @@ struct DeviceIO {
                 }
 
                 if (nr == 0u) break;
-                // Patch Doorbell-tail Ready BBs (strict UB/URMA RO -> SO -> RO, no unused FENCE / double SO):
-                //   - Data/SF/Meta WQEs carry 0x01 (RO): parallel on wire, strictly ordered before SO.
-                //   - nr == 1 (with data): Ready[0] = 0x22 (SO | COMPLETION).
-                //   - nr >  1 (with data): Ready[0] = 0x02 (SO), Ready[1..nr-2] = 0x01 (RO, cannot bypass SO),
-                //                          Ready[nr-1] = 0x21 (RO | COMPLETION, avoids second SO RTT).
-                //   - empty-only Doorbell (total_rows_db == 0): Ready[0..nr-2] = 0x01 (RO),
-                //                          Ready[nr-1] = 0x21 (RO | COMPLETION) if nr > 1 else 0x20 (COMPLETION).
-                for (uint32_t k = 0u; k < nr; ++k) {
-                    ub_ranges[k].ready_bb = dm_bbs + k;
-                    ub_ranges[k].ready_flags = DispatchQueue::kRelaxOrderFlags;
-                }
-                if (total_rows_db > 0u) {
-                    if (nr == 1u) {
-                        ub_ranges[0].ready_flags = DispatchQueue::kStrongCompletionFlags;
-                    } else {
-                        ub_ranges[0].ready_flags = DispatchQueue::kStrongOrderFlags;
-                        ub_ranges[nr - 1u].ready_flags = DispatchQueue::kRelaxCompletionFlags;
+                // Advance past any trailing empty expert spans so we know accurately if this is the final Doorbell.
+                while (cur_e < e_end &&
+                       cur_b >= ub_span[((ph * kSplit32MaxSqsPerTx + sq_slot) * L + cur_e) * 2u + 1u]) {
+                    ++cur_e;
+                    if (cur_e < e_end) {
+                        cur_b = ub_span[((ph * kSplit32MaxSqsPerTx + sq_slot) * L + cur_e) * 2u + 0u];
+                        cur_row = 0u;
                     }
-                } else {
-                    ub_ranges[nr - 1u].ready_flags = (nr > 1u)
-                        ? DispatchQueue::kRelaxCompletionFlags
-                        : DispatchQueue::kCompletionFlags;
                 }
                 const uint32_t bb_cur = dm_bbs + nr;
+                const uint32_t rem_sq_bbs = (free_bb > bb_cur) ? (free_bb - bb_cur) : 0u;
+                // Only request a CQE on the final Doorbell of an SQ drain boundary or when SQ is >50% full!
+                // Intermediate Doorbells use pure RO(0x01) -> SO(0x02) -> RO(0x01) with zero CQE overhead.
+                const bool emit_cqe = (emit_final_cqe && (cur_e >= e_end)) ||
+                                      (rem_sq_bbs <= (q.sq_depth() >> 1u));
+                for (uint32_t k = 0u; k < nr; ++k) {
+                    ub_ranges[k].ready_bb = dm_bbs + k;
+                    ub_ranges[k].ready_flags = DispatchQueue::kRelaxOrderFlags;  // 0x01 (RO)
+                }
+                if (total_rows_db > 0u) {
+                    ub_ranges[0].ready_flags = DispatchQueue::kStrongOrderFlags;  // 0x02 (SO)
+                }
+                if (emit_cqe) {
+                    ub_ranges[nr - 1u].ready_flags |= DispatchQueue::kCompletionFlags;  // 0x22 (nr=1) / 0x21 (nr>1)
+                }
 
                 const uint32_t buf_idx = wqe_buf_idx;
                 wqe_buf_idx = (buf_idx + 1u) % kNumFastWqeBufs;
@@ -4913,7 +4928,7 @@ struct DeviceIO {
                     run.input_x, run.input_x_sf, meta_src_base,
                     jobs, q.head, q.sq_depth(), q.local_token_hi);
                 pipe_fence<PIPE_V, PIPE_MTE3>(DispatchQueue::kEvFastWqeBase + buf_idx);
-                q.flush_fast_wqe_bbs(ub_at<uint8_t>(scratch_off), buf_idx, bb_cur, 1u);
+                q.flush_fast_wqe_bbs(ub_at<uint8_t>(scratch_off), buf_idx, bb_cur, emit_cqe ? 1u : 0u);
                 q.commit_fast_wqes(buf_idx);
                 if constexpr (kEnableTrace) {
                     const uint64_t issued = trace.now();
@@ -4943,6 +4958,13 @@ struct DeviceIO {
             return false;
         };
 
+        auto sq_has_phase1 = [&](uint32_t sq) __aicore__ -> bool {
+            if (mode == SendOrderMode::kFlat) return false;
+            if (local_id >= 8u && sq == 1u) return false;  // FullMesh has Phase 0 only
+            return ub_span[((1u * kSplit32MaxSqsPerTx + sq) * L + (L - 1u)) * 2u + 1u] >
+                   ub_span[((1u * kSplit32MaxSqsPerTx + sq) * L + 0u) * 2u + 0u];
+        };
+
         auto run_phase0_wave = [&](uint32_t ee, bool force_flush) __aicore__ -> bool {
             const uint32_t order[2] = {sq_first, sq_second};
             for (uint32_t k = 0u; k < sq_count; ++k) {
@@ -4950,7 +4972,8 @@ struct DeviceIO {
                 const uint32_t eb = next_e[sq];
                 if (eb >= ee) continue;
                 if (!force_flush && eb > 0u && !sq_has_data(sq, eb, ee)) continue;
-                if (!submit_sq_experts(sq, 0u, eb, ee)) return false;
+                const bool need_p0_cqe = (ee >= L) && (is_rank_cq_sync_enabled(run) || !sq_has_phase1(sq));
+                if (!submit_sq_experts(sq, 0u, eb, ee, need_p0_cqe)) return false;
                 next_e[sq] = ee;
             }
             return true;
@@ -4965,6 +4988,7 @@ struct DeviceIO {
         // Phase 0 -> Phase 1 transition (rank_cq enabled by default; disable via kFlagDisableRankCqSync).
         if (mode != SendOrderMode::kFlat) {
             if (is_rank_cq_sync_enabled(run)) {
+                if (!ensure_all_sqs_signaled()) return false;
                 uint32_t iters = 0u;
                 for (;;) {
                     bool drained = true;
@@ -4998,10 +5022,13 @@ struct DeviceIO {
                 DeviceMemOps::barrier_ddr();
             }
 
-            // Phase 1: send remaining CLOS peers (e0..L-1 merged 1 Doorbell per SQ, per-expert Ready).
-            if (!submit_sq_experts(0u, 1u, 0u, L)) return false;
-            if (sq_count > 1u && local_id < 8u && !submit_sq_experts(1u, 1u, 0u, L)) return false;
+            // Phase 1: send remaining CLOS peers (e0..L-1 merged 1 Doorbell per SQ, final CQE on last Doorbell).
+            if (!submit_sq_experts(0u, 1u, 0u, L, true)) return false;
+            if (sq_count > 1u && local_id < 8u && !submit_sq_experts(1u, 1u, 0u, L, true)) return false;
         }
+
+        // Guarantee every SQ with in-flight WQEs has a final CQE before draining.
+        if (!ensure_all_sqs_signaled()) return false;
 
         // Stage 4: Drain all SQs cleanly while actively helping RX copy Phase-1 burst chunks
         // (all 16 TX cores join the helper pool on ring ids [num_rx_helpers .. num_rx_helpers+15]

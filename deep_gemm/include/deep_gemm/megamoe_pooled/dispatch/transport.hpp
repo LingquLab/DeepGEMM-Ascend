@@ -992,7 +992,7 @@ struct DispatchQueue {
     uint64_t local_token_hi = 0u;
     uint64_t sq_buf_addr = 0u, sq_head_addr = 0u, sq_wqe_cnt_addr = 0u;
     bool has_fast_cache = false;
-    uint32_t head = 0u, committed = 0u, tail = 0u, cq_tail = 0u, posted_cq = 0u, staged = 0u;
+    uint32_t head = 0u, committed = 0u, tail = 0u, cq_tail = 0u, posted_cq = 0u, staged = 0u, last_cqe_head = 0u;
     uint32_t error = 0u, qp = 0u, domain = 0u, device = 0u, physical_sq = 0u, physical_cq = 0u;
 
     __aicore__ DispatchQueue() = default;
@@ -1075,7 +1075,7 @@ struct DispatchQueue {
                         has_fast_cache = true;
                     }
                     TileXR::UDMADeviceQueueState mem;
-                    head = committed = mem.Load(f_shead);
+                    head = committed = last_cqe_head = mem.Load(f_shead);
                     tail = mem.Load(f_stail);
                     cq_tail = posted_cq = mem.Load(f_ctail);
                     if (head != tail) { error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false; }
@@ -1107,7 +1107,7 @@ struct DispatchQueue {
         sq_head_addr = sq->headAddr;
         sq_wqe_cnt_addr = sq->wqeCntAddr;
         TileXR::UDMADeviceQueueState mem;
-        head = committed = mem.Load(sq_head_addr);
+        head = committed = last_cqe_head = mem.Load(sq_head_addr);
         tail = mem.Load(sq->tailAddr);
         cq_tail = posted_cq = mem.Load(cq->tailAddr);
         if (head != tail) { error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false; }
@@ -1159,6 +1159,23 @@ struct DispatchQueue {
         notify<PIPE_MTE3, PIPE_S>(ev_done);
         head += bb_count;
         posted_cq += new_completions;
+        if (new_completions > 0u) last_cqe_head = head;
+    }
+
+    __aicore__ bool has_unsignaled() const { return sq != nullptr && head != last_cqe_head; }
+
+    __aicore__ void flush_cqe_nop(__ubuf__ uint8_t* nop_scratch, uint32_t buf_idx) {
+        if (error != 0u || sq == nullptr || head == last_cqe_head) return;
+        TileXR::UDMAClearWqeScratch(nop_scratch, kWqeBytes);
+        auto* sqe = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(nop_scratch);
+        sqe->sqeBbIdx = head & (TileXR::TILEXR_UDMA_SQ_BB_COUNT - 1u);
+        sqe->opcode = 0x11u;  // UDMA_OPCODE_NOP
+        sqe->flag = TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION | 0x0du;  // hardware-validated fencing NOP CQE
+        sqe->owner = ((head & TileXR::TILEXR_UDMA_SQ_BB_COUNT) == 0u) ? 1u : 0u;
+        asc_sync_data_barrier(DSB_UB);
+        pipe_fence<PIPE_S, PIPE_MTE3>(5u);
+        flush_fast_wqe_bbs(nop_scratch, buf_idx, 1u, 1u);
+        commit_fast_wqes(buf_idx);
     }
 
     // Only one reservation per AIV is outstanding. Retire it before reusing any
@@ -1214,6 +1231,7 @@ struct DispatchQueue {
         mem.Store(sq->wqeCntAddr, ++posted_cq);
         TileXR::UDMARingDoorbell(head, sq);
         committed = head;
+        last_cqe_head = head;
         staged = 0u;
     }
 
@@ -1302,6 +1320,8 @@ struct DispatchQueue {
         return false;
     }
     __aicore__ void flush() {}
+    __aicore__ bool has_unsignaled() const { return false; }
+    __aicore__ void flush_cqe_nop(__ubuf__ uint8_t*, uint32_t) {}
     __aicore__ void poll() {}
     __aicore__ bool drained() const { return error == 0u; }
 };

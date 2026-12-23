@@ -289,19 +289,10 @@ struct DeviceIO {
         return peer == run.shape.rank || (peers && is_mte(peers[peer].backend));
     }
     __aicore__ bool poll_all_ready_fast(bool& ready_out) const {
-        // Keep scalar per-peer Ready polling under full/D7 traces so exact
-        // per-peer observed_ready(k) timestamps remain intact; enable under
-        // plain, light, and 5-pool profiled builds.
-#if !defined(DEEP_GEMM_COMBINE_TRACE) || (defined(DEEP_GEMM_COMBINE_TRACE_LIGHT) && !defined(DEEP_GEMM_COMBINE_D7))
+        // Keep scalar per-peer Ready polling under DEEP_GEMM_COMBINE_TRACE so
+        // full/D7 traces record exact per-peer observed_ready(k) timestamps.
+#ifndef DEEP_GEMM_COMBINE_TRACE
         if (async_mte && mte_ops.ub.simt) {
-            // RankReady[self_rank] is only written after this rank's own
-            // all_data_done (~8-10 us before cluster all_ready). Gate the
-            // 32-rank uncached scan on this single word to avoid HBM/DDR
-            // polling storms with 0 us wake-up penalty.
-            if (load_relaxed(run.regions.c_return_ctrl, run.shape.rank) != run.epoch) {
-                ready_out = false;
-                return true;
-            }
             auto* out = reinterpret_cast<__ubuf__ uint32_t*>(uintptr_t{kSimtReadyResultOffset});
             auto* base = signal_ptr(run.workspace_base, run.regions.c_return_ctrl, 0u);
             asc_vf_call<vf_poll_all_ready>(cce::dim3(32u),
@@ -315,9 +306,6 @@ struct DeviceIO {
 #endif
         ready_out = false;
         return false;
-    }
-    __aicore__ void idle_backoff(uint32_t cycles) const {
-        if (cycles) DeviceMemOps::backoff(cycles);
     }
     __aicore__ void flush_ready() { data.flush(); }
     __aicore__ uint32_t service() {

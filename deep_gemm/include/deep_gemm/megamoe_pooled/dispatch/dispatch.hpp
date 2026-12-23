@@ -302,153 +302,6 @@ void vf_split32_tx_init_map(
     }
 }
 
-// 512-thread SIMT VF: 16-way token-slice scatter (each TX core scans ONLY its 1/16 slice = 3 KiB!)
-// then writes a 32-byte-isolated 64-bit {cnt, epoch} flag across 512 B stride to all 16 TX flag blocks!
-template <uint32_t TopK>
-__simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtMetaThreads)
-void vf_split32_tx_slice_scatter(
-    __ubuf__ const uint64_t* ub_idx,
-    __ubuf__ const uint16_t* ub_global_map,
-    __ubuf__ uint32_t* ub_slice_cnt,
-    __ubuf__ uint32_t* ub_err,
-    __gm__ Split32SliceEntry* tx_slice_routes,
-    __gm__ uint64_t* tx_sync_flags,
-    uint32_t li_begin,
-    uint32_t li_count,
-    uint32_t runtime_p,
-    uint32_t E,
-    uint32_t src_w,
-    uint32_t epoch
-) {
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    if (tid < kSplit32TxWorkers) ub_slice_cnt[tid] = 0u;
-    if (tid < 8u) ub_err[tid] = 0u;
-    asc_syncthreads();
-
-    const uint32_t P = TopK ? TopK : runtime_p;
-    for (uint32_t k = tid; k < li_count; k += kDispatchSimtMetaThreads) {
-        const uint64_t e = ub_idx[k];
-        if (e == ~uint64_t{0}) continue;
-        const uint32_t li = li_begin + k;
-        if (e >= E) {
-            if (asc_atomic_add(ub_err, 1u) == 0u) {
-                ub_err[1] = static_cast<uint32_t>(ErrorCode::kInvalidParamOrRoute);
-                ub_err[2] = li;
-                ub_err[3] = E;
-                ub_err[4] = static_cast<uint32_t>(e);
-            }
-            continue;
-        }
-        const uint16_t packed = ub_global_map[e];
-        if (packed == uint16_t{0xffffu}) continue;
-        const uint32_t dst_w = static_cast<uint32_t>(packed >> 8u);
-        const uint32_t dst_b = static_cast<uint32_t>(packed & 0xffu);
-        const uint32_t pos = asc_atomic_add(ub_slice_cnt + dst_w, 1u);
-        const uint32_t t = li / P;
-        const uint64_t slot_idx =
-            (static_cast<uint64_t>(dst_w) * kSplit32TxWorkers + src_w) * kSplit32SliceMaxEntries + pos;
-        const uint64_t val64 =
-            static_cast<uint64_t>(li) | (static_cast<uint64_t>((dst_b << 24u) | t) << 32u);
-        asc_stcg(reinterpret_cast<__gm__ uint64_t*>(tx_slice_routes + slot_idx), val64);
-    }
-    asc_threadfence();
-    asc_syncthreads();
-
-    // Write 64-bit {cnt, epoch} flag into every dst_w's 512 B flag block at this core's 32 B slot!
-    if (tid < kSplit32TxWorkers) {
-        constexpr uint32_t kBlockU64 = kSplit32FlagBlockBytes / static_cast<uint32_t>(sizeof(uint64_t));
-        constexpr uint32_t kSlotU64 = kSplit32FlagSlotBytes / static_cast<uint32_t>(sizeof(uint64_t));
-        const uint32_t dst_w = tid;
-        const uint64_t flag_val =
-            (static_cast<uint64_t>(ub_slice_cnt[dst_w]) << 32u) | static_cast<uint64_t>(epoch);
-        asc_stcg(tx_sync_flags + static_cast<uint64_t>(dst_w) * kBlockU64 + src_w * kSlotU64, flag_val);
-    }
-    asc_threadfence();
-}
-
-// 512-thread SIMT VF: poll this core's own 512 B flag block (16 lanes x 32 B stride, reduce_sum == 16),
-// then 16 warps gather all 16 source slices (~24 entries/warp) directly into UB ub_routes!
-template <int = 0>
-__simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtMetaThreads)
-void vf_split32_tx_flag_wait_and_gather(
-    __gm__ uint64_t* my_flag_block,
-    __gm__ Split32SliceEntry* my_slice_base,
-    __ubuf__ const Split32BucketInfo* ub_bucket_info,
-    __ubuf__ uint32_t* ub_recv_cnt,
-    __ubuf__ UbRouteEntry* ub_routes,
-    __ubuf__ uint32_t* ub_bucket_cnt,
-    __ubuf__ uint32_t* ub_err,
-    __gm__ SrcRouteEntry* src_routes,
-    __gm__ const uint32_t* topk_weights,
-    uint32_t epoch,
-    uint32_t L,
-    uint32_t cap_per_exp
-) {
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t warp = tid >> 5u;
-    const uint32_t lane = tid & 31u;
-    constexpr uint32_t kSlotU64 = kSplit32FlagSlotBytes / static_cast<uint32_t>(sizeof(uint64_t));
-
-    if (warp == 1u && lane < kSplit32MaxBuckets) {
-        ub_bucket_cnt[lane] = 0u;
-    } else if (warp == 2u && lane < kSplit32MaxBuckets - kSimtWarpSize) {
-        ub_bucket_cnt[kSimtWarpSize + lane] = 0u;
-    }
-    if (warp == 0u) {
-        uint64_t flag_val = 0ull;
-        uint32_t done = 0u;
-        for (;;) {
-            if (lane < kSplit32TxWorkers && done == 0u) {
-                flag_val = asc_ldcg(my_flag_block + lane * kSlotU64);
-                if (static_cast<uint32_t>(flag_val) == epoch) {
-                    done = 1u;
-                }
-            }
-            if (asc_reduce_add(done) == kSplit32TxWorkers) break;
-        }
-        if (lane < kSplit32TxWorkers) {
-            ub_recv_cnt[lane] = static_cast<uint32_t>(flag_val >> 32u);
-        }
-    }
-    asc_syncthreads();
-
-    // 16 warps in parallel: warp src_w gathers slice [src_w] (~24 entries = 1 iteration/warp!).
-    const uint32_t cnt = ub_recv_cnt[warp];
-    auto* slice = reinterpret_cast<__gm__ uint64_t*>(
-        my_slice_base + static_cast<uint64_t>(warp) * kSplit32SliceMaxEntries);
-    for (uint32_t i = lane; i < cnt; i += kSimtWarpSize) {
-        const uint64_t raw = asc_ldcg(slice + i);
-        const uint32_t li = static_cast<uint32_t>(raw);
-        const uint32_t bt = static_cast<uint32_t>(raw >> 32u);
-        const uint32_t bucket = bt >> 24u;
-        const uint32_t t = bt & 0x00ffffffu;
-        const uint32_t slot = asc_atomic_add(ub_bucket_cnt + bucket, 1u);
-        if (slot >= cap_per_exp) {
-            if (asc_atomic_add(ub_err, 1u) == 0u) {
-                const auto& bi = ub_bucket_info[bucket];
-                ub_err[1] = static_cast<uint32_t>(ErrorCode::kInsufficientCapacity);
-                ub_err[2] = bi.peer * L + bi.e_local;
-                ub_err[3] = cap_per_exp;
-                ub_err[4] = slot + 1u;
-            }
-            continue;
-        }
-        if (slot < kSplit32UbRouteCap) {
-            auto* uent = ub_routes + bucket * kSplit32UbRouteCap + slot;
-            uent->wire_meta = static_cast<uint64_t>(li);
-            uent->token = t;
-        } else {
-            const auto& bi = ub_bucket_info[bucket];
-            const uint32_t e = bi.peer * L + bi.e_local;
-            auto* entry = src_routes + static_cast<uint64_t>(e) * cap_per_exp + slot;
-            asc_stcg(&entry->token_topk_idx, li);
-            const uint32_t alpha = (topk_weights != nullptr) ? topk_weights[li] : 0u;
-            const uint64_t hi_pair = (static_cast<uint64_t>(t) << 32u) | static_cast<uint64_t>(alpha);
-            asc_stcg(reinterpret_cast<__gm__ uint64_t*>(&entry->alpha_bits), hi_pair);
-        }
-    }
-}
-
 // 512-thread pure-UB SIMT VF: scans single-shot MTE2-loaded topk_idx from UB (0 GM loads on
 // 93.75% misses; cached topk_weights read only on the 6.25% hits!).
 template <uint32_t TopK, bool ZeroCounters = false>
@@ -4584,10 +4437,9 @@ struct DeviceIO {
         const uint32_t cap_per_exp = l.src_slot_cap;
 
         // Pipeline Stage 0+1 across all 3 engines simultaneously at t=0:
-        //   - Fast 16-way slice path (when T*P/16 <= 384, e.g. T<=1024, P=6):
-        //     each TX core DMAs ONLY 3 KiB of topk_idx (16x less L2 traffic!) + 2.6 KiB static table
-        //     + 2.1 KiB global map, scatters into disjoint slices, writes 32B-isolated 64-bit flags
-        //     across 512 B blocks, waits via warp reduce_sum == 16, and gathers ~24 entries/warp!
+        //   - PIPE_MTE2: 2.6 KiB host-precomputed static route table + single-shot 48 KiB topk_idx
+        //   - PIPE_S:    ctrl_scalars reset + O(1) compact SQ bind (zero pointer chasing!)
+        //   - PIPE_V:    SINGLE 512-thread pure-UB route scan (skips init_map VF when static table hits!)
         const uint64_t t_scan = trace.now();
         auto* gm_static = region_ptr<uint8_t>(
             run.workspace_base, run.regions.d_send_staging,
@@ -4595,43 +4447,18 @@ struct DeviceIO {
         copy_gm_to_ub(ub_base + kUbS32StaticTableOff, gm_static, 1u,
                       static_cast<uint32_t>(sizeof(Split32TxStaticTable)),
                       static_cast<uint32_t>(sizeof(Split32TxStaticTable)));
+        notify<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{1u});
 
-        const uint32_t slice_t0 = static_cast<uint32_t>(static_cast<uint64_t>(run.shape.num_tokens) * local_id / kSplit32TxWorkers);
-        const uint32_t slice_t1 = static_cast<uint32_t>(static_cast<uint64_t>(run.shape.num_tokens) * (local_id + 1u) / kSplit32TxWorkers);
-        const uint32_t slice_li = (slice_t1 - slice_t0) * P;
-        const bool can_slice = (slice_li <= kSplit32SliceMaxEntries);
-
-        constexpr uint32_t kUbS32SliceIdxOff = kUbS32TopkBufOff;
-        constexpr uint32_t kUbS32GlobalMapOff = kUbS32SliceIdxOff + kSplit32SliceMaxEntries * sizeof(uint64_t);
-        constexpr uint32_t kUbS32SliceCntOff = kUbS32GlobalMapOff + sizeof(Split32GlobalRouteMap);
         constexpr uint32_t kMaxChunkLi =
             static_cast<uint32_t>((2u * (kRouteTileBytes + kRouteWgtTileBytes)) / sizeof(uint64_t));
         const uint32_t total_li = run.shape.num_tokens * P;
         const uint32_t first_chunk_li = (total_li < kMaxChunkLi) ? total_li : kMaxChunkLi;
-
-        if (can_slice) {
-            auto* gm_gmap = region_ptr<uint8_t>(
-                run.workspace_base, run.regions.d_send_staging, l.static_global_map_off);
-            copy_gm_to_ub(ub_base + kUbS32GlobalMapOff, gm_gmap, 1u,
-                          static_cast<uint32_t>(sizeof(Split32GlobalRouteMap)),
-                          static_cast<uint32_t>(sizeof(Split32GlobalRouteMap)));
-            if (slice_li > 0u) {
-                copy_gm_to_ub(ub_base + kUbS32SliceIdxOff,
-                              reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.topk_idx)) +
-                                  static_cast<uint64_t>(slice_t0) * P * sizeof(uint64_t),
-                              1u, slice_li * static_cast<uint32_t>(sizeof(uint64_t)),
-                              slice_li * static_cast<uint32_t>(sizeof(uint64_t)));
-            }
-            notify<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{1u});
-        } else {
-            notify<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{1u});
-            if (first_chunk_li > 0u) {
-                copy_gm_to_ub(ub_base + kUbS32TopkBufOff,
-                              reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.topk_idx)),
-                              1u, first_chunk_li * static_cast<uint32_t>(sizeof(uint64_t)),
-                              first_chunk_li * static_cast<uint32_t>(sizeof(uint64_t)));
-                notify<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{0u});
-            }
+        if (first_chunk_li > 0u) {
+            copy_gm_to_ub(ub_base + kUbS32TopkBufOff,
+                          reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.topk_idx)),
+                          1u, first_chunk_li * static_cast<uint32_t>(sizeof(uint64_t)),
+                          first_chunk_li * static_cast<uint32_t>(sizeof(uint64_t)));
+            notify<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{0u});
         }
 
         clear_worker_error(l, local_id);
@@ -4661,7 +4488,7 @@ struct DeviceIO {
         }
         num_data_qs = sq_count;
 
-        // Overlap MTE2 peer_cache prefetch (disjoint UB region) behind slice scatter/gather!
+        // Overlap MTE2 peer_cache prefetch (disjoint UB region) behind pure-UB scan VF!
         // On FullMesh SQ (w=8..14, s=1), load ONLY the single 64 B fm_peer entry instead of 4 KiB!
         auto* ub_cache_base = ub_at<DispatchTileXRPeerCacheEntry>(kUbS32PeerCacheOff);
         for (uint32_t s = 0u; s < sq_count; ++s) {
@@ -4679,91 +4506,27 @@ struct DeviceIO {
             }
         }
 
-        // Check host-precomputed static table (+ global map when slice mode is active).
+        // Check host-precomputed static table (already landed in UB during SQ bind!).
         wait<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{1u});
         auto* ub_st = ub_at<const Split32TxStaticTable>(kUbS32StaticTableOff);
         const bool static_ok = (ub_st->magic == kSplit32StaticTableMagic &&
                                 ub_st->mode == static_cast<uint32_t>(mode) &&
                                 ub_st->num_ranks == R && ub_st->local_experts == L &&
                                 ub_st->self_rank == r && ub_st->worker_id == local_id);
-        auto* ub_gm = ub_at<const Split32GlobalRouteMap>(kUbS32GlobalMapOff);
-        const bool slice_ok = can_slice && static_ok &&
-                              (ub_gm->magic == kSplit32GlobalMapMagic &&
-                               ub_gm->mode == static_cast<uint32_t>(mode) &&
-                               ub_gm->num_ranks == R && ub_gm->local_experts == L &&
-                               ub_gm->self_rank == r);
-
-        if (slice_ok) {
-            auto* slice_routes_gm = region_ptr<Split32SliceEntry>(
-                run.workspace_base, run.regions.d_send_staging, l.tx_slice_routes_off);
-            auto* sync_flags_gm = region_ptr<uint64_t>(
-                run.workspace_base, run.regions.d_send_staging, l.tx_sync_flags_off);
-            auto* ub_scnt = ub_at<uint32_t>(kUbS32SliceCntOff);
-            auto* src_routes_ptr = region_ptr<SrcRouteEntry>(
-                run.workspace_base, run.regions.d_send_staging, l.src_expert_routes_off);
-            auto* weights_gm = (run.topk_weights != 0u)
-                ? reinterpret_cast<__gm__ const uint32_t*>(static_cast<uintptr_t>(run.topk_weights))
-                : nullptr;
-            pipe_fence<PIPE_S, PIPE_V>(5u);
-            switch (P) {
-                case 6u:
-                    asc_vf_call<vf_split32_tx_slice_scatter<6u>>(
-                        dim3(kDispatchSimtMetaThreads, 1, 1),
-                        ub_at<const uint64_t>(kUbS32SliceIdxOff), ub_gm->map,
-                        ub_scnt, ub_at<uint32_t>(kUbS32ErrOff),
-                        slice_routes_gm, sync_flags_gm,
-                        slice_t0 * P, slice_li, P, run.shape.num_experts, local_id, run.epoch);
-                    break;
-                case 8u:
-                    asc_vf_call<vf_split32_tx_slice_scatter<8u>>(
-                        dim3(kDispatchSimtMetaThreads, 1, 1),
-                        ub_at<const uint64_t>(kUbS32SliceIdxOff), ub_gm->map,
-                        ub_scnt, ub_at<uint32_t>(kUbS32ErrOff),
-                        slice_routes_gm, sync_flags_gm,
-                        slice_t0 * P, slice_li, P, run.shape.num_experts, local_id, run.epoch);
-                    break;
-                default:
-                    asc_vf_call<vf_split32_tx_slice_scatter<0u>>(
-                        dim3(kDispatchSimtMetaThreads, 1, 1),
-                        ub_at<const uint64_t>(kUbS32SliceIdxOff), ub_gm->map,
-                        ub_scnt, ub_at<uint32_t>(kUbS32ErrOff),
-                        slice_routes_gm, sync_flags_gm,
-                        slice_t0 * P, slice_li, P, run.shape.num_experts, local_id, run.epoch);
-                    break;
-            }
-            constexpr uint32_t kFlagBlockU64 = kSplit32FlagBlockBytes / static_cast<uint32_t>(sizeof(uint64_t));
-            asc_vf_call<vf_split32_tx_flag_wait_and_gather<>>(
+        if (!static_ok) {
+            asc_vf_call<vf_split32_tx_init_map<>>(
                 dim3(kDispatchSimtMetaThreads, 1, 1),
-                sync_flags_gm + static_cast<uint64_t>(local_id) * kFlagBlockU64,
-                slice_routes_gm + static_cast<uint64_t>(local_id) * kSplit32TxWorkers * kSplit32SliceMaxEntries,
-                ub_at<const Split32BucketInfo>(kUbS32BucketInfoOff),
-                ub_scnt + kSplit32TxWorkers,
-                ub_at<UbRouteEntry>(kUbS32RoutesOff),
-                ub_at<uint32_t>(kUbS32BucketCntOff),
+                ub_at<uint8_t>(kUbS32OwnMapOff), ub_at<uint32_t>(kUbS32BucketCntOff),
+                ub_at<Split32BucketInfo>(kUbS32BucketInfoOff), ub_at<uint32_t>(kUbS32GroupSpanOff),
                 ub_at<uint32_t>(kUbS32ErrOff),
-                src_routes_ptr, weights_gm, run.epoch, L, cap_per_exp);
-        } else {
-            if (can_slice && first_chunk_li > 0u) {
-                copy_gm_to_ub(ub_base + kUbS32TopkBufOff,
-                              reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.topk_idx)),
-                              1u, first_chunk_li * static_cast<uint32_t>(sizeof(uint64_t)),
-                              first_chunk_li * static_cast<uint32_t>(sizeof(uint64_t)));
-                notify<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{0u});
-            }
-            if (!static_ok) {
-                asc_vf_call<vf_split32_tx_init_map<>>(
-                    dim3(kDispatchSimtMetaThreads, 1, 1),
-                    ub_at<uint8_t>(kUbS32OwnMapOff), ub_at<uint32_t>(kUbS32BucketCntOff),
-                    ub_at<Split32BucketInfo>(kUbS32BucketInfoOff), ub_at<uint32_t>(kUbS32GroupSpanOff),
-                    ub_at<uint32_t>(kUbS32ErrOff),
-                    static_cast<uint32_t>(mode), R, L, r, local_id);
-            }
-            switch (P) {
-                case 6u: split32_tx_scan_ub<6u>(l, first_chunk_li, static_ok); break;
-                case 8u: split32_tx_scan_ub<8u>(l, first_chunk_li, static_ok); break;
-                case 32u: split32_tx_scan_ub<32u>(l, first_chunk_li, static_ok); break;
-                default: split32_tx_scan_ub<0u>(l, first_chunk_li, static_ok); break;
-            }
+                static_cast<uint32_t>(mode), R, L, r, local_id);
+        }
+
+        switch (P) {
+            case 6u: split32_tx_scan_ub<6u>(l, first_chunk_li, static_ok); break;
+            case 8u: split32_tx_scan_ub<8u>(l, first_chunk_li, static_ok); break;
+            case 32u: split32_tx_scan_ub<32u>(l, first_chunk_li, static_ok); break;
+            default: split32_tx_scan_ub<0u>(l, first_chunk_li, static_ok); break;
         }
 
         pipe_fence<PIPE_V, PIPE_S>(5u);

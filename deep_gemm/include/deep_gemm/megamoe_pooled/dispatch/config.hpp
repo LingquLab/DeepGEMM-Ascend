@@ -327,28 +327,6 @@ struct alignas(16) Split32BucketInfo {
 static_assert(sizeof(Split32BucketInfo) == 16u);
 
 inline constexpr uint32_t kSplit32StaticTableMagic = 0x53333254u;  // "S32T"
-inline constexpr uint32_t kSplit32GlobalMapMagic = 0x53333247u;    // "S32G"
-inline constexpr uint32_t kSplit32FlagBlockBytes = 512u;           // 16 TX workers x 32 B per flag slot
-inline constexpr uint32_t kSplit32FlagSlotBytes = 32u;
-inline constexpr uint32_t kSplit32SliceMaxEntries = 384u;          // >= 64 tokens * 6 topk (overflow-proof @ T<=1024)
-
-struct alignas(8) Split32SliceEntry {
-    uint32_t li;        // token * P + p
-    uint32_t bucket_t;  // (dst_bucket << 24) | token
-};
-static_assert(sizeof(Split32SliceEntry) == 8u);
-
-// Host-precomputed immutable global expert -> (tx_worker, dst_bucket) lookup table (shared by all 16 TX).
-struct alignas(64) Split32GlobalRouteMap {
-    uint32_t magic;
-    uint32_t mode;
-    uint32_t num_ranks;
-    uint32_t local_experts;
-    uint32_t self_rank;
-    uint32_t reserved[11];
-    uint16_t map[kSplit32Ranks * kFastWqeMaxLocalExperts];  // (worker << 8) | bucket, or 0xffffu for self
-};
-static_assert(sizeof(Split32GlobalRouteMap) == 2112u);
 
 // Host-precomputed immutable per-TX-worker routing table (depends only on static topology
 // (mode, R, L, self, worker); reusable across unlimited rounds, T, and routing distributions).
@@ -372,19 +350,9 @@ inline void populate_split32_tx_static_tables(
     SendOrderMode mode,
     uint32_t R,
     uint32_t L,
-    uint32_t self,
-    Split32GlobalRouteMap* out_global_map = nullptr
+    uint32_t self
 ) {
     const uint32_t num_phases = (mode == SendOrderMode::kFlat) ? 1u : 2u;
-    if (out_global_map != nullptr) {
-        std::memset(out_global_map, 0, sizeof(*out_global_map));
-        out_global_map->magic = kSplit32GlobalMapMagic;
-        out_global_map->mode = static_cast<uint32_t>(mode);
-        out_global_map->num_ranks = R;
-        out_global_map->local_experts = L;
-        out_global_map->self_rank = self;
-        std::memset(out_global_map->map, 0xff, sizeof(out_global_map->map));
-    }
     for (uint32_t w = 0u; w < kSplit32TxWorkers; ++w) {
         auto& tbl = out_tables[w];
         std::memset(&tbl, 0, sizeof(tbl));
@@ -407,10 +375,6 @@ inline void populate_split32_tx_static_tables(
                             if (cursor < kSplit32MaxBuckets) {
                                 tbl.own_map[p * L + el] = static_cast<uint8_t>(cursor);
                                 tbl.bucket_info[cursor] = Split32BucketInfo{p, el, ph, sq};
-                                if (out_global_map != nullptr) {
-                                    out_global_map->map[p * L + el] =
-                                        static_cast<uint16_t>((w << 8u) | cursor);
-                                }
                             }
                             ++cursor;
                         }
@@ -933,9 +897,6 @@ struct DispatchPrivateLayout {
     uint64_t phase0_done_off = 0u;
     uint64_t ready_val_src_off = 0u;
     uint64_t static_route_table_off = 0u;
-    uint64_t static_global_map_off = 0u;
-    uint64_t tx_slice_routes_off = 0u;
-    uint64_t tx_sync_flags_off = 0u;
     uint64_t meta_send_staging_off = 0u;
     uint64_t send_payload_staging_off = 0u;
     uint64_t trace_buf_off = 0u;
@@ -1068,18 +1029,6 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
             }
             if (!detail::alloc_subregion(c_send, kSplit32TxWorkers, sizeof(Split32TxStaticTable),
                                          l.static_route_table_off)) {
-                return l;
-            }
-            if (!detail::alloc_subregion(c_send, 1u, sizeof(Split32GlobalRouteMap), l.static_global_map_off)) {
-                return l;
-            }
-            if (!detail::alloc_subregion(
-                    c_send,
-                    static_cast<uint64_t>(kSplit32TxWorkers) * kSplit32TxWorkers * kSplit32SliceMaxEntries,
-                    sizeof(Split32SliceEntry), l.tx_slice_routes_off)) {
-                return l;
-            }
-            if (!detail::alloc_subregion(c_send, kSplit32TxWorkers, kSplit32FlagBlockBytes, l.tx_sync_flags_off)) {
                 return l;
             }
         }

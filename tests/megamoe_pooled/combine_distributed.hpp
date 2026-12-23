@@ -245,7 +245,7 @@ struct Snapshot {
         run.regions = plan.regions; run.workspace_bytes = plan.total_bytes;
         run.output_is_fp32 = o.fp32; run.enable_rms_norm = o.rms; run.rms_eps = 1e-5f;
         // Other pools are mocked and never execute in this direct C-only entry.
-        run.wsf_l1 = run.wsf_l2 = run.input_x = run.input_x_sf = 128u;
+        run.w4_l1 = run.w4_l2 = run.wsf_l1 = run.wsf_l2 = run.input_x = run.input_x_sf = 128u;
         run.shared_w1 = run.shared_wsf1 = run.shared_w2 = run.shared_wsf2 = 128u;
         storage.resize((plan.total_bytes + 127u) / 8u + 16u);
     }

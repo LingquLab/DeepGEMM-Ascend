@@ -276,6 +276,45 @@ class ProfileTests(unittest.TestCase):
             # Every rank correlates 15 non-self peers (including 7 same-node peers) across 8 dedicated reducers.
             self.assertEqual(result["intervals_us"]["remote.ready_db_to_seen"]["count"], 16 * 8 * 15)
 
+    def test_full_timeline_summary_and_port_split(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "logs"
+            path.mkdir()
+            for rank in range(32):
+                lines = [f"COMBINE_CLOCK rank={rank} epoch=1 reference=1 offset={rank * 5} error=2"]
+                for worker in range(16):
+                    sending = worker < 8
+                    slot = (worker + rank) % 8
+                    # Give 2-port workers (slot >= 6) a 20-tick longer CQE tail to verify split reporting.
+                    cqe_tick = 260 if slot < 6 else 280
+                    stamps = {str(p): 290 for p in range(worker, 32, 8)} if sending else {}
+                    row = dict(
+                        rank=rank, epoch=1, worker=worker,
+                        ticks=[10, 20, 25, 285, 310, 320, 380 if worker else 0, 0, 390],
+                        reduce_tokens=0 if not worker else 64,
+                        progress=dict(last_data_wqe_tick=80 if sending else 0,
+                                      last_data_cqe_tick=cqe_tick if sending else 0),
+                        diagnostics=dict(config_loaded_tick=13, io_built_tick=15, peers_done_tick=18,
+                                         first_data_wqe_tick=30 if sending else 0),
+                        ready_submit_ticks=stamps,
+                        ready_observed_ticks=[] if sending else [315] * 32,
+                    )
+                    lines.append("COMBINE_TRACE " + json.dumps(row))
+                (path / f"rank_{rank}.log").write_text("\n".join(lines))
+            reports = [dict(settings={"send_workers": 8}, intra_urma=0, qp_ports="auto", mode="full",
+                            iterations=1, warmup=0, samples_us={str(i): [i + 1] for i in ranks},
+                            full_timeline=combine_timeline.collect_full(Path(tmp), ranks, 0, 1))
+                       for ranks in (range(0, 8), range(8, 16), range(16, 24), range(24, 32))]
+            result = combine_timeline.summarize_full(reports)
+            stats = result["intervals_us"]
+            self.assertEqual(stats["send.db_span"]["p50"], .05)
+            self.assertEqual(stats["send.entry_to_last_db"]["p50"], .07)
+            self.assertEqual(stats["send.six_port_last_db_to_cqe"]["p50"], .18)
+            self.assertEqual(stats["send.two_port_last_db_to_cqe"]["p50"], .20)
+            self.assertEqual(stats["send.six_port_entry_to_last_cqe"]["count"], 32 * 6)
+            self.assertEqual(stats["send.two_port_entry_to_last_cqe"]["count"], 32 * 2)
+            self.assertEqual(stats["remote.ready_db_to_seen"]["count"], 32 * 8 * 24)
+
 
 class OccupancyTests(unittest.TestCase):
     def test_probe_and_idle_gate(self):

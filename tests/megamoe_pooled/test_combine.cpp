@@ -214,6 +214,8 @@ struct IO {
         ready_out = false;
         return false;
     }
+    mutable uint32_t backoff_calls = 0u;
+    void idle_backoff(uint32_t cycles) const { if (cycles) ++backoff_calls; }
     bool mte_idle() const { return mte.idle() && deferred_mte.empty(); }
     bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
                              uint64_t* block_goals, bool defer_mte = false);

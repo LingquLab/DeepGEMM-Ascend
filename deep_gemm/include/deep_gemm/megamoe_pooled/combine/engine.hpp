@@ -46,7 +46,7 @@ struct Engine {
     uint32_t head = 0, pending_count = 0;
     uint32_t next_block = 0, high_water = 0, submitted = 0, probe_offset = 1;
     uint64_t ooo_mask = 0u;
-    uint32_t release_cursor = 0, rows_since_stop = 0;
+    uint32_t release_cursor = 0, rows_since_stop = 0, idle_poll_steps = 0;
     uint32_t hits[(kMaxRanks + 31u) / 32u]{};
     bool data_done = false, all_data_done = false, ready_posted = false, notified = false, releases_done = false;
     bool reduce_ready = false, reduced = false, failed = false, collab_preplanned = false;
@@ -936,7 +936,26 @@ struct Engine {
         if (id == 0u) scan_errors();
         const bool can_reduce = workers == 1u || id >= g.send || (id > 0u && ready_posted && io.mte_idle());
         const bool batch = workers > 1u && can_reduce && reduce_ready && !reduced;
-        if (failed || io.stopped(batch ? StopSite::reduce : StopSite::step)) {
+        const bool send_tail_wait = id < g.send && !data_done && d_ended &&
+                                    submitted == total_blocks && !push.active && io.mte_idle();
+        bool reduce_pre_self_idle = false;
+#if !defined(DEEP_GEMM_COMBINE_TRACE) || (defined(DEEP_GEMM_COMBINE_TRACE_LIGHT) && !defined(DEEP_GEMM_COMBINE_D7))
+        if (workers > 1u && id >= g.send && !reduce_ready && !reduced) {
+            const bool can_preplan = is_reduce_pipeline() && planned < kPlanCapacity &&
+                next_token + uint64_t{planned} * tokens.stride < tokens.end &&
+                io.load_relaxed(io.run.regions.route_ready) == io.run.epoch;
+            if (!can_preplan &&
+                io.load_relaxed(io.run.regions.c_return_ctrl, io.run.shape.rank) != io.run.epoch) {
+                reduce_pre_self_idle = true;
+            }
+        }
+#endif
+        const bool throttle_stop = (send_tail_wait || reduce_pre_self_idle) &&
+                                   ((idle_poll_steps & (kIdleStopStride - 1u)) != 0u);
+        const bool full_stop_checked = !throttle_stop;
+        const bool stopped_now = failed ||
+            (throttle_stop ? io.local_stopped() : io.stopped(batch ? StopSite::reduce : StopSite::step));
+        if (stopped_now) {
             prefetch_primed = false;
             io.finish_reduce();
             if (!io.mte_idle()) io.drain_mte(DrainReason::abort);
@@ -957,11 +976,10 @@ struct Engine {
             return Progress::complete;
         }
         if (id < g.send) {
-            // StopSite::step just succeeded above; avoid redundant 32-rank
-            // PeerAbort scans on the tail_wait -> data_done -> Ready path.
-            bool step_stop_clean = true;
-            const bool tail_wait = !data_done && d_ended && submitted == total_blocks &&
-                                   !push.active && io.mte_idle();
+            // Avoid redundant 32-rank PeerAbort scans on the tail_wait ->
+            // data_done -> Ready path when full stop was just checked above.
+            bool step_stop_clean = full_stop_checked;
+            const bool tail_wait = send_tail_wait;
             if (!data_done) {
                 if (tail_wait) {
                     if (!io.drained()) io.poll_data_tail();
@@ -1010,6 +1028,15 @@ struct Engine {
                 io.store(io.run.regions.c_end, 0, io.run.epoch);
                 return Progress::complete;
             }
+        }
+        if (reduce_pre_self_idle) {
+            ++idle_poll_steps;
+            io.idle_backoff(kReduceIdleBackoffCycles);
+        } else if (send_tail_wait && !data_done) {
+            ++idle_poll_steps;
+            if (!io.drained()) io.idle_backoff(kSendTailBackoffCycles);
+        } else {
+            idle_poll_steps = 0u;
         }
         return Progress::pending;
     }

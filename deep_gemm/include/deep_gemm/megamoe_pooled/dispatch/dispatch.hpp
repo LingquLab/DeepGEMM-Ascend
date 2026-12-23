@@ -4762,7 +4762,7 @@ struct DeviceIO {
         }
 
         auto* ub_cache_base = ub_at<DispatchTileXRPeerCacheEntry>(kUbS32PeerCacheOff);
-        if (!static_peer_cache_ok) {
+        auto load_full_peer_caches = [&]() __aicore__ {
             for (uint32_t s = 0u; s < sq_count; ++s) {
                 if (local_id >= 8u && s == 1u) {
                     const uint32_t fm_peer = (r & ~7u) | (((r & 7u) + 1u + (local_id - 8u)) & 7u);
@@ -4777,10 +4777,13 @@ struct DeviceIO {
                     data_qs[s].load_peer_cache_to_ub(ub_cache_base + s * R, R);
                 }
             }
+        };
+        if (!simd_e0_used) {
+            load_full_peer_caches();
         }
 
         pipe_fence<PIPE_V, PIPE_S>(5u);
-        if (!static_peer_cache_ok) {
+        if (!simd_e0_used) {
             pipe_fence<PIPE_MTE2, PIPE_V>(5u);
         }
         if constexpr (kEnableTrace) {
@@ -4833,10 +4836,11 @@ struct DeviceIO {
 
         auto submit_sq_experts = [&](uint32_t sq_slot, uint32_t ph, uint32_t e_begin, uint32_t e_end,
                                      const uint32_t* start_rows = nullptr, uint32_t start_b0 = 0u,
-                                     uint32_t start_nt = 0u, bool chunk0_nonfinal = false) __aicore__ -> bool {
+                                     uint32_t start_nt = 0u, bool chunk0_nonfinal = false,
+                                     bool use_e0_static_cache = false) __aicore__ -> bool {
             if (sq_slot >= sq_count) return true;
             DispatchQueue& q = data_qs[sq_slot];
-            auto* ub_cache = static_peer_cache_ok
+            auto* ub_cache = use_e0_static_cache
                 ? reinterpret_cast<__ubuf__ const DispatchTileXRPeerCacheEntry*>(ub_st->peer_cache[sq_slot])
                 : (ub_cache_base + sq_slot * R);
             const uint64_t act_off = remote_active_off[sq_slot];
@@ -4937,7 +4941,7 @@ struct DeviceIO {
                             jobs += 1u;
                             rg->job_end = jobs;
                             rg->ready_flags = 0u;
-                            rg->cache_idx = static_peer_cache_ok ? static_cast<uint32_t>(bi.cache_idx) : bi.peer;
+                            rg->cache_idx = use_e0_static_cache ? static_cast<uint32_t>(bi.cache_idx) : bi.peer;
                             ++exp_ready_cnt;
                             ++cur_b;
                             cur_row = init_row_for_bucket(cur_b);
@@ -4976,7 +4980,7 @@ struct DeviceIO {
                             jobs += 2u * data_jobs + 2u;  // ZC-X + ZC-SF + Meta + Ready
                             rg->job_end = jobs;
                             rg->ready_flags = 0u;
-                            rg->cache_idx = static_peer_cache_ok ? static_cast<uint32_t>(bi.cache_idx) : bi.peer;
+                            rg->cache_idx = use_e0_static_cache ? static_cast<uint32_t>(bi.cache_idx) : bi.peer;
                             exp_dm_bbs += dm_bb;
                             ++exp_ready_cnt;
                             exp_any_data = true;
@@ -5088,7 +5092,8 @@ struct DeviceIO {
                     }
                 }
                 if (total_c0 > 0u || !split_mte2) {
-                    if (!submit_sq_experts(sq_first, 0u, 0u, 1u, nullptr, 0u, 0u, /*chunk0_nonfinal=*/split_mte2)) {
+                    if (!submit_sq_experts(sq_first, 0u, 0u, 1u, nullptr, 0u, 0u,
+                                           /*chunk0_nonfinal=*/split_mte2, /*use_e0_static_cache=*/true)) {
                         return false;
                     }
                     if (!split_mte2) {
@@ -5113,7 +5118,11 @@ struct DeviceIO {
             if (sq_second_deferred) {
                 if (!bind_sq(sq_second)) return false;
             }
+            // Now that e0 Chunk 0 has rung and out_li in kUbS32PeerCacheOff is consumed,
+            // load full peer_cache for e1..e5 & Phase 1 overlapped behind split32_tx_scan_ub!
+            load_full_peer_caches();
             pipe_fence<PIPE_V, PIPE_S>(5u);
+            pipe_fence<PIPE_MTE2, PIPE_V>(5u);
             if (ub_err[0] != 0u) {
                 err_code = static_cast<ErrorCode>(ub_err[1]);
                 err_kind = ObjectKind::kNone;

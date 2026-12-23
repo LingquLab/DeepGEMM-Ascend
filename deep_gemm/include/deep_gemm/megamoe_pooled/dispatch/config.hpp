@@ -388,26 +388,29 @@ inline void populate_split32_tx_static_tables(
                         if (p == self) continue;
                         const auto tgt = split32_route_target(mode, self, p, el);
                         if (tgt.worker == w && tgt.sq_slot == sq && tgt.phase == ph) {
-                            uint32_t cidx = sq_peer_cnt[sq];
-                            for (uint32_t k = 0u; k < sq_peer_cnt[sq]; ++k) {
-                                if (sq_peer_id[sq][k] == p) {
-                                    cidx = k;
-                                    break;
-                                }
-                            }
-                            if (cidx == sq_peer_cnt[sq]) {
-                                if (cidx < kSplit32MaxPeersPerSq) {
-                                    sq_peer_id[sq][cidx] = p;
-                                    sq_peer_cnt[sq] = cidx + 1u;
-                                    if (flat_cache != nullptr) {
-                                        const uint32_t sq_idx = w * kSplit32MaxSqsPerTx + sq;
-                                        if (sq_idx < kSplit32NumSqs) {
-                                            tbl.peer_cache[sq][cidx] =
-                                                flat_cache[static_cast<size_t>(sq_idx) * kSplit32Ranks + p];
-                                        }
+                            uint32_t cidx = p;
+                            if (ph == 0u && el == 0u) {
+                                cidx = sq_peer_cnt[sq];
+                                for (uint32_t k = 0u; k < sq_peer_cnt[sq]; ++k) {
+                                    if (sq_peer_id[sq][k] == p) {
+                                        cidx = k;
+                                        break;
                                     }
-                                } else {
-                                    cache_ok = false;
+                                }
+                                if (cidx == sq_peer_cnt[sq]) {
+                                    if (cidx < kSplit32MaxPeersPerSq) {
+                                        sq_peer_id[sq][cidx] = p;
+                                        sq_peer_cnt[sq] = cidx + 1u;
+                                        if (flat_cache != nullptr) {
+                                            const uint32_t sq_idx = w * kSplit32MaxSqsPerTx + sq;
+                                            if (sq_idx < kSplit32NumSqs) {
+                                                tbl.peer_cache[sq][cidx] =
+                                                    flat_cache[static_cast<size_t>(sq_idx) * kSplit32Ranks + p];
+                                            }
+                                        }
+                                    } else {
+                                        cache_ok = false;
+                                    }
                                 }
                             }
                             if (cursor < kSplit32MaxBuckets) {

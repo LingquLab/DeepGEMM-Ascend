@@ -605,8 +605,8 @@ void vf_split32_probe_arrivals(
 }
 
 // 128-thread SIMT VF: decode Split32 routed block (reading self rows directly from UB!)
-// AND fuse lock-free Ticket Queue job publishing for chunks [1..offload_chunks] in the SAME VF
-// (ZERO separate offer VF, ZERO vf_claim_task VF on helpers!).
+// AND directly publish 7 deterministic per-helper SPSC tickets in the SAME VF
+// (ZERO atomics, ZERO CAS, ZERO vf_claim_task VF on helpers!).
 template <int = 0>
 __simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtEmitThreads)
 void vf_split32_emit_block_plan(
@@ -622,9 +622,8 @@ void vf_split32_emit_block_plan(
     __gm__ uint32_t* block_desc_gm,
     __gm__ uint32_t* row_desc_gm,
     __gm__ Split32BlockJob* job,
-    __gm__ Split32TicketSlot* ticket_ring,
-    __gm__ uint32_t* ctrl_ticket_ready,
-    uint32_t ticket_base,
+    __gm__ Split32TicketSlot* helper_rings,
+    uint32_t num_helpers,
     uint32_t offload_chunks,
     uint32_t slot,
     uint32_t gen,
@@ -712,21 +711,23 @@ void vf_split32_emit_block_plan(
         }
     }
     asc_threadfence();
-    if (job != nullptr) {
+    if (helper_rings != nullptr && num_helpers > 0u) {
         asc_syncthreads();
-        if (ub_err[0] == 0u) {
-            if (m < offload_chunks) {
-                const uint32_t t_idx = ticket_base + m;
-                auto* ts = ticket_ring + (t_idx & (kSplit32TicketRingSize - 1u));
-                asc_stcg(&ts->payload, (static_cast<uint64_t>(job_idx) << 8u) | static_cast<uint64_t>(m + 1u));
-                asc_threadfence();
-                asc_stcg(&ts->stamp, (static_cast<uint64_t>(epoch) << 32u) | static_cast<uint64_t>(t_idx));
-            }
+        if (ub_err[0] == 0u && m < kSplit32OffloadChunks) {
+            const uint32_t g_idx = b * kSplit32OffloadChunks + m;
+            const uint32_t h = g_idx % num_helpers;
+            const uint32_t seq = g_idx / num_helpers;
+            auto* ts = helper_rings +
+                       static_cast<uint64_t>(h) * kSplit32HelperRingDepth +
+                       (seq & (kSplit32HelperRingDepth - 1u));
+            const uint64_t pay = (job != nullptr && m < offload_chunks)
+                ? ((static_cast<uint64_t>(job_idx) << 8u) | static_cast<uint64_t>(m + 1u))
+                : kSplit32DummyTicketPayload;
+            asc_stcg(&ts->payload, pay);
             asc_threadfence();
-            asc_syncthreads();
-            if (m == 0u) asc_atomic_add(ctrl_ticket_ready, offload_chunks);
-            asc_threadfence();
+            asc_stcg(&ts->stamp, (static_cast<uint64_t>(epoch) << 32u) | static_cast<uint64_t>(seq));
         }
+        asc_threadfence();
     }
 }
 
@@ -4418,32 +4419,26 @@ struct DeviceIO {
         }
     }
 
-    // Pure scalar PIPE_S lock-free Ticket Queue helper copy for Split32:
-    //   - ZERO vf_claim_task SIMT VF launch!
-    //   - 2 scalar GM reads when idle, 1 scalar CAS to claim a 16-row chunk!
-    //   - 256 B total MTE2 metadata load (64 B job header + 3 x 64 B row slice)!
+    // Zero-CAS, Zero-VF private SPSC helper copy for dedicated RX helpers (h = 0..num_helpers-1):
+    //   - Polls ONLY this helper's own private 64 B cacheline (ZERO cross-core contention!)
+    //   - ZERO atomics / CAS on claim, ZERO vf_claim_task SIMT VF!
+    //   - 256 B total MTE2 metadata load (64 B job header + 3 x 64 B 16-row slice)!
     template <bool kEnableTrace>
-    __aicore__ bool help_copy_split32(const DispatchPrivateLayout& l, DispatchTrace<kEnableTrace>& trace) {
-        uint32_t h = load_ctrl(l, kCtrlCopyTicketHead);
-        for (;;) {
-            const uint32_t ready = load_ctrl(l, kCtrlCopyTicketReady);
-            if (h >= ready) return false;
-            const uint32_t prev = asc_atomic_cas(ctrl_ptr(l, kCtrlCopyTicketHead), h, h + 1u);
-            if (prev == h) break;
-            h = prev;
-        }
-
-        auto* ticket_ring = region_ptr<Split32TicketSlot>(
+    __aicore__ bool poll_helper_ring_split32(
+        const DispatchPrivateLayout& l, DispatchTrace<kEnableTrace>& trace, uint32_t helper_id, uint32_t& my_seq
+    ) {
+        auto* helper_rings = region_ptr<Split32TicketSlot>(
             run.workspace_base, run.regions.d_send_staging, l.split32_ticket_ring_off);
-        auto* ts = ticket_ring + (h & (kSplit32TicketRingSize - 1u));
-        const uint64_t want_stamp = (static_cast<uint64_t>(run.epoch) << 32u) | static_cast<uint64_t>(h);
-        uint32_t spin = 0u;
-        while (DeviceMemOps::load64(&ts->stamp) != want_stamp) {
-            if ((++spin & 15u) == 0u && stopped()) return false;
-            backoff();
-        }
+        auto* ts = helper_rings +
+                   static_cast<uint64_t>(helper_id) * kSplit32HelperRingDepth +
+                   (my_seq & (kSplit32HelperRingDepth - 1u));
+        const uint64_t want_stamp = (static_cast<uint64_t>(run.epoch) << 32u) | static_cast<uint64_t>(my_seq);
+        if (DeviceMemOps::load64(&ts->stamp) != want_stamp) return false;
         DeviceMemOps::barrier_ddr();
         const uint64_t pay = DeviceMemOps::load64(&ts->payload);
+        ++my_seq;
+        if (pay == kSplit32DummyTicketPayload) return true;
+
         const uint32_t job_idx = static_cast<uint32_t>(pay >> 8u);
         const uint32_t chunk_idx = static_cast<uint32_t>(pay & 0xffu);
         auto* job = region_ptr<Split32BlockJob>(
@@ -4495,7 +4490,10 @@ struct DeviceIO {
     }
 
     template <bool kEnableTrace>
-    __aicore__ bool split32_pool_barrier_5(const DispatchPrivateLayout& l, DispatchTrace<kEnableTrace>& trace) {
+    __aicore__ bool split32_pool_barrier_5(
+        const DispatchPrivateLayout& l, DispatchTrace<kEnableTrace>& trace,
+        bool is_dedicated_helper = false, uint32_t helper_id = 0u
+    ) {
         if (local_id != 0u) {
             uint32_t init_wait = 0u;
             while (barrier_tag_epoch(load_barrier_tag(l, 0u)) != run.epoch) {
@@ -4505,10 +4503,11 @@ struct DeviceIO {
         }
         DeviceMemOps::barrier_ddr();
         atomic_add_ctrl(l, kCtrlBarrier5DoneCount, 1u);
+        uint32_t my_seq = 0u;
         uint64_t wait_begin = 0ull;
         uint32_t wait_iters = 1u;
         for (;;) {
-            if (help_copy_split32(l, trace)) {
+            if (is_dedicated_helper && poll_helper_ring_split32(l, trace, helper_id, my_seq)) {
                 ++wait_iters;
                 continue;
             }
@@ -4976,14 +4975,7 @@ struct DeviceIO {
             if (sq_count > 1u && local_id < 8u && !submit_sq_experts(1u, 1u, 0u, L)) return false;
         }
 
-        // Stage 4: Drain all SQs while immediately assisting RX with lock-free help_copy_split32!
-        if (local_id != 0u) {
-            uint32_t init_wait = 0u;
-            while (barrier_tag_epoch(load_barrier_tag(l, 0u)) != run.epoch) {
-                if ((++init_wait & 15u) == 0u && stopped()) return false;
-                backoff();
-            }
-        }
+        // Stage 4: Drain all SQs cleanly, then rendezvous at barrier 5.
         {
             uint32_t drain_iters = 1u;
             while (!all_send_queues_drained()) {
@@ -4995,10 +4987,6 @@ struct DeviceIO {
                     err_expected = 0u;
                     err_observed = transport_error();
                     return false;
-                }
-                if (help_copy_split32(l, trace)) {
-                    ++drain_iters;
-                    continue;
                 }
                 ++drain_iters;
                 backoff();
@@ -5114,8 +5102,8 @@ struct DeviceIO {
             : ((rx_id - L) % (kBlockTaskSlots - 1u));
 
         if (!is_owner) {
-            // Dedicated Copy Helper (10 cores at L=6): enter pool_barrier(5u) and copy CopyTasks nonstop!
-            if (!split32_pool_barrier_5(l, trace)) return false;
+            // Dedicated Copy Helper (10 cores at L=6): zero-CAS SPSC ring poll inside barrier 5!
+            if (!split32_pool_barrier_5(l, trace, /*is_dedicated_helper=*/true, rx_id - L)) return false;
             close_payload();
             return true;
         }
@@ -5176,41 +5164,40 @@ struct DeviceIO {
             const uint32_t valid = res->valid;
             const uint32_t nseg = res->segments;
             if (valid == 0u) {
-                if (!help_copy_split32(l, trace)) backoff();
+                backoff();
                 continue;
             }
 
-            // Emit BlockDesc + RowDesc -> PlanReady, fused with Lock-Free Ticket Queue publishing!
+            // Emit BlockDesc + RowDesc -> PlanReady, fused with zero-CAS per-helper SPSC tickets!
             const uint32_t b = atomic_add_ctrl(l, kCtrlNextBlockB, 1u);
             const uint32_t s = block_slot(b, B);
             const uint32_t g = block_gen(b, B);
             uint32_t free_wait = 0u;
             while (!acquire_block_free(s, g - 1u)) {
                 if ((++free_wait & 15u) == 0u && stopped()) return false;
-                if (!help_copy_split32(l, trace)) backoff();
+                backoff();
             }
 
-            // Pre-reserve 32-deep global block ring slot + ticket slice BEFORE fused Emit VF.
-            const bool do_offload = (valid > kSplit32ChunkRows && b < (1u << 30u));
+            const uint32_t num_helpers = (L < kSplit32RxWorkers) ? (kSplit32RxWorkers - L) : 0u;
+            const bool do_offload = (num_helpers > 0u && valid > kSplit32ChunkRows && b < (1u << 30u));
             const uint32_t job_idx = b & (kSplit32JobRingDepth - 1u);
             uint32_t offload_chunks = 0u;
-            uint32_t ticket_base = 0u;
             __gm__ Split32BlockJob* offer_job = nullptr;
-            auto* ticket_ring = region_ptr<Split32TicketSlot>(
-                run.workspace_base, run.regions.d_send_staging, l.split32_ticket_ring_off);
+            auto* helper_rings = (num_helpers > 0u)
+                ? region_ptr<Split32TicketSlot>(run.workspace_base, run.regions.d_send_staging, l.split32_ticket_ring_off)
+                : nullptr;
             if (do_offload) {
                 offer_job = region_ptr<Split32BlockJob>(
                     run.workspace_base, run.regions.d_send_staging, l.split32_job_ring_off) + job_idx;
                 while (DeviceMemOps::load32(&offer_job->rem_chunks) != 0u) {
                     if (stopped()) return false;
-                    if (!help_copy_split32(l, trace)) backoff();
+                    backoff();
                 }
                 const uint32_t n_chunks = ceil_div_u32(valid, kSplit32ChunkRows);
                 offload_chunks = n_chunks - 1u;
                 atomic_add_ctrl(l, kCtrlCopyBlocksPending, 1u);
                 DeviceMemOps::store32(&offer_job->rem_chunks, n_chunks);
                 DeviceMemOps::barrier_ddr();
-                ticket_base = atomic_add_ctrl(l, kCtrlCopyTicketAlloc, offload_chunks);
             }
 
             const uint64_t t_plan = trace.now();
@@ -5225,8 +5212,7 @@ struct DeviceIO {
                 ub_at<uint32_t>(kUbRowSrcOff), ub_at<uint32_t>(kUbRowTokenOff),
                 ub_at<uint32_t>(kUbRowSeqOff), ub_at<uint32_t>(kUbRowBufOff),
                 ub_err, inbox_meta_gm, blk_gm, rows_gm,
-                offer_job, ticket_ring, ctrl_ptr(l, kCtrlCopyTicketReady),
-                ticket_base, offload_chunks, s, g, job_idx, local_id,
+                offer_job, helper_rings, num_helpers, offload_chunks, s, g, job_idx, local_id,
                 r, P, run.shape.num_max_tokens_per_rank, run.epoch, b, my_e, first, valid);
             pipe_fence<PIPE_V, PIPE_S>(5u);
             if (ub_err[0] != 0u) {
@@ -5282,10 +5268,10 @@ struct DeviceIO {
             first += valid;
         }
 
-        // Wait for all offloaded Split32 blocks to drain (helping meanwhile), then rendezvous.
+        // Wait for all offloaded Split32 blocks to drain, then rendezvous.
         while (load_ctrl(l, kCtrlCopyBlocksPending) != 0u) {
             if (stopped()) return false;
-            if (!help_copy_split32(l, trace)) backoff();
+            backoff();
         }
         if (!split32_pool_barrier_5(l, trace)) return false;
         close_payload();

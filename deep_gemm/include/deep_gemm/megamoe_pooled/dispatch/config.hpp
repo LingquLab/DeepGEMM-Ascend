@@ -660,11 +660,8 @@ enum CtrlScalarId : uint32_t {
     kCtrlAnyCopyTaskOffered = 6u,
     kCtrlRouteDoneCount = 7u,
     kCtrlBarrier5DoneCount = 8u,
-    kCtrlCopyTicketAlloc = 9u,
-    kCtrlCopyTicketReady = 10u,
-    kCtrlCopyTicketHead = 11u,
-    kCtrlCopyBlocksPending = 12u,
-    kNumCtrlScalars = 13u,
+    kCtrlCopyBlocksPending = 9u,
+    kNumCtrlScalars = 10u,
 };
 
 // -----------------------------------------------------------------------------
@@ -773,13 +770,16 @@ struct alignas(64) CopyTask {
 };
 static_assert(sizeof(CopyTask) == 448u && kTaskSlots <= kSimtWarpSize);
 
-// Lock-free zero-VF Ticket Queue for Split32 RX block copies:
+// Zero-CAS, Zero-VF, Per-Helper Direct-Assigned SPSC Ring for Split32 RX block copies:
 //   - 32-deep global block ring (zero ring-full stall across 6 owners!)
-//   - 8 chunks x 16 rows per 128-row block (owner + 7 idle RX helpers in parallel, ~1.5 us copy)
-//   - Pure scalar PIPE_S ticket claim (ZERO vf_claim_task SIMT VF launch!)
+//   - 8 chunks x 16 rows per 128-row block (owner + 7 dedicated RX helpers in parallel, ~1.9 us copy)
+//   - Deterministic round-robin assignment: g_idx = b * 7 + j -> helper h = g_idx % num_helpers,
+//     slot = g_idx / num_helpers. ZERO atomics/CAS on claim, ZERO shared cacheline contention!
 inline constexpr uint32_t kSplit32ChunkRows = 16u;
+inline constexpr uint32_t kSplit32OffloadChunks = (kBlockM / kSplit32ChunkRows) - 1u;  // 7
 inline constexpr uint32_t kSplit32JobRingDepth = 32u;
-inline constexpr uint32_t kSplit32TicketRingSize = 1024u;
+inline constexpr uint32_t kSplit32HelperRingDepth = 128u;
+inline constexpr uint64_t kSplit32DummyTicketPayload = ~uint64_t{0};
 
 struct alignas(64) Split32BlockJob {
     // Cache line 0: immutable block header
@@ -800,11 +800,12 @@ struct alignas(64) Split32BlockJob {
 };
 static_assert(sizeof(Split32BlockJob) == 1664u);
 
-struct alignas(16) Split32TicketSlot {
-    uint64_t stamp;    // (epoch << 32) | ticket_idx
-    uint64_t payload;  // (job_idx << 8) | chunk_idx
+struct alignas(64) Split32TicketSlot {
+    uint64_t stamp;    // (epoch << 32) | my_seq
+    uint64_t payload;  // (job_idx << 8) | chunk_idx, or kSplit32DummyTicketPayload
+    uint64_t pad[6];
 };
-static_assert(sizeof(Split32TicketSlot) == 16u);
+static_assert(sizeof(Split32TicketSlot) == 64u);
 
 DG_DISPATCH_SIMT_CALLEE constexpr uint64_t task_tag(uint32_t epoch, uint32_t b) {
     return (uint64_t{epoch} << 32u) | (uint64_t{b} << 2u);
@@ -1116,8 +1117,9 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
                                          l.split32_job_ring_off)) {
                 return l;
             }
-            if (!detail::alloc_subregion(c_send, kSplit32TicketRingSize, sizeof(Split32TicketSlot),
-                                         l.split32_ticket_ring_off)) {
+            if (!detail::alloc_subregion(c_send,
+                                         static_cast<uint64_t>(kSplit32RxWorkers) * kSplit32HelperRingDepth,
+                                         sizeof(Split32TicketSlot), l.split32_ticket_ring_off)) {
                 return l;
             }
         }

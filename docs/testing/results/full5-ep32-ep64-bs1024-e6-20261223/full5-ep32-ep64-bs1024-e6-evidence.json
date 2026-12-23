@@ -1666,5 +1666,271 @@
         "profile_c_red_dur_us_vs_aeef1cb": -0.4
       }
     }
-  ]
+  ],
+  "ep64_stage14f_shared1_three_way": {
+    "description": "Cross-chassis 32+32 EP64 5-pool aligned with PR #15 / default --shared 1 (F=1, B=76, T=1024, L=6, TopK=6, H=5120, I=2304, 32G+16W+16D+16S+16C, --qp-ports auto 26x6+6x2, --intra-node auto). Two independent clean 8-node cross-chassis sets both confirm: (1) aeef1cb (Pool W 32C helper) cuts Cold L2 P50 by -50.56 us (-4.7%) and Profile C_red_dur by -38.5 us (-50.1%, 76.8 -> 38.3 us) with zero G_end lift; (2) 9a6dafb (Stage 14F unlocking shared=1 TokenPlan prebuild + 2-stage Reduce prefetch + S0 fast-stop) passes 64/64 verify (335,544,320 elems x 2 epochs, max_rel=0.003891) and trims C_red_dur by -2.6..-3.9 us, but pre-building TokenPlan during W/G/S lifts G_end (+4.5..+4.6 us) and G_end->data_done (+4.2..+4.5 us) on both independent 8-node sets, making end-to-end Cold L2 slower by +1.68..+3.25 us vs aeef1cb. Recommendation: keep golden aeef1cb for PR #22.",
+    "build_hashes": {
+      "cm_9a6dafb": {
+        "commit": "9a6dafb54a1bb782899ce854e5ec12d68194c5b2",
+        "full5_distributed.o": "cad21aab7884f970e4da3a68e2cf46f787c53bbf443a65a8aa38a10f2bcc1107",
+        "full5_distributed_profiled.o": "169f7a31768b93c4d969a00ddc9a38b955cd907af4e07ffe3da86fcd5b17e2f1",
+        "full5_distributed_host": "3564ccab4ce1b7f6376c55fe8928f50c2222fda734146517a207fbdbcfb0f8bb"
+      }
+    },
+    "set_a_back_to_back_ab_warmup5": {
+      "topology": "Cross-chassis 32+32 EP64 (Set A, 8 nodes, 0 foreign NPU processes)",
+      "shared": 1,
+      "cold_l2_params": {
+        "warmup": 5,
+        "iterations": 25,
+        "measured": 20,
+        "cold_l2": 1
+      },
+      "profile_params": {
+        "warmup": 3,
+        "iterations": 13,
+        "measured": 10,
+        "profile": 1
+      },
+      "aeef1cb": {
+        "commit": "aeef1cbeb3489c55255b81d4a9eebfd1b5a16eee",
+        "cold_l2": {
+          "slowest_p50_us": 1007.58,
+          "slowest_mean_us": 1009.25,
+          "min_us": 1000.28,
+          "p95_us": 1024.35,
+          "all_ranks_mean_us": 1002.85
+        },
+        "profile": {
+          "slowest_p50_us": 1013.88,
+          "slowest_mean_us": 1015.29,
+          "min_us": 1005.72,
+          "p95_us": 1032.97,
+          "all_ranks_mean_us": 1009.32,
+          "epoch13_cluster_mean": {
+            "d_end": 283.9,
+            "w_end": 602.5,
+            "g_end": 920.9,
+            "s_end": 825.1,
+            "c_data_done": 943.9,
+            "c_notify": 962.2,
+            "c_first_red": 980.8,
+            "c_net_wait": 19.7,
+            "c_red_dur": 39.2,
+            "c_end": 1024.8,
+            "skew": 10.22
+          },
+          "epoch13_slowest_rank": {
+            "g_end": 914.0,
+            "g_to_data_done": 27.2,
+            "data_to_notify": 16.5,
+            "net_wait": 25.5,
+            "red_dur": 42.8,
+            "red_to_c_end": 3.5
+          }
+        }
+      },
+      "9a6dafb": {
+        "commit": "9a6dafb54a1bb782899ce854e5ec12d68194c5b2",
+        "verify": {
+          "status": "PASS",
+          "epochs": 2,
+          "total_checked_elems_per_epoch": 335544320,
+          "global_max_rel": 0.003891
+        },
+        "cold_l2": {
+          "slowest_p50_us": 1009.26,
+          "slowest_mean_us": 1009.91,
+          "min_us": 1001.95,
+          "p95_us": 1024.63,
+          "all_ranks_mean_us": 1000.52
+        },
+        "profile": {
+          "slowest_p50_us": 1015.48,
+          "slowest_mean_us": 1016.98,
+          "min_us": 1011.32,
+          "p95_us": 1042.14,
+          "all_ranks_mean_us": 1007.05,
+          "epoch13_cluster_mean": {
+            "d_end": 284.3,
+            "w_end": 604.4,
+            "g_end": 925.4,
+            "s_end": 829.3,
+            "c_data_done": 952.6,
+            "c_notify": 973.9,
+            "c_first_red": 988.3,
+            "c_net_wait": 16.2,
+            "c_red_dur": 35.3,
+            "c_end": 1030.4,
+            "skew": 13.18
+          },
+          "epoch13_slowest_rank": {
+            "g_end": 954.9,
+            "g_to_data_done": 21.9,
+            "data_to_notify": 52.1,
+            "net_wait": 0.0,
+            "red_dur": 38.9,
+            "red_to_c_end": 11.0
+          }
+        }
+      }
+    },
+    "set_b_three_way_pr15_aligned_warmup10": {
+      "topology": "Cross-chassis 32+32 EP64 (Set B, 8 nodes, 0 foreign NPU processes)",
+      "shared": 1,
+      "cold_l2_params": {
+        "warmup": 10,
+        "iterations": 30,
+        "measured": 20,
+        "cold_l2": 1
+      },
+      "profile_params": {
+        "warmup": 3,
+        "iterations": 13,
+        "measured": 10,
+        "profile": 1
+      },
+      "dev_d3f82da": {
+        "commit": "d3f82da8e355717096f11faf7cd467b027a7fd3b",
+        "cold_l2": {
+          "slowest_p50_us": 1078.98,
+          "slowest_mean_us": 1078.07,
+          "min_us": 1054.96,
+          "p95_us": 1109.04,
+          "all_ranks_mean_us": 1056.86
+        },
+        "profile": {
+          "slowest_p50_us": 1067.42,
+          "slowest_mean_us": 1072.39,
+          "min_us": 1054.43,
+          "p95_us": 1100.01,
+          "all_ranks_mean_us": 1058.59,
+          "epoch13_cluster_mean": {
+            "d_end": 286.7,
+            "w_end": 600.4,
+            "g_end": 920.1,
+            "s_end": 830.7,
+            "c_data_done": 943.5,
+            "c_notify": 964.1,
+            "c_first_red": 980.3,
+            "c_net_wait": 19.4,
+            "c_red_dur": 76.8,
+            "c_end": 1061.7,
+            "skew": 16.08
+          },
+          "epoch13_slowest_rank": {
+            "g_end": 919.3,
+            "g_to_data_done": 23.7,
+            "data_to_notify": 17.2,
+            "net_wait": 26.7,
+            "red_dur": 79.7,
+            "red_to_c_end": 3.4
+          }
+        }
+      },
+      "aeef1cb": {
+        "commit": "aeef1cbeb3489c55255b81d4a9eebfd1b5a16eee",
+        "cold_l2": {
+          "slowest_p50_us": 1028.42,
+          "slowest_mean_us": 1028.79,
+          "min_us": 1018.57,
+          "p95_us": 1045.61,
+          "all_ranks_mean_us": 1022.03
+        },
+        "delta_vs_dev_cold_l2_us": {
+          "slowest_p50": -50.56,
+          "slowest_mean": -49.28,
+          "min": -36.39,
+          "p95": -63.43,
+          "all_ranks_mean": -34.83
+        },
+        "profile": {
+          "slowest_p50_us": 1029.81,
+          "slowest_mean_us": 1031.1,
+          "min_us": 1021.07,
+          "p95_us": 1040.75,
+          "all_ranks_mean_us": 1025.04,
+          "epoch13_cluster_mean": {
+            "d_end": 286.0,
+            "w_end": 603.1,
+            "g_end": 923.2,
+            "s_end": 829.3,
+            "c_data_done": 945.5,
+            "c_notify": 965.6,
+            "c_first_red": 977.8,
+            "c_net_wait": 15.4,
+            "c_red_dur": 38.3,
+            "c_end": 1021.5,
+            "skew": 12.09
+          },
+          "epoch13_slowest_rank": {
+            "g_end": 906.1,
+            "g_to_data_done": 25.8,
+            "data_to_notify": 17.1,
+            "net_wait": 36.8,
+            "red_dur": 39.2,
+            "red_to_c_end": 3.1
+          }
+        }
+      },
+      "9a6dafb": {
+        "commit": "9a6dafb54a1bb782899ce854e5ec12d68194c5b2",
+        "verify": {
+          "status": "PASS",
+          "epochs": 2,
+          "total_checked_elems_per_epoch": 335544320,
+          "global_max_rel": 0.003891
+        },
+        "cold_l2": {
+          "slowest_p50_us": 1031.67,
+          "slowest_mean_us": 1035.01,
+          "min_us": 1023.46,
+          "p95_us": 1058.16,
+          "all_ranks_mean_us": 1025.88
+        },
+        "delta_vs_dev_cold_l2_us": {
+          "slowest_p50": -47.31,
+          "slowest_mean": -43.06,
+          "min": -31.5,
+          "p95": -50.88,
+          "all_ranks_mean": -30.98
+        },
+        "delta_vs_aeef1cb_cold_l2_us": {
+          "slowest_p50": 3.25,
+          "slowest_mean": 6.22,
+          "min": 4.89,
+          "p95": 12.55,
+          "all_ranks_mean": 3.85
+        },
+        "profile": {
+          "slowest_p50_us": 1037.89,
+          "slowest_mean_us": 1038.36,
+          "min_us": 1030.18,
+          "p95_us": 1053.1,
+          "all_ranks_mean_us": 1028.65,
+          "epoch13_cluster_mean": {
+            "d_end": 289.7,
+            "w_end": 607.8,
+            "g_end": 927.8,
+            "s_end": 834.0,
+            "c_data_done": 954.6,
+            "c_notify": 974.7,
+            "c_first_red": 994.9,
+            "c_net_wait": 20.8,
+            "c_red_dur": 35.7,
+            "c_end": 1037.4,
+            "skew": 13.17
+          },
+          "epoch13_slowest_rank": {
+            "g_end": 940.3,
+            "g_to_data_done": 28.1,
+            "data_to_notify": 20.9,
+            "net_wait": 12.6,
+            "red_dur": 36.1,
+            "red_to_c_end": 4.7
+          }
+        }
+      }
+    }
+  }
 }

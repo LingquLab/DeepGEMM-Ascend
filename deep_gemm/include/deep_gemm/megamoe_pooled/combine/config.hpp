@@ -50,6 +50,25 @@ __aicore__ inline Groups groups(uint32_t n) {
     return s > 0u && s < n ? Groups{s, n - s} : Groups{};
 }
 
+// Dynamic cross-pool Combine Reduce helper sizing for 5-pool execution:
+// when Pool C already has >=16 native AIVs (Send fixed at 8, 9 QPs) and
+// Pool W is present, idle Pool W AIVs join after S_end as dedicated Reduce
+// helpers [nc, nc + nw) (32C sweet spot: 8 Send + 24 Reduce, zero G_end
+// impact; 48C with Pool S regressed EP64 slowest P50 +1.87 us and EP32
+// 48-AIV +1.20 us due to L2/HBM contention and 48-slot tail skew).
+__aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw) {
+    if (nc >= 16u && nw >= 1u && nc + nw <= kMaxAIVCores &&
+        groups(nc + nw).send == groups(nc).send) {
+        return nc + nw;
+    }
+    return nc;
+}
+__aicore__ inline uint32_t full5_combine_total_workers(const RunConfig& run) {
+    return full5_combine_total_workers(
+        run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)],
+        run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)]);
+}
+
 struct ReduceRange {
     uint32_t begin, end, stride;
     __aicore__ uint32_t count() const {
@@ -62,12 +81,13 @@ struct ReduceRange {
 // Reduce. Dedicated Reduce workers [g.send, n) own slots [0, g.reduce).
 // When g.reduce <= g.send (including 16-AIV 8+8), keep the exact 9:8 weight
 // (72 vs 64 on BS1024). When g.reduce > g.send (e.g. 24-AIV 8+16, 32-AIV 8+24),
-// give each dedicated worker a fixed 9-token head-start matching S1..S7's ~8 us
-// late entry and split the remainder evenly across all (g.reduce + collab)
-// workers so both groups finish within <1 us across BS256/BS1024.
+// give each dedicated worker a fixed 4-token head-start matching S1..S7's ~3.1 us
+// measured late entry after Stage 14B kNotifyBurst=16 + R0/S0 sync aggregation
+// (was 9 tokens, which left 24 dedicated reducers +5.48 us behind S1..S7 on
+// EP32 full_aiv32: 33.76 vs 28.28 us). Both groups finish within <0.5 us.
 // Both groups take contiguous slices (stride == 1) for coalesced output_y writes
 // and batch UB metadata prefetch.
-inline constexpr uint32_t kDedicatedReduceHeadStartTokens = 9u;
+inline constexpr uint32_t kDedicatedReduceHeadStartTokens = 4u;
 __aicore__ inline uint32_t reduce_workers(uint32_t n) { return n <= 1u ? 1u : n - 1u; }
 __aicore__ inline uint32_t reduce_slot(uint32_t id, uint32_t n) {
     if (n <= 1u) return 0u;
@@ -135,7 +155,7 @@ struct PeerChannelIndex {
 static_assert(sizeof(PeerChannelIndex) == 8u);
 
 struct PrivateLayout {
-    uint64_t data_done, notify_done, reduce_done, errors, all_rank_ready, pool_stop, tasks;
+    uint64_t data_done, notify_done, reduce_done, errors, all_rank_ready, pool_stop, any_error, tasks;
     uint64_t peer_channels, peer_channel_stride, bytes;
     __aicore__ uint64_t send_done(uint32_t s, uint32_t i, Groups g) const {
         return uint64_t{s} * g.send + i;
@@ -150,7 +170,8 @@ __aicore__ inline PrivateLayout private_layout(uint32_t slots, uint32_t workers,
     p.errors = p.reduce_done + reduce_workers(workers);
     p.all_rank_ready = p.errors + workers;
     p.pool_stop = p.all_rank_ready + 1u;
-    p.tasks = (p.pool_stop + 1u) * kSignalStrideBytes;
+    p.any_error = p.pool_stop + 1u;
+    p.tasks = (p.any_error + 1u) * kSignalStrideBytes;
     uint64_t bytes = 0;
     if (!checked_mul_u64(uint64_t{slots} * g.send, sizeof(SlotTask), bytes) ||
         !checked_add_u64(p.tasks, bytes, bytes) ||

@@ -766,6 +766,13 @@ static void test_partition_and_capacity() {
     REQUIRE(c::groups(24u).send == 8u && c::groups(24u).reduce == 16u);
     REQUIRE(c::groups(32u).send == 8u && c::groups(32u).reduce == 24u);
     REQUIRE(c::groups(40u).send == 8u && c::groups(40u).reduce == 32u);
+    REQUIRE(c::full5_combine_total_workers(16u, 16u) == 32u);
+    REQUIRE(c::full5_combine_total_workers(24u, 8u) == 32u);
+    REQUIRE(c::full5_combine_total_workers(16u, 0u) == 16u);
+    REQUIRE(c::full5_combine_total_workers(8u, 8u) == 8u);
+    REQUIRE(c::reduce_workers(48u) == 47u && c::reduce_range(0u, 48u, 1024u).count() == 0u);
+    REQUIRE(c::reduce_range(8u, 48u, 1024u).count() == 23u && c::reduce_range(47u, 48u, 1024u).count() == 22u);
+    REQUIRE(c::reduce_range(1u, 48u, 1024u).count() == 19u && c::reduce_range(7u, 48u, 1024u).count() == 18u);
     for (uint32_t n : {1u, 2u, 3u, 4u, 6u, 16u, 24u, 32u, 40u})
         for (uint32_t tokens : {0u, 1u, 7u, 8u, 9u, 39u, 256u, 1024u}) {
             std::vector<uint32_t> seen(tokens, 0u);
@@ -787,11 +794,15 @@ static void test_partition_and_capacity() {
     REQUIRE(c::reduce_workers(16u) == 15u && c::reduce_range(0u, 16u, 1024u).count() == 0u);
     REQUIRE(c::reduce_range(8u, 16u, 1024u).count() == 72u && c::reduce_range(1u, 16u, 1024u).count() == 64u);
     REQUIRE(c::reduce_range(8u, 16u, 1024u).stride == 1u && c::reduce_range(1u, 16u, 1024u).stride == 1u);
-    // On 32-AIV (8 Send + 24 Reduce) BS1024: 9-token head-start yields 35..36
-    // dedicated tokens vs 26 collab tokens (31 active reducers, 9 QPs unchanged).
+    // On 24-AIV (8 Send + 16 Reduce) and 32-AIV (8 Send + 24 Reduce) BS1024:
+    // 4-token head-start yields 45..46 vs 41..42 (24-AIV) and 33..34 vs 29..30
+    // (32-AIV) so dedicated and collaborative reducers finish within <0.5 us.
+    REQUIRE(c::reduce_workers(24u) == 23u && c::reduce_range(0u, 24u, 1024u).count() == 0u);
+    REQUIRE(c::reduce_range(8u, 24u, 1024u).count() == 46u && c::reduce_range(23u, 24u, 1024u).count() == 45u);
+    REQUIRE(c::reduce_range(1u, 24u, 1024u).count() == 42u && c::reduce_range(7u, 24u, 1024u).count() == 41u);
     REQUIRE(c::reduce_workers(32u) == 31u && c::reduce_range(0u, 32u, 1024u).count() == 0u);
-    REQUIRE(c::reduce_range(8u, 32u, 1024u).count() == 36u && c::reduce_range(31u, 32u, 1024u).count() == 35u);
-    REQUIRE(c::reduce_range(1u, 32u, 1024u).count() == 26u && c::reduce_range(7u, 32u, 1024u).count() == 26u);
+    REQUIRE(c::reduce_range(8u, 32u, 1024u).count() == 34u && c::reduce_range(31u, 32u, 1024u).count() == 33u);
+    REQUIRE(c::reduce_range(1u, 32u, 1024u).count() == 30u && c::reduce_range(7u, 32u, 1024u).count() == 29u);
     ShapeConfig s{1, 0, 1, 2, 1, 1, 32, 5120, 2304, 1, 0};
     const auto ub = c::ub_plan(s, true, true);
     REQUIRE(ub.ok && ub.q < s.hidden && ub.used <= deep_gemm::UBSizeBytes);

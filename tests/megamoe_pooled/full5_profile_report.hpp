@@ -7,6 +7,7 @@
 #ifndef __CCE__
 
 #include "full5_profile.hpp"
+#include <deep_gemm/megamoe_pooled/combine/config.hpp>
 #include <deep_gemm/megamoe_pooled/weights/config.hpp>
 
 #include <algorithm>
@@ -306,7 +307,8 @@ inline RankProfileSummary summarize_rank_profile(
         }
     }
 
-    // 6. Pool C (Combine) 9-stage milestones from LightRecord.
+    // 6. Pool C (Combine) 9-stage milestones from LightRecord (including any
+    // dynamic Pool W Reduce helpers occupying slots [num_c, total_c)).
     {
         uint64_t first_send = std::numeric_limits<uint64_t>::max();
         uint64_t max_data_done = 0u;
@@ -314,7 +316,8 @@ inline RankProfileSummary summarize_rank_profile(
         uint64_t first_reduce = std::numeric_limits<uint64_t>::max();
         uint64_t max_reduce_done = 0u;
         uint64_t c_end_tick = 0u;
-        for (uint32_t i = 0u; i < s.num_c && i < kMaxProfileWorkersPerPool; ++i) {
+        const uint32_t total_c = p::combine::full5_combine_total_workers(s.num_c, s.num_w);
+        for (uint32_t i = 0u; i < total_c && i < kMaxProfileWorkersPerPool; ++i) {
             const auto& r = prof.combine_light[i];
             if (r.epoch != epoch) continue;
             if (r.ticks[pooled_combine_trace::first_send] > 0u)
@@ -676,8 +679,8 @@ inline void write_chrome_trace_json(
         }
     }
 
-    // Pool C Combine stage spans
-    const uint32_t nc = run.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kC)];
+    // Pool C Combine stage spans (native Pool C + dynamic Pool W Reduce helpers)
+    const uint32_t nc = p::combine::full5_combine_total_workers(run);
     for (uint32_t wid = 0u; wid < nc && wid < kMaxProfileWorkersPerPool; ++wid) {
         const auto& r = prof.combine_light[wid];
         if (r.epoch != epoch) continue;

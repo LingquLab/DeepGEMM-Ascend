@@ -1457,7 +1457,7 @@ void reset_workspace_for_epoch(
     if (temp.num_comm_channels > 0u) {
         p::RunConfig fake = temp;
         fake.regions.c_private_progress.offset = 0u;
-        c::prepare_host_channels(fake, c_priv_img.data());
+        c::prepare_host_channels(fake, c_priv_img.data(), c::full5_combine_total_workers(temp));
     }
     acl_check(aclrtMemcpyAsync(ws_dev + regs.c_private_progress.offset, regs.c_private_progress.bytes,
                                c_priv_img.data(), c_priv_img.size(), ACL_MEMCPY_HOST_TO_DEVICE, rt.stream),
@@ -1507,7 +1507,7 @@ void execute(Runtime& rt, const Full5Options& o) {
     run.reserved = o.gmm_opt & ~3u;
 
     const auto d_priv = d::recommended_dispatch_private_sizes(run.shape, false);
-    const auto c_priv = c::private_sizes(run.shape, o.nc);
+    const auto c_priv = c::private_sizes(run.shape, c::full5_combine_total_workers(o.nc, o.nw));
     p::PoolPrivateSizes priv{};
     priv.d_send_staging_bytes = d_priv.d_send_staging_bytes;
     priv.d_recv_inbox_bytes = d_priv.d_recv_inbox_bytes;

@@ -774,7 +774,7 @@ static void init_rank(Full5Rank& st, uint32_t R, uint32_t r, uint32_t E, uint32_
     sh.hidden = H; sh.intermediate_hidden = I; sh.num_block_slots = B;
 
     const auto d_priv = recommended_dispatch_private_sizes(sh, false);
-    const auto c_priv = comb::private_sizes(sh, nc);
+    const auto c_priv = comb::private_sizes(sh, comb::full5_combine_total_workers(nc, nw));
     PoolPrivateSizes priv{};
     priv.d_send_staging_bytes = d_priv.d_send_staging_bytes;
     priv.d_recv_inbox_bytes = d_priv.d_recv_inbox_bytes;
@@ -932,6 +932,7 @@ static void launch_cluster_full5(std::vector<std::unique_ptr<Full5Rank>>& ranks)
         const uint32_t ng = st->cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)];
         const uint32_t ns = st->cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kS)];
         const uint32_t nc = st->cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
+        const uint32_t c_total = comb::full5_combine_total_workers(st->cfg);
 
         for (uint32_t i = 0u; i < nd; ++i) {
             threads.emplace_back([st, i, nd]() {
@@ -941,11 +942,38 @@ static void launch_cluster_full5(std::vector<std::unique_ptr<Full5Rank>>& ranks)
             });
         }
         for (uint32_t i = 0u; i < nw; ++i) {
-            threads.emplace_back([st, i, nw]() {
+            threads.emplace_back([&ranks, st, i, nw, nc, c_total]() {
                 weights::WeightsPlan plan{};
                 weights::load_weights_plan(st->cfg, plan);
                 CpuWeightsExpander exp{};
                 weights::run_weights_worker<HostAtomicMemOps>(plan, i, nw, exp);
+                if (c_total > nc && i < c_total - nc) {
+                    const uint32_t ep = st->cfg.epoch;
+                    const auto p = comb::private_layout(st->cfg.shape.num_block_slots, c_total, st->cfg.shape.num_ranks);
+                    for (;;) {
+                        const uint64_t ws = st->cfg.workspace_base;
+                        const auto& regs = st->cfg.regions;
+                        if (HostAtomicMemOps::load32(signal_ptr(ws, regs.s_end, 0u)) == ep ||
+                            HostAtomicMemOps::load32(signal_ptr(ws, regs.g_end, 0u)) == ep ||
+                            HostAtomicMemOps::load32(signal_ptr(ws, regs.c_end, 0u)) == ep ||
+                            HostAtomicMemOps::load32(signal_ptr(ws, regs.local_stop, 0u)) == ep ||
+                            HostAtomicMemOps::load32(signal_ptr(ws, regs.c_private_progress, p.pool_stop)) == ep) {
+                            break;
+                        }
+                        bool aborted = false;
+                        for (uint32_t k = 0u; k < kNumPools; ++k) {
+                            if (HostAtomicMemOps::load32(signal_ptr(ws, regs.abort_slots, k)) == ep) {
+                                aborted = true;
+                                break;
+                            }
+                        }
+                        if (aborted) break;
+                        std::this_thread::yield();
+                    }
+                    Full5CombineIO io(ranks, *st, nc + i, c_total);
+                    comb::Engine<Full5CombineIO> eng(io, nc + i, c_total);
+                    while (eng.step() == comb::Progress::pending) std::this_thread::yield();
+                }
             });
         }
         for (uint32_t i = 0u; i < ng; ++i) {
@@ -961,9 +989,9 @@ static void launch_cluster_full5(std::vector<std::unique_ptr<Full5Rank>>& ranks)
             });
         }
         for (uint32_t i = 0u; i < nc; ++i) {
-            threads.emplace_back([&ranks, st, i, nc]() {
-                Full5CombineIO io(ranks, *st, i, nc);
-                comb::Engine<Full5CombineIO> eng(io, i, nc);
+            threads.emplace_back([&ranks, st, i, c_total]() {
+                Full5CombineIO io(ranks, *st, i, c_total);
+                comb::Engine<Full5CombineIO> eng(io, i, c_total);
                 while (eng.step() == comb::Progress::pending) std::this_thread::yield();
             });
         }
@@ -1266,6 +1294,72 @@ static void test_full5_five_pool_abort() {
     std::printf("[PASS] test_full5_five_pool_abort (2-rank 5-pool clean drain, DEnd=WEnd=SEnd=GEnd=CEnd=0)\n");
 }
 
+// Case 5: Pool W dynamic Combine Reduce helper (nc=16, nw=8 -> 24 total Combine workers:
+// 8 Send + 16 Reduce, verifying both normal exact output_y and clean cross-rank abort).
+static void test_full5_pool_w_dynamic_reduce_helper() {
+    const uint32_t R = 2u, L = 2u, E = R * L, F = 1u, T = 48u, Tmax = 48u, P = 2u, H = 1024u, I = 512u, B = 4u;
+    const uint32_t ng = 4u, nd = 4u, nw = 8u, ns = 4u, nc = 16u;
+    CHECK(comb::full5_combine_total_workers(nc, nw) == 24u);
+    {
+        std::vector<std::unique_ptr<Full5Rank>> ranks;
+        std::mt19937 rng(20261223u);
+        const uint8_t fp8_vals[] = {0x38u, 0x3cu, 0xb8u, 0x30u};
+        const uint8_t fp4_vals[] = {0x0u, 0x1u, 0x2u, 0xau};
+        for (uint32_t r = 0u; r < R; ++r) {
+            ranks.push_back(std::make_unique<Full5Rank>());
+            init_rank(*ranks[r], R, r, E, F, T, Tmax, P, H, I, B, ng, nd, nw, ns, nc, 13u, false, true);
+            auto& st = *ranks[r];
+            for (auto& v : st.input_x) v = fp8_vals[rng() % 4];
+            for (size_t i = 0u; i < st.w4_l1.sz; ++i) st.w4_l1.data()[i] = static_cast<uint8_t>(fp4_vals[rng() % 4] | (fp4_vals[rng() % 4] << 4));
+            for (size_t i = 0u; i < st.w4_l2.sz; ++i) st.w4_l2.data()[i] = static_cast<uint8_t>(fp4_vals[rng() % 4] | (fp4_vals[rng() % 4] << 4));
+            for (auto& v : st.shared_w1) v = fp8_vals[rng() % 4];
+            for (auto& v : st.shared_w2) v = fp8_vals[rng() % 4];
+            for (uint32_t t = 0u; t < T; ++t) {
+                for (uint32_t p = 0u; p < P; ++p) {
+                    st.topk_idx[t * P + p] = static_cast<int64_t>((r + t + p) % E);
+                    st.topk_weights[t * P + p] = 0.25f + 0.1f * static_cast<float>(p);
+                }
+            }
+        }
+        wire_full5_channels(ranks, nd, nc);
+        launch_cluster_full5(ranks);
+        for (uint32_t r = 0u; r < R; ++r) {
+            const auto& st = *ranks[r];
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.d_end, 0u) == 13u);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.w_end, 0u) == 13u);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.g_end, 0u) == 13u);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.s_end, 0u) == 13u);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.c_end, 0u) == 13u);
+            const auto p = comb::private_layout(B, 24u, R);
+            for (uint32_t wid = 1u; wid < 24u; ++wid) {
+                const uint32_t rslot = comb::reduce_slot(wid, 24u);
+                CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.c_private_progress, p.reduce_done + rslot) == 13u);
+            }
+        }
+        verify_cluster_output_y(ranks);
+    }
+    {
+        std::vector<std::unique_ptr<Full5Rank>> ranks;
+        for (uint32_t r = 0u; r < R; ++r) {
+            ranks.push_back(std::make_unique<Full5Rank>());
+            init_rank(*ranks[r], R, r, E, 0u, 8u, 8u, P, H, I, B, ng, nd, nw, ns, nc, 15u);
+            for (uint32_t t = 0u; t < 8u; ++t) {
+                ranks[r]->topk_idx[t * P + 0u] = 0; ranks[r]->topk_idx[t * P + 1u] = 2;
+                ranks[r]->topk_weights[t * P + 0u] = 0.5f; ranks[r]->topk_weights[t * P + 1u] = 0.5f;
+            }
+        }
+        ranks[0]->topk_idx[1] = (1LL << 32);
+        wire_full5_channels(ranks, nd, nc);
+        launch_cluster_full5(ranks);
+        for (uint32_t r = 0u; r < R; ++r) {
+            const auto& st = *ranks[r];
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.c_end, 0u) == 0u);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.d_end, 0u) == 0u);
+        }
+    }
+    std::printf("[PASS] test_full5_pool_w_dynamic_reduce_helper (R=2, nc=16+nw=8->24C exact Y + abort drain)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1273,6 +1367,7 @@ int main() {
     test_full5_b1_f2_l7_rms_multi_epoch();
     test_full5_multirank_r4_end_to_end();
     test_full5_five_pool_abort();
+    test_full5_pool_w_dynamic_reduce_helper();
     std::printf("ALL Stage 4 FULL 5-POOL (D+W+G+S+C) CPU integration tests PASSED.\n");
     return 0;
 }

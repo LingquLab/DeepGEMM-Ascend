@@ -180,8 +180,7 @@ struct IO {
         if (copied) ++row_batches;
     }
     uint32_t simt_batches = 0, simt_fallbacks = 0, deferred_mte_flushes = 0;
-    uint32_t unsignaled_batches = 0, ordered_batches = 0, checkpoint_nops = 0;
-    bool enable_simt_batch = false, has_unsignaled_data = false;
+    bool enable_simt_batch = false;
     std::vector<std::pair<uintptr_t, uintptr_t>> deferred_mte;
     bool supports_simt_batch() const { return enable_simt_batch; }
     bool poll_all_ready_fast(bool& ready_out) const {
@@ -190,8 +189,7 @@ struct IO {
     }
     bool mte_idle() const { return mte.idle() && deferred_mte.empty(); }
     bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
-                             uint64_t* block_goals, bool defer_mte = false,
-                             bool ordered_cqe = true);
+                             uint64_t* block_goals, bool defer_mte = false);
     void select_rows(uint32_t s, uint32_t begin, uint32_t end, uint32_t ub_offset) {
         REQUIRE(begin < end && end <= kBlockM && ub_offset + (end - begin) * sizeof(RowDesc) <= c::kRowCacheBytes);
         row_slot = s; row_begin = begin; row_end = end; row_ub_offset = ub_offset;
@@ -225,7 +223,7 @@ struct IO {
     void flush_ready() { ++ready_flushes; }
     uint32_t transport_error() const { return fault; }
     bool completed(uint64_t goal) const { return retired >= goal; }
-    bool drained() const { return mte_idle() && issued == retired && !has_unsignaled_data && !pending_control && !fault; }
+    bool drained() const { return mte_idle() && issued == retired && !pending_control && !fault; }
     uint32_t drain_counts[6]{};
     void drain_mte(c::DrainReason why) {
         REQUIRE(!mte_idle());
@@ -246,11 +244,7 @@ struct IO {
         mte.drain();
     }
     void flush_data(uint32_t threshold) {
-        if (staged >= threshold) { ++data_flushes; staged = 0; has_unsignaled_data = false; }
-    }
-    void ensure_data_signaled() {
-        if (staged) { flush_data(1u); }
-        else if (has_unsignaled_data) { ++checkpoint_nops; has_unsignaled_data = false; }
+        if (staged >= threshold) { ++data_flushes; staged = 0; }
     }
     bool send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t& goal);
     bool notify(uint32_t peer, bool abort);
@@ -512,7 +506,7 @@ bool IO::stopped(c::StopSite) const {
 }
 void IO::poll_data() {
     ++data_polls;
-    if (!fast_cq || has_unsignaled_data) return;
+    if (!fast_cq) return;
     for (auto it = world.packets.begin(); it != world.packets.end();) {
         if (it->owner != this || it->kind != 0) { ++it; continue; }
         REQUIRE(it->sequence == retired + 1u);
@@ -564,7 +558,7 @@ bool IO::send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t&
     return true;
 }
 bool IO::send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
-                             uint64_t* block_goals, bool defer_mte, bool ordered_cqe) {
+                             uint64_t* block_goals, bool defer_mte) {
     if (!enable_simt_batch || !count || count > c::kRowBatchBlocks) return false;
     uint32_t total_rows = 0u;
     for (uint32_t k = 0; k < count; ++k) total_rows += batch[k].end - batch[k].begin;
@@ -630,13 +624,6 @@ bool IO::send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
             if (urma_first) send_order.push_back(1u);
         }
         ++data_flushes;
-        if (ordered_cqe) {
-            ++ordered_batches;
-            has_unsignaled_data = false;
-        } else {
-            ++unsignaled_batches;
-            has_unsignaled_data = true;
-        }
     }
     if (defer_mte && deferred_mte.size() + mte_items.size() <= c::kMaxDeferredMteJobs) {
         for (const auto& m : mte_items) {
@@ -1969,7 +1956,7 @@ static void test_waits_and_failures() {
 
 static void test_simt_batch_send() {
     // 1. Full 8-rank multi-block mixed URMA/MTE + shared-expert replay with SIMT batch path enabled:
-    //    verify parallel batch probe, unsignaled intermediate batches + final ordered CQE.
+    //    verify parallel batch probe and deferred MTE drain.
     {
         World world(8, 128, 3, 1, 32, 6);
         world.peer_mte = true;
@@ -1980,23 +1967,18 @@ static void test_simt_batch_send() {
             }
         world.finish();
         world.verify();
-        uint32_t total_simt = 0, total_defer = 0, total_unsignaled = 0, total_ordered = 0;
-        uint32_t total_probes = 0, total_descs = 0;
+        uint32_t total_simt = 0, total_defer = 0, total_probes = 0, total_descs = 0;
         for (auto& rank : world.ranks)
             for (uint32_t i = 0; i < c::groups(6).send; ++i) {
                 auto& io = *rank->adapters[i];
                 total_simt += io.simt_batches;
                 total_defer += io.deferred_mte_flushes;
-                total_unsignaled += io.unsignaled_batches;
-                total_ordered += io.ordered_batches;
                 total_probes += io.fast_probe_calls;
                 total_descs += io.fast_desc_calls;
-                REQUIRE(!io.has_unsignaled_data);
             }
-        REQUIRE(total_simt > 0u && total_defer > 0u && total_unsignaled > 0u &&
-                total_ordered > 0u && total_probes > 0u && total_descs > 0u);
+        REQUIRE(total_simt > 0u && total_defer > 0u && total_probes > 0u && total_descs > 0u);
     }
-    // 2. Ring-reuse window drain (slots < nblocks): MUST keep ordered_cqe on every batch!
+    // 2. Ring-reuse window drain (slots < nblocks) with parallel batch probe wraparound.
     {
         World world(4, 160, 3, 0, 2, 4);
         world.peer_mte = true;
@@ -2009,13 +1991,13 @@ static void test_simt_batch_send() {
         }
         world.finish();
         world.verify();
+        uint32_t total_probes = 0;
         for (auto& rank : world.ranks)
-            for (uint32_t i = 0; i < c::groups(4).send; ++i) {
-                REQUIRE(rank->adapters[i]->unsignaled_batches == 0u);
-                REQUIRE(rank->adapters[i]->ordered_batches > 0u);
-            }
+            for (uint32_t i = 0; i < c::groups(4).send; ++i)
+                total_probes += rank->adapters[i]->fast_probe_calls;
+        REQUIRE(total_probes > 0u);
     }
-    // 2. Odd segments + ring-reuse window drain + backpressure fallback to scalar.
+    // 3. Backpressure fallback to scalar under small queue capacity.
     {
         World world(4, 160, 3, 0, 4, 4);
         world.peer_mte = true;
@@ -2032,28 +2014,16 @@ static void test_simt_batch_send() {
                 fallbacks += rank->adapters[i]->simt_fallbacks;
         REQUIRE(fallbacks > 0u);
     }
-    // 3. Invalid route inside a multi-block batch must cleanly fall back to scalar
+    // 4. Invalid route inside a multi-block batch must cleanly fall back to scalar
     //    and publish exact kInvalidParamOrRoute without corrupting completion state.
     {
         World world(8, 160, 3, 0, 32, 4);
         auto& r = *world.ranks[0];
         for (auto& io : r.adapters) { io->enable_simt_batch = true; io->queue_capacity = 256; }
         REQUIRE(r.blocks.size() >= 4u && !r.blocks[2].empty());
-        // Corrupt the first row of block 2 after all blocks and DEnd are published
-        // (single-op snapshot order) so the 2-block ramp-up batch is unsignaled and
-        // scalar fallback fails on block 2 with staged == 0, triggering a checkpoint NOP.
         r.blocks[2][0].return_id = 999999u;
-        world.hold_gdone = 0u;
-        for (uint32_t step = 0; step < 30 && r.published < r.blocks.size(); ++step) world.progress();
-        world.hold_gdone = kNone;
         for (uint32_t step = 0; step < 80; ++step) world.progress();
         REQUIRE(r.adapters[0]->stopped());
-        uint32_t nops = 0;
-        for (uint32_t i = 0; i < c::groups(4).send; ++i) {
-            REQUIRE(!r.adapters[i]->has_unsignaled_data);
-            nops += r.adapters[i]->checkpoint_nops;
-        }
-        REQUIRE(nops > 0u);
         REQUIRE(error_slot_ptr(r.run.workspace_base, r.run.regions, PoolId::kC)->record.code ==
                 static_cast<uint32_t>(ErrorCode::kInvalidParamOrRoute));
     }

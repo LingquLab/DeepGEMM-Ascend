@@ -39,7 +39,7 @@ struct Queue {
     __gm__ TileXR::UDMAWQCtx* sq = nullptr;
     __gm__ TileXR::UDMACQCtx* cq = nullptr;
     __ubuf__ uint8_t* scratch;
-    uint32_t head = 0, committed = 0, signaled_head = 0, tail = 0, cq_tail = 0, posted_cq = 0, staged = 0;
+    uint32_t head = 0, committed = 0, tail = 0, cq_tail = 0, posted_cq = 0, staged = 0;
     uint32_t error = 0, qp = 0, domain = 0, device = 0, physical_sq = 0, physical_cq = 0;
     uint64_t issued = 0, retired = 0;
 #ifdef DEEP_GEMM_COMBINE_D7
@@ -78,7 +78,7 @@ struct Queue {
             error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
         }
         TileXR::UDMADeviceQueueState mem;
-        head = committed = signaled_head = mem.Load(sq->headAddr);
+        head = committed = mem.Load(sq->headAddr);
         tail = mem.Load(sq->tailAddr);
         cq_tail = posted_cq = mem.Load(cq->tailAddr);
         if (head != tail) { error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false; }
@@ -122,42 +122,7 @@ struct Queue {
         trace.publish(staged, copy_begin, copy_done, db_begin, DeviceMemOps::now_cycle());
 #endif
         committed = head;
-        signaled_head = head;
         staged = 0;
-    }
-
-    __aicore__ bool has_unsignaled() const { return sq && !error && committed != signaled_head; }
-
-    // Append one hardware-validated fencing NOP WQE (opcode 0x11) to retire
-    // prior unsignaled WRITEs when an epoch ends on an all-MTE tail or aborts.
-    __aicore__ bool flush_checkpoint_nop() {
-        if (!has_unsignaled() || staged) return true;
-        if (!can_reserve_batch(1u, 1u)) return false;
-        auto* wqe = scratch;
-        TileXR::UDMAClearWqeScratch(wqe, kWqeBytes);
-        auto* sqe = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe);
-        sqe->sqeBbIdx = head % sq->depth;
-        sqe->opcode = 0x11u;
-        sqe->flag = TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION | 0x0Du;
-        sqe->owner = ((head / sq->depth) & 1u) == 0u ? 1u : 0u;
-        asc_sync_data_barrier(DSB_UB);
-        fence<PIPE_S, PIPE_MTE3>(6u);
-        const uint32_t start = committed % sq->depth;
-        asc_copy_ub2gm_align(
-            reinterpret_cast<__gm__ uint8_t*>(sq->bufAddr + uint64_t{start} * kWqeBytes),
-            wqe, 1, kWqeBytes, static_cast<asc_store_l2_cache_mode>(12),
-            kWqeBytes, kWqeBytes);
-        fence<PIPE_MTE3, PIPE_S>(6u);
-        asc_sync_data_barrier(DSB_DDR);
-        ++head;
-        ++issued;
-        TileXR::UDMADeviceQueueState mem;
-        mem.Store(sq->headAddr, head);
-        mem.Store(sq->wqeCntAddr, ++posted_cq);
-        TileXR::UDMARingDoorbell(head, sq);
-        committed = head;
-        signaled_head = head;
-        return true;
     }
 
     __aicore__ bool can_reserve_batch(uint32_t wqes, uint32_t batches) const {
@@ -168,15 +133,11 @@ struct Queue {
 
     // Publish an externally built UB WQE slice (from SIMT VF) directly to GM SQ.
     // Caller must ensure staged == 0 and head == committed before calling.
-    // When pre_flagged is true, the VF already set (or intentionally omitted)
-    // ORDERED_COMPLETION and PIPE_V -> PIPE_MTE3 ordering was established.
-    // When signaled is false, intermediate data batches ring the doorbell
-    // without STRONG_ORDER or CQE generation; a subsequent signaled batch (or
-    // flush_checkpoint_nop()) retires all prior WQEs in one CQE.
-    __aicore__ void flush_external(__ubuf__ uint8_t* buf, uint32_t rows,
-                                   bool pre_flagged = false, bool signaled = true) {
+    // When pre_flagged is true, the VF already set ORDERED_COMPLETION and
+    // PIPE_V -> PIPE_MTE3 ordering was established, avoiding a PIPE_S stall.
+    __aicore__ void flush_external(__ubuf__ uint8_t* buf, uint32_t rows, bool pre_flagged = false) {
         if (!rows || error) return;
-        if (!pre_flagged && signaled) {
+        if (!pre_flagged) {
             auto* last = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(buf + (rows - 1u) * kWqeBytes);
             last->flag = TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
             asc_sync_data_barrier(DSB_UB);
@@ -204,7 +165,7 @@ struct Queue {
         issued += rows;
         TileXR::UDMADeviceQueueState mem;
         mem.Store(sq->headAddr, head);
-        if (signaled) mem.Store(sq->wqeCntAddr, ++posted_cq);
+        mem.Store(sq->wqeCntAddr, ++posted_cq);
 #ifdef DEEP_GEMM_COMBINE_D7
         const auto db_begin = DeviceMemOps::now_cycle();
 #endif
@@ -213,7 +174,6 @@ struct Queue {
         trace.publish(rows, copy_begin, copy_done, db_begin, DeviceMemOps::now_cycle());
 #endif
         committed = head;
-        if (signaled) signaled_head = head;
     }
 
     // bind() has verified both fixed depths. Reserve room for the completion
@@ -352,8 +312,8 @@ struct Queue {
         return submit(sequence);
     }
 
-    // Continue the bounded poll only when at least one signaled CQE is pending.
-    __aicore__ bool can_poll() const { return sq && !error && tail != committed && posted_cq != cq_tail; }
+    // Continue the bounded poll only after retiring a valid, available CQE.
+    __aicore__ bool can_poll() const { return sq && !error && tail != committed; }
     __aicore__ bool poll_one() {
         if (!can_poll()) return false;
 #ifdef DEEP_GEMM_COMBINE_D7
@@ -623,7 +583,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
             w[6] = (uint64_t{peer->local_token} << 32u) | row_bytes;
             w[7] = src;
             ++u;
-            if (header->ordered_cqe && u == total_urma) {
+            if (u == total_urma) {
                 reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe_bytes)->flag =
                     TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
             }

@@ -181,7 +181,7 @@ struct alignas(64) SimtBatchHeader {
     uint64_t shared_out_base, shared_out_bytes;
     uint64_t max_return_id;
     uint32_t row_bytes, num_ranks, self_rank, max_tokens, num_tokens, num_topk;
-    uint32_t block_count, total_rows, start_head, uniform16, ordered_cqe;
+    uint32_t block_count, total_rows, start_head, uniform16;
     uint32_t slot[kRowBatchBlocks];
     uint32_t begin[kRowBatchBlocks];
     uint32_t kind[kRowBatchBlocks];

@@ -420,7 +420,6 @@ struct Engine {
             return;
         }
         const auto reason = push_burst(slots, limit);
-        if (reason == DrainReason::tail) io.ensure_data_signaled();
         const bool live = !io.mte_idle();
         if (live) io.drain_mte(reason);
         if (reason == DrainReason::abort) return;
@@ -466,19 +465,9 @@ struct Engine {
                             return interruption();
                         }
                         const bool window = needs_window_drain();
-#ifdef DEEP_GEMM_COMBINE_D7
-                        const bool ordered_cqe = true;
-#else
-                        // When no slot wraparound is possible (!window), omit
-                        // mid-stream STRONG_ORDER/CQE on intermediate batches
-                        // and let the final batch (or checkpoint NOP on an
-                        // all-MTE tail) retire all WQEs with one ordered CQE.
-                        const bool ordered_cqe = window || (submitted + count >= limit);
-#endif
                         uint64_t block_goals[kRowBatchBlocks]{};
                         io.begin_slot();
-                        const bool batched = io.send_prepared_batch(batch, count, block_goals,
-                                                                    !window, ordered_cqe);
+                        const bool batched = io.send_prepared_batch(batch, count, block_goals, !window);
                         io.end_slot();
                         if (batched) {
                             if (io.transport_error()) {
@@ -835,7 +824,6 @@ struct Engine {
             prefetch_primed = false;
             io.finish_reduce();
             if (!io.mte_idle()) io.drain_mte(DrainReason::abort);
-            if (id < g.send) io.ensure_data_signaled();
             if (id == 0u && check_d_end()) {
                 if (abort_peer < io.run.shape.num_ranks) {
                     if (io.notify(abort_peer, true)) ++abort_peer;

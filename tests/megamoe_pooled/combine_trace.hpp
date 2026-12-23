@@ -247,18 +247,16 @@ struct Observer : c::DeviceIO<Out, RMS> {
         return posted;
     }
     __aicore__ bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
-                                        uint64_t* block_goals, bool defer_mte = false,
-                                        bool ordered_cqe = true) {
+                                        uint64_t* block_goals, bool defer_mte = false) {
         if (!sending) { mark(first_send, p::DeviceMemOps::now_cycle()); sending = true; }
         uint32_t total_rows = 0u, urma_count = 0u, mte_count = 0u;
         uint64_t vf_start = 0u, vf_end = 0u;
         bool did_defer = false;
         if (!Base::run_simt_prepare_batch(batch, count, total_rows, urma_count, mte_count,
-                                          block_goals, vf_start, vf_end, defer_mte, did_defer,
-                                          ordered_cqe))
+                                          block_goals, vf_start, vf_end, defer_mte, did_defer))
             return false;
         send_rows += total_rows;
-        if (urma_count) Base::flush_simt_urma(urma_count, vf_start, vf_end, ordered_cqe);
+        if (urma_count) Base::flush_simt_urma(urma_count, vf_start, vf_end);
         if (mte_count && !did_defer) Base::submit_simt_mte(mte_count);
         return true;
     }
@@ -425,13 +423,6 @@ struct Observer : c::DeviceIO<Out, RMS> {
         Base::flush_data(threshold);
         record_commit(before);
     }
-    __aicore__ void ensure_data_signaled() {
-        if (Base::data.staged) {
-            flush_data(1u);
-        } else if (Base::data.has_unsignaled()) {
-            if (Base::data.flush_checkpoint_nop()) metrics[last_data_wqe_tick] = now();
-        }
-    }
     __aicore__ bool send(uint32_t s, uint32_t m, const p::RowDesc& row, bool shared, uint64_t& goal) {
         const auto start = now();
         if (!sent) { mark(first_send, start); sent = true; }
@@ -447,8 +438,7 @@ struct Observer : c::DeviceIO<Out, RMS> {
         return result;
     }
     __aicore__ bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
-                                        uint64_t* block_goals, bool defer_mte = false,
-                                        bool ordered_cqe = true) {
+                                        uint64_t* block_goals, bool defer_mte = false) {
         const auto start = now();
         if (!sent) { mark(first_send, start); sent = true; }
         if (Base::data.staged) flush_data(1u);
@@ -456,13 +446,12 @@ struct Observer : c::DeviceIO<Out, RMS> {
         uint64_t vf_start = 0u, vf_end = 0u;
         bool did_defer = false;
         if (!Base::run_simt_prepare_batch(batch, count, total_rows, urma_count, mte_count,
-                                          block_goals, vf_start, vf_end, defer_mte, did_defer,
-                                          ordered_cqe))
+                                          block_goals, vf_start, vf_end, defer_mte, did_defer))
             return false;
         send_rows += total_rows;
         if (urma_count) {
             const uint32_t before = Base::data.committed;
-            Base::flush_simt_urma(urma_count, vf_start, vf_end, ordered_cqe);
+            Base::flush_simt_urma(urma_count, vf_start, vf_end);
             record_commit(before);
         }
         const auto after_urma = now();

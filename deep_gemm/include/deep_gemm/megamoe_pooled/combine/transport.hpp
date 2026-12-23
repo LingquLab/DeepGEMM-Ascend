@@ -371,6 +371,20 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_poll_any_stop(
     if (lane == 0u) out_hit[0] = mask;
 }
 
+// 1-warp SIMT parallel poll of c_return_ctrl across all ranks.
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_poll_all_ready(
+    __gm__ uint32_t* ctrl_base,
+    uint32_t num_ranks, uint32_t epoch, __ubuf__ uint32_t* out_ready) {
+    constexpr uint32_t kSigWords = static_cast<uint32_t>(kSignalStrideBytes / sizeof(uint32_t));
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    bool missing = false;
+    for (uint32_t r = lane; r < num_ranks && !missing; r += 32u) {
+        if (asc_ldcg(ctrl_base + r * kSigWords) != epoch) missing = true;
+    }
+    const uint32_t miss_mask = asc_ballot(missing);
+    if (lane == 0u) out_ready[0] = (miss_mask == 0u) ? 1u : 0u;
+}
+
 // 192-thread (6-warp, 1 row/thread, zero register spill) SIMT VF for batch
 // route validation, URMA/MTE prefix-sum classification, and parallel 64-byte
 // TileXR WRITE WQE construction with pre-set ORDERED_COMPLETION flags.

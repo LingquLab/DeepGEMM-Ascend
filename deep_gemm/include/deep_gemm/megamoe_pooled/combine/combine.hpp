@@ -215,6 +215,25 @@ struct DeviceIO {
     __aicore__ bool is_mte_peer(uint32_t peer) const {
         return peer == run.shape.rank || (peers && is_mte(peers[peer].backend));
     }
+    __aicore__ bool poll_all_ready_fast(bool& ready_out) const {
+        // Keep scalar per-peer Ready polling under DEEP_GEMM_COMBINE_TRACE so
+        // full/D7 traces record exact per-peer observed_ready(k) timestamps.
+#ifndef DEEP_GEMM_COMBINE_TRACE
+        if (async_mte && mte_ops.ub.simt) {
+            auto* out = reinterpret_cast<__ubuf__ uint32_t*>(uintptr_t{kSimtReadyResultOffset});
+            auto* base = signal_ptr(run.workspace_base, run.regions.c_return_ctrl, 0u);
+            asc_vf_call<vf_poll_all_ready>(cce::dim3(32u),
+                base, run.shape.num_ranks, run.epoch, out);
+            fence<PIPE_V, PIPE_S>(7u);
+            asc_sync_data_barrier(DSB_UB);
+            __asm__ __volatile__("" ::: "memory");
+            ready_out = out[0] != 0u;
+            return true;
+        }
+#endif
+        ready_out = false;
+        return false;
+    }
     __aicore__ void flush_ready() { data.flush(); }
     __aicore__ uint32_t service() {
         data.flush();

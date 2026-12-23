@@ -103,6 +103,13 @@ struct Engine {
     }
 
     __aicore__ bool all_ready() {
+        bool fast_ready = false;
+        if (io.poll_all_ready_fast(fast_ready)) {
+            if (!fast_ready) return false;
+            io.acquire_barrier();
+            io.observed_ready(0u);
+            return true;
+        }
         bool ready = true;
         for (uint32_t k = 0; k < io.run.shape.num_ranks; ++k) {
             const uint32_t bit = uint32_t{1} << (k % 32u);
@@ -142,7 +149,7 @@ struct Engine {
         }
         if (!final_notifies) final_notifies = collect_private(p.notify_done, g.send, notify_hits);
         if (!final_reduces) final_reduces = collect_private(p.reduce_done, reduce_count, reduce_hits);
-        if (!final_ready) final_ready = reduce_ready || all_ready();
+        if (!final_ready) final_ready = all_ready();
         // DEnd fixes the final generation. Confirm all already-released slots
         // in one pass so S0 never stretches post-Reduce tail across steps.
         const uint32_t slots = io.run.shape.num_block_slots;
@@ -801,7 +808,7 @@ struct Engine {
         if (io.transport_error())
             fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
         if (id == 0u) scan_errors();
-        const bool can_reduce = workers == 1u || id >= g.send || (ready_posted && io.mte_idle());
+        const bool can_reduce = workers == 1u || id >= g.send || (id > 0u && ready_posted && io.mte_idle());
         const bool batch = workers > 1u && can_reduce && reduce_ready && !reduced;
         if (failed || io.stopped(batch ? StopSite::reduce : StopSite::step)) {
             prefetch_primed = false;
@@ -858,7 +865,7 @@ struct Engine {
                 finish_releases();
             }
         }
-        const bool ready_for_reduce = workers == 1u || id >= g.send || (ready_posted && io.mte_idle());
+        const bool ready_for_reduce = workers == 1u || id >= g.send || (id > 0u && ready_posted && io.mte_idle());
         if (!failed && ready_for_reduce && !reduced) reduce();
         if (id == 0u && !failed && notified && reduced &&
             advance_finish()) {

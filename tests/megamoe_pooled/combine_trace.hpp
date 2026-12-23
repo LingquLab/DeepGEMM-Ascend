@@ -373,7 +373,6 @@ struct Observer : c::DeviceIO<Out, RMS> {
         if (!data_finished) { slot_time += now() - slot_start; ++scans; }
     }
     __aicore__ void observed_ready(uint32_t peer) {
-        if (reducing) return;
         ready_tick = now();
         ready_peer = peer;
         const uint32_t ranks = Base::run.shape.num_ranks;

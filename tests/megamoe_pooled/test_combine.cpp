@@ -154,6 +154,10 @@ struct IO {
     bool enable_simt_batch = false;
     std::vector<std::pair<uintptr_t, uintptr_t>> deferred_mte;
     bool supports_simt_batch() const { return enable_simt_batch; }
+    bool poll_all_ready_fast(bool& ready_out) const {
+        ready_out = false;
+        return false;
+    }
     bool mte_idle() const { return mte.idle() && deferred_mte.empty(); }
     bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
                              uint64_t* block_goals, bool defer_mte = false);
@@ -694,14 +698,14 @@ static void test_partition_and_capacity() {
             REQUIRE(urma == 576u && local == 192u);
         }
     }
-    // Verify Stage 9C 16-AIV equal contiguous reduce_range() partitions [0, num_tokens)
-    // with zero overlap/gaps across ALL workers (including S0).
+    // Verify Stage 2-fix asymmetric reduce_range() partitions [0, num_tokens)
+    // with zero overlap/gaps and excludes S0 whenever workers > 1.
     for (uint32_t n : {1u, 2u, 3u, 4u, 6u, 16u})
         for (uint32_t tokens : {0u, 1u, 7u, 8u, 9u, 39u, 256u, 1024u}) {
             std::vector<uint32_t> seen(tokens, 0u);
             for (uint32_t id = 0; id < n; ++id) {
                 const auto r = c::reduce_range(id, n, tokens);
-                REQUIRE(c::reduce_slot(id, n) != kNone);
+                if (n > 1u && id == 0u) REQUIRE(r.count() == 0u && c::reduce_slot(id, n) == kNone);
                 uint32_t cnt = 0;
                 for (uint32_t t = r.begin; t < r.end; t += r.stride) {
                     REQUIRE(t < tokens);
@@ -711,11 +715,12 @@ static void test_partition_and_capacity() {
             }
             for (uint32_t t = 0; t < tokens; ++t) REQUIRE(seen[t] == 1u);
         }
-    // On EP32 BS1024 16-AIV (equal 1:1 contiguous slices): all 16 AIVs
-    // (8 dedicated reducers + 8 collaborative Send workers S0..S7) take 64 tokens each.
-    REQUIRE(c::reduce_workers(16u) == 16u && c::reduce_range(0u, 16u, 1024u).count() == 64u);
-    REQUIRE(c::reduce_range(8u, 16u, 1024u).count() == 64u && c::reduce_range(1u, 16u, 1024u).count() == 64u);
-    REQUIRE(c::reduce_range(8u, 16u, 1024u).stride == 1u && c::reduce_range(0u, 16u, 1024u).stride == 1u);
+    // On EP32 BS1024 16-AIV (5:4 weight, contiguous slices): 8 dedicated reducers
+    // take 603 tokens (75-76 each), 7 collaborative Send workers (S1..S7) take
+    // 421 tokens (60-61 each), and S0 takes 0 tokens.
+    REQUIRE(c::reduce_workers(16u) == 15u && c::reduce_range(0u, 16u, 1024u).count() == 0u);
+    REQUIRE(c::reduce_range(8u, 16u, 1024u).count() == 76u && c::reduce_range(1u, 16u, 1024u).count() == 61u);
+    REQUIRE(c::reduce_range(8u, 16u, 1024u).stride == 1u && c::reduce_range(1u, 16u, 1024u).stride == 1u);
     ShapeConfig s{1, 0, 1, 2, 1, 1, 32, 5120, 2304, 1, 0};
     const auto ub = c::ub_plan(s, true, true);
     REQUIRE(ub.ok && ub.q < s.hidden && ub.used <= deep_gemm::UBSizeBytes);
@@ -1035,7 +1040,7 @@ static void test_reduce_batches() {
     }
     for (uint32_t workers : {1u, 2u}) {
         const uint32_t owned = workers == 1u ? 9u : c::kReduceTokensPerStep + 9u;
-        const uint32_t tokens = workers == 1u ? owned : owned * 2u;
+        const uint32_t tokens = owned;
         World world(1, tokens, 1, 0, 1, workers);
         world.hold_route = true;
         auto& rank = *world.ranks[0];
@@ -1053,7 +1058,7 @@ static void test_reduce_batches() {
         world.finish(); world.verify();
     }
     for (unsigned kind : {0u, 1u, 2u}) for (unsigned stop_after : {2u, 8u, 9u, 32u, 33u, 41u}) {
-        World world(1, 82, 1, 0, 1, 2);
+        World world(1, 41, 1, 0, 1, 2);
         auto& rank = *world.ranks[0];
         auto& io = *rank.adapters.back();
         io.stop_after_outputs = stop_after;
@@ -1148,9 +1153,9 @@ static void test_token_prefetch() {
             for (uint32_t t = ded_r.begin; t < ded_r.end; t += ded_r.stride) ded_maps += 5u + (t & 1u);
             REQUIRE(io.mask_reads == ded_owned && io.map_reads == ded_maps);
             REQUIRE(io.plan_fences == (pipeline ? 1u : 0u));
-            // All 4 AIVs (including S0) collaboratively reduce their contiguous slices.
-            REQUIRE(rank.adapters[0]->outputs == c::reduce_range(0u, 4u, 39u).count() &&
-                    rank.adapters[1]->outputs == collab_owned);
+            // S0 stays dedicated to Finish coordination; S1 collaboratively reduces its slice
+            // (already pre-planned while waiting for held RankReady).
+            REQUIRE(rank.adapters[0]->outputs == 0u && rank.adapters[1]->outputs == collab_owned);
             REQUIRE(rank.engines[1]->planned == (pipeline ? collab_owned : 0u));
         }
     }
@@ -1159,7 +1164,7 @@ static void test_token_prefetch() {
     if (c::ub_plan(ShapeConfig{1, 0, 1, 0, 1, 1, 6, 5120, 512, 1, 0}, false, false).q == 5120) {
         for (bool stop_at_boundary : {false, true}) {
             const uint32_t owned = c::kReduceTokensPerStep + 5u;
-            const uint32_t tokens = owned * 2u;
+            const uint32_t tokens = owned;
             World world(1, tokens, 6, 0, 1, 2, false, false, 5120);
             auto& rank = *world.ranks[0];
             auto& io = *rank.adapters[1];
@@ -1179,7 +1184,7 @@ static void test_token_prefetch() {
                 REQUIRE(io.prefetched[0] == c::kReduceTokensPerStep && io.prefetched[1] == kNone);
                 world.finish(); world.verify();
                 REQUIRE(io.outputs == owned && io.prefetches == owned && io.max_prefetched == 2u);
-                REQUIRE(rank.adapters[0]->outputs == owned);
+                REQUIRE(rank.adapters[0]->outputs == 0u);
             }
         }
     }
@@ -1191,7 +1196,7 @@ static void test_route_planning() {
     // a batch, or after exhausting the bounded plan cache.
     for (uint32_t polls : {0u, 1u, c::kPlanCapacity / c::kPlansPerPoll + 2u}) {
         const uint32_t owned = polls > 1u ? c::kPlanCapacity + 5u : 13u;
-        const uint32_t tokens = owned * 2u;
+        const uint32_t tokens = owned;
         World world(2, tokens, 6, 0, 4, 2, false, false, 5120);
         auto& rank = *world.ranks[0];
         auto& io = *rank.adapters.back();
@@ -1243,12 +1248,13 @@ static void test_route_planning() {
         }
         world.hold_gdone = kNone;
         world.finish(); world.verify();
+        REQUIRE(rank.adapters[0]->outputs == 0u && !rank.adapters[0]->meta_batches);
         for (unsigned i = 8; i < 16; ++i) {
             const auto& io = *rank.adapters[i];
             const uint32_t expected = c::reduce_range(i, 16u, 256u).count();
             REQUIRE(io.mask_reads == expected && io.outputs == expected && io.plan_fences == 1u);
         }
-        for (unsigned i = 0; i < 8; ++i) {
+        for (unsigned i = 1; i < 8; ++i) {
             const auto& io = *rank.adapters[i];
             const uint32_t expected = c::reduce_range(i, 16u, 256u).count();
             REQUIRE(io.outputs == expected && io.mask_reads == expected);
@@ -1298,7 +1304,8 @@ static void test_final_gates() {
         World world(1, 0, 1, 0, 3, 6);
         auto& rank = *world.ranks[0];
         auto& e = *rank.engines[0]; auto& io = *rank.adapters[0];
-        e.data_done = e.all_data_done = e.notified = e.releases_done = e.reduced = true;
+        e.data_done = e.all_data_done = e.notified = e.releases_done = true;
+        REQUIRE(e.reduced); // S0 does not reduce when workers > 1.
         io.store(rank.run.regions.nblocks, 0, 4u);
         for (uint32_t i = 0; i < e.g.send; ++i)
             io.private_store(e.p.notify_done + i, gate == 0u && i == 1u ? rank.run.epoch - 1u : rank.run.epoch);
@@ -1330,7 +1337,7 @@ static void test_final_gates() {
         World wide(1, 0, 1, 0, 48, 16);
         auto& rank = *wide.ranks[0];
         auto& e = *rank.engines[0]; auto& io = *rank.adapters[0];
-        e.data_done = e.all_data_done = e.notified = e.releases_done = e.reduced = true;
+        e.data_done = e.all_data_done = e.notified = e.releases_done = true;
         io.store(rank.run.regions.nblocks, 0, 48u);
         io.store(rank.run.regions.d_end, 0, rank.run.epoch);
         for (uint32_t i = 0; i < e.g.send; ++i) io.private_store(e.p.notify_done + i, rank.run.epoch);

@@ -1369,8 +1369,9 @@ int main(int argc, char** argv) {
         std::vector<float> h_w(static_cast<size_t>(Tmax) * kP, 0.0f);
         for (uint32_t t = 0u; t < T_use; ++t) {
             for (uint32_t p = 0u; p < kP; ++p) {
-                const uint32_t dst_r = (rank + t + p + seed_off) % world;
-                const uint32_t e_loc = (t + p) % kL;
+                const uint32_t gidx = t * kP + p;
+                const uint32_t dst_r = (rank + gidx + seed_off) % world;
+                const uint32_t e_loc = ((gidx / world) + (rank % kL)) % kL;
                 h_idx[static_cast<size_t>(t) * kP + p] = static_cast<int64_t>(dst_r * kL + e_loc);
                 h_w[static_cast<size_t>(t) * kP + p] = 0.125f * static_cast<float>((p % 4u) + 1u);
             }

@@ -1327,15 +1327,20 @@ void vf_claim_task(__gm__ uint8_t* task_base, __gm__ uint64_t* owner_tags, __ubu
             ? asc_ldcg(owner_tags + owner * (kSignalStrideBytes / sizeof(uint64_t))) : 0ull;
         const uint64_t tag = step < size && (started >> 32u) == epoch ? asc_ldcg(&task->state) : 0ull;
         const bool ready = (tag >> 32u) == epoch && (tag & 3u) == 1u;
-        const uint32_t best = asc_reduce_min(ready ? lane : kNone);
-        if (best != kNone) {
+        uint32_t active_mask = asc_ballot(ready);
+        while (active_mask != 0u) {
+            const uint32_t best = asc_reduce_min(((active_mask >> lane) & 1u) ? lane : kNone);
+            uint32_t won_u32 = 0u;
             if (best == lane) {
                 const uint64_t claimed = tag + 1u;
-                const bool won = asc_atomic_cas(&task->state, tag, claimed) == tag;
-                result[0] = won ? claimed : 0u;
-                result[1] = index;
+                if (asc_atomic_cas(&task->state, tag, claimed) == tag) {
+                    result[0] = claimed;
+                    result[1] = index;
+                    won_u32 = 1u;
+                }
             }
-            return;
+            if (asc_shfl(won_u32, best) != 0u) return;
+            active_mask &= ~(1u << best);
         }
     }
 }
@@ -4947,7 +4952,7 @@ struct DeviceIO {
         }
 
         const uint32_t owners = L < kMaxParallelOwners ? L : kMaxParallelOwners;
-        task_cursor = (rx_id * kTaskSlots) % (owners * kTaskSlots);
+        task_cursor = (rx_id * (kTaskSlots + 1u)) % (owners * kTaskSlots);
 
         if (!is_owner) {
             // Dedicated Copy Helper (10 cores at L=6): enter pool_barrier(5u) and copy CopyTasks nonstop!
@@ -5053,7 +5058,8 @@ struct DeviceIO {
                 trace.end(TraceEvent::kRecvPlanEmit, t_plan, b, s, valid, kTraceSideRecv);
             }
 
-            // Export 4x32-row CopyTasks to dedicated RX helpers (or inline copy tiny <=32-row tail).
+            // Export chunks [1..n_tasks-1] to dedicated RX helpers AND immediately inline-copy chunk 0
+            // (rows 0..31) right from hot UB metadata (eliminates GM CopyTask round-trip for chunk 0!).
             if (valid > kTaskRows && b < (1u << 30u)) {
                 uint32_t ring_idx = kNone;
                 for (;;) {
@@ -5069,12 +5075,13 @@ struct DeviceIO {
                     if (!help_copy(l, trace)) backoff();
                 }
                 const uint32_t n_tasks = ceil_div_u32(valid, kTaskRows);
+                const uint32_t offload_tasks = n_tasks - 1u;
                 DeviceMemOps::store32(ring_rem_ptr(l, local_id, ring_idx), n_tasks);
                 DeviceMemOps::barrier_ddr();
                 asc_vf_call<vf_offer_block_tasks<>>(
                     dim3(kBlockTaskSlots * kTaskRows, 1, 1),
                     worker_tasks(l, local_id) + ring_idx * kBlockTaskSlots,
-                    0u, valid, n_tasks, s, g, ring_idx, task_tag(run.epoch, b),
+                    kTaskRows, valid - kTaskRows, offload_tasks, s, g, ring_idx, task_tag(run.epoch, b),
                     ub_at<uint32_t>(kUbRowSrcOff), ub_at<uint32_t>(kUbRowTokenOff), ub_at<uint32_t>(kUbRowSeqOff));
                 pipe_fence<PIPE_V, PIPE_S>(5u);
                 if (!offered_any_flag) {
@@ -5082,6 +5089,26 @@ struct DeviceIO {
                     offered_any_flag = true;
                 }
                 next_ring_slot = (ring_idx + 1u) % kAsyncCopyRingDepth;
+
+                // Owner inline-copies chunk 0 (first 32 rows) in parallel with the 3 helpers!
+                const uint64_t t_cp = trace.now();
+                mte_copy_routed_block_payload(
+                    payload, 0u, kTaskRows, ub_base, run, l, s, kTaskRows,
+                    ub_at<const uint32_t>(kUbRowSrcOff), ub_at<const uint32_t>(kUbRowTokenOff),
+                    ub_at<const uint32_t>(kUbRowSeqOff), nullptr, 0u, /*flat_inbox_seq=*/true);
+                pipe_fence<PIPE_MTE3, PIPE_S>(kRxDone);
+                DeviceMemOps::barrier_ddr();
+                const uint32_t prev = asc_atomic_add(ring_rem_ptr(l, local_id, ring_idx), ~0u);
+                if (prev == 1u) {
+                    publish_x_ready(s, g);
+                    if constexpr (kEnableTrace) {
+                        const uint64_t t_xr = trace.now();
+                        trace.record(TraceEvent::kRecvXReadyPub, t_xr, t_xr, b, s, 0u, kTraceSideRecv);
+                    }
+                }
+                if constexpr (kEnableTrace) {
+                    trace.record(TraceEvent::kRecvHelpCopy, t_cp, trace.now(), b, local_id, kTaskRows, kTraceSideRecv);
+                }
             } else {
                 const uint64_t t_cp = trace.now();
                 mte_copy_routed_block_payload(

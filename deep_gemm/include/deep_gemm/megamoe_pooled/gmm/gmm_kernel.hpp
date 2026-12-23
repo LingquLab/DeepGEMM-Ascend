@@ -387,17 +387,22 @@ public:
                                    z_ready_flat_idx(task.slot, task.n_tile, O));
         }
 
-        // Dynamic L2 cache hints (Opt-3): use NORMAL_FIRST_VICTIM (safe dirty writeback) rather than
-        // NOTALLOC_DROP, because W1Pool/W2Pool are written by AIV MTE3 into dirty L2 lines and a
-        // faster last-dispatched sibling block (e.g., tail valid=3) can overtake a concurrent 128-row
-        // block of the same expert.
+        // Dynamic L2 cache hints (Opt-3) + optional L2 weight read bypass experiment:
+        //   - RunConfig::reserved bit 6 (64): routed expert weights + WSF load with NOTALLOC_KEEP
+        //   - RunConfig::reserved bit 7 (128): shared expert weights + WSF load with NOTALLOC_KEEP
+        //   - Otherwise: NORMAL_FIRST_VICTIM on last reader (when Opt-3 enabled) or NORMAL_LAST_VICTIM.
         const bool is_last_reader =
             (!is_shared) &&
             ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader)) != 0u);
+        const bool bypass_w_load_l2 =
+            (!is_shared && ((cfg.reserved & 64u) != 0u)) ||
+            (is_shared && ((cfg.reserved & 128u) != 0u));
         const asc_load_l2_cache_mode w_l2_hint =
-            (cfg.gmm_dynamic_l2_evict != 0u && is_last_reader)
-                ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
-                : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+            bypass_w_load_l2
+                ? asc_load_l2_cache_mode::NOTALLOC_KEEP
+                : ((cfg.gmm_dynamic_l2_evict != 0u && is_last_reader)
+                       ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
+                       : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
         const asc_load_l2_cache_mode x_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
         const asc_store_l2_cache_mode out_l2_hint =
             (cfg.gmm_dynamic_l2_evict != 0u && is_linear1)

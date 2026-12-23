@@ -64,6 +64,9 @@ struct AivK32DoubleBufferExpander {
         const uint64_t slot_bytes = plan.layer_slot_bytes(layer_idx);
         const uint64_t w4_base = plan.layer_w4_base(layer_idx) + plan.layer_w4_expert_offset(layer_idx, expert);
         const uint64_t pool_base = plan.workspace_base + plan.layer_pool_region(layer_idx).offset;
+        // RunConfig::reserved bit 5 (32): bypass L2 on expanded weight writes (NOTALLOC_CLEAN)
+        // so Pool W never evicts hot activations/shared weights from L2 cache.
+        const bool bypass_w_store_l2 = (plan.reserved & 32u) != 0u;
 
         // Prime both ping-pong buffers; matched by two unconditional waits after loop.
         notify<PIPE_V, PIPE_MTE2>(ev_in_empty, 0u);
@@ -103,8 +106,13 @@ struct AivK32DoubleBufferExpander {
                 notify<PIPE_V, PIPE_MTE3>(ev_out_full, buf);
 
                 wait<PIPE_V, PIPE_MTE3>(ev_out_full, buf);
-                copy_ub_to_gm(dst, expanded[buf], 1u, out_bytes, out_bytes,
-                              asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                if (bypass_w_store_l2) {
+                    copy_ub_to_gm(dst, expanded[buf], 1u, out_bytes, out_bytes,
+                                  asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                } else {
+                    copy_ub_to_gm(dst, expanded[buf], 1u, out_bytes, out_bytes,
+                                  asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                }
                 notify<PIPE_MTE3, PIPE_V>(ev_out_empty, buf);
 
                 k32 += chunk;

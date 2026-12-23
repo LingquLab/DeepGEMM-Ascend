@@ -344,7 +344,7 @@ public:
                 wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf1)) +
                                  wsf_slice_elem_offset(0u, A_shared, H, task.n_tile, 0u);
             } else {
-                const uint32_t wslot = weight_slot_for_expert(task.expert);
+                const uint32_t wslot = task.expert;
                 w_slice_base = region_ptr<const uint8_t>(
                     cfg.workspace_base, cfg.regions.w1_pool,
                     w1_pool_slice_byte_offset(wslot, task.n_tile, 0u, H, I));
@@ -358,7 +358,7 @@ public:
                 wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf2)) +
                                  wsf_slice_elem_offset(0u, O, F * I, task.n_tile, 0u);
             } else {
-                const uint32_t wslot = weight_slot_for_expert(task.expert);
+                const uint32_t wslot = task.expert;
                 w_slice_base = region_ptr<const uint8_t>(
                     cfg.workspace_base, cfg.regions.w2_pool,
                     w2_pool_slice_byte_offset(wslot, task.n_tile, 0u, H, I));
@@ -387,22 +387,16 @@ public:
                                    z_ready_flat_idx(task.slot, task.n_tile, O));
         }
 
-        // Dynamic L2 cache hints (Opt-3) + optional L2 weight read bypass experiment:
-        //   - RunConfig::reserved bit 6 (64): routed expert weights + WSF load with NOTALLOC_KEEP
-        //   - RunConfig::reserved bit 7 (128): shared expert weights + WSF load with NOTALLOC_KEEP
-        //   - Otherwise: NORMAL_FIRST_VICTIM on last reader (when Opt-3 enabled) or NORMAL_LAST_VICTIM.
+        // Dynamic L2 cache hints (Opt-3):
+        //   NORMAL_FIRST_VICTIM on last reader (when Opt-3 enabled), otherwise NORMAL_LAST_VICTIM
+        //   for maximum L2 weight reuse across sibling blocks of the same expert.
         const bool is_last_reader =
             (!is_shared) &&
             ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader)) != 0u);
-        const bool bypass_w_load_l2 =
-            (!is_shared && ((cfg.reserved & 64u) != 0u)) ||
-            (is_shared && ((cfg.reserved & 128u) != 0u));
         const asc_load_l2_cache_mode w_l2_hint =
-            bypass_w_load_l2
-                ? asc_load_l2_cache_mode::NOTALLOC_KEEP
-                : ((cfg.gmm_dynamic_l2_evict != 0u && is_last_reader)
-                       ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
-                       : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+            (cfg.gmm_dynamic_l2_evict != 0u && is_last_reader)
+                ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
+                : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
         const asc_load_l2_cache_mode x_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
         const asc_store_l2_cache_mode out_l2_hint =
             (cfg.gmm_dynamic_l2_evict != 0u && is_linear1)

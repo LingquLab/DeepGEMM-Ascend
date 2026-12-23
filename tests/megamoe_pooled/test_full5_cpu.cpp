@@ -447,7 +447,7 @@ struct CpuGmmTileExecutor {
         const uint8_t* w_base = is_sh
             ? reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(is_l1 ? cfg.shared_w1 : cfg.shared_w2))
             : region_ptr<const uint8_t>(cfg.workspace_base, is_l1 ? cfg.regions.w1_pool : cfg.regions.w2_pool,
-                                        static_cast<uint64_t>(weight_slot(task.expert)) * (is_l1 ? w1_slot_bytes(H, I) : w2_slot_bytes(H, I)));
+                                        static_cast<uint64_t>(task.expert) * (is_l1 ? w1_slot_bytes(H, I) : w2_slot_bytes(H, I)));
         const uint16_t* wsf_base = reinterpret_cast<const uint16_t*>(static_cast<uintptr_t>(
             is_sh ? (is_l1 ? cfg.shared_wsf1 : cfg.shared_wsf2) : (is_l1 ? cfg.wsf_l1 : cfg.wsf_l2)));
         const uint32_t wsf_exp = is_sh ? 0u : task.expert;

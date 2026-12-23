@@ -35,21 +35,17 @@ static_assert((kGmmJobRingCap & kGmmJobRingMask) == 0u);
 //     per-step DDR claim scans), bounded to `routed_cap` in-flight blocks so GMM1 never
 //     floods the ring ahead of GMM2.
 //   - Once runnable Routed GMM2 blocks reach >= kGmm2WatermarkHi (default 3, ~30 N512 tiles),
-//     Worker 0 enters a contiguous GMM2 burst (feeding Combine early with full W2 L2 reuse)
-//     until the ready batch drains; an expert-closing guard finishes any active W1 expert
-//     within kGmm1FinishGuard blocks of completion so W1Free releases without stalling Pool W.
+//     the dispatcher enters a contiguous GMM2 burst (feeding Combine early with full W2 L2 reuse)
+//     until the ready batch drains. With full-L upfront weight pools (zero WFree coupling),
+//     both Routed GMM1 and Routed GMM2 scan experts e = 0..L-1 in ascending order.
 #ifndef MEGAMOE_POOLED_GMM2_WATERMARK_HI
 #define MEGAMOE_POOLED_GMM2_WATERMARK_HI 3u
-#endif
-#ifndef MEGAMOE_POOLED_GMM1_FINISH_GUARD
-#define MEGAMOE_POOLED_GMM1_FINISH_GUARD 2u
 #endif
 #ifndef MEGAMOE_POOLED_ROUTED_ACTIVE_CAP
 #define MEGAMOE_POOLED_ROUTED_ACTIVE_CAP 0u
 #endif
 
 inline constexpr uint32_t kGmm2WatermarkHi = MEGAMOE_POOLED_GMM2_WATERMARK_HI;
-inline constexpr uint32_t kGmm1FinishGuard = MEGAMOE_POOLED_GMM1_FINISH_GUARD;
 inline constexpr uint32_t kRoutedActiveCapOverride = MEGAMOE_POOLED_ROUTED_ACTIVE_CAP;
 static_assert(kGmm2WatermarkHi >= 1u);
 
@@ -235,8 +231,7 @@ struct alignas(128) GmmPoolHeader {
     uint32_t discovered_blocks;
     uint32_t completed_blocks;
     uint32_t aborted;
-    uint32_t cur_expert[2][kWeightPoolSlots];
-    uint32_t slot_ready_seen[2][kWeightPoolSlots];
+    uint32_t w_unknown[2];
     uint32_t num_workers;
     uint32_t job_head_shadow;
     uint32_t job_tail_shadow;
@@ -248,6 +243,7 @@ struct alignas(128) GmmPoolHeader {
     uint32_t ready_gmm1_count;
     uint32_t ready_gmm2_count;
     uint32_t step_iter;
+    uint8_t w_ready_seen[2][kMaxLocalExperts];
     GmmJobShadow job_shadow[kGmmJobRingCap];
 };
 
@@ -305,44 +301,19 @@ public:
           A_shared(run_cfg.shape.a_shared()),
           O(run_cfg.shape.num_z_slices()) {}
 
+    __aicore__ static constexpr uint32_t expected_gen_of(const BlockTrack& bt) {
+        return bt.expected_gen == 0u ? 1u : bt.expected_gen;
+    }
+
+    // Lazy O(1) init: g_private is guaranteed zero-initialized before every epoch, so
+    // blocks[0..B-1] (phase=kFree, expected_gen=0 -> lazily treated as 1), experts[0..L-1],
+    // and w_ready_seen[2][0..L-1] require zero GM writes at startup (~13 us saved on A5).
     __aicore__ void init() {
         const uint32_t ng = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)];
         hdr->num_workers = ng;
-        for (uint32_t s = 0u; s < B; ++s) {
-            blocks[s].expected_gen = 1u;
-            blocks[s].phase = static_cast<uint32_t>(BlockTrackPhase::kFree);
-            blocks[s].all_act_seen = 0u;
-        }
-        for (uint32_t e = 0u; e < L; ++e) {
-            experts[e].count_known = 0u;
-            experts[e].total_blocks = 0u;
-            experts[e].discovered_blocks = 0u;
-            experts[e].w1_dispatched_blocks = 0u;
-            experts[e].w2_dispatched_blocks = 0u;
-            experts[e].w1_retired_blocks = 0u;
-            experts[e].w2_retired_blocks = 0u;
-        }
-        for (uint32_t layer = 0u; layer < 2u; ++layer) {
-            for (uint32_t slot = 0u; slot < kWeightPoolSlots; ++slot) {
-                hdr->cur_expert[layer][slot] = slot;
-                hdr->slot_ready_seen[layer][slot] = 0u;
-            }
-        }
-        hdr->d_end_seen = 0u;
-        hdr->nblocks = 0u;
-        hdr->discovered_blocks = 0u;
-        hdr->completed_blocks = 0u;
-        hdr->aborted = 0u;
-        hdr->job_head_shadow = 0u;
-        hdr->job_tail_shadow = 0u;
-        hdr->active_jobs = 0u;
-        hdr->active_routed_jobs = 0u;
-        hdr->gmm2_burst_active = 0u;
         hdr->unknown_experts = L;
-        hdr->wait_x_count = 0u;
-        hdr->ready_gmm1_count = 0u;
-        hdr->ready_gmm2_count = 0u;
-        hdr->step_iter = 0u;
+        hdr->w_unknown[0] = L;
+        hdr->w_unknown[1] = L;
         hdr->initialized = 1u;
     }
 
@@ -426,7 +397,7 @@ public:
 
             if (hdr->aborted != 0u || sh.slot >= B) continue;
             auto& bt = blocks[sh.slot];
-            if (bt.expected_gen != sh.gen) continue;
+            if (expected_gen_of(bt) != sh.gen) continue;
 
             if (sh.layer == 1u) {
                 if (bt.kind == static_cast<uint32_t>(BlockKind::kRouted)) {
@@ -443,7 +414,7 @@ public:
                 MemOps::barrier_ddr();
                 MemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.g_done, sh.slot), sh.gen);
                 ++hdr->completed_blocks;
-                ++bt.expected_gen;
+                bt.expected_gen = sh.gen + 1u;
                 bt.all_act_seen = 0u;
                 bt.phase = static_cast<uint32_t>(BlockTrackPhase::kFree);
             }
@@ -486,18 +457,18 @@ public:
         }
 
         const bool need_plan_poll = !(hdr->d_end_seen != 0u && hdr->discovered_blocks == hdr->nblocks);
-        // 1. Bounded O(1) sliding window over kFree slots (at most 8 PlanReady uncached DDR loads/step)
-        //    so B=76 on 64P never costs ~15 us per AIC 0 iteration probing empty future slots.
+        // 1. Bounded O(1) sliding window over kFree slots (at most 16 PlanReady uncached DDR loads/step)
+        //    so B=76 on 64P discovers bursts quickly without stalling on empty future slots.
         if (need_plan_poll && B > 0u) {
             uint32_t free_probed = 0u;
             uint32_t cur = plan_scan_cursor;
-            for (uint32_t checked = 0u; checked < B && free_probed < 8u; ++checked) {
+            for (uint32_t checked = 0u; checked < B && free_probed < 16u; ++checked) {
                 const uint32_t s = cur;
                 cur = (cur + 1u < B) ? (cur + 1u) : 0u;
                 auto& bt = blocks[s];
                 if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kFree)) continue;
                 ++free_probed;
-                const uint32_t exp_g = bt.expected_gen;
+                const uint32_t exp_g = expected_gen_of(bt);
                 const uint32_t pr = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.plan_ready, s));
                 if (pr == 0u || pr + 1u == exp_g) continue;
                 if (pr != exp_g) {
@@ -571,7 +542,7 @@ public:
             for (uint32_t s = 0u; s < B; ++s) {
                 auto& bt = blocks[s];
                 if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kWaitX)) continue;
-                const uint32_t exp_g = bt.expected_gen;
+                const uint32_t exp_g = expected_gen_of(bt);
                 const uint32_t xr = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.x_ready, s));
                 if (xr == exp_g) {
                     MemOps::barrier_ddr();
@@ -610,39 +581,22 @@ public:
     __aicore__ bool advance_weight_pools_traced(OnWeightEvt&& on_evt) {
         bool progressed = false;
         for (uint32_t layer = 0u; layer < 2u; ++layer) {
+            if (hdr->w_unknown[layer] == 0u) continue;
             const auto& ready_reg = (layer == 0u) ? cfg.regions.w1_ready : cfg.regions.w2_ready;
-            const auto& free_reg = (layer == 0u) ? cfg.regions.w1_free : cfg.regions.w2_free;
-            for (uint32_t slot = 0u; slot < kWeightPoolSlots; ++slot) {
-                while (hdr->cur_expert[layer][slot] < L) {
-                    const uint32_t e = hdr->cur_expert[layer][slot];
-                    const uint32_t round = weight_round_for_expert(e);
-
-                    if (hdr->slot_ready_seen[layer][slot] == 0u) {
-                        const uint32_t wr = MemOps::load32(signal_ptr(cfg.workspace_base, ready_reg, slot));
-                        if (wr == 0u || wr + 1u == round) break;
-                        if (wr != round) {
-                            trigger_abort(ErrorCode::kGenerationError, ObjectKind::kWeightSlot,
-                                          layer * kWeightPoolSlots + slot, round, wr);
-                            return progressed;
-                        }
-                        MemOps::barrier_ddr();
-                        hdr->slot_ready_seen[layer][slot] = 1u;
-                        on_evt(layer == 0u ? 8u : 9u, slot, round, e);
-                        progressed = true;
-                    }
-
-                    if (experts[e].count_known == 0u) break;
-                    const uint32_t retired = (layer == 0u) ? experts[e].w1_retired_blocks
-                                                           : experts[e].w2_retired_blocks;
-                    if (retired < experts[e].total_blocks) break;
-
-                    MemOps::barrier_ddr();
-                    MemOps::store32(signal_ptr(cfg.workspace_base, free_reg, slot), round);
-                    on_evt(layer == 0u ? 10u : 11u, slot, round, e);
-                    hdr->cur_expert[layer][slot] = e + kWeightPoolSlots;
-                    hdr->slot_ready_seen[layer][slot] = 0u;
-                    progressed = true;
+            for (uint32_t e = 0u; e < L; ++e) {
+                if (hdr->w_ready_seen[layer][e] != 0u) continue;
+                const uint32_t wr = MemOps::load32(signal_ptr(cfg.workspace_base, ready_reg, e));
+                if (wr == 0u) continue;
+                if (wr != 1u) {
+                    trigger_abort(ErrorCode::kGenerationError, ObjectKind::kWeightSlot,
+                                  layer * L + e, 1u, wr);
+                    return progressed;
                 }
+                MemOps::barrier_ddr();
+                hdr->w_ready_seen[layer][e] = 1u;
+                --hdr->w_unknown[layer];
+                on_evt(layer == 0u ? 8u : 9u, e, 1u, e);
+                progressed = true;
             }
         }
         return progressed;
@@ -653,8 +607,7 @@ public:
     }
 
     __aicore__ bool is_weight_ready_for_block(uint32_t layer_idx, uint32_t expert) const {
-        const uint32_t slot = weight_slot_for_expert(expert);
-        return hdr->cur_expert[layer_idx][slot] == expert && hdr->slot_ready_seen[layer_idx][slot] != 0u;
+        return expert < L && hdr->w_ready_seen[layer_idx][expert] != 0u;
     }
 
     __aicore__ bool all_act_ready(uint32_t s, uint32_t g, uint32_t num_a, uint32_t start_a = 0u) const {
@@ -705,9 +658,10 @@ public:
             const uint32_t idx = seq & kGmmJobRingMask;
             const uint32_t split_n = (num_tiles + 1u) / 2u;
 
+            const uint32_t exp_g = expected_gen_of(bt);
             GmmBlockJobMeta m{};
             m.slot = s;
-            m.gen = bt.expected_gen;
+            m.gen = exp_g;
             m.b = bt.b;
             m.expert = bt.expert;
             m.first = bt.first;
@@ -726,7 +680,7 @@ public:
             MemOps::store32(&job.done_tiles.value, 0u);
 
             hdr->job_shadow[idx].slot = s;
-            hdr->job_shadow[idx].gen = bt.expected_gen;
+            hdr->job_shadow[idx].gen = exp_g;
             hdr->job_shadow[idx].layer = layer;
             hdr->job_shadow[idx].num_tiles = num_tiles;
             hdr->job_shadow[idx].retired = 0u;
@@ -763,10 +717,11 @@ public:
                     if (bt.all_act_seen != 0u) {
                         if (!stage_block_job(s, 2u, O, true)) break;
                     } else {
+                        const uint32_t exp_g = expected_gen_of(bt);
                         const uint32_t a0 = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
                                                                       act_ready_flat_idx(s, 0u, Amax)));
-                        if (a0 == bt.expected_gen) {
-                            const bool all_ok = all_act_ready(s, bt.expected_gen, A_shared, 1u);
+                        if (a0 == exp_g) {
+                            const bool all_ok = all_act_ready(s, exp_g, A_shared, 1u);
                             if (all_ok) bt.all_act_seen = 1u;
                             if (!stage_block_job(s, 2u, O, all_ok)) break;
                         }
@@ -779,31 +734,11 @@ public:
         const uint32_t min_wave_routed = (A_routed != 0u) ? ((hdr->num_workers + A_routed - 1u) / A_routed) : 1u;
         const uint32_t auto_routed_cap =
             (hdr->num_workers <= 1u) ? 1u
-                                     : (external_dispatcher ? (2u * min_wave_routed) : (min_wave_routed + 3u));
+                                     : (external_dispatcher ? (3u * min_wave_routed) : (min_wave_routed + 3u));
         const uint32_t routed_cap = (kRoutedActiveCapOverride != 0u) ? kRoutedActiveCapOverride : auto_routed_cap;
 
         if (hdr->active_routed_jobs < routed_cap &&
             (hdr->ready_gmm1_count != 0u || hdr->ready_gmm2_count != 0u)) {
-            auto sorted_active_experts = [&](uint32_t layer_idx, uint32_t (&ord)[kWeightPoolSlots]) __aicore__ {
-                for (uint32_t i = 0u; i < kWeightPoolSlots; ++i) {
-                    ord[i] = hdr->cur_expert[layer_idx][i];
-                }
-                for (uint32_t i = 0u; i < kWeightPoolSlots; ++i) {
-                    for (uint32_t j = i + 1u; j < kWeightPoolSlots; ++j) {
-                        if (ord[j] < ord[i]) {
-                            const uint32_t tmp = ord[i];
-                            ord[i] = ord[j];
-                            ord[j] = tmp;
-                        }
-                    }
-                }
-            };
-
-            uint32_t exp1_ord[kWeightPoolSlots];
-            uint32_t exp2_ord[kWeightPoolSlots];
-            sorted_active_experts(0u, exp1_ord);
-            sorted_active_experts(1u, exp2_ord);
-
             auto probe_runnable_routed_gmm2 = [&]() __aicore__ -> uint32_t {
                 if (hdr->ready_gmm2_count == 0u) return 0u;
                 uint32_t cnt = 0u;
@@ -815,7 +750,7 @@ public:
                     if (bt.all_act_seen != 0u) {
                         ++cnt;
                     } else if (MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
-                                                         act_ready_flat_idx(s, 0u, Amax))) == bt.expected_gen) {
+                                                         act_ready_flat_idx(s, 0u, Amax))) == expected_gen_of(bt)) {
                         ++cnt;
                     }
                 }
@@ -824,10 +759,9 @@ public:
 
             auto publish_routed_gmm2 = [&](uint32_t& io_runnable) __aicore__ {
                 if (hdr->ready_gmm2_count == 0u || io_runnable == 0u) return;
-                for (uint32_t k = 0u; k < kWeightPoolSlots && hdr->ready_gmm2_count != 0u &&
-                                      hdr->active_routed_jobs < routed_cap; ++k) {
-                    const uint32_t e = exp2_ord[k];
-                    if (e >= L || !is_weight_ready_for_block(1u, e)) continue;
+                for (uint32_t e = 0u; e < L && hdr->ready_gmm2_count != 0u &&
+                                      hdr->active_routed_jobs < routed_cap; ++e) {
+                    if (!is_weight_ready_for_block(1u, e)) continue;
                     for (uint32_t s = 0u; s < B && hdr->ready_gmm2_count != 0u &&
                                           hdr->active_routed_jobs < routed_cap; ++s) {
                         auto& bt = blocks[s];
@@ -838,10 +772,11 @@ public:
                             if (!stage_block_job(s, 2u, O, true)) return;
                             if (io_runnable > 0u) --io_runnable;
                         } else {
+                            const uint32_t exp_g = expected_gen_of(bt);
                             const uint32_t a0 = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
                                                                           act_ready_flat_idx(s, 0u, Amax)));
-                            if (a0 == bt.expected_gen) {
-                                const bool all_ok = all_act_ready(s, bt.expected_gen, A_routed, 1u);
+                            if (a0 == exp_g) {
+                                const bool all_ok = all_act_ready(s, exp_g, A_routed, 1u);
                                 if (all_ok) bt.all_act_seen = 1u;
                                 if (!stage_block_job(s, 2u, O, all_ok)) return;
                                 if (io_runnable > 0u) --io_runnable;
@@ -863,21 +798,7 @@ public:
                 }
             };
 
-            // 2a. Expert-closing W1Free guard: finish any started W1 expert within kGmm1FinishGuard
-            //     blocks of completion so W1Free releases promptly and Pool W overlaps next-round W1.
-            if (hdr->ready_gmm1_count != 0u && kGmm1FinishGuard > 0u) {
-                for (uint32_t k = 0u; k < kWeightPoolSlots && hdr->active_routed_jobs < routed_cap; ++k) {
-                    const uint32_t e = exp1_ord[k];
-                    if (e >= L || !is_weight_ready_for_block(0u, e)) continue;
-                    if (experts[e].count_known == 0u || experts[e].w1_dispatched_blocks == 0u) continue;
-                    if (experts[e].w1_dispatched_blocks < experts[e].total_blocks &&
-                        experts[e].total_blocks - experts[e].w1_dispatched_blocks <= kGmm1FinishGuard) {
-                        publish_routed_gmm1_for_expert(e);
-                    }
-                }
-            }
-
-            // 2b. Hysteresis watermark on runnable Routed GMM2 (enter at >= kGmm2WatermarkHi,
+            // 2a. Hysteresis watermark on runnable Routed GMM2 (enter at >= kGmm2WatermarkHi,
             //     stay in burst until all ready Routed GMM2 blocks are staged into the FIFO ring).
             uint32_t runnable_gmm2 = probe_runnable_routed_gmm2();
             if (hdr->gmm2_burst_active == 0u) {
@@ -895,16 +816,16 @@ public:
                 }
             }
 
-            // 2c. Default (or after GMM2 burst drains): publish Routed GMM1 in ascending expert order.
+            // 2b. Default (or after GMM2 burst drains): publish Routed GMM1 in ascending expert order.
             if (hdr->gmm2_burst_active == 0u && hdr->ready_gmm1_count != 0u &&
                 hdr->active_routed_jobs < routed_cap) {
-                for (uint32_t k = 0u; k < kWeightPoolSlots && hdr->ready_gmm1_count != 0u &&
-                                      hdr->active_routed_jobs < routed_cap; ++k) {
-                    publish_routed_gmm1_for_expert(exp1_ord[k]);
+                for (uint32_t e = 0u; e < L && hdr->ready_gmm1_count != 0u &&
+                                      hdr->active_routed_jobs < routed_cap; ++e) {
+                    publish_routed_gmm1_for_expert(e);
                 }
             }
 
-            // 2d. Fallback: if no more Routed GMM1 is ready (waiting on Dispatch/W1 or tail),
+            // 2c. Fallback: if no more Routed GMM1 is ready (waiting on Dispatch/W1 or tail),
             //     immediately publish any runnable Routed GMM2 to keep AICs 100% busy.
             if (hdr->active_routed_jobs < routed_cap && runnable_gmm2 > 0u) {
                 publish_routed_gmm2(runnable_gmm2);
@@ -920,12 +841,7 @@ public:
     }
 
     __aicore__ bool all_experts_released() const {
-        for (uint32_t layer = 0u; layer < 2u; ++layer) {
-            for (uint32_t slot = 0u; slot < kWeightPoolSlots; ++slot) {
-                if (hdr->cur_expert[layer][slot] < L) return false;
-            }
-        }
-        return true;
+        return hdr->w_unknown[0] == 0u && hdr->w_unknown[1] == 0u;
     }
 
     template <typename OnWeightEvt>

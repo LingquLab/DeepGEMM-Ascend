@@ -199,7 +199,7 @@ struct CpuGmmTileExecutor {
             wsf_base = reinterpret_cast<const uint16_t*>(
                 static_cast<uintptr_t>(is_linear1 ? cfg.shared_wsf1 : cfg.shared_wsf2));
         } else {
-            const uint32_t wslot = weight_slot(task.expert);
+            const uint32_t wslot = task.expert;
             w_base = region_ptr<const uint8_t>(
                 cfg.workspace_base, is_linear1 ? cfg.regions.w1_pool : cfg.regions.w2_pool,
                 wslot * (is_linear1 ? w1_slot_bytes(H, I) : w2_slot_bytes(H, I)));
@@ -511,8 +511,8 @@ void test_readme_examples() {
         CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.s_end, 0u) == 7u);
         CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u) == 7u);
         CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_done, 0u) == 1u);
-        CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_free, 0u) == 1u);
-        CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_free, 0u) == 1u);
+        CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, 0u) == 1u);
+        CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, 0u) == 1u);
         const uint16_t* sf2 = region_ptr<const uint16_t>(env.cfg.workspace_base, env.cfg.regions.sf2, 0u);
         CHECK(sf2[0] == 0x6969u);
         const uint16_t* z = region_ptr<const uint16_t>(env.cfg.workspace_base, env.cfg.regions.z, 0u);
@@ -595,9 +595,11 @@ void test_l7_rotation_empty_and_f2_shared_zerocopy() {
     CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u) == 11u);
     CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.s_end, 0u) == 11u);
     CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u) == 11u);
-    // Slot 0 completed 3 rounds (e=0 empty, e=3 empty, e=6 active)
-    CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_free, 0u) == 3u);
-    CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_free, 0u) == 3u);
+    // All L = 7 dedicated weight slots published W1Ready[e] == 1 and W2Ready[e] == 1
+    for (uint32_t e = 0u; e < L; ++e) {
+        CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e) == 1u);
+        CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e) == 1u);
+    }
 
     const uint16_t* z = region_ptr<const uint16_t>(env.cfg.workspace_base, env.cfg.regions.z, 0u);
     // Shared block b=0: alpha=1.0 -> swiglu(1,1)=0.7310586 -> quantized 0.75 at col 10!
@@ -618,17 +620,30 @@ void test_l7_rotation_empty_and_f2_shared_zerocopy() {
 
 void test_three_pool_abort() {
     const uint32_t H = 1024u, I = 512u;
-    WgsEnv env;
-    env.init(6u, 0u, 4u, 4u, H, I, 4u, 4u, 4u, 4u, 13u, 7.0f);
-    std::vector<BlockSpec> blocks = {{0u, 0u, 0u, 4u, {0.5f, 0.5f, 0.5f, 0.5f}}};
-    // Withhold XReady so G waits, S waits on GUReady, W waits on WFree -> inject PeerAbort
-    env.publish_dispatch_snapshot(blocks, /*publish_xready=*/false);
-    env.run_wgs_threads(/*inject_abort=*/true);
+    // A. Withhold XReady so G & S block -> inject delayed PeerAbort; G & S must drain cleanly with 0 End.
+    {
+        WgsEnv env;
+        env.init(6u, 0u, 4u, 4u, H, I, 4u, 4u, 4u, 4u, 13u, 7.0f);
+        std::vector<BlockSpec> blocks = {{0u, 0u, 0u, 4u, {0.5f, 0.5f, 0.5f, 0.5f}}};
+        env.publish_dispatch_snapshot(blocks, /*publish_xready=*/false);
+        env.run_wgs_threads(/*inject_abort=*/true);
 
-    // None of the three pools may forge success End signals!
-    CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u) == 0u);
-    CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.s_end, 0u) == 0u);
-    CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u) == 0u);
+        CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.s_end, 0u) == 0u);
+        CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u) == 0u);
+    }
+    // B. Pre-active PeerAbort before launch -> all three pools (including decoupled W) exit with 0 End.
+    {
+        WgsEnv env;
+        env.init(6u, 0u, 4u, 4u, H, I, 4u, 4u, 4u, 4u, 14u, 7.0f);
+        std::vector<BlockSpec> blocks = {{0u, 0u, 0u, 4u, {0.5f, 0.5f, 0.5f, 0.5f}}};
+        env.publish_dispatch_snapshot(blocks, /*publish_xready=*/false);
+        HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.peer_abort, 0u), 14u);
+        env.run_wgs_threads(/*inject_abort=*/false);
+
+        CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u) == 0u);
+        CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.s_end, 0u) == 0u);
+        CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u) == 0u);
+    }
     std::printf("[PASS] test_wgs_three_pool_abort (clean drain, zero forged End signals)\n");
 }
 

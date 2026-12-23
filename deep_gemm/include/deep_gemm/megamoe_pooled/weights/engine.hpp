@@ -1,21 +1,19 @@
 #pragma once
 
 // Copyright (c) 2026, DeepGEMM Ascend contributors.
-// MegaMoE v2 Weights Pool (②): fixed 3+3 dual weight pool coordinator/worker engine.
+// MegaMoE v2 Weights Pool (②): full-L upfront weight pre-expansion coordinator/worker engine.
 //
-// Protocol invariants (MM-001..MM-016, 651d025):
-//   - Active pre-expansion in ascending local routed expert order e = 0 .. L-1:
-//     slot = e % 3, round = 1 + e / 3, separately for W1Pool[3] and W2Pool[3].
-//   - Slot priority: (expert_id ASC, layer_idx ASC), guaranteeing W1[e] precedes W2[e]
-//     and earlier experts finish G2 promptly without starvation.
-//   - Strict 1:1 lockstep with G for every expert (including empty ExpertBlockCount[e] == 0):
-//     W waits WFree[slot] == round - 1 (for round > 1), skips expansion if already confirmed
-//     count == 0, and always publishes WReady[slot] = round; G always observes WReady == round
-//     before publishing WFree[slot] = round.
+// Protocol invariants:
+//   - Dedicated 1:1 slots per local routed expert e = 0 .. L-1 (slot = e, round = 1) for both
+//     W1Pool[L] and W2Pool[L], completely decoupled from GMM consumption (zero WFree waits).
+//   - Slot order: default (expert_id ASC, layer_idx ASC) so W1[e]/W2[e] become ready for low
+//     experts immediately; plan.reserved bit 4 (16) switches to all W1 first then all W2.
+//   - Optional non-blocking empty skip when ExpertBlockCount[e] is already published as 0,
+//     still publishing W1Ready[e] = 1 / W2Ready[e] = 1 so Pool G cleanly observes all L slots.
 //   - K-dimension sharding at K32 granularity across all pool_size workers (GMM1: exact 320 rows
 //     per core on 16 AIVs; GMM2: 160/128 rows per core on 16 AIVs).
 //   - Single publisher (local_id == 0) publishes W1Ready/W2Ready, Error[kW]/Abort[kW]/LocalStop,
-//     and WEnd = epoch after full worker barrier and MTE3 write drain.
+//     and WEnd = epoch immediately after expanding all L experts, freeing all W AIVs early.
 
 #include <cstdint>
 
@@ -210,6 +208,16 @@ __aicore__ inline bool validate_plan_on_device(
             out_observed = plan.hidden;
             return false;
         }
+        const uint64_t need_w1 = static_cast<uint64_t>(plan.local_experts) * plan.layer_slot_bytes(0u);
+        const uint64_t need_w2 = static_cast<uint64_t>(plan.local_experts) * plan.layer_slot_bytes(1u);
+        const uint64_t need_sig = static_cast<uint64_t>(plan.local_experts) * kSignalStrideBytes;
+        if (plan.w1_pool.bytes < need_w1 || plan.w2_pool.bytes < need_w2 ||
+            plan.w1_ready.bytes < need_sig || plan.w2_ready.bytes < need_sig) {
+            out_code = ErrorCode::kInsufficientCapacity;
+            out_expected = plan.local_experts;
+            out_observed = static_cast<uint32_t>(plan.w1_ready.bytes / kSignalStrideBytes);
+            return false;
+        }
     }
     return true;
 }
@@ -289,107 +297,25 @@ __aicore__ inline void run_weights_worker(
     };
 
     if (local_id == 0u) {
-        uint32_t next_expert[kWeightLayers][kWeightPoolSlots];
-        for (uint32_t l = 0u; l < kWeightLayers; ++l) {
-            for (uint32_t s = 0u; s < kWeightPoolSlots; ++s) {
-                next_expert[l][s] = s;
-            }
-        }
         uint32_t step_seq = 0u;
         uint32_t expand_seq = 0u;
         bool sent_finish = false;
         const uint32_t L = plan.local_experts;
-        uint64_t wait_free_t0 = 0u;
+        const uint32_t total_slots = kWeightLayers * L;
+        const bool w1_first = (plan.reserved & 16u) != 0u;
         uint32_t abort_scan = 0u;
 
-        while (!failed) {
+        for (uint32_t idx = 0u; idx < total_slots && !failed; ++idx) {
             if (forward_worker_errors_fast<MemOps>(plan, pool_size, coord, abort_scan)) {
                 failed = true;
                 break;
             }
 
-            uint32_t remaining_slots = 0u;
-            bool found_runnable = false;
-            uint32_t best_layer = 0u;
-            uint32_t best_slot = 0u;
-            uint32_t best_expert = kNone;
-            uint32_t blocked_obj_id = 0u;
-            uint32_t blocked_expected = 0u;
-            uint32_t blocked_observed = 0u;
-
-            for (uint32_t l = 0u; l < kWeightLayers && !failed; ++l) {
-                const auto& free_reg = plan.layer_free_region(l);
-                for (uint32_t s = 0u; s < kWeightPoolSlots; ++s) {
-                    const uint32_t e = next_expert[l][s];
-                    if (e >= L) continue;
-                    remaining_slots += 1u + (L - 1u - e) / kWeightPoolSlots;
-
-                    const uint32_t round = weight_round(e);
-                    if (round > 1u) {
-                        const uint32_t prev_round = round - 1u;
-                        const uint32_t free_val = MemOps::load32(signal_ptr(plan.workspace_base, free_reg, s));
-                        if (free_val > prev_round) {
-                            publish_weights_error<MemOps>(
-                                plan, ErrorCode::kGenerationError, ObjectKind::kWeightSlot,
-                                weight_slot_object_id(l, s), prev_round, free_val
-                            );
-                            failed = true;
-                            break;
-                        }
-                        if (free_val < prev_round) {
-                            if (blocked_expected == 0u) {
-                                blocked_obj_id = weight_slot_object_id(l, s);
-                                blocked_expected = prev_round;
-                                blocked_observed = free_val;
-                            }
-                            continue;
-                        }
-                        MemOps::barrier_ddr();
-                    }
-
-                    // Priority: default (expert_id ASC, layer ASC); when plan.reserved bit 4 (16) is set,
-                    // prioritize W1 (layer 0) ahead of W2 (layer 1) so W2 never starves next GMM1 wave.
-                    const bool w1_first = (plan.reserved & 16u) != 0u;
-                    const bool better = !found_runnable ||
-                                        (w1_first ? (l < best_layer || (l == best_layer && e < best_expert))
-                                                  : (e < best_expert || (e == best_expert && l < best_layer)));
-                    if (better) {
-                        found_runnable = true;
-                        best_layer = l;
-                        best_slot = s;
-                        best_expert = e;
-                    }
-                }
-            }
-
-            if (failed || remaining_slots == 0u) break;
-
-            if (!found_runnable) {
-                if (my_wt != nullptr && wait_free_t0 == 0u) {
-                    wait_free_t0 = MemOps::now_cycle();
-                }
-                if (timed_out()) {
-                    publish_weights_error<MemOps>(
-                        plan, ErrorCode::kWaitTimeout, ObjectKind::kWeightSlot,
-                        blocked_obj_id, blocked_expected, blocked_observed
-                    );
-                    failed = true;
-                    break;
-                }
-                MemOps::backoff(32u);
-                continue;
-            }
-            if (my_wt != nullptr && wait_free_t0 != 0u) {
-                const uint64_t wf_t1 = MemOps::now_cycle();
-                if (wf_t1 >= wait_free_t0 + 200u) {
-                    record_w_trace(wait_free_t0, wf_t1, WeightsTraceKind::kWaitWFree,
-                                   best_expert, best_slot, best_layer);
-                }
-                wait_free_t0 = 0u;
-            }
-
-            const uint32_t round = weight_round(best_expert);
-            const bool is_last_slot = (remaining_slots == 1u);
+            const uint32_t best_layer = w1_first ? (idx / L) : (idx & 1u);
+            const uint32_t best_expert = w1_first ? (idx % L) : (idx >> 1u);
+            const uint32_t best_slot = best_expert;
+            constexpr uint32_t round = 1u;
+            const bool is_last_slot = (idx + 1u == total_slots);
 
             // Coordinator samples ExpertBlockCount[e] once so all workers share one decision.
             uint32_t block_count = 0u;
@@ -398,7 +324,7 @@ __aicore__ inline void run_weights_worker(
             if (probe == ExpertCountProbe::kEpochError) {
                 publish_weights_error<MemOps>(
                     plan, ErrorCode::kGenerationError, ObjectKind::kWeightSlot,
-                    weight_slot_object_id(best_layer, best_slot), plan.epoch, obs_epoch
+                    best_layer * L + best_slot, plan.epoch, obs_epoch
                 );
                 failed = true;
                 break;
@@ -457,7 +383,7 @@ __aicore__ inline void run_weights_worker(
                             if (timed_out()) {
                                 publish_weights_error<MemOps>(
                                     plan, ErrorCode::kWaitTimeout, ObjectKind::kWeightSlot,
-                                    weight_slot_object_id(best_layer, best_slot), target,
+                                    best_layer * L + best_slot, target,
                                     MemOps::load32(barrier_count)
                                 );
                                 failed = true;
@@ -478,7 +404,7 @@ __aicore__ inline void run_weights_worker(
                 }
             }
 
-            // Final abort check before publishing WReady[best_slot] = round (never forge Ready).
+            // Final abort check before publishing WReady[best_slot] = 1 (never forge Ready).
             // Use full scan on the last slot (which may also publish WEnd); use O(1) fast check
             // on intermediate slots so 64P PeerAbort[0..63] polling never adds ~9 us per weight wave.
             const bool stop_now = is_last_slot
@@ -509,8 +435,6 @@ __aicore__ inline void run_weights_worker(
                 MemOps::store32(w_end_sig, plan.epoch);
             }
             MemOps::barrier_ddr();
-
-            next_expert[best_layer][best_slot] = best_expert + kWeightPoolSlots;
         }
 
         if (failed) {

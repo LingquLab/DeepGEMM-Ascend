@@ -4542,7 +4542,7 @@ struct DeviceIO {
             if constexpr (kEnableTrace) {
                 if (wait_begin == 0ull) wait_begin = trace.now();
             }
-            if ((wait_iters & 15u) == 0u && stopped()) {
+            if ((wait_iters & 255u) == 0u && stopped()) {
                 return false;
             }
             ++wait_iters;
@@ -4871,17 +4871,24 @@ struct DeviceIO {
                 }
 
                 if (nr == 0u) break;
-                // Patch Doorbell-tail Ready BBs: strict 0x0E/0x2E (SO|FENCE on Ready[0] drains all
-                // Data+SF+Meta; SO|FENCE|COMPLETION on Ready[nr-1] drains all sibling Ready WQEs
-                // before firing CQE, matching TileXR UDMA multi-peer ordering guarantees!).
+                // Patch Doorbell-tail Ready BBs:
+                //   - Ready[0] = 0x0E (SO|FENCE): drains all prior Data+SF+Meta of this Doorbell.
+                //   - Ready[nr-1] = 0x2E (if nr==1) or 0x2D (FENCE|COMPLETION without second SO stall):
+                //     guarantees all sibling Ready WQEs finish before CQE without paying double SO RTT!
                 for (uint32_t k = 0u; k < nr; ++k) {
                     ub_ranges[k].ready_bb = dm_bbs + k;
                 }
                 if (total_rows_db > 0u) {
-                    ub_ranges[0].ready_flags = DispatchQueue::kOrderedFlags;
-                    ub_ranges[nr - 1u].ready_flags = DispatchQueue::kOrderedCompletionFlags;
+                    if (nr == 1u) {
+                        ub_ranges[0].ready_flags = DispatchQueue::kOrderedCompletionFlags;
+                    } else {
+                        ub_ranges[0].ready_flags = DispatchQueue::kOrderedFlags;
+                        ub_ranges[nr - 1u].ready_flags = DispatchQueue::kFencedCompletionFlags;
+                    }
                 } else {
-                    ub_ranges[nr - 1u].ready_flags = TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION;
+                    ub_ranges[nr - 1u].ready_flags = (nr > 1u)
+                        ? DispatchQueue::kFencedCompletionFlags
+                        : TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION;
                 }
                 const uint32_t bb_cur = dm_bbs + nr;
 
@@ -5005,7 +5012,7 @@ struct DeviceIO {
                     ++drain_iters;
                     continue;
                 }
-                if ((drain_iters & 15u) == 0u && stopped()) return false;
+                if ((drain_iters & 255u) == 0u && stopped()) return false;
                 if (transport_error() != 0u) {
                     err_code = ErrorCode::kTransportFailure;
                     err_kind = ObjectKind::kCommQueue;
@@ -5208,7 +5215,7 @@ struct DeviceIO {
         uint32_t tick = 1u;
 
         while (known_total == kNone || first < known_total) {
-            if ((tick++ & 31u) == 0u && stopped()) return false;
+            if ((tick++ & 255u) == 0u && stopped()) return false;
 
             const uint64_t t_probe = trace.now();
             pipe_fence<PIPE_S, PIPE_V>(5u);

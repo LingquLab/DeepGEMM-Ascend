@@ -1175,6 +1175,8 @@ struct DispatchQueue {
         TileXR::TILEXR_UDMA_SQE_FLAG_STRONG_ORDER | 0x04u | 0x08u;
     static constexpr uint32_t kOrderedCompletionFlags =
         kOrderedFlags | TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION;
+    static constexpr uint32_t kFencedCompletionFlags =
+        TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION | 0x0du;  // 0x2D: FENCE+COMPLETION without second SO stall
 
     __aicore__ void flush() {
         if (error != 0u) return;
@@ -1271,6 +1273,7 @@ struct DispatchQueue {
     bool has_fast_cache = false;
     static constexpr uint32_t kOrderedFlags = 0u;
     static constexpr uint32_t kOrderedCompletionFlags = 0u;
+    static constexpr uint32_t kFencedCompletionFlags = 0u;
     __aicore__ DispatchQueue() = default;
     __aicore__ explicit DispatchQueue(__ubuf__ uint8_t*) {}
     __aicore__ bool is_bound() const { return false; }

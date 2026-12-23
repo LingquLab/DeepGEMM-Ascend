@@ -734,6 +734,145 @@
       },
       "build_event_id": "green-90d9fbb8c71c496ba63663ebba143ef3",
       "event_id": "green-7829de6d2f8843898441a6bf93592bd9"
+    },
+    "stage10a_225c757_auto_iu0": {
+      "commit": "225c7570882f3426ca98ea757feb7f94708cfdd4",
+      "base_commit": "b2179912a382ec295d71273ecdb2dc06acbab722",
+      "description": "Stage 10A: non-blocking 2D Ring peer clustering (UB counting sort inside simt_build_send_batch_vf) + unsignaled mid-stream URMA batches (ccec __simt_callee__ fix on top of b217991).",
+      "status": "PASS",
+      "qp_ports": "auto",
+      "intra_urma": 0,
+      "build_hashes": {
+        "plain": {
+          "combine.o": "890bf36e981c00d65c31f5158c7f7ebd5b91995e269bd3b8ea2362c28cd2c4da",
+          "combine_distributed_host": "c9a61216d8a80627f5c2b8b77a8ed6b42894257e4e4622d8787aea3513d8075d"
+        },
+        "full": {
+          "combine.o": "e23f88f50a3d210c02499a492a165f1401a75cf63310b7b430ba64fd9a7aaba4",
+          "combine_distributed_host": "6f6320fde865869e51bf1164be02fa00ef40b3c71c382d2be440381f428c8bf1"
+        }
+      },
+      "plain": {
+        "samples": 20,
+        "epoch_maxima_us": [
+          419.843, 430.224, 410.95, 420.489, 425.61,
+          411.618, 433.154, 410.434, 419.775, 428.138,
+          415.222, 413.219, 415.599, 411.599, 416.08,
+          422.742, 415.929, 423.135, 414.879, 414.6
+        ],
+        "min_us": 410.434,
+        "p50_us": 416.0045,
+        "mean_us": 418.66195,
+        "p95_us": 430.224,
+        "max_us": 433.154,
+        "stddev_us": 6.5072,
+        "first_us": 573.801,
+        "setup_host_us": 605.722,
+        "setup_device_us": 56.301,
+        "delta_vs_stage9d_b7da4bb_us": 53.81,
+        "delta_vs_stage9d_b7da4bb_pct": 14.86,
+        "delta_vs_stage8c_3ff84b7_us": 48.2175,
+        "speedup_vs_baseline": 2.0011,
+        "reduction_vs_baseline_pct": 50.03
+      },
+      "full": {
+        "samples": 10,
+        "epoch_maxima_us": [
+          427.725, 431.7, 424.576, 429.121, 430.367,
+          429.553, 430.722, 429.246, 440.906, 428.831
+        ],
+        "min_us": 424.576,
+        "p50_us": 429.3995,
+        "mean_us": 430.2747,
+        "p95_us": 440.906,
+        "max_us": 440.906,
+        "stddev_us": 3.9904,
+        "first_us": 581.34,
+        "setup_host_us": 655.063,
+        "setup_device_us": 57.43,
+        "delta_vs_stage9d_b7da4bb_us": 53.3515,
+        "delta_vs_stage9d_b7da4bb_pct": 14.19
+      },
+      "pipe_utilization_full": {
+        "rank0": {
+          "rows": 10,
+          "task duration(us)": 423.1915,
+          "aiv_time(us)": 422.9,
+          "aiv_total_cycles": 11134657.0,
+          "aiv_vec_time(us)": 95.416,
+          "aiv_vec_ratio": 0.225,
+          "aiv_scalar_time(us)": 291.603,
+          "aiv_scalar_ratio": 0.69,
+          "aiv_mte2_time(us)": 75.8615,
+          "aiv_mte2_ratio": 0.178,
+          "aiv_mte3_time(us)": 46.456,
+          "aiv_mte3_ratio": 0.11,
+          "aiv_icache_miss_rate": 0.012
+        },
+        "node0_all8": {
+          "rows": 80,
+          "task duration(us)": 422.949,
+          "aiv_time(us)": 422.655,
+          "aiv_total_cycles": 11128519.5,
+          "aiv_vec_time(us)": 94.999,
+          "aiv_vec_ratio": 0.225,
+          "aiv_scalar_time(us)": 289.7505,
+          "aiv_scalar_ratio": 0.6865,
+          "aiv_mte2_time(us)": 75.5135,
+          "aiv_mte2_ratio": 0.178,
+          "aiv_mte3_time(us)": 48.0655,
+          "aiv_mte3_ratio": 0.1125,
+          "aiv_icache_miss_rate": 0.012
+        }
+      },
+      "full_52metrics": {
+        "formal_records": 5120,
+        "send_p50": {
+          "stage.total_us": 418.025,
+          "stage.init_us": 6.891,
+          "stage.send_data_us": 308.291,
+          "stage.notify_us": 34.421,
+          "stage.reduce_active_us": 47.426,
+          "work.send_submit_us": 59.509,
+          "work.queue_service_us": 25.79,
+          "work.mte_drain_us": 70.41,
+          "work.reduce_call_us": 31.89,
+          "diagnostics.mte_send_us": 0.0,
+          "diagnostics.urma_send_us": 59.509,
+          "diagnostics.data_doorbells": 5.0,
+          "diagnostics.data_wqes": 576.0,
+          "diagnostics.inner_polls": 1.0,
+          "diagnostics.inner_cqes": 0.0,
+          "detail.row_metadata_us": 3.472,
+          "detail.slot_scan_us": 59.918,
+          "detail.stop_poll_us": 25.011,
+          "detail.local_stop_us": 0.035,
+          "detail.cq_poll_count": 73.0,
+          "detail.cq_retired_count": 1.0,
+          "detail.row_batches": 5.0,
+          "detail.slot_scan_count": 5.0,
+          "progress.stop_step": 46.0,
+          "progress.stop_segment": 3.0,
+          "progress.stop_ack": 0.0,
+          "progress.stop_notify": 1.0,
+          "progress.stop_reduce": 2.0,
+          "progress.reduce_stop_us": 1.396,
+          "progress.peak_pending": 48.0,
+          "progress.nonempty_drains": 1.0
+        },
+        "reduce_p50": {
+          "stage.total_us": 418.139,
+          "stage.init_us": 5.025,
+          "stage.reduce_active_us": 59.443,
+          "work.reduce_call_us": 41.014,
+          "progress.stop_step": 71.0,
+          "progress.stop_reduce": 2.0,
+          "progress.reduce_stop_us": 1.734
+        }
+      },
+      "root_cause": "Two effects explain the +53.81 us regression vs b7da4bb: (1) Lock-free UB counting sort inside simt_build_send_batch_vf runs 32 threads x 192 serial UB reads per batch (5 batches/Send), blowing up work.send_submit_us / detail.slot_scan_us from 19.31/19.69 us to 59.51/59.92 us (+40.20 us, 3.08x) and aiv_vec_time by +24.72 us (70.28 -> 95.00 us); (2) Ring peer clustering increased cross-rank arrival skew and jitter (stage.notify_us +10.05 us from 24.37 to 34.42 us, plain stddev 3.3x from 1.955 to 6.507 us). Unsignaled mid-stream batches worked cleanly (cq_retired_count 5->1, inner_polls 6->1) and trimmed work.queue_service_us by -2.35 us (28.14 -> 25.79 us), completely masked by the +50.3 us Ring sort + skew overhead.",
+      "build_event_id": "green-2cd5bf202b434f379c60497ba2682f41",
+      "event_id": "green-df48e0be3c314f58b71106006aea9199"
     }
   },
   "build_event_id": "green-686c5ce82d214c17930daf36c6c20d4c"

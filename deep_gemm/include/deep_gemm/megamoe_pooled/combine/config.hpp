@@ -50,6 +50,23 @@ __aicore__ inline Groups groups(uint32_t n) {
     return s > 0u && s < n ? Groups{s, n - s} : Groups{};
 }
 
+// Dynamic cross-pool Combine Reduce helper sizing for 5-pool execution:
+// when Pool C already has >=16 native AIVs (Send fixed at 8, 9 QPs) and
+// Pool W is present, idle Pool W AIVs join after W_end/S_end as dedicated
+// Reduce helpers [nc, nc + nw) without changing Pool C's Send/QP count.
+__aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw) {
+    if (nc >= 16u && nw >= 1u && nc + nw <= kMaxAIVCores &&
+        groups(nc + nw).send == groups(nc).send) {
+        return nc + nw;
+    }
+    return nc;
+}
+__aicore__ inline uint32_t full5_combine_total_workers(const RunConfig& run) {
+    return full5_combine_total_workers(
+        run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)],
+        run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)]);
+}
+
 struct ReduceRange {
     uint32_t begin, end, stride;
     __aicore__ uint32_t count() const {

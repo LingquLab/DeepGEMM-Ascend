@@ -2557,3 +2557,18 @@ Stage 7（`ccf6126`）再降 **-19.46 us（-4.90%）** 突破 380 μs：**`plain
 | Stage 13A+13B | `91fca99` (`8+8`) | 32/32 PASS | 364.943 / 362.377 / 1.601 | `-2.845`（较 `d3ec7d5` **`+10.200`**） | `full` P50 `373.603 us`；**`tail_wait` 预建 plan 使 `collab_ready_to_done` 暴降 `-17.06 us`（`68.52→51.46 us`）、`all_ready_to_done` 降 `-3.16 us`（`65.36 us`）**，但 `13:9` 过偏致专职核晚 13.9 us；1-block ramp 拖慢 `entry_to_first_db +1.45 us` / `last_db_to_cqe +1.74 us` / `entry_to_last_cqe +5.88 us`，且 `plain` 独有的 `backoff(3000)`（3.0 μs 盲睡）带来约 `~3.0 us` 跨卡最大唤醒延迟 |
 
 详见 [Stage 8C / Stage 9A/9B `plain` 二分报告](../../testing/results/combine-ep32-bs1024-e6-stage8c9-20261223/ep32-bs1024-e6-stage8c9-report.md) 与 [选定数值证据](../../testing/results/combine-ep32-bs1024-e6-stage8c9-20261223/ep32-bs1024-e6-stage8c9-selected-evidence.json)。
+
+### TileXR `urma_bench` EP32 vs EP64 与 QP 数量硬件线速天花板对照 (2026-12-23)
+
+使用 `LingquLab/TileXR` 分支 `feat/urma-64p-half16-rx`（`7ad272f`）的 `urma_bench` 在同超节点（CANN `9.2.2`，Ascend950DT，两台 64P 物理机框）固定 `Row=10240 B (H=5120 BF16)`、`BS=1024`、`WRITE`、`single`、`pack=1`，完成四组对照实测（5 热身 + 5 采样，测前确认零外部 NPU 进程，测后确认保活 `TRAIN_EXACT=8`）：
+
+| 拓扑与配置 | P50 (us) | Min / Max (us) | Total (GB/s/卡) | CLOS (GB/s/卡) | 关键结论 |
+| --- | ---: | --- | ---: | ---: | --- |
+| 4 机单柜 32P `6+2 prebuild` (Chassis A) | 260.104 | 257.95 / 262.80 | 234.324 | 181.412 | 仅放开 host 侧 `6:2` 校验，复用原样 kernel；与同组 `16+8`（`258.370 us`）仅差 `0.67%` |
+| 4 机单柜 32P `8+4 prebuild` (Chassis B) | 256.884 | 256.12 / 259.00 | 237.261 | 183.686 | 与同组 `16+8` 仅差 `1.02 us`（`0.40%`） |
+| 4 机单柜 32P `16+8 prebuild` (Chassis B) | 255.869 | 255.06 / 256.47 | 238.202 | 184.414 | 3 倍 QP + 零构包仍锁在 `~184–185 GB/s` CLOS；机内改 MTE（`mem`）为 `255.249 us` |
+| **8 机跨柜 32+32 64P `16+8 prebuild`** | **200.818** | 200.62 / 201.41 | **308.396** | **274.130** | 单卡 CLOS 字节多 `16.7%`（55.05 vs 47.19 MB），耗时反而快 `55.1 us`（CLOS 达单柜 32P 的 `1.49×`）；`8+4` 为 `203.396 us`（`270.66 GB/s` CLOS） |
+| **8 机同柜 64P `16+8 prebuild`** (Chassis A) | **381.665** | 379.24 / 388.23 | **162.267** | **144.237** | `100%` CLOS 流量挤在单 64P 框内，比跨柜 32+32 慢 `1.90×`；`8+4` 为 `382.743 us` |
+
+- **开发参考结论**：① `6+2 / 8+4 / 16+8` 差距 `< 1.7%`，**QP 数量不是单柜 32P 线速停在 `~184–185 GB/s` 的原因**；② 单柜 4 机 32P 下 Combine Stage 10C（`d3ec7d5`，`full` 6 口/2 口 `268.6 / 268.3 us`）已接近 `6+2` 纯硬件极限（`260.1 us`，约 `97%`），后续应聚焦发包之外的 init / 尾同步 / Reduce 开销；③ 评估 EP64 或跨拓扑带宽时须明确区分单柜满框与跨柜 32+32 落点。
+- **完整报告与证据**：[urma-bench-ep32-vs-64p-report.md](../../testing/results/combine-urma-bench-ep32-vs-64p-20261223/urma-bench-ep32-vs-64p-report.md)、[urma-bench-ep32-vs-64p-evidence.json](../../testing/results/combine-urma-bench-ep32-vs-64p-20261223/urma-bench-ep32-vs-64p-evidence.json)（其中 32P `6+2 mem` 末轮存在外部作业碰边毛刺，已在报告与 JSON 中标明）。

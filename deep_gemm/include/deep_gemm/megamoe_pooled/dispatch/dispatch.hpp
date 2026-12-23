@@ -177,28 +177,21 @@ void vf_finalize_peer_table(
 // Split32 (16 TX + 16 RX, 16+8+7 split-domain URMA, count-in-Ready) SIMT VFs
 // -----------------------------------------------------------------------------
 
-// 512-thread fused SIMT VF: parallel 16-warp own_map/bucket_info/group_span init +
-// single-pass direct-L2 topk_idx scan (ZERO MTE2 staging, ZERO multi-tile VF launch overhead!).
-template <uint32_t TopK>
+// 512-thread parallel SIMT VF: 16-warp own_map/bucket_info/group_span init (~0.8 us,
+// overlapped completely behind the single-shot 48 KiB MTE2 topk_idx DMA!).
+template <int = 0>
 __simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtMetaThreads)
-void vf_split32_tx_init_and_route(
-    __gm__ uint64_t* topk_idx,
-    __gm__ uint32_t* topk_weights,
+void vf_split32_tx_init_map(
     __ubuf__ uint8_t* ub_own_map,
     __ubuf__ uint32_t* ub_bucket_cnt,
     __ubuf__ Split32BucketInfo* ub_bucket_info,
     __ubuf__ uint32_t* ub_group_span,
-    __ubuf__ UbRouteEntry* ub_routes,
     __ubuf__ uint32_t* ub_err,
-    __gm__ SrcRouteEntry* src_routes,
     uint32_t mode_u32,
     uint32_t R,
     uint32_t L,
     uint32_t self,
-    uint32_t worker,
-    uint32_t T,
-    uint32_t runtime_p,
-    uint32_t cap_per_exp
+    uint32_t worker
 ) {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t warp = tid >> 5u;
@@ -209,14 +202,12 @@ void vf_split32_tx_init_and_route(
     const uint32_t num_phases = (mode == SendOrderMode::kFlat) ? 1u : 2u;
     const uint32_t num_groups = num_phases * kSplit32MaxSqsPerTx * L;
 
-    // 1. Parallel UB init across 512 threads (1 iteration).
     if (tid < 8u) ub_err[tid] = 0u;
     if (tid < E) ub_own_map[tid] = uint8_t{0xffu};
     if (tid < kSplit32MaxBuckets) ub_bucket_cnt[tid] = 0u;
     if (tid < 2u * kSplit32MaxSqsPerTx * L * 2u) ub_group_span[tid] = 0u;
     asc_syncthreads();
 
-    // 2. 16 warps compute per-(phase, sq, e_local) bucket counts in parallel (1-2 iters).
     for (uint32_t g = warp; g < num_groups; g += kWarps) {
         const uint32_t ph = g / (kSplit32MaxSqsPerTx * L);
         const uint32_t rem = g - ph * (kSplit32MaxSqsPerTx * L);
@@ -242,7 +233,6 @@ void vf_split32_tx_init_and_route(
     }
     asc_syncthreads();
 
-    // 3. Exclusive prefix sum over num_groups (<= 64) on warp 0 via warp shuffle.
     if (warp == 0u) {
         uint32_t carry = 0u;
         for (uint32_t base = 0u; base < num_groups; base += kSimtWarpSize) {
@@ -263,7 +253,6 @@ void vf_split32_tx_init_and_route(
     }
     asc_syncthreads();
 
-    // 4. 16 warps populate ub_own_map and ub_bucket_info in parallel for non-empty groups.
     const uint32_t lower = (1u << lane) - 1u;
     for (uint32_t g = warp; g < num_groups; g += kWarps) {
         const uint32_t start = ub_group_span[g * 2u + 0u];
@@ -311,14 +300,32 @@ void vf_split32_tx_init_and_route(
             }
         }
     }
-    asc_syncthreads();
+}
 
-    // 5. Single-pass direct-L2 scan of topk_idx (48 KiB @ T=1024,P=6 -> 12 L2 loads/thread!).
+// 512-thread pure-UB SIMT VF: scans single-shot MTE2-loaded topk_idx from UB (0 GM loads on
+// 93.75% misses; cached topk_weights read only on the 6.25% hits!).
+template <uint32_t TopK>
+__simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtMetaThreads)
+void vf_split32_tx_route_ub(
+    __ubuf__ const uint64_t* ub_idx,
+    __gm__ const uint32_t* topk_weights,
+    __ubuf__ const uint8_t* ub_own_map,
+    __ubuf__ UbRouteEntry* ub_routes,
+    __ubuf__ uint32_t* ub_bucket_cnt,
+    __ubuf__ uint32_t* ub_err,
+    __gm__ SrcRouteEntry* src_routes,
+    uint32_t li_begin,
+    uint32_t li_count,
+    uint32_t runtime_p,
+    uint32_t E,
+    uint32_t cap_per_exp
+) {
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t P = TopK ? TopK : runtime_p;
-    const uint32_t total_li = T * P;
-    for (uint32_t li = tid; li < total_li; li += kDispatchSimtMetaThreads) {
-        const uint64_t e = asc_ldcg(topk_idx + li);
+    for (uint32_t k = tid; k < li_count; k += kDispatchSimtMetaThreads) {
+        const uint64_t e = ub_idx[k];
         if (e == ~uint64_t{0}) continue;
+        const uint32_t li = li_begin + k;
         if (e >= E) {
             if (asc_atomic_add(ub_err, 1u) == 0u) {
                 ub_err[1] = static_cast<uint32_t>(ErrorCode::kInvalidParamOrRoute);
@@ -340,7 +347,7 @@ void vf_split32_tx_init_and_route(
             }
             continue;
         }
-        const uint32_t alpha = (topk_weights != nullptr) ? asc_ldcg(topk_weights + li) : 0u;
+        const uint32_t alpha = (topk_weights != nullptr) ? topk_weights[li] : 0u;
         const uint32_t t = li / P;
         if (slot < kSplit32UbRouteCap) {
             auto* uent = ub_routes + static_cast<uint32_t>(bucket) * kSplit32UbRouteCap + slot;
@@ -370,22 +377,22 @@ void vf_split32_check_phase0_done(
     if (lane == 0u) out_ready[0] = (mask == 0u) ? 1u : 0u;
 }
 
-// 512-thread single-pass direct-L2 SIMT VF: RX Stage-1 route scan (ZERO MTE2 staging!).
+// 512-thread single-shot UB SIMT VF: RX Stage-1 route scan (reads MTE2-loaded topk_idx from UB!).
 // - All 16 RX cores write expect_mask & return_map for their disjoint [t0, t1) slice.
 // - Owner cores (CollectSelf=true) also collect self routes for self_global_e directly into UB!
 template <uint32_t TopK, bool CollectSelf>
 __simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtMetaThreads)
-void vf_split32_rx_route_direct(
-    __gm__ uint64_t* topk_idx,
-    __gm__ uint32_t* topk_weights,
+void vf_split32_rx_route_ub(
+    __ubuf__ const uint64_t* ub_idx,
+    __gm__ const uint32_t* topk_weights,
     __ubuf__ UbRouteEntry* ub_self_routes,
     __ubuf__ uint32_t* ub_self_cnt,
     __ubuf__ uint32_t* ub_err,
     __gm__ uint32_t* expect,
     __gm__ uint32_t* ret,
     __gm__ uint64_t* self_meta_gm,
-    uint32_t scan_begin,
-    uint32_t scan_end,
+    uint32_t begin,
+    uint32_t rows,
     uint32_t t0,
     uint32_t t1,
     uint32_t Tmax,
@@ -401,17 +408,16 @@ void vf_split32_rx_route_direct(
     const uint32_t p = lane - within * P;
     const uint32_t step_rows = (kDispatchSimtMetaThreads / kSimtWarpSize) * K;
     const uint32_t base_i = (static_cast<uint32_t>(threadIdx.x) / kSimtWarpSize) * K + within;
-    const uint32_t rows = scan_end - scan_begin;
 
     for (uint32_t off = 0u; off < rows; off += step_rows) {
         const uint32_t i = off + base_i;
         const bool active = (within < K && i < rows);
-        const uint32_t t = scan_begin + i;
-        const uint32_t li = t * P + p;
-        const uint64_t e = active ? asc_ldcg(topk_idx + li) : ~uint64_t{0};
+        const uint64_t e = active ? ub_idx[i * P + p] : ~uint64_t{0};
         const bool valid = (e < E);
         const uint32_t bits = asc_ballot(valid);
         if (!active) continue;
+        const uint32_t t = begin + i;
+        const uint32_t li = t * P + p;
         if (t >= t0 && t < t1) {
             if (!p) asc_stcg(expect + t, simt::token_vote(bits, lane, P));
             asc_stcg(ret + li, valid ? (p * Tmax + t) : kNone);
@@ -437,7 +443,7 @@ void vf_split32_rx_route_direct(
                     }
                     continue;
                 }
-                const uint32_t alpha = (topk_weights != nullptr) ? asc_ldcg(topk_weights + li) : 0u;
+                const uint32_t alpha = (topk_weights != nullptr) ? topk_weights[li] : 0u;
                 const uint64_t wm = simt::pack_wire_meta_8b(li, alpha);
                 if (slot < kSplit32RxSelfUbCap) {
                     ub_self_routes[slot].wire_meta = wm;
@@ -4259,23 +4265,44 @@ struct DeviceIO {
     }
 
     template <uint32_t TopK>
-    __aicore__ void split32_tx_scan_tiles(const DispatchPrivateLayout& l) {
+    __aicore__ void split32_tx_scan_ub(const DispatchPrivateLayout& l, uint32_t first_chunk_li) {
         const auto& shape = run.shape;
+        const uint32_t P = TopK ? TopK : shape.num_topk;
+        const uint32_t total_li = shape.num_tokens * P;
+        if (total_li == 0u) return;
+        constexpr uint32_t kMaxChunkLi =
+            static_cast<uint32_t>((2u * (kRouteTileBytes + kRouteWgtTileBytes)) / sizeof(uint64_t));
         auto* routes = region_ptr<SrcRouteEntry>(
             run.workspace_base, run.regions.d_send_staging, l.src_expert_routes_off);
-        auto* indices = reinterpret_cast<__gm__ uint64_t*>(static_cast<uintptr_t>(run.topk_idx));
+        auto* indices = reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.topk_idx));
         auto* weights_gm = (run.topk_weights != 0u)
-            ? reinterpret_cast<__gm__ uint32_t*>(static_cast<uintptr_t>(run.topk_weights))
+            ? reinterpret_cast<__gm__ const uint32_t*>(static_cast<uintptr_t>(run.topk_weights))
             : nullptr;
-        asc_vf_call<vf_split32_tx_init_and_route<TopK>>(
+        auto* ub_idx = ub_at<const uint64_t>(kUbS32TopkBufOff);
+
+        // First chunk (entire 48 KiB topk_idx for T<=1024, P<=6!) was already DMA'd on PIPE_MTE2.
+        wait<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{0u});
+        asc_vf_call<vf_split32_tx_route_ub<TopK>>(
             dim3(kDispatchSimtMetaThreads, 1, 1),
-            indices, weights_gm,
-            ub_at<uint8_t>(kUbS32OwnMapOff), ub_at<uint32_t>(kUbS32BucketCntOff),
-            ub_at<Split32BucketInfo>(kUbS32BucketInfoOff), ub_at<uint32_t>(kUbS32GroupSpanOff),
-            ub_at<UbRouteEntry>(kUbS32RoutesOff), ub_at<uint32_t>(kUbS32ErrOff),
-            routes, static_cast<uint32_t>(send_order_mode(run)),
-            shape.num_ranks, shape.local_experts(), shape.rank, local_id,
-            shape.num_tokens, shape.num_topk, l.src_slot_cap);
+            ub_idx, weights_gm,
+            ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<UbRouteEntry>(kUbS32RoutesOff),
+            ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff),
+            routes, 0u, first_chunk_li, P, shape.num_experts, l.src_slot_cap);
+
+        for (uint32_t pos = first_chunk_li; pos < total_li; pos += kMaxChunkLi) {
+            const uint32_t cnt = (total_li - pos < kMaxChunkLi) ? (total_li - pos) : kMaxChunkLi;
+            const uint32_t bytes = cnt * static_cast<uint32_t>(sizeof(uint64_t));
+            pipe_fence<PIPE_V, PIPE_MTE2>(5u);
+            copy_gm_to_ub(ub_base + kUbS32TopkBufOff, indices + uint64_t{pos} * sizeof(uint64_t),
+                          1u, bytes, bytes);
+            pipe_fence<PIPE_MTE2, PIPE_V>(5u);
+            asc_vf_call<vf_split32_tx_route_ub<TopK>>(
+                dim3(kDispatchSimtMetaThreads, 1, 1),
+                ub_idx, weights_gm,
+                ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<UbRouteEntry>(kUbS32RoutesOff),
+                ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff),
+                routes, pos, cnt, P, shape.num_experts, l.src_slot_cap);
+        }
     }
 
     template <uint32_t TopK, bool CollectSelf>
@@ -4287,25 +4314,39 @@ struct DeviceIO {
         const uint32_t scan_end = CollectSelf ? shape.num_tokens : t1;
         if (scan_begin >= scan_end) return;
 
+        const uint32_t P = TopK ? TopK : shape.num_topk;
+        const uint32_t max_rows =
+            static_cast<uint32_t>((2u * (kRouteTileBytes + kRouteWgtTileBytes)) / (P * sizeof(uint64_t)));
         const uint32_t L = shape.local_experts();
         const uint32_t R = shape.num_ranks;
         auto* self_meta_gm = region_ptr<uint64_t>(
             run.workspace_base, run.regions.d_recv_inbox,
             l.inbox_meta_off + (static_cast<uint64_t>(my_e) * R + shape.rank) * l.recv_slot_cap * sizeof(uint64_t));
-        auto* indices = reinterpret_cast<__gm__ uint64_t*>(static_cast<uintptr_t>(run.topk_idx));
+        auto* indices = reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.topk_idx));
         auto* weights_gm = (CollectSelf && run.topk_weights != 0u)
-            ? reinterpret_cast<__gm__ uint32_t*>(static_cast<uintptr_t>(run.topk_weights))
+            ? reinterpret_cast<__gm__ const uint32_t*>(static_cast<uintptr_t>(run.topk_weights))
             : nullptr;
-        asc_vf_call<vf_split32_rx_route_direct<TopK, CollectSelf>>(
-            dim3(kDispatchSimtMetaThreads, 1, 1),
-            indices, weights_gm,
-            ub_at<UbRouteEntry>(kUbS32RxSelfRoutesOff),
-            ub_at<uint32_t>(kUbS32RxErrOff) + 6u,
-            ub_at<uint32_t>(kUbS32RxErrOff),
-            region_ptr<uint32_t>(run.workspace_base, run.regions.expect_mask, 0u),
-            region_ptr<uint32_t>(run.workspace_base, run.regions.return_map, 0u),
-            self_meta_gm, scan_begin, scan_end, t0, t1, shape.num_max_tokens_per_rank,
-            shape.num_topk, shape.num_experts, shape.rank * L + my_e, l.recv_slot_cap);
+        auto* ub_idx = ub_at<const uint64_t>(kUbS32TopkBufOff);
+
+        // Single-shot MTE2 DMA (48 KiB on owners, 3 KiB on helpers @ T=1024,P=6!) + pure-UB VF!
+        for (uint32_t begin = scan_begin; begin < scan_end; begin += max_rows) {
+            const uint32_t rows = (scan_end - begin < max_rows) ? (scan_end - begin) : max_rows;
+            const uint32_t idx_bytes = rows * P * static_cast<uint32_t>(sizeof(uint64_t));
+            if (begin > scan_begin) pipe_fence<PIPE_V, PIPE_MTE2>(5u);
+            copy_gm_to_ub(ub_base + kUbS32TopkBufOff, indices + uint64_t{begin} * P * sizeof(uint64_t),
+                          1u, idx_bytes, idx_bytes);
+            pipe_fence<PIPE_MTE2, PIPE_V>(5u);
+            asc_vf_call<vf_split32_rx_route_ub<TopK, CollectSelf>>(
+                dim3(kDispatchSimtMetaThreads, 1, 1),
+                ub_idx, weights_gm,
+                ub_at<UbRouteEntry>(kUbS32RxSelfRoutesOff),
+                ub_at<uint32_t>(kUbS32RxErrOff) + 6u,
+                ub_at<uint32_t>(kUbS32RxErrOff),
+                region_ptr<uint32_t>(run.workspace_base, run.regions.expect_mask, 0u),
+                region_ptr<uint32_t>(run.workspace_base, run.regions.return_map, 0u),
+                self_meta_gm, begin, rows, t0, t1, shape.num_max_tokens_per_rank,
+                P, shape.num_experts, shape.rank * L + my_e, l.recv_slot_cap);
+        }
     }
 
     template <bool kEnableTrace>
@@ -4368,15 +4409,29 @@ struct DeviceIO {
         const SendOrderMode mode = send_order_mode(run);
         const uint32_t cap_per_exp = l.src_slot_cap;
 
-        // Launch single-pass fused init + direct-L2 route bucketing IMMEDIATELY at t=0 on PIPE_V,
-        // overlapping PIPE_S SQ bind + ctrl reset + PIPE_MTE2 peer_cache prefetch completely behind it!
+        // Pipeline Stage 0+1 across all 3 engines simultaneously at t=0:
+        //   - PIPE_MTE2: single-shot 48 KiB DMA of entire topk_idx into UB
+        //   - PIPE_V:    16-warp own_map/bucket_info init (hidden behind MTE2 DMA!)
+        //   - PIPE_S:    ctrl_scalars reset + O(1) SQ bind (hidden behind MTE2 DMA!)
         const uint64_t t_scan = trace.now();
-        switch (P) {
-            case 6u: split32_tx_scan_tiles<6u>(l); break;
-            case 8u: split32_tx_scan_tiles<8u>(l); break;
-            case 32u: split32_tx_scan_tiles<32u>(l); break;
-            default: split32_tx_scan_tiles<0u>(l); break;
+        constexpr uint32_t kMaxChunkLi =
+            static_cast<uint32_t>((2u * (kRouteTileBytes + kRouteWgtTileBytes)) / sizeof(uint64_t));
+        const uint32_t total_li = run.shape.num_tokens * P;
+        const uint32_t first_chunk_li = (total_li < kMaxChunkLi) ? total_li : kMaxChunkLi;
+        if (first_chunk_li > 0u) {
+            copy_gm_to_ub(ub_base + kUbS32TopkBufOff,
+                          reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.topk_idx)),
+                          1u, first_chunk_li * static_cast<uint32_t>(sizeof(uint64_t)),
+                          first_chunk_li * static_cast<uint32_t>(sizeof(uint64_t)));
+            notify<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{0u});
         }
+
+        asc_vf_call<vf_split32_tx_init_map<>>(
+            dim3(kDispatchSimtMetaThreads, 1, 1),
+            ub_at<uint8_t>(kUbS32OwnMapOff), ub_at<uint32_t>(kUbS32BucketCntOff),
+            ub_at<Split32BucketInfo>(kUbS32BucketInfoOff), ub_at<uint32_t>(kUbS32GroupSpanOff),
+            ub_at<uint32_t>(kUbS32ErrOff),
+            static_cast<uint32_t>(mode), R, L, r, local_id);
 
         clear_worker_error(l, local_id);
         if (local_id == 0u) {
@@ -4387,7 +4442,7 @@ struct DeviceIO {
             store_barrier_tag(l, 0u, pack_barrier_tag(run.epoch, 1u));
         }
 
-        // O(1) direct bind of this TX worker's 1..2 compact SQs (overlapped with PIPE_V scan!).
+        // O(1) direct bind of this TX worker's 1..2 compact SQs (overlapped with MTE2 + PIPE_V!).
         auto* channels = reinterpret_cast<const CommChannelDesc*>(static_cast<uintptr_t>(run.comm_channels_ptr));
         const uint32_t sq_count = (local_id + 1u < kSplit32TxWorkers) ? 2u : 1u;
         uint64_t remote_active_off[kSplit32MaxSqsPerTx] = {0u, 0u};
@@ -4405,10 +4460,17 @@ struct DeviceIO {
         }
         num_data_qs = sq_count;
 
-        // Overlap 4..8 KiB MTE2 peer_cache prefetch (disjoint UB region) behind PIPE_V scan.
+        // Overlap 4..8 KiB MTE2 peer_cache prefetch (disjoint UB region) behind pure-UB scan VF!
         auto* ub_cache_base = ub_at<DispatchTileXRPeerCacheEntry>(kUbS32PeerCacheOff);
         for (uint32_t s = 0u; s < sq_count; ++s) {
             data_qs[s].load_peer_cache_to_ub(ub_cache_base + s * R, R);
+        }
+
+        switch (P) {
+            case 6u: split32_tx_scan_ub<6u>(l, first_chunk_li); break;
+            case 8u: split32_tx_scan_ub<8u>(l, first_chunk_li); break;
+            case 32u: split32_tx_scan_ub<32u>(l, first_chunk_li); break;
+            default: split32_tx_scan_ub<0u>(l, first_chunk_li); break;
         }
 
         pipe_fence<PIPE_V, PIPE_S>(5u);

@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "date": "2026-12-23",
-  "title": "MegaMoE v2 Full 5-Pool (D+W+G+S+C) EP32 & Cross-Chassis EP64 A/B Validation (Stage 10C -> Stage 12 -> Stage 13B -> Stage 13C -> Stage 14)",
+  "title": "MegaMoE v2 Full 5-Pool (D+W+G+S+C) EP32 & Cross-Chassis EP64 A/B Validation (Stage 10C -> Stage 14B + Pool C Core Scaling)",
   "environment": {
     "soc": "Ascend950DT",
     "cann": "9.2.2",
@@ -764,6 +764,319 @@
         "profile_c_red_dur_us": -1.1,
         "profile_slowest_red_done_to_c_end_us": -1.0,
         "profile_skew_us": -5.03
+      }
+    },
+    {
+      "id": "ep64_cross_chassis_stage14b_16c_ab",
+      "topology": "Cross-Chassis 32+32 EP64 (2x64P Chassis, 8 nodes x 8 NPUs, E=384, ws_mib=1437.5, sym_mib=1442.7)",
+      "pr": "#21",
+      "cores": "96 (32G+16W+16D+16S+16C)",
+      "note": "Stage 14B (R0 AllRankReady / S0 PeerAbort aggregation + 128-slot OOO SIMT window + single-VF streaming probe + async RowDesc/SimtBatchHeader overlap, PR #21 commit 8f854f8) vs dev (PR #20 merged commit aee2494). All 4 runs executed back-to-back on identical 8 cross-chassis nodes with 0 foreign NPU processes before and after every run.",
+      "events": {
+        "build_candidate": "green-a06743fa39ed400dadb3cdbc3d54f841",
+        "run_ab": "green-8972ca1de32744c19444b1527c9447f3"
+      },
+      "baseline": {
+        "label": "dev_pr20_aee2494",
+        "branch": "codex/megamoe-pooled-dev",
+        "commit": "aee2494537ab1efaf21d337eab196310a844d17e",
+        "cold_l2": {
+          "measured": 20,
+          "slowest_min_us": 949.97,
+          "slowest_p50_us": 956.46,
+          "slowest_mean_us": 955.89,
+          "slowest_p95_us": 963.74,
+          "all_ranks_mean_us": 950.76
+        },
+        "profile_96core": {
+          "measured": 10,
+          "slowest_min_us": 962.14,
+          "slowest_p50_us": 966.92,
+          "slowest_mean_us": 966.93,
+          "slowest_p95_us": 975.88,
+          "all_ranks_mean_us": 958.66,
+          "epoch13_cluster_mean": {
+            "d_end_us": 281.7,
+            "first_rt_x_us": 80.9,
+            "w_end_us": 561.3,
+            "w_util_pct": 21.4,
+            "g_end_us": 838.4,
+            "g_util_pct": 69.5,
+            "s_end_us": 787.6,
+            "s_util_pct": 18.3,
+            "c_data_done_us": 886.0,
+            "c_notify_us": 912.6,
+            "c_data_done_to_notify_us": 26.6,
+            "c_first_red_us": 910.5,
+            "c_net_wait_us": 3.1,
+            "c_red_dur_us": 52.2,
+            "c_end_us": 969.0,
+            "g_to_c_data_done_us": 47.6,
+            "post_g_combine_tail_us": 130.6,
+            "skew_us": 9.4
+          },
+          "epoch13_slowest_rank": {
+            "rank": 56,
+            "wall_us": 974.55,
+            "acl_event_us": 975.88,
+            "g_end_us": 834.8,
+            "g_to_c_data_done_us": 48.9,
+            "data_done_to_notify_us": 24.6,
+            "net_wait_us": 4.4,
+            "first_red_to_red_done_us": 51.6,
+            "red_done_to_c_end_us": 8.1
+          },
+          "epoch13_fastest_rank": {
+            "rank": 46,
+            "wall_us": 965.15,
+            "acl_event_us": 966.54,
+            "g_end_us": 849.0,
+            "g_to_c_data_done_us": 37.1,
+            "data_done_to_notify_us": 24.5,
+            "net_wait_us": 0.0,
+            "first_red_to_red_done_us": 52.6,
+            "red_done_to_c_end_us": 2.4
+          }
+        }
+      },
+      "candidate": {
+        "label": "combine_merge_stage14b_8f854f8_16c",
+        "branch": "combine-merge",
+        "commit": "8f854f8226c13ed1d65f97c2d2e8045611e97222",
+        "combine_branch_commit": "ff6523e44a8c6a8f8e11a4e61f5dd85a82957b68",
+        "verify": {
+          "status": "PASS",
+          "epochs": 2,
+          "checked_elems_per_epoch": 335544320,
+          "global_max_rel": 0.003891
+        },
+        "cold_l2": {
+          "measured": 20,
+          "slowest_min_us": 949.23,
+          "slowest_p50_us": 954.89,
+          "slowest_mean_us": 955.14,
+          "slowest_p95_us": 961.19,
+          "all_ranks_mean_us": 949.89
+        },
+        "profile_96core": {
+          "measured": 10,
+          "slowest_min_us": 956.76,
+          "slowest_p50_us": 961.77,
+          "slowest_mean_us": 962.59,
+          "slowest_p95_us": 974.3,
+          "all_ranks_mean_us": 957.89,
+          "epoch13_cluster_mean": {
+            "d_end_us": 279.6,
+            "first_rt_x_us": 80.7,
+            "w_end_us": 560.7,
+            "w_util_pct": 21.5,
+            "g_end_us": 837.1,
+            "g_util_pct": 69.5,
+            "s_end_us": 788.4,
+            "s_util_pct": 18.2,
+            "c_data_done_us": 885.1,
+            "c_notify_us": 903.9,
+            "c_data_done_to_notify_us": 18.8,
+            "c_first_red_us": 912.8,
+            "c_net_wait_us": 10.5,
+            "c_red_dur_us": 50.4,
+            "c_end_us": 968.6,
+            "g_to_c_data_done_us": 48.0,
+            "post_g_combine_tail_us": 131.5,
+            "skew_us": 8.07
+          },
+          "epoch13_slowest_rank": {
+            "rank": 57,
+            "wall_us": 972.55,
+            "acl_event_us": 974.3,
+            "g_end_us": 839.7,
+            "g_to_c_data_done_us": 49.8,
+            "data_done_to_notify_us": 15.3,
+            "net_wait_us": 11.7,
+            "first_red_to_red_done_us": 50.1,
+            "red_done_to_c_end_us": 4.7
+          },
+          "epoch13_fastest_rank": {
+            "rank": 47,
+            "wall_us": 964.48,
+            "acl_event_us": 966.21,
+            "g_end_us": 825.3,
+            "g_to_c_data_done_us": 59.9,
+            "data_done_to_notify_us": 14.9,
+            "net_wait_us": 10.7,
+            "first_red_to_red_done_us": 50.1,
+            "red_done_to_c_end_us": 2.2
+          }
+        }
+      },
+      "delta": {
+        "cold_p50_us": -1.57,
+        "cold_mean_us": -0.75,
+        "cold_min_us": -0.74,
+        "cold_p95_us": -2.55,
+        "cold_all_ranks_mean_us": -0.87,
+        "profile_p50_us": -5.15,
+        "profile_mean_us": -4.34,
+        "profile_min_us": -5.38,
+        "profile_c_data_done_to_notify_us": -7.8,
+        "profile_c_red_dur_us": -1.8,
+        "profile_slowest_red_done_to_c_end_us": -3.4,
+        "profile_skew_us": -1.33
+      }
+    },
+    {
+      "id": "ep64_cross_chassis_stage14b_nc_scaling",
+      "topology": "Cross-Chassis 32+32 EP64 (same 8 cross-chassis nodes as 16C A/B, E=384)",
+      "pr": "#21",
+      "commit": "8f854f8226c13ed1d65f97c2d2e8045611e97222",
+      "combine_branch_commit": "ff6523e44a8c6a8f8e11a4e61f5dd85a82957b68",
+      "note": "Static Pool C core scaling (nc=24 and nc=32, both keeping C_send=8 with 16/24 Reduce workers) on the identical 8-node set immediately after 16C A/B; 0 foreign NPU processes across all 4 runs.",
+      "events": {
+        "run_nc_scaling": "green-15de32ec073f4c62b65f830bf0f8580f"
+      },
+      "configs": {
+        "nc24_8w_16d_16s_24c": {
+          "cores": "32G+8W+16D+16S+24C",
+          "combine_split": "8 Send + 16 Reduce",
+          "verify": {
+            "status": "PASS",
+            "epochs": 2,
+            "checked_elems_per_epoch": 335544320,
+            "global_max_rel": 0.003891
+          },
+          "cold_l2": {
+            "measured": 20,
+            "slowest_min_us": 942.89,
+            "slowest_p50_us": 947.38,
+            "slowest_mean_us": 947.5,
+            "slowest_p95_us": 952.68,
+            "all_ranks_mean_us": 942.74,
+            "delta_vs_dev_aee2494_16c_p50_us": -9.08,
+            "delta_vs_8f854f8_16c_p50_us": -7.51
+          },
+          "profile_96core": {
+            "measured": 10,
+            "slowest_min_us": 950.43,
+            "slowest_p50_us": 956.4,
+            "slowest_mean_us": 957.31,
+            "slowest_p95_us": 969.28,
+            "all_ranks_mean_us": 952.61,
+            "delta_vs_dev_aee2494_16c_p50_us": -10.52,
+            "epoch13_cluster_mean": {
+              "d_end_us": 277.0,
+              "first_rt_x_us": 79.0,
+              "w_end_us": 570.6,
+              "w_util_pct": 37.1,
+              "g_end_us": 841.5,
+              "g_util_pct": 69.2,
+              "s_end_us": 793.8,
+              "s_util_pct": 18.1,
+              "c_data_done_us": 893.1,
+              "c_notify_us": 911.3,
+              "c_data_done_to_notify_us": 18.2,
+              "c_first_red_us": 920.1,
+              "c_net_wait_us": 9.3,
+              "c_red_dur_us": 36.8,
+              "c_end_us": 963.3,
+              "g_to_c_data_done_us": 51.6,
+              "post_g_combine_tail_us": 121.8,
+              "skew_us": 6.73
+            },
+            "epoch13_slowest_rank": {
+              "rank": 63,
+              "wall_us": 967.72,
+              "acl_event_us": 969.28,
+              "g_end_us": 841.0,
+              "g_to_c_data_done_us": 48.4,
+              "data_done_to_notify_us": 17.9,
+              "net_wait_us": 16.4,
+              "first_red_to_red_done_us": 37.5,
+              "red_done_to_c_end_us": 5.0
+            },
+            "epoch13_fastest_rank": {
+              "rank": 25,
+              "wall_us": 960.99,
+              "acl_event_us": 962.77,
+              "g_end_us": 839.3,
+              "g_to_c_data_done_us": 53.8,
+              "data_done_to_notify_us": 19.3,
+              "net_wait_us": 6.8,
+              "first_red_to_red_done_us": 36.4,
+              "red_done_to_c_end_us": 3.8
+            }
+          }
+        },
+        "nc32_8w_16d_8s_32c": {
+          "cores": "32G+8W+16D+8S+32C",
+          "combine_split": "8 Send + 24 Reduce",
+          "verify": {
+            "status": "PASS",
+            "epochs": 2,
+            "checked_elems_per_epoch": 335544320,
+            "global_max_rel": 0.003891
+          },
+          "cold_l2": {
+            "measured": 20,
+            "slowest_min_us": 940.78,
+            "slowest_p50_us": 948.06,
+            "slowest_mean_us": 947.95,
+            "slowest_p95_us": 954.32,
+            "all_ranks_mean_us": 942.42,
+            "delta_vs_dev_aee2494_16c_p50_us": -8.4,
+            "delta_vs_8f854f8_16c_p50_us": -6.83
+          },
+          "profile_96core": {
+            "measured": 10,
+            "slowest_min_us": 952.7,
+            "slowest_p50_us": 954.43,
+            "slowest_mean_us": 956.43,
+            "slowest_p95_us": 973.68,
+            "all_ranks_mean_us": 951.39,
+            "delta_vs_dev_aee2494_16c_p50_us": -12.49,
+            "epoch13_cluster_mean": {
+              "d_end_us": 276.2,
+              "first_rt_x_us": 79.0,
+              "w_end_us": 572.2,
+              "w_util_pct": 37.1,
+              "g_end_us": 844.6,
+              "g_util_pct": 68.9,
+              "s_end_us": 801.2,
+              "s_util_pct": 36.4,
+              "c_data_done_us": 896.3,
+              "c_notify_us": 916.2,
+              "c_data_done_to_notify_us": 19.9,
+              "c_first_red_us": 926.1,
+              "c_net_wait_us": 11.9,
+              "c_red_dur_us": 32.5,
+              "c_end_us": 966.7,
+              "g_to_c_data_done_us": 51.7,
+              "post_g_combine_tail_us": 122.1,
+              "skew_us": 9.48
+            },
+            "epoch13_slowest_rank": {
+              "rank": 63,
+              "wall_us": 972.18,
+              "acl_event_us": 973.68,
+              "g_end_us": 822.1,
+              "g_to_c_data_done_us": 53.6,
+              "data_done_to_notify_us": 24.7,
+              "net_wait_us": 30.0,
+              "first_red_to_red_done_us": 33.4,
+              "red_done_to_c_end_us": 6.7
+            },
+            "epoch13_fastest_rank": {
+              "rank": 34,
+              "wall_us": 962.7,
+              "acl_event_us": 964.21,
+              "g_end_us": 855.8,
+              "g_to_c_data_done_us": 40.7,
+              "data_done_to_notify_us": 18.2,
+              "net_wait_us": 9.9,
+              "first_red_to_red_done_us": 31.6,
+              "red_done_to_c_end_us": 4.7
+            }
+          }
+        }
       }
     }
   ]

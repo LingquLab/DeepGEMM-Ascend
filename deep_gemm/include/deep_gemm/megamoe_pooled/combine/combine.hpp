@@ -104,6 +104,42 @@ struct DeviceIO {
     }
 #endif
 
+    __aicore__ bool probe_ready_batch(uint32_t first_slot, uint32_t slots, uint32_t count,
+                                      uint32_t* ready_vals, uint32_t* done_vals) const {
+        if (!async_mte || !mte_ops.ub.simt || !count || count > kRowBatchBlocks) return false;
+        auto* out = reinterpret_cast<__ubuf__ uint32_t*>(
+            static_cast<uintptr_t>(mte_ops.ub.simt + kSimtWqeOutOffset));
+        auto* pr_base = signal_ptr(run.workspace_base, run.regions.plan_ready, 0u);
+        auto* gd_base = signal_ptr(run.workspace_base, run.regions.g_done, 0u);
+        fence<PIPE_S, PIPE_V>(7u);
+        asc_vf_call<vf_probe_ready>(cce::dim3(32u), pr_base, gd_base, first_slot, slots, count, out);
+        fence<PIPE_V, PIPE_S>(7u);
+        asc_sync_data_barrier(DSB_UB);
+        __asm__ __volatile__("" ::: "memory");
+        for (uint32_t k = 0; k < count; ++k) {
+            ready_vals[k] = out[k];
+            done_vals[k] = out[16u + k];
+        }
+        return true;
+    }
+    __aicore__ bool prepare_blocks_batch(uint32_t first_slot, uint32_t slots, uint32_t count) const {
+        if (!async_mte || !mte_ops.ub.simt || !count || count > kRowBatchBlocks) return false;
+        auto* out = reinterpret_cast<__ubuf__ uint32_t*>(
+            static_cast<uintptr_t>(mte_ops.ub.simt + kSimtWqeOutOffset));
+        auto* desc_base = reinterpret_cast<__gm__ uint32_t*>(
+            block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, 0u));
+        fence<PIPE_S, PIPE_V>(7u);
+        asc_vf_call<vf_load_block_descs>(cce::dim3(96u), desc_base, first_slot, slots, count, out);
+        fence<PIPE_V, PIPE_S>(7u);
+        asc_sync_data_barrier(DSB_UB);
+        __asm__ __volatile__("" ::: "memory");
+        return true;
+    }
+    __aicore__ BlockDesc block_cached(uint32_t k) const {
+        auto* d = reinterpret_cast<__ubuf__ const uint32_t*>(
+            static_cast<uintptr_t>(mte_ops.ub.simt + kSimtWqeOutOffset)) + k * 6u;
+        return {d[0], d[1], d[2], d[3], d[4], d[5]};
+    }
     __aicore__ BlockDesc block(uint32_t s) const {
         // BlockSlot is 128 B aligned with BlockDesc at offset 0 (24 B).
         // Three 64-bit loads halve uncached DDR transactions per block.
@@ -392,7 +428,6 @@ struct DeviceIO {
         hdr->total_rows = total_rows;
         hdr->start_head = data.head;
         hdr->uniform16 = uniform16 ? 1u : 0u;
-        hdr->worker_id = id;
         hdr->ordered_cqe = ordered_cqe ? 1u : 0u;
         uint32_t prefix = 0u;
         hdr->row_prefix[0] = 0u;

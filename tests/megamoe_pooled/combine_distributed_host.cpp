@@ -459,9 +459,9 @@ void execute(Runtime& runtime, const t::Options& options) {
         static_cast<uint64_t>(options.uses_mixed_ports()), runtime.six_port_qps};
     for (const auto& peer : runtime.gather(contract)) t::require(peer == contract, "rank test configuration mismatch");
 #ifdef DEEP_GEMM_COMBINE_D7
-    t::require(options.world() <= c::kTracePeers && options.aivs == 16u && options.tokens > 0u &&
+    t::require(options.world() <= c::kTracePeers && options.aivs >= 2u && options.tokens > 0u &&
                options.topk == 6u && options.hidden == 5120u && !options.shared && !options.fp32 &&
-               !options.rms && slice == options.hidden, "D7 requires the full-width 16-AIV TopK6 H5120 BF16 profile");
+               !options.rms && slice == options.hidden, "D7 requires a multi-AIV full-width TopK6 H5120 BF16 profile");
 #endif
     std::printf("COMBINE_BUILD rank=%u wqe=%u send=%u reduce=%u slice=%u intra_urma=%u "
                 "qp_ports=%s six_workers=%u two_workers=%u six_qps=%u two_qps=%u trace_bytes=%zu\n",

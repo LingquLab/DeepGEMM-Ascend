@@ -50,6 +50,7 @@ struct Engine {
     uint32_t hits[(kMaxRanks + 31u) / 32u]{};
     bool data_done = false, all_data_done = false, ready_posted = false, notified = false, releases_done = false;
     bool reduce_ready = false, reduced = false, failed = false, collab_preplanned = false;
+    bool all_ready_published = false, pool_stop_published = false;
     bool d_ended = false, first_data_flushed = false, notify_local_pass = false;
     uint32_t total_blocks = kNone;
     uint32_t data_done_hits[(kMaxAIVCores + 31u) / 32u]{};
@@ -64,7 +65,8 @@ struct Engine {
           reduce_id(reduce_slot(local_id, pool_size)), reduce_count(reduce_workers(pool_size)),
           tokens(reduce_range(local_id, pool_size, io.run.shape.num_tokens)),
           next_token(tokens.begin), next_peer(local_id),
-          reduced(reduce_id == kNone) {}
+          reduced(reduce_id == kNone),
+          notify_local_pass(local_id >= io.run.shape.num_ranks) {}
 
     __aicore__ void fail(ErrorCode code, ObjectKind kind, uint32_t obj,
                          uint32_t expected, uint32_t observed) {
@@ -103,11 +105,40 @@ struct Engine {
         return true;
     }
 
+    __aicore__ bool worker_stopped(StopSite site) {
+        if (workers > 1u && io.uses_aggregated_stop()) {
+            if (id != 0u) {
+                return io.local_stopped() ||
+                       io.private_load_relaxed(p.pool_stop) == io.run.epoch;
+            }
+            const bool hit = io.stopped(site);
+            if (hit && !pool_stop_published) {
+                io.private_store(p.pool_stop, io.run.epoch);
+                pool_stop_published = true;
+            }
+            return hit;
+        }
+        return io.stopped(site);
+    }
+
     __aicore__ bool all_ready() {
+        if (workers > 1u && io.uses_aggregated_ready()) {
+            if (id != g.send) {
+                if (io.private_load_relaxed(p.all_rank_ready) != io.run.epoch) return false;
+                io.acquire_barrier();
+                io.observed_ready(0u);
+                return true;
+            }
+            if (all_ready_published) return true;
+        }
         bool fast_ready = false;
         if (io.poll_all_ready_fast(fast_ready)) {
             if (!fast_ready) return false;
             io.acquire_barrier();
+            if (workers > 1u && io.uses_aggregated_ready() && id == g.send) {
+                io.private_store(p.all_rank_ready, io.run.epoch);
+                all_ready_published = true;
+            }
             io.observed_ready(0u);
             return true;
         }
@@ -123,7 +154,13 @@ struct Engine {
                 io.observed_ready(k);
             }
         }
-        if (ready) io.acquire_barrier();
+        if (ready) {
+            io.acquire_barrier();
+            if (workers > 1u && io.uses_aggregated_ready() && id == g.send) {
+                io.private_store(p.all_rank_ready, io.run.epoch);
+                all_ready_published = true;
+            }
+        }
         return ready;
     }
 
@@ -187,7 +224,7 @@ struct Engine {
         io.private_store_relaxed(p.send_done(block_slot(b, slots), id, g), block_gen(b, slots));
     }
     __aicore__ bool acknowledge(uint32_t b) {
-        if (io.stopped(StopSite::ack)) return false;
+        if (worker_stopped(StopSite::ack)) return false;
         rows_since_stop = 0;
         io.release_barrier();
         write_ack_relaxed(b);
@@ -196,7 +233,7 @@ struct Engine {
 
     __aicore__ bool retire(bool step_stop_clean = false) {
         if (!pending_count || !io.completed(pending[head].goal)) return true;
-        if (step_stop_clean ? io.local_stopped() : io.stopped(StopSite::ack)) return false;
+        if (step_stop_clean ? io.local_stopped() : worker_stopped(StopSite::ack)) return false;
         rows_since_stop = 0;
         io.release_barrier();
         while (pending_count && io.completed(pending[head].goal)) {
@@ -440,7 +477,7 @@ struct Engine {
         while (task.next < task.end) {
             if (rows_since_stop >= kFullStopInterval) {
                 rows_since_stop = 0;
-                if (io.stopped(StopSite::segment)) break;
+                if (worker_stopped(StopSite::segment)) break;
             } else if ((task.next - first_unsent) % kLocalStopInterval == 0u) {
                 if (io.local_stopped()) break;
             }
@@ -516,8 +553,8 @@ struct Engine {
         if (live || reason == DrainReason::tail) retire();
     }
 
-    __aicore__ DrainReason interruption() const {
-        return failed || io.stopped(StopSite::step) ? DrainReason::abort : DrainReason::pressure;
+    __aicore__ DrainReason interruption() {
+        return failed || worker_stopped(StopSite::step) ? DrainReason::abort : DrainReason::pressure;
     }
 
     __aicore__ DrainReason push_burst(uint32_t slots, uint32_t limit) {
@@ -557,7 +594,7 @@ struct Engine {
                     if (io.supports_simt_batch() && !failed) {
                         if (rows_since_stop >= kFullStopInterval) {
                             rows_since_stop = 0;
-                            if (io.stopped(StopSite::segment)) return interruption();
+                            if (worker_stopped(StopSite::segment)) return interruption();
                         } else if (io.local_stopped()) {
                             return interruption();
                         }
@@ -677,7 +714,7 @@ struct Engine {
             if (io.private_load_relaxed(p.send_done(s, i, g)) != wanted) return true;
         io.acquire_barrier();
         if (!stop_checked) {
-            if (io.stopped(StopSite::free_slot)) return false;
+            if (worker_stopped(StopSite::free_slot)) return false;
             rows_since_stop = 0;
             stop_checked = true;
         }
@@ -696,7 +733,7 @@ struct Engine {
                 return;
             }
             if (submitted != blocks || pending_count || push.active || !io.drained() ||
-                (step_stop_clean ? io.local_stopped() : io.stopped(StopSite::notify))) return;
+                (step_stop_clean ? io.local_stopped() : worker_stopped(StopSite::notify))) return;
             io.private_store(p.data_done + id, io.run.epoch);
             data_done = true;
         }
@@ -709,7 +746,7 @@ struct Engine {
         }
         const bool split_notify = io.uses_urma_first();
         if (next_peer < io.run.shape.num_ranks) {
-            if (step_stop_clean ? io.local_stopped() : io.stopped(StopSite::notify)) return;
+            if (step_stop_clean ? io.local_stopped() : worker_stopped(StopSite::notify)) return;
             const uint32_t first = next_peer;
             bool posted_any = false;
             if (split_notify && !notify_local_pass) {
@@ -750,7 +787,7 @@ struct Engine {
         if (all_peers_notified) ready_posted = true;
         if (all_peers_notified && !notified && io.drained() &&
             !io.transport_error() &&
-            !(step_stop_clean ? io.local_stopped() : io.stopped(StopSite::notify))) {
+            !(step_stop_clean ? io.local_stopped() : worker_stopped(StopSite::notify))) {
             io.private_store(p.notify_done + id, io.run.epoch);
             notified = true;
         }
@@ -901,14 +938,14 @@ struct Engine {
                 if (pipeline) prepare_plans();
                 return;
             }
-            if (workers > 1u && io.stopped(StopSite::reduce)) return;
+            if (workers > 1u && worker_stopped(StopSite::reduce)) return;
             if (pipeline && id < g.send && tokens.stride == 1u && next_token + planned < tokens.end) {
                 if (!prepare_contiguous_plans()) return;
             }
             if (planned) io.fence_plans();
             reduce_ready = true;
         }
-        if (workers == 1u && io.stopped(StopSite::reduce)) return;
+        if (workers == 1u && worker_stopped(StopSite::reduce)) return;
         if (pipeline) {
             if (!reduce_pipelined()) return;
         } else {
@@ -923,7 +960,7 @@ struct Engine {
         if (next_token >= tokens.end) {
             prefetch_primed = false;
             io.finish_reduce();
-            if (io.stopped(StopSite::reduce)) return;
+            if (worker_stopped(StopSite::reduce)) return;
             io.private_store(p.reduce_done + reduce_id, io.run.epoch);
             reduced = true;
             // S1..S7 may enter Reduce right after posting Ready doorbells before
@@ -951,7 +988,11 @@ struct Engine {
         if (id == 0u) scan_errors();
         const bool can_reduce = workers == 1u || id >= g.send || (id > 0u && ready_posted && io.mte_idle());
         const bool batch = workers > 1u && can_reduce && reduce_ready && !reduced;
-        if (failed || io.stopped(batch ? StopSite::reduce : StopSite::step)) {
+        if (failed || worker_stopped(batch ? StopSite::reduce : StopSite::step)) {
+            if (id == 0u && workers > 1u && io.uses_aggregated_stop() && !pool_stop_published) {
+                io.private_store(p.pool_stop, io.run.epoch);
+                pool_stop_published = true;
+            }
             prefetch_primed = false;
             io.finish_reduce();
             if (!io.mte_idle()) io.drain_mte(DrainReason::abort);
@@ -1037,7 +1078,7 @@ struct Engine {
         if (!failed && ready_for_reduce && !reduced) reduce();
         if (id == 0u && !failed && notified && reduced &&
             advance_finish()) {
-            if (io.drained() && !io.stopped(StopSite::finish)) {
+            if (io.drained() && !worker_stopped(StopSite::finish)) {
                 io.store(io.run.regions.c_end, 0, io.run.epoch);
                 return Progress::complete;
             }

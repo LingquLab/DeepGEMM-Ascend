@@ -13,7 +13,7 @@ namespace deep_gemm::megamoe_pooled::combine {
 template <typename Out, bool RMS>
 struct DeviceIO {
     const RunConfig& run;
-    uint32_t id;
+    uint32_t id, workers;
     PrivateLayout p;
     StopSignals<DeviceMemOps> stop;
     PeerChannels<DeviceMemOps> peer_channels;
@@ -28,8 +28,9 @@ struct DeviceIO {
     uint32_t configuration_error = 0;
 
     __aicore__ DeviceIO(const RunConfig& r, uint32_t worker, uint32_t size)
-        : run(r), id(worker), p(private_layout(r.shape.num_block_slots, size, r.shape.num_ranks)),
-          stop(r), peer_channels(r, worker, p),
+        : run(r), id(worker), workers(size),
+          p(private_layout(r.shape.num_block_slots, size, r.shape.num_ranks)),
+          stop(r), peer_channels(r, worker, p, size),
           mte_ops(r.shape.hidden, r.shape.num_ranks), mte(mte_ops),
           async_mte(size > 1u), reducer(r) {}
 
@@ -41,8 +42,7 @@ struct DeviceIO {
         if (table) {
             // The registration is immutable, but SQ/CQ state changes every
             // epoch. Overlap the single live bind with the row transfer.
-            const PeerTable layout{groups(run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)]).send,
-                                   run.shape.num_ranks};
+            const PeerTable layout{groups(workers).send, run.shape.num_ranks};
             const auto word = DeviceMemOps::load32(layout.bindings(table) + id);
             if (layout.valid(word, run.shape.rank)) {
                 if (data.load_peers(peer_channels, cache, table + layout.offset(id), layout.row_bytes(), word))
@@ -287,6 +287,23 @@ struct DeviceIO {
     __aicore__ bool mte_idle() const { return mte.idle() && !deferred_mte_count; }
     __aicore__ bool is_mte_peer(uint32_t peer) const {
         return peer == run.shape.rank || (peers && is_mte(peers[peer].backend));
+    }
+    // Stage 14: R0 aggregates AllRankReady and S0 aggregates Abort/PeerAbort
+    // into single 128 B private slots in plain and light-trace builds, keeping
+    // per-peer Ready timestamps and per-worker stop counters intact in full/D7.
+    __aicore__ bool uses_aggregated_ready() const {
+#if !defined(DEEP_GEMM_COMBINE_TRACE) || (defined(DEEP_GEMM_COMBINE_TRACE_LIGHT) && !defined(DEEP_GEMM_COMBINE_D7))
+        return workers > 1u;
+#else
+        return false;
+#endif
+    }
+    __aicore__ bool uses_aggregated_stop() const {
+#if !defined(DEEP_GEMM_COMBINE_TRACE) || (defined(DEEP_GEMM_COMBINE_TRACE_LIGHT) && !defined(DEEP_GEMM_COMBINE_D7))
+        return workers > 1u;
+#else
+        return false;
+#endif
     }
     __aicore__ bool poll_all_ready_fast(bool& ready_out) const {
         // Keep scalar per-peer Ready polling under DEEP_GEMM_COMBINE_TRACE so
@@ -629,6 +646,31 @@ __aicore__ inline void run(const RunConfig& config, uint32_t id, uint32_t worker
     }
 }
 
+// Reusable Reduce-only helper entry for cross-pool AIV borrowing in 5-pool
+// execution: idle Pool W/S/D AIVs join as dedicated Reduce workers
+// helper_local_id in [groups(total_combine_workers).send, total_combine_workers)
+// without touching Send QP channels.
+template <typename Out, bool RMS>
+__aicore__ inline void run_reduce_helper(const RunConfig& config, uint32_t helper_local_id,
+                                         uint32_t total_combine_workers) {
+    const auto g = groups(total_combine_workers);
+    if (!g.send || !g.reduce || helper_local_id < g.send || helper_local_id >= total_combine_workers) return;
+    DeviceIO<Out, RMS> io(config, helper_local_id, total_combine_workers);
+    Engine<DeviceIO<Out, RMS>> engine(io, helper_local_id, total_combine_workers);
+    const uint64_t start = DeviceMemOps::now_cycle();
+    uint64_t stop_at = 0;
+    for (;;) {
+        const auto result = engine.step();
+        if (result != Progress::pending) return;
+        const uint64_t elapsed = DeviceMemOps::now_cycle() - start;
+        if (elapsed > kWaitCycles && !stop_at) {
+            if (engine.on_wait_timeout() == Progress::complete) return;
+            stop_at = elapsed;
+        }
+        if (stop_at && elapsed - stop_at > kWaitCycles) return;
+    }
+}
+
 __aicore__ inline void launch(const RunConfig& run, uint32_t local_id, uint32_t pool_size,
                              __gm__ CachedPeer* table) {
     if (run.output_is_fp32) {
@@ -639,11 +681,26 @@ __aicore__ inline void launch(const RunConfig& run, uint32_t local_id, uint32_t 
         else combine::run<bfloat16_t, false>(run, local_id, pool_size, table);
     }
 }
+
+__aicore__ inline void launch_reduce_helper(const RunConfig& run, uint32_t helper_local_id,
+                                            uint32_t total_combine_workers) {
+    if (run.output_is_fp32) {
+        if (run.enable_rms_norm) combine::run_reduce_helper<float, true>(run, helper_local_id, total_combine_workers);
+        else combine::run_reduce_helper<float, false>(run, helper_local_id, total_combine_workers);
+    } else {
+        if (run.enable_rms_norm) combine::run_reduce_helper<bfloat16_t, true>(run, helper_local_id, total_combine_workers);
+        else combine::run_reduce_helper<bfloat16_t, false>(run, helper_local_id, total_combine_workers);
+    }
+}
 }  // namespace deep_gemm::megamoe_pooled::combine
 
 namespace deep_gemm::megamoe_pooled {
 __aicore__ inline void run_combine_pool(const RunConfig& run, uint32_t local_id, uint32_t pool_size) {
     combine::launch(run, local_id, pool_size, nullptr);
+}
+__aicore__ inline void run_combine_reduce_helper(const RunConfig& run, uint32_t helper_local_id,
+                                                 uint32_t total_combine_workers) {
+    combine::launch_reduce_helper(run, helper_local_id, total_combine_workers);
 }
 }  // namespace deep_gemm::megamoe_pooled
 #endif

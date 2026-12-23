@@ -302,10 +302,11 @@ void vf_split32_tx_init_map(
     }
 }
 
-// 512-thread pure-UB SIMT VF: scans single-shot MTE2-loaded topk_idx from UB (0 GM loads on
-// 93.75% misses; cached topk_weights read only on the 6.25% hits!).
+inline constexpr uint32_t kSplit32ScanThreads = 1024u;
+
+// 1024-thread pure-UB SIMT VF: scans single-shot MTE2-loaded topk_idx from UB (6 iters/thread @ 6144!).
 template <uint32_t TopK, bool ZeroCounters = false>
-__simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtMetaThreads)
+__simt_vf__ __aicore__ __launch_bounds__(kSplit32ScanThreads)
 void vf_split32_tx_route_ub(
     __ubuf__ const uint64_t* ub_idx,
     __gm__ const uint32_t* topk_weights,
@@ -327,7 +328,7 @@ void vf_split32_tx_route_ub(
         asc_syncthreads();
     }
     const uint32_t P = TopK ? TopK : runtime_p;
-    for (uint32_t k = tid; k < li_count; k += kDispatchSimtMetaThreads) {
+    for (uint32_t k = tid; k < li_count; k += kSplit32ScanThreads) {
         const uint64_t e = ub_idx[k];
         if (e == ~uint64_t{0}) continue;
         const uint32_t li = li_begin + k;
@@ -4345,14 +4346,14 @@ struct DeviceIO {
         wait<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{0u});
         if (zero_counters) {
             asc_vf_call<vf_split32_tx_route_ub<TopK, true>>(
-                dim3(kDispatchSimtMetaThreads, 1, 1),
+                dim3(kSplit32ScanThreads, 1, 1),
                 ub_idx, weights_gm,
                 ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<UbRouteEntry>(kUbS32RoutesOff),
                 ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff),
                 routes, 0u, first_chunk_li, P, shape.num_experts, l.src_slot_cap);
         } else {
             asc_vf_call<vf_split32_tx_route_ub<TopK, false>>(
-                dim3(kDispatchSimtMetaThreads, 1, 1),
+                dim3(kSplit32ScanThreads, 1, 1),
                 ub_idx, weights_gm,
                 ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<UbRouteEntry>(kUbS32RoutesOff),
                 ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff),
@@ -4367,7 +4368,7 @@ struct DeviceIO {
                           1u, bytes, bytes);
             pipe_fence<PIPE_MTE2, PIPE_V>(5u);
             asc_vf_call<vf_split32_tx_route_ub<TopK, false>>(
-                dim3(kDispatchSimtMetaThreads, 1, 1),
+                dim3(kSplit32ScanThreads, 1, 1),
                 ub_idx, weights_gm,
                 ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<UbRouteEntry>(kUbS32RoutesOff),
                 ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff),
@@ -4594,7 +4595,35 @@ struct DeviceIO {
             store_barrier_tag(l, 0u, pack_barrier_tag(run.epoch, 1u));
         }
 
-        // O(1) direct bind of this TX worker's 1..2 compact SQs (overlapped with MTE2!).
+        // Wait ONLY for the tiny 3.6 KiB static_table MTE2, then IMMEDIATELY enqueue
+        // 1024-thread vf_split32_tx_route_ub onto PIPE_V BEFORE data_qs[s].bind()!
+        // That overlaps all 34 scalar GM loads of bind(SQ0)+bind(SQ1) on PIPE_S 100%
+        // in parallel with 48 KiB topk_idx MTE2 + PIPE_V route scan!
+        wait<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{1u});
+        auto* ub_st = ub_at<const Split32TxStaticTable>(kUbS32StaticTableOff);
+        const bool static_ok = (ub_st->magic == kSplit32StaticTableMagic &&
+                                ub_st->mode == static_cast<uint32_t>(mode) &&
+                                ub_st->num_ranks == R && ub_st->local_experts == L &&
+                                ub_st->self_rank == r && ub_st->worker_id == local_id);
+        const bool static_peer_cache_ok = static_ok && (ub_st->peer_cache_valid != 0u);
+        if (!static_ok) {
+            asc_vf_call<vf_split32_tx_init_map<>>(
+                dim3(kDispatchSimtMetaThreads, 1, 1),
+                ub_at<uint8_t>(kUbS32OwnMapOff), ub_at<uint32_t>(kUbS32BucketCntOff),
+                ub_at<Split32BucketInfo>(kUbS32BucketInfoOff), ub_at<uint32_t>(kUbS32GroupSpanOff),
+                ub_at<uint32_t>(kUbS32ErrOff),
+                static_cast<uint32_t>(mode), R, L, r, local_id);
+        }
+
+        switch (P) {
+            case 6u: split32_tx_scan_ub<6u>(l, first_chunk_li, static_ok); break;
+            case 8u: split32_tx_scan_ub<8u>(l, first_chunk_li, static_ok); break;
+            case 32u: split32_tx_scan_ub<32u>(l, first_chunk_li, static_ok); break;
+            default: split32_tx_scan_ub<0u>(l, first_chunk_li, static_ok); break;
+        }
+
+        // O(1) direct bind of this TX worker's 1..2 compact SQs on PIPE_S — 100% overlapped
+        // behind PIPE_MTE2 (48 KiB topk_idx) and PIPE_V (vf_split32_tx_route_ub)!
         auto* channels = reinterpret_cast<const CommChannelDesc*>(static_cast<uintptr_t>(run.comm_channels_ptr));
         const uint32_t sq_count = (local_id + 1u < kSplit32TxWorkers) ? 2u : 1u;
         uint64_t remote_active_off[kSplit32MaxSqsPerTx] = {0u, 0u};
@@ -4612,16 +4641,6 @@ struct DeviceIO {
         }
         num_data_qs = sq_count;
 
-        // Check host-precomputed static table (already landed in UB during SQ bind!).
-        // When static_peer_cache_ok is true, the <= 8 owned peer_cache entries per SQ are ALREADY
-        // embedded in ub_st->peer_cache — ZERO extra load_peer_cache_to_ub MTE2 and ZERO extra fence!
-        wait<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{1u});
-        auto* ub_st = ub_at<const Split32TxStaticTable>(kUbS32StaticTableOff);
-        const bool static_ok = (ub_st->magic == kSplit32StaticTableMagic &&
-                                ub_st->mode == static_cast<uint32_t>(mode) &&
-                                ub_st->num_ranks == R && ub_st->local_experts == L &&
-                                ub_st->self_rank == r && ub_st->worker_id == local_id);
-        const bool static_peer_cache_ok = static_ok && (ub_st->peer_cache_valid != 0u);
         auto* ub_cache_base = ub_at<DispatchTileXRPeerCacheEntry>(kUbS32PeerCacheOff);
         if (!static_peer_cache_ok) {
             for (uint32_t s = 0u; s < sq_count; ++s) {
@@ -4638,21 +4657,6 @@ struct DeviceIO {
                     data_qs[s].load_peer_cache_to_ub(ub_cache_base + s * R, R);
                 }
             }
-        }
-        if (!static_ok) {
-            asc_vf_call<vf_split32_tx_init_map<>>(
-                dim3(kDispatchSimtMetaThreads, 1, 1),
-                ub_at<uint8_t>(kUbS32OwnMapOff), ub_at<uint32_t>(kUbS32BucketCntOff),
-                ub_at<Split32BucketInfo>(kUbS32BucketInfoOff), ub_at<uint32_t>(kUbS32GroupSpanOff),
-                ub_at<uint32_t>(kUbS32ErrOff),
-                static_cast<uint32_t>(mode), R, L, r, local_id);
-        }
-
-        switch (P) {
-            case 6u: split32_tx_scan_ub<6u>(l, first_chunk_li, static_ok); break;
-            case 8u: split32_tx_scan_ub<8u>(l, first_chunk_li, static_ok); break;
-            case 32u: split32_tx_scan_ub<32u>(l, first_chunk_li, static_ok); break;
-            default: split32_tx_scan_ub<0u>(l, first_chunk_li, static_ok); break;
         }
 
         pipe_fence<PIPE_V, PIPE_S>(5u);

@@ -1,6 +1,6 @@
-# EP32 / BS1024 / TopK6 / 单卡 6 专家 Stage 8C → Stage 11（`d3ec7d5` 纪录 354.7 μs / Stage 11 `72df99e` 融合 Ready 省 -12.4 μs）全系列消融实测
+# EP32 / BS1024 / TopK6 / 单卡 6 专家 Stage 8C → Stage 11B（`d3ec7d5` 纪录 354.7 μs / Stage 11B `d707bf8` 360.9 μs）全系列消融实测
 
-在单 64P 超节点/机柜内的同组 4 机 32 张 Ascend950DT（CANN `9.2.2`，TileXR SDK `tilexr-sdk-2018be38c187`）上，固定 `8+8`（`COMBINE_SEND_WORKERS=0`，`--qp-ports auto --intra-urma 0`，EP32 / BS1024 / TopK6 / E6 / H5120 / BF16 / 16 AIV），系统完成 Stage 8C（`3ff84b7`）→ Stage 11（`72df99e`）共 12 个提交的同节点对照实测（`plain` 10 预热 + 20 正式，`d7`/`full` 3 预热 + 10 正式，占用监控 0 外部进程干扰）。
+在单 64P 超节点/机柜内的同组 4 机 32 张 Ascend950DT（CANN `9.2.2`，TileXR SDK `tilexr-sdk-2018be38c187`）上，固定 `8+8`（`COMBINE_SEND_WORKERS=0`，`--qp-ports auto --intra-urma 0`，EP32 / BS1024 / TopK6 / E6 / H5120 / BF16 / 16 AIV），系统完成 Stage 8C（`3ff84b7`）→ Stage 11B（`d707bf8`）共 13 个提交的同节点对照实测（`plain` 10 预热 + 20 正式，`d7`/`full` 3 预热 + 10 正式，全部通过内置 1 Hz `occupancy` 零外部进程校验）。
 
 ## 全系列 `plain` 对照汇总（同机柜同 4 节点，32P，8+8，μs）
 
@@ -21,6 +21,7 @@
 | Stage 10B | `bbb61d2` (`8+8`) | 移除 Ring 排序，保留 unsignaled 中间批，新增 1-warp SIMT `vf_probe_batch` | 32/32 PASS | 360.118 | 357.803 | 360.224 | 363.265 | 364.195 | 1.739 | -7.669（较 `b7da4bb` `-2.077`） | 2.31× (-56.74%) |
 | **Stage 10C（最新最佳）** | **`d3ec7d5`** (`8+8`) | **纯 `vf_probe_batch` + 恢复每批 `ordered_cqe`（去除 unsignaled 中间批）+ `full` 补齐 D7/6+2 口分平面统计** | **32/32 PASS** | **354.743** | **352.494** | **355.616** | **359.478** | **362.335** | **2.383** | **-13.044（较 `bbb61d2` `-5.375` / 较 `b7da4bb` `-7.452`）** | **2.35× (-57.39%)** |
 | Stage 11 | `72df99e` (`8+8`) | Peer-Sharded Send（3 远端 peer/QP）+ 尾部融合 Ready（修复 `8aadc66` `__ubuf__ SimtMteJob` 逐字段拷贝） | 32/32 PASS | 362.075 | 359.752 | 362.392 | 365.154 | 366.764 | 1.630 | -5.713（较 `d3ec7d5` **`+7.332`**） | 2.30× (-56.51%) |
+| Stage 11B | `d707bf8` (`8+8`) | 512T 零溢出 Peer VF + 1-block ramp-up + 即时 15 核均分 Reduce | 32/32 PASS | 360.875 | 357.938 | 361.472 | 366.455 | 367.443 | 2.441 | -6.913（较 `72df99e` `-1.200` / 较 `d3ec7d5` **`+6.132`**） | 2.31× (-56.65%) |
 
 - **`b7da4bb`（Stage 9D）精准兑现消融预测，创下 EP32 `plain` / `full` 双项历史新低**：
   - `plain` P50 达到 **`362.195 μs`**（Min **`360.107 μs`**，Mean `362.774 μs`，Max `367.320 μs` —— **20/20 轮全部快于 `3ff84b7` 的 P50 `367.787 μs`**），较 `3ff84b7` 再降 **`-5.593 μs`（`-1.52%`）**，较 Stage 8 `dea0144`（`376.054 μs`）降 **`-13.86 μs`**，较基线 `832.479 μs` 累计加速 **`2.30×`（`-56.49%`）**，单卡端到端总发送有效带宽达 **`173.70 GB/s`**（32 卡总计 **`5.56 TB/s`**）。
@@ -28,23 +29,23 @@
 - **Stage 9C（`a093551`）52 项拆解彻底解释了为何必须保留 `3ff84b7` 的错峰 5:4 Reduce（`S0=0`）**：
   - Send 核（尤其是还要承担 `notify` 与 `advance_finish` 的 `S0`）必须等 `ready_posted && mte_idle()` 才能进 Reduce，天然比专职 Reduce 核晚约 `~22 μs`；`3ff84b7` / `b7da4bb` 采用 `S0=0`、`S1..S7=60`、`R0..R7=76`（5:4 错峰配比），让专职核与晚进场的 Send 核同时完工（`reduce_p50.progress.stop_step = 59`）；而 `a093551` 改为 1:1 等分 64:64（含 `S0`）后，专职 Reduce 核虽提前至 `50.923 μs` 完工却空等 ~22 μs（`stop_step 59→79`），晚进场的 Send/S0 64 token Reduce 反而把端到端拉长 `+9.423 μs`。
 
-## `3ff84b7`（Stage 8C）→ `b7da4bb`（Stage 9D）→ `d3ec7d5`（Stage 10C）→ `72df99e`（Stage 11）`full` 52 项拆解与 `PipeUtilization` 对照（8+8，μs / 次）
+## `b7da4bb`（Stage 9D）→ `d3ec7d5`（Stage 10C）→ `72df99e`（Stage 11）→ `d707bf8`（Stage 11B）`full` 52 项拆解与 `PipeUtilization` 对照（8+8，μs / 次）
 
-| 指标 | Stage 9D (`b7da4bb`) | Stage 10B (`bbb61d2`) | **Stage 10C (`d3ec7d5`)** | Stage 11 (`72df99e`) | `72df99e` vs `d3ec7d5` |
+| 指标 | Stage 9D (`b7da4bb`) | **Stage 10C (`d3ec7d5`)** | Stage 11 (`72df99e`) | Stage 11B (`d707bf8`) | `11B` vs `11` / `10C` |
 |---|---:|---:|---:|---:|---:|
-| **`plain` P50 / Min** | 362.195 / 360.107 | 360.118 / 357.803 | **354.743 / 352.494** | 362.075 / 359.752 | **`+7.332 / +7.258`** |
-| **`full` 端到端 P50 / Stddev** | 376.048 / 1.524 | 373.336 / 1.670 | **370.136 / 0.931** | 371.674 / 1.717 | `+1.538` |
-| **`stage.send_data_us`** | 270.368 | 263.916 | **263.624** | 274.645 | **`+11.021`** |
-| **`work.send_submit_us` / `slot_scan_us`** | **19.308 / 19.685** | 19.827 / 20.081 | 19.553 / 19.763 | **56.980 / 57.376** | **`+37.427 / +37.613` (2.91×)** |
-| `send.entry_to_first_db` / **`send.db_span`** | — | — | **15.827 / 38.774** | 18.960 / **73.524** | **`+3.133 / +34.750`** |
-| `send.entry_to_last_db` / **`entry_to_last_cqe`** | — | — | **54.622 / 268.539** | 92.490 / **279.732** | **`+37.868 / +11.193`** |
-| **`last_cqe → all_ready` 尾开销** | — | — | 19.281 | **6.878** | **`-12.403`（融合 Ready 兑现！）** |
-| **`entry → all_ready`（`full`）** | — | — | 287.884 | **286.626** | **`-1.258`** |
-| `work.mte_drain_us` | 70.938 | 69.920 | 70.282 | **63.849** | **`-6.433`** |
-| `PipeUtilization` node0 `Task Duration` (`full`) | 372.446 | 367.919 | **365.592** | 366.771 | +1.179 |
-| `aiv_scalar_time` / `ratio` (`full`) | 265.564 (`0.713`) | 249.438 (`0.6785`) | 246.538 (`0.6745`) | **238.762 (`0.650`)** | **`-7.776`（历史最低）** |
-| `aiv_vec_time` / `mte2` / **`mte3`** (`full`) | **70.28** / 75.54 / 48.07 | 76.09 / **75.42** / 47.90 | 73.17 / 75.43 / 48.17 | **95.59** / 79.86 / **43.67** | **`+22.42` / `+4.43` / `-4.50`** |
-| `aiv_icache_miss_rate` (`full`) | 0.013 | 0.018 | 0.024 | **0.013** | `-0.011` |
+| **`plain` P50 / Min** | 362.195 / 360.107 | **354.743 / 352.494** | 362.075 / 359.752 | 360.875 / 357.938 | **`-1.200`** / `+6.132` |
+| **`full` 端到端 P50 / Stddev** | 376.048 / 1.524 | **370.136 / 0.931** | 371.674 / 1.717 | 372.812 / 2.074 | `+1.138` / `+2.676` |
+| **`stage.send_data_us`** | 270.368 | **263.624** | 274.645 | 279.792 | `+5.147` / `+16.168` |
+| **`work.send_submit_us` / `slot_scan_us`** | **19.308 / 19.685** | 19.553 / 19.763 | 56.980 / 57.376 | **47.557 / 47.772** | **`-9.423`** / `+28.004` |
+| `send.entry_to_first_db` / **`send.db_span`** | — | **15.827 / 38.774** | 18.960 / 73.524 | 18.526 / **64.471** | **`-9.053`** / `+25.697` |
+| `send.entry_to_last_db` / **`entry_to_last_cqe`** | — | **54.622 / 268.539** | 92.490 / 279.732 | **83.005** / 284.486 | `-9.485` / **`+4.754` (+15.95 vs 10C)** |
+| **`send.last_db_to_cqe` / 窗口线速** | — | 213.97 / **186.72 GB/s** | 187.24 / 180.95 GB/s | 201.46 / **177.42 GB/s** | **`+14.22` / `-3.53 GB/s`** |
+| **`reduce.ready_to_done` / `all_ready_to_done`** | — | 60.990 / 68.519 | 61.044 / 68.622 | **55.718 / 66.827** | **`-5.326 / -1.795`** |
+| `work.queue_service_us` / `cq_poll_count` | 28.136 / 80 | 32.123 / 83 | 28.393 / 78 | **14.546 / 36** | **`-13.847 / -42`** |
+| `PipeUtilization` node0 `Task Duration` (`full`) | 372.446 | **365.592** | 366.771 | 368.616 | `+1.845` / `+3.024` |
+| `aiv_scalar_time` / `ratio` (`full`) | 265.564 (`0.713`) | 246.538 (`0.6745`) | **238.762 (`0.650`)** | 249.929 (`0.678`) | **`+11.167`** / `+3.391` |
+| `aiv_vec_time` / `mte2` / **`mte3`** (`full`) | **70.28** / 75.54 / 48.07 | 73.17 / **75.43** / 48.17 | 95.59 / 79.86 / 43.67 | 87.48 / 79.10 / **43.53** | **`-8.11`** / -0.75 / `-0.14` |
+| `aiv_icache_miss_rate` (`full`) | **0.013** | 0.024 | **0.013** | **0.013** | `0.000` / `-0.011` |
 
 ## `b7da4bb`（Stage 9D）vs `bbb61d2`（Stage 10B）`d7` 跨节点时序全景与 `db_span` 压缩验证
 
@@ -65,7 +66,9 @@
 - **Stage 11（`72df99e`）实测揭示“一增一减”关键突破口（有望直指 ~342–345 μs）**：
   - **重大收益（尾部融合 Ready 彻底打掉 `-12.40 μs` 尾开销）**：每条 QP 仅管 3 个远端 peer 并在最后一批数据 WQE 后直接追加融合 Ready（`send.data_done_to_first_ready = -185.82 μs`），使 `last_cqe → all_ready`（`remote.last_data_db_to_all_ready - send.last_db_to_cqe`）从 `d3ec7d5` 的 `19.28 μs` 暴降至 **`6.88 μs`（`-12.40 μs`）**！同时 `aiv_scalar_time` 再创新低 **`238.76 μs`（`65.0%`）**、`aiv_mte3_time` 降至 **`43.67 μs`（`-4.50 μs`）**、`work.mte_drain_us` 降至 **`63.85 μs`（`-6.43 μs`）**，6 口 / 2 口分平面依然均衡（`279.82 vs 279.55 μs`）。
   - **唯一拖累（8× 全块 RowDesc 扫描导致发包慢 `+37.43 μs`、饿死线速 `+11.19 μs`）**：`simt_build_send_batch_peer_vf` 每核全量搬运并扫描 `12×128 = 1536` 行 `RowDesc`（8 pass × 2 遍读 UB），使 `work.send_submit_us` 从 `19.55` 涨至 **`56.98 μs`（`+37.43 μs`）**、`aiv_vec` 涨 `+22.42 μs`、`aiv_mte2` 涨 `+4.43 μs`、`entry_to_first_db` 晚 `+3.13 μs`（`15.83 → 18.96 μs`）、`send.db_span` 翻倍至 **`73.52 μs`（`+34.75 μs`）**，导致网口未能早早吃满（跨机持续线速从 `186.72` 降至 `180.95 GB/s`，`entry_to_last_cqe` 晚 `+11.19 μs`），抵消了融合 Ready 的 `-12.40 μs` 收益（`full` 仅略慢 `+1.54 μs`，`plain` 慢 `+7.33 μs`）。
-  - **Stage 11B 明确方向**：保留尾部融合 Ready，重点压缩 `simt_build_send_batch_peer_vf` 的 8× 冗余扫描（例如单遍寄存器缓存命中行去掉第二遍 UB 重读、先 1 次 `uint32_t` 过滤 `src_rank` 再读其余字段、或缩小首批 ramp-up 块数），把 `db_span` 压回 `~40 μs` 后 `plain` P50 有望直探 **`~342–345 μs`**。
+  - **Stage 11B（`d707bf8`）实测进一步验证了两个核心机制与 Peer-Sharded 的线速天花板**：
+    - 512T Peer VF 兑现 `-9.42 μs`（`send_submit 56.98→47.56 μs`、`db_span 73.52→64.47 μs`、`aiv_vec -8.11 μs`），15 核均分 Reduce 兑现 `reduce.ready_to_done -5.33 μs`（`61.04→55.72 μs`、`all_ready_to_done 68.62→66.83 μs`），使 `plain` 较 Stage 11 提速 `-1.20 μs`（`362.08→360.87 μs`，Min `357.94 μs`）。
+    - 但 **不等待 `data_done` 即提前让 7 个 Send 核在 `~150 μs` 进入 Ready 轮询**，使 15 核同时高频轮询 DDR/HBM（`aiv_scalar +11.17 μs`、`cq_poll_count 78→36`），在 `entry_to_last_db` 提早 `-9.49 μs` 的情况下反而把 `last_db_to_cqe` 拖长 `+14.22 μs`、`remote.last_data_db_to_all_ready` 拖长 `+12.12 μs`（`194.11→206.23 μs`，`entry→all_ready` 变慢 `+2.62 μs`），跨机线速从 `180.95` 跌至 **`177.42 GB/s`**（相比 Stage 10C `d3ec7d5` 全域喷射 24 peer/QP 的 **`186.72 GB/s`** 低 `9.30 GB/s`），证实 **Peer-Sharded（每 QP 仅盯 3 peer + 8× 行扫描）不仅有 `+28 μs` 发包开销，且线速效率显著低于 Stage 10C `d3ec7d5`**；当前默认最优仍牢牢锁定 **`d3ec7d5`（`354.743 μs` / `2.35×`）**。
 
 ## 根因定位
 
@@ -99,3 +102,4 @@
   - `bbb61d2` Stage 10B：构建 `green-0f025688320c4c83ba162b9865e24246`（`plain + full`）与 `green-1761bb6995a7463f9f8ddca22b9078b7`（`d7`）/ 实测 `plain + full` `green-d01323c5c2ea4fd8be3f995b847472ec` / `d7` `green-a59b7b8f739341efa274505d6bde2c20`（`train_restore` 全部 `TRAIN_EXACT=8`）
   - `d3ec7d5` Stage 10C：构建 `green-57a87fed56784597829b6bdb918535cc` / 实测 `plain + full` `green-75e2f34058214215a8bcbbfc15fa7085`（`train_restore` 全部 `TRAIN_EXACT=8`）
   - `72df99e` Stage 11（修复 `8aadc66` `__ubuf__ SimtMteJob`）：构建 `green-dcc327ce3f2d4c809f9cabbec94f64b0` / 实测 `plain + full` `green-0617f332e1684fcea633e367c83625b2`（`train_restore` 全部 `TRAIN_EXACT=8`）
+  - `d707bf8` Stage 11B：构建 `green-22b589c1d4254b77958cfc9e0884c83c` / 实测 `plain + full` `green-84ccd801ede148f8a21b3224f4d9be08`（内置 1 Hz `occupancy` 零干扰通过，`train_restore` 全部 `TRAIN_EXACT=8`）

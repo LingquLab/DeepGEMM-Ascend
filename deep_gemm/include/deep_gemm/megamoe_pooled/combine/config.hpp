@@ -57,11 +57,12 @@ struct ReduceRange {
     }
 };
 
-// Collaborative Reduce (Stage 2-fix / 7): S0 (id == 0 when n > 1) stays
-// dedicated to Send/Finish coordination so advance_finish() never waits on
-// Reduce. Dedicated Reduce workers [g.send, n) own slots [0, g.reduce) and
-// take 5:4 weight vs non-S0 Send workers [1, g.send) now that S1..S7 enter
-// Reduce immediately after posting Ready doorbells (before Ready CQE).
+// Collaborative Reduce (Stage 13C): S0 (id == 0 when n > 1) stays dedicated to
+// Send/Finish coordination so advance_finish() never waits on Reduce.
+// Dedicated Reduce workers [g.send, n) own slots [0, g.reduce) and take 9:8
+// weight vs non-S0 Send workers [1, g.send) (exact 72 vs 64 on EP32 BS1024
+// 16-AIV), matching the measured ~8.0 us late-entry offset of S1..S7 once
+// S1..S7 pre-build TokenPlans in one shot during tail_wait.
 // Both groups take contiguous slices (stride == 1) for coalesced output_y writes
 // and batch UB metadata prefetch.
 __aicore__ inline uint32_t reduce_workers(uint32_t n) { return n <= 1u ? 1u : n - 1u; }
@@ -78,8 +79,8 @@ __aicore__ inline ReduceRange reduce_range(uint32_t id, uint32_t n, uint32_t num
     const auto g = groups(n);
     if (!g.send || !g.reduce) return {num_tokens, num_tokens, 1u};
     const uint32_t collab = g.send - 1u;
-    const uint32_t weight_ded = 5u * g.reduce;
-    const uint32_t weight_all = weight_ded + 4u * collab;
+    const uint32_t weight_ded = 9u * g.reduce;
+    const uint32_t weight_all = weight_ded + 8u * collab;
     const uint32_t split = (!collab || num_tokens <= g.reduce) ? num_tokens :
         static_cast<uint32_t>((uint64_t{num_tokens} * weight_ded + (weight_all - 1u)) / weight_all);
     if (id >= g.send) {

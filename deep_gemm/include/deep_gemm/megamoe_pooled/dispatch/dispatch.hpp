@@ -650,6 +650,14 @@ void vf_split32_emit_block_plan(
         asc_stcg(block_desc_gm + 3u, e_local);
         asc_stcg(block_desc_gm + 4u, first);
         asc_stcg(block_desc_gm + 5u, valid);
+        if (job != nullptr) {
+            asc_stcg(&job->epoch, epoch);
+            asc_stcg(&job->b, b);
+            asc_stcg(&job->slot, slot);
+            asc_stcg(&job->gen, gen);
+            asc_stcg(&job->valid, valid);
+            asc_stcg(&job->owner_id, owner_id);
+        }
     }
 
     if (m < valid) {
@@ -697,27 +705,9 @@ void vf_split32_emit_block_plan(
             ub_row_seq[m] = flat_row;
             ub_src_end[m] = (lo + 1u < nseg) ? segments[lo + 1u].dst_row : valid;
             if (job != nullptr && m >= kSplit32ChunkRows) {
-                const uint32_t rel = m - kSplit32ChunkRows;
-                const uint32_t cj = rel / kSplit32ChunkRows;
-                const uint32_t ci = rel - cj * kSplit32ChunkRows;
-                if (cj < offload_chunks) {
-                    auto* sl = job->chunks + cj;
-                    if (ci == 0u) {
-                        const uint32_t row0 = kSplit32ChunkRows + cj * kSplit32ChunkRows;
-                        const uint32_t rem = valid - row0;
-                        asc_stcg(&sl->epoch, epoch);
-                        asc_stcg(&sl->b, b);
-                        asc_stcg(&sl->slot, slot);
-                        asc_stcg(&sl->gen, gen);
-                        asc_stcg(&sl->valid, valid);
-                        asc_stcg(&sl->owner_id, owner_id);
-                        asc_stcg(&sl->begin, row0);
-                        asc_stcg(&sl->rows, rem < kSplit32ChunkRows ? rem : kSplit32ChunkRows);
-                    }
-                    asc_stcg(sl->src + ci, cur_src);
-                    asc_stcg(sl->token + ci, token);
-                    asc_stcg(sl->seq + ci, flat_row);
-                }
+                asc_stcg(job->row_src + m, cur_src);
+                asc_stcg(job->row_token + m, token);
+                asc_stcg(job->row_seq + m, flat_row);
             }
         }
     }
@@ -4454,26 +4444,34 @@ struct DeviceIO {
         const uint32_t chunk_idx = static_cast<uint32_t>(pay & 0xffu);
         auto* job = region_ptr<Split32BlockJob>(
             run.workspace_base, run.regions.d_send_staging, l.split32_job_ring_off) + job_idx;
-        auto* sl_gm = job->chunks + (chunk_idx - 1u);
 
-        // Single-shot 192 B AoS MTE2 DMA (header + 12 rows of src/token/seq in ONE DMA!).
-        auto* ub_sl = ub_at<Split32ChunkSlice>(kUbMetaOff);
-        copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_sl),
-                      reinterpret_cast<__gm__ uint8_t*>(sl_gm),
-                      1u, static_cast<uint32_t>(sizeof(Split32ChunkSlice)),
-                      static_cast<uint32_t>(sizeof(Split32ChunkSlice)));
+        const uint32_t begin = chunk_idx * kSplit32ChunkRows;
+        constexpr uint32_t kSliceBytes = kSplit32ChunkRows * static_cast<uint32_t>(sizeof(uint32_t));
+        auto* ub_hdr = ub_at<uint32_t>(kUbMetaOff);
+        auto* ub_src = ub_at<uint32_t>(kUbMetaOff + 64u);
+        auto* ub_tok = ub_at<uint32_t>(kUbMetaOff + 64u + kSliceBytes);
+        auto* ub_seq = ub_at<uint32_t>(kUbMetaOff + 64u + 2u * kSliceBytes);
+        copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_hdr),
+                      reinterpret_cast<__gm__ uint8_t*>(job), 1u, 64u, 64u);
+        copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_src),
+                      reinterpret_cast<__gm__ uint8_t*>(job->row_src + begin), 1u, kSliceBytes, kSliceBytes);
+        copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_tok),
+                      reinterpret_cast<__gm__ uint8_t*>(job->row_token + begin), 1u, kSliceBytes, kSliceBytes);
+        copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_seq),
+                      reinterpret_cast<__gm__ uint8_t*>(job->row_seq + begin), 1u, kSliceBytes, kSliceBytes);
         pipe_fence<PIPE_MTE2, PIPE_S>(5u);
 
         const uint64_t t_help = trace.now();
-        const uint32_t b = ub_sl->b;
-        const uint32_t s = ub_sl->slot;
-        const uint32_t g = ub_sl->gen;
-        const uint32_t owner_id = ub_sl->owner_id;
-        const uint32_t begin = ub_sl->begin;
-        const uint32_t rows = ub_sl->rows;
+        const uint32_t b = ub_hdr[1];
+        const uint32_t s = ub_hdr[2];
+        const uint32_t g = ub_hdr[3];
+        const uint32_t valid = ub_hdr[4];
+        const uint32_t owner_id = ub_hdr[5];
+        const uint32_t rem = (valid > begin) ? (valid - begin) : 0u;
+        const uint32_t rows = (rem < kSplit32ChunkRows) ? rem : kSplit32ChunkRows;
         if (rows > 0u) {
             mte_copy_routed_block_payload(payload, 0u, kSplit32ChunkRows, ub_base, run, l,
-                s, rows, ub_sl->src, ub_sl->token, ub_sl->seq, nullptr, begin, /*flat_inbox_seq=*/true);
+                s, rows, ub_src, ub_tok, ub_seq, nullptr, begin, /*flat_inbox_seq=*/true);
             pipe_fence<PIPE_MTE3, PIPE_S>(5u);
         }
         DeviceMemOps::barrier_ddr();
@@ -4936,11 +4934,11 @@ struct DeviceIO {
             return true;
         };
 
-        // Merge e0 + e1 into Wave 0 (<= 108 BBs on 6p, 36 BBs on FM -> 1 Doorbell with
-        // independent e0/e1 Ready-Tail!) so Block 0 + Block 1 arrive back-to-back to fill AIC!
-        const uint32_t wave0_end = (L >= 2u) ? 2u : L;
-        if (!run_phase0_wave(wave0_end, L <= 2u)) return false;
-        if (L > wave0_end && !run_phase0_wave(L, true)) return false;
+        // Separate e0 -> e1 -> e2..L-1 Doorbells so e0 hits the wire at ~9.5 us while AIV
+        // pipelines e1 WQE construction behind e0's wire flight!
+        if (!run_phase0_wave(1u, L == 1u)) return false;
+        if (L > 1u && !run_phase0_wave(2u, L == 2u)) return false;
+        if (!run_phase0_wave(L, true)) return false;
 
         // Phase 0 -> Phase 1 transition (rank_cq enabled by default; disable via kFlagDisableRankCqSync).
         if (mode != SendOrderMode::kFlat) {

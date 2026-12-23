@@ -772,39 +772,33 @@ static_assert(sizeof(CopyTask) == 448u && kTaskSlots <= kSimtWarpSize);
 
 // Zero-CAS, Zero-VF, Per-Helper Direct-Assigned SPSC Ring for Split32 RX block copies:
 //   - 32-deep global block ring (zero ring-full stall across 6 owners!)
-//   - 11 chunks (12 rows x 10 + 8 rows) per 128-row block: Owner + ALL 10 dedicated RX helpers!
-//   - AoS 192 B Split32ChunkSlice: each helper does ONE single 192 B MTE2 DMA (vs 4 discrete DMAs)!
-inline constexpr uint32_t kSplit32ChunkRows = 12u;
-inline constexpr uint32_t kSplit32OffloadChunks = 10u;  // 12 + 9*12 + 8 = 128 rows
-static_assert(kSplit32ChunkRows * (kSplit32OffloadChunks + 1u) >= kBlockM);
+//   - 8 chunks x 16 rows per 128-row block (owner + 7 dedicated RX helpers in parallel, ~2.2 us copy)
+//   - Deterministic round-robin assignment: g_idx = b * 7 + j -> helper h = g_idx % num_helpers,
+//     slot = g_idx / num_helpers. ZERO atomics/CAS on claim, ZERO shared cacheline contention!
+inline constexpr uint32_t kSplit32ChunkRows = 16u;
+inline constexpr uint32_t kSplit32OffloadChunks = (kBlockM / kSplit32ChunkRows) - 1u;  // 7
 inline constexpr uint32_t kSplit32JobRingDepth = 32u;
 inline constexpr uint32_t kSplit32HelperRingDepth = 128u;
 inline constexpr uint64_t kSplit32DummyTicketPayload = ~uint64_t{0};
 
-struct alignas(64) Split32ChunkSlice {
+struct alignas(64) Split32BlockJob {
+    // Cache line 0: immutable block header (written ONCE by m==0, shared by all 7 helpers!)
     uint32_t epoch;
     uint32_t b;
     uint32_t slot;
     uint32_t gen;
     uint32_t valid;
     uint32_t owner_id;
-    uint32_t begin;
-    uint32_t rows;
-    uint32_t src[kSplit32ChunkRows];
-    uint32_t token[kSplit32ChunkRows];
-    uint32_t seq[kSplit32ChunkRows];
-    uint32_t pad[4];
-};
-static_assert(sizeof(Split32ChunkSlice) == 192u);
-
-struct alignas(64) Split32BlockJob {
-    // Cache line 0: atomic remaining chunk counter (disjoint from chunk slices)
+    uint32_t pad0[10];
+    // Cache line 1: atomic remaining chunk counter (disjoint cache line from header)
     uint32_t rem_chunks;
-    uint32_t pad0[15];
-    // 10 AoS chunk slices (192 B each): helper DMAs its entire header+rows in 1 MTE2!
-    Split32ChunkSlice chunks[kSplit32OffloadChunks];
+    uint32_t pad1[15];
+    // Contiguous row arrays: helper DMAs ONLY its 16-row slice (3 x 64 B = 192 B!)
+    uint32_t row_src[kBlockM];
+    uint32_t row_token[kBlockM];
+    uint32_t row_seq[kBlockM];
 };
-static_assert(sizeof(Split32BlockJob) == 1984u);
+static_assert(sizeof(Split32BlockJob) == 1664u);
 
 struct alignas(64) Split32TicketSlot {
     uint64_t stamp;    // (epoch << 32) | my_seq

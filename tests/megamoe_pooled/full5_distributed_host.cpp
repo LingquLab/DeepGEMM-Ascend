@@ -1507,7 +1507,7 @@ void execute(Runtime& rt, const Full5Options& o) {
     run.reserved = o.gmm_opt & ~3u;
 
     const auto d_priv = d::recommended_dispatch_private_sizes(run.shape, false);
-    const auto c_priv = c::private_sizes(run.shape, c::full5_combine_total_workers(o.nc, o.nw, o.ns));
+    const auto c_priv = c::private_sizes(run.shape, c::full5_combine_total_workers(o.nc, o.nw));
     p::PoolPrivateSizes priv{};
     priv.d_send_staging_bytes = d_priv.d_send_staging_bytes;
     priv.d_recv_inbox_bytes = d_priv.d_recv_inbox_bytes;

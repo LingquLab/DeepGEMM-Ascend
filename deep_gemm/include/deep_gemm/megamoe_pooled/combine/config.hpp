@@ -51,27 +51,22 @@ __aicore__ inline Groups groups(uint32_t n) {
 }
 
 // Dynamic cross-pool Combine Reduce helper sizing for 5-pool execution:
-// when Pool C already has >=16 native AIVs (Send fixed at 8, 9 QPs), idle
-// Pool W (after S_end) and Pool S (after run_swiglu_pool) AIVs join as
-// dedicated Reduce helpers [nc, nc + nw) and [nc + nw, nc + nw + ns)
-// without changing Pool C's Send/QP count or touching Pool D.
-__aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw, uint32_t ns = 0u) {
-    uint32_t total = nc;
-    if (nc >= 16u && nw >= 1u && total + nw <= kMaxAIVCores &&
-        groups(total + nw).send == groups(nc).send) {
-        total += nw;
+// when Pool C already has >=16 native AIVs (Send fixed at 8, 9 QPs) and
+// Pool W is present, idle Pool W AIVs join after S_end as dedicated Reduce
+// helpers [nc, nc + nw) (32C sweet spot: 8 Send + 24 Reduce, zero G_end
+// impact; 48C with Pool S regressed EP64 slowest P50 +1.87 us and EP32
+// 48-AIV +1.20 us due to L2/HBM contention and 48-slot tail skew).
+__aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw) {
+    if (nc >= 16u && nw >= 1u && nc + nw <= kMaxAIVCores &&
+        groups(nc + nw).send == groups(nc).send) {
+        return nc + nw;
     }
-    if (nc >= 16u && ns >= 1u && total + ns <= kMaxAIVCores &&
-        groups(total + ns).send == groups(nc).send) {
-        total += ns;
-    }
-    return total;
+    return nc;
 }
 __aicore__ inline uint32_t full5_combine_total_workers(const RunConfig& run) {
     return full5_combine_total_workers(
         run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)],
-        run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)],
-        run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kS)]);
+        run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)]);
 }
 
 struct ReduceRange {

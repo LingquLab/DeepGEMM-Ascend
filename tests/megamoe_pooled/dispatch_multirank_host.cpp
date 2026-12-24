@@ -32,6 +32,7 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -856,6 +857,9 @@ int main(int argc, char** argv) {
     std::string trace_dir;
     uint32_t warmup_override = 0u;
     uint32_t iters_override = 20u;
+    std::string route_dist = "balanced";
+    double route_alpha = 0.6;
+    uint32_t block_slots_override = 0u;
 
     int pos_idx = 0;
     for (int i = 7; i < argc; ++i) {
@@ -926,6 +930,18 @@ int main(int argc, char** argv) {
             warmup_override = static_cast<uint32_t>(std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--iters") == 0 && i + 1 < argc) {
             iters_override = static_cast<uint32_t>(std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--route-dist") == 0 && i + 1 < argc) {
+            route_dist = argv[++i];
+            if (route_dist != "balanced" && route_dist != "hot_expert" &&
+                route_dist != "hot_rank" && route_dist != "zipf" &&
+                route_dist != "extreme_exp") {
+                std::fprintf(stderr, "Unknown --route-dist '%s'\n", route_dist.c_str());
+                return 1;
+            }
+        } else if (std::strcmp(argv[i], "--route-alpha") == 0 && i + 1 < argc) {
+            route_alpha = std::atof(argv[++i]);
+        } else if (std::strcmp(argv[i], "--block-slots") == 0 && i + 1 < argc) {
+            block_slots_override = static_cast<uint32_t>(std::atoi(argv[++i]));
         } else if (argv[i][0] != '-') {
             if (pos_idx == 0) N_D = static_cast<uint32_t>(std::atoi(argv[i]));
             else if (pos_idx == 1) Tmax = static_cast<uint32_t>(std::atoi(argv[i]));
@@ -977,10 +993,16 @@ int main(int argc, char** argv) {
     TcpCoord coord;
     coord.init(master_ip, master_port, world, rank);
     // Catch inconsistent launch options before any rank creates its communication domain.
-    const std::array<uint32_t, 13> options{
+    const uint32_t route_dist_id = (route_dist == "balanced") ? 0u
+        : (route_dist == "hot_expert") ? 1u
+        : (route_dist == "hot_rank") ? 2u
+        : (route_dist == "zipf") ? 3u : 4u;
+    const uint32_t route_alpha_milli = static_cast<uint32_t>(std::lround(route_alpha * 1000.0));
+    const std::array<uint32_t, 16> options{
         use_urma_backend, static_cast<uint32_t>(policy.mode), policy.urma_min_bs, Tmax, N_D,
         run_bench, run_trace, bench_warmup, bench_iters, static_cast<uint32_t>(use_split32),
         static_cast<uint32_t>(send_order), static_cast<uint32_t>(enable_rank_cq),
+        route_dist_id, route_alpha_milli, block_slots_override,
         static_cast<uint32_t>(t_list.size())};
     auto root_options = options;
     coord.bcast(root_options.data(), sizeof(root_options));
@@ -1012,8 +1034,11 @@ int main(int argc, char** argv) {
 
     const uint32_t E = kL * world;
     // Size B generously so standalone D (without C) never blocks on Free[s]
-    const uint32_t B = kL * ceil_div_u32(world * Tmax * kP / E + 64u, kBlockM) +
-                       ceil_div_u32(Tmax, kBlockM) + kL * 2u + 8u;
+    const uint32_t base_B = kL * ceil_div_u32(world * Tmax * kP / E + 64u, kBlockM) +
+                            ceil_div_u32(Tmax, kBlockM) + kL * 2u + 8u;
+    const uint32_t B = (block_slots_override > 0u)
+        ? block_slots_override
+        : ((route_dist_id == 0u) ? base_B : std::max<uint32_t>(base_B, 420u));
 
     RunConfig run{};
     run.protocol_version = kProtocolVersion;
@@ -1393,20 +1418,146 @@ int main(int argc, char** argv) {
         out_skew_us = static_cast<double>(max_rel - min_rel) / kCyclesPerUs;
     };
 
-    auto fill_balanced_routes = [&](uint32_t T_use, uint32_t seed_off) {
+    // Precompute Zipf CDF over all E experts with a deterministic coprime permutation so hot experts
+    // spread realistically across ranks.
+    std::vector<double> zipf_cdf(E + 1u, 0.0);
+    if (route_dist_id == 3u) {
+        double total_w = 0.0;
+        for (uint32_t e = 0u; e < E; ++e) {
+            const uint32_t pop = (e * 131u + 17u) % E;
+            total_w += 1.0 / std::pow(static_cast<double>(pop + 1u), route_alpha);
+            zipf_cdf[e + 1u] = total_w;
+        }
+        for (uint32_t e = 1u; e <= E; ++e) zipf_cdf[e] /= total_w;
+        zipf_cdf[E] = 1.0;
+    }
+
+    auto splitmix64 = [](uint64_t x) -> uint64_t {
+        x += 0x9e3779b97f4a7c15ull;
+        x = (x ^ (x >> 30u)) * 0xbf58476d1ce4e5b9ull;
+        x = (x ^ (x >> 27u)) * 0x94d049bb133111ebull;
+        return x ^ (x >> 31u);
+    };
+
+    auto fill_routes = [&](uint32_t T_use, uint32_t seed_off, bool report_skew = false) {
         std::vector<int64_t> h_idx(static_cast<size_t>(Tmax) * kP, -1);
         std::vector<float> h_w(static_cast<size_t>(Tmax) * kP, 0.0f);
+        std::vector<uint32_t> local_exp_cnt(E, 0u);
+        std::vector<uint32_t> local_rank_cnt(world, 0u);
+        uint32_t picked[kP];
         for (uint32_t t = 0u; t < T_use; ++t) {
             for (uint32_t p = 0u; p < kP; ++p) {
-                const uint32_t gidx = t * kP + p;
-                const uint32_t dst_r = (rank + gidx + seed_off) % world;
-                const uint32_t e_loc = ((gidx / world) + (rank % kL)) % kL;
-                h_idx[static_cast<size_t>(t) * kP + p] = static_cast<int64_t>(dst_r * kL + e_loc);
+                uint32_t exp_id = 0u;
+                if (route_dist_id == 0u) {
+                    // balanced
+                    const uint32_t gidx = t * kP + p;
+                    const uint32_t dst_r = (rank + gidx + seed_off) % world;
+                    const uint32_t e_loc = ((gidx / world) + (rank % kL)) % kL;
+                    exp_id = dst_r * kL + e_loc;
+                } else if (route_dist_id == 1u) {
+                    // hot_expert: rank-balanced (1.0x), e0 gets 5/6 of all traffic (~5.0x = 80 rows/src > 64 UB cap!)
+                    if (p < 5u) {
+                        const uint32_t dst_r = (rank + t * 5u + p + seed_off) % world;
+                        exp_id = dst_r * kL + 0u;
+                    } else {
+                        const uint32_t dst_r = (rank + t + seed_off) % world;
+                        const uint32_t e_loc = 1u + ((t + rank + seed_off) % (kL - 1u));
+                        exp_id = dst_r * kL + e_loc;
+                    }
+                } else if (route_dist_id == 2u) {
+                    // hot_rank: 8 hot ranks (one per 8-card node: 0,8,16,...,56) get 3.33x rank load
+                    const uint32_t num_hot = std::min<uint32_t>(8u, world);
+                    const uint32_t stride = (world >= 8u) ? (world / 8u) : 1u;
+                    if (p < 2u) {
+                        const uint32_t hr = ((rank + t * 2u + p + seed_off) % num_hot) * stride;
+                        const uint32_t e_loc = (t + rank + p) % kL;
+                        exp_id = hr * kL + e_loc;
+                    } else {
+                        const uint32_t dst_r = (rank + t * 4u + (p - 2u) + seed_off) % world;
+                        uint32_t e_loc = ((t / world) + rank + p) % kL;
+                        exp_id = dst_r * kL + e_loc;
+                    }
+                } else if (route_dist_id == 3u) {
+                    // zipf: power-law across all E experts with distinct top-K draws per token
+                    for (uint32_t att = 0u; att < 128u; ++att) {
+                        const uint64_t h = splitmix64(
+                            (static_cast<uint64_t>(rank) << 40u) ^
+                            (static_cast<uint64_t>(t) << 20u) ^
+                            (static_cast<uint64_t>(p) << 12u) ^
+                            (static_cast<uint64_t>(seed_off) << 7u) ^ att);
+                        const double u = static_cast<double>(h >> 11u) * (1.0 / 9007199254740992.0);
+                        auto it = std::upper_bound(zipf_cdf.begin() + 1, zipf_cdf.end(), u);
+                        uint32_t cand = static_cast<uint32_t>(std::distance(zipf_cdf.begin() + 1, it));
+                        if (cand >= E) cand = E - 1u;
+                        bool dup = false;
+                        for (uint32_t q = 0u; q < p; ++q) {
+                            if (picked[q] == cand) { dup = true; break; }
+                        }
+                        if (!dup) { exp_id = cand; break; }
+                    }
+                } else {
+                    // extreme_exp: 640/1024 tokens from EVERY rank hit expert 0 (rank 0, e0) -> 640 > 512 legacy cap!
+                    const uint32_t hot_thresh = (T_use * 5u) / 8u;
+                    if (p == 0u && t < hot_thresh) {
+                        exp_id = 0u;
+                    } else {
+                        const uint32_t gidx = t * kP + p + rank * 7u + seed_off * 13u;
+                        exp_id = 1u + (gidx % (E - 1u));
+                    }
+                }
+                // Guarantee strict distinctness within token t (fallback linear probe if needed)
+                for (uint32_t guard = 0u; guard < E; ++guard) {
+                    bool dup = false;
+                    for (uint32_t q = 0u; q < p; ++q) {
+                        if (picked[q] == exp_id) { dup = true; break; }
+                    }
+                    if (!dup) break;
+                    exp_id = (exp_id + 1u) % E;
+                }
+                picked[p] = exp_id;
+                h_idx[static_cast<size_t>(t) * kP + p] = static_cast<int64_t>(exp_id);
                 h_w[static_cast<size_t>(t) * kP + p] = 0.125f * static_cast<float>((p % 4u) + 1u);
+                ++local_exp_cnt[exp_id];
+                ++local_rank_cnt[exp_id / kL];
             }
         }
         ACL_CHECK(aclrtMemcpy(d_idx, idx_bytes, h_idx.data(), idx_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
         ACL_CHECK(aclrtMemcpy(d_w, w_bytes, h_w.data(), w_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
+        if (report_skew) {
+            uint32_t my_max_src_exp = 0u, my_max_src_rank = 0u;
+            for (uint32_t e = 0u; e < E; ++e) my_max_src_exp = std::max(my_max_src_exp, local_exp_cnt[e]);
+            for (uint32_t r2 = 0u; r2 < world; ++r2) my_max_src_rank = std::max(my_max_src_rank, local_rank_cnt[r2]);
+            std::vector<uint32_t> glob_exp(E, 0u);
+            for (uint32_t e = 0u; e < E; ++e) glob_exp[e] = coord.reduce_sum_u32(local_exp_cnt[e]);
+            const uint32_t g_max_se = static_cast<uint32_t>(coord.reduce_max(static_cast<double>(my_max_src_exp)));
+            const uint32_t g_max_sr = static_cast<uint32_t>(coord.reduce_max(static_cast<double>(my_max_src_rank)));
+            if (rank == 0u) {
+                uint32_t min_r = 0xffffffffu, max_r = 0u, max_e = 0u, max_blks = 0u;
+                uint64_t tot = 0u;
+                for (uint32_t r2 = 0u; r2 < world; ++r2) {
+                    uint32_t rsum = 0u, rblks = 0u;
+                    for (uint32_t el = 0u; el < kL; ++el) {
+                        const uint32_t ec = glob_exp[r2 * kL + el];
+                        rsum += ec;
+                        rblks += ceil_div_u32(ec, kBlockM);
+                        if (ec > max_e) max_e = ec;
+                    }
+                    tot += rsum;
+                    if (rsum < min_r) min_r = rsum;
+                    if (rsum > max_r) max_r = rsum;
+                    if (rblks > max_blks) max_blks = rblks;
+                }
+                const double avg_r = static_cast<double>(tot) / static_cast<double>(world);
+                const double avg_e = static_cast<double>(tot) / static_cast<double>(E);
+                std::printf(
+                    "[MULTIRANK-SKEW] dist=%s alpha=%.2f T=%u min_rank=%u avg_rank=%.0f max_rank=%u(%.2fx) "
+                    "max_exp=%u(%.2fx) max_src_exp=%u max_src_rank=%u max_blks=%u B=%u\n",
+                    route_dist.c_str(), route_alpha, T_use, min_r, avg_r, max_r,
+                    avg_r > 0.0 ? max_r / avg_r : 0.0, max_e,
+                    avg_e > 0.0 ? max_e / avg_e : 0.0, g_max_se, g_max_sr, max_blks, B);
+                std::fflush(stdout);
+            }
+        }
     };
 
     const uint32_t block_dim = kMaxAICores;
@@ -1495,7 +1646,7 @@ int main(int argc, char** argv) {
                 std::printf("[DISPATCH-AUTO] epoch=%u BS=%u min_bs=%u mode=%s\n",
                             epochs[ri], verify_ts[ri], policy.urma_min_bs, mode_tag);
             }
-            fill_balanced_routes(verify_T, ri * 3u);
+            fill_routes(verify_T, ri * 3u, false);
             run_one_round(epochs[ri], verify_T, /*sentinel_x1=*/true, /*use_clock_align_round=*/false, nullptr);
 
             uint32_t h_dend = 0u, h_nblocks = 0u, h_rr = 0u;
@@ -1532,10 +1683,12 @@ int main(int argc, char** argv) {
             std::vector<uint8_t> h_x1(static_cast<size_t>(kBlockM) * kH);
             const uint32_t sf_row_b = static_cast<uint32_t>(sf1_row_bytes(kH));
             std::vector<int16_t> h_sf1(static_cast<size_t>(kBlockM) * (sf_row_b / sizeof(int16_t)));
+            uint32_t local_recv_rows = 0u;
             for (uint32_t s = 0u; s < h_nblocks; ++s) {
                 BlockDesc bd{};
                 std::memcpy(&bd, h_blks_raw.data() + static_cast<size_t>(s) * kBlockDescStrideBytes, sizeof(BlockDesc));
                 if (bd.epoch != epochs[ri] || bd.valid == 0u || bd.valid > kBlockM) { ++local_err; break; }
+                local_recv_rows += bd.valid;
                 ACL_CHECK(aclrtMemcpy(h_rows.data(), bd.valid * sizeof(RowDesc),
                                       static_cast<uint8_t*>(d_ws) + run.regions.row_desc.offset +
                                           static_cast<uint64_t>(s) * kBlockM * sizeof(RowDesc),
@@ -1563,6 +1716,12 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            const uint32_t glob_recv = coord.reduce_sum_u32(local_recv_rows);
+            const uint32_t glob_sent = coord.reduce_sum_u32(verify_T * kP);
+            if (rank == 0u && glob_recv != glob_sent) {
+                std::printf("[DIAG-SUM ep=%u] glob_recv=%u != glob_sent=%u\n", epochs[ri], glob_recv, glob_sent);
+                ++local_err;
+            }
         }
         uint32_t total_err = coord.reduce_sum_u32(local_err);
         coord.bcast(&total_err, sizeof(total_err));
@@ -1586,7 +1745,7 @@ int main(int argc, char** argv) {
         for (uint32_t T_use : t_list) {
             if (T_use > Tmax) continue;
             const char* mode_tag = select_channels(T_use, T_use);
-            fill_balanced_routes(T_use, 0u);
+            fill_routes(T_use, 0u, true);
             for (uint32_t w = 0u; w < bench_warmup; ++w) run_one_round(ep++, T_use, false, false, nullptr);
             std::vector<double> max_rank_us;
             std::vector<double> mean_rank_us;
@@ -1638,7 +1797,7 @@ int main(int argc, char** argv) {
         for (uint32_t T_use : trace_ts) {
             if (T_use > Tmax) continue;
             const char* mode_tag = select_channels(T_use, T_use);
-            fill_balanced_routes(T_use, 0u);
+            fill_routes(T_use, 0u, false);
             ACL_CHECK(aclrtMemset(d_trace, tbytes, 0, tbytes));
             run.epoch = ep++;
             run.shape.num_tokens = T_use;

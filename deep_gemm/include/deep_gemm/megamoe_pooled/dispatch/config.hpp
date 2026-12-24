@@ -145,11 +145,11 @@ inline constexpr uint64_t kSplit32DataFlag =
     (kSplit32OrderMode == 2u || kSplit32OrderMode == 3u) ? 0ull : 1ull;
 
 //   DG_SPLIT32_ANTI_INCAST:
-//     0 = ascending peer order p=0..R-1 inside each SQ (baseline)
+//     0 = ascending peer order p=0..R-1 inside each SQ (legacy)
 //     1 = ring-rotated peer order p=(self+step)%R inside each SQ
-//     2 = XOR Latin-square peer order p=step^self (for power-of-2 R, staggers every 8p/16p/32p block!)
+//     2 = XOR Latin-square peer order p=step^self (for power-of-2 R, staggers every 8p/16p/32p block; default)
 #ifndef DG_SPLIT32_ANTI_INCAST
-#define DG_SPLIT32_ANTI_INCAST 0u
+#define DG_SPLIT32_ANTI_INCAST 2u
 #endif
 inline constexpr uint32_t kSplit32AntiIncast = static_cast<uint32_t>(DG_SPLIT32_ANTI_INCAST);
 

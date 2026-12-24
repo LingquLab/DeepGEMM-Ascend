@@ -35,12 +35,15 @@ namespace deep_gemm::megamoe_pooled::combine {
 inline constexpr uint32_t kSentinelPendingWindow = 64u;
 inline constexpr uint32_t kSentinelBatchLimit = 8u;
 inline constexpr uint32_t kSentinelMetaChunk = 1024u;
-// Stage 15O calibrated per-reducer head-start tokens (from Stage 15K EP64
-// 16S vs 8S chrome_trace measurements):
-// - F >= 1 (--shared 1): R digests ~8-10 tokens before C_data_done -> head_start = 10.
-// - F == 0 (--shared 0): R digests ~24 tokens before C_data_done   -> head_start = 22.
-inline constexpr uint32_t kSentinelSharedHeadStartTokens = 10u;
-inline constexpr uint32_t kSentinelNoSharedHeadStartTokens = 22u;
+// Stage 15P calibrated per-reducer head-start tokens (from Stage 15K/15O EP64
+// chrome_trace measurements, with S taking earliest-arriving [0, s_total) and R
+// taking interleaved [s_total, num_tokens)):
+// - F >= 1 (--shared 1): S starts zero-wait at C_data_done on [0, s_total);
+//                        head_start = 8 aligns R and S completion (~768-775 us).
+// - F == 0 (--shared 0): R starts ~75 us before C_data_done; head_start = 20
+//                        aligns R and S completion (~720-723 us).
+inline constexpr uint32_t kSentinelSharedHeadStartTokens = 8u;
+inline constexpr uint32_t kSentinelNoSharedHeadStartTokens = 20u;
 inline constexpr uint64_t kSentinelQuietBackoffCycles = 1024u;
 inline constexpr uint64_t kSentinelStartupBackoffCycles = 18000u;
 inline constexpr uint32_t kWqeBatch = 64u;
@@ -182,17 +185,18 @@ __aicore__ inline ReduceRange reduce_range(uint32_t id, uint32_t n, uint32_t num
     return {begin, begin + q + (c_id < r ? 1u : 0u), 1u};
 }
 
-// Stage 15C/15H/15O sentinel token assignment:
+// Stage 15C/15H/15O/15P sentinel token assignment:
 // - Interleave tokens across dedicated reducers so early/late arriving tokens
 //   balance uniformly across every reducer core.
 // - When dedicated reducers >= 16:
 //   - Standalone (collab_5pool == false): give 100% of tokens to R0..R(g.reduce-1)
 //     so late-entering S1..S(g.send-1) never straggle the critical path (bit-identical
 //     to locked golden Stage 15E).
-//   - 5-pool (collab_5pool == true): give R0..R(g.reduce-1) a calibrated `head_start`
-//     (10 for F>=1, 22 for F==0) interleaved over [0, split) and give S1..S(g.send-1)
-//     contiguous one-shot slices over [split, num_tokens) so all 31 Reduce workers
-//     finish together at ~0.9 us/tok without atomics or mid-stream finish_reduce().
+//   - 5-pool (collab_5pool == true, Stage 15P): Dispatch/Combine send tokens in
+//     ascending order (0 -> num_tokens-1), so give S1..S(g.send-1) the earliest-
+//     arriving contiguous prefix [0, s_total) (100% landed in HBM by C_data_done,
+//     zero idle wait!) and give R0..R(g.reduce-1) the interleaved suffix
+//     [s_total, num_tokens) so all 31 Reduce workers finish together.
 __aicore__ inline ReduceRange sentinel_reduce_range(uint32_t id, uint32_t n, uint32_t num_tokens,
                                                     bool collab_5pool = false,
                                                     uint32_t flags = 0u,
@@ -203,26 +207,25 @@ __aicore__ inline ReduceRange sentinel_reduce_range(uint32_t id, uint32_t n, uin
     const auto g = groups(n, flags);
     if (!g.send || !g.reduce) return {num_tokens, num_tokens, 1u};
     if (g.reduce >= 16u) {
-        uint32_t split = num_tokens;
+        uint32_t s_total = 0u;
         const uint32_t collab = g.send - 1u;
         if (collab_5pool && collab) {
             // Pure 32-bit math to avoid CCE __multi3 64-bit udiv lowering.
             const uint32_t extra = g.reduce * head_start;
             if (num_tokens > extra) {
-                const uint32_t rem = ((num_tokens - extra) * collab) / (g.reduce + collab);
-                split = num_tokens - rem;
+                s_total = ((num_tokens - extra) * collab) / (g.reduce + collab);
             }
         }
         if (id >= g.send) {
             const uint32_t slot = id - g.send;
-            return slot < split ? ReduceRange{slot, split, g.reduce}
-                                : ReduceRange{num_tokens, num_tokens, 1u};
+            const uint32_t begin = s_total + slot;
+            return begin < num_tokens ? ReduceRange{begin, num_tokens, g.reduce}
+                                      : ReduceRange{num_tokens, num_tokens, 1u};
         }
-        if (split >= num_tokens) return {num_tokens, num_tokens, 1u};
-        const uint32_t rem = num_tokens - split;
+        if (s_total == 0u) return {num_tokens, num_tokens, 1u};
         const uint32_t c_id = id - 1u;
-        const uint32_t q = rem / collab, r = rem % collab;
-        const uint32_t begin = split + c_id * q + (c_id < r ? c_id : r);
+        const uint32_t q = s_total / collab, r = s_total % collab;
+        const uint32_t begin = c_id * q + (c_id < r ? c_id : r);
         return {begin, begin + q + (c_id < r ? 1u : 0u), 1u};
     }
     const uint32_t slot = reduce_slot(id, n, flags);

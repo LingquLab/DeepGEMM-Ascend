@@ -2638,16 +2638,20 @@ static void test_stage15b_sentinel_reduce() {
         REQUIRE(return_row_stride_bytes(384u) == 1024u);
         REQUIRE(return_row_stride_bytes(1024u) == 2048u);
         REQUIRE(return_row_stride_bytes(5120u) == 10240u);
-        // Verify Stage 15O static weighted R/S sentinel_reduce_range(..., true)
-        // on 32-AIV BS=1024 covers every token 0..1023 exactly once for both
-        // F>=1 (head_start=10) and F==0 (head_start=22), and both 8S+24R and 16S+16R.
+        // Verify Stage 15P flipped S/R sentinel_reduce_range(..., true) on
+        // 32-AIV BS=1024 covers [0, exp_collab) on S and [exp_collab, 1024) on R
+        // exactly once for both F>=1 (head_start=8) and F==0 (head_start=20).
         auto check_split = [](uint32_t flags, uint32_t send_n, uint32_t head_start,
                               uint32_t exp_ded, uint32_t exp_collab) {
             std::vector<uint32_t> seen(1024u, 0u);
             uint32_t ded_sum = 0u, collab_sum = 0u;
             for (uint32_t w = 0u; w < 32u; ++w) {
                 const auto rr = c::sentinel_reduce_range(w, 32u, 1024u, true, flags, head_start);
-                for (uint32_t t = rr.begin; t < rr.end; t += rr.stride) ++seen[t];
+                for (uint32_t t = rr.begin; t < rr.end; t += rr.stride) {
+                    if (w >= send_n) REQUIRE(t >= exp_collab);
+                    else REQUIRE(t < exp_collab);
+                    ++seen[t];
+                }
                 REQUIRE(rr.count() <= c::kSentinelPendingWindow);
                 if (w >= send_n) ded_sum += rr.count();
                 else if (w > 0u) collab_sum += rr.count();
@@ -2656,14 +2660,14 @@ static void test_stage15b_sentinel_reduce() {
             REQUIRE(ded_sum == exp_ded && collab_sum == exp_collab);
             for (uint32_t t = 0u; t < 1024u; ++t) REQUIRE(seen[t] == 1u);
         };
-        check_split(0u, 8u, c::kSentinelSharedHeadStartTokens, 847u, 177u);
-        check_split(0u, 8u, c::kSentinelNoSharedHeadStartTokens, 912u, 112u);
+        check_split(0u, 8u, c::kSentinelSharedHeadStartTokens, 837u, 187u);
+        check_split(0u, 8u, c::kSentinelNoSharedHeadStartTokens, 902u, 122u);
         if constexpr (kFusedCombineSendWorkers == 16u) {
-            check_split(kFlagFusedDispatchCombine32, 16u, c::kSentinelSharedHeadStartTokens, 606u, 418u);
-            check_split(kFlagFusedDispatchCombine32, 16u, c::kSentinelNoSharedHeadStartTokens, 699u, 325u);
+            check_split(kFlagFusedDispatchCombine32, 16u, c::kSentinelSharedHeadStartTokens, 591u, 433u);
+            check_split(kFlagFusedDispatchCombine32, 16u, c::kSentinelNoSharedHeadStartTokens, 684u, 340u);
         } else if constexpr (kFusedCombineSendWorkers == 8u) {
-            check_split(kFlagFusedDispatchCombine32, 8u, c::kSentinelSharedHeadStartTokens, 847u, 177u);
-            check_split(kFlagFusedDispatchCombine32, 8u, c::kSentinelNoSharedHeadStartTokens, 912u, 112u);
+            check_split(kFlagFusedDispatchCombine32, 8u, c::kSentinelSharedHeadStartTokens, 837u, 187u);
+            check_split(kFlagFusedDispatchCombine32, 8u, c::kSentinelNoSharedHeadStartTokens, 902u, 122u);
         }
         // End-to-end 5-pool (w_end == epoch) 32-AIV sentinel collaborative R+S run
         // with T=320 (> 24*10) verifying both R and S workers reduce tokens bit-exact.

@@ -96,7 +96,7 @@ inline constexpr uint32_t kFlagSwigluEmitEarlyShared = 1u << 6;
 inline constexpr uint32_t kFlagFusedDispatchCombine32 = 1u << 7;
 inline constexpr uint32_t kFusedDispatchCombinePoolSize = 32u;
 #ifndef DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS
-#define DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS 16u
+#define DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS 8u
 #endif
 inline constexpr uint32_t kFusedCombineSendWorkers = DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS;
 inline constexpr uint32_t kFusedCombineReduceWorkers =

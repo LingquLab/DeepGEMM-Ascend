@@ -1043,12 +1043,16 @@ public:
         const bool fast_mask = (B <= kFastMaskSlots);
 
         // Priority 1: Shared GMM1 (always fills Dispatch cold start); Shared GMM2 also runs at P1
-        // for single-worker (preserves unit test contract C) or when block slots are tight.
+        // for single-worker (preserves unit test contract C), when block slots are tight, or once
+        // DEnd and all W1/W2 weights are ready (W_end ~440 us) so shared_out finishes ~150 us
+        // before Routed tokens arrive and unlocks pre-G_end sentinel streaming Combine Reduce.
         const bool more_blocks_coming = !(hdr->d_end_seen != 0u && hdr->discovered_blocks == hdr->nblocks);
         const uint32_t occupied_slots_pre =
             hdr->wait_x_count + hdr->ready_gmm1_count + hdr->ready_gmm2_count + hdr->active_jobs;
         const bool slots_tight_pre = more_blocks_coming && (B <= occupied_slots_pre + 4u);
-        const bool shared_gmm2_p1 = (hdr->num_workers <= 1u) || slots_tight_pre;
+        const bool early_shared_gmm2 =
+            (hdr->d_end_seen != 0u && hdr->w_unknown[0] == 0u && hdr->w_unknown[1] == 0u);
+        const bool shared_gmm2_p1 = (hdr->num_workers <= 1u) || slots_tight_pre || early_shared_gmm2;
 
         auto try_stage_shared_gmm2 = [&](uint32_t s) __aicore__ -> bool {
             if (fast_mask) {

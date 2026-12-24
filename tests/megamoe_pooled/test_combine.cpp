@@ -123,6 +123,12 @@ struct IO {
     }
     void release_barrier() const {}
     void store_relaxed(const RegionEntry& r, uint64_t i, uint32_t value) { store(r, i, value); }
+    void bulk_release_block_free(uint32_t slots, uint32_t final_blocks) {
+        if (!slots) return;
+        const uint32_t q = final_blocks / slots, rem = final_blocks % slots;
+        for (uint32_t s = 0u; s < slots; ++s) store_relaxed(run.regions.block_free, s, q + (s < rem ? 1u : 0u));
+    }
+    void drain_bulk_block_free() {}
     void private_store_relaxed(uint64_t i, uint32_t value) { private_store(i, value); }
     void private_store(uint64_t i, uint32_t value) {
         REQUIRE(mte.idle());

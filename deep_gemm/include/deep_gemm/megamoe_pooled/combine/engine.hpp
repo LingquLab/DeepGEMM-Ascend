@@ -58,6 +58,7 @@ struct Engine {
     uint32_t reduce_hits[(kMaxAIVCores + 31u) / 32u]{};
     uint32_t final_blocks = 0, final_free = 0;
     bool finish_started = false, final_notifies = false, final_reduces = false, final_ready = false;
+    bool bulk_free_issued = false;
 
     __aicore__ Engine(IO& adapter, uint32_t local_id, uint32_t pool_size)
         : io(adapter), id(local_id), workers(pool_size), g(groups(pool_size)),
@@ -188,19 +189,24 @@ struct Engine {
             finish_started = true;
         }
         if (is_sentinel_reduce()) {
-            // Stage 15E: Once all senders publish DataDone/NotifyDone and all
-            // reducers publish ReduceDone, S0 alone bulk-writes final
-            // block_free[0..slots-1] right before CEnd (eliminating 7-core
-            // handoff, 47 per-slot barrier_ddr()s, and 48 block_free poll reads).
+            // Stage 15E/15F: Once all senders publish DataDone, S0 immediately
+            // launches non-blocking MTE3 bulk_release_block_free (overlapping
+            // with R0..R23's final token and StopSite::finish on PIPE_V).
+            // Skip redundant acquire_barrier here because io.store(c_end)
+            // executes DSB_DDR right before publishing CEnd.
             if (!all_data_done) all_data_done = collect_private(p.data_done, g.send, data_done_hits, false);
+            if (all_data_done && !bulk_free_issued && !io.local_stopped() &&
+                !(workers > 1u && io.uses_aggregated_stop() &&
+                  io.private_load_relaxed(p.any_error) == io.run.epoch)) {
+                io.bulk_release_block_free(io.run.shape.num_block_slots, final_blocks);
+                bulk_free_issued = true;
+                releases_done = true;
+                final_free = io.run.shape.num_block_slots;
+            }
             if (!final_notifies) final_notifies = collect_private(p.notify_done, g.send, notify_hits, false);
             if (!final_reduces) final_reduces = collect_private(p.reduce_done, reduce_count, reduce_hits, false);
             final_ready = true;
-            if (all_data_done && final_notifies && final_reduces) {
-                io.acquire_barrier();
-                return true;
-            }
-            return false;
+            return all_data_done && final_notifies && final_reduces;
         }
         if (!final_notifies) final_notifies = collect_private(p.notify_done, g.send, notify_hits, false);
         if (!final_reduces) final_reduces = collect_private(p.reduce_done, reduce_count, reduce_hits, false);
@@ -1326,6 +1332,7 @@ struct Engine {
             }
             prefetch_primed = false;
             io.finish_reduce();
+            io.drain_bulk_block_free();
             if (!io.mte_idle()) io.drain_mte(DrainReason::abort);
             if (id == 0u && check_d_end()) {
                 if (abort_peer < io.run.shape.num_ranks) {
@@ -1414,13 +1421,13 @@ struct Engine {
             }
             if (finish_ready && io.drained() && !worker_stopped(StopSite::finish)) {
                 if (is_sentinel_reduce() && slots) {
-                    const uint32_t q = final_blocks / slots;
-                    const uint32_t r = final_blocks % slots;
-                    for (uint32_t s = 0u; s < slots; ++s) {
-                        io.store_relaxed(io.run.regions.block_free, s, q + (s < r ? 1u : 0u));
+                    if (!bulk_free_issued) {
+                        io.bulk_release_block_free(slots, final_blocks);
+                        bulk_free_issued = true;
+                        releases_done = true;
+                        final_free = slots;
                     }
-                    releases_done = true;
-                    final_free = slots;
+                    io.drain_bulk_block_free();
                 }
                 io.store(io.run.regions.c_end, 0, io.run.epoch);
                 return Progress::complete;

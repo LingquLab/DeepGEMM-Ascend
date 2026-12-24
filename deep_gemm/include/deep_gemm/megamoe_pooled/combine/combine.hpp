@@ -22,6 +22,7 @@ struct DeviceIO {
     SegmentMte<MteRowOps> mte;
     bool async_mte;
     bool rows_mte2_pending = false;
+    bool bulk_free_mte3_pending = false;
     uint32_t deferred_mte_count = 0u;
     __ubuf__ CachedPeer* peers = nullptr;
     uint32_t first_row = 0, row_base_offset = kRowCacheOffset, meta_map_offset = 0;
@@ -70,6 +71,67 @@ struct DeviceIO {
     }
     __aicore__ void store(const RegionEntry& region, uint64_t index, uint32_t value) {
         release_signal_scalar(signal_ptr(run.workspace_base, region, index), value);
+    }
+    // Stage 15F: Non-blocking MTE3 bulk write of block_free[0..slots-1] on S0
+    // right when all_data_done lands, overlapping with R0..R23 final token and
+    // StopSite::finish (vf_poll_any_stop on PIPE_V). Uses kCopyOffset[0..63],
+    // disjoint from kSimtStopResultOffset (kCopyOffset + 64).
+    __aicore__ void bulk_release_block_free(uint32_t slots, uint32_t final_blocks) {
+        if (!slots) return;
+        const uint32_t q = final_blocks / slots;
+        const uint32_t r = final_blocks % slots;
+        if (!async_mte) {
+            for (uint32_t s = 0u; s < slots; ++s) {
+                store_relaxed(run.regions.block_free, s, q + (s < r ? 1u : 0u));
+            }
+            return;
+        }
+        auto* buf0 = reinterpret_cast<__ubuf__ uint32_t*>(uintptr_t{kCopyOffset});
+        auto* buf1 = reinterpret_cast<__ubuf__ uint32_t*>(uintptr_t{kCopyOffset + 32u});
+        buf0[0] = q + 1u;
+        buf1[0] = q;
+        for (uint32_t i = 1u; i < 8u; ++i) {
+            buf0[i] = 0u;
+            buf1[i] = 0u;
+        }
+        asc_sync_data_barrier(DSB_UB);
+        fence<PIPE_S, PIPE_MTE3>(6u);
+        constexpr uint32_t kBurstMax = 32768u;
+        if (r > 0u) {
+            uint32_t rem = r;
+            uint64_t addr = run.workspace_base + run.regions.block_free.offset;
+            auto* src = reinterpret_cast<__ubuf__ uint8_t*>(buf0);
+            while (rem > 0u) {
+                const uint32_t n = rem < kBurstMax ? rem : kBurstMax;
+                asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(addr), src,
+                                     static_cast<uint16_t>(n), 32u,
+                                     asc_store_l2_cache_mode::NOTALLOC_CLEAN,
+                                     static_cast<uint32_t>(kSignalStrideBytes), 0u);
+                addr += uint64_t{n} * kSignalStrideBytes;
+                rem -= n;
+            }
+        }
+        if (slots > r) {
+            uint32_t rem = slots - r;
+            uint64_t addr = run.workspace_base + run.regions.block_free.offset +
+                uint64_t{r} * kSignalStrideBytes;
+            auto* src = reinterpret_cast<__ubuf__ uint8_t*>(buf1);
+            while (rem > 0u) {
+                const uint32_t n = rem < kBurstMax ? rem : kBurstMax;
+                asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(addr), src,
+                                     static_cast<uint16_t>(n), 32u,
+                                     asc_store_l2_cache_mode::NOTALLOC_CLEAN,
+                                     static_cast<uint32_t>(kSignalStrideBytes), 0u);
+                addr += uint64_t{n} * kSignalStrideBytes;
+                rem -= n;
+            }
+        }
+        bulk_free_mte3_pending = true;
+    }
+    __aicore__ void drain_bulk_block_free() {
+        if (!bulk_free_mte3_pending) return;
+        fence<PIPE_MTE3, PIPE_S>(6u);
+        bulk_free_mte3_pending = false;
     }
     __aicore__ uint32_t private_load_relaxed(uint64_t index) const {
         return load_relaxed(run.regions.c_private_progress, index);

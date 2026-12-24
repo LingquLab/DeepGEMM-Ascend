@@ -1664,7 +1664,13 @@ std::vector<p::CommChannelDesc> build_unified_channels(
     return descs;
 }
 
-void check_five_pool_completion(uint64_t ws_base, const p::RegionTable& rt, uint32_t epoch, uint32_t world, uint32_t rank) {
+void check_five_pool_completion(
+    const Runtime& runtime, const p::RunConfig& run, uint32_t epoch
+) {
+    const uint64_t ws_base = run.workspace_base;
+    const auto& rt = run.regions;
+    const uint32_t world = run.shape.num_ranks;
+    const uint32_t rank = run.shape.rank;
     auto read_sig = [&](const p::RegionEntry& reg, uint32_t idx = 0u) -> uint32_t {
         return read_device<uint32_t>(ws_base + reg.offset + static_cast<uint64_t>(idx) * p::kSignalStrideBytes);
     };
@@ -1673,20 +1679,149 @@ void check_five_pool_completion(uint64_t ws_base, const p::RegionTable& rt, uint
     const uint32_t se = read_sig(rt.s_end);
     const uint32_t ge = read_sig(rt.g_end);
     const uint32_t ce = read_sig(rt.c_end);
-    if (de != epoch || we != epoch || se != epoch || ge != epoch || ce != epoch) {
-        char buf[256];
-        std::snprintf(buf, sizeof(buf),
-                      "rank %u epoch %u incomplete End signals: D=%u W=%u S=%u G=%u C=%u",
-                      rank, epoch, de, we, se, ge, ce);
-        throw std::runtime_error(buf);
-    }
+    bool any_abort = false;
     for (uint32_t pid = 0u; pid < p::kNumPools; ++pid) {
-        const uint32_t ab = read_sig(rt.abort_slots, pid);
-        require(ab != epoch, "rank " + std::to_string(rank) + " pool " + std::to_string(pid) + " aborted");
+        if (read_sig(rt.abort_slots, pid) == epoch) any_abort = true;
     }
+    bool any_peer_abort = false;
     for (uint32_t r = 0u; r < world; ++r) {
-        const uint32_t pa = read_sig(rt.peer_abort, r);
-        require(pa != epoch, "rank " + std::to_string(rank) + " observed peer_abort from rank " + std::to_string(r));
+        if (read_sig(rt.peer_abort, r) == epoch) {
+            any_peer_abort = true;
+            break;
+        }
+    }
+    if (de != epoch || we != epoch || se != epoch || ge != epoch || ce != epoch || any_abort || any_peer_abort) {
+        std::string diag;
+        char buf[512];
+        const uint32_t rr = read_sig(rt.route_ready);
+        const uint32_t nb = read_sig(rt.nblocks);
+        const uint32_t lstop = read_sig(rt.local_stop);
+        std::snprintf(buf, sizeof(buf),
+                      "rank %u epoch %u incomplete End signals: D=%u W=%u S=%u G=%u C=%u rr=%u nb=%u lstop=%u",
+                      rank, epoch, de, we, se, ge, ce, rr, nb, lstop);
+        diag += buf;
+
+        // Abort slots & pool error slots
+        diag += " aborts=[";
+        for (uint32_t pid = 0u; pid < p::kNumPools; ++pid) {
+            if (pid) diag += ",";
+            diag += std::to_string(read_sig(rt.abort_slots, pid));
+        }
+        diag += "]";
+
+        uint32_t pa_cnt = 0u;
+        int32_t pa_first = -1;
+        for (uint32_t r = 0u; r < world; ++r) {
+            if (read_sig(rt.peer_abort, r) == epoch) {
+                if (pa_first < 0) pa_first = static_cast<int32_t>(r);
+                ++pa_cnt;
+            }
+        }
+        if (pa_cnt > 0u) {
+            diag += " peer_abort_cnt=" + std::to_string(pa_cnt) + "(first=" + std::to_string(pa_first) + ")";
+        }
+
+        for (uint32_t pid = 0u; pid < p::kNumPools; ++pid) {
+            const auto es = read_device<p::ErrorSlot>(
+                ws_base + rt.error_slots.offset + static_cast<uint64_t>(pid) * p::kErrorStrideBytes);
+            if (es.record.epoch == epoch || es.record.code != 0u) {
+                std::snprintf(buf, sizeof(buf),
+                              " errP%u=(ep=%u,code=%u,kind=%u,obj=%u,exp=%u,obs=%u,or=%u,op=%u)",
+                              pid, es.record.epoch, es.record.code, es.record.object_kind,
+                              es.record.object_id, es.record.expected, es.record.observed,
+                              es.record.origin_rank, es.record.origin_pool);
+                diag += buf;
+            }
+        }
+
+        // Dispatch ctrl_scalars & worker errors (Split32 or legacy)
+        const bool split32 = d::is_split32_16tx16rx(run);
+        const auto dl = d::compute_private_layout(
+            run.shape, d::is_compact_return_id(run), 0u, 0u, 0u,
+            d::kDefaultPayloadBatchRows, 0u, p::kMaxAIVCores, split32);
+        if (dl.ok) {
+            auto rctrl = [&](d::CtrlScalarId cid) -> uint32_t {
+                return read_device<uint32_t>(ws_base + rt.d_send_staging.offset + dl.ctrl_scalars_off +
+                                             static_cast<uint64_t>(cid) * p::kSignalStrideBytes);
+            };
+            std::snprintf(buf, sizeof(buf),
+                          " d_ctrl(nextB=%u,rDone=%u,b5=%u,cpPend=%u,errClm=%u)",
+                          rctrl(d::kCtrlNextBlockB), rctrl(d::kCtrlRouteDoneCount),
+                          rctrl(d::kCtrlBarrier5DoneCount), rctrl(d::kCtrlCopyBlocksPending),
+                          rctrl(d::kCtrlErrorClaimed));
+            diag += buf;
+            const uint32_t nw = run.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kD)];
+            for (uint32_t w = 0u; w < nw; ++w) {
+                const auto wes = read_device<p::ErrorSlot>(
+                    ws_base + rt.d_send_staging.offset + dl.worker_errors_off +
+                    static_cast<uint64_t>(w) * p::kErrorStrideBytes);
+                if (wes.record.epoch == epoch) {
+                    std::snprintf(buf, sizeof(buf),
+                                  " dW%uErr=(c=%u,k=%u,o=%u,e=%u,v=%u)",
+                                  w, wes.record.code, wes.record.object_kind,
+                                  wes.record.object_id, wes.record.expected, wes.record.observed);
+                    diag += buf;
+                }
+            }
+        }
+
+        // Combine private progress & worker errors
+        const uint32_t eff_c = c::effective_pool_size(run);
+        const auto cg = c::groups(eff_c, run.flags);
+        const auto cp = c::private_layout(run.shape.num_block_slots, eff_c, world, run.flags);
+        auto rcp = [&](uint64_t idx) -> uint32_t {
+            return read_device<uint32_t>(ws_base + rt.c_private_progress.offset + idx * p::kSignalStrideBytes);
+        };
+        uint32_t dd_cnt = 0u, nd_cnt = 0u, rd_cnt = 0u;
+        for (uint32_t i = 0u; i < cg.send; ++i) {
+            if (rcp(cp.data_done + i) == epoch) ++dd_cnt;
+            if (rcp(cp.notify_done + i) == epoch) ++nd_cnt;
+        }
+        const uint32_t rcnt = c::reduce_workers(eff_c);
+        for (uint32_t i = 0u; i < rcnt; ++i) {
+            if (rcp(cp.reduce_done + i) == epoch) ++rd_cnt;
+        }
+        uint32_t rr_cnt = 0u;
+        for (uint32_t r = 0u; r < world; ++r) {
+            if (read_sig(rt.c_return_ctrl, r) == epoch) ++rr_cnt;
+        }
+        std::snprintf(buf, sizeof(buf),
+                      " c_prog(dd=%u/%u,nd=%u/%u,rd=%u/%u,rctrl=%u/%u,anyErr=%u,pStop=%u,allR=%u)",
+                      dd_cnt, cg.send, nd_cnt, cg.send, rd_cnt, rcnt, rr_cnt, world,
+                      rcp(cp.any_error), rcp(cp.pool_stop), rcp(cp.all_rank_ready));
+        diag += buf;
+        for (uint32_t w = 0u; w < eff_c; ++w) {
+            const auto cer = read_device<p::ErrorRecord>(
+                ws_base + rt.c_private_progress.offset + (cp.errors + w) * p::kSignalStrideBytes);
+            if (cer.epoch == epoch) {
+                std::snprintf(buf, sizeof(buf),
+                              " cW%uErr=(c=%u,k=%u,o=%u,e=%u,v=%u)",
+                              w, cer.code, cer.object_kind, cer.object_id, cer.expected, cer.observed);
+                diag += buf;
+            }
+        }
+
+        // Inspect Shared QP SQ/CQ head/tail (especially non-drained or near/past 16384 wrap!)
+        if (runtime.args != nullptr && runtime.args->udmaInfoPtr != nullptr && world > 1u) {
+            const auto info = read_device<TileXR::UDMAInfo>(reinterpret_cast<uintptr_t>(runtime.args->udmaInfoPtr));
+            const uint32_t rep_peer = (rank + runtime.opt.local_ranks) % world;
+            std::string qp_diag;
+            for (uint32_t qp = 0u; qp < info.qpNum && qp < kSharedQps; ++qp) {
+                const uint64_t idx = static_cast<uint64_t>(rep_peer) * info.qpNum + qp;
+                const auto sq = read_device<TileXR::UDMAWQCtx>(info.sqPtr + idx * sizeof(TileXR::UDMAWQCtx));
+                const auto cq = read_device<TileXR::UDMACQCtx>(info.scqPtr + idx * sizeof(TileXR::UDMACQCtx));
+                const uint32_t h = read_device<uint32_t>(sq.headAddr);
+                const uint32_t t = read_device<uint32_t>(sq.tailAddr);
+                const uint32_t wc = read_device<uint32_t>(sq.wqeCntAddr);
+                const uint32_t ct = read_device<uint32_t>(cq.tailAddr);
+                if (h != t || wc != ct || qp == 0u || qp == 8u || qp == 24u) {
+                    std::snprintf(buf, sizeof(buf), " q%u(h=%u,t=%u,wc=%u,ct=%u)", qp, h, t, wc, ct);
+                    qp_diag += buf;
+                }
+            }
+            if (!qp_diag.empty()) diag += " QPs:" + qp_diag;
+        }
+        throw std::runtime_error(diag);
     }
 }
 
@@ -1955,7 +2090,7 @@ void execute(Runtime& rt, const Full5Options& o) {
             launch_full5_kernel(dev_run, false);
             acl_check(aclrtSynchronizeStream(rt.stream), "sync full5 verify");
 
-            check_five_pool_completion(ws_base, run.regions, ep, world, rank);
+            check_five_pool_completion(rt, dev_run, ep);
             rt.output_y.download(h_y.data(), h_y.size());
             const auto metrics = verify_output_y(run, ep, h_y, o.fp32, o.rms);
             const auto all_max_rel = rt.gather(metrics.max_rel);
@@ -2022,7 +2157,7 @@ void execute(Runtime& rt, const Full5Options& o) {
         if (aligned) {
             rt.verify_release(ep);
         }
-        check_five_pool_completion(ws_base, run.regions, ep, world, rank);
+        check_five_pool_completion(rt, dev_run, ep);
 
         float ms = 0.0f;
         acl_check(aclrtEventElapsedTime(&ms, ev_start, ev_end), "aclrtEventElapsedTime");

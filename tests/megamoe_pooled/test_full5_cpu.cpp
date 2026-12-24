@@ -657,56 +657,92 @@ struct Full5CombineIO {
     bool uses_sentinel_reduce() const {
         return comb::sentinel_reduce_eligible(run, workers);
     }
-    bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count) const {
+    struct PendingSentinel {
+        uint32_t token = kNone;
+        uint32_t count = 0u;
+        uint32_t ids[6]{};
+        bool hit = false;
+        bool active = false;
+    };
+    PendingSentinel sentinel_slots[2]{};
+    uint32_t sentinel_slot_idx = 0u;
+    bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count, uint8_t& probed) const {
         const uint64_t row_bytes = static_cast<uint64_t>(run.shape.hidden) * 2u;
         const uint64_t tail_word_off = row_bytes - 4u;
         const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
-        const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
-            return_bank_offset(run.shape, run.epoch) + tail_word_off;
-        for (uint32_t i = 0u; i < count; ++i) {
-            const uint32_t word = HostAtomicMemOps::load32(
-                reinterpret_cast<const uint32_t*>(ret_base + static_cast<uint64_t>(ids[i]) * row_stride));
-            if (static_cast<uint16_t>(word >> 16u) == kCombineSentinelBF16) return false;
+        if (probed < count) {
+            const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
+                return_bank_offset(run.shape, run.epoch) + tail_word_off;
+            while (probed < count) {
+                const uint32_t word = HostAtomicMemOps::load32(
+                    reinterpret_cast<const uint32_t*>(ret_base + static_cast<uint64_t>(ids[probed]) * row_stride));
+                if (static_cast<uint16_t>(word >> 16u) == kCombineSentinelBF16) return false;
+                ++probed;
+            }
         }
-        if (run.shape.num_shared_experts > 0u) {
+        if (run.shape.num_shared_experts > 0u && probed == count) {
             const uint64_t sh_base = run.workspace_base + run.regions.shared_out.offset +
                 shared_out_bank_offset(run.shape, run.epoch) + tail_word_off;
             const uint32_t word = HostAtomicMemOps::load32(
                 reinterpret_cast<const uint32_t*>(sh_base + static_cast<uint64_t>(t) * row_stride));
             if (static_cast<uint16_t>(word >> 16u) == kCombineSentinelBF16) return false;
+            ++probed;
         }
         return true;
     }
-    bool reduce_sentinel_try(uint32_t t, const uint32_t* ids, uint32_t count) {
+    uint32_t reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t count) {
+        const uint32_t out = sentinel_slot_idx++ & 1u;
         const uint64_t row_bytes = static_cast<uint64_t>(run.shape.hidden) * 2u;
         const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
         const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
             return_bank_offset(run.shape, run.epoch);
-        for (uint32_t i = 0u; i < count; ++i) {
+        bool hit = true;
+        for (uint32_t i = 0u; i < count && hit; ++i) {
             const uint64_t row_addr = ret_base + static_cast<uint64_t>(ids[i]) * row_stride;
-            for (uint64_t off = 0u; off < row_bytes; off += 4u) {
-                const uint32_t word = HostAtomicMemOps::load32(reinterpret_cast<const uint32_t*>(row_addr + off));
-                if (static_cast<uint16_t>(word) == kCombineSentinelBF16 ||
-                    static_cast<uint16_t>(word >> 16u) == kCombineSentinelBF16) return false;
+            for (uint64_t off = 0u; off < row_bytes && hit; off += kCombineReturnRowAlignBytes) {
+                const uint64_t begin = off + 256u < row_bytes ? off + 256u : off;
+                const uint64_t end = std::min(off + kCombineReturnRowAlignBytes, row_bytes);
+                for (uint64_t p = begin; p < end; p += 4u) {
+                    const uint32_t word = HostAtomicMemOps::load32(reinterpret_cast<const uint32_t*>(row_addr + p));
+                    if (static_cast<uint16_t>(word) == kCombineSentinelBF16 ||
+                        static_cast<uint16_t>(word >> 16u) == kCombineSentinelBF16) { hit = false; break; }
+                }
             }
         }
-        if (run.shape.num_shared_experts > 0u) {
+        if (run.shape.num_shared_experts > 0u && hit) {
             const uint64_t sh_addr = run.workspace_base + run.regions.shared_out.offset +
                 shared_out_bank_offset(run.shape, run.epoch) + static_cast<uint64_t>(t) * row_stride;
-            for (uint64_t off = 0u; off < row_bytes; off += 4u) {
-                const uint32_t word = HostAtomicMemOps::load32(reinterpret_cast<const uint32_t*>(sh_addr + off));
-                if (static_cast<uint16_t>(word) == kCombineSentinelBF16 ||
-                    static_cast<uint16_t>(word >> 16u) == kCombineSentinelBF16) return false;
+            for (uint64_t off = 0u; off < row_bytes && hit; off += kCombineReturnRowAlignBytes) {
+                const uint64_t begin = off + 256u < row_bytes ? off + 256u : off;
+                const uint64_t end = std::min(off + kCombineReturnRowAlignBytes, row_bytes);
+                for (uint64_t p = begin; p < end; p += 4u) {
+                    const uint32_t word = HostAtomicMemOps::load32(reinterpret_cast<const uint32_t*>(sh_addr + p));
+                    if (static_cast<uint16_t>(word) == kCombineSentinelBF16 ||
+                        static_cast<uint16_t>(word >> 16u) == kCombineSentinelBF16) { hit = false; break; }
+                }
             }
         }
-        return reduce(t, ids, count);
+        auto& slot = sentinel_slots[out];
+        slot.token = t;
+        slot.count = count;
+        for (uint32_t i = 0u; i < count; ++i) slot.ids[i] = ids[i];
+        slot.hit = hit;
+        slot.active = true;
+        return out;
+    }
+    bool reduce_sentinel_commit(uint32_t t, uint32_t out) {
+        if (out >= 2u || !sentinel_slots[out].active || sentinel_slots[out].token != t) return false;
+        const auto slot = sentinel_slots[out];
+        sentinel_slots[out].active = false;
+        if (!slot.hit) return false;
+        return reduce(t, slot.ids, slot.count);
     }
     void reset_inactive_bank(uint32_t reduce_id, uint32_t num_reducers) {
         if (!num_reducers || reduce_id >= num_reducers) return;
-        constexpr uint64_t kSectorBytes = 128u;
-        constexpr uint64_t kTailOffset = kSectorBytes - 32u;
+        constexpr uint64_t kChunkBytes = kCombineReturnRowAlignBytes;
+        constexpr uint64_t kTailOffset = kChunkBytes - 32u;
         const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
-        const uint64_t chunks_per_row = row_stride / kSectorBytes;
+        const uint64_t chunks_per_row = row_stride / kChunkBytes;
         const uint64_t total_ret_rows = static_cast<uint64_t>(run.shape.num_topk) * run.shape.num_max_tokens_per_rank;
         const uint64_t ret_per = (total_ret_rows + num_reducers - 1u) / num_reducers;
         const uint64_t ret_begin = static_cast<uint64_t>(reduce_id) * ret_per;
@@ -715,7 +751,7 @@ struct Full5CombineIO {
             return_bank_offset(run.shape, run.epoch, true);
         for (uint64_t r = ret_begin; r < ret_end; ++r) {
             for (uint64_t c = 0u; c < chunks_per_row; ++c) {
-                std::memset(reinterpret_cast<void*>(ret_base + r * row_stride + c * kSectorBytes + kTailOffset), 0xff, 32u);
+                std::memset(reinterpret_cast<void*>(ret_base + r * row_stride + c * kChunkBytes + kTailOffset), 0xff, 32u);
             }
         }
         if (run.shape.num_shared_experts > 0u && run.regions.shared_out.bytes > 0u) {
@@ -727,7 +763,7 @@ struct Full5CombineIO {
                 shared_out_bank_offset(run.shape, run.epoch, true);
             for (uint64_t r = sh_begin; r < sh_end; ++r) {
                 for (uint64_t c = 0u; c < chunks_per_row; ++c) {
-                    std::memset(reinterpret_cast<void*>(sh_base + r * row_stride + c * kSectorBytes + kTailOffset), 0xff, 32u);
+                    std::memset(reinterpret_cast<void*>(sh_base + r * row_stride + c * kChunkBytes + kTailOffset), 0xff, 32u);
                 }
             }
         }

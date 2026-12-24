@@ -21,7 +21,9 @@ namespace deep_gemm::megamoe_pooled::combine {
 #endif
 #endif
 inline constexpr uint32_t kSentinelPendingWindow = 64u;
-inline constexpr uint64_t kSentinelQuietBackoffCycles = 256u;
+inline constexpr uint32_t kSentinelBatchLimit = 8u;
+inline constexpr uint32_t kSentinelMetaChunk = 1024u;
+inline constexpr uint64_t kSentinelQuietBackoffCycles = 1024u;
 inline constexpr uint32_t kWqeBatch = 64u;
 inline constexpr uint32_t kQueueBytes = kWqeBatch * 64u;
 inline constexpr uint32_t kCopyOffset = 2u * kQueueBytes;
@@ -137,6 +139,30 @@ __aicore__ inline ReduceRange reduce_range(uint32_t id, uint32_t n, uint32_t num
     const uint32_t q = rem / collab, r = rem % collab;
     const uint32_t begin = split + c_id * q + (c_id < r ? c_id : r);
     return {begin, begin + q + (c_id < r ? 1u : 0u), 1u};
+}
+
+// Stage 15C sentinel token assignment:
+// - Interleave tokens across reducers so early/late arriving tokens balance
+//   uniformly across every reducer core (eliminating the 70.6 us R0..R23 skew).
+// - When dedicated reducers >= 16 (e.g. 24-AIV 8+16, 32-AIV 8+24), give 100%
+//   of tokens to dedicated reducers R0..R(g.reduce-1) so late-entering S1..S7
+//   never own tail tokens and never sit on the critical path.
+__aicore__ inline ReduceRange sentinel_reduce_range(uint32_t id, uint32_t n, uint32_t num_tokens) {
+    if (!num_tokens) return {0u, 0u, 1u};
+    if (n <= 1u) return {0u, num_tokens, 1u};
+    if (id == 0u) return {num_tokens, num_tokens, 1u};
+    const auto g = groups(n);
+    if (!g.send || !g.reduce) return {num_tokens, num_tokens, 1u};
+    if (g.reduce >= 16u) {
+        if (id < g.send) return {num_tokens, num_tokens, 1u};
+        const uint32_t slot = id - g.send;
+        return slot < num_tokens ? ReduceRange{slot, num_tokens, g.reduce}
+                                 : ReduceRange{num_tokens, num_tokens, 1u};
+    }
+    const uint32_t slot = reduce_slot(id, n);
+    const uint32_t total = reduce_workers(n);
+    return slot < num_tokens ? ReduceRange{slot, num_tokens, total}
+                             : ReduceRange{num_tokens, num_tokens, 1u};
 }
 
 struct Segment { uint32_t begin, end; };

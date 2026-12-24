@@ -847,19 +847,22 @@ struct Engine {
     uint32_t prefetch_stage = 0;
     TokenPlan prefetched_plan{};
 
-    // Stage 15B: Dual-bank 512B-start 2B in-place sentinel streaming Reduce state.
+    // Stage 15B/15C: Dual-bank 512B-tail 2B in-place sentinel streaming Reduce state.
     struct SentinelItem {
         uint32_t token;
         uint32_t count;
         uint32_t ids[6];
+        uint8_t probed;
     };
     SentinelItem sentinel_pending[kSentinelPendingWindow]{};
     uint64_t sentinel_pending_mask = 0u;
     uint32_t sentinel_cursor = 0u;
     uint32_t sentinel_remaining = 0u;
+    uint32_t sentinel_scan_cursor = 0u;
     uint32_t sentinel_stage = 0u;
     uint32_t sentinel_streak = 0u;
     bool sentinel_initialized = false;
+    bool sentinel_any_launched = false;
 
     template <class IdPtr>
     __aicore__ bool resolve_token(uint32_t token, IdPtr ids, uint32_t& count) {
@@ -1006,24 +1009,97 @@ struct Engine {
         return true;
     }
 
-    __aicore__ void run_sentinel_batch(const SentinelItem* items, const uint32_t* pending_idx,
-                                       uint32_t count, bool from_pending) {
+    __aicore__ bool fill_sentinel_pending_batch() {
+        if (sentinel_cursor >= tokens.end || ~sentinel_pending_mask == 0ull) return true;
+        if (sentinel_any_launched) {
+            io.finish_reduce();
+            sentinel_stage = 0u;
+            sentinel_any_launched = false;
+        }
+        const auto& shape = io.run.shape;
+        while (sentinel_cursor < tokens.end && ~sentinel_pending_mask != 0ull) {
+            if (io.local_stopped(true)) return false;
+            const uint32_t chunk_begin = sentinel_cursor;
+            const uint32_t avail = tokens.end - chunk_begin;
+            const uint32_t chunk_len = avail < kSentinelMetaChunk ? avail : kSentinelMetaChunk;
+            const uint32_t chunk_end = chunk_begin + chunk_len;
+            io.prepare_token_meta(chunk_begin, chunk_len);
+            bool ok = true;
+            while (sentinel_cursor < chunk_end && ~sentinel_pending_mask != 0ull) {
+                const uint32_t local_i = sentinel_cursor - chunk_begin;
+                const uint32_t mask = io.expect_cached(local_i);
+                if (shape.num_topk < 32u && mask >> shape.num_topk) {
+                    fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kReturnSlot, sentinel_cursor, 0, mask);
+                    ok = false;
+                    break;
+                }
+                SentinelItem item{};
+                item.token = sentinel_cursor;
+                item.probed = 0u;
+                uint32_t cnt = 0u;
+                for (uint32_t k = 0u; k < shape.num_topk; ++k) {
+                    if (!(mask & (uint32_t{1} << k))) continue;
+                    const uint32_t u = io.mapping_cached(local_i, k);
+                    if (u >= uint64_t{shape.num_topk} * shape.num_max_tokens_per_rank) {
+                        fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kReturnSlot, sentinel_cursor, 0, u);
+                        ok = false;
+                        break;
+                    }
+                    item.ids[cnt++] = u;
+                }
+                if (!ok) break;
+                item.count = cnt;
+                defer_sentinel_item(item);
+                sentinel_cursor += tokens.stride;
+            }
+            io.finish_token_meta();
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    __aicore__ void run_sentinel_batch(const uint32_t* pending_idx, uint32_t count) {
         if (!count) return;
-        io.prefetch(sentinel_stage, items[0].token, items[0].ids, items[0].count);
+        sentinel_any_launched = true;
+        const auto& first = sentinel_pending[pending_idx[0]];
+        io.prefetch(sentinel_stage, first.token, first.ids, first.count);
+        bool has_prev = false;
+        uint32_t prev_out = 0u;
+        uint32_t prev_idx = 0u;
         for (uint32_t i = 0u; i < count; ++i) {
+            const uint32_t cur_idx = pending_idx[i];
+            const auto& cur = sentinel_pending[cur_idx];
             const uint32_t cur_stage = sentinel_stage;
             if (i + 1u < count) {
-                io.prefetch(cur_stage ^ 1u, items[i + 1u].token, items[i + 1u].ids, items[i + 1u].count);
+                const auto& next = sentinel_pending[pending_idx[i + 1u]];
+                io.prefetch(cur_stage ^ 1u, next.token, next.ids, next.count);
             }
-            const bool hit = io.reduce_sentinel_try(items[i].token, items[i].ids, items[i].count);
+            const uint32_t out = io.reduce_sentinel_launch(cur.token, cur.ids, cur.count);
             sentinel_stage = cur_stage ^ 1u;
+            if (has_prev) {
+                const auto& prev = sentinel_pending[prev_idx];
+                const bool hit = io.reduce_sentinel_commit(prev.token, prev_out);
+                if (hit) {
+                    sentinel_pending_mask &= ~(uint64_t{1} << prev_idx);
+                    --sentinel_remaining;
+                    ++sentinel_streak;
+                } else {
+                    sentinel_streak = 0u;
+                }
+            }
+            prev_out = out;
+            prev_idx = cur_idx;
+            has_prev = (out != kNone);
+        }
+        if (has_prev) {
+            const auto& prev = sentinel_pending[prev_idx];
+            const bool hit = io.reduce_sentinel_commit(prev.token, prev_out);
             if (hit) {
-                if (from_pending) sentinel_pending_mask &= ~(uint64_t{1} << pending_idx[i]);
+                sentinel_pending_mask &= ~(uint64_t{1} << prev_idx);
                 --sentinel_remaining;
                 ++sentinel_streak;
             } else {
                 sentinel_streak = 0u;
-                if (!from_pending) defer_sentinel_item(items[i]);
             }
         }
     }
@@ -1038,11 +1114,22 @@ struct Engine {
             io.acquire_barrier();
             if (workers > 1u && worker_stopped(StopSite::reduce)) return;
             if (!sentinel_initialized) {
+                tokens = sentinel_reduce_range(id, workers, run.shape.num_tokens);
+                next_token = tokens.begin;
                 sentinel_cursor = tokens.begin;
                 sentinel_remaining = tokens.count();
                 sentinel_pending_mask = 0u;
+                sentinel_scan_cursor = 0u;
                 sentinel_stage = 0u;
                 sentinel_streak = 0u;
+                sentinel_any_launched = false;
+                // Stage 15C: Reset the completely cold inactive bank right at
+                // epoch entry on dedicated reducers R0..R(g.reduce-1) only,
+                // hiding the 512B-tail MTE3 clear inside the early send window
+                // (0 us on critical path; S1..S7 never reset).
+                if (id >= g.send) {
+                    io.reset_inactive_bank(id - g.send, g.reduce);
+                }
                 sentinel_initialized = true;
             }
             reduce_ready = true;
@@ -1050,69 +1137,40 @@ struct Engine {
 
         if (sentinel_remaining > 0u) {
             if (io.local_stopped(true)) return;
-            // Fast path: when pending queue is empty (e.g. post-G_end 5-pool where
-            // 85-95% of tokens have already landed), check the head token once and
-            // stream a full 2-stage speculative batch directly.
-            if (sentinel_pending_mask == 0u && sentinel_cursor < tokens.end) {
-                SentinelItem first{};
-                first.token = sentinel_cursor;
-                if (!resolve_token(first.token, first.ids, first.count)) return;
-                sentinel_cursor += tokens.stride;
-                if (io.probe_token_coarse(first.token, first.ids, first.count)) {
-                    SentinelItem batch[kReduceTokensPerStep];
-                    batch[0] = first;
-                    uint32_t n = 1u;
-                    while (n < kReduceTokensPerStep && sentinel_cursor < tokens.end) {
-                        SentinelItem item{};
-                        item.token = sentinel_cursor;
-                        if (!resolve_token(item.token, item.ids, item.count)) return;
-                        sentinel_cursor += tokens.stride;
-                        batch[n++] = item;
-                    }
-                    run_sentinel_batch(batch, nullptr, n, false);
-                } else {
-                    defer_sentinel_item(first);
-                    sentinel_streak = 0u;
+            if (!fill_sentinel_pending_batch()) return;
+            uint32_t ready_idx[kSentinelBatchLimit];
+            uint32_t n = 0u;
+            const bool speculative = sentinel_streak >= kSentinelBatchLimit;
+            // Round-robin scan starting at sentinel_scan_cursor.
+            const uint32_t shift = sentinel_scan_cursor & 63u;
+            uint64_t rot = shift ? ((sentinel_pending_mask >> shift) | (sentinel_pending_mask << (64u - shift)))
+                                 : sentinel_pending_mask;
+            uint32_t last_idx = sentinel_scan_cursor;
+            while (rot && n < kSentinelBatchLimit) {
+                const uint32_t bit = first_set_bit(rot);
+                rot &= ~(uint64_t{1} << bit);
+                const uint32_t idx = (bit + shift) & 63u;
+                last_idx = idx;
+                auto& item = sentinel_pending[idx];
+                if (speculative || io.probe_token_coarse(item.token, item.ids, item.count, item.probed)) {
+                    ready_idx[n++] = idx;
                 }
+            }
+            sentinel_scan_cursor = (last_idx + 1u) & 63u;
+            if (n > 0u) {
+                run_sentinel_batch(ready_idx, n);
             } else {
-                // Fill pending window (up to 64 tokens; for BS=1024/32 AIVs, all 32
-                // owned tokens fit in one shot with zero repeated ReturnMap reads).
-                while (sentinel_cursor < tokens.end && ~sentinel_pending_mask != 0ull) {
-                    if (io.local_stopped(true)) return;
-                    SentinelItem item{};
-                    item.token = sentinel_cursor;
-                    if (!resolve_token(item.token, item.ids, item.count)) return;
-                    sentinel_cursor += tokens.stride;
-                    defer_sentinel_item(item);
-                }
-                SentinelItem ready_items[kReduceTokensPerStep];
-                uint32_t ready_idx[kReduceTokensPerStep];
-                uint32_t n = 0u;
-                uint64_t scan = sentinel_pending_mask;
-                while (scan && n < kReduceTokensPerStep) {
-                    const uint32_t idx = first_set_bit(scan);
-                    scan &= ~(uint64_t{1} << idx);
-                    const auto& item = sentinel_pending[idx];
-                    if (io.probe_token_coarse(item.token, item.ids, item.count)) {
-                        ready_items[n] = item;
-                        ready_idx[n] = idx;
-                        ++n;
-                    }
-                }
-                if (n > 0u) {
-                    run_sentinel_batch(ready_items, ready_idx, n, true);
-                } else {
-                    io.sentinel_backoff();
-                    return;
-                }
+                io.sentinel_backoff();
+                return;
             }
         }
 
         if (sentinel_remaining == 0u) {
             prefetch_primed = false;
             io.finish_reduce();
+            sentinel_stage = 0u;
+            sentinel_any_launched = false;
             if (worker_stopped(StopSite::reduce)) return;
-            io.reset_inactive_bank(reduce_id, reduce_workers(workers));
             io.private_store(p.reduce_done + reduce_id, io.run.epoch);
             reduced = true;
             if (id > 0u && id < g.send && ready_posted && !notified) {

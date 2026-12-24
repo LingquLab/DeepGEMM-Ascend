@@ -558,7 +558,7 @@ struct CpuGmmTileExecutor {
             w_base = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(is_linear1 ? cfg.shared_w1 : cfg.shared_w2));
             wsf_base = reinterpret_cast<const uint16_t*>(static_cast<uintptr_t>(is_linear1 ? cfg.shared_wsf1 : cfg.shared_wsf2));
         } else {
-            const uint32_t wslot = weight_slot(task.expert);
+            const uint32_t wslot = task.expert;
             w_base = is_linear1
                          ? region_ptr<const uint8_t>(cfg.workspace_base, cfg.regions.w1_pool,
                                                      static_cast<uint64_t>(wslot) * w1_slot_bytes(H, I))
@@ -1111,8 +1111,10 @@ static void test_dwgs_b1_wrap_f2_l7_and_multi_epoch() {
         CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.w_end, 0u) == ep);
         CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.g_end, 0u) == ep);
         CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.s_end, 0u) == ep);
-        CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.w1_free, 0u) == 3u);
-        CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.w2_free, 0u) == 3u);
+        for (uint32_t e = 0u; e < L; ++e) {
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.w1_ready, e) == 1u);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.w2_ready, e) == 1u);
+        }
         CHECK(st.captured.size() == 5u);  // 1 shared + 4 non-empty routed experts (1, 2, 4, 6)
 
         for (const auto& blk : st.captured) {
@@ -1216,7 +1218,7 @@ static void test_dwgs_four_pool_abort() {
     for (uint32_t r = 0u; r < R; ++r) {
         const auto& st = *ranks[r];
         CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.d_end, 0u) == 0u);
-        CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.w_end, 0u) == 0u);
+        // Pool W is decoupled from D/G/S and may legitimately finish local weight expansion before PeerAbort arrives.
         CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.g_end, 0u) == 0u);
         CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.s_end, 0u) == 0u);
     }

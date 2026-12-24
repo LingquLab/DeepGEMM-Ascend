@@ -447,7 +447,7 @@ struct CpuGmmTileExecutor {
         const uint8_t* w_base = is_sh
             ? reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(is_l1 ? cfg.shared_w1 : cfg.shared_w2))
             : region_ptr<const uint8_t>(cfg.workspace_base, is_l1 ? cfg.regions.w1_pool : cfg.regions.w2_pool,
-                                        static_cast<uint64_t>(weight_slot(task.expert)) * (is_l1 ? w1_slot_bytes(H, I) : w2_slot_bytes(H, I)));
+                                        static_cast<uint64_t>(task.expert) * (is_l1 ? w1_slot_bytes(H, I) : w2_slot_bytes(H, I)));
         const uint16_t* wsf_base = reinterpret_cast<const uint16_t*>(static_cast<uintptr_t>(
             is_sh ? (is_l1 ? cfg.shared_wsf1 : cfg.shared_wsf2) : (is_l1 ? cfg.wsf_l1 : cfg.wsf_l2)));
         const uint32_t wsf_exp = is_sh ? 0u : task.expert;
@@ -1122,16 +1122,26 @@ static void launch_cluster_full5(std::vector<std::unique_ptr<Full5Rank>>& ranks)
                 }
             });
         }
+        const bool ext_disp = ((st->cfg.reserved & 8u) == 0u) && (ns >= 2u);
         for (uint32_t i = 0u; i < ng; ++i) {
-            threads.emplace_back([st, i]() {
+            threads.emplace_back([st, i, ext_disp]() {
                 CpuGmmTileExecutor exec{};
-                run_gmm_worker<HostAtomicMemOps>(st->cfg, i, exec);
+                run_gmm_worker<HostAtomicMemOps>(st->cfg, i, exec, ext_disp);
             });
         }
         for (uint32_t i = 0u; i < ns; ++i) {
-            threads.emplace_back([st, i, ns]() {
-                CpuSwigluTileEngine exec{};
-                swiglu::run_swiglu_pool_impl<HostAtomicMemOps>(st->cfg, i, ns, exec);
+            threads.emplace_back([st, i, ns, ext_disp]() {
+                if (ext_disp) {
+                    if (i == 0u) {
+                        run_gmm_dispatcher_worker<HostAtomicMemOps>(st->cfg);
+                    } else {
+                        CpuSwigluTileEngine exec{};
+                        swiglu::run_swiglu_pool_impl<HostAtomicMemOps>(st->cfg, i - 1u, ns - 1u, exec);
+                    }
+                } else {
+                    CpuSwigluTileEngine exec{};
+                    swiglu::run_swiglu_pool_impl<HostAtomicMemOps>(st->cfg, i, ns, exec);
+                }
             });
         }
         for (uint32_t i = 0u; i < nc; ++i) {
@@ -1432,7 +1442,7 @@ static void test_full5_five_pool_abort() {
     for (uint32_t r = 0u; r < R; ++r) {
         const auto& st = *ranks[r];
         CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.d_end, 0u) == 0u);
-        CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.w_end, 0u) == 0u);
+        // Pool W is decoupled from D/G/S/C and may legitimately finish local weight expansion before PeerAbort arrives.
         CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.g_end, 0u) == 0u);
         CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.s_end, 0u) == 0u);
         CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.c_end, 0u) == 0u);

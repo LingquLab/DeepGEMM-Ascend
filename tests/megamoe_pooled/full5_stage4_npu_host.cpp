@@ -536,8 +536,10 @@ static void run_functional_tests(aclrtFuncHandle fn_full5, aclrtStream stream) {
         CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.g_end, 0u) == 19u);
         CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.c_end, 0u) == 19u);
         CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.block_free, 0u) == 4u);
-        CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.w1_free, 0u) == 3u);
-        CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.w2_free, 0u) == 3u);
+        for (uint32_t e = 0u; e < L; ++e) {
+            CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.w1_ready, e) == 1u);
+            CHECK(*signal_ptr(ctx.host_cfg.workspace_base, ctx.host_cfg.regions.w2_ready, e) == 1u);
+        }
 
         const auto* y = reinterpret_cast<const float*>(ctx.h_output_y.data());
         const auto* rw = reinterpret_cast<const float*>(ctx.h_rms_weight.data());

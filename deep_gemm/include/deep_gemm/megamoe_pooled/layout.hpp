@@ -476,11 +476,12 @@ __aicore__ inline bool build_region_table(
     if (!detail::alloc_region(cursor, tmp, H, 1u, AddressSpace::kLocalGm, rt.x1)) return false;
     if (!detail::alloc_region(cursor, tmp, (H / kMxSfDivisor) * sizeof(int16_t), sizeof(int16_t), AddressSpace::kLocalGm, rt.sf1)) return false;
 
+    const uint64_t w_slots = L > 0u ? L : 1u;
     uint64_t w1_per_slot = 0u, w2_per_slot = 0u;
     if (!checked_mul_u64(2u * I, H, w1_per_slot)) return false;
     if (!checked_mul_u64(I, H, w2_per_slot)) return false;
-    if (!detail::alloc_region(cursor, kWeightPoolSlots, w1_per_slot, 1u, AddressSpace::kLocalGm, rt.w1_pool)) return false;
-    if (!detail::alloc_region(cursor, kWeightPoolSlots, w2_per_slot, 1u, AddressSpace::kLocalGm, rt.w2_pool)) return false;
+    if (!detail::alloc_region(cursor, w_slots, w1_per_slot, 1u, AddressSpace::kLocalGm, rt.w1_pool)) return false;
+    if (!detail::alloc_region(cursor, w_slots, w2_per_slot, 1u, AddressSpace::kLocalGm, rt.w2_pool)) return false;
 
     uint64_t b_amax = 0u, gu_tile_bytes = 0u;
     if (!checked_mul_u64(B, Amax, b_amax)) return false;
@@ -527,11 +528,11 @@ __aicore__ inline bool build_region_table(
     if (!detail::alloc_region(cursor, B, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.g_done)) return false;
     if (!detail::alloc_region(cursor, B, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.block_free)) return false;
 
-    // A2 only weight pool signals (3+3 ready + 3+3 free = 12 slots)
-    if (!detail::alloc_region(cursor, kWeightPoolSlots, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.w1_ready)) return false;
-    if (!detail::alloc_region(cursor, kWeightPoolSlots, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.w2_ready)) return false;
-    if (!detail::alloc_region(cursor, kWeightPoolSlots, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.w1_free)) return false;
-    if (!detail::alloc_region(cursor, kWeightPoolSlots, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.w2_free)) return false;
+    // Full-L dedicated weight pool signals (1:1 with local routed experts [0, L), zero WFree coupling)
+    if (!detail::alloc_region(cursor, w_slots, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.w1_ready)) return false;
+    if (!detail::alloc_region(cursor, w_slots, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.w2_ready)) return false;
+    if (!detail::alloc_region(cursor, w_slots, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.w1_free)) return false;
+    if (!detail::alloc_region(cursor, w_slots, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.w2_free)) return false;
 
     if (!detail::alloc_region(cursor, 1u, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.route_ready)) return false;
     if (!detail::alloc_region(cursor, 1u, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kLocalGm, rt.d_end)) return false;

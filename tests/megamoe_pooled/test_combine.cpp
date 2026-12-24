@@ -252,7 +252,7 @@ struct IO {
     bool uses_aggregated_ready() const { return aggregate_ready; }
     bool uses_aggregated_stop() const { return aggregate_stop; }
     bool enable_sentinel = false;
-    uint32_t sentinel_coarse_probes = 0, sentinel_tries = 0, sentinel_stage_idx = 0, sentinel_misses = 0, sentinel_resets = 0;
+    uint32_t sentinel_coarse_probes = 0, sentinel_tries = 0, sentinel_stage_idx = 0, sentinel_misses = 0, sentinel_resets = 0, sentinel_pre_arrival_backoffs = 0;
     struct PendingSentinel {
         uint32_t token = kNone;
         uint32_t count = 0;
@@ -274,6 +274,7 @@ struct IO {
     bool reduce_sentinel_commit(uint32_t t, uint32_t out);
     void reset_inactive_bank(uint32_t reduce_id, uint32_t num_reducers);
     void sentinel_backoff() {}
+    void sentinel_pre_arrival_backoff() { ++sentinel_pre_arrival_backoffs; }
     void sentinel_startup_backoff() {}
     bool is_mte_peer(uint32_t peer) const;
     void flush_ready() { ++ready_flushes; }
@@ -2728,16 +2729,21 @@ static void test_stage15b_sentinel_reduce() {
             world.finish();
             world.verify();
             for (const auto& r : world.ranks) {
-                uint32_t s_out = 0u, r_out = 0u, s_probes = 0u;
+                uint32_t s_out = 0u, r_out = 0u, s_probes = 0u, r_pre_backoffs = 0u;
                 for (uint32_t w = 1u; w < 8u; ++w) {
                     s_out += r->adapters[w]->outputs;
                     s_probes += r->adapters[w]->sentinel_coarse_probes;
                 }
-                for (uint32_t w = 8u; w < 32u; ++w) r_out += r->adapters[w]->outputs;
+                for (uint32_t w = 8u; w < 32u; ++w) {
+                    r_out += r->adapters[w]->outputs;
+                    r_pre_backoffs += r->adapters[w]->sentinel_pre_arrival_backoffs;
+                }
                 if (r->run.shape.num_tokens > 0u) {
                     REQUIRE(s_out + r_out == r->run.shape.num_tokens && r_out > 0u);
                     // S workers always stream 0-probe after C_NotifyReady.
                     REQUIRE(s_probes == 0u);
+                    // R workers use coarse pre-arrival anchor backoff before first token hits.
+                    REQUIRE(r_pre_backoffs > 0u);
                 } else {
                     REQUIRE(s_out == 0u && r_out == 0u);
                 }

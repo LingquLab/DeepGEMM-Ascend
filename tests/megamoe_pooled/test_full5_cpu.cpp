@@ -796,6 +796,7 @@ struct Full5CombineIO {
         HostAtomicMemOps::barrier_ddr();
     }
     void sentinel_backoff() const { HostAtomicMemOps::backoff(64u); }
+    void sentinel_pre_arrival_backoff() const { HostAtomicMemOps::backoff(256u); }
     void sentinel_startup_backoff() const {}
     bool mte_idle() const { return true; }
     bool poll_all_ready_fast(bool& ready_out) const { ready_out = false; return false; }

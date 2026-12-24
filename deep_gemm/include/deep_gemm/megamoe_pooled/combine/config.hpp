@@ -36,8 +36,9 @@ inline constexpr uint32_t kSentinelPendingWindow = 64u;
 inline constexpr uint32_t kSentinelBatchLimit = 8u;
 inline constexpr uint32_t kSentinelMetaChunk = 1024u;
 // ~1.0 us quiet poll interval (asc_get_system_cycle is 1.0 GHz on Ascend 950DT;
-// pre-G_end uses 2x = ~2.0 us).
+// pre-arrival uses ~10 us with anchor-only SIMT probe to keep G_end untouched).
 inline constexpr uint64_t kSentinelQuietBackoffCycles = 1000u;
+inline constexpr uint64_t kSentinelPreArrivalBackoffCycles = 10000u;
 inline constexpr uint64_t kSentinelStartupBackoffCycles = 18000u;
 inline constexpr uint32_t kWqeBatch = 64u;
 inline constexpr uint32_t kQueueBytes = kWqeBatch * 64u;
@@ -75,9 +76,13 @@ static_assert(kPlanCacheOffset % alignof(SentinelItem) == 0u);
 inline constexpr uint32_t kSentinelMetaOffset =
     kPlanCacheOffset + kSentinelPendingWindow * sizeof(SentinelItem);
 inline constexpr uint32_t kSentinelMetaBytes = kScratchBytes - kSentinelMetaOffset;
-inline constexpr uint32_t kSentinelDynChunkTokens = 16u;
-inline constexpr uint32_t kSentinelDynTailTokens = 8u;
+inline constexpr uint32_t kSentinelDynEarlyChunkTokens = 16u;
+inline constexpr uint32_t kSentinelDynMaxTailChunk = 32u;
+inline constexpr uint32_t kSentinelDynMinTailChunk = 8u;
+inline constexpr uint32_t kSentinelDynFineTailTokens = 4u;
+inline constexpr uint32_t kSentinelDynFineThreshold = 128u;
 inline constexpr uint32_t kSentinelDynTailThreshold = 256u;
+inline constexpr uint32_t kSentinelDynTailRefillWatermark = 8u;
 static_assert(kSentinelMetaOffset % 32u == 0u);
 static_assert(kSentinelMetaBytes >= 1920u);
 

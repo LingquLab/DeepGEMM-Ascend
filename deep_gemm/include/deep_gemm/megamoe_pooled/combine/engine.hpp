@@ -827,7 +827,8 @@ struct Engine {
                 const bool dyn_5pool = collab_5pool && workers > 1u && g.reduce >= 16u;
                 const bool skip_collab_reduce = dyn_5pool
                     ? (io.run.shape.num_tokens == 0u ||
-                       io.private_load_relaxed(p.all_rank_ready) >= io.run.shape.num_tokens)
+                       (!sentinel_pending_mask &&
+                        io.private_load_relaxed(p.all_rank_ready) >= io.run.shape.num_tokens))
                     : (sentinel_reduce_range(id, workers, io.run.shape.num_tokens, collab_5pool,
                                              io.run.flags).count() == 0u);
                 if (id > 0u && skip_collab_reduce && !reduced) {
@@ -930,6 +931,7 @@ struct Engine {
     bool sentinel_rotated = false;
     bool sentinel_dynamic = false;
     bool sentinel_dyn_exhausted = false;
+    bool sentinel_ever_hit = false;
 
     template <class IdPtr>
     __aicore__ bool resolve_token(uint32_t token, IdPtr ids, uint32_t& count) {
@@ -1193,10 +1195,15 @@ struct Engine {
         return true;
     }
 
-    // Stage 15U: Guided self-scheduling dynamic chunk claim into disjoint UB
-    // [kSentinelMetaOffset, kScratchBytes) -> ZERO io.finish_reduce() flush,
-    // ZERO GM stack spills, ZERO static head_start magic constants!
-    __aicore__ bool claim_sentinel_dynamic_chunk(uint32_t max_pending_after) {
+    // Stage 15U/15V: Adaptive guided self-scheduling dynamic chunk claim into
+    // disjoint UB [kSentinelMetaOffset, kScratchBytes) -> ZERO io.finish_reduce()
+    // flush, ZERO GM stack spills, ZERO static head_start magic constants.
+    // - Pre-data_done R (tail_stream == false): 16 -> 8 -> 4 tok chunks (<=24 pending,
+    //   fits 1-warp SIMT probe without hoarding).
+    // - tail_wait S / post-data_done S & R (tail_stream == true): adaptive single-shot
+    //   fair share ceil(rem / active_reducers) clamped to [8, 32], shrinking to 4 tok
+    //   in the final <=128-token tail so each worker runs ~1 long unbroken pipeline.
+    __aicore__ bool claim_sentinel_dynamic_chunk(bool tail_stream, uint32_t max_pending_after) {
         if (sentinel_dyn_exhausted) return true;
         const uint32_t T = io.run.shape.num_tokens;
         if (sentinel_pending_count >= max_pending_after) return true;
@@ -1206,9 +1213,25 @@ struct Engine {
             return true;
         }
         const uint32_t rem_est = T - cur_est;
-        uint32_t req = (rem_est > kSentinelDynTailThreshold) ? kSentinelDynChunkTokens : kSentinelDynTailTokens;
+        uint32_t req = kSentinelDynEarlyChunkTokens;
+        if (!tail_stream) {
+            if (rem_est <= kSentinelDynFineThreshold) req = kSentinelDynFineTailTokens;
+            else if (rem_est <= kSentinelDynTailThreshold) req = kSentinelDynMinTailChunk;
+        } else {
+            if (rem_est <= kSentinelDynFineThreshold) {
+                req = kSentinelDynFineTailTokens;
+            } else {
+                const uint32_t active = g.reduce + (g.send > 1u ? g.send - 1u : 0u);
+                // Pure 32-bit ceiling division (no 64-bit udiv / __multi3).
+                req = (rem_est + active - 1u) / active;
+                if (req < kSentinelDynMinTailChunk) req = kSentinelDynMinTailChunk;
+                if (req > kSentinelDynMaxTailChunk) req = kSentinelDynMaxTailChunk;
+            }
+        }
+        const uint32_t headroom = max_pending_after - sentinel_pending_count;
         const uint32_t free_slots = kSentinelPendingWindow - sentinel_pending_count;
-        if (req > free_slots) req = free_slots;
+        const uint32_t cap = headroom < free_slots ? headroom : free_slots;
+        if (req > cap) req = cap;
         if (!req) return true;
         const uint32_t begin = io.private_atomic_add(p.all_rank_ready, req);
         if (begin >= T) {
@@ -1260,6 +1283,7 @@ struct Engine {
         sentinel_is_5pool = w_done;
         sentinel_dynamic = w_done && workers > 1u && g.reduce >= 16u;
         sentinel_dyn_exhausted = (run.shape.num_tokens == 0u);
+        sentinel_ever_hit = false;
         sentinel_rotated = false;
         sentinel_rot_base = 0u;
         sentinel_rot_chunk = 0u;
@@ -1277,8 +1301,16 @@ struct Engine {
             if (!from_tail_wait && id >= g.send) {
                 io.reset_inactive_bank(id - g.send, g.reduce);
                 // Claim initial 16-token chunk [0..255) right at W_end so R0..R15
-                // immediately monitor earliest-arriving tokens with 1-warp SIMT probe.
-                if (!sentinel_dyn_exhausted && !claim_sentinel_dynamic_chunk(kSentinelDynChunkTokens))
+                // monitor earliest-arriving tokens with low-overhead anchor probing.
+                if (!sentinel_dyn_exhausted &&
+                    !claim_sentinel_dynamic_chunk(false, kSentinelDynEarlyChunkTokens))
+                    return false;
+            } else if (from_tail_wait && id > 0u && id < g.send) {
+                // Stage 15V: Pre-claim & pre-build S1..S(send-1)'s first adaptive
+                // dynamic chunk during staggered idle RDMA tail_wait -> ~1.4 us S_gap
+                // and a single unbroken post-C_NotifyReady 3-stage pipeline!
+                if (!sentinel_dyn_exhausted &&
+                    !claim_sentinel_dynamic_chunk(true, kSentinelDynMaxTailChunk))
                     return false;
             }
         } else {
@@ -1433,35 +1465,64 @@ struct Engine {
                 zero_probe_stream = (io.private_load_relaxed(p.data_done + s_peer) == run.epoch);
             }
             if (zero_probe_stream) {
-                // Post-data_done (both S and R): claim 16-token (tail 8-token)
-                // chunk into disjoint UB without finish_reduce() and stream with
-                // 0 probes in an unbroken 3-stage pipeline.
-                if (sentinel_pending_count == 0u && !sentinel_dyn_exhausted) {
-                    if (!claim_sentinel_dynamic_chunk(kSentinelDynChunkTokens)) return;
-                }
-                if (sentinel_pending_mask != 0ull) {
+                // Stage 15V post-data_done (both S and R): stay inside reduce_sentinel()
+                // across chunk refills (zero Engine::step() exit overhead) and refill
+                // whenever pending <= kSentinelDynTailRefillWatermark (zero head-of-line
+                // stall on 1-2 late remote tokens; disjoint UB -> zero finish_reduce()).
+                for (;;) {
+                    if (sentinel_pending_count <= kSentinelDynTailRefillWatermark && !sentinel_dyn_exhausted) {
+                        if (!claim_sentinel_dynamic_chunk(true, kSentinelPendingWindow)) return;
+                    }
+                    if (sentinel_pending_mask == 0ull) {
+                        if (sentinel_dyn_exhausted) break;
+                        if (io.local_stopped(true)) return;
+                        continue;
+                    }
                     const uint32_t shift = sentinel_scan_cursor & 63u;
                     const uint32_t hits = run_sentinel_batch(sentinel_pending_mask, shift, true, false);
-                    if (sentinel_pending_mask != 0ull) {
-                        if (hits == 0u) io.sentinel_backoff();
-                        return;
+                    if (hits > 0u) sentinel_ever_hit = true;
+                    if (sentinel_pending_mask == 0ull) {
+                        if (sentinel_dyn_exhausted) break;
+                        if (io.local_stopped(true)) return;
+                        continue;
                     }
+                    if (sentinel_pending_count <= kSentinelDynTailRefillWatermark && !sentinel_dyn_exhausted) {
+                        if (io.local_stopped(true)) return;
+                        continue;
+                    }
+                    if (hits == 0u) io.sentinel_backoff();
+                    return;
                 }
-                if (!sentinel_dyn_exhausted) return;
             } else {
                 // Pre-data_done early streaming on R: keep <=24 tokens in bits 0..31
-                // (never hoard extra chunks), probe ALL pending tokens in parallel
-                // via 1-warp SIMT vf_probe_sentinel_batch (~0.5-0.8 us vs 75 us
-                // serial asc_load_dev), and reduce all ready tokens continuously!
-                if (sentinel_pending_count <= kSentinelDynTailTokens && !sentinel_dyn_exhausted) {
-                    if (!claim_sentinel_dynamic_chunk(kSentinelDynChunkTokens + kSentinelDynTailTokens)) return;
+                // (never hoard extra chunks). Before the first arrival (W_end..first hit),
+                // probe only 1 anchor (F>=1) or 4 anchors (F==0) every ~10 us to eliminate
+                // the +2.65 us G_end polling tax; once the first token hits (or G ends),
+                // probe all pending tokens via 1-warp SIMT and stream continuously.
+                if (sentinel_pending_count <= kSentinelDynMinTailChunk && !sentinel_dyn_exhausted) {
+                    if (!claim_sentinel_dynamic_chunk(
+                            false, kSentinelDynEarlyChunkTokens + kSentinelDynMinTailChunk))
+                        return;
                 }
                 if (sentinel_pending_mask != 0ull) {
+                    const bool g_ended = (io.load_relaxed(run.regions.g_end) == run.epoch);
+                    uint64_t probe_mask = sentinel_pending_mask;
+                    if (!sentinel_ever_hit && !g_ended) {
+                        const uint32_t anchor_limit = run.shape.num_shared_experts ? 1u : 4u;
+                        uint64_t rem_bits = sentinel_pending_mask;
+                        probe_mask = 0u;
+                        for (uint32_t a = 0u; a < anchor_limit && rem_bits != 0ull; ++a) {
+                            const uint32_t bit = first_set_bit(rem_bits);
+                            probe_mask |= uint64_t{1} << bit;
+                            rem_bits &= ~(uint64_t{1} << bit);
+                        }
+                    }
                     uint64_t ready_mask = 0u;
                     const uint32_t shift = sentinel_scan_cursor & 63u;
-                    if (!io.probe_sentinel_mask(sentinel_pending_mask, ready_mask)) {
+                    const bool simt_ok = io.probe_sentinel_mask(probe_mask, ready_mask);
+                    if (!simt_ok) {
                         // CPU fallback when SIMT VF is unavailable.
-                        uint64_t rot = sentinel_pending_mask;
+                        uint64_t rot = probe_mask;
                         auto* cache = io.sentinel_cache();
                         while (rot) {
                             const uint32_t idx = first_set_bit(rot);
@@ -1474,9 +1535,21 @@ struct Engine {
                         }
                     }
                     if (ready_mask != 0ull) {
-                        run_sentinel_batch(ready_mask, shift, false, false);
+                        const bool was_first = !sentinel_ever_hit;
+                        sentinel_ever_hit = true;
+                        if (was_first && simt_ok && probe_mask != sentinel_pending_mask) {
+                            uint64_t full_ready = 0u;
+                            if (io.probe_sentinel_mask(sentinel_pending_mask, full_ready)) {
+                                ready_mask = full_ready;
+                            }
+                        }
+                        if (ready_mask != 0ull) {
+                            run_sentinel_batch(ready_mask, shift, false, false);
+                        }
                     } else {
-                        if (io.load_relaxed(run.regions.g_end) != run.epoch) {
+                        if (!sentinel_ever_hit && !g_ended) {
+                            io.sentinel_pre_arrival_backoff();
+                        } else if (!g_ended) {
                             io.sentinel_backoff();
                             io.sentinel_backoff();
                         } else {

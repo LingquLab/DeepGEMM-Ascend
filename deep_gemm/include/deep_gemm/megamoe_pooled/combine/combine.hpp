@@ -730,6 +730,9 @@ struct DeviceIO {
         reducer.reset_inactive_bank(reduce_id, num_reducers);
     }
     __aicore__ void sentinel_backoff() const { DeviceMemOps::backoff(kSentinelQuietBackoffCycles); }
+    __aicore__ void sentinel_pre_arrival_backoff() const {
+        DeviceMemOps::backoff(kSentinelPreArrivalBackoffCycles);
+    }
     __aicore__ void sentinel_startup_backoff() const { DeviceMemOps::backoff(kSentinelStartupBackoffCycles); }
     __aicore__ void prefetch(uint32_t stage, uint32_t t, const uint32_t* ids, uint32_t count) {
         reducer.prefetch(stage, t, ids, count);

@@ -186,16 +186,25 @@ struct Engine {
             final_blocks = total_blocks;
             finish_started = true;
         }
-        if (!final_notifies) final_notifies = collect_private(p.notify_done, g.send, notify_hits);
-        if (!final_reduces) final_reduces = collect_private(p.reduce_done, reduce_count, reduce_hits);
-        if (!final_ready) final_ready = all_ready();
-        // DEnd fixes the final generation. Confirm all already-released slots
-        // in one pass so S0 never stretches post-Reduce tail across steps.
         const uint32_t slots = io.run.shape.num_block_slots;
-        while (final_free < slots &&
-               io.load_relaxed(io.run.regions.block_free, final_free) == expected(final_free, final_blocks)) {
-            ++final_free;
+        bool used_fast = false;
+        if constexpr (requires { io.poll_finish_fast(g.send, reduce_count, slots, final_blocks, final_notifies, final_reduces, final_ready); }) {
+            bool free_all = (final_free == slots);
+            if (io.poll_finish_fast(g.send, reduce_count, slots, final_blocks,
+                                    final_notifies, final_reduces, free_all)) {
+                if (free_all) final_free = slots;
+                used_fast = true;
+            }
         }
+        if (!used_fast) {
+            if (!final_notifies) final_notifies = collect_private(p.notify_done, g.send, notify_hits);
+            if (!final_reduces) final_reduces = collect_private(p.reduce_done, reduce_count, reduce_hits);
+            while (final_free < slots &&
+                   io.load_relaxed(io.run.regions.block_free, final_free) == expected(final_free, final_blocks)) {
+                ++final_free;
+            }
+        }
+        if (!final_ready) final_ready = all_ready();
         if (final_notifies && final_reduces && final_ready && final_free == slots) {
             io.acquire_barrier();
             return true;
@@ -1035,6 +1044,20 @@ struct Engine {
                     notified = true;
                 }
             }
+            // Also release any remaining owned block_free slots immediately after Reduce
+            // so S0 does not wait another full step() round-trip before publishing CEnd.
+            if (id > 0u && id < g.send && !failed && !releases_done) {
+                const uint32_t slots = io.run.shape.num_block_slots;
+                if (id < slots) {
+                    const uint32_t owned = 1u + (slots - 1u - id) / g.send;
+                    bool stop_checked = true;
+                    for (uint32_t j = 0; j < owned; ++j) {
+                        if (!release(id + release_cursor * g.send, stop_checked)) break;
+                        if (++release_cursor == owned) release_cursor = 0;
+                    }
+                    finish_releases();
+                }
+            }
         }
     }
 
@@ -1131,8 +1154,10 @@ struct Engine {
             const uint32_t slots = io.run.shape.num_block_slots;
             if (!failed && !releases_done && id < slots) {
                 const uint32_t owned = 1u + (slots - 1u - id) / g.send;
+                const uint32_t max_rel = (d_ended && submitted == total_blocks)
+                    ? owned : (owned < kLookahead ? owned : kLookahead);
                 bool stop_checked = step_stop_clean;
-                for (uint32_t j = 0; j < owned && j < kLookahead; ++j) {
+                for (uint32_t j = 0; j < max_rel; ++j) {
                     if (!release(id + release_cursor * g.send, stop_checked)) break;
                     if (++release_cursor == owned) release_cursor = 0;
                 }

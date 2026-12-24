@@ -51,6 +51,24 @@ struct DeviceIO {
                 else configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID;
                 return;
             }
+            // First epoch self-population: build once and persist into `table` so all
+            // subsequent epochs load all 64 peers in one ~1.5 us MTE2 burst (~120 us saved).
+            uint32_t binding = kNone;
+            if (data.build_peers(run, peer_channels, cache, &binding)) {
+                peers = cache;
+                const uint32_t bytes = layout.row_bytes();
+                fence<PIPE_S, PIPE_MTE3>(6u);
+                asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(table + layout.offset(id)),
+                    reinterpret_cast<__ubuf__ uint8_t*>(cache), 1, bytes,
+                    asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, bytes, bytes);
+                fence<PIPE_MTE3, PIPE_S>(6u);
+                asc_sync_data_barrier(DSB_DDR);
+                DeviceMemOps::store32(layout.bindings(table) + id, binding);
+                DeviceMemOps::barrier_ddr();
+            } else {
+                configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID;
+            }
+            return;
         }
         if (data.build_peers(run, peer_channels, cache)) peers = cache;
         else configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID;
@@ -342,6 +360,28 @@ struct DeviceIO {
 #endif
         ready_out = false;
         return false;
+    }
+    __aicore__ bool poll_finish_fast(uint32_t g_send, uint32_t reduce_count,
+                                     uint32_t slots, uint32_t final_blocks,
+                                     bool& io_notifies, bool& io_reduces, bool& io_free_all) const {
+        if (!async_mte || !mte_ops.ub.simt) return false;
+        const uint32_t check_mask = (io_notifies ? 0u : 1u) | (io_reduces ? 0u : 2u) | (io_free_all ? 0u : 4u);
+        if (!check_mask) return true;
+        auto* out = reinterpret_cast<__ubuf__ uint32_t*>(uintptr_t{kSimtReadyResultOffset});
+        auto* notify_base = signal_ptr(run.workspace_base, run.regions.c_private_progress, p.notify_done);
+        auto* reduce_base = signal_ptr(run.workspace_base, run.regions.c_private_progress, p.reduce_done);
+        auto* free_base = signal_ptr(run.workspace_base, run.regions.block_free, 0u);
+        asc_vf_call<vf_poll_finish_signals>(cce::dim3(32u),
+            notify_base, reduce_base, free_base,
+            g_send, reduce_count, slots, final_blocks, run.epoch, check_mask, out);
+        fence<PIPE_V, PIPE_S>(7u);
+        asc_sync_data_barrier(DSB_UB);
+        __asm__ __volatile__("" ::: "memory");
+        const uint32_t bits = out[0];
+        if (!io_notifies && (bits & 1u)) io_notifies = true;
+        if (!io_reduces && (bits & 2u)) io_reduces = true;
+        if (!io_free_all && (bits & 4u)) io_free_all = true;
+        return true;
     }
     __aicore__ void flush_ready() { data.flush(); }
     __aicore__ uint32_t service() {
@@ -724,7 +764,8 @@ __aicore__ inline void launch_reduce_helper(const RunConfig& run, uint32_t helpe
 
 namespace deep_gemm::megamoe_pooled {
 __aicore__ inline void run_combine_pool(const RunConfig& run, uint32_t local_id, uint32_t pool_size) {
-    combine::launch(run, local_id, pool_size, nullptr);
+    auto* table = reinterpret_cast<__gm__ combine::CachedPeer*>(static_cast<uintptr_t>(run.combine_peer_table));
+    combine::launch(run, local_id, pool_size, table);
 }
 __aicore__ inline void run_combine_reduce_helper(const RunConfig& run, uint32_t helper_local_id,
                                                  uint32_t total_combine_workers) {

@@ -300,6 +300,7 @@ struct RunConfig {
     uint32_t gmm_trace_capacity;
     uint32_t reserved;
     uint64_t timeout_cycles;  // 0 = disabled or pool default wait timeout (ErrorCode::kWaitTimeout)
+    uint64_t combine_peer_table;  // Optional persistent CachedPeer PeerTable GM pointer (0 = build per epoch)
 };
 
 }  // namespace deep_gemm::megamoe_pooled

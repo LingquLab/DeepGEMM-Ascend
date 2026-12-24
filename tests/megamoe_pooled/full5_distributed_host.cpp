@@ -838,7 +838,7 @@ struct Runtime {
     Buffer w4_l1, wsf_l1, w4_l2, wsf_l2;
     Buffer shared_w1, shared_wsf1, shared_w2, shared_wsf2;
     Buffer output_y, rms_weight;
-    Buffer comm_descs, combine_handles, dispatch_handles, dispatch_net_cache, dispatch_mesh_cache;
+    Buffer comm_descs, combine_handles, combine_peer_table, dispatch_handles, dispatch_net_cache, dispatch_mesh_cache;
     Buffer cold_l2_buf;
     Buffer profile_buf;
 
@@ -2010,6 +2010,12 @@ void execute(Runtime& rt, const Full5Options& o) {
     if (o.profile != 0u) {
         rt.profile_buf.allocate(sizeof(full5_profile::Full5ProfileBuffer));
         rt.profile_buf.zero();
+    }
+    const auto pt_layout = c::peer_table(run);
+    if (pt_layout.bytes() > 0u) {
+        rt.combine_peer_table.allocate(align128(pt_layout.bytes()));
+        rt.combine_peer_table.zero();
+        run.combine_peer_table = rt.combine_peer_table.address();
     }
 
     // Build & triple-validate unified Dispatch + Combine CommChannelDesc table!

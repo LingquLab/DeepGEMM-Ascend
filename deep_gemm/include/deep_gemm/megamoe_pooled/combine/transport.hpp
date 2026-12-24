@@ -385,6 +385,45 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_poll_all_ready(
     if (lane == 0u) out_ready[0] = (miss_mask == 0u) ? 1u : 0u;
 }
 
+// 1-warp SIMT parallel poll of S0 finish signals: notify_done[0..g_send),
+// reduce_done[0..reduce_count), and block_free[0..slots) vs expected(s, final_blocks).
+// Replaces ~140 serial uncached DDR loads (~14 us) with ~0.5 us parallel warp poll.
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_poll_finish_signals(
+    __gm__ uint32_t* notify_base,
+    __gm__ uint32_t* reduce_base,
+    __gm__ uint32_t* block_free_base,
+    uint32_t g_send, uint32_t reduce_count,
+    uint32_t slots, uint32_t final_blocks, uint32_t epoch,
+    uint32_t check_mask, __ubuf__ uint32_t* out_bits) {
+    constexpr uint32_t kSigWords = static_cast<uint32_t>(kSignalStrideBytes / sizeof(uint32_t));
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    bool miss_n = false;
+    bool miss_r = false;
+    bool miss_f = false;
+    if (check_mask & 1u) {
+        for (uint32_t i = lane; i < g_send && !miss_n; i += 32u) {
+            if (asc_ldcg(notify_base + i * kSigWords) != epoch) miss_n = true;
+        }
+    }
+    if (check_mask & 2u) {
+        for (uint32_t i = lane; i < reduce_count && !miss_r; i += 32u) {
+            if (asc_ldcg(reduce_base + i * kSigWords) != epoch) miss_r = true;
+        }
+    }
+    if (check_mask & 4u) {
+        for (uint32_t s = lane; s < slots && !miss_f; s += 32u) {
+            const uint32_t exp = (s < final_blocks) ? (1u + (final_blocks - 1u - s) / slots) : 0u;
+            if (asc_ldcg(block_free_base + s * kSigWords) != exp) miss_f = true;
+        }
+    }
+    const uint32_t mn = asc_ballot(miss_n);
+    const uint32_t mr = asc_ballot(miss_r);
+    const uint32_t mf = asc_ballot(miss_f);
+    if (lane == 0u) {
+        out_bits[0] = (mn == 0u ? 1u : 0u) | (mr == 0u ? 2u : 0u) | (mf == 0u ? 4u : 0u);
+    }
+}
+
 // 1-warp SIMT parallel probe of up to kRowBatchBlocks (12) consecutive
 // (plan_ready[s], g_done[s]) signal pairs via uncached asc_ldcg.
 // Writes plan_ready[k] to out[k] and g_done[k] to out[16 + k].

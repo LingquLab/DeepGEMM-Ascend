@@ -817,14 +817,12 @@ struct Engine {
                 !(step_stop_clean ? io.local_stopped() : worker_stopped(StopSite::notify))) {
                 io.private_store(p.notify_done + id, io.run.epoch);
                 notified = true;
-                // Stage 15D/15H: When dedicated reducers >= 16 own 100% of
-                // tokens (standalone & 5-pool F=0), S1..S7 have 0 Reduce tokens;
-                // publish dummy ReduceDone right alongside NotifyDone. In 5-pool
-                // F>=1 (s_end == epoch && shared > 0), S1..S7 collaborate on
-                // tail tokens [split..num_tokens) inside reduce_sentinel().
-                const bool collab_shared = g.reduce >= 16u && io.run.shape.num_shared_experts > 0u &&
-                    io.load_relaxed(io.run.regions.s_end) == io.run.epoch;
-                if (id > 0u && g.reduce >= 16u && !collab_shared && !reduced) {
+                // Stage 15D/15I: When dedicated reducers >= 16 stream early
+                // (standalone at t=0 or 5-pool right after S_end), R0..R23 own
+                // 100% of tokens interleaved and S1..S7 have 0 Reduce tokens;
+                // publish dummy ReduceDone right alongside NotifyDone so S1..S7
+                // never straggle past C_data_done.
+                if (id > 0u && g.reduce >= 16u && !reduced) {
                     io.private_store(p.reduce_done + reduce_id, io.run.epoch);
                     reduced = true;
                 }
@@ -1167,13 +1165,13 @@ struct Engine {
     __aicore__ void reduce_sentinel() {
         const auto& run = io.run;
         if (!reduce_ready) {
-            // Stage 15G: In 5-pool execution, Pool S finishes at S_end (48-97 us
-            // before G_end) while Pool D/W/S are idle and inactive_bank is cold.
-            // Pre-clear inactive_bank and batch-load TokenPlans once
-            // (route_ready && s_end) are visible, skipping standalone's 10 us
-            // startup backoff, then wait quietly for g_end so C_Reduce starts
-            // immediately at G_end + ~0 us with 0 sentinel polling before G_end.
-            // In standalone mode (s_end != epoch), gate everything on g_end.
+            // Stage 15I (A+B): In 5-pool execution, Pool S finishes at S_end
+            // (while Pool D/W/S are idle and inactive_bank is cold). Pre-clear
+            // inactive_bank, batch-load TokenPlans, skip standalone's 10 us
+            // startup backoff, and immediately begin streaming sentinel Reduce
+            // without waiting for G_end so R0..R23 consume arriving tokens in
+            // parallel with the final GMM2 waves. In standalone mode
+            // (s_end != epoch), gate on g_end as before.
             if (!sentinel_initialized) {
                 const bool s_done = (io.load_relaxed(run.regions.s_end) == run.epoch);
                 const bool g_done = (io.load_relaxed(run.regions.g_end) == run.epoch);
@@ -1181,8 +1179,7 @@ struct Engine {
                     io.load_relaxed(run.regions.route_ready) != run.epoch) return;
                 io.acquire_barrier();
                 if (workers > 1u && worker_stopped(StopSite::reduce)) return;
-                const bool collab_shared = g.reduce >= 16u && run.shape.num_shared_experts > 0u && s_done;
-                tokens = sentinel_reduce_range(id, workers, run.shape.num_tokens, collab_shared);
+                tokens = sentinel_reduce_range(id, workers, run.shape.num_tokens, false);
                 next_token = tokens.begin;
                 sentinel_cursor = tokens.begin;
                 sentinel_remaining = tokens.count();
@@ -1204,12 +1201,6 @@ struct Engine {
                     io.reset_inactive_bank(id - g.send, g.reduce);
                 }
                 sentinel_initialized = true;
-                if (!g_done) return;
-                reduce_ready = true;
-            } else {
-                if (io.load_relaxed(run.regions.g_end) != run.epoch) return;
-                io.acquire_barrier();
-                if (workers > 1u && worker_stopped(StopSite::reduce)) return;
                 reduce_ready = true;
             }
         }
@@ -1225,21 +1216,15 @@ struct Engine {
             uint64_t rot = shift ? ((sentinel_pending_mask >> shift) | (sentinel_pending_mask << (64u - shift)))
                                  : sentinel_pending_mask;
             uint32_t last_idx = sentinel_scan_cursor;
-            uint32_t scanned = 0u;
             while (rot && n < kSentinelBatchLimit) {
                 const uint32_t bit = first_set_bit(rot);
                 rot &= ~(uint64_t{1} << bit);
                 const uint32_t idx = (bit + shift) & 63u;
                 last_idx = idx;
-                ++scanned;
                 auto& item = sentinel_pending[idx];
                 if (speculative || io.probe_token_coarse(item.token, item.ids, item.count, item.probed)) {
                     ready_idx[n++] = idx;
                 }
-                // Stage 15H: Stop scanning and launch Reduce immediately once
-                // at least 1 ready token is found after probing 8 pending
-                // tokens (eliminates the +17 us post-G_end full-43 scan storm).
-                if (n > 0u && scanned >= kSentinelBatchLimit) break;
             }
             sentinel_scan_cursor = (last_idx + 1u) & 63u;
             if (n > 0u) {

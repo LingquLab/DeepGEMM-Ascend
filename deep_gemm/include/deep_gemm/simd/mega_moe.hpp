@@ -574,6 +574,11 @@ __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, __ubuf__ 
             combine_reduce_pair_vec<kRMSNorm, 6u>(
                 inputs, output_ptr, channel_idx, 6u, num_channels, zero_bf16, square_sum);
         }
+    } else if (num_inputs == 7u) {
+        for (; channel_idx + 2u * kNumChannelsPerVector <= num_channels; channel_idx += 2u * kNumChannelsPerVector) {
+            combine_reduce_pair_vec<kRMSNorm, 7u>(
+                inputs, output_ptr, channel_idx, 7u, num_channels, zero_bf16, square_sum);
+        }
     } else {
         for (; channel_idx + 2u * kNumChannelsPerVector <= num_channels; channel_idx += 2u * kNumChannelsPerVector) {
             combine_reduce_pair_vec<kRMSNorm, 0u>(

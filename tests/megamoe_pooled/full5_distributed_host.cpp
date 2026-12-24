@@ -1908,7 +1908,7 @@ void execute(Runtime& rt, const Full5Options& o) {
     const auto d_priv = d::recommended_dispatch_private_sizes(
         run.shape, false, 0u, 0u, 0u, d::kDefaultPayloadBatchRows, 0u, p::kMaxAIVCores, fused);
     const auto c_priv = c::private_sizes(
-        run.shape, c::full5_combine_total_workers(o.nc, o.nw, run.flags), run.flags);
+        run.shape, c::full5_combine_total_workers(run), run.flags);
     p::PoolPrivateSizes priv{};
     priv.d_send_staging_bytes = d_priv.d_send_staging_bytes;
     priv.d_recv_inbox_bytes = d_priv.d_recv_inbox_bytes;

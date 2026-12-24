@@ -57,23 +57,45 @@ __aicore__ inline uint32_t effective_pool_size(const RunConfig& run) {
 __aicore__ inline Groups groups(uint32_t n, uint32_t flags = 0u) {
     if (!n || n > kMaxAIVCores) return {};
     if (n == 1u) return {1u, 1u};
-    if (is_fused_dc32(flags) && n == kFusedDispatchCombinePoolSize) {
-        return {kFusedCombineSendWorkers, kFusedCombineReduceWorkers};
+    if (is_fused_dc32(flags) && n >= kFusedDispatchCombinePoolSize) {
+        return {kFusedCombineSendWorkers, n - kFusedCombineSendWorkers};
     }
     const uint32_t s = DEEP_GEMM_COMBINE_SEND_WORKERS != 0 ?
         DEEP_GEMM_COMBINE_SEND_WORKERS : (n > 16u ? 8u : n / 2u);
     return s > 0u && s < n ? Groups{s, n - s} : Groups{};
 }
 
+// Runtime opt-in bits in RunConfig::reserved (from --gmm-opt):
+//   - bit 17 (131072):  zero-copy SharedGMM2 -> shared_out + early Routed-only RankReady
+//   - bit 20 (1048576): Pool W AIVs join Combine Reduce in fused_dc32 (total_c = 48)
+//   - bit 21 (2097152): Pool W + Pool S SwiGLU AIVs join Combine Reduce in fused_dc32 (total_c = 63)
+inline constexpr uint32_t kOptFastSharedCombineBit = 131072u;
+inline constexpr uint32_t kOptFusedWReduceHelperBit = 1048576u;
+inline constexpr uint32_t kOptFusedWSReduceHelperBit = 2097152u;
+
 // Dynamic cross-pool Combine Reduce helper sizing for 5-pool execution:
 // - In fused 32-core Dispatch+Combine mode (kFlagFusedDispatchCombine32), all 32
 //   last AIV cores transition from Dispatch (16 TX + 16 RX) into Combine
-//   (16 Send + 16 Reduce), so Pool W is never borrowed.
+//   (16 Send + 16 Reduce). Optional bit 20 / bit 21 borrow idle Pool W (and Pool S)
+//   AIVs as additional dedicated Reduce helpers [32, total_c).
 // - In legacy 16D+16C mode, idle Pool W AIVs join after S_end as dedicated Reduce
 //   helpers [nc, nc + nw).
-__aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw, uint32_t flags = 0u) {
+__aicore__ inline uint32_t full5_combine_total_workers(
+    uint32_t nc, uint32_t nw, uint32_t flags = 0u, uint32_t ns = 0u, uint32_t reserved = 0u
+) {
     if (is_fused_dc32(flags)) {
-        return kFusedDispatchCombinePoolSize;
+        uint32_t total = kFusedDispatchCombinePoolSize;
+        if ((reserved & (kOptFusedWReduceHelperBit | kOptFusedWSReduceHelperBit)) != 0u &&
+            nw >= 1u && total + nw <= kMaxAIVCores) {
+            total += nw;
+            if ((reserved & kOptFusedWSReduceHelperBit) != 0u && ns >= 2u) {
+                const uint32_t s_helpers = ((reserved & 8u) == 0u) ? (ns - 1u) : ns;
+                if (total + s_helpers <= kMaxAIVCores) {
+                    total += s_helpers;
+                }
+            }
+        }
+        return total;
     }
     if (nc >= 16u && nw >= 1u && nc + nw <= kMaxAIVCores &&
         groups(nc + nw, flags).send == groups(nc, flags).send) {
@@ -83,7 +105,14 @@ __aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw,
 }
 __aicore__ inline uint32_t full5_combine_total_workers(const RunConfig& run) {
     if (is_fused_dc32(run)) {
-        return effective_pool_size(run);
+        const uint32_t base = effective_pool_size(run);
+        if (base != kFusedDispatchCombinePoolSize) return base;
+        return full5_combine_total_workers(
+            0u,
+            run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)],
+            run.flags,
+            run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kS)],
+            run.reserved);
     }
     return full5_combine_total_workers(
         run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)],

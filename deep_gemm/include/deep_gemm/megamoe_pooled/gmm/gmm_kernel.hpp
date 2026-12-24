@@ -379,9 +379,19 @@ public:
             ready_sig = signal_ptr(cfg.workspace_base, cfg.regions.gu_ready,
                                    gu_ready_flat_idx(task.slot, task.n_tile, Amax));
         } else {
-            out_dst = region_ptr<bfloat16_t>(
-                cfg.workspace_base, cfg.regions.z,
-                z_elem_offset(task.slot, 0u, task.n_tile, 0u, H) * sizeof(bfloat16_t));
+            const bool zero_copy_shared = is_shared && ((cfg.reserved & 131072u) != 0u);
+            if (zero_copy_shared) {
+                // Zero-copy SharedGMM2 directly to shared_out[task.first .. task.first + valid]
+                // (symmetric to MM-012 zero-copy SharedGMM1), eliminating 10 MB Z->shared_out copy.
+                out_dst = region_ptr<bfloat16_t>(
+                    cfg.workspace_base, cfg.regions.shared_out,
+                    (static_cast<uint64_t>(task.first) * H + static_cast<uint64_t>(task.n_tile) * kBlockN) *
+                        sizeof(bfloat16_t));
+            } else {
+                out_dst = region_ptr<bfloat16_t>(
+                    cfg.workspace_base, cfg.regions.z,
+                    z_elem_offset(task.slot, 0u, task.n_tile, 0u, H) * sizeof(bfloat16_t));
+            }
             out_stride_elems = H;
             ready_sig = signal_ptr(cfg.workspace_base, cfg.regions.z_ready,
                                    z_ready_flat_idx(task.slot, task.n_tile, O));

@@ -44,7 +44,7 @@ struct Engine {
     CombinePushState push{};
     PendingCompletion pending[kPendingBlocks];
     uint32_t head = 0, pending_count = 0;
-    uint32_t next_block = 0, high_water = 0, submitted = 0, probe_offset = 1;
+    uint32_t next_block = 0, high_water = 0, submitted = 0, routed_submitted = 0, probe_offset = 1;
     uint64_t ooo_mask[2]{};
     uint32_t release_cursor = 0, rows_since_stop = 0;
     uint32_t hits[(kMaxRanks + 31u) / 32u]{};
@@ -267,8 +267,20 @@ struct Engine {
         }
     }
 
-    __aicore__ void mark_submitted(uint32_t b) {
+    __aicore__ bool fast_shared_combine() const {
+        return (io.run.reserved & kOptFastSharedCombineBit) != 0u &&
+               io.run.shape.num_shared_experts > 0u;
+    }
+
+    __aicore__ uint32_t expected_shared_blocks() const {
+        const auto& s = io.run.shape;
+        return (s.num_shared_experts > 0u && s.num_tokens > 0u)
+            ? ((s.num_tokens + kBlockM - 1u) / kBlockM) : 0u;
+    }
+
+    __aicore__ void mark_submitted(uint32_t b, bool is_shared = false) {
         ++submitted;
+        if (!is_shared) ++routed_submitted;
         if (b >= high_water) high_water = b + 1u;
         if (b == next_block) {
             advance_next_block();
@@ -322,7 +334,8 @@ struct Engine {
             fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, s, ready, block.b);
             return;
         }
-        const auto segment = partition(block.valid, block.b, id, g.send);
+        const auto segment = (block.kind != 0u && fast_shared_combine())
+            ? Segment{0u, 0u} : partition(block.valid, block.b, id, g.send);
         push = {block.b, segment.begin, segment.end, block.kind, 0u, true};
     }
 
@@ -393,7 +406,8 @@ struct Engine {
                 fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, s, block_gen(b, slots), block.b);
                 return 0;
             }
-            const auto segment = partition(block.valid, block.b, id, g.send);
+            const auto segment = (block.kind != 0u && fast_shared_combine())
+                ? Segment{0u, 0u} : partition(block.valid, block.b, id, g.send);
             const uint32_t stride = ((segment.end - segment.begin) * sizeof(RowDesc) + 31u) & ~31u;
             if (count && ub_used + stride > kRowCacheBytes) break;
             out[count++] = {block.b, s, segment.begin, segment.end, block.kind, ub_used};
@@ -460,7 +474,8 @@ struct Engine {
                 fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, s, block_gen(b, slots), block.b);
                 return 0;
             }
-            const auto segment = partition(block.valid, block.b, id, g.send);
+            const auto segment = (block.kind != 0u && fast_shared_combine())
+                ? Segment{0u, 0u} : partition(block.valid, block.b, id, g.send);
             const uint32_t stride = ((segment.end - segment.begin) * sizeof(RowDesc) + 31u) & ~31u;
             if (count && ub_used + stride > kRowCacheBytes) break;
             out[count++] = {block.b, s, segment.begin, segment.end, block.kind, ub_used};
@@ -530,7 +545,7 @@ struct Engine {
             ++pending_count;
         }
         io.submitted_block(b != next_block, pending_count);
-        mark_submitted(b);
+        mark_submitted(b, shared);
         task.active = false;
         // Reclaim completed CQEs periodically without stalling MTE when no
         // slot reuse is needed (every 2*kPollEveryBlocks to match WQE64 cadence).
@@ -645,7 +660,7 @@ struct Engine {
                                     ++pending_count;
                                 }
                                 io.submitted_block(b != next_block, pending_count);
-                                mark_submitted(b);
+                                mark_submitted(b, item.kind != 0u);
                             }
                             rows_since_stop += total_rows;
                             if (pending_count && (!window || submitted % kPollEveryBlocks == 0u)) {
@@ -755,7 +770,12 @@ struct Engine {
                 fail(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, id, blocks, high_water);
                 return;
             }
-            if (submitted != blocks || pending_count || push.active || !io.drained() ||
+            const uint32_t sh_blocks = fast_shared_combine() ? expected_shared_blocks() : 0u;
+            const uint32_t routed_target = (blocks >= sh_blocks) ? (blocks - sh_blocks) : 0u;
+            const bool send_data_complete = fast_shared_combine()
+                ? (routed_submitted == routed_target)
+                : (submitted == blocks);
+            if (!send_data_complete || pending_count || push.active || !io.drained() ||
                 (step_stop_clean ? io.local_stopped() : worker_stopped(StopSite::notify))) return;
             io.private_store(p.data_done + id, io.run.epoch);
             data_done = true;
@@ -822,6 +842,7 @@ struct Engine {
 
     __aicore__ void finish_releases() {
         if (!data_done || releases_done) return;
+        if (fast_shared_combine() && (!d_ended || submitted != total_blocks)) return;
         const uint32_t blocks = d_ended ? total_blocks : io.nblocks();
         for (uint32_t s = id; s < io.run.shape.num_block_slots; s += g.send)
             if (io.load_relaxed(io.run.regions.block_free, s) != expected(s, blocks)) return;
@@ -950,7 +971,7 @@ struct Engine {
     __aicore__ bool is_reduce_pipeline() const {
         const auto& run = io.run;
         return workers > 1u && run.shape.hidden == 5120u && run.shape.num_topk == 6u &&
-            !run.shape.num_shared_experts && !run.output_is_fp32 && !run.enable_rms_norm &&
+            run.shape.num_shared_experts <= 1u && !run.output_is_fp32 && !run.enable_rms_norm &&
             (DEEP_GEMM_COMBINE_SLICE_CHANNELS == 0 || DEEP_GEMM_COMBINE_SLICE_CHANNELS == 5120);
     }
 
@@ -965,8 +986,17 @@ struct Engine {
                 if (pipeline) prepare_plans();
                 return;
             }
+            if (fast_shared_combine()) {
+                if (io.load_relaxed(run.regions.g_end) != run.epoch) {
+                    if (pipeline) prepare_plans();
+                    return;
+                }
+                io.acquire_barrier();
+            }
             if (workers > 1u && worker_stopped(StopSite::reduce)) return;
-            if (pipeline && id < g.send && tokens.stride == 1u && next_token + planned < tokens.end) {
+            if (pipeline &&
+                (id < g.send || (workers > kFusedDispatchCombinePoolSize && id >= kFusedDispatchCombinePoolSize)) &&
+                tokens.stride == 1u && next_token + planned < tokens.end) {
                 if (!prepare_contiguous_plans()) return;
             }
             if (planned) io.fence_plans();
@@ -1013,7 +1043,9 @@ struct Engine {
         if (io.transport_error())
             fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
         if (id == 0u) scan_errors();
-        const bool can_reduce = workers == 1u || id >= g.send || (id > 0u && ready_posted && io.mte_idle());
+        const bool all_blocks_submitted = !fast_shared_combine() || (d_ended && submitted == total_blocks && !push.active);
+        const bool can_reduce = workers == 1u || id >= g.send ||
+            (id > 0u && ready_posted && all_blocks_submitted && io.mte_idle());
         const bool batch = workers > 1u && can_reduce && reduce_ready && !reduced;
         if (failed || worker_stopped(batch ? StopSite::reduce : StopSite::step)) {
             if (id == 0u && workers > 1u && io.uses_aggregated_stop() && !pool_stop_published) {
@@ -1059,8 +1091,12 @@ struct Engine {
             // StopSite::step just succeeded above; avoid redundant 32-rank
             // PeerAbort scans on the tail_wait -> data_done -> Ready path.
             bool step_stop_clean = true;
-            const bool tail_wait = !data_done && d_ended && submitted == total_blocks &&
-                                   !push.active && io.mte_idle();
+            const uint32_t sh_blocks = fast_shared_combine() ? expected_shared_blocks() : 0u;
+            const uint32_t routed_target = (d_ended && total_blocks >= sh_blocks) ? (total_blocks - sh_blocks) : kNone;
+            const bool data_blocks_done = fast_shared_combine()
+                ? (d_ended && routed_submitted == routed_target && !push.active)
+                : (d_ended && submitted == total_blocks && !push.active);
+            const bool tail_wait = !data_done && data_blocks_done && io.mte_idle();
             if (!data_done) {
                 if (tail_wait) {
                     if (!io.drained()) io.poll_data_tail();
@@ -1082,6 +1118,11 @@ struct Engine {
                     step_stop_clean = false;
                     advance_push();
                 }
+            } else if (fast_shared_combine() && (!d_ended || submitted < total_blocks || push.active)) {
+                // Fast-shared mode published RankReady once all Routed blocks drained;
+                // continue acknowledging remaining zero-copy Shared blocks for BlockFree.
+                step_stop_clean = false;
+                advance_push();
             }
             // Prioritize DataDone/Ready publication before BlockFree checks once
             // all blocks are submitted so Free polling never delays RankReady.
@@ -1101,7 +1142,9 @@ struct Engine {
                 finish_releases();
             }
         }
-        const bool ready_for_reduce = workers == 1u || id >= g.send || (id > 0u && ready_posted && io.mte_idle());
+        const bool all_blocks_done_now = !fast_shared_combine() || (d_ended && submitted == total_blocks && !push.active);
+        const bool ready_for_reduce = workers == 1u || id >= g.send ||
+            (id > 0u && ready_posted && all_blocks_done_now && io.mte_idle());
         if (!failed && ready_for_reduce && !reduced) reduce();
         if (id == 0u && !failed && notified && reduced) {
             bool finish_ready = advance_finish();

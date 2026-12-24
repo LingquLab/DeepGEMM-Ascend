@@ -67,8 +67,10 @@ struct Reducer {
         if (run.shape.num_shared_experts) {
             auto* source = region_ptr<bfloat16_t>(run.workspace_base, run.regions.shared_out) +
                 uint64_t{t} * hidden + base;
-            copy_gm_to_ub(input + uint64_t{count} * q, source, 1, q, stride_bytes,
-                          asc_load_l2_cache_mode::NOTALLOC_DROP);
+            const auto shared_l2 = (run.reserved & kOptFastSharedCombineBit) != 0u
+                ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
+                : asc_load_l2_cache_mode::NOTALLOC_DROP;
+            copy_gm_to_ub(input + uint64_t{count} * q, source, 1, q, stride_bytes, shared_l2);
         }
         deep_gemm::notify<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{stage});
     }

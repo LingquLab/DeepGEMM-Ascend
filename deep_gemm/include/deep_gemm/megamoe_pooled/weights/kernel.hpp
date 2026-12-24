@@ -104,8 +104,13 @@ struct AivK32DoubleBufferExpander {
                 notify<PIPE_V, PIPE_MTE3>(ev_out_full, buf);
 
                 wait<PIPE_V, PIPE_MTE3>(ev_out_full, buf);
-                copy_ub_to_gm(dst, expanded[buf], 1u, out_bytes, out_bytes,
-                              asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                // Bit 19 (524288): bypass L2 (NOTALLOC_CLEAN) for future experts/W2 so Pool W's
+                // ~212 MB write stream never evicts hot W1[0..1]/X1/GU/X2 lines from 128 MB L2.
+                const asc_store_l2_cache_mode w_store_l2 =
+                    ((plan.reserved & 524288u) != 0u && !(layer_idx == 0u && expert <= 1u))
+                        ? asc_store_l2_cache_mode::NOTALLOC_CLEAN
+                        : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
+                copy_ub_to_gm(dst, expanded[buf], 1u, out_bytes, out_bytes, w_store_l2);
                 notify<PIPE_MTE3, PIPE_V>(ev_out_empty, buf);
 
                 k32 += chunk;

@@ -1214,6 +1214,7 @@ struct Engine {
         if (id == 0u && !failed && notified && reduced) {
             bool finish_ready = advance_finish();
             if (!finish_ready && final_notifies && final_ready && final_free == io.run.shape.num_block_slots) {
+                const uint32_t slots = io.run.shape.num_block_slots;
                 for (uint32_t spin = 0u; !final_reduces && spin < 32u; ++spin) {
                     if ((spin & 3u) == 0u &&
                         (io.local_stopped() ||
@@ -1221,7 +1222,15 @@ struct Engine {
                           io.private_load_relaxed(p.any_error) == io.run.epoch))) {
                         break;
                     }
-                    final_reduces = collect_private(p.reduce_done, reduce_count, reduce_hits);
+                    bool used_fast = false;
+                    if constexpr (requires { io.poll_finish_fast(g.send, reduce_count, slots, final_blocks, final_notifies, final_reduces, final_ready); }) {
+                        bool free_all = true;
+                        used_fast = io.poll_finish_fast(g.send, reduce_count, slots, final_blocks,
+                                                        final_notifies, final_reduces, free_all);
+                    }
+                    if (!used_fast) {
+                        final_reduces = collect_private(p.reduce_done, reduce_count, reduce_hits);
+                    }
                 }
                 if (final_reduces) {
                     io.acquire_barrier();

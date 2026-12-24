@@ -1358,7 +1358,7 @@ struct FastNullExecutor {
             if (paired_tile_counter != nullptr) paired_tile_counter->fetch_add(1u, std::memory_order_relaxed);
             const uint32_t job_idx = (task.flags >> kGmmTaskJobIdxShift) & kGmmTaskJobIdxMask;
             auto* hdr = gmm_header_ptr(cfg);
-            uint32_t prev = HostAtomicMemOps::fetch_add32(gmm_job_half_done_ptr(&hdr->jobs[job_idx], task.n_tile), 1u);
+            uint32_t prev = HostAtomicMemOps::fetch_add32(gmm_job_half_done_ptr(hdr, job_idx, task.n_tile), 1u);
             if (prev == 1u) {
                 if (task.layer == 1u) {
                     HostAtomicMemOps::store32(

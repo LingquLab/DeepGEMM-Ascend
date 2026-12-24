@@ -468,7 +468,7 @@ public:
                                     z_ready_flat_idx(task.slot2, task.n_tile, O));
         }
         __gm__ uint32_t* half_done_ptr =
-            gmm_job_half_done_ptr(&gmm_header_ptr(cfg)->jobs[job_idx], task.n_tile);
+            gmm_job_half_done_ptr(gmm_header_ptr(cfg), job_idx, task.n_tile);
 
         const bool is_last_reader =
             (!is_shared) &&
@@ -492,10 +492,22 @@ public:
 
         const uint64_t tile_t0 = trace_.now();
         bool aborted_mid_tile = false;
-        const uint32_t early_flush_k = is_linear1 ? (3u * kBlockK) : (2u * kBlockK);
-        // GMM1 has all H scale factors ready at XReady (load 32 pairs = K=2048 per chunk);
-        // GMM2 must only read SF2 for k_block AFTER ActReady[s, k_block] is observed (4 pairs = K=256).
-        const uint32_t eff_sf_chunk = is_linear1 ? kNumSFPairsPerChunk256 : kSFPairsPerKBlock;
+        const bool all_act_ready_hint =
+            (!is_linear1) && ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kAllActReady)) != 0u);
+        if (all_act_ready_hint) {
+            asc_sync_data_barrier(DSB_DDR);
+        }
+        // Paired 256x256 issues 2x128x256 Fixpipe stores and 2x more MMA work per K-block:
+        // flush late enough (14*256 for GMM1, 6*256 for GMM2, or is_last_k under bit 26 = 67108864)
+        // so PIPE_S never stalls on the previous tile's PIPE_FIX.
+        const uint32_t early_flush_k =
+            ((cfg.reserved & 67108864u) != 0u)
+                ? num_k
+                : (is_linear1 ? (14u * kBlockK) : (6u * kBlockK));
+        // GMM1 and all-ActReady GMM2 load 32 SF pairs (K=2048) per chunk;
+        // streaming GMM2 reads only 4 SF pairs (K=256) after each ActReady[s, k_block].
+        const uint32_t eff_sf_chunk =
+            (is_linear1 || all_act_ready_hint) ? kNumSFPairsPerChunk256 : kSFPairsPerKBlock;
         const uint64_t w_half_byte_off = static_cast<uint64_t>(n_half) * (kBlockN256 * 32u);
 
         for (uint32_t k_idx = 0u; k_idx < num_k; k_idx += kBlockK) {
@@ -530,7 +542,8 @@ public:
             }
 
             // 2. For GMM2, wait on BOTH ActReady[s0, k_block] == gen0 and ActReady[s1, k_block] == gen1
-            if (!is_linear1) {
+            //    (skipped when dispatcher already verified all ActReady slices for both blocks).
+            if (!is_linear1 && !all_act_ready_hint) {
                 __gm__ uint32_t* act_sig0 = signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
                                                        act_ready_flat_idx(task.slot, k_block, Amax));
                 __gm__ uint32_t* act_sig1 = signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
@@ -907,11 +920,19 @@ public:
 
         const uint64_t tile_t0 = trace_.now();
         bool aborted_mid_tile = false;
+        const bool all_act_ready_hint =
+            (!is_linear1) && ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kAllActReady)) != 0u);
+        if (all_act_ready_hint) {
+            asc_sync_data_barrier(DSB_DDR);
+        }
         // Early mid-tile Opt-4 flush: after issuing 4 K-blocks for GMM1 (~10 us MMA queued)
         // or 3 K-blocks for GMM2 (~6 us MMA queued), the previous tile's ~3 us PIPE_FIX has
         // completely drained. Publishing GUReady/ZReady + done_tiles here preserves 100% FixSync
         // overlap (minimal FixSync wait) while waking SwiGLU and WFree ~15 us earlier than is_last_k.
-        const uint32_t early_flush_k = is_linear1 ? (3u * kBlockK) : (2u * kBlockK);
+        const uint32_t early_flush_k =
+            ((cfg.reserved & 67108864u) != 0u)
+                ? num_k
+                : (is_linear1 ? (3u * kBlockK) : (2u * kBlockK));
 
         // Deterministic ascending K-block loop
         for (uint32_t k_idx = 0u; k_idx < num_k; k_idx += kBlockK) {
@@ -945,7 +966,7 @@ public:
             }
 
             // 2. For GMM2, wait on ActReady[s, k_block] == task.gen before reading X2/SF2
-            if (!is_linear1) {
+            if (!is_linear1 && !all_act_ready_hint) {
                 __gm__ uint32_t* act_sig = signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
                                                       act_ready_flat_idx(task.slot, k_block, Amax));
                 uint32_t obs = asc_load_dev(act_sig);

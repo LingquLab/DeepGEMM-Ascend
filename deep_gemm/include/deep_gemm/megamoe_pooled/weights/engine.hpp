@@ -309,7 +309,16 @@ __aicore__ inline void run_weights_worker(
             //     before the first fast-shared wave finishes (~28 us), eliminating G_Idle_WaitW1.
             //   - W1[1..2] (and W1[0] without bit 18) at half-core (8 AIVs)
             //   - W2[0..1], W1[3], W2[2..3], and tail e>=4 at quarter-core (4 AIVs; -75% HBM peak)
-            if ((plan.reserved & 262144u) != 0u && layer == 0u && expert == 0u) {
+            if ((plan.reserved & 16777216u) != 0u) {
+                // Bit 24 (16777216): balanced 8-AIV pacing for all W1/W2 (avoids 4-AIV W2[0..1]/W1[3]
+                // starvation of paired 256x256 Pool G while keeping W1[0..1] gentle during Dispatch).
+                // Bit 25 (33554432): ramp e >= 3 to full 16 AIVs after Dispatch completes (~165 us).
+                if ((plan.reserved & 33554432u) != 0u && expert >= 3u) {
+                    eff_workers = pool_size;
+                } else {
+                    eff_workers = pool_size / 2u;
+                }
+            } else if ((plan.reserved & 262144u) != 0u && layer == 0u && expert == 0u) {
                 eff_workers = pool_size;
             } else {
                 eff_workers = (layer == 0u && expert <= 2u) ? (pool_size / 2u) : (pool_size / 4u);

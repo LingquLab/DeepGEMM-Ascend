@@ -52,6 +52,7 @@ enum class GmmTaskFlags : uint32_t {
     kNone = 0u,
     kIsLastWeightReader = 1u << 0,
     kIsPaired256 = 1u << 1,
+    kAllActReady = 1u << 2,
 };
 
 inline constexpr uint32_t kGmmTaskJobIdxShift = 8u;
@@ -126,20 +127,16 @@ inline constexpr uint32_t kGmmClaimDoneSentinel = 0x80000000u;
 // claim_dom0 is initialized to (kGmmClaimDoneSentinel - split_n); claim_dom1 to
 // (kGmmClaimDoneSentinel - (num_tiles - split_n)). A single load32 >= kGmmClaimDoneSentinel
 // skips exhausted jobs without reading words[0..2].
-// For paired 256x256 jobs, words[3..5] hold second-block metadata and words[6..15] hold
-// up to 20 atomic u32 half_done[n512] completion counters so GUReady/ZReady publish only
-// after BOTH n_half=0 and n_half=1 retire PIPE_FIX + DSB_DDR.
+// For paired 256x256 jobs, words[3..5] hold read-only second-block metadata; atomic
+// half_done[job_idx][n512] completion counters live in GmmPoolHeader::paired_half_done
+// on dedicated 128 B cache lines to eliminate false sharing across 32 AICs.
 struct alignas(128) GmmBlockJob {
-    uint64_t words[16];     // Line 0 (128 B): words[0..5] metadata, words[6..15] half_done[20]
+    uint64_t words[16];     // Line 0 (128 B): words[0..5] read-only metadata
     SignalSlot claim_dom0;  // Line 1 (128 B): atomic tile claim for Domain 0 [0, split_n)
     SignalSlot claim_dom1;  // Line 2 (128 B): atomic tile claim for Domain 1 [split_n, num_tiles)
     SignalSlot done_tiles;  // Line 3 (128 B): atomic completed tile count [0, num_tiles]
 };
 static_assert(sizeof(GmmBlockJob) == 512u);
-
-__aicore__ inline __gm__ uint32_t* gmm_job_half_done_ptr(__gm__ GmmBlockJob* job, uint32_t n512) {
-    return reinterpret_cast<__gm__ uint32_t*>(&job->words[6]) + n512;
-}
 
 template <typename MemOps>
 __aicore__ inline void store_block_job_meta(__gm__ GmmBlockJob* dst, const GmmBlockJobMeta& m) {
@@ -158,11 +155,6 @@ __aicore__ inline void store_block_job_meta(__gm__ GmmBlockJob* dst, const GmmBl
         MemOps::store64(&dst->words[3], pack_u32_pair(m.slot2, m.gen2));
         MemOps::store64(&dst->words[4], pack_u32_pair(m.b2, m.first2));
         MemOps::store64(&dst->words[5], pack_u32_pair(m.valid2, 0u));
-        const uint32_t n512 = m.num_tiles >> 1u;
-        const uint32_t zero_words = (n512 + 1u) >> 1u;
-        for (uint32_t i = 0u; i < zero_words; ++i) {
-            MemOps::store64(&dst->words[6u + i], 0ull);
-        }
     }
 }
 
@@ -274,6 +266,7 @@ struct alignas(128) GmmPoolHeader {
     SignalSlot worker_cursor[kMaxAICores];       // Lazy worker scan_head (for wraparound ABA guard)
     GmmWorkerErrorSlot worker_err[kMaxAICores];  // Error details (fault path only)
     GmmBlockJob jobs[kGmmJobRingCap];            // Lock-free block-job ring (256 * 512 B = 128 KiB)
+    SignalSlot paired_half_done[kGmmJobRingCap][kGmmMaxPairedN512];  // 128 B isolated per (job, n512)
     // Worker-0 private persistent scheduler state follows in GM (zero-initialized before epoch):
     uint32_t initialized;
     uint32_t d_end_seen;
@@ -307,6 +300,12 @@ __aicore__ constexpr uint64_t gmm_private_bytes(uint32_t num_block_slots, uint32
 
 __aicore__ inline __gm__ GmmPoolHeader* gmm_header_ptr(const RunConfig& cfg) {
     return region_ptr<GmmPoolHeader>(cfg.workspace_base, cfg.regions.g_private, 0u);
+}
+
+__aicore__ inline __gm__ uint32_t* gmm_job_half_done_ptr(
+    __gm__ GmmPoolHeader* hdr, uint32_t job_idx, uint32_t n512
+) {
+    return &hdr->paired_half_done[job_idx & kGmmJobRingMask][n512].value;
 }
 
 __aicore__ inline __gm__ BlockTrack* gmm_block_tracks_ptr(const RunConfig& cfg) {
@@ -493,6 +492,9 @@ public:
                 m.flags = 0u; m.allow_w0 = 1u;
                 auto& job = hdr->jobs[idx];
                 store_block_job_meta<MemOps>(&job, m);
+                for (uint32_t n = 0u; n < A_shared; ++n) {
+                    MemOps::store32(&hdr->paired_half_done[idx][n].value, 0u);
+                }
                 MemOps::store32(&job.claim_dom0.value, kGmmClaimDoneSentinel - split_n);
                 MemOps::store32(&job.claim_dom1.value, kGmmClaimDoneSentinel - (A_shared - split_n));
                 MemOps::store32(&job.done_tiles.value, 0u);
@@ -528,6 +530,9 @@ public:
                 m.first2 = bt1.first; m.valid2 = bt1.valid;
                 auto& job = hdr->jobs[idx];
                 store_block_job_meta<MemOps>(&job, m);
+                for (uint32_t n = 0u; n < A_shared; ++n) {
+                    MemOps::store32(&hdr->paired_half_done[idx][n].value, 0u);
+                }
                 MemOps::store32(&job.claim_dom0.value, kGmmClaimDoneSentinel - split_n);
                 MemOps::store32(&job.claim_dom1.value, kGmmClaimDoneSentinel - (num_tiles - split_n));
                 MemOps::store32(&job.done_tiles.value, 0u);
@@ -1092,6 +1097,9 @@ public:
             auto& bt = blocks[s];
             const bool is_routed = (bt.kind == static_cast<uint32_t>(BlockKind::kRouted));
             uint32_t task_flags = 0u;
+            if (layer == 2u && allow_w0 && !external_dispatcher) {
+                task_flags |= static_cast<uint32_t>(GmmTaskFlags::kAllActReady);
+            }
             if (is_routed && experts[bt.expert].count_known != 0u) {
                 const uint32_t prev_dispatched = (layer == 1u) ? experts[bt.expert].w1_dispatched_blocks
                                                                : experts[bt.expert].w2_dispatched_blocks;
@@ -1167,6 +1175,9 @@ public:
             auto& bt1 = blocks[s1];
             const bool is_routed = (bt0.kind == static_cast<uint32_t>(BlockKind::kRouted));
             uint32_t task_flags = 0u;
+            if (layer == 2u && allow_w0 && !external_dispatcher) {
+                task_flags |= static_cast<uint32_t>(GmmTaskFlags::kAllActReady);
+            }
             if (is_routed && experts[bt0.expert].count_known != 0u) {
                 const uint32_t prev_dispatched = (layer == 1u) ? experts[bt0.expert].w1_dispatched_blocks
                                                                : experts[bt0.expert].w2_dispatched_blocks;
@@ -1201,6 +1212,9 @@ public:
 
             auto& job = hdr->jobs[idx];
             store_block_job_meta<MemOps>(&job, m);
+            for (uint32_t n = 0u; n < num_n512; ++n) {
+                MemOps::store32(&hdr->paired_half_done[idx][n].value, 0u);
+            }
             MemOps::store32(&job.claim_dom0.value, kGmmClaimDoneSentinel - split_n);
             MemOps::store32(&job.claim_dom1.value, kGmmClaimDoneSentinel - (num_tiles - split_n));
             MemOps::store32(&job.done_tiles.value, 0u);

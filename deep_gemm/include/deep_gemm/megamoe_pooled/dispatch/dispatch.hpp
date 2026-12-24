@@ -881,15 +881,10 @@ void vf_split32_emit_block_plan(
             asc_syncthreads();
             constexpr uint32_t kTicketsPerBlk =
                 (kSplit32RxMode == 2u) ? kSplit32ChunksPerBlock : kSplit32OffloadChunks;
-            constexpr bool kEnableFastHalf =
-                (kSplit32RxMode == 2u) && (kSplit32ChunkRows == 32u) && (kSplit32FastBlocks > 0u);
-            const uint32_t fast_blks = (kEnableFastHalf && num_rx_helpers > 0u) ? kSplit32FastBlocks : 0u;
-            const bool is_fast_blk = (fast_blks > 0u) && (b < fast_blks);
-            const uint32_t cur_tickets = is_fast_blk ? (kTicketsPerBlk * 2u) : kTicketsPerBlk;
-            if (ub_err[0] == 0u && m < cur_tickets) {
+            if (ub_err[0] == 0u && m < kTicketsPerBlk) {
                 // Blocks [0 .. rx_only_blocks) route ONLY to dedicated RX helpers (0..num_rx_helpers-1).
-                // For b < fast_blks (RX_MODE=2, CHUNK_ROWS=32), split each 32-row chunk into two 16-row
-                // half-chunks (8 tickets/block) so 8 idle dedicated RX helpers copy Block 0..3 in ~2.1 us!
+                // In RX_MODE=2/3, b >= rx_only_blocks starts at TX helpers (w8..15 first, finishing at
+                // ~35-41 us) with an exact gap-free per-helper sequence bijection (ZERO CAS/atomics!).
 #ifndef DG_SPLIT32_RX_ONLY_MULT
 #define DG_SPLIT32_RX_ONLY_MULT 1u
 #endif
@@ -899,20 +894,15 @@ void vf_split32_emit_block_plan(
                     : (kRxOnlyMult * num_rx_helpers);
                 uint32_t h = 0u;
                 uint32_t seq = 0u;
-                const uint32_t fast_pre = fast_blks * (kTicketsPerBlk * 2u);
-                if (is_fast_blk) {
-                    const uint32_t g_idx = b * (kTicketsPerBlk * 2u) + m;
-                    h = g_idx % num_rx_helpers;
-                    seq = g_idx / num_rx_helpers;
-                } else if (b < rx_only_blocks) {
-                    const uint32_t g_idx = fast_pre + (b - fast_blks) * kTicketsPerBlk + m;
+                if (b < rx_only_blocks) {
+                    const uint32_t g_idx = b * kTicketsPerBlk + m;
                     h = g_idx % num_rx_helpers;
                     seq = g_idx / num_rx_helpers;
                 } else {
                     const uint32_t g2 = (b - rx_only_blocks) * kTicketsPerBlk + m;
                     if constexpr (kSplit32RxMode >= 2u) {
                         h = (num_rx_helpers + g2) % total_helpers;
-                        const uint32_t pre_chunks = fast_pre + (rx_only_blocks - fast_blks) * kTicketsPerBlk;
+                        const uint32_t pre_chunks = rx_only_blocks * kTicketsPerBlk;
                         const uint32_t h_base = (h < num_rx_helpers)
                             ? ((pre_chunks / num_rx_helpers) +
                                ((h < (pre_chunks % num_rx_helpers)) ? 1u : 0u))
@@ -927,22 +917,10 @@ void vf_split32_emit_block_plan(
                 auto* ts = helper_rings +
                            static_cast<uint64_t>(h) * kSplit32HelperRingDepth +
                            (seq & (kSplit32HelperRingDepth - 1u));
-                uint64_t pay = kSplit32DummyTicketPayload;
-                if (is_fast_blk) {
-                    const uint32_t c_id = m >> 1u;
-                    const uint32_t half_mode = (m & 1u) + 1u;  // 1 = [0..16), 2 = [16..32)
-                    const uint32_t row_start = c_id * kSplit32ChunkRows + ((half_mode == 2u) ? 16u : 0u);
-                    if (job != nullptr && row_start < valid) {
-                        pay = (static_cast<uint64_t>(half_mode) << 16u) |
-                              (static_cast<uint64_t>(job_idx) << 8u) |
-                              static_cast<uint64_t>(c_id);
-                    }
-                } else {
-                    const uint32_t chunk_id = (kSplit32RxMode == 2u) ? m : (m + 1u);
-                    if (job != nullptr && m < offload_chunks) {
-                        pay = (static_cast<uint64_t>(job_idx) << 8u) | static_cast<uint64_t>(chunk_id);
-                    }
-                }
+                const uint32_t chunk_id = (kSplit32RxMode == 2u) ? m : (m + 1u);
+                const uint64_t pay = (job != nullptr && m < offload_chunks)
+                    ? ((static_cast<uint64_t>(job_idx) << 8u) | static_cast<uint64_t>(chunk_id))
+                    : kSplit32DummyTicketPayload;
                 asc_stcg(&ts->payload, pay);
                 asc_threadfence();
                 asc_stcg(&ts->stamp, (static_cast<uint64_t>(epoch) << 32u) | static_cast<uint64_t>(seq));
@@ -4757,7 +4735,7 @@ struct DeviceIO {
     template <bool kEnableTrace>
     __aicore__ void execute_split32_chunk_copy(
         const DispatchPrivateLayout& l, DispatchTrace<kEnableTrace>& trace,
-        uint32_t job_idx, uint32_t chunk_idx, uint32_t half_mode = 0u
+        uint32_t job_idx, uint32_t chunk_idx
     ) {
         auto* job = region_ptr<Split32BlockJob>(
             run.workspace_base, run.regions.d_send_staging, l.split32_job_ring_off) + job_idx;
@@ -4777,16 +4755,11 @@ struct DeviceIO {
         const uint32_t valid = ub_cm->valid;
         const uint32_t owner_id = ub_cm->owner_id;
         const uint32_t rem = (valid > begin) ? (valid - begin) : 0u;
-        const uint32_t chunk_rows = (rem < kSplit32ChunkRows) ? rem : kSplit32ChunkRows;
-        const uint32_t sub_off = (half_mode == 2u) ? 16u : 0u;
-        const uint32_t sub_rows = (half_mode == 0u)
-            ? chunk_rows
-            : ((chunk_rows > sub_off) ? ((chunk_rows - sub_off < 16u) ? (chunk_rows - sub_off) : 16u) : 0u);
-        if (sub_rows > 0u) {
+        const uint32_t rows = (rem < kSplit32ChunkRows) ? rem : kSplit32ChunkRows;
+        if (rows > 0u) {
             mte_copy_routed_block_payload<kSplit32CopyRows, kUbS32CopyBufOff, kSplit32CopyStageBytes>(
-                split32_payload, 0u, sub_rows, ub_base, run, l,
-                s, sub_rows, ub_cm->row_src + sub_off, ub_cm->row_token + sub_off,
-                ub_cm->row_seq + sub_off, nullptr, begin + sub_off,
+                split32_payload, 0u, rows, ub_base, run, l,
+                s, rows, ub_cm->row_src, ub_cm->row_token, ub_cm->row_seq, nullptr, begin,
                 /*flat_inbox_seq=*/true);
             pipe_fence<PIPE_MTE3, PIPE_S>(5u);
         }
@@ -4801,7 +4774,7 @@ struct DeviceIO {
             }
         }
         if constexpr (kEnableTrace) {
-            trace.record(TraceEvent::kRecvHelpCopy, t_help, trace.now(), b, owner_id, sub_rows, kTraceSideRecv);
+            trace.record(TraceEvent::kRecvHelpCopy, t_help, trace.now(), b, owner_id, rows, kTraceSideRecv);
         }
     }
 
@@ -4854,9 +4827,8 @@ struct DeviceIO {
         const uint64_t pay = DeviceMemOps::load64(&ts->payload);
         ++my_seq;
         if (pay == kSplit32DummyTicketPayload) return true;
-        execute_split32_chunk_copy(l, trace, static_cast<uint32_t>((pay >> 8u) & 0xffu),
-                                   static_cast<uint32_t>(pay & 0xffu),
-                                   static_cast<uint32_t>((pay >> 16u) & 0x3u));
+        execute_split32_chunk_copy(l, trace, static_cast<uint32_t>(pay >> 8u),
+                                   static_cast<uint32_t>(pay & 0xffu));
         return true;
     }
 
@@ -6023,10 +5995,7 @@ struct DeviceIO {
                     if (stopped()) return false;
                     backoff();
                 }
-                constexpr bool kEnableFastHalf =
-                    (kSplit32RxMode == 2u) && (kSplit32ChunkRows == 32u) && (kSplit32FastBlocks > 0u);
-                const bool is_fast_blk = kEnableFastHalf && (num_rx_helpers > 0u) && (b < kSplit32FastBlocks);
-                n_chunks = is_fast_blk ? ceil_div_u32(valid, 16u) : ceil_div_u32(valid, kSplit32ChunkRows);
+                n_chunks = ceil_div_u32(valid, kSplit32ChunkRows);
                 offload_chunks = (kSplit32RxMode == 2u) ? n_chunks : ((n_chunks > 0u) ? (n_chunks - 1u) : 0u);
                 atomic_add_ctrl(l, kCtrlCopyBlocksPending, 1u);
                 DeviceMemOps::store32(&offer_job->rem_chunks, n_chunks);

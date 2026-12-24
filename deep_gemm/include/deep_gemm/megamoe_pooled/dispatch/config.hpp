@@ -172,16 +172,6 @@ inline constexpr uint32_t kSplit32RxMode = static_cast<uint32_t>(DG_SPLIT32_RX_M
 #endif
 inline constexpr uint32_t kSplit32RxOnlyBlocks = static_cast<uint32_t>(DG_SPLIT32_RX_ONLY_BLOCKS);
 
-//   DG_SPLIT32_FAST_BLOCKS:
-//     Number of earliest blocks (b < FAST_BLOCKS) split into 8 x 16-row half-chunks across 8 idle
-//     dedicated RX helpers (RX_MODE=2, CHUNK_ROWS=32) to cut Block 0..3 copy latency in half (~4.3 -> ~2.1 us).
-#ifndef DG_SPLIT32_FAST_BLOCKS
-#define DG_SPLIT32_FAST_BLOCKS 4u
-#endif
-inline constexpr uint32_t kSplit32FastBlocks = static_cast<uint32_t>(DG_SPLIT32_FAST_BLOCKS);
-static_assert(kSplit32FastBlocks <= kSplit32RxOnlyBlocks,
-              "DG_SPLIT32_FAST_BLOCKS must be <= DG_SPLIT32_RX_ONLY_BLOCKS");
-
 //   DG_SPLIT32_CHUNK_ROWS:
 //     Rows per Split32 RX copy chunk (must divide kBlockM=128: 16, 32, 64, or 128).
 #ifndef DG_SPLIT32_CHUNK_ROWS

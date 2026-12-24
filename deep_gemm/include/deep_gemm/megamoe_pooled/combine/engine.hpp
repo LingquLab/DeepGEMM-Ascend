@@ -1045,15 +1045,30 @@ struct Engine {
                 }
             }
             // Also release any remaining owned block_free slots immediately after Reduce
-            // so S0 does not wait another full step() round-trip before publishing CEnd.
+            // via 1-warp SIMT (~0.5 us vs ~8.5 us serial) so S0 publishes CEnd without delay.
             if (id > 0u && id < g.send && !failed && !releases_done) {
                 const uint32_t slots = io.run.shape.num_block_slots;
                 if (id < slots) {
                     const uint32_t owned = 1u + (slots - 1u - id) / g.send;
-                    bool stop_checked = true;
-                    for (uint32_t j = 0; j < owned; ++j) {
-                        if (!release(id + release_cursor * g.send, stop_checked)) break;
-                        if (++release_cursor == owned) release_cursor = 0;
+                    bool used_fast = false;
+                    if constexpr (requires(uint32_t* buf) { io.release_owned_fast(id, g, owned, buf); }) {
+                        uint32_t ready_wanted[8]{};
+                        if (io.release_owned_fast(id, g, owned, ready_wanted)) {
+                            io.acquire_barrier();
+                            for (uint32_t j = 0u; j < owned; ++j) {
+                                if (ready_wanted[j] != 0u) {
+                                    io.store(io.run.regions.block_free, id + j * g.send, ready_wanted[j]);
+                                }
+                            }
+                            used_fast = true;
+                        }
+                    }
+                    if (!used_fast) {
+                        bool stop_checked = true;
+                        for (uint32_t j = 0; j < owned; ++j) {
+                            if (!release(id + release_cursor * g.send, stop_checked)) break;
+                            if (++release_cursor == owned) release_cursor = 0;
+                        }
                     }
                     finish_releases();
                 }
@@ -1154,12 +1169,37 @@ struct Engine {
             const uint32_t slots = io.run.shape.num_block_slots;
             if (!failed && !releases_done && id < slots) {
                 const uint32_t owned = 1u + (slots - 1u - id) / g.send;
-                const uint32_t max_rel = (d_ended && submitted == total_blocks)
-                    ? owned : (owned < kLookahead ? owned : kLookahead);
-                bool stop_checked = step_stop_clean;
-                for (uint32_t j = 0; j < max_rel; ++j) {
-                    if (!release(id + release_cursor * g.send, stop_checked)) break;
-                    if (++release_cursor == owned) release_cursor = 0;
+                bool used_fast = false;
+                if (d_ended && submitted == total_blocks) {
+                    if constexpr (requires(uint32_t* buf) { io.release_owned_fast(id, g, owned, buf); }) {
+                        uint32_t ready_wanted[8]{};
+                        if (io.release_owned_fast(id, g, owned, ready_wanted)) {
+                            bool any_ready = false;
+                            for (uint32_t j = 0u; j < owned; ++j) {
+                                if (ready_wanted[j] != 0u) { any_ready = true; break; }
+                            }
+                            if (any_ready) {
+                                io.acquire_barrier();
+                                if (step_stop_clean || !worker_stopped(StopSite::free_slot)) {
+                                    for (uint32_t j = 0u; j < owned; ++j) {
+                                        if (ready_wanted[j] != 0u) {
+                                            io.store(io.run.regions.block_free, id + j * g.send, ready_wanted[j]);
+                                        }
+                                    }
+                                }
+                            }
+                            used_fast = true;
+                        }
+                    }
+                }
+                if (!used_fast) {
+                    const uint32_t max_rel = (d_ended && submitted == total_blocks)
+                        ? owned : (owned < kLookahead ? owned : kLookahead);
+                    bool stop_checked = step_stop_clean;
+                    for (uint32_t j = 0; j < max_rel; ++j) {
+                        if (!release(id + release_cursor * g.send, stop_checked)) break;
+                        if (++release_cursor == owned) release_cursor = 0;
+                    }
                 }
             }
             if (!failed) {

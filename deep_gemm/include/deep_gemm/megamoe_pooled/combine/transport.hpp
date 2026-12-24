@@ -424,6 +424,40 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_poll_finish_signals(
     }
 }
 
+// 1-warp SIMT parallel readiness check for all slots owned by Send worker `id`
+// (s = id + j * g_send, j < owned <= 8). Checks block_free[s], g_done[s], and all
+// g_send send_done[s, 0..g_send-1] in parallel (~0.5 us vs ~8.5 us serial).
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_check_owned_release(
+    __gm__ uint32_t* g_done_base,
+    __gm__ uint32_t* send_done_base,
+    __gm__ uint32_t* block_free_base,
+    uint32_t id, uint32_t g_send, uint32_t owned,
+    __ubuf__ uint32_t* out_wanted) {
+    constexpr uint32_t kSigWords = static_cast<uint32_t>(kSignalStrideBytes / sizeof(uint32_t));
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    for (uint32_t j = 0u; j < owned; ++j) {
+        const uint32_t s = id + j * g_send;
+        const uint32_t freed = asc_ldcg(block_free_base + s * kSigWords);
+        const uint32_t wanted = freed + 1u;
+        bool miss = false;
+        if (wanted == 0u) {
+            miss = true;
+        } else if (lane == 0u) {
+            if (asc_ldcg(g_done_base + s * kSigWords) != wanted) miss = true;
+        }
+        if (!miss) {
+            for (uint32_t i = lane; i < g_send && !miss; i += 32u) {
+                const uint64_t idx = uint64_t{s} * g_send + i;
+                if (asc_ldcg(send_done_base + idx * kSigWords) != wanted) miss = true;
+            }
+        }
+        const uint32_t mm = asc_ballot(miss);
+        if (lane == 0u) {
+            out_wanted[j] = (mm == 0u) ? wanted : 0u;
+        }
+    }
+}
+
 // 1-warp SIMT parallel probe of up to kRowBatchBlocks (12) consecutive
 // (plan_ready[s], g_done[s]) signal pairs via uncached asc_ldcg.
 // Writes plan_ready[k] to out[k] and g_done[k] to out[16 + k].

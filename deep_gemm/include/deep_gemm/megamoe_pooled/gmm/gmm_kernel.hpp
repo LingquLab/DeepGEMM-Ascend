@@ -493,6 +493,9 @@ public:
         const uint64_t tile_t0 = trace_.now();
         bool aborted_mid_tile = false;
         const uint32_t early_flush_k = is_linear1 ? (3u * kBlockK) : (2u * kBlockK);
+        // GMM1 has all H scale factors ready at XReady (load 32 pairs = K=2048 per chunk);
+        // GMM2 must only read SF2 for k_block AFTER ActReady[s, k_block] is observed (4 pairs = K=256).
+        const uint32_t eff_sf_chunk = is_linear1 ? kNumSFPairsPerChunk256 : kSFPairsPerKBlock;
         const uint64_t w_half_byte_off = static_cast<uint64_t>(n_half) * (kBlockN256 * 32u);
 
         for (uint32_t k_idx = 0u; k_idx < num_k; k_idx += kBlockK) {
@@ -500,8 +503,8 @@ public:
             const uint32_t k_block = k_idx / kBlockK;
             const uint32_t sf_pair_idx = k_idx / MX_SF_DIVISOR;
             const uint32_t num_chunk_pairs =
-                (sf_pair_idx + kNumSFPairsPerChunk256 <= num_sf_pairs)
-                    ? kNumSFPairsPerChunk256
+                (sf_pair_idx + eff_sf_chunk <= num_sf_pairs)
+                    ? eff_sf_chunk
                     : (num_sf_pairs - sf_pair_idx);
 
             // 1. Load half-N (256 cols) of NZ weights & WSF into L1B_256 / L1SFB_256
@@ -514,7 +517,7 @@ public:
                 w_l2_hint,
                 kBlockN * 32u, kBlockN256 * 32u);
 
-            const bool load_sf_chunk = (sf_pair_idx % kNumSFPairsPerChunk256 == 0u);
+            const bool load_sf_chunk = (sf_pair_idx % eff_sf_chunk == 0u);
             if (load_sf_chunk) {
                 wait<PIPE_MTE1, PIPE_MTE2>(kSFEmpty, sf_stage_idx_);
                 copy_gm_to_l1_mx(
@@ -625,7 +628,7 @@ public:
             wait<PIPE_MTE2, PIPE_MTE1>(kL1AFull, l1_stage_idx_);
             for (uint32_t k_mad_idx = 0u; k_mad_idx < valid_k; k_mad_idx += kMadK256) {
                 const uint32_t sf_pair_in_chunk =
-                    (sf_pair_idx + k_mad_idx / MX_SF_DIVISOR) % kNumSFPairsPerChunk256;
+                    (sf_pair_idx + k_mad_idx / MX_SF_DIVISOR) % eff_sf_chunk;
                 const auto l0a_mad0 = l0a_ptr<float8_e4m3_t>(
                     kMadM256, kMadK256, l0b_stage_idx_ * kL0AStageBytes).as_mad_aligned(aligned_valid_m0, kMadK256);
                 const auto l0a_mad1 = l0a_ptr<float8_e4m3_t>(
@@ -672,7 +675,7 @@ public:
             // 5. Release L1/SF credits
             notify<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx_);
             l1_stage_idx_ = (l1_stage_idx_ + 1u) % kNumL1AStages;
-            if ((sf_pair_idx + kSFPairsPerKBlock) % kNumSFPairsPerChunk256 == 0u ||
+            if ((sf_pair_idx + kSFPairsPerKBlock) % eff_sf_chunk == 0u ||
                 k_idx + valid_k == num_k) {
                 notify<PIPE_MTE1, PIPE_MTE2>(kSFEmpty, sf_stage_idx_);
                 sf_stage_idx_ = (sf_stage_idx_ + 1u) % kNumSFStages;

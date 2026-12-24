@@ -161,7 +161,9 @@ __aicore__ inline ReduceRange reduce_range(uint32_t id, uint32_t n, uint32_t num
             split = static_cast<uint32_t>(
                 (uint64_t{num_tokens} * weight_ded + (weight_all - 1u)) / weight_all);
         } else {
-            const uint32_t head_start = (is_fused_dc32(flags) && n >= 48u) ? 1u : kDedicatedReduceHeadStartTokens;
+            const uint32_t head_start = (is_fused_dc32(flags) && n >= 48u)
+                ? (n >= 60u ? 2u : 1u)
+                : kDedicatedReduceHeadStartTokens;
             const uint64_t extra = uint64_t{g.reduce} * head_start;
             if (num_tokens > extra) {
                 const uint64_t rem = (uint64_t{num_tokens - extra} * collab) / (g.reduce + collab);

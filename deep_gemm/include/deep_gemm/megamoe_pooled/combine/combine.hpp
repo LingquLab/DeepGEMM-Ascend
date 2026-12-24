@@ -383,6 +383,21 @@ struct DeviceIO {
         if (!io_free_all && (bits & 4u)) io_free_all = true;
         return true;
     }
+    __aicore__ bool release_owned_fast(uint32_t worker_id, Groups g, uint32_t owned,
+                                       uint32_t* out_wanted_host) const {
+        if (!async_mte || !mte_ops.ub.simt || owned == 0u || owned > 8u) return false;
+        auto* out = reinterpret_cast<__ubuf__ uint32_t*>(uintptr_t{kSimtReadyResultOffset});
+        auto* g_done_base = signal_ptr(run.workspace_base, run.regions.g_done, 0u);
+        auto* send_done_base = signal_ptr(run.workspace_base, run.regions.c_private_progress, 0u);
+        auto* free_base = signal_ptr(run.workspace_base, run.regions.block_free, 0u);
+        asc_vf_call<vf_check_owned_release>(cce::dim3(32u),
+            g_done_base, send_done_base, free_base, worker_id, g.send, owned, out);
+        fence<PIPE_V, PIPE_S>(7u);
+        asc_sync_data_barrier(DSB_UB);
+        __asm__ __volatile__("" ::: "memory");
+        for (uint32_t j = 0u; j < owned; ++j) out_wanted_host[j] = out[j];
+        return true;
+    }
     __aicore__ void flush_ready() { data.flush(); }
     __aicore__ uint32_t service() {
         data.flush();

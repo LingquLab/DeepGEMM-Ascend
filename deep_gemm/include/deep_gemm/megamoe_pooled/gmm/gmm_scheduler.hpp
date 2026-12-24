@@ -475,7 +475,74 @@ public:
 
         auto try_publish_early_shared = [&]() __aicore__ -> bool {
             if (early_sh == 0u) return false;
+            const bool pair_early =
+                ((cfg.reserved & 4194304u) != 0u) && (ng > 1u) && (A_shared <= kGmmMaxPairedN512);
             const uint32_t start_tail = hdr->job_tail_shadow;
+            uint32_t pend_s = kNone;
+            auto emit_single_early = [&](uint32_t s) __aicore__ {
+                auto& bt = blocks[s];
+                bt.phase = static_cast<uint32_t>(BlockTrackPhase::kGmm1Inflight);
+                const uint32_t seq = hdr->job_tail_shadow;
+                const uint32_t idx = seq & kGmmJobRingMask;
+                const uint32_t split_n = (A_shared + 1u) / 2u;
+                GmmBlockJobMeta m{};
+                m.slot = s; m.gen = 1u; m.b = bt.b; m.expert = kNone;
+                m.first = bt.first; m.valid = bt.valid;
+                m.num_tiles = A_shared; m.split_n = split_n;
+                m.layer = 1u; m.kind = static_cast<uint32_t>(BlockKind::kShared);
+                m.flags = 0u; m.allow_w0 = 1u;
+                auto& job = hdr->jobs[idx];
+                store_block_job_meta<MemOps>(&job, m);
+                MemOps::store32(&job.claim_dom0.value, kGmmClaimDoneSentinel - split_n);
+                MemOps::store32(&job.claim_dom1.value, kGmmClaimDoneSentinel - (A_shared - split_n));
+                MemOps::store32(&job.done_tiles.value, 0u);
+                hdr->job_shadow[idx].slot = s;
+                hdr->job_shadow[idx].gen = 1u;
+                hdr->job_shadow[idx].layer = 1u;
+                hdr->job_shadow[idx].num_tiles = A_shared;
+                hdr->job_shadow[idx].retired = 0u;
+                hdr->job_shadow[idx].kind = static_cast<uint32_t>(BlockKind::kShared);
+                hdr->job_shadow[idx].slot2 = kNone;
+                hdr->job_shadow[idx].gen2 = 0u;
+                hdr->job_shadow[idx].paired = 0u;
+                hdr->job_tail_shadow = seq + 1u;
+                ++hdr->active_jobs;
+            };
+            auto emit_paired_early = [&](uint32_t s0, uint32_t s1) __aicore__ {
+                auto& bt0 = blocks[s0];
+                auto& bt1 = blocks[s1];
+                bt0.phase = static_cast<uint32_t>(BlockTrackPhase::kGmm1Inflight);
+                bt1.phase = static_cast<uint32_t>(BlockTrackPhase::kGmm1Inflight);
+                const uint32_t seq = hdr->job_tail_shadow;
+                const uint32_t idx = seq & kGmmJobRingMask;
+                const uint32_t num_tiles = 2u * A_shared;
+                const uint32_t split_n = ((A_shared + 1u) / 2u) * 2u;
+                GmmBlockJobMeta m{};
+                m.slot = s0; m.gen = 1u; m.b = bt0.b; m.expert = kNone;
+                m.first = bt0.first; m.valid = bt0.valid;
+                m.num_tiles = num_tiles; m.split_n = split_n;
+                m.layer = 1u; m.kind = static_cast<uint32_t>(BlockKind::kShared);
+                m.flags = 0u; m.allow_w0 = 1u;
+                m.paired = 1u;
+                m.slot2 = s1; m.gen2 = 1u; m.b2 = bt1.b;
+                m.first2 = bt1.first; m.valid2 = bt1.valid;
+                auto& job = hdr->jobs[idx];
+                store_block_job_meta<MemOps>(&job, m);
+                MemOps::store32(&job.claim_dom0.value, kGmmClaimDoneSentinel - split_n);
+                MemOps::store32(&job.claim_dom1.value, kGmmClaimDoneSentinel - (num_tiles - split_n));
+                MemOps::store32(&job.done_tiles.value, 0u);
+                hdr->job_shadow[idx].slot = s0;
+                hdr->job_shadow[idx].gen = 1u;
+                hdr->job_shadow[idx].layer = 1u;
+                hdr->job_shadow[idx].num_tiles = num_tiles;
+                hdr->job_shadow[idx].retired = 0u;
+                hdr->job_shadow[idx].kind = static_cast<uint32_t>(BlockKind::kShared);
+                hdr->job_shadow[idx].slot2 = s1;
+                hdr->job_shadow[idx].gen2 = 1u;
+                hdr->job_shadow[idx].paired = 1u;
+                hdr->job_tail_shadow = seq + 1u;
+                ++hdr->active_jobs;
+            };
             for (uint32_t s = 0u; s < early_sh; ++s) {
                 auto& bt = blocks[s];
                 if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kFree)) continue;
@@ -501,31 +568,18 @@ public:
                 bt.valid = d_valid;
                 bt.gu_done = 0u;
                 bt.z_done = 0u;
-                bt.phase = static_cast<uint32_t>(BlockTrackPhase::kGmm1Inflight);
                 ++hdr->discovered_blocks;
-
-                const uint32_t seq = hdr->job_tail_shadow;
-                const uint32_t idx = seq & kGmmJobRingMask;
-                const uint32_t split_n = (A_shared + 1u) / 2u;
-                GmmBlockJobMeta m{};
-                m.slot = s; m.gen = 1u; m.b = d_b; m.expert = kNone;
-                m.first = d_first; m.valid = d_valid;
-                m.num_tiles = A_shared; m.split_n = split_n;
-                m.layer = 1u; m.kind = static_cast<uint32_t>(BlockKind::kShared);
-                m.flags = 0u; m.allow_w0 = 1u;
-                auto& job = hdr->jobs[idx];
-                store_block_job_meta<MemOps>(&job, m);
-                MemOps::store32(&job.claim_dom0.value, kGmmClaimDoneSentinel - split_n);
-                MemOps::store32(&job.claim_dom1.value, kGmmClaimDoneSentinel - (A_shared - split_n));
-                MemOps::store32(&job.done_tiles.value, 0u);
-                hdr->job_shadow[idx].slot = s;
-                hdr->job_shadow[idx].gen = 1u;
-                hdr->job_shadow[idx].layer = 1u;
-                hdr->job_shadow[idx].num_tiles = A_shared;
-                hdr->job_shadow[idx].retired = 0u;
-                hdr->job_shadow[idx].kind = static_cast<uint32_t>(BlockKind::kShared);
-                hdr->job_tail_shadow = seq + 1u;
-                ++hdr->active_jobs;
+                if (!pair_early) {
+                    emit_single_early(s);
+                } else if (pend_s == kNone) {
+                    pend_s = s;
+                } else {
+                    emit_paired_early(pend_s, s);
+                    pend_s = kNone;
+                }
+            }
+            if (pend_s != kNone) {
+                emit_single_early(pend_s);
             }
             if (hdr->job_tail_shadow != start_tail) {
                 MemOps::barrier_ddr();

@@ -83,20 +83,22 @@ struct Reducer {
             (void)t; (void)ids; (void)count;
             return true;
         } else {
+            // Probe the very last 2B of each row (high 16 bits of the final uint32_t),
+            // which is the last beat to land in ascending URMA/MTE writes.
             const uint32_t row_bytes = run.shape.hidden * 2u;
-            const uint32_t last_chunk_off = (row_bytes - 1u) & ~static_cast<uint32_t>(kCombineReturnRowAlignBytes - 1u);
+            const uint32_t tail_word_off = row_bytes - 4u;
             const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
             const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
-                return_bank_offset(run.shape, run.epoch) + last_chunk_off;
+                return_bank_offset(run.shape, run.epoch) + tail_word_off;
             for (uint32_t k = 0u; k < count; ++k) {
                 const auto* ptr = reinterpret_cast<__gm__ const uint32_t*>(ret_base + uint64_t{ids[k]} * row_stride);
-                if (static_cast<uint16_t>(DeviceMemOps::load32(ptr)) == kCombineSentinelBF16) return false;
+                if (static_cast<uint16_t>(DeviceMemOps::load32(ptr) >> 16u) == kCombineSentinelBF16) return false;
             }
             if (run.shape.num_shared_experts) {
                 const uint64_t sh_base = run.workspace_base + run.regions.shared_out.offset +
-                    shared_out_bank_offset(run.shape, run.epoch) + last_chunk_off;
+                    shared_out_bank_offset(run.shape, run.epoch) + tail_word_off;
                 const auto* ptr = reinterpret_cast<__gm__ const uint32_t*>(sh_base + uint64_t{t} * row_stride);
-                if (static_cast<uint16_t>(DeviceMemOps::load32(ptr)) == kCombineSentinelBF16) return false;
+                if (static_cast<uint16_t>(DeviceMemOps::load32(ptr) >> 16u) == kCombineSentinelBF16) return false;
             }
             return true;
         }
@@ -124,10 +126,10 @@ struct Reducer {
                 DeviceMemOps::store64(&timeline->reduce_emit, DeviceMemOps::now_cycle());
 #endif
             if (run.shape.num_shared_experts) {
-                mega_moe::vf_combine_reduce_sentinel_512b_start<true>(
+                mega_moe::vf_combine_reduce_sentinel_all<true>(
                     input, output, count, run.shape.hidden, status_buf, stage);
             } else {
-                mega_moe::vf_combine_reduce_sentinel_512b_start<false>(
+                mega_moe::vf_combine_reduce_sentinel_all<false>(
                     input, output, count, run.shape.hidden, status_buf, stage);
             }
             deep_gemm::notify<PIPE_V, PIPE_MTE2>(PipeEvent<PIPE_V, PIPE_MTE2>{stage});
@@ -154,8 +156,12 @@ struct Reducer {
             return;
         } else {
             if (!ub.ok || !num_reducers || reduce_id >= num_reducers) return;
+            // Write 32B 0xFFFF sentinels to the TAIL (+96..127) of every 128B L2
+            // sector (covers both 128B MTE L2 sectors and 512B URMA chunk tails).
+            constexpr uint32_t kSectorBytes = 128u;
+            constexpr uint32_t kTailOffset = kSectorBytes - 32u;
             const uint32_t row_stride = static_cast<uint32_t>(return_row_stride_bytes(run.shape.hidden));
-            const uint32_t chunks_per_row = row_stride >> 9u;
+            const uint32_t chunks_per_row = row_stride >> 7u;
             if (!chunks_per_row) return;
             // finish() has already drained all MTE2/V/MTE3 events; ub.input[0] is
             // 512B-aligned and free to hold the 256B 0xFFFF template.
@@ -174,13 +180,13 @@ struct Reducer {
             if (ret_begin < ret_end) {
                 uint32_t rem = (ret_end - ret_begin) * chunks_per_row;
                 uint64_t addr = run.workspace_base + run.regions.return_buf.offset +
-                    return_bank_offset(run.shape, run.epoch, true) + uint64_t{ret_begin} * row_stride;
+                    return_bank_offset(run.shape, run.epoch, true) + uint64_t{ret_begin} * row_stride + kTailOffset;
                 while (rem > 0u) {
                     const uint32_t n = rem < kBurstMax ? rem : kBurstMax;
                     asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(addr), tmpl_u8,
                                          static_cast<uint16_t>(n), 32u, asc_store_l2_cache_mode::NOTALLOC_CLEAN,
-                                         static_cast<uint32_t>(kCombineReturnRowAlignBytes), 0u);
-                    addr += uint64_t{n} << 9u;
+                                         kSectorBytes, 0u);
+                    addr += uint64_t{n} << 7u;
                     rem -= n;
                 }
             }
@@ -192,13 +198,13 @@ struct Reducer {
                 if (sh_begin < sh_end) {
                     uint32_t rem = (sh_end - sh_begin) * chunks_per_row;
                     uint64_t addr = run.workspace_base + run.regions.shared_out.offset +
-                        shared_out_bank_offset(run.shape, run.epoch, true) + uint64_t{sh_begin} * row_stride;
+                        shared_out_bank_offset(run.shape, run.epoch, true) + uint64_t{sh_begin} * row_stride + kTailOffset;
                     while (rem > 0u) {
                         const uint32_t n = rem < kBurstMax ? rem : kBurstMax;
                         asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(addr), tmpl_u8,
                                              static_cast<uint16_t>(n), 32u, asc_store_l2_cache_mode::NOTALLOC_CLEAN,
-                                             static_cast<uint32_t>(kCombineReturnRowAlignBytes), 0u);
-                        addr += uint64_t{n} << 9u;
+                                             kSectorBytes, 0u);
+                        addr += uint64_t{n} << 7u;
                         rem -= n;
                     }
                 }

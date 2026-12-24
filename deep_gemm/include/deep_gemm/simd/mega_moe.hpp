@@ -534,17 +534,15 @@ __simd_callee__ inline void combine_reduce_sentinel_start_vec(__ubuf__ bfloat16_
     }
 }
 
-// Stage 15B: Fused BF16 combine reduce + 512B-start (offset 0) 2B sentinel check
-// across routed rows [0..num_routed-1] AND optional shared row.
-// Because Ascend A5 URMA & MTE writes are atomic per 512B aligned chunk, lane 0 of
-// the first 256B vector of each 512B chunk (byte offset 0, 512, 1024, ...) covers
-// every full AND trailing partial 512B chunk (works for any H % 128 == 0).
-// Stores lane-0 unsigned max directly into status[status_idx] (0xFFFF iff any 512B
-// chunk sentinel has not yet been overwritten by real payload).
+// Stage 15B-fix: Fused BF16 combine reduce + full-row / 128B-L2-sector-tail 2B
+// sentinel check across routed rows [0..num_routed-1] AND optional shared row.
+// Checks all 128 lanes of every 256B vector with asc_max + asc_reduce_max (zero
+// extra GM loads; covers every 128B MTE L2-sector tail and every 512B URMA chunk
+// tail, so partial ascending beats can never false-pass).
 template <bool kHasShared, uint32_t kNumRouted = 0, typename rmsnorm_type>
-__simd_vf__ inline void vf_combine_reduce_sentinel_512b_start(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type* output,
-                                                              uint32_t num_routed, uint32_t num_channels,
-                                                              __ubuf__ uint16_t* status, uint32_t status_idx) {
+__simd_vf__ inline void vf_combine_reduce_sentinel_all(__ubuf__ bfloat16_t* inputs, __ubuf__ rmsnorm_type* output,
+                                                       uint32_t num_routed, uint32_t num_channels,
+                                                       __ubuf__ uint16_t* status, uint32_t status_idx) {
     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
     static_assert(sizeof(vector_bfloat16_t) == 256);
     const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
@@ -555,17 +553,12 @@ __simd_vf__ inline void vf_combine_reduce_sentinel_512b_start(__ubuf__ bfloat16_
     asc_duplicate_scalar(sentinel_max1, uint16_t{0});
     auto output_ptr = output;
 
-    for (uint32_t channel_idx = 0; channel_idx < num_channels; channel_idx += 2 * kNumChannelsPerVector) {
+    for (uint32_t channel_idx = 0; channel_idx < num_channels; channel_idx += kNumChannelsPerVector) {
         combine_reduce_sentinel_start_vec<kHasShared, true, kNumRouted>(
             inputs, output_ptr, channel_idx, num_routed, num_channels, zero_bf16, sentinel_max0, sentinel_max1);
-        if (channel_idx + kNumChannelsPerVector < num_channels) {
-            combine_reduce_sentinel_start_vec<kHasShared, false, kNumRouted>(
-                inputs, output_ptr, channel_idx + kNumChannelsPerVector, num_routed, num_channels,
-                zero_bf16, sentinel_max0, sentinel_max1);
-        }
     }
     asc_max(sentinel_max0, sentinel_max0, sentinel_max1, mask_b16);
-    // Lane 0 is strictly the unsigned max over byte offset 0 of every 512B chunk.
+    asc_reduce_max(sentinel_max0, sentinel_max0, mask_b16);
     asc_storealign_1st(status, sentinel_max0, static_cast<int32_t>(status_idx));
 }
 

@@ -317,7 +317,8 @@ void vf_build_split32_wqes(
             uint64_t word = 0ull;
             if (lane == 0u) {
                 const uint32_t h = head + bb;
-                const uint64_t fl = is_ready ? static_cast<uint64_t>(r->ready_flags) : 1ull;
+                constexpr uint64_t kDataFlag = (kSplit32OrderMode <= 1u) ? 1ull : 0ull;
+                const uint64_t fl = is_ready ? static_cast<uint64_t>(r->ready_flags) : kDataFlag;
                 word = peer->word0_base | static_cast<uint64_t>(h & (sq_depth - 1u)) | (fl << 16u) |
                        (static_cast<uint64_t>((h & sq_depth) == 0u) << 31u);
             } else if (lane == 1u) {
@@ -403,7 +404,8 @@ void vf_build_split32_wqes(
             uint64_t word = 0ull;
             if (lane == 0u) {
                 const uint32_t h = head + bb;
-                const uint64_t fl = is_ready ? static_cast<uint64_t>(r->ready_flags) : 1ull;
+                constexpr uint64_t kDataFlag = (kSplit32OrderMode <= 1u) ? 1ull : 0ull;
+                const uint64_t fl = is_ready ? static_cast<uint64_t>(r->ready_flags) : kDataFlag;
                 word = peer->word0_base | static_cast<uint64_t>(h & (sq_depth - 1u)) | (fl << 16u) |
                        (static_cast<uint64_t>((h & sq_depth) == 0u) << 31u);
             } else if (lane == 1u) {
@@ -486,9 +488,8 @@ void vf_build_split32_wqes(
         uint64_t word = 0ull;
         if (lane == 0u) {
             const uint32_t h = head + bb;
-            // Data/SF/Meta carry 0x01 (URMA_RELAX_ORDER) so sibling writes run in parallel
-            // while establishing a strict UB/URMA ordering dependency with the tail SO Ready WQE.
-            const uint64_t fl = is_ready ? static_cast<uint64_t>(r->ready_flags) : 1ull;
+            constexpr uint64_t kDataFlag = (kSplit32OrderMode <= 1u) ? 1ull : 0ull;
+            const uint64_t fl = is_ready ? static_cast<uint64_t>(r->ready_flags) : kDataFlag;
             word = peer->word0_base | static_cast<uint64_t>(h & (sq_depth - 1u)) | (fl << 16u) |
                    (static_cast<uint64_t>((h & sq_depth) == 0u) << 31u);
         } else if (lane == 1u) {

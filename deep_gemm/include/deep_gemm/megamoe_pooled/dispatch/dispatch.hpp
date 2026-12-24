@@ -5043,13 +5043,23 @@ struct DeviceIO {
                     }
                 }
 
+                constexpr uint32_t kReadyBaseFlag =
+                    (kSplit32OrderMode <= 1u) ? DispatchQueue::kRelaxOrderFlags : 0u;
+                constexpr uint32_t kReadyLeadFlag =
+                    (kSplit32OrderMode == 1u) ? DispatchQueue::kStrongOrderFlags
+                                              : DispatchQueue::kOrderedFlags;  // 0x0E (SO|COMP|FENCE)
                 uint32_t ready_bb_cursor = dm_bbs + d_cnt;
                 uint32_t first_ready_idx = (d_cnt > 0u) ? nr_cur : kNone;
                 uint32_t last_ready_idx = (d_cnt > 0u) ? (nr_cur + d_cnt - 1u) : kNone;
+                if constexpr (kSplit32DeferE0Ready != 0u) {
+                    for (uint32_t d = 0u; d < d_cnt; ++d) {
+                        ub_ranges[nr_cur + d].ready_flags = kReadyBaseFlag;
+                    }
+                }
                 for (uint32_t k = 0u; k < nr_cur; ++k) {
                     if (ub_ranges[k].ready_bb == kNone) continue;
                     ub_ranges[k].ready_bb = ready_bb_cursor++;
-                    ub_ranges[k].ready_flags = DispatchQueue::kRelaxOrderFlags;  // 0x01 (RO)
+                    ub_ranges[k].ready_flags = kReadyBaseFlag;
                     if (first_ready_idx == kNone) first_ready_idx = k;
                     last_ready_idx = k;
                 }
@@ -5058,17 +5068,21 @@ struct DeviceIO {
                 const uint32_t bb_cur = dm_bbs + total_readys;
                 const uint32_t rem_sq_bbs = (free_bb > bb_cur) ? (free_bb - bb_cur) : 0u;
                 const bool need_so = (total_rows_db > 0u) || ((d_cnt > 0u) && deferred_has_data[sq_slot]);
-                // Only request a CQE on the final Doorbell of an SQ drain boundary or when SQ is >50% full.
-                // Data-only deferred Doorbells (total_readys == 0) emit 0 Ready / 0 SO / 0 CQE.
+                // Mode 2 keeps CQE on every Ready Doorbell (e3b3d85); modes 0/1/3 emit CQE only at drain
+                // boundaries or SQ >50% high-water. Data-only deferred Doorbells emit 0 Ready / 0 SO / 0 CQE.
                 const bool emit_cqe = (total_readys > 0u) &&
-                                      ((emit_final_cqe && (cur_e >= e_end)) ||
+                                      ((kSplit32OrderMode == 2u) ||
+                                       (emit_final_cqe && (cur_e >= e_end)) ||
                                        (rem_sq_bbs <= (q.sq_depth() >> 1u)));
                 if (total_readys > 0u) {
                     if (need_so) {
-                        ub_ranges[first_ready_idx].ready_flags = DispatchQueue::kStrongOrderFlags;  // 0x02 (SO)
+                        ub_ranges[first_ready_idx].ready_flags = kReadyLeadFlag;
+                        if constexpr (kSplit32OrderMode == 2u) {
+                            ub_ranges[last_ready_idx].ready_flags = DispatchQueue::kOrderedCompletionFlags;
+                        }
                     }
                     if (emit_cqe) {
-                        ub_ranges[last_ready_idx].ready_flags |= DispatchQueue::kCompletionFlags;  // 0x22 / 0x21
+                        ub_ranges[last_ready_idx].ready_flags |= DispatchQueue::kCompletionFlags;
                     }
                 }
                 if constexpr (kSplit32DeferE0Ready != 0u) {

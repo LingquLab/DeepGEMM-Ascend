@@ -130,6 +130,16 @@ inline constexpr uint32_t kSplit32DeferE0Ready = static_cast<uint32_t>(DG_SPLIT3
 #endif
 inline constexpr uint32_t kSplit32WqeMode = static_cast<uint32_t>(DG_SPLIT32_WQE_MODE);
 
+//   DG_SPLIT32_ORDER_MODE:
+//     0 = Data=0x01(RO), Ready[0]=0x0E(SO|COMP|FENCE), Ready[1..]=0x01(RO), omit intermediate CQE
+//     1 = Data=0x01(RO), Ready[0]=0x02(SO only),       Ready[1..]=0x01(RO), omit intermediate CQE
+//     2 = Data=0x00,     Ready[0]=0x0E,                Ready[nr-1]=0x2E,    CQE every Doorbell (e3b3d85)
+//     3 = Data=0x00,     Ready[0]=0x0E,                Ready[1..]=0x00,     omit intermediate CQE (d488a4e+noCQE)
+#ifndef DG_SPLIT32_ORDER_MODE
+#define DG_SPLIT32_ORDER_MODE 0u
+#endif
+inline constexpr uint32_t kSplit32OrderMode = static_cast<uint32_t>(DG_SPLIT32_ORDER_MODE);
+
 inline constexpr uint64_t kDispatchTileXRFastMagic = 0x4447465751453034ULL;     // "DGFWQE04"
 inline constexpr uint64_t kDispatchTileXRCompactMagic = 0x4447465751453035ULL;  // "DGFWQE05" (128 B compact QP)
 inline constexpr uint32_t kSimtWarpSize = 32u;

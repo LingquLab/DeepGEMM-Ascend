@@ -1493,15 +1493,16 @@ int main(int argc, char** argv) {
             ACL_CHECK(aclrtMemcpy(&h_nblocks, 4, static_cast<uint8_t*>(d_ws) + run.regions.nblocks.offset, 4, ACL_MEMCPY_DEVICE_TO_HOST));
             ACL_CHECK(aclrtMemcpy(&h_rr, 4, static_cast<uint8_t*>(d_ws) + run.regions.route_ready.offset, 4, ACL_MEMCPY_DEVICE_TO_HOST));
             if (h_dend != epochs[ri] || h_rr != epochs[ri]) {
-                if (rank == 0u) {
-                    ErrorRecord er{};
-                    ACL_CHECK(aclrtMemcpy(&er, sizeof(er),
-                                          static_cast<uint8_t*>(d_ws) + run.regions.error_slots.offset +
-                                              static_cast<uint32_t>(PoolId::kD) * sizeof(ErrorSlot),
-                                          sizeof(er), ACL_MEMCPY_DEVICE_TO_HOST));
-                    std::printf("[DIAG r=0 ep=%u] dend=%u rr=%u nblocks=%u err(code=%u kind=%u id=%u exp=%u obs=%u)\n",
-                                epochs[ri], h_dend, h_rr, h_nblocks, er.code, er.object_kind, er.object_id, er.expected, er.observed);
-                    std::fflush(stdout);
+                ErrorRecord er{};
+                ACL_CHECK(aclrtMemcpy(&er, sizeof(er),
+                                      static_cast<uint8_t*>(d_ws) + run.regions.error_slots.offset +
+                                          static_cast<uint32_t>(PoolId::kD) * sizeof(ErrorSlot),
+                                      sizeof(er), ACL_MEMCPY_DEVICE_TO_HOST));
+                if (rank == 0u || er.code != 0u) {
+                    std::fprintf(rank == 0u ? stdout : stderr,
+                                 "[DIAG r=%u ep=%u] dend=%u rr=%u nblocks=%u err(code=%u kind=%u id=%u exp=%u obs=%u)\n",
+                                 rank, epochs[ri], h_dend, h_rr, h_nblocks, er.code, er.object_kind, er.object_id, er.expected, er.observed);
+                    std::fflush(rank == 0u ? stdout : stderr);
                 }
                 ++local_err;
             }

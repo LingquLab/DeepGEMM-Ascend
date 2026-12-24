@@ -153,13 +153,13 @@ inline constexpr uint64_t kSplit32DataFlag =
 inline constexpr uint32_t kSplit32AntiIncast = static_cast<uint32_t>(DG_SPLIT32_ANTI_INCAST);
 
 //   DG_SPLIT32_RX_MODE:
-//     0 = legacy Owner inline chunk-0 + static SPSC per-helper rings (baseline)
+//     0 = legacy Owner inline chunk-0 + static SPSC per-helper rings
 //     1 = decoupled Producers + single global CAS work-stealing queue (diagnostic)
 //     2 = decoupled Producers (UB-cached probe, zero inline copy, all chunks offloaded)
-//         + zero-CAS per-helper SPSC rings starting TX helpers (w8..15) at b >= RX_ONLY_BLOCKS
+//         + zero-CAS per-helper SPSC rings starting TX helpers (w8..15) at b >= RX_ONLY_BLOCKS (default best)
 //     3 = Owner inline chunk-0 + UB-cached probe + zero-CAS per-helper SPSC starting TX at RX_ONLY_BLOCKS
 #ifndef DG_SPLIT32_RX_MODE
-#define DG_SPLIT32_RX_MODE 0u
+#define DG_SPLIT32_RX_MODE 2u
 #endif
 inline constexpr uint32_t kSplit32RxMode = static_cast<uint32_t>(DG_SPLIT32_RX_MODE);
 
@@ -167,14 +167,14 @@ inline constexpr uint32_t kSplit32RxMode = static_cast<uint32_t>(DG_SPLIT32_RX_M
 //     Number of initial blocks routed exclusively to dedicated RX helpers in RX_MODE=2/3
 //     before fanning out to TX helpers (starting with earliest-finishing w8..15).
 #ifndef DG_SPLIT32_RX_ONLY_BLOCKS
-#define DG_SPLIT32_RX_ONLY_BLOCKS 3u
+#define DG_SPLIT32_RX_ONLY_BLOCKS 4u
 #endif
 inline constexpr uint32_t kSplit32RxOnlyBlocks = static_cast<uint32_t>(DG_SPLIT32_RX_ONLY_BLOCKS);
 
 //   DG_SPLIT32_CHUNK_ROWS:
 //     Rows per Split32 RX copy chunk (must divide kBlockM=128: 16, 32, 64, or 128).
 #ifndef DG_SPLIT32_CHUNK_ROWS
-#define DG_SPLIT32_CHUNK_ROWS 16u
+#define DG_SPLIT32_CHUNK_ROWS 32u
 #endif
 
 inline constexpr uint64_t kDispatchTileXRFastMagic = 0x4447465751453034ULL;     // "DGFWQE04"

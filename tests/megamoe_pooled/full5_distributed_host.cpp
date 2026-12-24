@@ -157,7 +157,12 @@ struct Full5Options {
     std::string intra_node = "auto";           // auto | mte | urma
     std::string qp_ports = "auto";             // auto (6+2 on world>=32) | six (all 32 six-port)
     std::string batch_metadata = "auto";       // auto | 0 | 1
+    std::string shared_emit = "swiglu";        // swiglu | dispatch
+    std::string send_order = "out_fm_first";   // flat | out_fm_first | in_first (split32)
     std::string clock_align_mode = "each";     // each | once
+
+    uint32_t split32 = 0u;                     // 1: fuse 32-core Dispatch (16TX+16RX) + Combine (16Send+16Reduce) on AIV 32..63
+    uint32_t rank_cq = 0u;                     // split32 Phase0->Phase1 rank_cq barrier (0=per_qp, 1=rank_cq)
 
     uint32_t nnodes = 1u;
     uint32_t node_rank = 0u;
@@ -195,6 +200,7 @@ struct Full5Options {
     bool rms = false;
     bool force_urma = false;
 
+    bool fused_dc32() const { return split32 != 0u || (nd == p::kFusedDispatchCombinePoolSize && nc == 0u); }
     uint32_t world() const { return nnodes * local_ranks; }
     uint32_t rank() const { return node_rank * local_ranks + local_rank; }
     uint32_t effective_device_id() const { return device_id >= 0 ? static_cast<uint32_t>(device_id) : local_rank; }
@@ -232,6 +238,11 @@ struct Full5Options {
         require(qp_ports == "auto" || qp_ports == "six", "--qp-ports must be auto or six");
         require(batch_metadata == "auto" || batch_metadata == "0" || batch_metadata == "1",
                 "--batch-metadata must be auto, 0, or 1");
+        require(shared_emit == "swiglu" || shared_emit == "dispatch",
+                "--shared-emit must be swiglu or dispatch");
+        require(send_order == "flat" || send_order == "out_fm_first" || send_order == "in_first",
+                "--send-order must be flat, out_fm_first, or in_first");
+        require(split32 <= 1u && rank_cq <= 1u, "--split32 and --rank-cq must be 0 or 1");
         require(clock_align_mode == "each" || clock_align_mode == "once",
                 "--clock-align-mode must be each or once");
         require(local_experts >= 1u && local_experts <= p::kMaxLocalExperts, "invalid --local-experts");
@@ -243,13 +254,25 @@ struct Full5Options {
                 "--intermediate must be a positive multiple of 256");
         require(effective_tmax() >= tokens && effective_tmax() > 0u, "--tmax must be >= --tokens and > 0");
         require(ng >= 1u && ng <= p::kMaxAICores, "--ng must be in [1, 32]");
-        require(nw >= 1u && nd >= 1u && ns >= 1u && nc >= 1u, "all AIV pool sizes must be >= 1");
-        require(nw + nd + ns + nc <= p::kMaxAIVCores, "nw + nd + ns + nc must be <= 64");
-        const uint32_t c_send = c::groups(nc).send;
-        require(c_send >= 1u && c::groups(nc).reduce >= 1u, "invalid --nc");
-        // Disjoint QPs in one 32-QP TileXR domain: D data [0..nd-1], D abort [nd], C send [nd+1..nd+c_send], C abort [nd+1+c_send]
-        require(nd + 1u + c_send + 1u <= kSharedQps,
-                "nd + c_send + 2 exceeds 32 shared TileXR QPs (e.g. default 16 + 8 + 2 = 26 <= 32)");
+        if (fused_dc32()) {
+            require(world() == d::kSplit32Ranks, "--split32 fused D+C requires world=64");
+            require(nd == p::kFusedDispatchCombinePoolSize && nc == 0u,
+                    "--split32 fused D+C requires nd=32 and nc=0 (Combine runs on last 32 AIVs after Dispatch)");
+            require(nw >= 1u && ns >= 1u && nw + ns <= 32u && nw + nd + ns <= p::kMaxAIVCores,
+                    "--split32 fused D+C requires nw >= 1, ns >= 1, nw + ns <= 32");
+            require(local_experts <= d::kFastWqeMaxLocalExperts,
+                    "--split32 requires local_experts <= kFastWqeMaxLocalExperts");
+            require(shared == 0u || shared_emit == "swiglu",
+                    "--split32 with --shared > 0 requires --shared-emit swiglu");
+        } else {
+            require(nw >= 1u && nd >= 1u && ns >= 1u && nc >= 1u, "all AIV pool sizes must be >= 1");
+            require(nw + nd + ns + nc <= p::kMaxAIVCores, "nw + nd + ns + nc must be <= 64");
+            const uint32_t c_send = c::groups(nc).send;
+            require(c_send >= 1u && c::groups(nc).reduce >= 1u, "invalid --nc");
+            // Disjoint QPs in one 32-QP TileXR domain: D data [0..nd-1], D abort [nd], C send [nd+1..nd+c_send], C abort [nd+1+c_send]
+            require(nd + 1u + c_send + 1u <= kSharedQps,
+                    "nd + c_send + 2 exceeds 32 shared TileXR QPs (e.g. default 16 + 8 + 2 = 26 <= 32)");
+        }
         require(iterations >= 1u && warmup < iterations, "require 0 <= warmup < iterations");
         require(verify <= 1u && clock_align <= 1u && cold_l2 <= 1u && profile <= 1u,
                 "boolean flags must be 0 or 1");
@@ -261,6 +284,7 @@ struct Full5Options {
 
 Full5Options parse_args(int argc, char** argv) {
     Full5Options o;
+    bool nd_set = false, nc_set = false;
     for (int i = 1; i < argc; ++i) {
         const std::string k = argv[i];
         if (k == "--fp32") { o.fp32 = true; continue; }
@@ -275,6 +299,10 @@ Full5Options parse_args(int argc, char** argv) {
         else if (k == "--intra-node") o.intra_node = v;
         else if (k == "--qp-ports") o.qp_ports = v;
         else if (k == "--batch-metadata") o.batch_metadata = v;
+        else if (k == "--shared-emit") o.shared_emit = v;
+        else if (k == "--send-order") o.send_order = v;
+        else if (k == "--split32") o.split32 = parse_u32(v);
+        else if (k == "--rank-cq") o.rank_cq = parse_u32(v);
         else if (k == "--clock-align-mode") o.clock_align_mode = v;
         else if (k == "--nnodes") o.nnodes = parse_u32(v);
         else if (k == "--node-rank") o.node_rank = parse_u32(v);
@@ -293,9 +321,9 @@ Full5Options parse_args(int argc, char** argv) {
         else if (k == "--block-slots") o.block_slots = parse_u32(v);
         else if (k == "--ng") o.ng = parse_u32(v);
         else if (k == "--nw") o.nw = parse_u32(v);
-        else if (k == "--nd") o.nd = parse_u32(v);
+        else if (k == "--nd") { o.nd = parse_u32(v); nd_set = true; }
         else if (k == "--ns") o.ns = parse_u32(v);
-        else if (k == "--nc") o.nc = parse_u32(v);
+        else if (k == "--nc") { o.nc = parse_u32(v); nc_set = true; }
         else if (k == "--verify") o.verify = parse_u32(v);
         else if (k == "--warmup") o.warmup = parse_u32(v);
         else if (k == "--iterations") o.iterations = parse_u32(v);
@@ -307,13 +335,21 @@ Full5Options parse_args(int argc, char** argv) {
         else if (k == "--timeout") o.timeout = parse_u32(v);
         else throw std::runtime_error("unknown option: " + k);
     }
+    if (o.split32 != 0u) {
+        if (!nd_set) o.nd = p::kFusedDispatchCombinePoolSize;
+        if (!nc_set) o.nc = 0u;
+    }
     o.validate();
     return o;
 }
 
-// Flexible dual-domain 5-pool PoolMap supporting both default 32G+16W+16D+16S+16C
-// and arbitrary nw+nd+ns+nc <= 64 core splits for 32P/64P tuning.
-p::PoolMap make_full5_pool_map(uint32_t ng, uint32_t nw, uint32_t nd, uint32_t ns, uint32_t nc) {
+// Flexible dual-domain 5-pool PoolMap supporting:
+//   - Fused 32-core Dispatch+Combine (split32): first 32 AIVs [0..31] = W(16)+S(16),
+//     last 32 AIVs [32..63] = Pool D (32 cores: 0..15 TX->Combine Send, 16..31 RX->Combine Reduce),
+//     Pool C = 0 dedicated AIVs.
+//   - Legacy 32G+16W+16D+16S+16C and arbitrary nw+nd+ns+nc <= 64 splits.
+p::PoolMap make_full5_pool_map(uint32_t ng, uint32_t nw, uint32_t nd, uint32_t ns, uint32_t nc,
+                               bool fused_dc32 = false) {
     p::PoolMap pm{};
     for (uint32_t i = 0u; i < p::kMaxAICores; ++i) { pm.aic_pool[i] = p::kNone; pm.aic_local_id[i] = p::kNone; }
     for (uint32_t i = 0u; i < p::kMaxAIVCores; ++i) { pm.aiv_pool[i] = p::kNone; pm.aiv_local_id[i] = p::kNone; }
@@ -322,6 +358,26 @@ p::PoolMap make_full5_pool_map(uint32_t ng, uint32_t nw, uint32_t nd, uint32_t n
     for (uint32_t i = 0u; i < ng; ++i) {
         pm.aic_pool[i] = static_cast<uint32_t>(p::PoolId::kG);
         pm.aic_local_id[i] = i;
+    }
+
+    if (fused_dc32) {
+        pm.pool_size[static_cast<uint32_t>(p::PoolId::kW)] = nw;
+        for (uint32_t i = 0u; i < nw; ++i) {
+            pm.aiv_pool[2u * i] = static_cast<uint32_t>(p::PoolId::kW);
+            pm.aiv_local_id[2u * i] = i;
+        }
+        pm.pool_size[static_cast<uint32_t>(p::PoolId::kS)] = ns;
+        for (uint32_t i = 0u; i < ns; ++i) {
+            pm.aiv_pool[2u * i + 1u] = static_cast<uint32_t>(p::PoolId::kS);
+            pm.aiv_local_id[2u * i + 1u] = i;
+        }
+        pm.pool_size[static_cast<uint32_t>(p::PoolId::kD)] = nd;
+        for (uint32_t i = 0u; i < nd; ++i) {
+            pm.aiv_pool[32u + i] = static_cast<uint32_t>(p::PoolId::kD);
+            pm.aiv_local_id[32u + i] = i;
+        }
+        pm.pool_size[static_cast<uint32_t>(p::PoolId::kC)] = 0u;
+        return pm;
     }
 
     if (nw <= 16u && nd <= 16u && ns <= 16u && nc <= 16u) {
@@ -817,11 +873,12 @@ struct Runtime {
         acl_check(aclrtCreateStream(&stream), "aclrtCreateStream");
 
         const std::string endpoint = o.master_addr + ":" + std::to_string(o.master_port);
-        const uint32_t c_send = c::groups(o.nc).send;
+        const bool fused = o.fused_dc32();
+        const uint32_t c_send = fused ? p::kFusedCombineSendWorkers : c::groups(o.nc).send;
         const bool mixed_ports = (o.qp_ports == "auto") && (o.world() >= 32u);
-        const uint32_t d_two = mixed_ports ? (o.nd / 4u) : 0u;
-        const uint32_t c_two = mixed_ports ? (c_send / 4u) : 0u;
-        const uint32_t two_port_qps = d_two + c_two;
+        const uint32_t d_two = fused ? 8u : (mixed_ports ? (o.nd / 4u) : 0u);
+        const uint32_t c_two = fused ? 0u : (mixed_ports ? (c_send / 4u) : 0u);
+        const uint32_t two_port_qps = fused ? 8u : (d_two + c_two);
         const uint32_t six_port_qps = kSharedQps - two_port_qps;
         const std::string shared_qp_count_str = std::to_string(kSharedQps);
         const std::string six_port_qp_count_str = std::to_string(six_port_qps);
@@ -1016,7 +1073,8 @@ std::vector<p::CommChannelDesc> build_unified_channels(
     const uint32_t world = o.world();
     const uint32_t rank = o.rank();
     const uint32_t N_D = o.nd;
-    const uint32_t senders = c::groups(o.nc).send;
+    const bool fused = o.fused_dc32();
+    const uint32_t senders = fused ? p::kFusedCombineSendWorkers : c::groups(o.nc).send;
 
     const TileXR::TileXRUDMARegistry* registry = nullptr;
     tilexr_check(TileXRGetUDMARegistryHost(rt.comm, &registry), "TileXRGetUDMARegistryHost");
@@ -1045,12 +1103,12 @@ std::vector<p::CommChannelDesc> build_unified_channels(
         if (m == 0u) all_peers_mapped = false;
     }
 
-    // Optional FullMesh query for --intra-node urma or auto (tokens >= 256).
+    // Optional FullMesh query for --intra-node urma, auto (tokens >= 256), or --split32.
     uint64_t mesh_info_addr = 0u;
     TileXR::UDMAInfo mesh_info{};
     bool intra_node_urma = false;
     const bool want_intra_urma = !o.force_urma && o.local_ranks > 1u &&
-        (o.intra_node == "urma" || (o.intra_node == "auto" && o.tokens >= 256u));
+        (fused || o.intra_node == "urma" || (o.intra_node == "auto" && o.tokens >= 256u));
     if (want_intra_urma) {
         struct MeshView {
             uint32_t version, slots, connected, local, mask, ready;
@@ -1061,8 +1119,8 @@ std::vector<p::CommChannelDesc> build_unified_channels(
         auto query_mesh = reinterpret_cast<QueryMeshFn>(::dlsym(RTLD_DEFAULT, "TileXRUDMAFullmeshQuery"));
         const bool mesh_ok = (query_mesh != nullptr) &&
             (query_mesh(rt.comm, &mesh) == 0 && mesh.version == 1u && mesh.ready != 0u && mesh.info != 0u);
-        if (o.intra_node == "urma") {
-            require(query_mesh != nullptr, "--intra-node urma requires TileXRUDMAFullmeshQuery");
+        if (fused || o.intra_node == "urma") {
+            require(query_mesh != nullptr, "--split32 / --intra-node urma requires TileXRUDMAFullmeshQuery");
             require(mesh_ok, "TileXR FullMesh is not ready");
         }
         bool all_mesh_ok = true;
@@ -1083,25 +1141,39 @@ std::vector<p::CommChannelDesc> build_unified_channels(
         if (!same_node || intra_node_urma) any_urma_dispatch = true;
     }
 
-    bool enable_batch_meta = false;
-    if (o.batch_metadata == "1") {
-        enable_batch_meta = true;
-    } else if (o.batch_metadata == "auto") {
-        // Dispatch batch_metadata requires MTE or (Fast-WQE + UrmaPeerMemMeta + MTE abort)
-        // and L <= kFastWqeMaxLocalExperts.
-        enable_batch_meta = (world > 1u) && (world <= d::kArrivalRanks) &&
-                            (o.local_experts <= d::kFastWqeMaxLocalExperts) &&
-                            (!any_urma_dispatch || all_peers_mapped);
-    }
-    if (any_urma_dispatch) {
-        run.flags |= d::kFlagTileXRFastWqe;
-        if (all_peers_mapped) run.flags |= d::kFlagUrmaPeerMemMeta;
-    }
-    if (enable_batch_meta) {
-        if (any_urma_dispatch && !all_peers_mapped) {
-            throw std::runtime_error("--batch-metadata 1 requires peerMems mapped for URMA peers");
+    if (fused) {
+        require(intra_node_urma, "--split32 fused D+C requires active TileXR FullMesh");
+        d::SendOrderMode som = d::SendOrderMode::kHalf16OutFmFirst;
+        if (o.send_order == "flat") som = d::SendOrderMode::kFlat;
+        else if (o.send_order == "in_first") som = d::SendOrderMode::kHalf16InFirst;
+        run.flags |= p::kFlagFusedDispatchCombine32 | d::kFlagSplit32Core16Tx16Rx |
+                     d::kFlagTileXRFastWqe | d::encode_send_order_flags(som);
+        if (o.rank_cq == 0u) run.flags |= d::kFlagDisableRankCqSync;
+        if (o.shared_emit == "swiglu") run.flags |= p::kFlagSwigluEmitEarlyShared;
+    } else {
+        bool enable_batch_meta = false;
+        if (o.batch_metadata == "1") {
+            enable_batch_meta = true;
+        } else if (o.batch_metadata == "auto") {
+            // Dispatch batch_metadata requires MTE or (Fast-WQE + UrmaPeerMemMeta + MTE abort)
+            // and L <= kFastWqeMaxLocalExperts.
+            enable_batch_meta = (world > 1u) && (world <= d::kArrivalRanks) &&
+                                (o.local_experts <= d::kFastWqeMaxLocalExperts) &&
+                                (!any_urma_dispatch || all_peers_mapped);
         }
-        run.flags |= d::kFlagBatchMetadata;
+        if (any_urma_dispatch) {
+            run.flags |= d::kFlagTileXRFastWqe;
+            if (all_peers_mapped) run.flags |= d::kFlagUrmaPeerMemMeta;
+        }
+        if (enable_batch_meta) {
+            if (any_urma_dispatch && !all_peers_mapped) {
+                throw std::runtime_error("--batch-metadata 1 requires peerMems mapped for URMA peers");
+            }
+            run.flags |= d::kFlagBatchMetadata;
+        }
+        if (o.shared_emit == "swiglu") {
+            run.flags |= p::kFlagSwigluEmitEarlyShared;
+        }
     }
 
     std::unordered_map<uint64_t, std::array<uint64_t, 2>> eid_cache;
@@ -1181,6 +1253,195 @@ std::vector<p::CommChannelDesc> build_unified_channels(
     std::vector<std::pair<size_t, size_t>> comb_handle_patch;
 
     const uint64_t local_ws_base = reinterpret_cast<uintptr_t>(local_reg.base) + kPayloadOffset;
+    if (fused) {
+        // Fused 32-core Dispatch+Combine (64P):
+        //   1) descs[0..30]: 31 indexed Split32 Dispatch SQs (16 six-port + 8 two-port + 7 FullMesh)
+        //      w=0..7 : sq0=6p CLOS [0..3, 8..11], sq1=2p CLOS [28..31, 24..27]
+        //      w=8..14: sq0=6p CLOS [4..7, 12..14], sq1=FullMesh [0..6]
+        //      w=15   : sq0=6p CLOS [15]
+        //   2) descs[31..]: Combine 16 Send workers (reusing drained 32-QP domain after Dispatch
+        //      barrier_5: 12 six-port [0..11] + 4 two-port [24..27], or 16 six-port [0..15] under
+        //      --qp-ports six) + Combine S0 Abort (QP 16, six-port, disjoint from all Send QPs).
+        std::vector<d::DispatchTileXRPeerCacheEntry> h_sq_cache(
+            static_cast<size_t>(d::kSplit32NumSqs) * d::kSplit32Ranks, d::DispatchTileXRPeerCacheEntry{});
+        const uint32_t rep_clos_peer = (rank + o.local_ranks) % world;
+        for (uint32_t idx = 0u; idx < d::kSplit32NumSqs; ++idx) {
+            const uint32_t w = idx / d::kSplit32MaxSqsPerTx;
+            const uint32_t s = idx % d::kSplit32MaxSqsPerTx;
+            const bool is_fm = (w >= 8u && s == 1u);
+            auto* cache_row = h_sq_cache.data() + static_cast<size_t>(idx) * d::kSplit32Ranks;
+
+            p::CommChannelDesc dd{};
+            dd.owner_pool = static_cast<uint32_t>(p::PoolId::kD);
+            dd.backend = static_cast<uint32_t>(p::CommBackend::kTileXrUrma);
+            dd.direction = static_cast<uint32_t>(p::CommDirection::kDispatchInput);
+            dd.owner_worker_id = w;
+            dd.device_id = o.effective_device_id();
+            dd.domain_id = is_fm ? (o.domain + 1000u) : o.domain;
+            dd.explicit_payload_base = 1u;
+            dd.local_reg_base = local_ws_base;
+            dd.local_reg_bytes = sym_total_bytes;
+            dd.local_src_offset = 0u;
+            dd.local_src_bytes = sym_total_bytes;
+            dd.remote_reg_bytes = sym_total_bytes;
+            dd.remote_active_offset = run.regions.d_recv_inbox.offset;
+            dd.remote_active_bytes = run.regions.d_recv_inbox.bytes;
+
+            d::DispatchTileXRChannel dch{};
+            if (is_fm) {
+                const uint32_t fm_lane = w - 8u;
+                const uint32_t fm_peer = (rank & ~7u) | (((rank & 7u) + 1u + fm_lane) & 7u);
+                const uint32_t fm_qp = fm_peer & 7u;
+                const auto& rreg = registry->regions[fm_peer];
+                const uint64_t rws = reinterpret_cast<uintptr_t>(rreg.base) + kPayloadOffset;
+                const uint64_t mem_idx = static_cast<uint64_t>(fm_peer) * mesh_info.qpNum + fm_qp;
+                const auto mem = read_device<TileXR::UDMAMemInfo>(
+                    mesh_info.memPtr + mem_idx * sizeof(TileXR::UDMAMemInfo));
+                fill_fast_cache_entry(mem, rws, cache_row[fm_peer]);
+                dd.peer_rank = fm_peer;
+                dd.remote_reg_base = rws;
+                dch.info = mesh_info_addr;
+                dch.remote_base = rws;
+                dch.bytes = sym_total_bytes;
+                dch.peer = fm_peer;
+                dch.qp = fm_qp;
+                dch.magic = d::kDispatchTileXRFastMagic;
+                identify_qp(mesh_info, fm_peer, fm_qp, dd.physical_sq_id, dd.physical_cq_id, dd.queue_depth, &dch);
+            } else {
+                uint32_t qp = 0u;
+                if (s == 0u) {
+                    if (w < 4u) qp = w;
+                    else if (w < 8u) qp = 8u + (w - 4u);
+                    else if (w < 12u) qp = 4u + (w - 8u);
+                    else qp = 12u + (w - 12u);
+                } else {
+                    qp = (w < 4u) ? (28u + w) : (24u + (w - 4u));
+                }
+                for (uint32_t peer = 0u; peer < world; ++peer) {
+                    if (peer == rank || (peer / o.local_ranks == o.node_rank)) continue;
+                    const auto& rreg = registry->regions[peer];
+                    const uint64_t rws = reinterpret_cast<uintptr_t>(rreg.base) + kPayloadOffset;
+                    const uint64_t mem_idx = static_cast<uint64_t>(peer) * info.qpNum + qp;
+                    const auto mem = read_device<TileXR::UDMAMemInfo>(
+                        info.memPtr + mem_idx * sizeof(TileXR::UDMAMemInfo));
+                    fill_fast_cache_entry(mem, rws, cache_row[peer]);
+                }
+                const uint64_t rep_rws =
+                    reinterpret_cast<uintptr_t>(registry->regions[rep_clos_peer].base) + kPayloadOffset;
+                dd.peer_rank = rep_clos_peer;
+                dd.remote_reg_base = rep_rws;
+                dch.info = info_addr;
+                dch.remote_base = rep_rws;
+                dch.bytes = sym_total_bytes;
+                dch.peer = rep_clos_peer;
+                dch.qp = qp;
+                dch.magic = d::kDispatchTileXRFastMagic;
+                identify_qp(info, rep_clos_peer, qp, dd.physical_sq_id, dd.physical_cq_id, dd.queue_depth, &dch);
+            }
+            const size_t h_idx = h_disp_handles.size();
+            h_disp_handles.push_back(dch);
+            disp_handle_patch.emplace_back(descs.size(), h_idx);
+            descs.push_back(dd);
+        }
+
+        // Upload 31-SQ peer cache and pre-populate Split32TxStaticTable in d_send_staging.
+        rt.dispatch_net_cache.allocate(h_sq_cache.size() * sizeof(h_sq_cache[0]));
+        rt.dispatch_net_cache.upload(h_sq_cache.data(), rt.dispatch_net_cache.bytes);
+        for (uint32_t idx = 0u; idx < d::kSplit32NumSqs; ++idx) {
+            h_disp_handles[idx].peer_cache =
+                rt.dispatch_net_cache.address() +
+                static_cast<uint64_t>(idx) * d::kSplit32Ranks * sizeof(d::DispatchTileXRPeerCacheEntry);
+        }
+        const auto s32_layout = d::compute_private_layout(
+            run.shape, false, 0u, 0u, 0u, d::kDefaultPayloadBatchRows, 0u, p::kMaxAIVCores, true);
+        require(s32_layout.ok && run.regions.d_send_staging.bytes >= s32_layout.send_staging_total_bytes,
+                "Split32 d_send_staging too small for static route table");
+        std::vector<d::Split32TxStaticTable> h_static(d::kSplit32TxWorkers);
+        d::populate_split32_tx_static_tables(
+            h_static.data(), d::send_order_mode(run), world, o.local_experts, rank, h_sq_cache.data());
+        acl_check(aclrtMemcpy(
+                      reinterpret_cast<void*>(static_cast<uintptr_t>(
+                          run.workspace_base + run.regions.d_send_staging.offset +
+                          s32_layout.static_route_table_off)),
+                      h_static.size() * sizeof(d::Split32TxStaticTable),
+                      h_static.data(), h_static.size() * sizeof(d::Split32TxStaticTable),
+                      ACL_MEMCPY_HOST_TO_DEVICE),
+                  "upload Split32TxStaticTable");
+
+        // Combine 16 Send workers + 1 Abort (S0) sequentially reusing drained 32-QP domain.
+        const bool c_mixed = (o.qp_ports == "auto");
+        const uint32_t c_six = c_mixed ? 12u : 16u;
+        const uint32_t c_abort_qp = 16u;  // six-port, disjoint from [0..15] and [24..27]
+        auto combine_fused_qp = [&](uint32_t entry) -> uint32_t {
+            const uint32_t slot = (entry + rank) % senders;
+            return (slot < c_six) ? slot : (24u + (slot - c_six));
+        };
+        for (uint32_t peer = 0u; peer < world; ++peer) {
+            if (peer == rank) continue;
+            const bool same_node = !o.force_urma && (peer / o.local_ranks == o.node_rank);
+            const auto& remote_reg = registry->regions[peer];
+            const uint64_t remote_raw_mte = reinterpret_cast<uintptr_t>(args.peerMems[peer]);
+            const uint64_t remote_raw_urma = reinterpret_cast<uintptr_t>(remote_reg.base);
+            if (same_node) {
+                require(args.peerMems[peer] != nullptr, "missing same-host IPC mapping for peer " + std::to_string(peer));
+            }
+            for (uint32_t entry = 0u; entry <= senders; ++entry) {
+                const bool is_abort = (entry == senders);
+                const uint32_t qp = is_abort ? c_abort_qp : combine_fused_qp(entry);
+                p::CommChannelDesc cd{};
+                cd.owner_pool = static_cast<uint32_t>(p::PoolId::kC);
+                cd.backend = static_cast<uint32_t>(same_node ? p::CommBackend::kMte : p::CommBackend::kTileXrUrma);
+                cd.direction = static_cast<uint32_t>(is_abort ? p::CommDirection::kAbortControl
+                                                              : p::CommDirection::kCombineReturn);
+                cd.owner_worker_id = is_abort ? 0u : entry;
+                cd.peer_rank = peer;
+                cd.device_id = o.effective_device_id();
+                cd.domain_id = o.domain;
+                cd.explicit_payload_base = 1u;
+                cd.local_reg_base = reinterpret_cast<uintptr_t>(local_reg.base);
+                cd.local_reg_bytes = local_reg.bytes;
+                cd.local_src_offset = kPayloadOffset;
+                cd.local_src_bytes = run.workspace_bytes;
+                cd.remote_reg_base = same_node ? remote_raw_mte : remote_raw_urma;
+                cd.remote_reg_bytes = remote_reg.bytes;
+                cd.remote_active_offset = kPayloadOffset + run.regions.return_buf.offset;
+                cd.remote_active_bytes = run.regions.return_buf.bytes;
+                const auto& ctrl_reg = is_abort ? run.regions.peer_abort : run.regions.c_return_ctrl;
+                cd.remote_ctrl_offset = kPayloadOffset + ctrl_reg.offset;
+                cd.remote_ctrl_bytes = ctrl_reg.bytes;
+                if (!same_node) {
+                    const uint64_t mem_idx = static_cast<uint64_t>(peer) * info.qpNum + qp;
+                    const auto mem = read_device<TileXR::UDMAMemInfo>(
+                        info.memPtr + mem_idx * sizeof(TileXR::UDMAMemInfo));
+                    require(mem.addr == cd.remote_reg_base && mem.len >= remote_reg.bytes && mem.eidAddr != 0u,
+                            "Combine UDMA target mapping differs from registration");
+                    identify_qp(info, peer, qp, cd.physical_sq_id, cd.physical_cq_id, cd.queue_depth);
+                }
+                const size_t h_idx = h_comb_handles.size();
+                h_comb_handles.push_back({info_addr, cd.remote_reg_base + kPayloadOffset, run.workspace_bytes, peer, qp});
+                comb_handle_patch.emplace_back(c_descs.size(), h_idx);
+                c_descs.push_back(cd);
+            }
+        }
+
+        const size_t d_desc_count = descs.size();
+        descs.insert(descs.end(), c_descs.begin(), c_descs.end());
+        for (auto& patch : comb_handle_patch) patch.first += d_desc_count;
+        rt.dispatch_handles.allocate(h_disp_handles.size() * sizeof(h_disp_handles[0]));
+        rt.dispatch_handles.upload(h_disp_handles.data(), rt.dispatch_handles.bytes);
+        for (const auto& [desc_idx, h_idx] : disp_handle_patch) {
+            descs[desc_idx].channel_handle = rt.dispatch_handles.address() + h_idx * sizeof(h_disp_handles[0]);
+        }
+        rt.combine_handles.allocate(h_comb_handles.size() * sizeof(h_comb_handles[0]));
+        rt.combine_handles.upload(h_comb_handles.data(), rt.combine_handles.bytes);
+        for (const auto& [desc_idx, h_idx] : comb_handle_patch) {
+            descs[desc_idx].channel_handle = rt.combine_handles.address() + h_idx * sizeof(h_comb_handles[0]);
+        }
+        rt.comm_descs.allocate(descs.size() * sizeof(descs[0]));
+        rt.comm_descs.upload(descs.data(), rt.comm_descs.bytes);
+        return descs;
+    }
+
     // Partition the 32 shared QPs into [0..six_port_qps-1] (6-port) and [six_port_qps..31] (2-port),
     // giving both Pool D and Pool C an independent 3:1 (6-port : 2-port) split on world >= 32 with
     // per-rank rotation to keep TX/RX balanced and prevent 2-port RX incast.
@@ -1403,7 +1664,13 @@ std::vector<p::CommChannelDesc> build_unified_channels(
     return descs;
 }
 
-void check_five_pool_completion(uint64_t ws_base, const p::RegionTable& rt, uint32_t epoch, uint32_t world, uint32_t rank) {
+void check_five_pool_completion(
+    const Runtime& runtime, const p::RunConfig& run, uint32_t epoch
+) {
+    const uint64_t ws_base = run.workspace_base;
+    const auto& rt = run.regions;
+    const uint32_t world = run.shape.num_ranks;
+    const uint32_t rank = run.shape.rank;
     auto read_sig = [&](const p::RegionEntry& reg, uint32_t idx = 0u) -> uint32_t {
         return read_device<uint32_t>(ws_base + reg.offset + static_cast<uint64_t>(idx) * p::kSignalStrideBytes);
     };
@@ -1412,20 +1679,149 @@ void check_five_pool_completion(uint64_t ws_base, const p::RegionTable& rt, uint
     const uint32_t se = read_sig(rt.s_end);
     const uint32_t ge = read_sig(rt.g_end);
     const uint32_t ce = read_sig(rt.c_end);
-    if (de != epoch || we != epoch || se != epoch || ge != epoch || ce != epoch) {
-        char buf[256];
-        std::snprintf(buf, sizeof(buf),
-                      "rank %u epoch %u incomplete End signals: D=%u W=%u S=%u G=%u C=%u",
-                      rank, epoch, de, we, se, ge, ce);
-        throw std::runtime_error(buf);
-    }
+    bool any_abort = false;
     for (uint32_t pid = 0u; pid < p::kNumPools; ++pid) {
-        const uint32_t ab = read_sig(rt.abort_slots, pid);
-        require(ab != epoch, "rank " + std::to_string(rank) + " pool " + std::to_string(pid) + " aborted");
+        if (read_sig(rt.abort_slots, pid) == epoch) any_abort = true;
     }
+    bool any_peer_abort = false;
     for (uint32_t r = 0u; r < world; ++r) {
-        const uint32_t pa = read_sig(rt.peer_abort, r);
-        require(pa != epoch, "rank " + std::to_string(rank) + " observed peer_abort from rank " + std::to_string(r));
+        if (read_sig(rt.peer_abort, r) == epoch) {
+            any_peer_abort = true;
+            break;
+        }
+    }
+    if (de != epoch || we != epoch || se != epoch || ge != epoch || ce != epoch || any_abort || any_peer_abort) {
+        std::string diag;
+        char buf[512];
+        const uint32_t rr = read_sig(rt.route_ready);
+        const uint32_t nb = read_sig(rt.nblocks);
+        const uint32_t lstop = read_sig(rt.local_stop);
+        std::snprintf(buf, sizeof(buf),
+                      "rank %u epoch %u incomplete End signals: D=%u W=%u S=%u G=%u C=%u rr=%u nb=%u lstop=%u",
+                      rank, epoch, de, we, se, ge, ce, rr, nb, lstop);
+        diag += buf;
+
+        // Abort slots & pool error slots
+        diag += " aborts=[";
+        for (uint32_t pid = 0u; pid < p::kNumPools; ++pid) {
+            if (pid) diag += ",";
+            diag += std::to_string(read_sig(rt.abort_slots, pid));
+        }
+        diag += "]";
+
+        uint32_t pa_cnt = 0u;
+        int32_t pa_first = -1;
+        for (uint32_t r = 0u; r < world; ++r) {
+            if (read_sig(rt.peer_abort, r) == epoch) {
+                if (pa_first < 0) pa_first = static_cast<int32_t>(r);
+                ++pa_cnt;
+            }
+        }
+        if (pa_cnt > 0u) {
+            diag += " peer_abort_cnt=" + std::to_string(pa_cnt) + "(first=" + std::to_string(pa_first) + ")";
+        }
+
+        for (uint32_t pid = 0u; pid < p::kNumPools; ++pid) {
+            const auto es = read_device<p::ErrorSlot>(
+                ws_base + rt.error_slots.offset + static_cast<uint64_t>(pid) * p::kErrorStrideBytes);
+            if (es.record.epoch == epoch || es.record.code != 0u) {
+                std::snprintf(buf, sizeof(buf),
+                              " errP%u=(ep=%u,code=%u,kind=%u,obj=%u,exp=%u,obs=%u,or=%u,op=%u)",
+                              pid, es.record.epoch, es.record.code, es.record.object_kind,
+                              es.record.object_id, es.record.expected, es.record.observed,
+                              es.record.origin_rank, es.record.origin_pool);
+                diag += buf;
+            }
+        }
+
+        // Dispatch ctrl_scalars & worker errors (Split32 or legacy)
+        const bool split32 = d::is_split32_16tx16rx(run);
+        const auto dl = d::compute_private_layout(
+            run.shape, d::is_compact_return_id(run), 0u, 0u, 0u,
+            d::kDefaultPayloadBatchRows, 0u, p::kMaxAIVCores, split32);
+        if (dl.ok) {
+            auto rctrl = [&](d::CtrlScalarId cid) -> uint32_t {
+                return read_device<uint32_t>(ws_base + rt.d_send_staging.offset + dl.ctrl_scalars_off +
+                                             static_cast<uint64_t>(cid) * p::kSignalStrideBytes);
+            };
+            std::snprintf(buf, sizeof(buf),
+                          " d_ctrl(nextB=%u,rDone=%u,b5=%u,cpPend=%u,errClm=%u)",
+                          rctrl(d::kCtrlNextBlockB), rctrl(d::kCtrlRouteDoneCount),
+                          rctrl(d::kCtrlBarrier5DoneCount), rctrl(d::kCtrlCopyBlocksPending),
+                          rctrl(d::kCtrlErrorClaimed));
+            diag += buf;
+            const uint32_t nw = run.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kD)];
+            for (uint32_t w = 0u; w < nw; ++w) {
+                const auto wes = read_device<p::ErrorSlot>(
+                    ws_base + rt.d_send_staging.offset + dl.worker_errors_off +
+                    static_cast<uint64_t>(w) * p::kErrorStrideBytes);
+                if (wes.record.epoch == epoch) {
+                    std::snprintf(buf, sizeof(buf),
+                                  " dW%uErr=(c=%u,k=%u,o=%u,e=%u,v=%u)",
+                                  w, wes.record.code, wes.record.object_kind,
+                                  wes.record.object_id, wes.record.expected, wes.record.observed);
+                    diag += buf;
+                }
+            }
+        }
+
+        // Combine private progress & worker errors
+        const uint32_t eff_c = c::effective_pool_size(run);
+        const auto cg = c::groups(eff_c, run.flags);
+        const auto cp = c::private_layout(run.shape.num_block_slots, eff_c, world, run.flags);
+        auto rcp = [&](uint64_t idx) -> uint32_t {
+            return read_device<uint32_t>(ws_base + rt.c_private_progress.offset + idx * p::kSignalStrideBytes);
+        };
+        uint32_t dd_cnt = 0u, nd_cnt = 0u, rd_cnt = 0u;
+        for (uint32_t i = 0u; i < cg.send; ++i) {
+            if (rcp(cp.data_done + i) == epoch) ++dd_cnt;
+            if (rcp(cp.notify_done + i) == epoch) ++nd_cnt;
+        }
+        const uint32_t rcnt = c::reduce_workers(eff_c);
+        for (uint32_t i = 0u; i < rcnt; ++i) {
+            if (rcp(cp.reduce_done + i) == epoch) ++rd_cnt;
+        }
+        uint32_t rr_cnt = 0u;
+        for (uint32_t r = 0u; r < world; ++r) {
+            if (read_sig(rt.c_return_ctrl, r) == epoch) ++rr_cnt;
+        }
+        std::snprintf(buf, sizeof(buf),
+                      " c_prog(dd=%u/%u,nd=%u/%u,rd=%u/%u,rctrl=%u/%u,anyErr=%u,pStop=%u,allR=%u)",
+                      dd_cnt, cg.send, nd_cnt, cg.send, rd_cnt, rcnt, rr_cnt, world,
+                      rcp(cp.any_error), rcp(cp.pool_stop), rcp(cp.all_rank_ready));
+        diag += buf;
+        for (uint32_t w = 0u; w < eff_c; ++w) {
+            const auto cer = read_device<p::ErrorRecord>(
+                ws_base + rt.c_private_progress.offset + (cp.errors + w) * p::kSignalStrideBytes);
+            if (cer.epoch == epoch) {
+                std::snprintf(buf, sizeof(buf),
+                              " cW%uErr=(c=%u,k=%u,o=%u,e=%u,v=%u)",
+                              w, cer.code, cer.object_kind, cer.object_id, cer.expected, cer.observed);
+                diag += buf;
+            }
+        }
+
+        // Inspect Shared QP SQ/CQ head/tail (especially non-drained or near/past 16384 wrap!)
+        if (runtime.args != nullptr && runtime.args->udmaInfoPtr != nullptr && world > 1u) {
+            const auto info = read_device<TileXR::UDMAInfo>(reinterpret_cast<uintptr_t>(runtime.args->udmaInfoPtr));
+            const uint32_t rep_peer = (rank + runtime.opt.local_ranks) % world;
+            std::string qp_diag;
+            for (uint32_t qp = 0u; qp < info.qpNum && qp < kSharedQps; ++qp) {
+                const uint64_t idx = static_cast<uint64_t>(rep_peer) * info.qpNum + qp;
+                const auto sq = read_device<TileXR::UDMAWQCtx>(info.sqPtr + idx * sizeof(TileXR::UDMAWQCtx));
+                const auto cq = read_device<TileXR::UDMACQCtx>(info.scqPtr + idx * sizeof(TileXR::UDMACQCtx));
+                const uint32_t h = read_device<uint32_t>(sq.headAddr);
+                const uint32_t t = read_device<uint32_t>(sq.tailAddr);
+                const uint32_t wc = read_device<uint32_t>(sq.wqeCntAddr);
+                const uint32_t ct = read_device<uint32_t>(cq.tailAddr);
+                if (h != t || wc != ct || qp == 0u || qp == 8u || qp == 24u) {
+                    std::snprintf(buf, sizeof(buf), " q%u(h=%u,t=%u,wc=%u,ct=%u)", qp, h, t, wc, ct);
+                    qp_diag += buf;
+                }
+            }
+            if (!qp_diag.empty()) diag += " QPs:" + qp_diag;
+        }
+        throw std::runtime_error(diag);
     }
 }
 
@@ -1442,7 +1838,8 @@ void reset_workspace_for_epoch(
     // Pre-build Combine's per-worker peer channel index on host (tiny ~16 KiB) + epoch staging words.
     p::RunConfig temp = host_run;
     temp.epoch = epoch;
-    const uint32_t n_send = c::groups(temp.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kC)]).send;
+    const uint32_t eff_c = c::effective_pool_size(temp);
+    const uint32_t n_send = c::groups(eff_c, temp.flags).send;
     std::fill(c_stage_img.begin(), c_stage_img.end(), 0u);
     for (uint32_t i = 0u; i < n_send; ++i) {
         uint32_t* slot = reinterpret_cast<uint32_t*>(c_stage_img.data() + static_cast<size_t>(i) * p::kSignalStrideBytes);
@@ -1475,11 +1872,11 @@ void execute(Runtime& rt, const Full5Options& o) {
     const uint32_t E = world * o.local_experts;
 
     // Cross-rank launch contract check before interpreting any remote regions.
-    const std::array<uint64_t, 24> contract{
+    const std::array<uint64_t, 26> contract{
         o.nnodes, o.local_ranks, o.tokens, Tmax, o.local_experts, o.topk, o.shared, o.hidden,
         o.intermediate, B, o.ng, o.nw, o.nd, o.ns, o.nc, o.verify, o.warmup, o.iterations,
         o.clock_align, o.cold_l2, o.profile, uint64_t{o.fp32}, uint64_t{o.rms},
-        uint64_t{o.qp_ports == "six"}};
+        uint64_t{o.qp_ports == "six"}, o.split32, o.rank_cq};
     for (const auto& peer : rt.gather(contract)) {
         require(peer == contract, "rank configuration mismatch across cluster");
     }
@@ -1497,7 +1894,9 @@ void execute(Runtime& rt, const Full5Options& o) {
     run.shape.hidden = o.hidden;
     run.shape.intermediate_hidden = o.intermediate;
     run.shape.num_block_slots = B;
-    run.pool_map = make_full5_pool_map(o.ng, o.nw, o.nd, o.ns, o.nc);
+    const bool fused = o.fused_dc32();
+    run.pool_map = make_full5_pool_map(o.ng, o.nw, o.nd, o.ns, o.nc, fused);
+    if (fused) run.flags |= p::kFlagFusedDispatchCombine32;
     run.output_is_fp32 = o.fp32 ? 1u : 0u;
     run.enable_rms_norm = o.rms ? 1u : 0u;
     run.rms_eps = 1e-5f;
@@ -1506,8 +1905,10 @@ void execute(Runtime& rt, const Full5Options& o) {
     run.gmm_dynamic_l2_evict = (o.gmm_opt & 2u) ? 1u : 0u;
     run.reserved = o.gmm_opt & ~3u;
 
-    const auto d_priv = d::recommended_dispatch_private_sizes(run.shape, false);
-    const auto c_priv = c::private_sizes(run.shape, c::full5_combine_total_workers(o.nc, o.nw));
+    const auto d_priv = d::recommended_dispatch_private_sizes(
+        run.shape, false, 0u, 0u, 0u, d::kDefaultPayloadBatchRows, 0u, p::kMaxAIVCores, fused);
+    const auto c_priv = c::private_sizes(
+        run.shape, c::full5_combine_total_workers(o.nc, o.nw, run.flags), run.flags);
     p::PoolPrivateSizes priv{};
     priv.d_send_staging_bytes = d_priv.d_send_staging_bytes;
     priv.d_recv_inbox_bytes = d_priv.d_recv_inbox_bytes;
@@ -1539,6 +1940,20 @@ void execute(Runtime& rt, const Full5Options& o) {
     acl_check(aclrtMemset(reinterpret_cast<void*>(static_cast<uintptr_t>(ws_base)),
                           static_cast<size_t>(sym_total_bytes), 0, static_cast<size_t>(sym_total_bytes)),
               "zero symmetric workspace");
+
+    // Precompute DispatchPrivateLayout once on Host (multi-round reusable across all epochs & T <= Tmax).
+    {
+        d::HostCachedDispatchLayout h_layout{};
+        require(d::populate_host_dispatch_layout(
+                    h_layout, run.shape, false, 0u, 0u, 0u,
+                    d::kDefaultPayloadBatchRows, 0u, p::kMaxAIVCores, fused),
+                "populate_host_dispatch_layout failed");
+        acl_check(aclrtMemcpy(
+                      reinterpret_cast<void*>(static_cast<uintptr_t>(
+                          ws_base + run.regions.d_send_staging.offset + d::kDispatchHostLayoutFixedOff)),
+                      sizeof(h_layout), &h_layout, sizeof(h_layout), ACL_MEMCPY_HOST_TO_DEVICE),
+                  "upload HostCachedDispatchLayout");
+    }
 
     rt.prepare_clock(sym_total_bytes);
 
@@ -1689,7 +2104,7 @@ void execute(Runtime& rt, const Full5Options& o) {
             launch_full5_kernel(dev_run, false);
             acl_check(aclrtSynchronizeStream(rt.stream), "sync full5 verify");
 
-            check_five_pool_completion(ws_base, run.regions, ep, world, rank);
+            check_five_pool_completion(rt, dev_run, ep);
             rt.output_y.download(h_y.data(), h_y.size());
             const auto metrics = verify_output_y(run, ep, h_y, o.fp32, o.rms);
             const auto all_max_rel = rt.gather(metrics.max_rel);
@@ -1756,7 +2171,7 @@ void execute(Runtime& rt, const Full5Options& o) {
         if (aligned) {
             rt.verify_release(ep);
         }
-        check_five_pool_completion(ws_base, run.regions, ep, world, rank);
+        check_five_pool_completion(rt, dev_run, ep);
 
         float ms = 0.0f;
         acl_check(aclrtEventElapsedTime(&ms, ev_start, ev_end), "aclrtEventElapsedTime");

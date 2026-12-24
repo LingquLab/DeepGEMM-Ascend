@@ -82,6 +82,31 @@ inline constexpr uint32_t kWeightLayers = 2u;
 inline constexpr uint32_t kAllPoolsMask = (1u << kNumPools) - 1u;
 inline constexpr uint64_t kSwigluPrivateSyncBytes = kSignalStrideBytes;  // 128 B (MM-017 / S-V2-01)
 
+// Optional RunConfig::flags bit 6: delegate Stage 1b early zero-copy shared block emission
+// (b in [0, early_shared_blocks), g = 1) from Pool D (Dispatch) to Pool S (SwiGLU), so Pool D
+// starts route scanning & network TX at t = 0 while idle Pool S cores publish BlockDesc/RowDesc
+// + PlanReady/XReady before the first SharedGMM1 GUReady arrives.
+inline constexpr uint32_t kFlagSwigluEmitEarlyShared = 1u << 6;
+
+// Optional RunConfig::flags bit 7: fuse Pool D (32 AIV: 16 TX + 16 RX) and Pool C (32 AIV:
+// 16 Send + 16 Reduce) sequentially onto the last 32 AIV cores (AIV 32..63). Pool C has 0
+// dedicated AIVs in PoolMap; after Dispatch barrier_5 completes (all Dispatch SQ/CQ drained),
+// TX cores 0..15 enter Combine Send (switching QPs) and RX cores 16..31 enter Combine Reduce.
+inline constexpr uint32_t kFlagFusedDispatchCombine32 = 1u << 7;
+inline constexpr uint32_t kFusedDispatchCombinePoolSize = 32u;
+inline constexpr uint32_t kFusedCombineSendWorkers = 16u;
+inline constexpr uint32_t kFusedCombineReduceWorkers = 16u;
+
+__aicore__ constexpr uint32_t compute_early_shared_blocks(
+    uint32_t num_shared_experts, uint32_t num_tokens, uint32_t num_block_slots
+) {
+    if (num_shared_experts == 0u || num_tokens == 0u || num_block_slots == 0u) return 0u;
+    const uint32_t total_shared = (num_tokens + kBlockM - 1u) / kBlockM;
+    if (num_block_slots >= total_shared) return total_shared;
+    const uint32_t half = num_block_slots / 2u;
+    return half > 0u ? half : 1u;
+}
+
 __aicore__ constexpr uint32_t pool_mask(PoolId pool) {
     return 1u << static_cast<uint32_t>(pool);
 }

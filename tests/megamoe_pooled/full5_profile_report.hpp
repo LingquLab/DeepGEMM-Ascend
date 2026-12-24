@@ -45,14 +45,16 @@ inline RankProfileSummary summarize_rank_profile(
     s.num_w = run.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kW)];
     s.num_g = run.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kG)];
     s.num_s = run.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kS)];
-    s.num_c = run.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kC)];
+    s.num_c = p::combine::effective_pool_size(run);
     s.acl_event_us = acl_event_us;
 
     // 1. Common hardware clock origin t0 across all 96 active cores.
     uint64_t t0 = std::numeric_limits<uint64_t>::max();
     uint64_t t_max = 0u;
     for (uint32_t pid = 0u; pid < p::kNumPools; ++pid) {
-        const uint32_t n = run.pool_map.pool_size[pid];
+        const uint32_t n = (pid == static_cast<uint32_t>(p::PoolId::kC))
+                               ? p::combine::effective_pool_size(run)
+                               : run.pool_map.pool_size[pid];
         for (uint32_t i = 0u; i < n && i < kMaxProfileWorkersPerPool; ++i) {
             const auto& e = prof.env[pid][i];
             if (e.valid != 0u && e.entry_cycle > 0u && e.exit_cycle >= e.entry_cycle) {
@@ -65,7 +67,9 @@ inline RankProfileSummary summarize_rank_profile(
     s.total_wall_us = rel_us(t_max, t0, cycles_per_us);
 
     for (uint32_t pid = 0u; pid < p::kNumPools; ++pid) {
-        const uint32_t n = run.pool_map.pool_size[pid];
+        const uint32_t n = (pid == static_cast<uint32_t>(p::PoolId::kC))
+                               ? p::combine::effective_pool_size(run)
+                               : run.pool_map.pool_size[pid];
         uint64_t p_min_en = std::numeric_limits<uint64_t>::max();
         uint64_t p_max_ex = 0u;
         uint64_t w_min = std::numeric_limits<uint64_t>::max();
@@ -280,7 +284,8 @@ inline RankProfileSummary summarize_rank_profile(
             const double s_wall = s.pool_wall_us[sid];
             s.s_util_pct = (s_wall > 0.0) ? std::min(100.0, 100.0 * s.s_active_mean_us / s_wall) : 0.0;
 
-            uint64_t wp_cyc = 0u, wg_cyc = 0u, ra_cyc = 0u, tp_cyc = 0u, rp_cyc = 0u;
+            uint64_t wp_cyc = 0u, wg_cyc = 0u, ra_cyc = 0u, tp_cyc = 0u, rp_cyc = 0u, se_cyc = 0u;
+            uint64_t first_sh_end = std::numeric_limits<uint64_t>::max();
             for (uint32_t i = 0u; i < s.num_s && i < p::kMaxAIVCores; ++i) {
                 const auto& st = prof.swiglu_trace.workers[i];
                 const uint32_t cnt = std::min<uint32_t>(st.count, p::swiglu::kSwigluTraceCapPerWorker);
@@ -294,11 +299,19 @@ inline RankProfileSummary summarize_rank_profile(
                         case p::swiglu::SwigluTraceKind::kRowAlpha: ra_cyc += dur; break;
                         case p::swiglu::SwigluTraceKind::kTilePipe: tp_cyc += dur; break;
                         case p::swiglu::SwigluTraceKind::kRetirePub: rp_cyc += dur; break;
+                        case p::swiglu::SwigluTraceKind::kSharedBlockEmit:
+                            se_cyc += dur;
+                            if (ev.end_cycle > 0u) first_sh_end = std::min(first_sh_end, ev.end_cycle);
+                            break;
                         default: break;
                     }
                 }
             }
             const double ns = static_cast<double>(s.num_s);
+            if (first_sh_end != std::numeric_limits<uint64_t>::max()) {
+                s.s_first_shared_x_us = rel_us(first_sh_end, t0, cycles_per_us);
+            }
+            s.s_shared_emit_mean_us = cyc_to_us(se_cyc, cycles_per_us) / ns;
             s.s_wait_plan_mean_us = cyc_to_us(wp_cyc, cycles_per_us) / ns;
             s.s_wait_gu_mean_us = cyc_to_us(wg_cyc, cycles_per_us) / ns;
             s.s_row_alpha_mean_us = cyc_to_us(ra_cyc, cycles_per_us) / ns;
@@ -316,7 +329,7 @@ inline RankProfileSummary summarize_rank_profile(
         uint64_t first_reduce = std::numeric_limits<uint64_t>::max();
         uint64_t max_reduce_done = 0u;
         uint64_t c_end_tick = 0u;
-        const uint32_t total_c = p::combine::full5_combine_total_workers(s.num_c, s.num_w);
+        const uint32_t total_c = p::combine::full5_combine_total_workers(run);
         for (uint32_t i = 0u; i < total_c && i < kMaxProfileWorkersPerPool; ++i) {
             const auto& r = prof.combine_light[i];
             if (r.epoch != epoch) continue;
@@ -398,10 +411,11 @@ inline void print_single_rank_profile(const RankProfileSummary& s, const char* l
                  s.g_idle_wait_x_us, s.g_idle_wait_tail_us);
     std::fprintf(out,
                  "  Pool S (%2u AIV): %6.1f -> %7.1f us (wall=%6.1f, w=[%5.1f..%5.1f]) | "
-                 "first_gu=%5.1f last_act=%6.1f | active_mean=%5.1f max=%5.1f util=%4.1f%% slices=%llu "
+                 "sh_emit=%4.1f(first=%4.1f) first_gu=%5.1f last_act=%6.1f | active_mean=%5.1f max=%5.1f util=%4.1f%% slices=%llu "
                  "[wait_plan=%5.1f wait_gu=%5.1f | alpha=%4.1f pipe=%5.1f retire=%4.1f]\n",
                  s.num_s, s.pool_start_us[kS], s.pool_end_us[kS], s.pool_wall_us[kS],
                  s.pool_worker_min_us[kS], s.pool_worker_max_us[kS],
+                 s.s_shared_emit_mean_us, s.s_first_shared_x_us,
                  s.s_first_slice_us, s.s_last_slice_us, s.s_active_mean_us, s.s_active_max_us,
                  s.s_util_pct, static_cast<unsigned long long>(s.s_total_slices),
                  s.s_wait_plan_mean_us, s.s_wait_gu_mean_us,
@@ -510,14 +524,14 @@ inline void write_cluster_summary_json(const std::string& path, const std::vecto
             "\"d_end_us\":%.3f,\"d_first_routed_x_us\":%.3f,\"d_send_env_us\":%.3f,\"d_recv_copy_us\":%.3f,\"d_wait_free_us\":%.3f,"
             "\"w_end_us\":%.3f,\"w_first_ready_us\":%.3f,\"w_last_ready_us\":%.3f,\"w_expand_mean_us\":%.3f,\"w_wait_wfree_us\":%.3f,\"w_util_pct\":%.2f,"
             "\"g_end_us\":%.3f,\"g_first_tile_us\":%.3f,\"g_first_gmm2_us\":%.3f,\"g_busy_mean_us\":%.3f,\"g_gmm1_mean_us\":%.3f,\"g_gmm2_mean_us\":%.3f,\"g_shared_mean_us\":%.3f,\"g_act_wait_mean_us\":%.3f,\"g_aic_util_pct\":%.2f,"
-            "\"s_end_us\":%.3f,\"s_first_slice_us\":%.3f,\"s_active_mean_us\":%.3f,\"s_util_pct\":%.2f,\"s_slices\":%llu,"
+            "\"s_end_us\":%.3f,\"s_first_shared_x_us\":%.3f,\"s_shared_emit_mean_us\":%.3f,\"s_first_slice_us\":%.3f,\"s_active_mean_us\":%.3f,\"s_util_pct\":%.2f,\"s_slices\":%llu,"
             "\"c_end_us\":%.3f,\"c_first_send_us\":%.3f,\"c_data_done_us\":%.3f,\"c_notify_done_us\":%.3f,\"c_first_reduce_us\":%.3f,\"c_reduce_done_us\":%.3f,"
             "\"gap_d_to_g_us\":%.3f,\"gap_g_to_c_data_us\":%.3f,\"gap_c_net_wait_us\":%.3f,\"gap_c_reduce_us\":%.3f,\"gap_c_tail_us\":%.3f}%s\n",
             s.rank, s.epoch, s.total_wall_us, s.acl_event_us,
             s.pool_end_us[kD], s.d_first_routed_x_us, s.d_send_env_us, s.d_recv_copy_sum_us, s.d_wait_free_max_us,
             s.pool_end_us[kW], s.w_first_ready_us, s.w_last_ready_us, s.w_expand_mean_us, s.w_wait_wfree_mean_us, s.w_util_pct,
             s.pool_end_us[kG], s.g_first_tile_us, s.g_first_gmm2_us, s.g_busy_mean_us, s.g_gmm1_mean_us, s.g_gmm2_mean_us, s.g_shared_mean_us, s.g_act_wait_mean_us, s.g_aic_util_pct,
-            s.pool_end_us[kS], s.s_first_slice_us, s.s_active_mean_us, s.s_util_pct, static_cast<unsigned long long>(s.s_total_slices),
+            s.pool_end_us[kS], s.s_first_shared_x_us, s.s_shared_emit_mean_us, s.s_first_slice_us, s.s_active_mean_us, s.s_util_pct, static_cast<unsigned long long>(s.s_total_slices),
             s.pool_end_us[kC], s.c_first_send_us, s.c_data_done_us, s.c_notify_done_us, s.c_first_reduce_us, s.c_reduce_done_us,
             s.gap_d_to_g_us, s.gap_g_to_c_data_us, s.gap_c_net_wait_us, s.gap_c_reduce_us, s.gap_c_tail_us,
             (i + 1u < all.size()) ? "," : "");
@@ -539,7 +553,9 @@ inline void write_chrome_trace_json(
 
     uint64_t t0 = std::numeric_limits<uint64_t>::max();
     for (uint32_t pid = 0u; pid < p::kNumPools; ++pid) {
-        const uint32_t n = run.pool_map.pool_size[pid];
+        const uint32_t n = (pid == static_cast<uint32_t>(p::PoolId::kC))
+                               ? p::combine::effective_pool_size(run)
+                               : run.pool_map.pool_size[pid];
         for (uint32_t i = 0u; i < n && i < kMaxProfileWorkersPerPool; ++i) {
             const auto& e = prof.env[pid][i];
             if (e.valid != 0u && e.entry_cycle > 0u) t0 = std::min(t0, e.entry_cycle);
@@ -568,7 +584,9 @@ inline void write_chrome_trace_json(
         std::fprintf(f, "%s{\"name\":\"process_name\",\"ph\":\"M\",\"pid\":%u,\"tid\":0,\"args\":{\"name\":\"%s\"}}\n",
                      first ? "" : ",", pid, kPoolNames[pid]);
         first = false;
-        const uint32_t n = run.pool_map.pool_size[pid];
+        const uint32_t n = (pid == static_cast<uint32_t>(p::PoolId::kC))
+                               ? p::combine::effective_pool_size(run)
+                               : run.pool_map.pool_size[pid];
         for (uint32_t i = 0u; i < n && i < kMaxProfileWorkersPerPool; ++i) {
             const auto& e = prof.env[pid][i];
             if (e.valid != 0u && e.exit_cycle >= e.entry_cycle) {
@@ -672,6 +690,7 @@ inline void write_chrome_trace_json(
                 case p::swiglu::SwigluTraceKind::kTilePipe: nm = "S_TilePipe"; break;
                 case p::swiglu::SwigluTraceKind::kRetirePub: nm = "S_RetirePub"; break;
                 case p::swiglu::SwigluTraceKind::kCheckoutEnd: nm = "S_CheckoutEnd"; break;
+                case p::swiglu::SwigluTraceKind::kSharedBlockEmit: nm = "S_SharedEmit"; break;
                 default: break;
             }
             emit_x(nm, "S", static_cast<uint32_t>(p::PoolId::kS), wid, ev.begin_cycle, ev.end_cycle,

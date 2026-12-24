@@ -76,6 +76,24 @@ class Full5LauncherTest(unittest.TestCase):
             self.assertEqual(argv[argv.index("--profile-dir") + 1], "/tmp/prof_out")
             self.assertIn("--force-urma", argv)
 
+    def test_ep64_split32_fused_plan(self):
+        args = launcher.parse_args([
+            "--nnodes", "8", "--node-rank", "0", "--local-ranks", "8",
+            "--master-addr", "192.0.2.10", "--tokens", "1024",
+            "--local-experts", "6", "--shared", "1", "--split32", "1", "--dry-run",
+        ])
+        self.assertEqual(args.nd, 32)
+        self.assertEqual(args.nc, 0)
+        plan = launcher.launch_plan(args)
+        argv0 = plan["processes"][0]["argv"]
+        self.assertEqual(argv0[argv0.index("--nd") + 1], "32")
+        self.assertEqual(argv0[argv0.index("--nc") + 1], "0")
+        self.assertEqual(argv0[argv0.index("--split32") + 1], "1")
+        self.assertEqual(argv0[argv0.index("--send-order") + 1], "out_fm_first")
+        self.assertEqual(argv0[argv0.index("--rank-cq") + 1], "0")
+        with self.assertRaises(SystemExit):
+            launcher.parse_args(["--nnodes", "4", "--master-addr", "192.0.2.10", "--split32", "1"])
+
 
 if __name__ == "__main__":
     unittest.main()

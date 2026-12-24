@@ -46,6 +46,13 @@ struct HostAtomicMemOps {
     static void store32(uint32_t* ptr, uint32_t val) {
         std::atomic_ref<uint32_t>(*ptr).store(val, std::memory_order_release);
     }
+    static void store64(uint64_t* ptr, uint64_t val) {
+        std::atomic_ref<uint64_t>(*ptr).store(val, std::memory_order_release);
+    }
+    static uint64_t now_cycle() {
+        static std::atomic<uint64_t> clk{100ull};
+        return clk.fetch_add(10ull, std::memory_order_relaxed);
+    }
     static uint32_t fetch_add32(uint32_t* ptr, uint32_t delta) {
         return std::atomic_ref<uint32_t>(*ptr).fetch_add(delta, std::memory_order_acq_rel);
     }
@@ -503,6 +510,71 @@ void test_empty_and_abort_paths() {
     std::printf("[PASS] test_empty_and_abort_paths\n");
 }
 
+// 6. kFlagSwigluEmitEarlyShared: Pool S emits early shared blocks (b=0..early_sh-1) and records kSharedBlockEmit trace
+void test_early_shared_emit_and_trace() {
+    TestWorkspace ws;
+    ws.init(1024u, 512u, 1u, 4u, 31u, 7.0f);
+    ws.run.shape.num_tokens = 300u;  // ceil(300/128) = 3 shared blocks: valid = 128, 128, 44
+    ws.run.shape.num_max_tokens_per_rank = 300u;
+    ws.run.flags |= kFlagSwigluEmitEarlyShared;
+
+    // Publish GUReady for the 3 shared blocks (0..2) and DEnd(nblocks=3) without pre-writing BlockDesc/PlanReady/XReady!
+    const uint32_t a_sh = ws.run.shape.a_shared();
+    for (uint32_t b = 0u; b < 3u; ++b) {
+        for (uint32_t a = 0u; a < a_sh; ++a) publish_gu(ws.run, b, a);
+    }
+    publish_dend(ws.run, 3u);
+
+    constexpr uint32_t kPool = 4u;
+    auto trace_buf = std::make_unique<SwigluTraceBuffer>();
+    std::memset(trace_buf.get(), 0, sizeof(SwigluTraceBuffer));
+    std::vector<uint8_t> ok(kPool, 0u);
+    std::vector<std::thread> threads;
+    for (uint32_t lid = 0u; lid < kPool; ++lid) {
+        threads.emplace_back([&, lid]() {
+            CpuRefSliceCompute fn{};
+            SwigluTraceRecorder<HostAtomicMemOps, true> rec(trace_buf.get(), lid);
+            ok[lid] = run_swiglu_pool_impl<HostAtomicMemOps>(
+                          ws.run, lid, kPool, fn, nullptr, &rec) ? 1u : 0u;
+            rec.flush();
+        });
+    }
+    for (auto& t : threads) t.join();
+    for (uint8_t f : ok) CHECK(f != 0u);
+    CHECK(HostAtomicMemOps::load32(signal_ptr(ws.run.workspace_base, ws.run.regions.s_end, 0u)) == 31u);
+
+    const uint32_t exp_valid[3] = {128u, 128u, 44u};
+    for (uint32_t b = 0u; b < 3u; ++b) {
+        CHECK(HostAtomicMemOps::load32(signal_ptr(ws.run.workspace_base, ws.run.regions.plan_ready, b)) == 1u);
+        CHECK(HostAtomicMemOps::load32(signal_ptr(ws.run.workspace_base, ws.run.regions.x_ready, b)) == 1u);
+        const auto* blk = block_desc_ptr(ws.run.workspace_base + ws.run.regions.block_desc.offset, b);
+        CHECK(blk->epoch == 31u && blk->b == b && blk->kind == static_cast<uint32_t>(BlockKind::kShared));
+        CHECK(blk->expert == kNone && blk->first == b * kBlockM && blk->valid == exp_valid[b]);
+        const auto* rows = row_desc_ptr(ws.run.workspace_base, ws.run.regions, b, 0u);
+        for (uint32_t m = 0u; m < exp_valid[b]; ++m) {
+            CHECK(rows[m].src_rank == 0u && rows[m].token == b * kBlockM + m);
+            CHECK(rows[m].topk_pos == kNone && rows[m].return_id == kNone && rows[m].alpha == 1.0f);
+        }
+    }
+
+    uint32_t emit_events = 0u;
+    uint32_t seen_mask = 0u;
+    for (uint32_t lid = 0u; lid < kPool; ++lid) {
+        const auto& wt = trace_buf->workers[lid];
+        for (uint32_t i = 0u; i < wt.count; ++i) {
+            const auto& ev = wt.events[i];
+            if (ev.kind == static_cast<uint32_t>(SwigluTraceKind::kSharedBlockEmit)) {
+                ++emit_events;
+                CHECK(ev.block_b < 3u && ev.slice_a == ev.block_b && ev.valid_m == exp_valid[ev.block_b]);
+                CHECK(ev.end_cycle >= ev.begin_cycle);
+                seen_mask |= (1u << ev.block_b);
+            }
+        }
+    }
+    CHECK(emit_events == 3u && seen_mask == 0x7u);
+    std::printf("[PASS] test_early_shared_emit_and_trace (3 shared blocks emitted & traced by Pool S)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -511,6 +583,7 @@ int main() {
     test_out_of_order_and_nonblocking_slots();
     test_b1_forced_reuse();
     test_empty_and_abort_paths();
+    test_early_shared_emit_and_trace();
     std::printf("ALL ④ SwiGLU CPU tests PASSED.\n");
     return 0;
 }

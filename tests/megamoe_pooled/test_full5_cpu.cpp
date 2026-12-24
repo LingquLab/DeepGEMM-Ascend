@@ -767,14 +767,16 @@ static PoolMap make_full5_pool_map(uint32_t ng, uint32_t nd, uint32_t nw, uint32
 static void init_rank(Full5Rank& st, uint32_t R, uint32_t r, uint32_t E, uint32_t F,
                       uint32_t T, uint32_t Tmax, uint32_t P, uint32_t H, uint32_t I, uint32_t B,
                       uint32_t ng, uint32_t nd, uint32_t nw, uint32_t ns, uint32_t nc,
-                      uint32_t epoch, bool fp32 = false, bool rms = false, float clamp_val = 7.0f) {
+                      uint32_t epoch, bool fp32 = false, bool rms = false, float clamp_val = 7.0f,
+                      uint32_t extra_flags = 0u) {
     ShapeConfig sh{};
     sh.num_ranks = R; sh.rank = r; sh.num_experts = E; sh.num_shared_experts = F;
     sh.num_tokens = T; sh.num_max_tokens_per_rank = Tmax; sh.num_topk = P;
     sh.hidden = H; sh.intermediate_hidden = I; sh.num_block_slots = B;
 
+    const uint32_t flags = extra_flags | ((F > 0u && ns > 0u) ? kFlagSwigluEmitEarlyShared : 0u);
     const auto d_priv = recommended_dispatch_private_sizes(sh, false);
-    const auto c_priv = comb::private_sizes(sh, comb::full5_combine_total_workers(nc, nw));
+    const auto c_priv = comb::private_sizes(sh, comb::full5_combine_total_workers(nc, nw, flags), flags);
     PoolPrivateSizes priv{};
     priv.d_send_staging_bytes = d_priv.d_send_staging_bytes;
     priv.d_recv_inbox_bytes = d_priv.d_recv_inbox_bytes;
@@ -817,8 +819,25 @@ static void init_rank(Full5Rank& st, uint32_t R, uint32_t r, uint32_t E, uint32_
     st.cfg = RunConfig{};
     st.cfg.protocol_version = kProtocolVersion;
     st.cfg.epoch = epoch;
+    st.cfg.flags = flags;
     st.cfg.shape = sh;
-    st.cfg.pool_map = make_full5_pool_map(ng, nd, nw, ns, nc);
+    if (comb::is_fused_dc32(flags)) {
+        PoolMap pm{};
+        for (uint32_t i = 0u; i < kMaxAICores; ++i) { pm.aic_pool[i] = kNone; pm.aic_local_id[i] = kNone; }
+        for (uint32_t i = 0u; i < kMaxAIVCores; ++i) { pm.aiv_pool[i] = kNone; pm.aiv_local_id[i] = kNone; }
+        pm.pool_size[static_cast<uint32_t>(PoolId::kG)] = ng;
+        for (uint32_t i = 0u; i < ng; ++i) { pm.aic_pool[i] = static_cast<uint32_t>(PoolId::kG); pm.aic_local_id[i] = i; }
+        pm.pool_size[static_cast<uint32_t>(PoolId::kW)] = nw;
+        for (uint32_t i = 0u; i < nw; ++i) { pm.aiv_pool[2u * i] = static_cast<uint32_t>(PoolId::kW); pm.aiv_local_id[2u * i] = i; }
+        pm.pool_size[static_cast<uint32_t>(PoolId::kS)] = ns;
+        for (uint32_t i = 0u; i < ns; ++i) { pm.aiv_pool[2u * i + 1u] = static_cast<uint32_t>(PoolId::kS); pm.aiv_local_id[2u * i + 1u] = i; }
+        pm.pool_size[static_cast<uint32_t>(PoolId::kD)] = nd;
+        for (uint32_t i = 0u; i < nd; ++i) { pm.aiv_pool[32u + i] = static_cast<uint32_t>(PoolId::kD); pm.aiv_local_id[32u + i] = i; }
+        pm.pool_size[static_cast<uint32_t>(PoolId::kC)] = 0u;
+        st.cfg.pool_map = pm;
+    } else {
+        st.cfg.pool_map = make_full5_pool_map(ng, nd, nw, ns, nc);
+    }
     st.cfg.regions = rt;
     st.cfg.workspace_base = reinterpret_cast<uint64_t>(st.ws.data());
     st.cfg.workspace_bytes = rt.total_bytes;
@@ -847,7 +866,9 @@ static void init_rank(Full5Rank& st, uint32_t R, uint32_t r, uint32_t E, uint32_
 
 static void wire_full5_channels(std::vector<std::unique_ptr<Full5Rank>>& ranks, uint32_t nd, uint32_t nc) {
     const uint32_t R = static_cast<uint32_t>(ranks.size());
-    const uint32_t c_send = comb::groups(nc).send;
+    const uint32_t flags0 = ranks.empty() ? 0u : ranks[0]->cfg.flags;
+    const uint32_t eff_c = comb::is_fused_dc32(flags0) ? nd : nc;
+    const uint32_t c_send = comb::groups(eff_c, flags0).send;
     for (uint32_t r = 0u; r < R; ++r) {
         auto& st = *ranks[r];
         st.channels.clear();
@@ -934,20 +955,26 @@ static void launch_cluster_full5(std::vector<std::unique_ptr<Full5Rank>>& ranks)
         const uint32_t nc = st->cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
         const uint32_t c_total = comb::full5_combine_total_workers(st->cfg);
 
+        const bool fused_dc32 = comb::is_fused_dc32(st->cfg);
         for (uint32_t i = 0u; i < nd; ++i) {
-            threads.emplace_back([st, i, nd]() {
+            threads.emplace_back([&ranks, st, i, nd, fused_dc32]() {
                 Full5DispatchIO io(*st, i, nd);
                 dispatch::Engine<Full5DispatchIO, false> eng(st->cfg, i, nd, io, nullptr, 0u);
                 eng.run();
+                if (fused_dc32) {
+                    Full5CombineIO cio(ranks, *st, i, nd);
+                    comb::Engine<Full5CombineIO> ceng(cio, i, nd);
+                    while (ceng.step() == comb::Progress::pending) std::this_thread::yield();
+                }
             });
         }
         for (uint32_t i = 0u; i < nw; ++i) {
-            threads.emplace_back([&ranks, st, i, nw, nc, c_total]() {
+            threads.emplace_back([&ranks, st, i, nw, nc, c_total, fused_dc32]() {
                 weights::WeightsPlan plan{};
                 weights::load_weights_plan(st->cfg, plan);
                 CpuWeightsExpander exp{};
                 weights::run_weights_worker<HostAtomicMemOps>(plan, i, nw, exp);
-                if (c_total > nc && i < c_total - nc) {
+                if (!fused_dc32 && c_total > nc && i < c_total - nc) {
                     const uint32_t ep = st->cfg.epoch;
                     const auto p = comb::private_layout(st->cfg.shape.num_block_slots, c_total, st->cfg.shape.num_ranks);
                     for (;;) {
@@ -1370,6 +1397,190 @@ static void test_full5_pool_w_dynamic_reduce_helper() {
     std::printf("[PASS] test_full5_pool_w_dynamic_reduce_helper (R=2, nc=16+nw=8->24C exact Y + abort drain)\n");
 }
 
+// Case 6: kFlagSwigluEmitEarlyShared end-to-end 5-pool test (generous B=8 full handoff + tight B=1 split handoff)
+static void test_full5_swiglu_early_shared() {
+    const uint8_t fp8_vals[] = {0x38u, 0x3cu, 0xb8u, 0x30u};
+    const uint8_t fp4_vals[] = {0x0u, 0x1u, 0x2u, 0xau};
+
+    // 6a. Generous B=8 (B >= total_shared): Pool S emits 100% of shared blocks, Pool D emits 0 shared blocks.
+    {
+        const uint32_t R = 2u, L = 2u, E = R * L, F = 1u, Tmax = 140u, P = 2u, H = 1024u, I = 512u, B = 8u;
+        const uint32_t T_per_rank[2] = {140u, 130u};  // 2 shared blocks per rank (128 + tail)
+        std::vector<std::unique_ptr<Full5Rank>> ranks;
+        std::mt19937 rng(20261223u);
+        for (uint32_t r = 0u; r < R; ++r) {
+            ranks.push_back(std::make_unique<Full5Rank>());
+            init_rank(*ranks[r], R, r, E, F, T_per_rank[r], Tmax, P, H, I, B, 4u, 2u, 2u, 4u, 4u, 13u, false, true);
+            auto& st = *ranks[r];
+            st.cfg.flags |= kFlagSwigluEmitEarlyShared;
+            for (auto& v : st.input_x) v = fp8_vals[rng() % 4];
+            for (size_t i = 0u; i < st.w4_l1.sz; ++i) st.w4_l1.data()[i] = static_cast<uint8_t>(fp4_vals[rng() % 4] | (fp4_vals[rng() % 4] << 4));
+            for (size_t i = 0u; i < st.w4_l2.sz; ++i) st.w4_l2.data()[i] = static_cast<uint8_t>(fp4_vals[rng() % 4] | (fp4_vals[rng() % 4] << 4));
+            for (auto& v : st.shared_w1) v = fp8_vals[rng() % 4];
+            for (auto& v : st.shared_w2) v = fp8_vals[rng() % 4];
+            for (uint32_t t = 0u; t < T_per_rank[r]; ++t) {
+                for (uint32_t p = 0u; p < P; ++p) {
+                    const int64_t eg = static_cast<int64_t>((r * 3u + t + p * 2u) % E);
+                    st.topk_idx[t * P + p] = eg;
+                    st.topk_weights[t * P + p] = 0.35f + 0.15f * static_cast<float>(p);
+                }
+            }
+        }
+        wire_full5_channels(ranks, 2u, 4u);
+        launch_cluster_full5(ranks);
+        for (uint32_t r = 0u; r < R; ++r) {
+            const auto& st = *ranks[r];
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.d_end, 0u) == 13u);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.w_end, 0u) == 13u);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.g_end, 0u) == 13u);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.s_end, 0u) == 13u);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.c_end, 0u) == 13u);
+        }
+        verify_cluster_output_y(ranks);
+    }
+
+    // 6b. Tight B=2 with total_shared=2 (T=135, F=1): Pool S emits b=0..1, Pool D emits routed blocks after Free wraparound; multi-epoch.
+    {
+        const uint32_t H = 1024u, I = 512u, L = 2u, F = 1u, T = 135u, P = 2u, B = 2u;
+        std::vector<std::unique_ptr<Full5Rank>> ranks;
+        ranks.push_back(std::make_unique<Full5Rank>());
+        init_rank(*ranks[0], 1u, 0u, L, F, T, T, P, H, I, B, 4u, 2u, 2u, 2u, 4u, 15u, false, true);
+        auto& st = *ranks[0];
+        st.cfg.flags |= kFlagSwigluEmitEarlyShared;
+        std::mt19937 rng(20261224u);
+        for (auto& v : st.input_x) v = fp8_vals[rng() % 4];
+        for (size_t i = 0u; i < st.w4_l1.sz; ++i) st.w4_l1.data()[i] = static_cast<uint8_t>(fp4_vals[rng() % 4] | (fp4_vals[rng() % 4] << 4));
+        for (size_t i = 0u; i < st.w4_l2.sz; ++i) st.w4_l2.data()[i] = static_cast<uint8_t>(fp4_vals[rng() % 4] | (fp4_vals[rng() % 4] << 4));
+        for (auto& v : st.shared_w1) v = fp8_vals[rng() % 4];
+        for (auto& v : st.shared_w2) v = fp8_vals[rng() % 4];
+        for (uint32_t t = 0u; t < T; ++t) {
+            st.topk_idx[t * P + 0u] = static_cast<int64_t>(t % L);
+            st.topk_idx[t * P + 1u] = (t % 3u == 0u) ? -1 : static_cast<int64_t>((t + 1u) % L);
+            st.topk_weights[t * P + 0u] = 0.4f;
+            st.topk_weights[t * P + 1u] = (t % 3u == 0u) ? 0.0f : 0.6f;
+        }
+        wire_full5_channels(ranks, 2u, 4u);
+        for (uint32_t ep : {15u, 21u}) {
+            st.cfg.epoch = ep;
+            zero_local_signals_host(st.ws.data(), st.cfg.regions);
+            comb::initialize_host_workspace(st.cfg, st.ws.data());
+            launch_cluster_full5(ranks);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.d_end, 0u) == ep);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.w_end, 0u) == ep);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.g_end, 0u) == ep);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.s_end, 0u) == ep);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.c_end, 0u) == ep);
+            verify_cluster_output_y(ranks);
+        }
+    }
+    std::printf("[PASS] test_full5_swiglu_early_shared (B=8 full handoff & B=2 wraparound multi-epoch exact)\n");
+}
+
+// Case 7: Fused 32-core Dispatch+Combine on last 32 AIVs (AIV 32..63):
+//   - First 32 AIVs: W(16) + S(16), zero Pool W borrowing into Combine Reduce
+//   - Last 32 AIVs: Pool D(32) transitions per-core into Combine (0..15 Send, 16..31 Reduce)
+//   - Validates sequential D->C QP reuse acceptance & within-pool QP conflict rejection
+//   - Verifies exact end-to-end X -> Y output across multi-rank + F=1 SwiGLU shared emit + RMSNorm + multi-epoch
+static void test_full5_fused_dc32_end_to_end() {
+    const uint32_t R = 2u, L = 2u, E = R * L, F = 1u, T = 64u, Tmax = 64u, P = 2u, H = 1024u, I = 512u, B = 8u;
+    const uint32_t ng = 4u, nw = 16u, ns = 16u, nd = 32u, nc = 0u;
+    const uint32_t fused_flags = kFlagFusedDispatchCombine32;
+
+    CHECK(comb::groups(32u, fused_flags).send == 16u);
+    CHECK(comb::groups(32u, fused_flags).reduce == 16u);
+    CHECK(comb::full5_combine_total_workers(nc, nw, fused_flags) == 32u);
+
+    std::vector<std::unique_ptr<Full5Rank>> ranks;
+    std::mt19937 rng(20261224u);
+    const uint8_t fp8_vals[] = {0x38u, 0x3cu, 0xb8u, 0x30u};
+    const uint8_t fp4_vals[] = {0x0u, 0x1u, 0x2u, 0xau};
+    for (uint32_t r = 0u; r < R; ++r) {
+        ranks.push_back(std::make_unique<Full5Rank>());
+        init_rank(*ranks[r], R, r, E, F, T, Tmax, P, H, I, B, ng, nd, nw, ns, nc, 17u,
+                  /*fp32=*/false, /*rms=*/true, 7.0f, fused_flags);
+        auto& st = *ranks[r];
+        // Verify last 32 AIVs [32..63] are Pool D and Pool C has 0 dedicated AIVs.
+        CHECK(st.cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kD)] == 32u);
+        CHECK(st.cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)] == 0u);
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            CHECK(st.cfg.pool_map.aiv_pool[32u + i] == static_cast<uint32_t>(PoolId::kD));
+            CHECK(st.cfg.pool_map.aiv_local_id[32u + i] == i);
+        }
+        for (auto& v : st.input_x) v = fp8_vals[rng() % 4];
+        for (size_t i = 0u; i < st.w4_l1.sz; ++i) st.w4_l1.data()[i] = static_cast<uint8_t>(fp4_vals[rng() % 4] | (fp4_vals[rng() % 4] << 4));
+        for (size_t i = 0u; i < st.w4_l2.sz; ++i) st.w4_l2.data()[i] = static_cast<uint8_t>(fp4_vals[rng() % 4] | (fp4_vals[rng() % 4] << 4));
+        for (auto& v : st.shared_w1) v = fp8_vals[rng() % 4];
+        for (auto& v : st.shared_w2) v = fp8_vals[rng() % 4];
+        for (uint32_t t = 0u; t < T; ++t) {
+            for (uint32_t p = 0u; p < P; ++p) {
+                st.topk_idx[t * P + p] = static_cast<int64_t>((r * 3u + t + p) % E);
+                st.topk_weights[t * P + p] = 0.3f + 0.2f * static_cast<float>(p);
+            }
+        }
+    }
+
+    wire_full5_channels(ranks, nd, nc);
+
+    // Verify validate_comm_table accepts D->C sequential QP reuse under kFlagFusedDispatchCombine32,
+    // while still rejecting cross-worker QP sharing within Pool C.
+    {
+        auto test_cfg = ranks[0]->cfg;
+        auto test_ch = ranks[0]->channels;
+        for (auto& c : test_ch) {
+            c.backend = static_cast<uint32_t>(CommBackend::kTileXrUrma);
+            c.channel_handle = 0x1000u;
+            if (c.owner_pool == static_cast<uint32_t>(PoolId::kD)) {
+                c.physical_sq_id = c.owner_worker_id;
+                c.physical_cq_id = c.owner_worker_id;
+            } else if (c.direction == static_cast<uint32_t>(CommDirection::kCombineReturn)) {
+                // Intentionally reuse Dispatch's SQ/CQ IDs [0..15] sequentially for Combine Send!
+                c.physical_sq_id = c.owner_worker_id;
+                c.physical_cq_id = c.owner_worker_id;
+            } else {
+                c.physical_sq_id = 16u;
+                c.physical_cq_id = 16u;
+            }
+        }
+        test_cfg.comm_channels_ptr = reinterpret_cast<uint64_t>(test_ch.data());
+        test_cfg.num_comm_channels = static_cast<uint32_t>(test_ch.size());
+        CHECK(validate_run_config_status(test_cfg, true, kAllPoolsMask) == ValidateStatus::kOk);
+
+        // Without kFlagFusedDispatchCombine32, D/C SQ reuse must be rejected.
+        auto non_fused = test_cfg;
+        non_fused.flags &= ~kFlagFusedDispatchCombine32;
+        CHECK(validate_comm_table(non_fused) == ValidateStatus::kCommQueueConflict);
+
+        // Within Pool C, two different Send workers sharing the same SQ must STILL be rejected.
+        for (auto& c : test_ch) {
+            if (c.owner_pool == static_cast<uint32_t>(PoolId::kC) &&
+                c.direction == static_cast<uint32_t>(CommDirection::kCombineReturn) &&
+                c.owner_worker_id == 1u) {
+                c.physical_sq_id = 0u;
+            }
+        }
+        CHECK(validate_comm_table(test_cfg) == ValidateStatus::kCommQueueConflict);
+    }
+
+    for (uint32_t ep : {17u, 23u}) {
+        for (auto& rp : ranks) {
+            rp->cfg.epoch = ep;
+            zero_local_signals_host(rp->ws.data(), rp->cfg.regions);
+            comb::initialize_host_workspace(rp->cfg, rp->ws.data());
+        }
+        launch_cluster_full5(ranks);
+        for (uint32_t r = 0u; r < R; ++r) {
+            const auto& st = *ranks[r];
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.d_end, 0u) == ep);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.w_end, 0u) == ep);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.g_end, 0u) == ep);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.s_end, 0u) == ep);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.c_end, 0u) == ep);
+        }
+        verify_cluster_output_y(ranks);
+    }
+    std::printf("[PASS] test_full5_fused_dc32_end_to_end (AIV 32..63 D32->C16+16, QP reuse guard, F=1 SwiGLU shared, multi-epoch exact)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1378,6 +1589,8 @@ int main() {
     test_full5_multirank_r4_end_to_end();
     test_full5_five_pool_abort();
     test_full5_pool_w_dynamic_reduce_helper();
+    test_full5_swiglu_early_shared();
+    test_full5_fused_dc32_end_to_end();
     std::printf("ALL Stage 4 FULL 5-POOL (D+W+G+S+C) CPU integration tests PASSED.\n");
     return 0;
 }

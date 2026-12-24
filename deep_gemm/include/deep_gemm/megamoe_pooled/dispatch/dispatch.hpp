@@ -4873,7 +4873,9 @@ struct DeviceIO {
                 return false;
             }
             ++wait_iters;
-            backoff();
+            if (!(is_dedicated_helper && local_id >= kSplit32TxWorkers)) {
+                backoff();
+            }
         }
     }
 
@@ -4958,7 +4960,8 @@ struct DeviceIO {
                                 ub_st->mode == static_cast<uint32_t>(mode) &&
                                 ub_st->num_ranks == R && ub_st->local_experts == L &&
                                 ub_st->self_rank == r && ub_st->worker_id == local_id);
-        const bool static_peer_cache_ok = static_ok && (ub_st->peer_cache_valid != 0u);
+        const bool all_peer_cache_ok = static_ok && (ub_st->peer_cache_valid >= 2u);
+        const bool e0_peer_cache_ok = static_ok && (ub_st->peer_cache_valid >= 1u);
         if (!static_ok) {
             asc_vf_call<vf_split32_tx_init_map<>>(
                 dim3(kDispatchSimtMetaThreads, 1, 1),
@@ -4998,7 +5001,7 @@ struct DeviceIO {
         num_data_qs = sq_count;
 
         auto* ub_cache_base = ub_at<DispatchTileXRPeerCacheEntry>(kUbS32PeerCacheOff);
-        if (!static_peer_cache_ok) {
+        auto issue_load_full_peer_cache = [&]() __aicore__ {
             for (uint32_t s = 0u; s < sq_count; ++s) {
                 if (local_id >= 8u && s == 1u) {
                     const uint32_t fm_peer = (r & ~7u) | (((r & 7u) + 1u + (local_id - 8u)) & 7u);
@@ -5013,10 +5016,16 @@ struct DeviceIO {
                     data_qs[s].load_peer_cache_to_ub(ub_cache_base + s * R, R);
                 }
             }
+        };
+        // Only load full 4 KiB/SQ peer_cache before Wave 0 if e0 peers were NOT embedded in static table;
+        // otherwise Wave 0 uses ub_st->peer_cache[sq] (already in UB!) and full peer_cache loads
+        // asynchronously right after Wave 0 rings its Doorbells (100% hidden behind e0 wire flight!).
+        if (!e0_peer_cache_ok) {
+            issue_load_full_peer_cache();
         }
 
         pipe_fence<PIPE_V, PIPE_S>(5u);
-        if (!static_peer_cache_ok) {
+        if (!e0_peer_cache_ok) {
             pipe_fence<PIPE_MTE2, PIPE_V>(5u);
         }
         if constexpr (kEnableTrace) {
@@ -5088,8 +5097,8 @@ struct DeviceIO {
             uint32_t cache_idx;
         };
         constexpr uint32_t kMaxDeferredReady =
-            (kSplit32DeferE0Ready >= 2u) ? 24u : kSplit32MaxPeersPerSq;
-        Split32DeferredReady deferred_ready[kSplit32MaxSqsPerTx][kMaxDeferredReady];
+            (kSplit32DeferE0Ready >= 2u) ? 24u : ((kSplit32DeferE0Ready != 0u) ? kSplit32MaxPeersPerSq : 1u);
+        Split32DeferredReady deferred_ready[(kSplit32DeferE0Ready != 0u) ? kSplit32MaxSqsPerTx : 1u][kMaxDeferredReady];
         uint32_t deferred_cnt[kSplit32MaxSqsPerTx] = {0u, 0u};
         bool deferred_has_data[kSplit32MaxSqsPerTx] = {false, false};
 
@@ -5097,7 +5106,9 @@ struct DeviceIO {
                                      bool emit_final_cqe, bool defer_wave = false) __aicore__ -> bool {
             if (sq_slot >= sq_count) return true;
             DispatchQueue& q = data_qs[sq_slot];
-            auto* ub_cache = static_peer_cache_ok
+            const bool use_static_cache =
+                all_peer_cache_ok || (e0_peer_cache_ok && ph == 0u && e_begin == 0u && e_end == 1u);
+            auto* ub_cache = use_static_cache
                 ? reinterpret_cast<__ubuf__ const DispatchTileXRPeerCacheEntry*>(ub_st->peer_cache[sq_slot])
                 : (ub_cache_base + sq_slot * R);
             const uint64_t act_off = remote_active_off[sq_slot];
@@ -5187,7 +5198,7 @@ struct DeviceIO {
                             const uint64_t r_dst = act_off + l.inbox_chunk_ready_off +
                                                    (static_cast<uint64_t>(bi.e_local) * R + r) *
                                                    kSplit32ReadyStrideBytes;
-                            const uint32_t cidx = static_peer_cache_ok
+                            const uint32_t cidx = use_static_cache
                                 ? static_cast<uint32_t>(bi.cache_idx) : bi.peer;
                             if (defer_bucket) {
                                 deferred_ready[sq_slot][deferred_cnt[sq_slot]++] = Split32DeferredReady{
@@ -5274,7 +5285,7 @@ struct DeviceIO {
                             const uint64_t r_dst = act_off + l.inbox_chunk_ready_off +
                                                    (static_cast<uint64_t>(bi.e_local) * R + r) *
                                                    kSplit32ReadyStrideBytes;
-                            const uint32_t cidx = static_peer_cache_ok
+                            const uint32_t cidx = use_static_cache
                                 ? static_cast<uint32_t>(bi.cache_idx) : bi.peer;
 
                             auto* rg = ub_ranges + (nr++);
@@ -5561,6 +5572,11 @@ struct DeviceIO {
         // With DG_SPLIT32_DEFER_E0_READY >= 1, e0 sends pure data (0 Ready / 0 SO) and e1 appends
         // e0_Ready + e1_Ready behind a SINGLE SO(0x02) on e0_Ready[0].
         if (!run_phase0_wave(1u, L == 1u, (kSplit32DeferE0Ready >= 1u) && (L > 1u))) return false;
+        const bool load_rest_peer_cache = (!all_peer_cache_ok && e0_peer_cache_ok);
+        if (load_rest_peer_cache) {
+            // Overlaps full 4 KiB/SQ peer_cache MTE2 DMA 100% behind e0 wire flight + packed-base VF!
+            issue_load_full_peer_cache();
+        }
         if constexpr (kSplit32PackedInbox != 0u) {
             if (defer_packed_bases) {
                 // Compute sparse 0xfe base_row offsets for e1..eL-1 right after e0 Doorbells ignite
@@ -5584,6 +5600,9 @@ struct DeviceIO {
                     return false;
                 }
             }
+        }
+        if (load_rest_peer_cache) {
+            pipe_fence<PIPE_MTE2, PIPE_V>(5u);
         }
         if (L > 1u && !run_phase0_wave(2u, L == 2u, false)) return false;
         if constexpr (kSplit32DeferE0Ready >= 2u) {

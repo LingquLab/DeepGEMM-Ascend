@@ -119,14 +119,14 @@ inline constexpr uint32_t kSplit32ReadyRowsMask = 0x7fffffffu;
 inline constexpr uint32_t kSplit32DeferE0Ready = static_cast<uint32_t>(DG_SPLIT32_DEFER_E0_READY);
 
 //   DG_SPLIT32_WQE_MODE:
-//     0 = 4-token/4-SGE X + 4-token/4-SGE SF + 1-BB Meta (baseline)
+//     0 = 4-token/4-SGE X + 4-token/4-SGE SF + 1-BB Meta (legacy)
 //     1 = 2-token/4-SGE [X0,SF0,X1,SF1] interleaved (5280B/row) + 1-BB Meta; zero tiny SF WQEs;
-//         RX uses 1 contiguous MTE2 + 2 strided MTE3 writes (routed_x, routed_x_sf).
+//         RX uses 1 contiguous MTE2 + 2 strided MTE3 writes (routed_x, routed_x_sf). (default best)
 //     2 = MTE2->UB->MTE3 packed contiguous [SF(sf_bytes) + Meta(8B) + pad] (32B-aligned) sent as
 //         ONE single 1-BB 1-SGE WQE + 2-token/2-SGE X WQEs.
 //     3 = same MTE-packed single 1-BB [SF+Meta] WQE + 1-token/1-SGE X WQEs (zero SGL overhead).
 #ifndef DG_SPLIT32_WQE_MODE
-#define DG_SPLIT32_WQE_MODE 0u
+#define DG_SPLIT32_WQE_MODE 1u
 #endif
 inline constexpr uint32_t kSplit32WqeMode = static_cast<uint32_t>(DG_SPLIT32_WQE_MODE);
 

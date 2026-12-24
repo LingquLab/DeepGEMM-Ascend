@@ -1,0 +1,146 @@
+{
+  "experiment": "full5_ep64_cross_chassis_32x2_stage15_ab",
+  "date": "2026-12-24",
+  "topology": "8 nodes x 8 ranks = 64 ranks (cross-chassis 32+32, 4+4 SuperPod)",
+  "workload": {
+    "tokens": 1024,
+    "local_experts": 6,
+    "total_experts": 384,
+    "topk": 6,
+    "hidden": 5120,
+    "intermediate": 2304,
+    "cores": "32G+16W+16D+16S+16C (Pool W auto-assists C to 32C)",
+    "intra_node": "auto",
+    "qp_ports": "auto (six_port_qps=26, two_port_qps=6, d_split=12:4, c_split=6:2)",
+    "route": "balanced",
+    "cold_l2": 1,
+    "cold_l2_rounds": {"warmup": 10, "iterations": 30, "measured": 20, "verify": 1},
+    "profile_rounds": {"warmup": 3, "iterations": 13, "measured": 10, "profile": 1}
+  },
+  "commits": {
+    "baseline": {
+      "branch": "origin/codex/megamoe-pooled-dev",
+      "sha": "d9c4b12904f3338784b180aba6648fc87d759091",
+      "short": "d9c4b12"
+    },
+    "candidate": {
+      "branch": "origin/combine-merge",
+      "sha": "a4e40881c5b4298d04d9763d4118c40cb7d7f049",
+      "short": "a4e4088",
+      "notes": "Stage 15A + 15B-15E golden (Stage 15F reverted)"
+    }
+  },
+  "shared_1": {
+    "F": 1,
+    "B": 76,
+    "accuracy": {
+      "dev_d9c4b12": {"epoch1": "PASS", "epoch2": "PASS", "checked_elems_per_epoch": 335544320, "global_max_rel": 0.003891},
+      "cm_a4e4088": {"epoch1": "PASS", "epoch2": "PASS", "checked_elems_per_epoch": 335544320, "global_max_rel": 0.003891}
+    },
+    "workspace_mib": {"dev_d9c4b12": 1474.1, "cm_a4e4088": 1544.1, "delta_mib": 70.0},
+    "cold_l2_20r_us": {
+      "dev_d9c4b12": {"slowest_mean": 1006.89, "slowest_p50": 1007.00, "iters_median": 1006.65, "min": 999.91, "p95": 1012.11, "max": 1012.11, "all_ranks_mean": 999.85},
+      "cm_a4e4088": {"slowest_mean": 1014.52, "slowest_p50": 1015.14, "iters_median": 1014.46, "min": 1005.45, "p95": 1022.53, "max": 1022.53, "all_ranks_mean": 991.45},
+      "delta_cm_vs_dev": {"slowest_mean": 7.63, "slowest_p50": 8.14, "all_ranks_mean": -8.40}
+    },
+    "profile_10r_us": {
+      "dev_d9c4b12": {
+        "bench": {"slowest_mean": 1014.04, "slowest_p50": 1012.68, "slowest_p95": 1030.36, "all_ranks_mean": 1007.19},
+        "epoch13_cluster": {
+          "slowest_rank": 10, "slowest_us": 1028.73, "fastest_rank": 47, "fastest_us": 1017.97, "mean_us": 1020.487, "skew_us": 10.76,
+          "overlap_g_and_cred_ranks": [], "min_cred_minus_gend_us": 33.346, "max_cred_minus_gend_us": 89.809,
+          "means": {
+            "d_end_us": 286.231, "w_end_us": 602.134, "g_end_us": 920.635, "s_end_us": 825.006,
+            "g_busy_mean_us": 687.062, "g_gmm1_mean_us": 377.065, "g_gmm2_mean_us": 204.246, "g_shared_mean_us": 105.752,
+            "c_first_send_us": 135.582, "c_data_done_us": 946.965, "c_notify_done_us": 968.156,
+            "c_first_reduce_us": 976.255, "c_reduce_done_us": 1015.190, "c_end_us": 1020.487, "c_red_dur_us": 38.935
+          }
+        },
+        "rank0_per_tile_us": {
+          "spans": {"g_end": 920.108, "w_end": 600.117, "c_send": [139.569, 947.616], "c_reduce": [977.359, 1016.213], "c_reduce_workers": 31},
+          "GMM1": {"all": {"n": 432, "min": 26.764, "p50": 27.254, "mean": 27.801, "p95": 31.387, "max": 35.082}, "overlap_c_reduce": {"n": 0}, "post_w_end": {"n": 148, "p50": 27.125, "mean": 27.285, "p95": 28.282, "max": 29.177}, "bucket_600_800": {"n": 148, "p50": 27.125, "mean": 27.285}},
+          "GMM2": {"all": {"n": 480, "min": 13.055, "p50": 13.227, "mean": 13.648, "p95": 15.852, "max": 18.625}, "overlap_c_reduce": {"n": 0}, "post_w_end": {"n": 240, "p50": 13.193, "mean": 13.321, "p95": 13.947, "max": 14.897}, "last_100us": {"n": 130, "p50": 13.188, "mean": 13.231, "p95": 13.569}, "bucket_800_1200": {"n": 130, "p50": 13.188, "mean": 13.231}},
+          "SharedGMM1": {"all": {"n": 72, "min": 26.834, "p50": 29.616, "mean": 30.367, "p95": 34.121}, "overlap_c_reduce": {"n": 0}},
+          "SharedGMM2": {"all": {"n": 80, "min": 13.094, "p50": 13.220, "mean": 14.097, "p95": 17.584}, "overlap_c_reduce": {"n": 0}, "post_w_end": {"n": 50, "p50": 13.194, "mean": 13.258, "p95": 13.600}}
+        }
+      },
+      "cm_a4e4088": {
+        "bench": {"slowest_mean": 1016.11, "slowest_p50": 1015.53, "slowest_p95": 1043.62, "all_ranks_mean": 995.08},
+        "epoch13_cluster": {
+          "slowest_rank": 50, "slowest_us": 1042.02, "fastest_rank": 33, "fastest_us": 990.52, "mean_us": 1009.440, "skew_us": 51.50,
+          "overlap_g_and_cred_ranks": [], "min_cred_minus_gend_us": 39.106, "max_cred_minus_gend_us": 42.192,
+          "means": {
+            "d_end_us": 282.397, "w_end_us": 588.214, "g_end_us": 910.528, "s_end_us": 813.120,
+            "g_busy_mean_us": 688.202, "g_gmm1_mean_us": 377.587, "g_gmm2_mean_us": 204.405, "g_shared_mean_us": 106.211,
+            "c_first_send_us": 137.626, "c_data_done_us": 939.946, "c_notify_done_us": 940.563,
+            "c_first_reduce_us": 951.337, "c_reduce_done_us": 1003.155, "c_end_us": 1009.440, "c_red_dur_us": 51.818
+          }
+        },
+        "rank0_per_tile_us": {
+          "spans": {"g_end": 898.609, "w_end": 585.073, "c_send": [128.629, 927.542], "c_reduce": [939.601, 996.562], "c_reduce_workers": 24},
+          "GMM1": {"all": {"n": 432, "min": 26.763, "p50": 27.314, "mean": 27.959, "p95": 31.431, "max": 34.984}, "overlap_c_reduce": {"n": 0}, "post_w_end": {"n": 131, "p50": 27.042, "mean": 27.294, "p95": 28.613, "max": 30.165}, "bucket_600_800": {"n": 117, "p50": 27.053, "mean": 27.309}},
+          "GMM2": {"all": {"n": 480, "min": 13.058, "p50": 13.225, "mean": 13.592, "p95": 15.612, "max": 18.015}, "overlap_c_reduce": {"n": 0}, "post_w_end": {"n": 240, "p50": 13.188, "mean": 13.375, "p95": 14.184, "max": 16.332}, "last_100us": {"n": 100, "p50": 13.181, "mean": 13.475, "p95": 15.584}, "bucket_800_1200": {"n": 75, "p50": 13.177, "mean": 13.233}},
+          "SharedGMM1": {"all": {"n": 72, "min": 26.770, "p50": 30.049, "mean": 30.130, "p95": 34.027}, "overlap_c_reduce": {"n": 0}},
+          "SharedGMM2": {"all": {"n": 80, "min": 13.104, "p50": 13.418, "mean": 13.918, "p95": 16.072}, "overlap_c_reduce": {"n": 0}, "post_w_end": {"n": 50, "p50": 13.201, "mean": 13.363, "p95": 14.350}}
+        }
+      }
+    }
+  },
+  "shared_0": {
+    "F": 0,
+    "B": 68,
+    "accuracy": {
+      "dev_d9c4b12": {"epoch1": "PASS", "epoch2": "PASS", "checked_elems_per_epoch": 335544320, "global_max_rel": 0.003891},
+      "cm_a4e4088": {"epoch1": "PASS", "epoch2": "PASS", "checked_elems_per_epoch": 335544320, "global_max_rel": 0.003891}
+    },
+    "workspace_mib": {"dev_d9c4b12": 1437.6, "cm_a4e4088": 1497.6, "delta_mib": 60.0},
+    "cold_l2_20r_us": {
+      "dev_d9c4b12": {"slowest_mean": 938.74, "slowest_p50": 938.81, "iters_median": 938.78, "min": 932.14, "p95": 943.18, "max": 943.18, "all_ranks_mean": 933.82},
+      "cm_a4e4088": {"slowest_mean": 936.00, "slowest_p50": 935.87, "iters_median": 935.43, "min": 928.79, "p95": 947.76, "max": 947.76, "all_ranks_mean": 918.35},
+      "delta_cm_vs_dev": {"slowest_mean": -2.74, "slowest_p50": -2.94, "all_ranks_mean": -15.47}
+    },
+    "profile_10r_us": {
+      "dev_d9c4b12": {
+        "bench": {"slowest_mean": 945.94, "slowest_p50": 943.30, "slowest_p95": 961.81, "all_ranks_mean": 941.45},
+        "epoch13_cluster": {
+          "slowest_rank": 63, "slowest_us": 960.17, "fastest_rank": 51, "fastest_us": 953.04, "mean_us": 956.095, "skew_us": 7.13,
+          "overlap_g_and_cred_ranks": [], "min_cred_minus_gend_us": 58.058, "max_cred_minus_gend_us": 99.781,
+          "means": {
+            "d_end_us": 282.266, "w_end_us": 562.334, "g_end_us": 838.906, "s_end_us": 789.783,
+            "g_busy_mean_us": 582.357, "g_gmm1_mean_us": 376.498, "g_gmm2_mean_us": 205.859, "g_shared_mean_us": 0.0,
+            "c_first_send_us": 229.034, "c_data_done_us": 890.111, "c_notify_done_us": 908.917,
+            "c_first_reduce_us": 918.221, "c_reduce_done_us": 949.057, "c_end_us": 956.095, "c_red_dur_us": 30.836
+          }
+        },
+        "rank0_per_tile_us": {
+          "spans": {"g_end": 823.069, "w_end": 561.790, "c_send": [234.781, 878.237], "c_reduce": [917.897, 948.653], "c_reduce_workers": 31},
+          "GMM1": {"all": {"n": 432, "min": 26.785, "p50": 27.398, "mean": 27.907, "p95": 31.249, "max": 33.444}, "overlap_c_reduce": {"n": 0}, "post_w_end": {"n": 124, "p50": 27.103, "mean": 27.321, "p95": 28.423}, "last_100us": {"n": 45, "p50": 27.014, "mean": 27.303}},
+          "GMM2": {"all": {"n": 480, "min": 13.054, "p50": 13.287, "mean": 13.672, "p95": 15.866, "max": 18.989}, "overlap_c_reduce": {"n": 0}, "post_w_end": {"n": 240, "p50": 13.207, "mean": 13.362, "p95": 13.920}, "last_100us": {"n": 120, "p50": 13.192, "mean": 13.303}, "bucket_800_1200": {"n": 30, "p50": 13.165, "mean": 13.213}}
+        }
+      },
+      "cm_a4e4088": {
+        "bench": {"slowest_mean": 941.94, "slowest_p50": 941.42, "slowest_p95": 954.65, "all_ranks_mean": 923.08},
+        "epoch13_cluster": {
+          "slowest_rank": 26, "slowest_us": 952.87, "fastest_rank": 14, "fastest_us": 917.55, "mean_us": 933.129, "skew_us": 35.31,
+          "overlap_g_and_cred_ranks": [], "min_cred_minus_gend_us": 32.261, "max_cred_minus_gend_us": 44.269,
+          "means": {
+            "d_end_us": 280.482, "w_end_us": 559.328, "g_end_us": 835.105, "s_end_us": 786.830,
+            "g_busy_mean_us": 582.182, "g_gmm1_mean_us": 376.576, "g_gmm2_mean_us": 205.606, "g_shared_mean_us": 0.0,
+            "c_first_send_us": 223.648, "c_data_done_us": 883.660, "c_notify_done_us": 884.064,
+            "c_first_reduce_us": 871.612, "c_reduce_done_us": 927.661, "c_end_us": 933.129, "c_red_dur_us": 56.049
+          }
+        },
+        "rank0_per_tile_us": {
+          "spans": {"g_end": 830.436, "w_end": 570.195, "c_send": [197.253, 882.646], "c_reduce": [867.273, 920.934], "c_reduce_workers": 24},
+          "GMM1": {"all": {"n": 432, "min": 26.789, "p50": 27.380, "mean": 27.891, "p95": 30.737, "max": 34.327}, "overlap_c_reduce": {"n": 0}, "post_w_end": {"n": 127, "p50": 27.204, "mean": 27.464, "p95": 29.311}, "last_100us": {"n": 44, "p50": 27.042, "mean": 27.224}},
+          "GMM2": {"all": {"n": 480, "min": 13.061, "p50": 13.242, "mean": 13.670, "p95": 15.796, "max": 17.537}, "overlap_c_reduce": {"n": 0}, "post_w_end": {"n": 240, "p50": 13.203, "mean": 13.332, "p95": 13.838}, "last_100us": {"n": 140, "p50": 13.198, "mean": 13.317}, "bucket_800_1200": {"n": 28, "p50": 13.176, "mean": 13.230}}
+        }
+      }
+    }
+  },
+  "key_root_causes": [
+    "Post-G_end +36.5..+40.8 us exposed gap across all 64 ranks: reset_inactive_bank() (~28-30 us) + sentinel_startup_backoff() (~10 us) execute AFTER g_end==epoch gate in R0..R23; inactive_bank is cold from t=0 and can be cleared pre-G_end (e.g. post-W_end) with backoff disabled in 5-pool.",
+    "C_red_dur increased +12.9 us (shared=1: 38.9->51.8 us) and +25.2 us (shared=0: 30.8->56.0 us): 24 Reduce workers handle 43 tokens/core vs 31 Reduce workers (~34 tokens/core) in dev, and without a cluster-wide notify barrier fast ranks finish earlier while slow ranks expose tail skew (skew 10.8->51.5 us on shared=1, 7.1->35.3 us on shared=0).",
+    "GMM1 and GMM2 per-tile durations show 0.0% slowdown in all time windows and 0 tiles overlap with C_Reduce (64/64 ranks have c_first_reduce > g_end)."
+  ]
+}

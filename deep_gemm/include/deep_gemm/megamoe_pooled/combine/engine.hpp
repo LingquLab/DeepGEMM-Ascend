@@ -950,8 +950,16 @@ struct Engine {
     __aicore__ bool is_reduce_pipeline() const {
         const auto& run = io.run;
         return workers > 1u && run.shape.hidden == 5120u && run.shape.num_topk == 6u &&
-            !run.shape.num_shared_experts && !run.output_is_fp32 && !run.enable_rms_norm &&
-            (DEEP_GEMM_COMBINE_SLICE_CHANNELS == 0 || DEEP_GEMM_COMBINE_SLICE_CHANNELS == 5120);
+            !run.output_is_fp32 && !run.enable_rms_norm &&
+            ub_plan(run.shape, false, false).q == run.shape.hidden;
+    }
+
+    __aicore__ bool should_prebuild_plans() const {
+        // With shared experts (5-pool default F>=1), pre-building TokenPlans
+        // before all_ready() competes with concurrent W/G/S HBM/L2 traffic and
+        // lifts G_end (+4.5 us in Stage 14F ablation). Keep 2-stage MTE2/V
+        // prefetch enabled after all_ready(), but skip pre-all_ready() prebuild.
+        return is_reduce_pipeline() && !io.run.shape.num_shared_experts;
     }
 
     __aicore__ void reduce() {
@@ -962,7 +970,7 @@ struct Engine {
             if (io.load_relaxed(run.regions.route_ready) != run.epoch) return;
             io.acquire_barrier();
             if (!all_ready()) {
-                if (pipeline) prepare_plans();
+                if (should_prebuild_plans()) prepare_plans();
                 return;
             }
             if (workers > 1u && worker_stopped(StopSite::reduce)) return;
@@ -1072,7 +1080,7 @@ struct Engine {
                     // kScratchBytes[0..1.6KB] and kPlanCacheOffset are free;
                     // zero all_ready polling so DDR/NIC wire is undisturbed).
                     if (!failed && id > 0u && !collab_preplanned && !reduced &&
-                        is_reduce_pipeline() && tokens.stride == 1u &&
+                        should_prebuild_plans() && tokens.stride == 1u &&
                         next_token + planned < tokens.end &&
                         io.load_relaxed(io.run.regions.route_ready) == io.run.epoch) {
                         io.acquire_barrier();

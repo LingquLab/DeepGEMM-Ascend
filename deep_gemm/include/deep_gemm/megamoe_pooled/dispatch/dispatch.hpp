@@ -335,7 +335,7 @@ void vf_split32_tx_route_ub(
     __ubuf__ const uint64_t* ub_idx,
     __gm__ const uint32_t* topk_weights,
     __ubuf__ const uint8_t* ub_own_map,
-    __ubuf__ UbRouteEntry* ub_routes,
+    __ubuf__ Split32UbRouteEntry* ub_routes,
     __ubuf__ uint32_t* ub_bucket_cnt,
     __ubuf__ uint32_t* ub_err,
     __ubuf__ uint32_t* ub_exp_base,
@@ -394,7 +394,7 @@ void vf_split32_tx_route_ub(
         const uint32_t t = li / P;
         if (slot < kSplit32UbRouteCap) {
             auto* uent = ub_routes + static_cast<uint32_t>(bucket) * kSplit32UbRouteCap + slot;
-            uent->wire_meta = static_cast<uint64_t>(li);
+            uent->li = li;
             uent->token = t;
         } else {
             auto* entry = src_routes + e * cap_per_exp + slot;
@@ -4582,14 +4582,14 @@ struct DeviceIO {
                 asc_vf_call<vf_split32_tx_route_ub<TopK, true, false, false>>(
                     dim3(kSplit32ScanThreads, 1, 1),
                     ub_idx, weights_gm,
-                    ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<UbRouteEntry>(kUbS32RoutesOff),
+                    ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<Split32UbRouteEntry>(kUbS32RoutesOff),
                     ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff), ub_exp_base,
                     routes, 0u, first_chunk_li, P, R, L, E, l.src_slot_cap, l.recv_slot_cap);
             } else {
                 asc_vf_call<vf_split32_tx_route_ub<TopK, false, false, false>>(
                     dim3(kSplit32ScanThreads, 1, 1),
                     ub_idx, weights_gm,
-                    ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<UbRouteEntry>(kUbS32RoutesOff),
+                    ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<Split32UbRouteEntry>(kUbS32RoutesOff),
                     ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff), ub_exp_base,
                     routes, 0u, first_chunk_li, P, R, L, E, l.src_slot_cap, l.recv_slot_cap);
             }
@@ -4599,28 +4599,28 @@ struct DeviceIO {
             asc_vf_call<vf_split32_tx_route_ub<TopK, true, true, true>>(
                 dim3(kSplit32ScanThreads, 1, 1),
                 ub_idx, weights_gm,
-                ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<UbRouteEntry>(kUbS32RoutesOff),
+                ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<Split32UbRouteEntry>(kUbS32RoutesOff),
                 ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff), ub_exp_base,
                 routes, 0u, first_chunk_li, P, R, L, E, l.src_slot_cap, l.recv_slot_cap);
         } else if (zero_counters) {
             asc_vf_call<vf_split32_tx_route_ub<TopK, true, true, false>>(
                 dim3(kSplit32ScanThreads, 1, 1),
                 ub_idx, weights_gm,
-                ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<UbRouteEntry>(kUbS32RoutesOff),
+                ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<Split32UbRouteEntry>(kUbS32RoutesOff),
                 ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff), ub_exp_base,
                 routes, 0u, first_chunk_li, P, R, L, E, l.src_slot_cap, l.recv_slot_cap);
         } else if (single_chunk) {
             asc_vf_call<vf_split32_tx_route_ub<TopK, false, true, true>>(
                 dim3(kSplit32ScanThreads, 1, 1),
                 ub_idx, weights_gm,
-                ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<UbRouteEntry>(kUbS32RoutesOff),
+                ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<Split32UbRouteEntry>(kUbS32RoutesOff),
                 ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff), ub_exp_base,
                 routes, 0u, first_chunk_li, P, R, L, E, l.src_slot_cap, l.recv_slot_cap);
         } else {
             asc_vf_call<vf_split32_tx_route_ub<TopK, false, true, false>>(
                 dim3(kSplit32ScanThreads, 1, 1),
                 ub_idx, weights_gm,
-                ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<UbRouteEntry>(kUbS32RoutesOff),
+                ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<Split32UbRouteEntry>(kUbS32RoutesOff),
                 ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff), ub_exp_base,
                 routes, 0u, first_chunk_li, P, R, L, E, l.src_slot_cap, l.recv_slot_cap);
         }
@@ -4637,14 +4637,14 @@ struct DeviceIO {
                 asc_vf_call<vf_split32_tx_route_ub<TopK, false, true, true>>(
                     dim3(kSplit32ScanThreads, 1, 1),
                     ub_idx, weights_gm,
-                    ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<UbRouteEntry>(kUbS32RoutesOff),
+                    ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<Split32UbRouteEntry>(kUbS32RoutesOff),
                     ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff), ub_exp_base,
                     routes, pos, cnt, P, R, L, E, l.src_slot_cap, l.recv_slot_cap);
             } else {
                 asc_vf_call<vf_split32_tx_route_ub<TopK, false, true, false>>(
                     dim3(kSplit32ScanThreads, 1, 1),
                     ub_idx, weights_gm,
-                    ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<UbRouteEntry>(kUbS32RoutesOff),
+                    ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<Split32UbRouteEntry>(kUbS32RoutesOff),
                     ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff), ub_exp_base,
                     routes, pos, cnt, P, R, L, E, l.src_slot_cap, l.recv_slot_cap);
             }
@@ -5205,6 +5205,12 @@ struct DeviceIO {
                                 max_rows = (avail_data_bbs / pair_bb) * kFastWqeRowsPerJob +
                                            (((avail_data_bbs % pair_bb) >= 2u) ? 1u : 0u);
                             }
+                            if constexpr (kSplit32HotFirstRows > 0u) {
+                                if (cur_row == 0u && !defer_bucket &&
+                                    cnt > 2u * kSplit32HotFirstRows && max_rows > kSplit32HotFirstRows) {
+                                    max_rows = kSplit32HotFirstRows;
+                                }
+                            }
                             const uint32_t n = (rem < max_rows) ? rem : max_rows;
                             if (n == 0u) break;
                             const bool is_final = (cur_row + n == cnt);
@@ -5408,7 +5414,7 @@ struct DeviceIO {
                     if (total_rows_db > 0u) {
                         // Fast PIPE_MTE2 DMA gather of SF rows into UB [SF | Meta | pad] slots
                         // (replaces slow uncached SIMT asc_ldcg/asc_stcg SF copy!).
-                        auto* ub_rt = ub_at<const UbRouteEntry>(kUbS32RoutesOff);
+                        auto* ub_rt = ub_at<const Split32UbRouteEntry>(kUbS32RoutesOff);
                         for (uint32_t k = 0u; k < nr_cur; ++k) {
                             const auto& rg = ub_ranges[k];
                             if (rg.rows == 0u) continue;
@@ -5434,7 +5440,7 @@ struct DeviceIO {
                 pipe_fence<PIPE_S, PIPE_V>(5u);
                 asc_vf_call<vf_build_split32_wqes<>>(
                     dim3(kDispatchSimtWqeThreads, 1, 1),
-                    ub_ranges, ub_cache, ub_at<const UbRouteEntry>(kUbS32RoutesOff),
+                    ub_ranges, ub_cache, ub_at<const Split32UbRouteEntry>(kUbS32RoutesOff),
                     ub_at<uint64_t>(scratch_off), src_routes,
                     (run.topk_weights != 0u)
                         ? reinterpret_cast<__gm__ const uint32_t*>(static_cast<uintptr_t>(run.topk_weights))

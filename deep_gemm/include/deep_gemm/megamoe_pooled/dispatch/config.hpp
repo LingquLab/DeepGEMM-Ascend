@@ -102,7 +102,7 @@ inline constexpr uint32_t kSplit32MaxPeersPerSq = 8u;
 inline constexpr uint32_t kSplit32Ranks = 64u;
 inline constexpr uint32_t kSplit32ReadyStrideBytes = 64u;  // 64 B RX slot stride, 8 B wire payload
 inline constexpr uint32_t kSplit32MaxBuckets = 64u;
-inline constexpr uint32_t kSplit32UbRouteCap = 64u;        // 64 rows/bucket = 4x BS1024 avg
+inline constexpr uint32_t kSplit32UbRouteCap = 128u;       // 128 rows/bucket (8 B packed) = 8x BS1024 avg, 0 UB growth
 inline constexpr uint32_t kSplit32MaxReadyValsPerWorker = 128u;
 inline constexpr uint32_t kSplit32ReadyFinalBit = 1u << 31;
 inline constexpr uint32_t kSplit32ReadyRowsMask = 0x7fffffffu;
@@ -217,6 +217,14 @@ inline constexpr uint32_t kSplit32PackedInbox = static_cast<uint32_t>(DG_SPLIT32
 inline constexpr uint32_t kSplit32PackedCapPerSrc = static_cast<uint32_t>(DG_SPLIT32_PACKED_CAP_PER_SRC);
 static_assert(kSplit32PackedCapPerSrc > 0u && kSplit32PackedCapPerSrc <= 0x7fffu,
               "DG_SPLIT32_PACKED_CAP_PER_SRC must fit in 15-bit Ready base_row");
+
+//   DG_SPLIT32_HOT_FIRST_ROWS:
+//     First-chunk streaming Ready row cap for hot buckets (cnt > 2 * HOT_FIRST_ROWS) so RX & AIC
+//     form Block 0 at ~25-27 us instead of stalling behind 80-124 rows. 0 disables; balanced (cnt<=32) untouched.
+#ifndef DG_SPLIT32_HOT_FIRST_ROWS
+#define DG_SPLIT32_HOT_FIRST_ROWS 16u
+#endif
+inline constexpr uint32_t kSplit32HotFirstRows = static_cast<uint32_t>(DG_SPLIT32_HOT_FIRST_ROWS);
 
 inline constexpr uint64_t kDispatchTileXRFastMagic = 0x4447465751453034ULL;     // "DGFWQE04"
 inline constexpr uint64_t kDispatchTileXRCompactMagic = 0x4447465751453035ULL;  // "DGFWQE05" (128 B compact QP)
@@ -415,7 +423,13 @@ DG_DISPATCH_SIMT_CALLEE constexpr Split32RouteTarget split32_route_target(
         return Split32RouteTarget{static_cast<uint8_t>(w), 1u, ph, 0u};
     }
     const uint32_t idx6 = (y >> 2u) * 3u + ((y & 3u) - 1u);
-    const uint32_t rot6 = is_8p_group ? (e_local * 2u) : (e_local * 4u);
+    // Offset same-half16 vs other-half16 by +4 SQs so EVERY single expert e_local independently
+    // achieves exact 3:3:3:3:3:3:3:3 inter-cab (down from 4:2) and 2..3 intra-cab (down from 3:1)
+    // balance, while preserving exact per-phase (9/SQ) and 6-expert totals.
+    const uint32_t rot6 = is_8p_group
+        ? (((e_local & 1u) * 4u) + (((e_local >> 1u) & 3u) == 0u ? 2u
+                                   : (((e_local >> 1u) & 3u) == 2u ? 3u : 4u)))
+        : (((half16_group(r) == half16_group(p)) ? 4u : 0u) + e_local * 4u);
     const uint32_t q6 = (idx6 + rot6 + r) & 7u;
     const uint32_t w = intra_cab
         ? ((q6 < 4u) ? q6 : (4u + q6))

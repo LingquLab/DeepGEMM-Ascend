@@ -66,6 +66,13 @@ struct alignas(16) UbRouteEntry {
 };
 static_assert(sizeof(UbRouteEntry) == 16u);
 
+// Compact 8 B TX route cache entry for Split32 (doubles kSplit32UbRouteCap 64 -> 128 at 0 UB cost).
+struct alignas(8) Split32UbRouteEntry {
+    uint32_t li;
+    uint32_t token;
+};
+static_assert(sizeof(Split32UbRouteEntry) == 8u);
+
 inline constexpr uint32_t kUbRouteCacheMaxExperts = 32u;
 inline constexpr uint32_t kUbRouteCacheCap = 48u;  // 32 * 48 * 16 B = 24 KiB
 
@@ -204,7 +211,8 @@ inline constexpr uint32_t kUbS32RoutesOff =
 static_assert(sizeof(Split32PeerCacheRaw) == sizeof(DispatchTileXRPeerCacheEntry),
               "Split32PeerCacheRaw must match DispatchTileXRPeerCacheEntry size");
 inline constexpr uint32_t kUbS32ExpBaseOff =
-    ub_align(kUbS32RoutesOff + kSplit32MaxBuckets * kSplit32UbRouteCap * static_cast<uint32_t>(sizeof(UbRouteEntry)));
+    ub_align(kUbS32RoutesOff +
+             kSplit32MaxBuckets * kSplit32UbRouteCap * static_cast<uint32_t>(sizeof(Split32UbRouteEntry)));
 inline constexpr uint32_t kUbS32TxEnd =
     ub_align(kUbS32ExpBaseOff +
              ((kSplit32PackedInbox != 0u)
@@ -260,7 +268,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kDispatchSimtWqeThreads)
 void vf_build_split32_wqes(
     __ubuf__ const Split32WqeRange* ranges,
     __ubuf__ const DispatchTileXRPeerCacheEntry* cache,
-    __ubuf__ const UbRouteEntry* ub_routes,
+    __ubuf__ const Split32UbRouteEntry* ub_routes,
     __ubuf__ uint64_t* out,
     __gm__ SrcRouteEntry* src_routes,
     __gm__ const uint32_t* topk_weights,
@@ -313,7 +321,7 @@ void vf_build_split32_wqes(
                     if (slot < kSplit32UbRouteCap) {
                         auto* uent = ub_routes + static_cast<uint32_t>(r->bucket) * kSplit32UbRouteCap + slot;
                         token = uent->token;
-                        li = static_cast<uint32_t>(uent->wire_meta);
+                        li = uent->li;
                     } else {
                         auto* entry = src_routes + exp_global * cap_per_exp + slot;
                         token = asc_ldcg(&entry->reserved);
@@ -397,7 +405,7 @@ void vf_build_split32_wqes(
                     if (slot < kSplit32UbRouteCap) {
                         auto* uent = ub_routes + static_cast<uint32_t>(r->bucket) * kSplit32UbRouteCap + slot;
                         token = uent->token;
-                        li = static_cast<uint32_t>(uent->wire_meta);
+                        li = uent->li;
                     } else {
                         auto* entry = src_routes + exp_global * cap_per_exp + slot;
                         token = asc_ldcg(&entry->reserved);
@@ -474,7 +482,7 @@ void vf_build_split32_wqes(
                 if (slot < kSplit32UbRouteCap) {
                     auto* uent = ub_routes + static_cast<uint32_t>(r->bucket) * kSplit32UbRouteCap + slot;
                     token = uent->token;
-                    li = static_cast<uint32_t>(uent->wire_meta);
+                    li = uent->li;
                 } else {
                     auto* entry = src_routes + exp_global * cap_per_exp + slot;
                     token = asc_ldcg(&entry->reserved);

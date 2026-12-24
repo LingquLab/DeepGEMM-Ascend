@@ -745,6 +745,39 @@ struct Engine {
         return true;
     }
 
+    __aicore__ void release_owned_slots(uint32_t slots, bool& stop_checked) {
+        if (releases_done || id >= slots) return;
+        if (data_done && !all_data_done) {
+            all_data_done = collect_private(p.data_done, g.send, data_done_hits);
+        }
+        if (data_done && all_data_done) {
+            // Once all senders have published DataDone (with release barrier),
+            // every slot's final generation is guaranteed retired across all
+            // senders; skip 8x send_done & g_done scalar reads per slot.
+            const uint32_t blocks = d_ended ? total_blocks : io.nblocks();
+            bool stopped = false;
+            for (uint32_t s = id; s < slots; s += g.send) {
+                const uint32_t exp = expected(s, blocks);
+                if (io.load_relaxed(io.run.regions.block_free, s) != exp) {
+                    if (!stop_checked) {
+                        if (worker_stopped(StopSite::free_slot)) { stopped = true; break; }
+                        rows_since_stop = 0;
+                        stop_checked = true;
+                    }
+                    io.store(io.run.regions.block_free, s, exp);
+                }
+            }
+            if (!stopped) releases_done = true;
+            return;
+        }
+        const uint32_t owned = 1u + (slots - 1u - id) / g.send;
+        const uint32_t limit = data_done ? owned : (owned < kLookahead ? owned : kLookahead);
+        for (uint32_t j = 0; j < limit; ++j) {
+            if (!release(id + release_cursor * g.send, stop_checked)) break;
+            if (++release_cursor == owned) release_cursor = 0;
+        }
+    }
+
     __aicore__ void send_finish(bool step_stop_clean = false) {
         if (!data_done) {
             if (!check_d_end()) return;
@@ -761,13 +794,20 @@ struct Engine {
             data_done = true;
         }
         if (is_sentinel_reduce()) {
-            // In sentinel mode, receivers detect arrival directly from 512B-start
+            // In sentinel mode, receivers detect arrival directly from 512B-tail
             // 2B in-place sentinels, so skip the 64-peer Ready URMA broadcast.
             ready_posted = true;
             if (!notified && io.drained() && !io.transport_error() &&
                 !(step_stop_clean ? io.local_stopped() : worker_stopped(StopSite::notify))) {
                 io.private_store(p.notify_done + id, io.run.epoch);
                 notified = true;
+                // Stage 15D: When dedicated reducers >= 16 own 100% of tokens,
+                // S1..S7 have 0 Reduce tokens; publish dummy ReduceDone right
+                // alongside NotifyDone so S1..S7 never straggle past R0..R23.
+                if (id > 0u && g.reduce >= 16u && !reduced) {
+                    io.private_store(p.reduce_done + reduce_id, io.run.epoch);
+                    reduced = true;
+                }
             }
             return;
         }
@@ -1123,11 +1163,22 @@ struct Engine {
                 sentinel_stage = 0u;
                 sentinel_streak = 0u;
                 sentinel_any_launched = false;
-                // Stage 15C: Reset the completely cold inactive bank right at
-                // epoch entry on dedicated reducers R0..R(g.reduce-1) only,
-                // hiding the 512B-tail MTE3 clear inside the early send window
-                // (0 us on critical path; S1..S7 never reset).
+                if (sentinel_remaining > 0u && !fill_sentinel_pending_batch()) return;
+                // Stage 15C/15D: Reset the completely cold inactive bank on
+                // dedicated reducers R0..R(g.reduce-1) only. When the first
+                // owned token has not yet arrived (standalone t=7 us while
+                // S0..S7 launch initial WQE batches), yield ~10 us so Send
+                // startup is uncontended; on 5-pool post-G_end, tokens are
+                // already landed so startup backoff is skipped (0 cycles).
                 if (id >= g.send) {
+                    if (sentinel_remaining > 0u && sentinel_pending_mask) {
+                        const uint32_t first_idx = first_set_bit(sentinel_pending_mask);
+                        auto& first_item = sentinel_pending[first_idx];
+                        if (!io.probe_token_coarse(first_item.token, first_item.ids,
+                                                   first_item.count, first_item.probed)) {
+                            io.sentinel_startup_backoff();
+                        }
+                    }
                     io.reset_inactive_bank(id - g.send, g.reduce);
                 }
                 sentinel_initialized = true;
@@ -1326,36 +1377,48 @@ struct Engine {
             // Free coordination is independent of the send cursor and CQ.
             const uint32_t slots = io.run.shape.num_block_slots;
             if (!failed && !releases_done && id < slots) {
-                const uint32_t owned = 1u + (slots - 1u - id) / g.send;
                 bool stop_checked = step_stop_clean;
-                for (uint32_t j = 0; j < owned && j < kLookahead; ++j) {
-                    if (!release(id + release_cursor * g.send, stop_checked)) break;
-                    if (++release_cursor == owned) release_cursor = 0;
-                }
+                release_owned_slots(slots, stop_checked);
             }
             if (!failed) {
                 if (!notified) send_finish(false);
+                // S1..S7 with 0 Reduce tokens spin briefly for all_data_done
+                // so all 8 senders bulk-release block_free immediately without
+                // returning to outer step() / vf_poll_any_stop.
+                if (id > 0u && notified && reduced && !releases_done && id < slots) {
+                    bool spin_stop_checked = true;
+                    for (uint32_t spin = 0u; !releases_done && spin < 32u; ++spin) {
+                        if ((spin & 3u) == 0u &&
+                            (io.local_stopped() ||
+                             (workers > 1u && io.uses_aggregated_stop() &&
+                              io.private_load_relaxed(p.any_error) == io.run.epoch))) {
+                            break;
+                        }
+                        if (!all_data_done) all_data_done = collect_private(p.data_done, g.send, data_done_hits);
+                        if (all_data_done) release_owned_slots(slots, spin_stop_checked);
+                    }
+                }
                 finish_releases();
             }
         }
         const bool ready_for_reduce = workers == 1u || id >= g.send || (id > 0u && ready_posted && io.mte_idle());
         if (!failed && ready_for_reduce && !reduced) reduce();
         if (id == 0u && !failed && notified && reduced) {
+            const uint32_t slots = io.run.shape.num_block_slots;
             bool finish_ready = advance_finish();
-            if (!finish_ready && final_notifies && final_ready && final_free == io.run.shape.num_block_slots) {
-                for (uint32_t spin = 0u; !final_reduces && spin < 32u; ++spin) {
-                    if ((spin & 3u) == 0u &&
-                        (io.local_stopped() ||
-                         (workers > 1u && io.uses_aggregated_stop() &&
-                          io.private_load_relaxed(p.any_error) == io.run.epoch))) {
-                        break;
-                    }
-                    final_reduces = collect_private(p.reduce_done, reduce_count, reduce_hits);
+            for (uint32_t spin = 0u; !finish_ready && spin < 64u; ++spin) {
+                if ((spin & 3u) == 0u &&
+                    (io.local_stopped() ||
+                     (workers > 1u && io.uses_aggregated_stop() &&
+                      io.private_load_relaxed(p.any_error) == io.run.epoch))) {
+                    break;
                 }
-                if (final_reduces) {
-                    io.acquire_barrier();
-                    finish_ready = true;
+                if (!releases_done && id < slots) {
+                    bool spin_stop_checked = true;
+                    if (!all_data_done) all_data_done = collect_private(p.data_done, g.send, data_done_hits);
+                    if (all_data_done) release_owned_slots(slots, spin_stop_checked);
                 }
+                finish_ready = advance_finish();
             }
             if (finish_ready && io.drained() && !worker_stopped(StopSite::finish)) {
                 io.store(io.run.regions.c_end, 0, io.run.epoch);

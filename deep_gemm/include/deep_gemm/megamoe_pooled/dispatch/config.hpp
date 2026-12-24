@@ -1233,6 +1233,13 @@ struct alignas(64) HostCachedDispatchLayout {
 };
 static_assert((sizeof(HostCachedDispatchLayout) % kRegionAlignBytes) == 0u);
 
+// Compile-time constant offset of Split32TxStaticTable[16] right after HostCachedDispatchLayout
+// (when R > 1 && split32_mode), allowing TX cores to fire Layout + StaticTable + 48 KiB topk_idx
+// DMAs back-to-back at t=0 with zero intervening wait.
+inline constexpr uint64_t kDispatchStaticTableFixedOff =
+    kDispatchHostLayoutFixedOff + sizeof(HostCachedDispatchLayout);
+static_assert((kDispatchStaticTableFixedOff % kRegionAlignBytes) == 0u);
+
 template <typename CachedPtr>
 __aicore__ inline bool host_dispatch_layout_matches_ptr(
     CachedPtr c,
@@ -1412,6 +1419,12 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
     if (!detail::alloc_subregion(c_send, kNumCtrlScalars, kSignalStrideBytes, l.ctrl_scalars_off)) return l;
     if (!detail::alloc_subregion(c_send, kMaxAIVCores, kErrorStrideBytes, l.worker_errors_off)) return l;
     if (!detail::alloc_subregion(c_send, 1u, sizeof(HostCachedDispatchLayout), l.host_layout_off)) return l;
+    if (R > 1u && split32_mode) {
+        if (!detail::alloc_subregion(c_send, kSplit32TxWorkers, sizeof(Split32TxStaticTable),
+                                     l.static_route_table_off)) {
+            return l;
+        }
+    }
     if (!detail::alloc_subregion(c_send, E, sizeof(uint32_t), l.src_expert_count_off)) return l;
 
     uint64_t e_slots = 0u;
@@ -1440,10 +1453,6 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
             if (!detail::alloc_subregion(c_send,
                                          static_cast<uint64_t>(kSplit32TxWorkers) * kSplit32MaxReadyValsPerWorker,
                                          sizeof(uint64_t), l.ready_val_src_off)) {
-                return l;
-            }
-            if (!detail::alloc_subregion(c_send, kSplit32TxWorkers, sizeof(Split32TxStaticTable),
-                                         l.static_route_table_off)) {
                 return l;
             }
             if (!detail::alloc_subregion(c_send, kSplit32JobRingDepth, sizeof(Split32BlockJob),

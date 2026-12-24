@@ -1251,6 +1251,8 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
 // Optional TileXR UDMA SQ/CQ queue manager (single owner worker per physical QP)
 // -----------------------------------------------------------------------------
 
+struct Split32UninitTag {};
+
 #if DG_DISPATCH_HAS_TILEXR_UDMA
 
 __aicore__ inline bool completion_span(
@@ -1270,20 +1272,34 @@ struct DispatchQueue {
     static constexpr uint32_t kWqeBytes = kWqeBbBytes;
     static constexpr uint32_t kEvFastWqeBase = 6u;
 
-    __gm__ TileXR::UDMAInfo* info = nullptr;
-    __gm__ TileXR::UDMAWQCtx* sq = nullptr;
-    __gm__ TileXR::UDMACQCtx* cq = nullptr;
-    __ubuf__ uint8_t* scratch = nullptr;
-    uint64_t peer_cache_gm = 0u;
-    uint64_t local_token_hi = 0u;
-    uint64_t sq_buf_addr = 0u, sq_head_addr = 0u, sq_wqe_cnt_addr = 0u;
-    bool has_fast_cache = false;
-    uint32_t head = 0u, committed = 0u, tail = 0u, cq_tail = 0u, posted_cq = 0u, staged = 0u, last_cqe_head = 0u;
-    uint32_t error = 0u, qp = 0u, domain = 0u, device = 0u, physical_sq = 0u, physical_cq = 0u;
+    __gm__ TileXR::UDMAInfo* info;
+    __gm__ TileXR::UDMAWQCtx* sq;
+    __gm__ TileXR::UDMACQCtx* cq;
+    __ubuf__ uint8_t* scratch;
+    uint64_t peer_cache_gm;
+    uint64_t local_token_hi;
+    uint64_t sq_buf_addr, sq_head_addr, sq_wqe_cnt_addr;
+    bool has_fast_cache;
+    uint32_t head, committed, tail, cq_tail, posted_cq, staged, last_cqe_head;
+    uint32_t error, qp, domain, device, physical_sq, physical_cq;
 
-    __aicore__ DispatchQueue() = default;
+    __aicore__ DispatchQueue()
+        : info(nullptr), sq(nullptr), cq(nullptr), scratch(nullptr),
+          peer_cache_gm(0u), local_token_hi(0u),
+          sq_buf_addr(0u), sq_head_addr(0u), sq_wqe_cnt_addr(0u),
+          has_fast_cache(false),
+          head(0u), committed(0u), tail(0u), cq_tail(0u), posted_cq(0u), staged(0u), last_cqe_head(0u),
+          error(0u), qp(0u), domain(0u), device(0u), physical_sq(0u), physical_cq(0u) {}
     __aicore__ explicit DispatchQueue(__ubuf__ uint8_t* ub_scratch)
-        : scratch(ub_scratch) {}
+        : info(nullptr), sq(nullptr), cq(nullptr), scratch(ub_scratch),
+          peer_cache_gm(0u), local_token_hi(0u),
+          sq_buf_addr(0u), sq_head_addr(0u), sq_wqe_cnt_addr(0u),
+          has_fast_cache(false),
+          head(0u), committed(0u), tail(0u), cq_tail(0u), posted_cq(0u), staged(0u), last_cqe_head(0u),
+          error(0u), qp(0u), domain(0u), device(0u), physical_sq(0u), physical_cq(0u) {}
+    // Minimal constructor for Split32 hot path: bind() overwrites all remaining fields before use.
+    __aicore__ explicit DispatchQueue(Split32UninitTag) : sq(nullptr), error(0u) {}
+    __aicore__ void set_scratch(__ubuf__ uint8_t* ub_scratch) { scratch = ub_scratch; }
 
     __aicore__ bool is_bound() const { return sq != nullptr; }
     __aicore__ bool matches(const CommChannelDesc& desc) const {
@@ -1356,10 +1372,9 @@ struct DispatchQueue {
                     sq_head_addr = f_shead;
                     sq_wqe_cnt_addr = f_swqe;
                     local_token_hi = f_tok;
-                    if (f_pc != 0u) {
-                        peer_cache_gm = f_pc;
-                        has_fast_cache = true;
-                    }
+                    staged = 0u;
+                    peer_cache_gm = f_pc;
+                    has_fast_cache = (f_pc != 0u);
                     TileXR::UDMADeviceQueueState mem;
                     head = committed = last_cqe_head = mem.Load(f_shead);
                     tail = mem.Load(f_stail);
@@ -1398,6 +1413,9 @@ struct DispatchQueue {
         cq_tail = posted_cq = mem.Load(cq->tailAddr);
         if (head != tail) { error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false; }
         local_token_hi = static_cast<uint64_t>(sq->localTokenId) << 32u;
+        staged = 0u;
+        peer_cache_gm = 0u;
+        has_fast_cache = false;
         if (allow_fast_wqe) {
             auto* fch = reinterpret_cast<__gm__ DispatchTileXRChannel*>(static_cast<uintptr_t>(desc.channel_handle));
             const uint64_t magic = asc_load_dev(&fch->magic);
@@ -1595,6 +1613,8 @@ struct DispatchQueue {
     static constexpr uint32_t kOrderedCompletionFlags = 0u;
     __aicore__ DispatchQueue() = default;
     __aicore__ explicit DispatchQueue(__ubuf__ uint8_t*) {}
+    __aicore__ explicit DispatchQueue(Split32UninitTag) : error(0u) {}
+    __aicore__ void set_scratch(__ubuf__ uint8_t*) {}
     __aicore__ bool is_bound() const { return false; }
     __aicore__ bool matches(const CommChannelDesc&) const { return false; }
     __aicore__ uint32_t sq_depth() const { return 0u; }

@@ -537,6 +537,38 @@ struct Observer : c::DeviceIO<Out, RMS> {
         if (result) ++reduce_tokens;
         return result;
     }
+    __aicore__ void prefetch_routed(uint32_t stage, const uint32_t* ids, uint32_t count) {
+        const auto start = now();
+        if (!reducing) { mark(first_reduce, start); reducing = true; }
+        Base::prefetch_routed(stage, ids, count);
+        reduce_ticks += now() - start;
+    }
+    __aicore__ uint32_t reduce_sentinel_routed_launch(const uint32_t* ids, uint32_t count) {
+        const auto start = now();
+        if (!reducing) { mark(first_reduce, start); reducing = true; }
+        const uint32_t out = Base::reduce_sentinel_routed_launch(ids, count);
+        reduce_ticks += now() - start;
+        return out;
+    }
+    __aicore__ bool reduce_sentinel_routed_commit(const uint32_t* ids, uint32_t out) {
+        const auto start = now();
+        const bool result = Base::reduce_sentinel_routed_commit(ids, out);
+        reduce_ticks += now() - start;
+        return result;
+    }
+    __aicore__ void prefetch_shared_finalize(uint32_t stage, uint32_t token, const uint32_t* ids) {
+        const auto start = now();
+        if (!reducing) { mark(first_reduce, start); reducing = true; }
+        Base::prefetch_shared_finalize(stage, token, ids);
+        reduce_ticks += now() - start;
+    }
+    __aicore__ uint32_t reduce_sentinel_finalize_launch(uint32_t token, const uint32_t* ids) {
+        const auto start = now();
+        if (!reducing) { mark(first_reduce, start); reducing = true; }
+        const uint32_t out = Base::reduce_sentinel_finalize_launch(token, ids);
+        reduce_ticks += now() - start;
+        return out;
+    }
     __aicore__ uint32_t reduce_sentinel_launch(uint32_t token, const uint32_t* ids, uint32_t count) {
         const auto start = now();
         if (!reducing) { mark(first_reduce, start); reducing = true; }

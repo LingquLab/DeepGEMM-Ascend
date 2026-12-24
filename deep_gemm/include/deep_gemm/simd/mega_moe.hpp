@@ -673,6 +673,78 @@ __simd_vf__ inline void vf_combine_reduce_sentinel_512b_tail(__ubuf__ bfloat16_t
     asc_storealign_1st(status, sentinel_max0, static_cast<int32_t>(status_idx));
 }
 
+// Stage 15M: Finalize a pre-reduced FP32 routed partial sum (stored at inputs[0..2*num_channels-1]
+// in BF16 units = num_channels floats) by adding BF16 shared_out (at inputs + 2*num_channels) in
+// exact FP32, checking every 512B-chunk tail of shared_out for 0xFFFF sentinel, and packing BF16.
+__simd_vf__ inline void vf_combine_add_shared_sentinel_512b_tail(
+    __ubuf__ bfloat16_t* inputs, __ubuf__ bfloat16_t* output,
+    uint32_t num_channels, __ubuf__ uint16_t* status, uint32_t status_idx) {
+    constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
+    static_assert(sizeof(vector_bfloat16_t) == 256);
+    const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
+    const auto mask_b32 = asc_create_mask_b32(PAT_ALL);
+    vector_bfloat16_t zero_bf16;
+    asc_duplicate_scalar(zero_bf16, 0);
+    vector_uint16_t sentinel_max0;
+    asc_duplicate_scalar(sentinel_max0, uint16_t{0});
+    auto* partial_ptr = reinterpret_cast<__ubuf__ float*>(inputs);
+    auto* shared_ptr = inputs + 2u * num_channels;
+    auto* output_ptr = output;
+
+    uint32_t channel_idx = 0u;
+    for (; channel_idx + 2u * kNumChannelsPerVector <= num_channels; channel_idx += 2u * kNumChannelsPerVector) {
+        vector_bfloat16_t in_a, in_b;
+        vector_float f0_a, f1_a, f0_b, f1_b;
+        vector_float p0_a, p1_a, p0_b, p1_b;
+        asc_loadalign(in_a, shared_ptr + channel_idx);
+        asc_loadalign(in_b, shared_ptr + channel_idx + kNumChannelsPerVector);
+        asc_max(sentinel_max0, sentinel_max0, reinterpret_cast<vector_uint16_t&>(in_b), mask_b16);
+        asc_intlv(reinterpret_cast<vector_bfloat16_t&>(f0_a), reinterpret_cast<vector_bfloat16_t&>(f1_a), zero_bf16, in_a);
+        asc_intlv(reinterpret_cast<vector_bfloat16_t&>(f0_b), reinterpret_cast<vector_bfloat16_t&>(f1_b), zero_bf16, in_b);
+        asc_loadalign(p0_a, partial_ptr + channel_idx);
+        asc_loadalign(p1_a, partial_ptr + channel_idx + kNumChannelsPerVector / 2);
+        asc_loadalign(p0_b, partial_ptr + channel_idx + kNumChannelsPerVector);
+        asc_loadalign(p1_b, partial_ptr + channel_idx + kNumChannelsPerVector + kNumChannelsPerVector / 2);
+        asc_add(p0_a, p0_a, f0_a, mask_b32);
+        asc_add(p1_a, p1_a, f1_a, mask_b32);
+        asc_add(p0_b, p0_b, f0_b, mask_b32);
+        asc_add(p1_b, p1_b, f1_b, mask_b32);
+        vector_bfloat16_t out0_a, out1_a, out0_b, out1_b;
+        asc_float2bfloat16_rn(out0_a, p0_a, mask_b32, ASC_POSITION_EVEN);
+        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(out0_a), mask_b32);
+        output_ptr += kNumChannelsPerVector / 2;
+        asc_float2bfloat16_rn(out1_a, p1_a, mask_b32, ASC_POSITION_EVEN);
+        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(out1_a), mask_b32);
+        output_ptr += kNumChannelsPerVector / 2;
+        asc_float2bfloat16_rn(out0_b, p0_b, mask_b32, ASC_POSITION_EVEN);
+        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(out0_b), mask_b32);
+        output_ptr += kNumChannelsPerVector / 2;
+        asc_float2bfloat16_rn(out1_b, p1_b, mask_b32, ASC_POSITION_EVEN);
+        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(out1_b), mask_b32);
+        output_ptr += kNumChannelsPerVector / 2;
+    }
+    for (; channel_idx < num_channels; channel_idx += kNumChannelsPerVector) {
+        vector_bfloat16_t in_a;
+        vector_float f0_a, f1_a, p0_a, p1_a;
+        asc_loadalign(in_a, shared_ptr + channel_idx);
+        asc_max(sentinel_max0, sentinel_max0, reinterpret_cast<vector_uint16_t&>(in_a), mask_b16);
+        asc_intlv(reinterpret_cast<vector_bfloat16_t&>(f0_a), reinterpret_cast<vector_bfloat16_t&>(f1_a), zero_bf16, in_a);
+        asc_loadalign(p0_a, partial_ptr + channel_idx);
+        asc_loadalign(p1_a, partial_ptr + channel_idx + kNumChannelsPerVector / 2);
+        asc_add(p0_a, p0_a, f0_a, mask_b32);
+        asc_add(p1_a, p1_a, f1_a, mask_b32);
+        vector_bfloat16_t out0_a, out1_a;
+        asc_float2bfloat16_rn(out0_a, p0_a, mask_b32, ASC_POSITION_EVEN);
+        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(out0_a), mask_b32);
+        output_ptr += kNumChannelsPerVector / 2;
+        asc_float2bfloat16_rn(out1_a, p1_a, mask_b32, ASC_POSITION_EVEN);
+        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(out1_a), mask_b32);
+        output_ptr += kNumChannelsPerVector / 2;
+    }
+    asc_reduce_max(sentinel_max0, sentinel_max0, mask_b16);
+    asc_storealign_1st(status, sentinel_max0, static_cast<int32_t>(status_idx));
+}
+
 // Stage 15B-fix: Fused BF16 combine reduce + full-row / 128B-L2-sector-tail 2B
 // sentinel check across routed rows [0..num_routed-1] AND optional shared row.
 // Checks all 128 lanes of every 256B vector with asc_max + asc_reduce_max (zero

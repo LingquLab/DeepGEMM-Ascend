@@ -655,9 +655,30 @@ struct DeviceIO {
             uint64_t{t} * run.shape.num_topk + k);
     }
     __aicore__ bool uses_sentinel_reduce() const { return sentinel_reduce_eligible(run, workers); }
+    __aicore__ bool supports_fp32_prereduce() const { return reducer.supports_fp32_prereduce(); }
+    __aicore__ bool probe_shared_coarse(uint32_t t) const { return reducer.probe_shared_coarse(t); }
+    __aicore__ bool probe_routed_coarse(const uint32_t* ids, uint32_t count, uint8_t& probed) const {
+        return reducer.probe_routed_coarse(ids, count, probed);
+    }
     __aicore__ bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count,
                                        uint8_t& probed) const {
         return reducer.probe_token_coarse(t, ids, count, probed);
+    }
+    __aicore__ void prefetch_routed(uint32_t stage, const uint32_t* ids, uint32_t count) {
+        reducer.prefetch_routed(stage, ids, count);
+    }
+    __aicore__ uint32_t reduce_sentinel_routed_launch(const uint32_t* ids, uint32_t count) {
+        return reducer.reduce_sentinel_routed_launch(ids, count);
+    }
+    __aicore__ bool reduce_sentinel_routed_commit(const uint32_t* ids, uint32_t out) {
+        return reducer.reduce_sentinel_routed_commit(ids, out);
+    }
+    __aicore__ void fence_routed_partial() { reducer.fence_routed_partial(); }
+    __aicore__ void prefetch_shared_finalize(uint32_t stage, uint32_t t, const uint32_t* ids) {
+        reducer.prefetch_shared_finalize(stage, t, ids);
+    }
+    __aicore__ uint32_t reduce_sentinel_finalize_launch(uint32_t t, const uint32_t* ids) {
+        return reducer.reduce_sentinel_finalize_launch(t, ids);
     }
     __aicore__ uint32_t reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t count) {
         return reducer.reduce_sentinel_launch(t, ids, count);

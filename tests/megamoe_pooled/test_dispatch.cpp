@@ -2980,6 +2980,9 @@ void test_host_cached_dispatch_layout() {
         CHECK(populate_host_dispatch_layout(
             cached, s, false, 0u, 0u, 0u, kDefaultPayloadBatchRows, 0u, kMaxAIVCores, split32));
         CHECK(cached.layout.host_layout_off == kDispatchHostLayoutFixedOff);
+        if (split32) {
+            CHECK(cached.layout.static_route_table_off == kDispatchStaticTableFixedOff);
+        }
 
         // Multi-round reuse across arbitrary per-round num_tokens <= num_max_tokens_per_rank
         for (uint32_t t_round : {0u, 1u, 128u, 512u, 1024u}) {

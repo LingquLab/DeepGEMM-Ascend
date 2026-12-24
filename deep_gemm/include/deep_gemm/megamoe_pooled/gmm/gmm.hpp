@@ -6,3 +6,4 @@
 #include <deep_gemm/megamoe_pooled/common.hpp>
 #include <deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp>
 #include <deep_gemm/megamoe_pooled/gmm/gmm_kernel.hpp>
+#include <deep_gemm/megamoe_pooled/gmm/gmm_m256n256.hpp>

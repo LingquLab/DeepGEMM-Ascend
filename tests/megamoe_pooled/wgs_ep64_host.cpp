@@ -19,6 +19,7 @@
 
 #include <deep_gemm/megamoe_pooled/common.hpp>
 #include <deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp>
+#include <deep_gemm/megamoe_pooled/gmm/gmm_m256n256.hpp>
 #include <deep_gemm/megamoe_pooled/weights/config.hpp>
 #include "full5_profile_report.hpp"
 #include "swiglu_ref.hpp"
@@ -84,6 +85,7 @@ struct Options {
     uint32_t w_slot_gap_us = 0u;
     uint32_t w_nblock_gap_us = 0u;
     std::string w_mode = "legacy";
+    std::string gmm_tile = "m128n512";
     std::string pool_map = "paired";
     std::string profile_modes = "both";
     int warmup = 10;
@@ -156,6 +158,7 @@ Options parse_args(int argc, char** argv) {
         else if (k == "--w-slot-gap-us") o.w_slot_gap_us = parse_u32(need());
         else if (k == "--w-nblock-gap-us") o.w_nblock_gap_us = parse_u32(need());
         else if (k == "--w-mode") o.w_mode = need();
+        else if (k == "--gmm-tile") o.gmm_tile = need();
         else if (k == "--pool-map") o.pool_map = need();
         else if (k == "--profile-modes") o.profile_modes = need();
         else if (k == "--warmup") o.warmup = std::atoi(need());
@@ -195,9 +198,13 @@ Options parse_args(int argc, char** argv) {
     if (o.w_mode != "legacy" && o.w_mode != "resident6") {
         throw std::invalid_argument("invalid --w-mode: " + o.w_mode + " (expected legacy|resident6)");
     }
+    if (o.gmm_tile != "m128n512" && o.gmm_tile != "m256n256") {
+        throw std::invalid_argument("invalid --gmm-tile: " + o.gmm_tile + " (expected m128n512|m256n256)");
+    }
     if (o.gmm_opt >= 65536u || (o.gmm_opt & w::kOptWResident6Bit) != 0u ||
+        (o.gmm_opt & kOptGmmM256N256Bit) != 0u ||
         o.w_slot_gap_us > 255u || o.w_nblock_gap_us > 255u) {
-        throw std::invalid_argument("invalid pacing/opt range (gmm_opt<65536, bit11 reserved, w_gap<=255)");
+        throw std::invalid_argument("invalid pacing/opt range (gmm_opt<65536, bit11/12 reserved, w_gap<=255)");
     }
     if (o.warmup < 0 || o.iters <= 0) {
         throw std::invalid_argument("invalid warmup/iters");
@@ -675,7 +682,9 @@ struct DeviceContext {
         sh.num_block_slots = o.block_slots;
 
         PoolPrivateSizes priv{};
-        priv.g_private_bytes = gmm_private_bytes(o.block_slots, L);
+        const uint32_t max_n_slices = std::max(sh.a_max(), sh.num_z_slices());
+        const uint32_t g_opt_flag = (o.gmm_tile == "m256n256") ? kOptGmmM256N256Bit : 0u;
+        priv.g_private_bytes = gmm_private_bytes_for_opt(o.block_slots, L, max_n_slices, g_opt_flag);
         const uint32_t nw_eff = (o.nw > 0u) ? o.nw : 16u;
         const uint32_t w_opt_flag = (o.w_mode == "resident6") ? w::kOptWResident6Bit : 0u;
         priv.w_private_bytes = w::required_w_private_bytes_for_opt(nw_eff, L, w_opt_flag, with_timing);
@@ -762,6 +771,7 @@ struct DeviceContext {
         host_cfg.gmm_dynamic_l2_evict = (o.gmm_opt & 2u) ? 1u : 0u;
         host_cfg.reserved = (o.gmm_opt & ~3u) |
                             ((o.w_mode == "resident6") ? w::kOptWResident6Bit : 0u) |
+                            ((o.gmm_tile == "m256n256") ? kOptGmmM256N256Bit : 0u) |
                             ((o.w_slot_gap_us & 0xffu) << 16u) |
                             ((o.w_nblock_gap_us & 0xffu) << 24u);
 
@@ -1545,9 +1555,9 @@ int main(int argc, char** argv) {
 
     const std::string mod_tag = active_module_tag(o);
     const uint32_t sw_n = sw_worker_count(o);
-    std::printf("=== WGS EP64 TEST mod=%s w_mode=%s nw=%u pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u tokens=%u E=%u R=%u (L=%u) P=%u F=%u H=%u I=%u B=%u "
+    std::printf("=== WGS EP64 TEST mod=%s w_mode=%s gmm_tile=%s nw=%u pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u tokens=%u E=%u R=%u (L=%u) P=%u F=%u H=%u I=%u B=%u "
                 "cores=(%uG+%uW+%uS) ext_disp=%u sw=%u warmup=%d iters=%d device=%d ===\n",
-                mod_tag.c_str(), o.w_mode.c_str(), o.nw, o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us,
+                mod_tag.c_str(), o.w_mode.c_str(), o.gmm_tile.c_str(), o.nw, o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us,
                 o.tokens, o.experts, o.ranks,
                 o.experts / o.ranks, o.topk, o.shared, o.hidden, o.intermediate, o.block_slots,
                 o.ng, o.nw, o.ns, static_cast<unsigned>(has_ext_disp(o)), sw_n,
@@ -1627,8 +1637,8 @@ int main(int argc, char** argv) {
             ctx.verify_completion(7u, o);
             const double mean = std::accumulate(samples.begin(), samples.end(), 0.0) /
                                 static_cast<double>(samples.size());
-            std::printf("WGS_BENCH mod=%s w_mode=%s nw=%u pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u mode=%s mean_us=%.2f p50_us=%.2f p95_us=%.2f min_us=%.2f max_us=%.2f\n",
-                        mod_tag.c_str(), o.w_mode.c_str(), o.nw, o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us,
+            std::printf("WGS_BENCH mod=%s w_mode=%s gmm_tile=%s nw=%u pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u mode=%s mean_us=%.2f p50_us=%.2f p95_us=%.2f min_us=%.2f max_us=%.2f\n",
+                        mod_tag.c_str(), o.w_mode.c_str(), o.gmm_tile.c_str(), o.nw, o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us,
                         cold_l2 ? "ColdL2" : "HotL2",
                         mean, percentile(samples, 0.5), percentile(samples, 0.95),
                         percentile(samples, 0.0), percentile(samples, 1.0));
@@ -1733,6 +1743,10 @@ int main(int argc, char** argv) {
                 gap_lbl += ",ng=" + std::to_string(o.w_nblock_gap_us) + "us";
                 gap_tag += "_ng" + std::to_string(o.w_nblock_gap_us);
             }
+            if (o.gmm_tile == "m256n256") {
+                gap_lbl += ",m256n256";
+                gap_tag += "_m256n256";
+            }
             if (!has_ext_disp(o) && o.ng > 0u) {
                 gap_lbl += ",intdisp";
                 gap_tag += "_intdisp";
@@ -1769,7 +1783,7 @@ int main(int argc, char** argv) {
     ACL_CHECK(aclrtDestroyStream(stream));
     ACL_CHECK(aclrtResetDevice(o.device));
     ACL_CHECK(aclFinalize());
-    std::printf("WGS_DONE mod=%s w_mode=%s nw=%u pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u status=PASS\n",
-                mod_tag.c_str(), o.w_mode.c_str(), o.nw, o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us);
+    std::printf("WGS_DONE mod=%s w_mode=%s gmm_tile=%s nw=%u pool_map=%s opt=%u w_slot_gap=%u w_nblock_gap=%u status=PASS\n",
+                mod_tag.c_str(), o.w_mode.c_str(), o.gmm_tile.c_str(), o.nw, o.pool_map.c_str(), o.gmm_opt, o.w_slot_gap_us, o.w_nblock_gap_us);
     return 0;
 }

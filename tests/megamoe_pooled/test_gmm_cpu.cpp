@@ -17,6 +17,7 @@
 
 #include <deep_gemm/megamoe_pooled/common.hpp>
 #include <deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp>
+#include <deep_gemm/megamoe_pooled/gmm/gmm_m256n256.hpp>
 
 using namespace deep_gemm::megamoe_pooled;
 
@@ -1776,6 +1777,416 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
     return 0;
 }
 
+// CPU backend for Scheme A 2-Block (M128x2 x N256) + 1-Block (M128 x N512) fallback executor.
+struct CpuTileExecutor2B {
+    std::atomic<uint64_t>* paired_tiles = nullptr;
+    std::atomic<uint64_t>* fallback_tiles = nullptr;
+    bool has_pending = false;
+    uint32_t* pending_half_done = nullptr;
+    uint32_t* pending_sig0 = nullptr;
+    uint32_t* pending_sig1 = nullptr;
+    uint32_t pending_val0 = 0u;
+    uint32_t pending_val1 = 0u;
+    uint32_t* pending_done_sig = nullptr;
+
+    void publish_ready() {
+        if (pending_half_done != nullptr) {
+            const uint32_t prev = HostAtomicMemOps::fetch_add32(pending_half_done, 1u);
+            if (prev == 1u) {
+                HostAtomicMemOps::barrier_ddr();
+                HostAtomicMemOps::store32(pending_half_done, 0u);
+                HostAtomicMemOps::store32(pending_sig0, pending_val0);
+                HostAtomicMemOps::store32(pending_sig1, pending_val1);
+            }
+        } else if (pending_sig0 != nullptr) {
+            HostAtomicMemOps::barrier_ddr();
+            HostAtomicMemOps::store32(pending_sig0, pending_val0);
+        }
+        if (pending_done_sig != nullptr) {
+            HostAtomicMemOps::barrier_ddr();
+            HostAtomicMemOps::fetch_add32(pending_done_sig, 1u);
+        }
+    }
+
+    void flush_pending() {
+        if (!has_pending) return;
+        publish_ready();
+        has_pending = false;
+        pending_half_done = nullptr;
+        pending_sig0 = nullptr;
+        pending_sig1 = nullptr;
+        pending_done_sig = nullptr;
+    }
+
+    bool try_attach_deferred_done_atomic(uint32_t* done_ptr) {
+        if (!has_pending) return false;
+        pending_done_sig = done_ptr;
+        return true;
+    }
+
+    void finish() { flush_pending(); }
+
+    template <typename AbortFn, typename PrefetchFn>
+    void execute_with_prefetch(
+        const RunConfig& cfg, const GmmTask2B& task, GmmDoneRecord& rec,
+        AbortFn&& should_abort, PrefetchFn&& prefetch_next
+    ) {
+        const bool is_linear1 = (task.layer == 1u);
+        const bool is_shared = (task.kind == static_cast<uint32_t>(BlockKind::kShared));
+        const bool is_paired = (task.is_paired != 0u);
+        const uint32_t H = cfg.shape.hidden;
+        const uint32_t I = cfg.shape.intermediate_hidden;
+        const uint32_t Jmax = cfg.shape.j_max();
+        const uint32_t Amax = cfg.shape.a_max();
+        const uint32_t O = cfg.shape.num_z_slices();
+        const uint32_t K = is_linear1 ? H : (is_shared ? cfg.shape.shared_intermediate() : I);
+        const uint32_t num_k = K / kBlockK;
+        const uint32_t num_n = is_linear1 ? (is_shared ? cfg.shape.a_shared() : cfg.shape.a_routed()) : O;
+        const uint32_t c_begin = is_paired ? (task.half * 256u) : 0u;
+        const uint32_t c_end = is_paired ? (c_begin + 256u) : kBlockN;
+        const uint32_t n_blocks = is_paired ? 2u : 1u;
+
+        const uint8_t* w_base = nullptr;
+        const uint16_t* wsf_base = nullptr;
+        uint32_t wsf_expert = 0u;
+        if (is_shared) {
+            w_base = reinterpret_cast<const uint8_t*>(
+                static_cast<uintptr_t>(is_linear1 ? cfg.shared_w1 : cfg.shared_w2));
+            wsf_base = reinterpret_cast<const uint16_t*>(
+                static_cast<uintptr_t>(is_linear1 ? cfg.shared_wsf1 : cfg.shared_wsf2));
+        } else {
+            w_base = region_ptr<const uint8_t>(
+                cfg.workspace_base, is_linear1 ? cfg.regions.w1_pool : cfg.regions.w2_pool,
+                task.expert * (is_linear1 ? w1_slot_bytes(H, I) : w2_slot_bytes(H, I)));
+            wsf_base = reinterpret_cast<const uint16_t*>(
+                static_cast<uintptr_t>(is_linear1 ? cfg.wsf_l1 : cfg.wsf_l2));
+            wsf_expert = task.expert;
+        }
+
+        std::vector<float> acc[2];
+        for (uint32_t bi = 0u; bi < n_blocks; ++bi) {
+            const uint32_t valid = (bi == 0u) ? task.valid : task.valid1;
+            acc[bi].assign(static_cast<size_t>(valid) * (c_end - c_begin), 0.0f);
+        }
+
+        for (uint32_t k_blk = 0u; k_blk < num_k; ++k_blk) {
+            if (!is_linear1) {
+                for (uint32_t bi = 0u; bi < n_blocks; ++bi) {
+                    const uint32_t sl = (bi == 0u) ? task.slot : task.slot1;
+                    const uint32_t gn = (bi == 0u) ? task.gen : task.gen1;
+                    auto* act_sig = signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
+                                               act_ready_flat_idx(sl, k_blk, Amax));
+                    while (HostAtomicMemOps::load32(act_sig) != gn) {
+                        if (should_abort()) return;
+                        HostAtomicMemOps::backoff(16u);
+                    }
+                }
+                HostAtomicMemOps::barrier_ddr();
+            }
+
+            const uint8_t* w_tile = w_base + weight_tile_byte_offset(task.n_slice, k_blk, K);
+            for (uint32_t g32 = 0u; g32 < 8u; ++g32) {
+                const uint32_t d0 = k_blk * kBlockK + g32 * 32u;
+                const uint32_t sf_pair = d0 / 64u;
+                const uint32_t sf_hi = (d0 / 32u) & 1u;
+                const uint16_t* wsf_row = wsf_base + wsf_slice_elem_offset(wsf_expert, num_n, K, task.n_slice, sf_pair);
+                const uint8_t* w_g32 = w_tile + static_cast<uint64_t>(g32) * kBlockN * 32u;
+
+                for (uint32_t bi = 0u; bi < n_blocks; ++bi) {
+                    const uint32_t sl = (bi == 0u) ? task.slot : task.slot1;
+                    const uint32_t fst = (bi == 0u) ? task.first : task.first1;
+                    const uint32_t val = (bi == 0u) ? task.valid : task.valid1;
+                    for (uint32_t m = 0u; m < val; ++m) {
+                        const uint8_t* x_row = nullptr;
+                        uint16_t xsf_pair_val = 0u;
+                        if (is_linear1) {
+                            if (is_shared) {
+                                const uint32_t tok = fst + m;
+                                x_row = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(cfg.input_x)) +
+                                        static_cast<uint64_t>(tok) * H + d0;
+                                xsf_pair_val = reinterpret_cast<const uint16_t*>(
+                                    static_cast<uintptr_t>(cfg.input_x_sf))[static_cast<uint64_t>(tok) * (H / 64u) + sf_pair];
+                            } else {
+                                x_row = region_ptr<const uint8_t>(cfg.workspace_base, cfg.regions.x1,
+                                                                  x1_byte_offset(sl, m, d0, H));
+                                xsf_pair_val = *region_ptr<const uint16_t>(
+                                    cfg.workspace_base, cfg.regions.sf1,
+                                    sf1_elem_offset(sl, m, sf_pair, H) * sizeof(uint16_t));
+                            }
+                        } else {
+                            x_row = region_ptr<const uint8_t>(cfg.workspace_base, cfg.regions.x2,
+                                                              x2_byte_offset(sl, m, k_blk, g32 * 32u, Jmax));
+                            xsf_pair_val = *region_ptr<const uint16_t>(
+                                cfg.workspace_base, cfg.regions.sf2,
+                                sf2_byte_offset(sl, k_blk, g32 / 2u, m, Jmax));
+                        }
+                        const float xs = ue8m0_to_f32(static_cast<uint8_t>(sf_hi ? (xsf_pair_val >> 8) : (xsf_pair_val & 0xffu)));
+                        float xf[32];
+                        bool any_nz = false;
+                        for (uint32_t i = 0u; i < 32u; ++i) {
+                            xf[i] = e4m3fn_to_f32(x_row[i]) * xs;
+                            if (xf[i] != 0.0f) any_nz = true;
+                        }
+                        if (!any_nz) continue;
+                        for (uint32_t c = c_begin; c < c_end; ++c) {
+                            const float ws = ue8m0_to_f32(static_cast<uint8_t>(sf_hi ? (wsf_row[c] >> 8) : (wsf_row[c] & 0xffu)));
+                            const uint8_t* wc = w_g32 + static_cast<uint64_t>(c) * 32u;
+                            float dot = 0.0f;
+                            for (uint32_t i = 0u; i < 32u; ++i) dot += xf[i] * e4m3fn_to_f32(wc[i]);
+                            acc[bi][static_cast<size_t>(m) * (c_end - c_begin) + (c - c_begin)] += dot * ws;
+                        }
+                    }
+                }
+            }
+        }
+
+        prefetch_next();
+        const uint32_t width = c_end - c_begin;
+        if (is_linear1) {
+            auto* gu = region_ptr<uint16_t>(cfg.workspace_base, cfg.regions.gu, 0u);
+            for (uint32_t bi = 0u; bi < n_blocks; ++bi) {
+                const uint32_t sl = (bi == 0u) ? task.slot : task.slot1;
+                const uint32_t val = (bi == 0u) ? task.valid : task.valid1;
+                for (uint32_t m = 0u; m < val; ++m) {
+                    for (uint32_t ci = 0u; ci < width; ++ci) {
+                        gu[gu_elem_offset(sl, task.n_slice, m, c_begin + ci, Amax)] =
+                            f32_to_bf16_rne(acc[bi][static_cast<size_t>(m) * width + ci]);
+                    }
+                }
+            }
+        } else {
+            auto* z = region_ptr<uint16_t>(cfg.workspace_base, cfg.regions.z, 0u);
+            for (uint32_t bi = 0u; bi < n_blocks; ++bi) {
+                const uint32_t sl = (bi == 0u) ? task.slot : task.slot1;
+                const uint32_t val = (bi == 0u) ? task.valid : task.valid1;
+                for (uint32_t m = 0u; m < val; ++m) {
+                    for (uint32_t ci = 0u; ci < width; ++ci) {
+                        z[z_elem_offset(sl, m, task.n_slice, c_begin + ci, H)] =
+                            f32_to_bf16_rne(acc[bi][static_cast<size_t>(m) * width + ci]);
+                    }
+                }
+            }
+        }
+
+        flush_pending();
+        has_pending = true;
+        pending_half_done = is_paired ? gmm2b_half_done_ptr(cfg, task.slot, task.n_slice) : nullptr;
+        if (is_linear1) {
+            pending_sig0 = signal_ptr(cfg.workspace_base, cfg.regions.gu_ready,
+                                      gu_ready_flat_idx(task.slot, task.n_slice, Amax));
+            pending_sig1 = is_paired ? signal_ptr(cfg.workspace_base, cfg.regions.gu_ready,
+                                                  gu_ready_flat_idx(task.slot1, task.n_slice, Amax))
+                                     : nullptr;
+        } else {
+            pending_sig0 = signal_ptr(cfg.workspace_base, cfg.regions.z_ready,
+                                      z_ready_flat_idx(task.slot, task.n_slice, O));
+            pending_sig1 = is_paired ? signal_ptr(cfg.workspace_base, cfg.regions.z_ready,
+                                                  z_ready_flat_idx(task.slot1, task.n_slice, O))
+                                     : nullptr;
+        }
+        pending_val0 = task.gen;
+        pending_val1 = is_paired ? task.gen1 : 0u;
+        pending_done_sig = nullptr;
+        if (cfg.gmm_deferred_fix_publish == 0u) {
+            flush_pending();
+        }
+        rec.err_code = static_cast<uint32_t>(ErrorCode::kOk);
+        if (is_paired && paired_tiles != nullptr) paired_tiles->fetch_add(1u, std::memory_order_relaxed);
+        if (!is_paired && fallback_tiles != nullptr) fallback_tiles->fetch_add(1u, std::memory_order_relaxed);
+    }
+};
+
+int test_gmm_m256n256_2b_pairing_and_fallback() {
+    const uint64_t b1 = gmm_private_bytes(76u, 6u);
+    const uint64_t b2 = gmm_private_bytes_2b(76u, 6u, 9u);
+    CHECK(b2 > b1);
+    CHECK(gmm_private_bytes_for_opt(76u, 6u, 9u, 737u) == b1);
+    CHECK(gmm_private_bytes_for_opt(76u, 6u, 9u, 737u | kOptGmmM256N256Bit) == b2);
+
+    // Run 8 blocks (3 shared + 3 routed e=0 + 2 routed e=1) through B=4 slots so generation
+    // wraps around and exercises half_done reset to 0, paired 2B tiles, and odd 1B fallbacks.
+    auto run_2b_case = [](uint32_t deferred_fix, uint32_t epoch, bool inject_abort) -> int {
+        const uint32_t H = 1024u, I = 512u, L = 2u, F = 1u, B = 4u, ng = 8u;
+        SimEnv env;
+        env.init(1u, L, F, 300u, 300u, 1u, H, I, B, ng, epoch, deferred_fix);
+        const uint32_t max_n = std::max(env.cfg.shape.a_max(), env.cfg.shape.num_z_slices());
+        PoolPrivateSizes priv{};
+        priv.g_private_bytes = gmm_private_bytes_for_opt(B, L, max_n, kOptGmmM256N256Bit);
+        CHECK(build_region_table(env.cfg.shape, priv, env.cfg.regions));
+        env.ws_buf.assign(static_cast<size_t>(env.cfg.regions.total_bytes + kRegionAlignBytes), 0u);
+        const uintptr_t aligned_base =
+            (reinterpret_cast<uintptr_t>(env.ws_buf.data()) + kRegionAlignBytes - 1u) & ~(kRegionAlignBytes - 1u);
+        env.cfg.workspace_base = static_cast<uint64_t>(aligned_base);
+        env.cfg.workspace_bytes = env.cfg.regions.total_bytes;
+        env.cfg.reserved = kOptGmmM256N256Bit;
+        zero_local_signals_host(reinterpret_cast<void*>(aligned_base), env.cfg.regions);
+
+        // Unit channel: input=1.0, W1/W2 col=e -> Z[b, m, col==e] == 0.375; shared col=10 -> 0.75.
+        std::memset(env.input_x_sf.data(), 0x7f, env.input_x_sf.size() * 2u);
+        for (uint32_t t = 0u; t < 300u; ++t) env.input_x.data()[static_cast<size_t>(t) * H] = 0x38u;
+        for (uint32_t e = 0u; e < L; ++e) {
+            auto* w1e = env.w4_l1.data() + w4_l1_expert_byte_offset(e, H, I);
+            auto* w2e = env.w4_l2.data() + w4_l2_expert_byte_offset(e, H, I);
+            set_w4_elem(w1e, 2u * I, H, 0u, 0u, 0x2u);
+            set_w4_elem(w1e, 2u * I, H, 0u, 256u, 0x2u);
+            set_w4_elem(w2e, H, I, 0u, e, 0x2u);
+            expand_w4_expert_to_pool(w1e, region_ptr<uint8_t>(env.cfg.workspace_base, env.cfg.regions.w1_pool, e * w1_slot_bytes(H, I)), 2u * I, H);
+            expand_w4_expert_to_pool(w2e, region_ptr<uint8_t>(env.cfg.workspace_base, env.cfg.regions.w2_pool, e * w2_slot_bytes(H, I)), H, I);
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e), 1u);
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e), 1u);
+        }
+        set_shared_w_elem(env.shared_w1.data(), H, 0u, 0u, 0x38u);
+        set_shared_w_elem(env.shared_w1.data(), H, 0u, 256u, 0x38u);
+        set_shared_w_elem(env.shared_w2.data(), I, 0u, 10u, 0x38u);
+
+        const struct { uint32_t kind, exp, first, valid; } specs[8] = {
+            {1u, kNone, 0u, 128u},
+            {1u, kNone, 128u, 128u},
+            {1u, kNone, 256u, 17u},   // odd shared tail -> 1B fallback
+            {0u, 0u, 0u, 4u},
+            {0u, 0u, 4u, 3u},         // pair with b=3
+            {0u, 0u, 7u, 2u},         // odd routed tail -> 1B fallback
+            {0u, 1u, 0u, 5u},
+            {0u, 1u, 5u, 2u},         // pair with b=6
+        };
+        const uint32_t nblocks = 8u;
+        const uint32_t Amax = env.cfg.shape.a_max();
+        const uint32_t O = env.cfg.shape.num_z_slices();
+        std::atomic<uint64_t> paired_tiles{0u};
+        std::atomic<uint64_t> fallback_tiles{0u};
+        std::vector<std::vector<uint16_t>> captured_z(nblocks);
+
+        // Pre-populate ExpertBlockCount so W pool invariants hold
+        uint32_t ecnt[L] = {3u, 2u};
+        for (uint32_t e = 0u; e < L; ++e) {
+            auto* ec = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, e);
+            ec->count = ecnt[e];
+            HostAtomicMemOps::store32(&ec->ready_epoch, epoch);
+        }
+
+        std::thread th_d([&]() {
+            for (uint32_t b = 0u; b < nblocks; ++b) {
+                const uint32_t s = block_slot(b, B);
+                const uint32_t g = block_gen(b, B);
+                if (g > 1u) {
+                    auto* bf = signal_ptr(env.cfg.workspace_base, env.cfg.regions.block_free, s);
+                    while (HostAtomicMemOps::load32(bf) != g - 1u) {
+                        if (HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.local_stop, 0u)) == epoch) return;
+                        std::this_thread::yield();
+                    }
+                }
+                auto* blk = block_desc_ptr(env.cfg.workspace_base + env.cfg.regions.block_desc.offset, s);
+                blk->epoch = epoch;
+                blk->b = b;
+                blk->kind = specs[b].kind;
+                blk->expert = specs[b].exp;
+                blk->first = specs[b].first;
+                blk->valid = specs[b].valid;
+                if (specs[b].kind == 0u) {
+                    for (uint32_t m = 0u; m < specs[b].valid; ++m) {
+                        *region_ptr<uint8_t>(env.cfg.workspace_base, env.cfg.regions.x1, x1_byte_offset(s, m, 0u, H)) = 0x38u;
+                        *region_ptr<uint16_t>(env.cfg.workspace_base, env.cfg.regions.sf1, sf1_elem_offset(s, m, 0u, H) * sizeof(uint16_t)) = 0x7f7fu;
+                        row_desc_ptr(env.cfg.workspace_base, env.cfg.regions, s, m)->alpha = 0.5f;
+                    }
+                }
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.plan_ready, s), g);
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.x_ready, s), g);
+                if (inject_abort && b == 2u) {
+                    HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.abort_slots, 0u), epoch);
+                    return;
+                }
+            }
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.nblocks, 0u), nblocks);
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.d_end, 0u), epoch);
+        });
+
+        std::thread th_s([&]() {
+            for (uint32_t b = 0u; b < nblocks; ++b) {
+                const uint32_t s = block_slot(b, B);
+                const uint32_t g = block_gen(b, B);
+                const uint32_t na = (specs[b].kind == 1u) ? env.cfg.shape.a_shared() : env.cfg.shape.a_routed();
+                for (uint32_t a = 0u; a < na; ++a) {
+                    auto* gu_sig = signal_ptr(env.cfg.workspace_base, env.cfg.regions.gu_ready, gu_ready_flat_idx(s, a, Amax));
+                    while (HostAtomicMemOps::load32(gu_sig) != g) {
+                        if (inject_abort && HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.abort_slots, 0u)) == epoch) return;
+                        std::this_thread::yield();
+                    }
+                    run_swiglu_slice(env.cfg, s, a, specs[b].valid, specs[b].kind == 0u);
+                    HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.act_ready, act_ready_flat_idx(s, a, Amax)), g);
+                }
+            }
+        });
+
+        std::thread th_c([&]() {
+            for (uint32_t b = 0u; b < nblocks; ++b) {
+                const uint32_t s = block_slot(b, B);
+                const uint32_t g = block_gen(b, B);
+                for (uint32_t j = 0u; j < O; ++j) {
+                    auto* zs = signal_ptr(env.cfg.workspace_base, env.cfg.regions.z_ready, z_ready_flat_idx(s, j, O));
+                    while (HostAtomicMemOps::load32(zs) != g) {
+                        if (inject_abort && HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.abort_slots, 0u)) == epoch) return;
+                        std::this_thread::yield();
+                    }
+                }
+                auto* gd = signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_done, s);
+                while (HostAtomicMemOps::load32(gd) != g) {
+                    if (inject_abort && HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.abort_slots, 0u)) == epoch) return;
+                    std::this_thread::yield();
+                }
+                captured_z[b].resize(static_cast<size_t>(specs[b].valid) * H);
+                std::memcpy(captured_z[b].data(),
+                            region_ptr<const uint16_t>(env.cfg.workspace_base, env.cfg.regions.z, z_elem_offset(s, 0u, 0u, 0u, H) * 2u),
+                            captured_z[b].size() * 2u);
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.block_free, s), g);
+            }
+        });
+
+        std::thread th_disp([&]() { run_gmm_dispatcher_worker_2b<HostAtomicMemOps>(env.cfg); });
+        std::vector<std::thread> g_ths;
+        for (uint32_t w = 0u; w < ng; ++w) {
+            g_ths.emplace_back([&, w]() {
+                CpuTileExecutor2B exec{};
+                exec.paired_tiles = &paired_tiles;
+                exec.fallback_tiles = &fallback_tiles;
+                run_gmm_worker_2b<HostAtomicMemOps>(env.cfg, w, exec, /*external_dispatcher=*/true);
+                exec.finish();
+            });
+        }
+        th_d.join();
+        th_disp.join();
+        for (auto& t : g_ths) t.join();
+        th_s.join();
+        th_c.join();
+
+        if (inject_abort) {
+            CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u)) == 0u);
+            return 0;
+        }
+        CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u)) == epoch);
+        CHECK(paired_tiles.load() > 0u);
+        CHECK(fallback_tiles.load() > 0u);
+        for (uint32_t s = 0u; s < B; ++s) {
+            for (uint32_t n = 0u; n < max_n; ++n) {
+                CHECK(HostAtomicMemOps::load32(gmm2b_half_done_ptr(env.cfg, s, n)) == 0u);
+            }
+        }
+        for (uint32_t b = 0u; b < nblocks; ++b) {
+            const uint32_t exp_col = (specs[b].kind == 1u) ? 10u : specs[b].exp;
+            const float exp_val = (specs[b].kind == 1u) ? 0.75f : 0.375f;
+            for (uint32_t m = 0u; m < specs[b].valid; ++m) {
+                CHECK(std::fabs(bf16_to_f32(captured_z[b][static_cast<size_t>(m) * H + exp_col]) - exp_val) < 1e-4f);
+            }
+        }
+        return 0;
+    };
+
+    if (run_2b_case(0u, 41u, false) != 0) return 1;
+    if (run_2b_case(1u, 42u, false) != 0) return 1;
+    if (run_2b_case(1u, 43u, true) != 0) return 1;
+    std::printf("[PASS] test_gmm_m256n256_2b_pairing_and_fallback (paired + fallback + B<nblocks + abort)\n");
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1784,6 +2195,7 @@ int main() {
     if (test_protocol_edge_cases_and_rotation() != 0) return 1;
     if (test_error_and_abort_injection() != 0) return 1;
     if (test_gmm2_hysteresis_watermark_and_expert_order() != 0) return 1;
+    if (test_gmm_m256n256_2b_pairing_and_fallback() != 0) return 1;
     std::printf("ALL GMM standalone CPU functional/protocol/concurrency/fault tests PASSED.\n");
     return 0;
 }

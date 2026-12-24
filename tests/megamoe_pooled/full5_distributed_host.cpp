@@ -21,6 +21,7 @@
 #include <deep_gemm/megamoe_pooled/common.hpp>
 #include <deep_gemm/megamoe_pooled/dispatch/config.hpp>
 #include <deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp>
+#include <deep_gemm/megamoe_pooled/gmm/gmm_m256n256.hpp>
 #include <deep_gemm/megamoe_pooled/weights/config.hpp>
 
 #include <acl/acl.h>
@@ -1914,7 +1915,8 @@ void execute(Runtime& rt, const Full5Options& o) {
     priv.d_recv_inbox_bytes = d_priv.d_recv_inbox_bytes;
     priv.w_private_bytes =
         w::required_w_private_bytes_for_opt(o.nw, o.local_experts, o.gmm_opt, o.profile != 0u);
-    priv.g_private_bytes = p::gmm_private_bytes(B, o.local_experts);
+    priv.g_private_bytes = p::gmm_private_bytes_for_opt(
+        B, o.local_experts, std::max(run.shape.a_max(), run.shape.num_z_slices()), o.gmm_opt);
     priv.s_private_bytes = p::kSwigluPrivateSyncBytes;
     priv.c_private_progress_bytes = c_priv.c_private_progress_bytes;
     priv.c_send_staging_bytes = c_priv.c_send_staging_bytes;

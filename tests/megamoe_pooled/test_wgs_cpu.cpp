@@ -23,6 +23,7 @@
 
 #include <deep_gemm/megamoe_pooled/common.hpp>
 #include <deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp>
+#include <deep_gemm/megamoe_pooled/gmm/gmm_m256n256.hpp>
 #include <deep_gemm/megamoe_pooled/swiglu/swiglu_scheduler.hpp>
 #include <deep_gemm/megamoe_pooled/weights/config.hpp>
 #include <deep_gemm/megamoe_pooled/weights/engine.hpp>
@@ -737,6 +738,265 @@ void test_wgs_resident6_three_pool() {
     std::printf("[PASS] test_wgs_resident6_three_pool\n");
 }
 
+struct CpuGmm2BTileExecutor {
+    std::atomic<uint64_t>* paired_tiles = nullptr;
+    std::atomic<uint64_t>* fallback_tiles = nullptr;
+
+    void flush_pending() { HostAtomicMemOps::barrier_ddr(); }
+    bool try_attach_deferred_done_atomic(uint32_t*) { return false; }
+    void finish() { HostAtomicMemOps::barrier_ddr(); }
+
+    template <typename AbortFn, typename PrefetchFn>
+    void execute_with_prefetch(
+        const RunConfig& cfg, const GmmTask2B& task, GmmDoneRecord& rec,
+        AbortFn&& should_abort, PrefetchFn&& prefetch_next
+    ) {
+        rec.slot = task.slot;
+        rec.gen = task.gen;
+        rec.layer = task.layer;
+        rec.n_tile = task.n_slice;
+        rec.err_code = static_cast<uint32_t>(ErrorCode::kOk);
+        const bool is_linear1 = (task.layer == 1u);
+        const bool is_shared = (task.kind == static_cast<uint32_t>(BlockKind::kShared));
+        const bool is_paired = (task.is_paired != 0u);
+        const uint32_t H = cfg.shape.hidden;
+        const uint32_t I = cfg.shape.intermediate_hidden;
+        const uint32_t Jmax = cfg.shape.j_max();
+        const uint32_t Amax = cfg.shape.a_max();
+        const uint32_t O = cfg.shape.num_z_slices();
+        const uint32_t K = is_linear1 ? H : (is_shared ? cfg.shape.shared_intermediate() : I);
+        const uint32_t num_k = K / kBlockK;
+        const uint32_t num_n = is_linear1 ? (is_shared ? cfg.shape.a_shared() : cfg.shape.a_routed()) : O;
+        const uint32_t c_begin = is_paired ? (task.half * 256u) : 0u;
+        const uint32_t c_end = is_paired ? (c_begin + 256u) : kBlockN;
+        const uint32_t width = c_end - c_begin;
+        const uint32_t n_blocks = is_paired ? 2u : 1u;
+
+        const uint8_t* w_base = is_shared
+            ? reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(is_linear1 ? cfg.shared_w1 : cfg.shared_w2))
+            : region_ptr<const uint8_t>(
+                  cfg.workspace_base, is_linear1 ? cfg.regions.w1_pool : cfg.regions.w2_pool,
+                  task.expert * (is_linear1 ? w1_slot_bytes(H, I) : w2_slot_bytes(H, I)));
+        const uint16_t* wsf_base = reinterpret_cast<const uint16_t*>(static_cast<uintptr_t>(
+            is_shared ? (is_linear1 ? cfg.shared_wsf1 : cfg.shared_wsf2)
+                      : (is_linear1 ? cfg.wsf_l1 : cfg.wsf_l2)));
+        const uint32_t wsf_expert = is_shared ? 0u : task.expert;
+
+        std::vector<float> acc[2];
+        for (uint32_t bi = 0u; bi < n_blocks; ++bi) {
+            const uint32_t val = (bi == 0u) ? task.valid : task.valid1;
+            acc[bi].assign(static_cast<size_t>(val) * width, 0.0f);
+        }
+
+        for (uint32_t k_blk = 0u; k_blk < num_k; ++k_blk) {
+            if (!is_linear1) {
+                for (uint32_t bi = 0u; bi < n_blocks; ++bi) {
+                    const uint32_t sl = (bi == 0u) ? task.slot : task.slot1;
+                    const uint32_t gn = (bi == 0u) ? task.gen : task.gen1;
+                    auto* act_sig = signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
+                                               act_ready_flat_idx(sl, k_blk, Amax));
+                    while (HostAtomicMemOps::load32(act_sig) != gn) {
+                        if (should_abort()) return;
+                        HostAtomicMemOps::backoff(16u);
+                    }
+                }
+                HostAtomicMemOps::barrier_ddr();
+            }
+            const uint8_t* w_tile = w_base + weight_tile_byte_offset(task.n_slice, k_blk, K);
+            for (uint32_t g32 = 0u; g32 < 8u; ++g32) {
+                const uint32_t d0 = k_blk * kBlockK + g32 * 32u;
+                const uint32_t sf_pair = d0 / 64u;
+                const uint32_t sf_hi = (d0 / 32u) & 1u;
+                const uint16_t* wsf_row = wsf_base + wsf_slice_elem_offset(wsf_expert, num_n, K, task.n_slice, sf_pair);
+                const uint8_t* w_g32 = w_tile + static_cast<uint64_t>(g32) * kBlockN * 32u;
+                for (uint32_t bi = 0u; bi < n_blocks; ++bi) {
+                    const uint32_t sl = (bi == 0u) ? task.slot : task.slot1;
+                    const uint32_t fst = (bi == 0u) ? task.first : task.first1;
+                    const uint32_t val = (bi == 0u) ? task.valid : task.valid1;
+                    for (uint32_t m = 0u; m < val; ++m) {
+                        const uint8_t* x_row = nullptr;
+                        uint16_t xsf_pair_val = 0u;
+                        if (is_linear1) {
+                            if (is_shared) {
+                                const uint32_t tok = fst + m;
+                                x_row = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(cfg.input_x)) +
+                                        static_cast<uint64_t>(tok) * H + d0;
+                                xsf_pair_val = reinterpret_cast<const uint16_t*>(
+                                    static_cast<uintptr_t>(cfg.input_x_sf))[static_cast<uint64_t>(tok) * (H / 64u) + sf_pair];
+                            } else {
+                                x_row = region_ptr<const uint8_t>(cfg.workspace_base, cfg.regions.x1,
+                                                                  x1_byte_offset(sl, m, d0, H));
+                                xsf_pair_val = *region_ptr<const uint16_t>(
+                                    cfg.workspace_base, cfg.regions.sf1,
+                                    sf1_elem_offset(sl, m, sf_pair, H) * sizeof(uint16_t));
+                            }
+                        } else {
+                            x_row = region_ptr<const uint8_t>(cfg.workspace_base, cfg.regions.x2,
+                                                              x2_byte_offset(sl, m, k_blk, g32 * 32u, Jmax));
+                            xsf_pair_val = *region_ptr<const uint16_t>(
+                                cfg.workspace_base, cfg.regions.sf2,
+                                sf2_byte_offset(sl, k_blk, g32 / 2u, m, Jmax));
+                        }
+                        const float xs = ue8m0_to_float(static_cast<uint8_t>(sf_hi ? (xsf_pair_val >> 8) : (xsf_pair_val & 0xffu)));
+                        float xf[32];
+                        for (uint32_t i = 0u; i < 32u; ++i) xf[i] = fp8_e4m3_to_float(x_row[i]) * xs;
+                        for (uint32_t c = c_begin; c < c_end; ++c) {
+                            const float ws = ue8m0_to_float(static_cast<uint8_t>(sf_hi ? (wsf_row[c] >> 8) : (wsf_row[c] & 0xffu)));
+                            const uint8_t* wc = w_g32 + static_cast<uint64_t>(c) * 32u;
+                            float dot = 0.0f;
+                            for (uint32_t i = 0u; i < 32u; ++i) dot += xf[i] * fp8_e4m3_to_float(wc[i]);
+                            acc[bi][static_cast<size_t>(m) * width + (c - c_begin)] += dot * ws;
+                        }
+                    }
+                }
+            }
+        }
+        prefetch_next();
+        if (is_linear1) {
+            uint16_t* gu = region_ptr<uint16_t>(cfg.workspace_base, cfg.regions.gu, 0u);
+            for (uint32_t bi = 0u; bi < n_blocks; ++bi) {
+                const uint32_t sl = (bi == 0u) ? task.slot : task.slot1;
+                const uint32_t val = (bi == 0u) ? task.valid : task.valid1;
+                for (uint32_t m = 0u; m < val; ++m) {
+                    for (uint32_t ci = 0u; ci < width; ++ci) {
+                        gu[gu_elem_offset(sl, task.n_slice, m, c_begin + ci, Amax)] =
+                            f32_to_bf16_rne(acc[bi][static_cast<size_t>(m) * width + ci]);
+                    }
+                }
+            }
+        } else {
+            uint16_t* z = region_ptr<uint16_t>(cfg.workspace_base, cfg.regions.z, 0u);
+            for (uint32_t bi = 0u; bi < n_blocks; ++bi) {
+                const uint32_t sl = (bi == 0u) ? task.slot : task.slot1;
+                const uint32_t val = (bi == 0u) ? task.valid : task.valid1;
+                for (uint32_t m = 0u; m < val; ++m) {
+                    for (uint32_t ci = 0u; ci < width; ++ci) {
+                        z[z_elem_offset(sl, m, task.n_slice, c_begin + ci, H)] =
+                            f32_to_bf16_rne(acc[bi][static_cast<size_t>(m) * width + ci]);
+                    }
+                }
+            }
+        }
+        HostAtomicMemOps::barrier_ddr();
+        uint32_t* sig0 = is_linear1
+            ? signal_ptr(cfg.workspace_base, cfg.regions.gu_ready, gu_ready_flat_idx(task.slot, task.n_slice, Amax))
+            : signal_ptr(cfg.workspace_base, cfg.regions.z_ready, z_ready_flat_idx(task.slot, task.n_slice, O));
+        if (is_paired) {
+            uint32_t* sig1 = is_linear1
+                ? signal_ptr(cfg.workspace_base, cfg.regions.gu_ready, gu_ready_flat_idx(task.slot1, task.n_slice, Amax))
+                : signal_ptr(cfg.workspace_base, cfg.regions.z_ready, z_ready_flat_idx(task.slot1, task.n_slice, O));
+            uint32_t* hd = gmm2b_half_done_ptr(cfg, task.slot, task.n_slice);
+            if (HostAtomicMemOps::fetch_add32(hd, 1u) == 1u) {
+                HostAtomicMemOps::barrier_ddr();
+                HostAtomicMemOps::store32(hd, 0u);
+                HostAtomicMemOps::store32(sig0, task.gen);
+                HostAtomicMemOps::store32(sig1, task.gen1);
+            }
+            if (paired_tiles != nullptr) paired_tiles->fetch_add(1u, std::memory_order_relaxed);
+        } else {
+            HostAtomicMemOps::store32(sig0, task.gen);
+            if (fallback_tiles != nullptr) fallback_tiles->fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+};
+
+void test_wgs_resident6_m256n256_three_pool() {
+    const uint32_t H = 1024u, I = 512u, L = 6u, nw = 8u, ng = 8u, ns = 8u;
+    WgsEnv env;
+    env.init(L, 1u, 145u, 160u, H, I, 16u, nw, ng, ns, 25u, 7.0f);
+    env.cfg.pool_map = make_wgs_1to1_dombal_pool_map(ng, nw, ns, /*ext_disp=*/true);
+    const uint32_t max_n = std::max(env.cfg.shape.a_max(), env.cfg.shape.num_z_slices());
+    PoolPrivateSizes priv{};
+    priv.g_private_bytes = gmm_private_bytes_for_opt(16u, L, max_n, kOptGmmM256N256Bit);
+    priv.w_private_bytes = weights::resident6_w_private_bytes(nw, L, false);
+    priv.s_private_bytes = kSwigluPrivateSyncBytes;
+    CHECK(build_region_table(env.cfg.shape, priv, env.cfg.regions));
+    env.ws.assign(static_cast<size_t>(env.cfg.regions.total_bytes), 0u);
+    env.cfg.workspace_base = reinterpret_cast<uint64_t>(env.ws.data());
+    env.cfg.workspace_bytes = env.cfg.regions.total_bytes;
+    env.cfg.reserved = weights::kOptWResident6Bit | kOptGmmM256N256Bit;
+    zero_local_signals_host(env.ws.data(), env.cfg.regions);
+
+    for (uint32_t t = 0u; t < 145u; ++t) {
+        env.input_x.data()[static_cast<size_t>(t) * H + 0u] = 0x38u;
+    }
+    std::memset(region_ptr<uint8_t>(env.cfg.workspace_base, env.cfg.regions.sf1, 0u),
+                0x7f, env.cfg.regions.sf1.bytes);
+    for (uint32_t e = 0u; e < L; ++e) {
+        auto* w1e = env.w4_l1.data() + w4_l1_expert_byte_offset(e, H, I);
+        auto* w2e = env.w4_l2.data() + w4_l2_expert_byte_offset(e, H, I);
+        set_w4_elem(w1e, H, 0u, 0u, 0x2u);
+        set_w4_elem(w1e, H, 0u, 256u, 0x2u);
+        set_w4_elem(w2e, I, 0u, e, 0x2u);
+    }
+    env.shared_w1.data()[weight_tile_byte_offset(0u, 0u, H) + 0u * 32u + 0u] = 0x38u;
+    env.shared_w1.data()[weight_tile_byte_offset(0u, 0u, H) + 256u * 32u + 0u] = 0x38u;
+    env.shared_w2.data()[weight_tile_byte_offset(0u, 0u, I) + 10u * 32u + 0u] = 0x38u;
+
+    std::vector<BlockSpec> blocks = {
+        {1u, kNone, 0u, 128u, {}},
+        {1u, kNone, 128u, 17u, {}},          // paired shared
+        {0u, 0u, 0u, 3u, {0.5f, 0.5f, 0.5f}},
+        {0u, 0u, 3u, 2u, {0.5f, 0.5f}},      // paired routed e=0
+        {0u, 2u, 0u, 4u, {0.5f, 0.5f, 0.5f, 0.5f}},  // singleton fallback
+        {0u, 5u, 0u, 2u, {0.5f, 0.5f}},              // singleton fallback
+    };
+    for (uint32_t b = 2u; b < blocks.size(); ++b) {
+        for (uint32_t m = 0u; m < blocks[b].valid; ++m) {
+            *region_ptr<uint8_t>(env.cfg.workspace_base, env.cfg.regions.x1, x1_byte_offset(b, m, 0u, H)) = 0x38u;
+        }
+    }
+    env.publish_dispatch_snapshot(blocks);
+
+    weights::WeightsPlan wplan{};
+    weights::load_weights_plan(env.cfg, wplan);
+    uint32_t* s_done_counter = signal_ptr(env.cfg.workspace_base, env.cfg.regions.s_private, 0u);
+    CpuSwigluTileEngine swiglu_engine{};
+    std::atomic<uint64_t> paired_tiles{0u};
+    std::atomic<uint64_t> fallback_tiles{0u};
+
+    std::vector<std::thread> ths;
+    for (uint32_t lid = 0u; lid < nw; ++lid) {
+        ths.emplace_back([&, lid]() {
+            CpuWeightsExpander exp{};
+            weights::run_weights_worker_resident6<HostAtomicMemOps>(wplan, lid, nw, exp);
+        });
+    }
+    ths.emplace_back([&]() { run_gmm_dispatcher_worker_2b<HostAtomicMemOps>(env.cfg); });
+    for (uint32_t lid = 0u; lid < ng; ++lid) {
+        ths.emplace_back([&, lid]() {
+            CpuGmm2BTileExecutor exec{&paired_tiles, &fallback_tiles};
+            run_gmm_worker_2b<HostAtomicMemOps>(env.cfg, lid, exec, /*external_dispatcher=*/true);
+            exec.finish();
+        });
+    }
+    for (uint32_t lid = 0u; lid < ns - 1u; ++lid) {
+        ths.emplace_back([&, lid]() {
+            (void)swiglu::run_swiglu_pool_impl<HostAtomicMemOps>(env.cfg, lid, ns - 1u, swiglu_engine, s_done_counter);
+        });
+    }
+    for (auto& t : ths) t.join();
+
+    CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u) == 25u);
+    CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.s_end, 0u) == 25u);
+    CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u) == 25u);
+    CHECK(paired_tiles.load() > 0u);
+    CHECK(fallback_tiles.load() > 0u);
+    const uint16_t* z = region_ptr<const uint16_t>(env.cfg.workspace_base, env.cfg.regions.z, 0u);
+    for (uint32_t b = 0u; b < 2u; ++b) {
+        for (uint32_t m = 0u; m < blocks[b].valid; ++m) {
+            CHECK(std::fabs(bf16_to_f32(z[z_elem_offset(b, m, 0u, 10u, H)]) - 0.75f) < 1e-4f);
+        }
+    }
+    for (uint32_t b = 2u; b < blocks.size(); ++b) {
+        const uint32_t e = blocks[b].expert;
+        for (uint32_t m = 0u; m < blocks[b].valid; ++m) {
+            CHECK(bf16_to_f32(z[z_elem_offset(b, m, 0u, e, H)]) == 0.375f);
+        }
+    }
+    std::printf("[PASS] test_wgs_resident6_m256n256_three_pool\n");
+}
+
 }  // namespace
 
 int main() {
@@ -744,6 +1004,7 @@ int main() {
     test_l7_rotation_empty_and_f2_shared_zerocopy();
     test_three_pool_abort();
     test_wgs_resident6_three_pool();
+    test_wgs_resident6_m256n256_three_pool();
     std::printf("ALL Stage 2 W+G+S CPU 3-pool integration tests PASSED.\n");
     return 0;
 }

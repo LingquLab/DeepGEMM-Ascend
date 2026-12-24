@@ -1,0 +1,67 @@
+{
+  "stage": "15Q",
+  "date": "2026-12-24",
+  "topology": "EP64_8x8_cross_cabinet_4+4",
+  "commits": {
+    "dev": "a19867b6422d3e3e974901774017b2ff28113fb4",
+    "stage_15q": "2a5777ec60e4c80da4d0166d0a722947a4234587"
+  },
+  "shared1": {
+    "contaminated": false,
+    "cold_l2": {
+      "15q_16s": {"verify_pass": true, "global_max_rel": 0.003891, "p50": 804.91, "mean": 805.30, "min": 798.72, "p95": 812.52, "all_ranks_mean": 786.27},
+      "dev": {"verify_pass": true, "global_max_rel": 0.003891, "p50": 807.15, "mean": 806.79, "min": 800.51, "p95": 815.39, "all_ranks_mean": 797.16}
+    },
+    "profile": {
+      "15q_16s": {
+        "p50": 804.77, "cluster_mean": 785.03,
+        "c_end_min_p50_p95_max": [772.7, 782.8, 799.1, 805.9],
+        "rd_minus_dd_min_p50_p95_max": [29.3, 36.3, 52.1, 57.9],
+        "S_notify_to_red_gap_min_p50_max": [1.3, 1.4, 11.5],
+        "S_us_per_tok_min_p50_max": [0.924, 1.000, 1.029],
+        "R_us_per_tok_min_p50_max": [0.997, 1.035, 1.072],
+        "S_span": [734.2, 770.3], "R_span": [726.4, 770.5],
+        "gmm_overlap_count": 0
+      },
+      "dev": {
+        "p50": 811.90, "cluster_mean": 806.41,
+        "c_end_min_p50_p95_max": [802.4, 806.0, 809.9, 819.2],
+        "rd_minus_dd_min_p50_p95_max": [54.3, 67.2, 78.1, 85.8],
+        "S_notify_to_red_gap_min_p50_max": [9.0, 9.8, 11.1],
+        "S_us_per_tok_min_p50_max": [0.987, 1.061, 1.206],
+        "R_us_per_tok_min_p50_max": [1.014, 1.066, 1.140],
+        "S_span": [761.3, 799.5], "R_span": [761.3, 801.3],
+        "gmm_overlap_count": 0
+      }
+    }
+  },
+  "shared0": {
+    "post_check_other_npu_tail": true,
+    "cold_l2": {
+      "15q_16s": {"verify_pass": true, "global_max_rel": 0.003891, "p50": 741.85, "mean": 743.60, "min": 734.31, "p95": 761.57, "all_ranks_mean": 727.41},
+      "dev": {"verify_pass": true, "global_max_rel": 0.003891, "p50": 755.53, "mean": 756.70, "min": 751.83, "p95": 774.57, "all_ranks_mean": 751.60}
+    },
+    "profile": {
+      "15q_16s": {
+        "p50": 744.27, "cluster_mean": 731.18,
+        "c_end_min_p50_p95_max": [722.4, 731.9, 737.3, 742.4],
+        "rd_minus_dd_min_p50_p95_max": [18.6, 25.7, 31.8, 41.0],
+        "S_notify_to_red_gap_min_p50_max": [1.1, 1.3, 2.0],
+        "S_us_per_tok_min_p50_max": [0.787, 0.857, 0.895],
+        "R_us_per_tok_min_p50_max": [0.988, 1.102, 2.555],
+        "S_span": [687.1, 717.8], "R_span": [594.5, 716.8],
+        "gmm_overlap": {"GMM1_n_ov": 42, "GMM1_pre": 27.93, "GMM1_ov": 25.62, "GMM2_n_ov": 70, "GMM2_pre": 12.62, "GMM2_ov": 11.60}
+      },
+      "dev": {
+        "p50": 763.80, "cluster_mean": 763.98,
+        "c_end_min_p50_p95_max": [760.9, 763.7, 767.0, 767.8],
+        "rd_minus_dd_min_p50_p95_max": [49.8, 59.6, 68.8, 71.3],
+        "S_notify_to_red_gap_min_p50_max": [13.3, 14.3, 16.3],
+        "S_us_per_tok_min_p50_max": [0.826, 0.916, 0.942],
+        "R_us_per_tok_min_p50_max": [0.857, 0.883, 0.931],
+        "S_span": [725.3, 754.8], "R_span": [725.3, 758.0],
+        "gmm_overlap_count": 0
+      }
+    }
+  }
+}

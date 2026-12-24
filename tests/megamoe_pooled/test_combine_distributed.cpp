@@ -76,14 +76,19 @@ void test_routes() {
 std::vector<uint8_t> successful_image(t::Snapshot& snapshot) {
     const auto& o = snapshot.options; const auto& r = snapshot.run.regions;
     const auto base = snapshot.host_base(); const uint32_t epoch = snapshot.run.epoch;
+    const uint64_t row_stride = p::return_row_stride_elems(o.hidden);
+    auto* ret_bank = reinterpret_cast<uint16_t*>(base + r.return_buf.offset + p::return_bank_offset(snapshot.run.shape, epoch));
     for (uint32_t token = 0; token < o.tokens; ++token) for (uint32_t k = 0; k < o.topk; ++k) {
         const uint32_t owner = (o.rank() + token * o.topk + k) % o.world();
-        auto* returned = p::region_ptr<uint16_t>(base, r.return_buf) + uint64_t{snapshot.return_id(token, k)} * o.hidden;
+        auto* returned = ret_bank + uint64_t{snapshot.return_id(token, k)} * row_stride;
         for (uint32_t h = 0; h < o.hidden; ++h) returned[h] = t::bf16(t::routed(epoch, o.rank(), owner, token, k, h));
     }
-    if (o.shared) for (uint32_t token = 0; token < o.tokens; ++token) for (uint32_t h = 0; h < o.hidden; ++h)
-        p::region_ptr<uint16_t>(base, r.shared_out)[uint64_t{token} * o.hidden + h] =
-            t::bf16(t::shared(epoch, o.rank(), o.shared, token, h));
+    if (o.shared) {
+        auto* sh_bank = reinterpret_cast<uint16_t*>(base + r.shared_out.offset + p::shared_out_bank_offset(snapshot.run.shape, epoch));
+        for (uint32_t token = 0; token < o.tokens; ++token) for (uint32_t h = 0; h < o.hidden; ++h)
+            sh_bank[uint64_t{token} * row_stride + h] =
+                t::bf16(t::shared(epoch, o.rank(), o.shared, token, h));
+    }
     for (uint32_t peer = 0; peer < o.world(); ++peer) *p::signal_ptr(base, r.c_return_ctrl, peer) = epoch;
     for (uint32_t b = 0; b < snapshot.nblocks; ++b) *p::signal_ptr(base, r.block_free, b) = 1u;
     *p::signal_ptr(base, r.c_end) = epoch;
@@ -123,7 +128,9 @@ void test_oracle() {
             output.back() ^= 1u;
             rejected([&] { snapshot.verify(output); });
             output.back() ^= 1u;
-            auto* returned = p::region_ptr<uint16_t>(snapshot.host_base(), snapshot.run.regions.return_buf);
+            auto* returned = reinterpret_cast<uint16_t*>(
+                snapshot.host_base() + snapshot.run.regions.return_buf.offset +
+                p::return_bank_offset(snapshot.run.shape, epoch));
             returned[0] ^= 1u; // unused Return tail must remain poison
             rejected([&] { snapshot.verify(output); });
             returned[0] ^= 1u;

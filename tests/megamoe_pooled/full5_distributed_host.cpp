@@ -1539,6 +1539,17 @@ void execute(Runtime& rt, const Full5Options& o) {
     acl_check(aclrtMemset(reinterpret_cast<void*>(static_cast<uintptr_t>(ws_base)),
                           static_cast<size_t>(sym_total_bytes), 0, static_cast<size_t>(sym_total_bytes)),
               "zero symmetric workspace");
+    // Stage 15B: Pre-fill both banks of return_buf and shared_out with 0xFF (0xFFFF BF16 sentinels).
+    acl_check(aclrtMemset(reinterpret_cast<void*>(static_cast<uintptr_t>(ws_base + run.regions.return_buf.offset)),
+                          static_cast<size_t>(run.regions.return_buf.bytes), 0xff,
+                          static_cast<size_t>(run.regions.return_buf.bytes)),
+              "init return_buf sentinels");
+    if (run.regions.shared_out.bytes > 0u) {
+        acl_check(aclrtMemset(reinterpret_cast<void*>(static_cast<uintptr_t>(ws_base + run.regions.shared_out.offset)),
+                              static_cast<size_t>(run.regions.shared_out.bytes), 0xff,
+                              static_cast<size_t>(run.regions.shared_out.bytes)),
+                  "init shared_out sentinels");
+    }
 
     rt.prepare_clock(sym_total_bytes);
 

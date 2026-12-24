@@ -270,6 +270,7 @@ struct Snapshot {
         run.epoch = epoch; run.last_used_epoch = epoch - 1u; run.workspace_base = base;
         c::initialize_host_workspace(run, image());
         std::memset(p::region_ptr<uint8_t>(base, r.return_buf), 0xff, r.return_buf.bytes);
+        if (r.shared_out.bytes) std::memset(p::region_ptr<uint8_t>(base, r.shared_out), 0xff, r.shared_out.bytes);
         std::memset(p::region_ptr<uint8_t>(base, r.return_map), 0xff, r.return_map.bytes);
         for (uint32_t t = 0; t < options.tokens; ++t) {
             p::region_ptr<uint32_t>(base, r.expect_mask)[t] = options.topk == 32u ? ~0u : (1u << options.topk) - 1u;
@@ -298,7 +299,7 @@ struct Snapshot {
                 *p::signal_ptr(base, r.z_ready, p::z_ready_flat_idx(b, j, s.num_z_slices())) = 1u;
         }
         *p::signal_ptr(base, r.nblocks) = nblocks;
-        *p::signal_ptr(base, r.route_ready) = *p::signal_ptr(base, r.d_end) = epoch;
+        *p::signal_ptr(base, r.route_ready) = *p::signal_ptr(base, r.d_end) = *p::signal_ptr(base, r.g_end) = epoch;
         run.workspace_base = device_base;
     }
     std::vector<float> reference(uint32_t token) const {
@@ -324,9 +325,11 @@ struct Snapshot {
         require(!*p::signal_ptr(base, r.local_stop), "unexpected local stop");
         for (uint32_t i = 0; i < p::kNumPools; ++i)
             require(!*p::signal_ptr(base, r.abort_slots, i), "unexpected pool Abort");
+        const bool sentinel_mode = c::sentinel_reduce_eligible(run, options.aivs);
         for (uint32_t i = 0; i < options.world(); ++i) {
             require(!*p::signal_ptr(base, r.peer_abort, i), "unexpected PeerAbort");
-            require(*p::signal_ptr(base, r.c_return_ctrl, i) == run.epoch, "missing RankReady");
+            if (!sentinel_mode)
+                require(*p::signal_ptr(base, r.c_return_ctrl, i) == run.epoch, "missing RankReady");
         }
         for (uint32_t b = 0; b < run.shape.num_block_slots; ++b)
             require(*p::signal_ptr(base, r.block_free, b) == (b < nblocks ? 1u : 0u), "incorrect Free");
@@ -341,7 +344,9 @@ struct Snapshot {
         }
         for (uint32_t i = 0; i < c::reduce_workers(options.aivs); ++i)
             require(*p::signal_ptr(base, r.c_private_progress, progress.reduce_done + i) == run.epoch, "missing ReduceDone");
-        const auto* returned = p::region_ptr<uint16_t>(base, r.return_buf);
+        const auto* returned = reinterpret_cast<const uint16_t*>(
+            base + r.return_buf.offset + p::return_bank_offset(run.shape, run.epoch));
+        const uint64_t row_stride = p::return_row_stride_elems(options.hidden);
         const uint64_t capacity = uint64_t{options.topk} * run.shape.num_max_tokens_per_rank;
         const uint64_t active = uint64_t{options.tokens} * options.topk;
         for (uint64_t u = 0; u < capacity; ++u) for (uint32_t h = 0; h < options.hidden; ++h) {
@@ -350,7 +355,7 @@ struct Snapshot {
                 const uint32_t n = static_cast<uint32_t>(capacity - 1u - u), t = n / options.topk, k = n % options.topk;
                 expected = bf16(routed(run.epoch, options.rank(), expert(t, k), t, k, h));
             }
-            require(returned[u * options.hidden + h] == expected, "incorrect Return or inactive tail overwritten");
+            require(returned[u * row_stride + h] == expected, "incorrect Return or inactive tail overwritten");
         }
         require(output.size() == output_bytes() + 128u, "incorrect output size");
         for (uint32_t t = 0; t < options.tokens; ++t) {
@@ -369,9 +374,10 @@ struct Snapshot {
         for (uint64_t b = output_bytes(); b < output.size(); ++b)
             require(output[b] == 0xcc, "output guard overwritten");
         if (options.shared) {
-            const auto* data = p::region_ptr<uint16_t>(base, r.shared_out);
+            const auto* data = reinterpret_cast<const uint16_t*>(
+                base + r.shared_out.offset + p::shared_out_bank_offset(run.shape, run.epoch));
             for (uint32_t t = 0; t < options.tokens; ++t) for (uint32_t h = 0; h < options.hidden; ++h)
-                require(data[uint64_t{t} * options.hidden + h] ==
+                require(data[uint64_t{t} * row_stride + h] ==
                         bf16(shared(run.epoch, options.rank(), options.shared, t, h)), "incorrect Shared");
         }
     }

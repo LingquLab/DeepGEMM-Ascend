@@ -288,6 +288,12 @@ struct Observer : c::DeviceIO<Out, RMS> {
         reduce_tokens += done;
         return done;
     }
+    __aicore__ bool reduce_sentinel_try(uint32_t token, const uint32_t* ids, uint32_t count) {
+        start_reduce();
+        const bool done = Base::reduce_sentinel_try(token, ids, count);
+        reduce_tokens += done;
+        return done;
+    }
     __aicore__ void private_store(uint64_t index, uint32_t value) {
         Base::private_store(index, value);
         if (index < Base::p.data_done || value != Base::run.epoch) return;
@@ -524,6 +530,14 @@ struct Observer : c::DeviceIO<Out, RMS> {
         const auto start = now();
         if (!reducing) { mark(first_reduce, start); reducing = true; }
         const bool result = Base::reduce(token, ids, count);
+        reduce_ticks += now() - start;
+        if (result) ++reduce_tokens;
+        return result;
+    }
+    __aicore__ bool reduce_sentinel_try(uint32_t token, const uint32_t* ids, uint32_t count) {
+        const auto start = now();
+        if (!reducing) { mark(first_reduce, start); reducing = true; }
+        const bool result = Base::reduce_sentinel_try(token, ids, count);
         reduce_ticks += now() - start;
         if (result) ++reduce_tokens;
         return result;

@@ -654,6 +654,82 @@ struct Full5CombineIO {
     uint32_t staged_data() const { return 0u; }
     bool uses_urma_first() const { return false; }
     bool supports_simt_batch() const { return false; }
+    bool uses_sentinel_reduce() const {
+        return comb::sentinel_reduce_eligible(run, workers);
+    }
+    bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count) const {
+        const uint64_t row_bytes = static_cast<uint64_t>(run.shape.hidden) * 2u;
+        const uint64_t last_chunk_off = ((row_bytes - 1u) / kCombineReturnRowAlignBytes) * kCombineReturnRowAlignBytes;
+        const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
+        const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
+            return_bank_offset(run.shape, run.epoch) + last_chunk_off;
+        for (uint32_t i = 0u; i < count; ++i) {
+            const uint32_t word = HostAtomicMemOps::load32(
+                reinterpret_cast<const uint32_t*>(ret_base + static_cast<uint64_t>(ids[i]) * row_stride));
+            if (static_cast<uint16_t>(word) == kCombineSentinelBF16) return false;
+        }
+        if (run.shape.num_shared_experts > 0u) {
+            const uint64_t sh_base = run.workspace_base + run.regions.shared_out.offset +
+                shared_out_bank_offset(run.shape, run.epoch) + last_chunk_off;
+            const uint32_t word = HostAtomicMemOps::load32(
+                reinterpret_cast<const uint32_t*>(sh_base + static_cast<uint64_t>(t) * row_stride));
+            if (static_cast<uint16_t>(word) == kCombineSentinelBF16) return false;
+        }
+        return true;
+    }
+    bool reduce_sentinel_try(uint32_t t, const uint32_t* ids, uint32_t count) {
+        const uint64_t row_bytes = static_cast<uint64_t>(run.shape.hidden) * 2u;
+        const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
+        const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
+            return_bank_offset(run.shape, run.epoch);
+        for (uint32_t i = 0u; i < count; ++i) {
+            const uint64_t row_addr = ret_base + static_cast<uint64_t>(ids[i]) * row_stride;
+            for (uint64_t off = 0u; off < row_bytes; off += kCombineReturnRowAlignBytes) {
+                const uint32_t word = HostAtomicMemOps::load32(reinterpret_cast<const uint32_t*>(row_addr + off));
+                if (static_cast<uint16_t>(word) == kCombineSentinelBF16) return false;
+            }
+        }
+        if (run.shape.num_shared_experts > 0u) {
+            const uint64_t sh_addr = run.workspace_base + run.regions.shared_out.offset +
+                shared_out_bank_offset(run.shape, run.epoch) + static_cast<uint64_t>(t) * row_stride;
+            for (uint64_t off = 0u; off < row_bytes; off += kCombineReturnRowAlignBytes) {
+                const uint32_t word = HostAtomicMemOps::load32(reinterpret_cast<const uint32_t*>(sh_addr + off));
+                if (static_cast<uint16_t>(word) == kCombineSentinelBF16) return false;
+            }
+        }
+        return reduce(t, ids, count);
+    }
+    void reset_inactive_bank(uint32_t reduce_id, uint32_t num_reducers) {
+        if (!num_reducers || reduce_id >= num_reducers) return;
+        const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
+        const uint64_t chunks_per_row = row_stride / kCombineReturnRowAlignBytes;
+        const uint64_t total_ret_rows = static_cast<uint64_t>(run.shape.num_topk) * run.shape.num_max_tokens_per_rank;
+        const uint64_t ret_per = (total_ret_rows + num_reducers - 1u) / num_reducers;
+        const uint64_t ret_begin = static_cast<uint64_t>(reduce_id) * ret_per;
+        const uint64_t ret_end = std::min(ret_begin + ret_per, total_ret_rows);
+        const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
+            return_bank_offset(run.shape, run.epoch, true);
+        for (uint64_t r = ret_begin; r < ret_end; ++r) {
+            for (uint64_t c = 0u; c < chunks_per_row; ++c) {
+                std::memset(reinterpret_cast<void*>(ret_base + r * row_stride + c * kCombineReturnRowAlignBytes), 0xff, 32u);
+            }
+        }
+        if (run.shape.num_shared_experts > 0u && run.regions.shared_out.bytes > 0u) {
+            const uint64_t total_sh_rows = run.shape.num_max_tokens_per_rank;
+            const uint64_t sh_per = (total_sh_rows + num_reducers - 1u) / num_reducers;
+            const uint64_t sh_begin = static_cast<uint64_t>(reduce_id) * sh_per;
+            const uint64_t sh_end = std::min(sh_begin + sh_per, total_sh_rows);
+            const uint64_t sh_base = run.workspace_base + run.regions.shared_out.offset +
+                shared_out_bank_offset(run.shape, run.epoch, true);
+            for (uint64_t r = sh_begin; r < sh_end; ++r) {
+                for (uint64_t c = 0u; c < chunks_per_row; ++c) {
+                    std::memset(reinterpret_cast<void*>(sh_base + r * row_stride + c * kCombineReturnRowAlignBytes), 0xff, 32u);
+                }
+            }
+        }
+        HostAtomicMemOps::barrier_ddr();
+    }
+    void sentinel_backoff() const { HostAtomicMemOps::backoff(64u); }
     bool mte_idle() const { return true; }
     bool poll_all_ready_fast(bool& ready_out) const { ready_out = false; return false; }
     bool send_prepared_batch(const comb::PreparedBlock*, uint32_t, uint64_t*, bool = false) { return false; }
@@ -670,14 +746,20 @@ struct Full5CombineIO {
         const uint32_t H = run.shape.hidden;
         const uint32_t bytes = H * 2u;
         const uint8_t* src = region_ptr<const uint8_t>(run.workspace_base, run.regions.z, z_tile_byte_offset(s, m, 0u, H));
-        const uint64_t dst_off = static_cast<uint64_t>(shared ? r.token : r.return_id) * bytes;
+        const uint64_t row_stride = return_row_stride_bytes(H);
         if (shared || r.src_rank == run.shape.rank) {
             const auto& reg = shared ? run.regions.shared_out : run.regions.return_buf;
+            const uint64_t bank_off = shared ? shared_out_bank_offset(run.shape, run.epoch)
+                                             : return_bank_offset(run.shape, run.epoch);
+            const uint64_t dst_off = bank_off + static_cast<uint64_t>(shared ? r.token : r.return_id) * row_stride;
             std::memcpy(region_ptr<uint8_t>(run.workspace_base, reg, dst_off), src, bytes);
         } else {
             const auto& peer = *cluster[r.src_rank];
+            const uint64_t bank_off = return_bank_offset(peer.cfg.shape, run.epoch);
+            const uint64_t dst_off = bank_off + static_cast<uint64_t>(r.return_id) * row_stride;
             std::memcpy(region_ptr<uint8_t>(peer.cfg.workspace_base, peer.cfg.regions.return_buf, dst_off), src, bytes);
         }
+        HostAtomicMemOps::barrier_ddr();
         goal = 0u;
         return true;
     }
@@ -700,14 +782,17 @@ struct Full5CombineIO {
     bool reduce(uint32_t t, const uint32_t* ids, uint32_t count) {
         const uint32_t H = run.shape.hidden;
         const bool has_shared = (run.shape.num_shared_experts > 0u);
-        const uint16_t* ret = region_ptr<const uint16_t>(run.workspace_base, run.regions.return_buf, 0u);
-        const uint16_t* sh = has_shared ? region_ptr<const uint16_t>(run.workspace_base, run.regions.shared_out,
-                                                                     static_cast<uint64_t>(t) * H * 2u) : nullptr;
+        const uint64_t row_stride_elems = return_row_stride_elems(H);
+        const uint16_t* ret = reinterpret_cast<const uint16_t*>(
+            run.workspace_base + run.regions.return_buf.offset + return_bank_offset(run.shape, run.epoch));
+        const uint16_t* sh = has_shared ? reinterpret_cast<const uint16_t*>(
+            run.workspace_base + run.regions.shared_out.offset + shared_out_bank_offset(run.shape, run.epoch) +
+            static_cast<uint64_t>(t) * return_row_stride_bytes(H)) : nullptr;
         std::vector<float> sum(H, 0.0f);
         for (uint32_t h = 0u; h < H; ++h) {
             float acc = 0.0f;
             for (uint32_t i = 0u; i < count; ++i) {
-                acc += bf16_to_f32(ret[static_cast<uint64_t>(ids[i]) * H + h]);
+                acc += bf16_to_f32(ret[static_cast<uint64_t>(ids[i]) * row_stride_elems + h]);
             }
             if (has_shared) acc += bf16_to_f32(sh[h]);
             sum[h] = acc;
@@ -790,6 +875,10 @@ static void init_rank(Full5Rank& st, uint32_t R, uint32_t r, uint32_t E, uint32_
     st.ws.assign(static_cast<size_t>(rt.total_bytes), 0u);
     reset_dispatch_private_host(st.ws.data(), rt);
     zero_local_signals_host(st.ws.data(), rt);
+    std::memset(st.ws.data() + rt.return_buf.offset, 0xff, static_cast<size_t>(rt.return_buf.bytes));
+    if (rt.shared_out.bytes > 0u) {
+        std::memset(st.ws.data() + rt.shared_out.offset, 0xff, static_cast<size_t>(rt.shared_out.bytes));
+    }
 
     const uint32_t L = sh.local_experts();
     st.input_x.assign(static_cast<size_t>(std::max(Tmax, 1u)) * H, 0u);
@@ -1360,6 +1449,62 @@ static void test_full5_pool_w_dynamic_reduce_helper() {
     std::printf("[PASS] test_full5_pool_w_dynamic_reduce_helper (R=2, nc=16+nw=8->24C exact Y + abort drain)\n");
 }
 
+// Case 6: Stage 15B dual-bank 512B-start 2B in-place sentinel streaming Reduce
+// across 3 consecutive epochs (1 -> 2 -> 3) with F=1, nc=16+nw=8->24C, zero host
+// return_buf/shared_out reset between epochs, and zero c_return_ctrl notifications.
+static void test_full5_sentinel_multi_epoch_shared1() {
+    const uint32_t R = 2u, L = 2u, E = R * L, F = 1u, T = 32u, Tmax = 32u, P = 2u, H = 1024u, I = 512u, B = 4u;
+    const uint32_t ng = 4u, nd = 4u, nw = 8u, ns = 4u, nc = 16u;
+    std::vector<std::unique_ptr<Full5Rank>> ranks;
+    std::mt19937 rng(20261224u);
+    const uint8_t fp8_vals[] = {0x38u, 0x3cu, 0xb8u, 0x30u};
+    const uint8_t fp4_vals[] = {0x0u, 0x1u, 0x2u, 0xau};
+    for (uint32_t r = 0u; r < R; ++r) {
+        ranks.push_back(std::make_unique<Full5Rank>());
+        init_rank(*ranks[r], R, r, E, F, T, Tmax, P, H, I, B, ng, nd, nw, ns, nc, 1u, false, false);
+        auto& st = *ranks[r];
+        CHECK(comb::sentinel_reduce_eligible(st.cfg, 24u));
+        for (auto& v : st.input_x) v = fp8_vals[rng() % 4];
+        for (size_t i = 0u; i < st.w4_l1.sz; ++i) st.w4_l1.data()[i] = static_cast<uint8_t>(fp4_vals[rng() % 4] | (fp4_vals[rng() % 4] << 4));
+        for (size_t i = 0u; i < st.w4_l2.sz; ++i) st.w4_l2.data()[i] = static_cast<uint8_t>(fp4_vals[rng() % 4] | (fp4_vals[rng() % 4] << 4));
+        for (auto& v : st.shared_w1) v = fp8_vals[rng() % 4];
+        for (auto& v : st.shared_w2) v = fp8_vals[rng() % 4];
+        for (uint32_t t = 0u; t < T; ++t) {
+            for (uint32_t p = 0u; p < P; ++p) {
+                st.topk_idx[t * P + p] = static_cast<int64_t>((r + t + p) % E);
+                st.topk_weights[t * P + p] = 0.25f + 0.1f * static_cast<float>(p);
+            }
+        }
+    }
+    wire_full5_channels(ranks, nd, nc);
+    for (uint32_t ep = 1u; ep <= 3u; ++ep) {
+        if (ep > 1u) {
+            for (uint32_t r = 0u; r < R; ++r) {
+                auto& st = *ranks[r];
+                st.cfg.epoch = ep;
+                reset_dispatch_private_host(st.ws.data(), st.cfg.regions);
+                zero_local_signals_host(st.ws.data(), st.cfg.regions);
+                std::memset(st.ws.data() + st.cfg.regions.c_private_progress.offset, 0,
+                            static_cast<size_t>(st.cfg.regions.c_private_progress.bytes));
+                std::memset(st.output_y.data(), 0xcc, st.output_y.sz);
+                // Mutate input_x each epoch so stale data from previous bank would fail verification.
+                for (auto& v : st.input_x) v = fp8_vals[rng() % 4];
+                // NOTE: return_buf and shared_out are NOT memset between epochs!
+            }
+        }
+        launch_cluster_full5(ranks);
+        for (uint32_t r = 0u; r < R; ++r) {
+            const auto& st = *ranks[r];
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.c_end, 0u) == ep);
+            for (uint32_t k = 0u; k < R; ++k) {
+                CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.c_return_ctrl, k) == 0u);
+            }
+        }
+        verify_cluster_output_y(ranks);
+    }
+    std::printf("[PASS] test_full5_sentinel_multi_epoch_shared1 (R=2, F=1, 24C, ep 1->2->3 dual-bank sentinel)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1368,6 +1513,7 @@ int main() {
     test_full5_multirank_r4_end_to_end();
     test_full5_five_pool_abort();
     test_full5_pool_w_dynamic_reduce_helper();
+    test_full5_sentinel_multi_epoch_shared1();
     std::printf("ALL Stage 4 FULL 5-POOL (D+W+G+S+C) CPU integration tests PASSED.\n");
     return 0;
 }

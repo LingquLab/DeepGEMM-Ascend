@@ -152,6 +152,21 @@ inline constexpr uint64_t kSplit32DataFlag =
 #endif
 inline constexpr uint32_t kSplit32AntiIncast = static_cast<uint32_t>(DG_SPLIT32_ANTI_INCAST);
 
+//   DG_SPLIT32_RX_MODE:
+//     0 = legacy Owner inline chunk-0 + static SPSC per-helper rings (baseline)
+//     1 = decoupled Producers (UB-cached probe, zero inline copy, help on backlog/done)
+//         + global lock-free work-stealing chunk queue shared across ALL 32 cores
+#ifndef DG_SPLIT32_RX_MODE
+#define DG_SPLIT32_RX_MODE 0u
+#endif
+inline constexpr uint32_t kSplit32RxMode = static_cast<uint32_t>(DG_SPLIT32_RX_MODE);
+
+//   DG_SPLIT32_CHUNK_ROWS:
+//     Rows per Split32 RX copy chunk (must divide kBlockM=128: 16, 32, 64, or 128).
+#ifndef DG_SPLIT32_CHUNK_ROWS
+#define DG_SPLIT32_CHUNK_ROWS 16u
+#endif
+
 inline constexpr uint64_t kDispatchTileXRFastMagic = 0x4447465751453034ULL;     // "DGFWQE04"
 inline constexpr uint64_t kDispatchTileXRCompactMagic = 0x4447465751453035ULL;  // "DGFWQE05" (128 B compact QP)
 inline constexpr uint32_t kSimtWarpSize = 32u;
@@ -721,7 +736,10 @@ enum CtrlScalarId : uint32_t {
     kCtrlRouteDoneCount = 7u,
     kCtrlBarrier5DoneCount = 8u,
     kCtrlCopyBlocksPending = 9u,
-    kNumCtrlScalars = 10u,
+    kCtrlWorkReserve = 10u,
+    kCtrlWorkProd = 11u,
+    kCtrlWorkClaim = 12u,
+    kNumCtrlScalars = 13u,
 };
 
 // -----------------------------------------------------------------------------
@@ -835,10 +853,17 @@ static_assert(sizeof(CopyTask) == 448u && kTaskSlots <= kSimtWarpSize);
 //   - 8 chunks x 16 rows per 128-row block (owner + 7 dedicated RX helpers in parallel, ~2.2 us copy)
 //   - Deterministic round-robin assignment: g_idx = b * 7 + j -> helper h = g_idx % num_helpers,
 //     slot = g_idx / num_helpers. ZERO atomics/CAS on claim, ZERO shared cacheline contention!
-inline constexpr uint32_t kSplit32ChunkRows = 16u;
-inline constexpr uint32_t kSplit32OffloadChunks = (kBlockM / kSplit32ChunkRows) - 1u;  // 7
+inline constexpr uint32_t kSplit32ChunkRows = static_cast<uint32_t>(DG_SPLIT32_CHUNK_ROWS);
+static_assert(kSplit32ChunkRows >= 16u && kSplit32ChunkRows <= kBlockM &&
+              (kBlockM % kSplit32ChunkRows) == 0u &&
+              (kSplit32ChunkRows * sizeof(uint32_t)) % kMteAlignBytes == 0u,
+              "DG_SPLIT32_CHUNK_ROWS must divide kBlockM and keep 32B MTE2 slice alignment");
+inline constexpr uint32_t kSplit32ChunksPerBlock = kBlockM / kSplit32ChunkRows;
+inline constexpr uint32_t kSplit32OffloadChunks =
+    (kSplit32ChunksPerBlock > 1u) ? (kSplit32ChunksPerBlock - 1u) : 0u;
 inline constexpr uint32_t kSplit32JobRingDepth = 32u;
 inline constexpr uint32_t kSplit32HelperRingDepth = 128u;
+inline constexpr uint32_t kSplit32GlobalWorkRingCap = kSplit32PoolSize * kSplit32HelperRingDepth;  // 4096
 inline constexpr uint64_t kSplit32DummyTicketPayload = ~uint64_t{0};
 
 struct alignas(64) Split32BlockJob {

@@ -525,56 +525,76 @@ void vf_split32_probe_arrivals(
     uint32_t sum = 0u;
     uint32_t overflow = 0u;
     bool missing = false;
+    uint32_t total = known_total;
+    uint32_t pair = 0u;
+    uint32_t pending = 0u;
+    uint32_t valid = 0u;
 
-    #pragma unroll
-    for (uint32_t group = 0u; group < 2u; ++group) {
-        const uint32_t src = lane + group * kSimtWarpSize;
-        if (src >= R) continue;
-        auto* p = state + src;
-        if (src != self && ub_final[src] == 0u) {
-            const uint64_t slot_idx = static_cast<uint64_t>(my_e) * R + src;
-            const uint64_t packed = asc_ldcg(ready_base + slot_idx * kStrideU64);
-            if (expert_ready_epoch(packed) == epoch) {
-                const uint32_t arr = expert_ready_rows(packed);
-                const bool fin = expert_ready_final(packed);
-                if (arr > cap_per_exp) {
-                    overflow = arr;
-                } else {
-                    if (arr > p->arrived) p->arrived = arr;
-                    if (fin) {
-                        p->count = arr;
-                        ub_final[src] = 1u;
-                        if (stats != nullptr) asc_stcg(stats + static_cast<uint64_t>(src) * L + my_e, arr);
+    bool skip_gm_probe = false;
+    if constexpr (kSplit32RxMode >= 1u) {
+        #pragma unroll
+        for (uint32_t group = 0u; group < 2u; ++group) {
+            const uint32_t src = lane + group * kSimtWarpSize;
+            if (src < R) available[group] = state[src].arrived - state[src].used;
+        }
+        pair = available[0] + available[1];
+        pending = asc_reduce_add(pair);
+        if (pending >= kBlockM) {
+            skip_gm_probe = true;
+            valid = kBlockM;
+        }
+    }
+
+    if (!skip_gm_probe) {
+        #pragma unroll
+        for (uint32_t group = 0u; group < 2u; ++group) {
+            const uint32_t src = lane + group * kSimtWarpSize;
+            if (src >= R) continue;
+            auto* p = state + src;
+            if (src != self && ub_final[src] == 0u) {
+                const uint64_t slot_idx = static_cast<uint64_t>(my_e) * R + src;
+                const uint64_t packed = asc_ldcg(ready_base + slot_idx * kStrideU64);
+                if (expert_ready_epoch(packed) == epoch) {
+                    const uint32_t arr = expert_ready_rows(packed);
+                    const bool fin = expert_ready_final(packed);
+                    if (arr > cap_per_exp) {
+                        overflow = arr;
+                    } else {
+                        if (arr > p->arrived) p->arrived = arr;
+                        if (fin) {
+                            p->count = arr;
+                            ub_final[src] = 1u;
+                            if (stats != nullptr) asc_stcg(stats + static_cast<uint64_t>(src) * L + my_e, arr);
+                        }
                     }
                 }
             }
-        }
-        if (ub_final[src] != 0u) {
-            sum += p->count;
-        } else {
-            missing = true;
-        }
-        available[group] = p->arrived - p->used;
-    }
-
-    uint32_t total = known_total;
-    if (known_total == kNone) {
-        const uint32_t bad = asc_ballot(overflow != 0u);
-        if (bad != 0u) {
-            if (lane == 0u) {
-                result->total = kNone;
-                result->valid = 0u;
-                result->segments = 0u;
+            if (ub_final[src] != 0u) {
+                sum += p->count;
+            } else {
+                missing = true;
             }
-            if (overflow != 0u && (bad & ((1u << lane) - 1u)) == 0u) result->overflow = overflow;
-            return;
+            available[group] = p->arrived - p->used;
         }
-        if (asc_ballot(missing) == 0u) total = asc_reduce_add(sum);
-    }
 
-    const uint32_t pair = available[0] + available[1];
-    const uint32_t pending = asc_reduce_add(pair);
-    const uint32_t valid = simt::arrival_block_rows(pending, first, total);
+        if (known_total == kNone) {
+            const uint32_t bad = asc_ballot(overflow != 0u);
+            if (bad != 0u) {
+                if (lane == 0u) {
+                    result->total = kNone;
+                    result->valid = 0u;
+                    result->segments = 0u;
+                }
+                if (overflow != 0u && (bad & ((1u << lane) - 1u)) == 0u) result->overflow = overflow;
+                return;
+            }
+            if (asc_ballot(missing) == 0u) total = asc_reduce_add(sum);
+        }
+
+        pair = available[0] + available[1];
+        pending = asc_reduce_add(pair);
+        valid = simt::arrival_block_rows(pending, first, total);
+    }
     if (lane == 0u) {
         result->overflow = 0u;
         result->total = total;
@@ -709,7 +729,7 @@ void vf_split32_emit_block_plan(
             ub_row_token[m] = token;
             ub_row_seq[m] = flat_row;
             ub_src_end[m] = (lo + 1u < nseg) ? segments[lo + 1u].dst_row : valid;
-            if (job != nullptr && m >= kSplit32ChunkRows) {
+            if (job != nullptr && (kSplit32RxMode >= 1u || m >= kSplit32ChunkRows)) {
                 asc_stcg(job->row_src + m, copy_src);
                 asc_stcg(job->row_token + m, token);
                 asc_stcg(job->row_seq + m, flat_row);
@@ -717,41 +737,43 @@ void vf_split32_emit_block_plan(
         }
     }
     asc_threadfence();
-    if (helper_rings != nullptr && total_helpers > 0u) {
-        asc_syncthreads();
-        if (ub_err[0] == 0u && m < kSplit32OffloadChunks) {
-            // Blocks [0 .. rx_only_mult * num_rx_helpers) route ONLY to dedicated RX helpers
-            // (0..num_rx_helpers-1) so TX workers never delay early blocks while still sending Doorbells.
-            // With balanced 6p+2p/6p+FM pairing, workers 8..15 finish at ~35-42 us (b~10), so default
-            // rx_only_mult=1 enables all 16 TX cores to help mid-phase & tail copy much earlier!
+    if constexpr (kSplit32RxMode == 0u) {
+        if (helper_rings != nullptr && total_helpers > 0u) {
+            asc_syncthreads();
+            if (ub_err[0] == 0u && m < kSplit32OffloadChunks) {
+                // Blocks [0 .. rx_only_mult * num_rx_helpers) route ONLY to dedicated RX helpers
+                // (0..num_rx_helpers-1) so TX workers never delay early blocks while still sending Doorbells.
+                // With balanced 6p+2p/6p+FM pairing, workers 8..15 finish at ~35-42 us (b~10), so default
+                // rx_only_mult=1 enables all 16 TX cores to help mid-phase & tail copy much earlier!
 #ifndef DG_SPLIT32_RX_ONLY_MULT
 #define DG_SPLIT32_RX_ONLY_MULT 1u
 #endif
-            constexpr uint32_t kRxOnlyMult = static_cast<uint32_t>(DG_SPLIT32_RX_ONLY_MULT);
-            const uint32_t rx_only_blocks = kRxOnlyMult * num_rx_helpers;
-            uint32_t h = 0u;
-            uint32_t seq = 0u;
-            if (b < rx_only_blocks) {
-                const uint32_t g_idx = b * kSplit32OffloadChunks + m;
-                h = g_idx % num_rx_helpers;
-                seq = g_idx / num_rx_helpers;
-            } else {
-                const uint32_t g2 = (b - rx_only_blocks) * kSplit32OffloadChunks + m;
-                h = g2 % total_helpers;
-                seq = (h < num_rx_helpers) ? (kRxOnlyMult * kSplit32OffloadChunks + g2 / total_helpers)
-                                           : (g2 / total_helpers);
+                constexpr uint32_t kRxOnlyMult = static_cast<uint32_t>(DG_SPLIT32_RX_ONLY_MULT);
+                const uint32_t rx_only_blocks = kRxOnlyMult * num_rx_helpers;
+                uint32_t h = 0u;
+                uint32_t seq = 0u;
+                if (b < rx_only_blocks) {
+                    const uint32_t g_idx = b * kSplit32OffloadChunks + m;
+                    h = g_idx % num_rx_helpers;
+                    seq = g_idx / num_rx_helpers;
+                } else {
+                    const uint32_t g2 = (b - rx_only_blocks) * kSplit32OffloadChunks + m;
+                    h = g2 % total_helpers;
+                    seq = (h < num_rx_helpers) ? (kRxOnlyMult * kSplit32OffloadChunks + g2 / total_helpers)
+                                               : (g2 / total_helpers);
+                }
+                auto* ts = helper_rings +
+                           static_cast<uint64_t>(h) * kSplit32HelperRingDepth +
+                           (seq & (kSplit32HelperRingDepth - 1u));
+                const uint64_t pay = (job != nullptr && m < offload_chunks)
+                    ? ((static_cast<uint64_t>(job_idx) << 8u) | static_cast<uint64_t>(m + 1u))
+                    : kSplit32DummyTicketPayload;
+                asc_stcg(&ts->payload, pay);
+                asc_threadfence();
+                asc_stcg(&ts->stamp, (static_cast<uint64_t>(epoch) << 32u) | static_cast<uint64_t>(seq));
             }
-            auto* ts = helper_rings +
-                       static_cast<uint64_t>(h) * kSplit32HelperRingDepth +
-                       (seq & (kSplit32HelperRingDepth - 1u));
-            const uint64_t pay = (job != nullptr && m < offload_chunks)
-                ? ((static_cast<uint64_t>(job_idx) << 8u) | static_cast<uint64_t>(m + 1u))
-                : kSplit32DummyTicketPayload;
-            asc_stcg(&ts->payload, pay);
             asc_threadfence();
-            asc_stcg(&ts->stamp, (static_cast<uint64_t>(epoch) << 32u) | static_cast<uint64_t>(seq));
         }
-        asc_threadfence();
     }
 }
 
@@ -4455,28 +4477,17 @@ struct DeviceIO {
     //   - ZERO atomics / CAS on claim, ZERO vf_claim_task SIMT VF!
     //   - 256 B total MTE2 metadata load (64 B job header + 3 x 64 B 16-row slice)!
     template <bool kEnableTrace>
-    __aicore__ bool poll_helper_ring_split32(
-        const DispatchPrivateLayout& l, DispatchTrace<kEnableTrace>& trace, uint32_t helper_id, uint32_t& my_seq
+    __aicore__ void execute_split32_chunk_copy(
+        const DispatchPrivateLayout& l, DispatchTrace<kEnableTrace>& trace,
+        uint32_t job_idx, uint32_t chunk_idx
     ) {
-        auto* helper_rings = region_ptr<Split32TicketSlot>(
-            run.workspace_base, run.regions.d_send_staging, l.split32_ticket_ring_off);
-        auto* ts = helper_rings +
-                   static_cast<uint64_t>(helper_id) * kSplit32HelperRingDepth +
-                   (my_seq & (kSplit32HelperRingDepth - 1u));
-        const uint64_t want_stamp = (static_cast<uint64_t>(run.epoch) << 32u) | static_cast<uint64_t>(my_seq);
-        if (DeviceMemOps::load64(&ts->stamp) != want_stamp) return false;
-        DeviceMemOps::barrier_ddr();
-        const uint64_t pay = DeviceMemOps::load64(&ts->payload);
-        ++my_seq;
-        if (pay == kSplit32DummyTicketPayload) return true;
-
-        const uint32_t job_idx = static_cast<uint32_t>(pay >> 8u);
-        const uint32_t chunk_idx = static_cast<uint32_t>(pay & 0xffu);
         auto* job = region_ptr<Split32BlockJob>(
             run.workspace_base, run.regions.d_send_staging, l.split32_job_ring_off) + job_idx;
 
         const uint32_t begin = chunk_idx * kSplit32ChunkRows;
         constexpr uint32_t kSliceBytes = kSplit32ChunkRows * static_cast<uint32_t>(sizeof(uint32_t));
+        static_assert(64u + 3u * kSliceBytes <= kUbRowSrcOff - kUbMetaOff,
+                      "Split32 chunk metadata slice exceeds UB meta staging area");
         auto* ub_hdr = ub_at<uint32_t>(kUbMetaOff);
         auto* ub_src = ub_at<uint32_t>(kUbMetaOff + 64u);
         auto* ub_tok = ub_at<uint32_t>(kUbMetaOff + 64u + kSliceBytes);
@@ -4500,7 +4511,7 @@ struct DeviceIO {
         const uint32_t rem = (valid > begin) ? (valid - begin) : 0u;
         const uint32_t rows = (rem < kSplit32ChunkRows) ? rem : kSplit32ChunkRows;
         if (rows > 0u) {
-            mte_copy_routed_block_payload(payload, 0u, kSplit32ChunkRows, ub_base, run, l,
+            mte_copy_routed_block_payload(payload, 0u, rows, ub_base, run, l,
                 s, rows, ub_src, ub_tok, ub_seq, nullptr, begin, /*flat_inbox_seq=*/true);
             pipe_fence<PIPE_MTE3, PIPE_S>(5u);
         }
@@ -4517,6 +4528,59 @@ struct DeviceIO {
         if constexpr (kEnableTrace) {
             trace.record(TraceEvent::kRecvHelpCopy, t_help, trace.now(), b, owner_id, rows, kTraceSideRecv);
         }
+    }
+
+    template <bool kEnableTrace>
+    __aicore__ bool poll_global_work_split32(
+        const DispatchPrivateLayout& l, DispatchTrace<kEnableTrace>& trace
+    ) {
+        const uint32_t prod = load_ctrl(l, kCtrlWorkProd);
+        uint32_t claim = load_ctrl(l, kCtrlWorkClaim);
+        if (claim >= prod) return false;
+        while (claim < prod) {
+            const uint32_t obs = asc_atomic_cas(ctrl_ptr(l, kCtrlWorkClaim), claim, claim + 1u);
+            if (obs == claim) {
+                auto* ring = region_ptr<Split32TicketSlot>(
+                    run.workspace_base, run.regions.d_send_staging, l.split32_ticket_ring_off);
+                auto* ts = ring + (claim & (kSplit32GlobalWorkRingCap - 1u));
+                const uint64_t want_stamp =
+                    (static_cast<uint64_t>(run.epoch) << 32u) | static_cast<uint64_t>(claim);
+                uint32_t sw = 0u;
+                while (DeviceMemOps::load64(&ts->stamp) != want_stamp) {
+                    if ((++sw & 15u) == 0u && stopped()) return false;
+                    backoff();
+                }
+                DeviceMemOps::barrier_ddr();
+                const uint64_t pay = DeviceMemOps::load64(&ts->payload);
+                execute_split32_chunk_copy(l, trace, static_cast<uint32_t>(pay >> 8u),
+                                           static_cast<uint32_t>(pay & 0xffu));
+                return true;
+            }
+            claim = obs;
+        }
+        return false;
+    }
+
+    template <bool kEnableTrace>
+    __aicore__ bool poll_helper_ring_split32(
+        const DispatchPrivateLayout& l, DispatchTrace<kEnableTrace>& trace, uint32_t helper_id, uint32_t& my_seq
+    ) {
+        if constexpr (kSplit32RxMode >= 1u) {
+            return poll_global_work_split32(l, trace);
+        }
+        auto* helper_rings = region_ptr<Split32TicketSlot>(
+            run.workspace_base, run.regions.d_send_staging, l.split32_ticket_ring_off);
+        auto* ts = helper_rings +
+                   static_cast<uint64_t>(helper_id) * kSplit32HelperRingDepth +
+                   (my_seq & (kSplit32HelperRingDepth - 1u));
+        const uint64_t want_stamp = (static_cast<uint64_t>(run.epoch) << 32u) | static_cast<uint64_t>(my_seq);
+        if (DeviceMemOps::load64(&ts->stamp) != want_stamp) return false;
+        DeviceMemOps::barrier_ddr();
+        const uint64_t pay = DeviceMemOps::load64(&ts->payload);
+        ++my_seq;
+        if (pay == kSplit32DummyTicketPayload) return true;
+        execute_split32_chunk_copy(l, trace, static_cast<uint32_t>(pay >> 8u),
+                                   static_cast<uint32_t>(pay & 0xffu));
         return true;
     }
 
@@ -4538,7 +4602,8 @@ struct DeviceIO {
         uint64_t wait_begin = 0ull;
         uint32_t wait_iters = 1u;
         for (;;) {
-            if (is_dedicated_helper && poll_helper_ring_split32(l, trace, helper_id, my_seq)) {
+            if ((is_dedicated_helper || kSplit32RxMode >= 1u) &&
+                poll_helper_ring_split32(l, trace, helper_id, my_seq)) {
                 ++wait_iters;
                 continue;
             }
@@ -5566,38 +5631,52 @@ struct DeviceIO {
             const uint32_t valid = res->valid;
             const uint32_t nseg = res->segments;
             if (valid == 0u) {
+                if constexpr (kSplit32RxMode >= 1u && kSplit32ChunkRows <= 32u) {
+                    const uint32_t qp = load_ctrl(l, kCtrlWorkProd);
+                    const uint32_t qc = load_ctrl(l, kCtrlWorkClaim);
+                    if (qp >= qc + 4u && poll_global_work_split32(l, trace)) continue;
+                }
                 backoff();
                 continue;
             }
 
-            // Emit BlockDesc + RowDesc -> PlanReady, fused with zero-CAS per-helper SPSC tickets!
+            // Emit BlockDesc + RowDesc -> PlanReady, fused with zero-CAS SPSC or global work-stealing!
             const uint32_t b = atomic_add_ctrl(l, kCtrlNextBlockB, 1u);
             const uint32_t s = block_slot(b, B);
             const uint32_t g = block_gen(b, B);
             uint32_t free_wait = 0u;
             while (!acquire_block_free(s, g - 1u)) {
+                if constexpr (kSplit32RxMode >= 1u) {
+                    if (poll_global_work_split32(l, trace)) continue;
+                }
                 if ((++free_wait & 15u) == 0u && stopped()) return false;
                 backoff();
             }
 
             const uint32_t num_rx_helpers = (L < kSplit32RxWorkers) ? (kSplit32RxWorkers - L) : 0u;
             const uint32_t total_helpers = num_rx_helpers + kSplit32TxWorkers;
-            const bool do_offload = (total_helpers > 0u && valid > kSplit32ChunkRows && b < (1u << 30u));
+            const bool do_offload = (kSplit32RxMode >= 1u)
+                ? true
+                : (total_helpers > 0u && valid > kSplit32ChunkRows && b < (1u << 30u));
             const uint32_t job_idx = b & (kSplit32JobRingDepth - 1u);
+            uint32_t n_chunks = 0u;
             uint32_t offload_chunks = 0u;
             __gm__ Split32BlockJob* offer_job = nullptr;
-            auto* helper_rings = (total_helpers > 0u)
+            auto* helper_rings = (kSplit32RxMode == 0u && total_helpers > 0u)
                 ? region_ptr<Split32TicketSlot>(run.workspace_base, run.regions.d_send_staging, l.split32_ticket_ring_off)
                 : nullptr;
             if (do_offload) {
                 offer_job = region_ptr<Split32BlockJob>(
                     run.workspace_base, run.regions.d_send_staging, l.split32_job_ring_off) + job_idx;
                 while (DeviceMemOps::load32(&offer_job->rem_chunks) != 0u) {
+                    if constexpr (kSplit32RxMode >= 1u) {
+                        if (poll_global_work_split32(l, trace)) continue;
+                    }
                     if (stopped()) return false;
                     backoff();
                 }
-                const uint32_t n_chunks = ceil_div_u32(valid, kSplit32ChunkRows);
-                offload_chunks = n_chunks - 1u;
+                n_chunks = ceil_div_u32(valid, kSplit32ChunkRows);
+                offload_chunks = (n_chunks > 0u) ? (n_chunks - 1u) : 0u;
                 atomic_add_ctrl(l, kCtrlCopyBlocksPending, 1u);
                 DeviceMemOps::store32(&offer_job->rem_chunks, n_chunks);
                 DeviceMemOps::barrier_ddr();
@@ -5628,6 +5707,33 @@ struct DeviceIO {
                 return false;
             }
             publish_plan_ready(s, g);
+            if constexpr (kSplit32RxMode >= 1u) {
+                // Publish ALL n_chunks (0..n_chunks-1) to the global lock-free work-stealing ring
+                // and immediately return to emit the next ready block (zero inline copy stall!).
+                const uint32_t qbase = atomic_add_ctrl(l, kCtrlWorkReserve, n_chunks);
+                auto* ring = region_ptr<Split32TicketSlot>(
+                    run.workspace_base, run.regions.d_send_staging, l.split32_ticket_ring_off);
+                for (uint32_t c = 0u; c < n_chunks; ++c) {
+                    const uint32_t seq = qbase + c;
+                    auto* ts = ring + (seq & (kSplit32GlobalWorkRingCap - 1u));
+                    DeviceMemOps::store64(&ts->payload,
+                                          (static_cast<uint64_t>(job_idx) << 8u) | static_cast<uint64_t>(c));
+                }
+                DeviceMemOps::barrier_ddr();
+                for (uint32_t c = 0u; c < n_chunks; ++c) {
+                    const uint32_t seq = qbase + c;
+                    auto* ts = ring + (seq & (kSplit32GlobalWorkRingCap - 1u));
+                    DeviceMemOps::store64(&ts->stamp,
+                                          (static_cast<uint64_t>(run.epoch) << 32u) | static_cast<uint64_t>(seq));
+                }
+                DeviceMemOps::barrier_ddr();
+                atomic_add_ctrl(l, kCtrlWorkProd, n_chunks);
+                if constexpr (kEnableTrace) {
+                    trace.end(TraceEvent::kRecvPlanEmit, t_plan, b, s, valid, kTraceSideRecv);
+                }
+                first += valid;
+                continue;
+            }
             if constexpr (kEnableTrace) {
                 trace.end(TraceEvent::kRecvPlanEmit, t_plan, b, s, valid, kTraceSideRecv);
             }
@@ -5672,8 +5778,11 @@ struct DeviceIO {
             first += valid;
         }
 
-        // Wait for all offloaded Split32 blocks to drain, then rendezvous.
+        // Wait for all offloaded Split32 blocks to drain (actively helping in RX_MODE>=1!), then rendezvous.
         while (load_ctrl(l, kCtrlCopyBlocksPending) != 0u) {
+            if constexpr (kSplit32RxMode >= 1u) {
+                if (poll_global_work_split32(l, trace)) continue;
+            }
             if (stopped()) return false;
             backoff();
         }

@@ -407,7 +407,14 @@ public:
 
         const uint32_t total_sh = (cfg.shape.num_shared_experts > 0u && cfg.shape.num_tokens > 0u)
             ? ((cfg.shape.num_tokens + kBlockM - 1u) / kBlockM) : 0u;
-        const uint32_t early_sh = (total_sh == 0u) ? 0u : (B >= total_sh ? total_sh : (B >= 2u ? B / 2u : 1u));
+        uint32_t early_sh = (total_sh == 0u) ? 0u : (B >= total_sh ? total_sh : (B >= 2u ? B / 2u : 1u));
+        // Bit 12 (4096): Routed-over-Shared demotion caps cold-start fast-shared burst to 1 AIC wave
+        // (e.g. 4 blocks = 36 tiles on 32 AICs, ~30 us) so early Routed blocks arriving at t~40-80 us
+        // immediately preempt remaining Shared blocks instead of waiting behind all 8 SharedGMM1 blocks.
+        if (((cfg.reserved & 4096u) != 0u) && ng > 1u && early_sh > 0u) {
+            const uint32_t fast_sh_wave = (A_shared != 0u) ? ((ng + A_shared - 1u) / A_shared) : 1u;
+            if (early_sh > fast_sh_wave) early_sh = fast_sh_wave;
+        }
 
         for (uint32_t s = 0u; s < early_sh; ++s) {
             blocks[s].expected_gen = 1u;
@@ -1042,12 +1049,30 @@ public:
 
         const bool fast_mask = (B <= kFastMaskSlots);
 
-        // Priority 1: Shared GMM1 (always fills Dispatch cold start); Shared GMM2 also runs at P1
-        // for single-worker (preserves unit test contract C) or when block slots are tight.
+        auto count_routed_ready_gmm1 = [&]() __aicore__ -> uint32_t {
+            if (fast_mask) {
+                return static_cast<uint32_t>(__builtin_popcountll(rt_g1_mask_[0]) +
+                                             __builtin_popcountll(rt_g1_mask_[1]));
+            }
+            uint32_t cnt = 0u;
+            for (uint32_t s = 0u; s < B; ++s) {
+                if (blocks[s].kind == static_cast<uint32_t>(BlockKind::kRouted) &&
+                    blocks[s].phase == static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1)) {
+                    ++cnt;
+                }
+            }
+            return cnt;
+        };
+
+        // Priority 1: Shared GMM1 (fills Dispatch cold start by default; demoted below Routed when
+        // cfg.reserved bit 12 = 4096 so Routed RDMA starts earlier and local Shared overlaps Combine's
+        // tail gap_g_to_c); Shared GMM2 runs at P1 only for single-worker or when block slots are tight.
         const bool more_blocks_coming = !(hdr->d_end_seen != 0u && hdr->discovered_blocks == hdr->nblocks);
         const uint32_t occupied_slots_pre =
             hdr->wait_x_count + hdr->ready_gmm1_count + hdr->ready_gmm2_count + hdr->active_jobs;
         const bool slots_tight_pre = more_blocks_coming && (B <= occupied_slots_pre + 4u);
+        const bool demote_shared = ((cfg.reserved & 4096u) != 0u) && (hdr->num_workers > 1u);
+        const bool shared_gmm1_p1 = (!demote_shared) || slots_tight_pre;
         const bool shared_gmm2_p1 = (hdr->num_workers <= 1u) || slots_tight_pre;
 
         auto try_stage_shared_gmm2 = [&](uint32_t s) __aicore__ -> bool {
@@ -1082,9 +1107,9 @@ public:
             return true;
         };
 
-        if (cfg.shape.num_shared_experts != 0u) {
+        if (cfg.shape.num_shared_experts != 0u && (shared_gmm1_p1 || shared_gmm2_p1)) {
             if (fast_mask) {
-                if (mask_any(sh_g1_mask_)) {
+                if (shared_gmm1_p1 && mask_any(sh_g1_mask_)) {
                     bool ok = true;
                     for (uint32_t w = 0u; w < 2u && ok; ++w) {
                         uint64_t rem = sh_g1_mask_[w];
@@ -1116,7 +1141,7 @@ public:
                 for (uint32_t s = 0u; s < B; ++s) {
                     auto& bt = blocks[s];
                     if (bt.kind != static_cast<uint32_t>(BlockKind::kShared)) continue;
-                    if (bt.phase == static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1)) {
+                    if (shared_gmm1_p1 && bt.phase == static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1)) {
                         if (!stage_block_job(s, 1u, A_shared, true)) break;
                     } else if (shared_gmm2_p1 && bt.phase == static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2)) {
                         if (!try_stage_shared_gmm2(s)) break;
@@ -1127,14 +1152,16 @@ public:
 
         // Priority 2/3: Routed GMM1 & Routed GMM2 under bounded UNCLAIMED admission + watermark.
         // Multi-worker smooth-feed policy (default when cfg.reserved bit 8 == 0):
-        //   - Tighter GMM1 unclaimed queue cap (3, or 2 with bit 10 = 1024) under external AIV
-        //     dispatcher eliminates 50-86 us mid-run FIFO head-of-line blocking ahead of GMM2.
+        //   - Tighter GMM1 unclaimed queue cap (3, 2 with bit 10 = 1024, or full-wave min_wave_routed = 4
+        //     with bit 13 = 8192) eliminates mid-run FIFO head-of-line blocking ahead of GMM2.
         //   - Early kickstart: first 2 Routed GMM2 blocks bypass watermark (wm=1) so Combine RDMA
         //     starts ~35 us earlier.
-        //   - Tight tail drain (<= 4 GMM1 AND no full GMM2 wave ready) eliminates 82-128 us
+        //   - Tight tail drain (<= 4 Routed GMM1 AND no full GMM2 wave ready) eliminates 82-128 us
         //     pre-tail GMM2 freeze and 15-18 block tail avalanche while hiding final SwiGLU.
         //   - Bit 8 (256): restore legacy <=8 tail drain + cap=min_wave+2 + no kickstart (A/B).
         //   - Bit 9 (512): fine-grain watermark_hi = 2 (instead of default 3).
+        //   - Bit 12 (4096): demote SharedGMM1 & SharedGMM2 below Routed (Routed-first + tail overlap).
+        //   - Bit 13 (8192): set gmm1_cap = min_wave_routed (4 on 32 AICs) to avoid cap<=3 wave starvation.
         const bool smooth_gmm2 = (hdr->num_workers > 1u) && ((cfg.reserved & 256u) == 0u);
         const uint32_t wm_hi = (smooth_gmm2 && ((cfg.reserved & 512u) != 0u)) ? 2u : kGmm2WatermarkHi;
         const uint32_t min_wave_routed = (A_routed != 0u) ? ((hdr->num_workers + A_routed - 1u) / A_routed) : 1u;
@@ -1142,14 +1169,19 @@ public:
         const uint32_t routed_cap = (kRoutedActiveCapOverride != 0u) ? kRoutedActiveCapOverride : auto_routed_cap;
         uint32_t gmm1_cap = routed_cap;
         if (smooth_gmm2 && kRoutedActiveCapOverride == 0u) {
-            const uint32_t tight_cap = ((cfg.reserved & 1024u) != 0u) ? 2u : 3u;
-            const uint32_t target_cap = external_dispatcher ? tight_cap : min_wave_routed;
-            gmm1_cap = (min_wave_routed < target_cap) ? min_wave_routed : target_cap;
+            if ((cfg.reserved & 8192u) != 0u) {
+                gmm1_cap = min_wave_routed;
+            } else {
+                const uint32_t tight_cap = ((cfg.reserved & 1024u) != 0u) ? 2u : 3u;
+                const uint32_t target_cap = external_dispatcher ? tight_cap : min_wave_routed;
+                gmm1_cap = (min_wave_routed < target_cap) ? min_wave_routed : target_cap;
+            }
         }
 
+        uint32_t rt_g1_cnt = count_routed_ready_gmm1();
         const bool any_routed_ready = fast_mask
-            ? (mask_any(rt_g1_mask_) || mask_any(rt_g2_mask_))
-            : (hdr->ready_gmm1_count != 0u || hdr->ready_gmm2_count != 0u);
+            ? (rt_g1_cnt != 0u || mask_any(rt_g2_mask_))
+            : (rt_g1_cnt != 0u || hdr->ready_gmm2_count != 0u);
 
         if (routed_queued < routed_cap && any_routed_ready) {
             auto probe_runnable_routed_gmm2 = [&]() __aicore__ -> uint32_t {
@@ -1261,44 +1293,46 @@ public:
             };
 
             auto publish_routed_gmm1_for_expert = [&](uint32_t e, uint32_t max_queued) __aicore__ {
-                if (e >= L || !is_weight_ready_for_block(0u, e)) return;
+                if (e >= L || rt_g1_cnt == 0u || !is_weight_ready_for_block(0u, e)) return;
                 if (fast_mask) {
                     if (!mask_any(rt_g1_mask_)) return;
-                    for (uint32_t w = 0u; w < 2u && routed_queued < max_queued; ++w) {
+                    for (uint32_t w = 0u; w < 2u && routed_queued < max_queued && rt_g1_cnt != 0u; ++w) {
                         uint64_t rem = rt_g1_mask_[w];
-                        while (rem != 0ull && routed_queued < max_queued) {
+                        while (rem != 0ull && routed_queued < max_queued && rt_g1_cnt != 0u) {
                             const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(rem));
                             rem &= (rem - 1ull);
                             const uint32_t s = (w << 6u) | bit;
                             if (slot_exp_[s] != e) continue;
                             if (!stage_block_job(s, 1u, A_routed, true)) return;
+                            --rt_g1_cnt;
                         }
                     }
                     return;
                 }
-                for (uint32_t s = 0u; s < B && hdr->ready_gmm1_count != 0u &&
+                for (uint32_t s = 0u; s < B && rt_g1_cnt != 0u &&
                                       routed_queued < max_queued; ++s) {
                     auto& bt = blocks[s];
                     if (bt.kind != static_cast<uint32_t>(BlockKind::kRouted)) continue;
                     if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1)) continue;
                     if (bt.expert != e) continue;
                     if (!stage_block_job(s, 1u, A_routed, true)) return;
+                    --rt_g1_cnt;
                 }
             };
 
             uint32_t runnable_gmm2 = probe_runnable_routed_gmm2();
 
-            // 2a. Multi-worker tail GMM1 drain: finish the final <= 4 GMM1 blocks (~1 AIC wave)
+            // 2a. Multi-worker tail GMM1 drain: finish the final <= 4 Routed GMM1 blocks (~1 AIC wave)
             //     ahead of sub-watermark GMM2 so final SwiGLU (~15-20 us) hides behind the final
             //     GMM2 wave without freezing a ready GMM2 wave (legacy bit 8 restores <= 8).
             const bool multi_tail_drain =
                 (hdr->num_workers > 1u && hdr->d_end_seen != 0u &&
-                 hdr->ready_gmm1_count > 0u &&
+                 rt_g1_cnt > 0u &&
                  (smooth_gmm2
-                     ? (hdr->ready_gmm1_count <= 4u && hdr->gmm2_burst_active == 0u && runnable_gmm2 < wm_hi)
-                     : (hdr->ready_gmm1_count <= 8u)));
+                     ? (rt_g1_cnt <= 4u && hdr->gmm2_burst_active == 0u && runnable_gmm2 < wm_hi)
+                     : (rt_g1_cnt <= 8u)));
             if (multi_tail_drain) {
-                for (uint32_t e = 0u; e < L && hdr->ready_gmm1_count != 0u &&
+                for (uint32_t e = 0u; e < L && rt_g1_cnt != 0u &&
                                       routed_queued < routed_cap; ++e) {
                     publish_routed_gmm1_for_expert(e, routed_cap);
                 }
@@ -1328,9 +1362,9 @@ public:
             }
 
             // 2c. Default (or after GMM2 burst drains): publish Routed GMM1 in ascending expert order.
-            if (hdr->gmm2_burst_active == 0u && hdr->ready_gmm1_count != 0u &&
+            if (hdr->gmm2_burst_active == 0u && rt_g1_cnt != 0u &&
                 routed_queued < gmm1_cap) {
-                for (uint32_t e = 0u; e < L && hdr->ready_gmm1_count != 0u &&
+                for (uint32_t e = 0u; e < L && rt_g1_cnt != 0u &&
                                       routed_queued < gmm1_cap; ++e) {
                     publish_routed_gmm1_for_expert(e, gmm1_cap);
                 }
@@ -1339,19 +1373,23 @@ public:
             // 2d. Fallback: if no more Routed GMM1 can fill gmm1_cap (waiting on Dispatch/W1 or tail),
             //     immediately publish any runnable Routed GMM2 to keep AICs 100% busy.
             if (runnable_gmm2 > 0u && routed_queued < routed_cap &&
-                (routed_queued < gmm1_cap || hdr->ready_gmm1_count == 0u)) {
+                (routed_queued < gmm1_cap || rt_g1_cnt == 0u)) {
                 publish_routed_gmm2(runnable_gmm2, 0u);
             }
         }
 
-        // Priority 4 (multi-worker): Routed-first Shared GMM2 full-wave fill-in + tail wave packing.
-        //   - During startup/mid-run: launches up to 1 full AIC wave (ceil(num_workers/O) = 4 blocks)
-        //     whenever no Routed work is queued (routed_queued == 0).
-        //   - At tail (DEnd seen && all GMM1 blocks already dispatched): immediately packs ready
-        //     SharedGMM2 blocks into underfilled Routed GMM2 waves (unclaimed_all < shared_gmm2_wave)
-        //     so all 32 AICs stay saturated and zero SharedGMM2 blocks spill out past the final Routed block.
+        // Priority 4 (multi-worker): Routed-first Shared GMM1 (when bit 12 = 4096) & Shared GMM2
+        // gap-fill + tail wave packing:
+        //   - Startup/mid-run: fills AICs only when no Routed work is queued (routed_queued == 0),
+        //     bounded under demote_shared so arriving Routed blocks preempt within ~5-10 us.
+        //   - Tail (DEnd seen && all Routed GMM1 dispatched): packs remaining SharedGMM1 BEFORE
+        //     SharedGMM2 into underfilled tail waves so Shared SwiGLU finishes before SharedGMM2
+        //     and local zero-RDMA Shared work hides Combine's 42-60 us gap_g_to_c tail.
+        const bool any_sh_g1 = fast_mask ? mask_any(sh_g1_mask_) : (hdr->ready_gmm1_count != 0u);
         const bool any_sh_g2 = fast_mask ? mask_any(sh_g2_mask_) : (hdr->ready_gmm2_count != 0u);
-        if (cfg.shape.num_shared_experts != 0u && !shared_gmm2_p1 && any_sh_g2) {
+        const bool need_p4_sh1 = (cfg.shape.num_shared_experts != 0u && !shared_gmm1_p1 && any_sh_g1);
+        const bool need_p4_sh2 = (cfg.shape.num_shared_experts != 0u && !shared_gmm2_p1 && any_sh_g2);
+        if (need_p4_sh1 || need_p4_sh2) {
             bool all_routed_gmm2_dispatched = (hdr->unknown_experts == 0u);
             if (all_routed_gmm2_dispatched) {
                 for (uint32_t e = 0u; e < L; ++e) {
@@ -1361,35 +1399,83 @@ public:
                     }
                 }
             }
-            const uint32_t shared_gmm2_wave = (O != 0u) ? ((hdr->num_workers + O - 1u) / O) : 1u;
-            const uint32_t shared_cap = all_routed_gmm2_dispatched ? B : shared_gmm2_wave;
-            const bool tail_fill_shared =
+            const bool all_routed_gmm1_done =
                 (hdr->d_end_seen != 0u && hdr->discovered_blocks == hdr->nblocks &&
-                 hdr->wait_x_count == 0u && hdr->ready_gmm1_count == 0u &&
-                 unclaimed_all < shared_gmm2_wave);
-            if (all_routed_gmm2_dispatched || tail_fill_shared ||
-                (routed_queued == 0u && unclaimed_all < shared_cap)) {
-                if (fast_mask) {
-                    bool ok = true;
-                    for (uint32_t w = 0u; w < 2u && ok &&
-                                          (all_routed_gmm2_dispatched || unclaimed_all < shared_cap); ++w) {
-                        uint64_t rem = sh_g2_mask_[w];
-                        while (rem != 0ull && (all_routed_gmm2_dispatched || unclaimed_all < shared_cap)) {
-                            const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(rem));
-                            rem &= (rem - 1ull);
-                            if (!try_stage_shared_gmm2((w << 6u) | bit)) {
-                                ok = false;
-                                break;
+                 hdr->wait_x_count == 0u && rt_g1_cnt == 0u);
+
+            if (need_p4_sh1) {
+                const uint32_t shared_gmm1_wave =
+                    (A_shared != 0u) ? ((hdr->num_workers + A_shared - 1u) / A_shared) : 1u;
+                const uint32_t sh1_gap_cap = external_dispatcher
+                    ? (shared_gmm1_wave < 2u ? shared_gmm1_wave : 2u)
+                    : shared_gmm1_wave;
+                const uint32_t sh1_cap = all_routed_gmm2_dispatched
+                    ? B
+                    : (all_routed_gmm1_done ? shared_gmm1_wave : sh1_gap_cap);
+                const bool tail_fill_sh1 = all_routed_gmm1_done && (unclaimed_all < shared_gmm1_wave);
+                if (all_routed_gmm2_dispatched || tail_fill_sh1 ||
+                    (routed_queued == 0u && unclaimed_all < sh1_cap)) {
+                    if (fast_mask) {
+                        bool ok = true;
+                        for (uint32_t w = 0u; w < 2u && ok &&
+                                              (all_routed_gmm2_dispatched || unclaimed_all < sh1_cap); ++w) {
+                            uint64_t rem = sh_g1_mask_[w];
+                            while (rem != 0ull && (all_routed_gmm2_dispatched || unclaimed_all < sh1_cap)) {
+                                const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(rem));
+                                rem &= (rem - 1ull);
+                                if (!stage_block_job((w << 6u) | bit, 1u, A_shared, true)) {
+                                    ok = false;
+                                    break;
+                                }
                             }
                         }
+                    } else {
+                        for (uint32_t s = 0u; s < B && hdr->ready_gmm1_count != 0u &&
+                                              (all_routed_gmm2_dispatched || unclaimed_all < sh1_cap); ++s) {
+                            auto& bt = blocks[s];
+                            if (bt.kind != static_cast<uint32_t>(BlockKind::kShared)) continue;
+                            if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1)) continue;
+                            if (!stage_block_job(s, 1u, A_shared, true)) break;
+                        }
                     }
-                } else {
-                    for (uint32_t s = 0u; s < B && hdr->ready_gmm2_count != 0u &&
-                                          (all_routed_gmm2_dispatched || unclaimed_all < shared_cap); ++s) {
-                        auto& bt = blocks[s];
-                        if (bt.kind != static_cast<uint32_t>(BlockKind::kShared)) continue;
-                        if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2)) continue;
-                        if (!try_stage_shared_gmm2(s)) break;
+                }
+            }
+
+            if (need_p4_sh2) {
+                const uint32_t shared_gmm2_wave =
+                    (O != 0u) ? ((hdr->num_workers + O - 1u) / O) : 1u;
+                const uint32_t sh2_gap_cap = (demote_shared && external_dispatcher)
+                    ? (shared_gmm2_wave < 2u ? shared_gmm2_wave : 2u)
+                    : shared_gmm2_wave;
+                const uint32_t shared_cap = all_routed_gmm2_dispatched
+                    ? B
+                    : (all_routed_gmm1_done ? shared_gmm2_wave : sh2_gap_cap);
+                const bool tail_fill_shared =
+                    all_routed_gmm1_done && (unclaimed_all < shared_gmm2_wave);
+                if (all_routed_gmm2_dispatched || tail_fill_shared ||
+                    (routed_queued == 0u && unclaimed_all < shared_cap)) {
+                    if (fast_mask) {
+                        bool ok = true;
+                        for (uint32_t w = 0u; w < 2u && ok &&
+                                              (all_routed_gmm2_dispatched || unclaimed_all < shared_cap); ++w) {
+                            uint64_t rem = sh_g2_mask_[w];
+                            while (rem != 0ull && (all_routed_gmm2_dispatched || unclaimed_all < shared_cap)) {
+                                const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(rem));
+                                rem &= (rem - 1ull);
+                                if (!try_stage_shared_gmm2((w << 6u) | bit)) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        for (uint32_t s = 0u; s < B && hdr->ready_gmm2_count != 0u &&
+                                              (all_routed_gmm2_dispatched || unclaimed_all < shared_cap); ++s) {
+                            auto& bt = blocks[s];
+                            if (bt.kind != static_cast<uint32_t>(BlockKind::kShared)) continue;
+                            if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2)) continue;
+                            if (!try_stage_shared_gmm2(s)) break;
+                        }
                     }
                 }
             }

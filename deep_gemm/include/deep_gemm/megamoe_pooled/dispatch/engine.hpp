@@ -108,14 +108,23 @@ public:
                                                            : kDefaultTraceLaneCapacity)
                 : 0u;
 
-        layout_ = compute_private_layout(
-            run_.shape, compact_rid_,
-            io_.src_slot_cap_override(),
-            io_.recv_slot_cap_override(),
-            io_.send_staging_rows_override(),
-            io_.payload_batch_rows(),
-            in_ws_trace_cap,
-            pool_size_);
+        bool layout_loaded = false;
+        if constexpr (requires(IO& io, DispatchPrivateLayout& out) {
+                          io.try_load_host_layout(out, compact_rid_, in_ws_trace_cap);
+                      }) {
+            layout_loaded = io_.try_load_host_layout(layout_, compact_rid_, in_ws_trace_cap);
+        }
+        if (!layout_loaded) {
+            layout_ = compute_private_layout(
+                run_.shape, compact_rid_,
+                io_.src_slot_cap_override(),
+                io_.recv_slot_cap_override(),
+                io_.send_staging_rows_override(),
+                io_.payload_batch_rows(),
+                in_ws_trace_cap,
+                pool_size_,
+                is_split32_16tx16rx(run_));
+        }
         if (!layout_.ok ||
             run_.regions.d_send_staging.bytes < layout_.send_staging_total_bytes ||
             run_.regions.d_recv_inbox.bytes < layout_.recv_inbox_total_bytes) {
@@ -137,20 +146,32 @@ public:
             trace_.open(tbuf, local_id_, tcap, run_.epoch, run_.shape.rank, pool_size_);
         }
 
-        const uint32_t total_shared_blocks =
-            (run_.shape.num_shared_experts > 0u && run_.shape.num_tokens > 0u)
-                ? ceil_div_u32(run_.shape.num_tokens, kBlockM)
-                : 0u;
-        const uint32_t early_shared_cap = compute_early_shared_cap(total_shared_blocks);
-
-        // Fast-start (MM-012): Emit zero-copy shared blocks immediately at kernel entry
-        // before peer-table loading and route scanning so 32 AICs wake up at t ~ 2 us.
-        if (early_shared_cap > 0u) {
-            if (!stage1b_emit_early_shared(early_shared_cap)) {
+        // Dedicated 32-core 16 TX + 16 RX (16+8+7 split-domain URMA, count-in-Ready) fast path.
+        // Shared expert blocks (when F > 0) are delegated to Pool S via kFlagSwigluEmitEarlyShared.
+        if (is_split32_16tx16rx(run_)) {
+            if constexpr (requires(IO& io, ErrorCode& ec, ObjectKind& ok, uint32_t& id, uint32_t& exp, uint32_t& obs) {
+                              io.template run_split32_16tx16rx<kEnableTrace>(layout_, trace_, ec, ok, id, exp, obs);
+                          }) {
+                ErrorCode err_code = ErrorCode::kOk;
+                ObjectKind err_kind = ObjectKind::kNone;
+                uint32_t err_obj_id = 0u, err_expected = 0u, err_observed = 0u;
+                if (!io_.template run_split32_16tx16rx<kEnableTrace>(
+                        layout_, trace_, err_code, err_kind, err_obj_id, err_expected, err_observed)) {
+                    if (err_code != ErrorCode::kOk && !io_.stopped()) {
+                        fail(err_code, err_kind, err_obj_id, err_expected, err_observed);
+                    }
+                    handle_abort_and_exit();
+                    return;
+                }
+                trace_.close();
+                return;
+            } else {
+                fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kNone, local_id_, 1u, 0u);
                 handle_abort_and_exit();
                 return;
             }
         }
+
         if constexpr (requires(IO& io) { io.init_peer_table(); }) {
             io_.init_peer_table();
         }
@@ -178,7 +199,7 @@ public:
         // pool_barrier(1u) is completely eliminated!
         {
             const uint64_t t0 = trace_.now();
-            stage0_reset_private(use_fused, total_shared_blocks, early_shared_cap);
+            stage0_reset_private(use_fused);
             if constexpr (kEnableTrace) {
                 trace_.end(TraceEvent::kStage0Reset, t0, 0u, run_.shape.num_experts, 0u, kTraceSideLifecycle);
             }
@@ -276,7 +297,7 @@ public:
             }
         }
         if (arrivals_) {
-            init_arrivals(total_shared_blocks, use_fused);
+            init_arrivals(use_fused);
         } else {
             if (!stage2b_wait_counts_and_publish_plans() || !pool_barrier(3u)) {
                 handle_abort_and_exit();
@@ -286,14 +307,14 @@ public:
             if constexpr (HasSimtEmit<IO>::value) io_.cache_stage3_tables_ub(layout_);
         }
 
-        // Stage 3: Non-blocking cooperative Send / Recv-Emit / Remaining-Shared loop.
-        if (!stage3_cooperative_loop(total_shared_blocks, total_routed_blocks, fast_send, fast_send_ready)) {
+        // Stage 3: Non-blocking cooperative Send / Recv-Emit loop (routed blocks only).
+        if (!stage3_cooperative_loop(total_routed_blocks, fast_send, fast_send_ready)) {
             handle_abort_and_exit();
             return;
         }
 
         // Stage 4: Drain all outgoing send queues, finalize nblocks & publish DEnd.
-        if (!stage4_drain_and_finish(total_shared_blocks, total_routed_blocks)) {
+        if (!stage4_drain_and_finish(total_routed_blocks)) {
             handle_abort_and_exit();
             return;
         }
@@ -304,7 +325,6 @@ public:
 private:
     struct PendingBlock {
         bool active = false;
-        bool is_shared = false;
         bool plan_published = false;
         uint32_t b = 0u;
         uint32_t s = 0u;
@@ -339,16 +359,6 @@ private:
 
         SendTraceState<kEnableTrace> ts{};
     };
-
-    __aicore__ uint32_t compute_early_shared_cap(uint32_t total_shared_blocks) const {
-        if (total_shared_blocks == 0u) return 0u;
-        const uint32_t B = run_.shape.num_block_slots;
-        if (B >= total_shared_blocks) {
-            return total_shared_blocks;
-        }
-        const uint32_t half = B / 2u;
-        return half > 0u ? half : 1u;
-    }
 
     __aicore__ void fail(
         ErrorCode code, ObjectKind obj_kind, uint32_t obj_id, uint32_t expected, uint32_t observed
@@ -469,9 +479,7 @@ private:
     // Stage 0: Reset per-epoch private state
     // -------------------------------------------------------------------------
 
-    __aicore__ void stage0_reset_private(
-        bool skip_src_counts, uint32_t total_shared_blocks, uint32_t early_shared_cap
-    ) {
+    __aicore__ void stage0_reset_private(bool skip_src_counts) {
         io_.clear_worker_error(layout_, local_id_);
 
         if (!skip_src_counts) {
@@ -484,12 +492,18 @@ private:
         }
 
         if (local_id_ == 0u) {
+            const uint32_t early_shared =
+                ((run_.flags & kFlagSwigluEmitEarlyShared) != 0u &&
+                 run_.pool_map.pool_size[static_cast<uint32_t>(PoolId::kS)] > 0u)
+                    ? compute_early_shared_blocks(
+                          run_.shape.num_shared_experts, run_.shape.num_tokens, run_.shape.num_block_slots)
+                    : 0u;
             for (uint32_t c = 0u; c < kNumCtrlScalars; ++c) {
                 io_.store_ctrl(layout_, static_cast<CtrlScalarId>(c), 0u);
             }
-            io_.store_ctrl(layout_, kCtrlNextBlockB, early_shared_cap);
-            io_.store_ctrl(layout_, kCtrlTotalSharedBlocks, total_shared_blocks);
-            io_.store_ctrl(layout_, kCtrlSharedCursor, early_shared_cap);
+            if (early_shared > 0u) {
+                io_.store_ctrl(layout_, kCtrlNextBlockB, early_shared);
+            }
         }
     }
 
@@ -582,77 +596,6 @@ private:
                            valid_routes, kTraceSideMeta);
             }
         }
-    }
-
-    // -------------------------------------------------------------------------
-    // Stage 1b: Early zero-copy shared block emission (MM-012)
-    // -------------------------------------------------------------------------
-
-    __aicore__ bool emit_shared_block_blocking_free(uint32_t shared_idx, uint32_t b) {
-        const uint32_t B = run_.shape.num_block_slots;
-        const uint32_t s = block_slot(b, B);
-        const uint32_t g = block_gen(b, B);
-        const uint32_t first = shared_idx * kBlockM;
-        const uint32_t rem = run_.shape.num_tokens - first;
-        const uint32_t valid = rem < kBlockM ? rem : kBlockM;
-
-        uint64_t wait_begin = 0ull;
-        uint32_t wait_iters = 0u;
-        while (!io_.acquire_block_free(s, g - 1u)) {
-            if (io_.stopped()) return false;
-            if constexpr (kEnableTrace) {
-                if (wait_begin == 0ull) wait_begin = trace_.now();
-                ++wait_iters;
-            }
-            io_.backoff();
-        }
-        if constexpr (kEnableTrace) {
-            if (wait_begin != 0ull) {
-                trace_.end(TraceEvent::kRecvFreeWait, wait_begin, b, s, wait_iters, kTraceSideRecv);
-            }
-        }
-        emit_shared_block_payload(b, s, g, first, valid);
-        return true;
-    }
-
-    __aicore__ void emit_shared_block_payload(
-        uint32_t b, uint32_t s, uint32_t g, uint32_t first, uint32_t valid
-    ) {
-        const uint64_t t0 = trace_.now();
-        if constexpr (HasSimtEmit<IO>::value) {
-            io_.emit_shared_block_plan_ub(s, b, first, valid, run_.epoch);
-        } else {
-            BlockDesc desc{};
-            desc.epoch = run_.epoch;
-            desc.b = b;
-            desc.kind = static_cast<uint32_t>(BlockKind::kShared);
-            desc.expert = kNone;
-            desc.first = first;
-            desc.valid = valid;
-
-            RowDesc rows[kBlockM];
-            for (uint32_t m = 0u; m < valid; ++m) {
-                rows[m].src_rank = run_.shape.rank;
-                rows[m].token = first + m;
-                rows[m].topk_pos = kNone;
-                rows[m].return_id = kNone;
-                rows[m].alpha = 1.0f;
-            }
-            io_.write_block_and_rows(s, desc, rows, valid);
-        }
-        io_.publish_plan_ready(s, g);
-        // MM-012: Shared blocks skip X1/SF1 copy completely and publish XReady directly.
-        io_.publish_x_ready(s, g);
-        if constexpr (kEnableTrace) {
-            trace_.end(TraceEvent::kSharedBlockEmit, t0, b, s, valid, kTraceSideShared);
-        }
-    }
-
-    __aicore__ bool stage1b_emit_early_shared(uint32_t early_shared_cap) {
-        for (uint32_t s_idx = local_id_; s_idx < early_shared_cap; s_idx += pool_size_) {
-            if (!emit_shared_block_blocking_free(s_idx, s_idx)) return false;
-        }
-        return true;
     }
 
     // -------------------------------------------------------------------------
@@ -1088,9 +1031,9 @@ private:
     // One owner per expert. With tight/recycled slots, serialize into kWeightPoolSlots
     // chains and admit the next expert only after its predecessor's last block.
     // With generous B (MM-007 Scheme 7A), let all L <= kMaxParallelOwners experts run in parallel.
-    __aicore__ void init_arrivals(uint32_t shared, bool fused) {
+    __aicore__ void init_arrivals(bool fused) {
         const uint32_t L = run_.shape.local_experts();
-        chain_ = (run_.shape.num_block_slots < shared + 2u * L) ||
+        chain_ = (run_.shape.num_block_slots < 2u * L) ||
                  (pool_size_ < kWeightPoolSlots) ||
                  (L > kMaxParallelOwners) ||
                  (L > pool_size_ * kWeightPoolSlots);
@@ -1099,7 +1042,6 @@ private:
         const uint32_t rel = local_id_ >= owner_base ? (local_id_ - owner_base) : (local_id_ + pool_size_ - owner_base);
         for (uint32_t e = rel; e < limit; e += pool_size_) active_experts_ |= 1u << e;
         ctrl_ready_ = !fused || local_id_ == 0u;
-        shared_done_ = shared == compute_early_shared_cap(shared);
     }
 
     __aicore__ bool claim_arrival(PendingBlock& pb) {
@@ -1146,7 +1088,6 @@ private:
         }
         if (!hit.valid) return false;
         pb.active = true;
-        pb.is_shared = false;
         pb.plan_published = false;
         if constexpr (requires(IO& io) { io.claim_arrival_block(layout_); })
             pb.b = io_.claim_arrival_block(layout_);
@@ -1190,8 +1131,7 @@ private:
     }
 
     __aicore__ bool claim_next_emit_task(
-        PendingBlock& pb, uint32_t total_shared_blocks, uint32_t total_routed_blocks,
-        bool& prefer_shared, bool& no_more_emit_work
+        PendingBlock& pb, uint32_t total_routed_blocks, bool& no_more_emit_work
     ) {
         const uint32_t B = run_.shape.num_block_slots;
         // Fused workers can reach here before worker 0 resets the shared counters.
@@ -1201,105 +1141,49 @@ private:
             io_.barrier_ddr();
             ctrl_ready_ = true;
         }
-        for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
-            const bool try_shared = (attempt == 0u) ? prefer_shared : !prefer_shared;
-            if (try_shared) {
-                if (shared_done_) continue;
-                if (io_.load_ctrl(layout_, kCtrlSharedCursor) < total_shared_blocks) {
-                    const uint32_t s_idx = io_.atomic_add_ctrl(layout_, kCtrlSharedCursor, 1u);
-                    if (s_idx < total_shared_blocks) {
-                        const uint32_t b = io_.atomic_add_ctrl(layout_, kCtrlNextBlockB, 1u);
-                        const uint32_t first = s_idx * kBlockM;
-                        const uint32_t rem = run_.shape.num_tokens - first;
-                        pb.active = true;
-                        pb.is_shared = true;
-                        pb.plan_published = false;
-                        pb.b = b;
-                        pb.s = block_slot(b, B);
-                        pb.g = block_gen(b, B);
-                        pb.expert = kNone;
-                        pb.first = first;
-                        pb.valid = rem < kBlockM ? rem : kBlockM;
-                        pb.remote_rows = 0u;
-                        if constexpr (kEnableTrace) {
-                            pb.ts = PendingTraceState<true>{};
-                            pb.ts.block_begin = trace_.now();
-                        }
-                        prefer_shared = false;
-                        return true;
-                    }
+        if constexpr (requires(IO& io) { io.enable_arrival_blocks(); }) {
+            if (arrivals_) {
+                if (active_experts_ && claim_arrival(pb)) {
+                    return true;
                 }
-                shared_done_ = true;
-            } else {
-                if constexpr (requires(IO& io) { io.enable_arrival_blocks(); }) {
-                    if (arrivals_) {
-                        if (active_experts_ && claim_arrival(pb)) {
-                            prefer_shared = true;
-                            return true;
-                        }
-                        if (has_local_error_) return false;
-                        continue;
-                    }
-                }
-                if (io_.load_ctrl(layout_, kCtrlRoutedCursor) < total_routed_blocks) {
-                    const uint32_t r_idx = io_.atomic_add_ctrl(layout_, kCtrlRoutedCursor, 1u);
-                    if (r_idx < total_routed_blocks) {
-                        uint32_t e_local = 0u, first = 0u, valid = 0u;
-                        if (!locate_routed_task(r_idx, e_local, first, valid)) {
-                            fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock,
-                                 r_idx, total_routed_blocks, r_idx);
-                            return false;
-                        }
-                        const uint32_t b = io_.atomic_add_ctrl(layout_, kCtrlNextBlockB, 1u);
-                        pb.active = true;
-                        pb.is_shared = false;
-                        pb.ready_row = 0u;
-                        pb.plan_published = false;
-                        pb.b = b;
-                        pb.s = block_slot(b, B);
-                        pb.g = block_gen(b, B);
-                        pb.expert = e_local;
-                        pb.first = first;
-                        pb.valid = valid;
-                        pb.remote_rows = 0u;
-                        if constexpr (kEnableTrace) {
-                            pb.ts = PendingTraceState<true>{};
-                            pb.ts.block_begin = trace_.now();
-                        }
-                        prefer_shared = true;
-                        return true;
-                    }
-                }
+                if (has_local_error_) return false;
+                no_more_emit_work = !active_experts_;
+                return false;
             }
         }
-        no_more_emit_work = !active_experts_;
+        if (io_.load_ctrl(layout_, kCtrlRoutedCursor) < total_routed_blocks) {
+            const uint32_t r_idx = io_.atomic_add_ctrl(layout_, kCtrlRoutedCursor, 1u);
+            if (r_idx < total_routed_blocks) {
+                uint32_t e_local = 0u, first = 0u, valid = 0u;
+                if (!locate_routed_task(r_idx, e_local, first, valid)) {
+                    fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock,
+                         r_idx, total_routed_blocks, r_idx);
+                    return false;
+                }
+                const uint32_t b = io_.atomic_add_ctrl(layout_, kCtrlNextBlockB, 1u);
+                pb.active = true;
+                pb.ready_row = 0u;
+                pb.plan_published = false;
+                pb.b = b;
+                pb.s = block_slot(b, B);
+                pb.g = block_gen(b, B);
+                pb.expert = e_local;
+                pb.first = first;
+                pb.valid = valid;
+                pb.remote_rows = 0u;
+                if constexpr (kEnableTrace) {
+                    pb.ts = PendingTraceState<true>{};
+                    pb.ts.block_begin = trace_.now();
+                }
+                return true;
+            }
+        }
+        no_more_emit_work = true;
         return false;
     }
 
     __aicore__ bool step_emit_nonblocking(PendingBlock& pb, bool interleave = false) {
         if (!pb.active) return false;
-
-        // Shared block: non-blocking Free check -> Block/Row -> PlanReady -> XReady (zero-copy).
-        if (pb.is_shared) {
-            if (!io_.acquire_block_free(pb.s, pb.g - 1u)) {
-                if constexpr (kEnableTrace) {
-                    if (pb.ts.free_wait_begin == 0ull) pb.ts.free_wait_begin = trace_.now();
-                    ++pb.ts.free_wait_iters;
-                }
-                return false;
-            }
-            if constexpr (kEnableTrace) {
-                if (pb.ts.free_wait_begin != 0ull) {
-                    trace_.end(TraceEvent::kRecvFreeWait, pb.ts.free_wait_begin, pb.b, pb.s,
-                               pb.ts.free_wait_iters, kTraceSideRecv);
-                    pb.ts.free_wait_begin = 0ull;
-                    pb.ts.free_wait_iters = 0u;
-                }
-            }
-            emit_shared_block_payload(pb.b, pb.s, pb.g, pb.first, pb.valid);
-            pb.active = false;
-            return true;
-        }
 
         // Routed block Phase A: wait for Free[s]==g-1, decode metadata, emit Block/Row & PlanReady.
         if (!pb.plan_published) {
@@ -1540,12 +1424,11 @@ private:
     }
 
     __aicore__ bool stage3_cooperative_loop(
-        uint32_t total_shared_blocks, uint32_t total_routed_blocks,
+        uint32_t total_routed_blocks,
         typename FastSendStateOf<IO>::Type& fast_send, bool fast_send_ready
     ) {
         SendCursor send_cursor{};
         PendingBlock pending;
-        bool prefer_shared = false;  // Prioritize routed after Stage 1b early shared
         bool no_more_emit_work = false;
         uint32_t stop_check_tick = 1u;
 
@@ -1611,8 +1494,7 @@ private:
 
                 // 3. Claim / advance local emit task non-blockingly.
                 if (!pending.active && !no_more_emit_work) {
-                    if (claim_next_emit_task(pending, total_shared_blocks, total_routed_blocks,
-                                             prefer_shared, no_more_emit_work)) {
+                    if (claim_next_emit_task(pending, total_routed_blocks, no_more_emit_work)) {
                         progressed = true;
                     }
                     if (has_local_error_) return false;
@@ -1665,8 +1547,7 @@ private:
 
             // 3. Claim / advance local emit task non-blockingly.
             if (!pending.active && !no_more_emit_work) {
-                if (claim_next_emit_task(pending, total_shared_blocks, total_routed_blocks,
-                                         prefer_shared, no_more_emit_work)) {
+                if (claim_next_emit_task(pending, total_routed_blocks, no_more_emit_work)) {
                     progressed = true;
                 }
                 if (has_local_error_) return false;
@@ -1687,7 +1568,7 @@ private:
     // Stage 4: Drain outgoing send queues, publish nblocks & DEnd
     // -------------------------------------------------------------------------
 
-    __aicore__ bool stage4_drain_and_finish(uint32_t total_shared_blocks, uint32_t total_routed_blocks) {
+    __aicore__ bool stage4_drain_and_finish(uint32_t total_routed_blocks) {
         {
             uint64_t drain_begin = 0ull;
             uint32_t drain_iters = 1u;
@@ -1727,8 +1608,14 @@ private:
 
         if (local_id_ == 0u) {
             const uint64_t t0 = trace_.now();
+            const uint32_t early_shared =
+                ((run_.flags & kFlagSwigluEmitEarlyShared) != 0u &&
+                 run_.pool_map.pool_size[static_cast<uint32_t>(PoolId::kS)] > 0u)
+                    ? compute_early_shared_blocks(
+                          run_.shape.num_shared_experts, run_.shape.num_tokens, run_.shape.num_block_slots)
+                    : 0u;
             const uint32_t total_blocks = arrivals_ ? io_.load_ctrl(layout_, kCtrlNextBlockB)
-                                                    : total_routed_blocks + total_shared_blocks;
+                                                    : (early_shared + total_routed_blocks);
             io_.publish_nblocks_and_d_end(total_blocks, run_.epoch);
             if constexpr (kEnableTrace) {
                 trace_.end(TraceEvent::kDEndPublish, t0, total_blocks, run_.epoch, 0u, kTraceSideLifecycle);
@@ -1753,7 +1640,7 @@ private:
     IO& io_;
     bool compact_rid_ = false;
     bool has_local_error_ = false;
-    bool arrivals_ = false, chain_ = false, ctrl_ready_ = true, shared_done_ = false;
+    bool arrivals_ = false, chain_ = false, ctrl_ready_ = true;
     uint32_t active_experts_ = 0u, visited_ = 0u, initialized_ = 0u;
     PendingTraceState<kEnableTrace> arrival_wait_[kEnableTrace ? kFastWqeMaxLocalExperts : 1u]{};
     uint32_t cached_local_experts_ = 0u;

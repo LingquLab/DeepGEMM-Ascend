@@ -60,10 +60,10 @@ struct Engine {
     bool finish_started = false, final_notifies = false, final_reduces = false, final_ready = false;
 
     __aicore__ Engine(IO& adapter, uint32_t local_id, uint32_t pool_size)
-        : io(adapter), id(local_id), workers(pool_size), g(groups(pool_size)),
-          p(private_layout(io.run.shape.num_block_slots, pool_size, io.run.shape.num_ranks)),
-          reduce_id(reduce_slot(local_id, pool_size)), reduce_count(reduce_workers(pool_size)),
-          tokens(reduce_range(local_id, pool_size, io.run.shape.num_tokens)),
+        : io(adapter), id(local_id), workers(pool_size), g(groups(pool_size, io.run.flags)),
+          p(private_layout(io.run.shape.num_block_slots, pool_size, io.run.shape.num_ranks, io.run.flags)),
+          reduce_id(reduce_slot(local_id, pool_size, io.run.flags)), reduce_count(reduce_workers(pool_size)),
+          tokens(reduce_range(local_id, pool_size, io.run.shape.num_tokens, io.run.flags)),
           next_token(tokens.begin), next_peer(local_id),
           reduced(reduce_id == kNone),
           notify_local_pass(local_id >= io.run.shape.num_ranks) {}

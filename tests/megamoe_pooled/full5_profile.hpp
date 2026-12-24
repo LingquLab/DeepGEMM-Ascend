@@ -129,6 +129,8 @@ struct RankProfileSummary {
     uint32_t g_overflow_workers;
 
     // Pool S (SwiGLU)
+    double s_first_shared_x_us;
+    double s_shared_emit_mean_us;
     double s_first_slice_us;
     double s_last_slice_us;
     double s_active_mean_us;

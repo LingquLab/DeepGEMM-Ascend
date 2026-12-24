@@ -55,31 +55,53 @@ inline constexpr uint64_t kWaitCycles = 60000000000ull;
 struct Groups {
     uint32_t send, reduce;
 };
-__aicore__ inline Groups groups(uint32_t n) {
+__aicore__ inline bool is_fused_dc32(uint32_t flags) {
+    return (flags & kFlagFusedDispatchCombine32) != 0u;
+}
+__aicore__ inline bool is_fused_dc32(const RunConfig& run) {
+    return is_fused_dc32(run.flags);
+}
+__aicore__ inline uint32_t effective_pool_size(const RunConfig& run) {
+    if (is_fused_dc32(run)) {
+        return run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kD)];
+    }
+    return run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
+}
+__aicore__ inline Groups groups(uint32_t n, uint32_t flags = 0u) {
     if (!n || n > kMaxAIVCores) return {};
     if (n == 1u) return {1u, 1u};
+    if (is_fused_dc32(flags) && n == kFusedDispatchCombinePoolSize) {
+        return {kFusedCombineSendWorkers, kFusedCombineReduceWorkers};
+    }
     const uint32_t s = DEEP_GEMM_COMBINE_SEND_WORKERS != 0 ?
         DEEP_GEMM_COMBINE_SEND_WORKERS : (n > 16u ? 8u : n / 2u);
     return s > 0u && s < n ? Groups{s, n - s} : Groups{};
 }
 
 // Dynamic cross-pool Combine Reduce helper sizing for 5-pool execution:
-// when Pool C already has >=16 native AIVs (Send fixed at 8, 9 QPs) and
-// Pool W is present, idle Pool W AIVs join after S_end as dedicated Reduce
-// helpers [nc, nc + nw) (32C sweet spot: 8 Send + 24 Reduce, zero G_end
-// impact; 48C with Pool S regressed EP64 slowest P50 +1.87 us and EP32
-// 48-AIV +1.20 us due to L2/HBM contention and 48-slot tail skew).
-__aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw) {
+// - In fused 32-core Dispatch+Combine mode (kFlagFusedDispatchCombine32), all 32
+//   last AIV cores transition from Dispatch (16 TX + 16 RX) into Combine
+//   (16 Send + 16 Reduce), so Pool W is never borrowed.
+// - In legacy 16D+16C mode, idle Pool W AIVs join after S_end as dedicated Reduce
+//   helpers [nc, nc + nw).
+__aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw, uint32_t flags = 0u) {
+    if (is_fused_dc32(flags)) {
+        return kFusedDispatchCombinePoolSize;
+    }
     if (nc >= 16u && nw >= 1u && nc + nw <= kMaxAIVCores &&
-        groups(nc + nw).send == groups(nc).send) {
+        groups(nc + nw, flags).send == groups(nc, flags).send) {
         return nc + nw;
     }
     return nc;
 }
 __aicore__ inline uint32_t full5_combine_total_workers(const RunConfig& run) {
+    if (is_fused_dc32(run)) {
+        return effective_pool_size(run);
+    }
     return full5_combine_total_workers(
         run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)],
-        run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)]);
+        run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)],
+        run.flags);
 }
 
 struct ReduceRange {
@@ -102,17 +124,17 @@ struct ReduceRange {
 // and batch UB metadata prefetch.
 inline constexpr uint32_t kDedicatedReduceHeadStartTokens = 4u;
 __aicore__ inline uint32_t reduce_workers(uint32_t n) { return n <= 1u ? 1u : n - 1u; }
-__aicore__ inline uint32_t reduce_slot(uint32_t id, uint32_t n) {
+__aicore__ inline uint32_t reduce_slot(uint32_t id, uint32_t n, uint32_t flags = 0u) {
     if (n <= 1u) return 0u;
     if (id == 0u) return kNone;
-    const auto g = groups(n);
+    const auto g = groups(n, flags);
     return id >= g.send ? id - g.send : g.reduce + (id - 1u);
 }
-__aicore__ inline ReduceRange reduce_range(uint32_t id, uint32_t n, uint32_t num_tokens) {
+__aicore__ inline ReduceRange reduce_range(uint32_t id, uint32_t n, uint32_t num_tokens, uint32_t flags = 0u) {
     if (!num_tokens) return {0u, 0u, 1u};
     if (n <= 1u) return {0u, num_tokens, 1u};
     if (id == 0u) return {num_tokens, num_tokens, 1u};
-    const auto g = groups(n);
+    const auto g = groups(n, flags);
     if (!g.send || !g.reduce) return {num_tokens, num_tokens, 1u};
     const uint32_t collab = g.send - 1u;
     uint32_t split = num_tokens;
@@ -155,11 +177,12 @@ __aicore__ inline ReduceRange reduce_range(uint32_t id, uint32_t n, uint32_t num
 //     [split, num_tokens) (~17-18 tokens/core on BS=1024) so both groups finish
 //     together around G_end + ~45 us.
 __aicore__ inline ReduceRange sentinel_reduce_range(uint32_t id, uint32_t n, uint32_t num_tokens,
-                                                    bool collab_shared_5pool = false) {
+                                                    bool collab_shared_5pool = false,
+                                                    uint32_t flags = 0u) {
     if (!num_tokens) return {0u, 0u, 1u};
     if (n <= 1u) return {0u, num_tokens, 1u};
     if (id == 0u) return {num_tokens, num_tokens, 1u};
-    const auto g = groups(n);
+    const auto g = groups(n, flags);
     if (!g.send || !g.reduce) return {num_tokens, num_tokens, 1u};
     if (g.reduce >= 16u) {
         uint32_t split = num_tokens;
@@ -184,7 +207,7 @@ __aicore__ inline ReduceRange sentinel_reduce_range(uint32_t id, uint32_t n, uin
         const uint32_t begin = split + c_id * q + (c_id < r ? c_id : r);
         return {begin, begin + q + (c_id < r ? 1u : 0u), 1u};
     }
-    const uint32_t slot = reduce_slot(id, n);
+    const uint32_t slot = reduce_slot(id, n, flags);
     const uint32_t total = reduce_workers(n);
     return slot < num_tokens ? ReduceRange{slot, num_tokens, total}
                              : ReduceRange{num_tokens, num_tokens, 1u};
@@ -221,8 +244,10 @@ struct PrivateLayout {
         return uint64_t{s} * g.send + i;
     }
 };
-__aicore__ inline PrivateLayout private_layout(uint32_t slots, uint32_t workers, uint32_t ranks) {
-    const auto g = groups(workers);
+__aicore__ inline PrivateLayout private_layout(
+    uint32_t slots, uint32_t workers, uint32_t ranks, uint32_t flags = 0u
+) {
+    const auto g = groups(workers, flags);
     PrivateLayout p{};
     p.data_done = uint64_t{slots} * g.send;
     p.notify_done = p.data_done + g.send;
@@ -359,9 +384,9 @@ struct PeerTable {
     }
 };
 __aicore__ inline PeerTable peer_table(const RunConfig& run) {
-    const uint32_t n = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
+    const uint32_t n = effective_pool_size(run);
     if (n <= 1u || !send_ub_plan(run.shape.hidden, run.shape.num_ranks).peers) return {};
-    return {groups(n).send, run.shape.num_ranks};
+    return {groups(n, run.flags).send, run.shape.num_ranks};
 }
 
 __aicore__ inline UBPlan ub_plan(const ShapeConfig& s, bool fp32, bool rms,
@@ -400,12 +425,14 @@ __aicore__ inline bool sentinel_reduce_eligible(const RunConfig& run, uint32_t w
         ub_plan(run.shape, false, false).q == run.shape.hidden;
 }
 
-__aicore__ inline PoolPrivateSizes private_sizes(const ShapeConfig& s, uint32_t workers) {
+__aicore__ inline PoolPrivateSizes private_sizes(
+    const ShapeConfig& s, uint32_t workers, uint32_t flags = 0u
+) {
     PoolPrivateSizes p{};
-    p.c_private_progress_bytes = private_layout(s.num_block_slots, workers, s.num_ranks).bytes;
+    p.c_private_progress_bytes = private_layout(s.num_block_slots, workers, s.num_ranks, flags).bytes;
     p.c_return_ctrl_bytes = uint64_t{s.num_ranks} * kSignalStrideBytes;
     // Immutable registered epoch words for Ready and PeerAbort, not Z staging.
-    p.c_send_staging_bytes = uint64_t{groups(workers).send} * kSignalStrideBytes;
+    p.c_send_staging_bytes = uint64_t{groups(workers, flags).send} * kSignalStrideBytes;
     return p;
 }
 
@@ -484,9 +511,10 @@ inline bool same_queue(const CommChannelDesc& a, const CommChannelDesc& b) {
 // entry copies it to GM and announces writable. Never dereference a device
 // allocation from Host. Device-only launchers perform the equivalent ACL reset.
 inline void initialize_host_workspace(const RunConfig& run, void* host_workspace) {
-    const uint32_t n = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
-    const auto p = private_sizes(run.shape, n);
-    if (!host_workspace || !n || !groups(n).send || !groups(n).reduce || !p.c_private_progress_bytes ||
+    const uint32_t n = effective_pool_size(run);
+    const auto g = groups(n, run.flags);
+    const auto p = private_sizes(run.shape, n, run.flags);
+    if (!host_workspace || !n || !g.send || !g.reduce || !p.c_private_progress_bytes ||
         run.regions.c_private_progress.bytes < p.c_private_progress_bytes ||
         run.regions.c_return_ctrl.bytes < p.c_return_ctrl_bytes ||
         run.regions.c_send_staging.bytes < p.c_send_staging_bytes)
@@ -498,18 +526,19 @@ inline void initialize_host_workspace(const RunConfig& run, void* host_workspace
                 static_cast<size_t>(p.c_return_ctrl_bytes));
     std::memset(region_ptr<uint8_t>(host_base, run.regions.c_send_staging), 0,
                 static_cast<size_t>(p.c_send_staging_bytes));
-    for (uint32_t i = 0; i < groups(n).send; ++i)
+    for (uint32_t i = 0; i < g.send; ++i)
         *signal_ptr(host_base, run.regions.c_send_staging, i) = run.epoch;
 }
 
 inline void validate(const RunConfig& run) {
     validate_run_config(run);
     const auto& s = run.shape;
-    const uint32_t n = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
-    if (!n || n > kMaxAIVCores || !groups(n).send || !groups(n).reduce ||
-        groups(n).send > n || (n > 1u && groups(n).send >= n))
+    const uint32_t n = effective_pool_size(run);
+    const auto g = groups(n, run.flags);
+    if (!n || n > kMaxAIVCores || !g.send || !g.reduce ||
+        g.send > n || (n > 1u && g.send >= n))
         throw std::invalid_argument("Combine Send/Reduce groups");
-    const auto sizes = private_sizes(s, n);
+    const auto sizes = private_sizes(s, n, run.flags);
     if (!sizes.c_private_progress_bytes ||
         run.regions.c_private_progress.bytes < sizes.c_private_progress_bytes ||
         run.regions.c_return_ctrl.bytes < sizes.c_return_ctrl_bytes ||
@@ -540,7 +569,7 @@ inline void validate(const RunConfig& run) {
     const auto* channels = reinterpret_cast<const CommChannelDesc*>(run.comm_channels_ptr);
     RemoteRegion peer_return[kMaxRanks]{}, peer_ready[kMaxRanks]{};
     const uint64_t control_bytes = uint64_t{s.num_ranks} * kSignalStrideBytes;
-    for (uint32_t worker = 0; worker < groups(n).send; ++worker) {
+    for (uint32_t worker = 0; worker < g.send; ++worker) {
         const CommChannelDesc* queue = nullptr;
         for (uint32_t peer = 0; peer < s.num_ranks; ++peer) {
             if (peer == s.rank) continue;

@@ -28,8 +28,8 @@ struct PeerChannels {
 
     __aicore__ PeerChannels(const RunConfig& r, uint32_t id, const PrivateLayout& p, uint32_t pool_size = 0u)
         : run(r), worker(id) {
-        const uint32_t n = pool_size ? pool_size : r.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
-        if (id < groups(n).send)
+        const uint32_t n = pool_size ? pool_size : effective_pool_size(r);
+        if (id < groups(n, r.flags).send)
             entries = region_ptr<PeerChannelIndex>(r.workspace_base, r.regions.c_private_progress,
                 p.peer_channels + uint64_t{id} * p.peer_channel_stride);
     }
@@ -84,12 +84,11 @@ inline void prepare_host_channels(const RunConfig& validated, void* image,
     };
     RunConfig run = validated;
     run.workspace_base = reinterpret_cast<uintptr_t>(image);
-    const uint32_t n = pool_size_override ? pool_size_override :
-        run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)];
-    const auto p = private_layout(run.shape.num_block_slots, n, run.shape.num_ranks);
+    const uint32_t n = pool_size_override ? pool_size_override : effective_pool_size(run);
+    const auto p = private_layout(run.shape.num_block_slots, n, run.shape.num_ranks, run.flags);
     if (!image || !p.bytes || run.regions.c_private_progress.bytes < p.bytes)
         throw std::invalid_argument("Combine channel index image");
-    for (uint32_t i = 0; i < groups(n).send; ++i) {
+    for (uint32_t i = 0; i < groups(n, run.flags).send; ++i) {
         PeerChannels<HostOps> channels(run, i, p, n);
         channels.build();
         channels.entries[run.shape.rank] = {run.epoch, run.num_comm_channels};

@@ -264,7 +264,14 @@ inline ValidateStatus validate_comm_table(const RunConfig& cfg) {
             if (!same_sq && !same_cq) continue;
 
             if (a.owner_pool != b.owner_pool) {
-                return ValidateStatus::kCommQueueConflict;
+                // In fused 32-core Dispatch+Combine mode (kFlagFusedDispatchCombine32), Pool D
+                // finishes barrier_5 and drains all Dispatch SQ/CQs before Pool C binds any QP,
+                // so sequential D->C physical SQ/CQ reuse is valid. Within Pool D or Pool C,
+                // cross-worker SQ/CQ sharing remains strictly forbidden.
+                if ((cfg.flags & kFlagFusedDispatchCombine32) == 0u) {
+                    return ValidateStatus::kCommQueueConflict;
+                }
+                continue;
             }
             if (a.owner_worker_id != b.owner_worker_id) {
                 return ValidateStatus::kCommQueueConflict;
@@ -287,7 +294,18 @@ inline ValidateStatus validate_run_config_status(
     if (cfg.protocol_version != kProtocolVersion) return ValidateStatus::kVersionMismatch;
     if (cfg.epoch == 0u) return ValidateStatus::kInvalidEpoch;
     if (!validate_shape(cfg.shape)) return ValidateStatus::kInvalidShape;
-    const auto pm_status = validate_pool_map(cfg.pool_map, required_pool_mask);
+    const bool fused_dc32 = (cfg.flags & kFlagFusedDispatchCombine32) != 0u;
+    uint32_t eff_pool_mask = required_pool_mask;
+    if (fused_dc32) {
+        if (cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kD)] != kFusedDispatchCombinePoolSize ||
+            cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)] != 0u) {
+            return ValidateStatus::kInvalidPoolMap;
+        }
+        if ((eff_pool_mask & pool_mask(PoolId::kC)) != 0u) {
+            eff_pool_mask = (eff_pool_mask & ~pool_mask(PoolId::kC)) | pool_mask(PoolId::kD);
+        }
+    }
+    const auto pm_status = validate_pool_map(cfg.pool_map, eff_pool_mask);
     if (pm_status != ValidateStatus::kOk) return pm_status;
 
     if (cfg.workspace_base == 0u || cfg.workspace_base % kRegionAlignBytes != 0u) {

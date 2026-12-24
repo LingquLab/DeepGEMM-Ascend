@@ -169,7 +169,8 @@ struct Engine {
         return s < blocks ? 1u + (blocks - 1u - s) / io.run.shape.num_block_slots : 0u;
     }
 
-    __aicore__ bool collect_private(uint64_t first, uint32_t count, uint32_t* mask) {
+    __aicore__ bool collect_private(uint64_t first, uint32_t count, uint32_t* mask,
+                                    bool with_barrier = true) {
         bool complete = true;
         for (uint32_t i = 0; i < count; ++i) {
             const uint32_t bit = uint32_t{1} << (i % 32u);
@@ -177,7 +178,7 @@ struct Engine {
             if (io.private_load_relaxed(first + i) == io.run.epoch) mask[i / 32u] |= bit;
             else complete = false;
         }
-        if (complete) io.acquire_barrier();
+        if (complete && with_barrier) io.acquire_barrier();
         return complete;
     }
     __aicore__ bool advance_finish() {
@@ -186,9 +187,24 @@ struct Engine {
             final_blocks = total_blocks;
             finish_started = true;
         }
-        if (!final_notifies) final_notifies = collect_private(p.notify_done, g.send, notify_hits);
-        if (!final_reduces) final_reduces = collect_private(p.reduce_done, reduce_count, reduce_hits);
-        if (!final_ready) final_ready = is_sentinel_reduce() || all_ready();
+        if (is_sentinel_reduce()) {
+            // Stage 15E: Once all senders publish DataDone/NotifyDone and all
+            // reducers publish ReduceDone, S0 alone bulk-writes final
+            // block_free[0..slots-1] right before CEnd (eliminating 7-core
+            // handoff, 47 per-slot barrier_ddr()s, and 48 block_free poll reads).
+            if (!all_data_done) all_data_done = collect_private(p.data_done, g.send, data_done_hits, false);
+            if (!final_notifies) final_notifies = collect_private(p.notify_done, g.send, notify_hits, false);
+            if (!final_reduces) final_reduces = collect_private(p.reduce_done, reduce_count, reduce_hits, false);
+            final_ready = true;
+            if (all_data_done && final_notifies && final_reduces) {
+                io.acquire_barrier();
+                return true;
+            }
+            return false;
+        }
+        if (!final_notifies) final_notifies = collect_private(p.notify_done, g.send, notify_hits, false);
+        if (!final_reduces) final_reduces = collect_private(p.reduce_done, reduce_count, reduce_hits, false);
+        if (!final_ready) final_ready = all_ready();
         // DEnd fixes the final generation. Confirm all already-released slots
         // in one pass so S0 never stretches post-Reduce tail across steps.
         const uint32_t slots = io.run.shape.num_block_slots;
@@ -1375,30 +1391,21 @@ struct Engine {
             // all blocks are submitted so Free polling never delays RankReady.
             if (!failed && (tail_wait || data_done) && !notified) send_finish(step_stop_clean);
             // Free coordination is independent of the send cursor and CQ.
+            // In sentinel mode, once a sender reaches data_done (so DEnd is
+            // already fixed and no more ring recycling is needed), S0 alone
+            // bulk-writes final block_free[0..slots-1] right before CEnd.
             const uint32_t slots = io.run.shape.num_block_slots;
-            if (!failed && !releases_done && id < slots) {
+            if (!failed && !releases_done && id < slots && !(is_sentinel_reduce() && data_done)) {
                 bool stop_checked = step_stop_clean;
                 release_owned_slots(slots, stop_checked);
             }
             if (!failed) {
                 if (!notified) send_finish(false);
-                // S1..S7 with 0 Reduce tokens spin briefly for all_data_done
-                // so all 8 senders bulk-release block_free immediately without
-                // returning to outer step() / vf_poll_any_stop.
-                if (id > 0u && notified && reduced && !releases_done && id < slots) {
-                    bool spin_stop_checked = true;
-                    for (uint32_t spin = 0u; !releases_done && spin < 32u; ++spin) {
-                        if ((spin & 3u) == 0u &&
-                            (io.local_stopped() ||
-                             (workers > 1u && io.uses_aggregated_stop() &&
-                              io.private_load_relaxed(p.any_error) == io.run.epoch))) {
-                            break;
-                        }
-                        if (!all_data_done) all_data_done = collect_private(p.data_done, g.send, data_done_hits);
-                        if (all_data_done) release_owned_slots(slots, spin_stop_checked);
-                    }
+                if (is_sentinel_reduce()) {
+                    if (id > 0u && data_done && notified && reduced) releases_done = true;
+                } else {
+                    finish_releases();
                 }
-                finish_releases();
             }
         }
         const bool ready_for_reduce = workers == 1u || id >= g.send || (id > 0u && ready_posted && io.mte_idle());
@@ -1406,14 +1413,15 @@ struct Engine {
         if (id == 0u && !failed && notified && reduced) {
             const uint32_t slots = io.run.shape.num_block_slots;
             bool finish_ready = advance_finish();
-            for (uint32_t spin = 0u; !finish_ready && spin < 64u; ++spin) {
-                if ((spin & 3u) == 0u &&
+            const uint32_t max_spins = is_sentinel_reduce() ? 512u : 64u;
+            for (uint32_t spin = 0u; !finish_ready && spin < max_spins; ++spin) {
+                if ((spin & 15u) == 0u &&
                     (io.local_stopped() ||
                      (workers > 1u && io.uses_aggregated_stop() &&
                       io.private_load_relaxed(p.any_error) == io.run.epoch))) {
                     break;
                 }
-                if (!releases_done && id < slots) {
+                if (!is_sentinel_reduce() && !releases_done && id < slots) {
                     bool spin_stop_checked = true;
                     if (!all_data_done) all_data_done = collect_private(p.data_done, g.send, data_done_hits);
                     if (all_data_done) release_owned_slots(slots, spin_stop_checked);
@@ -1421,6 +1429,15 @@ struct Engine {
                 finish_ready = advance_finish();
             }
             if (finish_ready && io.drained() && !worker_stopped(StopSite::finish)) {
+                if (is_sentinel_reduce() && slots) {
+                    const uint32_t q = final_blocks / slots;
+                    const uint32_t r = final_blocks % slots;
+                    for (uint32_t s = 0u; s < slots; ++s) {
+                        io.store_relaxed(io.run.regions.block_free, s, q + (s < r ? 1u : 0u));
+                    }
+                    releases_done = true;
+                    final_free = slots;
+                }
                 io.store(io.run.regions.c_end, 0, io.run.epoch);
                 return Progress::complete;
             }

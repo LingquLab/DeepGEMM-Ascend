@@ -571,6 +571,9 @@ struct Full5CombineIO {
     uint32_t private_load_relaxed(uint64_t idx) const { return load_relaxed(run.regions.c_private_progress, idx); }
     uint32_t private_load(uint64_t idx) const { return load(run.regions.c_private_progress, idx); }
     void release_barrier() const { HostAtomicMemOps::barrier_ddr(); }
+    void store_relaxed(const RegionEntry& reg, uint64_t idx, uint32_t val) {
+        HostAtomicMemOps::store32(signal_ptr(run.workspace_base, reg, idx), val);
+    }
     void private_store_relaxed(uint64_t idx, uint32_t val) {
         HostAtomicMemOps::store32(signal_ptr(run.workspace_base, run.regions.c_private_progress, idx), val);
     }

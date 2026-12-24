@@ -368,7 +368,20 @@ struct Snapshot {
                 const float expected = options.fp32 ? values[h] : widen(bf16(values[h]));
                 const float tolerance = !options.rms ? 0.f :
                     (options.fp32 ? 1e-5f : .008f) * std::max(1.f, std::abs(expected));
-                require(std::isfinite(actual) && std::abs(actual - expected) <= tolerance, "incorrect Y");
+                if (!(std::isfinite(actual) && std::abs(actual - expected) <= tolerance)) {
+                    uint32_t got_bits = 0u, exp_bits = 0u;
+                    if (options.fp32) {
+                        std::memcpy(&got_bits, output.data() + index * 4u, 4u);
+                        std::memcpy(&exp_bits, &expected, 4u);
+                    } else {
+                        uint16_t gb = 0u; std::memcpy(&gb, output.data() + index * 2u, 2u);
+                        got_bits = gb; exp_bits = bf16(values[h]);
+                    }
+                    throw std::runtime_error("incorrect Y epoch=" + std::to_string(run.epoch) +
+                        " token=" + std::to_string(t) + " col=" + std::to_string(h) +
+                        " got=0x" + ([](uint32_t v) { char b[16]; std::snprintf(b, sizeof(b), "%x", v); return std::string(b); })(got_bits) +
+                        " exp=0x" + ([](uint32_t v) { char b[16]; std::snprintf(b, sizeof(b), "%x", v); return std::string(b); })(exp_bits));
+                }
             }
         }
         for (uint64_t b = output_bytes(); b < output.size(); ++b)

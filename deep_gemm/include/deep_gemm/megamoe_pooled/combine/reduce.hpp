@@ -394,9 +394,11 @@ struct Reducer {
             if (prefetched[stage]) prefetched[stage] = false;
             else load_shared_finalize(stage, t, ids);
             deep_gemm::wait<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{stage});
-            auto* input = reinterpret_cast<__ubuf__ bfloat16_t*>(static_cast<uintptr_t>(ub.input[stage]));
+            auto* partial_in = reinterpret_cast<__ubuf__ float*>(static_cast<uintptr_t>(ub.input[stage]));
+            auto* shared_in = reinterpret_cast<__ubuf__ bfloat16_t*>(
+                static_cast<uintptr_t>(ub.input[stage] + run.shape.hidden * 4u));
             mega_moe::vf_combine_add_shared_sentinel_512b_tail(
-                input, output, run.shape.hidden, status_buf, out);
+                partial_in, shared_in, output, run.shape.hidden, status_buf, out);
             deep_gemm::notify<PIPE_V, PIPE_MTE2>(PipeEvent<PIPE_V, PIPE_MTE2>{stage});
             input_used[stage] = true;
             ++slice_index;

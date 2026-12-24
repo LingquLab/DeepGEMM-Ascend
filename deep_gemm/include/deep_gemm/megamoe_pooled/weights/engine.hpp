@@ -302,10 +302,16 @@ __aicore__ inline void run_weights_worker(
     };
 
     auto effective_k32_range = [&](uint32_t K, uint32_t expert) __aicore__ -> K32Range {
-        const uint32_t eff_workers =
-            ((plan.reserved & 32u) != 0u && expert >= 2u && pool_size >= 2u)
-                ? (pool_size / 2u)
-                : pool_size;
+        uint32_t eff_workers = pool_size;
+        if (expert >= 2u) {
+            if ((plan.reserved & 128u) != 0u && expert < 4u && pool_size >= 4u) {
+                // Bit 7 (128): quarter-core pacing (4 AIVs) for e=2..3 during Dispatch peak t=80..250us
+                eff_workers = pool_size / 4u;
+            } else if ((plan.reserved & 32u) != 0u && pool_size >= 2u) {
+                // Bit 5 (32): half-core pacing (8 AIVs) for e>=2
+                eff_workers = pool_size / 2u;
+            }
+        }
         return (local_id < eff_workers) ? compute_k32_range(K, local_id, eff_workers) : K32Range{0u, 0u};
     };
 

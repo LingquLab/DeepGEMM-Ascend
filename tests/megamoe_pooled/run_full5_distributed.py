@@ -81,8 +81,8 @@ def parse_args(argv=None):
                         help="1 = flush 256 MiB HBM buffer before each benchmark launch")
     parser.add_argument("--profile", type=int, choices=(0, 1), default=0,
                         help="1 = run unified 5-pool (D+W+G+S+C) hardware cycle profiler on final iteration")
-    parser.add_argument("--gmm-opt", type=int, default=1,
-                        help="bitmask: 1=deferred_fix(default), 2=l2_evict, 4=w0_dedicated, 8=disable_aiv_disp(AIC0), 16=w_alt1x1, 32=w_half_e2+, 64=w_wait_dend_e4+")
+    parser.add_argument("--gmm-opt", type=int, default=65,
+                        help="bitmask: 1=deferred_fix, 2=l2_evict, 4=w0_dedicated, 8=disable_aiv_disp(AIC0), 16=w_alt1x1, 32=w_half_e2+, 64=w_wait_dend_e4+(default 65=1+64), 128=w_quarter_e2_3")
     parser.add_argument("--profile-dir", type=Path,
                         help="directory for cluster summary & Perfetto Chrome Trace JSONs (default: <run_log_dir>/profile)")
     parser.add_argument("--timeout", type=int, default=300, help="per-node timeout in seconds")

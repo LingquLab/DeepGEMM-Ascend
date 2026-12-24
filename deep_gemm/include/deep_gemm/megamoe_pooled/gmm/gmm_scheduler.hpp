@@ -285,11 +285,47 @@ public:
     uint32_t A_routed;
     uint32_t A_shared;
     uint32_t O;
+    static constexpr uint32_t kFastMaskSlots = 128u;
     uint32_t plan_scan_cursor = 0u;
     uint32_t next_b_slot = 0u;
     uint32_t next_b_gen = 1u;
     uint32_t abort_scan_cursor = 0u;
     bool external_dispatcher = false;
+    // Compact on-stack bitmasks & slot cache (~1.0 KiB, zero alignas>8) eliminate O(B) / O(L*B)
+    // GM scalar scans of blocks[0..B-1] on every GmmDispatcher::step() when B <= kFastMaskSlots.
+    uint64_t wait_x_mask_[2] = {0ull, 0ull};
+    uint64_t sh_g1_mask_[2] = {0ull, 0ull};
+    uint64_t sh_g2_mask_[2] = {0ull, 0ull};
+    uint64_t rt_g1_mask_[2] = {0ull, 0ull};
+    uint64_t rt_g2_mask_[2] = {0ull, 0ull};
+    uint64_t w_ready_mask_[2] = {0ull, 0ull};
+    uint32_t slot_gen_[kFastMaskSlots] = {};
+    uint16_t slot_exp_[kFastMaskSlots] = {};
+    uint8_t slot_all_act_[kFastMaskSlots] = {};
+
+    __aicore__ static inline void mask_set(uint64_t m[2], uint32_t s) {
+        if (s < kFastMaskSlots) m[s >> 6u] |= (1ull << (s & 63u));
+    }
+    __aicore__ static inline void mask_clr(uint64_t m[2], uint32_t s) {
+        if (s < kFastMaskSlots) m[s >> 6u] &= ~(1ull << (s & 63u));
+    }
+    __aicore__ static inline bool mask_any(const uint64_t m[2]) {
+        return (m[0] | m[1]) != 0ull;
+    }
+    __aicore__ void reset_fast_masks() {
+        wait_x_mask_[0] = wait_x_mask_[1] = 0ull;
+        sh_g1_mask_[0] = sh_g1_mask_[1] = 0ull;
+        sh_g2_mask_[0] = sh_g2_mask_[1] = 0ull;
+        rt_g1_mask_[0] = rt_g1_mask_[1] = 0ull;
+        rt_g2_mask_[0] = rt_g2_mask_[1] = 0ull;
+        w_ready_mask_[0] = w_ready_mask_[1] = 0ull;
+        const uint32_t lim = (B < kFastMaskSlots) ? B : kFastMaskSlots;
+        for (uint32_t s = 0u; s < lim; ++s) {
+            slot_gen_[s] = 1u;
+            slot_exp_[s] = 0u;
+            slot_all_act_[s] = 0u;
+        }
+    }
 
     __aicore__ GmmDispatcher(const RunConfig& run_cfg)
         : cfg(run_cfg),
@@ -303,6 +339,7 @@ public:
           O(run_cfg.shape.num_z_slices()) {}
 
     __aicore__ void init() {
+        reset_fast_masks();
         const uint32_t ng = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)];
         hdr->num_workers = ng;
         for (uint32_t s = 0u; s < B; ++s) {
@@ -347,6 +384,7 @@ public:
     // publish ready SharedGMM1 jobs immediately so 31 peer AICs wake up at t ~ 10-14 us,
     // then lazily finish initializing blocks[early_sh..B) & experts[0..L) while AICs compute.
     __aicore__ void init_fast_shared() {
+        reset_fast_masks();
         const uint32_t ng = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)];
         hdr->num_workers = ng;
         hdr->d_end_seen = 0u;
@@ -563,8 +601,12 @@ public:
             if (sh.layer == 1u) {
                 if (bt.kind == static_cast<uint32_t>(BlockKind::kRouted)) {
                     ++experts[bt.expert].w1_retired_blocks;
+                    mask_set(rt_g2_mask_, sh.slot);
+                } else {
+                    mask_set(sh_g2_mask_, sh.slot);
                 }
                 bt.all_act_seen = 0u;
+                if (sh.slot < kFastMaskSlots) slot_all_act_[sh.slot] = 0u;
                 bt.phase = static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2);
                 ++hdr->ready_gmm2_count;
             } else if (sh.layer == 2u) {
@@ -575,7 +617,12 @@ public:
                 MemOps::barrier_ddr();
                 MemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.g_done, sh.slot), sh.gen);
                 ++hdr->completed_blocks;
-                ++bt.expected_gen;
+                const uint32_t next_g = bt.expected_gen + 1u;
+                bt.expected_gen = next_g;
+                if (sh.slot < kFastMaskSlots) {
+                    slot_gen_[sh.slot] = next_g;
+                    slot_all_act_[sh.slot] = 0u;
+                }
                 bt.all_act_seen = 0u;
                 bt.phase = static_cast<uint32_t>(BlockTrackPhase::kFree);
             }
@@ -680,6 +727,13 @@ public:
             bt.gu_done = 0u;
             bt.z_done = 0u;
             bt.phase = static_cast<uint32_t>(BlockTrackPhase::kWaitX);
+            if (s < kFastMaskSlots) {
+                slot_exp_[s] = (d_kind == static_cast<uint32_t>(BlockKind::kRouted))
+                    ? static_cast<uint16_t>(d_expert) : static_cast<uint16_t>(0xffffu);
+                slot_all_act_[s] = 0u;
+                slot_gen_[s] = exp_g;
+                mask_set(wait_x_mask_, s);
+            }
             ++hdr->wait_x_count;
             ++hdr->discovered_blocks;
             progressed = true;
@@ -740,22 +794,52 @@ public:
             }
         }
 
-        // 2. Check XReady only for slots currently in kWaitX (zero DDR loads for all other slots).
+        // 2. Check XReady only for slots currently in kWaitX (O(popcount) via on-stack wait_x_mask_).
         if (hdr->wait_x_count != 0u) {
-            for (uint32_t s = 0u; s < B; ++s) {
-                auto& bt = blocks[s];
-                if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kWaitX)) continue;
-                const uint32_t exp_g = bt.expected_gen;
-                const uint32_t xr = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.x_ready, s));
-                if (xr == exp_g) {
-                    MemOps::barrier_ddr();
-                    bt.phase = static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1);
-                    --hdr->wait_x_count;
-                    ++hdr->ready_gmm1_count;
-                    progressed = true;
-                } else if (xr != 0u && xr + 1u != exp_g) {
-                    trigger_abort(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, bt.b, exp_g, xr);
-                    return progressed;
+            if (B <= kFastMaskSlots) {
+                for (uint32_t w = 0u; w < 2u; ++w) {
+                    uint64_t rem = wait_x_mask_[w];
+                    while (rem != 0ull) {
+                        const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(rem));
+                        rem &= (rem - 1ull);
+                        const uint32_t s = (w << 6u) | bit;
+                        const uint32_t exp_g = slot_gen_[s];
+                        const uint32_t xr = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.x_ready, s));
+                        if (xr == exp_g) {
+                            MemOps::barrier_ddr();
+                            mask_clr(wait_x_mask_, s);
+                            blocks[s].phase = static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1);
+                            if (slot_exp_[s] == 0xffffu) {
+                                mask_set(sh_g1_mask_, s);
+                            } else {
+                                mask_set(rt_g1_mask_, s);
+                            }
+                            --hdr->wait_x_count;
+                            ++hdr->ready_gmm1_count;
+                            progressed = true;
+                        } else if (xr != 0u && xr + 1u != exp_g) {
+                            trigger_abort(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock,
+                                          blocks[s].b, exp_g, xr);
+                            return progressed;
+                        }
+                    }
+                }
+            } else {
+                for (uint32_t s = 0u; s < B; ++s) {
+                    auto& bt = blocks[s];
+                    if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kWaitX)) continue;
+                    const uint32_t exp_g = bt.expected_gen;
+                    const uint32_t xr = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.x_ready, s));
+                    if (xr == exp_g) {
+                        MemOps::barrier_ddr();
+                        bt.phase = static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1);
+                        --hdr->wait_x_count;
+                        ++hdr->ready_gmm1_count;
+                        progressed = true;
+                    } else if (xr != 0u && xr + 1u != exp_g) {
+                        trigger_abort(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock, bt.b, exp_g, xr);
+                        return progressed;
+                    }
                 }
             }
         }
@@ -797,6 +881,7 @@ public:
                 }
                 MemOps::barrier_ddr();
                 hdr->w_ready_seen[layer][e] = 1u;
+                if (e < 64u) w_ready_mask_[layer] |= (1ull << e);
                 --hdr->w_unknown[layer];
                 on_evt(layer == 0u ? 8u : 9u, e, 1u, e);
                 progressed = true;
@@ -810,6 +895,7 @@ public:
     }
 
     __aicore__ bool is_weight_ready_for_block(uint32_t layer_idx, uint32_t expert) const {
+        if (expert < 64u) return (w_ready_mask_[layer_idx] & (1ull << expert)) != 0ull;
         return expert < L && hdr->w_ready_seen[layer_idx][expert] != 0u;
     }
 
@@ -940,58 +1026,137 @@ public:
             if (layer == 1u) {
                 --hdr->ready_gmm1_count;
                 bt.phase = static_cast<uint32_t>(BlockTrackPhase::kGmm1Inflight);
+                if (is_routed) mask_clr(rt_g1_mask_, s);
+                else mask_clr(sh_g1_mask_, s);
             } else {
                 --hdr->ready_gmm2_count;
                 bt.phase = static_cast<uint32_t>(BlockTrackPhase::kGmm2Inflight);
+                if (is_routed) mask_clr(rt_g2_mask_, s);
+                else mask_clr(sh_g2_mask_, s);
             }
             return true;
         };
 
+        const bool fast_mask = (B <= kFastMaskSlots);
+
         // Priority 1: Shared GMM1 (always fills Dispatch cold start); Shared GMM2 also runs at P1
         // for single-worker (preserves unit test contract C) or when block slots are tight.
-        // For multi-worker with spacious B, Shared GMM2 yields to newly arrived Routed work so the
-        // first Routed GMM2 reaches Combine ~25-30 us earlier, while still firing full-wave bursts
-        // whenever no Routed work is queued (e.g. startup 90..120 us and Dispatch gaps).
         const bool more_blocks_coming = !(hdr->d_end_seen != 0u && hdr->discovered_blocks == hdr->nblocks);
         const uint32_t occupied_slots_pre =
             hdr->wait_x_count + hdr->ready_gmm1_count + hdr->ready_gmm2_count + hdr->active_jobs;
         const bool slots_tight_pre = more_blocks_coming && (B <= occupied_slots_pre + 4u);
         const bool shared_gmm2_p1 = (hdr->num_workers <= 1u) || slots_tight_pre;
 
+        auto try_stage_shared_gmm2 = [&](uint32_t s) __aicore__ -> bool {
+            if (fast_mask) {
+                if (slot_all_act_[s] != 0u) {
+                    return stage_block_job(s, 2u, O, true);
+                }
+                const uint32_t exp_g = slot_gen_[s];
+                const uint32_t a0 = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
+                                                              act_ready_flat_idx(s, 0u, Amax)));
+                if (a0 == exp_g) {
+                    const bool all_ok = external_dispatcher ? true : all_act_ready(s, exp_g, A_shared, 1u);
+                    if (all_ok) {
+                        slot_all_act_[s] = 1u;
+                        blocks[s].all_act_seen = 1u;
+                    }
+                    return stage_block_job(s, 2u, O, all_ok);
+                }
+                return true;
+            }
+            auto& bt = blocks[s];
+            if (bt.all_act_seen != 0u) {
+                return stage_block_job(s, 2u, O, true);
+            }
+            const uint32_t a0 = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
+                                                          act_ready_flat_idx(s, 0u, Amax)));
+            if (a0 == bt.expected_gen) {
+                const bool all_ok = external_dispatcher ? true : all_act_ready(s, bt.expected_gen, A_shared, 1u);
+                if (all_ok) bt.all_act_seen = 1u;
+                return stage_block_job(s, 2u, O, all_ok);
+            }
+            return true;
+        };
+
         if (cfg.shape.num_shared_experts != 0u) {
-            for (uint32_t s = 0u; s < B; ++s) {
-                auto& bt = blocks[s];
-                if (bt.kind != static_cast<uint32_t>(BlockKind::kShared)) continue;
-                if (bt.phase == static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1)) {
-                    if (!stage_block_job(s, 1u, A_shared, true)) break;
-                } else if (shared_gmm2_p1 && bt.phase == static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2)) {
-                    if (bt.all_act_seen != 0u) {
-                        if (!stage_block_job(s, 2u, O, true)) break;
-                    } else {
-                        const uint32_t a0 = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
-                                                                      act_ready_flat_idx(s, 0u, Amax)));
-                        if (a0 == bt.expected_gen) {
-                            const bool all_ok = all_act_ready(s, bt.expected_gen, A_shared, 1u);
-                            if (all_ok) bt.all_act_seen = 1u;
-                            if (!stage_block_job(s, 2u, O, all_ok)) break;
+            if (fast_mask) {
+                if (mask_any(sh_g1_mask_)) {
+                    bool ok = true;
+                    for (uint32_t w = 0u; w < 2u && ok; ++w) {
+                        uint64_t rem = sh_g1_mask_[w];
+                        while (rem != 0ull) {
+                            const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(rem));
+                            rem &= (rem - 1ull);
+                            if (!stage_block_job((w << 6u) | bit, 1u, A_shared, true)) {
+                                ok = false;
+                                break;
+                            }
                         }
+                    }
+                }
+                if (shared_gmm2_p1 && mask_any(sh_g2_mask_)) {
+                    bool ok = true;
+                    for (uint32_t w = 0u; w < 2u && ok; ++w) {
+                        uint64_t rem = sh_g2_mask_[w];
+                        while (rem != 0ull) {
+                            const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(rem));
+                            rem &= (rem - 1ull);
+                            if (!try_stage_shared_gmm2((w << 6u) | bit)) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (uint32_t s = 0u; s < B; ++s) {
+                    auto& bt = blocks[s];
+                    if (bt.kind != static_cast<uint32_t>(BlockKind::kShared)) continue;
+                    if (bt.phase == static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1)) {
+                        if (!stage_block_job(s, 1u, A_shared, true)) break;
+                    } else if (shared_gmm2_p1 && bt.phase == static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2)) {
+                        if (!try_stage_shared_gmm2(s)) break;
                     }
                 }
             }
         }
 
         // Priority 2/3: Routed GMM1 & Routed GMM2 under bounded UNCLAIMED admission window + watermark.
-        // Multi-worker caps unclaimed Routed blocks (not active_routed_jobs) so already-claimed MMA
-        // blocks and Opt-4 deferred-FixSync blocks never starve workers of next-tile prefetch work.
         const uint32_t min_wave_routed = (A_routed != 0u) ? ((hdr->num_workers + A_routed - 1u) / A_routed) : 1u;
         const uint32_t auto_routed_cap = (hdr->num_workers <= 1u) ? 1u : (min_wave_routed + 2u);
         const uint32_t routed_cap = (kRoutedActiveCapOverride != 0u) ? kRoutedActiveCapOverride : auto_routed_cap;
 
-        if (routed_queued < routed_cap &&
-            (hdr->ready_gmm1_count != 0u || hdr->ready_gmm2_count != 0u)) {
+        const bool any_routed_ready = fast_mask
+            ? (mask_any(rt_g1_mask_) || mask_any(rt_g2_mask_))
+            : (hdr->ready_gmm1_count != 0u || hdr->ready_gmm2_count != 0u);
+
+        if (routed_queued < routed_cap && any_routed_ready) {
             auto probe_runnable_routed_gmm2 = [&]() __aicore__ -> uint32_t {
                 if (hdr->ready_gmm2_count == 0u) return 0u;
                 uint32_t cnt = 0u;
+                if (fast_mask) {
+                    for (uint32_t w = 0u; w < 2u; ++w) {
+                        uint64_t rem = rt_g2_mask_[w];
+                        while (rem != 0ull) {
+                            const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(rem));
+                            rem &= (rem - 1ull);
+                            const uint32_t s = (w << 6u) | bit;
+                            if (!is_weight_ready_for_block(1u, slot_exp_[s])) continue;
+                            if (slot_all_act_[s] != 0u) {
+                                ++cnt;
+                            } else if (MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
+                                                                 act_ready_flat_idx(s, 0u, Amax))) == slot_gen_[s]) {
+                                if (external_dispatcher || all_act_ready(s, slot_gen_[s], A_routed, 1u)) {
+                                    slot_all_act_[s] = 1u;
+                                    blocks[s].all_act_seen = 1u;
+                                }
+                                ++cnt;
+                            }
+                        }
+                    }
+                    return cnt;
+                }
                 for (uint32_t s = 0u; s < B; ++s) {
                     auto& bt = blocks[s];
                     if (bt.kind != static_cast<uint32_t>(BlockKind::kRouted)) continue;
@@ -1001,7 +1166,7 @@ public:
                         ++cnt;
                     } else if (MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
                                                          act_ready_flat_idx(s, 0u, Amax))) == bt.expected_gen) {
-                        if (all_act_ready(s, bt.expected_gen, A_routed, 1u)) {
+                        if (external_dispatcher || all_act_ready(s, bt.expected_gen, A_routed, 1u)) {
                             bt.all_act_seen = 1u;
                         }
                         ++cnt;
@@ -1012,6 +1177,41 @@ public:
 
             auto publish_routed_gmm2 = [&](uint32_t& io_runnable, uint32_t min_reserve) __aicore__ {
                 if (hdr->ready_gmm2_count == 0u || io_runnable <= min_reserve) return;
+                if (fast_mask) {
+                    for (uint32_t e = 0u; e < L && mask_any(rt_g2_mask_) &&
+                                          routed_queued < routed_cap &&
+                                          io_runnable > min_reserve; ++e) {
+                        if (!is_weight_ready_for_block(1u, e)) continue;
+                        for (uint32_t w = 0u; w < 2u && routed_queued < routed_cap &&
+                                              io_runnable > min_reserve; ++w) {
+                            uint64_t rem = rt_g2_mask_[w];
+                            while (rem != 0ull && routed_queued < routed_cap && io_runnable > min_reserve) {
+                                const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(rem));
+                                rem &= (rem - 1ull);
+                                const uint32_t s = (w << 6u) | bit;
+                                if (slot_exp_[s] != e) continue;
+                                if (slot_all_act_[s] != 0u) {
+                                    if (!stage_block_job(s, 2u, O, true)) return;
+                                    if (io_runnable > 0u) --io_runnable;
+                                } else {
+                                    const uint32_t exp_g = slot_gen_[s];
+                                    const uint32_t a0 = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
+                                                                                  act_ready_flat_idx(s, 0u, Amax)));
+                                    if (a0 == exp_g) {
+                                        const bool all_ok = external_dispatcher ? true : all_act_ready(s, exp_g, A_routed, 1u);
+                                        if (all_ok) {
+                                            slot_all_act_[s] = 1u;
+                                            blocks[s].all_act_seen = 1u;
+                                        }
+                                        if (!stage_block_job(s, 2u, O, all_ok)) return;
+                                        if (io_runnable > 0u) --io_runnable;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
                 for (uint32_t e = 0u; e < L && hdr->ready_gmm2_count != 0u &&
                                       routed_queued < routed_cap &&
                                       io_runnable > min_reserve; ++e) {
@@ -1030,7 +1230,7 @@ public:
                             const uint32_t a0 = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
                                                                           act_ready_flat_idx(s, 0u, Amax)));
                             if (a0 == bt.expected_gen) {
-                                const bool all_ok = all_act_ready(s, bt.expected_gen, A_routed, 1u);
+                                const bool all_ok = external_dispatcher ? true : all_act_ready(s, bt.expected_gen, A_routed, 1u);
                                 if (all_ok) bt.all_act_seen = 1u;
                                 if (!stage_block_job(s, 2u, O, all_ok)) return;
                                 if (io_runnable > 0u) --io_runnable;
@@ -1042,6 +1242,20 @@ public:
 
             auto publish_routed_gmm1_for_expert = [&](uint32_t e) __aicore__ {
                 if (e >= L || !is_weight_ready_for_block(0u, e)) return;
+                if (fast_mask) {
+                    if (!mask_any(rt_g1_mask_)) return;
+                    for (uint32_t w = 0u; w < 2u && routed_queued < routed_cap; ++w) {
+                        uint64_t rem = rt_g1_mask_[w];
+                        while (rem != 0ull && routed_queued < routed_cap) {
+                            const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(rem));
+                            rem &= (rem - 1ull);
+                            const uint32_t s = (w << 6u) | bit;
+                            if (slot_exp_[s] != e) continue;
+                            if (!stage_block_job(s, 1u, A_routed, true)) return;
+                        }
+                    }
+                    return;
+                }
                 for (uint32_t s = 0u; s < B && hdr->ready_gmm1_count != 0u &&
                                       routed_queued < routed_cap; ++s) {
                     auto& bt = blocks[s];
@@ -1101,12 +1315,14 @@ public:
             }
         }
 
-        // Priority 4 (multi-worker): Routed-first Shared GMM2 full-wave fill-in.
-        // Whenever no Routed work is queued (startup 90..120 us, Dispatch gaps, or wave switches),
-        // launch up to 1 full AIC wave (ceil(num_workers/O) = 4 blocks = 40 tiles) of Shared GMM2;
-        // once all Routed GMM2 blocks have been dispatched, drain all remaining Shared GMM2 at tail
-        // to overlap Combine's final network transfer + Reduce.
-        if (cfg.shape.num_shared_experts != 0u && !shared_gmm2_p1 && hdr->ready_gmm2_count != 0u) {
+        // Priority 4 (multi-worker): Routed-first Shared GMM2 full-wave fill-in + tail wave packing.
+        //   - During startup/mid-run: launches up to 1 full AIC wave (ceil(num_workers/O) = 4 blocks)
+        //     whenever no Routed work is queued (routed_queued == 0).
+        //   - At tail (DEnd seen && all GMM1 blocks already dispatched): immediately packs ready
+        //     SharedGMM2 blocks into underfilled Routed GMM2 waves (unclaimed_all < shared_gmm2_wave)
+        //     so all 32 AICs stay saturated and zero SharedGMM2 blocks spill out past the final Routed block.
+        const bool any_sh_g2 = fast_mask ? mask_any(sh_g2_mask_) : (hdr->ready_gmm2_count != 0u);
+        if (cfg.shape.num_shared_experts != 0u && !shared_gmm2_p1 && any_sh_g2) {
             bool all_routed_gmm2_dispatched = (hdr->unknown_experts == 0u);
             if (all_routed_gmm2_dispatched) {
                 for (uint32_t e = 0u; e < L; ++e) {
@@ -1118,22 +1334,33 @@ public:
             }
             const uint32_t shared_gmm2_wave = (O != 0u) ? ((hdr->num_workers + O - 1u) / O) : 1u;
             const uint32_t shared_cap = all_routed_gmm2_dispatched ? B : shared_gmm2_wave;
-            if (all_routed_gmm2_dispatched || (routed_queued == 0u && unclaimed_all < shared_cap)) {
-                for (uint32_t s = 0u; s < B && hdr->ready_gmm2_count != 0u &&
-                                      (all_routed_gmm2_dispatched || unclaimed_all < shared_cap); ++s) {
-                    auto& bt = blocks[s];
-                    if (bt.kind != static_cast<uint32_t>(BlockKind::kShared)) continue;
-                    if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2)) continue;
-                    if (bt.all_act_seen != 0u) {
-                        if (!stage_block_job(s, 2u, O, true)) break;
-                    } else {
-                        const uint32_t a0 = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
-                                                                      act_ready_flat_idx(s, 0u, Amax)));
-                        if (a0 == bt.expected_gen) {
-                            const bool all_ok = all_act_ready(s, bt.expected_gen, A_shared, 1u);
-                            if (all_ok) bt.all_act_seen = 1u;
-                            if (!stage_block_job(s, 2u, O, all_ok)) break;
+            const bool tail_fill_shared =
+                (hdr->d_end_seen != 0u && hdr->discovered_blocks == hdr->nblocks &&
+                 hdr->wait_x_count == 0u && hdr->ready_gmm1_count == 0u &&
+                 unclaimed_all < shared_gmm2_wave);
+            if (all_routed_gmm2_dispatched || tail_fill_shared ||
+                (routed_queued == 0u && unclaimed_all < shared_cap)) {
+                if (fast_mask) {
+                    bool ok = true;
+                    for (uint32_t w = 0u; w < 2u && ok &&
+                                          (all_routed_gmm2_dispatched || unclaimed_all < shared_cap); ++w) {
+                        uint64_t rem = sh_g2_mask_[w];
+                        while (rem != 0ull && (all_routed_gmm2_dispatched || unclaimed_all < shared_cap)) {
+                            const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(rem));
+                            rem &= (rem - 1ull);
+                            if (!try_stage_shared_gmm2((w << 6u) | bit)) {
+                                ok = false;
+                                break;
+                            }
                         }
+                    }
+                } else {
+                    for (uint32_t s = 0u; s < B && hdr->ready_gmm2_count != 0u &&
+                                          (all_routed_gmm2_dispatched || unclaimed_all < shared_cap); ++s) {
+                        auto& bt = blocks[s];
+                        if (bt.kind != static_cast<uint32_t>(BlockKind::kShared)) continue;
+                        if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2)) continue;
+                        if (!try_stage_shared_gmm2(s)) break;
                     }
                 }
             }
@@ -1593,7 +1820,7 @@ __aicore__ inline void run_gmm_worker(
                     if (shut == 2u || !try_claim_tile(cur_task, cur_job_idx, false)) break;
                     have_prefetched = true;
                 } else {
-                    MemOps::backoff(known_tail == 0u ? 4u : 16u);
+                    MemOps::backoff(known_tail == 0u ? 4u : 64u);
                     continue;
                 }
             } else {

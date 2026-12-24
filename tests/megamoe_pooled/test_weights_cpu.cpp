@@ -372,6 +372,32 @@ int test_pacing_modes_half_core_and_wait_dend() {
         }
     }
 
+    // C. Bit 5 + 6 + 7 (224 = 32|64|128): e=0..1 full 16 AIV, e=2..3 quarter 4 AIV, e=4..5 wait DEnd + half 8 AIV
+    {
+        WeightsTestEnv env{};
+        env.init(1u, 6u, 1024u, 512u, 16u);
+        env.cfg.reserved = 32u | 64u | 128u;
+        CpuMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.d_end, 0u), env.cfg.epoch);
+        std::vector<std::thread> threads;
+        env.launch_workers(threads, 16u);
+        for (auto& t : threads) t.join();
+
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == env.cfg.epoch);
+        for (uint32_t e = 0u; e < 6u; ++e) {
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e)) == 1u);
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e)) == 1u);
+            CHECK(env.verify_slot_bytes(0u, e, e));
+            CHECK(env.verify_slot_bytes(1u, e, e));
+        }
+        const uint64_t b0 = CpuMemOps::load64(
+            &worker_timing_slot_ptr(env.cfg.workspace_base, env.cfg.regions.w_private, 16u, 0u)->expanded_bytes);
+        const uint64_t b4 = CpuMemOps::load64(
+            &worker_timing_slot_ptr(env.cfg.workspace_base, env.cfg.regions.w_private, 16u, 4u)->expanded_bytes);
+        const uint64_t b8 = CpuMemOps::load64(
+            &worker_timing_slot_ptr(env.cfg.workspace_base, env.cfg.regions.w_private, 16u, 8u)->expanded_bytes);
+        CHECK(b0 > b4 && b4 > b8 && b8 > 0u);
+    }
+
     std::printf("[PASS] test_pacing_modes_half_core_and_wait_dend\n");
     return 0;
 }

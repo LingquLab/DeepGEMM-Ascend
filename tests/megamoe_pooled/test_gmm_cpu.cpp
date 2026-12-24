@@ -1347,6 +1347,25 @@ struct RecordingTileExecutor {
     }
 };
 
+struct FastNullExecutor {
+    void flush_pending() {}
+    template <typename AbortFn>
+    void execute(const RunConfig& cfg, const GmmTask& task, GmmDoneRecord& rec, AbortFn&&) {
+        rec.err_code = static_cast<uint32_t>(ErrorCode::kOk);
+        if (task.layer == 1u) {
+            HostAtomicMemOps::store32(
+                signal_ptr(cfg.workspace_base, cfg.regions.gu_ready,
+                           gu_ready_flat_idx(task.slot, task.n_tile, cfg.shape.a_max())),
+                task.gen);
+        } else {
+            HostAtomicMemOps::store32(
+                signal_ptr(cfg.workspace_base, cfg.regions.z_ready,
+                           z_ready_flat_idx(task.slot, task.n_tile, cfg.shape.num_z_slices())),
+                task.gen);
+        }
+    }
+};
+
 int test_gmm2_hysteresis_watermark_and_expert_order() {
     const uint32_t H = 1024u, I = 512u;
 
@@ -1544,7 +1563,66 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
         }
     }
 
-    std::printf("[PASS] test_gmm2_hysteresis_watermark_and_expert_order (HI=%u, expert-ASC, shared-P1, ext-AIV)\n",
+    // F) Multi-word bitmask (B=76, slots > 64) + tail SharedGMM2 full-wave fill-in under external AIV dispatcher
+    {
+        SimEnv env;
+        env.init(1u, 6u, 1u, 256u, 256u, 1u, H, I, 76u, 8u, 26u);
+        for (uint32_t e = 0u; e < 6u; ++e) {
+            auto* ec = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, e);
+            ec->count = 11u;
+            ec->ready_epoch = 26u;
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e), 1u);
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e), 1u);
+        }
+        // b=0..1 shared, b=2..67 routed (66 routed across 6 experts -> reaches slots 64..67 in upper mask word!)
+        for (uint32_t b = 0u; b < 2u; ++b) {
+            auto* bs = block_slot_ptr(env.cfg.workspace_base, env.cfg.regions, b);
+            bs->desc = BlockDesc{26u, b, static_cast<uint32_t>(BlockKind::kShared), kNone, b * 128u, 128u};
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.plan_ready, b), 1u);
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.x_ready, b), 1u);
+        }
+        for (uint32_t i = 0u; i < 66u; ++i) {
+            const uint32_t b = 2u + i;
+            auto* bs = block_slot_ptr(env.cfg.workspace_base, env.cfg.regions, b);
+            bs->desc = BlockDesc{26u, b, static_cast<uint32_t>(BlockKind::kRouted), i % 6u, 0u, 8u};
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.plan_ready, b), 1u);
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.x_ready, b), 1u);
+        }
+        HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.nblocks, 0u), 68u);
+        HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.d_end, 0u), 26u);
+
+        std::thread th_disp([&]() { run_gmm_dispatcher_worker<HostAtomicMemOps>(env.cfg); });
+        std::thread th_s([&]() {
+            const uint32_t Amax = env.cfg.shape.a_max();
+            for (uint32_t b = 0u; b < 68u; ++b) {
+                const uint32_t num_a = (b < 2u) ? env.cfg.shape.a_shared() : env.cfg.shape.a_routed();
+                for (uint32_t a = 0u; a < num_a; ++a) {
+                    while (HostAtomicMemOps::load32(
+                               signal_ptr(env.cfg.workspace_base, env.cfg.regions.gu_ready, gu_ready_flat_idx(b, a, Amax))) != 1u) {
+                        std::this_thread::yield();
+                    }
+                    HostAtomicMemOps::store32(
+                        signal_ptr(env.cfg.workspace_base, env.cfg.regions.act_ready, act_ready_flat_idx(b, a, Amax)), 1u);
+                }
+            }
+        });
+        std::vector<std::thread> workers;
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            workers.emplace_back([&, w]() {
+                FastNullExecutor exec{};
+                run_gmm_worker<HostAtomicMemOps>(env.cfg, w, exec, /*external_dispatcher=*/true);
+            });
+        }
+        th_disp.join();
+        th_s.join();
+        for (auto& t : workers) t.join();
+        CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u)) == 26u);
+        for (uint32_t b = 0u; b < 68u; ++b) {
+            CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_done, b)) == 1u);
+        }
+    }
+
+    std::printf("[PASS] test_gmm2_hysteresis_watermark_and_expert_order (HI=%u, expert-ASC, shared-P1, ext-AIV, B76-mask)\n",
                 kGmm2WatermarkHi);
     return 0;
 }

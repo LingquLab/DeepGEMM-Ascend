@@ -89,8 +89,8 @@ def parse_args(argv=None):
                         help="1 = flush 256 MiB HBM buffer before each benchmark launch")
     parser.add_argument("--profile", type=int, choices=(0, 1), default=0,
                         help="1 = run unified 5-pool (D+W+G+S+C) hardware cycle profiler on final iteration")
-    parser.add_argument("--gmm-opt", type=int, default=737,
-                        help="bitmask: 1=deferred_fix, 2=l2_evict, 8=disable_aiv_disp(AIC0), 16=w_alt1x1, 32=w_half_e2+, 64=w_wait_dend_e4+, 128=w_quarter_e23_w1e2_half, 256=legacy_gmm2_sched, 512=gmm2_wm2 (default 737), 1024=gmm1_cap2, 2048=w_skip_expand(verify0), 4096=routed_over_shared, 8192=gmm1_cap4, 16384=w_full_smooth, 32768=skip_mte2_retire, 65536=gmm2_all_act_fast")
+    parser.add_argument("--gmm-opt", type=int, default=53729,
+                        help="bitmask: 1=deferred_fix, 2=l2_evict, 8=disable_aiv_disp(AIC0), 16=w_alt1x1, 32=w_half_e2+, 64=w_wait_dend_e4+, 128=w_quarter_e23_w1e2_half, 256=legacy_gmm2_sched, 512=gmm2_wm2, 1024=gmm1_cap2, 2048=w_skip_expand(verify0), 4096=routed_over_shared, 8192=gmm1_cap4, 16384=w_full_smooth, 32768=skip_mte2_retire (default 53729), 65536=w_resident6_lockfree")
     parser.add_argument("--profile-dir", type=Path,
                         help="directory for cluster summary & Perfetto Chrome Trace JSONs (default: <run_log_dir>/profile)")
     parser.add_argument("--timeout", type=int, default=300, help="per-node timeout in seconds")

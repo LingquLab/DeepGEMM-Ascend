@@ -194,7 +194,7 @@ struct Full5Options {
     uint32_t clock_align_lead_us = 200000u;
     uint32_t cold_l2 = 0u;
     uint32_t profile = 0u;
-    uint32_t gmm_opt = 737u;
+    uint32_t gmm_opt = 53729u;
     uint32_t timeout = 300u;
     bool fp32 = false;
     bool rms = false;
@@ -1912,7 +1912,7 @@ void execute(Runtime& rt, const Full5Options& o) {
     p::PoolPrivateSizes priv{};
     priv.d_send_staging_bytes = d_priv.d_send_staging_bytes;
     priv.d_recv_inbox_bytes = d_priv.d_recv_inbox_bytes;
-    priv.w_private_bytes = w::required_w_private_bytes(o.nw, o.profile != 0u);
+    priv.w_private_bytes = w::required_w_private_bytes_for_opt(o.nw, o.local_experts, run.reserved, o.profile != 0u);
     priv.g_private_bytes = p::gmm_private_bytes(B, o.local_experts);
     priv.s_private_bytes = p::kSwigluPrivateSyncBytes;
     priv.c_private_progress_bytes = c_priv.c_private_progress_bytes;
@@ -2225,7 +2225,7 @@ void execute(Runtime& rt, const Full5Options& o) {
 
         std::vector<w::WorkerTimingSlot> w_timings(o.nw);
         const uint64_t w_timing_off =
-            (1ull + 2ull * static_cast<uint64_t>(o.nw)) * p::kSignalStrideBytes;
+            w::w_timing_slot_offset_for_opt(o.nw, o.local_experts, run.reserved);
         acl_check(aclrtMemcpy(
                       w_timings.data(), w_timings.size() * sizeof(w::WorkerTimingSlot),
                       reinterpret_cast<void*>(static_cast<uintptr_t>(ws_base + run.regions.w_private.offset + w_timing_off)),

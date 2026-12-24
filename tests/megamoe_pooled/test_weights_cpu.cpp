@@ -691,6 +691,194 @@ int test_abort_errors_and_timeout() {
     return 0;
 }
 
+struct CpuHookK32Expander {
+    static constexpr bool kSupportsExpandHook = true;
+    CpuK32Expander inner{};
+    std::atomic<uint32_t>* hook_calls = nullptr;
+
+    template <bool HasHook = false, typename StopFn, typename HookFn = NoopExpandHook>
+    bool expand_worker_slice(
+        const WeightsPlan& plan, uint32_t layer_idx, uint32_t expert, uint32_t slot,
+        K32Range range, StopFn&& should_stop, HookFn&& hook = NoopExpandHook{}
+    ) {
+        if (range.count() == 0u) return true;
+        const uint32_t K = plan.layer_k(layer_idx);
+        const uint32_t n_blocks = plan.layer_n_blocks(layer_idx);
+        const uint64_t slot_bytes = plan.layer_slot_bytes(layer_idx);
+        const uint64_t w4_base = plan.layer_w4_base(layer_idx) + plan.layer_w4_expert_offset(layer_idx, expert);
+        const uint64_t pool_base = plan.workspace_base + plan.layer_pool_region(layer_idx).offset;
+
+        constexpr uint64_t kStripInBytes = static_cast<uint64_t>(kBlockN) * (kMxGroupSize / 2u);
+        for (uint32_t n = 0u; n < n_blocks; ++n) {
+            if (should_stop()) return false;
+            for (uint32_t k32 = range.begin; k32 < range.end; ++k32) {
+                const auto* src = reinterpret_cast<const uint8_t*>(
+                    static_cast<uintptr_t>(w4_base + w4_k32_slice_byte_offset(n, k32, K))
+                );
+                auto* dst = reinterpret_cast<uint8_t*>(
+                    static_cast<uintptr_t>(pool_base + w_pool_k32_slice_byte_offset(slot, n, k32, K, slot_bytes))
+                );
+                for (uint64_t b = 0u; b < kStripInBytes; ++b) {
+                    const uint8_t packed = src[b];
+                    dst[2u * b] = expand_fp4_nibble(static_cast<uint8_t>(packed & 0x0fu));
+                    dst[2u * b + 1u] = expand_fp4_nibble(static_cast<uint8_t>(packed >> 4u));
+                }
+            }
+            if constexpr (HasHook) {
+                if (hook_calls != nullptr) hook_calls->fetch_add(1u, std::memory_order_relaxed);
+                hook();
+            }
+        }
+        return true;
+    }
+
+    void drain_writes() { inner.drain_writes(); }
+    void finish() { inner.finish(); }
+};
+
+int test_resident6_lockfree_engine() {
+    // 0. Layout helper consistency across skip_expand + resident6 bit combinations
+    CHECK(use_resident6_for_opt(kOptWResident6Bit));
+    CHECK(!use_resident6_for_opt(0u));
+    CHECK(!use_resident6_for_opt(kOptWSkipExpandBit | kOptWResident6Bit));
+    CHECK(required_w_private_bytes_for_opt(16u, 6u, kOptWSkipExpandBit | kOptWResident6Bit, true) ==
+          required_w_private_bytes(16u, true));
+    CHECK(required_w_private_bytes_for_opt(16u, 6u, kOptWResident6Bit, true) ==
+          resident6_w_private_bytes(16u, 6u, true));
+
+    auto init_r6_env = [](WeightsTestEnv& env, uint32_t R, uint32_t L, uint32_t H, uint32_t I,
+                          uint32_t workers, uint32_t reserved, uint32_t epoch = 11u) {
+        env.init(R, L, H, I, workers, epoch, true);
+        // Rebuild workspace using exact resident6 w_private sizing.
+        PoolPrivateSizes priv{};
+        priv.w_private_bytes = required_w_private_bytes_for_opt(workers, L, reserved, true);
+        const bool built = build_region_table(env.cfg.shape, priv, env.cfg.regions);
+        assert(built);
+        env.ws.allocate(env.cfg.regions.total_bytes, 0x5au);
+        zero_local_signals_host(env.ws.data, env.cfg.regions);
+        std::memset(env.ws.data + env.cfg.regions.peer_abort.offset, 0,
+                    static_cast<size_t>(env.cfg.regions.peer_abort.bytes));
+        env.cfg.workspace_base = env.ws.addr();
+        env.cfg.workspace_bytes = env.cfg.regions.total_bytes;
+        env.cfg.reserved = reserved;
+    };
+
+    // A. Pure fast no-wait 16-AIV lock-free resident6 across L=6, byte-exact + timing offset check
+    {
+        WeightsTestEnv env{};
+        init_r6_env(env, 4u, 6u, 1024u, 512u, 16u, kOptWResident6Bit, 11u);
+        std::atomic<uint32_t> hook_calls{0u};
+        std::vector<std::thread> threads;
+        for (uint32_t lid = 0u; lid < 16u; ++lid) {
+            threads.emplace_back([&, lid]() {
+                WeightsPlan plan{};
+                load_weights_plan_gm(&env.cfg, plan);
+                CpuHookK32Expander exp{};
+                exp.hook_calls = &hook_calls;
+                run_weights_worker_resident6<CpuMemOps>(plan, lid, 16u, exp);
+            });
+        }
+        for (auto& t : threads) t.join();
+
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == 11u);
+        for (uint32_t e = 0u; e < 6u; ++e) {
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e)) == 1u);
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e)) == 1u);
+            CHECK(env.verify_slot_bytes(0u, e, e));
+            CHECK(env.verify_slot_bytes(1u, e, e));
+        }
+        const uint64_t off = w_timing_slot_offset_for_opt(16u, 6u, kOptWResident6Bit);
+        auto* t0 = region_ptr<WorkerTimingSlot>(env.cfg.workspace_base, env.cfg.regions.w_private, off);
+        CHECK(t0->end_cycle >= t0->begin_cycle);
+        CHECK(t0->expanded_bytes > 0u);
+        CHECK(t0->reserved[1] > 0u && t0->reserved[2] >= t0->reserved[1]);
+    }
+
+    // B. resident6 + bit 14 (16384 full smooth) + bit 6 (64 wait DEnd for e>=4):
+    //    e=0..3 publish ready BEFORE DEnd; e=4..5 stay blocked until DEnd is published, then finish byte-exact.
+    {
+        WeightsTestEnv env{};
+        const uint32_t opts = kOptWResident6Bit | 16384u | 64u;
+        init_r6_env(env, 4u, 6u, 1024u, 512u, 16u, opts, 12u);
+        std::vector<std::thread> threads;
+        for (uint32_t lid = 0u; lid < 16u; ++lid) {
+            threads.emplace_back([&, lid]() {
+                WeightsPlan plan{};
+                load_weights_plan_gm(&env.cfg, plan);
+                CpuHookK32Expander exp{};
+                run_weights_worker_resident6<CpuMemOps>(plan, lid, 16u, exp);
+            });
+        }
+        while (CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, 3u)) != 1u) {
+            std::this_thread::yield();
+        }
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, 4u)) == 0u);
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == 0u);
+
+        CpuMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.d_end, 0u), 12u);
+        for (auto& t : threads) t.join();
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == 12u);
+        for (uint32_t e = 0u; e < 6u; ++e) {
+            CHECK(env.verify_slot_bytes(0u, e, e));
+            CHECK(env.verify_slot_bytes(1u, e, e));
+        }
+    }
+
+    // C. Empty experts (e=1, e=4 have count=0) skipped cleanly without touching destination pool
+    {
+        WeightsTestEnv env{};
+        init_r6_env(env, 4u, 6u, 1024u, 512u, 8u, kOptWResident6Bit | 16u, 13u);
+        env.publish_expert_count(1u, 0u);
+        env.publish_expert_count(4u, 0u);
+        std::vector<std::thread> threads;
+        for (uint32_t lid = 0u; lid < 8u; ++lid) {
+            threads.emplace_back([&, lid]() {
+                WeightsPlan plan{};
+                load_weights_plan_gm(&env.cfg, plan);
+                CpuK32Expander exp{};
+                run_weights_worker_resident6<CpuMemOps>(plan, lid, 8u, exp);
+            });
+        }
+        for (auto& t : threads) t.join();
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == 13u);
+        for (uint32_t e = 0u; e < 6u; ++e) {
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e)) == 1u);
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e)) == 1u);
+            if (e != 1u && e != 4u) {
+                CHECK(env.verify_slot_bytes(0u, e, e));
+                CHECK(env.verify_slot_bytes(1u, e, e));
+            }
+        }
+    }
+
+    // D. Illegal ExpertBlockCount epoch under resident6 -> Error[kW] + Abort[kW] + LocalStop, WEnd == 0
+    {
+        WeightsTestEnv env{};
+        init_r6_env(env, 1u, 6u, 1024u, 512u, 8u, kOptWResident6Bit, 14u);
+        auto* ec = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, 2u);
+        CpuMemOps::store32(&ec->count, 1u);
+        CpuMemOps::store32(&ec->ready_epoch, 15u);
+        std::vector<std::thread> threads;
+        for (uint32_t lid = 0u; lid < 8u; ++lid) {
+            threads.emplace_back([&, lid]() {
+                WeightsPlan plan{};
+                load_weights_plan_gm(&env.cfg, plan);
+                CpuHookK32Expander exp{};
+                run_weights_worker_resident6<CpuMemOps>(plan, lid, 8u, exp);
+            });
+        }
+        for (auto& t : threads) t.join();
+        auto* err = error_slot_ptr(env.cfg.workspace_base, env.cfg.regions, PoolId::kW);
+        CHECK(err->record.epoch == 14u);
+        CHECK(err->record.code == static_cast<uint32_t>(ErrorCode::kGenerationError));
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.local_stop, 0u)) == 14u);
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == 0u);
+    }
+
+    std::printf("[PASS] test_resident6_lockfree_engine\n");
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -700,6 +888,7 @@ int main() {
     if (test_empty_experts_lockstep() != 0) return 1;
     if (test_initial_priority_order() != 0) return 1;
     if (test_abort_errors_and_timeout() != 0) return 1;
+    if (test_resident6_lockfree_engine() != 0) return 1;
     std::printf("ALL v2 Weights Pool CPU tests PASSED.\n");
     return 0;
 }

@@ -6,7 +6,7 @@
 
 #include <cstdint>
 
-#include <deep_gemm/megamoe_pooled/weights/engine.hpp>
+#include <deep_gemm/megamoe_pooled/weights/resident6.hpp>
 
 #ifdef __CCE__
 #include <deep_gemm/simd/mega_moe.hpp>
@@ -18,6 +18,7 @@ struct AivK32DoubleBufferExpander {
     static_assert(kMaxChunkK32 >= 1u && kMaxChunkK32 <= 5u,
                   "kMaxChunkK32 must be in [1, 5] (48..240 KiB double-buffered UB)");
 
+    static constexpr bool kSupportsExpandHook = true;
     static constexpr uint32_t kStripInBytes = kBlockN * (kMxGroupSize / 2u);   // 8 KiB
     static constexpr uint32_t kStripOutBytes = kBlockN * kMxGroupSize;         // 16 KiB
     static constexpr uint32_t kMaxInBytes = kMaxChunkK32 * kStripInBytes;
@@ -44,10 +45,10 @@ struct AivK32DoubleBufferExpander {
     // Expands [range.begin, range.end) across all N512 columns with continuous 2-stage
     // ping-pong UB double buffering. All PipeEvent tokens are strictly balanced on every
     // exit path (including 0-strip ranges and early abort).
-    template <typename StopFn>
+    template <bool HasHook = false, typename StopFn, typename HookFn = NoopExpandHook>
     __aicore__ inline bool expand_worker_slice(
         const WeightsPlan& plan, uint32_t layer_idx, uint32_t expert, uint32_t slot,
-        K32Range range, StopFn&& should_stop
+        K32Range range, StopFn&& should_stop, HookFn&& hook = NoopExpandHook{}
     ) {
         if (range.count() == 0u) return true;
 
@@ -110,6 +111,9 @@ struct AivK32DoubleBufferExpander {
                 k32 += chunk;
                 ++step;
             }
+            if constexpr (HasHook) {
+                hook();
+            }
         }
 
         // Consume trailing tokens from both ping-pong buffers (exact 1:1 balance).
@@ -139,7 +143,11 @@ __aicore__ inline void run_weights_pool_with_plan(
     __gm__ WeightsTraceBuffer* trace_buf = nullptr
 ) {
     AivK32DoubleBufferExpander<kMaxChunkK32> expander{};
-    run_weights_worker<DeviceMemOps>(plan, local_id, pool_size, expander, trace_buf);
+    if (use_resident6_for_opt(plan.reserved)) {
+        run_weights_worker_resident6<DeviceMemOps>(plan, local_id, pool_size, expander, trace_buf);
+    } else {
+        run_weights_worker<DeviceMemOps>(plan, local_id, pool_size, expander, trace_buf);
+    }
 }
 
 }  // namespace deep_gemm::megamoe_pooled::weights

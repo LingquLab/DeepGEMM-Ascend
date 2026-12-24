@@ -51,7 +51,6 @@ static_assert(kGmm2WatermarkHi >= 1u);
 enum class GmmTaskFlags : uint32_t {
     kNone = 0u,
     kIsLastWeightReader = 1u << 0,
-    kAllActReady = 1u << 1,
 };
 
 // Avoid alignas(>8) on device stack structs (Bisheng 15.0.5 AIC stack alignment quirk).
@@ -988,14 +987,6 @@ public:
                                                                : experts[bt.expert].w2_dispatched_blocks;
                 if (prev_dispatched + 1u >= experts[bt.expert].total_blocks) {
                     task_flags |= static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader);
-                }
-            }
-            // Bit 16 (65536): verify all ActReady[s, 0..A-1] == expected_gen once on dispatcher
-            // so all O=10 AIC tiles of this GMM2 block skip 9x inner-loop asc_load_dev + DSB_DDR.
-            if (layer == 2u && ((cfg.reserved & 65536u) != 0u)) {
-                const uint32_t num_act = is_routed ? A_routed : A_shared;
-                if (all_act_ready(s, bt.expected_gen, num_act, 0u)) {
-                    task_flags |= static_cast<uint32_t>(GmmTaskFlags::kAllActReady);
                 }
             }
             const uint32_t seq = hdr->job_tail_shadow;

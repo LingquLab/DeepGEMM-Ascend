@@ -23,6 +23,7 @@ namespace deep_gemm::megamoe_pooled::combine {
 inline constexpr uint32_t kSentinelPendingWindow = 64u;
 inline constexpr uint32_t kSentinelBatchLimit = 8u;
 inline constexpr uint32_t kSentinelMetaChunk = 1024u;
+inline constexpr uint32_t kSentinelSharedHeadStartTokens = 20u;
 inline constexpr uint64_t kSentinelQuietBackoffCycles = 1024u;
 inline constexpr uint64_t kSentinelStartupBackoffCycles = 18000u;
 inline constexpr uint32_t kWqeBatch = 64u;
@@ -142,23 +143,46 @@ __aicore__ inline ReduceRange reduce_range(uint32_t id, uint32_t n, uint32_t num
     return {begin, begin + q + (c_id < r ? 1u : 0u), 1u};
 }
 
-// Stage 15C sentinel token assignment:
-// - Interleave tokens across reducers so early/late arriving tokens balance
-//   uniformly across every reducer core (eliminating the 70.6 us R0..R23 skew).
-// - When dedicated reducers >= 16 (e.g. 24-AIV 8+16, 32-AIV 8+24), give 100%
-//   of tokens to dedicated reducers R0..R(g.reduce-1) so late-entering S1..S7
-//   never own tail tokens and never sit on the critical path.
-__aicore__ inline ReduceRange sentinel_reduce_range(uint32_t id, uint32_t n, uint32_t num_tokens) {
+// Stage 15C/15H sentinel token assignment:
+// - Interleave tokens across dedicated reducers so early/late arriving tokens
+//   balance uniformly across every reducer core.
+// - When dedicated reducers >= 16:
+//   - Standalone & 5-pool F=0: give 100% of tokens to R0..R(g.reduce-1) so
+//     late-entering S1..S7 never straggle the critical path.
+//   - 5-pool F>=1 (collab_shared_5pool): S1..S7 finish Send at G_end + ~24 us
+//     while 24 R cores need ~52 us; give R0..R(g.reduce-1) a 20-token head
+//     start interleaved over [0, split) and give S1..S7 contiguous slices over
+//     [split, num_tokens) (~17-18 tokens/core on BS=1024) so both groups finish
+//     together around G_end + ~45 us.
+__aicore__ inline ReduceRange sentinel_reduce_range(uint32_t id, uint32_t n, uint32_t num_tokens,
+                                                    bool collab_shared_5pool = false) {
     if (!num_tokens) return {0u, 0u, 1u};
     if (n <= 1u) return {0u, num_tokens, 1u};
     if (id == 0u) return {num_tokens, num_tokens, 1u};
     const auto g = groups(n);
     if (!g.send || !g.reduce) return {num_tokens, num_tokens, 1u};
     if (g.reduce >= 16u) {
-        if (id < g.send) return {num_tokens, num_tokens, 1u};
-        const uint32_t slot = id - g.send;
-        return slot < num_tokens ? ReduceRange{slot, num_tokens, g.reduce}
-                                 : ReduceRange{num_tokens, num_tokens, 1u};
+        uint32_t split = num_tokens;
+        const uint32_t collab = g.send - 1u;
+        if (collab_shared_5pool && collab) {
+            // Pure 32-bit math to avoid CCE __multi3 64-bit udiv lowering.
+            const uint32_t extra = g.reduce * kSentinelSharedHeadStartTokens;
+            if (num_tokens > extra) {
+                const uint32_t rem = ((num_tokens - extra) * collab) / (g.reduce + collab);
+                split = num_tokens - rem;
+            }
+        }
+        if (id >= g.send) {
+            const uint32_t slot = id - g.send;
+            return slot < split ? ReduceRange{slot, split, g.reduce}
+                                : ReduceRange{num_tokens, num_tokens, 1u};
+        }
+        if (split >= num_tokens) return {num_tokens, num_tokens, 1u};
+        const uint32_t rem = num_tokens - split;
+        const uint32_t c_id = id - 1u;
+        const uint32_t q = rem / collab, r = rem % collab;
+        const uint32_t begin = split + c_id * q + (c_id < r ? c_id : r);
+        return {begin, begin + q + (c_id < r ? 1u : 0u), 1u};
     }
     const uint32_t slot = reduce_slot(id, n);
     const uint32_t total = reduce_workers(n);

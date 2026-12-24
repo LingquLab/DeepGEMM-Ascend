@@ -817,10 +817,14 @@ struct Engine {
                 !(step_stop_clean ? io.local_stopped() : worker_stopped(StopSite::notify))) {
                 io.private_store(p.notify_done + id, io.run.epoch);
                 notified = true;
-                // Stage 15D: When dedicated reducers >= 16 own 100% of tokens,
-                // S1..S7 have 0 Reduce tokens; publish dummy ReduceDone right
-                // alongside NotifyDone so S1..S7 never straggle past R0..R23.
-                if (id > 0u && g.reduce >= 16u && !reduced) {
+                // Stage 15D/15H: When dedicated reducers >= 16 own 100% of
+                // tokens (standalone & 5-pool F=0), S1..S7 have 0 Reduce tokens;
+                // publish dummy ReduceDone right alongside NotifyDone. In 5-pool
+                // F>=1 (s_end == epoch && shared > 0), S1..S7 collaborate on
+                // tail tokens [split..num_tokens) inside reduce_sentinel().
+                const bool collab_shared = g.reduce >= 16u && io.run.shape.num_shared_experts > 0u &&
+                    io.load_relaxed(io.run.regions.s_end) == io.run.epoch;
+                if (id > 0u && g.reduce >= 16u && !collab_shared && !reduced) {
                     io.private_store(p.reduce_done + reduce_id, io.run.epoch);
                     reduced = true;
                 }
@@ -1177,7 +1181,8 @@ struct Engine {
                     io.load_relaxed(run.regions.route_ready) != run.epoch) return;
                 io.acquire_barrier();
                 if (workers > 1u && worker_stopped(StopSite::reduce)) return;
-                tokens = sentinel_reduce_range(id, workers, run.shape.num_tokens);
+                const bool collab_shared = g.reduce >= 16u && run.shape.num_shared_experts > 0u && s_done;
+                tokens = sentinel_reduce_range(id, workers, run.shape.num_tokens, collab_shared);
                 next_token = tokens.begin;
                 sentinel_cursor = tokens.begin;
                 sentinel_remaining = tokens.count();
@@ -1220,15 +1225,21 @@ struct Engine {
             uint64_t rot = shift ? ((sentinel_pending_mask >> shift) | (sentinel_pending_mask << (64u - shift)))
                                  : sentinel_pending_mask;
             uint32_t last_idx = sentinel_scan_cursor;
+            uint32_t scanned = 0u;
             while (rot && n < kSentinelBatchLimit) {
                 const uint32_t bit = first_set_bit(rot);
                 rot &= ~(uint64_t{1} << bit);
                 const uint32_t idx = (bit + shift) & 63u;
                 last_idx = idx;
+                ++scanned;
                 auto& item = sentinel_pending[idx];
                 if (speculative || io.probe_token_coarse(item.token, item.ids, item.count, item.probed)) {
                     ready_idx[n++] = idx;
                 }
+                // Stage 15H: Stop scanning and launch Reduce immediately once
+                // at least 1 ready token is found after probing 8 pending
+                // tokens (eliminates the +17 us post-G_end full-43 scan storm).
+                if (n > 0u && scanned >= kSentinelBatchLimit) break;
             }
             sentinel_scan_cursor = (last_idx + 1u) & 63u;
             if (n > 0u) {

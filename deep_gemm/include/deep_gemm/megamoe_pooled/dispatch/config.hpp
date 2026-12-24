@@ -146,7 +146,8 @@ inline constexpr uint64_t kSplit32DataFlag =
 
 //   DG_SPLIT32_ANTI_INCAST:
 //     0 = ascending peer order p=0..R-1 inside each SQ (baseline)
-//     1 = rotated peer order p=(self+step)%R inside each SQ to stagger per-peer incast
+//     1 = ring-rotated peer order p=(self+step)%R inside each SQ
+//     2 = XOR Latin-square peer order p=step^self (for power-of-2 R, staggers every 8p/16p/32p block!)
 #ifndef DG_SPLIT32_ANTI_INCAST
 #define DG_SPLIT32_ANTI_INCAST 0u
 #endif
@@ -528,7 +529,12 @@ inline void populate_split32_tx_static_tables(
                 for (uint32_t el = 0u; el < L; ++el) {
                     const uint32_t start = cursor;
                     for (uint32_t step = 0u; step < R; ++step) {
-                        const uint32_t p = (kSplit32AntiIncast != 0u) ? ((self + step) % R) : step;
+                        uint32_t p = step;
+                        if constexpr (kSplit32AntiIncast == 1u) {
+                            p = (self + step) % R;
+                        } else if constexpr (kSplit32AntiIncast == 2u) {
+                            p = ((R & (R - 1u)) == 0u) ? (step ^ self) : ((self + step) % R);
+                        }
                         if (p == self) continue;
                         const auto tgt = split32_route_target(mode, self, p, el);
                         if (tgt.worker == w && tgt.sq_slot == sq && tgt.phase == ph) {

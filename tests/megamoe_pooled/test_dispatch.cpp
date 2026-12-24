@@ -2827,6 +2827,14 @@ void test_split32_half16_and_16_8_7_balance() {
         CHECK(expert_ready_epoch(r1) == 19u && !expert_ready_final(r1) && expert_ready_rows(r1) == 16u);
         const uint64_t r2 = pack_expert_ready_64(42u, 512u, true);
         CHECK(expert_ready_epoch(r2) == 42u && expert_ready_final(r2) && expert_ready_rows(r2) == 512u);
+        if constexpr (kSplit32PackedInbox != 0u) {
+            const uint64_t r3 = pack_expert_ready_64(99u, 377u, true, 645u);
+            CHECK(expert_ready_epoch(r3) == 99u && expert_ready_final(r3) &&
+                  expert_ready_rows(r3) == 377u && expert_ready_base(r3) == 645u);
+            const uint64_t r4 = pack_expert_ready_64(100u, 1024u, false, 32767u);
+            CHECK(expert_ready_epoch(r4) == 100u && !expert_ready_final(r4) &&
+                  expert_ready_rows(r4) == 1024u && expert_ready_base(r4) == 32767u);
+        }
 
         ShapeConfig s{};
         s.num_ranks = 64u;
@@ -2843,19 +2851,27 @@ void test_split32_half16_and_16_8_7_balance() {
         const auto layout = compute_private_layout(
             s, false, 0u, 0u, 0u, kDefaultPayloadBatchRows, 0u, kMaxAIVCores, /*split32_mode=*/true);
         CHECK(layout.ok && layout.split32_mode);
-        CHECK(layout.src_slot_cap == 512u && layout.recv_slot_cap == 512u);
-        CHECK(layout.recv_payload_rows_per_src == 3072u);
-        CHECK(layout.recv_inbox_total_bytes < (1200ull << 20));  // ~992..998 MiB << 2 GiB
+        if constexpr (kSplit32PackedInbox != 0u) {
+            CHECK(layout.src_slot_cap == kSplit32PackedCapPerSrc && layout.recv_slot_cap == kSplit32PackedCapPerSrc);
+            CHECK(layout.recv_payload_rows_per_src == kSplit32PackedCapPerSrc);
+            const uint64_t expected_max = static_cast<uint64_t>(kSplit32PackedCapPerSrc) * 64ull * 5400ull + (1ull << 20);
+            CHECK(layout.recv_inbox_total_bytes < expected_max);
+        } else {
+            CHECK(layout.src_slot_cap == 512u && layout.recv_slot_cap == 512u);
+            CHECK(layout.recv_payload_rows_per_src == 3072u);
+            CHECK(layout.recv_inbox_total_bytes < (1200ull << 20));  // ~992..998 MiB << 2 GiB
+        }
         CHECK(layout.phase0_done_off > 0u && layout.ready_val_src_off > layout.phase0_done_off);
         CHECK(split32_sf_meta_off_bytes(160u) == 160u);
         CHECK(split32_sf_meta_stride_bytes(160u) == 192u);
         CHECK(split32_sf_meta_off_bytes(4u) == 8u);
         CHECK(split32_sf_meta_stride_bytes(4u) == 32u);
+        const uint64_t rows_per_src = layout.recv_payload_rows_per_src;
         if constexpr (kSplit32WqeMode == 1u) {
             CHECK(layout.inbox_sf_off == layout.inbox_payload_off + s.hidden);
         } else if constexpr (kSplit32WqeMode >= 2u) {
-            CHECK(layout.inbox_sf_off >= layout.inbox_payload_off + 64ull * 3072ull * s.hidden);
-            CHECK(layout.inbox_chunk_ready_off >= layout.inbox_sf_off + 64ull * 3072ull * 192ull);
+            CHECK(layout.inbox_sf_off >= layout.inbox_payload_off + 64ull * rows_per_src * s.hidden);
+            CHECK(layout.inbox_chunk_ready_off >= layout.inbox_sf_off + 64ull * rows_per_src * 192ull);
         }
 
         // Validate 31-SQ Split32 RunConfig acceptance & rejection of bad configs.

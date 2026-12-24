@@ -103,7 +103,7 @@ inline constexpr uint32_t kSplit32MaxPeersPerSq = 8u;
 inline constexpr uint32_t kSplit32Ranks = 64u;
 inline constexpr uint32_t kSplit32ReadyStrideBytes = 64u;  // 64 B RX slot stride, 8 B wire payload
 inline constexpr uint32_t kSplit32MaxBuckets = 64u;
-inline constexpr uint32_t kSplit32UbRouteCap = 64u;        // 64 rows/bucket = 4x BS1024 avg
+inline constexpr uint32_t kSplit32UbRouteCap = 128u;       // 128 rows/bucket (8 B packed) = 8x BS1024 avg, 0 UB growth
 inline constexpr uint32_t kSplit32MaxReadyValsPerWorker = 128u;
 inline constexpr uint32_t kSplit32ReadyFinalBit = 1u << 31;
 inline constexpr uint32_t kSplit32ReadyRowsMask = 0x7fffffffu;
@@ -146,10 +146,11 @@ inline constexpr uint64_t kSplit32DataFlag =
     (kSplit32OrderMode == 2u || kSplit32OrderMode == 3u) ? 0ull : 1ull;
 
 //   DG_SPLIT32_ANTI_INCAST:
-//     0 = ascending peer order p=0..R-1 inside each SQ (baseline)
-//     1 = rotated peer order p=(self+step)%R inside each SQ to stagger per-peer incast
+//     0 = ascending peer order p=0..R-1 inside each SQ (legacy)
+//     1 = ring-rotated peer order p=(self+step)%R inside each SQ
+//     2 = XOR Latin-square peer order p=step^self (for power-of-2 R, staggers every 8p/16p/32p block; default)
 #ifndef DG_SPLIT32_ANTI_INCAST
-#define DG_SPLIT32_ANTI_INCAST 0u
+#define DG_SPLIT32_ANTI_INCAST 2u
 #endif
 inline constexpr uint32_t kSplit32AntiIncast = static_cast<uint32_t>(DG_SPLIT32_ANTI_INCAST);
 
@@ -177,6 +178,54 @@ inline constexpr uint32_t kSplit32RxOnlyBlocks = static_cast<uint32_t>(DG_SPLIT3
 #ifndef DG_SPLIT32_CHUNK_ROWS
 #define DG_SPLIT32_CHUNK_ROWS 32u
 #endif
+
+//   DG_SPLIT32_COPY_ROWS:
+//     Max coalesced rows per UB stage in Split32 helper chunk copy (4, 8, or 16).
+//     4  = 3-stage 4-row pipeline (~24 KiB/stage)
+//     8  = 3-stage 8-row pipeline (~42 KiB/stage, 126.7 KiB total, 2x larger bursts)
+//     16 = 2-stage ping-pong 16-row pipeline (~84.5 KiB/stage, 169 KiB total, 4x fewer bursts)
+#ifndef DG_SPLIT32_COPY_ROWS
+#define DG_SPLIT32_COPY_ROWS 4u
+#endif
+inline constexpr uint32_t kSplit32CopyRows = static_cast<uint32_t>(DG_SPLIT32_COPY_ROWS);
+static_assert(kSplit32CopyRows == 4u || kSplit32CopyRows == 8u || kSplit32CopyRows == 16u,
+              "DG_SPLIT32_COPY_ROWS must be 4, 8, or 16");
+inline constexpr uint32_t kSplit32CopyStages = (kSplit32CopyRows >= 16u) ? 2u : 3u;
+
+//   DG_SPLIT32_E0_CLOS_FIRST:
+//     0 = FM+6p workers (w8..14) ring sq1 (FullMesh) before sq0 (6p CLOS) on all waves (default)
+//     1 = on Wave 0 (e0 only), w8..14 ring sq0 (6p CLOS) before sq1 (FullMesh) to remove e0 CLOS launch stagger
+#ifndef DG_SPLIT32_E0_CLOS_FIRST
+#define DG_SPLIT32_E0_CLOS_FIRST 0u
+#endif
+inline constexpr uint32_t kSplit32E0ClosFirst = static_cast<uint32_t>(DG_SPLIT32_E0_CLOS_FIRST);
+
+//   DG_SPLIT32_PACKED_INBOX:
+//     0 = fixed per-expert inbox [L, R, cap_per_exp] (legacy, ~992 MB @ EP64)
+//     1 = same-src cross-expert contiguous inbox [R, cap_per_src]; 15-bit base_row rides inside
+//         the existing 8 B count-in-Ready word (3x-6x smaller inbox, higher single-expert skew cap) (default)
+#ifndef DG_SPLIT32_PACKED_INBOX
+#define DG_SPLIT32_PACKED_INBOX 1u
+#endif
+inline constexpr uint32_t kSplit32PackedInbox = static_cast<uint32_t>(DG_SPLIT32_PACKED_INBOX);
+
+//   DG_SPLIT32_PACKED_CAP_PER_SRC:
+//     Per-source total inbox row capacity across all L experts when DG_SPLIT32_PACKED_INBOX=1
+//     (1024 -> 3x smaller inbox + 2x single-expert skew cap; 512 -> 6x smaller inbox).
+#ifndef DG_SPLIT32_PACKED_CAP_PER_SRC
+#define DG_SPLIT32_PACKED_CAP_PER_SRC 1024u
+#endif
+inline constexpr uint32_t kSplit32PackedCapPerSrc = static_cast<uint32_t>(DG_SPLIT32_PACKED_CAP_PER_SRC);
+static_assert(kSplit32PackedCapPerSrc > 0u && kSplit32PackedCapPerSrc <= 0x7fffu,
+              "DG_SPLIT32_PACKED_CAP_PER_SRC must fit in 15-bit Ready base_row");
+
+//   DG_SPLIT32_HOT_FIRST_ROWS:
+//     First-chunk streaming Ready row cap for hot buckets (cnt > 2 * HOT_FIRST_ROWS) so RX & AIC
+//     form Block 0 at ~25-27 us instead of stalling behind 80-124 rows. 0 disables; balanced (cnt<=32) untouched.
+#ifndef DG_SPLIT32_HOT_FIRST_ROWS
+#define DG_SPLIT32_HOT_FIRST_ROWS 16u
+#endif
+inline constexpr uint32_t kSplit32HotFirstRows = static_cast<uint32_t>(DG_SPLIT32_HOT_FIRST_ROWS);
 
 inline constexpr uint64_t kDispatchTileXRFastMagic = 0x4447465751453034ULL;     // "DGFWQE04"
 inline constexpr uint64_t kDispatchTileXRCompactMagic = 0x4447465751453035ULL;  // "DGFWQE05" (128 B compact QP)
@@ -375,7 +424,13 @@ DG_DISPATCH_SIMT_CALLEE constexpr Split32RouteTarget split32_route_target(
         return Split32RouteTarget{static_cast<uint8_t>(w), 1u, ph, 0u};
     }
     const uint32_t idx6 = (y >> 2u) * 3u + ((y & 3u) - 1u);
-    const uint32_t rot6 = is_8p_group ? (e_local * 2u) : (e_local * 4u);
+    // Offset same-half16 vs other-half16 by +4 SQs so EVERY single expert e_local independently
+    // achieves exact 3:3:3:3:3:3:3:3 inter-cab (down from 4:2) and 2..3 intra-cab (down from 3:1)
+    // balance, while preserving exact per-phase (9/SQ) and 6-expert totals.
+    const uint32_t rot6 = is_8p_group
+        ? (((e_local & 1u) * 4u) + (((e_local >> 1u) & 3u) == 0u ? 2u
+                                   : (((e_local >> 1u) & 3u) == 2u ? 3u : 4u)))
+        : (((half16_group(r) == half16_group(p)) ? 4u : 0u) + e_local * 4u);
     const uint32_t q6 = (idx6 + rot6 + r) & 7u;
     const uint32_t w = intra_cab
         ? ((q6 < 4u) ? q6 : (4u + q6))
@@ -383,9 +438,19 @@ DG_DISPATCH_SIMT_CALLEE constexpr Split32RouteTarget split32_route_target(
     return Split32RouteTarget{static_cast<uint8_t>(w), 0u, ph, 0u};
 }
 
+inline constexpr uint32_t kSplit32PackedRowsMask = 0xffffu;
+inline constexpr uint32_t kSplit32PackedBaseShift = 16u;
+inline constexpr uint32_t kSplit32PackedBaseMask = 0x7fffu;
+
 DG_DISPATCH_SIMT_CALLEE constexpr uint64_t pack_expert_ready_64(
-    uint32_t epoch, uint32_t arrived_rows, bool is_final
+    uint32_t epoch, uint32_t arrived_rows, bool is_final, uint32_t base_row = 0u
 ) {
+    if constexpr (kSplit32PackedInbox != 0u) {
+        return (static_cast<uint64_t>(epoch) << 32u) |
+               (is_final ? static_cast<uint64_t>(kSplit32ReadyFinalBit) : 0ull) |
+               (static_cast<uint64_t>(base_row & kSplit32PackedBaseMask) << kSplit32PackedBaseShift) |
+               static_cast<uint64_t>(arrived_rows & kSplit32PackedRowsMask);
+    }
     return (static_cast<uint64_t>(epoch) << 32u) |
            (is_final ? static_cast<uint64_t>(kSplit32ReadyFinalBit) : 0ull) |
            static_cast<uint64_t>(arrived_rows & kSplit32ReadyRowsMask);
@@ -400,7 +465,17 @@ DG_DISPATCH_SIMT_CALLEE constexpr bool expert_ready_final(uint64_t packed) {
 }
 
 DG_DISPATCH_SIMT_CALLEE constexpr uint32_t expert_ready_rows(uint64_t packed) {
+    if constexpr (kSplit32PackedInbox != 0u) {
+        return static_cast<uint32_t>(packed) & kSplit32PackedRowsMask;
+    }
     return static_cast<uint32_t>(packed) & kSplit32ReadyRowsMask;
+}
+
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t expert_ready_base(uint64_t packed) {
+    if constexpr (kSplit32PackedInbox != 0u) {
+        return (static_cast<uint32_t>(packed) >> kSplit32PackedBaseShift) & kSplit32PackedBaseMask;
+    }
+    return 0u;
 }
 
 struct alignas(16) Split32BucketInfo {
@@ -469,7 +544,12 @@ inline void populate_split32_tx_static_tables(
                 for (uint32_t el = 0u; el < L; ++el) {
                     const uint32_t start = cursor;
                     for (uint32_t step = 0u; step < R; ++step) {
-                        const uint32_t p = (kSplit32AntiIncast != 0u) ? ((self + step) % R) : step;
+                        uint32_t p = step;
+                        if constexpr (kSplit32AntiIncast == 1u) {
+                            p = (self + step) % R;
+                        } else if constexpr (kSplit32AntiIncast == 2u) {
+                            p = ((R & (R - 1u)) == 0u) ? (step ^ self) : ((self + step) % R);
+                        }
                         if (p == self) continue;
                         const auto tgt = split32_route_target(mode, self, p, el);
                         if (tgt.worker == w && tgt.sq_slot == sq && tgt.phase == ph) {
@@ -506,6 +586,22 @@ inline void populate_split32_tx_static_tables(
                     const uint32_t gidx = ((ph * kSplit32MaxSqsPerTx + sq) * L + el) * 2u;
                     tbl.group_span[gidx + 0u] = start;
                     tbl.group_span[gidx + 1u] = cursor;
+                }
+            }
+        }
+        if constexpr (kSplit32PackedInbox != 0u) {
+            // Mark unowned experts strictly below the highest owned expert on each owned peer as 0xfe
+            // (NEED_CNT) so TX scan skips ~96% of unowned experts instead of atomic-counting all 384!
+            for (uint32_t p = 0u; p < R; ++p) {
+                bool seen_owned = false;
+                for (uint32_t step = 0u; step < L; ++step) {
+                    const uint32_t el = L - 1u - step;
+                    const uint32_t idx = p * L + el;
+                    if (tbl.own_map[idx] < kSplit32MaxBuckets) {
+                        seen_owned = true;
+                    } else if (seen_owned) {
+                        tbl.own_map[idx] = uint8_t{0xfeu};
+                    }
                 }
             }
         }
@@ -877,24 +973,28 @@ inline constexpr uint32_t kSplit32HelperRingDepth = 128u;
 inline constexpr uint32_t kSplit32GlobalWorkRingCap = kSplit32PoolSize * kSplit32HelperRingDepth;  // 4096
 inline constexpr uint64_t kSplit32DummyTicketPayload = ~uint64_t{0};
 
-struct alignas(64) Split32BlockJob {
-    // Cache line 0: immutable block header (written ONCE by m==0, shared by all 7 helpers!)
-    uint32_t epoch;
+struct alignas(32) Split32ChunkMeta {
     uint32_t b;
     uint32_t slot;
     uint32_t gen;
     uint32_t valid;
     uint32_t owner_id;
-    uint32_t pad0[10];
-    // Cache line 1: atomic remaining chunk counter (disjoint cache line from header)
-    uint32_t rem_chunks;
-    uint32_t pad1[15];
-    // Contiguous row arrays: helper DMAs ONLY its 16-row slice (3 x 64 B = 192 B!)
-    uint32_t row_src[kBlockM];
-    uint32_t row_token[kBlockM];
-    uint32_t row_seq[kBlockM];
+    uint32_t pad[3];
+    uint32_t row_src[kSplit32ChunkRows];
+    uint32_t row_token[kSplit32ChunkRows];
+    uint32_t row_seq[kSplit32ChunkRows];
 };
-static_assert(sizeof(Split32BlockJob) == 1664u);
+static_assert(sizeof(Split32ChunkMeta) == 32u + 3u * kSplit32ChunkRows * sizeof(uint32_t));
+static_assert((sizeof(Split32ChunkMeta) % kMteAlignBytes) == 0u);
+
+struct alignas(64) Split32BlockJob {
+    // Cache line 0: atomic remaining chunk counter (isolated on its own 64 B cache line)
+    uint32_t rem_chunks;
+    uint32_t pad0[15];
+    // Per-chunk contiguous header + [row_src, row_token, row_seq]: 1 single MTE2 DMA!
+    Split32ChunkMeta chunks[kSplit32ChunksPerBlock];
+};
+static_assert((sizeof(Split32BlockJob) % 64u) == 0u);
 
 struct alignas(64) Split32TicketSlot {
     uint64_t stamp;    // (epoch << 32) | my_seq
@@ -1150,12 +1250,18 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
     const uint32_t raw_cap = static_cast<uint32_t>(p_tmax);
     // For large worlds (R >= 32, e.g. EP64 Tmax=1024), cap per-source total inbox capacity at
     // 3072 rows so d_recv_inbox stays ~1.0 GiB < TileXR 2 GiB limit.
-    // In split32_mode, each (e_local, src) gets its own independent fixed slice of cap_per_exp = 3072 / L
-    // rows (512 rows/expert at L=6, 32x BS1024 average load).
+    // In split32_mode:
+    //   - Legacy (kSplit32PackedInbox == 0): each (e_local, src) gets cap_per_exp = 3072 / L (512 @ L=6).
+    //   - Packed (kSplit32PackedInbox != 0): each src shares one contiguous [R, cap_per_src] inbox
+    //     across all L experts (default cap_per_src = 1024 -> 3x smaller inbox & 2x single-expert cap).
     const uint32_t default_cap = split32_mode
-        ? ((s.num_ranks >= 32u && raw_cap > 3072u / static_cast<uint32_t>(L))
-               ? (3072u / static_cast<uint32_t>(L))
-               : raw_cap)
+        ? ((kSplit32PackedInbox != 0u)
+               ? ((s.num_ranks >= 32u && raw_cap > kSplit32PackedCapPerSrc)
+                      ? kSplit32PackedCapPerSrc
+                      : raw_cap)
+               : ((s.num_ranks >= 32u && raw_cap > 3072u / static_cast<uint32_t>(L))
+                      ? (3072u / static_cast<uint32_t>(L))
+                      : raw_cap))
         : ((s.num_ranks >= 32u && raw_cap > 3072u) ? 3072u : raw_cap);
     if (default_cap == 0u) return l;
     l.compact_return_id = compact_return_id;
@@ -1168,7 +1274,11 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
 
     // Multi-rank push inbox needs per-source payload capacity.
     l.recv_payload_rows_per_src = (R > 1u)
-        ? (split32_mode ? static_cast<uint32_t>(L * l.recv_slot_cap) : default_cap)
+        ? (split32_mode
+               ? ((kSplit32PackedInbox != 0u)
+                      ? l.recv_slot_cap
+                      : static_cast<uint32_t>(L * l.recv_slot_cap))
+               : default_cap)
         : 0u;
     l.max_batches_per_src = (R > 1u) ? ceil_div_u32(l.recv_payload_rows_per_src, payload_batch_rows) : 0u;
     l.send_staging_rows = (R > 1u) ? send_staging_rows_override : 0u;
@@ -1196,10 +1306,12 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
         if (!compact_return_id && R <= kArrivalRanks && L <= kFastWqeMaxLocalExperts) {
             const uint64_t batch_rows_total = split32_mode ? (R * L * l.src_slot_cap) : (R * default_cap);
             if (!detail::alloc_subregion(c_send, batch_rows_total, sizeof(uint64_t), l.batch_meta_src_off)) return l;
-            const uint64_t sf_elem_bytes = (split32_mode && kSplit32WqeMode >= 2u)
-                ? static_cast<uint64_t>(split32_sf_meta_stride_bytes(static_cast<uint32_t>(sf1_row_bytes(s.hidden))))
-                : sf1_row_bytes(s.hidden);
-            if (!detail::alloc_subregion(c_send, batch_rows_total, sf_elem_bytes, l.batch_sf_src_off)) return l;
+            if (!split32_mode || kSplit32WqeMode >= 2u) {
+                const uint64_t sf_elem_bytes = (split32_mode && kSplit32WqeMode >= 2u)
+                    ? static_cast<uint64_t>(split32_sf_meta_stride_bytes(static_cast<uint32_t>(sf1_row_bytes(s.hidden))))
+                    : sf1_row_bytes(s.hidden);
+                if (!detail::alloc_subregion(c_send, batch_rows_total, sf_elem_bytes, l.batch_sf_src_off)) return l;
+            }
         }
         if (split32_mode) {
             if (!detail::alloc_subregion(c_send, kSplit32TxWorkers, kSplit32ReadyStrideBytes, l.phase0_done_off)) return l;
@@ -1246,9 +1358,13 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
         if (!detail::alloc_subregion(c_recv, r_l, sizeof(uint64_t), l.inbox_counts_off)) return l;
     }
 
-    uint64_t rl_cap = 0u;
-    if (!detail::mul_u64_safe(r_l, l.recv_slot_cap, rl_cap)) return l;
-    if (!detail::alloc_subregion(c_recv, rl_cap, l.meta_entry_bytes, l.inbox_meta_off)) return l;
+    uint64_t meta_slots = 0u;
+    if (split32_mode && kSplit32PackedInbox != 0u) {
+        if (!detail::mul_u64_safe(R, l.recv_slot_cap, meta_slots)) return l;
+    } else {
+        if (!detail::mul_u64_safe(r_l, l.recv_slot_cap, meta_slots)) return l;
+    }
+    if (!detail::alloc_subregion(c_recv, meta_slots, l.meta_entry_bytes, l.inbox_meta_off)) return l;
 
     uint64_t r_payload_rows = 0u;
     if (!detail::mul_u64_safe(R, l.recv_payload_rows_per_src, r_payload_rows)) return l;

@@ -187,6 +187,7 @@ void vf_split32_tx_init_map(
     __ubuf__ Split32BucketInfo* ub_bucket_info,
     __ubuf__ uint32_t* ub_group_span,
     __ubuf__ uint32_t* ub_err,
+    __ubuf__ uint32_t* ub_exp_base,
     uint32_t mode_u32,
     uint32_t R,
     uint32_t L,
@@ -203,7 +204,12 @@ void vf_split32_tx_init_map(
     const uint32_t num_groups = num_phases * kSplit32MaxSqsPerTx * L;
 
     if (tid < 8u) ub_err[tid] = 0u;
-    if (tid < E) ub_own_map[tid] = uint8_t{0xffu};
+    for (uint32_t e = tid; e < E; e += kDispatchSimtMetaThreads) {
+        ub_own_map[e] = uint8_t{0xffu};
+        if constexpr (kSplit32PackedInbox != 0u) {
+            ub_exp_base[e] = 0u;
+        }
+    }
     if (tid < kSplit32MaxBuckets) ub_bucket_cnt[tid] = 0u;
     if (tid < 2u * kSplit32MaxSqsPerTx * L * 2u) ub_group_span[tid] = 0u;
     asc_syncthreads();
@@ -300,31 +306,56 @@ void vf_split32_tx_init_map(
             }
         }
     }
+    if constexpr (kSplit32PackedInbox != 0u) {
+        asc_syncthreads();
+        if (tid < R) {
+            bool seen_owned = false;
+            for (uint32_t step = 0u; step < L; ++step) {
+                const uint32_t el = L - 1u - step;
+                const uint32_t idx = tid * L + el;
+                if (ub_own_map[idx] < kSplit32MaxBuckets) {
+                    seen_owned = true;
+                } else if (seen_owned) {
+                    ub_own_map[idx] = uint8_t{0xfeu};
+                }
+            }
+        }
+    }
 }
 
 inline constexpr uint32_t kSplit32ScanThreads = 1024u;
 
 // 1024-thread pure-UB SIMT VF: scans single-shot MTE2-loaded topk_idx from UB (6 iters/thread @ 6144!).
-template <uint32_t TopK, bool ZeroCounters = false>
+// When CountPacked=false (default for WQE_MODE<=1 single-chunk packed inbox), skips 0xfe counting
+// completely so Wave 0 (e0, base_row=0) ignites the wire at baseline t=6.6 us, and
+// vf_split32_tx_count_packed_bases runs right after e0 Doorbells (100% hidden behind e0 wire flight!).
+template <uint32_t TopK, bool ZeroCounters = false, bool CountPacked = false, bool FinalizeBases = false>
 __simt_vf__ __aicore__ __launch_bounds__(kSplit32ScanThreads)
 void vf_split32_tx_route_ub(
     __ubuf__ const uint64_t* ub_idx,
     __gm__ const uint32_t* topk_weights,
     __ubuf__ const uint8_t* ub_own_map,
-    __ubuf__ UbRouteEntry* ub_routes,
+    __ubuf__ Split32UbRouteEntry* ub_routes,
     __ubuf__ uint32_t* ub_bucket_cnt,
     __ubuf__ uint32_t* ub_err,
+    __ubuf__ uint32_t* ub_exp_base,
     __gm__ SrcRouteEntry* src_routes,
     uint32_t li_begin,
     uint32_t li_count,
     uint32_t runtime_p,
+    uint32_t R,
+    uint32_t L,
     uint32_t E,
-    uint32_t cap_per_exp
+    uint32_t cap_per_exp,
+    uint32_t recv_cap_per_src
 ) {
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     if constexpr (ZeroCounters) {
         if (tid < 8u) ub_err[tid] = 0u;
         if (tid < kSplit32MaxBuckets) ub_bucket_cnt[tid] = 0u;
+        if constexpr (CountPacked && kSplit32PackedInbox != 0u) {
+            for (uint32_t i = tid; i < E; i += kSplit32ScanThreads) ub_exp_base[i] = 0u;
+        }
         asc_syncthreads();
     }
     const uint32_t P = TopK ? TopK : runtime_p;
@@ -342,7 +373,14 @@ void vf_split32_tx_route_ub(
             continue;
         }
         const uint8_t bucket = ub_own_map[e];
-        if (bucket == uint8_t{0xffu}) continue;
+        if (bucket >= kSplit32MaxBuckets) {
+            if constexpr (CountPacked && kSplit32PackedInbox != 0u) {
+                if (bucket == uint8_t{0xfeu}) {
+                    asc_atomic_add(ub_exp_base + e, 1u);
+                }
+            }
+            continue;
+        }
         const uint32_t slot = asc_atomic_add(ub_bucket_cnt + bucket, 1u);
         if (slot >= cap_per_exp) {
             if (asc_atomic_add(ub_err, 1u) == 0u) {
@@ -356,7 +394,7 @@ void vf_split32_tx_route_ub(
         const uint32_t t = li / P;
         if (slot < kSplit32UbRouteCap) {
             auto* uent = ub_routes + static_cast<uint32_t>(bucket) * kSplit32UbRouteCap + slot;
-            uent->wire_meta = static_cast<uint64_t>(li);
+            uent->li = li;
             uent->token = t;
         } else {
             auto* entry = src_routes + e * cap_per_exp + slot;
@@ -364,6 +402,83 @@ void vf_split32_tx_route_ub(
             const uint32_t alpha = (topk_weights != nullptr) ? topk_weights[li] : 0u;
             const uint64_t hi_pair = (static_cast<uint64_t>(t) << 32u) | static_cast<uint64_t>(alpha);
             asc_stcg(reinterpret_cast<__gm__ uint64_t*>(&entry->alpha_bits), hi_pair);
+        }
+    }
+    if constexpr (CountPacked && FinalizeBases && kSplit32PackedInbox != 0u) {
+        asc_syncthreads();
+        if (tid < R) {
+            uint32_t sum = 0u;
+            for (uint32_t el = 0u; el < L; ++el) {
+                const uint32_t idx = tid * L + el;
+                const uint8_t tag = ub_own_map[idx];
+                uint32_t c = 0u;
+                if (tag < kSplit32MaxBuckets) {
+                    c = ub_bucket_cnt[tag];
+                    ub_exp_base[idx] = sum;
+                    if (sum + c > recv_cap_per_src) {
+                        if (asc_atomic_add(ub_err, 1u) == 0u) {
+                            ub_err[1] = static_cast<uint32_t>(ErrorCode::kInsufficientCapacity);
+                            ub_err[2] = idx;
+                            ub_err[3] = recv_cap_per_src;
+                            ub_err[4] = sum + c;
+                        }
+                    }
+                } else if (tag == uint8_t{0xfeu}) {
+                    c = ub_exp_base[idx];
+                }
+                sum += c;
+            }
+        }
+    }
+}
+
+// 1024-thread pure-UB SIMT VF: computes sparse 0xfe base_row offsets for e1..eL-1 directly from the
+// already-UB-resident topk_idx right AFTER e0 Doorbells have ignited the wire (~2 us, 100% overlapped!).
+template <int = 0>
+__simt_vf__ __aicore__ __launch_bounds__(kSplit32ScanThreads)
+void vf_split32_tx_count_packed_bases(
+    __ubuf__ const uint64_t* ub_idx,
+    __ubuf__ const uint8_t* ub_own_map,
+    __ubuf__ const uint32_t* ub_bucket_cnt,
+    __ubuf__ uint32_t* ub_exp_base,
+    __ubuf__ uint32_t* ub_err,
+    uint32_t li_count,
+    uint32_t R,
+    uint32_t L,
+    uint32_t E,
+    uint32_t recv_cap_per_src
+) {
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    for (uint32_t i = tid; i < E; i += kSplit32ScanThreads) ub_exp_base[i] = 0u;
+    asc_syncthreads();
+    for (uint32_t k = tid; k < li_count; k += kSplit32ScanThreads) {
+        const uint64_t e = ub_idx[k];
+        if (e < E && ub_own_map[e] == uint8_t{0xfeu}) {
+            asc_atomic_add(ub_exp_base + e, 1u);
+        }
+    }
+    asc_syncthreads();
+    if (tid < R) {
+        uint32_t sum = 0u;
+        for (uint32_t el = 0u; el < L; ++el) {
+            const uint32_t idx = tid * L + el;
+            const uint8_t tag = ub_own_map[idx];
+            uint32_t c = 0u;
+            if (tag < kSplit32MaxBuckets) {
+                c = ub_bucket_cnt[tag];
+                ub_exp_base[idx] = sum;
+                if (sum + c > recv_cap_per_src) {
+                    if (asc_atomic_add(ub_err, 1u) == 0u) {
+                        ub_err[1] = static_cast<uint32_t>(ErrorCode::kInsufficientCapacity);
+                        ub_err[2] = idx;
+                        ub_err[3] = recv_cap_per_src;
+                        ub_err[4] = sum + c;
+                    }
+                }
+            } else if (tag == uint8_t{0xfeu}) {
+                c = ub_exp_base[idx];
+            }
+            sum += c;
         }
     }
 }
@@ -404,6 +519,7 @@ void vf_split32_rx_route_ub(
     uint32_t Tmax,
     uint32_t runtime_p,
     uint32_t E,
+    uint32_t self_rank_e0,
     uint32_t self_global_e,
     uint32_t cap_per_exp,
     uint32_t self_meta_stride_u64 = 1u
@@ -439,7 +555,13 @@ void vf_split32_rx_route_ub(
             continue;
         }
         if constexpr (CollectSelf) {
-            if (static_cast<uint32_t>(e) == self_global_e) {
+            const uint32_t eu = static_cast<uint32_t>(e);
+            if constexpr (kSplit32PackedInbox != 0u) {
+                if (eu >= self_rank_e0 && eu < self_global_e) {
+                    asc_atomic_add(ub_err + 7u, 1u);
+                }
+            }
+            if (eu == self_global_e) {
                 const uint32_t slot = asc_atomic_add(ub_self_cnt, 1u);
                 if (slot >= cap_per_exp) {
                     if (asc_atomic_add(ub_err, 1u) == 0u) {
@@ -455,8 +577,15 @@ void vf_split32_rx_route_ub(
                 if (slot < kSplit32RxSelfUbCap) {
                     ub_self_routes[slot].wire_meta = wm;
                     ub_self_routes[slot].token = t;
-                } else {
+                } else if constexpr (kSplit32PackedInbox == 0u) {
                     asc_stcg(self_meta_gm + static_cast<uint64_t>(slot) * self_meta_stride_u64, wm);
+                } else {
+                    if (asc_atomic_add(ub_err, 1u) == 0u) {
+                        ub_err[1] = static_cast<uint32_t>(ErrorCode::kInsufficientCapacity);
+                        ub_err[2] = self_global_e;
+                        ub_err[3] = kSplit32RxSelfUbCap;
+                        ub_err[4] = slot + 1u;
+                    }
                 }
             }
         }
@@ -556,10 +685,15 @@ void vf_split32_probe_arrivals(
                 const uint64_t packed = asc_ldcg(ready_base + slot_idx * kStrideU64);
                 if (expert_ready_epoch(packed) == epoch) {
                     const uint32_t arr = expert_ready_rows(packed);
+                    const uint32_t b_row = expert_ready_base(packed);
                     const bool fin = expert_ready_final(packed);
-                    if (arr > cap_per_exp) {
-                        overflow = arr;
+                    const uint32_t end_row = (kSplit32PackedInbox != 0u) ? (b_row + arr) : arr;
+                    if (end_row > cap_per_exp) {
+                        overflow = end_row;
                     } else {
+                        if constexpr (kSplit32PackedInbox != 0u) {
+                            p->base = b_row;
+                        }
                         if (arr > p->arrived) p->arrived = arr;
                         if (fin) {
                             p->count = arr;
@@ -620,7 +754,9 @@ void vf_split32_probe_arrivals(
         auto* seg = segments + j + (group && a != 0u);
         seg->src = src;
         seg->local_row = p->used;
-        seg->payload_row = (my_e * R + src) * cap_per_exp + p->used;
+        seg->payload_row = (kSplit32PackedInbox != 0u)
+            ? (src * cap_per_exp + p->base + p->used)
+            : ((my_e * R + src) * cap_per_exp + p->used);
         seg->dst_row = pos + (group ? available[0] : 0u);
         p->used += take;
     }
@@ -675,14 +811,14 @@ void vf_split32_emit_block_plan(
         asc_stcg(block_desc_gm + 3u, e_local);
         asc_stcg(block_desc_gm + 4u, first);
         asc_stcg(block_desc_gm + 5u, valid);
-        if (job != nullptr) {
-            asc_stcg(&job->epoch, epoch);
-            asc_stcg(&job->b, b);
-            asc_stcg(&job->slot, slot);
-            asc_stcg(&job->gen, gen);
-            asc_stcg(&job->valid, valid);
-            asc_stcg(&job->owner_id, owner_id);
-        }
+    }
+    if (job != nullptr && m < kSplit32ChunksPerBlock) {
+        auto* cm = job->chunks + m;
+        asc_stcg(&cm->b, b);
+        asc_stcg(&cm->slot, slot);
+        asc_stcg(&cm->gen, gen);
+        asc_stcg(&cm->valid, valid);
+        asc_stcg(&cm->owner_id, owner_id);
     }
 
     if (m < valid) {
@@ -731,9 +867,12 @@ void vf_split32_emit_block_plan(
             ub_row_seq[m] = flat_row;
             ub_src_end[m] = (lo + 1u < nseg) ? segments[lo + 1u].dst_row : valid;
             if (job != nullptr && (kSplit32RxMode == 1u || kSplit32RxMode == 2u || m >= kSplit32ChunkRows)) {
-                asc_stcg(job->row_src + m, copy_src);
-                asc_stcg(job->row_token + m, token);
-                asc_stcg(job->row_seq + m, flat_row);
+                const uint32_t c_id = m / kSplit32ChunkRows;
+                const uint32_t c_off = m - c_id * kSplit32ChunkRows;
+                auto* cm = job->chunks + c_id;
+                asc_stcg(cm->row_src + c_off, copy_src);
+                asc_stcg(cm->row_token + c_off, token);
+                asc_stcg(cm->row_seq + c_off, flat_row);
             }
         }
     }
@@ -790,6 +929,27 @@ void vf_split32_emit_block_plan(
             asc_threadfence();
         }
     }
+}
+
+// 1-warp SIMT local-abort poll: replaces 1 + kNumPools (6) serial scalar asc_load_dev reads
+// (~1.4 us) with 1 parallel asc_ldcg + asc_ballot (~0.35 us) on the DEnd critical path.
+template <int = 0>
+__simt_vf__ __aicore__ __launch_bounds__(kSimtWarpSize)
+void vf_poll_local_abort(
+    __gm__ uint32_t* local_stop_ptr,
+    __gm__ uint32_t* abort_slots_ptr,
+    uint32_t epoch, __ubuf__ uint32_t* out_hit
+) {
+    constexpr uint32_t kSigWords = static_cast<uint32_t>(kSignalStrideBytes / sizeof(uint32_t));
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    bool hit = false;
+    if (lane == 0u) {
+        if (asc_ldcg(local_stop_ptr) == epoch) hit = true;
+    } else if (lane <= kNumPools) {
+        if (asc_ldcg(abort_slots_ptr + (lane - 1u) * kSigWords) == epoch) hit = true;
+    }
+    const uint32_t mask = asc_ballot(hit);
+    if (lane == 0u) out_hit[0] = mask;
 }
 
 // 1-warp SIMT abort poll: replaces 1 + kNumPools + R (70) serial scalar asc_load_dev reads
@@ -1826,6 +1986,7 @@ struct DeviceIO {
     uint32_t segment_off = kArrivalSegmentsOff, reserved_b = kNone, issued_prefix = 0u;
     uint32_t early_b = kNone, early_begin = 0u, early_end = 0u;
     PayloadRing payload;
+    PayloadRingN<kSplit32CopyStages> split32_payload;
     uint32_t rx_slot = 0u, rx_valid = 0u, rx_row = 0u, rx_inline_blocks = 0u;
     bool rx_advanced = false;
     uint32_t task_count = 0u, task_cursor = 0u, next_ring_slot = 0u;
@@ -1979,12 +2140,14 @@ struct DeviceIO {
     }
 
     __aicore__ bool local_abort_active() const {
-        const uint32_t ep = run.epoch;
-        if (DeviceMemOps::load32(signal_ptr(run.workspace_base, run.regions.local_stop, 0u)) == ep) return true;
-        for (uint32_t p = 0u; p < kNumPools; ++p) {
-            if (DeviceMemOps::load32(signal_ptr(run.workspace_base, run.regions.abort_slots, p)) == ep) return true;
-        }
-        return false;
+        auto* out = ub_at<uint32_t>(kUbStopResOff);
+        asc_vf_call<vf_poll_local_abort<>>(
+            dim3(kSimtWarpSize, 1, 1),
+            signal_ptr(run.workspace_base, run.regions.local_stop, 0u),
+            signal_ptr(run.workspace_base, run.regions.abort_slots, 0u),
+            run.epoch, out);
+        pipe_fence<PIPE_V, PIPE_S>(5u);
+        return out[0] != 0u;
     }
 
     __aicore__ uint32_t transport_error() const {
@@ -3396,6 +3559,7 @@ struct DeviceIO {
     __aicore__ void close_payload() {
         if (rx_valid && rx_row == rx_valid) wait<PIPE_MTE3, PIPE_S>(PipeEvent<PIPE_MTE3, PIPE_S>{kRxDone});
         payload.close();
+        split32_payload.close();
     }
 
     __aicore__ void emit_shared_block_plan_ub(
@@ -4379,16 +4543,25 @@ struct DeviceIO {
     }
 
     template <uint32_t TopK>
-    __aicore__ void split32_tx_scan_ub(const DispatchPrivateLayout& l, uint32_t first_chunk_li, bool zero_counters) {
+    __aicore__ void split32_tx_scan_ub(
+        const DispatchPrivateLayout& l, uint32_t first_chunk_li, bool zero_counters, bool defer_packed_bases
+    ) {
         const auto& shape = run.shape;
         const uint32_t P = TopK ? TopK : shape.num_topk;
+        const uint32_t R = shape.num_ranks;
+        const uint32_t L = shape.local_experts();
+        const uint32_t E = shape.num_experts;
         const uint32_t total_li = shape.num_tokens * P;
+        auto* ub_exp_base = ub_at<uint32_t>(kUbS32ExpBaseOff);
         if (total_li == 0u) {
             if (zero_counters) {
                 auto* ub_err = ub_at<uint32_t>(kUbS32ErrOff);
                 auto* ub_cnt = ub_at<uint32_t>(kUbS32BucketCntOff);
                 for (uint32_t i = 0u; i < 8u; ++i) ub_err[i] = 0u;
                 for (uint32_t i = 0u; i < kSplit32MaxBuckets; ++i) ub_cnt[i] = 0u;
+                if constexpr (kSplit32PackedInbox != 0u) {
+                    for (uint32_t i = 0u; i < E; ++i) ub_exp_base[i] = 0u;
+                }
             }
             return;
         }
@@ -4404,35 +4577,78 @@ struct DeviceIO {
 
         // First chunk (entire 48 KiB topk_idx for T<=1024, P<=6!) was already DMA'd on PIPE_MTE2.
         wait<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{0u});
-        if (zero_counters) {
-            asc_vf_call<vf_split32_tx_route_ub<TopK, true>>(
+        const bool single_chunk = (first_chunk_li >= total_li);
+        if (defer_packed_bases && single_chunk) {
+            if (zero_counters) {
+                asc_vf_call<vf_split32_tx_route_ub<TopK, true, false, false>>(
+                    dim3(kSplit32ScanThreads, 1, 1),
+                    ub_idx, weights_gm,
+                    ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<Split32UbRouteEntry>(kUbS32RoutesOff),
+                    ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff), ub_exp_base,
+                    routes, 0u, first_chunk_li, P, R, L, E, l.src_slot_cap, l.recv_slot_cap);
+            } else {
+                asc_vf_call<vf_split32_tx_route_ub<TopK, false, false, false>>(
+                    dim3(kSplit32ScanThreads, 1, 1),
+                    ub_idx, weights_gm,
+                    ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<Split32UbRouteEntry>(kUbS32RoutesOff),
+                    ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff), ub_exp_base,
+                    routes, 0u, first_chunk_li, P, R, L, E, l.src_slot_cap, l.recv_slot_cap);
+            }
+            return;
+        }
+        if (zero_counters && single_chunk) {
+            asc_vf_call<vf_split32_tx_route_ub<TopK, true, true, true>>(
                 dim3(kSplit32ScanThreads, 1, 1),
                 ub_idx, weights_gm,
-                ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<UbRouteEntry>(kUbS32RoutesOff),
-                ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff),
-                routes, 0u, first_chunk_li, P, shape.num_experts, l.src_slot_cap);
+                ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<Split32UbRouteEntry>(kUbS32RoutesOff),
+                ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff), ub_exp_base,
+                routes, 0u, first_chunk_li, P, R, L, E, l.src_slot_cap, l.recv_slot_cap);
+        } else if (zero_counters) {
+            asc_vf_call<vf_split32_tx_route_ub<TopK, true, true, false>>(
+                dim3(kSplit32ScanThreads, 1, 1),
+                ub_idx, weights_gm,
+                ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<Split32UbRouteEntry>(kUbS32RoutesOff),
+                ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff), ub_exp_base,
+                routes, 0u, first_chunk_li, P, R, L, E, l.src_slot_cap, l.recv_slot_cap);
+        } else if (single_chunk) {
+            asc_vf_call<vf_split32_tx_route_ub<TopK, false, true, true>>(
+                dim3(kSplit32ScanThreads, 1, 1),
+                ub_idx, weights_gm,
+                ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<Split32UbRouteEntry>(kUbS32RoutesOff),
+                ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff), ub_exp_base,
+                routes, 0u, first_chunk_li, P, R, L, E, l.src_slot_cap, l.recv_slot_cap);
         } else {
-            asc_vf_call<vf_split32_tx_route_ub<TopK, false>>(
+            asc_vf_call<vf_split32_tx_route_ub<TopK, false, true, false>>(
                 dim3(kSplit32ScanThreads, 1, 1),
                 ub_idx, weights_gm,
-                ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<UbRouteEntry>(kUbS32RoutesOff),
-                ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff),
-                routes, 0u, first_chunk_li, P, shape.num_experts, l.src_slot_cap);
+                ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<Split32UbRouteEntry>(kUbS32RoutesOff),
+                ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff), ub_exp_base,
+                routes, 0u, first_chunk_li, P, R, L, E, l.src_slot_cap, l.recv_slot_cap);
         }
 
         for (uint32_t pos = first_chunk_li; pos < total_li; pos += kMaxChunkLi) {
             const uint32_t cnt = (total_li - pos < kMaxChunkLi) ? (total_li - pos) : kMaxChunkLi;
             const uint32_t bytes = cnt * static_cast<uint32_t>(sizeof(uint64_t));
+            const bool is_last = (pos + cnt >= total_li);
             pipe_fence<PIPE_V, PIPE_MTE2>(5u);
             copy_gm_to_ub(ub_base + kUbS32TopkBufOff, indices + uint64_t{pos} * sizeof(uint64_t),
                           1u, bytes, bytes);
             pipe_fence<PIPE_MTE2, PIPE_V>(5u);
-            asc_vf_call<vf_split32_tx_route_ub<TopK, false>>(
-                dim3(kSplit32ScanThreads, 1, 1),
-                ub_idx, weights_gm,
-                ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<UbRouteEntry>(kUbS32RoutesOff),
-                ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff),
-                routes, pos, cnt, P, shape.num_experts, l.src_slot_cap);
+            if (is_last) {
+                asc_vf_call<vf_split32_tx_route_ub<TopK, false, true, true>>(
+                    dim3(kSplit32ScanThreads, 1, 1),
+                    ub_idx, weights_gm,
+                    ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<Split32UbRouteEntry>(kUbS32RoutesOff),
+                    ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff), ub_exp_base,
+                    routes, pos, cnt, P, R, L, E, l.src_slot_cap, l.recv_slot_cap);
+            } else {
+                asc_vf_call<vf_split32_tx_route_ub<TopK, false, true, false>>(
+                    dim3(kSplit32ScanThreads, 1, 1),
+                    ub_idx, weights_gm,
+                    ub_at<const uint8_t>(kUbS32OwnMapOff), ub_at<Split32UbRouteEntry>(kUbS32RoutesOff),
+                    ub_at<uint32_t>(kUbS32BucketCntOff), ub_at<uint32_t>(kUbS32ErrOff), ub_exp_base,
+                    routes, pos, cnt, P, R, L, E, l.src_slot_cap, l.recv_slot_cap);
+            }
         }
     }
 
@@ -4483,7 +4699,8 @@ struct DeviceIO {
                 region_ptr<uint32_t>(run.workspace_base, run.regions.expect_mask, 0u),
                 region_ptr<uint32_t>(run.workspace_base, run.regions.return_map, 0u),
                 self_meta_gm, begin, rows, t0, t1, shape.num_max_tokens_per_rank,
-                P, shape.num_experts, shape.rank * L + my_e, l.recv_slot_cap, self_meta_stride_u64);
+                P, shape.num_experts, shape.rank * L, shape.rank * L + my_e, l.recv_slot_cap,
+                self_meta_stride_u64);
         }
     }
 
@@ -4500,34 +4717,26 @@ struct DeviceIO {
             run.workspace_base, run.regions.d_send_staging, l.split32_job_ring_off) + job_idx;
 
         const uint32_t begin = chunk_idx * kSplit32ChunkRows;
-        constexpr uint32_t kSliceBytes = kSplit32ChunkRows * static_cast<uint32_t>(sizeof(uint32_t));
-        static_assert(64u + 3u * kSliceBytes <= kUbRowSrcOff - kUbMetaOff,
-                      "Split32 chunk metadata slice exceeds UB meta staging area");
-        auto* ub_hdr = ub_at<uint32_t>(kUbMetaOff);
-        auto* ub_src = ub_at<uint32_t>(kUbMetaOff + 64u);
-        auto* ub_tok = ub_at<uint32_t>(kUbMetaOff + 64u + kSliceBytes);
-        auto* ub_seq = ub_at<uint32_t>(kUbMetaOff + 64u + 2u * kSliceBytes);
-        copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_hdr),
-                      reinterpret_cast<__gm__ uint8_t*>(job), 1u, 64u, 64u);
-        copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_src),
-                      reinterpret_cast<__gm__ uint8_t*>(job->row_src + begin), 1u, kSliceBytes, kSliceBytes);
-        copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_tok),
-                      reinterpret_cast<__gm__ uint8_t*>(job->row_token + begin), 1u, kSliceBytes, kSliceBytes);
-        copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_seq),
-                      reinterpret_cast<__gm__ uint8_t*>(job->row_seq + begin), 1u, kSliceBytes, kSliceBytes);
+        auto* ub_cm = ub_at<Split32ChunkMeta>(kUbS32CopyMetaOff);
+        copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_cm),
+                      reinterpret_cast<__gm__ uint8_t*>(job->chunks + chunk_idx),
+                      1u, static_cast<uint32_t>(sizeof(Split32ChunkMeta)),
+                      static_cast<uint32_t>(sizeof(Split32ChunkMeta)));
         pipe_fence<PIPE_MTE2, PIPE_S>(5u);
 
         const uint64_t t_help = trace.now();
-        const uint32_t b = ub_hdr[1];
-        const uint32_t s = ub_hdr[2];
-        const uint32_t g = ub_hdr[3];
-        const uint32_t valid = ub_hdr[4];
-        const uint32_t owner_id = ub_hdr[5];
+        const uint32_t b = ub_cm->b;
+        const uint32_t s = ub_cm->slot;
+        const uint32_t g = ub_cm->gen;
+        const uint32_t valid = ub_cm->valid;
+        const uint32_t owner_id = ub_cm->owner_id;
         const uint32_t rem = (valid > begin) ? (valid - begin) : 0u;
         const uint32_t rows = (rem < kSplit32ChunkRows) ? rem : kSplit32ChunkRows;
         if (rows > 0u) {
-            mte_copy_routed_block_payload(payload, 0u, rows, ub_base, run, l,
-                s, rows, ub_src, ub_tok, ub_seq, nullptr, begin, /*flat_inbox_seq=*/true);
+            mte_copy_routed_block_payload<kSplit32CopyRows, kUbS32CopyBufOff, kSplit32CopyStageBytes>(
+                split32_payload, 0u, rows, ub_base, run, l,
+                s, rows, ub_cm->row_src, ub_cm->row_token, ub_cm->row_seq, nullptr, begin,
+                /*flat_inbox_seq=*/true);
             pipe_fence<PIPE_MTE3, PIPE_S>(5u);
         }
         DeviceMemOps::barrier_ddr();
@@ -4730,15 +4939,18 @@ struct DeviceIO {
                 dim3(kDispatchSimtMetaThreads, 1, 1),
                 ub_at<uint8_t>(kUbS32OwnMapOff), ub_at<uint32_t>(kUbS32BucketCntOff),
                 ub_at<Split32BucketInfo>(kUbS32BucketInfoOff), ub_at<uint32_t>(kUbS32GroupSpanOff),
-                ub_at<uint32_t>(kUbS32ErrOff),
+                ub_at<uint32_t>(kUbS32ErrOff), ub_at<uint32_t>(kUbS32ExpBaseOff),
                 static_cast<uint32_t>(mode), R, L, r, local_id);
         }
 
+        const bool defer_packed_bases =
+            (kSplit32PackedInbox != 0u) && (kSplit32WqeMode <= 1u) &&
+            (total_li > 0u) && (total_li <= kMaxChunkLi) && (L > 1u);
         switch (P) {
-            case 6u: split32_tx_scan_ub<6u>(l, first_chunk_li, static_ok); break;
-            case 8u: split32_tx_scan_ub<8u>(l, first_chunk_li, static_ok); break;
-            case 32u: split32_tx_scan_ub<32u>(l, first_chunk_li, static_ok); break;
-            default: split32_tx_scan_ub<0u>(l, first_chunk_li, static_ok); break;
+            case 6u: split32_tx_scan_ub<6u>(l, first_chunk_li, static_ok, defer_packed_bases); break;
+            case 8u: split32_tx_scan_ub<8u>(l, first_chunk_li, static_ok, defer_packed_bases); break;
+            case 32u: split32_tx_scan_ub<32u>(l, first_chunk_li, static_ok, defer_packed_bases); break;
+            default: split32_tx_scan_ub<0u>(l, first_chunk_li, static_ok, defer_packed_bases); break;
         }
 
         // O(1) direct bind of this TX worker's 1..2 compact SQs on PIPE_S — 100% overlapped
@@ -4801,6 +5013,7 @@ struct DeviceIO {
         auto* ub_info = ub_at<const Split32BucketInfo>(kUbS32BucketInfoOff);
         auto* ub_span = ub_at<const uint32_t>(kUbS32GroupSpanOff);
         auto* ub_ranges = ub_at<Split32WqeRange>(kUbS32RangesOff);
+        auto* ub_exp_base = ub_at<const uint32_t>(kUbS32ExpBaseOff);
         auto* src_routes = region_ptr<SrcRouteEntry>(
             run.workspace_base, run.regions.d_send_staging, l.src_expert_routes_off);
         const uint64_t meta_src_base = run.workspace_base + run.regions.d_send_staging.offset + l.batch_meta_src_off;
@@ -4944,6 +5157,8 @@ struct DeviceIO {
                         const uint32_t room_bb = (eff_max_bb > used_bb) ? (eff_max_bb - used_bb) : 0u;
                         if (rem == 0u) {
                             const auto& bi = ub_info[cur_b];
+                            const uint32_t base_row = (kSplit32PackedInbox != 0u && bi.e_local > 0u)
+                                ? ub_exp_base[bi.peer * L + bi.e_local] : 0u;
                             const uint64_t r_dst = act_off + l.inbox_chunk_ready_off +
                                                    (static_cast<uint64_t>(bi.e_local) * R + r) *
                                                    kSplit32ReadyStrideBytes;
@@ -4951,7 +5166,7 @@ struct DeviceIO {
                                 ? static_cast<uint32_t>(bi.cache_idx) : bi.peer;
                             if (defer_bucket) {
                                 deferred_ready[sq_slot][deferred_cnt[sq_slot]++] = Split32DeferredReady{
-                                    r_dst, pack_expert_ready_64(run.epoch, 0u, true),
+                                    r_dst, pack_expert_ready_64(run.epoch, 0u, true, base_row),
                                     bi.peer, bi.e_local, cur_b, cidx};
                                 ++cur_b;
                                 cur_row = 0u;
@@ -4964,7 +5179,7 @@ struct DeviceIO {
                             rg->meta_dst_rel = 0u;
                             rg->ready_dst_rel = r_dst;
                             rg->ready_src_addr = ready_val_slot_addr(l, local_id, ready_seq++);
-                            rg->ready_val = pack_expert_ready_64(run.epoch, 0u, true);
+                            rg->ready_val = pack_expert_ready_64(run.epoch, 0u, true, base_row);
                             rg->peer = bi.peer;
                             rg->e_local = bi.e_local;
                             rg->bucket = cur_b;
@@ -5000,6 +5215,12 @@ struct DeviceIO {
                                 max_rows = (avail_data_bbs / pair_bb) * kFastWqeRowsPerJob +
                                            (((avail_data_bbs % pair_bb) >= 2u) ? 1u : 0u);
                             }
+                            if constexpr (kSplit32HotFirstRows > 0u) {
+                                if (cur_row == 0u && !defer_bucket &&
+                                    cnt > 2u * kSplit32HotFirstRows && max_rows > kSplit32HotFirstRows) {
+                                    max_rows = kSplit32HotFirstRows;
+                                }
+                            }
                             const uint32_t n = (rem < max_rows) ? rem : max_rows;
                             if (n == 0u) break;
                             const bool is_final = (cur_row + n == cnt);
@@ -5020,8 +5241,11 @@ struct DeviceIO {
                                 range_data_jobs = 2u * data_jobs;
                             }
                             const auto& bi = ub_info[cur_b];
-                            const uint64_t flat_row0 =
-                                (static_cast<uint64_t>(bi.e_local) * R + r) * cap_per_exp + cur_row;
+                            const uint32_t base_row = (kSplit32PackedInbox != 0u && bi.e_local > 0u)
+                                ? ub_exp_base[bi.peer * L + bi.e_local] : 0u;
+                            const uint64_t flat_row0 = (kSplit32PackedInbox != 0u)
+                                ? (static_cast<uint64_t>(r) * l.recv_slot_cap + base_row + cur_row)
+                                : ((static_cast<uint64_t>(bi.e_local) * R + r) * l.recv_slot_cap + cur_row);
                             const uint64_t r_dst = act_off + l.inbox_chunk_ready_off +
                                                    (static_cast<uint64_t>(bi.e_local) * R + r) *
                                                    kSplit32ReadyStrideBytes;
@@ -5060,12 +5284,12 @@ struct DeviceIO {
                                 jobs += range_data_jobs + 1u;  // Data [+SF] + Meta only (0 Ready)
                                 if (is_final) {
                                     deferred_ready[sq_slot][deferred_cnt[sq_slot]++] = Split32DeferredReady{
-                                        r_dst, pack_expert_ready_64(run.epoch, cur_row + n, true),
+                                        r_dst, pack_expert_ready_64(run.epoch, cur_row + n, true, base_row),
                                         bi.peer, bi.e_local, cur_b, cidx};
                                 }
                             } else {
                                 rg->ready_src_addr = ready_val_slot_addr(l, local_id, ready_seq++);
-                                rg->ready_val = pack_expert_ready_64(run.epoch, cur_row + n, is_final);
+                                rg->ready_val = pack_expert_ready_64(run.epoch, cur_row + n, is_final, base_row);
                                 rg->ready_bb = 0u;  // patched at Doorbell tail
                                 jobs += range_data_jobs + 2u;  // Data [+SF] + Meta + Ready
                                 ++ready_count_cur;
@@ -5200,7 +5424,7 @@ struct DeviceIO {
                     if (total_rows_db > 0u) {
                         // Fast PIPE_MTE2 DMA gather of SF rows into UB [SF | Meta | pad] slots
                         // (replaces slow uncached SIMT asc_ldcg/asc_stcg SF copy!).
-                        auto* ub_rt = ub_at<const UbRouteEntry>(kUbS32RoutesOff);
+                        auto* ub_rt = ub_at<const Split32UbRouteEntry>(kUbS32RoutesOff);
                         for (uint32_t k = 0u; k < nr_cur; ++k) {
                             const auto& rg = ub_ranges[k];
                             if (rg.rows == 0u) continue;
@@ -5226,7 +5450,7 @@ struct DeviceIO {
                 pipe_fence<PIPE_S, PIPE_V>(5u);
                 asc_vf_call<vf_build_split32_wqes<>>(
                     dim3(kDispatchSimtWqeThreads, 1, 1),
-                    ub_ranges, ub_cache, ub_at<const UbRouteEntry>(kUbS32RoutesOff),
+                    ub_ranges, ub_cache, ub_at<const Split32UbRouteEntry>(kUbS32RoutesOff),
                     ub_at<uint64_t>(scratch_off), src_routes,
                     (run.topk_weights != 0u)
                         ? reinterpret_cast<__gm__ const uint32_t*>(static_cast<uintptr_t>(run.topk_weights))
@@ -5292,7 +5516,8 @@ struct DeviceIO {
         };
 
         auto run_phase0_wave = [&](uint32_t ee, bool force_flush, bool defer_wave = false) __aicore__ -> bool {
-            const uint32_t order[2] = {sq_first, sq_second};
+            const bool swap_e0 = (kSplit32E0ClosFirst != 0u) && (ee == 1u) && (local_id >= 8u) && (sq_count > 1u);
+            const uint32_t order[2] = {swap_e0 ? sq_second : sq_first, swap_e0 ? sq_first : sq_second};
             for (uint32_t k = 0u; k < sq_count; ++k) {
                 const uint32_t sq = order[k];
                 const uint32_t eb = next_e[sq];
@@ -5311,6 +5536,30 @@ struct DeviceIO {
         // With DG_SPLIT32_DEFER_E0_READY >= 1, e0 sends pure data (0 Ready / 0 SO) and e1 appends
         // e0_Ready + e1_Ready behind a SINGLE SO(0x02) on e0_Ready[0].
         if (!run_phase0_wave(1u, L == 1u, (kSplit32DeferE0Ready >= 1u) && (L > 1u))) return false;
+        if constexpr (kSplit32PackedInbox != 0u) {
+            if (defer_packed_bases) {
+                // Compute sparse 0xfe base_row offsets for e1..eL-1 right after e0 Doorbells ignite
+                // the wire (100% hidden behind e0's ~22 us wire flight, using UB-resident topk_idx!).
+                pipe_fence<PIPE_S, PIPE_V>(5u);
+                asc_vf_call<vf_split32_tx_count_packed_bases<>>(
+                    dim3(kSplit32ScanThreads, 1, 1),
+                    ub_at<const uint64_t>(kUbS32TopkBufOff),
+                    ub_at<const uint8_t>(kUbS32OwnMapOff),
+                    ub_at<const uint32_t>(kUbS32BucketCntOff),
+                    ub_at<uint32_t>(kUbS32ExpBaseOff),
+                    ub_at<uint32_t>(kUbS32ErrOff),
+                    total_li, R, L, run.shape.num_experts, l.recv_slot_cap);
+                pipe_fence<PIPE_V, PIPE_S>(5u);
+                if (ub_err[0] != 0u) {
+                    err_code = static_cast<ErrorCode>(ub_err[1]);
+                    err_kind = ObjectKind::kNone;
+                    err_obj_id = ub_err[2];
+                    err_expected = ub_err[3];
+                    err_observed = ub_err[4];
+                    return false;
+                }
+            }
+        }
         if (L > 1u && !run_phase0_wave(2u, L == 2u, false)) return false;
         if constexpr (kSplit32DeferE0Ready >= 2u) {
             if (L > 3u && !run_phase0_wave(L - 1u, false, true)) return false;
@@ -5389,7 +5638,6 @@ struct DeviceIO {
         }
 
         if (!split32_pool_barrier_5(l, trace, /*is_dedicated_helper=*/true, tx_helper_id, tx_my_seq)) return false;
-        close_payload();
 
         if (local_id == 0u) {
             const uint64_t t_end = trace.now();
@@ -5399,6 +5647,7 @@ struct DeviceIO {
                 trace.end(TraceEvent::kDEndPublish, t_end, total_blocks, run.epoch, 0u, kTraceSideLifecycle);
             }
         }
+        close_payload();
         return true;
 #endif
     }
@@ -5508,8 +5757,19 @@ struct DeviceIO {
 
         // RX Owner (rx_id < L): populate self rank's entry in UB SourceProgress (0 GM reads!).
         const uint32_t self_cnt = ub_err[6];
+        const uint32_t self_base = (kSplit32PackedInbox != 0u) ? ub_err[7] : 0u;
+        if constexpr (kSplit32PackedInbox != 0u) {
+            if (self_base + self_cnt > l.recv_slot_cap) {
+                err_code = ErrorCode::kInsufficientCapacity;
+                err_kind = ObjectKind::kNone;
+                err_obj_id = my_e;
+                err_expected = l.recv_slot_cap;
+                err_observed = self_base + self_cnt;
+                return false;
+            }
+        }
         auto* self_sp = state + r;
-        self_sp->base = 0u;
+        self_sp->base = self_base;
         self_sp->count = self_cnt;
         self_sp->arrived = self_cnt;
         self_sp->used = 0u;
@@ -5517,19 +5777,21 @@ struct DeviceIO {
         asc_sync_data_barrier(DSB_UB);
         if (run.expert_recv_stats != 0u) store_expert_recv_stat(r, my_e, self_cnt);
 
-        // Pre-pack scattered self-rank rows into contiguous inbox[my_e, r] during the idle window
-        // (~10.5 -> ~22.2 us before Block 0 remote peers arrive!) so Block 0 Chunk 0 becomes a
-        // single contiguous 80 KiB burst (~2.2 us vs ~4.7 us scattered MTE2!).
+        // Pre-pack small self-rank sets (<= 32 rows) during the idle window before remote Block 0
+        // arrives; for hot/skewed self_cnt > 32, skip 2-hop prepack so Producer emits local blocks
+        // immediately and all RX helpers copy 1-hop directly from input_x/input_x_sf -> x1/sf1!
         const uint32_t H = run.shape.hidden;
         const uint32_t sf_bytes = static_cast<uint32_t>(sf1_row_bytes(H));
         const uint32_t self_cap = kUbMtePushStageBytes / (H + sf_bytes);
         const bool self_prepacked =
-            (self_cnt <= kSplit32RxSelfUbCap && self_cap > 0u &&
+            (self_cnt <= 32u && self_cnt <= kSplit32RxSelfUbCap && self_cap > 0u &&
              H <= kUbPullXStageBytes && sf_bytes <= kUbPullSfStageBytes &&
              (sf_bytes % kMteAlignBytes == 0u));
         if (self_prepacked && self_cnt > 0u) {
             const uint32_t k_rows = (self_cap < kPullMaxCoalesceRows) ? self_cap : kPullMaxCoalesceRows;
-            const uint64_t flat_self0 = (static_cast<uint64_t>(my_e) * R + r) * l.recv_slot_cap;
+            const uint64_t flat_self0 = (kSplit32PackedInbox != 0u)
+                ? (static_cast<uint64_t>(r) * l.recv_slot_cap + self_base)
+                : ((static_cast<uint64_t>(my_e) * R + r) * l.recv_slot_cap);
             auto* self_routes = ub_at<const UbRouteEntry>(kUbS32RxSelfRoutesOff);
             if constexpr (kSplit32WqeMode == 1u) {
                 const uint32_t row_stride = H + sf_bytes;
@@ -5817,11 +6079,13 @@ struct DeviceIO {
         }
 
         // Wait for all offloaded Split32 blocks to drain, then rendezvous.
+        uint32_t pend_iters = 1u;
         while (load_ctrl(l, kCtrlCopyBlocksPending) != 0u) {
             if constexpr (kSplit32RxMode == 1u) {
                 if (poll_global_work_split32(l, trace)) continue;
             }
-            if (stopped()) return false;
+            if ((pend_iters & 255u) == 0u && stopped()) return false;
+            ++pend_iters;
             backoff();
         }
         if (!split32_pool_barrier_5(l, trace)) return false;

@@ -636,6 +636,196 @@ int test_abort_errors_and_timeout() {
     return 0;
 }
 
+struct CpuHookK32Expander {
+    static constexpr bool kSupportsExpandHook = true;
+    CpuK32Expander inner{};
+    std::atomic<uint64_t>* hook_calls = nullptr;
+
+    template <bool HasHook = false, typename StopFn, typename HookFn = NoopExpandHook>
+    bool expand_worker_slice(
+        const WeightsPlan& plan, uint32_t layer_idx, uint32_t expert, uint32_t slot,
+        K32Range range, StopFn&& should_stop, HookFn&& hook = NoopExpandHook{}
+    ) {
+        if constexpr (HasHook) {
+            hook();
+            if (hook_calls != nullptr) hook_calls->fetch_add(1u, std::memory_order_relaxed);
+        }
+        const bool ok = inner.expand_worker_slice(plan, layer_idx, expert, slot, range, should_stop);
+        if constexpr (HasHook) {
+            hook();
+            if (hook_calls != nullptr) hook_calls->fetch_add(1u, std::memory_order_relaxed);
+        }
+        return ok;
+    }
+
+    void drain_writes() { inner.drain_writes(); }
+    void finish() { inner.finish(); }
+};
+
+int test_resident6_protocol_and_errors() {
+    CHECK(resident6_w_private_bytes(16u, 6u, false) == (1u + 16u + 12u) * 128u);
+    CHECK(resident6_w_private_bytes(16u, 6u, true) == (1u + 16u + 12u + 16u) * 128u);
+    CHECK(required_w_private_bytes_for_opt(16u, 6u, 513u, false) == 4224u);
+    CHECK(required_w_private_bytes_for_opt(16u, 6u, 513u, true) == 6272u);
+    CHECK(required_w_private_bytes_for_opt(16u, 6u, 513u | kOptWResident6Bit, false) == 3712u);
+    CHECK(required_w_private_bytes_for_opt(16u, 6u, 513u | kOptWResident6Bit, true) == 5760u);
+    CHECK(w_timing_slot_offset_for_opt(16u, 6u, 513u) == 33u * 128u);
+    CHECK(w_timing_slot_offset_for_opt(16u, 6u, 513u | kOptWResident6Bit) == 29u * 128u);
+
+    auto init_r6 = [](WeightsTestEnv& env, uint32_t R, uint32_t L, uint32_t H, uint32_t I,
+                      uint32_t workers, uint32_t extra_reserved = 0u, bool with_timing = true) {
+        env.init(R, L, H, I, workers, 17u, with_timing);
+        PoolPrivateSizes priv{};
+        priv.w_private_bytes = resident6_w_private_bytes(workers, L, with_timing);
+        assert(build_region_table(env.cfg.shape, priv, env.cfg.regions));
+        env.ws.allocate(env.cfg.regions.total_bytes, 0x5au);
+        zero_local_signals_host(env.ws.data, env.cfg.regions);
+        std::memset(env.ws.data + env.cfg.regions.peer_abort.offset, 0,
+                    static_cast<size_t>(env.cfg.regions.peer_abort.bytes));
+        env.cfg.workspace_base = env.ws.addr();
+        env.cfg.workspace_bytes = env.cfg.regions.total_bytes;
+        env.cfg.reserved = kOptWResident6Bit | extra_reserved;
+    };
+
+    const struct {
+        uint32_t L, nw, reserved;
+        bool use_hook;
+    } cases[] = {
+        {6u, 16u, 0u, false},
+        {6u, 4u, 0u, true},
+        {3u, 8u, 16u, true},   // alt_single
+        {7u, 16u, 32u | 128u, true},
+    };
+    for (const auto& tc : cases) {
+        WeightsTestEnv env{};
+        init_r6(env, 1u, tc.L, 1024u, 512u, tc.nw, tc.reserved, true);
+        std::atomic<uint64_t> hooks{0u};
+        std::vector<std::thread> threads;
+        for (uint32_t lid = 0u; lid < tc.nw; ++lid) {
+            threads.emplace_back([&, lid]() {
+                WeightsPlan plan{};
+                load_weights_plan_gm(&env.cfg, plan);
+                if (tc.use_hook) {
+                    CpuHookK32Expander exp{{}, &hooks};
+                    run_weights_worker_resident6<CpuMemOps>(plan, lid, tc.nw, exp);
+                } else {
+                    CpuK32Expander exp{};
+                    run_weights_worker_resident6<CpuMemOps>(plan, lid, tc.nw, exp);
+                }
+            });
+        }
+        for (auto& t : threads) t.join();
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == env.cfg.epoch);
+        for (uint32_t e = 0u; e < tc.L; ++e) {
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e)) == 1u);
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e)) == 1u);
+            CHECK(env.verify_slot_bytes(0u, e, e));
+            CHECK(env.verify_slot_bytes(1u, e, e));
+        }
+        auto* t0 = r6_timing_slot_ptr(env.cfg.workspace_base, env.cfg.regions.w_private, tc.nw, tc.L, 0u);
+        CHECK(t0 != nullptr && t0->expanded_bytes > 0u && t0->reserved[1] > 0u && t0->reserved[2] >= t0->reserved[1]);
+        if (tc.use_hook && tc.nw >= 4u) {
+            // Confirm hook-enabled expander compiles and executes cleanly in resident6 mode.
+            (void)hooks.load(std::memory_order_relaxed);
+        }
+    }
+
+    // wait_dend_tail (bit 6) + empty expert skip
+    {
+        WeightsTestEnv env{};
+        init_r6(env, 1u, 6u, 1024u, 512u, 8u, 64u, false);
+        auto* ec2 = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, 2u);
+        CpuMemOps::store32(&ec2->count, 0u);
+        CpuMemOps::store32(&ec2->ready_epoch, env.cfg.epoch);
+        std::vector<std::thread> threads;
+        for (uint32_t lid = 0u; lid < 8u; ++lid) {
+            threads.emplace_back([&, lid]() {
+                WeightsPlan plan{};
+                load_weights_plan_gm(&env.cfg, plan);
+                CpuK32Expander exp{};
+                run_weights_worker_resident6<CpuMemOps>(plan, lid, 8u, exp);
+            });
+        }
+        while (CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, 3u)) != 1u) {
+            std::this_thread::yield();
+        }
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, 4u)) == 0u);
+        CpuMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.d_end, 0u), env.cfg.epoch);
+        for (auto& t : threads) t.join();
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == env.cfg.epoch);
+        for (uint32_t e = 0u; e < 6u; ++e) {
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e)) == 1u);
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e)) == 1u);
+            if (e != 2u) {
+                CHECK(env.verify_slot_bytes(0u, e, e));
+                CHECK(env.verify_slot_bytes(1u, e, e));
+            }
+        }
+    }
+
+    // Epoch error injection, wait timeout, and peer abort
+    {
+        WeightsTestEnv env{};
+        init_r6(env, 1u, 6u, 1024u, 512u, 8u, 0u, false);
+        auto* ec = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, 0u);
+        CpuMemOps::store32(&ec->count, 1u);
+        CpuMemOps::store32(&ec->ready_epoch, env.cfg.epoch + 1u);
+        std::vector<std::thread> threads;
+        for (uint32_t lid = 0u; lid < 8u; ++lid) {
+            threads.emplace_back([&, lid]() {
+                WeightsPlan plan{};
+                load_weights_plan_gm(&env.cfg, plan);
+                CpuK32Expander exp{};
+                run_weights_worker_resident6<CpuMemOps>(plan, lid, 8u, exp);
+            });
+        }
+        for (auto& t : threads) t.join();
+        CHECK(error_slot_ptr(env.cfg.workspace_base, env.cfg.regions, PoolId::kW)->record.code ==
+              static_cast<uint32_t>(ErrorCode::kGenerationError));
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == 0u);
+    }
+    {
+        WeightsTestEnv env{};
+        init_r6(env, 1u, 6u, 1024u, 512u, 4u, 64u, false);
+        env.cfg.timeout_cycles = 2'000'000ull;
+        std::vector<std::thread> threads;
+        for (uint32_t lid = 0u; lid < 4u; ++lid) {
+            threads.emplace_back([&, lid]() {
+                WeightsPlan plan{};
+                load_weights_plan_gm(&env.cfg, plan);
+                CpuK32Expander exp{};
+                run_weights_worker_resident6<CpuMemOps>(plan, lid, 4u, exp);
+            });
+        }
+        for (auto& t : threads) t.join();
+        CHECK(error_slot_ptr(env.cfg.workspace_base, env.cfg.regions, PoolId::kW)->record.code ==
+              static_cast<uint32_t>(ErrorCode::kWaitTimeout));
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == 0u);
+    }
+    {
+        WeightsTestEnv env{};
+        init_r6(env, 2u, 6u, 1024u, 512u, 8u, 64u, false);
+        std::vector<std::thread> threads;
+        for (uint32_t lid = 0u; lid < 8u; ++lid) {
+            threads.emplace_back([&, lid]() {
+                WeightsPlan plan{};
+                load_weights_plan_gm(&env.cfg, plan);
+                CpuK32Expander exp{};
+                run_weights_worker_resident6<CpuMemOps>(plan, lid, 8u, exp);
+            });
+        }
+        while (CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, 3u)) != 1u) {
+            std::this_thread::yield();
+        }
+        CpuMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.peer_abort, 1u), env.cfg.epoch);
+        for (auto& t : threads) t.join();
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == 0u);
+    }
+
+    std::printf("[PASS] test_resident6_protocol_and_errors\n");
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -645,6 +835,7 @@ int main() {
     if (test_empty_experts_lockstep() != 0) return 1;
     if (test_initial_priority_order() != 0) return 1;
     if (test_abort_errors_and_timeout() != 0) return 1;
+    if (test_resident6_protocol_and_errors() != 0) return 1;
     std::printf("ALL v2 Weights Pool CPU tests PASSED.\n");
     return 0;
 }

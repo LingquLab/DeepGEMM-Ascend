@@ -26,6 +26,7 @@
 #include <deep_gemm/megamoe_pooled/swiglu/swiglu_scheduler.hpp>
 #include <deep_gemm/megamoe_pooled/weights/config.hpp>
 #include <deep_gemm/megamoe_pooled/weights/engine.hpp>
+#include <deep_gemm/megamoe_pooled/weights/resident6.hpp>
 #include "swiglu_ref.hpp"
 
 using namespace deep_gemm::megamoe_pooled;
@@ -647,12 +648,102 @@ void test_three_pool_abort() {
     std::printf("[PASS] test_wgs_three_pool_abort (clean drain, zero forged End signals)\n");
 }
 
+void test_wgs_resident6_three_pool() {
+    const uint32_t H = 1024u, I = 512u, L = 6u, nw = 8u, ng = 8u, ns = 8u;
+    WgsEnv env;
+    env.init(L, 1u, 17u, 32u, H, I, 16u, nw, ng, ns, 21u, 7.0f);
+    env.cfg.pool_map = make_wgs_1to1_dombal_pool_map(ng, nw, ns, /*ext_disp=*/false);
+    PoolPrivateSizes priv{};
+    priv.g_private_bytes = gmm_private_bytes(16u, L);
+    priv.w_private_bytes = weights::resident6_w_private_bytes(nw, L, false);
+    priv.s_private_bytes = kSwigluPrivateSyncBytes;
+    CHECK(build_region_table(env.cfg.shape, priv, env.cfg.regions));
+    env.ws.assign(static_cast<size_t>(env.cfg.regions.total_bytes), 0u);
+    env.cfg.workspace_base = reinterpret_cast<uint64_t>(env.ws.data());
+    env.cfg.workspace_bytes = env.cfg.regions.total_bytes;
+    env.cfg.reserved = weights::kOptWResident6Bit;
+    zero_local_signals_host(env.ws.data(), env.cfg.regions);
+    const uint32_t wgs_mask = pool_mask(PoolId::kW) | pool_mask(PoolId::kG) | pool_mask(PoolId::kS);
+    CHECK(validate_run_config_status(env.cfg, false, wgs_mask) == ValidateStatus::kOk);
+
+    // Unit channel matching README #2 across routed + shared zero-copy blocks.
+    for (uint32_t t = 0u; t < 17u; ++t) {
+        env.input_x.data()[static_cast<size_t>(t) * H + 0u] = 0x38u;
+    }
+    std::memset(region_ptr<uint8_t>(env.cfg.workspace_base, env.cfg.regions.sf1, 0u),
+                0x7f, env.cfg.regions.sf1.bytes);
+    for (uint32_t e = 0u; e < L; ++e) {
+        auto* w1e = env.w4_l1.data() + w4_l1_expert_byte_offset(e, H, I);
+        auto* w2e = env.w4_l2.data() + w4_l2_expert_byte_offset(e, H, I);
+        set_w4_elem(w1e, H, 0u, 0u, 0x2u);
+        set_w4_elem(w1e, H, 0u, 256u, 0x2u);
+        set_w4_elem(w2e, I, 0u, e, 0x2u);
+    }
+    env.shared_w1.data()[weight_tile_byte_offset(0u, 0u, H) + 0u * 32u + 0u] = 0x38u;
+    env.shared_w1.data()[weight_tile_byte_offset(0u, 0u, H) + 256u * 32u + 0u] = 0x38u;
+    env.shared_w2.data()[weight_tile_byte_offset(0u, 0u, I) + 10u * 32u + 0u] = 0x38u;
+
+    std::vector<BlockSpec> blocks = {
+        {1u, kNone, 0u, 17u, {}},
+        {0u, 0u, 0u, 3u, {0.5f, 0.5f, 0.5f}},
+        {0u, 2u, 0u, 4u, {0.5f, 0.5f, 0.5f, 0.5f}},
+        {0u, 5u, 0u, 2u, {0.5f, 0.5f}},
+    };
+    for (uint32_t b = 1u; b < blocks.size(); ++b) {
+        for (uint32_t m = 0u; m < blocks[b].valid; ++m) {
+            *region_ptr<uint8_t>(env.cfg.workspace_base, env.cfg.regions.x1, x1_byte_offset(b, m, 0u, H)) = 0x38u;
+        }
+    }
+    env.publish_dispatch_snapshot(blocks);
+
+    weights::WeightsPlan wplan{};
+    weights::load_weights_plan(env.cfg, wplan);
+    uint32_t* s_done_counter = signal_ptr(env.cfg.workspace_base, env.cfg.regions.s_private, 0u);
+    CpuSwigluTileEngine swiglu_engine{};
+
+    std::vector<std::thread> ths;
+    for (uint32_t lid = 0u; lid < nw; ++lid) {
+        ths.emplace_back([&, lid]() {
+            CpuWeightsExpander exp{};
+            weights::run_weights_worker_resident6<HostAtomicMemOps>(wplan, lid, nw, exp);
+        });
+    }
+    for (uint32_t lid = 0u; lid < ng; ++lid) {
+        ths.emplace_back([&, lid]() {
+            CpuGmmTileExecutor exec{};
+            run_gmm_worker<HostAtomicMemOps>(env.cfg, lid, exec);
+        });
+    }
+    for (uint32_t lid = 0u; lid < ns; ++lid) {
+        ths.emplace_back([&, lid]() {
+            (void)swiglu::run_swiglu_pool_impl<HostAtomicMemOps>(env.cfg, lid, ns, swiglu_engine, s_done_counter);
+        });
+    }
+    for (auto& t : ths) t.join();
+
+    CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u) == 21u);
+    CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.s_end, 0u) == 21u);
+    CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u) == 21u);
+    const uint16_t* z = region_ptr<const uint16_t>(env.cfg.workspace_base, env.cfg.regions.z, 0u);
+    for (uint32_t m = 0u; m < 17u; ++m) {
+        CHECK(std::fabs(bf16_to_f32(z[z_elem_offset(0u, m, 0u, 10u, H)]) - 0.75f) < 1e-4f);
+    }
+    for (uint32_t b = 1u; b < blocks.size(); ++b) {
+        const uint32_t e = blocks[b].expert;
+        for (uint32_t m = 0u; m < blocks[b].valid; ++m) {
+            CHECK(bf16_to_f32(z[z_elem_offset(b, m, 0u, e, H)]) == 0.375f);
+        }
+    }
+    std::printf("[PASS] test_wgs_resident6_three_pool\n");
+}
+
 }  // namespace
 
 int main() {
     test_readme_examples();
     test_l7_rotation_empty_and_f2_shared_zerocopy();
     test_three_pool_abort();
+    test_wgs_resident6_three_pool();
     std::printf("ALL Stage 2 W+G+S CPU 3-pool integration tests PASSED.\n");
     return 0;
 }

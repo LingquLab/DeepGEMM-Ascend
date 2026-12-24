@@ -104,9 +104,57 @@ struct alignas(128) WeightsTraceBuffer {
     WeightsWorkerTrace workers[kMaxAIVCores];
 };
 
+// Runtime opt-in flags packed in RunConfig::reserved (from --gmm-opt / host pacing):
+//   - bit 11 (2048): lock-free resident6 independent AIV progression with W0 pump_ready()
+//   - bits [16..23]: slot_gap_us between consecutive slot expansions
+//   - bits [24..31]: nblock_gap_us between consecutive N512 blocks inside a slot
+inline constexpr uint32_t kOptWResident6Bit = 2048u;
+inline constexpr uint64_t kWeightsCyclesPerUs = 1000ull;
+
+__aicore__ constexpr uint32_t w_slot_gap_us(uint32_t reserved) {
+    return (reserved >> 16u) & 0xffu;
+}
+
+__aicore__ constexpr uint32_t w_nblock_gap_us(uint32_t reserved) {
+    return (reserved >> 24u) & 0xffu;
+}
+
 __aicore__ constexpr uint64_t required_w_private_bytes(uint32_t pool_size, bool with_timing = false) {
     const uint64_t slots_per_worker = with_timing ? 3ull : 2ull;
     return (1ull + slots_per_worker * static_cast<uint64_t>(pool_size)) * kSignalStrideBytes;
+}
+
+// Non-overlapping 128 B-aligned slot layout inside w_private for resident6 mode:
+//   slot 0                                      : CoordinatorSlot (coord->reserved[0], stop_epoch)
+//   slots [1, 1 + pool_size)                    : WorkerErrorSlot[pool_size]
+//   slots [1 + pool_size, 1 + pool_size + 2L)   : per-task atomic arrival counter complete[task]
+//   slots [1 + pool_size + 2L, ... + pool_size) : optional WorkerTimingSlot[pool_size]
+__aicore__ constexpr uint64_t resident6_w_private_bytes(
+    uint32_t pool_size, uint32_t local_experts, bool with_timing = false
+) {
+    const uint64_t total_tasks = 2ull * static_cast<uint64_t>(local_experts);
+    const uint64_t slots = 1ull + static_cast<uint64_t>(pool_size) + total_tasks +
+                           (with_timing ? static_cast<uint64_t>(pool_size) : 0ull);
+    return slots * kSignalStrideBytes;
+}
+
+__aicore__ constexpr uint64_t required_w_private_bytes_for_opt(
+    uint32_t pool_size, uint32_t local_experts, uint32_t reserved_or_opt, bool with_timing = false
+) {
+    if ((reserved_or_opt & kOptWResident6Bit) != 0u) {
+        return resident6_w_private_bytes(pool_size, local_experts, with_timing);
+    }
+    return required_w_private_bytes(pool_size, with_timing);
+}
+
+__aicore__ constexpr uint64_t w_timing_slot_offset_for_opt(
+    uint32_t pool_size, uint32_t local_experts, uint32_t reserved_or_opt
+) {
+    if ((reserved_or_opt & kOptWResident6Bit) != 0u) {
+        return (1ull + static_cast<uint64_t>(pool_size) + 2ull * static_cast<uint64_t>(local_experts)) *
+               kSignalStrideBytes;
+    }
+    return (1ull + 2ull * static_cast<uint64_t>(pool_size)) * kSignalStrideBytes;
 }
 
 __aicore__ inline __gm__ CoordinatorSlot* coordinator_slot_ptr(uint64_t ws_base, const RegionEntry& w_priv) {

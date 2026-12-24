@@ -586,6 +586,46 @@ int test_validate_run_config_rejections() {
         h_wgs.cfg.pool_map = make_pool_map(32u, 0u, 16u, 18u, 0u);
         const uint32_t wgs_mask = pool_mask(PoolId::kW) | pool_mask(PoolId::kG) | pool_mask(PoolId::kS);
         CHECK(validate_run_config_status(h_wgs.cfg, false, wgs_mask) == ValidateStatus::kOk);
+
+        // Dual-domain 1-to-1 W+S PoolMap verification (including nw=32 disp_only fallback)
+        const struct {
+            uint32_t ng, nw, ns;
+            bool ext_disp;
+            uint32_t expect_dom0_w, expect_dom1_w, expect_dom0_s, expect_dom1_s, expect_2aiv;
+        } dombal_cases[] = {
+            {32u, 16u, 16u, true, 8u, 8u, 8u, 8u, 0u},
+            {32u, 8u, 16u, true, 4u, 4u, 8u, 8u, 0u},
+            {32u, 4u, 16u, true, 2u, 2u, 8u, 8u, 0u},
+            {32u, 0u, 1u, true, 0u, 0u, 0u, 1u, 0u},
+            {32u, 32u, 1u, true, 16u, 16u, 0u, 1u, 1u},
+        };
+        for (const auto& tc : dombal_cases) {
+            const PoolMap pm = make_wgs_1to1_dombal_pool_map(tc.ng, tc.nw, tc.ns, tc.ext_disp);
+            uint32_t req = pool_mask(PoolId::kG) | pool_mask(PoolId::kS);
+            if (tc.nw > 0u) req |= pool_mask(PoolId::kW);
+            CHECK(validate_pool_map(pm, req) == ValidateStatus::kOk);
+            uint32_t d0w = 0u, d1w = 0u, d0s = 0u, d1s = 0u, n2 = 0u;
+            uint32_t disp_aic = kNone;
+            for (uint32_t aic = 0u; aic < kMaxAICores; ++aic) {
+                const uint32_t p0 = pm.aiv_pool[2u * aic];
+                const uint32_t p1 = pm.aiv_pool[2u * aic + 1u];
+                if (p0 != kNone && p1 != kNone) ++n2;
+                for (uint32_t sub = 0u; sub < 2u; ++sub) {
+                    const uint32_t p = pm.aiv_pool[2u * aic + sub];
+                    const uint32_t lid = pm.aiv_local_id[2u * aic + sub];
+                    if (p == static_cast<uint32_t>(PoolId::kW)) {
+                        if (aic < 16u) ++d0w; else ++d1w;
+                    } else if (p == static_cast<uint32_t>(PoolId::kS)) {
+                        if (aic < 16u) ++d0s; else ++d1s;
+                        if (tc.ext_disp && lid == tc.ns - 1u) disp_aic = aic;
+                    }
+                }
+            }
+            CHECK(d0w == tc.expect_dom0_w && d1w == tc.expect_dom1_w);
+            CHECK(d0s == tc.expect_dom0_s && d1s == tc.expect_dom1_s);
+            CHECK(n2 == tc.expect_2aiv);
+            if (tc.ns == 1u) CHECK(disp_aic == 31u);
+        }
     }
 
     std::printf("[PASS] test_validate_run_config_rejections\n");

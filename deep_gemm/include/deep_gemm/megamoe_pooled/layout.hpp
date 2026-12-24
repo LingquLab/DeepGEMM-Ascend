@@ -351,6 +351,60 @@ __aicore__ inline PoolMap make_pool_map(
     return m;
 }
 
+// Balanced dual-domain 1-to-1 W+S PoolMap: avoids placing two AIVs on the same AIC.
+// W workers occupy sub-block 0 on AICs [0..k] / [16..16+k] (alternating dom0/dom1 by lid);
+// S workers occupy AICs [8..8+k] / [24..24+k] on `s_sub & 1u`. When `ext_disp && num_s == 1u`,
+// the lone external GMM dispatcher AIV sits on AIC 31 (using `s_sub`, or `1 - s_sub` if taken).
+__aicore__ inline PoolMap make_wgs_1to1_dombal_pool_map(
+    uint32_t num_g, uint32_t num_w, uint32_t num_s, bool ext_disp = true, uint32_t s_sub = 0u
+) {
+    PoolMap m{};
+    for (uint32_t i = 0u; i < kMaxAICores; ++i) {
+        m.aic_pool[i] = kNone;
+        m.aic_local_id[i] = kNone;
+    }
+    for (uint32_t i = 0u; i < kMaxAIVCores; ++i) {
+        m.aiv_pool[i] = kNone;
+        m.aiv_local_id[i] = kNone;
+    }
+    m.pool_size[static_cast<uint32_t>(PoolId::kG)] = num_g;
+    for (uint32_t i = 0u; i < num_g && i < kMaxAICores; ++i) {
+        m.aic_pool[i] = static_cast<uint32_t>(PoolId::kG);
+        m.aic_local_id[i] = i;
+    }
+
+    m.pool_size[static_cast<uint32_t>(PoolId::kW)] = num_w;
+    for (uint32_t lid = 0u; lid < num_w && lid < kMaxAICores; ++lid) {
+        const uint32_t dom = lid & 1u;
+        const uint32_t k = lid >> 1u;
+        const uint32_t aic = dom * kNumAICoresPerDomain + k;
+        m.aiv_pool[2u * aic] = static_cast<uint32_t>(PoolId::kW);
+        m.aiv_local_id[2u * aic] = lid;
+    }
+
+    const uint32_t eff_s_sub = s_sub & 1u;
+    if (ext_disp && num_s == 1u) {
+        uint32_t sub = eff_s_sub;
+        if (m.aiv_pool[2u * (kMaxAICores - 1u) + sub] != kNone) {
+            sub = 1u - sub;
+        }
+        const uint32_t aiv = 2u * (kMaxAICores - 1u) + sub;
+        m.aiv_pool[aiv] = static_cast<uint32_t>(PoolId::kS);
+        m.aiv_local_id[aiv] = 0u;
+        m.pool_size[static_cast<uint32_t>(PoolId::kS)] = 1u;
+    } else {
+        m.pool_size[static_cast<uint32_t>(PoolId::kS)] = num_s;
+        for (uint32_t lid = 0u; lid < num_s && lid < kNumAICoresPerDomain; ++lid) {
+            const uint32_t dom = lid & 1u;
+            const uint32_t k = lid >> 1u;
+            const uint32_t aic = dom * kNumAICoresPerDomain + (kNumAICoresPerDomain / 2u) + k;
+            m.aiv_pool[2u * aic + eff_s_sub] = static_cast<uint32_t>(PoolId::kS);
+            m.aiv_local_id[2u * aic + eff_s_sub] = lid;
+        }
+    }
+    return m;
+}
+
 // -----------------------------------------------------------------------------
 // Authoritative shape validation & workspace layout calculator
 // -----------------------------------------------------------------------------

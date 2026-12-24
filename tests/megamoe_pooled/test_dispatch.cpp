@@ -3009,6 +3009,18 @@ void test_host_cached_dispatch_layout() {
         CHECK(!host_dispatch_layout_matches_ptr(
             &cached, s, false, 0u, 0u, 0u, kDefaultPayloadBatchRows, kDefaultTraceLaneCapacity, 32u, split32));
     }
+
+    // Verify DispatchTrace::open start_cycle_override accepts pre-open timestamps (t_pre_dma <= start)
+    constexpr uint32_t kTestCap = 8u;
+    std::vector<uint64_t> tbuf(trace_lane_stride_words(kTestCap), 0ull);
+    DispatchTrace<true> tr;
+    const uint64_t t_pre = tr.now();
+    tr.open(tbuf.data(), 0u, kTestCap, 1u, 0u, 1u, t_pre);
+    tr.end(TraceEvent::kFusedRouteMetaCount, t_pre, 0u, 0u, 0u, kTraceSideSend);
+    tr.close();
+    const auto tsum = summarize_dispatch_trace(tbuf.data(), 1u, kTestCap);
+    CHECK(tsum.valid && tsum.complete && tsum.total_records == 1u);
+
     std::printf("[PASS] test_host_cached_dispatch_layout\n");
 }
 

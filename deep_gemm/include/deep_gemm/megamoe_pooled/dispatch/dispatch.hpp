@@ -6369,7 +6369,7 @@ __aicore__ inline void run_dispatch_split32_fast(
                 run.workspace_base, run.regions.d_send_staging, layout.trace_buf_off);
             tcap = layout.trace_lane_capacity;
         }
-        trace.open(tbuf, local_id, tcap, run.epoch, run.shape.rank, pool_size);
+        trace.open(tbuf, local_id, tcap, run.epoch, run.shape.rank, pool_size, t_pre_dma);
     }
 
     ErrorCode err_code = ErrorCode::kOk;

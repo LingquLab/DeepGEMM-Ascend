@@ -169,7 +169,7 @@ inline constexpr uint32_t kSplit32RxMode = static_cast<uint32_t>(DG_SPLIT32_RX_M
 //     Number of initial blocks routed exclusively to dedicated RX helpers in RX_MODE=2/3
 //     before fanning out to TX helpers (starting with earliest-finishing w8..15).
 #ifndef DG_SPLIT32_RX_ONLY_BLOCKS
-#define DG_SPLIT32_RX_ONLY_BLOCKS 4u
+#define DG_SPLIT32_RX_ONLY_BLOCKS 6u
 #endif
 inline constexpr uint32_t kSplit32RxOnlyBlocks = static_cast<uint32_t>(DG_SPLIT32_RX_ONLY_BLOCKS);
 
@@ -538,6 +538,7 @@ inline void populate_split32_tx_static_tables(
         uint32_t sq_peer_id[kSplit32MaxSqsPerTx][kSplit32MaxPeersPerSq] = {};
         uint32_t sq_peer_cnt[kSplit32MaxSqsPerTx] = {0u, 0u};
         bool cache_ok = (flat_cache != nullptr);
+        bool e0_cache_ok = (flat_cache != nullptr);
         uint32_t cursor = 0u;
         for (uint32_t ph = 0u; ph < num_phases; ++ph) {
             for (uint32_t sq = 0u; sq < kSplit32MaxSqsPerTx; ++sq) {
@@ -573,6 +574,7 @@ inline void populate_split32_tx_static_tables(
                                     }
                                 } else {
                                     cache_ok = false;
+                                    if (ph == 0u && el == 0u) e0_cache_ok = false;
                                 }
                             }
                             if (cursor < kSplit32MaxBuckets) {
@@ -605,7 +607,8 @@ inline void populate_split32_tx_static_tables(
                 }
             }
         }
-        tbl.peer_cache_valid = cache_ok ? 1u : 0u;
+        // 2 = all peers embedded in tbl.peer_cache[sq]; 1 = Phase-0 e0 peers embedded (<=2/SQ, zero wait before db0!).
+        tbl.peer_cache_valid = cache_ok ? 2u : (e0_cache_ok ? 1u : 0u);
     }
 }
 #endif

@@ -1,0 +1,494 @@
+{
+  "date": "2026-12-24",
+  "experiment": "EP64 Cross-Chassis (32+32) Full 5-Pool Stage 15J (15J-A vs 15J-B vs dev c99b49e) across --split32 0/1 and --shared 1/0",
+  "workload": {
+    "world_size": 64,
+    "topology": "8 nodes x 8 NPUs (cross-chassis 32+32 SuperPod, identical 8-node set for all primary suites, zero external interference)",
+    "tokens": 1024,
+    "local_experts": 6,
+    "total_experts": 384,
+    "topk": 6,
+    "hidden": 5120,
+    "intermediate": 2304,
+    "gmm_opt": 737,
+    "cold_l2": 1,
+    "intra_node": "auto",
+    "qp_ports": "auto",
+    "cold_l2_iters": {
+      "warmup": 10,
+      "measured": 20,
+      "verify_epochs": 2
+    },
+    "profile_iters": {
+      "warmup": 2,
+      "measured": 8,
+      "profile_epoch": 10
+    }
+  },
+  "revisions": {
+    "dev_c99b49e": {
+      "branch": "origin/codex/megamoe-pooled-dev",
+      "commit": "c99b49ed5a91da6f3bccd340194fffe5f390188c",
+      "short": "c99b49e",
+      "split32_combine_cores": "16 Send + 16 Reduce (c_split=16:0)",
+      "artifacts_sha256": {
+        "full5_distributed.o": "19111ca0a7ae3fd4b87abdd9b436c0c00085a56dae1021ae8f8ec47139c26daa",
+        "full5_distributed_profiled.o": "1d9d8cda7c72d322b9f03efe1fbb67ee336a86b78c52d2f15cfe21ef117130a2",
+        "full5_distributed_host": "cbe945872247ee33ac0c234345800155974aee1479fec3e66ac56e53b745f36b"
+      }
+    },
+    "15ja_c0b16b9": {
+      "branch": "origin/combine-merge",
+      "commit": "c0b16b9259a5e5b954dceb8480a3ced9245a8b20",
+      "short": "c0b16b9",
+      "compile_flags": "DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND=0 (default: W_end pre-clear, wait for G_end, S1..S7 tail collab)",
+      "split32_combine_cores": "8 Send + 24 Reduce (c_split=8:0)",
+      "artifacts_sha256": {
+        "full5_distributed.o": "a1f5faea3403dc36d78f6e7b0c5595d58a3c853706ce53d57919d753c1a2e7cc",
+        "full5_distributed_profiled.o": "4ad55e2ddd6a66d68c0585b0ce2af6f0164071ba9cea11be4c599a6c1c9e5688",
+        "full5_distributed_host": "821b55fae1680159becd5c009d0bf672254b3bc7c32fe19bd888232714f28504"
+      }
+    },
+    "15jb_c0b16b9": {
+      "branch": "origin/combine-merge",
+      "commit": "c0b16b9259a5e5b954dceb8480a3ced9245a8b20",
+      "short": "c0b16b9",
+      "compile_flags": "-DDEEP_GEMM_COMBINE_SENTINEL_PRE_GEND=1 (W_end pre-clear, immediate pre-G_end streaming Reduce with 4x idle backoff, R0..R23 100% tokens)",
+      "split32_combine_cores": "8 Send + 24 Reduce (c_split=8:0)",
+      "artifacts_sha256": {
+        "full5_distributed.o": "4e2e485da916230b1e456169a61a57580bbf9497591e68f54fc208a4e0dba806",
+        "full5_distributed_profiled.o": "7d8ceffe07b03503e7c22a1f7d50a039257e38e6b59cc73da33ff2d70e6f016a",
+        "full5_distributed_host": "821b55fae1680159becd5c009d0bf672254b3bc7c32fe19bd888232714f28504"
+      }
+    }
+  },
+  "results": {
+    "shared1_split32_1": {
+      "B": 76,
+      "cores": "32G+16W+32D+16S+0C",
+      "ws_mib": {
+        "dev": 865.3,
+        "15ja": 935.2,
+        "15jb": 935.2
+      },
+      "verify_2epoch": {
+        "status": "PASS",
+        "ranks": "64/64",
+        "elems_per_epoch": 335544320,
+        "global_max_rel": 0.003891
+      },
+      "cold_l2_20r": {
+        "dev": {
+          "slowest_p50_us": 807.57,
+          "slowest_mean_us": 807.51,
+          "slowest_p95_us": 813.2,
+          "all_ranks_mean_us": 798.7,
+          "min_us": 801.34
+        },
+        "15ja": {
+          "slowest_p50_us": 811.5,
+          "slowest_mean_us": 811.84,
+          "slowest_p95_us": 824.42,
+          "all_ranks_mean_us": 797.94,
+          "min_us": 807.38
+        },
+        "15jb": {
+          "slowest_p50_us": 812.26,
+          "slowest_mean_us": 812.39,
+          "slowest_p95_us": 820.09,
+          "all_ranks_mean_us": 795.64,
+          "min_us": 807.42
+        }
+      },
+      "profile_ep10": {
+        "dev": {
+          "bench_p50_us": 806.39,
+          "all_ranks_mean_us": 802.45,
+          "ep10_mean_us": 807.131,
+          "slowest_us": 819.62,
+          "fastest_us": 804.41,
+          "skew_us": 15.21,
+          "d_end": 169.806,
+          "w_end": 396.182,
+          "g_end": 710.621,
+          "s_end": 708.697,
+          "g_util_pct": 93.0,
+          "c_data_done": 734.938,
+          "c_notify_done": 752.457,
+          "c_first_reduce": 762.465,
+          "c_reduce_done": 802.216
+        },
+        "15ja": {
+          "bench_p50_us": 812.93,
+          "all_ranks_mean_us": 798.3,
+          "ep10_mean_us": 800.126,
+          "slowest_us": 810.05,
+          "fastest_us": 789.78,
+          "skew_us": 20.27,
+          "d_end": 169.631,
+          "w_end": 392.008,
+          "g_end": 714.168,
+          "s_end": 712.132,
+          "g_util_pct": 92.9,
+          "c_data_done": 747.184,
+          "c_notify_done": 747.858,
+          "c_first_reduce": 734.236,
+          "c_reduce_done": 794.896
+        },
+        "15jb": {
+          "bench_p50_us": 811.62,
+          "all_ranks_mean_us": 795.89,
+          "ep10_mean_us": 794.69,
+          "slowest_us": 808.04,
+          "fastest_us": 782.91,
+          "skew_us": 25.12,
+          "d_end": 171.121,
+          "w_end": 392.774,
+          "g_end": 714.008,
+          "s_end": 712.0,
+          "g_util_pct": 92.9,
+          "c_data_done": 747.278,
+          "c_notify_done": 748.183,
+          "c_first_reduce": 720.179,
+          "c_reduce_done": 789.36
+        }
+      },
+      "trace_audit": {
+        "dev": {
+          "overlap_ranks": 0,
+          "min_gap_us": 38.032,
+          "max_gap_us": 62.579,
+          "c_red_workers": 31,
+          "GMM1_wend50_p50": 25.559,
+          "GMM1_wend50_mean": 25.94,
+          "GMM2_wend50_p50": 11.688,
+          "GMM2_wend50_mean": 11.88,
+          "GMM1_last100_p50": 25.416,
+          "GMM2_last100_p50": 11.643,
+          "SharedGMM2_bucket": "600_800 (all 80 tiles)"
+        },
+        "15ja": {
+          "overlap_ranks": 0,
+          "min_gap_us": 13.527,
+          "max_gap_us": 31.962,
+          "c_red_workers": 31,
+          "GMM1_wend50_p50": 25.975,
+          "GMM1_wend50_mean": 27.616,
+          "GMM2_wend50_p50": 12.773,
+          "GMM2_wend50_mean": 14.883,
+          "GMM1_last100_p50": 25.651,
+          "GMM2_last100_p50": 11.671,
+          "SharedGMM2_bucket": "600_800 (all 80 tiles)"
+        },
+        "15jb": {
+          "overlap_ranks": 18,
+          "min_gap_us": -22.726,
+          "max_gap_us": 26.303,
+          "c_red_workers": 24,
+          "GMM1_wend50_p50": 26.509,
+          "GMM1_wend50_mean": 26.826,
+          "GMM2_wend50_p50": 11.88,
+          "GMM2_wend50_mean": 12.322,
+          "GMM1_last100_p50": 25.381,
+          "GMM2_last100_p50": 11.76,
+          "SharedGMM2_bucket": "600_800 (all 80 tiles)"
+        }
+      }
+    },
+    "shared1_split32_0": {
+      "B": 76,
+      "cores": "32G+16W+16D+16S+16C",
+      "ws_mib": {
+        "dev": 1575.3,
+        "15ja": 1645.3,
+        "15jb": 1645.3
+      },
+      "verify_2epoch": {
+        "status": "PASS",
+        "ranks": "64/64",
+        "elems_per_epoch": 335544320,
+        "global_max_rel": 0.003891
+      },
+      "cold_l2_20r": {
+        "dev": {
+          "slowest_p50_us": 844.57,
+          "slowest_mean_us": 845.28,
+          "slowest_p95_us": 854.35,
+          "all_ranks_mean_us": 838.83,
+          "min_us": 840.11
+        },
+        "15ja": {
+          "slowest_p50_us": 834.4,
+          "slowest_mean_us": 834.15,
+          "slowest_p95_us": 838.88,
+          "all_ranks_mean_us": 824.3,
+          "min_us": 830.5
+        },
+        "15jb": {
+          "slowest_p50_us": 826.96,
+          "slowest_mean_us": 827.18,
+          "slowest_p95_us": 830.66,
+          "all_ranks_mean_us": 805.23,
+          "min_us": 824.21
+        }
+      },
+      "profile_ep10": {
+        "dev": {
+          "bench_p50_us": 859.93,
+          "all_ranks_mean_us": 851.52,
+          "ep10_mean_us": 857.856,
+          "slowest_us": 870.07,
+          "fastest_us": 854.69,
+          "skew_us": 15.38,
+          "d_end": 327.842,
+          "w_end": 451.969,
+          "g_end": 742.261,
+          "s_end": 740.272,
+          "g_util_pct": 90.5,
+          "c_data_done": 786.924,
+          "c_notify_done": 803.848,
+          "c_first_reduce": 814.388,
+          "c_reduce_done": 852.272
+        },
+        "15ja": {
+          "bench_p50_us": 841.97,
+          "all_ranks_mean_us": 830.19,
+          "ep10_mean_us": 834.986,
+          "slowest_us": 845.77,
+          "fastest_us": 817.8,
+          "skew_us": 27.96,
+          "d_end": 325.921,
+          "w_end": 447.02,
+          "g_end": 744.153,
+          "s_end": 742.296,
+          "g_util_pct": 90.7,
+          "c_data_done": 785.731,
+          "c_notify_done": 786.142,
+          "c_first_reduce": 762.008,
+          "c_reduce_done": 830.315
+        },
+        "15jb": {
+          "bench_p50_us": 833.45,
+          "all_ranks_mean_us": 810.39,
+          "ep10_mean_us": 816.643,
+          "slowest_us": 841.03,
+          "fastest_us": 800.05,
+          "skew_us": 40.98,
+          "d_end": 331.941,
+          "w_end": 453.499,
+          "g_end": 746.708,
+          "s_end": 744.817,
+          "g_util_pct": 90.5,
+          "c_data_done": 792.599,
+          "c_notify_done": 793.007,
+          "c_first_reduce": 720.15,
+          "c_reduce_done": 811.517
+        }
+      },
+      "trace_audit": {
+        "dev": {
+          "overlap_ranks": 0,
+          "min_gap_us": 45.755,
+          "max_gap_us": 93.421,
+          "c_red_workers": 31,
+          "GMM1_wend50_p50": 25.686,
+          "GMM1_wend50_mean": 25.807,
+          "GMM2_wend50_p50": 11.714,
+          "GMM2_wend50_mean": 11.771,
+          "GMM1_last100_p50": 25.504,
+          "GMM1_last100_mean": 25.666,
+          "GMM2_last100_p50": 11.283,
+          "GMM2_last100_mean": 11.716,
+          "SharedGMM2_bucket": "0_200 (all 80 tiles)"
+        },
+        "15ja": {
+          "overlap_ranks": 0,
+          "min_gap_us": 14.299,
+          "max_gap_us": 28.392,
+          "c_red_workers": 31,
+          "GMM1_wend50_p50": 26.252,
+          "GMM1_wend50_mean": 27.212,
+          "GMM2_wend50_p50": 12.31,
+          "GMM2_wend50_mean": 13.785,
+          "GMM1_last100_p50": 25.227,
+          "GMM2_last100_p50": 11.376,
+          "SharedGMM2_bucket": "0_200 (all 80 tiles)"
+        },
+        "15jb": {
+          "overlap_ranks": 63,
+          "min_gap_us": -63.093,
+          "max_gap_us": 3.866,
+          "c_red_workers": 24,
+          "GMM1_wend50_p50": 26.276,
+          "GMM1_wend50_mean": 26.617,
+          "GMM2_wend50_p50": 11.887,
+          "GMM2_wend50_mean": 12.572,
+          "GMM1_overlap_c_reduce": {
+            "n": 5,
+            "p50": 25.473,
+            "mean": 25.798
+          },
+          "GMM2_overlap_c_reduce": {
+            "n": 68,
+            "p50": 12.044,
+            "mean": 12.424
+          },
+          "SharedGMM2_overlap_c_reduce": {
+            "n": 10,
+            "p50": 11.451,
+            "mean": 11.752
+          }
+        }
+      }
+    },
+    "shared0_split32_1": {
+      "B": 68,
+      "cores": "32G+16W+32D+16S+0C",
+      "ws_mib": {
+        "dev": 828.8,
+        "15ja": 888.7,
+        "15jb": 888.7
+      },
+      "verify_2epoch": {
+        "status": "PASS",
+        "ranks": "64/64",
+        "elems_per_epoch": 335544320,
+        "global_max_rel": 0.003891
+      },
+      "cold_l2_20r": {
+        "dev": {
+          "slowest_p50_us": 756.39,
+          "slowest_mean_us": 757.14,
+          "slowest_p95_us": 761.32,
+          "all_ranks_mean_us": 752.76,
+          "min_us": 753.06
+        },
+        "15ja": {
+          "slowest_p50_us": 758.0,
+          "slowest_mean_us": 757.2,
+          "slowest_p95_us": 764.79,
+          "all_ranks_mean_us": 746.05,
+          "min_us": 751.14
+        },
+        "15jb": {
+          "slowest_p50_us": 742.06,
+          "slowest_mean_us": 741.64,
+          "slowest_p95_us": 746.85,
+          "all_ranks_mean_us": 727.06,
+          "min_us": 737.61
+        },
+        "set_b_replication_clean": {
+          "15ja_slowest_p50_us": 760.18,
+          "15jb_slowest_p50_us": 743.42,
+          "15jb_min_us": 739.95
+        }
+      },
+      "profile_ep10": {
+        "dev": {
+          "bench_p50_us": 764.29,
+          "all_ranks_mean_us": 760.69,
+          "ep10_mean_us": 764.96,
+          "slowest_us": 768.42,
+          "fastest_us": 762.51,
+          "skew_us": 5.91,
+          "d_end": 177.486,
+          "w_end": 388.309,
+          "g_end": 663.453,
+          "s_end": 661.407,
+          "g_util_pct": 84.6,
+          "c_data_done": 699.954,
+          "c_notify_done": 716.56,
+          "c_first_reduce": 727.035,
+          "c_reduce_done": 759.685
+        },
+        "15ja": {
+          "bench_p50_us": 753.87,
+          "all_ranks_mean_us": 746.68,
+          "ep10_mean_us": 752.695,
+          "slowest_us": 772.87,
+          "fastest_us": 743.13,
+          "skew_us": 29.74,
+          "d_end": 170.511,
+          "w_end": 390.892,
+          "g_end": 668.645,
+          "s_end": 666.623,
+          "g_util_pct": 84.5,
+          "c_data_done": 704.333,
+          "c_notify_done": 704.741,
+          "c_first_reduce": 682.858,
+          "c_reduce_done": 747.214
+        },
+        "15jb": {
+          "bench_p50_us": 743.15,
+          "all_ranks_mean_us": 729.3,
+          "ep10_mean_us": 729.602,
+          "slowest_us": 742.07,
+          "fastest_us": 718.05,
+          "skew_us": 24.02,
+          "d_end": 172.332,
+          "w_end": 390.931,
+          "g_end": 666.31,
+          "s_end": 664.371,
+          "g_util_pct": 84.8,
+          "c_data_done": 702.909,
+          "c_notify_done": 703.327,
+          "c_first_reduce": 618.536,
+          "c_reduce_done": 724.403
+        }
+      },
+      "trace_audit": {
+        "dev": {
+          "overlap_ranks": 0,
+          "min_gap_us": 51.118,
+          "max_gap_us": 80.114,
+          "c_red_workers": 31,
+          "GMM1_wend50_p50": 25.691,
+          "GMM1_wend50_mean": 25.982,
+          "GMM2_wend50_p50": 12.027,
+          "GMM2_wend50_mean": 12.711,
+          "GMM1_last100_p50": 25.436,
+          "GMM1_last100_mean": 25.614,
+          "GMM2_last100_p50": 11.467,
+          "GMM2_last100_mean": 11.559
+        },
+        "15ja": {
+          "overlap_ranks": 0,
+          "min_gap_us": 11.855,
+          "max_gap_us": 19.454,
+          "c_red_workers": 31,
+          "GMM1_wend50_p50": 26.267,
+          "GMM1_wend50_mean": 26.994,
+          "GMM2_wend50_p50": 12.212,
+          "GMM2_wend50_mean": 13.316,
+          "GMM1_last100_p50": 25.404,
+          "GMM2_last100_p50": 11.524
+        },
+        "15jb": {
+          "overlap_ranks": 64,
+          "min_gap_us": -71.941,
+          "max_gap_us": -23.243,
+          "c_red_workers": 24,
+          "GMM1_wend50_p50": 25.812,
+          "GMM1_wend50_mean": 26.135,
+          "GMM2_wend50_p50": 11.565,
+          "GMM2_wend50_mean": 12.084,
+          "GMM1_overlap_c_reduce": {
+            "n": 7,
+            "p50": 25.712,
+            "mean": 26.046
+          },
+          "GMM2_overlap_c_reduce": {
+            "n": 62,
+            "p50": 11.542,
+            "mean": 11.712
+          }
+        }
+      }
+    }
+  },
+  "stage15k_recommendations": [
+    "1. Adopt 15J-B (PRE_GEND=1) as the default 5-pool strategy: true pre-G_end streaming Reduce delivers massive net wins (-14.33 us Cold L2 / -35.36 us Ep10 mean on --shared 0 --split32 1; -17.61 us Cold L2 / -41.22 us Ep10 mean on --shared 1 --split32 0) with negligible single-tile GMM2 slowdown (+0.15 us mean in F=0, +0.71 us mean in F=1; 9x-12x ROI).",
+    "2. In --split32 1, explore C_send=12 or C_send=16 (vs current C_send=8): under --shared 1 --split32 1, C_send=8 lagged dev's C_send=16 by +12.3 us on C_data_done (747.3 vs 734.9 us), masking 15J-B's -12.4 us Ep10 mean lead on slowest_p50.",
+    "3. In --shared 1 --split32 1, schedule SharedGMM2 early (0-200 us, matching --split32 0) instead of at 600-714 us (last 100 us before G_end): late SharedGMM2 blocked all 1024 tokens from becoming ready early (only 18/64 ranks overlapped vs 63/64 in --split32 0 and 64/64 in --shared 0). Combining early SharedGMM2 + 12/16 Send + 15J-B projects --shared 1 --split32 1 into ~785-792 us."
+  ]
+}

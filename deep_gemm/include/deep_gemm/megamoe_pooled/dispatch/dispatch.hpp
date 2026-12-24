@@ -4911,10 +4911,8 @@ struct DeviceIO {
                 ++wait_iters;
                 continue;
             }
-            const bool check_bar5 = !is_rx_helper || (kSplit32RxHelperBar5Mask == 0u) ||
-                                    (wait_iters == 1u) ||
-                                    ((wait_iters & kSplit32RxHelperBar5Mask) == 0u);
-            if (check_bar5 && load_ctrl(l, kCtrlBarrier5DoneCount) >= pool_size) {
+            if ((!is_rx_helper || wait_iters == 1u || (wait_iters & 15u) == 0u) &&
+                load_ctrl(l, kCtrlBarrier5DoneCount) >= pool_size) {
                 DeviceMemOps::barrier_ddr();
                 if constexpr (kEnableTrace) {
                     if (wait_begin != 0ull) {
@@ -4932,9 +4930,7 @@ struct DeviceIO {
             }
             ++wait_iters;
             if (is_rx_helper) {
-                if constexpr (kSplit32RxHelperBackoff > 0u) {
-                    DeviceMemOps::backoff(kSplit32RxHelperBackoff);
-                }
+                DeviceMemOps::backoff(64u);
             } else {
                 backoff();
             }
@@ -6222,18 +6218,13 @@ struct DeviceIO {
 namespace deep_gemm::megamoe_pooled {
 
 template <bool kEnableTrace>
-#if DG_SPLIT32_FAST_PREISSUE
 __aicore__ inline void run_dispatch_split32_fast(
-#else
-__attribute__((noinline)) __aicore__ void run_dispatch_split32_fast(
-#endif
     const RunConfig& run, uint32_t local_id, uint32_t pool_size,
     __ubuf__ uint8_t* ub_window,
     __gm__ uint64_t* external_trace_buf = nullptr, uint32_t external_trace_cap = 0u
 ) {
     if (pool_size == 0u || local_id >= pool_size) return;
 
-#if DG_SPLIT32_FAST_PREISSUE
     // t=0: Fire HostCachedDispatchLayout (384 B) + TX Split32TxStaticTable (3.6 KiB) + 48 KiB topk_idx
     // DMAs IMMEDIATELY before constructing DeviceIO or waiting on MTE2!
     const uint64_t t_pre_dma = kEnableTrace ? DeviceMemOps::now_cycle() : 0ull;
@@ -6312,23 +6303,6 @@ __attribute__((noinline)) __aicore__ void run_dispatch_split32_fast(
             dispatch::kDefaultPayloadBatchRows, in_ws_trace_cap, pool_size, true);
     }
     const dispatch::DispatchPrivateLayout& layout = layout_u.val;
-#else
-    const uint64_t t_pre_dma = 0ull;
-    const bool tx_dma_preissued = false;
-    dispatch::DeviceIO io(run, local_id, pool_size, ub_window);
-    const bool compact_rid = dispatch::is_compact_return_id(run);
-    const uint32_t in_ws_trace_cap =
-        (external_trace_buf == nullptr && dispatch::is_trace_enabled(run))
-            ? dispatch::kDefaultTraceLaneCapacity
-            : 0u;
-
-    dispatch::DispatchPrivateLayout layout;
-    if (!io.try_load_host_layout(layout, compact_rid, in_ws_trace_cap)) {
-        layout = dispatch::compute_private_layout(
-            run.shape, compact_rid, 0u, 0u, 0u,
-            dispatch::kDefaultPayloadBatchRows, in_ws_trace_cap, pool_size, true);
-    }
-#endif
 
     auto record_fail = [&](ErrorCode code, ObjectKind kind, uint32_t obj_id,
                            uint32_t exp, uint32_t obs) __aicore__ {
@@ -6378,7 +6352,7 @@ __attribute__((noinline)) __aicore__ void run_dispatch_split32_fast(
                 run.workspace_base, run.regions.d_send_staging, layout.trace_buf_off);
             tcap = layout.trace_lane_capacity;
         }
-        trace.open(tbuf, local_id, tcap, run.epoch, run.shape.rank, pool_size);
+        trace.open(tbuf, local_id, tcap, run.epoch, run.shape.rank, pool_size, t_pre_dma);
     }
 
     ErrorCode err_code = ErrorCode::kOk;

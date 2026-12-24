@@ -188,7 +188,7 @@ struct Engine {
         }
         if (!final_notifies) final_notifies = collect_private(p.notify_done, g.send, notify_hits);
         if (!final_reduces) final_reduces = collect_private(p.reduce_done, reduce_count, reduce_hits);
-        if (!final_ready) final_ready = all_ready();
+        if (!final_ready) final_ready = is_sentinel_reduce() || all_ready();
         // DEnd fixes the final generation. Confirm all already-released slots
         // in one pass so S0 never stretches post-Reduce tail across steps.
         const uint32_t slots = io.run.shape.num_block_slots;
@@ -760,6 +760,17 @@ struct Engine {
             io.private_store(p.data_done + id, io.run.epoch);
             data_done = true;
         }
+        if (is_sentinel_reduce()) {
+            // In sentinel mode, receivers detect arrival directly from 512B-start
+            // 2B in-place sentinels, so skip the 64-peer Ready URMA broadcast.
+            ready_posted = true;
+            if (!notified && io.drained() && !io.transport_error() &&
+                !(step_stop_clean ? io.local_stopped() : worker_stopped(StopSite::notify))) {
+                io.private_store(p.notify_done + id, io.run.epoch);
+                notified = true;
+            }
+            return;
+        }
         if (!all_data_done) {
             bool done = collect_private(p.data_done, g.send, data_done_hits);
             for (uint32_t spin = 0u; !done && spin < 16u && !io.local_stopped(); ++spin) {
@@ -835,6 +846,20 @@ struct Engine {
     bool prefetch_primed = false;
     uint32_t prefetch_stage = 0;
     TokenPlan prefetched_plan{};
+
+    // Stage 15B: Dual-bank 512B-start 2B in-place sentinel streaming Reduce state.
+    struct SentinelItem {
+        uint32_t token;
+        uint32_t count;
+        uint32_t ids[6];
+    };
+    SentinelItem sentinel_pending[kSentinelPendingWindow]{};
+    uint64_t sentinel_pending_mask = 0u;
+    uint32_t sentinel_cursor = 0u;
+    uint32_t sentinel_remaining = 0u;
+    uint32_t sentinel_stage = 0u;
+    uint32_t sentinel_streak = 0u;
+    bool sentinel_initialized = false;
 
     template <class IdPtr>
     __aicore__ bool resolve_token(uint32_t token, IdPtr ids, uint32_t& count) {
@@ -947,6 +972,10 @@ struct Engine {
         return true;
     }
 
+    __aicore__ bool is_sentinel_reduce() const {
+        return io.uses_sentinel_reduce();
+    }
+
     __aicore__ bool is_reduce_pipeline() const {
         const auto& run = io.run;
         return workers > 1u && run.shape.hidden == 5120u && run.shape.num_topk == 6u &&
@@ -959,11 +988,153 @@ struct Engine {
         // before all_ready() competes with concurrent W/G/S HBM/L2 traffic and
         // lifts G_end (+4.5 us in Stage 14F ablation). Keep 2-stage MTE2/V
         // prefetch enabled after all_ready(), but skip pre-all_ready() prebuild.
-        return is_reduce_pipeline() && !io.run.shape.num_shared_experts;
+        return !is_sentinel_reduce() && is_reduce_pipeline() && !io.run.shape.num_shared_experts;
+    }
+
+    __aicore__ uint32_t first_set_bit(uint64_t mask) const {
+        uint32_t idx = 0u;
+        while ((mask & 1ull) == 0ull) { mask >>= 1u; ++idx; }
+        return idx;
+    }
+
+    __aicore__ bool defer_sentinel_item(const SentinelItem& item) {
+        const uint64_t free_bits = ~sentinel_pending_mask;
+        if (!free_bits) return false;
+        const uint32_t idx = first_set_bit(free_bits);
+        sentinel_pending[idx] = item;
+        sentinel_pending_mask |= uint64_t{1} << idx;
+        return true;
+    }
+
+    __aicore__ void run_sentinel_batch(const SentinelItem* items, const uint32_t* pending_idx,
+                                       uint32_t count, bool from_pending) {
+        if (!count) return;
+        io.prefetch(sentinel_stage, items[0].token, items[0].ids, items[0].count);
+        for (uint32_t i = 0u; i < count; ++i) {
+            const uint32_t cur_stage = sentinel_stage;
+            if (i + 1u < count) {
+                io.prefetch(cur_stage ^ 1u, items[i + 1u].token, items[i + 1u].ids, items[i + 1u].count);
+            }
+            const bool hit = io.reduce_sentinel_try(items[i].token, items[i].ids, items[i].count);
+            sentinel_stage = cur_stage ^ 1u;
+            if (hit) {
+                if (from_pending) sentinel_pending_mask &= ~(uint64_t{1} << pending_idx[i]);
+                --sentinel_remaining;
+                ++sentinel_streak;
+            } else {
+                sentinel_streak = 0u;
+                if (!from_pending) defer_sentinel_item(items[i]);
+            }
+        }
+    }
+
+    __aicore__ void reduce_sentinel() {
+        const auto& run = io.run;
+        if (!reduce_ready) {
+            // Strictly gate on route_ready AND g_end == epoch so 5-pool Reduce
+            // never contends with concurrent W/G/S HBM/L2 traffic.
+            if (io.load_relaxed(run.regions.route_ready) != run.epoch ||
+                io.load_relaxed(run.regions.g_end) != run.epoch) return;
+            io.acquire_barrier();
+            if (workers > 1u && worker_stopped(StopSite::reduce)) return;
+            if (!sentinel_initialized) {
+                sentinel_cursor = tokens.begin;
+                sentinel_remaining = tokens.count();
+                sentinel_pending_mask = 0u;
+                sentinel_stage = 0u;
+                sentinel_streak = 0u;
+                sentinel_initialized = true;
+            }
+            reduce_ready = true;
+        }
+
+        if (sentinel_remaining > 0u) {
+            if (io.local_stopped(true)) return;
+            // Fast path: when pending queue is empty (e.g. post-G_end 5-pool where
+            // 85-95% of tokens have already landed), check the head token once and
+            // stream a full 2-stage speculative batch directly.
+            if (sentinel_pending_mask == 0u && sentinel_cursor < tokens.end) {
+                SentinelItem first{};
+                first.token = sentinel_cursor;
+                if (!resolve_token(first.token, first.ids, first.count)) return;
+                sentinel_cursor += tokens.stride;
+                if (io.probe_token_coarse(first.token, first.ids, first.count)) {
+                    SentinelItem batch[kReduceTokensPerStep];
+                    batch[0] = first;
+                    uint32_t n = 1u;
+                    while (n < kReduceTokensPerStep && sentinel_cursor < tokens.end) {
+                        SentinelItem item{};
+                        item.token = sentinel_cursor;
+                        if (!resolve_token(item.token, item.ids, item.count)) return;
+                        sentinel_cursor += tokens.stride;
+                        batch[n++] = item;
+                    }
+                    run_sentinel_batch(batch, nullptr, n, false);
+                } else {
+                    defer_sentinel_item(first);
+                    sentinel_streak = 0u;
+                }
+            } else {
+                // Fill pending window (up to 64 tokens; for BS=1024/32 AIVs, all 32
+                // owned tokens fit in one shot with zero repeated ReturnMap reads).
+                while (sentinel_cursor < tokens.end && ~sentinel_pending_mask != 0ull) {
+                    if (io.local_stopped(true)) return;
+                    SentinelItem item{};
+                    item.token = sentinel_cursor;
+                    if (!resolve_token(item.token, item.ids, item.count)) return;
+                    sentinel_cursor += tokens.stride;
+                    defer_sentinel_item(item);
+                }
+                SentinelItem ready_items[kReduceTokensPerStep];
+                uint32_t ready_idx[kReduceTokensPerStep];
+                uint32_t n = 0u;
+                uint64_t scan = sentinel_pending_mask;
+                while (scan && n < kReduceTokensPerStep) {
+                    const uint32_t idx = first_set_bit(scan);
+                    scan &= ~(uint64_t{1} << idx);
+                    const auto& item = sentinel_pending[idx];
+                    if (io.probe_token_coarse(item.token, item.ids, item.count)) {
+                        ready_items[n] = item;
+                        ready_idx[n] = idx;
+                        ++n;
+                    }
+                }
+                if (n > 0u) {
+                    run_sentinel_batch(ready_items, ready_idx, n, true);
+                } else {
+                    io.sentinel_backoff();
+                    return;
+                }
+            }
+        }
+
+        if (sentinel_remaining == 0u) {
+            prefetch_primed = false;
+            io.finish_reduce();
+            if (worker_stopped(StopSite::reduce)) return;
+            io.reset_inactive_bank(reduce_id, reduce_workers(workers));
+            io.private_store(p.reduce_done + reduce_id, io.run.epoch);
+            reduced = true;
+            if (id > 0u && id < g.send && ready_posted && !notified) {
+                if (!io.drained()) io.service();
+                if (io.transport_error()) {
+                    fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
+                    return;
+                }
+                if (io.drained()) {
+                    io.private_store(p.notify_done + id, io.run.epoch);
+                    notified = true;
+                }
+            }
+        }
     }
 
     __aicore__ void reduce() {
         if (reduced) return;
+        if (is_sentinel_reduce()) {
+            reduce_sentinel();
+            return;
+        }
         const auto& run = io.run;
         const bool pipeline = is_reduce_pipeline();
         if (!reduce_ready) {

@@ -13,6 +13,15 @@ namespace deep_gemm::megamoe_pooled::combine {
 #ifndef DEEP_GEMM_COMBINE_SLICE_CHANNELS
 #define DEEP_GEMM_COMBINE_SLICE_CHANNELS 0
 #endif
+#ifndef DEEP_GEMM_COMBINE_SENTINEL_REDUCE
+#if defined(DEEP_GEMM_COMBINE_TRACE) && !defined(DEEP_GEMM_COMBINE_TRACE_LIGHT) && !defined(DEEP_GEMM_COMBINE_D7)
+#define DEEP_GEMM_COMBINE_SENTINEL_REDUCE 0
+#else
+#define DEEP_GEMM_COMBINE_SENTINEL_REDUCE 1
+#endif
+#endif
+inline constexpr uint32_t kSentinelPendingWindow = 64u;
+inline constexpr uint64_t kSentinelQuietBackoffCycles = 256u;
 inline constexpr uint32_t kWqeBatch = 64u;
 inline constexpr uint32_t kQueueBytes = kWqeBatch * 64u;
 inline constexpr uint32_t kCopyOffset = 2u * kQueueBytes;
@@ -200,8 +209,10 @@ inline constexpr uint32_t kSimtMaxRows = kSimtThreads;
 inline constexpr uint32_t kMaxDoorbellWqes = kSimtMaxRows;
 inline constexpr uint32_t kMaxDeferredMteJobs = 384u;
 inline constexpr uint32_t kDeferredMteBytes = kMaxDeferredMteJobs * 16u;
+inline constexpr uint32_t kSentinelStatusOffset = kCopyOffset + 32u;
 inline constexpr uint32_t kSimtStopResultOffset = kCopyOffset + 64u;
 inline constexpr uint32_t kSimtReadyResultOffset = kCopyOffset + 96u;
+static_assert(kSentinelStatusOffset + 32u <= kSimtStopResultOffset);
 static_assert(kSimtStopResultOffset + 32u <= kSimtReadyResultOffset);
 static_assert(kSimtReadyResultOffset + 32u <= kRowCacheOffset);
 
@@ -216,10 +227,10 @@ static_assert(sizeof(SimtMteJob) == 16u);
 
 struct alignas(64) SimtBatchHeader {
     uint64_t z_base, z_bytes;
-    uint64_t self_return_base, return_bytes;
+    uint64_t self_return_base, return_bytes, return_bank_offset;
     uint64_t shared_out_base, shared_out_bytes;
     uint64_t max_return_id;
-    uint32_t row_bytes, num_ranks, self_rank, max_tokens, num_tokens, num_topk;
+    uint32_t row_bytes, return_row_stride, num_ranks, self_rank, max_tokens, num_tokens, num_topk;
     uint32_t block_count, total_rows, start_head, uniform16;
     uint32_t slot[kRowBatchBlocks];
     uint32_t begin[kRowBatchBlocks];
@@ -328,6 +339,14 @@ __aicore__ inline UBPlan ub_plan(const ShapeConfig& s, bool fp32, bool rms,
     p.used = p.square + (rms ? 256u : 0u);
     p.ok = p.used <= UBSizeBytes;
     return p;
+}
+
+__aicore__ inline bool sentinel_reduce_eligible(const RunConfig& run, uint32_t workers) {
+    return DEEP_GEMM_COMBINE_SENTINEL_REDUCE &&
+        workers > 1u && run.shape.num_ranks > 1u &&
+        run.shape.num_topk <= 6u &&
+        !run.output_is_fp32 && !run.enable_rms_norm &&
+        ub_plan(run.shape, false, false).q == run.shape.hidden;
 }
 
 __aicore__ inline PoolPrivateSizes private_sizes(const ShapeConfig& s, uint32_t workers) {

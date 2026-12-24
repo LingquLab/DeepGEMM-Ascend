@@ -412,7 +412,10 @@ struct DeviceIO {
         const uint64_t z_offset = z_tile_byte_offset(s, m, 0, run.shape.hidden);
         const uint64_t source = run.workspace_base + run.regions.z.offset + z_offset;
         const uint32_t bytes = run.shape.hidden * 2u;
-        const uint64_t offset = uint64_t{shared ? row.token : row.return_id} * bytes;
+        const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
+        const uint64_t bank_off = shared ? shared_out_bank_offset(run.shape, run.epoch)
+                                         : return_bank_offset(run.shape, run.epoch);
+        const uint64_t offset = bank_off + uint64_t{shared ? row.token : row.return_id} * row_stride;
         if (shared || row.src_rank == run.shape.rank) {
             const auto& region = shared ? run.regions.shared_out : run.regions.return_buf;
             if (!contains(region.bytes, offset, bytes)) {
@@ -479,14 +482,22 @@ struct DeviceIO {
         auto* mte_dst = did_defer ? (deferred_mte_jobs() + deferred_mte_count) : simt_mte_jobs();
 
         auto* hdr = simt_header();
+        const uint64_t ret_bank_off = return_bank_offset(run.shape, run.epoch);
+        uint64_t ret_bank_bytes = 0u;
+        compute_return_bank_bytes(run.shape, ret_bank_bytes);
+        const uint64_t sh_bank_off = shared_out_bank_offset(run.shape, run.epoch);
+        uint64_t sh_bank_bytes = 0u;
+        compute_shared_out_bank_bytes(run.shape, sh_bank_bytes);
         hdr->z_base = run.workspace_base + run.regions.z.offset;
         hdr->z_bytes = run.regions.z.bytes;
-        hdr->self_return_base = run.workspace_base + run.regions.return_buf.offset;
-        hdr->return_bytes = run.regions.return_buf.bytes;
-        hdr->shared_out_base = run.workspace_base + run.regions.shared_out.offset;
-        hdr->shared_out_bytes = run.regions.shared_out.bytes;
+        hdr->self_return_base = run.workspace_base + run.regions.return_buf.offset + ret_bank_off;
+        hdr->return_bytes = ret_bank_bytes;
+        hdr->return_bank_offset = ret_bank_off;
+        hdr->shared_out_base = run.workspace_base + run.regions.shared_out.offset + sh_bank_off;
+        hdr->shared_out_bytes = sh_bank_bytes;
         hdr->max_return_id = uint64_t{run.shape.num_topk} * run.shape.num_max_tokens_per_rank;
         hdr->row_bytes = run.shape.hidden * 2u;
+        hdr->return_row_stride = static_cast<uint32_t>(return_row_stride_bytes(run.shape.hidden));
         hdr->num_ranks = run.shape.num_ranks;
         hdr->self_rank = run.shape.rank;
         hdr->max_tokens = run.shape.num_max_tokens_per_rank;
@@ -642,6 +653,17 @@ struct DeviceIO {
         return DeviceMemOps::load32(region_ptr<uint32_t>(run.workspace_base, run.regions.return_map) +
             uint64_t{t} * run.shape.num_topk + k);
     }
+    __aicore__ bool uses_sentinel_reduce() const { return sentinel_reduce_eligible(run, workers); }
+    __aicore__ bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count) const {
+        return reducer.probe_token_coarse(t, ids, count);
+    }
+    __aicore__ bool reduce_sentinel_try(uint32_t t, const uint32_t* ids, uint32_t count) {
+        return reducer.reduce_sentinel_try(t, ids, count);
+    }
+    __aicore__ void reset_inactive_bank(uint32_t reduce_id, uint32_t num_reducers) {
+        reducer.reset_inactive_bank(reduce_id, num_reducers);
+    }
+    __aicore__ void sentinel_backoff() const { DeviceMemOps::backoff(kSentinelQuietBackoffCycles); }
     __aicore__ void prefetch(uint32_t stage, uint32_t t, const uint32_t* ids, uint32_t count) {
         reducer.prefetch(stage, t, ids, count);
     }

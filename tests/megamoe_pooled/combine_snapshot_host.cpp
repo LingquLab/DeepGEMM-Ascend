@@ -56,6 +56,8 @@ static void snapshot(aclrtFuncHandle kernel, aclrtStream stream, uint32_t worker
     run.shared_w1 = run.shared_wsf1 = run.shared_w2 = run.shared_wsf2 = 128u;
     c::initialize_host_workspace(run, reinterpret_cast<void*>(host_base));
     std::memset(region_ptr<uint8_t>(host_base, run.regions.return_buf), 0xff, run.regions.return_buf.bytes);
+    if (run.regions.shared_out.bytes)
+        std::memset(region_ptr<uint8_t>(host_base, run.regions.shared_out), 0xff, run.regions.shared_out.bytes);
     std::memset(region_ptr<uint8_t>(host_base, run.regions.return_map), 0xff, run.regions.return_map.bytes);
     *block_desc_ptr(host_base + run.regions.block_desc.offset, 0) = {7, 0, 0, 0, 0, shape.num_tokens * topk};
     for (uint32_t t = 0; t < shape.num_tokens; ++t) {
@@ -85,6 +87,7 @@ static void snapshot(aclrtFuncHandle kernel, aclrtStream stream, uint32_t worker
     *signal_ptr(host_base, run.regions.route_ready) = 7;
     *signal_ptr(host_base, run.regions.nblocks) = shape.num_block_slots;
     *signal_ptr(host_base, run.regions.d_end) = 7;
+    *signal_ptr(host_base, run.regions.g_end) = 7;
     check(aclrtMemcpy(workspace.pointer, plan.total_bytes, reinterpret_cast<void*>(host_base),
         plan.total_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
     run.workspace_base = reinterpret_cast<uintptr_t>(workspace.pointer);
@@ -107,11 +110,14 @@ static void snapshot(aclrtFuncHandle kernel, aclrtStream stream, uint32_t worker
     check(aclrtMemcpy(result.data(), ybytes + 128u, output.pointer, ybytes + 128u, ACL_MEMCPY_DEVICE_TO_HOST));
     std::vector<float> expected(shape.hidden);
     long double squares = 0;
+    const auto* ret_bank = reinterpret_cast<const uint16_t*>(
+        host_base + run.regions.return_buf.offset + return_bank_offset(shape, run.epoch));
+    const uint64_t ret_stride = return_row_stride_elems(shape.hidden);
     for (uint32_t h = 0; h < shape.hidden; ++h) {
         float sum = 0;
         for (uint32_t p = 0; p < topk; ++p) {
             const uint32_t u = topk * shape.num_max_tokens_per_rank - 1u - p;
-            const uint16_t value = region_ptr<uint16_t>(host_base, run.regions.return_buf)[uint64_t{u} * shape.hidden + h];
+            const uint16_t value = ret_bank[uint64_t{u} * ret_stride + h];
             if (value != bf16(.125f + p * .015625f + (h % 5u) * .0078125f))
                 throw std::runtime_error("Return differs from Z");
             sum += fp32(value);

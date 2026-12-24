@@ -532,6 +532,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
     const uint32_t total_rows = header->total_rows;
     const uint32_t block_count = header->block_count;
     const uint32_t row_bytes = header->row_bytes;
+    const uint64_t return_row_stride = header->return_row_stride;
     const uint32_t num_ranks = header->num_ranks;
     const uint32_t self_rank = header->self_rank;
     const uint32_t max_tokens = header->max_tokens;
@@ -543,6 +544,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
     const uint64_t z_bytes = header->z_bytes;
     const uint64_t self_return_base = header->self_return_base;
     const uint64_t return_bytes = header->return_bytes;
+    const uint64_t return_bank_off = header->return_bank_offset;
     const uint64_t shared_out_base = header->shared_out_base;
     const uint64_t shared_out_bytes = header->shared_out_bytes;
     const uint64_t max_return_id = header->max_return_id;
@@ -582,7 +584,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
             local_bad = 1u;
         } else {
             const uint64_t z_offset = (uint64_t{slot} * kBlockM + m) * row_bytes;
-            const uint64_t offset = uint64_t{shared ? token : return_id} * row_bytes;
+            const uint64_t offset = uint64_t{shared ? token : return_id} * return_row_stride;
             const uint64_t dst_cap = shared ? shared_out_bytes : return_bytes;
             if (z_offset > z_bytes || row_bytes > z_bytes - z_offset ||
                 offset > dst_cap || row_bytes > dst_cap - offset) {
@@ -595,7 +597,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
                     dst = self_return_base + offset;
                 } else {
                     const auto* peer = peers + src_rank;
-                    dst = peer->return_base + offset;
+                    dst = peer->return_base + return_bank_off + offset;
                     const uint32_t backend = peer->backend;
                     const bool mte_backend = backend == static_cast<uint32_t>(CommBackend::kMte) ||
                                              backend == static_cast<uint32_t>(CommBackend::kLocalCopy);

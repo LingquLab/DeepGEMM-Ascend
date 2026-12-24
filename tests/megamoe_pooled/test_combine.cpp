@@ -124,6 +124,10 @@ struct IO {
     void release_barrier() const {}
     void store_relaxed(const RegionEntry& r, uint64_t i, uint32_t value) { store(r, i, value); }
     void private_store_relaxed(uint64_t i, uint32_t value) { private_store(i, value); }
+    uint32_t private_fetch_add(uint64_t i, uint32_t delta) {
+        auto* ptr = signal_ptr(run.workspace_base, run.regions.c_private_progress, i);
+        return __atomic_fetch_add(ptr, delta, __ATOMIC_ACQ_REL);
+    }
     void private_store(uint64_t i, uint32_t value) {
         REQUIRE(mte.idle());
         store(run.regions.c_private_progress, i, value);
@@ -253,14 +257,12 @@ struct IO {
     bool uses_aggregated_stop() const { return aggregate_stop; }
     bool enable_sentinel = false;
     uint32_t sentinel_coarse_probes = 0, sentinel_tries = 0, sentinel_stage_idx = 0, sentinel_misses = 0, sentinel_resets = 0;
-    uint32_t sentinel_routed_prereduced = 0, sentinel_shared_finalized = 0;
     struct PendingSentinel {
         uint32_t token = kNone;
         uint32_t count = 0;
         uint32_t ids[6]{};
         bool hit = false;
         bool active = false;
-        bool is_finalize = false;
     };
     PendingSentinel sentinel_slots[2]{};
     uint32_t sentinel_slot_idx = 0;
@@ -271,20 +273,7 @@ struct IO {
             !run.output_is_fp32 && !run.enable_rms_norm &&
             c::ub_plan(run.shape, false, false).q == run.shape.hidden;
     }
-    bool supports_fp32_prereduce() const {
-        const auto ub = c::ub_plan(run.shape, false, false);
-        const uint32_t fp32_base = (ub.used + 255u) & ~255u;
-        return ub.ok && ub.q >= run.shape.hidden && (fp32_base + 2u * run.shape.hidden * 4u <= deep_gemm::UBSizeBytes);
-    }
-    bool probe_shared_coarse(uint32_t t);
-    bool probe_routed_coarse(const uint32_t* ids, uint32_t count, uint8_t& probed);
     bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count, uint8_t& probed);
-    void prefetch_routed(uint32_t stage, const uint32_t* ids, uint32_t count);
-    uint32_t reduce_sentinel_routed_launch(const uint32_t* ids, uint32_t count);
-    bool reduce_sentinel_routed_commit(const uint32_t* ids, uint32_t out);
-    void fence_routed_partial() {}
-    void prefetch_shared_finalize(uint32_t stage, uint32_t t, const uint32_t* ids);
-    uint32_t reduce_sentinel_finalize_launch(uint32_t t, const uint32_t* ids);
     uint32_t reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t count);
     bool reduce_sentinel_commit(uint32_t t, uint32_t out);
     void reset_inactive_bank(uint32_t reduce_id, uint32_t num_reducers);
@@ -351,13 +340,13 @@ struct IO {
         return region_ptr<uint32_t>(run.workspace_base, run.regions.return_map)[uint64_t{t} * run.shape.num_topk + p];
     }
     bool reduce(uint32_t t, const uint32_t* ids, uint32_t count);
-    uint32_t prefetches = 0, prefetched[2]{kNone, kNone}, max_prefetched = 0;
+    uint32_t prefetches = 0, prefetch_stage_idx = 0, prefetched[2]{kNone, kNone}, max_prefetched = 0;
     std::vector<uint32_t> saved_ids[2];
     void prefetch(uint32_t stage, uint32_t token, const uint32_t* ids, uint32_t count) {
-        REQUIRE(prefetched[stage] == kNone && stage == prefetches % 2u);
+        REQUIRE(prefetched[stage] == kNone && stage == prefetch_stage_idx % 2u);
         REQUIRE(load(run.regions.route_ready) == run.epoch);
         if (uses_sentinel_reduce()) {
-            REQUIRE(load(run.regions.g_end) == run.epoch);
+            REQUIRE(load(run.regions.g_end) == run.epoch || load(run.regions.w_end) == run.epoch);
         } else {
             for (uint32_t k = 0; k < run.shape.num_ranks; ++k)
                 REQUIRE(load(run.regions.c_return_ctrl, k) == run.epoch);
@@ -365,9 +354,10 @@ struct IO {
         prefetched[stage] = token;
         saved_ids[stage].assign(ids, ids + count);
         ++prefetches;
+        ++prefetch_stage_idx;
         max_prefetched = std::max(max_prefetched, prefetches - outputs);
     }
-    void finish_reduce() { prefetched[0] = prefetched[1] = kNone; sentinel_stage_idx = 0; }
+    void finish_reduce() { prefetched[0] = prefetched[1] = kNone; sentinel_stage_idx = 0; prefetch_stage_idx = 0; }
 };
 
 struct Rank {
@@ -416,7 +406,7 @@ struct World {
     std::vector<std::unique_ptr<Rank>> ranks;
     std::deque<Packet> packets;
     uint32_t tick = 0, workers, topk, hold_ready = kNone, hold_gdone = kNone;
-    bool route_late = false, fail_network = false, hold_dend = false, hold_gend = false, hold_route = false, peer_mte = false, hold_shared_gdone = false;
+    bool route_late = false, fail_network = false, hold_dend = false, hold_gend = false, hold_route = false, peer_mte = false;
     World(uint32_t size, uint32_t tokens, uint32_t p, uint32_t shared, uint32_t slots,
           uint32_t n, bool fp32 = false, bool rms = false, uint32_t hidden = 1024) : workers(n), topk(p) {
         for (uint32_t r = 0; r < size; ++r) {
@@ -489,8 +479,7 @@ struct World {
             }
             for (uint32_t s = 0; s < run.shape.num_block_slots; ++s) {
                 const uint32_t g = *signal_ptr(run.workspace_base, run.regions.plan_ready, s);
-                if (g && tick >= r.ready_at[s] && run.shape.rank != hold_gdone &&
-                    !(hold_shared_gdone && block_slot_ptr(run.workspace_base, run.regions, s)->desc.kind == static_cast<uint32_t>(BlockKind::kShared))) {
+                if (g && tick >= r.ready_at[s] && run.shape.rank != hold_gdone) {
                     for (uint32_t j = 0; j < run.shape.num_z_slices(); ++j)
                         *signal_ptr(run.workspace_base, run.regions.z_ready, z_ready_flat_idx(s, j, run.shape.num_z_slices())) = g;
                     *signal_ptr(run.workspace_base, run.regions.g_done, s) = g;
@@ -551,10 +540,6 @@ struct World {
                 for (uint32_t k = 0; k < ranks.size(); ++k)
                     REQUIRE(*signal_ptr(run.workspace_base, run.regions.c_return_ctrl, k) == run.epoch);
             }
-            bool any_prereduced = false;
-            for (const auto& a : r->adapters) {
-                if (a && a->sentinel_routed_prereduced > 0u) any_prereduced = true;
-            }
             const auto* ret_bank = reinterpret_cast<const uint16_t*>(
                 run.workspace_base + run.regions.return_buf.offset + return_bank_offset(run.shape, run.epoch));
             const uint64_t row_stride = return_row_stride_elems(run.shape.hidden);
@@ -566,10 +551,8 @@ struct World {
                     float sum = 0;
                     for (uint32_t k = 0; k < topk; ++k) if (mask & (uint32_t{1} << k)) {
                         const uint32_t u = region_ptr<uint32_t>(run.workspace_base, run.regions.return_map)[uint64_t{t} * topk + k];
-                        if (!any_prereduced) {
-                            const uint16_t actual = ret_bank[uint64_t{u} * row_stride + h];
-                            REQUIRE(actual == narrow(sample(run.shape.rank, t, k, h)));
-                        }
+                        const uint16_t actual = ret_bank[uint64_t{u} * row_stride + h];
+                        REQUIRE(actual == narrow(sample(run.shape.rank, t, k, h)));
                         sum += sample(run.shape.rank, t, k, h);
                     }
                     if (run.shape.num_shared_experts) sum += .0625f;
@@ -845,126 +828,6 @@ uint32_t IO::reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t co
     for (uint32_t k = 0u; k < count; ++k) slot.ids[k] = ids[k];
     slot.hit = hit;
     slot.active = true;
-    slot.is_finalize = false;
-    return out;
-}
-bool IO::probe_shared_coarse(uint32_t t) {
-    ++sentinel_coarse_probes;
-    if (!run.shape.num_shared_experts) return true;
-    const uint64_t tail_off = uint64_t{run.shape.hidden} * 2u - 2u;
-    const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
-    const uint64_t sh_base = run.workspace_base + run.regions.shared_out.offset +
-        shared_out_bank_offset(run.shape, run.epoch) + tail_off;
-    return *reinterpret_cast<const uint16_t*>(sh_base + uint64_t{t} * row_stride) != kCombineSentinelBF16;
-}
-bool IO::probe_routed_coarse(const uint32_t* ids, uint32_t count, uint8_t& probed) {
-    ++sentinel_coarse_probes;
-    if (probed < count) {
-        const uint64_t tail_off = uint64_t{run.shape.hidden} * 2u - 2u;
-        const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
-        const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
-            return_bank_offset(run.shape, run.epoch) + tail_off;
-        while (probed < count) {
-            const uint16_t val = *reinterpret_cast<const uint16_t*>(ret_base + uint64_t{ids[probed]} * row_stride);
-            if (val == kCombineSentinelBF16) return false;
-            ++probed;
-        }
-    }
-    return true;
-}
-void IO::prefetch_routed(uint32_t stage, const uint32_t* ids, uint32_t count) {
-    ++prefetches;
-    prefetched[stage] = 0x7ffffffeu;
-    saved_ids[stage].assign(ids, ids + count);
-}
-uint32_t IO::reduce_sentinel_routed_launch(const uint32_t* ids, uint32_t count) {
-    ++sentinel_tries;
-    const uint32_t out = sentinel_slot_idx++ & 1u;
-    REQUIRE(!sentinel_slots[out].active && count >= 2u);
-    if (prefetches) {
-        const uint32_t stage = sentinel_stage_idx++ & 1u;
-        REQUIRE(prefetched[stage] == 0x7ffffffeu && saved_ids[stage] == std::vector<uint32_t>(ids, ids + count));
-        prefetched[stage] = kNone;
-    }
-    bool hit = true;
-    const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
-    const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
-        return_bank_offset(run.shape, run.epoch);
-    for (uint32_t k = 0u; k < count && hit; ++k) {
-        const auto* row_ptr = reinterpret_cast<const uint16_t*>(ret_base + uint64_t{ids[k]} * row_stride);
-        for (uint32_t h = 0u; h < run.shape.hidden && hit; h += 256u) {
-            const uint32_t check_begin = (h + 256u <= run.shape.hidden) ? (h + 128u) : h;
-            const uint32_t check_end = std::min(h + 256u, run.shape.hidden);
-            for (uint32_t j = check_begin; j < check_end; ++j) {
-                if (row_ptr[j] == kCombineSentinelBF16) { hit = false; break; }
-            }
-        }
-    }
-    auto& slot = sentinel_slots[out];
-    slot.token = kNone;
-    slot.count = count;
-    for (uint32_t k = 0u; k < count; ++k) slot.ids[k] = ids[k];
-    slot.hit = hit;
-    slot.active = true;
-    slot.is_finalize = false;
-    return out;
-}
-bool IO::reduce_sentinel_routed_commit(const uint32_t* ids, uint32_t out) {
-    REQUIRE(out < 2u && sentinel_slots[out].active);
-    auto slot = sentinel_slots[out];
-    sentinel_slots[out].active = false;
-    if (!slot.hit) {
-        ++sentinel_misses;
-        return false;
-    }
-    const uint32_t h = run.shape.hidden;
-    const uint64_t row_stride = return_row_stride_bytes(h);
-    const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
-        return_bank_offset(run.shape, run.epoch);
-    std::vector<float> acc(h, 0.0f);
-    for (uint32_t k = 0u; k < slot.count; ++k) {
-        const auto* row = reinterpret_cast<const uint16_t*>(ret_base + uint64_t{slot.ids[k]} * row_stride);
-        for (uint32_t c = 0u; c < h; ++c) acc[c] += widen(row[c]);
-    }
-    std::memcpy(reinterpret_cast<void*>(ret_base + uint64_t{ids[0]} * row_stride), acc.data(), uint64_t{h} * 2u);
-    std::memcpy(reinterpret_cast<void*>(ret_base + uint64_t{ids[1]} * row_stride), acc.data() + h / 2u, uint64_t{h} * 2u);
-    ++sentinel_routed_prereduced;
-    return true;
-}
-void IO::prefetch_shared_finalize(uint32_t stage, uint32_t t, const uint32_t* ids) {
-    ++prefetches;
-    prefetched[stage] = t;
-    saved_ids[stage].assign(ids, ids + 2u);
-}
-uint32_t IO::reduce_sentinel_finalize_launch(uint32_t t, const uint32_t* ids) {
-    ++sentinel_tries;
-    const uint32_t out = sentinel_slot_idx++ & 1u;
-    REQUIRE(!sentinel_slots[out].active);
-    if (prefetches) {
-        const uint32_t stage = sentinel_stage_idx++ & 1u;
-        REQUIRE(prefetched[stage] == t && saved_ids[stage] == std::vector<uint32_t>(ids, ids + 2u));
-        prefetched[stage] = kNone;
-    }
-    bool hit = true;
-    const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
-    const auto* sh_ptr = reinterpret_cast<const uint16_t*>(
-        run.workspace_base + run.regions.shared_out.offset +
-        shared_out_bank_offset(run.shape, run.epoch) + uint64_t{t} * row_stride);
-    for (uint32_t h = 0u; h < run.shape.hidden && hit; h += 256u) {
-        const uint32_t check_begin = (h + 256u <= run.shape.hidden) ? (h + 128u) : h;
-        const uint32_t check_end = std::min(h + 256u, run.shape.hidden);
-        for (uint32_t j = check_begin; j < check_end; ++j) {
-            if (sh_ptr[j] == kCombineSentinelBF16) { hit = false; break; }
-        }
-    }
-    auto& slot = sentinel_slots[out];
-    slot.token = t;
-    slot.count = 2u;
-    slot.ids[0] = ids[0];
-    slot.ids[1] = ids[1];
-    slot.hit = hit;
-    slot.active = true;
-    slot.is_finalize = true;
     return out;
 }
 bool IO::reduce_sentinel_commit(uint32_t t, uint32_t out) {
@@ -974,23 +837,6 @@ bool IO::reduce_sentinel_commit(uint32_t t, uint32_t out) {
     if (!slot.hit) {
         ++sentinel_misses;
         return false;
-    }
-    if (slot.is_finalize) {
-        const uint32_t h = run.shape.hidden;
-        const uint64_t row_stride = return_row_stride_bytes(h);
-        const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
-            return_bank_offset(run.shape, run.epoch);
-        std::vector<float> acc(h, 0.0f);
-        std::memcpy(acc.data(), reinterpret_cast<const void*>(ret_base + uint64_t{slot.ids[0]} * row_stride), uint64_t{h} * 2u);
-        std::memcpy(acc.data() + h / 2u, reinterpret_cast<const void*>(ret_base + uint64_t{slot.ids[1]} * row_stride), uint64_t{h} * 2u);
-        const auto* sh_ptr = reinterpret_cast<const uint16_t*>(
-            run.workspace_base + run.regions.shared_out.offset +
-            shared_out_bank_offset(run.shape, run.epoch) + uint64_t{t} * row_stride);
-        auto* dst = reinterpret_cast<uint16_t*>(run.output_y) + uint64_t{t} * h;
-        for (uint32_t c = 0u; c < h; ++c) dst[c] = narrow(acc[c] + widen(sh_ptr[c]));
-        ++outputs;
-        ++sentinel_shared_finalized;
-        return true;
     }
     // Temporarily suppress the prefetch assertion inside reduce() since we verified it in launch().
     const uint32_t saved_prefetches = prefetches;
@@ -2890,40 +2736,24 @@ static void test_stage15b_sentinel_reduce() {
         }
     }
 
-    // 5. Stage 15M: Deferred shared_out with in-place FP32 routed pre-reduction into
-    //    return_buf[active_bank][ids[0..1]], followed by out-of-order 512B shared_out retry
-    //    and bit-exact BF16 finalization + multi-epoch dual-bank reuse.
+    // 5. Stage 15N: 5-pool dynamic lock-free 31R work-stealing (w_end == epoch)
+    //    verifies S1..S{g.send-1} steal chunks after C_data_done and cover 100%
+    //    of tokens with zero duplicates and bit-exact BF16 output_y.
     {
-        World world(2, 8, 4, 1, 8, 8, false, false, 1024);
-        auto& r0 = *world.ranks[0];
-        for (auto& r : world.ranks)
+        World world(2, 128, 4, 1, 8, 8, false, false, 1024);
+        for (auto& r : world.ranks) {
+            *signal_ptr(r->run.workspace_base, r->run.regions.w_end) = r->run.epoch;
             for (auto& a : r->adapters) a->enable_sentinel = true;
-        // Hold ONLY shared blocks while letting all routed blocks finish & arrive first!
-        world.hold_shared_gdone = true;
-        world.hold_dend = true;
-        *signal_ptr(r0.run.workspace_base, r0.run.regions.route_ready) = r0.run.epoch;
-        *signal_ptr(r0.run.workspace_base, r0.run.regions.g_end) = r0.run.epoch;
-        for (uint32_t s = 0u; s < 60u; ++s) world.progress();
-        uint32_t pre_total = 0u;
-        for (uint32_t w = 4u; w < 8u; ++w) pre_total += r0.adapters[w]->sentinel_routed_prereduced;
-        REQUIRE(pre_total >= 4u);
-        // Inject partial out-of-order 512B tail on token 0's shared_out (chunk 0 stays 0xFFFF):
-        // finalize must detect sentinel miss without corrupting output_y.
-        const uint64_t sh_act = r0.run.workspace_base + r0.run.regions.shared_out.offset +
-            shared_out_bank_offset(r0.run.shape, r0.run.epoch);
-        std::memset(reinterpret_cast<void*>(sh_act + 3u * kCombineReturnRowAlignBytes), 0x3c, 512u);
-        for (uint32_t step = 0u; step < 6u; ++step)
-            for (uint32_t w = 4u; w < 8u; ++w) r0.engines[w]->step();
-        uint32_t misses = 0u;
-        for (uint32_t w = 4u; w < 8u; ++w) misses += r0.adapters[w]->sentinel_misses;
-        REQUIRE(misses > 0u);
-        // Release shared blocks & verify exact BF16 output_y!
-        world.hold_shared_gdone = false;
-        world.hold_dend = false;
+        }
         world.finish();
-        uint32_t fin_total = 0u;
-        for (uint32_t w = 4u; w < 8u; ++w) fin_total += r0.adapters[w]->sentinel_shared_finalized;
-        REQUIRE(fin_total == pre_total);
+        uint32_t s_outputs = 0u, total_outputs = 0u;
+        for (uint32_t w = 1u; w < 8u; ++w) {
+            const uint32_t n = world.ranks[0]->adapters[w]->outputs;
+            total_outputs += n;
+            if (w < 4u) s_outputs += n;
+        }
+        REQUIRE(total_outputs == 128u);
+        REQUIRE(s_outputs > 0u);
         world.verify();
     }
 

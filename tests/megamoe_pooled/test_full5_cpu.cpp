@@ -578,6 +578,10 @@ struct Full5CombineIO {
         HostAtomicMemOps::store32(signal_ptr(run.workspace_base, run.regions.c_private_progress, idx), val);
     }
     void private_store(uint64_t idx, uint32_t val) { store(run.regions.c_private_progress, idx, val); }
+    uint32_t private_fetch_add(uint64_t idx, uint32_t delta) {
+        return __atomic_fetch_add(
+            signal_ptr(run.workspace_base, run.regions.c_private_progress, idx), delta, __ATOMIC_ACQ_REL);
+    }
     uint32_t nblocks() const { return load(run.regions.nblocks); }
     bool stopped(comb::StopSite = comb::StopSite::step) const { return any_abort_active<HostAtomicMemOps>(run); }
     bool local_stopped(bool = false) const {
@@ -666,117 +670,9 @@ struct Full5CombineIO {
         uint32_t ids[6]{};
         bool hit = false;
         bool active = false;
-        bool is_finalize = false;
     };
     PendingSentinel sentinel_slots[2]{};
     uint32_t sentinel_slot_idx = 0u;
-    bool supports_fp32_prereduce() const {
-        const auto ub = comb::ub_plan(run.shape, false, false);
-        const uint32_t fp32_base = (ub.used + 255u) & ~255u;
-        return ub.ok && ub.q >= run.shape.hidden && (fp32_base + 2u * run.shape.hidden * 4u <= deep_gemm::UBSizeBytes);
-    }
-    bool probe_shared_coarse(uint32_t t) const {
-        if (!run.shape.num_shared_experts) return true;
-        const uint64_t row_bytes = static_cast<uint64_t>(run.shape.hidden) * 2u;
-        const uint64_t tail_word_off = row_bytes - 4u;
-        const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
-        const uint64_t sh_base = run.workspace_base + run.regions.shared_out.offset +
-            shared_out_bank_offset(run.shape, run.epoch) + tail_word_off;
-        const uint32_t word = HostAtomicMemOps::load32(
-            reinterpret_cast<const uint32_t*>(sh_base + static_cast<uint64_t>(t) * row_stride));
-        return static_cast<uint16_t>(word >> 16u) != kCombineSentinelBF16;
-    }
-    bool probe_routed_coarse(const uint32_t* ids, uint32_t count, uint8_t& probed) const {
-        if (probed < count) {
-            const uint64_t row_bytes = static_cast<uint64_t>(run.shape.hidden) * 2u;
-            const uint64_t tail_word_off = row_bytes - 4u;
-            const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
-            const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
-                return_bank_offset(run.shape, run.epoch) + tail_word_off;
-            while (probed < count) {
-                const uint32_t word = HostAtomicMemOps::load32(
-                    reinterpret_cast<const uint32_t*>(ret_base + static_cast<uint64_t>(ids[probed]) * row_stride));
-                if (static_cast<uint16_t>(word >> 16u) == kCombineSentinelBF16) return false;
-                ++probed;
-            }
-        }
-        return true;
-    }
-    void prefetch_routed(uint32_t, const uint32_t*, uint32_t) {}
-    uint32_t reduce_sentinel_routed_launch(const uint32_t* ids, uint32_t count) {
-        const uint32_t out = sentinel_slot_idx++ & 1u;
-        const uint64_t row_bytes = static_cast<uint64_t>(run.shape.hidden) * 2u;
-        const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
-        const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
-            return_bank_offset(run.shape, run.epoch);
-        bool hit = (count >= 2u);
-        for (uint32_t i = 0u; i < count && hit; ++i) {
-            const uint64_t row_addr = ret_base + static_cast<uint64_t>(ids[i]) * row_stride;
-            for (uint64_t off = 0u; off < row_bytes && hit; off += kCombineReturnRowAlignBytes) {
-                const uint64_t begin = off + 256u < row_bytes ? off + 256u : off;
-                const uint64_t end = std::min(off + kCombineReturnRowAlignBytes, row_bytes);
-                for (uint64_t p = begin; p < end; p += 4u) {
-                    const uint32_t word = HostAtomicMemOps::load32(reinterpret_cast<const uint32_t*>(row_addr + p));
-                    if (static_cast<uint16_t>(word) == kCombineSentinelBF16 ||
-                        static_cast<uint16_t>(word >> 16u) == kCombineSentinelBF16) { hit = false; break; }
-                }
-            }
-        }
-        auto& slot = sentinel_slots[out];
-        slot.token = kNone;
-        slot.count = count;
-        for (uint32_t i = 0u; i < count; ++i) slot.ids[i] = ids[i];
-        slot.hit = hit;
-        slot.active = true;
-        slot.is_finalize = false;
-        return out;
-    }
-    bool reduce_sentinel_routed_commit(const uint32_t* ids, uint32_t out) {
-        if (out >= 2u || !sentinel_slots[out].active) return false;
-        const auto slot = sentinel_slots[out];
-        sentinel_slots[out].active = false;
-        if (!slot.hit) return false;
-        const uint32_t h = run.shape.hidden;
-        const uint64_t row_stride = return_row_stride_bytes(h);
-        const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
-            return_bank_offset(run.shape, run.epoch);
-        std::vector<float> acc(h, 0.0f);
-        for (uint32_t k = 0u; k < slot.count; ++k) {
-            const auto* row = reinterpret_cast<const uint16_t*>(ret_base + static_cast<uint64_t>(slot.ids[k]) * row_stride);
-            for (uint32_t c = 0u; c < h; ++c) acc[c] += bf16_to_f32(row[c]);
-        }
-        std::memcpy(reinterpret_cast<void*>(ret_base + static_cast<uint64_t>(ids[0]) * row_stride), acc.data(), static_cast<uint64_t>(h) * 2u);
-        std::memcpy(reinterpret_cast<void*>(ret_base + static_cast<uint64_t>(ids[1]) * row_stride), acc.data() + h / 2u, static_cast<uint64_t>(h) * 2u);
-        return true;
-    }
-    void fence_routed_partial() const { HostAtomicMemOps::barrier_ddr(); }
-    void prefetch_shared_finalize(uint32_t, uint32_t, const uint32_t*) {}
-    uint32_t reduce_sentinel_finalize_launch(uint32_t t, const uint32_t* ids) {
-        const uint32_t out = sentinel_slot_idx++ & 1u;
-        const uint64_t row_bytes = static_cast<uint64_t>(run.shape.hidden) * 2u;
-        const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
-        const uint64_t sh_addr = run.workspace_base + run.regions.shared_out.offset +
-            shared_out_bank_offset(run.shape, run.epoch) + static_cast<uint64_t>(t) * row_stride;
-        bool hit = true;
-        for (uint64_t off = 0u; off < row_bytes && hit; off += kCombineReturnRowAlignBytes) {
-            const uint64_t begin = off + 256u < row_bytes ? off + 256u : off;
-            const uint64_t end = std::min(off + kCombineReturnRowAlignBytes, row_bytes);
-            for (uint64_t p = begin; p < end; p += 4u) {
-                const uint32_t word = HostAtomicMemOps::load32(reinterpret_cast<const uint32_t*>(sh_addr + p));
-                if (static_cast<uint16_t>(word) == kCombineSentinelBF16 ||
-                    static_cast<uint16_t>(word >> 16u) == kCombineSentinelBF16) { hit = false; break; }
-            }
-        }
-        auto& slot = sentinel_slots[out];
-        slot.token = t;
-        slot.count = 2u;
-        slot.ids[0] = ids[0];
-        slot.ids[1] = ids[1];
-        slot.hit = hit;
-        slot.active = true;
-        slot.is_finalize = true;
-        return out;
-    }
     bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count, uint8_t& probed) const {
         const uint64_t row_bytes = static_cast<uint64_t>(run.shape.hidden) * 2u;
         const uint64_t tail_word_off = row_bytes - 4u;
@@ -852,7 +748,6 @@ struct Full5CombineIO {
         for (uint32_t i = 0u; i < count; ++i) slot.ids[i] = ids[i];
         slot.hit = hit;
         slot.active = true;
-        slot.is_finalize = false;
         return out;
     }
     bool reduce_sentinel_commit(uint32_t t, uint32_t out) {
@@ -860,21 +755,6 @@ struct Full5CombineIO {
         const auto slot = sentinel_slots[out];
         sentinel_slots[out].active = false;
         if (!slot.hit) return false;
-        if (slot.is_finalize) {
-            const uint32_t h = run.shape.hidden;
-            const uint64_t row_stride = return_row_stride_bytes(h);
-            const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
-                return_bank_offset(run.shape, run.epoch);
-            std::vector<float> acc(h, 0.0f);
-            std::memcpy(acc.data(), reinterpret_cast<const void*>(ret_base + static_cast<uint64_t>(slot.ids[0]) * row_stride), static_cast<uint64_t>(h) * 2u);
-            std::memcpy(acc.data() + h / 2u, reinterpret_cast<const void*>(ret_base + static_cast<uint64_t>(slot.ids[1]) * row_stride), static_cast<uint64_t>(h) * 2u);
-            const auto* sh_ptr = reinterpret_cast<const uint16_t*>(
-                run.workspace_base + run.regions.shared_out.offset +
-                shared_out_bank_offset(run.shape, run.epoch) + static_cast<uint64_t>(t) * row_stride);
-            auto* dst = reinterpret_cast<uint16_t*>(run.output_y) + static_cast<uint64_t>(t) * h;
-            for (uint32_t c = 0u; c < h; ++c) dst[c] = f32_to_bf16_rne(acc[c] + bf16_to_f32(sh_ptr[c]));
-            return true;
-        }
         return reduce(t, slot.ids, slot.count);
     }
     void reset_inactive_bank(uint32_t reduce_id, uint32_t num_reducers) {

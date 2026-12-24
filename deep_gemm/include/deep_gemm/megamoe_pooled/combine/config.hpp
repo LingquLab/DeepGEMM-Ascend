@@ -34,6 +34,11 @@ inline constexpr uint32_t kSentinelPendingWindow = 64u;
 inline constexpr uint32_t kSentinelBatchLimit = 8u;
 inline constexpr uint32_t kSentinelMetaChunk = 1024u;
 inline constexpr uint32_t kSentinelSharedHeadStartTokens = 20u;
+inline constexpr uint32_t kSentinelStealBulkChunk = 8u;
+inline constexpr uint32_t kSentinelStealTailChunk = 4u;
+inline constexpr uint32_t kSentinelStealTailWindow = 64u;
+inline constexpr uint32_t kSentinelDynamicRCap = 16u;
+inline constexpr uint32_t kSentinelDynamicSCap = 8u;
 inline constexpr uint64_t kSentinelQuietBackoffCycles = 1024u;
 inline constexpr uint64_t kSentinelStartupBackoffCycles = 18000u;
 inline constexpr uint32_t kWqeBatch = 64u;
@@ -248,7 +253,8 @@ struct PeerChannelIndex {
 static_assert(sizeof(PeerChannelIndex) == 8u);
 
 struct PrivateLayout {
-    uint64_t data_done, notify_done, reduce_done, errors, all_rank_ready, pool_stop, any_error, tasks;
+    uint64_t data_done, notify_done, reduce_done, errors, all_rank_ready, pool_stop, any_error,
+             reduce_cursor, tasks;
     uint64_t peer_channels, peer_channel_stride, bytes;
     __aicore__ uint64_t send_done(uint32_t s, uint32_t i, Groups g) const {
         return uint64_t{s} * g.send + i;
@@ -266,7 +272,8 @@ __aicore__ inline PrivateLayout private_layout(
     p.all_rank_ready = p.errors + workers;
     p.pool_stop = p.all_rank_ready + 1u;
     p.any_error = p.pool_stop + 1u;
-    p.tasks = (p.any_error + 1u) * kSignalStrideBytes;
+    p.reduce_cursor = p.any_error + 1u;
+    p.tasks = (p.reduce_cursor + 1u) * kSignalStrideBytes;
     uint64_t bytes = 0;
     if (!checked_mul_u64(uint64_t{slots} * g.send, sizeof(SlotTask), bytes) ||
         !checked_add_u64(p.tasks, bytes, bytes) ||

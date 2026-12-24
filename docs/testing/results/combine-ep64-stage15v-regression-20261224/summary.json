@@ -1,0 +1,106 @@
+{
+  "experiment": "combine-ep64-stage15v-regression-20261224",
+  "date": "2026-12-24",
+  "topology": "EP64 (8 nodes x 8 NPUs, 4+4 cross-cabinet)",
+  "workload": {
+    "tokens": 1024,
+    "topk": 6,
+    "hidden": 5120,
+    "dtype": "bf16",
+    "local_experts": 6,
+    "global_experts": 384,
+    "aivs": 32,
+    "send_aivs": 8,
+    "reduce_aivs": 24,
+    "shared": 0,
+    "intra_urma": 0,
+    "qp_ports": "auto",
+    "clock_align": 1,
+    "clock_align_mode": "each",
+    "mode": "plain",
+    "iterations": 30,
+    "warmup": 10,
+    "formal_samples": 20
+  },
+  "commits": {
+    "candidate_15v": "17fe8c047099a22d40a38ff67ee8b393d829172c",
+    "baseline_dev": "a19867b6422d3e3e974901774017b2ff28113fb4",
+    "reference_15e_gold": "a8418357cef5f420ac846be079c1683e05da19e1"
+  },
+  "builds": {
+    "15v_17fe8c0": {
+      "combine.o": "99b861b9606695d6d9e210e02ae538f762f71ce485d9e85a1bd7b190eddd80e8",
+      "combine_distributed_host": "1b9c8f6472c70a721b64ba2b8a7d89640802ca99e3f3271ac1fb4e49f86fba4a"
+    },
+    "dev_a19867b": {
+      "combine.o": "4c239499b22d75772f70dc3712f958c676fb78f3f85e70b5db426f197da7e4d8",
+      "combine_distributed_host": "0d14f6d8dee88dd8cef9a132a0d79ced5d1c29a66a213bd2554467c77a252da4"
+    }
+  },
+  "results": {
+    "15v_17fe8c0": {
+      "performance_valid": true,
+      "foreign_pids_total": 0,
+      "accuracy": "64/64 PASS x 30 iterations",
+      "samples": 20,
+      "slowest_min_us": 231.678,
+      "slowest_p50_us": 232.597,
+      "slowest_mean_us": 232.805,
+      "slowest_p95_us": 233.897,
+      "slowest_max_us": 234.748,
+      "slowest_stddev_us": 0.8,
+      "all_ranks_mean_us": 229.203,
+      "all_ranks_p50_us": 229.051,
+      "per_rank_mean_min_p50_p95_max_us": [227.743, 229.125, 230.323, 230.709],
+      "bw_total_gbps_p50": 270.49,
+      "bw_clos_gbps_p50": 236.68,
+      "bw_agg_64rank_tbps_p50": 17.31,
+      "bw_agg_64rank_tbps_mean": 17.57,
+      "first_us_max": 748.735,
+      "setup_host_us_max": 845.776,
+      "setup_device_us_max": 107.794,
+      "epoch_maxima_us": [
+        232.762, 233.518, 233.545, 232.726, 233.375,
+        231.781, 232.271, 233.415, 232.468, 233.459,
+        232.095, 234.748, 233.897, 232.152, 231.678,
+        232.448, 233.441, 232.046, 232.185, 232.099
+      ]
+    },
+    "dev_a19867b": {
+      "performance_valid": true,
+      "foreign_pids_total": 0,
+      "accuracy": "64/64 PASS x 30 iterations",
+      "samples": 20,
+      "slowest_min_us": 273.14,
+      "slowest_p50_us": 274.311,
+      "slowest_mean_us": 274.856,
+      "slowest_p95_us": 276.765,
+      "slowest_max_us": 278.952,
+      "slowest_stddev_us": 1.331,
+      "all_ranks_mean_us": 270.837,
+      "all_ranks_p50_us": 270.512,
+      "per_rank_mean_min_p50_p95_max_us": [269.53, 270.433, 273.314, 273.701],
+      "bw_total_gbps_p50": 229.35,
+      "bw_clos_gbps_p50": 200.69,
+      "bw_agg_64rank_tbps_p50": 14.68,
+      "bw_agg_64rank_tbps_mean": 14.87,
+      "first_us_max": 832.704,
+      "setup_host_us_max": 788.945,
+      "setup_device_us_max": 107.1,
+      "epoch_maxima_us": [
+        274.104, 274.069, 278.952, 273.635, 274.009,
+        275.284, 275.293, 275.835, 274.913, 273.779,
+        275.767, 273.14, 274.511, 276.203, 273.983,
+        273.784, 275.071, 276.765, 273.902, 274.111
+      ]
+    }
+  },
+  "deltas": {
+    "15v_minus_dev_slowest_p50_us": -41.714,
+    "15v_minus_dev_slowest_p50_pct": -15.21,
+    "15v_minus_dev_all_ranks_mean_us": -41.634,
+    "15v_minus_dev_all_ranks_mean_pct": -15.37,
+    "15v_minus_15e_slowest_p50_us": -2.733,
+    "15v_minus_15e_slowest_p50_pct": -1.16
+  }
+}

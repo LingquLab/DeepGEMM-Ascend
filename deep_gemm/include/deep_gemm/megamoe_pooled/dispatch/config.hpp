@@ -267,12 +267,14 @@ struct Split32RouteTarget {
     uint8_t is_fm;    // 1 for same-node FullMesh, 0 for CLOS
 };
 
-// Map each (rank, peer, e_local) atomically to 1 of 31 SQs across 16 TX workers:
-//   Workers 0..7  : sq0 = intra-cab 6-port (8 QPs), sq1 = inter-cab 6-port (8 QPs)
-//   Workers 8..11 : sq0 = intra-cab 2-port (4 QPs), sq1 = FullMesh 0..3 (4 QPs)
-//   Workers 12..14: sq0 = inter-cab 2-port (3 QPs), sq1 = FullMesh 4..6 (3 QPs)
-//   Worker  15    : sq0 = inter-cab 2-port (1 QP)
-// Guarantees exact 3:1 (6-port : 2-port) TX and RX traffic balance per phase and per expert.
+// Map each (rank, peer, e_local) atomically to 1 of 31 SQs across 16 TX workers (balanced 6p+2p / 6p+FM pairing):
+//   Workers 0..3  : sq0 = intra-cab 6-port (q6=0..3, 2.25p), sq1 = inter-cab 2-port (q2=0..3, 2.00p) -> 4.25p
+//   Workers 4..7  : sq0 = inter-cab 6-port (q6=0..3, 3.00p), sq1 = intra-cab 2-port (q2=0..3, 1.50p) -> 4.50p
+//   Workers 8..11 : sq0 = intra-cab 6-port (q6=4..7, 2.25p), sq1 = FullMesh 0..3    (1.00p)          -> 3.25p
+//   Workers 12..14: sq0 = inter-cab 6-port (q6=4..6, 3.00p), sq1 = FullMesh 4..6    (1.00p)          -> 4.00p
+//   Worker  15    : sq0 = inter-cab 6-port (q6=7,    3.00p)                                           -> 3.00p
+// Guarantees exact 3:1 (6-port : 2-port) TX and RX traffic balance per phase and per expert,
+// while reducing peak per-TX-core load from 5.25p to 4.50p with <=2 SQs/core.
 DG_DISPATCH_SIMT_CALLEE constexpr Split32RouteTarget split32_route_target(
     SendOrderMode mode, uint32_t r, uint32_t p, uint32_t e_local
 ) {
@@ -290,13 +292,16 @@ DG_DISPATCH_SIMT_CALLEE constexpr Split32RouteTarget split32_route_target(
     if ((y & 3u) == 0u) {
         const uint32_t rot2 = is_8p_group ? (e_local * 2u) : e_local;
         const uint32_t q2 = ((y >> 2u) + rot2 + r) & 3u;
-        const uint32_t w = intra_cab ? (8u + q2) : (12u + q2);
-        return Split32RouteTarget{static_cast<uint8_t>(w), 0u, ph, 0u};
+        const uint32_t w = intra_cab ? (4u + q2) : q2;
+        return Split32RouteTarget{static_cast<uint8_t>(w), 1u, ph, 0u};
     }
     const uint32_t idx6 = (y >> 2u) * 3u + ((y & 3u) - 1u);
     const uint32_t rot6 = is_8p_group ? (e_local * 2u) : (e_local * 4u);
     const uint32_t q6 = (idx6 + rot6 + r) & 7u;
-    return Split32RouteTarget{static_cast<uint8_t>(q6), static_cast<uint8_t>(intra_cab ? 0u : 1u), ph, 0u};
+    const uint32_t w = intra_cab
+        ? ((q6 < 4u) ? q6 : (4u + q6))
+        : ((q6 < 4u) ? (4u + q6) : (8u + q6));
+    return Split32RouteTarget{static_cast<uint8_t>(w), 0u, ph, 0u};
 }
 
 DG_DISPATCH_SIMT_CALLEE constexpr uint64_t pack_expert_ready_64(

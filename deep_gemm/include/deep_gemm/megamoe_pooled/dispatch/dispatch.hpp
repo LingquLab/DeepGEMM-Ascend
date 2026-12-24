@@ -718,11 +718,15 @@ void vf_split32_emit_block_plan(
     if (helper_rings != nullptr && total_helpers > 0u) {
         asc_syncthreads();
         if (ub_err[0] == 0u && m < kSplit32OffloadChunks) {
-            // Blocks [0 .. 2*num_rx_helpers) route ONLY to dedicated RX helpers (0..num_rx_helpers-1)
-            // so TX workers never delay early blocks while still sending Doorbells.
-            // Blocks >= 2*num_rx_helpers (arriving after TX finishes Doorbells) fan out across ALL
-            // total_helpers (RX helpers + 16 idle TX cores) with strictly monotonic per-ring seq!
-            const uint32_t rx_only_blocks = 2u * num_rx_helpers;
+            // Blocks [0 .. rx_only_mult * num_rx_helpers) route ONLY to dedicated RX helpers
+            // (0..num_rx_helpers-1) so TX workers never delay early blocks while still sending Doorbells.
+            // With balanced 6p+2p/6p+FM pairing, workers 8..15 finish at ~35-42 us (b~10), so default
+            // rx_only_mult=1 enables all 16 TX cores to help mid-phase & tail copy much earlier!
+#ifndef DG_SPLIT32_RX_ONLY_MULT
+#define DG_SPLIT32_RX_ONLY_MULT 1u
+#endif
+            constexpr uint32_t kRxOnlyMult = static_cast<uint32_t>(DG_SPLIT32_RX_ONLY_MULT);
+            const uint32_t rx_only_blocks = kRxOnlyMult * num_rx_helpers;
             uint32_t h = 0u;
             uint32_t seq = 0u;
             if (b < rx_only_blocks) {
@@ -732,7 +736,7 @@ void vf_split32_emit_block_plan(
             } else {
                 const uint32_t g2 = (b - rx_only_blocks) * kSplit32OffloadChunks + m;
                 h = g2 % total_helpers;
-                seq = (h < num_rx_helpers) ? (2u * kSplit32OffloadChunks + g2 / total_helpers)
+                seq = (h < num_rx_helpers) ? (kRxOnlyMult * kSplit32OffloadChunks + g2 / total_helpers)
                                            : (g2 / total_helpers);
             }
             auto* ts = helper_rings +
@@ -5030,11 +5034,10 @@ struct DeviceIO {
         // Guarantee every SQ with in-flight WQEs has a final CQE before draining.
         if (!ensure_all_sqs_signaled()) return false;
 
-        // Stage 4: Drain all SQs cleanly while actively helping RX copy Phase-1 burst chunks
-        // (all 16 TX cores join the helper pool on ring ids [num_rx_helpers .. num_rx_helpers+15]
-        // as soon as their last Doorbell rings at t~58 us!), then rendezvous at barrier 5.
+        // Stage 4: Drain all SQs cleanly while actively helping RX copy mid-phase & Phase-1 burst chunks
+        // (workers 8..15 map to first TX helper slots since they finish Doorbells earliest!).
         const uint32_t num_rx_helpers = (L < kSplit32RxWorkers) ? (kSplit32RxWorkers - L) : 0u;
-        const uint32_t tx_helper_id = num_rx_helpers + local_id;
+        const uint32_t tx_helper_id = num_rx_helpers + ((local_id + 8u) & 15u);
         uint32_t tx_my_seq = 0u;
         {
             uint32_t drain_iters = 1u;

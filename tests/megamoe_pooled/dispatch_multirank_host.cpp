@@ -679,8 +679,22 @@ struct TileXRDomainState {
                     fill_compact_qp(h_sq_ch[idx], local_hdr, fm_peer, fm_qp);
                 } else {
                     uint32_t qp_slot = 0u;
-                    if (w < 8u) qp_slot = (s == 0u) ? w : (8u + w);
-                    else qp_slot = 24u + (w - 8u);
+                    if (s == 0u) {
+                        // All 16 workers' sq0 are 6-port CLOS SQs:
+                        //   w=0..3  -> intra 6-port 0..3  (qp_slot 0..3)
+                        //   w=4..7  -> inter 6-port 0..3  (qp_slot 8..11)
+                        //   w=8..11 -> intra 6-port 4..7  (qp_slot 4..7)
+                        //   w=12..15-> inter 6-port 4..7  (qp_slot 12..15)
+                        if (w < 4u) qp_slot = w;
+                        else if (w < 8u) qp_slot = 8u + (w - 4u);
+                        else if (w < 12u) qp_slot = 4u + (w - 8u);
+                        else qp_slot = 12u + (w - 12u);
+                    } else {
+                        // Workers 0..7 sq1 are 2-port CLOS SQs (paired cross-domain with 6-port sq0):
+                        //   w=0..3 -> inter 2-port 0..3 (qp_slot 28..31)
+                        //   w=4..7 -> intra 2-port 0..3 (qp_slot 24..27)
+                        qp_slot = (w < 4u) ? (28u + w) : (24u + (w - 4u));
+                    }
                     const uint32_t qp = world + qp_slot;
                     for (uint32_t peer = 0u; peer < world; ++peer) {
                         if (peer == rank || same_node_8p(rank, peer)) continue;

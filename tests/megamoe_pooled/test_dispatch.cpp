@@ -2773,11 +2773,11 @@ void test_split32_half16_and_16_8_7_balance() {
                         CHECK(tgt.phase == 0u && tgt.worker >= 8u && tgt.worker <= 14u && tgt.sq_slot == 1u);
                         ++tx_fm_cnt[tgt.phase];
                         ++rx_fm[p][el];
-                    } else if (tgt.worker < 8u) {
+                    } else if (tgt.sq_slot == 0u) {
                         ++tx_six[tgt.phase];
                         ++rx_six[p][el];
                     } else {
-                        CHECK(tgt.sq_slot == 0u);
+                        CHECK(tgt.worker < 8u && tgt.sq_slot == 1u);
                         ++tx_two[tgt.phase];
                         ++rx_two[p][el];
                     }
@@ -2791,13 +2791,17 @@ void test_split32_half16_and_16_8_7_balance() {
                 }
             }
 
-            // Verify 16+8+7 per-QP balance across all 6 experts in Phase 0 and Phase 1.
+            // Verify balanced 16+8+7 per-QP balance across all 6 experts in Phase 0 and Phase 1.
             if (mode == SendOrderMode::kHalf16OutFmFirst) {
-                for (uint32_t w = 0u; w < 8u; ++w) {
-                    CHECK(qp_tasks[0][w * 2u + 0u] == 9u);  // Phase 0 intra 6-port: exact 9!
-                    CHECK(qp_tasks[0][w * 2u + 1u] == 9u);  // Phase 0 inter 6-port: exact 9!
-                    CHECK(qp_tasks[1][w * 2u + 0u] >= 4u && qp_tasks[1][w * 2u + 0u] <= 5u);  // Phase 1 intra (8p)
-                    CHECK(qp_tasks[1][w * 2u + 1u] == 9u);  // Phase 1 inter 6-port: exact 9!
+                for (uint32_t w = 0u; w < 16u; ++w) {
+                    // Every worker's sq0 is a 6-port CLOS SQ (intra: w in 0..3,8..11; inter: w in 4..7,12..15).
+                    CHECK(qp_tasks[0][w * 2u + 0u] == 9u);
+                    const bool is_intra6 = (w < 4u) || (w >= 8u && w < 12u);
+                    if (is_intra6) {
+                        CHECK(qp_tasks[1][w * 2u + 0u] >= 4u && qp_tasks[1][w * 2u + 0u] <= 5u);
+                    } else {
+                        CHECK(qp_tasks[1][w * 2u + 0u] == 9u);
+                    }
                 }
                 for (uint32_t w = 8u; w < 15u; ++w) {
                     CHECK(qp_tasks[0][w * 2u + 1u] == L);   // FM: exact L tasks!

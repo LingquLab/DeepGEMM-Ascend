@@ -251,7 +251,9 @@ void vf_build_split32_wqes(
     uint32_t jobs,
     uint32_t head,
     uint32_t sq_depth,
-    uint64_t token_hi
+    uint64_t token_hi,
+    uint64_t sf_src_base = 0u,
+    __ubuf__ uint8_t* ub_sfm = nullptr
 ) {
     const uint32_t lane = static_cast<uint32_t>(threadIdx.x) % kFastWqeLanesPerJob;
     constexpr uint32_t kFirstAddr = kFastWqeHeaderWords + kFastWqeWordsPerSge - 1u;
@@ -344,6 +346,87 @@ void vf_build_split32_wqes(
                 const uint64_t src_b = is_sf_sge ? sf_base : x_base;
                 word = ((lane & 1u) != 0u) ? (src_b + static_cast<uint64_t>(token) * elem_b)
                                            : (token_hi | static_cast<uint64_t>(elem_b));
+            }
+            out[bb * kFastWqeWordsPerBb + lane] = word;
+            continue;
+        } else if constexpr (kSplit32WqeMode >= 2u) {
+            // Option 3-B: MTE2->UB->MTE3 packed single 1-BB [SF+Meta] WQE + 2-SGE (mode 2) or 1-SGE (mode 3) X.
+            constexpr uint32_t kRowsPerXJob = (kSplit32WqeMode == 2u) ? 2u : 1u;
+            const uint32_t sf_meta_off = split32_sf_meta_off_bytes(sf_bytes);
+            const uint32_t sf_meta_stride = split32_sf_meta_stride_bytes(sf_bytes);
+            const uint32_t data_jobs = (kRowsPerXJob == 2u) ? ((rows + 1u) >> 1u) : rows;
+            const bool is_data = (rows > 0u) && (job_in_range < data_jobs);
+            const bool is_sfm = (rows > 0u) && (job_in_range == data_jobs);
+            const bool is_ready = (rows == 0u) ? (job_in_range == 0u) : (job_in_range == data_jobs + 1u);
+            const uint32_t row = job_in_range * kRowsPerXJob;
+            const uint32_t count = is_data
+                ? ((rows - row < kRowsPerXJob) ? (rows - row) : kRowsPerXJob)
+                : 1u;
+
+            uint32_t token = 0u;
+            const bool is_addr_lane = (lane >= kFirstAddr) && (lane < kFirstAddr + 2u * kRowsPerXJob) &&
+                                      (((lane - kFirstAddr) & 1u) == 0u);
+            if (is_data && is_addr_lane) {
+                const uint32_t sge = (lane - kFirstAddr) >> 1u;
+                if (row + sge < rows) {
+                    const uint32_t slot = r->row_begin + row + sge;
+                    uint32_t li = 0u;
+                    if (slot < kSplit32UbRouteCap) {
+                        auto* uent = ub_routes + static_cast<uint32_t>(r->bucket) * kSplit32UbRouteCap + slot;
+                        token = uent->token;
+                        li = static_cast<uint32_t>(uent->wire_meta);
+                    } else {
+                        auto* entry = src_routes + exp_global * cap_per_exp + slot;
+                        token = asc_ldcg(&entry->reserved);
+                        li = asc_ldcg(&entry->token_topk_idx);
+                    }
+                    const uint32_t alpha = (topk_weights != nullptr) ? topk_weights[li] : 0u;
+                    auto* ub_meta_p = reinterpret_cast<__ubuf__ uint64_t*>(
+                        ub_sfm + static_cast<uint64_t>(r->sfm_ub_row0 + row + sge) * sf_meta_stride + sf_meta_off);
+                    *ub_meta_p = simt::pack_wire_meta_8b(li, alpha);
+                }
+            }
+            if (is_ready && lane == 0u) {
+                asc_stcg(reinterpret_cast<__gm__ uint64_t*>(static_cast<uintptr_t>(r->ready_src_addr)), r->ready_val);
+            }
+
+            const bool is_1bb_x = is_data && (count == 1u);
+            if ((is_1bb_x || is_sfm || is_ready) && lane >= kFastWqeWordsPerBb) continue;
+
+            // Both 2-SGE (mode 2: 2 BBs per 2 rows, 1 BB for odd last row) and 1-SGE (mode 3: 1 BB/row)
+            // occupy EXACTLY `rows` BBs for X data, followed by 1 BB for packed [SF+Meta]!
+            uint32_t bb = r->bb_begin + row;
+            if (is_sfm) bb = r->bb_begin + rows;
+            else if (is_ready) bb = r->ready_bb;
+
+            auto* peer = cache + r->cache_idx;
+            uint64_t word = 0ull;
+            if (lane == 0u) {
+                const uint32_t h = head + bb;
+                const uint64_t fl = is_ready ? static_cast<uint64_t>(r->ready_flags) : 1ull;
+                word = peer->word0_base | static_cast<uint64_t>(h & (sq_depth - 1u)) | (fl << 16u) |
+                       (static_cast<uint64_t>((h & sq_depth) == 0u) << 31u);
+            } else if (lane == 1u) {
+                word = peer->word1 + (static_cast<uint64_t>(count - 1u) << 24u);
+            } else if (lane < 4u) {
+                word = peer->eid[lane - 2u];
+            } else if (lane == 4u) {
+                word = peer->token_value;
+            } else if (lane == 5u) {
+                if (is_sfm) word = peer->remote_base + r->sf_dst_rel;
+                else if (is_ready) word = peer->remote_base + r->ready_dst_rel;
+                else word = peer->remote_base + r->x_dst_rel + static_cast<uint64_t>(row) * hidden;
+            } else if (is_sfm) {
+                word = (lane == kFastWqeHeaderWords)
+                           ? (token_hi | (static_cast<uint64_t>(rows) * sf_meta_stride))
+                           : (lane == kFastWqeHeaderWords + 1u ? (sf_src_base + flat_row0 * sf_meta_stride) : 0ull);
+            } else if (is_ready) {
+                word = (lane == kFastWqeHeaderWords)
+                           ? (token_hi | static_cast<uint64_t>(sizeof(uint64_t)))
+                           : (lane == kFastWqeHeaderWords + 1u ? r->ready_src_addr : 0ull);
+            } else if (lane < kFastWqeHeaderWords + kFastWqeWordsPerSge * count) {
+                word = ((lane & 1u) != 0u) ? (x_base + static_cast<uint64_t>(token) * hidden)
+                                           : (token_hi | static_cast<uint64_t>(hidden));
             }
             out[bb * kFastWqeWordsPerBb + lane] = word;
             continue;
@@ -960,7 +1043,9 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
         run.workspace_base + run.regions.d_recv_inbox.offset + layout.inbox_sf_off;
 
     const bool interleaved_inbox = flat_inbox_seq && (kSplit32WqeMode == 1u);
+    const bool packed_sfm_inbox = flat_inbox_seq && (kSplit32WqeMode >= 2u);
     const uint32_t row_stride = H + sf_bytes;
+    const uint32_t sf_meta_stride = split32_sf_meta_stride_bytes(sf_bytes);
 
     // Large-H fallback (H > kUbPullXStageBytes): row-by-row copy via mte_copy_bytes.
     if (!capacity || H > kUbPullXStageBytes || sf_bytes > kUbPullSfStageBytes ||
@@ -977,6 +1062,9 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
                 if (interleaved_inbox) {
                     src_x = inbox_x_base + row_idx * row_stride;
                     src_sf = src_x + H;
+                } else if (packed_sfm_inbox) {
+                    src_x = inbox_x_base + row_idx * H;
+                    src_sf = inbox_sf_base + row_idx * sf_meta_stride;
                 } else {
                     src_x = inbox_x_base + row_idx * H;
                     src_sf = inbox_sf_base + row_idx * sf_bytes;
@@ -1090,7 +1178,7 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
                     ? static_cast<uint64_t>(row_payload_seq[cur])
                     : (static_cast<uint64_t>(src) * layout.recv_payload_rows_per_src + row_payload_seq[cur]);
                 src_x0 = inbox_x_base + row0_idx * H;
-                src_sf0 = inbox_sf_base + row0_idx * sf_bytes;
+                src_sf0 = inbox_sf_base + row0_idx * (packed_sfm_inbox ? sf_meta_stride : sf_bytes);
             } else {
                 src_x0 = run.input_x + static_cast<uint64_t>(row_token[cur]) * H;
                 src_sf0 = run.input_x_sf + static_cast<uint64_t>(row_token[cur]) * sf_bytes;
@@ -1098,9 +1186,16 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
             copy_gm_to_ub(ub_x + uint64_t{off} * H,
                           reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(src_x0)),
                           1u, run_len * H, run_len * H, l2_ld);
-            copy_gm_to_ub(ub_sf + uint64_t{off} * sf_bytes,
-                          reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(src_sf0)),
-                          1u, run_len * sf_bytes, run_len * sf_bytes, l2_ld);
+            if (from_inbox && packed_sfm_inbox) {
+                // Hardware-strided 2D MTE2 strips the 32B Meta+pad tail directly into contiguous ub_sf!
+                asc_copy_gm2ub_align(ub_sf + uint64_t{off} * sf_bytes,
+                                     reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(src_sf0)),
+                                     run_len, sf_bytes, 0, 0, false, l2_ld, sf_meta_stride, sf_bytes);
+            } else {
+                copy_gm_to_ub(ub_sf + uint64_t{off} * sf_bytes,
+                              reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(src_sf0)),
+                              1u, run_len * sf_bytes, run_len * sf_bytes, l2_ld);
+            }
             off += run_len;
         }
         ring.handoff(in_st);

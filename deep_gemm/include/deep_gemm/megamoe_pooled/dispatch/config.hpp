@@ -196,6 +196,14 @@ static_assert(sizeof(UbPeerInfo) == 48u);
 #define DG_DISPATCH_SIMT_CALLEE
 #endif
 
+// Packed [SF (sf_bytes) | Meta (8 B, 8B-aligned) | pad] layout used by DG_SPLIT32_WQE_MODE >= 2.
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t split32_sf_meta_off_bytes(uint32_t sf_bytes) {
+    return (sf_bytes + 7u) & ~7u;
+}
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t split32_sf_meta_stride_bytes(uint32_t sf_bytes) {
+    return (split32_sf_meta_off_bytes(sf_bytes) + 8u + 31u) & ~31u;
+}
+
 // Pre-packed per-peer URMA WRITE WQE header fields (64 B, matches 391685e TileXRPeerCacheEntry).
 struct alignas(64) DispatchTileXRPeerCacheEntry {
     uint64_t word0_base;    // valid<<28 | jetty<<29 | hint<<32 | (UDMAOpcode::WRITE=3)<<40
@@ -476,6 +484,7 @@ struct alignas(64) Split32WqeRange {
     uint32_t job_end;         // exclusive SIMT job index
     uint32_t ready_flags;     // SQE flags on Ready WQE (kOrderedFlags / kOrderedCompletionFlags / 0)
     uint32_t cache_idx;       // index into compact ub_cache [0..7] (or peer [0..63] on fallback)
+    uint32_t sfm_ub_row0;     // row offset inside UB [SF+Meta] staging buffer (WQE_MODE >= 2)
 };
 static_assert(sizeof(Split32WqeRange) == 128u);
 DG_DISPATCH_SIMT_CALLEE constexpr uint32_t send_pos_to_expert(uint32_t pos, uint32_t shift, uint32_t L) {
@@ -1128,7 +1137,10 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
         if (!compact_return_id && R <= kArrivalRanks && L <= kFastWqeMaxLocalExperts) {
             const uint64_t batch_rows_total = split32_mode ? (R * L * l.src_slot_cap) : (R * default_cap);
             if (!detail::alloc_subregion(c_send, batch_rows_total, sizeof(uint64_t), l.batch_meta_src_off)) return l;
-            if (!detail::alloc_subregion(c_send, batch_rows_total, sf1_row_bytes(s.hidden), l.batch_sf_src_off)) return l;
+            const uint64_t sf_elem_bytes = (split32_mode && kSplit32WqeMode >= 2u)
+                ? static_cast<uint64_t>(split32_sf_meta_stride_bytes(static_cast<uint32_t>(sf1_row_bytes(s.hidden))))
+                : sf1_row_bytes(s.hidden);
+            if (!detail::alloc_subregion(c_send, batch_rows_total, sf_elem_bytes, l.batch_sf_src_off)) return l;
         }
         if (split32_mode) {
             if (!detail::alloc_subregion(c_send, kSplit32TxWorkers, kSplit32ReadyStrideBytes, l.phase0_done_off)) return l;
@@ -1185,6 +1197,12 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
         // Interleaved [X (H bytes), SF (sf_bytes)] per row (5280 B/row at H=5120, 32B-aligned).
         if (!detail::alloc_subregion(c_recv, r_payload_rows, l.row_payload_stride, l.inbox_payload_off)) return l;
         l.inbox_sf_off = l.inbox_payload_off + s.hidden;
+    } else if (split32_mode && kSplit32WqeMode >= 2u) {
+        // Separated X + packed [SF (sf_bytes) | Meta (8 B) | pad] (192 B/row at H=5120, 32B-aligned).
+        if (!detail::alloc_subregion(c_recv, r_payload_rows, s.hidden, l.inbox_payload_off)) return l;
+        const uint64_t sfm_stride =
+            static_cast<uint64_t>(split32_sf_meta_stride_bytes(static_cast<uint32_t>(sf1_row_bytes(s.hidden))));
+        if (!detail::alloc_subregion(c_recv, r_payload_rows, sfm_stride, l.inbox_sf_off)) return l;
     } else {
         if (!detail::alloc_subregion(c_recv, r_payload_rows, s.hidden, l.inbox_payload_off)) return l;
         if (!detail::alloc_subregion(c_recv, r_payload_rows, sf1_row_bytes(s.hidden), l.inbox_sf_off)) return l;

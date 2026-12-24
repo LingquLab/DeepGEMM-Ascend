@@ -405,7 +405,8 @@ void vf_split32_rx_route_ub(
     uint32_t runtime_p,
     uint32_t E,
     uint32_t self_global_e,
-    uint32_t cap_per_exp
+    uint32_t cap_per_exp,
+    uint32_t self_meta_stride_u64 = 1u
 ) {
     const uint32_t P = TopK ? TopK : runtime_p;
     const uint32_t K = kSimtWarpSize / P;
@@ -455,7 +456,7 @@ void vf_split32_rx_route_ub(
                     ub_self_routes[slot].wire_meta = wm;
                     ub_self_routes[slot].token = t;
                 } else {
-                    asc_stcg(self_meta_gm + slot, wm);
+                    asc_stcg(self_meta_gm + static_cast<uint64_t>(slot) * self_meta_stride_u64, wm);
                 }
             }
         }
@@ -639,7 +640,8 @@ void vf_split32_emit_block_plan(
     uint32_t b,
     uint32_t e_local,
     uint32_t first,
-    uint32_t valid
+    uint32_t valid,
+    uint32_t meta_stride_u64 = 1u
 ) {
     const uint32_t m = static_cast<uint32_t>(threadIdx.x);
     if (m < 8u) ub_err[m] = 0u;
@@ -678,7 +680,7 @@ void vf_split32_emit_block_plan(
         if (cur_src == self_rank && local_idx < kSplit32RxSelfUbCap) {
             rec = ub_self_routes[local_idx].wire_meta;
         } else {
-            rec = asc_ldcg(inbox_meta_gm + flat_row);
+            rec = asc_ldcg(inbox_meta_gm + static_cast<uint64_t>(flat_row) * meta_stride_u64);
         }
         const bool ok = ((static_cast<uint32_t>(rec) & kWireArrivalBit) != 0u);
         uint32_t tok_topk = 0u, alpha_bits = 0u;
@@ -4411,9 +4413,16 @@ struct DeviceIO {
             static_cast<uint32_t>((2u * (kRouteTileBytes + kRouteWgtTileBytes)) / (P * sizeof(uint64_t)));
         const uint32_t L = shape.local_experts();
         const uint32_t R = shape.num_ranks;
-        auto* self_meta_gm = region_ptr<uint64_t>(
-            run.workspace_base, run.regions.d_recv_inbox,
-            l.inbox_meta_off + (static_cast<uint64_t>(my_e) * R + shape.rank) * l.recv_slot_cap * sizeof(uint64_t));
+        const uint32_t sf_bytes = static_cast<uint32_t>(sf1_row_bytes(shape.hidden));
+        const uint32_t sf_meta_off = split32_sf_meta_off_bytes(sf_bytes);
+        const uint32_t sf_meta_stride = split32_sf_meta_stride_bytes(sf_bytes);
+        const uint32_t self_meta_stride_u64 = (kSplit32WqeMode >= 2u) ? (sf_meta_stride / 8u) : 1u;
+        const uint64_t flat_self0 = (static_cast<uint64_t>(my_e) * R + shape.rank) * l.recv_slot_cap;
+        auto* self_meta_gm = (kSplit32WqeMode >= 2u)
+            ? region_ptr<uint64_t>(run.workspace_base, run.regions.d_recv_inbox,
+                                   l.inbox_sf_off + flat_self0 * sf_meta_stride + sf_meta_off)
+            : region_ptr<uint64_t>(run.workspace_base, run.regions.d_recv_inbox,
+                                   l.inbox_meta_off + flat_self0 * sizeof(uint64_t));
         auto* indices = reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.topk_idx));
         auto* weights_gm = (CollectSelf && run.topk_weights != 0u)
             ? reinterpret_cast<__gm__ const uint32_t*>(static_cast<uintptr_t>(run.topk_weights))
@@ -4437,7 +4446,7 @@ struct DeviceIO {
                 region_ptr<uint32_t>(run.workspace_base, run.regions.expect_mask, 0u),
                 region_ptr<uint32_t>(run.workspace_base, run.regions.return_map, 0u),
                 self_meta_gm, begin, rows, t0, t1, shape.num_max_tokens_per_rank,
-                P, shape.num_experts, shape.rank * L + my_e, l.recv_slot_cap);
+                P, shape.num_experts, shape.rank * L + my_e, l.recv_slot_cap, self_meta_stride_u64);
         }
     }
 
@@ -4706,6 +4715,9 @@ struct DeviceIO {
         auto* src_routes = region_ptr<SrcRouteEntry>(
             run.workspace_base, run.regions.d_send_staging, l.src_expert_routes_off);
         const uint64_t meta_src_base = run.workspace_base + run.regions.d_send_staging.offset + l.batch_meta_src_off;
+        const uint64_t sf_src_base = run.workspace_base + run.regions.d_send_staging.offset + l.batch_sf_src_off;
+        const uint32_t sf_meta_stride = split32_sf_meta_stride_bytes(sf_bytes);
+        const uint32_t sfm_ub_cap = kUbMtePushStageBytes / sf_meta_stride;
 
         uint32_t wqe_buf_idx = 0u;
         uint32_t ready_seq = 0u;
@@ -4882,12 +4894,18 @@ struct DeviceIO {
                         } else {
                             // WQE_MODE=0: ZC 4-SGE X + ZC 4-SGE SF + Meta (1 BB) [+ Ready (1 BB)]
                             // WQE_MODE=1: 2-token/4-SGE interleaved [X0,SF0,X1,SF1] (2 BBs/2 rows) + Meta (1 BB) [+ Ready (1 BB)]
-                            const uint32_t fixed_bb = defer_bucket ? 1u : 2u;  // Meta [+ Ready]
-                            if (room_bb < fixed_bb + 2u) break;
+                            // WQE_MODE=2: 2-token/2-SGE X (1 BB/row) + MTE-packed single 1-BB [SF+Meta] [+ Ready (1 BB)]
+                            // WQE_MODE=3: 1-token/1-SGE X (1 BB/row) + MTE-packed single 1-BB [SF+Meta] [+ Ready (1 BB)]
+                            const uint32_t fixed_bb = defer_bucket ? 1u : 2u;  // (Meta or SF+Meta) [+ Ready]
+                            const uint32_t min_data_bb = (kSplit32WqeMode >= 2u) ? 1u : 2u;
+                            if (room_bb < fixed_bb + min_data_bb) break;
                             const uint32_t avail_data_bbs = room_bb - fixed_bb;
                             uint32_t max_rows = 0u;
                             if constexpr (kSplit32WqeMode == 1u) {
                                 max_rows = (avail_data_bbs / 2u) * 2u;
+                            } else if constexpr (kSplit32WqeMode >= 2u) {
+                                const uint32_t ub_rem = (sfm_ub_cap > total_rows_db) ? (sfm_ub_cap - total_rows_db) : 0u;
+                                max_rows = (avail_data_bbs < ub_rem) ? avail_data_bbs : ub_rem;
                             } else {
                                 const uint32_t pair_bb = 2u * kFastWqeDataBbs;
                                 max_rows = (avail_data_bbs / pair_bb) * kFastWqeRowsPerJob +
@@ -4902,6 +4920,10 @@ struct DeviceIO {
                             if constexpr (kSplit32WqeMode == 1u) {
                                 data_jobs = (n + 1u) >> 1u;
                                 dm_bb = data_jobs * 2u + 1u;  // 2-BB interleaved X+SF + Meta
+                                range_data_jobs = data_jobs;
+                            } else if constexpr (kSplit32WqeMode >= 2u) {
+                                data_jobs = (kSplit32WqeMode == 2u) ? ((n + 1u) >> 1u) : n;
+                                dm_bb = n + 1u;  // n BBs of X (1 BB/row for both 2-SGE & 1-SGE) + 1 BB [SF+Meta]
                                 range_data_jobs = data_jobs;
                             } else {
                                 data_jobs = (n + kFastWqeRowsPerJob - 1u) / kFastWqeRowsPerJob;
@@ -4921,11 +4943,16 @@ struct DeviceIO {
                             if constexpr (kSplit32WqeMode == 1u) {
                                 rg->x_dst_rel = act_off + l.inbox_payload_off + flat_row0 * (H + sf_bytes);
                                 rg->sf_dst_rel = 0u;
+                                rg->meta_dst_rel = act_off + l.inbox_meta_off + flat_row0 * sizeof(uint64_t);
+                            } else if constexpr (kSplit32WqeMode >= 2u) {
+                                rg->x_dst_rel = act_off + l.inbox_payload_off + flat_row0 * H;
+                                rg->sf_dst_rel = act_off + l.inbox_sf_off + flat_row0 * sf_meta_stride;
+                                rg->meta_dst_rel = 0u;
                             } else {
                                 rg->x_dst_rel = act_off + l.inbox_payload_off + flat_row0 * H;
                                 rg->sf_dst_rel = act_off + l.inbox_sf_off + flat_row0 * sf_bytes;
+                                rg->meta_dst_rel = act_off + l.inbox_meta_off + flat_row0 * sizeof(uint64_t);
                             }
-                            rg->meta_dst_rel = act_off + l.inbox_meta_off + flat_row0 * sizeof(uint64_t);
                             rg->ready_dst_rel = r_dst;
                             rg->peer = bi.peer;
                             rg->e_local = bi.e_local;
@@ -4936,6 +4963,7 @@ struct DeviceIO {
                             rg->job_begin = jobs;
                             rg->ready_flags = 0u;
                             rg->cache_idx = cidx;
+                            rg->sfm_ub_row0 = total_rows_db;
                             if (defer_bucket) {
                                 rg->ready_src_addr = 0u;
                                 rg->ready_val = 0u;
@@ -5057,7 +5085,37 @@ struct DeviceIO {
                 wqe_buf_idx = (buf_idx + 1u) % kNumFastWqeBufs;
                 const uint32_t scratch_off = kUbFastWqeScratchOff + buf_idx * kFastWqeBufBytes;
                 const uint64_t t_db = trace.now();
+                auto* ub_sfm = (kSplit32WqeMode >= 2u)
+                    ? (ub_base + kUbPullXOff + buf_idx * kUbMtePushStageBytes)
+                    : nullptr;
                 asc_sync_data_barrier(DSB_UB);
+                if constexpr (kSplit32WqeMode >= 2u) {
+                    if (total_rows_db > 0u) {
+                        // Fast PIPE_MTE2 DMA gather of SF rows into UB [SF | Meta | pad] slots
+                        // (replaces slow uncached SIMT asc_ldcg/asc_stcg SF copy!).
+                        auto* ub_rt = ub_at<const UbRouteEntry>(kUbS32RoutesOff);
+                        for (uint32_t k = 0u; k < nr_cur; ++k) {
+                            const auto& rg = ub_ranges[k];
+                            if (rg.rows == 0u) continue;
+                            const uint64_t exp_global = static_cast<uint64_t>(rg.peer) * L + rg.e_local;
+                            for (uint32_t j = 0u; j < rg.rows; ++j) {
+                                const uint32_t slot = rg.row_begin + j;
+                                uint32_t tok = 0u;
+                                if (slot < kSplit32UbRouteCap) {
+                                    tok = ub_rt[static_cast<uint32_t>(rg.bucket) * kSplit32UbRouteCap + slot].token;
+                                } else {
+                                    tok = DeviceMemOps::load32(&src_routes[exp_global * cap_per_exp + slot].reserved);
+                                }
+                                copy_gm_to_ub(
+                                    ub_sfm + static_cast<uint64_t>(rg.sfm_ub_row0 + j) * sf_meta_stride,
+                                    reinterpret_cast<__gm__ uint8_t*>(
+                                        static_cast<uintptr_t>(run.input_x_sf + static_cast<uint64_t>(tok) * sf_bytes)),
+                                    1u, sf_bytes, sf_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                            }
+                        }
+                        pipe_fence<PIPE_MTE2, PIPE_V>(5u);
+                    }
+                }
                 pipe_fence<PIPE_S, PIPE_V>(5u);
                 asc_vf_call<vf_build_split32_wqes<>>(
                     dim3(kDispatchSimtWqeThreads, 1, 1),
@@ -5068,8 +5126,27 @@ struct DeviceIO {
                         : nullptr,
                     cap_per_exp, L, H, sf_bytes,
                     run.input_x, run.input_x_sf, meta_src_base,
-                    jobs, q.head, q.sq_depth(), q.local_token_hi);
+                    jobs, q.head, q.sq_depth(), q.local_token_hi,
+                    sf_src_base, ub_sfm);
                 pipe_fence<PIPE_V, PIPE_MTE3>(DispatchQueue::kEvFastWqeBase + buf_idx);
+                if constexpr (kSplit32WqeMode >= 2u) {
+                    if (total_rows_db > 0u) {
+                        // Single contiguous MTE3 burst per range commits packed [SF+Meta] to GM on the
+                        // SAME FIFO PIPE_MTE3 queue right ahead of flush_fast_wqe_bbs() + DSB_DDR!
+                        for (uint32_t k = 0u; k < nr_cur; ++k) {
+                            const auto& rg = ub_ranges[k];
+                            if (rg.rows == 0u) continue;
+                            const uint64_t flat_row0 =
+                                (static_cast<uint64_t>(rg.peer) * L + rg.e_local) * cap_per_exp + rg.row_begin;
+                            const uint32_t sfm_bytes = rg.rows * sf_meta_stride;
+                            asc_copy_ub2gm_align(
+                                reinterpret_cast<__gm__ uint8_t*>(
+                                    static_cast<uintptr_t>(sf_src_base + flat_row0 * sf_meta_stride)),
+                                ub_sfm + static_cast<uint64_t>(rg.sfm_ub_row0) * sf_meta_stride,
+                                1u, sfm_bytes, kWriteThroughShare, sfm_bytes, sfm_bytes);
+                        }
+                    }
+                }
                 q.flush_fast_wqe_bbs(ub_at<uint8_t>(scratch_off), buf_idx, bb_cur, emit_cqe ? 1u : 0u);
                 q.commit_fast_wqes(buf_idx);
                 if constexpr (kEnableTrace) {
@@ -5376,10 +5453,12 @@ struct DeviceIO {
                     payload.release(in_st);
                 }
             } else {
+                const uint32_t sf_meta_stride = split32_sf_meta_stride_bytes(sf_bytes);
                 const uint64_t dst_x_base =
                     run.workspace_base + run.regions.d_recv_inbox.offset + l.inbox_payload_off + flat_self0 * H;
                 const uint64_t dst_sf_base =
-                    run.workspace_base + run.regions.d_recv_inbox.offset + l.inbox_sf_off + flat_self0 * sf_bytes;
+                    run.workspace_base + run.regions.d_recv_inbox.offset + l.inbox_sf_off +
+                    flat_self0 * ((kSplit32WqeMode >= 2u) ? sf_meta_stride : sf_bytes);
                 for (uint32_t j = 0u; j < self_cnt; j += k_rows) {
                     const uint32_t pack_len = (self_cnt - j < k_rows) ? (self_cnt - j) : k_rows;
                     const uint32_t in_st = payload.acquire();
@@ -5402,9 +5481,16 @@ struct DeviceIO {
                     copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(
                                       static_cast<uintptr_t>(dst_x_base + static_cast<uint64_t>(j) * H)),
                                   ub_x, 1u, x_bytes, x_bytes, kWriteThroughShare);
-                    copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(
-                                      static_cast<uintptr_t>(dst_sf_base + static_cast<uint64_t>(j) * sf_bytes)),
-                                  ub_sf, 1u, s_bytes, s_bytes, kWriteThroughShare);
+                    if constexpr (kSplit32WqeMode >= 2u) {
+                        asc_copy_ub2gm_align(
+                            reinterpret_cast<__gm__ uint8_t*>(
+                                static_cast<uintptr_t>(dst_sf_base + static_cast<uint64_t>(j) * sf_meta_stride)),
+                            ub_sf, pack_len, sf_bytes, kWriteThroughShare, sf_meta_stride, sf_bytes);
+                    } else {
+                        copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(
+                                          static_cast<uintptr_t>(dst_sf_base + static_cast<uint64_t>(j) * sf_bytes)),
+                                      ub_sf, 1u, s_bytes, s_bytes, kWriteThroughShare);
+                    }
                     payload.release(in_st);
                 }
             }
@@ -5413,7 +5499,12 @@ struct DeviceIO {
         }
 
         auto* ready_gm = region_ptr<uint64_t>(run.workspace_base, run.regions.d_recv_inbox, l.inbox_chunk_ready_off);
-        auto* inbox_meta_gm = region_ptr<uint64_t>(run.workspace_base, run.regions.d_recv_inbox, l.inbox_meta_off);
+        const uint32_t rx_sf_meta_off = split32_sf_meta_off_bytes(sf_bytes);
+        const uint32_t rx_sf_meta_stride = split32_sf_meta_stride_bytes(sf_bytes);
+        const uint32_t rx_meta_stride_u64 = (kSplit32WqeMode >= 2u) ? (rx_sf_meta_stride / 8u) : 1u;
+        auto* inbox_meta_gm = (kSplit32WqeMode >= 2u)
+            ? region_ptr<uint64_t>(run.workspace_base, run.regions.d_recv_inbox, l.inbox_sf_off + rx_sf_meta_off)
+            : region_ptr<uint64_t>(run.workspace_base, run.regions.d_recv_inbox, l.inbox_meta_off);
         auto* stats_gm = reinterpret_cast<__gm__ uint32_t*>(static_cast<uintptr_t>(run.expert_recv_stats));
         auto* segs = ub_at<ArrivalSegment>(kUbS32RxSegOff);
         auto* res = ub_at<ArrivalResult>(kUbS32RxResOff);
@@ -5508,7 +5599,7 @@ struct DeviceIO {
                 ub_err, inbox_meta_gm, blk_gm, rows_gm,
                 offer_job, helper_rings, num_rx_helpers, total_helpers, offload_chunks,
                 self_prepacked ? 1u : 0u, s, g, job_idx, local_id,
-                r, P, run.shape.num_max_tokens_per_rank, run.epoch, b, my_e, first, valid);
+                r, P, run.shape.num_max_tokens_per_rank, run.epoch, b, my_e, first, valid, rx_meta_stride_u64);
             pipe_fence<PIPE_V, PIPE_S>(5u);
             if (ub_err[0] != 0u) {
                 err_code = static_cast<ErrorCode>(ub_err[1]);

@@ -2845,8 +2845,18 @@ void test_split32_half16_and_16_8_7_balance() {
         CHECK(layout.ok && layout.split32_mode);
         CHECK(layout.src_slot_cap == 512u && layout.recv_slot_cap == 512u);
         CHECK(layout.recv_payload_rows_per_src == 3072u);
-        CHECK(layout.recv_inbox_total_bytes < (1200ull << 20));  // ~992 MiB << 2 GiB
+        CHECK(layout.recv_inbox_total_bytes < (1200ull << 20));  // ~992..998 MiB << 2 GiB
         CHECK(layout.phase0_done_off > 0u && layout.ready_val_src_off > layout.phase0_done_off);
+        CHECK(split32_sf_meta_off_bytes(160u) == 160u);
+        CHECK(split32_sf_meta_stride_bytes(160u) == 192u);
+        CHECK(split32_sf_meta_off_bytes(4u) == 8u);
+        CHECK(split32_sf_meta_stride_bytes(4u) == 32u);
+        if constexpr (kSplit32WqeMode == 1u) {
+            CHECK(layout.inbox_sf_off == layout.inbox_payload_off + s.hidden);
+        } else if constexpr (kSplit32WqeMode >= 2u) {
+            CHECK(layout.inbox_sf_off >= layout.inbox_payload_off + 64ull * 3072ull * s.hidden);
+            CHECK(layout.inbox_chunk_ready_off >= layout.inbox_sf_off + 64ull * 3072ull * 192ull);
+        }
 
         // Validate 31-SQ Split32 RunConfig acceptance & rejection of bad configs.
         RunConfig run{};

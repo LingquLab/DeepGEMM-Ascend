@@ -199,11 +199,11 @@ inline constexpr uint32_t kSplit32CopyStages = (kSplit32CopyRows >= 16u) ? 2u : 
 inline constexpr uint32_t kSplit32E0ClosFirst = static_cast<uint32_t>(DG_SPLIT32_E0_CLOS_FIRST);
 
 //   DG_SPLIT32_PACKED_INBOX:
-//     0 = fixed per-expert inbox [L, R, cap_per_exp] (legacy, ~1.04 GB @ EP64)
+//     0 = fixed per-expert inbox [L, R, cap_per_exp] (legacy, ~992 MB @ EP64)
 //     1 = same-src cross-expert contiguous inbox [R, cap_per_src]; 15-bit base_row rides inside
-//         the existing 8 B count-in-Ready word (3x-6x smaller inbox, higher single-expert skew cap)
+//         the existing 8 B count-in-Ready word (3x-6x smaller inbox, higher single-expert skew cap) (default)
 #ifndef DG_SPLIT32_PACKED_INBOX
-#define DG_SPLIT32_PACKED_INBOX 0u
+#define DG_SPLIT32_PACKED_INBOX 1u
 #endif
 inline constexpr uint32_t kSplit32PackedInbox = static_cast<uint32_t>(DG_SPLIT32_PACKED_INBOX);
 

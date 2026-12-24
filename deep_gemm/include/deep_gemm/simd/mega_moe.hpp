@@ -676,8 +676,9 @@ __simd_vf__ inline void vf_combine_reduce_sentinel_512b_tail(__ubuf__ bfloat16_t
 // Stage 15M: Finalize a pre-reduced FP32 routed partial sum (`partial_in`, `num_channels` floats)
 // by adding BF16 `shared_in` (`num_channels` bf16) in exact FP32, checking every 512B-chunk tail
 // of `shared_in` for 0xFFFF sentinel, and packing BF16 to `output`.
-// Keep `partial_in` and `shared_in` as separate strongly-typed __ubuf__ parameters so BiSheng
-// clang-15 InstCombine never folds mixed-type AS6 pointer bitcasts on a single argument.
+// Single loop (requires num_channels % 256 == 0, guaranteed by supports_fp32_prereduce) with
+// separate strongly-typed __ubuf__ pointers and pure indexed loads/stores so BiSheng clang-15
+// InstCombine and formLCSSA compile cleanly.
 __simd_vf__ inline void vf_combine_add_shared_sentinel_512b_tail(
     __ubuf__ float* partial_in, __ubuf__ bfloat16_t* shared_in, __ubuf__ bfloat16_t* output,
     uint32_t num_channels, __ubuf__ uint16_t* status, uint32_t status_idx) {
@@ -690,60 +691,34 @@ __simd_vf__ inline void vf_combine_add_shared_sentinel_512b_tail(
     asc_duplicate_scalar(zero_bf16, 0);
     vector_uint16_t sentinel_max0;
     asc_duplicate_scalar(sentinel_max0, uint16_t{0});
-    auto* partial_ptr = partial_in;
-    auto* shared_ptr = shared_in;
-    auto* output_ptr = output;
 
-    uint32_t channel_idx = 0u;
-    for (; channel_idx + 2u * kNumChannelsPerVector <= num_channels; channel_idx += 2u * kNumChannelsPerVector) {
+    for (uint32_t ch = 0u; ch < num_channels; ch += 2u * kNumChannelsPerVector) {
         vector_bfloat16_t in_a, in_b;
         vector_float f0_a, f1_a, f0_b, f1_b;
         vector_float p0_a, p1_a, p0_b, p1_b;
         vector_float sum0_a, sum1_a, sum0_b, sum1_b;
-        asc_loadalign_postupdate(in_a, shared_ptr, kNumChannelsPerVector);
-        asc_loadalign_postupdate(in_b, shared_ptr, kNumChannelsPerVector);
+        asc_loadalign(in_a, shared_in + ch);
+        asc_loadalign(in_b, shared_in + ch + kNumChannelsPerVector);
         asc_max(sentinel_max0, sentinel_max0, reinterpret_cast<vector_uint16_t&>(in_b), mask_b16);
         asc_intlv(reinterpret_cast<vector_bfloat16_t&>(f0_a), reinterpret_cast<vector_bfloat16_t&>(f1_a), zero_bf16, in_a);
         asc_intlv(reinterpret_cast<vector_bfloat16_t&>(f0_b), reinterpret_cast<vector_bfloat16_t&>(f1_b), zero_bf16, in_b);
-        asc_loadalign_postupdate(p0_a, partial_ptr, kNumFloatsPerVector);
-        asc_loadalign_postupdate(p1_a, partial_ptr, kNumFloatsPerVector);
-        asc_loadalign_postupdate(p0_b, partial_ptr, kNumFloatsPerVector);
-        asc_loadalign_postupdate(p1_b, partial_ptr, kNumFloatsPerVector);
+        asc_loadalign(p0_a, partial_in + ch);
+        asc_loadalign(p1_a, partial_in + ch + kNumFloatsPerVector);
+        asc_loadalign(p0_b, partial_in + ch + kNumChannelsPerVector);
+        asc_loadalign(p1_b, partial_in + ch + kNumChannelsPerVector + kNumFloatsPerVector);
         asc_add(sum0_a, p0_a, f0_a, mask_b32);
         asc_add(sum1_a, p1_a, f1_a, mask_b32);
         asc_add(sum0_b, p0_b, f0_b, mask_b32);
         asc_add(sum1_b, p1_b, f1_b, mask_b32);
         vector_bfloat16_t out0_a, out1_a, out0_b, out1_b;
         asc_float2bfloat16_rn(out0_a, sum0_a, mask_b32, ASC_POSITION_EVEN);
-        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(out0_a), mask_b32);
-        output_ptr += kNumFloatsPerVector;
+        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output + ch), reinterpret_cast<vector_float&>(out0_a), mask_b32);
         asc_float2bfloat16_rn(out1_a, sum1_a, mask_b32, ASC_POSITION_EVEN);
-        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(out1_a), mask_b32);
-        output_ptr += kNumFloatsPerVector;
+        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output + ch + kNumFloatsPerVector), reinterpret_cast<vector_float&>(out1_a), mask_b32);
         asc_float2bfloat16_rn(out0_b, sum0_b, mask_b32, ASC_POSITION_EVEN);
-        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(out0_b), mask_b32);
-        output_ptr += kNumFloatsPerVector;
+        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output + ch + kNumChannelsPerVector), reinterpret_cast<vector_float&>(out0_b), mask_b32);
         asc_float2bfloat16_rn(out1_b, sum1_b, mask_b32, ASC_POSITION_EVEN);
-        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(out1_b), mask_b32);
-        output_ptr += kNumFloatsPerVector;
-    }
-    for (; channel_idx < num_channels; channel_idx += kNumChannelsPerVector) {
-        vector_bfloat16_t in_a;
-        vector_float f0_a, f1_a, p0_a, p1_a, sum0_a, sum1_a;
-        asc_loadalign_postupdate(in_a, shared_ptr, kNumChannelsPerVector);
-        asc_max(sentinel_max0, sentinel_max0, reinterpret_cast<vector_uint16_t&>(in_a), mask_b16);
-        asc_intlv(reinterpret_cast<vector_bfloat16_t&>(f0_a), reinterpret_cast<vector_bfloat16_t&>(f1_a), zero_bf16, in_a);
-        asc_loadalign_postupdate(p0_a, partial_ptr, kNumFloatsPerVector);
-        asc_loadalign_postupdate(p1_a, partial_ptr, kNumFloatsPerVector);
-        asc_add(sum0_a, p0_a, f0_a, mask_b32);
-        asc_add(sum1_a, p1_a, f1_a, mask_b32);
-        vector_bfloat16_t out0_a, out1_a;
-        asc_float2bfloat16_rn(out0_a, sum0_a, mask_b32, ASC_POSITION_EVEN);
-        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(out0_a), mask_b32);
-        output_ptr += kNumFloatsPerVector;
-        asc_float2bfloat16_rn(out1_a, sum1_a, mask_b32, ASC_POSITION_EVEN);
-        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output_ptr), reinterpret_cast<vector_float&>(out1_a), mask_b32);
-        output_ptr += kNumFloatsPerVector;
+        asc_storealign_pack(reinterpret_cast<__ubuf__ float*>(output + ch + kNumChannelsPerVector + kNumFloatsPerVector), reinterpret_cast<vector_float&>(out1_b), mask_b32);
     }
     asc_reduce_max(sentinel_max0, sentinel_max0, mask_b16);
     asc_storealign_1st(status, sentinel_max0, static_cast<int32_t>(status_idx));

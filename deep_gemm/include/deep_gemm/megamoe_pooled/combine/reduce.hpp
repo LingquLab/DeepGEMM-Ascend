@@ -289,7 +289,8 @@ struct Reducer {
         } else {
             const uint32_t fp32_base = (ub.used + 255u) & ~255u;
             const uint32_t fp32_bytes = run.shape.hidden * 4u;
-            return ub.ok && ub.q >= run.shape.hidden && (fp32_base + 2u * fp32_bytes <= UBSizeBytes);
+            return ub.ok && ub.q >= run.shape.hidden && (run.shape.hidden % 256u == 0u) &&
+                (fp32_base + 2u * fp32_bytes <= UBSizeBytes);
         }
     }
 

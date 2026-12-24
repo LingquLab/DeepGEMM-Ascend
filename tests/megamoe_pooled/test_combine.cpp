@@ -309,6 +309,28 @@ struct IO {
     c::TokenPlan cache[c::kPlanCapacity]{};
     c::SentinelItem sentinel_items[c::kSentinelPendingWindow]{};
     uint32_t plan_fences = 0;
+    uint32_t private_atomic_add(uint64_t index, uint32_t delta) {
+        auto* ptr = signal_ptr(run.workspace_base, run.regions.c_private_progress, index);
+        const uint32_t prev = *ptr;
+        *ptr = prev + delta;
+        return prev;
+    }
+    void prepare_sentinel_meta(uint32_t begin, uint32_t count) { prepare_token_meta(begin, count); }
+    uint32_t sentinel_expect_cached(uint32_t i) { return expect_cached(i); }
+    uint32_t sentinel_mapping_cached(uint32_t i, uint32_t p) { return mapping_cached(i, p); }
+    bool probe_sentinel_mask(uint64_t pending_mask, uint64_t& ready_mask) {
+        ready_mask = 0u;
+        uint64_t m = pending_mask;
+        while (m) {
+            uint32_t idx = 0u;
+            while (((m >> idx) & 1ull) == 0ull) ++idx;
+            m &= ~(uint64_t{1} << idx);
+            auto& item = sentinel_items[idx];
+            if (probe_token_coarse(item.token, item.ids, item.count, item.probed))
+                ready_mask |= uint64_t{1} << idx;
+        }
+        return true;
+    }
     c::TokenPlan* plan_cache() { return cache; }
     c::SentinelItem* sentinel_cache() { return sentinel_items; }
     void fence_plans() { REQUIRE(!plan_fences); ++plan_fences; }
@@ -2690,10 +2712,10 @@ static void test_stage15b_sentinel_reduce() {
             check_split(kFlagFusedDispatchCombine32, 8u, 1024u, 793u, 231u);
             check_split(kFlagFusedDispatchCombine32, 8u, 128u, 100u, 28u);
         }
-        // End-to-end 5-pool (w_end == epoch) 32-AIV sentinel collaborative R+S run
-        // for BOTH shared=0 and shared=1 verifying 0 coarse probes on both S and R.
+        // End-to-end 5-pool (w_end == epoch) 32-AIV Stage 15U dynamic SIMT-probe +
+        // zero-flush guided chunk stealing for BOTH shared=0 and shared=1 (T=512 > 24*16).
         for (uint32_t sh : {0u, 1u}) {
-            World world(2, 320, 6, sh, 16, 32, false, false, 1024);
+            World world(2, 512, 6, sh, 16, 32, false, false, 1024);
             for (auto& r : world.ranks) {
                 *signal_ptr(r->run.workspace_base, r->run.regions.w_end) = r->run.epoch;
                 for (auto& a : r->adapters) {
@@ -2706,29 +2728,25 @@ static void test_stage15b_sentinel_reduce() {
             world.finish();
             world.verify();
             for (const auto& r : world.ranks) {
-                uint32_t s_out = 0u, r_out = 0u, s_probes = 0u, r_probes = 0u;
+                uint32_t s_out = 0u, r_out = 0u, s_probes = 0u;
                 for (uint32_t w = 1u; w < 8u; ++w) {
                     s_out += r->adapters[w]->outputs;
                     s_probes += r->adapters[w]->sentinel_coarse_probes;
                 }
-                for (uint32_t w = 8u; w < 32u; ++w) {
-                    r_out += r->adapters[w]->outputs;
-                    r_probes += r->adapters[w]->sentinel_coarse_probes;
-                }
+                for (uint32_t w = 8u; w < 32u; ++w) r_out += r->adapters[w]->outputs;
                 if (r->run.shape.num_tokens > 0u) {
-                    REQUIRE(s_out > 0u && r_out > 0u && s_out + r_out == r->run.shape.num_tokens);
-                    // Stage 15T: Both S and R run 0-probe continuous 3-stage streaming for ALL F=0/1.
-                    REQUIRE(s_probes == 0u && r_probes == 0u);
+                    REQUIRE(s_out + r_out == r->run.shape.num_tokens && r_out > 0u);
+                    // S workers always stream 0-probe after C_NotifyReady.
+                    REQUIRE(s_probes == 0u);
                 } else {
                     REQUIRE(s_out == 0u && r_out == 0u);
                 }
             }
         }
-        // Stage 15Q speculative-miss fallback on S1..S7: hold rank 1's send so rank 0's
-        // S1..S7 hit a speculative miss on a not-yet-landed prefix token, drop out of
-        // speculative mode cleanly without leaking prefetch stages, then retry to exact Y.
+        // Stage 15Q/15U speculative-miss retry on S1..S7: hold rank 1's send so rank 0's
+        // S1..S7 claim dynamic tail chunks, hit sentinel misses, backoff cleanly, and finish exact Y.
         {
-            World world(2, 320, 6, 1, 16, 32, false, false, 1024);
+            World world(2, 512, 6, 1, 16, 32, false, false, 1024);
             world.hold_gdone = 1u;
             for (auto& r : world.ranks) {
                 *signal_ptr(r->run.workspace_base, r->run.regions.w_end) = r->run.epoch;

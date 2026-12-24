@@ -547,10 +547,18 @@ struct Full5CombineIO {
     comb::SentinelItem sentinel_items[comb::kSentinelPendingWindow]{};
     comb::TokenPlan* plan_cache() { return cache; }
     comb::SentinelItem* sentinel_cache() { return sentinel_items; }
+    uint32_t private_atomic_add(uint64_t idx, uint32_t delta) {
+        return HostAtomicMemOps::atomic_add32(
+            signal_ptr(run.workspace_base, run.regions.c_private_progress, idx), delta);
+    }
     void fence_plans() { HostAtomicMemOps::barrier_ddr(); }
     void prepare_token_meta(uint32_t begin, uint32_t) { meta_begin = begin; }
+    void prepare_sentinel_meta(uint32_t begin, uint32_t) { meta_begin = begin; }
     uint32_t expect_cached(uint32_t i) { return expect(meta_begin + i); }
     uint32_t mapping_cached(uint32_t i, uint32_t pos) { return mapping(meta_begin + i, pos); }
+    uint32_t sentinel_expect_cached(uint32_t i) { return expect(meta_begin + i); }
+    uint32_t sentinel_mapping_cached(uint32_t i, uint32_t pos) { return mapping(meta_begin + i, pos); }
+    bool probe_sentinel_mask(uint64_t, uint64_t&) const { return false; }
     void finish_token_meta() { HostAtomicMemOps::barrier_ddr(); }
 
     Full5CombineIO(std::vector<std::unique_ptr<Full5Rank>>& cl, Full5Rank& r, uint32_t lid, uint32_t psz)

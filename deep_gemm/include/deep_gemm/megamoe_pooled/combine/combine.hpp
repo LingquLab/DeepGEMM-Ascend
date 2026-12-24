@@ -24,7 +24,7 @@ struct DeviceIO {
     bool rows_mte2_pending = false;
     uint32_t deferred_mte_count = 0u;
     __ubuf__ CachedPeer* peers = nullptr;
-    uint32_t first_row = 0, row_base_offset = kRowCacheOffset, meta_map_offset = 0;
+    uint32_t first_row = 0, row_base_offset = kRowCacheOffset, meta_map_offset = 0, sentinel_meta_map_offset = 0;
     Reducer<Out, RMS> reducer;
     uint32_t configuration_error = 0;
 
@@ -80,6 +80,10 @@ struct DeviceIO {
         DeviceMemOps::store32(signal_ptr(run.workspace_base, run.regions.c_private_progress, index), value);
     }
     __aicore__ void private_store(uint64_t index, uint32_t value) { store(run.regions.c_private_progress, index, value); }
+    __aicore__ uint32_t private_atomic_add(uint64_t index, uint32_t delta) {
+        return DeviceMemOps::atomic_add32(
+            signal_ptr(run.workspace_base, run.regions.c_private_progress, index), delta);
+    }
     __aicore__ uint32_t nblocks() const { return load(run.regions.nblocks); }
     __aicore__ bool stopped(StopSite = StopSite::step) const {
         if (async_mte && mte_ops.ub.simt) {
@@ -645,6 +649,60 @@ struct DeviceIO {
     __aicore__ uint32_t mapping_cached(uint32_t i, uint32_t k) const {
         return reinterpret_cast<__ubuf__ const uint32_t*>(static_cast<uintptr_t>(meta_map_offset))[
             i * run.shape.num_topk + k];
+    }
+    __aicore__ void prepare_sentinel_meta(uint32_t begin, uint32_t count) {
+        wait_rows_batch();
+        const uint32_t mask_bytes = count * sizeof(uint32_t);
+        const uint32_t mask_stride = (mask_bytes + 31u) & ~31u;
+        const uint32_t map_bytes = count * run.shape.num_topk * sizeof(uint32_t);
+        sentinel_meta_map_offset = kSentinelMetaOffset + mask_stride;
+        auto* mask_src = region_ptr<uint32_t>(run.workspace_base, run.regions.expect_mask) + begin;
+        auto* map_src = region_ptr<uint32_t>(run.workspace_base, run.regions.return_map) +
+            uint64_t{begin} * run.shape.num_topk;
+        auto* mask_dst = reinterpret_cast<__ubuf__ uint8_t*>(uintptr_t{kSentinelMetaOffset});
+        auto* map_dst = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(sentinel_meta_map_offset));
+        fence<PIPE_S, PIPE_MTE2>(7u);
+        asc_copy_gm2ub_align(mask_dst, reinterpret_cast<__gm__ uint8_t*>(mask_src), 1, mask_bytes, 0, 0,
+            false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, mask_bytes, mask_stride);
+        asc_copy_gm2ub_align(map_dst, reinterpret_cast<__gm__ uint8_t*>(map_src), 1, map_bytes, 0, 0,
+            false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, map_bytes, (map_bytes + 31u) & ~31u);
+        fence<PIPE_MTE2, PIPE_S>(7u);
+        asc_sync_data_barrier(DSB_UB);
+    }
+    __aicore__ uint32_t sentinel_expect_cached(uint32_t i) const {
+        return reinterpret_cast<__ubuf__ const uint32_t*>(uintptr_t{kSentinelMetaOffset})[i];
+    }
+    __aicore__ uint32_t sentinel_mapping_cached(uint32_t i, uint32_t k) const {
+        return reinterpret_cast<__ubuf__ const uint32_t*>(static_cast<uintptr_t>(sentinel_meta_map_offset))[
+            i * run.shape.num_topk + k];
+    }
+    __aicore__ bool probe_sentinel_mask(uint64_t pending_mask, uint64_t& ready_mask) const {
+        ready_mask = 0u;
+        if (!pending_mask) return true;
+        if (!async_mte) return false;
+        const uint32_t row_bytes = run.shape.hidden * 2u;
+        const uint32_t tail_word_off = row_bytes - 4u;
+        const uint32_t row_stride = static_cast<uint32_t>(return_row_stride_bytes(run.shape.hidden));
+        const uint64_t ret_tail_base = run.workspace_base + run.regions.return_buf.offset +
+            return_bank_offset(run.shape, run.epoch) + tail_word_off;
+        const uint64_t sh_tail_base = run.shape.num_shared_experts
+            ? (run.workspace_base + run.regions.shared_out.offset +
+               shared_out_bank_offset(run.shape, run.epoch) + tail_word_off)
+            : 0u;
+        auto* out = reinterpret_cast<__ubuf__ uint32_t*>(uintptr_t{kSimtReadyResultOffset});
+        asc_sync_data_barrier(DSB_UB);
+        fence<PIPE_S, PIPE_V>(7u);
+        asc_vf_call<vf_probe_sentinel_batch>(cce::dim3(32u),
+            sentinel_cache(),
+            static_cast<uint32_t>(pending_mask),
+            static_cast<uint32_t>(pending_mask >> 32u),
+            ret_tail_base, sh_tail_base, row_stride,
+            run.shape.num_shared_experts ? 1u : 0u, out);
+        fence<PIPE_V, PIPE_S>(7u);
+        asc_sync_data_barrier(DSB_UB);
+        __asm__ __volatile__("" ::: "memory");
+        ready_mask = uint64_t{out[0]} | (uint64_t{out[1]} << 32u);
+        return true;
     }
     __aicore__ void finish_token_meta() const {
         asc_sync_data_barrier(DSB_UB);

@@ -427,6 +427,9 @@ __aicore__ inline bool build_region_table(
     if (s.num_shared_experts > 0u) {
         if (!checked_mul_u64(Tmax, kCombineReturnBankCount, shared_rows)) return false;
     }
+    // Explicitly align dual-bank sentinel buffers to physical 512B GM chunks
+    // (kRegionAlignBytes is 128B, which otherwise allows offset % 512 == 256).
+    if (!checked_align_up_u64(cursor, kCombineReturnRowAlignBytes, cursor)) return false;
     if (!detail::alloc_region(cursor, shared_rows, return_row_stride, 2u, AddressSpace::kLocalGm, rt.shared_out)) return false;
     if (!detail::alloc_region(cursor, B, kRowSlotBytes, static_cast<uint32_t>(kRowDescBytes), AddressSpace::kLocalGm, rt.row_desc)) return false;
     if (!detail::alloc_region(cursor, Tmax, sizeof(uint32_t), sizeof(uint32_t), AddressSpace::kLocalGm, rt.expect_mask)) return false;
@@ -480,6 +483,7 @@ __aicore__ inline bool build_region_table(
     if (!detail::alloc_region(cursor, R, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kSymmetricPeer, rt.peer_abort)) return false;
     uint64_t return_total_rows = 0u;
     if (!checked_mul_u64(p_tmax, kCombineReturnBankCount, return_total_rows)) return false;
+    if (!checked_align_up_u64(cursor, kCombineReturnRowAlignBytes, cursor)) return false;
     if (!detail::alloc_region(cursor, return_total_rows, return_row_stride, 2u, AddressSpace::kSymmetricPeer, rt.return_buf)) return false;
     if (!detail::alloc_region(cursor, priv.c_return_ctrl_bytes, 1u, 1u, AddressSpace::kSymmetricPeer, rt.c_return_ctrl)) return false;
     if (!detail::alloc_region(cursor, priv.c_private_progress_bytes, 1u, 1u, AddressSpace::kLocalGm, rt.c_private_progress)) return false;

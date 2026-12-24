@@ -652,11 +652,15 @@ struct DeviceIO {
             uint64_t{t} * run.shape.num_topk + k);
     }
     __aicore__ bool uses_sentinel_reduce() const { return sentinel_reduce_eligible(run, workers); }
-    __aicore__ bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count) const {
-        return reducer.probe_token_coarse(t, ids, count);
+    __aicore__ bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count,
+                                       uint8_t& probed) const {
+        return reducer.probe_token_coarse(t, ids, count, probed);
     }
-    __aicore__ bool reduce_sentinel_try(uint32_t t, const uint32_t* ids, uint32_t count) {
-        return reducer.reduce_sentinel_try(t, ids, count);
+    __aicore__ uint32_t reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t count) {
+        return reducer.reduce_sentinel_launch(t, ids, count);
+    }
+    __aicore__ bool reduce_sentinel_commit(uint32_t t, uint32_t out) {
+        return reducer.reduce_sentinel_commit(t, out);
     }
     __aicore__ void reset_inactive_bank(uint32_t reduce_id, uint32_t num_reducers) {
         reducer.reset_inactive_bank(reduce_id, num_reducers);

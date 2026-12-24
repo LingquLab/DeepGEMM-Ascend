@@ -251,7 +251,16 @@ struct IO {
     bool uses_aggregated_ready() const { return aggregate_ready; }
     bool uses_aggregated_stop() const { return aggregate_stop; }
     bool enable_sentinel = false;
-    uint32_t sentinel_coarse_probes = 0, sentinel_tries = 0, sentinel_misses = 0, sentinel_resets = 0;
+    uint32_t sentinel_coarse_probes = 0, sentinel_tries = 0, sentinel_stage_idx = 0, sentinel_misses = 0, sentinel_resets = 0;
+    struct PendingSentinel {
+        uint32_t token = kNone;
+        uint32_t count = 0;
+        uint32_t ids[6]{};
+        bool hit = false;
+        bool active = false;
+    };
+    PendingSentinel sentinel_slots[2]{};
+    uint32_t sentinel_slot_idx = 0;
     bool uses_sentinel_reduce() const {
         return enable_sentinel &&
             run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)] > 1u &&
@@ -259,8 +268,9 @@ struct IO {
             !run.output_is_fp32 && !run.enable_rms_norm &&
             c::ub_plan(run.shape, false, false).q == run.shape.hidden;
     }
-    bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count);
-    bool reduce_sentinel_try(uint32_t t, const uint32_t* ids, uint32_t count);
+    bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count, uint8_t& probed);
+    uint32_t reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t count);
+    bool reduce_sentinel_commit(uint32_t t, uint32_t out);
     void reset_inactive_bank(uint32_t reduce_id, uint32_t num_reducers);
     void sentinel_backoff() {}
     bool is_mte_peer(uint32_t peer) const;
@@ -340,7 +350,7 @@ struct IO {
         ++prefetches;
         max_prefetched = std::max(max_prefetched, prefetches - outputs);
     }
-    void finish_reduce() { prefetched[0] = prefetched[1] = kNone; }
+    void finish_reduce() { prefetched[0] = prefetched[1] = kNone; sentinel_stage_idx = 0; }
 };
 
 struct Rank {
@@ -734,69 +744,95 @@ bool IO::notify(uint32_t peer, bool abort) {
     ++notifications;
     return true;
 }
-bool IO::probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count) {
+bool IO::probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count, uint8_t& probed) {
     ++sentinel_coarse_probes;
     const uint64_t row_bytes = uint64_t{run.shape.hidden} * 2u;
     const uint64_t tail_off = row_bytes - 2u;
     const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
-    const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
-        return_bank_offset(run.shape, run.epoch) + tail_off;
-    for (uint32_t k = 0u; k < count; ++k) {
-        const uint16_t val = *reinterpret_cast<const uint16_t*>(ret_base + uint64_t{ids[k]} * row_stride);
-        if (val == kCombineSentinelBF16) return false;
+    if (probed < count) {
+        const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
+            return_bank_offset(run.shape, run.epoch) + tail_off;
+        while (probed < count) {
+            const uint16_t val = *reinterpret_cast<const uint16_t*>(ret_base + uint64_t{ids[probed]} * row_stride);
+            if (val == kCombineSentinelBF16) return false;
+            ++probed;
+        }
     }
-    if (run.shape.num_shared_experts) {
+    if (run.shape.num_shared_experts && probed == count) {
         const uint64_t sh_base = run.workspace_base + run.regions.shared_out.offset +
             shared_out_bank_offset(run.shape, run.epoch) + tail_off;
         const uint16_t val = *reinterpret_cast<const uint16_t*>(sh_base + uint64_t{t} * row_stride);
         if (val == kCombineSentinelBF16) return false;
+        ++probed;
     }
     return true;
 }
-bool IO::reduce_sentinel_try(uint32_t t, const uint32_t* ids, uint32_t count) {
+uint32_t IO::reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t count) {
     ++sentinel_tries;
+    const uint32_t out = sentinel_slot_idx++ & 1u;
+    REQUIRE(!sentinel_slots[out].active);
     if (prefetches) {
-        const uint32_t stage = (sentinel_tries - 1u) % 2u;
+        const uint32_t stage = sentinel_stage_idx++ & 1u;
         REQUIRE(prefetched[stage] == t && saved_ids[stage] == std::vector<uint32_t>(ids, ids + count));
         prefetched[stage] = kNone;
     }
+    bool hit = true;
     const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
     const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
         return_bank_offset(run.shape, run.epoch);
-    for (uint32_t k = 0u; k < count; ++k) {
+    // Check the second 256B vector ([256..511]) of every 512B chunk (matching vf_combine_reduce_sentinel_512b_tail).
+    for (uint32_t k = 0u; k < count && hit; ++k) {
         const auto* row_ptr = reinterpret_cast<const uint16_t*>(ret_base + uint64_t{ids[k]} * row_stride);
-        for (uint32_t h = 0u; h < run.shape.hidden; ++h) {
-            if (row_ptr[h] == kCombineSentinelBF16) {
-                ++sentinel_misses;
-                return false;
+        for (uint32_t h = 0u; h < run.shape.hidden && hit; h += 256u) {
+            const uint32_t check_begin = (h + 256u <= run.shape.hidden) ? (h + 128u) : h;
+            const uint32_t check_end = std::min(h + 256u, run.shape.hidden);
+            for (uint32_t j = check_begin; j < check_end; ++j) {
+                if (row_ptr[j] == kCombineSentinelBF16) { hit = false; break; }
             }
         }
     }
-    if (run.shape.num_shared_experts) {
+    if (run.shape.num_shared_experts && hit) {
         const auto* sh_ptr = reinterpret_cast<const uint16_t*>(
             run.workspace_base + run.regions.shared_out.offset +
             shared_out_bank_offset(run.shape, run.epoch) + uint64_t{t} * row_stride);
-        for (uint32_t h = 0u; h < run.shape.hidden; ++h) {
-            if (sh_ptr[h] == kCombineSentinelBF16) {
-                ++sentinel_misses;
-                return false;
+        for (uint32_t h = 0u; h < run.shape.hidden && hit; h += 256u) {
+            const uint32_t check_begin = (h + 256u <= run.shape.hidden) ? (h + 128u) : h;
+            const uint32_t check_end = std::min(h + 256u, run.shape.hidden);
+            for (uint32_t j = check_begin; j < check_end; ++j) {
+                if (sh_ptr[j] == kCombineSentinelBF16) { hit = false; break; }
             }
         }
     }
-    // Temporarily suppress the prefetch assertion inside reduce() since we verified it above.
+    auto& slot = sentinel_slots[out];
+    slot.token = t;
+    slot.count = count;
+    for (uint32_t k = 0u; k < count; ++k) slot.ids[k] = ids[k];
+    slot.hit = hit;
+    slot.active = true;
+    return out;
+}
+bool IO::reduce_sentinel_commit(uint32_t t, uint32_t out) {
+    REQUIRE(out < 2u && sentinel_slots[out].active && sentinel_slots[out].token == t);
+    auto slot = sentinel_slots[out];
+    sentinel_slots[out].active = false;
+    if (!slot.hit) {
+        ++sentinel_misses;
+        return false;
+    }
+    // Temporarily suppress the prefetch assertion inside reduce() since we verified it in launch().
     const uint32_t saved_prefetches = prefetches;
     prefetches = 0u;
-    const bool ok = reduce(t, ids, count);
+    const bool ok = reduce(t, slot.ids, slot.count);
     prefetches = saved_prefetches;
     return ok;
 }
 void IO::reset_inactive_bank(uint32_t reduce_id, uint32_t num_reducers) {
     ++sentinel_resets;
     if (!num_reducers || reduce_id >= num_reducers) return;
-    constexpr uint64_t kSectorBytes = 128u;
-    constexpr uint64_t kTailOffset = kSectorBytes - 32u;
+    constexpr uint64_t kChunkBytes = kCombineReturnRowAlignBytes;
+    constexpr uint64_t kTailOffset = kChunkBytes - 32u;
     const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
-    const uint64_t chunks_per_row = row_stride / kSectorBytes;
+    const uint64_t chunks_per_row = row_stride / kChunkBytes;
     const uint64_t total_ret_rows = uint64_t{run.shape.num_topk} * run.shape.num_max_tokens_per_rank;
     const uint64_t ret_per = (total_ret_rows + num_reducers - 1u) / num_reducers;
     const uint64_t ret_begin = uint64_t{reduce_id} * ret_per;
@@ -805,7 +841,7 @@ void IO::reset_inactive_bank(uint32_t reduce_id, uint32_t num_reducers) {
         return_bank_offset(run.shape, run.epoch, true);
     for (uint64_t r = ret_begin; r < ret_end; ++r) {
         for (uint64_t c = 0u; c < chunks_per_row; ++c) {
-            std::memset(reinterpret_cast<void*>(ret_base + r * row_stride + c * kSectorBytes + kTailOffset), 0xff, 32u);
+            std::memset(reinterpret_cast<void*>(ret_base + r * row_stride + c * kChunkBytes + kTailOffset), 0xff, 32u);
         }
     }
     if (run.shape.num_shared_experts && run.regions.shared_out.bytes > 0u) {
@@ -817,7 +853,7 @@ void IO::reset_inactive_bank(uint32_t reduce_id, uint32_t num_reducers) {
             shared_out_bank_offset(run.shape, run.epoch, true);
         for (uint64_t r = sh_begin; r < sh_end; ++r) {
             for (uint64_t c = 0u; c < chunks_per_row; ++c) {
-                std::memset(reinterpret_cast<void*>(sh_base + r * row_stride + c * kSectorBytes + kTailOffset), 0xff, 32u);
+                std::memset(reinterpret_cast<void*>(sh_base + r * row_stride + c * kChunkBytes + kTailOffset), 0xff, 32u);
             }
         }
     }
@@ -2541,28 +2577,40 @@ static void test_stage15b_sentinel_reduce() {
         world.verify();
         for (const auto& r : world.ranks) {
             const auto& run = r->run;
+            // Physical 512B GM alignment on dual-bank sentinel buffers.
+            REQUIRE((run.regions.return_buf.offset % kCombineReturnRowAlignBytes) == 0u);
+            REQUIRE((run.regions.shared_out.offset % kCombineReturnRowAlignBytes) == 0u);
             // Zero c_return_ctrl Ready notifications sent or read.
             for (uint32_t k = 0u; k < 4u; ++k)
                 REQUIRE(*signal_ptr(run.workspace_base, run.regions.c_return_ctrl, k) == 0u);
             for (uint32_t w = 0u; w < 32u; ++w)
                 REQUIRE(r->adapters[w]->ready_ctrl_reads == 0u);
-            // Inactive bank tail 32B (+96..127) of every 128B L2 sector must be restored to 0xFFFF.
-            constexpr uint64_t kSectorBytes = 128u;
-            constexpr uint64_t kTailOffset = kSectorBytes - 32u;
+            // Only dedicated reducers R0..R23 (w=8..31) reset inactive bank and reduce; S1..S7 do 0 resets / 0 tokens.
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                REQUIRE(r->adapters[w]->sentinel_resets == 0u);
+                REQUIRE(r->adapters[w]->outputs == 0u);
+            }
+            for (uint32_t w = 8u; w < 32u; ++w) {
+                REQUIRE(r->adapters[w]->sentinel_resets == 1u);
+                if (run.shape.num_tokens > 0u) REQUIRE(r->adapters[w]->meta_batches > 0u);
+            }
+            // Inactive bank tail 32B (+480..511) of every 512B chunk must be restored to 0xFFFF.
+            constexpr uint64_t kChunkBytes = kCombineReturnRowAlignBytes;
+            constexpr uint64_t kTailOffset = kChunkBytes - 32u;
             const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
-            const uint64_t chunks = row_stride / kSectorBytes;
+            const uint64_t chunks = row_stride / kChunkBytes;
             const uint64_t ret_inact = run.workspace_base + run.regions.return_buf.offset +
                 return_bank_offset(run.shape, run.epoch, true);
             const uint64_t total_ret_rows = uint64_t{run.shape.num_topk} * run.shape.num_max_tokens_per_rank;
             for (uint64_t row = 0u; row < total_ret_rows; ++row)
                 for (uint64_t c = 0u; c < chunks; ++c)
-                    REQUIRE(*reinterpret_cast<const uint16_t*>(ret_inact + row * row_stride + c * kSectorBytes + kTailOffset) == kCombineSentinelBF16);
+                    REQUIRE(*reinterpret_cast<const uint16_t*>(ret_inact + row * row_stride + c * kChunkBytes + kTailOffset) == kCombineSentinelBF16);
             if (shared) {
                 const uint64_t sh_inact = run.workspace_base + run.regions.shared_out.offset +
                     shared_out_bank_offset(run.shape, run.epoch, true);
                 for (uint64_t t = 0u; t < run.shape.num_max_tokens_per_rank; ++t)
                     for (uint64_t c = 0u; c < chunks; ++c)
-                        REQUIRE(*reinterpret_cast<const uint16_t*>(sh_inact + t * row_stride + c * kSectorBytes + kTailOffset) == kCombineSentinelBF16);
+                        REQUIRE(*reinterpret_cast<const uint16_t*>(sh_inact + t * row_stride + c * kChunkBytes + kTailOffset) == kCombineSentinelBF16);
             }
         }
     }

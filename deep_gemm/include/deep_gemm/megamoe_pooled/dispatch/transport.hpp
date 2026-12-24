@@ -1218,10 +1218,11 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
 __aicore__ inline bool completion_span(
     uint32_t tail, uint32_t committed, uint32_t entry_idx, uint32_t depth, uint32_t& delta
 ) {
-    if (depth == 0u || entry_idx >= depth) return false;
     const uint32_t inflight = committed - tail;
+    if (depth == 0u || inflight == 0u || inflight > depth) return false;
+    const uint32_t entry_mod = entry_idx % depth;
     const uint32_t tail_mod = tail % depth;
-    const uint32_t dist = (entry_idx >= tail_mod) ? (entry_idx - tail_mod) : (depth - tail_mod + entry_idx);
+    const uint32_t dist = (entry_mod >= tail_mod) ? (entry_mod - tail_mod) : (depth - tail_mod + entry_mod);
     delta = dist + 1u;
     return delta <= inflight;
 }

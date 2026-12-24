@@ -4850,13 +4850,15 @@ struct DeviceIO {
         uint32_t my_seq = init_seq;
         uint64_t wait_begin = 0ull;
         uint32_t wait_iters = 1u;
+        const bool is_rx_helper = is_dedicated_helper && (local_id >= kSplit32TxWorkers);
         for (;;) {
             if ((is_dedicated_helper || kSplit32RxMode == 1u) &&
                 poll_helper_ring_split32(l, trace, helper_id, my_seq)) {
                 ++wait_iters;
                 continue;
             }
-            if (load_ctrl(l, kCtrlBarrier5DoneCount) >= pool_size) {
+            if ((!is_rx_helper || wait_iters == 1u || (wait_iters & 15u) == 0u) &&
+                load_ctrl(l, kCtrlBarrier5DoneCount) >= pool_size) {
                 DeviceMemOps::barrier_ddr();
                 if constexpr (kEnableTrace) {
                     if (wait_begin != 0ull) {
@@ -4873,7 +4875,9 @@ struct DeviceIO {
                 return false;
             }
             ++wait_iters;
-            if (!(is_dedicated_helper && local_id >= kSplit32TxWorkers)) {
+            if (is_rx_helper) {
+                DeviceMemOps::backoff(64u);
+            } else {
                 backoff();
             }
         }

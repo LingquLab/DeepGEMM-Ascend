@@ -217,15 +217,6 @@ inline constexpr uint32_t kSplit32PackedCapPerSrc = static_cast<uint32_t>(DG_SPL
 static_assert(kSplit32PackedCapPerSrc > 0u && kSplit32PackedCapPerSrc <= 0x7fffu,
               "DG_SPLIT32_PACKED_CAP_PER_SRC must fit in 15-bit Ready base_row");
 
-//   DG_SPLIT32_PEER_FIXED_SQ:
-//     0 = rotate (peer, e_local) across SQs by e_local (default; paired with zero-atomic Warp-0 hist
-//         when PACKED_INBOX=1 so skewed multi-expert peers still spread across SQs)
-//     1 = pin all e0..eL-1 of each peer to 1 SQ (retains exact 3:1 TX & RX balance via +r; zero 0xfe)
-#ifndef DG_SPLIT32_PEER_FIXED_SQ
-#define DG_SPLIT32_PEER_FIXED_SQ 0u
-#endif
-inline constexpr uint32_t kSplit32PeerFixedSq = static_cast<uint32_t>(DG_SPLIT32_PEER_FIXED_SQ);
-
 inline constexpr uint64_t kDispatchTileXRFastMagic = 0x4447465751453034ULL;     // "DGFWQE04"
 inline constexpr uint64_t kDispatchTileXRCompactMagic = 0x4447465751453035ULL;  // "DGFWQE05" (128 B compact QP)
 inline constexpr uint32_t kSimtWarpSize = 32u;
@@ -414,25 +405,8 @@ DG_DISPATCH_SIMT_CALLEE constexpr Split32RouteTarget split32_route_target(
     const bool is_8p_group = intra_cab && (slot < 8u);
     const uint32_t gmask = is_8p_group ? 7u : 15u;
     const uint32_t local_s = is_8p_group ? slot : (intra_cab ? (slot - 8u) : (slot & 15u));
-    const uint8_t ph = static_cast<uint8_t>(peer_send_phase(mode, r, p));
-    if constexpr (kSplit32PeerFixedSq != 0u) {
-        const uint32_t y = (local_s + r) & gmask;
-        if ((y & 3u) == 0u) {
-            const uint32_t q2 = ((y >> 2u) + r) & 3u;
-            const uint32_t w = intra_cab ? (4u + q2) : q2;
-            return Split32RouteTarget{static_cast<uint8_t>(w), 1u, ph, 0u};
-        }
-        const uint32_t idx6 = (y >> 2u) * 3u + ((y & 3u) - 1u);
-        // Complement Phase 0 (1p on w0..7, 2p on w8..15) with Phase 1 (1..2p on w0..7, 0..1p on w8..15):
-        //   - inter-6p: exact 3p/SQ (1+2 on w4..7, 2+1 on w12..15)
-        //   - intra-6p: w0..3 get exact 2p (1+1 -> 4p total with inter-2p), w8..9 get 3p (4p with FM), w10..11 get 2p
-        const uint32_t q6 = (idx6 + (ph == 0u ? 4u : 0u)) & 7u;
-        const uint32_t w = intra_cab
-            ? ((q6 < 4u) ? q6 : (4u + q6))
-            : ((q6 < 4u) ? (4u + q6) : (8u + q6));
-        return Split32RouteTarget{static_cast<uint8_t>(w), 0u, ph, 0u};
-    }
     const uint32_t y = (local_s + e_local + r) & gmask;
+    const uint8_t ph = static_cast<uint8_t>(peer_send_phase(mode, r, p));
     if ((y & 3u) == 0u) {
         const uint32_t rot2 = is_8p_group ? (e_local * 2u) : e_local;
         const uint32_t q2 = ((y >> 2u) + rot2 + r) & 3u;

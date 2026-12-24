@@ -222,6 +222,24 @@ inline constexpr uint32_t kUbS32RxEnd =
     ub_align(kUbS32RxSelfRoutesOff + kSplit32RxSelfUbCap * static_cast<uint32_t>(sizeof(UbRouteEntry)));
 static_assert(kUbS32RxEnd <= kUbMetaOff, "Split32 RX UB tables overlap kUbMetaOff");
 
+// Split32 helper chunk copy UB overlay (disjoint from kUbS32RxEnd and kUbStopResOff, fits inside kUbStage3End):
+//   - Split32ChunkMeta at kUbS32CopyMetaOff (~29.2 KiB)
+//   - Multi-stage copy buffer at kUbS32CopyBufOff (~30 KiB):
+//       COPY_ROWS=4  -> 3 stages x 24,576 B =  73,728 B
+//       COPY_ROWS=8  -> 3 stages x 42,240 B = 126,720 B
+//       COPY_ROWS=16 -> 2 stages x 84,480 B = 168,960 B (all fit inside 213.8 KiB kUbStage3End!)
+inline constexpr uint32_t kUbS32CopyMetaOff = ub_align(kUbS32RxEnd);
+inline constexpr uint32_t kUbS32CopyBufOff =
+    ub_align(kUbS32CopyMetaOff + static_cast<uint32_t>(sizeof(Split32ChunkMeta)));
+inline constexpr uint32_t kSplit32CopyStageBytes =
+    (kSplit32CopyRows <= kPullMaxCoalesceRows)
+        ? kUbMtePushStageBytes
+        : ub_align(kSplit32CopyRows * (kPullRowBudgetBytes + 160u));
+inline constexpr uint32_t kUbS32CopyBufEnd =
+    ub_align(kUbS32CopyBufOff + kSplit32CopyStages * kSplit32CopyStageBytes);
+static_assert(kUbS32CopyBufEnd <= kUbStage3End,
+              "Split32 helper copy UB buffer exceeds kUbStage3End");
+
 // Stage-1 topk_idx/topk_weights double buffer inside [kUbPullXOff .. kUbStage3End] (never concurrent with PayloadRing)
 inline constexpr uint32_t kUbS32TopkBufOff = kUbPullXOff;
 static_assert(kUbS32TopkBufOff + 2u * (kRouteTileBytes + kRouteWgtTileBytes) <= kUbStage3End,
@@ -831,14 +849,15 @@ void vf_stride_prefix(__ubuf__ uint32_t* tokens, uint32_t rows) {
 static_assert(kMtePushStages == kNumPullStages);
 inline constexpr uint32_t kTxDone = kNumPullStages;
 inline constexpr uint32_t kRxDone = kTxDone + 1u;
-struct PayloadRing {
+template <uint32_t kStages>
+struct PayloadRingN {
     uint32_t next = 0u;
     uint32_t live = 0u;
 
     __aicore__ inline uint32_t acquire() {
         const uint32_t i = next;
-        next = (i + 1u) % kNumPullStages;
-        if (live == kNumPullStages) {
+        next = (i + 1u) % kStages;
+        if (live == kStages) {
             wait<PIPE_MTE3, PIPE_MTE2>(PipeEvent<PIPE_MTE3, PIPE_MTE2>{0u}, i);
         } else {
             ++live;
@@ -864,6 +883,7 @@ struct PayloadRing {
         next = 0u;
     }
 };
+using PayloadRing = PayloadRingN<kNumPullStages>;
 
 __aicore__ inline void mte_push_peer_rows(
     PayloadRing& ring,
@@ -1010,12 +1030,17 @@ __aicore__ inline void mte_push_peer_rows(
     if (emit_done_event) notify<PIPE_MTE3, PIPE_S>(PipeEvent<PIPE_MTE3, PIPE_S>{kTxDone});
 }
 
-// True 3-stage asynchronous MTE2 || MTE3 UB pipeline copying valid routed rows into
+// True multi-stage asynchronous MTE2 || MTE3 UB pipeline copying valid routed rows into
 // X1[s, 0..valid-1, :] and SF1[s, 0..valid-1, :].
 // Local self-rank rows read local input_x/sf; all remote rows read local d_recv_inbox (pure WRITE/push).
-template <typename RowArrPtr>
+template <
+    uint32_t kMaxCoalesceRows = kPullMaxCoalesceRows,
+    uint32_t kBufOff = kUbPullXOff,
+    uint32_t kStageBytes = kUbMtePushStageBytes,
+    typename RingT,
+    typename RowArrPtr>
 __aicore__ inline uint32_t mte_copy_routed_block_payload(
-    PayloadRing& ring, uint32_t m, uint32_t groups,
+    RingT& ring, uint32_t m, uint32_t groups,
     __ubuf__ uint8_t* ub_base,
     const RunConfig& run,
     const DispatchPrivateLayout& layout,
@@ -1029,8 +1054,8 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
     const uint32_t H = run.shape.hidden;
     const uint32_t r = run.shape.rank;
     const uint32_t sf_bytes = static_cast<uint32_t>(sf1_row_bytes(H));
-    const uint32_t capacity = kUbMtePushStageBytes / (H + sf_bytes);
-    const uint32_t k_rows = capacity < kPullMaxCoalesceRows ? capacity : kPullMaxCoalesceRows;
+    const uint32_t capacity = kStageBytes / (H + sf_bytes);
+    const uint32_t k_rows = capacity < kMaxCoalesceRows ? capacity : kMaxCoalesceRows;
 
     const uint64_t x1_slot_base = run.workspace_base + run.regions.x1.offset + x1_byte_offset(slot, dst_row, 0u, H);
     const uint64_t sf1_slot_base =
@@ -1086,7 +1111,7 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
             --groups;
             const uint32_t pack_len = (valid - m < k_rows) ? (valid - m) : k_rows;
             const uint32_t in_st = ring.acquire();
-            auto* ub_st = ub_base + kUbPullXOff + in_st * kUbMtePushStageBytes;
+            auto* ub_st = ub_base + kBufOff + in_st * kStageBytes;
 
             uint32_t off = 0u;
             while (off < pack_len) {
@@ -1147,7 +1172,7 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
         --groups;
         const uint32_t pack_len = (valid - m < eff_k_rows) ? (valid - m) : eff_k_rows;
         const uint32_t in_st = ring.acquire();
-        auto* ub_x = ub_base + kUbPullXOff + in_st * kUbMtePushStageBytes;
+        auto* ub_x = ub_base + kBufOff + in_st * kStageBytes;
         auto* ub_sf = ub_x + k_rows * H;
 
         uint32_t off = 0u;

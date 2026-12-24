@@ -674,14 +674,14 @@ void vf_split32_emit_block_plan(
         asc_stcg(block_desc_gm + 3u, e_local);
         asc_stcg(block_desc_gm + 4u, first);
         asc_stcg(block_desc_gm + 5u, valid);
-        if (job != nullptr) {
-            asc_stcg(&job->epoch, epoch);
-            asc_stcg(&job->b, b);
-            asc_stcg(&job->slot, slot);
-            asc_stcg(&job->gen, gen);
-            asc_stcg(&job->valid, valid);
-            asc_stcg(&job->owner_id, owner_id);
-        }
+    }
+    if (job != nullptr && m < kSplit32ChunksPerBlock) {
+        auto* cm = job->chunks + m;
+        asc_stcg(&cm->b, b);
+        asc_stcg(&cm->slot, slot);
+        asc_stcg(&cm->gen, gen);
+        asc_stcg(&cm->valid, valid);
+        asc_stcg(&cm->owner_id, owner_id);
     }
 
     if (m < valid) {
@@ -730,9 +730,12 @@ void vf_split32_emit_block_plan(
             ub_row_seq[m] = flat_row;
             ub_src_end[m] = (lo + 1u < nseg) ? segments[lo + 1u].dst_row : valid;
             if (job != nullptr && (kSplit32RxMode == 1u || kSplit32RxMode == 2u || m >= kSplit32ChunkRows)) {
-                asc_stcg(job->row_src + m, copy_src);
-                asc_stcg(job->row_token + m, token);
-                asc_stcg(job->row_seq + m, flat_row);
+                const uint32_t c_id = m / kSplit32ChunkRows;
+                const uint32_t c_off = m - c_id * kSplit32ChunkRows;
+                auto* cm = job->chunks + c_id;
+                asc_stcg(cm->row_src + c_off, copy_src);
+                asc_stcg(cm->row_token + c_off, token);
+                asc_stcg(cm->row_seq + c_off, flat_row);
             }
         }
     }
@@ -789,6 +792,27 @@ void vf_split32_emit_block_plan(
             asc_threadfence();
         }
     }
+}
+
+// 1-warp SIMT local-abort poll: replaces 1 + kNumPools (6) serial scalar asc_load_dev reads
+// (~1.4 us) with 1 parallel asc_ldcg + asc_ballot (~0.35 us) on the DEnd critical path.
+template <int = 0>
+__simt_vf__ __aicore__ __launch_bounds__(kSimtWarpSize)
+void vf_poll_local_abort(
+    __gm__ uint32_t* local_stop_ptr,
+    __gm__ uint32_t* abort_slots_ptr,
+    uint32_t epoch, __ubuf__ uint32_t* out_hit
+) {
+    constexpr uint32_t kSigWords = static_cast<uint32_t>(kSignalStrideBytes / sizeof(uint32_t));
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    bool hit = false;
+    if (lane == 0u) {
+        if (asc_ldcg(local_stop_ptr) == epoch) hit = true;
+    } else if (lane <= kNumPools) {
+        if (asc_ldcg(abort_slots_ptr + (lane - 1u) * kSigWords) == epoch) hit = true;
+    }
+    const uint32_t mask = asc_ballot(hit);
+    if (lane == 0u) out_hit[0] = mask;
 }
 
 // 1-warp SIMT abort poll: replaces 1 + kNumPools + R (70) serial scalar asc_load_dev reads
@@ -1825,6 +1849,7 @@ struct DeviceIO {
     uint32_t segment_off = kArrivalSegmentsOff, reserved_b = kNone, issued_prefix = 0u;
     uint32_t early_b = kNone, early_begin = 0u, early_end = 0u;
     PayloadRing payload;
+    PayloadRingN<kSplit32CopyStages> split32_payload;
     uint32_t rx_slot = 0u, rx_valid = 0u, rx_row = 0u, rx_inline_blocks = 0u;
     bool rx_advanced = false;
     uint32_t task_count = 0u, task_cursor = 0u, next_ring_slot = 0u;
@@ -1978,12 +2003,14 @@ struct DeviceIO {
     }
 
     __aicore__ bool local_abort_active() const {
-        const uint32_t ep = run.epoch;
-        if (DeviceMemOps::load32(signal_ptr(run.workspace_base, run.regions.local_stop, 0u)) == ep) return true;
-        for (uint32_t p = 0u; p < kNumPools; ++p) {
-            if (DeviceMemOps::load32(signal_ptr(run.workspace_base, run.regions.abort_slots, p)) == ep) return true;
-        }
-        return false;
+        auto* out = ub_at<uint32_t>(kUbStopResOff);
+        asc_vf_call<vf_poll_local_abort<>>(
+            dim3(kSimtWarpSize, 1, 1),
+            signal_ptr(run.workspace_base, run.regions.local_stop, 0u),
+            signal_ptr(run.workspace_base, run.regions.abort_slots, 0u),
+            run.epoch, out);
+        pipe_fence<PIPE_V, PIPE_S>(5u);
+        return out[0] != 0u;
     }
 
     __aicore__ uint32_t transport_error() const {
@@ -3395,6 +3422,7 @@ struct DeviceIO {
     __aicore__ void close_payload() {
         if (rx_valid && rx_row == rx_valid) wait<PIPE_MTE3, PIPE_S>(PipeEvent<PIPE_MTE3, PIPE_S>{kRxDone});
         payload.close();
+        split32_payload.close();
     }
 
     __aicore__ void emit_shared_block_plan_ub(
@@ -4499,34 +4527,26 @@ struct DeviceIO {
             run.workspace_base, run.regions.d_send_staging, l.split32_job_ring_off) + job_idx;
 
         const uint32_t begin = chunk_idx * kSplit32ChunkRows;
-        constexpr uint32_t kSliceBytes = kSplit32ChunkRows * static_cast<uint32_t>(sizeof(uint32_t));
-        static_assert(64u + 3u * kSliceBytes <= kUbRowSrcOff - kUbMetaOff,
-                      "Split32 chunk metadata slice exceeds UB meta staging area");
-        auto* ub_hdr = ub_at<uint32_t>(kUbMetaOff);
-        auto* ub_src = ub_at<uint32_t>(kUbMetaOff + 64u);
-        auto* ub_tok = ub_at<uint32_t>(kUbMetaOff + 64u + kSliceBytes);
-        auto* ub_seq = ub_at<uint32_t>(kUbMetaOff + 64u + 2u * kSliceBytes);
-        copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_hdr),
-                      reinterpret_cast<__gm__ uint8_t*>(job), 1u, 64u, 64u);
-        copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_src),
-                      reinterpret_cast<__gm__ uint8_t*>(job->row_src + begin), 1u, kSliceBytes, kSliceBytes);
-        copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_tok),
-                      reinterpret_cast<__gm__ uint8_t*>(job->row_token + begin), 1u, kSliceBytes, kSliceBytes);
-        copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_seq),
-                      reinterpret_cast<__gm__ uint8_t*>(job->row_seq + begin), 1u, kSliceBytes, kSliceBytes);
+        auto* ub_cm = ub_at<Split32ChunkMeta>(kUbS32CopyMetaOff);
+        copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_cm),
+                      reinterpret_cast<__gm__ uint8_t*>(job->chunks + chunk_idx),
+                      1u, static_cast<uint32_t>(sizeof(Split32ChunkMeta)),
+                      static_cast<uint32_t>(sizeof(Split32ChunkMeta)));
         pipe_fence<PIPE_MTE2, PIPE_S>(5u);
 
         const uint64_t t_help = trace.now();
-        const uint32_t b = ub_hdr[1];
-        const uint32_t s = ub_hdr[2];
-        const uint32_t g = ub_hdr[3];
-        const uint32_t valid = ub_hdr[4];
-        const uint32_t owner_id = ub_hdr[5];
+        const uint32_t b = ub_cm->b;
+        const uint32_t s = ub_cm->slot;
+        const uint32_t g = ub_cm->gen;
+        const uint32_t valid = ub_cm->valid;
+        const uint32_t owner_id = ub_cm->owner_id;
         const uint32_t rem = (valid > begin) ? (valid - begin) : 0u;
         const uint32_t rows = (rem < kSplit32ChunkRows) ? rem : kSplit32ChunkRows;
         if (rows > 0u) {
-            mte_copy_routed_block_payload(payload, 0u, rows, ub_base, run, l,
-                s, rows, ub_src, ub_tok, ub_seq, nullptr, begin, /*flat_inbox_seq=*/true);
+            mte_copy_routed_block_payload<kSplit32CopyRows, kUbS32CopyBufOff, kSplit32CopyStageBytes>(
+                split32_payload, 0u, rows, ub_base, run, l,
+                s, rows, ub_cm->row_src, ub_cm->row_token, ub_cm->row_seq, nullptr, begin,
+                /*flat_inbox_seq=*/true);
             pipe_fence<PIPE_MTE3, PIPE_S>(5u);
         }
         DeviceMemOps::barrier_ddr();
@@ -5282,7 +5302,8 @@ struct DeviceIO {
         };
 
         auto run_phase0_wave = [&](uint32_t ee, bool force_flush, bool defer_wave = false) __aicore__ -> bool {
-            const uint32_t order[2] = {sq_first, sq_second};
+            const bool swap_e0 = (kSplit32E0ClosFirst != 0u) && (ee == 1u) && (local_id >= 8u) && (sq_count > 1u);
+            const uint32_t order[2] = {swap_e0 ? sq_second : sq_first, swap_e0 ? sq_first : sq_second};
             for (uint32_t k = 0u; k < sq_count; ++k) {
                 const uint32_t sq = order[k];
                 const uint32_t eb = next_e[sq];
@@ -5379,7 +5400,6 @@ struct DeviceIO {
         }
 
         if (!split32_pool_barrier_5(l, trace, /*is_dedicated_helper=*/true, tx_helper_id, tx_my_seq)) return false;
-        close_payload();
 
         if (local_id == 0u) {
             const uint64_t t_end = trace.now();
@@ -5389,6 +5409,7 @@ struct DeviceIO {
                 trace.end(TraceEvent::kDEndPublish, t_end, total_blocks, run.epoch, 0u, kTraceSideLifecycle);
             }
         }
+        close_payload();
         return true;
 #endif
     }
@@ -5800,11 +5821,13 @@ struct DeviceIO {
         }
 
         // Wait for all offloaded Split32 blocks to drain, then rendezvous.
+        uint32_t pend_iters = 1u;
         while (load_ctrl(l, kCtrlCopyBlocksPending) != 0u) {
             if constexpr (kSplit32RxMode == 1u) {
                 if (poll_global_work_split32(l, trace)) continue;
             }
-            if (stopped()) return false;
+            if ((pend_iters & 255u) == 0u && stopped()) return false;
+            ++pend_iters;
             backoff();
         }
         if (!split32_pool_barrier_5(l, trace)) return false;

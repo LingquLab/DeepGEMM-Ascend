@@ -177,6 +177,27 @@ inline constexpr uint32_t kSplit32RxOnlyBlocks = static_cast<uint32_t>(DG_SPLIT3
 #define DG_SPLIT32_CHUNK_ROWS 32u
 #endif
 
+//   DG_SPLIT32_COPY_ROWS:
+//     Max coalesced rows per UB stage in Split32 helper chunk copy (4, 8, or 16).
+//     4  = 3-stage 4-row pipeline (~24 KiB/stage)
+//     8  = 3-stage 8-row pipeline (~42 KiB/stage, 126.7 KiB total, 2x larger bursts)
+//     16 = 2-stage ping-pong 16-row pipeline (~84.5 KiB/stage, 169 KiB total, 4x fewer bursts)
+#ifndef DG_SPLIT32_COPY_ROWS
+#define DG_SPLIT32_COPY_ROWS 4u
+#endif
+inline constexpr uint32_t kSplit32CopyRows = static_cast<uint32_t>(DG_SPLIT32_COPY_ROWS);
+static_assert(kSplit32CopyRows == 4u || kSplit32CopyRows == 8u || kSplit32CopyRows == 16u,
+              "DG_SPLIT32_COPY_ROWS must be 4, 8, or 16");
+inline constexpr uint32_t kSplit32CopyStages = (kSplit32CopyRows >= 16u) ? 2u : 3u;
+
+//   DG_SPLIT32_E0_CLOS_FIRST:
+//     0 = FM+6p workers (w8..14) ring sq1 (FullMesh) before sq0 (6p CLOS) on all waves (default)
+//     1 = on Wave 0 (e0 only), w8..14 ring sq0 (6p CLOS) before sq1 (FullMesh) to remove e0 CLOS launch stagger
+#ifndef DG_SPLIT32_E0_CLOS_FIRST
+#define DG_SPLIT32_E0_CLOS_FIRST 0u
+#endif
+inline constexpr uint32_t kSplit32E0ClosFirst = static_cast<uint32_t>(DG_SPLIT32_E0_CLOS_FIRST);
+
 inline constexpr uint64_t kDispatchTileXRFastMagic = 0x4447465751453034ULL;     // "DGFWQE04"
 inline constexpr uint64_t kDispatchTileXRCompactMagic = 0x4447465751453035ULL;  // "DGFWQE05" (128 B compact QP)
 inline constexpr uint32_t kSimtWarpSize = 32u;
@@ -876,24 +897,28 @@ inline constexpr uint32_t kSplit32HelperRingDepth = 128u;
 inline constexpr uint32_t kSplit32GlobalWorkRingCap = kSplit32PoolSize * kSplit32HelperRingDepth;  // 4096
 inline constexpr uint64_t kSplit32DummyTicketPayload = ~uint64_t{0};
 
-struct alignas(64) Split32BlockJob {
-    // Cache line 0: immutable block header (written ONCE by m==0, shared by all 7 helpers!)
-    uint32_t epoch;
+struct alignas(32) Split32ChunkMeta {
     uint32_t b;
     uint32_t slot;
     uint32_t gen;
     uint32_t valid;
     uint32_t owner_id;
-    uint32_t pad0[10];
-    // Cache line 1: atomic remaining chunk counter (disjoint cache line from header)
-    uint32_t rem_chunks;
-    uint32_t pad1[15];
-    // Contiguous row arrays: helper DMAs ONLY its 16-row slice (3 x 64 B = 192 B!)
-    uint32_t row_src[kBlockM];
-    uint32_t row_token[kBlockM];
-    uint32_t row_seq[kBlockM];
+    uint32_t pad[3];
+    uint32_t row_src[kSplit32ChunkRows];
+    uint32_t row_token[kSplit32ChunkRows];
+    uint32_t row_seq[kSplit32ChunkRows];
 };
-static_assert(sizeof(Split32BlockJob) == 1664u);
+static_assert(sizeof(Split32ChunkMeta) == 32u + 3u * kSplit32ChunkRows * sizeof(uint32_t));
+static_assert((sizeof(Split32ChunkMeta) % kMteAlignBytes) == 0u);
+
+struct alignas(64) Split32BlockJob {
+    // Cache line 0: atomic remaining chunk counter (isolated on its own 64 B cache line)
+    uint32_t rem_chunks;
+    uint32_t pad0[15];
+    // Per-chunk contiguous header + [row_src, row_token, row_seq]: 1 single MTE2 DMA!
+    Split32ChunkMeta chunks[kSplit32ChunksPerBlock];
+};
+static_assert((sizeof(Split32BlockJob) % 64u) == 0u);
 
 struct alignas(64) Split32TicketSlot {
     uint64_t stamp;    // (epoch << 32) | my_seq

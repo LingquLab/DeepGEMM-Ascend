@@ -307,8 +307,10 @@ struct IO {
     uint32_t mask_reads = 0, map_reads = 0, meta_batches = 0, meta_begin = 0, meta_count = 0;
     bool meta_active = false;
     c::TokenPlan cache[c::kPlanCapacity]{};
+    c::SentinelItem sentinel_items[c::kSentinelPendingWindow]{};
     uint32_t plan_fences = 0;
     c::TokenPlan* plan_cache() { return cache; }
+    c::SentinelItem* sentinel_cache() { return sentinel_items; }
     void fence_plans() { REQUIRE(!plan_fences); ++plan_fences; }
     void prepare_token_meta(uint32_t begin, uint32_t count) {
         REQUIRE(!meta_active && count && begin + count <= run.shape.num_tokens);
@@ -2685,14 +2687,46 @@ static void test_stage15b_sentinel_reduce() {
             world.finish();
             world.verify();
             for (const auto& r : world.ranks) {
-                uint32_t s_out = 0u, r_out = 0u;
-                for (uint32_t w = 1u; w < 8u; ++w) s_out += r->adapters[w]->outputs;
+                uint32_t s_out = 0u, r_out = 0u, s_probes = 0u;
+                for (uint32_t w = 1u; w < 8u; ++w) {
+                    s_out += r->adapters[w]->outputs;
+                    s_probes += r->adapters[w]->sentinel_coarse_probes;
+                }
                 for (uint32_t w = 8u; w < 32u; ++w) r_out += r->adapters[w]->outputs;
-                if (r->run.shape.num_tokens > 0u)
+                if (r->run.shape.num_tokens > 0u) {
                     REQUIRE(s_out > 0u && r_out > 0u && s_out + r_out == r->run.shape.num_tokens);
-                else
+                    // Stage 15Q: S1..S7 start speculatively on prefix [0, s_total) with 0 coarse probes
+                    // when all prefix tokens have already landed by C_data_done.
+                    REQUIRE(s_probes == 0u);
+                } else {
                     REQUIRE(s_out == 0u && r_out == 0u);
+                }
             }
+        }
+        // Stage 15Q speculative-miss fallback on S1..S7: hold rank 1's send so rank 0's
+        // S1..S7 hit a speculative miss on a not-yet-landed prefix token, drop out of
+        // speculative mode cleanly without leaking prefetch stages, then retry to exact Y.
+        {
+            World world(2, 320, 6, 1, 16, 32, false, false, 1024);
+            world.hold_gdone = 1u;
+            for (auto& r : world.ranks) {
+                *signal_ptr(r->run.workspace_base, r->run.regions.w_end) = r->run.epoch;
+                for (auto& a : r->adapters) {
+                    a->enable_simt_batch = true;
+                    a->enable_sentinel = true;
+                    a->aggregate_stop = true;
+                    a->queue_capacity = 512u;
+                }
+            }
+            // Rank 0 finishes its own sends while rank 1 is still held -> rank 0's S1..S7
+            // enter speculative streaming on [0, s_total), hit sentinel misses, and fall back.
+            for (uint32_t step = 0u; step < 80u; ++step) world.progress();
+            uint32_t s_misses = 0u;
+            for (uint32_t w = 1u; w < 8u; ++w) s_misses += world.ranks[0]->adapters[w]->sentinel_misses;
+            REQUIRE(s_misses > 0u);
+            world.hold_gdone = kNone;
+            world.finish();
+            world.verify();
         }
         World world(2, 16, 4, 1, 8, 8, false, false, 1024);
         for (auto& r : world.ranks)

@@ -544,7 +544,9 @@ struct Full5CombineIO {
     uint32_t fault = 0u;
     struct IdleMte { bool idle() const { return true; } } mte;
     comb::TokenPlan cache[comb::kPlanCapacity]{};
+    comb::SentinelItem sentinel_items[comb::kSentinelPendingWindow]{};
     comb::TokenPlan* plan_cache() { return cache; }
+    comb::SentinelItem* sentinel_cache() { return sentinel_items; }
     void fence_plans() { HostAtomicMemOps::barrier_ddr(); }
     void prepare_token_meta(uint32_t begin, uint32_t) { meta_begin = begin; }
     uint32_t expect_cached(uint32_t i) { return expect(meta_begin + i); }

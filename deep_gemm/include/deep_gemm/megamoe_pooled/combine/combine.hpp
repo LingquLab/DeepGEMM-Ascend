@@ -616,6 +616,9 @@ struct DeviceIO {
     __aicore__ __ubuf__ TokenPlan* plan_cache() const {
         return reinterpret_cast<__ubuf__ TokenPlan*>(uintptr_t{kPlanCacheOffset});
     }
+    __aicore__ __ubuf__ SentinelItem* sentinel_cache() const {
+        return reinterpret_cast<__ubuf__ SentinelItem*>(uintptr_t{kPlanCacheOffset});
+    }
     __aicore__ void fence_plans() const { asc_sync_data_barrier(DSB_UB); }
     __aicore__ void prepare_token_meta(uint32_t begin, uint32_t count) {
         wait_rows_batch();

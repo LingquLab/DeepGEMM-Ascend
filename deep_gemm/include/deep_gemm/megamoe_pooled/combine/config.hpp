@@ -64,6 +64,20 @@ inline constexpr uint32_t kPlanCacheOffset = kRowCacheOffset;
 inline constexpr uint32_t kPlanCapacity = (kScratchBytes - kPlanCacheOffset) / sizeof(TokenPlan);
 static_assert(kPlanCacheOffset % alignof(TokenPlan) == 0u && kPlanCapacity >= 32u);
 
+// Stage 15Q: UB-resident sentinel pending item reusing [kPlanCacheOffset, kScratchBytes)
+// (3,968 B available; 64 x 32 B = 2,048 B -> eliminates GM stack spills during
+// fill_sentinel_pending_batch / probe_token_coarse / run_sentinel_batch).
+struct SentinelItem {
+    uint32_t token;
+    uint32_t ids[6];
+    uint16_t count;
+    uint8_t probed;
+    uint8_t pad;
+};
+static_assert(sizeof(SentinelItem) == 32u);
+static_assert(kPlanCacheOffset % alignof(SentinelItem) == 0u);
+static_assert(kPlanCacheOffset + kSentinelPendingWindow * sizeof(SentinelItem) <= kScratchBytes);
+
 struct CachedPeer {
     uint64_t header[6];  // header[0..4]: TileXR WRITE SQE; header[5]: validated remote ctrl_base
     uint64_t return_base;

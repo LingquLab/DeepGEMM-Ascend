@@ -483,11 +483,9 @@ struct DeviceIO {
 
         auto* hdr = simt_header();
         const uint64_t ret_bank_off = return_bank_offset(run.shape, run.epoch);
-        uint64_t ret_bank_bytes = 0u;
-        compute_return_bank_bytes(run.shape, ret_bank_bytes);
+        const uint64_t ret_bank_bytes = run.regions.return_buf.bytes >> 1u;
         const uint64_t sh_bank_off = shared_out_bank_offset(run.shape, run.epoch);
-        uint64_t sh_bank_bytes = 0u;
-        compute_shared_out_bank_bytes(run.shape, sh_bank_bytes);
+        const uint64_t sh_bank_bytes = run.regions.shared_out.bytes >> 1u;
         hdr->z_base = run.workspace_base + run.regions.z.offset;
         hdr->z_bytes = run.regions.z.bytes;
         hdr->self_return_base = run.workspace_base + run.regions.return_buf.offset + ret_bank_off;

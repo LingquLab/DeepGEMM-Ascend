@@ -53,12 +53,11 @@ __aicore__ constexpr bool compute_return_row_stride_bytes(uint32_t hidden, uint6
 }
 
 __aicore__ constexpr uint64_t return_row_stride_bytes(uint32_t hidden) {
-    uint64_t out = 0u;
-    return compute_return_row_stride_bytes(hidden, out) ? out : 0u;
+    return (uint64_t{hidden} * 2u + (kCombineReturnRowAlignBytes - 1u)) & ~(kCombineReturnRowAlignBytes - 1u);
 }
 
 __aicore__ constexpr uint64_t return_row_stride_elems(uint32_t hidden) {
-    return return_row_stride_bytes(hidden) / 2u;
+    return return_row_stride_bytes(hidden) >> 1u;
 }
 
 __aicore__ constexpr bool compute_return_bank_bytes(const ShapeConfig& cfg, uint64_t& out) {
@@ -79,17 +78,16 @@ __aicore__ constexpr bool compute_shared_out_bank_bytes(const ShapeConfig& cfg, 
 }
 
 __aicore__ constexpr uint64_t return_bank_offset(const ShapeConfig& cfg, uint32_t epoch, bool inactive = false) {
-    uint64_t bank_bytes = 0u;
-    if (!compute_return_bank_bytes(cfg, bank_bytes)) return 0u;
     const uint32_t bank = (epoch & 1u) ^ (inactive ? 1u : 0u);
-    return bank ? bank_bytes : 0u;
+    if (!bank) return 0u;
+    return uint64_t{cfg.num_topk} * cfg.num_max_tokens_per_rank * return_row_stride_bytes(cfg.hidden);
 }
 
 __aicore__ constexpr uint64_t shared_out_bank_offset(const ShapeConfig& cfg, uint32_t epoch, bool inactive = false) {
-    uint64_t bank_bytes = 0u;
-    if (!compute_shared_out_bank_bytes(cfg, bank_bytes)) return 0u;
+    if (cfg.num_shared_experts == 0u) return 0u;
     const uint32_t bank = (epoch & 1u) ^ (inactive ? 1u : 0u);
-    return bank ? bank_bytes : 0u;
+    if (!bank) return 0u;
+    return uint64_t{cfg.num_max_tokens_per_rank} * return_row_stride_bytes(cfg.hidden);
 }
 
 // -----------------------------------------------------------------------------

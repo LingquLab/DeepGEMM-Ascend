@@ -1,0 +1,146 @@
+{
+  "experiment": "full5_ep64_cross_chassis_32x2_stage15g_ab",
+  "date": "2026-12-24",
+  "topology": "8 nodes x 8 ranks = 64 ranks (cross-chassis 32+32, 4+4 SuperPod, 0 foreign NPU procs)",
+  "workload": {
+    "tokens": 1024,
+    "local_experts": 6,
+    "total_experts": 384,
+    "topk": 6,
+    "hidden": 5120,
+    "intermediate": 2304,
+    "cores": "32G+16W+16D+16S+16C (Pool W auto-assists C to 32C)",
+    "intra_node": "auto",
+    "qp_ports": "auto (six_port_qps=26, two_port_qps=6, d_split=12:4, c_split=6:2)",
+    "route": "balanced",
+    "cold_l2": 1,
+    "cold_l2_rounds": {"warmup": 10, "iterations": 30, "measured": 20, "verify": 1},
+    "profile_rounds": {"warmup": 3, "iterations": 13, "measured": 10, "profile": 1}
+  },
+  "commits": {
+    "baseline": {
+      "branch": "origin/codex/megamoe-pooled-dev",
+      "sha": "d9c4b12904f3338784b180aba6648fc87d759091",
+      "short": "d9c4b12"
+    },
+    "stage15e_reference": {
+      "branch": "origin/combine-merge",
+      "sha": "a4e40881c5b4298d04d9763d4118c40cb7d7f049",
+      "short": "a4e4088"
+    },
+    "candidate_stage15g": {
+      "branch": "origin/combine-merge",
+      "sha": "c4b212124968a817cac0e058de547d654dfdf4cb",
+      "short": "c4b2121",
+      "sync_combine_branch_short": "f31ef14"
+    }
+  },
+  "shared_1": {
+    "F": 1,
+    "B": 76,
+    "accuracy": {
+      "dev_d9c4b12": {"epoch1": "PASS", "epoch2": "PASS", "checked_elems_per_epoch": 335544320, "global_max_rel": 0.003891},
+      "cm_c4b2121": {"epoch1": "PASS", "epoch2": "PASS", "checked_elems_per_epoch": 335544320, "global_max_rel": 0.003891}
+    },
+    "workspace_mib": {"dev_d9c4b12": 1474.1, "cm_c4b2121": 1544.1, "delta_mib": 70.0},
+    "cold_l2_20r_us": {
+      "dev_d9c4b12": {"slowest_mean": 1006.52, "slowest_p50": 1007.46, "iters_median": 1007.08, "min": 993.59, "p95": 1014.44, "max": 1014.44, "all_ranks_mean": 1000.36},
+      "cm_c4b2121": {"slowest_mean": 996.06, "slowest_p50": 996.29, "iters_median": 996.10, "min": 989.31, "p95": 1002.68, "max": 1002.68, "all_ranks_mean": 971.89},
+      "delta_15g_vs_dev": {"slowest_mean": -10.46, "slowest_p50": -11.17, "all_ranks_mean": -28.47},
+      "delta_15g_vs_15e": {"slowest_mean": -18.46, "slowest_p50": -18.85, "all_ranks_mean": -19.56}
+    },
+    "profile_10r_us": {
+      "dev_d9c4b12": {
+        "bench": {"slowest_mean": 1014.54, "slowest_p50": 1012.33, "slowest_p95": 1035.50, "all_ranks_mean": 1006.76},
+        "epoch13_cluster": {
+          "slowest_rank": 4, "slowest_us": 1033.37, "fastest_rank": 55, "fastest_us": 1021.97, "mean_us": 1025.101, "skew_us": 11.40,
+          "overlap_g_and_cred_ranks": [], "min_cred_minus_gend_us": 30.881, "max_cred_minus_gend_us": 85.148,
+          "means": {
+            "d_end_us": 284.336, "w_end_us": 600.794, "g_end_us": 922.391, "s_end_us": 828.832,
+            "g_busy_mean_us": 686.647, "g_gmm1_mean_us": 376.551, "g_gmm2_mean_us": 204.150, "g_shared_mean_us": 105.947,
+            "c_first_send_us": 133.241, "c_data_done_us": 945.090, "c_notify_done_us": 966.270,
+            "c_first_reduce_us": 981.424, "c_reduce_done_us": 1018.912, "c_end_us": 1025.101, "c_red_dur_us": 37.488
+          }
+        },
+        "rank0_per_tile_us": {
+          "spans": {"g_tile_min_ts": 17.067, "g_end": 950.016, "w_end": 602.522, "c_send": [130.569, 969.180], "c_reduce": [980.897, 1018.764], "c_reduce_workers": 31},
+          "GMM1": {"all": {"n": 432, "min": 26.757, "p50": 27.248, "mean": 27.939, "p95": 31.476}, "overlap_c_reduce": {"n": 0}, "post_w_end": {"n": 157, "p50": 26.984, "mean": 27.209, "p95": 28.408}},
+          "GMM2": {"all": {"n": 480, "min": 13.048, "p50": 13.242, "mean": 13.586, "p95": 14.986}, "overlap_c_reduce": {"n": 0}, "post_w_end": {"n": 240, "p50": 13.213, "mean": 13.360, "p95": 14.083}, "bucket_800_1200": {"n": 120, "p50": 13.196, "mean": 13.336, "p95": 14.083}},
+          "SharedGMM2": {"all": {"n": 80, "min": 13.067, "p50": 13.287, "mean": 14.248}, "overlap_c_reduce": {"n": 0}, "bucket_800_1200": {"n": 60, "p50": 13.210, "mean": 13.350, "p95": 14.117}}
+        }
+      },
+      "cm_c4b2121": {
+        "bench": {"slowest_mean": 1036.74, "slowest_p50": 1036.38, "slowest_p95": 1043.69, "all_ranks_mean": 1007.79},
+        "epoch13_cluster": {
+          "slowest_rank": 32, "slowest_us": 1039.79, "fastest_rank": 7, "fastest_us": 994.08, "mean_us": 1016.510, "skew_us": 45.71,
+          "overlap_g_and_cred_ranks": [], "min_cred_minus_gend_us": 15.647, "max_cred_minus_gend_us": 21.489,
+          "means": {
+            "d_end_us": 313.663, "w_end_us": 609.243, "g_end_us": 940.189, "s_end_us": 836.897,
+            "g_busy_mean_us": 689.445, "g_gmm1_mean_us": 379.188, "g_gmm2_mean_us": 204.102, "g_shared_mean_us": 106.155,
+            "c_first_send_us": 284.679, "c_data_done_us": 964.049, "c_notify_done_us": 964.826,
+            "c_first_reduce_us": 957.290, "c_reduce_done_us": 1009.872, "c_end_us": 1016.510, "c_red_dur_us": 52.582
+          }
+        },
+        "rank0_per_tile_us": {
+          "spans": {"g_tile_min_ts": 56.591, "g_end": 942.389, "w_end": 600.864, "c_send": [170.778, 960.476], "c_reduce": [958.673, 1008.061], "c_reduce_workers": 24},
+          "GMM1": {"all": {"n": 432, "min": 26.762, "p50": 27.288, "mean": 27.707, "p95": 30.187}, "overlap_c_reduce": {"n": 0}, "post_w_end": {"n": 148, "p50": 27.073, "mean": 27.386, "p95": 29.223}},
+          "GMM2": {"all": {"n": 480, "min": 13.068, "p50": 13.300, "mean": 13.702, "p95": 15.651}, "overlap_c_reduce": {"n": 0}, "post_w_end": {"n": 240, "p50": 13.200, "mean": 13.419, "p95": 14.421}, "bucket_800_1200": {"n": 122, "p50": 13.189, "mean": 13.416, "p95": 14.446}},
+          "SharedGMM2": {"all": {"n": 80, "min": 13.069, "p50": 13.250, "mean": 14.131}, "overlap_c_reduce": {"n": 0}, "bucket_800_1200": {"n": 60, "p50": 13.186, "mean": 13.318, "p95": 13.695}}
+        }
+      }
+    }
+  },
+  "shared_0": {
+    "F": 0,
+    "B": 68,
+    "accuracy": {
+      "dev_d9c4b12": {"epoch1": "PASS", "epoch2": "PASS", "checked_elems_per_epoch": 335544320, "global_max_rel": 0.003891},
+      "cm_c4b2121": {"epoch1": "PASS", "epoch2": "PASS", "checked_elems_per_epoch": 335544320, "global_max_rel": 0.003891}
+    },
+    "workspace_mib": {"dev_d9c4b12": 1437.6, "cm_c4b2121": 1497.6, "delta_mib": 60.0},
+    "cold_l2_20r_us": {
+      "dev_d9c4b12": {"slowest_mean": 942.73, "slowest_p50": 943.79, "iters_median": 942.91, "min": 932.67, "p95": 952.15, "max": 952.15, "all_ranks_mean": 937.49},
+      "cm_c4b2121": {"slowest_mean": 920.44, "slowest_p50": 920.08, "iters_median": 919.75, "min": 915.46, "p95": 926.15, "max": 926.15, "all_ranks_mean": 904.42},
+      "delta_15g_vs_dev": {"slowest_mean": -22.29, "slowest_p50": -23.71, "all_ranks_mean": -33.07},
+      "delta_15g_vs_15e": {"slowest_mean": -15.56, "slowest_p50": -15.79, "all_ranks_mean": -13.93}
+    },
+    "profile_10r_us": {
+      "dev_d9c4b12": {
+        "bench": {"slowest_mean": 948.11, "slowest_p50": 947.81, "slowest_p95": 961.50, "all_ranks_mean": 943.46},
+        "epoch13_cluster": {
+          "slowest_rank": 24, "slowest_us": 959.63, "fastest_rank": 5, "fastest_us": 942.03, "mean_us": 952.917, "skew_us": 17.60,
+          "overlap_g_and_cred_ranks": [], "min_cred_minus_gend_us": 54.953, "max_cred_minus_gend_us": 97.648,
+          "means": {
+            "d_end_us": 280.879, "w_end_us": 562.524, "g_end_us": 837.887, "s_end_us": 787.560,
+            "g_busy_mean_us": 582.281, "g_gmm1_mean_us": 376.460, "g_gmm2_mean_us": 205.821, "g_shared_mean_us": 0.0,
+            "c_first_send_us": 223.723, "c_data_done_us": 887.657, "c_notify_done_us": 907.293,
+            "c_first_reduce_us": 914.963, "c_reduce_done_us": 945.875, "c_end_us": 952.917, "c_red_dur_us": 30.912
+          }
+        },
+        "rank0_per_tile_us": {
+          "spans": {"g_tile_min_ts": 24.249, "g_end": 848.639, "w_end": 565.853, "c_send": [161.953, 891.509], "c_reduce": [903.996, 934.923], "c_reduce_workers": 31},
+          "GMM1": {"all": {"n": 432, "min": 26.782, "p50": 27.421, "mean": 27.971, "p95": 30.880}, "overlap_c_reduce": {"n": 0}, "post_w_end": {"n": 139, "p50": 27.185, "mean": 27.464}},
+          "GMM2": {"all": {"n": 480, "min": 13.054, "p50": 13.218, "mean": 13.669, "p95": 15.874}, "overlap_c_reduce": {"n": 0}, "post_w_end": {"n": 240, "p50": 13.181, "mean": 13.305, "p95": 13.951}, "bucket_800_1200": {"n": 74, "p50": 13.159, "mean": 13.192, "p95": 13.294}}
+        }
+      },
+      "cm_c4b2121": {
+        "bench": {"slowest_mean": 929.34, "slowest_p50": 927.64, "slowest_p95": 944.60, "all_ranks_mean": 913.60},
+        "epoch13_cluster": {
+          "slowest_rank": 28, "slowest_us": 942.98, "fastest_rank": 7, "fastest_us": 910.41, "mean_us": 927.194, "skew_us": 32.57,
+          "overlap_g_and_cred_ranks": [], "min_cred_minus_gend_us": 12.748, "max_cred_minus_gend_us": 32.569,
+          "means": {
+            "d_end_us": 284.591, "w_end_us": 562.064, "g_end_us": 841.486, "s_end_us": 788.256,
+            "g_busy_mean_us": 583.013, "g_gmm1_mean_us": 376.428, "g_gmm2_mean_us": 206.585, "g_shared_mean_us": 0.0,
+            "c_first_send_us": 235.573, "c_data_done_us": 894.485, "c_notify_done_us": 894.893,
+            "c_first_reduce_us": 858.822, "c_reduce_done_us": 921.865, "c_end_us": 927.194, "c_red_dur_us": 63.043
+          }
+        },
+        "rank0_per_tile_us": {
+          "spans": {"g_tile_min_ts": 24.267, "g_end": 830.567, "w_end": 560.523, "c_send": [172.426, 884.605], "c_reduce": [845.462, 909.003], "c_reduce_workers": 24},
+          "GMM1": {"all": {"n": 432, "min": 26.774, "p50": 27.279, "mean": 27.785, "p95": 30.645}, "overlap_c_reduce": {"n": 0}, "post_w_end": {"n": 123, "p50": 27.064, "mean": 27.288}},
+          "GMM2": {"all": {"n": 480, "min": 13.052, "p50": 13.360, "mean": 13.821, "p95": 16.391}, "overlap_c_reduce": {"n": 0}, "post_w_end": {"n": 240, "p50": 13.261, "mean": 13.458, "p95": 14.589}, "bucket_800_1200": {"n": 25, "p50": 13.525, "mean": 13.845, "p95": 15.115}}
+        }
+      }
+    }
+  }
+}

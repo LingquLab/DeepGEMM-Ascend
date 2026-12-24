@@ -82,6 +82,22 @@ inline constexpr uint32_t kWeightLayers = 2u;
 inline constexpr uint32_t kAllPoolsMask = (1u << kNumPools) - 1u;
 inline constexpr uint64_t kSwigluPrivateSyncBytes = kSignalStrideBytes;  // 128 B (MM-017 / S-V2-01)
 
+// Optional RunConfig::flags bit 6: delegate Stage 1b early zero-copy shared block emission
+// (b in [0, early_shared_blocks), g = 1) from Pool D (Dispatch) to Pool S (SwiGLU), so Pool D
+// starts route scanning & network TX at t = 0 while idle Pool S cores publish BlockDesc/RowDesc
+// + PlanReady/XReady before the first SharedGMM1 GUReady arrives.
+inline constexpr uint32_t kFlagSwigluEmitEarlyShared = 1u << 6;
+
+__aicore__ constexpr uint32_t compute_early_shared_blocks(
+    uint32_t num_shared_experts, uint32_t num_tokens, uint32_t num_block_slots
+) {
+    if (num_shared_experts == 0u || num_tokens == 0u || num_block_slots == 0u) return 0u;
+    const uint32_t total_shared = (num_tokens + kBlockM - 1u) / kBlockM;
+    if (num_block_slots >= total_shared) return total_shared;
+    const uint32_t half = num_block_slots / 2u;
+    return half > 0u ? half : 1u;
+}
+
 __aicore__ constexpr uint32_t pool_mask(PoolId pool) {
     return 1u << static_cast<uint32_t>(pool);
 }

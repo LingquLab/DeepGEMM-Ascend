@@ -142,10 +142,13 @@ public:
                 ? ceil_div_u32(run_.shape.num_tokens, kBlockM)
                 : 0u;
         const uint32_t early_shared_cap = compute_early_shared_cap(total_shared_blocks);
+        const bool swiglu_owns_early_shared =
+            ((run_.flags & kFlagSwigluEmitEarlyShared) != 0u) &&
+            (run_.pool_map.pool_size[static_cast<uint32_t>(PoolId::kS)] > 0u);
 
         // Fast-start (MM-012): Emit zero-copy shared blocks immediately at kernel entry
-        // before peer-table loading and route scanning so 32 AICs wake up at t ~ 2 us.
-        if (early_shared_cap > 0u) {
+        // unless delegated to idle Pool S (SwiGLU) workers via kFlagSwigluEmitEarlyShared.
+        if (early_shared_cap > 0u && !swiglu_owns_early_shared) {
             if (!stage1b_emit_early_shared(early_shared_cap)) {
                 handle_abort_and_exit();
                 return;

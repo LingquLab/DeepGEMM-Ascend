@@ -157,6 +157,7 @@ struct Full5Options {
     std::string intra_node = "auto";           // auto | mte | urma
     std::string qp_ports = "auto";             // auto (6+2 on world>=32) | six (all 32 six-port)
     std::string batch_metadata = "auto";       // auto | 0 | 1
+    std::string shared_emit = "swiglu";        // swiglu | dispatch
     std::string clock_align_mode = "each";     // each | once
 
     uint32_t nnodes = 1u;
@@ -232,6 +233,8 @@ struct Full5Options {
         require(qp_ports == "auto" || qp_ports == "six", "--qp-ports must be auto or six");
         require(batch_metadata == "auto" || batch_metadata == "0" || batch_metadata == "1",
                 "--batch-metadata must be auto, 0, or 1");
+        require(shared_emit == "swiglu" || shared_emit == "dispatch",
+                "--shared-emit must be swiglu or dispatch");
         require(clock_align_mode == "each" || clock_align_mode == "once",
                 "--clock-align-mode must be each or once");
         require(local_experts >= 1u && local_experts <= p::kMaxLocalExperts, "invalid --local-experts");
@@ -275,6 +278,7 @@ Full5Options parse_args(int argc, char** argv) {
         else if (k == "--intra-node") o.intra_node = v;
         else if (k == "--qp-ports") o.qp_ports = v;
         else if (k == "--batch-metadata") o.batch_metadata = v;
+        else if (k == "--shared-emit") o.shared_emit = v;
         else if (k == "--clock-align-mode") o.clock_align_mode = v;
         else if (k == "--nnodes") o.nnodes = parse_u32(v);
         else if (k == "--node-rank") o.node_rank = parse_u32(v);
@@ -1102,6 +1106,9 @@ std::vector<p::CommChannelDesc> build_unified_channels(
             throw std::runtime_error("--batch-metadata 1 requires peerMems mapped for URMA peers");
         }
         run.flags |= d::kFlagBatchMetadata;
+    }
+    if (o.shared_emit == "swiglu") {
+        run.flags |= p::kFlagSwigluEmitEarlyShared;
     }
 
     std::unordered_map<uint64_t, std::array<uint64_t, 2>> eid_cache;

@@ -70,6 +70,8 @@ def parse_args(argv=None):
     parser.add_argument("--qp-ports", choices=("auto", "six"), default="auto",
                         help="auto = 6+2 split on world>=32 (all 6-port on <32); six = all 32 QPs on 6-port")
     parser.add_argument("--batch-metadata", choices=("auto", "0", "1"), default="auto")
+    parser.add_argument("--shared-emit", choices=("swiglu", "dispatch"), default="swiglu",
+                        help="which pool emits early zero-copy shared blocks (swiglu fast-start or dispatch)")
     parser.add_argument("--verify", type=int, choices=(0, 1), default=1,
                         help="1 = run 2-epoch end-to-end X->Y verification before timing; 0 = timing only")
     parser.add_argument("--warmup", type=int, default=2, help="unmeasured benchmark warmup rounds")
@@ -188,6 +190,8 @@ def launch_plan(args, resolved_profile_dir=None):
         pdir = resolved_profile_dir if resolved_profile_dir is not None else args.profile_dir
         if args.profile and pdir is not None:
             cmd.extend(("--profile-dir", str(pdir)))
+        if args.shared_emit != "swiglu":
+            cmd.extend(["--shared-emit", args.shared_emit])
         if args.fp32:
             cmd.append("--fp32")
         if args.rms:

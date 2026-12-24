@@ -34,6 +34,7 @@ enum class SwigluTraceKind : uint32_t {
     kTilePipe = 5u,
     kRetirePub = 6u,
     kCheckoutEnd = 7u,
+    kSharedBlockEmit = 8u,
 };
 
 struct alignas(32) SwigluTraceEvent {
@@ -173,6 +174,80 @@ __aicore__ constexpr uint64_t build_worker_slice_mask(
     return mask;
 }
 
+// Optional fast-start helper (kFlagSwigluEmitEarlyShared): emit Stage 1b zero-copy shared
+// blocks (b in [0, early_sh), g = 1) right at Pool S entry while SwiGLU cores would otherwise
+// idle waiting on SharedGMM1, letting Pool D start route scanning & network TX at t = 0.
+template <typename MemOps, bool kEnableTrace>
+__aicore__ inline bool emit_early_shared_blocks(
+    const RunConfig& run,
+    uint32_t local_id,
+    uint32_t pool_size,
+    SwigluTraceRecorder<MemOps, kEnableTrace>* trace
+) {
+    if ((run.flags & kFlagSwigluEmitEarlyShared) == 0u) return true;
+    const uint32_t B = run.shape.num_block_slots;
+    const uint32_t early_sh = compute_early_shared_blocks(
+        run.shape.num_shared_experts, run.shape.num_tokens, B);
+    if (early_sh == 0u) return true;
+
+    const uint32_t ep = run.epoch;
+    auto* const local_stop_sig = signal_ptr(run.workspace_base, run.regions.local_stop, 0u);
+    constexpr uint32_t kFp32OneBits = 0x3f800000u;
+
+    for (uint32_t s_idx = local_id; s_idx < early_sh; s_idx += pool_size) {
+        if (MemOps::load32(local_stop_sig) == ep) {
+            return false;
+        }
+        const uint32_t b = s_idx;
+        const uint32_t s = s_idx;  // s_idx < early_sh <= B -> slot = s_idx, gen = 1
+        const uint32_t g = 1u;
+        const uint32_t first = s_idx * kBlockM;
+        const uint32_t rem = run.shape.num_tokens - first;
+        const uint32_t valid = rem < kBlockM ? rem : kBlockM;
+
+        uint64_t t0 = 0ull;
+        if constexpr (kEnableTrace) {
+            if (trace != nullptr) t0 = trace->now();
+        }
+
+        if constexpr (requires { MemOps::emit_shared_block_desc(run, s, b, first, valid); }) {
+            MemOps::emit_shared_block_desc(run, s, b, first, valid);
+        } else {
+            auto* blk_u32 = reinterpret_cast<__gm__ uint32_t*>(
+                block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s));
+            MemOps::store32(blk_u32 + 0u, ep);
+            MemOps::store32(blk_u32 + 1u, b);
+            MemOps::store32(blk_u32 + 2u, static_cast<uint32_t>(BlockKind::kShared));
+            MemOps::store32(blk_u32 + 3u, kNone);
+            MemOps::store32(blk_u32 + 4u, first);
+            MemOps::store32(blk_u32 + 5u, valid);
+
+            auto* row_u32 = reinterpret_cast<__gm__ uint32_t*>(
+                row_desc_ptr(run.workspace_base, run.regions, s, 0u));
+            for (uint32_t m = 0u; m < valid; ++m) {
+                const uint32_t rbase = m * 5u;
+                MemOps::store32(row_u32 + rbase + 0u, run.shape.rank);
+                MemOps::store32(row_u32 + rbase + 1u, first + m);
+                MemOps::store32(row_u32 + rbase + 2u, kNone);
+                MemOps::store32(row_u32 + rbase + 3u, kNone);
+                MemOps::store32(row_u32 + rbase + 4u, kFp32OneBits);
+            }
+        }
+
+        MemOps::barrier_ddr();
+        MemOps::store32(signal_ptr(run.workspace_base, run.regions.plan_ready, s), g);
+        MemOps::store32(signal_ptr(run.workspace_base, run.regions.x_ready, s), g);
+        MemOps::barrier_ddr();
+
+        if constexpr (kEnableTrace) {
+            if (trace != nullptr) {
+                trace->record(t0, trace->now(), SwigluTraceKind::kSharedBlockEmit, b, s, valid);
+            }
+        }
+    }
+    return true;
+}
+
 // Generic SwiGLU pool state machine parameterized on MemOps and TileComputeFn.
 //
 // MemOps requirements:
@@ -205,6 +280,12 @@ __aicore__ inline bool run_swiglu_pool_impl(
                 run, PoolId::kS, ErrorCode::kInvalidParamOrRoute,
                 ObjectKind::kNone, kNone, 1u, a_max);
         }
+        return false;
+    }
+
+    // Fast-start: emit early zero-copy shared blocks before entering slice scheduling
+    // (runs across all pool_size workers even if some workers are inactive for small B).
+    if (!emit_early_shared_blocks<MemOps, kEnableTrace>(run, local_id, pool_size, trace)) {
         return false;
     }
 

@@ -1036,6 +1036,16 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[rank %u] build_region_table failed\n", rank);
         return 1;
     }
+    if (rank == 0u && use_split32) {
+        const auto s32_l = compute_private_layout(
+            run.shape, false, 0u, 0u, 0u, kDefaultPayloadBatchRows, 0u, kMaxAIVCores, true);
+        std::printf("[MULTIRANK-MEM] packed_inbox=%u recv_cap=%u d_recv_inbox=%.2fMB d_send_staging=%.2fMB ws_total=%.2fMB\n",
+                    kSplit32PackedInbox, s32_l.recv_slot_cap,
+                    static_cast<double>(run.regions.d_recv_inbox.bytes) / (1024.0 * 1024.0),
+                    static_cast<double>(run.regions.d_send_staging.bytes) / (1024.0 * 1024.0),
+                    static_cast<double>(run.regions.total_bytes) / (1024.0 * 1024.0));
+        std::fflush(stdout);
+    }
 
     if (use_split32) {
         run.flags |= kFlagSplit32Core16Tx16Rx | encode_send_order_flags(send_order);

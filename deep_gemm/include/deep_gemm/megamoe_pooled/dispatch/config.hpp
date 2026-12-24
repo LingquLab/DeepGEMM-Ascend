@@ -198,6 +198,25 @@ inline constexpr uint32_t kSplit32CopyStages = (kSplit32CopyRows >= 16u) ? 2u : 
 #endif
 inline constexpr uint32_t kSplit32E0ClosFirst = static_cast<uint32_t>(DG_SPLIT32_E0_CLOS_FIRST);
 
+//   DG_SPLIT32_PACKED_INBOX:
+//     0 = fixed per-expert inbox [L, R, cap_per_exp] (legacy, ~1.04 GB @ EP64)
+//     1 = same-src cross-expert contiguous inbox [R, cap_per_src]; 15-bit base_row rides inside
+//         the existing 8 B count-in-Ready word (3x-6x smaller inbox, higher single-expert skew cap)
+#ifndef DG_SPLIT32_PACKED_INBOX
+#define DG_SPLIT32_PACKED_INBOX 0u
+#endif
+inline constexpr uint32_t kSplit32PackedInbox = static_cast<uint32_t>(DG_SPLIT32_PACKED_INBOX);
+
+//   DG_SPLIT32_PACKED_CAP_PER_SRC:
+//     Per-source total inbox row capacity across all L experts when DG_SPLIT32_PACKED_INBOX=1
+//     (1024 -> 3x smaller inbox + 2x single-expert skew cap; 512 -> 6x smaller inbox).
+#ifndef DG_SPLIT32_PACKED_CAP_PER_SRC
+#define DG_SPLIT32_PACKED_CAP_PER_SRC 1024u
+#endif
+inline constexpr uint32_t kSplit32PackedCapPerSrc = static_cast<uint32_t>(DG_SPLIT32_PACKED_CAP_PER_SRC);
+static_assert(kSplit32PackedCapPerSrc > 0u && kSplit32PackedCapPerSrc <= 0x7fffu,
+              "DG_SPLIT32_PACKED_CAP_PER_SRC must fit in 15-bit Ready base_row");
+
 inline constexpr uint64_t kDispatchTileXRFastMagic = 0x4447465751453034ULL;     // "DGFWQE04"
 inline constexpr uint64_t kDispatchTileXRCompactMagic = 0x4447465751453035ULL;  // "DGFWQE05" (128 B compact QP)
 inline constexpr uint32_t kSimtWarpSize = 32u;
@@ -403,9 +422,19 @@ DG_DISPATCH_SIMT_CALLEE constexpr Split32RouteTarget split32_route_target(
     return Split32RouteTarget{static_cast<uint8_t>(w), 0u, ph, 0u};
 }
 
+inline constexpr uint32_t kSplit32PackedRowsMask = 0xffffu;
+inline constexpr uint32_t kSplit32PackedBaseShift = 16u;
+inline constexpr uint32_t kSplit32PackedBaseMask = 0x7fffu;
+
 DG_DISPATCH_SIMT_CALLEE constexpr uint64_t pack_expert_ready_64(
-    uint32_t epoch, uint32_t arrived_rows, bool is_final
+    uint32_t epoch, uint32_t arrived_rows, bool is_final, uint32_t base_row = 0u
 ) {
+    if constexpr (kSplit32PackedInbox != 0u) {
+        return (static_cast<uint64_t>(epoch) << 32u) |
+               (is_final ? static_cast<uint64_t>(kSplit32ReadyFinalBit) : 0ull) |
+               (static_cast<uint64_t>(base_row & kSplit32PackedBaseMask) << kSplit32PackedBaseShift) |
+               static_cast<uint64_t>(arrived_rows & kSplit32PackedRowsMask);
+    }
     return (static_cast<uint64_t>(epoch) << 32u) |
            (is_final ? static_cast<uint64_t>(kSplit32ReadyFinalBit) : 0ull) |
            static_cast<uint64_t>(arrived_rows & kSplit32ReadyRowsMask);
@@ -420,7 +449,17 @@ DG_DISPATCH_SIMT_CALLEE constexpr bool expert_ready_final(uint64_t packed) {
 }
 
 DG_DISPATCH_SIMT_CALLEE constexpr uint32_t expert_ready_rows(uint64_t packed) {
+    if constexpr (kSplit32PackedInbox != 0u) {
+        return static_cast<uint32_t>(packed) & kSplit32PackedRowsMask;
+    }
     return static_cast<uint32_t>(packed) & kSplit32ReadyRowsMask;
+}
+
+DG_DISPATCH_SIMT_CALLEE constexpr uint32_t expert_ready_base(uint64_t packed) {
+    if constexpr (kSplit32PackedInbox != 0u) {
+        return (static_cast<uint32_t>(packed) >> kSplit32PackedBaseShift) & kSplit32PackedBaseMask;
+    }
+    return 0u;
 }
 
 struct alignas(16) Split32BucketInfo {
@@ -1174,12 +1213,18 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
     const uint32_t raw_cap = static_cast<uint32_t>(p_tmax);
     // For large worlds (R >= 32, e.g. EP64 Tmax=1024), cap per-source total inbox capacity at
     // 3072 rows so d_recv_inbox stays ~1.0 GiB < TileXR 2 GiB limit.
-    // In split32_mode, each (e_local, src) gets its own independent fixed slice of cap_per_exp = 3072 / L
-    // rows (512 rows/expert at L=6, 32x BS1024 average load).
+    // In split32_mode:
+    //   - Legacy (kSplit32PackedInbox == 0): each (e_local, src) gets cap_per_exp = 3072 / L (512 @ L=6).
+    //   - Packed (kSplit32PackedInbox != 0): each src shares one contiguous [R, cap_per_src] inbox
+    //     across all L experts (default cap_per_src = 1024 -> 3x smaller inbox & 2x single-expert cap).
     const uint32_t default_cap = split32_mode
-        ? ((s.num_ranks >= 32u && raw_cap > 3072u / static_cast<uint32_t>(L))
-               ? (3072u / static_cast<uint32_t>(L))
-               : raw_cap)
+        ? ((kSplit32PackedInbox != 0u)
+               ? ((s.num_ranks >= 32u && raw_cap > kSplit32PackedCapPerSrc)
+                      ? kSplit32PackedCapPerSrc
+                      : raw_cap)
+               : ((s.num_ranks >= 32u && raw_cap > 3072u / static_cast<uint32_t>(L))
+                      ? (3072u / static_cast<uint32_t>(L))
+                      : raw_cap))
         : ((s.num_ranks >= 32u && raw_cap > 3072u) ? 3072u : raw_cap);
     if (default_cap == 0u) return l;
     l.compact_return_id = compact_return_id;
@@ -1192,7 +1237,11 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
 
     // Multi-rank push inbox needs per-source payload capacity.
     l.recv_payload_rows_per_src = (R > 1u)
-        ? (split32_mode ? static_cast<uint32_t>(L * l.recv_slot_cap) : default_cap)
+        ? (split32_mode
+               ? ((kSplit32PackedInbox != 0u)
+                      ? l.recv_slot_cap
+                      : static_cast<uint32_t>(L * l.recv_slot_cap))
+               : default_cap)
         : 0u;
     l.max_batches_per_src = (R > 1u) ? ceil_div_u32(l.recv_payload_rows_per_src, payload_batch_rows) : 0u;
     l.send_staging_rows = (R > 1u) ? send_staging_rows_override : 0u;
@@ -1220,10 +1269,12 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
         if (!compact_return_id && R <= kArrivalRanks && L <= kFastWqeMaxLocalExperts) {
             const uint64_t batch_rows_total = split32_mode ? (R * L * l.src_slot_cap) : (R * default_cap);
             if (!detail::alloc_subregion(c_send, batch_rows_total, sizeof(uint64_t), l.batch_meta_src_off)) return l;
-            const uint64_t sf_elem_bytes = (split32_mode && kSplit32WqeMode >= 2u)
-                ? static_cast<uint64_t>(split32_sf_meta_stride_bytes(static_cast<uint32_t>(sf1_row_bytes(s.hidden))))
-                : sf1_row_bytes(s.hidden);
-            if (!detail::alloc_subregion(c_send, batch_rows_total, sf_elem_bytes, l.batch_sf_src_off)) return l;
+            if (!split32_mode || kSplit32WqeMode >= 2u) {
+                const uint64_t sf_elem_bytes = (split32_mode && kSplit32WqeMode >= 2u)
+                    ? static_cast<uint64_t>(split32_sf_meta_stride_bytes(static_cast<uint32_t>(sf1_row_bytes(s.hidden))))
+                    : sf1_row_bytes(s.hidden);
+                if (!detail::alloc_subregion(c_send, batch_rows_total, sf_elem_bytes, l.batch_sf_src_off)) return l;
+            }
         }
         if (split32_mode) {
             if (!detail::alloc_subregion(c_send, kSplit32TxWorkers, kSplit32ReadyStrideBytes, l.phase0_done_off)) return l;
@@ -1270,9 +1321,13 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
         if (!detail::alloc_subregion(c_recv, r_l, sizeof(uint64_t), l.inbox_counts_off)) return l;
     }
 
-    uint64_t rl_cap = 0u;
-    if (!detail::mul_u64_safe(r_l, l.recv_slot_cap, rl_cap)) return l;
-    if (!detail::alloc_subregion(c_recv, rl_cap, l.meta_entry_bytes, l.inbox_meta_off)) return l;
+    uint64_t meta_slots = 0u;
+    if (split32_mode && kSplit32PackedInbox != 0u) {
+        if (!detail::mul_u64_safe(R, l.recv_slot_cap, meta_slots)) return l;
+    } else {
+        if (!detail::mul_u64_safe(r_l, l.recv_slot_cap, meta_slots)) return l;
+    }
+    if (!detail::alloc_subregion(c_recv, meta_slots, l.meta_entry_bytes, l.inbox_meta_off)) return l;
 
     uint64_t r_payload_rows = 0u;
     if (!detail::mul_u64_safe(R, l.recv_payload_rows_per_src, r_payload_rows)) return l;

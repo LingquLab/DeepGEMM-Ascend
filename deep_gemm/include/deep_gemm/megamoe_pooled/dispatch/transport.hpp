@@ -203,8 +203,13 @@ inline constexpr uint32_t kUbS32RoutesOff =
     ub_align(kUbS32RangesOff + kFastWqeMaxRanges * static_cast<uint32_t>(sizeof(Split32WqeRange)));
 static_assert(sizeof(Split32PeerCacheRaw) == sizeof(DispatchTileXRPeerCacheEntry),
               "Split32PeerCacheRaw must match DispatchTileXRPeerCacheEntry size");
-inline constexpr uint32_t kUbS32TxEnd =
+inline constexpr uint32_t kUbS32ExpBaseOff =
     ub_align(kUbS32RoutesOff + kSplit32MaxBuckets * kSplit32UbRouteCap * static_cast<uint32_t>(sizeof(UbRouteEntry)));
+inline constexpr uint32_t kUbS32TxEnd =
+    ub_align(kUbS32ExpBaseOff +
+             ((kSplit32PackedInbox != 0u)
+                  ? (kSplit32Ranks * kFastWqeMaxLocalExperts * static_cast<uint32_t>(sizeof(uint32_t)))
+                  : 0u));
 static_assert(kUbS32TxEnd <= kUbMetaOff, "Split32 TX UB tables overlap kUbMetaOff / CopyTask scratch");
 
 // RX worker overlay (aliased over [kUbFastWqePeerCacheOff .. kUbMetaOff))
@@ -217,7 +222,7 @@ inline constexpr uint32_t kUbS32RxResOff =
     ub_align(kUbS32RxSegOff + kBlockM * static_cast<uint32_t>(sizeof(ArrivalSegment)));
 inline constexpr uint32_t kUbS32RxErrOff = ub_align(kUbS32RxResOff + kUbAlignBytes);
 inline constexpr uint32_t kUbS32RxSelfRoutesOff = ub_align(kUbS32RxErrOff + kUbAlignBytes);
-inline constexpr uint32_t kSplit32RxSelfUbCap = 512u;
+inline constexpr uint32_t kSplit32RxSelfUbCap = (kSplit32PackedInbox != 0u) ? 1024u : 512u;
 inline constexpr uint32_t kUbS32RxEnd =
     ub_align(kUbS32RxSelfRoutesOff + kSplit32RxSelfUbCap * static_cast<uint32_t>(sizeof(UbRouteEntry)));
 static_assert(kUbS32RxEnd <= kUbMetaOff, "Split32 RX UB tables overlap kUbMetaOff");

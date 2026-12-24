@@ -4880,18 +4880,34 @@ struct DeviceIO {
                             ++cur_b;
                             cur_row = 0u;
                         } else {
-                            // Zero-Copy 4-SGE X + Zero-Copy 4-SGE SF + Meta (1 BB) [+ Ready (1 BB)]
+                            // WQE_MODE=0: ZC 4-SGE X + ZC 4-SGE SF + Meta (1 BB) [+ Ready (1 BB)]
+                            // WQE_MODE=1: 2-token/4-SGE interleaved [X0,SF0,X1,SF1] (2 BBs/2 rows) + Meta (1 BB) [+ Ready (1 BB)]
                             const uint32_t fixed_bb = defer_bucket ? 1u : 2u;  // Meta [+ Ready]
                             if (room_bb < fixed_bb + 2u) break;
                             const uint32_t avail_data_bbs = room_bb - fixed_bb;
-                            const uint32_t pair_bb = 2u * kFastWqeDataBbs;
-                            const uint32_t max_rows = (avail_data_bbs / pair_bb) * kFastWqeRowsPerJob +
-                                                      (((avail_data_bbs % pair_bb) >= 2u) ? 1u : 0u);
+                            uint32_t max_rows = 0u;
+                            if constexpr (kSplit32WqeMode == 1u) {
+                                max_rows = (avail_data_bbs / 2u) * 2u;
+                            } else {
+                                const uint32_t pair_bb = 2u * kFastWqeDataBbs;
+                                max_rows = (avail_data_bbs / pair_bb) * kFastWqeRowsPerJob +
+                                           (((avail_data_bbs % pair_bb) >= 2u) ? 1u : 0u);
+                            }
                             const uint32_t n = (rem < max_rows) ? rem : max_rows;
                             if (n == 0u) break;
                             const bool is_final = (cur_row + n == cnt);
-                            const uint32_t data_jobs = (n + kFastWqeRowsPerJob - 1u) / kFastWqeRowsPerJob;
-                            const uint32_t dm_bb = 2u * fast_wqe_data_bbs(n) + 1u;  // ZC-X + ZC-SF + Meta
+                            uint32_t data_jobs = 0u;
+                            uint32_t dm_bb = 0u;
+                            uint32_t range_data_jobs = 0u;
+                            if constexpr (kSplit32WqeMode == 1u) {
+                                data_jobs = (n + 1u) >> 1u;
+                                dm_bb = data_jobs * 2u + 1u;  // 2-BB interleaved X+SF + Meta
+                                range_data_jobs = data_jobs;
+                            } else {
+                                data_jobs = (n + kFastWqeRowsPerJob - 1u) / kFastWqeRowsPerJob;
+                                dm_bb = 2u * fast_wqe_data_bbs(n) + 1u;  // ZC-X + ZC-SF + Meta
+                                range_data_jobs = 2u * data_jobs;
+                            }
                             const auto& bi = ub_info[cur_b];
                             const uint64_t flat_row0 =
                                 (static_cast<uint64_t>(bi.e_local) * R + r) * cap_per_exp + cur_row;
@@ -4902,8 +4918,13 @@ struct DeviceIO {
                                 ? static_cast<uint32_t>(bi.cache_idx) : bi.peer;
 
                             auto* rg = ub_ranges + (nr++);
-                            rg->x_dst_rel = act_off + l.inbox_payload_off + flat_row0 * H;
-                            rg->sf_dst_rel = act_off + l.inbox_sf_off + flat_row0 * sf_bytes;
+                            if constexpr (kSplit32WqeMode == 1u) {
+                                rg->x_dst_rel = act_off + l.inbox_payload_off + flat_row0 * (H + sf_bytes);
+                                rg->sf_dst_rel = 0u;
+                            } else {
+                                rg->x_dst_rel = act_off + l.inbox_payload_off + flat_row0 * H;
+                                rg->sf_dst_rel = act_off + l.inbox_sf_off + flat_row0 * sf_bytes;
+                            }
                             rg->meta_dst_rel = act_off + l.inbox_meta_off + flat_row0 * sizeof(uint64_t);
                             rg->ready_dst_rel = r_dst;
                             rg->peer = bi.peer;
@@ -4919,7 +4940,7 @@ struct DeviceIO {
                                 rg->ready_src_addr = 0u;
                                 rg->ready_val = 0u;
                                 rg->ready_bb = kNone;
-                                jobs += 2u * data_jobs + 1u;  // Data + SF + Meta only (0 Ready)
+                                jobs += range_data_jobs + 1u;  // Data [+SF] + Meta only (0 Ready)
                                 if (is_final) {
                                     deferred_ready[sq_slot][deferred_cnt[sq_slot]++] = Split32DeferredReady{
                                         r_dst, pack_expert_ready_64(run.epoch, cur_row + n, true),
@@ -4929,7 +4950,7 @@ struct DeviceIO {
                                 rg->ready_src_addr = ready_val_slot_addr(l, local_id, ready_seq++);
                                 rg->ready_val = pack_expert_ready_64(run.epoch, cur_row + n, is_final);
                                 rg->ready_bb = 0u;  // patched at Doorbell tail
-                                jobs += 2u * data_jobs + 2u;  // ZC-X + ZC-SF + Meta + Ready
+                                jobs += range_data_jobs + 2u;  // Data [+SF] + Meta + Ready
                                 ++ready_count_cur;
                             }
                             rg->job_end = jobs;
@@ -5325,37 +5346,67 @@ struct DeviceIO {
         if (self_prepacked && self_cnt > 0u) {
             const uint32_t k_rows = (self_cap < kPullMaxCoalesceRows) ? self_cap : kPullMaxCoalesceRows;
             const uint64_t flat_self0 = (static_cast<uint64_t>(my_e) * R + r) * l.recv_slot_cap;
-            const uint64_t dst_x_base =
-                run.workspace_base + run.regions.d_recv_inbox.offset + l.inbox_payload_off + flat_self0 * H;
-            const uint64_t dst_sf_base =
-                run.workspace_base + run.regions.d_recv_inbox.offset + l.inbox_sf_off + flat_self0 * sf_bytes;
             auto* self_routes = ub_at<const UbRouteEntry>(kUbS32RxSelfRoutesOff);
-            for (uint32_t j = 0u; j < self_cnt; j += k_rows) {
-                const uint32_t pack_len = (self_cnt - j < k_rows) ? (self_cnt - j) : k_rows;
-                const uint32_t in_st = payload.acquire();
-                auto* ub_x = ub_base + kUbPullXOff + in_st * kUbMtePushStageBytes;
-                auto* ub_sf = ub_x + k_rows * H;
-                for (uint32_t off = 0u; off < pack_len; ++off) {
-                    const uint32_t tok = self_routes[j + off].token;
-                    copy_gm_to_ub(ub_x + static_cast<uint64_t>(off) * H,
-                                  reinterpret_cast<__gm__ uint8_t*>(
-                                      static_cast<uintptr_t>(run.input_x + static_cast<uint64_t>(tok) * H)),
-                                  1u, H, H, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
-                    copy_gm_to_ub(ub_sf + static_cast<uint64_t>(off) * sf_bytes,
-                                  reinterpret_cast<__gm__ uint8_t*>(
-                                      static_cast<uintptr_t>(run.input_x_sf + static_cast<uint64_t>(tok) * sf_bytes)),
-                                  1u, sf_bytes, sf_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+            if constexpr (kSplit32WqeMode == 1u) {
+                const uint32_t row_stride = H + sf_bytes;
+                const uint64_t dst_inter_base =
+                    run.workspace_base + run.regions.d_recv_inbox.offset + l.inbox_payload_off +
+                    flat_self0 * row_stride;
+                for (uint32_t j = 0u; j < self_cnt; j += k_rows) {
+                    const uint32_t pack_len = (self_cnt - j < k_rows) ? (self_cnt - j) : k_rows;
+                    const uint32_t in_st = payload.acquire();
+                    auto* ub_st = ub_base + kUbPullXOff + in_st * kUbMtePushStageBytes;
+                    for (uint32_t off = 0u; off < pack_len; ++off) {
+                        const uint32_t tok = self_routes[j + off].token;
+                        auto* row_ub = ub_st + static_cast<uint64_t>(off) * row_stride;
+                        copy_gm_to_ub(row_ub,
+                                      reinterpret_cast<__gm__ uint8_t*>(
+                                          static_cast<uintptr_t>(run.input_x + static_cast<uint64_t>(tok) * H)),
+                                      1u, H, H, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                        copy_gm_to_ub(row_ub + H,
+                                      reinterpret_cast<__gm__ uint8_t*>(
+                                          static_cast<uintptr_t>(run.input_x_sf + static_cast<uint64_t>(tok) * sf_bytes)),
+                                      1u, sf_bytes, sf_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                    }
+                    payload.handoff(in_st);
+                    const uint32_t bytes = pack_len * row_stride;
+                    copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(
+                                      static_cast<uintptr_t>(dst_inter_base + static_cast<uint64_t>(j) * row_stride)),
+                                  ub_st, 1u, bytes, bytes, kWriteThroughShare);
+                    payload.release(in_st);
                 }
-                payload.handoff(in_st);
-                const uint32_t x_bytes = pack_len * H;
-                const uint32_t s_bytes = pack_len * sf_bytes;
-                copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(
-                                  static_cast<uintptr_t>(dst_x_base + static_cast<uint64_t>(j) * H)),
-                              ub_x, 1u, x_bytes, x_bytes, kWriteThroughShare);
-                copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(
-                                  static_cast<uintptr_t>(dst_sf_base + static_cast<uint64_t>(j) * sf_bytes)),
-                              ub_sf, 1u, s_bytes, s_bytes, kWriteThroughShare);
-                payload.release(in_st);
+            } else {
+                const uint64_t dst_x_base =
+                    run.workspace_base + run.regions.d_recv_inbox.offset + l.inbox_payload_off + flat_self0 * H;
+                const uint64_t dst_sf_base =
+                    run.workspace_base + run.regions.d_recv_inbox.offset + l.inbox_sf_off + flat_self0 * sf_bytes;
+                for (uint32_t j = 0u; j < self_cnt; j += k_rows) {
+                    const uint32_t pack_len = (self_cnt - j < k_rows) ? (self_cnt - j) : k_rows;
+                    const uint32_t in_st = payload.acquire();
+                    auto* ub_x = ub_base + kUbPullXOff + in_st * kUbMtePushStageBytes;
+                    auto* ub_sf = ub_x + k_rows * H;
+                    for (uint32_t off = 0u; off < pack_len; ++off) {
+                        const uint32_t tok = self_routes[j + off].token;
+                        copy_gm_to_ub(ub_x + static_cast<uint64_t>(off) * H,
+                                      reinterpret_cast<__gm__ uint8_t*>(
+                                          static_cast<uintptr_t>(run.input_x + static_cast<uint64_t>(tok) * H)),
+                                      1u, H, H, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                        copy_gm_to_ub(ub_sf + static_cast<uint64_t>(off) * sf_bytes,
+                                      reinterpret_cast<__gm__ uint8_t*>(
+                                          static_cast<uintptr_t>(run.input_x_sf + static_cast<uint64_t>(tok) * sf_bytes)),
+                                      1u, sf_bytes, sf_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                    }
+                    payload.handoff(in_st);
+                    const uint32_t x_bytes = pack_len * H;
+                    const uint32_t s_bytes = pack_len * sf_bytes;
+                    copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(
+                                      static_cast<uintptr_t>(dst_x_base + static_cast<uint64_t>(j) * H)),
+                                  ub_x, 1u, x_bytes, x_bytes, kWriteThroughShare);
+                    copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(
+                                      static_cast<uintptr_t>(dst_sf_base + static_cast<uint64_t>(j) * sf_bytes)),
+                                  ub_sf, 1u, s_bytes, s_bytes, kWriteThroughShare);
+                    payload.release(in_st);
+                }
             }
             pipe_fence<PIPE_MTE3, PIPE_S>(kRxDone);
             DeviceMemOps::barrier_ddr();

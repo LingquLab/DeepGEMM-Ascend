@@ -263,6 +263,92 @@ void vf_build_split32_wqes(
         auto* r = ranges + range;
         const uint32_t job_in_range = i - r->job_begin;
         const uint32_t rows = r->rows;
+        const uint64_t exp_global = static_cast<uint64_t>(r->peer) * local_experts + r->e_local;
+        const uint64_t flat_row0 = exp_global * cap_per_exp + r->row_begin;
+
+        if constexpr (kSplit32WqeMode == 1u) {
+            // Option 3-A: 2-token / 4-SGE interleaved [X0, SF0, X1, SF1] (always 2 BBs/WQE, zero tiny SF WQEs).
+            const uint32_t data_jobs = (rows + 1u) >> 1u;
+            const bool is_data = (rows > 0u) && (job_in_range < data_jobs);
+            const bool is_meta = (rows > 0u) && (job_in_range == data_jobs);
+            const bool is_ready = (rows == 0u) ? (job_in_range == 0u) : (job_in_range == data_jobs + 1u);
+            const uint32_t row = job_in_range * 2u;
+            const uint32_t count = is_data ? ((rows - row < 2u) ? (rows - row) : 2u) : 1u;
+            const uint32_t sge_num = is_data ? (count * 2u) : 1u;
+
+            uint32_t token = 0u;
+            const bool is_addr_lane = (lane >= kFirstAddr) && (lane < kFirstAddr + 2u * 4u) &&
+                                      (((lane - kFirstAddr) & 1u) == 0u);
+            if (is_data && is_addr_lane) {
+                const uint32_t sge_idx = (lane - kFirstAddr) >> 1u;  // 0=X0, 1=SF0, 2=X1, 3=SF1
+                const uint32_t tok_off = sge_idx >> 1u;
+                if (row + tok_off < rows) {
+                    const uint32_t slot = r->row_begin + row + tok_off;
+                    uint32_t li = 0u;
+                    if (slot < kSplit32UbRouteCap) {
+                        auto* uent = ub_routes + static_cast<uint32_t>(r->bucket) * kSplit32UbRouteCap + slot;
+                        token = uent->token;
+                        li = static_cast<uint32_t>(uent->wire_meta);
+                    } else {
+                        auto* entry = src_routes + exp_global * cap_per_exp + slot;
+                        token = asc_ldcg(&entry->reserved);
+                        li = asc_ldcg(&entry->token_topk_idx);
+                    }
+                    if ((sge_idx & 1u) == 0u) {
+                        const uint32_t alpha = (topk_weights != nullptr) ? topk_weights[li] : 0u;
+                        auto* gm_meta = reinterpret_cast<__gm__ uint64_t*>(
+                            static_cast<uintptr_t>(meta_src_base + (flat_row0 + row + tok_off) * sizeof(uint64_t)));
+                        asc_stcg(gm_meta, simt::pack_wire_meta_8b(li, alpha));
+                    }
+                }
+            }
+            if (is_ready && lane == 0u) {
+                asc_stcg(reinterpret_cast<__gm__ uint64_t*>(static_cast<uintptr_t>(r->ready_src_addr)), r->ready_val);
+            }
+            if ((is_meta || is_ready) && lane >= kFastWqeWordsPerBb) continue;
+
+            uint32_t bb = r->bb_begin + job_in_range * 2u;
+            if (is_meta) bb = r->bb_begin + data_jobs * 2u;
+            else if (is_ready) bb = r->ready_bb;
+
+            auto* peer = cache + r->cache_idx;
+            uint64_t word = 0ull;
+            if (lane == 0u) {
+                const uint32_t h = head + bb;
+                const uint64_t fl = is_ready ? static_cast<uint64_t>(r->ready_flags) : 1ull;
+                word = peer->word0_base | static_cast<uint64_t>(h & (sq_depth - 1u)) | (fl << 16u) |
+                       (static_cast<uint64_t>((h & sq_depth) == 0u) << 31u);
+            } else if (lane == 1u) {
+                word = peer->word1 + (static_cast<uint64_t>(sge_num - 1u) << 24u);
+            } else if (lane < 4u) {
+                word = peer->eid[lane - 2u];
+            } else if (lane == 4u) {
+                word = peer->token_value;
+            } else if (lane == 5u) {
+                if (is_meta) word = peer->remote_base + r->meta_dst_rel;
+                else if (is_ready) word = peer->remote_base + r->ready_dst_rel;
+                else word = peer->remote_base + r->x_dst_rel +
+                            static_cast<uint64_t>(row) * (hidden + sf_bytes);
+            } else if (is_meta) {
+                word = (lane == kFastWqeHeaderWords)
+                           ? (token_hi | (static_cast<uint64_t>(rows) * sizeof(uint64_t)))
+                           : (lane == kFastWqeHeaderWords + 1u ? (meta_src_base + flat_row0 * sizeof(uint64_t)) : 0ull);
+            } else if (is_ready) {
+                word = (lane == kFastWqeHeaderWords)
+                           ? (token_hi | static_cast<uint64_t>(sizeof(uint64_t)))
+                           : (lane == kFastWqeHeaderWords + 1u ? r->ready_src_addr : 0ull);
+            } else if (lane < kFastWqeHeaderWords + kFastWqeWordsPerSge * sge_num) {
+                const uint32_t sge_idx = (lane - kFastWqeHeaderWords) >> 1u;
+                const bool is_sf_sge = (sge_idx & 1u) != 0u;
+                const uint32_t elem_b = is_sf_sge ? sf_bytes : hidden;
+                const uint64_t src_b = is_sf_sge ? sf_base : x_base;
+                word = ((lane & 1u) != 0u) ? (src_b + static_cast<uint64_t>(token) * elem_b)
+                                           : (token_hi | static_cast<uint64_t>(elem_b));
+            }
+            out[bb * kFastWqeWordsPerBb + lane] = word;
+            continue;
+        }
+
         const uint32_t data_jobs = (rows + kFastWqeRowsPerJob - 1u) / kFastWqeRowsPerJob;
         const bool is_data = (rows > 0u) && (job_in_range < data_jobs);
         const bool is_sf = (rows > 0u) && (job_in_range >= data_jobs) && (job_in_range < 2u * data_jobs);
@@ -270,8 +356,6 @@ void vf_build_split32_wqes(
         const bool is_ready = (rows == 0u) ? (job_in_range == 0u) : (job_in_range == 2u * data_jobs + 1u);
         const uint32_t sub_job = is_sf ? (job_in_range - data_jobs) : job_in_range;
         const uint32_t row = sub_job * kFastWqeRowsPerJob;
-        const uint64_t exp_global = static_cast<uint64_t>(r->peer) * local_experts + r->e_local;
-        const uint64_t flat_row0 = exp_global * cap_per_exp + r->row_begin;
 
         uint32_t token = 0u;
         const bool is_addr_lane = (lane >= kFirstAddr) && (lane < kFirstAddr + 2u * kFastWqeRowsPerJob) &&
@@ -875,8 +959,12 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
     const uint64_t inbox_sf_base =
         run.workspace_base + run.regions.d_recv_inbox.offset + layout.inbox_sf_off;
 
+    const bool interleaved_inbox = flat_inbox_seq && (kSplit32WqeMode == 1u);
+    const uint32_t row_stride = H + sf_bytes;
+
     // Large-H fallback (H > kUbPullXStageBytes): row-by-row copy via mte_copy_bytes.
-    if (!capacity || H > kUbPullXStageBytes || sf_bytes > kUbPullSfStageBytes) {
+    if (!capacity || H > kUbPullXStageBytes || sf_bytes > kUbPullSfStageBytes ||
+        (interleaved_inbox && ((H % kMteAlignBytes != 0u) || (sf_bytes % kMteAlignBytes != 0u)))) {
         for (; m < valid && groups; ++m, --groups) {
             const uint32_t src = row_src[m];
             const bool from_inbox = (src != r);
@@ -886,8 +974,13 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
                 const uint64_t row_idx = flat_inbox_seq
                     ? static_cast<uint64_t>(row_payload_seq[m])
                     : (static_cast<uint64_t>(src) * layout.recv_payload_rows_per_src + row_payload_seq[m]);
-                src_x = inbox_x_base + row_idx * H;
-                src_sf = inbox_sf_base + row_idx * sf_bytes;
+                if (interleaved_inbox) {
+                    src_x = inbox_x_base + row_idx * row_stride;
+                    src_sf = src_x + H;
+                } else {
+                    src_x = inbox_x_base + row_idx * H;
+                    src_sf = inbox_sf_base + row_idx * sf_bytes;
+                }
             } else {
                 src_x = run.input_x + static_cast<uint64_t>(row_token[m]) * H;
                 src_sf = run.input_x_sf + static_cast<uint64_t>(row_token[m]) * sf_bytes;
@@ -897,6 +990,67 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
             mte_copy_bytes(ub_base, src_x, x1_slot_base + static_cast<uint64_t>(m) * H, H, l2_ld, kWriteThroughShare);
             mte_copy_bytes(ub_base, src_sf, sf1_slot_base + static_cast<uint64_t>(m) * sf_bytes, sf_bytes,
                            l2_ld, kWriteThroughShare);
+        }
+        return m;
+    }
+
+    if (interleaved_inbox) {
+        // Option 3-A fast path: 1 contiguous MTE2 (run_len * 5280 B) -> 2 hardware-strided MTE3 writes!
+        while (m < valid && groups) {
+            --groups;
+            const uint32_t pack_len = (valid - m < k_rows) ? (valid - m) : k_rows;
+            const uint32_t in_st = ring.acquire();
+            auto* ub_st = ub_base + kUbPullXOff + in_st * kUbMtePushStageBytes;
+
+            uint32_t off = 0u;
+            while (off < pack_len) {
+                const uint32_t cur = m + off;
+                const uint32_t src = row_src[cur];
+                const bool from_inbox = (src != r);
+                const uint32_t max_run = pack_len - off;
+                uint32_t run_len = 1u;
+                if (from_inbox && segment_end != nullptr) {
+                    const uint32_t end = segment_end[cur] < valid ? segment_end[cur] : valid;
+                    run_len = (end - cur < max_run) ? (end - cur) : max_run;
+                } else {
+                    while (run_len < max_run && row_src[cur + run_len] == src) {
+                        if (from_inbox ? row_payload_seq[cur + run_len] != row_payload_seq[cur] + run_len
+                                       : row_token[cur + run_len] != row_token[cur] + run_len) break;
+                        ++run_len;
+                    }
+                }
+                if (from_inbox) {
+                    const uint64_t row0_idx = static_cast<uint64_t>(row_payload_seq[cur]);
+                    const uint32_t bytes = run_len * row_stride;
+                    copy_gm_to_ub(ub_st + uint64_t{off} * row_stride,
+                                  reinterpret_cast<__gm__ uint8_t*>(
+                                      static_cast<uintptr_t>(inbox_x_base + row0_idx * row_stride)),
+                                  1u, bytes, bytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
+                } else {
+                    for (uint32_t k = 0u; k < run_len; ++k) {
+                        const uint32_t tok = row_token[cur + k];
+                        auto* dst_row_ub = ub_st + uint64_t{off + k} * row_stride;
+                        copy_gm_to_ub(dst_row_ub,
+                                      reinterpret_cast<__gm__ uint8_t*>(
+                                          static_cast<uintptr_t>(run.input_x + uint64_t{tok} * H)),
+                                      1u, H, H, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                        copy_gm_to_ub(dst_row_ub + H,
+                                      reinterpret_cast<__gm__ uint8_t*>(
+                                          static_cast<uintptr_t>(run.input_x_sf + uint64_t{tok} * sf_bytes)),
+                                      1u, sf_bytes, sf_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                    }
+                }
+                off += run_len;
+            }
+            ring.handoff(in_st);
+            asc_copy_ub2gm_align(
+                reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(x1_slot_base + uint64_t{m} * H)),
+                ub_st, pack_len, H, kWriteThroughShare, H, row_stride);
+            asc_copy_ub2gm_align(
+                reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(sf1_slot_base + uint64_t{m} * sf_bytes)),
+                ub_st + H, pack_len, sf_bytes, kWriteThroughShare, sf_bytes, row_stride);
+            ring.release(in_st);
+            m += pack_len;
         }
         return m;
     }

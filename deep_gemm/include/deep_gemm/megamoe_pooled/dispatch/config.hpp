@@ -118,6 +118,18 @@ inline constexpr uint32_t kSplit32ReadyRowsMask = 0x7fffffffu;
 #endif
 inline constexpr uint32_t kSplit32DeferE0Ready = static_cast<uint32_t>(DG_SPLIT32_DEFER_E0_READY);
 
+//   DG_SPLIT32_WQE_MODE:
+//     0 = 4-token/4-SGE X + 4-token/4-SGE SF + 1-BB Meta (baseline)
+//     1 = 2-token/4-SGE [X0,SF0,X1,SF1] interleaved (5280B/row) + 1-BB Meta; zero tiny SF WQEs;
+//         RX uses 1 contiguous MTE2 + 2 strided MTE3 writes (routed_x, routed_x_sf).
+//     2 = MTE2->UB->MTE3 packed contiguous [SF(sf_bytes) + Meta(8B) + pad] (32B-aligned) sent as
+//         ONE single 1-BB 1-SGE WQE + 2-token/2-SGE X WQEs.
+//     3 = same MTE-packed single 1-BB [SF+Meta] WQE + 1-token/1-SGE X WQEs (zero SGL overhead).
+#ifndef DG_SPLIT32_WQE_MODE
+#define DG_SPLIT32_WQE_MODE 0u
+#endif
+inline constexpr uint32_t kSplit32WqeMode = static_cast<uint32_t>(DG_SPLIT32_WQE_MODE);
+
 inline constexpr uint64_t kDispatchTileXRFastMagic = 0x4447465751453034ULL;     // "DGFWQE04"
 inline constexpr uint64_t kDispatchTileXRCompactMagic = 0x4447465751453035ULL;  // "DGFWQE05" (128 B compact QP)
 inline constexpr uint32_t kSimtWarpSize = 32u;
@@ -1169,8 +1181,14 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
 
     uint64_t r_payload_rows = 0u;
     if (!detail::mul_u64_safe(R, l.recv_payload_rows_per_src, r_payload_rows)) return l;
-    if (!detail::alloc_subregion(c_recv, r_payload_rows, s.hidden, l.inbox_payload_off)) return l;
-    if (!detail::alloc_subregion(c_recv, r_payload_rows, sf1_row_bytes(s.hidden), l.inbox_sf_off)) return l;
+    if (split32_mode && kSplit32WqeMode == 1u) {
+        // Interleaved [X (H bytes), SF (sf_bytes)] per row (5280 B/row at H=5120, 32B-aligned).
+        if (!detail::alloc_subregion(c_recv, r_payload_rows, l.row_payload_stride, l.inbox_payload_off)) return l;
+        l.inbox_sf_off = l.inbox_payload_off + s.hidden;
+    } else {
+        if (!detail::alloc_subregion(c_recv, r_payload_rows, s.hidden, l.inbox_payload_off)) return l;
+        if (!detail::alloc_subregion(c_recv, r_payload_rows, sf1_row_bytes(s.hidden), l.inbox_sf_off)) return l;
+    }
 
     if (split32_mode) {
         // 64 B isolated per-(e_local, src) 8 B count-in-Ready slots (6 * 64 * 64 B = 24 KiB).

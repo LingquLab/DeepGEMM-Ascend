@@ -35,16 +35,17 @@ namespace deep_gemm::megamoe_pooled::combine {
 inline constexpr uint32_t kSentinelPendingWindow = 64u;
 inline constexpr uint32_t kSentinelBatchLimit = 8u;
 inline constexpr uint32_t kSentinelMetaChunk = 1024u;
-// Stage 15P calibrated per-reducer head-start tokens (from Stage 15K/15O EP64
-// chrome_trace measurements, with S taking earliest-arriving [0, s_total) and R
-// taking interleaved [s_total, num_tokens)):
-// - F >= 1 (--shared 1): S starts zero-wait at C_data_done on [0, s_total);
-//                        head_start = 8 aligns R and S completion (~768-775 us).
-// - F == 0 (--shared 0): R starts ~75 us before C_data_done; head_start = 20
-//                        aligns R and S completion (~720-723 us).
-inline constexpr uint32_t kSentinelSharedHeadStartTokens = 8u;
+// Stage 15R calibrated per-reducer head-start tokens (from Stage 15Q EP64
+// chrome_trace_slowest_rank63.json: S finished at 772.3 us vs normal R at
+// 776.0-781.4 us on head_start=8 -> head_start=3 shifts ~3 tok from R to S
+// so S and R finish dead even around ~775-778 us on the slowest rank):
+// - F >= 1 (--shared 1): head_start = 3 -> 16S+16R: 15S=31-32 tok, 16R=34-35 tok.
+// - F == 0 (--shared 0): head_start = 20 -> 16S+16R: 15S=22-23 tok, 16R=42-43 tok.
+inline constexpr uint32_t kSentinelSharedHeadStartTokens = 3u;
 inline constexpr uint32_t kSentinelNoSharedHeadStartTokens = 20u;
-inline constexpr uint64_t kSentinelQuietBackoffCycles = 1024u;
+// ~1.0 us quiet poll interval at ~1.8 GHz (prevents HBM read-port contention
+// when waiting on unlanded remote rows; pre-G_end uses 2x = ~2.0 us).
+inline constexpr uint64_t kSentinelQuietBackoffCycles = 1800u;
 inline constexpr uint64_t kSentinelStartupBackoffCycles = 18000u;
 inline constexpr uint32_t kWqeBatch = 64u;
 inline constexpr uint32_t kQueueBytes = kWqeBatch * 64u;
@@ -199,18 +200,49 @@ __aicore__ inline ReduceRange reduce_range(uint32_t id, uint32_t n, uint32_t num
     return {begin, begin + q + (c_id < r ? 1u : 0u), 1u};
 }
 
-// Stage 15C/15H/15O/15P sentinel token assignment:
+// Stage 15R: Latin-square rotated token assignment for 5-pool R cores over
+// [s_total, num_tokens) so g.reduce=16 never resonates with (rank % 16)
+// balanced routing (eliminates slow-rank concentration on 1-2 R cores).
+__aicore__ inline uint32_t sentinel_rotated_token(uint32_t s_total, uint32_t slot,
+                                                  uint32_t g_reduce, uint32_t chunk) {
+    uint32_t off = slot + (chunk % g_reduce);
+    if (off >= g_reduce) off -= g_reduce;
+    return s_total + chunk * g_reduce + off;
+}
+__aicore__ inline uint32_t sentinel_rotated_count(uint32_t s_total, uint32_t num_tokens,
+                                                  uint32_t slot, uint32_t g_reduce) {
+    if (s_total >= num_tokens || !g_reduce) return 0u;
+    const uint32_t rem = num_tokens - s_total;
+    const uint32_t full = rem / g_reduce;
+    const uint32_t tail = rem % g_reduce;
+    uint32_t off = slot + (full % g_reduce);
+    if (off >= g_reduce) off -= g_reduce;
+    return full + (off < tail ? 1u : 0u);
+}
+
+// Stage 15C/15H/15O/15P/15R sentinel token assignment:
 // - Interleave tokens across dedicated reducers so early/late arriving tokens
 //   balance uniformly across every reducer core.
 // - When dedicated reducers >= 16:
 //   - Standalone (collab_5pool == false): give 100% of tokens to R0..R(g.reduce-1)
 //     so late-entering S1..S(g.send-1) never straggle the critical path (bit-identical
 //     to locked golden Stage 15E).
-//   - 5-pool (collab_5pool == true, Stage 15P): Dispatch/Combine send tokens in
-//     ascending order (0 -> num_tokens-1), so give S1..S(g.send-1) the earliest-
-//     arriving contiguous prefix [0, s_total) (100% landed in HBM by C_data_done,
-//     zero idle wait!) and give R0..R(g.reduce-1) the interleaved suffix
-//     [s_total, num_tokens) so all 31 Reduce workers finish together.
+//   - 5-pool (collab_5pool == true, Stage 15P/15R): give S1..S(g.send-1) the
+//     earliest-arriving contiguous prefix [0, s_total) (100% landed in HBM by
+//     C_data_done, zero idle wait!) and give R0..R(g.reduce-1) the Latin-square
+//     rotated suffix [s_total, num_tokens) (encoded in ReduceRange as
+//     begin = s_total, end = num_tokens, stride = g.reduce when rotated).
+__aicore__ inline uint32_t sentinel_collab_prefix(uint32_t n, uint32_t num_tokens,
+                                                  bool collab_5pool, uint32_t flags,
+                                                  uint32_t head_start) {
+    if (!collab_5pool || !num_tokens || n <= 1u) return 0u;
+    const auto g = groups(n, flags);
+    if (!g.send || g.reduce < 16u || g.send <= 1u) return 0u;
+    const uint32_t collab = g.send - 1u;
+    const uint32_t extra = g.reduce * head_start;
+    if (num_tokens <= extra) return 0u;
+    return ((num_tokens - extra) * collab) / (g.reduce + collab);
+}
 __aicore__ inline ReduceRange sentinel_reduce_range(uint32_t id, uint32_t n, uint32_t num_tokens,
                                                     bool collab_5pool = false,
                                                     uint32_t flags = 0u,
@@ -221,15 +253,8 @@ __aicore__ inline ReduceRange sentinel_reduce_range(uint32_t id, uint32_t n, uin
     const auto g = groups(n, flags);
     if (!g.send || !g.reduce) return {num_tokens, num_tokens, 1u};
     if (g.reduce >= 16u) {
-        uint32_t s_total = 0u;
+        const uint32_t s_total = sentinel_collab_prefix(n, num_tokens, collab_5pool, flags, head_start);
         const uint32_t collab = g.send - 1u;
-        if (collab_5pool && collab) {
-            // Pure 32-bit math to avoid CCE __multi3 64-bit udiv lowering.
-            const uint32_t extra = g.reduce * head_start;
-            if (num_tokens > extra) {
-                s_total = ((num_tokens - extra) * collab) / (g.reduce + collab);
-            }
-        }
         if (id >= g.send) {
             const uint32_t slot = id - g.send;
             const uint32_t begin = s_total + slot;

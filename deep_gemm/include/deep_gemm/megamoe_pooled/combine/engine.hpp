@@ -910,7 +910,7 @@ struct Engine {
     uint32_t prefetch_stage = 0;
     TokenPlan prefetched_plan{};
 
-    // Stage 15B/15C/15Q: Dual-bank 512B-tail 2B in-place sentinel streaming Reduce state.
+    // Stage 15B/15C/15Q/15R: Dual-bank 512B-tail 2B in-place sentinel streaming Reduce state.
     // Pending items live in UB via io.sentinel_cache() (kPlanCacheOffset, 0 GM stack spills).
     uint64_t sentinel_pending_mask = 0u;
     uint32_t sentinel_cursor = 0u;
@@ -918,8 +918,12 @@ struct Engine {
     uint32_t sentinel_scan_cursor = 0u;
     uint32_t sentinel_stage = 0u;
     uint32_t sentinel_streak = 0u;
+    uint32_t sentinel_rot_base = 0u;
+    uint32_t sentinel_rot_chunk = 0u;
     bool sentinel_initialized = false;
     bool sentinel_any_launched = false;
+    bool sentinel_is_5pool = false;
+    bool sentinel_rotated = false;
 
     template <class IdPtr>
     __aicore__ bool resolve_token(uint32_t token, IdPtr ids, uint32_t& count) {
@@ -1073,14 +1077,77 @@ struct Engine {
     }
 
     __aicore__ bool fill_sentinel_pending_batch() {
+        const auto& shape = io.run.shape;
+        auto* cache = io.sentinel_cache();
+        if (sentinel_rotated) {
+            const uint32_t slot = id - g.send;
+            if (sentinel_rot_base + sentinel_rot_chunk * g.reduce >= shape.num_tokens ||
+                ~sentinel_pending_mask == 0ull) return true;
+            if (sentinel_any_launched) {
+                io.finish_reduce();
+                sentinel_stage = 0u;
+                sentinel_any_launched = false;
+            }
+            while (~sentinel_pending_mask != 0ull) {
+                const uint32_t chunk_begin = sentinel_rot_base + sentinel_rot_chunk * g.reduce;
+                if (chunk_begin >= shape.num_tokens) break;
+                if (io.local_stopped(true)) return false;
+                const uint32_t avail = shape.num_tokens - chunk_begin;
+                const uint32_t chunk_len = avail < kSentinelMetaChunk ? avail : kSentinelMetaChunk;
+                const uint32_t chunk_end = chunk_begin + chunk_len;
+                io.prepare_token_meta(chunk_begin, chunk_len);
+                bool ok = true;
+                while (~sentinel_pending_mask != 0ull) {
+                    const uint32_t row_base = sentinel_rot_base + sentinel_rot_chunk * g.reduce;
+                    if (row_base >= chunk_end) break;
+                    const uint32_t tok = sentinel_rotated_token(sentinel_rot_base, slot, g.reduce, sentinel_rot_chunk);
+                    if (tok >= chunk_end) {
+                        if (chunk_end == shape.num_tokens || row_base + g.reduce <= chunk_end) {
+                            ++sentinel_rot_chunk;
+                            continue;
+                        }
+                        break;
+                    }
+                    ++sentinel_rot_chunk;
+                    if (tok >= shape.num_tokens) continue;
+                    const uint32_t local_i = tok - chunk_begin;
+                    const uint32_t mask = io.expect_cached(local_i);
+                    if (shape.num_topk < 32u && mask >> shape.num_topk) {
+                        fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kReturnSlot, tok, 0, mask);
+                        ok = false;
+                        break;
+                    }
+                    const uint32_t idx = first_set_bit(~sentinel_pending_mask);
+                    auto* dst = cache + idx;
+                    dst->token = tok;
+                    dst->probed = 0u;
+                    dst->pad = 0u;
+                    uint32_t cnt = 0u;
+                    for (uint32_t k = 0u; k < shape.num_topk; ++k) {
+                        if (!(mask & (uint32_t{1} << k))) continue;
+                        const uint32_t u = io.mapping_cached(local_i, k);
+                        if (u >= uint64_t{shape.num_topk} * shape.num_max_tokens_per_rank) {
+                            fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kReturnSlot, tok, 0, u);
+                            ok = false;
+                            break;
+                        }
+                        dst->ids[cnt++] = u;
+                    }
+                    if (!ok) break;
+                    dst->count = static_cast<uint16_t>(cnt);
+                    sentinel_pending_mask |= uint64_t{1} << idx;
+                }
+                io.finish_token_meta();
+                if (!ok) return false;
+            }
+            return true;
+        }
         if (sentinel_cursor >= tokens.end || ~sentinel_pending_mask == 0ull) return true;
         if (sentinel_any_launched) {
             io.finish_reduce();
             sentinel_stage = 0u;
             sentinel_any_launched = false;
         }
-        const auto& shape = io.run.shape;
-        auto* cache = io.sentinel_cache();
         while (sentinel_cursor < tokens.end && ~sentinel_pending_mask != 0ull) {
             if (io.local_stopped(true)) return false;
             const uint32_t chunk_begin = sentinel_cursor;
@@ -1127,18 +1194,27 @@ struct Engine {
     __aicore__ bool init_sentinel_state(bool w_done, bool g_done, bool from_tail_wait) {
         const auto& run = io.run;
         const bool collab_5pool = w_done;
+        sentinel_is_5pool = w_done;
+        sentinel_rotated = w_done && id >= g.send && g.reduce >= 16u;
+        sentinel_rot_base = sentinel_rotated
+            ? sentinel_collab_prefix(workers, run.shape.num_tokens, collab_5pool,
+                                     run.flags, sentinel_head_start())
+            : 0u;
+        sentinel_rot_chunk = 0u;
         tokens = sentinel_reduce_range(id, workers, run.shape.num_tokens, collab_5pool,
                                        run.flags, sentinel_head_start());
         next_token = tokens.begin;
         sentinel_cursor = tokens.begin;
-        sentinel_remaining = tokens.count();
+        sentinel_remaining = sentinel_rotated
+            ? sentinel_rotated_count(sentinel_rot_base, run.shape.num_tokens, id - g.send, g.reduce)
+            : tokens.count();
         sentinel_pending_mask = 0u;
         sentinel_scan_cursor = 0u;
         sentinel_stage = 0u;
-        // Stage 15Q: 5-pool S workers own the earliest-arriving prefix [0, s_total)
+        // Stage 15Q/15R: 5-pool S workers own the earliest-arriving prefix [0, s_total)
         // which is already landed in HBM by C_data_done; start directly in
-        // speculative streaming mode (0 scalar GM probes) and let the in-UB
-        // 512B-tail sentinel check guarantee bit-exact retry on any late row.
+        // speculative streaming mode (0 scalar GM probes). 5-pool R workers use
+        // probe-gated full-ready continuous batches (no blind speculative misses).
         sentinel_streak = (w_done && id > 0u && id < g.send) ? kSentinelBatchLimit : 0u;
         sentinel_any_launched = false;
         if (sentinel_remaining > 0u && !fill_sentinel_pending_batch()) return false;
@@ -1173,6 +1249,7 @@ struct Engine {
         io.prefetch(sentinel_stage, cur.token, cur.ids, cur.count);
         bool has_prev = false;
         bool stop_after_next = false;
+        uint32_t consecutive_misses = 0u;
         uint32_t prev_out = 0u;
         uint32_t prev_idx = 0u;
         uint32_t prev_token = 0u;
@@ -1197,9 +1274,20 @@ struct Engine {
                     sentinel_pending_mask &= ~(uint64_t{1} << prev_idx);
                     --sentinel_remaining;
                     ++sentinel_streak;
+                    consecutive_misses = 0u;
                 } else {
-                    sentinel_streak = 0u;
-                    if (speculative_mode) stop_after_next = true;
+                    ++consecutive_misses;
+                    if (speculative_mode) {
+                        // Stage 15R: On S's prefix [0, s_total), tolerate 1 isolated
+                        // late token without aborting the continuous pipeline; drop
+                        // back to coarse probe only on >=2 consecutive misses.
+                        if (consecutive_misses >= 2u) {
+                            sentinel_streak = 0u;
+                            stop_after_next = true;
+                        }
+                    } else {
+                        sentinel_streak = 0u;
+                    }
                 }
             }
             prev_out = out;
@@ -1220,7 +1308,10 @@ struct Engine {
                 --sentinel_remaining;
                 ++sentinel_streak;
             } else {
-                sentinel_streak = 0u;
+                ++consecutive_misses;
+                if (!speculative_mode || consecutive_misses >= 2u) {
+                    sentinel_streak = 0u;
+                }
             }
         }
     }
@@ -1228,12 +1319,13 @@ struct Engine {
     __aicore__ void reduce_sentinel() {
         const auto& run = io.run;
         if (!reduce_ready) {
-            // Stage 15J/15O/15P/15Q: In 5-pool execution, R pre-clears inactive_bank
-            // & pre-loads its UB sentinel_cache() at W_end (~400 us), while S1..S(send-1)
-            // pre-load their prefix [0, s_total) into UB during tail_wait and launch
-            // continuous speculative streaming right after C_NotifyReady (0 scalar probes,
-            // 0 GM stack spills, 0 8-token batch flushes). Standalone (w_end != epoch)
-            // preserves locked golden Stage 15E.
+            // Stage 15J/15O/15P/15Q/15R: In 5-pool execution, R pre-clears
+            // inactive_bank & pre-loads its Latin-square rotated UB sentinel_cache()
+            // at W_end (~400 us) and streams probe-gated full-ready continuous batches
+            // (zero blind speculative storms), while S1..S(send-1) pre-load their
+            // prefix [0, s_total) into UB during tail_wait and launch continuous
+            // speculative streaming right after C_NotifyReady (0 scalar probes).
+            // Standalone (w_end != epoch) preserves locked golden Stage 15E.
             if (!sentinel_initialized) {
                 const bool w_done = (io.load_relaxed(run.regions.w_end) == run.epoch);
                 const bool g_done = (io.load_relaxed(run.regions.g_end) == run.epoch);
@@ -1259,19 +1351,27 @@ struct Engine {
         if (sentinel_remaining > 0u) {
             if (io.local_stopped(true)) return;
             if (!fill_sentinel_pending_batch()) return;
-            const bool speculative = sentinel_streak >= kSentinelBatchLimit;
+            // Stage 15R: In 5-pool mode, dedicated R workers run concurrently
+            // with skewed 64-rank senders; probe ALL currently ready tokens
+            // (uncapped, monotonic per-row probed cursor) and stream them in one
+            // unbroken 3-stage pipeline with zero blind speculative misses.
+            // 5-pool S workers (earliest prefix) and standalone retain speculative mode.
+            const bool allow_speculative = !(sentinel_is_5pool && id >= g.send);
+            const bool speculative = allow_speculative && (sentinel_streak >= kSentinelBatchLimit);
             const uint32_t shift = sentinel_scan_cursor & 63u;
             uint64_t batch_mask = 0u;
             if (speculative) {
                 // Zero-copy register bitmask: stream all pending tokens continuously.
                 batch_mask = sentinel_pending_mask;
             } else {
+                const uint32_t probe_cap = (sentinel_is_5pool && id >= g.send)
+                    ? kSentinelPendingWindow : kSentinelBatchLimit;
                 uint32_t n = 0u;
                 uint64_t rot = shift ? ((sentinel_pending_mask >> shift) | (sentinel_pending_mask << (64u - shift)))
                                      : sentinel_pending_mask;
                 uint32_t last_idx = sentinel_scan_cursor;
                 auto* cache = io.sentinel_cache();
-                while (rot && n < kSentinelBatchLimit) {
+                while (rot && n < probe_cap) {
                     const uint32_t bit = first_set_bit(rot);
                     rot &= ~(uint64_t{1} << bit);
                     const uint32_t idx = (bit + shift) & 63u;
@@ -1292,7 +1392,8 @@ struct Engine {
             } else {
                 if (DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND &&
                     io.load_relaxed(run.regions.g_end) != run.epoch) {
-                    for (uint32_t b = 0u; b < 4u; ++b) io.sentinel_backoff();
+                    io.sentinel_backoff();
+                    io.sentinel_backoff();
                 } else {
                     io.sentinel_backoff();
                 }

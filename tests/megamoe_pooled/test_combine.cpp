@@ -273,6 +273,7 @@ struct IO {
     bool reduce_sentinel_commit(uint32_t t, uint32_t out);
     void reset_inactive_bank(uint32_t reduce_id, uint32_t num_reducers);
     void sentinel_backoff() {}
+    void sentinel_startup_backoff() {}
     bool is_mte_peer(uint32_t peer) const;
     void flush_ready() { ++ready_flushes; }
     uint32_t transport_error() const { return fault; }

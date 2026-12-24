@@ -1163,13 +1163,20 @@ struct Engine {
     __aicore__ void reduce_sentinel() {
         const auto& run = io.run;
         if (!reduce_ready) {
-            // Strictly gate on route_ready AND g_end == epoch so 5-pool Reduce
-            // never contends with concurrent W/G/S HBM/L2 traffic.
-            if (io.load_relaxed(run.regions.route_ready) != run.epoch ||
-                io.load_relaxed(run.regions.g_end) != run.epoch) return;
-            io.acquire_barrier();
-            if (workers > 1u && worker_stopped(StopSite::reduce)) return;
+            // Stage 15G: In 5-pool execution, Pool S finishes at S_end (48-97 us
+            // before G_end) while Pool D/W/S are idle and inactive_bank is cold.
+            // Pre-clear inactive_bank and batch-load TokenPlans once
+            // (route_ready && s_end) are visible, skipping standalone's 10 us
+            // startup backoff, then wait quietly for g_end so C_Reduce starts
+            // immediately at G_end + ~0 us with 0 sentinel polling before G_end.
+            // In standalone mode (s_end != epoch), gate everything on g_end.
             if (!sentinel_initialized) {
+                const bool s_done = (io.load_relaxed(run.regions.s_end) == run.epoch);
+                const bool g_done = (io.load_relaxed(run.regions.g_end) == run.epoch);
+                if ((!s_done && !g_done) ||
+                    io.load_relaxed(run.regions.route_ready) != run.epoch) return;
+                io.acquire_barrier();
+                if (workers > 1u && worker_stopped(StopSite::reduce)) return;
                 tokens = sentinel_reduce_range(id, workers, run.shape.num_tokens);
                 next_token = tokens.begin;
                 sentinel_cursor = tokens.begin;
@@ -1180,14 +1187,8 @@ struct Engine {
                 sentinel_streak = 0u;
                 sentinel_any_launched = false;
                 if (sentinel_remaining > 0u && !fill_sentinel_pending_batch()) return;
-                // Stage 15C/15D: Reset the completely cold inactive bank on
-                // dedicated reducers R0..R(g.reduce-1) only. When the first
-                // owned token has not yet arrived (standalone t=7 us while
-                // S0..S7 launch initial WQE batches), yield ~10 us so Send
-                // startup is uncontended; on 5-pool post-G_end, tokens are
-                // already landed so startup backoff is skipped (0 cycles).
                 if (id >= g.send) {
-                    if (sentinel_remaining > 0u && sentinel_pending_mask) {
+                    if (!s_done && sentinel_remaining > 0u && sentinel_pending_mask) {
                         const uint32_t first_idx = first_set_bit(sentinel_pending_mask);
                         auto& first_item = sentinel_pending[first_idx];
                         if (!io.probe_token_coarse(first_item.token, first_item.ids,
@@ -1198,8 +1199,14 @@ struct Engine {
                     io.reset_inactive_bank(id - g.send, g.reduce);
                 }
                 sentinel_initialized = true;
+                if (!g_done) return;
+                reduce_ready = true;
+            } else {
+                if (io.load_relaxed(run.regions.g_end) != run.epoch) return;
+                io.acquire_barrier();
+                if (workers > 1u && worker_stopped(StopSite::reduce)) return;
+                reduce_ready = true;
             }
-            reduce_ready = true;
         }
 
         if (sentinel_remaining > 0u) {

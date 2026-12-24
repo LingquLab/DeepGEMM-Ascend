@@ -122,6 +122,7 @@ struct IO {
         return load(run.regions.c_private_progress, i);
     }
     void release_barrier() const {}
+    void store_relaxed(const RegionEntry& r, uint64_t i, uint32_t value) { store(r, i, value); }
     void private_store_relaxed(uint64_t i, uint32_t value) { private_store(i, value); }
     void private_store(uint64_t i, uint32_t value) {
         REQUIRE(mte.idle());

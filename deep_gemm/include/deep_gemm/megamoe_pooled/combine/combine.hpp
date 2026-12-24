@@ -65,6 +65,9 @@ struct DeviceIO {
         acquire_barrier();
         return value;
     }
+    __aicore__ void store_relaxed(const RegionEntry& region, uint64_t index, uint32_t value) {
+        DeviceMemOps::store32(signal_ptr(run.workspace_base, region, index), value);
+    }
     __aicore__ void store(const RegionEntry& region, uint64_t index, uint32_t value) {
         release_signal_scalar(signal_ptr(run.workspace_base, region, index), value);
     }

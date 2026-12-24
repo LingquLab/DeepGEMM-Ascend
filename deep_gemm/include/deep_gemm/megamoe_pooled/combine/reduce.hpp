@@ -79,22 +79,27 @@ struct Reducer {
     }
 
     __aicore__ bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count) const {
-        const uint64_t row_bytes = uint64_t{run.shape.hidden} * 2u;
-        const uint64_t last_chunk_off = ((row_bytes - 1u) / kCombineReturnRowAlignBytes) * kCombineReturnRowAlignBytes;
-        const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
-        const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
-            return_bank_offset(run.shape, run.epoch) + last_chunk_off;
-        for (uint32_t k = 0u; k < count; ++k) {
-            const auto* ptr = reinterpret_cast<__gm__ const uint32_t*>(ret_base + uint64_t{ids[k]} * row_stride);
-            if (static_cast<uint16_t>(DeviceMemOps::load32(ptr)) == kCombineSentinelBF16) return false;
+        if constexpr (RMS || std::is_same_v<Out, float>) {
+            (void)t; (void)ids; (void)count;
+            return true;
+        } else {
+            const uint32_t row_bytes = run.shape.hidden * 2u;
+            const uint32_t last_chunk_off = (row_bytes - 1u) & ~static_cast<uint32_t>(kCombineReturnRowAlignBytes - 1u);
+            const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
+            const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
+                return_bank_offset(run.shape, run.epoch) + last_chunk_off;
+            for (uint32_t k = 0u; k < count; ++k) {
+                const auto* ptr = reinterpret_cast<__gm__ const uint32_t*>(ret_base + uint64_t{ids[k]} * row_stride);
+                if (static_cast<uint16_t>(DeviceMemOps::load32(ptr)) == kCombineSentinelBF16) return false;
+            }
+            if (run.shape.num_shared_experts) {
+                const uint64_t sh_base = run.workspace_base + run.regions.shared_out.offset +
+                    shared_out_bank_offset(run.shape, run.epoch) + last_chunk_off;
+                const auto* ptr = reinterpret_cast<__gm__ const uint32_t*>(sh_base + uint64_t{t} * row_stride);
+                if (static_cast<uint16_t>(DeviceMemOps::load32(ptr)) == kCombineSentinelBF16) return false;
+            }
+            return true;
         }
-        if (run.shape.num_shared_experts) {
-            const uint64_t sh_base = run.workspace_base + run.regions.shared_out.offset +
-                shared_out_bank_offset(run.shape, run.epoch) + last_chunk_off;
-            const auto* ptr = reinterpret_cast<__gm__ const uint32_t*>(sh_base + uint64_t{t} * row_stride);
-            if (static_cast<uint16_t>(DeviceMemOps::load32(ptr)) == kCombineSentinelBF16) return false;
-        }
-        return true;
     }
 
     __aicore__ bool reduce_sentinel_try(uint32_t t, const uint32_t* ids, uint32_t count) {
@@ -144,52 +149,62 @@ struct Reducer {
     }
 
     __aicore__ void reset_inactive_bank(uint32_t reduce_id, uint32_t num_reducers) {
-        if (!ub.ok || !num_reducers || reduce_id >= num_reducers) return;
-        const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
-        const uint64_t chunks_per_row = row_stride / kCombineReturnRowAlignBytes;
-        if (!chunks_per_row) return;
-        // finish() has already drained all MTE2/V/MTE3 events; ub.input[0] is
-        // 512B-aligned and free to hold the 256B 0xFFFF template.
-        auto* tmpl_u32 = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(ub.input[0]));
-        auto* tmpl_u8 = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(ub.input[0]));
-        mega_moe::vf_fill_sentinel<sizeof(vector_uint32_t)>(tmpl_u32);
-        fence<PIPE_V, PIPE_MTE3>(4u);
+        if constexpr (RMS || std::is_same_v<Out, float>) {
+            (void)reduce_id; (void)num_reducers;
+            return;
+        } else {
+            if (!ub.ok || !num_reducers || reduce_id >= num_reducers) return;
+            const uint32_t row_stride = static_cast<uint32_t>(return_row_stride_bytes(run.shape.hidden));
+            const uint32_t chunks_per_row = row_stride >> 9u;
+            if (!chunks_per_row) return;
+            // finish() has already drained all MTE2/V/MTE3 events; ub.input[0] is
+            // 512B-aligned and free to hold the 256B 0xFFFF template.
+            auto* tmpl_u32 = reinterpret_cast<__ubuf__ uint32_t*>(static_cast<uintptr_t>(ub.input[0]));
+            auto* tmpl_u8 = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(ub.input[0]));
+            mega_moe::vf_fill_sentinel<sizeof(vector_uint32_t)>(tmpl_u32);
+            fence<PIPE_V, PIPE_MTE3>(4u);
 
-        const uint64_t total_ret_rows = uint64_t{run.shape.num_topk} * run.shape.num_max_tokens_per_rank;
-        const uint64_t ret_per = (total_ret_rows + num_reducers - 1u) / num_reducers;
-        const uint64_t ret_begin = uint64_t{reduce_id} * ret_per;
-        const uint64_t ret_end = (ret_begin + ret_per < total_ret_rows) ? (ret_begin + ret_per) : total_ret_rows;
-        if (ret_begin < ret_end) {
-            const uint64_t blocks = (ret_end - ret_begin) * chunks_per_row;
-            auto* dst = reinterpret_cast<__gm__ uint8_t*>(
-                run.workspace_base + run.regions.return_buf.offset +
-                return_bank_offset(run.shape, run.epoch, true) + ret_begin * row_stride);
-            for (uint64_t b = 0u; b < blocks; b += 65535u) {
-                const uint16_t n = static_cast<uint16_t>((blocks - b < 65535u) ? (blocks - b) : 65535u);
-                asc_copy_ub2gm_align(dst + b * kCombineReturnRowAlignBytes, tmpl_u8,
-                                     n, 32u, asc_store_l2_cache_mode::NOTALLOC_CLEAN,
-                                     static_cast<uint32_t>(kCombineReturnRowAlignBytes), 0u);
-            }
-        }
-        if (run.shape.num_shared_experts && run.regions.shared_out.bytes > 0u) {
-            const uint64_t total_sh_rows = run.shape.num_max_tokens_per_rank;
-            const uint64_t sh_per = (total_sh_rows + num_reducers - 1u) / num_reducers;
-            const uint64_t sh_begin = uint64_t{reduce_id} * sh_per;
-            const uint64_t sh_end = (sh_begin + sh_per < total_sh_rows) ? (sh_begin + sh_per) : total_sh_rows;
-            if (sh_begin < sh_end) {
-                const uint64_t blocks = (sh_end - sh_begin) * chunks_per_row;
-                auto* dst = reinterpret_cast<__gm__ uint8_t*>(
-                    run.workspace_base + run.regions.shared_out.offset +
-                    shared_out_bank_offset(run.shape, run.epoch, true) + sh_begin * row_stride);
-                for (uint64_t b = 0u; b < blocks; b += 65535u) {
-                    const uint16_t n = static_cast<uint16_t>((blocks - b < 65535u) ? (blocks - b) : 65535u);
-                    asc_copy_ub2gm_align(dst + b * kCombineReturnRowAlignBytes, tmpl_u8,
-                                         n, 32u, asc_store_l2_cache_mode::NOTALLOC_CLEAN,
+            // Use 32-bit counters and power-of-2 burst step (32768 < 65535) so
+            // LLVM CCE never lowers 64-bit udiv / trip-count to __multi3.
+            constexpr uint32_t kBurstMax = 32768u;
+            const uint32_t total_ret_rows = run.shape.num_topk * run.shape.num_max_tokens_per_rank;
+            const uint32_t ret_per = (total_ret_rows + num_reducers - 1u) / num_reducers;
+            const uint32_t ret_begin = reduce_id * ret_per;
+            const uint32_t ret_end = (ret_begin + ret_per < total_ret_rows) ? (ret_begin + ret_per) : total_ret_rows;
+            if (ret_begin < ret_end) {
+                uint32_t rem = (ret_end - ret_begin) * chunks_per_row;
+                uint64_t addr = run.workspace_base + run.regions.return_buf.offset +
+                    return_bank_offset(run.shape, run.epoch, true) + uint64_t{ret_begin} * row_stride;
+                while (rem > 0u) {
+                    const uint32_t n = rem < kBurstMax ? rem : kBurstMax;
+                    asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(addr), tmpl_u8,
+                                         static_cast<uint16_t>(n), 32u, asc_store_l2_cache_mode::NOTALLOC_CLEAN,
                                          static_cast<uint32_t>(kCombineReturnRowAlignBytes), 0u);
+                    addr += uint64_t{n} << 9u;
+                    rem -= n;
                 }
             }
+            if (run.shape.num_shared_experts && run.regions.shared_out.bytes > 0u) {
+                const uint32_t total_sh_rows = run.shape.num_max_tokens_per_rank;
+                const uint32_t sh_per = (total_sh_rows + num_reducers - 1u) / num_reducers;
+                const uint32_t sh_begin = reduce_id * sh_per;
+                const uint32_t sh_end = (sh_begin + sh_per < total_sh_rows) ? (sh_begin + sh_per) : total_sh_rows;
+                if (sh_begin < sh_end) {
+                    uint32_t rem = (sh_end - sh_begin) * chunks_per_row;
+                    uint64_t addr = run.workspace_base + run.regions.shared_out.offset +
+                        shared_out_bank_offset(run.shape, run.epoch, true) + uint64_t{sh_begin} * row_stride;
+                    while (rem > 0u) {
+                        const uint32_t n = rem < kBurstMax ? rem : kBurstMax;
+                        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(addr), tmpl_u8,
+                                             static_cast<uint16_t>(n), 32u, asc_store_l2_cache_mode::NOTALLOC_CLEAN,
+                                             static_cast<uint32_t>(kCombineReturnRowAlignBytes), 0u);
+                        addr += uint64_t{n} << 9u;
+                        rem -= n;
+                    }
+                }
+            }
+            fence<PIPE_MTE3, PIPE_S>(4u);
         }
-        fence<PIPE_MTE3, PIPE_S>(4u);
     }
 
     __aicore__ void prefetch(uint32_t stage, uint32_t t, const uint32_t* ids, uint32_t count) {

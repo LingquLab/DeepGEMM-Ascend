@@ -67,7 +67,9 @@ inline RankProfileSummary summarize_rank_profile(
     s.total_wall_us = rel_us(t_max, t0, cycles_per_us);
 
     for (uint32_t pid = 0u; pid < p::kNumPools; ++pid) {
-        const uint32_t n = run.pool_map.pool_size[pid];
+        const uint32_t n = (pid == static_cast<uint32_t>(p::PoolId::kC))
+                               ? p::combine::effective_pool_size(run)
+                               : run.pool_map.pool_size[pid];
         uint64_t p_min_en = std::numeric_limits<uint64_t>::max();
         uint64_t p_max_ex = 0u;
         uint64_t w_min = std::numeric_limits<uint64_t>::max();
@@ -551,7 +553,9 @@ inline void write_chrome_trace_json(
 
     uint64_t t0 = std::numeric_limits<uint64_t>::max();
     for (uint32_t pid = 0u; pid < p::kNumPools; ++pid) {
-        const uint32_t n = run.pool_map.pool_size[pid];
+        const uint32_t n = (pid == static_cast<uint32_t>(p::PoolId::kC))
+                               ? p::combine::effective_pool_size(run)
+                               : run.pool_map.pool_size[pid];
         for (uint32_t i = 0u; i < n && i < kMaxProfileWorkersPerPool; ++i) {
             const auto& e = prof.env[pid][i];
             if (e.valid != 0u && e.entry_cycle > 0u) t0 = std::min(t0, e.entry_cycle);
@@ -580,7 +584,9 @@ inline void write_chrome_trace_json(
         std::fprintf(f, "%s{\"name\":\"process_name\",\"ph\":\"M\",\"pid\":%u,\"tid\":0,\"args\":{\"name\":\"%s\"}}\n",
                      first ? "" : ",", pid, kPoolNames[pid]);
         first = false;
-        const uint32_t n = run.pool_map.pool_size[pid];
+        const uint32_t n = (pid == static_cast<uint32_t>(p::PoolId::kC))
+                               ? p::combine::effective_pool_size(run)
+                               : run.pool_map.pool_size[pid];
         for (uint32_t i = 0u; i < n && i < kMaxProfileWorkersPerPool; ++i) {
             const auto& e = prof.env[pid][i];
             if (e.valid != 0u && e.exit_cycle >= e.entry_cycle) {

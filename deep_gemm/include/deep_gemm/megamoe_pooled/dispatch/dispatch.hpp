@@ -2125,6 +2125,31 @@ struct DeviceIO {
     __aicore__ uint32_t payload_batch_rows() const { return kDefaultPayloadBatchRows; }
     __aicore__ uint32_t trace_lane_capacity_override() const { return 0u; }
 
+    __aicore__ bool try_load_host_layout(
+        DispatchPrivateLayout& out, bool compact_rid, uint32_t in_ws_trace_cap
+    ) const {
+        if (run.regions.d_send_staging.bytes <
+            kDispatchHostLayoutFixedOff + sizeof(HostCachedDispatchLayout)) {
+            return false;
+        }
+        auto* gm_cached = region_ptr<uint8_t>(
+            run.workspace_base, run.regions.d_send_staging, kDispatchHostLayoutFixedOff);
+        copy_gm_to_ub(ub_base, gm_cached, 1u,
+                      static_cast<uint32_t>(sizeof(HostCachedDispatchLayout)),
+                      static_cast<uint32_t>(sizeof(HostCachedDispatchLayout)));
+        pipe_fence<PIPE_MTE2, PIPE_S>(5u);
+        auto* ub_cached = reinterpret_cast<__ubuf__ const HostCachedDispatchLayout*>(ub_base);
+        if (!host_dispatch_layout_matches_ptr(
+                ub_cached, run.shape, compact_rid,
+                src_slot_cap_override(), recv_slot_cap_override(),
+                send_staging_rows_override(), payload_batch_rows(),
+                in_ws_trace_cap, pool_size, is_split32_16tx16rx(run))) {
+            return false;
+        }
+        copy_dispatch_private_layout_from(out, &ub_cached->layout);
+        return true;
+    }
+
     __aicore__ void barrier_ddr() const { DeviceMemOps::barrier_ddr(); }
     __aicore__ void backoff() const { DeviceMemOps::backoff(kDefaultBackoffCycles); }
     __aicore__ bool stopped() const {
@@ -6124,7 +6149,94 @@ struct DeviceIO {
 namespace deep_gemm::megamoe_pooled {
 
 template <bool kEnableTrace>
-__aicore__ inline void run_dispatch_pool_impl(
+__attribute__((noinline)) __aicore__ void run_dispatch_split32_fast(
+    const RunConfig& run, uint32_t local_id, uint32_t pool_size,
+    __ubuf__ uint8_t* ub_window,
+    __gm__ uint64_t* external_trace_buf = nullptr, uint32_t external_trace_cap = 0u
+) {
+    if (pool_size == 0u || local_id >= pool_size) return;
+
+    dispatch::DeviceIO io(run, local_id, pool_size, ub_window);
+    const bool compact_rid = dispatch::is_compact_return_id(run);
+    const uint32_t in_ws_trace_cap =
+        (external_trace_buf == nullptr && dispatch::is_trace_enabled(run))
+            ? dispatch::kDefaultTraceLaneCapacity
+            : 0u;
+
+    dispatch::DispatchPrivateLayout layout;
+    if (!io.try_load_host_layout(layout, compact_rid, in_ws_trace_cap)) {
+        layout = dispatch::compute_private_layout(
+            run.shape, compact_rid, 0u, 0u, 0u,
+            dispatch::kDefaultPayloadBatchRows, in_ws_trace_cap, pool_size, true);
+    }
+
+    auto record_fail = [&](ErrorCode code, ObjectKind kind, uint32_t obj_id,
+                           uint32_t exp, uint32_t obs) __aicore__ {
+        ErrorRecord rec{};
+        rec.epoch = run.epoch;
+        rec.code = static_cast<uint32_t>(code);
+        rec.object_kind = static_cast<uint32_t>(kind);
+        rec.object_id = obj_id;
+        rec.expected = exp;
+        rec.observed = obs;
+        rec.origin_rank = run.shape.rank;
+        rec.origin_pool = static_cast<uint32_t>(PoolId::kD);
+        if (layout.ok) {
+            io.record_worker_error(layout, local_id, rec);
+            if (io.atomic_add_ctrl(layout, dispatch::kCtrlErrorClaimed, 1u) == 0u) {
+                io.publish_error_and_abort(rec);
+            }
+        } else {
+            io.publish_error_and_abort(rec);
+        }
+    };
+    auto abort_exit = [&](dispatch::DispatchTrace<kEnableTrace>& trace) __aicore__ {
+        io.close_payload();
+        if (run.shape.num_ranks > 1u && io.local_abort_active()) {
+            io.broadcast_peer_abort(run.epoch);
+        }
+        io.drain_on_abort();
+        trace.close();
+    };
+
+    dispatch::DispatchTrace<kEnableTrace> trace;
+    if (!layout.ok ||
+        run.regions.d_send_staging.bytes < layout.send_staging_total_bytes ||
+        run.regions.d_recv_inbox.bytes < layout.recv_inbox_total_bytes) {
+        record_fail(ErrorCode::kInsufficientCapacity, ObjectKind::kNone, 0u,
+                    static_cast<uint32_t>(layout.send_staging_total_bytes),
+                    static_cast<uint32_t>(run.regions.d_send_staging.bytes));
+        abort_exit(trace);
+        return;
+    }
+
+    if constexpr (kEnableTrace) {
+        __gm__ uint64_t* tbuf = external_trace_buf;
+        uint32_t tcap = external_trace_cap;
+        if (tbuf == nullptr && layout.trace_lane_capacity > 0u) {
+            tbuf = region_ptr<uint64_t>(
+                run.workspace_base, run.regions.d_send_staging, layout.trace_buf_off);
+            tcap = layout.trace_lane_capacity;
+        }
+        trace.open(tbuf, local_id, tcap, run.epoch, run.shape.rank, pool_size);
+    }
+
+    ErrorCode err_code = ErrorCode::kOk;
+    ObjectKind err_kind = ObjectKind::kNone;
+    uint32_t err_obj_id = 0u, err_expected = 0u, err_observed = 0u;
+    if (!io.template run_split32_16tx16rx<kEnableTrace>(
+            layout, trace, err_code, err_kind, err_obj_id, err_expected, err_observed)) {
+        if (err_code != ErrorCode::kOk && !io.stopped()) {
+            record_fail(err_code, err_kind, err_obj_id, err_expected, err_observed);
+        }
+        abort_exit(trace);
+        return;
+    }
+    trace.close();
+}
+
+template <bool kEnableTrace>
+__attribute__((noinline)) __aicore__ void run_dispatch_legacy_engine(
     const RunConfig& run, uint32_t local_id, uint32_t pool_size,
     __ubuf__ uint8_t* ub_window,
     __gm__ uint64_t* external_trace_buf = nullptr, uint32_t external_trace_cap = 0u
@@ -6133,6 +6245,21 @@ __aicore__ inline void run_dispatch_pool_impl(
     dispatch::Engine<dispatch::DeviceIO, kEnableTrace> engine(
         run, local_id, pool_size, io, external_trace_buf, external_trace_cap);
     engine.run();
+}
+
+template <bool kEnableTrace>
+__aicore__ inline void run_dispatch_pool_impl(
+    const RunConfig& run, uint32_t local_id, uint32_t pool_size,
+    __ubuf__ uint8_t* ub_window,
+    __gm__ uint64_t* external_trace_buf = nullptr, uint32_t external_trace_cap = 0u
+) {
+    if (dispatch::is_split32_16tx16rx(run)) {
+        run_dispatch_split32_fast<kEnableTrace>(
+            run, local_id, pool_size, ub_window, external_trace_buf, external_trace_cap);
+        return;
+    }
+    run_dispatch_legacy_engine<kEnableTrace>(
+        run, local_id, pool_size, ub_window, external_trace_buf, external_trace_cap);
 }
 
 __aicore__ inline void run_dispatch_pool_traced(

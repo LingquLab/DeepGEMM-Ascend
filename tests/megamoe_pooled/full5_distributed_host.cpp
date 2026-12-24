@@ -1941,6 +1941,20 @@ void execute(Runtime& rt, const Full5Options& o) {
                           static_cast<size_t>(sym_total_bytes), 0, static_cast<size_t>(sym_total_bytes)),
               "zero symmetric workspace");
 
+    // Precompute DispatchPrivateLayout once on Host (multi-round reusable across all epochs & T <= Tmax).
+    {
+        d::HostCachedDispatchLayout h_layout{};
+        require(d::populate_host_dispatch_layout(
+                    h_layout, run.shape, false, 0u, 0u, 0u,
+                    d::kDefaultPayloadBatchRows, 0u, p::kMaxAIVCores, fused),
+                "populate_host_dispatch_layout failed");
+        acl_check(aclrtMemcpy(
+                      reinterpret_cast<void*>(static_cast<uintptr_t>(
+                          ws_base + run.regions.d_send_staging.offset + d::kDispatchHostLayoutFixedOff)),
+                      sizeof(h_layout), &h_layout, sizeof(h_layout), ACL_MEMCPY_HOST_TO_DEVICE),
+                  "upload HostCachedDispatchLayout");
+    }
+
     rt.prepare_clock(sym_total_bytes);
 
     // Allocate & populate local weights, routing, RMS weight, output_y.

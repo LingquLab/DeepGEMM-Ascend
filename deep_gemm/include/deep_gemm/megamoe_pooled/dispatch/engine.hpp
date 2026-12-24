@@ -108,15 +108,23 @@ public:
                                                            : kDefaultTraceLaneCapacity)
                 : 0u;
 
-        layout_ = compute_private_layout(
-            run_.shape, compact_rid_,
-            io_.src_slot_cap_override(),
-            io_.recv_slot_cap_override(),
-            io_.send_staging_rows_override(),
-            io_.payload_batch_rows(),
-            in_ws_trace_cap,
-            pool_size_,
-            is_split32_16tx16rx(run_));
+        bool layout_loaded = false;
+        if constexpr (requires(IO& io, DispatchPrivateLayout& out) {
+                          io.try_load_host_layout(out, compact_rid_, in_ws_trace_cap);
+                      }) {
+            layout_loaded = io_.try_load_host_layout(layout_, compact_rid_, in_ws_trace_cap);
+        }
+        if (!layout_loaded) {
+            layout_ = compute_private_layout(
+                run_.shape, compact_rid_,
+                io_.src_slot_cap_override(),
+                io_.recv_slot_cap_override(),
+                io_.send_staging_rows_override(),
+                io_.payload_batch_rows(),
+                in_ws_trace_cap,
+                pool_size_,
+                is_split32_16tx16rx(run_));
+        }
         if (!layout_.ok ||
             run_.regions.d_send_staging.bytes < layout_.send_staging_total_bytes ||
             run_.regions.d_recv_inbox.bytes < layout_.recv_inbox_total_bytes) {

@@ -1,0 +1,76 @@
+{
+  "stage": "15N",
+  "date": "2026-12-24",
+  "topology": "cross-chassis 32+32 EP64 (8 nodes x 8 NPUs, 4+4 across 2 chassis)",
+  "common_params": {
+    "tokens": 1024,
+    "local_experts": 6,
+    "topk": 6,
+    "hidden": 5120,
+    "inter": 2304,
+    "split32": 1,
+    "gmm_opt": 737,
+    "cold_l2": 1,
+    "cores": "32G+16W+32D+16S+0C",
+    "intra_node": "auto",
+    "qp_ports": "auto",
+    "fast_back_to_back": true
+  },
+  "variants": {
+    "dev": {
+      "branch": "origin/codex/megamoe-pooled-dev",
+      "commit": "a19867b6422d3e3e974901774017b2ff28113fb4",
+      "combine_workers": "16S + 31R (post-data_done static)"
+    },
+    "15N-16S": {
+      "branch": "origin/combine-merge",
+      "commit": "348aa756a53f47d27ea0fe64fff8effa7a4e3a8d",
+      "combine_workers": "16S + 16R -> 31R dynamic atomic work-stealing"
+    },
+    "15N-8S": {
+      "branch": "origin/combine-merge",
+      "commit": "348aa756a53f47d27ea0fe64fff8effa7a4e3a8d",
+      "build_flags": ["-DDEEP_GEMM_FUSED_COMBINE_SEND_WORKERS=8"],
+      "combine_workers": "8S + 24R -> 31R dynamic atomic work-stealing"
+    }
+  },
+  "shared_1_split32_1": {
+    "verify_all_pass": true,
+    "global_max_rel": 0.003891,
+    "cold_l2_20r_us": {
+      "dev": { "slowest_p50": 806.95, "slowest_min": 799.11, "slowest_mean": 807.29, "all_ranks_mean": 797.80 },
+      "15N-16S": { "slowest_p50": 825.19, "slowest_min": 821.25, "slowest_mean": 825.14, "all_ranks_mean": 813.83 },
+      "15N-8S": { "slowest_p50": 820.74, "slowest_min": 816.78, "slowest_mean": 820.89, "all_ranks_mean": 807.39 },
+      "ref_15K_8S": { "slowest_p50": 813.09, "all_ranks_mean": 794.66 },
+      "ref_15K_16S": { "slowest_p50": 832.64, "all_ranks_mean": 810.56 }
+    },
+    "profile_ep10_means_us": {
+      "dev": { "total_wall": 807.36, "slowest": 819.38, "fastest": 804.63, "g_end": 710.27, "g_busy": 660.72, "g_shared": 102.88, "c_data_done": 734.74, "c_first_reduce": 762.70, "c_reduce_done": 802.53 },
+      "15N-16S": { "total_wall": 813.09, "slowest": 821.49, "fastest": 801.76, "g_end": 717.82, "g_busy": 669.97, "g_shared": 108.80, "c_data_done": 743.02, "c_first_reduce": 715.95, "c_reduce_done": 807.80, "overlap_ranks": 31 },
+      "15N-8S": { "total_wall": 806.39, "slowest": 820.70, "fastest": 789.51, "g_end": 718.19, "g_busy": 670.04, "g_shared": 108.95, "c_data_done": 750.51, "c_first_reduce": 721.13, "c_reduce_done": 801.19, "overlap_ranks": 26 }
+    },
+    "rank0_per_worker_reduce": {
+      "15N-16S": { "s_workers": 15, "s_span": [762.6, 800.8], "s_tokens_range": [16, 24], "s_us_per_tok": 1.80, "r_workers": 16, "r_span": [729.9, 810.0], "r_tokens_range": [28, 48] },
+      "15N-8S": { "s_workers": 7, "s_span": [774.6, 790.4], "s_tokens_range": [8, 8], "s_us_per_tok": 1.30, "r_workers": 24, "r_span": [729.1, 802.1], "r_tokens_range": [28, 48] }
+    }
+  },
+  "shared_0_split32_1": {
+    "verify_all_pass": true,
+    "global_max_rel": 0.003891,
+    "cold_l2_20r_us": {
+      "dev": { "slowest_p50": 757.36, "slowest_min": 752.61, "slowest_mean": 757.10, "all_ranks_mean": 752.52 },
+      "15N-16S": { "slowest_p50": 761.74, "slowest_min": 758.51, "slowest_mean": 761.81, "all_ranks_mean": 754.60 },
+      "15N-8S": { "slowest_p50": 747.62, "slowest_min": 745.83, "slowest_mean": 748.35, "all_ranks_mean": 739.21 },
+      "ref_15K_8S": { "slowest_p50": 739.29, "all_ranks_mean": 726.05 }
+    },
+    "profile_clean_ep10_us": {
+      "dev": { "total_wall": 763.15, "slowest": 768.61, "fastest": 760.77, "g_end": 663.3, "c_data_done": 697.7, "c_first_reduce": 724.9, "red_dur": 32.8 },
+      "15N-16S": { "total_wall": 756.47, "slowest": 762.35, "fastest": 748.91, "g_end": 665.7, "c_data_done": 701.4, "c_first_reduce": 614.6, "red_dur": 136.6 },
+      "15N-8S_note": "Profile run hit a brief external stall on 1 node (fastest rank 4 = 726.07 us); Cold L2 run was 100% clean."
+    },
+    "rank0_per_worker_reduce": {
+      "dev": { "s_span": [724.6, 754.6], "s_tokens": 31, "s_us_per_tok": 0.87, "r_span": [724.6, 756.9], "r_tokens": 35, "r_us_per_tok": 0.89 },
+      "15N-16S": { "s_span": [708.1, 740.6], "s_tokens_range": [8, 16], "s_us_per_tok": 1.65, "r_span": [642.9, 747.3], "r_tokens_range": [44, 64] }
+    }
+  }
+}

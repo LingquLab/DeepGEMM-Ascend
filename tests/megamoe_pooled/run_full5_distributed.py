@@ -60,9 +60,9 @@ def parse_args(argv=None):
     # 96-core 5-pool split (default 32G + 16W + 16D + 16S + 16C = 96 cores, 0 idle)
     parser.add_argument("--ng", type=int, default=32, help="Pool G AIC cores (1..32)")
     parser.add_argument("--nw", type=int, default=16, help="Pool W AIV cores")
-    parser.add_argument("--nd", type=int, default=16, help="Pool D AIV cores")
+    parser.add_argument("--nd", type=int, default=None, help="Pool D AIV cores (default 16, or 32 with --split32 1)")
     parser.add_argument("--ns", type=int, default=16, help="Pool S AIV cores")
-    parser.add_argument("--nc", type=int, default=16, help="Pool C AIV cores")
+    parser.add_argument("--nc", type=int, default=None, help="Pool C AIV cores (default 16, or 0 with --split32 1)")
 
     # Communication & verification & timing options
     parser.add_argument("--intra-node", choices=("auto", "mte", "urma"), default="auto",
@@ -72,6 +72,12 @@ def parse_args(argv=None):
     parser.add_argument("--batch-metadata", choices=("auto", "0", "1"), default="auto")
     parser.add_argument("--shared-emit", choices=("swiglu", "dispatch"), default="swiglu",
                         help="which pool emits early zero-copy shared blocks (swiglu fast-start or dispatch)")
+    parser.add_argument("--split32", type=int, choices=(0, 1), default=0,
+                        help="fuse 32-core split Dispatch (16TX+16RX) + Combine (16Send+16Reduce) on last 32 AIVs")
+    parser.add_argument("--send-order", choices=("flat", "out_fm_first", "in_first"), default="out_fm_first",
+                        help="split32 64P two-phase send order")
+    parser.add_argument("--rank-cq", type=int, choices=(0, 1), default=0,
+                        help="split32 Phase0->Phase1 rank_cq barrier (0=per_qp default, 1=rank_cq)")
     parser.add_argument("--verify", type=int, choices=(0, 1), default=1,
                         help="1 = run 2-epoch end-to-end X->Y verification before timing; 0 = timing only")
     parser.add_argument("--warmup", type=int, default=2, help="unmeasured benchmark warmup rounds")
@@ -132,11 +138,27 @@ def parse_args(argv=None):
         parser.error("--intermediate must be a positive multiple of 256")
     if not 1 <= args.ng <= 32:
         parser.error("--ng must be in [1, 32]")
-    if any(x < 1 for x in (args.nw, args.nd, args.ns, args.nc)) or (args.nw + args.nd + args.ns + args.nc) > 64:
-        parser.error("require nw,nd,ns,nc >= 1 and nw + nd + ns + nc <= 64")
-    c_send = combine_send_workers(args.nc)
-    if args.nd + 1 + c_send + 1 > 32:
-        parser.error(f"nd ({args.nd}) + c_send ({c_send}) + 2 exceeds 32 shared TileXR QPs")
+    if args.nd is None:
+        args.nd = 32 if args.split32 else 16
+    if args.nc is None:
+        args.nc = 0 if args.split32 else 16
+    fused_dc32 = bool(args.split32 or (args.nd == 32 and args.nc == 0))
+    if fused_dc32:
+        args.split32 = 1
+        if world != 64:
+            parser.error("--split32 fused D+C requires world=64 (e.g. --nnodes 8 --local-ranks 8)")
+        if args.nd != 32 or args.nc != 0:
+            parser.error("--split32 fused D+C requires --nd 32 and --nc 0")
+        if args.nw < 1 or args.ns < 1 or (args.nw + args.ns) > 32:
+            parser.error("--split32 fused D+C requires nw >= 1, ns >= 1, and nw + ns <= 32")
+        if args.shared > 0 and args.shared_emit != "swiglu":
+            parser.error("--split32 with --shared > 0 requires --shared-emit swiglu")
+    else:
+        if any(x < 1 for x in (args.nw, args.nd, args.ns, args.nc)) or (args.nw + args.nd + args.ns + args.nc) > 64:
+            parser.error("require nw,nd,ns,nc >= 1 and nw + nd + ns + nc <= 64")
+        c_send = combine_send_workers(args.nc)
+        if args.nd + 1 + c_send + 1 > 32:
+            parser.error(f"nd ({args.nd}) + c_send ({c_send}) + 2 exceeds 32 shared TileXR QPs")
     if not 1 <= args.iterations <= MAX_U32 or not 0 <= args.warmup < args.iterations:
         parser.error("require 0 <= warmup < iterations")
     if not 1000 <= args.clock_align_lead_us <= 9000000:
@@ -192,6 +214,8 @@ def launch_plan(args, resolved_profile_dir=None):
             cmd.extend(("--profile-dir", str(pdir)))
         if args.shared_emit != "swiglu":
             cmd.extend(["--shared-emit", args.shared_emit])
+        if args.split32:
+            cmd.extend(["--split32", str(args.split32), "--send-order", args.send_order, "--rank-cq", str(args.rank_cq)])
         if args.fp32:
             cmd.append("--fp32")
         if args.rms:

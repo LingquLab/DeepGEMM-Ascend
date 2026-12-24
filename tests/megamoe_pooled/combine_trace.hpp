@@ -335,7 +335,7 @@ struct Observer : c::DeviceIO<Out, RMS> {
         : Base(run, id, size),
           trace_words(reinterpret_cast<__gm__ uint64_t*>(reinterpret_cast<uint64_t>(output) + uint64_t{id} * sizeof(Record))),
           ready_stamps(reinterpret_cast<__gm__ ReadyStamp*>(reinterpret_cast<uint64_t>(output) + uint64_t{size} * sizeof(Record))),
-          senders(c::groups(size).send), workers(size) {}
+          senders(c::groups(size, run.flags).send), workers(size) {}
     __aicore__ static uint64_t now() { return p::DeviceMemOps::now_cycle(); }
     __aicore__ void mark(Point point, uint64_t tick) { p::DeviceMemOps::store64(trace_words + point, tick); }
     __aicore__ void initialize(__gm__ c::CachedPeer* table) {

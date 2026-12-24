@@ -30,7 +30,7 @@ struct DeviceIO {
 
     __aicore__ DeviceIO(const RunConfig& r, uint32_t worker, uint32_t size)
         : run(r), id(worker), workers(size),
-          p(private_layout(r.shape.num_block_slots, size, r.shape.num_ranks)),
+          p(private_layout(r.shape.num_block_slots, size, r.shape.num_ranks, r.flags)),
           stop(r), peer_channels(r, worker, p, size),
           mte_ops(r.shape.hidden, r.shape.num_ranks), mte(mte_ops),
           async_mte(size > 1u), reducer(r) {}
@@ -43,7 +43,7 @@ struct DeviceIO {
         if (table) {
             // The registration is immutable, but SQ/CQ state changes every
             // epoch. Overlap the single live bind with the row transfer.
-            const PeerTable layout{groups(workers).send, run.shape.num_ranks};
+            const PeerTable layout{groups(workers, run.flags).send, run.shape.num_ranks};
             const auto word = DeviceMemOps::load32(layout.bindings(table) + id);
             if (layout.valid(word, run.shape.rank)) {
                 if (data.load_peers(peer_channels, cache, table + layout.offset(id), layout.row_bytes(), word))
@@ -681,7 +681,7 @@ __aicore__ inline void run(const RunConfig& config, uint32_t id, uint32_t worker
 template <typename Out, bool RMS>
 __aicore__ inline void run_reduce_helper(const RunConfig& config, uint32_t helper_local_id,
                                          uint32_t total_combine_workers) {
-    const auto g = groups(total_combine_workers);
+    const auto g = groups(total_combine_workers, config.flags);
     if (!g.send || !g.reduce || helper_local_id < g.send || helper_local_id >= total_combine_workers) return;
     DeviceIO<Out, RMS> io(config, helper_local_id, total_combine_workers);
     Engine<DeviceIO<Out, RMS>> engine(io, helper_local_id, total_combine_workers);

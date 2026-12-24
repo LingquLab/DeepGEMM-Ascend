@@ -45,14 +45,16 @@ inline RankProfileSummary summarize_rank_profile(
     s.num_w = run.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kW)];
     s.num_g = run.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kG)];
     s.num_s = run.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kS)];
-    s.num_c = run.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kC)];
+    s.num_c = p::combine::effective_pool_size(run);
     s.acl_event_us = acl_event_us;
 
     // 1. Common hardware clock origin t0 across all 96 active cores.
     uint64_t t0 = std::numeric_limits<uint64_t>::max();
     uint64_t t_max = 0u;
     for (uint32_t pid = 0u; pid < p::kNumPools; ++pid) {
-        const uint32_t n = run.pool_map.pool_size[pid];
+        const uint32_t n = (pid == static_cast<uint32_t>(p::PoolId::kC))
+                               ? p::combine::effective_pool_size(run)
+                               : run.pool_map.pool_size[pid];
         for (uint32_t i = 0u; i < n && i < kMaxProfileWorkersPerPool; ++i) {
             const auto& e = prof.env[pid][i];
             if (e.valid != 0u && e.entry_cycle > 0u && e.exit_cycle >= e.entry_cycle) {
@@ -325,7 +327,7 @@ inline RankProfileSummary summarize_rank_profile(
         uint64_t first_reduce = std::numeric_limits<uint64_t>::max();
         uint64_t max_reduce_done = 0u;
         uint64_t c_end_tick = 0u;
-        const uint32_t total_c = p::combine::full5_combine_total_workers(s.num_c, s.num_w);
+        const uint32_t total_c = p::combine::full5_combine_total_workers(run);
         for (uint32_t i = 0u; i < total_c && i < kMaxProfileWorkersPerPool; ++i) {
             const auto& r = prof.combine_light[i];
             if (r.epoch != epoch) continue;

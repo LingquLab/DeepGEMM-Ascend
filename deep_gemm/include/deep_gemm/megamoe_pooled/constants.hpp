@@ -88,6 +88,15 @@ inline constexpr uint64_t kSwigluPrivateSyncBytes = kSignalStrideBytes;  // 128 
 // + PlanReady/XReady before the first SharedGMM1 GUReady arrives.
 inline constexpr uint32_t kFlagSwigluEmitEarlyShared = 1u << 6;
 
+// Optional RunConfig::flags bit 7: fuse Pool D (32 AIV: 16 TX + 16 RX) and Pool C (32 AIV:
+// 16 Send + 16 Reduce) sequentially onto the last 32 AIV cores (AIV 32..63). Pool C has 0
+// dedicated AIVs in PoolMap; after Dispatch barrier_5 completes (all Dispatch SQ/CQ drained),
+// TX cores 0..15 enter Combine Send (switching QPs) and RX cores 16..31 enter Combine Reduce.
+inline constexpr uint32_t kFlagFusedDispatchCombine32 = 1u << 7;
+inline constexpr uint32_t kFusedDispatchCombinePoolSize = 32u;
+inline constexpr uint32_t kFusedCombineSendWorkers = 16u;
+inline constexpr uint32_t kFusedCombineReduceWorkers = 16u;
+
 __aicore__ constexpr uint32_t compute_early_shared_blocks(
     uint32_t num_shared_experts, uint32_t num_tokens, uint32_t num_block_slots
 ) {

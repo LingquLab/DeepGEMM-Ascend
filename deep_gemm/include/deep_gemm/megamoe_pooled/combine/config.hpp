@@ -20,25 +20,27 @@ namespace deep_gemm::megamoe_pooled::combine {
 #define DEEP_GEMM_COMBINE_SENTINEL_REDUCE 1
 #endif
 #endif
-// Stage 15J/15K compile toggle for 5-pool sentinel Reduce start time:
-//   1 (15J-B, default): pre-clear inactive_bank at W_end and immediately begin streaming
-//                       sentinel C_Reduce before G_end (overlapping with GMM2), with dedicated
-//                       reducers owning 100% of tokens interleaved and Send workers owning 0.
-//   0 (15J-A):          pre-clear inactive_bank and load TokenPlans at W_end (~440 us),
-//                       then wait quietly for G_end before starting C_Reduce (zero GMM
-//                       overlap) and let S1..S(send-1) collaborate on tail tokens after C_data_done.
+// Stage 15J/15K/15O compile toggle for 5-pool sentinel Reduce start time:
+//   1 (15J-B/15O, default): pre-clear inactive_bank at W_end and immediately begin
+//                           streaming sentinel C_Reduce before G_end (overlapping with
+//                           GMM2) on dedicated reducers, while S1..S(send-1) join after
+//                           C_data_done on a static one-shot tail slice (31R tail, zero
+//                           atomics, zero mid-stream finish_reduce flushes).
+//   0 (15J-A):              pre-clear inactive_bank and load TokenPlans at W_end (~440 us),
+//                           then wait quietly for G_end before starting C_Reduce (zero GMM
+//                           overlap) and let S1..S(send-1) collaborate on tail tokens.
 #ifndef DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND
 #define DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND 1
 #endif
 inline constexpr uint32_t kSentinelPendingWindow = 64u;
 inline constexpr uint32_t kSentinelBatchLimit = 8u;
 inline constexpr uint32_t kSentinelMetaChunk = 1024u;
-inline constexpr uint32_t kSentinelSharedHeadStartTokens = 20u;
-inline constexpr uint32_t kSentinelStealBulkChunk = 8u;
-inline constexpr uint32_t kSentinelStealTailChunk = 4u;
-inline constexpr uint32_t kSentinelStealTailWindow = 64u;
-inline constexpr uint32_t kSentinelDynamicRCap = 16u;
-inline constexpr uint32_t kSentinelDynamicSCap = 8u;
+// Stage 15O calibrated per-reducer head-start tokens (from Stage 15K EP64
+// 16S vs 8S chrome_trace measurements):
+// - F >= 1 (--shared 1): R digests ~8-10 tokens before C_data_done -> head_start = 10.
+// - F == 0 (--shared 0): R digests ~24 tokens before C_data_done   -> head_start = 22.
+inline constexpr uint32_t kSentinelSharedHeadStartTokens = 10u;
+inline constexpr uint32_t kSentinelNoSharedHeadStartTokens = 22u;
 inline constexpr uint64_t kSentinelQuietBackoffCycles = 1024u;
 inline constexpr uint64_t kSentinelStartupBackoffCycles = 18000u;
 inline constexpr uint32_t kWqeBatch = 64u;
@@ -180,20 +182,21 @@ __aicore__ inline ReduceRange reduce_range(uint32_t id, uint32_t n, uint32_t num
     return {begin, begin + q + (c_id < r ? 1u : 0u), 1u};
 }
 
-// Stage 15C/15H sentinel token assignment:
+// Stage 15C/15H/15O sentinel token assignment:
 // - Interleave tokens across dedicated reducers so early/late arriving tokens
 //   balance uniformly across every reducer core.
 // - When dedicated reducers >= 16:
-//   - Standalone & 5-pool F=0: give 100% of tokens to R0..R(g.reduce-1) so
-//     late-entering S1..S7 never straggle the critical path.
-//   - 5-pool F>=1 (collab_shared_5pool): S1..S7 finish Send at G_end + ~24 us
-//     while 24 R cores need ~52 us; give R0..R(g.reduce-1) a 20-token head
-//     start interleaved over [0, split) and give S1..S7 contiguous slices over
-//     [split, num_tokens) (~17-18 tokens/core on BS=1024) so both groups finish
-//     together around G_end + ~45 us.
+//   - Standalone (collab_5pool == false): give 100% of tokens to R0..R(g.reduce-1)
+//     so late-entering S1..S(g.send-1) never straggle the critical path (bit-identical
+//     to locked golden Stage 15E).
+//   - 5-pool (collab_5pool == true): give R0..R(g.reduce-1) a calibrated `head_start`
+//     (10 for F>=1, 22 for F==0) interleaved over [0, split) and give S1..S(g.send-1)
+//     contiguous one-shot slices over [split, num_tokens) so all 31 Reduce workers
+//     finish together at ~0.9 us/tok without atomics or mid-stream finish_reduce().
 __aicore__ inline ReduceRange sentinel_reduce_range(uint32_t id, uint32_t n, uint32_t num_tokens,
-                                                    bool collab_shared_5pool = false,
-                                                    uint32_t flags = 0u) {
+                                                    bool collab_5pool = false,
+                                                    uint32_t flags = 0u,
+                                                    uint32_t head_start = kSentinelSharedHeadStartTokens) {
     if (!num_tokens) return {0u, 0u, 1u};
     if (n <= 1u) return {0u, num_tokens, 1u};
     if (id == 0u) return {num_tokens, num_tokens, 1u};
@@ -202,9 +205,9 @@ __aicore__ inline ReduceRange sentinel_reduce_range(uint32_t id, uint32_t n, uin
     if (g.reduce >= 16u) {
         uint32_t split = num_tokens;
         const uint32_t collab = g.send - 1u;
-        if (collab_shared_5pool && collab) {
+        if (collab_5pool && collab) {
             // Pure 32-bit math to avoid CCE __multi3 64-bit udiv lowering.
-            const uint32_t extra = g.reduce * kSentinelSharedHeadStartTokens;
+            const uint32_t extra = g.reduce * head_start;
             if (num_tokens > extra) {
                 const uint32_t rem = ((num_tokens - extra) * collab) / (g.reduce + collab);
                 split = num_tokens - rem;
@@ -253,8 +256,7 @@ struct PeerChannelIndex {
 static_assert(sizeof(PeerChannelIndex) == 8u);
 
 struct PrivateLayout {
-    uint64_t data_done, notify_done, reduce_done, errors, all_rank_ready, pool_stop, any_error,
-             reduce_cursor, tasks;
+    uint64_t data_done, notify_done, reduce_done, errors, all_rank_ready, pool_stop, any_error, tasks;
     uint64_t peer_channels, peer_channel_stride, bytes;
     __aicore__ uint64_t send_done(uint32_t s, uint32_t i, Groups g) const {
         return uint64_t{s} * g.send + i;
@@ -272,8 +274,7 @@ __aicore__ inline PrivateLayout private_layout(
     p.all_rank_ready = p.errors + workers;
     p.pool_stop = p.all_rank_ready + 1u;
     p.any_error = p.pool_stop + 1u;
-    p.reduce_cursor = p.any_error + 1u;
-    p.tasks = (p.reduce_cursor + 1u) * kSignalStrideBytes;
+    p.tasks = (p.any_error + 1u) * kSignalStrideBytes;
     uint64_t bytes = 0;
     if (!checked_mul_u64(uint64_t{slots} * g.send, sizeof(SlotTask), bytes) ||
         !checked_add_u64(p.tasks, bytes, bytes) ||

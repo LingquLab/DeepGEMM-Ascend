@@ -124,10 +124,6 @@ struct IO {
     void release_barrier() const {}
     void store_relaxed(const RegionEntry& r, uint64_t i, uint32_t value) { store(r, i, value); }
     void private_store_relaxed(uint64_t i, uint32_t value) { private_store(i, value); }
-    uint32_t private_fetch_add(uint64_t i, uint32_t delta) {
-        auto* ptr = signal_ptr(run.workspace_base, run.regions.c_private_progress, i);
-        return __atomic_fetch_add(ptr, delta, __ATOMIC_ACQ_REL);
-    }
     void private_store(uint64_t i, uint32_t value) {
         REQUIRE(mte.idle());
         store(run.regions.c_private_progress, i, value);
@@ -340,13 +336,14 @@ struct IO {
         return region_ptr<uint32_t>(run.workspace_base, run.regions.return_map)[uint64_t{t} * run.shape.num_topk + p];
     }
     bool reduce(uint32_t t, const uint32_t* ids, uint32_t count);
-    uint32_t prefetches = 0, prefetch_stage_idx = 0, prefetched[2]{kNone, kNone}, max_prefetched = 0;
+    uint32_t prefetches = 0, prefetched[2]{kNone, kNone}, max_prefetched = 0;
     std::vector<uint32_t> saved_ids[2];
     void prefetch(uint32_t stage, uint32_t token, const uint32_t* ids, uint32_t count) {
-        REQUIRE(prefetched[stage] == kNone && stage == prefetch_stage_idx % 2u);
+        REQUIRE(prefetched[stage] == kNone && stage == prefetches % 2u);
         REQUIRE(load(run.regions.route_ready) == run.epoch);
         if (uses_sentinel_reduce()) {
-            REQUIRE(load(run.regions.g_end) == run.epoch || load(run.regions.w_end) == run.epoch);
+            REQUIRE(load(run.regions.g_end) == run.epoch ||
+                    (DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND && load(run.regions.w_end) == run.epoch));
         } else {
             for (uint32_t k = 0; k < run.shape.num_ranks; ++k)
                 REQUIRE(load(run.regions.c_return_ctrl, k) == run.epoch);
@@ -354,10 +351,9 @@ struct IO {
         prefetched[stage] = token;
         saved_ids[stage].assign(ids, ids + count);
         ++prefetches;
-        ++prefetch_stage_idx;
         max_prefetched = std::max(max_prefetched, prefetches - outputs);
     }
-    void finish_reduce() { prefetched[0] = prefetched[1] = kNone; sentinel_stage_idx = 0; prefetch_stage_idx = 0; }
+    void finish_reduce() { prefetched[0] = prefetched[1] = kNone; sentinel_stage_idx = 0; }
 };
 
 struct Rank {
@@ -2642,18 +2638,58 @@ static void test_stage15b_sentinel_reduce() {
         REQUIRE(return_row_stride_bytes(384u) == 1024u);
         REQUIRE(return_row_stride_bytes(1024u) == 2048u);
         REQUIRE(return_row_stride_bytes(5120u) == 10240u);
-        // Verify sentinel_reduce_range(..., true) on 32-AIV BS=1024 covers every token 0..1023 exactly once.
-        std::vector<uint32_t> seen(1024u, 0u);
-        uint32_t ded_sum = 0u, collab_sum = 0u;
-        for (uint32_t w = 0u; w < 32u; ++w) {
-            const auto rr = c::sentinel_reduce_range(w, 32u, 1024u, true);
-            for (uint32_t t = rr.begin; t < rr.end; t += rr.stride) ++seen[t];
-            if (w >= 8u) ded_sum += rr.count();
-            else if (w > 0u) collab_sum += rr.count();
-            else REQUIRE(rr.count() == 0u);
+        // Verify Stage 15O static weighted R/S sentinel_reduce_range(..., true)
+        // on 32-AIV BS=1024 covers every token 0..1023 exactly once for both
+        // F>=1 (head_start=10) and F==0 (head_start=22), and both 8S+24R and 16S+16R.
+        auto check_split = [](uint32_t flags, uint32_t send_n, uint32_t head_start,
+                              uint32_t exp_ded, uint32_t exp_collab) {
+            std::vector<uint32_t> seen(1024u, 0u);
+            uint32_t ded_sum = 0u, collab_sum = 0u;
+            for (uint32_t w = 0u; w < 32u; ++w) {
+                const auto rr = c::sentinel_reduce_range(w, 32u, 1024u, true, flags, head_start);
+                for (uint32_t t = rr.begin; t < rr.end; t += rr.stride) ++seen[t];
+                REQUIRE(rr.count() <= c::kSentinelPendingWindow);
+                if (w >= send_n) ded_sum += rr.count();
+                else if (w > 0u) collab_sum += rr.count();
+                else REQUIRE(rr.count() == 0u);
+            }
+            REQUIRE(ded_sum == exp_ded && collab_sum == exp_collab);
+            for (uint32_t t = 0u; t < 1024u; ++t) REQUIRE(seen[t] == 1u);
+        };
+        check_split(0u, 8u, c::kSentinelSharedHeadStartTokens, 847u, 177u);
+        check_split(0u, 8u, c::kSentinelNoSharedHeadStartTokens, 912u, 112u);
+        if constexpr (kFusedCombineSendWorkers == 16u) {
+            check_split(kFlagFusedDispatchCombine32, 16u, c::kSentinelSharedHeadStartTokens, 606u, 418u);
+            check_split(kFlagFusedDispatchCombine32, 16u, c::kSentinelNoSharedHeadStartTokens, 699u, 325u);
+        } else if constexpr (kFusedCombineSendWorkers == 8u) {
+            check_split(kFlagFusedDispatchCombine32, 8u, c::kSentinelSharedHeadStartTokens, 847u, 177u);
+            check_split(kFlagFusedDispatchCombine32, 8u, c::kSentinelNoSharedHeadStartTokens, 912u, 112u);
         }
-        REQUIRE(ded_sum == 902u && collab_sum == 122u);
-        for (uint32_t t = 0u; t < 1024u; ++t) REQUIRE(seen[t] == 1u);
+        // End-to-end 5-pool (w_end == epoch) 32-AIV sentinel collaborative R+S run
+        // with T=320 (> 24*10) verifying both R and S workers reduce tokens bit-exact.
+        {
+            World world(2, 320, 6, 1, 16, 32, false, false, 1024);
+            for (auto& r : world.ranks) {
+                *signal_ptr(r->run.workspace_base, r->run.regions.w_end) = r->run.epoch;
+                for (auto& a : r->adapters) {
+                    a->enable_simt_batch = true;
+                    a->enable_sentinel = true;
+                    a->aggregate_stop = true;
+                    a->queue_capacity = 512u;
+                }
+            }
+            world.finish();
+            world.verify();
+            for (const auto& r : world.ranks) {
+                uint32_t s_out = 0u, r_out = 0u;
+                for (uint32_t w = 1u; w < 8u; ++w) s_out += r->adapters[w]->outputs;
+                for (uint32_t w = 8u; w < 32u; ++w) r_out += r->adapters[w]->outputs;
+                if (r->run.shape.num_tokens > 0u)
+                    REQUIRE(s_out > 0u && r_out > 0u && s_out + r_out == r->run.shape.num_tokens);
+                else
+                    REQUIRE(s_out == 0u && r_out == 0u);
+            }
+        }
         World world(2, 16, 4, 1, 8, 8, false, false, 1024);
         for (auto& r : world.ranks)
             for (auto& a : r->adapters) {
@@ -2736,28 +2772,7 @@ static void test_stage15b_sentinel_reduce() {
         }
     }
 
-    // 5. Stage 15N: 5-pool dynamic lock-free 31R work-stealing (w_end == epoch)
-    //    verifies S1..S{g.send-1} steal chunks after C_data_done and cover 100%
-    //    of tokens with zero duplicates and bit-exact BF16 output_y.
-    {
-        World world(2, 128, 4, 1, 8, 8, false, false, 1024);
-        for (auto& r : world.ranks) {
-            *signal_ptr(r->run.workspace_base, r->run.regions.w_end) = r->run.epoch;
-            for (auto& a : r->adapters) a->enable_sentinel = true;
-        }
-        world.finish();
-        uint32_t s_outputs = 0u, total_outputs = 0u;
-        for (uint32_t w = 1u; w < 8u; ++w) {
-            const uint32_t n = world.ranks[0]->adapters[w]->outputs;
-            total_outputs += n;
-            if (w < 4u) s_outputs += n;
-        }
-        REQUIRE(total_outputs == 128u);
-        REQUIRE(s_outputs > 0u);
-        world.verify();
-    }
-
-    // 6. PeerAbort during sentinel polling exits cleanly without deadlock.
+    // 5. PeerAbort during sentinel polling exits cleanly without deadlock.
     {
         World world(2, 16, 4, 1, 8, 8, false, false, 1024);
         world.hold_gdone = 1u;

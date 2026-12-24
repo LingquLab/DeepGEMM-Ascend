@@ -80,9 +80,6 @@ struct DeviceIO {
         DeviceMemOps::store32(signal_ptr(run.workspace_base, run.regions.c_private_progress, index), value);
     }
     __aicore__ void private_store(uint64_t index, uint32_t value) { store(run.regions.c_private_progress, index, value); }
-    __aicore__ uint32_t private_fetch_add(uint64_t index, uint32_t delta) {
-        return asc_atomic_add(signal_ptr(run.workspace_base, run.regions.c_private_progress, index), delta);
-    }
     __aicore__ uint32_t nblocks() const { return load(run.regions.nblocks); }
     __aicore__ bool stopped(StopSite = StopSite::step) const {
         if (async_mte && mte_ops.ub.simt) {

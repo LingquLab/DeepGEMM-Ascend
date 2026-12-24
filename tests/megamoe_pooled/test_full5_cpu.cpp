@@ -578,10 +578,6 @@ struct Full5CombineIO {
         HostAtomicMemOps::store32(signal_ptr(run.workspace_base, run.regions.c_private_progress, idx), val);
     }
     void private_store(uint64_t idx, uint32_t val) { store(run.regions.c_private_progress, idx, val); }
-    uint32_t private_fetch_add(uint64_t idx, uint32_t delta) {
-        return __atomic_fetch_add(
-            signal_ptr(run.workspace_base, run.regions.c_private_progress, idx), delta, __ATOMIC_ACQ_REL);
-    }
     uint32_t nblocks() const { return load(run.regions.nblocks); }
     bool stopped(comb::StopSite = comb::StopSite::step) const { return any_abort_active<HostAtomicMemOps>(run); }
     bool local_stopped(bool = false) const {
@@ -1802,9 +1798,13 @@ static void test_full5_fused_dc32_sentinel_multi_epoch() {
     const uint32_t fused_flags = kFlagFusedDispatchCombine32 | kFlagSwigluEmitEarlyShared;
     CHECK(comb::groups(32u, fused_flags).send == kFusedCombineSendWorkers);
     CHECK(comb::groups(32u, fused_flags).reduce == kFusedCombineReduceWorkers);
-    const auto collab_s1 = comb::sentinel_reduce_range(1u, 32u, 1024u, true, fused_flags);
+    const auto collab_s1_sh = comb::sentinel_reduce_range(1u, 32u, 1024u, true, fused_flags,
+                                                          comb::kSentinelSharedHeadStartTokens);
+    const auto collab_s1_nosh = comb::sentinel_reduce_range(1u, 32u, 1024u, true, fused_flags,
+                                                            comb::kSentinelNoSharedHeadStartTokens);
     const auto nocollab_s1 = comb::sentinel_reduce_range(1u, 32u, 1024u, false, fused_flags);
-    CHECK(collab_s1.count() > 0u);
+    CHECK(collab_s1_sh.count() > 0u && collab_s1_sh.count() <= comb::kSentinelPendingWindow);
+    CHECK(collab_s1_nosh.count() > 0u && collab_s1_nosh.count() <= comb::kSentinelPendingWindow);
     CHECK(nocollab_s1.count() == 0u);
 
     std::vector<std::unique_ptr<Full5Rank>> ranks;

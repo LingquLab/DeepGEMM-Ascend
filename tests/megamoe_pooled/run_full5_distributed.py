@@ -90,7 +90,7 @@ def parse_args(argv=None):
     parser.add_argument("--profile", type=int, choices=(0, 1), default=0,
                         help="1 = run unified 5-pool (D+W+G+S+C) hardware cycle profiler on final iteration")
     parser.add_argument("--gmm-opt", type=int, default=737,
-                        help="bitmask: 1=deferred_fix, 2=l2_evict, 8=disable_aiv_disp(AIC0), 16=w_alt1x1, 32=w_half_e2+, 64=w_wait_dend_e4+, 128=w_quarter_e23_w1e2_half, 256=legacy_gmm2_sched, 512=gmm2_wm2 (default 737=1+32+64+128+512), 1024=gmm1_cap2")
+                        help="bitmask: 1=deferred_fix, 2=l2_evict, 8=disable_aiv_disp(AIC0), 16=w_alt1x1, 32=w_half_e2+, 64=w_wait_dend_e4+, 128=w_quarter_e23_w1e2_half, 256=legacy_gmm2_sched, 512=gmm2_wm2 (default 737=1+32+64+128+512), 1024=gmm1_cap2, 2048=w_skip_expand(perf_only_verify0)")
     parser.add_argument("--profile-dir", type=Path,
                         help="directory for cluster summary & Perfetto Chrome Trace JSONs (default: <run_log_dir>/profile)")
     parser.add_argument("--timeout", type=int, default=300, help="per-node timeout in seconds")

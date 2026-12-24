@@ -404,6 +404,28 @@ int test_pacing_modes_half_core_and_wait_dend() {
         CHECK(b0 == 1245184ull);
     }
 
+    // D. Bit 11 (2048): skip weight expand (pre-expanded GM benchmark mode):
+    //    publishes all W1Ready/W2Ready=1 and WEnd=epoch immediately with 0 expanded bytes across all 16 workers
+    {
+        WeightsTestEnv env{};
+        env.init(1u, 6u, 1024u, 512u, 16u);
+        env.cfg.reserved = 32u | 64u | 128u | 2048u;  // DEnd NOT set -> must NOT wait on DEnd
+        std::vector<std::thread> threads;
+        env.launch_workers(threads, 16u);
+        for (auto& t : threads) t.join();
+
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == env.cfg.epoch);
+        for (uint32_t e = 0u; e < 6u; ++e) {
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e)) == 1u);
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e)) == 1u);
+        }
+        for (uint32_t w = 0u; w < 16u; ++w) {
+            const uint64_t bw = CpuMemOps::load64(
+                &worker_timing_slot_ptr(env.cfg.workspace_base, env.cfg.regions.w_private, 16u, w)->expanded_bytes);
+            CHECK(bw == 0ull);
+        }
+    }
+
     std::printf("[PASS] test_pacing_modes_half_core_and_wait_dend\n");
     return 0;
 }

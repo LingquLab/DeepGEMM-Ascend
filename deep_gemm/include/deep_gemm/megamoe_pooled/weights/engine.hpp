@@ -320,6 +320,7 @@ __aicore__ inline void run_weights_worker(
     if (local_id == 0u) {
         const uint32_t L = plan.local_experts;
         const uint32_t total_slots = kWeightLayers * L;
+        const bool skip_expand = (plan.reserved & 2048u) != 0u;
         const bool alt_single = (plan.reserved & 16u) != 0u;
         const bool wait_dend_tail = (plan.reserved & 64u) != 0u && plan.d_end.bytes >= sizeof(uint32_t);
         bool d_end_observed = false;
@@ -327,6 +328,52 @@ __aicore__ inline void run_weights_worker(
         uint32_t expand_seq = 0u;
         bool sent_finish = false;
         uint32_t abort_scan = 0u;
+
+        // Experimental HBM-contention benchmark mode (--gmm-opt bit 11 = 2048, --verify 0):
+        // Assume W1Pool[0..L-1] and W2Pool[0..L-1] are pre-expanded in GM before launch.
+        // Skip all w4 HBM reads and W1Pool/W2Pool HBM writes, immediately publish
+        // W1Ready/W2Ready = 1 and WEnd = epoch, and release peer workers.
+        if (skip_expand) {
+            if (MemOps::load32(local_stop_sig) != plan.epoch &&
+                !forward_worker_errors<MemOps>(plan, pool_size)) {
+                const uint64_t t_pub0 = (my_timing != nullptr || my_wt != nullptr) ? MemOps::now_cycle() : 0u;
+                MemOps::barrier_ddr();
+                for (uint32_t e = 0u; e < L; ++e) {
+                    MemOps::store32(signal_ptr(plan.workspace_base, plan.w1_ready, e), 1u);
+                    MemOps::store32(signal_ptr(plan.workspace_base, plan.w2_ready, e), 1u);
+                    if (my_wt != nullptr) {
+                        const uint64_t t_rdy = MemOps::now_cycle();
+                        const uint64_t t_end = (t_rdy > t_pub0) ? t_rdy : (t_pub0 + 100u);
+                        record_w_trace(t_pub0, t_end, WeightsTraceKind::kW1ReadyPub, e, e, 0u);
+                        record_w_trace(t_pub0, t_end, WeightsTraceKind::kW2ReadyPub, e, e, 1u);
+                    }
+                }
+                MemOps::barrier_ddr();
+                if (my_timing != nullptr) {
+                    const uint64_t t_rdy = MemOps::now_cycle();
+                    first_ready_cycle = t_rdy;
+                    last_ready_cycle = t_rdy;
+                }
+                MemOps::store32(signal_ptr(plan.workspace_base, plan.w_end, 0u), plan.epoch);
+                MemOps::barrier_ddr();
+                if (pool_size > 1u) {
+                    broadcast_coordinator_cmd<MemOps>(coord, step_seq, kCmdFinish, 0u, 0u, 0u, 0u, 0u);
+                }
+            } else if (pool_size > 1u) {
+                broadcast_coordinator_cmd<MemOps>(coord, step_seq, kCmdAbort, 0u, 0u, 0u, 0u, plan.epoch);
+            }
+            expander.finish();
+            flush_w_trace();
+            if (my_timing != nullptr) {
+                MemOps::store64(&my_timing->end_cycle, MemOps::now_cycle());
+                MemOps::store64(&my_timing->expanded_bytes, 0u);
+                MemOps::store64(&my_timing->k32_strips, 0u);
+                MemOps::store64(&my_timing->reserved[0], 0u);
+                MemOps::store64(&my_timing->reserved[1], first_ready_cycle);
+                MemOps::store64(&my_timing->reserved[2], last_ready_cycle);
+            }
+            return;
+        }
 
         for (uint32_t idx = 0u; idx < total_slots && !failed; ++idx) {
             if (forward_worker_errors_fast<MemOps>(plan, pool_size, coord, abort_scan)) {

@@ -1,0 +1,382 @@
+{
+  "date": "2026-12-24",
+  "experiment": "EP64 Cross-Chassis (32+32) Full 5-Pool A/B: PR #23 Baseline vs PR #23 + Stage 15I (A+B)",
+  "workload": {
+    "world_size": 64,
+    "topology": "8 nodes x 8 NPUs (cross-chassis 32+32 SuperPod)",
+    "tokens": 1024,
+    "local_experts": 6,
+    "total_experts": 384,
+    "topk": 6,
+    "hidden": 5120,
+    "intermediate": 2304,
+    "cores": "32G+16W+16D+16S+16C (Pool W auto-assists Pool C to 32C)",
+    "gmm_opt": 737,
+    "cold_l2": 1,
+    "intra_node": "auto",
+    "qp_ports": "auto",
+    "tilexr_ports": "N_D=16 C_send=8 six_port_qps=26 two_port_qps=6 d_split=12:4 c_split=6:2",
+    "cold_l2_iters": {
+      "warmup": 10,
+      "measured": 20,
+      "verify_epochs": 2
+    },
+    "profile_iters": {
+      "warmup": 3,
+      "measured": 10,
+      "profile_epoch": 13
+    }
+  },
+  "revisions": {
+    "baseline_dev": {
+      "branch": "origin/codex/megamoe-pooled-dev",
+      "commit": "3d340b17bf0ed08162b58d5992c20728bbb671c8",
+      "short": "3d340b1",
+      "label": "PR #23 baseline (--gmm-opt 737)",
+      "artifacts_sha256": {
+        "full5_distributed.o": "077938b9093e57f7310bb52d09d355497a940fc22967f8b78daba850b8cb5a65",
+        "full5_distributed_profiled.o": "ade59d23433f4e213af39a406139ba8fe43daf2602c18655044fefbf65788ebb",
+        "full5_distributed_host": "24c78d81024464eb47938dbfde962388a7dd014d219c168c05a673c6e2dbf4a0"
+      }
+    },
+    "candidate_cm": {
+      "branch": "origin/combine-merge",
+      "synced_combine_branch": "origin/codex/megamoe-pooled-combine@c5cc3d6",
+      "commit": "33015b1960c018074d90411d9cc952828f3c0953",
+      "short": "33015b1",
+      "label": "PR #23 + Stage 15I (A+B) (--gmm-opt 737)",
+      "artifacts_sha256": {
+        "full5_distributed.o": "3404ee432c04e5191f0302b8d734c5a164acf79589cc299293935def2fb0590e",
+        "full5_distributed_profiled.o": "916da395957ec712656ad6195b8075e27d3a48445aa8125cf29a106ddd93ab67",
+        "full5_distributed_host": "e64dde8ddbe30b066937229cd926ea4c4abdb2e635db303067e49b1a5aa13a6e"
+      }
+    }
+  },
+  "shared_1": {
+    "B": 76,
+    "ws_mib": {
+      "dev": 1575.3,
+      "cm": 1645.3,
+      "delta_mib": 70.0
+    },
+    "verify_2epoch": {
+      "status": "PASS",
+      "ranks": "64/64",
+      "checked_elems_per_epoch": 335544320,
+      "dev_global_max_rel": 0.003891,
+      "cm_global_max_rel": 0.003891
+    },
+    "cold_l2_set_a_primary": {
+      "dev": {
+        "slowest_p50_us": 844.21,
+        "slowest_mean_us": 845.24,
+        "slowest_p95_us": 857.16,
+        "all_ranks_mean_us": 838.28,
+        "iters_min_us": 839.05,
+        "iters_p50_us": 844.06
+      },
+      "cm": {
+        "slowest_p50_us": 834.18,
+        "slowest_mean_us": 834.28,
+        "slowest_p95_us": 840.54,
+        "all_ranks_mean_us": 817.17,
+        "iters_min_us": 827.2,
+        "iters_p50_us": 834.17
+      },
+      "delta_us": {
+        "slowest_p50": -10.03,
+        "slowest_mean": -10.96,
+        "all_ranks_mean": -21.11
+      },
+      "note": "cm ran with zero contamination; post-run check after dev exited observed an unrelated job launching on the cluster, while dev 20-iter distribution remained tight (839.05..857.16 us) and matches Set B within 2.1 us."
+    },
+    "cold_l2_set_b_replication": {
+      "dev": {
+        "slowest_p50_us": 846.29,
+        "slowest_mean_us": 846.07,
+        "slowest_p95_us": 854.3,
+        "all_ranks_mean_us": 838.08,
+        "iters_min_us": 840.99,
+        "iters_p50_us": 845.23
+      },
+      "cm": {
+        "slowest_p50_us": 832.66,
+        "slowest_mean_us": 833.19,
+        "slowest_p95_us": 843.82,
+        "all_ranks_mean_us": 815.89,
+        "iters_min_us": 826.68,
+        "iters_p50_us": 832.54
+      },
+      "delta_us": {
+        "slowest_p50": -13.63,
+        "slowest_mean": -12.88,
+        "all_ranks_mean": -22.19
+      }
+    },
+    "profile_96core_set_a_clean": {
+      "dev": {
+        "slowest_p50_us": 857.29,
+        "slowest_mean_us": 857.5,
+        "slowest_p95_us": 866.74,
+        "all_ranks_mean_us": 851.49,
+        "ep13_cluster": {
+          "mean_us": 859.656,
+          "slowest_us": 864.9,
+          "fastest_us": 855.59,
+          "skew_us": 9.31
+        },
+        "ep13_means_us": {
+          "d_end": 318.175,
+          "w_end": 442.548,
+          "g_end": 742.972,
+          "s_end": 741.033,
+          "g_busy": 671.735,
+          "g_util_pct": 90.4,
+          "g_gmm1": 374.745,
+          "g_gmm2": 191.187,
+          "g_shared": 105.803,
+          "c_first_send": 130.839,
+          "c_data_done": 788.525,
+          "c_notify_done": 805.328,
+          "c_first_reduce": 816.264,
+          "c_reduce_done": 853.943,
+          "c_red_dur": 37.679,
+          "c_end": 859.656
+        }
+      },
+      "cm": {
+        "slowest_p50_us": 836.89,
+        "slowest_mean_us": 839.12,
+        "slowest_p95_us": 848.69,
+        "all_ranks_mean_us": 822.38,
+        "ep13_cluster": {
+          "mean_us": 830.403,
+          "slowest_us": 846.94,
+          "fastest_us": 813.26,
+          "skew_us": 33.68
+        },
+        "ep13_means_us": {
+          "d_end": 318.459,
+          "w_end": 441.873,
+          "g_end": 742.231,
+          "s_end": 740.194,
+          "g_busy": 672.713,
+          "g_util_pct": 90.6,
+          "g_gmm1": 375.078,
+          "g_gmm2": 192.127,
+          "g_shared": 105.508,
+          "c_first_send": 136.004,
+          "c_data_done": 788.289,
+          "c_notify_done": 788.703,
+          "c_first_reduce": 771.499,
+          "c_reduce_done": 823.889,
+          "c_red_dur": 52.39,
+          "c_end": 830.403
+        }
+      },
+      "delta_us": {
+        "slowest_p50": -20.4,
+        "slowest_mean": -18.38,
+        "all_ranks_mean": -29.11,
+        "ep13_cluster_mean": -29.253,
+        "g_end": -0.741,
+        "c_notify_done": -16.625,
+        "c_first_reduce": -44.765
+      }
+    },
+    "chrome_trace_rank0_audit": {
+      "cm": {
+        "overlap_g_and_cred_ranks_count": 0,
+        "min_cred_minus_gend_us": 12.884,
+        "max_cred_minus_gend_us": 38.622,
+        "mean_cred_minus_gend_us": 29.268,
+        "c_reduce_workers": 24,
+        "GMM1_all_p50_us": 26.021,
+        "GMM1_post_w_end_p50_us": 25.429,
+        "GMM1_min_us": 24.684,
+        "GMM1_overlap_c_reduce_n": 0,
+        "GMM2_all_p50_us": 11.832,
+        "GMM2_post_w_end_p50_us": 11.529,
+        "GMM2_min_us": 10.364,
+        "GMM2_overlap_c_reduce_n": 0,
+        "SharedGMM1_all_p50_us": 32.403,
+        "SharedGMM1_overlap_c_reduce_n": 0,
+        "SharedGMM2_all_p50_us": 13.654,
+        "SharedGMM2_post_w_end_p50_us": 11.521,
+        "SharedGMM2_overlap_c_reduce_n": 0
+      },
+      "dev": {
+        "overlap_g_and_cred_ranks_count": 0,
+        "min_cred_minus_gend_us": 56.403,
+        "max_cred_minus_gend_us": 89.25,
+        "mean_cred_minus_gend_us": 73.292,
+        "c_reduce_workers": 31,
+        "GMM1_all_p50_us": 26.297,
+        "GMM1_post_w_end_p50_us": 25.538,
+        "GMM1_min_us": 24.546,
+        "GMM1_overlap_c_reduce_n": 0,
+        "GMM2_all_p50_us": 11.945,
+        "GMM2_post_w_end_p50_us": 11.526,
+        "GMM2_min_us": 10.778,
+        "GMM2_overlap_c_reduce_n": 0,
+        "SharedGMM1_all_p50_us": 30.64,
+        "SharedGMM1_overlap_c_reduce_n": 0,
+        "SharedGMM2_all_p50_us": 13.929,
+        "SharedGMM2_overlap_c_reduce_n": 0
+      }
+    }
+  },
+  "shared_0": {
+    "B": 68,
+    "ws_mib": {
+      "dev": 1538.8,
+      "cm": 1598.8,
+      "delta_mib": 60.0
+    },
+    "verify_2epoch": {
+      "status": "PASS",
+      "ranks": "64/64",
+      "checked_elems_per_epoch": 335544320,
+      "dev_global_max_rel": 0.003891,
+      "cm_global_max_rel": 0.003891
+    },
+    "cold_l2_set_a_clean": {
+      "dev": {
+        "slowest_p50_us": 813.77,
+        "slowest_mean_us": 813.59,
+        "slowest_p95_us": 819.29,
+        "all_ranks_mean_us": 809.67,
+        "iters_min_us": 807.01,
+        "iters_p50_us": 813.72
+      },
+      "cm": {
+        "slowest_p50_us": 804.06,
+        "slowest_mean_us": 804.09,
+        "slowest_p95_us": 809.22,
+        "all_ranks_mean_us": 787.43,
+        "iters_min_us": 799.62,
+        "iters_p50_us": 803.88
+      },
+      "delta_us": {
+        "slowest_p50": -9.71,
+        "slowest_mean": -9.5,
+        "all_ranks_mean": -22.24
+      }
+    },
+    "profile_96core_set_a_clean": {
+      "dev": {
+        "slowest_p50_us": 830.17,
+        "slowest_mean_us": 830.53,
+        "slowest_p95_us": 835.94,
+        "all_ranks_mean_us": 826.31,
+        "ep13_cluster": {
+          "mean_us": 829.904,
+          "slowest_us": 834.12,
+          "fastest_us": 827.46,
+          "skew_us": 6.65
+        },
+        "ep13_means_us": {
+          "d_end": 310.535,
+          "w_end": 431.998,
+          "g_end": 721.083,
+          "s_end": 719.204,
+          "g_busy": 563.803,
+          "g_util_pct": 78.2,
+          "g_gmm1": 371.923,
+          "g_gmm2": 191.881,
+          "g_shared": 0.0,
+          "c_first_send": 186.396,
+          "c_data_done": 764.931,
+          "c_notify_done": 781.725,
+          "c_first_reduce": 791.872,
+          "c_reduce_done": 822.984,
+          "c_red_dur": 31.112,
+          "c_end": 829.904
+        }
+      },
+      "cm": {
+        "slowest_p50_us": 810.73,
+        "slowest_mean_us": 811.92,
+        "slowest_p95_us": 827.28,
+        "all_ranks_mean_us": 795.29,
+        "ep13_cluster": {
+          "mean_us": 803.522,
+          "slowest_us": 825.69,
+          "fastest_us": 783.47,
+          "skew_us": 42.22
+        },
+        "ep13_means_us": {
+          "d_end": 311.79,
+          "w_end": 433.282,
+          "g_end": 720.2,
+          "s_end": 718.259,
+          "g_busy": 564.279,
+          "g_util_pct": 78.4,
+          "g_gmm1": 372.658,
+          "g_gmm2": 191.621,
+          "g_shared": 0.0,
+          "c_first_send": 187.699,
+          "c_data_done": 771.215,
+          "c_notify_done": 771.626,
+          "c_first_reduce": 746.775,
+          "c_reduce_done": 797.524,
+          "c_red_dur": 50.749,
+          "c_end": 803.522
+        }
+      },
+      "delta_us": {
+        "slowest_p50": -19.44,
+        "slowest_mean": -18.61,
+        "all_ranks_mean": -31.02,
+        "ep13_cluster_mean": -26.382,
+        "g_end": -0.883,
+        "c_notify_done": -10.099,
+        "c_first_reduce": -45.097
+      }
+    },
+    "chrome_trace_rank0_audit": {
+      "cm": {
+        "overlap_g_and_cred_ranks_count": 0,
+        "min_cred_minus_gend_us": 18.708,
+        "max_cred_minus_gend_us": 32.318,
+        "mean_cred_minus_gend_us": 26.575,
+        "c_reduce_workers": 24,
+        "GMM1_all_p50_us": 26.517,
+        "GMM1_post_w_end_p50_us": 25.522,
+        "GMM1_last_100us_p50_us": 25.415,
+        "GMM1_min_us": 24.601,
+        "GMM1_overlap_c_reduce_n": 0,
+        "GMM2_all_p50_us": 11.796,
+        "GMM2_post_w_end_p50_us": 11.483,
+        "GMM2_last_100us_p50_us": 11.308,
+        "GMM2_min_us": 10.418,
+        "GMM2_overlap_c_reduce_n": 0
+      },
+      "dev": {
+        "overlap_g_and_cred_ranks_count": 0,
+        "min_cred_minus_gend_us": 51.166,
+        "max_cred_minus_gend_us": 85.358,
+        "mean_cred_minus_gend_us": 70.789,
+        "c_reduce_workers": 31,
+        "GMM1_all_p50_us": 26.209,
+        "GMM1_post_w_end_p50_us": 25.553,
+        "GMM1_last_100us_p50_us": 25.486,
+        "GMM1_min_us": 24.693,
+        "GMM1_overlap_c_reduce_n": 0,
+        "GMM2_all_p50_us": 11.844,
+        "GMM2_post_w_end_p50_us": 11.538,
+        "GMM2_last_100us_p50_us": 11.513,
+        "GMM2_min_us": 10.382,
+        "GMM2_overlap_c_reduce_n": 0
+      }
+    }
+  },
+  "key_finding_stage15j_opportunity": {
+    "cause": "Under PR #23 (--gmm-opt 737), Pool G completes ~180 us faster (G_end 742.2 us for F=1, 720.2 us for F=0), pulling G_end to within 2.0 us of S_end (740.2 / 718.3 us). Consequently, Stage 15I's reset_inactive_bank() + 28 KB plan load (~26-29 us) triggered at S_end still runs completely after G_end, leaving a +29.27 us (F=1) / +26.58 us (F=0) exposed dead gap before C_first_reduce and 0/64 ranks of C_Reduce/GMM overlap.",
+    "headroom_at_w_end_us": {
+      "shared_1": 300.36,
+      "shared_0": 286.92
+    },
+    "recommendation": "Stage 15J: Trigger reset_inactive_bank() + fill_sentinel_pending_batch() immediately at W_end (~442 / 433 us) once Pool W finishes and route_ready == epoch, then A/B test (15J-A) gating C_Reduce on G_end (safe 0-overlap, shaves ~25-29 us toward ~805-810 us F=1 / ~775-785 us F=0) vs (15J-B) immediate streaming C_Reduce overlap with late GMM2/GMM1."
+  }
+}

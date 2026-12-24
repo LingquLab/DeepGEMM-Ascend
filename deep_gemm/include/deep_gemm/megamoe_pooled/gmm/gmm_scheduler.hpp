@@ -290,6 +290,7 @@ public:
     uint32_t next_b_slot = 0u;
     uint32_t next_b_gen = 1u;
     uint32_t abort_scan_cursor = 0u;
+    uint32_t routed_gmm2_dispatched_ = 0u;
     bool external_dispatcher = false;
     // Compact on-stack bitmasks & slot cache (~1.0 KiB, zero alignas>8) eliminate O(B) / O(L*B)
     // GM scalar scans of blocks[0..B-1] on every GmmDispatcher::step() when B <= kFastMaskSlots.
@@ -313,6 +314,7 @@ public:
         return (m[0] | m[1]) != 0ull;
     }
     __aicore__ void reset_fast_masks() {
+        routed_gmm2_dispatched_ = 0u;
         wait_x_mask_[0] = wait_x_mask_[1] = 0ull;
         sh_g1_mask_[0] = sh_g1_mask_[1] = 0ull;
         sh_g2_mask_[0] = sh_g2_mask_[1] = 0ull;
@@ -1021,6 +1023,7 @@ public:
                     ++experts[bt.expert].w1_dispatched_blocks;
                 } else {
                     ++experts[bt.expert].w2_dispatched_blocks;
+                    ++routed_gmm2_dispatched_;
                 }
             }
             if (layer == 1u) {
@@ -1122,10 +1125,27 @@ public:
             }
         }
 
-        // Priority 2/3: Routed GMM1 & Routed GMM2 under bounded UNCLAIMED admission window + watermark.
+        // Priority 2/3: Routed GMM1 & Routed GMM2 under bounded UNCLAIMED admission + watermark.
+        // Multi-worker smooth-feed policy (default when cfg.reserved bit 8 == 0):
+        //   - Tighter GMM1 unclaimed queue cap (3, or 2 with bit 10 = 1024) under external AIV
+        //     dispatcher eliminates 50-86 us mid-run FIFO head-of-line blocking ahead of GMM2.
+        //   - Early kickstart: first 2 Routed GMM2 blocks bypass watermark (wm=1) so Combine RDMA
+        //     starts ~35 us earlier.
+        //   - Tight tail drain (<= 4 GMM1 AND no full GMM2 wave ready) eliminates 82-128 us
+        //     pre-tail GMM2 freeze and 15-18 block tail avalanche while hiding final SwiGLU.
+        //   - Bit 8 (256): restore legacy <=8 tail drain + cap=min_wave+2 + no kickstart (A/B).
+        //   - Bit 9 (512): fine-grain watermark_hi = 2 (instead of default 3).
+        const bool smooth_gmm2 = (hdr->num_workers > 1u) && ((cfg.reserved & 256u) == 0u);
+        const uint32_t wm_hi = (smooth_gmm2 && ((cfg.reserved & 512u) != 0u)) ? 2u : kGmm2WatermarkHi;
         const uint32_t min_wave_routed = (A_routed != 0u) ? ((hdr->num_workers + A_routed - 1u) / A_routed) : 1u;
         const uint32_t auto_routed_cap = (hdr->num_workers <= 1u) ? 1u : (min_wave_routed + 2u);
         const uint32_t routed_cap = (kRoutedActiveCapOverride != 0u) ? kRoutedActiveCapOverride : auto_routed_cap;
+        uint32_t gmm1_cap = routed_cap;
+        if (smooth_gmm2 && kRoutedActiveCapOverride == 0u) {
+            const uint32_t tight_cap = ((cfg.reserved & 1024u) != 0u) ? 2u : 3u;
+            const uint32_t target_cap = external_dispatcher ? tight_cap : min_wave_routed;
+            gmm1_cap = (min_wave_routed < target_cap) ? min_wave_routed : target_cap;
+        }
 
         const bool any_routed_ready = fast_mask
             ? (mask_any(rt_g1_mask_) || mask_any(rt_g2_mask_))
@@ -1240,13 +1260,13 @@ public:
                 }
             };
 
-            auto publish_routed_gmm1_for_expert = [&](uint32_t e) __aicore__ {
+            auto publish_routed_gmm1_for_expert = [&](uint32_t e, uint32_t max_queued) __aicore__ {
                 if (e >= L || !is_weight_ready_for_block(0u, e)) return;
                 if (fast_mask) {
                     if (!mask_any(rt_g1_mask_)) return;
-                    for (uint32_t w = 0u; w < 2u && routed_queued < routed_cap; ++w) {
+                    for (uint32_t w = 0u; w < 2u && routed_queued < max_queued; ++w) {
                         uint64_t rem = rt_g1_mask_[w];
-                        while (rem != 0ull && routed_queued < routed_cap) {
+                        while (rem != 0ull && routed_queued < max_queued) {
                             const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(rem));
                             rem &= (rem - 1ull);
                             const uint32_t s = (w << 6u) | bit;
@@ -1257,7 +1277,7 @@ public:
                     return;
                 }
                 for (uint32_t s = 0u; s < B && hdr->ready_gmm1_count != 0u &&
-                                      routed_queued < routed_cap; ++s) {
+                                      routed_queued < max_queued; ++s) {
                     auto& bt = blocks[s];
                     if (bt.kind != static_cast<uint32_t>(BlockKind::kRouted)) continue;
                     if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1)) continue;
@@ -1266,25 +1286,33 @@ public:
                 }
             };
 
-            // 2a. Multi-worker tail <= 8 GMM1 drain: after DEnd, finish the final <= 8 GMM1 blocks
-            //     ahead of GMM2 bursts so final SwiGLU (~30 us) hides behind the remaining GMM2 wave.
+            uint32_t runnable_gmm2 = probe_runnable_routed_gmm2();
+
+            // 2a. Multi-worker tail GMM1 drain: finish the final <= 4 GMM1 blocks (~1 AIC wave)
+            //     ahead of sub-watermark GMM2 so final SwiGLU (~15-20 us) hides behind the final
+            //     GMM2 wave without freezing a ready GMM2 wave (legacy bit 8 restores <= 8).
             const bool multi_tail_drain =
                 (hdr->num_workers > 1u && hdr->d_end_seen != 0u &&
-                 hdr->ready_gmm1_count > 0u && hdr->ready_gmm1_count <= 8u);
+                 hdr->ready_gmm1_count > 0u &&
+                 (smooth_gmm2
+                     ? (hdr->ready_gmm1_count <= 4u && hdr->gmm2_burst_active == 0u && runnable_gmm2 < wm_hi)
+                     : (hdr->ready_gmm1_count <= 8u)));
             if (multi_tail_drain) {
                 for (uint32_t e = 0u; e < L && hdr->ready_gmm1_count != 0u &&
                                       routed_queued < routed_cap; ++e) {
-                    publish_routed_gmm1_for_expert(e);
+                    publish_routed_gmm1_for_expert(e, routed_cap);
                 }
                 hdr->gmm2_burst_active = 0u;
             }
 
-            // 2b. Hysteresis watermark on runnable Routed GMM2 (enter at >= kGmm2WatermarkHi,
-            //     stay in burst until ready batch drains to 0).
-            uint32_t runnable_gmm2 = probe_runnable_routed_gmm2();
+            // 2b. Hysteresis watermark on runnable Routed GMM2 (enter at >= effective_wm_hi,
+            //     stay in burst until ready batch drains to 0). First 2 Routed GMM2 blocks
+            //     kickstart at wm=1 under smooth_gmm2 so Combine RDMA overlaps earlier.
+            const uint32_t effective_wm_hi =
+                (smooth_gmm2 && routed_gmm2_dispatched_ < 2u) ? 1u : wm_hi;
             if (!multi_tail_drain) {
                 if (hdr->gmm2_burst_active == 0u) {
-                    if (runnable_gmm2 >= kGmm2WatermarkHi) {
+                    if (runnable_gmm2 >= effective_wm_hi) {
                         hdr->gmm2_burst_active = 1u;
                     }
                 } else if (runnable_gmm2 == 0u) {
@@ -1301,16 +1329,17 @@ public:
 
             // 2c. Default (or after GMM2 burst drains): publish Routed GMM1 in ascending expert order.
             if (hdr->gmm2_burst_active == 0u && hdr->ready_gmm1_count != 0u &&
-                routed_queued < routed_cap) {
+                routed_queued < gmm1_cap) {
                 for (uint32_t e = 0u; e < L && hdr->ready_gmm1_count != 0u &&
-                                      routed_queued < routed_cap; ++e) {
-                    publish_routed_gmm1_for_expert(e);
+                                      routed_queued < gmm1_cap; ++e) {
+                    publish_routed_gmm1_for_expert(e, gmm1_cap);
                 }
             }
 
-            // 2d. Fallback: if no more Routed GMM1 is ready (waiting on Dispatch/W1 or tail),
+            // 2d. Fallback: if no more Routed GMM1 can fill gmm1_cap (waiting on Dispatch/W1 or tail),
             //     immediately publish any runnable Routed GMM2 to keep AICs 100% busy.
-            if (routed_queued < routed_cap && runnable_gmm2 > 0u) {
+            if (runnable_gmm2 > 0u && routed_queued < routed_cap &&
+                (routed_queued < gmm1_cap || hdr->ready_gmm1_count == 0u)) {
                 publish_routed_gmm2(runnable_gmm2, 0u);
             }
         }

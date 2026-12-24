@@ -372,7 +372,7 @@ int test_pacing_modes_half_core_and_wait_dend() {
         }
     }
 
-    // C. Bit 5 + 6 + 7 (224 = 32|64|128): e=0..1 full 16 AIV, e=2..3 quarter 4 AIV, e=4..5 wait DEnd + half 8 AIV
+    // C. Bit 5 + 6 + 7 (224 = 32|64|128): e=0..1 full 16 AIV, W1[2] half 8 AIV, W1[3]/W2[2..3] quarter 4 AIV, e=4..5 wait DEnd + half 8 AIV
     {
         WeightsTestEnv env{};
         env.init(1u, 6u, 1024u, 512u, 16u);
@@ -395,7 +395,13 @@ int test_pacing_modes_half_core_and_wait_dend() {
             &worker_timing_slot_ptr(env.cfg.workspace_base, env.cfg.regions.w_private, 16u, 4u)->expanded_bytes);
         const uint64_t b8 = CpuMemOps::load64(
             &worker_timing_slot_ptr(env.cfg.workspace_base, env.cfg.regions.w_private, 16u, 8u)->expanded_bytes);
-        CHECK(b0 > b4 && b4 > b8 && b8 > 0u);
+        // Verify exact byte totals (H=1024, I=512 -> W1 slot=1 MiB, W2 slot=0.5 MiB):
+        //   worker 8..15 (16-AIV only: e=0,1): 2*(1M+0.5M)/16 = 196608 B
+        //   worker 4..7  (adds 8-AIV: W1[2] + e=4,5): + (1M + 2*(1M+0.5M))/8 = 720896 B
+        //   worker 0..3  (adds 4-AIV: W1[3] + W2[2] + W2[3]): + (1M + 0.5M + 0.5M)/4 = 1245184 B
+        CHECK(b8 == 196608ull);
+        CHECK(b4 == 720896ull);
+        CHECK(b0 == 1245184ull);
     }
 
     std::printf("[PASS] test_pacing_modes_half_core_and_wait_dend\n");

@@ -301,12 +301,14 @@ __aicore__ inline void run_weights_worker(
                MemOps::load32(local_stop_sig) == plan.epoch;
     };
 
-    auto effective_k32_range = [&](uint32_t K, uint32_t expert) __aicore__ -> K32Range {
+    auto effective_k32_range = [&](uint32_t K, uint32_t expert, uint32_t layer) __aicore__ -> K32Range {
         uint32_t eff_workers = pool_size;
         if (expert >= 2u) {
             if ((plan.reserved & 128u) != 0u && expert < 4u && pool_size >= 4u) {
-                // Bit 7 (128): quarter-core pacing (4 AIVs) for e=2..3 during Dispatch peak t=80..250us
-                eff_workers = pool_size / 4u;
+                // Bit 7 (128): quarter-core pacing (4 AIVs) for W1[3], W2[2], W2[3] during Dispatch
+                // peak t=105..255us; keep W1[2] (expert==2, layer==0) at half-core (8 AIVs) so it
+                // arrives ~107us ahead of the first e=2 Routed block (eliminating WaitW1W2 idle).
+                eff_workers = (expert == 2u && layer == 0u) ? (pool_size / 2u) : (pool_size / 4u);
             } else if ((plan.reserved & 32u) != 0u && pool_size >= 2u) {
                 // Bit 5 (32): half-core pacing (8 AIVs) for e>=2
                 eff_workers = pool_size / 2u;
@@ -421,7 +423,7 @@ __aicore__ inline void run_weights_worker(
                 }
 
                 const uint32_t K = plan.layer_k(best_layer);
-                const K32Range range = effective_k32_range(K, best_expert);
+                const K32Range range = effective_k32_range(K, best_expert, best_layer);
                 const uint64_t t_exp0 = (my_timing != nullptr || my_wt != nullptr) ? MemOps::now_cycle() : 0u;
                 const bool ok = expander.expand_worker_slice(
                     plan, best_layer, best_expert, best_slot, range, worker_should_stop
@@ -610,7 +612,7 @@ __aicore__ inline void run_weights_worker(
         const uint32_t expert = MemOps::load32(&coord->expert);
         const uint32_t slot = MemOps::load32(&coord->slot);
         const uint32_t K = plan.layer_k(layer_idx);
-        const K32Range range = effective_k32_range(K, expert);
+        const K32Range range = effective_k32_range(K, expert, layer_idx);
         const uint64_t t_exp0 = (my_timing != nullptr || my_wt != nullptr) ? MemOps::now_cycle() : 0u;
         const bool ok = expander.expand_worker_slice(
             plan, layer_idx, expert, slot, range, worker_should_stop

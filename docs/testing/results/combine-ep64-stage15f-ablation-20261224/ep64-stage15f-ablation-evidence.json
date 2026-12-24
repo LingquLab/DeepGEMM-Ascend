@@ -1,0 +1,150 @@
+{
+  "experiment": "combine-ep64-stage15f-ablation-20261224",
+  "date_utc": "2026-12-24",
+  "verdict": "NEGATIVE_ABLATION_KEEP_STAGE15E_A841835",
+  "topology": "cross-chassis 32+32 EP64 (4 nodes SuperPod-A + 4 nodes SuperPod-B, 8 NPUs/node, 64 ranks)",
+  "workload": {
+    "tokens": 1024,
+    "topk": 6,
+    "hidden": 5120,
+    "dtype": "bf16",
+    "local_experts": 6,
+    "global_experts": 384,
+    "aivs": 32,
+    "send_aivs": 8,
+    "reduce_aivs": 24,
+    "intra_urma": 0,
+    "qp_ports": "auto",
+    "shared": 0
+  },
+  "occupancy_guard": "1 Hz per-device proc-mem monitor on all 8 nodes; all reported runs verified 0 foreign PIDs and 64/64 bit-exact PASS",
+  "build": {
+    "commit": "06721ea7601be8b088403cb4c2c33ead917f6ed2",
+    "plain_sha256": {
+      "combine.o": "919da8750fba6eefc675630c94f309429e8b611f39d43039541ad698e5f9e778",
+      "combine_distributed_host": "acfba18e9043071ef023ff94b5a3fa47150fbbb6d3827d905a7df327c1308ca2"
+    },
+    "light_sha256": {
+      "combine.o": "5acf5657038428fb990a65e0bdc5399e2fe1519552a0ad52743d1ee1ed7f2ff9",
+      "combine_distributed_host": "82f0873f521a9ef7738d0170d497866f4828ffe3c1f390391189f7a00a1278a5"
+    }
+  },
+  "comparison_vs_stage15e": {
+    "stage15e_a841835_plain_p50_us": 235.33,
+    "stage15f_06721ea_plain_p50_us": 236.431,
+    "delta_plain_p50_us": 1.101,
+    "stage15e_s0_tail_us": 7.939,
+    "stage15f_s0_tail_us": 7.604,
+    "delta_s0_tail_us": -0.335,
+    "stage15e_icache_miss_rate": 0.009,
+    "stage15f_icache_miss_rate": 0.019,
+    "stage15e_init_us_s0_s1_r": [7.958, 8.372, 6.551],
+    "stage15f_init_us_s0_s1_r": [9.116, 9.544, 7.885]
+  },
+  "results": {
+    "06721ea_plain": {
+      "commit": "06721ea7601be8b088403cb4c2c33ead917f6ed2",
+      "mode": "plain",
+      "samples": 20,
+      "accuracy": "64/64 PASS x 30 iterations",
+      "foreign_pids": 0,
+      "min_us": 233.968,
+      "p50_us": 236.431,
+      "mean_us": 236.28985,
+      "p95_us": 237.771,
+      "max_us": 238.119,
+      "stddev_us": 1.0671,
+      "first_us": 652.445,
+      "setup_host_us": 854.825,
+      "setup_device_us": 105.359,
+      "epoch_maxima_us": [
+        235.716, 235.557, 236.487, 237.031, 237.649,
+        236.857, 235.902, 234.296, 236.881, 236.161,
+        236.262, 237.233, 237.771, 238.119, 235.114,
+        236.375, 236.734, 233.968, 235.191, 236.493
+      ]
+    },
+    "06721ea_light": {
+      "commit": "06721ea7601be8b088403cb4c2c33ead917f6ed2",
+      "mode": "light",
+      "samples": 10,
+      "accuracy": "64/64 PASS x 13 iterations",
+      "foreign_pids": 0,
+      "min_us": 236.275,
+      "p50_us": 237.6,
+      "mean_us": 238.1979,
+      "p95_us": 241.392,
+      "max_us": 241.392,
+      "stddev_us": 1.4145,
+      "first_us": 686.416,
+      "setup_host_us": 777.974,
+      "setup_device_us": 106.836,
+      "epoch_maxima_us": [
+        237.437, 239.26, 236.275, 237.634, 237.302,
+        237.566, 241.392, 238.119, 239.658, 237.336
+      ],
+      "pipe_utilization_node0_all8": {
+        "rows": 80,
+        "task_duration_us": 233.502,
+        "aiv_time_us": 233.215,
+        "aiv_total_cycles": 12271041.5,
+        "aiv_vec_time_us": 29.2225,
+        "aiv_vec_ratio": 0.125,
+        "aiv_scalar_time_us": 167.3495,
+        "aiv_scalar_ratio": 0.717,
+        "aiv_mte2_time_us": 38.256,
+        "aiv_mte2_ratio": 0.164,
+        "aiv_mte3_time_us": 24.0115,
+        "aiv_mte3_ratio": 0.103,
+        "aiv_icache_miss_rate": 0.019
+      },
+      "stage_trace_20480_records": {
+        "formal_records": 20480,
+        "rank_epochs": 640,
+        "s0": {
+          "init_us": {"p50": 9.116, "p95": 9.657, "max": 9.964},
+          "first_send_us": {"p50": 14.852, "p95": 15.309, "max": 16.077},
+          "send_data_us": {"p50": 210.358, "p95": 215.162, "max": 220.344},
+          "data_done_us": {"p50": 219.62, "p95": 224.162, "max": 229.094},
+          "notify_us": {"p50": 0.398, "p95": 0.474, "max": 0.585},
+          "notify_done_us": {"p50": 220.041, "p95": 224.542, "max": 229.486},
+          "c_end_us": {"p50": 230.687, "p95": 233.982, "max": 238.845},
+          "c_end_to_exit_us": {"p50": 0.215, "p95": 0.301, "max": 0.311},
+          "exit_us": {"p50": 230.916, "p95": 234.198, "max": 239.061}
+        },
+        "s1_7": {
+          "init_us": {"p50": 9.544, "p95": 10.006, "max": 10.572},
+          "first_send_us": {"p50": 14.674, "p95": 15.173, "max": 15.662},
+          "send_data_us": {"p50": 209.433, "p95": 213.865, "max": 220.98},
+          "data_done_us": {"p50": 219.015, "p95": 223.355, "max": 231.006},
+          "notify_us": {"p50": 0.395, "p95": 0.457, "max": 0.616},
+          "notify_done_us": {"p50": 219.417, "p95": 223.771, "max": 231.38},
+          "reduce_done_us": {"p50": 219.617, "p95": 223.936, "max": 231.473},
+          "data_done_to_reduce_done_us": {"p50": 0.58, "p95": 0.755, "max": 1.042},
+          "reduce_done_to_exit_us": {"p50": 11.767, "p95": 17.589, "max": 28.65},
+          "exit_us": {"p50": 231.317, "p95": 234.619, "max": 239.628},
+          "reduce_tokens": {"p50": 0.0, "p95": 0.0, "max": 0.0}
+        },
+        "r_ded": {
+          "init_us": {"p50": 7.885, "p95": 8.469, "max": 8.944},
+          "first_reduce_us": {"p50": 73.648, "p95": 84.913, "max": 101.539},
+          "reduce_active_us": {"p50": 142.69, "p95": 162.805, "max": 174.491},
+          "reduce_done_us": {"p50": 217.127, "p95": 222.459, "max": 229.023},
+          "reduce_done_to_exit_us": {"p50": 14.381, "p95": 21.001, "max": 32.214},
+          "exit_us": {"p50": 231.44, "p95": 234.681, "max": 239.851},
+          "reduce_tokens": {"p50": 43.0, "p95": 43.0, "max": 43.0}
+        },
+        "per_rank_epoch": {
+          "s0_data_done_us": {"p50": 219.858, "p95": 224.358, "max": 229.298},
+          "send_max_data_done_us": {"p50": 222.89, "p95": 225.394, "max": 231.052},
+          "r_ded_min_first_reduce_us": {"p50": 51.841, "p95": 69.692, "max": 70.52},
+          "r_ded_max_reduce_done_us": {"p50": 223.302, "p95": 226.139, "max": 229.208},
+          "s1_7_max_reduce_done_us": {"p50": 223.214, "p95": 225.838, "max": 231.519},
+          "r_ded_minus_s1_7_done_us": {"p50": -0.015, "p95": 4.219, "max": 7.467},
+          "s0_c_end_us": {"p50": 230.906, "p95": 234.135, "max": 239.049},
+          "max_exit_us": {"p50": 231.932, "p95": 235.072, "max": 239.985}
+        }
+      }
+    }
+  }
+}

@@ -1368,10 +1368,11 @@ std::vector<p::CommChannelDesc> build_unified_channels(
                       ACL_MEMCPY_HOST_TO_DEVICE),
                   "upload Split32TxStaticTable");
 
-        // Combine 16 Send workers + 1 Abort (S0) sequentially reusing drained 32-QP domain.
+        // Combine 8 Send workers (6 six-port + 2 two-port when auto) + 1 Abort (S0)
+        // sequentially reusing drained 32-QP domain.
         const bool c_mixed = (o.qp_ports == "auto");
-        const uint32_t c_six = c_mixed ? 12u : 16u;
-        const uint32_t c_abort_qp = 16u;  // six-port, disjoint from [0..15] and [24..27]
+        const uint32_t c_six = c_mixed ? (senders - senders / 4u) : senders;
+        const uint32_t c_abort_qp = 16u;  // six-port, disjoint from [0..7] and [24..25]
         auto combine_fused_qp = [&](uint32_t entry) -> uint32_t {
             const uint32_t slot = (entry + rank) % senders;
             return (slot < c_six) ? slot : (24u + (slot - c_six));

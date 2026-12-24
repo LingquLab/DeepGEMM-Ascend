@@ -817,12 +817,16 @@ struct Engine {
                 !(step_stop_clean ? io.local_stopped() : worker_stopped(StopSite::notify))) {
                 io.private_store(p.notify_done + id, io.run.epoch);
                 notified = true;
-                // Stage 15D/15I: When dedicated reducers >= 16 stream early
-                // (standalone at t=0 or 5-pool right after S_end), R0..R23 own
-                // 100% of tokens interleaved and S1..S7 have 0 Reduce tokens;
-                // publish dummy ReduceDone right alongside NotifyDone so S1..S7
-                // never straggle past C_data_done.
-                if (id > 0u && g.reduce >= 16u && !reduced) {
+                // Stage 15D/15J: When this Send worker owns 0 Reduce tokens
+                // (standalone, 15J-B PRE_GEND=1, or small T <= extra), publish
+                // dummy ReduceDone right alongside NotifyDone so S1..S7 never
+                // straggle past C_data_done. In 15J-A (PRE_GEND=0) 5-pool mode,
+                // S1..S7 collaborate on tail tokens after C_data_done.
+                const bool collab_5pool = !DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND &&
+                                          (io.load_relaxed(io.run.regions.w_end) == io.run.epoch);
+                const bool skip_collab_reduce =
+                    sentinel_reduce_range(id, workers, io.run.shape.num_tokens, collab_5pool, io.run.flags).count() == 0u;
+                if (id > 0u && skip_collab_reduce && !reduced) {
                     io.private_store(p.reduce_done + reduce_id, io.run.epoch);
                     reduced = true;
                 }
@@ -1165,21 +1169,31 @@ struct Engine {
     __aicore__ void reduce_sentinel() {
         const auto& run = io.run;
         if (!reduce_ready) {
-            // Stage 15I (A+B): In 5-pool execution, Pool S finishes at S_end
-            // (while Pool D/W/S are idle and inactive_bank is cold). Pre-clear
-            // inactive_bank, batch-load TokenPlans, skip standalone's 10 us
-            // startup backoff, and immediately begin streaming sentinel Reduce
-            // without waiting for G_end so R0..R23 consume arriving tokens in
-            // parallel with the final GMM2 waves. In standalone mode
-            // (s_end != epoch), gate on g_end as before.
+            // Stage 15J: In 5-pool execution, trigger bank pre-clear & TokenPlan
+            // batch load right at W_end (~440 us, ~300 us before G_end under PR #23)
+            // instead of S_end (~740 us, only 2 us before G_end):
+            //   - 15J-A (DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND == 0, default):
+            //     pre-clear inactive_bank & load plans at W_end, wait quietly for
+            //     G_end (zero GMM overlap), start C_Reduce at G_end + 0 us, and let
+            //     S1..S7 collaborate on tail tokens after C_data_done.
+            //   - 15J-B (DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND == 1):
+            //     pre-clear inactive_bank at W_end and immediately begin streaming
+            //     sentinel C_Reduce before G_end (overlapping with GMM2), with
+            //     R0..R23 owning 100% of tokens interleaved and S1..S7 owning 0.
+            // In standalone mode (w_end != epoch), gate on g_end as before and
+            // preserve locked golden Stage 15E (10 us startup backoff, 0 collab).
             if (!sentinel_initialized) {
-                const bool s_done = (io.load_relaxed(run.regions.s_end) == run.epoch);
+                const bool w_done = (io.load_relaxed(run.regions.w_end) == run.epoch);
                 const bool g_done = (io.load_relaxed(run.regions.g_end) == run.epoch);
-                if ((!s_done && !g_done) ||
-                    io.load_relaxed(run.regions.route_ready) != run.epoch) return;
+                if ((!w_done && !g_done) ||
+                    io.load_relaxed(run.regions.route_ready) != run.epoch) {
+                    io.sentinel_backoff();
+                    return;
+                }
                 io.acquire_barrier();
                 if (workers > 1u && worker_stopped(StopSite::reduce)) return;
-                tokens = sentinel_reduce_range(id, workers, run.shape.num_tokens, false);
+                const bool collab_5pool = !DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND && w_done;
+                tokens = sentinel_reduce_range(id, workers, run.shape.num_tokens, collab_5pool, run.flags);
                 next_token = tokens.begin;
                 sentinel_cursor = tokens.begin;
                 sentinel_remaining = tokens.count();
@@ -1190,7 +1204,7 @@ struct Engine {
                 sentinel_any_launched = false;
                 if (sentinel_remaining > 0u && !fill_sentinel_pending_batch()) return;
                 if (id >= g.send) {
-                    if (!s_done && sentinel_remaining > 0u && sentinel_pending_mask) {
+                    if (!w_done && sentinel_remaining > 0u && sentinel_pending_mask) {
                         const uint32_t first_idx = first_set_bit(sentinel_pending_mask);
                         auto& first_item = sentinel_pending[first_idx];
                         if (!io.probe_token_coarse(first_item.token, first_item.ids,
@@ -1201,6 +1215,16 @@ struct Engine {
                     io.reset_inactive_bank(id - g.send, g.reduce);
                 }
                 sentinel_initialized = true;
+                if (!w_done || g_done || DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND) {
+                    reduce_ready = true;
+                }
+            }
+            if (!reduce_ready) {
+                if (io.load_relaxed(run.regions.g_end) != run.epoch) {
+                    io.sentinel_backoff();
+                    return;
+                }
+                io.acquire_barrier();
                 reduce_ready = true;
             }
         }
@@ -1230,7 +1254,12 @@ struct Engine {
             if (n > 0u) {
                 run_sentinel_batch(ready_idx, n);
             } else {
-                io.sentinel_backoff();
+                if (DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND &&
+                    io.load_relaxed(run.regions.g_end) != run.epoch) {
+                    for (uint32_t b = 0u; b < 4u; ++b) io.sentinel_backoff();
+                } else {
+                    io.sentinel_backoff();
+                }
                 return;
             }
         }

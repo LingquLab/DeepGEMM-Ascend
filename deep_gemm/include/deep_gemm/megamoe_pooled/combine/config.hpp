@@ -20,6 +20,16 @@ namespace deep_gemm::megamoe_pooled::combine {
 #define DEEP_GEMM_COMBINE_SENTINEL_REDUCE 1
 #endif
 #endif
+// Stage 15J compile toggle for 5-pool sentinel Reduce start time:
+//   0 (15J-A, default): pre-clear inactive_bank and load TokenPlans at W_end (~440 us),
+//                       then wait quietly for G_end before starting C_Reduce (zero GMM
+//                       overlap) and let S1..S7 collaborate on tail tokens after C_data_done.
+//   1 (15J-B):          pre-clear inactive_bank at W_end and immediately begin streaming
+//                       sentinel C_Reduce before G_end (overlapping with GMM2), with R0..R23
+//                       owning 100% of tokens interleaved and S1..S7 owning 0 Reduce tokens.
+#ifndef DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND
+#define DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND 0
+#endif
 inline constexpr uint32_t kSentinelPendingWindow = 64u;
 inline constexpr uint32_t kSentinelBatchLimit = 8u;
 inline constexpr uint32_t kSentinelMetaChunk = 1024u;
@@ -81,9 +91,9 @@ __aicore__ inline Groups groups(uint32_t n, uint32_t flags = 0u) {
 // Dynamic cross-pool Combine Reduce helper sizing for 5-pool execution:
 // - In fused 32-core Dispatch+Combine mode (kFlagFusedDispatchCombine32), all 32
 //   last AIV cores transition from Dispatch (16 TX + 16 RX) into Combine
-//   (16 Send + 16 Reduce), so Pool W is never borrowed.
-// - In legacy 16D+16C mode, idle Pool W AIVs join after S_end as dedicated Reduce
-//   helpers [nc, nc + nw).
+//   (8 Send + 24 Reduce), so Pool W is never borrowed.
+// - In legacy 16D+16C mode, idle Pool W AIVs join after W_end (sentinel) or
+//   S_end (non-sentinel) as dedicated Reduce helpers [nc, nc + nw).
 __aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw, uint32_t flags = 0u) {
     if (is_fused_dc32(flags)) {
         return kFusedDispatchCombinePoolSize;

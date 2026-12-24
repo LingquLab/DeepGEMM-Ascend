@@ -135,10 +135,22 @@ inline constexpr uint32_t kSplit32WqeMode = static_cast<uint32_t>(DG_SPLIT32_WQE
 //     1 = Data=0x01(RO), Ready[0]=0x02(SO only),       Ready[1..]=0x01(RO), omit intermediate CQE
 //     2 = Data=0x00,     Ready[0]=0x0E,                Ready[nr-1]=0x2E,    CQE every Doorbell (e3b3d85)
 //     3 = Data=0x00,     Ready[0]=0x0E,                Ready[1..]=0x00,     omit intermediate CQE (d488a4e+noCQE)
+//     4 = Data=0x01(RO), ALL Ready=0x02(SO, 0 fence),  tail CQE=0x22(CQE|SO)
+//     5 = Data=0x01(RO), ALL Ready=0x06(SO|COMP, 0 fence), tail CQE=0x26(CQE|SO|COMP)
 #ifndef DG_SPLIT32_ORDER_MODE
 #define DG_SPLIT32_ORDER_MODE 0u
 #endif
 inline constexpr uint32_t kSplit32OrderMode = static_cast<uint32_t>(DG_SPLIT32_ORDER_MODE);
+inline constexpr uint64_t kSplit32DataFlag =
+    (kSplit32OrderMode == 2u || kSplit32OrderMode == 3u) ? 0ull : 1ull;
+
+//   DG_SPLIT32_ANTI_INCAST:
+//     0 = ascending peer order p=0..R-1 inside each SQ (baseline)
+//     1 = rotated peer order p=(self+step)%R inside each SQ to stagger per-peer incast
+#ifndef DG_SPLIT32_ANTI_INCAST
+#define DG_SPLIT32_ANTI_INCAST 0u
+#endif
+inline constexpr uint32_t kSplit32AntiIncast = static_cast<uint32_t>(DG_SPLIT32_ANTI_INCAST);
 
 inline constexpr uint64_t kDispatchTileXRFastMagic = 0x4447465751453034ULL;     // "DGFWQE04"
 inline constexpr uint64_t kDispatchTileXRCompactMagic = 0x4447465751453035ULL;  // "DGFWQE05" (128 B compact QP)
@@ -430,7 +442,8 @@ inline void populate_split32_tx_static_tables(
             for (uint32_t sq = 0u; sq < kSplit32MaxSqsPerTx; ++sq) {
                 for (uint32_t el = 0u; el < L; ++el) {
                     const uint32_t start = cursor;
-                    for (uint32_t p = 0u; p < R; ++p) {
+                    for (uint32_t step = 0u; step < R; ++step) {
+                        const uint32_t p = (kSplit32AntiIncast != 0u) ? ((self + step) % R) : step;
                         if (p == self) continue;
                         const auto tgt = split32_route_target(mode, self, p, el);
                         if (tgt.worker == w && tgt.sq_slot == sq && tgt.phase == ph) {

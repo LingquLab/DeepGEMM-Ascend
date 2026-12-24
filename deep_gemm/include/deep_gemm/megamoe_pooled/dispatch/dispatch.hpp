@@ -5044,8 +5044,12 @@ struct DeviceIO {
                 }
 
                 constexpr uint32_t kReadyBaseFlag =
+                    (kSplit32OrderMode == 4u) ? DispatchQueue::kStrongOrderFlags :
+                    (kSplit32OrderMode == 5u) ? (DispatchQueue::kStrongOrderFlags | 0x04u) :
                     (kSplit32OrderMode <= 1u) ? DispatchQueue::kRelaxOrderFlags : 0u;
                 constexpr uint32_t kReadyLeadFlag =
+                    (kSplit32OrderMode == 4u) ? DispatchQueue::kStrongOrderFlags :
+                    (kSplit32OrderMode == 5u) ? (DispatchQueue::kStrongOrderFlags | 0x04u) :
                     (kSplit32OrderMode == 1u) ? DispatchQueue::kStrongOrderFlags
                                               : DispatchQueue::kOrderedFlags;  // 0x0E (SO|COMP|FENCE)
                 uint32_t ready_bb_cursor = dm_bbs + d_cnt;

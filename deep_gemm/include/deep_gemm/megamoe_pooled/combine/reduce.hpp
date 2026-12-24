@@ -84,12 +84,37 @@ struct Reducer {
             (void)t; (void)ids; (void)count; (void)probed;
             return true;
         } else {
-            // Incremental coarse probe: advance `probed` monotonically as each
-            // row's final 2B (last beat of ascending URMA/MTE write) clears 0xFFFF
-            // so landed rows are never re-read from uncached GM.
+            // Incremental coarse probe: when shared experts are enabled, check
+            // shared_out[t] FIRST (probed == 0) because in 5-pool F>=1 routed
+            // rows mostly land before G_end while shared_out copies finish last
+            // (1 GM read instead of 7 on unready shared tokens). Then advance
+            // `probed` monotonically across routed rows so landed rows are
+            // never re-read from uncached GM.
             const uint32_t row_bytes = run.shape.hidden * 2u;
             const uint32_t tail_word_off = row_bytes - 4u;
             const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
+            if (run.shape.num_shared_experts) {
+                if (probed == 0u) {
+                    const uint64_t sh_base = run.workspace_base + run.regions.shared_out.offset +
+                        shared_out_bank_offset(run.shape, run.epoch) + tail_word_off;
+                    const auto* ptr = reinterpret_cast<__gm__ const uint32_t*>(sh_base + uint64_t{t} * row_stride);
+                    if (static_cast<uint16_t>(DeviceMemOps::load32(ptr) >> 16u) == kCombineSentinelBF16)
+                        return false;
+                    ++probed;
+                }
+                if (probed <= count) {
+                    const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
+                        return_bank_offset(run.shape, run.epoch) + tail_word_off;
+                    while (probed <= count) {
+                        const auto* ptr = reinterpret_cast<__gm__ const uint32_t*>(
+                            ret_base + uint64_t{ids[probed - 1u]} * row_stride);
+                        if (static_cast<uint16_t>(DeviceMemOps::load32(ptr) >> 16u) == kCombineSentinelBF16)
+                            return false;
+                        ++probed;
+                    }
+                }
+                return true;
+            }
             if (probed < count) {
                 const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
                     return_bank_offset(run.shape, run.epoch) + tail_word_off;
@@ -100,14 +125,6 @@ struct Reducer {
                         return false;
                     ++probed;
                 }
-            }
-            if (run.shape.num_shared_experts && probed == count) {
-                const uint64_t sh_base = run.workspace_base + run.regions.shared_out.offset +
-                    shared_out_bank_offset(run.shape, run.epoch) + tail_word_off;
-                const auto* ptr = reinterpret_cast<__gm__ const uint32_t*>(sh_base + uint64_t{t} * row_stride);
-                if (static_cast<uint16_t>(DeviceMemOps::load32(ptr) >> 16u) == kCombineSentinelBF16)
-                    return false;
-                ++probed;
             }
             return true;
         }

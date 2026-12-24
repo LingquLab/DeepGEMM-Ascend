@@ -673,6 +673,27 @@ struct Full5CombineIO {
         const uint64_t row_bytes = static_cast<uint64_t>(run.shape.hidden) * 2u;
         const uint64_t tail_word_off = row_bytes - 4u;
         const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
+        if (run.shape.num_shared_experts > 0u) {
+            if (probed == 0u) {
+                const uint64_t sh_base = run.workspace_base + run.regions.shared_out.offset +
+                    shared_out_bank_offset(run.shape, run.epoch) + tail_word_off;
+                const uint32_t word = HostAtomicMemOps::load32(
+                    reinterpret_cast<const uint32_t*>(sh_base + static_cast<uint64_t>(t) * row_stride));
+                if (static_cast<uint16_t>(word >> 16u) == kCombineSentinelBF16) return false;
+                ++probed;
+            }
+            if (probed <= count) {
+                const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
+                    return_bank_offset(run.shape, run.epoch) + tail_word_off;
+                while (probed <= count) {
+                    const uint32_t word = HostAtomicMemOps::load32(
+                        reinterpret_cast<const uint32_t*>(ret_base + static_cast<uint64_t>(ids[probed - 1u]) * row_stride));
+                    if (static_cast<uint16_t>(word >> 16u) == kCombineSentinelBF16) return false;
+                    ++probed;
+                }
+            }
+            return true;
+        }
         if (probed < count) {
             const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
                 return_bank_offset(run.shape, run.epoch) + tail_word_off;
@@ -682,14 +703,6 @@ struct Full5CombineIO {
                 if (static_cast<uint16_t>(word >> 16u) == kCombineSentinelBF16) return false;
                 ++probed;
             }
-        }
-        if (run.shape.num_shared_experts > 0u && probed == count) {
-            const uint64_t sh_base = run.workspace_base + run.regions.shared_out.offset +
-                shared_out_bank_offset(run.shape, run.epoch) + tail_word_off;
-            const uint32_t word = HostAtomicMemOps::load32(
-                reinterpret_cast<const uint32_t*>(sh_base + static_cast<uint64_t>(t) * row_stride));
-            if (static_cast<uint16_t>(word >> 16u) == kCombineSentinelBF16) return false;
-            ++probed;
         }
         return true;
     }

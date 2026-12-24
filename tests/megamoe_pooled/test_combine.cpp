@@ -751,6 +751,25 @@ bool IO::probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count, uin
     const uint64_t row_bytes = uint64_t{run.shape.hidden} * 2u;
     const uint64_t tail_off = row_bytes - 2u;
     const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
+    if (run.shape.num_shared_experts) {
+        if (probed == 0u) {
+            const uint64_t sh_base = run.workspace_base + run.regions.shared_out.offset +
+                shared_out_bank_offset(run.shape, run.epoch) + tail_off;
+            const uint16_t val = *reinterpret_cast<const uint16_t*>(sh_base + uint64_t{t} * row_stride);
+            if (val == kCombineSentinelBF16) return false;
+            ++probed;
+        }
+        if (probed <= count) {
+            const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
+                return_bank_offset(run.shape, run.epoch) + tail_off;
+            while (probed <= count) {
+                const uint16_t val = *reinterpret_cast<const uint16_t*>(ret_base + uint64_t{ids[probed - 1u]} * row_stride);
+                if (val == kCombineSentinelBF16) return false;
+                ++probed;
+            }
+        }
+        return true;
+    }
     if (probed < count) {
         const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
             return_bank_offset(run.shape, run.epoch) + tail_off;
@@ -759,13 +778,6 @@ bool IO::probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count, uin
             if (val == kCombineSentinelBF16) return false;
             ++probed;
         }
-    }
-    if (run.shape.num_shared_experts && probed == count) {
-        const uint64_t sh_base = run.workspace_base + run.regions.shared_out.offset +
-            shared_out_bank_offset(run.shape, run.epoch) + tail_off;
-        const uint16_t val = *reinterpret_cast<const uint16_t*>(sh_base + uint64_t{t} * row_stride);
-        if (val == kCombineSentinelBF16) return false;
-        ++probed;
     }
     return true;
 }
@@ -2617,13 +2629,26 @@ static void test_stage15b_sentinel_reduce() {
         }
     }
 
-    // 2. 512B row-stride alignment helper (including non-512B-multiple H=128/384)
+    // 2. 512B row-stride alignment helper (including non-512B-multiple H=128/384),
+    //    Stage 15H 5-pool F>=1 collaborative sentinel_reduce_range exact partition check,
     //    plus minimum valid H=1024 (2048B = 4x512B) shared=1 sentinel run.
     {
         REQUIRE(return_row_stride_bytes(128u) == 512u);
         REQUIRE(return_row_stride_bytes(384u) == 1024u);
         REQUIRE(return_row_stride_bytes(1024u) == 2048u);
         REQUIRE(return_row_stride_bytes(5120u) == 10240u);
+        // Verify sentinel_reduce_range(..., true) on 32-AIV BS=1024 covers every token 0..1023 exactly once.
+        std::vector<uint32_t> seen(1024u, 0u);
+        uint32_t ded_sum = 0u, collab_sum = 0u;
+        for (uint32_t w = 0u; w < 32u; ++w) {
+            const auto rr = c::sentinel_reduce_range(w, 32u, 1024u, true);
+            for (uint32_t t = rr.begin; t < rr.end; t += rr.stride) ++seen[t];
+            if (w >= 8u) ded_sum += rr.count();
+            else if (w > 0u) collab_sum += rr.count();
+            else REQUIRE(rr.count() == 0u);
+        }
+        REQUIRE(ded_sum == 902u && collab_sum == 122u);
+        for (uint32_t t = 0u; t < 1024u; ++t) REQUIRE(seen[t] == 1u);
         World world(2, 16, 4, 1, 8, 8, false, false, 1024);
         for (auto& r : world.ranks)
             for (auto& a : r->adapters) {

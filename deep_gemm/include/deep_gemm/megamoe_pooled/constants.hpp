@@ -89,13 +89,20 @@ inline constexpr uint64_t kSwigluPrivateSyncBytes = kSignalStrideBytes;  // 128 
 inline constexpr uint32_t kFlagSwigluEmitEarlyShared = 1u << 6;
 
 // Optional RunConfig::flags bit 7: fuse Pool D (32 AIV: 16 TX + 16 RX) and Pool C (32 AIV:
-// 8 Send + 24 Reduce) sequentially onto the last 32 AIV cores (AIV 32..63). Pool C has 0
-// dedicated AIVs in PoolMap; after Dispatch barrier_5 completes (all Dispatch SQ/CQ drained),
-// cores 0..7 enter Combine Send (switching QPs) and cores 8..31 enter Combine Reduce.
+// kFusedCombineSendWorkers Send + kFusedCombineReduceWorkers Reduce) sequentially onto the
+// last 32 AIV cores (AIV 32..63). Pool C has 0 dedicated AIVs in PoolMap; after Dispatch
+// barrier_5 completes (all Dispatch SQ/CQ drained), cores [0, kFusedCombineSendWorkers) enter
+// Combine Send (reusing drained QPs) and remaining cores enter Combine Reduce.
 inline constexpr uint32_t kFlagFusedDispatchCombine32 = 1u << 7;
 inline constexpr uint32_t kFusedDispatchCombinePoolSize = 32u;
-inline constexpr uint32_t kFusedCombineSendWorkers = 8u;
-inline constexpr uint32_t kFusedCombineReduceWorkers = 24u;
+#ifndef DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS
+#define DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS 16u
+#endif
+inline constexpr uint32_t kFusedCombineSendWorkers = DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS;
+inline constexpr uint32_t kFusedCombineReduceWorkers =
+    kFusedDispatchCombinePoolSize - kFusedCombineSendWorkers;
+static_assert(kFusedCombineSendWorkers >= 1u &&
+              kFusedCombineSendWorkers < kFusedDispatchCombinePoolSize);
 
 __aicore__ constexpr uint32_t compute_early_shared_blocks(
     uint32_t num_shared_experts, uint32_t num_tokens, uint32_t num_block_slots

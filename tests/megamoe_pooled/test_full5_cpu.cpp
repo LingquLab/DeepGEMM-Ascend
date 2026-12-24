@@ -1796,8 +1796,8 @@ static void test_full5_fused_dc32_sentinel_multi_epoch() {
     const uint32_t R = 2u, L = 2u, E = R * L, F = 1u, T = 64u, Tmax = 64u, P = 2u, H = 1024u, I = 512u, B = 8u;
     const uint32_t ng = 4u, nw = 8u, ns = 8u, nd = 32u, nc = 0u;
     const uint32_t fused_flags = kFlagFusedDispatchCombine32 | kFlagSwigluEmitEarlyShared;
-    CHECK(comb::groups(32u, fused_flags).send == 8u);
-    CHECK(comb::groups(32u, fused_flags).reduce == 24u);
+    CHECK(comb::groups(32u, fused_flags).send == kFusedCombineSendWorkers);
+    CHECK(comb::groups(32u, fused_flags).reduce == kFusedCombineReduceWorkers);
     const auto collab_s1 = comb::sentinel_reduce_range(1u, 32u, 1024u, true, fused_flags);
     const auto nocollab_s1 = comb::sentinel_reduce_range(1u, 32u, 1024u, false, fused_flags);
     CHECK(collab_s1.count() > 0u);
@@ -1850,8 +1850,8 @@ static void test_full5_fused_dc32_sentinel_multi_epoch() {
         }
         verify_cluster_output_y(ranks);
     }
-    std::printf("[PASS] test_full5_fused_dc32_sentinel_multi_epoch (R=2, F=1, T=64, D32->C8+24, PRE_GEND=%d, ep 1->2->3)\n",
-                DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND);
+    std::printf("[PASS] test_full5_fused_dc32_sentinel_multi_epoch (R=2, F=1, T=64, D32->C%u+%u, PRE_GEND=%d, ep 1->2->3)\n",
+                kFusedCombineSendWorkers, kFusedCombineReduceWorkers, DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND);
 }
 
 }  // namespace

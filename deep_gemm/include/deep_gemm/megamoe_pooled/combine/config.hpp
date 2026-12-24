@@ -20,15 +20,15 @@ namespace deep_gemm::megamoe_pooled::combine {
 #define DEEP_GEMM_COMBINE_SENTINEL_REDUCE 1
 #endif
 #endif
-// Stage 15J compile toggle for 5-pool sentinel Reduce start time:
-//   0 (15J-A, default): pre-clear inactive_bank and load TokenPlans at W_end (~440 us),
+// Stage 15J/15K compile toggle for 5-pool sentinel Reduce start time:
+//   1 (15J-B, default): pre-clear inactive_bank at W_end and immediately begin streaming
+//                       sentinel C_Reduce before G_end (overlapping with GMM2), with dedicated
+//                       reducers owning 100% of tokens interleaved and Send workers owning 0.
+//   0 (15J-A):          pre-clear inactive_bank and load TokenPlans at W_end (~440 us),
 //                       then wait quietly for G_end before starting C_Reduce (zero GMM
-//                       overlap) and let S1..S7 collaborate on tail tokens after C_data_done.
-//   1 (15J-B):          pre-clear inactive_bank at W_end and immediately begin streaming
-//                       sentinel C_Reduce before G_end (overlapping with GMM2), with R0..R23
-//                       owning 100% of tokens interleaved and S1..S7 owning 0 Reduce tokens.
+//                       overlap) and let S1..S(send-1) collaborate on tail tokens after C_data_done.
 #ifndef DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND
-#define DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND 0
+#define DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND 1
 #endif
 inline constexpr uint32_t kSentinelPendingWindow = 64u;
 inline constexpr uint32_t kSentinelBatchLimit = 8u;

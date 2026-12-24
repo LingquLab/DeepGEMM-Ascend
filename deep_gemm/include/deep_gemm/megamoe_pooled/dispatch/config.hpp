@@ -168,9 +168,19 @@ inline constexpr uint32_t kSplit32RxMode = static_cast<uint32_t>(DG_SPLIT32_RX_M
 //     Number of initial blocks routed exclusively to dedicated RX helpers in RX_MODE=2/3
 //     before fanning out to TX helpers (starting with earliest-finishing w8..15).
 #ifndef DG_SPLIT32_RX_ONLY_BLOCKS
-#define DG_SPLIT32_RX_ONLY_BLOCKS 4u
+#define DG_SPLIT32_RX_ONLY_BLOCKS 6u
 #endif
 inline constexpr uint32_t kSplit32RxOnlyBlocks = static_cast<uint32_t>(DG_SPLIT32_RX_ONLY_BLOCKS);
+
+//   DG_SPLIT32_FAST_BLOCKS:
+//     Number of earliest blocks (b < FAST_BLOCKS) split into 8 x 16-row half-chunks across 8 idle
+//     dedicated RX helpers (RX_MODE=2, CHUNK_ROWS=32) to cut Block 0..3 copy latency in half (~4.3 -> ~2.1 us).
+#ifndef DG_SPLIT32_FAST_BLOCKS
+#define DG_SPLIT32_FAST_BLOCKS 4u
+#endif
+inline constexpr uint32_t kSplit32FastBlocks = static_cast<uint32_t>(DG_SPLIT32_FAST_BLOCKS);
+static_assert(kSplit32FastBlocks <= kSplit32RxOnlyBlocks,
+              "DG_SPLIT32_FAST_BLOCKS must be <= DG_SPLIT32_RX_ONLY_BLOCKS");
 
 //   DG_SPLIT32_CHUNK_ROWS:
 //     Rows per Split32 RX copy chunk (must divide kBlockM=128: 16, 32, 64, or 128).
@@ -537,6 +547,7 @@ inline void populate_split32_tx_static_tables(
         uint32_t sq_peer_id[kSplit32MaxSqsPerTx][kSplit32MaxPeersPerSq] = {};
         uint32_t sq_peer_cnt[kSplit32MaxSqsPerTx] = {0u, 0u};
         bool cache_ok = (flat_cache != nullptr);
+        bool e0_cache_ok = (flat_cache != nullptr);
         uint32_t cursor = 0u;
         for (uint32_t ph = 0u; ph < num_phases; ++ph) {
             for (uint32_t sq = 0u; sq < kSplit32MaxSqsPerTx; ++sq) {
@@ -572,6 +583,7 @@ inline void populate_split32_tx_static_tables(
                                     }
                                 } else {
                                     cache_ok = false;
+                                    if (ph == 0u && el == 0u) e0_cache_ok = false;
                                 }
                             }
                             if (cursor < kSplit32MaxBuckets) {
@@ -604,7 +616,8 @@ inline void populate_split32_tx_static_tables(
                 }
             }
         }
-        tbl.peer_cache_valid = cache_ok ? 1u : 0u;
+        // 2 = all peers embedded in tbl.peer_cache[sq]; 1 = Phase-0 e0 peers embedded (<=2/SQ, zero wait before db0!).
+        tbl.peer_cache_valid = cache_ok ? 2u : (e0_cache_ok ? 1u : 0u);
     }
 }
 #endif
@@ -1163,6 +1176,7 @@ struct DispatchPrivateLayout {
     uint64_t barrier_slots_off = 0u;
     uint64_t ctrl_scalars_off = 0u;
     uint64_t worker_errors_off = 0u;
+    uint64_t host_layout_off = 0u;
     uint64_t src_expert_count_off = 0u;
     uint64_t src_expert_routes_off = 0u;
     uint64_t expert_plan_off = 0u;
@@ -1190,6 +1204,123 @@ struct DispatchPrivateLayout {
     uint64_t inbox_chunk_ready_off = 0u;
     uint64_t recv_inbox_total_bytes = 0u;
 };
+
+// Host-precomputed DispatchPrivateLayout cached at a compile-time constant offset
+// inside d_send_staging. Depends only on immutable startup shape/flags (NOT epoch or
+// per-round num_tokens <= num_max_tokens_per_rank) and is never zeroed between rounds,
+// eliminating per-core scalar compute_private_layout() at kernel entry.
+inline constexpr uint64_t kDispatchHostLayoutMagic = 0x4447444C41593031ULL;  // "DGDLAY01"
+inline constexpr uint64_t kDispatchHostLayoutFixedOff =
+    static_cast<uint64_t>(kMaxAIVCores) * kSignalStrideBytes +
+    static_cast<uint64_t>(kNumCtrlScalars) * kSignalStrideBytes +
+    static_cast<uint64_t>(kMaxAIVCores) * kErrorStrideBytes;
+static_assert((kDispatchHostLayoutFixedOff % kRegionAlignBytes) == 0u);
+
+__aicore__ constexpr uint32_t dispatch_layout_compile_flags() {
+    return (kSplit32WqeMode & 0xfu) |
+           ((kSplit32PackedInbox & 0x1u) << 4u) |
+           ((kSplit32PackedCapPerSrc & 0x7fffu) << 8u);
+}
+
+struct alignas(64) HostCachedDispatchLayout {
+    uint64_t magic = 0u;
+    uint32_t num_ranks = 0u;
+    uint32_t num_experts = 0u;
+    uint32_t num_max_tokens_per_rank = 0u;
+    uint32_t num_topk = 0u;
+    uint32_t hidden = 0u;
+    uint32_t compact_return_id = 0u;
+    uint32_t split32_mode = 0u;
+    uint32_t src_slot_cap_override = 0u;
+    uint32_t recv_slot_cap_override = 0u;
+    uint32_t send_staging_rows_override = 0u;
+    uint32_t payload_batch_rows = 0u;
+    uint32_t trace_lane_capacity = 0u;
+    uint32_t trace_num_lanes = 0u;
+    uint32_t compile_flags = 0u;
+    DispatchPrivateLayout layout{};
+};
+static_assert((sizeof(HostCachedDispatchLayout) % kRegionAlignBytes) == 0u);
+
+template <typename CachedPtr>
+__aicore__ inline bool host_dispatch_layout_matches_ptr(
+    CachedPtr c,
+    const ShapeConfig& s,
+    bool compact_return_id,
+    uint32_t src_slot_cap_override,
+    uint32_t recv_slot_cap_override,
+    uint32_t send_staging_rows_override,
+    uint32_t payload_batch_rows,
+    uint32_t trace_lane_capacity,
+    uint32_t trace_num_lanes,
+    bool split32_mode
+) {
+    const uint32_t eff_lanes = (trace_lane_capacity > 0u) ? trace_num_lanes : 0u;
+    return c->magic == kDispatchHostLayoutMagic &&
+           c->layout.ok &&
+           s.rank < s.num_ranks &&
+           s.num_block_slots > 0u &&
+           s.num_tokens <= s.num_max_tokens_per_rank &&
+           c->num_ranks == s.num_ranks &&
+           c->num_experts == s.num_experts &&
+           c->num_max_tokens_per_rank == s.num_max_tokens_per_rank &&
+           c->num_topk == s.num_topk &&
+           c->hidden == s.hidden &&
+           c->compact_return_id == (compact_return_id ? 1u : 0u) &&
+           c->split32_mode == (split32_mode ? 1u : 0u) &&
+           c->src_slot_cap_override == src_slot_cap_override &&
+           c->recv_slot_cap_override == recv_slot_cap_override &&
+           c->send_staging_rows_override == send_staging_rows_override &&
+           c->payload_batch_rows == payload_batch_rows &&
+           c->trace_lane_capacity == trace_lane_capacity &&
+           c->trace_num_lanes == eff_lanes &&
+           c->compile_flags == dispatch_layout_compile_flags();
+}
+
+template <typename SrcLayoutPtr>
+__aicore__ inline void copy_dispatch_private_layout_from(
+    DispatchPrivateLayout& dst, SrcLayoutPtr src
+) {
+    dst.ok = src->ok;
+    dst.compact_return_id = src->compact_return_id;
+    dst.split32_mode = src->split32_mode;
+    dst.src_slot_cap = src->src_slot_cap;
+    dst.recv_slot_cap = src->recv_slot_cap;
+    dst.payload_batch_rows = src->payload_batch_rows;
+    dst.max_batches_per_src = src->max_batches_per_src;
+    dst.send_staging_rows = src->send_staging_rows;
+    dst.recv_payload_rows_per_src = src->recv_payload_rows_per_src;
+    dst.trace_lane_capacity = src->trace_lane_capacity;
+    dst.trace_num_lanes = src->trace_num_lanes;
+    dst.meta_entry_bytes = src->meta_entry_bytes;
+    dst.row_payload_stride = src->row_payload_stride;
+    dst.barrier_slots_off = src->barrier_slots_off;
+    dst.ctrl_scalars_off = src->ctrl_scalars_off;
+    dst.worker_errors_off = src->worker_errors_off;
+    dst.host_layout_off = src->host_layout_off;
+    dst.src_expert_count_off = src->src_expert_count_off;
+    dst.src_expert_routes_off = src->src_expert_routes_off;
+    dst.expert_plan_off = src->expert_plan_off;
+    dst.expert_src_prefix_off = src->expert_src_prefix_off;
+    dst.batch_meta_src_off = src->batch_meta_src_off;
+    dst.batch_sf_src_off = src->batch_sf_src_off;
+    dst.phase0_done_off = src->phase0_done_off;
+    dst.ready_val_src_off = src->ready_val_src_off;
+    dst.static_route_table_off = src->static_route_table_off;
+    dst.split32_job_ring_off = src->split32_job_ring_off;
+    dst.split32_ticket_ring_off = src->split32_ticket_ring_off;
+    dst.meta_send_staging_off = src->meta_send_staging_off;
+    dst.send_payload_staging_off = src->send_payload_staging_off;
+    dst.trace_buf_off = src->trace_buf_off;
+    dst.trace_buf_bytes = src->trace_buf_bytes;
+    dst.send_staging_total_bytes = src->send_staging_total_bytes;
+    dst.inbox_counts_off = src->inbox_counts_off;
+    dst.inbox_meta_off = src->inbox_meta_off;
+    dst.inbox_payload_off = src->inbox_payload_off;
+    dst.inbox_sf_off = src->inbox_sf_off;
+    dst.inbox_chunk_ready_off = src->inbox_chunk_ready_off;
+    dst.recv_inbox_total_bytes = src->recv_inbox_total_bytes;
+}
 
 namespace detail {
 
@@ -1289,6 +1420,7 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
     if (!detail::alloc_subregion(c_send, kMaxAIVCores, kSignalStrideBytes, l.barrier_slots_off)) return l;
     if (!detail::alloc_subregion(c_send, kNumCtrlScalars, kSignalStrideBytes, l.ctrl_scalars_off)) return l;
     if (!detail::alloc_subregion(c_send, kMaxAIVCores, kErrorStrideBytes, l.worker_errors_off)) return l;
+    if (!detail::alloc_subregion(c_send, 1u, sizeof(HostCachedDispatchLayout), l.host_layout_off)) return l;
     if (!detail::alloc_subregion(c_send, E, sizeof(uint32_t), l.src_expert_count_off)) return l;
 
     uint64_t e_slots = 0u;
@@ -1468,6 +1600,42 @@ inline PoolPrivateSizes recommended_dispatch_private_sizes(
         priv.d_recv_inbox_bytes = layout.recv_inbox_total_bytes;
     }
     return priv;
+}
+
+inline bool populate_host_dispatch_layout(
+    HostCachedDispatchLayout& out,
+    const ShapeConfig& shape,
+    bool compact_return_id = false,
+    uint32_t src_slot_cap = 0u,
+    uint32_t recv_slot_cap = 0u,
+    uint32_t send_staging_rows = 0u,
+    uint32_t payload_batch_rows = kDefaultPayloadBatchRows,
+    uint32_t trace_lane_capacity = 0u,
+    uint32_t trace_num_lanes = kMaxAIVCores,
+    bool split32_mode = false
+) {
+    out = HostCachedDispatchLayout{};
+    const auto l = compute_private_layout(
+        shape, compact_return_id, src_slot_cap, recv_slot_cap, send_staging_rows,
+        payload_batch_rows, trace_lane_capacity, trace_num_lanes, split32_mode);
+    if (!l.ok || l.host_layout_off != kDispatchHostLayoutFixedOff) return false;
+    out.magic = kDispatchHostLayoutMagic;
+    out.num_ranks = shape.num_ranks;
+    out.num_experts = shape.num_experts;
+    out.num_max_tokens_per_rank = shape.num_max_tokens_per_rank;
+    out.num_topk = shape.num_topk;
+    out.hidden = shape.hidden;
+    out.compact_return_id = compact_return_id ? 1u : 0u;
+    out.split32_mode = split32_mode ? 1u : 0u;
+    out.src_slot_cap_override = src_slot_cap;
+    out.recv_slot_cap_override = recv_slot_cap;
+    out.send_staging_rows_override = send_staging_rows;
+    out.payload_batch_rows = payload_batch_rows;
+    out.trace_lane_capacity = trace_lane_capacity;
+    out.trace_num_lanes = (trace_lane_capacity > 0u) ? trace_num_lanes : 0u;
+    out.compile_flags = dispatch_layout_compile_flags();
+    out.layout = l;
+    return true;
 }
 
 inline void reset_dispatch_private_host(void* workspace_base, const RegionTable& rt) {

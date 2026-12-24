@@ -1115,6 +1115,18 @@ int main(int argc, char** argv) {
     void* d_x = static_cast<uint8_t*>(d_sym) + x_off;
     void* d_sf = static_cast<uint8_t*>(d_sym) + sf_off;
     void* d_mailboxes = static_cast<uint8_t*>(d_sym) + mbox_off;
+    {
+        HostCachedDispatchLayout h_layout{};
+        if (!populate_host_dispatch_layout(
+                h_layout, run.shape, false, 0u, 0u, 0u,
+                kDefaultPayloadBatchRows, 0u, kMaxAIVCores, use_split32)) {
+            std::fprintf(stderr, "[rank %u] populate_host_dispatch_layout failed\n", rank);
+            return 1;
+        }
+        ACL_CHECK(aclrtMemcpy(
+            static_cast<uint8_t*>(d_ws) + run.regions.d_send_staging.offset + kDispatchHostLayoutFixedOff,
+            sizeof(h_layout), &h_layout, sizeof(h_layout), ACL_MEMCPY_HOST_TO_DEVICE));
+    }
     if (use_split32) {
         const auto s32_layout = compute_private_layout(
             run.shape, false, 0u, 0u, 0u, kDefaultPayloadBatchRows, 0u, kMaxAIVCores, true);

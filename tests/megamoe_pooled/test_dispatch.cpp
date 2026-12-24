@@ -2962,6 +2962,53 @@ void test_split32_half16_and_16_8_7_balance() {
     std::printf("[PASS] test_split32_half16_and_16_8_7_balance\n");
 }
 
+void test_host_cached_dispatch_layout() {
+    ShapeConfig s{};
+    s.num_ranks = 64u;
+    s.rank = 3u;
+    s.num_experts = 384u;
+    s.num_shared_experts = 1u;
+    s.num_tokens = 1024u;
+    s.num_max_tokens_per_rank = 1024u;
+    s.num_topk = 6u;
+    s.hidden = 5120u;
+    s.intermediate_hidden = 2304u;
+    s.num_block_slots = 76u;
+
+    for (bool split32 : {false, true}) {
+        HostCachedDispatchLayout cached{};
+        CHECK(populate_host_dispatch_layout(
+            cached, s, false, 0u, 0u, 0u, kDefaultPayloadBatchRows, 0u, kMaxAIVCores, split32));
+        CHECK(cached.layout.host_layout_off == kDispatchHostLayoutFixedOff);
+
+        // Multi-round reuse across arbitrary per-round num_tokens <= num_max_tokens_per_rank
+        for (uint32_t t_round : {0u, 1u, 128u, 512u, 1024u}) {
+            ShapeConfig sr = s;
+            sr.num_tokens = t_round;
+            CHECK(host_dispatch_layout_matches_ptr(
+                &cached, sr, false, 0u, 0u, 0u, kDefaultPayloadBatchRows, 0u, 32u, split32));
+            DispatchPrivateLayout copied{};
+            copy_dispatch_private_layout_from(copied, &cached.layout);
+            const auto expected = compute_private_layout(
+                sr, false, 0u, 0u, 0u, kDefaultPayloadBatchRows, 0u, 32u, split32);
+            CHECK(std::memcmp(&copied, &expected, sizeof(DispatchPrivateLayout)) == 0);
+        }
+
+        // Mismatch checks must safely fall back
+        ShapeConfig bad_t = s;
+        bad_t.num_tokens = 1025u;
+        CHECK(!host_dispatch_layout_matches_ptr(
+            &cached, bad_t, false, 0u, 0u, 0u, kDefaultPayloadBatchRows, 0u, 32u, split32));
+        CHECK(!host_dispatch_layout_matches_ptr(
+            &cached, s, false, 0u, 0u, 0u, kDefaultPayloadBatchRows, 0u, 32u, !split32));
+        CHECK(!host_dispatch_layout_matches_ptr(
+            &cached, s, true, 0u, 0u, 0u, kDefaultPayloadBatchRows, 0u, 32u, split32));
+        CHECK(!host_dispatch_layout_matches_ptr(
+            &cached, s, false, 0u, 0u, 0u, kDefaultPayloadBatchRows, kDefaultTraceLaneCapacity, 32u, split32));
+    }
+    std::printf("[PASS] test_host_cached_dispatch_layout\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2988,6 +3035,7 @@ int main() {
     test_mte_send_cursor();
     test_seeded_route_reuse();
     test_split32_half16_and_16_8_7_balance();
+    test_host_cached_dispatch_layout();
     std::printf("ALL MegaMoE v2 Dispatch host tests PASSED.\n");
     return 0;
 }

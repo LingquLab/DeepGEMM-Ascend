@@ -881,10 +881,15 @@ void vf_split32_emit_block_plan(
             asc_syncthreads();
             constexpr uint32_t kTicketsPerBlk =
                 (kSplit32RxMode == 2u) ? kSplit32ChunksPerBlock : kSplit32OffloadChunks;
-            if (ub_err[0] == 0u && m < kTicketsPerBlk) {
+            constexpr bool kEnableFastHalf =
+                (kSplit32RxMode == 2u) && (kSplit32ChunkRows == 32u) && (kSplit32FastBlocks > 0u);
+            const uint32_t fast_blks = (kEnableFastHalf && num_rx_helpers > 0u) ? kSplit32FastBlocks : 0u;
+            const bool is_fast_blk = (fast_blks > 0u) && (b < fast_blks);
+            const uint32_t cur_tickets = is_fast_blk ? (kTicketsPerBlk * 2u) : kTicketsPerBlk;
+            if (ub_err[0] == 0u && m < cur_tickets) {
                 // Blocks [0 .. rx_only_blocks) route ONLY to dedicated RX helpers (0..num_rx_helpers-1).
-                // In RX_MODE=2/3, b >= rx_only_blocks starts at TX helpers (w8..15 first, finishing at
-                // ~35-41 us) with an exact gap-free per-helper sequence bijection (ZERO CAS/atomics!).
+                // For b < fast_blks (RX_MODE=2, CHUNK_ROWS=32), split each 32-row chunk into two 16-row
+                // half-chunks (8 tickets/block) so 8 idle dedicated RX helpers copy Block 0..3 in ~2.1 us!
 #ifndef DG_SPLIT32_RX_ONLY_MULT
 #define DG_SPLIT32_RX_ONLY_MULT 1u
 #endif
@@ -894,15 +899,20 @@ void vf_split32_emit_block_plan(
                     : (kRxOnlyMult * num_rx_helpers);
                 uint32_t h = 0u;
                 uint32_t seq = 0u;
-                if (b < rx_only_blocks) {
-                    const uint32_t g_idx = b * kTicketsPerBlk + m;
+                const uint32_t fast_pre = fast_blks * (kTicketsPerBlk * 2u);
+                if (is_fast_blk) {
+                    const uint32_t g_idx = b * (kTicketsPerBlk * 2u) + m;
+                    h = g_idx % num_rx_helpers;
+                    seq = g_idx / num_rx_helpers;
+                } else if (b < rx_only_blocks) {
+                    const uint32_t g_idx = fast_pre + (b - fast_blks) * kTicketsPerBlk + m;
                     h = g_idx % num_rx_helpers;
                     seq = g_idx / num_rx_helpers;
                 } else {
                     const uint32_t g2 = (b - rx_only_blocks) * kTicketsPerBlk + m;
                     if constexpr (kSplit32RxMode >= 2u) {
                         h = (num_rx_helpers + g2) % total_helpers;
-                        const uint32_t pre_chunks = rx_only_blocks * kTicketsPerBlk;
+                        const uint32_t pre_chunks = fast_pre + (rx_only_blocks - fast_blks) * kTicketsPerBlk;
                         const uint32_t h_base = (h < num_rx_helpers)
                             ? ((pre_chunks / num_rx_helpers) +
                                ((h < (pre_chunks % num_rx_helpers)) ? 1u : 0u))
@@ -917,10 +927,22 @@ void vf_split32_emit_block_plan(
                 auto* ts = helper_rings +
                            static_cast<uint64_t>(h) * kSplit32HelperRingDepth +
                            (seq & (kSplit32HelperRingDepth - 1u));
-                const uint32_t chunk_id = (kSplit32RxMode == 2u) ? m : (m + 1u);
-                const uint64_t pay = (job != nullptr && m < offload_chunks)
-                    ? ((static_cast<uint64_t>(job_idx) << 8u) | static_cast<uint64_t>(chunk_id))
-                    : kSplit32DummyTicketPayload;
+                uint64_t pay = kSplit32DummyTicketPayload;
+                if (is_fast_blk) {
+                    const uint32_t c_id = m >> 1u;
+                    const uint32_t half_mode = (m & 1u) + 1u;  // 1 = [0..16), 2 = [16..32)
+                    const uint32_t row_start = c_id * kSplit32ChunkRows + ((half_mode == 2u) ? 16u : 0u);
+                    if (job != nullptr && row_start < valid) {
+                        pay = (static_cast<uint64_t>(half_mode) << 16u) |
+                              (static_cast<uint64_t>(job_idx) << 8u) |
+                              static_cast<uint64_t>(c_id);
+                    }
+                } else {
+                    const uint32_t chunk_id = (kSplit32RxMode == 2u) ? m : (m + 1u);
+                    if (job != nullptr && m < offload_chunks) {
+                        pay = (static_cast<uint64_t>(job_idx) << 8u) | static_cast<uint64_t>(chunk_id);
+                    }
+                }
                 asc_stcg(&ts->payload, pay);
                 asc_threadfence();
                 asc_stcg(&ts->stamp, (static_cast<uint64_t>(epoch) << 32u) | static_cast<uint64_t>(seq));
@@ -2123,6 +2145,31 @@ struct DeviceIO {
     __aicore__ uint32_t send_staging_rows_override() const { return 0u; }
     __aicore__ uint32_t payload_batch_rows() const { return kDefaultPayloadBatchRows; }
     __aicore__ uint32_t trace_lane_capacity_override() const { return 0u; }
+
+    __aicore__ bool try_load_host_layout(
+        DispatchPrivateLayout& out, bool compact_rid, uint32_t in_ws_trace_cap
+    ) const {
+        if (run.regions.d_send_staging.bytes <
+            kDispatchHostLayoutFixedOff + sizeof(HostCachedDispatchLayout)) {
+            return false;
+        }
+        auto* gm_cached = region_ptr<uint8_t>(
+            run.workspace_base, run.regions.d_send_staging, kDispatchHostLayoutFixedOff);
+        copy_gm_to_ub(ub_base, gm_cached, 1u,
+                      static_cast<uint32_t>(sizeof(HostCachedDispatchLayout)),
+                      static_cast<uint32_t>(sizeof(HostCachedDispatchLayout)));
+        pipe_fence<PIPE_MTE2, PIPE_S>(5u);
+        auto* ub_cached = reinterpret_cast<__ubuf__ const HostCachedDispatchLayout*>(ub_base);
+        if (!host_dispatch_layout_matches_ptr(
+                ub_cached, run.shape, compact_rid,
+                src_slot_cap_override(), recv_slot_cap_override(),
+                send_staging_rows_override(), payload_batch_rows(),
+                in_ws_trace_cap, pool_size, is_split32_16tx16rx(run))) {
+            return false;
+        }
+        copy_dispatch_private_layout_from(out, &ub_cached->layout);
+        return true;
+    }
 
     __aicore__ void barrier_ddr() const { DeviceMemOps::barrier_ddr(); }
     __aicore__ void backoff() const { DeviceMemOps::backoff(kDefaultBackoffCycles); }
@@ -4710,7 +4757,7 @@ struct DeviceIO {
     template <bool kEnableTrace>
     __aicore__ void execute_split32_chunk_copy(
         const DispatchPrivateLayout& l, DispatchTrace<kEnableTrace>& trace,
-        uint32_t job_idx, uint32_t chunk_idx
+        uint32_t job_idx, uint32_t chunk_idx, uint32_t half_mode = 0u
     ) {
         auto* job = region_ptr<Split32BlockJob>(
             run.workspace_base, run.regions.d_send_staging, l.split32_job_ring_off) + job_idx;
@@ -4730,11 +4777,16 @@ struct DeviceIO {
         const uint32_t valid = ub_cm->valid;
         const uint32_t owner_id = ub_cm->owner_id;
         const uint32_t rem = (valid > begin) ? (valid - begin) : 0u;
-        const uint32_t rows = (rem < kSplit32ChunkRows) ? rem : kSplit32ChunkRows;
-        if (rows > 0u) {
+        const uint32_t chunk_rows = (rem < kSplit32ChunkRows) ? rem : kSplit32ChunkRows;
+        const uint32_t sub_off = (half_mode == 2u) ? 16u : 0u;
+        const uint32_t sub_rows = (half_mode == 0u)
+            ? chunk_rows
+            : ((chunk_rows > sub_off) ? ((chunk_rows - sub_off < 16u) ? (chunk_rows - sub_off) : 16u) : 0u);
+        if (sub_rows > 0u) {
             mte_copy_routed_block_payload<kSplit32CopyRows, kUbS32CopyBufOff, kSplit32CopyStageBytes>(
-                split32_payload, 0u, rows, ub_base, run, l,
-                s, rows, ub_cm->row_src, ub_cm->row_token, ub_cm->row_seq, nullptr, begin,
+                split32_payload, 0u, sub_rows, ub_base, run, l,
+                s, sub_rows, ub_cm->row_src + sub_off, ub_cm->row_token + sub_off,
+                ub_cm->row_seq + sub_off, nullptr, begin + sub_off,
                 /*flat_inbox_seq=*/true);
             pipe_fence<PIPE_MTE3, PIPE_S>(5u);
         }
@@ -4749,7 +4801,7 @@ struct DeviceIO {
             }
         }
         if constexpr (kEnableTrace) {
-            trace.record(TraceEvent::kRecvHelpCopy, t_help, trace.now(), b, owner_id, rows, kTraceSideRecv);
+            trace.record(TraceEvent::kRecvHelpCopy, t_help, trace.now(), b, owner_id, sub_rows, kTraceSideRecv);
         }
     }
 
@@ -4802,8 +4854,9 @@ struct DeviceIO {
         const uint64_t pay = DeviceMemOps::load64(&ts->payload);
         ++my_seq;
         if (pay == kSplit32DummyTicketPayload) return true;
-        execute_split32_chunk_copy(l, trace, static_cast<uint32_t>(pay >> 8u),
-                                   static_cast<uint32_t>(pay & 0xffu));
+        execute_split32_chunk_copy(l, trace, static_cast<uint32_t>((pay >> 8u) & 0xffu),
+                                   static_cast<uint32_t>(pay & 0xffu),
+                                   static_cast<uint32_t>((pay >> 16u) & 0x3u));
         return true;
     }
 
@@ -4847,7 +4900,9 @@ struct DeviceIO {
                 return false;
             }
             ++wait_iters;
-            backoff();
+            if (!(is_dedicated_helper && local_id >= kSplit32TxWorkers)) {
+                backoff();
+            }
         }
     }
 
@@ -4923,7 +4978,8 @@ struct DeviceIO {
                                 ub_st->mode == static_cast<uint32_t>(mode) &&
                                 ub_st->num_ranks == R && ub_st->local_experts == L &&
                                 ub_st->self_rank == r && ub_st->worker_id == local_id);
-        const bool static_peer_cache_ok = static_ok && (ub_st->peer_cache_valid != 0u);
+        const bool all_peer_cache_ok = static_ok && (ub_st->peer_cache_valid >= 2u);
+        const bool e0_peer_cache_ok = static_ok && (ub_st->peer_cache_valid >= 1u);
         if (!static_ok) {
             asc_vf_call<vf_split32_tx_init_map<>>(
                 dim3(kDispatchSimtMetaThreads, 1, 1),
@@ -4963,7 +5019,7 @@ struct DeviceIO {
         num_data_qs = sq_count;
 
         auto* ub_cache_base = ub_at<DispatchTileXRPeerCacheEntry>(kUbS32PeerCacheOff);
-        if (!static_peer_cache_ok) {
+        auto issue_load_full_peer_cache = [&]() __aicore__ {
             for (uint32_t s = 0u; s < sq_count; ++s) {
                 if (local_id >= 8u && s == 1u) {
                     const uint32_t fm_peer = (r & ~7u) | (((r & 7u) + 1u + (local_id - 8u)) & 7u);
@@ -4978,10 +5034,16 @@ struct DeviceIO {
                     data_qs[s].load_peer_cache_to_ub(ub_cache_base + s * R, R);
                 }
             }
+        };
+        // Only load full 4 KiB/SQ peer_cache before Wave 0 if e0 peers were NOT embedded in static table;
+        // otherwise Wave 0 uses ub_st->peer_cache[sq] (already in UB at t=1.5 us!) and full peer_cache
+        // loads asynchronously right after Wave 0 rings its Doorbells (100% hidden behind e0 wire flight!).
+        if (!e0_peer_cache_ok) {
+            issue_load_full_peer_cache();
         }
 
         pipe_fence<PIPE_V, PIPE_S>(5u);
-        if (!static_peer_cache_ok) {
+        if (!e0_peer_cache_ok) {
             pipe_fence<PIPE_MTE2, PIPE_V>(5u);
         }
         if constexpr (kEnableTrace) {
@@ -5053,8 +5115,8 @@ struct DeviceIO {
             uint32_t cache_idx;
         };
         constexpr uint32_t kMaxDeferredReady =
-            (kSplit32DeferE0Ready >= 2u) ? 24u : kSplit32MaxPeersPerSq;
-        Split32DeferredReady deferred_ready[kSplit32MaxSqsPerTx][kMaxDeferredReady];
+            (kSplit32DeferE0Ready >= 2u) ? 24u : ((kSplit32DeferE0Ready != 0u) ? kSplit32MaxPeersPerSq : 1u);
+        Split32DeferredReady deferred_ready[(kSplit32DeferE0Ready != 0u) ? kSplit32MaxSqsPerTx : 1u][kMaxDeferredReady];
         uint32_t deferred_cnt[kSplit32MaxSqsPerTx] = {0u, 0u};
         bool deferred_has_data[kSplit32MaxSqsPerTx] = {false, false};
 
@@ -5062,7 +5124,9 @@ struct DeviceIO {
                                      bool emit_final_cqe, bool defer_wave = false) __aicore__ -> bool {
             if (sq_slot >= sq_count) return true;
             DispatchQueue& q = data_qs[sq_slot];
-            auto* ub_cache = static_peer_cache_ok
+            const bool use_static_cache =
+                all_peer_cache_ok || (e0_peer_cache_ok && ph == 0u && e_begin == 0u && e_end == 1u);
+            auto* ub_cache = use_static_cache
                 ? reinterpret_cast<__ubuf__ const DispatchTileXRPeerCacheEntry*>(ub_st->peer_cache[sq_slot])
                 : (ub_cache_base + sq_slot * R);
             const uint64_t act_off = remote_active_off[sq_slot];
@@ -5152,7 +5216,7 @@ struct DeviceIO {
                             const uint64_t r_dst = act_off + l.inbox_chunk_ready_off +
                                                    (static_cast<uint64_t>(bi.e_local) * R + r) *
                                                    kSplit32ReadyStrideBytes;
-                            const uint32_t cidx = static_peer_cache_ok
+                            const uint32_t cidx = use_static_cache
                                 ? static_cast<uint32_t>(bi.cache_idx) : bi.peer;
                             if (defer_bucket) {
                                 deferred_ready[sq_slot][deferred_cnt[sq_slot]++] = Split32DeferredReady{
@@ -5239,7 +5303,7 @@ struct DeviceIO {
                             const uint64_t r_dst = act_off + l.inbox_chunk_ready_off +
                                                    (static_cast<uint64_t>(bi.e_local) * R + r) *
                                                    kSplit32ReadyStrideBytes;
-                            const uint32_t cidx = static_peer_cache_ok
+                            const uint32_t cidx = use_static_cache
                                 ? static_cast<uint32_t>(bi.cache_idx) : bi.peer;
 
                             auto* rg = ub_ranges + (nr++);
@@ -5526,6 +5590,11 @@ struct DeviceIO {
         // With DG_SPLIT32_DEFER_E0_READY >= 1, e0 sends pure data (0 Ready / 0 SO) and e1 appends
         // e0_Ready + e1_Ready behind a SINGLE SO(0x02) on e0_Ready[0].
         if (!run_phase0_wave(1u, L == 1u, (kSplit32DeferE0Ready >= 1u) && (L > 1u))) return false;
+        const bool load_rest_peer_cache = (!all_peer_cache_ok && e0_peer_cache_ok);
+        if (load_rest_peer_cache) {
+            // Overlaps full 4 KiB/SQ peer_cache MTE2 DMA 100% behind e0 wire flight + packed-base VF!
+            issue_load_full_peer_cache();
+        }
         if constexpr (kSplit32PackedInbox != 0u) {
             if (defer_packed_bases) {
                 // Compute sparse 0xfe base_row offsets for e1..eL-1 right after e0 Doorbells ignite
@@ -5549,6 +5618,9 @@ struct DeviceIO {
                     return false;
                 }
             }
+        }
+        if (load_rest_peer_cache) {
+            pipe_fence<PIPE_MTE2, PIPE_V>(5u);
         }
         if (L > 1u && !run_phase0_wave(2u, L == 2u, false)) return false;
         if constexpr (kSplit32DeferE0Ready >= 2u) {
@@ -5951,7 +6023,10 @@ struct DeviceIO {
                     if (stopped()) return false;
                     backoff();
                 }
-                n_chunks = ceil_div_u32(valid, kSplit32ChunkRows);
+                constexpr bool kEnableFastHalf =
+                    (kSplit32RxMode == 2u) && (kSplit32ChunkRows == 32u) && (kSplit32FastBlocks > 0u);
+                const bool is_fast_blk = kEnableFastHalf && (num_rx_helpers > 0u) && (b < kSplit32FastBlocks);
+                n_chunks = is_fast_blk ? ceil_div_u32(valid, 16u) : ceil_div_u32(valid, kSplit32ChunkRows);
                 offload_chunks = (kSplit32RxMode == 2u) ? n_chunks : ((n_chunks > 0u) ? (n_chunks - 1u) : 0u);
                 atomic_add_ctrl(l, kCtrlCopyBlocksPending, 1u);
                 DeviceMemOps::store32(&offer_job->rem_chunks, n_chunks);
@@ -6107,7 +6182,94 @@ struct DeviceIO {
 namespace deep_gemm::megamoe_pooled {
 
 template <bool kEnableTrace>
-__aicore__ inline void run_dispatch_pool_impl(
+__attribute__((noinline)) __aicore__ void run_dispatch_split32_fast(
+    const RunConfig& run, uint32_t local_id, uint32_t pool_size,
+    __ubuf__ uint8_t* ub_window,
+    __gm__ uint64_t* external_trace_buf = nullptr, uint32_t external_trace_cap = 0u
+) {
+    if (pool_size == 0u || local_id >= pool_size) return;
+
+    dispatch::DeviceIO io(run, local_id, pool_size, ub_window);
+    const bool compact_rid = dispatch::is_compact_return_id(run);
+    const uint32_t in_ws_trace_cap =
+        (external_trace_buf == nullptr && dispatch::is_trace_enabled(run))
+            ? dispatch::kDefaultTraceLaneCapacity
+            : 0u;
+
+    dispatch::DispatchPrivateLayout layout;
+    if (!io.try_load_host_layout(layout, compact_rid, in_ws_trace_cap)) {
+        layout = dispatch::compute_private_layout(
+            run.shape, compact_rid, 0u, 0u, 0u,
+            dispatch::kDefaultPayloadBatchRows, in_ws_trace_cap, pool_size, true);
+    }
+
+    auto record_fail = [&](ErrorCode code, ObjectKind kind, uint32_t obj_id,
+                           uint32_t exp, uint32_t obs) __aicore__ {
+        ErrorRecord rec{};
+        rec.epoch = run.epoch;
+        rec.code = static_cast<uint32_t>(code);
+        rec.object_kind = static_cast<uint32_t>(kind);
+        rec.object_id = obj_id;
+        rec.expected = exp;
+        rec.observed = obs;
+        rec.origin_rank = run.shape.rank;
+        rec.origin_pool = static_cast<uint32_t>(PoolId::kD);
+        if (layout.ok) {
+            io.record_worker_error(layout, local_id, rec);
+            if (io.atomic_add_ctrl(layout, dispatch::kCtrlErrorClaimed, 1u) == 0u) {
+                io.publish_error_and_abort(rec);
+            }
+        } else {
+            io.publish_error_and_abort(rec);
+        }
+    };
+    auto abort_exit = [&](dispatch::DispatchTrace<kEnableTrace>& trace) __aicore__ {
+        io.close_payload();
+        if (run.shape.num_ranks > 1u && io.local_abort_active()) {
+            io.broadcast_peer_abort(run.epoch);
+        }
+        io.drain_on_abort();
+        trace.close();
+    };
+
+    dispatch::DispatchTrace<kEnableTrace> trace;
+    if (!layout.ok ||
+        run.regions.d_send_staging.bytes < layout.send_staging_total_bytes ||
+        run.regions.d_recv_inbox.bytes < layout.recv_inbox_total_bytes) {
+        record_fail(ErrorCode::kInsufficientCapacity, ObjectKind::kNone, 0u,
+                    static_cast<uint32_t>(layout.send_staging_total_bytes),
+                    static_cast<uint32_t>(run.regions.d_send_staging.bytes));
+        abort_exit(trace);
+        return;
+    }
+
+    if constexpr (kEnableTrace) {
+        __gm__ uint64_t* tbuf = external_trace_buf;
+        uint32_t tcap = external_trace_cap;
+        if (tbuf == nullptr && layout.trace_lane_capacity > 0u) {
+            tbuf = region_ptr<uint64_t>(
+                run.workspace_base, run.regions.d_send_staging, layout.trace_buf_off);
+            tcap = layout.trace_lane_capacity;
+        }
+        trace.open(tbuf, local_id, tcap, run.epoch, run.shape.rank, pool_size);
+    }
+
+    ErrorCode err_code = ErrorCode::kOk;
+    ObjectKind err_kind = ObjectKind::kNone;
+    uint32_t err_obj_id = 0u, err_expected = 0u, err_observed = 0u;
+    if (!io.template run_split32_16tx16rx<kEnableTrace>(
+            layout, trace, err_code, err_kind, err_obj_id, err_expected, err_observed)) {
+        if (err_code != ErrorCode::kOk && !io.stopped()) {
+            record_fail(err_code, err_kind, err_obj_id, err_expected, err_observed);
+        }
+        abort_exit(trace);
+        return;
+    }
+    trace.close();
+}
+
+template <bool kEnableTrace>
+__attribute__((noinline)) __aicore__ void run_dispatch_legacy_engine(
     const RunConfig& run, uint32_t local_id, uint32_t pool_size,
     __ubuf__ uint8_t* ub_window,
     __gm__ uint64_t* external_trace_buf = nullptr, uint32_t external_trace_cap = 0u
@@ -6116,6 +6278,21 @@ __aicore__ inline void run_dispatch_pool_impl(
     dispatch::Engine<dispatch::DeviceIO, kEnableTrace> engine(
         run, local_id, pool_size, io, external_trace_buf, external_trace_cap);
     engine.run();
+}
+
+template <bool kEnableTrace>
+__aicore__ inline void run_dispatch_pool_impl(
+    const RunConfig& run, uint32_t local_id, uint32_t pool_size,
+    __ubuf__ uint8_t* ub_window,
+    __gm__ uint64_t* external_trace_buf = nullptr, uint32_t external_trace_cap = 0u
+) {
+    if (dispatch::is_split32_16tx16rx(run)) {
+        run_dispatch_split32_fast<kEnableTrace>(
+            run, local_id, pool_size, ub_window, external_trace_buf, external_trace_cap);
+        return;
+    }
+    run_dispatch_legacy_engine<kEnableTrace>(
+        run, local_id, pool_size, ub_window, external_trace_buf, external_trace_cap);
 }
 
 __aicore__ inline void run_dispatch_pool_traced(

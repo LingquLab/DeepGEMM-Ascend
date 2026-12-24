@@ -1941,7 +1941,60 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
         }
     }
 
-    std::printf("[PASS] test_gmm2_hysteresis_watermark_and_expert_order (HI=%u, expert-ASC, shared-P1, ext-AIV, B76-mask, smooth-G2, rt-over-sh)\n",
+    // I) Bit 16 (65536) GmmTaskFlags::kAllActReady exact verification:
+    //    - Set ONLY when all ActReady[s, 0..A-1] == expected_gen (never forged on partial ActReady!)
+    //    - Never set when bit 16 is off
+    {
+        auto check_all_act_flag = [&](uint32_t reserved_bits, bool set_slice1, bool expect_flag, uint32_t ep) {
+            SimEnv env;
+            env.init(1u, 1u, 0u, 128u, 128u, 1u, H, I, 8u, 4u, ep);
+            env.cfg.reserved = reserved_bits;
+            auto* ec = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, 0u);
+            ec->count = 1u;
+            ec->ready_epoch = ep;
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, 0u), 1u);
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, 0u), 1u);
+            auto* bs = block_slot_ptr(env.cfg.workspace_base, env.cfg.regions, 0u);
+            bs->desc = BlockDesc{ep, 0u, static_cast<uint32_t>(BlockKind::kRouted), 0u, 0u, 16u};
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.plan_ready, 0u), 1u);
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.x_ready, 0u), 1u);
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.nblocks, 0u), 1u);
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.d_end, 0u), ep);
+
+            GmmDispatcher<HostAtomicMemOps> disp(env.cfg);
+            disp.external_dispatcher = true;
+            disp.init();
+            disp.step();  // stages GMM1 at seq=0
+            CHECK(disp.hdr->job_tail_shadow == 1u);
+            auto& j0 = disp.hdr->jobs[0];
+            const auto m0 = load_block_job_meta<HostAtomicMemOps>(&j0);
+            CHECK(m0.layer == 1u && m0.num_tiles == 2u);
+            HostAtomicMemOps::store32(&j0.claim_dom0.value, kGmmClaimDoneSentinel);
+            HostAtomicMemOps::store32(&j0.claim_dom1.value, kGmmClaimDoneSentinel);
+            HostAtomicMemOps::store32(&j0.done_tiles.value, m0.num_tiles);
+
+            const uint32_t Amax = env.cfg.shape.a_max();
+            HostAtomicMemOps::store32(
+                signal_ptr(env.cfg.workspace_base, env.cfg.regions.act_ready, act_ready_flat_idx(0u, 0u, Amax)), 1u);
+            if (set_slice1) {
+                HostAtomicMemOps::store32(
+                    signal_ptr(env.cfg.workspace_base, env.cfg.regions.act_ready, act_ready_flat_idx(0u, 1u, Amax)), 1u);
+            }
+            disp.step();  // retires GMM1 and stages GMM2 at seq=1
+            CHECK(disp.hdr->job_tail_shadow == 2u);
+            const auto m1 = load_block_job_meta<HostAtomicMemOps>(&disp.hdr->jobs[1]);
+            CHECK(m1.layer == 2u);
+            const bool has_flag = (m1.flags & static_cast<uint32_t>(GmmTaskFlags::kAllActReady)) != 0u;
+            CHECK(has_flag == expect_flag);
+            return 0;
+        };
+
+        CHECK(check_all_act_flag(65536u, /*set_slice1=*/false, /*expect_flag=*/false, 50u) == 0);
+        CHECK(check_all_act_flag(65536u, /*set_slice1=*/true,  /*expect_flag=*/true,  51u) == 0);
+        CHECK(check_all_act_flag(0u,     /*set_slice1=*/true,  /*expect_flag=*/false, 52u) == 0);
+    }
+
+    std::printf("[PASS] test_gmm2_hysteresis_watermark_and_expert_order (HI=%u, expert-ASC, shared-P1, ext-AIV, B76-mask, smooth-G2, rt-over-sh, all-act-fast)\n",
                 kGmm2WatermarkHi);
     return 0;
 }

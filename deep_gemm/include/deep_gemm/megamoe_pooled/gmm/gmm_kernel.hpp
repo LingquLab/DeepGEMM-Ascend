@@ -409,6 +409,16 @@ public:
 
         const uint64_t tile_t0 = trace_.now();
         bool aborted_mid_tile = false;
+        // Bit 16 (65536): when GmmDispatcher verified all ActReady[s, 0..A-1] == task.gen before
+        // staging this GMM2 block, issue ONE acquire barrier before the K-loop and skip the
+        // 9x per-K-block asc_load_dev + DSB_DDR inside the inner loop.
+        const bool all_act_preverified =
+            (!is_linear1) &&
+            ((cfg.reserved & 65536u) != 0u) &&
+            ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kAllActReady)) != 0u);
+        if (all_act_preverified) {
+            asc_sync_data_barrier(DSB_DDR);
+        }
         // Early mid-tile Opt-4 flush: after issuing 4 K-blocks for GMM1 (~10 us MMA queued)
         // or 3 K-blocks for GMM2 (~6 us MMA queued), the previous tile's ~3 us PIPE_FIX has
         // completely drained. Publishing GUReady/ZReady + done_tiles here preserves 100% FixSync
@@ -447,7 +457,8 @@ public:
             }
 
             // 2. For GMM2, wait on ActReady[s, k_block] == task.gen before reading X2/SF2
-            if (!is_linear1) {
+            //    (skipped when GmmDispatcher already verified all A slices via bit 16 = 65536)
+            if (!is_linear1 && !all_act_preverified) {
                 __gm__ uint32_t* act_sig = signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
                                                       act_ready_flat_idx(task.slot, k_block, Amax));
                 uint32_t obs = asc_load_dev(act_sig);
@@ -586,10 +597,15 @@ public:
 
         // MM-002: Explicitly retire all PIPE_MTE2 GM reads before reporting completion
         // (protects W1Free/W2Free/GDone from racing in-flight GM->L1 DMA).
-        // Issue the MTE2->S notify FIRST, then run prefetch_next() on PIPE_S while hardware
-        // PIPE_MTE2 / PIPE_M are still draining this tile's final K-block — completely hiding
-        // next-tile GM claim + atomic latency behind useful compute!
-        {
+        // Bit 15 (32768): on the normal non-abort path, skip redundant cross-tile MTE2->S drain:
+        // L1/SF rings are hardware-interlocked via kL1AEmpty/kSFEmpty across tiles, full-L weights
+        // have no WFree reuse, and GUReady/ZReady/done_tiles are gated by PIPE_FIX (strictly after
+        // PIPE_M -> PIPE_MTE1 -> PIPE_MTE2). This overlaps tile (t+1)'s k=0 GM->L1 load with tile t's
+        // tail MMA/Fixpipe, matching fp8_gemm.hpp cross-tile streaming.
+        const bool skip_mte2_retire = ((cfg.reserved & 32768u) != 0u) && !aborted_mid_tile;
+        if (skip_mte2_retire) {
+            prefetch_next();
+        } else {
             notify<PIPE_MTE2, PIPE_S>(kMte2Retire);
             if (!aborted_mid_tile) {
                 prefetch_next();

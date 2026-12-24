@@ -661,7 +661,8 @@ void vf_split32_emit_block_plan(
     uint32_t e_local,
     uint32_t first,
     uint32_t valid,
-    uint32_t meta_stride_u64 = 1u
+    uint32_t meta_stride_u64 = 1u,
+    uint32_t routed_b = 0u
 ) {
     const uint32_t m = static_cast<uint32_t>(threadIdx.x);
     if (m < 8u) ub_err[m] = 0u;
@@ -755,12 +756,12 @@ void vf_split32_emit_block_plan(
                     : (kRxOnlyMult * num_rx_helpers);
                 uint32_t h = 0u;
                 uint32_t seq = 0u;
-                if (b < rx_only_blocks) {
-                    const uint32_t g_idx = b * kTicketsPerBlk + m;
+                if (routed_b < rx_only_blocks) {
+                    const uint32_t g_idx = routed_b * kTicketsPerBlk + m;
                     h = g_idx % num_rx_helpers;
                     seq = g_idx / num_rx_helpers;
                 } else {
-                    const uint32_t g2 = (b - rx_only_blocks) * kTicketsPerBlk + m;
+                    const uint32_t g2 = (routed_b - rx_only_blocks) * kTicketsPerBlk + m;
                     if constexpr (kSplit32RxMode >= 2u) {
                         h = (num_rx_helpers + g2) % total_helpers;
                         const uint32_t pre_chunks = rx_only_blocks * kTicketsPerBlk;
@@ -5664,7 +5665,14 @@ struct DeviceIO {
             }
 
             // Emit BlockDesc + RowDesc -> PlanReady, fused with zero-CAS SPSC or global work-stealing!
+            const uint32_t early_shared =
+                ((run.flags & kFlagSwigluEmitEarlyShared) != 0u &&
+                 run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kS)] > 0u)
+                    ? compute_early_shared_blocks(
+                          run.shape.num_shared_experts, run.shape.num_tokens, run.shape.num_block_slots)
+                    : 0u;
             const uint32_t b = atomic_add_ctrl(l, kCtrlNextBlockB, 1u);
+            const uint32_t routed_b = b - early_shared;
             const uint32_t s = block_slot(b, B);
             const uint32_t g = block_gen(b, B);
             uint32_t free_wait = 0u;
@@ -5681,7 +5689,7 @@ struct DeviceIO {
             const bool do_offload = (kSplit32RxMode == 1u || kSplit32RxMode == 2u)
                 ? true
                 : (total_helpers > 0u && valid > kSplit32ChunkRows && b < (1u << 30u));
-            const uint32_t job_idx = b & (kSplit32JobRingDepth - 1u);
+            const uint32_t job_idx = routed_b & (kSplit32JobRingDepth - 1u);
             uint32_t n_chunks = 0u;
             uint32_t offload_chunks = 0u;
             __gm__ Split32BlockJob* offer_job = nullptr;
@@ -5719,7 +5727,7 @@ struct DeviceIO {
                 ub_err, inbox_meta_gm, blk_gm, rows_gm,
                 offer_job, helper_rings, num_rx_helpers, total_helpers, offload_chunks,
                 self_prepacked ? 1u : 0u, s, g, job_idx, local_id,
-                r, P, run.shape.num_max_tokens_per_rank, run.epoch, b, my_e, first, valid, rx_meta_stride_u64);
+                r, P, run.shape.num_max_tokens_per_rank, run.epoch, b, my_e, first, valid, rx_meta_stride_u64, routed_b);
             pipe_fence<PIPE_V, PIPE_S>(5u);
             if (ub_err[0] != 0u) {
                 err_code = static_cast<ErrorCode>(ub_err[1]);

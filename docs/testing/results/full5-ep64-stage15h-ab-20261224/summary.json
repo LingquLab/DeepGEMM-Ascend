@@ -1,0 +1,59 @@
+{
+  "experiment": "full5_ep64_cross_chassis_32x2_stage15h_ab",
+  "date": "2026-12-24",
+  "topology": "8 nodes x 8 ranks = 64 ranks (cross-chassis 32+32, 4+4 SuperPod, 0 foreign NPU procs for all Cold L2 & S1 Profile runs)",
+  "commits": {
+    "baseline": {"branch": "origin/codex/megamoe-pooled-dev", "sha": "d9c4b12904f3338784b180aba6648fc87d759091", "short": "d9c4b12"},
+    "stage15g_ref": {"branch": "origin/combine-merge", "sha": "c4b212124968a817cac0e058de547d654dfdf4cb", "short": "c4b2121"},
+    "candidate_stage15h": {"branch": "origin/combine-merge", "sha": "f208bd43d674291ddbcde93c7a7e7a0e02c50ebe", "short": "f208bd4"},
+    "standalone_stage15h": {"branch": "origin/codex/megamoe-pooled-combine", "sha": "ee6d939db24ab1214fe2172a1f0cfccbb63d3ab8", "short": "ee6d939"}
+  },
+  "shared_1": {
+    "F": 1, "B": 76,
+    "accuracy": {"dev_d9c4b12": "PASS (2 epochs, 335544320 elems, max_rel=0.003891)", "cm_f208bd4": "PASS (2 epochs, 335544320 elems, max_rel=0.003891)"},
+    "cold_l2_20r_us": {
+      "dev_d9c4b12": {"slowest_mean": 1023.03, "slowest_p50": 1022.22, "iters_median": 1022.10, "min": 1011.09, "p95": 1044.17, "all_ranks_mean": 1016.75},
+      "cm_f208bd4": {"slowest_mean": 1007.63, "slowest_p50": 1006.91, "iters_median": 1005.76, "min": 989.92, "p95": 1034.47, "all_ranks_mean": 978.98},
+      "delta_15h_vs_dev": {"slowest_mean": -15.40, "slowest_p50": -15.31, "all_ranks_mean": -37.77},
+      "stage15g_delta_vs_dev_ref": {"slowest_mean": -10.46, "slowest_p50": -11.17, "all_ranks_mean": -28.47}
+    },
+    "profile_10r_us": {
+      "dev_d9c4b12": {
+        "bench": {"slowest_mean": 1031.39, "slowest_p50": 1032.01, "all_ranks_mean": 1025.53},
+        "epoch13_cluster": {"mean_us": 1041.112, "slowest_us": 1045.78, "fastest_us": 1029.87, "skew_us": 15.91, "g_end_us": 924.336, "c_data_done_us": 946.043, "c_first_reduce_us": 997.175, "c_reduce_done_us": 1036.120, "c_red_dur_us": 38.945},
+        "rank0_per_tile_us": {
+          "GMM1": {"all_p50": 27.296, "all_mean": 27.791, "post_w_p50": 27.043},
+          "GMM2": {"all_p50": 13.252, "all_mean": 13.670, "b800_p50": 13.200, "b800_mean": 13.291},
+          "SharedGMM2": {"b800_p50": 13.187, "b800_mean": 13.273}
+        }
+      },
+      "cm_f208bd4": {
+        "bench": {"slowest_mean": 1011.49, "slowest_p50": 1011.58, "all_ranks_mean": 984.82},
+        "epoch13_cluster": {"mean_us": 999.364, "slowest_us": 1027.85, "fastest_us": 983.64, "skew_us": 44.21, "g_end_us": 918.172, "c_data_done_us": 941.711, "c_first_reduce_us": 931.490, "c_reduce_done_us": 993.594, "c_red_dur_us": 62.104, "overlap_g_and_cred_ranks": [], "min_cred_minus_gend_us": 3.192, "max_cred_minus_gend_us": 17.263, "c_reduce_workers": 31},
+        "rank0_per_tile_us": {
+          "GMM1": {"all_p50": 27.326, "all_mean": 27.790, "post_w_p50": 27.038},
+          "GMM2": {"all_p50": 13.219, "all_mean": 13.626, "b800_p50": 13.175, "b800_mean": 13.322},
+          "SharedGMM2": {"b800_p50": 13.206, "b800_mean": 13.410}
+        }
+      }
+    }
+  },
+  "shared_0": {
+    "F": 0, "B": 68,
+    "accuracy": {"dev_d9c4b12": "PASS (2 epochs, 335544320 elems, max_rel=0.003891)", "cm_f208bd4": "PASS (2 epochs, 335544320 elems, max_rel=0.003891)"},
+    "cold_l2_20r_us": {
+      "dev_d9c4b12": {"slowest_mean": 942.11, "slowest_p50": 942.85, "iters_median": 942.71, "min": 930.88, "p95": 953.29, "all_ranks_mean": 937.03},
+      "cm_f208bd4": {"slowest_mean": 926.79, "slowest_p50": 926.59, "iters_median": 925.59, "min": 918.29, "p95": 940.25, "all_ranks_mean": 910.88},
+      "delta_15h_vs_dev": {"slowest_mean": -15.32, "slowest_p50": -16.26, "all_ranks_mean": -26.15},
+      "stage15g_same_nodes_ref": {"cm_slowest_p50": 920.08, "dev_slowest_p50": 943.79, "delta_vs_dev": -23.71, "delta_15h_vs_15g": 6.51}
+    },
+    "cm_f208bd4_profile_epoch13": {
+      "note": "foreign procs appeared at post-run check; diagnostic stage breakdown only",
+      "g_end_us": 840.462, "c_data_done_us": 886.728, "c_first_reduce_us": 850.157, "c_reduce_done_us": 924.093,
+      "c_red_dur_us": 73.936, "overlap_g_and_cred_ranks": [], "min_cred_minus_gend_us": 3.118, "max_cred_minus_gend_us": 13.946,
+      "rank0_per_tile_us": {"GMM1_post_w_p50": 27.000, "GMM2_b800_p50": 13.181, "GMM2_b800_mean": 13.246}
+    }
+  },
+  "standalone_ee6d939_status": "64/64 x 30 iterations functional PASS verified; clean latency measurement pending quiet 1-min window due to cluster sweep contention",
+  "diagnosis_for_stage15i": "if (n > 0u && scanned >= 8) break; successfully reduced G_end->first_reduce to +9.7..+13.3 us (min +3.1 us), but caused early 1-2 token mini-batches that repeatedly flushed the 2-stage reduce pipeline, inflating C_red_dur by +10.9 us on F=0 (63.0->73.9 us, causing +6.5 us net regression vs 15G) and +9.5 us on F=1 (52.6->62.1 us, masked by S1..S7 collab). Keeping shared_out-first probe + S1..S7 collab while reverting/raising early-break threshold (e.g. scan for full batch or break only when n >= 4) should recover ~8-10 us on BOTH F=1 and F=0."
+}

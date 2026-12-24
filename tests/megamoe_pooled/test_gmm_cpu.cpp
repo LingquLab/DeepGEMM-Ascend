@@ -1348,10 +1348,40 @@ struct RecordingTileExecutor {
 };
 
 struct FastNullExecutor {
+    std::atomic<uint32_t>* paired_tile_counter = nullptr;
     void flush_pending() {}
     template <typename AbortFn>
     void execute(const RunConfig& cfg, const GmmTask& task, GmmDoneRecord& rec, AbortFn&&) {
         rec.err_code = static_cast<uint32_t>(ErrorCode::kOk);
+        const bool is_paired = ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kIsPaired256)) != 0u);
+        if (is_paired) {
+            if (paired_tile_counter != nullptr) paired_tile_counter->fetch_add(1u, std::memory_order_relaxed);
+            const uint32_t job_idx = (task.flags >> kGmmTaskJobIdxShift) & kGmmTaskJobIdxMask;
+            auto* hdr = gmm_header_ptr(cfg);
+            uint32_t prev = HostAtomicMemOps::fetch_add32(gmm_job_half_done_ptr(&hdr->jobs[job_idx], task.n_tile), 1u);
+            if (prev == 1u) {
+                if (task.layer == 1u) {
+                    HostAtomicMemOps::store32(
+                        signal_ptr(cfg.workspace_base, cfg.regions.gu_ready,
+                                   gu_ready_flat_idx(task.slot, task.n_tile, cfg.shape.a_max())),
+                        task.gen);
+                    HostAtomicMemOps::store32(
+                        signal_ptr(cfg.workspace_base, cfg.regions.gu_ready,
+                                   gu_ready_flat_idx(task.slot2, task.n_tile, cfg.shape.a_max())),
+                        task.gen2);
+                } else {
+                    HostAtomicMemOps::store32(
+                        signal_ptr(cfg.workspace_base, cfg.regions.z_ready,
+                                   z_ready_flat_idx(task.slot, task.n_tile, cfg.shape.num_z_slices())),
+                        task.gen);
+                    HostAtomicMemOps::store32(
+                        signal_ptr(cfg.workspace_base, cfg.regions.z_ready,
+                                   z_ready_flat_idx(task.slot2, task.n_tile, cfg.shape.num_z_slices())),
+                        task.gen2);
+                }
+            }
+            return;
+        }
         if (task.layer == 1u) {
             HostAtomicMemOps::store32(
                 signal_ptr(cfg.workspace_base, cfg.regions.gu_ready,
@@ -1830,23 +1860,32 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
             }
         }
 
-        // H2: Concurrent completion across Routed-over-Shared combos (4096, 4096|512|8192, 4096|256)
-        //     including both spacious B=24 and tight-slot wraparound B=4!
-        const uint32_t modes[3] = {4096u, 4096u | 512u | 8192u, 4096u | 256u};
+        // H2: Concurrent completion across Routed-over-Shared & Paired 256x256 combos
+        //     including both spacious B=24 and tight-slot wraparound B=4 + odd block fallback!
+        const uint32_t modes[5] = {
+            4096u,
+            4096u | 512u | 8192u,
+            4096u | 256u,
+            4096u | 8192u | 4194304u,              // paired 256x256 GMM1 + GMM2
+            4096u | 8192u | 4194304u | 8388608u,   // paired 256x256 GMM1 only
+        };
         const uint32_t b_sizes[2] = {24u, 4u};
         uint32_t ep = 41u;
         for (uint32_t bi = 0u; bi < 2u; ++bi) {
-            for (uint32_t mi = 0u; mi < 3u; ++mi, ++ep) {
+            for (uint32_t mi = 0u; mi < 5u; ++mi, ++ep) {
                 const uint32_t B_cur = b_sizes[bi];
-                const uint32_t n_sh = (B_cur == 4u) ? 2u : 6u;
-                const uint32_t n_rt = 8u;
+                const bool odd_test = (mi == 3u && bi == 0u);
+                const uint32_t n_sh = (B_cur == 4u) ? 2u : (odd_test ? 5u : 6u);
+                const uint32_t n_rt = odd_test ? 7u : 8u;
                 const uint32_t total_b = n_sh + n_rt;
                 SimEnv env;
                 env.init(1u, 2u, 1u, n_sh * 128u, n_sh * 128u, 1u, H, I, B_cur, 8u, ep);
                 env.cfg.reserved = modes[mi];
+                const uint32_t e0_cnt = odd_test ? 4u : (n_rt / 2u);
+                const uint32_t e1_cnt = n_rt - e0_cnt;
                 for (uint32_t e = 0u; e < 2u; ++e) {
                     auto* ec = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, e);
-                    ec->count = n_rt / 2u;
+                    ec->count = (e == 0u) ? e0_cnt : e1_cnt;
                     ec->ready_epoch = ep;
                     HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e), 1u);
                     HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e), 1u);
@@ -1868,7 +1907,7 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
                             bs->desc = BlockDesc{ep, b, static_cast<uint32_t>(BlockKind::kShared), kNone, b * 128u, 128u};
                         } else {
                             const uint32_t ri = b - n_sh;
-                            bs->desc = BlockDesc{ep, b, static_cast<uint32_t>(BlockKind::kRouted), ri / (n_rt / 2u), 0u, 16u};
+                            bs->desc = BlockDesc{ep, b, static_cast<uint32_t>(BlockKind::kRouted), (ri < e0_cnt ? 0u : 1u), 0u, 16u};
                         }
                         HostAtomicMemOps::barrier_ddr();
                         HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.plan_ready, s), g);
@@ -1923,11 +1962,12 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
                         if (!any) std::this_thread::yield();
                     }
                 });
+                std::atomic<uint32_t> paired_tiles{0u};
                 std::thread th_disp([&]() { run_gmm_dispatcher_worker<HostAtomicMemOps>(env.cfg); });
                 std::vector<std::thread> workers;
                 for (uint32_t w = 0u; w < 8u; ++w) {
                     workers.emplace_back([&, w]() {
-                        FastNullExecutor exec{};
+                        FastNullExecutor exec{&paired_tiles};
                         run_gmm_worker<HostAtomicMemOps>(env.cfg, w, exec, /*external_dispatcher=*/true);
                     });
                 }
@@ -1937,6 +1977,9 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
                 th_c.join();
                 for (auto& t : workers) t.join();
                 CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u)) == ep);
+                if ((modes[mi] & 4194304u) != 0u && B_cur == 24u) {
+                    CHECK(paired_tiles.load() > 0u);
+                }
             }
         }
     }

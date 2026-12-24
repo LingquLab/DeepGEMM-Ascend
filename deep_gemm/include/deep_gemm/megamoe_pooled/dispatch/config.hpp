@@ -107,6 +107,17 @@ inline constexpr uint32_t kSplit32MaxReadyValsPerWorker = 128u;
 inline constexpr uint32_t kSplit32ReadyFinalBit = 1u << 31;
 inline constexpr uint32_t kSplit32ReadyRowsMask = 0x7fffffffu;
 
+// Compile-time Split32 ablation knobs (all default to 0 = baseline):
+//   DG_SPLIT32_DEFER_E0_READY:
+//     0 = e0 Doorbell emits Ready+SO immediately (baseline)
+//     1 = e0 Doorbell sends Data+SF+Meta only (0 Ready / 0 SO); e0 Readys prepend e1 Doorbell tail
+//         so a SINGLE SO(0x02) covers e0+e1 while e0 still ignites the wire immediately.
+//     2 = like 1, plus e2..L-1 mid-phase split Doorbells defer Ready until the final Doorbell of the wave.
+#ifndef DG_SPLIT32_DEFER_E0_READY
+#define DG_SPLIT32_DEFER_E0_READY 0u
+#endif
+inline constexpr uint32_t kSplit32DeferE0Ready = static_cast<uint32_t>(DG_SPLIT32_DEFER_E0_READY);
+
 inline constexpr uint64_t kDispatchTileXRFastMagic = 0x4447465751453034ULL;     // "DGFWQE04"
 inline constexpr uint64_t kDispatchTileXRCompactMagic = 0x4447465751453035ULL;  // "DGFWQE05" (128 B compact QP)
 inline constexpr uint32_t kSimtWarpSize = 32u;

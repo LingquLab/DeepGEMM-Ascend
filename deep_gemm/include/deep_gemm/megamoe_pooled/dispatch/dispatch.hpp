@@ -4740,28 +4740,49 @@ struct DeviceIO {
             return true;
         };
 
+        struct Split32DeferredReady {
+            uint64_t ready_dst_rel;
+            uint64_t ready_val;
+            uint32_t peer;
+            uint32_t e_local;
+            uint32_t bucket;
+            uint32_t cache_idx;
+        };
+        constexpr uint32_t kMaxDeferredReady =
+            (kSplit32DeferE0Ready >= 2u) ? 24u : kSplit32MaxPeersPerSq;
+        Split32DeferredReady deferred_ready[kSplit32MaxSqsPerTx][kMaxDeferredReady];
+        uint32_t deferred_cnt[kSplit32MaxSqsPerTx] = {0u, 0u};
+        bool deferred_has_data[kSplit32MaxSqsPerTx] = {false, false};
+
         auto submit_sq_experts = [&](uint32_t sq_slot, uint32_t ph, uint32_t e_begin, uint32_t e_end,
-                                     bool emit_final_cqe) __aicore__ -> bool {
+                                     bool emit_final_cqe, bool defer_wave = false) __aicore__ -> bool {
             if (sq_slot >= sq_count) return true;
             DispatchQueue& q = data_qs[sq_slot];
             auto* ub_cache = static_peer_cache_ok
                 ? reinterpret_cast<__ubuf__ const DispatchTileXRPeerCacheEntry*>(ub_st->peer_cache[sq_slot])
                 : (ub_cache_base + sq_slot * R);
             const uint64_t act_off = remote_active_off[sq_slot];
+            const bool defer_this_wave = (kSplit32DeferE0Ready != 0u) && defer_wave;
 
             uint32_t cur_e = e_begin;
-            uint32_t cur_b = ub_span[((ph * kSplit32MaxSqsPerTx + sq_slot) * L + cur_e) * 2u + 0u];
+            uint32_t cur_b = (cur_e < e_end)
+                ? ub_span[((ph * kSplit32MaxSqsPerTx + sq_slot) * L + cur_e) * 2u + 0u]
+                : 0u;
             uint32_t cur_row = 0u;
 
-            while (cur_e < e_end) {
-                const uint32_t e_b_end = ub_span[((ph * kSplit32MaxSqsPerTx + sq_slot) * L + cur_e) * 2u + 1u];
-                if (cur_b >= e_b_end) {
-                    ++cur_e;
-                    if (cur_e < e_end) {
-                        cur_b = ub_span[((ph * kSplit32MaxSqsPerTx + sq_slot) * L + cur_e) * 2u + 0u];
-                        cur_row = 0u;
+            while (cur_e < e_end ||
+                   ((kSplit32DeferE0Ready != 0u) && !defer_this_wave && deferred_cnt[sq_slot] > 0u)) {
+                if (cur_e < e_end) {
+                    const uint32_t e_b_end =
+                        ub_span[((ph * kSplit32MaxSqsPerTx + sq_slot) * L + cur_e) * 2u + 1u];
+                    if (cur_b >= e_b_end) {
+                        ++cur_e;
+                        if (cur_e < e_end) {
+                            cur_b = ub_span[((ph * kSplit32MaxSqsPerTx + sq_slot) * L + cur_e) * 2u + 0u];
+                            cur_row = 0u;
+                        }
+                        continue;
                     }
-                    continue;
                 }
 
                 // Ensure immutable ready_val slots never alias live WQEs on any SQ of this TX worker.
@@ -4782,19 +4803,25 @@ struct DeviceIO {
                     ready_seq = 0u;
                 }
 
-                if (!wait_sq_room(q, kBatchMinBbs + 2u, 1u)) return false;
+                const uint32_t d_cnt = (kSplit32DeferE0Ready != 0u && !defer_this_wave)
+                    ? deferred_cnt[sq_slot] : 0u;
+                if (!wait_sq_room(q, kBatchMinBbs + 2u + d_cnt, 1u)) return false;
                 const uint32_t free_bb = q.free_sq_bbs();
                 const uint32_t max_bb = (free_bb < kFastWqeMaxBatchBbs) ? free_bb : kFastWqeMaxBatchBbs;
+                const uint32_t eff_max_ranges = kFastWqeMaxRanges - d_cnt;
+                const uint32_t eff_max_bb = (max_bb > d_cnt) ? (max_bb - d_cnt) : 0u;
+                // Safety valve: if SQ occupancy is already >50%, do not emit unsignaled data-only Doorbells.
+                const bool defer_db_base = defer_this_wave && (free_bb > (q.sq_depth() >> 1u) + kFastWqeMaxBatchBbs);
 
                 uint32_t nr = 0u;
                 uint32_t jobs = 0u;
                 uint32_t dm_bbs = 0u;
                 uint32_t total_rows_db = 0u;
+                uint32_t ready_count_cur = 0u;
 
                 // Pack ALL Data+SF+Meta WQEs of this Doorbell contiguously first, then emit ALL
-                // Ready-Tail WQEs at the Doorbell tail with a SINGLE SO|FENCE on Ready[0]
-                // (eliminates per-expert & redundant tail SO|FENCE drains: ~22 -> ~5 per SQ!).
-                while (cur_e < e_end && nr < kFastWqeMaxRanges) {
+                // Ready-Tail WQEs at the Doorbell tail with a SINGLE SO(0x02) on Ready[0].
+                while (cur_e < e_end && nr < eff_max_ranges) {
                     const uint32_t b_end = ub_span[((ph * kSplit32MaxSqsPerTx + sq_slot) * L + cur_e) * 2u + 1u];
                     if (cur_b >= b_end) {
                         ++cur_e;
@@ -4806,20 +4833,35 @@ struct DeviceIO {
                     }
 
                     const uint32_t exp_nr_begin = nr;
-                    while (cur_b < b_end && nr < kFastWqeMaxRanges) {
+                    const uint32_t exp_def_begin = deferred_cnt[sq_slot];
+                    while (cur_b < b_end && nr < eff_max_ranges) {
                         const uint32_t cnt = ub_cnt[cur_b];
                         const uint32_t rem = (cnt > cur_row) ? (cnt - cur_row) : 0u;
-                        const uint32_t used_bb = dm_bbs + nr;
-                        const uint32_t room_bb = (max_bb > used_bb) ? (max_bb - used_bb) : 0u;
+                        const bool defer_bucket =
+                            defer_db_base && (deferred_cnt[sq_slot] < kMaxDeferredReady);
+                        const uint32_t used_bb = dm_bbs + ready_count_cur;
+                        const uint32_t room_bb = (eff_max_bb > used_bb) ? (eff_max_bb - used_bb) : 0u;
                         if (rem == 0u) {
-                            if (room_bb < 1u) break;
                             const auto& bi = ub_info[cur_b];
+                            const uint64_t r_dst = act_off + l.inbox_chunk_ready_off +
+                                                   (static_cast<uint64_t>(bi.e_local) * R + r) *
+                                                   kSplit32ReadyStrideBytes;
+                            const uint32_t cidx = static_peer_cache_ok
+                                ? static_cast<uint32_t>(bi.cache_idx) : bi.peer;
+                            if (defer_bucket) {
+                                deferred_ready[sq_slot][deferred_cnt[sq_slot]++] = Split32DeferredReady{
+                                    r_dst, pack_expert_ready_64(run.epoch, 0u, true),
+                                    bi.peer, bi.e_local, cur_b, cidx};
+                                ++cur_b;
+                                cur_row = 0u;
+                                continue;
+                            }
+                            if (room_bb < 1u) break;
                             auto* rg = ub_ranges + (nr++);
                             rg->x_dst_rel = 0u;
                             rg->sf_dst_rel = 0u;
                             rg->meta_dst_rel = 0u;
-                            rg->ready_dst_rel = act_off + l.inbox_chunk_ready_off +
-                                                (static_cast<uint64_t>(bi.e_local) * R + r) * kSplit32ReadyStrideBytes;
+                            rg->ready_dst_rel = r_dst;
                             rg->ready_src_addr = ready_val_slot_addr(l, local_id, ready_seq++);
                             rg->ready_val = pack_expert_ready_64(run.epoch, 0u, true);
                             rg->peer = bi.peer;
@@ -4833,13 +4875,15 @@ struct DeviceIO {
                             jobs += 1u;
                             rg->job_end = jobs;
                             rg->ready_flags = 0u;
-                            rg->cache_idx = static_peer_cache_ok ? static_cast<uint32_t>(bi.cache_idx) : bi.peer;
+                            rg->cache_idx = cidx;
+                            ++ready_count_cur;
                             ++cur_b;
                             cur_row = 0u;
                         } else {
-                            // Zero-Copy 4-SGE X + Zero-Copy 4-SGE SF + Meta (1 BB) + Ready (1 BB)
-                            if (room_bb < 4u) break;
-                            const uint32_t avail_data_bbs = room_bb - 2u;
+                            // Zero-Copy 4-SGE X + Zero-Copy 4-SGE SF + Meta (1 BB) [+ Ready (1 BB)]
+                            const uint32_t fixed_bb = defer_bucket ? 1u : 2u;  // Meta [+ Ready]
+                            if (room_bb < fixed_bb + 2u) break;
+                            const uint32_t avail_data_bbs = room_bb - fixed_bb;
                             const uint32_t pair_bb = 2u * kFastWqeDataBbs;
                             const uint32_t max_rows = (avail_data_bbs / pair_bb) * kFastWqeRowsPerJob +
                                                       (((avail_data_bbs % pair_bb) >= 2u) ? 1u : 0u);
@@ -4851,27 +4895,44 @@ struct DeviceIO {
                             const auto& bi = ub_info[cur_b];
                             const uint64_t flat_row0 =
                                 (static_cast<uint64_t>(bi.e_local) * R + r) * cap_per_exp + cur_row;
+                            const uint64_t r_dst = act_off + l.inbox_chunk_ready_off +
+                                                   (static_cast<uint64_t>(bi.e_local) * R + r) *
+                                                   kSplit32ReadyStrideBytes;
+                            const uint32_t cidx = static_peer_cache_ok
+                                ? static_cast<uint32_t>(bi.cache_idx) : bi.peer;
 
                             auto* rg = ub_ranges + (nr++);
                             rg->x_dst_rel = act_off + l.inbox_payload_off + flat_row0 * H;
                             rg->sf_dst_rel = act_off + l.inbox_sf_off + flat_row0 * sf_bytes;
                             rg->meta_dst_rel = act_off + l.inbox_meta_off + flat_row0 * sizeof(uint64_t);
-                            rg->ready_dst_rel = act_off + l.inbox_chunk_ready_off +
-                                                (static_cast<uint64_t>(bi.e_local) * R + r) * kSplit32ReadyStrideBytes;
-                            rg->ready_src_addr = ready_val_slot_addr(l, local_id, ready_seq++);
-                            rg->ready_val = pack_expert_ready_64(run.epoch, cur_row + n, is_final);
+                            rg->ready_dst_rel = r_dst;
                             rg->peer = bi.peer;
                             rg->e_local = bi.e_local;
                             rg->bucket = cur_b;
                             rg->row_begin = cur_row;
                             rg->rows = n;
                             rg->bb_begin = dm_bbs;
-                            rg->ready_bb = 0u;  // patched at Doorbell tail
                             rg->job_begin = jobs;
-                            jobs += 2u * data_jobs + 2u;  // ZC-X + ZC-SF + Meta + Ready
-                            rg->job_end = jobs;
                             rg->ready_flags = 0u;
-                            rg->cache_idx = static_peer_cache_ok ? static_cast<uint32_t>(bi.cache_idx) : bi.peer;
+                            rg->cache_idx = cidx;
+                            if (defer_bucket) {
+                                rg->ready_src_addr = 0u;
+                                rg->ready_val = 0u;
+                                rg->ready_bb = kNone;
+                                jobs += 2u * data_jobs + 1u;  // Data + SF + Meta only (0 Ready)
+                                if (is_final) {
+                                    deferred_ready[sq_slot][deferred_cnt[sq_slot]++] = Split32DeferredReady{
+                                        r_dst, pack_expert_ready_64(run.epoch, cur_row + n, true),
+                                        bi.peer, bi.e_local, cur_b, cidx};
+                                }
+                            } else {
+                                rg->ready_src_addr = ready_val_slot_addr(l, local_id, ready_seq++);
+                                rg->ready_val = pack_expert_ready_64(run.epoch, cur_row + n, is_final);
+                                rg->ready_bb = 0u;  // patched at Doorbell tail
+                                jobs += 2u * data_jobs + 2u;  // ZC-X + ZC-SF + Meta + Ready
+                                ++ready_count_cur;
+                            }
+                            rg->job_end = jobs;
                             dm_bbs += dm_bb;
                             total_rows_db += n;
                             cur_row += n;
@@ -4884,11 +4945,10 @@ struct DeviceIO {
                         }
                     }
 
-                    if (nr == exp_nr_begin) break;  // Doorbell full
-                    if (cur_b < b_end) break;       // Room exhausted mid-expert -> flush Doorbell
+                    if (nr == exp_nr_begin && deferred_cnt[sq_slot] == exp_def_begin) break;  // Doorbell full
+                    if (cur_b < b_end) break;  // Room exhausted mid-expert -> flush Doorbell
                 }
 
-                if (nr == 0u) break;
                 // Advance past any trailing empty expert spans so we know accurately if this is the final Doorbell.
                 while (cur_e < e_end &&
                        cur_b >= ub_span[((ph * kSplit32MaxSqsPerTx + sq_slot) * L + cur_e) * 2u + 1u]) {
@@ -4898,21 +4958,78 @@ struct DeviceIO {
                         cur_row = 0u;
                     }
                 }
-                const uint32_t bb_cur = dm_bbs + nr;
-                const uint32_t rem_sq_bbs = (free_bb > bb_cur) ? (free_bb - bb_cur) : 0u;
-                // Only request a CQE on the final Doorbell of an SQ drain boundary or when SQ is >50% full!
-                // Intermediate Doorbells use pure RO(0x01) -> SO(0x02) -> RO(0x01) with zero CQE overhead.
-                const bool emit_cqe = (emit_final_cqe && (cur_e >= e_end)) ||
-                                      (rem_sq_bbs <= (q.sq_depth() >> 1u));
-                for (uint32_t k = 0u; k < nr; ++k) {
-                    ub_ranges[k].ready_bb = dm_bbs + k;
+
+                if (nr == 0u && d_cnt == 0u) {
+                    if (defer_this_wave && cur_e < e_end) continue;
+                    break;
+                }
+
+                const uint32_t nr_cur = nr;
+                if constexpr (kSplit32DeferE0Ready != 0u) {
+                    if (d_cnt > 0u) {
+                        // Append deferred e0 Readys FIRST at Doorbell tail (ready_bb = dm_bbs + 0..d_cnt-1)
+                        // so SO(0x02) lands on e0_Ready[0] and covers both e0 + e1 Data+SF+Meta!
+                        for (uint32_t d = 0u; d < d_cnt; ++d) {
+                            const auto& dr = deferred_ready[sq_slot][d];
+                            auto* rg = ub_ranges + (nr++);
+                            rg->x_dst_rel = 0u;
+                            rg->sf_dst_rel = 0u;
+                            rg->meta_dst_rel = 0u;
+                            rg->ready_dst_rel = dr.ready_dst_rel;
+                            rg->ready_src_addr = ready_val_slot_addr(l, local_id, ready_seq++);
+                            rg->ready_val = dr.ready_val;
+                            rg->peer = dr.peer;
+                            rg->e_local = dr.e_local;
+                            rg->bucket = dr.bucket;
+                            rg->row_begin = 0u;
+                            rg->rows = 0u;
+                            rg->bb_begin = dm_bbs;
+                            rg->ready_bb = dm_bbs + d;
+                            rg->job_begin = jobs;
+                            jobs += 1u;
+                            rg->job_end = jobs;
+                            rg->ready_flags = DispatchQueue::kRelaxOrderFlags;  // 0x01 (RO)
+                            rg->cache_idx = dr.cache_idx;
+                        }
+                    }
+                }
+
+                uint32_t ready_bb_cursor = dm_bbs + d_cnt;
+                uint32_t first_ready_idx = (d_cnt > 0u) ? nr_cur : kNone;
+                uint32_t last_ready_idx = (d_cnt > 0u) ? (nr_cur + d_cnt - 1u) : kNone;
+                for (uint32_t k = 0u; k < nr_cur; ++k) {
+                    if (ub_ranges[k].ready_bb == kNone) continue;
+                    ub_ranges[k].ready_bb = ready_bb_cursor++;
                     ub_ranges[k].ready_flags = DispatchQueue::kRelaxOrderFlags;  // 0x01 (RO)
+                    if (first_ready_idx == kNone) first_ready_idx = k;
+                    last_ready_idx = k;
                 }
-                if (total_rows_db > 0u) {
-                    ub_ranges[0].ready_flags = DispatchQueue::kStrongOrderFlags;  // 0x02 (SO)
+
+                const uint32_t total_readys = ready_bb_cursor - dm_bbs;
+                const uint32_t bb_cur = dm_bbs + total_readys;
+                const uint32_t rem_sq_bbs = (free_bb > bb_cur) ? (free_bb - bb_cur) : 0u;
+                const bool need_so = (total_rows_db > 0u) || ((d_cnt > 0u) && deferred_has_data[sq_slot]);
+                // Only request a CQE on the final Doorbell of an SQ drain boundary or when SQ is >50% full.
+                // Data-only deferred Doorbells (total_readys == 0) emit 0 Ready / 0 SO / 0 CQE.
+                const bool emit_cqe = (total_readys > 0u) &&
+                                      ((emit_final_cqe && (cur_e >= e_end)) ||
+                                       (rem_sq_bbs <= (q.sq_depth() >> 1u)));
+                if (total_readys > 0u) {
+                    if (need_so) {
+                        ub_ranges[first_ready_idx].ready_flags = DispatchQueue::kStrongOrderFlags;  // 0x02 (SO)
+                    }
+                    if (emit_cqe) {
+                        ub_ranges[last_ready_idx].ready_flags |= DispatchQueue::kCompletionFlags;  // 0x22 / 0x21
+                    }
                 }
-                if (emit_cqe) {
-                    ub_ranges[nr - 1u].ready_flags |= DispatchQueue::kCompletionFlags;  // 0x22 (nr=1) / 0x21 (nr>1)
+                if constexpr (kSplit32DeferE0Ready != 0u) {
+                    if (d_cnt > 0u) {
+                        deferred_cnt[sq_slot] = 0u;
+                        deferred_has_data[sq_slot] = false;
+                    }
+                    if (defer_this_wave && total_rows_db > 0u) {
+                        deferred_has_data[sq_slot] = true;
+                    }
                 }
 
                 const uint32_t buf_idx = wqe_buf_idx;
@@ -4944,8 +5061,8 @@ struct DeviceIO {
         };
 
         // Phase 0 send order:
-        //   - On FM+2port workers (8..14): sq_slot=1 (FullMesh) first, then sq_slot=0 (2-port CLOS)
-        //   - On 6-port workers (0..7): sq_slot=0 (intra 6-port), sq_slot=1 (inter 6-port)
+        //   - On FM+6p workers (8..14): sq_slot=1 (FullMesh) first, then sq_slot=0 (6-port CLOS)
+        //   - On 6p+2p workers (0..7):  sq_slot=0 (6-port CLOS), sq_slot=1 (2-port CLOS)
         //   - Doorbell cadence: local 0 alone -> local 1 alone -> local 2..L-1 merged (per-expert Ready)
         const uint32_t sq_first = (local_id >= 8u && sq_count > 1u) ? 1u : 0u;
         const uint32_t sq_second = 1u - sq_first;
@@ -4969,25 +5086,31 @@ struct DeviceIO {
                    ub_span[((1u * kSplit32MaxSqsPerTx + sq) * L + 0u) * 2u + 0u];
         };
 
-        auto run_phase0_wave = [&](uint32_t ee, bool force_flush) __aicore__ -> bool {
+        auto run_phase0_wave = [&](uint32_t ee, bool force_flush, bool defer_wave = false) __aicore__ -> bool {
             const uint32_t order[2] = {sq_first, sq_second};
             for (uint32_t k = 0u; k < sq_count; ++k) {
                 const uint32_t sq = order[k];
                 const uint32_t eb = next_e[sq];
-                if (eb >= ee) continue;
-                if (!force_flush && eb > 0u && !sq_has_data(sq, eb, ee)) continue;
-                const bool need_p0_cqe = (ee >= L) && (is_rank_cq_sync_enabled(run) || !sq_has_phase1(sq));
-                if (!submit_sq_experts(sq, 0u, eb, ee, need_p0_cqe)) return false;
-                next_e[sq] = ee;
+                if (eb >= ee && (defer_wave || deferred_cnt[sq] == 0u)) continue;
+                if (!force_flush && eb > 0u && deferred_cnt[sq] == 0u && !sq_has_data(sq, eb, ee)) continue;
+                const bool need_p0_cqe =
+                    !defer_wave && (ee >= L) && (is_rank_cq_sync_enabled(run) || !sq_has_phase1(sq));
+                if (!submit_sq_experts(sq, 0u, eb, ee, need_p0_cqe, defer_wave)) return false;
+                if (eb < ee) next_e[sq] = ee;
             }
             return true;
         };
 
-        // Separate e0 -> e1 -> e2..L-1 Doorbells so e0 hits the wire at ~9.5 us while AIV
+        // Separate e0 -> e1 -> e2..L-1 Doorbells so e0 hits the wire at ~7.5 us while AIV
         // pipelines e1 WQE construction behind e0's wire flight!
-        if (!run_phase0_wave(1u, L == 1u)) return false;
-        if (L > 1u && !run_phase0_wave(2u, L == 2u)) return false;
-        if (!run_phase0_wave(L, true)) return false;
+        // With DG_SPLIT32_DEFER_E0_READY >= 1, e0 sends pure data (0 Ready / 0 SO) and e1 appends
+        // e0_Ready + e1_Ready behind a SINGLE SO(0x02) on e0_Ready[0].
+        if (!run_phase0_wave(1u, L == 1u, (kSplit32DeferE0Ready >= 1u) && (L > 1u))) return false;
+        if (L > 1u && !run_phase0_wave(2u, L == 2u, false)) return false;
+        if constexpr (kSplit32DeferE0Ready >= 2u) {
+            if (L > 3u && !run_phase0_wave(L - 1u, false, true)) return false;
+        }
+        if (!run_phase0_wave(L, true, false)) return false;
 
         // Phase 0 -> Phase 1 transition (rank_cq enabled by default; disable via kFlagDisableRankCqSync).
         if (mode != SendOrderMode::kFlat) {

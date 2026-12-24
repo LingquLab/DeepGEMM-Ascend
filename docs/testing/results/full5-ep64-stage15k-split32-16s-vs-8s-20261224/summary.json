@@ -1,0 +1,316 @@
+{
+  "date": "2026-12-24",
+  "experiment": "EP64 Cross-Chassis (32+32) Full 5-Pool Stage 15K (--split32 1, PRE_GEND=1): dev a19867b vs 15K-16S (16S+16R) vs 15K-8S (8S+24R)",
+  "workload": {
+    "world_size": 64,
+    "topology": "8 nodes x 8 NPUs (cross-chassis 32+32 SuperPod, zero external interference)",
+    "tokens": 1024,
+    "local_experts": 6,
+    "total_experts": 384,
+    "topk": 6,
+    "hidden": 5120,
+    "intermediate": 2304,
+    "cores": "32G+16W+32D+16S+0C (--split32 1)",
+    "gmm_opt": 737,
+    "cold_l2": 1,
+    "intra_node": "auto",
+    "qp_ports": "auto",
+    "cold_l2_iters": {
+      "warmup": 10,
+      "measured": 20,
+      "verify_epochs": 2
+    },
+    "profile_iters": {
+      "warmup": 2,
+      "measured": 8,
+      "profile_epoch": 10
+    }
+  },
+  "revisions": {
+    "dev_a19867b": {
+      "branch": "origin/codex/megamoe-pooled-dev",
+      "commit": "a19867b6422d3e3e974901774017b2ff28113fb4",
+      "short": "a19867b",
+      "combine_config": "16 Send + 16 Reduce (post-data_done 31-worker Reduce)",
+      "artifacts_sha256": {
+        "full5_distributed.o": "eac11a010a1f107053b045079d4141d4033ec7d725aef9f46af2acbbc08ecd91",
+        "full5_distributed_profiled.o": "1a78dd6533d348475c730f83902cdefd83f0cbe45c4dfd9edd8af1dde74bd6ce",
+        "full5_distributed_host": "cbe945872247ee33ac0c234345800155974aee1479fec3e66ac56e53b745f36b"
+      }
+    },
+    "15k_16s_00353f5": {
+      "branch": "origin/combine-merge",
+      "commit": "00353f54e52facf9e74f3b182ccaac3bee44ee80",
+      "short": "00353f5",
+      "combine_config": "16 Send + 16 Reduce (PRE_GEND=1 default, 16 dedicated Reduce workers, S1..S15 0 Reduce)",
+      "artifacts_sha256": {
+        "full5_distributed.o": "ab240d66f0d6405dcbb20778ba0732192f474b163e11489340ecc2d5e96e11a8",
+        "full5_distributed_profiled.o": "bc21aea2f34ec496e6d0ee2a1dd02aea8f9fa09d9f0f012ebb769b3c0bff02f3",
+        "full5_distributed_host": "8596896c329cdc47d62ae5f24cc7221283c3b470101779eea58e426c01d6651d"
+      }
+    },
+    "15k_8s_00353f5": {
+      "branch": "origin/combine-merge",
+      "commit": "00353f54e52facf9e74f3b182ccaac3bee44ee80",
+      "short": "00353f5",
+      "compile_flags": "-DDEEP_GEMM_FUSED_COMBINE_SEND_WORKERS=8 (Host + both .asc kernels)",
+      "combine_config": "8 Send + 24 Reduce (PRE_GEND=1, 24 dedicated Reduce workers, S1..S7 0 Reduce)",
+      "artifacts_sha256": {
+        "full5_distributed.o": "1a627bc6e7d032c65c1abbca184d88d70b08d30bddd5047733c19aafb968a1ae",
+        "full5_distributed_profiled.o": "674f945558ef55bc4e68aca5cebf739257b711bb8320b006370046b3c3988f31",
+        "full5_distributed_host": "821b55fae1680159becd5c009d0bf672254b3bc7c32fe19bd888232714f28504"
+      }
+    }
+  },
+  "results": {
+    "shared1_split32_1": {
+      "B": 76,
+      "ws_mib": {
+        "dev": 865.3,
+        "15k_16s": 935.3,
+        "15k_8s": 935.2
+      },
+      "verify_2epoch": {
+        "status": "PASS",
+        "ranks": "64/64",
+        "elems_per_epoch": 335544320,
+        "global_max_rel": 0.003891
+      },
+      "cold_l2_20r": {
+        "dev": {
+          "slowest_p50_us": 809.22,
+          "slowest_mean_us": 808.11,
+          "slowest_p95_us": 818.19,
+          "all_ranks_mean_us": 798.27,
+          "min_us": 799.03
+        },
+        "15k_16s": {
+          "slowest_p50_us": 832.64,
+          "slowest_mean_us": 832.4,
+          "slowest_p95_us": 841.32,
+          "all_ranks_mean_us": 810.56,
+          "min_us": 825.37
+        },
+        "15k_8s": {
+          "slowest_p50_us": 813.09,
+          "slowest_mean_us": 812.44,
+          "slowest_p95_us": 820.24,
+          "all_ranks_mean_us": 794.66,
+          "min_us": 807.58
+        }
+      },
+      "profile_ep10": {
+        "dev": {
+          "bench_p50_us": 808.6,
+          "all_ranks_mean_us": 802.02,
+          "ep10_mean_us": 813.362,
+          "slowest_us": 824.6,
+          "fastest_us": 809.5,
+          "skew_us": 15.1,
+          "d_end": 169.754,
+          "w_end": 397.062,
+          "g_end": 710.58,
+          "g_util_pct": 93.0,
+          "c_data_done": 734.606,
+          "c_notify_done": 751.531,
+          "c_first_reduce": 768.588,
+          "c_reduce_done": 808.305,
+          "c_red_workers": 31
+        },
+        "15k_16s": {
+          "bench_p50_us": 830.41,
+          "all_ranks_mean_us": 809.6,
+          "ep10_mean_us": 812.35,
+          "slowest_us": 827.09,
+          "fastest_us": 800.27,
+          "skew_us": 26.81,
+          "d_end": 172.985,
+          "w_end": 393.16,
+          "g_end": 714.145,
+          "g_util_pct": 92.9,
+          "c_data_done": 739.89,
+          "c_notify_done": 740.691,
+          "c_first_reduce": 716.946,
+          "c_reduce_done": 807.113,
+          "c_red_workers": 16,
+          "overlap_ranks": 25,
+          "min_gap_us": -24.223
+        },
+        "15k_8s": {
+          "bench_p50_us": 812.56,
+          "all_ranks_mean_us": 793.54,
+          "ep10_mean_us": 793.588,
+          "slowest_us": 809.85,
+          "fastest_us": 782.9,
+          "skew_us": 26.95,
+          "d_end": 170.616,
+          "w_end": 392.903,
+          "g_end": 712.918,
+          "g_util_pct": 93.1,
+          "c_data_done": 745.932,
+          "c_notify_done": 746.549,
+          "c_first_reduce": 716.721,
+          "c_reduce_done": 788.417,
+          "c_red_workers": 24,
+          "overlap_ranks": 28,
+          "min_gap_us": -27.632
+        }
+      },
+      "trace_tiles_rank0": {
+        "dev": {
+          "GMM1_last100_p50": 25.184,
+          "GMM2_last100_p50": 11.588,
+          "SharedGMM2_p50": 11.36,
+          "SharedGMM2_bucket": "600_800 (80/80)"
+        },
+        "15k_16s": {
+          "GMM1_last100_p50": 25.352,
+          "GMM2_last100_p50": 11.682,
+          "SharedGMM2_p50": 11.358,
+          "SharedGMM2_bucket": "600_800 (80/80)"
+        },
+        "15k_8s": {
+          "GMM1_last100_p50": 25.49,
+          "GMM2_last100_p50": 11.405,
+          "SharedGMM2_p50": 11.351,
+          "SharedGMM2_bucket": "600_800 (80/80)"
+        }
+      }
+    },
+    "shared0_split32_1": {
+      "B": 68,
+      "ws_mib": {
+        "dev": 828.8,
+        "15k_16s": 888.8,
+        "15k_8s": 888.7
+      },
+      "verify_2epoch": {
+        "status": "PASS",
+        "ranks": "64/64",
+        "elems_per_epoch": 335544320,
+        "global_max_rel": 0.003891
+      },
+      "cold_l2_20r": {
+        "dev": {
+          "slowest_p50_us": 755.75,
+          "slowest_mean_us": 756.67,
+          "slowest_p95_us": 765.23,
+          "all_ranks_mean_us": 752.63,
+          "min_us": 753.05
+        },
+        "15k_16s": {
+          "slowest_p50_us": 761.94,
+          "slowest_mean_us": 762.46,
+          "slowest_p95_us": 770.14,
+          "all_ranks_mean_us": 748.04,
+          "min_us": 758.2
+        },
+        "15k_8s": {
+          "slowest_p50_us": 739.29,
+          "slowest_mean_us": 740.04,
+          "slowest_p95_us": 746.41,
+          "all_ranks_mean_us": 726.05,
+          "min_us": 736.63
+        }
+      },
+      "profile_ep10": {
+        "dev": {
+          "bench_p50_us": 763.08,
+          "all_ranks_mean_us": 759.47,
+          "ep10_mean_us": 763.305,
+          "slowest_us": 768.1,
+          "fastest_us": 760.54,
+          "skew_us": 7.56,
+          "d_end": 181.278,
+          "w_end": 389.414,
+          "g_end": 664.533,
+          "g_util_pct": 84.5,
+          "c_data_done": 698.207,
+          "c_notify_done": 714.482,
+          "c_first_reduce": 725.41,
+          "c_reduce_done": 758.19,
+          "c_red_workers": 31
+        },
+        "15k_16s": {
+          "bench_p50_us": 760.86,
+          "all_ranks_mean_us": 748.09,
+          "ep10_mean_us": 752.374,
+          "slowest_us": 764.84,
+          "fastest_us": 738.87,
+          "skew_us": 25.97,
+          "d_end": 174.017,
+          "w_end": 390.744,
+          "g_end": 669.163,
+          "g_util_pct": 84.4,
+          "c_data_done": 700.665,
+          "c_notify_done": 701.087,
+          "c_first_reduce": 628.313,
+          "c_reduce_done": 747.285,
+          "c_red_workers": 16,
+          "overlap_ranks": 64,
+          "min_gap_us": -69.032
+        },
+        "15k_8s": {
+          "bench_p50_us": 744.44,
+          "all_ranks_mean_us": 727.64,
+          "ep10_mean_us": 729.589,
+          "slowest_us": 743.36,
+          "fastest_us": 717.29,
+          "skew_us": 26.07,
+          "d_end": 171.952,
+          "w_end": 390.492,
+          "g_end": 667.555,
+          "g_util_pct": 84.7,
+          "c_data_done": 702.842,
+          "c_notify_done": 703.26,
+          "c_first_reduce": 625.749,
+          "c_reduce_done": 724.459,
+          "c_red_workers": 24,
+          "overlap_ranks": 62,
+          "min_gap_us": -67.13
+        }
+      },
+      "trace_tiles_rank0": {
+        "dev": {
+          "GMM1_last100_p50": 25.352,
+          "GMM1_last100_mean": 25.583,
+          "GMM2_last100_p50": 11.43,
+          "GMM2_last100_mean": 11.995
+        },
+        "15k_16s": {
+          "GMM1_overlap_c_reduce": {
+            "n": 24,
+            "p50": 25.537,
+            "mean": 25.583
+          },
+          "GMM2_overlap_c_reduce": {
+            "n": 66,
+            "p50": 11.286,
+            "mean": 12.355
+          }
+        },
+        "15k_8s": {
+          "GMM1_overlap_c_reduce": {
+            "n": 6,
+            "p50": 26.184,
+            "mean": 26.293
+          },
+          "GMM2_overlap_c_reduce": {
+            "n": 82,
+            "p50": 11.511,
+            "mean": 11.788
+          }
+        }
+      }
+    }
+  },
+  "verdict": {
+    "winner": "15K-8S (8 Send + 24 Reduce, PRE_GEND=1)",
+    "reason": "Under PRE_GEND=1, Send workers own 0 Reduce tokens, so 15K-16S drops dedicated Reduce workers from 24 to 16 (+50% tokens/reducer). That saves only 2.2-6.0 us on C_data_done while adding +18.7 to +25.0 us to post-data_done Reduce tail (C_reduce_done), losing by ~20-23 us on both --shared 1 and --shared 0.",
+    "stage15l_path": [
+      "1. Keep 8 Send + 24 Reduce (kFusedCombineSendWorkers=8) as default for --split32 1.",
+      "2. Fix --split32 1 SharedGMM2 late scheduling (currently 80/80 tiles run in 600-714 us, locking all 1024 tokens until G_end) or allow pre-reducing routed experts before shared_out arrives.",
+      "3. Optionally add dynamic work-stealing for S1..S7 strictly after C_data_done to compress the remaining 21.6-42.5 us post-data_done Reduce tail without statically starving pre-G_end streaming."
+    ]
+  }
+}

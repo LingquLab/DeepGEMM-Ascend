@@ -1800,13 +1800,9 @@ static void test_full5_fused_dc32_sentinel_multi_epoch() {
     const uint32_t fused_flags = kFlagFusedDispatchCombine32 | kFlagSwigluEmitEarlyShared;
     CHECK(comb::groups(32u, fused_flags).send == kFusedCombineSendWorkers);
     CHECK(comb::groups(32u, fused_flags).reduce == kFusedCombineReduceWorkers);
-    const auto collab_s1_sh = comb::sentinel_reduce_range(1u, 32u, 1024u, true, fused_flags,
-                                                          comb::kSentinelSharedHeadStartTokens);
-    const auto collab_s1_nosh = comb::sentinel_reduce_range(1u, 32u, 1024u, true, fused_flags,
-                                                            comb::kSentinelNoSharedHeadStartTokens);
+    const auto collab_s1 = comb::sentinel_reduce_range(1u, 32u, 1024u, true, fused_flags);
     const auto nocollab_s1 = comb::sentinel_reduce_range(1u, 32u, 1024u, false, fused_flags);
-    CHECK(collab_s1_sh.count() > 0u && collab_s1_sh.count() <= comb::kSentinelPendingWindow);
-    CHECK(collab_s1_nosh.count() > 0u && collab_s1_nosh.count() <= comb::kSentinelPendingWindow);
+    CHECK(collab_s1.count() > 0u && collab_s1.count() <= comb::kSentinelPendingWindow);
     CHECK(nocollab_s1.count() == 0u);
 
     std::vector<std::unique_ptr<Full5Rank>> ranks;

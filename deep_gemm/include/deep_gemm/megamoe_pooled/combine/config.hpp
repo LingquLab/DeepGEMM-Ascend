@@ -35,14 +35,6 @@ namespace deep_gemm::megamoe_pooled::combine {
 inline constexpr uint32_t kSentinelPendingWindow = 64u;
 inline constexpr uint32_t kSentinelBatchLimit = 8u;
 inline constexpr uint32_t kSentinelMetaChunk = 1024u;
-// Stage 15S calibrated per-reducer head-start tokens:
-// - F >= 1 (--shared 1): R wakes on local S data_done (same instant as S) and
-//   both S & R run 0-probe continuous 3-stage streaming at ~0.90 us/tok ->
-//   head_start = 0 gives exact 33 tok/core across all 31 workers (15S=495, 16R=529).
-// - F == 0 (--shared 0): R streams early before C_data_done -> head_start = 20
-//   gives 15S=22-23 tok (340), 16R=42-43 tok (684).
-inline constexpr uint32_t kSentinelSharedHeadStartTokens = 0u;
-inline constexpr uint32_t kSentinelNoSharedHeadStartTokens = 20u;
 // ~1.0 us quiet poll interval (asc_get_system_cycle is 1.0 GHz on Ascend 950DT;
 // pre-G_end uses 2x = ~2.0 us).
 inline constexpr uint64_t kSentinelQuietBackoffCycles = 1000u;
@@ -220,40 +212,35 @@ __aicore__ inline uint32_t sentinel_rotated_count(uint32_t s_total, uint32_t num
     return full + (off < tail ? 1u : 0u);
 }
 
-// Stage 15C/15H/15O/15P/15R sentinel token assignment:
-// - Interleave tokens across dedicated reducers so early/late arriving tokens
-//   balance uniformly across every reducer core.
+// Stage 15C/15H/15O/15P/15R/15T sentinel token assignment:
 // - When dedicated reducers >= 16:
 //   - Standalone (collab_5pool == false): give 100% of tokens to R0..R(g.reduce-1)
 //     so late-entering S1..S(g.send-1) never straggle the critical path (bit-identical
 //     to locked golden Stage 15E).
-//   - 5-pool (collab_5pool == true, Stage 15P/15R): give S1..S(g.send-1) the
-//     earliest-arriving contiguous prefix [0, s_total) (100% landed in HBM by
-//     C_data_done, zero idle wait!) and give R0..R(g.reduce-1) the Latin-square
-//     rotated suffix [s_total, num_tokens) (encoded in ReduceRange as
-//     begin = s_total, end = num_tokens, stride = g.reduce when rotated).
+//   - 5-pool (collab_5pool == true, Stage 15T): uniform 1/(g.reduce + g.send - 1)
+//     split across all Reduce workers (zero head_start magic constants, general
+//     across any BS / F=0,1,2 / EP): S1..S(g.send-1) take earliest-arriving
+//     contiguous prefix [0, s_total) and R0..R(g.reduce-1) take Latin-square
+//     rotated suffix [s_total, num_tokens).
 __aicore__ inline uint32_t sentinel_collab_prefix(uint32_t n, uint32_t num_tokens,
-                                                  bool collab_5pool, uint32_t flags,
-                                                  uint32_t head_start) {
+                                                  bool collab_5pool, uint32_t flags = 0u) {
     if (!collab_5pool || !num_tokens || n <= 1u) return 0u;
     const auto g = groups(n, flags);
     if (!g.send || g.reduce < 16u || g.send <= 1u) return 0u;
     const uint32_t collab = g.send - 1u;
-    const uint32_t extra = g.reduce * head_start;
-    if (num_tokens <= extra) return 0u;
-    return ((num_tokens - extra) * collab) / (g.reduce + collab);
+    // Pure 32-bit math to avoid CCE __multi3 64-bit udiv lowering.
+    return (num_tokens * collab) / (g.reduce + collab);
 }
 __aicore__ inline ReduceRange sentinel_reduce_range(uint32_t id, uint32_t n, uint32_t num_tokens,
                                                     bool collab_5pool = false,
-                                                    uint32_t flags = 0u,
-                                                    uint32_t head_start = kSentinelSharedHeadStartTokens) {
+                                                    uint32_t flags = 0u) {
     if (!num_tokens) return {0u, 0u, 1u};
     if (n <= 1u) return {0u, num_tokens, 1u};
     if (id == 0u) return {num_tokens, num_tokens, 1u};
     const auto g = groups(n, flags);
     if (!g.send || !g.reduce) return {num_tokens, num_tokens, 1u};
     if (g.reduce >= 16u) {
-        const uint32_t s_total = sentinel_collab_prefix(n, num_tokens, collab_5pool, flags, head_start);
+        const uint32_t s_total = sentinel_collab_prefix(n, num_tokens, collab_5pool, flags);
         const uint32_t collab = g.send - 1u;
         if (id >= g.send) {
             const uint32_t slot = id - g.send;

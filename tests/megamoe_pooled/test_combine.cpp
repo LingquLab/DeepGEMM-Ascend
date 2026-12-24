@@ -2640,25 +2640,25 @@ static void test_stage15b_sentinel_reduce() {
         REQUIRE(return_row_stride_bytes(384u) == 1024u);
         REQUIRE(return_row_stride_bytes(1024u) == 2048u);
         REQUIRE(return_row_stride_bytes(5120u) == 10240u);
-        // Verify Stage 15R flipped S/R split + Latin-square R rotation covers
-        // [0, exp_collab) on S and [exp_collab, 1024) on R exactly once for both
-        // F>=1 (head_start=3) and F==0 (head_start=20), with zero mod-16 resonance.
-        auto check_split = [](uint32_t flags, uint32_t send_n, uint32_t head_start,
+        // Verify Stage 15T uniform 1/31 flipped S/R split + Latin-square R rotation
+        // covers [0, s_total) on S and [s_total, T) on R exactly once across small
+        // and large BS (64, 128, 320, 1024) with zero head_start magic constants.
+        auto check_split = [](uint32_t flags, uint32_t send_n, uint32_t T,
                               uint32_t exp_ded, uint32_t exp_collab) {
-            std::vector<uint32_t> seen(1024u, 0u);
+            std::vector<uint32_t> seen(T, 0u);
             uint32_t ded_sum = 0u, collab_sum = 0u;
-            const uint32_t s_total = c::sentinel_collab_prefix(32u, 1024u, true, flags, head_start);
+            const uint32_t s_total = c::sentinel_collab_prefix(32u, T, true, flags);
             REQUIRE(s_total == exp_collab);
             const uint32_t g_red = 32u - send_n;
             for (uint32_t w = 0u; w < 32u; ++w) {
                 if (w >= send_n) {
                     const uint32_t slot = w - send_n;
-                    const uint32_t cnt = c::sentinel_rotated_count(s_total, 1024u, slot, g_red);
+                    const uint32_t cnt = c::sentinel_rotated_count(s_total, T, slot, g_red);
                     REQUIRE(cnt <= c::kSentinelPendingWindow);
                     uint32_t actual = 0u;
-                    for (uint32_t ch = 0u; s_total + ch * g_red < 1024u; ++ch) {
+                    for (uint32_t ch = 0u; s_total + ch * g_red < T; ++ch) {
                         const uint32_t t = c::sentinel_rotated_token(s_total, slot, g_red, ch);
-                        if (t < 1024u) {
+                        if (t < T) {
                             REQUIRE(t >= exp_collab);
                             ++seen[t];
                             ++actual;
@@ -2667,7 +2667,7 @@ static void test_stage15b_sentinel_reduce() {
                     REQUIRE(actual == cnt);
                     ded_sum += cnt;
                 } else {
-                    const auto rr = c::sentinel_reduce_range(w, 32u, 1024u, true, flags, head_start);
+                    const auto rr = c::sentinel_reduce_range(w, 32u, T, true, flags);
                     for (uint32_t t = rr.begin; t < rr.end; t += rr.stride) {
                         REQUIRE(t < exp_collab);
                         ++seen[t];
@@ -2678,21 +2678,22 @@ static void test_stage15b_sentinel_reduce() {
                 }
             }
             REQUIRE(ded_sum == exp_ded && collab_sum == exp_collab);
-            for (uint32_t t = 0u; t < 1024u; ++t) REQUIRE(seen[t] == 1u);
+            for (uint32_t t = 0u; t < T; ++t) REQUIRE(seen[t] == 1u);
         };
-        check_split(0u, 8u, c::kSentinelSharedHeadStartTokens, 793u, 231u);
-        check_split(0u, 8u, c::kSentinelNoSharedHeadStartTokens, 902u, 122u);
+        check_split(0u, 8u, 1024u, 793u, 231u);
+        check_split(0u, 8u, 128u, 100u, 28u);
         if constexpr (kFusedCombineSendWorkers == 16u) {
-            check_split(kFlagFusedDispatchCombine32, 16u, c::kSentinelSharedHeadStartTokens, 529u, 495u);
-            check_split(kFlagFusedDispatchCombine32, 16u, c::kSentinelNoSharedHeadStartTokens, 684u, 340u);
+            check_split(kFlagFusedDispatchCombine32, 16u, 1024u, 529u, 495u);
+            check_split(kFlagFusedDispatchCombine32, 16u, 128u, 67u, 61u);
+            check_split(kFlagFusedDispatchCombine32, 16u, 64u, 34u, 30u);
         } else if constexpr (kFusedCombineSendWorkers == 8u) {
-            check_split(kFlagFusedDispatchCombine32, 8u, c::kSentinelSharedHeadStartTokens, 793u, 231u);
-            check_split(kFlagFusedDispatchCombine32, 8u, c::kSentinelNoSharedHeadStartTokens, 902u, 122u);
+            check_split(kFlagFusedDispatchCombine32, 8u, 1024u, 793u, 231u);
+            check_split(kFlagFusedDispatchCombine32, 8u, 128u, 100u, 28u);
         }
         // End-to-end 5-pool (w_end == epoch) 32-AIV sentinel collaborative R+S run
-        // with T=320 (> 24*10) verifying both R and S workers reduce tokens bit-exact.
-        {
-            World world(2, 320, 6, 1, 16, 32, false, false, 1024);
+        // for BOTH shared=0 and shared=1 verifying 0 coarse probes on both S and R.
+        for (uint32_t sh : {0u, 1u}) {
+            World world(2, 320, 6, sh, 16, 32, false, false, 1024);
             for (auto& r : world.ranks) {
                 *signal_ptr(r->run.workspace_base, r->run.regions.w_end) = r->run.epoch;
                 for (auto& a : r->adapters) {
@@ -2716,7 +2717,7 @@ static void test_stage15b_sentinel_reduce() {
                 }
                 if (r->run.shape.num_tokens > 0u) {
                     REQUIRE(s_out > 0u && r_out > 0u && s_out + r_out == r->run.shape.num_tokens);
-                    // Stage 15S: Both S and R run 0-probe continuous 3-stage streaming on 5-pool F>=1.
+                    // Stage 15T: Both S and R run 0-probe continuous 3-stage streaming for ALL F=0/1.
                     REQUIRE(s_probes == 0u && r_probes == 0u);
                 } else {
                     REQUIRE(s_out == 0u && r_out == 0u);

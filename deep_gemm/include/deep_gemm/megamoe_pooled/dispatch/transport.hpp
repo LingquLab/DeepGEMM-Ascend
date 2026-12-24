@@ -250,6 +250,14 @@ inline constexpr uint32_t kUbS32TopkBufOff = kUbPullXOff;
 static_assert(kUbS32TopkBufOff + 2u * (kRouteTileBytes + kRouteWgtTileBytes) <= kUbStage3End,
               "Split32 topk double buffer exceeds Stage3 window");
 
+// Zero-atomic 1-warp (32-lane) transposed uint16_t histogram [E][32] for Split32 Packed Inbox TX scan,
+// aliased over [kUbRowSrcOff .. kUbPullXOff) (27,200 B, 100% unused during split32_tx_scan_ub!).
+inline constexpr uint32_t kUbS32TxHistOff = kUbRowSrcOff;
+inline constexpr uint32_t kSplit32TxHistMaxExperts =
+    (kUbPullXOff - kUbS32TxHistOff) / (kSimtWarpSize * static_cast<uint32_t>(sizeof(uint16_t)));
+static_assert(kSplit32TxHistMaxExperts >= 384u,
+              "Split32 zero-atomic TX histogram window must fit E>=384");
+
 // 256-thread SIMT VF constructing Split32 expert-indexed Zero-Copy Fast-WQEs:
 //   - 4-Row/4-SGE X-Only Data WQEs (1 BB for 1 row, 2 BBs for 2..4 rows)
 //   - 4-Row/4-SGE Zero-Copy SF WQEs directly from registered input_x_sf (ZERO AIV SF GM copy!)

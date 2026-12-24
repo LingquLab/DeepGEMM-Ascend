@@ -2794,13 +2794,22 @@ void test_split32_half16_and_16_8_7_balance() {
             // Verify balanced 16+8+7 per-QP balance across all 6 experts in Phase 0 and Phase 1.
             if (mode == SendOrderMode::kHalf16OutFmFirst) {
                 for (uint32_t w = 0u; w < 16u; ++w) {
-                    // Every worker's sq0 is a 6-port CLOS SQ (intra: w in 0..3,8..11; inter: w in 4..7,12..15).
-                    CHECK(qp_tasks[0][w * 2u + 0u] == 9u);
                     const bool is_intra6 = (w < 4u) || (w >= 8u && w < 12u);
-                    if (is_intra6) {
-                        CHECK(qp_tasks[1][w * 2u + 0u] >= 4u && qp_tasks[1][w * 2u + 0u] <= 5u);
+                    if constexpr (kSplit32PeerFixedSq != 0u) {
+                        const uint32_t tot = qp_tasks[0][w * 2u + 0u] + qp_tasks[1][w * 2u + 0u];
+                        if (is_intra6) {
+                            CHECK(tot == 2u * L || tot == 3u * L);
+                        } else {
+                            CHECK(tot == 3u * L);
+                        }
                     } else {
-                        CHECK(qp_tasks[1][w * 2u + 0u] == 9u);
+                        // Every worker's sq0 is a 6-port CLOS SQ (intra: w in 0..3,8..11; inter: w in 4..7,12..15).
+                        CHECK(qp_tasks[0][w * 2u + 0u] == 9u);
+                        if (is_intra6) {
+                            CHECK(qp_tasks[1][w * 2u + 0u] >= 4u && qp_tasks[1][w * 2u + 0u] <= 5u);
+                        } else {
+                            CHECK(qp_tasks[1][w * 2u + 0u] == 9u);
+                        }
                     }
                 }
                 for (uint32_t w = 8u; w < 15u; ++w) {

@@ -568,6 +568,22 @@ inline void populate_split32_tx_static_tables(
                 }
             }
         }
+        if constexpr (kSplit32PackedInbox != 0u) {
+            // Mark unowned experts strictly below the highest owned expert on each owned peer as 0xfe
+            // (NEED_CNT) so TX scan skips ~96% of unowned experts instead of atomic-counting all 384!
+            for (uint32_t p = 0u; p < R; ++p) {
+                bool seen_owned = false;
+                for (uint32_t step = 0u; step < L; ++step) {
+                    const uint32_t el = L - 1u - step;
+                    const uint32_t idx = p * L + el;
+                    if (tbl.own_map[idx] < kSplit32MaxBuckets) {
+                        seen_owned = true;
+                    } else if (seen_owned) {
+                        tbl.own_map[idx] = uint8_t{0xfeu};
+                    }
+                }
+            }
+        }
         tbl.peer_cache_valid = cache_ok ? 1u : 0u;
     }
 }

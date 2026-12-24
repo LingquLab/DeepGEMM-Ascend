@@ -306,6 +306,21 @@ void vf_split32_tx_init_map(
             }
         }
     }
+    if constexpr (kSplit32PackedInbox != 0u) {
+        asc_syncthreads();
+        if (tid < R) {
+            bool seen_owned = false;
+            for (uint32_t step = 0u; step < L; ++step) {
+                const uint32_t el = L - 1u - step;
+                const uint32_t idx = tid * L + el;
+                if (ub_own_map[idx] < kSplit32MaxBuckets) {
+                    seen_owned = true;
+                } else if (seen_owned) {
+                    ub_own_map[idx] = uint8_t{0xfeu};
+                }
+            }
+        }
+    }
 }
 
 inline constexpr uint32_t kSplit32ScanThreads = 1024u;
@@ -357,11 +372,14 @@ void vf_split32_tx_route_ub(
             }
             continue;
         }
-        if constexpr (kSplit32PackedInbox != 0u) {
-            asc_atomic_add(ub_exp_base + e, 1u);
-        }
         const uint8_t bucket = ub_own_map[e];
         if (bucket == uint8_t{0xffu}) continue;
+        if constexpr (kSplit32PackedInbox != 0u) {
+            if (bucket == uint8_t{0xfeu}) {
+                asc_atomic_add(ub_exp_base + e, 1u);
+                continue;
+            }
+        }
         const uint32_t slot = asc_atomic_add(ub_bucket_cnt + bucket, 1u);
         if (slot >= cap_per_exp) {
             if (asc_atomic_add(ub_err, 1u) == 0u) {
@@ -391,17 +409,23 @@ void vf_split32_tx_route_ub(
             uint32_t sum = 0u;
             for (uint32_t el = 0u; el < L; ++el) {
                 const uint32_t idx = tid * L + el;
-                const uint32_t c = ub_exp_base[idx];
-                ub_exp_base[idx] = sum;
-                sum += c;
-            }
-            if (sum > recv_cap_per_src) {
-                if (asc_atomic_add(ub_err, 1u) == 0u) {
-                    ub_err[1] = static_cast<uint32_t>(ErrorCode::kInsufficientCapacity);
-                    ub_err[2] = tid;
-                    ub_err[3] = recv_cap_per_src;
-                    ub_err[4] = sum;
+                const uint8_t tag = ub_own_map[idx];
+                uint32_t c = 0u;
+                if (tag < kSplit32MaxBuckets) {
+                    c = ub_bucket_cnt[tag];
+                    ub_exp_base[idx] = sum;
+                    if (sum + c > recv_cap_per_src) {
+                        if (asc_atomic_add(ub_err, 1u) == 0u) {
+                            ub_err[1] = static_cast<uint32_t>(ErrorCode::kInsufficientCapacity);
+                            ub_err[2] = idx;
+                            ub_err[3] = recv_cap_per_src;
+                            ub_err[4] = sum + c;
+                        }
+                    }
+                } else if (tag == uint8_t{0xfeu}) {
+                    c = ub_exp_base[idx];
                 }
+                sum += c;
             }
         }
     }

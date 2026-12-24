@@ -5767,13 +5767,14 @@ struct DeviceIO {
         asc_sync_data_barrier(DSB_UB);
         if (run.expert_recv_stats != 0u) store_expert_recv_stat(r, my_e, self_cnt);
 
-        // Pre-pack scattered self-rank rows into contiguous inbox[my_e, r] (or [r, self_base..])
-        // during the idle window (~10.5 -> ~22.2 us before Block 0 remote peers arrive!).
+        // Pre-pack small self-rank sets (<= 32 rows) during the idle window before remote Block 0
+        // arrives; for hot/skewed self_cnt > 32, skip 2-hop prepack so Producer emits local blocks
+        // immediately and all RX helpers copy 1-hop directly from input_x/input_x_sf -> x1/sf1!
         const uint32_t H = run.shape.hidden;
         const uint32_t sf_bytes = static_cast<uint32_t>(sf1_row_bytes(H));
         const uint32_t self_cap = kUbMtePushStageBytes / (H + sf_bytes);
         const bool self_prepacked =
-            (self_cnt <= kSplit32RxSelfUbCap && self_cap > 0u &&
+            (self_cnt <= 32u && self_cnt <= kSplit32RxSelfUbCap && self_cap > 0u &&
              H <= kUbPullXStageBytes && sf_bytes <= kUbPullSfStageBytes &&
              (sf_bytes % kMteAlignBytes == 0u));
         if (self_prepacked && self_cnt > 0u) {

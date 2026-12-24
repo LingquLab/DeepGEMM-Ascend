@@ -1339,6 +1339,31 @@ static void test_token_prefetch() {
             }
         }
     }
+    // Stage 15A: shared=1 (5-pool default) enables 2-stage MTE2/V prefetch
+    // after all_ready() while skipping pre-all_ready() TokenPlan prebuild so
+    // concurrent W/G/S HBM/L2 bandwidth stays undisturbed.
+    if (c::ub_plan(ShapeConfig{1, 0, 1, 1, 1, 1, 6, 5120, 512, 1, 0}, false, false).q == 5120) {
+        World world(2, 39, 6, 1, 2, 4, false, false, 5120);
+        auto& rank = *world.ranks[0];
+        auto& ded_io = *rank.adapters[2];
+        auto& col_io = *rank.adapters[1];
+        const uint32_t ded_owned = c::reduce_range(2u, 4u, 39u).count();
+        const uint32_t col_owned = c::reduce_range(1u, 4u, 39u).count();
+        REQUIRE(rank.engines[2]->is_reduce_pipeline());
+        REQUIRE(!rank.engines[2]->should_prebuild_plans());
+        world.hold_ready = 1;
+        for (unsigned i = 0; i < 120; ++i) world.progress();
+        // Zero pre-all_ready() route/plan traffic on both dedicated and collab workers.
+        REQUIRE(rank.engines[2]->planned == 0u && ded_io.mask_reads == 0u && ded_io.map_reads == 0u);
+        REQUIRE(rank.engines[1]->planned == 0u && !rank.engines[1]->collab_preplanned);
+        REQUIRE(!ded_io.prefetches && !ded_io.outputs);
+        world.hold_ready = kNone;
+        world.finish(); world.verify();
+        REQUIRE(ded_io.outputs == ded_owned && ded_io.prefetches == ded_owned && ded_io.max_prefetched == 2u);
+        REQUIRE(ded_io.plan_fences == 0u);
+        REQUIRE(col_io.outputs == col_owned && col_io.prefetches == col_owned && col_io.max_prefetched == 2u);
+        REQUIRE(rank.adapters[0]->outputs == 0u);
+    }
 }
 
 static void test_route_planning() {

@@ -35,17 +35,17 @@ namespace deep_gemm::megamoe_pooled::combine {
 inline constexpr uint32_t kSentinelPendingWindow = 64u;
 inline constexpr uint32_t kSentinelBatchLimit = 8u;
 inline constexpr uint32_t kSentinelMetaChunk = 1024u;
-// Stage 15R calibrated per-reducer head-start tokens (from Stage 15Q EP64
-// chrome_trace_slowest_rank63.json: S finished at 772.3 us vs normal R at
-// 776.0-781.4 us on head_start=8 -> head_start=3 shifts ~3 tok from R to S
-// so S and R finish dead even around ~775-778 us on the slowest rank):
-// - F >= 1 (--shared 1): head_start = 3 -> 16S+16R: 15S=31-32 tok, 16R=34-35 tok.
-// - F == 0 (--shared 0): head_start = 20 -> 16S+16R: 15S=22-23 tok, 16R=42-43 tok.
-inline constexpr uint32_t kSentinelSharedHeadStartTokens = 3u;
+// Stage 15S calibrated per-reducer head-start tokens:
+// - F >= 1 (--shared 1): R wakes on local S data_done (same instant as S) and
+//   both S & R run 0-probe continuous 3-stage streaming at ~0.90 us/tok ->
+//   head_start = 0 gives exact 33 tok/core across all 31 workers (15S=495, 16R=529).
+// - F == 0 (--shared 0): R streams early before C_data_done -> head_start = 20
+//   gives 15S=22-23 tok (340), 16R=42-43 tok (684).
+inline constexpr uint32_t kSentinelSharedHeadStartTokens = 0u;
 inline constexpr uint32_t kSentinelNoSharedHeadStartTokens = 20u;
-// ~1.0 us quiet poll interval at ~1.8 GHz (prevents HBM read-port contention
-// when waiting on unlanded remote rows; pre-G_end uses 2x = ~2.0 us).
-inline constexpr uint64_t kSentinelQuietBackoffCycles = 1800u;
+// ~1.0 us quiet poll interval (asc_get_system_cycle is 1.0 GHz on Ascend 950DT;
+// pre-G_end uses 2x = ~2.0 us).
+inline constexpr uint64_t kSentinelQuietBackoffCycles = 1000u;
 inline constexpr uint64_t kSentinelStartupBackoffCycles = 18000u;
 inline constexpr uint32_t kWqeBatch = 64u;
 inline constexpr uint32_t kQueueBytes = kWqeBatch * 64u;

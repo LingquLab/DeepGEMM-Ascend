@@ -2680,13 +2680,13 @@ static void test_stage15b_sentinel_reduce() {
             REQUIRE(ded_sum == exp_ded && collab_sum == exp_collab);
             for (uint32_t t = 0u; t < 1024u; ++t) REQUIRE(seen[t] == 1u);
         };
-        check_split(0u, 8u, c::kSentinelSharedHeadStartTokens, 810u, 214u);
+        check_split(0u, 8u, c::kSentinelSharedHeadStartTokens, 793u, 231u);
         check_split(0u, 8u, c::kSentinelNoSharedHeadStartTokens, 902u, 122u);
         if constexpr (kFusedCombineSendWorkers == 16u) {
-            check_split(kFlagFusedDispatchCombine32, 16u, c::kSentinelSharedHeadStartTokens, 552u, 472u);
+            check_split(kFlagFusedDispatchCombine32, 16u, c::kSentinelSharedHeadStartTokens, 529u, 495u);
             check_split(kFlagFusedDispatchCombine32, 16u, c::kSentinelNoSharedHeadStartTokens, 684u, 340u);
         } else if constexpr (kFusedCombineSendWorkers == 8u) {
-            check_split(kFlagFusedDispatchCombine32, 8u, c::kSentinelSharedHeadStartTokens, 810u, 214u);
+            check_split(kFlagFusedDispatchCombine32, 8u, c::kSentinelSharedHeadStartTokens, 793u, 231u);
             check_split(kFlagFusedDispatchCombine32, 8u, c::kSentinelNoSharedHeadStartTokens, 902u, 122u);
         }
         // End-to-end 5-pool (w_end == epoch) 32-AIV sentinel collaborative R+S run
@@ -2705,17 +2705,19 @@ static void test_stage15b_sentinel_reduce() {
             world.finish();
             world.verify();
             for (const auto& r : world.ranks) {
-                uint32_t s_out = 0u, r_out = 0u, s_probes = 0u;
+                uint32_t s_out = 0u, r_out = 0u, s_probes = 0u, r_probes = 0u;
                 for (uint32_t w = 1u; w < 8u; ++w) {
                     s_out += r->adapters[w]->outputs;
                     s_probes += r->adapters[w]->sentinel_coarse_probes;
                 }
-                for (uint32_t w = 8u; w < 32u; ++w) r_out += r->adapters[w]->outputs;
+                for (uint32_t w = 8u; w < 32u; ++w) {
+                    r_out += r->adapters[w]->outputs;
+                    r_probes += r->adapters[w]->sentinel_coarse_probes;
+                }
                 if (r->run.shape.num_tokens > 0u) {
                     REQUIRE(s_out > 0u && r_out > 0u && s_out + r_out == r->run.shape.num_tokens);
-                    // Stage 15Q: S1..S7 start speculatively on prefix [0, s_total) with 0 coarse probes
-                    // when all prefix tokens have already landed by C_data_done.
-                    REQUIRE(s_probes == 0u);
+                    // Stage 15S: Both S and R run 0-probe continuous 3-stage streaming on 5-pool F>=1.
+                    REQUIRE(s_probes == 0u && r_probes == 0u);
                 } else {
                     REQUIRE(s_out == 0u && r_out == 0u);
                 }

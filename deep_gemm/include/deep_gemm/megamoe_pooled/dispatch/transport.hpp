@@ -729,6 +729,19 @@ void vf_build_dispatch_fast_wqes(
 inline constexpr asc_store_l2_cache_mode kWriteThroughShare =
     static_cast<asc_store_l2_cache_mode>(12);
 
+#if DG_SPLIT32_X1_STORE_MODE == 1
+inline constexpr asc_store_l2_cache_mode kSplit32X1StoreMode =
+    asc_store_l2_cache_mode::NORMAL_LAST_VICTIM;
+#elif DG_SPLIT32_X1_STORE_MODE == 2
+inline constexpr asc_store_l2_cache_mode kSplit32X1StoreMode =
+    asc_store_l2_cache_mode::NOTALLOC_CLEAN;
+#elif DG_SPLIT32_X1_STORE_MODE == 3
+inline constexpr asc_store_l2_cache_mode kSplit32X1StoreMode =
+    asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
+#else
+inline constexpr asc_store_l2_cache_mode kSplit32X1StoreMode = kWriteThroughShare;
+#endif
+
 template <pipe_t From, pipe_t To>
 __aicore__ __forceinline__ void pipe_fence(uint32_t event_id = 0u) {
     const PipeEvent<From, To> ev{event_id};
@@ -1111,9 +1124,9 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
             }
             const auto l2_ld = from_inbox ? asc_load_l2_cache_mode::NOTALLOC_DROP
                                           : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
-            mte_copy_bytes(ub_base, src_x, x1_slot_base + static_cast<uint64_t>(m) * H, H, l2_ld, kWriteThroughShare);
+            mte_copy_bytes(ub_base, src_x, x1_slot_base + static_cast<uint64_t>(m) * H, H, l2_ld, kSplit32X1StoreMode);
             mte_copy_bytes(ub_base, src_sf, sf1_slot_base + static_cast<uint64_t>(m) * sf_bytes, sf_bytes,
-                           l2_ld, kWriteThroughShare);
+                           l2_ld, kSplit32X1StoreMode);
         }
         return m;
     }
@@ -1169,10 +1182,10 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
             ring.handoff(in_st);
             asc_copy_ub2gm_align(
                 reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(x1_slot_base + uint64_t{m} * H)),
-                ub_st, pack_len, H, kWriteThroughShare, H, row_stride);
+                ub_st, pack_len, H, kSplit32X1StoreMode, H, row_stride);
             asc_copy_ub2gm_align(
                 reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(sf1_slot_base + uint64_t{m} * sf_bytes)),
-                ub_st + H, pack_len, sf_bytes, kWriteThroughShare, sf_bytes, row_stride);
+                ub_st + H, pack_len, sf_bytes, kSplit32X1StoreMode, sf_bytes, row_stride);
             ring.release(in_st);
             m += pack_len;
         }
@@ -1238,9 +1251,9 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
         const uint32_t x_bytes = pack_len * H;
         const uint32_t scale_bytes = pack_len * sf_bytes;
         copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(x1_slot_base + uint64_t{m} * H)),
-                      ub_x, 1u, x_bytes, x_bytes, kWriteThroughShare);
+                      ub_x, 1u, x_bytes, x_bytes, kSplit32X1StoreMode);
         copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(sf1_slot_base + uint64_t{m} * sf_bytes)),
-                      ub_sf, 1u, scale_bytes, scale_bytes, kWriteThroughShare);
+                      ub_sf, 1u, scale_bytes, scale_bytes, kSplit32X1StoreMode);
         ring.release(in_st);
         m += pack_len;
     }

@@ -1229,19 +1229,22 @@ struct Engine {
         }
         const uint32_t rem_est = T - cur_est;
         const uint32_t active = g.reduce + (g.send > 1u ? g.send - 1u : 0u);
+        const bool wide_pool = active > 32u;
         const uint32_t fine_thresh = active * kSentinelDynFineTailTokens;
-        uint32_t req = kSentinelDynEarlyChunkTokens;
+        uint32_t req = wide_pool ? kSentinelDynMinTailChunk : kSentinelDynEarlyChunkTokens;
         if (!tail_stream) {
             if (rem_est <= fine_thresh) req = kSentinelDynFineTailTokens;
-            else if (rem_est <= kSentinelDynTailThreshold) req = kSentinelDynMinTailChunk;
+            else if (!wide_pool && rem_est <= kSentinelDynTailThreshold) req = kSentinelDynMinTailChunk;
         } else {
             if (rem_est <= fine_thresh) {
                 req = kSentinelDynFineTailTokens;
             } else {
                 // Pure 32-bit ceiling division (no 64-bit udiv / __multi3).
                 req = (rem_est + active - 1u) / active;
-                if (req < kSentinelDynMinTailChunk) req = kSentinelDynMinTailChunk;
-                if (req > kSentinelDynMaxTailChunk) req = kSentinelDynMaxTailChunk;
+                const uint32_t min_tail = wide_pool ? kSentinelDynFineTailTokens : kSentinelDynMinTailChunk;
+                const uint32_t max_tail = wide_pool ? kSentinelDynEarlyChunkTokens : kSentinelDynMaxTailChunk;
+                if (req < min_tail) req = min_tail;
+                if (req > max_tail) req = max_tail;
             }
         }
         const uint32_t headroom = max_pending_after - sentinel_pending_count;
@@ -1510,11 +1513,14 @@ struct Engine {
                     (io.private_load_relaxed(p.data_done) == run.epoch);
             }
             if (zero_probe_stream) {
-                // Stage 15V/16B post-data_done (S, R, and borrowed W): stay inside
+                const uint32_t active = g.reduce + (g.send > 1u ? g.send - 1u : 0u);
+                const uint32_t tail_wm = (active > 32u) ? kSentinelDynFineTailTokens
+                                                        : kSentinelDynTailRefillWatermark;
+                // Stage 15V/16B/16C post-data_done (S, R, and borrowed W): stay inside
                 // reduce_sentinel() across chunk refills (zero Engine::step() exit
-                // overhead) and refill whenever pending <= watermark (zero HoL stall).
+                // overhead) and refill whenever pending <= tail_wm (zero HoL stall).
                 for (;;) {
-                    if (sentinel_pending_count <= kSentinelDynTailRefillWatermark && !sentinel_dyn_exhausted) {
+                    if (sentinel_pending_count <= tail_wm && !sentinel_dyn_exhausted) {
                         if (!claim_sentinel_dynamic_chunk(true, kSentinelPendingWindow)) return;
                     }
                     if (sentinel_pending_mask == 0ull) {
@@ -1530,7 +1536,7 @@ struct Engine {
                         if (io.local_stopped(true)) return;
                         continue;
                     }
-                    if (sentinel_pending_count <= kSentinelDynTailRefillWatermark && !sentinel_dyn_exhausted) {
+                    if (sentinel_pending_count <= tail_wm && !sentinel_dyn_exhausted) {
                         if (io.local_stopped(true)) return;
                         continue;
                     }
@@ -1538,15 +1544,17 @@ struct Engine {
                     return;
                 }
             } else {
-                // Pre-data_done early streaming on R: keep <=24 tokens in bits 0..31
-                // (never hoard extra chunks). Before the first arrival (W_end..first hit),
-                // probe only 1 anchor (F>=1) or 4 anchors (F==0) every ~10 us to eliminate
-                // the +2.65 us G_end polling tax; once the first token hits (or G ends),
-                // probe all pending tokens via 1-warp SIMT and stream continuously.
-                if (sentinel_pending_count <= kSentinelDynMinTailChunk && !sentinel_dyn_exhausted) {
-                    if (!claim_sentinel_dynamic_chunk(
-                            false, kSentinelDynEarlyChunkTokens + kSentinelDynMinTailChunk))
-                        return;
+                // Pre-data_done early streaming on R & borrowed W: on wide 47R pools,
+                // keep <=12 pending (refill 8 only when <=4) so W never hoards 24 tok
+                // and drains the cursor before S1..S15 enter post-data_done.
+                const uint32_t active = g.reduce + (g.send > 1u ? g.send - 1u : 0u);
+                const bool wide_pool = active > 32u;
+                const uint32_t pre_wm = wide_pool ? kSentinelDynFineTailTokens : kSentinelDynMinTailChunk;
+                const uint32_t pre_cap = wide_pool
+                    ? (kSentinelDynMinTailChunk + kSentinelDynFineTailTokens)
+                    : (kSentinelDynEarlyChunkTokens + kSentinelDynMinTailChunk);
+                if (sentinel_pending_count <= pre_wm && !sentinel_dyn_exhausted) {
+                    if (!claim_sentinel_dynamic_chunk(false, pre_cap)) return;
                 }
                 if (sentinel_pending_mask != 0ull) {
                     const bool g_ended = (io.load_relaxed(run.regions.g_end) == run.epoch);

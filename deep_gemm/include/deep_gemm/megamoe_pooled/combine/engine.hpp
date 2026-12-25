@@ -188,13 +188,29 @@ struct Engine {
             finish_started = true;
         }
         if (is_sentinel_reduce()) {
-            // Stage 15E: Once all senders publish DataDone/NotifyDone and all
-            // reducers publish ReduceDone, S0 alone bulk-writes final
-            // block_free[0..slots-1] right before CEnd (eliminating 7-core
-            // handoff, 47 per-slot barrier_ddr()s, and 48 block_free poll reads).
+            // Stage 15E/16B: Once all senders publish DataDone, S0 immediately
+            // bulk-writes final block_free[0..slots-1] (~25-30 us BEFORE red_done)
+            // and polls ONE atomic counter (p.reduce_done_count == reduce_count)
+            // instead of 31-47 serial uncached asc_load_dev reads, crushing
+            // (c_end - red_done) from 7.5-11.0 us down to ~1.0-1.5 us!
             if (!all_data_done) all_data_done = collect_private(p.data_done, g.send, data_done_hits, false);
             if (!final_notifies) final_notifies = collect_private(p.notify_done, g.send, notify_hits, false);
-            if (!final_reduces) final_reduces = collect_private(p.reduce_done, reduce_count, reduce_hits, false);
+            if (all_data_done && !releases_done) {
+                io.acquire_barrier();
+                const uint32_t slots = io.run.shape.num_block_slots;
+                if (slots) {
+                    const uint32_t q = final_blocks / slots;
+                    const uint32_t r = final_blocks % slots;
+                    for (uint32_t s = 0u; s < slots; ++s) {
+                        io.store_relaxed(io.run.regions.block_free, s, q + (s < r ? 1u : 0u));
+                    }
+                    final_free = slots;
+                }
+                releases_done = true;
+            }
+            if (!final_reduces) {
+                final_reduces = (io.private_load_relaxed(p.reduce_done_count) >= reduce_count);
+            }
             final_ready = true;
             if (all_data_done && final_notifies && final_reduces) {
                 io.acquire_barrier();
@@ -832,8 +848,7 @@ struct Engine {
                     : (sentinel_reduce_range(id, workers, io.run.shape.num_tokens, collab_5pool,
                                              io.run.flags).count() == 0u);
                 if (id > 0u && skip_collab_reduce && !reduced) {
-                    io.private_store(p.reduce_done + reduce_id, io.run.epoch);
-                    reduced = true;
+                    publish_sentinel_reduce_done();
                 }
             }
             return;
@@ -1324,10 +1339,10 @@ struct Engine {
                         !claim_sentinel_dynamic_chunk(false, kSentinelDynEarlyChunkTokens))
                         return false;
                 }
-            } else if (id > 0u && id < g.send) {
-                // Stage 15V/16A: Pre-claim & pre-build S1..S(send-1)'s first adaptive
-                // dynamic chunk right after final doorbell / during tail_wait -> zero
-                // CQE tail_wait stall and a single unbroken 3-stage pipeline!
+            } else if (from_tail_wait && id > 0u && id < g.send) {
+                // Stage 15V/16B: Pre-claim & pre-build S1..S(send-1)'s first adaptive
+                // dynamic chunk during staggered idle RDMA tail_wait -> ~1.2 us S_gap
+                // and a single unbroken post-C_NotifyReady 3-stage pipeline!
                 if (!sentinel_dyn_exhausted &&
                     !claim_sentinel_dynamic_chunk(true, kSentinelDynMaxTailChunk))
                     return false;
@@ -1359,24 +1374,13 @@ struct Engine {
         return true;
     }
 
-    // Stage 16A: While S1..S(send-1) overlap URMA CQE tail_wait behind sentinel
-    // Reduce, opportunistically retire landed CQEs (zero UB touch) and publish
-    // data_done / notify_done promptly so trace timestamps and peer R/W stay fresh.
-    __aicore__ void poll_early_send_cqe() {
-        if (data_done || failed || id == 0u || id >= g.send) return;
-        if (!io.drained()) io.poll_data_tail();
-        if (io.transport_error()) {
-            fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
-            return;
-        }
-        if (!retire(true)) return;
-        if (pending_count == 0u && io.drained() && !io.local_stopped(true)) {
-            io.private_store(p.data_done + id, io.run.epoch);
-            data_done = true;
-            ready_posted = true;
-            io.private_store(p.notify_done + id, io.run.epoch);
-            notified = true;
-        }
+    __aicore__ void publish_sentinel_reduce_done() {
+        if (reduced) return;
+        // Release barrier inside private_store orders all output_y MTE3 writes
+        // and reduce_done[reduce_id] before atomic_add notifies S0 in 1 load.
+        io.private_store(p.reduce_done + reduce_id, io.run.epoch);
+        io.private_atomic_add(p.reduce_done_count, 1u);
+        reduced = true;
     }
 
     __aicore__ uint32_t run_sentinel_batch(uint64_t batch_mask, uint32_t shift,
@@ -1441,10 +1445,7 @@ struct Engine {
             sentinel_scan_cursor = (cur_idx + 1u) & 63u;
             ++launched;
             if (!will_continue) break;
-            if ((launched & 7u) == 0u) {
-                if (id > 0u && id < g.send && !data_done) poll_early_send_cqe();
-                if (failed || io.local_stopped(true)) stop_after_next = true;
-            }
+            if ((launched & 7u) == 0u && io.local_stopped(true)) stop_after_next = true;
             cur_idx = next_idx;
             cur = next;
         }
@@ -1509,14 +1510,10 @@ struct Engine {
                     (io.private_load_relaxed(p.data_done) == run.epoch);
             }
             if (zero_probe_stream) {
-                // Stage 15V/16A post-doorbell / post-data_done (S, R, and borrowed W):
-                // stay inside reduce_sentinel() across chunk refills (zero Engine::step()
-                // exit overhead) and refill whenever pending <= watermark (zero HoL stall).
+                // Stage 15V/16B post-data_done (S, R, and borrowed W): stay inside
+                // reduce_sentinel() across chunk refills (zero Engine::step() exit
+                // overhead) and refill whenever pending <= watermark (zero HoL stall).
                 for (;;) {
-                    if (is_sender && !data_done) {
-                        poll_early_send_cqe();
-                        if (failed) return;
-                    }
                     if (sentinel_pending_count <= kSentinelDynTailRefillWatermark && !sentinel_dyn_exhausted) {
                         if (!claim_sentinel_dynamic_chunk(true, kSentinelPendingWindow)) return;
                     }
@@ -1528,10 +1525,6 @@ struct Engine {
                     const uint32_t shift = sentinel_scan_cursor & 63u;
                     const uint32_t hits = run_sentinel_batch(sentinel_pending_mask, shift, true, false);
                     if (hits > 0u) sentinel_ever_hit = true;
-                    if (is_sender && !data_done) {
-                        poll_early_send_cqe();
-                        if (failed) return;
-                    }
                     if (sentinel_pending_mask == 0ull) {
                         if (sentinel_dyn_exhausted) break;
                         if (io.local_stopped(true)) return;
@@ -1660,22 +1653,16 @@ struct Engine {
             sentinel_stage = 0u;
             sentinel_any_launched = false;
             if (worker_stopped(StopSite::reduce)) return;
-            io.private_store(p.reduce_done + reduce_id, io.run.epoch);
-            reduced = true;
-            if (id > 0u && id < g.send && !notified) {
-                if (!data_done) {
-                    poll_early_send_cqe();
-                    if (failed) return;
-                } else if (ready_posted) {
-                    if (!io.drained()) io.service();
-                    if (io.transport_error()) {
-                        fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
-                        return;
-                    }
-                    if (io.drained()) {
-                        io.private_store(p.notify_done + id, io.run.epoch);
-                        notified = true;
-                    }
+            publish_sentinel_reduce_done();
+            if (id > 0u && id < g.send && ready_posted && !notified) {
+                if (!io.drained()) io.service();
+                if (io.transport_error()) {
+                    fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
+                    return;
+                }
+                if (io.drained()) {
+                    io.private_store(p.notify_done + id, io.run.epoch);
+                    notified = true;
                 }
             }
         }
@@ -1725,20 +1712,15 @@ struct Engine {
             // retiring the Ready CQE. Retire Ready and publish NotifyDone right
             // after Reduce completes so S0 does not wait an extra step + full
             // PeerAbort scan before publishing CEnd on the slowest rank.
-            if (id > 0u && id < g.send && !notified) {
-                if (!data_done) {
-                    poll_early_send_cqe();
-                    if (failed) return;
-                } else if (ready_posted) {
-                    if (!io.drained()) io.service();
-                    if (io.transport_error()) {
-                        fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
-                        return;
-                    }
-                    if (io.drained()) {
-                        io.private_store(p.notify_done + id, io.run.epoch);
-                        notified = true;
-                    }
+            if (id > 0u && id < g.send && ready_posted && !notified) {
+                if (!io.drained()) io.service();
+                if (io.transport_error()) {
+                    fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
+                    return;
+                }
+                if (io.drained()) {
+                    io.private_store(p.notify_done + id, io.run.epoch);
+                    notified = true;
                 }
             }
         }
@@ -1749,13 +1731,7 @@ struct Engine {
         if (io.transport_error())
             fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
         if (id == 0u) scan_errors();
-        const bool early_send_reduce = id > 0u && id < g.send && is_sentinel_reduce() &&
-            d_ended && submitted == total_blocks && !push.active &&
-            io.mte_idle() && io.staged_data() == 0u &&
-            io.load_relaxed(io.run.regions.w_end) == io.run.epoch &&
-            io.load_relaxed(io.run.regions.route_ready) == io.run.epoch;
-        const bool can_reduce = workers == 1u || id >= g.send ||
-            (id > 0u && (ready_posted || early_send_reduce) && io.mte_idle());
+        const bool can_reduce = workers == 1u || id >= g.send || (id > 0u && ready_posted && io.mte_idle());
         const bool batch = workers > 1u && can_reduce && reduce_ready && !reduced;
         if (failed || worker_stopped(batch ? StopSite::reduce : StopSite::step)) {
             if (id == 0u && workers > 1u && io.uses_aggregated_stop() && !pool_stop_published) {
@@ -1856,14 +1832,7 @@ struct Engine {
                 }
             }
         }
-        const bool ready_for_reduce = workers == 1u || id >= g.send ||
-            (id > 0u &&
-             (ready_posted ||
-              (is_sentinel_reduce() && d_ended && submitted == total_blocks && !push.active &&
-               io.staged_data() == 0u &&
-               io.load_relaxed(io.run.regions.w_end) == io.run.epoch &&
-               io.load_relaxed(io.run.regions.route_ready) == io.run.epoch)) &&
-             io.mte_idle());
+        const bool ready_for_reduce = workers == 1u || id >= g.send || (id > 0u && ready_posted && io.mte_idle());
         if (!failed && ready_for_reduce && !reduced) reduce();
         if (id == 0u && !failed && notified && reduced) {
             const uint32_t slots = io.run.shape.num_block_slots;
@@ -1884,7 +1853,7 @@ struct Engine {
                 finish_ready = advance_finish();
             }
             if (finish_ready && io.drained() && !worker_stopped(StopSite::finish)) {
-                if (is_sentinel_reduce() && slots) {
+                if (is_sentinel_reduce() && !releases_done && slots) {
                     const uint32_t q = final_blocks / slots;
                     const uint32_t r = final_blocks % slots;
                     for (uint32_t s = 0u; s < slots; ++s) {

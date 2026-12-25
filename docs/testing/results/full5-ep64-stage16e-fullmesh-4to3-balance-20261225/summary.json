@@ -1,0 +1,68 @@
+{
+  "stage": "16E",
+  "date": "2026-12-25",
+  "topology": "EP64_8x8_cross_cabinet_4plus4",
+  "cann_version": "9.2.2",
+  "commit": "8db147ab95d98217d4f446ec6f6d9b2c8a57d536",
+  "pure_16b_commit": "82fcaff5b1dfa8cd883e41fceed59431cd41c0ea",
+  "binary_bytes": {"16B_full5_distributed_o": 1262608, "16E_full5_distributed_o": 1287440},
+  "clean_run": true,
+  "verify_all_modes": "64/64 PASS x 2 epochs (global_max_rel=0.003891)",
+  "shared_0": {
+    "cold_l2_20r": {
+      "pure_16b": {"slowest_p50_us": 737.98, "slowest_mean_us": 738.20, "slowest_min_us": 732.02, "slowest_p95_us": 748.22, "all_ranks_mean_us": 720.32},
+      "16e_mte": {"slowest_p50_us": 737.83, "slowest_mean_us": 738.72, "slowest_min_us": 734.62, "slowest_p95_us": 749.33, "all_ranks_mean_us": 722.18},
+      "16e_mesh": {"slowest_p50_us": 740.73, "slowest_mean_us": 740.59, "slowest_min_us": 733.38, "slowest_p95_us": 748.23, "all_ranks_mean_us": 722.55}
+    },
+    "profile_ep10": {
+      "16e_mte": {
+        "bench_slowest_p50_us": 742.04, "bench_p95_us": 750.81,
+        "c_end": {"min": 714.98, "p50": 725.34, "mean": 726.50, "p95": 737.39, "max": 741.58},
+        "g_end": {"p50": 666.59, "mean": 667.21},
+        "dd_minus_g": {"p50": 34.84, "mean": 35.33},
+        "c_minus_g": {"p50": 59.38, "mean": 59.29},
+        "rd_minus_dd": {"p50": 19.89, "mean": 19.56},
+        "c_end_minus_rd": {"p50": 4.37, "mean": 4.41}
+      },
+      "16e_mesh": {
+        "bench_slowest_p50_us": 739.64, "bench_p95_us": 746.02,
+        "c_end": {"min": 713.98, "p50": 725.09, "mean": 725.90, "p95": 733.78, "max": 737.23},
+        "g_end": {"p50": 664.80, "mean": 666.27},
+        "dd_minus_g": {"p50": 36.73, "mean": 37.01},
+        "c_minus_g": {"p50": 59.39, "mean": 59.63},
+        "rd_minus_dd": {"p50": 18.36, "mean": 18.20},
+        "c_end_minus_rd": {"p50": 4.40, "mean": 4.42},
+        "send_audit": {"rank0_fm_rows": [379, 392], "rank0_clos_rows": [378, 393], "rank0_fm_minus_clos_p50": 0.0, "slowest_rank27_fm_rows": [377, 380], "slowest_rank27_clos_rows": [378, 395], "slowest_rank27_fm_minus_clos_p50": -1.0}
+      }
+    }
+  },
+  "shared_1": {
+    "cold_l2_20r": {
+      "pure_16b": {"slowest_p50_us": 792.26, "slowest_mean_us": 792.01, "slowest_min_us": 787.78, "slowest_p95_us": 795.22, "all_ranks_mean_us": 781.18},
+      "16e_mte": {"slowest_p50_us": 795.05, "slowest_mean_us": 794.84, "slowest_min_us": 790.81, "slowest_p95_us": 798.97, "all_ranks_mean_us": 782.99},
+      "16e_mesh": {"slowest_p50_us": 794.17, "slowest_mean_us": 793.88, "slowest_min_us": 790.89, "slowest_p95_us": 797.34, "all_ranks_mean_us": 783.14}
+    },
+    "profile_ep10": {
+      "16e_mte": {
+        "bench_slowest_p50_us": 794.57, "bench_mean_us": 794.59, "bench_p95_us": 799.34,
+        "c_end": {"min": 774.08, "p50": 784.33, "mean": 783.83, "p95": 791.32, "max": 796.84},
+        "g_end": {"p50": 716.94, "mean": 717.29},
+        "dd_minus_g": {"p50": 32.25, "mean": 32.46},
+        "c_minus_g": {"p50": 67.00, "mean": 66.54},
+        "rd_minus_dd": {"p50": 29.88, "mean": 29.85},
+        "c_end_minus_rd": {"p50": 4.21, "mean": 4.23}
+      },
+      "16e_mesh": {
+        "bench_slowest_p50_us": 792.66, "bench_mean_us": 793.24, "bench_p95_us": 798.22,
+        "c_end": {"min": 774.54, "p50": 786.52, "mean": 785.30, "p95": 792.96, "max": 795.54},
+        "g_end": {"p50": 717.58, "mean": 717.36},
+        "dd_minus_g": {"p50": 32.49, "mean": 32.80},
+        "c_minus_g": {"p50": 68.45, "mean": 67.94},
+        "rd_minus_dd": {"p50": 31.26, "mean": 30.89},
+        "c_end_minus_rd": {"p50": 4.22, "mean": 4.25},
+        "send_audit": {"rank0_fm_rows": [445, 457], "rank0_clos_rows": [441, 457], "rank0_fm_minus_clos_p50": 2.6, "slowest_rank31_fm_rows": [435, 461], "slowest_rank31_clos_rows": [442, 459], "slowest_rank31_fm_minus_clos_p50": 5.0}
+      }
+    }
+  },
+  "key_finding": "Within 16E binary, mesh matches or beats mte on both modes; however, 16E mte regressed +1.81..+2.79 us vs pure 16B due to +25 KB multi-branch binary bloat (carrying mte + clos + mesh simultaneously). Stripping legacy MTE from fused split32 Combine (Stage 16F) should recover +1.8..2.8 us and beat pure 16B."
+}

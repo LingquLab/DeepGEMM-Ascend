@@ -956,12 +956,146 @@ void run_step5(BenchContext& ctx, int trials) {
     }
 }
 
+void run_step6(BenchContext& ctx, int trials) {
+    // Step 6a (A1): TX Wave-0 e0 WQE build + kWriteThroughShare flush + DSB_DDR + sq_head under W1[0]/W1[1]+G32
+    // AuxA = VF build us, AuxB = WQE WT flush + DSB_DDR + sq_head us
+    {
+        struct TxE0Cfg { const char* name; uint32_t mask; uint32_t prewarm_mib; uint32_t int_cores; };
+        const TxE0Cfg cfgs[] = {
+            {"tx_e0_base",          0u,                             0u,  0u},
+            {"tx_e0_W16_24M",       kCompBitPoolW,                 24u, 16u},
+            {"tx_e0_W16_24M_G32",   kCompBitPoolW | kCompBitPoolG, 24u, 48u},
+            {"tx_e0_W16_72M_G32",   kCompBitPoolW | kCompBitPoolG, 72u, 48u},
+        };
+        for (uint32_t cold : {0u, 1u}) {
+            double base_us = 0.0;
+            for (const auto& cc : cfgs) {
+                BenchArgs a = ctx.make_base_args(BenchCaseId::kStep6a_TxE0Flush);
+                a.placement_mode = static_cast<uint32_t>(PlacementMode::kRealFull5);
+                a.dut_cores = 16u;
+                a.sub_mode = cc.mask;
+                a.sweep_bytes = static_cast<uint64_t>(cc.prewarm_mib) * 1024ull * 1024ull;
+                a.cold_l2 = cold;
+                const auto ts = ctx.run_trials(a, 1, trials, false);
+                if (cc.mask == 0u) base_us = ts.dut_p50_us;
+                print_csv_row("Step6a", std::string(cc.name) + (cold ? "_cold" : "_hot"),
+                              16u, "VF_e0+WT8K+DSB", cold,
+                              (cc.mask & kCompBitPoolW) ? ProbeKind::kProbeW_WeightSim : ProbeKind::kNone,
+                              cc.int_cores, ts, base_us);
+            }
+        }
+    }
+
+    // Step 6b (A2 + A3): Full execute_split32_chunk_copy (ChunkMeta + Copy + rem_chunks + pending + b8/b9 + M3 Poll)
+    // AuxA = exact atomic tail us (dsb_ddr + rem_chunks + XReady + pending), AuxB = exact ChunkMeta load us!
+    {
+        constexpr uint32_t kFullFused = kCompBitPoolW | kCompBitPoolG | kCompBitCombine;
+        constexpr uint32_t kMetaAtom = kRxFlagChunkMeta | kRxFlagRemAtomic;
+        struct RxCfg {
+            const char* name;
+            uint32_t dut_cores;
+            uint32_t num_blocks;
+            uint32_t cmask;
+            uint32_t rx_flags;
+            uint32_t int_cores;
+            const char* tag;
+        };
+        const RxCfg cfgs[] = {
+            // Unloaded standalone 4c vs 8c check (M6 4.04 -> 4.43 us)
+            {"rx_base_1blk_4c_pure",        4u, 1u, 0u,                                             0u,                          0u, "Base_Pure"},
+            {"rx_base_1blk_4c_full",        4u, 1u, kCompBitFrag1,                                  kMetaAtom,                   0u, "Base_Meta+Atom"},
+            {"rx_base_1blk_8c_pure",        8u, 1u, 0u,                                             0u,                          0u, "Base_Pure"},
+            {"rx_base_1blk_8c_full",        8u, 1u, kCompBitFrag1,                                  kMetaAtom,                   0u, "Base_Meta+Atom"},
+            // Full fused_dc32 load (W16 72M ovfl + G32 + NIC8): isolate ChunkMeta, rem_chunks, b8+b9 overlap, & M3 Poll
+            {"rx_fused_1blk_4c_pure",       4u, 1u, kFullFused,                                     0u,                         56u, "Fused_Pure"},
+            {"rx_fused_1blk_4c_meta_atom",  4u, 1u, kFullFused | kCompBitFrag1,                     kMetaAtom,                  56u, "Fused_Meta+Atom"},
+            {"rx_fused_1blk_4c_poll8c5",    4u, 1u, kFullFused | kCompBitFrag1 | kCompBitPoll10,    kMetaAtom,                  66u, "Fused_Poll8c5"},
+            {"rx_fused_1blk_4c_poll7e80",   4u, 1u, kFullFused | kCompBitFrag1 | kCompBitPoll10,    kMetaAtom | kRxFlagPoll7e80,66u, "Fused_Poll7e80"},
+            {"rx_fused_2blk_8c_pure",       8u, 2u, kFullFused,                                     0u,                         56u, "Fused_2Blk_Pure"},
+            {"rx_fused_2blk_8c_meta_atom",  8u, 2u, kFullFused | kCompBitFrag1,                     kMetaAtom,                  56u, "Fused_2Blk_Full"},
+            {"rx_fused_2blk_8c_poll8c5",    8u, 2u, kFullFused | kCompBitFrag1 | kCompBitPoll10,    kMetaAtom,                  66u, "Fused_2Blk_8c5"},
+            {"rx_fused_2blk_8c_poll7e80",   8u, 2u, kFullFused | kCompBitFrag1 | kCompBitPoll10,    kMetaAtom | kRxFlagPoll7e80,66u, "Fused_2Blk_7e80"},
+            {"rx_fused_1blk_8c_meta_atom",  8u, 1u, kFullFused | kCompBitFrag1,                     kMetaAtom,                  56u, "Fused_1Blk8c_Full"},
+        };
+        double base_4c = 0.0;
+        for (const auto& rc : cfgs) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep6b_RxFullCopy);
+            a.placement_mode = static_cast<uint32_t>(PlacementMode::kRealFull5);
+            a.dut_cores = rc.dut_cores;
+            a.num_blocks = rc.num_blocks;
+            a.sub_mode = rc.cmask;
+            a.delay_us = rc.rx_flags;
+            a.int_cores = 8u;  // NIC8 (1.38 TB/s peak burst) when kCompBitCombine is set
+            a.sweep_bytes = 72ull * 1024ull * 1024ull;  // W1[1] L2 overflow
+            a.store_mode = static_cast<uint32_t>(StoreMode::kWriteThroughShare);
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, false);
+            if (std::strcmp(rc.name, "rx_base_1blk_4c_pure") == 0) base_4c = ts.dut_p50_us;
+            print_csv_row("Step6b", rc.name, rc.dut_cores, rc.tag, 1u,
+                          (rc.cmask & kCompBitPoolW) ? ProbeKind::kProbeW_WeightSim : ProbeKind::kNone,
+                          rc.int_cores, ts, base_4c);
+        }
+    }
+
+    // Step 6c (A4-1): True 96-core (32 AIC + 64 AIV) simultaneous t=0 cold startup vs 16 TX cold 48 KiB topk_idx
+    {
+        struct StartCfg { const char* name; uint32_t mode; const char* tag; };
+        const StartCfg cfgs[] = {
+            {"cold96_tx16_alone",           0u, "TX16_Alone"},
+            {"cold96_all_read_cfg4K",       1u, "96c_Cfg4K"},
+            {"cold96_cfg4K_plus_stk2K",     2u, "96c_Cfg4K+Stk2K"},
+            {"cold96_cfg4K_plus_stk4K",     3u, "96c_Cfg4K+Stk4K"},
+        };
+        double base_us = 0.0;
+        for (const auto& sc : cfgs) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep6c_Cold96Startup);
+            a.placement_mode = static_cast<uint32_t>(PlacementMode::kPacked);
+            a.dut_cores = 16u;
+            a.sub_mode = sc.mode;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, false);
+            if (sc.mode == 0u) base_us = ts.dut_p50_us;
+            print_csv_row("Step6c", sc.name, 16u, sc.tag, 1u,
+                          ProbeKind::kNone, (sc.mode == 0u) ? 0u : 80u, ts, base_us);
+        }
+    }
+
+    // Step 6d (A5): Direct measurement of Pool W barrier_count GM atomic barrier under W1[1] + G32 + NIC8
+    // AuxA = avg single barrier us, AuxB = max single barrier us!
+    {
+        struct BarCfg { const char* name; uint32_t cmask; uint32_t int_cores; };
+        const BarCfg bcfgs[] = {
+            {"poolw_bar_alone",     0u,                             0u},
+            {"poolw_bar_G32",       kCompBitPoolG,                 32u},
+            {"poolw_bar_G32_NIC8",  kCompBitPoolG | kCompBitCombine, 40u},
+        };
+        const uint32_t w_list[] = {4u, 8u, 12u, 16u};
+        for (const auto& bc : bcfgs) {
+            double base_4c = 0.0;
+            for (uint32_t nw : w_list) {
+                BenchArgs a = ctx.make_base_args(BenchCaseId::kStep6d_PoolWBarrier);
+                a.placement_mode = static_cast<uint32_t>(PlacementMode::kRealFull5);
+                a.dut_cores = nw;
+                a.sub_mode = bc.cmask;
+                a.int_cores = 8u;
+                a.cold_l2 = 1u;
+                const auto ts = ctx.run_trials(a, 1, trials, false);
+                if (nw == 4u) base_4c = ts.dut_p50_us;
+                print_csv_row("Step6d", std::string(bc.name) + "_W" + std::to_string(nw),
+                              nw, "PoolW_Bar8x", 1u,
+                              (bc.cmask & kCompBitCombine) ? ProbeKind::kProbeN_NicSim : ProbeKind::kNone,
+                              bc.int_cores, ts, base_4c);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr,
-                     "Usage: %s <mem_microbench.o> <device_id> [--step all|0|0c|1|2|3|4|4d|5] [--trials N]\n",
+                     "Usage: %s <mem_microbench.o> <device_id> [--step all|0|0c|1|2|3|4|4d|5|6] [--trials N]\n",
                      argv[0]);
         return 1;
     }
@@ -991,6 +1125,7 @@ int main(int argc, char** argv) {
     if (step == "all" || step == "4")  run_step4(ctx, trials);
     if (step == "4d")                  run_step4d(ctx, trials);
     if (step == "all" || step == "5")  run_step5(ctx, trials);
+    if (step == "all" || step == "6")  run_step6(ctx, trials);
 
     ctx.destroy();
     return 0;

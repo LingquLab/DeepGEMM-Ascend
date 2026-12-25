@@ -64,19 +64,24 @@ enum class PlacementMode : uint32_t {
     kRealFull5 = 2u,
 };
 
-// Composite stress bitmask for Step 4d (simulating Full5 W + G + C/NIC + Poll + Fragmentation)
-inline constexpr uint32_t kCompBitPoolW   = 1u << 0;  // 16 AIVs running Pool W W1[1] (HBM read + L2 write)
-inline constexpr uint32_t kCompBitPoolG   = 1u << 1;  // 32 AICs running SharedGMM1 (~4 TB/s L2 read)
-inline constexpr uint32_t kCompBitCombine = 1u << 2;  // 16 AIVs running Combine/NIC bidirectional HBM (R+W)
-inline constexpr uint32_t kCompBitPoll10  = 1u << 3;  // 10 AIVs running zero-backoff shared asc_load_dev storm
+// Composite stress bitmask for Step 4d / Step 6 (simulating Full5 W + G + C/NIC + Poll + Fragmentation)
+inline constexpr uint32_t kCompBitPoolW   = 1u << 0;  // Pool W W1[0]/W1[1] (HBM read + L2 write)
+inline constexpr uint32_t kCompBitPoolG   = 1u << 1;  // 32 AICs running SharedGMM1 (~4-5 TB/s L2 read)
+inline constexpr uint32_t kCompBitCombine = 1u << 2;  // Combine/NIC bidirectional HBM (R+W)
+inline constexpr uint32_t kCompBitPoll10  = 1u << 3;  // 10 AIVs running shared asc_load_dev storm
 inline constexpr uint32_t kCompBitFrag1   = 1u << 4;  // DUT reads 1 row at a time (run_len=1 fragmented inbox)
+
+// Step 6b RX full-copy feature flags (carried in args.delay_us)
+inline constexpr uint32_t kRxFlagChunkMeta = 1u << 0; // MTE2 load 416 B ChunkMeta before copy
+inline constexpr uint32_t kRxFlagRemAtomic = 1u << 1; // dsb_ddr + rem_chunks atomic_add + XReady + pending atomic
+inline constexpr uint32_t kRxFlagPoll7e80  = 1u << 2; // 10 pollers zero-backoff every-iter (7e80); else 8c5 (bk64,m15)
 
 // Benchmark step / sub-case selector
 enum class BenchCaseId : uint32_t {
     // Step 0: Base calibration & TRUE A5 L2 effective capacity cliff
     kStep0a_ProbeCalib = 0u,
     kStep0b_L2CapSweep = 1u,
-    kStep0c_L2CapReadback = 2u,  // 16 AIV write S MiB (WB_L2Last) -> 32 AIC readback via copy_gm_to_l1
+    kStep0c_L2CapReadback = 2u,  // 16/32 AIV write S MiB (WB_L2Last) -> 32 AIC readback via copy_gm_to_l1
 
     // Step 1: t=0 48 KiB topk_idx broadcast read (same vs distinct addr, cold vs hot, + probes)
     kStep1_TopkBcast = 10u,
@@ -97,6 +102,12 @@ enum class BenchCaseId : uint32_t {
     // Step 5: topk_weights (24 KiB) & multi-core GM atomic_add / atomic_cas duration scaling
     kStep5a_TopkWeights = 50u,
     kStep5b_AtomicScale = 51u,
+
+    // Step 6: Root-cause closure suite (A1 TX e0 WQE flush, A2+A3 RX full copy+atomics+M3, A4 96-core cold startup, A5 Pool W barrier)
+    kStep6a_TxE0Flush = 60u,
+    kStep6b_RxFullCopy = 61u,
+    kStep6c_Cold96Startup = 62u,
+    kStep6d_PoolWBarrier = 63u,
 };
 
 // Matches DispatchTileXRChannel 128 B (2 cache lines) in commit 8c5164f transport.hpp
@@ -141,8 +152,14 @@ struct alignas(64) BenchSyncCtrl {
     alignas(64) uint32_t dut_done_cnt;
     alignas(64) uint32_t producer_done_cnt;
     alignas(64) uint32_t consumer_ready_cnt;
-    alignas(64) uint32_t shared_poll_target;  // Step 3a/4d shared 64 B line (simulates kCtrlBarrier5DoneCount)
+    alignas(64) uint32_t shared_poll_target;  // Step 3a/4d/6b shared 64 B line (simulates kCtrlBarrier5DoneCount)
     alignas(64) uint32_t atomic_target;       // Step 5b single 64 B line for atomic_add / atomic_cas
+    alignas(64) uint32_t rem_chunks_blk0;     // Step 6b block 0 rem_chunks counter (isolated 64 B line)
+    alignas(64) uint32_t rem_chunks_blk1;     // Step 6b block 1 rem_chunks counter (isolated 64 B line)
+    alignas(64) uint32_t pending_blocks_cnt;  // Step 6b kCtrlCopyBlocksPending counter (isolated 64 B line)
+    alignas(64) uint32_t x_ready_blk0;        // Step 6b block 0 XReady signal
+    alignas(64) uint32_t x_ready_blk1;        // Step 6b block 1 XReady signal
+    alignas(64) uint32_t poolw_barrier_cnt;   // Step 6d Pool W weights/engine.hpp:639 barrier counter
     alignas(64) uint64_t t_go_cycle;
     alignas(64) uint64_t t_consumer_go_cycle;
     alignas(64) uint64_t t_int_start_cycle;

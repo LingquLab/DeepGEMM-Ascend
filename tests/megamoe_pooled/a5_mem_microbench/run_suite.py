@@ -83,7 +83,7 @@ def main() -> int:
     parser.add_argument("--build-dir", default=".build", help="Directory containing mem_microbench.o and host binary")
     parser.add_argument("--device", type=int, default=0, help="Target NPU device ID")
     parser.add_argument("--step", default="all",
-                        choices=["all", "0", "0c", "1", "2", "3", "4", "4d", "5"],
+                        choices=["all", "0", "0c", "1", "2", "3", "4", "4d", "5", "6"],
                         help="Step to run")
     parser.add_argument("--trials", type=int, default=15, help="Measured trials per point")
     parser.add_argument("--out-dir", default="results", help="Directory to write CSV and Markdown report")

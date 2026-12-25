@@ -742,6 +742,14 @@ inline constexpr asc_store_l2_cache_mode kSplit32X1StoreMode =
 inline constexpr asc_store_l2_cache_mode kSplit32X1StoreMode = kWriteThroughShare;
 #endif
 
+#if defined(DG_ALL_HBM_TEST) && DG_ALL_HBM_TEST
+inline constexpr asc_load_l2_cache_mode kSplit32LocalLoadMode =
+    asc_load_l2_cache_mode::NOTALLOC_KEEP;
+#else
+inline constexpr asc_load_l2_cache_mode kSplit32LocalLoadMode =
+    asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+#endif
+
 template <pipe_t From, pipe_t To>
 __aicore__ __forceinline__ void pipe_fence(uint32_t event_id = 0u) {
     const PipeEvent<From, To> ev{event_id};
@@ -1123,7 +1131,7 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
                 src_sf = run.input_x_sf + static_cast<uint64_t>(row_token[m]) * sf_bytes;
             }
             const auto l2_ld = from_inbox ? asc_load_l2_cache_mode::NOTALLOC_DROP
-                                          : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+                                          : kSplit32LocalLoadMode;
             mte_copy_bytes(ub_base, src_x, x1_slot_base + static_cast<uint64_t>(m) * H, H, l2_ld, kSplit32X1StoreMode);
             mte_copy_bytes(ub_base, src_sf, sf1_slot_base + static_cast<uint64_t>(m) * sf_bytes, sf_bytes,
                            l2_ld, kSplit32X1StoreMode);
@@ -1170,11 +1178,11 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
                         copy_gm_to_ub(dst_row_ub,
                                       reinterpret_cast<__gm__ uint8_t*>(
                                           static_cast<uintptr_t>(run.input_x + uint64_t{tok} * H)),
-                                      1u, H, H, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                                      1u, H, H, kSplit32LocalLoadMode);
                         copy_gm_to_ub(dst_row_ub + H,
                                       reinterpret_cast<__gm__ uint8_t*>(
                                           static_cast<uintptr_t>(run.input_x_sf + uint64_t{tok} * sf_bytes)),
-                                      1u, sf_bytes, sf_bytes, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                                      1u, sf_bytes, sf_bytes, kSplit32LocalLoadMode);
                     }
                 }
                 off += run_len;
@@ -1219,7 +1227,7 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
                 }
             }
             const auto l2_ld = from_inbox ? asc_load_l2_cache_mode::NOTALLOC_DROP
-                                          : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+                                          : kSplit32LocalLoadMode;
             uint64_t src_x0 = 0u;
             uint64_t src_sf0 = 0u;
             if (from_inbox) {

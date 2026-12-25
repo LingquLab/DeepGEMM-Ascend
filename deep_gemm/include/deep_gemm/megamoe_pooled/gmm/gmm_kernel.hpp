@@ -394,6 +394,12 @@ public:
         const bool is_last_reader =
             (!is_shared) &&
             ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader)) != 0u);
+#if defined(DG_ALL_HBM_TEST) && DG_ALL_HBM_TEST
+        (void)is_last_reader;
+        const asc_load_l2_cache_mode w_l2_hint = asc_load_l2_cache_mode::NOTALLOC_KEEP;
+        const asc_load_l2_cache_mode x_l2_hint = asc_load_l2_cache_mode::NOTALLOC_KEEP;
+        const asc_store_l2_cache_mode out_l2_hint = asc_store_l2_cache_mode::NOTALLOC_CLEAN;
+#else
         const asc_load_l2_cache_mode w_l2_hint =
             (cfg.gmm_dynamic_l2_evict != 0u && is_last_reader)
                 ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
@@ -403,6 +409,7 @@ public:
             (cfg.gmm_dynamic_l2_evict != 0u && is_linear1)
                 ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM
                 : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
+#endif
 
         constexpr l0a_ptr<float8_e4m3_t> l0a(kMadM, kMadK);
         constexpr l0c_ptr<float> l0c(kMadM, kMadN);

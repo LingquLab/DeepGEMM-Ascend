@@ -4921,7 +4921,7 @@ struct DeviceIO {
             l.static_route_table_off + static_cast<uint64_t>(local_id) * sizeof(Split32TxStaticTable));
         copy_gm_to_ub(ub_base + kUbS32StaticTableOff, gm_static, 1u,
                       static_cast<uint32_t>(sizeof(Split32TxStaticTable)),
-                      static_cast<uint32_t>(sizeof(Split32TxStaticTable)));
+                      static_cast<uint32_t>(sizeof(Split32TxStaticTable)), kSplit32LocalLoadMode);
         notify<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{1u});
 
         constexpr uint32_t kMaxChunkLi =
@@ -4932,7 +4932,7 @@ struct DeviceIO {
             copy_gm_to_ub(ub_base + kUbS32TopkBufOff,
                           reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.topk_idx)),
                           1u, first_chunk_li * static_cast<uint32_t>(sizeof(uint64_t)),
-                          first_chunk_li * static_cast<uint32_t>(sizeof(uint64_t)));
+                          first_chunk_li * static_cast<uint32_t>(sizeof(uint64_t)), kSplit32LocalLoadMode);
             notify<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{0u});
         }
 

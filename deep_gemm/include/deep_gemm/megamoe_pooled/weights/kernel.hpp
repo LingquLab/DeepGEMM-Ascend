@@ -103,8 +103,13 @@ struct AivK32DoubleBufferExpander {
                 notify<PIPE_V, PIPE_MTE3>(ev_out_full, buf);
 
                 wait<PIPE_V, PIPE_MTE3>(ev_out_full, buf);
+#if defined(DG_ALL_HBM_TEST) && DG_ALL_HBM_TEST
+                copy_ub_to_gm(dst, expanded[buf], 1u, out_bytes, out_bytes,
+                              asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+#else
                 copy_ub_to_gm(dst, expanded[buf], 1u, out_bytes, out_bytes,
                               asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
+#endif
                 notify<PIPE_MTE3, PIPE_V>(ev_out_empty, buf);
 
                 k32 += chunk;

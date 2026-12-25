@@ -155,6 +155,7 @@ struct Full5Options {
     std::string profile_dir;
     std::string route = "balanced";            // balanced | empty-last
     std::string intra_node = "auto";           // auto | mte | urma
+    std::string combine_intra = "";            // "" (auto: clos if force_urma else mte) | mte | clos | mesh
     std::string qp_ports = "auto";             // auto (6+2 on world>=32) | six (all 32 six-port)
     std::string batch_metadata = "auto";       // auto | 0 | 1
     std::string shared_emit = "swiglu";        // swiglu | dispatch
@@ -201,6 +202,10 @@ struct Full5Options {
     bool force_urma = false;
 
     bool fused_dc32() const { return split32 != 0u || (nd == p::kFusedDispatchCombinePoolSize && nc == 0u); }
+    std::string effective_combine_intra() const {
+        if (!combine_intra.empty()) return combine_intra;
+        return force_urma ? "clos" : "mte";
+    }
     uint32_t world() const { return nnodes * local_ranks; }
     uint32_t rank() const { return node_rank * local_ranks + local_rank; }
     uint32_t effective_device_id() const { return device_id >= 0 ? static_cast<uint32_t>(device_id) : local_rank; }
@@ -235,6 +240,11 @@ struct Full5Options {
         require(route == "balanced" || route == "empty-last", "--route must be balanced or empty-last");
         require(intra_node == "auto" || intra_node == "mte" || intra_node == "urma",
                 "--intra-node must be auto, mte, or urma");
+        require(combine_intra.empty() || combine_intra == "mte" ||
+                combine_intra == "clos" || combine_intra == "mesh",
+                "--combine-intra must be mte, clos, or mesh");
+        require(combine_intra != "mesh" || fused_dc32(),
+                "--combine-intra mesh requires --split32 1");
         require(qp_ports == "auto" || qp_ports == "six", "--qp-ports must be auto or six");
         require(batch_metadata == "auto" || batch_metadata == "0" || batch_metadata == "1",
                 "--batch-metadata must be auto, 0, or 1");
@@ -297,6 +307,7 @@ Full5Options parse_args(int argc, char** argv) {
         else if (k == "--profile-dir") o.profile_dir = v;
         else if (k == "--route") o.route = v;
         else if (k == "--intra-node") o.intra_node = v;
+        else if (k == "--combine-intra") o.combine_intra = v;
         else if (k == "--qp-ports") o.qp_ports = v;
         else if (k == "--batch-metadata") o.batch_metadata = v;
         else if (k == "--shared-emit") o.shared_emit = v;
@@ -1371,6 +1382,14 @@ std::vector<p::CommChannelDesc> build_unified_channels(
         // Combine kFusedCombineSendWorkers Send workers (3:1 six-port:two-port when auto;
         // 16S -> 12 six-port [0..11] + 4 two-port [24..27], 8S -> 6 six-port [0..5] + 2 two-port [24..25])
         // + 1 Abort (S0, QP 16) sequentially reusing drained 32-QP domain.
+        // Under --combine-intra mesh, workers 8..14 additionally reuse Dispatch's 7 drained
+        // intra-node FullMesh QPs (mesh_info, domain + 1000) 1:1 for same-node peers.
+        const std::string c_intra = o.effective_combine_intra();
+        if (c_intra == "mesh") {
+            require(senders >= 15u && o.local_ranks == 8u,
+                    "--combine-intra mesh requires >=15 Combine senders and local_ranks=8");
+            run.flags |= p::kFlagCombineFullmesh7x1;
+        }
         const bool c_mixed = (o.qp_ports == "auto");
         const uint32_t c_six = c_mixed ? (senders - senders / 4u) : senders;
         const uint32_t c_abort_qp = 16u;  // six-port, disjoint from [0..15] and [24..27]
@@ -1380,47 +1399,55 @@ std::vector<p::CommChannelDesc> build_unified_channels(
         };
         for (uint32_t peer = 0u; peer < world; ++peer) {
             if (peer == rank) continue;
-            const bool same_node = !o.force_urma && (peer / o.local_ranks == o.node_rank);
+            const bool same_node_peer = (peer / o.local_ranks == o.node_rank);
+            const bool use_mte = same_node_peer && (c_intra == "mte");
+            const bool use_fm_peer = same_node_peer && (c_intra == "mesh");
+            const uint32_t fm_owner = use_fm_peer ? c::fullmesh_owner_for_peer(rank, peer) : p::kNone;
+            const uint32_t fm_qp = peer & 7u;
             const auto& remote_reg = registry->regions[peer];
             const uint64_t remote_raw_mte = reinterpret_cast<uintptr_t>(args.peerMems[peer]);
             const uint64_t remote_raw_urma = reinterpret_cast<uintptr_t>(remote_reg.base);
-            if (same_node) {
+            if (use_mte) {
                 require(args.peerMems[peer] != nullptr, "missing same-host IPC mapping for peer " + std::to_string(peer));
             }
             for (uint32_t entry = 0u; entry <= senders; ++entry) {
                 const bool is_abort = (entry == senders);
-                const uint32_t qp = is_abort ? c_abort_qp : combine_fused_qp(entry);
+                const bool use_mesh_qp = !is_abort && use_fm_peer && (entry == fm_owner);
+                const uint32_t qp = is_abort ? c_abort_qp : (use_mesh_qp ? fm_qp : combine_fused_qp(entry));
                 p::CommChannelDesc cd{};
                 cd.owner_pool = static_cast<uint32_t>(p::PoolId::kC);
-                cd.backend = static_cast<uint32_t>(same_node ? p::CommBackend::kMte : p::CommBackend::kTileXrUrma);
+                cd.backend = static_cast<uint32_t>(use_mte ? p::CommBackend::kMte : p::CommBackend::kTileXrUrma);
                 cd.direction = static_cast<uint32_t>(is_abort ? p::CommDirection::kAbortControl
                                                               : p::CommDirection::kCombineReturn);
                 cd.owner_worker_id = is_abort ? 0u : entry;
                 cd.peer_rank = peer;
                 cd.device_id = o.effective_device_id();
-                cd.domain_id = o.domain;
+                cd.domain_id = use_mesh_qp ? (o.domain + 1000u) : o.domain;
                 cd.explicit_payload_base = 1u;
                 cd.local_reg_base = reinterpret_cast<uintptr_t>(local_reg.base);
                 cd.local_reg_bytes = local_reg.bytes;
                 cd.local_src_offset = kPayloadOffset;
                 cd.local_src_bytes = run.workspace_bytes;
-                cd.remote_reg_base = same_node ? remote_raw_mte : remote_raw_urma;
+                cd.remote_reg_base = use_mte ? remote_raw_mte : remote_raw_urma;
                 cd.remote_reg_bytes = remote_reg.bytes;
                 cd.remote_active_offset = kPayloadOffset + run.regions.return_buf.offset;
                 cd.remote_active_bytes = run.regions.return_buf.bytes;
                 const auto& ctrl_reg = is_abort ? run.regions.peer_abort : run.regions.c_return_ctrl;
                 cd.remote_ctrl_offset = kPayloadOffset + ctrl_reg.offset;
                 cd.remote_ctrl_bytes = ctrl_reg.bytes;
-                if (!same_node) {
-                    const uint64_t mem_idx = static_cast<uint64_t>(peer) * info.qpNum + qp;
+                uint64_t handle_info_addr = info_addr;
+                if (!use_mte) {
+                    const TileXR::UDMAInfo& uinfo = use_mesh_qp ? mesh_info : info;
+                    handle_info_addr = use_mesh_qp ? mesh_info_addr : info_addr;
+                    const uint64_t mem_idx = static_cast<uint64_t>(peer) * uinfo.qpNum + qp;
                     const auto mem = read_device<TileXR::UDMAMemInfo>(
-                        info.memPtr + mem_idx * sizeof(TileXR::UDMAMemInfo));
+                        uinfo.memPtr + mem_idx * sizeof(TileXR::UDMAMemInfo));
                     require(mem.addr == cd.remote_reg_base && mem.len >= remote_reg.bytes && mem.eidAddr != 0u,
                             "Combine UDMA target mapping differs from registration");
-                    identify_qp(info, peer, qp, cd.physical_sq_id, cd.physical_cq_id, cd.queue_depth);
+                    identify_qp(uinfo, peer, qp, cd.physical_sq_id, cd.physical_cq_id, cd.queue_depth);
                 }
                 const size_t h_idx = h_comb_handles.size();
-                h_comb_handles.push_back({info_addr, cd.remote_reg_base + kPayloadOffset, run.workspace_bytes, peer, qp});
+                h_comb_handles.push_back({handle_info_addr, cd.remote_reg_base + kPayloadOffset, run.workspace_bytes, peer, qp});
                 comb_handle_patch.emplace_back(c_descs.size(), h_idx);
                 c_descs.push_back(cd);
             }
@@ -2064,12 +2091,12 @@ void execute(Runtime& rt, const Full5Options& o) {
     if (rank == 0u) {
         std::printf(
             "FULL5_CONFIG world=%u (nnodes=%u x %u) T=%u Tmax=%u E=%u (L=%u) P=%u F=%u H=%u I=%u B=%u "
-            "cores=(%uG+%uW+%uD+%uS+%uC) ws_mib=%.1f sym_mib=%.1f flags=0x%x fp32=%u rms=%u route=%s\n",
+            "cores=(%uG+%uW+%uD+%uS+%uC) ws_mib=%.1f sym_mib=%.1f flags=0x%x combine_intra=%s fp32=%u rms=%u route=%s\n",
             world, o.nnodes, o.local_ranks, o.tokens, Tmax, E, o.local_experts, o.topk, o.shared,
             o.hidden, o.intermediate, B, o.ng, o.nw, o.nd, o.ns, o.nc,
             static_cast<double>(run.workspace_bytes) / (1024.0 * 1024.0),
             static_cast<double>(sym_total_bytes) / (1024.0 * 1024.0),
-            run.flags, unsigned(o.fp32), unsigned(o.rms), o.route.c_str());
+            run.flags, o.effective_combine_intra().c_str(), unsigned(o.fp32), unsigned(o.rms), o.route.c_str());
         std::fflush(stdout);
     }
 

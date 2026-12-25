@@ -240,23 +240,27 @@ struct Observer : c::DeviceIO<Out, RMS> {
     }
 #endif
     __aicore__ void mark(Point point, uint64_t tick) { p::DeviceMemOps::store64(words + point, tick); }
-    __aicore__ bool send(uint32_t s, uint32_t m, const p::RowDesc& row, bool shared, uint64_t& goal) {
+    __aicore__ bool send(uint32_t s, uint32_t m, const p::RowDesc& row, bool shared, uint64_t& goal,
+                         uint64_t* mesh_goal = nullptr, uint32_t seg_begin = 0u, uint32_t seg_end = p::kBlockM) {
         if (!sending) { mark(first_send, p::DeviceMemOps::now_cycle()); sending = true; }
-        const bool posted = Base::send(s, m, row, shared, goal);
+        const bool posted = Base::send(s, m, row, shared, goal, mesh_goal, seg_begin, seg_end);
         send_rows += posted;
         return posted;
     }
     __aicore__ bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
-                                        uint64_t* block_goals, bool defer_mte = false) {
+                                        uint64_t* block_goals, bool defer_mte = false,
+                                        uint64_t* mesh_goals = nullptr) {
         if (!sending) { mark(first_send, p::DeviceMemOps::now_cycle()); sending = true; }
-        uint32_t total_rows = 0u, urma_count = 0u, mte_count = 0u;
+        uint32_t total_rows = 0u, urma_count = 0u, mte_count = 0u, mesh_count = 0u;
         uint64_t vf_start = 0u, vf_end = 0u;
         bool did_defer = false;
         if (!Base::run_simt_prepare_batch(batch, count, total_rows, urma_count, mte_count,
-                                          block_goals, vf_start, vf_end, defer_mte, did_defer))
+                                          block_goals, vf_start, vf_end, defer_mte, did_defer,
+                                          &mesh_count, mesh_goals))
             return false;
-        send_rows += total_rows;
+        send_rows += urma_count + mte_count + mesh_count;
         if (urma_count) Base::flush_simt_urma(urma_count, vf_start, vf_end);
+        if (mesh_count) Base::flush_simt_mesh(mesh_count);
         if (mte_count && !did_defer) Base::submit_simt_mte(mte_count);
         return true;
     }
@@ -432,37 +436,42 @@ struct Observer : c::DeviceIO<Out, RMS> {
         Base::flush_data(threshold);
         record_commit(before);
     }
-    __aicore__ bool send(uint32_t s, uint32_t m, const p::RowDesc& row, bool shared, uint64_t& goal) {
+    __aicore__ bool send(uint32_t s, uint32_t m, const p::RowDesc& row, bool shared, uint64_t& goal,
+                         uint64_t* mesh_goal = nullptr, uint32_t seg_begin = 0u, uint32_t seg_end = p::kBlockM) {
         const auto start = now();
         if (!sent) { mark(first_send, start); sent = true; }
         const uint32_t committed = Base::data.committed;
-        const bool result = Base::send(s, m, row, shared, goal);
+        const bool result = Base::send(s, m, row, shared, goal, mesh_goal, seg_begin, seg_end);
         record_commit(committed);
         const auto elapsed = now() - start;
         send_ticks += elapsed;
         if (result) {
             ++send_rows;
-            diagnostics[goal ? urma_send_ticks : mte_send_ticks] += elapsed;
+            const bool net = goal != 0u || (mesh_goal && *mesh_goal != 0u);
+            diagnostics[net ? urma_send_ticks : mte_send_ticks] += elapsed;
         }
         return result;
     }
     __aicore__ bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
-                                        uint64_t* block_goals, bool defer_mte = false) {
+                                        uint64_t* block_goals, bool defer_mte = false,
+                                        uint64_t* mesh_goals = nullptr) {
         const auto start = now();
         if (!sent) { mark(first_send, start); sent = true; }
         if (Base::data.staged) flush_data(1u);
-        uint32_t total_rows = 0u, urma_count = 0u, mte_count = 0u;
+        uint32_t total_rows = 0u, urma_count = 0u, mte_count = 0u, mesh_count = 0u;
         uint64_t vf_start = 0u, vf_end = 0u;
         bool did_defer = false;
         if (!Base::run_simt_prepare_batch(batch, count, total_rows, urma_count, mte_count,
-                                          block_goals, vf_start, vf_end, defer_mte, did_defer))
+                                          block_goals, vf_start, vf_end, defer_mte, did_defer,
+                                          &mesh_count, mesh_goals))
             return false;
-        send_rows += total_rows;
+        send_rows += urma_count + mte_count + mesh_count;
         if (urma_count) {
             const uint32_t before = Base::data.committed;
             Base::flush_simt_urma(urma_count, vf_start, vf_end);
             record_commit(before);
         }
+        if (mesh_count) Base::flush_simt_mesh(mesh_count);
         const auto after_urma = now();
         const auto urma_elapsed = after_urma - start;
         send_ticks += urma_elapsed;
@@ -479,6 +488,7 @@ struct Observer : c::DeviceIO<Out, RMS> {
         const auto before = Base::data.cq_tail;
         const auto start = now();
         const auto attempts = c::poll_completions(Base::data, budget);
+        if (Base::has_fullmesh()) (void)c::poll_completions(Base::mesh, budget);
         if (!attempts) return;
         const uint32_t retired = Base::data.cq_tail - before;
         polls += attempts;
@@ -506,6 +516,7 @@ struct Observer : c::DeviceIO<Out, RMS> {
             const auto start = now();
             const auto committed = Base::data.committed;
             Base::data.flush();
+            if (Base::has_fullmesh()) Base::mesh.flush();
             record_commit(committed);
             Base::control.flush();
             count_polls(false);

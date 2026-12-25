@@ -798,19 +798,23 @@ struct Full5CombineIO {
     void sentinel_backoff() const { HostAtomicMemOps::backoff(64u); }
     void sentinel_pre_arrival_backoff() const { HostAtomicMemOps::backoff(256u); }
     void sentinel_startup_backoff() const {}
+    bool has_fullmesh() const { return false; }
     bool mte_idle() const { return true; }
     bool poll_all_ready_fast(bool& ready_out) const { ready_out = false; return false; }
-    bool send_prepared_batch(const comb::PreparedBlock*, uint32_t, uint64_t*, bool = false) { return false; }
+    bool send_prepared_batch(const comb::PreparedBlock*, uint32_t, uint64_t*, bool = false,
+                             uint64_t* = nullptr) { return false; }
     bool is_mte_peer(uint32_t peer) const { return peer == run.shape.rank; }
     void flush_ready() {}
     uint32_t service() { return 0u; }
     uint32_t transport_error() const { return fault; }
-    bool completed(uint64_t) const { return true; }
+    bool completed(uint64_t, uint64_t = 0u) const { return true; }
     bool drained() const { return fault == 0u; }
     void drain_mte(comb::DrainReason) { HostAtomicMemOps::barrier_ddr(); }
     void flush_data(uint32_t) {}
 
-    bool send(uint32_t s, uint32_t m, const RowDesc& r, bool shared, uint64_t& goal) {
+    bool send(uint32_t s, uint32_t m, const RowDesc& r, bool shared, uint64_t& goal,
+              uint64_t* mesh_goal = nullptr, uint32_t = 0u, uint32_t = kBlockM) {
+        if (mesh_goal) *mesh_goal = 0u;
         const uint32_t H = run.shape.hidden;
         const uint32_t bytes = H * 2u;
         const uint8_t* src = region_ptr<const uint8_t>(run.workspace_base, run.regions.z, z_tile_byte_offset(s, m, 0u, H));

@@ -95,6 +95,12 @@ struct CachedPeer {
     uint32_t backend, local_token;
 };
 static_assert(sizeof(CachedPeer) == 64u);
+// Internal UB-only CachedPeer::backend tags for kFlagCombineFullmesh7x1:
+// - kMeshBackendTag: this Send worker owns the dedicated FullMesh QP to this peer.
+// - kMeshSkipTag: another Send worker (8..14) owns this intra-node peer's FullMesh QP
+//   for data rows; entry->header[0..4] still holds a valid CLOS header for control notify.
+inline constexpr uint32_t kMeshBackendTag = 0xffu;
+inline constexpr uint32_t kMeshSkipTag = 0xfeu;
 inline constexpr uint64_t kWaitCycles = 60000000000ull;
 
 struct Groups {
@@ -105,6 +111,19 @@ __aicore__ inline bool is_fused_dc32(uint32_t flags) {
 }
 __aicore__ inline bool is_fused_dc32(const RunConfig& run) {
     return is_fused_dc32(run.flags);
+}
+__aicore__ inline bool is_combine_fullmesh(uint32_t flags) {
+    return (flags & (kFlagFusedDispatchCombine32 | kFlagCombineFullmesh7x1)) ==
+           (kFlagFusedDispatchCombine32 | kFlagCombineFullmesh7x1);
+}
+__aicore__ inline bool is_combine_fullmesh(const RunConfig& run) {
+    return is_combine_fullmesh(run.flags);
+}
+// Matches Split32 Dispatch's 7 FullMesh QP owner mapping (workers 8..14):
+//   fm_lane = w - 8, fm_peer = (self & ~7) | (((self & 7) + 1 + fm_lane) & 7).
+__aicore__ inline uint32_t fullmesh_owner_for_peer(uint32_t self_rank, uint32_t peer) {
+    const uint32_t delta = ((peer & 7u) + 8u - (self_rank & 7u)) & 7u;
+    return delta ? (8u + (delta - 1u)) : kNone;
 }
 __aicore__ inline uint32_t effective_pool_size(const RunConfig& run) {
     if (is_fused_dc32(run)) {
@@ -374,6 +393,7 @@ static_assert(kSimtReadyResultOffset + 32u <= kRowCacheOffset);
 
 struct PreparedBlock {
     uint32_t block, slot, begin, end, kind, ub_offset;
+    uint32_t full_valid, mesh_ub_offset;
 };
 
 struct SimtMteJob {
@@ -395,20 +415,28 @@ struct alignas(64) SimtBatchHeader {
     uint32_t row_prefix[kRowBatchBlocks + 1u];
     uint32_t bad_flag, urma_count, mte_count, reserved;
     uint32_t block_urma_end[kRowBatchBlocks];
+    uint32_t mesh_peer, mesh_start_head, mesh_count, mesh_overflow;
+    uint32_t full_valid[kRowBatchBlocks];
+    uint32_t mesh_ub_offset[kRowBatchBlocks];
+    uint32_t block_mesh_end[kRowBatchBlocks];
 };
-static_assert(sizeof(SimtBatchHeader) <= 512u);
+static_assert(sizeof(SimtBatchHeader) <= 640u);
 
 inline constexpr uint32_t kSimtHeaderOffset = 0u;
-inline constexpr uint32_t kSimtScratchOffset = 512u;
-inline constexpr uint32_t kSimtMteJobsOffset = 1536u;
-inline constexpr uint32_t kSimtWqeOutOffset = 4608u;
+inline constexpr uint32_t kSimtScratchOffset = 640u;
+inline constexpr uint32_t kSimtMteJobsOffset = 1664u;
+inline constexpr uint32_t kSimtWqeOutOffset = 4736u;
 inline constexpr uint32_t kSimtWorkspaceBytes = kSimtWqeOutOffset + kSimtMaxRows * 64u;
-static_assert(kSimtScratchOffset + (kSimtMaxRows + 32u) * sizeof(uint32_t) <= kSimtMteJobsOffset);
+inline constexpr uint32_t kMeshRowCacheBytes = kRowBatchBlocks * static_cast<uint32_t>(kRowSlotBytes);
+inline constexpr uint32_t kMeshWqeOutBytes = kSimtMaxRows * 64u;
+static_assert(kSimtScratchOffset + (kSimtMaxRows + 48u) * sizeof(uint32_t) <= kSimtMteJobsOffset);
 static_assert(kSimtMteJobsOffset + kSimtMaxRows * sizeof(SimtMteJob) == kSimtWqeOutOffset);
-static_assert(kSimtWorkspaceBytes == 16896u && kSimtWorkspaceBytes % 64u == 0u);
+static_assert(kSimtWorkspaceBytes == 17024u && kSimtWorkspaceBytes % 64u == 0u);
+static_assert(kMeshRowCacheBytes % 64u == 0u && kMeshWqeOutBytes % 64u == 0u);
 
 struct SendUBPlan {
-    uint32_t row_bytes, stride, buffer[kMaxSendMteStages], stages, peers, simt, deferred_mte, used;
+    uint32_t row_bytes, stride, buffer[kMaxSendMteStages], stages, peers, simt, deferred_mte;
+    uint32_t mesh_rows, mesh_wqe_out, used;
     bool ok;
 };
 __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) {
@@ -440,6 +468,12 @@ __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) 
             if (kDeferredMteBytes <= UBSizeBytes - p.used) {
                 p.deferred_mte = p.used;
                 p.used += kDeferredMteBytes;
+                if (kMeshRowCacheBytes + kMeshWqeOutBytes <= UBSizeBytes - p.used) {
+                    p.mesh_rows = p.used;
+                    p.used += kMeshRowCacheBytes;
+                    p.mesh_wqe_out = p.used;
+                    p.used += kMeshWqeOutBytes;
+                }
             }
         }
     }
@@ -647,10 +681,14 @@ inline void validate(const RunConfig& run) {
         (run.enable_rms_norm && (!run.rms_weight || !(run.rms_eps > 0.f))))
         throw std::invalid_argument("Combine output/RMS parameters");
     const auto* channels = reinterpret_cast<const CommChannelDesc*>(run.comm_channels_ptr);
+    const bool fullmesh = is_combine_fullmesh(run);
+    if (fullmesh && (s.num_ranks <= 8u || g.send < 15u || !send_ub_plan(s.hidden, s.num_ranks).mesh_wqe_out))
+        throw std::invalid_argument("Combine FullMesh 7x1 requires >=15 senders, >8 ranks, and UB capacity");
     RemoteRegion peer_return[kMaxRanks]{}, peer_ready[kMaxRanks]{};
     const uint64_t control_bytes = uint64_t{s.num_ranks} * kSignalStrideBytes;
     for (uint32_t worker = 0; worker < g.send; ++worker) {
         const CommChannelDesc* queue = nullptr;
+        const CommChannelDesc* mesh_queue = nullptr;
         for (uint32_t peer = 0; peer < s.num_ranks; ++peer) {
             if (peer == s.rank) continue;
             const CommChannelDesc* channel = nullptr;
@@ -687,9 +725,20 @@ inline void validate(const RunConfig& run) {
                     !registered_source(c, run.workspace_base + run.regions.c_send_staging.offset +
                         uint64_t{worker} * kSignalStrideBytes, 4))
                     throw std::invalid_argument("Combine Z/epoch source registration");
-                if (queue && !same_queue(*queue, c))
-                    throw std::invalid_argument("Combine Send data QP or SQ depth mismatch");
-                queue = channel;
+                const bool is_fm_peer = fullmesh &&
+                    ((peer >> 3u) == (s.rank >> 3u)) &&
+                    (worker == fullmesh_owner_for_peer(s.rank, peer));
+                if (is_fm_peer) {
+                    if (mesh_queue || (queue && c.domain_id == queue->domain_id))
+                        throw std::invalid_argument("Combine FullMesh QP must use distinct domain");
+                    mesh_queue = channel;
+                } else {
+                    if (queue && !same_queue(*queue, c))
+                        throw std::invalid_argument("Combine Send data QP or SQ depth mismatch");
+                    if (mesh_queue && c.domain_id == mesh_queue->domain_id)
+                        throw std::invalid_argument("Combine FullMesh QP domain conflicts with CLOS");
+                    queue = channel;
+                }
             }
         }
     }

@@ -212,6 +212,7 @@ struct IO {
     uint32_t simt_batches = 0, simt_fallbacks = 0, deferred_mte_flushes = 0;
     bool enable_simt_batch = false;
     std::vector<std::pair<uintptr_t, uintptr_t>> deferred_mte;
+    bool has_fullmesh() const { return false; }
     bool supports_simt_batch() const { return enable_simt_batch; }
     bool poll_all_ready_fast(bool& ready_out) const {
         ready_out = false;
@@ -219,7 +220,8 @@ struct IO {
     }
     bool mte_idle() const { return mte.idle() && deferred_mte.empty(); }
     bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
-                             uint64_t* block_goals, bool defer_mte = false);
+                             uint64_t* block_goals, bool defer_mte = false,
+                             uint64_t* mesh_goals = nullptr);
     void select_rows(uint32_t s, uint32_t begin, uint32_t end, uint32_t ub_offset) {
         REQUIRE(begin < end && end <= kBlockM && ub_offset + (end - begin) * sizeof(RowDesc) <= c::kRowCacheBytes);
         row_slot = s; row_begin = begin; row_end = end; row_ub_offset = ub_offset;
@@ -279,7 +281,7 @@ struct IO {
     bool is_mte_peer(uint32_t peer) const;
     void flush_ready() { ++ready_flushes; }
     uint32_t transport_error() const { return fault; }
-    bool completed(uint64_t goal) const { return retired >= goal; }
+    bool completed(uint64_t goal, uint64_t mesh_goal = 0u) const { return retired >= goal && !mesh_goal; }
     bool drained() const { return mte_idle() && issued == retired && !pending_control && !fault; }
     uint32_t drain_counts[6]{};
     void drain_mte(c::DrainReason why) {
@@ -303,7 +305,8 @@ struct IO {
     void flush_data(uint32_t threshold) {
         if (staged >= threshold) { ++data_flushes; staged = 0; }
     }
-    bool send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t& goal);
+    bool send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t& goal,
+              uint64_t* mesh_goal = nullptr, uint32_t seg_begin = 0u, uint32_t seg_end = kBlockM);
     bool notify(uint32_t peer, bool abort);
     uint32_t mask_reads = 0, map_reads = 0, meta_batches = 0, meta_begin = 0, meta_count = 0;
     bool meta_active = false;
@@ -634,7 +637,9 @@ void IO::publish_error(const ErrorRecord& e) {
 bool IO::is_mte_peer(uint32_t peer) const {
     return peer == run.shape.rank || (world.peer_mte && peer == (run.shape.rank + 1u) % run.shape.num_ranks);
 }
-bool IO::send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t& goal) {
+bool IO::send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t& goal,
+              uint64_t* mesh_goal, uint32_t, uint32_t) {
+    if (mesh_goal) *mesh_goal = 0u;
     if (send_attempts++ == backpressure_at) return false;
     const auto* source = region_ptr<uint8_t>(run.workspace_base, run.regions.z, z_tile_byte_offset(s, m, 0, run.shape.hidden));
     auto& dst = world.ranks[row.src_rank]->run;
@@ -666,7 +671,10 @@ bool IO::send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t&
     return true;
 }
 bool IO::send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
-                             uint64_t* block_goals, bool defer_mte) {
+                             uint64_t* block_goals, bool defer_mte, uint64_t* mesh_goals) {
+    if (mesh_goals) {
+        for (uint32_t k = 0; k < count; ++k) mesh_goals[k] = 0u;
+    }
     if (!enable_simt_batch || !count || count > c::kRowBatchBlocks) return false;
     uint32_t total_rows = 0u;
     for (uint32_t k = 0; k < count; ++k) total_rows += batch[k].end - batch[k].begin;
@@ -1033,11 +1041,15 @@ static void test_partition_and_capacity() {
     auto ep16 = c::send_ub_plan(5120, 16);
     REQUIRE(ep16.peers == send_ub.used && ep16.simt == ep16.peers + 1024u &&
             ep16.deferred_mte == ep16.simt + c::kSimtWorkspaceBytes &&
-            ep16.used == ep16.deferred_mte + c::kDeferredMteBytes);
+            ep16.mesh_rows == ep16.deferred_mte + c::kDeferredMteBytes &&
+            ep16.mesh_wqe_out == ep16.mesh_rows + c::kMeshRowCacheBytes &&
+            ep16.used == ep16.mesh_wqe_out + c::kMeshWqeOutBytes);
     auto ep256 = c::send_ub_plan(5120, kMaxRanks);
     REQUIRE(ep256.simt == ep256.peers + kMaxRanks * 64u &&
             ep256.deferred_mte == ep256.simt + c::kSimtWorkspaceBytes &&
-            ep256.used == ep256.deferred_mte + c::kDeferredMteBytes);
+            ep256.mesh_rows == ep256.deferred_mte + c::kDeferredMteBytes &&
+            ep256.mesh_wqe_out == ep256.mesh_rows + c::kMeshRowCacheBytes &&
+            ep256.used == ep256.mesh_wqe_out + c::kMeshWqeOutBytes);
     auto tight = c::send_ub_plan((deep_gemm::UBSizeBytes - c::kScratchBytes) / 4u, kMaxRanks);
     REQUIRE(tight.ok && tight.stages == 2u && !tight.peers && !tight.simt);
     RunConfig single{};
@@ -2883,8 +2895,159 @@ static void test_stage15b_sentinel_reduce() {
     }
 }
 
+static void test_stage16d_fullmesh7x1() {
+    // 1. Verify 1:1 bijection between workers [8..14] and the 7 intra-node peers
+    //    matching Dispatch's Split32 formula across all 64 ranks.
+    for (uint32_t self = 0u; self < 64u; ++self) {
+        REQUIRE(c::fullmesh_owner_for_peer(self, self) == kNone);
+        bool seen_worker[16]{};
+        bool seen_peer[8]{};
+        for (uint32_t lane = 0u; lane < 7u; ++lane) {
+            const uint32_t w = 8u + lane;
+            const uint32_t fm_peer = (self & ~7u) | (((self & 7u) + 1u + lane) & 7u);
+            REQUIRE(fm_peer != self && (fm_peer >> 3u) == (self >> 3u));
+            const uint32_t owner = c::fullmesh_owner_for_peer(self, fm_peer);
+            REQUIRE(owner == w);
+            REQUIRE(!seen_worker[w] && !seen_peer[fm_peer & 7u]);
+            seen_worker[w] = true;
+            seen_peer[fm_peer & 7u] = true;
+        }
+    }
+
+    // 2. Verify SendUBPlan reserves mesh_rows + mesh_wqe_out within UB budget on H=5120, ranks=64.
+    const auto ub = c::send_ub_plan(5120u, 64u);
+    REQUIRE(ub.ok && ub.peers && ub.simt && ub.deferred_mte && ub.mesh_rows && ub.mesh_wqe_out);
+    REQUIRE(ub.mesh_rows % 64u == 0u && ub.mesh_wqe_out % 64u == 0u && ub.used <= deep_gemm::UBSizeBytes);
+
+    // 3. Verify validate() accepts valid 64P fused split32 + kFlagCombineFullmesh7x1
+    //    on self_rank = 5 (where fm_peer == 0 occurs on worker 10!), and rejects domain conflict.
+    const uint32_t world = 64u, self = 5u, senders = 16u;
+    ShapeConfig shape{};
+    shape.num_ranks = world; shape.rank = self;
+    shape.num_experts = 384u; shape.num_shared_experts = 1u; shape.num_topk = 6u;
+    shape.num_tokens = 1024u; shape.num_max_tokens_per_rank = 1024u;
+    shape.hidden = 5120u; shape.intermediate_hidden = 2304u; shape.num_block_slots = 76u;
+    const uint32_t flags = kFlagFusedDispatchCombine32 | kFlagCombineFullmesh7x1;
+    const auto sizes = c::private_sizes(shape, kFusedDispatchCombinePoolSize, flags);
+    const auto layout = compute_workspace_layout(shape, sizes);
+    REQUIRE(layout.ok);
+
+    RunConfig run{};
+    run.protocol_version = kProtocolVersion;
+    run.epoch = 1u;
+    run.flags = flags;
+    run.shape = shape;
+    run.regions = layout.regions;
+    run.workspace_base = 0x100000000ull;
+    run.workspace_bytes = layout.total_bytes;
+    run.input_x = 0x180000000ull;
+    run.input_x_sf = 0x190000000ull;
+    run.topk_idx = 0x1a0000000ull;
+    run.topk_weights = 0x1b0000000ull;
+    run.w4_l1 = 0x1c0000000ull;
+    run.wsf_l1 = 0x1c8000000ull;
+    run.w4_l2 = 0x1d0000000ull;
+    run.wsf_l2 = 0x1d8000000ull;
+    run.shared_w1 = 0x1e0000000ull;
+    run.shared_wsf1 = 0x1e8000000ull;
+    run.shared_w2 = 0x1f0000000ull;
+    run.shared_wsf2 = 0x1f8000000ull;
+    run.output_y = 0x200000000ull;
+    for (uint32_t i = 0u; i < kMaxAICores; ++i) {
+        run.pool_map.aic_pool[i] = static_cast<uint32_t>(PoolId::kG);
+        run.pool_map.aic_local_id[i] = i;
+    }
+    run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)] = kMaxAICores;
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        run.pool_map.aiv_pool[2u * i] = static_cast<uint32_t>(PoolId::kW);
+        run.pool_map.aiv_local_id[2u * i] = i;
+        run.pool_map.aiv_pool[2u * i + 1u] = static_cast<uint32_t>(PoolId::kS);
+        run.pool_map.aiv_local_id[2u * i + 1u] = i;
+    }
+    run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)] = 16u;
+    run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kS)] = 16u;
+    for (uint32_t i = 0u; i < 32u; ++i) {
+        run.pool_map.aiv_pool[32u + i] = static_cast<uint32_t>(PoolId::kD);
+        run.pool_map.aiv_local_id[32u + i] = i;
+    }
+    run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kD)] = 32u;
+    run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)] = 0u;
+
+    std::vector<CommChannelDesc> chans;
+    for (uint32_t peer = 0u; peer < world; ++peer) {
+        if (peer == self) continue;
+        const bool same_node = (peer >> 3u) == (self >> 3u);
+        const uint32_t fm_owner = same_node ? c::fullmesh_owner_for_peer(self, peer) : kNone;
+        for (uint32_t entry = 0u; entry <= senders; ++entry) {
+            const bool is_abort = (entry == senders);
+            const bool use_mesh = !is_abort && same_node && (entry == fm_owner);
+            CommChannelDesc cd{};
+            cd.owner_pool = static_cast<uint32_t>(PoolId::kC);
+            cd.backend = static_cast<uint32_t>(CommBackend::kTileXrUrma);
+            cd.direction = static_cast<uint32_t>(is_abort ? CommDirection::kAbortControl
+                                                          : CommDirection::kCombineReturn);
+            cd.owner_worker_id = is_abort ? 0u : entry;
+            cd.peer_rank = peer;
+            cd.device_id = self & 7u;
+            cd.domain_id = use_mesh ? 1000u : 0u;
+            cd.physical_sq_id = is_abort ? 16u : (use_mesh ? (100u + (peer & 7u)) : entry);
+            cd.physical_cq_id = cd.physical_sq_id;
+            cd.queue_depth = 4096u;
+            cd.channel_handle = 0xdeadbeef0000ull + entry * 64u + peer;
+            cd.explicit_payload_base = 1u;
+            cd.local_reg_base = run.workspace_base;
+            cd.local_reg_bytes = run.workspace_bytes;
+            cd.local_src_offset = 0u;
+            cd.local_src_bytes = run.workspace_bytes;
+            cd.remote_reg_base = 0x400000000ull + uint64_t{peer} * 0x40000000ull;
+            cd.remote_reg_bytes = run.workspace_bytes;
+            cd.remote_active_offset = run.regions.return_buf.offset;
+            cd.remote_active_bytes = run.regions.return_buf.bytes;
+            const auto& ctrl_reg = is_abort ? run.regions.peer_abort : run.regions.c_return_ctrl;
+            cd.remote_ctrl_offset = ctrl_reg.offset;
+            cd.remote_ctrl_bytes = ctrl_reg.bytes;
+            chans.push_back(cd);
+        }
+    }
+    run.comm_channels_ptr = reinterpret_cast<uintptr_t>(chans.data());
+    run.num_comm_channels = static_cast<uint32_t>(chans.size());
+    c::validate(run);
+
+    // Corrupt a FullMesh channel's domain_id to collide with CLOS -> must be rejected!
+    bool rejected = false;
+    for (auto& cd : chans) {
+        if (cd.domain_id == 1000u) { cd.domain_id = 0u; break; }
+    }
+    try { c::validate(run); } catch (const std::invalid_argument&) { rejected = true; }
+    REQUIRE(rejected);
+
+    // 4. Exhaustive row ownership check across 16 Send workers for a 128-row routed block:
+    //    every row (self, intra-node, cross-node) must be claimed by EXACTLY 1 worker.
+    uint32_t row_claims[kBlockM]{};
+    uint32_t row_src[kBlockM]{};
+    for (uint32_t m = 0u; m < kBlockM; ++m) row_src[m] = m % world;
+    for (uint32_t w = 0u; w < senders; ++w) {
+        const auto seg = c::partition(kBlockM, 7u, w, senders);
+        // Path A: worker w's partition handles self + cross-node rows, skips intra-node peers.
+        for (uint32_t m = seg.begin; m < seg.end; ++m) {
+            const uint32_t sr = row_src[m];
+            const bool intra_peer = (sr != self) && ((sr >> 3u) == (self >> 3u));
+            if (!intra_peer) ++row_claims[m];
+        }
+        // Path B: FullMesh owners (w in 8..14) scan [0, kBlockM) for their single fm_peer.
+        if (w >= 8u && w <= 14u) {
+            const uint32_t fm_peer = (self & ~7u) | (((self & 7u) + 1u + (w - 8u)) & 7u);
+            for (uint32_t m = 0u; m < kBlockM; ++m) {
+                if (row_src[m] == fm_peer) ++row_claims[m];
+            }
+        }
+    }
+    for (uint32_t m = 0u; m < kBlockM; ++m) REQUIRE(row_claims[m] == 1u);
+}
+
 int main() {
     test_partition_and_capacity(); std::puts("PASS partition and UB capacity");
+    test_stage16d_fullmesh7x1(); std::puts("PASS Stage 16D FullMesh 7x1 bijection, UB plan, validation and row ownership");
     test_simt_batch_send(); std::puts("PASS SIMT batch send, URMA-first overlap, backpressure and bad-route fallback");
     test_stage14_32aiv_and_aggregation(); std::puts("PASS Stage 14 32-AIV (8+24), R0 AllRankReady, S0 PeerAbort and late Reduce helpers");
     test_stage15b_sentinel_reduce(); std::puts("PASS Stage 15B dual-bank 512B-start 2B in-place sentinel streaming Reduce");

@@ -21,12 +21,14 @@ enum class StopSite { step, segment, ack, free_slot, notify, reduce, finish };
 
 struct CombinePushState {
     uint32_t block, next, end, kind;
-    uint64_t completion;
+    uint32_t seg_begin, seg_end;
+    uint64_t completion, mesh_completion;
     bool active;
 };
 
 struct PendingCompletion {
     uint64_t goal;
+    uint64_t mesh_goal;
     uint32_t block;
 };
 inline constexpr uint32_t kLocalStopInterval = 16u;
@@ -269,11 +271,11 @@ struct Engine {
     }
 
     __aicore__ bool retire(bool step_stop_clean = false) {
-        if (!pending_count || !io.completed(pending[head].goal)) return true;
+        if (!pending_count || !io.completed(pending[head].goal, pending[head].mesh_goal)) return true;
         if (step_stop_clean ? io.local_stopped() : worker_stopped(StopSite::ack)) return false;
         rows_since_stop = 0;
         io.release_barrier();
-        while (pending_count && io.completed(pending[head].goal)) {
+        while (pending_count && io.completed(pending[head].goal, pending[head].mesh_goal)) {
             write_ack_relaxed(pending[head].block);
             head = (head + 1u) % kPendingBlocks;
             --pending_count;
@@ -355,7 +357,10 @@ struct Engine {
             return;
         }
         const auto segment = partition(block.valid, block.b, id, g.send);
-        push = {block.b, segment.begin, segment.end, block.kind, 0u, true};
+        const bool fm_routed = io.has_fullmesh() && block.kind == 0u;
+        const uint32_t eff_begin = fm_routed ? 0u : segment.begin;
+        const uint32_t eff_end = fm_routed ? block.valid : segment.end;
+        push = {block.b, eff_begin, eff_end, block.kind, segment.begin, segment.end, 0u, 0u, true};
     }
 
     __aicore__ bool needs_window_drain() const {
@@ -426,9 +431,13 @@ struct Engine {
                 return 0;
             }
             const auto segment = partition(block.valid, block.b, id, g.send);
-            const uint32_t stride = ((segment.end - segment.begin) * sizeof(RowDesc) + 31u) & ~31u;
-            if (count && ub_used + stride > kRowCacheBytes) break;
-            out[count++] = {block.b, s, segment.begin, segment.end, block.kind, ub_used};
+            const bool fm = io.has_fullmesh();
+            const uint32_t stride = fm
+                ? static_cast<uint32_t>(kRowSlotBytes)
+                : (((segment.end - segment.begin) * sizeof(RowDesc) + 31u) & ~31u);
+            if (!fm && count && ub_used + stride > kRowCacheBytes) break;
+            out[count++] = {block.b, s, segment.begin, segment.end, block.kind,
+                            fm ? 0u : ub_used, block.valid, fm ? ub_used : 0u};
             ub_used += stride;
         }
         return count;
@@ -493,9 +502,13 @@ struct Engine {
                 return 0;
             }
             const auto segment = partition(block.valid, block.b, id, g.send);
-            const uint32_t stride = ((segment.end - segment.begin) * sizeof(RowDesc) + 31u) & ~31u;
-            if (count && ub_used + stride > kRowCacheBytes) break;
-            out[count++] = {block.b, s, segment.begin, segment.end, block.kind, ub_used};
+            const bool fm = io.has_fullmesh();
+            const uint32_t stride = fm
+                ? static_cast<uint32_t>(kRowSlotBytes)
+                : (((segment.end - segment.begin) * sizeof(RowDesc) + 31u) & ~31u);
+            if (!fm && count && ub_used + stride > kRowCacheBytes) break;
+            out[count++] = {block.b, s, segment.begin, segment.end, block.kind,
+                            fm ? 0u : ub_used, block.valid, fm ? ub_used : 0u};
             ub_used += stride;
         }
         return count;
@@ -536,11 +549,13 @@ struct Engine {
                      max_tokens, row.token);
                 break;
             }
-            uint64_t completion = 0;
-            if (io.send(s, task.next, row, shared, completion)) {
+            uint64_t completion = 0u, mesh_completion = 0u;
+            if (io.send(s, task.next, row, shared, completion, &mesh_completion,
+                        task.seg_begin, task.seg_end)) {
                 ++task.next;
                 ++rows_since_stop;
                 if (completion > task.completion) task.completion = completion;
+                if (mesh_completion > task.mesh_completion) task.mesh_completion = mesh_completion;
                 // Ramp-up: ring the initial URMA doorbell as soon as kFirstWqeBatch
                 // WQEs are staged without adding a second pass over the block.
                 if (!first_data_flushed && io.staged_data() >= kFirstWqeBatch) {
@@ -555,10 +570,10 @@ struct Engine {
 
         const uint32_t b = task.block;
         // Queue even MTE-only owners while a window holds live stages.
-        if (io.mte_idle() && io.completed(task.completion)) {
+        if (io.mte_idle() && io.completed(task.completion, task.mesh_completion)) {
             if (!acknowledge(b)) return false;
         } else {
-            pending[(head + pending_count) % kPendingBlocks] = {task.completion, b};
+            pending[(head + pending_count) % kPendingBlocks] = {task.completion, task.mesh_completion, b};
             ++pending_count;
         }
         io.submitted_block(b != next_block, pending_count);
@@ -654,8 +669,9 @@ struct Engine {
                     io.prepare_rows_batch(batch, count);
                     if (io.supports_simt_batch() && !failed) {
                         uint64_t block_goals[kRowBatchBlocks]{};
+                        uint64_t mesh_goals[kRowBatchBlocks]{};
                         io.begin_slot();
-                        const bool batched = io.send_prepared_batch(batch, count, block_goals, !window);
+                        const bool batched = io.send_prepared_batch(batch, count, block_goals, !window, mesh_goals);
                         io.end_slot();
                         if (batched) {
                             if (io.transport_error()) {
@@ -668,12 +684,13 @@ struct Engine {
                                 const auto& item = batch[k];
                                 total_rows += item.end - item.begin;
                                 const uint64_t goal = block_goals[k];
-                                if (goal) first_data_flushed = true;
+                                const uint64_t mgoal = mesh_goals[k];
+                                if (goal || mgoal) first_data_flushed = true;
                                 const uint32_t b = item.block;
-                                if (io.mte_idle() && io.completed(goal)) {
+                                if (io.mte_idle() && io.completed(goal, mgoal)) {
                                     if (!acknowledge(b)) return interruption();
                                 } else {
-                                    pending[(head + pending_count) % kPendingBlocks] = {goal, b};
+                                    pending[(head + pending_count) % kPendingBlocks] = {goal, mgoal, b};
                                     ++pending_count;
                                 }
                                 io.submitted_block(b != next_block, pending_count);
@@ -698,8 +715,15 @@ struct Engine {
                     for (uint32_t k = 0; k < count; ++k) {
                         const auto& item = batch[k];
                         io.begin_slot();
-                        push = {item.block, item.begin, item.end, item.kind, 0u, true};
-                        if (item.begin < item.end) io.select_rows(item.slot, item.begin, item.end, item.ub_offset);
+                        const bool fm_routed = io.has_fullmesh() && item.kind == 0u;
+                        const uint32_t eff_begin = fm_routed ? 0u : item.begin;
+                        const uint32_t eff_end = fm_routed ? item.full_valid : item.end;
+                        push = {item.block, eff_begin, eff_end, item.kind,
+                                item.begin, item.end, 0u, 0u, true};
+                        if (eff_begin < eff_end) {
+                            io.select_rows(item.slot, eff_begin, eff_end,
+                                           io.has_fullmesh() ? item.mesh_ub_offset : item.ub_offset);
+                        }
                         const bool proceed = transfer(true);
                         io.end_slot();
                         if (failed || !proceed) return interruption();

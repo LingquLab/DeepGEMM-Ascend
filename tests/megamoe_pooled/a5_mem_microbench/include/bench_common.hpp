@@ -51,6 +51,19 @@ enum class StoreMode : uint32_t {
     kNormalFirstVictim = 3u,   // Write-Back L2, evict first
 };
 
+// Physical AIV placement mode across the 32 Mix Blocks (each Block = 1 AIC + 2 AIV sharing BIU):
+//   0 = kPacked:     logical [0..31] = core 0..15 (AIV0+AIV1 paired); [32..63] = core 16..31 (paired)
+//   1 = kSpreadSub0: logical [0..31] = core 0..31 AIV0 (1 AIV/Block, unshared!); [32..63] = core 0..31 AIV1
+//   2 = kRealFull5:  1:1 match with full5_distributed_host.cpp:364-378:
+//                    logical [0..31]  = core 16..31 (Pool D)
+//                    logical [32..47] = core  0..15 AIV0 (Pool W, 1 per Block -> ~1.97 TB/s!)
+//                    logical [48..63] = core  0..15 AIV1 (Pool S / Combine)
+enum class PlacementMode : uint32_t {
+    kPacked = 0u,
+    kSpreadSub0 = 1u,
+    kRealFull5 = 2u,
+};
+
 // Composite stress bitmask for Step 4d (simulating Full5 W + G + C/NIC + Poll + Fragmentation)
 inline constexpr uint32_t kCompBitPoolW   = 1u << 0;  // 16 AIVs running Pool W W1[1] (HBM read + L2 write)
 inline constexpr uint32_t kCompBitPoolG   = 1u << 1;  // 32 AICs running SharedGMM1 (~4 TB/s L2 read)
@@ -154,7 +167,7 @@ struct alignas(64) BenchArgs {
     uint32_t delay_us;         // Step 4c: gap between AIV write and AIC read (0 or 25 us)
     uint64_t sweep_bytes;      // Step 0b / 0c: total write/readback volume in bytes (8..128 MiB)
     uint32_t flush_during_gap; // Step 4c: 1=run Probe D during gap; Step 3a: shared_poll_mask (0/3/15/63)
-    uint32_t pad0;
+    uint32_t placement_mode;   // PlacementMode (0=Packed, 1=SpreadSub0, 2=RealFull5)
 
     // Device GM buffer addresses (all >= 256 B aligned)
     uint64_t sync_ctrl_gm;     // BenchSyncCtrl*

@@ -200,6 +200,17 @@ inline constexpr uint32_t kSplit32CopyStages = (kSplit32CopyRows >= 16u) ? 2u : 
 #endif
 inline constexpr uint32_t kSplit32E0ClosFirst = static_cast<uint32_t>(DG_SPLIT32_E0_CLOS_FIRST);
 
+//   DG_SPLIT32_X1_STORE_MODE:
+//     MTE3 L2 cache mode for writing routed blocks into X1/SF1:
+//     0 = kWriteThroughShare  (mode 12: L2 + HBM write-through)
+//     1 = NORMAL_LAST_VICTIM  (pure Write-Back L2, high retention; default: -2.62 us Full5 / -0.91 us Dispatch)
+//     2 = NOTALLOC_CLEAN      (bypass L2 allocation, direct HBM write)
+//     3 = NORMAL_FIRST_VICTIM (pure Write-Back L2, low retention)
+#ifndef DG_SPLIT32_X1_STORE_MODE
+#define DG_SPLIT32_X1_STORE_MODE 1u
+#endif
+inline constexpr uint32_t kSplit32X1StoreModeId = static_cast<uint32_t>(DG_SPLIT32_X1_STORE_MODE);
+
 //   DG_SPLIT32_PACKED_INBOX:
 //     0 = fixed per-expert inbox [L, R, cap_per_exp] (legacy, ~992 MB @ EP64)
 //     1 = same-src cross-expert contiguous inbox [R, cap_per_src]; 15-bit base_row rides inside

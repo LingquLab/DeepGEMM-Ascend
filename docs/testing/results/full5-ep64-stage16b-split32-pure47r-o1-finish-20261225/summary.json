@@ -1,0 +1,109 @@
+{
+  "stage": "16B",
+  "date": "2026-12-25",
+  "topology": "EP64_8x8_cross_cabinet_4plus4",
+  "cann_version": "9.2.2",
+  "workload": {
+    "tokens": 1024,
+    "local_experts": 6,
+    "total_experts": 384,
+    "topk": 6,
+    "hidden": 5120,
+    "intermediate": 2304,
+    "split32": 1,
+    "gmm_opt": 737,
+    "cold_l2": 1,
+    "cores": "32G+16W+32D+16S+0C",
+    "qp_ports": "d_split=24:8, c_split=16:0"
+  },
+  "candidate": {
+    "label": "16B-47R",
+    "branch": "origin/combine-merge",
+    "commit": "82fcaff5b1dfa8cd883e41fceed59431cd41c0ea",
+    "features": [
+      "Keep borrowed 16W post-G_end (47R)",
+      "Revert 16A lazy CQE skip on S1..S15 (restore 15V tail_wait pre-claim + immediate data_done)",
+      "O(1) atomic PrivateLayout::reduce_done_count replacing 47 serial loads on S0",
+      "Early block_free write at all_data_done instead of post-reduce_done"
+    ]
+  },
+  "baseline": {
+    "label": "15V-31R (new dev)",
+    "branch": "origin/codex/megamoe-pooled-dev",
+    "commit": "17fe8c047099a22d40a38ff67ee8b393d829172c",
+    "merged_dev_commit": "a4ddef3"
+  },
+  "verdict": "GO_ALL_TIME_RECORDS_BOTH_MODES",
+  "shared_1": {
+    "F": 1,
+    "B": 76,
+    "verify": {
+      "candidate": "64/64 PASS x 2 epochs (global_max_rel=0.003891)",
+      "baseline": "64/64 PASS x 2 epochs (global_max_rel=0.003891)"
+    },
+    "cold_l2_20r": {
+      "candidate": {"slowest_p50_us": 792.47, "slowest_mean_us": 793.26, "slowest_min_us": 788.34, "slowest_p95_us": 802.17, "all_ranks_mean_us": 781.68},
+      "baseline": {"slowest_p50_us": 797.25, "slowest_mean_us": 796.97, "slowest_min_us": 793.46, "slowest_p95_us": 799.26, "all_ranks_mean_us": 785.70},
+      "delta_us": {"slowest_p50": -4.78, "slowest_mean": -3.71, "slowest_min": -5.12, "slowest_p95": 2.91, "all_ranks_mean": -4.02}
+    },
+    "profile_ep10": {
+      "candidate": {
+        "bench_slowest_p50_us": 792.94,
+        "bench_all_ranks_mean_us": 781.86,
+        "ep10_c_end_us": {"min": 770.88, "p50": 781.82, "mean": 783.03, "p95": 793.16, "max": 800.79, "skew": 29.91, "slowest_rank": 35, "fastest_rank": 24},
+        "ep10_g_end_us": {"min": 706.22, "p50": 717.33, "mean": 717.43, "p95": 727.00, "max": 736.94},
+        "ep10_c_minus_g_us": {"min": 54.64, "p50": 65.60, "mean": 65.60, "p95": 71.11, "max": 73.80},
+        "ep10_rd_minus_dd_us": {"min": 22.38, "p50": 29.80, "mean": 29.96, "p95": 34.97, "max": 39.99},
+        "ep10_c_end_minus_rd_us": {"min": 3.78, "p50": 4.10, "mean": 4.12, "p95": 4.57, "max": 4.82},
+        "combine_internal_rd_to_cend_us": {"slowest": 1.7, "fastest": 1.6},
+        "trace_rank0": {"S_fr_minus_dd_us": [5.0, 10.1, 12.6], "S_toks_sum": 156, "R_toks_sum": 508, "W_toks_sum": 360, "W_ut_p50": 1.042, "end_align_srw": [776.6, 780.2, 783.3]},
+        "trace_slowest_rank35": {"S_fr_minus_dd_us": [6.8, 13.0, 17.1], "S_toks_sum": 192, "R_toks_sum": 400, "W_toks_sum": 432, "W_ut_p50": 1.364, "end_align_srw": [796.9, 791.2, 791.0], "gmm_n_ov": 0}
+      },
+      "baseline": {
+        "ep10_c_end_us": {"min": 776.10, "p50": 785.99, "mean": 785.76, "p95": 791.67, "max": 805.80, "skew": 29.70, "slowest_rank": 39, "fastest_rank": 12},
+        "ep10_g_end_us": {"min": 701.57, "p50": 711.82, "mean": 712.12, "p95": 719.32, "max": 731.21},
+        "ep10_c_minus_g_us": {"min": 64.73, "p50": 74.29, "mean": 73.64, "p95": 77.94, "max": 78.57},
+        "ep10_rd_minus_dd_us": {"min": 32.12, "p50": 38.63, "mean": 38.51, "p95": 41.73, "max": 42.98},
+        "ep10_c_end_minus_rd_us": {"min": 5.10, "p50": 5.94, "mean": 5.96, "p95": 6.98, "max": 7.28},
+        "combine_internal_rd_to_cend_us": {"slowest": 3.2, "fastest": 3.2}
+      }
+    }
+  },
+  "shared_0": {
+    "F": 0,
+    "B": 68,
+    "verify": {
+      "candidate": "64/64 PASS x 2 epochs (global_max_rel=0.003891)",
+      "baseline": "64/64 PASS x 2 epochs (global_max_rel=0.003891)"
+    },
+    "cold_l2_20r": {
+      "candidate": {"slowest_p50_us": 738.47, "slowest_mean_us": 737.74, "slowest_min_us": 732.26, "slowest_p95_us": 747.71, "all_ranks_mean_us": 720.40},
+      "baseline": {"slowest_p50_us": 739.67, "slowest_mean_us": 739.24, "slowest_min_us": 733.64, "slowest_p95_us": 747.17, "all_ranks_mean_us": 726.85},
+      "delta_us": {"slowest_p50": -1.20, "slowest_mean": -1.50, "slowest_min": -1.38, "slowest_p95": 0.54, "all_ranks_mean": -6.45}
+    },
+    "profile_ep10": {
+      "candidate": {
+        "ep10_c_end_us": {"min": 717.41, "p50": 726.16, "mean": 727.15, "p95": 734.78, "max": 739.88, "skew": 22.47, "slowest_rank": 19, "fastest_rank": 13},
+        "ep10_g_end_us": {"min": 653.16, "p50": 666.88, "mean": 667.54, "p95": 678.38, "max": 682.82},
+        "ep10_c_minus_g_us": {"min": 51.99, "p50": 59.36, "mean": 59.60, "p95": 63.75, "max": 69.90},
+        "ep10_rd_minus_dd_us": {"min": 9.10, "p50": 20.83, "mean": 20.31, "p95": 24.76, "max": 26.98},
+        "ep10_c_end_minus_rd_us": {"min": 3.66, "p50": 4.16, "mean": 4.21, "p95": 4.72, "max": 4.94},
+        "combine_internal_rd_to_cend_us": {"slowest": 1.8, "fastest": 1.7},
+        "trace_rank0": {"S_fr_minus_dd_us": [1.5, 1.7, 1.9], "S_toks_sum": 126, "R_toks_sum": 550, "W_toks_sum": 348, "W_ut_p50": 0.917, "end_align_srw": [716.9, 722.4, 729.7], "gmm2_pre_mean": 12.65, "gmm2_ov_mean": 11.50},
+        "trace_slowest_rank19": {"S_fr_minus_dd_us": [1.6, 1.8, 2.1], "S_toks_sum": 138, "R_toks_sum": 544, "W_toks_sum": 342, "W_ut_p50": 0.892, "end_align_srw": [722.1, 733.0, 735.7], "gmm2_pre_mean": 12.87, "gmm2_ov_mean": 11.63}
+      },
+      "baseline": {
+        "ep10_c_end_us": {"min": 723.80, "p50": 731.66, "mean": 731.80, "p95": 739.05, "max": 745.11, "skew": 21.31, "slowest_rank": 37, "fastest_rank": 48},
+        "ep10_g_end_us": {"min": 649.07, "p50": 663.99, "mean": 665.19, "p95": 679.41, "max": 695.55},
+        "ep10_c_minus_g_us": {"min": 48.58, "p50": 67.25, "mean": 66.61, "p95": 74.85, "max": 76.18},
+        "ep10_rd_minus_dd_us": {"min": 19.70, "p50": 26.02, "mean": 25.96, "p95": 29.63, "max": 31.48},
+        "ep10_c_end_minus_rd_us": {"min": 4.80, "p50": 5.95, "mean": 5.91, "p95": 6.90, "max": 7.26},
+        "combine_internal_rd_to_cend_us": {"slowest": 4.8, "fastest": 3.6}
+      }
+    }
+  },
+  "stage_16c_headroom": [
+    "shared=0: S1..S15 finish 12.8-13.6 us BEFORE W32..W47 (S 716.9/722.1 vs W 729.7/735.7) because W/R grab 24-48 token chunks and exhaust cursor before S gets a second chunk.",
+    "shared=1: W grabs 360-432 mid-queue tokens after G_end, pushing latest S worker (Rank 35 wid 6) onto final 12-token chunk awaiting slow remote senders (+5.7 us outlier: 796.9 vs 791.2/791.0)."
+  ]
+}

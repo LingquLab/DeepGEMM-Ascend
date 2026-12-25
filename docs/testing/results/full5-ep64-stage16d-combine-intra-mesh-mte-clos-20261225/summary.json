@@ -1,0 +1,76 @@
+{
+  "stage": "16D",
+  "date": "2026-12-25",
+  "topology": "EP64_8x8_cross_cabinet_4plus4",
+  "cann_version": "9.2.2",
+  "commit": "9766d632b85fb9578d1238f12b44602204bf5d51",
+  "verify_all_modes": "64/64 PASS x 2 epochs (global_max_rel=0.003891)",
+  "shared_0": {
+    "cold_l2_20r": {
+      "mte": {"slowest_p50_us": 739.39, "slowest_mean_us": 740.00, "slowest_min_us": 734.88, "slowest_p95_us": 749.64, "all_ranks_mean_us": 721.51},
+      "clos": {"slowest_p50_us": 740.24, "slowest_mean_us": 739.02, "slowest_min_us": 731.81, "slowest_p95_us": 749.97, "all_ranks_mean_us": 722.80},
+      "mesh": {"slowest_p50_us": 740.17, "slowest_mean_us": 740.58, "slowest_min_us": 733.00, "slowest_p95_us": 749.74, "all_ranks_mean_us": 722.17}
+    },
+    "profile_ep10": {
+      "mte": {
+        "c_end": {"min": 713.66, "p50": 725.88, "mean": 726.88, "p95": 738.75, "max": 742.17},
+        "g_end": {"p50": 665.75, "mean": 667.66},
+        "dd_minus_g": {"p50": 34.59, "mean": 34.64},
+        "c_minus_g": {"p50": 59.14, "mean": 59.22},
+        "rd_minus_dd": {"p50": 19.70, "mean": 19.78},
+        "c_end_minus_rd": {"p50": 4.75, "mean": 4.79}
+      },
+      "clos": {
+        "c_end": {"min": 719.63, "p50": 727.16, "mean": 727.62, "p95": 736.48, "max": 740.91},
+        "g_end": {"p50": 664.12, "mean": 664.99},
+        "dd_minus_g": {"p50": 41.93, "mean": 42.30},
+        "c_minus_g": {"p50": 62.09, "mean": 62.63},
+        "rd_minus_dd": {"p50": 14.95, "mean": 15.54},
+        "c_end_minus_rd": {"p50": 4.78, "mean": 4.79}
+      },
+      "mesh": {
+        "c_end": {"min": 715.46, "p50": 724.20, "mean": 725.17, "p95": 734.32, "max": 737.38},
+        "g_end": {"p50": 664.62, "mean": 665.89},
+        "dd_minus_g": {"p50": 35.97, "mean": 36.02},
+        "c_minus_g": {"p50": 59.35, "mean": 59.28},
+        "rd_minus_dd": {"p50": 18.18, "mean": 18.50},
+        "c_end_minus_rd": {"p50": 4.75, "mean": 4.76},
+        "send_audit": {"fm_rows": [432, 448], "clos_rows": [336, 352], "rank0_fm_minus_clos_p50": 0.5, "slowest_rank30_fm_minus_clos_p50": 7.0}
+      }
+    }
+  },
+  "shared_1": {
+    "cold_l2_20r": {
+      "mte": {"slowest_p50_us": 792.63, "slowest_mean_us": 792.83, "slowest_min_us": 789.68, "slowest_p95_us": 801.13, "all_ranks_mean_us": 782.30},
+      "clos": {"slowest_p50_us": 792.90, "slowest_mean_us": 792.31, "slowest_min_us": 787.85, "slowest_p95_us": 796.31, "all_ranks_mean_us": 781.41},
+      "mesh": {"slowest_p50_us": 794.18, "slowest_mean_us": 793.71, "slowest_min_us": 790.66, "slowest_p95_us": 799.83, "all_ranks_mean_us": 783.55}
+    },
+    "profile_ep10": {
+      "mte": {
+        "c_end": {"min": 773.53, "p50": 783.99, "mean": 783.62, "p95": 791.72, "max": 795.57},
+        "g_end": {"p50": 717.87, "mean": 717.11},
+        "dd_minus_g": {"p50": 32.35, "mean": 32.94},
+        "c_minus_g": {"p50": 66.53, "mean": 66.51},
+        "rd_minus_dd": {"p50": 29.66, "mean": 28.95},
+        "c_end_minus_rd": {"p50": 4.62, "mean": 4.62}
+      },
+      "clos": {
+        "c_end": {"min": 773.13, "p50": 782.62, "mean": 783.54, "p95": 794.00, "max": 796.64},
+        "g_end": {"p50": 716.86, "mean": 717.78},
+        "dd_minus_g": {"p50": 33.61, "mean": 33.60},
+        "c_minus_g": {"p50": 65.82, "mean": 65.76},
+        "rd_minus_dd": {"p50": 27.26, "mean": 27.52},
+        "c_end_minus_rd": {"p50": 4.57, "mean": 4.65}
+      },
+      "mesh": {
+        "c_end": {"min": 775.29, "p50": 783.92, "mean": 783.77, "p95": 792.49, "max": 798.67},
+        "g_end": {"p50": 716.97, "mean": 716.93},
+        "dd_minus_g": {"p50": 31.45, "mean": 32.20},
+        "c_minus_g": {"p50": 67.00, "mean": 66.84},
+        "rd_minus_dd": {"p50": 30.69, "mean": 30.06},
+        "c_end_minus_rd": {"p50": 4.62, "mean": 4.59},
+        "send_audit": {"fm_rows": [496, 512], "clos_rows": [400, 416], "rank0_fm_minus_clos_p50": 5.3, "slowest_rank28_fm_minus_clos_p50": -10.2}
+      }
+    }
+  }
+}

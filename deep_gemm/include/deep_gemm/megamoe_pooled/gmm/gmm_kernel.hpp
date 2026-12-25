@@ -400,11 +400,23 @@ public:
         const asc_load_l2_cache_mode x_l2_hint = asc_load_l2_cache_mode::NOTALLOC_KEEP;
         const asc_store_l2_cache_mode out_l2_hint = asc_store_l2_cache_mode::NOTALLOC_CLEAN;
 #else
+#if defined(DG_W_HBM_TEST) && DG_W_HBM_TEST
+        (void)is_last_reader;
+        const asc_load_l2_cache_mode w_l2_hint = asc_load_l2_cache_mode::NOTALLOC_KEEP;
+#else
         const asc_load_l2_cache_mode w_l2_hint =
             (cfg.gmm_dynamic_l2_evict != 0u && is_last_reader)
                 ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
                 : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+#endif
+#if defined(DG_ROUTED_X1_READ_HBM_TEST) && DG_ROUTED_X1_READ_HBM_TEST
+        const asc_load_l2_cache_mode x_l2_hint =
+            (!is_shared && is_linear1)
+                ? asc_load_l2_cache_mode::NOTALLOC_KEEP
+                : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+#else
         const asc_load_l2_cache_mode x_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+#endif
         const asc_store_l2_cache_mode out_l2_hint =
             (cfg.gmm_dynamic_l2_evict != 0u && is_linear1)
                 ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM

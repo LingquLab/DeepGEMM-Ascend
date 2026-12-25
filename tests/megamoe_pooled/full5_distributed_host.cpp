@@ -1107,8 +1107,8 @@ std::vector<p::CommChannelDesc> build_unified_channels(
     uint64_t mesh_info_addr = 0u;
     TileXR::UDMAInfo mesh_info{};
     bool intra_node_urma = false;
-    const bool want_intra_urma = !o.force_urma && o.local_ranks > 1u &&
-        (fused || o.intra_node == "urma" || (o.intra_node == "auto" && o.tokens >= 256u));
+    const bool want_intra_urma = o.local_ranks > 1u &&
+        (fused || (!o.force_urma && (o.intra_node == "urma" || (o.intra_node == "auto" && o.tokens >= 256u))));
     if (want_intra_urma) {
         struct MeshView {
             uint32_t version, slots, connected, local, mask, ready;

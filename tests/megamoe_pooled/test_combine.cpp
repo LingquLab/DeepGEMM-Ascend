@@ -122,6 +122,7 @@ struct IO {
         return load(run.regions.c_private_progress, i);
     }
     void release_barrier() const {}
+    void store_relaxed(const RegionEntry& r, uint64_t i, uint32_t value) { store(r, i, value); }
     void private_store_relaxed(uint64_t i, uint32_t value) { private_store(i, value); }
     void private_store(uint64_t i, uint32_t value) {
         REQUIRE(mte.idle());
@@ -250,6 +251,31 @@ struct IO {
     bool uses_urma_first() const { return urma_first; }
     bool uses_aggregated_ready() const { return aggregate_ready; }
     bool uses_aggregated_stop() const { return aggregate_stop; }
+    bool enable_sentinel = false;
+    uint32_t sentinel_coarse_probes = 0, sentinel_tries = 0, sentinel_stage_idx = 0, sentinel_misses = 0, sentinel_resets = 0, sentinel_pre_arrival_backoffs = 0;
+    struct PendingSentinel {
+        uint32_t token = kNone;
+        uint32_t count = 0;
+        uint32_t ids[6]{};
+        bool hit = false;
+        bool active = false;
+    };
+    PendingSentinel sentinel_slots[2]{};
+    uint32_t sentinel_slot_idx = 0;
+    bool uses_sentinel_reduce() const {
+        return enable_sentinel &&
+            run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)] > 1u &&
+            run.shape.num_ranks > 1u && run.shape.num_topk <= 6u &&
+            !run.output_is_fp32 && !run.enable_rms_norm &&
+            c::ub_plan(run.shape, false, false).q == run.shape.hidden;
+    }
+    bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count, uint8_t& probed);
+    uint32_t reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t count);
+    bool reduce_sentinel_commit(uint32_t t, uint32_t out);
+    void reset_inactive_bank(uint32_t reduce_id, uint32_t num_reducers);
+    void sentinel_backoff() {}
+    void sentinel_pre_arrival_backoff() { ++sentinel_pre_arrival_backoffs; }
+    void sentinel_startup_backoff() {}
     bool is_mte_peer(uint32_t peer) const;
     void flush_ready() { ++ready_flushes; }
     uint32_t transport_error() const { return fault; }
@@ -282,8 +308,32 @@ struct IO {
     uint32_t mask_reads = 0, map_reads = 0, meta_batches = 0, meta_begin = 0, meta_count = 0;
     bool meta_active = false;
     c::TokenPlan cache[c::kPlanCapacity]{};
+    c::SentinelItem sentinel_items[c::kSentinelPendingWindow]{};
     uint32_t plan_fences = 0;
+    uint32_t private_atomic_add(uint64_t index, uint32_t delta) {
+        auto* ptr = signal_ptr(run.workspace_base, run.regions.c_private_progress, index);
+        const uint32_t prev = *ptr;
+        *ptr = prev + delta;
+        return prev;
+    }
+    void prepare_sentinel_meta(uint32_t begin, uint32_t count) { prepare_token_meta(begin, count); }
+    uint32_t sentinel_expect_cached(uint32_t i) { return expect_cached(i); }
+    uint32_t sentinel_mapping_cached(uint32_t i, uint32_t p) { return mapping_cached(i, p); }
+    bool probe_sentinel_mask(uint64_t pending_mask, uint64_t& ready_mask) {
+        ready_mask = 0u;
+        uint64_t m = pending_mask;
+        while (m) {
+            uint32_t idx = 0u;
+            while (((m >> idx) & 1ull) == 0ull) ++idx;
+            m &= ~(uint64_t{1} << idx);
+            auto& item = sentinel_items[idx];
+            if (probe_token_coarse(item.token, item.ids, item.count, item.probed))
+                ready_mask |= uint64_t{1} << idx;
+        }
+        return true;
+    }
     c::TokenPlan* plan_cache() { return cache; }
+    c::SentinelItem* sentinel_cache() { return sentinel_items; }
     void fence_plans() { REQUIRE(!plan_fences); ++plan_fences; }
     void prepare_token_meta(uint32_t begin, uint32_t count) {
         REQUIRE(!meta_active && count && begin + count <= run.shape.num_tokens);
@@ -316,14 +366,19 @@ struct IO {
     void prefetch(uint32_t stage, uint32_t token, const uint32_t* ids, uint32_t count) {
         REQUIRE(prefetched[stage] == kNone && stage == prefetches % 2u);
         REQUIRE(load(run.regions.route_ready) == run.epoch);
-        for (uint32_t k = 0; k < run.shape.num_ranks; ++k)
-            REQUIRE(load(run.regions.c_return_ctrl, k) == run.epoch);
+        if (uses_sentinel_reduce()) {
+            REQUIRE(load(run.regions.g_end) == run.epoch ||
+                    (DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND && load(run.regions.w_end) == run.epoch));
+        } else {
+            for (uint32_t k = 0; k < run.shape.num_ranks; ++k)
+                REQUIRE(load(run.regions.c_return_ctrl, k) == run.epoch);
+        }
         prefetched[stage] = token;
         saved_ids[stage].assign(ids, ids + count);
         ++prefetches;
         max_prefetched = std::max(max_prefetched, prefetches - outputs);
     }
-    void finish_reduce() { prefetched[0] = prefetched[1] = kNone; }
+    void finish_reduce() { prefetched[0] = prefetched[1] = kNone; sentinel_stage_idx = 0; }
 };
 
 struct Rank {
@@ -352,6 +407,9 @@ struct Rank {
         c::initialize_host_workspace(run, reinterpret_cast<void*>(run.workspace_base));
         std::memset(region_ptr<uint8_t>(run.workspace_base, run.regions.return_buf), 0xff,
                     static_cast<size_t>(run.regions.return_buf.bytes));
+        if (run.regions.shared_out.bytes)
+            std::memset(region_ptr<uint8_t>(run.workspace_base, run.regions.shared_out), 0xff,
+                        static_cast<size_t>(run.regions.shared_out.bytes));
         std::memset(region_ptr<uint8_t>(run.workspace_base, run.regions.return_map), 0xff,
                     static_cast<size_t>(run.regions.return_map.bytes));
     }
@@ -369,7 +427,7 @@ struct World {
     std::vector<std::unique_ptr<Rank>> ranks;
     std::deque<Packet> packets;
     uint32_t tick = 0, workers, topk, hold_ready = kNone, hold_gdone = kNone;
-    bool route_late = false, fail_network = false, hold_dend = false, hold_route = false, peer_mte = false;
+    bool route_late = false, fail_network = false, hold_dend = false, hold_gend = false, hold_route = false, peer_mte = false;
     World(uint32_t size, uint32_t tokens, uint32_t p, uint32_t shared, uint32_t slots,
           uint32_t n, bool fp32 = false, bool rms = false, uint32_t hidden = 1024) : workers(n), topk(p) {
         for (uint32_t r = 0; r < size; ++r) {
@@ -451,6 +509,14 @@ struct World {
             if (!hold_dend && r.published == r.blocks.size()) {
                 *signal_ptr(run.workspace_base, run.regions.nblocks) = static_cast<uint32_t>(r.blocks.size());
                 *signal_ptr(run.workspace_base, run.regions.d_end) = run.epoch;
+                if (!hold_gend && run.shape.rank != hold_gdone) {
+                    bool all_gdone = true;
+                    for (uint32_t s = 0; s < run.shape.num_block_slots && s < r.blocks.size(); ++s) {
+                        const uint32_t exp_g = 1u + (static_cast<uint32_t>(r.blocks.size()) - 1u - s) / run.shape.num_block_slots;
+                        if (*signal_ptr(run.workspace_base, run.regions.g_done, s) != exp_g) { all_gdone = false; break; }
+                    }
+                    if (all_gdone) *signal_ptr(run.workspace_base, run.regions.g_end) = run.epoch;
+                }
             }
             if (!hold_route && (!route_late || tick > 80u))
                 *signal_ptr(run.workspace_base, run.regions.route_ready) = run.epoch;
@@ -490,8 +556,14 @@ struct World {
                 REQUIRE(*signal_ptr(run.workspace_base, run.regions.block_free, s) ==
                     (s < n ? 1u + (n - 1u - s) / run.shape.num_block_slots : 0u));
             }
-            for (uint32_t k = 0; k < ranks.size(); ++k)
-                REQUIRE(*signal_ptr(run.workspace_base, run.regions.c_return_ctrl, k) == run.epoch);
+            const bool sentinel_mode = !r->adapters.empty() && r->adapters[0]->uses_sentinel_reduce();
+            if (!sentinel_mode) {
+                for (uint32_t k = 0; k < ranks.size(); ++k)
+                    REQUIRE(*signal_ptr(run.workspace_base, run.regions.c_return_ctrl, k) == run.epoch);
+            }
+            const auto* ret_bank = reinterpret_cast<const uint16_t*>(
+                run.workspace_base + run.regions.return_buf.offset + return_bank_offset(run.shape, run.epoch));
+            const uint64_t row_stride = return_row_stride_elems(run.shape.hidden);
             for (uint32_t t = 0; t < run.shape.num_tokens; ++t) {
                 std::vector<float> values(run.shape.hidden);
                 long double squares = 0;
@@ -500,7 +572,7 @@ struct World {
                     float sum = 0;
                     for (uint32_t k = 0; k < topk; ++k) if (mask & (uint32_t{1} << k)) {
                         const uint32_t u = region_ptr<uint32_t>(run.workspace_base, run.regions.return_map)[uint64_t{t} * topk + k];
-                        const uint16_t actual = region_ptr<uint16_t>(run.workspace_base, run.regions.return_buf)[uint64_t{u} * run.shape.hidden + h];
+                        const uint16_t actual = ret_bank[uint64_t{u} * row_stride + h];
                         REQUIRE(actual == narrow(sample(run.shape.rank, t, k, h)));
                         sum += sample(run.shape.rank, t, k, h);
                     }
@@ -566,8 +638,11 @@ bool IO::send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t&
     if (send_attempts++ == backpressure_at) return false;
     const auto* source = region_ptr<uint8_t>(run.workspace_base, run.regions.z, z_tile_byte_offset(s, m, 0, run.shape.hidden));
     auto& dst = world.ranks[row.src_rank]->run;
+    const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
+    const uint64_t bank_off = shared ? shared_out_bank_offset(dst.shape, run.epoch)
+                                     : return_bank_offset(dst.shape, run.epoch);
     auto* target = region_ptr<uint8_t>(dst.workspace_base, shared ? dst.regions.shared_out : dst.regions.return_buf,
-        uint64_t{shared ? row.token : row.return_id} * run.shape.hidden * 2u);
+        bank_off + uint64_t{shared ? row.token : row.return_id} * row_stride);
     const bool mapped_mte = world.peer_mte && row.src_rank == (run.shape.rank + 1u) % run.shape.num_ranks;
     if (row.src_rank == run.shape.rank || mapped_mte) {
         if (run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)] > 1u)
@@ -625,8 +700,11 @@ bool IO::send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
                     (row.topk_pos >= shape.num_topk || row.return_id >= max_return_id));
             if (bad_route) { ++simt_fallbacks; return false; }
             const uint64_t z_off = z_tile_byte_offset(item.slot, m, 0, shape.hidden);
-            const uint64_t off = uint64_t{shared ? row.token : row.return_id} * row_bytes;
             auto& dst = world.ranks[row.src_rank]->run;
+            const uint64_t row_stride = return_row_stride_bytes(shape.hidden);
+            const uint64_t bank_off = shared ? shared_out_bank_offset(dst.shape, run.epoch)
+                                             : return_bank_offset(dst.shape, run.epoch);
+            const uint64_t off = bank_off + uint64_t{shared ? row.token : row.return_id} * row_stride;
             const auto& dst_region = shared ? dst.regions.shared_out : dst.regions.return_buf;
             if (!c::contains(run.regions.z.bytes, z_off, row_bytes) ||
                 !c::contains(dst_region.bytes, off, row_bytes)) {
@@ -694,6 +772,132 @@ bool IO::notify(uint32_t peer, bool abort) {
     ++notifications;
     return true;
 }
+bool IO::probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count, uint8_t& probed) {
+    ++sentinel_coarse_probes;
+    const uint64_t row_bytes = uint64_t{run.shape.hidden} * 2u;
+    const uint64_t tail_off = row_bytes - 2u;
+    const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
+    if (run.shape.num_shared_experts) {
+        if (probed == 0u) {
+            const uint64_t sh_base = run.workspace_base + run.regions.shared_out.offset +
+                shared_out_bank_offset(run.shape, run.epoch) + tail_off;
+            const uint16_t val = *reinterpret_cast<const uint16_t*>(sh_base + uint64_t{t} * row_stride);
+            if (val == kCombineSentinelBF16) return false;
+            ++probed;
+        }
+        if (probed <= count) {
+            const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
+                return_bank_offset(run.shape, run.epoch) + tail_off;
+            while (probed <= count) {
+                const uint16_t val = *reinterpret_cast<const uint16_t*>(ret_base + uint64_t{ids[probed - 1u]} * row_stride);
+                if (val == kCombineSentinelBF16) return false;
+                ++probed;
+            }
+        }
+        return true;
+    }
+    if (probed < count) {
+        const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
+            return_bank_offset(run.shape, run.epoch) + tail_off;
+        while (probed < count) {
+            const uint16_t val = *reinterpret_cast<const uint16_t*>(ret_base + uint64_t{ids[probed]} * row_stride);
+            if (val == kCombineSentinelBF16) return false;
+            ++probed;
+        }
+    }
+    return true;
+}
+uint32_t IO::reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t count) {
+    ++sentinel_tries;
+    const uint32_t out = sentinel_slot_idx++ & 1u;
+    REQUIRE(!sentinel_slots[out].active);
+    if (prefetches) {
+        const uint32_t stage = sentinel_stage_idx++ & 1u;
+        REQUIRE(prefetched[stage] == t && saved_ids[stage] == std::vector<uint32_t>(ids, ids + count));
+        prefetched[stage] = kNone;
+    }
+    bool hit = true;
+    const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
+    const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
+        return_bank_offset(run.shape, run.epoch);
+    // Check the second 256B vector ([256..511]) of every 512B chunk (matching vf_combine_reduce_sentinel_512b_tail).
+    for (uint32_t k = 0u; k < count && hit; ++k) {
+        const auto* row_ptr = reinterpret_cast<const uint16_t*>(ret_base + uint64_t{ids[k]} * row_stride);
+        for (uint32_t h = 0u; h < run.shape.hidden && hit; h += 256u) {
+            const uint32_t check_begin = (h + 256u <= run.shape.hidden) ? (h + 128u) : h;
+            const uint32_t check_end = std::min(h + 256u, run.shape.hidden);
+            for (uint32_t j = check_begin; j < check_end; ++j) {
+                if (row_ptr[j] == kCombineSentinelBF16) { hit = false; break; }
+            }
+        }
+    }
+    if (run.shape.num_shared_experts && hit) {
+        const auto* sh_ptr = reinterpret_cast<const uint16_t*>(
+            run.workspace_base + run.regions.shared_out.offset +
+            shared_out_bank_offset(run.shape, run.epoch) + uint64_t{t} * row_stride);
+        for (uint32_t h = 0u; h < run.shape.hidden && hit; h += 256u) {
+            const uint32_t check_begin = (h + 256u <= run.shape.hidden) ? (h + 128u) : h;
+            const uint32_t check_end = std::min(h + 256u, run.shape.hidden);
+            for (uint32_t j = check_begin; j < check_end; ++j) {
+                if (sh_ptr[j] == kCombineSentinelBF16) { hit = false; break; }
+            }
+        }
+    }
+    auto& slot = sentinel_slots[out];
+    slot.token = t;
+    slot.count = count;
+    for (uint32_t k = 0u; k < count; ++k) slot.ids[k] = ids[k];
+    slot.hit = hit;
+    slot.active = true;
+    return out;
+}
+bool IO::reduce_sentinel_commit(uint32_t t, uint32_t out) {
+    REQUIRE(out < 2u && sentinel_slots[out].active && sentinel_slots[out].token == t);
+    auto slot = sentinel_slots[out];
+    sentinel_slots[out].active = false;
+    if (!slot.hit) {
+        ++sentinel_misses;
+        return false;
+    }
+    // Temporarily suppress the prefetch assertion inside reduce() since we verified it in launch().
+    const uint32_t saved_prefetches = prefetches;
+    prefetches = 0u;
+    const bool ok = reduce(t, slot.ids, slot.count);
+    prefetches = saved_prefetches;
+    return ok;
+}
+void IO::reset_inactive_bank(uint32_t reduce_id, uint32_t num_reducers) {
+    ++sentinel_resets;
+    if (!num_reducers || reduce_id >= num_reducers) return;
+    constexpr uint64_t kChunkBytes = kCombineReturnRowAlignBytes;
+    constexpr uint64_t kTailOffset = kChunkBytes - 32u;
+    const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
+    const uint64_t chunks_per_row = row_stride / kChunkBytes;
+    const uint64_t total_ret_rows = uint64_t{run.shape.num_topk} * run.shape.num_max_tokens_per_rank;
+    const uint64_t ret_per = (total_ret_rows + num_reducers - 1u) / num_reducers;
+    const uint64_t ret_begin = uint64_t{reduce_id} * ret_per;
+    const uint64_t ret_end = std::min(ret_begin + ret_per, total_ret_rows);
+    const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
+        return_bank_offset(run.shape, run.epoch, true);
+    for (uint64_t r = ret_begin; r < ret_end; ++r) {
+        for (uint64_t c = 0u; c < chunks_per_row; ++c) {
+            std::memset(reinterpret_cast<void*>(ret_base + r * row_stride + c * kChunkBytes + kTailOffset), 0xff, 32u);
+        }
+    }
+    if (run.shape.num_shared_experts && run.regions.shared_out.bytes > 0u) {
+        const uint64_t total_sh_rows = run.shape.num_max_tokens_per_rank;
+        const uint64_t sh_per = (total_sh_rows + num_reducers - 1u) / num_reducers;
+        const uint64_t sh_begin = uint64_t{reduce_id} * sh_per;
+        const uint64_t sh_end = std::min(sh_begin + sh_per, total_sh_rows);
+        const uint64_t sh_base = run.workspace_base + run.regions.shared_out.offset +
+            shared_out_bank_offset(run.shape, run.epoch, true);
+        for (uint64_t r = sh_begin; r < sh_end; ++r) {
+            for (uint64_t c = 0u; c < chunks_per_row; ++c) {
+                std::memset(reinterpret_cast<void*>(sh_base + r * row_stride + c * kChunkBytes + kTailOffset), 0xff, 32u);
+            }
+        }
+    }
+}
 bool IO::reduce(uint32_t t, const uint32_t* ids, uint32_t count) {
     if (prefetches) {
         const uint32_t stage = outputs % 2u;
@@ -704,13 +908,18 @@ bool IO::reduce(uint32_t t, const uint32_t* ids, uint32_t count) {
     float squares[64]{};
     const auto ub = c::ub_plan(run.shape, run.output_is_fp32, run.enable_rms_norm);
     REQUIRE(ub.ok);
+    const auto* ret_bank = reinterpret_cast<const uint16_t*>(
+        run.workspace_base + run.regions.return_buf.offset + return_bank_offset(run.shape, run.epoch));
+    const auto* sh_bank = run.shape.num_shared_experts ? reinterpret_cast<const uint16_t*>(
+        run.workspace_base + run.regions.shared_out.offset + shared_out_bank_offset(run.shape, run.epoch)) : nullptr;
+    const uint64_t row_stride = return_row_stride_elems(run.shape.hidden);
     for (uint32_t base = 0; base < run.shape.hidden; base += ub.q) {
         for (uint32_t h = base; h < std::min(base + ub.q, run.shape.hidden); ++h) {
             float value = 0;
             for (uint32_t k = 0; k < count; ++k)
-                value += widen(region_ptr<uint16_t>(run.workspace_base, run.regions.return_buf)[uint64_t{ids[k]} * run.shape.hidden + h]);
+                value += widen(ret_bank[uint64_t{ids[k]} * row_stride + h]);
             if (run.shape.num_shared_experts)
-                value += widen(region_ptr<uint16_t>(run.workspace_base, run.regions.shared_out)[uint64_t{t} * run.shape.hidden + h]);
+                value += widen(sh_bank[uint64_t{t} * row_stride + h]);
             values[h] = run.output_is_fp32 ? value : widen(narrow(value));
             squares[h % 64u] += values[h] * values[h];
         }
@@ -1339,6 +1548,31 @@ static void test_token_prefetch() {
             }
         }
     }
+    // Stage 15A: shared=1 (5-pool default) enables 2-stage MTE2/V prefetch
+    // after all_ready() while skipping pre-all_ready() TokenPlan prebuild so
+    // concurrent W/G/S HBM/L2 bandwidth stays undisturbed.
+    if (c::ub_plan(ShapeConfig{1, 0, 1, 1, 1, 1, 6, 5120, 512, 1, 0}, false, false).q == 5120) {
+        World world(2, 39, 6, 1, 2, 4, false, false, 5120);
+        auto& rank = *world.ranks[0];
+        auto& ded_io = *rank.adapters[2];
+        auto& col_io = *rank.adapters[1];
+        const uint32_t ded_owned = c::reduce_range(2u, 4u, 39u).count();
+        const uint32_t col_owned = c::reduce_range(1u, 4u, 39u).count();
+        REQUIRE(rank.engines[2]->is_reduce_pipeline());
+        REQUIRE(!rank.engines[2]->should_prebuild_plans());
+        world.hold_ready = 1;
+        for (unsigned i = 0; i < 120; ++i) world.progress();
+        // Zero pre-all_ready() route/plan traffic on both dedicated and collab workers.
+        REQUIRE(rank.engines[2]->planned == 0u && ded_io.mask_reads == 0u && ded_io.map_reads == 0u);
+        REQUIRE(rank.engines[1]->planned == 0u && !rank.engines[1]->collab_preplanned);
+        REQUIRE(!ded_io.prefetches && !ded_io.outputs);
+        world.hold_ready = kNone;
+        world.finish(); world.verify();
+        REQUIRE(ded_io.outputs == ded_owned && ded_io.prefetches == ded_owned && ded_io.max_prefetched == 2u);
+        REQUIRE(ded_io.plan_fences == 0u);
+        REQUIRE(col_io.outputs == col_owned && col_io.prefetches == col_owned && col_io.max_prefetched == 2u);
+        REQUIRE(rank.adapters[0]->outputs == 0u);
+    }
 }
 
 static void test_route_planning() {
@@ -1922,9 +2156,11 @@ static void test_epoch_reuse_and_empty_routes() {
     rank.blocks.clear(); rank.shared.clear();
     region_ptr<uint32_t>(rank.run.workspace_base, rank.run.regions.expect_mask)[0] = 7;
     const float values[] = {16777216.f, 1.f, -16777216.f};
+    const auto order_ret_base = rank.run.workspace_base + rank.run.regions.return_buf.offset +
+        return_bank_offset(rank.run.shape, rank.run.epoch);
     for (uint32_t p = 0; p < 3; ++p) {
         region_ptr<uint32_t>(rank.run.workspace_base, rank.run.regions.return_map)[p] = 2u - p;
-        auto* data = region_ptr<uint16_t>(rank.run.workspace_base, rank.run.regions.return_buf) + (2u - p) * 1024u;
+        auto* data = reinterpret_cast<uint16_t*>(order_ret_base) + (2u - p) * return_row_stride_elems(1024u);
         std::fill(data, data + 1024, narrow(values[p]));
     }
     order.finish();
@@ -1933,9 +2169,11 @@ static void test_epoch_reuse_and_empty_routes() {
     auto& round_rank = *rounding.ranks[0];
     round_rank.blocks.clear(); round_rank.shared.clear();
     region_ptr<uint32_t>(round_rank.run.workspace_base, round_rank.run.regions.expect_mask)[0] = 3;
+    const auto round_ret_base = round_rank.run.workspace_base + round_rank.run.regions.return_buf.offset +
+        return_bank_offset(round_rank.run.shape, round_rank.run.epoch);
     for (uint32_t p = 0; p < 2; ++p) {
         region_ptr<uint32_t>(round_rank.run.workspace_base, round_rank.run.regions.return_map)[p] = p;
-        auto* data = region_ptr<uint16_t>(round_rank.run.workspace_base, round_rank.run.regions.return_buf) + p * 1024u;
+        auto* data = reinterpret_cast<uint16_t*>(round_ret_base) + p * return_row_stride_elems(1024u);
         for (uint32_t h = 0; h < 1024; ++h) data[h] = narrow(p == 0u ? 1.f : (h < 512u ? .009765625f : 0.f));
     }
     rounding.finish();
@@ -2334,10 +2572,318 @@ static void test_stage14_32aiv_and_aggregation() {
     }
 }
 
+static void test_stage15b_sentinel_reduce() {
+    // 1. 4-rank 32-AIV H=5120 TopK=6 (shared=0 and shared=1): verify strict g_end
+    //    gating (zero sentinel probes before g_end), zero c_return_ctrl traffic,
+    //    bit-exact output_y, and inactive-bank 512B-start 0xFFFF reset.
+    for (uint32_t shared : {0u, 1u}) {
+        World world(4, 96, 6, shared, 16, 32, false, false, 5120);
+        world.peer_mte = true;
+        world.hold_gend = true;
+        for (auto& r : world.ranks)
+            for (auto& a : r->adapters) {
+                a->enable_simt_batch = true;
+                a->urma_first = true;
+                a->queue_capacity = 512u;
+                a->aggregate_ready = true;
+                a->aggregate_stop = true;
+                a->enable_sentinel = true;
+            }
+        // Corrupt inactive bank with 0x1234 before launch to prove device reset_inactive_bank restores 0xFFFF.
+        for (auto& r : world.ranks) {
+            const auto& run = r->run;
+            uint64_t ret_bank_bytes = 0u;
+            REQUIRE(compute_return_bank_bytes(run.shape, ret_bank_bytes));
+            std::memset(reinterpret_cast<void*>(run.workspace_base + run.regions.return_buf.offset +
+                        return_bank_offset(run.shape, run.epoch, true)), 0x12, static_cast<size_t>(ret_bank_bytes));
+            if (shared) {
+                uint64_t sh_bank_bytes = 0u;
+                REQUIRE(compute_shared_out_bank_bytes(run.shape, sh_bank_bytes));
+                std::memset(reinterpret_cast<void*>(run.workspace_base + run.regions.shared_out.offset +
+                            shared_out_bank_offset(run.shape, run.epoch, true)), 0x34, static_cast<size_t>(sh_bank_bytes));
+            }
+        }
+        // While g_end is held, zero sentinel probes or reduce attempts may run.
+        for (uint32_t i = 0u; i < 40u; ++i) world.progress();
+        for (const auto& r : world.ranks) {
+            for (uint32_t w = 0u; w < 32u; ++w) {
+                REQUIRE(r->adapters[w]->sentinel_coarse_probes == 0u);
+                REQUIRE(r->adapters[w]->sentinel_tries == 0u);
+                REQUIRE(r->adapters[w]->outputs == 0u);
+            }
+        }
+        world.hold_gend = false;
+        world.finish();
+        world.verify();
+        for (const auto& r : world.ranks) {
+            const auto& run = r->run;
+            // Physical 512B GM alignment on dual-bank sentinel buffers.
+            REQUIRE((run.regions.return_buf.offset % kCombineReturnRowAlignBytes) == 0u);
+            REQUIRE((run.regions.shared_out.offset % kCombineReturnRowAlignBytes) == 0u);
+            // Zero c_return_ctrl Ready notifications sent or read.
+            for (uint32_t k = 0u; k < 4u; ++k)
+                REQUIRE(*signal_ptr(run.workspace_base, run.regions.c_return_ctrl, k) == 0u);
+            for (uint32_t w = 0u; w < 32u; ++w)
+                REQUIRE(r->adapters[w]->ready_ctrl_reads == 0u);
+            // Only dedicated reducers R0..R23 (w=8..31) reset inactive bank and reduce; S1..S7 do 0 resets / 0 tokens.
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                REQUIRE(r->adapters[w]->sentinel_resets == 0u);
+                REQUIRE(r->adapters[w]->outputs == 0u);
+            }
+            for (uint32_t w = 8u; w < 32u; ++w) {
+                REQUIRE(r->adapters[w]->sentinel_resets == 1u);
+                if (run.shape.num_tokens > 0u) REQUIRE(r->adapters[w]->meta_batches > 0u);
+            }
+            // Inactive bank tail 32B (+480..511) of every 512B chunk must be restored to 0xFFFF.
+            constexpr uint64_t kChunkBytes = kCombineReturnRowAlignBytes;
+            constexpr uint64_t kTailOffset = kChunkBytes - 32u;
+            const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
+            const uint64_t chunks = row_stride / kChunkBytes;
+            const uint64_t ret_inact = run.workspace_base + run.regions.return_buf.offset +
+                return_bank_offset(run.shape, run.epoch, true);
+            const uint64_t total_ret_rows = uint64_t{run.shape.num_topk} * run.shape.num_max_tokens_per_rank;
+            for (uint64_t row = 0u; row < total_ret_rows; ++row)
+                for (uint64_t c = 0u; c < chunks; ++c)
+                    REQUIRE(*reinterpret_cast<const uint16_t*>(ret_inact + row * row_stride + c * kChunkBytes + kTailOffset) == kCombineSentinelBF16);
+            if (shared) {
+                const uint64_t sh_inact = run.workspace_base + run.regions.shared_out.offset +
+                    shared_out_bank_offset(run.shape, run.epoch, true);
+                for (uint64_t t = 0u; t < run.shape.num_max_tokens_per_rank; ++t)
+                    for (uint64_t c = 0u; c < chunks; ++c)
+                        REQUIRE(*reinterpret_cast<const uint16_t*>(sh_inact + t * row_stride + c * kChunkBytes + kTailOffset) == kCombineSentinelBF16);
+            }
+        }
+    }
+
+    // 2. 512B row-stride alignment helper (including non-512B-multiple H=128/384),
+    //    Stage 15H 5-pool F>=1 collaborative sentinel_reduce_range exact partition check,
+    //    plus minimum valid H=1024 (2048B = 4x512B) shared=1 sentinel run.
+    {
+        REQUIRE(return_row_stride_bytes(128u) == 512u);
+        REQUIRE(return_row_stride_bytes(384u) == 1024u);
+        REQUIRE(return_row_stride_bytes(1024u) == 2048u);
+        REQUIRE(return_row_stride_bytes(5120u) == 10240u);
+        // Verify Stage 15T uniform 1/31 flipped S/R split + Latin-square R rotation
+        // covers [0, s_total) on S and [s_total, T) on R exactly once across small
+        // and large BS (64, 128, 320, 1024) with zero head_start magic constants.
+        auto check_split = [](uint32_t flags, uint32_t send_n, uint32_t T,
+                              uint32_t exp_ded, uint32_t exp_collab) {
+            std::vector<uint32_t> seen(T, 0u);
+            uint32_t ded_sum = 0u, collab_sum = 0u;
+            const uint32_t s_total = c::sentinel_collab_prefix(32u, T, true, flags);
+            REQUIRE(s_total == exp_collab);
+            const uint32_t g_red = 32u - send_n;
+            for (uint32_t w = 0u; w < 32u; ++w) {
+                if (w >= send_n) {
+                    const uint32_t slot = w - send_n;
+                    const uint32_t cnt = c::sentinel_rotated_count(s_total, T, slot, g_red);
+                    REQUIRE(cnt <= c::kSentinelPendingWindow);
+                    uint32_t actual = 0u;
+                    for (uint32_t ch = 0u; s_total + ch * g_red < T; ++ch) {
+                        const uint32_t t = c::sentinel_rotated_token(s_total, slot, g_red, ch);
+                        if (t < T) {
+                            REQUIRE(t >= exp_collab);
+                            ++seen[t];
+                            ++actual;
+                        }
+                    }
+                    REQUIRE(actual == cnt);
+                    ded_sum += cnt;
+                } else {
+                    const auto rr = c::sentinel_reduce_range(w, 32u, T, true, flags);
+                    for (uint32_t t = rr.begin; t < rr.end; t += rr.stride) {
+                        REQUIRE(t < exp_collab);
+                        ++seen[t];
+                    }
+                    REQUIRE(rr.count() <= c::kSentinelPendingWindow);
+                    if (w > 0u) collab_sum += rr.count();
+                    else REQUIRE(rr.count() == 0u);
+                }
+            }
+            REQUIRE(ded_sum == exp_ded && collab_sum == exp_collab);
+            for (uint32_t t = 0u; t < T; ++t) REQUIRE(seen[t] == 1u);
+        };
+        check_split(0u, 8u, 1024u, 793u, 231u);
+        check_split(0u, 8u, 128u, 100u, 28u);
+        if constexpr (kFusedCombineSendWorkers == 16u) {
+            check_split(kFlagFusedDispatchCombine32, 16u, 1024u, 529u, 495u);
+            check_split(kFlagFusedDispatchCombine32, 16u, 128u, 67u, 61u);
+            check_split(kFlagFusedDispatchCombine32, 16u, 64u, 34u, 30u);
+        } else if constexpr (kFusedCombineSendWorkers == 8u) {
+            check_split(kFlagFusedDispatchCombine32, 8u, 1024u, 793u, 231u);
+            check_split(kFlagFusedDispatchCombine32, 8u, 128u, 100u, 28u);
+        }
+        // End-to-end 5-pool (w_end == epoch) 32-AIV Stage 15U dynamic SIMT-probe +
+        // zero-flush guided chunk stealing for BOTH shared=0 and shared=1 (T=512 > 24*16).
+        for (uint32_t sh : {0u, 1u}) {
+            World world(2, 512, 6, sh, 16, 32, false, false, 1024);
+            for (auto& r : world.ranks) {
+                *signal_ptr(r->run.workspace_base, r->run.regions.w_end) = r->run.epoch;
+                for (auto& a : r->adapters) {
+                    a->enable_simt_batch = true;
+                    a->enable_sentinel = true;
+                    a->aggregate_stop = true;
+                    a->queue_capacity = 512u;
+                }
+            }
+            world.finish();
+            world.verify();
+            for (const auto& r : world.ranks) {
+                uint32_t s_out = 0u, r_out = 0u, s_probes = 0u, r_pre_backoffs = 0u;
+                for (uint32_t w = 1u; w < 8u; ++w) {
+                    s_out += r->adapters[w]->outputs;
+                    s_probes += r->adapters[w]->sentinel_coarse_probes;
+                }
+                for (uint32_t w = 8u; w < 32u; ++w) {
+                    r_out += r->adapters[w]->outputs;
+                    r_pre_backoffs += r->adapters[w]->sentinel_pre_arrival_backoffs;
+                }
+                if (r->run.shape.num_tokens > 0u) {
+                    REQUIRE(s_out + r_out == r->run.shape.num_tokens && r_out > 0u);
+                    // S workers always stream 0-probe after C_NotifyReady.
+                    REQUIRE(s_probes == 0u);
+                    // R workers use coarse pre-arrival anchor backoff before first token hits.
+                    REQUIRE(r_pre_backoffs > 0u);
+                } else {
+                    REQUIRE(s_out == 0u && r_out == 0u);
+                }
+            }
+        }
+        // Stage 15Q/15U speculative-miss retry on S1..S7: hold rank 1's send so rank 0's
+        // S1..S7 claim dynamic tail chunks, hit sentinel misses, backoff cleanly, and finish exact Y.
+        {
+            World world(2, 512, 6, 1, 16, 32, false, false, 1024);
+            world.hold_gdone = 1u;
+            for (auto& r : world.ranks) {
+                *signal_ptr(r->run.workspace_base, r->run.regions.w_end) = r->run.epoch;
+                for (auto& a : r->adapters) {
+                    a->enable_simt_batch = true;
+                    a->enable_sentinel = true;
+                    a->aggregate_stop = true;
+                    a->queue_capacity = 512u;
+                }
+            }
+            // Rank 0 finishes its own sends while rank 1 is still held -> rank 0's S1..S7
+            // enter speculative streaming on [0, s_total), hit sentinel misses, and fall back.
+            for (uint32_t step = 0u; step < 80u; ++step) world.progress();
+            uint32_t s_misses = 0u;
+            for (uint32_t w = 1u; w < 8u; ++w) s_misses += world.ranks[0]->adapters[w]->sentinel_misses;
+            REQUIRE(s_misses > 0u);
+            world.hold_gdone = kNone;
+            world.finish();
+            world.verify();
+        }
+        World world(2, 16, 4, 1, 8, 8, false, false, 1024);
+        for (auto& r : world.ranks)
+            for (auto& a : r->adapters) {
+                a->enable_simt_batch = true;
+                a->enable_sentinel = true;
+                a->queue_capacity = 256u;
+            }
+        world.finish();
+        world.verify();
+    }
+
+    // 3. Cross-512B out-of-order false-positive retry: write last 512B chunk first
+    //    while chunk 0 remains 0xFFFF -> coarse probe passes, reduce_sentinel_try
+    //    detects chunk-0 sentinel and retries without corrupting output_y.
+    {
+        World world(2, 4, 2, 0, 4, 4, false, false, 1024);
+        auto& r0 = *world.ranks[0];
+        for (auto& r : world.ranks)
+            for (auto& a : r->adapters) a->enable_sentinel = true;
+        world.hold_gdone = 0u;
+        world.hold_dend = true;
+        *signal_ptr(r0.run.workspace_base, r0.run.regions.route_ready) = r0.run.epoch;
+        *signal_ptr(r0.run.workspace_base, r0.run.regions.g_end) = r0.run.epoch;
+        // Write ONLY the last 512B chunk of token 0's routed rows on rank 0 (chunk 0 stays 0xFFFF).
+        const uint64_t row_stride = return_row_stride_bytes(1024u);
+        const uint64_t last_off = 3u * kCombineReturnRowAlignBytes;
+        const uint64_t ret_act = r0.run.workspace_base + r0.run.regions.return_buf.offset +
+            return_bank_offset(r0.run.shape, r0.run.epoch);
+        const uint32_t mask0 = region_ptr<uint32_t>(r0.run.workspace_base, r0.run.regions.expect_mask)[0];
+        for (uint32_t k = 0u; k < 2u; ++k) {
+            if (!(mask0 & (uint32_t{1} << k))) continue;
+            const uint32_t u = region_ptr<uint32_t>(r0.run.workspace_base, r0.run.regions.return_map)[k];
+            std::memset(reinterpret_cast<void*>(ret_act + uint64_t{u} * row_stride + last_off), 0x3c, 512u);
+        }
+        for (uint32_t step = 0u; step < 6u; ++step)
+            for (uint32_t w = 2u; w < 4u; ++w) r0.engines[w]->step();
+        uint32_t total_misses = 0u;
+        for (uint32_t w = 2u; w < 4u; ++w) total_misses += r0.adapters[w]->sentinel_misses;
+        REQUIRE(total_misses > 0u);
+        // Token 0 output_y must remain untouched 0xcc guard.
+        for (uint32_t b = 0u; b < 1024u * 2u; ++b)
+            REQUIRE(reinterpret_cast<const uint8_t*>(r0.y.data())[b] == 0xccu);
+        // Release real send & finish.
+        world.hold_gdone = kNone;
+        world.hold_dend = false;
+        world.finish();
+        world.verify();
+    }
+
+    // 4. Multi-epoch consecutive dual-bank switching (epochs 1 -> 2 -> 3 -> 4)
+    //    with ZERO host return_buf/shared_out memset between epochs.
+    {
+        World world(2, 24, 4, 1, 8, 8, false, false, 1024);
+        for (auto& r : world.ranks) {
+            r->run.epoch = 1u;
+            c::initialize_host_workspace(r->run, reinterpret_cast<void*>(r->run.workspace_base));
+            for (auto& a : r->adapters) a->enable_sentinel = true;
+        }
+        for (uint32_t ep = 1u; ep <= 4u; ++ep) {
+            if (ep > 1u) {
+                world.tick = 0u;
+                for (auto& r : world.ranks) {
+                    r->run.epoch = ep;
+                    r->published = 0u;
+                    std::fill(r->ready_at.begin(), r->ready_at.end(), 0u);
+                    std::fill(r->errors.begin(), r->errors.end(), ErrorRecord{});
+                    std::fill(r->y.begin(), r->y.end(), 0xccccccccccccccccull);
+                    zero_local_signals_host(reinterpret_cast<uint8_t*>(r->run.workspace_base), r->run.regions);
+                    c::initialize_host_workspace(r->run, reinterpret_cast<void*>(r->run.workspace_base));
+                    // NOTE: return_buf and shared_out are NOT memset between epochs!
+                    for (uint32_t w = 0u; w < 8u; ++w) {
+                        r->adapters[w] = std::make_unique<IO>(world, *r, w);
+                        r->adapters[w]->enable_sentinel = true;
+                        r->engines[w] = std::make_unique<c::Engine<IO>>(*r->adapters[w], w, 8u);
+                    }
+                }
+            }
+            world.finish();
+            world.verify();
+        }
+    }
+
+    // 5. PeerAbort during sentinel polling exits cleanly without deadlock.
+    {
+        World world(2, 16, 4, 1, 8, 8, false, false, 1024);
+        world.hold_gdone = 1u;
+        for (auto& r : world.ranks)
+            for (auto& a : r->adapters) {
+                a->enable_sentinel = true;
+                a->aggregate_stop = true;
+            }
+        *signal_ptr(world.ranks[0]->run.workspace_base, world.ranks[0]->run.regions.g_end) = world.ranks[0]->run.epoch;
+        for (uint32_t s = 0u; s < 10u; ++s) world.progress();
+        *signal_ptr(world.ranks[0]->run.workspace_base, world.ranks[0]->run.regions.peer_abort, 1u) = world.ranks[0]->run.epoch;
+        bool all_stopped = false;
+        for (uint32_t s = 0u; s < 40u && !all_stopped; ++s) {
+            world.progress();
+            all_stopped = true;
+            for (uint32_t w = 0u; w < 8u; ++w)
+                if (world.ranks[0]->engines[w]->step() != c::Progress::stopped) all_stopped = false;
+        }
+        REQUIRE(all_stopped);
+        REQUIRE(*signal_ptr(world.ranks[0]->run.workspace_base, world.ranks[0]->run.regions.c_end) == 0u);
+    }
+}
+
 int main() {
     test_partition_and_capacity(); std::puts("PASS partition and UB capacity");
     test_simt_batch_send(); std::puts("PASS SIMT batch send, URMA-first overlap, backpressure and bad-route fallback");
     test_stage14_32aiv_and_aggregation(); std::puts("PASS Stage 14 32-AIV (8+24), R0 AllRankReady, S0 PeerAbort and late Reduce helpers");
+    test_stage15b_sentinel_reduce(); std::puts("PASS Stage 15B dual-bank 512B-start 2B in-place sentinel streaming Reduce");
     test_segment_mte(5120, 5); test_segment_mte(51200, 2); std::puts("PASS whole-row two to five-stage MTE, odd segments, reuse and empty drains");
     test_mixed_mte_and_exit_paths(); std::puts("PASS mixed MTE/URMA rows, backpressure, invalid row and stop during drain");
     test_stop_interval(); std::puts("PASS local/peer/pool stop cadence and unsent suffix after backpressure");

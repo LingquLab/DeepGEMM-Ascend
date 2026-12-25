@@ -385,6 +385,76 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_poll_all_ready(
     if (lane == 0u) out_ready[0] = (miss_mask == 0u) ? 1u : 0u;
 }
 
+// Stage 15U: 1-warp SIMT parallel sentinel tail probe across up to 64 UB-cached
+// pending tokens (Pass 0 handles bits 0..31 in ~0.5-0.8 us vs ~75 us serial
+// asc_load_dev). Checks shared_out tail first when has_shared != 0, then all
+// routed rows; returns 64-bit ready_mask in out_ready[0..1].
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_sentinel_batch(
+    __ubuf__ SentinelItem* cache,
+    uint32_t mask_lo, uint32_t mask_hi,
+    uint64_t ret_tail_base, uint64_t sh_tail_base,
+    uint32_t row_stride, uint32_t has_shared,
+    __ubuf__ uint32_t* out_ready) {
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    uint32_t ready_lo = 0u, ready_hi = 0u;
+    if (mask_lo != 0u) {
+        bool ok = false;
+        if ((mask_lo & (1u << lane)) != 0u) {
+            auto* item = cache + lane;
+            const uint32_t tok = item->token;
+            const uint32_t cnt = item->count;
+            ok = true;
+            if (has_shared) {
+                auto* p = reinterpret_cast<__gm__ uint32_t*>(
+                    sh_tail_base + uint64_t{tok} * row_stride);
+                if (static_cast<uint16_t>(asc_ldcg(p) >> 16u) == kCombineSentinelBF16) ok = false;
+            }
+            if (ok) {
+                for (uint32_t k = 0u; k < cnt; ++k) {
+                    const uint32_t id = item->ids[k];
+                    auto* p = reinterpret_cast<__gm__ uint32_t*>(
+                        ret_tail_base + uint64_t{id} * row_stride);
+                    if (static_cast<uint16_t>(asc_ldcg(p) >> 16u) == kCombineSentinelBF16) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        ready_lo = asc_ballot(ok);
+    }
+    if (mask_hi != 0u) {
+        bool ok = false;
+        if ((mask_hi & (1u << lane)) != 0u) {
+            auto* item = cache + (32u + lane);
+            const uint32_t tok = item->token;
+            const uint32_t cnt = item->count;
+            ok = true;
+            if (has_shared) {
+                auto* p = reinterpret_cast<__gm__ uint32_t*>(
+                    sh_tail_base + uint64_t{tok} * row_stride);
+                if (static_cast<uint16_t>(asc_ldcg(p) >> 16u) == kCombineSentinelBF16) ok = false;
+            }
+            if (ok) {
+                for (uint32_t k = 0u; k < cnt; ++k) {
+                    const uint32_t id = item->ids[k];
+                    auto* p = reinterpret_cast<__gm__ uint32_t*>(
+                        ret_tail_base + uint64_t{id} * row_stride);
+                    if (static_cast<uint16_t>(asc_ldcg(p) >> 16u) == kCombineSentinelBF16) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        ready_hi = asc_ballot(ok);
+    }
+    if (lane == 0u) {
+        out_ready[0] = ready_lo;
+        out_ready[1] = ready_hi;
+    }
+}
+
 // 1-warp SIMT parallel probe of up to kRowBatchBlocks (12) consecutive
 // (plan_ready[s], g_done[s]) signal pairs via uncached asc_ldcg.
 // Writes plan_ready[k] to out[k] and g_done[k] to out[16 + k].
@@ -532,6 +602,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
     const uint32_t total_rows = header->total_rows;
     const uint32_t block_count = header->block_count;
     const uint32_t row_bytes = header->row_bytes;
+    const uint64_t return_row_stride = header->return_row_stride;
     const uint32_t num_ranks = header->num_ranks;
     const uint32_t self_rank = header->self_rank;
     const uint32_t max_tokens = header->max_tokens;
@@ -543,6 +614,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
     const uint64_t z_bytes = header->z_bytes;
     const uint64_t self_return_base = header->self_return_base;
     const uint64_t return_bytes = header->return_bytes;
+    const uint64_t return_bank_off = header->return_bank_offset;
     const uint64_t shared_out_base = header->shared_out_base;
     const uint64_t shared_out_bytes = header->shared_out_bytes;
     const uint64_t max_return_id = header->max_return_id;
@@ -582,7 +654,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
             local_bad = 1u;
         } else {
             const uint64_t z_offset = (uint64_t{slot} * kBlockM + m) * row_bytes;
-            const uint64_t offset = uint64_t{shared ? token : return_id} * row_bytes;
+            const uint64_t offset = uint64_t{shared ? token : return_id} * return_row_stride;
             const uint64_t dst_cap = shared ? shared_out_bytes : return_bytes;
             if (z_offset > z_bytes || row_bytes > z_bytes - z_offset ||
                 offset > dst_cap || row_bytes > dst_cap - offset) {
@@ -595,7 +667,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
                     dst = self_return_base + offset;
                 } else {
                     const auto* peer = peers + src_rank;
-                    dst = peer->return_base + offset;
+                    dst = peer->return_base + return_bank_off + offset;
                     const uint32_t backend = peer->backend;
                     const bool mte_backend = backend == static_cast<uint32_t>(CommBackend::kMte) ||
                                              backend == static_cast<uint32_t>(CommBackend::kLocalCopy);

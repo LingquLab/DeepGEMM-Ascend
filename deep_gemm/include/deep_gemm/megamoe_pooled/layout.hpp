@@ -38,6 +38,59 @@ __aicore__ constexpr bool checked_align_up_u64(uint64_t value, uint64_t alignmen
 }
 
 // -----------------------------------------------------------------------------
+// Combine dual-bank 512B-aligned return_buf / shared_out helpers (Stage 15B)
+// -----------------------------------------------------------------------------
+
+inline constexpr uint32_t kCombineReturnBankCount = 2u;
+inline constexpr uint64_t kCombineReturnRowAlignBytes = 512u;
+inline constexpr uint16_t kCombineSentinelBF16 = 0xffffu;
+inline constexpr uint32_t kCombineSentinelU32 = 0xffffffffu;
+
+__aicore__ constexpr bool compute_return_row_stride_bytes(uint32_t hidden, uint64_t& out) {
+    uint64_t row_bytes = 0u;
+    if (!checked_mul_u64(hidden, 2u, row_bytes)) return false;
+    return checked_align_up_u64(row_bytes, kCombineReturnRowAlignBytes, out);
+}
+
+__aicore__ constexpr uint64_t return_row_stride_bytes(uint32_t hidden) {
+    return (uint64_t{hidden} * 2u + (kCombineReturnRowAlignBytes - 1u)) & ~(kCombineReturnRowAlignBytes - 1u);
+}
+
+__aicore__ constexpr uint64_t return_row_stride_elems(uint32_t hidden) {
+    return return_row_stride_bytes(hidden) >> 1u;
+}
+
+__aicore__ constexpr bool compute_return_bank_bytes(const ShapeConfig& cfg, uint64_t& out) {
+    uint64_t p_tmax = 0u, row_stride = 0u;
+    if (!checked_mul_u64(cfg.num_topk, cfg.num_max_tokens_per_rank, p_tmax)) return false;
+    if (!compute_return_row_stride_bytes(cfg.hidden, row_stride)) return false;
+    return checked_mul_u64(p_tmax, row_stride, out);
+}
+
+__aicore__ constexpr bool compute_shared_out_bank_bytes(const ShapeConfig& cfg, uint64_t& out) {
+    if (cfg.num_shared_experts == 0u) {
+        out = 0u;
+        return true;
+    }
+    uint64_t row_stride = 0u;
+    if (!compute_return_row_stride_bytes(cfg.hidden, row_stride)) return false;
+    return checked_mul_u64(cfg.num_max_tokens_per_rank, row_stride, out);
+}
+
+__aicore__ constexpr uint64_t return_bank_offset(const ShapeConfig& cfg, uint32_t epoch, bool inactive = false) {
+    const uint32_t bank = (epoch & 1u) ^ (inactive ? 1u : 0u);
+    if (!bank) return 0u;
+    return uint64_t{cfg.num_topk} * cfg.num_max_tokens_per_rank * return_row_stride_bytes(cfg.hidden);
+}
+
+__aicore__ constexpr uint64_t shared_out_bank_offset(const ShapeConfig& cfg, uint32_t epoch, bool inactive = false) {
+    if (cfg.num_shared_experts == 0u) return 0u;
+    const uint32_t bank = (epoch & 1u) ^ (inactive ? 1u : 0u);
+    if (!bank) return 0u;
+    return uint64_t{cfg.num_max_tokens_per_rank} * return_row_stride_bytes(cfg.hidden);
+}
+
+// -----------------------------------------------------------------------------
 // Slot & generation mapping helpers (README.md §7.3)
 // -----------------------------------------------------------------------------
 
@@ -439,8 +492,16 @@ __aicore__ inline bool build_region_table(
     if (!detail::alloc_region(cursor, B, (Jmax / kMxSfDivisor) * kBlockM * sizeof(int16_t), sizeof(int16_t), AddressSpace::kLocalGm, rt.sf2)) return false;
     if (!detail::alloc_region(cursor, tmp, H * 2u, 2u, AddressSpace::kLocalGm, rt.z)) return false;
 
-    const uint64_t shared_rows = s.num_shared_experts > 0u ? Tmax : 0u;
-    if (!detail::alloc_region(cursor, shared_rows, H * 2u, 2u, AddressSpace::kLocalGm, rt.shared_out)) return false;
+    uint64_t return_row_stride = 0u;
+    if (!compute_return_row_stride_bytes(H, return_row_stride)) return false;
+    uint64_t shared_rows = 0u;
+    if (s.num_shared_experts > 0u) {
+        if (!checked_mul_u64(Tmax, kCombineReturnBankCount, shared_rows)) return false;
+    }
+    // Explicitly align dual-bank sentinel buffers to physical 512B GM chunks
+    // (kRegionAlignBytes is 128B, which otherwise allows offset % 512 == 256).
+    if (!checked_align_up_u64(cursor, kCombineReturnRowAlignBytes, cursor)) return false;
+    if (!detail::alloc_region(cursor, shared_rows, return_row_stride, 2u, AddressSpace::kLocalGm, rt.shared_out)) return false;
     if (!detail::alloc_region(cursor, B, kRowSlotBytes, static_cast<uint32_t>(kRowDescBytes), AddressSpace::kLocalGm, rt.row_desc)) return false;
     if (!detail::alloc_region(cursor, Tmax, sizeof(uint32_t), sizeof(uint32_t), AddressSpace::kLocalGm, rt.expect_mask)) return false;
 
@@ -493,7 +554,10 @@ __aicore__ inline bool build_region_table(
 
     // 3. Cross-rank / symmetric & pool-private communication regions (outside local zeroing range)
     if (!detail::alloc_region(cursor, R, kSignalStrideBytes, static_cast<uint32_t>(kSignalStrideBytes), AddressSpace::kSymmetricPeer, rt.peer_abort)) return false;
-    if (!detail::alloc_region(cursor, p_tmax, H * 2u, 2u, AddressSpace::kSymmetricPeer, rt.return_buf)) return false;
+    uint64_t return_total_rows = 0u;
+    if (!checked_mul_u64(p_tmax, kCombineReturnBankCount, return_total_rows)) return false;
+    if (!checked_align_up_u64(cursor, kCombineReturnRowAlignBytes, cursor)) return false;
+    if (!detail::alloc_region(cursor, return_total_rows, return_row_stride, 2u, AddressSpace::kSymmetricPeer, rt.return_buf)) return false;
     if (!detail::alloc_region(cursor, priv.c_return_ctrl_bytes, 1u, 1u, AddressSpace::kSymmetricPeer, rt.c_return_ctrl)) return false;
     if (!detail::alloc_region(cursor, priv.c_private_progress_bytes, 1u, 1u, AddressSpace::kLocalGm, rt.c_private_progress)) return false;
     if (!detail::alloc_region(cursor, priv.c_send_staging_bytes, 1u, 1u, AddressSpace::kLocalRegisteredSend, rt.c_send_staging)) return false;

@@ -1368,9 +1368,11 @@ std::vector<p::CommChannelDesc> build_unified_channels(
                       ACL_MEMCPY_HOST_TO_DEVICE),
                   "upload Split32TxStaticTable");
 
-        // Combine 16 Send workers + 1 Abort (S0) sequentially reusing drained 32-QP domain.
+        // Combine kFusedCombineSendWorkers Send workers (3:1 six-port:two-port when auto;
+        // 16S -> 12 six-port [0..11] + 4 two-port [24..27], 8S -> 6 six-port [0..5] + 2 two-port [24..25])
+        // + 1 Abort (S0, QP 16) sequentially reusing drained 32-QP domain.
         const bool c_mixed = (o.qp_ports == "auto");
-        const uint32_t c_six = c_mixed ? 12u : 16u;
+        const uint32_t c_six = c_mixed ? (senders - senders / 4u) : senders;
         const uint32_t c_abort_qp = 16u;  // six-port, disjoint from [0..15] and [24..27]
         auto combine_fused_qp = [&](uint32_t entry) -> uint32_t {
             const uint32_t slot = (entry + rank) % senders;
@@ -1940,6 +1942,17 @@ void execute(Runtime& rt, const Full5Options& o) {
     acl_check(aclrtMemset(reinterpret_cast<void*>(static_cast<uintptr_t>(ws_base)),
                           static_cast<size_t>(sym_total_bytes), 0, static_cast<size_t>(sym_total_bytes)),
               "zero symmetric workspace");
+    // Stage 15B: Pre-fill both banks of return_buf and shared_out with 0xFF (0xFFFF BF16 sentinels).
+    acl_check(aclrtMemset(reinterpret_cast<void*>(static_cast<uintptr_t>(ws_base + run.regions.return_buf.offset)),
+                          static_cast<size_t>(run.regions.return_buf.bytes), 0xff,
+                          static_cast<size_t>(run.regions.return_buf.bytes)),
+              "init return_buf sentinels");
+    if (run.regions.shared_out.bytes > 0u) {
+        acl_check(aclrtMemset(reinterpret_cast<void*>(static_cast<uintptr_t>(ws_base + run.regions.shared_out.offset)),
+                              static_cast<size_t>(run.regions.shared_out.bytes), 0xff,
+                              static_cast<size_t>(run.regions.shared_out.bytes)),
+                  "init shared_out sentinels");
+    }
 
     // Precompute DispatchPrivateLayout once on Host (multi-round reusable across all epochs & T <= Tmax).
     {

@@ -288,6 +288,15 @@ struct Observer : c::DeviceIO<Out, RMS> {
         reduce_tokens += done;
         return done;
     }
+    __aicore__ uint32_t reduce_sentinel_launch(uint32_t token, const uint32_t* ids, uint32_t count) {
+        start_reduce();
+        return Base::reduce_sentinel_launch(token, ids, count);
+    }
+    __aicore__ bool reduce_sentinel_commit(uint32_t token, uint32_t out) {
+        const bool done = Base::reduce_sentinel_commit(token, out);
+        reduce_tokens += done;
+        return done;
+    }
     __aicore__ void private_store(uint64_t index, uint32_t value) {
         Base::private_store(index, value);
         if (index < Base::p.data_done || value != Base::run.epoch) return;
@@ -524,6 +533,20 @@ struct Observer : c::DeviceIO<Out, RMS> {
         const auto start = now();
         if (!reducing) { mark(first_reduce, start); reducing = true; }
         const bool result = Base::reduce(token, ids, count);
+        reduce_ticks += now() - start;
+        if (result) ++reduce_tokens;
+        return result;
+    }
+    __aicore__ uint32_t reduce_sentinel_launch(uint32_t token, const uint32_t* ids, uint32_t count) {
+        const auto start = now();
+        if (!reducing) { mark(first_reduce, start); reducing = true; }
+        const uint32_t out = Base::reduce_sentinel_launch(token, ids, count);
+        reduce_ticks += now() - start;
+        return out;
+    }
+    __aicore__ bool reduce_sentinel_commit(uint32_t token, uint32_t out) {
+        const auto start = now();
+        const bool result = Base::reduce_sentinel_commit(token, out);
         reduce_ticks += now() - start;
         if (result) ++reduce_tokens;
         return result;

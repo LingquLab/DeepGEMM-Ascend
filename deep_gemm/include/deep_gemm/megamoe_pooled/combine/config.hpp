@@ -13,6 +13,33 @@ namespace deep_gemm::megamoe_pooled::combine {
 #ifndef DEEP_GEMM_COMBINE_SLICE_CHANNELS
 #define DEEP_GEMM_COMBINE_SLICE_CHANNELS 0
 #endif
+#ifndef DEEP_GEMM_COMBINE_SENTINEL_REDUCE
+#if defined(DEEP_GEMM_COMBINE_TRACE) && !defined(DEEP_GEMM_COMBINE_TRACE_LIGHT) && !defined(DEEP_GEMM_COMBINE_D7)
+#define DEEP_GEMM_COMBINE_SENTINEL_REDUCE 0
+#else
+#define DEEP_GEMM_COMBINE_SENTINEL_REDUCE 1
+#endif
+#endif
+// Stage 15J/15K/15O compile toggle for 5-pool sentinel Reduce start time:
+//   1 (15J-B/15O, default): pre-clear inactive_bank at W_end and immediately begin
+//                           streaming sentinel C_Reduce before G_end (overlapping with
+//                           GMM2) on dedicated reducers, while S1..S(send-1) join after
+//                           C_data_done on a static one-shot tail slice (31R tail, zero
+//                           atomics, zero mid-stream finish_reduce flushes).
+//   0 (15J-A):              pre-clear inactive_bank and load TokenPlans at W_end (~440 us),
+//                           then wait quietly for G_end before starting C_Reduce (zero GMM
+//                           overlap) and let S1..S(send-1) collaborate on tail tokens.
+#ifndef DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND
+#define DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND 1
+#endif
+inline constexpr uint32_t kSentinelPendingWindow = 64u;
+inline constexpr uint32_t kSentinelBatchLimit = 8u;
+inline constexpr uint32_t kSentinelMetaChunk = 1024u;
+// ~1.0 us quiet poll interval (asc_get_system_cycle is 1.0 GHz on Ascend 950DT;
+// pre-arrival uses ~10 us with anchor-only SIMT probe to keep G_end untouched).
+inline constexpr uint64_t kSentinelQuietBackoffCycles = 1000u;
+inline constexpr uint64_t kSentinelPreArrivalBackoffCycles = 10000u;
+inline constexpr uint64_t kSentinelStartupBackoffCycles = 18000u;
 inline constexpr uint32_t kWqeBatch = 64u;
 inline constexpr uint32_t kQueueBytes = kWqeBatch * 64u;
 inline constexpr uint32_t kCopyOffset = 2u * kQueueBytes;
@@ -30,6 +57,34 @@ static_assert(sizeof(TokenPlan) == 28u);
 inline constexpr uint32_t kPlanCacheOffset = kRowCacheOffset;
 inline constexpr uint32_t kPlanCapacity = (kScratchBytes - kPlanCacheOffset) / sizeof(TokenPlan);
 static_assert(kPlanCacheOffset % alignof(TokenPlan) == 0u && kPlanCapacity >= 32u);
+
+// Stage 15Q/15U: UB-resident sentinel pending item reusing [kPlanCacheOffset, kScratchBytes)
+// (3,968 B available):
+// - [8320 .. 10368) = sentinel_cache[64] (64 x 32 B = 2,048 B)
+// - [10368 .. 12288) = sentinel_meta scratch (1,920 B -> holds up to 64 tokens
+//   of expect_mask + return_map without touching ub.input[0] at kScratchBytes,
+//   eliminating io.finish_reduce() pipeline flushes on dynamic chunk refills!)
+struct SentinelItem {
+    uint32_t token;
+    uint32_t ids[6];
+    uint16_t count;
+    uint8_t probed;
+    uint8_t pad;
+};
+static_assert(sizeof(SentinelItem) == 32u);
+static_assert(kPlanCacheOffset % alignof(SentinelItem) == 0u);
+inline constexpr uint32_t kSentinelMetaOffset =
+    kPlanCacheOffset + kSentinelPendingWindow * sizeof(SentinelItem);
+inline constexpr uint32_t kSentinelMetaBytes = kScratchBytes - kSentinelMetaOffset;
+inline constexpr uint32_t kSentinelDynEarlyChunkTokens = 16u;
+inline constexpr uint32_t kSentinelDynMaxTailChunk = 32u;
+inline constexpr uint32_t kSentinelDynMinTailChunk = 8u;
+inline constexpr uint32_t kSentinelDynFineTailTokens = 4u;
+inline constexpr uint32_t kSentinelDynFineThreshold = 128u;
+inline constexpr uint32_t kSentinelDynTailThreshold = 256u;
+inline constexpr uint32_t kSentinelDynTailRefillWatermark = 8u;
+static_assert(kSentinelMetaOffset % 32u == 0u);
+static_assert(kSentinelMetaBytes >= 1920u);
 
 struct CachedPeer {
     uint64_t header[6];  // header[0..4]: TileXR WRITE SQE; header[5]: validated remote ctrl_base
@@ -68,9 +123,9 @@ __aicore__ inline Groups groups(uint32_t n, uint32_t flags = 0u) {
 // Dynamic cross-pool Combine Reduce helper sizing for 5-pool execution:
 // - In fused 32-core Dispatch+Combine mode (kFlagFusedDispatchCombine32), all 32
 //   last AIV cores transition from Dispatch (16 TX + 16 RX) into Combine
-//   (16 Send + 16 Reduce), so Pool W is never borrowed.
-// - In legacy 16D+16C mode, idle Pool W AIVs join after S_end as dedicated Reduce
-//   helpers [nc, nc + nw).
+//   (8 Send + 24 Reduce), so Pool W is never borrowed.
+// - In legacy 16D+16C mode, idle Pool W AIVs join after W_end (sentinel) or
+//   S_end (non-sentinel) as dedicated Reduce helpers [nc, nc + nw).
 __aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw, uint32_t flags = 0u) {
     if (is_fused_dc32(flags)) {
         return kFusedDispatchCombinePoolSize;
@@ -152,6 +207,74 @@ __aicore__ inline ReduceRange reduce_range(uint32_t id, uint32_t n, uint32_t num
     return {begin, begin + q + (c_id < r ? 1u : 0u), 1u};
 }
 
+// Stage 15R: Latin-square rotated token assignment for 5-pool R cores over
+// [s_total, num_tokens) so g.reduce=16 never resonates with (rank % 16)
+// balanced routing (eliminates slow-rank concentration on 1-2 R cores).
+__aicore__ inline uint32_t sentinel_rotated_token(uint32_t s_total, uint32_t slot,
+                                                  uint32_t g_reduce, uint32_t chunk) {
+    uint32_t off = slot + (chunk % g_reduce);
+    if (off >= g_reduce) off -= g_reduce;
+    return s_total + chunk * g_reduce + off;
+}
+__aicore__ inline uint32_t sentinel_rotated_count(uint32_t s_total, uint32_t num_tokens,
+                                                  uint32_t slot, uint32_t g_reduce) {
+    if (s_total >= num_tokens || !g_reduce) return 0u;
+    const uint32_t rem = num_tokens - s_total;
+    const uint32_t full = rem / g_reduce;
+    const uint32_t tail = rem % g_reduce;
+    uint32_t off = slot + (full % g_reduce);
+    if (off >= g_reduce) off -= g_reduce;
+    return full + (off < tail ? 1u : 0u);
+}
+
+// Stage 15C/15H/15O/15P/15R/15T sentinel token assignment:
+// - When dedicated reducers >= 16:
+//   - Standalone (collab_5pool == false): give 100% of tokens to R0..R(g.reduce-1)
+//     so late-entering S1..S(g.send-1) never straggle the critical path (bit-identical
+//     to locked golden Stage 15E).
+//   - 5-pool (collab_5pool == true, Stage 15T): uniform 1/(g.reduce + g.send - 1)
+//     split across all Reduce workers (zero head_start magic constants, general
+//     across any BS / F=0,1,2 / EP): S1..S(g.send-1) take earliest-arriving
+//     contiguous prefix [0, s_total) and R0..R(g.reduce-1) take Latin-square
+//     rotated suffix [s_total, num_tokens).
+__aicore__ inline uint32_t sentinel_collab_prefix(uint32_t n, uint32_t num_tokens,
+                                                  bool collab_5pool, uint32_t flags = 0u) {
+    if (!collab_5pool || !num_tokens || n <= 1u) return 0u;
+    const auto g = groups(n, flags);
+    if (!g.send || g.reduce < 16u || g.send <= 1u) return 0u;
+    const uint32_t collab = g.send - 1u;
+    // Pure 32-bit math to avoid CCE __multi3 64-bit udiv lowering.
+    return (num_tokens * collab) / (g.reduce + collab);
+}
+__aicore__ inline ReduceRange sentinel_reduce_range(uint32_t id, uint32_t n, uint32_t num_tokens,
+                                                    bool collab_5pool = false,
+                                                    uint32_t flags = 0u) {
+    if (!num_tokens) return {0u, 0u, 1u};
+    if (n <= 1u) return {0u, num_tokens, 1u};
+    if (id == 0u) return {num_tokens, num_tokens, 1u};
+    const auto g = groups(n, flags);
+    if (!g.send || !g.reduce) return {num_tokens, num_tokens, 1u};
+    if (g.reduce >= 16u) {
+        const uint32_t s_total = sentinel_collab_prefix(n, num_tokens, collab_5pool, flags);
+        const uint32_t collab = g.send - 1u;
+        if (id >= g.send) {
+            const uint32_t slot = id - g.send;
+            const uint32_t begin = s_total + slot;
+            return begin < num_tokens ? ReduceRange{begin, num_tokens, g.reduce}
+                                      : ReduceRange{num_tokens, num_tokens, 1u};
+        }
+        if (s_total == 0u) return {num_tokens, num_tokens, 1u};
+        const uint32_t c_id = id - 1u;
+        const uint32_t q = s_total / collab, r = s_total % collab;
+        const uint32_t begin = c_id * q + (c_id < r ? c_id : r);
+        return {begin, begin + q + (c_id < r ? 1u : 0u), 1u};
+    }
+    const uint32_t slot = reduce_slot(id, n, flags);
+    const uint32_t total = reduce_workers(n);
+    return slot < num_tokens ? ReduceRange{slot, num_tokens, total}
+                             : ReduceRange{num_tokens, num_tokens, 1u};
+}
+
 struct Segment { uint32_t begin, end; };
 __aicore__ inline Segment partition(uint32_t valid, uint32_t b, uint32_t id, uint32_t n) {
     const uint32_t q = valid / n, rem = valid % n;
@@ -224,8 +347,10 @@ inline constexpr uint32_t kSimtMaxRows = kSimtThreads;
 inline constexpr uint32_t kMaxDoorbellWqes = kSimtMaxRows;
 inline constexpr uint32_t kMaxDeferredMteJobs = 384u;
 inline constexpr uint32_t kDeferredMteBytes = kMaxDeferredMteJobs * 16u;
+inline constexpr uint32_t kSentinelStatusOffset = kCopyOffset + 32u;
 inline constexpr uint32_t kSimtStopResultOffset = kCopyOffset + 64u;
 inline constexpr uint32_t kSimtReadyResultOffset = kCopyOffset + 96u;
+static_assert(kSentinelStatusOffset + 32u <= kSimtStopResultOffset);
 static_assert(kSimtStopResultOffset + 32u <= kSimtReadyResultOffset);
 static_assert(kSimtReadyResultOffset + 32u <= kRowCacheOffset);
 
@@ -240,10 +365,10 @@ static_assert(sizeof(SimtMteJob) == 16u);
 
 struct alignas(64) SimtBatchHeader {
     uint64_t z_base, z_bytes;
-    uint64_t self_return_base, return_bytes;
+    uint64_t self_return_base, return_bytes, return_bank_offset;
     uint64_t shared_out_base, shared_out_bytes;
     uint64_t max_return_id;
-    uint32_t row_bytes, num_ranks, self_rank, max_tokens, num_tokens, num_topk;
+    uint32_t row_bytes, return_row_stride, num_ranks, self_rank, max_tokens, num_tokens, num_topk;
     uint32_t block_count, total_rows, start_head, uniform16;
     uint32_t slot[kRowBatchBlocks];
     uint32_t begin[kRowBatchBlocks];
@@ -352,6 +477,14 @@ __aicore__ inline UBPlan ub_plan(const ShapeConfig& s, bool fp32, bool rms,
     p.used = p.square + (rms ? 256u : 0u);
     p.ok = p.used <= UBSizeBytes;
     return p;
+}
+
+__aicore__ inline bool sentinel_reduce_eligible(const RunConfig& run, uint32_t workers) {
+    return DEEP_GEMM_COMBINE_SENTINEL_REDUCE &&
+        workers > 1u && run.shape.num_ranks > 1u &&
+        run.shape.num_topk <= 6u &&
+        !run.output_is_fp32 && !run.enable_rms_norm &&
+        ub_plan(run.shape, false, false).q == run.shape.hidden;
 }
 
 __aicore__ inline PoolPrivateSizes private_sizes(

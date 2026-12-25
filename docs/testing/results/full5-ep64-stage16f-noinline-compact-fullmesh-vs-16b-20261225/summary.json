@@ -1,0 +1,181 @@
+{
+  "stage": "16F",
+  "date": "2026-12-25",
+  "topology": "EP64_8x8_cross_cabinet_4plus4",
+  "cann_version": "9.2.2",
+  "candidate_commit": "263540d61097159b7018fcf10f636f9ab6ddcf66",
+  "baseline_commit": "82fcaff5b1dfa8cd883e41fceed59431cd41c0ea",
+  "reference_16e_commit": "8db147ab95d98217d4f446ec6f6d9b2c8a57d536",
+  "binary_bytes": {
+    "16B_full5_distributed_o": 1262608,
+    "16E_full5_distributed_o": 1287440,
+    "16F_full5_distributed_o": 1247744,
+    "16F_minus_16E_bytes": -39696,
+    "16F_minus_16B_bytes": -14864,
+    "16B_full5_distributed_profiled_o": 1706840,
+    "16E_full5_distributed_profiled_o": 1743960,
+    "16F_full5_distributed_profiled_o": 1708408,
+    "16F_full5_distributed_host": 224568
+  },
+  "clean_run": true,
+  "verify_all_modes": "64/64 PASS x 2 epochs (global_max_rel=0.003891)",
+  "shared_0": {
+    "cold_l2_20r": {
+      "pure_16b": {
+        "all_ranks_mean_us": 720.52,
+        "slowest_p50_us": 739.02,
+        "slowest_mean_us": 738.11,
+        "slowest_min_us": 733.29,
+        "slowest_p95_us": 745.33
+      },
+      "16f_mesh": {
+        "all_ranks_mean_us": 724.41,
+        "slowest_p50_us": 742.50,
+        "slowest_mean_us": 742.51,
+        "slowest_min_us": 736.64,
+        "slowest_p95_us": 752.47
+      },
+      "delta_16f_minus_16b": {
+        "all_ranks_mean_us": 3.89,
+        "slowest_p50_us": 3.48,
+        "slowest_mean_us": 4.40,
+        "slowest_min_us": 3.35,
+        "slowest_p95_us": 7.14
+      },
+      "ref_16e_mesh": {
+        "all_ranks_mean_us": 722.55,
+        "slowest_p50_us": 740.73,
+        "slowest_mean_us": 740.59,
+        "slowest_min_us": 733.38,
+        "slowest_p95_us": 748.23
+      }
+    },
+    "profile_8r": {
+      "pure_16b": {
+        "all_ranks_mean_us": 722.85,
+        "slowest_p50_us": 739.48,
+        "slowest_mean_us": 740.86,
+        "slowest_min_us": 737.66,
+        "slowest_p95_us": 748.75
+      },
+      "16f_mesh": {
+        "all_ranks_mean_us": 724.60,
+        "slowest_p50_us": 744.71,
+        "slowest_mean_us": 742.83,
+        "slowest_min_us": 737.72,
+        "slowest_p95_us": 746.24
+      }
+    },
+    "profile_ep10_64rank": {
+      "pure_16b": {
+        "d_end": {"min": 168.13, "p50": 174.01, "mean": 173.70, "p95": 176.49, "max": 177.41},
+        "g_end": {"min": 650.27, "p50": 663.30, "mean": 664.74, "p95": 678.49, "max": 699.38},
+        "c_end": {"min": 715.76, "p50": 723.84, "mean": 724.75, "p95": 734.42, "max": 746.30},
+        "dd_minus_g": {"min": 25.93, "p50": 35.91, "mean": 35.35, "p95": 41.50, "max": 43.91},
+        "c_minus_g": {"min": 46.18, "p50": 59.46, "mean": 60.01, "p95": 67.21, "max": 68.42},
+        "rd_minus_dd": {"min": 13.66, "p50": 20.64, "mean": 20.43, "p95": 24.92, "max": 28.39},
+        "c_end_minus_rd": {"min": 3.82, "p50": 4.21, "mean": 4.24, "p95": 4.69, "max": 5.08},
+        "per_node_d_end": [174.66, 174.61, 173.94, 173.30, 172.16, 172.38, 174.99, 173.56],
+        "per_node_g_end": [663.79, 666.11, 667.84, 662.66, 665.75, 665.88, 662.96, 662.93]
+      },
+      "16f_mesh": {
+        "d_end": {"min": 169.59, "p50": 177.36, "mean": 177.26, "p95": 184.37, "max": 186.28},
+        "g_end": {"min": 655.53, "p50": 667.47, "mean": 668.53, "p95": 685.12, "max": 694.93},
+        "c_end": {"min": 716.83, "p50": 725.75, "mean": 727.08, "p95": 739.36, "max": 742.37},
+        "dd_minus_g": {"min": 26.47, "p50": 33.59, "mean": 34.98, "p95": 43.36, "max": 45.70},
+        "c_minus_g": {"min": 45.72, "p50": 59.02, "mean": 58.55, "p95": 62.90, "max": 65.57},
+        "rd_minus_dd": {"min": 11.14, "p50": 19.55, "mean": 19.50, "p95": 24.68, "max": 25.49},
+        "c_end_minus_rd": {"min": 3.71, "p50": 4.00, "mean": 4.08, "p95": 4.62, "max": 4.76},
+        "per_node_d_end": [174.38, 171.93, 179.51, 179.29, 174.06, 173.22, 183.01, 182.67],
+        "per_node_g_end": [674.95, 669.53, 667.00, 665.22, 669.04, 666.15, 671.89, 664.43],
+        "send_audit": {
+          "rank0_fm_rows": [380, 387],
+          "rank0_clos_rows": [377, 394],
+          "rank0_fm_minus_clos_p50": 1.5,
+          "slowest_rank15_fm_rows": [381, 394],
+          "slowest_rank15_clos_rows": [377, 394],
+          "slowest_rank15_fm_minus_clos_p50": 0.8
+        }
+      }
+    }
+  },
+  "shared_1": {
+    "cold_l2_20r": {
+      "pure_16b": {
+        "all_ranks_mean_us": 781.30,
+        "slowest_p50_us": 792.72,
+        "slowest_mean_us": 792.58,
+        "slowest_min_us": 789.67,
+        "slowest_p95_us": 797.09
+      },
+      "16f_mesh": {
+        "all_ranks_mean_us": 782.20,
+        "slowest_p50_us": 792.41,
+        "slowest_mean_us": 792.65,
+        "slowest_p95_us": 801.10
+      },
+      "delta_16f_minus_16b": {
+        "all_ranks_mean_us": 0.90,
+        "slowest_p50_us": -0.31,
+        "slowest_mean_us": 0.07,
+        "slowest_p95_us": 4.01
+      },
+      "ref_16e_mesh": {
+        "all_ranks_mean_us": 783.14,
+        "slowest_p50_us": 794.17,
+        "slowest_mean_us": 793.88,
+        "slowest_min_us": 790.89,
+        "slowest_p95_us": 797.34
+      }
+    },
+    "profile_8r": {
+      "pure_16b": {
+        "all_ranks_mean_us": 782.35,
+        "slowest_p50_us": 793.70,
+        "slowest_mean_us": 793.64,
+        "slowest_min_us": 789.31,
+        "slowest_p95_us": 797.88
+      },
+      "16f_mesh": {
+        "all_ranks_mean_us": 782.50,
+        "slowest_p50_us": 792.53,
+        "slowest_mean_us": 792.35,
+        "slowest_min_us": 789.57,
+        "slowest_p95_us": 794.79
+      }
+    },
+    "profile_ep10_64rank": {
+      "pure_16b": {
+        "d_end": {"min": 167.00, "p50": 171.31, "mean": 171.47, "p95": 175.01, "max": 177.80},
+        "g_end": {"min": 707.93, "p50": 717.59, "mean": 717.93, "p95": 728.13, "max": 733.43},
+        "c_end": {"min": 773.25, "p50": 782.00, "mean": 783.24, "p95": 792.63, "max": 795.44},
+        "dd_minus_g": {"min": 26.35, "p50": 31.88, "mean": 32.08, "p95": 36.48, "max": 39.81},
+        "c_minus_g": {"min": 60.04, "p50": 65.42, "mean": 65.31, "p95": 69.58, "max": 71.48},
+        "rd_minus_dd": {"min": 19.75, "p50": 29.14, "mean": 29.10, "p95": 34.24, "max": 35.12},
+        "c_end_minus_rd": {"min": 3.74, "p50": 4.11, "mean": 4.14, "p95": 4.58, "max": 4.96},
+        "per_node_d_end": [170.37, 170.02, 170.58, 171.95, 170.13, 171.27, 173.90, 173.55],
+        "per_node_g_end": [719.65, 714.60, 719.15, 719.27, 721.23, 714.29, 715.69, 719.56]
+      },
+      "16f_mesh": {
+        "d_end": {"min": 167.83, "p50": 172.07, "mean": 172.18, "p95": 175.07, "max": 175.51},
+        "g_end": {"min": 707.61, "p50": 717.73, "mean": 717.38, "p95": 723.24, "max": 725.60},
+        "c_end": {"min": 773.46, "p50": 785.04, "mean": 785.17, "p95": 791.65, "max": 792.47},
+        "dd_minus_g": {"min": 22.34, "p50": 32.70, "mean": 33.13, "p95": 37.12, "max": 41.69},
+        "c_minus_g": {"min": 61.51, "p50": 67.30, "mean": 67.79, "p95": 73.90, "max": 75.22},
+        "rd_minus_dd": {"min": 22.67, "p50": 30.60, "mean": 30.73, "p95": 35.23, "max": 40.42},
+        "c_end_minus_rd": {"min": 3.57, "p50": 3.85, "mean": 3.94, "p95": 4.25, "max": 8.36},
+        "per_node_d_end": [172.51, 172.60, 173.22, 172.59, 172.23, 172.35, 171.79, 170.14],
+        "per_node_g_end": [716.52, 718.99, 715.05, 719.18, 717.57, 717.48, 717.22, 717.02],
+        "send_audit": {
+          "rank0_fm_rows": [443, 457],
+          "rank0_clos_rows": [441, 457],
+          "rank0_fm_minus_clos_p50": -1.6,
+          "slowest_rank13_fm_rows": [445, 458],
+          "slowest_rank13_clos_rows": [441, 454],
+          "slowest_rank13_fm_minus_clos_p50": 1.1
+        }
+      }
+    }
+  },
+  "verdict": "MIXED / SPLIT-VERDICT: 16F shrank full5_distributed.o by -39.7 KB (-14.9 KB smaller than pure 16B) and on --shared 1 completely recovered 16E's slowest-rank tax (-1.76 us vs 16E), beating/tying pure 16B on Cold L2 slowest_p50 (792.41 vs 792.72, -0.31 us) and Profile 8r (792.53 vs 793.70, -1.17 us; p95 -3.09 us; Ep10 max -2.97 us). However, on --shared 0, 16F regressed +3.89 / +3.48 us vs pure 16B (724.41 / 742.50 vs 720.52 / 739.02, A-B-A-B reproducible) EVEN THOUGH Combine itself (C_end - G_end) was -1.46 us FASTER than pure 16B (58.55 vs 60.01 us, p95 -4.31 us). The entire --shared 0 regression came from D_end (+3.56 us: 177.26 vs 173.70) -> G_end (+3.79 us: 668.53 vs 664.74)."
+}

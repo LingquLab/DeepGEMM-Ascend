@@ -1768,7 +1768,7 @@ void check_five_pool_completion(
         }
 
         // Combine private progress & worker errors
-        const uint32_t eff_c = c::effective_pool_size(run);
+        const uint32_t eff_c = c::full5_combine_total_workers(run);
         const auto cg = c::groups(eff_c, run.flags);
         const auto cp = c::private_layout(run.shape.num_block_slots, eff_c, world, run.flags);
         auto rcp = [&](uint64_t idx) -> uint32_t {

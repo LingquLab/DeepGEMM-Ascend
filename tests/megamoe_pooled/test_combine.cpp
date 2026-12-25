@@ -979,6 +979,10 @@ static void test_partition_and_capacity() {
     REQUIRE(c::full5_combine_total_workers(24u, 8u) == 32u);
     REQUIRE(c::full5_combine_total_workers(16u, 0u) == 16u);
     REQUIRE(c::full5_combine_total_workers(8u, 8u) == 8u);
+    REQUIRE(c::full5_combine_total_workers(0u, 16u, kFlagFusedDispatchCombine32) ==
+            (DEEP_GEMM_FUSED_COMBINE_BORROW_W ? 48u : 32u));
+    REQUIRE(c::groups(48u, kFlagFusedDispatchCombine32).send == kFusedCombineSendWorkers);
+    REQUIRE(c::groups(48u, kFlagFusedDispatchCombine32).reduce == 48u - kFusedCombineSendWorkers);
     REQUIRE(c::reduce_workers(48u) == 47u && c::reduce_range(0u, 48u, 1024u).count() == 0u);
     REQUIRE(c::reduce_range(8u, 48u, 1024u).count() == 23u && c::reduce_range(47u, 48u, 1024u).count() == 22u);
     REQUIRE(c::reduce_range(1u, 48u, 1024u).count() == 19u && c::reduce_range(7u, 48u, 1024u).count() == 18u);

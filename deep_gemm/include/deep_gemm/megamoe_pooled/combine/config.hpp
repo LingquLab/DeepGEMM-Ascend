@@ -32,6 +32,9 @@ namespace deep_gemm::megamoe_pooled::combine {
 #ifndef DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND
 #define DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND 1
 #endif
+#ifndef DEEP_GEMM_FUSED_COMBINE_BORROW_W
+#define DEEP_GEMM_FUSED_COMBINE_BORROW_W 1
+#endif
 inline constexpr uint32_t kSentinelPendingWindow = 64u;
 inline constexpr uint32_t kSentinelBatchLimit = 8u;
 inline constexpr uint32_t kSentinelMetaChunk = 1024u;
@@ -112,8 +115,10 @@ __aicore__ inline uint32_t effective_pool_size(const RunConfig& run) {
 __aicore__ inline Groups groups(uint32_t n, uint32_t flags = 0u) {
     if (!n || n > kMaxAIVCores) return {};
     if (n == 1u) return {1u, 1u};
-    if (is_fused_dc32(flags) && n == kFusedDispatchCombinePoolSize) {
-        return {kFusedCombineSendWorkers, kFusedCombineReduceWorkers};
+    if (is_fused_dc32(flags) && n >= kFusedDispatchCombinePoolSize) {
+        return kFusedCombineSendWorkers < n
+            ? Groups{kFusedCombineSendWorkers, n - kFusedCombineSendWorkers}
+            : Groups{};
     }
     const uint32_t s = DEEP_GEMM_COMBINE_SEND_WORKERS != 0 ?
         DEEP_GEMM_COMBINE_SEND_WORKERS : (n > 16u ? 8u : n / 2u);
@@ -121,14 +126,20 @@ __aicore__ inline Groups groups(uint32_t n, uint32_t flags = 0u) {
 }
 
 // Dynamic cross-pool Combine Reduce helper sizing for 5-pool execution:
-// - In fused 32-core Dispatch+Combine mode (kFlagFusedDispatchCombine32), all 32
-//   last AIV cores transition from Dispatch (16 TX + 16 RX) into Combine
-//   (8 Send + 24 Reduce), so Pool W is never borrowed.
+// - In fused 32-core Dispatch+Combine mode (kFlagFusedDispatchCombine32), the last
+//   32 AIV cores transition from Dispatch into Combine (16 Send + 16 native Reduce).
+//   When DEEP_GEMM_FUSED_COMBINE_BORROW_W == 1 (Stage 16A), idle Pool W AIVs join
+//   AFTER G_end (zero GMM interference) as additional Reduce helpers [32, 32 + nw)
+//   for 47R tail harvesting (15 S + 16 native R + 16 W).
 // - In legacy 16D+16C mode, idle Pool W AIVs join after W_end (sentinel) or
 //   S_end (non-sentinel) as dedicated Reduce helpers [nc, nc + nw).
 __aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw, uint32_t flags = 0u) {
     if (is_fused_dc32(flags)) {
-        return kFusedDispatchCombinePoolSize;
+        const uint32_t base = kFusedDispatchCombinePoolSize;
+        if (DEEP_GEMM_FUSED_COMBINE_BORROW_W && nw >= 1u && base + nw <= kMaxAIVCores) {
+            return base + nw;
+        }
+        return base;
     }
     if (nc >= 16u && nw >= 1u && nc + nw <= kMaxAIVCores &&
         groups(nc + nw, flags).send == groups(nc, flags).send) {
@@ -138,7 +149,12 @@ __aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw,
 }
 __aicore__ inline uint32_t full5_combine_total_workers(const RunConfig& run) {
     if (is_fused_dc32(run)) {
-        return effective_pool_size(run);
+        const uint32_t base = effective_pool_size(run);
+        const uint32_t nw = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)];
+        if (DEEP_GEMM_FUSED_COMBINE_BORROW_W && nw >= 1u && base + nw <= kMaxAIVCores) {
+            return base + nw;
+        }
+        return base;
     }
     return full5_combine_total_workers(
         run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)],

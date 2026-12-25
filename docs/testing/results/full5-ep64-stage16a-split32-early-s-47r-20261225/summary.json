@@ -1,0 +1,128 @@
+{
+  "stage": "16A",
+  "date": "2026-12-25",
+  "topology": "EP64_8x8_cross_cabinet_4plus4",
+  "cann_version": "9.2.2",
+  "workload": {
+    "tokens": 1024,
+    "local_experts": 6,
+    "total_experts": 384,
+    "topk": 6,
+    "hidden": 5120,
+    "intermediate": 2304,
+    "split32": 1,
+    "gmm_opt": 737,
+    "cold_l2": 1,
+    "cores": "32G+16W+32D+16S+0C",
+    "qp_ports": "d_split=24:8, c_split=16:0"
+  },
+  "candidate": {
+    "label": "16A-47R",
+    "branch": "origin/combine-merge",
+    "commit": "a6673b5b40d502d8ab4dc987b1ee3c5ddcc44546",
+    "features": [
+      "S1..S15 skip URMA CQE tail_wait after last doorbell and poll CQE lazily in reduce_sentinel()",
+      "split32 borrows 16 idle Pool W AIVs (32..47) after G_end (31R -> 47R, 1 us quiet wait, zero bank clearing)"
+    ]
+  },
+  "baseline": {
+    "label": "15V-31R (new dev)",
+    "branch": "origin/codex/megamoe-pooled-dev",
+    "commit": "17fe8c047099a22d40a38ff67ee8b393d829172c",
+    "merged_dev_commit": "a4ddef3"
+  },
+  "verdict": "NO_GO_DIRECT_MERGE_SPLIT_FOR_16B",
+  "shared_1": {
+    "F": 1,
+    "B": 76,
+    "verify": {
+      "candidate": "64/64 PASS x 2 epochs (global_max_rel=0.003891)",
+      "baseline": "64/64 PASS x 2 epochs (global_max_rel=0.003891)"
+    },
+    "cold_l2_20r": {
+      "candidate": {"slowest_p50_us": 795.51, "slowest_mean_us": 795.80, "slowest_min_us": 791.53, "slowest_p95_us": 802.31, "all_ranks_mean_us": 783.75},
+      "baseline": {"slowest_p50_us": 796.69, "slowest_mean_us": 796.68, "slowest_min_us": 792.79, "slowest_p95_us": 800.12, "all_ranks_mean_us": 786.02},
+      "delta_us": {"slowest_p50": -1.18, "slowest_mean": -0.88, "slowest_min": -1.26, "slowest_p95": 2.19, "all_ranks_mean": -2.27}
+    },
+    "profile_8r_and_ep10": {
+      "candidate": {
+        "bench_slowest_p50_us": 794.28,
+        "bench_slowest_mean_us": 793.93,
+        "bench_slowest_min_us": 786.76,
+        "bench_slowest_p95_us": 800.20,
+        "bench_all_ranks_mean_us": 780.38,
+        "ep10_c_end_us": {"min": 772.13, "p50": 781.59, "mean": 782.11, "p95": 790.72, "max": 796.73, "skew": 24.60, "slowest_rank": 7, "fastest_rank": 35},
+        "ep10_g_end_us": {"min": 702.08, "p50": 711.73, "mean": 712.08, "p95": 719.69, "max": 723.49},
+        "ep10_c_minus_g_us": {"min": 61.71, "p50": 70.40, "mean": 70.03, "p95": 74.66, "max": 75.76},
+        "ep10_rd_minus_dd_us": {"min": 22.43, "p50": 30.61, "mean": 30.36, "p95": 35.12, "max": 37.37},
+        "cluster_means_us": {"D_end": 170.3, "W_end": 393.0, "G_end": 712.1, "data_done": 743.6, "first_red": 710.0, "red_dur": 63.9, "C_end": 782.1},
+        "slowest_rank_rd_to_cend_us": 7.4,
+        "trace_rank0": {"max_c_tid": 47, "S_toks_sum": 164, "S_fr_minus_dd_us": [5.9, 19.5, 25.1], "R_toks_sum": 468, "W_toks_sum": 392, "W_ut_p50": 1.175, "gmm_n_ov": 0},
+        "trace_slowest_rank7": {"max_c_tid": 47, "S_toks_sum": 187, "S_fr_minus_dd_us": [0.6, 16.9, 42.3], "R_toks_sum": 425, "W_toks_sum": 412, "W_ut_p50": 1.307, "gmm_n_ov": 0}
+      },
+      "baseline": {
+        "bench_slowest_p50_us": 796.61,
+        "bench_slowest_mean_us": 796.44,
+        "bench_slowest_min_us": 791.40,
+        "bench_slowest_p95_us": 801.16,
+        "bench_all_ranks_mean_us": 784.52,
+        "ep10_c_end_us": {"min": 778.06, "p50": 785.48, "mean": 785.95, "p95": 792.83, "max": 798.60, "skew": 20.54, "slowest_rank": 43, "fastest_rank": 21},
+        "ep10_g_end_us": {"min": 703.96, "p50": 713.33, "mean": 713.24, "p95": 720.67, "max": 727.73},
+        "ep10_c_minus_g_us": {"min": 63.84, "p50": 73.43, "mean": 72.71, "p95": 77.44, "max": 81.80},
+        "ep10_rd_minus_dd_us": {"min": 31.32, "p50": 37.99, "mean": 37.56, "p95": 41.54, "max": 43.38},
+        "cluster_means_us": {"D_end": 169.8, "W_end": 394.1, "G_end": 713.2, "data_done": 742.4, "first_red": 706.9, "red_dur": 73.1, "C_end": 786.0},
+        "slowest_rank_rd_to_cend_us": 5.5
+      }
+    }
+  },
+  "shared_0": {
+    "F": 0,
+    "B": 68,
+    "verify": {
+      "candidate": "64/64 PASS x 2 epochs (global_max_rel=0.003891)",
+      "baseline": "64/64 PASS x 2 epochs (global_max_rel=0.003891)"
+    },
+    "cold_l2_20r": {
+      "candidate": {"slowest_p50_us": 745.00, "slowest_mean_us": 743.59, "slowest_min_us": 736.14, "slowest_p95_us": 749.56, "all_ranks_mean_us": 725.25},
+      "baseline": {"slowest_p50_us": 737.71, "slowest_mean_us": 738.64, "slowest_min_us": 732.70, "slowest_p95_us": 745.91, "all_ranks_mean_us": 727.05},
+      "delta_us": {"slowest_p50": 7.29, "slowest_mean": 4.95, "slowest_min": 3.44, "slowest_p95": 3.65, "all_ranks_mean": -1.80}
+    },
+    "profile_8r_and_ep10": {
+      "candidate": {
+        "bench_slowest_p50_us": 742.48,
+        "bench_slowest_mean_us": 742.37,
+        "bench_slowest_min_us": 737.09,
+        "bench_slowest_p95_us": 751.91,
+        "bench_all_ranks_mean_us": 726.17,
+        "ep10_c_end_us": {"min": 718.69, "p50": 726.96, "mean": 727.80, "p95": 739.17, "max": 749.06, "skew": 30.38, "slowest_rank": 42, "fastest_rank": 41},
+        "ep10_g_end_us": {"min": 654.56, "p50": 662.81, "mean": 664.82, "p95": 684.40, "max": 698.85},
+        "ep10_c_minus_g_us": {"min": 50.21, "p50": 63.98, "mean": 62.98, "p95": 66.69, "max": 69.42},
+        "ep10_rd_minus_dd_us": {"min": 4.60, "p50": 16.78, "mean": 16.55, "p95": 25.60, "max": 30.89},
+        "ep10_c_end_minus_rd_us": {"min": 5.03, "p50": 7.54, "mean": 7.62, "p95": 10.57, "max": 11.03},
+        "cluster_means_us": {"D_end": 171.9, "W_end": 390.3, "G_end": 664.8, "data_done": 703.6, "first_red": 639.4, "red_dur": 80.7, "C_end": 727.8},
+        "slowest_rank_rd_to_cend_us": 6.5,
+        "trace_rank0": {"max_c_tid": 47, "S_dd_range_us": [687.0, 706.0], "S0_dd_us": 693.0, "S_toks_sum": 184, "S_fr_minus_dd_us": [-13.3, -9.1, 11.7], "R_toks_sum": 480, "W_toks_sum": 360, "W_ut_p50": 0.942, "gmm2_pre_mean": 12.74, "gmm2_ov_mean": 11.85},
+        "trace_slowest_rank42": {"max_c_tid": 47, "S_dd_range_us": [717.6, 724.1], "S0_dd_us": 719.0, "S_toks_sum": 120, "S_fr_minus_dd_us": [0.9, 8.5, 12.0], "R_toks_sum": 716, "W_toks_sum": 188, "W_ut_p50": 0.963, "gmm2_pre_mean": 13.26, "gmm2_ov_mean": 12.07}
+      },
+      "baseline": {
+        "bench_slowest_p50_us": 741.02,
+        "bench_slowest_mean_us": 738.68,
+        "bench_slowest_min_us": 734.05,
+        "bench_slowest_p95_us": 742.50,
+        "bench_all_ranks_mean_us": 728.90,
+        "ep10_c_end_us": {"min": 725.48, "p50": 730.94, "mean": 731.47, "p95": 737.94, "max": 739.53, "skew": 14.05, "slowest_rank": 36, "fastest_rank": 17},
+        "ep10_g_end_us": {"min": 652.52, "p50": 663.26, "mean": 665.63, "p95": 681.31, "max": 687.98},
+        "ep10_c_minus_g_us": {"min": 51.55, "p50": 67.38, "mean": 65.84, "p95": 72.71, "max": 74.85},
+        "ep10_rd_minus_dd_us": {"min": 22.13, "p50": 26.29, "mean": 26.84, "p95": 30.63, "max": 32.41},
+        "ep10_c_end_minus_rd_us": {"min": 4.77, "p50": 5.88, "mean": 5.95, "p95": 6.96, "max": 7.37},
+        "cluster_means_us": {"D_end": 172.1, "W_end": 391.4, "G_end": 665.6, "data_done": 698.7, "first_red": 644.0, "red_dur": 81.5, "C_end": 731.5},
+        "slowest_rank_rd_to_cend_us": 2.7
+      }
+    }
+  },
+  "stage_16b_recommendations": [
+    "Keep Feature 2 (borrowed 16W -> 47R post-G_end) intact: -3.7 to -3.8 us cluster mean with zero GMM interference.",
+    "Revert Feature 1 (lazy CQE poll on S1..S15): restore 15V tail_wait pre-claim + immediate data_done so S1..S15 avoid +8..42 us probe backoff stalls and +4.9..13 us data_done lag.",
+    "Optimize 48-worker finish/epilogue synchronization (C_end - red_done regressed +1.67 us mean / +3.66 us max from 5.88/7.37 us to 7.54/11.03 us)."
+  ]
+}

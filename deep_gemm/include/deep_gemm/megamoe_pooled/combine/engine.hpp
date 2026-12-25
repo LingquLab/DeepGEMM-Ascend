@@ -356,7 +356,8 @@ struct Engine {
             fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, s, ready, block.b);
             return;
         }
-        const auto segment = partition(block.valid, block.b, id, g.send);
+        const auto segment = partition_block(block.valid, block.b, block.kind,
+                                             id, g.send, shape.num_ranks, io.run.flags);
         const bool fm_routed = io.has_fullmesh() && block.kind == 0u;
         const uint32_t eff_begin = fm_routed ? 0u : segment.begin;
         const uint32_t eff_end = fm_routed ? block.valid : segment.end;
@@ -430,7 +431,8 @@ struct Engine {
                 fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, s, block_gen(b, slots), block.b);
                 return 0;
             }
-            const auto segment = partition(block.valid, block.b, id, g.send);
+            const auto segment = partition_block(block.valid, block.b, block.kind,
+                                             id, g.send, shape.num_ranks, io.run.flags);
             const bool fm = io.has_fullmesh();
             const uint32_t stride = fm
                 ? static_cast<uint32_t>(kRowSlotBytes)
@@ -501,7 +503,8 @@ struct Engine {
                 fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, s, block_gen(b, slots), block.b);
                 return 0;
             }
-            const auto segment = partition(block.valid, block.b, id, g.send);
+            const auto segment = partition_block(block.valid, block.b, block.kind,
+                                             id, g.send, shape.num_ranks, io.run.flags);
             const bool fm = io.has_fullmesh();
             const uint32_t stride = fm
                 ? static_cast<uint32_t>(kRowSlotBytes)

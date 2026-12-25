@@ -22,6 +22,7 @@ struct DeviceIO {
     // UB offset kQueueBytes with zero overlap.
     Queue data{0u}, control{kQueueBytes}, mesh{kQueueBytes};
     uint32_t mesh_peer = kNone;
+    bool use_fullmesh_ = false;
     MteRowOps mte_ops;
     SegmentMte<MteRowOps> mte;
     bool async_mte;
@@ -56,7 +57,10 @@ struct DeviceIO {
                 return;
             }
         }
-        if (data.build_peers(run, peer_channels, cache, nullptr, &mesh, &mesh_peer)) peers = cache;
+        if (data.build_peers(run, peer_channels, cache, nullptr, &mesh, &mesh_peer)) {
+            peers = cache;
+            use_fullmesh_ = (mesh_peer != kNone && mesh.sq != nullptr && mte_ops.ub.mesh_wqe_out != 0u);
+        }
         else configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID;
     }
 
@@ -325,9 +329,7 @@ struct DeviceIO {
         publish_pool_error(run, PoolId::kC, static_cast<ErrorCode>(e.code),
             static_cast<ObjectKind>(e.object_kind), e.object_id, e.expected, e.observed);
     }
-    __aicore__ bool has_fullmesh() const {
-        return mesh_peer != kNone && mesh.sq != nullptr && mte_ops.ub.mesh_wqe_out != 0u;
-    }
+    __aicore__ bool has_fullmesh() const { return use_fullmesh_; }
     __aicore__ uint32_t poll_data() {
         uint32_t polls = poll_completions(data);
         if (has_fullmesh()) polls += poll_completions(mesh);

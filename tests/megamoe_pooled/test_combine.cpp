@@ -3021,28 +3021,58 @@ static void test_stage16d_fullmesh7x1() {
     try { c::validate(run); } catch (const std::invalid_argument&) { rejected = true; }
     REQUIRE(rejected);
 
-    // 4. Exhaustive row ownership check across 16 Send workers for a 128-row routed block:
-    //    every row (self, intra-node, cross-node) must be claimed by EXACTLY 1 worker.
-    uint32_t row_claims[kBlockM]{};
-    uint32_t row_src[kBlockM]{};
-    for (uint32_t m = 0u; m < kBlockM; ++m) row_src[m] = m % world;
-    for (uint32_t w = 0u; w < senders; ++w) {
-        const auto seg = c::partition(kBlockM, 7u, w, senders);
-        // Path A: worker w's partition handles self + cross-node rows, skips intra-node peers.
-        for (uint32_t m = seg.begin; m < seg.end; ++m) {
-            const uint32_t sr = row_src[m];
-            const bool intra_peer = (sr != self) && ((sr >> 3u) == (self >> 3u));
-            if (!intra_peer) ++row_claims[m];
-        }
-        // Path B: FullMesh owners (w in 8..14) scan [0, kBlockM) for their single fm_peer.
-        if (w >= 8u && w <= 14u) {
-            const uint32_t fm_peer = (self & ~7u) | (((self & 7u) + 1u + (w - 8u)) & 7u);
-            for (uint32_t m = 0u; m < kBlockM; ++m) {
-                if (row_src[m] == fm_peer) ++row_claims[m];
+    // 4. Exhaustive Stage 16E 4:3 weighted FullMesh partition coverage + load-balance check:
+    //    - Exact 1x coverage for every valid in [1..128], every block rotation b in [0..15]
+    //    - Balanced total sent rows across all 16 workers over 48 routed blocks (EP64: ~384 each!)
+    //    - Shared blocks (kind == 1) remain evenly split (8 rows/block each).
+    for (uint32_t valid = 1u; valid <= kBlockM; ++valid) {
+        for (uint32_t b = 0u; b < senders; ++b) {
+            uint32_t covered = 0u;
+            uint32_t claims[kBlockM]{};
+            for (uint32_t w = 0u; w < senders; ++w) {
+                const auto seg = c::partition_block(valid, b, 0u, w, senders, world, flags);
+                REQUIRE(seg.begin <= seg.end && seg.end <= valid);
+                for (uint32_t m = seg.begin; m < seg.end; ++m) {
+                    ++claims[m];
+                    ++covered;
+                }
             }
+            REQUIRE(covered == valid);
+            for (uint32_t m = 0u; m < valid; ++m) REQUIRE(claims[m] == 1u);
         }
     }
-    for (uint32_t m = 0u; m < kBlockM; ++m) REQUIRE(row_claims[m] == 1u);
+    uint32_t worker_sent[16]{};
+    for (uint32_t b = 0u; b < 48u; ++b) {
+        uint32_t row_claims[kBlockM]{};
+        for (uint32_t w = 0u; w < senders; ++w) {
+            const auto seg = c::partition_block(kBlockM, b, 0u, w, senders, world, flags);
+            for (uint32_t m = seg.begin; m < seg.end; ++m) {
+                const uint32_t sr = (m * 13u + b * 17u) % world;
+                const bool intra_peer = (sr != self) && ((sr >> 3u) == (self >> 3u));
+                if (!intra_peer) { ++row_claims[m]; ++worker_sent[w]; }
+            }
+            if (w >= 8u && w <= 14u) {
+                const uint32_t fm_peer = (self & ~7u) | (((self & 7u) + 1u + (w - 8u)) & 7u);
+                for (uint32_t m = 0u; m < kBlockM; ++m) {
+                    const uint32_t sr = (m * 13u + b * 17u) % world;
+                    if (sr == fm_peer) { ++row_claims[m]; ++worker_sent[w]; }
+                }
+            }
+            // Shared blocks must stay evenly split (8 rows each).
+            const auto sh_seg = c::partition_block(kBlockM, b, 1u, w, senders, world, flags);
+            REQUIRE(sh_seg.end - sh_seg.begin == 8u);
+        }
+        for (uint32_t m = 0u; m < kBlockM; ++m) REQUIRE(row_claims[m] == 1u);
+    }
+    uint32_t min_sent = UINT32_MAX, max_sent = 0u, sum_sent = 0u;
+    for (uint32_t w = 0u; w < senders; ++w) {
+        min_sent = std::min(min_sent, worker_sent[w]);
+        max_sent = std::max(max_sent, worker_sent[w]);
+        sum_sent += worker_sent[w];
+    }
+    REQUIRE(sum_sent == 48u * kBlockM);
+    // All 16 workers stay tightly balanced around 384 rows (within +-12 rows, vs 448 vs 352 in 16D!).
+    REQUIRE(min_sent >= 372u && max_sent <= 396u);
 }
 
 int main() {

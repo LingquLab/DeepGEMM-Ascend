@@ -321,6 +321,41 @@ __aicore__ inline Segment partition(uint32_t valid, uint32_t b, uint32_t id, uin
     const uint32_t begin = i * q + (i < rem ? i : rem);
     return {begin, begin + q + (i < rem ? 1u : 0u)};
 }
+// Stage 16E: Under kFlagCombineFullmesh7x1, FullMesh owners (w in 8..14) send
+// 1/num_ranks of every routed block on their dedicated FullMesh QP. Weight
+// non-FM workers by num_ranks and FM workers by (num_ranks - n) (exact 4:3 on
+// EP64 16S, total weight n*(num_ranks - 7) = 16*57) so every Send worker
+// transmits the exact same expected row count (valid / n) while keeping shared
+// blocks (kind != 0, all self-MTE) evenly partitioned.
+__aicore__ inline Segment partition_fullmesh(uint32_t valid, uint32_t b,
+                                             uint32_t id, uint32_t n, uint32_t num_ranks) {
+    if (!valid || !n) return {0u, 0u};
+    if (num_ranks <= n || n < 15u) return partition(valid, b, id, n);
+    const uint32_t non_fm = n - 7u;
+    const uint32_t total_w = n * (num_ranks - 7u);
+    // O(1) two-group split: 9 non-FM workers share [0, split) evenly with total
+    // weight (n-7)*R; 7 FM workers share [split, valid) evenly with total weight
+    // 7*(R-n). Alternate front/back on odd/even b to eliminate row-order bias.
+    const uint32_t split = (valid * non_fm * num_ranks + ((b * 37u) % total_w)) / total_w;
+    const bool flip = (b & 1u) != 0u;
+    if (id >= 8u && id <= 14u) {
+        const auto seg = partition(valid - split, b, id - 8u, 7u);
+        const uint32_t off = flip ? 0u : split;
+        return {off + seg.begin, off + seg.end};
+    }
+    const uint32_t slot = id < 8u ? id : (id - 7u);
+    const auto seg = partition(split, b, slot, non_fm);
+    const uint32_t off = flip ? (valid - split) : 0u;
+    return {off + seg.begin, off + seg.end};
+}
+__aicore__ inline Segment partition_block(uint32_t valid, uint32_t b, uint32_t kind,
+                                          uint32_t id, uint32_t n,
+                                          uint32_t num_ranks, uint32_t flags) {
+    if (kind == 0u && is_combine_fullmesh(flags)) {
+        return partition_fullmesh(valid, b, id, n, num_ranks);
+    }
+    return partition(valid, b, id, n);
+}
 
 // Reserved for compatibility with workspace images prepared before S1.
 // Send progress now lives entirely in the worker's Engine.

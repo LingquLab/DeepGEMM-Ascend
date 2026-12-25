@@ -248,8 +248,8 @@ struct Observer : c::DeviceIO<Out, RMS> {
         return posted;
     }
     __aicore__ bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
-                                        uint64_t* block_goals, bool defer_mte = false,
-                                        uint64_t* mesh_goals = nullptr) {
+                                        uint32_t* block_goals, bool defer_mte = false,
+                                        uint32_t* mesh_goals = nullptr) {
         if (!sending) { mark(first_send, p::DeviceMemOps::now_cycle()); sending = true; }
         uint32_t total_rows = 0u, urma_count = 0u, mte_count = 0u, mesh_count = 0u;
         uint64_t vf_start = 0u, vf_end = 0u;
@@ -453,8 +453,8 @@ struct Observer : c::DeviceIO<Out, RMS> {
         return result;
     }
     __aicore__ bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
-                                        uint64_t* block_goals, bool defer_mte = false,
-                                        uint64_t* mesh_goals = nullptr) {
+                                        uint32_t* block_goals, bool defer_mte = false,
+                                        uint32_t* mesh_goals = nullptr) {
         const auto start = now();
         if (!sent) { mark(first_send, start); sent = true; }
         if (Base::data.staged) flush_data(1u);

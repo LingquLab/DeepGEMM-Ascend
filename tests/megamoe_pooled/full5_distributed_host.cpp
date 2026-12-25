@@ -204,7 +204,8 @@ struct Full5Options {
     bool fused_dc32() const { return split32 != 0u || (nd == p::kFusedDispatchCombinePoolSize && nc == 0u); }
     std::string effective_combine_intra() const {
         if (!combine_intra.empty()) return combine_intra;
-        return force_urma ? "clos" : "mte";
+        if (force_urma) return "clos";
+        return fused_dc32() ? "mesh" : "mte";
     }
     uint32_t world() const { return nnodes * local_ranks; }
     uint32_t rank() const { return node_rank * local_ranks + local_rank; }

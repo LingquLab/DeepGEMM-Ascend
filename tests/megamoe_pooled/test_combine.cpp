@@ -220,8 +220,8 @@ struct IO {
     }
     bool mte_idle() const { return mte.idle() && deferred_mte.empty(); }
     bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
-                             uint64_t* block_goals, bool defer_mte = false,
-                             uint64_t* mesh_goals = nullptr);
+                             uint32_t* block_goals, bool defer_mte = false,
+                             uint32_t* mesh_goals = nullptr);
     void select_rows(uint32_t s, uint32_t begin, uint32_t end, uint32_t ub_offset) {
         REQUIRE(begin < end && end <= kBlockM && ub_offset + (end - begin) * sizeof(RowDesc) <= c::kRowCacheBytes);
         row_slot = s; row_begin = begin; row_end = end; row_ub_offset = ub_offset;
@@ -671,7 +671,7 @@ bool IO::send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t&
     return true;
 }
 bool IO::send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
-                             uint64_t* block_goals, bool defer_mte, uint64_t* mesh_goals) {
+                             uint32_t* block_goals, bool defer_mte, uint32_t* mesh_goals) {
     if (mesh_goals) {
         for (uint32_t k = 0; k < count; ++k) mesh_goals[k] = 0u;
     }

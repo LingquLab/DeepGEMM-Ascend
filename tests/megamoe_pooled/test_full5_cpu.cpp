@@ -801,8 +801,8 @@ struct Full5CombineIO {
     bool has_fullmesh() const { return false; }
     bool mte_idle() const { return true; }
     bool poll_all_ready_fast(bool& ready_out) const { ready_out = false; return false; }
-    bool send_prepared_batch(const comb::PreparedBlock*, uint32_t, uint64_t*, bool = false,
-                             uint64_t* = nullptr) { return false; }
+    bool send_prepared_batch(const comb::PreparedBlock*, uint32_t, uint32_t*, bool = false,
+                             uint32_t* = nullptr) { return false; }
     bool is_mte_peer(uint32_t peer) const { return peer == run.shape.rank; }
     void flush_ready() {}
     uint32_t service() { return 0u; }

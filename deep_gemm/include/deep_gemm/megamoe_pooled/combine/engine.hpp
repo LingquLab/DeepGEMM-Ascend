@@ -22,13 +22,13 @@ enum class StopSite { step, segment, ack, free_slot, notify, reduce, finish };
 struct CombinePushState {
     uint32_t block, next, end, kind;
     uint32_t seg_begin, seg_end;
-    uint64_t completion, mesh_completion;
+    uint32_t completion, mesh_completion;
     bool active;
 };
 
 struct PendingCompletion {
-    uint64_t goal;
-    uint64_t mesh_goal;
+    uint32_t goal;
+    uint32_t mesh_goal;
     uint32_t block;
 };
 inline constexpr uint32_t kLocalStopInterval = 16u;
@@ -438,8 +438,7 @@ struct Engine {
                 ? static_cast<uint32_t>(kRowSlotBytes)
                 : (((segment.end - segment.begin) * sizeof(RowDesc) + 31u) & ~31u);
             if (!fm && count && ub_used + stride > kRowCacheBytes) break;
-            out[count++] = {block.b, s, segment.begin, segment.end, block.kind,
-                            fm ? 0u : ub_used, block.valid, fm ? ub_used : 0u};
+            out[count++] = {block.b, s, segment.begin, segment.end, block.kind, ub_used, block.valid};
             ub_used += stride;
         }
         return count;
@@ -510,8 +509,7 @@ struct Engine {
                 ? static_cast<uint32_t>(kRowSlotBytes)
                 : (((segment.end - segment.begin) * sizeof(RowDesc) + 31u) & ~31u);
             if (!fm && count && ub_used + stride > kRowCacheBytes) break;
-            out[count++] = {block.b, s, segment.begin, segment.end, block.kind,
-                            fm ? 0u : ub_used, block.valid, fm ? ub_used : 0u};
+            out[count++] = {block.b, s, segment.begin, segment.end, block.kind, ub_used, block.valid};
             ub_used += stride;
         }
         return count;
@@ -557,8 +555,10 @@ struct Engine {
                         task.seg_begin, task.seg_end)) {
                 ++task.next;
                 ++rows_since_stop;
-                if (completion > task.completion) task.completion = completion;
-                if (mesh_completion > task.mesh_completion) task.mesh_completion = mesh_completion;
+                const uint32_t c32 = static_cast<uint32_t>(completion);
+                const uint32_t m32 = static_cast<uint32_t>(mesh_completion);
+                if (c32 > task.completion) task.completion = c32;
+                if (m32 > task.mesh_completion) task.mesh_completion = m32;
                 // Ramp-up: ring the initial URMA doorbell as soon as kFirstWqeBatch
                 // WQEs are staged without adding a second pass over the block.
                 if (!first_data_flushed && io.staged_data() >= kFirstWqeBatch) {
@@ -671,8 +671,8 @@ struct Engine {
                     }
                     io.prepare_rows_batch(batch, count);
                     if (io.supports_simt_batch() && !failed) {
-                        uint64_t block_goals[kRowBatchBlocks]{};
-                        uint64_t mesh_goals[kRowBatchBlocks]{};
+                        uint32_t block_goals[kRowBatchBlocks]{};
+                        uint32_t mesh_goals[kRowBatchBlocks]{};
                         io.begin_slot();
                         const bool batched = io.send_prepared_batch(batch, count, block_goals, !window, mesh_goals);
                         io.end_slot();
@@ -686,8 +686,8 @@ struct Engine {
                             for (uint32_t k = 0; k < count; ++k) {
                                 const auto& item = batch[k];
                                 total_rows += item.end - item.begin;
-                                const uint64_t goal = block_goals[k];
-                                const uint64_t mgoal = mesh_goals[k];
+                                const uint32_t goal = block_goals[k];
+                                const uint32_t mgoal = mesh_goals[k];
                                 if (goal || mgoal) first_data_flushed = true;
                                 const uint32_t b = item.block;
                                 if (io.mte_idle() && io.completed(goal, mgoal)) {
@@ -724,8 +724,7 @@ struct Engine {
                         push = {item.block, eff_begin, eff_end, item.kind,
                                 item.begin, item.end, 0u, 0u, true};
                         if (eff_begin < eff_end) {
-                            io.select_rows(item.slot, eff_begin, eff_end,
-                                           io.has_fullmesh() ? item.mesh_ub_offset : item.ub_offset);
+                            io.select_rows(item.slot, eff_begin, eff_end, item.ub_offset);
                         }
                         const bool proceed = transfer(true);
                         io.end_slot();

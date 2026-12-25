@@ -256,7 +256,7 @@ struct DeviceIO {
                 const uint32_t bytes = (copy_end - copy_begin) * sizeof(RowDesc);
                 auto* src = row_desc_ptr(run.workspace_base, run.regions, items[i].slot, copy_begin);
                 auto* dst = reinterpret_cast<__ubuf__ uint8_t*>(
-                    static_cast<uintptr_t>(mte_ops.ub.mesh_rows + items[i].mesh_ub_offset));
+                    static_cast<uintptr_t>(mte_ops.ub.mesh_rows + items[i].ub_offset));
                 asc_copy_gm2ub_align(dst, reinterpret_cast<__gm__ uint8_t*>(src), 1, bytes, 0, 0,
                     false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, bytes, (bytes + 31u) & ~31u);
                 continue;
@@ -400,8 +400,9 @@ struct DeviceIO {
         return configuration_error ? configuration_error
             : (data.error ? data.error : (mesh.error ? mesh.error : control.error));
     }
-    __aicore__ bool completed(uint64_t goal, uint64_t mesh_goal = 0u) const {
-        return data.retired >= goal && (!mesh_goal || mesh.retired >= mesh_goal);
+    __aicore__ bool completed(uint32_t goal, uint32_t mesh_goal = 0u) const {
+        return static_cast<uint32_t>(data.retired) >= goal &&
+               (!mesh_goal || static_cast<uint32_t>(mesh.retired) >= mesh_goal);
     }
     __aicore__ bool drained() const {
         return mte_idle() && data.drained() && (!has_fullmesh() || mesh.drained()) && control.drained();
@@ -527,11 +528,11 @@ struct DeviceIO {
 
     __aicore__ bool run_simt_prepare_batch(const PreparedBlock* batch, uint32_t count,
                                            uint32_t& total_rows, uint32_t& urma_count,
-                                           uint32_t& mte_count, uint64_t* block_goals,
+                                           uint32_t& mte_count, uint32_t* block_goals,
                                            uint64_t& vf_start, uint64_t& vf_end,
                                            bool defer_mte, bool& did_defer,
                                            uint32_t* mesh_count_out = nullptr,
-                                           uint64_t* mesh_goals = nullptr) {
+                                           uint32_t* mesh_goals = nullptr) {
         did_defer = false;
         if (mesh_count_out) *mesh_count_out = 0u;
         if (!async_mte || !peers || !data.sq || data.error || !mte_ops.ub.simt ||
@@ -540,17 +541,20 @@ struct DeviceIO {
         if (fm && mesh.error) return false;
         total_rows = 0u;
         bool uniform16 = true;
+        bool any_routed = false;
         for (uint32_t k = 0; k < count; ++k) {
             const uint32_t n = batch[k].end - batch[k].begin;
             if (n != 16u) uniform16 = false;
+            if (batch[k].kind == 0u) any_routed = true;
             total_rows += n;
         }
-        if ((!total_rows && !fm) || total_rows > kSimtMaxRows) return false;
+        const bool run_mesh = fm && any_routed;
+        if ((!total_rows && !run_mesh) || total_rows > kSimtMaxRows) return false;
         if (data.staged) data.flush();
-        if (fm && mesh.staged) mesh.flush();
+        if (run_mesh && mesh.staged) mesh.flush();
         // Single-batch single-doorbell: one CQE covers the entire SIMT batch.
         if (!data.can_reserve_batch(total_rows ? total_rows : 1u, 1u)) return false;
-        if (fm && !mesh.can_reserve_batch(kSimtMaxRows, 1u)) return false;
+        if (run_mesh && !mesh.can_reserve_batch(kSimtMaxRows, 1u)) return false;
 
         did_defer = defer_mte && mte_ops.ub.deferred_mte &&
                     (deferred_mte_count + total_rows <= kMaxDeferredMteJobs);
@@ -581,23 +585,25 @@ struct DeviceIO {
         hdr->start_head = data.head;
         hdr->uniform16 = uniform16 ? 1u : 0u;
         hdr->bad_flag = 0u;
-        hdr->mesh_peer = mesh_peer;
-        hdr->mesh_start_head = fm ? mesh.head : 0u;
-        hdr->mesh_count = 0u;
         hdr->mesh_overflow = 0u;
+        if (run_mesh) {
+            hdr->mesh_peer = mesh_peer;
+            hdr->mesh_start_head = mesh.head;
+            hdr->mesh_count = 0u;
+        }
         uint32_t prefix = 0u;
         hdr->row_prefix[0] = 0u;
         for (uint32_t k = 0; k < count; ++k) {
             hdr->slot[k] = batch[k].slot;
             hdr->begin[k] = batch[k].begin;
             hdr->kind[k] = batch[k].kind;
-            hdr->ub_offset[k] = fm
-                ? (batch[k].kind == 0u
-                    ? (batch[k].mesh_ub_offset + batch[k].begin * static_cast<uint32_t>(sizeof(RowDesc)))
-                    : batch[k].mesh_ub_offset)
+            hdr->ub_offset[k] = (fm && batch[k].kind == 0u)
+                ? (batch[k].ub_offset + batch[k].begin * static_cast<uint32_t>(sizeof(RowDesc)))
                 : batch[k].ub_offset;
-            hdr->full_valid[k] = batch[k].full_valid;
-            hdr->mesh_ub_offset[k] = batch[k].mesh_ub_offset;
+            if (run_mesh) {
+                hdr->full_valid[k] = batch[k].full_valid;
+                hdr->mesh_ub_offset[k] = batch[k].ub_offset;
+            }
             prefix += batch[k].end - batch[k].begin;
             hdr->row_prefix[k + 1u] = prefix;
         }
@@ -616,7 +622,7 @@ struct DeviceIO {
             static_cast<uintptr_t>(fm ? mte_ops.ub.mesh_rows : kRowCacheOffset));
         asc_vf_call<simt_build_send_batch_vf>(cce::dim3(kSimtThreads),
             hdr, row_cache_ptr, peers, simt_scratch(), mte_dst, simt_wqe_out());
-        if (fm) {
+        if (run_mesh) {
             asc_sync_pipe(PIPE_V);
             asc_vf_call<simt_build_mesh_batch_vf>(cce::dim3(kBlockM),
                 hdr, row_cache_ptr, peers, simt_scratch(), simt_mesh_wqe_out());
@@ -636,16 +642,16 @@ struct DeviceIO {
         }
         urma_count = hdr->urma_count;
         mte_count = hdr->mte_count;
-        const uint32_t mesh_count = fm ? hdr->mesh_count : 0u;
+        const uint32_t mesh_count = run_mesh ? hdr->mesh_count : 0u;
         if (mesh_count_out) *mesh_count_out = mesh_count;
         if (did_defer) deferred_mte_count += mte_count;
-        const uint64_t base_issued = data.issued;
-        const uint64_t mesh_base_issued = fm ? mesh.issued : 0u;
+        const uint32_t base_issued = static_cast<uint32_t>(data.issued);
+        const uint32_t mesh_base_issued = run_mesh ? static_cast<uint32_t>(mesh.issued) : 0u;
         for (uint32_t k = 0; k < count; ++k) {
             const uint32_t end_u = hdr->block_urma_end[k];
             block_goals[k] = end_u ? (base_issued + end_u) : 0u;
             if (mesh_goals) {
-                const uint32_t end_m = fm ? hdr->block_mesh_end[k] : 0u;
+                const uint32_t end_m = run_mesh ? hdr->block_mesh_end[k] : 0u;
                 mesh_goals[k] = end_m ? (mesh_base_issued + end_m) : 0u;
             }
         }
@@ -677,8 +683,8 @@ struct DeviceIO {
     }
 
     __aicore__ bool send_prepared_batch(const PreparedBlock* batch, uint32_t count,
-                                        uint64_t* block_goals, bool defer_mte = false,
-                                        uint64_t* mesh_goals = nullptr) {
+                                        uint32_t* block_goals, bool defer_mte = false,
+                                        uint32_t* mesh_goals = nullptr) {
         uint32_t total_rows = 0u, urma_count = 0u, mte_count = 0u, mesh_count = 0u;
         uint64_t vf_start = 0u, vf_end = 0u;
         bool did_defer = false;
@@ -848,8 +854,8 @@ struct DeviceIO {
 };
 
 template <typename Out, bool RMS>
-__aicore__ inline void run(const RunConfig& config, uint32_t id, uint32_t workers,
-                          __gm__ CachedPeer* table = nullptr) {
+__attribute__((noinline)) __aicore__ void run(const RunConfig& config, uint32_t id, uint32_t workers,
+                                              __gm__ CachedPeer* table = nullptr) {
     DeviceIO<Out, RMS> io(config, id, workers);
     io.initialize(table);
     Engine<DeviceIO<Out, RMS>> engine(io, id, workers);
@@ -872,26 +878,15 @@ __aicore__ inline void run(const RunConfig& config, uint32_t id, uint32_t worker
 // Reusable Reduce-only helper entry for cross-pool AIV borrowing in 5-pool
 // execution: idle Pool W/S/D AIVs join as dedicated Reduce workers
 // helper_local_id in [groups(total_combine_workers).send, total_combine_workers)
-// without touching Send QP channels.
+// without touching Send QP channels. Delegates to the single noinline run<>
+// instantiation so full5_distributed.o avoids 3x duplicate Engine/DeviceIO
+// code bloat and stack frame pressure across all 96 cores.
 template <typename Out, bool RMS>
 __aicore__ inline void run_reduce_helper(const RunConfig& config, uint32_t helper_local_id,
                                          uint32_t total_combine_workers) {
     const auto g = groups(total_combine_workers, config.flags);
     if (!g.send || !g.reduce || helper_local_id < g.send || helper_local_id >= total_combine_workers) return;
-    DeviceIO<Out, RMS> io(config, helper_local_id, total_combine_workers);
-    Engine<DeviceIO<Out, RMS>> engine(io, helper_local_id, total_combine_workers);
-    const uint64_t start = DeviceMemOps::now_cycle();
-    uint64_t stop_at = 0;
-    for (;;) {
-        const auto result = engine.step();
-        if (result != Progress::pending) return;
-        const uint64_t elapsed = DeviceMemOps::now_cycle() - start;
-        if (elapsed > kWaitCycles && !stop_at) {
-            if (engine.on_wait_timeout() == Progress::complete) return;
-            stop_at = elapsed;
-        }
-        if (stop_at && elapsed - stop_at > kWaitCycles) return;
-    }
+    run<Out, RMS>(config, helper_local_id, total_combine_workers, nullptr);
 }
 
 __aicore__ inline void launch(const RunConfig& run, uint32_t local_id, uint32_t pool_size,

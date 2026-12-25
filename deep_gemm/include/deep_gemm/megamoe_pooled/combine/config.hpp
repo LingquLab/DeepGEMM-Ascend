@@ -427,8 +427,7 @@ static_assert(kSimtStopResultOffset + 32u <= kSimtReadyResultOffset);
 static_assert(kSimtReadyResultOffset + 32u <= kRowCacheOffset);
 
 struct PreparedBlock {
-    uint32_t block, slot, begin, end, kind, ub_offset;
-    uint32_t full_valid, mesh_ub_offset;
+    uint32_t block, slot, begin, end, kind, ub_offset, full_valid;
 };
 
 struct SimtMteJob {

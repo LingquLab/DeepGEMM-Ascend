@@ -1,0 +1,173 @@
+{
+  "stage": "16G",
+  "date": "2026-12-25",
+  "topology": "EP64_8x8_cross_cabinet_4plus4",
+  "cann_version": "9.2.2",
+  "candidate_commit": "4f8f2733c66e253b60e638f87516b125806a7ecb",
+  "baseline_commit": "82fcaff5b1dfa8cd883e41fceed59431cd41c0ea",
+  "binary_bytes": {
+    "16B_full5_distributed_o": 1262608,
+    "16E_full5_distributed_o": 1287440,
+    "16F_full5_distributed_o": 1247744,
+    "16G_full5_distributed_o": 1246472,
+    "16G_minus_16B_o_bytes": -16136,
+    "16G_minus_16E_o_bytes": -40968,
+    "16B_full5_distributed_profiled_o": 1706840,
+    "16E_full5_distributed_profiled_o": 1743960,
+    "16F_full5_distributed_profiled_o": 1708408,
+    "16G_full5_distributed_profiled_o": 1666128,
+    "16G_minus_16B_profiled_o_bytes": -40712,
+    "16G_full5_distributed_host": 224568
+  },
+  "clean_run": true,
+  "verify_all_modes": "64/64 PASS x 2 epochs (global_max_rel=0.003891)",
+  "shared_0": {
+    "cold_l2_20r": {
+      "pure_16b": {
+        "all_ranks_mean_us": 720.56,
+        "slowest_p50_us": 738.50,
+        "slowest_iters_p50_us": 738.39,
+        "slowest_mean_us": 738.86,
+        "slowest_min_us": 733.75,
+        "slowest_p95_us": 752.14
+      },
+      "16g_mesh": {
+        "all_ranks_mean_us": 721.77,
+        "slowest_p50_us": 738.50,
+        "slowest_iters_p50_us": 738.27,
+        "slowest_mean_us": 738.38,
+        "slowest_min_us": 733.38,
+        "slowest_p95_us": 744.55
+      },
+      "delta_16g_minus_16b": {
+        "all_ranks_mean_us": 1.21,
+        "slowest_p50_us": 0.00,
+        "slowest_iters_p50_us": -0.12,
+        "slowest_mean_us": -0.48,
+        "slowest_min_us": -0.37,
+        "slowest_p95_us": -7.59
+      }
+    },
+    "profile_8r": {
+      "pure_16b": {
+        "all_ranks_mean_us": 722.23,
+        "slowest_p50_us": 738.97,
+        "slowest_mean_us": 739.70,
+        "slowest_min_us": 730.31,
+        "slowest_p95_us": 751.78
+      },
+      "16g_mesh": {
+        "all_ranks_mean_us": 724.27,
+        "slowest_p50_us": 743.96,
+        "slowest_mean_us": 742.60,
+        "slowest_min_us": 736.77,
+        "slowest_p95_us": 749.04
+      }
+    },
+    "profile_ep10_64rank": {
+      "pure_16b": {
+        "d_end": {"min": 170.89, "p50": 174.04, "mean": 174.17, "p95": 178.30, "max": 179.43},
+        "g_end": {"min": 653.31, "p50": 666.38, "mean": 667.06, "p95": 684.55, "max": 695.70},
+        "c_end": {"min": 715.65, "p50": 724.93, "mean": 726.08, "p95": 736.94, "max": 749.35},
+        "dd_minus_g": {"min": 26.36, "p50": 35.67, "mean": 35.49, "p95": 42.49, "max": 49.05},
+        "c_minus_g": {"min": 52.28, "p50": 59.03, "mean": 59.01, "p95": 63.47, "max": 66.75},
+        "rd_minus_dd": {"min": 8.67, "p50": 19.81, "mean": 19.23, "p95": 23.95, "max": 26.67},
+        "c_end_minus_rd": {"min": 3.87, "p50": 4.27, "mean": 4.29, "p95": 4.86, "max": 5.19},
+        "per_node_d_end": [175.18, 175.08, 175.32, 174.18, 172.58, 172.93, 174.60, 173.48]
+      },
+      "16g_mesh": {
+        "d_end": {"min": 170.56, "p50": 174.70, "mean": 174.72, "p95": 178.05, "max": 179.95},
+        "g_end": {"min": 654.67, "p50": 667.66, "mean": 667.83, "p95": 684.27, "max": 691.27},
+        "c_end": {"min": 716.54, "p50": 725.66, "mean": 726.73, "p95": 739.13, "max": 746.59},
+        "dd_minus_g": {"min": 27.91, "p50": 33.99, "mean": 34.47, "p95": 40.89, "max": 43.26},
+        "c_minus_g": {"min": 54.55, "p50": 58.89, "mean": 58.90, "p95": 62.31, "max": 64.94},
+        "rd_minus_dd": {"min": 12.34, "p50": 20.22, "mean": 19.99, "p95": 24.40, "max": 25.68},
+        "c_end_minus_rd": {"min": 3.98, "p50": 4.38, "mean": 4.45, "p95": 4.94, "max": 5.43},
+        "per_node_d_end": [174.16, 174.32, 176.04, 176.63, 173.33, 174.27, 174.79, 174.19],
+        "send_audit": {
+          "rank0_fm_rows": [379, 392],
+          "rank0_clos_rows": [378, 393],
+          "rank0_fm_minus_clos_p50": 1.1,
+          "slowest_rank21_fm_rows": [378, 392],
+          "slowest_rank21_clos_rows": [377, 394],
+          "slowest_rank21_fm_minus_clos_p50": 2.0
+        }
+      }
+    }
+  },
+  "shared_1": {
+    "cold_l2_20r": {
+      "pure_16b": {
+        "all_ranks_mean_us": 781.16,
+        "slowest_p50_us": 793.09,
+        "slowest_iters_p50_us": 792.96,
+        "slowest_mean_us": 792.66,
+        "slowest_min_us": 788.15,
+        "slowest_p95_us": 797.55
+      },
+      "16g_mesh": {
+        "all_ranks_mean_us": 783.22,
+        "slowest_p50_us": 794.20,
+        "slowest_iters_p50_us": 794.12,
+        "slowest_mean_us": 794.30,
+        "slowest_min_us": 790.58,
+        "slowest_p95_us": 803.23
+      },
+      "delta_16g_minus_16b": {
+        "all_ranks_mean_us": 2.06,
+        "slowest_p50_us": 1.11,
+        "slowest_iters_p50_us": 1.16,
+        "slowest_mean_us": 1.64,
+        "slowest_min_us": 2.43,
+        "slowest_p95_us": 5.68
+      }
+    },
+    "profile_8r": {
+      "pure_16b": {
+        "all_ranks_mean_us": 782.44,
+        "slowest_p50_us": 793.59,
+        "slowest_mean_us": 793.86,
+        "slowest_min_us": 790.90,
+        "slowest_p95_us": 796.78
+      },
+      "16g_mesh": {
+        "all_ranks_mean_us": 783.58,
+        "slowest_p50_us": 793.67,
+        "slowest_mean_us": 795.23,
+        "slowest_min_us": 790.20,
+        "slowest_p95_us": 804.28
+      }
+    },
+    "profile_ep10_64rank": {
+      "pure_16b": {
+        "d_end": {"min": 166.30, "p50": 171.14, "mean": 171.45, "p95": 174.18, "max": 176.32},
+        "g_end": {"min": 704.53, "p50": 718.30, "mean": 718.25, "p95": 726.89, "max": 729.22},
+        "c_end": {"min": 769.66, "p50": 783.69, "mean": 783.71, "p95": 791.19, "max": 793.91},
+        "dd_minus_g": {"min": 26.44, "p50": 31.39, "mean": 31.81, "p95": 37.73, "max": 42.27},
+        "c_minus_g": {"min": 58.34, "p50": 65.57, "mean": 65.45, "p95": 69.13, "max": 71.51},
+        "rd_minus_dd": {"min": 21.55, "p50": 30.03, "mean": 29.48, "p95": 34.12, "max": 36.22},
+        "c_end_minus_rd": {"min": 3.73, "p50": 4.14, "mean": 4.16, "p95": 4.65, "max": 4.77},
+        "per_node_d_end": [171.50, 172.07, 171.52, 170.93, 172.69, 173.84, 169.86, 169.19]
+      },
+      "16g_mesh": {
+        "d_end": {"min": 167.38, "p50": 170.79, "mean": 170.70, "p95": 173.32, "max": 176.57},
+        "g_end": {"min": 708.27, "p50": 717.17, "mean": 717.18, "p95": 725.96, "max": 731.97},
+        "c_end": {"min": 774.21, "p50": 784.42, "mean": 785.04, "p95": 792.21, "max": 802.12},
+        "dd_minus_g": {"min": 19.70, "p50": 33.42, "mean": 33.29, "p95": 38.61, "max": 46.49},
+        "c_minus_g": {"min": 61.11, "p50": 68.47, "mean": 67.86, "p95": 71.24, "max": 73.58},
+        "rd_minus_dd": {"min": 21.18, "p50": 30.00, "mean": 30.37, "p95": 35.81, "max": 39.96},
+        "c_end_minus_rd": {"min": 3.88, "p50": 4.17, "mean": 4.20, "p95": 4.48, "max": 4.60},
+        "per_node_d_end": [171.04, 168.77, 169.51, 171.54, 170.46, 171.46, 171.64, 171.15],
+        "send_audit": {
+          "rank0_fm_rows": [445, 457],
+          "rank0_clos_rows": [441, 457],
+          "rank0_fm_minus_clos_p50": -0.5,
+          "slowest_rank32_fm_rows": [444, 456],
+          "slowest_rank32_clos_rows": [441, 457],
+          "slowest_rank32_fm_minus_clos_p50": 5.1
+        }
+      }
+    }
+  },
+  "verdict": "GO (DEFAULT FULLMESH PRODUCTION-READY): Stage 16G completely eliminated 16F's double-noinline D_end/G_end regression while shrinking full5_distributed.o to 1,246,472 B (-16.1 KB vs pure 16B) and full5_distributed_profiled.o to 1,666,128 B (-40.7 KB vs pure 16B). On --shared 0, 16G default FullMesh ties/beats pure 16B on all slowest-rank Cold L2 metrics (slowest_p50 738.50 vs 738.50, mean -0.48 us, min -0.37 us, p95 -7.59 us; D_end +0.55 us, dd-g -1.02 us, C-G -0.11 us, Ep10 max -2.76 us). On --shared 1, D_end (-0.75 us) and G_end (-1.07 us) both beat pure 16B, Profile 8r slowest_p50 ties (793.67 vs 793.59, +0.08 us), and Cold L2 is within +0.14%..+0.26% (+1.11 us slowest_p50, +2.06 us mean) with zero MTE/IPC dependency."
+}

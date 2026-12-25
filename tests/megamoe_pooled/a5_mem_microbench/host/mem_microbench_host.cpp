@@ -556,6 +556,34 @@ void run_step2(BenchContext& ctx, int trials) {
             }
         }
     }
+
+    // Cold-L2 Step 2b: verify whether high HBM load pushes cold bind() past the 4.8 us overlap window!
+    struct ColdProbeCfg { ProbeKind p; uint32_t nc; };
+    const ColdProbeCfg cold_probes[] = {
+        {ProbeKind::kProbeA_HbmRead, 16u},
+        {ProbeKind::kProbeA_HbmRead, 32u},
+        {ProbeKind::kProbeN_NicSim,  8u},
+        {ProbeKind::kProbeN_NicSim,  16u},
+        {ProbeKind::kProbeD_L2WriteEvict, 16u},
+        {ProbeKind::kProbeD_L2WriteEvict, 32u},
+    };
+    for (uint32_t m : {0u, 2u}) {
+        BenchArgs ab = ctx.make_base_args(BenchCaseId::kStep2b_BindUnderProbe);
+        ab.dut_cores = 16u;
+        ab.sub_mode = m;
+        ab.cold_l2 = 1u;
+        const auto base_ts = ctx.run_trials(ab, 1, trials, false);
+        print_csv_row("Step2b", "bind_cold_base", 16u, mode_names[m], 1u,
+                      ProbeKind::kNone, 0u, base_ts, base_ts.dut_p50_us);
+        for (const auto& cp : cold_probes) {
+            BenchArgs a = ab;
+            a.int_probe = static_cast<uint32_t>(cp.p);
+            a.int_cores = cp.nc;
+            const auto ts = ctx.run_trials(a, 1, trials, false);
+            print_csv_row("Step2b", "bind_cold_probe", 16u, mode_names[m], 1u,
+                          cp.p, cp.nc, ts, base_ts.dut_p50_us);
+        }
+    }
 }
 
 void run_step3(BenchContext& ctx, int trials) {
@@ -641,6 +669,37 @@ void run_step3(BenchContext& ctx, int trials) {
                       p, 16u, t1, p_base.dut_p50_us);
     }
 
+    // 4) Same-Block Paired Pollers (SpreadSub0: Victims on core 0..3 AIV0, Pollers on SAME core 0..3 AIV1!)
+    //    Tests intra-Block BIU sharing + mixed atomic-write & asc_load_dev read on the same 64 B line.
+    {
+        BenchArgs sb_base = base;
+        sb_base.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+        sb_base.sub_mode = 1u;
+        sb_base.dut_aux_cores = 0u;
+        const auto sb_ts = ctx.run_trials(sb_base, 2, trials, false);
+        print_csv_row("Step3a", "sameblk_nopoll", 4u, "SpreadSub0_4rep", 0u,
+                      ProbeKind::kNone, 0u, sb_ts, sb_ts.dut_p50_us);
+
+        struct SameBlkCfg { const char* name; uint32_t sub_mode; uint32_t same_addr; uint32_t bk; const char* tag; };
+        const SameBlkCfg sb_cfgs[] = {
+            {"sameblk_priv_bk0_P4",    1u, 0u,  0u, "SameBlk_Priv"},
+            {"sameblk_shared_bk0_P4",  1u, 1u,  0u, "SameBlk_Shared"},
+            {"sameblk_shared_bk64_P4", 1u, 1u, 64u, "SameBlk_Shared"},
+            {"sameblk_atomicW_bk0_P4", 2u, 1u,  0u, "SameBlk_AtomW+R"},
+            {"sameblk_atomicW_bk64_P4",2u, 1u, 64u, "SameBlk_AtomW+R"},
+        };
+        for (const auto& sc : sb_cfgs) {
+            BenchArgs a = sb_base;
+            a.sub_mode = sc.sub_mode;
+            a.dut_aux_cores = 4u;
+            a.same_addr = sc.same_addr;
+            a.int_backoff_cyc = sc.bk;
+            const auto ts = ctx.run_trials(a, 2, trials, false);
+            print_csv_row("Step3a", sc.name, 4u, sc.tag, 0u,
+                          ProbeKind::kNone, 4u, ts, sb_ts.dut_p50_us);
+        }
+    }
+
     // Step 3b: 6 RX Owners 32-thread SIMT asc_ldcg polling 64 ready_gm lines (hit vs writer invalidation)
     for (uint32_t writer : {0u, 1u}) {
         for (uint32_t bk : {0u, 16u, 64u, 256u}) {
@@ -661,41 +720,89 @@ void run_step3(BenchContext& ctx, int trials) {
 }
 
 void run_step4d(BenchContext& ctx, int trials) {
-    // Progressive Full5 Composite Ladder (W + G(32 AIC) + C/NIC + 10-core Poll + Frag1)
-    // across StoreModes M0_WTShare, M1_WB_L2Last, M2_DirectHBM!
-    struct CompCfg { const char* name; uint32_t mask; uint32_t int_cores; };
+    // Block A: Faithful fused_dc32 (t=36~47 us, NO concurrent Combine16!) composite ladder.
+    // Combine runs strictly AFTER DEnd (~171 us) in fused_dc32; real concurrent HBM load at b=8 is:
+    //   1) Pool W W1[1] L2-overflow dirty writeback (prewarm 72 MiB + 24 MiB Pool G = 96 MiB > 64-80 MiB L2 cap!)
+    //   2) Pool G 32-AIC SharedGMM1 (~4-5 TB/s L2 read)
+    //   3) Dispatch's own URMA NIC full-duplex DMA burst (4 AIV ~600 GB/s mean, 8 AIV ~1.2 TB/s peak burst)
+    //   4) 10 RX helpers polling + Frag1 (run_len=1)
+    struct CompCfg {
+        const char* name;
+        uint32_t mask;
+        uint32_t w_cores;
+        uint32_t w_prewarm_mib;
+        uint32_t nic_cores;
+    };
     const CompCfg ladder[] = {
-        {"0_Base_Contig",           0u,                                                                         0u},
-        {"1_Frag1_Only",            kCompBitFrag1,                                                              0u},
-        {"2_PoolW16",               kCompBitPoolW,                                                             16u},
-        {"3_PoolG32AIC",            kCompBitPoolG,                                                             32u},
-        {"4_Combine16",             kCompBitCombine,                                                           16u},
-        {"5_W16_plus_C16",          kCompBitPoolW | kCompBitCombine,                                           32u},
-        {"6_W16_plus_G32",          kCompBitPoolW | kCompBitPoolG,                                             48u},
-        {"7_W16_G32_C16",           kCompBitPoolW | kCompBitPoolG | kCompBitCombine,                           64u},
-        {"8_W16_G32_C16_Poll10",    kCompBitPoolW | kCompBitPoolG | kCompBitCombine | kCompBitPoll10,          74u},
-        {"9_Full5_All_plus_Frag1",  kCompBitPoolW | kCompBitPoolG | kCompBitCombine | kCompBitPoll10 | kCompBitFrag1, 74u},
+        {"0_Base_Contig",               0u,                                                                         0u,  0u, 0u},
+        {"1_W16_NoOvfl_24M",            kCompBitPoolW,                                                             16u, 24u, 0u},
+        {"2_W16_Ovfl_72M",              kCompBitPoolW,                                                             16u, 72u, 0u},
+        {"3_G32_Only",                  kCompBitPoolG,                                                              0u,  0u, 0u},
+        {"4_W16_24M_plus_G32",          kCompBitPoolW | kCompBitPoolG,                                             16u, 24u, 0u},
+        {"5_W16_72M_plus_G32",          kCompBitPoolW | kCompBitPoolG,                                             16u, 72u, 0u},
+        {"6_NIC4_600G_Only",            kCompBitCombine,                                                            0u,  0u, 4u},
+        {"7_NIC8_1200G_Only",           kCompBitCombine,                                                            0u,  0u, 8u},
+        {"8_Fused_W72M_G32_NIC4",       kCompBitPoolW | kCompBitPoolG | kCompBitCombine,                           16u, 72u, 4u},
+        {"9_Fused_W72M_G32_NIC8",       kCompBitPoolW | kCompBitPoolG | kCompBitCombine,                           16u, 72u, 8u},
+        {"10_Fused_All_Poll10_Frag1",   kCompBitPoolW | kCompBitPoolG | kCompBitCombine | kCompBitPoll10 | kCompBitFrag1, 16u, 72u, 8u},
     };
     const StoreMode smodes[] = {
         StoreMode::kWriteThroughShare, StoreMode::kNormalLastVictim, StoreMode::kNotAllocClean
     };
 
-    // Run with kRealFull5 placement so Pool W sits on 16 distinct AIV0s (core 0..15, ~1.97 TB/s),
-    // Pool S/Combine sits on core 0..15 AIV1, and Pool D DUT + Poll10 sit on core 16..31!
+    // Run with kRealFull5 placement so Pool W sits on core 0..15 AIV0, NIC sim sits on core 0..15 AIV1,
+    // Pool D DUT + Poll10 sit on core 16..31, and Pool G sits on all 32 AICs.
     for (auto sm : smodes) {
         double sm_base = 0.0;
         for (const auto& cc : ladder) {
             BenchArgs a = ctx.make_base_args(BenchCaseId::kStep4d_X1Composite);
             a.placement_mode = static_cast<uint32_t>(PlacementMode::kRealFull5);
             a.dut_cores = 4u;
+            a.dut_aux_cores = cc.w_cores;
+            a.int_cores = cc.nic_cores;
+            a.sweep_bytes = static_cast<uint64_t>(cc.w_prewarm_mib) * 1024ull * 1024ull;
             a.sub_mode = cc.mask;
             a.store_mode = static_cast<uint32_t>(sm);
             a.cold_l2 = 1u;
+            const uint32_t total_int = cc.w_cores + ((cc.mask & kCompBitPoolG) ? 32u : 0u) +
+                                       cc.nic_cores + ((cc.mask & kCompBitPoll10) ? 10u : 0u);
             const auto ts = ctx.run_trials(a, 1, trials, false);
             if (cc.mask == 0u) sm_base = ts.dut_p50_us;
-            print_csv_row("Step4d", cc.name, 4u, std::string(store_name(sm)) + "_Full5Map", 1u,
-                          (cc.mask & kCompBitPoolW) ? ProbeKind::kProbeW_WeightSim : ProbeKind::kNone,
-                          cc.int_cores, ts, sm_base);
+            print_csv_row("Step4d", cc.name, 4u, std::string(store_name(sm)) + "_FusedDC32", 1u,
+                          (cc.mask & kCompBitPoolW) ? ProbeKind::kProbeW_WeightSim :
+                          ((cc.mask & kCompBitCombine) ? ProbeKind::kProbeN_NicSim : ProbeKind::kNone),
+                          total_int, ts, sm_base);
+        }
+    }
+
+    // Block B: Pool W core-count sweep (4 / 8 / 12 / 16 AIV0) vs 32-AIC Pool G + 4-AIV Pool D (M0_WTShare)
+    // Directly gives optimal Pool W pacing (--gmm-opt) under both W1[0] (24 MiB) and W1[1] overflow (72 MiB)!
+    struct WSweepCfg { const char* tag; uint32_t prewarm_mib; uint32_t nic_cores; };
+    const WSweepCfg wcfgs[] = {
+        {"W_NoOvfl24M_G32",       24u, 0u},
+        {"W_Ovfl72M_G32",         72u, 0u},
+        {"W_Ovfl72M_G32_NIC4",    72u, 4u},
+        {"W_Ovfl72M_G32_NIC8",    72u, 8u},
+    };
+    const uint32_t w_list[] = {4u, 8u, 12u, 16u};
+    for (const auto& wc : wcfgs) {
+        double base_4c = 0.0;
+        for (uint32_t nw : w_list) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep4d_X1Composite);
+            a.placement_mode = static_cast<uint32_t>(PlacementMode::kRealFull5);
+            a.dut_cores = 4u;
+            a.dut_aux_cores = nw;
+            a.int_cores = wc.nic_cores;
+            a.sweep_bytes = static_cast<uint64_t>(wc.prewarm_mib) * 1024ull * 1024ull;
+            a.sub_mode = kCompBitPoolW | kCompBitPoolG | ((wc.nic_cores > 0u) ? kCompBitCombine : 0u);
+            a.store_mode = static_cast<uint32_t>(StoreMode::kWriteThroughShare);
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, false);
+            if (nw == 4u) base_4c = ts.dut_p50_us;
+            print_csv_row("Step4d_WSweep",
+                          std::string(wc.tag) + "_W" + std::to_string(nw),
+                          4u, "M0_WTShare_FusedDC32", 1u,
+                          ProbeKind::kProbeW_WeightSim, nw + 32u + wc.nic_cores, ts, base_4c);
         }
     }
 }

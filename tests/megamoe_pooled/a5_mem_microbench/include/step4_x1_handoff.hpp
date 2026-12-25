@@ -342,11 +342,14 @@ __aicore__ inline void copy_routed_slice_3stage_frag1(
     dsb_ddr();
 }
 
-// Realistic Pool W W1[1] interferer on 16 AIVs (aiv 32..47):
-// Matches weights/kernel.hpp:96-107 1:1 -> 1:2 ratio of NOTALLOC_KEEP HBM read (32 KiB)
+// Realistic Pool W W1[0]/W1[1] interferer on w_cores (4..16) AIVs (aiv 32..32+w_cores):
+// Matches weights/kernel.hpp:96-107 1:2 ratio of NOTALLOC_KEEP HBM read (32 KiB)
 // + NORMAL_FIRST_VICTIM L2 write-allocate (64 KiB) in 2-stage ping-pong!
+// args.sweep_bytes controls total prewarm write volume across all w_cores:
+//   - 24 MiB (+ 24 MiB Pool G = 48 MiB < 64 MiB L2 cap): simulates W1[0] (non-overflow)
+//   - 72 MiB (+ 24 MiB Pool G = 96 MiB > 64-80 MiB L2 cap): simulates W1[1] (dirty-evict overflow!)
 __aicore__ inline void run_pool_w_sim_aiv(
-    const BenchArgs& args, uint32_t w_rank, uint32_t dut_stop_target, __gm__ WorkerOutSlot* out_slot
+    const BenchArgs& args, uint32_t w_rank, uint32_t w_cores, uint32_t dut_stop_target, __gm__ WorkerOutSlot* out_slot
 ) {
     auto* ctrl = reinterpret_cast<__gm__ BenchSyncCtrl*>(static_cast<uintptr_t>(args.sync_ctrl_gm));
     constexpr uint32_t kInBytes = 32768u;   // 32 KiB FP4 packed read (HBM)
@@ -361,12 +364,15 @@ __aicore__ inline void run_pool_w_sim_aiv(
                              1u, kOutBytes, kOutBytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
     pipe_fence<PIPE_MTE2, PIPE_MTE3>(5u);
 
-    constexpr uint64_t kInRing = 64ull * 1024ull * 1024ull;   // 64 MiB packed source
-    constexpr uint64_t kOutRing = 64ull * 1024ull * 1024ull;  // 64 MiB write-evict ring
+    // Reserve [0..96 MiB) of int_buf_a (256 MiB) & int_buf_b (128 MiB) for Pool W so it can
+    // stream well past the 64-80 MiB L2 capacity without colliding with NIC buffers in upper region.
+    constexpr uint64_t kInRing = 96ull * 1024ull * 1024ull;   // 96 MiB packed source
+    constexpr uint64_t kOutRing = 96ull * 1024ull * 1024ull;  // 96 MiB write-evict ring
     const uint64_t in_chunks = kInRing / kInBytes;
     const uint64_t out_chunks = kOutRing / kOutBytes;
-    const uint64_t in_slice = in_chunks / 16ull;
-    const uint64_t out_slice = out_chunks / 16ull;
+    const uint64_t eff_w = (w_cores >= 1u) ? static_cast<uint64_t>(w_cores) : 16ull;
+    const uint64_t in_slice = in_chunks / eff_w;
+    const uint64_t out_slice = out_chunks / eff_w;
     const uint64_t my_in_base = static_cast<uint64_t>(w_rank) * in_slice;
     const uint64_t my_out_base = static_cast<uint64_t>(w_rank) * out_slice;
 
@@ -395,10 +401,13 @@ __aicore__ inline void run_pool_w_sim_aiv(
         notify<PIPE_MTE3, PIPE_S>(ev_w_done, 0u);
     };
 
-    // Prewarm 24 steps (~2.25 MiB/core = 36 MiB total across 16 cores) so L2 is already under dirty-evict load!
+    const uint64_t prewarm_bytes = (args.sweep_bytes > 0ull) ? args.sweep_bytes : (24ull * 1024ull * 1024ull);
+    uint64_t prewarm_steps = prewarm_bytes / (eff_w * static_cast<uint64_t>(kOutBytes));
+    if (prewarm_steps < 24ull) prewarm_steps = 24ull;
+
     uint64_t step = 0ull;
     issue_pair(step++);
-    for (uint64_t w = 1ull; w < 24ull; ++w) {
+    for (uint64_t w = 1ull; w < prewarm_steps; ++w) {
         const uint32_t prev_st = static_cast<uint32_t>((w - 1ull) & 1u);
         wait<PIPE_MTE2, PIPE_S>(ev_r_done, prev_st);
         notify<PIPE_S, PIPE_MTE2>(ev_r_free, prev_st);
@@ -500,40 +509,44 @@ __aicore__ inline void run_step4d_composite_aic(const BenchArgs& args, uint32_t 
     write_out_slot(out, t_start, t_end, meas_tiles * kTileBytes, 0ull, 0ull, step, 5u);
 }
 
-// Step 4d (AIV side): Composite Full5 stress ladder (W + G + C/NIC + 10-core Poll + Frag1)
-//   aiv [0..3]  : 4 DUT AIVs copying 1 block (128 x 5280 B)
-//   aiv [4..13] : 10 zero-backoff shared asc_load_dev pollers (when kCompBitPoll10)
-//   aiv [32..47]: 16 Pool W W1[1] AIVs (when kCompBitPoolW)
-//   aiv [48..63]: 16 Combine/NIC HBM R+W AIVs (when kCompBitCombine)
+// Step 4d (AIV side): Faithful fused_dc32 (t=36~47 us) composite stress ladder & Pool W sweep
+//   aiv [0..3]         : 4 DUT AIVs copying 1 block (128 x 5280 B)
+//   aiv [4..13]        : 10 zero-backoff shared asc_load_dev pollers (when kCompBitPoll10)
+//   aiv [32..32+has_w) : has_w (4..16, args.dut_aux_cores) Pool W AIV0s on core 0..15 (when kCompBitPoolW)
+//   aiv [48..48+has_c) : has_c (4/8/16, args.int_cores) URMA NIC HBM R+W AIVs (when kCompBitCombine)
 __aicore__ inline void run_step4d_composite_aiv(const BenchArgs& args, uint32_t aiv_idx) {
     auto* ctrl = reinterpret_cast<__gm__ BenchSyncCtrl*>(static_cast<uintptr_t>(args.sync_ctrl_gm));
     const uint32_t cmask = args.sub_mode;
-    const uint32_t has_w = (cmask & kCompBitPoolW) ? 16u : 0u;
+    const uint32_t w_req = (args.dut_aux_cores >= 1u && args.dut_aux_cores <= 16u) ? args.dut_aux_cores : 16u;
+    const uint32_t c_req = (args.int_cores >= 1u && args.int_cores <= 16u) ? args.int_cores : 16u;
+    const uint32_t has_w = (cmask & kCompBitPoolW) ? w_req : 0u;
     const uint32_t has_g = (cmask & kCompBitPoolG) ? 32u : 0u;
-    const uint32_t has_c = (cmask & kCompBitCombine) ? 16u : 0u;
+    const uint32_t has_c = (cmask & kCompBitCombine) ? c_req : 0u;
     const uint32_t has_p = (cmask & kCompBitPoll10) ? 10u : 0u;
     const uint32_t total_int_ready = has_w + has_g + has_c + has_p;
 
     if (aiv_idx >= 32u && aiv_idx < 48u) {
-        if (has_w > 0u) {
+        const uint32_t w_rank = aiv_idx - 32u;
+        if (w_rank < has_w) {
             auto* out = reinterpret_cast<__gm__ WorkerOutSlot*>(static_cast<uintptr_t>(args.aiv_out_gm)) + aiv_idx;
-            run_pool_w_sim_aiv(args, aiv_idx - 32u, 4u, out);
+            run_pool_w_sim_aiv(args, w_rank, has_w, 4u, out);
         }
         return;
     }
 
     if (aiv_idx >= 48u && aiv_idx < 64u) {
-        if (has_c > 0u) {
+        const uint32_t c_rank = aiv_idx - 48u;
+        if (c_rank < has_c) {
             auto* out = reinterpret_cast<__gm__ WorkerOutSlot*>(static_cast<uintptr_t>(args.aiv_out_gm)) + aiv_idx;
-            // Override probe to ProbeN_NicSim (8 HBM read + 8 HBM write = Combine/NIC bidirectional HBM)
+            // ProbeN_NicSim (50% HBM R + 50% HBM W = URMA NIC full-duplex DMA burst)
+            // Disjoint upper slices: int_buf_a [128..160 MiB), int_buf_b [96..128 MiB)
             BenchArgs c_args = args;
             c_args.int_probe = static_cast<uint32_t>(ProbeKind::kProbeN_NicSim);
-            c_args.int_cores = 16u;
-            // Use upper half of int_buf_a / int_buf_b to stay disjoint from Pool W
-            c_args.int_buf_a_gm = args.int_buf_a_gm + 64ull * 1024ull * 1024ull;
-            c_args.int_buf_b_gm = args.int_buf_b_gm + 64ull * 1024ull * 1024ull;
-            c_args.int_buf_bytes = 64ull * 1024ull * 1024ull;
-            run_interferer_aiv(c_args, aiv_idx - 48u, 16u, 4u, 0u, out);
+            c_args.int_cores = has_c;
+            c_args.int_buf_a_gm = args.int_buf_a_gm + 128ull * 1024ull * 1024ull;
+            c_args.int_buf_b_gm = args.int_buf_b_gm + 96ull * 1024ull * 1024ull;
+            c_args.int_buf_bytes = 32ull * 1024ull * 1024ull;
+            run_interferer_aiv(c_args, c_rank, has_c, 4u, 0u, out);
         }
         return;
     }

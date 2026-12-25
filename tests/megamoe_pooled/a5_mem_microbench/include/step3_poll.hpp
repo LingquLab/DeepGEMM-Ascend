@@ -50,24 +50,11 @@ __aicore__ inline void run_step3a_helper_poll(const BenchArgs& args, uint32_t ai
     auto* ctrl = reinterpret_cast<__gm__ BenchSyncCtrl*>(static_cast<uintptr_t>(args.sync_ctrl_gm));
     const uint32_t n_victim = 4u;
     const uint32_t n_poll = args.dut_aux_cores;   // [0..26]
-    const uint32_t n_int = args.int_cores;        // [0..32] on aiv [32..63]
-    const uint32_t total_wait_ready = n_poll + n_int;
+    const uint32_t n_int = args.int_cores;        // [0..32] on aiv [32..63] (when sub_mode == 0)
+    const uint32_t same_blk_pair = args.sub_mode; // 0=normal, 1=pollers on aiv[32..32+n_poll) (same Mix Block AIV1 under SpreadSub0), 2=same + pid0 atomic_add writer
+    const uint32_t total_wait_ready = n_poll + ((same_blk_pair == 0u) ? n_int : 0u);
 
-    // Background Probe pool on [32, 32 + n_int)
-    if (aiv_idx >= 32u) {
-        const uint32_t int_rank = aiv_idx - 32u;
-        if (int_rank < n_int) {
-            auto* out = reinterpret_cast<__gm__ WorkerOutSlot*>(static_cast<uintptr_t>(args.aiv_out_gm)) + aiv_idx;
-            run_interferer_aiv(args, int_rank, n_int, n_victim, 0u, out);
-        }
-        return;
-    }
-
-    // Poller pool on [4, 4 + n_poll)
-    if (aiv_idx >= n_victim) {
-        const uint32_t pid = aiv_idx - n_victim;
-        if (pid >= n_poll) return;
-
+    auto run_poller_loop = [&](uint32_t pid) __aicore__ {
         auto* out = reinterpret_cast<__gm__ WorkerOutSlot*>(static_cast<uintptr_t>(args.aiv_out_gm)) + aiv_idx;
         auto* priv_ptr = reinterpret_cast<__gm__ const uint64_t*>(
             static_cast<uintptr_t>(args.dut_aux_gm + 2097152ull + static_cast<uint64_t>(pid) * 64ull));
@@ -75,6 +62,7 @@ __aicore__ inline void run_step3a_helper_poll(const BenchArgs& args, uint32_t ai
         const uint32_t bk = args.int_backoff_cyc;
         const uint32_t mask = args.flush_during_gap;
         const uint32_t mode = args.same_addr;  // 0=private only, 1=shared only, 2=hybrid (private + masked shared)
+        const bool is_atomic_writer = (same_blk_pair == 2u && pid == 0u);
 
         // Warmup 8 reads then announce poller is active and hammering
         uint64_t sink = 0ull;
@@ -86,7 +74,10 @@ __aicore__ inline void run_step3a_helper_poll(const BenchArgs& args, uint32_t ai
         uint64_t loads_issued = 0ull;
         uint32_t iter = 0u;
         for (;;) {
-            if (mode == 0u) {
+            if (is_atomic_writer) {
+                sink ^= static_cast<uint64_t>(atomic_add32(shared_ptr, 1u));
+                ++loads_issued;
+            } else if (mode == 0u) {
                 sink ^= load64(priv_ptr);
                 ++loads_issued;
             } else if (mode == 1u) {
@@ -110,6 +101,26 @@ __aicore__ inline void run_step3a_helper_poll(const BenchArgs& args, uint32_t ai
         const uint64_t t_end = now_cycle();
         // Record total loads_issued in aux_cycles_a so Host can compute exact M req/s (QPS)!
         write_out_slot(out, t_start, t_end, loads_issued * 8ull, loads_issued, 0ull, sink, 4u);
+    };
+
+    // Upper AIV half [32..63]: either same-Block paired pollers (sub_mode >= 1) or Background Probe pool (sub_mode == 0)
+    if (aiv_idx >= 32u) {
+        const uint32_t hi_rank = aiv_idx - 32u;
+        if (same_blk_pair >= 1u) {
+            if (hi_rank < n_poll) run_poller_loop(hi_rank);
+        } else if (hi_rank < n_int) {
+            auto* out = reinterpret_cast<__gm__ WorkerOutSlot*>(static_cast<uintptr_t>(args.aiv_out_gm)) + aiv_idx;
+            run_interferer_aiv(args, hi_rank, n_int, n_victim, 0u, out);
+        }
+        return;
+    }
+
+    // Normal poller pool on [4, 4 + n_poll) when same_blk_pair == 0
+    if (aiv_idx >= n_victim) {
+        if (same_blk_pair == 0u) {
+            const uint32_t pid = aiv_idx - n_victim;
+            if (pid < n_poll) run_poller_loop(pid);
+        }
         return;
     }
 

@@ -624,8 +624,8 @@ struct DeviceIO {
             hdr, row_cache_ptr, peers, simt_scratch(), mte_dst, simt_wqe_out());
         if (run_mesh) {
             asc_sync_pipe(PIPE_V);
-            asc_vf_call<simt_build_mesh_batch_vf>(cce::dim3(kBlockM),
-                hdr, row_cache_ptr, peers, simt_scratch(), simt_mesh_wqe_out());
+            asc_vf_call<simt_build_mesh_batch_vf>(cce::dim3(32u),
+                hdr, row_cache_ptr, peers, simt_mesh_wqe_out());
         }
         fence<PIPE_V, PIPE_MTE3>(6u);
         fence<PIPE_V, PIPE_S>(7u);
@@ -854,8 +854,8 @@ struct DeviceIO {
 };
 
 template <typename Out, bool RMS>
-__attribute__((noinline)) __aicore__ void run(const RunConfig& config, uint32_t id, uint32_t workers,
-                                              __gm__ CachedPeer* table = nullptr) {
+__aicore__ inline void run(const RunConfig& config, uint32_t id, uint32_t workers,
+                           __gm__ CachedPeer* table = nullptr) {
     DeviceIO<Out, RMS> io(config, id, workers);
     io.initialize(table);
     Engine<DeviceIO<Out, RMS>> engine(io, id, workers);

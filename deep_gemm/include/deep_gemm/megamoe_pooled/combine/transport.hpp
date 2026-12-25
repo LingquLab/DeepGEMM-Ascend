@@ -830,21 +830,17 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
     }
 }
 
-// 128-thread (4-warp = kBlockM) SIMT VF for dedicated 7x1 FullMesh QP owners
-// (workers 8..14 under kFlagCombineFullmesh7x1). Scans full_valid[k] rows of
-// each routed block in UB mesh_rows for src_rank == mesh_peer, validates route
-// & bounds, and packs 64B FullMesh WRITE WQEs into mesh_wqe_out.
-__simt_vf__ __aicore__ __launch_bounds__(kBlockM) inline void simt_build_mesh_batch_vf(
+// 32-thread (1-warp) SIMT VF for dedicated 7x1 FullMesh QP owners (workers 8..14
+// under kFlagCombineFullmesh7x1). Uses asc_ballot + __popc with zero syncthreads
+// and zero UB scratch, skipping empty 32-row chunks in 1 ballot (~50% of chunks
+// on EP64) while packing 64B FullMesh WRITE WQEs into mesh_wqe_out.
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void simt_build_mesh_batch_vf(
     __ubuf__ SimtBatchHeader* header,
     __ubuf__ const uint8_t* mesh_rows,
     __ubuf__ const CachedPeer* peers,
-    __ubuf__ uint32_t* scratch,
     __ubuf__ uint8_t* mesh_wqe_out) {
-    static_assert(kBlockM == 128u);
-    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t warp = tid >> 5u;
-    const uint32_t lane = tid & 31u;
-    constexpr uint32_t kMeshWarps = kBlockM / 32u;
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t lower = (1u << lane) - 1u;
     const uint32_t block_count = header->block_count;
     const uint32_t mesh_peer = header->mesh_peer;
     const uint32_t row_bytes = header->row_bytes;
@@ -869,115 +865,71 @@ __simt_vf__ __aicore__ __launch_bounds__(kBlockM) inline void simt_build_mesh_ba
     const uint64_t peer_ret_base = peer->return_base + return_bank_off;
     const uint64_t sge_w6 = (uint64_t{peer->local_token} << 32u) | row_bytes;
 
-    __ubuf__ uint32_t* warp_sums = scratch;
-    __ubuf__ uint32_t* warp_bad = scratch + 8u;
-    __ubuf__ uint32_t* warp_offsets = scratch + 16u;
-    __ubuf__ uint32_t* summary = scratch + 24u;
-
     uint32_t mesh_total = 0u;
     bool any_bad = false;
     bool overflow = false;
 
     for (uint32_t k = 0u; k < block_count; ++k) {
         if (header->kind[k] != 0u) {
-            if (tid == 0u) header->block_mesh_end[k] = 0u;
+            if (lane == 0u) header->block_mesh_end[k] = 0u;
             continue;
         }
         const uint32_t full_valid = header->full_valid[k];
-        uint32_t is_match = 0u;
-        uint32_t local_bad = 0u;
-        uint64_t src = 0u, dst = 0u;
-        if (tid < full_valid) {
-            auto* row_ptr = reinterpret_cast<__ubuf__ const RowDesc*>(
-                mesh_rows + header->mesh_ub_offset[k]) + tid;
-            if (row_ptr->src_rank == mesh_peer) {
-                const uint32_t token = row_ptr->token;
-                const uint32_t topk_pos = row_ptr->topk_pos;
-                const uint32_t return_id = row_ptr->return_id;
-                const bool bad_route = token >= max_tokens ||
-                    topk_pos >= num_topk || return_id >= max_return_id;
-                if (bad_route) {
-                    local_bad = 1u;
+        const uint64_t slot_base = uint64_t{header->slot[k]} * kBlockM;
+        auto* rows = reinterpret_cast<__ubuf__ const RowDesc*>(
+            mesh_rows + header->mesh_ub_offset[k]);
+        uint32_t blk_cnt = 0u;
+        for (uint32_t base = 0u; base < full_valid; base += 32u) {
+            const uint32_t m = base + lane;
+            const bool match = (m < full_valid) && (rows[m].src_rank == mesh_peer);
+            const uint32_t mask = asc_ballot(match);
+            if (!mask) continue;
+            const uint32_t n_match = __popc(mask);
+            if (mesh_total + n_match > kSimtMaxRows) { overflow = true; break; }
+            bool local_bad = false;
+            if (match) {
+                const uint32_t token = rows[m].token;
+                const uint32_t topk_pos = rows[m].topk_pos;
+                const uint32_t return_id = rows[m].return_id;
+                const uint64_t z_offset = (slot_base + m) * row_bytes;
+                const uint64_t offset = uint64_t{return_id} * return_row_stride;
+                if (token >= max_tokens || topk_pos >= num_topk || return_id >= max_return_id ||
+                    z_offset > z_bytes || row_bytes > z_bytes - z_offset ||
+                    offset > return_bytes || row_bytes > return_bytes - offset) {
+                    local_bad = true;
                 } else {
-                    const uint64_t z_offset = (uint64_t{header->slot[k]} * kBlockM + tid) * row_bytes;
-                    const uint64_t offset = uint64_t{return_id} * return_row_stride;
-                    if (z_offset > z_bytes || row_bytes > z_bytes - z_offset ||
-                        offset > return_bytes || row_bytes > return_bytes - offset) {
-                        local_bad = 1u;
-                    } else {
-                        is_match = 1u;
-                        src = z_base + z_offset;
-                        dst = peer_ret_base + offset;
-                    }
+                    const uint32_t idx = mesh_total + __popc(mask & lower);
+                    auto* w = reinterpret_cast<__ubuf__ uint64_t*>(
+                        mesh_wqe_out + idx * Queue::kWqeBytes);
+                    const uint32_t seq_head = mesh_start_head + idx;
+                    const uint64_t owner = static_cast<uint64_t>((seq_head & kSqDepth) == 0u) << 31u;
+                    w[0] = hdr0_base | owner | (seq_head & (kSqDepth - 1u));
+                    w[1] = hdr1;
+                    w[2] = hdr2;
+                    w[3] = hdr3;
+                    w[4] = hdr4;
+                    w[5] = peer_ret_base + offset;
+                    w[6] = sge_w6;
+                    w[7] = z_base + z_offset;
                 }
             }
+            if (asc_ballot(local_bad)) { any_bad = true; break; }
+            mesh_total += n_match;
+            blk_cnt += n_match;
         }
-
-        uint32_t wu = is_match;
-        uint32_t wb = local_bad;
-        #pragma unroll
-        for (uint32_t delta = 1u; delta < 32u; delta <<= 1u) {
-            const uint32_t pu = asc_shfl_up(wu, delta);
-            const uint32_t pb = asc_shfl_up(wb, delta);
-            if (lane >= delta) { wu += pu; wb += pb; }
-        }
-        const uint32_t prev_wu = asc_shfl_up(wu, 1u);
-        if (lane == 31u) {
-            warp_sums[warp] = wu;
-            warp_bad[warp] = wb;
-        }
-        asc_syncthreads();
-
-        if (warp == 0u) {
-            uint32_t ws = lane < kMeshWarps ? warp_sums[lane] : 0u;
-            uint32_t wbs = lane < kMeshWarps ? warp_bad[lane] : 0u;
-            #pragma unroll
-            for (uint32_t delta = 1u; delta < 4u; delta <<= 1u) {
-                const uint32_t pu = asc_shfl_up(ws, delta);
-                const uint32_t pb = asc_shfl_up(wbs, delta);
-                if (lane >= delta) { ws += pu; wbs += pb; }
-            }
-            const uint32_t prev_ws = asc_shfl_up(ws, 1u);
-            if (lane < kMeshWarps) warp_offsets[lane] = lane ? prev_ws : 0u;
-            if (lane == kMeshWarps - 1u) {
-                summary[0] = ws;
-                summary[1] = wbs;
-            }
-        }
-        asc_syncthreads();
-
-        if (summary[1]) { any_bad = true; break; }
-        const uint32_t blk_cnt = summary[0];
-        if (mesh_total + blk_cnt > kSimtMaxRows) { overflow = true; break; }
-        if (is_match) {
-            const uint32_t idx = mesh_total + warp_offsets[warp] + (lane ? prev_wu : 0u);
-            auto* wqe_bytes = mesh_wqe_out + idx * Queue::kWqeBytes;
-            auto* w = reinterpret_cast<__ubuf__ uint64_t*>(wqe_bytes);
-            const uint32_t seq_head = mesh_start_head + idx;
-            const uint64_t owner = static_cast<uint64_t>((seq_head & kSqDepth) == 0u) << 31u;
-            w[0] = hdr0_base | owner | (seq_head & (kSqDepth - 1u));
-            w[1] = hdr1;
-            w[2] = hdr2;
-            w[3] = hdr3;
-            w[4] = hdr4;
-            w[5] = dst;
-            w[6] = sge_w6;
-            w[7] = src;
-        }
-        mesh_total += blk_cnt;
-        if (tid == 0u) header->block_mesh_end[k] = blk_cnt ? mesh_total : 0u;
-        asc_syncthreads();
+        if (any_bad || overflow) break;
+        if (lane == 0u) header->block_mesh_end[k] = blk_cnt ? mesh_total : 0u;
     }
 
     if (any_bad) {
-        if (tid == 0u) header->bad_flag = 1u;
+        if (lane == 0u) header->bad_flag = 1u;
         return;
     }
     if (overflow) {
-        if (tid == 0u) header->mesh_overflow = 1u;
+        if (lane == 0u) header->mesh_overflow = 1u;
         return;
     }
-    if (tid == 0u) {
+    if (lane == 0u) {
         if (mesh_total) {
             reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(
                 mesh_wqe_out + (mesh_total - 1u) * Queue::kWqeBytes)->flag =

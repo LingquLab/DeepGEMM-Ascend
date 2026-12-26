@@ -303,7 +303,22 @@ __aicore__ inline void run_weights_worker(
 
     auto effective_k32_range = [&](uint32_t K, uint32_t expert, uint32_t layer) __aicore__ -> K32Range {
         uint32_t eff_workers = pool_size;
-        if (expert >= 2u) {
+#ifndef DG_POOLW_E01_MODE
+#define DG_POOLW_E01_MODE 0u
+#endif
+        if (expert < 2u) {
+            constexpr uint32_t kE01Mode = static_cast<uint32_t>(DG_POOLW_E01_MODE);
+            if constexpr (kE01Mode == 1u) {
+                if (pool_size >= 2u) eff_workers = pool_size / 2u;  // e=0,1 all at 8 AIVs
+            } else if constexpr (kE01Mode == 2u) {
+                if (pool_size >= 4u) {
+                    // W1[0] at 8 AIVs (fast first_rdy), W1[1]/W2[0]/W2[1] at 4 AIVs (max Pool G/D headroom)
+                    eff_workers = (expert == 0u && layer == 0u) ? (pool_size / 2u) : (pool_size / 4u);
+                }
+            } else if constexpr (kE01Mode == 3u) {
+                if (pool_size >= 4u) eff_workers = pool_size / 4u;  // e=0,1 all at 4 AIVs
+            }
+        } else if (expert >= 2u) {
             if ((plan.reserved & 128u) != 0u && expert < 4u && pool_size >= 4u) {
                 // Bit 7 (128): quarter-core pacing (4 AIVs) for W1[3], W2[2], W2[3] during Dispatch
                 // peak t=105..255us; keep W1[2] (expert==2, layer==0) at half-core (8 AIVs) so it

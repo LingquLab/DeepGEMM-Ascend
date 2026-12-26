@@ -100,9 +100,11 @@ __aicore__ inline void run_step0b_l2_cap_sweep(const BenchArgs& args, uint32_t a
     write_out_slot(out, t_start, t_end, my_chunks * kChunk, 0ull, 0ull, my_chunks, 1u);
 }
 
-// Step 0c (AIV phase): 16 AIVs write args.sweep_bytes into int_buf_b_gm via NORMAL_LAST_VICTIM,
+// Step 0c (AIV phase): 16 or 32 AIVs write args.sweep_bytes into int_buf_b_gm via NORMAL_LAST_VICTIM,
 // then release all 32 AICs to read back the ENTIRE written region at ~4+ TB/s L2 vs ~2.5 TB/s HBM.
+// When args.sub_mode == 1u (pure clean-read L2 total capacity test, ZERO dirty lines), AIVs exit immediately.
 __aicore__ inline void run_step0c_l2_readback_aiv(const BenchArgs& args, uint32_t aiv_idx) {
+    if (args.sub_mode == 1u) return;
     const uint32_t n_prod = (args.dut_aux_cores >= 1u) ? args.dut_aux_cores : 16u;
     if (aiv_idx >= n_prod) return;
 
@@ -174,8 +176,10 @@ __aicore__ inline void run_step0c_l2_readback_aiv(const BenchArgs& args, uint32_
 }
 
 // Step 0c (AIC readback phase): 32 AICs read back disjoint 32 KiB tiles (128 x 256 FP8) covering
-// the ENTIRE sweep_bytes written by AIVs, starting from offset 0 (the oldest written bytes — first
-// to be evicted when sweep_bytes > L2 physical capacity!).
+// the ENTIRE sweep_bytes.
+//   - sub_mode == 0u: dirty-write readback (wait for AIV writers, then read 0..sweep_bytes)
+//   - sub_mode == 1u: clean-read-only total L2 capacity (Pass 1: 32 AIC cold-read 0..sweep_bytes into L2
+//                     with ZERO dirty lines -> barrier -> Pass 2: 32 AIC timed readback of 0..sweep_bytes!)
 __aicore__ inline void run_step0c_l2_readback_aic(const BenchArgs& args, uint32_t aic_idx) {
     using namespace deep_gemm;
     const uint32_t n_aic = (args.dut_cores >= 1u) ? args.dut_cores : kMaxAICores;
@@ -184,51 +188,73 @@ __aicore__ inline void run_step0c_l2_readback_aic(const BenchArgs& args, uint32_
     auto* ctrl = reinterpret_cast<__gm__ BenchSyncCtrl*>(static_cast<uintptr_t>(args.sync_ctrl_gm));
     auto* out = reinterpret_cast<__gm__ WorkerOutSlot*>(static_cast<uintptr_t>(args.aic_out_gm)) + aic_idx;
 
+    constexpr uint32_t kTileBytes = kBlockM * kGmmBlockK;  // 128 * 256 = 32768 B (32 KiB)
+    constexpr l1_ptr<float8_e4m3_t, Major::K> kL1{kBlockM, kGmmBlockK, 0u};
+    constexpr PipeEvent<PIPE_MTE2, PIPE_S> ev_done{0u};
+    constexpr PipeEvent<PIPE_S, PIPE_MTE2> ev_free{2u};
+
+    const uint64_t total_tiles = args.sweep_bytes / kTileBytes;
+    const uint64_t my_tiles = (total_tiles + n_aic - 1ull - aic_idx) / n_aic;
+    const asc_load_l2_cache_mode ld_mode = decode_load_mode(args.l2_read_mode);
+    const uint64_t base_src = args.int_buf_b_gm;
+    const bool contig_slice = (args.sub_mode == 1u);
+    const uint64_t slice_base = static_cast<uint64_t>(aic_idx) * (total_tiles / n_aic);
+
+    auto run_read_pass = [&](asc_load_l2_cache_mode mode) __aicore__ -> uint64_t {
+        notify<PIPE_S, PIPE_MTE2>(ev_free, 0u);
+        notify<PIPE_S, PIPE_MTE2>(ev_free, 1u);
+        const uint64_t ts = now_cycle();
+        for (uint64_t k = 0ull; k < my_tiles; ++k) {
+            const uint32_t st = static_cast<uint32_t>(k & 1u);
+            const uint64_t g_tile = contig_slice ? (slice_base + k) : (k * n_aic + aic_idx);
+            wait<PIPE_S, PIPE_MTE2>(ev_free, st);
+            copy_gm_to_l1(
+                kL1[st],
+                gm_ptr<float8_e4m3_t, Major::K>(kGmmBlockK, static_cast<uintptr_t>(base_src + g_tile * kTileBytes)),
+                kBlockM, kGmmBlockK, mode);
+            notify<PIPE_MTE2, PIPE_S>(ev_done, st);
+            if (k >= 1ull) {
+                const uint32_t prev_st = static_cast<uint32_t>((k - 1ull) & 1u);
+                wait<PIPE_MTE2, PIPE_S>(ev_done, prev_st);
+                notify<PIPE_S, PIPE_MTE2>(ev_free, prev_st);
+            }
+        }
+        if (my_tiles >= 1ull) {
+            const uint32_t last_st = static_cast<uint32_t>((my_tiles - 1ull) & 1u);
+            wait<PIPE_MTE2, PIPE_S>(ev_done, last_st);
+            notify<PIPE_S, PIPE_MTE2>(ev_free, last_st);
+        }
+        wait<PIPE_S, PIPE_MTE2>(ev_free, 0u);
+        wait<PIPE_S, PIPE_MTE2>(ev_free, 1u);
+        asc_sync_pipe(PIPE_ALL);
+        return now_cycle() - ts;
+    };
+
+    uint64_t pass1_dur = 0ull;
+    if (args.sub_mode == 1u) {
+        // Pure clean-read mode: Pass 1 warms 0..sweep_bytes into L2 with ZERO dirty lines
+        (void)dut_sync_start(ctrl, n_aic, 0u, 15000ull);
+        if (args.l2_read_mode != 2u) {
+            pass1_dur = run_read_pass(asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+        }
+        const uint32_t prev = atomic_add32(&ctrl->producer_done_cnt, 1u);
+        if (prev + 1u == n_aic) {
+            store64(&ctrl->t_consumer_go_cycle, now_cycle() + 4000ull);
+            dsb_ddr();
+        }
+    }
+
     uint64_t t_go = 0ull;
     while ((t_go = load64(&ctrl->t_consumer_go_cycle)) == 0ull) {
         spin_cycles(32u);
     }
     while (now_cycle() < t_go) {}
 
-    constexpr uint32_t kTileBytes = kBlockM * kGmmBlockK;  // 128 * 256 = 32768 B (32 KiB)
-    constexpr l1_ptr<float8_e4m3_t, Major::K> kL1{kBlockM, kGmmBlockK, 0u};
-    constexpr PipeEvent<PIPE_MTE2, PIPE_S> ev_done{0u};
-    constexpr PipeEvent<PIPE_S, PIPE_MTE2> ev_free{2u};
-    notify<PIPE_S, PIPE_MTE2>(ev_free, 0u);
-    notify<PIPE_S, PIPE_MTE2>(ev_free, 1u);
-
-    const uint64_t total_tiles = args.sweep_bytes / kTileBytes;
-    const uint64_t my_tiles = (total_tiles + n_aic - 1ull - aic_idx) / n_aic;
-    const asc_load_l2_cache_mode ld_mode = decode_load_mode(args.l2_read_mode);
-    const uint64_t base_src = args.int_buf_b_gm;
-
     const uint64_t t_start = now_cycle();
-    for (uint64_t k = 0ull; k < my_tiles; ++k) {
-        const uint32_t st = static_cast<uint32_t>(k & 1u);
-        const uint64_t g_tile = k * n_aic + aic_idx;
-        wait<PIPE_S, PIPE_MTE2>(ev_free, st);
-        copy_gm_to_l1(
-            kL1[st],
-            gm_ptr<float8_e4m3_t, Major::K>(kGmmBlockK, static_cast<uintptr_t>(base_src + g_tile * kTileBytes)),
-            kBlockM, kGmmBlockK, ld_mode);
-        notify<PIPE_MTE2, PIPE_S>(ev_done, st);
-        if (k >= 1ull) {
-            const uint32_t prev_st = static_cast<uint32_t>((k - 1ull) & 1u);
-            wait<PIPE_MTE2, PIPE_S>(ev_done, prev_st);
-            notify<PIPE_S, PIPE_MTE2>(ev_free, prev_st);
-        }
-    }
-    if (my_tiles >= 1ull) {
-        const uint32_t last_st = static_cast<uint32_t>((my_tiles - 1ull) & 1u);
-        wait<PIPE_MTE2, PIPE_S>(ev_done, last_st);
-        notify<PIPE_S, PIPE_MTE2>(ev_free, last_st);
-    }
-    wait<PIPE_S, PIPE_MTE2>(ev_free, 0u);
-    wait<PIPE_S, PIPE_MTE2>(ev_free, 1u);
-    asc_sync_pipe(PIPE_ALL);
-    const uint64_t t_end = now_cycle();
+    const uint64_t pass2_dur = run_read_pass(ld_mode);
+    const uint64_t t_end = t_start + pass2_dur;
 
-    write_out_slot(out, t_start, t_end, my_tiles * kTileBytes, 0ull, t_end - t_start, my_tiles, 3u);
+    write_out_slot(out, t_start, t_end, my_tiles * kTileBytes, pass1_dur, pass2_dur, my_tiles, 3u);
 }
 
 }  // namespace a5_mem_bench::dev

@@ -363,34 +363,53 @@ void print_csv_row(
 }
 
 void run_step0c(BenchContext& ctx, int trials) {
-    // True L2 physical capacity measurement: 16 AIV (SpreadSub0 = 16 Blocks, ~1.97 TB/s) write S MiB -> 32 AIC readback!
-    {
+    // 1) Pure HBM floor (contiguous 32-AIC NOTALLOC_DROP read)
+    for (uint32_t mib : {16u, 64u}) {
         BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
         a.dut_cores = 32u;
-        a.dut_aux_cores = 16u;
-        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
-        a.store_mode = static_cast<uint32_t>(StoreMode::kNotAllocClean);
+        a.sub_mode = 1u;
         a.l2_read_mode = 2u;  // NOTALLOC_DROP (pure HBM read floor)
-        a.sweep_bytes = 16ull * 1024ull * 1024ull;
-        a.cold_l2 = 1u;
-        const auto ts = ctx.run_trials(a, 1, trials, true);
-        print_csv_row("Step0c", "hbm_floor_16MiB", 32u, "32AIC_DirectHBM", 1u,
-                      ProbeKind::kNone, 0u, ts, 0.0);
-    }
-
-    const uint32_t mibs[] = {8u, 16u, 24u, 32u, 48u, 64u, 80u, 96u, 112u, 128u};
-    for (uint32_t mib : mibs) {
-        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
-        a.dut_cores = 32u;
-        a.dut_aux_cores = 16u;
-        a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
-        a.store_mode = static_cast<uint32_t>(StoreMode::kNormalLastVictim);
-        a.l2_read_mode = 0u;  // NORMAL_LAST_VICTIM (hits L2 if still resident, else HBM)
         a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
         a.cold_l2 = 1u;
         const auto ts = ctx.run_trials(a, 1, trials, true);
-        print_csv_row("Step0c", "l2_readback_" + std::to_string(mib) + "MiB", 32u,
-                      "16AIV_Sub0->32AIC_R", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+        print_csv_row("Step0c", "hbm_clean_floor_" + std::to_string(mib) + "MiB", 32u,
+                      "32AIC_DirectHBM", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+
+    // 2) Clean-Read-Only Total L2 Capacity (ZERO dirty lines!):
+    //    Pass 1: 32 AIC cold-read S MiB into L2 (NORMAL_LAST_VICTIM) -> Pass 2: 32 AIC timed readback!
+    //    Distinguishes "total physical L2 == 64 MiB" vs "total L2 == 128 MiB with 64 MiB dirty watermark"!
+    const uint32_t clean_mibs[] = {16u, 32u, 48u, 64u, 72u, 80u, 88u, 96u, 104u, 112u, 120u, 128u};
+    for (uint32_t mib : clean_mibs) {
+        BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+        a.dut_cores = 32u;
+        a.sub_mode = 1u;  // clean-read Pass 1 -> Pass 2 (ZERO dirty lines)
+        a.l2_read_mode = 0u;  // NORMAL_LAST_VICTIM
+        a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+        a.cold_l2 = 1u;
+        const auto ts = ctx.run_trials(a, 1, trials, true);
+        print_csv_row("Step0c", "clean_read_" + std::to_string(mib) + "MiB", 32u,
+                      "32AIC_CleanR->32AIC_R", 1u, ProbeKind::kNone, 0u, ts, 0.0);
+    }
+
+    // 3) Dirty-Write Readback reference (16 AIV0 & 32 AIV0 write -> 32 AIC readback)
+    const uint32_t dirty_mibs[] = {32u, 64u, 72u, 80u, 96u, 128u};
+    for (uint32_t nw : {16u, 32u}) {
+        const std::string tag = std::to_string(nw) + "AIV_Sub0->32AIC_R";
+        for (uint32_t mib : dirty_mibs) {
+            BenchArgs a = ctx.make_base_args(BenchCaseId::kStep0c_L2CapReadback);
+            a.dut_cores = 32u;
+            a.dut_aux_cores = nw;
+            a.sub_mode = 0u;
+            a.placement_mode = static_cast<uint32_t>(PlacementMode::kSpreadSub0);
+            a.store_mode = static_cast<uint32_t>(StoreMode::kNormalLastVictim);
+            a.l2_read_mode = 0u;
+            a.sweep_bytes = static_cast<uint64_t>(mib) * 1024ull * 1024ull;
+            a.cold_l2 = 1u;
+            const auto ts = ctx.run_trials(a, 1, trials, true);
+            print_csv_row("Step0c", "dirty_w" + std::to_string(nw) + "_" + std::to_string(mib) + "MiB",
+                          32u, tag, 1u, ProbeKind::kNone, 0u, ts, 0.0);
+        }
     }
 }
 

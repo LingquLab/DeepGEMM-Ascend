@@ -233,9 +233,14 @@ struct Queue {
 
     // Shared by V8 initialization and the standalone I5 setup kernel. Only
     // setup exports the row to GM, including the unused self and MTE bytes.
+    // Under kFlagCombineFullmesh7x1, cross-node peers determine the primary
+    // CLOS domain so a FullMesh peer at k == 0 (when self_rank in [1..7])
+    // binds to mesh_out instead of data.
     template <class Channels>
     __aicore__ bool build_peers(const RunConfig& run, const Channels& channels,
-                                __ubuf__ CachedPeer* cache, uint32_t* binding = nullptr) {
+                                __ubuf__ CachedPeer* cache, uint32_t* binding = nullptr,
+                                Queue* mesh_out = nullptr, uint32_t* mesh_peer_out = nullptr) {
+        if (mesh_peer_out) *mesh_peer_out = kNone;
         if (binding) {
             *binding = kNone;
             auto* words = reinterpret_cast<__ubuf__ uint64_t*>(cache);
@@ -246,8 +251,24 @@ struct Queue {
         const uint64_t staging = run.workspace_base + run.regions.c_send_staging.offset;
         const uint64_t ctrl_bytes = uint64_t{run.shape.num_ranks} * kSignalStrideBytes;
         constexpr auto urma = static_cast<uint32_t>(CommBackend::kTileXrUrma);
+        const bool use_fullmesh = is_combine_fullmesh(run);
+        const uint32_t self_rank = run.shape.rank;
+        const uint32_t self_node = self_rank >> 3u;
+        uint32_t primary_domain = 0u;
+        bool has_primary_domain = false;
+        if (use_fullmesh) {
+            for (uint32_t k = 0; k < run.shape.num_ranks; ++k) {
+                if (k == self_rank || (k >> 3u) == self_node) continue;
+                const auto* c = channels.get(k, false);
+                if (c && c->peer_rank == k && !is_mte(c->backend)) {
+                    primary_domain = c->domain_id;
+                    has_primary_domain = true;
+                    break;
+                }
+            }
+        }
         for (uint32_t k = 0; k < run.shape.num_ranks; ++k) {
-            if (k == run.shape.rank) continue;
+            if (k == self_rank) continue;
             const auto* c = channels.get(k, false);
             uint64_t base = 0;
             if (!c || c->peer_rank != k || c->backend > urma ||
@@ -256,12 +277,28 @@ struct Queue {
             cache[k].backend = c->backend;
             uint64_t ctrl_base = 0;
             bool ctrl_ok = remote_address(*c, true, 0, ctrl_bytes, ctrl_base);
+            const bool same_node = (k >> 3u) == self_node;
+            const bool is_mesh_chan = use_fullmesh && same_node && !is_mte(c->backend) &&
+                has_primary_domain && c->domain_id != primary_domain;
             if (!is_mte(c->backend)) {
-                if (!registered_source(*c, z, run.regions.z.bytes) || !cache_header(*c, cache + k)) return false;
+                if (!registered_source(*c, z, run.regions.z.bytes)) return false;
+                if (is_mesh_chan) {
+                    if (!mesh_out || !mesh_out->cache_header(*c, cache + k)) return false;
+                    if (mesh_peer_out) {
+                        if (*mesh_peer_out != kNone) return false;
+                        *mesh_peer_out = k;
+                    }
+                    cache[k].backend = kMeshBackendTag;
+                } else {
+                    if (!cache_header(*c, cache + k)) return false;
+                    if (binding && *binding == kNone) *binding = k + 1u;
+                    if (use_fullmesh && same_node) cache[k].backend = kMeshSkipTag;
+                }
                 if (ctrl_ok && (!run.regions.c_send_staging.bytes ||
                                 !registered_source(*c, staging, run.regions.c_send_staging.bytes)))
                     ctrl_ok = false;
-                if (binding && *binding == kNone) *binding = k + 1u;
+            } else if (use_fullmesh && same_node) {
+                cache[k].backend = kMeshSkipTag;
             }
             cache[k].header[5] = ctrl_ok ? ctrl_base : 0u;
         }
@@ -620,6 +657,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
     const uint64_t max_return_id = header->max_return_id;
 
     uint32_t is_urma = 0u;
+    uint32_t is_mte = 0u;
     uint32_t src_rank = 0u;
     uint32_t local_bad = 0u;
     uint64_t src = 0u;
@@ -663,57 +701,78 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
                 src = z_base + z_offset;
                 if (shared) {
                     dst = shared_out_base + offset;
+                    is_mte = 1u;
                 } else if (src_rank == self_rank) {
                     dst = self_return_base + offset;
+                    is_mte = 1u;
                 } else {
                     const auto* peer = peers + src_rank;
                     dst = peer->return_base + return_bank_off + offset;
                     const uint32_t backend = peer->backend;
-                    const bool mte_backend = backend == static_cast<uint32_t>(CommBackend::kMte) ||
-                                             backend == static_cast<uint32_t>(CommBackend::kLocalCopy);
-                    if (!mte_backend) is_urma = 1u;
+                    if (backend == kMeshSkipTag || backend == kMeshBackendTag) {
+                        // Owned by the peer's dedicated FullMesh worker (simt_build_mesh_batch_vf).
+                    } else if (backend == static_cast<uint32_t>(CommBackend::kMte) ||
+                               backend == static_cast<uint32_t>(CommBackend::kLocalCopy)) {
+                        is_mte = 1u;
+                    } else {
+                        is_urma = 1u;
+                    }
                 }
             }
         }
     }
 
-    // Two-level prefix sum across 6 warps (192 threads).
+    // Two-level prefix sum across 6 warps (192 threads) for URMA, MTE, and bad_route.
     uint32_t warp_incl = is_urma;
+    uint32_t warp_mte_incl = is_mte;
     uint32_t warp_bad_incl = local_bad;
     #pragma unroll
     for (uint32_t delta = 1u; delta < 32u; delta <<= 1u) {
         const uint32_t prev_u = asc_shfl_up(warp_incl, delta);
+        const uint32_t prev_m = asc_shfl_up(warp_mte_incl, delta);
         const uint32_t prev_b = asc_shfl_up(warp_bad_incl, delta);
         if (lane >= delta) {
             warp_incl += prev_u;
+            warp_mte_incl += prev_m;
             warp_bad_incl += prev_b;
         }
     }
     const uint32_t prev_lane_incl = asc_shfl_up(warp_incl, 1u);
+    const uint32_t prev_lane_mte = asc_shfl_up(warp_mte_incl, 1u);
     __ubuf__ uint32_t* warp_sums = urma_prefix + kSimtMaxRows;
-    __ubuf__ uint32_t* warp_bad = warp_sums + 8u;
-    __ubuf__ uint32_t* warp_offsets = warp_sums + 16u;
-    __ubuf__ uint32_t* summary = warp_sums + 24u;
+    __ubuf__ uint32_t* warp_mte_sums = warp_sums + 8u;
+    __ubuf__ uint32_t* warp_bad = warp_sums + 16u;
+    __ubuf__ uint32_t* warp_offsets = warp_sums + 24u;
+    __ubuf__ uint32_t* warp_mte_offsets = warp_sums + 32u;
+    __ubuf__ uint32_t* summary = warp_sums + 40u;
     if (lane == 31u) {
         warp_sums[warp] = warp_incl;
+        warp_mte_sums[warp] = warp_mte_incl;
         warp_bad[warp] = warp_bad_incl;
     }
     asc_syncthreads();
 
     if (warp == 0u) {
         uint32_t ws = lane < kSimtWarps ? warp_sums[lane] : 0u;
+        uint32_t wm = lane < kSimtWarps ? warp_mte_sums[lane] : 0u;
         uint32_t wb = lane < kSimtWarps ? warp_bad[lane] : 0u;
         #pragma unroll
         for (uint32_t delta = 1u; delta < 8u; delta <<= 1u) {
             const uint32_t pu = asc_shfl_up(ws, delta);
+            const uint32_t pm = asc_shfl_up(wm, delta);
             const uint32_t pb = asc_shfl_up(wb, delta);
-            if (lane >= delta) { ws += pu; wb += pb; }
+            if (lane >= delta) { ws += pu; wm += pm; wb += pb; }
         }
         const uint32_t prev_ws = asc_shfl_up(ws, 1u);
-        if (lane < kSimtWarps) warp_offsets[lane] = lane ? prev_ws : 0u;
+        const uint32_t prev_wm = asc_shfl_up(wm, 1u);
+        if (lane < kSimtWarps) {
+            warp_offsets[lane] = lane ? prev_ws : 0u;
+            warp_mte_offsets[lane] = lane ? prev_wm : 0u;
+        }
         if (lane == kSimtWarps - 1u) {
             summary[0] = ws;
             summary[1] = wb;
+            summary[2] = wm;
         }
     }
     asc_syncthreads();
@@ -723,6 +782,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
         return;
     }
     const uint32_t total_urma = summary[0];
+    const uint32_t total_mte = summary[2];
     constexpr uint32_t kSqDepth = TileXR::TILEXR_UDMA_SQ_BB_COUNT;
     constexpr uint64_t kPosMask = 0x8000ffffull;
 
@@ -747,8 +807,8 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
                 reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe_bytes)->flag =
                     TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
             }
-        } else {
-            const uint32_t m_pos = tid - u;
+        } else if (is_mte) {
+            const uint32_t m_pos = warp_mte_offsets[warp] + (lane ? prev_lane_mte : 0u);
             mte_jobs[m_pos].src = src;
             mte_jobs[m_pos].dst = dst;
         }
@@ -766,7 +826,117 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
     if (tid == 0u) {
         header->bad_flag = 0u;
         header->urma_count = total_urma;
-        header->mte_count = total_rows - total_urma;
+        header->mte_count = total_mte;
+    }
+}
+
+// 32-thread (1-warp) SIMT VF for dedicated 7x1 FullMesh QP owners (workers 8..14
+// under kFlagCombineFullmesh7x1). Uses asc_ballot + __popc with zero syncthreads
+// and zero UB scratch, skipping empty 32-row chunks in 1 ballot (~50% of chunks
+// on EP64) while packing 64B FullMesh WRITE WQEs into mesh_wqe_out.
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void simt_build_mesh_batch_vf(
+    __ubuf__ SimtBatchHeader* header,
+    __ubuf__ const uint8_t* mesh_rows,
+    __ubuf__ const CachedPeer* peers,
+    __ubuf__ uint8_t* mesh_wqe_out) {
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t lower = (1u << lane) - 1u;
+    const uint32_t block_count = header->block_count;
+    const uint32_t mesh_peer = header->mesh_peer;
+    const uint32_t row_bytes = header->row_bytes;
+    const uint64_t return_row_stride = header->return_row_stride;
+    const uint32_t max_tokens = header->max_tokens;
+    const uint32_t num_topk = header->num_topk;
+    const uint32_t mesh_start_head = header->mesh_start_head;
+    const uint64_t z_base = header->z_base;
+    const uint64_t z_bytes = header->z_bytes;
+    const uint64_t return_bytes = header->return_bytes;
+    const uint64_t return_bank_off = header->return_bank_offset;
+    const uint64_t max_return_id = header->max_return_id;
+
+    const auto* peer = peers + mesh_peer;
+    constexpr uint32_t kSqDepth = TileXR::TILEXR_UDMA_SQ_BB_COUNT;
+    constexpr uint64_t kPosMask = 0x8000ffffull;
+    const uint64_t hdr0_base = peer->header[0] & ~kPosMask;
+    const uint64_t hdr1 = peer->header[1];
+    const uint64_t hdr2 = peer->header[2];
+    const uint64_t hdr3 = peer->header[3];
+    const uint64_t hdr4 = peer->header[4];
+    const uint64_t peer_ret_base = peer->return_base + return_bank_off;
+    const uint64_t sge_w6 = (uint64_t{peer->local_token} << 32u) | row_bytes;
+
+    uint32_t mesh_total = 0u;
+    bool any_bad = false;
+    bool overflow = false;
+
+    for (uint32_t k = 0u; k < block_count; ++k) {
+        if (header->kind[k] != 0u) {
+            if (lane == 0u) header->block_mesh_end[k] = 0u;
+            continue;
+        }
+        const uint32_t full_valid = header->full_valid[k];
+        const uint64_t slot_base = uint64_t{header->slot[k]} * kBlockM;
+        auto* rows = reinterpret_cast<__ubuf__ const RowDesc*>(
+            mesh_rows + header->mesh_ub_offset[k]);
+        uint32_t blk_cnt = 0u;
+        for (uint32_t base = 0u; base < full_valid; base += 32u) {
+            const uint32_t m = base + lane;
+            const bool match = (m < full_valid) && (rows[m].src_rank == mesh_peer);
+            const uint32_t mask = asc_ballot(match);
+            if (!mask) continue;
+            const uint32_t n_match = __popc(mask);
+            if (mesh_total + n_match > kSimtMaxRows) { overflow = true; break; }
+            bool local_bad = false;
+            if (match) {
+                const uint32_t token = rows[m].token;
+                const uint32_t topk_pos = rows[m].topk_pos;
+                const uint32_t return_id = rows[m].return_id;
+                const uint64_t z_offset = (slot_base + m) * row_bytes;
+                const uint64_t offset = uint64_t{return_id} * return_row_stride;
+                if (token >= max_tokens || topk_pos >= num_topk || return_id >= max_return_id ||
+                    z_offset > z_bytes || row_bytes > z_bytes - z_offset ||
+                    offset > return_bytes || row_bytes > return_bytes - offset) {
+                    local_bad = true;
+                } else {
+                    const uint32_t idx = mesh_total + __popc(mask & lower);
+                    auto* w = reinterpret_cast<__ubuf__ uint64_t*>(
+                        mesh_wqe_out + idx * Queue::kWqeBytes);
+                    const uint32_t seq_head = mesh_start_head + idx;
+                    const uint64_t owner = static_cast<uint64_t>((seq_head & kSqDepth) == 0u) << 31u;
+                    w[0] = hdr0_base | owner | (seq_head & (kSqDepth - 1u));
+                    w[1] = hdr1;
+                    w[2] = hdr2;
+                    w[3] = hdr3;
+                    w[4] = hdr4;
+                    w[5] = peer_ret_base + offset;
+                    w[6] = sge_w6;
+                    w[7] = z_base + z_offset;
+                }
+            }
+            if (asc_ballot(local_bad)) { any_bad = true; break; }
+            mesh_total += n_match;
+            blk_cnt += n_match;
+        }
+        if (any_bad || overflow) break;
+        if (lane == 0u) header->block_mesh_end[k] = blk_cnt ? mesh_total : 0u;
+    }
+
+    if (any_bad) {
+        if (lane == 0u) header->bad_flag = 1u;
+        return;
+    }
+    if (overflow) {
+        if (lane == 0u) header->mesh_overflow = 1u;
+        return;
+    }
+    if (lane == 0u) {
+        if (mesh_total) {
+            reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(
+                mesh_wqe_out + (mesh_total - 1u) * Queue::kWqeBytes)->flag =
+                TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
+        }
+        header->mesh_count = mesh_total;
+        header->mesh_overflow = 0u;
     }
 }
 #endif

@@ -798,19 +798,23 @@ struct Full5CombineIO {
     void sentinel_backoff() const { HostAtomicMemOps::backoff(64u); }
     void sentinel_pre_arrival_backoff() const { HostAtomicMemOps::backoff(256u); }
     void sentinel_startup_backoff() const {}
+    bool has_fullmesh() const { return false; }
     bool mte_idle() const { return true; }
     bool poll_all_ready_fast(bool& ready_out) const { ready_out = false; return false; }
-    bool send_prepared_batch(const comb::PreparedBlock*, uint32_t, uint64_t*, bool = false) { return false; }
+    bool send_prepared_batch(const comb::PreparedBlock*, uint32_t, uint32_t*, bool = false,
+                             uint32_t* = nullptr) { return false; }
     bool is_mte_peer(uint32_t peer) const { return peer == run.shape.rank; }
     void flush_ready() {}
     uint32_t service() { return 0u; }
     uint32_t transport_error() const { return fault; }
-    bool completed(uint64_t) const { return true; }
+    bool completed(uint64_t, uint64_t = 0u) const { return true; }
     bool drained() const { return fault == 0u; }
     void drain_mte(comb::DrainReason) { HostAtomicMemOps::barrier_ddr(); }
     void flush_data(uint32_t) {}
 
-    bool send(uint32_t s, uint32_t m, const RowDesc& r, bool shared, uint64_t& goal) {
+    bool send(uint32_t s, uint32_t m, const RowDesc& r, bool shared, uint64_t& goal,
+              uint64_t* mesh_goal = nullptr, uint32_t = 0u, uint32_t = kBlockM) {
+        if (mesh_goal) *mesh_goal = 0u;
         const uint32_t H = run.shape.hidden;
         const uint32_t bytes = H * 2u;
         const uint8_t* src = region_ptr<const uint8_t>(run.workspace_base, run.regions.z, z_tile_byte_offset(s, m, 0u, H));
@@ -1113,34 +1117,40 @@ static void launch_cluster_full5(std::vector<std::unique_ptr<Full5Rank>>& ranks)
         const uint32_t c_total = comb::full5_combine_total_workers(st->cfg);
 
         const bool fused_dc32 = comb::is_fused_dc32(st->cfg);
+        const uint32_t base_c = comb::effective_pool_size(st->cfg);
         for (uint32_t i = 0u; i < nd; ++i) {
-            threads.emplace_back([&ranks, st, i, nd, fused_dc32]() {
+            threads.emplace_back([&ranks, st, i, nd, c_total, fused_dc32]() {
                 Full5DispatchIO io(*st, i, nd);
                 dispatch::Engine<Full5DispatchIO, false> eng(st->cfg, i, nd, io, nullptr, 0u);
                 eng.run();
                 if (fused_dc32) {
-                    Full5CombineIO cio(ranks, *st, i, nd);
-                    comb::Engine<Full5CombineIO> ceng(cio, i, nd);
+                    const uint32_t eff_c = c_total > nd ? c_total : nd;
+                    Full5CombineIO cio(ranks, *st, i, eff_c);
+                    comb::Engine<Full5CombineIO> ceng(cio, i, eff_c);
                     while (ceng.step() == comb::Progress::pending) std::this_thread::yield();
                 }
             });
         }
         for (uint32_t i = 0u; i < nw; ++i) {
-            threads.emplace_back([&ranks, st, i, nw, nc, c_total, fused_dc32]() {
+            threads.emplace_back([&ranks, st, i, nw, base_c, c_total, fused_dc32]() {
                 weights::WeightsPlan plan{};
                 weights::load_weights_plan(st->cfg, plan);
                 CpuWeightsExpander exp{};
                 weights::run_weights_worker<HostAtomicMemOps>(plan, i, nw, exp);
-                if (!fused_dc32 && c_total > nc && i < c_total - nc) {
+                if (c_total > base_c && i < c_total - base_c) {
                     const uint32_t ep = st->cfg.epoch;
                     const auto p = comb::private_layout(st->cfg.shape.num_block_slots, c_total, st->cfg.shape.num_ranks, st->cfg.flags);
                     const bool early_w_handoff = comb::sentinel_reduce_eligible(st->cfg, c_total);
                     for (;;) {
                         const uint64_t ws = st->cfg.workspace_base;
                         const auto& regs = st->cfg.regions;
-                        if ((early_w_handoff
-                                 ? HostAtomicMemOps::load32(signal_ptr(ws, regs.w_end, 0u))
-                                 : HostAtomicMemOps::load32(signal_ptr(ws, regs.s_end, 0u))) == ep ||
+                        const bool trigger =
+                            (fused_dc32 && early_w_handoff)
+                                ? (HostAtomicMemOps::load32(signal_ptr(ws, regs.g_end, 0u)) == ep)
+                                : ((early_w_handoff
+                                        ? HostAtomicMemOps::load32(signal_ptr(ws, regs.w_end, 0u))
+                                        : HostAtomicMemOps::load32(signal_ptr(ws, regs.s_end, 0u))) == ep);
+                        if (trigger ||
                             HostAtomicMemOps::load32(signal_ptr(ws, regs.g_end, 0u)) == ep ||
                             HostAtomicMemOps::load32(signal_ptr(ws, regs.c_end, 0u)) == ep ||
                             HostAtomicMemOps::load32(signal_ptr(ws, regs.local_stop, 0u)) == ep ||
@@ -1157,8 +1167,8 @@ static void launch_cluster_full5(std::vector<std::unique_ptr<Full5Rank>>& ranks)
                         if (aborted) break;
                         std::this_thread::yield();
                     }
-                    Full5CombineIO io(ranks, *st, nc + i, c_total);
-                    comb::Engine<Full5CombineIO> eng(io, nc + i, c_total);
+                    Full5CombineIO io(ranks, *st, base_c + i, c_total);
+                    comb::Engine<Full5CombineIO> eng(io, base_c + i, c_total);
                     while (eng.step() == comb::Progress::pending) std::this_thread::yield();
                 }
             });
@@ -1704,7 +1714,10 @@ static void test_full5_fused_dc32_end_to_end() {
 
     CHECK(comb::groups(32u, fused_flags).send == kFusedCombineSendWorkers);
     CHECK(comb::groups(32u, fused_flags).reduce == kFusedCombineReduceWorkers);
-    CHECK(comb::full5_combine_total_workers(nc, nw, fused_flags) == 32u);
+    const uint32_t exp_fused_c = DEEP_GEMM_FUSED_COMBINE_BORROW_W ? (32u + nw) : 32u;
+    CHECK(comb::full5_combine_total_workers(nc, nw, fused_flags) == exp_fused_c);
+    CHECK(comb::groups(exp_fused_c, fused_flags).send == kFusedCombineSendWorkers);
+    CHECK(comb::groups(exp_fused_c, fused_flags).reduce == exp_fused_c - kFusedCombineSendWorkers);
 
     std::vector<std::unique_ptr<Full5Rank>> ranks;
     std::mt19937 rng(20261224u);

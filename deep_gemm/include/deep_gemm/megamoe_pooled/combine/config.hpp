@@ -32,6 +32,9 @@ namespace deep_gemm::megamoe_pooled::combine {
 #ifndef DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND
 #define DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND 1
 #endif
+#ifndef DEEP_GEMM_FUSED_COMBINE_BORROW_W
+#define DEEP_GEMM_FUSED_COMBINE_BORROW_W 1
+#endif
 inline constexpr uint32_t kSentinelPendingWindow = 64u;
 inline constexpr uint32_t kSentinelBatchLimit = 8u;
 inline constexpr uint32_t kSentinelMetaChunk = 1024u;
@@ -92,6 +95,12 @@ struct CachedPeer {
     uint32_t backend, local_token;
 };
 static_assert(sizeof(CachedPeer) == 64u);
+// Internal UB-only CachedPeer::backend tags for kFlagCombineFullmesh7x1:
+// - kMeshBackendTag: this Send worker owns the dedicated FullMesh QP to this peer.
+// - kMeshSkipTag: another Send worker (8..14) owns this intra-node peer's FullMesh QP
+//   for data rows; entry->header[0..4] still holds a valid CLOS header for control notify.
+inline constexpr uint32_t kMeshBackendTag = 0xffu;
+inline constexpr uint32_t kMeshSkipTag = 0xfeu;
 inline constexpr uint64_t kWaitCycles = 60000000000ull;
 
 struct Groups {
@@ -103,6 +112,19 @@ __aicore__ inline bool is_fused_dc32(uint32_t flags) {
 __aicore__ inline bool is_fused_dc32(const RunConfig& run) {
     return is_fused_dc32(run.flags);
 }
+__aicore__ inline bool is_combine_fullmesh(uint32_t flags) {
+    return (flags & (kFlagFusedDispatchCombine32 | kFlagCombineFullmesh7x1)) ==
+           (kFlagFusedDispatchCombine32 | kFlagCombineFullmesh7x1);
+}
+__aicore__ inline bool is_combine_fullmesh(const RunConfig& run) {
+    return is_combine_fullmesh(run.flags);
+}
+// Matches Split32 Dispatch's 7 FullMesh QP owner mapping (workers 8..14):
+//   fm_lane = w - 8, fm_peer = (self & ~7) | (((self & 7) + 1 + fm_lane) & 7).
+__aicore__ inline uint32_t fullmesh_owner_for_peer(uint32_t self_rank, uint32_t peer) {
+    const uint32_t delta = ((peer & 7u) + 8u - (self_rank & 7u)) & 7u;
+    return delta ? (8u + (delta - 1u)) : kNone;
+}
 __aicore__ inline uint32_t effective_pool_size(const RunConfig& run) {
     if (is_fused_dc32(run)) {
         return run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kD)];
@@ -112,8 +134,10 @@ __aicore__ inline uint32_t effective_pool_size(const RunConfig& run) {
 __aicore__ inline Groups groups(uint32_t n, uint32_t flags = 0u) {
     if (!n || n > kMaxAIVCores) return {};
     if (n == 1u) return {1u, 1u};
-    if (is_fused_dc32(flags) && n == kFusedDispatchCombinePoolSize) {
-        return {kFusedCombineSendWorkers, kFusedCombineReduceWorkers};
+    if (is_fused_dc32(flags) && n >= kFusedDispatchCombinePoolSize) {
+        return kFusedCombineSendWorkers < n
+            ? Groups{kFusedCombineSendWorkers, n - kFusedCombineSendWorkers}
+            : Groups{};
     }
     const uint32_t s = DEEP_GEMM_COMBINE_SEND_WORKERS != 0 ?
         DEEP_GEMM_COMBINE_SEND_WORKERS : (n > 16u ? 8u : n / 2u);
@@ -121,14 +145,20 @@ __aicore__ inline Groups groups(uint32_t n, uint32_t flags = 0u) {
 }
 
 // Dynamic cross-pool Combine Reduce helper sizing for 5-pool execution:
-// - In fused 32-core Dispatch+Combine mode (kFlagFusedDispatchCombine32), all 32
-//   last AIV cores transition from Dispatch (16 TX + 16 RX) into Combine
-//   (8 Send + 24 Reduce), so Pool W is never borrowed.
+// - In fused 32-core Dispatch+Combine mode (kFlagFusedDispatchCombine32), the last
+//   32 AIV cores transition from Dispatch into Combine (16 Send + 16 native Reduce).
+//   When DEEP_GEMM_FUSED_COMBINE_BORROW_W == 1 (Stage 16A), idle Pool W AIVs join
+//   AFTER G_end (zero GMM interference) as additional Reduce helpers [32, 32 + nw)
+//   for 47R tail harvesting (15 S + 16 native R + 16 W).
 // - In legacy 16D+16C mode, idle Pool W AIVs join after W_end (sentinel) or
 //   S_end (non-sentinel) as dedicated Reduce helpers [nc, nc + nw).
 __aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw, uint32_t flags = 0u) {
     if (is_fused_dc32(flags)) {
-        return kFusedDispatchCombinePoolSize;
+        const uint32_t base = kFusedDispatchCombinePoolSize;
+        if (DEEP_GEMM_FUSED_COMBINE_BORROW_W && nw >= 1u && base + nw <= kMaxAIVCores) {
+            return base + nw;
+        }
+        return base;
     }
     if (nc >= 16u && nw >= 1u && nc + nw <= kMaxAIVCores &&
         groups(nc + nw, flags).send == groups(nc, flags).send) {
@@ -138,7 +168,12 @@ __aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw,
 }
 __aicore__ inline uint32_t full5_combine_total_workers(const RunConfig& run) {
     if (is_fused_dc32(run)) {
-        return effective_pool_size(run);
+        const uint32_t base = effective_pool_size(run);
+        const uint32_t nw = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)];
+        if (DEEP_GEMM_FUSED_COMBINE_BORROW_W && nw >= 1u && base + nw <= kMaxAIVCores) {
+            return base + nw;
+        }
+        return base;
     }
     return full5_combine_total_workers(
         run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)],
@@ -286,6 +321,41 @@ __aicore__ inline Segment partition(uint32_t valid, uint32_t b, uint32_t id, uin
     const uint32_t begin = i * q + (i < rem ? i : rem);
     return {begin, begin + q + (i < rem ? 1u : 0u)};
 }
+// Stage 16E: Under kFlagCombineFullmesh7x1, FullMesh owners (w in 8..14) send
+// 1/num_ranks of every routed block on their dedicated FullMesh QP. Weight
+// non-FM workers by num_ranks and FM workers by (num_ranks - n) (exact 4:3 on
+// EP64 16S, total weight n*(num_ranks - 7) = 16*57) so every Send worker
+// transmits the exact same expected row count (valid / n) while keeping shared
+// blocks (kind != 0, all self-MTE) evenly partitioned.
+__aicore__ inline Segment partition_fullmesh(uint32_t valid, uint32_t b,
+                                             uint32_t id, uint32_t n, uint32_t num_ranks) {
+    if (!valid || !n) return {0u, 0u};
+    if (num_ranks <= n || n < 15u) return partition(valid, b, id, n);
+    const uint32_t non_fm = n - 7u;
+    const uint32_t total_w = n * (num_ranks - 7u);
+    // O(1) two-group split: 9 non-FM workers share [0, split) evenly with total
+    // weight (n-7)*R; 7 FM workers share [split, valid) evenly with total weight
+    // 7*(R-n). Alternate front/back on odd/even b to eliminate row-order bias.
+    const uint32_t split = (valid * non_fm * num_ranks + ((b * 37u) % total_w)) / total_w;
+    const bool flip = (b & 1u) != 0u;
+    if (id >= 8u && id <= 14u) {
+        const auto seg = partition(valid - split, b, id - 8u, 7u);
+        const uint32_t off = flip ? 0u : split;
+        return {off + seg.begin, off + seg.end};
+    }
+    const uint32_t slot = id < 8u ? id : (id - 7u);
+    const auto seg = partition(split, b, slot, non_fm);
+    const uint32_t off = flip ? (valid - split) : 0u;
+    return {off + seg.begin, off + seg.end};
+}
+__aicore__ inline Segment partition_block(uint32_t valid, uint32_t b, uint32_t kind,
+                                          uint32_t id, uint32_t n,
+                                          uint32_t num_ranks, uint32_t flags) {
+    if (kind == 0u && is_combine_fullmesh(flags)) {
+        return partition_fullmesh(valid, b, id, n, num_ranks);
+    }
+    return partition(valid, b, id, n);
+}
 
 // Reserved for compatibility with workspace images prepared before S1.
 // Send progress now lives entirely in the worker's Engine.
@@ -300,7 +370,8 @@ struct PeerChannelIndex {
 static_assert(sizeof(PeerChannelIndex) == 8u);
 
 struct PrivateLayout {
-    uint64_t data_done, notify_done, reduce_done, errors, all_rank_ready, pool_stop, any_error, tasks;
+    uint64_t data_done, notify_done, reduce_done, errors, all_rank_ready, pool_stop, any_error,
+             reduce_done_count, tasks;
     uint64_t peer_channels, peer_channel_stride, bytes;
     __aicore__ uint64_t send_done(uint32_t s, uint32_t i, Groups g) const {
         return uint64_t{s} * g.send + i;
@@ -318,7 +389,8 @@ __aicore__ inline PrivateLayout private_layout(
     p.all_rank_ready = p.errors + workers;
     p.pool_stop = p.all_rank_ready + 1u;
     p.any_error = p.pool_stop + 1u;
-    p.tasks = (p.any_error + 1u) * kSignalStrideBytes;
+    p.reduce_done_count = p.any_error + 1u;
+    p.tasks = (p.reduce_done_count + 1u) * kSignalStrideBytes;
     uint64_t bytes = 0;
     if (!checked_mul_u64(uint64_t{slots} * g.send, sizeof(SlotTask), bytes) ||
         !checked_add_u64(p.tasks, bytes, bytes) ||
@@ -355,7 +427,7 @@ static_assert(kSimtStopResultOffset + 32u <= kSimtReadyResultOffset);
 static_assert(kSimtReadyResultOffset + 32u <= kRowCacheOffset);
 
 struct PreparedBlock {
-    uint32_t block, slot, begin, end, kind, ub_offset;
+    uint32_t block, slot, begin, end, kind, ub_offset, full_valid;
 };
 
 struct SimtMteJob {
@@ -377,20 +449,28 @@ struct alignas(64) SimtBatchHeader {
     uint32_t row_prefix[kRowBatchBlocks + 1u];
     uint32_t bad_flag, urma_count, mte_count, reserved;
     uint32_t block_urma_end[kRowBatchBlocks];
+    uint32_t mesh_peer, mesh_start_head, mesh_count, mesh_overflow;
+    uint32_t full_valid[kRowBatchBlocks];
+    uint32_t mesh_ub_offset[kRowBatchBlocks];
+    uint32_t block_mesh_end[kRowBatchBlocks];
 };
-static_assert(sizeof(SimtBatchHeader) <= 512u);
+static_assert(sizeof(SimtBatchHeader) <= 640u);
 
 inline constexpr uint32_t kSimtHeaderOffset = 0u;
-inline constexpr uint32_t kSimtScratchOffset = 512u;
-inline constexpr uint32_t kSimtMteJobsOffset = 1536u;
-inline constexpr uint32_t kSimtWqeOutOffset = 4608u;
+inline constexpr uint32_t kSimtScratchOffset = 640u;
+inline constexpr uint32_t kSimtMteJobsOffset = 1664u;
+inline constexpr uint32_t kSimtWqeOutOffset = 4736u;
 inline constexpr uint32_t kSimtWorkspaceBytes = kSimtWqeOutOffset + kSimtMaxRows * 64u;
-static_assert(kSimtScratchOffset + (kSimtMaxRows + 32u) * sizeof(uint32_t) <= kSimtMteJobsOffset);
+inline constexpr uint32_t kMeshRowCacheBytes = kRowBatchBlocks * static_cast<uint32_t>(kRowSlotBytes);
+inline constexpr uint32_t kMeshWqeOutBytes = kSimtMaxRows * 64u;
+static_assert(kSimtScratchOffset + (kSimtMaxRows + 48u) * sizeof(uint32_t) <= kSimtMteJobsOffset);
 static_assert(kSimtMteJobsOffset + kSimtMaxRows * sizeof(SimtMteJob) == kSimtWqeOutOffset);
-static_assert(kSimtWorkspaceBytes == 16896u && kSimtWorkspaceBytes % 64u == 0u);
+static_assert(kSimtWorkspaceBytes == 17024u && kSimtWorkspaceBytes % 64u == 0u);
+static_assert(kMeshRowCacheBytes % 64u == 0u && kMeshWqeOutBytes % 64u == 0u);
 
 struct SendUBPlan {
-    uint32_t row_bytes, stride, buffer[kMaxSendMteStages], stages, peers, simt, deferred_mte, used;
+    uint32_t row_bytes, stride, buffer[kMaxSendMteStages], stages, peers, simt, deferred_mte;
+    uint32_t mesh_rows, mesh_wqe_out, used;
     bool ok;
 };
 __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) {
@@ -422,6 +502,12 @@ __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) 
             if (kDeferredMteBytes <= UBSizeBytes - p.used) {
                 p.deferred_mte = p.used;
                 p.used += kDeferredMteBytes;
+                if (kMeshRowCacheBytes + kMeshWqeOutBytes <= UBSizeBytes - p.used) {
+                    p.mesh_rows = p.used;
+                    p.used += kMeshRowCacheBytes;
+                    p.mesh_wqe_out = p.used;
+                    p.used += kMeshWqeOutBytes;
+                }
             }
         }
     }
@@ -629,10 +715,14 @@ inline void validate(const RunConfig& run) {
         (run.enable_rms_norm && (!run.rms_weight || !(run.rms_eps > 0.f))))
         throw std::invalid_argument("Combine output/RMS parameters");
     const auto* channels = reinterpret_cast<const CommChannelDesc*>(run.comm_channels_ptr);
+    const bool fullmesh = is_combine_fullmesh(run);
+    if (fullmesh && (s.num_ranks <= 8u || g.send < 15u || !send_ub_plan(s.hidden, s.num_ranks).mesh_wqe_out))
+        throw std::invalid_argument("Combine FullMesh 7x1 requires >=15 senders, >8 ranks, and UB capacity");
     RemoteRegion peer_return[kMaxRanks]{}, peer_ready[kMaxRanks]{};
     const uint64_t control_bytes = uint64_t{s.num_ranks} * kSignalStrideBytes;
     for (uint32_t worker = 0; worker < g.send; ++worker) {
         const CommChannelDesc* queue = nullptr;
+        const CommChannelDesc* mesh_queue = nullptr;
         for (uint32_t peer = 0; peer < s.num_ranks; ++peer) {
             if (peer == s.rank) continue;
             const CommChannelDesc* channel = nullptr;
@@ -669,9 +759,20 @@ inline void validate(const RunConfig& run) {
                     !registered_source(c, run.workspace_base + run.regions.c_send_staging.offset +
                         uint64_t{worker} * kSignalStrideBytes, 4))
                     throw std::invalid_argument("Combine Z/epoch source registration");
-                if (queue && !same_queue(*queue, c))
-                    throw std::invalid_argument("Combine Send data QP or SQ depth mismatch");
-                queue = channel;
+                const bool is_fm_peer = fullmesh &&
+                    ((peer >> 3u) == (s.rank >> 3u)) &&
+                    (worker == fullmesh_owner_for_peer(s.rank, peer));
+                if (is_fm_peer) {
+                    if (mesh_queue || (queue && c.domain_id == queue->domain_id))
+                        throw std::invalid_argument("Combine FullMesh QP must use distinct domain");
+                    mesh_queue = channel;
+                } else {
+                    if (queue && !same_queue(*queue, c))
+                        throw std::invalid_argument("Combine Send data QP or SQ depth mismatch");
+                    if (mesh_queue && c.domain_id == mesh_queue->domain_id)
+                        throw std::invalid_argument("Combine FullMesh QP domain conflicts with CLOS");
+                    queue = channel;
+                }
             }
         }
     }

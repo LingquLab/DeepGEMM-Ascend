@@ -67,6 +67,8 @@ def parse_args(argv=None):
     # Communication & verification & timing options
     parser.add_argument("--intra-node", choices=("auto", "mte", "urma"), default="auto",
                         help="auto (urma for tokens>=256 when FullMesh is ready, else mte) | mte | urma")
+    parser.add_argument("--combine-intra", choices=("mte", "clos", "mesh"), default=None,
+                        help="Combine intra-node transport (split32 supports mte, clos, or 7x1 FullMesh mesh)")
     parser.add_argument("--qp-ports", choices=("auto", "six"), default="auto",
                         help="auto = 6+2 split on world>=32 (all 6-port on <32); six = all 32 QPs on 6-port")
     parser.add_argument("--batch-metadata", choices=("auto", "0", "1"), default="auto")
@@ -159,6 +161,8 @@ def parse_args(argv=None):
         c_send = combine_send_workers(args.nc)
         if args.nd + 1 + c_send + 1 > 32:
             parser.error(f"nd ({args.nd}) + c_send ({c_send}) + 2 exceeds 32 shared TileXR QPs")
+    if args.combine_intra == "mesh" and not fused_dc32:
+        parser.error("--combine-intra mesh requires --split32 1")
     if not 1 <= args.iterations <= MAX_U32 or not 0 <= args.warmup < args.iterations:
         parser.error("require 0 <= warmup < iterations")
     if not 1000 <= args.clock_align_lead_us <= 9000000:
@@ -222,6 +226,8 @@ def launch_plan(args, resolved_profile_dir=None):
             cmd.append("--rms")
         if args.force_urma:
             cmd.append("--force-urma")
+        if args.combine_intra is not None:
+            cmd.extend(["--combine-intra", args.combine_intra])
 
         if args.msprof_dir is not None:
             prof_out = args.msprof_dir / f"rank_{global_rank}"

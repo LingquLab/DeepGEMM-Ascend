@@ -94,6 +94,11 @@ inline constexpr uint32_t kFlagSwigluEmitEarlyShared = 1u << 6;
 // barrier_5 completes (all Dispatch SQ/CQ drained), cores [0, kFusedCombineSendWorkers) enter
 // Combine Send (reusing drained QPs) and remaining cores enter Combine Reduce.
 inline constexpr uint32_t kFlagFusedDispatchCombine32 = 1u << 7;
+// Optional RunConfig::flags bit 12: in fused split32 mode, reuse Dispatch's
+// 7 drained intra-node TileXR FullMesh QPs (domain + 1000, owned 1:1 by
+// Combine Send workers 8..14) for intra-node Combine traffic instead of MTE
+// or shared CLOS QPs (zero IPC peerMems dependency, dedicated intra-node link).
+inline constexpr uint32_t kFlagCombineFullmesh7x1 = 1u << 12;
 inline constexpr uint32_t kFusedDispatchCombinePoolSize = 32u;
 #ifndef DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS
 #define DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS 16u

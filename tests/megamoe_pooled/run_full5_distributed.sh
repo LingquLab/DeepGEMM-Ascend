@@ -66,12 +66,6 @@ if [[ -n ${COMBINE_SLICE_CHANNELS:-} ]]; then
     host_flags+=(-DDEEP_GEMM_COMBINE_SLICE_CHANNELS="$COMBINE_SLICE_CHANNELS")
 fi
 
-if [[ -n ${DISPATCH_EXTRA_FLAGS:-} ]]; then
-    read -r -a _dispatch_extra <<< "$DISPATCH_EXTRA_FLAGS"
-    kernel_flags+=("${_dispatch_extra[@]}")
-    host_flags+=("${_dispatch_extra[@]}")
-fi
-
 echo "=== Compiling full5_stage4_npu.asc (dav-3510, 5 pools zero-overhead) ==="
 CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$sdk/bin/bisheng" "${kernel_flags[@]}" \
     -c tests/megamoe_pooled/full5_stage4_npu.asc -o "$build_dir/full5.rel.o"

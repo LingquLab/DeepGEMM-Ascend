@@ -583,18 +583,11 @@ struct SwigluTileEngine {
             auto* const dst_sf = reinterpret_cast<__gm__ int16_t*>(
                 sf2_base + sf2_byte_offset(s, a, 0u, m0, j_max));
 
-#ifndef DG_SWIGLU_X2_WB
-#define DG_SWIGLU_X2_WB 0u
-#endif
-            constexpr asc_store_l2_cache_mode kSwigluOutMode =
-                (static_cast<uint32_t>(DG_SWIGLU_X2_WB) == 1u)
-                    ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM
-                    : ((static_cast<uint32_t>(DG_SWIGLU_X2_WB) == 2u)
-                           ? asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM
-                           : kWriteThroughShare);
-            copy_ub_to_gm(dst_x2, ub_x2[st], tile_m, kNumOutCols, j_max, kSwigluOutMode);
+            copy_ub_to_gm(dst_x2, ub_x2[st], tile_m, kNumOutCols, j_max,
+                          asc_store_l2_cache_mode::NORMAL_LAST_VICTIM);
             copy_ub_to_gm(dst_sf, ub_sf[st], kNumSFPairs, tile_m,
-                          static_cast<uint64_t>(kBlockM) * sizeof(int16_t), kSwigluOutMode);
+                          static_cast<uint64_t>(kBlockM) * sizeof(int16_t),
+                          asc_store_l2_cache_mode::NORMAL_LAST_VICTIM);
             notify<PIPE_MTE3, PIPE_V>(kOutEmpty, st);
         }
         global_tile += num_tiles;

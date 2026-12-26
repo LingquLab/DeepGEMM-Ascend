@@ -729,27 +729,11 @@ void vf_build_dispatch_fast_wqes(
 inline constexpr asc_store_l2_cache_mode kWriteThroughShare =
     static_cast<asc_store_l2_cache_mode>(12);
 
-struct Split32UninitTag {};
+// Pure Write-Back L2 (high retention) for routed X1/SF1 writes (consumed by on-chip GMM1 AIC).
+inline constexpr asc_store_l2_cache_mode kSplit32X1StoreMode =
+    asc_store_l2_cache_mode::NORMAL_LAST_VICTIM;
 
-__aicore__ constexpr asc_store_l2_cache_mode split32_x1_store_mode(uint32_t e_local) {
-#if DG_SPLIT32_X1_STORE_MODE == 1
-    (void)e_local;
-    return asc_store_l2_cache_mode::NORMAL_LAST_VICTIM;
-#elif DG_SPLIT32_X1_STORE_MODE == 2
-    (void)e_local;
-    return asc_store_l2_cache_mode::NOTALLOC_CLEAN;
-#elif DG_SPLIT32_X1_STORE_MODE == 3
-    (void)e_local;
-    return asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
-#elif DG_SPLIT32_X1_STORE_MODE == 4
-    // Tiered: early experts (e=0,1) write-back low-retention; late experts (e>=2) direct HBM
-    return (e_local < 2u) ? asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM
-                          : asc_store_l2_cache_mode::NOTALLOC_CLEAN;
-#else
-    (void)e_local;
-    return kWriteThroughShare;
-#endif
-}
+struct Split32UninitTag {};
 
 template <pipe_t From, pipe_t To>
 __aicore__ __forceinline__ void pipe_fence(uint32_t event_id = 0u) {
@@ -1085,7 +1069,7 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
     RowArrPtr row_token,
     RowArrPtr row_payload_seq, __ubuf__ const uint32_t* segment_end = nullptr, uint32_t dst_row = 0u,
     bool flat_inbox_seq = false,
-    asc_store_l2_cache_mode x1_store_mode = kWriteThroughShare
+    asc_store_l2_cache_mode x1_store_mode = kSplit32X1StoreMode
 ) {
     const uint32_t H = run.shape.hidden;
     const uint32_t r = run.shape.rank;

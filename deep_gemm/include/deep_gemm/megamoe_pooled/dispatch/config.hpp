@@ -200,42 +200,6 @@ inline constexpr uint32_t kSplit32CopyStages = (kSplit32CopyRows >= 16u) ? 2u : 
 #endif
 inline constexpr uint32_t kSplit32E0ClosFirst = static_cast<uint32_t>(DG_SPLIT32_E0_CLOS_FIRST);
 
-//   DG_SPLIT32_TOPK_LAST_VICTIM:
-//     0 = default NORMAL_FIRST_VICTIM for 48 KiB topk_idx MTE2 load (baseline)
-//     1 = NORMAL_LAST_VICTIM for 48 KiB topk_idx MTE2 load
-#ifndef DG_SPLIT32_TOPK_LAST_VICTIM
-#define DG_SPLIT32_TOPK_LAST_VICTIM 0u
-#endif
-inline constexpr uint32_t kSplit32TopkLastVictim = static_cast<uint32_t>(DG_SPLIT32_TOPK_LAST_VICTIM);
-
-//   DG_SPLIT32_X1_STORE_MODE:
-//     MTE3 L2 cache mode for writing routed blocks into X1/SF1:
-//     0 = kWriteThroughShare  (mode 12: L2 + HBM write-through, baseline)
-//     1 = NORMAL_LAST_VICTIM  (pure Write-Back L2, high retention)
-//     2 = NOTALLOC_CLEAN      (bypass L2 allocation, direct HBM write)
-//     3 = NORMAL_FIRST_VICTIM (pure Write-Back L2, low retention)
-//     4 = Tiered: e_local < 2 -> NORMAL_FIRST_VICTIM, e_local >= 2 -> NOTALLOC_CLEAN
-#ifndef DG_SPLIT32_X1_STORE_MODE
-#define DG_SPLIT32_X1_STORE_MODE 0u
-#endif
-inline constexpr uint32_t kSplit32X1StoreModeId = static_cast<uint32_t>(DG_SPLIT32_X1_STORE_MODE);
-
-//   DG_SPLIT32_HIDE_STAGE_A:
-//     0 = baseline entry sequence
-//     1 = Split32UninitTag + t=0 back-to-back 3-DMA + enqueue PIPE_V route scan before Stage A scalar
-#ifndef DG_SPLIT32_HIDE_STAGE_A
-#define DG_SPLIT32_HIDE_STAGE_A 0u
-#endif
-inline constexpr uint32_t kSplit32HideStageA = static_cast<uint32_t>(DG_SPLIT32_HIDE_STAGE_A);
-
-//   DG_SPLIT32_NO_HOT_ATOMICS:
-//     0 = baseline rem_chunks atomic_add + kCtrlCopyBlocksPending atomic_add
-//     1 = lock-free per-chunk done_flag[4] + per-slot rem_chunks drain (zero hot GM atomics)
-#ifndef DG_SPLIT32_NO_HOT_ATOMICS
-#define DG_SPLIT32_NO_HOT_ATOMICS 0u
-#endif
-inline constexpr uint32_t kSplit32NoHotAtomics = static_cast<uint32_t>(DG_SPLIT32_NO_HOT_ATOMICS);
-
 //   DG_SPLIT32_PACKED_INBOX:
 //     0 = fixed per-expert inbox [L, R, cap_per_exp] (legacy, ~992 MB @ EP64)
 //     1 = same-src cross-expert contiguous inbox [R, cap_per_src]; 15-bit base_row rides inside
@@ -1038,10 +1002,8 @@ struct alignas(64) Split32BlockJob {
     // Cache line 0: remaining chunk counter (isolated on its own 64 B cache line)
     uint32_t rem_chunks;
     uint32_t pad0[15];
-#if DG_SPLIT32_NO_HOT_ATOMICS
     // Independent 64 B cache lines for lock-free per-chunk completion tags (zero cross-core write contention)
     Split32ChunkDoneLine chunk_done[kSplit32ChunksPerBlock];
-#endif
     // Per-chunk contiguous header + [row_src, row_token, row_seq]: 1 single MTE2 DMA!
     Split32ChunkMeta chunks[kSplit32ChunksPerBlock];
 };
@@ -1258,8 +1220,6 @@ static_assert((kDispatchHostLayoutFixedOff % kRegionAlignBytes) == 0u);
 __aicore__ constexpr uint32_t dispatch_layout_compile_flags() {
     return (kSplit32WqeMode & 0xfu) |
            ((kSplit32PackedInbox & 0x1u) << 4u) |
-           ((kSplit32HideStageA & 0x1u) << 5u) |
-           ((kSplit32NoHotAtomics & 0x1u) << 6u) |
            ((kSplit32PackedCapPerSrc & 0x7fffu) << 8u);
 }
 
@@ -1469,12 +1429,10 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
     if (!detail::alloc_subregion(c_send, kNumCtrlScalars, kSignalStrideBytes, l.ctrl_scalars_off)) return l;
     if (!detail::alloc_subregion(c_send, kMaxAIVCores, kErrorStrideBytes, l.worker_errors_off)) return l;
     if (!detail::alloc_subregion(c_send, 1u, sizeof(HostCachedDispatchLayout), l.host_layout_off)) return l;
-    if constexpr (kSplit32HideStageA != 0u) {
-        if (R > 1u && split32_mode) {
-            if (!detail::alloc_subregion(c_send, kSplit32TxWorkers, sizeof(Split32TxStaticTable),
-                                         l.static_route_table_off)) {
-                return l;
-            }
+    if (R > 1u && split32_mode) {
+        if (!detail::alloc_subregion(c_send, kSplit32TxWorkers, sizeof(Split32TxStaticTable),
+                                     l.static_route_table_off)) {
+            return l;
         }
     }
     if (!detail::alloc_subregion(c_send, E, sizeof(uint32_t), l.src_expert_count_off)) return l;
@@ -1506,12 +1464,6 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
                                          static_cast<uint64_t>(kSplit32TxWorkers) * kSplit32MaxReadyValsPerWorker,
                                          sizeof(uint64_t), l.ready_val_src_off)) {
                 return l;
-            }
-            if constexpr (kSplit32HideStageA == 0u) {
-                if (!detail::alloc_subregion(c_send, kSplit32TxWorkers, sizeof(Split32TxStaticTable),
-                                             l.static_route_table_off)) {
-                    return l;
-                }
             }
             if (!detail::alloc_subregion(c_send, kSplit32JobRingDepth, sizeof(Split32BlockJob),
                                          l.split32_job_ring_off)) {

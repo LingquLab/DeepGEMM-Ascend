@@ -398,26 +398,11 @@ public:
             (cfg.gmm_dynamic_l2_evict != 0u && is_last_reader)
                 ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
                 : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
-#ifndef DG_GMM_X_LAST_TILE_EVICT
-#define DG_GMM_X_LAST_TILE_EVICT 0u
-#endif
-#ifndef DG_GMM2_Z_NOTALLOC
-#define DG_GMM2_Z_NOTALLOC 0u
-#endif
-        const uint32_t total_n_tiles = is_linear1 ? (is_shared ? A_shared : A_routed) : O;
-        const bool is_last_x_tile = (task.n_tile + 1u == total_n_tiles);
-        const asc_load_l2_cache_mode x_l2_hint =
-            (static_cast<uint32_t>(DG_GMM_X_LAST_TILE_EVICT) != 0u && is_last_x_tile)
-                ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
-                : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+        const asc_load_l2_cache_mode x_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
         const asc_store_l2_cache_mode out_l2_hint =
-            is_linear1
-                ? ((cfg.gmm_dynamic_l2_evict != 0u)
-                       ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM
-                       : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM)
-                : ((static_cast<uint32_t>(DG_GMM2_Z_NOTALLOC) != 0u)
-                       ? asc_store_l2_cache_mode::NOTALLOC_CLEAN
-                       : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
+            (cfg.gmm_dynamic_l2_evict != 0u && is_linear1)
+                ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM
+                : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
 
         constexpr l0a_ptr<float8_e4m3_t> l0a(kMadM, kMadK);
         constexpr l0c_ptr<float> l0c(kMadM, kMadN);

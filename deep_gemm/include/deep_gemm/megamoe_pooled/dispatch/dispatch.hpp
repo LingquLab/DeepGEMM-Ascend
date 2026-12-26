@@ -4713,11 +4713,8 @@ struct DeviceIO {
             const uint32_t bytes = cnt * static_cast<uint32_t>(sizeof(uint64_t));
             const bool is_last = (pos + cnt >= total_li);
             pipe_fence<PIPE_V, PIPE_MTE2>(5u);
-            constexpr asc_load_l2_cache_mode kTopkLdMode =
-                (kSplit32TopkLastVictim != 0u) ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
-                                               : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
             copy_gm_to_ub(ub_base + kUbS32TopkBufOff, indices + uint64_t{pos} * sizeof(uint64_t),
-                          1u, bytes, bytes, kTopkLdMode);
+                          1u, bytes, bytes);
             pipe_fence<PIPE_MTE2, PIPE_V>(5u);
             if (is_last) {
                 asc_vf_call<vf_split32_tx_route_ub<TopK, false, true, true>>(
@@ -4772,11 +4769,8 @@ struct DeviceIO {
             const uint32_t rows = (scan_end - begin < max_rows) ? (scan_end - begin) : max_rows;
             const uint32_t idx_bytes = rows * P * static_cast<uint32_t>(sizeof(uint64_t));
             if (begin > scan_begin) pipe_fence<PIPE_V, PIPE_MTE2>(5u);
-            constexpr asc_load_l2_cache_mode kTopkLdMode =
-                (kSplit32TopkLastVictim != 0u) ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
-                                               : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
             copy_gm_to_ub(ub_base + kUbS32TopkBufOff, indices + uint64_t{begin} * P * sizeof(uint64_t),
-                          1u, idx_bytes, idx_bytes, kTopkLdMode);
+                          1u, idx_bytes, idx_bytes);
             pipe_fence<PIPE_MTE2, PIPE_V>(5u);
             asc_vf_call<vf_split32_rx_route_ub<TopK, CollectSelf>>(
                 dim3(kDispatchSimtMetaThreads, 1, 1),
@@ -4818,7 +4812,6 @@ struct DeviceIO {
         const uint32_t g = ub_cm->gen;
         const uint32_t valid = ub_cm->valid;
         const uint32_t owner_id = ub_cm->owner_id;
-        const uint32_t e_local = ub_cm->e_local;
         const uint32_t n_chunks = ub_cm->n_chunks;
         const uint32_t rem = (valid > begin) ? (valid - begin) : 0u;
         const uint32_t rows = (rem < kSplit32ChunkRows) ? rem : kSplit32ChunkRows;
@@ -4826,11 +4819,10 @@ struct DeviceIO {
             mte_copy_routed_block_payload<kSplit32CopyRows, kUbS32CopyBufOff, kSplit32CopyStageBytes>(
                 split32_payload, 0u, rows, ub_base, run, l,
                 s, rows, ub_cm->row_src, ub_cm->row_token, ub_cm->row_seq, nullptr, begin,
-                /*flat_inbox_seq=*/true, split32_x1_store_mode(e_local));
+                /*flat_inbox_seq=*/true, kSplit32X1StoreMode);
             pipe_fence<PIPE_MTE3, PIPE_S>(5u);
         }
         DeviceMemOps::barrier_ddr();
-#if DG_SPLIT32_NO_HOT_ATOMICS
         if constexpr (kSplit32RxMode == 2u) {
             const uint64_t done_tag =
                 (static_cast<uint64_t>(run.epoch) << 32u) | (static_cast<uint64_t>(b) + 1u);
@@ -4850,9 +4842,7 @@ struct DeviceIO {
                     trace.record(TraceEvent::kRecvXReadyPub, t_xr, t_xr, b, s, 1u, kTraceSideRecv);
                 }
             }
-        } else
-#endif
-        {
+        } else {
             (void)n_chunks;
             const uint32_t prev = asc_atomic_add(&job->rem_chunks, ~0u);
             if (prev == 1u) {
@@ -5023,13 +5013,10 @@ struct DeviceIO {
             notify<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{1u});
 
             if (first_chunk_li > 0u) {
-                constexpr asc_load_l2_cache_mode kTopkLdMode =
-                    (kSplit32TopkLastVictim != 0u) ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
-                                                   : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
                 copy_gm_to_ub(ub_base + kUbS32TopkBufOff,
                               reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.topk_idx)),
                               1u, first_chunk_li * static_cast<uint32_t>(sizeof(uint64_t)),
-                              first_chunk_li * static_cast<uint32_t>(sizeof(uint64_t)), kTopkLdMode);
+                              first_chunk_li * static_cast<uint32_t>(sizeof(uint64_t)));
                 notify<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{0u});
             }
         }
@@ -6118,7 +6105,7 @@ struct DeviceIO {
                 }
                 n_chunks = ceil_div_u32(valid, kSplit32ChunkRows);
                 offload_chunks = (kSplit32RxMode == 2u) ? n_chunks : ((n_chunks > 0u) ? (n_chunks - 1u) : 0u);
-                if constexpr (kSplit32NoHotAtomics == 0u || kSplit32RxMode != 2u) {
+                if constexpr (kSplit32RxMode != 2u) {
                     atomic_add_ctrl(l, kCtrlCopyBlocksPending, 1u);
                 }
                 DeviceMemOps::store32(&offer_job->rem_chunks, n_chunks);
@@ -6195,7 +6182,7 @@ struct DeviceIO {
                     payload, 0u, kSplit32ChunkRows, ub_base, run, l, s, kSplit32ChunkRows,
                     ub_at<const uint32_t>(kUbRowSrcOff), ub_at<const uint32_t>(kUbRowTokenOff),
                     ub_at<const uint32_t>(kUbRowSeqOff), ub_at<const uint32_t>(kUbRowBufOff),
-                    0u, /*flat_inbox_seq=*/true, split32_x1_store_mode(my_e));
+                    0u, /*flat_inbox_seq=*/true, kSplit32X1StoreMode);
                 pipe_fence<PIPE_MTE3, PIPE_S>(kRxDone);
                 DeviceMemOps::barrier_ddr();
                 const uint32_t prev = asc_atomic_add(&offer_job->rem_chunks, ~0u);
@@ -6216,7 +6203,7 @@ struct DeviceIO {
                     payload, 0u, kBlockM, ub_base, run, l, s, valid,
                     ub_at<const uint32_t>(kUbRowSrcOff), ub_at<const uint32_t>(kUbRowTokenOff),
                     ub_at<const uint32_t>(kUbRowSeqOff), ub_at<const uint32_t>(kUbRowBufOff),
-                    0u, /*flat_inbox_seq=*/true, split32_x1_store_mode(my_e));
+                    0u, /*flat_inbox_seq=*/true, kSplit32X1StoreMode);
                 pipe_fence<PIPE_MTE3, PIPE_S>(kRxDone);
                 publish_x_ready(s, g);
                 if constexpr (kEnableTrace) {
@@ -6229,7 +6216,7 @@ struct DeviceIO {
         }
 
         // Wait for all offloaded Split32 blocks to drain, then rendezvous.
-        if constexpr (kSplit32NoHotAtomics != 0u && kSplit32RxMode == 2u) {
+        if constexpr (kSplit32RxMode == 2u) {
             auto* job_ring = region_ptr<Split32BlockJob>(
                 run.workspace_base, run.regions.d_send_staging, l.split32_job_ring_off);
             for (uint32_t j = 0u; j < kSplit32JobRingDepth; ++j) {
@@ -6298,7 +6285,6 @@ __attribute__((noinline)) __aicore__ void run_dispatch_split32_fast(
 ) {
     if (pool_size == 0u || local_id >= pool_size) return;
 
-#if DG_SPLIT32_HIDE_STAGE_A
     const uint64_t t_pre_dma = kEnableTrace ? DeviceMemOps::now_cycle() : 0ull;
     const uint64_t send_bytes = run.regions.d_send_staging.bytes;
     const bool has_host_layout_dma =
@@ -6328,14 +6314,11 @@ __attribute__((noinline)) __aicore__ void run_dispatch_split32_fast(
                       static_cast<uint32_t>(sizeof(dispatch::Split32TxStaticTable)));
         notify<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{1u});
         if (first_chunk_li > 0u) {
-            constexpr asc_load_l2_cache_mode kTopkLdMode =
-                (dispatch::kSplit32TopkLastVictim != 0u) ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
-                                                         : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
             copy_gm_to_ub(
                 ub_window + dispatch::kUbS32TopkBufOff,
                 reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.topk_idx)),
                 1u, first_chunk_li * static_cast<uint32_t>(sizeof(uint64_t)),
-                first_chunk_li * static_cast<uint32_t>(sizeof(uint64_t)), kTopkLdMode);
+                first_chunk_li * static_cast<uint32_t>(sizeof(uint64_t)));
             notify<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{0u});
         }
         tx_dma_preissued = true;
@@ -6451,24 +6434,6 @@ __attribute__((noinline)) __aicore__ void run_dispatch_split32_fast(
             dispatch::kDefaultPayloadBatchRows, in_ws_trace_cap, pool_size, true);
     }
     const dispatch::DispatchPrivateLayout& layout = layout_u.val;
-#else
-    const uint64_t t_pre_dma = 0ull;
-    const bool tx_dma_preissued = false;
-    const bool tx_scan_preissued = false;
-    dispatch::DeviceIO io(run, local_id, pool_size, ub_window);
-    const bool compact_rid = dispatch::is_compact_return_id(run);
-    const uint32_t in_ws_trace_cap =
-        (external_trace_buf == nullptr && dispatch::is_trace_enabled(run))
-            ? dispatch::kDefaultTraceLaneCapacity
-            : 0u;
-
-    dispatch::DispatchPrivateLayout layout;
-    if (!io.try_load_host_layout(layout, compact_rid, in_ws_trace_cap)) {
-        layout = dispatch::compute_private_layout(
-            run.shape, compact_rid, 0u, 0u, 0u,
-            dispatch::kDefaultPayloadBatchRows, in_ws_trace_cap, pool_size, true);
-    }
-#endif
 
     auto record_fail = [&](ErrorCode code, ObjectKind kind, uint32_t obj_id,
                            uint32_t exp, uint32_t obs) __aicore__ {

@@ -195,7 +195,6 @@ struct Full5Options {
     uint32_t cold_l2 = 0u;
     uint32_t profile = 0u;
     uint32_t gmm_opt = 737u;
-    uint32_t core_spread = 0u;
     uint32_t timeout = 300u;
     bool fp32 = false;
     bool rms = false;
@@ -303,7 +302,6 @@ Full5Options parse_args(int argc, char** argv) {
         else if (k == "--shared-emit") o.shared_emit = v;
         else if (k == "--send-order") o.send_order = v;
         else if (k == "--split32") o.split32 = parse_u32(v);
-        else if (k == "--core-spread") o.core_spread = parse_u32(v);
         else if (k == "--rank-cq") o.rank_cq = parse_u32(v);
         else if (k == "--clock-align-mode") o.clock_align_mode = v;
         else if (k == "--nnodes") o.nnodes = parse_u32(v);
@@ -351,7 +349,7 @@ Full5Options parse_args(int argc, char** argv) {
 //     Pool C = 0 dedicated AIVs.
 //   - Legacy 32G+16W+16D+16S+16C and arbitrary nw+nd+ns+nc <= 64 splits.
 p::PoolMap make_full5_pool_map(uint32_t ng, uint32_t nw, uint32_t nd, uint32_t ns, uint32_t nc,
-                               bool fused_dc32 = false, bool core_spread = false) {
+                               bool fused_dc32 = false) {
     p::PoolMap pm{};
     for (uint32_t i = 0u; i < p::kMaxAICores; ++i) { pm.aic_pool[i] = p::kNone; pm.aic_local_id[i] = p::kNone; }
     for (uint32_t i = 0u; i < p::kMaxAIVCores; ++i) { pm.aiv_pool[i] = p::kNone; pm.aiv_local_id[i] = p::kNone; }
@@ -374,19 +372,9 @@ p::PoolMap make_full5_pool_map(uint32_t ng, uint32_t nw, uint32_t nd, uint32_t n
             pm.aiv_local_id[2u * i + 1u] = i;
         }
         pm.pool_size[static_cast<uint32_t>(p::PoolId::kD)] = nd;
-        if (core_spread && nd == 32u) {
-            // Spread 16 TX (0..15) across core 16..31 AIV0 and 16 RX (16..31) across core 16..31 AIV1
-            for (uint32_t i = 0u; i < 16u; ++i) {
-                pm.aiv_pool[32u + 2u * i] = static_cast<uint32_t>(p::PoolId::kD);
-                pm.aiv_local_id[32u + 2u * i] = i;
-                pm.aiv_pool[32u + 2u * i + 1u] = static_cast<uint32_t>(p::PoolId::kD);
-                pm.aiv_local_id[32u + 2u * i + 1u] = 16u + i;
-            }
-        } else {
-            for (uint32_t i = 0u; i < nd; ++i) {
-                pm.aiv_pool[32u + i] = static_cast<uint32_t>(p::PoolId::kD);
-                pm.aiv_local_id[32u + i] = i;
-            }
+        for (uint32_t i = 0u; i < nd; ++i) {
+            pm.aiv_pool[32u + i] = static_cast<uint32_t>(p::PoolId::kD);
+            pm.aiv_local_id[32u + i] = i;
         }
         pm.pool_size[static_cast<uint32_t>(p::PoolId::kC)] = 0u;
         return pm;
@@ -1909,7 +1897,7 @@ void execute(Runtime& rt, const Full5Options& o) {
     run.shape.intermediate_hidden = o.intermediate;
     run.shape.num_block_slots = B;
     const bool fused = o.fused_dc32();
-    run.pool_map = make_full5_pool_map(o.ng, o.nw, o.nd, o.ns, o.nc, fused, o.core_spread != 0u);
+    run.pool_map = make_full5_pool_map(o.ng, o.nw, o.nd, o.ns, o.nc, fused);
     if (fused) run.flags |= p::kFlagFusedDispatchCombine32;
     run.output_is_fp32 = o.fp32 ? 1u : 0u;
     run.enable_rms_norm = o.rms ? 1u : 0u;

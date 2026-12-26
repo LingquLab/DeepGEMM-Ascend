@@ -1,0 +1,110 @@
+{
+  "gate": "stage16g_pre_lock_standalone_combine_regression",
+  "date": "2026-12-26",
+  "topology": "EP64_8x8_symmetric_cross_cabinet_4plus4",
+  "cann_version": "9.2.2",
+  "workload": {
+    "tokens": 1024,
+    "local_experts": 6,
+    "topk": 6,
+    "hidden": 5120,
+    "dtype": "bf16",
+    "aivs": 32,
+    "shared": 0,
+    "intra_urma": 0,
+    "qp_ports": "auto",
+    "clock_align": 1,
+    "mode": "plain",
+    "iterations": 30,
+    "warmup": 10,
+    "formal_rounds": 20,
+    "payload_bytes_per_rank": 62914560
+  },
+  "candidate": {
+    "label": "16G",
+    "commit": "4f8f2733c66e253b60e638f87516b125806a7ecb",
+    "hashes": {
+      "combine.o": "95e44881d2c9b5daff1ed809ecdf79bcea8cf48313b820ae3fb710ab903b058a",
+      "combine_distributed_host": "a21f0a6a685cf55af154cc83c893481e8bb3d6f0d166d31aac6f1fb9b7489cf0"
+    },
+    "accuracy": "64/64 bit-exact PASS x 30 rounds",
+    "performance_valid_nodes": "8/8",
+    "foreign_pids_total": 0,
+    "all_ranks_mean_us": 226.220,
+    "all_ranks_p50_us": 226.101,
+    "per_rank_mean_us": {"min": 224.763, "p50": 226.123, "p95": 227.207, "max": 227.714},
+    "slowest_p50_us": 230.106,
+    "slowest_mean_us": 230.059,
+    "slowest_min_us": 228.082,
+    "slowest_p95_us": 231.460,
+    "slowest_max_us": 232.027,
+    "slowest_stddev_us": 1.122,
+    "eff_bw_per_rank_p50_gbs": {"total": 273.41, "clos": 239.24},
+    "agg_bw_64rank_tbs": {"slowest_p50": 17.50, "all_ranks_mean": 17.80},
+    "first_us_max": 1030.4,
+    "setup_host_us_max": 857.2,
+    "setup_device_us_max": 110.7
+  },
+  "baseline_dev": {
+    "label": "dev_pr24_15v",
+    "commit": "a4ddef3b83ba853b6043d4936dcecd8f78425c70",
+    "hashes": {
+      "combine.o": "99b861b9606695d6d9e210e02ae538f762f71ce485d9e85a1bd7b190eddd80e8",
+      "combine_distributed_host": "1b9c8f6472c70a721b64ba2b8a7d89640802ca99e3f3271ac1fb4e49f86fba4a"
+    },
+    "accuracy": "64/64 bit-exact PASS x 30 rounds",
+    "performance_valid_nodes": "8/8",
+    "foreign_pids_total": 0,
+    "all_ranks_mean_us": 229.191,
+    "all_ranks_p50_us": 229.086,
+    "per_rank_mean_us": {"min": 227.912, "p50": 229.148, "p95": 230.075, "max": 230.290},
+    "slowest_p50_us": 232.382,
+    "slowest_mean_us": 232.548,
+    "slowest_min_us": 231.002,
+    "slowest_p95_us": 233.903,
+    "slowest_max_us": 234.741,
+    "slowest_stddev_us": 0.996,
+    "eff_bw_per_rank_p50_gbs": {"total": 270.74, "clos": 236.89},
+    "agg_bw_64rank_tbs": {"slowest_p50": 17.33, "all_ranks_mean": 17.57},
+    "first_us_max": 823.5,
+    "setup_host_us_max": 1284.1,
+    "setup_device_us_max": 106.2
+  },
+  "gold_15e_reference": {
+    "commit": "a8418357cef5f420ac846be079c1683e05da19e1",
+    "slowest_p50_us": 235.330,
+    "slowest_mean_us": 235.714,
+    "slowest_min_us": 234.072,
+    "slowest_p95_us": 238.357,
+    "slowest_max_us": 238.994,
+    "slowest_stddev_us": 1.346,
+    "eff_bw_per_rank_p50_gbs": {"total": 267.35, "clos": 233.93},
+    "agg_bw_64rank_tbs_p50": 17.11
+  },
+  "deltas": {
+    "16g_vs_dev": {
+      "all_ranks_mean_us": -2.971,
+      "all_ranks_p50_us": -2.985,
+      "slowest_p50_us": -2.276,
+      "slowest_mean_us": -2.489,
+      "slowest_min_us": -2.920,
+      "slowest_p95_us": -2.443,
+      "slowest_max_us": -2.714,
+      "eff_bw_total_gbs": 2.67,
+      "eff_bw_clos_gbs": 2.35,
+      "agg_bw_p50_tbs": 0.17,
+      "agg_bw_mean_tbs": 0.23
+    },
+    "16g_vs_15e_gold": {
+      "slowest_p50_us": -5.224,
+      "slowest_mean_us": -5.655,
+      "slowest_min_us": -5.990,
+      "slowest_p95_us": -6.897,
+      "slowest_max_us": -6.967,
+      "eff_bw_total_gbs": 6.06,
+      "eff_bw_clos_gbs": 5.31,
+      "agg_bw_p50_tbs": 0.39
+    }
+  },
+  "verdict": "GO"
+}

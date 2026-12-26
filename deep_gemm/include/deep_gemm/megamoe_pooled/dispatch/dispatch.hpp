@@ -6306,9 +6306,9 @@ __attribute__((noinline)) __aicore__ void run_dispatch_split32_fast(
     if (has_host_layout_dma) {
         auto* gm_cached = region_ptr<uint8_t>(
             run.workspace_base, run.regions.d_send_staging, dispatch::kDispatchHostLayoutFixedOff);
-        dispatch::copy_gm_to_ub(ub_window, gm_cached, 1u,
-                                static_cast<uint32_t>(sizeof(dispatch::HostCachedDispatchLayout)),
-                                static_cast<uint32_t>(sizeof(dispatch::HostCachedDispatchLayout)));
+        copy_gm_to_ub(ub_window, gm_cached, 1u,
+                      static_cast<uint32_t>(sizeof(dispatch::HostCachedDispatchLayout)),
+                      static_cast<uint32_t>(sizeof(dispatch::HostCachedDispatchLayout)));
     }
     bool tx_dma_preissued = false;
     constexpr uint32_t kMaxChunkLi = static_cast<uint32_t>(
@@ -6323,15 +6323,15 @@ __attribute__((noinline)) __aicore__ void run_dispatch_split32_fast(
             run.workspace_base, run.regions.d_send_staging,
             dispatch::kDispatchStaticTableFixedOff +
                 static_cast<uint64_t>(local_id) * sizeof(dispatch::Split32TxStaticTable));
-        dispatch::copy_gm_to_ub(ub_window + dispatch::kUbS32StaticTableOff, gm_static, 1u,
-                                static_cast<uint32_t>(sizeof(dispatch::Split32TxStaticTable)),
-                                static_cast<uint32_t>(sizeof(dispatch::Split32TxStaticTable)));
+        copy_gm_to_ub(ub_window + dispatch::kUbS32StaticTableOff, gm_static, 1u,
+                      static_cast<uint32_t>(sizeof(dispatch::Split32TxStaticTable)),
+                      static_cast<uint32_t>(sizeof(dispatch::Split32TxStaticTable)));
         notify<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{1u});
         if (first_chunk_li > 0u) {
             constexpr asc_load_l2_cache_mode kTopkLdMode =
                 (dispatch::kSplit32TopkLastVictim != 0u) ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
                                                          : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
-            dispatch::copy_gm_to_ub(
+            copy_gm_to_ub(
                 ub_window + dispatch::kUbS32TopkBufOff,
                 reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.topk_idx)),
                 1u, first_chunk_li * static_cast<uint32_t>(sizeof(uint64_t)),

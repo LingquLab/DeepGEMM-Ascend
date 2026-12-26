@@ -6326,7 +6326,7 @@ __attribute__((noinline)) __aicore__ void run_dispatch_split32_fast(
         dispatch::copy_gm_to_ub(ub_window + dispatch::kUbS32StaticTableOff, gm_static, 1u,
                                 static_cast<uint32_t>(sizeof(dispatch::Split32TxStaticTable)),
                                 static_cast<uint32_t>(sizeof(dispatch::Split32TxStaticTable)));
-        dispatch::notify<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{1u});
+        notify<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{1u});
         if (first_chunk_li > 0u) {
             constexpr asc_load_l2_cache_mode kTopkLdMode =
                 (dispatch::kSplit32TopkLastVictim != 0u) ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM
@@ -6336,11 +6336,11 @@ __attribute__((noinline)) __aicore__ void run_dispatch_split32_fast(
                 reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(run.topk_idx)),
                 1u, first_chunk_li * static_cast<uint32_t>(sizeof(uint64_t)),
                 first_chunk_li * static_cast<uint32_t>(sizeof(uint64_t)), kTopkLdMode);
-            dispatch::notify<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{0u});
+            notify<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{0u});
         }
         tx_dma_preissued = true;
     } else if (has_host_layout_dma) {
-        dispatch::notify<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{1u});
+        notify<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{1u});
     }
 
     dispatch::DeviceIO io(run, local_id, pool_size, ub_window, dispatch::Split32UninitTag{});
@@ -6358,7 +6358,7 @@ __attribute__((noinline)) __aicore__ void run_dispatch_split32_fast(
     bool layout_loaded = false;
     bool tx_scan_preissued = false;
     if (has_host_layout_dma || tx_dma_preissued) {
-        dispatch::wait<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{1u});
+        wait<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{1u});
     }
     if (has_host_layout_dma) {
         auto* ub_cached = reinterpret_cast<__ubuf__ const dispatch::HostCachedDispatchLayout*>(ub_window);
@@ -6411,7 +6411,7 @@ __attribute__((noinline)) __aicore__ void run_dispatch_split32_fast(
                         ub_window + dispatch::kUbS32ExpBaseOff);
                     const uint32_t src_cap = ub_cached->layout.src_slot_cap;
                     const uint32_t recv_cap = ub_cached->layout.recv_slot_cap;
-                    dispatch::wait<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{0u});
+                    wait<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{0u});
                     switch (P) {
                         case 6u:
                             asc_vf_call<dispatch::vf_split32_tx_route_ub<6u, true, false, false>>(

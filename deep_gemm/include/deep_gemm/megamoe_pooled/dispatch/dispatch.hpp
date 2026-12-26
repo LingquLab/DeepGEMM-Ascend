@@ -6299,7 +6299,7 @@ __attribute__((noinline)) __aicore__ void run_dispatch_split32_fast(
     if (pool_size == 0u || local_id >= pool_size) return;
 
 #if DG_SPLIT32_HIDE_STAGE_A
-    const uint64_t t_pre_dma = kEnableTrace ? dispatch::DeviceMemOps::now_cycle() : 0ull;
+    const uint64_t t_pre_dma = kEnableTrace ? DeviceMemOps::now_cycle() : 0ull;
     const uint64_t send_bytes = run.regions.d_send_staging.bytes;
     const bool has_host_layout_dma =
         (send_bytes >= dispatch::kDispatchHostLayoutFixedOff + sizeof(dispatch::HostCachedDispatchLayout));

@@ -74,6 +74,8 @@ def parse_args(argv=None):
                         help="which pool emits early zero-copy shared blocks (swiglu fast-start or dispatch)")
     parser.add_argument("--split32", type=int, choices=(0, 1), default=0,
                         help="fuse 32-core split Dispatch (16TX+16RX) + Combine (16Send+16Reduce) on last 32 AIVs")
+    parser.add_argument("--core-spread", type=int, choices=(0, 1), default=0,
+                        help="spread fused_dc32 Pool D TX(0..15) on AIV0 and RX(16..31) on AIV1 across cores 16..31")
     parser.add_argument("--send-order", choices=("flat", "out_fm_first", "in_first"), default="out_fm_first",
                         help="split32 64P two-phase send order")
     parser.add_argument("--rank-cq", type=int, choices=(0, 1), default=0,
@@ -216,6 +218,8 @@ def launch_plan(args, resolved_profile_dir=None):
             cmd.extend(["--shared-emit", args.shared_emit])
         if args.split32:
             cmd.extend(["--split32", str(args.split32), "--send-order", args.send_order, "--rank-cq", str(args.rank_cq)])
+        if args.core_spread:
+            cmd.extend(["--core-spread", str(args.core_spread)])
         if args.fp32:
             cmd.append("--fp32")
         if args.rms:

@@ -1,0 +1,36 @@
+{
+  "study": "full5_ep64_sentinel_l2_bypass_3way_ablation",
+  "date": "2026-12-26",
+  "verdict": "NO_GO_KEEP_DEFAULT_0",
+  "topology": "single_chassis_64p_8hosts",
+  "hygiene": {"foreign_pids_before": 0, "foreign_pids_after": 0, "verify_all_pass": true, "global_max_rel": 0.003891},
+  "artifacts": {
+    "A_baseline_4f8f273": {"commit": "4f8f2733c66e253b60e638f87516b125806a7ecb", "flags": "L2_BYPASS=0, BACKOFF=10000u", "full5_distributed_o_bytes": 1246472, "full5_distributed_profiled_o_bytes": 1666128, "full5_distributed_host_bytes": 224568},
+    "B_l2bypass_10us": {"commit": "1c476ed4787d435676fe52a2b9ba4e7fff6229b8", "flags": "L2_BYPASS=1, BACKOFF=10000u", "full5_distributed_o_bytes": 1246472, "full5_distributed_profiled_o_bytes": 1666128, "full5_distributed_host_bytes": 224568},
+    "C_l2bypass_2us": {"commit": "1c476ed4787d435676fe52a2b9ba4e7fff6229b8", "flags": "L2_BYPASS=1, BACKOFF=2000u", "full5_distributed_o_bytes": 1246472, "full5_distributed_profiled_o_bytes": 1666128, "full5_distributed_host_bytes": 224568}
+  },
+  "shared0": {
+    "cold_l2_20r": {
+      "A": {"all_ranks_mean": 834.46, "slowest_p50": 855.66, "slowest_mean": 855.85, "slowest_min": 844.50, "slowest_p95": 864.81, "slowest_max": 864.81, "spikes_gt1ms": 0},
+      "B": {"all_ranks_mean": 835.36, "slowest_p50": 856.02, "slowest_mean": 857.26, "slowest_min": 844.93, "slowest_p95": 869.07, "slowest_max": 869.07, "spikes_gt1ms": 0},
+      "C": {"all_ranks_mean": 834.82, "slowest_p50": 856.67, "slowest_mean": 855.57, "slowest_min": 846.72, "slowest_p95": 864.59, "slowest_max": 864.59, "spikes_gt1ms": 0}
+    },
+    "prof_8r_and_ep10": {
+      "A": {"bench_8r": {"all_ranks_mean": 834.58, "slowest_p50": 855.99, "slowest_mean": 855.75, "slowest_p95": 859.51}, "cluster_wall": {"mean": 830.14, "p50": 829.28, "min": 805.07, "max": 849.50}, "d_end": {"p50": 227.09, "mean": 227.24}, "g_end": {"p50": 667.67, "mean": 668.11}, "g_gmm2_mean": {"p50": 193.21, "mean": 193.32}, "c_first_reduce": {"p50": 655.99, "mean": 652.48}, "dd_minus_g": {"p50": 137.36, "mean": 136.11}, "rd_minus_dd": {"p50": 17.66, "mean": 21.51}, "c_minus_g": {"p50": 162.13, "mean": 162.04}, "c_end_minus_rd": {"p50": 4.37, "mean": 4.42}, "rank0_gmm2": {"pre_cfr_mean": 13.187, "ov_cfr_mean": 12.069, "pre_wend_mean": 14.348, "ov_wend_mean": 12.036}},
+      "B": {"bench_8r": {"all_ranks_mean": 836.86, "slowest_p50": 857.23, "slowest_mean": 857.51, "slowest_p95": 869.15}, "cluster_wall": {"mean": 834.38, "p50": 833.22, "min": 815.90, "max": 854.75}, "d_end": {"p50": 232.28, "mean": 233.12}, "g_end": {"p50": 668.34, "mean": 669.27}, "g_gmm2_mean": {"p50": 194.04, "mean": 193.62}, "c_first_reduce": {"p50": 656.08, "mean": 656.37}, "dd_minus_g": {"p50": 143.55, "mean": 143.63}, "rd_minus_dd": {"p50": 13.48, "mean": 17.04}, "c_minus_g": {"p50": 165.82, "mean": 165.12}, "c_end_minus_rd": {"p50": 4.40, "mean": 4.45}, "rank0_gmm2": {"pre_cfr_mean": 13.149, "ov_cfr_mean": 11.252, "pre_wend_mean": 14.717, "ov_wend_mean": 11.771}},
+      "C": {"bench_8r": {"all_ranks_mean": 835.99, "slowest_p50": 857.41, "slowest_mean": 858.02, "slowest_p95": 863.74}, "cluster_wall": {"mean": 839.30, "p50": 838.59, "min": 817.67, "max": 861.05}, "d_end": {"p50": 229.82, "mean": 229.84}, "g_end": {"p50": 668.80, "mean": 669.98}, "g_gmm2_mean": {"p50": 193.19, "mean": 193.37}, "c_first_reduce": {"p50": 653.44, "mean": 650.70}, "dd_minus_g": {"p50": 140.62, "mean": 140.39}, "rd_minus_dd": {"p50": 20.70, "mean": 24.58}, "c_minus_g": {"p50": 170.03, "mean": 169.33}, "c_end_minus_rd": {"p50": 4.36, "mean": 4.36}, "rank0_gmm2": {"pre_cfr_mean": 13.346, "ov_cfr_mean": 10.718, "pre_wend_mean": 14.172, "ov_wend_mean": 12.508}}
+    }
+  },
+  "shared1": {
+    "cold_l2_20r_clean_recheck": {
+      "A": {"all_ranks_mean": 836.23, "slowest_p50": 858.59, "slowest_mean": 858.12, "slowest_min": 847.67, "slowest_p95": 868.89, "slowest_max": 874.49, "spikes_gt1ms": 0},
+      "B": {"all_ranks_mean": 836.87, "slowest_p50": 856.82, "slowest_mean": 858.55, "slowest_min": 847.67, "slowest_p95": 872.08, "slowest_max": 873.36, "spikes_gt1ms": 0},
+      "C": {"all_ranks_mean": 835.89, "slowest_p50": 856.78, "slowest_mean": 857.19, "slowest_min": 844.31, "slowest_p95": 867.04, "slowest_max": 869.36, "spikes_gt1ms": 0}
+    },
+    "prof_8r_and_ep10": {
+      "A": {"bench_8r": {"all_ranks_mean": 834.79, "slowest_p50": 852.88, "slowest_mean": 854.21, "slowest_p95": 865.51}, "cluster_wall": {"mean": 827.68, "p50": 827.97, "min": 807.34, "max": 847.49}, "d_end": {"p50": 232.35, "mean": 232.63}, "g_end": {"p50": 720.55, "mean": 720.89}, "g_gmm2_mean": {"p50": 190.33, "mean": 190.52}, "c_first_reduce": {"p50": 727.05, "mean": 725.40}, "dd_minus_g": {"p50": 86.61, "mean": 86.67}, "rd_minus_dd": {"p50": 10.79, "mean": 16.01}, "c_minus_g": {"p50": 106.82, "mean": 106.79}, "c_end_minus_rd": {"p50": 4.09, "mean": 4.11}, "rank0_gmm2": {"pre_wend_mean": 13.788, "ov_wend_mean": 12.169}},
+      "B": {"bench_8r": {"all_ranks_mean": 840.00, "slowest_p50": 861.47, "slowest_mean": 861.32, "slowest_p95": 870.37}, "cluster_wall": {"mean": 834.46, "p50": 834.29, "min": 811.52, "max": 852.69}, "d_end": {"p50": 233.70, "mean": 233.77}, "g_end": {"p50": 725.19, "mean": 724.94}, "g_gmm2_mean": {"p50": 190.18, "mean": 190.27}, "c_first_reduce": {"p50": 728.93, "mean": 727.76}, "dd_minus_g": {"p50": 86.76, "mean": 85.95}, "rd_minus_dd": {"p50": 15.90, "mean": 19.39}, "c_minus_g": {"p50": 108.79, "mean": 109.51}, "c_end_minus_rd": {"p50": 4.11, "mean": 4.17}, "rank0_gmm2": {"pre_wend_mean": 13.425, "ov_wend_mean": 11.973}},
+      "C": {"bench_8r": {"all_ranks_mean": 834.97, "slowest_p50": 856.43, "slowest_mean": 855.87, "slowest_p95": 861.56}, "cluster_wall": {"mean": 835.73, "p50": 835.81, "min": 815.95, "max": 853.94}, "d_end": {"p50": 231.00, "mean": 230.95}, "g_end": {"p50": 720.36, "mean": 720.55}, "g_gmm2_mean": {"p50": 189.78, "mean": 190.12}, "c_first_reduce": {"p50": 724.47, "mean": 723.18}, "dd_minus_g": {"p50": 87.05, "mean": 90.72}, "rd_minus_dd": {"p50": 15.99, "mean": 19.96}, "c_minus_g": {"p50": 115.98, "mean": 115.18}, "c_end_minus_rd": {"p50": 4.37, "mean": 4.50}, "rank0_gmm2": {"pre_wend_mean": 13.823, "ov_wend_mean": 12.160}}
+    }
+  }
+}

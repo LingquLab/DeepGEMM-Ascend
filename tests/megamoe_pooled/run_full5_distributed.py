@@ -100,6 +100,14 @@ def parse_args(argv=None):
     parser.add_argument("--rms", action="store_true", help="enable Combine fused RMSNorm")
     parser.add_argument("--force-urma", action="store_true",
                         help="force cross-node 32-QP URMA path even for same-node peers (self-test)")
+    parser.add_argument("--binary-path", type=Path, help="optional explicit kernel .o binary path")
+    parser.add_argument("--placement", choices=("legacy", "dual_die", "contiguous", "interleaved"), default="legacy")
+    parser.add_argument("--dispatch-transport", choices=("auto", "mte_push", "mte_pull", "urma_write", "hybrid"), default="auto")
+    parser.add_argument("--combine-transport", choices=("auto", "mte_push", "mte_pull", "urma_write", "hybrid"), default="auto")
+    parser.add_argument("--entry-name", default="", help="optional kernel symbol override")
+    parser.add_argument("--d-handoff", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--w-handoff", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--combine-send-workers", type=int, default=0)
     parser.add_argument("--msprof-dir", type=Path, help="optional directory to wrap each rank with msprof")
     parser.add_argument("--dry-run", action="store_true", help="print launch plan JSON without executing")
 
@@ -158,7 +166,7 @@ def parse_args(argv=None):
     else:
         if any(x < 1 for x in (args.nw, args.nd, args.ns, args.nc)) or (args.nw + args.nd + args.ns + args.nc) > 64:
             parser.error("require nw,nd,ns,nc >= 1 and nw + nd + ns + nc <= 64")
-        c_send = combine_send_workers(args.nc)
+        c_send = args.combine_send_workers if args.combine_send_workers > 0 else combine_send_workers(args.nc)
         if args.nd + 1 + c_send + 1 > 32:
             parser.error(f"nd ({args.nd}) + c_send ({c_send}) + 2 exceeds 32 shared TileXR QPs")
     if args.combine_intra == "mesh" and not fused_dc32:
@@ -185,7 +193,8 @@ def parse_args(argv=None):
 
 
 def launch_plan(args, resolved_profile_dir=None):
-    binary = args.build_dir / ("full5_distributed_profiled.o" if args.profile else "full5_distributed.o")
+    binary = args.binary_path.expanduser().resolve() if args.binary_path is not None else (
+        args.build_dir / ("full5_distributed_profiled.o" if args.profile else "full5_distributed.o"))
     runner = args.build_dir / "full5_distributed_host"
     world = args.nnodes * args.local_ranks
     processes = []
@@ -228,6 +237,20 @@ def launch_plan(args, resolved_profile_dir=None):
             cmd.append("--force-urma")
         if args.combine_intra is not None:
             cmd.extend(["--combine-intra", args.combine_intra])
+        if args.placement != "legacy":
+            cmd.extend(["--placement", args.placement])
+        if args.dispatch_transport != "auto":
+            cmd.extend(["--dispatch-transport", args.dispatch_transport])
+        if args.combine_transport != "auto":
+            cmd.extend(["--combine-transport", args.combine_transport])
+        if args.entry_name:
+            cmd.extend(["--entry-name", args.entry_name])
+        if args.d_handoff:
+            cmd.extend(["--d-handoff", "1"])
+        if args.w_handoff == 0:
+            cmd.extend(["--w-handoff", "0"])
+        if args.combine_send_workers > 0:
+            cmd.extend(["--combine-send-workers", str(args.combine_send_workers)])
 
         if args.msprof_dir is not None:
             prof_out = args.msprof_dir / f"rank_{global_rank}"

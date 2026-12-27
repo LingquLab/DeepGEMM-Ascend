@@ -343,7 +343,11 @@ struct DeviceIO {
     __aicore__ uint32_t staged_data() const { return data.staged + mesh.staged; }
     __aicore__ bool uses_urma_first() const { return peers != nullptr; }
     __aicore__ bool supports_simt_batch() const {
+#if defined(DEEP_GEMM_MODULAR_COMBINE_MTE_PULL) && DEEP_GEMM_MODULAR_COMBINE_MTE_PULL
+        return false;
+#else
         return async_mte && peers && data.sq && mte_ops.ub.simt != 0u;
+#endif
     }
     __aicore__ bool mte_idle() const { return mte.idle() && !deferred_mte_count; }
     __aicore__ bool is_mte_peer(uint32_t peer) const {
@@ -425,6 +429,9 @@ struct DeviceIO {
             }
         }
         mte.drain();
+#if defined(DEEP_GEMM_MODULAR_COMBINE_MTE_PULL) && DEEP_GEMM_MODULAR_COMBINE_MTE_PULL
+        DeviceMemOps::barrier_ddr();
+#endif
     }
     __aicore__ void flush_data(uint32_t threshold) {
         if (data.staged >= threshold) data.flush();
@@ -481,6 +488,18 @@ struct DeviceIO {
             if (!contains(region.bytes, offset, bytes)) {
                 configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
             }
+#if defined(DEEP_GEMM_MODULAR_COMBINE_MTE_PULL) && DEEP_GEMM_MODULAR_COMBINE_MTE_PULL
+            if (!shared) {
+                auto* loc = reinterpret_cast<__gm__ uint32_t*>(
+                    static_cast<uintptr_t>(run.workspace_base + region.offset + offset));
+                DeviceMemOps::store32(loc + 0u, run.shape.rank);
+                DeviceMemOps::store32(loc + 1u, s);
+                DeviceMemOps::store32(loc + 2u, m);
+                DeviceMemOps::store32(loc + 3u, run.epoch);
+                DeviceMemOps::store32(loc + 4u, 0x50554C4Cu);
+                return true;
+            }
+#endif
             send_mte(source, run.workspace_base + region.offset + offset, bytes);
             return true;
         }
@@ -501,8 +520,20 @@ struct DeviceIO {
             return ok;
         }
         if (!is_mte(peer->backend)) return data.write_cached(peer, source, destination, bytes, goal);
+#if defined(DEEP_GEMM_MODULAR_COMBINE_MTE_PULL) && DEEP_GEMM_MODULAR_COMBINE_MTE_PULL
+        {
+            auto* loc = reinterpret_cast<__gm__ uint32_t*>(static_cast<uintptr_t>(destination));
+            DeviceMemOps::store32(loc + 0u, run.shape.rank);
+            DeviceMemOps::store32(loc + 1u, s);
+            DeviceMemOps::store32(loc + 2u, m);
+            DeviceMemOps::store32(loc + 3u, run.epoch);
+            DeviceMemOps::store32(loc + 4u, 0x50554C4Cu);
+            return true;
+        }
+#else
         send_mte(source, destination, bytes);
         return true;
+#endif
     }
 
     __aicore__ __ubuf__ SimtBatchHeader* simt_header() const {
@@ -891,6 +922,9 @@ __aicore__ inline void run_reduce_helper(const RunConfig& config, uint32_t helpe
 
 __aicore__ inline void launch(const RunConfig& run, uint32_t local_id, uint32_t pool_size,
                              __gm__ CachedPeer* table) {
+#if defined(DEEP_GEMM_MODULAR_ONLY_BF16_NORMS) && DEEP_GEMM_MODULAR_ONLY_BF16_NORMS
+    combine::run<bfloat16_t, false>(run, local_id, pool_size, table);
+#else
     if (run.output_is_fp32) {
         if (run.enable_rms_norm) combine::run<float, true>(run, local_id, pool_size, table);
         else combine::run<float, false>(run, local_id, pool_size, table);
@@ -898,10 +932,14 @@ __aicore__ inline void launch(const RunConfig& run, uint32_t local_id, uint32_t 
         if (run.enable_rms_norm) combine::run<bfloat16_t, true>(run, local_id, pool_size, table);
         else combine::run<bfloat16_t, false>(run, local_id, pool_size, table);
     }
+#endif
 }
 
 __aicore__ inline void launch_reduce_helper(const RunConfig& run, uint32_t helper_local_id,
                                             uint32_t total_combine_workers) {
+#if defined(DEEP_GEMM_MODULAR_ONLY_BF16_NORMS) && DEEP_GEMM_MODULAR_ONLY_BF16_NORMS
+    combine::run_reduce_helper<bfloat16_t, false>(run, helper_local_id, total_combine_workers);
+#else
     if (run.output_is_fp32) {
         if (run.enable_rms_norm) combine::run_reduce_helper<float, true>(run, helper_local_id, total_combine_workers);
         else combine::run_reduce_helper<float, false>(run, helper_local_id, total_combine_workers);
@@ -909,6 +947,7 @@ __aicore__ inline void launch_reduce_helper(const RunConfig& run, uint32_t helpe
         if (run.enable_rms_norm) combine::run_reduce_helper<bfloat16_t, true>(run, helper_local_id, total_combine_workers);
         else combine::run_reduce_helper<bfloat16_t, false>(run, helper_local_id, total_combine_workers);
     }
+#endif
 }
 }  // namespace deep_gemm::megamoe_pooled::combine
 

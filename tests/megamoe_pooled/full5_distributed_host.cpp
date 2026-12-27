@@ -22,6 +22,7 @@
 #include <deep_gemm/megamoe_pooled/dispatch/config.hpp>
 #include <deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp>
 #include <deep_gemm/megamoe_pooled/weights/config.hpp>
+#include <deep_gemm/megamoe_modular/graph_spec.hpp>
 
 #include <acl/acl.h>
 #include <tilexr/comm/api.h>
@@ -201,6 +202,23 @@ struct Full5Options {
     bool rms = false;
     bool force_urma = false;
 
+    // Modular MegaMoE extensions (all default to exact legacy behavior)
+    std::string placement = "legacy";           // legacy | dual_die | contiguous | interleaved
+    std::string dispatch_transport = "auto";    // auto | mte_push | mte_pull | urma_write | hybrid
+    std::string combine_transport = "auto";     // auto | mte_push | mte_pull | urma_write | hybrid
+    std::string entry_name = "";                // "" = default megamoe_pooled_full5_stage4[_profiled]
+    uint32_t d_handoff = 0u;                    // 1: Pool D morphs into Combine Reduce helpers after DEnd
+    uint32_t w_handoff = 1u;                    // 0: disable W->C borrow
+    uint32_t combine_send_workers = 0u;         // 0 = default, 1..15 = explicit override via run.flags[23:20]
+
+    uint32_t modular_flags() const {
+        uint32_t f = 0u;
+        if (d_handoff != 0u) f |= deep_gemm::megamoe_modular::kFlagModularDHandoffToC;
+        if (w_handoff == 0u) f |= deep_gemm::megamoe_modular::kFlagModularNoWHandoff;
+        if (combine_send_workers != 0u) f |= ((combine_send_workers & 0xfu) << 20u);
+        return f;
+    }
+
     bool fused_dc32() const { return split32 != 0u || (nd == p::kFusedDispatchCombinePoolSize && nc == 0u); }
     std::string effective_combine_intra() const {
         if (!combine_intra.empty()) return combine_intra;
@@ -278,11 +296,24 @@ struct Full5Options {
         } else {
             require(nw >= 1u && nd >= 1u && ns >= 1u && nc >= 1u, "all AIV pool sizes must be >= 1");
             require(nw + nd + ns + nc <= p::kMaxAIVCores, "nw + nd + ns + nc must be <= 64");
-            const uint32_t c_send = c::groups(nc).send;
-            require(c_send >= 1u && c::groups(nc).reduce >= 1u, "invalid --nc");
+            const uint32_t c_send = c::groups(nc, modular_flags()).send;
+            require(c_send >= 1u && c::groups(nc, modular_flags()).reduce >= 1u, "invalid --nc");
             // Disjoint QPs in one 32-QP TileXR domain: D data [0..nd-1], D abort [nd], C send [nd+1..nd+c_send], C abort [nd+1+c_send]
             require(nd + 1u + c_send + 1u <= kSharedQps,
                     "nd + c_send + 2 exceeds 32 shared TileXR QPs (e.g. default 16 + 8 + 2 = 26 <= 32)");
+            require(placement == "legacy" || placement == "dual_die" ||
+                    placement == "contiguous" || placement == "interleaved",
+                    "invalid --placement");
+            require(dispatch_transport == "auto" || dispatch_transport == "mte_push" ||
+                    dispatch_transport == "mte_pull" || dispatch_transport == "urma_write" ||
+                    dispatch_transport == "hybrid",
+                    "invalid --dispatch-transport");
+            require(combine_transport == "auto" || combine_transport == "mte_push" ||
+                    combine_transport == "mte_pull" || combine_transport == "urma_write" ||
+                    combine_transport == "hybrid",
+                    "invalid --combine-transport");
+            require(d_handoff <= 1u && w_handoff <= 1u && combine_send_workers <= 15u,
+                    "invalid modular handoff/send worker options");
         }
         require(iterations >= 1u && warmup < iterations, "require 0 <= warmup < iterations");
         require(verify <= 1u && clock_align <= 1u && cold_l2 <= 1u && profile <= 1u,
@@ -345,6 +376,13 @@ Full5Options parse_args(int argc, char** argv) {
         else if (k == "--profile") o.profile = parse_u32(v);
         else if (k == "--gmm-opt") o.gmm_opt = parse_u32(v);
         else if (k == "--timeout") o.timeout = parse_u32(v);
+        else if (k == "--placement") o.placement = v;
+        else if (k == "--dispatch-transport") o.dispatch_transport = v;
+        else if (k == "--combine-transport") o.combine_transport = v;
+        else if (k == "--entry-name") o.entry_name = v;
+        else if (k == "--d-handoff") o.d_handoff = parse_u32(v);
+        else if (k == "--w-handoff") o.w_handoff = parse_u32(v);
+        else if (k == "--combine-send-workers") o.combine_send_workers = parse_u32(v);
         else throw std::runtime_error("unknown option: " + k);
     }
     if (o.split32 != 0u) {
@@ -886,7 +924,7 @@ struct Runtime {
 
         const std::string endpoint = o.master_addr + ":" + std::to_string(o.master_port);
         const bool fused = o.fused_dc32();
-        const uint32_t c_send = fused ? p::kFusedCombineSendWorkers : c::groups(o.nc).send;
+        const uint32_t c_send = fused ? p::kFusedCombineSendWorkers : c::groups(o.nc, o.modular_flags()).send;
         const bool mixed_ports = (o.qp_ports == "auto") && (o.world() >= 32u);
         const uint32_t d_two = fused ? 8u : (mixed_ports ? (o.nd / 4u) : 0u);
         const uint32_t c_two = fused ? 0u : (mixed_ports ? (c_send / 4u) : 0u);
@@ -945,9 +983,11 @@ struct Runtime {
         require(all_gather != nullptr, "TileXR SDK lacks TileXRCommHostAllGatherTimeout");
 
         acl_check(aclrtBinaryLoadFromFile(o.binary.c_str(), nullptr, &binary), "aclrtBinaryLoadFromFile");
-        const char* entry_name =
-            (o.profile != 0u) ? "megamoe_pooled_full5_stage4_profiled" : "megamoe_pooled_full5_stage4";
-        acl_check(aclrtBinaryGetFunction(binary, entry_name, &full5_kernel), "find full5 kernel entry");
+        const std::string resolved_entry = !o.entry_name.empty()
+            ? o.entry_name
+            : ((o.profile != 0u) ? std::string("megamoe_pooled_full5_stage4_profiled")
+                                 : std::string("megamoe_pooled_full5_stage4"));
+        acl_check(aclrtBinaryGetFunction(binary, resolved_entry.c_str(), &full5_kernel), "find full5 kernel entry");
         if (o.clock_align != 0u && o.world() > 1u) {
             acl_check(aclrtBinaryGetFunction(binary, "pooled_clock_sample", &sample_clock),
                       "find pooled_clock_sample");
@@ -1086,7 +1126,7 @@ std::vector<p::CommChannelDesc> build_unified_channels(
     const uint32_t rank = o.rank();
     const uint32_t N_D = o.nd;
     const bool fused = o.fused_dc32();
-    const uint32_t senders = fused ? p::kFusedCombineSendWorkers : c::groups(o.nc).send;
+    const uint32_t senders = fused ? p::kFusedCombineSendWorkers : c::groups(o.nc, o.modular_flags()).send;
 
     const TileXR::TileXRUDMARegistry* registry = nullptr;
     tilexr_check(TileXRGetUDMARegistryHost(rt.comm, &registry), "TileXRGetUDMARegistryHost");
@@ -1120,7 +1160,8 @@ std::vector<p::CommChannelDesc> build_unified_channels(
     TileXR::UDMAInfo mesh_info{};
     bool intra_node_urma = false;
     const bool want_intra_urma = o.local_ranks > 1u &&
-        (fused || (!o.force_urma && (o.intra_node == "urma" || (o.intra_node == "auto" && o.tokens >= 256u))));
+        (fused || (o.dispatch_transport == "auto" && !o.force_urma &&
+                   (o.intra_node == "urma" || (o.intra_node == "auto" && o.tokens >= 256u))));
     if (want_intra_urma) {
         struct MeshView {
             uint32_t version, slots, connected, local, mask, ready;
@@ -1146,11 +1187,27 @@ std::vector<p::CommChannelDesc> build_unified_channels(
         }
     }
 
+    auto peer_dispatch_uses_urma = [&](uint32_t peer) -> bool {
+        const bool phys_same = (peer / o.local_ranks == o.node_rank);
+        if (o.dispatch_transport == "mte_push" || o.dispatch_transport == "mte_pull") return false;
+        if (o.dispatch_transport == "urma_write") return true;
+        if (o.dispatch_transport == "hybrid") return !phys_same;
+        const bool same_node = !o.force_urma && phys_same;
+        return !same_node || intra_node_urma;
+    };
+    auto peer_combine_uses_urma = [&](uint32_t peer) -> bool {
+        const bool phys_same = (peer / o.local_ranks == o.node_rank);
+        if (o.combine_transport == "mte_push" || o.combine_transport == "mte_pull") return false;
+        if (o.combine_transport == "urma_write") return true;
+        if (o.combine_transport == "hybrid") return !phys_same;
+        const bool same_node = !o.force_urma && phys_same;
+        return !same_node;
+    };
+
     bool any_urma_dispatch = false;
     for (uint32_t peer = 0u; peer < world; ++peer) {
         if (peer == rank) continue;
-        const bool same_node = !o.force_urma && (peer / o.local_ranks == o.node_rank);
-        if (!same_node || intra_node_urma) any_urma_dispatch = true;
+        if (peer_dispatch_uses_urma(peer)) any_urma_dispatch = true;
     }
 
     if (fused) {
@@ -1495,12 +1552,15 @@ std::vector<p::CommChannelDesc> build_unified_channels(
 
     for (uint32_t peer = 0u; peer < world; ++peer) {
         if (peer == rank) continue;
-        const bool same_node = !o.force_urma && (peer / o.local_ranks == o.node_rank);
+        const bool phys_same = (peer / o.local_ranks == o.node_rank);
+        const bool same_node = !o.force_urma && phys_same;
+        const bool d_uses_urma = peer_dispatch_uses_urma(peer);
+        const bool c_uses_urma = peer_combine_uses_urma(peer);
         const auto& remote_reg = registry->regions[peer];
         require(remote_reg.base != nullptr && c::contains(remote_reg.bytes, kPayloadOffset, sym_total_bytes),
                 "peer registration does not cover symmetric workspace");
-        if (same_node) {
-            require(args.peerMems[peer] != nullptr, "missing same-host IPC mapping for peer " + std::to_string(peer));
+        if (!d_uses_urma || !c_uses_urma) {
+            require(args.peerMems[peer] != nullptr, "missing peerMems IPC mapping for MTE peer " + std::to_string(peer));
         }
 
         const uint64_t remote_raw_mte = reinterpret_cast<uintptr_t>(args.peerMems[peer]);
@@ -1512,7 +1572,6 @@ std::vector<p::CommChannelDesc> build_unified_channels(
         // 1. Pool D: kDispatchInput + kAbortControl
         // ---------------------------------------------------------------------
         const uint32_t d_worker = peer % N_D;
-        const bool d_uses_urma = !same_node || intra_node_urma;
 
         p::CommChannelDesc dd{};
         dd.owner_pool = static_cast<uint32_t>(p::PoolId::kD);
@@ -1611,7 +1670,7 @@ std::vector<p::CommChannelDesc> build_unified_channels(
             const uint32_t qp = is_abort ? c_abort_qp : combine_shared_qp(entry);
             p::CommChannelDesc cd{};
             cd.owner_pool = static_cast<uint32_t>(p::PoolId::kC);
-            cd.backend = static_cast<uint32_t>(same_node ? p::CommBackend::kMte : p::CommBackend::kTileXrUrma);
+            cd.backend = static_cast<uint32_t>(!c_uses_urma ? p::CommBackend::kMte : p::CommBackend::kTileXrUrma);
             cd.direction = static_cast<uint32_t>(is_abort ? p::CommDirection::kAbortControl
                                                           : p::CommDirection::kCombineReturn);
             cd.owner_worker_id = is_abort ? 0u : entry;
@@ -1623,7 +1682,7 @@ std::vector<p::CommChannelDesc> build_unified_channels(
             cd.local_reg_bytes = local_reg.bytes;
             cd.local_src_offset = kPayloadOffset;
             cd.local_src_bytes = run.workspace_bytes;
-            cd.remote_reg_base = same_node ? remote_raw_mte : remote_raw_urma;
+            cd.remote_reg_base = !c_uses_urma ? remote_raw_mte : remote_raw_urma;
             cd.remote_reg_bytes = remote_reg.bytes;
             cd.remote_active_offset = kPayloadOffset + run.regions.return_buf.offset;
             cd.remote_active_bytes = run.regions.return_buf.bytes;
@@ -1631,7 +1690,7 @@ std::vector<p::CommChannelDesc> build_unified_channels(
             cd.remote_ctrl_offset = kPayloadOffset + ctrl_reg.offset;
             cd.remote_ctrl_bytes = ctrl_reg.bytes;
 
-            if (!same_node) {
+            if (c_uses_urma) {
                 const uint64_t mem_idx = static_cast<uint64_t>(peer) * info.qpNum + qp;
                 const auto mem = read_device<TileXR::UDMAMemInfo>(info.memPtr + mem_idx * sizeof(TileXR::UDMAMemInfo));
                 require(mem.addr == cd.remote_reg_base && mem.len >= remote_reg.bytes && mem.eidAddr != 0u,
@@ -1925,8 +1984,16 @@ void execute(Runtime& rt, const Full5Options& o) {
     run.shape.intermediate_hidden = o.intermediate;
     run.shape.num_block_slots = B;
     const bool fused = o.fused_dc32();
-    run.pool_map = make_full5_pool_map(o.ng, o.nw, o.nd, o.ns, o.nc, fused);
+    if (!fused && o.placement != "legacy") {
+        auto pp = deep_gemm::megamoe_modular::PlacementPolicy::kDualDieBalanced;
+        if (o.placement == "contiguous") pp = deep_gemm::megamoe_modular::PlacementPolicy::kContiguous;
+        else if (o.placement == "interleaved") pp = deep_gemm::megamoe_modular::PlacementPolicy::kInterleaved;
+        run.pool_map = deep_gemm::megamoe_modular::make_modular_pool_map(o.ng, o.nw, o.nd, o.ns, o.nc, pp);
+    } else {
+        run.pool_map = make_full5_pool_map(o.ng, o.nw, o.nd, o.ns, o.nc, fused);
+    }
     if (fused) run.flags |= p::kFlagFusedDispatchCombine32;
+    run.flags |= o.modular_flags();
     run.output_is_fp32 = o.fp32 ? 1u : 0u;
     run.enable_rms_norm = o.rms ? 1u : 0u;
     run.rms_eps = 1e-5f;
@@ -1938,7 +2005,7 @@ void execute(Runtime& rt, const Full5Options& o) {
     const auto d_priv = d::recommended_dispatch_private_sizes(
         run.shape, false, 0u, 0u, 0u, d::kDefaultPayloadBatchRows, 0u, p::kMaxAIVCores, fused);
     const auto c_priv = c::private_sizes(
-        run.shape, c::full5_combine_total_workers(o.nc, o.nw, run.flags), run.flags);
+        run.shape, c::full5_combine_total_workers(o.nc, o.nw, run.flags, o.nd), run.flags);
     p::PoolPrivateSizes priv{};
     priv.d_send_staging_bytes = d_priv.d_send_staging_bytes;
     priv.d_recv_inbox_bytes = d_priv.d_recv_inbox_bytes;

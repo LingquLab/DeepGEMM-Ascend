@@ -6276,11 +6276,13 @@ __aicore__ inline void run_dispatch_pool_impl(
     __ubuf__ uint8_t* ub_window,
     __gm__ uint64_t* external_trace_buf = nullptr, uint32_t external_trace_cap = 0u
 ) {
+#if !defined(DEEP_GEMM_MODULAR_PRUNE_SPLIT32) || !DEEP_GEMM_MODULAR_PRUNE_SPLIT32
     if (dispatch::is_split32_16tx16rx(run)) {
         run_dispatch_split32_fast<kEnableTrace>(
             run, local_id, pool_size, ub_window, external_trace_buf, external_trace_cap);
         return;
     }
+#endif
     run_dispatch_legacy_engine<kEnableTrace>(
         run, local_id, pool_size, ub_window, external_trace_buf, external_trace_cap);
 }

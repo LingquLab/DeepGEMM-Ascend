@@ -46,6 +46,36 @@ struct Reducer {
     __gm__ Timeline* timeline = nullptr;
 #endif
     bool prefetched[2]{}, input_used[2]{}, output_used[2]{}, sentinel_v_pending[2]{}, weight_loaded = false;
+#if defined(DEEP_GEMM_MODULAR_COMBINE_MTE_PULL) && DEEP_GEMM_MODULAR_COMBINE_MTE_PULL
+    static constexpr uint32_t kPullMaxPeers = 32u;
+    uint64_t peer_z_base[kPullMaxPeers]{};
+    bool peer_z_ready = false;
+
+    __aicore__ void init_peer_z_bases() {
+        if (peer_z_ready) return;
+        peer_z_ready = true;
+        for (uint32_t i = 0u; i < kPullMaxPeers; ++i) peer_z_base[i] = 0u;
+        if (run.shape.rank < kPullMaxPeers) {
+            peer_z_base[run.shape.rank] = run.workspace_base + run.regions.z.offset;
+        }
+        auto* chs = reinterpret_cast<__gm__ const CommChannelDesc*>(static_cast<uintptr_t>(run.comm_channels_ptr));
+        for (uint32_t i = 0u; i < run.num_comm_channels && chs != nullptr; ++i) {
+            const auto* c = chs + i;
+            if (DeviceMemOps::load32(&c->owner_pool) != static_cast<uint32_t>(PoolId::kC) ||
+                DeviceMemOps::load32(&c->owner_worker_id) != 0u ||
+                DeviceMemOps::load32(&c->direction) != static_cast<uint32_t>(CommDirection::kCombineReturn)) {
+                continue;
+            }
+            const uint32_t pr = DeviceMemOps::load32(&c->peer_rank);
+            const uint32_t be = DeviceMemOps::load32(&c->backend);
+            if (pr < kPullMaxPeers && is_mte(be)) {
+                const uint64_t rbase = DeviceMemOps::load64(&c->remote_reg_base);
+                const uint64_t roff = DeviceMemOps::load64(&c->remote_active_offset);
+                peer_z_base[pr] = rbase + (roff - run.regions.return_buf.offset) + run.regions.z.offset;
+            }
+        }
+    }
+#endif
 
     __aicore__ explicit Reducer(const RunConfig& r)
         : run(r), ub(ub_plan(r.shape, std::is_same_v<Out, float>, RMS)) {}
@@ -63,10 +93,36 @@ struct Reducer {
         auto* return_base = reinterpret_cast<__gm__ bfloat16_t*>(
             run.workspace_base + run.regions.return_buf.offset +
             return_bank_offset(run.shape, run.epoch)) + base;
+#if defined(DEEP_GEMM_MODULAR_COMBINE_MTE_PULL) && DEEP_GEMM_MODULAR_COMBINE_MTE_PULL
+        init_peer_z_bases();
+        const uint64_t ret_bank_base = run.workspace_base + run.regions.return_buf.offset +
+            return_bank_offset(run.shape, run.epoch);
+        const uint64_t row_stride_bytes = return_row_stride_bytes(run.shape.hidden);
+        for (uint32_t k = 0; k < count; ++k) {
+            auto* loc = reinterpret_cast<__gm__ const uint32_t*>(
+                static_cast<uintptr_t>(ret_bank_base + uint64_t{ids[k]} * row_stride_bytes));
+            const uint32_t tag = DeviceMemOps::load32(loc + 4u);
+            const uint32_t ep = DeviceMemOps::load32(loc + 3u);
+            if (tag == 0x50554C4Cu && ep == run.epoch) {
+                const uint32_t erank = DeviceMemOps::load32(loc + 0u);
+                const uint32_t eslot = DeviceMemOps::load32(loc + 1u);
+                const uint32_t erow = DeviceMemOps::load32(loc + 2u);
+                const uint64_t z_addr = peer_z_base[erank] +
+                    z_tile_byte_offset(eslot, erow, 0u, static_cast<uint32_t>(hidden)) + uint64_t{base} * 2u;
+                copy_gm_to_ub(input + uint64_t{k} * q,
+                              reinterpret_cast<__gm__ bfloat16_t*>(static_cast<uintptr_t>(z_addr)),
+                              1, q, stride_bytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
+            } else {
+                copy_gm_to_ub(input + uint64_t{k} * q, return_base + uint64_t{ids[k]} * row_stride_elems,
+                              1, q, stride_bytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
+            }
+        }
+#else
         for (uint32_t k = 0; k < count; ++k) {
             copy_gm_to_ub(input + uint64_t{k} * q, return_base + uint64_t{ids[k]} * row_stride_elems,
                           1, q, stride_bytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
         }
+#endif
         if (run.shape.num_shared_experts) {
             auto* source = reinterpret_cast<__gm__ bfloat16_t*>(
                 run.workspace_base + run.regions.shared_out.offset +

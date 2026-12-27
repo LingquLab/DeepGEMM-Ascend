@@ -979,6 +979,10 @@ __aicore__ inline void mte_push_peer_rows(
             notify<PIPE_V, PIPE_MTE3>(PipeEvent<PIPE_V, PIPE_MTE3>{kTokenEvent});
         }
 
+#if defined(DEEP_GEMM_MODULAR_DISPATCH_MTE_PULL) && DEEP_GEMM_MODULAR_DISPATCH_MTE_PULL
+        // 1-hop MTE Pull (Memory Read): sender skips X/SF payload copy completely and only
+        // writes compact 8-byte inbox_meta; receiver reads remote input_x/sf directly.
+#else
         if (!fused_row) {
             for (uint32_t i = 0u; i < cur_n; ++i) {
                 const uint32_t tok = ub_tok[i];
@@ -1031,6 +1035,7 @@ __aicore__ inline void mte_push_peer_rows(
             ring.release(in_st);
             i += pack_len;
         }
+#endif
         if (batched) {
             const uint64_t dst = remote_active_base + layout.inbox_meta_off +
                 (uint64_t{r} * L * layout.recv_slot_cap + cur_row0) * sizeof(uint64_t);
@@ -1038,6 +1043,9 @@ __aicore__ inline void mte_push_peer_rows(
             wait<PIPE_V, PIPE_MTE3>(PipeEvent<PIPE_V, PIPE_MTE3>{kTokenEvent});
             copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(dst), reinterpret_cast<__ubuf__ uint8_t*>(meta),
                           1u, bytes, bytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+#if defined(DEEP_GEMM_MODULAR_DISPATCH_MTE_PULL) && DEEP_GEMM_MODULAR_DISPATCH_MTE_PULL
+            pipe_fence<PIPE_MTE3, PIPE_V>(kTokenEvent);
+#endif
         }
     }
     if (emit_done_event) notify<PIPE_MTE3, PIPE_S>(PipeEvent<PIPE_MTE3, PIPE_S>{kTxDone});
@@ -1193,14 +1201,24 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
             const uint32_t cur = m + off;
             const uint32_t src = row_src[cur];
             const bool from_inbox = (src != r);
+#if defined(DEEP_GEMM_MODULAR_DISPATCH_MTE_PULL) && DEEP_GEMM_MODULAR_DISPATCH_MTE_PULL
+            const auto* peer_tbl = reinterpret_cast<__ubuf__ const UbPeerInfo*>(ub_base + kUbPeerTableOff);
+            const bool pull_remote_mte =
+                from_inbox &&
+                (peer_tbl[src].backend == static_cast<uint32_t>(CommBackend::kMte)) &&
+                (peer_tbl[src].remote_reg_base != 0u);
+#else
+            constexpr bool pull_remote_mte = false;
+#endif
+            const bool read_inbox = from_inbox && !pull_remote_mte;
             const uint32_t max_run = pack_len - off;
             uint32_t run_len = 1u;
-            if (from_inbox && segment_end != nullptr) {
+            if (read_inbox && segment_end != nullptr) {
                 const uint32_t end = segment_end[cur] < valid ? segment_end[cur] : valid;
                 run_len = (end - cur < max_run) ? (end - cur) : max_run;
             } else {
                 while (run_len < max_run && row_src[cur + run_len] == src) {
-                    if (from_inbox ? row_payload_seq[cur + run_len] != row_payload_seq[cur] + run_len
+                    if (read_inbox ? row_payload_seq[cur + run_len] != row_payload_seq[cur] + run_len
                                    : row_token[cur + run_len] != row_token[cur] + run_len) break;
                     ++run_len;
                 }
@@ -1209,12 +1227,18 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
                                           : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
             uint64_t src_x0 = 0u;
             uint64_t src_sf0 = 0u;
-            if (from_inbox) {
+            if (read_inbox) {
                 const uint64_t row0_idx = flat_inbox_seq
                     ? static_cast<uint64_t>(row_payload_seq[cur])
                     : (static_cast<uint64_t>(src) * layout.recv_payload_rows_per_src + row_payload_seq[cur]);
                 src_x0 = inbox_x_base + row0_idx * H;
                 src_sf0 = inbox_sf_base + row0_idx * (packed_sfm_inbox ? sf_meta_stride : sf_bytes);
+            } else if (pull_remote_mte) {
+#if defined(DEEP_GEMM_MODULAR_DISPATCH_MTE_PULL) && DEEP_GEMM_MODULAR_DISPATCH_MTE_PULL
+                const uint64_t peer_ws = peer_tbl[src].remote_reg_base;
+                src_x0 = peer_ws + (run.input_x - run.workspace_base) + static_cast<uint64_t>(row_token[cur]) * H;
+                src_sf0 = peer_ws + (run.input_x_sf - run.workspace_base) + static_cast<uint64_t>(row_token[cur]) * sf_bytes;
+#endif
             } else {
                 src_x0 = run.input_x + static_cast<uint64_t>(row_token[cur]) * H;
                 src_sf0 = run.input_x_sf + static_cast<uint64_t>(row_token[cur]) * sf_bytes;
@@ -1222,7 +1246,7 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
             copy_gm_to_ub(ub_x + uint64_t{off} * H,
                           reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(src_x0)),
                           1u, run_len * H, run_len * H, l2_ld);
-            if (from_inbox && packed_sfm_inbox) {
+            if (read_inbox && packed_sfm_inbox) {
                 // Hardware-strided 2D MTE2 strips the 32B Meta+pad tail directly into contiguous ub_sf!
                 asc_copy_gm2ub_align(ub_sf + uint64_t{off} * sf_bytes,
                                      reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(src_sf0)),

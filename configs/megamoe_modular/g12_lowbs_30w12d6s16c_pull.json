@@ -1,0 +1,19 @@
+{
+  "name": "g12_lowbs_30w12d6s16c_pull",
+  "description": "Low-BS weights-bound specialist: 30W (5 AIV/expert EP) + 12D + 6S + 16C, 1-hop mte_pull + phase handoff",
+  "paradigm": "phase_handoff",
+  "resources": { "ng": 32, "nw": 30, "nd": 12, "ns": 6, "nc": 16, "placement": "dual_die" },
+  "transport": { "dispatch": "mte_pull", "combine": "mte_pull" },
+  "policies": {
+    "weights": "expert_parallel",
+    "gmm_dispatcher": "external_aiv",
+    "shared_emit": "swiglu",
+    "weights_max_chunk_k32": 4,
+    "combine_send_workers": 4,
+    "combine_sentinel": false,
+    "combine_sentinel_pre_gend": false,
+    "gmm2_watermark_hi": 2
+  },
+  "handoffs": { "w_to_c": "after_w_end", "d_to_c": "after_d_end" },
+  "compile_prune": { "prune_split32": true, "only_bf16_no_rms": true }
+}

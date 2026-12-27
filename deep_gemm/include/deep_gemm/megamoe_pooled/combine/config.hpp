@@ -139,8 +139,10 @@ __aicore__ inline Groups groups(uint32_t n, uint32_t flags = 0u) {
             ? Groups{kFusedCombineSendWorkers, n - kFusedCombineSendWorkers}
             : Groups{};
     }
-    const uint32_t s = DEEP_GEMM_COMBINE_SEND_WORKERS != 0 ?
-        DEEP_GEMM_COMBINE_SEND_WORKERS : (n > 16u ? 8u : n / 2u);
+    const uint32_t flag_send = (flags >> 20u) & 0xfu;
+    const uint32_t s = flag_send != 0u ? flag_send :
+        (DEEP_GEMM_COMBINE_SEND_WORKERS != 0 ?
+         DEEP_GEMM_COMBINE_SEND_WORKERS : (n > 16u ? 8u : n / 2u));
     return s > 0u && s < n ? Groups{s, n - s} : Groups{};
 }
 
@@ -152,7 +154,7 @@ __aicore__ inline Groups groups(uint32_t n, uint32_t flags = 0u) {
 //   for 47R tail harvesting (15 S + 16 native R + 16 W).
 // - In legacy 16D+16C mode, idle Pool W AIVs join after W_end (sentinel) or
 //   S_end (non-sentinel) as dedicated Reduce helpers [nc, nc + nw).
-__aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw, uint32_t flags = 0u) {
+__aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw, uint32_t flags = 0u, uint32_t nd = 0u) {
     if (is_fused_dc32(flags)) {
         const uint32_t base = kFusedDispatchCombinePoolSize;
         if (DEEP_GEMM_FUSED_COMBINE_BORROW_W && nw >= 1u && base + nw <= kMaxAIVCores) {
@@ -160,11 +162,18 @@ __aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw,
         }
         return base;
     }
-    if (nc >= 16u && nw >= 1u && nc + nw <= kMaxAIVCores &&
-        groups(nc + nw, flags).send == groups(nc, flags).send) {
-        return nc + nw;
+    const bool no_w_handoff = (flags & (1u << 14)) != 0u;
+    const bool d_handoff = (flags & (1u << 13)) != 0u;
+    uint32_t total = nc;
+    if (!no_w_handoff && nc >= 2u && nw >= 1u && total + nw <= kMaxAIVCores &&
+        groups(total + nw, flags).send == groups(nc, flags).send) {
+        total += nw;
     }
-    return nc;
+    if (d_handoff && nc >= 2u && nd >= 1u && total + nd <= kMaxAIVCores &&
+        groups(total + nd, flags).send == groups(nc, flags).send) {
+        total += nd;
+    }
+    return total;
 }
 __aicore__ inline uint32_t full5_combine_total_workers(const RunConfig& run) {
     if (is_fused_dc32(run)) {
@@ -178,7 +187,8 @@ __aicore__ inline uint32_t full5_combine_total_workers(const RunConfig& run) {
     return full5_combine_total_workers(
         run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)],
         run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)],
-        run.flags);
+        run.flags,
+        run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kD)]);
 }
 
 struct ReduceRange {

@@ -1,0 +1,224 @@
+{
+  "date": "2026-12-28",
+  "stage": "Stage 18 (Dual-Path MTE3 BF16 Atomic-Add to output_y, F==1)",
+  "candidate_commit": "bc62cee8a3d775fd474935ec53990d127719e372",
+  "baseline_commit": "4f8f273",
+  "topology": "EP64 symmetric cross-cabinet 4+4 (8 nodes x 8 NPUs, 2 chassis, SuperPod 1024, 0 foreign PIDs)",
+  "common_flags": "--split32 1 --gmm-opt 737 --cold-l2 1 --combine-intra mesh --tokens 1024 --local-experts 6 --topk 6 --hidden 5120 --intermediate 2304",
+  "artifact_sizes_bytes": {
+    "16G_4f8f273": {
+      "full5_distributed.o": 1246472,
+      "full5_distributed_profiled.o": 1666128,
+      "full5_distributed_host": 224568
+    },
+    "18C_lim0_bc62cee": {
+      "full5_distributed.o": 1263784,
+      "delta_vs_16G_o": 17312,
+      "full5_distributed_profiled.o": 1696320,
+      "delta_vs_16G_prof_o": 30192,
+      "full5_distributed_host": 224568
+    },
+    "18B_lim8_bc62cee": {
+      "full5_distributed.o": 1263784,
+      "delta_vs_16G_o": 17312,
+      "full5_distributed_profiled.o": 1696320,
+      "delta_vs_16G_prof_o": 30192,
+      "full5_distributed_host": 224568
+    }
+  },
+  "shared_1": {
+    "config": "F=1, B=76, ws_mib=935.3, sym_mib=940.5",
+    "cold_l2_20r": {
+      "16G": {
+        "all_ranks_mean_us": 787.02,
+        "slowest_p50_us": 798.83,
+        "slowest_p50_interp_us": 798.52,
+        "slowest_mean_us": 798.96,
+        "slowest_min_us": 795.2,
+        "slowest_p95_us": 808.35,
+        "slowest_p95_interp_us": 803.46,
+        "spikes_gt1ms": 0,
+        "verify_global_max_rel": 0.003891
+      },
+      "18C_lim0": {
+        "all_ranks_mean_us": 779.7,
+        "slowest_p50_us": 792.54,
+        "slowest_p50_interp_us": 792.38,
+        "slowest_mean_us": 791.95,
+        "slowest_min_us": 787.19,
+        "slowest_p95_us": 796.85,
+        "slowest_p95_interp_us": 795.43,
+        "spikes_gt1ms": 0,
+        "verify_global_max_rel": 1.0,
+        "delta_vs_16G_all_mean_us": -7.32,
+        "delta_vs_16G_slowest_p50_us": -6.29
+      },
+      "18B_lim8": {
+        "all_ranks_mean_us": 774.85,
+        "slowest_p50_us": 788.1,
+        "slowest_p50_interp_us": 788.06,
+        "slowest_mean_us": 788.17,
+        "slowest_min_us": 783.72,
+        "slowest_p95_us": 795.64,
+        "spikes_gt1ms": 0,
+        "verify_global_max_rel": 1.0,
+        "delta_vs_16G_all_mean_us": -12.17,
+        "delta_vs_16G_slowest_p50_us": -10.73
+      }
+    },
+    "ep10_64r_profile": {
+      "16G": {
+        "total_wall_mean": 789.69,
+        "total_wall_p50": 789.44,
+        "total_wall_max": 803.15,
+        "d_end_mean": 172.07,
+        "w_end_mean": 391.3,
+        "g_end_mean": 721.16,
+        "g_end_p50": 720.82,
+        "g_end_p95": 728.3,
+        "g_end_max": 734.36,
+        "g_shared_mean": 109.8,
+        "c_first_reduce_mean": 721.1,
+        "c_first_reduce_p50": 724.2,
+        "cfr_before_gend_ranks": 24,
+        "dd_minus_g_mean": 33.91,
+        "rd_minus_dd_mean": 30.28,
+        "c_minus_g_mean": 68.53,
+        "c_end_minus_rd_mean": 4.34
+      },
+      "18C_lim0": {
+        "total_wall_mean": 777.45,
+        "total_wall_p50": 777.44,
+        "total_wall_max": 790.57,
+        "d_end_mean": 173.71,
+        "w_end_mean": 394.56,
+        "g_end_mean": 714.93,
+        "g_end_p50": 714.36,
+        "g_end_p95": 724.23,
+        "g_end_max": 728.62,
+        "g_shared_mean": 105.62,
+        "c_first_reduce_mean": 724.32,
+        "c_first_reduce_p50": 723.61,
+        "cfr_before_gend_ranks": 0,
+        "dd_minus_g_mean": 32.31,
+        "rd_minus_dd_mean": 25.76,
+        "c_minus_g_mean": 62.52,
+        "c_end_minus_rd_mean": 4.45
+      },
+      "18B_lim8": {
+        "total_wall_mean": 775.03,
+        "total_wall_p50": 774.08,
+        "total_wall_max": 788.46,
+        "d_end_mean": 172.7,
+        "w_end_mean": 395.86,
+        "g_end_mean": 717.21,
+        "g_end_p50": 716.22,
+        "g_end_p95": 729.14,
+        "g_end_max": 732.17,
+        "g_shared_mean": 106.52,
+        "c_first_reduce_mean": 671.48,
+        "c_first_reduce_p50": 677.29,
+        "cfr_before_gend_ranks": 64,
+        "dd_minus_g_mean": 30.59,
+        "rd_minus_dd_mean": 23.07,
+        "c_minus_g_mean": 57.82,
+        "c_end_minus_rd_mean": 4.16,
+        "rank0_shared_gmm2_pre_cfr_mean_us": 11.541,
+        "rank0_shared_gmm2_ov_cfr_mean_us": 11.712,
+        "slowest_shared_gmm2_pre_cfr_mean_us": 11.732,
+        "slowest_shared_gmm2_ov_cfr_mean_us": 11.767,
+        "note_prof_8r_spike": "1 sporadic 14.899s cluster pause on iter=5 epoch=8 (not kWaitCycles=60s); other 7 rounds 783.41..792.50 us, p50=790.86 us"
+      }
+    }
+  },
+  "shared_0": {
+    "config": "F=0, B=68, ws_mib=888.8, sym_mib=893.9",
+    "cold_l2_20r": {
+      "16G": {
+        "all_ranks_mean_us": 722.5,
+        "slowest_p50_us": 740.41,
+        "slowest_p50_interp_us": 740.32,
+        "slowest_mean_us": 740.16,
+        "slowest_min_us": 733.19,
+        "slowest_p95_us": 745.27,
+        "slowest_p95_interp_us": 745.25,
+        "spikes_gt1ms": 0,
+        "verify_global_max_rel": 0.003891
+      },
+      "18C_lim0": {
+        "all_ranks_mean_us": 722.14,
+        "slowest_p50_us": 740.16,
+        "slowest_p50_interp_us": 739.99,
+        "slowest_mean_us": 740.13,
+        "slowest_min_us": 733.3,
+        "slowest_p95_us": 752.46,
+        "slowest_p95_interp_us": 745.24,
+        "spikes_gt1ms": 0,
+        "verify_global_max_rel": 0.003891,
+        "delta_vs_16G_all_mean_us": -0.36,
+        "delta_vs_16G_slowest_p50_us": -0.25
+      }
+    },
+    "ep10_64r_profile": {
+      "16G": {
+        "total_wall_mean": 725.62,
+        "total_wall_p50": 725.06,
+        "total_wall_max": 737.95,
+        "d_end_mean": 177.96,
+        "w_end_mean": 393.55,
+        "g_end_mean": 665.62,
+        "c_first_reduce_mean": 646.42,
+        "dd_minus_g_mean": 37.66,
+        "rd_minus_dd_mean": 17.97,
+        "c_minus_g_mean": 60.0,
+        "c_end_minus_rd_mean": 4.37
+      },
+      "18C_lim0": {
+        "total_wall_mean": 727.72,
+        "total_wall_p50": 727.02,
+        "total_wall_max": 740.02,
+        "d_end_mean": 187.23,
+        "w_end_mean": 391.51,
+        "g_end_mean": 667.53,
+        "c_first_reduce_mean": 642.39,
+        "dd_minus_g_mean": 37.15,
+        "rd_minus_dd_mean": 18.55,
+        "c_minus_g_mean": 60.19,
+        "c_end_minus_rd_mean": 4.49
+      }
+    }
+  },
+  "precision_audit_ep8_shared1": {
+    "cause": "BF16 double-rounding + near-zero catastrophic cancellation (bf16(bf16(sum(routed)) + bf16(shared)) vs fp32(sum(routed)+shared)->bf16), NOT missing data or hardware atomic failure",
+    "hw_microtest_10240B_mix": "PASS (0x3d35 + 0x3d35 = 0x3db5 = 0.088379 across full 5120 bf16 row)",
+    "16G_ep1": {
+      "max_abs": 0.006592,
+      "max_rel": 0.003891,
+      "elems_rel_gt2pct": 0
+    },
+    "16G_ep2": {
+      "max_abs": 0.006958,
+      "max_rel": 0.003891,
+      "elems_rel_gt2pct": 0
+    },
+    "18C_ep1": {
+      "max_abs": 0.011475,
+      "max_rel_rank0": 0.828571,
+      "global_max_rel": 0.976562,
+      "elems_rel_gt2pct": 58368,
+      "got0_elems": 1024,
+      "bad_toks": 108,
+      "sample": "tok=17 h=4096 got=-0.000488 ref=-0.000610 diff=0.000122 rel=0.122070"
+    },
+    "18C_ep2": {
+      "max_abs": 0.010742,
+      "max_rel_rank0": 0.640869,
+      "global_max_rel": 0.854492,
+      "elems_rel_gt2pct": 59392,
+      "got0_elems": 3072,
+      "bad_toks": 108,
+      "sample": "tok=0 h=2560 got=-0.005859 ref=-0.005127 diff=0.000732 rel=0.142857"
+    }
+  },
+  "verdict": "CONDITIONAL_GO_18B (massive -10.73 us slowest_p50 / -12.17 us all_ranks_mean speedup on --shared 1 with zero SharedGMM2 interference and zero --shared 0 regression; requires explicit precision sign-off on BF16 double-rounding bf16(routed)+bf16(shared) vs FP32 single-rounding)"
+}

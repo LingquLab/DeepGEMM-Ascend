@@ -12,6 +12,9 @@
 //       * bit 4 (16): 1-by-1 alternating order (W1[0], W2[0], W1[1], W2[1], ...).
 //       * bit 5 (32): half-core HBM pacing (pool_size / 2 active AIVs) for expert >= 2.
 //       * bit 6 (64): wait for Dispatch DEnd before expanding tail pair expert >= 4 (no GMM coupling).
+//       * bit 7 (128): quarter-core pacing (pool_size / 4 active AIVs) for W1[3], W2[2], W2[3].
+//       * bit 11 (2048): half-core pacing (pool_size / 2 active AIVs) for Stage 1 (expert < 2, i.e. e0/e1)
+//         to reduce early HBM/L2 contention during SharedGMM1 + Dispatch peak.
 //   - Optional non-blocking empty skip when ExpertBlockCount[e] is already published as 0,
 //     still publishing W1Ready[e] = 1 / W2Ready[e] = 1 so Pool G cleanly observes all L slots.
 //   - K-dimension sharding at K32 granularity across active workers (GMM1: exact 320 rows
@@ -303,7 +306,12 @@ __aicore__ inline void run_weights_worker(
 
     auto effective_k32_range = [&](uint32_t K, uint32_t expert, uint32_t layer) __aicore__ -> K32Range {
         uint32_t eff_workers = pool_size;
-        if (expert >= 2u) {
+        if (expert < 2u) {
+            if ((plan.reserved & 2048u) != 0u && pool_size >= 2u) {
+                // Bit 11 (2048): half-core pacing (8 AIVs on 16W) for Stage 1 (e0, e1)
+                eff_workers = pool_size / 2u;
+            }
+        } else {
             if ((plan.reserved & 128u) != 0u && expert < 4u && pool_size >= 4u) {
                 // Bit 7 (128): quarter-core pacing (4 AIVs) for W1[3], W2[2], W2[3] during Dispatch
                 // peak t=105..255us; keep W1[2] (expert==2, layer==0) at half-core (8 AIVs) so it

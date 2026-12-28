@@ -154,14 +154,20 @@ __aicore__ inline Groups groups(uint32_t n, uint32_t flags = 0u) {
 //   for 47R tail harvesting (15 S + 16 native R + 16 W).
 // - In legacy 16D+16C mode, idle Pool W AIVs join after W_end (sentinel) or
 //   S_end (non-sentinel) as dedicated Reduce helpers [nc, nc + nw).
-__aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw, uint32_t flags = 0u, uint32_t nd = 0u) {
+__aicore__ inline uint32_t full5_combine_total_workers(
+    uint32_t nc, uint32_t nw, uint32_t flags = 0u, uint32_t nd = 0u, uint32_t ns = 0u
+) {
     if (is_fused_dc32(flags)) {
-        const uint32_t base = kFusedDispatchCombinePoolSize;
+        uint32_t total = kFusedDispatchCombinePoolSize;
         const bool no_w_handoff = (flags & (1u << 14)) != 0u;
-        if (!no_w_handoff && DEEP_GEMM_FUSED_COMBINE_BORROW_W && nw >= 1u && base + nw <= kMaxAIVCores) {
-            return base + nw;
+        const bool s_handoff = (flags & (1u << 15)) != 0u;
+        if (!no_w_handoff && DEEP_GEMM_FUSED_COMBINE_BORROW_W && nw >= 1u && total + nw <= kMaxAIVCores) {
+            total += nw;
         }
-        return base;
+        if (s_handoff && ns >= 1u && total + ns <= kMaxAIVCores) {
+            total += ns;
+        }
+        return total;
     }
     const bool no_w_handoff = (flags & (1u << 14)) != 0u;
     const bool d_handoff = (flags & (1u << 13)) != 0u;
@@ -178,19 +184,19 @@ __aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw,
 }
 __aicore__ inline uint32_t full5_combine_total_workers(const RunConfig& run) {
     if (is_fused_dc32(run)) {
-        const uint32_t base = effective_pool_size(run);
-        const uint32_t nw = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)];
-        const bool no_w_handoff = (run.flags & (1u << 14)) != 0u;
-        if (!no_w_handoff && DEEP_GEMM_FUSED_COMBINE_BORROW_W && nw >= 1u && base + nw <= kMaxAIVCores) {
-            return base + nw;
-        }
-        return base;
+        return full5_combine_total_workers(
+            0u,
+            run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)],
+            run.flags,
+            run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kD)],
+            run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kS)]);
     }
     return full5_combine_total_workers(
         run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)],
         run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)],
         run.flags,
-        run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kD)]);
+        run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kD)],
+        run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kS)]);
 }
 
 struct ReduceRange {

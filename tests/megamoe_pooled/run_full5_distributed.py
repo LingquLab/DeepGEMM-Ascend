@@ -107,6 +107,7 @@ def parse_args(argv=None):
     parser.add_argument("--entry-name", default="", help="optional kernel symbol override")
     parser.add_argument("--d-handoff", type=int, choices=(0, 1), default=0)
     parser.add_argument("--w-handoff", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--s-handoff", type=int, choices=(0, 1), default=0)
     parser.add_argument("--combine-send-workers", type=int, default=0)
     parser.add_argument("--msprof-dir", type=Path, help="optional directory to wrap each rank with msprof")
     parser.add_argument("--dry-run", action="store_true", help="print launch plan JSON without executing")
@@ -249,6 +250,8 @@ def launch_plan(args, resolved_profile_dir=None):
             cmd.extend(["--d-handoff", "1"])
         if args.w_handoff == 0:
             cmd.extend(["--w-handoff", "0"])
+        if args.s_handoff:
+            cmd.extend(["--s-handoff", "1"])
         if args.combine_send_workers > 0:
             cmd.extend(["--combine-send-workers", str(args.combine_send_workers)])
 

@@ -18,6 +18,7 @@ VALID_WEIGHTS_MODES = {"pair_wave_full", "pair_wave_paced_ep64", "alt1x1_full", 
 VALID_GMM_DISP = {"external_aiv", "internal_aic0"}
 VALID_HANDOFF_W = {"none", "after_w_end", "after_g_end", "after_s_end"}
 VALID_HANDOFF_D = {"none", "after_d_end"}
+VALID_HANDOFF_S = {"none", "after_g_end", "after_s_end"}
 VALID_SHARED_EMIT = {"swiglu", "dispatch"}
 VALID_SEND_ORDERS = {"out_fm_first", "in_first", "flat"}
 VALID_COMBINE_INTRA = {"", "mte", "clos", "mesh"}
@@ -170,15 +171,20 @@ def validate_graph_config(cfg: Dict[str, Any]) -> Tuple[bool, List[str]]:
     ho = cfg.get("handoffs", {})
     w_ho = ho.get("w_to_c", "after_g_end" if is_fused else "after_w_end")
     d_ho = ho.get("d_to_c", "after_d_end" if paradigm == "phase_handoff" else "none")
+    s_ho = ho.get("s_to_c", "none")
     if w_ho not in VALID_HANDOFF_W:
         errs.append(f"invalid handoffs.w_to_c '{w_ho}'")
     if d_ho not in VALID_HANDOFF_D:
         errs.append(f"invalid handoffs.d_to_c '{d_ho}'")
+    if s_ho not in VALID_HANDOFF_S:
+        errs.append(f"invalid handoffs.s_to_c '{s_ho}'")
     if paradigm == "spatial_5pool" and d_ho != "none":
         errs.append("handoffs.d_to_c requires paradigm='phase_handoff'")
+    if not is_fused and s_ho != "none":
+        errs.append("handoffs.s_to_c currently requires paradigm='fused_dc32'")
 
     base_c = 32 if is_fused else nc
-    total_c = base_c + (nw if w_ho != "none" else 0) + (0 if is_fused else (nd if d_ho != "none" else 0))
+    total_c = base_c + (nw if w_ho != "none" else 0) + (ns if (is_fused and s_ho != "none") else 0) + (0 if is_fused else (nd if d_ho != "none" else 0))
     if total_c > 64:
         errs.append(f"effective Combine workers ({total_c}) exceeds 64 AIVs")
     if not is_fused and (w_ho != "none" or d_ho != "none") and nc < 2:
@@ -235,6 +241,7 @@ def render_asc(cfg: Dict[str, Any]) -> str:
     c_pre_gend = 1 if bool(pol.get("combine_sentinel_pre_gend", True)) else 0
     w_ho = ho.get("w_to_c", "after_g_end" if paradigm == "fused_dc32" else "after_w_end")
     d_ho = ho.get("d_to_c", "after_d_end" if paradigm == "phase_handoff" else "none")
+    s_ho = ho.get("s_to_c", "none")
     prune_split32 = 0 if paradigm == "fused_dc32" else (1 if bool(prune.get("prune_split32", True)) else 0)
     only_bf16 = 1 if bool(prune.get("only_bf16_no_rms", True)) else 0
     d_mte_pull = 1 if d_tr == "mte_pull" else 0
@@ -261,7 +268,7 @@ using GraphSpec_{name} = deep_gemm::megamoe_modular::MegaMoeGraphSpec<
     deep_gemm::megamoe_modular::{CPP_GMM_DISP[g_disp]},
     deep_gemm::megamoe_modular::{CPP_HANDOFF[w_ho]},
     deep_gemm::megamoe_modular::{CPP_HANDOFF[d_ho]},
-    deep_gemm::megamoe_modular::HandoffTrigger::kNone,
+    deep_gemm::megamoe_modular::{CPP_HANDOFF[s_ho]},
     {w_chunk}u,
     false>;
 
@@ -282,6 +289,7 @@ def build_launch_args(cfg: Dict[str, Any]) -> List[str]:
     is_fused = (paradigm == "fused_dc32")
     w_ho = ho.get("w_to_c", "after_g_end" if is_fused else "after_w_end")
     d_ho = ho.get("d_to_c", "after_d_end" if paradigm == "phase_handoff" else "none")
+    s_ho = ho.get("s_to_c", "none")
     args = [
         "--ng", str(res.get("ng", 32)),
         "--nw", str(res.get("nw", 16)),
@@ -293,6 +301,7 @@ def build_launch_args(cfg: Dict[str, Any]) -> List[str]:
         "--gmm-opt", str(compute_gmm_opt_mask(cfg)),
         "--w-handoff", "0" if w_ho == "none" else "1",
         "--d-handoff", "1" if (not is_fused and d_ho != "none") else "0",
+        "--s-handoff", "1" if (is_fused and s_ho != "none") else "0",
     ]
     if is_fused:
         args.extend([

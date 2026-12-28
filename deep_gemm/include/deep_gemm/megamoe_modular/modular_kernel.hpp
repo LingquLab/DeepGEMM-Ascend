@@ -107,6 +107,7 @@ __aicore__ inline void run_modular_megamoe_kernel(const RunConfig& run) {
                                   ? (nw < (total_c - base_c) ? nw : (total_c - base_c))
                                   : 0u;
     const uint32_t d_offset = base_c + w_borrow;
+    const uint32_t s_offset = base_c + w_borrow;
 
     switch (static_cast<PoolId>(pool)) {
         case PoolId::kDispatch: {
@@ -142,13 +143,23 @@ __aicore__ inline void run_modular_megamoe_kernel(const RunConfig& run) {
                 if (psz >= 2u) {
                     if (lid == psz - 1u) {
                         run_gmm_dispatcher_aiv(run, false);
-                        return;
+                    } else {
+                        run_swiglu_pool(run, lid, psz - 1u);
                     }
-                    run_swiglu_pool(run, lid, psz - 1u);
-                    return;
+                } else {
+                    run_swiglu_pool(run, lid, psz);
+                }
+            } else {
+                run_swiglu_pool(run, lid, psz);
+            }
+            if constexpr (Spec::kSHandoff != HandoffTrigger::kNone) {
+                if ((run.flags & kFlagModularSHandoffToC) != 0u && s_offset + lid < total_c) {
+                    detail::wait_handoff_milestone<Spec::kSHandoff>(run, total_c);
+                    asc_sync_pipe(PIPE_ALL);
+                    asc_sync_data_barrier(DSB_DDR);
+                    detail::modular_invoke_combine(run, s_offset + lid, total_c);
                 }
             }
-            run_swiglu_pool(run, lid, psz);
             break;
         }
         case PoolId::kCombine: {

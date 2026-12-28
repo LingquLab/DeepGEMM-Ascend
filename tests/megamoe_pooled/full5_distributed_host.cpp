@@ -209,12 +209,14 @@ struct Full5Options {
     std::string entry_name = "";                // "" = default megamoe_pooled_full5_stage4[_profiled]
     uint32_t d_handoff = 0u;                    // 1: Pool D morphs into Combine Reduce helpers after DEnd
     uint32_t w_handoff = 1u;                    // 0: disable W->C borrow
+    uint32_t s_handoff = 0u;                    // 1: Pool S morphs into Combine Reduce helpers after GEnd (64-AIV Reduce)
     uint32_t combine_send_workers = 0u;         // 0 = default, 1..15 = explicit override via run.flags[23:20]
 
     uint32_t modular_flags() const {
         uint32_t f = 0u;
         if (d_handoff != 0u) f |= deep_gemm::megamoe_modular::kFlagModularDHandoffToC;
         if (w_handoff == 0u) f |= deep_gemm::megamoe_modular::kFlagModularNoWHandoff;
+        if (s_handoff != 0u) f |= deep_gemm::megamoe_modular::kFlagModularSHandoffToC;
         if (combine_send_workers != 0u) f |= ((combine_send_workers & 0xfu) << 20u);
         return f;
     }
@@ -315,7 +317,7 @@ struct Full5Options {
         require(placement == "legacy" || placement == "dual_die" ||
                 placement == "contiguous" || placement == "interleaved",
                 "invalid --placement");
-        require(w_handoff <= 1u, "invalid --w-handoff");
+        require(w_handoff <= 1u && s_handoff <= 1u, "invalid --w-handoff/--s-handoff");
         require(iterations >= 1u && warmup < iterations, "require 0 <= warmup < iterations");
         require(verify <= 1u && clock_align <= 1u && cold_l2 <= 1u && profile <= 1u,
                 "boolean flags must be 0 or 1");
@@ -383,6 +385,7 @@ Full5Options parse_args(int argc, char** argv) {
         else if (k == "--entry-name") o.entry_name = v;
         else if (k == "--d-handoff") o.d_handoff = parse_u32(v);
         else if (k == "--w-handoff") o.w_handoff = parse_u32(v);
+        else if (k == "--s-handoff") o.s_handoff = parse_u32(v);
         else if (k == "--combine-send-workers") o.combine_send_workers = parse_u32(v);
         else throw std::runtime_error("unknown option: " + k);
     }
@@ -2007,7 +2010,7 @@ void execute(Runtime& rt, const Full5Options& o) {
     const auto d_priv = d::recommended_dispatch_private_sizes(
         run.shape, false, 0u, 0u, 0u, d::kDefaultPayloadBatchRows, 0u, p::kMaxAIVCores, fused);
     const auto c_priv = c::private_sizes(
-        run.shape, c::full5_combine_total_workers(o.nc, o.nw, run.flags, o.nd), run.flags);
+        run.shape, c::full5_combine_total_workers(o.nc, o.nw, run.flags, o.nd, o.ns), run.flags);
     p::PoolPrivateSizes priv{};
     priv.d_send_staging_bytes = d_priv.d_send_staging_bytes;
     priv.d_recv_inbox_bytes = d_priv.d_recv_inbox_bytes;

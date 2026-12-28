@@ -426,15 +426,6 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_poll_all_ready(
 // pending tokens (Pass 0 handles bits 0..31 in ~0.5-0.8 us vs ~75 us serial
 // asc_load_dev). Checks shared_out tail first when has_shared != 0, then all
 // routed rows; returns 64-bit ready_mask in out_ready[0..1].
-#if DEEP_GEMM_COMBINE_SENTINEL_PROBE_L2_BYPASS == 1
-#define COMBINE_SENTINEL_PROBE_LOAD_U32(p) \
-    __ldg<LD_L2CacheType::L2_CACHE_HINT_NOTALLOC_KEEP, L1CacheType::NON_CACHEABLE>(p)
-#elif DEEP_GEMM_COMBINE_SENTINEL_PROBE_L2_BYPASS == 2
-#define COMBINE_SENTINEL_PROBE_LOAD_U32(p) \
-    __ldg<LD_L2CacheType::L2_CACHE_HINT_NOTALLOC_CLEAN, L1CacheType::NON_CACHEABLE>(p)
-#else
-#define COMBINE_SENTINEL_PROBE_LOAD_U32(p) asc_ldcg(p)
-#endif
 __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_sentinel_batch(
     __ubuf__ SentinelItem* cache,
     uint32_t mask_lo, uint32_t mask_hi,
@@ -453,15 +444,14 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_sentinel_batch
             if (has_shared) {
                 auto* p = reinterpret_cast<__gm__ uint32_t*>(
                     sh_tail_base + uint64_t{tok} * row_stride);
-                if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(p) >> 16u) == kCombineSentinelBF16)
-                    ok = false;
+                if (static_cast<uint16_t>(asc_ldcg(p) >> 16u) == kCombineSentinelBF16) ok = false;
             }
-            if (ok && !(has_shared && item->acc_ready != 0u)) {
+            if (ok) {
                 for (uint32_t k = 0u; k < cnt; ++k) {
                     const uint32_t id = item->ids[k];
                     auto* p = reinterpret_cast<__gm__ uint32_t*>(
                         ret_tail_base + uint64_t{id} * row_stride);
-                    if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(p) >> 16u) == kCombineSentinelBF16) {
+                    if (static_cast<uint16_t>(asc_ldcg(p) >> 16u) == kCombineSentinelBF16) {
                         ok = false;
                         break;
                     }
@@ -480,15 +470,14 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_sentinel_batch
             if (has_shared) {
                 auto* p = reinterpret_cast<__gm__ uint32_t*>(
                     sh_tail_base + uint64_t{tok} * row_stride);
-                if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(p) >> 16u) == kCombineSentinelBF16)
-                    ok = false;
+                if (static_cast<uint16_t>(asc_ldcg(p) >> 16u) == kCombineSentinelBF16) ok = false;
             }
-            if (ok && !(has_shared && item->acc_ready != 0u)) {
+            if (ok) {
                 for (uint32_t k = 0u; k < cnt; ++k) {
                     const uint32_t id = item->ids[k];
                     auto* p = reinterpret_cast<__gm__ uint32_t*>(
                         ret_tail_base + uint64_t{id} * row_stride);
-                    if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(p) >> 16u) == kCombineSentinelBF16) {
+                    if (static_cast<uint16_t>(asc_ldcg(p) >> 16u) == kCombineSentinelBF16) {
                         ok = false;
                         break;
                     }
@@ -502,7 +491,6 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_sentinel_batch
         out_ready[1] = ready_hi;
     }
 }
-#undef COMBINE_SENTINEL_PROBE_LOAD_U32
 
 // 1-warp SIMT parallel probe of up to kRowBatchBlocks (12) consecutive
 // (plan_ready[s], g_done[s]) signal pairs via uncached asc_ldcg.
@@ -667,6 +655,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
     const uint64_t shared_out_base = header->shared_out_base;
     const uint64_t shared_out_bytes = header->shared_out_bytes;
     const uint64_t max_return_id = header->max_return_id;
+    const uint32_t shared_atomic_y = header->shared_atomic_y;
 
     uint32_t is_urma = 0u;
     uint32_t is_mte = 0u;
@@ -704,7 +693,9 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
             local_bad = 1u;
         } else {
             const uint64_t z_offset = (uint64_t{slot} * kBlockM + m) * row_bytes;
-            const uint64_t offset = uint64_t{shared ? token : return_id} * return_row_stride;
+            const uint64_t offset = shared
+                ? (uint64_t{token} * (shared_atomic_y ? row_bytes : return_row_stride))
+                : (uint64_t{return_id} * return_row_stride);
             const uint64_t dst_cap = shared ? shared_out_bytes : return_bytes;
             if (z_offset > z_bytes || row_bytes > z_bytes - z_offset ||
                 offset > dst_cap || row_bytes > dst_cap - offset) {
@@ -712,7 +703,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
             } else {
                 src = z_base + z_offset;
                 if (shared) {
-                    dst = shared_out_base + offset;
+                    dst = (shared_out_base + offset) | uint64_t{shared_atomic_y};
                     is_mte = 1u;
                 } else if (src_rank == self_rank) {
                     dst = self_return_base + offset;
@@ -955,6 +946,7 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void simt_build_mesh_batch_v
 
 struct MteRowOps {
     SendUBPlan ub;
+    bool atomic_bf16 = false;
     __aicore__ MteRowOps(uint32_t hidden, uint32_t ranks) : ub(send_ub_plan(hidden, ranks)) {}
     __aicore__ uint32_t stages_count() const { return ub.stages; }
     __aicore__ __ubuf__ uint8_t* buffer(uint32_t stage) const {
@@ -968,9 +960,24 @@ struct MteRowOps {
             asc_load_l2_cache_mode::NOTALLOC_DROP);
     }
     __aicore__ void write(uint32_t stage, uint64_t destination, uint32_t bytes) {
+        const bool is_atomic = (destination & 1ull) != 0u;
+        const uint64_t real_dst = destination & ~1ull;
+        if (atomic_bf16 != is_atomic) {
+            asc_sync_pipe(PIPE_MTE3);
+            if (is_atomic) asc_set_atomic_add_bfloat();
+            else asc_set_atomic_none();
+            fence<PIPE_S, PIPE_MTE3>(5u);
+            atomic_bf16 = is_atomic;
+        }
         fence<PIPE_MTE2, PIPE_MTE3>(stage);
-        copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(destination), buffer(stage), 1, bytes, bytes,
-            asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+        if (is_atomic) {
+            copy_ub_to_gm(reinterpret_cast<__gm__ bfloat16_t*>(real_dst),
+                reinterpret_cast<__ubuf__ bfloat16_t*>(buffer(stage)),
+                1, bytes >> 1u, bytes, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
+        } else {
+            copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(real_dst), buffer(stage), 1, bytes, bytes,
+                asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+        }
     }
     __aicore__ void signal_reuse(uint32_t stage) {
         deep_gemm::notify<PIPE_MTE3, PIPE_MTE2>(PipeEvent<PIPE_MTE3, PIPE_MTE2>{stage});
@@ -978,6 +985,11 @@ struct MteRowOps {
     __aicore__ void finish() {
         fence<PIPE_MTE2, PIPE_S>(5u);
         fence<PIPE_MTE3, PIPE_S>(5u);
+        if (atomic_bf16) {
+            asc_set_atomic_none();
+            fence<PIPE_S, PIPE_MTE3>(5u);
+            atomic_bf16 = false;
+        }
         asc_sync_data_barrier(DSB_DDR);
     }
 };

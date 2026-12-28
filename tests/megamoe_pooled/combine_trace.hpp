@@ -267,13 +267,12 @@ struct Observer : c::DeviceIO<Out, RMS> {
     __aicore__ void start_reduce() {
         if (!reducing) { mark(first_reduce, p::DeviceMemOps::now_cycle()); reducing = true; }
     }
-    __aicore__ void prefetch(uint32_t stage, uint32_t token, const uint32_t* ids, uint32_t count,
-                             uint8_t mode = c::kSentinelModeFull) {
+    __aicore__ void prefetch(uint32_t stage, uint32_t token, const uint32_t* ids, uint32_t count) {
 #ifdef DEEP_GEMM_COMBINE_D7_TOKEN
         const bool first = !reducing;
 #endif
         start_reduce();
-        Base::prefetch(stage, token, ids, count, mode);
+        Base::prefetch(stage, token, ids, count);
 #ifdef DEEP_GEMM_COMBINE_D7_TOKEN
         if (first) {
             c::fence<PIPE_MTE2, PIPE_S>(4u);
@@ -293,15 +292,13 @@ struct Observer : c::DeviceIO<Out, RMS> {
         reduce_tokens += done;
         return done;
     }
-    __aicore__ uint32_t reduce_sentinel_launch(uint32_t token, const uint32_t* ids, uint32_t count,
-                                               uint8_t mode = c::kSentinelModeFull) {
+    __aicore__ uint32_t reduce_sentinel_launch(uint32_t token, const uint32_t* ids, uint32_t count) {
         start_reduce();
-        return Base::reduce_sentinel_launch(token, ids, count, mode);
+        return Base::reduce_sentinel_launch(token, ids, count);
     }
-    __aicore__ bool reduce_sentinel_commit(uint32_t token, uint32_t out,
-                                           uint8_t mode = c::kSentinelModeFull) {
-        const bool done = Base::reduce_sentinel_commit(token, out, mode);
-        if (mode != c::kSentinelModeRoutedToAcc) reduce_tokens += done;
+    __aicore__ bool reduce_sentinel_commit(uint32_t token, uint32_t out) {
+        const bool done = Base::reduce_sentinel_commit(token, out);
+        reduce_tokens += done;
         return done;
     }
     __aicore__ void private_store(uint64_t index, uint32_t value) {
@@ -537,11 +534,10 @@ struct Observer : c::DeviceIO<Out, RMS> {
         Base::drain_mte(why);
         mte_ticks += now() - start;
     }
-    __aicore__ void prefetch(uint32_t stage, uint32_t token, const uint32_t* ids, uint32_t count,
-                             uint8_t mode = c::kSentinelModeFull) {
+    __aicore__ void prefetch(uint32_t stage, uint32_t token, const uint32_t* ids, uint32_t count) {
         const auto start = now();
         if (!reducing) { mark(first_reduce, start); reducing = true; }
-        Base::prefetch(stage, token, ids, count, mode);
+        Base::prefetch(stage, token, ids, count);
         reduce_ticks += now() - start;
     }
     __aicore__ bool reduce(uint32_t token, const uint32_t* ids, uint32_t count) {
@@ -552,20 +548,18 @@ struct Observer : c::DeviceIO<Out, RMS> {
         if (result) ++reduce_tokens;
         return result;
     }
-    __aicore__ uint32_t reduce_sentinel_launch(uint32_t token, const uint32_t* ids, uint32_t count,
-                                               uint8_t mode = c::kSentinelModeFull) {
+    __aicore__ uint32_t reduce_sentinel_launch(uint32_t token, const uint32_t* ids, uint32_t count) {
         const auto start = now();
         if (!reducing) { mark(first_reduce, start); reducing = true; }
-        const uint32_t out = Base::reduce_sentinel_launch(token, ids, count, mode);
+        const uint32_t out = Base::reduce_sentinel_launch(token, ids, count);
         reduce_ticks += now() - start;
         return out;
     }
-    __aicore__ bool reduce_sentinel_commit(uint32_t token, uint32_t out,
-                                           uint8_t mode = c::kSentinelModeFull) {
+    __aicore__ bool reduce_sentinel_commit(uint32_t token, uint32_t out) {
         const auto start = now();
-        const bool result = Base::reduce_sentinel_commit(token, out, mode);
+        const bool result = Base::reduce_sentinel_commit(token, out);
         reduce_ticks += now() - start;
-        if (result && mode != c::kSentinelModeRoutedToAcc) ++reduce_tokens;
+        if (result) ++reduce_tokens;
         return result;
     }
     __aicore__ void private_store_relaxed(uint64_t index, uint32_t value) {

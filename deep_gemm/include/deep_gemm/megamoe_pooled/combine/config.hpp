@@ -35,38 +35,29 @@ namespace deep_gemm::megamoe_pooled::combine {
 #ifndef DEEP_GEMM_FUSED_COMBINE_BORROW_W
 #define DEEP_GEMM_FUSED_COMBINE_BORROW_W 1
 #endif
-// Stage 17 (6+1 Split Routed+Shared Reduce): pre-reduce the 6 routed rows into
-// a private FP32 accumulator on native R cores during W_end..G_end when
-// num_shared_experts > 0, then add shared_out in Phase 2 (bit-exact).
-#ifndef DEEP_GEMM_COMBINE_SPLIT_SHARED_REDUCE
-#define DEEP_GEMM_COMBINE_SPLIT_SHARED_REDUCE 1
+// Stage 18 (Dual-Path MTE3 BF16 Atomic-Add to output_y, F == 1 only):
+//   - Native R cores zero output_y at W_end (skipping shared_out inactive-bank clear)
+//     and publish output_y_zero_done.
+//   - Send workers MTE3 atomic-add kind==1 shared rows directly into output_y.
+//   - Reduce workers ignore shared_out (identical to --shared 0) and MTE3 atomic-add
+//     their 6-routed BF16 sum directly into output_y (commutative a+b == b+a ->
+//     100% deterministic for F == 1, eliminates shared_out traffic).
+#ifndef DEEP_GEMM_COMBINE_SHARED_ATOMIC_Y
+#define DEEP_GEMM_COMBINE_SHARED_ATOMIC_Y 1
 #endif
-// Optional sentinel SIMT probe L2 cache hint toggle (0 = asc_ldcg NORMAL_FV,
-// 1 = __ldg<L2_CACHE_HINT_NOTALLOC_KEEP, NON_CACHEABLE>,
-// 2 = __ldg<L2_CACHE_HINT_NOTALLOC_CLEAN, NON_CACHEABLE>).
-// Defaults to 1 when 6+1 split reduce is enabled so Phase-1 routed probing
-// during W_end..G_end never pollutes GMM's L2 cache.
-#ifndef DEEP_GEMM_COMBINE_SENTINEL_PROBE_L2_BYPASS
-#if DEEP_GEMM_COMBINE_SPLIT_SHARED_REDUCE
-#define DEEP_GEMM_COMBINE_SENTINEL_PROBE_L2_BYPASS 1
-#else
-#define DEEP_GEMM_COMBINE_SENTINEL_PROBE_L2_BYPASS 0
+// Number of native R cores permitted to stream 6-routed atomic-add reduce BEFORE
+// G_end in shared_atomic_y mode (0 = wait for G_end for zero SharedGMM2 contention,
+// 4/8 = throttled pre-G_end streaming, 16+ = unthrottled).
+#ifndef DEEP_GEMM_COMBINE_SHARED_ATOMIC_PRE_GEND_LIMIT
+#define DEEP_GEMM_COMBINE_SHARED_ATOMIC_PRE_GEND_LIMIT 0u
 #endif
-#endif
-#ifndef DEEP_GEMM_COMBINE_SENTINEL_PRE_ARRIVAL_BACKOFF_CYCLES
-#define DEEP_GEMM_COMBINE_SENTINEL_PRE_ARRIVAL_BACKOFF_CYCLES 10000u
-#endif
-inline constexpr uint8_t kSentinelModeFull = 0u;
-inline constexpr uint8_t kSentinelModeRoutedToAcc = 1u;
-inline constexpr uint8_t kSentinelModeAccPlusShared = 2u;
 inline constexpr uint32_t kSentinelPendingWindow = 64u;
 inline constexpr uint32_t kSentinelBatchLimit = 8u;
 inline constexpr uint32_t kSentinelMetaChunk = 1024u;
 // ~1.0 us quiet poll interval (asc_get_system_cycle is 1.0 GHz on Ascend 950DT;
 // pre-arrival uses ~10 us with anchor-only SIMT probe to keep G_end untouched).
 inline constexpr uint64_t kSentinelQuietBackoffCycles = 1000u;
-inline constexpr uint64_t kSentinelPreArrivalBackoffCycles =
-    DEEP_GEMM_COMBINE_SENTINEL_PRE_ARRIVAL_BACKOFF_CYCLES;
+inline constexpr uint64_t kSentinelPreArrivalBackoffCycles = 10000u;
 inline constexpr uint64_t kSentinelStartupBackoffCycles = 18000u;
 inline constexpr uint32_t kWqeBatch = 64u;
 inline constexpr uint32_t kQueueBytes = kWqeBatch * 64u;
@@ -97,7 +88,7 @@ struct SentinelItem {
     uint32_t ids[6];
     uint16_t count;
     uint8_t probed;
-    uint8_t acc_ready;
+    uint8_t pad;
 };
 static_assert(sizeof(SentinelItem) == 32u);
 static_assert(kPlanCacheOffset % alignof(SentinelItem) == 0u);
@@ -396,20 +387,12 @@ static_assert(sizeof(PeerChannelIndex) == 8u);
 
 struct PrivateLayout {
     uint64_t data_done, notify_done, reduce_done, errors, all_rank_ready, pool_stop, any_error,
-             reduce_done_count, tasks;
-    uint64_t peer_channels, peer_channel_stride;
-    uint64_t routed_acc_epoch, routed_acc, routed_acc_bytes, zero_bytes, bytes;
+             reduce_done_count, output_y_zero_done, tasks;
+    uint64_t peer_channels, peer_channel_stride, bytes;
     __aicore__ uint64_t send_done(uint32_t s, uint32_t i, Groups g) const {
         return uint64_t{s} * g.send + i;
     }
 };
-__aicore__ inline uint64_t routed_acc_row_stride_bytes(uint32_t hidden) {
-    const uint64_t raw = uint64_t{hidden} * sizeof(float);
-    return (raw + kCombineReturnRowAlignBytes - 1u) & ~(uint64_t{kCombineReturnRowAlignBytes} - 1u);
-}
-__aicore__ inline uint64_t routed_acc_row_stride_elems(uint32_t hidden) {
-    return routed_acc_row_stride_bytes(hidden) / sizeof(float);
-}
 __aicore__ inline PrivateLayout private_layout(
     uint32_t slots, uint32_t workers, uint32_t ranks, uint32_t flags = 0u
 ) {
@@ -423,7 +406,8 @@ __aicore__ inline PrivateLayout private_layout(
     p.pool_stop = p.all_rank_ready + 1u;
     p.any_error = p.pool_stop + 1u;
     p.reduce_done_count = p.any_error + 1u;
-    p.tasks = (p.reduce_done_count + 1u) * kSignalStrideBytes;
+    p.output_y_zero_done = p.reduce_done_count + 1u;
+    p.tasks = (p.output_y_zero_done + 1u) * kSignalStrideBytes;
     uint64_t bytes = 0;
     if (!checked_mul_u64(uint64_t{slots} * g.send, sizeof(SlotTask), bytes) ||
         !checked_add_u64(p.tasks, bytes, bytes) ||
@@ -432,48 +416,11 @@ __aicore__ inline PrivateLayout private_layout(
             kRegionAlignBytes, p.peer_channel_stride) ||
         !checked_mul_u64(g.send, p.peer_channel_stride, bytes) ||
         !checked_add_u64(p.peer_channels, bytes, p.bytes)) p.bytes = 0;
-    p.zero_bytes = p.bytes;
-    return p;
-}
-__aicore__ inline PrivateLayout private_layout(
-    const ShapeConfig& s, uint32_t workers, uint32_t flags = 0u
-) {
-    PrivateLayout p = private_layout(s.num_block_slots, workers, s.num_ranks, flags);
-    if (!p.bytes) return p;
-    if (DEEP_GEMM_COMBINE_SPLIT_SHARED_REDUCE &&
-        s.num_shared_experts != 0u && s.num_ranks > 1u && workers > 1u &&
-        s.num_max_tokens_per_rank > 0u && s.hidden > 0u) {
-        uint64_t epoch_end = 0u, total = 0u;
-        const uint64_t epoch_bytes = uint64_t{s.num_max_tokens_per_rank} * sizeof(uint32_t);
-        const uint64_t row_stride = routed_acc_row_stride_bytes(s.hidden);
-        // Bound s.hidden <= 2^26 so uint32 * row_stride <= 2^60 cannot overflow uint64
-        // and LLVM CCE never lowers checked_mul_u64 to __multi3 on dav-3510.
-        const bool stride_ok = (s.hidden <= (1u << 26));
-        const uint64_t acc_bytes = stride_ok
-            ? (uint64_t{s.num_max_tokens_per_rank} * row_stride)
-            : 0u;
-        if (!stride_ok ||
-            !checked_align_up_u64(p.bytes, kCombineReturnRowAlignBytes, p.routed_acc_epoch) ||
-            !checked_add_u64(p.routed_acc_epoch, epoch_bytes, epoch_end) ||
-            !checked_align_up_u64(epoch_end, kCombineReturnRowAlignBytes, p.routed_acc) ||
-            !checked_add_u64(p.routed_acc, acc_bytes, total)) {
-            p.bytes = 0u;
-            p.zero_bytes = 0u;
-            p.routed_acc_epoch = 0u;
-            p.routed_acc = 0u;
-            p.routed_acc_bytes = 0u;
-            return p;
-        }
-        p.routed_acc_bytes = acc_bytes;
-        p.zero_bytes = p.routed_acc;
-        p.bytes = total;
-    }
     return p;
 }
 
 struct UBPlan {
     uint32_t q, input[2], output[2], weight, square, used;
-    uint32_t acc_out[2];
     bool ok;
 };
 
@@ -517,7 +464,7 @@ struct alignas(64) SimtBatchHeader {
     uint32_t kind[kRowBatchBlocks];
     uint32_t ub_offset[kRowBatchBlocks];
     uint32_t row_prefix[kRowBatchBlocks + 1u];
-    uint32_t bad_flag, urma_count, mte_count, reserved;
+    uint32_t bad_flag, urma_count, mte_count, shared_atomic_y;
     uint32_t block_urma_end[kRowBatchBlocks];
     uint32_t mesh_peer, mesh_start_head, mesh_count, mesh_overflow;
     uint32_t full_valid[kRowBatchBlocks];
@@ -632,14 +579,6 @@ __aicore__ inline UBPlan ub_plan(const ShapeConfig& s, bool fp32, bool rms,
     p.square = p.weight + static_cast<uint32_t>(rms ? h * d : 0u);
     p.used = p.square + (rms ? 256u : 0u);
     p.ok = p.used <= UBSizeBytes;
-    if (p.ok && !fp32 && !rms && s.num_shared_experts != 0u && q == h && k >= 3u) {
-        const uint64_t acc_row = h * sizeof(float);
-        const uint64_t acc0 = (uint64_t{p.used} + 255u) & ~255ull;
-        if (acc0 + 2u * acc_row <= UBSizeBytes) {
-            p.acc_out[0] = static_cast<uint32_t>(acc0);
-            p.acc_out[1] = static_cast<uint32_t>(acc0 + acc_row);
-        }
-    }
     return p;
 }
 
@@ -651,11 +590,24 @@ __aicore__ inline bool sentinel_reduce_eligible(const RunConfig& run, uint32_t w
         ub_plan(run.shape, false, false).q == run.shape.hidden;
 }
 
+__aicore__ inline bool shared_atomic_y_eligible(const RunConfig& run, uint32_t workers) {
+    return DEEP_GEMM_COMBINE_SHARED_ATOMIC_Y &&
+        sentinel_reduce_eligible(run, workers) &&
+        run.shape.num_shared_experts == 1u;
+}
+
+__aicore__ inline uint32_t sentinel_reset_workers(const RunConfig& run, uint32_t workers) {
+    const auto g = groups(workers, run.flags);
+    return (is_fused_dc32(run) && workers > kFusedDispatchCombinePoolSize)
+        ? (kFusedDispatchCombinePoolSize - g.send)
+        : g.reduce;
+}
+
 __aicore__ inline PoolPrivateSizes private_sizes(
     const ShapeConfig& s, uint32_t workers, uint32_t flags = 0u
 ) {
     PoolPrivateSizes p{};
-    p.c_private_progress_bytes = private_layout(s, workers, flags).bytes;
+    p.c_private_progress_bytes = private_layout(s.num_block_slots, workers, s.num_ranks, flags).bytes;
     p.c_return_ctrl_bytes = uint64_t{s.num_ranks} * kSignalStrideBytes;
     // Immutable registered epoch words for Ready and PeerAbort, not Z staging.
     p.c_send_staging_bytes = uint64_t{groups(workers, flags).send} * kSignalStrideBytes;
@@ -746,9 +698,8 @@ inline void initialize_host_workspace(const RunConfig& run, void* host_workspace
         run.regions.c_send_staging.bytes < p.c_send_staging_bytes)
         throw std::invalid_argument("Combine private workspace capacity");
     const auto host_base = reinterpret_cast<uintptr_t>(host_workspace);
-    const auto layout = private_layout(run.shape, n, run.flags);
     std::memset(region_ptr<uint8_t>(host_base, run.regions.c_private_progress), 0,
-                static_cast<size_t>(layout.zero_bytes));
+                static_cast<size_t>(p.c_private_progress_bytes));
     std::memset(region_ptr<uint8_t>(host_base, run.regions.c_return_ctrl), 0,
                 static_cast<size_t>(p.c_return_ctrl_bytes));
     std::memset(region_ptr<uint8_t>(host_base, run.regions.c_send_staging), 0,

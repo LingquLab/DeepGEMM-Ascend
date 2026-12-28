@@ -353,7 +353,9 @@ struct Runtime {
     void flush_cold_l2() {
         if (opt.cold_l2 == 0u) return;
         struct { void* buf; uint64_t bytes; } ka{d_flush, kColdFlushBytes};
-        acl_check(aclrtLaunchKernel(k_flush, 32u, &ka, sizeof(ka), stream), "launch nic_flush_l2_kernel");
+        acl_check(aclrtLaunchKernelWithHostArgs(k_flush, 32u, stream, nullptr,
+                                                &ka, sizeof(ka), nullptr, 0),
+                  "launch nic_flush_l2_kernel");
         acl_check(aclrtSynchronizeStream(stream), "sync flush_cold_l2");
     }
 
@@ -456,7 +458,9 @@ RankTrialMetric run_one_trial(Runtime& rt, const BenchCase& bc, uint64_t trial_s
     rt.barrier(0x50000000ull + trial_seq);
 
     struct { void* args_ptr; } lp{rt.d_args};
-    acl_check(aclrtLaunchKernel(rt.k_bench, 32u, &lp, sizeof(lp), rt.stream), "launch nic_hbm_bench_kernel");
+    acl_check(aclrtLaunchKernelWithHostArgs(rt.k_bench, 32u, rt.stream, nullptr,
+                                            &lp, sizeof(lp), nullptr, 0),
+              "launch nic_hbm_bench_kernel");
     acl_check(aclrtSynchronizeStream(rt.stream), "sync nic_hbm_bench_kernel");
 
     std::vector<NicWorkerOut> h_out(kOutSlotCount);
@@ -560,6 +564,19 @@ void verify_data_integrity(Runtime& rt, uint64_t& trial_seq) {
     const auto all_bad = rt.gather(bad);
     uint64_t total_bad = 0ull;
     for (auto b : all_bad) total_bad += b;
+    if (total_bad != 0ull && rt.opt.rank() == 0u) {
+        std::fprintf(stderr,
+                     "[VERIFY-DIAG rank=0 partner=%u] tx_pat=0x%02x exp_pat=0x%02x "
+                     "h_rx[0]=0x%02x h_rx[64K]=0x%02x h_rx[256K]=0x%02x h_rx[512K]=0x%02x h_rx[end]=0x%02x "
+                     "local_bad=%llu total_bad=%llu nic_us=%.2f bw=%.2f\n",
+                     rt.partner_rank, static_cast<unsigned>(tx_pat), static_cast<unsigned>(exp_pat),
+                     static_cast<unsigned>(h_rx[0]), static_cast<unsigned>(h_rx[65536]),
+                     static_cast<unsigned>(h_rx[262144]), static_cast<unsigned>(h_rx[524288]),
+                     static_cast<unsigned>(h_rx[kVerifyBytes - 1]),
+                     static_cast<unsigned long long>(bad), static_cast<unsigned long long>(total_bad),
+                     m.nic_us, m.nic_bw_gbps);
+        std::fflush(stderr);
+    }
     require(total_bad == 0ull, "URMA data verification FAILED: bad bytes=" + std::to_string(total_bad));
     if (rt.opt.rank() == 0u) {
         std::printf("[VERIFY] 1 MiB Bidir URMA payload byte-for-byte PASS across %u ranks (nic_us=%.2f us, bw=%.2f GB/s)\n",

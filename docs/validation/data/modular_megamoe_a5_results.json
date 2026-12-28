@@ -197,5 +197,104 @@
       "g19_16w_pwf_hybrid_xnode": 418.86,
       "g26_16w_20d8s20c_hybrid_d_urma_c": 422.33
     }
+  },
+  "ep64_8x8p": {
+    "hardware": {
+      "soc": "Ascend A5 (dav-3510, 96 GiB HBM)",
+      "cann": "CANN 9.2.2",
+      "topology": "8x8P (64P within one Super Pod, 2 chassis, TileXR 32-QP UDMA + FullMesh/CLOS/MTE)",
+      "shape_target": { "E": 384, "L": 6, "P": 6, "F": 1, "H": 5120, "I": 2304, "BS": 1024, "dtype": "MXFP8->BF16" },
+      "verify_checked_elems_per_epoch": 335544320,
+      "verify_max_rel": 0.003891
+    },
+    "compile_and_footprint": {
+      "monolithic_full5_o": { "text_bytes": 761660, "data_bytes": 429576, "total_bytes": 1191236, "build_wall_s": 109.92 },
+      "monolithic_profiled_o": { "text_bytes": 1169980, "data_bytes": 429576, "total_bytes": 1599556 },
+      "modular_16_wave1_parallel": { "build_wall_s": 34.35, "text_bytes_fused": 754268, "text_bytes_aic0": 692572, "text_bytes_5pool": 743260, "data_bytes": 213768 },
+      "modular_11_wave2_parallel": { "build_wall_s": 34.32 },
+      "modular_6_wave3_parallel": { "build_wall_s": 34.21 }
+    },
+    "baselines_BS1024": {
+      "mono_5pool_opt737": { "slowest_mean_us": 816.64, "slowest_p50_us": 816.43, "slowest_p95_us": 817.73, "all_ranks_mean_us": 805.25, "ws_mib": 1645.3 },
+      "mono_fused32_opt737": { "slowest_mean_us": 799.62, "slowest_p50_us": 800.53, "slowest_p95_us": 802.43, "all_ranks_mean_us": 787.58, "ws_mib": 935.3 }
+    },
+    "profile_96core_comparison_BS1024": {
+      "mono_5pool_opt737": {
+        "cluster_mean_us": 816.37, "slowest_rank_us": 828.63, "fastest_rank_us": 804.45, "skew_us": 24.19,
+        "d_end_us": 327.8, "w_end_us": 447.5, "w_util_pct": 28.7,
+        "g_end_us": 748.2, "g_busy_us": 679.7, "g_util_pct": 90.9, "g_act_wait_us": 2.1,
+        "s_end_us": 746.3, "s_act_us": 172.2, "s_util_pct": 23.1,
+        "c_end_us": 816.4, "c_data_done_us": 790.8, "c_red_dur_us": 74.2
+      },
+      "mono_fused32_16w16s_legacy_mesh": {
+        "cluster_mean_us": 789.80, "slowest_rank_us": 803.00, "fastest_rank_us": 778.92, "skew_us": 24.08,
+        "d_end_us": 173.6, "w_end_us": 390.1, "w_util_pct": 35.0,
+        "g_end_us": 722.0, "g_busy_us": 673.2, "g_util_pct": 93.2, "g_act_wait_us": 1.6,
+        "s_end_us": 720.0, "s_act_us": 174.9, "s_util_pct": 24.3,
+        "c_end_us": 789.8, "c_data_done_us": 754.9, "c_red_dur_us": 65.0
+      },
+      "champ_fused32_8w24s_dualdie_clos": {
+        "cluster_mean_us": 771.04, "slowest_rank_us": 779.60, "fastest_rank_us": 762.45, "skew_us": 17.15,
+        "d_end_us": 170.7, "w_end_us": 541.1, "w_util_pct": 41.3,
+        "g_end_us": 703.8, "g_busy_us": 657.4, "g_util_pct": 93.4, "g_act_wait_us": 0.4,
+        "s_end_us": 701.9, "s_act_us": 113.3, "s_util_pct": 16.2,
+        "c_end_us": 771.0, "c_data_done_us": 736.7, "c_red_dur_us": 68.2
+      }
+    },
+    "results_BS1024": {
+      "ep64_f01_compat_16w16s_paced_mesh": { "slowest_mean_us": 792.23, "all_ranks_mean_us": 781.25 },
+      "ep64_f02_16w16s_fullw_mesh": { "slowest_mean_us": 802.65, "all_ranks_mean_us": 788.46 },
+      "ep64_f03_16w16s_dualdie_paced_mesh": { "slowest_mean_us": 785.39, "all_ranks_mean_us": 774.71 },
+      "ep64_f04_20w12s_dualdie_paced_mesh": { "slowest_mean_us": 788.07, "all_ranks_mean_us": 777.83 },
+      "ep64_f05_24w8s_dualdie_fullw_mesh": { "slowest_mean_us": 805.91, "all_ranks_mean_us": 790.78 },
+      "ep64_f06_12w20s_dualdie_paced_mesh": { "slowest_mean_us": 780.66, "all_ranks_mean_us": 770.00 },
+      "ep64_f07_16w16s_paced_w_after_wend": { "slowest_mean_us": 793.93, "all_ranks_mean_us": 779.13 },
+      "ep64_f08_16w16s_paced_no_wborrow": { "slowest_mean_us": 795.84, "all_ranks_mean_us": 786.52 },
+      "ep64_f09_16w16s_paced_clos_combine": { "slowest_mean_us": 791.28, "all_ranks_mean_us": 777.90 },
+      "ep64_f10_16w16s_paced_mte_combine": { "slowest_mean_us": 791.19, "all_ranks_mean_us": 779.43 },
+      "ep64_f11_16w16s_paced_sixport_rankcq": { "slowest_mean_us": 798.92, "all_ranks_mean_us": 784.02 },
+      "ep64_f12_16w16s_paced_infirst_l2evict": { "slowest_mean_us": 815.26, "all_ranks_mean_us": 798.31 },
+      "ep64_f13_16w16s_w1first_mesh": { "slowest_mean_us": 797.88, "all_ranks_mean_us": 788.09 },
+      "ep64_f14_16w16s_internal_aic0_wm4": { "slowest_mean_us": 1126.41, "all_ranks_mean_us": 1074.94 },
+      "ep64_p01_5pool_16w16d16s16c_paced_hybrid": { "slowest_p50_us": 811.80, "note": "1 transient spike in 4 measured rounds" },
+      "ep64_p02_5pool_16w20d8s20c_paced_asym_urma": { "slowest_mean_us": 812.29, "all_ranks_mean_us": 798.91 },
+      "ep64_w2_01_12w20s_dualdie_clos": { "slowest_mean_us": 777.29, "all_ranks_mean_us": 769.42 },
+      "ep64_w2_02_12w20s_dualdie_mte": { "slowest_mean_us": 777.77, "all_ranks_mean_us": 769.66 },
+      "ep64_w2_03_8w24s_dualdie_mesh": { "slowest_mean_us": 773.29, "all_ranks_mean_us": 764.74 },
+      "ep64_w2_04_8w24s_dualdie_clos": { "slowest_mean_us": 772.96, "all_ranks_mean_us": 763.98 },
+      "ep64_w2_05_6w26s_dualdie_clos": { "slowest_mean_us": 955.29, "all_ranks_mean_us": 945.66 },
+      "ep64_w2_06_8w24s_dualdie_fullw_clos": { "slowest_mean_us": 783.70, "all_ranks_mean_us": 773.25 },
+      "ep64_w2_07_12w20s_dualdie_mesh_s2c_64r": { "slowest_mean_us": 788.64, "all_ranks_mean_us": 777.81 },
+      "ep64_w2_08_12w20s_dualdie_clos_s2c_64r": { "slowest_mean_us": 787.25, "all_ranks_mean_us": 777.71 },
+      "ep64_w2_09_8w24s_dualdie_clos_s2c_64r": { "slowest_mean_us": 779.71, "all_ranks_mean_us": 770.68 },
+      "ep64_w2_10_8w24s_dualdie_mte_s2c_64r": { "slowest_mean_us": 782.34, "all_ranks_mean_us": 771.11 },
+      "ep64_w2_11_12w20s_interleaved_clos_s2c": { "slowest_mean_us": 786.33, "all_ranks_mean_us": 777.77 },
+      "ep64_w3_01_8w24s_dualdie_mte": { "slowest_mean_us": 774.60, "all_ranks_mean_us": 764.20 },
+      "ep64_w3_02_8w24s_interleaved_clos": { "status": "unstable_outlier", "note": "interleaved placement caused 2.9s outlier at 8W+24S" },
+      "ep64_w3_03_10w22s_dualdie_clos": { "slowest_mean_us": 774.11, "all_ranks_mean_us": 764.60 },
+      "ep64_w3_04_8w24s_dualdie_halfpace_clos": { "slowest_mean_us": 773.96, "all_ranks_mean_us": 765.65 },
+      "ep64_w3_05_6w26s_dualdie_halfpace_clos": { "slowest_mean_us": 775.11, "all_ranks_mean_us": 764.23 },
+      "ep64_w3_06_8w24s_dualdie_clos_nowborrow": { "slowest_mean_us": 775.22, "all_ranks_mean_us": 767.01 }
+    },
+    "multi_bs_generalization": {
+      "BS256": {
+        "mono_fused32": 409.30,
+        "ep64_f05_24w8s_dualdie_fullw_mesh": 367.59,
+        "ep64_f04_20w12s_dualdie_paced_mesh": 378.91,
+        "ep64_w2_04_8w24s_dualdie_clos": 561.74
+      },
+      "BS512": {
+        "mono_fused32": 480.48,
+        "ep64_f05_24w8s_dualdie_fullw_mesh": 479.82,
+        "ep64_f04_20w12s_dualdie_paced_mesh": 466.76,
+        "ep64_w2_04_8w24s_dualdie_clos": 610.43
+      },
+      "BS1024": {
+        "mono_fused32": 799.62,
+        "ep64_f05_24w8s_dualdie_fullw_mesh": 805.91,
+        "ep64_f04_20w12s_dualdie_paced_mesh": 788.07,
+        "ep64_w2_04_8w24s_dualdie_clos": 772.96
+      }
+    }
   }
 }

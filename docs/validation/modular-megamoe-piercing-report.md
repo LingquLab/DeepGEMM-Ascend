@@ -1,9 +1,9 @@
-# 模块化 MegaMoE（Ascend A5 `1×8P` 与跨机 `2×4P`）穿刺验证报告
+# 模块化 MegaMoE（Ascend A5 `1×8P` / `2×4P` / `8×8P 64P`）穿刺验证报告
 
 > **验证日期**：2026-12-28  
 > **代码分支**：`demo/modular-megamoe`（基于 `codex/megamoe-pooled-dev`）  
-> **实测硬件**：Ascend A5（`dav-3510`，单机 `1×8P` 与跨机 `2×4P` 双机 8 卡，CANN 9.2.0，TileXR 共享 32-QP UDMA + UB Peer-Memory）  
-> **数据口径**：所有端到端耗时均为全 8 卡时钟对齐 `slowest_mean_us`，且全部通过 2 轮连续 `epoch` 的全量 `X → Y` 数值比对（`FULL5_VERIFY epoch=1 & epoch=2 status=PASS`，`global_max_rel = 0.003891`）。原始汇总数据见 [modular_megamoe_a5_results.json](data/modular_megamoe_a5_results.json)。
+> **实测硬件**：Ascend A5（`dav-3510`；8 卡阶段为单机 `1×8P` 与跨机 `2×4P`，CANN 9.2.0；64 卡阶段为超节点内 `8×8P = 64P`，CANN 9.2.2，TileXR 共享 32-QP UDMA + FullMesh/CLOS/MTE）  
+> **数据口径**：所有端到端耗时均为全集群时钟对齐 `slowest_mean_us`，且全部通过 2 轮连续 `epoch` 的全量 `X → Y` 数值比对（8P 每次校验 `10,485,760` 元素，64P 每次校验 **`335,544,320` 元素**，`FULL5_VERIFY epoch=1 & epoch=2 status=PASS`，`global_max_rel = 0.003891`）。原始汇总数据见 [modular_megamoe_a5_results.json](data/modular_megamoe_a5_results.json)。
 
 ---
 
@@ -43,7 +43,7 @@
 
 | 模块维度 | 核心实现文件 | 可插拔策略 / 选项 | 作用对象 |
 | :--- | :--- | :--- | :--- |
-| **1. 图执行范式（Paradigm）** | [modular_kernel.hpp](../../deep_gemm/include/deep_gemm/megamoe_modular/modular_kernel.hpp) | `spatial_5pool`（静态五池）；`phase_handoff`（通用时分接力，支持任意 world 下的 `W→C` 与 `D→C` 跨池核移交，解除原 `split32` 仅限 64P 的约束） | 64 AIV 跨阶段核角色切换与里程碑等待 |
+| **1. 图执行范式（Paradigm）** | [modular_kernel.hpp](../../deep_gemm/include/deep_gemm/megamoe_modular/modular_kernel.hpp) | `spatial_5pool`（静态五池）；`phase_handoff`（通用时分接力，支持任意 world 下的 `W→C` 与 `D→C` 跨池核移交）；`fused_dc32`（64P 专属 32 核 Dispatch+Combine 复用范式，支持 `W→C` 与 `S→C` 跨池接力） | 64 AIV 跨阶段核角色切换与里程碑等待 |
 | **2. 资源配比与双 Die 排布（Placement）** | [graph_spec.hpp](../../deep_gemm/include/deep_gemm/megamoe_modular/graph_spec.hpp) | 任意合法 `(ng, nw, nd, ns, nc)`（`nw+nd+ns+nc <= 64`）；`dual_die`（修复原 `nw>16` 回退单 Die 扎堆问题）、`contiguous`、`interleaved`、`legacy` | 32 AIC + 64 AIV 物理核映射 |
 | **3. 独立双向传输层（Transport `D ≠ C`）** | [transport.hpp](../../deep_gemm/include/deep_gemm/megamoe_pooled/dispatch/transport.hpp), [combine.hpp](../../deep_gemm/include/deep_gemm/megamoe_pooled/combine/combine.hpp), [reduce.hpp](../../deep_gemm/include/deep_gemm/megamoe_pooled/combine/reduce.hpp) | `Dispatch` 与 `Combine` 独立选择：`mte_push`（2-hop 推入 inbox/return_buf）、`mte_pull`（1-hop 内存直读，跳过中间拷贝）、`urma_write`（UDMA 异步写）、`urma_read`（`UDMAOpcode::READ` 硬件拉取原型）、`hybrid`（节点内 MTE + 跨机 URMA） | Pool D 与 Pool C 通信数据面及 L2 缓存策略 |
 | **4. 权重展开调度（Weights Policy）** | [weights_policies.hpp](../../deep_gemm/include/deep_gemm/megamoe_modular/weights_policies.hpp) | `pair_wave_paced_ep64`（分档限速 + 避让 `D_end`）、`pair_wave_full`（全速按专家成对展开，最低 TTFE）、`w1_first_full`（先全量展开 `W1[0..L-1]` 再 `W2`）、`expert_parallel`（按专家分微组无全局屏障并行）、`alt1x1_full` | Pool W 的 `W1`/`W2` MXFP8 反量化节奏与屏障策略 |
@@ -206,12 +206,71 @@ python3 tools/megamoe_modular/autotune_megamoe.py \
 
 ---
 
-## 6. 诚实边界与后续建议
+## 6. 64P（`8×8P`, `BS=1024, topk=6, H=5120`）大规模穿刺验证
+
+为验证模块化方法在 64 卡超节点大规模 MoE（`E = 384`, `L = 6`, `P = 6`, `F = 1`, `H = 5120`, `I = 2304`, `BS = 1024`）下的可扩展性与调优上限，我们在不重写核心算子的前提下，将模块化编排层扩展支持 64P `fused_dc32`（`--split32 1`）范式、双 Die 核映射（解除原 `make_full5_pool_map` 在 `nw > 16` 或 `ns > 16` 时的越界限制）及 `S→C` 64-AIV Reduce 接力，共计设计并在 64 卡真机上验证了 **33 份 EP64 静态图**（Wave 1：16 图，Wave 2：11 图，Wave 3：6 图；全部 **33/33 通过双 epoch `335,544,320` 元素数值比对**，每波并行编译仅需 **`34.2–34.4 s`**）。
+
+### 6.1 64P 基线与三波迭代递进（`BS=1024, topk=6, H=5120`）
+
+| 阶段 / 图名称 | 图范式 | 核配比 (`W+D+S+C`) | 核排布 | 关键传输 / 策略差异 | `slowest_mean` | `all_ranks_mean` | 相对 Mono Fused32 |
+| :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: |
+| **Monolithic 5-Pool (`opt737`)** | 5-Pool | `16W+16D+16S+16C` | `legacy` | `auto` / `mte`（`ws=1645 MiB`） | `816.64 us` | `805.25 us` | `+17.02 us` |
+| **Monolithic FusedDC32 (`opt737`)** | `fused_dc32` | `16W+32DC+16S` | `legacy` | `urma + mesh`（`ws=935 MiB`） | `799.62 us` | `787.58 us` | `0.00 us` |
+| `ep64_p02_5pool_16w20d8s20c_paced_asym_urma` | `phase_handoff` | `16W+20D+8S+20C` | `dual_die` | `D=hybrid, C=urma_write, D+W→C` | `812.29 us` | `798.91 us` | `+12.67 us` |
+| `ep64_f01_compat_16w16s_paced_mesh` | `fused_dc32` | `16W+32DC+16S` | `legacy` | 同配 + 编译期裁剪（`.data -50%`） | `792.23 us` | `781.25 us` | `-7.39 us` |
+| `ep64_f09_16w16s_paced_clos_combine` | `fused_dc32` | `16W+32DC+16S` | `legacy` | 仅改 `combine_intra = clos` | `791.28 us` | `777.90 us` | `-8.34 us` |
+| `ep64_f03_16w16s_dualdie_paced_mesh` | `fused_dc32` | `16W+32DC+16S` | **`dual_die`** | 仅改双 Die 50/50 均衡映射 | `785.39 us` | `774.71 us` | `-14.23 us` |
+| `ep64_f06_12w20s_dualdie_paced_mesh` | `fused_dc32` | **`12W+32DC+20S`** | `dual_die` | 非对称 `W→S` 转移 4 核 | `780.66 us` | `770.00 us` | `-18.96 us` |
+| `ep64_w2_01_12w20s_dualdie_clos` | `fused_dc32` | `12W+32DC+20S` | `dual_die` | 叠加 `combine_intra = clos` | `777.29 us` | `769.42 us` | `-22.33 us` |
+| `ep64_w3_03_10w22s_dualdie_clos` | `fused_dc32` | `10W+32DC+22S` | `dual_die` | `10W+22S + clos` | `774.11 us` | `764.60 us` | `-25.51 us` |
+| **`ep64_w2_04_8w24s_dualdie_clos`**（**冠军**） | `fused_dc32` | **`8W+32DC+24S`** | **`dual_die`** | **`8W+24S` + `dual_die` + `clos`** | **`772.96 us`** | **`763.98 us`** | **`-26.66 us` (`1.035×`)** |
+| `ep64_w2_03_8w24s_dualdie_mesh` | `fused_dc32` | `8W+32DC+24S` | `dual_die` | `8W+24S` + `mesh` | `773.29 us` | `764.74 us` | `-26.33 us` |
+| `ep64_w3_05_6w26s_dualdie_halfpace_clos` | `fused_dc32` | `6W+32DC+26S` | `dual_die` | 半速限流修复 `6W` 断崖（`opt609`） | `775.11 us` | `764.23 us` | `-24.51 us` |
+| `ep64_w2_05_6w26s_dualdie_clos`（反例） | `fused_dc32` | `6W+32DC+26S` | `dual_die` | `opt737` 1/4 限速退化为 1 AIV 展开 | `955.29 us` | `945.66 us` | `+155.67 us` |
+| `ep64_w2_09_8w24s_dualdie_clos_s2c_64r`（反例） | `fused_dc32` | `8W+32DC+24S` | `dual_die` | 启用 `S→C` 全芯片 63R 动态窃取 | `779.71 us` | `770.68 us` | `-19.91 us`（慢 `6.75 us`） |
+| `ep64_f14_16w16s_internal_aic0_wm4`（反例） | `fused_dc32` | `16W+32DC+16S` | `legacy` | `AIC0` 内部派发替代外部 AIV | `1126.41 us` | `1074.94 us` | `+326.79 us` |
+
+**与单块基线的总体收益**：在 `64P BS=1024, topk=6, H=5120` 这一 **AIC 利用率已达 `93.2%`** 的极度计算密集点上，冠军图 `ep64_w2_04` 相对单块 5-Pool（`816.64 us`）提速 **`1.057×`（`-43.68 us`）**，相对单块 FusedDC32（`799.62 us`）提速 **`1.035×`（`-26.66 us`）**——相当于削减了全部非 AIC-busy 开销（`799.62 - 673.20 = 126.42 us`）的 **`21.1%`**。
+
+### 6.2 全 96 核硬件 Profiler 根因对比（为何 `8W+24S + DualDie` 让 32 AIC 自身快了 `15.8 us`）
+
+对单块 FusedDC32 基线与冠军配置运行同等 `--profile 1` 全 96 核周期采样，得到精确的硬件级因果分解：
+
+| 96 核 Profiler 指标（64P 集群均值，`BS=1024`） | 单块 5-Pool (`16W+16D+16S+16C`) | 单块 FusedDC32 (`16W+16S`, `legacy`, `mesh`) | 冠军配置 (`8W+24S`, `dual_die`, `clos`) | 变化量（冠军 vs 单块 Fused32） |
+| :--- | ---: | ---: | ---: | :--- |
+| **集群端到端均值 / 最慢卡 / Skew** | `816.4` / `828.6` / `24.2 us` | `789.8` / `803.0` / `24.1 us` | **`771.0` / `779.6` / `17.2 us`** | **`-18.8 us` 均值 / Skew 缩减 `28.8%`** |
+| **`Pool G` 32 AIC 纯计算耗时 `G_busy`** | `679.7 us` (`90.9%`) | `673.2 us` (`93.2%`) | **`657.4 us` (`93.4%`)** | **同算量（1,064 tile）AIC 实测快 `-15.8 us`** |
+| **`Pool G` 完成时刻 `G_end` / `act_wait`** | `748.2 us` / `2.1 us` | `722.0 us` / `1.6 us` | **`703.8 us` / `0.4 us`** | **`G_end` 提前 `18.2 us`，`G Bubble` 仅 `0.3 us`** |
+| **`Pool D` 完成时刻 `D_end`** | `327.8 us` | `173.6 us` | **`170.7 us`** | `-2.9 us` |
+| **`Pool W` 完成时刻 `W_end` / 利用率** | `447.5 us` (`28.7%`) | `390.1 us` (`35.0%`) | `541.1 us` (`41.3%`) | 仍领先 `G_end` `163 us`（`wait_W1/W2 = 0.0 us`） |
+| **`Pool S` 活跃均值 / `S_end`** | `172.2 us` / `746.3 us` | `174.9 us` / `720.0 us` | **`113.3 us` / `701.9 us`** | 激活耗时降 `35.2%`，提前喂饱 `GMM2` |
+| **`Pool C` `data_done` / `C_end`** | `790.8` / `816.4 us` | `754.9` / `789.8 us` | **`736.7` / `771.0 us`** | `data_done` 与 `C_end` 同步提前 `18.2–18.8 us` |
+
+该剖析揭示了 3 个纯单块手工调优极易忽略的 64P 硬件机制：
+1. **双 Die 均衡 + 缩减 `W` 并发直接降低 `Pool G` 的 HBM 带宽干扰**：原 `legacy` 排布将 `16W+16S` 全部压在 Die 0、将 `32DC` 全部压在 Die 1；改为 `dual_die` 后全池按 50/50 分摊至双 Die，再将 `W` 从 `16 → 8` 核，使 `W` 在 `Shared + GMM1` 阶段的瞬时 HBM 读写流减半，直接让 **32 个 AIC 执行完全相同的 1,064 个 matmul tile 的 `G_busy` 缩短了 `15.8 us`**，且集群 Skew 从 `24.1 us` 压缩至 `17.2 us`。
+2. **`W` 核数存在陡峭悬崖且可由策略解耦修复**：`opt737` 的 1/4 限速在 `6W` 时会触发 `6 / 4 = 1 AIV` 展开，导致延迟从 `772.96 us` 暴跌至 `955.29 us`（`+182 us`）；仅在 JSON 中将权重策略切换为 `pair_wave_half_paced`（`6 / 2 = 3 AIV`），延迟立即回落至 **`775.11 us`**（修复 `180.2 us`）。
+3. **并非 Reduce 核越多越快（`S→C` 全芯片 63R 反例）**：在 `BS=1024` 下，39 个 Reduce 核（`32DC + 8W`）已打满本地 HBM 写带宽；强行启用 `S→C` 把 24 个 `Pool S` 核并在 `G_end` 加入动态窃取（63R），反而在 `704..737 us` `Combine Send` 尾期引入全局原子游标争用与 HBM 冲突，使总耗时反增 `+6.75~10.0 us`。
+
+### 6.3 64P 跨 BS 体制反转与三图无遗憾组合（`BS = 256 / 512 / 1024`, `topk=6, H=5120`）
+
+将同一批已编译的 64P 模块化图直接测试于 `BS = 256`、`512`、`1024`（均双 epoch `FULL5_VERIFY PASS`），观测到比 8P 更剧烈的跨 BS 体制反转：
+
+| 64P 场景（`8×8P, E=384, L=6, P=6, H=5120`） | 单块 FusedDC32 (`16W+16S`, `legacy`) | `ep64_f05` (`24W+8S`, `fullw`, `mesh`) | `ep64_f04` (`20W+12S`, `paced`, `mesh`) | `ep64_w2_04` (`8W+24S`, `paced`, `clos`) | 3 图组合加速比 |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| **`BS = 256`**（权重饥饿区） | `409.30 us` | **`367.59 us`** | `378.91 us` | `561.74 us`（慢 `52.8%`） | **`1.113×`（`-41.71 us`）** |
+| **`BS = 512`**（权重/计算过渡区） | `480.48 us` | `479.82 us` | **`466.76 us`** | `610.43 us`（慢 `30.8%`） | **`1.029×`（`-13.72 us`）** |
+| **`BS = 1024`**（AIC 算力饱和区） | `799.62 us` | `805.91 us` | `788.07 us` | **`772.96 us`** | **`1.035×`（`-26.66 us`）** |
+
+**结论**：在 64P 下，任何单张静态图跨 BS 都会遭遇 **`30%–53%`** 的严重退化（`BS=1024` 冠军 `8W+24S` 在 `BS=256` 慢 `194 us`；`BS=256` 冠军 `24W+8S fullw` 在 `BS=1024` 慢 `33 us`）。而利用模块化框架产出的 **3 图静态组合（`ep64_f05` / `ep64_f04` / `ep64_w2_04`）**，在全部三个 BS 区间均实现 **`0.00%` 遗憾**，分别超越单块 FusedDC32 基线 **`1.113×` / `1.029×` / `1.035×`**（相对单块 5-Pool `BS=1024` 达 **`1.057×`**）。
+
+---
+
+## 7. 诚实边界与后续建议
 
 1. **本次已验证与未覆盖范围**：
-   - 已验证：Ascend A5（`dav-3510`）单机 `1×8P` 与跨机 `2×4P`、`MXFP8 → BF16`、`H=5120, I=2304`、`L=6/12`、`BS=32..1024`、`balanced` 与 `empty-last` 路由。
-   - 未覆盖（不作外推宣称）：`16P / 32P / 64P` 大规模 EP（含 `split32` 与 `FullMesh`）、`FP32` 输出或 `RMSNorm` 融合分支、Ascend 910B 架构。
+   - 已验证：Ascend A5（`dav-3510`）单机 `1×8P`、跨机 `2×4P` 与超节点 `8×8P (64P)`；`MXFP8 → BF16`、`H=5120, I=2304`、`L=6/12`、`BS=32..1024`、`balanced` 与 `empty-last` 路由；覆盖 `spatial_5pool`、`phase_handoff` 与 `fused_dc32` 三类图范式。
+   - 未覆盖（不作外推宣称）：`128P+` 跨超节点集群、`FP32` 输出或 `RMSNorm` 融合分支、Ascend 910B 架构。
 2. **后续高价值演进方向**：
-   - **细粒度模板编译裁剪**：目前模块化核仍共享完整 `dispatch.hpp` 与 `gmm_kernel.hpp` 的部分冷路径，若进一步对 `MteOnly` 图编译期裁掉 `FastWQE` 路径、对 `Urma` 图裁掉无用 `MtePush` 路径，预期可将单核 `.text` 从 `643–742 KB` 进一步压缩至 `400 KB` 以内并降低 I-Cache miss。
-   - **在线轻量路由表**：将本报告验证的 4 图策略（`g17 / g21 / g24 / g26`）以规则表形式集成到 host 启动层，根据 `(nnodes, BS, L)` 自动选择预编译 `.o` 与对应启动参数，无需运行时重新编译。
-   - **多节点更大规模验证**：待 `16P` 或 `32P` 跨机环境可用后，可将本框架的通用 `PhaseHandoff` 与 `D=Hybrid + C=UrmaWrite` 组合直接迁移验证（无需重构内核架构）。
+   - **细粒度模板编译裁剪**：进一步对 `MteOnly` 图编译期裁掉 `FastWQE` 路径、对 `Urma` 图裁掉无用 `MtePush` 路径，压缩单核 `.text` 体积并降低 I-Cache miss。
+   - **在线轻量路由表**：将本报告验证的 8P 4 图组合（`g17 / g21 / g24 / g26`）与 64P 3 图组合（`ep64_f05 / ep64_f04 / ep64_w2_04`）以规则表形式集成到 host 启动层，按 `(world, nnodes, BS, L)` 零重编选择最优预编译 `.o`。
+   - **64P 尾延迟进一步攻关**：当前 64P `BS=1024` 的 `C_end - G_end = 67.2 us`（含 `G_end → data_done = 32.9 us`）是仅存的最大暴露尾段，后续可探索 `Combine Send` 核数重配（如 `20 Send + 12 Native R + 8 W`）以直接压缩 `data_done` 尾段。

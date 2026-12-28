@@ -267,12 +267,13 @@ struct Observer : c::DeviceIO<Out, RMS> {
     __aicore__ void start_reduce() {
         if (!reducing) { mark(first_reduce, p::DeviceMemOps::now_cycle()); reducing = true; }
     }
-    __aicore__ void prefetch(uint32_t stage, uint32_t token, const uint32_t* ids, uint32_t count) {
+    __aicore__ void prefetch(uint32_t stage, uint32_t token, const uint32_t* ids, uint32_t count,
+                             uint8_t mode = c::kSentinelModeFull) {
 #ifdef DEEP_GEMM_COMBINE_D7_TOKEN
         const bool first = !reducing;
 #endif
         start_reduce();
-        Base::prefetch(stage, token, ids, count);
+        Base::prefetch(stage, token, ids, count, mode);
 #ifdef DEEP_GEMM_COMBINE_D7_TOKEN
         if (first) {
             c::fence<PIPE_MTE2, PIPE_S>(4u);

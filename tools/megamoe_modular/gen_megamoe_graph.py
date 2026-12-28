@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Tuple
 VALID_PARADIGMS = {"spatial_5pool", "phase_handoff", "fused_dc32"}
 VALID_PLACEMENTS = {"dual_die", "contiguous", "interleaved", "legacy"}
 VALID_TRANSPORTS = {"mte_push", "mte_pull", "urma_write", "urma_read", "hybrid"}
-VALID_WEIGHTS_MODES = {"pair_wave_full", "pair_wave_paced_ep64", "alt1x1_full", "w1_first_full", "expert_parallel"}
+VALID_WEIGHTS_MODES = {"pair_wave_full", "pair_wave_paced_ep64", "pair_wave_half_paced", "alt1x1_full", "w1_first_full", "expert_parallel"}
 VALID_GMM_DISP = {"external_aiv", "internal_aic0"}
 VALID_HANDOFF_W = {"none", "after_w_end", "after_g_end", "after_s_end"}
 VALID_HANDOFF_D = {"none", "after_d_end"}
@@ -32,6 +32,7 @@ CPP_PARADIGM = {
 CPP_WEIGHTS = {
     "pair_wave_full": "WeightsScheduleMode::kPairWaveFull",
     "pair_wave_paced_ep64": "WeightsScheduleMode::kPairWavePacedEp64",
+    "pair_wave_half_paced": "WeightsScheduleMode::kPairWavePacedEp64",
     "alt1x1_full": "WeightsScheduleMode::kAlt1x1Full",
     "w1_first_full": "WeightsScheduleMode::kW1FirstFull",
     "expert_parallel": "WeightsScheduleMode::kExpertParallel",
@@ -210,6 +211,8 @@ def compute_gmm_opt_mask(cfg: Dict[str, Any]) -> int:
         mask |= 8
     if w_mode == "pair_wave_paced_ep64":
         mask |= (32 | 64 | 128)
+    elif w_mode == "pair_wave_half_paced":
+        mask |= (32 | 64)
     elif w_mode == "alt1x1_full":
         mask |= 16
     if pol.get("gmm2_wm2", True):

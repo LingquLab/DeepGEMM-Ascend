@@ -1796,7 +1796,8 @@ template <int = 0>
 __simt_vf__ __aicore__ __launch_bounds__(kBlockM)
 void vf_prepare_partial(__ubuf__ const ArrivalSegment* seg, uint32_t nseg, uint32_t start, uint32_t rows,
                         __ubuf__ uint32_t* src, __ubuf__ uint32_t* token, __ubuf__ uint32_t* seq,
-                        __ubuf__ uint32_t* ends, __gm__ uint64_t* self_meta, uint32_t self, uint32_t P) {
+                        __ubuf__ uint32_t* ends, __gm__ uint64_t* inbox_meta_base, uint32_t self, uint32_t P,
+                        uint32_t L, uint32_t e, uint32_t recv_slot_cap) {
     const uint32_t m = threadIdx.x;
     if (m < start || m >= rows) return;
     uint32_t lo = 0u, hi = nseg;
@@ -1806,13 +1807,24 @@ void vf_prepare_partial(__ubuf__ const ArrivalSegment* seg, uint32_t nseg, uint3
         else hi = mid;
     }
     const uint32_t offset = m - seg[lo].dst_row;
-    src[m] = seg[lo].src;
+    const uint32_t s = seg[lo].src;
+    src[m] = s;
     seq[m] = seg[lo].payload_row + offset;
     ends[m] = lo + 1u < nseg ? seg[lo + 1u].dst_row : rows;
-    if (seg[lo].src == self) {
-        const uint32_t li = asc_ldcg(self_meta + seg[lo].local_row + offset) & kWireIdxMask;
+#if defined(DEEP_GEMM_MODULAR_DISPATCH_MTE_PULL) && DEEP_GEMM_MODULAR_DISPATCH_MTE_PULL
+    const uint64_t meta_idx = batch_meta_index(
+        s, L, recv_slot_cap,
+        s == self ? uint64_t{e} * recv_slot_cap + seg[lo].local_row + offset
+                  : uint64_t{seg[lo].payload_row} + offset);
+    const uint32_t li = asc_ldcg(inbox_meta_base + meta_idx) & kWireIdxMask;
+    token[m] = P == 6u ? li / 6u : P == 8u ? li / 8u : P == 32u ? li / 32u : li / P;
+#else
+    if (s == self) {
+        const uint64_t self_off = (uint64_t{self} * L + e) * recv_slot_cap;
+        const uint32_t li = asc_ldcg(inbox_meta_base + self_off + seg[lo].local_row + offset) & kWireIdxMask;
         token[m] = P == 6u ? li / 6u : P == 8u ? li / 8u : P == 32u ? li / 32u : li / P;
     }
+#endif
 }
 
 // 128-thread SIMT VF: decode up to kBlockM routed rows in parallel via UB binary search,
@@ -3234,14 +3246,12 @@ struct DeviceIO {
                 // A later probe observed additional Ready words for this generation.
                 DeviceMemOps::barrier_ddr();
             }
-            const uint64_t off = l.inbox_meta_off +
-                (uint64_t{run.shape.rank} * run.shape.local_experts() + e) * l.recv_slot_cap * sizeof(uint64_t);
             asc_vf_call<vf_prepare_partial<>>(dim3(kBlockM, 1, 1),
                 ub_at<ArrivalSegment>(segment_off), arrival_segments, block.issued, rows,
                 ub_at<uint32_t>(kUbRowSrcOff), ub_at<uint32_t>(kUbRowTokenOff),
                 ub_at<uint32_t>(kUbRowSeqOff), ub_at<uint32_t>(kUbRowBufOff),
-                region_ptr<uint64_t>(run.workspace_base, run.regions.d_recv_inbox, off),
-                run.shape.rank, run.shape.num_topk);
+                region_ptr<uint64_t>(run.workspace_base, run.regions.d_recv_inbox, l.inbox_meta_off),
+                run.shape.rank, run.shape.num_topk, run.shape.local_experts(), e, l.recv_slot_cap);
             pipe_fence<PIPE_V, PIPE_S>(5u);
             // The final RX marker on this same MTE3 stream also covers this prefix.
             if constexpr (kTrace) {

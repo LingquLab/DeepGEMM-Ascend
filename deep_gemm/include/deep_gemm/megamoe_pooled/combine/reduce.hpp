@@ -135,12 +135,15 @@ struct Reducer {
                 const uint32_t erow = DeviceMemOps::load32(loc + 2u);
                 const uint64_t z_addr = peer_z_base[erank] +
                     z_tile_byte_offset(eslot, erow, 0u, static_cast<uint32_t>(hidden)) + uint64_t{base} * 2u;
+                const auto z_ld = (erank == run.shape.rank)
+                    ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
+                    : asc_load_l2_cache_mode::NOTALLOC_DROP;
                 copy_gm_to_ub(input + uint64_t{k} * q,
                               reinterpret_cast<__gm__ bfloat16_t*>(static_cast<uintptr_t>(z_addr)),
-                              1, q, stride_bytes, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                              1, q, stride_bytes, z_ld);
             } else {
                 copy_gm_to_ub(input + uint64_t{k} * q, return_base + uint64_t{ids[k]} * row_stride_elems,
-                              1, q, stride_bytes, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                              1, q, stride_bytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
             }
         }
 #elif defined(DEEP_GEMM_MODULAR_COMBINE_URMA_READ) && DEEP_GEMM_MODULAR_COMBINE_URMA_READ
@@ -242,7 +245,7 @@ struct Reducer {
                               1, q, stride_bytes, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
             } else {
                 copy_gm_to_ub(input + uint64_t{k} * q, return_base + uint64_t{ids[k]} * row_stride_elems,
-                              1, q, stride_bytes, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                              1, q, stride_bytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
             }
         }
 #else

@@ -1227,7 +1227,7 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
                     ++run_len;
                 }
             }
-            const auto l2_ld = read_inbox ? asc_load_l2_cache_mode::NOTALLOC_DROP
+            const auto l2_ld = from_inbox ? asc_load_l2_cache_mode::NOTALLOC_DROP
                                           : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
             uint64_t src_x0 = 0u;
             uint64_t src_sf0 = 0u;

@@ -182,7 +182,7 @@ struct Reducer {
                     const uint32_t ct = qmem.Load(cq->tailAddr);
                     const uint32_t wc = qmem.Load(sq->wqeCntAddr);
                     const uint32_t p_ord = peer_inflight[erank]++;
-                    const uint64_t rmt_z = remote->addr + TileXR::TILEXR_FLAG_BUFF_BYTES +
+                    const uint64_t rmt_z = remote->addr + uint64_t{4u * 1024u * 1024u} +
                                            run.regions.z.offset + z_off;
                     const uint64_t loc_dst = ret_bank_base + uint64_t{ids[k]} * row_stride_bytes;
                     auto* wqe = reinterpret_cast<__ubuf__ uint8_t*>(uintptr_t{kCopyOffset});

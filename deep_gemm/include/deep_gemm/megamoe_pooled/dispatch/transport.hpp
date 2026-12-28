@@ -974,7 +974,11 @@ __aicore__ inline void mte_push_peer_rows(
         if (batched) {
             if (single) {
                 asc_vf_call<vf_pack_route_meta<false>>(ub_src, reinterpret_cast<__ubuf__ uint32_t*>(meta), cur_n, 0u);
+#if defined(DEEP_GEMM_MODULAR_DISPATCH_MTE_PULL) && DEEP_GEMM_MODULAR_DISPATCH_MTE_PULL
+                pipe_fence<PIPE_V, PIPE_MTE2>(kTokenEvent);  // protect ub_src from next chunk_off GM->UB
+#else
                 if (!fused_row) pipe_fence<PIPE_V, PIPE_MTE2>(kTokenEvent);  // scratch reuse
+#endif
             }
             notify<PIPE_V, PIPE_MTE3>(PipeEvent<PIPE_V, PIPE_MTE3>{kTokenEvent});
         }
@@ -1223,7 +1227,7 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
                     ++run_len;
                 }
             }
-            const auto l2_ld = from_inbox ? asc_load_l2_cache_mode::NOTALLOC_DROP
+            const auto l2_ld = read_inbox ? asc_load_l2_cache_mode::NOTALLOC_DROP
                                           : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
             uint64_t src_x0 = 0u;
             uint64_t src_sf0 = 0u;

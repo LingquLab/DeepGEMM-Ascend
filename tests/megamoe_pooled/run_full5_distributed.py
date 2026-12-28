@@ -103,7 +103,7 @@ def parse_args(argv=None):
     parser.add_argument("--binary-path", type=Path, help="optional explicit kernel .o binary path")
     parser.add_argument("--placement", choices=("legacy", "dual_die", "contiguous", "interleaved"), default="legacy")
     parser.add_argument("--dispatch-transport", choices=("auto", "mte_push", "mte_pull", "urma_write", "hybrid"), default="auto")
-    parser.add_argument("--combine-transport", choices=("auto", "mte_push", "mte_pull", "urma_write", "hybrid"), default="auto")
+    parser.add_argument("--combine-transport", choices=("auto", "mte_push", "mte_pull", "urma_write", "urma_read", "hybrid"), default="auto")
     parser.add_argument("--entry-name", default="", help="optional kernel symbol override")
     parser.add_argument("--d-handoff", type=int, choices=(0, 1), default=0)
     parser.add_argument("--w-handoff", type=int, choices=(0, 1), default=1)

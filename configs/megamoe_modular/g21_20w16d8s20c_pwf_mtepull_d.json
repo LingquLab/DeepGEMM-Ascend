@@ -1,0 +1,19 @@
+{
+  "name": "g21_20w16d8s20c_pwf_mtepull_d",
+  "description": "Low-BS specialist: 20W+16D+8S+20C dual-die pair_wave_full (lowest TTFE) + PhaseHandoff + D=mte_pull",
+  "paradigm": "phase_handoff",
+  "resources": { "ng": 32, "nw": 20, "nd": 16, "ns": 8, "nc": 20, "placement": "dual_die" },
+  "transport": { "dispatch": "mte_pull", "combine": "mte_push" },
+  "policies": {
+    "weights": "pair_wave_full",
+    "gmm_dispatcher": "external_aiv",
+    "shared_emit": "swiglu",
+    "weights_max_chunk_k32": 4,
+    "combine_send_workers": 8,
+    "combine_sentinel": true,
+    "combine_sentinel_pre_gend": true,
+    "gmm2_watermark_hi": 2
+  },
+  "handoffs": { "w_to_c": "after_w_end", "d_to_c": "after_d_end" },
+  "compile_prune": { "prune_split32": true, "only_bf16_no_rms": true }
+}

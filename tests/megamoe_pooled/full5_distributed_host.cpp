@@ -310,7 +310,7 @@ struct Full5Options {
                     "invalid --dispatch-transport");
             require(combine_transport == "auto" || combine_transport == "mte_push" ||
                     combine_transport == "mte_pull" || combine_transport == "urma_write" ||
-                    combine_transport == "hybrid",
+                    combine_transport == "urma_read" || combine_transport == "hybrid",
                     "invalid --combine-transport");
             require(d_handoff <= 1u && w_handoff <= 1u && combine_send_workers <= 15u,
                     "invalid modular handoff/send worker options");
@@ -1197,7 +1197,8 @@ std::vector<p::CommChannelDesc> build_unified_channels(
     };
     auto peer_combine_uses_urma = [&](uint32_t peer) -> bool {
         const bool phys_same = (peer / o.local_ranks == o.node_rank);
-        if (o.combine_transport == "mte_push" || o.combine_transport == "mte_pull") return false;
+        if (o.combine_transport == "mte_push" || o.combine_transport == "mte_pull" ||
+            o.combine_transport == "urma_read") return false;
         if (o.combine_transport == "urma_write") return true;
         if (o.combine_transport == "hybrid") return !phys_same;
         const bool same_node = !o.force_urma && phys_same;

@@ -77,6 +77,19 @@ class TestModularMegaMoeGraph(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(any("ns >= 2" in e for e in errs))
 
+    def test_rejects_urma_read_qp_overflow(self):
+        cfg = {
+            "name": "bad_urma_read_qp",
+            "paradigm": "phase_handoff",
+            "resources": {"ng": 32, "nw": 16, "nd": 16, "ns": 16, "nc": 16},
+            "transport": {"dispatch": "mte_pull", "combine": "urma_read"},
+            "policies": {"combine_send_workers": 4, "combine_sentinel": False},
+            "handoffs": {"w_to_c": "after_w_end", "d_to_c": "after_d_end"},
+        }
+        ok, errs = gen.validate_graph_config(cfg)
+        self.assertFalse(ok)
+        self.assertTrue(any("urma_read" in e and "QP overflow" in e for e in errs))
+
     def test_space_expansion_and_pruning_fast(self):
         st = gen.expand_and_prune_space()
         self.assertGreater(st["total_raw"], 1000)

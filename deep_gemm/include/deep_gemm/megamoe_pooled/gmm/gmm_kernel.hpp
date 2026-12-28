@@ -402,7 +402,13 @@ public:
         const asc_store_l2_cache_mode out_l2_hint =
             (cfg.gmm_dynamic_l2_evict != 0u && is_linear1)
                 ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM
+#if (defined(DEEP_GEMM_MODULAR_COMBINE_MTE_PULL) && DEEP_GEMM_MODULAR_COMBINE_MTE_PULL) || \
+    (defined(DEEP_GEMM_MODULAR_COMBINE_URMA_READ) && DEEP_GEMM_MODULAR_COMBINE_URMA_READ)
+                : (is_linear1 ? asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM
+                              : asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+#else
                 : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
+#endif
 
         constexpr l0a_ptr<float8_e4m3_t> l0a(kMadM, kMadK);
         constexpr l0c_ptr<float> l0c(kMadM, kMadN);

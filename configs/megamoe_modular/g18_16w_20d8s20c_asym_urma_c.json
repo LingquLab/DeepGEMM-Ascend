@@ -1,0 +1,19 @@
+{
+  "name": "g18_16w_20d8s20c_asym_urma_c",
+  "description": "High-BS specialist: 16W+20D+8S+20C pair_wave_full + PhaseHandoff + D=mte_pull + C=urma_write",
+  "paradigm": "phase_handoff",
+  "resources": { "ng": 32, "nw": 16, "nd": 20, "ns": 8, "nc": 20, "placement": "dual_die" },
+  "transport": { "dispatch": "mte_pull", "combine": "urma_write" },
+  "policies": {
+    "weights": "pair_wave_full",
+    "gmm_dispatcher": "external_aiv",
+    "shared_emit": "swiglu",
+    "weights_max_chunk_k32": 4,
+    "combine_send_workers": 8,
+    "combine_sentinel": true,
+    "combine_sentinel_pre_gend": true,
+    "gmm2_watermark_hi": 2
+  },
+  "handoffs": { "w_to_c": "after_w_end", "d_to_c": "after_d_end" },
+  "compile_prune": { "prune_split32": true, "only_bf16_no_rms": true }
+}

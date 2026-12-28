@@ -27,6 +27,7 @@ struct DeviceIO {
     SegmentMte<MteRowOps> mte;
     bool async_mte;
     bool rows_mte2_pending = false;
+    bool pull_loc_dirty = false;
     uint32_t deferred_mte_count = 0u;
     __ubuf__ CachedPeer* peers = nullptr;
     uint32_t first_row = 0, row_base_offset = kRowCacheOffset, meta_map_offset = 0, sentinel_meta_map_offset = 0;
@@ -38,7 +39,9 @@ struct DeviceIO {
           p(private_layout(r.shape.num_block_slots, size, r.shape.num_ranks, r.flags)),
           stop(r), peer_channels(r, worker, p, size),
           mte_ops(r.shape.hidden, r.shape.num_ranks), mte(mte_ops),
-          async_mte(size > 1u), reducer(r) {}
+          async_mte(size > 1u), reducer(r) {
+        reducer.set_reduce_id(reduce_slot(worker, size, r.flags));
+    }
 
     __aicore__ void initialize(__gm__ CachedPeer* table = nullptr) {
         if (!peer_channels.entries) return;
@@ -343,13 +346,14 @@ struct DeviceIO {
     __aicore__ uint32_t staged_data() const { return data.staged + mesh.staged; }
     __aicore__ bool uses_urma_first() const { return peers != nullptr; }
     __aicore__ bool supports_simt_batch() const {
-#if defined(DEEP_GEMM_MODULAR_COMBINE_MTE_PULL) && DEEP_GEMM_MODULAR_COMBINE_MTE_PULL
+#if (defined(DEEP_GEMM_MODULAR_COMBINE_MTE_PULL) && DEEP_GEMM_MODULAR_COMBINE_MTE_PULL) || \
+    (defined(DEEP_GEMM_MODULAR_COMBINE_URMA_READ) && DEEP_GEMM_MODULAR_COMBINE_URMA_READ)
         return false;
 #else
         return async_mte && peers && data.sq && mte_ops.ub.simt != 0u;
 #endif
     }
-    __aicore__ bool mte_idle() const { return mte.idle() && !deferred_mte_count; }
+    __aicore__ bool mte_idle() const { return mte.idle() && !deferred_mte_count && !pull_loc_dirty; }
     __aicore__ bool is_mte_peer(uint32_t peer) const {
         return peer == run.shape.rank || (peers && is_mte(peers[peer].backend));
     }
@@ -429,8 +433,12 @@ struct DeviceIO {
             }
         }
         mte.drain();
-#if defined(DEEP_GEMM_MODULAR_COMBINE_MTE_PULL) && DEEP_GEMM_MODULAR_COMBINE_MTE_PULL
-        DeviceMemOps::barrier_ddr();
+#if (defined(DEEP_GEMM_MODULAR_COMBINE_MTE_PULL) && DEEP_GEMM_MODULAR_COMBINE_MTE_PULL) || \
+    (defined(DEEP_GEMM_MODULAR_COMBINE_URMA_READ) && DEEP_GEMM_MODULAR_COMBINE_URMA_READ)
+        if (pull_loc_dirty) {
+            DeviceMemOps::barrier_ddr();
+            pull_loc_dirty = false;
+        }
 #endif
     }
     __aicore__ void flush_data(uint32_t threshold) {
@@ -488,7 +496,8 @@ struct DeviceIO {
             if (!contains(region.bytes, offset, bytes)) {
                 configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
             }
-#if defined(DEEP_GEMM_MODULAR_COMBINE_MTE_PULL) && DEEP_GEMM_MODULAR_COMBINE_MTE_PULL
+#if (defined(DEEP_GEMM_MODULAR_COMBINE_MTE_PULL) && DEEP_GEMM_MODULAR_COMBINE_MTE_PULL) || \
+    (defined(DEEP_GEMM_MODULAR_COMBINE_URMA_READ) && DEEP_GEMM_MODULAR_COMBINE_URMA_READ)
             if (!shared) {
                 auto* loc = reinterpret_cast<__gm__ uint32_t*>(
                     static_cast<uintptr_t>(run.workspace_base + region.offset + offset));
@@ -497,6 +506,7 @@ struct DeviceIO {
                 DeviceMemOps::store32(loc + 2u, m);
                 DeviceMemOps::store32(loc + 3u, run.epoch);
                 DeviceMemOps::store32(loc + 4u, 0x50554C4Cu);
+                pull_loc_dirty = true;
                 return true;
             }
 #endif
@@ -520,7 +530,8 @@ struct DeviceIO {
             return ok;
         }
         if (!is_mte(peer->backend)) return data.write_cached(peer, source, destination, bytes, goal);
-#if defined(DEEP_GEMM_MODULAR_COMBINE_MTE_PULL) && DEEP_GEMM_MODULAR_COMBINE_MTE_PULL
+#if (defined(DEEP_GEMM_MODULAR_COMBINE_MTE_PULL) && DEEP_GEMM_MODULAR_COMBINE_MTE_PULL) || \
+    (defined(DEEP_GEMM_MODULAR_COMBINE_URMA_READ) && DEEP_GEMM_MODULAR_COMBINE_URMA_READ)
         {
             auto* loc = reinterpret_cast<__gm__ uint32_t*>(static_cast<uintptr_t>(destination));
             DeviceMemOps::store32(loc + 0u, run.shape.rank);
@@ -528,6 +539,7 @@ struct DeviceIO {
             DeviceMemOps::store32(loc + 2u, m);
             DeviceMemOps::store32(loc + 3u, run.epoch);
             DeviceMemOps::store32(loc + 4u, 0x50554C4Cu);
+            pull_loc_dirty = true;
             return true;
         }
 #else

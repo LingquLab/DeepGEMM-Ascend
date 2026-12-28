@@ -1,0 +1,19 @@
+{
+  "name": "g20_16w_pwf_combine_urma_read",
+  "description": "Hardware TileXR UDMAOpcode::READ Combine (15 dedicated lock-free read QPs [17..31]) + MTE Pull Dispatch",
+  "paradigm": "spatial_5pool",
+  "resources": { "ng": 32, "nw": 16, "nd": 12, "ns": 20, "nc": 16, "placement": "dual_die" },
+  "transport": { "dispatch": "mte_pull", "combine": "urma_read" },
+  "policies": {
+    "weights": "pair_wave_full",
+    "gmm_dispatcher": "external_aiv",
+    "shared_emit": "swiglu",
+    "weights_max_chunk_k32": 4,
+    "combine_send_workers": 2,
+    "combine_sentinel": false,
+    "combine_sentinel_pre_gend": false,
+    "gmm2_watermark_hi": 2
+  },
+  "handoffs": { "w_to_c": "none", "d_to_c": "none" },
+  "compile_prune": { "prune_split32": true, "only_bf16_no_rms": true }
+}

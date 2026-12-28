@@ -46,6 +46,8 @@ struct Reducer {
     __gm__ Timeline* timeline = nullptr;
 #endif
     bool prefetched[2]{}, input_used[2]{}, output_used[2]{}, sentinel_v_pending[2]{}, weight_loaded = false;
+    uint32_t reduce_worker_id = 0u;
+    __aicore__ void set_reduce_id(uint32_t rid) { reduce_worker_id = rid; }
 #if defined(DEEP_GEMM_MODULAR_COMBINE_MTE_PULL) && DEEP_GEMM_MODULAR_COMBINE_MTE_PULL
     static constexpr uint32_t kPullMaxPeers = 32u;
     uint64_t peer_z_base[kPullMaxPeers]{};
@@ -72,6 +74,30 @@ struct Reducer {
                 const uint64_t rbase = DeviceMemOps::load64(&c->remote_reg_base);
                 const uint64_t roff = DeviceMemOps::load64(&c->remote_active_offset);
                 peer_z_base[pr] = rbase + (roff - run.regions.return_buf.offset) + run.regions.z.offset;
+            }
+        }
+    }
+#endif
+#if defined(DEEP_GEMM_MODULAR_COMBINE_URMA_READ) && DEEP_GEMM_MODULAR_COMBINE_URMA_READ
+    __gm__ TileXR::UDMAInfo* urma_read_info = nullptr;
+    bool urma_read_ready = false;
+
+    __aicore__ void init_urma_read() {
+        if (urma_read_ready) return;
+        urma_read_ready = true;
+        auto* chs = reinterpret_cast<__gm__ const CommChannelDesc*>(static_cast<uintptr_t>(run.comm_channels_ptr));
+        for (uint32_t i = 0u; i < run.num_comm_channels && chs != nullptr; ++i) {
+            const auto* c = chs + i;
+            if (DeviceMemOps::load32(&c->owner_pool) == static_cast<uint32_t>(PoolId::kC) &&
+                DeviceMemOps::load32(&c->direction) == static_cast<uint32_t>(CommDirection::kCombineReturn)) {
+                const uint64_t hptr = DeviceMemOps::load64(&c->channel_handle);
+                if (hptr != 0u) {
+                    const auto* h = reinterpret_cast<__gm__ const deep_gemm::tilexr::TileXRChannel*>(
+                        static_cast<uintptr_t>(hptr));
+                    urma_read_info = reinterpret_cast<__gm__ TileXR::UDMAInfo*>(
+                        static_cast<uintptr_t>(DeviceMemOps::load64(&h->info)));
+                    break;
+                }
             }
         }
     }
@@ -111,10 +137,112 @@ struct Reducer {
                     z_tile_byte_offset(eslot, erow, 0u, static_cast<uint32_t>(hidden)) + uint64_t{base} * 2u;
                 copy_gm_to_ub(input + uint64_t{k} * q,
                               reinterpret_cast<__gm__ bfloat16_t*>(static_cast<uintptr_t>(z_addr)),
-                              1, q, stride_bytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
+                              1, q, stride_bytes, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
             } else {
                 copy_gm_to_ub(input + uint64_t{k} * q, return_base + uint64_t{ids[k]} * row_stride_elems,
-                              1, q, stride_bytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
+                              1, q, stride_bytes, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+            }
+        }
+#elif defined(DEEP_GEMM_MODULAR_COMBINE_URMA_READ) && DEEP_GEMM_MODULAR_COMBINE_URMA_READ
+        init_urma_read();
+        const uint64_t ret_bank_base = run.workspace_base + run.regions.return_buf.offset +
+            return_bank_offset(run.shape, run.epoch);
+        const uint64_t row_stride_bytes = return_row_stride_bytes(run.shape.hidden);
+        const uint32_t row_bytes = static_cast<uint32_t>(hidden) * 2u;
+        const uint32_t my_qp = (reduce_worker_id < 32u) ? (31u - reduce_worker_id) : 31u;
+        // Phase 1: batch-post all remote UDMA READ SQEs in parallel across peers (on base == 0)
+        uint32_t pend_peer[8]{};
+        uint32_t pend_ct[8]{};
+        uint32_t pend_stail[8]{};
+        uint32_t peer_inflight[32]{};
+        uint32_t n_pend = 0u;
+        uint64_t local_z_src[8]{};
+        bool use_local_z[8]{};
+        for (uint32_t k = 0; k < count; ++k) {
+            use_local_z[k] = false;
+            auto* loc = reinterpret_cast<__gm__ const uint32_t*>(
+                static_cast<uintptr_t>(ret_bank_base + uint64_t{ids[k]} * row_stride_bytes));
+            const uint32_t tag = DeviceMemOps::load32(loc + 4u);
+            const uint32_t ep = DeviceMemOps::load32(loc + 3u);
+            if (tag == 0x50554C4Cu && ep == run.epoch) {
+                const uint32_t erank = DeviceMemOps::load32(loc + 0u);
+                const uint32_t eslot = DeviceMemOps::load32(loc + 1u);
+                const uint32_t erow = DeviceMemOps::load32(loc + 2u);
+                const uint64_t z_off = z_tile_byte_offset(eslot, erow, 0u, static_cast<uint32_t>(hidden));
+                if (erank == run.shape.rank) {
+                    use_local_z[k] = true;
+                    local_z_src[k] = run.workspace_base + run.regions.z.offset + z_off + uint64_t{base} * 2u;
+                } else if (base == 0u && urma_read_info != nullptr && erank < 32u) {
+                    auto* sq = TileXR::UDMAGetWQCtx(urma_read_info, erank, my_qp);
+                    auto* cq = TileXR::UDMAGetSCQCtx(urma_read_info, erank, my_qp);
+                    auto* remote = TileXR::UDMAGetRemoteMemInfo(urma_read_info, erank, my_qp);
+                    TileXR::UDMADeviceQueueState qmem;
+                    const uint32_t head = qmem.Load(sq->headAddr);
+                    const uint32_t stail = qmem.Load(sq->tailAddr);
+                    const uint32_t ct = qmem.Load(cq->tailAddr);
+                    const uint32_t wc = qmem.Load(sq->wqeCntAddr);
+                    const uint32_t p_ord = peer_inflight[erank]++;
+                    const uint64_t rmt_z = remote->addr + TileXR::TILEXR_FLAG_BUFF_BYTES +
+                                           run.regions.z.offset + z_off;
+                    const uint64_t loc_dst = ret_bank_base + uint64_t{ids[k]} * row_stride_bytes;
+                    auto* wqe = reinterpret_cast<__ubuf__ uint8_t*>(uintptr_t{kCopyOffset});
+                    TileXR::UDMAClearWqeScratch(wqe, 64u);
+                    TileXR::UDMAFillSqeCtx<TileXR::UDMAOpcode::READ>(
+                        reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe),
+                        reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(rmt_z)),
+                        remote, head, TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION);
+                    TileXR::UDMAFillSgeCtx(
+                        reinterpret_cast<__ubuf__ TileXR::UDMASgeCtx*>(wqe + sizeof(TileXR::UDMASqeCtx)),
+                        row_bytes,
+                        reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(loc_dst)),
+                        sq->localTokenId);
+                    asc_sync_data_barrier(DSB_UB);
+                    asc_sync_pipe(PIPE_ALL);
+                    asc_copy_ub2gm_align(
+                        reinterpret_cast<__gm__ uint8_t*>(sq->bufAddr + uint64_t{head % sq->depth} * 64u),
+                        wqe, 1, 64u, asc_store_l2_cache_mode::NOTALLOC_CLEAN, 64u, 64u);
+                    asc_sync_pipe(PIPE_ALL);
+                    asc_sync_data_barrier(DSB_DDR);
+                    qmem.Store(sq->headAddr, head + 1u);
+                    qmem.Store(sq->wqeCntAddr, wc + 1u);
+                    TileXR::UDMARingDoorbell(head + 1u, sq);
+                    pend_peer[n_pend] = erank;
+                    pend_ct[n_pend] = ct + p_ord;
+                    pend_stail[n_pend] = stail + p_ord;
+                    ++n_pend;
+                }
+            }
+        }
+        // Phase 2: poll all posted UDMA READ completions in flight
+        for (uint32_t p_i = 0u; p_i < n_pend; ++p_i) {
+            auto* sq = TileXR::UDMAGetWQCtx(urma_read_info, pend_peer[p_i], my_qp);
+            auto* cq = TileXR::UDMAGetSCQCtx(urma_read_info, pend_peer[p_i], my_qp);
+            const uint32_t ct = pend_ct[p_i];
+            const uint32_t stail = pend_stail[p_i];
+            const uint64_t t0 = DeviceMemOps::now_cycle();
+            for (;;) {
+                auto* cqe = reinterpret_cast<__gm__ TileXR::UDMACqeCtx*>(
+                    cq->bufAddr + (uint64_t{1u << cq->baseBkShift}) * (ct % cq->depth));
+                TileXR::UDMACleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(cqe), sizeof(*cqe));
+                if ((cqe->owner != 0u) != (((ct / cq->depth) & 1u) != 0u)) {
+                    TileXR::UDMAPollCQUpdateInfo(ct + 1u, stail + 1u, cq, sq);
+                    break;
+                }
+                if (DeviceMemOps::now_cycle() - t0 > combine::kWaitCycles) break;
+            }
+        }
+        if (n_pend > 0u) {
+            DeviceMemOps::barrier_ddr();
+        }
+        // Phase 3: load local Z or UDMA-read return_buf into UB for vector reduction
+        for (uint32_t k = 0; k < count; ++k) {
+            if (use_local_z[k]) {
+                copy_gm_to_ub(input + uint64_t{k} * q,
+                              reinterpret_cast<__gm__ bfloat16_t*>(static_cast<uintptr_t>(local_z_src[k])),
+                              1, q, stride_bytes, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+            } else {
+                copy_gm_to_ub(input + uint64_t{k} * q, return_base + uint64_t{ids[k]} * row_stride_elems,
+                              1, q, stride_bytes, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
             }
         }
 #else

@@ -456,7 +456,7 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_sentinel_batch
                 if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(p) >> 16u) == kCombineSentinelBF16)
                     ok = false;
             }
-            if (ok) {
+            if (ok && !(has_shared && item->acc_ready != 0u)) {
                 for (uint32_t k = 0u; k < cnt; ++k) {
                     const uint32_t id = item->ids[k];
                     auto* p = reinterpret_cast<__gm__ uint32_t*>(
@@ -483,7 +483,7 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_sentinel_batch
                 if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(p) >> 16u) == kCombineSentinelBF16)
                     ok = false;
             }
-            if (ok) {
+            if (ok && !(has_shared && item->acc_ready != 0u)) {
                 for (uint32_t k = 0u; k < cnt; ++k) {
                     const uint32_t id = item->ids[k];
                     auto* p = reinterpret_cast<__gm__ uint32_t*>(

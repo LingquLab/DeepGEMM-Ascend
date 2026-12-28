@@ -558,7 +558,10 @@ struct Full5CombineIO {
     uint32_t mapping_cached(uint32_t i, uint32_t pos) { return mapping(meta_begin + i, pos); }
     uint32_t sentinel_expect_cached(uint32_t i) { return expect(meta_begin + i); }
     uint32_t sentinel_mapping_cached(uint32_t i, uint32_t pos) { return mapping(meta_begin + i, pos); }
-    bool probe_sentinel_mask(uint64_t, uint64_t&) const { return false; }
+    bool probe_sentinel_mask(uint64_t, uint64_t&, bool = true) const { return false; }
+    bool uses_split_shared_reduce() const { return false; }
+    uint32_t load_routed_acc_epoch_relaxed(uint32_t) const { return 0u; }
+    void publish_routed_acc_epochs(const uint32_t*, uint32_t) {}
     void finish_token_meta() { HostAtomicMemOps::barrier_ddr(); }
 
     Full5CombineIO(std::vector<std::unique_ptr<Full5Rank>>& cl, Full5Rank& r, uint32_t lid, uint32_t psz)
@@ -679,11 +682,12 @@ struct Full5CombineIO {
     };
     PendingSentinel sentinel_slots[2]{};
     uint32_t sentinel_slot_idx = 0u;
-    bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count, uint8_t& probed) const {
+    bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count,
+                            uint8_t& probed, bool check_shared = true) const {
         const uint64_t row_bytes = static_cast<uint64_t>(run.shape.hidden) * 2u;
         const uint64_t tail_word_off = row_bytes - 4u;
         const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
-        if (run.shape.num_shared_experts > 0u) {
+        if (check_shared && run.shape.num_shared_experts > 0u) {
             if (probed == 0u) {
                 const uint64_t sh_base = run.workspace_base + run.regions.shared_out.offset +
                     shared_out_bank_offset(run.shape, run.epoch) + tail_word_off;
@@ -716,7 +720,8 @@ struct Full5CombineIO {
         }
         return true;
     }
-    uint32_t reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t count) {
+    uint32_t reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t count,
+                                    uint8_t = comb::kSentinelModeFull) {
         const uint32_t out = sentinel_slot_idx++ & 1u;
         const uint64_t row_bytes = static_cast<uint64_t>(run.shape.hidden) * 2u;
         const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
@@ -756,7 +761,7 @@ struct Full5CombineIO {
         slot.active = true;
         return out;
     }
-    bool reduce_sentinel_commit(uint32_t t, uint32_t out) {
+    bool reduce_sentinel_commit(uint32_t t, uint32_t out, uint8_t = comb::kSentinelModeFull) {
         if (out >= 2u || !sentinel_slots[out].active || sentinel_slots[out].token != t) return false;
         const auto slot = sentinel_slots[out];
         sentinel_slots[out].active = false;
@@ -849,7 +854,7 @@ struct Full5CombineIO {
         return HostAtomicMemOps::load32(region_ptr<uint32_t>(run.workspace_base, run.regions.return_map,
                                                              (static_cast<uint64_t>(t) * run.shape.num_topk + pos) * 4u));
     }
-    void prefetch(uint32_t, uint32_t, const uint32_t*, uint32_t) {}
+    void prefetch(uint32_t, uint32_t, const uint32_t*, uint32_t, uint8_t = comb::kSentinelModeFull) {}
     void finish_reduce() {}
     bool reduce(uint32_t t, const uint32_t* ids, uint32_t count) {
         const uint32_t H = run.shape.hidden;

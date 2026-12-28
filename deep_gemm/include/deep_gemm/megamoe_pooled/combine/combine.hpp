@@ -35,10 +35,13 @@ struct DeviceIO {
 
     __aicore__ DeviceIO(const RunConfig& r, uint32_t worker, uint32_t size)
         : run(r), id(worker), workers(size),
-          p(private_layout(r.shape.num_block_slots, size, r.shape.num_ranks, r.flags)),
+          p(private_layout(r.shape, size, r.flags)),
           stop(r), peer_channels(r, worker, p, size),
           mte_ops(r.shape.hidden, r.shape.num_ranks), mte(mte_ops),
-          async_mte(size > 1u), reducer(r) {}
+          async_mte(size > 1u),
+          reducer(r, (p.routed_acc_bytes && r.regions.c_private_progress.bytes >= p.bytes)
+                         ? (r.workspace_base + r.regions.c_private_progress.offset + p.routed_acc)
+                         : 0u) {}
 
     __aicore__ void initialize(__gm__ CachedPeer* table = nullptr) {
         if (!peer_channels.entries) return;
@@ -785,7 +788,8 @@ struct DeviceIO {
         return reinterpret_cast<__ubuf__ const uint32_t*>(static_cast<uintptr_t>(sentinel_meta_map_offset))[
             i * run.shape.num_topk + k];
     }
-    __aicore__ bool probe_sentinel_mask(uint64_t pending_mask, uint64_t& ready_mask) const {
+    __aicore__ bool probe_sentinel_mask(uint64_t pending_mask, uint64_t& ready_mask,
+                                        bool check_shared = true) const {
         ready_mask = 0u;
         if (!pending_mask) return true;
         if (!async_mte) return false;
@@ -794,7 +798,8 @@ struct DeviceIO {
         const uint32_t row_stride = static_cast<uint32_t>(return_row_stride_bytes(run.shape.hidden));
         const uint64_t ret_tail_base = run.workspace_base + run.regions.return_buf.offset +
             return_bank_offset(run.shape, run.epoch) + tail_word_off;
-        const uint64_t sh_tail_base = run.shape.num_shared_experts
+        const bool probe_sh = check_shared && (run.shape.num_shared_experts != 0u);
+        const uint64_t sh_tail_base = probe_sh
             ? (run.workspace_base + run.regions.shared_out.offset +
                shared_out_bank_offset(run.shape, run.epoch) + tail_word_off)
             : 0u;
@@ -806,7 +811,7 @@ struct DeviceIO {
             static_cast<uint32_t>(pending_mask),
             static_cast<uint32_t>(pending_mask >> 32u),
             ret_tail_base, sh_tail_base, row_stride,
-            run.shape.num_shared_experts ? 1u : 0u, out);
+            probe_sh ? 1u : 0u, out);
         fence<PIPE_V, PIPE_S>(7u);
         asc_sync_data_barrier(DSB_UB);
         __asm__ __volatile__("" ::: "memory");
@@ -825,15 +830,41 @@ struct DeviceIO {
             uint64_t{t} * run.shape.num_topk + k);
     }
     __aicore__ bool uses_sentinel_reduce() const { return sentinel_reduce_eligible(run, workers); }
+    __aicore__ bool uses_split_shared_reduce() const {
+        return DEEP_GEMM_COMBINE_SPLIT_SHARED_REDUCE &&
+            uses_sentinel_reduce() &&
+            run.shape.num_shared_experts != 0u &&
+            p.routed_acc_bytes != 0u &&
+            run.regions.c_private_progress.bytes >= p.bytes &&
+            reducer.ub.acc_out[1] != 0u;
+    }
+    __aicore__ uint32_t load_routed_acc_epoch_relaxed(uint32_t t) const {
+        if (!p.routed_acc_bytes) return 0u;
+        auto* base = region_ptr<uint32_t>(run.workspace_base, run.regions.c_private_progress,
+                                          p.routed_acc_epoch);
+        return DeviceMemOps::load32(base + t);
+    }
+    __aicore__ void publish_routed_acc_epochs(const uint32_t* toks, uint32_t count) {
+        if (!count || !p.routed_acc_bytes) return;
+        fence<PIPE_MTE3, PIPE_S>(4u);
+        DeviceMemOps::barrier_ddr();
+        auto* base = region_ptr<uint32_t>(run.workspace_base, run.regions.c_private_progress,
+                                          p.routed_acc_epoch);
+        for (uint32_t i = 0u; i < count; ++i) {
+            DeviceMemOps::store32(base + toks[i], run.epoch);
+        }
+    }
     __aicore__ bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count,
-                                       uint8_t& probed) const {
-        return reducer.probe_token_coarse(t, ids, count, probed);
+                                       uint8_t& probed, bool check_shared = true) const {
+        return reducer.probe_token_coarse(t, ids, count, probed, check_shared);
     }
-    __aicore__ uint32_t reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t count) {
-        return reducer.reduce_sentinel_launch(t, ids, count);
+    __aicore__ uint32_t reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t count,
+                                               uint8_t mode = kSentinelModeFull) {
+        return reducer.reduce_sentinel_launch(t, ids, count, mode);
     }
-    __aicore__ bool reduce_sentinel_commit(uint32_t t, uint32_t out) {
-        return reducer.reduce_sentinel_commit(t, out);
+    __aicore__ bool reduce_sentinel_commit(uint32_t t, uint32_t out,
+                                           uint8_t mode = kSentinelModeFull) {
+        return reducer.reduce_sentinel_commit(t, out, mode);
     }
     __aicore__ void reset_inactive_bank(uint32_t reduce_id, uint32_t num_reducers) {
         reducer.reset_inactive_bank(reduce_id, num_reducers);
@@ -843,8 +874,9 @@ struct DeviceIO {
         DeviceMemOps::backoff(kSentinelPreArrivalBackoffCycles);
     }
     __aicore__ void sentinel_startup_backoff() const { DeviceMemOps::backoff(kSentinelStartupBackoffCycles); }
-    __aicore__ void prefetch(uint32_t stage, uint32_t t, const uint32_t* ids, uint32_t count) {
-        reducer.prefetch(stage, t, ids, count);
+    __aicore__ void prefetch(uint32_t stage, uint32_t t, const uint32_t* ids, uint32_t count,
+                             uint8_t mode = kSentinelModeFull) {
+        reducer.prefetch(stage, t, ids, count, mode);
     }
     __aicore__ bool reduce(uint32_t t, const uint32_t* ids, uint32_t count) { return reducer.reduce(t, ids, count); }
     __aicore__ void finish_reduce() {

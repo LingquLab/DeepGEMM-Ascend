@@ -63,7 +63,7 @@ struct Engine {
 
     __aicore__ Engine(IO& adapter, uint32_t local_id, uint32_t pool_size)
         : io(adapter), id(local_id), workers(pool_size), g(groups(pool_size, io.run.flags)),
-          p(private_layout(io.run.shape.num_block_slots, pool_size, io.run.shape.num_ranks, io.run.flags)),
+          p(private_layout(io.run.shape, pool_size, io.run.flags)),
           reduce_id(reduce_slot(local_id, pool_size, io.run.flags)), reduce_count(reduce_workers(pool_size)),
           tokens(reduce_range(local_id, pool_size, io.run.shape.num_tokens, io.run.flags)),
           next_token(tokens.begin), next_peer(local_id),
@@ -973,6 +973,10 @@ struct Engine {
     bool sentinel_dynamic = false;
     bool sentinel_dyn_exhausted = false;
     bool sentinel_ever_hit = false;
+    uint32_t split_pre_cursor = 0u;
+    uint32_t split_pre_end = 0u;
+    bool split_pre_active = false;
+    bool split_pre_ever_hit = false;
 
     template <class IdPtr>
     __aicore__ bool resolve_token(uint32_t token, IdPtr ids, uint32_t& count) {
@@ -1116,6 +1120,7 @@ struct Engine {
         item.token = src->token;
         item.count = src->count;
         item.probed = src->probed;
+        item.acc_ready = src->acc_ready;
         for (uint32_t k = 0u; k < item.count; ++k) item.ids[k] = src->ids[k];
         return item;
     }
@@ -1165,7 +1170,7 @@ struct Engine {
                     auto* dst = cache + idx;
                     dst->token = tok;
                     dst->probed = 0u;
-                    dst->pad = 0u;
+                    dst->acc_ready = 0u;
                     uint32_t cnt = 0u;
                     for (uint32_t k = 0u; k < shape.num_topk; ++k) {
                         if (!(mask & (uint32_t{1} << k))) continue;
@@ -1212,7 +1217,7 @@ struct Engine {
                 auto* dst = cache + idx;
                 dst->token = sentinel_cursor;
                 dst->probed = 0u;
-                dst->pad = 0u;
+                dst->acc_ready = 0u;
                 uint32_t cnt = 0u;
                 for (uint32_t k = 0u; k < shape.num_topk; ++k) {
                     if (!(mask & (uint32_t{1} << k))) continue;
@@ -1283,6 +1288,8 @@ struct Engine {
         const uint32_t count = (T - begin < req) ? (T - begin) : req;
         io.prepare_sentinel_meta(begin, count);
         const auto& shape = io.run.shape;
+        const bool split_shared = io.uses_split_shared_reduce();
+        bool any_acc_ready = false;
         auto* cache = io.sentinel_cache();
         bool ok = true;
         for (uint32_t i = 0u; i < count; ++i) {
@@ -1297,7 +1304,10 @@ struct Engine {
             auto* dst = cache + idx;
             dst->token = tok;
             dst->probed = 0u;
-            dst->pad = 0u;
+            const bool acc_ready = split_shared &&
+                (io.load_routed_acc_epoch_relaxed(tok) == io.run.epoch);
+            dst->acc_ready = acc_ready ? 1u : 0u;
+            if (acc_ready) any_acc_ready = true;
             uint32_t cnt = 0u;
             for (uint32_t k = 0u; k < shape.num_topk; ++k) {
                 if (!(mask & (uint32_t{1} << k))) continue;
@@ -1315,8 +1325,69 @@ struct Engine {
             ++sentinel_pending_count;
         }
         io.finish_token_meta();
+        if (any_acc_ready) io.acquire_barrier();
         if (begin + count >= T) sentinel_dyn_exhausted = true;
         return ok;
+    }
+
+    __aicore__ bool fill_split_pre_batch() {
+        const auto& shape = io.run.shape;
+        auto* cache = io.sentinel_cache();
+        while (split_pre_cursor < split_pre_end && ~sentinel_pending_mask != 0ull) {
+            const uint32_t free_slots = kSentinelPendingWindow - sentinel_pending_count;
+            const uint32_t rem = split_pre_end - split_pre_cursor;
+            const uint32_t count = rem < free_slots ? rem : free_slots;
+            if (!count) break;
+            io.prepare_sentinel_meta(split_pre_cursor, count);
+            bool ok = true;
+            for (uint32_t i = 0u; i < count; ++i) {
+                const uint32_t tok = split_pre_cursor + i;
+                const uint32_t mask = io.sentinel_expect_cached(i);
+                if (shape.num_topk < 32u && mask >> shape.num_topk) {
+                    fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kReturnSlot, tok, 0, mask);
+                    ok = false;
+                    break;
+                }
+                uint32_t ids[kMaxTopk]{};
+                uint32_t cnt = 0u;
+                for (uint32_t k = 0u; k < shape.num_topk; ++k) {
+                    if (!(mask & (uint32_t{1} << k))) continue;
+                    const uint32_t u = io.sentinel_mapping_cached(i, k);
+                    if (u >= uint64_t{shape.num_topk} * shape.num_max_tokens_per_rank) {
+                        fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kReturnSlot, tok, 0, u);
+                        ok = false;
+                        break;
+                    }
+                    ids[cnt++] = u;
+                }
+                if (!ok) break;
+                // Skip 0-routed tokens: Phase 2 handles the single shared row directly.
+                if (cnt == 0u) continue;
+                const uint32_t idx = first_set_bit(~sentinel_pending_mask);
+                auto* dst = cache + idx;
+                dst->token = tok;
+                dst->probed = 0u;
+                dst->acc_ready = 0u;
+                dst->count = static_cast<uint16_t>(cnt);
+                for (uint32_t k = 0u; k < cnt; ++k) dst->ids[k] = ids[k];
+                sentinel_pending_mask |= uint64_t{1} << idx;
+                ++sentinel_pending_count;
+            }
+            io.finish_token_meta();
+            split_pre_cursor += count;
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    __aicore__ void finish_split_pre_phase() {
+        io.finish_reduce();
+        split_pre_active = false;
+        sentinel_pending_mask = 0u;
+        sentinel_pending_count = 0u;
+        sentinel_scan_cursor = 0u;
+        sentinel_stage = 0u;
+        sentinel_ever_hit = true;
     }
 
     __aicore__ bool init_sentinel_state(bool w_done, bool g_done, bool from_tail_wait) {
@@ -1335,6 +1406,10 @@ struct Engine {
         sentinel_stage = 0u;
         sentinel_streak = (w_done && id > 0u && id < g.send) ? kSentinelBatchLimit : 0u;
         sentinel_any_launched = false;
+        split_pre_active = false;
+        split_pre_cursor = 0u;
+        split_pre_end = 0u;
+        split_pre_ever_hit = false;
         if (sentinel_dynamic) {
             tokens = {0u, run.shape.num_tokens, 1u};
             next_token = 0u;
@@ -1359,9 +1434,27 @@ struct Engine {
                             ? (kFusedDispatchCombinePoolSize - g.send)
                             : g.reduce;
                     io.reset_inactive_bank(id - g.send, reset_workers);
-                    // Claim initial 16-token chunk [0..255) right at W_end so native
-                    // R0..R15 monitor earliest-arriving tokens with anchor probing.
-                    if (!sentinel_dyn_exhausted &&
+                    // Stage 17 (6+1 Split Routed+Shared): when shared experts are
+                    // enabled and G_end has not fired yet, native R cores statically
+                    // partition [0..T) and pre-reduce ready 6-routed rows into private
+                    // FP32 routed_acc[t] during W_end..G_end (zero contention on
+                    // Phase-2 sentinel_dyn_cursor, bit-exact).
+                    if (io.uses_split_shared_reduce() && !g_done && run.shape.num_tokens > 0u) {
+                        const uint32_t r_slot = id - g.send;
+                        const uint32_t T = run.shape.num_tokens;
+                        const uint32_t q = T / reset_workers;
+                        const uint32_t rem = T % reset_workers;
+                        split_pre_cursor = r_slot * q + (r_slot < rem ? r_slot : rem);
+                        split_pre_end = split_pre_cursor + q + (r_slot < rem ? 1u : 0u);
+                        if (split_pre_cursor < split_pre_end) {
+                            split_pre_active = true;
+                            if (!fill_split_pre_batch()) return false;
+                            if (sentinel_pending_mask == 0ull && split_pre_cursor >= split_pre_end) {
+                                split_pre_active = false;
+                            }
+                        }
+                    }
+                    if (!split_pre_active && !sentinel_dyn_exhausted &&
                         !claim_sentinel_dynamic_chunk(false, kSentinelDynEarlyChunkTokens))
                         return false;
                 }
@@ -1410,15 +1503,24 @@ struct Engine {
     }
 
     __aicore__ uint32_t run_sentinel_batch(uint64_t batch_mask, uint32_t shift,
-                                           bool speculative_mode, bool allow_fallback) {
+                                           bool speculative_mode, bool allow_fallback,
+                                           bool pre_routed_phase = false) {
         if (!batch_mask) return 0u;
         sentinel_any_launched = true;
+        const bool split_enabled = io.uses_split_shared_reduce();
+        auto item_mode = [&](const SentinelItem& it) -> uint8_t {
+            if (pre_routed_phase) return kSentinelModeRoutedToAcc;
+            return (split_enabled && it.acc_ready != 0u) ? kSentinelModeAccPlusShared : kSentinelModeFull;
+        };
+        uint32_t committed_toks[kSentinelPendingWindow];
+        uint32_t committed_n = 0u;
         uint64_t rot = shift ? ((batch_mask >> shift) | (batch_mask << (64u - shift))) : batch_mask;
         uint32_t cur_bit = first_set_bit(rot);
         rot &= ~(uint64_t{1} << cur_bit);
         uint32_t cur_idx = (cur_bit + shift) & 63u;
         SentinelItem cur = load_sentinel_item(cur_idx);
-        io.prefetch(sentinel_stage, cur.token, cur.ids, cur.count);
+        uint8_t cur_mode = item_mode(cur);
+        io.prefetch(sentinel_stage, cur.token, cur.ids, cur.count, cur_mode);
         bool has_prev = false;
         bool stop_after_next = false;
         uint32_t consecutive_misses = 0u;
@@ -1426,28 +1528,35 @@ struct Engine {
         uint32_t prev_out = 0u;
         uint32_t prev_idx = 0u;
         uint32_t prev_token = 0u;
+        uint8_t prev_mode = kSentinelModeFull;
         uint32_t launched = 0u;
         for (;;) {
             const uint32_t cur_stage = sentinel_stage;
             const bool will_continue = (rot != 0ull) && !stop_after_next;
             uint32_t next_idx = 0u;
             SentinelItem next{};
+            uint8_t next_mode = kSentinelModeFull;
             if (will_continue) {
                 const uint32_t next_bit = first_set_bit(rot);
                 rot &= ~(uint64_t{1} << next_bit);
                 next_idx = (next_bit + shift) & 63u;
                 next = load_sentinel_item(next_idx);
-                io.prefetch(cur_stage ^ 1u, next.token, next.ids, next.count);
+                next_mode = item_mode(next);
+                io.prefetch(cur_stage ^ 1u, next.token, next.ids, next.count, next_mode);
             }
-            const uint32_t out = io.reduce_sentinel_launch(cur.token, cur.ids, cur.count);
+            const uint32_t out = io.reduce_sentinel_launch(cur.token, cur.ids, cur.count, cur_mode);
             sentinel_stage = cur_stage ^ 1u;
             if (has_prev) {
-                const bool hit = io.reduce_sentinel_commit(prev_token, prev_out);
+                const bool hit = io.reduce_sentinel_commit(prev_token, prev_out, prev_mode);
                 if (hit) {
                     sentinel_pending_mask &= ~(uint64_t{1} << prev_idx);
                     if (sentinel_pending_count) --sentinel_pending_count;
                     if (!sentinel_dynamic && sentinel_remaining) --sentinel_remaining;
-                    ++sentinel_streak;
+                    if (pre_routed_phase) {
+                        committed_toks[committed_n++] = prev_token;
+                    } else {
+                        ++sentinel_streak;
+                    }
                     ++batch_hits;
                     consecutive_misses = 0u;
                 } else {
@@ -1467,21 +1576,31 @@ struct Engine {
             prev_out = out;
             prev_idx = cur_idx;
             prev_token = cur.token;
+            prev_mode = cur_mode;
             has_prev = (out != kNone);
             sentinel_scan_cursor = (cur_idx + 1u) & 63u;
             ++launched;
             if (!will_continue) break;
-            if ((launched & 7u) == 0u && io.local_stopped(true)) stop_after_next = true;
+            if (((launched & 7u) == 0u && io.local_stopped(true)) ||
+                (pre_routed_phase && (launched & 3u) == 0u &&
+                 io.load_relaxed(io.run.regions.g_end) == io.run.epoch)) {
+                stop_after_next = true;
+            }
             cur_idx = next_idx;
             cur = next;
+            cur_mode = next_mode;
         }
         if (has_prev) {
-            const bool hit = io.reduce_sentinel_commit(prev_token, prev_out);
+            const bool hit = io.reduce_sentinel_commit(prev_token, prev_out, prev_mode);
             if (hit) {
                 sentinel_pending_mask &= ~(uint64_t{1} << prev_idx);
                 if (sentinel_pending_count) --sentinel_pending_count;
                 if (!sentinel_dynamic && sentinel_remaining) --sentinel_remaining;
-                ++sentinel_streak;
+                if (pre_routed_phase) {
+                    committed_toks[committed_n++] = prev_token;
+                } else {
+                    ++sentinel_streak;
+                }
                 ++batch_hits;
             } else if (allow_fallback) {
                 ++consecutive_misses;
@@ -1489,6 +1608,9 @@ struct Engine {
                     sentinel_streak = 0u;
                 }
             }
+        }
+        if (pre_routed_phase && committed_n > 0u) {
+            io.publish_routed_acc_epochs(committed_toks, committed_n);
         }
         return batch_hits;
     }
@@ -1527,6 +1649,75 @@ struct Engine {
 
         if (sentinel_dynamic) {
             if (io.local_stopped(true)) return;
+            if (split_pre_active) {
+                if (io.load_relaxed(run.regions.g_end) == run.epoch) {
+                    finish_split_pre_phase();
+                } else {
+                    if (sentinel_pending_mask == 0ull && split_pre_cursor < split_pre_end) {
+                        if (!fill_split_pre_batch()) return;
+                    }
+                    if (sentinel_pending_mask == 0ull) {
+                        // All Phase-1 tokens for this R core are already pre-reduced;
+                        // wait quietly for G_end so we don't claim other R cores'
+                        // tokens in Phase 2 before they publish routed_acc_epoch.
+                        io.sentinel_backoff();
+                        return;
+                    } else {
+                        uint64_t probe_mask = sentinel_pending_mask;
+                        if (!split_pre_ever_hit) {
+                            uint64_t rem_bits = sentinel_pending_mask;
+                            probe_mask = 0u;
+                            for (uint32_t a = 0u; a < 4u && rem_bits != 0ull; ++a) {
+                                const uint32_t bit = first_set_bit(rem_bits);
+                                probe_mask |= uint64_t{1} << bit;
+                                rem_bits &= ~(uint64_t{1} << bit);
+                            }
+                        }
+                        uint64_t ready_mask = 0u;
+                        const uint32_t shift = sentinel_scan_cursor & 63u;
+                        const bool simt_ok = io.probe_sentinel_mask(probe_mask, ready_mask, false);
+                        if (!simt_ok) {
+                            uint64_t rot = probe_mask;
+                            auto* cache = io.sentinel_cache();
+                            while (rot) {
+                                const uint32_t idx = first_set_bit(rot);
+                                rot &= ~(uint64_t{1} << idx);
+                                auto item = load_sentinel_item(idx);
+                                const uint8_t prev_probed = item.probed;
+                                const bool ready = io.probe_token_coarse(
+                                    item.token, item.ids, item.count, item.probed, false);
+                                if (item.probed != prev_probed) cache[idx].probed = item.probed;
+                                if (ready) ready_mask |= uint64_t{1} << idx;
+                            }
+                        }
+                        if (ready_mask != 0ull) {
+                            const bool was_first = !split_pre_ever_hit;
+                            split_pre_ever_hit = true;
+                            if (was_first && simt_ok && probe_mask != sentinel_pending_mask) {
+                                uint64_t full_ready = 0u;
+                                if (io.probe_sentinel_mask(sentinel_pending_mask, full_ready, false)) {
+                                    ready_mask = full_ready;
+                                }
+                            }
+                            if (ready_mask != 0ull) {
+                                run_sentinel_batch(ready_mask, shift, false, false, true);
+                            }
+                            if (io.load_relaxed(run.regions.g_end) == run.epoch) {
+                                finish_split_pre_phase();
+                            }
+                            return;
+                        } else {
+                            if (!split_pre_ever_hit) {
+                                io.sentinel_pre_arrival_backoff();
+                            } else {
+                                io.sentinel_backoff();
+                                io.sentinel_backoff();
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
             const bool is_sender = (id > 0u && id < g.send);
             bool zero_probe_stream = is_sender;
             if (!is_sender && id >= g.send) {
@@ -1599,7 +1790,8 @@ struct Engine {
                             rot &= ~(uint64_t{1} << idx);
                             auto item = load_sentinel_item(idx);
                             const uint8_t prev_probed = item.probed;
-                            const bool ready = io.probe_token_coarse(item.token, item.ids, item.count, item.probed);
+                            const bool ready = io.probe_token_coarse(
+                                item.token, item.ids, item.acc_ready ? 0u : item.count, item.probed);
                             if (item.probed != prev_probed) cache[idx].probed = item.probed;
                             if (ready) ready_mask |= uint64_t{1} << idx;
                         }

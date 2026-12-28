@@ -1879,14 +1879,16 @@ void reset_workspace_for_epoch(
                                c_stage_img.data(), c_stage_img.size(), ACL_MEMCPY_HOST_TO_DEVICE, rt.stream),
               "upload c_send_staging");
 
-    // Build c_private_progress in a minimal host buffer using offset shift.
+    // Build c_private_progress control + routed_acc_epoch header in a minimal
+    // host buffer (skips uploading the uninitialized 20 MB FP32 routed_acc payload).
     std::fill(c_priv_img.begin(), c_priv_img.end(), 0u);
     if (temp.num_comm_channels > 0u) {
         p::RunConfig fake = temp;
         fake.regions.c_private_progress.offset = 0u;
+        fake.regions.c_private_progress.bytes = c_priv_img.size();
         c::prepare_host_channels(fake, c_priv_img.data(), c::full5_combine_total_workers(temp));
     }
-    acl_check(aclrtMemcpyAsync(ws_dev + regs.c_private_progress.offset, regs.c_private_progress.bytes,
+    acl_check(aclrtMemcpyAsync(ws_dev + regs.c_private_progress.offset, c_priv_img.size(),
                                c_priv_img.data(), c_priv_img.size(), ACL_MEMCPY_HOST_TO_DEVICE, rt.stream),
               "upload c_private_progress");
 }
@@ -2105,7 +2107,9 @@ void execute(Runtime& rt, const Full5Options& o) {
     std::vector<uint16_t> h_sf;
     std::vector<int64_t> h_ti;
     std::vector<float> h_tw;
-    std::vector<uint8_t> c_priv_img(static_cast<size_t>(run.regions.c_private_progress.bytes), 0u);
+    const auto c_priv_layout = c::private_layout(
+        run.shape, c::full5_combine_total_workers(run), run.flags);
+    std::vector<uint8_t> c_priv_img(static_cast<size_t>(c_priv_layout.zero_bytes), 0u);
     std::vector<uint8_t> c_stage_img(static_cast<size_t>(run.regions.c_send_staging.bytes), 0u);
 
     auto upload_inputs = [&](uint32_t epoch) {

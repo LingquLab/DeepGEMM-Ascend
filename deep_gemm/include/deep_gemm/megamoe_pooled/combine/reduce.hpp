@@ -41,17 +41,20 @@ template <typename Out, bool RMS>
 struct Reducer {
     const RunConfig& run;
     UBPlan ub;
+    uint64_t routed_acc_base = 0u;
     uint32_t task_index = 0, slice_index = 0, sentinel_out_index = 0;
 #ifdef DEEP_GEMM_COMBINE_D7
     __gm__ Timeline* timeline = nullptr;
 #endif
     bool prefetched[2]{}, input_used[2]{}, output_used[2]{}, sentinel_v_pending[2]{}, weight_loaded = false;
 
-    __aicore__ explicit Reducer(const RunConfig& r)
-        : run(r), ub(ub_plan(r.shape, std::is_same_v<Out, float>, RMS)) {}
+    __aicore__ explicit Reducer(const RunConfig& r, uint64_t acc_base = 0u)
+        : run(r), ub(ub_plan(r.shape, std::is_same_v<Out, float>, RMS)),
+          routed_acc_base(acc_base) {}
 
     __aicore__ void load_input(uint32_t stage, uint32_t t, const uint32_t* ids,
-                               uint32_t count, uint32_t base, uint32_t q) {
+                               uint32_t count, uint32_t base, uint32_t q,
+                               uint8_t mode = kSentinelModeFull) {
         if (input_used[stage]) {
             deep_gemm::wait<PIPE_V, PIPE_MTE2>(PipeEvent<PIPE_V, PIPE_MTE2>{stage});
             input_used[stage] = false;
@@ -60,14 +63,34 @@ struct Reducer {
         const uint64_t hidden = run.shape.hidden;
         const uint64_t stride_bytes = hidden * 2u;
         const uint64_t row_stride_elems = return_row_stride_elems(run.shape.hidden);
+        if (mode == kSentinelModeAccPlusShared) {
+            auto* acc_ub = reinterpret_cast<__ubuf__ float*>(static_cast<uintptr_t>(ub.input[stage]));
+            auto* acc_gm = reinterpret_cast<__gm__ float*>(
+                routed_acc_base + uint64_t{t} * routed_acc_row_stride_bytes(run.shape.hidden)) + base;
+            copy_gm_to_ub(acc_ub, acc_gm, 1, q, hidden * sizeof(float),
+                          asc_load_l2_cache_mode::NOTALLOC_KEEP);
+            auto* sh_ub = reinterpret_cast<__ubuf__ bfloat16_t*>(
+                static_cast<uintptr_t>(ub.input[stage]) + uint64_t{q} * sizeof(float));
+            auto* source = reinterpret_cast<__gm__ bfloat16_t*>(
+                run.workspace_base + run.regions.shared_out.offset +
+                shared_out_bank_offset(run.shape, run.epoch)) +
+                uint64_t{t} * row_stride_elems + base;
+            copy_gm_to_ub(sh_ub, source, 1, q, stride_bytes,
+                          asc_load_l2_cache_mode::NOTALLOC_DROP);
+            deep_gemm::notify<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{stage});
+            return;
+        }
         auto* return_base = reinterpret_cast<__gm__ bfloat16_t*>(
             run.workspace_base + run.regions.return_buf.offset +
             return_bank_offset(run.shape, run.epoch)) + base;
+        const auto l2_mode = (mode == kSentinelModeRoutedToAcc)
+            ? asc_load_l2_cache_mode::NOTALLOC_KEEP
+            : asc_load_l2_cache_mode::NOTALLOC_DROP;
         for (uint32_t k = 0; k < count; ++k) {
             copy_gm_to_ub(input + uint64_t{k} * q, return_base + uint64_t{ids[k]} * row_stride_elems,
-                          1, q, stride_bytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
+                          1, q, stride_bytes, l2_mode);
         }
-        if (run.shape.num_shared_experts) {
+        if (run.shape.num_shared_experts && mode != kSentinelModeRoutedToAcc) {
             auto* source = reinterpret_cast<__gm__ bfloat16_t*>(
                 run.workspace_base + run.regions.shared_out.offset +
                 shared_out_bank_offset(run.shape, run.epoch)) +
@@ -79,9 +102,9 @@ struct Reducer {
     }
 
     __aicore__ bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count,
-                                       uint8_t& probed) const {
+                                       uint8_t& probed, bool check_shared = true) const {
         if constexpr (RMS || std::is_same_v<Out, float>) {
-            (void)t; (void)ids; (void)count; (void)probed;
+            (void)t; (void)ids; (void)count; (void)probed; (void)check_shared;
             return true;
         } else {
             // Incremental coarse probe: when shared experts are enabled, check
@@ -93,7 +116,7 @@ struct Reducer {
             const uint32_t row_bytes = run.shape.hidden * 2u;
             const uint32_t tail_word_off = row_bytes - 4u;
             const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
-            if (run.shape.num_shared_experts) {
+            if (check_shared && run.shape.num_shared_experts) {
                 if (probed == 0u) {
                     const uint64_t sh_base = run.workspace_base + run.regions.shared_out.offset +
                         shared_out_bank_offset(run.shape, run.epoch) + tail_word_off;
@@ -130,15 +153,17 @@ struct Reducer {
         }
     }
 
-    // Stage 15C: 2-stage pipelined sentinel reduce split into non-blocking
+    // Stage 15C/17: 2-stage pipelined sentinel reduce split into non-blocking
     // launch (MTE2->V->status/output) and deferred commit (V->S check + MTE3),
     // eliminating the per-token PIPE_V->PIPE_S pipeline bubble.
-    __aicore__ uint32_t reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t count) {
+    __aicore__ uint32_t reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t count,
+                                               uint8_t mode = kSentinelModeFull) {
         if constexpr (RMS || std::is_same_v<Out, float>) {
-            (void)t; (void)ids; (void)count;
+            (void)t; (void)ids; (void)count; (void)mode;
             return kNone;
         } else {
             if (!ub.ok || ub.q < run.shape.hidden) return kNone;
+            if (mode == kSentinelModeRoutedToAcc && (!ub.acc_out[1] || !routed_acc_base)) return kNone;
             const uint32_t out = sentinel_out_index & 1u;
             ++sentinel_out_index;
             if (output_used[out]) {
@@ -149,14 +174,24 @@ struct Reducer {
             auto* status_buf = reinterpret_cast<__ubuf__ uint16_t*>(uintptr_t{kSentinelStatusOffset});
             const uint32_t stage = slice_index & 1u;
             if (prefetched[stage]) prefetched[stage] = false;
-            else load_input(stage, t, ids, count, 0, run.shape.hidden);
+            else load_input(stage, t, ids, count, 0, run.shape.hidden, mode);
             deep_gemm::wait<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{stage});
             auto* input = reinterpret_cast<__ubuf__ bfloat16_t*>(static_cast<uintptr_t>(ub.input[stage]));
 #ifdef DEEP_GEMM_COMBINE_D7
             if (timeline && !task_index)
                 DeviceMemOps::store64(&timeline->reduce_emit, DeviceMemOps::now_cycle());
 #endif
-            if (run.shape.num_shared_experts) {
+            if (mode == kSentinelModeRoutedToAcc) {
+                auto* acc_out = reinterpret_cast<__ubuf__ float*>(static_cast<uintptr_t>(ub.acc_out[out]));
+                mega_moe::vf_combine_reduce_sentinel_512b_tail<false>(
+                    input, acc_out, count, run.shape.hidden, status_buf, out);
+            } else if (mode == kSentinelModeAccPlusShared) {
+                auto* acc_in = reinterpret_cast<__ubuf__ float*>(static_cast<uintptr_t>(ub.input[stage]));
+                auto* sh_in = reinterpret_cast<__ubuf__ bfloat16_t*>(
+                    static_cast<uintptr_t>(ub.input[stage]) + uint64_t{run.shape.hidden} * sizeof(float));
+                mega_moe::vf_combine_add_shared_sentinel_512b_tail(
+                    acc_in, sh_in, output, run.shape.hidden, status_buf, out);
+            } else if (run.shape.num_shared_experts) {
                 mega_moe::vf_combine_reduce_sentinel_512b_tail<true>(
                     input, output, count, run.shape.hidden, status_buf, out);
             } else {
@@ -173,9 +208,10 @@ struct Reducer {
         }
     }
 
-    __aicore__ bool reduce_sentinel_commit(uint32_t t, uint32_t out) {
+    __aicore__ bool reduce_sentinel_commit(uint32_t t, uint32_t out,
+                                           uint8_t mode = kSentinelModeFull) {
         if constexpr (RMS || std::is_same_v<Out, float>) {
-            (void)t; (void)out;
+            (void)t; (void)out; (void)mode;
             return false;
         } else {
             if (out >= 2u || !sentinel_v_pending[out]) return false;
@@ -187,6 +223,17 @@ struct Reducer {
             deep_gemm::wait<PIPE_V, PIPE_MTE3>(PipeEvent<PIPE_V, PIPE_MTE3>{out + 2u});
             sentinel_v_pending[out] = false;
             if (sentinel_max == kCombineSentinelBF16) return false;
+            if (mode == kSentinelModeRoutedToAcc) {
+                auto* acc_out = reinterpret_cast<__ubuf__ float*>(static_cast<uintptr_t>(ub.acc_out[out]));
+                auto* dst = reinterpret_cast<__gm__ float*>(
+                    routed_acc_base + uint64_t{t} * routed_acc_row_stride_bytes(run.shape.hidden));
+                copy_ub_to_gm(dst, acc_out, 1, run.shape.hidden,
+                              uint64_t{run.shape.hidden} * sizeof(float),
+                              asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                deep_gemm::notify<PIPE_MTE3, PIPE_V>(PipeEvent<PIPE_MTE3, PIPE_V>{out + 2u});
+                output_used[out] = true;
+                return true;
+            }
             auto* output = reinterpret_cast<__ubuf__ Out*>(static_cast<uintptr_t>(ub.output[out]));
             copy_ub_to_gm(reinterpret_cast<__gm__ Out*>(run.output_y) + uint64_t{t} * run.shape.hidden,
                 output, 1, run.shape.hidden, uint64_t{run.shape.hidden} * sizeof(Out),
@@ -261,8 +308,9 @@ struct Reducer {
         }
     }
 
-    __aicore__ void prefetch(uint32_t stage, uint32_t t, const uint32_t* ids, uint32_t count) {
-        load_input(stage, t, ids, count, 0, run.shape.hidden);
+    __aicore__ void prefetch(uint32_t stage, uint32_t t, const uint32_t* ids, uint32_t count,
+                             uint8_t mode = kSentinelModeFull) {
+        load_input(stage, t, ids, count, 0, run.shape.hidden, mode);
         prefetched[stage] = true;
     }
 

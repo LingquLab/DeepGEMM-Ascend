@@ -292,13 +292,15 @@ struct Observer : c::DeviceIO<Out, RMS> {
         reduce_tokens += done;
         return done;
     }
-    __aicore__ uint32_t reduce_sentinel_launch(uint32_t token, const uint32_t* ids, uint32_t count) {
+    __aicore__ uint32_t reduce_sentinel_launch(uint32_t token, const uint32_t* ids, uint32_t count,
+                                               uint8_t mode = c::kSentinelModeFull) {
         start_reduce();
-        return Base::reduce_sentinel_launch(token, ids, count);
+        return Base::reduce_sentinel_launch(token, ids, count, mode);
     }
-    __aicore__ bool reduce_sentinel_commit(uint32_t token, uint32_t out) {
-        const bool done = Base::reduce_sentinel_commit(token, out);
-        reduce_tokens += done;
+    __aicore__ bool reduce_sentinel_commit(uint32_t token, uint32_t out,
+                                           uint8_t mode = c::kSentinelModeFull) {
+        const bool done = Base::reduce_sentinel_commit(token, out, mode);
+        if (mode != c::kSentinelModeRoutedToAcc) reduce_tokens += done;
         return done;
     }
     __aicore__ void private_store(uint64_t index, uint32_t value) {
@@ -534,10 +536,11 @@ struct Observer : c::DeviceIO<Out, RMS> {
         Base::drain_mte(why);
         mte_ticks += now() - start;
     }
-    __aicore__ void prefetch(uint32_t stage, uint32_t token, const uint32_t* ids, uint32_t count) {
+    __aicore__ void prefetch(uint32_t stage, uint32_t token, const uint32_t* ids, uint32_t count,
+                             uint8_t mode = c::kSentinelModeFull) {
         const auto start = now();
         if (!reducing) { mark(first_reduce, start); reducing = true; }
-        Base::prefetch(stage, token, ids, count);
+        Base::prefetch(stage, token, ids, count, mode);
         reduce_ticks += now() - start;
     }
     __aicore__ bool reduce(uint32_t token, const uint32_t* ids, uint32_t count) {
@@ -548,18 +551,20 @@ struct Observer : c::DeviceIO<Out, RMS> {
         if (result) ++reduce_tokens;
         return result;
     }
-    __aicore__ uint32_t reduce_sentinel_launch(uint32_t token, const uint32_t* ids, uint32_t count) {
+    __aicore__ uint32_t reduce_sentinel_launch(uint32_t token, const uint32_t* ids, uint32_t count,
+                                               uint8_t mode = c::kSentinelModeFull) {
         const auto start = now();
         if (!reducing) { mark(first_reduce, start); reducing = true; }
-        const uint32_t out = Base::reduce_sentinel_launch(token, ids, count);
+        const uint32_t out = Base::reduce_sentinel_launch(token, ids, count, mode);
         reduce_ticks += now() - start;
         return out;
     }
-    __aicore__ bool reduce_sentinel_commit(uint32_t token, uint32_t out) {
+    __aicore__ bool reduce_sentinel_commit(uint32_t token, uint32_t out,
+                                           uint8_t mode = c::kSentinelModeFull) {
         const auto start = now();
-        const bool result = Base::reduce_sentinel_commit(token, out);
+        const bool result = Base::reduce_sentinel_commit(token, out, mode);
         reduce_ticks += now() - start;
-        if (result) ++reduce_tokens;
+        if (result && mode != c::kSentinelModeRoutedToAcc) ++reduce_tokens;
         return result;
     }
     __aicore__ void private_store_relaxed(uint64_t index, uint32_t value) {

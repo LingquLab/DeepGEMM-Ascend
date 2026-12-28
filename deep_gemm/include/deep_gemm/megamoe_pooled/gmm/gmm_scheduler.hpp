@@ -51,7 +51,11 @@ static_assert(kGmm2WatermarkHi >= 1u);
 enum class GmmTaskFlags : uint32_t {
     kNone = 0u,
     kIsLastWeightReader = 1u << 0,
+    kSafeWeightDrop = 1u << 1,  // All prior blocks of (expert, layer) retired -> safe NOTALLOC_DROP on W1Pool/W2Pool
 };
+
+inline constexpr uint32_t kFlagGmmWeightDrop = 1u << 20;      // 1048576: zero-atomic retired-based tail NOTALLOC_DROP
+inline constexpr uint32_t kFlagGmmWeightDropGate = 1u << 21;  // 2097152: prefer deferring last block of (e,layer) until prior blocks retire
 
 // Avoid alignas(>8) on device stack structs (Bisheng 15.0.5 AIC stack alignment quirk).
 struct GmmTask {
@@ -1027,6 +1031,13 @@ public:
                                                                : experts[bt.expert].w2_dispatched_blocks;
                 if (prev_dispatched + 1u >= experts[bt.expert].total_blocks) {
                     task_flags |= static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader);
+                    if ((cfg.reserved & kFlagGmmWeightDrop) != 0u) {
+                        const uint32_t prev_retired = (layer == 1u) ? experts[bt.expert].w1_retired_blocks
+                                                                    : experts[bt.expert].w2_retired_blocks;
+                        if (prev_retired + 1u >= experts[bt.expert].total_blocks) {
+                            task_flags |= static_cast<uint32_t>(GmmTaskFlags::kSafeWeightDrop);
+                        }
+                    }
                 }
             } else if (!is_routed && (cfg.reserved & 131072u) != 0u && total_sh_blocks_ > 0u) {
                 const uint32_t prev_sh = (layer == 1u) ? sh_w1_dispatched_blocks_ : sh_w2_dispatched_blocks_;
@@ -1251,13 +1262,29 @@ public:
                 return cnt;
             };
 
-            auto publish_routed_gmm2 = [&](uint32_t& io_runnable, uint32_t min_reserve) __aicore__ {
+            const bool wdrop_gate_en =
+                ((cfg.reserved & (kFlagGmmWeightDrop | kFlagGmmWeightDropGate)) ==
+                 (kFlagGmmWeightDrop | kFlagGmmWeightDropGate)) &&
+                (hdr->active_jobs > 0u);
+            auto should_defer_last = [&](uint32_t e, uint32_t layer, bool defer_last) __aicore__ -> bool {
+                if (!defer_last || e >= L) return false;
+                if (experts[e].count_known == 0u || experts[e].total_blocks <= 1u) return false;
+                const uint32_t disp = (layer == 1u) ? experts[e].w1_dispatched_blocks
+                                                    : experts[e].w2_dispatched_blocks;
+                const uint32_t ret = (layer == 1u) ? experts[e].w1_retired_blocks
+                                                   : experts[e].w2_retired_blocks;
+                return (disp + 1u >= experts[e].total_blocks) &&
+                       (ret + 1u < experts[e].total_blocks);
+            };
+
+            auto publish_routed_gmm2 = [&](uint32_t& io_runnable, uint32_t min_reserve, bool defer_last) __aicore__ {
                 if (hdr->ready_gmm2_count == 0u || io_runnable <= min_reserve) return;
                 if (fast_mask) {
                     for (uint32_t e = 0u; e < L && mask_any(rt_g2_mask_) &&
                                           routed_queued < routed_cap &&
                                           io_runnable > min_reserve; ++e) {
                         if (!is_weight_ready_for_block(1u, e)) continue;
+                        if (should_defer_last(e, 2u, defer_last)) continue;
                         for (uint32_t w = 0u; w < 2u && routed_queued < routed_cap &&
                                               io_runnable > min_reserve; ++w) {
                             uint64_t rem = rt_g2_mask_[w];
@@ -1266,6 +1293,7 @@ public:
                                 rem &= (rem - 1ull);
                                 const uint32_t s = (w << 6u) | bit;
                                 if (slot_exp_[s] != e) continue;
+                                if (should_defer_last(e, 2u, defer_last)) break;
                                 if (slot_all_act_[s] != 0u) {
                                     if (!stage_block_job(s, 2u, O, true)) return;
                                     if (io_runnable > 0u) --io_runnable;
@@ -1292,6 +1320,7 @@ public:
                                       routed_queued < routed_cap &&
                                       io_runnable > min_reserve; ++e) {
                     if (!is_weight_ready_for_block(1u, e)) continue;
+                    if (should_defer_last(e, 2u, defer_last)) continue;
                     for (uint32_t s = 0u; s < B && hdr->ready_gmm2_count != 0u &&
                                           routed_queued < routed_cap &&
                                           io_runnable > min_reserve; ++s) {
@@ -1299,6 +1328,7 @@ public:
                         if (bt.kind != static_cast<uint32_t>(BlockKind::kRouted)) continue;
                         if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2)) continue;
                         if (bt.expert != e) continue;
+                        if (should_defer_last(e, 2u, defer_last)) break;
                         if (bt.all_act_seen != 0u) {
                             if (!stage_block_job(s, 2u, O, true)) return;
                             if (io_runnable > 0u) --io_runnable;
@@ -1316,8 +1346,9 @@ public:
                 }
             };
 
-            auto publish_routed_gmm1_for_expert = [&](uint32_t e, uint32_t max_queued) __aicore__ {
+            auto publish_routed_gmm1_for_expert = [&](uint32_t e, uint32_t max_queued, bool defer_last) __aicore__ {
                 if (e >= L || !is_weight_ready_for_block(0u, e)) return;
+                if (should_defer_last(e, 1u, defer_last)) return;
                 if (fast_mask) {
                     if (!mask_any(rt_g1_mask_)) return;
                     for (uint32_t w = 0u; w < 2u && routed_queued < max_queued; ++w) {
@@ -1327,6 +1358,7 @@ public:
                             rem &= (rem - 1ull);
                             const uint32_t s = (w << 6u) | bit;
                             if (slot_exp_[s] != e) continue;
+                            if (should_defer_last(e, 1u, defer_last)) return;
                             if (!stage_block_job(s, 1u, A_routed, true)) return;
                         }
                     }
@@ -1338,6 +1370,7 @@ public:
                     if (bt.kind != static_cast<uint32_t>(BlockKind::kRouted)) continue;
                     if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1)) continue;
                     if (bt.expert != e) continue;
+                    if (should_defer_last(e, 1u, defer_last)) return;
                     if (!stage_block_job(s, 1u, A_routed, true)) return;
                 }
             };
@@ -1356,7 +1389,7 @@ public:
             if (multi_tail_drain) {
                 for (uint32_t e = 0u; e < L && hdr->ready_gmm1_count != 0u &&
                                       routed_queued < routed_cap; ++e) {
-                    publish_routed_gmm1_for_expert(e, routed_cap);
+                    publish_routed_gmm1_for_expert(e, routed_cap, wdrop_gate_en);
                 }
                 hdr->gmm2_burst_active = 0u;
             }
@@ -1376,7 +1409,7 @@ public:
                 }
 
                 if (hdr->gmm2_burst_active != 0u && routed_queued < routed_cap) {
-                    publish_routed_gmm2(runnable_gmm2, 0u);
+                    publish_routed_gmm2(runnable_gmm2, 0u, wdrop_gate_en);
                     if (runnable_gmm2 == 0u) {
                         hdr->gmm2_burst_active = 0u;
                     }
@@ -1388,7 +1421,7 @@ public:
                 routed_queued < gmm1_cap) {
                 for (uint32_t e = 0u; e < L && hdr->ready_gmm1_count != 0u &&
                                       routed_queued < gmm1_cap; ++e) {
-                    publish_routed_gmm1_for_expert(e, gmm1_cap);
+                    publish_routed_gmm1_for_expert(e, gmm1_cap, wdrop_gate_en);
                 }
             }
 
@@ -1396,7 +1429,22 @@ public:
             //     immediately publish any runnable Routed GMM2 to keep AICs 100% busy.
             if (runnable_gmm2 > 0u && routed_queued < routed_cap &&
                 (routed_queued < gmm1_cap || hdr->ready_gmm1_count == 0u)) {
-                publish_routed_gmm2(runnable_gmm2, 0u);
+                publish_routed_gmm2(runnable_gmm2, 0u, wdrop_gate_en);
+            }
+
+            // 2e. Zero-bubble fallback for bit 21 last-block gate: if no non-deferred routed work
+            //     is queued and active_jobs is low (<= 2), release deferred last blocks immediately
+            //     so AICs never idle waiting for the final tile of an expert.
+            if (wdrop_gate_en && routed_queued == 0u && hdr->active_jobs <= 2u) {
+                if (runnable_gmm2 > 0u) {
+                    publish_routed_gmm2(runnable_gmm2, 0u, false);
+                }
+                if (hdr->ready_gmm1_count != 0u && routed_queued < gmm1_cap) {
+                    for (uint32_t e = 0u; e < L && hdr->ready_gmm1_count != 0u &&
+                                          routed_queued < gmm1_cap; ++e) {
+                        publish_routed_gmm1_for_expert(e, gmm1_cap, false);
+                    }
+                }
             }
         }
 

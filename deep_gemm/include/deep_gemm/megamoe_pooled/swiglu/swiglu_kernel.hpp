@@ -462,10 +462,13 @@ struct SwigluTileEngine {
             const uint32_t m0 = tile_idx * kTileM;
             const uint32_t tile_m = (valid - m0) < kTileM ? (valid - m0) : kTileM;
             const uint64_t gu_off = gu_elem_offset(s, a, m0, 0u, a_max);
+            // GU[s, a] is strictly single-consumer (read once by this SwiGLU AIV) and 1024 B/row
+            // (8x128 B cache-line isolated per slice); NOTALLOC_DROP discards dirty L2 lines after
+            // consumption so 63 MiB of transient GU never stalls L2 or writes back to HBM.
             copy_gm_to_ub(ub_gu[stage_idx], gu_base + gu_off,
                           tile_m, kBlockN * sizeof(bfloat16_t),
                           kBlockN * sizeof(bfloat16_t), kBlockN * sizeof(bfloat16_t),
-                          asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                          asc_load_l2_cache_mode::NOTALLOC_DROP);
             notify<PIPE_MTE2, PIPE_V>(kGuFull, stage_idx);
         };
 

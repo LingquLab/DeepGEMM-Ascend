@@ -402,10 +402,18 @@ public:
         const bool is_last_reader =
             ((!is_shared) || allow_shared_evict) &&
             ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader)) != 0u);
-        const asc_load_l2_cache_mode w_l2_hint =
+        const asc_load_l2_cache_mode wsf_l2_hint =
             (cfg.gmm_dynamic_l2_evict != 0u && is_last_reader)
                 ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
                 : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+        // Zero-atomic safe routed weight NOTALLOC_DROP (--gmm-opt bit 20 = 1048576):
+        // GmmDispatcher sets kSafeWeightDrop only when all prior blocks of (expert, layer) have
+        // already retired, guaranteeing this last block is the sole remaining reader of W1Pool/W2Pool.
+        const bool safe_w_drop =
+            (!is_shared) &&
+            ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kSafeWeightDrop)) != 0u);
+        const asc_load_l2_cache_mode w_pool_l2_hint =
+            safe_w_drop ? asc_load_l2_cache_mode::NOTALLOC_DROP : wsf_l2_hint;
         const asc_load_l2_cache_mode x_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
         const asc_store_l2_cache_mode out_l2_hint =
             (cfg.gmm_dynamic_l2_evict != 0u && is_linear1)
@@ -445,7 +453,7 @@ public:
                 kL1B[l1_stage_idx_].template ptr<uint8_t>(),
                 const_cast<__gm__ uint8_t*>(w_slice_base + static_cast<uint64_t>(k_idx) * kBlockN),
                 1, kBlockN * valid_k, 0, 0, false,
-                w_l2_hint,
+                w_pool_l2_hint,
                 kBlockN * kBlockK, kBlockN * kBlockK);
 
             const bool load_sf_chunk = (sf_pair_idx % kNumSFPairsPerChunk == 0u);
@@ -456,7 +464,7 @@ public:
                     gm_ptr<int16_t, Major::MN>(
                         kBlockN,
                         reinterpret_cast<uintptr_t>(wsf_slice_base + static_cast<uint64_t>(sf_pair_idx) * kBlockN)),
-                    kBlockN, num_chunk_pairs, w_l2_hint);
+                    kBlockN, num_chunk_pairs, wsf_l2_hint);
             }
 
             // 2. For GMM2, wait on ActReady[s, k_block] == task.gen before reading X2/SF2

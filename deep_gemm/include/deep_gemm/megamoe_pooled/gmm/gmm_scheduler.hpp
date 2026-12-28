@@ -291,6 +291,11 @@ public:
     uint32_t next_b_gen = 1u;
     uint32_t abort_scan_cursor = 0u;
     uint32_t routed_gmm2_dispatched_ = 0u;
+    uint32_t total_sh_blocks_ = 0u;
+    uint32_t sh_w1_dispatched_blocks_ = 0u;
+    uint32_t sh_w2_dispatched_blocks_ = 0u;
+    uint32_t sh_w2_retired_blocks_ = 0u;
+    uint64_t wfree_published_mask_ = 0ull;
     bool external_dispatcher = false;
     // Compact on-stack bitmasks & slot cache (~1.0 KiB, zero alignas>8) eliminate O(B) / O(L*B)
     // GM scalar scans of blocks[0..B-1] on every GmmDispatcher::step() when B <= kFastMaskSlots.
@@ -315,6 +320,12 @@ public:
     }
     __aicore__ void reset_fast_masks() {
         routed_gmm2_dispatched_ = 0u;
+        total_sh_blocks_ = (cfg.shape.num_shared_experts > 0u && cfg.shape.num_tokens > 0u)
+            ? ((cfg.shape.num_tokens + kBlockM - 1u) / kBlockM) : 0u;
+        sh_w1_dispatched_blocks_ = 0u;
+        sh_w2_dispatched_blocks_ = 0u;
+        sh_w2_retired_blocks_ = 0u;
+        wfree_published_mask_ = 0ull;
         wait_x_mask_[0] = wait_x_mask_[1] = 0ull;
         sh_g1_mask_[0] = sh_g1_mask_[1] = 0ull;
         sh_g2_mask_[0] = sh_g2_mask_[1] = 0ull;
@@ -373,6 +384,9 @@ public:
         hdr->job_tail_shadow = 0u;
         hdr->active_jobs = 0u;
         hdr->active_routed_jobs = 0u;
+        if (total_sh_blocks_ == 0u) {
+            publish_l2_window_free(2u);
+        }
         hdr->gmm2_burst_active = 0u;
         hdr->unknown_experts = L;
         hdr->wait_x_count = 0u;
@@ -398,6 +412,9 @@ public:
         hdr->job_tail_shadow = 0u;
         hdr->active_jobs = 0u;
         hdr->active_routed_jobs = 0u;
+        if (total_sh_blocks_ == 0u) {
+            publish_l2_window_free(2u);
+        }
         hdr->gmm2_burst_active = 0u;
         hdr->unknown_experts = L;
         hdr->wait_x_count = 0u;
@@ -454,7 +471,11 @@ public:
                 m.first = d_first; m.valid = d_valid;
                 m.num_tiles = A_shared; m.split_n = split_n;
                 m.layer = 1u; m.kind = static_cast<uint32_t>(BlockKind::kShared);
-                m.flags = 0u; m.allow_w0 = 1u;
+                const bool l2_win3 = (cfg.reserved & 131072u) != 0u;
+                m.flags = (l2_win3 && total_sh > 0u && (sh_w1_dispatched_blocks_ + 1u >= total_sh))
+                    ? static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader) : 0u;
+                m.allow_w0 = 1u;
+                ++sh_w1_dispatched_blocks_;
                 auto& job = hdr->jobs[idx];
                 store_block_job_meta<MemOps>(&job, m);
                 MemOps::store32(&job.claim_dom0.value, kGmmClaimDoneSentinel - split_n);
@@ -576,6 +597,20 @@ public:
         return false;
     }
 
+    // L2 3-expert sliding-window gate (--gmm-opt bit 17 = 131072):
+    // publish w1_free[next_e] = w2_free[next_e] = 1 once the exiting expert retires its last GMM2 block.
+    __aicore__ void publish_l2_window_free(uint32_t next_e) {
+        if ((cfg.reserved & 131072u) == 0u || next_e >= L) return;
+        if (next_e < 64u) {
+            const uint64_t bit = 1ull << next_e;
+            if ((wfree_published_mask_ & bit) != 0ull) return;
+            wfree_published_mask_ |= bit;
+        }
+        MemOps::barrier_ddr();
+        MemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.w1_free, next_e), 1u);
+        MemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.w2_free, next_e), 1u);
+    }
+
     // Retire completed block-layer jobs from [job_head_shadow .. job_tail_shadow).
     // Scans at most active_jobs (~8-16 entries, 10x fewer than per-tile polling).
     __aicore__ bool retire_completed_jobs() {
@@ -614,6 +649,15 @@ public:
             } else if (sh.layer == 2u) {
                 if (bt.kind == static_cast<uint32_t>(BlockKind::kRouted)) {
                     ++experts[bt.expert].w2_retired_blocks;
+                    if (experts[bt.expert].count_known != 0u &&
+                        experts[bt.expert].w2_retired_blocks >= experts[bt.expert].total_blocks) {
+                        publish_l2_window_free(bt.expert + 3u);
+                    }
+                } else {
+                    ++sh_w2_retired_blocks_;
+                    if (sh_w2_retired_blocks_ >= total_sh_blocks_) {
+                        publish_l2_window_free(2u);
+                    }
                 }
                 // All O ZReady[s,j]=g and all PIPE_MTE2/PIPE_FIX retired before GDone[s]=g
                 MemOps::barrier_ddr();
@@ -654,6 +698,9 @@ public:
                     experts[e].count_known = 1u;
                     --hdr->unknown_experts;
                     progressed = true;
+                    if (experts[e].w2_retired_blocks >= cnt) {
+                        publish_l2_window_free(e + 3u);
+                    }
                     if (experts[e].discovered_blocks > cnt) {
                         trigger_abort(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock,
                                       e, cnt, experts[e].discovered_blocks);
@@ -981,6 +1028,11 @@ public:
                 if (prev_dispatched + 1u >= experts[bt.expert].total_blocks) {
                     task_flags |= static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader);
                 }
+            } else if (!is_routed && (cfg.reserved & 131072u) != 0u && total_sh_blocks_ > 0u) {
+                const uint32_t prev_sh = (layer == 1u) ? sh_w1_dispatched_blocks_ : sh_w2_dispatched_blocks_;
+                if (prev_sh + 1u >= total_sh_blocks_) {
+                    task_flags |= static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader);
+                }
             }
             const uint32_t seq = hdr->job_tail_shadow;
             const uint32_t idx = seq & kGmmJobRingMask;
@@ -1025,6 +1077,9 @@ public:
                     ++experts[bt.expert].w2_dispatched_blocks;
                     ++routed_gmm2_dispatched_;
                 }
+            } else {
+                if (layer == 1u) ++sh_w1_dispatched_blocks_;
+                else ++sh_w2_dispatched_blocks_;
             }
             if (layer == 1u) {
                 --hdr->ready_gmm1_count;
@@ -1048,7 +1103,8 @@ public:
         const uint32_t occupied_slots_pre =
             hdr->wait_x_count + hdr->ready_gmm1_count + hdr->ready_gmm2_count + hdr->active_jobs;
         const bool slots_tight_pre = more_blocks_coming && (B <= occupied_slots_pre + 4u);
-        const bool shared_gmm2_p1 = (hdr->num_workers <= 1u) || slots_tight_pre;
+        const bool l2_window3 = (cfg.reserved & 131072u) != 0u;
+        const bool shared_gmm2_p1 = (hdr->num_workers <= 1u) || slots_tight_pre || l2_window3;
 
         auto try_stage_shared_gmm2 = [&](uint32_t s) __aicore__ -> bool {
             if (fast_mask) {

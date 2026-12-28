@@ -18,6 +18,10 @@
 //       * bits 12..13 (4096 / 8192): quiet startup delay before Pool W begins expanding (all W AIVs
 //         backoff silently with zero GM reads so SharedGMM1 cold-L2 + Dispatch open contention-free):
 //         01 -> 35 us (4096), 10 -> 50 us (8192), 11 -> 65 us (12288) at 1 GHz system cycle.
+//       * bit 17 (131072): L2 3-expert sliding window (initial {SE, e0, e1}; for e >= 2, expand
+//         1-by-1 (W1 then W2) at full pool_size only after Pool G retires the exiting expert via
+//         w1_free[e] / w2_free[e] == 1).
+//       * bit 18 (262144): Pool W writes expanded FP8 weights with NORMAL_LAST_VICTIM (keep hot in L2).
 //   - Optional non-blocking empty skip when ExpertBlockCount[e] is already published as 0,
 //     still publishing W1Ready[e] = 1 / W2Ready[e] = 1 so Pool G cleanly observes all L slots.
 //   - K-dimension sharding at K32 granularity across active workers (GMM1: exact 320 rows
@@ -319,6 +323,8 @@ __aicore__ inline void run_weights_worker(
                MemOps::load32(local_stop_sig) == plan.epoch;
     };
 
+    const bool l2_window3 = (plan.reserved & 131072u) != 0u;
+
     auto effective_k32_range = [&](uint32_t K, uint32_t expert, uint32_t layer) __aicore__ -> K32Range {
         uint32_t eff_workers = pool_size;
         if (expert < 2u) {
@@ -326,7 +332,7 @@ __aicore__ inline void run_weights_worker(
                 // Bit 11 (2048): half-core pacing (8 AIVs on 16W) for Stage 1 (e0, e1)
                 eff_workers = pool_size / 2u;
             }
-        } else {
+        } else if (!l2_window3) {
             if ((plan.reserved & 128u) != 0u && expert < 4u && pool_size >= 4u) {
                 // Bit 7 (128): quarter-core pacing (4 AIVs) for W1[3], W2[2], W2[3] during Dispatch
                 // peak t=105..255us; keep W1[2] (expert==2, layer==0) at half-core (8 AIVs) so it
@@ -344,7 +350,8 @@ __aicore__ inline void run_weights_worker(
         const uint32_t L = plan.local_experts;
         const uint32_t total_slots = kWeightLayers * L;
         const bool alt_single = (plan.reserved & 16u) != 0u;
-        const bool wait_dend_tail = (plan.reserved & 64u) != 0u && plan.d_end.bytes >= sizeof(uint32_t);
+        const bool wait_dend_tail = (!l2_window3) && (plan.reserved & 64u) != 0u &&
+                                    plan.d_end.bytes >= sizeof(uint32_t);
         bool d_end_observed = false;
         uint32_t step_seq = 0u;
         uint32_t expand_seq = 0u;
@@ -359,8 +366,8 @@ __aicore__ inline void run_weights_worker(
 
             uint32_t best_layer = 0u;
             uint32_t best_expert = 0u;
-            if (alt_single) {
-                // 1-by-1 alternating: (e=0,W1), (e=0,W2), (e=1,W1), (e=1,W2), ...
+            if (alt_single || (l2_window3 && idx >= 4u)) {
+                // 1-by-1 alternating: (e,W1) then (e,W2) so L2 window fills one incoming expert cleanly.
                 best_layer = idx & 1u;
                 best_expert = idx >> 1u;
             } else {
@@ -377,6 +384,49 @@ __aicore__ inline void run_weights_worker(
             const uint32_t best_slot = best_expert;
             constexpr uint32_t round = 1u;
             const bool is_last_slot = (idx + 1u == total_slots);
+
+            // L2 3-expert sliding-window gate (--gmm-opt bit 17 = 131072):
+            // wait quietly until Pool G retires the exiting expert (SE -> e2, e0 -> e3, ...)
+            // and publishes w1_free[best_expert] / w2_free[best_expert] == 1.
+            if (l2_window3 && best_expert >= 2u) {
+                const auto& free_reg = plan.layer_free_region(best_layer);
+                if (free_reg.bytes >= static_cast<uint64_t>(best_expert + 1u) * kSignalStrideBytes) {
+                    const uint64_t wf_t0 = (my_wt != nullptr) ? MemOps::now_cycle() : 0u;
+                    auto* free_sig = signal_ptr(plan.workspace_base, free_reg, best_expert);
+                    uint32_t spin = 0u;
+                    while (MemOps::load32(free_sig) != 1u) {
+                        if (MemOps::load32(local_stop_sig) == plan.epoch) {
+                            failed = true;
+                            break;
+                        }
+                        if ((spin & 7u) == 7u) {
+                            if (forward_worker_errors_fast<MemOps>(plan, pool_size, coord, abort_scan)) {
+                                failed = true;
+                                break;
+                            }
+                            if (timed_out()) {
+                                publish_weights_error<MemOps>(
+                                    plan, ErrorCode::kWaitTimeout, ObjectKind::kWeightSlot,
+                                    best_layer * L + best_slot, 1u, MemOps::load32(free_sig)
+                                );
+                                failed = true;
+                                break;
+                            }
+                        }
+                        ++spin;
+                        MemOps::backoff(1000u);
+                    }
+                    if (my_wt != nullptr && wf_t0 != 0u) {
+                        const uint64_t wf_t1 = MemOps::now_cycle();
+                        if (wf_t1 >= wf_t0 + 200u) {
+                            record_w_trace(wf_t0, wf_t1, WeightsTraceKind::kWaitWFree,
+                                           best_expert, best_slot, best_layer);
+                        }
+                    }
+                    if (failed) break;
+                    MemOps::barrier_ddr();
+                }
+            }
 
             // Optional HBM-contention mitigation (--gmm-opt bit 6 = 64):
             // wait for Dispatch DEnd before expanding tail pair (e >= 4) so Pool W never collides

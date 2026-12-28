@@ -398,8 +398,9 @@ public:
         // NOTALLOC_DROP, because W1Pool/W2Pool are written by AIV MTE3 into dirty L2 lines and a
         // faster last-dispatched sibling block (e.g., tail valid=3) can overtake a concurrent 128-row
         // block of the same expert.
+        const bool allow_shared_evict = ((cfg.reserved & 131072u) != 0u);
         const bool is_last_reader =
-            (!is_shared) &&
+            ((!is_shared) || allow_shared_evict) &&
             ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader)) != 0u);
         const asc_load_l2_cache_mode w_l2_hint =
             (cfg.gmm_dynamic_l2_evict != 0u && is_last_reader)

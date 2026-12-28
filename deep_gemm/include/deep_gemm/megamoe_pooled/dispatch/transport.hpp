@@ -1237,10 +1237,13 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
         ring.handoff(in_st);
         const uint32_t x_bytes = pack_len * H;
         const uint32_t scale_bytes = pack_len * sf_bytes;
+        const auto x1_store_mode = ((run.reserved & 524288u) != 0u)
+            ? asc_store_l2_cache_mode::NOTALLOC_CLEAN
+            : kWriteThroughShare;
         copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(x1_slot_base + uint64_t{m} * H)),
-                      ub_x, 1u, x_bytes, x_bytes, kWriteThroughShare);
+                      ub_x, 1u, x_bytes, x_bytes, x1_store_mode);
         copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(sf1_slot_base + uint64_t{m} * sf_bytes)),
-                      ub_sf, 1u, scale_bytes, scale_bytes, kWriteThroughShare);
+                      ub_sf, 1u, scale_bytes, scale_bytes, x1_store_mode);
         ring.release(in_st);
         m += pack_len;
     }

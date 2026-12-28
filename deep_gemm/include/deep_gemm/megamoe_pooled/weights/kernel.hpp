@@ -103,8 +103,10 @@ struct AivK32DoubleBufferExpander {
                 notify<PIPE_V, PIPE_MTE3>(ev_out_full, buf);
 
                 wait<PIPE_V, PIPE_MTE3>(ev_out_full, buf);
-                copy_ub_to_gm(dst, expanded[buf], 1u, out_bytes, out_bytes,
-                              asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                const auto w_store_mode = ((plan.reserved & 262144u) != 0u)
+                    ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM
+                    : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
+                copy_ub_to_gm(dst, expanded[buf], 1u, out_bytes, out_bytes, w_store_mode);
                 notify<PIPE_MTE3, PIPE_V>(ev_out_empty, buf);
 
                 k32 += chunk;

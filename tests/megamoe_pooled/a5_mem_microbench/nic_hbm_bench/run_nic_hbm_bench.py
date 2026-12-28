@@ -34,15 +34,17 @@ def csv_to_markdown(csv_path: Path, md_path: Path, header_note: str):
     with md_path.open("w", encoding="utf-8") as out:
         out.write("# Ascend A5 NIC-vs-HBM 访存带宽争抢量化测试报告\n\n")
         out.write(f"> {header_note}\n\n")
-        out.write("| Group | Case | Dir | QP | MsgB | Side | AIV Probe | Ac | AIC | NIC p50 (us) | NIC p95 (us) | NIC BW (GB/s) | TX Int (GB/s) | RX Int (GB/s) | Slowdown |\n")
-        out.write("| :--- | :--- | :--- | ---: | ---: | :--- | :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: |\n")
+        out.write("| Group | Case | Dir | QP | MsgB | Side | AIV Probe | Ac | AIC | NIC p50 (us) | NIC p95 (us) | Post (us) | CQE (us) | NIC BW (GB/s) | TX Int (GB/s) | RX Int (GB/s) | Slowdown |\n")
+        out.write("| :--- | :--- | :--- | ---: | ---: | :--- | :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
         for r in rows:
             tx_int = float(r["tx_int_aiv_gbps"]) + float(r["tx_int_aic_gbps"])
             rx_int = float(r["rx_int_aiv_gbps"]) + float(r["rx_int_aic_gbps"])
+            post_us = r.get("nic_post_p50_us", "-")
+            cqe_us = r.get("nic_cqe_p50_us", "-")
             out.write(
                 f"| {r['group']} | `{r['case_name']}` | {r['traffic']} | {r['nic_qps']} | {r['msg_bytes']} | "
                 f"{r['int_side']} | {r['int_aiv_probe']} | {r['int_aiv_cores']} | {r['int_aic_kind']} | "
-                f"{r['nic_p50_us']} | {r['nic_p95_us']} | **{r['nic_bw_gbps']}** | "
+                f"{r['nic_p50_us']} | {r['nic_p95_us']} | {post_us} | {cqe_us} | **{r['nic_bw_gbps']}** | "
                 f"{tx_int:.1f} | {rx_int:.1f} | **{float(r['nic_slowdown_pct']):+.1f}%** |\n"
             )
 
@@ -60,6 +62,8 @@ def main():
     ap.add_argument("--transport", choices=("clos", "mesh"), default="clos")
     ap.add_argument("--qp-ports", choices=("auto", "six"), default="auto")
     ap.add_argument("--suite", choices=("quick", "full", "e0"), default="quick")
+    ap.add_argument("--wqe-store", choices=("wt", "notalloc"), default="wt",
+                    help="SQ ring store L2 cache mode: wt (kWriteThroughShare) or notalloc (NOTALLOC_CLEAN)")
     ap.add_argument("--nic-qps", type=int, default=8)
     ap.add_argument("--total-mb", type=int, default=32)
     ap.add_argument("--warmup", type=int, default=2)
@@ -115,6 +119,7 @@ def main():
             "--transport", args.transport,
             "--qp-ports", args.qp_ports,
             "--suite", args.suite,
+            "--wqe-store", args.wqe_store,
             "--nic-qps", str(args.nic_qps),
             "--total-mb", str(args.total_mb),
             "--warmup", str(args.warmup),
@@ -164,8 +169,8 @@ def main():
     if args.node_rank == 0 and out_csv.exists():
         note = (
             f"world={world} ({args.nnodes}N x {args.local_ranks}P), transport={args.transport}, "
-            f"suite={args.suite}, nic_qps={args.nic_qps}, bulk={args.total_mb} MiB, "
-            f"cold_l2={args.cold_l2}, trials={args.trials}"
+            f"wqe_store={args.wqe_store}, suite={args.suite}, nic_qps={args.nic_qps}, "
+            f"bulk={args.total_mb} MiB, cold_l2={args.cold_l2}, trials={args.trials}"
         )
         csv_to_markdown(out_csv, out_md, note)
         print(f"\nDONE!\n  CSV : {out_csv}\n  MD  : {out_md}")

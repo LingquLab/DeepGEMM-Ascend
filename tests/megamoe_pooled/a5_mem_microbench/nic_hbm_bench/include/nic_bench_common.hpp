@@ -92,8 +92,8 @@ struct alignas(64) NicWorkerOut {
     uint64_t t_end;
     uint64_t dur_cycles;
     uint64_t bytes_moved;
-    uint64_t aux_a;          // NIC: WQEs posted; Int: meas_window_cycles
-    uint64_t aux_b;          // NIC: CQEs polled; Int: meas_window_bytes
+    uint64_t aux_a;          // NIC: post_cycles (WQE build + SQ write + DB); Int: meas_window_cycles
+    uint64_t aux_b;          // NIC: cqe_cycles (pure CQE wait/drain); Int: meas_window_bytes
     uint32_t role;           // 1=NIC_TX, 2=NIC_RX_COORD, 3=INT_AIV, 4=INT_AIC
     uint32_t status;         // 0=OK, non-zero=error/timeout code
 };
@@ -129,7 +129,7 @@ struct alignas(64) NicBenchArgs {
     uint32_t int_aic_kind;         // AicIntKind
     uint32_t int_aic_cores;        // 0..32 AIC cores
     uint32_t int_backoff_cyc;      // Optional pacing cycles per 64 KiB chunk (0 = full speed)
-    uint32_t flags;                // bit0: ordered_all_batches (0=RO mid + SO final, 1=SO every batch)
+    uint32_t flags;                // bit0: ordered_all_batches, bit1: wqe_store_notalloc (0=kWriteThroughShare, 1=NOTALLOC_CLEAN)
 
     uint64_t int_buf_a_gm;         // 128 MiB HBM read buffer
     uint64_t int_buf_b_gm;         // 128 MiB HBM write / dirty L2 overflow buffer

@@ -108,6 +108,7 @@ struct Options {
     std::string transport = "clos";   // clos (32-QP shared URMA) | mesh (intra-node FullMesh)
     std::string qp_ports = "auto";    // auto | six
     std::string suite = "quick";      // quick | full | e0
+    std::string wqe_store = "wt";     // wt (kWriteThroughShare) | notalloc (NOTALLOC_CLEAN)
     uint32_t warmup = 2u;
     uint32_t trials = 7u;
     uint32_t cold_l2 = 1u;
@@ -141,6 +142,7 @@ Options parse_args(int argc, char** argv) {
         else if (k == "--transport") o.transport = next();
         else if (k == "--qp-ports") o.qp_ports = next();
         else if (k == "--suite") o.suite = next();
+        else if (k == "--wqe-store") o.wqe_store = next();
         else if (k == "--warmup") o.warmup = static_cast<uint32_t>(std::stoul(next()));
         else if (k == "--trials") o.trials = static_cast<uint32_t>(std::stoul(next()));
         else if (k == "--cold-l2") o.cold_l2 = static_cast<uint32_t>(std::stoul(next()));
@@ -154,6 +156,7 @@ Options parse_args(int argc, char** argv) {
     require(o.world() >= 2u && (o.world() % 2u) == 0u, "world_size must be even and >= 2");
     require(o.nic_qps >= 1u && o.nic_qps <= kMaxNicQps, "--nic-qps must be in [1, 16]");
     require(o.transport == "clos" || o.transport == "mesh", "--transport must be clos or mesh");
+    require(o.wqe_store == "wt" || o.wqe_store == "notalloc", "--wqe-store must be wt or notalloc");
     return o;
 }
 
@@ -197,6 +200,8 @@ struct RankTrialMetric {
     uint32_t am_receiver;
     uint32_t err_code;
     double nic_us;
+    double nic_post_us;
+    double nic_cqe_us;
     double nic_bw_gbps;
     double int_aiv_gbps;
     double int_aic_gbps;
@@ -442,7 +447,7 @@ RankTrialMetric run_one_trial(Runtime& rt, const BenchCase& bc, uint64_t trial_s
     ka.int_aic_kind = run_int ? static_cast<uint32_t>(bc.aic_kind) : 0u;
     ka.int_aic_cores = run_int ? bc.aic_cores : 0u;
     ka.int_backoff_cyc = 0u;
-    ka.flags = 0u;
+    ka.flags = (o.wqe_store == "notalloc") ? 2u : 0u;
 
     ka.int_buf_a_gm = reinterpret_cast<uintptr_t>(rt.d_int_a);
     ka.int_buf_b_gm = reinterpret_cast<uintptr_t>(rt.d_int_b);
@@ -474,18 +479,28 @@ RankTrialMetric run_one_trial(Runtime& rt, const BenchCase& bc, uint64_t trial_s
     m.am_receiver = am_receiver ? 1u : 0u;
 
     // Aggregate NIC timing across active QPs (wall-clock: max t_end - min t_start)
+    // and capture post vs CQE-wait breakdown from the critical-path (slowest) QP.
     uint64_t nic_min_s = UINT64_MAX, nic_max_e = 0ull, nic_bytes = 0ull;
+    uint64_t crit_dur = 0ull, crit_post_cyc = 0ull, crit_cqe_cyc = 0ull;
     const uint32_t nic_slots = am_sender ? eff_qps : 1u;
     for (uint32_t w = 0u; w < nic_slots; ++w) {
         m.err_code |= h_out[w].status;
         if (h_out[w].t_end > h_out[w].t_start) {
             nic_min_s = std::min(nic_min_s, h_out[w].t_start);
             nic_max_e = std::max(nic_max_e, h_out[w].t_end);
+            const uint64_t d = h_out[w].t_end - h_out[w].t_start;
+            if (d >= crit_dur) {
+                crit_dur = d;
+                crit_post_cyc = h_out[w].aux_a;
+                crit_cqe_cyc = h_out[w].aux_b;
+            }
         }
         nic_bytes += h_out[w].bytes_moved;
     }
     if (nic_max_e > nic_min_s) {
         m.nic_us = static_cast<double>(nic_max_e - nic_min_s) / static_cast<double>(kCyclesPerUs);
+        m.nic_post_us = static_cast<double>(crit_post_cyc) / static_cast<double>(kCyclesPerUs);
+        m.nic_cqe_us = static_cast<double>(crit_cqe_cyc) / static_cast<double>(kCyclesPerUs);
         const double bytes_dir = (bc.traffic == TrafficMode::kBidir) ? (2.0 * static_cast<double>(nic_bytes))
                                                                      : static_cast<double>(nic_bytes);
         m.nic_bw_gbps = (bytes_dir / 1e9) / (m.nic_us * 1e-6);
@@ -730,9 +745,9 @@ int main(int argc, char** argv) {
         rt.init(opt);
 
         if (opt.rank() == 0u) {
-            std::printf("[NIC-HBM-BENCH] world=%u (nnodes=%u x local=%u) transport=%s suite=%s qps=%u bulk=%uMiB cold_l2=%u trials=%u\n",
-                        opt.world(), opt.nnodes, opt.local_ranks, opt.transport.c_str(), opt.suite.c_str(),
-                        rt.use_mesh ? 1u : opt.nic_qps, opt.total_mb, opt.cold_l2, opt.trials);
+            std::printf("[NIC-HBM-BENCH] world=%u (nnodes=%u x local=%u) transport=%s wqe_store=%s suite=%s qps=%u bulk=%uMiB cold_l2=%u trials=%u\n",
+                        opt.world(), opt.nnodes, opt.local_ranks, opt.transport.c_str(), opt.wqe_store.c_str(),
+                        opt.suite.c_str(), rt.use_mesh ? 1u : opt.nic_qps, opt.total_mb, opt.cold_l2, opt.trials);
             std::fflush(stdout);
         }
 
@@ -744,16 +759,16 @@ int main(int argc, char** argv) {
         if (opt.rank() == 0u && !opt.out_csv.empty()) {
             csv.open(opt.out_csv);
             require(csv.is_open(), "failed to open --out-csv: " + opt.out_csv);
-            csv << "group,case_name,traffic,nic_qps,msg_bytes,total_tx_bytes,int_side,int_aiv_probe,int_aiv_cores,"
-                   "int_aic_kind,int_aic_cores,nic_p50_us,nic_p95_us,nic_max_us,nic_bw_gbps,"
+            csv << "group,case_name,traffic,wqe_store,nic_qps,msg_bytes,total_tx_bytes,int_side,int_aiv_probe,int_aiv_cores,"
+                   "int_aic_kind,int_aic_cores,nic_p50_us,nic_p95_us,nic_max_us,nic_post_p50_us,nic_cqe_p50_us,nic_bw_gbps,"
                    "tx_int_aiv_gbps,tx_int_aic_gbps,rx_int_aiv_gbps,rx_int_aic_gbps,nic_slowdown_pct,status\n";
         }
 
         if (opt.rank() == 0u) {
-            std::printf("\n%-14s %-28s %-6s %2s %6s %-7s %-10s %3s %-8s | %8s %8s %8s | %8s %8s | %7s\n",
+            std::printf("\n%-14s %-28s %-6s %2s %6s %-7s %-10s %3s %-8s | %8s %8s %8s %8s %8s | %8s %8s | %7s\n",
                         "Group", "Case", "Dir", "QP", "MsgB", "Side", "AIVProbe", "Ac", "AIC",
-                        "p50(us)", "p95(us)", "NIC_GB/s", "TXIntGB", "RXIntGB", "Slow%");
-            std::printf("%s\n", std::string(142, '-').c_str());
+                        "p50(us)", "p95(us)", "Post(us)", "CQE(us)", "NIC_GB/s", "TXIntGB", "RXIntGB", "Slow%");
+            std::printf("%s\n", std::string(160, '-').c_str());
             std::fflush(stdout);
         }
 
@@ -771,6 +786,8 @@ int main(int argc, char** argv) {
             }
 
             std::vector<double> trial_nic_us;
+            std::vector<double> trial_post_us;
+            std::vector<double> trial_cqe_us;
             std::vector<double> trial_nic_bw;
             std::vector<double> trial_tx_aiv, trial_tx_aic, trial_rx_aiv, trial_rx_aic;
             uint32_t any_err = 0u;
@@ -780,13 +797,19 @@ int main(int argc, char** argv) {
                 const auto all_m = rt.gather(m);
                 if (opt.rank() == 0u) {
                     double worst_us = 0.0;
+                    double worst_post_us = 0.0;
+                    double worst_cqe_us = 0.0;
                     double min_bw = 1e18;
                     double sum_tx_aiv = 0.0, sum_tx_aic = 0.0; uint32_t cnt_tx = 0u;
                     double sum_rx_aiv = 0.0, sum_rx_aic = 0.0; uint32_t cnt_rx = 0u;
                     for (const auto& r : all_m) {
                         any_err |= r.err_code;
                         if (r.am_sender) {
-                            worst_us = std::max(worst_us, r.nic_us);
+                            if (r.nic_us >= worst_us) {
+                                worst_us = r.nic_us;
+                                worst_post_us = r.nic_post_us;
+                                worst_cqe_us = r.nic_cqe_us;
+                            }
                             if (r.nic_bw_gbps > 0.0) min_bw = std::min(min_bw, r.nic_bw_gbps);
                             sum_tx_aiv += r.int_aiv_gbps;
                             sum_tx_aic += r.int_aic_gbps;
@@ -799,6 +822,8 @@ int main(int argc, char** argv) {
                         }
                     }
                     trial_nic_us.push_back(worst_us);
+                    trial_post_us.push_back(worst_post_us);
+                    trial_cqe_us.push_back(worst_cqe_us);
                     trial_nic_bw.push_back((min_bw < 1e17) ? min_bw : 0.0);
                     trial_tx_aiv.push_back(cnt_tx ? (sum_tx_aiv / cnt_tx) : 0.0);
                     trial_tx_aic.push_back(cnt_tx ? (sum_tx_aic / cnt_tx) : 0.0);
@@ -811,6 +836,8 @@ int main(int argc, char** argv) {
                 const double p50 = percentile(trial_nic_us, 0.50);
                 const double p95 = percentile(trial_nic_us, 0.95);
                 const double pmax = percentile(trial_nic_us, 1.00);
+                const double post_p50 = percentile(trial_post_us, 0.50);
+                const double cqe_p50 = percentile(trial_cqe_us, 0.50);
                 const double bw_p50 = percentile(trial_nic_bw, 0.50);
                 const double tx_aiv = percentile(trial_tx_aiv, 0.50);
                 const double tx_aic = percentile(trial_tx_aic, 0.50);
@@ -829,19 +856,19 @@ int main(int argc, char** argv) {
 
                 const uint32_t eff_qps = rt.use_mesh ? 1u : bc.nic_qps;
                 const char* dir_s = (bc.traffic == TrafficMode::kBidir) ? "Bidir" : "Unidir";
-                std::printf("%-14s %-28s %-6s %2u %6u %-7s %-10s %3u %-8s | %8.2f %8.2f %8.2f | %8.1f %8.1f | %+6.1f%%\n",
+                std::printf("%-14s %-28s %-6s %2u %6u %-7s %-10s %3u %-8s | %8.2f %8.2f %8.2f %8.2f %8.2f | %8.1f %8.1f | %+6.1f%%\n",
                             bc.group.c_str(), bc.name.c_str(), dir_s, eff_qps, bc.msg_bytes,
                             side_str(bc.int_side), probe_str(bc.aiv_probe), bc.aiv_cores, aic_str(bc.aic_kind),
-                            p50, p95, bw_p50, tx_aiv + tx_aic, rx_aiv + rx_aic, slow_pct);
+                            p50, p95, post_p50, cqe_p50, bw_p50, tx_aiv + tx_aic, rx_aiv + rx_aic, slow_pct);
                 std::fflush(stdout);
 
                 if (csv.is_open()) {
-                    csv << bc.group << "," << bc.name << "," << dir_s << "," << eff_qps << ","
+                    csv << bc.group << "," << bc.name << "," << dir_s << "," << opt.wqe_store << "," << eff_qps << ","
                         << bc.msg_bytes << "," << bc.total_tx_bytes << "," << side_str(bc.int_side) << ","
                         << probe_str(bc.aiv_probe) << "," << bc.aiv_cores << ","
                         << aic_str(bc.aic_kind) << "," << bc.aic_cores << ","
                         << std::fixed << std::setprecision(2)
-                        << p50 << "," << p95 << "," << pmax << "," << bw_p50 << ","
+                        << p50 << "," << p95 << "," << pmax << "," << post_p50 << "," << cqe_p50 << "," << bw_p50 << ","
                         << std::setprecision(1)
                         << tx_aiv << "," << tx_aic << "," << rx_aiv << "," << rx_aic << ","
                         << slow_pct << "," << (any_err == 0u ? "PASS" : "ERR") << "\n";

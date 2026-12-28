@@ -1356,18 +1356,11 @@ struct Engine {
                 } else {
                     const uint32_t reset_workers = sentinel_reset_workers(run, workers);
                     io.reset_inactive_bank(id - g.send, reset_workers);
-                    const bool defer_to_g_end = io.uses_shared_atomic_y() && !g_done &&
-                        ((id - g.send) >= DEEP_GEMM_COMBINE_SHARED_ATOMIC_PRE_GEND_LIMIT);
-                    // Claim initial 16-token chunk [0..255) right at W_end unless
-                    // throttled to wait for G_end (zero SharedGMM2 HBM contention).
-                    if (!defer_to_g_end && !sentinel_dyn_exhausted &&
+                    // Claim initial 16-token chunk [0..255) right at W_end so all
+                    // native R0..R15 monitor earliest-arriving tokens with anchor probing.
+                    if (!sentinel_dyn_exhausted &&
                         !claim_sentinel_dynamic_chunk(false, kSentinelDynEarlyChunkTokens))
                         return false;
-                    sentinel_initialized = true;
-                    if (!defer_to_g_end && (!w_done || g_done || DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND)) {
-                        reduce_ready = true;
-                    }
-                    return true;
                 }
             } else if (from_tail_wait && id > 0u && id < g.send) {
                 // Stage 15V/16B: Pre-claim & pre-build S1..S(send-1)'s first adaptive
@@ -1525,7 +1518,6 @@ struct Engine {
                     return;
                 }
                 io.acquire_barrier();
-                if (io.uses_shared_atomic_y()) sentinel_ever_hit = true;
                 reduce_ready = true;
             }
         }

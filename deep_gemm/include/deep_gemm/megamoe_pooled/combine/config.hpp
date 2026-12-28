@@ -39,17 +39,11 @@ namespace deep_gemm::megamoe_pooled::combine {
 //   - Native R cores zero output_y at W_end (skipping shared_out inactive-bank clear)
 //     and publish output_y_zero_done.
 //   - Send workers MTE3 atomic-add kind==1 shared rows directly into output_y.
-//   - Reduce workers ignore shared_out (identical to --shared 0) and MTE3 atomic-add
-//     their 6-routed BF16 sum directly into output_y (commutative a+b == b+a ->
-//     100% deterministic for F == 1, eliminates shared_out traffic).
+//   - All 16 native Reduce workers ignore shared_out (identical to --shared 0) and
+//     stream 6-routed BF16 atomic-add directly into output_y (commutative a+b == b+a
+//     -> 100% deterministic for F == 1, eliminates shared_out traffic).
 #ifndef DEEP_GEMM_COMBINE_SHARED_ATOMIC_Y
 #define DEEP_GEMM_COMBINE_SHARED_ATOMIC_Y 1
-#endif
-// Number of native R cores permitted to stream 6-routed atomic-add reduce BEFORE
-// G_end in shared_atomic_y mode (0 = wait for G_end for zero SharedGMM2 contention,
-// 4/8 = throttled pre-G_end streaming, 16+ = unthrottled).
-#ifndef DEEP_GEMM_COMBINE_SHARED_ATOMIC_PRE_GEND_LIMIT
-#define DEEP_GEMM_COMBINE_SHARED_ATOMIC_PRE_GEND_LIMIT 0u
 #endif
 inline constexpr uint32_t kSentinelPendingWindow = 64u;
 inline constexpr uint32_t kSentinelBatchLimit = 8u;

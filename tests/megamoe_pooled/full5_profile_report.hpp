@@ -181,6 +181,8 @@ inline RankProfileSummary summarize_rank_profile(
         uint64_t act_wait_cyc = 0u, act_wait_max = 0u;
         uint64_t mte2_cyc = 0u, fix_cyc = 0u;
         uint64_t idle_w1_cyc = 0u, idle_w2_cyc = 0u, idle_w1w2_cyc = 0u, idle_x_cyc = 0u, idle_tail_cyc = 0u;
+        uint64_t st_tile_cyc[4]{}, st_k0_cyc[4]{}, st_mte2_cyc[4]{}, st_mte1_cyc[4]{}, st_cube_cyc[4]{};
+        uint32_t st_tile_cnt[4]{}, st_k0_cnt[4]{}, st_mte2_cnt[4]{}, st_mte1_cnt[4]{}, st_cube_cnt[4]{};
         for (uint32_t aic = 0u; aic < s.num_g && aic < p::kMaxAICores; ++aic) {
             const auto& wt = prof.gmm_trace.workers[aic];
             if (wt.overflow != 0u) ++s.g_overflow_workers;
@@ -196,18 +198,37 @@ inline RankProfileSummary summarize_rank_profile(
                     last_tile = std::max(last_tile, ev.end_cycle);
                     gmm1_cyc += dur;
                     ++s.g_gmm1_tiles;
+                    st_tile_cyc[2] += dur;
+                    ++st_tile_cnt[2];
                 } else if (kind == p::GmmTraceKind::kGmm2Tile) {
                     first_tile = std::min(first_tile, ev.begin_cycle);
                     first_gmm2 = std::min(first_gmm2, ev.begin_cycle);
                     last_tile = std::max(last_tile, ev.end_cycle);
                     gmm2_cyc += dur;
                     ++s.g_gmm2_tiles;
+                    st_tile_cyc[3] += dur;
+                    ++st_tile_cnt[3];
                 } else if (kind == p::GmmTraceKind::kSharedGmm1Tile || kind == p::GmmTraceKind::kSharedGmm2Tile) {
                     first_tile = std::min(first_tile, ev.begin_cycle);
-                    if (kind == p::GmmTraceKind::kSharedGmm2Tile) first_gmm2 = std::min(first_gmm2, ev.begin_cycle);
+                    const uint32_t sid = (kind == p::GmmTraceKind::kSharedGmm1Tile) ? 0u : 1u;
+                    if (sid == 1u) first_gmm2 = std::min(first_gmm2, ev.begin_cycle);
                     last_tile = std::max(last_tile, ev.end_cycle);
                     shared_cyc += dur;
                     ++s.g_shared_tiles;
+                    st_tile_cyc[sid] += dur;
+                    ++st_tile_cnt[sid];
+                } else if (kind == p::GmmTraceKind::kMte2Prolog && ev.expert < 4u) {
+                    st_k0_cyc[ev.expert] += dur;
+                    ++st_k0_cnt[ev.expert];
+                } else if (kind == p::GmmTraceKind::kMte2Span && ev.expert < 4u) {
+                    st_mte2_cyc[ev.expert] += dur;
+                    ++st_mte2_cnt[ev.expert];
+                } else if (kind == p::GmmTraceKind::kMte1Span && ev.expert < 4u) {
+                    st_mte1_cyc[ev.expert] += dur;
+                    ++st_mte1_cnt[ev.expert];
+                } else if (kind == p::GmmTraceKind::kCubeSpan && ev.expert < 4u) {
+                    st_cube_cyc[ev.expert] += dur;
+                    ++st_cube_cnt[ev.expert];
                 } else if (kind == p::GmmTraceKind::kActReadyWait) {
                     act_wait_cyc += dur;
                     aic_act_wait += dur;
@@ -253,6 +274,26 @@ inline RankProfileSummary summarize_rank_profile(
             s.g_idle_wait_tail_us = cyc_to_us(idle_tail_cyc, cycles_per_us) / ng_peers;
             const double g_wall = s.pool_wall_us[static_cast<uint32_t>(p::PoolId::kG)];
             s.g_aic_util_pct = (g_wall > 0.0) ? std::min(100.0, 100.0 * s.g_busy_mean_us / g_wall) : 0.0;
+            for (uint32_t st = 0u; st < 4u; ++st) {
+                s.g_stage_tiles[st] = st_tile_cnt[st];
+                if (st_tile_cnt[st] > 0u) {
+                    s.g_stage_tile_mean_us[st] = cyc_to_us(st_tile_cyc[st], cycles_per_us) / st_tile_cnt[st];
+                }
+                if (st_k0_cnt[st] > 0u) {
+                    s.g_stage_k0_load_mean_us[st] = cyc_to_us(st_k0_cyc[st], cycles_per_us) / st_k0_cnt[st];
+                }
+                if (st_mte2_cnt[st] > 0u) {
+                    s.g_stage_mte2_mean_us[st] = cyc_to_us(st_mte2_cyc[st], cycles_per_us) / st_mte2_cnt[st];
+                }
+                if (st_mte1_cnt[st] > 0u) {
+                    s.g_stage_mte1_mean_us[st] = cyc_to_us(st_mte1_cyc[st], cycles_per_us) / st_mte1_cnt[st];
+                }
+                if (st_cube_cnt[st] > 0u) {
+                    s.g_stage_cube_mean_us[st] = cyc_to_us(st_cube_cyc[st], cycles_per_us) / st_cube_cnt[st];
+                    const double cube_end = s.g_stage_k0_load_mean_us[st] + s.g_stage_cube_mean_us[st];
+                    s.g_stage_comp_tail_mean_us[st] = std::max(0.0, cube_end - s.g_stage_mte2_mean_us[st]);
+                }
+            }
         }
     }
 
@@ -409,6 +450,27 @@ inline void print_single_rank_profile(const RankProfileSummary& s, const char* l
                  s.g_gmm1_tiles, s.g_gmm2_tiles, s.g_shared_tiles, s.g_overflow_workers,
                  s.g_idle_wait_w1_us, s.g_idle_wait_w2_us, s.g_idle_wait_w1w2_us,
                  s.g_idle_wait_x_us, s.g_idle_wait_tail_us);
+    {
+        static constexpr const char* kGmmStageNames[4] = {"SharedGMM1", "SharedGMM2", "GMM1      ", "GMM2      "};
+        bool has_stage_detail = false;
+        for (uint32_t st = 0u; st < 4u; ++st) {
+            if (s.g_stage_tiles[st] > 0u && s.g_stage_mte2_mean_us[st] > 0.0) has_stage_detail = true;
+        }
+        if (has_stage_detail) {
+            std::fprintf(out, "    G Stage DataMove vs Compute (per-tile avg us):\n");
+            for (uint32_t st = 0u; st < 4u; ++st) {
+                if (s.g_stage_tiles[st] == 0u) continue;
+                std::fprintf(
+                    out,
+                    "      %s (%3u tiles): tile=%5.2f | K0_load=%4.2f | MTE2(GM->L1)=%5.2f | "
+                    "MTE1(L1->L0)=%5.2f | Cube(MAD)=%5.2f | pure_comp_tail=%4.2f\n",
+                    kGmmStageNames[st], s.g_stage_tiles[st],
+                    s.g_stage_tile_mean_us[st], s.g_stage_k0_load_mean_us[st],
+                    s.g_stage_mte2_mean_us[st], s.g_stage_mte1_mean_us[st],
+                    s.g_stage_cube_mean_us[st], s.g_stage_comp_tail_mean_us[st]);
+            }
+        }
+    }
     std::fprintf(out,
                  "  Pool S (%2u AIV): %6.1f -> %7.1f us (wall=%6.1f, w=[%5.1f..%5.1f]) | "
                  "sh_emit=%4.1f(first=%4.1f) first_gu=%5.1f last_act=%6.1f | active_mean=%5.1f max=%5.1f util=%4.1f%% slices=%llu "
@@ -524,6 +586,10 @@ inline void write_cluster_summary_json(const std::string& path, const std::vecto
             "\"d_end_us\":%.3f,\"d_first_routed_x_us\":%.3f,\"d_send_env_us\":%.3f,\"d_recv_copy_us\":%.3f,\"d_wait_free_us\":%.3f,"
             "\"w_end_us\":%.3f,\"w_first_ready_us\":%.3f,\"w_last_ready_us\":%.3f,\"w_expand_mean_us\":%.3f,\"w_wait_wfree_us\":%.3f,\"w_util_pct\":%.2f,"
             "\"g_end_us\":%.3f,\"g_first_tile_us\":%.3f,\"g_first_gmm2_us\":%.3f,\"g_busy_mean_us\":%.3f,\"g_gmm1_mean_us\":%.3f,\"g_gmm2_mean_us\":%.3f,\"g_shared_mean_us\":%.3f,\"g_act_wait_mean_us\":%.3f,\"g_aic_util_pct\":%.2f,"
+            "\"g_stages\":[{\"name\":\"SharedGMM1\",\"tiles\":%u,\"tile_us\":%.3f,\"k0_load_us\":%.3f,\"mte2_us\":%.3f,\"mte1_us\":%.3f,\"cube_us\":%.3f,\"comp_tail_us\":%.3f},"
+            "{\"name\":\"SharedGMM2\",\"tiles\":%u,\"tile_us\":%.3f,\"k0_load_us\":%.3f,\"mte2_us\":%.3f,\"mte1_us\":%.3f,\"cube_us\":%.3f,\"comp_tail_us\":%.3f},"
+            "{\"name\":\"GMM1\",\"tiles\":%u,\"tile_us\":%.3f,\"k0_load_us\":%.3f,\"mte2_us\":%.3f,\"mte1_us\":%.3f,\"cube_us\":%.3f,\"comp_tail_us\":%.3f},"
+            "{\"name\":\"GMM2\",\"tiles\":%u,\"tile_us\":%.3f,\"k0_load_us\":%.3f,\"mte2_us\":%.3f,\"mte1_us\":%.3f,\"cube_us\":%.3f,\"comp_tail_us\":%.3f}],"
             "\"s_end_us\":%.3f,\"s_first_shared_x_us\":%.3f,\"s_shared_emit_mean_us\":%.3f,\"s_first_slice_us\":%.3f,\"s_active_mean_us\":%.3f,\"s_util_pct\":%.2f,\"s_slices\":%llu,"
             "\"c_end_us\":%.3f,\"c_first_send_us\":%.3f,\"c_data_done_us\":%.3f,\"c_notify_done_us\":%.3f,\"c_first_reduce_us\":%.3f,\"c_reduce_done_us\":%.3f,"
             "\"gap_d_to_g_us\":%.3f,\"gap_g_to_c_data_us\":%.3f,\"gap_c_net_wait_us\":%.3f,\"gap_c_reduce_us\":%.3f,\"gap_c_tail_us\":%.3f}%s\n",
@@ -531,6 +597,10 @@ inline void write_cluster_summary_json(const std::string& path, const std::vecto
             s.pool_end_us[kD], s.d_first_routed_x_us, s.d_send_env_us, s.d_recv_copy_sum_us, s.d_wait_free_max_us,
             s.pool_end_us[kW], s.w_first_ready_us, s.w_last_ready_us, s.w_expand_mean_us, s.w_wait_wfree_mean_us, s.w_util_pct,
             s.pool_end_us[kG], s.g_first_tile_us, s.g_first_gmm2_us, s.g_busy_mean_us, s.g_gmm1_mean_us, s.g_gmm2_mean_us, s.g_shared_mean_us, s.g_act_wait_mean_us, s.g_aic_util_pct,
+            s.g_stage_tiles[0], s.g_stage_tile_mean_us[0], s.g_stage_k0_load_mean_us[0], s.g_stage_mte2_mean_us[0], s.g_stage_mte1_mean_us[0], s.g_stage_cube_mean_us[0], s.g_stage_comp_tail_mean_us[0],
+            s.g_stage_tiles[1], s.g_stage_tile_mean_us[1], s.g_stage_k0_load_mean_us[1], s.g_stage_mte2_mean_us[1], s.g_stage_mte1_mean_us[1], s.g_stage_cube_mean_us[1], s.g_stage_comp_tail_mean_us[1],
+            s.g_stage_tiles[2], s.g_stage_tile_mean_us[2], s.g_stage_k0_load_mean_us[2], s.g_stage_mte2_mean_us[2], s.g_stage_mte1_mean_us[2], s.g_stage_cube_mean_us[2], s.g_stage_comp_tail_mean_us[2],
+            s.g_stage_tiles[3], s.g_stage_tile_mean_us[3], s.g_stage_k0_load_mean_us[3], s.g_stage_mte2_mean_us[3], s.g_stage_mte1_mean_us[3], s.g_stage_cube_mean_us[3], s.g_stage_comp_tail_mean_us[3],
             s.pool_end_us[kS], s.s_first_shared_x_us, s.s_shared_emit_mean_us, s.s_first_slice_us, s.s_active_mean_us, s.s_util_pct, static_cast<unsigned long long>(s.s_total_slices),
             s.pool_end_us[kC], s.c_first_send_us, s.c_data_done_us, s.c_notify_done_us, s.c_first_reduce_us, s.c_reduce_done_us,
             s.gap_d_to_g_us, s.gap_g_to_c_data_us, s.gap_c_net_wait_us, s.gap_c_reduce_us, s.gap_c_tail_us,
@@ -590,7 +660,8 @@ inline void write_chrome_trace_json(
         for (uint32_t i = 0u; i < n && i < kMaxProfileWorkersPerPool; ++i) {
             const auto& e = prof.env[pid][i];
             if (e.valid != 0u && e.exit_cycle >= e.entry_cycle) {
-                emit_x("pool_envelope", kPoolNames[pid], pid, i, e.entry_cycle, e.exit_cycle,
+                const uint32_t env_tid = (pid == static_cast<uint32_t>(p::PoolId::kG)) ? (i * 3u) : i;
+                emit_x("pool_envelope", kPoolNames[pid], pid, env_tid, e.entry_cycle, e.exit_cycle,
                        static_cast<uint32_t>(e.work_units), 0u);
             }
         }
@@ -636,14 +707,28 @@ inline void write_chrome_trace_json(
         }
     }
 
-    // Pool G 32-AIC tile, weight-sync, and idle-cause events
+    // Pool G 32-AIC tile, data-movement (MTE2/MTE1), compute (Cube), weight-sync, and idle-cause events.
+    // Each AIC gets 3 grouped Perfetto tracks:
+    //   tid = aic*3 + 0 : AIC xx [Tile]          (SharedGMM1 / SharedGMM2 / GMM1 / GMM2 / ActWait / FixSync / Idle)
+    //   tid = aic*3 + 1 : AIC xx [DataMove_MTE2] (MTE2_GM2L1 + nested Load_K0_GM2L1)
+    //   tid = aic*3 + 2 : AIC xx [Compute_Cube]  (Cube_MAD + nested MTE1_L12L0)
     const uint32_t ng = run.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kG)];
+    const uint32_t gpid = static_cast<uint32_t>(p::PoolId::kG);
     for (uint32_t aic = 0u; aic < ng && aic < p::kMaxAICores; ++aic) {
+        const uint32_t base_tid = aic * 3u;
+        std::fprintf(f, ",{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":%u,\"tid\":%u,\"args\":{\"name\":\"AIC %02u [Tile]\"}}\n", gpid, base_tid + 0u, aic);
+        std::fprintf(f, ",{\"name\":\"thread_sort_index\",\"ph\":\"M\",\"pid\":%u,\"tid\":%u,\"args\":{\"sort_index\":%u}}\n", gpid, base_tid + 0u, base_tid + 0u);
+        std::fprintf(f, ",{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":%u,\"tid\":%u,\"args\":{\"name\":\"AIC %02u [DataMove_MTE2]\"}}\n", gpid, base_tid + 1u, aic);
+        std::fprintf(f, ",{\"name\":\"thread_sort_index\",\"ph\":\"M\",\"pid\":%u,\"tid\":%u,\"args\":{\"sort_index\":%u}}\n", gpid, base_tid + 1u, base_tid + 1u);
+        std::fprintf(f, ",{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":%u,\"tid\":%u,\"args\":{\"name\":\"AIC %02u [Compute_Cube]\"}}\n", gpid, base_tid + 2u, aic);
+        std::fprintf(f, ",{\"name\":\"thread_sort_index\",\"ph\":\"M\",\"pid\":%u,\"tid\":%u,\"args\":{\"sort_index\":%u}}\n", gpid, base_tid + 2u, base_tid + 2u);
+
         const auto& wt = prof.gmm_trace.workers[aic];
         const uint32_t cnt = std::min<uint32_t>(wt.count, p::kGmmTraceCapPerWorker);
         for (uint32_t i = 0u; i < cnt; ++i) {
             const auto& ev = wt.events[i];
             const char* nm = "GmmOther";
+            uint32_t tid = base_tid;
             uint32_t a0 = ev.slot;
             uint32_t a1 = ev.n_tile;
             switch (static_cast<p::GmmTraceKind>(ev.kind)) {
@@ -651,6 +736,10 @@ inline void write_chrome_trace_json(
                 case p::GmmTraceKind::kGmm2Tile: nm = "GMM2"; break;
                 case p::GmmTraceKind::kSharedGmm1Tile: nm = "SharedGMM1"; break;
                 case p::GmmTraceKind::kSharedGmm2Tile: nm = "SharedGMM2"; break;
+                case p::GmmTraceKind::kMte2Prolog: nm = "Load_K0_GM2L1"; tid = base_tid + 1u; break;
+                case p::GmmTraceKind::kMte2Span: nm = "MTE2_GM2L1"; tid = base_tid + 1u; break;
+                case p::GmmTraceKind::kMte1Span: nm = "MTE1_L12L0"; tid = base_tid + 2u; break;
+                case p::GmmTraceKind::kCubeSpan: nm = "Cube_MAD"; tid = base_tid + 2u; break;
                 case p::GmmTraceKind::kActReadyWait: nm = "ActWait"; break;
                 case p::GmmTraceKind::kMte2Retire: nm = "Mte2Retire"; break;
                 case p::GmmTraceKind::kFixSync: nm = "FixSync"; break;
@@ -670,7 +759,7 @@ inline void write_chrome_trace_json(
                     break;
                 default: break;
             }
-            emit_x(nm, "G", static_cast<uint32_t>(p::PoolId::kG), aic, ev.begin_cycle, ev.end_cycle, a0, a1);
+            emit_x(nm, "G", gpid, tid, ev.begin_cycle, ev.end_cycle, a0, a1);
         }
     }
 

@@ -128,6 +128,16 @@ struct RankProfileSummary {
     uint32_t g_shared_tiles;
     uint32_t g_overflow_workers;
 
+    // Per-stage GMM data-movement vs compute breakdown:
+    // index: 0=SharedGMM1, 1=SharedGMM2, 2=GMM1, 3=GMM2
+    uint32_t g_stage_tiles[4];
+    double g_stage_tile_mean_us[4];
+    double g_stage_k0_load_mean_us[4];
+    double g_stage_mte2_mean_us[4];
+    double g_stage_mte1_mean_us[4];
+    double g_stage_cube_mean_us[4];
+    double g_stage_comp_tail_mean_us[4];
+
     // Pool S (SwiGLU)
     double s_first_shared_x_us;
     double s_shared_emit_mean_us;

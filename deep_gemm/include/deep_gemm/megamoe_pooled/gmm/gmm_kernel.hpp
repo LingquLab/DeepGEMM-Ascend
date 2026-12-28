@@ -51,6 +51,10 @@ enum class GmmTraceKind : uint32_t {
     kW1FreePub = 10u,
     kW2FreePub = 11u,
     kIdleWait = 12u,
+    kMte2Prolog = 13u,   // K=0 first GM/L2 -> L1 data load latency
+    kMte2Span = 14u,     // Full tile GM/L2 -> L1 data movement span (W+WSF+X+XSF)
+    kMte1Span = 15u,     // Full tile L1 -> L0A/L0B data movement span
+    kCubeSpan = 16u,     // Full tile Cube MAD compute span
 };
 
 enum class GmmIdleCause : uint32_t {
@@ -164,6 +168,9 @@ public:
     static constexpr PipeEvent<PIPE_MTE1, PIPE_MTE2> kL1AEmpty{0u};
     static constexpr PipeEvent<PIPE_MTE1, PIPE_MTE2> kSFEmpty{kNumL1AStages};
     static constexpr PipeEvent<PIPE_MTE2, PIPE_S> kMte2Retire{0u};
+    static constexpr PipeEvent<PIPE_MTE2, PIPE_S> kMte2K0Done{1u};
+    static constexpr PipeEvent<PIPE_MTE1, PIPE_S> kMte1Retire{0u};
+    static constexpr PipeEvent<PIPE_M, PIPE_S> kCubeRetire{0u};
 
     static constexpr l1_ptr<float8_e4m3_t, Major::K> kL1A{kBlockM, kBlockK, 0u};
     static constexpr l1_ptr<float8_e4m3_t, Major::K> kL1B{kBlockN, kBlockK, kL1A.offset(kNumL1AStages)};
@@ -408,6 +415,11 @@ public:
         constexpr l0c_ptr<float> l0c(kMadM, kMadN);
 
         const uint64_t tile_t0 = trace_.now();
+        uint64_t t_k0_load_done = tile_t0;
+        uint64_t t_mte2_done = tile_t0;
+        uint64_t t_mte1_done = tile_t0;
+        uint64_t t_cube_done = tile_t0;
+        const uint32_t stage_id = is_shared ? (is_linear1 ? 0u : 1u) : (is_linear1 ? 2u : 3u);
         bool aborted_mid_tile = false;
         // Early mid-tile Opt-4 flush: after issuing 4 K-blocks for GMM1 (~10 us MMA queued)
         // or 3 K-blocks for GMM2 (~6 us MMA queued), the previous tile's ~3 us PIPE_FIX has
@@ -520,6 +532,13 @@ public:
                 }
                 notify<PIPE_MTE2, PIPE_MTE1>(kSFFull, sf_stage_idx_);
             }
+            if constexpr (kEnableTrace) {
+                if (k_idx == 0u) {
+                    notify<PIPE_MTE2, PIPE_S>(kMte2K0Done);
+                    wait<PIPE_MTE2, PIPE_S>(kMte2K0Done);
+                    t_k0_load_done = trace_.now();
+                }
+            }
 
             // 4. Wait for L1 inputs and issue L0A/L0B/MMA
             wait<PIPE_MTE2, PIPE_MTE1>(kL1AFull, l1_stage_idx_);
@@ -591,13 +610,40 @@ public:
         // next-tile GM claim + atomic latency behind useful compute!
         {
             notify<PIPE_MTE2, PIPE_S>(kMte2Retire);
-            if (!aborted_mid_tile) {
-                prefetch_next();
+            if constexpr (kEnableTrace) {
+                if (!aborted_mid_tile) {
+                    notify<PIPE_MTE1, PIPE_S>(kMte1Retire);
+                    notify<PIPE_M, PIPE_S>(kCubeRetire);
+                }
+                const uint64_t mt0 = trace_.now();
+                wait<PIPE_MTE2, PIPE_S>(kMte2Retire);
+                t_mte2_done = trace_.now();
+                trace_.record(mt0, t_mte2_done, GmmTraceKind::kMte2Retire,
+                              task.slot, task.n_tile, task.expert);
+                if (!aborted_mid_tile) {
+                    wait<PIPE_MTE1, PIPE_S>(kMte1Retire);
+                    t_mte1_done = trace_.now();
+                    wait<PIPE_M, PIPE_S>(kCubeRetire);
+                    t_cube_done = trace_.now();
+                    trace_.record(tile_t0, t_mte2_done, GmmTraceKind::kMte2Span,
+                                  task.slot, task.n_tile, stage_id);
+                    trace_.record(tile_t0, t_k0_load_done, GmmTraceKind::kMte2Prolog,
+                                  task.slot, task.n_tile, stage_id);
+                    trace_.record(t_k0_load_done, t_cube_done, GmmTraceKind::kCubeSpan,
+                                  task.slot, task.n_tile, stage_id);
+                    trace_.record(t_k0_load_done, t_mte1_done, GmmTraceKind::kMte1Span,
+                                  task.slot, task.n_tile, stage_id);
+                    prefetch_next();
+                }
+            } else {
+                if (!aborted_mid_tile) {
+                    prefetch_next();
+                }
+                const uint64_t mt0 = trace_.now();
+                wait<PIPE_MTE2, PIPE_S>(kMte2Retire);
+                trace_.record(mt0, trace_.now(), GmmTraceKind::kMte2Retire,
+                              task.slot, task.n_tile, task.expert);
             }
-            const uint64_t mt0 = trace_.now();
-            wait<PIPE_MTE2, PIPE_S>(kMte2Retire);
-            trace_.record(mt0, trace_.now(), GmmTraceKind::kMte2Retire,
-                          task.slot, task.n_tile, task.expert);
         }
 
         if (aborted_mid_tile) {

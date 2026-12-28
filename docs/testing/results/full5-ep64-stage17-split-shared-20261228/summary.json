@@ -1,0 +1,33 @@
+{
+  "study": "full5_ep64_stage17_split_shared_reduce_ab",
+  "date": "2026-12-28",
+  "verdict": "NO_GO_KEEP_STAGE16G",
+  "topology": "symmetric_cross_cabinet_4plus4_ep64",
+  "hygiene": {"foreign_pids_before": 0, "foreign_pids_after": 0, "verify_all_pass": true, "global_max_rel": 0.003891, "spikes_gt1ms": 0},
+  "artifacts": {
+    "stage16g": {"commit": "4f8f2733c66e253b60e638f87516b125806a7ecb", "full5_distributed_o_bytes": 1246472, "full5_distributed_profiled_o_bytes": 1666128, "full5_distributed_host_bytes": 224568},
+    "stage17": {"commit": "cd7663b5ee24dcd283072db481ebca5ad3a51d20", "full5_distributed_o_bytes": 1264792, "full5_distributed_profiled_o_bytes": 1689088, "full5_distributed_host_bytes": 224704}
+  },
+  "shared1": {
+    "cold_l2_20r": {
+      "16G": {"all_ranks_mean": 787.09, "slowest_p50": 799.20, "slowest_mean": 799.02, "slowest_min": 795.55, "slowest_p95": 804.42, "slowest_max": 804.42},
+      "S17": {"all_ranks_mean": 789.76, "slowest_p50": 808.55, "slowest_mean": 809.29, "slowest_min": 804.03, "slowest_p95": 814.45, "slowest_max": 814.45},
+      "delta_s17_minus_16g": {"all_ranks_mean": 2.67, "slowest_p50": 9.35, "slowest_mean": 10.27, "slowest_p95": 10.03}
+    },
+    "prof_8r_and_ep10": {
+      "16G": {"bench_8r": {"all_ranks_mean": 786.97, "slowest_p50": 798.90, "slowest_mean": 799.39, "slowest_p95": 805.04}, "cluster_wall": {"mean": 789.21, "p50": 788.71, "min": 777.52, "max": 802.13}, "d_end": {"p50": 172.79, "mean": 172.89}, "g_end": {"p50": 720.24, "mean": 720.66, "p95": 729.73, "max": 735.98}, "g_gmm2_mean": {"p50": 187.68, "mean": 187.73}, "g_shared_mean": {"p50": 109.56, "mean": 109.53}, "c_first_reduce": {"p50": 724.09, "mean": 722.78, "ranks_before_gend": 20}, "dd_minus_g": {"p50": 35.07, "mean": 34.87}, "rd_minus_dd": {"p50": 29.26, "mean": 29.36}, "c_minus_g": {"p50": 69.07, "mean": 68.55}, "c_end_minus_rd": {"p50": 4.28, "mean": 4.31}, "rank0_blocks": {"shg2_ov_cfr_mean": 11.256, "shg2_pre_cfr_mean": 11.595, "gmm2_ov_cfr_mean": 11.113, "gmm2_pre_cfr_mean": 12.512}},
+      "S17": {"bench_8r": {"all_ranks_mean": 789.84, "slowest_p50": 810.46, "slowest_mean": 812.21, "slowest_p95": 822.33}, "cluster_wall": {"mean": 791.82, "p50": 789.79, "min": 773.47, "max": 819.70}, "d_end": {"p50": 173.25, "mean": 173.39}, "g_end": {"p50": 722.22, "mean": 725.58, "p95": 749.56, "max": 760.40}, "g_gmm2_mean": {"p50": 188.32, "mean": 188.23}, "g_shared_mean": {"p50": 105.61, "mean": 105.97}, "c_first_reduce": {"p50": 693.07, "mean": 690.21, "ranks_before_gend": 60}, "dd_minus_g": {"p50": 28.38, "mean": 26.75}, "rd_minus_dd": {"p50": 35.88, "mean": 35.11}, "c_minus_g": {"p50": 65.93, "mean": 66.24}, "c_end_minus_rd": {"p50": 4.32, "mean": 4.38}, "rank0_blocks": {"shg2_ov_cfr_mean": 15.685, "shg2_pre_cfr_mean": 11.820, "gmm2_ov_cfr_mean": 14.008, "gmm2_pre_cfr_mean": 12.643}}
+    }
+  },
+  "shared0": {
+    "cold_l2_20r": {
+      "16G": {"all_ranks_mean": 722.02, "slowest_p50": 739.66, "slowest_mean": 739.46, "slowest_min": 733.53, "slowest_p95": 745.62, "slowest_max": 745.62},
+      "S17": {"all_ranks_mean": 724.78, "slowest_p50": 743.12, "slowest_mean": 742.94, "slowest_min": 736.32, "slowest_p95": 751.76, "slowest_max": 751.76},
+      "delta_s17_minus_16g": {"all_ranks_mean": 2.76, "slowest_p50": 3.46, "slowest_mean": 3.48, "slowest_p95": 6.14}
+    },
+    "prof_8r_and_ep10": {
+      "16G": {"bench_8r": {"all_ranks_mean": 724.32, "slowest_p50": 746.71, "slowest_mean": 744.29, "slowest_p95": 749.21}, "cluster_wall": {"mean": 726.23, "p50": 724.81, "min": 717.17, "max": 744.21}, "d_end": {"p50": 176.94, "mean": 176.93}, "g_end": {"p50": 663.96, "mean": 666.20}, "g_gmm2_mean": {"p50": 190.58, "mean": 190.87}, "c_first_reduce": {"p50": 649.89, "mean": 649.64}, "dd_minus_g": {"p50": 37.31, "mean": 36.67}, "rd_minus_dd": {"p50": 19.29, "mean": 18.93}, "c_minus_g": {"p50": 59.87, "mean": 60.03}, "c_end_minus_rd": {"p50": 4.40, "mean": 4.43}, "rank0_blocks": {"gmm2_ov_cfr_mean": 13.123, "gmm2_pre_cfr_mean": 12.748}},
+      "S17": {"bench_8r": {"all_ranks_mean": 724.47, "slowest_p50": 738.73, "slowest_mean": 739.10, "slowest_p95": 743.30}, "cluster_wall": {"mean": 726.29, "p50": 725.29, "min": 716.67, "max": 740.57}, "d_end": {"p50": 176.86, "mean": 177.11}, "g_end": {"p50": 663.39, "mean": 665.50}, "g_gmm2_mean": {"p50": 190.58, "mean": 190.28}, "c_first_reduce": {"p50": 647.56, "mean": 641.42}, "dd_minus_g": {"p50": 36.51, "mean": 37.07}, "rd_minus_dd": {"p50": 19.77, "mean": 19.29}, "c_minus_g": {"p50": 61.06, "mean": 60.78}, "c_end_minus_rd": {"p50": 4.41, "mean": 4.43}, "rank0_blocks": {"gmm2_ov_cfr_mean": 11.628, "gmm2_pre_cfr_mean": 12.573}}
+    }
+  }
+}

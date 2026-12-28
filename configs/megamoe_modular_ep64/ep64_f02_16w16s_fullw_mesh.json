@@ -1,0 +1,42 @@
+{
+  "name": "ep64_f02_16w16s_fullw_mesh",
+  "description": "64P FusedDC32 unpaced pair_wave_full W vs paced W",
+  "paradigm": "fused_dc32",
+  "resources": {
+    "ng": 32,
+    "nw": 16,
+    "nd": 32,
+    "ns": 16,
+    "nc": 0,
+    "placement": "legacy"
+  },
+  "transport": {
+    "dispatch": "urma_write",
+    "combine": "urma_write",
+    "combine_intra": "mesh",
+    "qp_ports": "auto"
+  },
+  "policies": {
+    "weights": "pair_wave_full",
+    "weights_max_chunk_k32": 4,
+    "gmm_dispatcher": "external_aiv",
+    "shared_emit": "swiglu",
+    "deferred_fix": true,
+    "l2_evict": false,
+    "gmm2_wm2": true,
+    "gmm1_cap2": false,
+    "gmm2_watermark_hi": 2,
+    "send_order": "out_fm_first",
+    "rank_cq": 0,
+    "combine_sentinel": true,
+    "combine_sentinel_pre_gend": true
+  },
+  "handoffs": {
+    "w_to_c": "after_g_end",
+    "d_to_c": "none"
+  },
+  "compile_prune": {
+    "prune_split32": false,
+    "only_bf16_no_rms": true
+  }
+}

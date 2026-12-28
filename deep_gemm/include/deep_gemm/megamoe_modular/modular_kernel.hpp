@@ -111,7 +111,11 @@ __aicore__ inline void run_modular_megamoe_kernel(const RunConfig& run) {
     switch (static_cast<PoolId>(pool)) {
         case PoolId::kDispatch: {
             detail::modular_invoke_dispatch(run, lid, psz);
-            if constexpr (Spec::kDHandoff != HandoffTrigger::kNone) {
+            if constexpr (Spec::kParadigm == GraphParadigm::kFusedDC32) {
+                asc_sync_pipe(PIPE_ALL);
+                asc_sync_data_barrier(DSB_DDR);
+                detail::modular_invoke_combine(run, lid, total_c > psz ? total_c : psz);
+            } else if constexpr (Spec::kDHandoff != HandoffTrigger::kNone) {
                 if ((run.flags & kFlagModularDHandoffToC) != 0u && d_offset + lid < total_c) {
                     detail::wait_handoff_milestone<Spec::kDHandoff>(run, total_c);
                     asc_sync_pipe(PIPE_ALL);

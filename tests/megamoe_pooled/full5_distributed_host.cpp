@@ -301,9 +301,6 @@ struct Full5Options {
             // Disjoint QPs in one 32-QP TileXR domain: D data [0..nd-1], D abort [nd], C send [nd+1..nd+c_send], C abort [nd+1+c_send]
             require(nd + 1u + c_send + 1u <= kSharedQps,
                     "nd + c_send + 2 exceeds 32 shared TileXR QPs (e.g. default 16 + 8 + 2 = 26 <= 32)");
-            require(placement == "legacy" || placement == "dual_die" ||
-                    placement == "contiguous" || placement == "interleaved",
-                    "invalid --placement");
             require(dispatch_transport == "auto" || dispatch_transport == "mte_push" ||
                     dispatch_transport == "mte_pull" || dispatch_transport == "urma_write" ||
                     dispatch_transport == "hybrid",
@@ -312,9 +309,13 @@ struct Full5Options {
                     combine_transport == "mte_pull" || combine_transport == "urma_write" ||
                     combine_transport == "urma_read" || combine_transport == "hybrid",
                     "invalid --combine-transport");
-            require(d_handoff <= 1u && w_handoff <= 1u && combine_send_workers <= 15u,
+            require(d_handoff <= 1u && combine_send_workers <= 15u,
                     "invalid modular handoff/send worker options");
         }
+        require(placement == "legacy" || placement == "dual_die" ||
+                placement == "contiguous" || placement == "interleaved",
+                "invalid --placement");
+        require(w_handoff <= 1u, "invalid --w-handoff");
         require(iterations >= 1u && warmup < iterations, "require 0 <= warmup < iterations");
         require(verify <= 1u && clock_align <= 1u && cold_l2 <= 1u && profile <= 1u,
                 "boolean flags must be 0 or 1");
@@ -1985,7 +1986,7 @@ void execute(Runtime& rt, const Full5Options& o) {
     run.shape.intermediate_hidden = o.intermediate;
     run.shape.num_block_slots = B;
     const bool fused = o.fused_dc32();
-    if (!fused && o.placement != "legacy") {
+    if (o.placement != "legacy") {
         auto pp = deep_gemm::megamoe_modular::PlacementPolicy::kDualDieBalanced;
         if (o.placement == "contiguous") pp = deep_gemm::megamoe_modular::PlacementPolicy::kContiguous;
         else if (o.placement == "interleaved") pp = deep_gemm::megamoe_modular::PlacementPolicy::kInterleaved;

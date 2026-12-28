@@ -16,20 +16,34 @@ import gen_megamoe_graph as gen  # noqa: E402
 
 class TestModularMegaMoeGraph(unittest.TestCase):
     def test_builtin_configs_validate_and_render(self):
-        cfg_dir = REPO_ROOT / "configs" / "megamoe_modular"
-        paths = sorted(cfg_dir.glob("*.json"))
-        self.assertGreaterEqual(len(paths), 8)
-        with tempfile.TemporaryDirectory() as td:
-            for p in paths:
-                cfg = json.loads(p.read_text(encoding="utf-8"))
-                ok, errs = gen.validate_graph_config(cfg)
-                self.assertTrue(ok, f"{p.name} failed: {errs}")
-                src = gen.render_asc(cfg)
-                self.assertIn("run_modular_megamoe_kernel", src)
-                self.assertIn("megamoe_pooled_full5_stage4", src)
-                args = gen.build_launch_args(cfg)
-                self.assertIn("--placement", args)
-                (Path(td) / f"{cfg['name']}.asc").write_text(src, encoding="utf-8")
+        for sub in ("megamoe_modular", "megamoe_modular_ep64"):
+            cfg_dir = REPO_ROOT / "configs" / sub
+            paths = sorted(cfg_dir.glob("*.json"))
+            self.assertGreaterEqual(len(paths), 8)
+            with tempfile.TemporaryDirectory() as td:
+                for p in paths:
+                    cfg = json.loads(p.read_text(encoding="utf-8"))
+                    ok, errs = gen.validate_graph_config(cfg)
+                    self.assertTrue(ok, f"{sub}/{p.name} failed: {errs}")
+                    src = gen.render_asc(cfg)
+                    self.assertIn("run_modular_megamoe_kernel", src)
+                    self.assertIn("megamoe_pooled_full5_stage4", src)
+                    args = gen.build_launch_args(cfg)
+                    self.assertIn("--placement", args)
+                    if cfg.get("paradigm") == "fused_dc32":
+                        self.assertIn("--split32", args)
+                        self.assertIn("DEEP_GEMM_MODULAR_PRUNE_SPLIT32 0", src)
+                    (Path(td) / f"{cfg['name']}.asc").write_text(src, encoding="utf-8")
+
+    def test_rejects_invalid_fused_dc32_resources(self):
+        cfg = {
+            "name": "bad_fused",
+            "paradigm": "fused_dc32",
+            "resources": {"ng": 32, "nw": 20, "nd": 32, "ns": 16, "nc": 0, "placement": "dual_die"},
+        }
+        ok, errs = gen.validate_graph_config(cfg)
+        self.assertFalse(ok)
+        self.assertTrue(any("nw + ns <= 32" in e for e in errs))
 
     def test_rejects_qp_budget_overflow(self):
         cfg = {

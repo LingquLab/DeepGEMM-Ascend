@@ -157,7 +157,8 @@ __aicore__ inline Groups groups(uint32_t n, uint32_t flags = 0u) {
 __aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw, uint32_t flags = 0u, uint32_t nd = 0u) {
     if (is_fused_dc32(flags)) {
         const uint32_t base = kFusedDispatchCombinePoolSize;
-        if (DEEP_GEMM_FUSED_COMBINE_BORROW_W && nw >= 1u && base + nw <= kMaxAIVCores) {
+        const bool no_w_handoff = (flags & (1u << 14)) != 0u;
+        if (!no_w_handoff && DEEP_GEMM_FUSED_COMBINE_BORROW_W && nw >= 1u && base + nw <= kMaxAIVCores) {
             return base + nw;
         }
         return base;
@@ -179,7 +180,8 @@ __aicore__ inline uint32_t full5_combine_total_workers(const RunConfig& run) {
     if (is_fused_dc32(run)) {
         const uint32_t base = effective_pool_size(run);
         const uint32_t nw = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)];
-        if (DEEP_GEMM_FUSED_COMBINE_BORROW_W && nw >= 1u && base + nw <= kMaxAIVCores) {
+        const bool no_w_handoff = (run.flags & (1u << 14)) != 0u;
+        if (!no_w_handoff && DEEP_GEMM_FUSED_COMBINE_BORROW_W && nw >= 1u && base + nw <= kMaxAIVCores) {
             return base + nw;
         }
         return base;

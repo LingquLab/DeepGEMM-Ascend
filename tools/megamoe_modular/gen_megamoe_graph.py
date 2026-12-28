@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 
-VALID_PARADIGMS = {"spatial_5pool", "phase_handoff"}
+VALID_PARADIGMS = {"spatial_5pool", "phase_handoff", "fused_dc32"}
 VALID_PLACEMENTS = {"dual_die", "contiguous", "interleaved", "legacy"}
 VALID_TRANSPORTS = {"mte_push", "mte_pull", "urma_write", "urma_read", "hybrid"}
 VALID_WEIGHTS_MODES = {"pair_wave_full", "pair_wave_paced_ep64", "alt1x1_full", "w1_first_full", "expert_parallel"}
@@ -19,10 +19,14 @@ VALID_GMM_DISP = {"external_aiv", "internal_aic0"}
 VALID_HANDOFF_W = {"none", "after_w_end", "after_g_end", "after_s_end"}
 VALID_HANDOFF_D = {"none", "after_d_end"}
 VALID_SHARED_EMIT = {"swiglu", "dispatch"}
+VALID_SEND_ORDERS = {"out_fm_first", "in_first", "flat"}
+VALID_COMBINE_INTRA = {"", "mte", "clos", "mesh"}
+VALID_QP_PORTS = {"auto", "six"}
 
 CPP_PARADIGM = {
     "spatial_5pool": "GraphParadigm::kSpatial5Pool",
     "phase_handoff": "GraphParadigm::kPhaseHandoff",
+    "fused_dc32": "GraphParadigm::kFusedDC32",
 }
 CPP_WEIGHTS = {
     "pair_wave_full": "WeightsScheduleMode::kPairWaveFull",
@@ -71,11 +75,18 @@ def validate_graph_config(cfg: Dict[str, Any]) -> Tuple[bool, List[str]]:
     nc = int(res.get("nc", 16))
     placement = res.get("placement", "dual_die")
 
+    is_fused = (paradigm == "fused_dc32")
     if not (1 <= ng <= 32):
         errs.append(f"resources.ng ({ng}) must be in [1, 32]")
-    for k, v in (("nw", nw), ("nd", nd), ("ns", ns), ("nc", nc)):
-        if v < 1:
-            errs.append(f"resources.{k} ({v}) must be >= 1")
+    if is_fused:
+        if nd != 32 or nc != 0:
+            errs.append(f"fused_dc32 requires nd=32 and nc=0, got nd={nd}, nc={nc}")
+        if nw < 1 or ns < 1 or nw + ns > 32:
+            errs.append(f"fused_dc32 requires nw >= 1, ns >= 1, nw + ns <= 32, got nw={nw}, ns={ns}")
+    else:
+        for k, v in (("nw", nw), ("nd", nd), ("ns", ns), ("nc", nc)):
+            if v < 1:
+                errs.append(f"resources.{k} ({v}) must be >= 1")
     if nw + nd + ns + nc > 64:
         errs.append(f"AIV pool sum ({nw}+{nd}+{ns}+{nc}={nw+nd+ns+nc}) exceeds 64")
     if placement not in VALID_PLACEMENTS:
@@ -113,16 +124,29 @@ def validate_graph_config(cfg: Dict[str, Any]) -> Tuple[bool, List[str]]:
     if not (1 <= gmm2_wm <= 8):
         errs.append(f"gmm2_watermark_hi ({gmm2_wm}) must be in [1, 8]")
 
-    if c_send_override < 0 or c_send_override > 15:
-        errs.append(f"combine_send_workers ({c_send_override}) must be in [0, 15]")
-    c_send = resolve_combine_send(nc, c_send_override)
-    if c_send < 1 or c_send >= nc:
-        errs.append(f"combine_send_workers ({c_send}) must satisfy 1 <= c_send < nc ({nc})")
+    if not is_fused:
+        if c_send_override < 0 or c_send_override > 15:
+            errs.append(f"combine_send_workers ({c_send_override}) must be in [0, 15]")
+        c_send = resolve_combine_send(nc, c_send_override)
+        if c_send < 1 or c_send >= nc:
+            errs.append(f"combine_send_workers ({c_send}) must satisfy 1 <= c_send < nc ({nc})")
 
-    # 32 共享 QP 预算硬校验：D data [0..nd-1] + D abort [1] + C send [c_send] + C abort [1] <= 32
-    qp_need = nd + 1 + c_send + 1
-    if qp_need > 32:
-        errs.append(f"QP budget overflow: nd({nd}) + c_send({c_send}) + 2 = {qp_need} > 32")
+        # 32 共享 QP 预算硬校验：D data [0..nd-1] + D abort [1] + C send [c_send] + C abort [1] <= 32
+        qp_need = nd + 1 + c_send + 1
+        if qp_need > 32:
+            errs.append(f"QP budget overflow: nd({nd}) + c_send({c_send}) + 2 = {qp_need} > 32")
+    else:
+        c_send = 16
+        qp_need = 32
+        send_order = pol.get("send_order", "out_fm_first")
+        c_intra = tr.get("combine_intra", "mesh")
+        if send_order not in VALID_SEND_ORDERS:
+            errs.append(f"invalid send_order '{send_order}'")
+        if c_intra not in VALID_COMBINE_INTRA:
+            errs.append(f"invalid combine_intra '{c_intra}'")
+    qp_ports = tr.get("qp_ports", "auto")
+    if qp_ports not in VALID_QP_PORTS:
+        errs.append(f"invalid qp_ports '{qp_ports}'")
 
     # 1-hop Combine MtePull / UrmaRead 安全性静态守卫
     if c_tr in ("mte_pull", "urma_read"):
@@ -144,7 +168,7 @@ def validate_graph_config(cfg: Dict[str, Any]) -> Tuple[bool, List[str]]:
 
     # 阶段移交边校验
     ho = cfg.get("handoffs", {})
-    w_ho = ho.get("w_to_c", "after_w_end")
+    w_ho = ho.get("w_to_c", "after_g_end" if is_fused else "after_w_end")
     d_ho = ho.get("d_to_c", "after_d_end" if paradigm == "phase_handoff" else "none")
     if w_ho not in VALID_HANDOFF_W:
         errs.append(f"invalid handoffs.w_to_c '{w_ho}'")
@@ -153,10 +177,11 @@ def validate_graph_config(cfg: Dict[str, Any]) -> Tuple[bool, List[str]]:
     if paradigm == "spatial_5pool" and d_ho != "none":
         errs.append("handoffs.d_to_c requires paradigm='phase_handoff'")
 
-    total_c = nc + (nw if w_ho != "none" else 0) + (nd if d_ho != "none" else 0)
+    base_c = 32 if is_fused else nc
+    total_c = base_c + (nw if w_ho != "none" else 0) + (0 if is_fused else (nd if d_ho != "none" else 0))
     if total_c > 64:
         errs.append(f"effective Combine workers ({total_c}) exceeds 64 AIVs")
-    if (w_ho != "none" or d_ho != "none") and nc < 2:
+    if not is_fused and (w_ho != "none" or d_ho != "none") and nc < 2:
         errs.append("handoff to Combine requires nc >= 2")
 
     prune = cfg.get("compile_prune", {})
@@ -208,9 +233,9 @@ def render_asc(cfg: Dict[str, Any]) -> str:
     gmm2_wm = int(pol.get("gmm2_watermark_hi", 2))
     c_sentinel = 1 if bool(pol.get("combine_sentinel", c_tr not in ("mte_pull", "urma_read"))) else 0
     c_pre_gend = 1 if bool(pol.get("combine_sentinel_pre_gend", True)) else 0
-    w_ho = ho.get("w_to_c", "after_w_end")
+    w_ho = ho.get("w_to_c", "after_g_end" if paradigm == "fused_dc32" else "after_w_end")
     d_ho = ho.get("d_to_c", "after_d_end" if paradigm == "phase_handoff" else "none")
-    prune_split32 = 1 if bool(prune.get("prune_split32", True)) else 0
+    prune_split32 = 0 if paradigm == "fused_dc32" else (1 if bool(prune.get("prune_split32", True)) else 0)
     only_bf16 = 1 if bool(prune.get("only_bf16_no_rms", True)) else 0
     d_mte_pull = 1 if d_tr == "mte_pull" else 0
     c_mte_pull = 1 if c_tr == "mte_pull" else 0
@@ -254,25 +279,40 @@ def build_launch_args(cfg: Dict[str, Any]) -> List[str]:
     pol = cfg.get("policies", {})
     ho = cfg.get("handoffs", {})
     paradigm = cfg.get("paradigm", "spatial_5pool")
-    w_ho = ho.get("w_to_c", "after_w_end")
+    is_fused = (paradigm == "fused_dc32")
+    w_ho = ho.get("w_to_c", "after_g_end" if is_fused else "after_w_end")
     d_ho = ho.get("d_to_c", "after_d_end" if paradigm == "phase_handoff" else "none")
     args = [
         "--ng", str(res.get("ng", 32)),
         "--nw", str(res.get("nw", 16)),
-        "--nd", str(res.get("nd", 16)),
+        "--nd", str(res.get("nd", 32 if is_fused else 16)),
         "--ns", str(res.get("ns", 16)),
-        "--nc", str(res.get("nc", 16)),
-        "--placement", str(res.get("placement", "dual_die")),
-        "--dispatch-transport", str(tr.get("dispatch", "mte_push")),
-        "--combine-transport", str(tr.get("combine", "mte_push")),
+        "--nc", str(res.get("nc", 0 if is_fused else 16)),
+        "--placement", str(res.get("placement", "legacy" if is_fused else "dual_die")),
         "--shared-emit", str(pol.get("shared_emit", "swiglu")),
         "--gmm-opt", str(compute_gmm_opt_mask(cfg)),
         "--w-handoff", "0" if w_ho == "none" else "1",
-        "--d-handoff", "1" if d_ho != "none" else "0",
+        "--d-handoff", "1" if (not is_fused and d_ho != "none") else "0",
     ]
-    c_send = int(pol.get("combine_send_workers", 0))
-    if c_send > 0:
-        args.extend(["--combine-send-workers", str(c_send)])
+    if is_fused:
+        args.extend([
+            "--split32", "1",
+            "--intra-node", "urma",
+            "--combine-intra", str(tr.get("combine_intra", "mesh")),
+            "--send-order", str(pol.get("send_order", "out_fm_first")),
+            "--rank-cq", str(int(pol.get("rank_cq", 1))),
+        ])
+    else:
+        args.extend([
+            "--dispatch-transport", str(tr.get("dispatch", "mte_push")),
+            "--combine-transport", str(tr.get("combine", "mte_push")),
+        ])
+        c_send = int(pol.get("combine_send_workers", 0))
+        if c_send > 0:
+            args.extend(["--combine-send-workers", str(c_send)])
+    qp_ports = tr.get("qp_ports", "auto")
+    if qp_ports != "auto":
+        args.extend(["--qp-ports", qp_ports])
     return args
 
 

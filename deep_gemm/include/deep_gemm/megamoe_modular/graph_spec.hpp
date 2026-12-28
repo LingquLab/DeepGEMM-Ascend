@@ -31,6 +31,7 @@ inline constexpr uint32_t kFlagModularCombineUrmaRead = 1u << 19;
 enum class GraphParadigm : uint32_t {
     kSpatial5Pool = 0u,
     kPhaseHandoff = 1u,
+    kFusedDC32 = 2u,
 };
 
 enum class PlacementPolicy : uint32_t {

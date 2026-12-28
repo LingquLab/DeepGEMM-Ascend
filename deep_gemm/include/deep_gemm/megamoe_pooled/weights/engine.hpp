@@ -15,6 +15,9 @@
 //       * bit 7 (128): quarter-core pacing (pool_size / 4 active AIVs) for W1[3], W2[2], W2[3].
 //       * bit 11 (2048): half-core pacing (pool_size / 2 active AIVs) for Stage 1 (expert < 2, i.e. e0/e1)
 //         to reduce early HBM/L2 contention during SharedGMM1 + Dispatch peak.
+//       * bits 12..13 (4096 / 8192): quiet startup delay before Pool W begins expanding (all W AIVs
+//         backoff silently with zero GM reads so SharedGMM1 cold-L2 + Dispatch open contention-free):
+//         01 -> 35 us (4096), 10 -> 50 us (8192), 11 -> 65 us (12288) at 1 GHz system cycle.
 //   - Optional non-blocking empty skip when ExpertBlockCount[e] is already published as 0,
 //     still publishing W1Ready[e] = 1 / W2Ready[e] = 1 so Pool G cleanly observes all L slots.
 //   - K-dimension sharding at K32 granularity across active workers (GMM1: exact 320 rows
@@ -286,6 +289,18 @@ __aicore__ inline void run_weights_worker(
     auto* local_stop_sig = signal_ptr(plan.workspace_base, plan.local_stop, 0u);
     if (my_timing != nullptr) {
         MemOps::store64(&my_timing->begin_cycle, t_begin);
+    }
+
+    // Optional quiet startup delay (bits 12..13 of --gmm-opt): all Pool W workers sleep silently
+    // with zero GM/L2 reads before starting e0 expansion, keeping SharedGMM1 Wave-1 cold-L2 clean.
+    const uint32_t delay_code = (plan.reserved >> 12u) & 3u;
+    if (delay_code != 0u) {
+        constexpr uint64_t kDelayCycles[4] = {0ull, 35000ull, 50000ull, 65000ull};
+        const uint64_t t_d0 = (my_wt != nullptr) ? MemOps::now_cycle() : 0u;
+        MemOps::backoff(kDelayCycles[delay_code]);
+        if (my_wt != nullptr) {
+            record_w_trace(t_d0, MemOps::now_cycle(), WeightsTraceKind::kWaitWFree, 0u, 0u, 0u);
+        }
     }
 
     uint64_t total_expanded_bytes = 0u;

@@ -6,6 +6,11 @@
 //   - Lock-free 2D block-group x rotated-slice sharding with sliding multi-slot OOO window
 //   - 64-bit batched BlockDesc loads, window-batched PlanReady & GUReady DSB_DDR
 //   - Single-word local_stop fast-path with throttled full PeerAbort[R] scan (EP64-safe)
+//   - Optional runtime quiet-polling toggles via run.reserved (from --gmm-opt):
+//       * bit 14 (16384): 35 us quiet startup sleep after emit_early_shared_blocks (zero GM reads
+//         during SharedGMM1 Wave-1 cold-L2 burst, waking ~8 us before earliest GUReady ~47 us).
+//       * bits 15..16 (32768 / 65536 / 98304): quiet steady-state idle backoff (1 / 3 / 6 us)
+//         plus incremental 4-slot round-robin Abort/PeerAbort scan (avoids 15-AIV full DDR sweep).
 //   - Optional 1-shot atomic worker check-out counter for O(1) SEnd fan-in (falls back cleanly
 //     to tail-slot ActReady scan when done_counter == nullptr).
 
@@ -292,6 +297,23 @@ __aicore__ inline bool run_swiglu_pool_impl(
     const WorkerGroupAssignment wa = assign_worker_group(local_id, pool_size, B, a_routed);
     if (!wa.active) return true;
 
+    // Optional quiet startup sleep (bit 14 = 16384 of --gmm-opt): after emitting shared blocks
+    // (~4.5 us), active SwiGLU AIVs sleep silently for 35 us across SharedGMM1 Wave-1 cold-L2.
+    if ((run.reserved & 16384u) != 0u) {
+        const uint64_t sd_t0 = (kEnableTrace && trace != nullptr) ? trace->now() : 0ull;
+        MemOps::backoff(35000ull);
+        if constexpr (kEnableTrace) {
+            if (trace != nullptr) {
+                trace->record(sd_t0, trace->now(), SwigluTraceKind::kWaitGU, 0u, 0u, 0u);
+            }
+        }
+    }
+
+    const uint32_t quiet_code = (run.reserved >> 15u) & 3u;
+    constexpr uint64_t kQuietBackoffCycles[4] = {64ull, 1000ull, 3000ull, 6000ull};
+    const uint64_t steady_backoff = kQuietBackoffCycles[quiet_code];
+    uint32_t abort_scan_cursor = 0u;
+
     const uint32_t group_max_slots = (B > wa.group_id) ? (1u + (B - 1u - wa.group_id) / wa.num_groups) : 1u;
     const uint32_t win_cap = group_max_slots < kMaxWindowSlots ? group_max_slots : kMaxWindowSlots;
 
@@ -361,10 +383,27 @@ __aicore__ inline bool run_swiglu_pool_impl(
             finalize_engine();
             return false;
         }
-        if ((idle_spins != 0u && ((idle_spins & 15u) == 1u)) || ((outer_iters & 31u) == 31u)) {
-            if (any_abort_active<MemOps>(run)) {
-                finalize_engine();
-                return false;
+        if (quiet_code == 0u) {
+            if ((idle_spins != 0u && ((idle_spins & 15u) == 1u)) || ((outer_iters & 31u) == 31u)) {
+                if (any_abort_active<MemOps>(run)) {
+                    finalize_engine();
+                    return false;
+                }
+            }
+        } else if ((idle_spins != 0u && ((idle_spins & 7u) == 1u)) || ((outer_iters & 31u) == 31u)) {
+            // Incremental O(1) 4-slot round-robin scan across Abort[5] + PeerAbort[R].
+            const uint32_t total = kNumPools + run.shape.num_ranks;
+            const uint32_t n = (total < 4u) ? total : 4u;
+            for (uint32_t ai = 0u; ai < n; ++ai) {
+                const uint32_t idx = abort_scan_cursor;
+                abort_scan_cursor = (idx + 1u < total) ? (idx + 1u) : 0u;
+                const uint32_t val = (idx < kNumPools)
+                    ? MemOps::load32(signal_ptr(run.workspace_base, run.regions.abort_slots, idx))
+                    : MemOps::load32(signal_ptr(run.workspace_base, run.regions.peer_abort, idx - kNumPools));
+                if (val == ep) {
+                    finalize_engine();
+                    return false;
+                }
             }
         }
         ++outer_iters;
@@ -605,7 +644,11 @@ __aicore__ inline bool run_swiglu_pool_impl(
                 }
             }
             ++idle_spins;
-            MemOps::backoff(idle_spins < 16u ? 16u : 64u);
+            if (quiet_code == 0u) {
+                MemOps::backoff(idle_spins < 16u ? 16u : 64u);
+            } else {
+                MemOps::backoff(idle_spins < 4u ? 64u : steady_backoff);
+            }
         }
     }
 

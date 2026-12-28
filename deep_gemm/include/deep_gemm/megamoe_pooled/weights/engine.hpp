@@ -301,20 +301,54 @@ __aicore__ inline void run_weights_worker(
                MemOps::load32(local_stop_sig) == plan.epoch;
     };
 
+    uint32_t dom0_workers = 0u;
+    uint32_t dom1_workers = 0u;
+    uint32_t dom_sub_id = 0u;
+    const bool my_is_dom1 = ((plan.w_dom1_mask >> local_id) & 1ull) != 0ull;
+    for (uint32_t i = 0u; i < pool_size; ++i) {
+        const bool is_d1 = ((plan.w_dom1_mask >> i) & 1ull) != 0ull;
+        if (is_d1) {
+            if (i == local_id) dom_sub_id = dom1_workers;
+            ++dom1_workers;
+        } else {
+            if (i == local_id) dom_sub_id = dom0_workers;
+            ++dom0_workers;
+        }
+    }
+    const bool dual_domain_w = (dom0_workers > 0u && dom1_workers > 0u);
+
     auto effective_k32_range = [&](uint32_t K, uint32_t expert, uint32_t layer) __aicore__ -> K32Range {
-        uint32_t eff_workers = pool_size;
+        const uint32_t n_blocks = plan.layer_n_blocks(layer);
+        uint32_t n_begin = 0u;
+        uint32_t n_end = n_blocks;
+        uint32_t group_workers = pool_size;
+        uint32_t group_id = local_id;
+        if (dual_domain_w && n_blocks >= 2u) {
+            // Exact half-domain N-split matching GMM's split_n = (num_tiles + 1) / 2:
+            // Dom 0 W writes [0, split_n) for Dom 0 AICs; Dom 1 W writes [split_n, n_blocks) for Dom 1 AICs.
+            const uint32_t split_n = (n_blocks + 1u) / 2u;
+            n_begin = my_is_dom1 ? split_n : 0u;
+            n_end = my_is_dom1 ? n_blocks : split_n;
+            group_workers = my_is_dom1 ? dom1_workers : dom0_workers;
+            group_id = dom_sub_id;
+        }
+        uint32_t eff_workers = group_workers;
         if (expert >= 2u) {
-            if ((plan.reserved & 128u) != 0u && expert < 4u && pool_size >= 4u) {
-                // Bit 7 (128): quarter-core pacing (4 AIVs) for W1[3], W2[2], W2[3] during Dispatch
-                // peak t=105..255us; keep W1[2] (expert==2, layer==0) at half-core (8 AIVs) so it
-                // arrives ~107us ahead of the first e=2 Routed block (eliminating WaitW1W2 idle).
-                eff_workers = (expert == 2u && layer == 0u) ? (pool_size / 2u) : (pool_size / 4u);
-            } else if ((plan.reserved & 32u) != 0u && pool_size >= 2u) {
-                // Bit 5 (32): half-core pacing (8 AIVs) for e>=2
-                eff_workers = pool_size / 2u;
+            if ((plan.reserved & 128u) != 0u && expert < 4u && group_workers >= 4u) {
+                // Bit 7 (128): quarter-core pacing for W1[3], W2[2], W2[3] during Dispatch
+                // peak t=105..255us; keep W1[2] (expert==2, layer==0) at half-core so it
+                // arrives ahead of the first e=2 Routed block (eliminating WaitW1W2 idle).
+                eff_workers = (expert == 2u && layer == 0u) ? (group_workers / 2u) : (group_workers / 4u);
+            } else if ((plan.reserved & 32u) != 0u && group_workers >= 2u) {
+                // Bit 5 (32): half-core pacing for e>=2
+                eff_workers = group_workers / 2u;
             }
         }
-        return (local_id < eff_workers) ? compute_k32_range(K, local_id, eff_workers) : K32Range{0u, 0u};
+        if (group_id >= eff_workers) return K32Range{0u, 0u, n_begin, n_end};
+        K32Range r = compute_k32_range(K, group_id, eff_workers);
+        r.n_begin = n_begin;
+        r.n_end = n_end;
+        return r;
     };
 
     if (local_id == 0u) {
@@ -440,7 +474,8 @@ __aicore__ inline void run_weights_worker(
                     failed = true;
                     break;
                 }
-                const uint64_t strips = static_cast<uint64_t>(range.count()) * plan.layer_n_blocks(best_layer);
+                const uint64_t strips =
+                    static_cast<uint64_t>(range.count()) * range.n_count(plan.layer_n_blocks(best_layer));
                 total_k32_strips += strips;
                 total_expanded_bytes += strips * static_cast<uint64_t>(kBlockN) * kMxGroupSize;
 
@@ -632,7 +667,8 @@ __aicore__ inline void run_weights_worker(
             break;
         }
 
-        const uint64_t strips = static_cast<uint64_t>(range.count()) * plan.layer_n_blocks(layer_idx);
+        const uint64_t strips =
+            static_cast<uint64_t>(range.count()) * range.n_count(plan.layer_n_blocks(layer_idx));
         total_k32_strips += strips;
         total_expanded_bytes += strips * static_cast<uint64_t>(kBlockN) * kMxGroupSize;
 

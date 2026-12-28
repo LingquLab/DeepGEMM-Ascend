@@ -68,12 +68,15 @@ struct CpuK32Expander {
         if (range.count() == 0u) return true;
         const uint32_t K = plan.layer_k(layer_idx);
         const uint32_t n_blocks = plan.layer_n_blocks(layer_idx);
+        const uint32_t n_begin = range.n_begin;
+        const uint32_t n_end = (range.n_end > 0u && range.n_end <= n_blocks) ? range.n_end : n_blocks;
+        if (n_begin >= n_end) return true;
         const uint64_t slot_bytes = plan.layer_slot_bytes(layer_idx);
         const uint64_t w4_base = plan.layer_w4_base(layer_idx) + plan.layer_w4_expert_offset(layer_idx, expert);
         const uint64_t pool_base = plan.workspace_base + plan.layer_pool_region(layer_idx).offset;
 
         constexpr uint64_t kStripInBytes = static_cast<uint64_t>(kBlockN) * (kMxGroupSize / 2u);
-        for (uint32_t n = 0u; n < n_blocks; ++n) {
+        for (uint32_t n = n_begin; n < n_end; ++n) {
             if (should_stop()) return false;
             for (uint32_t k32 = range.begin; k32 < range.end; ++k32) {
                 const auto* src = reinterpret_cast<const uint8_t*>(
@@ -636,6 +639,84 @@ int test_abort_errors_and_timeout() {
     return 0;
 }
 
+struct DualDomainRecordingExpander {
+    CpuK32Expander inner{};
+    uint32_t worker_id = 0u;
+    bool is_dom1 = false;
+    std::atomic<uint32_t>* violations = nullptr;
+
+    template <typename StopFn>
+    bool expand_worker_slice(const WeightsPlan& plan, uint32_t layer_idx, uint32_t expert,
+                             uint32_t slot, K32Range range, StopFn&& stop) {
+        const uint32_t n_blocks = plan.layer_n_blocks(layer_idx);
+        const uint32_t split_n = (n_blocks + 1u) / 2u;
+        const uint32_t exp_begin = is_dom1 ? split_n : 0u;
+        const uint32_t exp_end = is_dom1 ? n_blocks : split_n;
+        if (range.n_begin != exp_begin || range.n_end != exp_end) {
+            violations->fetch_add(1u, std::memory_order_relaxed);
+        }
+        return inner.expand_worker_slice(plan, layer_idx, expert, slot, range, stop);
+    }
+    void drain_writes() { inner.drain_writes(); }
+    void finish() { inner.finish(); }
+};
+
+int test_dual_domain_half_n_sharding() {
+    // Verify that when W workers are split across Dom 0 (AIV 0..31) and Dom 1 (AIV 32..63),
+    // Dom 0 W workers expand ONLY n in [0, split_n) and Dom 1 W workers expand ONLY
+    // n in [split_n, n_blocks), matching GMM's split_n = (num_tiles + 1) / 2, with byte-exact output.
+    const struct { uint32_t H; uint32_t I; } shapes[] = {
+        {2048u, 1024u},  // even n_blocks: W1=4 (2+2), W2=4 (2+2)
+        {2048u, 2304u},  // odd W1 n_blocks: W1=9 (5+4), W2=4 (2+2)
+    };
+    for (const auto& s : shapes) {
+        WeightsTestEnv env{};
+        env.init(1u, 3u, s.H, s.I, 16u);
+        // Place 8 W cores in Dom 0 (AIV 0,4,...,28) and 8 W cores in Dom 1 (AIV 32,36,...,60).
+        PoolMap pm{};
+        for (uint32_t i = 0u; i < kMaxAICores; ++i) { pm.aic_pool[i] = kNone; pm.aic_local_id[i] = kNone; }
+        for (uint32_t i = 0u; i < kMaxAIVCores; ++i) { pm.aiv_pool[i] = kNone; pm.aiv_local_id[i] = kNone; }
+        pm.pool_size[static_cast<uint32_t>(PoolId::kW)] = 16u;
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            pm.aiv_pool[4u * i] = static_cast<uint32_t>(PoolId::kW);
+            pm.aiv_local_id[4u * i] = i;
+            pm.aiv_pool[32u + 4u * i] = static_cast<uint32_t>(PoolId::kW);
+            pm.aiv_local_id[32u + 4u * i] = 8u + i;
+        }
+        env.cfg.pool_map = pm;
+
+        WeightsPlan plan{};
+        load_weights_plan(env.cfg, plan);
+        CHECK(plan.w_dom1_mask == 0xff00ull);
+
+        std::atomic<uint32_t> violations{0u};
+        std::vector<std::thread> threads;
+        threads.reserve(16u);
+        for (uint32_t w = 0u; w < 16u; ++w) {
+            threads.emplace_back([&, w]() {
+                WeightsPlan wp{};
+                load_weights_plan(env.cfg, wp);
+                DualDomainRecordingExpander exp{};
+                exp.worker_id = w;
+                exp.is_dom1 = (w >= 8u);
+                exp.violations = &violations;
+                run_weights_worker<CpuMemOps>(wp, w, 16u, exp);
+            });
+        }
+        for (auto& t : threads) t.join();
+        CHECK(violations.load() == 0u);
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == env.cfg.epoch);
+        for (uint32_t e = 0u; e < 3u; ++e) {
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e)) == 1u);
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e)) == 1u);
+            CHECK(env.verify_slot_bytes(0u, e, e));
+            CHECK(env.verify_slot_bytes(1u, e, e));
+        }
+    }
+    std::printf("[PASS] test_dual_domain_half_n_sharding\n");
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -645,6 +726,7 @@ int main() {
     if (test_empty_experts_lockstep() != 0) return 1;
     if (test_initial_priority_order() != 0) return 1;
     if (test_abort_errors_and_timeout() != 0) return 1;
+    if (test_dual_domain_half_n_sharding() != 0) return 1;
     std::printf("ALL v2 Weights Pool CPU tests PASSED.\n");
     return 0;
 }

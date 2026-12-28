@@ -61,6 +61,9 @@ struct AivK32DoubleBufferExpander {
 
         const uint32_t K = plan.layer_k(layer_idx);
         const uint32_t n_blocks = plan.layer_n_blocks(layer_idx);
+        const uint32_t n_begin = range.n_begin;
+        const uint32_t n_end = (range.n_end > 0u && range.n_end <= n_blocks) ? range.n_end : n_blocks;
+        if (n_begin >= n_end) return true;
         const uint64_t slot_bytes = plan.layer_slot_bytes(layer_idx);
         const uint64_t w4_base = plan.layer_w4_base(layer_idx) + plan.layer_w4_expert_offset(layer_idx, expert);
         const uint64_t pool_base = plan.workspace_base + plan.layer_pool_region(layer_idx).offset;
@@ -73,7 +76,7 @@ struct AivK32DoubleBufferExpander {
 
         bool stopped = false;
         uint32_t step = 0u;
-        for (uint32_t n = 0u; n < n_blocks; ++n) {
+        for (uint32_t n = n_begin; n < n_end; ++n) {
             if (should_stop()) {
                 stopped = true;
                 break;

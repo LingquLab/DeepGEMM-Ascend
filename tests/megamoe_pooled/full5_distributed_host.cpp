@@ -356,9 +356,14 @@ Full5Options parse_args(int argc, char** argv) {
 }
 
 // Flexible dual-domain 5-pool PoolMap supporting:
-//   - Fused 32-core Dispatch+Combine (split32): first 32 AIVs [0..31] = W(16)+S(16),
-//     last 32 AIVs [32..63] = Pool D (32 cores: 0..15 TX->Combine Send, 16..31 RX->Combine Reduce),
-//     Pool C = 0 dedicated AIVs.
+//   - Fused 32-core Dispatch+Combine (split32): balanced non-consecutive half-domain layout
+//     across Upper half (Dom 0: AIV 0..31) and Lower half (Dom 1: AIV 32..63):
+//       * Pool W (16): 8 in Dom 0 (AIV 0,4,8,...,28, lid 0..7) + 8 in Dom 1 (AIV 32,36,...,60, lid 8..15)
+//       * Pool S (16): 8 in Dom 0 (AIV 2,6,10,...,30, lid 0..7) + 8 in Dom 1 (AIV 34,38,...,62, lid 8..15)
+//       * Pool D (32, fused D+C): 16 TX/Send in Dom 0 (odd AIV 1,3,...,31, lid 0..15)
+//                               + 16 RX/Reduce in Dom 1 (odd AIV 33,35,...,63, lid 16..31)
+//       * Pool C = 0 dedicated AIVs.
+//     Zero consecutive AIVs within W, S, or Comm (D/C).
 //   - Legacy 32G+16W+16D+16S+16C and arbitrary nw+nd+ns+nc <= 64 splits.
 p::PoolMap make_full5_pool_map(uint32_t ng, uint32_t nw, uint32_t nd, uint32_t ns, uint32_t nc,
                                bool fused_dc32 = false) {
@@ -373,20 +378,87 @@ p::PoolMap make_full5_pool_map(uint32_t ng, uint32_t nw, uint32_t nd, uint32_t n
     }
 
     if (fused_dc32) {
-        pm.pool_size[static_cast<uint32_t>(p::PoolId::kW)] = nw;
-        for (uint32_t i = 0u; i < nw; ++i) {
-            pm.aiv_pool[2u * i] = static_cast<uint32_t>(p::PoolId::kW);
-            pm.aiv_local_id[2u * i] = i;
-        }
-        pm.pool_size[static_cast<uint32_t>(p::PoolId::kS)] = ns;
-        for (uint32_t i = 0u; i < ns; ++i) {
-            pm.aiv_pool[2u * i + 1u] = static_cast<uint32_t>(p::PoolId::kS);
-            pm.aiv_local_id[2u * i + 1u] = i;
-        }
+        // Place Comm (Pool D: TX/Send lid 0..15 in Dom 0, RX/Reduce lid 16..31 in Dom 1) on odd AIVs.
         pm.pool_size[static_cast<uint32_t>(p::PoolId::kD)] = nd;
-        for (uint32_t i = 0u; i < nd; ++i) {
-            pm.aiv_pool[32u + i] = static_cast<uint32_t>(p::PoolId::kD);
-            pm.aiv_local_id[32u + i] = i;
+        const uint32_t nd_d0 = std::min(nd, 16u);
+        for (uint32_t i = 0u; i < nd_d0; ++i) {
+            const uint32_t aiv = 2u * i + 1u;
+            pm.aiv_pool[aiv] = static_cast<uint32_t>(p::PoolId::kD);
+            pm.aiv_local_id[aiv] = i;
+        }
+        for (uint32_t i = nd_d0; i < nd; ++i) {
+            const uint32_t aiv = 32u + 2u * (i - nd_d0) + 1u;
+            pm.aiv_pool[aiv] = static_cast<uint32_t>(p::PoolId::kD);
+            pm.aiv_local_id[aiv] = i;
+        }
+
+        // Place W and S on even AIVs, split evenly across Dom 0 (0..31) and Dom 1 (32..63)
+        // with stride 4 (no consecutive W or S cores).
+        pm.pool_size[static_cast<uint32_t>(p::PoolId::kW)] = nw;
+        pm.pool_size[static_cast<uint32_t>(p::PoolId::kS)] = ns;
+        if (nw <= 16u && ns <= 16u) {
+            const uint32_t nw_d0 = (nw + 1u) / 2u;
+            const uint32_t nw_d1 = nw - nw_d0;
+            for (uint32_t i = 0u; i < nw_d0; ++i) {
+                const uint32_t aiv = 4u * i;
+                pm.aiv_pool[aiv] = static_cast<uint32_t>(p::PoolId::kW);
+                pm.aiv_local_id[aiv] = i;
+            }
+            for (uint32_t i = 0u; i < nw_d1; ++i) {
+                const uint32_t aiv = 32u + 4u * i;
+                pm.aiv_pool[aiv] = static_cast<uint32_t>(p::PoolId::kW);
+                pm.aiv_local_id[aiv] = nw_d0 + i;
+            }
+
+            const uint32_t ns_d0 = (ns + 1u) / 2u;
+            const uint32_t ns_d1 = ns - ns_d0;
+            for (uint32_t i = 0u; i < ns_d0; ++i) {
+                const uint32_t aiv = 4u * i + 2u;
+                pm.aiv_pool[aiv] = static_cast<uint32_t>(p::PoolId::kS);
+                pm.aiv_local_id[aiv] = i;
+            }
+            for (uint32_t i = 0u; i < ns_d1; ++i) {
+                const uint32_t aiv = 32u + 4u * i + 2u;
+                pm.aiv_pool[aiv] = static_cast<uint32_t>(p::PoolId::kS);
+                pm.aiv_local_id[aiv] = ns_d0 + i;
+            }
+        } else {
+            // Fallback for asymmetric nw/ns > 16: fill remaining even slots across both halves.
+            uint32_t d0_even[16]{}, d1_even[16]{};
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                d0_even[i] = 4u * i;
+                d0_even[8u + i] = 4u * i + 2u;
+                d1_even[i] = 32u + 4u * i;
+                d1_even[8u + i] = 32u + 4u * i + 2u;
+            }
+            uint32_t c0 = 0u, c1 = 0u;
+            auto assign_even = [&](p::PoolId pid, uint32_t count) {
+                const uint32_t half0 = std::min((count + 1u) / 2u, 16u - c0);
+                const uint32_t half1 = std::min(count - half0, 16u - c1);
+                uint32_t lid = 0u;
+                for (uint32_t i = 0u; i < half0; ++i) {
+                    const uint32_t aiv = d0_even[c0++];
+                    pm.aiv_pool[aiv] = static_cast<uint32_t>(pid);
+                    pm.aiv_local_id[aiv] = lid++;
+                }
+                for (uint32_t i = 0u; i < half1; ++i) {
+                    const uint32_t aiv = d1_even[c1++];
+                    pm.aiv_pool[aiv] = static_cast<uint32_t>(pid);
+                    pm.aiv_local_id[aiv] = lid++;
+                }
+                while (lid < count && c0 < 16u) {
+                    const uint32_t aiv = d0_even[c0++];
+                    pm.aiv_pool[aiv] = static_cast<uint32_t>(pid);
+                    pm.aiv_local_id[aiv] = lid++;
+                }
+                while (lid < count && c1 < 16u) {
+                    const uint32_t aiv = d1_even[c1++];
+                    pm.aiv_pool[aiv] = static_cast<uint32_t>(pid);
+                    pm.aiv_local_id[aiv] = lid++;
+                }
+            };
+            assign_even(p::PoolId::kW, nw);
+            assign_even(p::PoolId::kS, ns);
         }
         pm.pool_size[static_cast<uint32_t>(p::PoolId::kC)] = 0u;
         return pm;

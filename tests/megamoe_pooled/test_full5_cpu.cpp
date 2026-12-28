@@ -406,10 +406,13 @@ struct CpuWeightsExpander {
                              uint32_t slot, weights::K32Range range, StopFn&& should_stop) {
         if (range.count() == 0u) return true;
         const uint32_t H = plan.hidden, I = plan.intermediate_hidden, N_blocks = plan.layer_n_blocks(layer_idx);
+        const uint32_t n_begin = range.n_begin;
+        const uint32_t n_end = (range.n_end > 0u && range.n_end <= N_blocks) ? range.n_end : N_blocks;
+        if (n_begin >= n_end) return true;
         const uint8_t* w4 = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(layer_idx == 0u ? plan.w4_l1 : plan.w4_l2));
         uint8_t* pool = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(
             plan.workspace_base + (layer_idx == 0u ? plan.w1_pool.offset : plan.w2_pool.offset)));
-        for (uint32_t n = 0u; n < N_blocks; ++n) {
+        for (uint32_t n = n_begin; n < n_end; ++n) {
             if (should_stop()) return false;
             for (uint32_t k32 = range.begin; k32 < range.end; ++k32) {
                 const uint64_t so = (layer_idx == 0u) ? w4_l1_k32_slice_byte_offset(expert, n, k32, H, I)
@@ -432,6 +435,9 @@ struct CpuWeightsExpander {
 };
 
 struct CpuGmmTileExecutor {
+    uint32_t worker_id = 0u;
+    bool check_strict_dom = false;
+
     template <typename AbortFn>
     void execute(const RunConfig& cfg, const GmmTask& task, GmmDoneRecord& rec, AbortFn&& should_abort) {
         rec = GmmDoneRecord{};
@@ -444,6 +450,19 @@ struct CpuGmmTileExecutor {
         const uint32_t Jmax = cfg.shape.j_max(), Amax = cfg.shape.a_max(), O = cfg.shape.num_z_slices();
         const uint32_t K = is_l1 ? H : (is_sh ? cfg.shape.shared_intermediate() : I);
         const uint32_t num_k = K / kBlockK, num_n = is_l1 ? (is_sh ? cfg.shape.a_shared() : cfg.shape.a_routed()) : O;
+        if (check_strict_dom) {
+            uint32_t my_dom = 0u;
+            for (uint32_t phys = 0u; phys < kMaxAICores; ++phys) {
+                if (cfg.pool_map.aic_pool[phys] == static_cast<uint32_t>(PoolId::kG) &&
+                    cfg.pool_map.aic_local_id[phys] == worker_id) {
+                    my_dom = phys / deep_gemm::kNumAICoresPerDomain;
+                    break;
+                }
+            }
+            const uint32_t split_n = (num_n + 1u) / 2u;
+            if (my_dom == 0u) CHECK(task.n_tile < split_n);
+            else CHECK(task.n_tile >= split_n);
+        }
         const uint8_t* w_base = is_sh
             ? reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(is_l1 ? cfg.shared_w1 : cfg.shared_w2))
             : region_ptr<const uint8_t>(cfg.workspace_base, is_l1 ? cfg.regions.w1_pool : cfg.regions.w2_pool,
@@ -987,13 +1006,48 @@ static void init_rank(Full5Rank& st, uint32_t R, uint32_t r, uint32_t E, uint32_
         for (uint32_t i = 0u; i < kMaxAICores; ++i) { pm.aic_pool[i] = kNone; pm.aic_local_id[i] = kNone; }
         for (uint32_t i = 0u; i < kMaxAIVCores; ++i) { pm.aiv_pool[i] = kNone; pm.aiv_local_id[i] = kNone; }
         pm.pool_size[static_cast<uint32_t>(PoolId::kG)] = ng;
-        for (uint32_t i = 0u; i < ng; ++i) { pm.aic_pool[i] = static_cast<uint32_t>(PoolId::kG); pm.aic_local_id[i] = i; }
+        const uint32_t ng_d0 = (ng + 1u) / 2u;
+        const uint32_t ng_d1 = ng - ng_d0;
+        for (uint32_t i = 0u; i < ng_d0; ++i) {
+            pm.aic_pool[i] = static_cast<uint32_t>(PoolId::kG);
+            pm.aic_local_id[i] = i;
+        }
+        for (uint32_t i = 0u; i < ng_d1; ++i) {
+            pm.aic_pool[deep_gemm::kNumAICoresPerDomain + i] = static_cast<uint32_t>(PoolId::kG);
+            pm.aic_local_id[deep_gemm::kNumAICoresPerDomain + i] = ng_d0 + i;
+        }
         pm.pool_size[static_cast<uint32_t>(PoolId::kW)] = nw;
-        for (uint32_t i = 0u; i < nw; ++i) { pm.aiv_pool[2u * i] = static_cast<uint32_t>(PoolId::kW); pm.aiv_local_id[2u * i] = i; }
+        const uint32_t nw_d0 = (nw + 1u) / 2u;
+        const uint32_t nw_d1 = nw - nw_d0;
+        for (uint32_t i = 0u; i < nw_d0; ++i) {
+            pm.aiv_pool[4u * i] = static_cast<uint32_t>(PoolId::kW);
+            pm.aiv_local_id[4u * i] = i;
+        }
+        for (uint32_t i = 0u; i < nw_d1; ++i) {
+            pm.aiv_pool[32u + 4u * i] = static_cast<uint32_t>(PoolId::kW);
+            pm.aiv_local_id[32u + 4u * i] = nw_d0 + i;
+        }
         pm.pool_size[static_cast<uint32_t>(PoolId::kS)] = ns;
-        for (uint32_t i = 0u; i < ns; ++i) { pm.aiv_pool[2u * i + 1u] = static_cast<uint32_t>(PoolId::kS); pm.aiv_local_id[2u * i + 1u] = i; }
+        const uint32_t ns_d0 = (ns + 1u) / 2u;
+        const uint32_t ns_d1 = ns - ns_d0;
+        for (uint32_t i = 0u; i < ns_d0; ++i) {
+            pm.aiv_pool[4u * i + 2u] = static_cast<uint32_t>(PoolId::kS);
+            pm.aiv_local_id[4u * i + 2u] = i;
+        }
+        for (uint32_t i = 0u; i < ns_d1; ++i) {
+            pm.aiv_pool[32u + 4u * i + 2u] = static_cast<uint32_t>(PoolId::kS);
+            pm.aiv_local_id[32u + 4u * i + 2u] = ns_d0 + i;
+        }
         pm.pool_size[static_cast<uint32_t>(PoolId::kD)] = nd;
-        for (uint32_t i = 0u; i < nd; ++i) { pm.aiv_pool[32u + i] = static_cast<uint32_t>(PoolId::kD); pm.aiv_local_id[32u + i] = i; }
+        const uint32_t nd_d0 = std::min(nd, 16u);
+        for (uint32_t i = 0u; i < nd_d0; ++i) {
+            pm.aiv_pool[2u * i + 1u] = static_cast<uint32_t>(PoolId::kD);
+            pm.aiv_local_id[2u * i + 1u] = i;
+        }
+        for (uint32_t i = nd_d0; i < nd; ++i) {
+            pm.aiv_pool[32u + 2u * (i - nd_d0) + 1u] = static_cast<uint32_t>(PoolId::kD);
+            pm.aiv_local_id[32u + 2u * (i - nd_d0) + 1u] = i;
+        }
         pm.pool_size[static_cast<uint32_t>(PoolId::kC)] = 0u;
         st.cfg.pool_map = pm;
     } else {
@@ -1175,8 +1229,10 @@ static void launch_cluster_full5(std::vector<std::unique_ptr<Full5Rank>>& ranks)
         }
         const bool ext_disp = ((st->cfg.reserved & 8u) == 0u) && (ns >= 2u);
         for (uint32_t i = 0u; i < ng; ++i) {
-            threads.emplace_back([st, i, ext_disp]() {
+            threads.emplace_back([st, i, ng, ext_disp, fused_dc32]() {
                 CpuGmmTileExecutor exec{};
+                exec.worker_id = i;
+                exec.check_strict_dom = fused_dc32 && (ng >= 2u);
                 run_gmm_worker<HostAtomicMemOps>(st->cfg, i, exec, ext_disp);
             });
         }
@@ -1728,13 +1784,28 @@ static void test_full5_fused_dc32_end_to_end() {
         init_rank(*ranks[r], R, r, E, F, T, Tmax, P, H, I, B, ng, nd, nw, ns, nc, 17u,
                   /*fp32=*/false, /*rms=*/true, 7.0f, fused_flags);
         auto& st = *ranks[r];
-        // Verify last 32 AIVs [32..63] are Pool D and Pool C has 0 dedicated AIVs.
+        // Verify balanced non-consecutive half-domain AIV placement:
+        //   - W(16): 8 in Dom 0 (0..31) + 8 in Dom 1 (32..63), no consecutive AIVs
+        //   - S(16): 8 in Dom 0 (0..31) + 8 in Dom 1 (32..63), no consecutive AIVs
+        //   - D(32, fused D+C): 16 TX/Send (lid 0..15) in Dom 0 + 16 RX/Reduce (lid 16..31) in Dom 1, no consecutive AIVs
+        //   - C(0): 0 dedicated AIVs
         CHECK(st.cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kD)] == 32u);
         CHECK(st.cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)] == 0u);
-        for (uint32_t i = 0u; i < 32u; ++i) {
-            CHECK(st.cfg.pool_map.aiv_pool[32u + i] == static_cast<uint32_t>(PoolId::kD));
-            CHECK(st.cfg.pool_map.aiv_local_id[32u + i] == i);
+        uint32_t w_d0 = 0u, w_d1 = 0u, s_d0 = 0u, s_d1 = 0u, d_tx_d0 = 0u, d_rx_d1 = 0u;
+        for (uint32_t aiv = 0u; aiv < kMaxAIVCores; ++aiv) {
+            const uint32_t p = st.cfg.pool_map.aiv_pool[aiv];
+            const uint32_t lid = st.cfg.pool_map.aiv_local_id[aiv];
+            if (aiv > 0u) CHECK(p != st.cfg.pool_map.aiv_pool[aiv - 1u]);
+            if (p == static_cast<uint32_t>(PoolId::kW)) {
+                if (aiv < 32u) ++w_d0; else ++w_d1;
+            } else if (p == static_cast<uint32_t>(PoolId::kS)) {
+                if (aiv < 32u) ++s_d0; else ++s_d1;
+            } else if (p == static_cast<uint32_t>(PoolId::kD)) {
+                if (lid < 16u) { CHECK(aiv < 32u); ++d_tx_d0; }
+                else { CHECK(aiv >= 32u); ++d_rx_d1; }
+            }
         }
+        CHECK(w_d0 == 8u && w_d1 == 8u && s_d0 == 8u && s_d1 == 8u && d_tx_d0 == 16u && d_rx_d1 == 16u);
         for (auto& v : st.input_x) v = fp8_vals[rng() % 4];
         for (size_t i = 0u; i < st.w4_l1.sz; ++i) st.w4_l1.data()[i] = static_cast<uint8_t>(fp4_vals[rng() % 4] | (fp4_vals[rng() % 4] << 4));
         for (size_t i = 0u; i < st.w4_l2.sz; ++i) st.w4_l2.data()[i] = static_cast<uint8_t>(fp4_vals[rng() % 4] | (fp4_vals[rng() % 4] << 4));

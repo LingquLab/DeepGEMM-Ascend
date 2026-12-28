@@ -501,11 +501,14 @@ struct CpuWeightsExpander {
         if (range.count() == 0u) return true;
         const uint32_t H = plan.hidden, I = plan.intermediate_hidden;
         const uint32_t N_blocks = plan.layer_n_blocks(layer_idx);
+        const uint32_t n_begin = range.n_begin;
+        const uint32_t n_end = (range.n_end > 0u && range.n_end <= N_blocks) ? range.n_end : N_blocks;
+        if (n_begin >= n_end) return true;
         const uint8_t* w4_base = reinterpret_cast<const uint8_t*>(
             static_cast<uintptr_t>(layer_idx == 0u ? plan.w4_l1 : plan.w4_l2));
         uint8_t* pool_base = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(
             plan.workspace_base + (layer_idx == 0u ? plan.w1_pool.offset : plan.w2_pool.offset)));
-        for (uint32_t n = 0u; n < N_blocks; ++n) {
+        for (uint32_t n = n_begin; n < n_end; ++n) {
             if (should_stop()) return false;
             for (uint32_t k32 = range.begin; k32 < range.end; ++k32) {
                 const uint64_t src_off = (layer_idx == 0u)

@@ -443,13 +443,19 @@ __aicore__ inline PrivateLayout private_layout(
     if (DEEP_GEMM_COMBINE_SPLIT_SHARED_REDUCE &&
         s.num_shared_experts != 0u && s.num_ranks > 1u && workers > 1u &&
         s.num_max_tokens_per_rank > 0u && s.hidden > 0u) {
-        uint64_t epoch_end = 0u, acc_bytes = 0u, total = 0u;
+        uint64_t epoch_end = 0u, total = 0u;
         const uint64_t epoch_bytes = uint64_t{s.num_max_tokens_per_rank} * sizeof(uint32_t);
         const uint64_t row_stride = routed_acc_row_stride_bytes(s.hidden);
-        if (!checked_align_up_u64(p.bytes, kCombineReturnRowAlignBytes, p.routed_acc_epoch) ||
+        // Bound s.hidden <= 2^26 so uint32 * row_stride <= 2^60 cannot overflow uint64
+        // and LLVM CCE never lowers checked_mul_u64 to __multi3 on dav-3510.
+        const bool stride_ok = (s.hidden <= (1u << 26));
+        const uint64_t acc_bytes = stride_ok
+            ? (uint64_t{s.num_max_tokens_per_rank} * row_stride)
+            : 0u;
+        if (!stride_ok ||
+            !checked_align_up_u64(p.bytes, kCombineReturnRowAlignBytes, p.routed_acc_epoch) ||
             !checked_add_u64(p.routed_acc_epoch, epoch_bytes, epoch_end) ||
             !checked_align_up_u64(epoch_end, kCombineReturnRowAlignBytes, p.routed_acc) ||
-            !checked_mul_u64(uint64_t{s.num_max_tokens_per_rank}, row_stride, acc_bytes) ||
             !checked_add_u64(p.routed_acc, acc_bytes, total)) {
             p.bytes = 0u;
             p.zero_bytes = 0u;

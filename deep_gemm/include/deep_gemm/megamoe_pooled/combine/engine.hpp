@@ -1502,16 +1502,18 @@ struct Engine {
         reduced = true;
     }
 
+    __aicore__ static uint8_t sentinel_item_mode(const SentinelItem& it,
+                                                 bool split_enabled, bool pre_routed_phase) {
+        if (pre_routed_phase) return kSentinelModeRoutedToAcc;
+        return (split_enabled && it.acc_ready != 0u) ? kSentinelModeAccPlusShared : kSentinelModeFull;
+    }
+
     __aicore__ uint32_t run_sentinel_batch(uint64_t batch_mask, uint32_t shift,
                                            bool speculative_mode, bool allow_fallback,
                                            bool pre_routed_phase = false) {
         if (!batch_mask) return 0u;
         sentinel_any_launched = true;
         const bool split_enabled = io.uses_split_shared_reduce();
-        auto item_mode = [&](const SentinelItem& it) -> uint8_t {
-            if (pre_routed_phase) return kSentinelModeRoutedToAcc;
-            return (split_enabled && it.acc_ready != 0u) ? kSentinelModeAccPlusShared : kSentinelModeFull;
-        };
         uint32_t committed_toks[kSentinelPendingWindow];
         uint32_t committed_n = 0u;
         uint64_t rot = shift ? ((batch_mask >> shift) | (batch_mask << (64u - shift))) : batch_mask;
@@ -1519,7 +1521,7 @@ struct Engine {
         rot &= ~(uint64_t{1} << cur_bit);
         uint32_t cur_idx = (cur_bit + shift) & 63u;
         SentinelItem cur = load_sentinel_item(cur_idx);
-        uint8_t cur_mode = item_mode(cur);
+        uint8_t cur_mode = sentinel_item_mode(cur, split_enabled, pre_routed_phase);
         io.prefetch(sentinel_stage, cur.token, cur.ids, cur.count, cur_mode);
         bool has_prev = false;
         bool stop_after_next = false;
@@ -1541,7 +1543,7 @@ struct Engine {
                 rot &= ~(uint64_t{1} << next_bit);
                 next_idx = (next_bit + shift) & 63u;
                 next = load_sentinel_item(next_idx);
-                next_mode = item_mode(next);
+                next_mode = sentinel_item_mode(next, split_enabled, pre_routed_phase);
                 io.prefetch(cur_stage ^ 1u, next.token, next.ids, next.count, next_mode);
             }
             const uint32_t out = io.reduce_sentinel_launch(cur.token, cur.ids, cur.count, cur_mode);

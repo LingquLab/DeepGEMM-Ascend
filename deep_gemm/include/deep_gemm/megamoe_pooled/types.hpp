@@ -33,11 +33,33 @@ struct BlockDesc {
 static_assert(sizeof(BlockDesc) == 24u);
 
 struct alignas(128) BlockSlot {
-    BlockDesc desc;
-    uint8_t reserved[104];
+    BlockDesc desc;                        // bytes 0..23   (24 B)
+    uint64_t x1_inbox_base;                // bytes 24..31  (8 B) d_recv_inbox X payload base
+    uint32_t x1_seg_count;                 // bytes 32..35  (4 B) 0 = regions.x1, 1..4 = zero-copy segs
+    uint32_t x1_inbox_row_stride;          // bytes 36..39  (4 B) inbox X row stride in bytes (H or H+sf)
+    uint64_t x1_segs[kMaxZeroCopyX1Segs];  // bytes 40..71  (32 B) packed segment descriptors
+    uint8_t reserved[56];                  // bytes 72..127 (56 B)
 };
 static_assert(sizeof(BlockSlot) == 128u);
 static_assert(offsetof(BlockSlot, desc) == 0u);
+static_assert(offsetof(BlockSlot, x1_inbox_base) == 24u);
+static_assert(offsetof(BlockSlot, x1_seg_count) == 32u);
+static_assert(offsetof(BlockSlot, x1_inbox_row_stride) == 36u);
+static_assert(offsetof(BlockSlot, x1_segs) == 40u);
+static_assert(kBlockM <= 255u, "Zero-copy X1 segment dst_m/len fit in uint8");
+
+__aicore__ constexpr uint64_t pack_x1_seg_desc(
+    uint32_t row0, uint32_t dst_m, uint32_t len, bool from_inbox
+) {
+    return static_cast<uint64_t>(row0) |
+           (static_cast<uint64_t>(dst_m & 0xffu) << 32u) |
+           (static_cast<uint64_t>(len & 0xffu) << 40u) |
+           (from_inbox ? (uint64_t{1} << 48u) : 0ull);
+}
+__aicore__ constexpr uint32_t x1_seg_row0(uint64_t d) { return static_cast<uint32_t>(d & 0xffffffffull); }
+__aicore__ constexpr uint32_t x1_seg_dst_m(uint64_t d) { return static_cast<uint32_t>((d >> 32u) & 0xffu); }
+__aicore__ constexpr uint32_t x1_seg_len(uint64_t d) { return static_cast<uint32_t>((d >> 40u) & 0xffu); }
+__aicore__ constexpr bool x1_seg_from_inbox(uint64_t d) { return ((d >> 48u) & 1ull) != 0ull; }
 
 struct RowDesc {
     uint32_t src_rank;

@@ -1250,6 +1250,177 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
     return m;
 }
 
+// Optional zero-copy X1 fast path (--gmm-opt bit 22 = kFlagGmmZeroCopyX1):
+// Coalesces row_src/row_token/row_payload_seq[0..valid-1] into <= kMaxZeroCopyX1Segs
+// contiguous runs in d_recv_inbox / input_x. On hit, writes the segment table into
+// BlockSlot and copies ONLY SF1 (~20 KiB/block) into regions.sf1, eliminating the
+// 640 KiB X1 pack copy & HBM write. Returns false (clearing x1_seg_count = 0) when
+// disabled or when > kMaxZeroCopyX1Segs segments exist, falling back cleanly to X1 copy.
+template <typename RingT, typename RowArrPtr>
+__aicore__ inline bool mte_try_zero_copy_x1_and_copy_sf1(
+    RingT& ring,
+    __ubuf__ uint8_t* ub_base,
+    const RunConfig& run,
+    const DispatchPrivateLayout& layout,
+    uint32_t slot,
+    uint32_t valid,
+    RowArrPtr row_src,
+    RowArrPtr row_token,
+    RowArrPtr row_payload_seq,
+    bool flat_inbox_seq = false
+) {
+    if ((run.reserved & kFlagGmmZeroCopyX1) == 0u) return false;
+
+    __gm__ BlockSlot* bslot = block_slot_ptr(run.workspace_base, run.regions, slot);
+    const uint32_t H = run.shape.hidden;
+    const uint32_t sf_bytes = (H / kMxSfDivisor) * static_cast<uint32_t>(sizeof(int16_t));
+    const bool interleaved_inbox = flat_inbox_seq && (kSplit32WqeMode == 1u);
+    const bool packed_sfm_inbox = flat_inbox_seq && (kSplit32WqeMode >= 2u);
+    const uint32_t inbox_row_stride = interleaved_inbox ? (H + sf_bytes) : H;
+
+    if (valid == 0u || valid > kBlockM ||
+        (inbox_row_stride % kMteAlignBytes) != 0u ||
+        (sf_bytes % kMteAlignBytes) != 0u) {
+        DeviceMemOps::store32(&bslot->x1_seg_count, 0u);
+        return false;
+    }
+
+    const uint64_t inbox_x_base =
+        run.workspace_base + run.regions.d_recv_inbox.offset + layout.inbox_payload_off;
+    const uint64_t inbox_sf_base = interleaved_inbox
+        ? (inbox_x_base + H)
+        : (run.workspace_base + run.regions.d_recv_inbox.offset + layout.inbox_sf_off);
+    const uint32_t inbox_sf_stride = interleaved_inbox
+        ? inbox_row_stride
+        : (packed_sfm_inbox ? split32_sf_meta_stride_bytes(sf_bytes) : sf_bytes);
+    const bool strided_inbox_sf = interleaved_inbox || packed_sfm_inbox;
+
+    const uint32_t r = run.shape.rank;
+    uint64_t segs[kMaxZeroCopyX1Segs];
+    uint32_t nseg = 0u;
+    uint32_t cur = 0u;
+    while (cur < valid) {
+        if (nseg >= kMaxZeroCopyX1Segs) {
+            DeviceMemOps::store32(&bslot->x1_seg_count, 0u);
+            return false;
+        }
+        const uint32_t src = row_src[cur];
+        const bool from_inbox = (src != r);
+        uint32_t run_len = 1u;
+        if (from_inbox) {
+            const uint32_t seq0 = row_payload_seq[cur];
+            while (cur + run_len < valid &&
+                   row_src[cur + run_len] == src &&
+                   row_payload_seq[cur + run_len] == seq0 + run_len) {
+                ++run_len;
+            }
+            const uint64_t row0_u64 = flat_inbox_seq
+                ? static_cast<uint64_t>(seq0)
+                : (static_cast<uint64_t>(src) * layout.recv_payload_rows_per_src + seq0);
+            if (row0_u64 > 0xffffffffull) {
+                DeviceMemOps::store32(&bslot->x1_seg_count, 0u);
+                return false;
+            }
+            segs[nseg] = pack_x1_seg_desc(static_cast<uint32_t>(row0_u64), cur, run_len, true);
+        } else {
+            const uint32_t tok0 = row_token[cur];
+            while (cur + run_len < valid &&
+                   row_src[cur + run_len] == src &&
+                   row_token[cur + run_len] == tok0 + run_len) {
+                ++run_len;
+            }
+            segs[nseg] = pack_x1_seg_desc(tok0, cur, run_len, false);
+        }
+        ++nseg;
+        cur += run_len;
+    }
+
+    DeviceMemOps::store64(&bslot->x1_inbox_base, inbox_x_base);
+    DeviceMemOps::store32(&bslot->x1_inbox_row_stride, inbox_row_stride);
+    for (uint32_t i = 0u; i < nseg; ++i) {
+        DeviceMemOps::store64(&bslot->x1_segs[i], segs[i]);
+    }
+    DeviceMemOps::store32(&bslot->x1_seg_count, nseg);
+
+    // Copy only SF1 (valid * sf_bytes, e.g. 20 KiB/block) into regions.sf1.
+    const uint64_t sf1_slot_base =
+        run.workspace_base + run.regions.sf1.offset + sf1_elem_offset(slot, 0u, 0u, H) * sizeof(int16_t);
+    const auto sf1_store_mode = ((run.reserved & 524288u) != 0u)
+        ? asc_store_l2_cache_mode::NOTALLOC_CLEAN
+        : kWriteThroughShare;
+
+    const uint32_t stage_rows = kUbMtePushStageBytes / sf_bytes;
+    if (stage_rows == 0u) {
+        for (uint32_t si = 0u; si < nseg; ++si) {
+            const uint32_t row0 = x1_seg_row0(segs[si]);
+            const uint32_t dst_m = x1_seg_dst_m(segs[si]);
+            const uint32_t len = x1_seg_len(segs[si]);
+            const bool from_inbox = x1_seg_from_inbox(segs[si]);
+            const auto l2_ld = from_inbox ? asc_load_l2_cache_mode::NOTALLOC_DROP
+                                          : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+            for (uint32_t k = 0u; k < len; ++k) {
+                const uint64_t src_sf = from_inbox
+                    ? (inbox_sf_base + static_cast<uint64_t>(row0 + k) * inbox_sf_stride)
+                    : (run.input_x_sf + static_cast<uint64_t>(row0 + k) * sf_bytes);
+                mte_copy_bytes(ub_base, src_sf,
+                               sf1_slot_base + static_cast<uint64_t>(dst_m + k) * sf_bytes,
+                               sf_bytes, l2_ld, sf1_store_mode);
+            }
+        }
+        return true;
+    }
+
+    uint32_t si = 0u;
+    uint32_t seg_off = 0u;
+    uint32_t m = 0u;
+    while (m < valid) {
+        const uint32_t pack_len = (valid - m < stage_rows) ? (valid - m) : stage_rows;
+        const uint32_t in_st = ring.acquire();
+        auto* ub_sf = ub_base + kUbPullXOff + in_st * kUbMtePushStageBytes;
+
+        uint32_t filled = 0u;
+        while (filled < pack_len) {
+            const uint32_t row0 = x1_seg_row0(segs[si]);
+            const uint32_t len = x1_seg_len(segs[si]);
+            const bool from_inbox = x1_seg_from_inbox(segs[si]);
+            const uint32_t avail = len - seg_off;
+            const uint32_t take = (pack_len - filled < avail) ? (pack_len - filled) : avail;
+            const auto l2_ld = from_inbox ? asc_load_l2_cache_mode::NOTALLOC_DROP
+                                          : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+            const uint64_t src_sf0 = from_inbox
+                ? (inbox_sf_base + static_cast<uint64_t>(row0 + seg_off) * inbox_sf_stride)
+                : (run.input_x_sf + static_cast<uint64_t>(row0 + seg_off) * sf_bytes);
+            if (from_inbox && strided_inbox_sf) {
+                asc_copy_gm2ub_align(
+                    ub_sf + static_cast<uint64_t>(filled) * sf_bytes,
+                    reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(src_sf0)),
+                    take, sf_bytes, 0, 0, false, l2_ld, inbox_sf_stride, sf_bytes);
+            } else {
+                copy_gm_to_ub(
+                    ub_sf + static_cast<uint64_t>(filled) * sf_bytes,
+                    reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(src_sf0)),
+                    1u, take * sf_bytes, take * sf_bytes, l2_ld);
+            }
+            filled += take;
+            seg_off += take;
+            if (seg_off == len) {
+                ++si;
+                seg_off = 0u;
+            }
+        }
+
+        ring.handoff(in_st);
+        const uint32_t scale_bytes = pack_len * sf_bytes;
+        copy_ub_to_gm(
+            reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(sf1_slot_base + uint64_t{m} * sf_bytes)),
+            ub_sf, 1u, scale_bytes, scale_bytes, sf1_store_mode);
+        ring.release(in_st);
+        m += pack_len;
+    }
+    pipe_fence<PIPE_MTE3, PIPE_S>(kRxDone);
+    return true;
+}
+
 // -----------------------------------------------------------------------------
 // Optional TileXR UDMA SQ/CQ queue manager (single owner worker per physical QP)
 // -----------------------------------------------------------------------------

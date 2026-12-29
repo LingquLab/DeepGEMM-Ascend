@@ -99,6 +99,16 @@ inline constexpr uint32_t kFlagFusedDispatchCombine32 = 1u << 7;
 // Combine Send workers 8..14) for intra-node Combine traffic instead of MTE
 // or shared CLOS QPs (zero IPC peerMems dependency, dedicated intra-node link).
 inline constexpr uint32_t kFlagCombineFullmesh7x1 = 1u << 12;
+
+// Optional RunConfig::reserved (--gmm-opt) bit 22 (4194304):
+// Zero-copy segmented X1 gather for routed GMM1. When a routed block's X1 rows
+// coalesce into <= kMaxZeroCopyX1Segs (4) contiguous runs in d_recv_inbox / input_x,
+// Pool D records the segment table in BlockSlot and copies only SF1 (~20 KiB/block),
+// skipping the X1 pack copy; Pool G AIC issues segmented asc_copy_gm2l1_nd2nz
+// directly from d_recv_inbox / input_x into L1A NZ. Blocks with > 4 segments fall
+// back cleanly to Pool D's normal X1 pack copy.
+inline constexpr uint32_t kFlagGmmZeroCopyX1 = 1u << 22;
+inline constexpr uint32_t kMaxZeroCopyX1Segs = 4u;
 inline constexpr uint32_t kFusedDispatchCombinePoolSize = 32u;
 #ifndef DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS
 #define DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS 16u

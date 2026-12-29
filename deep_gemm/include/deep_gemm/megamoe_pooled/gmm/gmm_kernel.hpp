@@ -316,6 +316,12 @@ public:
         const __gm__ int16_t* x_sf_base = nullptr;
         uint32_t x_row_stride = 0u;
         uint32_t x_sf_stride = 0u;
+        // Optional zero-copy segmented X1 table (--gmm-opt bit 22 = kFlagGmmZeroCopyX1)
+        uint32_t x1_nseg = 0u;
+        const __gm__ float8_e4m3_t* seg_src[kMaxZeroCopyX1Segs];
+        uint32_t seg_dst_off[kMaxZeroCopyX1Segs];
+        uint32_t seg_len[kMaxZeroCopyX1Segs];
+        uint32_t seg_stride[kMaxZeroCopyX1Segs];
         if (is_linear1) {
             if (is_shared) {
                 // MM-012: Shared GMM1 reads read-only Run.input_x / input_x_sf zero-copy
@@ -328,6 +334,30 @@ public:
                                                    x1_byte_offset(task.slot, 0u, 0u, H));
                 x_sf_base = region_ptr<const int16_t>(cfg.workspace_base, cfg.regions.sf1,
                                                       sf1_elem_offset(task.slot, 0u, 0u, H) * sizeof(int16_t));
+                if ((cfg.reserved & kFlagGmmZeroCopyX1) != 0u) {
+                    const __gm__ BlockSlot* bslot =
+                        block_slot_ptr(cfg.workspace_base, cfg.regions, task.slot);
+                    const uint32_t nseg = DeviceMemOps::load32(&bslot->x1_seg_count);
+                    if (nseg > 0u && nseg <= kMaxZeroCopyX1Segs) {
+                        const uint64_t inbox_base = DeviceMemOps::load64(&bslot->x1_inbox_base);
+                        const uint32_t inbox_stride = DeviceMemOps::load32(&bslot->x1_inbox_row_stride);
+                        x1_nseg = nseg;
+                        for (uint32_t si = 0u; si < nseg; ++si) {
+                            const uint64_t desc = DeviceMemOps::load64(&bslot->x1_segs[si]);
+                            const uint32_t row0 = x1_seg_row0(desc);
+                            const uint32_t dst_m = x1_seg_dst_m(desc);
+                            const uint32_t len = x1_seg_len(desc);
+                            const bool from_inbox = x1_seg_from_inbox(desc);
+                            const uint32_t row_stride = from_inbox ? inbox_stride : H;
+                            const uint64_t base = from_inbox ? inbox_base : cfg.input_x;
+                            seg_src[si] = reinterpret_cast<const __gm__ float8_e4m3_t*>(
+                                static_cast<uintptr_t>(base + static_cast<uint64_t>(row0) * row_stride));
+                            seg_dst_off[si] = dst_m * 32u;  // NZ C0 = 32B for FP8
+                            seg_len[si] = len;
+                            seg_stride[si] = row_stride;
+                        }
+                    }
+                }
             }
             x_row_stride = H;
             x_sf_stride = H_sf;
@@ -517,11 +547,23 @@ public:
             }
 
             // 3. Load activations & activation scale factors into L1
-            copy_gm_to_l1(
-                kL1A[l1_stage_idx_],
-                gm_ptr<float8_e4m3_t, Major::K>(
-                    x_row_stride, reinterpret_cast<uintptr_t>(x_base + k_idx)),
-                valid_m, valid_k, x_l2_hint);
+            if (x1_nseg > 0u) {
+                auto* l1a_dst = kL1A[l1_stage_idx_].template ptr<float8_e4m3_t>();
+                set_mte2_nz(1, 1, kBlockM, 0);
+                for (uint32_t si = 0u; si < x1_nseg; ++si) {
+                    asc_copy_gm2l1_nd2nz(
+                        l1a_dst + seg_dst_off[si],
+                        const_cast<__gm__ float8_e4m3_t*>(seg_src[si] + k_idx),
+                        seg_stride[si], x_l2_hint,
+                        seg_len[si], valid_k, 0, false);
+                }
+            } else {
+                copy_gm_to_l1(
+                    kL1A[l1_stage_idx_],
+                    gm_ptr<float8_e4m3_t, Major::K>(
+                        x_row_stride, reinterpret_cast<uintptr_t>(x_base + k_idx)),
+                    valid_m, valid_k, x_l2_hint);
+            }
             notify<PIPE_MTE2, PIPE_MTE1>(kL1AFull, l1_stage_idx_);
 
             if (load_sf_chunk) {

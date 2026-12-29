@@ -349,7 +349,7 @@ Full5Options parse_args(int argc, char** argv) {
 //     Pool C = 0 dedicated AIVs.
 //   - Legacy 32G+16W+16D+16S+16C and arbitrary nw+nd+ns+nc <= 64 splits.
 p::PoolMap make_full5_pool_map(uint32_t ng, uint32_t nw, uint32_t nd, uint32_t ns, uint32_t nc,
-                               bool fused_dc32 = false) {
+                               bool fused_dc32 = false, bool balanced_dc32 = false) {
     p::PoolMap pm{};
     for (uint32_t i = 0u; i < p::kMaxAICores; ++i) { pm.aic_pool[i] = p::kNone; pm.aic_local_id[i] = p::kNone; }
     for (uint32_t i = 0u; i < p::kMaxAIVCores; ++i) { pm.aiv_pool[i] = p::kNone; pm.aiv_local_id[i] = p::kNone; }
@@ -361,6 +361,68 @@ p::PoolMap make_full5_pool_map(uint32_t ng, uint32_t nw, uint32_t nd, uint32_t n
     }
 
     if (fused_dc32) {
+        if (balanced_dc32) {
+            // Dual-half balanced 64-AIV placement (Ascend A5 64 MiB Half 0 [AIV 0..31] + 64 MiB Half 1 [AIV 32..63]):
+            //   - ALL 32 even AIVs [0, 2, ..., 62] -> Dispatch & Combine (Pool D, lid 0..31):
+            //       Half 0 gets 8 TX/Send (lid 0..7 on 0,4..28) + 8 RX/Reduce (lid 16..23 on 2,6..30)
+            //       Half 1 gets 8 TX/Send (lid 8..15 on 32,36..60) + 8 RX/Reduce (lid 24..31 on 34,38..62)
+            //   - 1st odd AIV [aiv = 1] -> AIC GmmDispatcher (Pool S, lid = ns - 1)
+            //   - Remaining 31 odd AIVs [3, 5, ..., 63] -> alternating W (3,7..63: 8 in Half 0 + 8 in Half 1)
+            //     and SwiGLU compute (5,9..61: 7 in Half 0 + 8 in Half 1).
+            pm.pool_size[static_cast<uint32_t>(p::PoolId::kD)] = nd;
+            if (nd == 32u) {
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    pm.aiv_pool[4u * k] = static_cast<uint32_t>(p::PoolId::kD);
+                    pm.aiv_local_id[4u * k] = k;                   // TX/Send 0..7 in Half 0
+                    pm.aiv_pool[32u + 4u * k] = static_cast<uint32_t>(p::PoolId::kD);
+                    pm.aiv_local_id[32u + 4u * k] = 8u + k;        // TX/Send 8..15 in Half 1
+                    pm.aiv_pool[4u * k + 2u] = static_cast<uint32_t>(p::PoolId::kD);
+                    pm.aiv_local_id[4u * k + 2u] = 16u + k;        // RX/Reduce 16..23 in Half 0
+                    pm.aiv_pool[32u + 4u * k + 2u] = static_cast<uint32_t>(p::PoolId::kD);
+                    pm.aiv_local_id[32u + 4u * k + 2u] = 24u + k;  // RX/Reduce 24..31 in Half 1
+                }
+            } else {
+                for (uint32_t i = 0u; i < nd && i < 32u; ++i) {
+                    pm.aiv_pool[2u * i] = static_cast<uint32_t>(p::PoolId::kD);
+                    pm.aiv_local_id[2u * i] = i;
+                }
+            }
+
+            pm.pool_size[static_cast<uint32_t>(p::PoolId::kW)] = nw;
+            pm.pool_size[static_cast<uint32_t>(p::PoolId::kS)] = ns;
+            uint32_t s_compute = (ns > 0u) ? (ns - 1u) : 0u;
+            if (ns > 0u) {
+                // Pin AIC dispatcher (Pool S lid = ns - 1) on the 1st odd AIV (aiv = 1)
+                pm.aiv_pool[1u] = static_cast<uint32_t>(p::PoolId::kS);
+                pm.aiv_local_id[1u] = ns - 1u;
+            }
+            // Assign W on 3, 7, 11, ..., 63 (8 Half 0 + 8 Half 1) and S compute on 5, 9, 13, ..., 61 (7 Half 0 + 8 Half 1)
+            uint32_t w_assigned = 0u;
+            for (uint32_t i = 0u; i < 16u && w_assigned < nw; ++i) {
+                const uint32_t aiv = 4u * i + 3u;
+                pm.aiv_pool[aiv] = static_cast<uint32_t>(p::PoolId::kW);
+                pm.aiv_local_id[aiv] = w_assigned++;
+            }
+            uint32_t s_assigned = 0u;
+            for (uint32_t i = 0u; i < 15u && s_assigned < s_compute; ++i) {
+                const uint32_t aiv = 4u * i + 5u;
+                pm.aiv_pool[aiv] = static_cast<uint32_t>(p::PoolId::kS);
+                pm.aiv_local_id[aiv] = s_assigned++;
+            }
+            // Fallback for asymmetric nw > 16 or s_compute > 15: fill remaining unused odd AIVs
+            for (uint32_t aiv = 3u; aiv < p::kMaxAIVCores && (w_assigned < nw || s_assigned < s_compute); aiv += 2u) {
+                if (pm.aiv_pool[aiv] != p::kNone) continue;
+                if (w_assigned < nw) {
+                    pm.aiv_pool[aiv] = static_cast<uint32_t>(p::PoolId::kW);
+                    pm.aiv_local_id[aiv] = w_assigned++;
+                } else if (s_assigned < s_compute) {
+                    pm.aiv_pool[aiv] = static_cast<uint32_t>(p::PoolId::kS);
+                    pm.aiv_local_id[aiv] = s_assigned++;
+                }
+            }
+            pm.pool_size[static_cast<uint32_t>(p::PoolId::kC)] = 0u;
+            return pm;
+        }
         pm.pool_size[static_cast<uint32_t>(p::PoolId::kW)] = nw;
         for (uint32_t i = 0u; i < nw; ++i) {
             pm.aiv_pool[2u * i] = static_cast<uint32_t>(p::PoolId::kW);
@@ -1895,7 +1957,8 @@ void execute(Runtime& rt, const Full5Options& o) {
     run.shape.intermediate_hidden = o.intermediate;
     run.shape.num_block_slots = B;
     const bool fused = o.fused_dc32();
-    run.pool_map = make_full5_pool_map(o.ng, o.nw, o.nd, o.ns, o.nc, fused);
+    const bool balanced_dc32 = fused && ((o.gmm_opt & 65536u) != 0u);
+    run.pool_map = make_full5_pool_map(o.ng, o.nw, o.nd, o.ns, o.nc, fused, balanced_dc32);
     if (fused) run.flags |= p::kFlagFusedDispatchCombine32;
     run.output_is_fp32 = o.fp32 ? 1u : 0u;
     run.enable_rms_norm = o.rms ? 1u : 0u;
@@ -1912,7 +1975,7 @@ void execute(Runtime& rt, const Full5Options& o) {
     p::PoolPrivateSizes priv{};
     priv.d_send_staging_bytes = d_priv.d_send_staging_bytes;
     priv.d_recv_inbox_bytes = d_priv.d_recv_inbox_bytes;
-    priv.w_private_bytes = w::required_w_private_bytes_for_opt(o.nw, o.local_experts, run.reserved, o.profile != 0u);
+    priv.w_private_bytes = w::required_w_private_bytes(o.nw, o.profile != 0u);
     priv.g_private_bytes = p::gmm_private_bytes(B, o.local_experts);
     priv.s_private_bytes = p::kSwigluPrivateSyncBytes;
     priv.c_private_progress_bytes = c_priv.c_private_progress_bytes;
@@ -2225,7 +2288,7 @@ void execute(Runtime& rt, const Full5Options& o) {
 
         std::vector<w::WorkerTimingSlot> w_timings(o.nw);
         const uint64_t w_timing_off =
-            w::w_timing_slot_offset_for_opt(o.nw, o.local_experts, run.reserved);
+            (1ull + 2ull * static_cast<uint64_t>(o.nw)) * p::kSignalStrideBytes;
         acl_check(aclrtMemcpy(
                       w_timings.data(), w_timings.size() * sizeof(w::WorkerTimingSlot),
                       reinterpret_cast<void*>(static_cast<uintptr_t>(ws_base + run.regions.w_private.offset + w_timing_off)),

@@ -5,5 +5,4 @@
 
 #include <deep_gemm/megamoe_pooled/weights/config.hpp>
 #include <deep_gemm/megamoe_pooled/weights/engine.hpp>
-#include <deep_gemm/megamoe_pooled/weights/resident6.hpp>
 #include <deep_gemm/megamoe_pooled/weights/kernel.hpp>

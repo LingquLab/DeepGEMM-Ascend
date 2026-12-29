@@ -1629,13 +1629,24 @@ __aicore__ inline void run_gmm_worker(
 
     // Resolve this worker's Locality Domain [0, 1] directly from PoolMap (zero GM traffic)
     uint32_t my_dom = 0u;
+    uint32_t dom0_workers = 0u;
+    uint32_t dom1_workers = 0u;
     for (uint32_t phys = 0u; phys < kMaxAICores; ++phys) {
-        if (cfg.pool_map.aic_pool[phys] == static_cast<uint32_t>(PoolId::kG) &&
-            cfg.pool_map.aic_local_id[phys] == worker_id) {
-            my_dom = phys / kNumAICoresPerDomain;
-            break;
+        if (cfg.pool_map.aic_pool[phys] == static_cast<uint32_t>(PoolId::kG)) {
+            const uint32_t dom = phys / kNumAICoresPerDomain;
+            if (dom == 0u) ++dom0_workers;
+            else ++dom1_workers;
+            if (cfg.pool_map.aic_local_id[phys] == worker_id) {
+                my_dom = dom;
+            }
         }
     }
+    // Bit 18 (262144): strict half-domain AIC claiming (no cross-domain work stealing),
+    // ensuring Half 0 AICs read ONLY [0, split_n) in L2_0 and Half 1 AICs read ONLY
+    // [split_n, num_tiles) in L2_1 whenever both halves have dedicated compute workers.
+    const uint32_t min_dom0 = (!external_dispatcher && ng > 1u) ? 2u : 1u;
+    const bool strict_home_domain =
+        ((cfg.reserved & 262144u) != 0u) && (dom0_workers >= min_dom0) && (dom1_workers >= 1u);
 
     uint32_t scan_head = 0u;
     uint32_t dom_scan_head = 0u;
@@ -1774,6 +1785,13 @@ __aicore__ inline void run_gmm_worker(
         }
 
         // Pass 1: Cross-domain work stealing when home domain has no remaining tiles
+        if (strict_home_domain) {
+            if (!is_w0_multi && scan_head < dom_scan_head) {
+                scan_head = dom_scan_head;
+                sync_cursor(false);
+            }
+            return false;
+        }
         const uint32_t other_dom = my_dom ^ 1u;
         if (!is_w0_multi) {
             while (scan_head < dom_scan_head) {

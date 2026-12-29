@@ -104,52 +104,9 @@ struct alignas(128) WeightsTraceBuffer {
     WeightsWorkerTrace workers[kMaxAIVCores];
 };
 
-// Runtime opt-in bit packed in RunConfig::reserved (from --gmm-opt):
-//   - bit 16 (65536): lock-free resident6 independent AIV progression with W0 pump_ready()
-inline constexpr uint32_t kOptWResident6Bit = 65536u;
-inline constexpr uint32_t kOptWSkipExpandBit = 2048u;
-
-__aicore__ constexpr bool use_resident6_for_opt(uint32_t reserved_or_opt) {
-    return (reserved_or_opt & kOptWSkipExpandBit) == 0u &&
-           (reserved_or_opt & kOptWResident6Bit) != 0u;
-}
-
 __aicore__ constexpr uint64_t required_w_private_bytes(uint32_t pool_size, bool with_timing = false) {
     const uint64_t slots_per_worker = with_timing ? 3ull : 2ull;
     return (1ull + slots_per_worker * static_cast<uint64_t>(pool_size)) * kSignalStrideBytes;
-}
-
-// Non-overlapping 128 B-aligned slot layout inside w_private for resident6 mode:
-//   slot 0                                      : CoordinatorSlot (coord->reserved[0], stop_epoch)
-//   slots [1, 1 + pool_size)                    : WorkerErrorSlot[pool_size]
-//   slots [1 + pool_size, 1 + pool_size + 2L)   : per-task atomic arrival counter complete[task]
-//   slots [1 + pool_size + 2L, ... + pool_size) : optional WorkerTimingSlot[pool_size]
-__aicore__ constexpr uint64_t resident6_w_private_bytes(
-    uint32_t pool_size, uint32_t local_experts, bool with_timing = false
-) {
-    const uint64_t total_tasks = 2ull * static_cast<uint64_t>(local_experts);
-    const uint64_t slots = 1ull + static_cast<uint64_t>(pool_size) + total_tasks +
-                           (with_timing ? static_cast<uint64_t>(pool_size) : 0ull);
-    return slots * kSignalStrideBytes;
-}
-
-__aicore__ constexpr uint64_t required_w_private_bytes_for_opt(
-    uint32_t pool_size, uint32_t local_experts, uint32_t reserved_or_opt, bool with_timing = false
-) {
-    if (use_resident6_for_opt(reserved_or_opt)) {
-        return resident6_w_private_bytes(pool_size, local_experts, with_timing);
-    }
-    return required_w_private_bytes(pool_size, with_timing);
-}
-
-__aicore__ constexpr uint64_t w_timing_slot_offset_for_opt(
-    uint32_t pool_size, uint32_t local_experts, uint32_t reserved_or_opt
-) {
-    if (use_resident6_for_opt(reserved_or_opt)) {
-        return (1ull + static_cast<uint64_t>(pool_size) + 2ull * static_cast<uint64_t>(local_experts)) *
-               kSignalStrideBytes;
-    }
-    return (1ull + 2ull * static_cast<uint64_t>(pool_size)) * kSignalStrideBytes;
 }
 
 __aicore__ inline __gm__ CoordinatorSlot* coordinator_slot_ptr(uint64_t ws_base, const RegionEntry& w_priv) {
@@ -195,8 +152,14 @@ __aicore__ inline __gm__ WorkerTimingSlot* worker_timing_slot_ptr(
 struct K32Range {
     uint32_t begin;
     uint32_t end;
+    uint32_t n_begin = 0u;
+    uint32_t n_end = 0u;
 
     __aicore__ constexpr uint32_t count() const { return end > begin ? (end - begin) : 0u; }
+    __aicore__ constexpr uint32_t n_count(uint32_t total_n) const {
+        const uint32_t hi = (n_end > 0u && n_end <= total_n) ? n_end : total_n;
+        return hi > n_begin ? (hi - n_begin) : 0u;
+    }
 };
 
 __aicore__ constexpr K32Range compute_k32_range(uint32_t K, uint32_t local_id, uint32_t pool_size) {
@@ -228,6 +191,10 @@ struct WeightsPlan {
     uint64_t w4_l1;
     uint64_t w4_l2;
     uint64_t timeout_cycles;
+    // Bitmask of W-pool local_id in [0, 64) physically located in Half 1 (AIV 32..63).
+    // Under bit 17 (131072), Half 0 expands N in [0, split_n) into L2_0 and Half 1 expands
+    // N in [split_n, n_blocks) into L2_1, aligning 1:1 with AIC dual-half L2 locality.
+    uint64_t w_dom1_mask;
 
     RegionEntry w1_pool;
     RegionEntry w2_pool;
@@ -297,6 +264,15 @@ __aicore__ inline void load_weights_plan(const RunConfig& run, WeightsPlan& plan
     plan.w4_l1 = run.w4_l1;
     plan.w4_l2 = run.w4_l2;
     plan.timeout_cycles = run.timeout_cycles;
+    uint64_t dom1_mask = 0ull;
+    constexpr uint32_t kDom0AivLimit = 2u * kNumAICoresPerDomain;
+    for (uint32_t phys = kDom0AivLimit; phys < kMaxAIVCores; ++phys) {
+        if (run.pool_map.aiv_pool[phys] == static_cast<uint32_t>(PoolId::kW)) {
+            const uint32_t lid = run.pool_map.aiv_local_id[phys];
+            if (lid < kMaxAIVCores) dom1_mask |= (1ull << lid);
+        }
+    }
+    plan.w_dom1_mask = dom1_mask;
 
     copy_region_scalar(run.regions.w1_pool, plan.w1_pool);
     copy_region_scalar(run.regions.w2_pool, plan.w2_pool);
@@ -329,6 +305,15 @@ __aicore__ inline void load_weights_plan_gm(__gm__ const RunConfig* run, Weights
     plan.w4_l1 = run->w4_l1;
     plan.w4_l2 = run->w4_l2;
     plan.timeout_cycles = run->timeout_cycles;
+    uint64_t dom1_mask = 0ull;
+    constexpr uint32_t kDom0AivLimit = 2u * kNumAICoresPerDomain;
+    for (uint32_t phys = kDom0AivLimit; phys < kMaxAIVCores; ++phys) {
+        if (run->pool_map.aiv_pool[phys] == static_cast<uint32_t>(PoolId::kW)) {
+            const uint32_t lid = run->pool_map.aiv_local_id[phys];
+            if (lid < kMaxAIVCores) dom1_mask |= (1ull << lid);
+        }
+    }
+    plan.w_dom1_mask = dom1_mask;
 
     auto copy_gm_region = [](__gm__ const RegionEntry& src, RegionEntry& dst) {
         dst.offset = src.offset;

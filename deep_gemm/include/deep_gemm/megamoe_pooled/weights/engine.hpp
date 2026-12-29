@@ -301,6 +301,23 @@ __aicore__ inline void run_weights_worker(
                MemOps::load32(local_stop_sig) == plan.epoch;
     };
 
+    uint32_t dom0_workers = 0u;
+    uint32_t dom1_workers = 0u;
+    uint32_t dom_sub_id = 0u;
+    const bool my_is_dom1 = ((plan.w_dom1_mask >> local_id) & 1ull) != 0ull;
+    for (uint32_t i = 0u; i < pool_size; ++i) {
+        const bool is_d1 = ((plan.w_dom1_mask >> i) & 1ull) != 0ull;
+        if (is_d1) {
+            if (i == local_id) dom_sub_id = dom1_workers;
+            ++dom1_workers;
+        } else {
+            if (i == local_id) dom_sub_id = dom0_workers;
+            ++dom0_workers;
+        }
+    }
+    const bool use_half_domain_n =
+        ((plan.reserved & 131072u) != 0u) && (dom0_workers > 0u) && (dom1_workers > 0u);
+
     auto effective_k32_range = [&](uint32_t K, uint32_t expert, uint32_t layer) __aicore__ -> K32Range {
         uint32_t eff_workers = pool_size;
         if ((plan.reserved & 16384u) != 0u && pool_size >= 4u) {
@@ -319,7 +336,28 @@ __aicore__ inline void run_weights_worker(
                 eff_workers = pool_size / 2u;
             }
         }
-        return (local_id < eff_workers) ? compute_k32_range(K, local_id, eff_workers) : K32Range{0u, 0u};
+        const uint32_t n_blocks = plan.layer_n_blocks(layer);
+        if (use_half_domain_n && n_blocks >= 2u) {
+            // Bit 17 (131072): Half-domain W<->L2<->AIC N-column affinity.
+            // Half 0 W workers expand n in [0, split_n) into L2_0 (64 MiB), matching claim_dom0;
+            // Half 1 W workers expand n in [split_n, n_blocks) into L2_1 (64 MiB), matching claim_dom1.
+            // Any smoothing cap (eff_workers) is split symmetrically across both halves so neither
+            // half ever writes across the L2 boundary.
+            const uint32_t split_n = (n_blocks + 1u) / 2u;
+            uint32_t eff_d0 = (eff_workers + 1u) / 2u;
+            uint32_t eff_d1 = eff_workers - eff_d0;
+            if (eff_d0 > dom0_workers) eff_d0 = dom0_workers;
+            if (eff_d1 > dom1_workers) eff_d1 = dom1_workers;
+            if (eff_d0 == 0u) eff_d0 = 1u;
+            if (eff_d1 == 0u) eff_d1 = 1u;
+            const uint32_t my_eff = my_is_dom1 ? eff_d1 : eff_d0;
+            if (dom_sub_id >= my_eff) return K32Range{0u, 0u, 0u, 0u};
+            K32Range r = compute_k32_range(K, dom_sub_id, my_eff);
+            r.n_begin = my_is_dom1 ? split_n : 0u;
+            r.n_end = my_is_dom1 ? n_blocks : split_n;
+            return r;
+        }
+        return (local_id < eff_workers) ? compute_k32_range(K, local_id, eff_workers) : K32Range{0u, 0u, 0u, 0u};
     };
 
     if (local_id == 0u) {
@@ -492,7 +530,7 @@ __aicore__ inline void run_weights_worker(
                     failed = true;
                     break;
                 }
-                const uint64_t strips = static_cast<uint64_t>(range.count()) * plan.layer_n_blocks(best_layer);
+                const uint64_t strips = static_cast<uint64_t>(range.count()) * range.n_count(plan.layer_n_blocks(best_layer));
                 total_k32_strips += strips;
                 total_expanded_bytes += strips * static_cast<uint64_t>(kBlockN) * kMxGroupSize;
 
@@ -684,7 +722,7 @@ __aicore__ inline void run_weights_worker(
             break;
         }
 
-        const uint64_t strips = static_cast<uint64_t>(range.count()) * plan.layer_n_blocks(layer_idx);
+        const uint64_t strips = static_cast<uint64_t>(range.count()) * range.n_count(plan.layer_n_blocks(layer_idx));
         total_k32_strips += strips;
         total_expanded_bytes += strips * static_cast<uint64_t>(kBlockN) * kMxGroupSize;
 

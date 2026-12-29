@@ -1366,6 +1366,44 @@ struct FastNullExecutor {
     }
 };
 
+struct StrictDomAuditExecutor {
+    uint32_t my_dom = 0u;
+    std::atomic<uint32_t>* violations = nullptr;
+    std::atomic<uint32_t>* dom0_tiles = nullptr;
+    std::atomic<uint32_t>* dom1_tiles = nullptr;
+    template <typename AbortFn>
+    void execute(const RunConfig& cfg, const GmmTask& task, GmmDoneRecord& rec, AbortFn&&) {
+        const uint32_t num_tiles =
+            (task.layer == 1u)
+                ? ((task.kind == static_cast<uint32_t>(BlockKind::kShared)) ? cfg.shape.a_shared()
+                                                                            : cfg.shape.a_routed())
+                : cfg.shape.num_z_slices();
+        const uint32_t split_n = (num_tiles + 1u) / 2u;
+        if (my_dom == 0u && task.n_tile >= split_n) violations->fetch_add(1u, std::memory_order_relaxed);
+        if (my_dom == 1u && task.n_tile < split_n) violations->fetch_add(1u, std::memory_order_relaxed);
+        if (my_dom == 0u) dom0_tiles->fetch_add(1u, std::memory_order_relaxed);
+        else dom1_tiles->fetch_add(1u, std::memory_order_relaxed);
+        const uint32_t Amax = cfg.shape.a_max();
+        const uint32_t O = cfg.shape.num_z_slices();
+        if (task.layer == 1u) {
+            HostAtomicMemOps::store32(
+                signal_ptr(cfg.workspace_base, cfg.regions.gu_ready, gu_ready_flat_idx(task.slot, task.n_tile, Amax)),
+                task.gen);
+        } else {
+            HostAtomicMemOps::store32(
+                signal_ptr(cfg.workspace_base, cfg.regions.z_ready, z_ready_flat_idx(task.slot, task.n_tile, O)),
+                task.gen);
+        }
+        rec = GmmDoneRecord{};
+        rec.slot = task.slot;
+        rec.gen = task.gen;
+        rec.layer = task.layer;
+        rec.n_tile = task.n_tile;
+        rec.err_code = static_cast<uint32_t>(ErrorCode::kOk);
+    }
+    void flush_pending() {}
+};
+
 int test_gmm2_hysteresis_watermark_and_expert_order() {
     const uint32_t H = 1024u, I = 512u;
 
@@ -1941,7 +1979,108 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
         }
     }
 
-    std::printf("[PASS] test_gmm2_hysteresis_watermark_and_expert_order (HI=%u, expert-ASC, shared-P1, ext-AIV, B76-mask, smooth-G2, rt-over-sh)\n",
+    // I) Bit 18 (262144) strict half-domain claiming (no cross-domain stealing) across 32 AICs + B=4 wraparound:
+    //    Half 0 AICs [0..15] ONLY execute n_tile < split_n; Half 1 AICs [16..31] ONLY execute n_tile >= split_n.
+    {
+        const uint32_t B_cur = 4u, total_b = 12u, ep = 55u;
+        SimEnv env;
+        env.init(1u, 2u, 0u, 256u, 256u, 1u, 2048u, 768u, B_cur, 8u, ep);
+        // Place 4 AICs in Half 0 (phys 0..3, lid 0..3) and 4 AICs in Half 1 (phys 16..19, lid 4..7)
+        for (uint32_t p = 0u; p < kMaxAICores; ++p) {
+            env.cfg.pool_map.aic_pool[p] = kNone;
+            env.cfg.pool_map.aic_local_id[p] = kNone;
+        }
+        env.cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)] = 8u;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            env.cfg.pool_map.aic_pool[i] = static_cast<uint32_t>(PoolId::kG);
+            env.cfg.pool_map.aic_local_id[i] = i;
+            env.cfg.pool_map.aic_pool[16u + i] = static_cast<uint32_t>(PoolId::kG);
+            env.cfg.pool_map.aic_local_id[16u + i] = 4u + i;
+        }
+        env.cfg.reserved = 262144u | 4096u;
+        for (uint32_t e = 0u; e < 2u; ++e) {
+            auto* ec = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, e);
+            ec->count = total_b / 2u;
+            ec->ready_epoch = ep;
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e), 1u);
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e), 1u);
+        }
+        std::atomic<uint32_t> violations{0u}, dom0_tiles{0u}, dom1_tiles{0u};
+        std::thread th_d([&]() {
+            for (uint32_t b = 0u; b < total_b; ++b) {
+                const uint32_t s = b % B_cur;
+                const uint32_t g = 1u + b / B_cur;
+                if (g > 1u) {
+                    while (HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.block_free, s)) < g - 1u) {
+                        std::this_thread::yield();
+                    }
+                }
+                auto* bs = block_slot_ptr(env.cfg.workspace_base, env.cfg.regions, s);
+                bs->desc = BlockDesc{ep, b, static_cast<uint32_t>(BlockKind::kRouted), b / (total_b / 2u), 0u, 16u};
+                HostAtomicMemOps::barrier_ddr();
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.plan_ready, s), g);
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.x_ready, s), g);
+            }
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.nblocks, 0u), total_b);
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.d_end, 0u), ep);
+        });
+        std::thread th_s([&]() {
+            const uint32_t Amax = env.cfg.shape.a_max();
+            const uint32_t num_a = env.cfg.shape.a_routed();
+            std::vector<uint32_t> seen(B_cur, 0u);
+            uint32_t done_b = 0u;
+            while (done_b < total_b) {
+                bool any = false;
+                for (uint32_t s = 0u; s < B_cur; ++s) {
+                    const uint32_t wg = seen[s] + 1u;
+                    if (HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.gu_ready, gu_ready_flat_idx(s, 0u, Amax))) == wg) {
+                        for (uint32_t a = 0u; a < num_a; ++a) {
+                            while (HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.gu_ready, gu_ready_flat_idx(s, a, Amax))) != wg) {
+                                std::this_thread::yield();
+                            }
+                            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.act_ready, act_ready_flat_idx(s, a, Amax)), wg);
+                        }
+                        seen[s] = wg;
+                        ++done_b;
+                        any = true;
+                    }
+                }
+                if (!any) std::this_thread::yield();
+            }
+        });
+        std::thread th_c([&]() {
+            std::vector<uint32_t> freed(B_cur, 0u);
+            uint32_t done_f = 0u;
+            while (done_f < total_b) {
+                bool any = false;
+                for (uint32_t s = 0u; s < B_cur; ++s) {
+                    const uint32_t wg = freed[s] + 1u;
+                    if (HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_done, s)) == wg) {
+                        HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.block_free, s), wg);
+                        freed[s] = wg;
+                        ++done_f;
+                        any = true;
+                    }
+                }
+                if (!any) std::this_thread::yield();
+            }
+        });
+        std::thread th_disp([&]() { run_gmm_dispatcher_worker<HostAtomicMemOps>(env.cfg); });
+        std::vector<std::thread> workers;
+        for (uint32_t w = 0u; w < 8u; ++w) {
+            workers.emplace_back([&, w]() {
+                StrictDomAuditExecutor exec{w / 4u, &violations, &dom0_tiles, &dom1_tiles};
+                run_gmm_worker<HostAtomicMemOps>(env.cfg, w, exec, /*external_dispatcher=*/true);
+            });
+        }
+        th_d.join(); th_disp.join(); th_s.join(); th_c.join();
+        for (auto& t : workers) t.join();
+        CHECK(violations.load() == 0u);
+        CHECK(dom0_tiles.load() > 0u && dom1_tiles.load() > 0u);
+        CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u)) == ep);
+    }
+
+    std::printf("[PASS] test_gmm2_hysteresis_watermark_and_expert_order (HI=%u, expert-ASC, shared-P1, ext-AIV, B76-mask, smooth-G2, rt-over-sh, strict-half-dom)\n",
                 kGmm2WatermarkHi);
     return 0;
 }

@@ -361,7 +361,7 @@ Full5Options parse_args(int argc, char** argv) {
 //     Pool C = 0 dedicated AIVs.
 //   - Legacy 32G+16W+16D+16S+16C and arbitrary nw+nd+ns+nc <= 64 splits.
 p::PoolMap make_full5_pool_map(uint32_t ng, uint32_t nw, uint32_t nd, uint32_t ns, uint32_t nc,
-                               bool fused_dc32 = false) {
+                               bool fused_dc32 = false, bool balanced_map = false) {
     p::PoolMap pm{};
     for (uint32_t i = 0u; i < p::kMaxAICores; ++i) { pm.aic_pool[i] = p::kNone; pm.aic_local_id[i] = p::kNone; }
     for (uint32_t i = 0u; i < p::kMaxAIVCores; ++i) { pm.aiv_pool[i] = p::kNone; pm.aiv_local_id[i] = p::kNone; }
@@ -373,6 +373,38 @@ p::PoolMap make_full5_pool_map(uint32_t ng, uint32_t nw, uint32_t nd, uint32_t n
     }
 
     if (fused_dc32) {
+        if (balanced_map && nw == 16u && ns == 16u && nd == 32u) {
+            // Balanced dual-half chessboard map for split32:
+            //   Even mix-cores [0,2..14] (Die 0) & [16,18..30] (Die 1): sub0 = W (8+8), sub1 = S (8+8)
+            //   Odd  mix-cores [1,3..15] (Die 0) & [17,19..31] (Die 1): sub0 = D_TX (8+8), sub1 = D_RX (8+8)
+            pm.pool_size[static_cast<uint32_t>(p::PoolId::kW)] = nw;
+            pm.pool_size[static_cast<uint32_t>(p::PoolId::kS)] = ns;
+            pm.pool_size[static_cast<uint32_t>(p::PoolId::kD)] = nd;
+            pm.pool_size[static_cast<uint32_t>(p::PoolId::kC)] = 0u;
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                const uint32_t c0_even = 2u * k;
+                const uint32_t c1_even = 16u + 2u * k;
+                const uint32_t c0_odd  = 2u * k + 1u;
+                const uint32_t c1_odd  = 16u + 2u * k + 1u;
+                pm.aiv_pool[2u * c0_even + 0u] = static_cast<uint32_t>(p::PoolId::kW);
+                pm.aiv_local_id[2u * c0_even + 0u] = k;
+                pm.aiv_pool[2u * c1_even + 0u] = static_cast<uint32_t>(p::PoolId::kW);
+                pm.aiv_local_id[2u * c1_even + 0u] = 8u + k;
+                pm.aiv_pool[2u * c0_even + 1u] = static_cast<uint32_t>(p::PoolId::kS);
+                pm.aiv_local_id[2u * c0_even + 1u] = k;
+                pm.aiv_pool[2u * c1_even + 1u] = static_cast<uint32_t>(p::PoolId::kS);
+                pm.aiv_local_id[2u * c1_even + 1u] = 8u + k;
+                pm.aiv_pool[2u * c0_odd + 0u] = static_cast<uint32_t>(p::PoolId::kD);
+                pm.aiv_local_id[2u * c0_odd + 0u] = k;
+                pm.aiv_pool[2u * c1_odd + 0u] = static_cast<uint32_t>(p::PoolId::kD);
+                pm.aiv_local_id[2u * c1_odd + 0u] = 8u + k;
+                pm.aiv_pool[2u * c0_odd + 1u] = static_cast<uint32_t>(p::PoolId::kD);
+                pm.aiv_local_id[2u * c0_odd + 1u] = 16u + k;
+                pm.aiv_pool[2u * c1_odd + 1u] = static_cast<uint32_t>(p::PoolId::kD);
+                pm.aiv_local_id[2u * c1_odd + 1u] = 24u + k;
+            }
+            return pm;
+        }
         pm.pool_size[static_cast<uint32_t>(p::PoolId::kW)] = nw;
         for (uint32_t i = 0u; i < nw; ++i) {
             pm.aiv_pool[2u * i] = static_cast<uint32_t>(p::PoolId::kW);
@@ -393,6 +425,28 @@ p::PoolMap make_full5_pool_map(uint32_t ng, uint32_t nw, uint32_t nd, uint32_t n
     }
 
     if (nw <= 16u && nd <= 16u && ns <= 16u && nc <= 16u) {
+        if (balanced_map) {
+            auto place_scatter = [&](p::PoolId pid, uint32_t count, uint32_t parity, uint32_t sub) {
+                const uint32_t half = count / 2u;
+                uint32_t lid = 0u;
+                for (uint32_t k = 0u; k < half; ++k) {
+                    const uint32_t c = 2u * k + parity;
+                    pm.aiv_pool[2u * c + sub] = static_cast<uint32_t>(pid);
+                    pm.aiv_local_id[2u * c + sub] = lid++;
+                }
+                for (uint32_t k = 0u; k < count - half; ++k) {
+                    const uint32_t c = 16u + 2u * k + parity;
+                    pm.aiv_pool[2u * c + sub] = static_cast<uint32_t>(pid);
+                    pm.aiv_local_id[2u * c + sub] = lid++;
+                }
+                pm.pool_size[static_cast<uint32_t>(pid)] = lid;
+            };
+            place_scatter(p::PoolId::kW, nw, 0u, 0u);
+            place_scatter(p::PoolId::kD, nd, 1u, 0u);
+            place_scatter(p::PoolId::kS, ns, 0u, 1u);
+            place_scatter(p::PoolId::kC, nc, 1u, 1u);
+            return pm;
+        }
         auto place_aiv = [&](p::PoolId pid, uint32_t count, uint32_t aic_base0, uint32_t aic_base1, uint32_t sub) {
             const uint32_t half = count / 2u;
             uint32_t lid = 0u;
@@ -1925,7 +1979,8 @@ void execute(Runtime& rt, const Full5Options& o) {
     run.shape.intermediate_hidden = o.intermediate;
     run.shape.num_block_slots = B;
     const bool fused = o.fused_dc32();
-    run.pool_map = make_full5_pool_map(o.ng, o.nw, o.nd, o.ns, o.nc, fused);
+    const bool balanced_map = (o.gmm_opt & p::kGmmOptBalancedPoolMap) != 0u;
+    run.pool_map = make_full5_pool_map(o.ng, o.nw, o.nd, o.ns, o.nc, fused, balanced_map);
     if (fused) run.flags |= p::kFlagFusedDispatchCombine32;
     run.output_is_fp32 = o.fp32 ? 1u : 0u;
     run.enable_rms_norm = o.rms ? 1u : 0u;
@@ -2192,12 +2247,18 @@ void execute(Runtime& rt, const Full5Options& o) {
             acl_check(aclrtMemsetAsync(rt.profile_buf.data, rt.profile_buf.bytes, 0, rt.profile_buf.bytes, rt.stream),
                       "zero profile_buf");
         }
-        if (o.cold_l2 != 0u) {
+        using FlushL2Fn = aclError (*)(void*);
+        static const FlushL2Fn flush_l2_fn =
+            reinterpret_cast<FlushL2Fn>(::dlsym(RTLD_DEFAULT, "aclrtDeviceL2CacheFlush"));
+        if (o.cold_l2 != 0u && flush_l2_fn == nullptr) {
             acl_check(aclrtMemsetAsync(rt.cold_l2_buf.data, rt.cold_l2_buf.bytes, static_cast<int>(ep & 0xffu),
                                        rt.cold_l2_buf.bytes, rt.stream),
                       "cold L2 flush");
         }
         acl_check(aclrtSynchronizeStream(rt.stream), "sync before bench launch");
+        if (o.cold_l2 != 0u && flush_l2_fn != nullptr) {
+            acl_check(flush_l2_fn(nullptr), "aclrtDeviceL2CacheFlush");
+        }
         rt.barrier(0x20000ull + ep * 4u + 1u);
 
         const bool aligned = o.align_before(it);

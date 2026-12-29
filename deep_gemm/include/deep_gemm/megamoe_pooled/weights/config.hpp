@@ -167,8 +167,14 @@ __aicore__ inline __gm__ WorkerTimingSlot* worker_timing_slot_ptr(
 struct K32Range {
     uint32_t begin;
     uint32_t end;
+    uint32_t n_begin = 0u;
+    uint32_t n_end = 0u;
 
     __aicore__ constexpr uint32_t count() const { return end > begin ? (end - begin) : 0u; }
+    __aicore__ constexpr uint32_t n_count(uint32_t total_n) const {
+        const uint32_t hi = (n_end > 0u && n_end <= total_n) ? n_end : total_n;
+        return hi > n_begin ? (hi - n_begin) : 0u;
+    }
 };
 
 __aicore__ constexpr K32Range compute_k32_range(uint32_t K, uint32_t local_id, uint32_t pool_size) {
@@ -200,6 +206,7 @@ struct WeightsPlan {
     uint64_t w4_l1;
     uint64_t w4_l2;
     uint64_t timeout_cycles;
+    uint64_t w_dom1_mask;
 
     RegionEntry w1_pool;
     RegionEntry w2_pool;
@@ -255,6 +262,19 @@ __aicore__ inline void copy_region_scalar(const RegionSrc& src, RegionEntry& dst
     dst.addr_space = src.addr_space;
 }
 
+template <typename PoolMapT>
+__aicore__ inline uint64_t compute_w_dom1_mask(const PoolMapT& pool_map) {
+    uint64_t dom1_mask = 0ull;
+    constexpr uint32_t kDom0AivLimit = 2u * kNumAICoresPerDomain;
+    for (uint32_t phys = kDom0AivLimit; phys < kMaxAIVCores; ++phys) {
+        if (pool_map.aiv_pool[phys] == static_cast<uint32_t>(PoolId::kW)) {
+            const uint32_t lid = pool_map.aiv_local_id[phys];
+            if (lid < kMaxAIVCores) dom1_mask |= (1ull << lid);
+        }
+    }
+    return dom1_mask;
+}
+
 __aicore__ inline void load_weights_plan(const RunConfig& run, WeightsPlan& plan) {
     plan.protocol_version = run.protocol_version;
     plan.epoch = run.epoch;
@@ -269,6 +289,7 @@ __aicore__ inline void load_weights_plan(const RunConfig& run, WeightsPlan& plan
     plan.w4_l1 = run.w4_l1;
     plan.w4_l2 = run.w4_l2;
     plan.timeout_cycles = run.timeout_cycles;
+    plan.w_dom1_mask = compute_w_dom1_mask(run.pool_map);
 
     copy_region_scalar(run.regions.w1_pool, plan.w1_pool);
     copy_region_scalar(run.regions.w2_pool, plan.w2_pool);
@@ -301,6 +322,7 @@ __aicore__ inline void load_weights_plan_gm(__gm__ const RunConfig* run, Weights
     plan.w4_l1 = run->w4_l1;
     plan.w4_l2 = run->w4_l2;
     plan.timeout_cycles = run->timeout_cycles;
+    plan.w_dom1_mask = compute_w_dom1_mask(run->pool_map);
 
     auto copy_gm_region = [](__gm__ const RegionEntry& src, RegionEntry& dst) {
         dst.offset = src.offset;

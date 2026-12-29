@@ -51,6 +51,8 @@ static_assert(kGmm2WatermarkHi >= 1u);
 enum class GmmTaskFlags : uint32_t {
     kNone = 0u,
     kIsLastWeightReader = 1u << 0,
+    kSingleBlockExpert = 1u << 1,
+    kStolenFromPeerDomain = 1u << 2,
 };
 
 // Avoid alignas(>8) on device stack structs (Bisheng 15.0.5 AIC stack alignment quirk).
@@ -243,6 +245,7 @@ struct alignas(128) GmmPoolHeader {
     uint32_t ready_gmm2_count;
     uint32_t step_iter;
     uint8_t w_ready_seen[2][kMaxLocalExperts];
+    uint8_t w_free_pub[2][kMaxLocalExperts];
     GmmJobShadow job_shadow[kGmmJobRingCap];
 };
 
@@ -362,6 +365,7 @@ public:
             hdr->w_unknown[layer] = L;
             for (uint32_t e = 0u; e < L; ++e) {
                 hdr->w_ready_seen[layer][e] = 0u;
+                hdr->w_free_pub[layer][e] = 0u;
             }
         }
         hdr->d_end_seen = 0u;
@@ -448,7 +452,8 @@ public:
 
                 const uint32_t seq = hdr->job_tail_shadow;
                 const uint32_t idx = seq & kGmmJobRingMask;
-                const uint32_t split_n = (A_shared + 1u) / 2u;
+                const uint32_t split_n = compute_half_split_n(
+                    A_shared, d_b, (cfg.reserved & kGmmOptHalfDomAltSplit) != 0u);
                 GmmBlockJobMeta m{};
                 m.slot = s; m.gen = 1u; m.b = d_b; m.expert = kNone;
                 m.first = d_first; m.valid = d_valid;
@@ -501,6 +506,7 @@ public:
             hdr->w_unknown[layer] = L;
             for (uint32_t e = 0u; e < L; ++e) {
                 hdr->w_ready_seen[layer][e] = 0u;
+                hdr->w_free_pub[layer][e] = 0u;
             }
         }
         // Bounded tight catch for SharedBlockEmit (t ~ 7-9 us) BEFORE entering the full
@@ -869,24 +875,41 @@ public:
     template <typename OnWeightEvt>
     __aicore__ bool advance_weight_pools_traced(OnWeightEvt&& on_evt) {
         bool progressed = false;
+        const uint32_t w_ring = wpool_ring_slots(cfg.reserved);
         for (uint32_t layer = 0u; layer < 2u; ++layer) {
-            if (hdr->w_unknown[layer] == 0u) continue;
-            const auto& ready_reg = (layer == 0u) ? cfg.regions.w1_ready : cfg.regions.w2_ready;
-            for (uint32_t e = 0u; e < L; ++e) {
-                if (hdr->w_ready_seen[layer][e] != 0u) continue;
-                const uint32_t wr = MemOps::load32(signal_ptr(cfg.workspace_base, ready_reg, e));
-                if (wr == 0u) continue;
-                if (wr != 1u) {
-                    trigger_abort(ErrorCode::kGenerationError, ObjectKind::kWeightSlot,
-                                  layer * L + e, 1u, wr);
-                    return progressed;
+            if (hdr->w_unknown[layer] != 0u) {
+                const auto& ready_reg = (layer == 0u) ? cfg.regions.w1_ready : cfg.regions.w2_ready;
+                for (uint32_t e = 0u; e < L; ++e) {
+                    if (hdr->w_ready_seen[layer][e] != 0u) continue;
+                    const uint32_t wr = MemOps::load32(signal_ptr(cfg.workspace_base, ready_reg, e));
+                    if (wr == 0u) continue;
+                    if (wr != 1u) {
+                        trigger_abort(ErrorCode::kGenerationError, ObjectKind::kWeightSlot,
+                                      layer * L + e, 1u, wr);
+                        return progressed;
+                    }
+                    MemOps::barrier_ddr();
+                    hdr->w_ready_seen[layer][e] = 1u;
+                    if (e < 64u) w_ready_mask_[layer] |= (1ull << e);
+                    --hdr->w_unknown[layer];
+                    on_evt(layer == 0u ? 8u : 9u, e, 1u, e);
+                    progressed = true;
                 }
-                MemOps::barrier_ddr();
-                hdr->w_ready_seen[layer][e] = 1u;
-                if (e < 64u) w_ready_mask_[layer] |= (1ull << e);
-                --hdr->w_unknown[layer];
-                on_evt(layer == 0u ? 8u : 9u, e, 1u, e);
-                progressed = true;
+            }
+            if (w_ring != 0u) {
+                const auto& free_reg = (layer == 0u) ? cfg.regions.w1_free : cfg.regions.w2_free;
+                for (uint32_t e = 0u; e < L; ++e) {
+                    if (hdr->w_free_pub[layer][e] != 0u || hdr->w_ready_seen[layer][e] == 0u) continue;
+                    if (experts[e].count_known == 0u) continue;
+                    const uint32_t retired = (layer == 0u) ? experts[e].w1_retired_blocks
+                                                           : experts[e].w2_retired_blocks;
+                    if (retired < experts[e].total_blocks) continue;
+                    MemOps::barrier_ddr();
+                    MemOps::store32(signal_ptr(cfg.workspace_base, free_reg, e), cfg.epoch);
+                    hdr->w_free_pub[layer][e] = 1u;
+                    on_evt(layer == 0u ? 10u : 11u, e, 1u, e);
+                    progressed = true;
+                }
             }
         }
         return progressed;
@@ -981,10 +1004,15 @@ public:
                 if (prev_dispatched + 1u >= experts[bt.expert].total_blocks) {
                     task_flags |= static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader);
                 }
+                if (experts[bt.expert].total_blocks == 1u) {
+                    task_flags |= static_cast<uint32_t>(GmmTaskFlags::kSingleBlockExpert);
+                }
             }
             const uint32_t seq = hdr->job_tail_shadow;
             const uint32_t idx = seq & kGmmJobRingMask;
-            const uint32_t split_n = (num_tiles + 1u) / 2u;
+            const uint32_t parity_key = is_routed ? bt.expert : bt.b;
+            const uint32_t split_n = compute_half_split_n(
+                num_tiles, parity_key, (cfg.reserved & kGmmOptHalfDomAltSplit) != 0u);
 
             GmmBlockJobMeta m{};
             m.slot = s;
@@ -1361,6 +1389,9 @@ public:
                     }
                 }
             }
+            const bool tail_only_shared =
+                (wpool_ring_slots(cfg.reserved) != 0u) ||
+                ((cfg.reserved & kGmmOptTailOnlyShared) != 0u);
             const uint32_t shared_gmm2_wave = (O != 0u) ? ((hdr->num_workers + O - 1u) / O) : 1u;
             const uint32_t shared_cap = all_routed_gmm2_dispatched ? B : shared_gmm2_wave;
             const bool tail_fill_shared =
@@ -1368,7 +1399,7 @@ public:
                  hdr->wait_x_count == 0u && hdr->ready_gmm1_count == 0u &&
                  unclaimed_all < shared_gmm2_wave);
             if (all_routed_gmm2_dispatched || tail_fill_shared ||
-                (routed_queued == 0u && unclaimed_all < shared_cap)) {
+                (!tail_only_shared && routed_queued == 0u && unclaimed_all < shared_cap)) {
                 if (fast_mask) {
                     bool ok = true;
                     for (uint32_t w = 0u; w < 2u && ok &&
@@ -1404,7 +1435,13 @@ public:
     }
 
     __aicore__ bool all_experts_released() const {
-        return hdr->w_unknown[0] == 0u && hdr->w_unknown[1] == 0u;
+        if (hdr->w_unknown[0] != 0u || hdr->w_unknown[1] != 0u) return false;
+        if (wpool_ring_slots(cfg.reserved) != 0u) {
+            for (uint32_t e = 0u; e < L; ++e) {
+                if (hdr->w_free_pub[0][e] == 0u || hdr->w_free_pub[1][e] == 0u) return false;
+            }
+        }
+        return true;
     }
 
     template <typename OnWeightEvt>
@@ -1620,11 +1657,12 @@ __aicore__ inline void run_gmm_worker(
             return last_meta;
         };
 
-        auto try_job_dom = [&](uint32_t seq, uint32_t d) __aicore__ -> bool {
+        auto try_job_dom = [&](uint32_t seq, uint32_t d, bool is_stolen) __aicore__ -> bool {
             const uint32_t idx = seq & kGmmJobRingMask;
             auto* job = &hdr->jobs[idx];
             __gm__ uint32_t* claim_ptr = (d == 0u) ? &job->claim_dom0.value : &job->claim_dom1.value;
             if (MemOps::load32(claim_ptr) >= kGmmClaimDoneSentinel) return false;
+            const uint32_t steal_flag = is_stolen ? static_cast<uint32_t>(GmmTaskFlags::kStolenFromPeerDomain) : 0u;
             if (is_w0_multi) {
                 const GmmBlockJobMeta& m = load_cached_meta(seq, job);
                 if (m.allow_w0 == 0u) return false;
@@ -1641,7 +1679,7 @@ __aicore__ inline void run_gmm_worker(
                 out_task.first = m.first;
                 out_task.valid = m.valid;
                 out_task.n_tile = dom_base + (raw - (kGmmClaimDoneSentinel - dom_cnt));
-                out_task.flags = m.flags;
+                out_task.flags = m.flags | steal_flag;
                 out_job_idx = idx;
                 return true;
             }
@@ -1660,7 +1698,7 @@ __aicore__ inline void run_gmm_worker(
                 out_task.first = m.first;
                 out_task.valid = m.valid;
                 out_task.n_tile = dom_base + (raw - (kGmmClaimDoneSentinel - dom_cnt));
-                out_task.flags = m.flags;
+                out_task.flags = m.flags | steal_flag;
                 out_job_idx = idx;
                 return true;
             }
@@ -1674,7 +1712,7 @@ __aicore__ inline void run_gmm_worker(
                 const uint32_t stagger = (avail_home >= 2u) ? (worker_id & 1u) : 0u;
                 uint32_t seq = dom_scan_head + stagger;
                 for (uint32_t off = 0u; off < avail_home; ++off) {
-                    if (try_job_dom(seq, my_dom)) return true;
+                    if (try_job_dom(seq, my_dom, false)) return true;
                     if (++seq == known_tail) seq = dom_scan_head;
                 }
                 if (!is_w0_multi) {
@@ -1699,7 +1737,7 @@ __aicore__ inline void run_gmm_worker(
             }
         }
         for (uint32_t seq = scan_head; seq < known_tail; ++seq) {
-            if (try_job_dom(seq, other_dom)) return true;
+            if (try_job_dom(seq, other_dom, true)) return true;
             if (!is_w0_multi && seq == scan_head && seq < dom_scan_head) {
                 ++scan_head;
                 sync_cursor(false);

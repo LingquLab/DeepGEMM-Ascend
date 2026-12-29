@@ -337,6 +337,7 @@ public:
         // Resolve weight & weight-scale GM pointers
         const __gm__ uint8_t* w_slice_base = nullptr;
         const __gm__ int16_t* wsf_slice_base = nullptr;
+        const uint32_t w_ring = wpool_ring_slots(cfg.reserved);
         if (is_linear1) {
             if (is_shared) {
                 w_slice_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.shared_w1)) +
@@ -344,7 +345,7 @@ public:
                 wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf1)) +
                                  wsf_slice_elem_offset(0u, A_shared, H, task.n_tile, 0u);
             } else {
-                const uint32_t wslot = task.expert;
+                const uint32_t wslot = (w_ring != 0u) ? (task.expert % w_ring) : task.expert;
                 w_slice_base = region_ptr<const uint8_t>(
                     cfg.workspace_base, cfg.regions.w1_pool,
                     w1_pool_slice_byte_offset(wslot, task.n_tile, 0u, H, I));
@@ -358,7 +359,7 @@ public:
                 wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf2)) +
                                  wsf_slice_elem_offset(0u, O, F * I, task.n_tile, 0u);
             } else {
-                const uint32_t wslot = task.expert;
+                const uint32_t wslot = (w_ring != 0u) ? (task.expert % w_ring) : task.expert;
                 w_slice_base = region_ptr<const uint8_t>(
                     cfg.workspace_base, cfg.regions.w2_pool,
                     w2_pool_slice_byte_offset(wslot, task.n_tile, 0u, H, I));
@@ -387,22 +388,38 @@ public:
                                    z_ready_flat_idx(task.slot, task.n_tile, O));
         }
 
-        // Dynamic L2 cache hints (Opt-3): use NORMAL_FIRST_VICTIM (safe dirty writeback) rather than
-        // NOTALLOC_DROP, because W1Pool/W2Pool are written by AIV MTE3 into dirty L2 lines and a
-        // faster last-dispatched sibling block (e.g., tail valid=3) can overtake a concurrent 128-row
-        // block of the same expert.
+        // Dynamic L2 cache hints (Opt-3 + AutoL2 + Cross-Domain Steal-NAK):
+        //   - Stolen Pass 1 tiles (kGmmOptHalfDomStealNak): NOTALLOC_KEEP so peer L2 never duplicates W.
+        //   - Single-block experts (kGmmOptAutoL2Cache): NOTALLOC_KEEP (read once, zero reuse).
+        //   - Last reader of an expert: NORMAL_FIRST_VICTIM (safe dirty writeback; never NOTALLOC_DROP on W).
+        //   - GMM2 Z store: NOTALLOC_CLEAN when kGmmOptAutoL2Cache is set and kGmmOptAutoL2KeepZ is clear.
+        const bool auto_l2 = (cfg.reserved & kGmmOptAutoL2Cache) != 0u;
+        const bool keep_z_fv = (cfg.reserved & kGmmOptAutoL2KeepZ) != 0u;
+        const bool steal_nak = (cfg.reserved & kGmmOptHalfDomStealNak) != 0u;
         const bool is_last_reader =
             (!is_shared) &&
             ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader)) != 0u);
-        const asc_load_l2_cache_mode w_l2_hint =
-            (cfg.gmm_dynamic_l2_evict != 0u && is_last_reader)
-                ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
-                : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+        const bool is_single_block =
+            (!is_shared) &&
+            ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kSingleBlockExpert)) != 0u);
+        const bool is_stolen =
+            ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kStolenFromPeerDomain)) != 0u);
+        asc_load_l2_cache_mode w_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+        if (steal_nak && is_stolen) {
+            w_l2_hint = asc_load_l2_cache_mode::NOTALLOC_KEEP;
+        } else if (auto_l2 && is_single_block) {
+            w_l2_hint = asc_load_l2_cache_mode::NOTALLOC_KEEP;
+        } else if ((cfg.gmm_dynamic_l2_evict != 0u || auto_l2) && is_last_reader) {
+            w_l2_hint = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
+        }
         const asc_load_l2_cache_mode x_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
-        const asc_store_l2_cache_mode out_l2_hint =
+        asc_store_l2_cache_mode out_l2_hint =
             (cfg.gmm_dynamic_l2_evict != 0u && is_linear1)
                 ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM
                 : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
+        if (!is_linear1 && auto_l2 && !keep_z_fv) {
+            out_l2_hint = asc_store_l2_cache_mode::NOTALLOC_CLEAN;
+        }
 
         constexpr l0a_ptr<float8_e4m3_t> l0a(kMadM, kMadK);
         constexpr l0c_ptr<float> l0c(kMadM, kMadN);

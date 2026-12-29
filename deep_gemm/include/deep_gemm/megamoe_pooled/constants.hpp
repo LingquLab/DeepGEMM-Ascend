@@ -99,6 +99,43 @@ inline constexpr uint32_t kFlagFusedDispatchCombine32 = 1u << 7;
 // Combine Send workers 8..14) for intra-node Combine traffic instead of MTE
 // or shared CLOS QPs (zero IPC peerMems dependency, dedicated intra-node link).
 inline constexpr uint32_t kFlagCombineFullmesh7x1 = 1u << 12;
+
+// Optional RunConfig::reserved optimization bitmask (--gmm-opt bits 11..20):
+//   bit 11 (2048)    : Auto L2 cache control (Z=NAC unless bit 12 set, Opt-3 last-reader W=FV, single-block W=NAK)
+//   bit 12 (4096)    : Keep Z=NORMAL_FIRST_VICTIM when bit 11 is set (5-pool Combine Z handoff A/B)
+//   bit 13 (8192)    : Opt-1: Lock-free WPool 2-slot ring (67.5 MiB) + w1_free/w2_free backpressure
+//   bit 14 (16384)   : WPool 3-slot ring (101.25 MiB) + w1_free/w2_free backpressure
+//   bit 15 (32768)   : Opt-2: SwiGLU GU load uses NOTALLOC_DROP (single-reader drop without HBM writeback)
+//   bit 16 (65536)   : Balanced dual-half 64-AIV PoolMap (split32 dual-half / non-fused chessboard scatter)
+//   bit 17 (131072)  : Opt-3a: Pool W half-domain N-split ([0, split_n) on Die 0, [split_n, N) on Die 1)
+//   bit 18 (262144)  : Opt-3b: Alternating 5:4 / 4:5 split_n by parity key (27:27 exact dual-Die balance)
+//   bit 19 (524288)  : Opt-3c: GMM Pass 1 cross-domain stolen tiles downgrade W load to NOTALLOC_KEEP
+//   bit 20 (1048576) : Opt-3d: SwiGLU half-domain a-split matching GMM1 split_n (local Die GU Close Hit)
+inline constexpr uint32_t kGmmOptAutoL2Cache     = 1u << 11;
+inline constexpr uint32_t kGmmOptAutoL2KeepZ     = 1u << 12;
+inline constexpr uint32_t kGmmOptWPoolRing2      = 1u << 13;
+inline constexpr uint32_t kGmmOptWPoolRing3      = 1u << 14;
+inline constexpr uint32_t kGmmOptSwigluGuDrop    = 1u << 15;
+inline constexpr uint32_t kGmmOptBalancedPoolMap = 1u << 16;
+inline constexpr uint32_t kGmmOptHalfDomWHalfN   = 1u << 17;
+inline constexpr uint32_t kGmmOptHalfDomAltSplit = 1u << 18;
+inline constexpr uint32_t kGmmOptHalfDomStealNak = 1u << 19;
+inline constexpr uint32_t kGmmOptHalfDomSwigluA  = 1u << 20;
+inline constexpr uint32_t kGmmOptTailOnlyShared  = 1u << 21;  // 2097152: force SharedGMM2 to tail even on 6-slot baseline (apples-to-apples A/B)
+
+__aicore__ constexpr uint32_t wpool_ring_slots(uint32_t reserved) {
+    if ((reserved & kGmmOptWPoolRing2) != 0u) return 2u;
+    if ((reserved & kGmmOptWPoolRing3) != 0u) return 3u;
+    return 0u;
+}
+
+__aicore__ constexpr uint32_t compute_half_split_n(uint32_t num_tiles, uint32_t parity_key, bool alt_split) {
+    if (!alt_split || ((parity_key & 1u) == 0u)) {
+        return (num_tiles + 1u) / 2u;
+    }
+    return num_tiles / 2u;
+}
+
 inline constexpr uint32_t kFusedDispatchCombinePoolSize = 32u;
 #ifndef DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS
 #define DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS 16u

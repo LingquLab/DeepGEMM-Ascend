@@ -458,6 +458,11 @@ struct SwigluTileEngine {
         auto* const x2_base = region_ptr<uint8_t>(run.workspace_base, run.regions.x2);
         auto* const sf2_base = region_ptr<uint8_t>(run.workspace_base, run.regions.sf2);
 
+        const asc_load_l2_cache_mode gu_l2_hint =
+            ((run.reserved & kGmmOptSwigluGuDrop) != 0u)
+                ? asc_load_l2_cache_mode::NOTALLOC_DROP
+                : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
+
         auto load_gu_tile = [&](uint32_t tile_idx, uint32_t stage_idx) __aicore__ {
             const uint32_t m0 = tile_idx * kTileM;
             const uint32_t tile_m = (valid - m0) < kTileM ? (valid - m0) : kTileM;
@@ -465,7 +470,7 @@ struct SwigluTileEngine {
             copy_gm_to_ub(ub_gu[stage_idx], gu_base + gu_off,
                           tile_m, kBlockN * sizeof(bfloat16_t),
                           kBlockN * sizeof(bfloat16_t), kBlockN * sizeof(bfloat16_t),
-                          asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                          gu_l2_hint);
             notify<PIPE_MTE2, PIPE_V>(kGuFull, stage_idx);
         };
 

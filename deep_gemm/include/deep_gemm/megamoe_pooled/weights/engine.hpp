@@ -257,6 +257,13 @@ __aicore__ inline bool validate_plan_on_device(
             out_observed = static_cast<uint32_t>(plan.w1_ready.bytes / kSignalStrideBytes);
             return false;
         }
+        if (wpool_ring_slots(plan.reserved) != 0u &&
+            (plan.w1_free.bytes < need_sig || plan.w2_free.bytes < need_sig)) {
+            out_code = ErrorCode::kInsufficientCapacity;
+            out_expected = plan.local_experts;
+            out_observed = static_cast<uint32_t>(plan.w1_free.bytes / kSignalStrideBytes);
+            return false;
+        }
     }
     return true;
 }
@@ -318,6 +325,26 @@ __aicore__ inline void run_weights_worker(
     const uint32_t total_tasks = kWeightLayers * L;
     const bool alt_single = (plan.reserved & 16u) != 0u;
     const bool wait_dend_tail = (plan.reserved & 64u) != 0u && plan.d_end.bytes >= sizeof(uint32_t);
+    const uint32_t w_ring = wpool_ring_slots(plan.reserved);
+    const bool use_dyn_ring = (w_ring != 0u) && (total_tasks <= 24u);
+    uint32_t dyn_next_e[kWeightLayers] = {0u, 0u};
+    uint8_t dyn_plan_layer[24u];
+    uint8_t dyn_plan_expert[24u];
+    for (uint32_t i = 0u; i < 24u; ++i) {
+        dyn_plan_layer[i] = 0u;
+        dyn_plan_expert[i] = 0u;
+    }
+    uint32_t dom0_workers = 0u;
+    uint32_t dom1_workers = 0u;
+    uint32_t dom_sub_id = 0u;
+    const bool my_is_dom1 = ((plan.w_dom1_mask >> local_id) & 1ull) != 0ull;
+    for (uint32_t i = 0u; i < pool_size; ++i) {
+        const bool is_d1 = ((plan.w_dom1_mask >> i) & 1ull) != 0ull;
+        if (is_d1) { if (i == local_id) dom_sub_id = dom1_workers; ++dom1_workers; }
+        else       { if (i == local_id) dom_sub_id = dom0_workers; ++dom0_workers; }
+    }
+    const bool use_half_n = ((plan.reserved & kGmmOptHalfDomWHalfN) != 0u) && (dom0_workers > 0u) && (dom1_workers > 0u);
+    const bool use_alt_split = (plan.reserved & kGmmOptHalfDomAltSplit) != 0u;
 
     uint64_t total_expanded_bytes = 0u;
     uint64_t total_k32_strips = 0u;
@@ -381,7 +408,23 @@ __aicore__ inline void run_weights_worker(
                 eff_workers = pool_size / 2u;
             }
         }
-        if (local_id >= eff_workers) return K32Range{0u, 0u};
+        const uint32_t n_blocks = plan.layer_n_blocks(layer);
+        if (use_half_n && n_blocks >= 2u) {
+            const uint32_t split_n = compute_half_split_n(n_blocks, expert, use_alt_split);
+            uint32_t eff_d0 = (eff_workers + 1u) / 2u;
+            uint32_t eff_d1 = eff_workers - eff_d0;
+            if (eff_d0 > dom0_workers) eff_d0 = dom0_workers;
+            if (eff_d1 > dom1_workers) eff_d1 = dom1_workers;
+            if (eff_d0 == 0u) eff_d0 = 1u;
+            if (eff_d1 == 0u) eff_d1 = 1u;
+            const uint32_t my_eff = my_is_dom1 ? eff_d1 : eff_d0;
+            if (dom_sub_id >= my_eff) return K32Range{0u, 0u, 0u, 0u};
+            K32Range r = compute_k32_range(K, dom_sub_id, my_eff);
+            r.n_begin = my_is_dom1 ? split_n : 0u;
+            r.n_end = my_is_dom1 ? n_blocks : split_n;
+            return r;
+        }
+        if (local_id >= eff_workers) return K32Range{0u, 0u, 0u, 0u};
         const bool reverse_even = (eff_workers == pool_size) && (((K / kMxGroupSize) % eff_workers) != 0u);
         const uint32_t shard_id = (reverse_even && ((expert & 1u) == 0u))
                                       ? (eff_workers - 1u - local_id)
@@ -404,7 +447,12 @@ __aicore__ inline void run_weights_worker(
                 return;
             }
             uint32_t rl = 0u, re = 0u;
-            decode_task(next_ready, rl, re);
+            if (use_dyn_ring) {
+                rl = dyn_plan_layer[next_ready];
+                re = dyn_plan_expert[next_ready];
+            } else {
+                decode_task(next_ready, rl, re);
+            }
             auto* ready_sig = signal_ptr(plan.workspace_base, plan.layer_ready_region(rl), re);
             const uint64_t t_pub0 = (my_wt != nullptr) ? MemOps::now_cycle() : 0u;
             MemOps::barrier_ddr();
@@ -432,8 +480,164 @@ __aicore__ inline void run_weights_worker(
         }
 
         uint32_t layer_idx = 0u, expert = 0u;
-        decode_task(task, layer_idx, expert);
-        const uint32_t slot = expert;
+        if (use_dyn_ring) {
+            if (local_id == 0u) {
+                auto is_dyn_layer_ready = [&](uint32_t ly) __aicore__ -> bool {
+                    const uint32_t e = dyn_next_e[ly];
+                    if (e >= L) return false;
+                    if (e < w_ring) return true;
+                    const uint32_t prev_e = e - w_ring;
+                    auto* pr = signal_ptr(plan.workspace_base, plan.layer_ready_region(ly), prev_e);
+                    auto* pf = signal_ptr(plan.workspace_base, plan.layer_free_region(ly), prev_e);
+                    return (MemOps::load32(pr) == 1u) && (MemOps::load32(pf) == plan.epoch);
+                };
+                const uint64_t wf_t0 = (my_wt != nullptr) ? MemOps::now_cycle() : 0u;
+                uint32_t spin = 0u;
+                while (true) {
+                    const bool w1_ok = is_dyn_layer_ready(0u);
+                    const bool w2_ok = is_dyn_layer_ready(1u);
+                    if (w1_ok || w2_ok) {
+                        if (dyn_next_e[0] < w_ring && w1_ok) {
+                            layer_idx = 0u;
+                        } else if (dyn_next_e[1] < w_ring && w2_ok) {
+                            layer_idx = 1u;
+                        } else if (w1_ok && w2_ok) {
+                            // Keep W2 caught up with W1 so GMM2 -> Combine SEND never stalls on W2
+                            layer_idx = (dyn_next_e[1] < dyn_next_e[0]) ? 1u : 0u;
+                        } else {
+                            layer_idx = w1_ok ? 0u : 1u;
+                        }
+                        expert = dyn_next_e[layer_idx]++;
+                        break;
+                    }
+                    if (MemOps::load32(&coord->stop_epoch) == plan.epoch ||
+                        MemOps::load32(local_stop_sig) == plan.epoch) {
+                        failed = true;
+                        break;
+                    }
+                    pump_ready(task);
+                    if (failed) break;
+                    if ((spin & 15u) == 15u) {
+                        if (forward_worker_errors_fast<MemOps>(plan, pool_size, coord, abort_scan)) {
+                            failed = true;
+                            break;
+                        }
+                        if (timed_out()) {
+                            publish_weights_error<MemOps>(
+                                plan, ErrorCode::kWaitTimeout, ObjectKind::kWeightSlot,
+                                task, plan.epoch, 0u
+                            );
+                            failed = true;
+                            break;
+                        }
+                    }
+                    ++spin;
+                    MemOps::backoff(8u);
+                }
+                if (my_wt != nullptr && wf_t0 != 0u && spin > 0u) {
+                    const uint64_t wf_t1 = MemOps::now_cycle();
+                    if (wf_t1 >= wf_t0 + 200u) {
+                        record_w_trace(wf_t0, wf_t1, WeightsTraceKind::kWaitWFree,
+                                       expert, expert % w_ring, layer_idx);
+                    }
+                }
+                if (failed) break;
+                dyn_plan_layer[task] = static_cast<uint8_t>(layer_idx);
+                dyn_plan_expert[task] = static_cast<uint8_t>(expert);
+                const uint32_t packed = 0x80000000u | (layer_idx << 16u) | expert;
+                MemOps::barrier_ddr();
+                MemOps::store32(&coord->reserved[1u + task], packed);
+            } else {
+                const uint64_t wf_t0 = (my_wt != nullptr) ? MemOps::now_cycle() : 0u;
+                uint32_t spin = 0u;
+                uint32_t packed = 0u;
+                while (true) {
+                    packed = MemOps::load32(&coord->reserved[1u + task]);
+                    if ((packed & 0x80000000u) != 0u) break;
+                    if (MemOps::load32(&coord->stop_epoch) == plan.epoch ||
+                        MemOps::load32(local_stop_sig) == plan.epoch) {
+                        failed = true;
+                        break;
+                    }
+                    if ((spin & 15u) == 15u && timed_out()) {
+                        record_worker_error<MemOps>(
+                            plan, pool_size, local_id, ErrorCode::kWaitTimeout, ObjectKind::kWeightSlot,
+                            task, plan.epoch, 0u
+                        );
+                        failed = true;
+                        break;
+                    }
+                    ++spin;
+                    MemOps::backoff(8u);
+                }
+                if (failed) break;
+                layer_idx = (packed >> 16u) & 1u;
+                expert = packed & 0xffffu;
+                if (my_wt != nullptr && wf_t0 != 0u && spin > 0u) {
+                    const uint64_t wf_t1 = MemOps::now_cycle();
+                    if (wf_t1 >= wf_t0 + 200u) {
+                        record_w_trace(wf_t0, wf_t1, WeightsTraceKind::kWaitWFree,
+                                       expert, expert % w_ring, layer_idx);
+                    }
+                }
+                MemOps::barrier_ddr();
+            }
+        } else {
+            decode_task(task, layer_idx, expert);
+        }
+        const uint32_t slot = (w_ring != 0u) ? (expert % w_ring) : expert;
+
+        // Static-order fallback ring backpressure (only when total_tasks > 24).
+        if (!use_dyn_ring && w_ring != 0u && expert >= w_ring) {
+            const uint32_t prev_e = expert - w_ring;
+            auto* prev_ready_sig = signal_ptr(plan.workspace_base, plan.layer_ready_region(layer_idx), prev_e);
+            auto* prev_free_sig = signal_ptr(plan.workspace_base, plan.layer_free_region(layer_idx), prev_e);
+            const uint64_t wf_t0 = (my_wt != nullptr) ? MemOps::now_cycle() : 0u;
+            uint32_t spin = 0u;
+            while (MemOps::load32(prev_ready_sig) != 1u || MemOps::load32(prev_free_sig) != plan.epoch) {
+                if (MemOps::load32(&coord->stop_epoch) == plan.epoch ||
+                    MemOps::load32(local_stop_sig) == plan.epoch) {
+                    failed = true;
+                    break;
+                }
+                if (local_id == 0u) {
+                    pump_ready(task);
+                    if (failed) break;
+                }
+                if ((spin & 15u) == 15u) {
+                    if (local_id == 0u && forward_worker_errors_fast<MemOps>(plan, pool_size, coord, abort_scan)) {
+                        failed = true;
+                        break;
+                    }
+                    if (timed_out()) {
+                        if (local_id == 0u) {
+                            publish_weights_error<MemOps>(
+                                plan, ErrorCode::kWaitTimeout, ObjectKind::kWeightSlot,
+                                layer_idx * L + slot, plan.epoch, MemOps::load32(prev_free_sig)
+                            );
+                        } else {
+                            record_worker_error<MemOps>(
+                                plan, pool_size, local_id, ErrorCode::kWaitTimeout, ObjectKind::kWeightSlot,
+                                layer_idx * L + slot, plan.epoch, MemOps::load32(prev_free_sig)
+                            );
+                        }
+                        failed = true;
+                        break;
+                    }
+                }
+                ++spin;
+                MemOps::backoff(8u);
+            }
+            if (my_wt != nullptr && wf_t0 != 0u) {
+                const uint64_t wf_t1 = MemOps::now_cycle();
+                if (wf_t1 >= wf_t0 + 200u) {
+                    record_w_trace(wf_t0, wf_t1, WeightsTraceKind::kWaitWFree,
+                                   expert, slot, layer_idx);
+                }
+            }
+            if (failed) break;
+            MemOps::barrier_ddr();
+        }
 
         // Optional HBM-contention mitigation (--gmm-opt bit 6 = 64):
         // wait for Dispatch DEnd before expanding tail pair (e >= 4) so Pool W never collides
@@ -540,7 +744,7 @@ __aicore__ inline void run_weights_worker(
                     failed = true;
                     break;
                 }
-                const uint64_t strips = static_cast<uint64_t>(range.count()) * plan.layer_n_blocks(layer_idx);
+                const uint64_t strips = static_cast<uint64_t>(range.count()) * range.n_count(plan.layer_n_blocks(layer_idx));
                 total_k32_strips += strips;
                 total_expanded_bytes += strips * static_cast<uint64_t>(kBlockN) * kMxGroupSize;
             }

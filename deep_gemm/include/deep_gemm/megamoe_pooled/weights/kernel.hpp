@@ -41,19 +41,15 @@ struct AivK32DoubleBufferExpander {
         }
     }
 
-    // Expands [range.begin, range.end) across assigned N512 columns [n_begin, n_end) with
-    // continuous 2-stage ping-pong UB double buffering. All PipeEvent tokens are strictly
-    // balanced on every exit path (including 0-strip ranges and early abort).
+    // Expands N512 blocks [n_begin, n_end) across [range.begin, range.end) with continuous
+    // 2-stage ping-pong UB double buffering. All PipeEvent tokens are strictly balanced on
+    // every exit path (including empty ranges and early abort).
     template <typename StopFn>
-    __aicore__ inline bool expand_worker_slice(
+    __aicore__ inline bool expand_worker_n_range(
         const WeightsPlan& plan, uint32_t layer_idx, uint32_t expert, uint32_t slot,
-        K32Range range, StopFn&& should_stop
+        uint32_t n_begin, uint32_t n_end, K32Range range, StopFn&& should_stop
     ) {
-        if (range.count() == 0u) return true;
-        const uint32_t total_n_blocks = plan.layer_n_blocks(layer_idx);
-        const uint32_t n_begin = range.n_begin;
-        const uint32_t n_end = (range.n_end > 0u && range.n_end <= total_n_blocks) ? range.n_end : total_n_blocks;
-        if (n_begin >= n_end) return true;
+        if (range.count() == 0u || n_begin >= n_end) return true;
 
         constexpr ub_ptr<uint8_t> packed(1u, kMaxInBytes, 0u);
         constexpr ub_ptr<uint8_t> expanded(1u, kMaxOutBytes, 2u * kMaxInBytes);
@@ -128,10 +124,28 @@ struct AivK32DoubleBufferExpander {
         return !stopped;
     }
 
-    __aicore__ inline void drain_writes() {
+    template <typename StopFn>
+    __aicore__ inline bool expand_worker_slice(
+        const WeightsPlan& plan, uint32_t layer_idx, uint32_t expert, uint32_t slot,
+        K32Range range, StopFn&& should_stop
+    ) {
+        if (range.count() == 0u) return true;
+        const uint32_t total_n_blocks = plan.layer_n_blocks(layer_idx);
+        const uint32_t n_begin = range.n_begin;
+        const uint32_t n_end = (range.n_end > 0u && range.n_end <= total_n_blocks) ? range.n_end : total_n_blocks;
+        return expand_worker_n_range(
+            plan, layer_idx, expert, slot, n_begin, n_end, range, should_stop
+        );
+    }
+
+    __aicore__ inline void wait_mte3_local() {
         constexpr PipeEvent<PIPE_MTE3, PIPE_S> ev_drained{4u};
         notify<PIPE_MTE3, PIPE_S>(ev_drained);
         wait<PIPE_MTE3, PIPE_S>(ev_drained);
+    }
+
+    __aicore__ inline void drain_writes() {
+        wait_mte3_local();
         asc_sync_data_barrier(DSB_DDR);
     }
 
@@ -159,7 +173,7 @@ __aicore__ inline void run_weights_pool(
     const RunConfig& run, uint32_t local_id, uint32_t pool_size
 ) {
     weights::WeightsPlan plan{};
-    weights::load_weights_plan(run, plan);
+    weights::load_weights_plan(run, plan, local_id, pool_size);
     weights::run_weights_pool_with_plan<weights::kDefaultMaxChunkK32>(plan, local_id, pool_size);
 }
 
@@ -169,7 +183,7 @@ __aicore__ inline void run_weights_pool_traced(
     __gm__ weights::WeightsTraceBuffer* trace_buf
 ) {
     weights::WeightsPlan plan{};
-    weights::load_weights_plan(run, plan);
+    weights::load_weights_plan(run, plan, local_id, pool_size);
     weights::run_weights_pool_with_plan<weights::kDefaultMaxChunkK32>(plan, local_id, pool_size, trace_buf);
 }
 
@@ -179,7 +193,7 @@ __aicore__ inline void run_weights_pool(
     __gm__ const RunConfig* run, uint32_t local_id, uint32_t pool_size
 ) {
     weights::WeightsPlan plan{};
-    weights::load_weights_plan_gm(run, plan);
+    weights::load_weights_plan_gm(run, plan, local_id, pool_size);
     weights::run_weights_pool_with_plan<kMaxChunkK32>(plan, local_id, pool_size);
 }
 

@@ -61,16 +61,12 @@ struct CpuMemOps {
 
 struct CpuK32Expander {
     template <typename StopFn>
-    bool expand_worker_slice(
+    bool expand_worker_n_range(
         const WeightsPlan& plan, uint32_t layer_idx, uint32_t expert, uint32_t slot,
-        K32Range range, StopFn&& should_stop
+        uint32_t n_begin, uint32_t n_end, K32Range range, StopFn&& should_stop
     ) {
-        if (range.count() == 0u) return true;
+        if (range.count() == 0u || n_begin >= n_end) return true;
         const uint32_t K = plan.layer_k(layer_idx);
-        const uint32_t total_n = plan.layer_n_blocks(layer_idx);
-        const uint32_t n_begin = range.n_begin;
-        const uint32_t n_end = (range.n_end > 0u && range.n_end <= total_n) ? range.n_end : total_n;
-        if (n_begin >= n_end) return true;
         const uint64_t slot_bytes = plan.layer_slot_bytes(layer_idx);
         const uint64_t w4_base = plan.layer_w4_base(layer_idx) + plan.layer_w4_expert_offset(layer_idx, expert);
         const uint64_t pool_base = plan.workspace_base + plan.layer_pool_region(layer_idx).offset;
@@ -95,6 +91,19 @@ struct CpuK32Expander {
         return true;
     }
 
+    template <typename StopFn>
+    bool expand_worker_slice(
+        const WeightsPlan& plan, uint32_t layer_idx, uint32_t expert, uint32_t slot,
+        K32Range range, StopFn&& should_stop
+    ) {
+        if (range.count() == 0u) return true;
+        const uint32_t total_n = plan.layer_n_blocks(layer_idx);
+        const uint32_t n_begin = range.n_begin;
+        const uint32_t n_end = (range.n_end > 0u && range.n_end <= total_n) ? range.n_end : total_n;
+        return expand_worker_n_range(plan, layer_idx, expert, slot, n_begin, n_end, range, should_stop);
+    }
+
+    void wait_mte3_local() {}
     void drain_writes() { CpuMemOps::barrier_ddr(); }
     void finish() { CpuMemOps::barrier_ddr(); }
 };
@@ -802,6 +811,398 @@ int test_half_domain_n_affinity() {
     return 0;
 }
 
+struct RotateTrackExpander {
+    CpuK32Expander inner;
+    uint32_t my_dom = 0u;
+    uint32_t my_id = 0u;
+    bool track_concurrency = true;
+    std::atomic<uint32_t>* cur_total = nullptr;
+    std::atomic<uint32_t>* max_total = nullptr;
+    std::atomic<uint32_t>* cur_dom = nullptr;
+    std::atomic<uint32_t>* max_dom = nullptr;
+    std::atomic<uint32_t>* worker_turns = nullptr;
+
+    static void bump_max(std::atomic<uint32_t>& dst, uint32_t val) {
+        uint32_t old = dst.load(std::memory_order_relaxed);
+        while (val > old && !dst.compare_exchange_weak(old, val, std::memory_order_relaxed)) {}
+    }
+
+    template <typename StopFn>
+    bool expand_worker_n_range(
+        const WeightsPlan& plan, uint32_t layer_idx, uint32_t expert, uint32_t slot,
+        uint32_t n_begin, uint32_t n_end, K32Range range, StopFn&& stop
+    ) {
+        const bool is_fast_e0_t0 = ((plan.flags & kFlagWeightsRotateFastE0) != 0u) &&
+                                   (layer_idx == 0u) && (expert == 0u);
+        const bool active_track = track_concurrency && !is_fast_e0_t0;
+        if (active_track) {
+            const uint32_t ct = cur_total->fetch_add(1u, std::memory_order_acq_rel) + 1u;
+            bump_max(*max_total, ct);
+            const uint32_t cd = cur_dom[my_dom].fetch_add(1u, std::memory_order_acq_rel) + 1u;
+            bump_max(max_dom[my_dom], cd);
+        }
+        if (worker_turns != nullptr) {
+            worker_turns[my_id].fetch_add(1u, std::memory_order_relaxed);
+        }
+        const bool ok = inner.expand_worker_n_range(plan, layer_idx, expert, slot, n_begin, n_end, range, stop);
+        if (active_track) {
+            cur_dom[my_dom].fetch_sub(1u, std::memory_order_acq_rel);
+            cur_total->fetch_sub(1u, std::memory_order_acq_rel);
+        }
+        return ok;
+    }
+
+    template <typename StopFn>
+    bool expand_worker_slice(
+        const WeightsPlan& plan, uint32_t layer_idx, uint32_t expert, uint32_t slot,
+        K32Range range, StopFn&& stop
+    ) {
+        return expand_worker_n_range(
+            plan, layer_idx, expert, slot, 0u, plan.layer_n_blocks(layer_idx), range, stop
+        );
+    }
+
+    void wait_mte3_local() { inner.wait_mte3_local(); }
+    void drain_writes() { inner.drain_writes(); }
+    void finish() { inner.finish(); }
+};
+
+void assign_pool_map_dombal(PoolMap& pm, uint32_t nw) {
+    for (uint32_t i = 0u; i < kMaxAIVCores; ++i) {
+        pm.aiv_pool[i] = kNone;
+        pm.aiv_local_id[i] = kNone;
+    }
+    pm.pool_size[static_cast<uint32_t>(PoolId::kW)] = nw;
+    for (uint32_t lid = 0u; lid < nw; ++lid) {
+        const uint32_t dom = lid & 1u;
+        const uint32_t k = lid >> 1u;
+        const uint32_t aic = dom * 16u + k;
+        pm.aiv_pool[2u * aic] = static_cast<uint32_t>(PoolId::kW);
+        pm.aiv_local_id[2u * aic] = lid;
+    }
+}
+
+void assign_pool_map_split(PoolMap& pm, uint32_t nw) {
+    for (uint32_t i = 0u; i < kMaxAIVCores; ++i) {
+        pm.aiv_pool[i] = kNone;
+        pm.aiv_local_id[i] = kNone;
+    }
+    const uint32_t half = nw / 2u;
+    uint32_t lid = 0u;
+    for (uint32_t k = 0u; k < half; ++k) {
+        pm.aiv_pool[2u * k] = static_cast<uint32_t>(PoolId::kW);
+        pm.aiv_local_id[2u * k] = lid++;
+    }
+    for (uint32_t k = 0u; k < nw - half; ++k) {
+        pm.aiv_pool[2u * (16u + k)] = static_cast<uint32_t>(PoolId::kW);
+        pm.aiv_local_id[2u * (16u + k)] = lid++;
+    }
+    pm.pool_size[static_cast<uint32_t>(PoolId::kW)] = lid;
+}
+
+uint32_t make_rotate_flags(
+    uint32_t gran, bool active8, bool strict_handoff, bool fast_e0, uint32_t backoff_code = 1u
+) {
+    uint32_t f = kFlagWeightsRotateEnable |
+                 ((gran & kFlagWeightsRotateGranMask) << kFlagWeightsRotateGranShift) |
+                 ((backoff_code & kFlagWeightsRotateBackoffMask) << kFlagWeightsRotateBackoffShift);
+    if (active8) f |= kFlagWeightsRotateActive8;
+    if (strict_handoff) f |= kFlagWeightsRotateStrictHandoff;
+    if (fast_e0) f |= kFlagWeightsRotateFastE0;
+    return f;
+}
+
+int test_rotate4_chain_topology() {
+    auto verify_topology = [](const PoolMap& pm, uint32_t nw, uint32_t active_per_dom) -> int {
+        const uint32_t expected_chains = 2u * active_per_dom;
+        uint32_t chain_counts[16]{};
+        for (uint32_t lid = 0u; lid < nw; ++lid) {
+            const RotateChainInfo info = resolve_rotate_chain(pm, lid, nw, active_per_dom);
+            CHECK(info.valid == 1u);
+            CHECK(info.active_chains == expected_chains);
+            CHECK(info.chain_id < expected_chains);
+            CHECK(info.half_dom == (info.chain_id >= active_per_dom ? 1u : 0u));
+            CHECK(info.chain_pos < info.chain_len);
+            const RotateChainInfo nxt = resolve_rotate_chain(pm, info.next_lid, nw, active_per_dom);
+            const RotateChainInfo prv = resolve_rotate_chain(pm, info.prev_lid, nw, active_per_dom);
+            CHECK(nxt.chain_id == info.chain_id && nxt.half_dom == info.half_dom);
+            CHECK(prv.chain_id == info.chain_id && prv.half_dom == info.half_dom);
+            CHECK(nxt.prev_lid == lid && prv.next_lid == lid);
+            CHECK(nxt.chain_pos == ((info.chain_pos + 1u) % info.chain_len));
+            ++chain_counts[info.chain_id];
+        }
+        uint32_t total = 0u;
+        for (uint32_t c = 0u; c < expected_chains; ++c) {
+            CHECK(chain_counts[c] >= 1u);
+            total += chain_counts[c];
+        }
+        CHECK(total == nw);
+        return 0;
+    };
+
+    for (uint32_t nw : {16u, 32u}) {
+        for (uint32_t apd : {2u, 4u}) {
+            PoolMap pm_dombal{};
+            assign_pool_map_dombal(pm_dombal, nw);
+            if (verify_topology(pm_dombal, nw, apd) != 0) return 1;
+
+            PoolMap pm_split{};
+            assign_pool_map_split(pm_split, nw);
+            if (verify_topology(pm_split, nw, apd) != 0) return 1;
+        }
+    }
+
+    // Spot-check exact dombal nw=16 rotate4 chains: dom0={0,4,8,12}/{2,6,10,14}, dom1={1,5,9,13}/{3,7,11,15}.
+    {
+        PoolMap pm{};
+        assign_pool_map_dombal(pm, 16u);
+        const RotateChainInfo c0 = resolve_rotate_chain(pm, 0u, 16u, 2u);
+        CHECK(c0.half_dom == 0u && c0.chain_id == 0u && c0.chain_pos == 0u && c0.chain_len == 4u && c0.next_lid == 4u);
+        const RotateChainInfo c1 = resolve_rotate_chain(pm, 2u, 16u, 2u);
+        CHECK(c1.half_dom == 0u && c1.chain_id == 1u && c1.chain_pos == 0u && c1.chain_len == 4u && c1.next_lid == 6u);
+        const RotateChainInfo c2 = resolve_rotate_chain(pm, 1u, 16u, 2u);
+        CHECK(c2.half_dom == 1u && c2.chain_id == 2u && c2.chain_pos == 0u && c2.chain_len == 4u && c2.next_lid == 5u);
+        const RotateChainInfo c3 = resolve_rotate_chain(pm, 3u, 16u, 2u);
+        CHECK(c3.half_dom == 1u && c3.chain_id == 3u && c3.chain_pos == 0u && c3.chain_len == 4u && c3.next_lid == 7u);
+    }
+
+    std::printf("[PASS] test_rotate4_chain_topology\n");
+    return 0;
+}
+
+int test_rotate4_byte_exact_and_concurrency() {
+    struct Cfg {
+        uint32_t nw;
+        uint32_t gran;
+        bool active8;
+        bool strict_handoff;
+        bool fast_e0;
+        uint32_t opt_reserved;
+        uint32_t epochs;
+        bool use_split_map;
+    };
+    const Cfg configs[] = {
+        {16u, 1u, false, false, false, 16u, 1u, false},
+        {16u, 2u, false, false, false, 16u, 2u, false},
+        {16u, 3u, false, false, false, 16u, 1u, true},
+        {16u, 5u, false, true,  false, 0u,  1u, false},
+        {16u, 10u, false, false, true, 16u, 1u, false},
+        {32u, 2u, false, false, false, 16u, 1u, false},
+        {32u, 3u, false, true,  true,  0u,  1u, true},
+        {16u, 2u, true,  false, false, 0u,  1u, false},
+        {32u, 2u, true,  false, false, 16u, 1u, false},
+    };
+
+    for (const auto& c : configs) {
+        WeightsTestEnv env{};
+        env.init(1u, 6u, 1024u, 512u, c.nw, /*epoch=*/1u, /*with_timing=*/true);
+        if (c.use_split_map) {
+            assign_pool_map_split(env.cfg.pool_map, c.nw);
+        } else {
+            assign_pool_map_dombal(env.cfg.pool_map, c.nw);
+        }
+        env.cfg.reserved = c.opt_reserved;
+        env.cfg.flags = make_rotate_flags(c.gran, c.active8, c.strict_handoff, c.fast_e0, 0u);
+
+        const uint32_t exp_per_dom = c.active8 ? 4u : 2u;
+        const uint32_t exp_total = 2u * exp_per_dom;
+
+        for (uint32_t ep = 1u; ep <= c.epochs; ++ep) {
+            if (ep > 1u) {
+                env.cfg.epoch = ep;
+                zero_local_signals_host(env.ws.data, env.cfg.regions);
+                std::memset(env.ws.data + env.cfg.regions.w1_pool.offset, 0,
+                            static_cast<size_t>(env.cfg.regions.w1_pool.bytes));
+                std::memset(env.ws.data + env.cfg.regions.w2_pool.offset, 0,
+                            static_cast<size_t>(env.cfg.regions.w2_pool.bytes));
+                for (uint32_t e = 0u; e < 6u; ++e) {
+                    env.publish_expert_count(e, 1u);
+                }
+            }
+
+            std::atomic<uint32_t> cur_total{0u}, max_total{0u};
+            std::atomic<uint32_t> cur_dom[2]{};
+            std::atomic<uint32_t> max_dom[2]{};
+            std::atomic<uint32_t> worker_turns[kMaxAIVCores]{};
+            std::vector<std::thread> threads;
+            threads.reserve(c.nw);
+            for (uint32_t lid = 0u; lid < c.nw; ++lid) {
+                threads.emplace_back([&, lid]() {
+                    WeightsPlan plan{};
+                    load_weights_plan_gm(&env.cfg, plan, lid, c.nw);
+                    RotateTrackExpander exp{};
+                    exp.my_dom = plan.rot.half_dom;
+                    exp.my_id = lid;
+                    exp.track_concurrency = true;
+                    exp.cur_total = &cur_total;
+                    exp.max_total = &max_total;
+                    exp.cur_dom = cur_dom;
+                    exp.max_dom = max_dom;
+                    exp.worker_turns = worker_turns;
+                    run_weights_worker<CpuMemOps>(plan, lid, c.nw, exp);
+                });
+            }
+            for (auto& t : threads) t.join();
+
+            CHECK(max_total.load() <= exp_total);
+            CHECK(max_dom[0].load() <= exp_per_dom);
+            CHECK(max_dom[1].load() <= exp_per_dom);
+            for (uint32_t lid = 0u; lid < c.nw; ++lid) {
+                CHECK(worker_turns[lid].load() >= 1u);
+            }
+            for (uint32_t e = 0u; e < 6u; ++e) {
+                CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e)) == 1u);
+                CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e)) == 1u);
+                CHECK(env.verify_slot_bytes(0u, e, e));
+                CHECK(env.verify_slot_bytes(1u, e, e));
+            }
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == ep);
+        }
+    }
+
+    std::printf("[PASS] test_rotate4_byte_exact_and_concurrency\n");
+    return 0;
+}
+
+struct LocalStopAfterExpander {
+    CpuK32Expander inner;
+    std::atomic<uint32_t>* calls = nullptr;
+    uint32_t trigger_at = 3u;
+    uint64_t ws_base = 0u;
+    RegionEntry local_stop{};
+    uint32_t epoch = 0u;
+
+    template <typename StopFn>
+    bool expand_worker_n_range(
+        const WeightsPlan& plan, uint32_t layer_idx, uint32_t expert, uint32_t slot,
+        uint32_t n_begin, uint32_t n_end, K32Range range, StopFn&& stop
+    ) {
+        const uint32_t c = calls->fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        if (c == trigger_at) {
+            CpuMemOps::store32(signal_ptr(ws_base, local_stop, 0u), epoch);
+            CpuMemOps::barrier_ddr();
+        }
+        return inner.expand_worker_n_range(plan, layer_idx, expert, slot, n_begin, n_end, range, stop);
+    }
+
+    template <typename StopFn>
+    bool expand_worker_slice(
+        const WeightsPlan& plan, uint32_t layer_idx, uint32_t expert, uint32_t slot,
+        K32Range range, StopFn&& stop
+    ) {
+        return expand_worker_n_range(
+            plan, layer_idx, expert, slot, 0u, plan.layer_n_blocks(layer_idx), range, stop
+        );
+    }
+
+    void wait_mte3_local() { inner.wait_mte3_local(); }
+    void drain_writes() { inner.drain_writes(); }
+    void finish() { inner.finish(); }
+};
+
+int test_rotate4_empty_and_abort() {
+    auto launch_rotate = [](WeightsTestEnv& env, uint32_t nw) {
+        std::vector<std::thread> threads;
+        threads.reserve(nw);
+        for (uint32_t lid = 0u; lid < nw; ++lid) {
+            threads.emplace_back([&, lid]() {
+                WeightsPlan plan{};
+                load_weights_plan_gm(&env.cfg, plan, lid, nw);
+                CpuK32Expander exp{};
+                run_weights_worker<CpuMemOps>(plan, lid, nw, exp);
+            });
+        }
+        for (auto& t : threads) t.join();
+    };
+
+    // 1. Empty experts (all 0 or mixed) still publish all W1Ready/W2Ready and WEnd.
+    {
+        WeightsTestEnv env{};
+        env.init(1u, 6u, 1024u, 512u, 16u);
+        assign_pool_map_dombal(env.cfg.pool_map, 16u);
+        env.cfg.flags = make_rotate_flags(2u, false, false, false, 0u);
+        env.cfg.reserved = 16u;
+        for (uint32_t e = 0u; e < 6u; ++e) {
+            env.publish_expert_count(e, (e % 2u == 0u) ? 0u : 2u);
+        }
+        launch_rotate(env, 16u);
+        for (uint32_t e = 0u; e < 6u; ++e) {
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e)) == 1u);
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e)) == 1u);
+            if (e % 2u != 0u) {
+                CHECK(env.verify_slot_bytes(0u, e, e));
+                CHECK(env.verify_slot_bytes(1u, e, e));
+            }
+        }
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == env.cfg.epoch);
+    }
+
+    // 2. Pre-set Abort[kD] exits cleanly with WEnd == 0.
+    {
+        WeightsTestEnv env{};
+        env.init(1u, 6u, 1024u, 512u, 16u);
+        assign_pool_map_dombal(env.cfg.pool_map, 16u);
+        env.cfg.flags = make_rotate_flags(2u, false, false, false, 0u);
+        CpuMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.abort_slots,
+                                      static_cast<uint32_t>(PoolId::kD)), env.cfg.epoch);
+        launch_rotate(env, 16u);
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == 0u);
+    }
+
+    // 3. Pre-set PeerAbort[2] exits cleanly with WEnd == 0.
+    {
+        WeightsTestEnv env{};
+        env.init(1u, 6u, 1024u, 512u, 16u);
+        assign_pool_map_dombal(env.cfg.pool_map, 16u);
+        env.cfg.shape.num_ranks = 4u;
+        env.cfg.flags = make_rotate_flags(2u, false, false, false, 0u);
+        CpuMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.peer_abort, 2u), env.cfg.epoch);
+        launch_rotate(env, 16u);
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == 0u);
+    }
+
+    // 4. Mid-flight local_stop exits cleanly with WEnd == 0.
+    {
+        WeightsTestEnv env{};
+        env.init(1u, 6u, 1024u, 512u, 16u);
+        assign_pool_map_dombal(env.cfg.pool_map, 16u);
+        env.cfg.flags = make_rotate_flags(2u, false, false, false, 0u);
+        std::atomic<uint32_t> calls{0u};
+        std::vector<std::thread> threads;
+        for (uint32_t lid = 0u; lid < 16u; ++lid) {
+            threads.emplace_back([&, lid]() {
+                WeightsPlan plan{};
+                load_weights_plan_gm(&env.cfg, plan, lid, 16u);
+                LocalStopAfterExpander exp{{}, &calls, 3u, env.cfg.workspace_base, env.cfg.regions.local_stop, env.cfg.epoch};
+                run_weights_worker<CpuMemOps>(plan, lid, 16u, exp);
+            });
+        }
+        for (auto& t : threads) t.join();
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == 0u);
+    }
+
+    // 5. Generation error in ExpertBlockCount publishes ErrorSlot[kW] == kGenerationError, WEnd == 0.
+    {
+        WeightsTestEnv env{};
+        env.init(1u, 6u, 1024u, 512u, 16u);
+        assign_pool_map_dombal(env.cfg.pool_map, 16u);
+        env.cfg.flags = make_rotate_flags(2u, false, false, false, 0u);
+        auto* ec = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, 2u);
+        CpuMemOps::store32(&ec->count, 1u);
+        CpuMemOps::barrier_ddr();
+        CpuMemOps::store32(&ec->ready_epoch, env.cfg.epoch + 5u);
+        launch_rotate(env, 16u);
+        auto* err = error_slot_ptr(env.cfg.workspace_base, env.cfg.regions, PoolId::kW);
+        CHECK(CpuMemOps::load32(&err->record.code) == static_cast<uint32_t>(ErrorCode::kGenerationError));
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.abort_slots,
+                                           static_cast<uint32_t>(PoolId::kW))) == env.cfg.epoch);
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == 0u);
+    }
+
+    std::printf("[PASS] test_rotate4_empty_and_abort\n");
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -812,6 +1213,9 @@ int main() {
     if (test_initial_priority_order() != 0) return 1;
     if (test_abort_errors_and_timeout() != 0) return 1;
     if (test_half_domain_n_affinity() != 0) return 1;
+    if (test_rotate4_chain_topology() != 0) return 1;
+    if (test_rotate4_byte_exact_and_concurrency() != 0) return 1;
+    if (test_rotate4_empty_and_abort() != 0) return 1;
     std::printf("ALL v2 Weights Pool CPU tests PASSED.\n");
     return 0;
 }

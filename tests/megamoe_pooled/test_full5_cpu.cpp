@@ -564,7 +564,7 @@ struct Full5CombineIO {
 
     Full5CombineIO(std::vector<std::unique_ptr<Full5Rank>>& cl, Full5Rank& r, uint32_t lid, uint32_t psz)
         : cluster(cl), ctx(r), run(r.cfg), id(lid), workers(psz),
-          p(comb::private_layout(r.cfg.shape.num_block_slots, psz, r.cfg.shape.num_ranks)) {}
+          p(comb::private_layout(r.cfg.shape.num_block_slots, psz, r.cfg.shape.num_ranks, r.cfg.flags)) {}
 
     uint32_t load_relaxed(const RegionEntry& reg, uint64_t idx = 0u) const {
         return HostAtomicMemOps::load32(signal_ptr(run.workspace_base, reg, idx));
@@ -674,7 +674,7 @@ struct Full5CombineIO {
     struct PendingSentinel {
         uint32_t token = kNone;
         uint32_t count = 0u;
-        uint32_t ids[6]{};
+        uint32_t ids[comb::kSentinelMaxTopk]{};
         bool hit = false;
         bool active = false;
     };
@@ -1715,7 +1715,7 @@ static void test_full5_fused_dc32_end_to_end() {
 
     CHECK(comb::groups(32u, fused_flags).send == kFusedCombineSendWorkers);
     CHECK(comb::groups(32u, fused_flags).reduce == kFusedCombineReduceWorkers);
-    const uint32_t exp_fused_c = DEEP_GEMM_FUSED_COMBINE_BORROW_W ? (32u + nw) : 32u;
+    const uint32_t exp_fused_c = 32u + nw;
     CHECK(comb::full5_combine_total_workers(nc, nw, fused_flags) == exp_fused_c);
     CHECK(comb::groups(exp_fused_c, fused_flags).send == kFusedCombineSendWorkers);
     CHECK(comb::groups(exp_fused_c, fused_flags).reduce == exp_fused_c - kFusedCombineSendWorkers);
@@ -1791,9 +1791,10 @@ static void test_full5_fused_dc32_end_to_end() {
         CHECK(validate_comm_table(test_cfg) == ValidateStatus::kCommQueueConflict);
     }
 
-    for (uint32_t ep : {17u, 23u}) {
+    for (uint32_t ep : {17u, 18u, 19u}) {
         for (auto& rp : ranks) {
             rp->cfg.epoch = ep;
+            reset_dispatch_private_host(rp->ws.data(), rp->cfg.regions);
             zero_local_signals_host(rp->ws.data(), rp->cfg.regions);
             comb::initialize_host_workspace(rp->cfg, rp->ws.data());
         }
@@ -1805,6 +1806,9 @@ static void test_full5_fused_dc32_end_to_end() {
             CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.g_end, 0u) == ep);
             CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.s_end, 0u) == ep);
             CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.c_end, 0u) == ep);
+            for (uint32_t k = 0u; k < R; ++k) {
+                CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.c_return_ctrl, k) == 0u);
+            }
         }
         verify_cluster_output_y(ranks);
     }
@@ -1823,10 +1827,10 @@ static void test_full5_fused_dc32_sentinel_multi_epoch() {
     const uint32_t fused_flags = kFlagFusedDispatchCombine32 | kFlagSwigluEmitEarlyShared;
     CHECK(comb::groups(32u, fused_flags).send == kFusedCombineSendWorkers);
     CHECK(comb::groups(32u, fused_flags).reduce == kFusedCombineReduceWorkers);
-    const auto collab_s1 = comb::sentinel_reduce_range(1u, 32u, 1024u, true, fused_flags);
-    const auto nocollab_s1 = comb::sentinel_reduce_range(1u, 32u, 1024u, false, fused_flags);
-    CHECK(collab_s1.count() > 0u && collab_s1.count() <= comb::kSentinelPendingWindow);
-    CHECK(nocollab_s1.count() == 0u);
+    const auto static_s1 = comb::sentinel_reduce_range(1u, 32u, 1024u, fused_flags);
+    const auto static_r0 = comb::sentinel_reduce_range(kFusedCombineSendWorkers, 32u, 1024u, fused_flags);
+    CHECK(static_s1.count() == 0u);
+    CHECK(static_r0.count() > 0u);
 
     std::vector<std::unique_ptr<Full5Rank>> ranks;
     std::mt19937 rng(20261225u);
@@ -1875,8 +1879,61 @@ static void test_full5_fused_dc32_sentinel_multi_epoch() {
         }
         verify_cluster_output_y(ranks);
     }
-    std::printf("[PASS] test_full5_fused_dc32_sentinel_multi_epoch (R=2, F=1, T=64, D32->C%u+%u, PRE_GEND=%d, ep 1->2->3)\n",
-                kFusedCombineSendWorkers, kFusedCombineReduceWorkers, DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND);
+    std::printf("[PASS] test_full5_fused_dc32_sentinel_multi_epoch (R=2, F=1, T=64, D32->C%u+%u, ep 1->2->3)\n",
+                kFusedCombineSendWorkers, kFusedCombineReduceWorkers);
+}
+
+// Case 10: Extended sentinel Reduce (FP32 + RMSNorm + TopK=8) across 2 consecutive
+// epochs with zero host return_buf/shared_out reset between epochs.
+static void test_full5_sentinel_fp32_rms_topk8() {
+    const uint32_t R = 2u, L = 4u, E = R * L, F = 1u, T = 24u, Tmax = 24u, P = 8u, H = 1024u, I = 512u, B = 12u;
+    const uint32_t ng = 4u, nd = 4u, nw = 8u, ns = 4u, nc = 16u;
+    std::vector<std::unique_ptr<Full5Rank>> ranks;
+    std::mt19937 rng(20261229u);
+    const uint8_t fp8_vals[] = {0x38u, 0x3cu, 0xb8u, 0x30u};
+    const uint8_t fp4_vals[] = {0x0u, 0x1u, 0x2u, 0xau};
+    for (uint32_t r = 0u; r < R; ++r) {
+        ranks.push_back(std::make_unique<Full5Rank>());
+        init_rank(*ranks[r], R, r, E, F, T, Tmax, P, H, I, B, ng, nd, nw, ns, nc, 1u, /*fp32=*/true, /*rms=*/true);
+        auto& st = *ranks[r];
+        CHECK(comb::sentinel_reduce_eligible(st.cfg, 24u));
+        for (auto& v : st.input_x) v = fp8_vals[rng() % 4];
+        for (size_t i = 0u; i < st.w4_l1.sz; ++i) st.w4_l1.data()[i] = static_cast<uint8_t>(fp4_vals[rng() % 4] | (fp4_vals[rng() % 4] << 4));
+        for (size_t i = 0u; i < st.w4_l2.sz; ++i) st.w4_l2.data()[i] = static_cast<uint8_t>(fp4_vals[rng() % 4] | (fp4_vals[rng() % 4] << 4));
+        for (auto& v : st.shared_w1) v = fp8_vals[rng() % 4];
+        for (auto& v : st.shared_w2) v = fp8_vals[rng() % 4];
+        for (uint32_t t = 0u; t < T; ++t) {
+            for (uint32_t p = 0u; p < P; ++p) {
+                st.topk_idx[t * P + p] = static_cast<int64_t>((r * 3u + t + p) % E);
+                st.topk_weights[t * P + p] = 0.1f + 0.05f * static_cast<float>(p);
+            }
+        }
+    }
+    wire_full5_channels(ranks, nd, nc);
+    for (uint32_t ep = 1u; ep <= 2u; ++ep) {
+        if (ep > 1u) {
+            for (uint32_t r = 0u; r < R; ++r) {
+                auto& st = *ranks[r];
+                st.cfg.epoch = ep;
+                reset_dispatch_private_host(st.ws.data(), st.cfg.regions);
+                zero_local_signals_host(st.ws.data(), st.cfg.regions);
+                std::memset(st.ws.data() + st.cfg.regions.c_private_progress.offset, 0,
+                            static_cast<size_t>(st.cfg.regions.c_private_progress.bytes));
+                std::memset(st.output_y.data(), 0xcc, st.output_y.sz);
+                for (auto& v : st.input_x) v = fp8_vals[rng() % 4];
+            }
+        }
+        launch_cluster_full5(ranks);
+        for (uint32_t r = 0u; r < R; ++r) {
+            const auto& st = *ranks[r];
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.c_end, 0u) == ep);
+            for (uint32_t k = 0u; k < R; ++k) {
+                CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.c_return_ctrl, k) == 0u);
+            }
+        }
+        verify_cluster_output_y(ranks);
+    }
+    std::printf("[PASS] test_full5_sentinel_fp32_rms_topk8 (R=2, F=1, P=8, FP32+RMS, ep 1->2 dual-bank sentinel)\n");
 }
 
 }  // namespace
@@ -1891,6 +1948,7 @@ int main() {
     test_full5_swiglu_early_shared();
     test_full5_fused_dc32_end_to_end();
     test_full5_fused_dc32_sentinel_multi_epoch();
+    test_full5_sentinel_fp32_rms_topk8();
     std::printf("ALL Stage 4 FULL 5-POOL (D+W+G+S+C) CPU integration tests PASSED.\n");
     return 0;
 }

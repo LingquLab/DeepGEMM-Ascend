@@ -53,7 +53,7 @@ inline RankProfileSummary summarize_rank_profile(
     uint64_t t_max = 0u;
     for (uint32_t pid = 0u; pid < p::kNumPools; ++pid) {
         const uint32_t n = (pid == static_cast<uint32_t>(p::PoolId::kC))
-                               ? p::combine::effective_pool_size(run)
+                               ? p::combine::full5_combine_total_workers(run)
                                : run.pool_map.pool_size[pid];
         for (uint32_t i = 0u; i < n && i < kMaxProfileWorkersPerPool; ++i) {
             const auto& e = prof.env[pid][i];
@@ -68,7 +68,7 @@ inline RankProfileSummary summarize_rank_profile(
 
     for (uint32_t pid = 0u; pid < p::kNumPools; ++pid) {
         const uint32_t n = (pid == static_cast<uint32_t>(p::PoolId::kC))
-                               ? p::combine::effective_pool_size(run)
+                               ? p::combine::full5_combine_total_workers(run)
                                : run.pool_map.pool_size[pid];
         uint64_t p_min_en = std::numeric_limits<uint64_t>::max();
         uint64_t p_max_ex = 0u;
@@ -554,7 +554,7 @@ inline void write_chrome_trace_json(
     uint64_t t0 = std::numeric_limits<uint64_t>::max();
     for (uint32_t pid = 0u; pid < p::kNumPools; ++pid) {
         const uint32_t n = (pid == static_cast<uint32_t>(p::PoolId::kC))
-                               ? p::combine::effective_pool_size(run)
+                               ? p::combine::full5_combine_total_workers(run)
                                : run.pool_map.pool_size[pid];
         for (uint32_t i = 0u; i < n && i < kMaxProfileWorkersPerPool; ++i) {
             const auto& e = prof.env[pid][i];
@@ -585,7 +585,7 @@ inline void write_chrome_trace_json(
                      first ? "" : ",", pid, kPoolNames[pid]);
         first = false;
         const uint32_t n = (pid == static_cast<uint32_t>(p::PoolId::kC))
-                               ? p::combine::effective_pool_size(run)
+                               ? p::combine::full5_combine_total_workers(run)
                                : run.pool_map.pool_size[pid];
         for (uint32_t i = 0u; i < n && i < kMaxProfileWorkersPerPool; ++i) {
             const auto& e = prof.env[pid][i];
@@ -698,12 +698,39 @@ inline void write_chrome_trace_json(
         }
     }
 
-    // Pool C Combine stage spans (native Pool C + dynamic Pool W Reduce helpers)
+    // Pool C Combine fine-grained timeline events (native Pool C + dynamic Pool W Reduce helpers)
     const uint32_t nc = p::combine::full5_combine_total_workers(run);
     for (uint32_t wid = 0u; wid < nc && wid < kMaxProfileWorkersPerPool; ++wid) {
+        const uint32_t cpid = static_cast<uint32_t>(p::PoolId::kC);
+        const auto& ct = prof.combine_trace.workers[wid];
+        const uint32_t cnt = std::min<uint32_t>(ct.count, pooled_combine_trace::kCombineTraceCapPerWorker);
+        if (cnt > 0u) {
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                const auto& ev = ct.events[i];
+                const char* nm = "C_Other";
+                switch (static_cast<pooled_combine_trace::CombineTraceKind>(ev.kind)) {
+                    case pooled_combine_trace::CombineTraceKind::kInit: nm = "C_Init"; break;
+                    case pooled_combine_trace::CombineTraceKind::kSendBatch: nm = "C_SendBatch"; break;
+                    case pooled_combine_trace::CombineTraceKind::kSendShared: nm = "C_SendShared"; break;
+                    case pooled_combine_trace::CombineTraceKind::kSendScalar: nm = "C_SendScalar"; break;
+                    case pooled_combine_trace::CombineTraceKind::kDrainMte: nm = "C_DrainMte"; break;
+                    case pooled_combine_trace::CombineTraceKind::kTailWait: nm = "C_TailWait"; break;
+                    case pooled_combine_trace::CombineTraceKind::kNotifyReady: nm = "C_NotifyReady"; break;
+                    case pooled_combine_trace::CombineTraceKind::kResetBank: nm = "C_ResetBank"; break;
+                    case pooled_combine_trace::CombineTraceKind::kClaimMeta: nm = "C_ClaimMeta"; break;
+                    case pooled_combine_trace::CombineTraceKind::kPreArrivalWait: nm = "C_PreArrivalWait"; break;
+                    case pooled_combine_trace::CombineTraceKind::kSentinelWait: nm = "C_SentinelWait"; break;
+                    case pooled_combine_trace::CombineTraceKind::kReduceHit: nm = "C_ReduceHit"; break;
+                    case pooled_combine_trace::CombineTraceKind::kReduceMiss: nm = "C_ReduceMiss"; break;
+                    case pooled_combine_trace::CombineTraceKind::kCEndWait: nm = "C_CEndWait"; break;
+                    default: break;
+                }
+                emit_x(nm, "C", cpid, wid, ev.begin_cycle, ev.end_cycle, ev.arg0, ev.arg1);
+            }
+            continue;
+        }
         const auto& r = prof.combine_light[wid];
         if (r.epoch != epoch) continue;
-        const uint32_t cpid = static_cast<uint32_t>(p::PoolId::kC);
         if (r.ticks[pooled_combine_trace::first_send] && r.ticks[pooled_combine_trace::data_done] >= r.ticks[pooled_combine_trace::first_send])
             emit_x("C_SendData", "C", cpid, wid, r.ticks[pooled_combine_trace::first_send], r.ticks[pooled_combine_trace::data_done], r.send_rows, 0u);
         if (r.ticks[pooled_combine_trace::data_done] && r.ticks[pooled_combine_trace::notify_done] >= r.ticks[pooled_combine_trace::data_done])

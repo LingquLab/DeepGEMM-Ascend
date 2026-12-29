@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-"""Build/profile consolidated Combine and D7 timelines on EP16."""
+"""Build/profile consolidated Combine timelines."""
 
 import argparse
 import csv
@@ -27,8 +27,6 @@ MODES = {
     "plain": {"trace": "0", "kernel": "pooled_combine_snapshot", "iterations": 30, "warmup": 10},
     "light": {"trace": "light", "kernel": "pooled_combine_snapshot_light", "iterations": 13, "warmup": 3},
     "full": {"trace": "1", "kernel": "pooled_combine_snapshot_trace", "iterations": 13, "warmup": 3},
-    "d7": {"trace": "d7", "kernel": "pooled_combine_snapshot_d7", "iterations": 13, "warmup": 3},
-    "d7-token": {"trace": "d7-token", "kernel": "pooled_combine_snapshot_d7_token", "iterations": 13, "warmup": 3},
 }
 BUILD = Path(__file__).with_name("run_combine_distributed.sh").resolve()
 ROOT = launcher.DEFAULT_BUILD_DIR.parent / "pooled_combine_profile"
@@ -50,8 +48,7 @@ def hashes(folder):
 
 def build(mode):
     folder = directory(mode)
-    settings = {name: int(os.environ.get("COMBINE_" + name.upper(), "0"))
-                for name in ("send_workers", "slice_channels")}
+    settings = {}
     env = dict(os.environ, COMBINE_TRACE=MODES[mode]["trace"])
     print(f"Build {mode}", flush=True)
     subprocess.run(["bash", str(BUILD), "build", str(folder)], check=True, env=env)
@@ -119,10 +116,18 @@ def run_phase(args, root):
     clock_align = getattr(args, "clock_align", 1)
     intra_urma = getattr(args, "intra_urma", None)
     if intra_urma is None:
-        raw_intra = os.environ.get("COMBINE_INTRA_URMA", "0").strip() or "0"
-        if raw_intra not in ("0", "1"):
-            raise ValueError("COMBINE_INTRA_URMA must be 0 or 1")
-        intra_urma = int(raw_intra)
+        raw_intra = os.environ.get("COMBINE_INTRA_URMA", "auto").strip() or "auto"
+        if raw_intra not in ("auto", "0", "mte", "1", "clos", "2", "mesh"):
+            raise ValueError("COMBINE_INTRA_URMA must be auto, 0/mte, 1/clos, or 2/mesh")
+        intra_urma = raw_intra
+    if str(intra_urma) in ("0", "mte"):
+        intra_urma = 0
+    elif str(intra_urma) in ("1", "clos"):
+        intra_urma = 1
+    elif str(intra_urma) in ("2", "mesh"):
+        intra_urma = 2
+    else:
+        intra_urma = 2 if (nnodes >= 2 and aivs >= 32) else 1
     qp_ports = getattr(args, "qp_ports", None)
     if qp_ports is None:
         raw_ports = os.environ.get("COMBINE_QP_PORTS", "auto").strip() or "auto"
@@ -152,11 +157,6 @@ def run_phase(args, root):
     if (manifest["implementation"] != IMPLEMENTATION or manifest["mode"] != mode or
             manifest["hashes"] != hashes(folder)):
         raise ValueError(f"Rebuild {folder} before profiling")
-
-    for name in ("send_workers", "slice_channels"):
-        value = os.environ.get("COMBINE_" + name.upper())
-        if value is not None and int(value) != manifest["settings"].get(name, 0):
-            raise ValueError(f"Rebuild {folder} with {name}={value} before profiling")
 
     preflight = occupancy.wait_idle()
     records = []
@@ -190,10 +190,7 @@ def run_phase(args, root):
     report["setup_device_us"] = {rank: durations(opts.log_dir / f"prof_{rank}",
                                                  "pooled_combine_prepare_peers", 1, 0)[0]
                                  for rank in samples}
-    if mode.startswith("d7"):
-        report["timeline"] = combine_timeline.collect(opts.log_dir, map(int, samples),
-                                                       warmup, iterations, aivs=aivs)
-    elif mode == "full":
+    if mode == "full":
         report["full_timeline"] = combine_timeline.collect_full(opts.log_dir, map(int, samples),
                                                                 warmup, iterations, aivs=aivs)
     return report
@@ -231,7 +228,7 @@ def summarize(paths):
     result = {"implementation": IMPLEMENTATION, "mode": a["mode"], "nnodes": nnodes, "world_size": nnodes * 8,
             "tokens": a.get("tokens", 256), "topk": a.get("topk", 6), "hidden": a.get("hidden", 5120),
             "local_experts": a.get("local_experts", 1), "aivs": a.get("aivs", 16),
-            "intra_urma": a.get("intra_urma", 0), "qp_ports": a.get("qp_ports", "auto"), "samples": count,
+            "intra_urma": a.get("intra_urma", 1), "qp_ports": a.get("qp_ports", "auto"), "samples": count,
             "epoch_maxima_us": maxima, "min_us": min(maxima), "p50_us": statistics.median(maxima),
             "mean_us": statistics.mean(maxima), "p95_us": sorted(maxima)[math.ceil(.95 * count) - 1],
             "max_us": max(maxima), "stddev_us": statistics.pstdev(maxima)}
@@ -245,9 +242,7 @@ def summarize(paths):
                     not all(math.isfinite(v) and v > 0 for v in report[metric].values())):
                 raise ValueError(f"Missing or invalid {metric}")
         result[metric] = max(max(r[metric].values()) for r in reports)
-    if a["mode"].startswith("d7"):
-        result.update(combine_timeline.summarize(reports))
-    elif a["mode"] == "full" and all("full_timeline" in r for r in reports):
+    if a["mode"] == "full" and all("full_timeline" in r for r in reports):
         result.update(combine_timeline.summarize_full(reports))
     return result
 
@@ -269,8 +264,8 @@ def main():
     run.add_argument("--iterations", type=int)
     run.add_argument("--warmup", type=int)
     run.add_argument("--clock-align", type=int, choices=(0, 1), default=1)
-    run.add_argument("--intra-urma", type=int, choices=(0, 1), default=None,
-                     help="route same-node peers over TileXR URMA (defaults to COMBINE_INTRA_URMA or 0)")
+    run.add_argument("--intra-urma", choices=("auto", "0", "mte", "1", "clos", "2", "mesh"), default=None,
+                     help="same-node transport: auto (default: FullMesh 7x1 URMA on nnodes>=2 & aivs>=32, else CLOS URMA), 2/mesh, 1/clos, or 0/mte")
     run.add_argument("--qp-ports", choices=("auto", "six"), default=None,
                      help="cross-node QP port split: auto (6+2 on world>=32) or six (all 6-port)")
     run.add_argument("--timeout", type=int, default=600)

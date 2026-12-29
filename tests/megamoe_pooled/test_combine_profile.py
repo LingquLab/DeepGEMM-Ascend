@@ -1,5 +1,5 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-"""Checks for D7 and V8 profiling, epoch statistics and occupancy gates."""
+"""Checks for V8 profiling, epoch statistics and occupancy gates."""
 
 import contextlib
 import io
@@ -20,18 +20,15 @@ import run_combine_profile as profile
 
 class ProfileTests(unittest.TestCase):
     def setUp(self):
-        env = patch.dict(os.environ, COMBINE_SEND_WORKERS="0", COMBINE_SLICE_CHANNELS="0",
-                         COMBINE_INTRA_URMA="0", COMBINE_QP_PORTS="auto")
+        env = patch.dict(os.environ, COMBINE_INTRA_URMA="0", COMBINE_QP_PORTS="auto")
         env.start()
         self.addCleanup(env.stop)
 
     def test_build_modes(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(profile, "ROOT", Path(tmp)), \
                 patch.object(profile.subprocess, "run") as run, \
-                patch.dict(os.environ, COMBINE_SEND_WORKERS="6", COMBINE_SLICE_CHANNELS="1024"), \
                 contextlib.redirect_stdout(io.StringIO()):
-            for mode, trace in (("plain", "0"), ("light", "light"), ("full", "1"),
-                                ("d7", "d7"), ("d7-token", "d7-token")):
+            for mode, trace in (("plain", "0"), ("light", "light"), ("full", "1")):
                 folder = profile.directory(mode)
                 folder.mkdir()
                 for file in ("combine.o", "combine_distributed_host"):
@@ -42,7 +39,7 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(kwargs["env"]["COMBINE_TRACE"], trace)
                 manifest = json.loads((folder / "build.json").read_text())
                 self.assertEqual(manifest["mode"], mode)
-                self.assertEqual(manifest["settings"], {"send_workers": 6, "slice_channels": 1024})
+                self.assertEqual(manifest["settings"], {})
                 self.assertEqual(manifest["hashes"], profile.hashes(folder))
 
     def test_i5_build_and_setup(self):
@@ -55,8 +52,8 @@ class ProfileTests(unittest.TestCase):
             profile.build("plain")
             manifest = json.loads((folder / "build.json").read_text())
             self.assertNotIn("i5", manifest["settings"])
-            self.assertEqual(profile.kernel_name("d7-token", manifest["settings"]),
-                             "pooled_combine_snapshot_d7_token")
+            self.assertEqual(profile.kernel_name("light", manifest["settings"]),
+                             "pooled_combine_snapshot_light")
             log = folder / "rank_0.log"
             line = "COMBINE_PEER_SETUP rank=0 epoch=1 bytes=10280 setup_host_us=321.5\n"
             log.write_text(line)
@@ -179,52 +176,10 @@ class ProfileTests(unittest.TestCase):
                 monitor = json.loads((root / "plain/occupancy.json").read_text())
                 self.assertEqual(monitor["summary"]["performance_valid"], not foreign)
 
-    def test_d7_correlates_ready_and_clock_by_source(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "logs"
-            path.mkdir()
-            for rank in range(16):
-                lines = [f"COMBINE_CLOCK rank={rank} epoch=1 reference=1 offset={rank * 10} error=2"]
-                for worker in range(16):
-                    peer = (rank + 8) % 16
-                    mask = sum(1 << dst for dst in range(worker, 16, 10) if dst // 8 == peer // 8)
-                    batches = [dict(ready_mask=mask, copy_begin=90, copy_done=95, db_begin=98,
-                                    db_end=100, first_poll=101, cqe=102)] if mask else []
-                    if worker < 10:
-                        batches.insert(0, dict(index=0, ready_mask=0, first_built=7, last_built=11,
-                                               copy_begin=14, copy_done=16, db_begin=17, db_end=18,
-                                               first_poll=19, cqe=22))
-                    row = dict(rank=rank, epoch=1, worker=worker, ticks=[1, 5, 6, 70, 110, 150, 210, 0, 230],
-                               config_loaded=2, io_built=3, peers_done=4, all_data_done=80,
-                               batch_count=len(batches), batches=batches, observed=[130] * 16,
-                               reduce_tokens=42, reduce_emit=175, output_done=180, input_done=170)
-                    lines.append("COMBINE_D7 " + json.dumps(row))
-                (path / f"rank_{rank}.log").write_text("\n".join(lines))
-            reports = [dict(settings={"send_workers": 10}, mode="d7-token", iterations=1, warmup=0,
-                            samples_us={str(i): [i + 1] for i in ranks},
-                            timeline=combine_timeline.collect(Path(tmp), ranks, 0, 1))
-                       for ranks in (range(8), range(8, 16))]
-            result = combine_timeline.summarize(reports)
-            self.assertEqual(result["critical"][0]["slowest_rank"], 15)
-            stats = result["intervals_us"]
-            self.assertEqual(stats["send.init_to_first_wqe"]["mean"], .002)
-            self.assertEqual(stats["remote.last_data_db_to_all_ready"]["min"], -.038)
-            self.assertEqual(stats["remote.ready_db_to_seen"]["min"], -0.120)
-            self.assertEqual(stats["remote.ready_db_to_seen"]["count"], 16 * 6 * 8)
-            self.assertEqual(stats["reduce.ready_to_first_output"]["mean"], .05)
-            reports[0]["timeline"][0]["workers"][0]["batches"].clear()
-            with self.assertRaisesRegex(ValueError, "Ready doorbell"):
-                combine_timeline.summarize(reports)
-            with (path / "rank_0.log").open("a") as stream:
-                stream.write("\n" + lines[-1])
-            with self.assertRaises(ValueError):
-                combine_timeline.collect(Path(tmp), [0], 0, 1)
-
     def test_mode_commands(self):
         for node in (0, 1):
             for mode, (port, iterations, warmup) in {
-                    "plain": (29930, 30, 10), "light": (29931, 13, 3), "full": (29932, 13, 3),
-                    "d7": (29933, 13, 3), "d7-token": (29934, 13, 3)}.items():
+                    "plain": (29930, 30, 10), "light": (29931, 13, 3), "full": (29932, 13, 3)}.items():
                 result = subprocess.run([sys.executable, profile.__file__, "run", str(node), "192.0.2.1",
                                          "--mode", mode, "--dry-run"], check=True, text=True, capture_output=True)
                 row = json.loads(result.stdout)
@@ -236,7 +191,7 @@ class ProfileTests(unittest.TestCase):
         # EP32 BS1024 TopK6 6 local experts dry-run (--intra-urma 1 and --qp-ports six)
         res32 = subprocess.run([sys.executable, profile.__file__, "run", "3", "192.0.2.1",
                                 "--nnodes", "4", "--tokens", "1024", "--topk", "6",
-                                "--local-experts", "6", "--mode", "d7", "--intra-urma", "1",
+                                "--local-experts", "6", "--mode", "full", "--intra-urma", "1",
                                 "--qp-ports", "six", "--dry-run"],
                                check=True, text=True, capture_output=True)
         row32 = json.loads(res32.stdout)
@@ -247,34 +202,20 @@ class ProfileTests(unittest.TestCase):
         for opt, val in (("--nnodes", "4"), ("--tokens", "1024"), ("--topk", "6"),
                          ("--local-experts", "6"), ("--intra-urma", "1"), ("--qp-ports", "six")):
             self.assertEqual(argv32[argv32.index(opt) + 1], val)
-
-    def test_d7_intra_urma_correlates_same_node_peers(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "logs"
-            path.mkdir()
-            for rank in range(16):
-                lines = [f"COMBINE_CLOCK rank={rank} epoch=1 reference=1 offset={rank * 10} error=2"]
-                for worker in range(16):
-                    mask = sum(1 << dst for dst in range(worker, 16, 8) if dst != rank) if worker < 8 else 0
-                    batches = [dict(ready_mask=mask, copy_begin=90, copy_done=95, db_begin=98,
-                                    db_end=100, first_poll=101, cqe=102)] if mask else []
-                    if worker < 8:
-                        batches.insert(0, dict(index=0, ready_mask=0, first_built=7, last_built=11,
-                                               copy_begin=14, copy_done=16, db_begin=17, db_end=18,
-                                               first_poll=19, cqe=22))
-                    row = dict(rank=rank, epoch=1, worker=worker, ticks=[1, 5, 6, 70, 110, 150, 210 if worker else 0, 0, 230],
-                               config_loaded=2, io_built=3, peers_done=4, all_data_done=80,
-                               batch_count=len(batches), batches=batches, observed=[130] * 16,
-                               reduce_tokens=0 if not worker else 42, reduce_emit=175, output_done=180, input_done=170)
-                    lines.append("COMBINE_D7 " + json.dumps(row))
-                (path / f"rank_{rank}.log").write_text("\n".join(lines))
-            reports = [dict(settings={"send_workers": 8}, intra_urma=1, mode="d7", iterations=1, warmup=0,
-                            samples_us={str(i): [i + 1] for i in ranks},
-                            timeline=combine_timeline.collect(Path(tmp), ranks, 0, 1))
-                       for ranks in (range(8), range(8, 16))]
-            result = combine_timeline.summarize(reports)
-            # Every rank correlates 15 non-self peers (including 7 same-node peers) across 8 dedicated reducers.
-            self.assertEqual(result["intervals_us"]["remote.ready_db_to_seen"]["count"], 16 * 8 * 15)
+        # Default --intra-urma auto resolves to 1 (CLOS) on 16-AIV and 2 (FullMesh) on >=32-AIV multi-node.
+        clean_env = {k: v for k, v in os.environ.items() if k != "COMBINE_INTRA_URMA"}
+        auto16 = subprocess.run([sys.executable, profile.__file__, "run", "0", "192.0.2.1",
+                                 "--nnodes", "2", "--aivs", "16", "--mode", "plain", "--dry-run"],
+                                check=True, text=True, capture_output=True, env=clean_env)
+        self.assertEqual(json.loads(auto16.stdout)["plan"]["intra_urma"], 1)
+        auto32 = subprocess.run([sys.executable, profile.__file__, "run", "0", "192.0.2.1",
+                                 "--nnodes", "2", "--aivs", "32", "--mode", "plain", "--dry-run"],
+                                check=True, text=True, capture_output=True, env=clean_env)
+        self.assertEqual(json.loads(auto32.stdout)["plan"]["intra_urma"], 2)
+        mte32 = subprocess.run([sys.executable, profile.__file__, "run", "0", "192.0.2.1",
+                                "--nnodes", "2", "--aivs", "32", "--intra-urma", "mte", "--mode", "plain", "--dry-run"],
+                               check=True, text=True, capture_output=True, env=clean_env)
+        self.assertEqual(json.loads(mte32.stdout)["plan"]["intra_urma"], 0)
 
     def test_full_timeline_summary_and_port_split(self):
         with tempfile.TemporaryDirectory() as tmp:

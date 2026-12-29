@@ -55,6 +55,7 @@ static_assert(sizeof(WorkerEnvelope) == 128u);
 struct alignas(128) Full5ProfileBuffer {
     WorkerEnvelope env[p::kNumPools][kMaxProfileWorkersPerPool];
     pooled_combine_trace::LightRecord combine_light[kMaxProfileWorkersPerPool];
+    pooled_combine_trace::CombineTraceBuffer combine_trace;
     p::weights::WeightsTraceBuffer weights_trace;
     p::swiglu::SwigluTraceBuffer swiglu_trace;
     p::GmmTraceBuffer gmm_trace;

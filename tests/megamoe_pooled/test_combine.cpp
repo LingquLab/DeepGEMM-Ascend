@@ -266,7 +266,7 @@ struct IO {
     struct PendingSentinel {
         uint32_t token = kNone;
         uint32_t count = 0;
-        uint32_t ids[6]{};
+        uint32_t ids[c::kSentinelMaxTopk]{};
         bool hit = false;
         bool active = false;
     };
@@ -274,14 +274,12 @@ struct IO {
     uint32_t sentinel_slot_idx = 0;
     bool uses_sentinel_reduce() const {
         return enable_sentinel &&
-            run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)] > 1u &&
-            run.shape.num_ranks > 1u && run.shape.num_topk <= 6u &&
-            !run.output_is_fp32 && !run.enable_rms_norm &&
-            c::ub_plan(run.shape, false, false).q == run.shape.hidden;
+            c::sentinel_reduce_eligible(run, run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)]);
     }
     bool uses_shared_atomic_y() const {
-        return DEEP_GEMM_COMBINE_SHARED_ATOMIC_Y && enable_shared_atomic_y &&
-            uses_sentinel_reduce() && run.shape.num_shared_experts == 1u;
+        return enable_shared_atomic_y &&
+            uses_sentinel_reduce() && run.shape.num_shared_experts == 1u &&
+            !run.output_is_fp32 && !run.enable_rms_norm;
     }
     bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count, uint8_t& probed);
     uint32_t reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t count);
@@ -383,7 +381,7 @@ struct IO {
         REQUIRE(load(run.regions.route_ready) == run.epoch);
         if (uses_sentinel_reduce()) {
             REQUIRE(load(run.regions.g_end) == run.epoch ||
-                    (DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND && load(run.regions.w_end) == run.epoch));
+                    load(run.regions.w_end) == run.epoch);
         } else {
             for (uint32_t k = 0; k < run.shape.num_ranks; ++k)
                 REQUIRE(load(run.regions.c_return_ctrl, k) == run.epoch);
@@ -1055,8 +1053,7 @@ static void test_partition_and_capacity() {
     REQUIRE(c::full5_combine_total_workers(24u, 8u) == 32u);
     REQUIRE(c::full5_combine_total_workers(16u, 0u) == 16u);
     REQUIRE(c::full5_combine_total_workers(8u, 8u) == 8u);
-    REQUIRE(c::full5_combine_total_workers(0u, 16u, kFlagFusedDispatchCombine32) ==
-            (DEEP_GEMM_FUSED_COMBINE_BORROW_W ? 48u : 32u));
+    REQUIRE(c::full5_combine_total_workers(0u, 16u, kFlagFusedDispatchCombine32) == 48u);
     REQUIRE(c::groups(48u, kFlagFusedDispatchCombine32).send == kFusedCombineSendWorkers);
     REQUIRE(c::groups(48u, kFlagFusedDispatchCombine32).reduce == 48u - kFusedCombineSendWorkers);
     REQUIRE(c::reduce_workers(48u) == 47u && c::reduce_range(0u, 48u, 1024u).count() == 0u);
@@ -1921,7 +1918,7 @@ static void check_peer_channel_index(uint32_t ranks, uint32_t workers, uint32_t 
     const auto p = c::private_layout(run.shape.num_block_slots, workers, ranks);
     REQUIRE(p.peer_channel_stride == (ranks * sizeof(c::PeerChannelIndex) + 127u) / 128u * 128u);
     REQUIRE(p.peer_channel_stride % kRegionAlignBytes == 0);
-    REQUIRE(p.peer_channels >= p.tasks + uint64_t{run.shape.num_block_slots} * g.send * sizeof(c::SlotTask));
+    REQUIRE(p.peer_channels >= (p.output_y_zero_done + 1u) * kSignalStrideBytes);
     REQUIRE(p.bytes == p.peer_channels + g.send * p.peer_channel_stride);
     std::vector<CommChannelDesc> channels;
     for (uint32_t peer = 0; peer < ranks; ++peer) {
@@ -2747,56 +2744,21 @@ static void test_stage15b_sentinel_reduce() {
         REQUIRE(return_row_stride_bytes(384u) == 1024u);
         REQUIRE(return_row_stride_bytes(1024u) == 2048u);
         REQUIRE(return_row_stride_bytes(5120u) == 10240u);
-        // Verify Stage 15T uniform 1/31 flipped S/R split + Latin-square R rotation
-        // covers [0, s_total) on S and [s_total, T) on R exactly once across small
-        // and large BS (64, 128, 320, 1024) with zero head_start magic constants.
-        auto check_split = [](uint32_t flags, uint32_t send_n, uint32_t T,
-                              uint32_t exp_ded, uint32_t exp_collab) {
+        // Verify static sentinel_reduce_range covers [0, T) exactly once on
+        // standalone 32-AIV (R owns 100%, S owns 0) and small pools (g.reduce < 16).
+        auto check_static = [](uint32_t workers_n, uint32_t flags, uint32_t T) {
             std::vector<uint32_t> seen(T, 0u);
-            uint32_t ded_sum = 0u, collab_sum = 0u;
-            const uint32_t s_total = c::sentinel_collab_prefix(32u, T, true, flags);
-            REQUIRE(s_total == exp_collab);
-            const uint32_t g_red = 32u - send_n;
-            for (uint32_t w = 0u; w < 32u; ++w) {
-                if (w >= send_n) {
-                    const uint32_t slot = w - send_n;
-                    const uint32_t cnt = c::sentinel_rotated_count(s_total, T, slot, g_red);
-                    REQUIRE(cnt <= c::kSentinelPendingWindow);
-                    uint32_t actual = 0u;
-                    for (uint32_t ch = 0u; s_total + ch * g_red < T; ++ch) {
-                        const uint32_t t = c::sentinel_rotated_token(s_total, slot, g_red, ch);
-                        if (t < T) {
-                            REQUIRE(t >= exp_collab);
-                            ++seen[t];
-                            ++actual;
-                        }
-                    }
-                    REQUIRE(actual == cnt);
-                    ded_sum += cnt;
-                } else {
-                    const auto rr = c::sentinel_reduce_range(w, 32u, T, true, flags);
-                    for (uint32_t t = rr.begin; t < rr.end; t += rr.stride) {
-                        REQUIRE(t < exp_collab);
-                        ++seen[t];
-                    }
-                    REQUIRE(rr.count() <= c::kSentinelPendingWindow);
-                    if (w > 0u) collab_sum += rr.count();
-                    else REQUIRE(rr.count() == 0u);
-                }
+            const auto g = c::groups(workers_n, flags);
+            for (uint32_t w = 0u; w < workers_n; ++w) {
+                const auto rr = c::sentinel_reduce_range(w, workers_n, T, flags);
+                if (w == 0u || (g.reduce >= 16u && w < g.send)) REQUIRE(rr.count() == 0u);
+                for (uint32_t t = rr.begin; t < rr.end; t += rr.stride) ++seen[t];
             }
-            REQUIRE(ded_sum == exp_ded && collab_sum == exp_collab);
             for (uint32_t t = 0u; t < T; ++t) REQUIRE(seen[t] == 1u);
         };
-        check_split(0u, 8u, 1024u, 793u, 231u);
-        check_split(0u, 8u, 128u, 100u, 28u);
-        if constexpr (kFusedCombineSendWorkers == 16u) {
-            check_split(kFlagFusedDispatchCombine32, 16u, 1024u, 529u, 495u);
-            check_split(kFlagFusedDispatchCombine32, 16u, 128u, 67u, 61u);
-            check_split(kFlagFusedDispatchCombine32, 16u, 64u, 34u, 30u);
-        } else if constexpr (kFusedCombineSendWorkers == 8u) {
-            check_split(kFlagFusedDispatchCombine32, 8u, 1024u, 793u, 231u);
-            check_split(kFlagFusedDispatchCombine32, 8u, 128u, 100u, 28u);
-        }
+        check_static(32u, 0u, 1024u);
+        check_static(32u, kFlagFusedDispatchCombine32, 1024u);
+        check_static(16u, 0u, 128u);
         // End-to-end 5-pool (w_end == epoch) 32-AIV Stage 15U dynamic SIMT-probe +
         // zero-flush guided chunk stealing for BOTH shared=0 and shared=1 (T=512 > 24*16).
         for (uint32_t sh : {0u, 1u}) {
@@ -3281,10 +3243,112 @@ static void test_stage18_dual_path_atomic_y() {
     REQUIRE(out_order[0] == out_order[1]);
 }
 
+static void test_sentinel_fp32_rms_topk_gt6() {
+    // 1. Metadata & UB budget invariants for extended sentinel mode.
+    static_assert(sizeof(c::SentinelItem) == 48u, "SentinelItem must stay 48 B");
+    REQUIRE(c::kSentinelMaxTopk == 10u);
+    REQUIRE(c::sentinel_meta_max_tokens(6u) == 32u);
+    REQUIRE(c::sentinel_meta_max_tokens(8u) == 24u);
+    REQUIRE(c::sentinel_meta_max_tokens(10u) == 20u);
+
+    auto make_cfg = [](uint32_t topk, uint32_t shared, bool fp32, bool rms, uint32_t hidden = 5120u) {
+        RunConfig r{};
+        r.shape = ShapeConfig{64u, 0u, 384u, shared, 1024u, 1024u, topk, hidden, 2304u, 76u, 0u};
+        r.output_is_fp32 = fp32 ? 1u : 0u;
+        r.enable_rms_norm = rms ? 1u : 0u;
+        return r;
+    };
+    // Verify exact 220 KiB SIMT-safe UB whole-row ceiling per (fp32, rms) at H=5120 and H=4096.
+    for (bool fp32 : {false, true}) {
+        for (bool rms : {false, true}) {
+            const auto ub = c::ub_plan(make_cfg(6u, 1u, fp32, rms).shape, fp32, rms);
+            REQUIRE(ub.ok && ub.q == 5120u && ub.used <= c::kCombineMaxUBBytes);
+            if (rms) REQUIRE(ub.used >= ub.square + 512u);
+            REQUIRE(c::sentinel_reduce_eligible(make_cfg(6u, 1u, fp32, rms, 5120u), 32u));
+            REQUIRE(c::sentinel_reduce_eligible(make_cfg(10u, 1u, fp32, rms, 2048u), 32u));
+            REQUIRE(!c::sentinel_reduce_eligible(make_cfg(11u, 1u, fp32, rms, 2048u), 32u));
+            // Stage 18 BF16 atomic-add stays strictly gated on !fp32 && !rms && F==1.
+            REQUIRE(c::shared_atomic_y_eligible(make_cfg(6u, 1u, fp32, rms), 32u) == (!fp32 && !rms));
+        }
+    }
+    // At H=5120 within 220 KiB SIMT-safe UB:
+    // - BF16 F=1 fits up to TopK=8 (212 KiB); TopK=9 slices cleanly to non-sentinel.
+    // - BF16+RMS F=0 fits TopK=8 (202.5 KiB); FP32 F=0 fits TopK=8 (212 KiB).
+    // - FP32+RMS F=1 fits TopK=6 (212.5 KiB); TopK=8 slices cleanly (216.5 KiB <= 220 KiB, no EE1017).
+    REQUIRE(c::sentinel_reduce_eligible(make_cfg(8u, 1u, false, false, 5120u), 32u));
+    REQUIRE(!c::sentinel_reduce_eligible(make_cfg(9u, 1u, false, false, 5120u), 32u));
+    REQUIRE(c::sentinel_reduce_eligible(make_cfg(8u, 0u, false, true, 5120u), 32u));
+    REQUIRE(c::sentinel_reduce_eligible(make_cfg(8u, 0u, true, false, 5120u), 32u));
+    const auto ub_t8_fp32_rms = c::ub_plan(make_cfg(8u, 0u, true, true, 5120u).shape, true, true);
+    REQUIRE(ub_t8_fp32_rms.ok && ub_t8_fp32_rms.q < 5120u && ub_t8_fp32_rms.used <= c::kCombineMaxUBBytes);
+    REQUIRE(!c::sentinel_reduce_eligible(make_cfg(8u, 0u, true, true, 5120u), 32u));
+    REQUIRE(c::sentinel_reduce_eligible(make_cfg(10u, 1u, false, false, 4096u), 32u));
+    // Standalone FullMesh 7x1 flag (without kFlagFusedDispatchCombine32) splits 32 AIVs as 16S + 16R.
+    REQUIRE(c::is_combine_fullmesh(kFlagCombineFullmesh7x1));
+    REQUIRE(!c::is_fused_dc32(kFlagCombineFullmesh7x1));
+    REQUIRE(c::groups(32u, kFlagCombineFullmesh7x1).send == kFusedCombineSendWorkers);
+    REQUIRE(c::groups(32u, kFlagCombineFullmesh7x1).reduce == 16u);
+    REQUIRE(c::groups(16u, kFlagCombineFullmesh7x1).send == 8u);
+
+    // 2. End-to-end sentinel Reduce for (fp32, rms) x (shared=0,1), both standalone and 5-pool dynamic.
+    for (bool fp32 : {false, true}) {
+        for (bool rms : {false, true}) {
+            if (!fp32 && !rms) continue;
+            for (uint32_t sh : {0u, 1u}) {
+                World world(2, 48, 6, sh, 16, 16, fp32, rms, 1024);
+                for (auto& r : world.ranks) {
+                    *signal_ptr(r->run.workspace_base, r->run.regions.w_end) = r->run.epoch;
+                    for (auto& a : r->adapters) {
+                        a->enable_simt_batch = true;
+                        a->enable_sentinel = true;
+                        a->enable_shared_atomic_y = true;  // must auto-disable for fp32/rms
+                        a->aggregate_stop = true;
+                        a->queue_capacity = 512u;
+                    }
+                    REQUIRE(r->adapters[0]->uses_sentinel_reduce());
+                    REQUIRE(!r->adapters[0]->uses_shared_atomic_y());
+                }
+                world.finish();
+                world.verify();
+                for (const auto& r : world.ranks) {
+                    for (uint32_t k = 0u; k < 2u; ++k)
+                        REQUIRE(*signal_ptr(r->run.workspace_base, r->run.regions.c_return_ctrl, k) == 0u);
+                }
+            }
+        }
+    }
+
+    // 3. Sentinel TopK=8 and TopK=10 (exercises sentinel_meta_max_tokens capping in dynamic mode)
+    //    plus TopK=11 clean fallback to non-sentinel Reduce.
+    for (uint32_t topk : {8u, 10u, 11u}) {
+        World world(2, 96, topk, 1, 24, 32, topk == 10u, topk != 11u, 1024);
+        const bool expect_sentinel = topk <= c::kSentinelMaxTopk;
+        for (auto& r : world.ranks) {
+            *signal_ptr(r->run.workspace_base, r->run.regions.w_end) = r->run.epoch;
+            for (auto& a : r->adapters) {
+                a->enable_simt_batch = true;
+                a->enable_sentinel = true;
+                a->aggregate_stop = true;
+                a->queue_capacity = 1024u;
+            }
+            REQUIRE(r->adapters[0]->uses_sentinel_reduce() == expect_sentinel);
+        }
+        world.finish();
+        world.verify();
+        for (const auto& r : world.ranks) {
+            for (uint32_t k = 0u; k < 2u; ++k) {
+                const uint32_t ctrl = *signal_ptr(r->run.workspace_base, r->run.regions.c_return_ctrl, k);
+                REQUIRE(ctrl == (expect_sentinel ? 0u : r->run.epoch));
+            }
+        }
+    }
+}
+
 int main() {
     test_partition_and_capacity(); std::puts("PASS partition and UB capacity");
     test_stage16d_fullmesh7x1(); std::puts("PASS Stage 16D FullMesh 7x1 bijection, UB plan, validation and row ownership");
     test_stage18_dual_path_atomic_y(); std::puts("PASS Stage 18 dual-path BF16 atomic-add to output_y (commutative bit-exact)");
+    test_sentinel_fp32_rms_topk_gt6(); std::puts("PASS extended sentinel Reduce (FP32, RMSNorm, TopK 8/10, TopK 11 fallback, standalone FullMesh)");
     test_simt_batch_send(); std::puts("PASS SIMT batch send, URMA-first overlap, backpressure and bad-route fallback");
     test_stage14_32aiv_and_aggregation(); std::puts("PASS Stage 14 32-AIV (8+24), R0 AllRankReady, S0 PeerAbort and late Reduce helpers");
     test_stage15b_sentinel_reduce(); std::puts("PASS Stage 15B dual-bank 512B-start 2B in-place sentinel streaming Reduce");

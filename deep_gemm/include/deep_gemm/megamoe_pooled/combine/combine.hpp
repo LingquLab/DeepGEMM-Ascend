@@ -10,7 +10,6 @@
 #include <deep_gemm/megamoe_pooled/combine/reduce.hpp>
 
 namespace deep_gemm::megamoe_pooled::combine {
-template <typename Out, bool RMS>
 struct DeviceIO {
     const RunConfig& run;
     uint32_t id, workers;
@@ -31,7 +30,7 @@ struct DeviceIO {
     uint32_t deferred_mte_count = 0u;
     __ubuf__ CachedPeer* peers = nullptr;
     uint32_t first_row = 0, row_base_offset = kRowCacheOffset, meta_map_offset = 0, sentinel_meta_map_offset = 0;
-    Reducer<Out, RMS> reducer;
+    Reducer reducer;
     uint32_t configuration_error = 0;
 
     __aicore__ DeviceIO(const RunConfig& r, uint32_t worker, uint32_t size)
@@ -115,11 +114,6 @@ struct DeviceIO {
     __aicore__ void begin_slot() {}
     __aicore__ void end_slot() {}
     __aicore__ void observed_ready(uint32_t) {}
-#ifdef DEEP_GEMM_COMBINE_D7
-    __aicore__ void mark_all_data_done() {
-        if (data.trace.out) DeviceMemOps::store64(&data.trace.out->all_data_done, DeviceMemOps::now_cycle());
-    }
-#endif
 
     __aicore__ bool probe_ready_batch(uint32_t first_slot, uint32_t slots, uint32_t count,
                                       uint32_t* ready_vals, uint32_t* done_vals) const {
@@ -352,16 +346,16 @@ struct DeviceIO {
     }
     // Stage 14: R0 aggregates AllRankReady and S0 aggregates Abort/PeerAbort
     // into single 128 B private slots in plain and light-trace builds, keeping
-    // per-peer Ready timestamps and per-worker stop counters intact in full/D7.
+    // per-peer Ready timestamps and per-worker stop counters intact in full trace.
     __aicore__ bool uses_aggregated_ready() const {
-#if !defined(DEEP_GEMM_COMBINE_TRACE) || (defined(DEEP_GEMM_COMBINE_TRACE_LIGHT) && !defined(DEEP_GEMM_COMBINE_D7))
+#if !defined(DEEP_GEMM_COMBINE_TRACE) || defined(DEEP_GEMM_COMBINE_TRACE_LIGHT)
         return workers > 1u;
 #else
         return false;
 #endif
     }
     __aicore__ bool uses_aggregated_stop() const {
-#if !defined(DEEP_GEMM_COMBINE_TRACE) || (defined(DEEP_GEMM_COMBINE_TRACE_LIGHT) && !defined(DEEP_GEMM_COMBINE_D7))
+#if !defined(DEEP_GEMM_COMBINE_TRACE) || defined(DEEP_GEMM_COMBINE_TRACE_LIGHT)
         return workers > 1u;
 #else
         return false;
@@ -369,7 +363,7 @@ struct DeviceIO {
     }
     __aicore__ bool poll_all_ready_fast(bool& ready_out) const {
         // Keep scalar per-peer Ready polling under DEEP_GEMM_COMBINE_TRACE so
-        // full/D7 traces record exact per-peer observed_ready(k) timestamps.
+        // full traces record exact per-peer observed_ready(k) timestamps.
 #ifndef DEEP_GEMM_COMBINE_TRACE
         if (async_mte && mte_ops.ub.simt) {
             auto* out = reinterpret_cast<__ubuf__ uint32_t*>(uintptr_t{kSimtReadyResultOffset});
@@ -556,7 +550,6 @@ struct DeviceIO {
     __aicore__ bool run_simt_prepare_batch(const PreparedBlock* batch, uint32_t count,
                                            uint32_t& total_rows, uint32_t& urma_count,
                                            uint32_t& mte_count, uint32_t* block_goals,
-                                           uint64_t& vf_start, uint64_t& vf_end,
                                            bool defer_mte, bool& did_defer,
                                            uint32_t* mesh_count_out = nullptr,
                                            uint32_t* mesh_goals = nullptr) {
@@ -647,11 +640,6 @@ struct DeviceIO {
         }
         asc_sync_data_barrier(DSB_UB);
         fence<PIPE_S, PIPE_V>(7u);
-#ifdef DEEP_GEMM_COMBINE_D7
-        vf_start = DeviceMemOps::now_cycle();
-#else
-        vf_start = 0u;
-#endif
         auto* row_cache_ptr = reinterpret_cast<__ubuf__ const uint8_t*>(
             static_cast<uintptr_t>(fm ? mte_ops.ub.mesh_rows : kRowCacheOffset));
         asc_vf_call<simt_build_send_batch_vf>(cce::dim3(kSimtThreads),
@@ -665,11 +653,6 @@ struct DeviceIO {
         fence<PIPE_V, PIPE_S>(7u);
         asc_sync_data_barrier(DSB_UB);
         __asm__ __volatile__("" ::: "memory");
-#ifdef DEEP_GEMM_COMBINE_D7
-        vf_end = DeviceMemOps::now_cycle();
-#else
-        vf_end = 0u;
-#endif
         if (hdr->bad_flag || hdr->mesh_overflow) {
             did_defer = false;
             return false;
@@ -692,14 +675,8 @@ struct DeviceIO {
         return true;
     }
 
-    __aicore__ void flush_simt_urma(uint32_t urma_count, uint64_t vf_start, uint64_t vf_end) {
+    __aicore__ void flush_simt_urma(uint32_t urma_count) {
         if (!urma_count) return;
-#ifdef DEEP_GEMM_COMBINE_D7
-        data.trace.first_built = vf_start;
-        data.trace.last_built = vf_end;
-#else
-        (void)vf_start; (void)vf_end;
-#endif
         data.flush_external(simt_wqe_out(), urma_count, true);
     }
 
@@ -721,16 +698,15 @@ struct DeviceIO {
                                         uint32_t* block_goals, bool defer_mte = false,
                                         uint32_t* mesh_goals = nullptr) {
         uint32_t total_rows = 0u, urma_count = 0u, mte_count = 0u, mesh_count = 0u;
-        uint64_t vf_start = 0u, vf_end = 0u;
         bool did_defer = false;
         if (!run_simt_prepare_batch(batch, count, total_rows, urma_count, mte_count,
-                                    block_goals, vf_start, vf_end, defer_mte, did_defer,
+                                    block_goals, defer_mte, did_defer,
                                     &mesh_count, mesh_goals))
             return false;
         // Flush URMA (CLOS + dedicated FullMesh) WQEs before emitting MTE3 data
         // copies so Queue::flush_external never stalls behind in-flight 10 KB
         // MTE3 writes and network TX overlaps with self MTE copies.
-        if (urma_count) flush_simt_urma(urma_count, vf_start, vf_end);
+        if (urma_count) flush_simt_urma(urma_count);
         if (mesh_count) flush_simt_mesh(mesh_count);
         if (mte_count && !did_defer) submit_simt_mte(mte_count);
         return true;
@@ -750,13 +726,13 @@ struct DeviceIO {
             if (ctrl_base) {
                 const uint64_t dst = ctrl_base + offset;
                 if (entry->backend == kMeshBackendTag) {
-                    return mesh.write_cached(entry, source, dst, 4u, goal, peer);
+                    return mesh.write_cached(entry, source, dst, 4u, goal);
                 }
                 if (is_mte(entry->backend)) {
                     mte_copy(source, dst, 32u);
                     return true;
                 }
-                return data.write_cached(entry, source, dst, 4u, goal, peer);
+                return data.write_cached(entry, source, dst, 4u, goal);
             }
         }
         return write(channel(peer, abort), source, offset, 4, true, abort, goal);
@@ -894,12 +870,11 @@ struct DeviceIO {
     }
 };
 
-template <typename Out, bool RMS>
 __aicore__ inline void run(const RunConfig& config, uint32_t id, uint32_t workers,
                            __gm__ CachedPeer* table = nullptr) {
-    DeviceIO<Out, RMS> io(config, id, workers);
+    DeviceIO io(config, id, workers);
     io.initialize(table);
-    Engine<DeviceIO<Out, RMS>> engine(io, id, workers);
+    Engine<DeviceIO> engine(io, id, workers);
     const uint64_t start = DeviceMemOps::now_cycle();
     uint64_t stop_at = 0;
     for (;;) {
@@ -919,37 +894,22 @@ __aicore__ inline void run(const RunConfig& config, uint32_t id, uint32_t worker
 // Reusable Reduce-only helper entry for cross-pool AIV borrowing in 5-pool
 // execution: idle Pool W/S/D AIVs join as dedicated Reduce workers
 // helper_local_id in [groups(total_combine_workers).send, total_combine_workers)
-// without touching Send QP channels. Delegates to the single noinline run<>
-// instantiation so full5_distributed.o avoids 3x duplicate Engine/DeviceIO
-// code bloat and stack frame pressure across all 96 cores.
-template <typename Out, bool RMS>
+// without touching Send QP channels.
 __aicore__ inline void run_reduce_helper(const RunConfig& config, uint32_t helper_local_id,
                                          uint32_t total_combine_workers) {
     const auto g = groups(total_combine_workers, config.flags);
     if (!g.send || !g.reduce || helper_local_id < g.send || helper_local_id >= total_combine_workers) return;
-    run<Out, RMS>(config, helper_local_id, total_combine_workers, nullptr);
+    run(config, helper_local_id, total_combine_workers, nullptr);
 }
 
 __aicore__ inline void launch(const RunConfig& run, uint32_t local_id, uint32_t pool_size,
                              __gm__ CachedPeer* table) {
-    if (run.output_is_fp32) {
-        if (run.enable_rms_norm) combine::run<float, true>(run, local_id, pool_size, table);
-        else combine::run<float, false>(run, local_id, pool_size, table);
-    } else {
-        if (run.enable_rms_norm) combine::run<bfloat16_t, true>(run, local_id, pool_size, table);
-        else combine::run<bfloat16_t, false>(run, local_id, pool_size, table);
-    }
+    combine::run(run, local_id, pool_size, table);
 }
 
 __aicore__ inline void launch_reduce_helper(const RunConfig& run, uint32_t helper_local_id,
                                             uint32_t total_combine_workers) {
-    if (run.output_is_fp32) {
-        if (run.enable_rms_norm) combine::run_reduce_helper<float, true>(run, helper_local_id, total_combine_workers);
-        else combine::run_reduce_helper<float, false>(run, helper_local_id, total_combine_workers);
-    } else {
-        if (run.enable_rms_norm) combine::run_reduce_helper<bfloat16_t, true>(run, helper_local_id, total_combine_workers);
-        else combine::run_reduce_helper<bfloat16_t, false>(run, helper_local_id, total_combine_workers);
-    }
+    combine::run_reduce_helper(run, helper_local_id, total_combine_workers);
 }
 }  // namespace deep_gemm::megamoe_pooled::combine
 

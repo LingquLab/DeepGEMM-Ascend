@@ -595,37 +595,40 @@ __aicore__ inline void run_weights_worker_rotate(
     const uint32_t w_ring = wpool_ring_slots(plan.reserved);
     auto wait_ring_slot_free = [&](uint32_t layer_idx, uint32_t expert, uint32_t slot) __aicore__ -> bool {
         if (w_ring == 0u || expert < w_ring) return true;
-        const uint32_t prev_e = expert - w_ring;
-        auto* prev_ready = signal_ptr(plan.workspace_base, plan.layer_ready_region(layer_idx), prev_e);
-        auto* prev_free = signal_ptr(plan.workspace_base, plan.layer_free_region(layer_idx), prev_e);
         const uint64_t wf_t0 = (my_wt != nullptr) ? MemOps::now_cycle() : 0u;
         uint32_t spin = 0u;
-        while (MemOps::load32(prev_ready) != 1u || MemOps::load32(prev_free) != plan.epoch) {
-            if (MemOps::load32(&coord->stop_epoch) == plan.epoch ||
-                MemOps::load32(local_stop_sig) == plan.epoch) {
-                MemOps::store32(&coord->stop_epoch, plan.epoch);
-                MemOps::barrier_ddr();
-                failed = true;
-                return false;
-            }
-            if ((spin & 15u) == 15u) {
-                if (plan_any_stop_incremental<MemOps>(plan, abort_scan, 2u)) {
+        for (uint32_t prev_e = expert - w_ring; ; ) {
+            auto* prev_ready = signal_ptr(plan.workspace_base, plan.layer_ready_region(layer_idx), prev_e);
+            auto* prev_free = signal_ptr(plan.workspace_base, plan.layer_free_region(layer_idx), prev_e);
+            while (MemOps::load32(prev_ready) != 1u || MemOps::load32(prev_free) != plan.epoch) {
+                if (MemOps::load32(&coord->stop_epoch) == plan.epoch ||
+                    MemOps::load32(local_stop_sig) == plan.epoch) {
                     MemOps::store32(&coord->stop_epoch, plan.epoch);
                     MemOps::barrier_ddr();
                     failed = true;
                     return false;
                 }
-                if (timed_out()) {
-                    publish_weights_error_once<MemOps>(
-                        plan, ErrorCode::kWaitTimeout, ObjectKind::kWeightSlot,
-                        layer_idx * L + slot, plan.epoch, MemOps::load32(prev_free)
-                    );
-                    failed = true;
-                    return false;
+                if ((spin & 15u) == 15u) {
+                    if (plan_any_stop_incremental<MemOps>(plan, abort_scan, 2u)) {
+                        MemOps::store32(&coord->stop_epoch, plan.epoch);
+                        MemOps::barrier_ddr();
+                        failed = true;
+                        return false;
+                    }
+                    if (timed_out()) {
+                        publish_weights_error_once<MemOps>(
+                            plan, ErrorCode::kWaitTimeout, ObjectKind::kWeightSlot,
+                            layer_idx * L + slot, plan.epoch, MemOps::load32(prev_free)
+                        );
+                        failed = true;
+                        return false;
+                    }
                 }
+                ++spin;
+                MemOps::backoff(8u);
             }
-            ++spin;
-            MemOps::backoff(8u);
+            if (prev_e < w_ring) break;
+            prev_e -= w_ring;
         }
         if (my_wt != nullptr && wf_t0 != 0u && spin > 0u) {
             const uint64_t wf_t1 = MemOps::now_cycle();
@@ -1036,10 +1039,14 @@ __aicore__ inline void run_weights_worker(
                     const uint32_t e = dyn_next_e[ly];
                     if (e >= L) return false;
                     if (e < w_ring) return true;
-                    const uint32_t prev_e = e - w_ring;
-                    auto* pr = signal_ptr(plan.workspace_base, plan.layer_ready_region(ly), prev_e);
-                    auto* pf = signal_ptr(plan.workspace_base, plan.layer_free_region(ly), prev_e);
-                    return (MemOps::load32(pr) == 1u) && (MemOps::load32(pf) == plan.epoch);
+                    for (uint32_t prev_e = e - w_ring; ; ) {
+                        auto* pr = signal_ptr(plan.workspace_base, plan.layer_ready_region(ly), prev_e);
+                        auto* pf = signal_ptr(plan.workspace_base, plan.layer_free_region(ly), prev_e);
+                        if (MemOps::load32(pr) != 1u || MemOps::load32(pf) != plan.epoch) return false;
+                        if (prev_e < w_ring) break;
+                        prev_e -= w_ring;
+                    }
+                    return true;
                 };
                 const uint64_t wf_t0 = (my_wt != nullptr) ? MemOps::now_cycle() : 0u;
                 uint32_t spin = 0u;

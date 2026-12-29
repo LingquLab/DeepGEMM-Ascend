@@ -200,19 +200,27 @@ struct Full5Options {
     uint32_t w_rotate_fast_e0 = 0u;   // 1=all W AIVs expand task 0 (W1[0]) before rotating
     uint32_t w_rotate_strict = 0u;    // 1=drain_writes + publish before baton handoff
     uint32_t w_rotate_backoff = 0u;   // 0=64, 1=256, 2=512, 3=1024 poll backoff cycles
+    uint32_t w_sbsr = 0u;             // 1=strictly-serial single-buffer Pool W (MTE2->V->MTE3)
+    uint32_t w_read_grain = 0u;       // 0=full, 1=4KiB, 2=2KiB, 3=1KiB small-grain AIV W4 read
+    uint32_t w_throttle_e1 = 0u;      // 1=apply w_sbsr/w_read_grain only for expert >= 1
     uint32_t timeout = 300u;
     bool fp32 = false;
     bool rms = false;
     bool force_urma = false;
 
     uint32_t encode_w_rotate_flags() const {
-        if (w_rotate == 0u) return 0u;
-        uint32_t f = w::kFlagWeightsRotateEnable |
-                     ((w_rotate_gran & w::kFlagWeightsRotateGranMask) << w::kFlagWeightsRotateGranShift) |
-                     ((w_rotate_backoff & w::kFlagWeightsRotateBackoffMask) << w::kFlagWeightsRotateBackoffShift);
-        if (w_rotate == 8u) f |= w::kFlagWeightsRotateActive8;
-        if (w_rotate_fast_e0 != 0u) f |= w::kFlagWeightsRotateFastE0;
-        if (w_rotate_strict != 0u) f |= w::kFlagWeightsRotateStrictHandoff;
+        uint32_t f = 0u;
+        if (w_rotate != 0u) {
+            f |= w::kFlagWeightsRotateEnable |
+                 ((w_rotate_gran & w::kFlagWeightsRotateGranMask) << w::kFlagWeightsRotateGranShift) |
+                 ((w_rotate_backoff & w::kFlagWeightsRotateBackoffMask) << w::kFlagWeightsRotateBackoffShift);
+            if (w_rotate == 8u) f |= w::kFlagWeightsRotateActive8;
+            if (w_rotate_fast_e0 != 0u) f |= w::kFlagWeightsRotateFastE0;
+            if (w_rotate_strict != 0u) f |= w::kFlagWeightsRotateStrictHandoff;
+        }
+        if (w_sbsr != 0u) f |= w::kFlagWeightsSingleBufSerial;
+        if (w_throttle_e1 != 0u) f |= w::kFlagWeightsThrottleFromE1;
+        f |= (w_read_grain & w::kFlagWeightsReadGrainMask) << w::kFlagWeightsReadGrainShift;
         return f;
     }
 
@@ -300,6 +308,10 @@ struct Full5Options {
                 "--w-rotate-fast-e0 and --w-rotate-strict must be 0 or 1");
         require(w_rotate_backoff <= 3u,
                 "--w-rotate-backoff must be in [0, 3]");
+        require(w_sbsr <= 1u && w_throttle_e1 <= 1u,
+                "--w-sbsr and --w-throttle-e1 must be 0 or 1");
+        require(w_read_grain <= 3u,
+                "--w-read-grain must be in [0, 3] (0=full, 1=4KiB, 2=2KiB, 3=1KiB)");
         require(clock_align_lead_us >= 1000u && clock_align_lead_us <= 9000000u,
                 "--clock-align-lead-us must be in [1000, 9000000]");
         require(timeout >= 1u && timeout <= UINT32_MAX / 1000u, "invalid --timeout");
@@ -361,6 +373,9 @@ Full5Options parse_args(int argc, char** argv) {
         else if (k == "--w-rotate-fast-e0") o.w_rotate_fast_e0 = parse_u32(v);
         else if (k == "--w-rotate-strict") o.w_rotate_strict = parse_u32(v);
         else if (k == "--w-rotate-backoff") o.w_rotate_backoff = parse_u32(v);
+        else if (k == "--w-sbsr") o.w_sbsr = parse_u32(v);
+        else if (k == "--w-read-grain") o.w_read_grain = parse_u32(v);
+        else if (k == "--w-throttle-e1") o.w_throttle_e1 = parse_u32(v);
         else if (k == "--timeout") o.timeout = parse_u32(v);
         else throw std::runtime_error("unknown option: " + k);
     }
@@ -2241,12 +2256,18 @@ void execute(Runtime& rt, const Full5Options& o) {
             acl_check(aclrtMemsetAsync(rt.profile_buf.data, rt.profile_buf.bytes, 0, rt.profile_buf.bytes, rt.stream),
                       "zero profile_buf");
         }
-        if (o.cold_l2 != 0u) {
+        using FlushL2Fn = aclError (*)(void*);
+        static const FlushL2Fn flush_l2_fn =
+            reinterpret_cast<FlushL2Fn>(::dlsym(RTLD_DEFAULT, "aclrtDeviceL2CacheFlush"));
+        if (o.cold_l2 != 0u && flush_l2_fn == nullptr) {
             acl_check(aclrtMemsetAsync(rt.cold_l2_buf.data, rt.cold_l2_buf.bytes, static_cast<int>(ep & 0xffu),
                                        rt.cold_l2_buf.bytes, rt.stream),
                       "cold L2 flush");
         }
         acl_check(aclrtSynchronizeStream(rt.stream), "sync before bench launch");
+        if (o.cold_l2 != 0u && flush_l2_fn != nullptr) {
+            acl_check(flush_l2_fn(nullptr), "aclrtDeviceL2CacheFlush");
+        }
         rt.barrier(0x20000ull + ep * 4u + 1u);
 
         const bool aligned = o.align_before(it);

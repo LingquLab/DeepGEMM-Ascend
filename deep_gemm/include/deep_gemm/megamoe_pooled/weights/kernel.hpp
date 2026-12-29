@@ -70,6 +70,68 @@ struct AivK32DoubleBufferExpander {
                 ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM
                 : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
 
+        const bool throttle_active =
+            ((plan.flags & kFlagWeightsThrottleFromE1) == 0u) || (expert >= 1u);
+        const bool single_buf_serial =
+            throttle_active && ((plan.flags & kFlagWeightsSingleBufSerial) != 0u);
+        const uint32_t read_grain =
+            throttle_active ? decode_weights_read_grain_bytes(plan.flags) : 0u;
+
+        auto issue_gm_to_ub = [&](ub_ptr<uint8_t> dst_ub, __gm__ uint8_t* src_gm, uint32_t bytes) __aicore__ {
+            if (read_grain != 0u && read_grain < bytes) {
+                for (uint32_t off = 0u; off < bytes; off += read_grain) {
+                    const uint32_t sub = (bytes - off > read_grain) ? read_grain : (bytes - off);
+                    copy_gm_to_ub(
+                        ub_ptr<uint8_t>(1u, sub, dst_ub.addr + off),
+                        src_gm + off,
+                        sub,
+                        asc_load_l2_cache_mode::NOTALLOC_KEEP
+                    );
+                }
+            } else {
+                copy_gm_to_ub(dst_ub, src_gm, bytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+            }
+        };
+
+        if (single_buf_serial) {
+            constexpr PipeEvent<PIPE_MTE3, PIPE_MTE2> ev_mte3_to_mte2{0u};
+            bool stopped = false;
+            for (uint32_t n = n_begin; n < n_end; ++n) {
+                if (should_stop()) {
+                    stopped = true;
+                    break;
+                }
+                for (uint32_t k32 = range.begin; k32 < range.end; ) {
+                    const uint32_t rem = range.end - k32;
+                    const uint32_t chunk = rem > kMaxChunkK32 ? kMaxChunkK32 : rem;
+                    const uint32_t in_bytes = chunk * kStripInBytes;
+                    const uint32_t out_bytes = chunk * kStripOutBytes;
+
+                    auto* src = reinterpret_cast<__gm__ uint8_t*>(
+                        static_cast<uintptr_t>(w4_base + w4_k32_slice_byte_offset(n, k32, K))
+                    );
+                    auto* dst = reinterpret_cast<__gm__ uint8_t*>(
+                        static_cast<uintptr_t>(pool_base + w_pool_k32_slice_byte_offset(slot, n, k32, K, slot_bytes))
+                    );
+
+                    issue_gm_to_ub(packed[0u], src, in_bytes);
+                    notify<PIPE_MTE2, PIPE_V>(ev_in_full, 0u);
+
+                    wait<PIPE_MTE2, PIPE_V>(ev_in_full, 0u);
+                    cast_k32_chunk(chunk, packed[0u].ptr(), expanded[0u].ptr());
+                    notify<PIPE_V, PIPE_MTE3>(ev_out_full, 0u);
+
+                    wait<PIPE_V, PIPE_MTE3>(ev_out_full, 0u);
+                    copy_ub_to_gm(dst, expanded[0u], 1u, out_bytes, out_bytes, w_store_l2);
+                    notify<PIPE_MTE3, PIPE_MTE2>(ev_mte3_to_mte2, 0u);
+                    wait<PIPE_MTE3, PIPE_MTE2>(ev_mte3_to_mte2, 0u);
+
+                    k32 += chunk;
+                }
+            }
+            return !stopped;
+        }
+
         // Prime both ping-pong buffers; matched by two unconditional waits after loop.
         notify<PIPE_V, PIPE_MTE2>(ev_in_empty, 0u);
         notify<PIPE_V, PIPE_MTE2>(ev_in_empty, 1u);
@@ -98,7 +160,7 @@ struct AivK32DoubleBufferExpander {
                 );
 
                 wait<PIPE_V, PIPE_MTE2>(ev_in_empty, buf);
-                copy_gm_to_ub(packed[buf], src, in_bytes, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                issue_gm_to_ub(packed[buf], src, in_bytes);
                 notify<PIPE_MTE2, PIPE_V>(ev_in_full, buf);
 
                 wait<PIPE_MTE2, PIPE_V>(ev_in_full, buf);

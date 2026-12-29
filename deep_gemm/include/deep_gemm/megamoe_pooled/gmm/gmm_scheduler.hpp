@@ -2663,8 +2663,27 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
                 gmm2_burst = false;
             }
 
+            // Ring drain-oldest-slot priority (w_ring != 0):
+            // Prioritize ready GMM1 blocks of any expert e whose downstream slot (e + w_ring)
+            // is still waiting on w1_free[e], so gmm2_burst never delays releasing W1 slots.
+            uint32_t w1_drain_mask = 0u;
+            if (w_ring != 0u && g1_elig != 0u) {
+                uint32_t em = g1_elig;
+                while (em != 0u) {
+                    const uint32_t e = static_cast<uint32_t>(__builtin_ctz(em));
+                    em &= (em - 1u);
+                    if (e + w_ring < L && (w1_ready_mask & (1u << (e + w_ring))) == 0u) {
+                        w1_drain_mask |= (1u << e);
+                    }
+                }
+            }
+
             bool staged = false;
-            if (gmm2_burst && g2_elig != 0u) {
+            if (w1_drain_mask != 0u) {
+                const uint32_t e = static_cast<uint32_t>(__builtin_ctz(w1_drain_mask));
+                staged = stage_job(mfirst128(rt_g1_exp[e]), 1u);
+            }
+            if (!staged && gmm2_burst && g2_elig != 0u) {
                 uint32_t em = g2_elig;
                 while (em != 0u && !staged) {
                     const uint32_t e = static_cast<uint32_t>(__builtin_ctz(em));
@@ -2689,6 +2708,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
             }
             if (!staged && (sh_g2_mask[0] | sh_g2_mask[1]) != 0ull) {
                 bool allow_sh2 = (w_ring == 0u);
+                bool gap_fill_only = false;
                 if (!allow_sh2) {
                     bool all_rt_g2_disp = (unknown_experts == 0u);
                     if (all_rt_g2_disp) {
@@ -2703,10 +2723,19 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
                         (d_end_seen != 0u && discovered == nblocks &&
                          (wait_x_mask[0] | wait_x_mask[1]) == 0ull &&
                          rt_g1_exp_mask == 0u && (sh_g1_mask[0] | sh_g1_mask[1]) == 0ull);
-                    allow_sh2 = all_rt_g2_disp || all_g1_done;
+                    // Gap-fill under Ring2/3: when no Routed work is eligible and either
+                    // half-domain is nearly starved (<= 8 unissued tiles), admit 1 SharedGMM2
+                    // block to absorb Dispatch-arrival and W_WaitWFree idle bubbles while
+                    // preserving remaining SharedGMM2 blocks for tail Combine overlap.
+                    const bool low_backlog =
+                        ((dom_cnt[0] > 0u) && (unissued_d0 <= 8u)) ||
+                        ((dom_cnt[1] > 0u) && (unissued_d1 <= 8u));
+                    allow_sh2 = all_rt_g2_disp || all_g1_done || low_backlog;
+                    gap_fill_only = low_backlog && !all_rt_g2_disp && !all_g1_done;
                 }
                 if (allow_sh2) {
                     staged = try_stage_from_mask_g2(sh_g2_mask);
+                    if (staged && gap_fill_only) break;
                 }
             }
             if (!staged) break;

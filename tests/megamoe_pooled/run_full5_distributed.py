@@ -101,6 +101,12 @@ def parse_args(argv=None):
                         help="1 = strict drain_writes + completion before baton handoff")
     parser.add_argument("--w-rotate-backoff", type=int, choices=(0, 1, 2, 3), default=0,
                         help="Pool W baton-relay poll backoff code: 0=64, 1=256, 2=512, 3=1024 cycles")
+    parser.add_argument("--w-sbsr", type=int, choices=(0, 1), default=0,
+                        help="1 = strictly-serial single-buffer Pool W (MTE2->V->MTE3 zero overlap)")
+    parser.add_argument("--w-read-grain", type=int, choices=(0, 1, 2, 3), default=0,
+                        help="Pool W active small-grain AIV W4 read: 0=full, 1=4KiB, 2=2KiB, 3=1KiB")
+    parser.add_argument("--w-throttle-e1", type=int, choices=(0, 1), default=0,
+                        help="1 = apply --w-sbsr/--w-read-grain only for expert >= 1 (keep e=0 fast)")
     parser.add_argument("--profile-dir", type=Path,
                         help="directory for cluster summary & Perfetto Chrome Trace JSONs (default: <run_log_dir>/profile)")
     parser.add_argument("--timeout", type=int, default=300, help="per-node timeout in seconds")
@@ -232,6 +238,12 @@ def launch_plan(args, resolved_profile_dir=None):
                 "--w-rotate-strict", str(args.w_rotate_strict),
                 "--w-rotate-backoff", str(args.w_rotate_backoff),
             ])
+        if args.w_sbsr:
+            cmd.extend(["--w-sbsr", str(args.w_sbsr)])
+        if args.w_read_grain:
+            cmd.extend(["--w-read-grain", str(args.w_read_grain)])
+        if args.w_throttle_e1:
+            cmd.extend(["--w-throttle-e1", str(args.w_throttle_e1)])
         if args.shared_emit != "swiglu":
             cmd.extend(["--shared-emit", args.shared_emit])
         if args.split32:

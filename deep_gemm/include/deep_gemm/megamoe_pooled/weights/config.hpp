@@ -29,6 +29,25 @@ inline constexpr uint32_t kFlagWeightsRotateFastE0 = 1u << 23;
 inline constexpr uint32_t kFlagWeightsRotateBackoffShift = 24u;
 inline constexpr uint32_t kFlagWeightsRotateBackoffMask = 0x3u;
 
+// Optional RunConfig::flags[26..29] toggles for Pool W BIU/HBM bandwidth throttling (0 = disabled):
+//   - bit 26: strictly-serial single-buffer UB pipeline (MTE2 -> PIPE_V -> MTE3, zero overlap)
+//   - bit 27: apply bit 26 / bits 28..29 throttling only for expert >= 1 (keep expert 0 fast)
+//   - bits 28..29: active small-grain AIV W4 read chunk size (0 = full, 1 = 4 KiB, 2 = 2 KiB, 3 = 1 KiB)
+inline constexpr uint32_t kFlagWeightsSingleBufSerial = 1u << 26;
+inline constexpr uint32_t kFlagWeightsThrottleFromE1 = 1u << 27;
+inline constexpr uint32_t kFlagWeightsReadGrainShift = 28u;
+inline constexpr uint32_t kFlagWeightsReadGrainMask = 0x3u;
+
+__aicore__ constexpr uint32_t decode_weights_read_grain_bytes(uint32_t flags) {
+    const uint32_t code = (flags >> kFlagWeightsReadGrainShift) & kFlagWeightsReadGrainMask;
+    switch (code) {
+        case 1u: return 4096u;
+        case 2u: return 2048u;
+        case 3u: return 1024u;
+        default: return 0u;
+    }
+}
+
 __aicore__ constexpr uint32_t decode_rotate_gran(uint32_t flags) {
     const uint32_t raw = (flags >> kFlagWeightsRotateGranShift) & kFlagWeightsRotateGranMask;
     return raw == 0u ? 2u : raw;

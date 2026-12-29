@@ -124,7 +124,7 @@ __aicore__ constexpr uint64_t pack_trace_meta(
 
 template <bool kEnableTrace>
 struct DispatchTrace {
-    __aicore__ void open(__gm__ uint64_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
+    __aicore__ void open(__gm__ uint64_t*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t = 0ull) {}
     __aicore__ uint64_t now() const { return 0ull; }
     __aicore__ void record(TraceEvent, uint64_t, uint64_t, uint64_t = 0u,
                            uint64_t = 0u, uint64_t = 0u, uint64_t = 0u) {}
@@ -155,7 +155,7 @@ struct DispatchTrace<true> {
 
     __aicore__ inline void open(
         __gm__ uint64_t* buf, uint32_t local_id, uint32_t lane_capacity,
-        uint32_t epoch, uint32_t rank, uint32_t pool_size
+        uint32_t epoch, uint32_t rank, uint32_t pool_size, uint64_t t0 = 0ull
     ) {
         if (buf == nullptr || lane_capacity == 0u) {
             lane = nullptr;
@@ -167,7 +167,7 @@ struct DispatchTrace<true> {
         dropped = 0ull;
         meta = pack_trace_meta(epoch, rank, pool_size, local_id);
         lane = buf + static_cast<uint64_t>(local_id) * trace_lane_stride_words(lane_capacity);
-        start_cycle = now();
+        start_cycle = (t0 != 0ull) ? t0 : now();
     }
 
     // Non-fenced plain store to this worker's private GM lane (no DSB_DDR, no drain).

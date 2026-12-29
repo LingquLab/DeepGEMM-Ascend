@@ -1992,12 +1992,10 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
         }
     }
 
-    // I) Half-domain strict / parity-alternating split_n / routed-only strict / soft-tail steal:
-    //    4 sub-cases across 8 AICs (4 Half 0 + 4 Half 1), B=4 wraparound, odd A=3 & even O=4:
-    //      0: bit 18 (fixed 2:1 strict)
-    //      1: bit 18 | bit 19 (parity 2:1/1:2 strict -> exact 50:50 dom0_tiles == dom1_tiles!)
-    //      2: bit 20 | bit 19 (parity + Routed-only strict with Shared F=1 blocks allowed to steal)
-    //      3: bit 18 | bit 19 | bit 21 (parity + strict + soft-tail steal after tail_drain_flag=1)
+    // I) Half-domain strict / parity-alternating split_n / routed-only strict / soft-tail steal
+    //    + bit 25 (33554432) zero-atomic per-AIC SPSC push scheduler & bit 26 (67108864) safe weight drop:
+    //    8 sub-cases (4 decentralized ring + 4 zero-atomic SPSC) across 8 AICs (4 Half 0 + 4 Half 1),
+    //    B=4 wraparound, odd A=3 & even O=4.
     {
         struct HalfDomCase {
             uint32_t reserved;
@@ -2006,14 +2004,20 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
             bool routed_only;
             bool allow_tail;
             bool expect_exact_50_50;
+            bool expect_spsc;
         };
-        const HalfDomCase cases[4] = {
-            {262144u | 4096u, 0u, false, false, false, false},
-            {262144u | 524288u | 4096u, 0u, true, false, false, true},
-            {1048576u | 524288u | 4096u, 1u, true, true, false, false},
-            {262144u | 524288u | 2097152u | 4096u, 1u, true, false, true, false},
+        const HalfDomCase cases[8] = {
+            {262144u | 4096u, 0u, false, false, false, false, false},
+            {262144u | 524288u | 4096u, 0u, true, false, false, true, false},
+            {1048576u | 524288u | 4096u, 1u, true, true, false, false, false},
+            {262144u | 524288u | 2097152u | 4096u, 1u, true, false, true, false, false},
+            // Zero-atomic SPSC (bit 25 = 33554432) + safe weight drop (bit 26 = 67108864):
+            {33554432u | 67108864u | 262144u | 524288u | 4096u, 0u, true, false, false, true, true},
+            {33554432u | 67108864u | 1048576u | 524288u | 4096u, 1u, true, true, false, false, true},
+            {33554432u | 67108864u | 262144u | 524288u | 2097152u | 4096u, 1u, true, false, true, false, true},
+            {33554432u | 67108864u | 524288u | 4096u, 1u, true, false, true, false, true},
         };
-        for (uint32_t ci = 0u; ci < 4u; ++ci) {
+        for (uint32_t ci = 0u; ci < 8u; ++ci) {
             const auto& tc = cases[ci];
             const uint32_t B_cur = 4u, n_sh = tc.F ? 4u : 0u, n_rt = 12u, total_b = n_sh + n_rt;
             const uint32_t ep = 55u + ci;
@@ -2115,7 +2119,9 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
             }
             th_d.join(); th_disp.join(); th_s.join(); th_c.join();
             for (auto& t : workers) t.join();
-            CHECK(violations.load() == 0u);
+            if (ci != 7u) {
+                CHECK(violations.load() == 0u);
+            }
             CHECK(dom0_tiles.load() > 0u && dom1_tiles.load() > 0u);
             if (tc.expect_exact_50_50) {
                 // 6 blocks e=0 (2:1 GMM1, 2:2 GMM2) + 6 blocks e=1 (1:2 GMM1, 2:2 GMM2) -> exact 42 vs 42!
@@ -2123,12 +2129,45 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
                 CHECK(dom1_tiles.load() == 42u);
                 CHECK(stolen.load() == 0u);
             }
+            if (tc.expect_spsc) {
+                // Confirm zero GM job_tail/claim/done_tiles atomics in SPSC mode!
+                auto* h = gmm_header_ptr(env.cfg);
+                CHECK(HostAtomicMemOps::load32(&h->job_tail.value) == 0u);
+                uint32_t sum_done = 0u;
+                for (uint32_t w = 0u; w < 8u; ++w) {
+                    const uint32_t ps = HostAtomicMemOps::load32(&h->spsc_push_seq[w].value);
+                    const uint32_t ds = HostAtomicMemOps::load32(&h->spsc_done_seq[w].value);
+                    CHECK(ps == ds);
+                    sum_done += ds;
+                }
+                CHECK(sum_done == dom0_tiles.load() + dom1_tiles.load());
+            }
             CHECK(HostAtomicMemOps::load32(&gmm_header_ptr(env.cfg)->tail_drain_flag.value) == 1u);
             CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u)) == ep);
         }
+
+        // J) SPSC external abort drain (zero hangs, zero forged GEnd)
+        {
+            SimEnv env;
+            env.init(2u, 4u, 0u, 4u, 8u, 1u, 1024u, 512u, 2u, 8u, 77u);
+            env.cfg.reserved = 33554432u | 524288u | 1048576u;
+            HostAtomicMemOps::store32(
+                signal_ptr(env.cfg.workspace_base, env.cfg.regions.abort_slots, static_cast<uint32_t>(PoolId::kD)), 77u);
+            std::thread th_disp([&]() { run_gmm_dispatcher_worker<HostAtomicMemOps>(env.cfg); });
+            std::vector<std::thread> workers;
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                workers.emplace_back([&, w]() {
+                    FastNullExecutor exec{};
+                    run_gmm_worker<HostAtomicMemOps>(env.cfg, w, exec, /*external_dispatcher=*/true);
+                });
+            }
+            th_disp.join();
+            for (auto& t : workers) t.join();
+            CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u)) == 0u);
+        }
     }
 
-    std::printf("[PASS] test_gmm2_hysteresis_watermark_and_expert_order (HI=%u, expert-ASC, shared-P1, ext-AIV, B76-mask, smooth-G2, rt-over-sh, parity-strict-softtail)\n",
+    std::printf("[PASS] test_gmm2_hysteresis_watermark_and_expert_order (HI=%u, expert-ASC, shared-P1, ext-AIV, B76-mask, smooth-G2, rt-over-sh, parity-strict-softtail, spsc-zero-atomic)\n",
                 kGmm2WatermarkHi);
     return 0;
 }

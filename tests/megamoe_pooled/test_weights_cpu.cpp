@@ -728,14 +728,18 @@ int test_half_domain_n_affinity() {
     // Test bit 17 (131072) half-domain W<->L2<->AIC N-column affinity across:
     //   - fixed split_n (2:1 on odd N=3) & bit 19 (524288) parity-alternating split_n (2:1 / 1:2 -> exact 50:50!)
     //   - full 16 W (8+8) & bit 14 (16384) full-range smoothing (4+4 for W1[0..2], 2+2 for rest)
-    const uint32_t mode_list[4] = {
+    //   - bit 24 (16777216) atomic-free per-worker arrival barrier (zero barrier_count atomic_add)
+    const uint32_t mode_list[6] = {
         131072u,
         131072u | 16384u,
         131072u | 524288u,
         131072u | 524288u | 16384u,
+        131072u | 524288u | 16777216u,
+        131072u | 524288u | 16384u | 16777216u,
     };
-    for (uint32_t mi = 0u; mi < 4u; ++mi) {
+    for (uint32_t mi = 0u; mi < 6u; ++mi) {
         const bool parity_alt = (mode_list[mi] & 524288u) != 0u;
+        const bool simt_bar = (mode_list[mi] & 16777216u) != 0u;
         WeightsTestEnv env{};
         env.init(4u, 6u, 2048u, 768u, 16u, 20u + mi, true);
         // Place W on balanced odd AIVs: 3,7..31 (Half 0, lid 0..7) and 35,39..63 (Half 1, lid 8..15)
@@ -780,6 +784,11 @@ int test_half_domain_n_affinity() {
             // Exact 50:50 column balance across 6 experts on odd N=3 (W1: 9 vs 9) and even N=4 (W2: 12 vs 12)
             CHECK(dom0_cols.load() == dom1_cols.load());
         }
+        if (simt_bar) {
+            // Confirm zero atomic_add32 on barrier_done_count_ptr when bit 24 is enabled!
+            CHECK(CpuMemOps::load32(barrier_done_count_ptr(env.cfg.workspace_base, env.cfg.regions.w_private)) == 0u);
+            CHECK(CpuMemOps::load32(&worker_done_slot_ptr(env.cfg.workspace_base, env.cfg.regions.w_private, 15u)->done_step) == 12u);
+        }
         CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == 20u + mi);
         for (uint32_t e = 0u; e < 6u; ++e) {
             CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e)) == 1u);
@@ -789,7 +798,7 @@ int test_half_domain_n_affinity() {
         }
     }
 
-    std::printf("[PASS] test_half_domain_n_affinity (fixed + parity 50:50, 8+8 & smoothed 4+4/2+2, odd N=3 & even N=4)\n");
+    std::printf("[PASS] test_half_domain_n_affinity (fixed + parity 50:50, 8+8 & smoothed 4+4/2+2, atomic-free SIMT barrier)\n");
     return 0;
 }
 

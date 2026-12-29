@@ -22,7 +22,27 @@
 
 #include <deep_gemm/megamoe_pooled/common.hpp>
 
+#ifdef __CCE__
+#include <simt_api/asc_simt.h>
+#endif
+
 namespace deep_gemm::megamoe_pooled {
+
+#ifdef __CCE__
+// 1-warp (32-lane) SIMT parallel poll of all active AICs' atomic-free SPSC done_seq slots.
+// Only lanes set in active_mask issue asc_ldcg; writes observed done_seq to ub_done[0..31].
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_gmm_poll_spsc_done(
+    __gm__ uint32_t* spsc_done_base, uint32_t active_mask, __ubuf__ uint32_t* ub_done
+) {
+    constexpr uint32_t kSigWords = static_cast<uint32_t>(kSignalStrideBytes / sizeof(uint32_t));
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    uint32_t val = 0u;
+    if (((active_mask >> lane) & 1u) != 0u) {
+        val = asc_ldcg(spsc_done_base + lane * kSigWords);
+    }
+    ub_done[lane] = val;
+}
+#endif
 
 inline constexpr uint32_t kGmmJobRingCap = 256u;
 inline constexpr uint32_t kGmmJobRingMask = kGmmJobRingCap - 1u;
@@ -51,7 +71,14 @@ static_assert(kGmm2WatermarkHi >= 1u);
 enum class GmmTaskFlags : uint32_t {
     kNone = 0u,
     kIsLastWeightReader = 1u << 0,
+    kIsCrossDomainSteal = 1u << 1,
+    kSafeWeightDrop = 1u << 2,
 };
+
+inline constexpr uint32_t kSpscQueueDepth = 4u;
+inline constexpr uint32_t kSpscQueueMask = kSpscQueueDepth - 1u;
+inline constexpr uint32_t kSpscMaxInflight = 2u;
+static_assert((kSpscQueueDepth & kSpscQueueMask) == 0u && kSpscQueueDepth > kSpscMaxInflight);
 
 // Avoid alignas(>8) on device stack structs (Bisheng 15.0.5 AIC stack alignment quirk).
 struct GmmTask {
@@ -154,6 +181,44 @@ __aicore__ inline GmmBlockJobMeta load_block_job_meta(const __gm__ GmmBlockJob* 
     return m;
 }
 
+// 128 B isolated per-AIC SPSC task slot (written by AIV dispatcher, read by AIC w, zero atomics).
+struct alignas(128) GmmSpscSlot {
+    uint64_t words[16];
+};
+static_assert(sizeof(GmmSpscSlot) == 128u);
+
+template <typename MemOps>
+__aicore__ inline void store_spsc_slot(__gm__ GmmSpscSlot* dst, const GmmTask& t) {
+    const uint32_t meta = (t.valid & 0x1ffu) |
+                          ((t.n_tile & 0x7fu) << 9u) |
+                          ((t.layer & 0x3u) << 16u) |
+                          ((t.kind & 0x1u) << 18u) |
+                          ((t.flags & 0xfu) << 19u);
+    MemOps::store64(&dst->words[0], pack_u32_pair(t.slot, t.gen));
+    MemOps::store64(&dst->words[1], pack_u32_pair(t.b, t.expert));
+    MemOps::store64(&dst->words[2], pack_u32_pair(t.first, meta));
+}
+
+template <typename MemOps>
+__aicore__ inline GmmTask load_spsc_slot(const __gm__ GmmSpscSlot* src) {
+    GmmTask t{};
+    const uint64_t w0 = MemOps::load64(&src->words[0]);
+    const uint64_t w1 = MemOps::load64(&src->words[1]);
+    const uint64_t w2 = MemOps::load64(&src->words[2]);
+    t.slot = static_cast<uint32_t>(w0);
+    t.gen = static_cast<uint32_t>(w0 >> 32u);
+    t.b = static_cast<uint32_t>(w1);
+    t.expert = static_cast<uint32_t>(w1 >> 32u);
+    t.first = static_cast<uint32_t>(w2);
+    const uint32_t meta = static_cast<uint32_t>(w2 >> 32u);
+    t.valid = meta & 0x1ffu;
+    t.n_tile = (meta >> 9u) & 0x7fu;
+    t.layer = (meta >> 16u) & 0x3u;
+    t.kind = (meta >> 18u) & 0x1u;
+    t.flags = (meta >> 19u) & 0xfu;
+    return t;
+}
+
 // 128 B isolated per-worker error slot (written only on rare fault path, read by worker 0).
 struct alignas(128) GmmWorkerErrorSlot {
     uint32_t has_err;
@@ -203,15 +268,26 @@ struct ExpertTrack {
 };
 static_assert(sizeof(ExpertTrack) == 32u);
 
-// Worker-0 private shadow of each ring job (zero GM metadata re-reads on retirement).
+// Dispatcher-private shadow of each ring job (zero GM metadata re-reads on retirement / SPSC push).
 struct GmmJobShadow {
     uint32_t slot;
     uint32_t gen;
+    uint32_t b;
+    uint32_t expert;
+    uint32_t first;
+    uint32_t valid;
     uint32_t layer;
     uint32_t num_tiles;
+    uint32_t split_n;
     uint32_t retired;
     uint32_t kind;
+    uint32_t flags;
+    uint32_t spsc_next_d0;
+    uint32_t spsc_next_d1;
+    uint32_t spsc_done;
+    uint32_t reserved;
 };
+static_assert(sizeof(GmmJobShadow) == 64u);
 
 struct alignas(128) GmmPoolHeader {
     SignalSlot pool_shutdown;                    // 0 = active, 1 = normal exit, 2 = aborted
@@ -220,8 +296,11 @@ struct alignas(128) GmmPoolHeader {
     SignalSlot worker_err_flag;                  // Non-zero when any worker recorded an error
     SignalSlot aborted_workers;                  // Count of peer workers drained on abort exit
     SignalSlot idle_diag;                        // Packed (rg1|rg2<<8|wx<<16|de<<24) for profiled idle cause
-    SignalSlot tail_drain_flag;                  // 1 once all GMM1 jobs are published (soft-tail steal gate)
+    SignalSlot tail_drain_flag;                  // 1 once final <=4 GMM2 tail wave remains (soft-tail steal gate)
     SignalSlot worker_cursor[kMaxAICores];       // Lazy worker scan_head (for wraparound ABA guard)
+    SignalSlot spsc_push_seq[kMaxAICores];       // Atomic-free SPSC push seq (AIV dispatcher -> AIC w)
+    SignalSlot spsc_done_seq[kMaxAICores];       // Atomic-free SPSC done seq (AIC w -> AIV dispatcher)
+    GmmSpscSlot spsc_slots[kMaxAICores][kSpscQueueDepth];  // Per-AIC 4-slot SPSC ring (16 KiB)
     GmmWorkerErrorSlot worker_err[kMaxAICores];  // Error details (fault path only)
     GmmBlockJob jobs[kGmmJobRingCap];            // Lock-free block-job ring (256 * 512 B = 128 KiB)
     // Worker-0 private persistent scheduler state follows in GM (zero-initialized before epoch):
@@ -293,7 +372,16 @@ public:
     uint32_t abort_scan_cursor = 0u;
     uint32_t routed_gmm2_dispatched_ = 0u;
     bool external_dispatcher = false;
+    bool use_spsc_ = false;
     bool tail_drain_published_ = false;
+    // Compact SPSC dispatcher-private state (~544 B, zero alignas>8):
+    uint32_t spsc_dom_cnt_[2] = {0u, 0u};
+    uint32_t spsc_rr_[2] = {0u, 0u};
+    uint32_t spsc_active_mask_ = 0u;
+    uint8_t spsc_dom_aics_[2][kMaxAICores] = {};
+    uint32_t spsc_push_shadow_[kMaxAICores] = {};
+    uint32_t spsc_retired_shadow_[kMaxAICores] = {};
+    uint16_t spsc_slot_job_idx_[kMaxAICores][kSpscQueueDepth] = {};
     // Compact on-stack bitmasks & slot cache (~1.0 KiB, zero alignas>8) eliminate O(B) / O(L*B)
     // GM scalar scans of blocks[0..B-1] on every GmmDispatcher::step() when B <= kFastMaskSlots.
     uint64_t wait_x_mask_[2] = {0ull, 0ull};
@@ -318,6 +406,33 @@ public:
     __aicore__ void reset_fast_masks() {
         routed_gmm2_dispatched_ = 0u;
         tail_drain_published_ = false;
+        use_spsc_ = external_dispatcher && ((cfg.reserved & 33554432u) != 0u);
+        spsc_dom_cnt_[0] = spsc_dom_cnt_[1] = 0u;
+        spsc_rr_[0] = spsc_rr_[1] = 0u;
+        spsc_active_mask_ = 0u;
+        for (uint32_t w = 0u; w < kMaxAICores; ++w) {
+            spsc_push_shadow_[w] = 0u;
+            spsc_retired_shadow_[w] = 0u;
+            for (uint32_t k = 0u; k < kSpscQueueDepth; ++k) {
+                spsc_slot_job_idx_[w][k] = 0u;
+            }
+        }
+        if (use_spsc_) {
+            const uint32_t ng = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)];
+            for (uint32_t phys = 0u; phys < kMaxAICores; ++phys) {
+                if (cfg.pool_map.aic_pool[phys] != static_cast<uint32_t>(PoolId::kG)) continue;
+                const uint32_t lid = cfg.pool_map.aic_local_id[phys];
+                if (lid >= ng) continue;
+                const uint32_t dom = phys / kNumAICoresPerDomain;
+                if (dom < 2u && spsc_dom_cnt_[dom] < kMaxAICores) {
+                    spsc_dom_aics_[dom][spsc_dom_cnt_[dom]++] = static_cast<uint8_t>(lid);
+                }
+            }
+            for (uint32_t w = 0u; w < ng; ++w) {
+                MemOps::store32(&hdr->spsc_push_seq[w].value, 0u);
+                MemOps::store32(&hdr->spsc_done_seq[w].value, 0u);
+            }
+        }
         wait_x_mask_[0] = wait_x_mask_[1] = 0ull;
         sh_g1_mask_[0] = sh_g1_mask_[1] = 0ull;
         sh_g2_mask_[0] = sh_g2_mask_[1] = 0ull;
@@ -462,29 +577,45 @@ public:
                 const uint32_t idx = seq & kGmmJobRingMask;
                 const uint32_t split_n =
                     half_domain_split_n(A_shared, d_b, (cfg.reserved & 524288u) != 0u);
-                GmmBlockJobMeta m{};
-                m.slot = s; m.gen = 1u; m.b = d_b; m.expert = kNone;
-                m.first = d_first; m.valid = d_valid;
-                m.num_tiles = A_shared; m.split_n = split_n;
-                m.layer = 1u; m.kind = static_cast<uint32_t>(BlockKind::kShared);
-                m.flags = 0u; m.allow_w0 = 1u;
-                auto& job = hdr->jobs[idx];
-                store_block_job_meta<MemOps>(&job, m);
-                MemOps::store32(&job.claim_dom0.value, kGmmClaimDoneSentinel - split_n);
-                MemOps::store32(&job.claim_dom1.value, kGmmClaimDoneSentinel - (A_shared - split_n));
-                MemOps::store32(&job.done_tiles.value, 0u);
-                hdr->job_shadow[idx].slot = s;
-                hdr->job_shadow[idx].gen = 1u;
-                hdr->job_shadow[idx].layer = 1u;
-                hdr->job_shadow[idx].num_tiles = A_shared;
-                hdr->job_shadow[idx].retired = 0u;
-                hdr->job_shadow[idx].kind = static_cast<uint32_t>(BlockKind::kShared);
+                auto& sh = hdr->job_shadow[idx];
+                sh.slot = s;
+                sh.gen = 1u;
+                sh.b = d_b;
+                sh.expert = kNone;
+                sh.first = d_first;
+                sh.valid = d_valid;
+                sh.layer = 1u;
+                sh.num_tiles = A_shared;
+                sh.split_n = split_n;
+                sh.retired = 0u;
+                sh.kind = static_cast<uint32_t>(BlockKind::kShared);
+                sh.flags = 0u;
+                sh.spsc_next_d0 = 0u;
+                sh.spsc_next_d1 = split_n;
+                sh.spsc_done = 0u;
+                if (!use_spsc_) {
+                    GmmBlockJobMeta m{};
+                    m.slot = s; m.gen = 1u; m.b = d_b; m.expert = kNone;
+                    m.first = d_first; m.valid = d_valid;
+                    m.num_tiles = A_shared; m.split_n = split_n;
+                    m.layer = 1u; m.kind = static_cast<uint32_t>(BlockKind::kShared);
+                    m.flags = 0u; m.allow_w0 = 1u;
+                    auto& job = hdr->jobs[idx];
+                    store_block_job_meta<MemOps>(&job, m);
+                    MemOps::store32(&job.claim_dom0.value, kGmmClaimDoneSentinel - split_n);
+                    MemOps::store32(&job.claim_dom1.value, kGmmClaimDoneSentinel - (A_shared - split_n));
+                    MemOps::store32(&job.done_tiles.value, 0u);
+                }
                 hdr->job_tail_shadow = seq + 1u;
                 ++hdr->active_jobs;
             }
             if (hdr->job_tail_shadow != start_tail) {
-                MemOps::barrier_ddr();
-                MemOps::store32(&hdr->job_tail.value, hdr->job_tail_shadow);
+                if (use_spsc_) {
+                    pump_spsc_queues();
+                } else {
+                    MemOps::barrier_ddr();
+                    MemOps::store32(&hdr->job_tail.value, hdr->job_tail_shadow);
+                }
                 return true;
             }
             return false;
@@ -589,9 +720,210 @@ public:
         return false;
     }
 
+    // Transition a fully completed ring job shadow (shared by decentralized ring & SPSC modes).
+    __aicore__ void retire_job_shadow(uint32_t idx) {
+        auto& sh = hdr->job_shadow[idx];
+        sh.retired |= 1u;
+        if (hdr->active_jobs > 0u) --hdr->active_jobs;
+        if (sh.kind == static_cast<uint32_t>(BlockKind::kRouted) && hdr->active_routed_jobs > 0u) {
+            --hdr->active_routed_jobs;
+        }
+        if (hdr->aborted != 0u || sh.slot >= B) return;
+        auto& bt = blocks[sh.slot];
+        if (bt.expected_gen != sh.gen) return;
+
+        if (sh.layer == 1u) {
+            if (bt.kind == static_cast<uint32_t>(BlockKind::kRouted)) {
+                ++experts[bt.expert].w1_retired_blocks;
+                mask_set(rt_g2_mask_, sh.slot);
+            } else {
+                mask_set(sh_g2_mask_, sh.slot);
+            }
+            bt.all_act_seen = 0u;
+            if (sh.slot < kFastMaskSlots) slot_all_act_[sh.slot] = 0u;
+            bt.phase = static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2);
+            ++hdr->ready_gmm2_count;
+        } else if (sh.layer == 2u) {
+            if (bt.kind == static_cast<uint32_t>(BlockKind::kRouted)) {
+                ++experts[bt.expert].w2_retired_blocks;
+            }
+            // All O ZReady[s,j]=g and all PIPE_MTE2/PIPE_FIX retired before GDone[s]=g
+            MemOps::barrier_ddr();
+            MemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.g_done, sh.slot), sh.gen);
+            ++hdr->completed_blocks;
+            const uint32_t next_g = bt.expected_gen + 1u;
+            bt.expected_gen = next_g;
+            if (sh.slot < kFastMaskSlots) {
+                slot_gen_[sh.slot] = next_g;
+                slot_all_act_[sh.slot] = 0u;
+            }
+            bt.all_act_seen = 0u;
+            bt.phase = static_cast<uint32_t>(BlockTrackPhase::kFree);
+        }
+    }
+
+    // Retire completed SPSC tiles via 1-warp (32-lane) SIMT parallel polling of spsc_done_seq[0..N_G-1].
+    // Zero GM atomics on AICs and zero GM reads of job.done_tiles on the AIV dispatcher!
+    __aicore__ bool retire_spsc_completions() {
+        bool progressed = false;
+        const uint32_t active = spsc_active_mask_;
+        if (active != 0u) {
+            uint32_t done_vals[kMaxAICores];
+#ifdef __CCE__
+            if ASCEND_IS_AIV {
+                auto* ub_done = reinterpret_cast<__ubuf__ uint32_t*>(0u);
+                asc_vf_call<vf_gmm_poll_spsc_done>(
+                    cce::dim3(32u), &hdr->spsc_done_seq[0].value, active, ub_done);
+                asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID7);
+                asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID7);
+                asc_sync_data_barrier(DSB_UB);
+                __asm__ __volatile__("" ::: "memory");
+                uint32_t m = active;
+                while (m != 0u) {
+                    const uint32_t w = static_cast<uint32_t>(__builtin_ctz(m));
+                    m &= (m - 1u);
+                    done_vals[w] = ub_done[w];
+                }
+            } else
+#endif
+            {
+                uint32_t m = active;
+                while (m != 0u) {
+                    const uint32_t w = static_cast<uint32_t>(__builtin_ctz(m));
+                    m &= (m - 1u);
+                    done_vals[w] = MemOps::load32(&hdr->spsc_done_seq[w].value);
+                }
+            }
+
+            uint32_t m = active;
+            while (m != 0u) {
+                const uint32_t w = static_cast<uint32_t>(__builtin_ctz(m));
+                m &= (m - 1u);
+                const uint32_t obs = done_vals[w];
+                if (obs > spsc_retired_shadow_[w]) {
+                    while (spsc_retired_shadow_[w] < obs) {
+                        ++spsc_retired_shadow_[w];
+                        const uint32_t rseq = spsc_retired_shadow_[w];
+                        const uint32_t jidx = static_cast<uint32_t>(spsc_slot_job_idx_[w][rseq & kSpscQueueMask]);
+                        auto& sh = hdr->job_shadow[jidx];
+                        ++sh.spsc_done;
+                        progressed = true;
+                        if ((sh.retired & 1u) == 0u && sh.spsc_done >= sh.num_tiles) {
+                            retire_job_shadow(jidx);
+                        }
+                    }
+                    if (spsc_retired_shadow_[w] >= spsc_push_shadow_[w]) {
+                        spsc_active_mask_ &= ~(1u << w);
+                    }
+                }
+            }
+        }
+        const uint32_t head = hdr->job_head_shadow;
+        const uint32_t tail = hdr->job_tail_shadow;
+        uint32_t new_head = head;
+        while (new_head < tail && (hdr->job_shadow[new_head & kGmmJobRingMask].retired & 1u) != 0u) {
+            ++new_head;
+        }
+        if (new_head != head) {
+            hdr->job_head_shadow = new_head;
+        }
+        return progressed;
+    }
+
+    // Push unclaimed ring tiles directly into per-AIC SPSC queues (zero AIC GM atomics!).
+    // Fills all idle AICs (inflight==0) across both halves first before prefetching depth-2,
+    // and restricts cross-domain stealing strictly to idle AICs (never speculative prefetch steals).
+    __aicore__ bool pump_spsc_queues() {
+        if (hdr->active_jobs == 0u || hdr->aborted != 0u) return false;
+        const bool dual_half = (spsc_dom_cnt_[0] > 0u) && (spsc_dom_cnt_[1] > 0u);
+        const bool strict_all = dual_half && ((cfg.reserved & 262144u) != 0u);
+        const bool strict_routed = dual_half && !strict_all && ((cfg.reserved & 1048576u) != 0u);
+        const bool soft_tail = (strict_all || strict_routed) && ((cfg.reserved & 2097152u) != 0u);
+        const bool tail_open = soft_tail && tail_drain_published_;
+        const bool allow_steal_routed = (!strict_all && !strict_routed) || tail_open;
+        const bool allow_steal_shared = (!strict_all) || tail_open;
+
+        auto try_pop_domain_tile = [&](uint32_t d, bool shared_only, bool is_steal,
+                                       GmmTask& out_task, uint32_t& out_jidx) __aicore__ -> bool {
+            const uint32_t head = hdr->job_head_shadow;
+            const uint32_t tail = hdr->job_tail_shadow;
+            for (uint32_t seq = head; seq < tail; ++seq) {
+                const uint32_t idx = seq & kGmmJobRingMask;
+                auto& sh = hdr->job_shadow[idx];
+                if ((sh.retired & 3u) != 0u) continue;
+                const bool d_open = (d == 0u) ? (sh.spsc_next_d0 < sh.split_n) : (sh.spsc_next_d1 < sh.num_tiles);
+                if (!d_open) continue;
+                if (shared_only && sh.kind != static_cast<uint32_t>(BlockKind::kShared)) continue;
+                const uint32_t n_tile = (d == 0u) ? (sh.spsc_next_d0++) : (sh.spsc_next_d1++);
+                if (sh.spsc_next_d0 >= sh.split_n && sh.spsc_next_d1 >= sh.num_tiles) {
+                    sh.retired |= 2u;
+                }
+                out_task.slot = sh.slot;
+                out_task.gen = sh.gen;
+                out_task.b = sh.b;
+                out_task.layer = sh.layer;
+                out_task.kind = sh.kind;
+                out_task.expert = sh.expert;
+                out_task.first = sh.first;
+                out_task.valid = sh.valid;
+                out_task.n_tile = n_tile;
+                out_task.flags = sh.flags | (is_steal ? static_cast<uint32_t>(GmmTaskFlags::kIsCrossDomainSteal) : 0u);
+                out_jidx = idx;
+                return true;
+            }
+            return false;
+        };
+
+        uint32_t pushed_mask = 0u;
+        for (uint32_t target_depth = 1u; target_depth <= kSpscMaxInflight; ++target_depth) {
+            for (uint32_t d = 0u; d < 2u; ++d) {
+                const uint32_t cnt = spsc_dom_cnt_[d];
+                if (cnt == 0u) continue;
+                uint32_t pos = spsc_rr_[d];
+                for (uint32_t step = 0u; step < cnt; ++step) {
+                    const uint32_t w = static_cast<uint32_t>(spsc_dom_aics_[d][pos]);
+                    const uint32_t next_pos = (pos + 1u < cnt) ? (pos + 1u) : 0u;
+                    const uint32_t inflight = spsc_push_shadow_[w] - spsc_retired_shadow_[w];
+                    if (inflight < target_depth) {
+                        GmmTask task{};
+                        uint32_t jidx = 0u;
+                        bool got = try_pop_domain_tile(d, false, false, task, jidx);
+                        if (!got && (target_depth == 1u || !dual_half)) {
+                            if (allow_steal_routed) {
+                                got = try_pop_domain_tile(d ^ 1u, false, true, task, jidx);
+                            } else if (allow_steal_shared) {
+                                got = try_pop_domain_tile(d ^ 1u, true, true, task, jidx);
+                            }
+                        }
+                        if (!got) break;
+                        const uint32_t next_seq = ++spsc_push_shadow_[w];
+                        store_spsc_slot<MemOps>(&hdr->spsc_slots[w][next_seq & kSpscQueueMask], task);
+                        spsc_slot_job_idx_[w][next_seq & kSpscQueueMask] = static_cast<uint16_t>(jidx);
+                        spsc_active_mask_ |= (1u << w);
+                        pushed_mask |= (1u << w);
+                        spsc_rr_[d] = next_pos;
+                    }
+                    pos = next_pos;
+                }
+            }
+        }
+        if (pushed_mask != 0u) {
+            MemOps::barrier_ddr();
+            uint32_t m = pushed_mask;
+            while (m != 0u) {
+                const uint32_t w = static_cast<uint32_t>(__builtin_ctz(m));
+                m &= (m - 1u);
+                MemOps::store32(&hdr->spsc_push_seq[w].value, spsc_push_shadow_[w]);
+            }
+            return true;
+        }
+        return false;
+    }
+
     // Retire completed block-layer jobs from [job_head_shadow .. job_tail_shadow).
     // Scans at most active_jobs (~8-16 entries, 10x fewer than per-tile polling).
     __aicore__ bool retire_completed_jobs() {
+        if (use_spsc_) return retire_spsc_completions();
         bool progressed = false;
         const uint32_t head = hdr->job_head_shadow;
         const uint32_t tail = hdr->job_tail_shadow;
@@ -601,46 +933,8 @@ public:
             if ((sh.retired & 1u) != 0u) continue;
             const uint32_t done = MemOps::load32(&hdr->jobs[idx].done_tiles.value);
             if (done < sh.num_tiles) continue;
-
-            sh.retired |= 1u;
-            if (hdr->active_jobs > 0u) --hdr->active_jobs;
-            if (sh.kind == static_cast<uint32_t>(BlockKind::kRouted) && hdr->active_routed_jobs > 0u) {
-                --hdr->active_routed_jobs;
-            }
             progressed = true;
-
-            if (hdr->aborted != 0u || sh.slot >= B) continue;
-            auto& bt = blocks[sh.slot];
-            if (bt.expected_gen != sh.gen) continue;
-
-            if (sh.layer == 1u) {
-                if (bt.kind == static_cast<uint32_t>(BlockKind::kRouted)) {
-                    ++experts[bt.expert].w1_retired_blocks;
-                    mask_set(rt_g2_mask_, sh.slot);
-                } else {
-                    mask_set(sh_g2_mask_, sh.slot);
-                }
-                bt.all_act_seen = 0u;
-                if (sh.slot < kFastMaskSlots) slot_all_act_[sh.slot] = 0u;
-                bt.phase = static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2);
-                ++hdr->ready_gmm2_count;
-            } else if (sh.layer == 2u) {
-                if (bt.kind == static_cast<uint32_t>(BlockKind::kRouted)) {
-                    ++experts[bt.expert].w2_retired_blocks;
-                }
-                // All O ZReady[s,j]=g and all PIPE_MTE2/PIPE_FIX retired before GDone[s]=g
-                MemOps::barrier_ddr();
-                MemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.g_done, sh.slot), sh.gen);
-                ++hdr->completed_blocks;
-                const uint32_t next_g = bt.expected_gen + 1u;
-                bt.expected_gen = next_g;
-                if (sh.slot < kFastMaskSlots) {
-                    slot_gen_[sh.slot] = next_g;
-                    slot_all_act_[sh.slot] = 0u;
-                }
-                bt.all_act_seen = 0u;
-                bt.phase = static_cast<uint32_t>(BlockTrackPhase::kFree);
-            }
+            retire_job_shadow(idx);
         }
         uint32_t new_head = head;
         while (new_head < tail && (hdr->job_shadow[new_head & kGmmJobRingMask].retired & 1u) != 0u) {
@@ -925,11 +1219,12 @@ public:
         return true;
     }
 
-    // Wraparound ABA safety guard: zero cost when job_tail < kGmmJobRingCap (256 jobs = 128 blocks).
+    // Wraparound ABA safety guard: zero cost when job_tail < kGmmJobRingCap (256 jobs = 128 blocks)
+    // or in SPSC mode (where AICs never touch hdr->jobs[]).
     __aicore__ bool can_push_job() const {
         const uint32_t tail = hdr->job_tail_shadow;
         if (tail - hdr->job_head_shadow >= kGmmJobRingCap) return false;
-        if (tail < kGmmJobRingCap) return true;
+        if (use_spsc_ || tail < kGmmJobRingCap) return true;
         const uint32_t oldest_reused_seq = tail - kGmmJobRingCap;
         for (uint32_t w = 0u; w < hdr->num_workers; ++w) {
             if (MemOps::load32(&hdr->worker_cursor[w].value) <= oldest_reused_seq) return false;
@@ -955,9 +1250,16 @@ public:
             const uint32_t idx = seq & kGmmJobRingMask;
             auto& sh = hdr->job_shadow[idx];
             if ((sh.retired & 3u) != 0u) continue;
-            const auto* job = &hdr->jobs[idx];
-            const bool d0_open = MemOps::load32(&job->claim_dom0.value) < kGmmClaimDoneSentinel;
-            const bool d1_open = MemOps::load32(&job->claim_dom1.value) < kGmmClaimDoneSentinel;
+            bool d0_open = false;
+            bool d1_open = false;
+            if (use_spsc_) {
+                d0_open = (sh.spsc_next_d0 < sh.split_n);
+                d1_open = (sh.spsc_next_d1 < sh.num_tiles);
+            } else {
+                const auto* job = &hdr->jobs[idx];
+                d0_open = MemOps::load32(&job->claim_dom0.value) < kGmmClaimDoneSentinel;
+                d1_open = MemOps::load32(&job->claim_dom1.value) < kGmmClaimDoneSentinel;
+            }
             if (d0_open || d1_open) {
                 ++all_cnt;
                 if (sh.kind == static_cast<uint32_t>(BlockKind::kRouted)) {
@@ -1007,6 +1309,13 @@ public:
                                                                : experts[bt.expert].w2_dispatched_blocks;
                 if (prev_dispatched + 1u >= experts[bt.expert].total_blocks) {
                     task_flags |= static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader);
+                    if ((cfg.reserved & 67108864u) != 0u) {
+                        const uint32_t prev_retired = (layer == 1u) ? experts[bt.expert].w1_retired_blocks
+                                                                    : experts[bt.expert].w2_retired_blocks;
+                        if (prev_retired + 1u >= experts[bt.expert].total_blocks) {
+                            task_flags |= static_cast<uint32_t>(GmmTaskFlags::kSafeWeightDrop);
+                        }
+                    }
                 }
             }
             const uint32_t seq = hdr->job_tail_shadow;
@@ -1015,32 +1324,44 @@ public:
             const uint32_t split_n =
                 half_domain_split_n(num_tiles, parity_key, (cfg.reserved & 524288u) != 0u);
 
-            GmmBlockJobMeta m{};
-            m.slot = s;
-            m.gen = bt.expected_gen;
-            m.b = bt.b;
-            m.expert = bt.expert;
-            m.first = bt.first;
-            m.valid = bt.valid;
-            m.num_tiles = num_tiles;
-            m.split_n = split_n;
-            m.layer = layer;
-            m.kind = bt.kind;
-            m.flags = task_flags;
-            m.allow_w0 = allow_w0 ? 1u : 0u;
+            auto& sh = hdr->job_shadow[idx];
+            sh.slot = s;
+            sh.gen = bt.expected_gen;
+            sh.b = bt.b;
+            sh.expert = bt.expert;
+            sh.first = bt.first;
+            sh.valid = bt.valid;
+            sh.layer = layer;
+            sh.num_tiles = num_tiles;
+            sh.split_n = split_n;
+            sh.retired = 0u;
+            sh.kind = bt.kind;
+            sh.flags = task_flags;
+            sh.spsc_next_d0 = 0u;
+            sh.spsc_next_d1 = split_n;
+            sh.spsc_done = 0u;
 
-            auto& job = hdr->jobs[idx];
-            store_block_job_meta<MemOps>(&job, m);
-            MemOps::store32(&job.claim_dom0.value, kGmmClaimDoneSentinel - split_n);
-            MemOps::store32(&job.claim_dom1.value, kGmmClaimDoneSentinel - (num_tiles - split_n));
-            MemOps::store32(&job.done_tiles.value, 0u);
+            if (!use_spsc_) {
+                GmmBlockJobMeta m{};
+                m.slot = s;
+                m.gen = bt.expected_gen;
+                m.b = bt.b;
+                m.expert = bt.expert;
+                m.first = bt.first;
+                m.valid = bt.valid;
+                m.num_tiles = num_tiles;
+                m.split_n = split_n;
+                m.layer = layer;
+                m.kind = bt.kind;
+                m.flags = task_flags;
+                m.allow_w0 = allow_w0 ? 1u : 0u;
 
-            hdr->job_shadow[idx].slot = s;
-            hdr->job_shadow[idx].gen = bt.expected_gen;
-            hdr->job_shadow[idx].layer = layer;
-            hdr->job_shadow[idx].num_tiles = num_tiles;
-            hdr->job_shadow[idx].retired = 0u;
-            hdr->job_shadow[idx].kind = bt.kind;
+                auto& job = hdr->jobs[idx];
+                store_block_job_meta<MemOps>(&job, m);
+                MemOps::store32(&job.claim_dom0.value, kGmmClaimDoneSentinel - split_n);
+                MemOps::store32(&job.claim_dom1.value, kGmmClaimDoneSentinel - (num_tiles - split_n));
+                MemOps::store32(&job.done_tiles.value, 0u);
+            }
 
             hdr->job_tail_shadow = seq + 1u;
             ++hdr->active_jobs;
@@ -1522,8 +1843,10 @@ public:
         }
 
         if (hdr->job_tail_shadow != start_tail) {
-            MemOps::barrier_ddr();
-            MemOps::store32(&hdr->job_tail.value, hdr->job_tail_shadow);
+            if (!use_spsc_) {
+                MemOps::barrier_ddr();
+                MemOps::store32(&hdr->job_tail.value, hdr->job_tail_shadow);
+            }
             return true;
         }
         return false;
@@ -1559,11 +1882,14 @@ public:
             hdr->d_end_seen != 0u &&
             hdr->discovered_blocks == hdr->nblocks &&
             hdr->wait_x_count == 0u &&
-            hdr->ready_gmm1_count == 0u) {
+            hdr->ready_gmm1_count == 0u &&
+            hdr->ready_gmm2_count == 0u &&
+            (hdr->nblocks - hdr->completed_blocks) <= 4u) {
             tail_drain_published_ = true;
             MemOps::barrier_ddr();
             MemOps::store32(&hdr->tail_drain_flag.value, 1u);
         }
+        if (use_spsc_ && pump_spsc_queues()) progressed = true;
         out_progressed = progressed;
 
         if (hdr->d_end_seen != 0u &&
@@ -1590,10 +1916,13 @@ public:
 };
 
 // Trait hook allowing Ascend A5 AicTileExecutor to defer job done_tiles atomic increment
-// alongside PIPE_FIX completion without altering the 4-argument CPU test executor contract.
+// (decentralized ring) or plain done_seq store (SPSC zero-atomic mode) alongside PIPE_FIX.
 template <typename TileExecutor, typename = void>
 struct GmmExecutorDeferredDone {
     __aicore__ static inline bool try_attach_atomic(TileExecutor&, __gm__ uint32_t*) {
+        return false;
+    }
+    __aicore__ static inline bool try_attach_store(TileExecutor&, __gm__ uint32_t*, uint32_t) {
         return false;
     }
 };
@@ -1731,6 +2060,145 @@ __aicore__ inline void run_gmm_worker(
         }
     };
 
+    // Bit 25 (33554432): Atomic-free per-AIC SPSC consumer loop (requires external AIV dispatcher).
+    // Zero GM fetch_add32 atomics across all 32 AICs: claim = private load32(spsc_push_seq[w]),
+    // retire = private store32(spsc_done_seq[w], seq) overlapped with Opt-4 deferred Fixpipe.
+    if (external_dispatcher && ((cfg.reserved & 33554432u) != 0u)) {
+        uint32_t next_seq = 1u;
+        uint32_t known_push = 0u;
+        bool have_prefetched = false;
+        GmmTask cur_task{};
+        uint32_t cur_seq = 0u;
+        uint32_t tiles_executed = 0u;
+        uint64_t idle_t0 = 0u;
+        uint32_t idle_cause = 0u;
+        uint32_t idle_backlog = 0u;
+        bool seen_first_tile = false;
+
+        auto try_pop_spsc = [&](GmmTask& out_task, uint32_t& out_seq) __aicore__ -> bool {
+            if (next_seq > known_push) {
+                const uint32_t p = MemOps::load32(&hdr->spsc_push_seq[worker_id].value);
+                if (p < next_seq) return false;
+                MemOps::barrier_ddr();
+                known_push = p;
+            }
+            out_task = load_spsc_slot<MemOps>(&hdr->spsc_slots[worker_id][next_seq & kSpscQueueMask]);
+            out_seq = next_seq;
+            ++next_seq;
+            return true;
+        };
+
+        auto complete_spsc_tile = [&](const GmmDoneRecord& rec, uint32_t seq, bool allow_defer) __aicore__ {
+            __gm__ uint32_t* done_ptr = &hdr->spsc_done_seq[worker_id].value;
+            if (rec.err_code != static_cast<uint32_t>(ErrorCode::kOk)) {
+                executor.flush_pending();
+                record_worker_fault(rec);
+                MemOps::barrier_ddr();
+                MemOps::store32(done_ptr, seq);
+                return;
+            }
+            if (!allow_defer || !GmmExecutorDeferredDone<TileExecutor>::try_attach_store(executor, done_ptr, seq)) {
+                executor.flush_pending();
+                MemOps::barrier_ddr();
+                MemOps::store32(done_ptr, seq);
+            }
+        };
+
+        auto classify_idle_cause_spsc = [&](uint32_t& out_backlog) __aicore__ -> uint32_t {
+            const uint32_t diag = MemOps::load32(&hdr->idle_diag.value);
+            const uint32_t rg1 = diag & 0xffu;
+            const uint32_t rg2 = (diag >> 8u) & 0xffu;
+            const uint32_t wx = (diag >> 16u) & 0xffu;
+            const uint32_t de = (diag >> 24u) & 1u;
+            const uint32_t w1_pending = (diag >> 25u) & 1u;
+            const uint32_t w2_pending = (diag >> 26u) & 1u;
+            out_backlog = diag & 0xffffu;
+            const bool wait_w1 = (rg1 > 0u && w1_pending != 0u);
+            const bool wait_w2 = (rg2 > 0u && w2_pending != 0u);
+            if (wait_w1 && wait_w2) return 3u;
+            if (wait_w1) return 1u;
+            if (wait_w2) return 2u;
+            if (wx > 0u || de == 0u) return 4u;
+            return 5u;
+        };
+
+        while (true) {
+            if (MemOps::load32(&hdr->pool_shutdown.value) == 2u) break;
+            if (!have_prefetched) {
+                if (!try_pop_spsc(cur_task, cur_seq)) {
+                    executor.flush_pending();
+                    if constexpr (GmmExecutorTraceHook<TileExecutor>::kEnabled) {
+                        if (seen_first_tile && idle_t0 == 0u) {
+                            idle_t0 = GmmExecutorTraceHook<TileExecutor>::now(executor);
+                            idle_cause = classify_idle_cause_spsc(idle_backlog);
+                        }
+                    }
+                    const uint32_t shut = MemOps::load32(&hdr->pool_shutdown.value);
+                    if (shut != 0u) {
+                        if (shut == 2u || !try_pop_spsc(cur_task, cur_seq)) break;
+                        have_prefetched = true;
+                    } else {
+                        MemOps::backoff(known_push == 0u ? 4u : 32u);
+                        continue;
+                    }
+                } else {
+                    have_prefetched = true;
+                }
+            }
+            if constexpr (GmmExecutorTraceHook<TileExecutor>::kEnabled) {
+                if (idle_t0 != 0u) {
+                    const uint64_t idle_t1 = GmmExecutorTraceHook<TileExecutor>::now(executor);
+                    if (idle_t1 >= idle_t0 + 500u) {
+                        GmmExecutorTraceHook<TileExecutor>::record(
+                            executor, idle_t0, idle_t1, 12u, idle_cause, idle_backlog, cur_task.expert);
+                    }
+                    idle_t0 = 0u;
+                }
+                seen_first_tile = true;
+            }
+
+            const GmmTask task = cur_task;
+            const uint32_t seq = cur_seq;
+            have_prefetched = false;
+
+            GmmDoneRecord rec{};
+            rec.slot = task.slot;
+            rec.gen = task.gen;
+            rec.layer = task.layer;
+            rec.n_tile = task.n_tile;
+            rec.err_code = static_cast<uint32_t>(ErrorCode::kOk);
+
+            const bool check_stop = ((tiles_executed & 3u) == 0u);
+            ++tiles_executed;
+            const bool stopped = check_stop && (MemOps::load32(local_stop_sig) == cfg.epoch);
+            if (!stopped) {
+                GmmExecutorPrefetch<TileExecutor>::execute(
+                    executor, cfg, task, rec,
+                    [&]() __aicore__ -> bool {
+                        return MemOps::load32(&hdr->pool_shutdown.value) == 2u ||
+                               MemOps::load32(local_stop_sig) == cfg.epoch;
+                    },
+                    [&]() __aicore__ {
+                        have_prefetched = try_pop_spsc(cur_task, cur_seq);
+                    });
+            } else {
+                executor.flush_pending();
+            }
+
+            if (!stopped && !have_prefetched && rec.err_code == static_cast<uint32_t>(ErrorCode::kOk)) {
+                have_prefetched = try_pop_spsc(cur_task, cur_seq);
+            }
+            complete_spsc_tile(rec, seq, have_prefetched);
+        }
+
+        executor.flush_pending();
+        if (MemOps::load32(&hdr->pool_shutdown.value) == 2u) {
+            MemOps::barrier_ddr();
+            MemOps::fetch_add32(&hdr->aborted_workers.value, 1u);
+        }
+        return;
+    }
+
     uint32_t last_meta_seq = 0xffffffffu;
     GmmBlockJobMeta last_meta{};
 
@@ -1773,11 +2241,13 @@ __aicore__ inline void run_gmm_worker(
             return last_meta;
         };
 
-        auto try_job_dom = [&](uint32_t seq, uint32_t d) __aicore__ -> bool {
+        auto try_job_dom = [&](uint32_t seq, uint32_t d, bool is_steal) __aicore__ -> bool {
             const uint32_t idx = seq & kGmmJobRingMask;
             auto* job = &hdr->jobs[idx];
             __gm__ uint32_t* claim_ptr = (d == 0u) ? &job->claim_dom0.value : &job->claim_dom1.value;
             if (MemOps::load32(claim_ptr) >= kGmmClaimDoneSentinel) return false;
+            const uint32_t steal_flag =
+                is_steal ? static_cast<uint32_t>(GmmTaskFlags::kIsCrossDomainSteal) : 0u;
             if (is_w0_multi) {
                 const GmmBlockJobMeta& m = load_cached_meta(seq, job);
                 if (m.allow_w0 == 0u) return false;
@@ -1794,7 +2264,7 @@ __aicore__ inline void run_gmm_worker(
                 out_task.first = m.first;
                 out_task.valid = m.valid;
                 out_task.n_tile = dom_base + (raw - (kGmmClaimDoneSentinel - dom_cnt));
-                out_task.flags = m.flags;
+                out_task.flags = m.flags | steal_flag;
                 out_job_idx = idx;
                 return true;
             }
@@ -1813,7 +2283,7 @@ __aicore__ inline void run_gmm_worker(
                 out_task.first = m.first;
                 out_task.valid = m.valid;
                 out_task.n_tile = dom_base + (raw - (kGmmClaimDoneSentinel - dom_cnt));
-                out_task.flags = m.flags;
+                out_task.flags = m.flags | steal_flag;
                 out_job_idx = idx;
                 return true;
             }
@@ -1827,7 +2297,7 @@ __aicore__ inline void run_gmm_worker(
                 const uint32_t stagger = (avail_home >= 2u) ? (worker_id & 1u) : 0u;
                 uint32_t seq = dom_scan_head + stagger;
                 for (uint32_t off = 0u; off < avail_home; ++off) {
-                    if (try_job_dom(seq, my_dom)) return true;
+                    if (try_job_dom(seq, my_dom, false)) return true;
                     if (++seq == known_tail) seq = dom_scan_head;
                 }
                 if (!is_w0_multi) {
@@ -1874,10 +2344,10 @@ __aicore__ inline void run_gmm_worker(
                         }
                         continue;
                     }
-                    if (try_job_dom(seq, other_dom)) return true;
+                    if (try_job_dom(seq, other_dom, true)) return true;
                 }
             } else {
-                if (try_job_dom(seq, other_dom)) return true;
+                if (try_job_dom(seq, other_dom, true)) return true;
             }
             if (!is_w0_multi && seq == scan_head && seq < dom_scan_head) {
                 ++scan_head;

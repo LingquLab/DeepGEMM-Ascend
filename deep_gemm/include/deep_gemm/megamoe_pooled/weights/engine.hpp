@@ -24,7 +24,53 @@
 
 #include <deep_gemm/megamoe_pooled/weights/config.hpp>
 
+#ifdef __CCE__
+#include <simt_api/asc_simt.h>
+#endif
+
 namespace deep_gemm::megamoe_pooled::weights {
+
+#ifdef __CCE__
+// 1-warp (32-lane) SIMT atomic-free arrival check across all peer W workers [1 .. pool_size-1]:
+// eliminates contended GM atomic_add32(barrier_count) stalls under heavy HBM traffic (bit 24).
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_poll_w_all_done(
+    __gm__ uint8_t* w_priv_base, uint32_t pool_size, uint32_t target_seq, __ubuf__ uint32_t* out_all_done
+) {
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    bool missing = false;
+    for (uint32_t w = 1u + lane; w < pool_size && !missing; w += 32u) {
+        auto* slot = reinterpret_cast<__gm__ uint32_t*>(
+            w_priv_base + (1ull + static_cast<uint64_t>(w)) * kSignalStrideBytes);
+        if (asc_ldcg(slot) < target_seq) missing = true;
+    }
+    const uint32_t miss_mask = asc_ballot(missing);
+    if (lane == 0u) out_all_done[0] = (miss_mask == 0u) ? 1u : 0u;
+}
+#endif
+
+template <typename MemOps>
+__aicore__ inline bool all_peer_workers_arrived(
+    const WeightsPlan& plan, uint32_t pool_size, uint32_t target_seq
+) {
+#ifdef __CCE__
+    if ASCEND_IS_AIV {
+        auto* ub_out = reinterpret_cast<__ubuf__ uint32_t*>(0u);
+        auto* priv_base = reinterpret_cast<__gm__ uint8_t*>(
+            static_cast<uintptr_t>(plan.workspace_base + plan.w_private.offset));
+        asc_vf_call<vf_poll_w_all_done>(cce::dim3(32u), priv_base, pool_size, target_seq, ub_out);
+        asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID7);
+        asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID7);
+        asc_sync_data_barrier(DSB_UB);
+        __asm__ __volatile__("" ::: "memory");
+        return ub_out[0] != 0u;
+    }
+#endif
+    for (uint32_t w = 1u; w < pool_size; ++w) {
+        auto* slot = worker_done_slot_ptr(plan.workspace_base, plan.w_private, w);
+        if (MemOps::load32(&slot->done_step) < target_seq) return false;
+    }
+    return true;
+}
 
 template <typename MemOps>
 __aicore__ inline bool plan_any_stop(const WeightsPlan& plan) {
@@ -537,12 +583,17 @@ __aicore__ inline void run_weights_worker(
                 total_k32_strips += strips;
                 total_expanded_bytes += strips * static_cast<uint64_t>(kBlockN) * kMxGroupSize;
 
-                // Single-word atomic arrival barrier across all pool_size - 1 peer workers.
+                // Arrival barrier across all pool_size - 1 peer workers:
+                //   - default          : single-word GM atomic_add32(barrier_count)
+                //   - bit 24 (16777216): atomic-free per-worker store32(done_step) + 1-warp SIMT poll
                 if (pool_size > 1u) {
+                    const bool simt_barrier = (plan.reserved & 16777216u) != 0u;
                     const uint64_t t_bar0 = (my_wt != nullptr) ? MemOps::now_cycle() : 0u;
                     const uint32_t target = expand_seq * (pool_size - 1u);
                     uint32_t spin = 0u;
-                    while (MemOps::load32(barrier_count) != target) {
+                    while (simt_barrier
+                               ? !all_peer_workers_arrived<MemOps>(plan, pool_size, expand_seq)
+                               : (MemOps::load32(barrier_count) != target)) {
                         if (MemOps::load32(local_stop_sig) == plan.epoch) {
                             failed = true;
                             break;
@@ -555,8 +606,9 @@ __aicore__ inline void run_weights_worker(
                             if (timed_out()) {
                                 publish_weights_error<MemOps>(
                                     plan, ErrorCode::kWaitTimeout, ObjectKind::kWeightSlot,
-                                    best_layer * L + best_slot, target,
-                                    MemOps::load32(barrier_count)
+                                    best_layer * L + best_slot,
+                                    simt_barrier ? expand_seq : target,
+                                    simt_barrier ? 0u : MemOps::load32(barrier_count)
                                 );
                                 failed = true;
                                 break;
@@ -659,7 +711,9 @@ __aicore__ inline void run_weights_worker(
     }
 
     // Non-coordinator worker (local_id in [1, pool_size))
+    const bool simt_barrier = (plan.reserved & 16777216u) != 0u;
     uint32_t last_step = 0u;
+    uint32_t expand_seq = 0u;
     uint32_t idle_spin = 0u;
     uint64_t wait_cmd_t0 = 0u;
     while (!failed) {
@@ -729,7 +783,13 @@ __aicore__ inline void run_weights_worker(
         total_k32_strips += strips;
         total_expanded_bytes += strips * static_cast<uint64_t>(kBlockN) * kMxGroupSize;
 
-        MemOps::atomic_add32(barrier_count, 1u);
+        ++expand_seq;
+        if (simt_barrier) {
+            MemOps::barrier_ddr();
+            MemOps::store32(&my_done->done_step, expand_seq);
+        } else {
+            MemOps::atomic_add32(barrier_count, 1u);
+        }
         if (cmd == kCmdExpandAndFinish) break;
     }
 

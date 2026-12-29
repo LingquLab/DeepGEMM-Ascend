@@ -235,17 +235,33 @@ public:
         asc_store_dev(pending_fix_.sig_ptr, pending_fix_.value);
         if (pending_fix_.done_sig != nullptr) {
             asc_sync_data_barrier(DSB_DDR);
-            static_cast<void>(DeviceMemOps::atomic_add32(pending_fix_.done_sig, 1u));
+            if (pending_fix_.done_val != 0u) {
+                // Atomic-free SPSC retirement store (bit 25): plain monotonic done_seq store.
+                asc_store_dev(pending_fix_.done_sig, pending_fix_.done_val);
+            } else {
+                static_cast<void>(DeviceMemOps::atomic_add32(pending_fix_.done_sig, 1u));
+            }
         }
         const uint64_t t1 = trace_.now();
         trace_.record(t0, t1, GmmTraceKind::kFixSync, 0u, 0u, pending_fix_.value);
         pending_fix_.active = false;
         pending_fix_.done_sig = nullptr;
+        pending_fix_.done_val = 0u;
     }
 
     __aicore__ inline bool try_attach_deferred_done_atomic(__gm__ uint32_t* done_tiles_ptr) {
         if (!pending_fix_.active) return false;
         pending_fix_.done_sig = done_tiles_ptr;
+        pending_fix_.done_val = 0u;
+        return true;
+    }
+
+    __aicore__ inline bool try_attach_deferred_done_store(
+        __gm__ uint32_t* done_seq_ptr, uint32_t done_seq_val
+    ) {
+        if (!pending_fix_.active || done_seq_val == 0u) return false;
+        pending_fix_.done_sig = done_seq_ptr;
+        pending_fix_.done_val = done_seq_val;
         return true;
     }
 
@@ -394,10 +410,22 @@ public:
         const bool is_last_reader =
             (!is_shared) &&
             ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader)) != 0u);
-        const asc_load_l2_cache_mode w_l2_hint =
-            (cfg.gmm_dynamic_l2_evict != 0u && is_last_reader)
+        const bool is_cross_steal =
+            ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kIsCrossDomainSteal)) != 0u);
+        const bool safe_w_drop =
+            (!is_shared) &&
+            ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kSafeWeightDrop)) != 0u);
+        // W1Pool/W2Pool L2 hint:
+        //   - safe_w_drop (bit 26): all prior blocks of (expert, layer) retired -> NOTALLOC_DROP
+        //     discards dirty ephemeral weight lines on read without HBM writeback.
+        //   - is_cross_steal or last reader: NORMAL_FIRST_VICTIM (never evicts thief's resident half-L2).
+        //   - persistent wsf_l1/wsf_l2 never uses NOTALLOC_DROP.
+        const asc_load_l2_cache_mode wsf_l2_hint =
+            (is_cross_steal || (cfg.gmm_dynamic_l2_evict != 0u && is_last_reader))
                 ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
                 : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+        const asc_load_l2_cache_mode w_l2_hint =
+            safe_w_drop ? asc_load_l2_cache_mode::NOTALLOC_DROP : wsf_l2_hint;
         const asc_load_l2_cache_mode x_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
         const asc_store_l2_cache_mode out_l2_hint =
             (cfg.gmm_dynamic_l2_evict != 0u && is_linear1)
@@ -443,7 +471,7 @@ public:
                     gm_ptr<int16_t, Major::MN>(
                         kBlockN,
                         reinterpret_cast<uintptr_t>(wsf_slice_base + static_cast<uint64_t>(sf_pair_idx) * kBlockN)),
-                    kBlockN, num_chunk_pairs, w_l2_hint);
+                    kBlockN, num_chunk_pairs, wsf_l2_hint);
             }
 
             // 2. For GMM2, wait on ActReady[s, k_block] == task.gen before reading X2/SF2
@@ -662,6 +690,11 @@ struct GmmExecutorDeferredDone<AicTileExecutor<kEnableTrace>, void> {
         AicTileExecutor<kEnableTrace>& exec, __gm__ uint32_t* done_tiles_ptr
     ) {
         return exec.try_attach_deferred_done_atomic(done_tiles_ptr);
+    }
+    __aicore__ static inline bool try_attach_store(
+        AicTileExecutor<kEnableTrace>& exec, __gm__ uint32_t* done_seq_ptr, uint32_t done_seq_val
+    ) {
+        return exec.try_attach_deferred_done_store(done_seq_ptr, done_seq_val);
     }
 };
 

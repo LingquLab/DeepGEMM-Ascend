@@ -316,6 +316,15 @@ __simd_vf__ inline void vf_fill_sentinel(__ubuf__ uint32_t* dst) {
         asc_storealign_postupdate(ptr, value, sizeof(vector_uint32_t) / sizeof(uint32_t), mask);
 }
 
+__simd_vf__ inline void vf_fill_zero(__ubuf__ uint32_t* dst, uint32_t num_bytes) {
+    const auto mask = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t value;
+    asc_duplicate_scalar(value, uint32_t{0});
+    auto ptr = dst;
+    for (uint32_t offset = 0u; offset < num_bytes; offset += sizeof(vector_uint32_t))
+        asc_storealign_postupdate(ptr, value, sizeof(vector_uint32_t) / sizeof(uint32_t), mask);
+}
+
 // Compute max_u16 across num_channels BF16 elements (0xFFFF iff any element is still a sentinel).
 __simd_vf__ inline void vf_check_sentinel(__ubuf__ bfloat16_t* row, uint32_t num_channels,
                                           __ubuf__ uint16_t* status, uint32_t status_idx) {

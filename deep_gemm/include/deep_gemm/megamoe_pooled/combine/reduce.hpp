@@ -46,9 +46,11 @@ struct Reducer {
     __gm__ Timeline* timeline = nullptr;
 #endif
     bool prefetched[2]{}, input_used[2]{}, output_used[2]{}, sentinel_v_pending[2]{}, weight_loaded = false;
+    bool shared_atomic_y = false, atomic_bf16_active = false;
 
-    __aicore__ explicit Reducer(const RunConfig& r)
-        : run(r), ub(ub_plan(r.shape, std::is_same_v<Out, float>, RMS)) {}
+    __aicore__ explicit Reducer(const RunConfig& r, bool atomic_shared_y = false)
+        : run(r), ub(ub_plan(r.shape, std::is_same_v<Out, float>, RMS)),
+          shared_atomic_y(atomic_shared_y) {}
 
     __aicore__ void load_input(uint32_t stage, uint32_t t, const uint32_t* ids,
                                uint32_t count, uint32_t base, uint32_t q) {
@@ -67,7 +69,7 @@ struct Reducer {
             copy_gm_to_ub(input + uint64_t{k} * q, return_base + uint64_t{ids[k]} * row_stride_elems,
                           1, q, stride_bytes, asc_load_l2_cache_mode::NOTALLOC_DROP);
         }
-        if (run.shape.num_shared_experts) {
+        if (run.shape.num_shared_experts && !shared_atomic_y) {
             auto* source = reinterpret_cast<__gm__ bfloat16_t*>(
                 run.workspace_base + run.regions.shared_out.offset +
                 shared_out_bank_offset(run.shape, run.epoch)) +
@@ -93,7 +95,7 @@ struct Reducer {
             const uint32_t row_bytes = run.shape.hidden * 2u;
             const uint32_t tail_word_off = row_bytes - 4u;
             const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
-            if (run.shape.num_shared_experts) {
+            if (run.shape.num_shared_experts && !shared_atomic_y) {
                 if (probed == 0u) {
                     const uint64_t sh_base = run.workspace_base + run.regions.shared_out.offset +
                         shared_out_bank_offset(run.shape, run.epoch) + tail_word_off;
@@ -156,7 +158,7 @@ struct Reducer {
             if (timeline && !task_index)
                 DeviceMemOps::store64(&timeline->reduce_emit, DeviceMemOps::now_cycle());
 #endif
-            if (run.shape.num_shared_experts) {
+            if (run.shape.num_shared_experts && !shared_atomic_y) {
                 mega_moe::vf_combine_reduce_sentinel_512b_tail<true>(
                     input, output, count, run.shape.hidden, status_buf, out);
             } else {
@@ -188,9 +190,21 @@ struct Reducer {
             sentinel_v_pending[out] = false;
             if (sentinel_max == kCombineSentinelBF16) return false;
             auto* output = reinterpret_cast<__ubuf__ Out*>(static_cast<uintptr_t>(ub.output[out]));
-            copy_ub_to_gm(reinterpret_cast<__gm__ Out*>(run.output_y) + uint64_t{t} * run.shape.hidden,
-                output, 1, run.shape.hidden, uint64_t{run.shape.hidden} * sizeof(Out),
-                asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+            if (shared_atomic_y) {
+                if (!atomic_bf16_active) {
+                    asc_sync_pipe(PIPE_MTE3);
+                    asc_set_atomic_add_bfloat();
+                    fence<PIPE_S, PIPE_MTE3>(4u);
+                    atomic_bf16_active = true;
+                }
+                copy_ub_to_gm(reinterpret_cast<__gm__ Out*>(run.output_y) + uint64_t{t} * run.shape.hidden,
+                    output, 1, run.shape.hidden, uint64_t{run.shape.hidden} * sizeof(Out),
+                    asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
+            } else {
+                copy_ub_to_gm(reinterpret_cast<__gm__ Out*>(run.output_y) + uint64_t{t} * run.shape.hidden,
+                    output, 1, run.shape.hidden, uint64_t{run.shape.hidden} * sizeof(Out),
+                    asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+            }
             deep_gemm::notify<PIPE_MTE3, PIPE_V>(PipeEvent<PIPE_MTE3, PIPE_V>{out + 2u});
             output_used[out] = true;
             ++task_index;
@@ -238,7 +252,28 @@ struct Reducer {
                     rem -= n;
                 }
             }
-            if (run.shape.num_shared_experts && run.regions.shared_out.bytes > 0u) {
+            if (shared_atomic_y) {
+                // Stage 18: Skip clearing shared_out inactive bank (unused) and zero
+                // this worker's output_y slice instead so both Shared (Send) and
+                // Routed6 (Reduce) can MTE3 atomic-add BF16 directly into output_y.
+                const uint32_t total_toks = run.shape.num_tokens;
+                const uint32_t tok_per = (total_toks + num_reducers - 1u) / num_reducers;
+                const uint32_t tok_begin = reduce_id * tok_per;
+                const uint32_t tok_end = (tok_begin + tok_per < total_toks) ? (tok_begin + tok_per) : total_toks;
+                if (tok_begin < tok_end) {
+                    fence<PIPE_MTE3, PIPE_V>(4u);
+                    const uint32_t row_bytes = run.shape.hidden * sizeof(Out);
+                    mega_moe::vf_fill_zero(tmpl_u32, row_bytes);
+                    fence<PIPE_V, PIPE_MTE3>(4u);
+                    auto* zero_row = reinterpret_cast<__ubuf__ Out*>(static_cast<uintptr_t>(ub.input[0]));
+                    auto* y_base = reinterpret_cast<__gm__ Out*>(run.output_y);
+                    for (uint32_t t = tok_begin; t < tok_end; ++t) {
+                        copy_ub_to_gm(y_base + uint64_t{t} * run.shape.hidden, zero_row,
+                                      1, run.shape.hidden, row_bytes,
+                                      asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                    }
+                }
+            } else if (run.shape.num_shared_experts && run.regions.shared_out.bytes > 0u) {
                 const uint32_t total_sh_rows = run.shape.num_max_tokens_per_rank;
                 const uint32_t sh_per = (total_sh_rows + num_reducers - 1u) / num_reducers;
                 const uint32_t sh_begin = reduce_id * sh_per;
@@ -344,6 +379,11 @@ struct Reducer {
         }
         fence<PIPE_MTE2, PIPE_S>(4u);
         fence<PIPE_MTE3, PIPE_S>(4u);
+        if (atomic_bf16_active) {
+            asc_set_atomic_none();
+            fence<PIPE_S, PIPE_MTE3>(4u);
+            atomic_bf16_active = false;
+        }
         slice_index = 0u;
         sentinel_out_index = 0u;
     }

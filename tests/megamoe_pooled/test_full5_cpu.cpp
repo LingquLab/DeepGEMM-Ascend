@@ -559,6 +559,7 @@ struct Full5CombineIO {
     uint32_t sentinel_expect_cached(uint32_t i) { return expect(meta_begin + i); }
     uint32_t sentinel_mapping_cached(uint32_t i, uint32_t pos) { return mapping(meta_begin + i, pos); }
     bool probe_sentinel_mask(uint64_t, uint64_t&) const { return false; }
+    bool uses_shared_atomic_y() const { return false; }
     void finish_token_meta() { HostAtomicMemOps::barrier_ddr(); }
 
     Full5CombineIO(std::vector<std::unique_ptr<Full5Rank>>& cl, Full5Rank& r, uint32_t lid, uint32_t psz)

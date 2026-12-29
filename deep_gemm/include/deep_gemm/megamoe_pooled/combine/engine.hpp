@@ -1354,13 +1354,10 @@ struct Engine {
                         !claim_sentinel_dynamic_chunk(false, kSentinelDynMinTailChunk))
                         return false;
                 } else {
-                    const uint32_t reset_workers =
-                        (is_fused_dc32(run) && workers > kFusedDispatchCombinePoolSize)
-                            ? (kFusedDispatchCombinePoolSize - g.send)
-                            : g.reduce;
+                    const uint32_t reset_workers = sentinel_reset_workers(run, workers);
                     io.reset_inactive_bank(id - g.send, reset_workers);
-                    // Claim initial 16-token chunk [0..255) right at W_end so native
-                    // R0..R15 monitor earliest-arriving tokens with anchor probing.
+                    // Claim initial 16-token chunk [0..255) right at W_end so all
+                    // native R0..R15 monitor earliest-arriving tokens with anchor probing.
                     if (!sentinel_dyn_exhausted &&
                         !claim_sentinel_dynamic_chunk(false, kSentinelDynEarlyChunkTokens))
                         return false;
@@ -1525,6 +1522,11 @@ struct Engine {
             }
         }
 
+        if (io.uses_shared_atomic_y() &&
+            io.private_load_relaxed(p.output_y_zero_done) < sentinel_reset_workers(run, workers)) {
+            io.sentinel_backoff();
+            return;
+        }
         if (sentinel_dynamic) {
             if (io.local_stopped(true)) return;
             const bool is_sender = (id > 0u && id < g.send);
@@ -1578,7 +1580,8 @@ struct Engine {
                     const bool g_ended = (io.load_relaxed(run.regions.g_end) == run.epoch);
                     uint64_t probe_mask = sentinel_pending_mask;
                     if (!sentinel_ever_hit && !g_ended) {
-                        const uint32_t anchor_limit = run.shape.num_shared_experts ? 1u : 4u;
+                        const uint32_t anchor_limit =
+                            (run.shape.num_shared_experts && !io.uses_shared_atomic_y()) ? 1u : 4u;
                         uint64_t rem_bits = sentinel_pending_mask;
                         probe_mask = 0u;
                         for (uint32_t a = 0u; a < anchor_limit && rem_bits != 0ull; ++a) {

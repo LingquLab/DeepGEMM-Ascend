@@ -58,7 +58,13 @@ struct HostMteOps {
         // Delay even the Z read until completion: no early Free can be hidden
         // by a snapshot taken at submission time.
         std::memcpy(b.data.data(), reinterpret_cast<const void*>(b.source), b.bytes);
-        std::memcpy(reinterpret_cast<void*>(b.destination), b.data.data(), b.bytes);
+        if ((b.destination & 1ull) != 0u) {
+            auto* dst = reinterpret_cast<uint16_t*>(b.destination & ~1ull);
+            const auto* src = reinterpret_cast<const uint16_t*>(b.data.data());
+            for (uint32_t i = 0u; i < b.bytes / 2u; ++i) dst[i] = narrow(widen(dst[i]) + widen(src[i]));
+        } else {
+            std::memcpy(reinterpret_cast<void*>(b.destination), b.data.data(), b.bytes);
+        }
         b.source = b.destination = 0;
         b.bytes = 0; b.pending = b.signaled = false;
     }
@@ -254,7 +260,9 @@ struct IO {
     bool uses_aggregated_ready() const { return aggregate_ready; }
     bool uses_aggregated_stop() const { return aggregate_stop; }
     bool enable_sentinel = false;
+    bool enable_shared_atomic_y = false;
     uint32_t sentinel_coarse_probes = 0, sentinel_tries = 0, sentinel_stage_idx = 0, sentinel_misses = 0, sentinel_resets = 0, sentinel_pre_arrival_backoffs = 0;
+    uint32_t shared_atomic_sends = 0, shared_atomic_reduces = 0;
     struct PendingSentinel {
         uint32_t token = kNone;
         uint32_t count = 0;
@@ -270,6 +278,10 @@ struct IO {
             run.shape.num_ranks > 1u && run.shape.num_topk <= 6u &&
             !run.output_is_fp32 && !run.enable_rms_norm &&
             c::ub_plan(run.shape, false, false).q == run.shape.hidden;
+    }
+    bool uses_shared_atomic_y() const {
+        return DEEP_GEMM_COMBINE_SHARED_ATOMIC_Y && enable_shared_atomic_y &&
+            uses_sentinel_reduce() && run.shape.num_shared_experts == 1u;
     }
     bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count, uint8_t& probed);
     uint32_t reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t count);
@@ -646,12 +658,25 @@ bool IO::send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t&
     const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
     const uint64_t bank_off = shared ? shared_out_bank_offset(dst.shape, run.epoch)
                                      : return_bank_offset(dst.shape, run.epoch);
-    auto* target = region_ptr<uint8_t>(dst.workspace_base, shared ? dst.regions.shared_out : dst.regions.return_buf,
-        bank_off + uint64_t{shared ? row.token : row.return_id} * row_stride);
+    const bool atomic_shared = shared && uses_shared_atomic_y();
+    auto* target = atomic_shared
+        ? reinterpret_cast<uint8_t*>(run.output_y + uint64_t{row.token} * (run.shape.hidden * 2u))
+        : region_ptr<uint8_t>(dst.workspace_base, shared ? dst.regions.shared_out : dst.regions.return_buf,
+            bank_off + uint64_t{shared ? row.token : row.return_id} * row_stride);
     const bool mapped_mte = world.peer_mte && row.src_rank == (run.shape.rank + 1u) % run.shape.num_ranks;
     if (row.src_rank == run.shape.rank || mapped_mte) {
+        if (atomic_shared) {
+            const uint32_t n = c::effective_pool_size(run);
+            const auto pl = c::private_layout(run.shape.num_block_slots, n, run.shape.num_ranks, run.flags);
+            if (private_load_relaxed(pl.output_y_zero_done) < c::sentinel_reset_workers(run, n)) {
+                --send_attempts;
+                return false;
+            }
+            ++shared_atomic_sends;
+        }
+        const uintptr_t dst_addr = reinterpret_cast<uintptr_t>(target) | (atomic_shared ? 1ull : 0ull);
         if (run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)] > 1u)
-            mte.submit(reinterpret_cast<uintptr_t>(source), reinterpret_cast<uintptr_t>(target), run.shape.hidden * 2u);
+            mte.submit(reinterpret_cast<uintptr_t>(source), dst_addr, run.shape.hidden * 2u);
         else std::memcpy(target, source, run.shape.hidden * 2u);
         goal = 0;
     }
@@ -720,10 +745,20 @@ bool IO::send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
                 return false;
             }
             const auto* source = region_ptr<uint8_t>(run.workspace_base, run.regions.z, z_off);
-            auto* target = region_ptr<uint8_t>(dst.workspace_base, dst_region, off);
+            const bool atomic_shared = shared && uses_shared_atomic_y();
+            auto* target = atomic_shared
+                ? reinterpret_cast<uint8_t*>(run.output_y + uint64_t{row.token} * row_bytes)
+                : region_ptr<uint8_t>(dst.workspace_base, dst_region, off);
             const bool mapped_mte = world.peer_mte && row.src_rank == (shape.rank + 1u) % shape.num_ranks;
             if (shared || row.src_rank == shape.rank || mapped_mte) {
-                mte_items.push_back({reinterpret_cast<uintptr_t>(source), reinterpret_cast<uintptr_t>(target)});
+                if (atomic_shared) {
+                    const uint32_t n = c::effective_pool_size(run);
+                    const auto pl = c::private_layout(shape.num_block_slots, n, shape.num_ranks, run.flags);
+                    REQUIRE(private_load_relaxed(pl.output_y_zero_done) >= c::sentinel_reset_workers(run, n));
+                    ++shared_atomic_sends;
+                }
+                mte_items.push_back({reinterpret_cast<uintptr_t>(source),
+                    reinterpret_cast<uintptr_t>(target) | (atomic_shared ? 1ull : 0ull)});
             } else {
                 urma_items.push_back({source, target, row.src_rank});
             }
@@ -785,7 +820,7 @@ bool IO::probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count, uin
     const uint64_t row_bytes = uint64_t{run.shape.hidden} * 2u;
     const uint64_t tail_off = row_bytes - 2u;
     const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
-    if (run.shape.num_shared_experts) {
+    if (run.shape.num_shared_experts && !uses_shared_atomic_y()) {
         if (probed == 0u) {
             const uint64_t sh_base = run.workspace_base + run.regions.shared_out.offset +
                 shared_out_bank_offset(run.shape, run.epoch) + tail_off;
@@ -839,7 +874,7 @@ uint32_t IO::reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t co
             }
         }
     }
-    if (run.shape.num_shared_experts && hit) {
+    if (run.shape.num_shared_experts && !uses_shared_atomic_y() && hit) {
         const auto* sh_ptr = reinterpret_cast<const uint16_t*>(
             run.workspace_base + run.regions.shared_out.offset +
             shared_out_bank_offset(run.shape, run.epoch) + uint64_t{t} * row_stride);
@@ -867,6 +902,26 @@ bool IO::reduce_sentinel_commit(uint32_t t, uint32_t out) {
         ++sentinel_misses;
         return false;
     }
+    if (uses_shared_atomic_y()) {
+        const uint32_t n = c::effective_pool_size(run);
+        const auto pl = c::private_layout(run.shape.num_block_slots, n, run.shape.num_ranks, run.flags);
+        REQUIRE(private_load_relaxed(pl.output_y_zero_done) >= c::sentinel_reset_workers(run, n));
+        const auto* ret_bank = reinterpret_cast<const uint16_t*>(
+            run.workspace_base + run.regions.return_buf.offset + return_bank_offset(run.shape, run.epoch));
+        const uint64_t row_stride = return_row_stride_elems(run.shape.hidden);
+        auto* out_y = reinterpret_cast<uint16_t*>(run.output_y) + uint64_t{t} * run.shape.hidden;
+        for (uint32_t h = 0u; h < run.shape.hidden; ++h) {
+            float val = 0.0f;
+            for (uint32_t k = 0u; k < slot.count; ++k) {
+                val += widen(ret_bank[uint64_t{slot.ids[k]} * row_stride + h]);
+            }
+            const uint16_t routed_bf16 = narrow(val);
+            out_y[h] = narrow(widen(out_y[h]) + widen(routed_bf16));
+        }
+        ++outputs;
+        ++shared_atomic_reduces;
+        return true;
+    }
     // Temporarily suppress the prefetch assertion inside reduce() since we verified it in launch().
     const uint32_t saved_prefetches = prefetches;
     prefetches = 0u;
@@ -892,7 +947,20 @@ void IO::reset_inactive_bank(uint32_t reduce_id, uint32_t num_reducers) {
             std::memset(reinterpret_cast<void*>(ret_base + r * row_stride + c * kChunkBytes + kTailOffset), 0xff, 32u);
         }
     }
-    if (run.shape.num_shared_experts && run.regions.shared_out.bytes > 0u) {
+    if (uses_shared_atomic_y()) {
+        const uint32_t total_toks = run.shape.num_tokens;
+        const uint32_t tok_per = (total_toks + num_reducers - 1u) / num_reducers;
+        const uint32_t tok_begin = reduce_id * tok_per;
+        const uint32_t tok_end = std::min(tok_begin + tok_per, total_toks);
+        if (tok_begin < tok_end) {
+            auto* out_y = reinterpret_cast<uint16_t*>(run.output_y);
+            std::memset(out_y + uint64_t{tok_begin} * run.shape.hidden, 0,
+                        uint64_t{tok_end - tok_begin} * run.shape.hidden * sizeof(uint16_t));
+        }
+        const uint32_t n = c::effective_pool_size(run);
+        const auto pl = c::private_layout(run.shape.num_block_slots, n, run.shape.num_ranks, run.flags);
+        private_atomic_add(pl.output_y_zero_done, 1u);
+    } else if (run.shape.num_shared_experts && run.regions.shared_out.bytes > 0u) {
         const uint64_t total_sh_rows = run.shape.num_max_tokens_per_rank;
         const uint64_t sh_per = (total_sh_rows + num_reducers - 1u) / num_reducers;
         const uint64_t sh_begin = uint64_t{reduce_id} * sh_per;
@@ -3075,9 +3143,148 @@ static void test_stage16d_fullmesh7x1() {
     REQUIRE(min_sent >= 372u && max_sent <= 396u);
 }
 
+static void test_stage18_dual_path_atomic_y() {
+    // 1. Eligibility guard: enabled strictly for F == 1 (num_shared_experts == 1u);
+    //    F == 0 and F == 2 must return false (prevents 3-operand non-associativity).
+    auto make_cfg = [](uint32_t shared) {
+        RunConfig r{};
+        r.shape = ShapeConfig{64u, 0u, 384u, shared, 1024u, 1024u, 6u, 5120u, 2304u, 76u, 0u};
+        r.flags = kFlagFusedDispatchCombine32 | kFlagCombineFullmesh7x1;
+        return r;
+    };
+    REQUIRE(!c::shared_atomic_y_eligible(make_cfg(0u), 48u));
+    REQUIRE(c::shared_atomic_y_eligible(make_cfg(1u), 48u));
+    REQUIRE(!c::shared_atomic_y_eligible(make_cfg(2u), 48u));
+    REQUIRE(c::sentinel_reset_workers(make_cfg(1u), 48u) == 16u);
+    REQUIRE(c::sentinel_reset_workers(make_cfg(1u), 32u) == 16u);
+
+    // 2. End-to-end 2-rank 32-worker (8S+24R) dual-path BF16 atomic-add test under
+    //    BOTH arrival orders (order 0 = Shared arrives BEFORE Routed6; order 1 =
+    //    Routed6 arrives BEFORE Shared), with 0xCC guard bytes in output_y and a
+    //    0-routed token (token 0). Proves 100% bit-exact commutativity!
+    const uint32_t R = 2u, T = 64u, P = 6u, H = 1024u, workers = 32u;
+    std::vector<uint16_t> out_order[2];
+    for (uint32_t order = 0u; order < 2u; ++order) {
+        World world(R, T, P, /*shared=*/1u, /*slots=*/16u, workers, false, false, H);
+        // Only rank 0 has T tokens (rank 1 has 0 tokens in World).
+        auto& r0 = *world.ranks[0];
+        auto& r1 = *world.ranks[1];
+        for (auto& rp : world.ranks) {
+            for (auto& a : rp->adapters) {
+                a->enable_sentinel = true;
+                a->enable_shared_atomic_y = true;
+            }
+            // Poison output_y with 0xCC guard bytes to prove kernel wipes them to 0.
+            std::memset(reinterpret_cast<void*>(rp->run.output_y), 0xcc,
+                        uint64_t{rp->run.shape.num_tokens} * H * sizeof(uint16_t));
+            *signal_ptr(rp->run.workspace_base, rp->run.regions.w_end, 0u) = rp->run.epoch;
+            *signal_ptr(rp->run.workspace_base, rp->run.regions.route_ready, 0u) = rp->run.epoch;
+            // Clear active return_buf bank to 0xFFFF sentinel.
+            const uint64_t stride = return_row_stride_bytes(H);
+            auto* ret = reinterpret_cast<uint16_t*>(
+                rp->run.workspace_base + rp->run.regions.return_buf.offset +
+                return_bank_offset(rp->run.shape, rp->run.epoch));
+            std::fill(ret, ret + (uint64_t{P} * rp->run.shape.num_max_tokens_per_rank * stride) / 2u,
+                      kCombineSentinelBF16);
+        }
+        // Setup rank 0's expect_mask/return_map and 1 shared block in Z[slot 0].
+        r0.blocks.clear(); r0.shared.clear(); r0.published = 0u;
+        r1.blocks.clear(); r1.shared.clear(); r1.published = 0u;
+        const uint64_t stride_elems = return_row_stride_elems(H);
+        auto* mask_ptr = region_ptr<uint32_t>(r0.run.workspace_base, r0.run.regions.expect_mask);
+        auto* map_ptr = region_ptr<uint32_t>(r0.run.workspace_base, r0.run.regions.return_map);
+        auto* ret = reinterpret_cast<uint16_t*>(
+            r0.run.workspace_base + r0.run.regions.return_buf.offset +
+            return_bank_offset(r0.run.shape, r0.run.epoch));
+        std::vector<RowDesc> sh_rows;
+        std::vector<uint16_t> expected(T * H, 0u);
+        auto val_for = [](uint32_t seed, uint32_t h) {
+            return narrow(0.013f * float(((seed * 19u + h * 11u) % 97u) - 48));
+        };
+        for (uint32_t t = 0u; t < T; ++t) {
+            mask_ptr[t] = (t == 0u) ? 0u : ((1u << P) - 1u);
+            for (uint32_t k = 0u; k < P; ++k) map_ptr[t * P + k] = t * P + k;
+            sh_rows.push_back({0u, t, kNone, kNone, 1.f});
+            auto* z_row = region_ptr<uint16_t>(r0.run.workspace_base, r0.run.regions.z,
+                                               z_tile_byte_offset(0u, t, 0u, H));
+            for (uint32_t h = 0u; h < H; ++h) {
+                const uint16_t sh_v = val_for(7000u + t, h);
+                z_row[h] = sh_v;
+                float rsum = 0.0f;
+                if (t > 0u) {
+                    for (uint32_t k = 0u; k < P; ++k) rsum += widen(val_for(1000u + t * 10u + k, h));
+                }
+                expected[t * H + h] = narrow(widen(narrow(rsum)) + widen(sh_v));
+            }
+        }
+        auto publish_routed_rows = [&]() {
+            for (uint32_t t = 1u; t < T; ++t) {
+                for (uint32_t k = 0u; k < P; ++k) {
+                    auto* dst = ret + uint64_t{t * P + k} * stride_elems;
+                    for (uint32_t h = 0u; h < H; ++h) dst[h] = val_for(1000u + t * 10u + k, h);
+                }
+            }
+        };
+        auto publish_shared_block = [&]() {
+            *block_desc_ptr(r0.run.workspace_base + r0.run.regions.block_desc.offset, 0u) =
+                {r0.run.epoch, 0u, 1u, kNone, 0u, T};
+            for (uint32_t t = 0u; t < T; ++t) {
+                *row_desc_ptr(r0.run.workspace_base, r0.run.regions, 0u, t) = sh_rows[t];
+            }
+            *signal_ptr(r0.run.workspace_base, r0.run.regions.plan_ready, 0u) = 1u;
+            *signal_ptr(r0.run.workspace_base, r0.run.regions.g_done, 0u) = 1u;
+            *signal_ptr(r0.run.workspace_base, r0.run.regions.nblocks, 0u) = 1u;
+            *signal_ptr(r0.run.workspace_base, r0.run.regions.d_end, 0u) = r0.run.epoch;
+            *signal_ptr(r1.run.workspace_base, r1.run.regions.nblocks, 0u) = 0u;
+            *signal_ptr(r1.run.workspace_base, r1.run.regions.d_end, 0u) = r1.run.epoch;
+        };
+        // Step R workers once at W_end so output_y is zeroed and output_y_zero_done == 24.
+        for (auto& rp : world.ranks) {
+            for (uint32_t w = 8u; w < workers; ++w) rp->engines[w]->step();
+        }
+        if (order == 0u) {
+            // Order 0: Shared atomic-adds FIRST (while routed rows are still sentinel!), then Routed6!
+            publish_shared_block();
+            for (uint32_t s = 0u; s < 16u; ++s) {
+                for (auto& rp : world.ranks)
+                    for (uint32_t w = 0u; w < 8u; ++w) rp->engines[w]->step();
+            }
+            uint32_t sh_sends = 0u;
+            for (uint32_t w = 0u; w < 8u; ++w) sh_sends += r0.adapters[w]->shared_atomic_sends;
+            REQUIRE(sh_sends == T);
+            publish_routed_rows();
+            for (auto& rp : world.ranks)
+                *signal_ptr(rp->run.workspace_base, rp->run.regions.g_end, 0u) = rp->run.epoch;
+        } else {
+            // Order 1: Routed6 atomic-adds FIRST (while Shared block is NOT published yet!), then Shared!
+            publish_routed_rows();
+            for (auto& rp : world.ranks)
+                *signal_ptr(rp->run.workspace_base, rp->run.regions.g_end, 0u) = rp->run.epoch;
+            for (uint32_t s = 0u; s < 24u; ++s) {
+                for (auto& rp : world.ranks)
+                    for (uint32_t w = 8u; w < workers; ++w) rp->engines[w]->step();
+            }
+            uint32_t r_done = 0u;
+            for (uint32_t w = 8u; w < workers; ++w) r_done += r0.adapters[w]->shared_atomic_reduces;
+            REQUIRE(r_done == T);
+            publish_shared_block();
+        }
+        world.hold_dend = true;
+        world.hold_gend = true;
+        for (uint32_t s = 0u; s < 200u && !world.done(); ++s) world.progress();
+        REQUIRE(world.done());
+        const auto* got = reinterpret_cast<const uint16_t*>(r0.run.output_y);
+        out_order[order].assign(got, got + T * H);
+        for (uint32_t i = 0u; i < T * H; ++i) REQUIRE(got[i] == expected[i]);
+    }
+    // Bit-exact commutativity across both arrival orders!
+    REQUIRE(out_order[0] == out_order[1]);
+}
+
 int main() {
     test_partition_and_capacity(); std::puts("PASS partition and UB capacity");
     test_stage16d_fullmesh7x1(); std::puts("PASS Stage 16D FullMesh 7x1 bijection, UB plan, validation and row ownership");
+    test_stage18_dual_path_atomic_y(); std::puts("PASS Stage 18 dual-path BF16 atomic-add to output_y (commutative bit-exact)");
     test_simt_batch_send(); std::puts("PASS SIMT batch send, URMA-first overlap, backpressure and bad-route fallback");
     test_stage14_32aiv_and_aggregation(); std::puts("PASS Stage 14 32-AIV (8+24), R0 AllRankReady, S0 PeerAbort and late Reduce helpers");
     test_stage15b_sentinel_reduce(); std::puts("PASS Stage 15B dual-bank 512B-start 2B in-place sentinel streaming Reduce");

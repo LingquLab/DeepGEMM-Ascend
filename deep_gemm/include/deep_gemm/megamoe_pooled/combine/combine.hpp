@@ -27,6 +27,7 @@ struct DeviceIO {
     SegmentMte<MteRowOps> mte;
     bool async_mte;
     bool rows_mte2_pending = false;
+    bool output_y_zero_seen = false;
     uint32_t deferred_mte_count = 0u;
     __ubuf__ CachedPeer* peers = nullptr;
     uint32_t first_row = 0, row_base_offset = kRowCacheOffset, meta_map_offset = 0, sentinel_meta_map_offset = 0;
@@ -38,7 +39,7 @@ struct DeviceIO {
           p(private_layout(r.shape.num_block_slots, size, r.shape.num_ranks, r.flags)),
           stop(r), peer_channels(r, worker, p, size),
           mte_ops(r.shape.hidden, r.shape.num_ranks), mte(mte_ops),
-          async_mte(size > 1u), reducer(r) {}
+          async_mte(size > 1u), reducer(r, shared_atomic_y_eligible(r, size)) {}
 
     __aicore__ void initialize(__gm__ CachedPeer* table = nullptr) {
         if (!peer_channels.entries) return;
@@ -411,6 +412,23 @@ struct DeviceIO {
         return reinterpret_cast<__ubuf__ SimtMteJob*>(
             static_cast<uintptr_t>(mte_ops.ub.deferred_mte));
     }
+    __aicore__ bool uses_shared_atomic_y() const { return shared_atomic_y_eligible(run, workers); }
+    __aicore__ bool wait_output_y_zero_ready() {
+        if (output_y_zero_seen || !uses_shared_atomic_y()) return true;
+        const uint32_t target = sentinel_reset_workers(run, workers);
+        const uint64_t t0 = DeviceMemOps::now_cycle();
+        while (private_load_relaxed(p.output_y_zero_done) < target) {
+            if (local_stopped(true) ||
+                (workers > 1u && private_load_relaxed(p.pool_stop) == run.epoch) ||
+                DeviceMemOps::now_cycle() - t0 > kWaitCycles) {
+                return false;
+            }
+            DeviceMemOps::backoff(kSentinelQuietBackoffCycles);
+        }
+        acquire_barrier();
+        output_y_zero_seen = true;
+        return true;
+    }
     __aicore__ void drain_mte(DrainReason why) {
         wait_rows_batch();
         if (deferred_mte_count) {
@@ -420,6 +438,7 @@ struct DeviceIO {
                 const uint32_t bytes = run.shape.hidden * 2u;
                 auto* jobs = deferred_mte_jobs();
                 for (uint32_t i = 0u; i < count; ++i) {
+                    if ((jobs[i].dst & 1ull) != 0u && !wait_output_y_zero_ready()) continue;
                     mte.submit(jobs[i].src, jobs[i].dst, bytes);
                 }
             }
@@ -431,8 +450,9 @@ struct DeviceIO {
         if (has_fullmesh() && mesh.staged >= threshold) mesh.flush();
     }
     __aicore__ void send_mte(uint64_t source, uint64_t destination, uint32_t bytes) {
+        if ((destination & 1ull) != 0u && !wait_output_y_zero_ready()) return;
         if (async_mte) mte.submit(source, destination, bytes);
-        else mte_copy(source, destination, bytes);
+        else mte_copy(source, destination & ~1ull, bytes);
     }
 
     __aicore__ __gm__ const CommChannelDesc* channel(uint32_t peer, bool abort) const {
@@ -476,6 +496,13 @@ struct DeviceIO {
         const uint64_t bank_off = shared ? shared_out_bank_offset(run.shape, run.epoch)
                                          : return_bank_offset(run.shape, run.epoch);
         const uint64_t offset = bank_off + uint64_t{shared ? row.token : row.return_id} * row_stride;
+        if (shared && uses_shared_atomic_y()) {
+            if (row.token >= run.shape.num_tokens) {
+                configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
+            }
+            send_mte(source, (run.output_y + uint64_t{row.token} * bytes) | 1ull, bytes);
+            return true;
+        }
         if (shared || row.src_rank == run.shape.rank) {
             const auto& region = shared ? run.regions.shared_out : run.regions.return_buf;
             if (!contains(region.bytes, offset, bytes)) {
@@ -565,15 +592,21 @@ struct DeviceIO {
         const uint64_t ret_bank_bytes = run.regions.return_buf.bytes >> 1u;
         const uint64_t sh_bank_off = shared_out_bank_offset(run.shape, run.epoch);
         const uint64_t sh_bank_bytes = run.regions.shared_out.bytes >> 1u;
+        const bool atomic_y = uses_shared_atomic_y();
+        const uint32_t row_bytes = run.shape.hidden * 2u;
         hdr->z_base = run.workspace_base + run.regions.z.offset;
         hdr->z_bytes = run.regions.z.bytes;
         hdr->self_return_base = run.workspace_base + run.regions.return_buf.offset + ret_bank_off;
         hdr->return_bytes = ret_bank_bytes;
         hdr->return_bank_offset = ret_bank_off;
-        hdr->shared_out_base = run.workspace_base + run.regions.shared_out.offset + sh_bank_off;
-        hdr->shared_out_bytes = sh_bank_bytes;
+        hdr->shared_out_base = atomic_y
+            ? run.output_y
+            : (run.workspace_base + run.regions.shared_out.offset + sh_bank_off);
+        hdr->shared_out_bytes = atomic_y
+            ? (uint64_t{run.shape.num_tokens} * row_bytes)
+            : sh_bank_bytes;
         hdr->max_return_id = uint64_t{run.shape.num_topk} * run.shape.num_max_tokens_per_rank;
-        hdr->row_bytes = run.shape.hidden * 2u;
+        hdr->row_bytes = row_bytes;
         hdr->return_row_stride = static_cast<uint32_t>(return_row_stride_bytes(run.shape.hidden));
         hdr->num_ranks = run.shape.num_ranks;
         hdr->self_rank = run.shape.rank;
@@ -585,6 +618,7 @@ struct DeviceIO {
         hdr->start_head = data.head;
         hdr->uniform16 = uniform16 ? 1u : 0u;
         hdr->bad_flag = 0u;
+        hdr->shared_atomic_y = atomic_y ? 1u : 0u;
         hdr->mesh_overflow = 0u;
         if (run_mesh) {
             hdr->mesh_peer = mesh_peer;
@@ -678,6 +712,7 @@ struct DeviceIO {
         const uint32_t bytes = run.shape.hidden * 2u;
         auto* jobs = simt_mte_jobs();
         for (uint32_t i = 0u; i < mte_count; ++i) {
+            if ((jobs[i].dst & 1ull) != 0u && !wait_output_y_zero_ready()) continue;
             mte.submit(jobs[i].src, jobs[i].dst, bytes);
         }
     }
@@ -794,7 +829,8 @@ struct DeviceIO {
         const uint32_t row_stride = static_cast<uint32_t>(return_row_stride_bytes(run.shape.hidden));
         const uint64_t ret_tail_base = run.workspace_base + run.regions.return_buf.offset +
             return_bank_offset(run.shape, run.epoch) + tail_word_off;
-        const uint64_t sh_tail_base = run.shape.num_shared_experts
+        const bool probe_sh = (run.shape.num_shared_experts != 0u) && !uses_shared_atomic_y();
+        const uint64_t sh_tail_base = probe_sh
             ? (run.workspace_base + run.regions.shared_out.offset +
                shared_out_bank_offset(run.shape, run.epoch) + tail_word_off)
             : 0u;
@@ -806,7 +842,7 @@ struct DeviceIO {
             static_cast<uint32_t>(pending_mask),
             static_cast<uint32_t>(pending_mask >> 32u),
             ret_tail_base, sh_tail_base, row_stride,
-            run.shape.num_shared_experts ? 1u : 0u, out);
+            probe_sh ? 1u : 0u, out);
         fence<PIPE_V, PIPE_S>(7u);
         asc_sync_data_barrier(DSB_UB);
         __asm__ __volatile__("" ::: "memory");
@@ -830,6 +866,7 @@ struct DeviceIO {
         return reducer.probe_token_coarse(t, ids, count, probed);
     }
     __aicore__ uint32_t reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t count) {
+        if (uses_shared_atomic_y() && !wait_output_y_zero_ready()) return kNone;
         return reducer.reduce_sentinel_launch(t, ids, count);
     }
     __aicore__ bool reduce_sentinel_commit(uint32_t t, uint32_t out) {
@@ -837,6 +874,10 @@ struct DeviceIO {
     }
     __aicore__ void reset_inactive_bank(uint32_t reduce_id, uint32_t num_reducers) {
         reducer.reset_inactive_bank(reduce_id, num_reducers);
+        if (uses_shared_atomic_y()) {
+            DeviceMemOps::barrier_ddr();
+            private_atomic_add(p.output_y_zero_done, 1u);
+        }
     }
     __aicore__ void sentinel_backoff() const { DeviceMemOps::backoff(kSentinelQuietBackoffCycles); }
     __aicore__ void sentinel_pre_arrival_backoff() const {

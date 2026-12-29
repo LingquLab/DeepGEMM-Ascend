@@ -2149,16 +2149,19 @@ void execute(Runtime& rt, const Full5Options& o) {
             rt.output_y.download(h_y.data(), h_y.size());
             const auto metrics = verify_output_y(run, ep, h_y, o.fp32, o.rms);
             const auto all_max_rel = rt.gather(metrics.max_rel);
+            const auto all_max_abs = rt.gather(metrics.max_abs);
             const auto all_checked = rt.gather(metrics.checked_elems);
             if (rank == 0u) {
                 double g_rel = 0.0;
+                double g_abs = 0.0;
                 uint64_t g_elems = 0u;
                 for (uint32_t r = 0u; r < world; ++r) {
                     g_rel = std::max(g_rel, all_max_rel[r]);
+                    g_abs = std::max(g_abs, all_max_abs[r]);
                     g_elems += all_checked[r];
                 }
-                std::printf("FULL5_VERIFY epoch=%u status=PASS total_checked_elems=%llu global_max_rel=%.6f\n",
-                            ep, static_cast<unsigned long long>(g_elems), g_rel);
+                std::printf("FULL5_VERIFY epoch=%u status=PASS total_checked_elems=%llu global_max_rel=%.6f global_max_abs=%.6f\n",
+                            ep, static_cast<unsigned long long>(g_elems), g_rel, g_abs);
                 std::fflush(stdout);
             }
             rt.barrier(0x10000ull + ep * 4u + 2u);

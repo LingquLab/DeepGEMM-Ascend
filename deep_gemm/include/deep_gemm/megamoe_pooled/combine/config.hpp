@@ -35,6 +35,16 @@ namespace deep_gemm::megamoe_pooled::combine {
 #ifndef DEEP_GEMM_FUSED_COMBINE_BORROW_W
 #define DEEP_GEMM_FUSED_COMBINE_BORROW_W 1
 #endif
+// Stage 18 (Dual-Path MTE3 BF16 Atomic-Add to output_y, F == 1 only):
+//   - Native R cores zero output_y at W_end (skipping shared_out inactive-bank clear)
+//     and publish output_y_zero_done.
+//   - Send workers MTE3 atomic-add kind==1 shared rows directly into output_y.
+//   - All 16 native Reduce workers ignore shared_out (identical to --shared 0) and
+//     stream 6-routed BF16 atomic-add directly into output_y (commutative a+b == b+a
+//     -> 100% deterministic for F == 1, eliminates shared_out traffic).
+#ifndef DEEP_GEMM_COMBINE_SHARED_ATOMIC_Y
+#define DEEP_GEMM_COMBINE_SHARED_ATOMIC_Y 1
+#endif
 inline constexpr uint32_t kSentinelPendingWindow = 64u;
 inline constexpr uint32_t kSentinelBatchLimit = 8u;
 inline constexpr uint32_t kSentinelMetaChunk = 1024u;
@@ -371,7 +381,7 @@ static_assert(sizeof(PeerChannelIndex) == 8u);
 
 struct PrivateLayout {
     uint64_t data_done, notify_done, reduce_done, errors, all_rank_ready, pool_stop, any_error,
-             reduce_done_count, tasks;
+             reduce_done_count, output_y_zero_done, tasks;
     uint64_t peer_channels, peer_channel_stride, bytes;
     __aicore__ uint64_t send_done(uint32_t s, uint32_t i, Groups g) const {
         return uint64_t{s} * g.send + i;
@@ -390,7 +400,8 @@ __aicore__ inline PrivateLayout private_layout(
     p.pool_stop = p.all_rank_ready + 1u;
     p.any_error = p.pool_stop + 1u;
     p.reduce_done_count = p.any_error + 1u;
-    p.tasks = (p.reduce_done_count + 1u) * kSignalStrideBytes;
+    p.output_y_zero_done = p.reduce_done_count + 1u;
+    p.tasks = (p.output_y_zero_done + 1u) * kSignalStrideBytes;
     uint64_t bytes = 0;
     if (!checked_mul_u64(uint64_t{slots} * g.send, sizeof(SlotTask), bytes) ||
         !checked_add_u64(p.tasks, bytes, bytes) ||
@@ -447,7 +458,7 @@ struct alignas(64) SimtBatchHeader {
     uint32_t kind[kRowBatchBlocks];
     uint32_t ub_offset[kRowBatchBlocks];
     uint32_t row_prefix[kRowBatchBlocks + 1u];
-    uint32_t bad_flag, urma_count, mte_count, reserved;
+    uint32_t bad_flag, urma_count, mte_count, shared_atomic_y;
     uint32_t block_urma_end[kRowBatchBlocks];
     uint32_t mesh_peer, mesh_start_head, mesh_count, mesh_overflow;
     uint32_t full_valid[kRowBatchBlocks];
@@ -571,6 +582,19 @@ __aicore__ inline bool sentinel_reduce_eligible(const RunConfig& run, uint32_t w
         run.shape.num_topk <= 6u &&
         !run.output_is_fp32 && !run.enable_rms_norm &&
         ub_plan(run.shape, false, false).q == run.shape.hidden;
+}
+
+__aicore__ inline bool shared_atomic_y_eligible(const RunConfig& run, uint32_t workers) {
+    return DEEP_GEMM_COMBINE_SHARED_ATOMIC_Y &&
+        sentinel_reduce_eligible(run, workers) &&
+        run.shape.num_shared_experts == 1u;
+}
+
+__aicore__ inline uint32_t sentinel_reset_workers(const RunConfig& run, uint32_t workers) {
+    const auto g = groups(workers, run.flags);
+    return (is_fused_dc32(run) && workers > kFusedDispatchCombinePoolSize)
+        ? (kFusedDispatchCombinePoolSize - g.send)
+        : g.reduce;
 }
 
 __aicore__ inline PoolPrivateSizes private_sizes(

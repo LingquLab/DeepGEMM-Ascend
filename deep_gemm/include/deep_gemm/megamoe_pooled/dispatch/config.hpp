@@ -982,7 +982,9 @@ struct alignas(32) Split32ChunkMeta {
     uint32_t gen;
     uint32_t valid;
     uint32_t owner_id;
-    uint32_t pad[3];
+    uint32_t e_local;
+    uint32_t n_chunks;
+    uint32_t pad;
     uint32_t row_src[kSplit32ChunkRows];
     uint32_t row_token[kSplit32ChunkRows];
     uint32_t row_seq[kSplit32ChunkRows];
@@ -990,10 +992,18 @@ struct alignas(32) Split32ChunkMeta {
 static_assert(sizeof(Split32ChunkMeta) == 32u + 3u * kSplit32ChunkRows * sizeof(uint32_t));
 static_assert((sizeof(Split32ChunkMeta) % kMteAlignBytes) == 0u);
 
+struct alignas(64) Split32ChunkDoneLine {
+    uint64_t tag;
+    uint64_t pad[7];
+};
+static_assert(sizeof(Split32ChunkDoneLine) == 64u);
+
 struct alignas(64) Split32BlockJob {
-    // Cache line 0: atomic remaining chunk counter (isolated on its own 64 B cache line)
+    // Cache line 0: remaining chunk counter (isolated on its own 64 B cache line)
     uint32_t rem_chunks;
     uint32_t pad0[15];
+    // Independent 64 B cache lines for lock-free per-chunk completion tags (zero cross-core write contention)
+    Split32ChunkDoneLine chunk_done[kSplit32ChunksPerBlock];
     // Per-chunk contiguous header + [row_src, row_token, row_seq]: 1 single MTE2 DMA!
     Split32ChunkMeta chunks[kSplit32ChunksPerBlock];
 };
@@ -1233,6 +1243,13 @@ struct alignas(64) HostCachedDispatchLayout {
 };
 static_assert((sizeof(HostCachedDispatchLayout) % kRegionAlignBytes) == 0u);
 
+// Compile-time constant offset of Split32TxStaticTable[16] right after HostCachedDispatchLayout
+// (when kSplit32HideStageA != 0 && R > 1 && split32_mode), allowing TX cores to fire
+// Layout + StaticTable + 48 KiB topk_idx DMAs back-to-back at t=0 with zero intervening wait.
+inline constexpr uint64_t kDispatchStaticTableFixedOff =
+    kDispatchHostLayoutFixedOff + sizeof(HostCachedDispatchLayout);
+static_assert((kDispatchStaticTableFixedOff % kRegionAlignBytes) == 0u);
+
 template <typename CachedPtr>
 __aicore__ inline bool host_dispatch_layout_matches_ptr(
     CachedPtr c,
@@ -1412,6 +1429,12 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
     if (!detail::alloc_subregion(c_send, kNumCtrlScalars, kSignalStrideBytes, l.ctrl_scalars_off)) return l;
     if (!detail::alloc_subregion(c_send, kMaxAIVCores, kErrorStrideBytes, l.worker_errors_off)) return l;
     if (!detail::alloc_subregion(c_send, 1u, sizeof(HostCachedDispatchLayout), l.host_layout_off)) return l;
+    if (R > 1u && split32_mode) {
+        if (!detail::alloc_subregion(c_send, kSplit32TxWorkers, sizeof(Split32TxStaticTable),
+                                     l.static_route_table_off)) {
+            return l;
+        }
+    }
     if (!detail::alloc_subregion(c_send, E, sizeof(uint32_t), l.src_expert_count_off)) return l;
 
     uint64_t e_slots = 0u;
@@ -1440,10 +1463,6 @@ __aicore__ inline DispatchPrivateLayout compute_private_layout(
             if (!detail::alloc_subregion(c_send,
                                          static_cast<uint64_t>(kSplit32TxWorkers) * kSplit32MaxReadyValsPerWorker,
                                          sizeof(uint64_t), l.ready_val_src_off)) {
-                return l;
-            }
-            if (!detail::alloc_subregion(c_send, kSplit32TxWorkers, sizeof(Split32TxStaticTable),
-                                         l.static_route_table_off)) {
                 return l;
             }
             if (!detail::alloc_subregion(c_send, kSplit32JobRingDepth, sizeof(Split32BlockJob),

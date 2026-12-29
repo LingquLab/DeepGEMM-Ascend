@@ -426,6 +426,15 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_poll_all_ready(
 // pending tokens (Pass 0 handles bits 0..31 in ~0.5-0.8 us vs ~75 us serial
 // asc_load_dev). Checks shared_out tail first when has_shared != 0, then all
 // routed rows; returns 64-bit ready_mask in out_ready[0..1].
+#if DEEP_GEMM_COMBINE_SENTINEL_PROBE_L2_BYPASS == 1
+#define COMBINE_SENTINEL_PROBE_LOAD_U32(p) \
+    __ldg<LD_L2CacheType::L2_CACHE_HINT_NOTALLOC_KEEP, L1CacheType::NON_CACHEABLE>(p)
+#elif DEEP_GEMM_COMBINE_SENTINEL_PROBE_L2_BYPASS == 2
+#define COMBINE_SENTINEL_PROBE_LOAD_U32(p) \
+    __ldg<LD_L2CacheType::L2_CACHE_HINT_NOTALLOC_CLEAN, L1CacheType::NON_CACHEABLE>(p)
+#else
+#define COMBINE_SENTINEL_PROBE_LOAD_U32(p) asc_ldcg(p)
+#endif
 __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_sentinel_batch(
     __ubuf__ SentinelItem* cache,
     uint32_t mask_lo, uint32_t mask_hi,
@@ -444,14 +453,15 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_sentinel_batch
             if (has_shared) {
                 auto* p = reinterpret_cast<__gm__ uint32_t*>(
                     sh_tail_base + uint64_t{tok} * row_stride);
-                if (static_cast<uint16_t>(asc_ldcg(p) >> 16u) == kCombineSentinelBF16) ok = false;
+                if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(p) >> 16u) == kCombineSentinelBF16)
+                    ok = false;
             }
             if (ok) {
                 for (uint32_t k = 0u; k < cnt; ++k) {
                     const uint32_t id = item->ids[k];
                     auto* p = reinterpret_cast<__gm__ uint32_t*>(
                         ret_tail_base + uint64_t{id} * row_stride);
-                    if (static_cast<uint16_t>(asc_ldcg(p) >> 16u) == kCombineSentinelBF16) {
+                    if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(p) >> 16u) == kCombineSentinelBF16) {
                         ok = false;
                         break;
                     }
@@ -470,14 +480,15 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_sentinel_batch
             if (has_shared) {
                 auto* p = reinterpret_cast<__gm__ uint32_t*>(
                     sh_tail_base + uint64_t{tok} * row_stride);
-                if (static_cast<uint16_t>(asc_ldcg(p) >> 16u) == kCombineSentinelBF16) ok = false;
+                if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(p) >> 16u) == kCombineSentinelBF16)
+                    ok = false;
             }
             if (ok) {
                 for (uint32_t k = 0u; k < cnt; ++k) {
                     const uint32_t id = item->ids[k];
                     auto* p = reinterpret_cast<__gm__ uint32_t*>(
                         ret_tail_base + uint64_t{id} * row_stride);
-                    if (static_cast<uint16_t>(asc_ldcg(p) >> 16u) == kCombineSentinelBF16) {
+                    if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(p) >> 16u) == kCombineSentinelBF16) {
                         ok = false;
                         break;
                     }
@@ -491,6 +502,7 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_sentinel_batch
         out_ready[1] = ready_hi;
     }
 }
+#undef COMBINE_SENTINEL_PROBE_LOAD_U32
 
 // 1-warp SIMT parallel probe of up to kRowBatchBlocks (12) consecutive
 // (plan_ready[s], g_done[s]) signal pairs via uncached asc_ldcg.

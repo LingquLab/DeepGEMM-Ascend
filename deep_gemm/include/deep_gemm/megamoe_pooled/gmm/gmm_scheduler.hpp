@@ -477,7 +477,11 @@ public:
 
                 const uint32_t seq = hdr->job_tail_shadow;
                 const uint32_t idx = seq & kGmmJobRingMask;
-                const uint32_t split_n = (A_shared + 1u) / 2u;
+                const bool die_aff =
+                    (cfg.reserved & (kFlagGmmBlockDieAffinity | kFlagGmmExpertDieAffinity)) != 0u;
+                const uint32_t split_n = die_aff
+                    ? (((s & 1u) == 0u) ? A_shared : 0u)
+                    : ((A_shared + 1u) / 2u);
                 GmmBlockJobMeta m{};
                 m.slot = s; m.gen = 1u; m.b = d_b; m.expert = kNone;
                 m.first = d_first; m.valid = d_valid;
@@ -1056,7 +1060,13 @@ public:
             }
             const uint32_t seq = hdr->job_tail_shadow;
             const uint32_t idx = seq & kGmmJobRingMask;
-            const uint32_t split_n = (num_tiles + 1u) / 2u;
+            uint32_t split_n = (num_tiles + 1u) / 2u;
+            if ((cfg.reserved & kFlagGmmExpertDieAffinity) != 0u) {
+                const uint32_t die = is_routed ? (bt.expert & 1u) : (s & 1u);
+                split_n = (die == 0u) ? num_tiles : 0u;
+            } else if ((cfg.reserved & kFlagGmmBlockDieAffinity) != 0u) {
+                split_n = ((s & 1u) == 0u) ? num_tiles : 0u;
+            }
 
             GmmBlockJobMeta m{};
             m.slot = s;
@@ -1224,9 +1234,12 @@ public:
         const uint32_t min_wave_routed = (A_routed != 0u) ? ((hdr->num_workers + A_routed - 1u) / A_routed) : 1u;
         const uint32_t auto_routed_cap = (hdr->num_workers <= 1u) ? 1u : (min_wave_routed + 2u);
         const uint32_t routed_cap = (kRoutedActiveCapOverride != 0u) ? kRoutedActiveCapOverride : auto_routed_cap;
+        const bool die_aff_en =
+            (cfg.reserved & (kFlagGmmBlockDieAffinity | kFlagGmmExpertDieAffinity)) != 0u;
+        const bool expert_die_en = (cfg.reserved & kFlagGmmExpertDieAffinity) != 0u;
         uint32_t gmm1_cap = routed_cap;
         if (smooth_gmm2 && kRoutedActiveCapOverride == 0u) {
-            const uint32_t tight_cap = ((cfg.reserved & 1024u) != 0u) ? 2u : 3u;
+            const uint32_t tight_cap = ((cfg.reserved & 1024u) != 0u) ? 2u : (die_aff_en ? 4u : 3u);
             const uint32_t target_cap = external_dispatcher ? tight_cap : min_wave_routed;
             gmm1_cap = (min_wave_routed < target_cap) ? min_wave_routed : target_cap;
         }
@@ -1296,6 +1309,79 @@ public:
 
             auto publish_routed_gmm2 = [&](uint32_t& io_runnable, uint32_t min_reserve, bool defer_last) __aicore__ {
                 if (hdr->ready_gmm2_count == 0u || io_runnable <= min_reserve) return;
+                auto publish_one_gmm2_for_expert = [&](uint32_t e) __aicore__ -> bool {
+                    if (e >= L || !is_weight_ready_for_block(1u, e)) return false;
+                    if (should_defer_last(e, 2u, defer_last)) return false;
+                    if (fast_mask) {
+                        for (uint32_t w = 0u; w < 2u; ++w) {
+                            uint64_t rem = rt_g2_mask_[w];
+                            while (rem != 0ull) {
+                                const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(rem));
+                                rem &= (rem - 1ull);
+                                const uint32_t s = (w << 6u) | bit;
+                                if (slot_exp_[s] != e) continue;
+                                if (slot_all_act_[s] != 0u) {
+                                    if (!stage_block_job(s, 2u, O, true)) return false;
+                                    if (io_runnable > 0u) --io_runnable;
+                                    return true;
+                                }
+                                const uint32_t exp_g = slot_gen_[s];
+                                const uint32_t a0 = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
+                                                                              act_ready_flat_idx(s, 0u, Amax)));
+                                if (a0 == exp_g) {
+                                    const bool all_ok = external_dispatcher ? true : all_act_ready(s, exp_g, A_routed, 1u);
+                                    if (all_ok) {
+                                        slot_all_act_[s] = 1u;
+                                        blocks[s].all_act_seen = 1u;
+                                    }
+                                    if (!stage_block_job(s, 2u, O, all_ok)) return false;
+                                    if (io_runnable > 0u) --io_runnable;
+                                    return true;
+                                }
+                            }
+                        }
+                        return false;
+                    }
+                    for (uint32_t s = 0u; s < B; ++s) {
+                        auto& bt = blocks[s];
+                        if (bt.kind != static_cast<uint32_t>(BlockKind::kRouted)) continue;
+                        if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2)) continue;
+                        if (bt.expert != e) continue;
+                        if (bt.all_act_seen != 0u) {
+                            if (!stage_block_job(s, 2u, O, true)) return false;
+                            if (io_runnable > 0u) --io_runnable;
+                            return true;
+                        }
+                        const uint32_t a0 = MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
+                                                                      act_ready_flat_idx(s, 0u, Amax)));
+                        if (a0 == bt.expected_gen) {
+                            const bool all_ok = external_dispatcher ? true : all_act_ready(s, bt.expected_gen, A_routed, 1u);
+                            if (all_ok) bt.all_act_seen = 1u;
+                            if (!stage_block_job(s, 2u, O, all_ok)) return false;
+                            if (io_runnable > 0u) --io_runnable;
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                if (expert_die_en) {
+                    // Alternate even-expert (Die 0) and odd-expert (Die 1) blocks so both Dies stay fed.
+                    while (routed_queued < routed_cap && io_runnable > min_reserve &&
+                           hdr->ready_gmm2_count != 0u) {
+                        bool any = false;
+                        for (uint32_t dom = 0u; dom < 2u && routed_queued < routed_cap &&
+                                                io_runnable > min_reserve; ++dom) {
+                            for (uint32_t e = dom; e < L; e += 2u) {
+                                if (publish_one_gmm2_for_expert(e)) {
+                                    any = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!any) break;
+                    }
+                    return;
+                }
                 if (fast_mask) {
                     for (uint32_t e = 0u; e < L && mask_any(rt_g2_mask_) &&
                                           routed_queued < routed_cap &&
@@ -1392,6 +1478,57 @@ public:
                 }
             };
 
+            auto publish_one_gmm1_for_expert = [&](uint32_t e, bool defer_last) __aicore__ -> bool {
+                if (e >= L || !is_weight_ready_for_block(0u, e)) return false;
+                if (should_defer_last(e, 1u, defer_last)) return false;
+                if (fast_mask) {
+                    if (!mask_any(rt_g1_mask_)) return false;
+                    for (uint32_t w = 0u; w < 2u; ++w) {
+                        uint64_t rem = rt_g1_mask_[w];
+                        while (rem != 0ull) {
+                            const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(rem));
+                            rem &= (rem - 1ull);
+                            const uint32_t s = (w << 6u) | bit;
+                            if (slot_exp_[s] != e) continue;
+                            return stage_block_job(s, 1u, A_routed, true);
+                        }
+                    }
+                    return false;
+                }
+                for (uint32_t s = 0u; s < B; ++s) {
+                    auto& bt = blocks[s];
+                    if (bt.kind != static_cast<uint32_t>(BlockKind::kRouted)) continue;
+                    if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1)) continue;
+                    if (bt.expert != e) continue;
+                    return stage_block_job(s, 1u, A_routed, true);
+                }
+                return false;
+            };
+
+            auto publish_routed_gmm1_all = [&](uint32_t max_queued, bool defer_last) __aicore__ {
+                if (expert_die_en) {
+                    // Alternate even-expert (Die 0) and odd-expert (Die 1) blocks so both Dies stay fed.
+                    while (hdr->ready_gmm1_count != 0u && routed_queued < max_queued) {
+                        bool any = false;
+                        for (uint32_t dom = 0u; dom < 2u && hdr->ready_gmm1_count != 0u &&
+                                                routed_queued < max_queued; ++dom) {
+                            for (uint32_t e = dom; e < L; e += 2u) {
+                                if (publish_one_gmm1_for_expert(e, defer_last)) {
+                                    any = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!any) break;
+                    }
+                    return;
+                }
+                for (uint32_t e = 0u; e < L && hdr->ready_gmm1_count != 0u &&
+                                      routed_queued < max_queued; ++e) {
+                    publish_routed_gmm1_for_expert(e, max_queued, defer_last);
+                }
+            };
+
             uint32_t runnable_gmm2 = probe_runnable_routed_gmm2();
 
             // 2a. Multi-worker tail GMM1 drain: finish the final <= 4 GMM1 blocks (~1 AIC wave)
@@ -1404,10 +1541,7 @@ public:
                      ? (hdr->ready_gmm1_count <= 4u && hdr->gmm2_burst_active == 0u && runnable_gmm2 < wm_hi)
                      : (hdr->ready_gmm1_count <= 8u)));
             if (multi_tail_drain) {
-                for (uint32_t e = 0u; e < L && hdr->ready_gmm1_count != 0u &&
-                                      routed_queued < routed_cap; ++e) {
-                    publish_routed_gmm1_for_expert(e, routed_cap, wdrop_gate_en);
-                }
+                publish_routed_gmm1_all(routed_cap, wdrop_gate_en);
                 hdr->gmm2_burst_active = 0u;
             }
 
@@ -1436,10 +1570,7 @@ public:
             // 2c. Default (or after GMM2 burst drains): publish Routed GMM1 in ascending expert order.
             if (hdr->gmm2_burst_active == 0u && hdr->ready_gmm1_count != 0u &&
                 routed_queued < gmm1_cap) {
-                for (uint32_t e = 0u; e < L && hdr->ready_gmm1_count != 0u &&
-                                      routed_queued < gmm1_cap; ++e) {
-                    publish_routed_gmm1_for_expert(e, gmm1_cap, wdrop_gate_en);
-                }
+                publish_routed_gmm1_all(gmm1_cap, wdrop_gate_en);
             }
 
             // 2d. Fallback: if no more Routed GMM1 can fill gmm1_cap (waiting on Dispatch/W1 or tail),
@@ -1457,10 +1588,7 @@ public:
                     publish_routed_gmm2(runnable_gmm2, 0u, false);
                 }
                 if (hdr->ready_gmm1_count != 0u && routed_queued < gmm1_cap) {
-                    for (uint32_t e = 0u; e < L && hdr->ready_gmm1_count != 0u &&
-                                          routed_queued < gmm1_cap; ++e) {
-                        publish_routed_gmm1_for_expert(e, gmm1_cap, false);
-                    }
+                    publish_routed_gmm1_all(gmm1_cap, false);
                 }
             }
         }

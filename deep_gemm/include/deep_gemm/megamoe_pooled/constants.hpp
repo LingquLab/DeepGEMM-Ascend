@@ -118,6 +118,20 @@ inline constexpr uint32_t kMaxZeroCopyX1Segs = 4u;
 // Pulls cold HBM tokens into shared L2 ahead of AIC with zero PIPE_MTE3 writes, zero dirty
 // lines, and zero synchronization waits.
 inline constexpr uint32_t kFlagGmmZeroCopyPrewarm = 1u << 23;
+
+// Optional RunConfig::reserved (--gmm-opt) bit 24 (16777216):
+// Same-Die whole-block affinity: assign all N-tiles (9 GMM1 / 10 GMM2) of block slot `s`
+// to one AIC Die (`s & 1`: even slots -> Die 0 [AIC 0..15], odd slots -> Die 1 [AIC 16..31]),
+// keeping each 128-token block's X1/X2 inside a single Die's 64 MiB L2 (Pass 1 stealing remains
+// as tail fallback).
+inline constexpr uint32_t kFlagGmmBlockDieAffinity = 1u << 24;
+
+// Optional RunConfig::reserved (--gmm-opt) bit 25 (33554432):
+// Same-Die whole-expert affinity: assign all blocks and all N-tiles of even routed experts
+// (0, 2, 4, ...) to Die 0 and odd routed experts (1, 3, 5, ...) to Die 1, with dual-Die
+// interleaved job publishing (shared blocks alternate by `s & 1`). Eliminates both cross-Die
+// X1/X2 duplication and cross-Die routed weight duplication across the two 64 MiB L2 halves.
+inline constexpr uint32_t kFlagGmmExpertDieAffinity = 1u << 25;
 inline constexpr uint32_t kFusedDispatchCombinePoolSize = 32u;
 #ifndef DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS
 #define DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS 16u

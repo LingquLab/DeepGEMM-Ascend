@@ -1,0 +1,238 @@
+{
+  "date_utc": "2026-12-29",
+  "experiment": "EP64 Full5 shared=1 Step C1-Tail (6209099) vs Step A3+C1 (0f91142) vs PR #29 (10e5e78)",
+  "revisions": {
+    "candidate": {
+      "branch": "origin/codex/megamoe-pooled-wgs-v2-c1",
+      "sha": "62090990cada25cb540ab68a1c20f669b5fd66bd"
+    },
+    "prev_c1": {
+      "branch": "origin/codex/megamoe-pooled-wgs-v2-c1",
+      "sha": "0f91142011c14d3fdc59a25fce44023192b8c017"
+    },
+    "baseline_pr29": {
+      "branch": "origin/codex/megamoe-pooled-wgs-v2",
+      "sha": "10e5e7805f6eac6443c2990e27855cefed416655"
+    }
+  },
+  "verdict": "SMALL_WIN_NEEDS_SCHEDULER_FIX",
+  "verdict_summary": "Verify 64/64x2 bit-exact PASS; Ep10 total_wall improved another -0.97/-1.47 us (707.11/p50 706.73 us) and c_end-g_end dropped to 64.80 us via engine.hpp skip-Shared-g_done. However, SharedGMM2 (26.7 us) still started at 555-561 us (42 us before GMM1 ended, 80 us before GMM2 ended) because gmm_scheduler.hpp:1872 gates on all_routed_gmm2_dispatched (staged into queue) rather than routed_unclaimed==0.",
+  "binary_sizes_bytes": {
+    "full5_distributed.o": {
+      "0f91142": 1329792,
+      "6209099": 1334152,
+      "delta": 4360,
+      "pct": 0.33
+    },
+    "full5_distributed_profiled.o": {
+      "0f91142": 1674040,
+      "6209099": 1678680,
+      "delta": 4640,
+      "pct": 0.28
+    },
+    "full5_distributed_host": {
+      "0f91142": 224392,
+      "6209099": 224392,
+      "delta": 0,
+      "pct": 0.0
+    }
+  },
+  "verify_64x2": {
+    "status": "PASS",
+    "ep1_max_rel": 1.0,
+    "ep1_max_abs": 0.022949,
+    "ep2_max_rel": 1.0,
+    "ep2_max_abs": 0.015259,
+    "bit_exact_vs_0f91142": true
+  },
+  "cold_l2_20r_us": {
+    "6209099": {
+      "slowest_p50": 707.32,
+      "note": "1 single 11ms spike in 20r pulled mean=1328.98; p50=707.32 vs 0f91142 707.72 (-0.40 us)"
+    },
+    "0f91142_ref": {
+      "all_ranks_mean": 700.08,
+      "slowest_p50": 707.72,
+      "slowest_mean": 708.05,
+      "slowest_p95": 711.1
+    },
+    "10e5e78_ref": {
+      "all_ranks_mean": 704.2,
+      "slowest_p50": 711.09,
+      "slowest_mean": 711.01,
+      "slowest_p95": 713.17
+    }
+  },
+  "profile_8r_clean_us": {
+    "6209099": {
+      "all_ranks_mean": 701.11,
+      "slowest_p50": 707.21,
+      "slowest_mean": 708.43,
+      "slowest_p95": 719.54
+    },
+    "0f91142_ref": {
+      "all_ranks_mean": 700.77,
+      "slowest_p50": 706.11,
+      "slowest_mean": 707.35,
+      "slowest_p95": 717.89
+    },
+    "10e5e78_ref": {
+      "all_ranks_mean": 706.52,
+      "slowest_p50": 713.33,
+      "slowest_mean": 717.18,
+      "slowest_p95": 737.09
+    }
+  },
+  "ep10_64r_6209099_us": {
+    "wall": {
+      "min": 700.28,
+      "p50": 706.73,
+      "mean": 707.11,
+      "p95": 712.71,
+      "max": 717.79
+    },
+    "d_end": {
+      "min": 168.26,
+      "p50": 170.89,
+      "mean": 170.92,
+      "p95": 173.46,
+      "max": 174.01
+    },
+    "w_end": {
+      "min": 463.54,
+      "p50": 472.42,
+      "mean": 481.78,
+      "p95": 527.03,
+      "max": 532.42
+    },
+    "s_end": {
+      "min": 636.3,
+      "p50": 641.02,
+      "mean": 641.89,
+      "p95": 649.14,
+      "max": 654.96
+    },
+    "g_end": {
+      "min": 636.73,
+      "p50": 641.44,
+      "mean": 642.32,
+      "p95": 649.59,
+      "max": 655.48
+    },
+    "g_gmm1": {
+      "mean": 347.3,
+      "p50": 347.4
+    },
+    "g_gmm2": {
+      "mean": 164.43,
+      "p50": 164.41
+    },
+    "g_shared": {
+      "min": 87.53,
+      "p50": 88.77,
+      "mean": 88.92,
+      "p95": 90.25,
+      "max": 92.42
+    },
+    "c_first": {
+      "mean": 626.69,
+      "p50": 627.13
+    },
+    "dd_g": {
+      "min": 33.58,
+      "p50": 41.07,
+      "mean": 41.53,
+      "p95": 47.69,
+      "max": 49.94
+    },
+    "rd_dd": {
+      "min": 13.32,
+      "p50": 20.42,
+      "mean": 20.42,
+      "p95": 23.95,
+      "max": 27.7
+    },
+    "c_g": {
+      "min": 58.33,
+      "p50": 65.21,
+      "mean": 64.8,
+      "p95": 70.25,
+      "max": 72.01
+    },
+    "c_rd": {
+      "min": 2.52,
+      "p50": 2.84,
+      "mean": 2.84,
+      "p95": 3.07,
+      "max": 3.16
+    }
+  },
+  "trace_pool_g_spans_us": {
+    "0f91142_r0": {
+      "SharedGMM1": [
+        10.0,
+        94.8,
+        61.0
+      ],
+      "GMM1": [
+        70.3,
+        579.2,
+        346.4
+      ],
+      "GMM2": [
+        181.4,
+        639.7,
+        164.4
+      ],
+      "SharedGMM2": [
+        542.8,
+        638.6,
+        26.8
+      ]
+    },
+    "6209099_r0": {
+      "SharedGMM1": [
+        18.3,
+        104.6,
+        63.7
+      ],
+      "GMM1": [
+        75.0,
+        603.7,
+        344.7
+      ],
+      "GMM2": [
+        182.5,
+        641.4,
+        164.9
+      ],
+      "SharedGMM2": [
+        561.5,
+        637.2,
+        26.7
+      ]
+    },
+    "6209099_r45": {
+      "SharedGMM1": [
+        9.7,
+        96.7,
+        62.5
+      ],
+      "GMM1": [
+        69.4,
+        567.0,
+        349.4
+      ],
+      "GMM2": [
+        180.1,
+        627.9,
+        164.9
+      ],
+      "SharedGMM2": [
+        555.6,
+        640.4,
+        26.7
+      ]
+    }
+  }
+}

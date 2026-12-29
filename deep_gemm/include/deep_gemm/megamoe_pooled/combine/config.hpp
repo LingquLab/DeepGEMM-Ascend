@@ -480,6 +480,12 @@ __aicore__ inline PeerTable peer_table(const RunConfig& run) {
     return {groups(n, run.flags).send, run.shape.num_ranks};
 }
 
+// Ascend 950DT (dav-3510) SIMT-hybrid kernels (kernelVfType=4) cap total
+// SIMT + dynamic UB at 224 KiB (229,376 B); keep Combine Reduce UB within
+// 220 KiB (225,280 B) to leave 4 KiB headroom for static SIMT shareMem across
+// plain/light/full/profiled builds (prevents runtime EE1017 / ACL 107000).
+inline constexpr uint32_t kCombineMaxUBBytes = 220u * 1024u;
+
 __aicore__ inline UBPlan ub_plan(const ShapeConfig& s, bool fp32, bool rms,
                                  uint32_t forced_q = 0u) {
     UBPlan p{};
@@ -488,7 +494,7 @@ __aicore__ inline UBPlan ub_plan(const ShapeConfig& s, bool fp32, bool rms,
     // Reserve 2 x 256 B square-sum slots when RMSNorm is enabled so ping-pong
     // sentinel launch/commit overlaps two tokens without overwriting square[0/1].
     const uint64_t fixed = 2u * h * d + (rms ? h * d + 512u : 0u);
-    const uint64_t available = UBSizeBytes - kScratchBytes;
+    const uint64_t available = kCombineMaxUBBytes - kScratchBytes;
     if (!k || fixed >= available) return p;
     // A BF16 vector is 128 channels on the repository's dav-3510 C API path.
     const uint64_t maximum = ((available - fixed) / (4u * k) / 128u) * 128u;
@@ -506,7 +512,7 @@ __aicore__ inline UBPlan ub_plan(const ShapeConfig& s, bool fp32, bool rms,
     p.weight = p.output[1] + static_cast<uint32_t>(h * d);
     p.square = p.weight + static_cast<uint32_t>(rms ? h * d : 0u);
     p.used = p.square + (rms ? 512u : 0u);
-    p.ok = p.used <= UBSizeBytes;
+    p.ok = p.used <= kCombineMaxUBBytes;
     return p;
 }
 

@@ -3258,29 +3258,31 @@ static void test_sentinel_fp32_rms_topk_gt6() {
         r.enable_rms_norm = rms ? 1u : 0u;
         return r;
     };
-    // Verify exact UB whole-row ceiling per (fp32, rms) at H=5120 and H=4096.
+    // Verify exact 220 KiB SIMT-safe UB whole-row ceiling per (fp32, rms) at H=5120 and H=4096.
     for (bool fp32 : {false, true}) {
         for (bool rms : {false, true}) {
             const auto ub = c::ub_plan(make_cfg(6u, 1u, fp32, rms).shape, fp32, rms);
-            REQUIRE(ub.ok && ub.q == 5120u);
+            REQUIRE(ub.ok && ub.q == 5120u && ub.used <= c::kCombineMaxUBBytes);
             if (rms) REQUIRE(ub.used >= ub.square + 512u);
             REQUIRE(c::sentinel_reduce_eligible(make_cfg(6u, 1u, fp32, rms, 5120u), 32u));
-            REQUIRE(c::sentinel_reduce_eligible(make_cfg(8u, 0u, fp32, rms, 5120u), 32u));
-            REQUIRE(c::sentinel_reduce_eligible(make_cfg(10u, 1u, fp32, rms, 4096u), 32u));
-            REQUIRE(!c::sentinel_reduce_eligible(make_cfg(11u, 1u, fp32, rms, 4096u), 32u));
+            REQUIRE(c::sentinel_reduce_eligible(make_cfg(10u, 1u, fp32, rms, 2048u), 32u));
+            REQUIRE(!c::sentinel_reduce_eligible(make_cfg(11u, 1u, fp32, rms, 2048u), 32u));
             // Stage 18 BF16 atomic-add stays strictly gated on !fp32 && !rms && F==1.
             REQUIRE(c::shared_atomic_y_eligible(make_cfg(6u, 1u, fp32, rms), 32u) == (!fp32 && !rms));
         }
     }
-    // At H=5120, 256 KB UB holds up to P=10 (bf16, F=1), P=9 (bf16+rms or fp32, F=1), P=8 (fp32+rms, F=1).
-    REQUIRE(c::sentinel_reduce_eligible(make_cfg(10u, 1u, false, false, 5120u), 32u));
-    REQUIRE(!c::sentinel_reduce_eligible(make_cfg(11u, 1u, false, false, 5120u), 32u));
-    REQUIRE(c::sentinel_reduce_eligible(make_cfg(9u, 1u, false, true, 5120u), 32u));
-    REQUIRE(!c::sentinel_reduce_eligible(make_cfg(10u, 1u, false, true, 5120u), 32u));
-    REQUIRE(c::sentinel_reduce_eligible(make_cfg(9u, 1u, true, false, 5120u), 32u));
-    REQUIRE(!c::sentinel_reduce_eligible(make_cfg(10u, 1u, true, false, 5120u), 32u));
-    REQUIRE(c::sentinel_reduce_eligible(make_cfg(8u, 1u, true, true, 5120u), 32u));
-    REQUIRE(!c::sentinel_reduce_eligible(make_cfg(9u, 1u, true, true, 5120u), 32u));
+    // At H=5120 within 220 KiB SIMT-safe UB:
+    // - BF16 F=1 fits up to TopK=8 (212 KiB); TopK=9 slices cleanly to non-sentinel.
+    // - BF16+RMS F=0 fits TopK=8 (202.5 KiB); FP32 F=0 fits TopK=8 (212 KiB).
+    // - FP32+RMS F=1 fits TopK=6 (212.5 KiB); TopK=8 slices cleanly (216.5 KiB <= 220 KiB, no EE1017).
+    REQUIRE(c::sentinel_reduce_eligible(make_cfg(8u, 1u, false, false, 5120u), 32u));
+    REQUIRE(!c::sentinel_reduce_eligible(make_cfg(9u, 1u, false, false, 5120u), 32u));
+    REQUIRE(c::sentinel_reduce_eligible(make_cfg(8u, 0u, false, true, 5120u), 32u));
+    REQUIRE(c::sentinel_reduce_eligible(make_cfg(8u, 0u, true, false, 5120u), 32u));
+    const auto ub_t8_fp32_rms = c::ub_plan(make_cfg(8u, 0u, true, true, 5120u).shape, true, true);
+    REQUIRE(ub_t8_fp32_rms.ok && ub_t8_fp32_rms.q < 5120u && ub_t8_fp32_rms.used <= c::kCombineMaxUBBytes);
+    REQUIRE(!c::sentinel_reduce_eligible(make_cfg(8u, 0u, true, true, 5120u), 32u));
+    REQUIRE(c::sentinel_reduce_eligible(make_cfg(10u, 1u, false, false, 4096u), 32u));
     // Standalone FullMesh 7x1 flag (without kFlagFusedDispatchCombine32) splits 32 AIVs as 16S + 16R.
     REQUIRE(c::is_combine_fullmesh(kFlagCombineFullmesh7x1));
     REQUIRE(!c::is_fused_dc32(kFlagCombineFullmesh7x1));

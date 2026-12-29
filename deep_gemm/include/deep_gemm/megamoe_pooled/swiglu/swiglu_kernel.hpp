@@ -368,29 +368,215 @@ __simd_vf__ inline void vf_swiglu_quant_pipelined(
     }
 }
 
+// 2-row-packed pure Vector SIMD SwiGLU + MXFP8 quantization VF for native kBlockN == 256.
+// Packs two adjacent 128-output-column rows (m, m+1) into one full 256-byte SIMD vector via
+// asc_deintlv, preserving exact 8-lane datablock == 32-element MXFP8 group alignment:
+//   - Datablocks 0..3 -> Row m   (cols 0..127 -> 4 UE8M0 bytes = 2 int16 SF pairs)
+//   - Datablocks 4..7 -> Row m+1 (cols 0..127 -> 4 UE8M0 bytes = 2 int16 SF pairs)
+// Writes 256 B of FP8 (two rows) in a single asc_storealign and 4 int16 SF pairs in a single
+// 4-lane asc_scatter; handles odd final row with PAT_VL128 FP8 store + 2-lane SF scatter.
+template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M, bool kExactBf16Clamp = true>
+__simd_vf__ inline void vf_swiglu_quant_pipelined_n256(
+    __ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,
+    __ubuf__ int16_t* output_sf, __ubuf__ float* route_weights,
+    uint32_t valid_m, float activation_clamp,
+    bfloat16_t clamp_pos_bf16, bfloat16_t clamp_neg_bf16
+) {
+    if (valid_m == 0u) return;
+    constexpr uint32_t kNumQuartets = 4u;
+    constexpr uint32_t kOutCols = 128u;
+    static_assert(kBlockN == 256u && kMxSfDivisor == 64u);
+
+    const vector_bool mask_b8 = asc_create_mask_b8(PAT_ALL);
+    const vector_bool mask_b8_half = asc_create_mask_b8(PAT_VL128);
+    const vector_bool mask_b16 = asc_create_mask_b16(PAT_ALL);
+    const vector_bool mask_b32 = asc_create_mask_b32(PAT_ALL);
+    const vector_bool mask_b32_lo = asc_create_mask_b32(PAT_VL32);
+    const vector_bool sf_store_mask_4 = asc_create_mask_b16(PAT_VL4);
+
+    vector_float zero_f;
+    asc_duplicate_scalar(zero_f, 0.0f);
+    vector_uint32_t exponent_mask, inv_scale_bias;
+    asc_duplicate_scalar(exponent_mask, 0x7f800000u);
+    asc_duplicate_scalar(inv_scale_bias, 0x7f000000u);
+
+    vector_int32_t arange_i32;
+    asc_arange(arange_i32, 0);
+    vector_uint32_t group_idx;
+    asc_shiftright_scalar(group_idx, reinterpret_cast<vector_uint32_t&>(arange_i32), 3, mask_b32);
+
+    // 2-row SF scatter offsets: lane 0 -> 0, lane 1 -> STORE_BLOCK_M,
+    //                           lane 2 -> 1, lane 3 -> STORE_BLOCK_M + 1.
+    vector_int16_t arange_i16;
+    asc_arange(arange_i16, static_cast<int16_t>(0));
+    auto& arange_u16 = reinterpret_cast<vector_uint16_t&>(arange_i16);
+    vector_uint16_t one_u16, lane_mod2, lane_div2, sf_store_idx_2row;
+    asc_duplicate_scalar(one_u16, static_cast<uint16_t>(1u));
+    asc_and(lane_mod2, arange_u16, one_u16, mask_b16);
+    asc_shiftright_scalar(lane_div2, arange_u16, 1, mask_b16);
+    asc_mul_scalar(sf_store_idx_2row, lane_mod2, static_cast<uint16_t>(STORE_BLOCK_M), mask_b16);
+    asc_add(sf_store_idx_2row, sf_store_idx_2row, lane_div2, mask_b16);
+
+    vector_bool sf_store_mask_2;
+    asc_eq_scalar(sf_store_mask_2, lane_div2, static_cast<uint16_t>(0u), mask_b16);
+
+    auto* const out_base = reinterpret_cast<__ubuf__ uint8_t*>(output);
+    auto* const out_sf_u16 = reinterpret_cast<__ubuf__ uint16_t*>(output_sf);
+
+    auto compute_pair = [&](uint32_t m0, bool has_second, vector_float out_vec[kNumQuartets]) __aicore__ {
+        const uint32_t m1 = has_second ? (m0 + 1u) : m0;
+        auto* const g0_ptr = input + m0 * kBlockN;
+        auto* const u0_ptr = g0_ptr + kOutCols;
+        auto* const g1_ptr = input + m1 * kBlockN;
+        auto* const u1_ptr = g1_ptr + kOutCols;
+
+        vector_bfloat16_t g0, g1, u0, u1, g_even, g_odd, u_even, u_odd;
+        asc_loadalign(g0, g0_ptr);
+        asc_loadalign(u0, u0_ptr);
+        asc_loadalign(g1, g1_ptr);
+        asc_loadalign(u1, u1_ptr);
+        asc_deintlv(g_even, g_odd, g0, g1);
+        asc_deintlv(u_even, u_odd, u0, u1);
+
+        if constexpr (kExactBf16Clamp) {
+            g_even = asc_min_scalar(g_even, clamp_pos_bf16, mask_b16);
+            g_odd  = asc_min_scalar(g_odd,  clamp_pos_bf16, mask_b16);
+            u_even = asc_min_scalar(u_even, clamp_pos_bf16, mask_b16);
+            u_odd  = asc_min_scalar(u_odd,  clamp_pos_bf16, mask_b16);
+            u_even = asc_max_scalar(u_even, clamp_neg_bf16, mask_b16);
+            u_odd  = asc_max_scalar(u_odd,  clamp_neg_bf16, mask_b16);
+        }
+
+        vector_float gate[kNumQuartets], up[kNumQuartets];
+        asc_bfloat162float(gate[0], g_even, mask_b16);
+        asc_bfloat162float(gate[1], g_odd,  mask_b16);
+        asc_bfloat162float_v2(gate[2], g_even, mask_b16);
+        asc_bfloat162float_v2(gate[3], g_odd,  mask_b16);
+        asc_bfloat162float(up[0], u_even, mask_b16);
+        asc_bfloat162float(up[1], u_odd,  mask_b16);
+        asc_bfloat162float_v2(up[2], u_even, mask_b16);
+        asc_bfloat162float_v2(up[3], u_odd,  mask_b16);
+
+        if constexpr (!kExactBf16Clamp) {
+            #pragma unroll
+            for (uint32_t q = 0u; q < kNumQuartets; ++q) {
+                asc_min_scalar(gate[q], gate[q], activation_clamp, mask_b32);
+                asc_min_scalar(up[q], up[q], activation_clamp, mask_b32);
+                asc_max_scalar(up[q], up[q], -activation_clamp, mask_b32);
+            }
+        }
+        #pragma unroll
+        for (uint32_t q = 0u; q < kNumQuartets; ++q) {
+            asc_exp_sub(out_vec[q], zero_f, gate[q], mask_b32);
+        }
+        #pragma unroll
+        for (uint32_t q = 0u; q < kNumQuartets; ++q) {
+            asc_add_scalar(out_vec[q], out_vec[q], 1.0f, mask_b32);
+        }
+        #pragma unroll
+        for (uint32_t q = 0u; q < kNumQuartets; ++q) {
+            asc_div(out_vec[q], gate[q], out_vec[q], mask_b32);
+        }
+        #pragma unroll
+        for (uint32_t q = 0u; q < kNumQuartets; ++q) {
+            asc_mul(out_vec[q], out_vec[q], up[q], mask_b32);
+        }
+        if constexpr (kApplyRouteWeight) {
+            vector_float rw0, rw1, rw;
+            auto* rw_ptr0 = route_weights + m0;
+            asc_loadalign_brc_postupdate(rw0, rw_ptr0, 1);
+            if (has_second) {
+                asc_loadalign_brc_postupdate(rw1, rw_ptr0, 1);
+                asc_select(rw, rw0, rw1, mask_b32_lo);
+            } else {
+                rw = rw0;
+            }
+            #pragma unroll
+            for (uint32_t q = 0u; q < kNumQuartets; ++q) {
+                asc_mul(out_vec[q], out_vec[q], rw, mask_b32);
+            }
+        }
+    };
+
+    auto quant_store_pair = [&](uint32_t m0, bool has_second, vector_float val[kNumQuartets]) __aicore__ {
+        vector_uint32_t a0, a1, a2, a3, sf_exp;
+        vector_float sf_inv;
+        asc_abs(reinterpret_cast<vector_float&>(a0), val[0], mask_b32);
+        asc_abs(reinterpret_cast<vector_float&>(a1), val[1], mask_b32);
+        asc_abs(reinterpret_cast<vector_float&>(a2), val[2], mask_b32);
+        asc_abs(reinterpret_cast<vector_float&>(a3), val[3], mask_b32);
+        asc_max(a0, a0, a1, mask_b32);
+        asc_max(a2, a2, a3, mask_b32);
+        asc_max(a0, a0, a2, mask_b32);
+        asc_reduce_max_datablock(sf_exp, a0, mask_b32);
+        asc_max_scalar(sf_exp, sf_exp, 0x38d1b717u, mask_b32);
+        asc_add_scalar(sf_exp, sf_exp, 0xfc1fffffu, mask_b32);
+        asc_and(sf_exp, sf_exp, exponent_mask, mask_b32);
+        asc_sub(reinterpret_cast<vector_uint32_t&>(sf_inv), inv_scale_bias, sf_exp, mask_b32);
+        asc_shiftright_scalar(sf_exp, sf_exp, 23, mask_b32);
+        asc_gather(reinterpret_cast<vector_uint32_t&>(sf_inv),
+                   reinterpret_cast<vector_uint32_t&>(sf_inv), group_idx);
+        vector_uint16_t sf_u16;
+        vector_uint8_t sf_bytes;
+        asc_pack_to_low(sf_u16, sf_exp);
+        asc_pack_to_low(sf_bytes, sf_u16);
+        asc_scatter(out_sf_u16 + m0, reinterpret_cast<vector_uint16_t&>(sf_bytes),
+                    sf_store_idx_2row, has_second ? sf_store_mask_4 : sf_store_mask_2);
+        #pragma unroll
+        for (uint32_t q = 0u; q < kNumQuartets; ++q) {
+            asc_mul(val[q], val[q], sf_inv, mask_b32);
+        }
+        vector_fp8_e4m3fn_t fp8[kNumQuartets];
+        asc_float2e4m3_rn_sat(fp8[0], val[0], mask_b8);
+        asc_float2e4m3_rn_sat_v2(fp8[1], val[1], mask_b8);
+        asc_float2e4m3_rn_sat_v3(fp8[2], val[2], mask_b8);
+        asc_float2e4m3_rn_sat_v4(fp8[3], val[3], mask_b8);
+        vector_uint8_t packed01, packed23, packed;
+        asc_or(packed01, reinterpret_cast<vector_uint8_t&>(fp8[0]),
+               reinterpret_cast<vector_uint8_t&>(fp8[1]), mask_b8);
+        asc_or(packed23, reinterpret_cast<vector_uint8_t&>(fp8[2]),
+               reinterpret_cast<vector_uint8_t&>(fp8[3]), mask_b8);
+        asc_or(packed, packed01, packed23, mask_b8);
+        asc_storealign(out_base + m0 * kOutCols, packed, has_second ? mask_b8 : mask_b8_half);
+    };
+
+    for (uint32_t m = 0u; m < valid_m; m += 2u) {
+        const bool has_second = (m + 1u < valid_m);
+        vector_float cur[kNumQuartets];
+        compute_pair(m, has_second, cur);
+        quant_store_pair(m, has_second, cur);
+    }
+}
+
 // Ascend A5 V0 SwiGLU + MXFP8 quantization tile engine.
+// Supports both kBlockN=512 (M128 default) and native kBlockN=256 (M256xN256).
 // Processes one slice (s, a) in tiles of kTileM rows with 2-stage UB double buffering:
-//   ub_gu[2]    : 2 * kTileM * 512 * 2 B  (BF16 gate[0..255] + up[256..511])
-//   ub_x2[2]    : 2 * kTileM * 256 * 1 B  (E4M3FN quantized activation)
-//   ub_sf[2]    : 2 * 4 * kTileM * 2 B    (int16 packed UE8M0 scale pairs)
-//   ub_row_raw  : 2560 B                  (raw 20 B RowDesc AoS for [0..valid-1], 256 B aligned)
-//   ub_alpha    : 512 B                   (extracted FP32 alpha[0..127], 256 B aligned)
-template <uint32_t kTileM = 32u>
+//   ub_gu[2]    : 2 * kTileM * kBlockN * 2 B
+//   ub_x2[2]    : 2 * kTileM * (kBlockN/2) * 1 B
+//   ub_sf[2]    : 2 * (kBlockN/128) * kTileM * 2 B
+//   ub_row_raw  : kBlockM * 20 B (256 B aligned)
+//   ub_alpha    : kBlockM * 4 B  (256 B aligned)
+template <uint32_t kTileM = (kBlockN == 256u && kBlockM >= 64u ? 64u : 32u)>
 struct SwigluTileEngine {
-    static_assert(kTileM == 32u || kTileM == 64u, "kTileM must be 32 or 64 (multiple of 16, divisor of 128)");
+    static_assert(kTileM == 32u || kTileM == 64u || kTileM == 128u,
+                  "kTileM must be 32, 64, or 128 (multiple of 16, divisor of kBlockM)");
     static_assert(kBlockM % kTileM == 0u);
-    static_assert(kBlockN == 512u);
+    static_assert(kBlockN == 512u || kBlockN == 256u);
 
     static constexpr uint32_t kNumStages = 2u;
-    static constexpr uint32_t kNumOutCols = kBlockN / 2u;                   // 256
-    static constexpr uint32_t kNumSFPairs = kNumOutCols / kMxSfDivisor;     // 4
+    static constexpr uint32_t kNumOutCols = kBlockN / 2u;                   // 256 or 128
+    static constexpr uint32_t kNumSFPairs = kNumOutCols / kMxSfDivisor;     // 4 or 2
     static constexpr auto kWriteThroughShare = static_cast<asc_store_l2_cache_mode>(12);
 
     static constexpr ub_ptr<bfloat16_t> ub_gu{kTileM, kBlockN, 0u};
     static constexpr ub_ptr<float8_e4m3_t> ub_x2{kTileM, kNumOutCols, ub_gu.offset(kNumStages)};
     static constexpr ub_ptr<int16_t> ub_sf{kNumSFPairs, kTileM, ub_x2.offset(kNumStages)};
-    static constexpr ub_ptr<uint8_t> ub_row_raw{1u, static_cast<uint32_t>(kRowSlotBytes), ub_sf.offset(kNumStages)};
-    static constexpr ub_ptr<float> ub_alpha{1u, kBlockM, ub_row_raw.offset(1u)};
+    static constexpr uint32_t kRowRawOff =
+        static_cast<uint32_t>((ub_sf.offset(kNumStages) + 255u) & ~255u);
+    static constexpr uint32_t kRowRawAlignedBytes =
+        static_cast<uint32_t>((kRowSlotBytes + 255u) & ~uint64_t{255u});
+    static constexpr ub_ptr<uint8_t> ub_row_raw{1u, kRowRawAlignedBytes, kRowRawOff};
+    static constexpr ub_ptr<float> ub_alpha{1u, kBlockM, kRowRawOff + kRowRawAlignedBytes};
     static_assert(ub_row_raw.addr % 256u == 0u && ub_alpha.addr % 256u == 0u,
                   "Row/Alpha UB buffers must be 256 B vector-aligned");
     static_assert(ub_alpha.offset(1u) <= UBSizeBytes, "SwiGLU UB layout exceeds 256 KiB");
@@ -547,27 +733,54 @@ struct SwigluTileEngine {
             if (gt >= kNumStages) {
                 wait<PIPE_MTE3, PIPE_V>(kOutEmpty, st);
             }
-            if (is_shared) {
-                if (exact_bf16_clamp) {
-                    vf_swiglu_quant_pipelined<false, kTileM, true>(
-                        ub_gu[st].ptr(), ub_x2[st].ptr(), ub_sf[st].ptr(),
-                        nullptr, tile_m, clamp_val, clamp_pos_bf16, clamp_neg_bf16);
+            auto dispatch_quant = [&](bool apply_rw, __ubuf__ float* rw_ptr) __aicore__ {
+                if constexpr (kBlockN == 512u) {
+                    if (!apply_rw) {
+                        if (exact_bf16_clamp) {
+                            vf_swiglu_quant_pipelined<false, kTileM, true>(
+                                ub_gu[st].ptr(), ub_x2[st].ptr(), ub_sf[st].ptr(),
+                                nullptr, tile_m, clamp_val, clamp_pos_bf16, clamp_neg_bf16);
+                        } else {
+                            vf_swiglu_quant_pipelined<false, kTileM, false>(
+                                ub_gu[st].ptr(), ub_x2[st].ptr(), ub_sf[st].ptr(),
+                                nullptr, tile_m, clamp_val, clamp_pos_bf16, clamp_neg_bf16);
+                        }
+                    } else {
+                        if (exact_bf16_clamp) {
+                            vf_swiglu_quant_pipelined<true, kTileM, true>(
+                                ub_gu[st].ptr(), ub_x2[st].ptr(), ub_sf[st].ptr(),
+                                rw_ptr, tile_m, clamp_val, clamp_pos_bf16, clamp_neg_bf16);
+                        } else {
+                            vf_swiglu_quant_pipelined<true, kTileM, false>(
+                                ub_gu[st].ptr(), ub_x2[st].ptr(), ub_sf[st].ptr(),
+                                rw_ptr, tile_m, clamp_val, clamp_pos_bf16, clamp_neg_bf16);
+                        }
+                    }
                 } else {
-                    vf_swiglu_quant_pipelined<false, kTileM, false>(
-                        ub_gu[st].ptr(), ub_x2[st].ptr(), ub_sf[st].ptr(),
-                        nullptr, tile_m, clamp_val, clamp_pos_bf16, clamp_neg_bf16);
+                    if (!apply_rw) {
+                        if (exact_bf16_clamp) {
+                            vf_swiglu_quant_pipelined_n256<false, kTileM, true>(
+                                ub_gu[st].ptr(), ub_x2[st].ptr(), ub_sf[st].ptr(),
+                                nullptr, tile_m, clamp_val, clamp_pos_bf16, clamp_neg_bf16);
+                        } else {
+                            vf_swiglu_quant_pipelined_n256<false, kTileM, false>(
+                                ub_gu[st].ptr(), ub_x2[st].ptr(), ub_sf[st].ptr(),
+                                nullptr, tile_m, clamp_val, clamp_pos_bf16, clamp_neg_bf16);
+                        }
+                    } else {
+                        if (exact_bf16_clamp) {
+                            vf_swiglu_quant_pipelined_n256<true, kTileM, true>(
+                                ub_gu[st].ptr(), ub_x2[st].ptr(), ub_sf[st].ptr(),
+                                rw_ptr, tile_m, clamp_val, clamp_pos_bf16, clamp_neg_bf16);
+                        } else {
+                            vf_swiglu_quant_pipelined_n256<true, kTileM, false>(
+                                ub_gu[st].ptr(), ub_x2[st].ptr(), ub_sf[st].ptr(),
+                                rw_ptr, tile_m, clamp_val, clamp_pos_bf16, clamp_neg_bf16);
+                        }
+                    }
                 }
-            } else {
-                if (exact_bf16_clamp) {
-                    vf_swiglu_quant_pipelined<true, kTileM, true>(
-                        ub_gu[st].ptr(), ub_x2[st].ptr(), ub_sf[st].ptr(),
-                        ub_alpha.ptr() + m0, tile_m, clamp_val, clamp_pos_bf16, clamp_neg_bf16);
-                } else {
-                    vf_swiglu_quant_pipelined<true, kTileM, false>(
-                        ub_gu[st].ptr(), ub_x2[st].ptr(), ub_sf[st].ptr(),
-                        ub_alpha.ptr() + m0, tile_m, clamp_val, clamp_pos_bf16, clamp_neg_bf16);
-                }
-            }
+            };
+            dispatch_quant(!is_shared, is_shared ? nullptr : (ub_alpha.ptr() + m0));
             notify<PIPE_V, PIPE_MTE2>(kGuEmpty, st);
             notify<PIPE_V, PIPE_MTE3>(kOutFull, st);
 

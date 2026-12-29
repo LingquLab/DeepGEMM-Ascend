@@ -162,16 +162,25 @@ __aicore__ constexpr WorkerGroupAssignment assign_worker_group(
     return res;
 }
 
+    // Build bitmask of slices a in [a_begin, a_end) assigned to `group_lid` for block `b`.
+__aicore__ constexpr uint64_t build_worker_slice_mask_range(
+    uint32_t group_lid, uint32_t group_size, uint32_t a_begin, uint32_t a_end, uint32_t rot
+) {
+    if (a_end <= a_begin || group_size == 0u || group_lid >= group_size) return 0ull;
+    const uint32_t span = a_end - a_begin;
+    uint64_t mask = 0ull;
+    const uint32_t start = (group_lid + group_size - (rot % group_size)) % group_size;
+    for (uint32_t off = start; off < span; off += group_size) {
+        mask |= (uint64_t{1} << (a_begin + off));
+    }
+    return mask;
+}
+
 // Build bitmask of slices a in [0, num_a) assigned to `group_lid` for block `b`.
 __aicore__ constexpr uint64_t build_worker_slice_mask(
     uint32_t group_lid, uint32_t group_size, uint32_t num_a, uint32_t rot
 ) {
-    uint64_t mask = 0ull;
-    const uint32_t start = (group_lid + group_size - (rot % group_size)) % group_size;
-    for (uint32_t a = start; a < num_a; a += group_size) {
-        mask |= (uint64_t{1} << a);
-    }
-    return mask;
+    return build_worker_slice_mask_range(group_lid, group_size, 0u, num_a, rot);
 }
 
 // Optional fast-start helper (kFlagSwigluEmitEarlyShared): emit Stage 1b zero-copy shared
@@ -289,8 +298,43 @@ __aicore__ inline bool run_swiglu_pool_impl(
         return false;
     }
 
-    const WorkerGroupAssignment wa = assign_worker_group(local_id, pool_size, B, a_routed);
+    // Optional E2-3 SwiGLU N-half alignment (--gmm-opt bit 15):
+    // When Pool S has workers in both L2 halves (AIV < 32 and AIV >= 32), align Dom 0 SwiGLU
+    // workers to GU slices [0, split_a) and Dom 1 SwiGLU workers to [split_a, num_a) so
+    // GMM1(AIC) -> GU -> SwiGLU(AIV) stays 100% inside the same half-die L2 cache.
+    const bool sw_half_req = ((run.reserved & kOptL2WindowSwigluHalfBit) != 0u) && (a_routed >= 2u);
+    uint32_t my_dom = 0u;
+    uint32_t dom0_sw = 0u;
+    uint32_t dom1_sw = 0u;
+    uint32_t dom_sub_id = 0u;
+    if (sw_half_req) {
+        for (uint32_t phys = 0u; phys < kMaxAIVCores; ++phys) {
+            if (run.pool_map.aiv_pool[phys] != static_cast<uint32_t>(PoolId::kS)) continue;
+            const uint32_t lid = run.pool_map.aiv_local_id[phys];
+            if (lid >= pool_size) continue;
+            const uint32_t dom = (phys >= kMaxAIVCores / 2u) ? 1u : 0u;
+            if (dom == 0u) {
+                if (lid == local_id) { my_dom = 0u; dom_sub_id = dom0_sw; }
+                ++dom0_sw;
+            } else {
+                if (lid == local_id) { my_dom = 1u; dom_sub_id = dom1_sw; }
+                ++dom1_sw;
+            }
+        }
+    }
+    const bool sw_half_aligned = sw_half_req && (dom0_sw > 0u) && (dom1_sw > 0u);
+    const WorkerGroupAssignment wa = sw_half_aligned
+        ? assign_worker_group(
+              dom_sub_id,
+              my_dom == 0u ? dom0_sw : dom1_sw,
+              B,
+              my_dom == 0u ? ((a_routed + 1u) / 2u) : (a_routed / 2u))
+        : assign_worker_group(local_id, pool_size, B, a_routed);
     if (!wa.active) return true;
+    const uint32_t total_active_workers = sw_half_aligned
+        ? (assign_worker_group(0u, dom0_sw, B, (a_routed + 1u) / 2u).active_total +
+           assign_worker_group(0u, dom1_sw, B, a_routed / 2u).active_total)
+        : wa.active_total;
 
     const uint32_t group_max_slots = (B > wa.group_id) ? (1u + (B - 1u - wa.group_id) / wa.num_groups) : 1u;
     const uint32_t win_cap = group_max_slots < kMaxWindowSlots ? group_max_slots : kMaxWindowSlots;
@@ -488,6 +532,7 @@ __aicore__ inline bool run_swiglu_pool_impl(
                     return false;
                 }
 
+                const uint32_t blk_expert = static_cast<uint32_t>(w1 >> 32);
                 const uint32_t num_a =
                     (blk_kind == static_cast<uint32_t>(BlockKind::kShared)) ? a_shared : a_routed;
                 WindowEntry& e = win[k % win_cap];
@@ -497,7 +542,19 @@ __aicore__ inline bool run_swiglu_pool_impl(
                 e.g = g;
                 e.kind = static_cast<uint8_t>(blk_kind);
                 e.valid = static_cast<uint16_t>(blk_valid);
-                e.remaining_mask = build_worker_slice_mask(wa.group_lid, wa.group_size, num_a, k);
+                if (sw_half_aligned && num_a >= 2u) {
+                    const bool parity_alt =
+                        ((run.reserved & kOptL2HalfElasticBit) != 0u) &&
+                        (blk_kind == static_cast<uint32_t>(BlockKind::kRouted)) &&
+                        ((num_a & 1u) != 0u) && ((blk_expert & 1u) != 0u);
+                    const uint32_t split_a = parity_alt ? (num_a / 2u) : ((num_a + 1u) / 2u);
+                    const uint32_t a_begin = (my_dom == 0u) ? 0u : split_a;
+                    const uint32_t a_end = (my_dom == 0u) ? split_a : num_a;
+                    e.remaining_mask =
+                        build_worker_slice_mask_range(wa.group_lid, wa.group_size, a_begin, a_end, k);
+                } else {
+                    e.remaining_mask = build_worker_slice_mask(wa.group_lid, wa.group_size, num_a, k);
+                }
                 if (k + 1u > k_disc_hi) k_disc_hi = k + 1u;
                 if (done_counter == nullptr && local_id == 0u && wa.num_groups == 1u && s < kMaxLocalSlotCache) {
                     slot_num_a[s] = static_cast<uint8_t>(num_a);
@@ -614,7 +671,7 @@ __aicore__ inline bool run_swiglu_pool_impl(
     // once with atomic fetch_add(1); the last worker to reach active_total publishes SEnd = epoch.
     const uint64_t checkout_t0 = (kEnableTrace && trace != nullptr) ? trace->now() : 0ull;
     if (done_counter != nullptr) {
-        if (wa.active_total == 1u) {
+        if (total_active_workers == 1u) {
             MemOps::barrier_ddr();
             MemOps::store32(signal_ptr(run.workspace_base, run.regions.s_end, 0u), ep);
             if constexpr (kEnableTrace) {
@@ -624,7 +681,7 @@ __aicore__ inline bool run_swiglu_pool_impl(
         }
         MemOps::barrier_ddr();
         const uint32_t prev = MemOps::fetch_add32(done_counter, 1u);
-        const uint32_t is_last = (prev + 1u == wa.active_total) ? 1u : 0u;
+        const uint32_t is_last = (prev + 1u == total_active_workers) ? 1u : 0u;
         if (is_last != 0u) {
             MemOps::barrier_ddr();
             MemOps::store32(signal_ptr(run.workspace_base, run.regions.s_end, 0u), ep);
@@ -637,7 +694,7 @@ __aicore__ inline bool run_swiglu_pool_impl(
 
     // Fallback path (no s_private GM slot): worker 0 verifies tail-slot ActReady signals.
     if (local_id == 0u) {
-        const bool multi_worker = (wa.active_total > 1u);
+        const bool multi_worker = (total_active_workers > 1u);
         if (total_nblocks > 0u && multi_worker) {
             const uint32_t tail_count = total_nblocks < B ? total_nblocks : B;
             const uint32_t tail_begin = total_nblocks - tail_count;

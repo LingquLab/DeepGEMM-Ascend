@@ -409,7 +409,9 @@ struct CpuWeightsExpander {
         const uint8_t* w4 = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(layer_idx == 0u ? plan.w4_l1 : plan.w4_l2));
         uint8_t* pool = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(
             plan.workspace_base + (layer_idx == 0u ? plan.w1_pool.offset : plan.w2_pool.offset)));
-        for (uint32_t n = 0u; n < N_blocks; ++n) {
+        const uint32_t n_begin = range.n_begin;
+        const uint32_t n_end = (range.n_end == 0u || range.n_end > N_blocks) ? N_blocks : range.n_end;
+        for (uint32_t n = n_begin; n < n_end; ++n) {
             if (should_stop()) return false;
             for (uint32_t k32 = range.begin; k32 < range.end; ++k32) {
                 const uint64_t so = (layer_idx == 0u) ? w4_l1_k32_slice_byte_offset(expert, n, k32, H, I)
@@ -452,13 +454,16 @@ struct CpuGmmTileExecutor {
             is_sh ? (is_l1 ? cfg.shared_wsf1 : cfg.shared_wsf2) : (is_l1 ? cfg.wsf_l1 : cfg.wsf_l2)));
         const uint32_t wsf_exp = is_sh ? 0u : task.expert;
 
+        constexpr uint32_t kActsPerK = kBlockK / (kBlockN / 2u);
         std::vector<float> acc(static_cast<size_t>(task.valid) * kBlockN, 0.0f);
         for (uint32_t kb = 0u; kb < num_k; ++kb) {
             if (!is_l1) {
-                while (HostAtomicMemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
-                                                           act_ready_flat_idx(task.slot, kb, Amax))) != task.gen) {
-                    if (should_abort()) { rec.err_code = static_cast<uint32_t>(ErrorCode::kWaitTimeout); return; }
-                    std::this_thread::yield();
+                for (uint32_t sub = 0u; sub < kActsPerK; ++sub) {
+                    while (HostAtomicMemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
+                                                               act_ready_flat_idx(task.slot, kb * kActsPerK + sub, Amax))) != task.gen) {
+                        if (should_abort()) { rec.err_code = static_cast<uint32_t>(ErrorCode::kWaitTimeout); return; }
+                        std::this_thread::yield();
+                    }
                 }
                 HostAtomicMemOps::barrier_ddr();
             }
@@ -481,8 +486,10 @@ struct CpuGmmTileExecutor {
                             xsp = *region_ptr<const uint16_t>(cfg.workspace_base, cfg.regions.sf1, sf1_elem_offset(task.slot, m, sp, H) * 2u);
                         }
                     } else {
-                        xr = region_ptr<const uint8_t>(cfg.workspace_base, cfg.regions.x2, x2_byte_offset(task.slot, m, kb, g32 * 32u, Jmax));
-                        xsp = *region_ptr<const uint16_t>(cfg.workspace_base, cfg.regions.sf2, sf2_byte_offset(task.slot, kb, g32 / 2u, m, Jmax));
+                        const uint32_t a_sub = d0 / (kBlockN / 2u);
+                        const uint32_t c_in_a = d0 % (kBlockN / 2u);
+                        xr = region_ptr<const uint8_t>(cfg.workspace_base, cfg.regions.x2, x2_byte_offset(task.slot, m, a_sub, c_in_a, Jmax));
+                        xsp = *region_ptr<const uint16_t>(cfg.workspace_base, cfg.regions.sf2, sf2_byte_offset(task.slot, a_sub, c_in_a / 64u, m, Jmax));
                     }
                     const float xs = ue8m0_to_float(static_cast<uint8_t>(hi ? (xsp >> 8) : (xsp & 0xffu)));
                     float xf[32];
@@ -1264,17 +1271,19 @@ static std::vector<float> compute_golden_expert_row(
                 }
             }
         }
-        float zval[256];
-        for (uint32_t c = 0u; c < 256u; ++c) {
+        constexpr uint32_t kHalfN = kBlockN / 2u;
+        constexpr uint32_t kSfPairsPerSlice = kHalfN / 64u;
+        float zval[kHalfN];
+        for (uint32_t c = 0u; c < kHalfN; ++c) {
             float gate = bf16_to_f32(f32_to_bf16_rne(acc[c]));
-            float up = bf16_to_f32(f32_to_bf16_rne(acc[256u + c]));
+            float up = bf16_to_f32(f32_to_bf16_rne(acc[kHalfN + c]));
             if (gate > lc) gate = lc;
             if (up > lc) up = lc;
             if (up < -lc) up = -lc;
             const float v = (gate / (1.0f + std::exp(-gate))) * up;
             zval[c] = is_shared ? v : (v * alpha);
         }
-        for (uint32_t p = 0u; p < 4u; ++p) {
+        for (uint32_t p = 0u; p < kSfPairsPerSlice; ++p) {
             uint8_t sb[2] = {0u, 0u};
             for (uint32_t half = 0u; half < 2u; ++half) {
                 const uint32_t c0 = p * 64u + half * 32u;
@@ -1282,18 +1291,18 @@ static std::vector<float> compute_golden_expert_row(
                 for (uint32_t i = 0u; i < 32u; ++i) amax = std::max(amax, std::fabs(zval[c0 + i]));
                 float inv_s = 1.0f;
                 sb[half] = compute_ue8m0_scale(amax, inv_s);
-                for (uint32_t i = 0u; i < 32u; ++i) x2_q[a * 256u + c0 + i] = f32_to_e4m3fn_rn_sat(zval[c0 + i] * inv_s);
+                for (uint32_t i = 0u; i < 32u; ++i) x2_q[a * kHalfN + c0 + i] = f32_to_e4m3fn_rn_sat(zval[c0 + i] * inv_s);
             }
-            sf2_q[a * 4u + p] = static_cast<uint16_t>(sb[0]) | (static_cast<uint16_t>(sb[1]) << 8);
+            sf2_q[a * kSfPairsPerSlice + p] = static_cast<uint16_t>(sb[0]) | (static_cast<uint16_t>(sb[1]) << 8);
         }
     }
     std::vector<float> out(H, 0.0f);
     for (uint32_t j = 0u; j < O; ++j) {
         float acc[kBlockN] = {};
-        for (uint32_t a = 0u; a < num_a; ++a) {
-            const uint8_t* wt = w2_ptr + weight_tile_byte_offset(j, a, J);
+        for (uint32_t kb = 0u; kb < J / kBlockK; ++kb) {
+            const uint8_t* wt = w2_ptr + weight_tile_byte_offset(j, kb, J);
             for (uint32_t g32 = 0u; g32 < 8u; ++g32) {
-                const uint32_t d0 = a * 256u + g32 * 32u, sp = d0 / 64u, hi = (d0 / 32u) & 1u;
+                const uint32_t d0 = kb * kBlockK + g32 * 32u, sp = d0 / 64u, hi = (d0 / 32u) & 1u;
                 const float xs = ue8m0_to_float(static_cast<uint8_t>(hi ? (sf2_q[sp] >> 8) : (sf2_q[sp] & 0xffu)));
                 const uint16_t* wsr = wsf2_ptr + wsf_slice_elem_offset(wsf_exp, O, J, j, sp);
                 float xf[32];
@@ -1371,7 +1380,7 @@ static void test_full5_readme_acceptance() {
         if (ex == 2) {
             st.input_x[0] = 0x38u;
             set_w4_elem(st.w4_l1.data(), 1024u, 0u, 0u, 0x2u);
-            set_w4_elem(st.w4_l1.data(), 1024u, 0u, 256u, 0x2u);
+            set_w4_elem(st.w4_l1.data(), 1024u, 0u, kBlockN / 2u, 0x2u);
             set_w4_elem(st.w4_l2.data(), 512u, 0u, 0u, 0x2u);
         }
         wire_full5_channels(ranks, 2u, 4u);
@@ -1879,6 +1888,92 @@ static void test_full5_fused_dc32_sentinel_multi_epoch() {
                 kFusedCombineSendWorkers, kFusedCombineReduceWorkers, DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND);
 }
 
+// Case 10: Full5 Dual-Half L2 Elastic + Window + SwiGLU-Half (E2-3) with balanced DDie0/DDie1 PoolMap
+static void test_full5_elastic_dual_half_l2() {
+    const uint32_t R = 2u, L = 4u, E = R * L, F = 1u, T = 48u, Tmax = 48u, P = 2u, H = 1024u, I = 512u, B = 6u;
+    const uint32_t ng = 8u, nw = 8u, ns = 8u, nc = 8u;
+    for (bool fused : {false, true}) {
+        const uint32_t extra_flags = fused ? kFlagFusedDispatchCombine32 : 0u;
+        const uint32_t nd = fused ? 32u : 8u;
+        const uint32_t use_nc = fused ? 0u : nc;
+        std::vector<std::unique_ptr<Full5Rank>> ranks;
+        std::mt19937 rng(20261229u + (fused ? 100u : 0u));
+        static constexpr uint8_t fp8_vals[4] = {0x38u, 0x3cu, 0xb8u, 0x34u};
+        for (uint32_t r = 0u; r < R; ++r) {
+            ranks.push_back(std::make_unique<Full5Rank>());
+            init_rank(*ranks[r], R, r, E, F, T, Tmax, P, H, I, B, ng, nd, nw, ns, use_nc, 1u,
+                      false, false, 7.0f, extra_flags);
+            auto& st = *ranks[r];
+            // Balanced dual-half PoolMap across DDie 0 (AIC 0..15 / AIV 0..31) & DDie 1 (AIC 16..31 / AIV 32..63)
+            PoolMap pm{};
+            for (uint32_t i = 0u; i < kMaxAICores; ++i) { pm.aic_pool[i] = kNone; pm.aic_local_id[i] = kNone; }
+            for (uint32_t i = 0u; i < kMaxAIVCores; ++i) { pm.aiv_pool[i] = kNone; pm.aiv_local_id[i] = kNone; }
+            pm.pool_size[static_cast<uint32_t>(PoolId::kG)] = ng;
+            for (uint32_t i = 0u; i < ng / 2u; ++i) {
+                pm.aic_pool[i] = static_cast<uint32_t>(PoolId::kG);
+                pm.aic_local_id[i] = i;
+                pm.aic_pool[deep_gemm::kNumAICoresPerDomain + i] = static_cast<uint32_t>(PoolId::kG);
+                pm.aic_local_id[deep_gemm::kNumAICoresPerDomain + i] = ng / 2u + i;
+            }
+            uint32_t c0 = 0u, c1 = 32u;
+            pm.pool_size[static_cast<uint32_t>(PoolId::kW)] = nw;
+            for (uint32_t i = 0u; i < nw / 2u; ++i) {
+                pm.aiv_pool[c0] = static_cast<uint32_t>(PoolId::kW); pm.aiv_local_id[c0++] = i;
+                pm.aiv_pool[c1] = static_cast<uint32_t>(PoolId::kW); pm.aiv_local_id[c1++] = nw / 2u + i;
+            }
+            pm.pool_size[static_cast<uint32_t>(PoolId::kS)] = ns;
+            for (uint32_t i = 0u; i < ns / 2u; ++i) {
+                pm.aiv_pool[c0] = static_cast<uint32_t>(PoolId::kS); pm.aiv_local_id[c0++] = i;
+                pm.aiv_pool[c1] = static_cast<uint32_t>(PoolId::kS); pm.aiv_local_id[c1++] = ns / 2u + i;
+            }
+            pm.pool_size[static_cast<uint32_t>(PoolId::kD)] = nd;
+            for (uint32_t i = 0u; i < nd / 2u; ++i) {
+                pm.aiv_pool[c0] = static_cast<uint32_t>(PoolId::kD); pm.aiv_local_id[c0++] = i;
+                pm.aiv_pool[c1] = static_cast<uint32_t>(PoolId::kD); pm.aiv_local_id[c1++] = nd / 2u + i;
+            }
+            pm.pool_size[static_cast<uint32_t>(PoolId::kC)] = use_nc;
+            for (uint32_t i = 0u; i < use_nc / 2u; ++i) {
+                pm.aiv_pool[c0] = static_cast<uint32_t>(PoolId::kC); pm.aiv_local_id[c0++] = i;
+                pm.aiv_pool[c1] = static_cast<uint32_t>(PoolId::kC); pm.aiv_local_id[c1++] = use_nc / 2u + i;
+            }
+            st.cfg.pool_map = pm;
+            st.cfg.reserved |= (kOptL2HalfElasticBit | kOptL2WindowSwigluHalfBit);
+
+            for (auto& v : st.input_x) v = fp8_vals[rng() % 4u];
+            for (uint32_t i = 0u; i < st.w4_l1.sz; ++i) st.w4_l1.data()[i] = static_cast<uint8_t>((rng() & 3u) | ((rng() & 3u) << 4));
+            for (uint32_t i = 0u; i < st.w4_l2.sz; ++i) st.w4_l2.data()[i] = static_cast<uint8_t>((rng() & 3u) | ((rng() & 3u) << 4));
+            for (auto& v : st.shared_w1) v = fp8_vals[rng() % 4u];
+            for (auto& v : st.shared_w2) v = fp8_vals[rng() % 4u];
+            for (uint32_t t = 0u; t < T; ++t) {
+                // Skewed routing with empty local expert 2 on each rank
+                const uint32_t base_r = (t % 3u == 0u) ? r : (r ^ 1u);
+                const uint32_t el0 = (t % 4u == 0u) ? 0u : ((t % 4u == 1u) ? 1u : 3u);
+                const uint32_t el1 = (el0 == 3u) ? 0u : 3u;
+                st.topk_idx[t * P + 0u] = static_cast<int64_t>(base_r * L + el0);
+                st.topk_idx[t * P + 1u] = static_cast<int64_t>((base_r ^ 1u) * L + el1);
+                st.topk_weights[t * P + 0u] = 0.6f;
+                st.topk_weights[t * P + 1u] = 0.4f;
+            }
+        }
+        wire_full5_channels(ranks, nd, use_nc);
+        launch_cluster_full5(ranks);
+        for (uint32_t r = 0u; r < R; ++r) {
+            const auto& st = *ranks[r];
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.d_end, 0u) == 1u);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.w_end, 0u) == 1u);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.g_end, 0u) == 1u);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.s_end, 0u) == 1u);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.c_end, 0u) == 1u);
+            const uint32_t local_rt = *region_ptr<const uint32_t>(
+                st.cfg.workspace_base, st.cfg.regions.g_private, kGmmHeaderStatLocalRoutedOff);
+            CHECK(local_rt > 0u);
+        }
+        verify_cluster_output_y(ranks);
+    }
+    std::printf("[PASS] test_full5_elastic_dual_half_l2 (kBlockM=%u, kBlockN=%u, standard & fused_dc32, E2-3)\n",
+                kBlockM, kBlockN);
+}
+
 }  // namespace
 
 int main() {
@@ -1891,6 +1986,7 @@ int main() {
     test_full5_swiglu_early_shared();
     test_full5_fused_dc32_end_to_end();
     test_full5_fused_dc32_sentinel_multi_epoch();
+    test_full5_elastic_dual_half_l2();
     std::printf("ALL Stage 4 FULL 5-POOL (D+W+G+S+C) CPU integration tests PASSED.\n");
     return 0;
 }

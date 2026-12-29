@@ -82,6 +82,38 @@ inline constexpr uint32_t kWeightLayers = 2u;
 inline constexpr uint32_t kAllPoolsMask = (1u << kNumPools) - 1u;
 inline constexpr uint64_t kSwigluPrivateSyncBytes = kSignalStrideBytes;  // 128 B (MM-017 / S-V2-01)
 
+// RunConfig::reserved (--gmm-opt) feature toggle bits (bits 0..10 used by legacy GMM/W tuning):
+//   - bit 11 (2048):  reserved for W resident6 mode compatibility
+//   - bit 12 (4096):  Scheme A 2-block (2xM128 -> M256xN256) weight-sharing GMM with M128xN512 fallback
+//   - bit 13 (8192):  E2-1 static half-domain W<->AIC locality (strict_home_domain=true, no steal)
+//   - bit 14 (16384): E2-2 elastic dual-half L2 affinity (decoupled half admission, per-half WReady,
+//                     feedback-driven dynamic split_n(e), Shared elastic fill, controlled tail steal)
+//   - bit 15 (32768): E2-3 L2 sliding-window W pacing (K_win=2 experts) + SwiGLU N-half alignment
+inline constexpr uint32_t kOptWResident6Bit = 1u << 11;
+inline constexpr uint32_t kOptGmmM256N256Bit = 1u << 12;
+inline constexpr uint32_t kOptL2HalfStrictBit = 1u << 13;
+inline constexpr uint32_t kOptL2HalfElasticBit = 1u << 14;
+inline constexpr uint32_t kOptL2WindowSwigluHalfBit = 1u << 15;
+
+// ABI-locked offsets inside GmmPoolHeader / GmmPoolHeader2B (RegionTable::g_private)
+// so Pool W can read real-time per-domain backlog without circular header dependencies.
+inline constexpr uint64_t kGmmHeaderPendingDom0Off = 6ull * kSignalStrideBytes;
+inline constexpr uint64_t kGmmHeaderPendingDom1Off = 7ull * kSignalStrideBytes;
+inline constexpr uint64_t kGmmHeaderStatLocalRoutedOff = 8ull * kSignalStrideBytes;
+inline constexpr uint64_t kGmmHeaderStatCrossRoutedOff = 9ull * kSignalStrideBytes;
+inline constexpr uint64_t kGmmHeaderStatSharedStealsOff = 10ull * kSignalStrideBytes;
+inline constexpr uint64_t kGmmHeaderMinFeedbackBytes = 11ull * kSignalStrideBytes;
+
+// Per-half WReady sub-word indices inside each 128 B w1_ready[e] / w2_ready[e] SignalSlot:
+//   word 0 (offset 0):  legacy full-expert ready (1u)
+//   word 1 (offset 4):  Domain 0 half-ready (1u)
+//   word 2 (offset 8):  Domain 1 half-ready (1u)
+//   word 3 (offset 12): published split_n + 1u (0u means default (n_blocks + 1u) / 2u)
+inline constexpr uint32_t kWReadyWordFull = 0u;
+inline constexpr uint32_t kWReadyWordDom0 = 1u;
+inline constexpr uint32_t kWReadyWordDom1 = 2u;
+inline constexpr uint32_t kWReadyWordSplitPlus1 = 3u;
+
 // Optional RunConfig::flags bit 6: delegate Stage 1b early zero-copy shared block emission
 // (b in [0, early_shared_blocks), g = 1) from Pool D (Dispatch) to Pool S (SwiGLU), so Pool D
 // starts route scanning & network TX at t = 0 while idle Pool S cores publish BlockDesc/RowDesc

@@ -21,6 +21,7 @@
 #include <deep_gemm/megamoe_pooled/common.hpp>
 #include <deep_gemm/megamoe_pooled/dispatch/config.hpp>
 #include <deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp>
+#include <deep_gemm/megamoe_pooled/gmm/gmm_m256n256.hpp>
 #include <deep_gemm/megamoe_pooled/weights/config.hpp>
 
 #include <acl/acl.h>
@@ -361,7 +362,7 @@ Full5Options parse_args(int argc, char** argv) {
 //     Pool C = 0 dedicated AIVs.
 //   - Legacy 32G+16W+16D+16S+16C and arbitrary nw+nd+ns+nc <= 64 splits.
 p::PoolMap make_full5_pool_map(uint32_t ng, uint32_t nw, uint32_t nd, uint32_t ns, uint32_t nc,
-                               bool fused_dc32 = false) {
+                               bool fused_dc32 = false, bool l2_half_split = false) {
     p::PoolMap pm{};
     for (uint32_t i = 0u; i < p::kMaxAICores; ++i) { pm.aic_pool[i] = p::kNone; pm.aic_local_id[i] = p::kNone; }
     for (uint32_t i = 0u; i < p::kMaxAIVCores; ++i) { pm.aiv_pool[i] = p::kNone; pm.aiv_local_id[i] = p::kNone; }
@@ -373,6 +374,48 @@ p::PoolMap make_full5_pool_map(uint32_t ng, uint32_t nw, uint32_t nd, uint32_t n
     }
 
     if (fused_dc32) {
+        if (l2_half_split) {
+            // Balanced non-consecutive dual-half placement across Dom 0 (AIV 0..31) & Dom 1 (AIV 32..63):
+            //   - Comm (Pool D: 16 TX/Send in Dom 0, 16 RX/Reduce in Dom 1) on odd AIVs
+            //   - Pool W (8+8) on stride-4 even AIVs (0,4..28 & 32,36..60)
+            //   - Pool S (8+8) on stride-4 even AIVs (2,6..30 & 34,38..62)
+            pm.pool_size[static_cast<uint32_t>(p::PoolId::kD)] = nd;
+            const uint32_t nd_d0 = std::min(nd, 16u);
+            for (uint32_t i = 0u; i < nd_d0; ++i) {
+                const uint32_t aiv = 2u * i + 1u;
+                pm.aiv_pool[aiv] = static_cast<uint32_t>(p::PoolId::kD);
+                pm.aiv_local_id[aiv] = i;
+            }
+            for (uint32_t i = nd_d0; i < nd; ++i) {
+                const uint32_t aiv = 32u + 2u * (i - nd_d0) + 1u;
+                pm.aiv_pool[aiv] = static_cast<uint32_t>(p::PoolId::kD);
+                pm.aiv_local_id[aiv] = i;
+            }
+            pm.pool_size[static_cast<uint32_t>(p::PoolId::kW)] = nw;
+            pm.pool_size[static_cast<uint32_t>(p::PoolId::kS)] = ns;
+            const uint32_t nw_d0 = std::min((nw + 1u) / 2u, 8u);
+            const uint32_t nw_d1 = nw - nw_d0;
+            for (uint32_t i = 0u; i < nw_d0; ++i) {
+                pm.aiv_pool[4u * i] = static_cast<uint32_t>(p::PoolId::kW);
+                pm.aiv_local_id[4u * i] = i;
+            }
+            for (uint32_t i = 0u; i < nw_d1; ++i) {
+                pm.aiv_pool[32u + 4u * i] = static_cast<uint32_t>(p::PoolId::kW);
+                pm.aiv_local_id[32u + 4u * i] = nw_d0 + i;
+            }
+            const uint32_t ns_d0 = std::min((ns + 1u) / 2u, 8u);
+            const uint32_t ns_d1 = ns - ns_d0;
+            for (uint32_t i = 0u; i < ns_d0; ++i) {
+                pm.aiv_pool[4u * i + 2u] = static_cast<uint32_t>(p::PoolId::kS);
+                pm.aiv_local_id[4u * i + 2u] = i;
+            }
+            for (uint32_t i = 0u; i < ns_d1; ++i) {
+                pm.aiv_pool[32u + 4u * i + 2u] = static_cast<uint32_t>(p::PoolId::kS);
+                pm.aiv_local_id[32u + 4u * i + 2u] = ns_d0 + i;
+            }
+            pm.pool_size[static_cast<uint32_t>(p::PoolId::kC)] = 0u;
+            return pm;
+        }
         pm.pool_size[static_cast<uint32_t>(p::PoolId::kW)] = nw;
         for (uint32_t i = 0u; i < nw; ++i) {
             pm.aiv_pool[2u * i] = static_cast<uint32_t>(p::PoolId::kW);
@@ -1925,7 +1968,9 @@ void execute(Runtime& rt, const Full5Options& o) {
     run.shape.intermediate_hidden = o.intermediate;
     run.shape.num_block_slots = B;
     const bool fused = o.fused_dc32();
-    run.pool_map = make_full5_pool_map(o.ng, o.nw, o.nd, o.ns, o.nc, fused);
+    const bool l2_half_split =
+        (o.gmm_opt & (p::kOptL2HalfStrictBit | p::kOptL2HalfElasticBit)) != 0u;
+    run.pool_map = make_full5_pool_map(o.ng, o.nw, o.nd, o.ns, o.nc, fused, l2_half_split);
     if (fused) run.flags |= p::kFlagFusedDispatchCombine32;
     run.output_is_fp32 = o.fp32 ? 1u : 0u;
     run.enable_rms_norm = o.rms ? 1u : 0u;
@@ -1943,7 +1988,8 @@ void execute(Runtime& rt, const Full5Options& o) {
     priv.d_send_staging_bytes = d_priv.d_send_staging_bytes;
     priv.d_recv_inbox_bytes = d_priv.d_recv_inbox_bytes;
     priv.w_private_bytes = w::required_w_private_bytes(o.nw, o.profile != 0u);
-    priv.g_private_bytes = p::gmm_private_bytes(B, o.local_experts);
+    const uint32_t max_n_slices = std::max(run.shape.a_max(), run.shape.num_z_slices());
+    priv.g_private_bytes = p::gmm_private_bytes_for_opt(B, o.local_experts, max_n_slices, run.reserved);
     priv.s_private_bytes = p::kSwigluPrivateSyncBytes;
     priv.c_private_progress_bytes = c_priv.c_private_progress_bytes;
     priv.c_send_staging_bytes = c_priv.c_send_staging_bytes;

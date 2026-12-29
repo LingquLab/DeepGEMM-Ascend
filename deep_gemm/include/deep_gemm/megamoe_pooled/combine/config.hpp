@@ -56,9 +56,12 @@ inline constexpr uint64_t kSentinelStartupBackoffCycles = 18000u;
 inline constexpr uint32_t kWqeBatch = 64u;
 inline constexpr uint32_t kQueueBytes = kWqeBatch * 64u;
 inline constexpr uint32_t kCopyOffset = 2u * kQueueBytes;
-inline constexpr uint32_t kScratchBytes = kCopyOffset + 4096u;
+inline constexpr uint32_t kRowCacheMinScratchBytes =
+    static_cast<uint32_t>((kRowSlotBytes + 128u + 127u) & ~uint64_t{127u});
+inline constexpr uint32_t kScratchBytes =
+    kCopyOffset + (kRowCacheMinScratchBytes > 4096u ? kRowCacheMinScratchBytes : 4096u);
 // Dedicated Send AIVs use only the first 32 B of the synchronous copy
-// scratch for control. Single-AIV synchronous payloads need all 4096 B.
+// scratch for control. Single-AIV synchronous payloads need at least 4096 B.
 inline constexpr uint32_t kRowCacheOffset = kCopyOffset + 128u;
 inline constexpr uint32_t kRowCacheBytes = kScratchBytes - kRowCacheOffset;
 static_assert(kRowCacheOffset + kRowSlotBytes <= kScratchBytes);

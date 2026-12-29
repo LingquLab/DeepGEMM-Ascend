@@ -17,7 +17,8 @@ inline constexpr uint32_t kCmdFinish = 2u;
 inline constexpr uint32_t kCmdAbort = 3u;
 inline constexpr uint32_t kCmdExpandAndFinish = 4u;
 
-inline constexpr uint32_t kDefaultMaxChunkK32 = 5u;  // K160 -> 240 KiB double-buffered UB (verified on A5)
+inline constexpr uint32_t kDefaultMaxChunkK32 =
+    (kBlockN == 256u) ? 10u : 5u;  // 240 KiB double-buffered UB (K160 for N512, K320 for N256)
 
 // 128 B isolated private slot written by coordinator (local_id == 0), read by all W workers.
 // Coordinator writes payload fields -> barrier_ddr -> store32(&step_seq, next_seq).
@@ -146,22 +147,33 @@ __aicore__ inline __gm__ WorkerTimingSlot* worker_timing_slot_ptr(
     );
 }
 
-// K-dimension sharding at K32 (32-row fractal) granularity (MM-016):
-// For H=5120, 16 AIVs -> exact 10 K32 strips = 320 rows per core.
-// For I=2304, 16 AIVs -> 5 or 4 K32 strips = 160 or 128 rows per core (0 idle cores).
+// K-dimension sharding at K32 (32-row fractal) granularity (MM-016) with optional N-range split
+// for dual-domain L2 locality (Dom 0 expands [0, split_n), Dom 1 expands [split_n, n_blocks)).
 struct K32Range {
     uint32_t begin;
     uint32_t end;
+    uint32_t n_begin = 0u;
+    uint32_t n_end = 0u;
 
     __aicore__ constexpr uint32_t count() const { return end > begin ? (end - begin) : 0u; }
+    __aicore__ constexpr uint32_t n_count(uint32_t n_blocks) const {
+        const uint32_t hi = (n_end > 0u && n_end <= n_blocks) ? n_end : n_blocks;
+        return hi > n_begin ? (hi - n_begin) : 0u;
+    }
 };
 
 __aicore__ constexpr K32Range compute_k32_range(uint32_t K, uint32_t local_id, uint32_t pool_size) {
-    if (pool_size == 0u || local_id >= pool_size) return K32Range{0u, 0u};
+    if (pool_size == 0u || local_id >= pool_size) return K32Range{0u, 0u, 0u, 0u};
     const uint32_t total_k32 = K / kMxGroupSize;
     const uint32_t begin = static_cast<uint32_t>((static_cast<uint64_t>(total_k32) * local_id) / pool_size);
     const uint32_t end = static_cast<uint32_t>((static_cast<uint64_t>(total_k32) * (local_id + 1u)) / pool_size);
-    return K32Range{begin, end};
+    return K32Range{begin, end, 0u, 0u};
+}
+
+__aicore__ inline __gm__ uint32_t* w_ready_word_ptr(
+    uint64_t ws_base, const RegionEntry& ready_reg, uint32_t slot, uint32_t word_idx
+) {
+    return signal_ptr(ws_base, ready_reg, slot) + word_idx;
 }
 
 // Exact FP4 (E2M1 / 64) to FP8 (E4M3FN) nibble expansion matching vf_cast_fp4_to_fp8_scaled.
@@ -185,6 +197,7 @@ struct WeightsPlan {
     uint64_t w4_l1;
     uint64_t w4_l2;
     uint64_t timeout_cycles;
+    uint64_t w_dom1_mask;  // Bit i == 1 iff Pool W local_id i resides in L2 Domain 1 (phys AIV >= 32)
 
     RegionEntry w1_pool;
     RegionEntry w2_pool;
@@ -200,6 +213,7 @@ struct WeightsPlan {
     RegionEntry local_stop;
     RegionEntry peer_abort;
     RegionEntry w_private;
+    RegionEntry g_private;
 
     __aicore__ constexpr uint32_t layer_n(uint32_t layer_idx) const {
         return layer_idx == 0u ? (2u * intermediate_hidden) : hidden;
@@ -254,6 +268,14 @@ __aicore__ inline void load_weights_plan(const RunConfig& run, WeightsPlan& plan
     plan.w4_l1 = run.w4_l1;
     plan.w4_l2 = run.w4_l2;
     plan.timeout_cycles = run.timeout_cycles;
+    uint64_t dom1_mask = 0ull;
+    for (uint32_t phys = kMaxAIVCores / 2u; phys < kMaxAIVCores; ++phys) {
+        if (run.pool_map.aiv_pool[phys] == static_cast<uint32_t>(PoolId::kW)) {
+            const uint32_t lid = run.pool_map.aiv_local_id[phys];
+            if (lid < 64u) dom1_mask |= (1ull << lid);
+        }
+    }
+    plan.w_dom1_mask = dom1_mask;
 
     copy_region_scalar(run.regions.w1_pool, plan.w1_pool);
     copy_region_scalar(run.regions.w2_pool, plan.w2_pool);
@@ -269,6 +291,7 @@ __aicore__ inline void load_weights_plan(const RunConfig& run, WeightsPlan& plan
     copy_region_scalar(run.regions.local_stop, plan.local_stop);
     copy_region_scalar(run.regions.peer_abort, plan.peer_abort);
     copy_region_scalar(run.regions.w_private, plan.w_private);
+    copy_region_scalar(run.regions.g_private, plan.g_private);
 }
 
 __aicore__ inline void load_weights_plan_gm(__gm__ const RunConfig* run, WeightsPlan& plan) {
@@ -286,6 +309,14 @@ __aicore__ inline void load_weights_plan_gm(__gm__ const RunConfig* run, Weights
     plan.w4_l1 = run->w4_l1;
     plan.w4_l2 = run->w4_l2;
     plan.timeout_cycles = run->timeout_cycles;
+    uint64_t dom1_mask = 0ull;
+    for (uint32_t phys = kMaxAIVCores / 2u; phys < kMaxAIVCores; ++phys) {
+        if (run->pool_map.aiv_pool[phys] == static_cast<uint32_t>(PoolId::kW)) {
+            const uint32_t lid = run->pool_map.aiv_local_id[phys];
+            if (lid < 64u) dom1_mask |= (1ull << lid);
+        }
+    }
+    plan.w_dom1_mask = dom1_mask;
 
     auto copy_gm_region = [](__gm__ const RegionEntry& src, RegionEntry& dst) {
         dst.offset = src.offset;
@@ -307,6 +338,7 @@ __aicore__ inline void load_weights_plan_gm(__gm__ const RunConfig* run, Weights
     copy_gm_region(run->regions.local_stop, plan.local_stop);
     copy_gm_region(run->regions.peer_abort, plan.peer_abort);
     copy_gm_region(run->regions.w_private, plan.w_private);
+    copy_gm_region(run->regions.g_private, plan.g_private);
 }
 
 }  // namespace deep_gemm::megamoe_pooled::weights

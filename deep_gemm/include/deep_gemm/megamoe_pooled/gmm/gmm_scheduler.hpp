@@ -22,7 +22,52 @@
 
 #include <deep_gemm/megamoe_pooled/common.hpp>
 
+#ifdef __CCE__
+#include <simt_api/asc_simt.h>
+#endif
+
 namespace deep_gemm::megamoe_pooled {
+
+#ifdef __CCE__
+// 1-warp SIMT parallel abort poll for External AIV GMM Dispatcher:
+// replaces serial scalar asc_load_dev across local_stop + Abort[5] + PeerAbort[R].
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_gmm_poll_any_stop(
+    __gm__ uint32_t* local_stop_ptr,
+    __gm__ uint32_t* abort_slots_ptr,
+    __gm__ uint32_t* peer_abort_ptr,
+    uint32_t num_ranks, uint32_t epoch, __ubuf__ uint32_t* out_hit
+) {
+    constexpr uint32_t kSigWords = static_cast<uint32_t>(kSignalStrideBytes / sizeof(uint32_t));
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    bool hit = false;
+    if (lane == 0u) {
+        if (asc_ldcg(local_stop_ptr) == epoch) hit = true;
+    } else if (lane <= kNumPools) {
+        if (asc_ldcg(abort_slots_ptr + (lane - 1u) * kSigWords) == epoch) hit = true;
+    }
+    for (uint32_t r = lane; r < num_ranks && !hit; r += 32u) {
+        if (asc_ldcg(peer_abort_ptr + r * kSigWords) == epoch) hit = true;
+    }
+    const uint32_t mask = asc_ballot(hit);
+    if (lane == 0u) out_hit[0] = mask;
+}
+
+// 1-warp SIMT parallel ActReady poll across all num_a slices (covers A_routed=9 or N256 A_routed=18
+// in a single 32-lane warp instead of serial scalar asc_load_dev loop).
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_gmm_poll_all_act_ready(
+    __gm__ uint32_t* act_row_base, uint32_t start_a, uint32_t num_a,
+    uint32_t exp_g, __ubuf__ uint32_t* out_ok
+) {
+    constexpr uint32_t kSigWords = static_cast<uint32_t>(kSignalStrideBytes / sizeof(uint32_t));
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    bool missing = false;
+    for (uint32_t a = start_a + lane; a < num_a && !missing; a += 32u) {
+        if (asc_ldcg(act_row_base + a * kSigWords) != exp_g) missing = true;
+    }
+    const uint32_t miss_mask = asc_ballot(missing);
+    if (lane == 0u) out_ok[0] = (miss_mask == 0u) ? 1u : 0u;
+}
+#endif
 
 inline constexpr uint32_t kGmmJobRingCap = 256u;
 inline constexpr uint32_t kGmmJobRingMask = kGmmJobRingCap - 1u;
@@ -51,6 +96,7 @@ static_assert(kGmm2WatermarkHi >= 1u);
 enum class GmmTaskFlags : uint32_t {
     kNone = 0u,
     kIsLastWeightReader = 1u << 0,
+    kIsCrossDomainSteal = 1u << 1,
 };
 
 // Avoid alignas(>8) on device stack structs (Bisheng 15.0.5 AIC stack alignment quirk).
@@ -105,6 +151,8 @@ __aicore__ inline uint64_t pack_u32_pair(uint32_t lo, uint32_t hi) {
 }
 
 inline constexpr uint32_t kGmmClaimDoneSentinel = 0x80000000u;
+inline constexpr uint32_t kGmmClaimPendingW = 0xc0000000u;
+inline constexpr uint32_t kElasticTailStealMinTiles = 4u;
 
 // 128 B cache-line-isolated block-layer job entry (512 B total: metadata + dom0 claim + dom1 claim + done).
 // claim_dom0 is initialized to (kGmmClaimDoneSentinel - split_n); claim_dom1 to
@@ -211,6 +259,10 @@ struct GmmJobShadow {
     uint32_t num_tiles;
     uint32_t retired;
     uint32_t kind;
+    uint32_t expert;
+    uint32_t split_n;
+    uint32_t pending_dom_mask;  // bit 0: dom0 waiting WReady; bit 1: dom1 waiting WReady
+    uint32_t reserved;
 };
 
 struct alignas(128) GmmPoolHeader {
@@ -220,6 +272,11 @@ struct alignas(128) GmmPoolHeader {
     SignalSlot worker_err_flag;                  // Non-zero when any worker recorded an error
     SignalSlot aborted_workers;                  // Count of peer workers drained on abort exit
     SignalSlot idle_diag;                        // Packed (rg1|rg2<<8|wx<<16|de<<24) for profiled idle cause
+    SignalSlot pending_work_dom0;                // Real-time unclaimed tiles on Dom 0 (Pool W dynamic split_n feedback)
+    SignalSlot pending_work_dom1;                // Real-time unclaimed tiles on Dom 1 (Pool W dynamic split_n feedback)
+    SignalSlot stat_local_routed;                // End-of-epoch total same-domain routed tiles executed
+    SignalSlot stat_cross_routed;                // End-of-epoch total cross-domain stolen routed tiles executed
+    SignalSlot stat_shared_steals;               // End-of-epoch total cross-domain stolen clean Shared tiles executed
     SignalSlot worker_cursor[kMaxAICores];       // Lazy worker scan_head (for wraparound ABA guard)
     GmmWorkerErrorSlot worker_err[kMaxAICores];  // Error details (fault path only)
     GmmBlockJob jobs[kGmmJobRingCap];            // Lock-free block-job ring (256 * 512 B = 128 KiB)
@@ -242,9 +299,19 @@ struct alignas(128) GmmPoolHeader {
     uint32_t ready_gmm1_count;
     uint32_t ready_gmm2_count;
     uint32_t step_iter;
+    uint32_t pending_dom0_shadow;
+    uint32_t pending_dom1_shadow;
     uint8_t w_ready_seen[2][kMaxLocalExperts];
+    uint8_t w_dom_ready_mask[2][kMaxLocalExperts];  // bit0=dom0, bit1=dom1, bit2=full
+    uint8_t w_split_n[2][kMaxLocalExperts];
+    uint8_t w_free_published[2][kMaxLocalExperts];
     GmmJobShadow job_shadow[kGmmJobRingCap];
 };
+static_assert(offsetof(GmmPoolHeader, pending_work_dom0) == kGmmHeaderPendingDom0Off);
+static_assert(offsetof(GmmPoolHeader, pending_work_dom1) == kGmmHeaderPendingDom1Off);
+static_assert(offsetof(GmmPoolHeader, stat_local_routed) == kGmmHeaderStatLocalRoutedOff);
+static_assert(offsetof(GmmPoolHeader, stat_cross_routed) == kGmmHeaderStatCrossRoutedOff);
+static_assert(offsetof(GmmPoolHeader, stat_shared_steals) == kGmmHeaderStatSharedStealsOff);
 
 // Required bytes for RegionTable::g_private given (B, L)
 __aicore__ constexpr uint64_t gmm_private_bytes(uint32_t num_block_slots, uint32_t num_local_experts) {
@@ -360,10 +427,16 @@ public:
         }
         for (uint32_t layer = 0u; layer < 2u; ++layer) {
             hdr->w_unknown[layer] = L;
+            const uint32_t def_split = ((layer == 0u ? A_routed : O) + 1u) / 2u;
             for (uint32_t e = 0u; e < L; ++e) {
                 hdr->w_ready_seen[layer][e] = 0u;
+                hdr->w_dom_ready_mask[layer][e] = 0u;
+                hdr->w_split_n[layer][e] = static_cast<uint8_t>(def_split);
+                hdr->w_free_published[layer][e] = 0u;
             }
         }
+        hdr->pending_dom0_shadow = 0u;
+        hdr->pending_dom1_shadow = 0u;
         hdr->d_end_seen = 0u;
         hdr->nblocks = 0u;
         hdr->discovered_blocks = 0u;
@@ -466,6 +539,9 @@ public:
                 hdr->job_shadow[idx].num_tiles = A_shared;
                 hdr->job_shadow[idx].retired = 0u;
                 hdr->job_shadow[idx].kind = static_cast<uint32_t>(BlockKind::kShared);
+                hdr->job_shadow[idx].expert = kNone;
+                hdr->job_shadow[idx].split_n = split_n;
+                hdr->job_shadow[idx].pending_dom_mask = 0u;
                 hdr->job_tail_shadow = seq + 1u;
                 ++hdr->active_jobs;
             }
@@ -499,10 +575,16 @@ public:
         }
         for (uint32_t layer = 0u; layer < 2u; ++layer) {
             hdr->w_unknown[layer] = L;
+            const uint32_t def_split = ((layer == 0u ? A_routed : O) + 1u) / 2u;
             for (uint32_t e = 0u; e < L; ++e) {
                 hdr->w_ready_seen[layer][e] = 0u;
+                hdr->w_dom_ready_mask[layer][e] = 0u;
+                hdr->w_split_n[layer][e] = static_cast<uint8_t>(def_split);
+                hdr->w_free_published[layer][e] = 0u;
             }
         }
+        hdr->pending_dom0_shadow = 0u;
+        hdr->pending_dom1_shadow = 0u;
         // Bounded tight catch for SharedBlockEmit (t ~ 7-9 us) BEFORE entering the full
         // B-slot cold-L2 plan_ready[0..B-1] scan in poll_upstream_signals().
         if (early_sh > 0u && hdr->discovered_blocks < early_sh) {
@@ -551,6 +633,28 @@ public:
             return true;
         }
         if (force_full) {
+#ifdef __CCE__
+            if (external_dispatcher) {
+                if ASCEND_IS_AIV {
+                    auto* ub_hit = reinterpret_cast<__ubuf__ uint32_t*>(0u);
+                    asc_vf_call<vf_gmm_poll_any_stop>(
+                        cce::dim3(32u),
+                        signal_ptr(cfg.workspace_base, cfg.regions.local_stop, 0u),
+                        signal_ptr(cfg.workspace_base, cfg.regions.abort_slots, 0u),
+                        signal_ptr(cfg.workspace_base, cfg.regions.peer_abort, 0u),
+                        cfg.shape.num_ranks, cfg.epoch, ub_hit);
+                    asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID7);
+                    asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID7);
+                    asc_sync_data_barrier(DSB_UB);
+                    __asm__ __volatile__("" ::: "memory");
+                    if (ub_hit[0] != 0u) {
+                        trigger_abort(ErrorCode::kOk, ObjectKind::kNone, kNone, 0u, 0u);
+                        return true;
+                    }
+                    return false;
+                }
+            }
+#endif
             if (any_abort_active<MemOps>(cfg)) {
                 trigger_abort(ErrorCode::kOk, ObjectKind::kNone, kNone, 0u, 0u);
                 return true;
@@ -574,6 +678,19 @@ public:
             }
         }
         return false;
+    }
+
+    __aicore__ void maybe_publish_w_free(uint32_t layer_idx, uint32_t e) {
+        if (e >= L || experts[e].count_known == 0u || hdr->w_free_published[layer_idx][e] != 0u) return;
+        const uint32_t retired =
+            (layer_idx == 0u) ? experts[e].w1_retired_blocks : experts[e].w2_retired_blocks;
+        if (retired < experts[e].total_blocks) return;
+        hdr->w_free_published[layer_idx][e] = 1u;
+        const auto& free_reg = (layer_idx == 0u) ? cfg.regions.w1_free : cfg.regions.w2_free;
+        if (free_reg.bytes >= static_cast<uint64_t>(e + 1u) * kSignalStrideBytes) {
+            MemOps::barrier_ddr();
+            MemOps::store32(signal_ptr(cfg.workspace_base, free_reg, e), 1u);
+        }
     }
 
     // Retire completed block-layer jobs from [job_head_shadow .. job_tail_shadow).
@@ -603,6 +720,7 @@ public:
             if (sh.layer == 1u) {
                 if (bt.kind == static_cast<uint32_t>(BlockKind::kRouted)) {
                     ++experts[bt.expert].w1_retired_blocks;
+                    maybe_publish_w_free(0u, bt.expert);
                     mask_set(rt_g2_mask_, sh.slot);
                 } else {
                     mask_set(sh_g2_mask_, sh.slot);
@@ -614,6 +732,7 @@ public:
             } else if (sh.layer == 2u) {
                 if (bt.kind == static_cast<uint32_t>(BlockKind::kRouted)) {
                     ++experts[bt.expert].w2_retired_blocks;
+                    maybe_publish_w_free(1u, bt.expert);
                 }
                 // All O ZReady[s,j]=g and all PIPE_MTE2/PIPE_FIX retired before GDone[s]=g
                 MemOps::barrier_ddr();
@@ -659,6 +778,8 @@ public:
                                       e, cnt, experts[e].discovered_blocks);
                         return progressed;
                     }
+                    maybe_publish_w_free(0u, e);
+                    maybe_publish_w_free(1u, e);
                 } else if (rep != 0u) {
                     trigger_abort(ErrorCode::kGenerationError, ObjectKind::kWeightSlot, e, cfg.epoch, rep);
                     return progressed;
@@ -866,22 +987,91 @@ public:
         return progressed;
     }
 
+    __aicore__ void unlock_pending_dom_jobs(uint32_t layer_idx, uint32_t expert, uint32_t dom) {
+        const uint32_t target_layer = layer_idx + 1u;
+        const uint32_t dom_bit = 1u << dom;
+        const uint32_t head = hdr->job_head_shadow;
+        const uint32_t tail = hdr->job_tail_shadow;
+        bool unlocked = false;
+        for (uint32_t seq = head; seq < tail; ++seq) {
+            const uint32_t idx = seq & kGmmJobRingMask;
+            auto& sh = hdr->job_shadow[idx];
+            if ((sh.retired & 1u) != 0u) continue;
+            if ((sh.pending_dom_mask & dom_bit) == 0u) continue;
+            if (sh.layer != target_layer || sh.expert != expert) continue;
+            auto& job = hdr->jobs[idx];
+            const uint32_t dom_cnt = (dom == 0u) ? sh.split_n : (sh.num_tiles - sh.split_n);
+            __gm__ uint32_t* cp = (dom == 0u) ? &job.claim_dom0.value : &job.claim_dom1.value;
+            MemOps::store32(cp, kGmmClaimDoneSentinel - dom_cnt);
+            sh.pending_dom_mask &= ~dom_bit;
+            unlocked = true;
+        }
+        if (unlocked) {
+            MemOps::barrier_ddr();
+        }
+    }
+
     template <typename OnWeightEvt>
     __aicore__ bool advance_weight_pools_traced(OnWeightEvt&& on_evt) {
         bool progressed = false;
+        const bool l2_elastic = (cfg.reserved & kOptL2HalfElasticBit) != 0u;
         for (uint32_t layer = 0u; layer < 2u; ++layer) {
             if (hdr->w_unknown[layer] == 0u) continue;
             const auto& ready_reg = (layer == 0u) ? cfg.regions.w1_ready : cfg.regions.w2_ready;
+            const uint32_t n_tiles = (layer == 0u) ? A_routed : O;
             for (uint32_t e = 0u; e < L; ++e) {
                 if (hdr->w_ready_seen[layer][e] != 0u) continue;
-                const uint32_t wr = MemOps::load32(signal_ptr(cfg.workspace_base, ready_reg, e));
-                if (wr == 0u) continue;
-                if (wr != 1u) {
+                __gm__ uint32_t* base = signal_ptr(cfg.workspace_base, ready_reg, e);
+                const uint32_t wr = MemOps::load32(base + kWReadyWordFull);
+                if (wr != 0u && wr != 1u) {
                     trigger_abort(ErrorCode::kGenerationError, ObjectKind::kWeightSlot,
                                   layer * L + e, 1u, wr);
                     return progressed;
                 }
+                if (l2_elastic) {
+                    uint8_t cur_mask = hdr->w_dom_ready_mask[layer][e];
+                    const uint32_t d0 = ((cur_mask & 1u) == 0u) ? MemOps::load32(base + kWReadyWordDom0) : 1u;
+                    const uint32_t d1 = ((cur_mask & 2u) == 0u) ? MemOps::load32(base + kWReadyWordDom1) : 1u;
+                    const bool new_d0 = ((cur_mask & 1u) == 0u) && (d0 == 1u || wr == 1u);
+                    const bool new_d1 = ((cur_mask & 2u) == 0u) && (d1 == 1u || wr == 1u);
+                    if (new_d0 || new_d1 || wr == 1u) {
+                        MemOps::barrier_ddr();
+                        const uint32_t sp_pub = MemOps::load32(base + kWReadyWordSplitPlus1);
+                        if (sp_pub > 0u && (sp_pub - 1u) > 0u && (sp_pub - 1u) < n_tiles) {
+                            hdr->w_split_n[layer][e] = static_cast<uint8_t>(sp_pub - 1u);
+                        }
+                        if (new_d0) {
+                            cur_mask |= 1u;
+                            hdr->w_dom_ready_mask[layer][e] = cur_mask;
+                            unlock_pending_dom_jobs(layer, e, 0u);
+                            if (e < 64u) w_ready_mask_[layer] |= (1ull << e);
+                            progressed = true;
+                        }
+                        if (new_d1) {
+                            cur_mask |= 2u;
+                            hdr->w_dom_ready_mask[layer][e] = cur_mask;
+                            unlock_pending_dom_jobs(layer, e, 1u);
+                            if (e < 64u) w_ready_mask_[layer] |= (1ull << e);
+                            progressed = true;
+                        }
+                        if (wr == 1u || (cur_mask & 3u) == 3u) {
+                            hdr->w_dom_ready_mask[layer][e] = cur_mask | 7u;
+                            hdr->w_ready_seen[layer][e] = 1u;
+                            if (e < 64u) w_ready_mask_[layer] |= (1ull << e);
+                            --hdr->w_unknown[layer];
+                            on_evt(layer == 0u ? 8u : 9u, e, 1u, e);
+                            progressed = true;
+                        }
+                    }
+                    continue;
+                }
+                if (wr == 0u) continue;
                 MemOps::barrier_ddr();
+                const uint32_t sp_pub = MemOps::load32(base + kWReadyWordSplitPlus1);
+                if (sp_pub > 0u && (sp_pub - 1u) > 0u && (sp_pub - 1u) < n_tiles) {
+                    hdr->w_split_n[layer][e] = static_cast<uint8_t>(sp_pub - 1u);
+                }
+                hdr->w_dom_ready_mask[layer][e] = 7u;
                 hdr->w_ready_seen[layer][e] = 1u;
                 if (e < 64u) w_ready_mask_[layer] |= (1ull << e);
                 --hdr->w_unknown[layer];
@@ -898,11 +1088,31 @@ public:
 
     __aicore__ bool is_weight_ready_for_block(uint32_t layer_idx, uint32_t expert) const {
         if (expert < 64u) return (w_ready_mask_[layer_idx] & (1ull << expert)) != 0ull;
-        return expert < L && hdr->w_ready_seen[layer_idx][expert] != 0u;
+        if (expert >= L) return false;
+        if ((cfg.reserved & kOptL2HalfElasticBit) != 0u) {
+            return (hdr->w_dom_ready_mask[layer_idx][expert] & 3u) != 0u;
+        }
+        return hdr->w_ready_seen[layer_idx][expert] != 0u;
     }
 
     __aicore__ bool all_act_ready(uint32_t s, uint32_t g, uint32_t num_a, uint32_t start_a = 0u) const {
         const uint32_t Amax = cfg.shape.a_max();
+#ifdef __CCE__
+        if (external_dispatcher && num_a > start_a + 1u) {
+            if ASCEND_IS_AIV {
+                auto* ub_ok = reinterpret_cast<__ubuf__ uint32_t*>(0u);
+                asc_vf_call<vf_gmm_poll_all_act_ready>(
+                    cce::dim3(32u),
+                    signal_ptr(cfg.workspace_base, cfg.regions.act_ready, act_ready_flat_idx(s, 0u, Amax)),
+                    start_a, num_a, g, ub_ok);
+                asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID7);
+                asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID7);
+                asc_sync_data_barrier(DSB_UB);
+                __asm__ __volatile__("" ::: "memory");
+                return ub_ok[0] != 0u;
+            }
+        }
+#endif
         for (uint32_t a = start_a; a < num_a; ++a) {
             if (MemOps::load32(signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
                                           act_ready_flat_idx(s, a, Amax))) != g) {
@@ -924,13 +1134,19 @@ public:
         return true;
     }
 
-    // Count published jobs still having at least one unclaimed tile in the single FIFO ring
-    // (both total and Routed-only in one pass). Cache bit 1 (0x2u) in job_shadow[idx].retired once
-    // both domains are fully claimed so already-claimed executing / Opt-4 deferred-FixSync blocks
-    // spend ZERO DDR loads on future steps and never starve the ring admission window.
-    __aicore__ void count_unclaimed_jobs_pair(uint32_t& out_all, uint32_t& out_routed) {
+    // Count published jobs still having unclaimed tiles, tracking Domain 0 and Domain 1
+    // independently so a lagging half-die NEVER starves the faster half-die under elastic L2
+    // affinity, and publishing live per-domain pending tile counts for Pool W dynamic split_n.
+    __aicore__ void count_unclaimed_jobs_pair(
+        uint32_t& out_all, uint32_t& out_routed,
+        uint32_t& out_routed_dom0, uint32_t& out_routed_dom1
+    ) {
         uint32_t all_cnt = 0u;
         uint32_t routed_cnt = 0u;
+        uint32_t rt_d0 = 0u;
+        uint32_t rt_d1 = 0u;
+        uint32_t tiles_d0 = 0u;
+        uint32_t tiles_d1 = 0u;
         const uint32_t head = hdr->job_head_shadow;
         const uint32_t tail = hdr->job_tail_shadow;
         for (uint32_t seq = head; seq < tail; ++seq) {
@@ -938,36 +1154,66 @@ public:
             auto& sh = hdr->job_shadow[idx];
             if ((sh.retired & 3u) != 0u) continue;
             const auto* job = &hdr->jobs[idx];
-            if (MemOps::load32(&job->claim_dom0.value) < kGmmClaimDoneSentinel ||
-                MemOps::load32(&job->claim_dom1.value) < kGmmClaimDoneSentinel) {
+            const uint32_t c0 = MemOps::load32(&job->claim_dom0.value);
+            const uint32_t c1 = MemOps::load32(&job->claim_dom1.value);
+            const bool u0 = (c0 < kGmmClaimDoneSentinel);
+            const bool u1 = (c1 < kGmmClaimDoneSentinel);
+            const bool p0 = (c0 == kGmmClaimPendingW) || ((sh.pending_dom_mask & 1u) != 0u);
+            const bool p1 = (c1 == kGmmClaimPendingW) || ((sh.pending_dom_mask & 2u) != 0u);
+            if (u0) tiles_d0 += (kGmmClaimDoneSentinel - c0);
+            if (u1) tiles_d1 += (kGmmClaimDoneSentinel - c1);
+            if (u0 || u1 || p0 || p1) {
                 ++all_cnt;
                 if (sh.kind == static_cast<uint32_t>(BlockKind::kRouted)) {
                     ++routed_cnt;
+                    if (u0 || p0) ++rt_d0;
+                    if (u1 || p1) ++rt_d1;
                 }
             } else {
-                sh.retired |= 2u;  // permanently claimed; skip on future steps
+                sh.retired |= 2u;  // permanently claimed on both domains; skip on future steps
             }
+        }
+        if (tiles_d0 != hdr->pending_dom0_shadow) {
+            hdr->pending_dom0_shadow = tiles_d0;
+            MemOps::store32(&hdr->pending_work_dom0.value, tiles_d0);
+        }
+        if (tiles_d1 != hdr->pending_dom1_shadow) {
+            hdr->pending_dom1_shadow = tiles_d1;
+            MemOps::store32(&hdr->pending_work_dom1.value, tiles_d1);
         }
         out_all = all_cnt;
         out_routed = routed_cnt;
+        out_routed_dom0 = rt_d0;
+        out_routed_dom1 = rt_d1;
     }
 
     // Publish ready block-layer jobs into the single FIFO ring with ONE batched DSB_DDR + job_tail store:
     //   - Priority 1: Shared GMM1 & Shared GMM2 (unchanged from d8fe77f, fills Dispatch startup)
     //   - Priority 2/3: Routed GMM1 & GMM2 under bounded UNCLAIMED admission (`routed_cap`),
-    //     ascending-expert locality, Wave-0 bridge cushion, expert-closing W1Free guard,
-    //     and hysteresis watermark (kGmm2WatermarkHi).
+    //     decoupled per-domain admission under kOptL2HalfElasticBit so fast half never stalls.
     __aicore__ bool publish_ready_jobs() {
         if (hdr->ready_gmm1_count == 0u && hdr->ready_gmm2_count == 0u) return false;
         const uint32_t Amax = cfg.shape.a_max();
         const uint32_t start_tail = hdr->job_tail_shadow;
+        const bool l2_elastic = (cfg.reserved & kOptL2HalfElasticBit) != 0u;
         uint32_t unclaimed_all = 0u;
         uint32_t routed_queued = 0u;
+        uint32_t routed_d0 = 0u;
+        uint32_t routed_d1 = 0u;
         if (hdr->num_workers <= 1u) {
             routed_queued = hdr->active_routed_jobs;
             unclaimed_all = hdr->active_jobs;
+            routed_d0 = routed_queued;
+            routed_d1 = routed_queued;
         } else {
-            count_unclaimed_jobs_pair(unclaimed_all, routed_queued);
+            count_unclaimed_jobs_pair(unclaimed_all, routed_queued, routed_d0, routed_d1);
+            if (l2_elastic) {
+                // Decoupled dual-half admission: admit next block whenever EITHER half drops below
+                // cap (bounded by ring headroom), preventing slow-half head-of-line starvation.
+                const uint32_t min_half = (routed_d0 < routed_d1) ? routed_d0 : routed_d1;
+                const uint32_t ring_cap_half = kGmmJobRingCap / 2u;
+                routed_queued = (hdr->active_routed_jobs < ring_cap_half) ? min_half : hdr->active_routed_jobs;
+            }
         }
 
         auto stage_block_job = [&](uint32_t s, uint32_t layer, uint32_t num_tiles, bool allow_w0) __aicore__ -> bool {
@@ -984,7 +1230,20 @@ public:
             }
             const uint32_t seq = hdr->job_tail_shadow;
             const uint32_t idx = seq & kGmmJobRingMask;
-            const uint32_t split_n = (num_tiles + 1u) / 2u;
+            uint32_t split_n = (num_tiles + 1u) / 2u;
+            uint32_t pend_mask = 0u;
+            if (is_routed && bt.expert < L) {
+                const uint32_t l_idx = layer - 1u;
+                const uint32_t pub_sp = hdr->w_split_n[l_idx][bt.expert];
+                if (pub_sp > 0u && pub_sp < num_tiles) {
+                    split_n = pub_sp;
+                }
+                if (l2_elastic) {
+                    const uint8_t dmask = hdr->w_dom_ready_mask[l_idx][bt.expert];
+                    if ((dmask & 1u) == 0u && split_n > 0u) pend_mask |= 1u;
+                    if ((dmask & 2u) == 0u && num_tiles > split_n) pend_mask |= 2u;
+                }
+            }
 
             GmmBlockJobMeta m{};
             m.slot = s;
@@ -1002,8 +1261,10 @@ public:
 
             auto& job = hdr->jobs[idx];
             store_block_job_meta<MemOps>(&job, m);
-            MemOps::store32(&job.claim_dom0.value, kGmmClaimDoneSentinel - split_n);
-            MemOps::store32(&job.claim_dom1.value, kGmmClaimDoneSentinel - (num_tiles - split_n));
+            MemOps::store32(&job.claim_dom0.value,
+                            ((pend_mask & 1u) != 0u) ? kGmmClaimPendingW : (kGmmClaimDoneSentinel - split_n));
+            MemOps::store32(&job.claim_dom1.value,
+                            ((pend_mask & 2u) != 0u) ? kGmmClaimPendingW : (kGmmClaimDoneSentinel - (num_tiles - split_n)));
             MemOps::store32(&job.done_tiles.value, 0u);
 
             hdr->job_shadow[idx].slot = s;
@@ -1012,6 +1273,9 @@ public:
             hdr->job_shadow[idx].num_tiles = num_tiles;
             hdr->job_shadow[idx].retired = 0u;
             hdr->job_shadow[idx].kind = bt.kind;
+            hdr->job_shadow[idx].expert = bt.expert;
+            hdr->job_shadow[idx].split_n = split_n;
+            hdr->job_shadow[idx].pending_dom_mask = pend_mask;
 
             hdr->job_tail_shadow = seq + 1u;
             ++hdr->active_jobs;
@@ -1541,20 +1805,40 @@ __aicore__ inline void run_gmm_worker(
     auto* const local_stop_sig = signal_ptr(cfg.workspace_base, cfg.regions.local_stop, 0u);
     const uint32_t ng = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)];
 
-    // Resolve this worker's Locality Domain [0, 1] directly from PoolMap (zero GM traffic)
+    // Resolve this worker's Locality Domain [0, 1] and per-domain compute worker counts from PoolMap.
     uint32_t my_dom = 0u;
+    uint32_t dom0_workers = 0u;
+    uint32_t dom1_workers = 0u;
     for (uint32_t phys = 0u; phys < kMaxAICores; ++phys) {
-        if (cfg.pool_map.aic_pool[phys] == static_cast<uint32_t>(PoolId::kG) &&
-            cfg.pool_map.aic_local_id[phys] == worker_id) {
-            my_dom = phys / kNumAICoresPerDomain;
-            break;
+        if (cfg.pool_map.aic_pool[phys] == static_cast<uint32_t>(PoolId::kG)) {
+            const uint32_t dom = phys / kNumAICoresPerDomain;
+            if (dom == 0u) ++dom0_workers;
+            else ++dom1_workers;
+            if (cfg.pool_map.aic_local_id[phys] == worker_id) {
+                my_dom = dom;
+            }
         }
     }
+    const uint32_t min_dom0 = (!external_dispatcher && ng > 1u) ? 2u : 1u;
+    const bool dual_dom_aic = (dom0_workers >= min_dom0) && (dom1_workers >= 1u);
+    const bool l2_strict = dual_dom_aic && ((cfg.reserved & kOptL2HalfStrictBit) != 0u) &&
+                           ((cfg.reserved & kOptL2HalfElasticBit) == 0u);
+    const bool l2_elastic = dual_dom_aic && ((cfg.reserved & kOptL2HalfElasticBit) != 0u);
 
     uint32_t scan_head = 0u;
     uint32_t dom_scan_head = 0u;
     uint32_t known_tail = 0u;
     uint32_t published_cursor = 0u;
+    uint32_t stat_local_rt = 0u;
+    uint32_t stat_cross_rt = 0u;
+    uint32_t stat_sh_steal = 0u;
+
+    auto flush_worker_stats = [&]() __aicore__ {
+        if (stat_local_rt != 0u) MemOps::fetch_add32(&hdr->stat_local_routed.value, stat_local_rt);
+        if (stat_cross_rt != 0u) MemOps::fetch_add32(&hdr->stat_cross_routed.value, stat_cross_rt);
+        if (stat_sh_steal != 0u) MemOps::fetch_add32(&hdr->stat_shared_steals.value, stat_sh_steal);
+        stat_local_rt = stat_cross_rt = stat_sh_steal = 0u;
+    };
 
     auto sync_cursor = [&](bool force) __aicore__ {
         if ((force && published_cursor != scan_head) ||
@@ -1599,7 +1883,8 @@ __aicore__ inline void run_gmm_worker(
             while (dom_scan_head < known_tail) {
                 auto* job = &hdr->jobs[dom_scan_head & kGmmJobRingMask];
                 __gm__ uint32_t* cp = (my_dom == 0u) ? &job->claim_dom0.value : &job->claim_dom1.value;
-                if (MemOps::load32(cp) < kGmmClaimDoneSentinel) break;
+                const uint32_t cv = MemOps::load32(cp);
+                if (cv < kGmmClaimDoneSentinel || cv == kGmmClaimPendingW) break;
                 ++dom_scan_head;
             }
         }
@@ -1620,14 +1905,15 @@ __aicore__ inline void run_gmm_worker(
             return last_meta;
         };
 
-        auto try_job_dom = [&](uint32_t seq, uint32_t d) __aicore__ -> bool {
+        auto try_job_dom = [&](uint32_t seq, uint32_t d, bool only_shared, bool is_steal) __aicore__ -> bool {
             const uint32_t idx = seq & kGmmJobRingMask;
             auto* job = &hdr->jobs[idx];
             __gm__ uint32_t* claim_ptr = (d == 0u) ? &job->claim_dom0.value : &job->claim_dom1.value;
             if (MemOps::load32(claim_ptr) >= kGmmClaimDoneSentinel) return false;
-            if (is_w0_multi) {
+            if (is_w0_multi || only_shared) {
                 const GmmBlockJobMeta& m = load_cached_meta(seq, job);
-                if (m.allow_w0 == 0u) return false;
+                if (is_w0_multi && m.allow_w0 == 0u) return false;
+                if (only_shared && m.kind != static_cast<uint32_t>(BlockKind::kShared)) return false;
                 const uint32_t raw = MemOps::fetch_add32(claim_ptr, 1u);
                 if (raw >= kGmmClaimDoneSentinel) return false;
                 const uint32_t dom_cnt = (d == 0u) ? m.split_n : (m.num_tiles - m.split_n);
@@ -1641,8 +1927,14 @@ __aicore__ inline void run_gmm_worker(
                 out_task.first = m.first;
                 out_task.valid = m.valid;
                 out_task.n_tile = dom_base + (raw - (kGmmClaimDoneSentinel - dom_cnt));
-                out_task.flags = m.flags;
+                out_task.flags = m.flags | (is_steal ? static_cast<uint32_t>(GmmTaskFlags::kIsCrossDomainSteal) : 0u);
                 out_job_idx = idx;
+                if (m.kind == static_cast<uint32_t>(BlockKind::kRouted)) {
+                    if (is_steal) ++stat_cross_rt;
+                    else ++stat_local_rt;
+                } else if (is_steal) {
+                    ++stat_sh_steal;
+                }
                 return true;
             }
             // Workers 1..N_G-1: claim atomically first so contended races spend zero metadata GM loads.
@@ -1660,24 +1952,38 @@ __aicore__ inline void run_gmm_worker(
                 out_task.first = m.first;
                 out_task.valid = m.valid;
                 out_task.n_tile = dom_base + (raw - (kGmmClaimDoneSentinel - dom_cnt));
-                out_task.flags = m.flags;
+                out_task.flags = m.flags | (is_steal ? static_cast<uint32_t>(GmmTaskFlags::kIsCrossDomainSteal) : 0u);
                 out_job_idx = idx;
+                if (m.kind == static_cast<uint32_t>(BlockKind::kRouted)) {
+                    if (is_steal) ++stat_cross_rt;
+                    else ++stat_local_rt;
+                } else if (is_steal) {
+                    ++stat_sh_steal;
+                }
                 return true;
             }
             return false;
         };
 
         // Pass 0: Home Locality Domain with 2-way staggered probing (and stale-tail retry)
+        bool saw_pending_home = false;
         for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
             const uint32_t avail_home = known_tail - dom_scan_head;
             if (avail_home > 0u) {
+                saw_pending_home = false;
                 const uint32_t stagger = (avail_home >= 2u) ? (worker_id & 1u) : 0u;
                 uint32_t seq = dom_scan_head + stagger;
                 for (uint32_t off = 0u; off < avail_home; ++off) {
-                    if (try_job_dom(seq, my_dom)) return true;
+                    auto* job = &hdr->jobs[seq & kGmmJobRingMask];
+                    __gm__ uint32_t* cp = (my_dom == 0u) ? &job->claim_dom0.value : &job->claim_dom1.value;
+                    if (MemOps::load32(cp) == kGmmClaimPendingW) {
+                        saw_pending_home = true;
+                    } else if (try_job_dom(seq, my_dom, false, false)) {
+                        return true;
+                    }
                     if (++seq == known_tail) seq = dom_scan_head;
                 }
-                if (!is_w0_multi) {
+                if (!is_w0_multi && !saw_pending_home) {
                     dom_scan_head = known_tail;
                 }
             }
@@ -1687,22 +1993,58 @@ __aicore__ inline void run_gmm_worker(
             known_tail = t_now;
         }
 
-        // Pass 1: Cross-domain work stealing when home domain has no remaining tiles
+        // E2-1 ablation: strict fixed half-domain (no cross-domain stealing at all)
+        if (l2_strict) {
+            if (!is_w0_multi && dom_scan_head > scan_head) {
+                scan_head = dom_scan_head;
+                sync_cursor(false);
+            }
+            return false;
+        }
+
         const uint32_t other_dom = my_dom ^ 1u;
         if (!is_w0_multi) {
             while (scan_head < dom_scan_head) {
                 auto* job = &hdr->jobs[scan_head & kGmmJobRingMask];
                 __gm__ uint32_t* ocp = (other_dom == 0u) ? &job->claim_dom0.value : &job->claim_dom1.value;
-                if (MemOps::load32(ocp) < kGmmClaimDoneSentinel) break;
+                const uint32_t ov = MemOps::load32(ocp);
+                if (ov < kGmmClaimDoneSentinel || ov == kGmmClaimPendingW) break;
                 ++scan_head;
                 sync_cursor(false);
             }
         }
+
+        // E2-2 / E2-3 Elastic Dual-Half Fallback:
+        //   Tier 1 (zero dirty CopyBack cost): steal clean-weight Shared tiles from peer domain.
+        //   Tier 3 (controlled tail steal): only if peer domain still holds >= kElasticTailStealMinTiles
+        //           unclaimed tiles (preventing tail starvation), steal from newest tail job with
+        //           NORMAL_FIRST_VICTIM (kIsCrossDomainSteal).
+        if (l2_elastic) {
+            for (uint32_t seq = scan_head; seq < known_tail; ++seq) {
+                if (try_job_dom(seq, other_dom, /*only_shared=*/true, /*is_steal=*/true)) return true;
+            }
+            const uint32_t peer_pending = MemOps::load32(
+                other_dom == 0u ? &hdr->pending_work_dom0.value : &hdr->pending_work_dom1.value);
+            if (peer_pending >= kElasticTailStealMinTiles && known_tail > scan_head) {
+                for (uint32_t seq = known_tail; seq > scan_head; --seq) {
+                    if (try_job_dom(seq - 1u, other_dom, /*only_shared=*/false, /*is_steal=*/true)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        // Baseline Pass 1: unconditional cross-domain work stealing when home domain has no tiles
         for (uint32_t seq = scan_head; seq < known_tail; ++seq) {
-            if (try_job_dom(seq, other_dom)) return true;
+            if (try_job_dom(seq, other_dom, /*only_shared=*/false, /*is_steal=*/true)) return true;
             if (!is_w0_multi && seq == scan_head && seq < dom_scan_head) {
-                ++scan_head;
-                sync_cursor(false);
+                auto* job = &hdr->jobs[seq & kGmmJobRingMask];
+                __gm__ uint32_t* ocp = (other_dom == 0u) ? &job->claim_dom0.value : &job->claim_dom1.value;
+                if (MemOps::load32(ocp) != kGmmClaimPendingW) {
+                    ++scan_head;
+                    sync_cursor(false);
+                }
             }
         }
         return false;
@@ -1798,6 +2140,7 @@ __aicore__ inline void run_gmm_worker(
             }
         }
         executor.flush_pending();
+        flush_worker_stats();
         sync_cursor(true);
         return;
     }
@@ -1908,6 +2251,7 @@ __aicore__ inline void run_gmm_worker(
     }
 
     executor.flush_pending();
+    flush_worker_stats();
     sync_cursor(true);
     if (MemOps::load32(&hdr->pool_shutdown.value) == 2u) {
         MemOps::barrier_ddr();

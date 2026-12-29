@@ -65,6 +65,14 @@ if [[ -n ${COMBINE_SLICE_CHANNELS:-} ]]; then
     kernel_flags+=(-DDEEP_GEMM_COMBINE_SLICE_CHANNELS="$COMBINE_SLICE_CHANNELS")
     host_flags+=(-DDEEP_GEMM_COMBINE_SLICE_CHANNELS="$COMBINE_SLICE_CHANNELS")
 fi
+if [[ -n ${BLOCK_M:-} ]]; then
+    kernel_flags+=(-DDEEP_GEMM_POOLED_BLOCK_M="${BLOCK_M}u")
+    host_flags+=(-DDEEP_GEMM_POOLED_BLOCK_M="${BLOCK_M}u")
+fi
+if [[ -n ${BLOCK_N:-} ]]; then
+    kernel_flags+=(-DDEEP_GEMM_POOLED_BLOCK_N="${BLOCK_N}u")
+    host_flags+=(-DDEEP_GEMM_POOLED_BLOCK_N="${BLOCK_N}u")
+fi
 
 echo "=== Compiling full5_stage4_npu.asc (dav-3510, 5 pools zero-overhead) ==="
 CCC_OVERRIDE_OPTIONS=+-U__cpp_concepts "$sdk/bin/bisheng" "${kernel_flags[@]}" \

@@ -15,11 +15,12 @@ namespace deep_gemm::megamoe_pooled::weights {
 
 template <uint32_t kMaxChunkK32 = kDefaultMaxChunkK32>
 struct AivK32DoubleBufferExpander {
-    static_assert(kMaxChunkK32 >= 1u && kMaxChunkK32 <= 5u,
-                  "kMaxChunkK32 must be in [1, 5] (48..240 KiB double-buffered UB)");
+    static constexpr uint32_t kMaxSupportedChunkK32 = (kBlockN == 256u) ? 10u : 5u;
+    static_assert(kMaxChunkK32 >= 1u && kMaxChunkK32 <= kMaxSupportedChunkK32,
+                  "kMaxChunkK32 exceeds Ascend A5 256 KiB double-buffered UB budget");
 
-    static constexpr uint32_t kStripInBytes = kBlockN * (kMxGroupSize / 2u);   // 8 KiB
-    static constexpr uint32_t kStripOutBytes = kBlockN * kMxGroupSize;         // 16 KiB
+    static constexpr uint32_t kStripInBytes = kBlockN * (kMxGroupSize / 2u);   // 8 KiB (N512) / 4 KiB (N256)
+    static constexpr uint32_t kStripOutBytes = kBlockN * kMxGroupSize;         // 16 KiB (N512) / 8 KiB (N256)
     static constexpr uint32_t kMaxInBytes = kMaxChunkK32 * kStripInBytes;
     static constexpr uint32_t kMaxOutBytes = kMaxChunkK32 * kStripOutBytes;
     static_assert(2u * (kMaxInBytes + kMaxOutBytes) <= UBSizeBytes,
@@ -33,8 +34,35 @@ struct AivK32DoubleBufferExpander {
             case 2u: mega_moe::vf_cast_fp4_to_fp8_scaled<2u * kBlockN * kMxGroupSize>(src, dst); break;
             case 3u: mega_moe::vf_cast_fp4_to_fp8_scaled<3u * kBlockN * kMxGroupSize>(src, dst); break;
             case 4u: mega_moe::vf_cast_fp4_to_fp8_scaled<4u * kBlockN * kMxGroupSize>(src, dst); break;
-            default:
+            case 5u:
                 if constexpr (kMaxChunkK32 >= 5u) {
+                    mega_moe::vf_cast_fp4_to_fp8_scaled<5u * kBlockN * kMxGroupSize>(src, dst);
+                }
+                break;
+            case 6u:
+                if constexpr (kMaxChunkK32 >= 6u) {
+                    mega_moe::vf_cast_fp4_to_fp8_scaled<6u * kBlockN * kMxGroupSize>(src, dst);
+                }
+                break;
+            case 7u:
+                if constexpr (kMaxChunkK32 >= 7u) {
+                    mega_moe::vf_cast_fp4_to_fp8_scaled<7u * kBlockN * kMxGroupSize>(src, dst);
+                }
+                break;
+            case 8u:
+                if constexpr (kMaxChunkK32 >= 8u) {
+                    mega_moe::vf_cast_fp4_to_fp8_scaled<8u * kBlockN * kMxGroupSize>(src, dst);
+                }
+                break;
+            case 9u:
+                if constexpr (kMaxChunkK32 >= 9u) {
+                    mega_moe::vf_cast_fp4_to_fp8_scaled<9u * kBlockN * kMxGroupSize>(src, dst);
+                }
+                break;
+            default:
+                if constexpr (kMaxChunkK32 >= 10u) {
+                    mega_moe::vf_cast_fp4_to_fp8_scaled<10u * kBlockN * kMxGroupSize>(src, dst);
+                } else if constexpr (kMaxChunkK32 >= 5u) {
                     mega_moe::vf_cast_fp4_to_fp8_scaled<5u * kBlockN * kMxGroupSize>(src, dst);
                 }
                 break;
@@ -61,9 +89,19 @@ struct AivK32DoubleBufferExpander {
 
         const uint32_t K = plan.layer_k(layer_idx);
         const uint32_t n_blocks = plan.layer_n_blocks(layer_idx);
+        const uint32_t n_begin = range.n_begin;
+        const uint32_t n_end = (range.n_end > 0u && range.n_end <= n_blocks) ? range.n_end : n_blocks;
+        if (n_begin >= n_end) return true;
         const uint64_t slot_bytes = plan.layer_slot_bytes(layer_idx);
         const uint64_t w4_base = plan.layer_w4_base(layer_idx) + plan.layer_w4_expert_offset(layer_idx, expert);
         const uint64_t pool_base = plan.workspace_base + plan.layer_pool_region(layer_idx).offset;
+        // Contiguous half-domain L2 writes achieve peak 3.40 TB/s with NORMAL_LAST_VICTIM
+        // (protecting freshly expanded local weights from X1/GU eviction; AIC last-reader
+        // Opt-3 NORMAL_FIRST_VICTIM evicts them cleanly once consumed).
+        const asc_store_l2_cache_mode w_store_hint =
+            ((plan.reserved & kOptL2HalfElasticBit) != 0u)
+                ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM
+                : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
 
         // Prime both ping-pong buffers; matched by two unconditional waits after loop.
         notify<PIPE_V, PIPE_MTE2>(ev_in_empty, 0u);
@@ -73,7 +111,7 @@ struct AivK32DoubleBufferExpander {
 
         bool stopped = false;
         uint32_t step = 0u;
-        for (uint32_t n = 0u; n < n_blocks; ++n) {
+        for (uint32_t n = n_begin; n < n_end; ++n) {
             if (should_stop()) {
                 stopped = true;
                 break;
@@ -103,8 +141,7 @@ struct AivK32DoubleBufferExpander {
                 notify<PIPE_V, PIPE_MTE3>(ev_out_full, buf);
 
                 wait<PIPE_V, PIPE_MTE3>(ev_out_full, buf);
-                copy_ub_to_gm(dst, expanded[buf], 1u, out_bytes, out_bytes,
-                              asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                copy_ub_to_gm(dst, expanded[buf], 1u, out_bytes, out_bytes, w_store_hint);
                 notify<PIPE_MTE3, PIPE_V>(ev_out_empty, buf);
 
                 k32 += chunk;

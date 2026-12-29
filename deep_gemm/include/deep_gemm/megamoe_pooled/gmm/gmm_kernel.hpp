@@ -394,8 +394,11 @@ public:
         const bool is_last_reader =
             (!is_shared) &&
             ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader)) != 0u);
+        const bool is_cross_steal =
+            (!is_shared) &&
+            ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kIsCrossDomainSteal)) != 0u);
         const asc_load_l2_cache_mode w_l2_hint =
-            (cfg.gmm_dynamic_l2_evict != 0u && is_last_reader)
+            (is_cross_steal || (cfg.gmm_dynamic_l2_evict != 0u && is_last_reader))
                 ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
                 : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
         const asc_load_l2_cache_mode x_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
@@ -446,36 +449,45 @@ public:
                     kBlockN, num_chunk_pairs, w_l2_hint);
             }
 
-            // 2. For GMM2, wait on ActReady[s, k_block] == task.gen before reading X2/SF2
+            // 2. For GMM2, wait on all SwiGLU ActReady slices covering this k_block
+            //    (1 slice/k_block for kBlockN=512; 2 slices/k_block for native kBlockN=256).
             if (!is_linear1) {
-                __gm__ uint32_t* act_sig = signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
-                                                      act_ready_flat_idx(task.slot, k_block, Amax));
-                uint32_t obs = asc_load_dev(act_sig);
-                if (obs != task.gen) {
-                    // Never hold a deferred GUReady/ZReady/done_tail while spinning on ActReady.
-                    if (pending_fix_.active) {
-                        flush_pending();
-                    }
-                    const uint64_t wt0 = trace_.now();
-                    while (obs != task.gen) {
-                        if (obs != 0u && obs + 1u != task.gen) {
-                            rec.err_code = static_cast<uint32_t>(ErrorCode::kGenerationError);
-                            rec.err_obj_kind = static_cast<uint32_t>(ObjectKind::kLogicalBlock);
-                            rec.err_obj_id = task.b;
-                            rec.err_expected = task.gen;
-                            rec.err_observed = obs;
-                            aborted_mid_tile = true;
-                            break;
+                constexpr uint32_t kActsPerK = (kBlockK >= (kBlockN / 2u)) ? (kBlockK / (kBlockN / 2u)) : 1u;
+                const uint32_t num_a_cur = is_shared ? A_shared : A_routed;
+                #pragma unroll
+                for (uint32_t sub_a = 0u; sub_a < kActsPerK; ++sub_a) {
+                    const uint32_t act_a = k_block * kActsPerK + sub_a;
+                    if (act_a >= num_a_cur) break;
+                    __gm__ uint32_t* act_sig = signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
+                                                          act_ready_flat_idx(task.slot, act_a, Amax));
+                    uint32_t obs = asc_load_dev(act_sig);
+                    if (obs != task.gen) {
+                        // Never hold a deferred GUReady/ZReady/done_tail while spinning on ActReady.
+                        if (pending_fix_.active) {
+                            flush_pending();
                         }
-                        if (should_abort()) {
-                            aborted_mid_tile = true;
-                            break;
+                        const uint64_t wt0 = trace_.now();
+                        while (obs != task.gen) {
+                            if (obs != 0u && obs + 1u != task.gen) {
+                                rec.err_code = static_cast<uint32_t>(ErrorCode::kGenerationError);
+                                rec.err_obj_kind = static_cast<uint32_t>(ObjectKind::kLogicalBlock);
+                                rec.err_obj_id = task.b;
+                                rec.err_expected = task.gen;
+                                rec.err_observed = obs;
+                                aborted_mid_tile = true;
+                                break;
+                            }
+                            if (should_abort()) {
+                                aborted_mid_tile = true;
+                                break;
+                            }
+                            DeviceMemOps::backoff(16u);
+                            obs = asc_load_dev(act_sig);
                         }
-                        DeviceMemOps::backoff(16u);
-                        obs = asc_load_dev(act_sig);
+                        trace_.record(wt0, trace_.now(), GmmTraceKind::kActReadyWait,
+                                      task.slot, act_a, task.expert);
                     }
-                    trace_.record(wt0, trace_.now(), GmmTraceKind::kActReadyWait,
-                                  task.slot, k_block, task.expert);
+                    if (aborted_mid_tile) break;
                 }
                 if (aborted_mid_tile) {
                     // Cleanly balance L1/SF credits and drain prefetched MTE2 before returning

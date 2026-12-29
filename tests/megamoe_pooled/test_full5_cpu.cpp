@@ -560,6 +560,11 @@ struct Full5CombineIO {
     uint32_t sentinel_mapping_cached(uint32_t i, uint32_t pos) { return mapping(meta_begin + i, pos); }
     bool probe_sentinel_mask(uint64_t, uint64_t&) const { return false; }
     bool uses_shared_atomic_y() const { return false; }
+    uint32_t reduce_stages() const {
+        const auto ub = comb::ub_plan(run.shape, run.output_is_fp32 != 0u, run.enable_rms_norm != 0u,
+                                      0u, uses_shared_atomic_y());
+        return ub.ok && ub.stages ? ub.stages : 2u;
+    }
     void finish_token_meta() { HostAtomicMemOps::barrier_ddr(); }
 
     Full5CombineIO(std::vector<std::unique_ptr<Full5Rank>>& cl, Full5Rank& r, uint32_t lid, uint32_t psz)
@@ -678,7 +683,7 @@ struct Full5CombineIO {
         bool hit = false;
         bool active = false;
     };
-    PendingSentinel sentinel_slots[2]{};
+    PendingSentinel sentinel_slots[comb::kMaxReduceStages]{};
     uint32_t sentinel_slot_idx = 0u;
     bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count, uint8_t& probed) const {
         const uint64_t row_bytes = static_cast<uint64_t>(run.shape.hidden) * 2u;
@@ -718,7 +723,7 @@ struct Full5CombineIO {
         return true;
     }
     uint32_t reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t count) {
-        const uint32_t out = sentinel_slot_idx++ & 1u;
+        const uint32_t out = sentinel_slot_idx++ % reduce_stages();
         const uint64_t row_bytes = static_cast<uint64_t>(run.shape.hidden) * 2u;
         const uint64_t row_stride = return_row_stride_bytes(run.shape.hidden);
         const uint64_t ret_base = run.workspace_base + run.regions.return_buf.offset +
@@ -758,7 +763,7 @@ struct Full5CombineIO {
         return out;
     }
     bool reduce_sentinel_commit(uint32_t t, uint32_t out) {
-        if (out >= 2u || !sentinel_slots[out].active || sentinel_slots[out].token != t) return false;
+        if (out >= reduce_stages() || !sentinel_slots[out].active || sentinel_slots[out].token != t) return false;
         const auto slot = sentinel_slots[out];
         sentinel_slots[out].active = false;
         if (!slot.hit) return false;
@@ -934,7 +939,7 @@ static void init_rank(Full5Rank& st, uint32_t R, uint32_t r, uint32_t E, uint32_
 
     const uint32_t flags = extra_flags | ((F > 0u && ns > 0u) ? kFlagSwigluEmitEarlyShared : 0u);
     const auto d_priv = recommended_dispatch_private_sizes(sh, false);
-    const auto c_priv = comb::private_sizes(sh, comb::full5_combine_total_workers(nc, nw, flags), flags);
+    const auto c_priv = comb::private_sizes(sh, comb::full5_combine_total_workers(nc, nw, flags, ns, 0u), flags);
     PoolPrivateSizes priv{};
     priv.d_send_staging_bytes = d_priv.d_send_staging_bytes;
     priv.d_recv_inbox_bytes = d_priv.d_recv_inbox_bytes;
@@ -1182,17 +1187,48 @@ static void launch_cluster_full5(std::vector<std::unique_ptr<Full5Rank>>& ranks)
             });
         }
         for (uint32_t i = 0u; i < ns; ++i) {
-            threads.emplace_back([st, i, ns, ext_disp]() {
+            threads.emplace_back([&ranks, st, i, ns, nw, base_c, c_total, ext_disp, fused_dc32]() {
                 if (ext_disp) {
                     if (i == 0u) {
                         run_gmm_dispatcher_worker<HostAtomicMemOps>(st->cfg);
-                    } else {
-                        CpuSwigluTileEngine exec{};
-                        swiglu::run_swiglu_pool_impl<HostAtomicMemOps>(st->cfg, i - 1u, ns - 1u, exec);
+                        return;
                     }
+                    CpuSwigluTileEngine exec{};
+                    swiglu::run_swiglu_pool_impl<HostAtomicMemOps>(st->cfg, i - 1u, ns - 1u, exec);
                 } else {
                     CpuSwigluTileEngine exec{};
                     swiglu::run_swiglu_pool_impl<HostAtomicMemOps>(st->cfg, i, ns, exec);
+                }
+                if (fused_dc32) {
+                    const uint32_t s_lid = ext_disp ? (i - 1u) : i;
+                    const uint32_t helper_id = base_c + nw + s_lid;
+                    if (helper_id < c_total) {
+                        const uint32_t ep = st->cfg.epoch;
+                        const auto p = comb::private_layout(st->cfg.shape.num_block_slots, c_total,
+                                                            st->cfg.shape.num_ranks, st->cfg.flags);
+                        for (;;) {
+                            const uint64_t ws = st->cfg.workspace_base;
+                            const auto& regs = st->cfg.regions;
+                            if (HostAtomicMemOps::load32(signal_ptr(ws, regs.g_end, 0u)) == ep ||
+                                HostAtomicMemOps::load32(signal_ptr(ws, regs.c_end, 0u)) == ep ||
+                                HostAtomicMemOps::load32(signal_ptr(ws, regs.local_stop, 0u)) == ep ||
+                                HostAtomicMemOps::load32(signal_ptr(ws, regs.c_private_progress, p.pool_stop)) == ep) {
+                                break;
+                            }
+                            bool aborted = false;
+                            for (uint32_t k = 0u; k < kNumPools; ++k) {
+                                if (HostAtomicMemOps::load32(signal_ptr(ws, regs.abort_slots, k)) == ep) {
+                                    aborted = true;
+                                    break;
+                                }
+                            }
+                            if (aborted) break;
+                            std::this_thread::yield();
+                        }
+                        Full5CombineIO io(ranks, *st, helper_id, c_total);
+                        comb::Engine<Full5CombineIO> eng(io, helper_id, c_total);
+                        while (eng.step() == comb::Progress::pending) std::this_thread::yield();
+                    }
                 }
             });
         }
@@ -1715,8 +1751,8 @@ static void test_full5_fused_dc32_end_to_end() {
 
     CHECK(comb::groups(32u, fused_flags).send == kFusedCombineSendWorkers);
     CHECK(comb::groups(32u, fused_flags).reduce == kFusedCombineReduceWorkers);
-    const uint32_t exp_fused_c = 32u + nw;
-    CHECK(comb::full5_combine_total_workers(nc, nw, fused_flags) == exp_fused_c);
+    const uint32_t exp_fused_c = 32u + nw + (ns - 1u);
+    CHECK(comb::full5_combine_total_workers(nc, nw, fused_flags, ns, 0u) == exp_fused_c);
     CHECK(comb::groups(exp_fused_c, fused_flags).send == kFusedCombineSendWorkers);
     CHECK(comb::groups(exp_fused_c, fused_flags).reduce == exp_fused_c - kFusedCombineSendWorkers);
 

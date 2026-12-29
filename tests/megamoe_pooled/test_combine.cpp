@@ -270,7 +270,7 @@ struct IO {
         bool hit = false;
         bool active = false;
     };
-    PendingSentinel sentinel_slots[2]{};
+    PendingSentinel sentinel_slots[c::kMaxReduceStages]{};
     uint32_t sentinel_slot_idx = 0;
     bool uses_sentinel_reduce() const {
         return enable_sentinel &&
@@ -280,6 +280,11 @@ struct IO {
         return enable_shared_atomic_y &&
             uses_sentinel_reduce() && run.shape.num_shared_experts == 1u &&
             !run.output_is_fp32 && !run.enable_rms_norm;
+    }
+    uint32_t reduce_stages() const {
+        const auto ub = c::ub_plan(run.shape, run.output_is_fp32 != 0u, run.enable_rms_norm != 0u,
+                                   0u, uses_shared_atomic_y());
+        return ub.ok && ub.stages ? ub.stages : 2u;
     }
     bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count, uint8_t& probed);
     uint32_t reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t count);
@@ -374,10 +379,11 @@ struct IO {
         return region_ptr<uint32_t>(run.workspace_base, run.regions.return_map)[uint64_t{t} * run.shape.num_topk + p];
     }
     bool reduce(uint32_t t, const uint32_t* ids, uint32_t count);
-    uint32_t prefetches = 0, prefetched[2]{kNone, kNone}, max_prefetched = 0;
-    std::vector<uint32_t> saved_ids[2];
+    uint32_t prefetches = 0, prefetched[c::kMaxReduceStages]{kNone, kNone, kNone}, max_prefetched = 0;
+    std::vector<uint32_t> saved_ids[c::kMaxReduceStages];
     void prefetch(uint32_t stage, uint32_t token, const uint32_t* ids, uint32_t count) {
-        REQUIRE(prefetched[stage] == kNone && stage == prefetches % 2u);
+        const uint32_t nstages = reduce_stages();
+        REQUIRE(stage < nstages && prefetched[stage] == kNone && stage == prefetches % nstages);
         REQUIRE(load(run.regions.route_ready) == run.epoch);
         if (uses_sentinel_reduce()) {
             REQUIRE(load(run.regions.g_end) == run.epoch ||
@@ -391,7 +397,10 @@ struct IO {
         ++prefetches;
         max_prefetched = std::max(max_prefetched, prefetches - outputs);
     }
-    void finish_reduce() { prefetched[0] = prefetched[1] = kNone; sentinel_stage_idx = 0; }
+    void finish_reduce() {
+        for (uint32_t i = 0; i < c::kMaxReduceStages; ++i) prefetched[i] = kNone;
+        sentinel_stage_idx = 0;
+    }
 };
 
 struct Rank {
@@ -850,10 +859,11 @@ bool IO::probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count, uin
 }
 uint32_t IO::reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t count) {
     ++sentinel_tries;
-    const uint32_t out = sentinel_slot_idx++ & 1u;
+    const uint32_t nstages = reduce_stages();
+    const uint32_t out = sentinel_slot_idx++ % nstages;
     REQUIRE(!sentinel_slots[out].active);
     if (prefetches) {
-        const uint32_t stage = sentinel_stage_idx++ & 1u;
+        const uint32_t stage = sentinel_stage_idx++ % nstages;
         REQUIRE(prefetched[stage] == t && saved_ids[stage] == std::vector<uint32_t>(ids, ids + count));
         prefetched[stage] = kNone;
     }
@@ -893,7 +903,7 @@ uint32_t IO::reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t co
     return out;
 }
 bool IO::reduce_sentinel_commit(uint32_t t, uint32_t out) {
-    REQUIRE(out < 2u && sentinel_slots[out].active && sentinel_slots[out].token == t);
+    REQUIRE(out < reduce_stages() && sentinel_slots[out].active && sentinel_slots[out].token == t);
     auto slot = sentinel_slots[out];
     sentinel_slots[out].active = false;
     if (!slot.hit) {
@@ -974,7 +984,7 @@ void IO::reset_inactive_bank(uint32_t reduce_id, uint32_t num_reducers) {
 }
 bool IO::reduce(uint32_t t, const uint32_t* ids, uint32_t count) {
     if (prefetches) {
-        const uint32_t stage = outputs % 2u;
+        const uint32_t stage = outputs % reduce_stages();
         REQUIRE(prefetched[stage] == t && saved_ids[stage] == std::vector<uint32_t>(ids, ids + count));
         prefetched[stage] = kNone;
     }
@@ -1054,6 +1064,9 @@ static void test_partition_and_capacity() {
     REQUIRE(c::full5_combine_total_workers(16u, 0u) == 16u);
     REQUIRE(c::full5_combine_total_workers(8u, 8u) == 8u);
     REQUIRE(c::full5_combine_total_workers(0u, 16u, kFlagFusedDispatchCombine32) == 48u);
+    REQUIRE(c::full5_combine_total_workers(0u, 16u, kFlagFusedDispatchCombine32, 16u, 0u) == 63u);
+    REQUIRE(c::reduce_workers(63u) == 62u);
+    REQUIRE(c::full5_combine_total_workers(0u, 16u, kFlagFusedDispatchCombine32, 16u, 8u) == 64u);
     REQUIRE(c::groups(48u, kFlagFusedDispatchCombine32).send == kFusedCombineSendWorkers);
     REQUIRE(c::groups(48u, kFlagFusedDispatchCombine32).reduce == 48u - kFusedCombineSendWorkers);
     REQUIRE(c::reduce_workers(48u) == 47u && c::reduce_range(0u, 48u, 1024u).count() == 0u);
@@ -3283,6 +3296,22 @@ static void test_sentinel_fp32_rms_topk_gt6() {
     REQUIRE(ub_t8_fp32_rms.ok && ub_t8_fp32_rms.q < 5120u && ub_t8_fp32_rms.used <= c::kCombineMaxUBBytes);
     REQUIRE(!c::sentinel_reduce_eligible(make_cfg(8u, 0u, true, true, 5120u), 32u));
     REQUIRE(c::sentinel_reduce_eligible(make_cfg(10u, 1u, false, false, 4096u), 32u));
+    // Step B: 3-stage in-place BF16 UB plan for both F=0 and Stage 18 F=1 (shared_atomic_y).
+    {
+        const auto ub_f0 = c::ub_plan(make_cfg(6u, 0u, false, false, 5120u).shape, false, false, 0u, false);
+        REQUIRE(ub_f0.ok && ub_f0.q == 5120u && ub_f0.stages == 3u && ub_f0.inplace);
+        REQUIRE(ub_f0.used == 196608u && ub_f0.used <= c::kCombineMaxUBBytes);
+        REQUIRE(ub_f0.output[0] == ub_f0.input[0] && ub_f0.output[2] == ub_f0.input[2]);
+        const auto ub_f1_atomic = c::ub_plan(make_cfg(6u, 1u, false, false, 5120u).shape, false, false, 0u, true);
+        REQUIRE(ub_f1_atomic.ok && ub_f1_atomic.q == 5120u && ub_f1_atomic.stages == 3u && ub_f1_atomic.inplace);
+        REQUIRE(ub_f1_atomic.used == 196608u);
+        const auto ub_f1_non_atomic = c::ub_plan(make_cfg(6u, 1u, false, false, 5120u).shape, false, false, 0u, false);
+        REQUIRE(ub_f1_non_atomic.ok && ub_f1_non_atomic.q == 5120u && ub_f1_non_atomic.stages == 2u && !ub_f1_non_atomic.inplace);
+        const auto ub_fp32 = c::ub_plan(make_cfg(6u, 0u, true, false, 5120u).shape, true, false, 0u, false);
+        REQUIRE(ub_fp32.ok && ub_fp32.stages == 2u && !ub_fp32.inplace);
+        const auto ub_rms = c::ub_plan(make_cfg(6u, 0u, false, true, 5120u).shape, false, true, 0u, false);
+        REQUIRE(ub_rms.ok && ub_rms.stages == 2u && !ub_rms.inplace);
+    }
     // Standalone FullMesh 7x1 flag (without kFlagFusedDispatchCombine32) splits 32 AIVs as 16S + 16R.
     REQUIRE(c::is_combine_fullmesh(kFlagCombineFullmesh7x1));
     REQUIRE(!c::is_fused_dc32(kFlagCombineFullmesh7x1));

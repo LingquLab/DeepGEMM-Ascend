@@ -66,18 +66,19 @@ static_assert(kPlanCacheOffset % alignof(SentinelItem) == 0u);
 inline constexpr uint32_t kSentinelMetaOffset =
     kPlanCacheOffset + kSentinelPendingWindow * sizeof(SentinelItem);
 inline constexpr uint32_t kSentinelMetaBytes = kScratchBytes - kSentinelMetaOffset;
-inline constexpr uint32_t kSentinelDynEarlyChunkTokens = 16u;
-inline constexpr uint32_t kSentinelDynMaxTailChunk = 32u;
-inline constexpr uint32_t kSentinelDynMinTailChunk = 8u;
-inline constexpr uint32_t kSentinelDynFineTailTokens = 4u;
+inline constexpr uint32_t kSentinelMetaMaxCap = 32u;
+inline constexpr uint32_t kSentinelDynEarlyChunkTokens = 12u;
+inline constexpr uint32_t kSentinelDynMaxTailChunk = 12u;
+inline constexpr uint32_t kSentinelDynMinTailChunk = 4u;
+inline constexpr uint32_t kSentinelDynFineTailTokens = 2u;
 inline constexpr uint32_t kSentinelDynFineThreshold = 128u;
-inline constexpr uint32_t kSentinelDynTailThreshold = 256u;
-inline constexpr uint32_t kSentinelDynTailRefillWatermark = 8u;
+inline constexpr uint32_t kSentinelDynTailThreshold = 384u;
+inline constexpr uint32_t kSentinelDynTailRefillWatermark = 3u;
 static_assert(kSentinelMetaOffset % 32u == 0u);
 static_assert(kSentinelMetaBytes >= 896u);
 __aicore__ inline uint32_t sentinel_meta_max_tokens(uint32_t num_topk) {
     uint32_t n = kSentinelMetaBytes / (4u * (num_topk + 1u));
-    if (n > kSentinelDynMaxTailChunk) n = kSentinelDynMaxTailChunk;
+    if (n > kSentinelMetaMaxCap) n = kSentinelMetaMaxCap;
     while (n > 1u &&
            (((n * 4u + 31u) & ~31u) + ((n * num_topk * 4u + 31u) & ~31u)) > kSentinelMetaBytes) {
         --n;
@@ -141,17 +142,26 @@ __aicore__ inline Groups groups(uint32_t n, uint32_t flags = 0u) {
 // Dynamic cross-pool Combine Reduce helper sizing for 5-pool execution:
 // - In fused 32-core Dispatch+Combine mode (kFlagFusedDispatchCombine32), the last
 //   32 AIV cores transition from Dispatch into Combine (16 Send + 16 native Reduce),
-//   and idle Pool W AIVs join AFTER G_end (zero GMM interference) as additional
-//   Reduce helpers [32, 32 + nw) for 47R tail harvesting (15 S + 16 native R + 16 W).
+//   idle Pool W AIVs join AFTER G_end as helpers [32, 32 + nw), and idle Pool S
+//   SwiGLU AIVs join AFTER G_end as helpers [32 + nw, 32 + nw + s_helpers) for
+//   62R tail harvesting (15 S + 16 native R + 16 W + 15 SwiGLU; total = 63).
 // - In legacy 16D+16C mode, idle Pool W AIVs join after W_end (sentinel) or
 //   S_end (non-sentinel) as dedicated Reduce helpers [nc, nc + nw).
-__aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw, uint32_t flags = 0u) {
+__aicore__ inline uint32_t full5_combine_total_workers(
+    uint32_t nc, uint32_t nw, uint32_t flags = 0u, uint32_t ns = 0u, uint32_t reserved = 0u
+) {
     if (is_fused_dc32(flags)) {
-        const uint32_t base = kFusedDispatchCombinePoolSize;
-        if (nw >= 1u && base + nw <= kMaxAIVCores) {
-            return base + nw;
+        uint32_t total = kFusedDispatchCombinePoolSize;
+        if (nw >= 1u && total + nw <= kMaxAIVCores) {
+            total += nw;
         }
-        return base;
+        if (ns >= 1u) {
+            const uint32_t s_helpers = ((reserved & 8u) == 0u && ns >= 2u) ? (ns - 1u) : ns;
+            if (s_helpers >= 1u && total + s_helpers <= kMaxAIVCores) {
+                total += s_helpers;
+            }
+        }
+        return total;
     }
     if (nc >= 16u && nw >= 1u && nc + nw <= kMaxAIVCores &&
         groups(nc + nw, flags).send == groups(nc, flags).send) {
@@ -162,11 +172,13 @@ __aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw,
 __aicore__ inline uint32_t full5_combine_total_workers(const RunConfig& run) {
     if (is_fused_dc32(run)) {
         const uint32_t base = effective_pool_size(run);
-        const uint32_t nw = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)];
-        if (nw >= 1u && base + nw <= kMaxAIVCores) {
-            return base + nw;
-        }
-        return base;
+        if (base != kFusedDispatchCombinePoolSize) return base;
+        return full5_combine_total_workers(
+            0u,
+            run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)],
+            run.flags,
+            run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kS)],
+            run.reserved);
     }
     return full5_combine_total_workers(
         run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)],
@@ -345,9 +357,11 @@ __aicore__ inline PrivateLayout private_layout(
     return p;
 }
 
+inline constexpr uint32_t kMaxReduceStages = 3u;
+
 struct UBPlan {
-    uint32_t q, input[2], output[2], weight, square, used;
-    bool ok;
+    uint32_t q, stages, input[kMaxReduceStages], output[kMaxReduceStages], weight, square, used;
+    bool inplace, ok;
 };
 
 // Send MTE uses hardware PipeEvent IDs [0, kMaxSendMteStages); IDs 5, 6, 7
@@ -487,15 +501,36 @@ __aicore__ inline PeerTable peer_table(const RunConfig& run) {
 inline constexpr uint32_t kCombineMaxUBBytes = 220u * 1024u;
 
 __aicore__ inline UBPlan ub_plan(const ShapeConfig& s, bool fp32, bool rms,
-                                 uint32_t forced_q = 0u) {
+                                 uint32_t forced_q = 0u, bool shared_atomic_y = false) {
     UBPlan p{};
     const uint64_t h = s.hidden, d = fp32 ? 4u : 2u;
-    const uint64_t k = s.num_topk + (s.num_shared_experts != 0u);
+    const uint64_t k = s.num_topk + (s.num_shared_experts != 0u && !shared_atomic_y);
+    const uint64_t available = kCombineMaxUBBytes - kScratchBytes;
+    if (!k || !h) return p;
+
+    // Step B: 3-stage in-place BF16 UB pipeline when !fp32 && !rms && whole-row fits
+    // within 220 KiB SIMT-safe UB (output[s] aliases input[s] row 0 -> 0 extra output
+    // UB; 3 x 6 x 10 KiB + 12 KiB = 192 KiB <= 220 KiB for both F=0 and Stage 18 F=1).
+    if (!fp32 && !rms && !forced_q && (h % 128u == 0u)) {
+        const uint64_t stage_bytes = 2u * k * h;
+        if (stage_bytes <= available / kMaxReduceStages) {
+            p.q = static_cast<uint32_t>(h);
+            p.stages = kMaxReduceStages;
+            p.inplace = true;
+            for (uint32_t i = 0u; i < kMaxReduceStages; ++i) {
+                p.input[i] = kScratchBytes + static_cast<uint32_t>(i * stage_bytes);
+                p.output[i] = p.input[i];
+            }
+            p.used = kScratchBytes + static_cast<uint32_t>(kMaxReduceStages * stage_bytes);
+            p.ok = p.used <= kCombineMaxUBBytes;
+            return p;
+        }
+    }
+
     // Reserve 2 x 256 B square-sum slots when RMSNorm is enabled so ping-pong
     // sentinel launch/commit overlaps two tokens without overwriting square[0/1].
     const uint64_t fixed = 2u * h * d + (rms ? h * d + 512u : 0u);
-    const uint64_t available = kCombineMaxUBBytes - kScratchBytes;
-    if (!k || fixed >= available) return p;
+    if (fixed >= available) return p;
     // A BF16 vector is 128 channels on the repository's dav-3510 C API path.
     const uint64_t maximum = ((available - fixed) / (4u * k) / 128u) * 128u;
     uint64_t q = maximum < h ? maximum : h;
@@ -505,6 +540,8 @@ __aicore__ inline UBPlan ub_plan(const ShapeConfig& s, bool fp32, bool rms,
     }
     if (!q) return p;
     p.q = static_cast<uint32_t>(q);
+    p.stages = 2u;
+    p.inplace = false;
     p.input[0] = kScratchBytes;
     p.input[1] = p.input[0] + static_cast<uint32_t>(2u * k * q);
     p.output[0] = p.input[1] + static_cast<uint32_t>(2u * k * q);

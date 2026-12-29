@@ -41,16 +41,23 @@ struct Reducer {
     const RunConfig& run;
     UBPlan ub;
     uint32_t task_index = 0, slice_index = 0, sentinel_out_index = 0;
-    bool prefetched[2]{}, input_used[2]{}, output_used[2]{}, sentinel_v_pending[2]{}, weight_loaded = false;
+    bool prefetched[kMaxReduceStages]{}, input_used[kMaxReduceStages]{}, output_used[kMaxReduceStages]{};
+    bool sentinel_v_pending[kMaxReduceStages]{}, mte3_to_mte2_pending[kMaxReduceStages]{}, weight_loaded = false;
     bool is_fp32 = false, has_rms = false, shared_atomic_y = false, atomic_bf16_active = false;
 
     __aicore__ explicit Reducer(const RunConfig& r, bool atomic_shared_y = false)
-        : run(r), ub(ub_plan(r.shape, r.output_is_fp32 != 0u, r.enable_rms_norm != 0u)),
+        : run(r), ub(ub_plan(r.shape, r.output_is_fp32 != 0u, r.enable_rms_norm != 0u, 0u, atomic_shared_y)),
           is_fp32(r.output_is_fp32 != 0u), has_rms(r.enable_rms_norm != 0u),
           shared_atomic_y(atomic_shared_y) {}
 
+    __aicore__ uint32_t stages() const { return ub.ok && ub.stages ? ub.stages : 2u; }
+
     __aicore__ void load_input(uint32_t stage, uint32_t t, const uint32_t* ids,
                                uint32_t count, uint32_t base, uint32_t q) {
+        if (mte3_to_mte2_pending[stage]) {
+            deep_gemm::wait<PIPE_MTE3, PIPE_MTE2>(PipeEvent<PIPE_MTE3, PIPE_MTE2>{stage});
+            mte3_to_mte2_pending[stage] = false;
+        }
         if (input_used[stage]) {
             deep_gemm::wait<PIPE_V, PIPE_MTE2>(PipeEvent<PIPE_V, PIPE_MTE2>{stage});
             input_used[stage] = false;
@@ -124,17 +131,22 @@ struct Reducer {
         return true;
     }
 
-    // Stage 15C: 2-stage pipelined sentinel reduce split into non-blocking
-    // launch (MTE2->V->status/output) and deferred commit (V->S check + optional
-    // RMSNorm + MTE3), supporting BF16/FP32 output, optional RMSNorm, and TopK <= 10.
+    // Stage 15C / Step B: 2-stage separate or 3-stage in-place pipelined sentinel
+    // reduce split into non-blocking launch (MTE2->V->status/output) and deferred
+    // commit (V->S check + optional RMSNorm + MTE3), supporting BF16/FP32 output,
+    // optional RMSNorm, and TopK <= 10.
     template <typename Out, bool RMS>
     __aicore__ uint32_t reduce_sentinel_launch_impl(uint32_t t, const uint32_t* ids, uint32_t count) {
         if (!ub.ok || ub.q < run.shape.hidden) return kNone;
-        const uint32_t out = sentinel_out_index & 1u;
-        ++sentinel_out_index;
-        if (output_used[out]) {
-            deep_gemm::wait<PIPE_MTE3, PIPE_V>(PipeEvent<PIPE_MTE3, PIPE_V>{out + 2u});
-            output_used[out] = false;
+        const uint32_t nstages = ub.stages;
+        const uint32_t stage = slice_index;
+        const uint32_t out = ub.inplace ? stage : (sentinel_out_index & 1u);
+        if (!ub.inplace) {
+            ++sentinel_out_index;
+            if (output_used[out]) {
+                deep_gemm::wait<PIPE_MTE3, PIPE_V>(PipeEvent<PIPE_MTE3, PIPE_V>{out});
+                output_used[out] = false;
+            }
         }
         if constexpr (RMS) {
             if (!weight_loaded) {
@@ -148,7 +160,6 @@ struct Reducer {
         auto* output = reinterpret_cast<__ubuf__ Out*>(static_cast<uintptr_t>(ub.output[out]));
         auto* square = reinterpret_cast<__ubuf__ float*>(static_cast<uintptr_t>(ub.square + out * 256u));
         auto* status_buf = reinterpret_cast<__ubuf__ uint16_t*>(uintptr_t{kSentinelStatusOffset});
-        const uint32_t stage = slice_index & 1u;
         if (prefetched[stage]) prefetched[stage] = false;
         else load_input(stage, t, ids, count, 0, run.shape.hidden);
         deep_gemm::wait<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{stage});
@@ -160,12 +171,14 @@ struct Reducer {
             mega_moe::vf_combine_reduce_sentinel_512b_tail<false, RMS>(
                 input, output, count, run.shape.hidden, status_buf, out, square);
         }
-        deep_gemm::notify<PIPE_V, PIPE_MTE2>(PipeEvent<PIPE_V, PIPE_MTE2>{stage});
-        input_used[stage] = true;
-        ++slice_index;
+        if (!ub.inplace) {
+            deep_gemm::notify<PIPE_V, PIPE_MTE2>(PipeEvent<PIPE_V, PIPE_MTE2>{stage});
+            input_used[stage] = true;
+        }
+        slice_index = (stage + 1u < nstages) ? (stage + 1u) : 0u;
         deep_gemm::notify<PIPE_V, PIPE_S>(PipeEvent<PIPE_V, PIPE_S>{out});
         if constexpr (!RMS) {
-            deep_gemm::notify<PIPE_V, PIPE_MTE3>(PipeEvent<PIPE_V, PIPE_MTE3>{out + 2u});
+            deep_gemm::notify<PIPE_V, PIPE_MTE3>(PipeEvent<PIPE_V, PIPE_MTE3>{out});
         }
         sentinel_v_pending[out] = true;
         return out;
@@ -180,23 +193,29 @@ struct Reducer {
 
     template <typename Out, bool RMS>
     __aicore__ bool reduce_sentinel_commit_impl(uint32_t t, uint32_t out) {
-        if (out >= 2u || !sentinel_v_pending[out]) return false;
+        if (out >= ub.stages || !sentinel_v_pending[out]) return false;
         deep_gemm::wait<PIPE_V, PIPE_S>(PipeEvent<PIPE_V, PIPE_S>{out});
         asc_sync_data_barrier(DSB_UB);
         __asm__ __volatile__("" ::: "memory");
         const uint16_t sentinel_max =
             reinterpret_cast<volatile __ubuf__ uint16_t*>(uintptr_t{kSentinelStatusOffset})[out];
         if constexpr (!RMS) {
-            deep_gemm::wait<PIPE_V, PIPE_MTE3>(PipeEvent<PIPE_V, PIPE_MTE3>{out + 2u});
+            deep_gemm::wait<PIPE_V, PIPE_MTE3>(PipeEvent<PIPE_V, PIPE_MTE3>{out});
         }
         sentinel_v_pending[out] = false;
-        if (sentinel_max == kCombineSentinelBF16) return false;
+        if (sentinel_max == kCombineSentinelBF16) {
+            if (ub.inplace) {
+                deep_gemm::notify<PIPE_V, PIPE_MTE2>(PipeEvent<PIPE_V, PIPE_MTE2>{out});
+                input_used[out] = true;
+            }
+            return false;
+        }
         auto* output = reinterpret_cast<__ubuf__ Out*>(static_cast<uintptr_t>(ub.output[out]));
         if constexpr (RMS) {
             auto* weight = reinterpret_cast<__ubuf__ Out*>(static_cast<uintptr_t>(ub.weight));
             auto* square = reinterpret_cast<__ubuf__ float*>(static_cast<uintptr_t>(ub.square + out * 256u));
             rms_norm(output, weight, run.shape.hidden, run.rms_eps, square);
-            fence<PIPE_V, PIPE_MTE3>(out + 2u);
+            fence<PIPE_V, PIPE_MTE3>(out);
         }
         if constexpr (!RMS && std::is_same_v<Out, bfloat16_t>) {
             if (shared_atomic_y) {
@@ -209,8 +228,13 @@ struct Reducer {
                 copy_ub_to_gm(reinterpret_cast<__gm__ Out*>(run.output_y) + uint64_t{t} * run.shape.hidden,
                     output, 1, run.shape.hidden, uint64_t{run.shape.hidden} * sizeof(Out),
                     asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
-                deep_gemm::notify<PIPE_MTE3, PIPE_V>(PipeEvent<PIPE_MTE3, PIPE_V>{out + 2u});
-                output_used[out] = true;
+                if (ub.inplace) {
+                    deep_gemm::notify<PIPE_MTE3, PIPE_MTE2>(PipeEvent<PIPE_MTE3, PIPE_MTE2>{out});
+                    mte3_to_mte2_pending[out] = true;
+                } else {
+                    deep_gemm::notify<PIPE_MTE3, PIPE_V>(PipeEvent<PIPE_MTE3, PIPE_V>{out});
+                    output_used[out] = true;
+                }
                 ++task_index;
                 return true;
             }
@@ -218,8 +242,13 @@ struct Reducer {
         copy_ub_to_gm(reinterpret_cast<__gm__ Out*>(run.output_y) + uint64_t{t} * run.shape.hidden,
             output, 1, run.shape.hidden, uint64_t{run.shape.hidden} * sizeof(Out),
             asc_store_l2_cache_mode::NOTALLOC_CLEAN);
-        deep_gemm::notify<PIPE_MTE3, PIPE_V>(PipeEvent<PIPE_MTE3, PIPE_V>{out + 2u});
-        output_used[out] = true;
+        if (ub.inplace) {
+            deep_gemm::notify<PIPE_MTE3, PIPE_MTE2>(PipeEvent<PIPE_MTE3, PIPE_MTE2>{out});
+            mte3_to_mte2_pending[out] = true;
+        } else {
+            deep_gemm::notify<PIPE_MTE3, PIPE_V>(PipeEvent<PIPE_MTE3, PIPE_V>{out});
+            output_used[out] = true;
+        }
         ++task_index;
         return true;
     }
@@ -319,9 +348,11 @@ struct Reducer {
     __aicore__ bool reduce_impl(uint32_t t, const uint32_t* ids, uint32_t count) {
         // Engine owns batch and per-token stop checks for both adapters.
         if (!ub.ok) return false;
-        const uint32_t out = task_index % 2u;
-        if (output_used[out]) {
-            deep_gemm::wait<PIPE_MTE3, PIPE_V>(PipeEvent<PIPE_MTE3, PIPE_V>{out + 2u});
+        const uint32_t nstages = ub.stages;
+        uint32_t stage = slice_index;
+        const uint32_t out = ub.inplace ? stage : (task_index & 1u);
+        if (!ub.inplace && output_used[out]) {
+            deep_gemm::wait<PIPE_MTE3, PIPE_V>(PipeEvent<PIPE_MTE3, PIPE_V>{out});
             output_used[out] = false;
         }
         auto* output = reinterpret_cast<__ubuf__ Out*>(static_cast<uintptr_t>(ub.output[out]));
@@ -335,7 +366,6 @@ struct Reducer {
                 weight_loaded = true;
             }
         }
-        uint32_t stage = slice_index % 2u;
         const uint32_t first_q = ub.q < run.shape.hidden ? ub.q : run.shape.hidden;
         if (prefetched[stage]) prefetched[stage] = false;
         else load_input(stage, t, ids, count, 0, first_q);
@@ -343,26 +373,34 @@ struct Reducer {
             const uint32_t remaining = run.shape.hidden - base;
             const uint32_t q = remaining < ub.q ? remaining : ub.q;
             const bool next = remaining > ub.q;
+            const uint32_t next_stage = (stage + 1u < nstages) ? (stage + 1u) : 0u;
             if (next) {
                 const uint32_t tail = remaining - ub.q;
-                load_input(stage ^ 1u, t, ids, count, base + ub.q, tail < ub.q ? tail : ub.q);
+                load_input(next_stage, t, ids, count, base + ub.q, tail < ub.q ? tail : ub.q);
             }
             deep_gemm::wait<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{stage});
             auto* input = reinterpret_cast<__ubuf__ bfloat16_t*>(static_cast<uintptr_t>(ub.input[stage]));
             mega_moe::vf_combine_reduce<RMS>(input, output + base,
                 count + (run.shape.num_shared_experts != 0u), q, square, base == 0u);
-            deep_gemm::notify<PIPE_V, PIPE_MTE2>(PipeEvent<PIPE_V, PIPE_MTE2>{stage});
-            input_used[stage] = true;
-            ++slice_index;
-            stage ^= 1u;
+            if (!ub.inplace) {
+                deep_gemm::notify<PIPE_V, PIPE_MTE2>(PipeEvent<PIPE_V, PIPE_MTE2>{stage});
+                input_used[stage] = true;
+            }
+            stage = next_stage;
+            slice_index = stage;
         }
         if constexpr (RMS) rms_norm(output, weight, run.shape.hidden, run.rms_eps, square);
-        fence<PIPE_V, PIPE_MTE3>(out + 2u);
+        fence<PIPE_V, PIPE_MTE3>(out);
         copy_ub_to_gm(reinterpret_cast<__gm__ Out*>(run.output_y) + uint64_t{t} * run.shape.hidden,
             output, 1, run.shape.hidden, uint64_t{run.shape.hidden} * sizeof(Out),
             asc_store_l2_cache_mode::NOTALLOC_CLEAN);
-        deep_gemm::notify<PIPE_MTE3, PIPE_V>(PipeEvent<PIPE_MTE3, PIPE_V>{out + 2u});
-        output_used[out] = true;
+        if (ub.inplace) {
+            deep_gemm::notify<PIPE_MTE3, PIPE_MTE2>(PipeEvent<PIPE_MTE3, PIPE_MTE2>{out});
+            mte3_to_mte2_pending[out] = true;
+        } else {
+            deep_gemm::notify<PIPE_MTE3, PIPE_V>(PipeEvent<PIPE_MTE3, PIPE_V>{out});
+            output_used[out] = true;
+        }
         ++task_index;
         return true;
     }
@@ -375,12 +413,12 @@ struct Reducer {
     }
 
     __aicore__ void finish() {
-        for (uint32_t i = 0; i < 2u; ++i) {
+        for (uint32_t i = 0; i < kMaxReduceStages; ++i) {
             // Stop or invalid metadata may leave a prefetched/launched token unused.
             if (sentinel_v_pending[i]) {
                 deep_gemm::wait<PIPE_V, PIPE_S>(PipeEvent<PIPE_V, PIPE_S>{i});
                 if (!has_rms) {
-                    deep_gemm::wait<PIPE_V, PIPE_MTE3>(PipeEvent<PIPE_V, PIPE_MTE3>{i + 2u});
+                    deep_gemm::wait<PIPE_V, PIPE_MTE3>(PipeEvent<PIPE_V, PIPE_MTE3>{i});
                 }
                 sentinel_v_pending[i] = false;
             }
@@ -393,8 +431,12 @@ struct Reducer {
                 input_used[i] = false;
             }
             if (output_used[i]) {
-                deep_gemm::wait<PIPE_MTE3, PIPE_V>(PipeEvent<PIPE_MTE3, PIPE_V>{i + 2u});
+                deep_gemm::wait<PIPE_MTE3, PIPE_V>(PipeEvent<PIPE_MTE3, PIPE_V>{i});
                 output_used[i] = false;
+            }
+            if (mte3_to_mte2_pending[i]) {
+                deep_gemm::wait<PIPE_MTE3, PIPE_MTE2>(PipeEvent<PIPE_MTE3, PIPE_MTE2>{i});
+                mte3_to_mte2_pending[i] = false;
             }
         }
         fence<PIPE_MTE2, PIPE_S>(4u);

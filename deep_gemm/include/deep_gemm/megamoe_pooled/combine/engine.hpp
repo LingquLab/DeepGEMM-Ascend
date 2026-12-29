@@ -1047,10 +1047,11 @@ struct Engine {
     }
 
     __aicore__ bool reduce_pipelined() {
-        // Keep the 2-stage MTE2/V double buffer primed continuously across
+        // Keep the 2/3-stage MTE2/V buffer primed continuously across
         // kReduceTokensPerStep boundaries. Stop/Abort paths drain any unused
         // prefetched stage via io.finish_reduce().
         static_assert(kReduceTokensPerStep % 2u == 0u);
+        const uint32_t nstages = io.reduce_stages();
         for (uint32_t i = 0; i < kReduceTokensPerStep && next_token < tokens.end; ++i) {
             if (i % kReduceLocalStopInterval == 0u && io.local_stopped(true)) return false;
             if (!prefetch_primed) {
@@ -1065,7 +1066,7 @@ struct Engine {
             if (next < tokens.end) {
                 const auto token = static_cast<uint32_t>(next);
                 if (!take_plan(token, prefetched_plan)) return false;
-                prefetch_stage = stage ^ 1u;
+                prefetch_stage = (stage + 1u < nstages) ? (stage + 1u) : 0u;
                 io.prefetch(prefetch_stage, token, prefetched_plan.ids, prefetched_plan.count);
             } else {
                 prefetch_primed = false;
@@ -1183,7 +1184,7 @@ struct Engine {
         }
         const uint32_t rem_est = T - cur_est;
         const uint32_t active = g.reduce + (g.send > 1u ? g.send - 1u : 0u);
-        const uint32_t fine_thresh = active * kSentinelDynFineTailTokens;
+        const uint32_t fine_thresh = active * 4u;
         uint32_t req = kSentinelDynEarlyChunkTokens;
         if (!tail_stream) {
             if (rem_est <= fine_thresh) req = kSentinelDynFineTailTokens;
@@ -1347,8 +1348,10 @@ struct Engine {
         uint32_t prev_idx = 0u;
         uint32_t prev_token = 0u;
         uint32_t launched = 0u;
+        const uint32_t nstages = io.reduce_stages();
         for (;;) {
             const uint32_t cur_stage = sentinel_stage;
+            const uint32_t next_stage = (cur_stage + 1u < nstages) ? (cur_stage + 1u) : 0u;
             const bool will_continue = (rot != 0ull) && !stop_after_next;
             uint32_t next_idx = 0u;
             SentinelItem next{};
@@ -1357,10 +1360,10 @@ struct Engine {
                 rot &= ~(uint64_t{1} << next_bit);
                 next_idx = (next_bit + shift) & 63u;
                 next = load_sentinel_item(next_idx);
-                io.prefetch(cur_stage ^ 1u, next.token, next.ids, next.count);
+                io.prefetch(next_stage, next.token, next.ids, next.count);
             }
             const uint32_t out = io.reduce_sentinel_launch(cur.token, cur.ids, cur.count);
-            sentinel_stage = cur_stage ^ 1u;
+            sentinel_stage = next_stage;
             if (has_prev) {
                 const bool hit = io.reduce_sentinel_commit(prev_token, prev_out);
                 if (hit) {
@@ -1456,7 +1459,7 @@ struct Engine {
                 // overhead) and refill whenever pending <= watermark (zero HoL stall).
                 for (;;) {
                     if (sentinel_pending_count <= kSentinelDynTailRefillWatermark && !sentinel_dyn_exhausted) {
-                        if (!claim_sentinel_dynamic_chunk(true, kSentinelPendingWindow)) return;
+                        if (!claim_sentinel_dynamic_chunk(true, kSentinelDynMaxTailChunk)) return;
                     }
                     if (sentinel_pending_mask == 0ull) {
                         if (sentinel_dyn_exhausted) break;
@@ -1775,12 +1778,22 @@ struct Engine {
         }
         const bool ready_for_reduce = workers == 1u || id >= g.send || (id > 0u && ready_posted && io.mte_idle());
         if (!failed && ready_for_reduce && !reduced) reduce();
+        // Step A3: In sentinel mode, non-S0 workers have zero post-reduce obligations
+        // once reduce_done + atomic_add(reduce_done_count) (and notify_done for S1..S15)
+        // are published. Exit immediately instead of polling S0's c_end broadcast.
+        if (!failed && is_sentinel_reduce() && id > 0u && reduced) {
+            if (id < g.send && data_done && notified) releases_done = true;
+            if (id >= g.send || (data_done && notified && releases_done)) {
+                return Progress::complete;
+            }
+        }
         if (id == 0u && !failed && notified && reduced) {
             const uint32_t slots = io.run.shape.num_block_slots;
             bool finish_ready = advance_finish();
-            const uint32_t max_spins = is_sentinel_reduce() ? 512u : 64u;
+            const uint32_t max_spins = is_sentinel_reduce() ? 4096u : 64u;
+            const uint32_t stop_mask = is_sentinel_reduce() ? 63u : 15u;
             for (uint32_t spin = 0u; !finish_ready && spin < max_spins; ++spin) {
-                if ((spin & 15u) == 0u &&
+                if ((spin & stop_mask) == 0u &&
                     (io.local_stopped() ||
                      (workers > 1u && io.uses_aggregated_stop() &&
                       io.private_load_relaxed(p.any_error) == io.run.epoch))) {
@@ -1793,7 +1806,12 @@ struct Engine {
                 }
                 finish_ready = advance_finish();
             }
-            if (finish_ready && io.drained() && !worker_stopped(StopSite::finish)) {
+            const bool finish_stopped = is_sentinel_reduce()
+                ? (io.local_stopped(true) ||
+                   (workers > 1u && io.uses_aggregated_stop() &&
+                    io.private_load_relaxed(p.any_error) == io.run.epoch))
+                : worker_stopped(StopSite::finish);
+            if (finish_ready && io.drained() && !finish_stopped) {
                 if (is_sentinel_reduce() && !releases_done && slots) {
                     const uint32_t q = final_blocks / slots;
                     const uint32_t r = final_blocks % slots;

@@ -508,7 +508,8 @@ void execute(Runtime& runtime, const t::Options& options) {
             runtime.peers.data,
         };
         const auto send_ub = c::send_ub_plan(snapshot.run.shape.hidden, snapshot.run.shape.num_ranks);
-        const auto reduce_ub = c::ub_plan(snapshot.run.shape, options.fp32, options.rms);
+        const bool sh_atomic = c::shared_atomic_y_eligible(snapshot.run, options.aivs);
+        const auto reduce_ub = c::ub_plan(snapshot.run.shape, options.fp32, options.rms, 0u, sh_atomic);
         constexpr uint32_t kMaxDynUbufBytes = c::kCombineMaxUBBytes;
         uint32_t dyn_ubuf_bytes = send_ub.used > reduce_ub.used ? send_ub.used : reduce_ub.used;
         if (send_ub.simt) {

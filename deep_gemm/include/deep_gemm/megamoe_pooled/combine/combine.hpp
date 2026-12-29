@@ -407,6 +407,7 @@ struct DeviceIO {
             static_cast<uintptr_t>(mte_ops.ub.deferred_mte));
     }
     __aicore__ bool uses_shared_atomic_y() const { return shared_atomic_y_eligible(run, workers); }
+    __aicore__ uint32_t reduce_stages() const { return reducer.stages(); }
     __aicore__ bool wait_output_y_zero_ready() {
         if (output_y_zero_seen || !uses_shared_atomic_y()) return true;
         const uint32_t target = sentinel_reset_workers(run, workers);

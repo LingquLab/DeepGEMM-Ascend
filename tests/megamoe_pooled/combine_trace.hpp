@@ -206,7 +206,7 @@ struct Observer : c::DeviceIO {
     uint64_t sent_wait_t0 = 0u, sent_wait_t1 = 0u;
     uint32_t sent_wait_cnt = 0u;
     uint64_t reduce_step_t0 = 0u;
-    uint32_t sentinel_launch_cnt[2]{0u, 0u};
+    uint32_t sentinel_launch_cnt[c::kMaxReduceStages]{};
 
     __aicore__ Observer(const p::RunConfig& run, uint32_t id, uint32_t size, __gm__ Output* output,
                         __gm__ CombineTraceBuffer* events_buf = nullptr)
@@ -411,7 +411,7 @@ struct Observer : c::DeviceIO {
         if (wt != nullptr && reduce_step_t0 == 0u) reduce_step_t0 = now();
         start_reduce();
         const uint32_t out = Base::reduce_sentinel_launch(token, ids, count);
-        if (out < 2u) sentinel_launch_cnt[out] = count;
+        if (out < c::kMaxReduceStages) sentinel_launch_cnt[out] = count;
         return out;
     }
     __aicore__ bool reduce_sentinel_commit(uint32_t token, uint32_t out) {
@@ -420,7 +420,7 @@ struct Observer : c::DeviceIO {
             const auto t1 = now();
             const auto t0 = reduce_step_t0 ? reduce_step_t0 : t1;
             emit_event(t0, t1, done ? CombineTraceKind::kReduceHit : CombineTraceKind::kReduceMiss,
-                       token, out < 2u ? sentinel_launch_cnt[out] : 0u);
+                       token, out < c::kMaxReduceStages ? sentinel_launch_cnt[out] : 0u);
             reduce_step_t0 = t1;
         }
         reduce_tokens += done;

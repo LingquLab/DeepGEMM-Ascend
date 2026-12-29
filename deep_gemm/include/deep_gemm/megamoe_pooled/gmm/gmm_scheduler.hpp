@@ -18,6 +18,7 @@
 //   - Ring wraparound ABA safety: kGmmJobRingCap = 256 (0 wraparounds up to 128 blocks),
 //     plus lazy per-worker cursor tracking when job_tail >= kGmmJobRingCap.
 
+#include <cstddef>
 #include <cstdint>
 
 #include <deep_gemm/megamoe_pooled/common.hpp>
@@ -29,18 +30,22 @@
 namespace deep_gemm::megamoe_pooled {
 
 #ifdef __CCE__
-// 1-warp (32-lane) SIMT parallel poll of all active AICs' atomic-free SPSC done_seq slots.
-// Only lanes set in active_mask issue asc_ldcg; writes observed done_seq to ub_done[0..31].
-__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_gmm_poll_spsc_done(
-    __gm__ uint32_t* spsc_done_base, uint32_t active_mask, __ubuf__ uint32_t* ub_done
+// 1-warp (32-lane) SIMT parallel poll of all active AICs' atomic-free SPSC (done_seq, want_seq)
+// packed as a single 64-bit word per 128 B slot.
+// Only lanes set in active_mask issue a single 64-bit asc_ldcg; writes unpacked pairs to ub_out:
+//   ub_out[lane]        = done_seq (low 32 bits)
+//   ub_out[32u + lane]  = want_seq (high 32 bits)
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_gmm_poll_spsc_status(
+    __gm__ uint64_t* spsc_status_base, uint32_t active_mask, __ubuf__ uint32_t* ub_out
 ) {
-    constexpr uint32_t kSigWords = static_cast<uint32_t>(kSignalStrideBytes / sizeof(uint32_t));
+    constexpr uint32_t kSigWords64 = static_cast<uint32_t>(kSignalStrideBytes / sizeof(uint64_t));
     const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
-    uint32_t val = 0u;
+    uint64_t packed = 0ull;
     if (((active_mask >> lane) & 1u) != 0u) {
-        val = asc_ldcg(spsc_done_base + lane * kSigWords);
+        packed = asc_ldcg(spsc_status_base + lane * kSigWords64);
     }
-    ub_done[lane] = val;
+    ub_out[lane] = static_cast<uint32_t>(packed);
+    ub_out[32u + lane] = static_cast<uint32_t>(packed >> 32u);
 }
 #endif
 
@@ -187,6 +192,20 @@ struct alignas(128) GmmSpscSlot {
 };
 static_assert(sizeof(GmmSpscSlot) == 128u);
 
+// 128 B isolated per-AIC SPSC status line (written ONLY by AIC w, read by AIV dispatcher):
+//   - done_seq (offset 0): monotonically updated after Opt-4 deferred PIPE_FIX retires.
+//   - want_seq (offset 4): written mid-tile (~4-5 us before tile end) to request JIT depth-2
+//     prefetch of tile (want_seq + 1), eliminating eager 25 us tile trapping.
+struct alignas(128) GmmSpscStatusSlot {
+    uint32_t done_seq;
+    uint32_t want_seq;
+    uint32_t reserved[30];
+};
+static_assert(sizeof(GmmSpscStatusSlot) == 128u);
+static_assert(sizeof(GmmSpscStatusSlot) == kSignalStrideBytes);
+static_assert(offsetof(GmmSpscStatusSlot, done_seq) == 0u);
+static_assert(offsetof(GmmSpscStatusSlot, want_seq) == 4u);
+
 template <typename MemOps>
 __aicore__ inline void store_spsc_slot(__gm__ GmmSpscSlot* dst, const GmmTask& t) {
     const uint32_t meta = (t.valid & 0x1ffu) |
@@ -299,7 +318,7 @@ struct alignas(128) GmmPoolHeader {
     SignalSlot tail_drain_flag;                  // 1 once final <=4 GMM2 tail wave remains (soft-tail steal gate)
     SignalSlot worker_cursor[kMaxAICores];       // Lazy worker scan_head (for wraparound ABA guard)
     SignalSlot spsc_push_seq[kMaxAICores];       // Atomic-free SPSC push seq (AIV dispatcher -> AIC w)
-    SignalSlot spsc_done_seq[kMaxAICores];       // Atomic-free SPSC done seq (AIC w -> AIV dispatcher)
+    GmmSpscStatusSlot spsc_status[kMaxAICores];  // Atomic-free SPSC (done_seq, want_seq) (AIC w -> AIV dispatcher)
     GmmSpscSlot spsc_slots[kMaxAICores][kSpscQueueDepth];  // Per-AIC 4-slot SPSC ring (16 KiB)
     GmmWorkerErrorSlot worker_err[kMaxAICores];  // Error details (fault path only)
     GmmBlockJob jobs[kGmmJobRingCap];            // Lock-free block-job ring (256 * 512 B = 128 KiB)
@@ -374,13 +393,14 @@ public:
     bool external_dispatcher = false;
     bool use_spsc_ = false;
     bool tail_drain_published_ = false;
-    // Compact SPSC dispatcher-private state (~544 B, zero alignas>8):
+    // Compact SPSC dispatcher-private state (~672 B, zero alignas>8):
     uint32_t spsc_dom_cnt_[2] = {0u, 0u};
     uint32_t spsc_rr_[2] = {0u, 0u};
     uint32_t spsc_active_mask_ = 0u;
     uint8_t spsc_dom_aics_[2][kMaxAICores] = {};
     uint32_t spsc_push_shadow_[kMaxAICores] = {};
     uint32_t spsc_retired_shadow_[kMaxAICores] = {};
+    uint32_t spsc_want_shadow_[kMaxAICores] = {};
     uint16_t spsc_slot_job_idx_[kMaxAICores][kSpscQueueDepth] = {};
     // Compact on-stack bitmasks & slot cache (~1.0 KiB, zero alignas>8) eliminate O(B) / O(L*B)
     // GM scalar scans of blocks[0..B-1] on every GmmDispatcher::step() when B <= kFastMaskSlots.
@@ -413,11 +433,15 @@ public:
         for (uint32_t w = 0u; w < kMaxAICores; ++w) {
             spsc_push_shadow_[w] = 0u;
             spsc_retired_shadow_[w] = 0u;
+            spsc_want_shadow_[w] = 0u;
             for (uint32_t k = 0u; k < kSpscQueueDepth; ++k) {
                 spsc_slot_job_idx_[w][k] = 0u;
             }
         }
         if (use_spsc_) {
+            // Note: spsc_push_seq[] and spsc_status[] live in rt.g_private inside
+            // local_signal_zero_begin..bytes and are already zeroed by host before every epoch;
+            // avoiding 64 uncached GM zero stores here eliminates +10.4 us g_first_tile delay.
             const uint32_t ng = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)];
             for (uint32_t phys = 0u; phys < kMaxAICores; ++phys) {
                 if (cfg.pool_map.aic_pool[phys] != static_cast<uint32_t>(PoolId::kG)) continue;
@@ -427,10 +451,6 @@ public:
                 if (dom < 2u && spsc_dom_cnt_[dom] < kMaxAICores) {
                     spsc_dom_aics_[dom][spsc_dom_cnt_[dom]++] = static_cast<uint8_t>(lid);
                 }
-            }
-            for (uint32_t w = 0u; w < ng; ++w) {
-                MemOps::store32(&hdr->spsc_push_seq[w].value, 0u);
-                MemOps::store32(&hdr->spsc_done_seq[w].value, 0u);
             }
         }
         wait_x_mask_[0] = wait_x_mask_[1] = 0ull;
@@ -762,18 +782,22 @@ public:
         }
     }
 
-    // Retire completed SPSC tiles via 1-warp (32-lane) SIMT parallel polling of spsc_done_seq[0..N_G-1].
+    // Retire completed SPSC tiles & observe JIT want_seq prefetch hints via ONE 1-warp (32-lane)
+    // SIMT 64-bit asc_ldcg pass over spsc_status[0..N_G-1].
     // Zero GM atomics on AICs and zero GM reads of job.done_tiles on the AIV dispatcher!
     __aicore__ bool retire_spsc_completions() {
         bool progressed = false;
         const uint32_t active = spsc_active_mask_;
         if (active != 0u) {
             uint32_t done_vals[kMaxAICores];
+            uint32_t want_vals[kMaxAICores];
 #ifdef __CCE__
             if ASCEND_IS_AIV {
-                auto* ub_done = reinterpret_cast<__ubuf__ uint32_t*>(0u);
-                asc_vf_call<vf_gmm_poll_spsc_done>(
-                    cce::dim3(32u), &hdr->spsc_done_seq[0].value, active, ub_done);
+                auto* ub_out = reinterpret_cast<__ubuf__ uint32_t*>(0u);
+                asc_vf_call<vf_gmm_poll_spsc_status>(
+                    cce::dim3(32u),
+                    reinterpret_cast<__gm__ uint64_t*>(&hdr->spsc_status[0].done_seq),
+                    active, ub_out);
                 asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID7);
                 asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID7);
                 asc_sync_data_barrier(DSB_UB);
@@ -782,7 +806,8 @@ public:
                 while (m != 0u) {
                     const uint32_t w = static_cast<uint32_t>(__builtin_ctz(m));
                     m &= (m - 1u);
-                    done_vals[w] = ub_done[w];
+                    done_vals[w] = ub_out[w];
+                    want_vals[w] = ub_out[32u + w];
                 }
             } else
 #endif
@@ -791,7 +816,8 @@ public:
                 while (m != 0u) {
                     const uint32_t w = static_cast<uint32_t>(__builtin_ctz(m));
                     m &= (m - 1u);
-                    done_vals[w] = MemOps::load32(&hdr->spsc_done_seq[w].value);
+                    done_vals[w] = MemOps::load32(&hdr->spsc_status[w].done_seq);
+                    want_vals[w] = MemOps::load32(&hdr->spsc_status[w].want_seq);
                 }
             }
 
@@ -799,6 +825,11 @@ public:
             while (m != 0u) {
                 const uint32_t w = static_cast<uint32_t>(__builtin_ctz(m));
                 m &= (m - 1u);
+                const uint32_t obs_want = want_vals[w];
+                if (obs_want > spsc_want_shadow_[w]) {
+                    spsc_want_shadow_[w] = obs_want;
+                    progressed = true;
+                }
                 const uint32_t obs = done_vals[w];
                 if (obs > spsc_retired_shadow_[w]) {
                     while (spsc_retired_shadow_[w] < obs) {
@@ -830,18 +861,21 @@ public:
         return progressed;
     }
 
-    // Push unclaimed ring tiles directly into per-AIC SPSC queues (zero AIC GM atomics!).
-    // Fills all idle AICs (inflight==0) across both halves first before prefetching depth-2,
-    // and restricts cross-domain stealing strictly to idle AICs (never speculative prefetch steals).
-    __aicore__ bool pump_spsc_queues() {
+    // Push unclaimed ring tiles directly into per-AIC SPSC queues (zero AIC GM atomics!):
+    //   - Pass 1 (target_depth == 1): fill idle AICs (inflight == 0) immediately across both halves.
+    //   - Pass 2 (target_depth == 2, JIT want_seq): push a depth-2 prefetch tile ONLY to AICs that
+    //     explicitly signaled want_seq >= push_seq (~4-5 us before finishing their current tile),
+    //     eliminating eager 25 us tile trapping while preserving 0 us inter-tile gaps & Opt-4 FixSync.
+    //   - Cross-domain stealing is restricted to idle AICs (target_depth == 1) when allow_cross_steal.
+    __aicore__ bool pump_spsc_queues(bool allow_cross_steal = true) {
         if (hdr->active_jobs == 0u || hdr->aborted != 0u) return false;
         const bool dual_half = (spsc_dom_cnt_[0] > 0u) && (spsc_dom_cnt_[1] > 0u);
         const bool strict_all = dual_half && ((cfg.reserved & 262144u) != 0u);
         const bool strict_routed = dual_half && !strict_all && ((cfg.reserved & 1048576u) != 0u);
         const bool soft_tail = (strict_all || strict_routed) && ((cfg.reserved & 2097152u) != 0u);
         const bool tail_open = soft_tail && tail_drain_published_;
-        const bool allow_steal_routed = (!strict_all && !strict_routed) || tail_open;
-        const bool allow_steal_shared = (!strict_all) || tail_open;
+        const bool allow_steal_routed = allow_cross_steal && ((!strict_all && !strict_routed) || tail_open);
+        const bool allow_steal_shared = allow_cross_steal && ((!strict_all) || tail_open);
 
         auto try_pop_domain_tile = [&](uint32_t d, bool shared_only, bool is_steal,
                                        GmmTask& out_task, uint32_t& out_jidx) __aicore__ -> bool {
@@ -884,7 +918,10 @@ public:
                     const uint32_t w = static_cast<uint32_t>(spsc_dom_aics_[d][pos]);
                     const uint32_t next_pos = (pos + 1u < cnt) ? (pos + 1u) : 0u;
                     const uint32_t inflight = spsc_push_shadow_[w] - spsc_retired_shadow_[w];
-                    if (inflight < target_depth) {
+                    const bool eligible = (target_depth == 1u)
+                        ? (inflight == 0u)
+                        : (inflight < target_depth && spsc_want_shadow_[w] >= spsc_push_shadow_[w]);
+                    if (eligible) {
                         GmmTask task{};
                         uint32_t jidx = 0u;
                         bool got = try_pop_domain_tile(d, false, false, task, jidx);
@@ -1863,6 +1900,12 @@ public:
         const uint32_t target_aborted =
             external_dispatcher ? hdr->num_workers : (hdr->num_workers > 0u ? hdr->num_workers - 1u : 0u);
         bool progressed = retire_completed_jobs();
+        // Low-latency JIT SPSC fast-pump: immediately feed idle / want_seq AICs from already-staged
+        // home-domain jobs (<0.8 us) BEFORE running upstream DDR polls (never steals prematurely).
+        if (use_spsc_ && hdr->active_jobs > 0u && hdr->aborted == 0u &&
+            pump_spsc_queues(/*allow_cross_steal=*/false)) {
+            progressed = true;
+        }
         if (check_external_abort(force_full_abort_scan)) {
             out_progressed = true;
             return MemOps::load32(&hdr->aborted_workers.value) >= target_aborted;
@@ -1889,7 +1932,7 @@ public:
             MemOps::barrier_ddr();
             MemOps::store32(&hdr->tail_drain_flag.value, 1u);
         }
-        if (use_spsc_ && pump_spsc_queues()) progressed = true;
+        if (use_spsc_ && pump_spsc_queues(/*allow_cross_steal=*/true)) progressed = true;
         out_progressed = progressed;
 
         if (hdr->d_end_seen != 0u &&
@@ -1945,6 +1988,15 @@ struct GmmExecutorPrefetch {
         GmmDoneRecord& rec, AbortFn&& should_abort, PrefetchFn&& /*prefetch_next*/
     ) {
         exec.execute(cfg, task, rec, should_abort);
+    }
+    template <typename AbortFn, typename WantNextFn, typename PrefetchFn>
+    __aicore__ static inline void execute_jit(
+        TileExecutor& exec, const RunConfig& cfg, const GmmTask& task,
+        GmmDoneRecord& rec, AbortFn&& should_abort, WantNextFn&& on_want_next, PrefetchFn&& prefetch_next
+    ) {
+        exec.execute(cfg, task, rec, should_abort);
+        on_want_next();
+        prefetch_next();
     }
 };
 
@@ -2060,9 +2112,10 @@ __aicore__ inline void run_gmm_worker(
         }
     };
 
-    // Bit 25 (33554432): Atomic-free per-AIC SPSC consumer loop (requires external AIV dispatcher).
+    // Bit 25 (33554432): Atomic-free per-AIC JIT SPSC consumer loop (requires external AIV dispatcher).
     // Zero GM fetch_add32 atomics across all 32 AICs: claim = private load32(spsc_push_seq[w]),
-    // retire = private store32(spsc_done_seq[w], seq) overlapped with Opt-4 deferred Fixpipe.
+    // JIT prefetch hint = private store32(spsc_status[w].want_seq, seq) ~4-5 us before tile end,
+    // retire = private store32(spsc_status[w].done_seq, seq) overlapped with Opt-4 deferred Fixpipe.
     if (external_dispatcher && ((cfg.reserved & 33554432u) != 0u)) {
         uint32_t next_seq = 1u;
         uint32_t known_push = 0u;
@@ -2089,7 +2142,7 @@ __aicore__ inline void run_gmm_worker(
         };
 
         auto complete_spsc_tile = [&](const GmmDoneRecord& rec, uint32_t seq, bool allow_defer) __aicore__ {
-            __gm__ uint32_t* done_ptr = &hdr->spsc_done_seq[worker_id].value;
+            __gm__ uint32_t* done_ptr = &hdr->spsc_status[worker_id].done_seq;
             if (rec.err_code != static_cast<uint32_t>(ErrorCode::kOk)) {
                 executor.flush_pending();
                 record_worker_fault(rec);
@@ -2172,11 +2225,14 @@ __aicore__ inline void run_gmm_worker(
             ++tiles_executed;
             const bool stopped = check_stop && (MemOps::load32(local_stop_sig) == cfg.epoch);
             if (!stopped) {
-                GmmExecutorPrefetch<TileExecutor>::execute(
+                GmmExecutorPrefetch<TileExecutor>::execute_jit(
                     executor, cfg, task, rec,
                     [&]() __aicore__ -> bool {
                         return MemOps::load32(&hdr->pool_shutdown.value) == 2u ||
                                MemOps::load32(local_stop_sig) == cfg.epoch;
+                    },
+                    [&]() __aicore__ {
+                        MemOps::store32(&hdr->spsc_status[worker_id].want_seq, seq);
                     },
                     [&]() __aicore__ {
                         have_prefetched = try_pop_spsc(cur_task, cur_seq);

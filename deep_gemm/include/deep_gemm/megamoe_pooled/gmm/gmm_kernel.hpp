@@ -279,10 +279,10 @@ public:
         asc_sync_pipe(PIPE_ALL);
     }
 
-    template <typename AbortFn, typename PrefetchFn>
+    template <typename AbortFn, typename WantNextFn, typename PrefetchFn>
     __aicore__ void execute_with_prefetch(
         const RunConfig& cfg, const GmmTask& task, GmmDoneRecord& rec,
-        AbortFn&& should_abort, PrefetchFn&& prefetch_next
+        AbortFn&& should_abort, WantNextFn&& on_want_next, PrefetchFn&& prefetch_next
     ) {
         const bool is_shared = (task.kind == static_cast<uint32_t>(BlockKind::kShared));
         const bool is_linear1 = (task.layer == 1u);
@@ -442,6 +442,13 @@ public:
         // completely drained. Publishing GUReady/ZReady + done_tiles here preserves 100% FixSync
         // overlap (minimal FixSync wait) while waking SwiGLU and WFree ~15 us earlier than is_last_k.
         const uint32_t early_flush_k = is_linear1 ? (3u * kBlockK) : (2u * kBlockK);
+        // JIT SPSC prefetch trigger (~4.5 us before tile end, strictly >= early_flush_k):
+        //   - GMM1 (H=5120 -> 20 K-blocks): k_idx = 16*256 (3 K-blocks left to issue)
+        //   - GMM2 (I=2304 ->  9 K-blocks): k_idx =  5*256 (3 K-blocks left to issue)
+        const uint32_t last_k = (num_k > kBlockK) ? (((num_k - 1u) / kBlockK) * kBlockK) : 0u;
+        uint32_t want_req_k = (num_k > 4u * kBlockK) ? (num_k - 4u * kBlockK) : last_k;
+        if (want_req_k < early_flush_k) want_req_k = early_flush_k;
+        if (want_req_k > last_k) want_req_k = last_k;
 
         // Deterministic ascending K-block loop
         for (uint32_t k_idx = 0u; k_idx < num_k; k_idx += kBlockK) {
@@ -610,6 +617,9 @@ public:
             if (pending_fix_.active && k_idx == early_flush_k) {
                 flush_pending();
             }
+            if (k_idx == want_req_k) {
+                on_want_next();
+            }
         }
 
         // MM-002: Explicitly retire all PIPE_MTE2 GM reads before reporting completion
@@ -665,11 +675,19 @@ public:
         trace_.record(tile_t0, trace_.now(), tk, task.slot, task.n_tile, task.expert);
     }
 
+    template <typename AbortFn, typename PrefetchFn>
+    __aicore__ void execute_with_prefetch(
+        const RunConfig& cfg, const GmmTask& task, GmmDoneRecord& rec,
+        AbortFn&& should_abort, PrefetchFn&& prefetch_next
+    ) {
+        execute_with_prefetch(cfg, task, rec, should_abort, []() __aicore__ {}, prefetch_next);
+    }
+
     template <typename AbortFn>
     __aicore__ void execute(
         const RunConfig& cfg, const GmmTask& task, GmmDoneRecord& rec, AbortFn&& should_abort
     ) {
-        execute_with_prefetch(cfg, task, rec, should_abort, []() __aicore__ {});
+        execute_with_prefetch(cfg, task, rec, should_abort, []() __aicore__ {}, []() __aicore__ {});
     }
 };
 
@@ -681,6 +699,13 @@ struct GmmExecutorPrefetch<AicTileExecutor<kEnableTrace>, void> {
         GmmDoneRecord& rec, AbortFn&& should_abort, PrefetchFn&& prefetch_next
     ) {
         exec.execute_with_prefetch(cfg, task, rec, should_abort, prefetch_next);
+    }
+    template <typename AbortFn, typename WantNextFn, typename PrefetchFn>
+    __aicore__ static inline void execute_jit(
+        AicTileExecutor<kEnableTrace>& exec, const RunConfig& cfg, const GmmTask& task,
+        GmmDoneRecord& rec, AbortFn&& should_abort, WantNextFn&& on_want_next, PrefetchFn&& prefetch_next
+    ) {
+        exec.execute_with_prefetch(cfg, task, rec, should_abort, on_want_next, prefetch_next);
     }
 };
 

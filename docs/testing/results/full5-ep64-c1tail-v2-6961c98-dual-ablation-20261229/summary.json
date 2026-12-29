@@ -1,0 +1,299 @@
+{
+  "date_utc": "2026-12-29",
+  "experiment": "EP64 Full5 shared=1 Step C1-Tail v2 (6961c98) dual-group ablation (sub-700 us breakthrough!)",
+  "revisions": {
+    "candidate": {
+      "branch": "origin/codex/megamoe-pooled-wgs-v2-c1",
+      "sha": "6961c982182ece998b7f1c11aaa508e2f0baa18e"
+    },
+    "prev_c1": "0f91142011c14d3fdc59a25fce44023192b8c017",
+    "baseline_pr29": "10e5e7805f6eac6443c2990e27855cefed416655"
+  },
+  "bit12_polarity_finding": {
+    "3187397091_hex": "0xBDFB11E3",
+    "3187397091_bit12_demote_shared": 1,
+    "3187401187_hex": "0xBDFB21E3",
+    "3187401187_bit12_demote_shared": 0,
+    "3187401187_bit13_8192": 1,
+    "bit13_hits_in_gmm_scheduler": [
+      "L1619: //     with bit 13 = 8192) eliminates mid-run FIFO head-of-line blocking ahead of GMM2.",
+      "L1627: //   - Bit 13 (8192): set gmm1_cap = min_wave_routed (4 on 32 AICs) to avoid cap<=3 wave starvation.",
+      "L1635: if ((cfg.reserved & 8192u) != 0u) {"
+    ],
+    "note": "PR #29 default 3187397091 already had bit 12 (4096) set; adding 4096 produced 3187401187 with bit 12 = 0 (demote_shared OFF = pure SharedGMM2 strict tail), which achieved the sub-700 us breakthrough (693.92 us all_ranks_mean / 703.38 us slowest_p50)!"
+  },
+  "verdict": "GO_FOR_PR_WITH_DEMOTE_SHARED_OFF",
+  "binary_sizes_bytes": {
+    "full5_distributed.o": {
+      "6209099": 1334152,
+      "6961c98": 1338248,
+      "delta": 4096
+    },
+    "full5_distributed_profiled.o": {
+      "6209099": 1678680,
+      "6961c98": 1682776,
+      "delta": 4096
+    }
+  },
+  "verify_64x2": {
+    "g1_3187397091": {
+      "status": "PASS",
+      "ep1_max_rel": 1.0,
+      "ep1_max_abs": 0.022949,
+      "ep2_max_rel": 1.0,
+      "ep2_max_abs": 0.015259
+    },
+    "g2_3187401187": {
+      "status": "PASS",
+      "ep1_max_rel": 1.0,
+      "ep1_max_abs": 0.022949,
+      "ep2_max_rel": 1.0,
+      "ep2_max_abs": 0.015259
+    },
+    "bit_exact": true
+  },
+  "cold_l2_20r_us": {
+    "pr29_10e5e78_ref": {
+      "all_ranks_mean": 704.2,
+      "slowest_p50": 711.09,
+      "slowest_mean": 711.01,
+      "slowest_p95": 713.17
+    },
+    "a3_c1_0f91142_ref": {
+      "all_ranks_mean": 700.08,
+      "slowest_p50": 707.72,
+      "slowest_mean": 708.05,
+      "slowest_p95": 711.1
+    },
+    "6961c98_g1_3187397091_demoteON": {
+      "all_ranks_mean": 706.01,
+      "slowest_p50": 713.07,
+      "slowest_mean": 713.72,
+      "slowest_p95": 724.55
+    },
+    "6961c98_g2_3187401187_demoteOFF_pureSh2Tail": {
+      "all_ranks_mean": 693.92,
+      "slowest_p50": 703.38,
+      "slowest_mean": 703.8,
+      "slowest_p95": 723.85,
+      "delta_vs_pr29": {
+        "all_ranks_mean": -10.28,
+        "slowest_p50": -7.71,
+        "slowest_mean": -7.21
+      },
+      "delta_vs_0f91142": {
+        "all_ranks_mean": -6.16,
+        "slowest_p50": -4.34,
+        "slowest_mean": -4.25
+      }
+    }
+  },
+  "profile_8r_us": {
+    "pr29_10e5e78_ref": {
+      "all_ranks_mean": 706.52,
+      "slowest_p50": 713.33,
+      "slowest_mean": 717.18,
+      "slowest_p95": 737.09
+    },
+    "6961c98_g1_demoteON": {
+      "all_ranks_mean": 707.15,
+      "slowest_p50": 713.81,
+      "slowest_mean": 715.29,
+      "slowest_p95": 725.19
+    },
+    "6961c98_g2_demoteOFF": {
+      "all_ranks_mean": 695.93,
+      "slowest_p50": 705.24,
+      "slowest_mean": 705.71,
+      "slowest_p95": 712.98
+    }
+  },
+  "ep10_64r_us": {
+    "g1_demoteON": {
+      "wall": {
+        "min": 705.23,
+        "p50": 714.14,
+        "mean": 713.51,
+        "p95": 719.47,
+        "max": 723.17
+      },
+      "g_end": {
+        "min": 660.57,
+        "p50": 670.35,
+        "mean": 671.41,
+        "p95": 684.33,
+        "max": 688.04
+      },
+      "g_shared": {
+        "mean": 86.53,
+        "p50": 86.4
+      },
+      "dd_g": {
+        "min": -14.88,
+        "p50": 5.76,
+        "mean": 4.33,
+        "p95": 14.84,
+        "max": 19.6
+      },
+      "rd_dd": {
+        "min": 23.04,
+        "p50": 35.11,
+        "mean": 35.11,
+        "p95": 41.08,
+        "max": 44.18
+      },
+      "c_g": {
+        "min": 25.32,
+        "p50": 42.97,
+        "mean": 42.11,
+        "p95": 47.6,
+        "max": 56.37
+      },
+      "c_rd": {
+        "min": 2.46,
+        "p50": 2.66,
+        "mean": 2.66,
+        "p95": 2.85,
+        "max": 2.96
+      }
+    },
+    "g2_demoteOFF": {
+      "wall": {
+        "min": 695.09,
+        "p50": 701.97,
+        "mean": 701.98,
+        "p95": 706.59,
+        "max": 710.97
+      },
+      "g_end": {
+        "min": 638.02,
+        "p50": 644.97,
+        "mean": 646.1,
+        "p95": 653.49,
+        "max": 663.03
+      },
+      "g_shared": {
+        "mean": 88.78,
+        "p50": 88.6
+      },
+      "dd_g": {
+        "min": 19.97,
+        "p50": 30.82,
+        "mean": 30.98,
+        "p95": 40.02,
+        "max": 46.96
+      },
+      "rd_dd": {
+        "min": 13.25,
+        "p50": 22.3,
+        "mean": 22.22,
+        "p95": 26.55,
+        "max": 26.88
+      },
+      "c_g": {
+        "min": 47.81,
+        "p50": 55.73,
+        "mean": 55.89,
+        "p95": 63.57,
+        "max": 68.21
+      },
+      "c_rd": {
+        "min": 2.51,
+        "p50": 2.69,
+        "mean": 2.68,
+        "p95": 2.84,
+        "max": 3.04
+      }
+    }
+  },
+  "trace_pool_g_spans_us": {
+    "g1_r0": {
+      "SharedGMM1": [
+        10.5,
+        623.4,
+        58.6
+      ],
+      "GMM1": [
+        58.1,
+        576.2,
+        346.3
+      ],
+      "GMM2": [
+        178.9,
+        608.0,
+        164.2
+      ],
+      "SharedGMM2": [
+        593.8,
+        658.4,
+        27.2
+      ]
+    },
+    "g1_slow_r58": {
+      "SharedGMM1": [
+        16.5,
+        645.4,
+        61.4
+      ],
+      "GMM1": [
+        67.0,
+        579.8,
+        346.4
+      ],
+      "GMM2": [
+        179.3,
+        621.7,
+        164.7
+      ],
+      "SharedGMM2": [
+        612.5,
+        672.8,
+        27.8
+      ]
+    },
+    "g2_r0": {
+      "SharedGMM1": [
+        9.6,
+        95.1,
+        61.2
+      ],
+      "GMM1": [
+        67.0,
+        562.2,
+        347.4
+      ],
+      "GMM2": [
+        180.1,
+        609.3,
+        164.2
+      ],
+      "SharedGMM2": [
+        595.4,
+        638.8,
+        26.7
+      ]
+    },
+    "g2_slow_r30": {
+      "SharedGMM1": [
+        17.9,
+        104.8,
+        64.3
+      ],
+      "GMM1": [
+        75.2,
+        598.2,
+        346.8
+      ],
+      "GMM2": [
+        186.1,
+        620.5,
+        163.9
+      ],
+      "SharedGMM2": [
+        617.2,
+        656.6,
+        27.1
+      ]
+    }
+  }
+}

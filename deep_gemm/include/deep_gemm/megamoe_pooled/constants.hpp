@@ -112,15 +112,19 @@ static_assert(kFusedCombineSendWorkers >= 1u &&
 // Optional RunConfig::reserved (--gmm-opt) bits ported from megamoe-ring2-halfdom
 // (assigned to unused bits 2 and 28..31 to avoid colliding with existing bits 0..27):
 //   bit 2  (4)          : Keep Z=NORMAL_FIRST_VICTIM when kGmmOptAutoL2Cache is set (5-pool A/B)
+//   bit 9  (512)        : Under bit 27 SPSC-1W, disable AIC autonomous Wave-0 SharedGMM1 (Scheme A only A/B)
+//   bit 10 (1024)       : Under bit 27 SPSC-1W, disable zero-delay synthetic Early Shared (revert to polling PlanReady)
 //   bit 28 (268435456)  : SwiGLU half-domain a-split matching GMM1 split_n (local-Die GU Close Hit)
 //   bit 29 (536870912)  : Auto L2 policy (GMM2 Z=NOTALLOC_CLEAN unless bit 2 set; StealNAK=NOTALLOC_KEEP)
 //   bit 30 (1073741824) : Lock-free WPool 2-slot ring (67.5 MiB) + w1_free/w2_free backpressure + tail-only SharedGMM2
 //   bit 31 (2147483648) : Lock-free WPool 3-slot ring (101.25 MiB) + w1_free/w2_free backpressure + tail-only SharedGMM2
-inline constexpr uint32_t kGmmOptAutoL2KeepZ    = 1u << 2;
-inline constexpr uint32_t kGmmOptSwigluHalfDomA = 1u << 28;
-inline constexpr uint32_t kGmmOptAutoL2Cache    = 1u << 29;
-inline constexpr uint32_t kGmmOptWPoolRing2     = 1u << 30;
-inline constexpr uint32_t kGmmOptWPoolRing3     = 1u << 31;
+inline constexpr uint32_t kGmmOptAutoL2KeepZ            = 1u << 2;
+inline constexpr uint32_t kGmmOptSpsc1WNoAicSelfStart   = 1u << 9;
+inline constexpr uint32_t kGmmOptSpsc1WNoZeroDelayShared = 1u << 10;
+inline constexpr uint32_t kGmmOptSwigluHalfDomA         = 1u << 28;
+inline constexpr uint32_t kGmmOptAutoL2Cache            = 1u << 29;
+inline constexpr uint32_t kGmmOptWPoolRing2             = 1u << 30;
+inline constexpr uint32_t kGmmOptWPoolRing3             = 1u << 31;
 
 __aicore__ constexpr uint32_t wpool_ring_slots(uint32_t reserved) {
     if ((reserved & kGmmOptWPoolRing2) != 0u) return 2u;

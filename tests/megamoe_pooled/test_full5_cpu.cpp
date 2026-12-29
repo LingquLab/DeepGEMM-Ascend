@@ -447,10 +447,12 @@ struct CpuGmmTileExecutor {
         const uint32_t Jmax = cfg.shape.j_max(), Amax = cfg.shape.a_max(), O = cfg.shape.num_z_slices();
         const uint32_t K = is_l1 ? H : (is_sh ? cfg.shape.shared_intermediate() : I);
         const uint32_t num_k = K / kBlockK, num_n = is_l1 ? (is_sh ? cfg.shape.a_shared() : cfg.shape.a_routed()) : O;
+        const uint32_t w_ring = wpool_ring_slots(cfg.reserved);
+        const uint32_t wslot = (w_ring != 0u) ? (task.expert % w_ring) : task.expert;
         const uint8_t* w_base = is_sh
             ? reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(is_l1 ? cfg.shared_w1 : cfg.shared_w2))
             : region_ptr<const uint8_t>(cfg.workspace_base, is_l1 ? cfg.regions.w1_pool : cfg.regions.w2_pool,
-                                        static_cast<uint64_t>(task.expert) * (is_l1 ? w1_slot_bytes(H, I) : w2_slot_bytes(H, I)));
+                                        static_cast<uint64_t>(wslot) * (is_l1 ? w1_slot_bytes(H, I) : w2_slot_bytes(H, I)));
         const uint16_t* wsf_base = reinterpret_cast<const uint16_t*>(static_cast<uintptr_t>(
             is_sh ? (is_l1 ? cfg.shared_wsf1 : cfg.shared_wsf2) : (is_l1 ? cfg.wsf_l1 : cfg.wsf_l2)));
         const uint32_t wsf_exp = is_sh ? 0u : task.expert;
@@ -1939,6 +1941,73 @@ static void test_full5_sentinel_fp32_rms_topk8() {
     std::printf("[PASS] test_full5_sentinel_fp32_rms_topk8 (R=2, F=1, P=8, FP32+RMS, ep 1->2 dual-bank sentinel)\n");
 }
 
+// Case 11: End-to-end 5-pool bit-27 SPSC-1W + Scheme B zero-delay autonomous Wave-0 SharedGMM1
+// + WPool Ring3 + SwiGLU HalfA + Fused DC32 sentinel Reduce across 2 epochs (exact Y + Abort).
+static void test_full5_spsc1w_scheme_b_ring3_multi_epoch() {
+    const uint32_t R = 2u, L = 4u, E = R * L, F = 1u, T = 140u, Tmax = 140u, P = 2u, H = 1024u, I = 512u, B = 12u;
+    const uint32_t ng = 4u, nw = 8u, ns = 8u, nd = 32u, nc = 0u;
+    const uint32_t fused_flags = kFlagFusedDispatchCombine32 | kFlagSwigluEmitEarlyShared;
+    const uint32_t gmm_opt =
+        (1u << 27) | (1u << 19) | (1u << 20) | (1u << 21) | kGmmOptSwigluHalfDomA | kGmmOptAutoL2Cache | kGmmOptWPoolRing3;
+    std::vector<std::unique_ptr<Full5Rank>> ranks;
+    std::mt19937 rng(20261230u);
+    const uint8_t fp8_vals[] = {0x38u, 0x3cu, 0xb8u, 0x30u};
+    const uint8_t fp4_vals[] = {0x0u, 0x1u, 0x2u, 0xau};
+    for (uint32_t r = 0u; r < R; ++r) {
+        ranks.push_back(std::make_unique<Full5Rank>());
+        init_rank(*ranks[r], R, r, E, F, T, Tmax, P, H, I, B, ng, nd, nw, ns, nc, 1u,
+                  /*fp32=*/false, /*rms=*/false, 7.0f, fused_flags);
+        auto& st = *ranks[r];
+        st.cfg.reserved = gmm_opt;
+        // Place 2 AICs on Half 0 (phys 0,1) and 2 AICs on Half 1 (phys 16,17) to exercise dual-half Wave-0
+        for (uint32_t p = 0u; p < kMaxAICores; ++p) {
+            st.cfg.pool_map.aic_pool[p] = kNone;
+            st.cfg.pool_map.aic_local_id[p] = kNone;
+        }
+        st.cfg.pool_map.aic_pool[0] = static_cast<uint32_t>(PoolId::kG); st.cfg.pool_map.aic_local_id[0] = 0u;
+        st.cfg.pool_map.aic_pool[1] = static_cast<uint32_t>(PoolId::kG); st.cfg.pool_map.aic_local_id[1] = 1u;
+        st.cfg.pool_map.aic_pool[16] = static_cast<uint32_t>(PoolId::kG); st.cfg.pool_map.aic_local_id[16] = 2u;
+        st.cfg.pool_map.aic_pool[17] = static_cast<uint32_t>(PoolId::kG); st.cfg.pool_map.aic_local_id[17] = 3u;
+        for (auto& v : st.input_x) v = fp8_vals[rng() % 4];
+        for (size_t i = 0u; i < st.w4_l1.sz; ++i) st.w4_l1.data()[i] = static_cast<uint8_t>(fp4_vals[rng() % 4] | (fp4_vals[rng() % 4] << 4));
+        for (size_t i = 0u; i < st.w4_l2.sz; ++i) st.w4_l2.data()[i] = static_cast<uint8_t>(fp4_vals[rng() % 4] | (fp4_vals[rng() % 4] << 4));
+        for (auto& v : st.shared_w1) v = fp8_vals[rng() % 4];
+        for (auto& v : st.shared_w2) v = fp8_vals[rng() % 4];
+        for (uint32_t t = 0u; t < T; ++t) {
+            for (uint32_t p = 0u; p < P; ++p) {
+                st.topk_idx[t * P + p] = static_cast<int64_t>((r + t + p) % E);
+                st.topk_weights[t * P + p] = 0.25f + 0.1f * static_cast<float>(p);
+            }
+        }
+    }
+    wire_full5_channels(ranks, nd, nc);
+    for (uint32_t ep = 1u; ep <= 2u; ++ep) {
+        if (ep > 1u) {
+            for (uint32_t r = 0u; r < R; ++r) {
+                auto& st = *ranks[r];
+                st.cfg.epoch = ep;
+                reset_dispatch_private_host(st.ws.data(), st.cfg.regions);
+                zero_local_signals_host(st.ws.data(), st.cfg.regions);
+                std::memset(st.ws.data() + st.cfg.regions.c_private_progress.offset, 0,
+                            static_cast<size_t>(st.cfg.regions.c_private_progress.bytes));
+                std::memset(st.output_y.data(), 0xcc, st.output_y.sz);
+                for (auto& v : st.input_x) v = fp8_vals[rng() % 4];
+            }
+        }
+        launch_cluster_full5(ranks);
+        for (uint32_t r = 0u; r < R; ++r) {
+            const auto& st = *ranks[r];
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.d_end, 0u) == ep);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.w_end, 0u) == ep);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.g_end, 0u) == ep);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.s_end, 0u) == ep);
+            CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.c_end, 0u) == ep);
+        }
+        verify_cluster_output_y(ranks);
+    }
+    std::printf("[PASS] test_full5_spsc1w_scheme_b_ring3_multi_epoch (R=2, L=4 Ring3, T=140 dual-half Scheme B, ep 1->2 exact Y)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1952,6 +2021,7 @@ int main() {
     test_full5_fused_dc32_end_to_end();
     test_full5_fused_dc32_sentinel_multi_epoch();
     test_full5_sentinel_fp32_rms_topk8();
+    test_full5_spsc1w_scheme_b_ring3_multi_epoch();
     std::printf("ALL Stage 4 FULL 5-POOL (D+W+G+S+C) CPU integration tests PASSED.\n");
     return 0;
 }

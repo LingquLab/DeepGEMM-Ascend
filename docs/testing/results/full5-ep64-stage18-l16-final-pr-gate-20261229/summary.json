@@ -1,0 +1,307 @@
+{
+  "date": "2026-12-29",
+  "stage": "Stage 18-L16 Final Lock PR Gate (64P Standalone Combine + Full5 s1/s0)",
+  "candidate_commit": "447f0598c7ebadc6f713b9144d10832b185e672d",
+  "baseline_commit": "f3baaf2c4131fef2e1746459546e336d597058a8 (byte-identical deep_gemm/ & tests/ to 4f8f273)",
+  "verdict": "GO (ALL GATES PASS)",
+  "full5_artifact_sizes_bytes": {
+    "dev_4f8f273": {
+      "full5_distributed.o": 1246472,
+      "full5_distributed_profiled.o": 1666128,
+      "full5_distributed_host": 224568
+    },
+    "stage18_l16_447f059": {
+      "full5_distributed.o": 1263784,
+      "delta_vs_dev_o": 17312,
+      "full5_distributed_profiled.o": 1692224,
+      "delta_vs_dev_prof_o": 26096,
+      "delta_vs_bc62cee_prof_o": -4096,
+      "full5_distributed_host": 224456,
+      "delta_vs_dev_host": -112
+    }
+  },
+  "gate1_standalone_combine_plain_64p": {
+    "topology": "EP64 symmetric cross-cabinet 4+4 (2 chassis x front-4 nodes, SuperPod 1024, 8/8 performance_valid=True, foreign_pids=0, post_clean=True)",
+    "config": "T=1024, L=6, P=6, H=5120, --aivs 32, --shared 0, --intra-urma 0, --qp-ports auto, --clock-align 1, mode=plain, 10 warmup + 20 formal rounds, 64/64 bit-exact + msprof",
+    "stage18_l16_447f059": {
+      "hashes": {
+        "combine.o": "462ab060a71643414d5d83e8d0e08526433f60a12f1420cacea5a0af93922f02",
+        "combine_distributed_host": "8d314005fdaa1c1f6f1b0023f494d5bc7c8e8dbf6f03711468808bb0582aef7a"
+      },
+      "perf_valid_nodes": "8/8",
+      "foreign_pids_total": 0,
+      "n_ranks": 64,
+      "n_formal_rounds": 20,
+      "all_ranks_mean_us": 226.934,
+      "all_ranks_p50_us": 226.776,
+      "rank_mean_min_p50_p95_max": [
+        225.023,
+        226.955,
+        228.154,
+        228.607
+      ],
+      "slowest_p50_us": 231.02,
+      "slowest_mean_us": 231.071,
+      "slowest_min_us": 229.049,
+      "slowest_p95_us": 233.031,
+      "slowest_max_us": 234.516,
+      "slowest_stddev_us": 1.193,
+      "eff_bw_per_rank_p50_gbs": {
+        "total": 272.33,
+        "clos": 238.29
+      },
+      "agg_bw_64p_p50_tbs": {
+        "total": 17.43,
+        "clos": 15.25
+      }
+    },
+    "dev_4f8f273": {
+      "hashes": {
+        "combine.o": "95e44881d2c9b5daff1ed809ecdf79bcea8cf48313b820ae3fb710ab903b058a",
+        "combine_distributed_host": "a21f0a6a685cf55af154cc83c893481e8bb3d6f0d166d31aac6f1fb9b7489cf0"
+      },
+      "perf_valid_nodes": "8/8",
+      "foreign_pids_total": 0,
+      "n_ranks": 64,
+      "n_formal_rounds": 20,
+      "all_ranks_mean_us": 226.796,
+      "all_ranks_p50_us": 226.71,
+      "rank_mean_min_p50_p95_max": [
+        225.107,
+        226.762,
+        227.903,
+        228.399
+      ],
+      "slowest_p50_us": 230.359,
+      "slowest_mean_us": 230.418,
+      "slowest_min_us": 228.772,
+      "slowest_p95_us": 231.76,
+      "slowest_max_us": 232.89,
+      "slowest_stddev_us": 1.053,
+      "eff_bw_per_rank_p50_gbs": {
+        "total": 273.11,
+        "clos": 238.98
+      },
+      "agg_bw_64p_p50_tbs": {
+        "total": 17.48,
+        "clos": 15.29
+      }
+    },
+    "delta_new_vs_dev": {
+      "all_ranks_mean_us": 0.138,
+      "all_ranks_p50_us": 0.066,
+      "slowest_p50_us": 0.661,
+      "slowest_mean_us": 0.653,
+      "status": "PASS (zero regression, within 0.3% / <0.6 stddev)"
+    }
+  },
+  "gate2_full5_64p": {
+    "topology": "EP64 symmetric cross-cabinet 4+4 (2 chassis x 4 nodes, SuperPod 1024, 8/8 idle, 0 foreign PIDs, post_clean=True)",
+    "config": "--split32 1 --gmm-opt 737 --cold-l2 1 --combine-intra mesh --tokens 1024 --local-experts 6 --topk 6 --hidden 5120 --intermediate 2304",
+    "shared_1": {
+      "stage18_l16_447f059": {
+        "verify_ep1": {
+          "status": "PASS",
+          "elems": 335544320,
+          "global_max_rel": 1.0,
+          "global_max_abs": 0.022949
+        },
+        "verify_ep2": {
+          "status": "PASS",
+          "elems": 335544320,
+          "global_max_rel": 1.0,
+          "global_max_abs": 0.015259
+        },
+        "cold_20r": {
+          "all_ranks_mean": 772.16,
+          "slowest_p50": 782.88,
+          "slowest_p50_interp": 782.85,
+          "slowest_mean": 783.35,
+          "slowest_min": 779.0,
+          "slowest_p95": 788.07,
+          "slowest_p95_interp": 787.72,
+          "spikes_gt1ms": 0,
+          "spikes_gt1s": 0
+        },
+        "prof_8r": {
+          "all_ranks_mean": 772.35,
+          "slowest_p50": 784.24,
+          "slowest_mean": 784.17,
+          "spikes_gt1ms": 0,
+          "spikes_gt1s": 0
+        },
+        "ep10_64r": {
+          "total_wall_mean_p50_max": [
+            774.27,
+            774.43,
+            788.76
+          ],
+          "d_end_mean": 170.1,
+          "w_end_mean": 394.63,
+          "g_end_mean_p50": [
+            721.2,
+            720.6
+          ],
+          "g_shared_mean": 106.9,
+          "c_first_reduce_mean": 677.38,
+          "cfr_before_gend_ranks": 64,
+          "dd_minus_g_mean": 29.14,
+          "rd_minus_dd_mean": 19.87,
+          "c_minus_g_mean": 53.07,
+          "c_end_minus_rd_mean": 4.06,
+          "rank0_shared_gmm2_pre_ov": [
+            11.778,
+            11.737
+          ]
+        }
+      },
+      "dev_4f8f273": {
+        "verify_ep1": {
+          "status": "PASS",
+          "elems": 335544320,
+          "global_max_rel": 0.003891
+        },
+        "verify_ep2": {
+          "status": "PASS",
+          "elems": 335544320,
+          "global_max_rel": 0.003891
+        },
+        "cold_20r": {
+          "all_ranks_mean": 785.59,
+          "slowest_p50": 797.82,
+          "slowest_p50_interp": 797.7,
+          "slowest_mean": 797.26,
+          "slowest_min": 793.25,
+          "slowest_p95": 800.09,
+          "slowest_p95_interp": 800.0,
+          "spikes_gt1ms": 0,
+          "spikes_gt1s": 0
+        },
+        "prof_8r": {
+          "all_ranks_mean": 785.89,
+          "slowest_p50": 797.37,
+          "slowest_mean": 797.82,
+          "spikes_gt1ms": 0,
+          "spikes_gt1s": 0
+        },
+        "ep10_64r": {
+          "total_wall_mean_p50_max": [
+            788.29,
+            788.7,
+            800.32
+          ],
+          "d_end_mean": 173.1,
+          "w_end_mean": 392.6,
+          "g_end_mean_p50": [
+            719.97,
+            720.16
+          ],
+          "g_shared_mean": 110.16,
+          "c_first_reduce_mean": 721.28,
+          "cfr_before_gend_ranks": 18,
+          "dd_minus_g_mean": 32.65,
+          "rd_minus_dd_mean": 31.35,
+          "c_minus_g_mean": 68.33,
+          "c_end_minus_rd_mean": 4.33
+        }
+      },
+      "delta_new_vs_dev": {
+        "cold_all_mean_us": -13.43,
+        "cold_slowest_p50_us": -14.94,
+        "cold_slowest_p95_us": -12.02,
+        "ep10_total_mean_us": -14.02,
+        "ep10_c_minus_g_us": -15.26,
+        "status": "PASS"
+      }
+    },
+    "shared_0": {
+      "stage18_l16_447f059": {
+        "verify_ep1": {
+          "status": "PASS",
+          "elems": 335544320,
+          "global_max_rel": 0.003891,
+          "global_max_abs": 0.015137
+        },
+        "verify_ep2": {
+          "status": "PASS",
+          "elems": 335544320,
+          "global_max_rel": 0.003891,
+          "global_max_abs": 0.007812
+        },
+        "cold_20r": {
+          "all_ranks_mean": 721.35,
+          "slowest_p50": 740.76,
+          "slowest_p50_interp": 740.18,
+          "slowest_mean": 740.11,
+          "slowest_min": 733.88,
+          "slowest_p95": 748.0,
+          "slowest_p95_interp": 747.19,
+          "spikes_gt1ms": 0,
+          "spikes_gt1s": 0
+        },
+        "prof_8r": {
+          "all_ranks_mean": 723.93,
+          "slowest_p50": 739.16,
+          "slowest_mean": 739.95,
+          "spikes_gt1ms": 0,
+          "spikes_gt1s": 0
+        },
+        "ep10_64r": {
+          "total_wall_mean_p50_max": [
+            726.58,
+            726.05,
+            741.79
+          ],
+          "g_end_mean": 666.47,
+          "c_minus_g_mean": 60.11
+        }
+      },
+      "dev_4f8f273": {
+        "verify_ep1": {
+          "status": "PASS",
+          "elems": 335544320,
+          "global_max_rel": 0.003891
+        },
+        "verify_ep2": {
+          "status": "PASS",
+          "elems": 335544320,
+          "global_max_rel": 0.003891
+        },
+        "cold_20r": {
+          "all_ranks_mean": 721.55,
+          "slowest_p50": 740.18,
+          "slowest_p50_interp": 740.16,
+          "slowest_mean": 740.54,
+          "slowest_min": 735.33,
+          "slowest_p95": 747.85,
+          "slowest_p95_interp": 745.54,
+          "spikes_gt1ms": 0,
+          "spikes_gt1s": 0
+        },
+        "prof_8r": {
+          "all_ranks_mean": 723.88,
+          "slowest_p50": 741.2,
+          "slowest_mean": 740.0,
+          "spikes_gt1ms": 0,
+          "spikes_gt1s": 0
+        },
+        "ep10_64r": {
+          "total_wall_mean_p50_max": [
+            727.15,
+            725.94,
+            743.65
+          ],
+          "g_end_mean": 667.83,
+          "c_minus_g_mean": 59.32
+        }
+      },
+      "delta_new_vs_dev": {
+        "cold_all_mean_us": -0.2,
+        "cold_slowest_p50_interp_us": 0.02,
+        "cold_slowest_mean_us": -0.43,
+        "ep10_total_mean_us": -0.57,
+        "status": "PASS (zero regression)"
+      }
+    }
+  }
+}

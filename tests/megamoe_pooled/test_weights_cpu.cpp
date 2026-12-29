@@ -636,6 +636,101 @@ int test_abort_errors_and_timeout() {
     return 0;
 }
 
+struct WorkerGateExpander {
+    CpuK32Expander inner;
+    uint32_t my_id;
+    uint32_t target_worker;
+    uint32_t target_expert;
+    uint32_t target_layer;
+    std::atomic<bool>* hold_gate;
+    std::atomic<uint32_t>* target_entered;
+    std::atomic<uint32_t>* peers_done_last;
+
+    template <typename StopFn>
+    bool expand_worker_slice(const WeightsPlan& plan, uint32_t layer_idx, uint32_t expert,
+                             uint32_t slot, K32Range range, StopFn&& stop) {
+        if (my_id == target_worker && expert == target_expert && layer_idx == target_layer) {
+            target_entered->store(1u, std::memory_order_release);
+            while (hold_gate->load(std::memory_order_acquire)) {
+                if (stop()) return false;
+                std::this_thread::yield();
+            }
+        }
+        const bool ok = inner.expand_worker_slice(plan, layer_idx, expert, slot, range, stop);
+        if (ok && my_id != target_worker && expert == 5u && layer_idx == 1u) {
+            peers_done_last->fetch_add(1u, std::memory_order_release);
+        }
+        return ok;
+    }
+    void drain_writes() { inner.drain_writes(); }
+    void finish() { inner.finish(); }
+};
+
+int test_lockfree_independent_progression() {
+    // 1. Gate only worker 15 on task 0 (e=0, W1): workers 0..14 must finish through task 11 (e=5, W2)
+    //    without blocking, while all W1Ready/W2Ready and WEnd stay 0 until worker 15 is released.
+    {
+        WeightsTestEnv env{};
+        env.init(1u, 6u, 1024u, 512u, 16u);
+        std::atomic<bool> hold{true};
+        std::atomic<uint32_t> entered{0u};
+        std::atomic<uint32_t> peers_done{0u};
+        std::vector<std::thread> threads;
+        for (uint32_t lid = 0u; lid < 16u; ++lid) {
+            threads.emplace_back([&, lid]() {
+                WeightsPlan plan{};
+                load_weights_plan_gm(&env.cfg, plan);
+                WorkerGateExpander exp{{}, lid, 15u, 0u, 0u, &hold, &entered, &peers_done};
+                run_weights_worker<CpuMemOps>(plan, lid, 16u, exp);
+            });
+        }
+        while (entered.load(std::memory_order_acquire) == 0u ||
+               peers_done.load(std::memory_order_acquire) < 15u) {
+            std::this_thread::yield();
+        }
+        for (uint32_t e = 0u; e < 6u; ++e) {
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e)) == 0u);
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e)) == 0u);
+        }
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == 0u);
+
+        hold.store(false, std::memory_order_release);
+        for (auto& t : threads) t.join();
+
+        for (uint32_t e = 0u; e < 6u; ++e) {
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e)) == 1u);
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e)) == 1u);
+            CHECK(env.verify_slot_bytes(0u, e, e));
+            CHECK(env.verify_slot_bytes(1u, e, e));
+        }
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == env.cfg.epoch);
+    }
+
+    // 2. Full H=5120, I=2304, L=6, 16 workers with odd/even W2 rotation -> exact equal load per worker.
+    {
+        WeightsTestEnv env{};
+        env.init(1u, 6u, 5120u, 2304u, 16u, /*with_timing=*/true);
+        std::vector<std::thread> threads;
+        env.launch_workers(threads, 16u);
+        for (auto& t : threads) t.join();
+
+        CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == env.cfg.epoch);
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            auto* t = worker_timing_slot_ptr(env.cfg.workspace_base, env.cfg.regions.w_private, 16u, i);
+            CHECK(CpuMemOps::load64(&t->expanded_bytes) == 13'271'040ull);
+        }
+        for (uint32_t e = 0u; e < 6u; ++e) {
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e)) == 1u);
+            CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e)) == 1u);
+            CHECK(env.verify_slot_bytes(0u, e, e));
+            CHECK(env.verify_slot_bytes(1u, e, e));
+        }
+    }
+
+    std::printf("[PASS] test_lockfree_independent_progression\n");
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -645,6 +740,7 @@ int main() {
     if (test_empty_experts_lockstep() != 0) return 1;
     if (test_initial_priority_order() != 0) return 1;
     if (test_abort_errors_and_timeout() != 0) return 1;
+    if (test_lockfree_independent_progression() != 0) return 1;
     std::printf("ALL v2 Weights Pool CPU tests PASSED.\n");
     return 0;
 }

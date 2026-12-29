@@ -127,6 +127,21 @@ __aicore__ inline __gm__ uint32_t* barrier_done_count_ptr(uint64_t ws_base, cons
     return &worker_done_slot_ptr(ws_base, w_priv, 0u)->done_step;
 }
 
+// Per-task atomic arrival counter laid out inside WorkerDoneSlot[0..pool_size-1].
+// When 2*L <= pool_size (e.g., L=6 with 16 or 32 AIVs), each task owns a dedicated
+// 128 B cache line (zero false sharing). When 2*L > pool_size (e.g., 3/4/7/8 AIVs),
+// wraps cleanly across the 32 uint32_t words of each 128 B slot (up to 32*pool_size tasks).
+__aicore__ inline __gm__ uint32_t* task_complete_slot_ptr(
+    uint64_t ws_base, const RegionEntry& w_priv, uint32_t pool_size, uint32_t task
+) {
+    const uint32_t slot = task % pool_size;
+    const uint32_t word = task / pool_size;
+    auto* base = reinterpret_cast<__gm__ uint32_t*>(
+        worker_done_slot_ptr(ws_base, w_priv, slot)
+    );
+    return base + word;
+}
+
 __aicore__ inline __gm__ WorkerErrorSlot* worker_error_slot_ptr(
     uint64_t ws_base, const RegionEntry& w_priv, uint32_t pool_size, uint32_t worker_id
 ) {

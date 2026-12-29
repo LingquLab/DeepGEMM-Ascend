@@ -69,6 +69,51 @@ struct alignas(128) LightRecord {
     uint32_t epoch, rank, worker, send_rows, reduce_tokens;
 };
 static_assert(sizeof(LightRecord) == 128 && offsetof(LightRecord, epoch) == point_count * 8u);
+
+// Fine-grained per-worker Combine timeline events (allocated externally only
+// in five-pool --profile 1 Full5ProfileBuffer; zero cost for --profile 0 and
+// standalone Combine).
+inline constexpr uint32_t kCombineTraceCapPerWorker = 512u;
+
+enum class CombineTraceKind : uint32_t {
+    kNone = 0u,
+    kInit = 1u,
+    kSendBatch = 2u,
+    kSendShared = 3u,
+    kSendScalar = 4u,
+    kDrainMte = 5u,
+    kTailWait = 6u,
+    kNotifyReady = 7u,
+    kResetBank = 8u,
+    kClaimMeta = 9u,
+    kPreArrivalWait = 10u,
+    kSentinelWait = 11u,
+    kReduceHit = 12u,
+    kReduceMiss = 13u,
+    kCEndWait = 14u,
+};
+
+struct alignas(32) CombineTraceEvent {
+    uint64_t begin_cycle;
+    uint64_t end_cycle;
+    uint32_t kind;
+    uint32_t arg0;
+    uint32_t arg1;
+    uint32_t pad;
+};
+static_assert(sizeof(CombineTraceEvent) == 32u);
+
+struct alignas(128) CombineWorkerTrace {
+    uint32_t count;
+    uint32_t overflow;
+    uint32_t reserved[30];
+    CombineTraceEvent events[kCombineTraceCapPerWorker];
+};
+static_assert(sizeof(CombineWorkerTrace) % 128u == 0u);
+
+struct alignas(128) CombineTraceBuffer {
+    CombineWorkerTrace workers[64];
+};
 #ifdef DEEP_GEMM_COMBINE_TRACE_LIGHT
 using Output = LightRecord;
 #else
@@ -146,78 +191,292 @@ static_assert(static_cast<uint32_t>(c::StopSite::finish) == stop_finish);
 struct Observer : c::DeviceIO {
     using Base = c::DeviceIO;
     __gm__ uint64_t* words;
+    __gm__ CombineWorkerTrace* wt = nullptr;
+    uint32_t ev_count = 0u, ev_overflow = 0u;
     uint32_t send_rows = 0, reduce_tokens = 0;
     bool sending = false, reducing = false;
+    uint64_t data_done_tick = 0u, notify_done_tick = 0u, reduce_done_tick = 0u;
+    bool tail_wait_active = false;
+    uint64_t tail_wait_t0 = 0u, tail_wait_t1 = 0u;
+    uint32_t tail_wait_polls = 0u;
+    bool pre_wait_active = false;
+    uint64_t pre_wait_t0 = 0u, pre_wait_t1 = 0u;
+    uint32_t pre_wait_cnt = 0u;
+    bool sent_wait_active = false;
+    uint64_t sent_wait_t0 = 0u, sent_wait_t1 = 0u;
+    uint32_t sent_wait_cnt = 0u;
+    uint64_t reduce_step_t0 = 0u;
+    uint32_t sentinel_launch_cnt[2]{0u, 0u};
 
-    __aicore__ Observer(const p::RunConfig& run, uint32_t id, uint32_t size, __gm__ Output* output)
+    __aicore__ Observer(const p::RunConfig& run, uint32_t id, uint32_t size, __gm__ Output* output,
+                        __gm__ CombineTraceBuffer* events_buf = nullptr)
         : Base(run, id, size),
-          words(reinterpret_cast<__gm__ uint64_t*>(reinterpret_cast<uint64_t>(output) + uint64_t{id} * sizeof(Output))) {}
+          words(reinterpret_cast<__gm__ uint64_t*>(reinterpret_cast<uint64_t>(output) + uint64_t{id} * sizeof(Output))),
+          wt((events_buf != nullptr && id < 64u) ? &events_buf->workers[id] : nullptr) {}
+
+    __aicore__ static uint64_t now() { return p::DeviceMemOps::now_cycle(); }
     __aicore__ void mark(Point point, uint64_t tick) { p::DeviceMemOps::store64(words + point, tick); }
+    __aicore__ void emit_event(uint64_t t0, uint64_t t1, CombineTraceKind kind,
+                               uint32_t arg0 = 0u, uint32_t arg1 = 0u) {
+        if (wt == nullptr || t1 < t0) return;
+        if (ev_count < kCombineTraceCapPerWorker) {
+            auto& ev = wt->events[ev_count];
+            p::DeviceMemOps::store64(&ev.begin_cycle, t0);
+            p::DeviceMemOps::store64(&ev.end_cycle, t1);
+            p::DeviceMemOps::store32(&ev.kind, static_cast<uint32_t>(kind));
+            p::DeviceMemOps::store32(&ev.arg0, arg0);
+            p::DeviceMemOps::store32(&ev.arg1, arg1);
+            p::DeviceMemOps::store32(&ev.pad, 0u);
+            ++ev_count;
+        } else {
+            ++ev_overflow;
+        }
+    }
+    __aicore__ void flush_tail_wait() {
+        if (!tail_wait_active) return;
+        emit_event(tail_wait_t0, tail_wait_t1, CombineTraceKind::kTailWait, tail_wait_polls, 0u);
+        tail_wait_active = false;
+        tail_wait_polls = 0u;
+    }
+    __aicore__ void flush_reduce_waits() {
+        if (pre_wait_active) {
+            emit_event(pre_wait_t0, pre_wait_t1, CombineTraceKind::kPreArrivalWait, pre_wait_cnt, 0u);
+            pre_wait_active = false;
+            pre_wait_cnt = 0u;
+        }
+        if (sent_wait_active) {
+            emit_event(sent_wait_t0, sent_wait_t1, CombineTraceKind::kSentinelWait, sent_wait_cnt, 0u);
+            sent_wait_active = false;
+            sent_wait_cnt = 0u;
+        }
+    }
+    __aicore__ void initialize(__gm__ c::CachedPeer* table) {
+        const auto t0 = wt != nullptr ? now() : 0u;
+        Base::initialize(table);
+        if (wt != nullptr) emit_event(t0, now(), CombineTraceKind::kInit, Base::id, Base::workers);
+    }
     __aicore__ bool send(uint32_t s, uint32_t m, const p::RowDesc& row, bool shared, uint64_t& goal,
                          uint64_t* mesh_goal = nullptr, uint32_t seg_begin = 0u, uint32_t seg_end = p::kBlockM) {
-        if (!sending) { mark(first_send, p::DeviceMemOps::now_cycle()); sending = true; }
+        flush_tail_wait();
+        const auto t0 = now();
+        if (!sending) { mark(first_send, t0); sending = true; }
         const bool posted = Base::send(s, m, row, shared, goal, mesh_goal, seg_begin, seg_end);
-        send_rows += posted;
+        if (posted) {
+            ++send_rows;
+            if (wt != nullptr)
+                emit_event(t0, now(), shared ? CombineTraceKind::kSendShared : CombineTraceKind::kSendScalar, s, m);
+        }
         return posted;
     }
     __aicore__ bool send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
                                         uint32_t* block_goals, bool defer_mte = false,
                                         uint32_t* mesh_goals = nullptr) {
-        if (!sending) { mark(first_send, p::DeviceMemOps::now_cycle()); sending = true; }
+        flush_tail_wait();
+        const auto t0 = now();
+        if (!sending) { mark(first_send, t0); sending = true; }
         uint32_t total_rows = 0u, urma_count = 0u, mte_count = 0u, mesh_count = 0u;
         bool did_defer = false;
         if (!Base::run_simt_prepare_batch(batch, count, total_rows, urma_count, mte_count,
                                           block_goals, defer_mte, did_defer,
                                           &mesh_count, mesh_goals))
             return false;
-        send_rows += urma_count + mte_count + mesh_count;
+        const uint32_t rows_sent = urma_count + mte_count + mesh_count;
+        send_rows += rows_sent;
         if (urma_count) Base::flush_simt_urma(urma_count);
         if (mesh_count) Base::flush_simt_mesh(mesh_count);
         if (mte_count && !did_defer) Base::submit_simt_mte(mte_count);
+        if (wt != nullptr) {
+            bool any_shared = false;
+            for (uint32_t k = 0u; k < count; ++k) {
+                if (batch[k].kind != 0u) { any_shared = true; break; }
+            }
+            emit_event(t0, now(),
+                       any_shared ? CombineTraceKind::kSendShared : CombineTraceKind::kSendBatch,
+                       count ? batch[0].block : 0u, rows_sent);
+        }
         return true;
     }
+    __aicore__ void drain_mte(c::DrainReason why) {
+        flush_tail_wait();
+        const auto t0 = wt != nullptr ? now() : 0u;
+        Base::drain_mte(why);
+        if (wt != nullptr) emit_event(t0, now(), CombineTraceKind::kDrainMte, static_cast<uint32_t>(why), 0u);
+    }
+    __aicore__ void poll_data_tail() {
+        const auto t0 = wt != nullptr ? now() : 0u;
+        Base::poll_data_tail();
+        if (wt != nullptr) {
+            const auto t1 = now();
+            if (!tail_wait_active) {
+                tail_wait_active = true;
+                tail_wait_t0 = t0;
+                tail_wait_polls = 0u;
+            }
+            tail_wait_t1 = t1;
+            ++tail_wait_polls;
+        }
+    }
+    __aicore__ void reset_inactive_bank(uint32_t reduce_id, uint32_t num_reducers) {
+        flush_tail_wait();
+        flush_reduce_waits();
+        const auto t0 = wt != nullptr ? now() : 0u;
+        Base::reset_inactive_bank(reduce_id, num_reducers);
+        if (wt != nullptr) emit_event(t0, now(), CombineTraceKind::kResetBank, reduce_id, num_reducers);
+    }
+    __aicore__ void prepare_sentinel_meta(uint32_t begin, uint32_t count) {
+        flush_tail_wait();
+        flush_reduce_waits();
+        reduce_step_t0 = 0u;
+        const auto t0 = wt != nullptr ? now() : 0u;
+        Base::prepare_sentinel_meta(begin, count);
+        if (wt != nullptr) emit_event(t0, now(), CombineTraceKind::kClaimMeta, begin, count);
+    }
+    __aicore__ void prepare_token_meta(uint32_t begin, uint32_t count) {
+        flush_tail_wait();
+        flush_reduce_waits();
+        reduce_step_t0 = 0u;
+        const auto t0 = wt != nullptr ? now() : 0u;
+        Base::prepare_token_meta(begin, count);
+        if (wt != nullptr) emit_event(t0, now(), CombineTraceKind::kClaimMeta, begin, count);
+    }
+    __aicore__ void sentinel_pre_arrival_backoff() {
+        reduce_step_t0 = 0u;
+        if (sent_wait_active) {
+            emit_event(sent_wait_t0, sent_wait_t1, CombineTraceKind::kSentinelWait, sent_wait_cnt, 0u);
+            sent_wait_active = false;
+            sent_wait_cnt = 0u;
+        }
+        const auto t0 = wt != nullptr ? now() : 0u;
+        Base::sentinel_pre_arrival_backoff();
+        if (wt != nullptr) {
+            const auto t1 = now();
+            if (!pre_wait_active) {
+                pre_wait_active = true;
+                pre_wait_t0 = t0;
+                pre_wait_cnt = 0u;
+            }
+            pre_wait_t1 = t1;
+            ++pre_wait_cnt;
+        }
+    }
+    __aicore__ void sentinel_backoff() {
+        reduce_step_t0 = 0u;
+        if (pre_wait_active) {
+            emit_event(pre_wait_t0, pre_wait_t1, CombineTraceKind::kPreArrivalWait, pre_wait_cnt, 0u);
+            pre_wait_active = false;
+            pre_wait_cnt = 0u;
+        }
+        const auto t0 = wt != nullptr ? now() : 0u;
+        Base::sentinel_backoff();
+        if (wt != nullptr) {
+            const auto t1 = now();
+            if (!sent_wait_active) {
+                sent_wait_active = true;
+                sent_wait_t0 = t0;
+                sent_wait_cnt = 0u;
+            }
+            sent_wait_t1 = t1;
+            ++sent_wait_cnt;
+        }
+    }
+    __aicore__ void sentinel_startup_backoff() {
+        reduce_step_t0 = 0u;
+        const auto t0 = wt != nullptr ? now() : 0u;
+        Base::sentinel_startup_backoff();
+        if (wt != nullptr) emit_event(t0, now(), CombineTraceKind::kPreArrivalWait, 1u, 1u);
+    }
     __aicore__ void start_reduce() {
-        if (!reducing) { mark(first_reduce, p::DeviceMemOps::now_cycle()); reducing = true; }
+        if (!reducing) { mark(first_reduce, now()); reducing = true; }
     }
     __aicore__ void prefetch(uint32_t stage, uint32_t token, const uint32_t* ids, uint32_t count) {
+        flush_reduce_waits();
+        if (wt != nullptr && reduce_step_t0 == 0u) reduce_step_t0 = now();
         start_reduce();
         Base::prefetch(stage, token, ids, count);
     }
     __aicore__ bool reduce(uint32_t token, const uint32_t* ids, uint32_t count) {
+        flush_reduce_waits();
+        const auto t0 = (wt != nullptr) ? (reduce_step_t0 ? reduce_step_t0 : now()) : 0u;
         start_reduce();
         const bool done = Base::reduce(token, ids, count);
+        if (wt != nullptr) {
+            emit_event(t0, now(), CombineTraceKind::kReduceHit, token, count);
+            reduce_step_t0 = 0u;
+        }
         reduce_tokens += done;
         return done;
     }
     __aicore__ uint32_t reduce_sentinel_launch(uint32_t token, const uint32_t* ids, uint32_t count) {
+        flush_reduce_waits();
+        if (wt != nullptr && reduce_step_t0 == 0u) reduce_step_t0 = now();
         start_reduce();
-        return Base::reduce_sentinel_launch(token, ids, count);
+        const uint32_t out = Base::reduce_sentinel_launch(token, ids, count);
+        if (out < 2u) sentinel_launch_cnt[out] = count;
+        return out;
     }
     __aicore__ bool reduce_sentinel_commit(uint32_t token, uint32_t out) {
         const bool done = Base::reduce_sentinel_commit(token, out);
+        if (wt != nullptr) {
+            const auto t1 = now();
+            const auto t0 = reduce_step_t0 ? reduce_step_t0 : t1;
+            emit_event(t0, t1, done ? CombineTraceKind::kReduceHit : CombineTraceKind::kReduceMiss,
+                       token, out < 2u ? sentinel_launch_cnt[out] : 0u);
+            reduce_step_t0 = t1;
+        }
         reduce_tokens += done;
         return done;
+    }
+    __aicore__ void finish_reduce() {
+        flush_reduce_waits();
+        reduce_step_t0 = 0u;
+        Base::finish_reduce();
     }
     __aicore__ void private_store(uint64_t index, uint32_t value) {
         Base::private_store(index, value);
         if (index < Base::p.data_done || value != Base::run.epoch) return;
-        if (index < Base::p.notify_done) mark(data_done, p::DeviceMemOps::now_cycle());
-        else if (index < Base::p.reduce_done) mark(notify_done, p::DeviceMemOps::now_cycle());
-        else if (index < Base::p.errors) mark(reduce_done, p::DeviceMemOps::now_cycle());
+        if (index < Base::p.notify_done) {
+            flush_tail_wait();
+            data_done_tick = now();
+            mark(data_done, data_done_tick);
+        } else if (index < Base::p.reduce_done) {
+            notify_done_tick = now();
+            mark(notify_done, notify_done_tick);
+            if (wt != nullptr) {
+                const uint64_t span_begin = reducing ? reduce_done_tick : data_done_tick;
+                if (span_begin && notify_done_tick >= span_begin)
+                    emit_event(span_begin, notify_done_tick, CombineTraceKind::kNotifyReady, 0u, 0u);
+            }
+        } else if (index < Base::p.errors) {
+            flush_reduce_waits();
+            reduce_step_t0 = 0u;
+            reduce_done_tick = now();
+            mark(reduce_done, reduce_done_tick);
+        }
     }
     __aicore__ void store(const p::RegionEntry& region, uint64_t index, uint32_t value) {
         Base::store(region, index, value);
-        if (region.offset == Base::run.regions.c_end.offset && value == Base::run.epoch)
-            mark(c_end, p::DeviceMemOps::now_cycle());
+        if (region.offset == Base::run.regions.c_end.offset && value == Base::run.epoch) {
+            const auto t = now();
+            mark(c_end, t);
+            if (wt != nullptr && Base::id == 0u && notify_done_tick && t >= notify_done_tick)
+                emit_event(notify_done_tick, t, CombineTraceKind::kCEndWait, 0u, 0u);
+        }
     }
     __aicore__ void finish_trace() {
-        mark(exit, p::DeviceMemOps::now_cycle());
+        flush_tail_wait();
+        flush_reduce_waits();
+        mark(exit, now());
         auto* metadata = reinterpret_cast<__gm__ uint32_t*>(words + point_count);
         p::DeviceMemOps::store32(metadata, Base::run.epoch);
         p::DeviceMemOps::store32(metadata + 1, Base::run.shape.rank);
         p::DeviceMemOps::store32(metadata + 2, Base::id);
         p::DeviceMemOps::store32(metadata + 3, send_rows);
         p::DeviceMemOps::store32(metadata + 4, reduce_tokens);
+        if (wt != nullptr) {
+            p::DeviceMemOps::barrier_ddr();
+            p::DeviceMemOps::store32(&wt->count, ev_count);
+            p::DeviceMemOps::store32(&wt->overflow, ev_overflow);
+        }
         p::DeviceMemOps::barrier_ddr();
     }
 };
@@ -515,13 +774,15 @@ struct Observer : c::DeviceIO {
 #endif
 
 __aicore__ inline void run(const p::RunConfig& config, uint32_t id, uint32_t workers,
-                           __gm__ Output* output, uint64_t entry_tick, __gm__ c::CachedPeer* table = nullptr) {
+                           __gm__ Output* output, uint64_t entry_tick, __gm__ c::CachedPeer* table = nullptr,
+                           __gm__ CombineTraceBuffer* events_buf = nullptr) {
     // Follow the existing PipelineTimer's flat GM stores. Keep no local
     // over-aligned aggregate whose address crosses observer/engine calls.
 #ifdef DEEP_GEMM_COMBINE_TRACE_LIGHT
-    Observer io(config, id, workers, output);
+    Observer io(config, id, workers, output, events_buf);
     io.initialize(table);
 #else
+    (void)events_buf;
     const auto loaded = p::DeviceMemOps::now_cycle();
     Observer io(config, id, workers, output);
     io.diagnostics[config_loaded_tick] = loaded;
@@ -548,8 +809,9 @@ __aicore__ inline void run(const p::RunConfig& config, uint32_t id, uint32_t wor
 }
 
 __aicore__ inline void launch(const p::RunConfig& config, uint32_t id, uint32_t workers,
-                              __gm__ Output* output, uint64_t start, __gm__ c::CachedPeer* table = nullptr) {
-    run(config, id, workers, output, start, table);
+                              __gm__ Output* output, uint64_t start, __gm__ c::CachedPeer* table = nullptr,
+                              __gm__ CombineTraceBuffer* events_buf = nullptr) {
+    run(config, id, workers, output, start, table, events_buf);
 }
 #endif
 }  // namespace pooled_combine_trace

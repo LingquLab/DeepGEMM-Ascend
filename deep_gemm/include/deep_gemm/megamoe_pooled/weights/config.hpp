@@ -19,6 +19,127 @@ inline constexpr uint32_t kCmdExpandAndFinish = 4u;
 
 inline constexpr uint32_t kDefaultMaxChunkK32 = 5u;  // K160 -> 240 KiB double-buffered UB (verified on A5)
 
+// Optional RunConfig::flags[16..31] toggles for half-domain baton-relay rotation (0 = disabled).
+inline constexpr uint32_t kFlagWeightsRotateEnable = 1u << 16;
+inline constexpr uint32_t kFlagWeightsRotateGranShift = 17u;
+inline constexpr uint32_t kFlagWeightsRotateGranMask = 0xfu;
+inline constexpr uint32_t kFlagWeightsRotateActive8 = 1u << 21;
+inline constexpr uint32_t kFlagWeightsRotateStrictHandoff = 1u << 22;
+inline constexpr uint32_t kFlagWeightsRotateFastE0 = 1u << 23;
+inline constexpr uint32_t kFlagWeightsRotateBackoffShift = 24u;
+inline constexpr uint32_t kFlagWeightsRotateBackoffMask = 0x3u;
+
+__aicore__ constexpr uint32_t decode_rotate_gran(uint32_t flags) {
+    const uint32_t raw = (flags >> kFlagWeightsRotateGranShift) & kFlagWeightsRotateGranMask;
+    return raw == 0u ? 2u : raw;
+}
+
+__aicore__ constexpr uint64_t decode_rotate_backoff(uint32_t flags) {
+    const uint32_t code = (flags >> kFlagWeightsRotateBackoffShift) & kFlagWeightsRotateBackoffMask;
+    switch (code) {
+        case 1u: return 256ull;
+        case 2u: return 512ull;
+        case 3u: return 1024ull;
+        default: return 64ull;
+    }
+}
+
+struct RotateChainInfo {
+    uint8_t active_chains;  // 4 (2/half-dom) or 8 (4/half-dom)
+    uint8_t chain_id;       // [0, active_chains)
+    uint8_t chain_pos;      // [0, chain_len); wave 0 has chain_pos == 0
+    uint8_t chain_len;      // >= 1
+    uint8_t next_lid;       // cyclic successor local_id on same chain
+    uint8_t prev_lid;       // cyclic predecessor local_id on same chain
+    uint8_t half_dom;       // 0 = upper (AIC 0..15, phys AIV 0..31), 1 = lower (AIC 16..31, phys AIV 32..63)
+    uint8_t valid;          // 1 if resolved from physical half-domains, 0 if fallback
+};
+static_assert(sizeof(RotateChainInfo) == 8u);
+
+template <typename PoolMapPtrOrRef>
+__aicore__ inline RotateChainInfo resolve_rotate_chain_from_arrays(
+    const PoolMapPtrOrRef& aiv_pool,
+    const PoolMapPtrOrRef& aiv_local_id,
+    uint32_t local_id,
+    uint32_t pool_size,
+    uint32_t active_per_dom
+) {
+    RotateChainInfo info{};
+    if (pool_size == 0u || local_id >= pool_size || active_per_dom == 0u) return info;
+
+    uint8_t dom_lids[2][kMaxAIVCores]{};
+    uint32_t dom_cnt[2] = {0u, 0u};
+    constexpr uint32_t kWPool = static_cast<uint32_t>(PoolId::kW);
+    for (uint32_t phys = 0u; phys < kMaxAIVCores; ++phys) {
+        if (aiv_pool[phys] != kWPool) continue;
+        const uint32_t lid = aiv_local_id[phys];
+        if (lid >= pool_size) continue;
+        const uint32_t dom = (phys < (kMaxAIVCores / 2u)) ? 0u : 1u;
+        dom_lids[dom][dom_cnt[dom]++] = static_cast<uint8_t>(lid);
+    }
+
+    if (dom_cnt[0] >= active_per_dom && dom_cnt[1] >= active_per_dom &&
+        (dom_cnt[0] + dom_cnt[1]) == pool_size) {
+        uint32_t my_dom = 0u;
+        uint32_t my_idx = 0u;
+        bool found = false;
+        for (uint32_t d = 0u; d < 2u && !found; ++d) {
+            for (uint32_t i = 0u; i < dom_cnt[d]; ++i) {
+                if (dom_lids[d][i] == local_id) {
+                    my_dom = d;
+                    my_idx = i;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (found) {
+            const uint32_t slot = my_idx % active_per_dom;
+            const uint32_t pos = my_idx / active_per_dom;
+            const uint32_t len = (dom_cnt[my_dom] - slot + active_per_dom - 1u) / active_per_dom;
+            const uint32_t next_pos = (pos + 1u < len) ? (pos + 1u) : 0u;
+            const uint32_t prev_pos = (pos > 0u) ? (pos - 1u) : (len - 1u);
+            info.active_chains = static_cast<uint8_t>(2u * active_per_dom);
+            info.chain_id = static_cast<uint8_t>(my_dom * active_per_dom + slot);
+            info.chain_pos = static_cast<uint8_t>(pos);
+            info.chain_len = static_cast<uint8_t>(len);
+            info.next_lid = dom_lids[my_dom][next_pos * active_per_dom + slot];
+            info.prev_lid = dom_lids[my_dom][prev_pos * active_per_dom + slot];
+            info.half_dom = static_cast<uint8_t>(my_dom);
+            info.valid = 1u;
+            return info;
+        }
+    }
+
+    const uint32_t num_chains = (2u * active_per_dom < pool_size) ? (2u * active_per_dom) : pool_size;
+    const uint32_t slot = local_id % num_chains;
+    const uint32_t pos = local_id / num_chains;
+    const uint32_t len = (pool_size - slot + num_chains - 1u) / num_chains;
+    const uint32_t next_pos = (pos + 1u < len) ? (pos + 1u) : 0u;
+    const uint32_t prev_pos = (pos > 0u) ? (pos - 1u) : (len - 1u);
+    info.active_chains = static_cast<uint8_t>(num_chains);
+    info.chain_id = static_cast<uint8_t>(slot);
+    info.chain_pos = static_cast<uint8_t>(pos);
+    info.chain_len = static_cast<uint8_t>(len);
+    info.next_lid = static_cast<uint8_t>(next_pos * num_chains + slot);
+    info.prev_lid = static_cast<uint8_t>(prev_pos * num_chains + slot);
+    info.half_dom = static_cast<uint8_t>(slot >= (num_chains / 2u) ? 1u : 0u);
+    info.valid = 0u;
+    return info;
+}
+
+__aicore__ inline RotateChainInfo resolve_rotate_chain(
+    const PoolMap& pm, uint32_t local_id, uint32_t pool_size, uint32_t active_per_dom
+) {
+    return resolve_rotate_chain_from_arrays(pm.aiv_pool, pm.aiv_local_id, local_id, pool_size, active_per_dom);
+}
+
+__aicore__ inline RotateChainInfo resolve_rotate_chain_gm(
+    __gm__ const PoolMap* pm, uint32_t local_id, uint32_t pool_size, uint32_t active_per_dom
+) {
+    return resolve_rotate_chain_from_arrays(pm->aiv_pool, pm->aiv_local_id, local_id, pool_size, active_per_dom);
+}
+
 // 128 B isolated private slot written by coordinator (local_id == 0), read by all W workers.
 // Coordinator writes payload fields -> barrier_ddr -> store32(&step_seq, next_seq).
 struct alignas(128) CoordinatorSlot {
@@ -127,21 +248,6 @@ __aicore__ inline __gm__ uint32_t* barrier_done_count_ptr(uint64_t ws_base, cons
     return &worker_done_slot_ptr(ws_base, w_priv, 0u)->done_step;
 }
 
-// Per-task atomic arrival counter laid out inside WorkerDoneSlot[0..pool_size-1].
-// When 2*L <= pool_size (e.g., L=6 with 16 or 32 AIVs), each task owns a dedicated
-// 128 B cache line (zero false sharing). When 2*L > pool_size (e.g., 3/4/7/8 AIVs),
-// wraps cleanly across the 32 uint32_t words of each 128 B slot (up to 32*pool_size tasks).
-__aicore__ inline __gm__ uint32_t* task_complete_slot_ptr(
-    uint64_t ws_base, const RegionEntry& w_priv, uint32_t pool_size, uint32_t task
-) {
-    const uint32_t slot = task % pool_size;
-    const uint32_t word = task / pool_size;
-    auto* base = reinterpret_cast<__gm__ uint32_t*>(
-        worker_done_slot_ptr(ws_base, w_priv, slot)
-    );
-    return base + word;
-}
-
 __aicore__ inline __gm__ WorkerErrorSlot* worker_error_slot_ptr(
     uint64_t ws_base, const RegionEntry& w_priv, uint32_t pool_size, uint32_t worker_id
 ) {
@@ -149,6 +255,33 @@ __aicore__ inline __gm__ WorkerErrorSlot* worker_error_slot_ptr(
         ws_base, w_priv,
         (1ull + static_cast<uint64_t>(pool_size) + static_cast<uint64_t>(worker_id)) * kSignalStrideBytes
     );
+}
+
+// Zero-ABI-breakage baton-relay slot helpers reusing existing required_w_private_bytes():
+//   - wake_flag[worker_id] : dedicated 128 B cache line in WorkerDoneSlot[worker_id].done_step
+//   - task_complete[task]  : WorkerErrorSlot[task % pool_size].reserved[task / pool_size] (offset >= 24 B)
+//   - tasks_done           : CoordinatorSlot.reserved[16]
+//   - error_claim          : CoordinatorSlot.reserved[1]
+__aicore__ inline __gm__ uint32_t* worker_wake_flag_ptr(
+    uint64_t ws_base, const RegionEntry& w_priv, uint32_t worker_id
+) {
+    return &worker_done_slot_ptr(ws_base, w_priv, worker_id)->done_step;
+}
+
+__aicore__ inline __gm__ uint32_t* rotate_task_complete_ptr(
+    uint64_t ws_base, const RegionEntry& w_priv, uint32_t pool_size, uint32_t task
+) {
+    const uint32_t slot = task % pool_size;
+    const uint32_t word = task / pool_size;
+    return &worker_error_slot_ptr(ws_base, w_priv, pool_size, slot)->reserved[word];
+}
+
+__aicore__ inline __gm__ uint32_t* rotate_tasks_done_ptr(uint64_t ws_base, const RegionEntry& w_priv) {
+    return &coordinator_slot_ptr(ws_base, w_priv)->reserved[16];
+}
+
+__aicore__ inline __gm__ uint32_t* rotate_error_claim_ptr(uint64_t ws_base, const RegionEntry& w_priv) {
+    return &coordinator_slot_ptr(ws_base, w_priv)->reserved[1];
 }
 
 __aicore__ inline __gm__ WorkerTimingSlot* worker_timing_slot_ptr(
@@ -167,8 +300,14 @@ __aicore__ inline __gm__ WorkerTimingSlot* worker_timing_slot_ptr(
 struct K32Range {
     uint32_t begin;
     uint32_t end;
+    uint32_t n_begin = 0u;
+    uint32_t n_end = 0u;
 
     __aicore__ constexpr uint32_t count() const { return end > begin ? (end - begin) : 0u; }
+    __aicore__ constexpr uint32_t n_count(uint32_t total_n) const {
+        const uint32_t hi = (n_end > 0u && n_end <= total_n) ? n_end : total_n;
+        return hi > n_begin ? (hi - n_begin) : 0u;
+    }
 };
 
 __aicore__ constexpr K32Range compute_k32_range(uint32_t K, uint32_t local_id, uint32_t pool_size) {
@@ -195,11 +334,17 @@ struct WeightsPlan {
     uint32_t hidden;
     uint32_t intermediate_hidden;
     uint32_t reserved;
+    uint32_t flags;
+    RotateChainInfo rot;
 
     uint64_t workspace_base;
     uint64_t w4_l1;
     uint64_t w4_l2;
     uint64_t timeout_cycles;
+    // Bitmask of W-pool local_id in [0, 64) physically located in Half 1 (AIV 32..63).
+    // Under bit 17 (131072), Half 0 expands N in [0, split_n) into L2_0 and Half 1 expands
+    // N in [split_n, n_blocks) into L2_1, aligning 1:1 with AIC dual-half L2 locality.
+    uint64_t w_dom1_mask;
 
     RegionEntry w1_pool;
     RegionEntry w2_pool;
@@ -264,11 +409,22 @@ __aicore__ inline void load_weights_plan(const RunConfig& run, WeightsPlan& plan
     plan.hidden = run.shape.hidden;
     plan.intermediate_hidden = run.shape.intermediate_hidden;
     plan.reserved = run.reserved;
+    plan.flags = run.flags;
+    plan.rot = RotateChainInfo{};
 
     plan.workspace_base = run.workspace_base;
     plan.w4_l1 = run.w4_l1;
     plan.w4_l2 = run.w4_l2;
     plan.timeout_cycles = run.timeout_cycles;
+    uint64_t dom1_mask = 0ull;
+    constexpr uint32_t kDom0AivLimit = 2u * kNumAICoresPerDomain;
+    for (uint32_t phys = kDom0AivLimit; phys < kMaxAIVCores; ++phys) {
+        if (run.pool_map.aiv_pool[phys] == static_cast<uint32_t>(PoolId::kW)) {
+            const uint32_t lid = run.pool_map.aiv_local_id[phys];
+            if (lid < kMaxAIVCores) dom1_mask |= (1ull << lid);
+        }
+    }
+    plan.w_dom1_mask = dom1_mask;
 
     copy_region_scalar(run.regions.w1_pool, plan.w1_pool);
     copy_region_scalar(run.regions.w2_pool, plan.w2_pool);
@@ -296,11 +452,22 @@ __aicore__ inline void load_weights_plan_gm(__gm__ const RunConfig* run, Weights
     plan.hidden = run->shape.hidden;
     plan.intermediate_hidden = run->shape.intermediate_hidden;
     plan.reserved = run->reserved;
+    plan.flags = run->flags;
+    plan.rot = RotateChainInfo{};
 
     plan.workspace_base = run->workspace_base;
     plan.w4_l1 = run->w4_l1;
     plan.w4_l2 = run->w4_l2;
     plan.timeout_cycles = run->timeout_cycles;
+    uint64_t dom1_mask = 0ull;
+    constexpr uint32_t kDom0AivLimit = 2u * kNumAICoresPerDomain;
+    for (uint32_t phys = kDom0AivLimit; phys < kMaxAIVCores; ++phys) {
+        if (run->pool_map.aiv_pool[phys] == static_cast<uint32_t>(PoolId::kW)) {
+            const uint32_t lid = run->pool_map.aiv_local_id[phys];
+            if (lid < kMaxAIVCores) dom1_mask |= (1ull << lid);
+        }
+    }
+    plan.w_dom1_mask = dom1_mask;
 
     auto copy_gm_region = [](__gm__ const RegionEntry& src, RegionEntry& dst) {
         dst.offset = src.offset;
@@ -322,6 +489,26 @@ __aicore__ inline void load_weights_plan_gm(__gm__ const RunConfig* run, Weights
     copy_gm_region(run->regions.local_stop, plan.local_stop);
     copy_gm_region(run->regions.peer_abort, plan.peer_abort);
     copy_gm_region(run->regions.w_private, plan.w_private);
+}
+
+__aicore__ inline void load_weights_plan(
+    const RunConfig& run, WeightsPlan& plan, uint32_t local_id, uint32_t pool_size
+) {
+    load_weights_plan(run, plan);
+    if ((plan.flags & kFlagWeightsRotateEnable) != 0u) {
+        const uint32_t active_per_dom = (plan.flags & kFlagWeightsRotateActive8) != 0u ? 4u : 2u;
+        plan.rot = resolve_rotate_chain(run.pool_map, local_id, pool_size, active_per_dom);
+    }
+}
+
+__aicore__ inline void load_weights_plan_gm(
+    __gm__ const RunConfig* run, WeightsPlan& plan, uint32_t local_id, uint32_t pool_size
+) {
+    load_weights_plan_gm(run, plan);
+    if ((plan.flags & kFlagWeightsRotateEnable) != 0u) {
+        const uint32_t active_per_dom = (plan.flags & kFlagWeightsRotateActive8) != 0u ? 4u : 2u;
+        plan.rot = resolve_rotate_chain_gm(&run->pool_map, local_id, pool_size, active_per_dom);
+    }
 }
 
 }  // namespace deep_gemm::megamoe_pooled::weights

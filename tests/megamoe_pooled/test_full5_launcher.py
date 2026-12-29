@@ -89,10 +89,46 @@ class Full5LauncherTest(unittest.TestCase):
         self.assertEqual(argv0[argv0.index("--nd") + 1], "32")
         self.assertEqual(argv0[argv0.index("--nc") + 1], "0")
         self.assertEqual(argv0[argv0.index("--split32") + 1], "1")
-        self.assertEqual(argv0[argv0.index("--send-order") + 1], "out_fm_first")
+        self.assertEqual(argv0[argv0.index("--send-order") + 1], "flat")
         self.assertEqual(argv0[argv0.index("--rank-cq") + 1], "0")
         with self.assertRaises(SystemExit):
             launcher.parse_args(["--nnodes", "4", "--master-addr", "192.0.2.10", "--split32", "1"])
+
+    def test_w_rotate_and_spsc_1word_flags(self):
+        # Default enables bit 27 1-word 64-bit SPSC + bit 28 SwiGLU-HalfA + bit 29 AutoL2(Z=NAC+StealNAK) + bit 31 Ring3 + w-rotate=8
+        args_def = launcher.parse_args(["--nnodes", "1", "--local-ranks", "1", "--dry-run"])
+        plan_def = launcher.launch_plan(args_def)
+        argv_def = plan_def["processes"][0]["argv"]
+        self.assertEqual(argv_def[argv_def.index("--gmm-opt") + 1], "3187397091")
+        self.assertEqual(argv_def[argv_def.index("--w-rotate") + 1], "8")
+        self.assertEqual(argv_def[argv_def.index("--w-rotate-gran") + 1], "2")
+
+        # Explicit CLI override back to legacy defaults (--w-rotate 0, --gmm-opt 31183331)
+        args_ovr = launcher.parse_args([
+            "--nnodes", "1", "--local-ranks", "1",
+            "--gmm-opt", "31183331", "--w-rotate", "0", "--dry-run",
+        ])
+        plan_ovr = launcher.launch_plan(args_ovr)
+        argv_ovr = plan_ovr["processes"][0]["argv"]
+        self.assertEqual(argv_ovr[argv_ovr.index("--gmm-opt") + 1], "31183331")
+        self.assertEqual(argv_ovr[argv_ovr.index("--w-rotate") + 1], "0")
+        self.assertNotIn("--w-rotate-gran", argv_ovr)
+
+        # Explicit custom Ring2 + KeepZ + w-rotate=4 + out_fm_first tuning
+        args = launcher.parse_args([
+            "--nnodes", "8", "--local-ranks", "8", "--master-addr", "192.0.2.10",
+            "--split32", "1", "--send-order", "out_fm_first",
+            "--gmm-opt", "2113655271", "--w-rotate", "4", "--w-rotate-gran", "3",
+            "--w-rotate-fast-e0", "1", "--w-rotate-backoff", "1", "--dry-run",
+        ])
+        plan = launcher.launch_plan(args)
+        argv0 = plan["processes"][0]["argv"]
+        self.assertEqual(argv0[argv0.index("--send-order") + 1], "out_fm_first")
+        self.assertEqual(argv0[argv0.index("--gmm-opt") + 1], "2113655271")
+        self.assertEqual(argv0[argv0.index("--w-rotate") + 1], "4")
+        self.assertEqual(argv0[argv0.index("--w-rotate-gran") + 1], "3")
+        self.assertEqual(argv0[argv0.index("--w-rotate-fast-e0") + 1], "1")
+        self.assertEqual(argv0[argv0.index("--w-rotate-backoff") + 1], "1")
 
 
 if __name__ == "__main__":

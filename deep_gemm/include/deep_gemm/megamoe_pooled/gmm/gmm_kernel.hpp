@@ -354,6 +354,7 @@ public:
         // Resolve weight & weight-scale GM pointers
         const __gm__ uint8_t* w_slice_base = nullptr;
         const __gm__ int16_t* wsf_slice_base = nullptr;
+        const uint32_t w_ring = wpool_ring_slots(cfg.reserved);
         if (is_linear1) {
             if (is_shared) {
                 w_slice_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.shared_w1)) +
@@ -361,7 +362,7 @@ public:
                 wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf1)) +
                                  wsf_slice_elem_offset(0u, A_shared, H, task.n_tile, 0u);
             } else {
-                const uint32_t wslot = task.expert;
+                const uint32_t wslot = (w_ring != 0u) ? (task.expert % w_ring) : task.expert;
                 w_slice_base = region_ptr<const uint8_t>(
                     cfg.workspace_base, cfg.regions.w1_pool,
                     w1_pool_slice_byte_offset(wslot, task.n_tile, 0u, H, I));
@@ -375,7 +376,7 @@ public:
                 wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf2)) +
                                  wsf_slice_elem_offset(0u, O, F * I, task.n_tile, 0u);
             } else {
-                const uint32_t wslot = task.expert;
+                const uint32_t wslot = (w_ring != 0u) ? (task.expert % w_ring) : task.expert;
                 w_slice_base = region_ptr<const uint8_t>(
                     cfg.workspace_base, cfg.regions.w2_pool,
                     w2_pool_slice_byte_offset(wslot, task.n_tile, 0u, H, I));
@@ -408,6 +409,8 @@ public:
         // NOTALLOC_DROP, because W1Pool/W2Pool are written by AIV MTE3 into dirty L2 lines and a
         // faster last-dispatched sibling block (e.g., tail valid=3) can overtake a concurrent 128-row
         // block of the same expert.
+        const bool auto_l2 = (cfg.reserved & kGmmOptAutoL2Cache) != 0u;
+        const bool keep_z_fv = (cfg.reserved & kGmmOptAutoL2KeepZ) != 0u;
         const bool is_last_reader =
             (!is_shared) &&
             ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader)) != 0u);
@@ -419,19 +422,25 @@ public:
         // W1Pool/W2Pool L2 hint:
         //   - safe_w_drop (bit 26): all prior blocks of (expert, layer) retired -> NOTALLOC_DROP
         //     discards dirty ephemeral weight lines on read without HBM writeback.
-        //   - is_cross_steal or last reader: NORMAL_FIRST_VICTIM (never evicts thief's resident half-L2).
+        //   - auto_l2 + is_cross_steal: NOTALLOC_KEEP (peer L2 never duplicates stolen W).
+        //   - is_cross_steal or last reader: NORMAL_FIRST_VICTIM.
         //   - persistent wsf_l1/wsf_l2 never uses NOTALLOC_DROP.
-        const asc_load_l2_cache_mode wsf_l2_hint =
-            (is_cross_steal || (cfg.gmm_dynamic_l2_evict != 0u && is_last_reader))
-                ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
-                : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+        asc_load_l2_cache_mode wsf_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+        if (auto_l2 && is_cross_steal) {
+            wsf_l2_hint = asc_load_l2_cache_mode::NOTALLOC_KEEP;
+        } else if (is_cross_steal || ((cfg.gmm_dynamic_l2_evict != 0u || auto_l2) && is_last_reader)) {
+            wsf_l2_hint = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
+        }
         const asc_load_l2_cache_mode w_l2_hint =
             safe_w_drop ? asc_load_l2_cache_mode::NOTALLOC_DROP : wsf_l2_hint;
         const asc_load_l2_cache_mode x_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
-        const asc_store_l2_cache_mode out_l2_hint =
+        asc_store_l2_cache_mode out_l2_hint =
             (cfg.gmm_dynamic_l2_evict != 0u && is_linear1)
                 ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM
                 : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
+        if (!is_linear1 && auto_l2 && !keep_z_fv) {
+            out_l2_hint = asc_store_l2_cache_mode::NOTALLOC_CLEAN;
+        }
 
         constexpr l0a_ptr<float8_e4m3_t> l0a(kMadM, kMadK);
         constexpr l0c_ptr<float> l0c(kMadM, kMadN);

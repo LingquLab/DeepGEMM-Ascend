@@ -95,11 +95,11 @@ class Full5LauncherTest(unittest.TestCase):
             launcher.parse_args(["--nnodes", "4", "--master-addr", "192.0.2.10", "--split32", "1"])
 
     def test_w_rotate_and_spsc_1word_flags(self):
-        # Default enables bit 27 1-word 64-bit SPSC + bit 26/22 NOTALLOC_DROP + bit 21 soft-tail + w-rotate=8
+        # Default enables bit 27 1-word 64-bit SPSC + bit 28 SwiGLU-HalfA + bit 29 AutoL2(Z=NAC+StealNAK) + bit 31 Ring3 + w-rotate=8
         args_def = launcher.parse_args(["--nnodes", "1", "--local-ranks", "1", "--dry-run"])
         plan_def = launcher.launch_plan(args_def)
         argv_def = plan_def["processes"][0]["argv"]
-        self.assertEqual(argv_def[argv_def.index("--gmm-opt") + 1], "234607075")
+        self.assertEqual(argv_def[argv_def.index("--gmm-opt") + 1], "3187397091")
         self.assertEqual(argv_def[argv_def.index("--w-rotate") + 1], "8")
         self.assertEqual(argv_def[argv_def.index("--w-rotate-gran") + 1], "2")
 
@@ -114,15 +114,15 @@ class Full5LauncherTest(unittest.TestCase):
         self.assertEqual(argv_ovr[argv_ovr.index("--w-rotate") + 1], "0")
         self.assertNotIn("--w-rotate-gran", argv_ovr)
 
-        # Explicit custom w-rotate=4 tuning
+        # Explicit custom Ring2 + KeepZ + w-rotate=4 tuning
         args = launcher.parse_args([
             "--nnodes", "1", "--local-ranks", "1",
-            "--gmm-opt", "214159843", "--w-rotate", "4", "--w-rotate-gran", "3",
+            "--gmm-opt", "2113655271", "--w-rotate", "4", "--w-rotate-gran", "3",
             "--w-rotate-fast-e0", "1", "--w-rotate-backoff", "1", "--dry-run",
         ])
         plan = launcher.launch_plan(args)
         argv0 = plan["processes"][0]["argv"]
-        self.assertEqual(argv0[argv0.index("--gmm-opt") + 1], "214159843")
+        self.assertEqual(argv0[argv0.index("--gmm-opt") + 1], "2113655271")
         self.assertEqual(argv0[argv0.index("--w-rotate") + 1], "4")
         self.assertEqual(argv0[argv0.index("--w-rotate-gran") + 1], "3")
         self.assertEqual(argv0[argv0.index("--w-rotate-fast-e0") + 1], "1")

@@ -194,7 +194,7 @@ struct Full5Options {
     uint32_t clock_align_lead_us = 200000u;
     uint32_t cold_l2 = 0u;
     uint32_t profile = 0u;
-    uint32_t gmm_opt = 234607075u;    // default: T6 + bit22(GU drop) + bit24(W SIMT) + bit26(W drop) + bit27(1-word 64b SPSC d=3)
+    uint32_t gmm_opt = 3187397091u;   // default: T6 + bit22(GU drop) + bit24(W SIMT) + bit26(W drop) + bit27(1-word 64b SPSC d=3) + bit28(SwiGLU-HalfA) + bit29(AutoL2 Z=NAC+StealNAK) + bit31(WPool Ring3)
     uint32_t w_rotate = 8u;           // default: 8=half-domain 8-AIV baton-relay (0=off, 4=4-AIV, 8=8-AIV)
     uint32_t w_rotate_gran = 2u;      // N512 columns per handoff [1..15]
     uint32_t w_rotate_fast_e0 = 0u;   // 1=all W AIVs expand task 0 (W1[0]) before rotating

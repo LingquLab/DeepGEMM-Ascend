@@ -45,14 +45,12 @@ namespace deep_gemm::megamoe_pooled::combine {
 #ifndef DEEP_GEMM_COMBINE_SHARED_ATOMIC_Y
 #define DEEP_GEMM_COMBINE_SHARED_ATOMIC_Y 1
 #endif
-// Optional sentinel SIMT probe L2 cache hint toggle (0 = asc_ldcg NORMAL_FV default,
-// 1 = __ldg<L2_CACHE_HINT_NOTALLOC_KEEP, L1CacheType::NON_CACHEABLE>,
-// 2 = __ldg<L2_CACHE_HINT_NOTALLOC_CLEAN, L1CacheType::NON_CACHEABLE>).
+// Sentinel SIMT probe L2 cache hint toggle:
+//   1 (default): __ldg<L2_CACHE_HINT_NOTALLOC_KEEP, L1CacheType::NON_CACHEABLE>
+//                (avoids L2 allocation pollution from cold sentinel probes during GMM2)
+//   0 (fallback): asc_ldcg (NORMAL_FV)
 #ifndef DEEP_GEMM_COMBINE_SENTINEL_PROBE_L2_BYPASS
-#define DEEP_GEMM_COMBINE_SENTINEL_PROBE_L2_BYPASS 0
-#endif
-#ifndef DEEP_GEMM_COMBINE_SENTINEL_PRE_ARRIVAL_BACKOFF_CYCLES
-#define DEEP_GEMM_COMBINE_SENTINEL_PRE_ARRIVAL_BACKOFF_CYCLES 10000u
+#define DEEP_GEMM_COMBINE_SENTINEL_PROBE_L2_BYPASS 1
 #endif
 inline constexpr uint32_t kSentinelPendingWindow = 64u;
 inline constexpr uint32_t kSentinelBatchLimit = 8u;
@@ -60,8 +58,7 @@ inline constexpr uint32_t kSentinelMetaChunk = 1024u;
 // ~1.0 us quiet poll interval (asc_get_system_cycle is 1.0 GHz on Ascend 950DT;
 // pre-arrival uses ~10 us with anchor-only SIMT probe to keep G_end untouched).
 inline constexpr uint64_t kSentinelQuietBackoffCycles = 1000u;
-inline constexpr uint64_t kSentinelPreArrivalBackoffCycles =
-    DEEP_GEMM_COMBINE_SENTINEL_PRE_ARRIVAL_BACKOFF_CYCLES;
+inline constexpr uint64_t kSentinelPreArrivalBackoffCycles = 10000u;
 inline constexpr uint64_t kSentinelStartupBackoffCycles = 18000u;
 inline constexpr uint32_t kWqeBatch = 64u;
 inline constexpr uint32_t kQueueBytes = kWqeBatch * 64u;

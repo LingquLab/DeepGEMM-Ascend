@@ -426,12 +426,9 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_poll_all_ready(
 // pending tokens (Pass 0 handles bits 0..31 in ~0.5-0.8 us vs ~75 us serial
 // asc_load_dev). Checks shared_out tail first when has_shared != 0, then all
 // routed rows; returns 64-bit ready_mask in out_ready[0..1].
-#if DEEP_GEMM_COMBINE_SENTINEL_PROBE_L2_BYPASS == 1
+#if DEEP_GEMM_COMBINE_SENTINEL_PROBE_L2_BYPASS
 #define COMBINE_SENTINEL_PROBE_LOAD_U32(p) \
     __ldg<LD_L2CacheType::L2_CACHE_HINT_NOTALLOC_KEEP, L1CacheType::NON_CACHEABLE>(p)
-#elif DEEP_GEMM_COMBINE_SENTINEL_PROBE_L2_BYPASS == 2
-#define COMBINE_SENTINEL_PROBE_LOAD_U32(p) \
-    __ldg<LD_L2CacheType::L2_CACHE_HINT_NOTALLOC_CLEAN, L1CacheType::NON_CACHEABLE>(p)
 #else
 #define COMBINE_SENTINEL_PROBE_LOAD_U32(p) asc_ldcg(p)
 #endif

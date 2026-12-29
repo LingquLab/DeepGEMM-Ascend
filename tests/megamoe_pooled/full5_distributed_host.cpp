@@ -194,11 +194,27 @@ struct Full5Options {
     uint32_t clock_align_lead_us = 200000u;
     uint32_t cold_l2 = 0u;
     uint32_t profile = 0u;
-    uint32_t gmm_opt = 31183331u;
+    uint32_t gmm_opt = 234607075u;    // default: T6 + bit22(GU drop) + bit24(W SIMT) + bit26(W drop) + bit27(1-word 64b SPSC d=3)
+    uint32_t w_rotate = 8u;           // default: 8=half-domain 8-AIV baton-relay (0=off, 4=4-AIV, 8=8-AIV)
+    uint32_t w_rotate_gran = 2u;      // N512 columns per handoff [1..15]
+    uint32_t w_rotate_fast_e0 = 0u;   // 1=all W AIVs expand task 0 (W1[0]) before rotating
+    uint32_t w_rotate_strict = 0u;    // 1=drain_writes + publish before baton handoff
+    uint32_t w_rotate_backoff = 0u;   // 0=64, 1=256, 2=512, 3=1024 poll backoff cycles
     uint32_t timeout = 300u;
     bool fp32 = false;
     bool rms = false;
     bool force_urma = false;
+
+    uint32_t encode_w_rotate_flags() const {
+        if (w_rotate == 0u) return 0u;
+        uint32_t f = w::kFlagWeightsRotateEnable |
+                     ((w_rotate_gran & w::kFlagWeightsRotateGranMask) << w::kFlagWeightsRotateGranShift) |
+                     ((w_rotate_backoff & w::kFlagWeightsRotateBackoffMask) << w::kFlagWeightsRotateBackoffShift);
+        if (w_rotate == 8u) f |= w::kFlagWeightsRotateActive8;
+        if (w_rotate_fast_e0 != 0u) f |= w::kFlagWeightsRotateFastE0;
+        if (w_rotate_strict != 0u) f |= w::kFlagWeightsRotateStrictHandoff;
+        return f;
+    }
 
     bool fused_dc32() const { return split32 != 0u || (nd == p::kFusedDispatchCombinePoolSize && nc == 0u); }
     uint32_t world() const { return nnodes * local_ranks; }
@@ -276,6 +292,14 @@ struct Full5Options {
         require(iterations >= 1u && warmup < iterations, "require 0 <= warmup < iterations");
         require(verify <= 1u && clock_align <= 1u && cold_l2 <= 1u && profile <= 1u,
                 "boolean flags must be 0 or 1");
+        require(w_rotate == 0u || w_rotate == 4u || w_rotate == 8u,
+                "--w-rotate must be 0, 4, or 8");
+        require(w_rotate_gran >= 1u && w_rotate_gran <= 15u,
+                "--w-rotate-gran must be in [1, 15]");
+        require(w_rotate_fast_e0 <= 1u && w_rotate_strict <= 1u,
+                "--w-rotate-fast-e0 and --w-rotate-strict must be 0 or 1");
+        require(w_rotate_backoff <= 3u,
+                "--w-rotate-backoff must be in [0, 3]");
         require(clock_align_lead_us >= 1000u && clock_align_lead_us <= 9000000u,
                 "--clock-align-lead-us must be in [1000, 9000000]");
         require(timeout >= 1u && timeout <= UINT32_MAX / 1000u, "invalid --timeout");
@@ -332,6 +356,11 @@ Full5Options parse_args(int argc, char** argv) {
         else if (k == "--cold-l2") o.cold_l2 = parse_u32(v);
         else if (k == "--profile") o.profile = parse_u32(v);
         else if (k == "--gmm-opt") o.gmm_opt = parse_u32(v);
+        else if (k == "--w-rotate") o.w_rotate = parse_u32(v);
+        else if (k == "--w-rotate-gran") o.w_rotate_gran = parse_u32(v);
+        else if (k == "--w-rotate-fast-e0") o.w_rotate_fast_e0 = parse_u32(v);
+        else if (k == "--w-rotate-strict") o.w_rotate_strict = parse_u32(v);
+        else if (k == "--w-rotate-backoff") o.w_rotate_backoff = parse_u32(v);
         else if (k == "--timeout") o.timeout = parse_u32(v);
         else throw std::runtime_error("unknown option: " + k);
     }
@@ -1960,6 +1989,7 @@ void execute(Runtime& rt, const Full5Options& o) {
     const bool balanced_dc32 = fused && ((o.gmm_opt & 65536u) != 0u);
     run.pool_map = make_full5_pool_map(o.ng, o.nw, o.nd, o.ns, o.nc, fused, balanced_dc32);
     if (fused) run.flags |= p::kFlagFusedDispatchCombine32;
+    run.flags |= o.encode_w_rotate_flags();
     run.output_is_fp32 = o.fp32 ? 1u : 0u;
     run.enable_rms_norm = o.rms ? 1u : 0u;
     run.rms_eps = 1e-5f;

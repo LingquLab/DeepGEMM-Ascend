@@ -234,11 +234,12 @@ public:
         asc_sync_data_barrier(DSB_DDR);
         asc_store_dev(pending_fix_.sig_ptr, pending_fix_.value);
         if (pending_fix_.done_sig != nullptr) {
-            asc_sync_data_barrier(DSB_DDR);
             if (pending_fix_.done_val != 0u) {
-                // Atomic-free SPSC retirement store (bit 25): plain monotonic done_seq store.
+                // Atomic-free SPSC retirement store (bit 25 / bit 27): line 234 DSB_DDR already
+                // ordered matrix output visibility before sig_ptr; plain monotonic store suffices.
                 asc_store_dev(pending_fix_.done_sig, pending_fix_.done_val);
             } else {
+                asc_sync_data_barrier(DSB_DDR);
                 static_cast<void>(DeviceMemOps::atomic_add32(pending_fix_.done_sig, 1u));
             }
         }

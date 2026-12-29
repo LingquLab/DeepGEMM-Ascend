@@ -89,8 +89,18 @@ def parse_args(argv=None):
                         help="1 = flush 256 MiB HBM buffer before each benchmark launch")
     parser.add_argument("--profile", type=int, choices=(0, 1), default=0,
                         help="1 = run unified 5-pool (D+W+G+S+C) hardware cycle profiler on final iteration")
-    parser.add_argument("--gmm-opt", type=int, default=31183331,
-                        help="bitmask: 1=deferred_fix, 2=l2_evict, 8=disable_aiv_disp(AIC0), 16=w_alt1x1, 32=w_half_e2+, 64=w_wait_dend_e4+, 128=w_quarter_e23_w1e2_half, 256=legacy_gmm2_sched, 512=gmm2_wm2, 1024=gmm1_cap2, 2048=w_skip_expand(verify0), 4096=routed_over_shared, 8192=gmm1_cap4, 16384=w_full_smooth, 32768=skip_mte2_retire, 65536=balanced_dc32_poolmap, 131072=w_half_domain_n, 262144=g_strict_half_domain, 524288=parity_split_n, 1048576=g_routed_strict_only, 2097152=g_soft_tail_steal, 4194304=swiglu_gu_drop, 8388608=w_store_last_victim, 16777216=w_simt_barrier, 33554432=g_spsc_jit_zero_atomic, 67108864=g_safe_weight_drop (default 31183331)")
+    parser.add_argument("--gmm-opt", type=int, default=234607075,
+                        help="bitmask: 1=deferred_fix, 2=l2_evict, 8=disable_aiv_disp(AIC0), 16=w_alt1x1, 32=w_half_e2+, 64=w_wait_dend_e4+, 128=w_quarter_e23_w1e2_half, 256=legacy_gmm2_sched, 512=gmm2_wm2, 1024=gmm1_cap2, 2048=w_skip_expand(verify0), 4096=routed_over_shared, 8192=gmm1_cap4, 16384=w_full_smooth, 32768=skip_mte2_retire, 65536=balanced_dc32_poolmap, 131072=w_half_domain_n, 262144=g_strict_half_domain, 524288=parity_split_n, 1048576=g_routed_strict_only, 2097152=g_soft_tail_steal, 4194304=swiglu_gu_drop, 8388608=w_store_last_victim, 16777216=w_simt_barrier, 33554432=g_spsc_jit_zero_atomic, 67108864=g_safe_weight_drop, 134217728=g_spsc_1word64_d3 (default 234607075)")
+    parser.add_argument("--w-rotate", type=int, choices=(0, 4, 8), default=8,
+                        help="Pool W half-domain baton-relay rotation: 0=off, 4=4-AIV active, 8=8-AIV active (default 8)")
+    parser.add_argument("--w-rotate-gran", type=int, default=2,
+                        help="Pool W baton-relay N512 columns per handoff [1..15] (default 2)")
+    parser.add_argument("--w-rotate-fast-e0", type=int, choices=(0, 1), default=0,
+                        help="1 = all W AIVs expand task 0 (W1[0]) before entering baton-relay rotation")
+    parser.add_argument("--w-rotate-strict", type=int, choices=(0, 1), default=0,
+                        help="1 = strict drain_writes + completion before baton handoff")
+    parser.add_argument("--w-rotate-backoff", type=int, choices=(0, 1, 2, 3), default=0,
+                        help="Pool W baton-relay poll backoff code: 0=64, 1=256, 2=512, 3=1024 cycles")
     parser.add_argument("--profile-dir", type=Path,
                         help="directory for cluster summary & Perfetto Chrome Trace JSONs (default: <run_log_dir>/profile)")
     parser.add_argument("--timeout", type=int, default=300, help="per-node timeout in seconds")
@@ -132,6 +142,8 @@ def parse_args(argv=None):
         parser.error("--local-experts must be in [1, 512]")
     if not 1 <= args.topk <= 32 or args.topk > world * args.local_experts:
         parser.error("--topk must be in [1, min(32, world * local-experts)]")
+    if not 1 <= args.w_rotate_gran <= 15:
+        parser.error("--w-rotate-gran must be in [1, 15]")
     if args.hidden <= 0 or args.hidden % 512 != 0:
         parser.error("--hidden must be a positive multiple of 512")
     if args.intermediate <= 0 or args.intermediate % 256 != 0:
@@ -206,12 +218,20 @@ def launch_plan(args, resolved_profile_dir=None):
             ("iterations", args.iterations), ("clock-align", args.clock_align),
             ("clock-align-mode", args.clock_align_mode),
             ("clock-align-lead-us", args.clock_align_lead_us),
-            ("cold-l2", args.cold_l2), ("profile", args.profile), ("gmm-opt", args.gmm_opt), ("timeout", args.timeout),
+            ("cold-l2", args.cold_l2), ("profile", args.profile), ("gmm-opt", args.gmm_opt),
+            ("w-rotate", args.w_rotate), ("timeout", args.timeout),
         ):
             cmd.extend((f"--{opt}", str(val)))
         pdir = resolved_profile_dir if resolved_profile_dir is not None else args.profile_dir
         if args.profile and pdir is not None:
             cmd.extend(("--profile-dir", str(pdir)))
+        if args.w_rotate:
+            cmd.extend([
+                "--w-rotate-gran", str(args.w_rotate_gran),
+                "--w-rotate-fast-e0", str(args.w_rotate_fast_e0),
+                "--w-rotate-strict", str(args.w_rotate_strict),
+                "--w-rotate-backoff", str(args.w_rotate_backoff),
+            ])
         if args.shared_emit != "swiglu":
             cmd.extend(["--shared-emit", args.shared_emit])
         if args.split32:

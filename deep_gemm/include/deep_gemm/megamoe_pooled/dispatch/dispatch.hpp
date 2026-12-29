@@ -5259,9 +5259,14 @@ struct DeviceIO {
                 uint32_t dm_bbs = 0u;
                 uint32_t total_rows_db = 0u;
                 uint32_t ready_count_cur = 0u;
+                // e0_so_fm_so ordering:
+                // - CLOS e0: interleave per-peer Data+SF+Meta followed immediately by pure SO (0x02) Ready,
+                //   bringing e0 64-peer completion ~20 us earlier without tail slowdown.
+                // - FullMesh SQs (local_id >= 8, sq_slot == 1): tail-grouped Ready with pure SO (0x02, no FENCE).
+                // - CLOS e1..e5: tail-grouped Ready with kReadyLeadFlag (SO|FENCE) on Ready[0] + RO on rest.
+                const bool is_fm_sq = (local_id >= 8u && sq_slot == 1u);
+                const bool use_interleave_db = (!is_fm_sq) && (cur_e == 0u) && (d_cnt == 0u);
 
-                // Pack ALL Data+SF+Meta WQEs of this Doorbell contiguously first, then emit ALL
-                // Ready-Tail WQEs at the Doorbell tail with a SINGLE SO(0x02) on Ready[0].
                 while (cur_e < e_end && nr < eff_max_ranges) {
                     const uint32_t b_end = ub_span[((ph * kSplit32MaxSqsPerTx + sq_slot) * L + cur_e) * 2u + 1u];
                     if (cur_b >= b_end) {
@@ -5312,8 +5317,13 @@ struct DeviceIO {
                             rg->bucket = cur_b;
                             rg->row_begin = 0u;
                             rg->rows = 0u;
-                            rg->bb_begin = dm_bbs;
-                            rg->ready_bb = 0u;  // patched at Doorbell tail
+                            if (use_interleave_db) {
+                                rg->bb_begin = dm_bbs + ready_count_cur;
+                                rg->ready_bb = dm_bbs + ready_count_cur;
+                            } else {
+                                rg->bb_begin = dm_bbs;
+                                rg->ready_bb = 0u;  // patched at Doorbell tail
+                            }
                             rg->job_begin = jobs;
                             jobs += 1u;
                             rg->job_end = jobs;
@@ -5399,7 +5409,7 @@ struct DeviceIO {
                             rg->bucket = cur_b;
                             rg->row_begin = cur_row;
                             rg->rows = n;
-                            rg->bb_begin = dm_bbs;
+                            rg->bb_begin = use_interleave_db ? (dm_bbs + ready_count_cur) : dm_bbs;
                             rg->job_begin = jobs;
                             rg->ready_flags = 0u;
                             rg->cache_idx = cidx;
@@ -5417,7 +5427,7 @@ struct DeviceIO {
                             } else {
                                 rg->ready_src_addr = ready_val_slot_addr(l, local_id, ready_seq++);
                                 rg->ready_val = pack_expert_ready_64(run.epoch, cur_row + n, is_final, base_row);
-                                rg->ready_bb = 0u;  // patched at Doorbell tail
+                                rg->ready_bb = use_interleave_db ? (dm_bbs + ready_count_cur + dm_bb) : 0u;
                                 jobs += range_data_jobs + 2u;  // Data [+SF] + Meta + Ready
                                 ++ready_count_cur;
                             }
@@ -5500,15 +5510,27 @@ struct DeviceIO {
                         ub_ranges[nr_cur + d].ready_flags = kReadyBaseFlag;
                     }
                 }
-                for (uint32_t k = 0u; k < nr_cur; ++k) {
-                    if (ub_ranges[k].ready_bb == kNone) continue;
-                    ub_ranges[k].ready_bb = ready_bb_cursor++;
-                    ub_ranges[k].ready_flags = kReadyBaseFlag;
-                    if (first_ready_idx == kNone) first_ready_idx = k;
-                    last_ready_idx = k;
+                uint32_t total_readys = 0u;
+                if (use_interleave_db) {
+                    for (uint32_t k = 0u; k < nr_cur; ++k) {
+                        if (ub_ranges[k].ready_bb == kNone) continue;
+                        ub_ranges[k].ready_flags = (ub_ranges[k].rows > 0u)
+                            ? DispatchQueue::kStrongOrderFlags
+                            : DispatchQueue::kRelaxOrderFlags;
+                        if (first_ready_idx == kNone) first_ready_idx = k;
+                        last_ready_idx = k;
+                    }
+                    total_readys = d_cnt + ready_count_cur;
+                } else {
+                    for (uint32_t k = 0u; k < nr_cur; ++k) {
+                        if (ub_ranges[k].ready_bb == kNone) continue;
+                        ub_ranges[k].ready_bb = ready_bb_cursor++;
+                        ub_ranges[k].ready_flags = kReadyBaseFlag;
+                        if (first_ready_idx == kNone) first_ready_idx = k;
+                        last_ready_idx = k;
+                    }
+                    total_readys = ready_bb_cursor - dm_bbs;
                 }
-
-                const uint32_t total_readys = ready_bb_cursor - dm_bbs;
                 const uint32_t bb_cur = dm_bbs + total_readys;
                 const uint32_t rem_sq_bbs = (free_bb > bb_cur) ? (free_bb - bb_cur) : 0u;
                 const bool need_so = (total_rows_db > 0u) || ((d_cnt > 0u) && deferred_has_data[sq_slot]);
@@ -5519,8 +5541,10 @@ struct DeviceIO {
                                        (emit_final_cqe && (cur_e >= e_end)) ||
                                        (rem_sq_bbs <= (q.sq_depth() >> 1u)));
                 if (total_readys > 0u) {
-                    if (need_so) {
-                        ub_ranges[first_ready_idx].ready_flags = kReadyLeadFlag;
+                    if (!use_interleave_db && need_so) {
+                        ub_ranges[first_ready_idx].ready_flags = is_fm_sq
+                            ? DispatchQueue::kStrongOrderFlags
+                            : kReadyLeadFlag;
                         if constexpr (kSplit32OrderMode == 2u) {
                             ub_ranges[last_ready_idx].ready_flags = DispatchQueue::kOrderedCompletionFlags;
                         }

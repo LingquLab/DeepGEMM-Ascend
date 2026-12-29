@@ -67,6 +67,21 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_gmm_poll_all_act_rea
     const uint32_t miss_mask = asc_ballot(missing);
     if (lane == 0u) out_ok[0] = (miss_mask == 0u) ? 1u : 0u;
 }
+
+// 1-warp SIMT parallel job-completion load for External AIV GMM Dispatcher:
+// loads done_tiles for up to 32 active jobs [head .. head + count) concurrently into UB
+// (reads only GM-coherent GmmBlockJob::done_tiles, never PIPE_S-cached job_shadow).
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_gmm_load_job_done(
+    __gm__ uint8_t* jobs_base, uint32_t head, uint32_t count, uint32_t ring_mask,
+    uint32_t job_stride, uint32_t done_off, __ubuf__ uint32_t* out_done
+) {
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    if (lane < count) {
+        const uint32_t idx = (head + lane) & ring_mask;
+        out_done[lane] = asc_ldcg(reinterpret_cast<__gm__ uint32_t*>(
+            jobs_base + static_cast<uint64_t>(idx) * job_stride + done_off));
+    }
+}
 #endif
 
 inline constexpr uint32_t kGmmJobRingCap = 256u;
@@ -352,41 +367,44 @@ public:
     uint32_t A_routed;
     uint32_t A_shared;
     uint32_t O;
-    static constexpr uint32_t kFastMaskSlots = 128u;
+    static constexpr uint32_t kFastMaskSlots = 256u;
+    static constexpr uint32_t kFastMaskWords = kFastMaskSlots / 64u;
     uint32_t plan_scan_cursor = 0u;
     uint32_t next_b_slot = 0u;
     uint32_t next_b_gen = 1u;
     uint32_t abort_scan_cursor = 0u;
     uint32_t routed_gmm2_dispatched_ = 0u;
     bool external_dispatcher = false;
-    // Compact on-stack bitmasks & slot cache (~1.0 KiB, zero alignas>8) eliminate O(B) / O(L*B)
+    // Compact on-stack bitmasks & slot cache (~2.0 KiB, zero alignas>8) eliminate O(B) / O(L*B)
     // GM scalar scans of blocks[0..B-1] on every GmmDispatcher::step() when B <= kFastMaskSlots.
-    uint64_t wait_x_mask_[2] = {0ull, 0ull};
-    uint64_t sh_g1_mask_[2] = {0ull, 0ull};
-    uint64_t sh_g2_mask_[2] = {0ull, 0ull};
-    uint64_t rt_g1_mask_[2] = {0ull, 0ull};
-    uint64_t rt_g2_mask_[2] = {0ull, 0ull};
+    uint64_t wait_x_mask_[kFastMaskWords] = {};
+    uint64_t sh_g1_mask_[kFastMaskWords] = {};
+    uint64_t sh_g2_mask_[kFastMaskWords] = {};
+    uint64_t rt_g1_mask_[kFastMaskWords] = {};
+    uint64_t rt_g2_mask_[kFastMaskWords] = {};
     uint64_t w_ready_mask_[2] = {0ull, 0ull};
     uint32_t slot_gen_[kFastMaskSlots] = {};
     uint16_t slot_exp_[kFastMaskSlots] = {};
     uint8_t slot_all_act_[kFastMaskSlots] = {};
 
-    __aicore__ static inline void mask_set(uint64_t m[2], uint32_t s) {
+    __aicore__ static inline void mask_set(uint64_t m[kFastMaskWords], uint32_t s) {
         if (s < kFastMaskSlots) m[s >> 6u] |= (1ull << (s & 63u));
     }
-    __aicore__ static inline void mask_clr(uint64_t m[2], uint32_t s) {
+    __aicore__ static inline void mask_clr(uint64_t m[kFastMaskWords], uint32_t s) {
         if (s < kFastMaskSlots) m[s >> 6u] &= ~(1ull << (s & 63u));
     }
-    __aicore__ static inline bool mask_any(const uint64_t m[2]) {
-        return (m[0] | m[1]) != 0ull;
+    __aicore__ static inline bool mask_any(const uint64_t m[kFastMaskWords]) {
+        return (m[0] | m[1] | m[2] | m[3]) != 0ull;
     }
     __aicore__ void reset_fast_masks() {
         routed_gmm2_dispatched_ = 0u;
-        wait_x_mask_[0] = wait_x_mask_[1] = 0ull;
-        sh_g1_mask_[0] = sh_g1_mask_[1] = 0ull;
-        sh_g2_mask_[0] = sh_g2_mask_[1] = 0ull;
-        rt_g1_mask_[0] = rt_g1_mask_[1] = 0ull;
-        rt_g2_mask_[0] = rt_g2_mask_[1] = 0ull;
+        for (uint32_t w = 0u; w < kFastMaskWords; ++w) {
+            wait_x_mask_[w] = 0ull;
+            sh_g1_mask_[w] = 0ull;
+            sh_g2_mask_[w] = 0ull;
+            rt_g1_mask_[w] = 0ull;
+            rt_g2_mask_[w] = 0ull;
+        }
         w_ready_mask_[0] = w_ready_mask_[1] = 0ull;
         const uint32_t lim = (B < kFastMaskSlots) ? B : kFastMaskSlots;
         for (uint32_t s = 0u; s < lim; ++s) {
@@ -694,18 +712,36 @@ public:
     }
 
     // Retire completed block-layer jobs from [job_head_shadow .. job_tail_shadow).
-    // Scans at most active_jobs (~8-16 entries, 10x fewer than per-tile polling).
+    // Uses 1-warp SIMT parallel scan on External AIV Dispatcher and batches DDR barriers.
     __aicore__ bool retire_completed_jobs() {
         bool progressed = false;
         const uint32_t head = hdr->job_head_shadow;
         const uint32_t tail = hdr->job_tail_shadow;
-        for (uint32_t seq = head; seq < tail; ++seq) {
+        uint32_t pending_gdone_slots[32];
+        uint32_t pending_gdone_gens[32];
+        uint32_t pending_gdone_cnt = 0u;
+        uint32_t pending_wfree_mask[2] = {0u, 0u};
+
+        auto mark_w_free_pending = [&](uint32_t layer_idx, uint32_t e) __aicore__ {
+            if (e >= L || experts[e].count_known == 0u || hdr->w_free_published[layer_idx][e] != 0u) return;
+            const uint32_t retired =
+                (layer_idx == 0u) ? experts[e].w1_retired_blocks : experts[e].w2_retired_blocks;
+            if (retired < experts[e].total_blocks) return;
+            hdr->w_free_published[layer_idx][e] = 1u;
+            if (e < 32u) {
+                pending_wfree_mask[layer_idx] |= (1u << e);
+            } else {
+                const auto& free_reg = (layer_idx == 0u) ? cfg.regions.w1_free : cfg.regions.w2_free;
+                if (free_reg.bytes >= static_cast<uint64_t>(e + 1u) * kSignalStrideBytes) {
+                    MemOps::barrier_ddr();
+                    MemOps::store32(signal_ptr(cfg.workspace_base, free_reg, e), 1u);
+                }
+            }
+        };
+
+        auto retire_seq = [&](uint32_t seq) __aicore__ {
             const uint32_t idx = seq & kGmmJobRingMask;
             auto& sh = hdr->job_shadow[idx];
-            if ((sh.retired & 1u) != 0u) continue;
-            const uint32_t done = MemOps::load32(&hdr->jobs[idx].done_tiles.value);
-            if (done < sh.num_tiles) continue;
-
             sh.retired |= 1u;
             if (hdr->active_jobs > 0u) --hdr->active_jobs;
             if (sh.kind == static_cast<uint32_t>(BlockKind::kRouted) && hdr->active_routed_jobs > 0u) {
@@ -713,14 +749,14 @@ public:
             }
             progressed = true;
 
-            if (hdr->aborted != 0u || sh.slot >= B) continue;
+            if (hdr->aborted != 0u || sh.slot >= B) return;
             auto& bt = blocks[sh.slot];
-            if (bt.expected_gen != sh.gen) continue;
+            if (bt.expected_gen != sh.gen) return;
 
             if (sh.layer == 1u) {
                 if (bt.kind == static_cast<uint32_t>(BlockKind::kRouted)) {
                     ++experts[bt.expert].w1_retired_blocks;
-                    maybe_publish_w_free(0u, bt.expert);
+                    mark_w_free_pending(0u, bt.expert);
                     mask_set(rt_g2_mask_, sh.slot);
                 } else {
                     mask_set(sh_g2_mask_, sh.slot);
@@ -732,11 +768,16 @@ public:
             } else if (sh.layer == 2u) {
                 if (bt.kind == static_cast<uint32_t>(BlockKind::kRouted)) {
                     ++experts[bt.expert].w2_retired_blocks;
-                    maybe_publish_w_free(1u, bt.expert);
+                    mark_w_free_pending(1u, bt.expert);
                 }
-                // All O ZReady[s,j]=g and all PIPE_MTE2/PIPE_FIX retired before GDone[s]=g
-                MemOps::barrier_ddr();
-                MemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.g_done, sh.slot), sh.gen);
+                if (pending_gdone_cnt < 32u) {
+                    pending_gdone_slots[pending_gdone_cnt] = sh.slot;
+                    pending_gdone_gens[pending_gdone_cnt] = sh.gen;
+                    ++pending_gdone_cnt;
+                } else {
+                    MemOps::barrier_ddr();
+                    MemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.g_done, sh.slot), sh.gen);
+                }
                 ++hdr->completed_blocks;
                 const uint32_t next_g = bt.expected_gen + 1u;
                 bt.expected_gen = next_g;
@@ -746,6 +787,74 @@ public:
                 }
                 bt.all_act_seen = 0u;
                 bt.phase = static_cast<uint32_t>(BlockTrackPhase::kFree);
+            }
+        };
+
+#ifdef __CCE__
+        if (external_dispatcher && tail > head + 1u) {
+            if ASCEND_IS_AIV {
+                for (uint32_t base = head; base < tail; base += 32u) {
+                    const uint32_t cnt = ((tail - base) < 32u) ? (tail - base) : 32u;
+                    auto* ub_done = reinterpret_cast<__ubuf__ uint32_t*>(0u);
+                    asc_vf_call<vf_gmm_load_job_done>(
+                        cce::dim3(32u),
+                        reinterpret_cast<__gm__ uint8_t*>(hdr->jobs),
+                        base, cnt, kGmmJobRingMask,
+                        static_cast<uint32_t>(sizeof(GmmBlockJob)),
+                        static_cast<uint32_t>(offsetof(GmmBlockJob, done_tiles)),
+                        ub_done);
+                    asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID7);
+                    asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID7);
+                    asc_sync_data_barrier(DSB_UB);
+                    __asm__ __volatile__("" ::: "memory");
+                    for (uint32_t lane = 0u; lane < cnt; ++lane) {
+                        const uint32_t seq = base + lane;
+                        const auto& sh = hdr->job_shadow[seq & kGmmJobRingMask];
+                        if ((sh.retired & 1u) != 0u) continue;
+                        if (ub_done[lane] >= sh.num_tiles) {
+                            retire_seq(seq);
+                        }
+                    }
+                }
+            } else {
+                for (uint32_t seq = head; seq < tail; ++seq) {
+                    const uint32_t idx = seq & kGmmJobRingMask;
+                    auto& sh = hdr->job_shadow[idx];
+                    if ((sh.retired & 1u) != 0u) continue;
+                    if (MemOps::load32(&hdr->jobs[idx].done_tiles.value) < sh.num_tiles) continue;
+                    retire_seq(seq);
+                }
+            }
+        } else
+#endif
+        {
+            for (uint32_t seq = head; seq < tail; ++seq) {
+                const uint32_t idx = seq & kGmmJobRingMask;
+                auto& sh = hdr->job_shadow[idx];
+                if ((sh.retired & 1u) != 0u) continue;
+                if (MemOps::load32(&hdr->jobs[idx].done_tiles.value) < sh.num_tiles) continue;
+                retire_seq(seq);
+            }
+        }
+
+        if (pending_gdone_cnt != 0u || pending_wfree_mask[0] != 0u || pending_wfree_mask[1] != 0u) {
+            // Single coalesced DDR barrier for all GDone + WFree signals retired in this pass.
+            MemOps::barrier_ddr();
+            for (uint32_t i = 0u; i < pending_gdone_cnt; ++i) {
+                MemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.g_done, pending_gdone_slots[i]),
+                                pending_gdone_gens[i]);
+            }
+            for (uint32_t layer_idx = 0u; layer_idx < 2u; ++layer_idx) {
+                uint32_t wm = pending_wfree_mask[layer_idx];
+                if (wm == 0u) continue;
+                const auto& free_reg = (layer_idx == 0u) ? cfg.regions.w1_free : cfg.regions.w2_free;
+                while (wm != 0u) {
+                    const uint32_t e = static_cast<uint32_t>(__builtin_ctz(wm));
+                    wm &= (wm - 1u);
+                    if (free_reg.bytes >= static_cast<uint64_t>(e + 1u) * kSignalStrideBytes) {
+                        MemOps::store32(signal_ptr(cfg.workspace_base, free_reg, e), 1u);
+                    }
+                }
             }
         }
         uint32_t new_head = head;
@@ -920,7 +1029,7 @@ public:
         // 2. Check XReady only for slots currently in kWaitX (O(popcount) via on-stack wait_x_mask_).
         if (hdr->wait_x_count != 0u) {
             if (B <= kFastMaskSlots) {
-                for (uint32_t w = 0u; w < 2u; ++w) {
+                for (uint32_t w = 0u; w < kFastMaskWords; ++w) {
                     uint64_t rem = wait_x_mask_[w];
                     while (rem != 0ull) {
                         const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(rem));
@@ -1350,7 +1459,7 @@ public:
             if (fast_mask) {
                 if (mask_any(sh_g1_mask_)) {
                     bool ok = true;
-                    for (uint32_t w = 0u; w < 2u && ok; ++w) {
+                    for (uint32_t w = 0u; w < kFastMaskWords && ok; ++w) {
                         uint64_t rem = sh_g1_mask_[w];
                         while (rem != 0ull) {
                             const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(rem));
@@ -1364,7 +1473,7 @@ public:
                 }
                 if (shared_gmm2_p1 && mask_any(sh_g2_mask_)) {
                     bool ok = true;
-                    for (uint32_t w = 0u; w < 2u && ok; ++w) {
+                    for (uint32_t w = 0u; w < kFastMaskWords && ok; ++w) {
                         uint64_t rem = sh_g2_mask_[w];
                         while (rem != 0ull) {
                             const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(rem));
@@ -1420,7 +1529,7 @@ public:
                 if (hdr->ready_gmm2_count == 0u) return 0u;
                 uint32_t cnt = 0u;
                 if (fast_mask) {
-                    for (uint32_t w = 0u; w < 2u; ++w) {
+                    for (uint32_t w = 0u; w < kFastMaskWords; ++w) {
                         uint64_t rem = rt_g2_mask_[w];
                         while (rem != 0ull) {
                             const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(rem));
@@ -1466,7 +1575,7 @@ public:
                                           routed_queued < routed_cap &&
                                           io_runnable > min_reserve; ++e) {
                         if (!is_weight_ready_for_block(1u, e)) continue;
-                        for (uint32_t w = 0u; w < 2u && routed_queued < routed_cap &&
+                        for (uint32_t w = 0u; w < kFastMaskWords && routed_queued < routed_cap &&
                                               io_runnable > min_reserve; ++w) {
                             uint64_t rem = rt_g2_mask_[w];
                             while (rem != 0ull && routed_queued < routed_cap && io_runnable > min_reserve) {
@@ -1528,7 +1637,7 @@ public:
                 if (e >= L || !is_weight_ready_for_block(0u, e)) return;
                 if (fast_mask) {
                     if (!mask_any(rt_g1_mask_)) return;
-                    for (uint32_t w = 0u; w < 2u && routed_queued < max_queued; ++w) {
+                    for (uint32_t w = 0u; w < kFastMaskWords && routed_queued < max_queued; ++w) {
                         uint64_t rem = rt_g1_mask_[w];
                         while (rem != 0ull && routed_queued < max_queued) {
                             const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(rem));
@@ -1635,7 +1744,7 @@ public:
                 (routed_queued == 0u && unclaimed_all < shared_cap)) {
                 if (fast_mask) {
                     bool ok = true;
-                    for (uint32_t w = 0u; w < 2u && ok &&
+                    for (uint32_t w = 0u; w < kFastMaskWords && ok &&
                                           (all_routed_gmm2_dispatched || unclaimed_all < shared_cap); ++w) {
                         uint64_t rem = sh_g2_mask_[w];
                         while (rem != 0ull && (all_routed_gmm2_dispatched || unclaimed_all < shared_cap)) {

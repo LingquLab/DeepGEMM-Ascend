@@ -49,7 +49,55 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_poll_w_half_done(
     const uint32_t miss_mask = asc_ballot(missing);
     if (lane == 0u) out_all_done[0] = (miss_mask == 0u) ? 1u : 0u;
 }
+
+// 1-warp SIMT parallel WFree credit counter:
+// counts how many experts in [0 .. num_experts) have published WFree >= 1 in a single warp
+// so L2 sliding-window pacing releases credit as soon as ANY expert finishes (never stalling
+// on a single hot expert e-2 when a smaller expert already freed its L2 footprint).
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_count_w_free(
+    __gm__ uint32_t* w_free_base, uint32_t num_experts, __ubuf__ uint32_t* out_cnt
+) {
+    constexpr uint32_t kSigWords = static_cast<uint32_t>(kSignalStrideBytes / sizeof(uint32_t));
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    uint32_t total = 0u;
+    for (uint32_t base = 0u; base < num_experts; base += 32u) {
+        const uint32_t e = base + lane;
+        const bool freed = (e < num_experts) && (asc_ldcg(w_free_base + e * kSigWords) >= 1u);
+        const uint32_t mask = asc_ballot(freed);
+        total += static_cast<uint32_t>(__builtin_popcount(mask));
+    }
+    if (lane == 0u) out_cnt[0] = total;
+}
 #endif
+
+template <typename MemOps>
+__aicore__ inline uint32_t count_w_free_experts(
+    const WeightsPlan& plan, uint32_t layer, uint32_t num_experts
+) {
+    const auto& free_reg = plan.layer_free_region(layer);
+    if (num_experts == 0u || free_reg.bytes < static_cast<uint64_t>(num_experts) * kSignalStrideBytes) {
+        return num_experts;
+    }
+#ifdef __CCE__
+    if ASCEND_IS_AIV {
+        auto* ub_out = reinterpret_cast<__ubuf__ uint32_t*>(0u);
+        asc_vf_call<vf_count_w_free>(
+            cce::dim3(32u),
+            signal_ptr(plan.workspace_base, free_reg, 0u),
+            num_experts, ub_out);
+        asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID7);
+        asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID7);
+        asc_sync_data_barrier(DSB_UB);
+        __asm__ __volatile__("" ::: "memory");
+        return ub_out[0];
+    }
+#endif
+    uint32_t cnt = 0u;
+    for (uint32_t e = 0u; e < num_experts; ++e) {
+        if (MemOps::load32(signal_ptr(plan.workspace_base, free_reg, e)) >= 1u) ++cnt;
+    }
+    return cnt;
+}
 
 template <typename MemOps>
 __aicore__ inline bool half_workers_arrived(
@@ -435,7 +483,7 @@ __aicore__ inline void run_weights_worker(
             group_id = dom_sub_id;
         }
         uint32_t eff_workers = group_workers;
-        if (expert >= 2u) {
+        if (expert >= 2u && !l2_window) {
             if ((plan.reserved & 128u) != 0u && expert < 4u && group_workers >= 4u) {
                 // Bit 7 (128): quarter-core pacing for W1[3], W2[2], W2[3] during Dispatch
                 // peak; keep W1[2] (expert==2, layer==0) at half-core so it arrives early.
@@ -460,6 +508,7 @@ __aicore__ inline void run_weights_worker(
         bool d_end_observed = false;
         uint32_t step_seq = 0u;
         uint32_t expand_seq = 0u;
+        uint32_t launched_experts[2] = {0u, 0u};
         bool sent_finish = false;
         uint32_t abort_scan = 0u;
 
@@ -532,14 +581,13 @@ __aicore__ inline void run_weights_worker(
             }
 
             // Optional E2-3 L2 sliding-window pacing (--gmm-opt bit 15 = 32768):
-            // Keep at most K_win = 2 active experts ahead per half-die (<= 33.75..50.6 MiB < 64 MiB L2)
-            // by gating expert e >= 2 on w1_free[e-2] / w2_free[e-2] published by GMM on retirement.
-            if (l2_window && best_expert >= 2u &&
+            // Credit-based window (K_win = 2 active experts per layer) via 1-warp SIMT WFree count:
+            // releases credit as soon as ANY expert finishes instead of head-of-line blocking on e-2.
+            if (l2_window && launched_experts[best_layer] >= 2u &&
                 plan.layer_free_region(best_layer).bytes >= static_cast<uint64_t>(L) * kSignalStrideBytes) {
                 const uint64_t wf_t0 = (my_wt != nullptr) ? MemOps::now_cycle() : 0u;
-                auto* free_sig = signal_ptr(plan.workspace_base, plan.layer_free_region(best_layer), best_expert - 2u);
                 uint32_t spin = 0u;
-                while (MemOps::load32(free_sig) < 1u) {
+                while (launched_experts[best_layer] >= count_w_free_experts<MemOps>(plan, best_layer, best_expert) + 2u) {
                     if (MemOps::load32(local_stop_sig) == plan.epoch) {
                         failed = true;
                         break;
@@ -552,7 +600,7 @@ __aicore__ inline void run_weights_worker(
                         if (timed_out()) {
                             publish_weights_error<MemOps>(
                                 plan, ErrorCode::kWaitTimeout, ObjectKind::kWeightSlot,
-                                best_layer * L + best_slot, 1u, MemOps::load32(free_sig)
+                                best_layer * L + best_slot, launched_experts[best_layer], 0u
                             );
                             failed = true;
                             break;
@@ -571,6 +619,7 @@ __aicore__ inline void run_weights_worker(
                 if (failed) break;
                 MemOps::barrier_ddr();
             }
+            ++launched_experts[best_layer];
 
             // Coordinator samples ExpertBlockCount[e] once so all workers share one decision.
             uint32_t block_count = 0u;
@@ -664,7 +713,6 @@ __aicore__ inline void run_weights_worker(
                             MemOps::store32(w_ready_word_ptr(plan.workspace_base, rreg, best_slot,
                                                              my_dom == 0u ? kWReadyWordDom0 : kWReadyWordDom1),
                                             round);
-                            MemOps::barrier_ddr();
                         }
                     }
                     // Wait for peer half leader to publish its half-ready before advancing to next slot.

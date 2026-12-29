@@ -112,7 +112,7 @@ __simd_vf__ inline void vf_swiglu_quant_pipelined(
 ) {
     if (valid_m == 0u) return;
     constexpr uint32_t kNumQuartets = 4u;
-    static_assert(kBlockN == 512u && kMxSfDivisor == 64u);
+    static_assert(STORE_BLOCK_M > 0u && kBlockN == 512u && kMxSfDivisor == 64u);
 
     const vector_bool mask_b8 = asc_create_mask_b8(PAT_ALL);
     const vector_bool mask_b16 = asc_create_mask_b16(PAT_ALL);
@@ -368,13 +368,8 @@ __simd_vf__ inline void vf_swiglu_quant_pipelined(
     }
 }
 
-// 2-row-packed pure Vector SIMD SwiGLU + MXFP8 quantization VF for native kBlockN == 256.
-// Packs two adjacent 128-output-column rows (m, m+1) into one full 256-byte SIMD vector via
-// asc_deintlv, preserving exact 8-lane datablock == 32-element MXFP8 group alignment:
-//   - Datablocks 0..3 -> Row m   (cols 0..127 -> 4 UE8M0 bytes = 2 int16 SF pairs)
-//   - Datablocks 4..7 -> Row m+1 (cols 0..127 -> 4 UE8M0 bytes = 2 int16 SF pairs)
-// Writes 256 B of FP8 (two rows) in a single asc_storealign and 4 int16 SF pairs in a single
-// 4-lane asc_scatter; handles odd final row with PAT_VL128 FP8 store + 2-lane SF scatter.
+// Pure Vector SIMD SwiGLU + MXFP8 quantization VF for native kBlockN == 256 (1 row per iter,
+// bit-exact with vf_swiglu_quant_pipelined, using PAT_VL32 / PAT_VL128 / PAT_VL2 masks).
 template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M, bool kExactBf16Clamp = true>
 __simd_vf__ inline void vf_swiglu_quant_pipelined_n256(
     __ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,
@@ -385,14 +380,13 @@ __simd_vf__ inline void vf_swiglu_quant_pipelined_n256(
     if (valid_m == 0u) return;
     constexpr uint32_t kNumQuartets = 4u;
     constexpr uint32_t kOutCols = 128u;
-    static_assert(kBlockN == 256u && kMxSfDivisor == 64u);
+    static_assert(STORE_BLOCK_M > 0u && kBlockN == 256u && kMxSfDivisor == 64u);
 
     const vector_bool mask_b8 = asc_create_mask_b8(PAT_ALL);
     const vector_bool mask_b8_half = asc_create_mask_b8(PAT_VL128);
     const vector_bool mask_b16 = asc_create_mask_b16(PAT_ALL);
     const vector_bool mask_b32 = asc_create_mask_b32(PAT_ALL);
-    const vector_bool mask_b32_lo = asc_create_mask_b32(PAT_VL32);
-    const vector_bool sf_store_mask_4 = asc_create_mask_b16(PAT_VL4);
+    const vector_bool sf_store_mask_2 = asc_create_mask_b16(PAT_VL2);
 
     vector_float zero_f;
     asc_duplicate_scalar(zero_f, 0.0f);
@@ -405,38 +399,30 @@ __simd_vf__ inline void vf_swiglu_quant_pipelined_n256(
     vector_uint32_t group_idx;
     asc_shiftright_scalar(group_idx, reinterpret_cast<vector_uint32_t&>(arange_i32), 3, mask_b32);
 
-    // 2-row SF scatter offsets: lane 0 -> 0, lane 1 -> STORE_BLOCK_M,
-    //                           lane 2 -> 1, lane 3 -> STORE_BLOCK_M + 1.
+    // 1-row SF scatter offsets: lane 0 -> 0, lane 1 -> STORE_BLOCK_M
     vector_int16_t arange_i16;
     asc_arange(arange_i16, static_cast<int16_t>(0));
-    auto& arange_u16 = reinterpret_cast<vector_uint16_t&>(arange_i16);
-    vector_uint16_t one_u16, lane_mod2, lane_div2, sf_store_idx_2row;
-    asc_duplicate_scalar(one_u16, static_cast<uint16_t>(1u));
-    asc_and(lane_mod2, arange_u16, one_u16, mask_b16);
-    asc_shiftright_scalar(lane_div2, arange_u16, 1, mask_b16);
-    asc_mul_scalar(sf_store_idx_2row, lane_mod2, static_cast<uint16_t>(STORE_BLOCK_M), mask_b16);
-    asc_add(sf_store_idx_2row, sf_store_idx_2row, lane_div2, mask_b16);
-
-    vector_bool sf_store_mask_2;
-    asc_eq_scalar(sf_store_mask_2, lane_div2, static_cast<uint16_t>(0u), mask_b16);
+    vector_uint16_t sf_store_idx;
+    asc_mul_scalar(sf_store_idx, reinterpret_cast<vector_uint16_t&>(arange_i16),
+                   static_cast<uint16_t>(STORE_BLOCK_M), mask_b16);
 
     auto* const out_base = reinterpret_cast<__ubuf__ uint8_t*>(output);
     auto* const out_sf_u16 = reinterpret_cast<__ubuf__ uint16_t*>(output_sf);
 
-    auto compute_pair = [&](uint32_t m0, bool has_second, vector_float out_vec[kNumQuartets]) __aicore__ {
-        const uint32_t m1 = has_second ? (m0 + 1u) : m0;
-        auto* const g0_ptr = input + m0 * kBlockN;
-        auto* const u0_ptr = g0_ptr + kOutCols;
-        auto* const g1_ptr = input + m1 * kBlockN;
-        auto* const u1_ptr = g1_ptr + kOutCols;
+    for (uint32_t m = 0u; m < valid_m; ++m) {
+        auto* const g_ptr = input + m * kBlockN;
+        auto* const u_ptr = g_ptr + kOutCols;
 
-        vector_bfloat16_t g0, g1, u0, u1, g_even, g_odd, u_even, u_odd;
-        asc_loadalign(g0, g0_ptr);
-        asc_loadalign(u0, u0_ptr);
-        asc_loadalign(g1, g1_ptr);
-        asc_loadalign(u1, u1_ptr);
-        asc_deintlv(g_even, g_odd, g0, g1);
-        asc_deintlv(u_even, u_odd, u0, u1);
+        vector_float rw;
+        if constexpr (kApplyRouteWeight) {
+            asc_loadalign_brc_postupdate(rw, route_weights, 1);
+        }
+
+        vector_bfloat16_t g_raw, u_raw, g_even, g_odd, u_even, u_odd;
+        asc_loadalign(g_raw, g_ptr);
+        asc_loadalign(u_raw, u_ptr);
+        asc_deintlv(g_even, g_odd, g_raw, g_raw);
+        asc_deintlv(u_even, u_odd, u_raw, u_raw);
 
         if constexpr (kExactBf16Clamp) {
             g_even = asc_min_scalar(g_even, clamp_pos_bf16, mask_b16);
@@ -447,7 +433,7 @@ __simd_vf__ inline void vf_swiglu_quant_pipelined_n256(
             u_odd  = asc_max_scalar(u_odd,  clamp_neg_bf16, mask_b16);
         }
 
-        vector_float gate[kNumQuartets], up[kNumQuartets];
+        vector_float gate[kNumQuartets], up[kNumQuartets], val[kNumQuartets];
         asc_bfloat162float(gate[0], g_even, mask_b16);
         asc_bfloat162float(gate[1], g_odd,  mask_b16);
         asc_bfloat162float_v2(gate[2], g_even, mask_b16);
@@ -467,38 +453,27 @@ __simd_vf__ inline void vf_swiglu_quant_pipelined_n256(
         }
         #pragma unroll
         for (uint32_t q = 0u; q < kNumQuartets; ++q) {
-            asc_exp_sub(out_vec[q], zero_f, gate[q], mask_b32);
+            asc_exp_sub(val[q], zero_f, gate[q], mask_b32);
         }
         #pragma unroll
         for (uint32_t q = 0u; q < kNumQuartets; ++q) {
-            asc_add_scalar(out_vec[q], out_vec[q], 1.0f, mask_b32);
+            asc_add_scalar(val[q], val[q], 1.0f, mask_b32);
         }
         #pragma unroll
         for (uint32_t q = 0u; q < kNumQuartets; ++q) {
-            asc_div(out_vec[q], gate[q], out_vec[q], mask_b32);
+            asc_div(val[q], gate[q], val[q], mask_b32);
         }
         #pragma unroll
         for (uint32_t q = 0u; q < kNumQuartets; ++q) {
-            asc_mul(out_vec[q], out_vec[q], up[q], mask_b32);
+            asc_mul(val[q], val[q], up[q], mask_b32);
         }
         if constexpr (kApplyRouteWeight) {
-            vector_float rw0, rw1, rw;
-            auto* rw_ptr0 = route_weights + m0;
-            asc_loadalign_brc_postupdate(rw0, rw_ptr0, 1);
-            if (has_second) {
-                asc_loadalign_brc_postupdate(rw1, rw_ptr0, 1);
-                asc_select(rw, rw0, rw1, mask_b32_lo);
-            } else {
-                rw = rw0;
-            }
             #pragma unroll
             for (uint32_t q = 0u; q < kNumQuartets; ++q) {
-                asc_mul(out_vec[q], out_vec[q], rw, mask_b32);
+                asc_mul(val[q], val[q], rw, mask_b32);
             }
         }
-    };
 
-    auto quant_store_pair = [&](uint32_t m0, bool has_second, vector_float val[kNumQuartets]) __aicore__ {
         vector_uint32_t a0, a1, a2, a3, sf_exp;
         vector_float sf_inv;
         asc_abs(reinterpret_cast<vector_float&>(a0), val[0], mask_b32);
@@ -520,8 +495,8 @@ __simd_vf__ inline void vf_swiglu_quant_pipelined_n256(
         vector_uint8_t sf_bytes;
         asc_pack_to_low(sf_u16, sf_exp);
         asc_pack_to_low(sf_bytes, sf_u16);
-        asc_scatter(out_sf_u16 + m0, reinterpret_cast<vector_uint16_t&>(sf_bytes),
-                    sf_store_idx_2row, has_second ? sf_store_mask_4 : sf_store_mask_2);
+        asc_scatter(out_sf_u16 + m, reinterpret_cast<vector_uint16_t&>(sf_bytes),
+                    sf_store_idx, sf_store_mask_2);
         #pragma unroll
         for (uint32_t q = 0u; q < kNumQuartets; ++q) {
             asc_mul(val[q], val[q], sf_inv, mask_b32);
@@ -537,14 +512,7 @@ __simd_vf__ inline void vf_swiglu_quant_pipelined_n256(
         asc_or(packed23, reinterpret_cast<vector_uint8_t&>(fp8[2]),
                reinterpret_cast<vector_uint8_t&>(fp8[3]), mask_b8);
         asc_or(packed, packed01, packed23, mask_b8);
-        asc_storealign(out_base + m0 * kOutCols, packed, has_second ? mask_b8 : mask_b8_half);
-    };
-
-    for (uint32_t m = 0u; m < valid_m; m += 2u) {
-        const bool has_second = (m + 1u < valid_m);
-        vector_float cur[kNumQuartets];
-        compute_pair(m, has_second, cur);
-        quant_store_pair(m, has_second, cur);
+        asc_storealign(out_base + m * kOutCols, packed, mask_b8_half);
     }
 }
 

@@ -284,7 +284,9 @@ PoolMap make_wgs_pool_map(const Options& o) {
         else place_aiv(PoolId::kS, ns, 8u, 24u, 0u);
     } else if (mode == "1to1-8w8s-dombal" || mode == "1to1-8w8s-sub01") {
         const uint32_t s_sub = (mode == "1to1-8w8s-sub01") ? 1u : 0u;
-        return make_wgs_1to1_dombal_pool_map(ng, nw, ns, has_ext_disp(o), s_sub);
+        place_aiv(PoolId::kW, nw, 0u, 16u, 0u);
+        if (disp_only) place_disp_aic31(s_sub);
+        else place_aiv(PoolId::kS, ns, 8u, 24u, s_sub);
     } else if (mode == "1to1-interleave") {
         pm.pool_size[static_cast<uint32_t>(PoolId::kW)] = nw;
         for (uint32_t lid = 0u; lid < nw; ++lid) {

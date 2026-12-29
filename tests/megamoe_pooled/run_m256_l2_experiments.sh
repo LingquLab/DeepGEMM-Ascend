@@ -133,7 +133,7 @@ log_path, title = sys.argv[1], sys.argv[2]
 text = open(log_path, encoding="utf-8", errors="replace").read()
 
 bench_re = re.compile(
-    r"WGS_BENCH .*?gmm_tile=(\S+).*?mode=(ColdL2|HotL2)\s+mean=([\d.]+)\s+p50=([\d.]+)"
+    r"WGS_BENCH .*?gmm_tile=(\S+).*?mode=(ColdL2|HotL2)\s+mean(?:_us)?=([\d.]+)\s+p50(?:_us)?=([\d.]+)"
 )
 util_re = re.compile(
     r"WGS_L2_UTIL mode=(ColdL2|HotL2) blockM=(\d+) blockN=(\d+) gmm_tile=(\S+) "

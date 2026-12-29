@@ -45,6 +45,13 @@ namespace deep_gemm::megamoe_pooled::combine {
 #ifndef DEEP_GEMM_COMBINE_SHARED_ATOMIC_Y
 #define DEEP_GEMM_COMBINE_SHARED_ATOMIC_Y 1
 #endif
+// Sentinel SIMT probe L2 cache hint toggle:
+//   1 (default): __ldg<L2_CACHE_HINT_NOTALLOC_KEEP, L1CacheType::NON_CACHEABLE>
+//                (avoids L2 allocation pollution from cold sentinel probes during GMM2)
+//   0 (fallback): asc_ldcg (NORMAL_FV)
+#ifndef DEEP_GEMM_COMBINE_SENTINEL_PROBE_L2_BYPASS
+#define DEEP_GEMM_COMBINE_SENTINEL_PROBE_L2_BYPASS 1
+#endif
 inline constexpr uint32_t kSentinelPendingWindow = 64u;
 inline constexpr uint32_t kSentinelBatchLimit = 8u;
 inline constexpr uint32_t kSentinelMetaChunk = 1024u;

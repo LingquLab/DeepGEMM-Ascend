@@ -807,9 +807,105 @@ __aicore__ inline void run_gmm_pool_external_dispatch(
     run_gmm_pool_impl(run, local_id, pool_size, true);
 }
 
+// Dedicated AIV MemOps for run_gmm_dispatcher_aiv: adds fire-and-forget PIPE_MTE2 L2 pre-warm
+// (--gmm-opt bit 23 = kFlagGmmZeroCopyPrewarm) without emitting any UB symbols in .cube (AIC).
+// Issues exactly 1 MTE2 chunk (~60 KiB) per scheduler step() so PIPE_MTE2 FIFO never stalls PIPE_S.
+struct GmmDispatcherAivMemOps : DeviceMemOps {
+    __aicore__ static inline bool prewarm_x1_chunk(
+        const RunConfig& cfg, uint32_t slot, uint32_t valid, uint32_t& cur_row, uint32_t& ub_bank
+    ) {
+        if ASCEND_IS_AIV {
+            if (valid == 0u || valid > kBlockM) return true;
+            const uint32_t H = cfg.shape.hidden;
+            constexpr uint32_t kNumBanks = 4u;
+            constexpr uint32_t kBankBytes = UBSizeBytes / kNumBanks;  // 64 KiB per bank
+            const uint32_t max_rows = (H > 0u) ? (kBankBytes / H) : 0u;
+            if (max_rows == 0u) return true;
+
+            auto next_ub = [&]() __aicore__ -> __ubuf__ uint8_t* {
+                const uint32_t b = ub_bank & (kNumBanks - 1u);
+                ++ub_bank;
+                return reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(b * kBankBytes));
+            };
+
+            if (cur_row >= valid) {
+                // Final chunk: pre-warm SF1 (~20 KiB/block) into shared L2 with a single async MTE2.
+                const uint32_t sf_bytes = valid * (H / kMxSfDivisor) * static_cast<uint32_t>(sizeof(int16_t));
+                if (sf_bytes > 0u && sf_bytes <= kBankBytes) {
+                    const uint64_t sf1_addr =
+                        cfg.workspace_base + cfg.regions.sf1.offset +
+                        sf1_elem_offset(slot, 0u, 0u, H) * sizeof(int16_t);
+                    copy_gm_to_ub(next_ub(),
+                                  reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(sf1_addr)),
+                                  1u, sf_bytes, sf_bytes,
+                                  asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                }
+                return true;
+            }
+
+            uint64_t src_addr = 0ull;
+            uint32_t take = 0u;
+            uint32_t row_stride = H;
+            bool found_seg = false;
+
+            if ((cfg.reserved & kFlagGmmZeroCopyX1) != 0u) {
+                const __gm__ BlockSlot* bslot = block_slot_ptr(cfg.workspace_base, cfg.regions, slot);
+                const uint32_t nseg = DeviceMemOps::load32(&bslot->x1_seg_count);
+                if (nseg > 0u && nseg <= kMaxZeroCopyX1Segs) {
+                    const uint64_t inbox_base = DeviceMemOps::load64(&bslot->x1_inbox_base);
+                    const uint32_t inbox_stride = DeviceMemOps::load32(&bslot->x1_inbox_row_stride);
+                    for (uint32_t si = 0u; si < nseg; ++si) {
+                        const uint64_t desc = DeviceMemOps::load64(&bslot->x1_segs[si]);
+                        const uint32_t dst_m = x1_seg_dst_m(desc);
+                        const uint32_t len = x1_seg_len(desc);
+                        if (cur_row >= dst_m && cur_row < dst_m + len) {
+                            const uint32_t seg_off = cur_row - dst_m;
+                            const uint32_t avail = len - seg_off;
+                            take = (avail < max_rows) ? avail : max_rows;
+                            const bool from_inbox = x1_seg_from_inbox(desc);
+                            row_stride = from_inbox ? inbox_stride : H;
+                            const uint64_t base = from_inbox ? inbox_base : cfg.input_x;
+                            const uint32_t row0 = x1_seg_row0(desc) + seg_off;
+                            src_addr = base + static_cast<uint64_t>(row0) * row_stride;
+                            found_seg = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!found_seg) {
+                const uint32_t avail = valid - cur_row;
+                take = (avail < max_rows) ? avail : max_rows;
+                row_stride = H;
+                src_addr = cfg.workspace_base + cfg.regions.x1.offset +
+                           x1_byte_offset(slot, cur_row, 0u, H);
+            }
+
+            if (take > 0u) {
+                auto* dst_ub = next_ub();
+                auto* src_gm = reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(src_addr));
+                if (row_stride == H) {
+                    const uint32_t bytes = take * H;
+                    copy_gm_to_ub(dst_ub, src_gm, 1u, bytes, bytes,
+                                  asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                } else {
+                    asc_copy_gm2ub_align(dst_ub, src_gm, take, H, 0, 0, false,
+                                         asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
+                                         row_stride, H);
+                }
+                cur_row += take;
+            } else {
+                cur_row = valid;
+            }
+            return false;
+        }
+        return true;
+    }
+};
+
 // Dedicated AIV entry for external GMM scheduling (borrows 1 spare SwiGLU AIV so all 32 AICs compute)
 __aicore__ inline void run_gmm_dispatcher_aiv(const RunConfig& run, bool publish_idle_diag = false) {
-    run_gmm_dispatcher_worker<DeviceMemOps>(run, publish_idle_diag);
+    run_gmm_dispatcher_worker<GmmDispatcherAivMemOps>(run, publish_idle_diag);
     asc_sync_pipe(PIPE_ALL);
 }
 

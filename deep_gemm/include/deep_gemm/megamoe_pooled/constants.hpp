@@ -109,6 +109,15 @@ inline constexpr uint32_t kFlagCombineFullmesh7x1 = 1u << 12;
 // back cleanly to Pool D's normal X1 pack copy.
 inline constexpr uint32_t kFlagGmmZeroCopyX1 = 1u << 22;
 inline constexpr uint32_t kMaxZeroCopyX1Segs = 4u;
+
+// Optional RunConfig::reserved (--gmm-opt) bit 23 (8388608):
+// Non-blocking L2 pre-warm by the dedicated external GMM dispatcher AIV.
+// Uses the dispatcher AIV's idle PIPE_MTE2 + UB to issue fire-and-forget GM->UB reads
+// (NORMAL_LAST_VICTIM) on up to 4 upcoming routed GMM1 blocks (reading zero-copy source
+// segments in d_recv_inbox/input_x when bit 22 hit, or regions.x1[s] otherwise, plus SF1).
+// Pulls cold HBM tokens into shared L2 ahead of AIC with zero PIPE_MTE3 writes, zero dirty
+// lines, and zero synchronization waits.
+inline constexpr uint32_t kFlagGmmZeroCopyPrewarm = 1u << 23;
 inline constexpr uint32_t kFusedDispatchCombinePoolSize = 32u;
 #ifndef DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS
 #define DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS 16u

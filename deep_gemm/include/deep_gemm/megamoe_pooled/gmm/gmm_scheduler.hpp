@@ -308,7 +308,11 @@ public:
     uint64_t sh_g2_mask_[2] = {0ull, 0ull};
     uint64_t rt_g1_mask_[2] = {0ull, 0ull};
     uint64_t rt_g2_mask_[2] = {0ull, 0ull};
+    uint64_t x1_prewarmed_mask_[2] = {0ull, 0ull};
     uint64_t w_ready_mask_[2] = {0ull, 0ull};
+    uint32_t prewarm_ub_bank_ = 0u;
+    uint32_t prewarm_cur_slot_ = kNone;
+    uint32_t prewarm_cur_row_ = 0u;
     uint32_t slot_gen_[kFastMaskSlots] = {};
     uint16_t slot_exp_[kFastMaskSlots] = {};
     uint8_t slot_all_act_[kFastMaskSlots] = {};
@@ -335,7 +339,11 @@ public:
         sh_g2_mask_[0] = sh_g2_mask_[1] = 0ull;
         rt_g1_mask_[0] = rt_g1_mask_[1] = 0ull;
         rt_g2_mask_[0] = rt_g2_mask_[1] = 0ull;
+        x1_prewarmed_mask_[0] = x1_prewarmed_mask_[1] = 0ull;
         w_ready_mask_[0] = w_ready_mask_[1] = 0ull;
+        prewarm_ub_bank_ = 0u;
+        prewarm_cur_slot_ = kNone;
+        prewarm_cur_row_ = 0u;
         const uint32_t lim = (B < kFastMaskSlots) ? B : kFastMaskSlots;
         for (uint32_t s = 0u; s < lim; ++s) {
             slot_gen_[s] = 1u;
@@ -861,6 +869,7 @@ public:
                         if (xr == exp_g) {
                             MemOps::barrier_ddr();
                             mask_clr(wait_x_mask_, s);
+                            mask_clr(x1_prewarmed_mask_, s);
                             blocks[s].phase = static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1);
                             if (slot_exp_[s] == 0xffffu) {
                                 mask_set(sh_g1_mask_, s);
@@ -1095,8 +1104,16 @@ public:
             if (layer == 1u) {
                 --hdr->ready_gmm1_count;
                 bt.phase = static_cast<uint32_t>(BlockTrackPhase::kGmm1Inflight);
-                if (is_routed) mask_clr(rt_g1_mask_, s);
-                else mask_clr(sh_g1_mask_, s);
+                if (is_routed) {
+                    mask_clr(rt_g1_mask_, s);
+                    mask_clr(x1_prewarmed_mask_, s);
+                    if (prewarm_cur_slot_ == s) {
+                        prewarm_cur_slot_ = kNone;
+                        prewarm_cur_row_ = 0u;
+                    }
+                } else {
+                    mask_clr(sh_g1_mask_, s);
+                }
             } else {
                 --hdr->ready_gmm2_count;
                 bt.phase = static_cast<uint32_t>(BlockTrackPhase::kGmm2Inflight);
@@ -1511,6 +1528,74 @@ public:
         return hdr->w_unknown[0] == 0u && hdr->w_unknown[1] == 0u;
     }
 
+    // Non-blocking L2 pre-warm (--gmm-opt bit 23 = kFlagGmmZeroCopyPrewarm):
+    // Keeps up to 4 upcoming routed GMM1 blocks (~2.5 MiB) freshly pulled from HBM into shared L2
+    // via the dedicated dispatcher AIV's idle PIPE_MTE2, strictly in execution order.
+    // Issues at most 1 MTE2 chunk (~60 KiB) per step() so PIPE_MTE2 FIFO never stalls PIPE_S!
+    __aicore__ void prewarm_upcoming_x1() {
+        if constexpr (requires { MemOps::prewarm_x1_chunk(cfg, 0u, 0u, prewarm_cur_row_, prewarm_ub_bank_); }) {
+            if (!external_dispatcher || ((cfg.reserved & kFlagGmmZeroCopyPrewarm) == 0u)) return;
+            if (B > kFastMaskSlots) return;
+
+            if (prewarm_cur_slot_ != kNone) {
+                const uint32_t s = prewarm_cur_slot_;
+                if (blocks[s].phase != static_cast<uint32_t>(BlockTrackPhase::kReadyGmm1)) {
+                    prewarm_cur_slot_ = kNone;
+                    prewarm_cur_row_ = 0u;
+                } else {
+                    if (MemOps::prewarm_x1_chunk(cfg, s, blocks[s].valid, prewarm_cur_row_, prewarm_ub_bank_)) {
+                        mask_set(x1_prewarmed_mask_, s);
+                        prewarm_cur_slot_ = kNone;
+                        prewarm_cur_row_ = 0u;
+                    }
+                    return;
+                }
+            }
+
+            if (!mask_any(rt_g1_mask_)) return;
+
+            constexpr uint32_t kPrewarmLookahead = 4u;
+            const uint32_t ready_prewarmed =
+                static_cast<uint32_t>(__builtin_popcountll(rt_g1_mask_[0] & x1_prewarmed_mask_[0])) +
+                static_cast<uint32_t>(__builtin_popcountll(rt_g1_mask_[1] & x1_prewarmed_mask_[1]));
+            if (ready_prewarmed >= kPrewarmLookahead) return;
+
+            const uint64_t cand[2] = {
+                rt_g1_mask_[0] & ~x1_prewarmed_mask_[0],
+                rt_g1_mask_[1] & ~x1_prewarmed_mask_[1]
+            };
+            if ((cand[0] | cand[1]) == 0ull) return;
+
+            uint32_t pick_s = kNone;
+            for (uint32_t pass = 0u; pass < 2u && pick_s == kNone; ++pass) {
+                for (uint32_t e = 0u; e < L && pick_s == kNone; ++e) {
+                    if (pass == 0u && !is_weight_ready_for_block(0u, e)) continue;
+                    for (uint32_t w = 0u; w < 2u && pick_s == kNone; ++w) {
+                        uint64_t rem = cand[w];
+                        while (rem != 0ull) {
+                            const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(rem));
+                            rem &= (rem - 1ull);
+                            const uint32_t s = (w << 6u) | bit;
+                            if (slot_exp_[s] == e) {
+                                pick_s = s;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (pick_s == kNone) return;
+
+            prewarm_cur_slot_ = pick_s;
+            prewarm_cur_row_ = 0u;
+            if (MemOps::prewarm_x1_chunk(cfg, pick_s, blocks[pick_s].valid, prewarm_cur_row_, prewarm_ub_bank_)) {
+                mask_set(x1_prewarmed_mask_, pick_s);
+                prewarm_cur_slot_ = kNone;
+                prewarm_cur_row_ = 0u;
+            }
+        }
+    }
+
     template <typename OnWeightEvt>
     __aicore__ bool step_traced(bool& out_progressed, bool force_full_abort_scan, OnWeightEvt&& on_evt) {
         if (hdr->initialized == 0u) init();
@@ -1533,6 +1618,7 @@ public:
             return MemOps::load32(&hdr->aborted_workers.value) >= target_aborted;
         }
         if (publish_ready_jobs()) progressed = true;
+        prewarm_upcoming_x1();
         out_progressed = progressed;
 
         if (hdr->d_end_seen != 0u &&

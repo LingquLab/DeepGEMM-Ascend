@@ -142,19 +142,20 @@ public:
 template <bool kEnableTrace = false>
 class AicTileExecutor {
 public:
+    static constexpr bool kSerpentine256 = (kBlockM == 256u && kBlockN == 256u && kBlockK == 256u);
     static constexpr uint32_t kNumL0Stages = 2u;
     static constexpr uint32_t kNumL1AStages = 3u;
     static constexpr uint32_t kNumL1BStages = 3u;
     static constexpr uint32_t kNumSFStages = 4u;
 
-    static constexpr uint32_t kMadM = kBlockM;
+    static constexpr uint32_t kMadM = kSerpentine256 ? 128u : kBlockM;
     static constexpr uint32_t kMadK = L0ASizeBytes / kNumL0Stages / kMadM;
     static constexpr uint32_t kMadN =
         (L0BSizeBytes / kNumL0Stages / kMadK) < 128u ? (L0BSizeBytes / kNumL0Stages / kMadK) : 128u;
 
-    static_assert(kMadM == kBlockM, "MAD_M must equal kBlockM");
+    static_assert(kBlockM % kMadM == 0u, "kBlockM must be a multiple of kMadM");
     static_assert(kBlockK % kMadK == 0u && kBlockN % kMadN == 0u);
-    static_assert(kMadM * kBlockN * sizeof(float) <= L0CSizeBytes);
+    static_assert(kBlockM * kBlockN * sizeof(float) <= L0CSizeBytes);
     static_assert(kNumL1AStages + kNumSFStages <= 8u);
 
     static constexpr PipeEvent<PIPE_MTE1, PIPE_M> kL0Full{0u};
@@ -166,13 +167,19 @@ public:
     static constexpr PipeEvent<PIPE_MTE2, PIPE_S> kMte2Retire{0u};
 
     static constexpr l1_ptr<float8_e4m3_t, Major::K> kL1A{kBlockM, kBlockK, 0u};
+    static constexpr l1_ptr<float8_e4m3_t, Major::K> kL1A0{kMadM, kBlockK, 0u};
+    static constexpr l1_ptr<float8_e4m3_t, Major::K> kL1A1{kMadM, kBlockK, kL1A0.offset(kNumL1AStages)};
     static constexpr l1_ptr<float8_e4m3_t, Major::K> kL1B{kBlockN, kBlockK, kL1A.offset(kNumL1AStages)};
     static constexpr uint32_t kSFPairsPerKBlock = kBlockK / MX_SF_DIVISOR;
-    static constexpr uint32_t kNumSFPairsPerChunk =
+    static constexpr uint32_t kRawSFPairsPerChunk =
         (L1SizeBytes - kL1B.offset(kNumL1BStages)) /
         (kNumSFStages * (kBlockM + kBlockN) * sizeof(int16_t)) /
         kSFPairsPerKBlock * kSFPairsPerKBlock;
+    static constexpr uint32_t kNumSFPairsPerChunk =
+        kSerpentine256 ? (kRawSFPairsPerChunk > 16u ? 16u : kRawSFPairsPerChunk) : kRawSFPairsPerChunk;
     static constexpr l1_ptr<int16_t> kL1SFA{kBlockM, kNumSFPairsPerChunk, kL1B.offset(kNumL1BStages)};
+    static constexpr l1_ptr<int16_t> kL1SFA0{kMadM, kNumSFPairsPerChunk, kL1B.offset(kNumL1BStages)};
+    static constexpr l1_ptr<int16_t> kL1SFA1{kMadM, kNumSFPairsPerChunk, kL1SFA0.offset(kNumSFStages)};
     static constexpr l1_ptr<int16_t> kL1SFB{kBlockN, kNumSFPairsPerChunk, kL1SFA.offset(kNumSFStages)};
     static_assert(kNumSFPairsPerChunk >= kSFPairsPerKBlock && kNumSFPairsPerChunk % kSFPairsPerKBlock == 0u);
     static_assert(kL1SFB.offset(kNumSFStages) <= L1SizeBytes, "AIC L1 buffer overflow");
@@ -207,6 +214,7 @@ private:
     uint32_t sf_stage_idx_ = 0u;
     uint32_t l0a_stage_idx_ = 0u;
     uint32_t l0b_stage_idx_ = 0u;
+    uint32_t next_b_start_ = 0u;
     bool wait_before_l0a_load_ = true;
     uint32_t fix_evt_toggle_ = 0u;
     PendingFix pending_fix_{};
@@ -222,7 +230,11 @@ public:
     __aicore__ AicTileExecutor(__gm__ GmmTraceBuffer* trace_buf, uint32_t worker_id)
         : trace_(trace_buf, worker_id) {
         asc_set_mmad_direction_n();
-        notify<PIPE_M, PIPE_MTE1, kNumL0Stages>(kL0Empty);
+        if constexpr (kSerpentine256) {
+            notify<PIPE_M, PIPE_MTE1, 4u>(kL0Empty);
+        } else {
+            notify<PIPE_M, PIPE_MTE1, kNumL0Stages>(kL0Empty);
+        }
         notify<PIPE_MTE1, PIPE_MTE2, kNumL1AStages>(kL1AEmpty);
         notify<PIPE_MTE1, PIPE_MTE2, kNumSFStages>(kSFEmpty);
     }
@@ -443,19 +455,37 @@ public:
         // overlap (minimal FixSync wait) while waking SwiGLU and WFree ~15 us earlier than is_last_k.
         const uint32_t early_flush_k = is_linear1 ? (3u * kBlockK) : (2u * kBlockK);
 
+        const uint32_t valid_m0 = (valid_m > 128u) ? 128u : valid_m;
+        const uint32_t am0 = aligned(valid_m0, FRAC_MN);
+        const bool has_m1 = (valid_m > 128u);
+        const uint32_t valid_m1 = has_m1 ? (valid_m - 128u) : 0u;
+        const uint32_t am1 = has_m1 ? aligned(valid_m1, FRAC_MN) : 0u;
+
         // Deterministic ascending K-block loop
         for (uint32_t k_idx = 0u; k_idx < num_k; k_idx += kBlockK) {
             const uint32_t valid_k = (k_idx + kBlockK <= num_k) ? kBlockK : (num_k - k_idx);
             const uint32_t k_block = k_idx / kBlockK;
             const uint32_t sf_pair_idx = k_idx / MX_SF_DIVISOR;
-            const uint32_t num_chunk_pairs =
-                (sf_pair_idx + kNumSFPairsPerChunk <= num_sf_pairs)
-                    ? kNumSFPairsPerChunk
-                    : (num_sf_pairs - sf_pair_idx);
+            const bool is_first_k_blk = (k_idx == 0u);
+            const bool is_last_k_blk = (k_idx + valid_k == num_k);
+            const bool per_k_sf = (kSerpentine256 && !is_linear1);
+            const bool load_sf_chunk = per_k_sf ? true : (sf_pair_idx % kNumSFPairsPerChunk == 0u);
+            const uint32_t num_chunk_pairs = per_k_sf
+                ? kSFPairsPerKBlock
+                : ((sf_pair_idx + kNumSFPairsPerChunk <= num_sf_pairs)
+                       ? kNumSFPairsPerChunk
+                       : (num_sf_pairs - sf_pair_idx));
+            const uint16_t sf_pair_in_chunk_serp =
+                per_k_sf ? 0u : static_cast<uint16_t>(sf_pair_idx % kNumSFPairsPerChunk);
+            const bool release_sf_chunk_serp = per_k_sf
+                ? true
+                : ((sf_pair_idx + kSFPairsPerKBlock) % kNumSFPairsPerChunk == 0u || is_last_k_blk);
 
             // 1. Acquire L1B/L1A and SF slots and prefetch independent weights (NZ) + weight SF
             wait<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx_);
             asc_set_gm2l1_loop_size(1, 1);
+            asc_set_gm2l1_loop1_stride(0, 0);
+            asc_set_gm2l1_loop2_stride(0, 0);
             asc_copy_gm2l1_align(
                 kL1B[l1_stage_idx_].template ptr<uint8_t>(),
                 const_cast<__gm__ uint8_t*>(w_slice_base + static_cast<uint64_t>(k_idx) * kBlockN),
@@ -463,7 +493,6 @@ public:
                 w_l2_hint,
                 kBlockN * kBlockK, kBlockN * kBlockK);
 
-            const bool load_sf_chunk = (sf_pair_idx % kNumSFPairsPerChunk == 0u);
             if (load_sf_chunk) {
                 wait<PIPE_MTE1, PIPE_MTE2>(kSFEmpty, sf_stage_idx_);
                 copy_gm_to_l1_mx(
@@ -474,36 +503,45 @@ public:
                     kBlockN, num_chunk_pairs, wsf_l2_hint);
             }
 
-            // 2. For GMM2, wait on ActReady[s, k_block] == task.gen before reading X2/SF2
+            // 2. For GMM2, wait on all SwiGLU ActReady slices covering this k_block / SF chunk
             if (!is_linear1) {
-                __gm__ uint32_t* act_sig = signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
-                                                      act_ready_flat_idx(task.slot, k_block, Amax));
-                uint32_t obs = asc_load_dev(act_sig);
-                if (obs != task.gen) {
-                    // Never hold a deferred GUReady/ZReady/done_tail while spinning on ActReady.
-                    if (pending_fix_.active) {
-                        flush_pending();
-                    }
-                    const uint64_t wt0 = trace_.now();
-                    while (obs != task.gen) {
-                        if (obs != 0u && obs + 1u != task.gen) {
-                            rec.err_code = static_cast<uint32_t>(ErrorCode::kGenerationError);
-                            rec.err_obj_kind = static_cast<uint32_t>(ObjectKind::kLogicalBlock);
-                            rec.err_obj_id = task.b;
-                            rec.err_expected = task.gen;
-                            rec.err_observed = obs;
-                            aborted_mid_tile = true;
-                            break;
+                constexpr uint32_t kActsPerK = (kBlockK >= (kBlockN / 2u)) ? (kBlockK / (kBlockN / 2u)) : 1u;
+                const uint32_t num_a_cur = is_shared ? A_shared : A_routed;
+                const uint32_t sf_k_blocks = load_sf_chunk ? (num_chunk_pairs / kSFPairsPerKBlock) : 1u;
+                const uint32_t wait_acts = sf_k_blocks * kActsPerK;
+                for (uint32_t sub_a = 0u; sub_a < wait_acts; ++sub_a) {
+                    const uint32_t act_a = k_block * kActsPerK + sub_a;
+                    if (act_a >= num_a_cur) break;
+                    __gm__ uint32_t* act_sig = signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
+                                                          act_ready_flat_idx(task.slot, act_a, Amax));
+                    uint32_t obs = asc_load_dev(act_sig);
+                    if (obs != task.gen) {
+                        // Never hold a deferred GUReady/ZReady/done_tail while spinning on ActReady.
+                        if (pending_fix_.active) {
+                            flush_pending();
                         }
-                        if (should_abort()) {
-                            aborted_mid_tile = true;
-                            break;
+                        const uint64_t wt0 = trace_.now();
+                        while (obs != task.gen) {
+                            if (obs != 0u && obs + 1u != task.gen) {
+                                rec.err_code = static_cast<uint32_t>(ErrorCode::kGenerationError);
+                                rec.err_obj_kind = static_cast<uint32_t>(ObjectKind::kLogicalBlock);
+                                rec.err_obj_id = task.b;
+                                rec.err_expected = task.gen;
+                                rec.err_observed = obs;
+                                aborted_mid_tile = true;
+                                break;
+                            }
+                            if (should_abort()) {
+                                aborted_mid_tile = true;
+                                break;
+                            }
+                            DeviceMemOps::backoff(16u);
+                            obs = asc_load_dev(act_sig);
                         }
-                        DeviceMemOps::backoff(16u);
-                        obs = asc_load_dev(act_sig);
+                        trace_.record(wt0, trace_.now(), GmmTraceKind::kActReadyWait,
+                                      task.slot, act_a, task.expert);
                     }
-                    trace_.record(wt0, trace_.now(), GmmTraceKind::kActReadyWait,
-                                  task.slot, k_block, task.expert);
+                    if (aborted_mid_tile) break;
                 }
                 if (aborted_mid_tile) {
                     // Cleanly balance L1/SF credits and drain prefetched MTE2 before returning
@@ -524,88 +562,243 @@ public:
             }
 
             // 3. Load activations & activation scale factors into L1
-            copy_gm_to_l1(
-                kL1A[l1_stage_idx_],
-                gm_ptr<float8_e4m3_t, Major::K>(
-                    x_row_stride, reinterpret_cast<uintptr_t>(x_base + k_idx)),
-                valid_m, valid_k, x_l2_hint);
-            notify<PIPE_MTE2, PIPE_MTE1>(kL1AFull, l1_stage_idx_);
-
-            if (load_sf_chunk) {
-                if (is_linear1) {
-                    copy_gm_to_l1_mx(
-                        kL1SFA[sf_stage_idx_],
-                        gm_ptr<int16_t, Major::K>(
-                            x_sf_stride, reinterpret_cast<uintptr_t>(x_sf_base + sf_pair_idx)),
-                        valid_m, num_chunk_pairs, x_l2_hint);
-                } else {
-                    copy_gm_to_l1_mx(
-                        kL1SFA[sf_stage_idx_],
-                        gm_ptr<int16_t, Major::MN>(
-                            x_sf_stride,
-                            reinterpret_cast<uintptr_t>(x_sf_base + static_cast<uint64_t>(sf_pair_idx) * kBlockM)),
-                        valid_m, num_chunk_pairs, x_l2_hint);
+            if constexpr (kSerpentine256) {
+                copy_gm_to_l1(
+                    kL1A0[l1_stage_idx_],
+                    gm_ptr<float8_e4m3_t, Major::K>(
+                        x_row_stride, reinterpret_cast<uintptr_t>(x_base + k_idx)),
+                    valid_m0, valid_k, x_l2_hint);
+                if (has_m1) {
+                    copy_gm_to_l1(
+                        kL1A1[l1_stage_idx_],
+                        gm_ptr<float8_e4m3_t, Major::K>(
+                            x_row_stride,
+                            reinterpret_cast<uintptr_t>(x_base + static_cast<uint64_t>(128u) * x_row_stride + k_idx)),
+                        valid_m1, valid_k, x_l2_hint);
                 }
-                notify<PIPE_MTE2, PIPE_MTE1>(kSFFull, sf_stage_idx_);
+                notify<PIPE_MTE2, PIPE_MTE1>(kL1AFull, l1_stage_idx_);
+
+                if (load_sf_chunk) {
+                    if (is_linear1) {
+                        copy_gm_to_l1_mx(
+                            kL1SFA0[sf_stage_idx_],
+                            gm_ptr<int16_t, Major::K>(
+                                x_sf_stride, reinterpret_cast<uintptr_t>(x_sf_base + sf_pair_idx)),
+                            valid_m0, num_chunk_pairs, x_l2_hint);
+                        if (has_m1) {
+                            copy_gm_to_l1_mx(
+                                kL1SFA1[sf_stage_idx_],
+                                gm_ptr<int16_t, Major::K>(
+                                    x_sf_stride,
+                                    reinterpret_cast<uintptr_t>(
+                                        x_sf_base + static_cast<uint64_t>(128u) * x_sf_stride + sf_pair_idx)),
+                                valid_m1, num_chunk_pairs, x_l2_hint);
+                        }
+                    } else {
+                        const uint64_t sf2_off = static_cast<uint64_t>(sf_pair_idx) * kBlockM;
+                        copy_gm_to_l1_mx(
+                            kL1SFA0[sf_stage_idx_],
+                            gm_ptr<int16_t, Major::MN>(
+                                x_sf_stride, reinterpret_cast<uintptr_t>(x_sf_base + sf2_off)),
+                            valid_m0, num_chunk_pairs, x_l2_hint);
+                        if (has_m1) {
+                            copy_gm_to_l1_mx(
+                                kL1SFA1[sf_stage_idx_],
+                                gm_ptr<int16_t, Major::MN>(
+                                    x_sf_stride, reinterpret_cast<uintptr_t>(x_sf_base + sf2_off + 128u)),
+                                valid_m1, num_chunk_pairs, x_l2_hint);
+                        }
+                    }
+                    notify<PIPE_MTE2, PIPE_MTE1>(kSFFull, sf_stage_idx_);
+                }
+            } else {
+                copy_gm_to_l1(
+                    kL1A[l1_stage_idx_],
+                    gm_ptr<float8_e4m3_t, Major::K>(
+                        x_row_stride, reinterpret_cast<uintptr_t>(x_base + k_idx)),
+                    valid_m, valid_k, x_l2_hint);
+                notify<PIPE_MTE2, PIPE_MTE1>(kL1AFull, l1_stage_idx_);
+
+                if (load_sf_chunk) {
+                    if (is_linear1) {
+                        copy_gm_to_l1_mx(
+                            kL1SFA[sf_stage_idx_],
+                            gm_ptr<int16_t, Major::K>(
+                                x_sf_stride, reinterpret_cast<uintptr_t>(x_sf_base + sf_pair_idx)),
+                            valid_m, num_chunk_pairs, x_l2_hint);
+                    } else {
+                        copy_gm_to_l1_mx(
+                            kL1SFA[sf_stage_idx_],
+                            gm_ptr<int16_t, Major::MN>(
+                                x_sf_stride,
+                                reinterpret_cast<uintptr_t>(x_sf_base + static_cast<uint64_t>(sf_pair_idx) * kBlockM)),
+                            valid_m, num_chunk_pairs, x_l2_hint);
+                    }
+                    notify<PIPE_MTE2, PIPE_MTE1>(kSFFull, sf_stage_idx_);
+                }
             }
 
             // 4. Wait for L1 inputs and issue L0A/L0B/MMA
             wait<PIPE_MTE2, PIPE_MTE1>(kL1AFull, l1_stage_idx_);
 
-            for (uint32_t k_mad_idx = 0u; k_mad_idx < valid_k; k_mad_idx += kMadK) {
-                const uint32_t sf_pair_in_chunk =
-                    (sf_pair_idx + k_mad_idx / MX_SF_DIVISOR) % kNumSFPairsPerChunk;
-                const auto l0a_mad = l0a[l0a_stage_idx_].as_mad_aligned(aligned_valid_m, kMadK);
+            if constexpr (kSerpentine256) {
+                const uint16_t sf_pair_in_chunk = sf_pair_in_chunk_serp;
+                const bool is_first_k = is_first_k_blk;
+                const bool is_last_k = is_last_k_blk;
+                const bool release_sf_chunk = release_sf_chunk_serp;
+                const auto unit_fl =
+                    is_last_k ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::ENABLE_KEEP;
 
-                if (wait_before_l0a_load_) {
-                    wait<PIPE_M, PIPE_MTE1>(kL0Empty, l0b_stage_idx_);
-                }
-                copy_l1_to_l0a(l0a_mad, kL1A[l1_stage_idx_], 0u, k_mad_idx);
-                if (load_sf_chunk && k_mad_idx == 0u) {
+                const uint32_t p = next_b_start_;
+                const uint32_t q = p ^ 1u;
+                next_b_start_ = q;
+
+                const auto l0a_0 = l0a[0u].as_mad_aligned(am0, kMadK);
+                const auto l0b_0_base = l0b_ptr<float8_e4m3_t>(kMadN, kMadK, 0u);
+                const auto l0b_1_base = l0b_ptr<float8_e4m3_t>(kMadN, kMadK, L0BSizeBytes / kNumL0Stages);
+                const auto l0b_p = (p == 0u) ? l0b_0_base : l0b_1_base;
+                const auto l0b_q = (q == 0u) ? l0b_0_base : l0b_1_base;
+                const auto l0c_0p = l0c[p].as_mad_aligned(am0, kMadN);
+                const auto l0c_0q = l0c[q].as_mad_aligned(am0, kMadN);
+
+                wait<PIPE_M, PIPE_MTE1>(kL0Empty, 0u);
+                copy_l1_to_l0a(l0a_0, kL1A0[l1_stage_idx_], 0u, 0u);
+                if (load_sf_chunk) {
                     wait<PIPE_MTE2, PIPE_MTE1>(kSFFull, sf_stage_idx_);
                 }
-                copy_l1_to_l0a_mx(l0a_mad, kL1SFA[sf_stage_idx_], 0u, sf_pair_in_chunk, kMadK);
+                copy_l1_to_l0a_mx(l0a_0, kL1SFA0[sf_stage_idx_], 0u, sf_pair_in_chunk, kMadK);
+                notify<PIPE_MTE1, PIPE_M>(kL0Full, 0u);
 
-                const bool is_first_k = (k_idx + k_mad_idx == 0u);
-                const bool is_last_k = (k_idx + k_mad_idx + kMadK == num_k);
+                wait<PIPE_M, PIPE_MTE1>(kL0Empty, 2u + p);
+                copy_l1_to_l0b(l0b_p, kL1B[l1_stage_idx_], p * kMadN, 0u);
+                copy_l1_to_l0b_mx(l0b_p, kL1SFB[sf_stage_idx_], p * kMadN, sf_pair_in_chunk, kMadK);
+                notify<PIPE_MTE1, PIPE_M>(kL0Full, 2u + p);
 
-                for (uint32_t n_idx = 0u; n_idx < kBlockN; n_idx += kMadN) {
-                    const auto l0c_mad = l0c[n_idx / kMadN].as_mad_aligned(aligned_valid_m, kMadN);
-                    if (n_idx != 0u || !wait_before_l0a_load_) {
+                wait<PIPE_MTE1, PIPE_M>(kL0Full, 0u);
+                wait<PIPE_MTE1, PIPE_M>(kL0Full, 2u + p);
+                mad(l0c_0p, l0a_0, l0b_p, am0, kMadN, kMadK, unit_fl, is_first_k);
+                if (!has_m1) {
+                    notify<PIPE_M, PIPE_MTE1>(kL0Empty, 2u + p);
+                }
+                if (is_last_k) {
+                    if (pending_fix_.active) flush_pending();
+                    copy_l0c_to_gm(out_dst + p * kMadN, l0c_0p, valid_m0, kMadN, out_stride_elems, out_l2_hint);
+                }
+
+                wait<PIPE_M, PIPE_MTE1>(kL0Empty, 2u + q);
+                copy_l1_to_l0b(l0b_q, kL1B[l1_stage_idx_], q * kMadN, 0u);
+                copy_l1_to_l0b_mx(l0b_q, kL1SFB[sf_stage_idx_], q * kMadN, sf_pair_in_chunk, kMadK);
+                notify<PIPE_MTE1, PIPE_M>(kL0Full, 2u + q);
+
+                if (has_m1) {
+                    const auto l0a_1 = l0a[1u].as_mad_aligned(am1, kMadK);
+                    const auto l0c_1q = l0c[2u + q].as_mad_aligned(am1, kMadN);
+                    const auto l0c_1p = l0c[2u + p].as_mad_aligned(am1, kMadN);
+                    __gm__ bfloat16_t* const out_dst1 = out_dst + static_cast<uint64_t>(128u) * out_stride_elems;
+
+                    wait<PIPE_MTE1, PIPE_M>(kL0Full, 2u + q);
+                    mad(l0c_0q, l0a_0, l0b_q, am0, kMadN, kMadK, unit_fl, is_first_k);
+                    notify<PIPE_M, PIPE_MTE1>(kL0Empty, 0u);
+                    if (is_last_k) {
+                        copy_l0c_to_gm(out_dst + q * kMadN, l0c_0q, valid_m0, kMadN, out_stride_elems, out_l2_hint);
+                    }
+
+                    wait<PIPE_M, PIPE_MTE1>(kL0Empty, 1u);
+                    copy_l1_to_l0a(l0a_1, kL1A1[l1_stage_idx_], 0u, 0u);
+                    copy_l1_to_l0a_mx(l0a_1, kL1SFA1[sf_stage_idx_], 0u, sf_pair_in_chunk, kMadK);
+                    notify<PIPE_MTE1, PIPE_M>(kL0Full, 1u);
+
+                    notify<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx_);
+                    l1_stage_idx_ = (l1_stage_idx_ + 1u) % kNumL1AStages;
+                    if (release_sf_chunk) {
+                        notify<PIPE_MTE1, PIPE_MTE2>(kSFEmpty, sf_stage_idx_);
+                        sf_stage_idx_ = (sf_stage_idx_ + 1u) % kNumSFStages;
+                    }
+
+                    wait<PIPE_MTE1, PIPE_M>(kL0Full, 1u);
+                    mad(l0c_1q, l0a_1, l0b_q, am1, kMadN, kMadK, unit_fl, is_first_k);
+                    notify<PIPE_M, PIPE_MTE1>(kL0Empty, 2u + q);
+                    if (is_last_k) {
+                        copy_l0c_to_gm(out_dst1 + q * kMadN, l0c_1q, valid_m1, kMadN, out_stride_elems, out_l2_hint);
+                    }
+
+                    mad(l0c_1p, l0a_1, l0b_p, am1, kMadN, kMadK, unit_fl, is_first_k);
+                    notify<PIPE_M, PIPE_MTE1>(kL0Empty, 1u);
+                    notify<PIPE_M, PIPE_MTE1>(kL0Empty, 2u + p);
+                    if (is_last_k) {
+                        copy_l0c_to_gm(out_dst1 + p * kMadN, l0c_1p, valid_m1, kMadN, out_stride_elems, out_l2_hint);
+                    }
+                } else {
+                    notify<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx_);
+                    l1_stage_idx_ = (l1_stage_idx_ + 1u) % kNumL1AStages;
+                    if (release_sf_chunk) {
+                        notify<PIPE_MTE1, PIPE_MTE2>(kSFEmpty, sf_stage_idx_);
+                        sf_stage_idx_ = (sf_stage_idx_ + 1u) % kNumSFStages;
+                    }
+
+                    wait<PIPE_MTE1, PIPE_M>(kL0Full, 2u + q);
+                    mad(l0c_0q, l0a_0, l0b_q, am0, kMadN, kMadK, unit_fl, is_first_k);
+                    notify<PIPE_M, PIPE_MTE1>(kL0Empty, 0u);
+                    notify<PIPE_M, PIPE_MTE1>(kL0Empty, 2u + q);
+                    if (is_last_k) {
+                        copy_l0c_to_gm(out_dst + q * kMadN, l0c_0q, valid_m0, kMadN, out_stride_elems, out_l2_hint);
+                    }
+                }
+            } else {
+                for (uint32_t k_mad_idx = 0u; k_mad_idx < valid_k; k_mad_idx += kMadK) {
+                    const uint32_t sf_pair_in_chunk =
+                        (sf_pair_idx + k_mad_idx / MX_SF_DIVISOR) % kNumSFPairsPerChunk;
+                    const auto l0a_mad = l0a[l0a_stage_idx_].as_mad_aligned(aligned_valid_m, kMadK);
+
+                    if (wait_before_l0a_load_) {
                         wait<PIPE_M, PIPE_MTE1>(kL0Empty, l0b_stage_idx_);
                     }
-                    const auto l0b_stage = l0b_ptr<float8_e4m3_t>(
-                        kMadN, kMadK, l0b_stage_idx_ * (L0BSizeBytes / kNumL0Stages));
-                    copy_l1_to_l0b(l0b_stage, kL1B[l1_stage_idx_], n_idx, k_mad_idx);
-                    copy_l1_to_l0b_mx(l0b_stage, kL1SFB[sf_stage_idx_], n_idx, sf_pair_in_chunk, kMadK);
-
-                    notify<PIPE_MTE1, PIPE_M>(kL0Full, l0b_stage_idx_);
-                    wait<PIPE_MTE1, PIPE_M>(kL0Full, l0b_stage_idx_);
-                    mad(l0c_mad, l0a_mad, l0b_stage, aligned_valid_m, kMadN, kMadK,
-                        is_last_k ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::ENABLE_KEEP,
-                        is_first_k);
-                    notify<PIPE_M, PIPE_MTE1>(kL0Empty, l0b_stage_idx_);
-                    l0b_stage_idx_ = (l0b_stage_idx_ + 1u) % kNumL0Stages;
-
-                    if (!is_last_k) continue;
-
-                    // Flush previous tile's deferred Fixpipe publish right before issuing new Fixpipe stores
-                    if (n_idx == 0u && pending_fix_.active) {
-                        flush_pending();
+                    copy_l1_to_l0a(l0a_mad, kL1A[l1_stage_idx_], 0u, k_mad_idx);
+                    if (load_sf_chunk && k_mad_idx == 0u) {
+                        wait<PIPE_MTE2, PIPE_MTE1>(kSFFull, sf_stage_idx_);
                     }
-                    copy_l0c_to_gm(out_dst + n_idx, l0c_mad, valid_m, kMadN, out_stride_elems, out_l2_hint);
-                }
-                wait_before_l0a_load_ = (kBlockN == kMadN);
-                l0a_stage_idx_ = (l0a_stage_idx_ + 1u) % kNumL0Stages;
-            }
+                    copy_l1_to_l0a_mx(l0a_mad, kL1SFA[sf_stage_idx_], 0u, sf_pair_in_chunk, kMadK);
 
-            // 5. Release L1/SF credits
-            notify<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx_);
-            l1_stage_idx_ = (l1_stage_idx_ + 1u) % kNumL1AStages;
-            if ((sf_pair_idx + kSFPairsPerKBlock) % kNumSFPairsPerChunk == 0u ||
-                k_idx + valid_k == num_k) {
-                notify<PIPE_MTE1, PIPE_MTE2>(kSFEmpty, sf_stage_idx_);
-                sf_stage_idx_ = (sf_stage_idx_ + 1u) % kNumSFStages;
+                    const bool is_first_k = (k_idx + k_mad_idx == 0u);
+                    const bool is_last_k = (k_idx + k_mad_idx + kMadK == num_k);
+
+                    for (uint32_t n_idx = 0u; n_idx < kBlockN; n_idx += kMadN) {
+                        const auto l0c_mad = l0c[n_idx / kMadN].as_mad_aligned(aligned_valid_m, kMadN);
+                        if (n_idx != 0u || !wait_before_l0a_load_) {
+                            wait<PIPE_M, PIPE_MTE1>(kL0Empty, l0b_stage_idx_);
+                        }
+                        const auto l0b_stage = l0b_ptr<float8_e4m3_t>(
+                            kMadN, kMadK, l0b_stage_idx_ * (L0BSizeBytes / kNumL0Stages));
+                        copy_l1_to_l0b(l0b_stage, kL1B[l1_stage_idx_], n_idx, k_mad_idx);
+                        copy_l1_to_l0b_mx(l0b_stage, kL1SFB[sf_stage_idx_], n_idx, sf_pair_in_chunk, kMadK);
+
+                        notify<PIPE_MTE1, PIPE_M>(kL0Full, l0b_stage_idx_);
+                        wait<PIPE_MTE1, PIPE_M>(kL0Full, l0b_stage_idx_);
+                        mad(l0c_mad, l0a_mad, l0b_stage, aligned_valid_m, kMadN, kMadK,
+                            is_last_k ? asc_unit_flag_mode::ENABLE_UPDATE : asc_unit_flag_mode::ENABLE_KEEP,
+                            is_first_k);
+                        notify<PIPE_M, PIPE_MTE1>(kL0Empty, l0b_stage_idx_);
+                        l0b_stage_idx_ = (l0b_stage_idx_ + 1u) % kNumL0Stages;
+
+                        if (!is_last_k) continue;
+
+                        if (n_idx == 0u && pending_fix_.active) {
+                            flush_pending();
+                        }
+                        copy_l0c_to_gm(out_dst + n_idx, l0c_mad, valid_m, kMadN, out_stride_elems, out_l2_hint);
+                    }
+                    wait_before_l0a_load_ = (kBlockN == kMadN);
+                    l0a_stage_idx_ = (l0a_stage_idx_ + 1u) % kNumL0Stages;
+                }
+
+                // 5. Release L1/SF credits
+                notify<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx_);
+                l1_stage_idx_ = (l1_stage_idx_ + 1u) % kNumL1AStages;
+                if ((sf_pair_idx + kSFPairsPerKBlock) % kNumSFPairsPerChunk == 0u ||
+                    k_idx + valid_k == num_k) {
+                    notify<PIPE_MTE1, PIPE_MTE2>(kSFEmpty, sf_stage_idx_);
+                    sf_stage_idx_ = (sf_stage_idx_ + 1u) % kNumSFStages;
+                }
             }
             if (pending_fix_.active && k_idx == early_flush_k) {
                 flush_pending();

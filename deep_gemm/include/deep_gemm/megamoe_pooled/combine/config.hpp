@@ -16,7 +16,7 @@ namespace deep_gemm::megamoe_pooled::combine {
 inline constexpr uint32_t kWqeBatch = 64u;
 inline constexpr uint32_t kQueueBytes = kWqeBatch * 64u;
 inline constexpr uint32_t kCopyOffset = 2u * kQueueBytes;
-inline constexpr uint32_t kScratchBytes = kCopyOffset + 4096u;
+inline constexpr uint32_t kScratchBytes = kCopyOffset + (kBlockM > 128u ? 8192u : 4096u);
 // Dedicated Send AIVs use only the first 32 B of the synchronous copy
 // scratch for control. Single-AIV synchronous payloads need all 4096 B.
 inline constexpr uint32_t kRowCacheOffset = kCopyOffset + 128u;

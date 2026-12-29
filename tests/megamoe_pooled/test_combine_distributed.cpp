@@ -82,7 +82,7 @@ std::vector<uint8_t> successful_image(t::Snapshot& snapshot) {
         auto* returned = ret_bank + uint64_t{snapshot.return_id(token, k)} * row_stride;
         for (uint32_t h = 0; h < o.hidden; ++h) returned[h] = t::bf16(t::routed(epoch, o.rank(), owner, token, k, h));
     }
-    if (o.shared) {
+    if (o.shared && !c::shared_atomic_y_eligible(snapshot.run, o.aivs)) {
         auto* sh_bank = reinterpret_cast<uint16_t*>(base + r.shared_out.offset + p::shared_out_bank_offset(snapshot.run.shape, epoch));
         for (uint32_t token = 0; token < o.tokens; ++token) for (uint32_t h = 0; h < o.hidden; ++h)
             sh_bank[uint64_t{token} * row_stride + h] =
@@ -91,8 +91,8 @@ std::vector<uint8_t> successful_image(t::Snapshot& snapshot) {
     for (uint32_t peer = 0; peer < o.world(); ++peer) *p::signal_ptr(base, r.c_return_ctrl, peer) = epoch;
     for (uint32_t b = 0; b < snapshot.nblocks; ++b) *p::signal_ptr(base, r.block_free, b) = 1u;
     *p::signal_ptr(base, r.c_end) = epoch;
-    const auto groups = c::groups(o.aivs);
-    const auto progress = c::private_layout(snapshot.run.shape.num_block_slots, o.aivs, o.world());
+    const auto groups = c::groups(o.aivs, snapshot.run.flags);
+    const auto progress = c::private_layout(snapshot.run.shape.num_block_slots, o.aivs, o.world(), snapshot.run.flags);
     for (uint32_t i = 0; i < groups.send; ++i) {
         *p::signal_ptr(base, r.c_private_progress, progress.data_done + i) = epoch;
         *p::signal_ptr(base, r.c_private_progress, progress.notify_done + i) = epoch;
@@ -336,14 +336,56 @@ void test_qp_ports() {
     rejected([&] { t::combine_shared_qp_index(0u, 8u, 0u, 2u, 6u); }); // 6+1 > 6 six-port QPs
 }
 
+void test_intra_urma_modes() {
+    // Default is "auto": 1 (CLOS URMA) for single-node or aivs < 32, 2 (FullMesh URMA) for nnodes >= 2 && aivs >= 32.
+    t::Options o;
+    t::require(o.intra_urma == "auto" && o.effective_intra_urma() == 1u && o.combine_flags() == 0u,
+               "default 1-node 16-AIV resolves to CLOS URMA");
+    o.nnodes = 2; o.aivs = 16;
+    t::require(o.effective_intra_urma() == 1u && o.combine_flags() == 0u,
+               "2-node 16-AIV auto resolves to CLOS URMA");
+    o.aivs = 32;
+    t::require(o.effective_intra_urma() == 2u && o.combine_flags() == p::kFlagCombineFullmesh7x1,
+               "2-node 32-AIV auto resolves to FullMesh URMA");
+    o.intra_urma = "mte";
+    t::require(o.effective_intra_urma() == 0u && o.combine_flags() == 0u, "explicit mte");
+    o.intra_urma = "0";
+    t::require(o.effective_intra_urma() == 0u && o.combine_flags() == 0u, "explicit 0");
+    o.intra_urma = "clos";
+    t::require(o.effective_intra_urma() == 1u && o.combine_flags() == 0u, "explicit clos");
+    o.intra_urma = "mesh";
+    t::require(o.effective_intra_urma() == 2u && o.combine_flags() == p::kFlagCombineFullmesh7x1, "explicit mesh");
+
+    // FullMesh standalone Snapshot + verify with shared=1 (atomic-y) and fp32+rms.
+    for (bool fp32 : {false, true}) {
+        t::Options fm;
+        fm.nnodes = 2; fm.node_rank = 1; fm.local_rank = 5;
+        fm.aivs = 32; fm.tokens = 8; fm.topk = 6; fm.hidden = 1024; fm.shared = 1;
+        fm.fp32 = fp32; fm.rms = fp32;
+        t::Snapshot snap(fm, kCapacity);
+        t::require(snap.run.flags == p::kFlagCombineFullmesh7x1, "standalone FullMesh flag wired");
+        snap.prepare(1u, 0x400000000ull);
+        auto out = successful_image(snap);
+        snap.verify(out);
+    }
+
+    // Explicit mesh rejected when nnodes < 2 or aivs < 32.
+    t::Options bad_nodes; bad_nodes.nnodes = 1; bad_nodes.aivs = 32; bad_nodes.intra_urma = "mesh";
+    rejected([&] { bad_nodes.validate(); });
+    t::Options bad_aivs; bad_aivs.nnodes = 2; bad_aivs.aivs = 16; bad_aivs.intra_urma = "2";
+    rejected([&] { bad_aivs.validate(); });
+}
+
 int main() {
     test_peer_table();
     test_qp_ports();
+    test_intra_urma_modes();
     test_routes(); test_oracle(); test_queue_identities(); test_trace_record(); test_clock();
     t::Options invalid; invalid.nnodes = 33; rejected([&] { invalid.validate(); });
     invalid = {}; invalid.aivs = 62; rejected([&] { invalid.validate(); });
     invalid = {}; invalid.tokens = UINT32_MAX; rejected([&] { invalid.validate(); });
-    invalid = {}; invalid.intra_urma = 2; rejected([&] { invalid.validate(); });
+    invalid = {}; invalid.intra_urma = "bad"; rejected([&] { invalid.validate(); });
+    invalid = {}; invalid.intra_urma = "mesh"; rejected([&] { invalid.validate(); });
     invalid = {}; invalid.qp_ports = "bad"; rejected([&] { invalid.validate(); });
     invalid = {}; invalid.hidden = 65536; invalid.fp32 = true; invalid.rms = true;
     rejected([&] { t::Snapshot snapshot(invalid, kCapacity); });

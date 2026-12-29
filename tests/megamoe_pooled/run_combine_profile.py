@@ -116,10 +116,18 @@ def run_phase(args, root):
     clock_align = getattr(args, "clock_align", 1)
     intra_urma = getattr(args, "intra_urma", None)
     if intra_urma is None:
-        raw_intra = os.environ.get("COMBINE_INTRA_URMA", "0").strip() or "0"
-        if raw_intra not in ("0", "1"):
-            raise ValueError("COMBINE_INTRA_URMA must be 0 or 1")
-        intra_urma = int(raw_intra)
+        raw_intra = os.environ.get("COMBINE_INTRA_URMA", "auto").strip() or "auto"
+        if raw_intra not in ("auto", "0", "mte", "1", "clos", "2", "mesh"):
+            raise ValueError("COMBINE_INTRA_URMA must be auto, 0/mte, 1/clos, or 2/mesh")
+        intra_urma = raw_intra
+    if str(intra_urma) in ("0", "mte"):
+        intra_urma = 0
+    elif str(intra_urma) in ("1", "clos"):
+        intra_urma = 1
+    elif str(intra_urma) in ("2", "mesh"):
+        intra_urma = 2
+    else:
+        intra_urma = 2 if (nnodes >= 2 and aivs >= 32) else 1
     qp_ports = getattr(args, "qp_ports", None)
     if qp_ports is None:
         raw_ports = os.environ.get("COMBINE_QP_PORTS", "auto").strip() or "auto"
@@ -220,7 +228,7 @@ def summarize(paths):
     result = {"implementation": IMPLEMENTATION, "mode": a["mode"], "nnodes": nnodes, "world_size": nnodes * 8,
             "tokens": a.get("tokens", 256), "topk": a.get("topk", 6), "hidden": a.get("hidden", 5120),
             "local_experts": a.get("local_experts", 1), "aivs": a.get("aivs", 16),
-            "intra_urma": a.get("intra_urma", 0), "qp_ports": a.get("qp_ports", "auto"), "samples": count,
+            "intra_urma": a.get("intra_urma", 1), "qp_ports": a.get("qp_ports", "auto"), "samples": count,
             "epoch_maxima_us": maxima, "min_us": min(maxima), "p50_us": statistics.median(maxima),
             "mean_us": statistics.mean(maxima), "p95_us": sorted(maxima)[math.ceil(.95 * count) - 1],
             "max_us": max(maxima), "stddev_us": statistics.pstdev(maxima)}
@@ -256,8 +264,8 @@ def main():
     run.add_argument("--iterations", type=int)
     run.add_argument("--warmup", type=int)
     run.add_argument("--clock-align", type=int, choices=(0, 1), default=1)
-    run.add_argument("--intra-urma", type=int, choices=(0, 1), default=None,
-                     help="route same-node peers over TileXR URMA (defaults to COMBINE_INTRA_URMA or 0)")
+    run.add_argument("--intra-urma", choices=("auto", "0", "mte", "1", "clos", "2", "mesh"), default=None,
+                     help="same-node transport: auto (default: FullMesh 7x1 URMA on nnodes>=2 & aivs>=32, else CLOS URMA), 2/mesh, 1/clos, or 0/mte")
     run.add_argument("--qp-ports", choices=("auto", "six"), default=None,
                      help="cross-node QP port split: auto (6+2 on world>=32) or six (all 6-port)")
     run.add_argument("--timeout", type=int, default=600)

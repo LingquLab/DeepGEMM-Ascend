@@ -66,7 +66,13 @@ struct Options {
     uint32_t master_port = 29600, domain = 0, tokens = 8, topk = 6, hidden = 5120;
     uint32_t local_experts = 1;
     uint32_t shared = 0, aivs = 16, iterations = 2, timeout = 180;
-    uint32_t warmup = 0, clock_align = 1, lead_us = 200000, intra_urma = 0;
+    uint32_t warmup = 0, clock_align = 1, lead_us = 200000;
+    // Intra-node transport mode:
+    //   "auto" (default): FullMesh 7x1 URMA when nnodes >= 2 && aivs >= 32, else CLOS URMA
+    //   "mesh" / "2":     FullMesh 7x1 URMA (requires nnodes >= 2 && aivs >= 32)
+    //   "clos" / "1":     CLOS URMA over shared 32-QP domain
+    //   "mte"  / "0":     intra-node IPC MTE
+    std::string intra_urma = "auto";
     bool align_each = true;
     bool align_before(uint32_t iteration) const {
         return clock_align && iteration >= warmup && (align_each || iteration == warmup);
@@ -75,14 +81,23 @@ struct Options {
     std::string master_addr = "127.0.0.1", binary, qp_ports = "auto";
     uint32_t world() const { return nnodes * kLocalRanks; }
     uint32_t rank() const { return node_rank * kLocalRanks + local_rank; }
+    uint32_t effective_intra_urma() const {
+        if (intra_urma == "0" || intra_urma == "mte") return 0u;
+        if (intra_urma == "1" || intra_urma == "clos") return 1u;
+        if (intra_urma == "2" || intra_urma == "mesh") return 2u;
+        return (nnodes >= 2u && aivs >= p::kFusedDispatchCombinePoolSize) ? 2u : 1u;
+    }
+    bool uses_intra_urma() const { return effective_intra_urma() != 0u; }
+    bool uses_fullmesh() const { return effective_intra_urma() == 2u; }
+    uint32_t combine_flags() const { return uses_fullmesh() ? p::kFlagCombineFullmesh7x1 : 0u; }
     bool uses_mixed_ports() const {
-        return qp_ports == "auto" && world() >= 32u && c::groups(aivs).send >= 4u;
+        return qp_ports == "auto" && world() >= 32u && c::groups(aivs, combine_flags()).send >= 4u;
     }
     uint32_t two_port_workers() const {
-        return uses_mixed_ports() ? c::groups(aivs).send / 4u : 0u;
+        return uses_mixed_ports() ? c::groups(aivs, combine_flags()).send / 4u : 0u;
     }
     uint32_t six_port_workers() const {
-        return c::groups(aivs).send - two_port_workers();
+        return c::groups(aivs, combine_flags()).send - two_port_workers();
     }
     void validate() const {
         require(nnodes >= 1 && nnodes <= p::kMaxRanks / kLocalRanks, "nnodes must be 1..32");
@@ -95,12 +110,19 @@ struct Options {
         require(local_experts >= 1 && local_experts <= p::kMaxLocalExperts, "invalid local-experts");
         require(hidden && hidden % 1024 == 0, "hidden must be a positive multiple of 1024");
         require(tokens <= UINT32_MAX - 2u, "token count overflows Tmax");
-        require(aivs >= 1 && aivs <= p::kMaxAIVCores - 3u && c::groups(aivs).send &&
-                c::groups(aivs).reduce && c::groups(aivs).send < 32u, "invalid C AIV count");
+        require(intra_urma == "auto" || intra_urma == "0" || intra_urma == "mte" ||
+                intra_urma == "1" || intra_urma == "clos" ||
+                intra_urma == "2" || intra_urma == "mesh", "invalid intra-urma setting");
+        const uint32_t flags = combine_flags();
+        if (uses_fullmesh()) {
+            require(nnodes >= 2u && aivs >= p::kFusedDispatchCombinePoolSize,
+                    "intra-urma mesh requires nnodes >= 2 and aivs >= 32");
+        }
+        require(aivs >= 1 && aivs <= p::kMaxAIVCores - 3u && c::groups(aivs, flags).send &&
+                c::groups(aivs, flags).reduce && c::groups(aivs, flags).send < 32u, "invalid C AIV count");
         require(iterations && timeout && timeout <= UINT32_MAX / 1000u, "invalid iterations/timeout");
         require(warmup < iterations && clock_align <= 1 && lead_us >= 1000 && lead_us <= 9000000,
                 "invalid warmup or clock alignment settings");
-        require(intra_urma <= 1, "invalid intra-urma setting");
         require(qp_ports == "auto" || qp_ports == "six", "invalid qp-ports setting");
     }
 };
@@ -133,7 +155,7 @@ inline uint32_t number(const std::string& text) {
 inline Options parse(int argc, char** argv) {
     Options o;
     if (const char* env = std::getenv("COMBINE_INTRA_URMA")) {
-        if (env[0] != '\0') o.intra_urma = number(env);
+        if (env[0] != '\0') o.intra_urma = env;
     }
     if (const char* env = std::getenv("COMBINE_QP_PORTS")) {
         if (env[0] != '\0') o.qp_ports = env;
@@ -150,6 +172,7 @@ inline Options parse(int argc, char** argv) {
             require(value == "each" || value == "once", "invalid clock align mode");
             o.align_each = value == "each";
         }
+        else if (key == "--intra-urma") o.intra_urma = value;
         else if (key == "--qp-ports") o.qp_ports = value;
         else {
             const uint32_t n = number(value);
@@ -168,7 +191,6 @@ inline Options parse(int argc, char** argv) {
             else if (key == "--warmup") o.warmup = n;
             else if (key == "--clock-align") o.clock_align = n;
             else if (key == "--clock-align-lead-us") o.lead_us = n;
-            else if (key == "--intra-urma") o.intra_urma = n;
             else if (key == "--timeout") o.timeout = n;
             else throw std::runtime_error("unknown option: " + key);
         }
@@ -238,9 +260,11 @@ struct Snapshot {
         run.shape = {o.world(), o.rank(), o.world() * o.local_experts, o.shared, o.tokens, o.tokens + 2u, o.topk,
                      o.hidden, 2304, std::max(nblocks, 1u), 0};
         run.pool_map = p::make_pool_map(1, 1, 1, 1, o.aivs);
-        const auto plan = p::compute_workspace_layout(run.shape, c::private_sizes(run.shape, o.aivs));
+        run.flags = o.combine_flags();
+        const auto plan = p::compute_workspace_layout(run.shape, c::private_sizes(run.shape, o.aivs, run.flags));
         require(plan.ok && plan.total_bytes <= capacity, "snapshot exceeds registered workspace capacity");
-        require(c::ub_plan(run.shape, o.fp32, o.rms).ok && (o.aivs == 1 || c::send_ub_plan(o.hidden).ok),
+        require(c::ub_plan(run.shape, o.fp32, o.rms).ok &&
+                (o.aivs == 1 || c::send_ub_plan(o.hidden, o.world()).ok),
                 "snapshot exceeds UB capacity");
         run.regions = plan.regions; run.workspace_bytes = plan.total_bytes;
         run.output_is_fp32 = o.fp32; run.enable_rms_norm = o.rms; run.rms_eps = 1e-5f;
@@ -305,11 +329,16 @@ struct Snapshot {
     std::vector<float> reference(uint32_t token) const {
         std::vector<float> values(options.hidden);
         long double squares = 0;
+        const bool atomic_y = c::shared_atomic_y_eligible(run, options.aivs);
         for (uint32_t h = 0; h < options.hidden; ++h) {
             float value = 0;
             for (uint32_t k = 0; k < options.topk; ++k)
                 value += routed(run.epoch, options.rank(), expert(token, k), token, k, h);
-            if (options.shared) value += shared(run.epoch, options.rank(), options.shared, token, h);
+            if (options.shared) {
+                const float sh = shared(run.epoch, options.rank(), options.shared, token, h);
+                if (atomic_y) value = widen(bf16(widen(bf16(value)) + sh));
+                else value += sh;
+            }
             values[h] = options.fp32 ? value : widen(bf16(value));
             squares += static_cast<long double>(values[h]) * values[h];
         }
@@ -326,6 +355,7 @@ struct Snapshot {
         for (uint32_t i = 0; i < p::kNumPools; ++i)
             require(!*p::signal_ptr(base, r.abort_slots, i), "unexpected pool Abort");
         const bool sentinel_mode = c::sentinel_reduce_eligible(run, options.aivs);
+        const bool atomic_y = c::shared_atomic_y_eligible(run, options.aivs);
         for (uint32_t i = 0; i < options.world(); ++i) {
             require(!*p::signal_ptr(base, r.peer_abort, i), "unexpected PeerAbort");
             if (!sentinel_mode)
@@ -333,8 +363,8 @@ struct Snapshot {
         }
         for (uint32_t b = 0; b < run.shape.num_block_slots; ++b)
             require(*p::signal_ptr(base, r.block_free, b) == (b < nblocks ? 1u : 0u), "incorrect Free");
-        const auto groups = c::groups(options.aivs);
-        const auto progress = c::private_layout(run.shape.num_block_slots, options.aivs, options.world());
+        const auto groups = c::groups(options.aivs, run.flags);
+        const auto progress = c::private_layout(run.shape.num_block_slots, options.aivs, options.world(), run.flags);
         for (uint32_t i = 0; i < groups.send; ++i) {
             require(*p::signal_ptr(base, r.c_private_progress, progress.data_done + i) == run.epoch, "missing DataDone");
             require(*p::signal_ptr(base, r.c_private_progress, progress.notify_done + i) == run.epoch, "missing NotifyDone");
@@ -386,7 +416,7 @@ struct Snapshot {
         }
         for (uint64_t b = output_bytes(); b < output.size(); ++b)
             require(output[b] == 0xcc, "output guard overwritten");
-        if (options.shared) {
+        if (options.shared && !atomic_y) {
             const auto* data = reinterpret_cast<const uint16_t*>(
                 base + r.shared_out.offset + p::shared_out_bank_offset(run.shape, run.epoch));
             for (uint32_t t = 0; t < options.tokens; ++t) for (uint32_t h = 0; h < options.hidden; ++h)

@@ -1200,7 +1200,9 @@ struct Engine {
         }
         const uint32_t headroom = max_pending_after - sentinel_pending_count;
         const uint32_t free_slots = kSentinelPendingWindow - sentinel_pending_count;
-        const uint32_t cap = headroom < free_slots ? headroom : free_slots;
+        uint32_t cap = headroom < free_slots ? headroom : free_slots;
+        const uint32_t meta_cap = sentinel_meta_max_tokens(io.run.shape.num_topk);
+        if (cap > meta_cap) cap = meta_cap;
         if (req > cap) req = cap;
         if (!req) return true;
         const uint32_t begin = io.private_atomic_add(p.all_rank_ready, req);

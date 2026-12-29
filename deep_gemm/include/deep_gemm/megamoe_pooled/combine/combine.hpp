@@ -10,7 +10,6 @@
 #include <deep_gemm/megamoe_pooled/combine/reduce.hpp>
 
 namespace deep_gemm::megamoe_pooled::combine {
-template <typename Out, bool RMS>
 struct DeviceIO {
     const RunConfig& run;
     uint32_t id, workers;
@@ -31,7 +30,7 @@ struct DeviceIO {
     uint32_t deferred_mte_count = 0u;
     __ubuf__ CachedPeer* peers = nullptr;
     uint32_t first_row = 0, row_base_offset = kRowCacheOffset, meta_map_offset = 0, sentinel_meta_map_offset = 0;
-    Reducer<Out, RMS> reducer;
+    Reducer reducer;
     uint32_t configuration_error = 0;
 
     __aicore__ DeviceIO(const RunConfig& r, uint32_t worker, uint32_t size)
@@ -871,12 +870,11 @@ struct DeviceIO {
     }
 };
 
-template <typename Out, bool RMS>
 __aicore__ inline void run(const RunConfig& config, uint32_t id, uint32_t workers,
                            __gm__ CachedPeer* table = nullptr) {
-    DeviceIO<Out, RMS> io(config, id, workers);
+    DeviceIO io(config, id, workers);
     io.initialize(table);
-    Engine<DeviceIO<Out, RMS>> engine(io, id, workers);
+    Engine<DeviceIO> engine(io, id, workers);
     const uint64_t start = DeviceMemOps::now_cycle();
     uint64_t stop_at = 0;
     for (;;) {
@@ -896,37 +894,22 @@ __aicore__ inline void run(const RunConfig& config, uint32_t id, uint32_t worker
 // Reusable Reduce-only helper entry for cross-pool AIV borrowing in 5-pool
 // execution: idle Pool W/S/D AIVs join as dedicated Reduce workers
 // helper_local_id in [groups(total_combine_workers).send, total_combine_workers)
-// without touching Send QP channels. Delegates to the single noinline run<>
-// instantiation so full5_distributed.o avoids 3x duplicate Engine/DeviceIO
-// code bloat and stack frame pressure across all 96 cores.
-template <typename Out, bool RMS>
+// without touching Send QP channels.
 __aicore__ inline void run_reduce_helper(const RunConfig& config, uint32_t helper_local_id,
                                          uint32_t total_combine_workers) {
     const auto g = groups(total_combine_workers, config.flags);
     if (!g.send || !g.reduce || helper_local_id < g.send || helper_local_id >= total_combine_workers) return;
-    run<Out, RMS>(config, helper_local_id, total_combine_workers, nullptr);
+    run(config, helper_local_id, total_combine_workers, nullptr);
 }
 
 __aicore__ inline void launch(const RunConfig& run, uint32_t local_id, uint32_t pool_size,
                              __gm__ CachedPeer* table) {
-    if (run.output_is_fp32) {
-        if (run.enable_rms_norm) combine::run<float, true>(run, local_id, pool_size, table);
-        else combine::run<float, false>(run, local_id, pool_size, table);
-    } else {
-        if (run.enable_rms_norm) combine::run<bfloat16_t, true>(run, local_id, pool_size, table);
-        else combine::run<bfloat16_t, false>(run, local_id, pool_size, table);
-    }
+    combine::run(run, local_id, pool_size, table);
 }
 
 __aicore__ inline void launch_reduce_helper(const RunConfig& run, uint32_t helper_local_id,
                                             uint32_t total_combine_workers) {
-    if (run.output_is_fp32) {
-        if (run.enable_rms_norm) combine::run_reduce_helper<float, true>(run, helper_local_id, total_combine_workers);
-        else combine::run_reduce_helper<float, false>(run, helper_local_id, total_combine_workers);
-    } else {
-        if (run.enable_rms_norm) combine::run_reduce_helper<bfloat16_t, true>(run, helper_local_id, total_combine_workers);
-        else combine::run_reduce_helper<bfloat16_t, false>(run, helper_local_id, total_combine_workers);
-    }
+    combine::run_reduce_helper(run, helper_local_id, total_combine_workers);
 }
 }  // namespace deep_gemm::megamoe_pooled::combine
 

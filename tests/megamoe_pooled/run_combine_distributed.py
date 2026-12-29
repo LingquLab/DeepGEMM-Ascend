@@ -46,8 +46,8 @@ def parse_args(argv=None):
     parser.add_argument("--clock-align-mode", choices=("each", "once"), default="each",
                         help="gate each measured launch or only the first one")
     parser.add_argument("--clock-align-lead-us", type=int, default=200000)
-    parser.add_argument("--intra-urma", type=int, choices=(0, 1), default=None,
-                        help="route same-node peers over TileXR URMA instead of AIV MTE (defaults to COMBINE_INTRA_URMA or 0)")
+    parser.add_argument("--intra-urma", choices=("auto", "0", "mte", "1", "clos", "2", "mesh"), default=None,
+                        help="same-node transport: auto (default: FullMesh 7x1 URMA on nnodes>=2 & aivs>=32, else CLOS URMA), 2/mesh, 1/clos, or 0/mte (defaults to COMBINE_INTRA_URMA or auto)")
     parser.add_argument("--qp-ports", choices=("auto", "six"), default=None,
                         help="cross-node QP port split: auto (6+2 on world>=32) or six (all 6-port); defaults to COMBINE_QP_PORTS or auto")
     parser.add_argument("--timeout", type=int, default=180, help="positive integer seconds for this node's launch")
@@ -85,10 +85,20 @@ def parse_args(argv=None):
     if not 0 <= args.warmup < args.iterations or not 1000 <= args.clock_align_lead_us <= 9000000:
         parser.error("require 0 <= warmup < iterations and 1000 <= clock-align-lead-us <= 9000000")
     if args.intra_urma is None:
-        raw_intra = os.environ.get("COMBINE_INTRA_URMA", "0").strip() or "0"
-        if raw_intra not in ("0", "1"):
-            parser.error("COMBINE_INTRA_URMA must be 0 or 1")
-        args.intra_urma = int(raw_intra)
+        raw_intra = os.environ.get("COMBINE_INTRA_URMA", "auto").strip() or "auto"
+        if raw_intra not in ("auto", "0", "mte", "1", "clos", "2", "mesh"):
+            parser.error("COMBINE_INTRA_URMA must be auto, 0/mte, 1/clos, or 2/mesh")
+        args.intra_urma = raw_intra
+    if args.intra_urma in ("0", "mte"):
+        args.intra_urma = 0
+    elif args.intra_urma in ("1", "clos"):
+        args.intra_urma = 1
+    elif args.intra_urma in ("2", "mesh"):
+        if args.nnodes < 2 or args.aivs < 32:
+            parser.error("--intra-urma mesh requires --nnodes >= 2 and --aivs >= 32")
+        args.intra_urma = 2
+    else:
+        args.intra_urma = 2 if (args.nnodes >= 2 and args.aivs >= 32) else 1
     if args.qp_ports is None:
         raw_ports = os.environ.get("COMBINE_QP_PORTS", "auto").strip() or "auto"
         if raw_ports not in ("auto", "six"):

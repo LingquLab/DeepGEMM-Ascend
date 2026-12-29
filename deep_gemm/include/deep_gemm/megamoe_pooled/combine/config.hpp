@@ -49,18 +49,19 @@ static_assert(kPlanCacheOffset % alignof(TokenPlan) == 0u && kPlanCapacity >= 32
 
 // Stage 15Q/15U: UB-resident sentinel pending item reusing [kPlanCacheOffset, kScratchBytes)
 // (3,968 B available):
-// - [8320 .. 10368) = sentinel_cache[64] (64 x 32 B = 2,048 B)
-// - [10368 .. 12288) = sentinel_meta scratch (1,920 B -> holds up to 64 tokens
-//   of expect_mask + return_map without touching ub.input[0] at kScratchBytes,
+// - [8320 .. 11392) = sentinel_cache[64] (64 x 48 B = 3,072 B, supports TopK <= 10)
+// - [11392 .. 12288) = sentinel_meta scratch (896 B -> holds up to 32 tokens at TopK=6,
+//   24 tokens at TopK=8, 20 tokens at TopK=10 without touching ub.input[0] at kScratchBytes,
 //   eliminating io.finish_reduce() pipeline flushes on dynamic chunk refills!)
+inline constexpr uint32_t kSentinelMaxTopk = 10u;
 struct SentinelItem {
     uint32_t token;
-    uint32_t ids[6];
+    uint32_t ids[kSentinelMaxTopk];
     uint16_t count;
     uint8_t probed;
     uint8_t pad;
 };
-static_assert(sizeof(SentinelItem) == 32u);
+static_assert(sizeof(SentinelItem) == 48u);
 static_assert(kPlanCacheOffset % alignof(SentinelItem) == 0u);
 inline constexpr uint32_t kSentinelMetaOffset =
     kPlanCacheOffset + kSentinelPendingWindow * sizeof(SentinelItem);
@@ -73,7 +74,16 @@ inline constexpr uint32_t kSentinelDynFineThreshold = 128u;
 inline constexpr uint32_t kSentinelDynTailThreshold = 256u;
 inline constexpr uint32_t kSentinelDynTailRefillWatermark = 8u;
 static_assert(kSentinelMetaOffset % 32u == 0u);
-static_assert(kSentinelMetaBytes >= 1920u);
+static_assert(kSentinelMetaBytes >= 896u);
+__aicore__ inline uint32_t sentinel_meta_max_tokens(uint32_t num_topk) {
+    uint32_t n = kSentinelMetaBytes / (4u * (num_topk + 1u));
+    if (n > kSentinelDynMaxTailChunk) n = kSentinelDynMaxTailChunk;
+    while (n > 1u &&
+           (((n * 4u + 31u) & ~31u) + ((n * num_topk * 4u + 31u) & ~31u)) > kSentinelMetaBytes) {
+        --n;
+    }
+    return n ? n : 1u;
+}
 
 struct CachedPeer {
     uint64_t header[6];  // header[0..4]: TileXR WRITE SQE; header[5]: validated remote ctrl_base
@@ -99,8 +109,7 @@ __aicore__ inline bool is_fused_dc32(const RunConfig& run) {
     return is_fused_dc32(run.flags);
 }
 __aicore__ inline bool is_combine_fullmesh(uint32_t flags) {
-    return (flags & (kFlagFusedDispatchCombine32 | kFlagCombineFullmesh7x1)) ==
-           (kFlagFusedDispatchCombine32 | kFlagCombineFullmesh7x1);
+    return (flags & kFlagCombineFullmesh7x1) != 0u;
 }
 __aicore__ inline bool is_combine_fullmesh(const RunConfig& run) {
     return is_combine_fullmesh(run.flags);
@@ -120,7 +129,7 @@ __aicore__ inline uint32_t effective_pool_size(const RunConfig& run) {
 __aicore__ inline Groups groups(uint32_t n, uint32_t flags = 0u) {
     if (!n || n > kMaxAIVCores) return {};
     if (n == 1u) return {1u, 1u};
-    if (is_fused_dc32(flags) && n >= kFusedDispatchCombinePoolSize) {
+    if ((is_fused_dc32(flags) || is_combine_fullmesh(flags)) && n >= kFusedDispatchCombinePoolSize) {
         return kFusedCombineSendWorkers < n
             ? Groups{kFusedCombineSendWorkers, n - kFusedCombineSendWorkers}
             : Groups{};
@@ -476,7 +485,9 @@ __aicore__ inline UBPlan ub_plan(const ShapeConfig& s, bool fp32, bool rms,
     UBPlan p{};
     const uint64_t h = s.hidden, d = fp32 ? 4u : 2u;
     const uint64_t k = s.num_topk + (s.num_shared_experts != 0u);
-    const uint64_t fixed = 2u * h * d + (rms ? h * d + 256u : 0u);
+    // Reserve 2 x 256 B square-sum slots when RMSNorm is enabled so ping-pong
+    // sentinel launch/commit overlaps two tokens without overwriting square[0/1].
+    const uint64_t fixed = 2u * h * d + (rms ? h * d + 512u : 0u);
     const uint64_t available = UBSizeBytes - kScratchBytes;
     if (!k || fixed >= available) return p;
     // A BF16 vector is 128 channels on the repository's dav-3510 C API path.
@@ -494,7 +505,7 @@ __aicore__ inline UBPlan ub_plan(const ShapeConfig& s, bool fp32, bool rms,
     p.output[1] = p.output[0] + static_cast<uint32_t>(h * d);
     p.weight = p.output[1] + static_cast<uint32_t>(h * d);
     p.square = p.weight + static_cast<uint32_t>(rms ? h * d : 0u);
-    p.used = p.square + (rms ? 256u : 0u);
+    p.used = p.square + (rms ? 512u : 0u);
     p.ok = p.used <= UBSizeBytes;
     return p;
 }
@@ -502,13 +513,13 @@ __aicore__ inline UBPlan ub_plan(const ShapeConfig& s, bool fp32, bool rms,
 __aicore__ inline bool sentinel_reduce_eligible(const RunConfig& run, uint32_t workers) {
     return DEEP_GEMM_COMBINE_SENTINEL_REDUCE &&
         workers > 1u && run.shape.num_ranks > 1u &&
-        run.shape.num_topk <= 6u &&
-        !run.output_is_fp32 && !run.enable_rms_norm &&
-        ub_plan(run.shape, false, false).q == run.shape.hidden;
+        run.shape.num_topk <= kSentinelMaxTopk &&
+        ub_plan(run.shape, run.output_is_fp32 != 0u, run.enable_rms_norm != 0u).q == run.shape.hidden;
 }
 
 __aicore__ inline bool shared_atomic_y_eligible(const RunConfig& run, uint32_t workers) {
     return sentinel_reduce_eligible(run, workers) &&
+        !run.output_is_fp32 && !run.enable_rms_norm &&
         run.shape.num_shared_experts == 1u;
 }
 

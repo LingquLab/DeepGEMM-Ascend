@@ -143,9 +143,8 @@ namespace c = p::combine;
 static_assert(static_cast<uint32_t>(c::StopSite::finish) == stop_finish);
 
 #ifdef DEEP_GEMM_COMBINE_TRACE_LIGHT
-template <typename Out, bool RMS>
-struct Observer : c::DeviceIO<Out, RMS> {
-    using Base = c::DeviceIO<Out, RMS>;
+struct Observer : c::DeviceIO {
+    using Base = c::DeviceIO;
     __gm__ uint64_t* words;
     uint32_t send_rows = 0, reduce_tokens = 0;
     bool sending = false, reducing = false;
@@ -223,9 +222,8 @@ struct Observer : c::DeviceIO<Out, RMS> {
     }
 };
 #else
-template <typename Out, bool RMS>
-struct Observer : c::DeviceIO<Out, RMS> {
-    using Base = c::DeviceIO<Out, RMS>;
+struct Observer : c::DeviceIO {
+    using Base = c::DeviceIO;
     __gm__ uint64_t* trace_words;
     __gm__ ReadyStamp* ready_stamps;
     uint32_t senders, workers;
@@ -516,23 +514,22 @@ struct Observer : c::DeviceIO<Out, RMS> {
 };
 #endif
 
-template <typename Out, bool RMS>
 __aicore__ inline void run(const p::RunConfig& config, uint32_t id, uint32_t workers,
                            __gm__ Output* output, uint64_t entry_tick, __gm__ c::CachedPeer* table = nullptr) {
     // Follow the existing PipelineTimer's flat GM stores. Keep no local
     // over-aligned aggregate whose address crosses observer/engine calls.
 #ifdef DEEP_GEMM_COMBINE_TRACE_LIGHT
-    Observer<Out, RMS> io(config, id, workers, output);
+    Observer io(config, id, workers, output);
     io.initialize(table);
 #else
     const auto loaded = p::DeviceMemOps::now_cycle();
-    Observer<Out, RMS> io(config, id, workers, output);
+    Observer io(config, id, workers, output);
     io.diagnostics[config_loaded_tick] = loaded;
     io.diagnostics[io_built_tick] = p::DeviceMemOps::now_cycle();
     io.initialize(table);
     io.diagnostics[peers_done_tick] = p::DeviceMemOps::now_cycle();
 #endif
-    c::Engine<Observer<Out, RMS>> engine(io, id, workers);
+    c::Engine<Observer> engine(io, id, workers);
     io.mark(entry, entry_tick);
     io.mark(initialized, p::DeviceMemOps::now_cycle());
     const uint64_t start = p::DeviceMemOps::now_cycle();
@@ -552,13 +549,7 @@ __aicore__ inline void run(const p::RunConfig& config, uint32_t id, uint32_t wor
 
 __aicore__ inline void launch(const p::RunConfig& config, uint32_t id, uint32_t workers,
                               __gm__ Output* output, uint64_t start, __gm__ c::CachedPeer* table = nullptr) {
-    if (config.output_is_fp32) {
-        if (config.enable_rms_norm) run<float, true>(config, id, workers, output, start, table);
-        else run<float, false>(config, id, workers, output, start, table);
-    } else {
-        if (config.enable_rms_norm) run<bfloat16_t, true>(config, id, workers, output, start, table);
-        else run<bfloat16_t, false>(config, id, workers, output, start, table);
-    }
+    run(config, id, workers, output, start, table);
 }
 #endif
 }  // namespace pooled_combine_trace

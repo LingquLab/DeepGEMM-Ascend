@@ -202,6 +202,20 @@ class ProfileTests(unittest.TestCase):
         for opt, val in (("--nnodes", "4"), ("--tokens", "1024"), ("--topk", "6"),
                          ("--local-experts", "6"), ("--intra-urma", "1"), ("--qp-ports", "six")):
             self.assertEqual(argv32[argv32.index(opt) + 1], val)
+        # Default --intra-urma auto resolves to 1 (CLOS) on 16-AIV and 2 (FullMesh) on >=32-AIV multi-node.
+        clean_env = {k: v for k, v in os.environ.items() if k != "COMBINE_INTRA_URMA"}
+        auto16 = subprocess.run([sys.executable, profile.__file__, "run", "0", "192.0.2.1",
+                                 "--nnodes", "2", "--aivs", "16", "--mode", "plain", "--dry-run"],
+                                check=True, text=True, capture_output=True, env=clean_env)
+        self.assertEqual(json.loads(auto16.stdout)["plan"]["intra_urma"], 1)
+        auto32 = subprocess.run([sys.executable, profile.__file__, "run", "0", "192.0.2.1",
+                                 "--nnodes", "2", "--aivs", "32", "--mode", "plain", "--dry-run"],
+                                check=True, text=True, capture_output=True, env=clean_env)
+        self.assertEqual(json.loads(auto32.stdout)["plan"]["intra_urma"], 2)
+        mte32 = subprocess.run([sys.executable, profile.__file__, "run", "0", "192.0.2.1",
+                                "--nnodes", "2", "--aivs", "32", "--intra-urma", "mte", "--mode", "plain", "--dry-run"],
+                               check=True, text=True, capture_output=True, env=clean_env)
+        self.assertEqual(json.loads(mte32.stdout)["plan"]["intra_urma"], 0)
 
     def test_full_timeline_summary_and_port_split(self):
         with tempfile.TemporaryDirectory() as tmp:

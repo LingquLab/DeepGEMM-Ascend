@@ -341,9 +341,12 @@ __aicore__ inline void run_weights_worker(
             // Bit 17 (131072): Half-domain W<->L2<->AIC N-column affinity.
             // Half 0 W workers expand n in [0, split_n) into L2_0 (64 MiB), matching claim_dom0;
             // Half 1 W workers expand n in [split_n, n_blocks) into L2_1 (64 MiB), matching claim_dom1.
+            // Bit 19 (524288) flips ceil/floor on odd experts (5:4 / 4:5 for A_routed=9) in lockstep
+            // with Pool G so every (2k, 2k+1) expert pair is 50:50 balanced across L2_0 and L2_1.
             // Any smoothing cap (eff_workers) is split symmetrically across both halves so neither
             // half ever writes across the L2 boundary.
-            const uint32_t split_n = (n_blocks + 1u) / 2u;
+            const uint32_t split_n =
+                half_domain_split_n(n_blocks, expert, (plan.reserved & 524288u) != 0u);
             uint32_t eff_d0 = (eff_workers + 1u) / 2u;
             uint32_t eff_d1 = eff_workers - eff_d0;
             if (eff_d0 > dom0_workers) eff_d0 = dom0_workers;

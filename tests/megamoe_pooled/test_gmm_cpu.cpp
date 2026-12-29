@@ -1368,19 +1368,32 @@ struct FastNullExecutor {
 
 struct StrictDomAuditExecutor {
     uint32_t my_dom = 0u;
+    bool parity_alt = false;
+    bool routed_only = false;
+    bool allow_tail_steal = false;
     std::atomic<uint32_t>* violations = nullptr;
     std::atomic<uint32_t>* dom0_tiles = nullptr;
     std::atomic<uint32_t>* dom1_tiles = nullptr;
+    std::atomic<uint32_t>* stolen_tiles = nullptr;
     template <typename AbortFn>
     void execute(const RunConfig& cfg, const GmmTask& task, GmmDoneRecord& rec, AbortFn&&) {
+        const bool is_shared = (task.kind == static_cast<uint32_t>(BlockKind::kShared));
         const uint32_t num_tiles =
             (task.layer == 1u)
-                ? ((task.kind == static_cast<uint32_t>(BlockKind::kShared)) ? cfg.shape.a_shared()
-                                                                            : cfg.shape.a_routed())
+                ? (is_shared ? cfg.shape.a_shared() : cfg.shape.a_routed())
                 : cfg.shape.num_z_slices();
-        const uint32_t split_n = (num_tiles + 1u) / 2u;
-        if (my_dom == 0u && task.n_tile >= split_n) violations->fetch_add(1u, std::memory_order_relaxed);
-        if (my_dom == 1u && task.n_tile < split_n) violations->fetch_add(1u, std::memory_order_relaxed);
+        const uint32_t parity_key = is_shared ? task.b : task.expert;
+        const uint32_t split_n = half_domain_split_n(num_tiles, parity_key, parity_alt);
+        const bool cross_dom = (my_dom == 0u && task.n_tile >= split_n) ||
+                               (my_dom == 1u && task.n_tile < split_n);
+        if (cross_dom) {
+            if (stolen_tiles != nullptr) stolen_tiles->fetch_add(1u, std::memory_order_relaxed);
+            const bool tail_open =
+                allow_tail_steal &&
+                (HostAtomicMemOps::load32(&gmm_header_ptr(cfg)->tail_drain_flag.value) != 0u);
+            const bool allowed = (routed_only && is_shared) || tail_open;
+            if (!allowed) violations->fetch_add(1u, std::memory_order_relaxed);
+        }
         if (my_dom == 0u) dom0_tiles->fetch_add(1u, std::memory_order_relaxed);
         else dom1_tiles->fetch_add(1u, std::memory_order_relaxed);
         const uint32_t Amax = cfg.shape.a_max();
@@ -1979,108 +1992,143 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
         }
     }
 
-    // I) Bit 18 (262144) strict half-domain claiming (no cross-domain stealing) across 32 AICs + B=4 wraparound:
-    //    Half 0 AICs [0..15] ONLY execute n_tile < split_n; Half 1 AICs [16..31] ONLY execute n_tile >= split_n.
+    // I) Half-domain strict / parity-alternating split_n / routed-only strict / soft-tail steal:
+    //    4 sub-cases across 8 AICs (4 Half 0 + 4 Half 1), B=4 wraparound, odd A=3 & even O=4:
+    //      0: bit 18 (fixed 2:1 strict)
+    //      1: bit 18 | bit 19 (parity 2:1/1:2 strict -> exact 50:50 dom0_tiles == dom1_tiles!)
+    //      2: bit 20 | bit 19 (parity + Routed-only strict with Shared F=1 blocks allowed to steal)
+    //      3: bit 18 | bit 19 | bit 21 (parity + strict + soft-tail steal after tail_drain_flag=1)
     {
-        const uint32_t B_cur = 4u, total_b = 12u, ep = 55u;
-        SimEnv env;
-        env.init(1u, 2u, 0u, 256u, 256u, 1u, 2048u, 768u, B_cur, 8u, ep);
-        // Place 4 AICs in Half 0 (phys 0..3, lid 0..3) and 4 AICs in Half 1 (phys 16..19, lid 4..7)
-        for (uint32_t p = 0u; p < kMaxAICores; ++p) {
-            env.cfg.pool_map.aic_pool[p] = kNone;
-            env.cfg.pool_map.aic_local_id[p] = kNone;
-        }
-        env.cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)] = 8u;
-        for (uint32_t i = 0u; i < 4u; ++i) {
-            env.cfg.pool_map.aic_pool[i] = static_cast<uint32_t>(PoolId::kG);
-            env.cfg.pool_map.aic_local_id[i] = i;
-            env.cfg.pool_map.aic_pool[16u + i] = static_cast<uint32_t>(PoolId::kG);
-            env.cfg.pool_map.aic_local_id[16u + i] = 4u + i;
-        }
-        env.cfg.reserved = 262144u | 4096u;
-        for (uint32_t e = 0u; e < 2u; ++e) {
-            auto* ec = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, e);
-            ec->count = total_b / 2u;
-            ec->ready_epoch = ep;
-            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e), 1u);
-            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e), 1u);
-        }
-        std::atomic<uint32_t> violations{0u}, dom0_tiles{0u}, dom1_tiles{0u};
-        std::thread th_d([&]() {
-            for (uint32_t b = 0u; b < total_b; ++b) {
-                const uint32_t s = b % B_cur;
-                const uint32_t g = 1u + b / B_cur;
-                if (g > 1u) {
-                    while (HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.block_free, s)) < g - 1u) {
-                        std::this_thread::yield();
-                    }
-                }
-                auto* bs = block_slot_ptr(env.cfg.workspace_base, env.cfg.regions, s);
-                bs->desc = BlockDesc{ep, b, static_cast<uint32_t>(BlockKind::kRouted), b / (total_b / 2u), 0u, 16u};
-                HostAtomicMemOps::barrier_ddr();
-                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.plan_ready, s), g);
-                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.x_ready, s), g);
+        struct HalfDomCase {
+            uint32_t reserved;
+            uint32_t F;
+            bool parity_alt;
+            bool routed_only;
+            bool allow_tail;
+            bool expect_exact_50_50;
+        };
+        const HalfDomCase cases[4] = {
+            {262144u | 4096u, 0u, false, false, false, false},
+            {262144u | 524288u | 4096u, 0u, true, false, false, true},
+            {1048576u | 524288u | 4096u, 1u, true, true, false, false},
+            {262144u | 524288u | 2097152u | 4096u, 1u, true, false, true, false},
+        };
+        for (uint32_t ci = 0u; ci < 4u; ++ci) {
+            const auto& tc = cases[ci];
+            const uint32_t B_cur = 4u, n_sh = tc.F ? 4u : 0u, n_rt = 12u, total_b = n_sh + n_rt;
+            const uint32_t ep = 55u + ci;
+            SimEnv env;
+            env.init(1u, 2u, tc.F, 512u, 512u, 1u, 2048u, 768u, B_cur, 8u, ep);
+            for (uint32_t p = 0u; p < kMaxAICores; ++p) {
+                env.cfg.pool_map.aic_pool[p] = kNone;
+                env.cfg.pool_map.aic_local_id[p] = kNone;
             }
-            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.nblocks, 0u), total_b);
-            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.d_end, 0u), ep);
-        });
-        std::thread th_s([&]() {
-            const uint32_t Amax = env.cfg.shape.a_max();
-            const uint32_t num_a = env.cfg.shape.a_routed();
-            std::vector<uint32_t> seen(B_cur, 0u);
-            uint32_t done_b = 0u;
-            while (done_b < total_b) {
-                bool any = false;
-                for (uint32_t s = 0u; s < B_cur; ++s) {
-                    const uint32_t wg = seen[s] + 1u;
-                    if (HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.gu_ready, gu_ready_flat_idx(s, 0u, Amax))) == wg) {
-                        for (uint32_t a = 0u; a < num_a; ++a) {
-                            while (HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.gu_ready, gu_ready_flat_idx(s, a, Amax))) != wg) {
-                                std::this_thread::yield();
-                            }
-                            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.act_ready, act_ready_flat_idx(s, a, Amax)), wg);
+            env.cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)] = 8u;
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                env.cfg.pool_map.aic_pool[i] = static_cast<uint32_t>(PoolId::kG);
+                env.cfg.pool_map.aic_local_id[i] = i;
+                env.cfg.pool_map.aic_pool[16u + i] = static_cast<uint32_t>(PoolId::kG);
+                env.cfg.pool_map.aic_local_id[16u + i] = 4u + i;
+            }
+            env.cfg.reserved = tc.reserved;
+            for (uint32_t e = 0u; e < 2u; ++e) {
+                auto* ec = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, e);
+                ec->count = n_rt / 2u;
+                ec->ready_epoch = ep;
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e), 1u);
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e), 1u);
+            }
+            std::atomic<uint32_t> violations{0u}, dom0_tiles{0u}, dom1_tiles{0u}, stolen{0u};
+            std::thread th_d([&]() {
+                for (uint32_t b = 0u; b < total_b; ++b) {
+                    const uint32_t s = b % B_cur;
+                    const uint32_t g = 1u + b / B_cur;
+                    if (g > 1u) {
+                        while (HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.block_free, s)) < g - 1u) {
+                            std::this_thread::yield();
                         }
-                        seen[s] = wg;
-                        ++done_b;
-                        any = true;
                     }
-                }
-                if (!any) std::this_thread::yield();
-            }
-        });
-        std::thread th_c([&]() {
-            std::vector<uint32_t> freed(B_cur, 0u);
-            uint32_t done_f = 0u;
-            while (done_f < total_b) {
-                bool any = false;
-                for (uint32_t s = 0u; s < B_cur; ++s) {
-                    const uint32_t wg = freed[s] + 1u;
-                    if (HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_done, s)) == wg) {
-                        HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.block_free, s), wg);
-                        freed[s] = wg;
-                        ++done_f;
-                        any = true;
+                    auto* bs = block_slot_ptr(env.cfg.workspace_base, env.cfg.regions, s);
+                    if (b < n_sh) {
+                        bs->desc = BlockDesc{ep, b, static_cast<uint32_t>(BlockKind::kShared), kNone, b * 128u, 128u};
+                    } else {
+                        const uint32_t ri = b - n_sh;
+                        bs->desc = BlockDesc{ep, b, static_cast<uint32_t>(BlockKind::kRouted), ri / (n_rt / 2u), 0u, 16u};
                     }
+                    HostAtomicMemOps::barrier_ddr();
+                    HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.plan_ready, s), g);
+                    HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.x_ready, s), g);
                 }
-                if (!any) std::this_thread::yield();
-            }
-        });
-        std::thread th_disp([&]() { run_gmm_dispatcher_worker<HostAtomicMemOps>(env.cfg); });
-        std::vector<std::thread> workers;
-        for (uint32_t w = 0u; w < 8u; ++w) {
-            workers.emplace_back([&, w]() {
-                StrictDomAuditExecutor exec{w / 4u, &violations, &dom0_tiles, &dom1_tiles};
-                run_gmm_worker<HostAtomicMemOps>(env.cfg, w, exec, /*external_dispatcher=*/true);
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.nblocks, 0u), total_b);
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.d_end, 0u), ep);
             });
+            std::thread th_s([&]() {
+                const uint32_t Amax = env.cfg.shape.a_max();
+                const uint32_t num_a = env.cfg.shape.a_routed();
+                std::vector<uint32_t> seen(B_cur, 0u);
+                uint32_t done_b = 0u;
+                while (done_b < total_b) {
+                    bool any = false;
+                    for (uint32_t s = 0u; s < B_cur; ++s) {
+                        const uint32_t wg = seen[s] + 1u;
+                        if (HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.gu_ready, gu_ready_flat_idx(s, 0u, Amax))) == wg) {
+                            for (uint32_t a = 0u; a < num_a; ++a) {
+                                while (HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.gu_ready, gu_ready_flat_idx(s, a, Amax))) != wg) {
+                                    std::this_thread::yield();
+                                }
+                                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.act_ready, act_ready_flat_idx(s, a, Amax)), wg);
+                            }
+                            seen[s] = wg;
+                            ++done_b;
+                            any = true;
+                        }
+                    }
+                    if (!any) std::this_thread::yield();
+                }
+            });
+            std::thread th_c([&]() {
+                std::vector<uint32_t> freed(B_cur, 0u);
+                uint32_t done_f = 0u;
+                while (done_f < total_b) {
+                    bool any = false;
+                    for (uint32_t s = 0u; s < B_cur; ++s) {
+                        const uint32_t wg = freed[s] + 1u;
+                        if (HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_done, s)) == wg) {
+                            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.block_free, s), wg);
+                            freed[s] = wg;
+                            ++done_f;
+                            any = true;
+                        }
+                    }
+                    if (!any) std::this_thread::yield();
+                }
+            });
+            std::thread th_disp([&]() { run_gmm_dispatcher_worker<HostAtomicMemOps>(env.cfg); });
+            std::vector<std::thread> workers;
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                workers.emplace_back([&, w]() {
+                    StrictDomAuditExecutor exec{
+                        w / 4u, tc.parity_alt, tc.routed_only, tc.allow_tail,
+                        &violations, &dom0_tiles, &dom1_tiles, &stolen};
+                    run_gmm_worker<HostAtomicMemOps>(env.cfg, w, exec, /*external_dispatcher=*/true);
+                });
+            }
+            th_d.join(); th_disp.join(); th_s.join(); th_c.join();
+            for (auto& t : workers) t.join();
+            CHECK(violations.load() == 0u);
+            CHECK(dom0_tiles.load() > 0u && dom1_tiles.load() > 0u);
+            if (tc.expect_exact_50_50) {
+                // 6 blocks e=0 (2:1 GMM1, 2:2 GMM2) + 6 blocks e=1 (1:2 GMM1, 2:2 GMM2) -> exact 42 vs 42!
+                CHECK(dom0_tiles.load() == 42u);
+                CHECK(dom1_tiles.load() == 42u);
+                CHECK(stolen.load() == 0u);
+            }
+            CHECK(HostAtomicMemOps::load32(&gmm_header_ptr(env.cfg)->tail_drain_flag.value) == 1u);
+            CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u)) == ep);
         }
-        th_d.join(); th_disp.join(); th_s.join(); th_c.join();
-        for (auto& t : workers) t.join();
-        CHECK(violations.load() == 0u);
-        CHECK(dom0_tiles.load() > 0u && dom1_tiles.load() > 0u);
-        CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u)) == ep);
     }
 
-    std::printf("[PASS] test_gmm2_hysteresis_watermark_and_expert_order (HI=%u, expert-ASC, shared-P1, ext-AIV, B76-mask, smooth-G2, rt-over-sh, strict-half-dom)\n",
+    std::printf("[PASS] test_gmm2_hysteresis_watermark_and_expert_order (HI=%u, expert-ASC, shared-P1, ext-AIV, B76-mask, smooth-G2, rt-over-sh, parity-strict-softtail)\n",
                 kGmm2WatermarkHi);
     return 0;
 }

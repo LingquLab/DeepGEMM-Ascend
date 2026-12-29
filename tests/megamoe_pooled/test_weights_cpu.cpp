@@ -697,6 +697,7 @@ int test_abort_errors_and_timeout() {
 struct HalfDomainAuditExpander {
     CpuK32Expander inner{};
     bool my_is_dom1 = false;
+    bool parity_alt = false;
     std::atomic<uint32_t>* violations = nullptr;
     std::atomic<uint32_t>* dom0_cols = nullptr;
     std::atomic<uint32_t>* dom1_cols = nullptr;
@@ -708,7 +709,7 @@ struct HalfDomainAuditExpander {
     ) {
         if (range.count() == 0u) return true;
         const uint32_t total_n = plan.layer_n_blocks(layer_idx);
-        const uint32_t split_n = (total_n + 1u) / 2u;
+        const uint32_t split_n = half_domain_split_n(total_n, expert, parity_alt);
         const uint32_t n_begin = range.n_begin;
         const uint32_t n_end = (range.n_end > 0u && range.n_end <= total_n) ? range.n_end : total_n;
         for (uint32_t n = n_begin; n < n_end; ++n) {
@@ -724,10 +725,17 @@ struct HalfDomainAuditExpander {
 };
 
 int test_half_domain_n_affinity() {
-    // Test bit 17 (131072) half-domain W<->L2<->AIC N-column affinity with both full 16 W (8+8)
-    // and bit 14 (16384) full-range smoothing (4+4 for W1[0..2], 2+2 for rest) across odd N=3 & even N=4.
-    const uint32_t mode_list[2] = {131072u, 131072u | 16384u};
-    for (uint32_t mi = 0u; mi < 2u; ++mi) {
+    // Test bit 17 (131072) half-domain W<->L2<->AIC N-column affinity across:
+    //   - fixed split_n (2:1 on odd N=3) & bit 19 (524288) parity-alternating split_n (2:1 / 1:2 -> exact 50:50!)
+    //   - full 16 W (8+8) & bit 14 (16384) full-range smoothing (4+4 for W1[0..2], 2+2 for rest)
+    const uint32_t mode_list[4] = {
+        131072u,
+        131072u | 16384u,
+        131072u | 524288u,
+        131072u | 524288u | 16384u,
+    };
+    for (uint32_t mi = 0u; mi < 4u; ++mi) {
+        const bool parity_alt = (mode_list[mi] & 524288u) != 0u;
         WeightsTestEnv env{};
         env.init(4u, 6u, 2048u, 768u, 16u, 20u + mi, true);
         // Place W on balanced odd AIVs: 3,7..31 (Half 0, lid 0..7) and 35,39..63 (Half 1, lid 8..15)
@@ -757,6 +765,7 @@ int test_half_domain_n_affinity() {
                 load_weights_plan_gm(&env.cfg, plan);
                 HalfDomainAuditExpander exp{};
                 exp.my_is_dom1 = (lid >= 8u);
+                exp.parity_alt = parity_alt;
                 exp.violations = &violations;
                 exp.dom0_cols = &dom0_cols;
                 exp.dom1_cols = &dom1_cols;
@@ -767,6 +776,10 @@ int test_half_domain_n_affinity() {
 
         CHECK(violations.load() == 0u);
         CHECK(dom0_cols.load() > 0u && dom1_cols.load() > 0u);
+        if (parity_alt && (mode_list[mi] & 16384u) == 0u) {
+            // Exact 50:50 column balance across 6 experts on odd N=3 (W1: 9 vs 9) and even N=4 (W2: 12 vs 12)
+            CHECK(dom0_cols.load() == dom1_cols.load());
+        }
         CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u)) == 20u + mi);
         for (uint32_t e = 0u; e < 6u; ++e) {
             CHECK(CpuMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e)) == 1u);
@@ -776,7 +789,7 @@ int test_half_domain_n_affinity() {
         }
     }
 
-    std::printf("[PASS] test_half_domain_n_affinity (8+8 & smoothed 4+4/2+2, odd N=3 & even N=4, byte-exact)\n");
+    std::printf("[PASS] test_half_domain_n_affinity (fixed + parity 50:50, 8+8 & smoothed 4+4/2+2, odd N=3 & even N=4)\n");
     return 0;
 }
 

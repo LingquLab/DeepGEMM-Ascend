@@ -194,7 +194,7 @@ struct Full5Options {
     uint32_t clock_align_lead_us = 200000u;
     uint32_t cold_l2 = 0u;
     uint32_t profile = 0u;
-    uint32_t gmm_opt = 53729u;
+    uint32_t gmm_opt = 8638947u;
     uint32_t timeout = 300u;
     bool fp32 = false;
     bool rms = false;

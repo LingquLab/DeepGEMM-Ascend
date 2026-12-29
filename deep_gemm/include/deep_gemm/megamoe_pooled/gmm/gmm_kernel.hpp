@@ -398,28 +398,11 @@ public:
             (cfg.gmm_dynamic_l2_evict != 0u && is_last_reader)
                 ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
                 : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
-        // Left-matrix (X1/SF1, X2/SF2) L2 priority:
-        //   - default        : NORMAL_LAST_VICTIM
-        //   - bit 21 (2097152): NORMAL_FIRST_VICTIM (short-lived reuse, never evicts weights)
-        //   - bit 22 (4194304): NOTALLOC_KEEP (full L2 bypass, dedicates 64 MiB half-L2 to weights)
-        const asc_load_l2_cache_mode x_l2_hint =
-            ((cfg.reserved & 4194304u) != 0u)
-                ? asc_load_l2_cache_mode::NOTALLOC_KEEP
-                : (((cfg.reserved & 2097152u) != 0u)
-                       ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
-                       : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
-        // Output (GU / Z) L2 cache policy:
-        //   - bit 19 (524288) : GMM2 Z store -> NOTALLOC_CLEAN (read once by Combine Send)
-        //   - bit 20 (1048576): GMM1 GU store -> NOTALLOC_CLEAN (126 MiB, read once by SwiGLU)
-        asc_store_l2_cache_mode out_l2_hint =
+        const asc_load_l2_cache_mode x_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+        const asc_store_l2_cache_mode out_l2_hint =
             (cfg.gmm_dynamic_l2_evict != 0u && is_linear1)
                 ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM
                 : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
-        if (!is_linear1 && ((cfg.reserved & 524288u) != 0u)) {
-            out_l2_hint = asc_store_l2_cache_mode::NOTALLOC_CLEAN;
-        } else if (is_linear1 && ((cfg.reserved & 1048576u) != 0u)) {
-            out_l2_hint = asc_store_l2_cache_mode::NOTALLOC_CLEAN;
-        }
 
         constexpr l0a_ptr<float8_e4m3_t> l0a(kMadM, kMadK);
         constexpr l0c_ptr<float> l0c(kMadM, kMadN);

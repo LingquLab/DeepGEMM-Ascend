@@ -280,7 +280,7 @@ struct IO {
             c::ub_plan(run.shape, false, false).q == run.shape.hidden;
     }
     bool uses_shared_atomic_y() const {
-        return DEEP_GEMM_COMBINE_SHARED_ATOMIC_Y && enable_shared_atomic_y &&
+        return enable_shared_atomic_y &&
             uses_sentinel_reduce() && run.shape.num_shared_experts == 1u;
     }
     bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count, uint8_t& probed);
@@ -383,7 +383,7 @@ struct IO {
         REQUIRE(load(run.regions.route_ready) == run.epoch);
         if (uses_sentinel_reduce()) {
             REQUIRE(load(run.regions.g_end) == run.epoch ||
-                    (DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND && load(run.regions.w_end) == run.epoch));
+                    load(run.regions.w_end) == run.epoch);
         } else {
             for (uint32_t k = 0; k < run.shape.num_ranks; ++k)
                 REQUIRE(load(run.regions.c_return_ctrl, k) == run.epoch);
@@ -1055,8 +1055,7 @@ static void test_partition_and_capacity() {
     REQUIRE(c::full5_combine_total_workers(24u, 8u) == 32u);
     REQUIRE(c::full5_combine_total_workers(16u, 0u) == 16u);
     REQUIRE(c::full5_combine_total_workers(8u, 8u) == 8u);
-    REQUIRE(c::full5_combine_total_workers(0u, 16u, kFlagFusedDispatchCombine32) ==
-            (DEEP_GEMM_FUSED_COMBINE_BORROW_W ? 48u : 32u));
+    REQUIRE(c::full5_combine_total_workers(0u, 16u, kFlagFusedDispatchCombine32) == 48u);
     REQUIRE(c::groups(48u, kFlagFusedDispatchCombine32).send == kFusedCombineSendWorkers);
     REQUIRE(c::groups(48u, kFlagFusedDispatchCombine32).reduce == 48u - kFusedCombineSendWorkers);
     REQUIRE(c::reduce_workers(48u) == 47u && c::reduce_range(0u, 48u, 1024u).count() == 0u);
@@ -1921,7 +1920,7 @@ static void check_peer_channel_index(uint32_t ranks, uint32_t workers, uint32_t 
     const auto p = c::private_layout(run.shape.num_block_slots, workers, ranks);
     REQUIRE(p.peer_channel_stride == (ranks * sizeof(c::PeerChannelIndex) + 127u) / 128u * 128u);
     REQUIRE(p.peer_channel_stride % kRegionAlignBytes == 0);
-    REQUIRE(p.peer_channels >= p.tasks + uint64_t{run.shape.num_block_slots} * g.send * sizeof(c::SlotTask));
+    REQUIRE(p.peer_channels >= (p.output_y_zero_done + 1u) * kSignalStrideBytes);
     REQUIRE(p.bytes == p.peer_channels + g.send * p.peer_channel_stride);
     std::vector<CommChannelDesc> channels;
     for (uint32_t peer = 0; peer < ranks; ++peer) {
@@ -2747,56 +2746,21 @@ static void test_stage15b_sentinel_reduce() {
         REQUIRE(return_row_stride_bytes(384u) == 1024u);
         REQUIRE(return_row_stride_bytes(1024u) == 2048u);
         REQUIRE(return_row_stride_bytes(5120u) == 10240u);
-        // Verify Stage 15T uniform 1/31 flipped S/R split + Latin-square R rotation
-        // covers [0, s_total) on S and [s_total, T) on R exactly once across small
-        // and large BS (64, 128, 320, 1024) with zero head_start magic constants.
-        auto check_split = [](uint32_t flags, uint32_t send_n, uint32_t T,
-                              uint32_t exp_ded, uint32_t exp_collab) {
+        // Verify static sentinel_reduce_range covers [0, T) exactly once on
+        // standalone 32-AIV (R owns 100%, S owns 0) and small pools (g.reduce < 16).
+        auto check_static = [](uint32_t workers_n, uint32_t flags, uint32_t T) {
             std::vector<uint32_t> seen(T, 0u);
-            uint32_t ded_sum = 0u, collab_sum = 0u;
-            const uint32_t s_total = c::sentinel_collab_prefix(32u, T, true, flags);
-            REQUIRE(s_total == exp_collab);
-            const uint32_t g_red = 32u - send_n;
-            for (uint32_t w = 0u; w < 32u; ++w) {
-                if (w >= send_n) {
-                    const uint32_t slot = w - send_n;
-                    const uint32_t cnt = c::sentinel_rotated_count(s_total, T, slot, g_red);
-                    REQUIRE(cnt <= c::kSentinelPendingWindow);
-                    uint32_t actual = 0u;
-                    for (uint32_t ch = 0u; s_total + ch * g_red < T; ++ch) {
-                        const uint32_t t = c::sentinel_rotated_token(s_total, slot, g_red, ch);
-                        if (t < T) {
-                            REQUIRE(t >= exp_collab);
-                            ++seen[t];
-                            ++actual;
-                        }
-                    }
-                    REQUIRE(actual == cnt);
-                    ded_sum += cnt;
-                } else {
-                    const auto rr = c::sentinel_reduce_range(w, 32u, T, true, flags);
-                    for (uint32_t t = rr.begin; t < rr.end; t += rr.stride) {
-                        REQUIRE(t < exp_collab);
-                        ++seen[t];
-                    }
-                    REQUIRE(rr.count() <= c::kSentinelPendingWindow);
-                    if (w > 0u) collab_sum += rr.count();
-                    else REQUIRE(rr.count() == 0u);
-                }
+            const auto g = c::groups(workers_n, flags);
+            for (uint32_t w = 0u; w < workers_n; ++w) {
+                const auto rr = c::sentinel_reduce_range(w, workers_n, T, flags);
+                if (w == 0u || (g.reduce >= 16u && w < g.send)) REQUIRE(rr.count() == 0u);
+                for (uint32_t t = rr.begin; t < rr.end; t += rr.stride) ++seen[t];
             }
-            REQUIRE(ded_sum == exp_ded && collab_sum == exp_collab);
             for (uint32_t t = 0u; t < T; ++t) REQUIRE(seen[t] == 1u);
         };
-        check_split(0u, 8u, 1024u, 793u, 231u);
-        check_split(0u, 8u, 128u, 100u, 28u);
-        if constexpr (kFusedCombineSendWorkers == 16u) {
-            check_split(kFlagFusedDispatchCombine32, 16u, 1024u, 529u, 495u);
-            check_split(kFlagFusedDispatchCombine32, 16u, 128u, 67u, 61u);
-            check_split(kFlagFusedDispatchCombine32, 16u, 64u, 34u, 30u);
-        } else if constexpr (kFusedCombineSendWorkers == 8u) {
-            check_split(kFlagFusedDispatchCombine32, 8u, 1024u, 793u, 231u);
-            check_split(kFlagFusedDispatchCombine32, 8u, 128u, 100u, 28u);
-        }
+        check_static(32u, 0u, 1024u);
+        check_static(32u, kFlagFusedDispatchCombine32, 1024u);
+        check_static(16u, 0u, 128u);
         // End-to-end 5-pool (w_end == epoch) 32-AIV Stage 15U dynamic SIMT-probe +
         // zero-flush guided chunk stealing for BOTH shared=0 and shared=1 (T=512 > 24*16).
         for (uint32_t sh : {0u, 1u}) {

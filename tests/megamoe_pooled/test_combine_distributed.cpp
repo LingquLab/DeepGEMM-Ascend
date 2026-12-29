@@ -1,7 +1,6 @@
 // Copyright (c) 2026, DeepGEMM Ascend contributors.
 // Offline integration checks for distributed fixtures and their error oracle.
 #include "combine_distributed.hpp"
-#define DEEP_GEMM_COMBINE_D7 1
 #include "combine_trace.hpp"
 #include "combine_clock.hpp"
 #include <cstdio>
@@ -279,92 +278,6 @@ void test_trace_record() {
     t::require(!trace::valid(reducer, 2, 3, 8, false, true, 16), "impossible work duration accepted");
 }
 
-void test_d7() {
-    namespace trace = pooled_combine_trace;
-    trace::Output row{};
-    auto& d = row.timeline;
-    row.ticks[trace::entry] = 1;
-    d.config_loaded = 2;
-    d.io_built = 3;
-    d.peers_done = 4;
-    row.ticks[trace::initialized] = 5;
-    row.ticks[trace::first_send] = 6;
-    row.ticks[trace::data_done] = 20;
-    d.all_data_done = 21;
-    row.ticks[trace::notify_done] = 40;
-    d.ready_sent[0] = 22;
-    d.batches = 2;
-    d.batch[0] = {32, 0, 7, 8, 9, 10, 11, 12, 13, 1, 15, 32};
-    d.batch[1] = {1, 1ull << 8, 23, 23, 24, 25, 26, 27, 28, 0, 29, 1};
-    auto valid = [&] { return trace::valid_timeline(row, 16, 8, 32, false); };
-    t::require(valid(), "D7 data and Ready batches");
-    d.batch[0].retired = 31;
-    t::require(!valid(), "D7 incomplete CQE coverage");
-    d.batch[0].retired = 32;
-    d.batch[1].ready_mask = 1ull << 9;
-    t::require(!valid(), "D7 wrong Ready owner");
-    d.batch[1].ready_mask = 1ull << 8;
-    d.batch[0].db_begin = 9;
-    t::require(!valid(), "D7 doorbell before SQ copy");
-    d.batch[0].db_begin = 11;
-    d.batches = c::kTraceBatches + 1;
-    t::require(!valid(), "D7 overflow");
-
-    row.worker = 8;
-    d.batches = d.all_data_done = 0;
-    row.reduce_tokens = 32;
-    row.ticks[trace::first_reduce] = 25;
-    row.ticks[trace::reduce_done] = 60;
-    for (uint32_t i = 0; i < 16; ++i) d.observed[i] = 24;
-    d.reduce_emit = 29;
-    t::require(valid() && !trace::valid_timeline(row, 16, 8, 0, true), "D7 missing completion probe");
-    d.input_done = 28;
-    d.output_done = 31;
-    t::require(!valid() && trace::valid_timeline(row, 16, 8, 0, true), "D7 token probe");
-    d.observed[15] = 26;
-    t::require(!trace::valid_timeline(row, 16, 8, 0, true), "D7 prefetch before all Ready");
-
-    // EP32 BS1024 TopK6 with 6 local experts (192 global experts, 48 blocks)
-    t::Options ep32;
-    ep32.nnodes = 4; ep32.node_rank = 3; ep32.local_rank = 7;
-    ep32.tokens = 1024; ep32.topk = 6; ep32.hidden = 5120; ep32.local_experts = 6; ep32.aivs = 16;
-    t::Snapshot snap32(ep32, kCapacity);
-    t::require(snap32.run.shape.num_ranks == 32u && snap32.run.shape.num_experts == 192u &&
-               snap32.run.shape.local_experts() == 6u && snap32.routed_blocks == 48u &&
-               snap32.nblocks == 48u, "EP32 BS1024 6-expert geometry");
-    trace::Output row32{};
-    auto& d32 = row32.timeline;
-    row32.ticks[trace::entry] = 1; d32.config_loaded = 2; d32.io_built = 3; d32.peers_done = 4;
-    row32.ticks[trace::initialized] = 5; row32.ticks[trace::first_send] = 6;
-    row32.ticks[trace::data_done] = 200; d32.all_data_done = 201; row32.ticks[trace::notify_done] = 250;
-    d32.ready_sent[0] = 202;
-    d32.batches = 10;
-    for (uint32_t i = 0; i < 9; ++i) {
-        const uint64_t t0 = 10 + i * 10;
-        d32.batch[i] = {64, 0, t0, t0 + 1, t0 + 2, t0 + 3, t0 + 4, t0 + 5, t0 + 6, 0, t0 + 7, 64};
-    }
-    d32.batch[9] = {3, (1ull << 8) | (1ull << 16) | (1ull << 24), 210, 211, 212, 213, 214, 215, 216, 0, 217, 3};
-    t::require(trace::valid_timeline(row32, 32, 8, 576, false), "D7 EP32 10-batch sender (WQE64)");
-    // Stage 3B: with intra_urma=true, same-node non-self peers also use URMA Ready.
-    // On rank 0, worker 1 owns peers {1, 9, 17, 25} (all non-self -> all URMA Ready).
-    trace::Output row32_intra{};
-    row32_intra.rank = 0; row32_intra.worker = 1;
-    auto& di = row32_intra.timeline;
-    row32_intra.ticks[trace::entry] = 1; di.config_loaded = 2; di.io_built = 3; di.peers_done = 4;
-    row32_intra.ticks[trace::initialized] = 5; row32_intra.ticks[trace::first_send] = 6;
-    row32_intra.ticks[trace::data_done] = 300; di.all_data_done = 301; row32_intra.ticks[trace::notify_done] = 350;
-    di.batches = 13;
-    for (uint32_t i = 0; i < 11; ++i) {
-        const uint64_t t0 = 10 + i * 10;
-        di.batch[i] = {64, 0, t0, t0 + 1, t0 + 2, t0 + 3, t0 + 4, t0 + 5, t0 + 6, 0, t0 + 7, 64};
-    }
-    di.batch[11] = {40, 0, 120, 121, 122, 123, 124, 125, 126, 0, 127, 40};
-    di.batch[12] = {4, (1ull << 1) | (1ull << 9) | (1ull << 17) | (1ull << 25),
-                    310, 311, 312, 313, 314, 315, 316, 0, 317, 4};
-    t::require(trace::valid_timeline(row32_intra, 32, 8, 744, false, true), "D7 EP32 intra-URMA sender");
-    t::require(!trace::valid_timeline(row32_intra, 32, 8, 744, false, false), "D7 intra-URMA rejected when disabled");
-}
-
 void test_qp_ports() {
     const uint32_t default_send = c::groups(16u).send;
     const uint32_t default_two = default_send / 4u;
@@ -426,7 +339,6 @@ void test_qp_ports() {
 int main() {
     test_peer_table();
     test_qp_ports();
-    test_d7();
     test_routes(); test_oracle(); test_queue_identities(); test_trace_record(); test_clock();
     t::Options invalid; invalid.nnodes = 33; rejected([&] { invalid.validate(); });
     invalid = {}; invalid.aivs = 62; rejected([&] { invalid.validate(); });

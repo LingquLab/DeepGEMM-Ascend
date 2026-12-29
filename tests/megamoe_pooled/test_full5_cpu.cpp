@@ -1715,7 +1715,7 @@ static void test_full5_fused_dc32_end_to_end() {
 
     CHECK(comb::groups(32u, fused_flags).send == kFusedCombineSendWorkers);
     CHECK(comb::groups(32u, fused_flags).reduce == kFusedCombineReduceWorkers);
-    const uint32_t exp_fused_c = DEEP_GEMM_FUSED_COMBINE_BORROW_W ? (32u + nw) : 32u;
+    const uint32_t exp_fused_c = 32u + nw;
     CHECK(comb::full5_combine_total_workers(nc, nw, fused_flags) == exp_fused_c);
     CHECK(comb::groups(exp_fused_c, fused_flags).send == kFusedCombineSendWorkers);
     CHECK(comb::groups(exp_fused_c, fused_flags).reduce == exp_fused_c - kFusedCombineSendWorkers);
@@ -1823,10 +1823,10 @@ static void test_full5_fused_dc32_sentinel_multi_epoch() {
     const uint32_t fused_flags = kFlagFusedDispatchCombine32 | kFlagSwigluEmitEarlyShared;
     CHECK(comb::groups(32u, fused_flags).send == kFusedCombineSendWorkers);
     CHECK(comb::groups(32u, fused_flags).reduce == kFusedCombineReduceWorkers);
-    const auto collab_s1 = comb::sentinel_reduce_range(1u, 32u, 1024u, true, fused_flags);
-    const auto nocollab_s1 = comb::sentinel_reduce_range(1u, 32u, 1024u, false, fused_flags);
-    CHECK(collab_s1.count() > 0u && collab_s1.count() <= comb::kSentinelPendingWindow);
-    CHECK(nocollab_s1.count() == 0u);
+    const auto static_s1 = comb::sentinel_reduce_range(1u, 32u, 1024u, fused_flags);
+    const auto static_r0 = comb::sentinel_reduce_range(kFusedCombineSendWorkers, 32u, 1024u, fused_flags);
+    CHECK(static_s1.count() == 0u);
+    CHECK(static_r0.count() > 0u);
 
     std::vector<std::unique_ptr<Full5Rank>> ranks;
     std::mt19937 rng(20261225u);
@@ -1875,8 +1875,8 @@ static void test_full5_fused_dc32_sentinel_multi_epoch() {
         }
         verify_cluster_output_y(ranks);
     }
-    std::printf("[PASS] test_full5_fused_dc32_sentinel_multi_epoch (R=2, F=1, T=64, D32->C%u+%u, PRE_GEND=%d, ep 1->2->3)\n",
-                kFusedCombineSendWorkers, kFusedCombineReduceWorkers, DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND);
+    std::printf("[PASS] test_full5_fused_dc32_sentinel_multi_epoch (R=2, F=1, T=64, D32->C%u+%u, ep 1->2->3)\n",
+                kFusedCombineSendWorkers, kFusedCombineReduceWorkers);
 }
 
 }  // namespace

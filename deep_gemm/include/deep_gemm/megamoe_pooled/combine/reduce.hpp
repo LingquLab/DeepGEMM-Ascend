@@ -42,9 +42,6 @@ struct Reducer {
     const RunConfig& run;
     UBPlan ub;
     uint32_t task_index = 0, slice_index = 0, sentinel_out_index = 0;
-#ifdef DEEP_GEMM_COMBINE_D7
-    __gm__ Timeline* timeline = nullptr;
-#endif
     bool prefetched[2]{}, input_used[2]{}, output_used[2]{}, sentinel_v_pending[2]{}, weight_loaded = false;
     bool shared_atomic_y = false, atomic_bf16_active = false;
 
@@ -154,10 +151,6 @@ struct Reducer {
             else load_input(stage, t, ids, count, 0, run.shape.hidden);
             deep_gemm::wait<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{stage});
             auto* input = reinterpret_cast<__ubuf__ bfloat16_t*>(static_cast<uintptr_t>(ub.input[stage]));
-#ifdef DEEP_GEMM_COMBINE_D7
-            if (timeline && !task_index)
-                DeviceMemOps::store64(&timeline->reduce_emit, DeviceMemOps::now_cycle());
-#endif
             if (run.shape.num_shared_experts && !shared_atomic_y) {
                 mega_moe::vf_combine_reduce_sentinel_512b_tail<true>(
                     input, output, count, run.shape.hidden, status_buf, out);
@@ -334,10 +327,6 @@ struct Reducer {
             }
             deep_gemm::wait<PIPE_MTE2, PIPE_V>(PipeEvent<PIPE_MTE2, PIPE_V>{stage});
             auto* input = reinterpret_cast<__ubuf__ bfloat16_t*>(static_cast<uintptr_t>(ub.input[stage]));
-#ifdef DEEP_GEMM_COMBINE_D7
-            if (timeline && !task_index && !base)
-                DeviceMemOps::store64(&timeline->reduce_emit, DeviceMemOps::now_cycle());
-#endif
             mega_moe::vf_combine_reduce<RMS>(input, output + base,
                 count + (run.shape.num_shared_experts != 0u), q, square, base == 0u);
             deep_gemm::notify<PIPE_V, PIPE_MTE2>(PipeEvent<PIPE_V, PIPE_MTE2>{stage});

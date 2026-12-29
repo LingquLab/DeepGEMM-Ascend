@@ -353,9 +353,7 @@ std::vector<p::CommChannelDesc> make_channels(Runtime& runtime, const t::Snapsho
 }
 
 #ifdef DEEP_GEMM_COMBINE_TRACE
-#ifdef DEEP_GEMM_COMBINE_D7
-void print_trace(const pooled_combine_trace::Output& record, const char* prefix, uint32_t world) {
-#elif defined(DEEP_GEMM_COMBINE_TRACE_LIGHT)
+#ifdef DEEP_GEMM_COMBINE_TRACE_LIGHT
 void print_trace(const pooled_combine_trace::Output& record, const char* prefix) {
 #else
 void print_trace(const pooled_combine_trace::Output& record, const char* prefix,
@@ -366,47 +364,7 @@ void print_trace(const pooled_combine_trace::Output& record, const char* prefix,
                 prefix, record.rank, record.epoch, record.worker, record.send_rows, record.reduce_tokens);
     for (uint32_t i = 0; i < pooled_combine_trace::point_count; ++i)
         std::printf("%s%llu", i ? "," : "", static_cast<unsigned long long>(record.ticks[i]));
-#ifdef DEEP_GEMM_COMBINE_D7
-    const auto& d = record.timeline;
-    auto field = [](const char* name, uint64_t value) {
-        std::printf(",\"%s\":%llu", name, static_cast<unsigned long long>(value));
-    };
-    std::printf("]");
-    field("config_loaded", d.config_loaded);
-    field("io_built", d.io_built);
-    field("peers_done", d.peers_done);
-    field("all_data_done", d.all_data_done);
-    field("input_done", d.input_done);
-    field("reduce_emit", d.reduce_emit);
-    field("output_done", d.output_done);
-    auto peers = [world](const char* name, const uint64_t* ticks) {
-        std::printf(",\"%s\":[", name);
-        for (uint32_t i = 0; i < world && i < c::kTracePeers; ++i)
-            std::printf("%s%llu", i ? "," : "", static_cast<unsigned long long>(ticks[i]));
-        std::printf("]");
-    };
-    peers("ready_sent", d.ready_sent);
-    peers("observed", d.observed);
-    field("batch_count", d.batches);
-    std::printf(",\"batches\":[");
-    for (uint32_t i = 0; i < d.batches && i < c::kTraceBatches; ++i) {
-        const auto& b = d.batch[i];
-        std::printf("%s{\"index\":%u", i ? "," : "", i);
-        field("rows", b.rows);
-        field("ready_mask", b.ready_mask);
-        field("first_built", b.first_built);
-        field("last_built", b.last_built);
-        field("copy_begin", b.copy_begin);
-        field("copy_done", b.copy_done);
-        field("db_begin", b.db_begin);
-        field("db_end", b.db_end);
-        field("first_poll", b.first_poll);
-        field("misses", b.misses);
-        field("cqe", b.cqe);
-        field("retired", b.retired);
-        std::printf("}");
-    }
-#elif !defined(DEEP_GEMM_COMBINE_TRACE_LIGHT)
+#ifndef DEEP_GEMM_COMBINE_TRACE_LIGHT
     std::printf("],\"work\":[");
     for (uint32_t i = 0; i < pooled_combine_trace::work_count; ++i)
         std::printf("%s%llu", i ? "," : "", static_cast<unsigned long long>(record.work[i]));
@@ -446,23 +404,13 @@ void execute(Runtime& runtime, const t::Options& options) {
     // Reject mismatched shapes/options before interpreting any remote region.
     const auto groups = c::groups(options.aivs);
     const auto slice = c::ub_plan(snapshot.run.shape, options.fp32, options.rms).q;
-#ifdef DEEP_GEMM_COMBINE_D7_TOKEN
-    constexpr uint64_t token_probe = 1;
-#else
-    constexpr uint64_t token_probe = 0;
-#endif
-    const std::array<uint64_t, 26> contract{options.nnodes, options.tokens, options.topk, options.hidden,
+    const std::array<uint64_t, 25> contract{options.nnodes, options.tokens, options.topk, options.hidden,
         options.local_experts, options.shared, options.aivs, options.iterations, options.fp32, options.rms,
         snapshot.run.workspace_bytes, kPayloadOffset, p::kProtocolVersion, options.clock_align,
         options.warmup, options.lead_us, Runtime::trace_bytes, options.align_each, c::kWqeBatch,
-        groups.send, slice, token_probe, Runtime::table_version, options.intra_urma,
+        groups.send, slice, Runtime::table_version, options.intra_urma,
         static_cast<uint64_t>(options.uses_mixed_ports()), runtime.six_port_qps};
     for (const auto& peer : runtime.gather(contract)) t::require(peer == contract, "rank test configuration mismatch");
-#ifdef DEEP_GEMM_COMBINE_D7
-    t::require(options.world() <= c::kTracePeers && options.aivs >= 2u && options.tokens > 0u &&
-               options.topk == 6u && options.hidden == 5120u && !options.shared && !options.fp32 &&
-               !options.rms && slice == options.hidden, "D7 requires a multi-AIV full-width TopK6 H5120 BF16 profile");
-#endif
     std::printf("COMBINE_BUILD rank=%u wqe=%u send=%u reduce=%u slice=%u intra_urma=%u "
                 "qp_ports=%s six_workers=%u two_workers=%u six_qps=%u two_qps=%u trace_bytes=%zu\n",
                 options.rank(), c::kWqeBatch, groups.send, groups.reduce, slice, options.intra_urma,
@@ -566,10 +514,7 @@ void execute(Runtime& runtime, const t::Options& options) {
             const auto& record = traces[worker];
             const bool sender = worker < group.send;
             const bool reducer = c::reduce_slot(worker, options.aivs) != p::kNone;
-#ifdef DEEP_GEMM_COMBINE_D7
-            if (!pooled_combine_trace::valid_stages(record, epoch, options.rank(), worker, sender, reducer)) {
-                print_trace(record, "COMBINE_TRACE_LIGHT_INVALID", options.world());
-#elif defined(DEEP_GEMM_COMBINE_TRACE_LIGHT)
+#ifdef DEEP_GEMM_COMBINE_TRACE_LIGHT
             if (!pooled_combine_trace::valid_stages(record, epoch, options.rank(), worker, sender, reducer)) {
                 print_trace(record, "COMBINE_TRACE_LIGHT_INVALID");
 #else
@@ -580,21 +525,11 @@ void execute(Runtime& runtime, const t::Options& options) {
                 std::fflush(stdout);
                 t::require(false, "invalid trace identity or event order");
             }
-#ifdef DEEP_GEMM_COMBINE_D7
-            uint32_t expected_wqes = 0;
-#endif
             uint32_t send_rows = 0;
             if (sender) for (uint32_t block = 0; block < snapshot.nblocks; ++block) {
                 const auto* desc = p::block_desc_ptr(snapshot.host_base() + snapshot.run.regions.block_desc.offset, block);
                 const auto segment = c::partition(desc->valid, desc->b, worker, group.send);
                 send_rows += segment.end - segment.begin;
-#ifdef DEEP_GEMM_COMBINE_D7
-                for (uint32_t row = segment.begin; row < segment.end; ++row) {
-                    const auto* r = p::row_desc_ptr(snapshot.host_base(), snapshot.run.regions, block, row);
-                    expected_wqes += options.intra_urma ? (r->src_rank != options.rank())
-                                                        : (r->src_rank / t::kLocalRanks != options.node_rank);
-                }
-#endif
             }
             const uint32_t reduce_tokens =
                 (c::sentinel_reduce_eligible(snapshot.run, options.aivs)
@@ -602,15 +537,7 @@ void execute(Runtime& runtime, const t::Options& options) {
                      : c::reduce_range(worker, options.aivs, options.tokens)).count();
             t::require(record.send_rows == send_rows && record.reduce_tokens == reduce_tokens,
                        "trace row/token count mismatch");
-#ifdef DEEP_GEMM_COMBINE_D7
-            if (!pooled_combine_trace::valid_timeline(record, options.world(), group.send, expected_wqes,
-                                                      token_probe, options.intra_urma != 0u)) {
-                print_trace(record, "COMBINE_D7_INVALID", options.world());
-                std::fflush(stdout);
-                t::require(false, "invalid D7 batch, Ready or token timeline");
-            }
-            print_trace(record, "COMBINE_D7", options.world());
-#elif defined(DEEP_GEMM_COMBINE_TRACE_LIGHT)
+#ifdef DEEP_GEMM_COMBINE_TRACE_LIGHT
             print_trace(record, "COMBINE_TRACE_LIGHT");
 #else
             if (sender) {

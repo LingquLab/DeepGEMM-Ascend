@@ -7,43 +7,12 @@
 
 namespace deep_gemm::megamoe_pooled::combine {
 
-#ifndef DEEP_GEMM_COMBINE_SEND_WORKERS
-#define DEEP_GEMM_COMBINE_SEND_WORKERS 0
-#endif
-#ifndef DEEP_GEMM_COMBINE_SLICE_CHANNELS
-#define DEEP_GEMM_COMBINE_SLICE_CHANNELS 0
-#endif
 #ifndef DEEP_GEMM_COMBINE_SENTINEL_REDUCE
-#if defined(DEEP_GEMM_COMBINE_TRACE) && !defined(DEEP_GEMM_COMBINE_TRACE_LIGHT) && !defined(DEEP_GEMM_COMBINE_D7)
+#if defined(DEEP_GEMM_COMBINE_TRACE) && !defined(DEEP_GEMM_COMBINE_TRACE_LIGHT)
 #define DEEP_GEMM_COMBINE_SENTINEL_REDUCE 0
 #else
 #define DEEP_GEMM_COMBINE_SENTINEL_REDUCE 1
 #endif
-#endif
-// Stage 15J/15K/15O compile toggle for 5-pool sentinel Reduce start time:
-//   1 (15J-B/15O, default): pre-clear inactive_bank at W_end and immediately begin
-//                           streaming sentinel C_Reduce before G_end (overlapping with
-//                           GMM2) on dedicated reducers, while S1..S(send-1) join after
-//                           C_data_done on a static one-shot tail slice (31R tail, zero
-//                           atomics, zero mid-stream finish_reduce flushes).
-//   0 (15J-A):              pre-clear inactive_bank and load TokenPlans at W_end (~440 us),
-//                           then wait quietly for G_end before starting C_Reduce (zero GMM
-//                           overlap) and let S1..S(send-1) collaborate on tail tokens.
-#ifndef DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND
-#define DEEP_GEMM_COMBINE_SENTINEL_PRE_GEND 1
-#endif
-#ifndef DEEP_GEMM_FUSED_COMBINE_BORROW_W
-#define DEEP_GEMM_FUSED_COMBINE_BORROW_W 1
-#endif
-// Stage 18 (Dual-Path MTE3 BF16 Atomic-Add to output_y, F == 1 only):
-//   - Native R cores zero output_y at W_end (skipping shared_out inactive-bank clear)
-//     and publish output_y_zero_done.
-//   - Send workers MTE3 atomic-add kind==1 shared rows directly into output_y.
-//   - All 16 native Reduce workers ignore shared_out (identical to --shared 0) and
-//     stream 6-routed BF16 atomic-add directly into output_y (commutative a+b == b+a
-//     -> 100% deterministic for F == 1, eliminates shared_out traffic).
-#ifndef DEEP_GEMM_COMBINE_SHARED_ATOMIC_Y
-#define DEEP_GEMM_COMBINE_SHARED_ATOMIC_Y 1
 #endif
 // Sentinel SIMT probe L2 cache hint toggle:
 //   1 (default): __ldg<L2_CACHE_HINT_NOTALLOC_KEEP, L1CacheType::NON_CACHEABLE>
@@ -156,23 +125,21 @@ __aicore__ inline Groups groups(uint32_t n, uint32_t flags = 0u) {
             ? Groups{kFusedCombineSendWorkers, n - kFusedCombineSendWorkers}
             : Groups{};
     }
-    const uint32_t s = DEEP_GEMM_COMBINE_SEND_WORKERS != 0 ?
-        DEEP_GEMM_COMBINE_SEND_WORKERS : (n > 16u ? 8u : n / 2u);
+    const uint32_t s = n > 16u ? 8u : n / 2u;
     return s > 0u && s < n ? Groups{s, n - s} : Groups{};
 }
 
 // Dynamic cross-pool Combine Reduce helper sizing for 5-pool execution:
 // - In fused 32-core Dispatch+Combine mode (kFlagFusedDispatchCombine32), the last
-//   32 AIV cores transition from Dispatch into Combine (16 Send + 16 native Reduce).
-//   When DEEP_GEMM_FUSED_COMBINE_BORROW_W == 1 (Stage 16A), idle Pool W AIVs join
-//   AFTER G_end (zero GMM interference) as additional Reduce helpers [32, 32 + nw)
-//   for 47R tail harvesting (15 S + 16 native R + 16 W).
+//   32 AIV cores transition from Dispatch into Combine (16 Send + 16 native Reduce),
+//   and idle Pool W AIVs join AFTER G_end (zero GMM interference) as additional
+//   Reduce helpers [32, 32 + nw) for 47R tail harvesting (15 S + 16 native R + 16 W).
 // - In legacy 16D+16C mode, idle Pool W AIVs join after W_end (sentinel) or
 //   S_end (non-sentinel) as dedicated Reduce helpers [nc, nc + nw).
 __aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw, uint32_t flags = 0u) {
     if (is_fused_dc32(flags)) {
         const uint32_t base = kFusedDispatchCombinePoolSize;
-        if (DEEP_GEMM_FUSED_COMBINE_BORROW_W && nw >= 1u && base + nw <= kMaxAIVCores) {
+        if (nw >= 1u && base + nw <= kMaxAIVCores) {
             return base + nw;
         }
         return base;
@@ -187,7 +154,7 @@ __aicore__ inline uint32_t full5_combine_total_workers(const RunConfig& run) {
     if (is_fused_dc32(run)) {
         const uint32_t base = effective_pool_size(run);
         const uint32_t nw = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)];
-        if (DEEP_GEMM_FUSED_COMBINE_BORROW_W && nw >= 1u && base + nw <= kMaxAIVCores) {
+        if (nw >= 1u && base + nw <= kMaxAIVCores) {
             return base + nw;
         }
         return base;
@@ -259,47 +226,12 @@ __aicore__ inline ReduceRange reduce_range(uint32_t id, uint32_t n, uint32_t num
     return {begin, begin + q + (c_id < r ? 1u : 0u), 1u};
 }
 
-// Stage 15R: Latin-square rotated token assignment for 5-pool R cores over
-// [s_total, num_tokens) so g.reduce=16 never resonates with (rank % 16)
-// balanced routing (eliminates slow-rank concentration on 1-2 R cores).
-__aicore__ inline uint32_t sentinel_rotated_token(uint32_t s_total, uint32_t slot,
-                                                  uint32_t g_reduce, uint32_t chunk) {
-    uint32_t off = slot + (chunk % g_reduce);
-    if (off >= g_reduce) off -= g_reduce;
-    return s_total + chunk * g_reduce + off;
-}
-__aicore__ inline uint32_t sentinel_rotated_count(uint32_t s_total, uint32_t num_tokens,
-                                                  uint32_t slot, uint32_t g_reduce) {
-    if (s_total >= num_tokens || !g_reduce) return 0u;
-    const uint32_t rem = num_tokens - s_total;
-    const uint32_t full = rem / g_reduce;
-    const uint32_t tail = rem % g_reduce;
-    uint32_t off = slot + (full % g_reduce);
-    if (off >= g_reduce) off -= g_reduce;
-    return full + (off < tail ? 1u : 0u);
-}
-
-// Stage 15C/15H/15O/15P/15R/15T sentinel token assignment:
-// - When dedicated reducers >= 16:
-//   - Standalone (collab_5pool == false): give 100% of tokens to R0..R(g.reduce-1)
-//     so late-entering S1..S(g.send-1) never straggle the critical path (bit-identical
-//     to locked golden Stage 15E).
-//   - 5-pool (collab_5pool == true, Stage 15T): uniform 1/(g.reduce + g.send - 1)
-//     split across all Reduce workers (zero head_start magic constants, general
-//     across any BS / F=0,1,2 / EP): S1..S(g.send-1) take earliest-arriving
-//     contiguous prefix [0, s_total) and R0..R(g.reduce-1) take Latin-square
-//     rotated suffix [s_total, num_tokens).
-__aicore__ inline uint32_t sentinel_collab_prefix(uint32_t n, uint32_t num_tokens,
-                                                  bool collab_5pool, uint32_t flags = 0u) {
-    if (!collab_5pool || !num_tokens || n <= 1u) return 0u;
-    const auto g = groups(n, flags);
-    if (!g.send || g.reduce < 16u || g.send <= 1u) return 0u;
-    const uint32_t collab = g.send - 1u;
-    // Pure 32-bit math to avoid CCE __multi3 64-bit udiv lowering.
-    return (num_tokens * collab) / (g.reduce + collab);
-}
+// Static sentinel token assignment (used when dynamic 5-pool chunk stealing is
+// not active: standalone Combine or small pools with g.reduce < 16):
+// - When g.reduce >= 16 (standalone 32-AIV): R0..R(g.reduce-1) own 100% of
+//   tokens (strided) so late-entering S1..S(g.send-1) never straggle.
+// - When g.reduce < 16: all non-S0 Reduce workers share tokens strided.
 __aicore__ inline ReduceRange sentinel_reduce_range(uint32_t id, uint32_t n, uint32_t num_tokens,
-                                                    bool collab_5pool = false,
                                                     uint32_t flags = 0u) {
     if (!num_tokens) return {0u, 0u, 1u};
     if (n <= 1u) return {0u, num_tokens, 1u};
@@ -307,19 +239,12 @@ __aicore__ inline ReduceRange sentinel_reduce_range(uint32_t id, uint32_t n, uin
     const auto g = groups(n, flags);
     if (!g.send || !g.reduce) return {num_tokens, num_tokens, 1u};
     if (g.reduce >= 16u) {
-        const uint32_t s_total = sentinel_collab_prefix(n, num_tokens, collab_5pool, flags);
-        const uint32_t collab = g.send - 1u;
         if (id >= g.send) {
             const uint32_t slot = id - g.send;
-            const uint32_t begin = s_total + slot;
-            return begin < num_tokens ? ReduceRange{begin, num_tokens, g.reduce}
-                                      : ReduceRange{num_tokens, num_tokens, 1u};
+            return slot < num_tokens ? ReduceRange{slot, num_tokens, g.reduce}
+                                     : ReduceRange{num_tokens, num_tokens, 1u};
         }
-        if (s_total == 0u) return {num_tokens, num_tokens, 1u};
-        const uint32_t c_id = id - 1u;
-        const uint32_t q = s_total / collab, r = s_total % collab;
-        const uint32_t begin = c_id * q + (c_id < r ? c_id : r);
-        return {begin, begin + q + (c_id < r ? 1u : 0u), 1u};
+        return {num_tokens, num_tokens, 1u};
     }
     const uint32_t slot = reduce_slot(id, n, flags);
     const uint32_t total = reduce_workers(n);
@@ -374,13 +299,6 @@ __aicore__ inline Segment partition_block(uint32_t valid, uint32_t b, uint32_t k
     return partition(valid, b, id, n);
 }
 
-// Reserved for compatibility with workspace images prepared before S1.
-// Send progress now lives entirely in the worker's Engine.
-struct SlotTask {
-    uint32_t generation, next, end, reserved;
-    uint64_t completion;
-};
-
 struct PeerChannelIndex {
     uint32_t data, abort;
 };
@@ -388,7 +306,7 @@ static_assert(sizeof(PeerChannelIndex) == 8u);
 
 struct PrivateLayout {
     uint64_t data_done, notify_done, reduce_done, errors, all_rank_ready, pool_stop, any_error,
-             reduce_done_count, output_y_zero_done, tasks;
+             reduce_done_count, output_y_zero_done;
     uint64_t peer_channels, peer_channel_stride, bytes;
     __aicore__ uint64_t send_done(uint32_t s, uint32_t i, Groups g) const {
         return uint64_t{s} * g.send + i;
@@ -408,11 +326,9 @@ __aicore__ inline PrivateLayout private_layout(
     p.any_error = p.pool_stop + 1u;
     p.reduce_done_count = p.any_error + 1u;
     p.output_y_zero_done = p.reduce_done_count + 1u;
-    p.tasks = (p.output_y_zero_done + 1u) * kSignalStrideBytes;
+    const uint64_t signal_bytes = (p.output_y_zero_done + 1u) * kSignalStrideBytes;
     uint64_t bytes = 0;
-    if (!checked_mul_u64(uint64_t{slots} * g.send, sizeof(SlotTask), bytes) ||
-        !checked_add_u64(p.tasks, bytes, bytes) ||
-        !checked_align_up_u64(bytes, kRegionAlignBytes, p.peer_channels) ||
+    if (!checked_align_up_u64(signal_bytes, kRegionAlignBytes, p.peer_channels) ||
         !checked_align_up_u64(uint64_t{ranks} * sizeof(PeerChannelIndex),
             kRegionAlignBytes, p.peer_channel_stride) ||
         !checked_mul_u64(g.send, p.peer_channel_stride, bytes) ||
@@ -556,7 +472,7 @@ __aicore__ inline PeerTable peer_table(const RunConfig& run) {
 }
 
 __aicore__ inline UBPlan ub_plan(const ShapeConfig& s, bool fp32, bool rms,
-                                 uint32_t forced_q = DEEP_GEMM_COMBINE_SLICE_CHANNELS) {
+                                 uint32_t forced_q = 0u) {
     UBPlan p{};
     const uint64_t h = s.hidden, d = fp32 ? 4u : 2u;
     const uint64_t k = s.num_topk + (s.num_shared_experts != 0u);
@@ -592,8 +508,7 @@ __aicore__ inline bool sentinel_reduce_eligible(const RunConfig& run, uint32_t w
 }
 
 __aicore__ inline bool shared_atomic_y_eligible(const RunConfig& run, uint32_t workers) {
-    return DEEP_GEMM_COMBINE_SHARED_ATOMIC_Y &&
-        sentinel_reduce_eligible(run, workers) &&
+    return sentinel_reduce_eligible(run, workers) &&
         run.shape.num_shared_experts == 1u;
 }
 

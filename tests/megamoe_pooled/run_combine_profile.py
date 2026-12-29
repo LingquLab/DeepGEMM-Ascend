@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
-"""Build/profile consolidated Combine and D7 timelines on EP16."""
+"""Build/profile consolidated Combine timelines."""
 
 import argparse
 import csv
@@ -27,8 +27,6 @@ MODES = {
     "plain": {"trace": "0", "kernel": "pooled_combine_snapshot", "iterations": 30, "warmup": 10},
     "light": {"trace": "light", "kernel": "pooled_combine_snapshot_light", "iterations": 13, "warmup": 3},
     "full": {"trace": "1", "kernel": "pooled_combine_snapshot_trace", "iterations": 13, "warmup": 3},
-    "d7": {"trace": "d7", "kernel": "pooled_combine_snapshot_d7", "iterations": 13, "warmup": 3},
-    "d7-token": {"trace": "d7-token", "kernel": "pooled_combine_snapshot_d7_token", "iterations": 13, "warmup": 3},
 }
 BUILD = Path(__file__).with_name("run_combine_distributed.sh").resolve()
 ROOT = launcher.DEFAULT_BUILD_DIR.parent / "pooled_combine_profile"
@@ -50,8 +48,7 @@ def hashes(folder):
 
 def build(mode):
     folder = directory(mode)
-    settings = {name: int(os.environ.get("COMBINE_" + name.upper(), "0"))
-                for name in ("send_workers", "slice_channels")}
+    settings = {}
     env = dict(os.environ, COMBINE_TRACE=MODES[mode]["trace"])
     print(f"Build {mode}", flush=True)
     subprocess.run(["bash", str(BUILD), "build", str(folder)], check=True, env=env)
@@ -153,11 +150,6 @@ def run_phase(args, root):
             manifest["hashes"] != hashes(folder)):
         raise ValueError(f"Rebuild {folder} before profiling")
 
-    for name in ("send_workers", "slice_channels"):
-        value = os.environ.get("COMBINE_" + name.upper())
-        if value is not None and int(value) != manifest["settings"].get(name, 0):
-            raise ValueError(f"Rebuild {folder} with {name}={value} before profiling")
-
     preflight = occupancy.wait_idle()
     records = []
     stop = threading.Event()
@@ -190,10 +182,7 @@ def run_phase(args, root):
     report["setup_device_us"] = {rank: durations(opts.log_dir / f"prof_{rank}",
                                                  "pooled_combine_prepare_peers", 1, 0)[0]
                                  for rank in samples}
-    if mode.startswith("d7"):
-        report["timeline"] = combine_timeline.collect(opts.log_dir, map(int, samples),
-                                                       warmup, iterations, aivs=aivs)
-    elif mode == "full":
+    if mode == "full":
         report["full_timeline"] = combine_timeline.collect_full(opts.log_dir, map(int, samples),
                                                                 warmup, iterations, aivs=aivs)
     return report
@@ -245,9 +234,7 @@ def summarize(paths):
                     not all(math.isfinite(v) and v > 0 for v in report[metric].values())):
                 raise ValueError(f"Missing or invalid {metric}")
         result[metric] = max(max(r[metric].values()) for r in reports)
-    if a["mode"].startswith("d7"):
-        result.update(combine_timeline.summarize(reports))
-    elif a["mode"] == "full" and all("full_timeline" in r for r in reports):
+    if a["mode"] == "full" and all("full_timeline" in r for r in reports):
         result.update(combine_timeline.summarize_full(reports))
     return result
 

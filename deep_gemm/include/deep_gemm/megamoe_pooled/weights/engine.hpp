@@ -112,6 +112,8 @@ __aicore__ inline void record_worker_error(
     auto* coord = coordinator_slot_ptr(plan.workspace_base, plan.w_private);
     MemOps::store32(&coord->reserved[0], plan.epoch);
     MemOps::barrier_ddr();
+    MemOps::store32(&coord->stop_epoch, plan.epoch);
+    MemOps::barrier_ddr();
 }
 
 template <typename MemOps>
@@ -340,13 +342,11 @@ __aicore__ inline void run_weights_worker(
         return MemOps::load32(&coord->stop_epoch) == plan.epoch;
     };
 
-    auto task_should_stop = [&]() __aicore__ -> bool {
-        if (MemOps::load32(&coord->stop_epoch) == plan.epoch ||
-            MemOps::load32(local_stop_sig) == plan.epoch) {
+    auto check_task_stop = [&](uint32_t task) __aicore__ -> bool {
+        if (MemOps::load32(&coord->stop_epoch) == plan.epoch) {
             return true;
         }
-        if (local_id < kNumPools &&
-            MemOps::load32(signal_ptr(plan.workspace_base, plan.abort_slots, local_id)) == plan.epoch) {
+        if ((task & 3u) == 0u && MemOps::load32(local_stop_sig) == plan.epoch) {
             MemOps::store32(&coord->stop_epoch, plan.epoch);
             MemOps::barrier_ddr();
             return true;
@@ -391,19 +391,15 @@ __aicore__ inline void run_weights_worker(
 
     auto pump_ready = [&](uint32_t limit) __aicore__ {
         if (local_id != 0u || failed || next_ready >= limit) return;
-        bool published_any = false;
         while (next_ready < limit) {
             if (pool_size > 1u) {
                 auto* comp_sig = task_complete_slot_ptr(plan.workspace_base, plan.w_private, pool_size, next_ready);
                 if (MemOps::load32(comp_sig) != pool_size) break;
             }
-            if (MemOps::load32(local_stop_sig) == plan.epoch ||
-                MemOps::load32(&coord->stop_epoch) == plan.epoch) {
-                failed = true;
-                return;
-            }
-            if (MemOps::load32(&coord->reserved[0]) == plan.epoch) {
-                static_cast<void>(forward_worker_errors<MemOps>(plan, pool_size));
+            if (MemOps::load32(&coord->stop_epoch) == plan.epoch) {
+                if (MemOps::load32(&coord->reserved[0]) == plan.epoch) {
+                    static_cast<void>(forward_worker_errors<MemOps>(plan, pool_size));
+                }
                 failed = true;
                 return;
             }
@@ -413,24 +409,24 @@ __aicore__ inline void run_weights_worker(
             const uint64_t t_pub0 = (my_wt != nullptr) ? MemOps::now_cycle() : 0u;
             MemOps::barrier_ddr();
             MemOps::store32(ready_sig, 1u);
-            if (my_timing != nullptr || my_wt != nullptr) {
+            if (my_wt != nullptr) {
                 const uint64_t t_rdy = MemOps::now_cycle();
                 if (first_ready_cycle == 0u) first_ready_cycle = t_rdy;
                 last_ready_cycle = t_rdy;
                 record_w_trace(t_pub0, t_rdy > t_pub0 ? t_rdy : (t_pub0 + 100u),
                                rl == 0u ? WeightsTraceKind::kW1ReadyPub : WeightsTraceKind::kW2ReadyPub,
                                re, re, rl);
+            } else if (my_timing != nullptr && (first_ready_cycle == 0u || next_ready + 1u == total_tasks)) {
+                const uint64_t t_rdy = MemOps::now_cycle();
+                if (first_ready_cycle == 0u) first_ready_cycle = t_rdy;
+                last_ready_cycle = t_rdy;
             }
             ++next_ready;
-            published_any = true;
-        }
-        if (published_any) {
-            MemOps::barrier_ddr();
         }
     };
 
     for (uint32_t task = 0u; task < total_tasks && !failed; ++task) {
-        if (task_should_stop()) {
+        if (check_task_stop(task)) {
             failed = true;
             break;
         }
@@ -447,7 +443,8 @@ __aicore__ inline void run_weights_worker(
             auto* d_end_sig = signal_ptr(plan.workspace_base, plan.d_end, 0u);
             uint32_t spin = 0u;
             while (MemOps::load32(d_end_sig) != plan.epoch) {
-                if (task_should_stop()) {
+                if (MemOps::load32(&coord->stop_epoch) == plan.epoch ||
+                    MemOps::load32(local_stop_sig) == plan.epoch) {
                     failed = true;
                     break;
                 }
@@ -642,6 +639,9 @@ __aicore__ inline void run_weights_worker(
             }
         }
         if (failed) {
+            if (MemOps::load32(&coord->reserved[0]) == plan.epoch) {
+                static_cast<void>(forward_worker_errors<MemOps>(plan, pool_size));
+            }
             MemOps::store32(&coord->stop_epoch, plan.epoch);
             MemOps::barrier_ddr();
         }

@@ -1366,6 +1366,57 @@ struct FastNullExecutor {
     }
 };
 
+struct StrictDomAuditExecutor {
+    uint32_t my_dom = 0u;
+    bool parity_alt = false;
+    bool routed_only = false;
+    bool allow_tail_steal = false;
+    std::atomic<uint32_t>* violations = nullptr;
+    std::atomic<uint32_t>* dom0_tiles = nullptr;
+    std::atomic<uint32_t>* dom1_tiles = nullptr;
+    std::atomic<uint32_t>* stolen_tiles = nullptr;
+    template <typename AbortFn>
+    void execute(const RunConfig& cfg, const GmmTask& task, GmmDoneRecord& rec, AbortFn&&) {
+        const bool is_shared = (task.kind == static_cast<uint32_t>(BlockKind::kShared));
+        const uint32_t num_tiles =
+            (task.layer == 1u)
+                ? (is_shared ? cfg.shape.a_shared() : cfg.shape.a_routed())
+                : cfg.shape.num_z_slices();
+        const uint32_t parity_key = is_shared ? task.b : task.expert;
+        const uint32_t split_n = half_domain_split_n(num_tiles, parity_key, parity_alt);
+        const bool cross_dom = (my_dom == 0u && task.n_tile >= split_n) ||
+                               (my_dom == 1u && task.n_tile < split_n);
+        if (cross_dom) {
+            if (stolen_tiles != nullptr) stolen_tiles->fetch_add(1u, std::memory_order_relaxed);
+            const bool tail_open =
+                allow_tail_steal &&
+                (HostAtomicMemOps::load32(&gmm_header_ptr(cfg)->tail_drain_flag.value) != 0u);
+            const bool allowed = (routed_only && is_shared) || tail_open;
+            if (!allowed) violations->fetch_add(1u, std::memory_order_relaxed);
+        }
+        if (my_dom == 0u) dom0_tiles->fetch_add(1u, std::memory_order_relaxed);
+        else dom1_tiles->fetch_add(1u, std::memory_order_relaxed);
+        const uint32_t Amax = cfg.shape.a_max();
+        const uint32_t O = cfg.shape.num_z_slices();
+        if (task.layer == 1u) {
+            HostAtomicMemOps::store32(
+                signal_ptr(cfg.workspace_base, cfg.regions.gu_ready, gu_ready_flat_idx(task.slot, task.n_tile, Amax)),
+                task.gen);
+        } else {
+            HostAtomicMemOps::store32(
+                signal_ptr(cfg.workspace_base, cfg.regions.z_ready, z_ready_flat_idx(task.slot, task.n_tile, O)),
+                task.gen);
+        }
+        rec = GmmDoneRecord{};
+        rec.slot = task.slot;
+        rec.gen = task.gen;
+        rec.layer = task.layer;
+        rec.n_tile = task.n_tile;
+        rec.err_code = static_cast<uint32_t>(ErrorCode::kOk);
+    }
+    void flush_pending() {}
+};
+
 int test_gmm2_hysteresis_watermark_and_expert_order() {
     const uint32_t H = 1024u, I = 512u;
 
@@ -1771,7 +1822,418 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
         }
     }
 
-    std::printf("[PASS] test_gmm2_hysteresis_watermark_and_expert_order (HI=%u, expert-ASC, shared-P1, ext-AIV, B76-mask, smooth-G2)\n",
+    // H) Bit 12 (4096) Routed-over-Shared demotion + init_fast_shared wave cap + bit 13 (8192) gmm1_cap=min_wave
+    {
+        // H1: Routed preempts SharedGMM1 when both are ready (reserved=4096) + bit 13 sets gmm1_cap=4
+        {
+            SimEnv env;
+            // H=1024, I=512, F=1 -> A_shared=A_routed=2, num_workers=8 -> min_wave=4, fast_sh_wave=4
+            env.init(1u, 2u, 1u, 768u, 768u, 1u, H, I, 24u, 8u, 40u);
+            env.cfg.reserved = 4096u | 8192u;
+            for (uint32_t e = 0u; e < 2u; ++e) {
+                auto* ec = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, e);
+                ec->count = 4u;
+                ec->ready_epoch = 40u;
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e), 1u);
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e), 1u);
+            }
+            // b=0..5 shared (6 blocks), b=6..13 routed (8 blocks)
+            for (uint32_t b = 0u; b < 6u; ++b) {
+                auto* bs = block_slot_ptr(env.cfg.workspace_base, env.cfg.regions, b);
+                bs->desc = BlockDesc{40u, b, static_cast<uint32_t>(BlockKind::kShared), kNone, b * 128u, 128u};
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.plan_ready, b), 1u);
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.x_ready, b), 1u);
+            }
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                const uint32_t b = 6u + i;
+                auto* bs = block_slot_ptr(env.cfg.workspace_base, env.cfg.regions, b);
+                bs->desc = BlockDesc{40u, b, static_cast<uint32_t>(BlockKind::kRouted), i / 4u, 0u, 16u};
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.plan_ready, b), 1u);
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.x_ready, b), 1u);
+            }
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.nblocks, 0u), 14u);
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.d_end, 0u), 40u);
+
+            // Check init_fast_shared caps cold-start Shared publication to fast_sh_wave = 4 (not all 6)
+            {
+                GmmDispatcher<HostAtomicMemOps> disp_fast(env.cfg);
+                disp_fast.external_dispatcher = true;
+                disp_fast.init_fast_shared();
+                CHECK(disp_fast.hdr->job_tail_shadow == 4u);
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    CHECK(load_block_job_meta<HostAtomicMemOps>(&disp_fast.hdr->jobs[i]).kind ==
+                          static_cast<uint32_t>(BlockKind::kShared));
+                }
+            }
+
+            // Check normal init() + step(): Routed GMM1 preempts Shared GMM1 and stages gmm1_cap = 4 (bit 13)
+            {
+                GmmDispatcher<HostAtomicMemOps> disp(env.cfg);
+                disp.external_dispatcher = true;
+                disp.init();
+                disp.step();
+                CHECK(disp.hdr->job_tail_shadow == 4u);
+                for (uint32_t i = 0u; i < 4u; ++i) {
+                    const auto m = load_block_job_meta<HostAtomicMemOps>(&disp.hdr->jobs[i]);
+                    CHECK(m.kind == static_cast<uint32_t>(BlockKind::kRouted));
+                    CHECK(m.layer == 1u);
+                }
+            }
+        }
+
+        // H2: Concurrent completion across Routed-over-Shared combos (4096, 4096|512|8192, 4096|256)
+        //     including both spacious B=24 and tight-slot wraparound B=4!
+        const uint32_t modes[3] = {4096u, 4096u | 512u | 8192u, 4096u | 256u};
+        const uint32_t b_sizes[2] = {24u, 4u};
+        uint32_t ep = 41u;
+        for (uint32_t bi = 0u; bi < 2u; ++bi) {
+            for (uint32_t mi = 0u; mi < 3u; ++mi, ++ep) {
+                const uint32_t B_cur = b_sizes[bi];
+                const uint32_t n_sh = (B_cur == 4u) ? 2u : 6u;
+                const uint32_t n_rt = 8u;
+                const uint32_t total_b = n_sh + n_rt;
+                SimEnv env;
+                env.init(1u, 2u, 1u, n_sh * 128u, n_sh * 128u, 1u, H, I, B_cur, 8u, ep);
+                env.cfg.reserved = modes[mi];
+                for (uint32_t e = 0u; e < 2u; ++e) {
+                    auto* ec = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, e);
+                    ec->count = n_rt / 2u;
+                    ec->ready_epoch = ep;
+                    HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e), 1u);
+                    HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e), 1u);
+                }
+
+                // Producer thread publishes blocks respecting BlockFree (supports B=4 wraparound)
+                std::thread th_d([&]() {
+                    for (uint32_t b = 0u; b < total_b; ++b) {
+                        const uint32_t s = b % B_cur;
+                        const uint32_t g = 1u + b / B_cur;
+                        if (g > 1u) {
+                            while (HostAtomicMemOps::load32(
+                                       signal_ptr(env.cfg.workspace_base, env.cfg.regions.block_free, s)) < g - 1u) {
+                                std::this_thread::yield();
+                            }
+                        }
+                        auto* bs = block_slot_ptr(env.cfg.workspace_base, env.cfg.regions, s);
+                        if (b < n_sh) {
+                            bs->desc = BlockDesc{ep, b, static_cast<uint32_t>(BlockKind::kShared), kNone, b * 128u, 128u};
+                        } else {
+                            const uint32_t ri = b - n_sh;
+                            bs->desc = BlockDesc{ep, b, static_cast<uint32_t>(BlockKind::kRouted), ri / (n_rt / 2u), 0u, 16u};
+                        }
+                        HostAtomicMemOps::barrier_ddr();
+                        HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.plan_ready, s), g);
+                        HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.x_ready, s), g);
+                    }
+                    HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.nblocks, 0u), total_b);
+                    HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.d_end, 0u), ep);
+                });
+                std::thread th_s([&]() {
+                    const uint32_t Amax = env.cfg.shape.a_max();
+                    std::vector<uint32_t> slot_seen(B_cur, 0u);
+                    uint32_t done_blocks = 0u;
+                    while (done_blocks < total_b) {
+                        bool any = false;
+                        for (uint32_t s = 0u; s < B_cur; ++s) {
+                            const uint32_t want_g = slot_seen[s] + 1u;
+                            if (HostAtomicMemOps::load32(
+                                    signal_ptr(env.cfg.workspace_base, env.cfg.regions.gu_ready, gu_ready_flat_idx(s, 0u, Amax))) == want_g) {
+                                const uint32_t num_a = env.cfg.shape.a_shared();  // F=1: a_shared == a_routed
+                                for (uint32_t a = 0u; a < num_a; ++a) {
+                                    while (HostAtomicMemOps::load32(
+                                               signal_ptr(env.cfg.workspace_base, env.cfg.regions.gu_ready, gu_ready_flat_idx(s, a, Amax))) != want_g) {
+                                        std::this_thread::yield();
+                                    }
+                                    HostAtomicMemOps::store32(
+                                        signal_ptr(env.cfg.workspace_base, env.cfg.regions.act_ready, act_ready_flat_idx(s, a, Amax)), want_g);
+                                }
+                                slot_seen[s] = want_g;
+                                ++done_blocks;
+                                any = true;
+                            }
+                        }
+                        if (!any) std::this_thread::yield();
+                    }
+                });
+                std::thread th_c([&]() {
+                    std::vector<uint32_t> slot_freed(B_cur, 0u);
+                    uint32_t freed_blocks = 0u;
+                    while (freed_blocks < total_b) {
+                        bool any = false;
+                        for (uint32_t s = 0u; s < B_cur; ++s) {
+                            const uint32_t want_g = slot_freed[s] + 1u;
+                            if (HostAtomicMemOps::load32(
+                                    signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_done, s)) == want_g) {
+                                HostAtomicMemOps::store32(
+                                    signal_ptr(env.cfg.workspace_base, env.cfg.regions.block_free, s), want_g);
+                                slot_freed[s] = want_g;
+                                ++freed_blocks;
+                                any = true;
+                            }
+                        }
+                        if (!any) std::this_thread::yield();
+                    }
+                });
+                std::thread th_disp([&]() { run_gmm_dispatcher_worker<HostAtomicMemOps>(env.cfg); });
+                std::vector<std::thread> workers;
+                for (uint32_t w = 0u; w < 8u; ++w) {
+                    workers.emplace_back([&, w]() {
+                        FastNullExecutor exec{};
+                        run_gmm_worker<HostAtomicMemOps>(env.cfg, w, exec, /*external_dispatcher=*/true);
+                    });
+                }
+                th_d.join();
+                th_disp.join();
+                th_s.join();
+                th_c.join();
+                for (auto& t : workers) t.join();
+                CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u)) == ep);
+            }
+        }
+    }
+
+    // I) Half-domain strict / parity-alternating split_n / routed-only strict / soft-tail steal
+    //    + bit 25 (33554432) zero-atomic per-AIC SPSC push scheduler & bit 26 (67108864) safe weight drop:
+    //    8 sub-cases (4 decentralized ring + 4 zero-atomic SPSC) across 8 AICs (4 Half 0 + 4 Half 1),
+    //    B=4 wraparound, odd A=3 & even O=4.
+    {
+        struct HalfDomCase {
+            uint32_t reserved;
+            uint32_t F;
+            bool parity_alt;
+            bool routed_only;
+            bool allow_tail;
+            bool expect_exact_50_50;
+            bool expect_spsc;
+            bool expect_spsc_1w;
+        };
+        const HalfDomCase cases[12] = {
+            {262144u | 4096u, 0u, false, false, false, false, false, false},
+            {262144u | 524288u | 4096u, 0u, true, false, false, true, false, false},
+            {1048576u | 524288u | 4096u, 1u, true, true, false, false, false, false},
+            {262144u | 524288u | 2097152u | 4096u, 1u, true, false, true, false, false, false},
+            // Zero-atomic JIT SPSC (bit 25 = 33554432) + safe weight drop (bit 26 = 67108864):
+            {33554432u | 67108864u | 262144u | 524288u | 4096u, 0u, true, false, false, true, true, false},
+            {33554432u | 67108864u | 1048576u | 524288u | 4096u, 1u, true, true, false, false, true, false},
+            {33554432u | 67108864u | 262144u | 524288u | 2097152u | 4096u, 1u, true, false, true, false, true, false},
+            {33554432u | 67108864u | 524288u | 4096u, 1u, true, false, true, false, true, false},
+            // 1-Word 64-bit SPSC depth=3 (bit 27 = 134217728) + safe weight drop (bit 26 = 67108864):
+            {134217728u | 67108864u | 262144u | 524288u | 4096u, 0u, true, false, false, true, true, true},
+            {134217728u | 67108864u | 1048576u | 524288u | 4096u, 1u, true, true, false, false, true, true},
+            {134217728u | 67108864u | 262144u | 524288u | 2097152u | 4096u, 1u, true, false, true, false, true, true},
+            {134217728u | 67108864u | 524288u | 4096u, 1u, true, false, true, false, true, true},
+        };
+        for (uint32_t ci = 0u; ci < 12u; ++ci) {
+            const auto& tc = cases[ci];
+            const uint32_t B_cur = 4u, n_sh = tc.F ? 4u : 0u, n_rt = 12u, total_b = n_sh + n_rt;
+            const uint32_t ep = 55u + ci;
+            SimEnv env;
+            env.init(1u, 2u, tc.F, 512u, 512u, 1u, 2048u, 768u, B_cur, 8u, ep);
+            for (uint32_t p = 0u; p < kMaxAICores; ++p) {
+                env.cfg.pool_map.aic_pool[p] = kNone;
+                env.cfg.pool_map.aic_local_id[p] = kNone;
+            }
+            env.cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)] = 8u;
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                env.cfg.pool_map.aic_pool[i] = static_cast<uint32_t>(PoolId::kG);
+                env.cfg.pool_map.aic_local_id[i] = i;
+                env.cfg.pool_map.aic_pool[16u + i] = static_cast<uint32_t>(PoolId::kG);
+                env.cfg.pool_map.aic_local_id[16u + i] = 4u + i;
+            }
+            env.cfg.reserved = tc.reserved;
+            for (uint32_t e = 0u; e < 2u; ++e) {
+                auto* ec = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, e);
+                ec->count = n_rt / 2u;
+                ec->ready_epoch = ep;
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e), 1u);
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e), 1u);
+            }
+            std::atomic<uint32_t> violations{0u}, dom0_tiles{0u}, dom1_tiles{0u}, stolen{0u};
+            std::thread th_d([&]() {
+                for (uint32_t b = 0u; b < total_b; ++b) {
+                    const uint32_t s = b % B_cur;
+                    const uint32_t g = 1u + b / B_cur;
+                    if (g > 1u) {
+                        while (HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.block_free, s)) < g - 1u) {
+                            std::this_thread::yield();
+                        }
+                    }
+                    auto* bs = block_slot_ptr(env.cfg.workspace_base, env.cfg.regions, s);
+                    if (b < n_sh) {
+                        bs->desc = BlockDesc{ep, b, static_cast<uint32_t>(BlockKind::kShared), kNone, b * 128u, 128u};
+                    } else {
+                        const uint32_t ri = b - n_sh;
+                        bs->desc = BlockDesc{ep, b, static_cast<uint32_t>(BlockKind::kRouted), ri / (n_rt / 2u), 0u, 16u};
+                    }
+                    HostAtomicMemOps::barrier_ddr();
+                    HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.plan_ready, s), g);
+                    HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.x_ready, s), g);
+                }
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.nblocks, 0u), total_b);
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.d_end, 0u), ep);
+            });
+            std::thread th_s([&]() {
+                const uint32_t Amax = env.cfg.shape.a_max();
+                const uint32_t num_a = env.cfg.shape.a_routed();
+                std::vector<uint32_t> seen(B_cur, 0u);
+                uint32_t done_b = 0u;
+                while (done_b < total_b) {
+                    bool any = false;
+                    for (uint32_t s = 0u; s < B_cur; ++s) {
+                        const uint32_t wg = seen[s] + 1u;
+                        if (HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.gu_ready, gu_ready_flat_idx(s, 0u, Amax))) == wg) {
+                            for (uint32_t a = 0u; a < num_a; ++a) {
+                                while (HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.gu_ready, gu_ready_flat_idx(s, a, Amax))) != wg) {
+                                    std::this_thread::yield();
+                                }
+                                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.act_ready, act_ready_flat_idx(s, a, Amax)), wg);
+                            }
+                            seen[s] = wg;
+                            ++done_b;
+                            any = true;
+                        }
+                    }
+                    if (!any) std::this_thread::yield();
+                }
+            });
+            std::thread th_c([&]() {
+                std::vector<uint32_t> freed(B_cur, 0u);
+                uint32_t done_f = 0u;
+                while (done_f < total_b) {
+                    bool any = false;
+                    for (uint32_t s = 0u; s < B_cur; ++s) {
+                        const uint32_t wg = freed[s] + 1u;
+                        if (HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_done, s)) == wg) {
+                            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.block_free, s), wg);
+                            freed[s] = wg;
+                            ++done_f;
+                            any = true;
+                        }
+                    }
+                    if (!any) std::this_thread::yield();
+                }
+            });
+            std::thread th_disp([&]() { run_gmm_dispatcher_worker<HostAtomicMemOps>(env.cfg); });
+            std::vector<std::thread> workers;
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                workers.emplace_back([&, w]() {
+                    StrictDomAuditExecutor exec{
+                        w / 4u, tc.parity_alt, tc.routed_only, tc.allow_tail,
+                        &violations, &dom0_tiles, &dom1_tiles, &stolen};
+                    run_gmm_worker<HostAtomicMemOps>(env.cfg, w, exec, /*external_dispatcher=*/true);
+                });
+            }
+            th_d.join(); th_disp.join(); th_s.join(); th_c.join();
+            for (auto& t : workers) t.join();
+            if (ci != 7u && ci != 11u) {
+                CHECK(violations.load() == 0u);
+            }
+            CHECK(dom0_tiles.load() > 0u && dom1_tiles.load() > 0u);
+            if (tc.expect_exact_50_50) {
+                // 6 blocks e=0 (2:1 GMM1, 2:2 GMM2) + 6 blocks e=1 (1:2 GMM1, 2:2 GMM2) -> exact 42 vs 42!
+                CHECK(dom0_tiles.load() == 42u);
+                CHECK(dom1_tiles.load() == 42u);
+                CHECK(stolen.load() == 0u);
+            }
+            if (tc.expect_spsc) {
+                // Confirm zero GM job_tail/claim/done_tiles atomics in SPSC modes!
+                auto* h = gmm_header_ptr(env.cfg);
+                CHECK(HostAtomicMemOps::load32(&h->job_tail.value) == 0u);
+                uint32_t sum_done = 0u;
+                for (uint32_t w = 0u; w < 8u; ++w) {
+                    const uint32_t ps = HostAtomicMemOps::load32(&h->spsc_push_seq[w].value);
+                    const uint32_t ds = HostAtomicMemOps::load32(&h->spsc_status[w].done_seq);
+                    const uint32_t ws = HostAtomicMemOps::load32(&h->spsc_status[w].want_seq);
+                    if (tc.expect_spsc_1w) {
+                        // 1-word 64-bit SPSC never writes spsc_push_seq or want_seq!
+                        CHECK(ps == 0u);
+                        CHECK(ws == 0u);
+                    } else {
+                        CHECK(ps == ds);
+                        CHECK(ws == ds);
+                    }
+                    sum_done += ds;
+                }
+                CHECK(sum_done == dom0_tiles.load() + dom1_tiles.load());
+            }
+            CHECK(HostAtomicMemOps::load32(&gmm_header_ptr(env.cfg)->tail_drain_flag.value) == 1u);
+            CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u)) == ep);
+        }
+
+        // J2) Deterministic JIT want_seq gating check: pump_spsc_queues() MUST NOT eagerly push
+        //     depth-2 to busy AICs until want_seq >= push_seq is signaled!
+        {
+            SimEnv env;
+            env.init(1u, 1u, 0u, 256u, 256u, 1u, 2048u, 768u, 4u, 2u, 76u);
+            env.cfg.reserved = 33554432u | 524288u | 1048576u;
+            // Place both workers in Domain 0 so 2 blocks = 6 tiles > 2 workers.
+            for (uint32_t p = 0u; p < kMaxAICores; ++p) {
+                env.cfg.pool_map.aic_pool[p] = kNone;
+                env.cfg.pool_map.aic_local_id[p] = kNone;
+            }
+            env.cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)] = 2u;
+            env.cfg.pool_map.aic_pool[0] = static_cast<uint32_t>(PoolId::kG);
+            env.cfg.pool_map.aic_local_id[0] = 0u;
+            env.cfg.pool_map.aic_pool[1] = static_cast<uint32_t>(PoolId::kG);
+            env.cfg.pool_map.aic_local_id[1] = 1u;
+            auto* ec = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, 0u);
+            ec->count = 2u;
+            ec->ready_epoch = 76u;
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, 0u), 1u);
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, 0u), 1u);
+            for (uint32_t b = 0u; b < 2u; ++b) {
+                auto* bs = block_slot_ptr(env.cfg.workspace_base, env.cfg.regions, b);
+                bs->desc = BlockDesc{76u, b, static_cast<uint32_t>(BlockKind::kRouted), 0u, 0u, 128u};
+                HostAtomicMemOps::barrier_ddr();
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.plan_ready, b), 1u);
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.x_ready, b), 1u);
+            }
+            GmmDispatcher<HostAtomicMemOps> disp(env.cfg);
+            disp.external_dispatcher = true;
+            disp.init();
+            auto* h = gmm_header_ptr(env.cfg);
+            bool prog = false;
+            disp.step(prog, false);
+            // Both workers idle -> each gets exactly 1 tile (NOT 2, because want_seq == 0 < 1!).
+            CHECK(HostAtomicMemOps::load32(&h->spsc_push_seq[0].value) == 1u);
+            CHECK(HostAtomicMemOps::load32(&h->spsc_push_seq[1].value) == 1u);
+            // Extra step without want_seq MUST NOT push depth-2.
+            disp.step(prog, false);
+            CHECK(HostAtomicMemOps::load32(&h->spsc_push_seq[0].value) == 1u);
+            CHECK(HostAtomicMemOps::load32(&h->spsc_push_seq[1].value) == 1u);
+            // Worker 1 signals want_seq = 1 -> ONLY worker 1 gets JIT depth-2 push (seq = 2)!
+            HostAtomicMemOps::store32(&h->spsc_status[1].want_seq, 1u);
+            disp.step(prog, false);
+            CHECK(HostAtomicMemOps::load32(&h->spsc_push_seq[0].value) == 1u);
+            CHECK(HostAtomicMemOps::load32(&h->spsc_push_seq[1].value) == 2u);
+            // Worker 1 already has inflight == 2 (want == 1 < push == 2) -> stays at 2!
+            disp.step(prog, false);
+            CHECK(HostAtomicMemOps::load32(&h->spsc_push_seq[1].value) == 2u);
+        }
+
+        // J) SPSC external abort drain (both bit 25 JIT SPSC and bit 27 1-Word 64-bit SPSC)
+        for (uint32_t spsc_bit : {33554432u, 134217728u}) {
+            SimEnv env;
+            const uint32_t ep_ab = (spsc_bit == 33554432u) ? 77u : 78u;
+            env.init(2u, 4u, 0u, 4u, 8u, 1u, 1024u, 512u, 2u, 8u, ep_ab);
+            env.cfg.reserved = spsc_bit | 524288u | 1048576u;
+            HostAtomicMemOps::store32(
+                signal_ptr(env.cfg.workspace_base, env.cfg.regions.abort_slots, static_cast<uint32_t>(PoolId::kD)), ep_ab);
+            std::thread th_disp([&]() { run_gmm_dispatcher_worker<HostAtomicMemOps>(env.cfg); });
+            std::vector<std::thread> workers;
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                workers.emplace_back([&, w]() {
+                    FastNullExecutor exec{};
+                    run_gmm_worker<HostAtomicMemOps>(env.cfg, w, exec, /*external_dispatcher=*/true);
+                });
+            }
+            th_disp.join();
+            for (auto& t : workers) t.join();
+            CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u)) == 0u);
+        }
+    }
+
+    std::printf("[PASS] test_gmm2_hysteresis_watermark_and_expert_order (HI=%u, expert-ASC, shared-P1, ext-AIV, B76-mask, smooth-G2, rt-over-sh, parity-strict-softtail, spsc-zero-atomic)\n",
                 kGmm2WatermarkHi);
     return 0;
 }

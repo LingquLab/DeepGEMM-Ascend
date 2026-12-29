@@ -937,10 +937,10 @@ struct ArrivalSegment {
 // A task holds up to 32 rows (1/4 block), split into DMA groups at source boundaries. GM task
 // storage aliases the unused legacy peer-metadata staging area of the owner:
 // 4 in-flight blocks x 4 tasks x 448 B = 7168 B + 4 x 128 B ring_rem = 7680 B <= 8192 B.
-inline constexpr uint32_t kTaskRows = 32u;
+inline constexpr uint32_t kTaskRows = kBlockM / 4u;
 inline constexpr uint32_t kMaxParallelOwners = kFastWqeMaxLocalExperts;
 inline constexpr uint32_t kBlockTaskSlots = 4u;
-inline constexpr uint32_t kAsyncCopyRingDepth = 4u;
+inline constexpr uint32_t kAsyncCopyRingDepth = (kBlockM > 128u ? 2u : 4u);
 inline constexpr uint32_t kTaskSlots = kAsyncCopyRingDepth * kBlockTaskSlots;
 
 // Place arrival/recv expert owners on the half of Pool D opposite to intra-node MTE send
@@ -956,7 +956,7 @@ struct alignas(64) CopyTask {
     uint32_t ring_idx, pad0;
     uint32_t src[kTaskRows], token[kTaskRows], seq[kTaskRows];
 };
-static_assert(sizeof(CopyTask) == 448u && kTaskSlots <= kSimtWarpSize);
+static_assert(sizeof(CopyTask) == (kBlockM > 128u ? 832u : 448u) && kTaskSlots <= kSimtWarpSize);
 
 // Zero-CAS, Zero-VF, Per-Helper Direct-Assigned SPSC Ring for Split32 RX block copies:
 //   - 32-deep global block ring (zero ring-full stall across 6 owners!)

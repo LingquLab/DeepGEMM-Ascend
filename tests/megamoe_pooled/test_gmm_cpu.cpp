@@ -1366,6 +1366,34 @@ struct FastNullExecutor {
     }
 };
 
+struct StrictShG2AuditExec {
+    std::atomic<uint32_t>* sh_g2_tiles = nullptr;
+    std::atomic<uint32_t>* violation = nullptr;
+    std::atomic<bool>* last_rt_released = nullptr;
+    void flush_pending() {}
+    template <typename AbortFn>
+    void execute(const RunConfig& cfg, const GmmTask& task, GmmDoneRecord& rec, AbortFn&&) {
+        const uint32_t Amax = cfg.shape.a_max();
+        const uint32_t O = cfg.shape.num_z_slices();
+        if (task.layer == 2u && task.kind == static_cast<uint32_t>(BlockKind::kShared)) {
+            sh_g2_tiles->fetch_add(1u, std::memory_order_relaxed);
+            if (!last_rt_released->load(std::memory_order_acquire)) {
+                violation->fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+        if (task.layer == 1u) {
+            HostAtomicMemOps::store32(
+                signal_ptr(cfg.workspace_base, cfg.regions.gu_ready, gu_ready_flat_idx(task.slot, task.n_tile, Amax)),
+                task.gen);
+        } else {
+            HostAtomicMemOps::store32(
+                signal_ptr(cfg.workspace_base, cfg.regions.z_ready, z_ready_flat_idx(task.slot, task.n_tile, O)),
+                task.gen);
+        }
+        rec.err_code = static_cast<uint32_t>(ErrorCode::kOk);
+    }
+};
+
 struct StrictDomAuditExecutor {
     uint32_t my_dom = 0u;
     bool parity_alt = false;
@@ -1944,6 +1972,8 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
                                                signal_ptr(env.cfg.workspace_base, env.cfg.regions.gu_ready, gu_ready_flat_idx(s, a, Amax))) != want_g) {
                                         std::this_thread::yield();
                                     }
+                                }
+                                for (uint32_t a = 0u; a < num_a; ++a) {
                                     HostAtomicMemOps::store32(
                                         signal_ptr(env.cfg.workspace_base, env.cfg.regions.act_ready, act_ready_flat_idx(s, a, Amax)), want_g);
                                 }
@@ -2086,6 +2116,8 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
                                 while (HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.gu_ready, gu_ready_flat_idx(s, a, Amax))) != wg) {
                                     std::this_thread::yield();
                                 }
+                            }
+                            for (uint32_t a = 0u; a < num_a; ++a) {
                                 HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.act_ready, act_ready_flat_idx(s, a, Amax)), wg);
                             }
                             seen[s] = wg;
@@ -2230,6 +2262,94 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
             th_disp.join();
             for (auto& t : workers) t.join();
             CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u)) == 0u);
+        }
+
+        // K) Strict SharedGMM2 deferral: SharedGMM2 MUST NOT execute until ALL Routed GMM2 blocks
+        //    have been dispatched (both legacy ring and bit 27 1-Word SPSC, Full-L & WPool Ring3).
+        for (uint32_t ci = 0u; ci < 3u; ++ci) {
+            const uint32_t res_modes[3] = {
+                4096u,
+                134217728u | 4096u | 524288u | 1048576u,
+                134217728u | 4096u | 524288u | 1048576u | kGmmOptWPoolRing3,
+            };
+            const uint32_t ep_k = 79u + ci;
+            const uint32_t B_k = 16u, n_sh = 2u, n_rt = 4u, total_b = n_sh + n_rt;
+            SimEnv env;
+            env.init(1u, 2u, 1u, 256u, 256u, 1u, 1024u, 512u, B_k, 4u, ep_k);
+            env.cfg.reserved = res_modes[ci];
+            for (uint32_t e = 0u; e < 2u; ++e) {
+                auto* ec = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, e);
+                ec->count = 2u;
+                ec->ready_epoch = ep_k;
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e), 1u);
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e), 1u);
+            }
+            for (uint32_t b = 0u; b < total_b; ++b) {
+                auto* bs = block_slot_ptr(env.cfg.workspace_base, env.cfg.regions, b);
+                if (b < n_sh) {
+                    bs->desc = BlockDesc{ep_k, b, static_cast<uint32_t>(BlockKind::kShared), kNone, b * 128u, 128u};
+                } else {
+                    bs->desc = BlockDesc{ep_k, b, static_cast<uint32_t>(BlockKind::kRouted), (b - n_sh) / 2u, 0u, 16u};
+                }
+                HostAtomicMemOps::barrier_ddr();
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.plan_ready, b), 1u);
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.x_ready, b), 1u);
+            }
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.nblocks, 0u), total_b);
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.d_end, 0u), ep_k);
+
+            std::atomic<uint32_t> sh_g2_tiles{0u};
+            std::atomic<uint32_t> early_sh_g2_violation{0u};
+            std::atomic<bool> last_rt_released{false};
+            std::atomic<uint32_t> sh_g2_before_release{0u};
+            std::thread th_s([&]() {
+                const uint32_t Amax = env.cfg.shape.a_max();
+                // Wait for ALL blocks [0..total_b-1] GMM1 to finish, release ActReady for [0..total_b-2]
+                // immediately (including BOTH Shared blocks!), while withholding the LAST Routed block!
+                for (uint32_t b = 0u; b < total_b; ++b) {
+                    const uint32_t num_a = (b < n_sh) ? env.cfg.shape.a_shared() : env.cfg.shape.a_routed();
+                    for (uint32_t a = 0u; a < num_a; ++a) {
+                        while (HostAtomicMemOps::load32(
+                                   signal_ptr(env.cfg.workspace_base, env.cfg.regions.gu_ready, gu_ready_flat_idx(b, a, Amax))) != 1u) {
+                            std::this_thread::yield();
+                        }
+                        if (b + 1u < total_b) {
+                            HostAtomicMemOps::store32(
+                                signal_ptr(env.cfg.workspace_base, env.cfg.regions.act_ready, act_ready_flat_idx(b, a, Amax)), 1u);
+                        }
+                    }
+                }
+                // Wait until all earlier Routed blocks [n_sh .. total_b-2] complete GDone;
+                // SharedGMM2 MUST remain completely blocked while the last Routed block has not dispatched GMM2!
+                for (uint32_t b = n_sh; b + 1u < total_b; ++b) {
+                    while (HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_done, b)) != 1u) {
+                        std::this_thread::yield();
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                sh_g2_before_release.store(sh_g2_tiles.load(std::memory_order_acquire), std::memory_order_release);
+                last_rt_released.store(true, std::memory_order_release);
+                const uint32_t last_b = total_b - 1u;
+                const uint32_t num_a = env.cfg.shape.a_routed();
+                for (uint32_t a = 0u; a < num_a; ++a) {
+                    HostAtomicMemOps::store32(
+                        signal_ptr(env.cfg.workspace_base, env.cfg.regions.act_ready, act_ready_flat_idx(last_b, a, Amax)), 1u);
+                }
+            });
+            std::thread th_disp([&]() { run_gmm_dispatcher_worker<HostAtomicMemOps>(env.cfg); });
+            std::vector<std::thread> workers;
+            for (uint32_t w = 0u; w < 4u; ++w) {
+                workers.emplace_back([&, w]() {
+                    StrictShG2AuditExec exec{&sh_g2_tiles, &early_sh_g2_violation, &last_rt_released};
+                    run_gmm_worker<HostAtomicMemOps>(env.cfg, w, exec, /*external_dispatcher=*/true);
+                });
+            }
+            th_s.join(); th_disp.join();
+            for (auto& t : workers) t.join();
+            CHECK(sh_g2_before_release.load() == 0u);
+            CHECK(early_sh_g2_violation.load() == 0u);
+            CHECK(sh_g2_tiles.load() == n_sh * env.cfg.shape.num_z_slices());
+            CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u)) == ep_k);
         }
     }
 

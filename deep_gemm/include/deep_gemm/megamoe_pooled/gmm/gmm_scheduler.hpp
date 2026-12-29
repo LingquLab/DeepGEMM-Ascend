@@ -1533,7 +1533,8 @@ public:
         const bool more_blocks_coming = !(hdr->d_end_seen != 0u && hdr->discovered_blocks == hdr->nblocks);
         const uint32_t occupied_slots_pre =
             hdr->wait_x_count + hdr->ready_gmm1_count + hdr->ready_gmm2_count + hdr->active_jobs;
-        const bool slots_tight_pre = more_blocks_coming && (B <= occupied_slots_pre + 4u);
+        const bool slots_tight_pre =
+            more_blocks_coming && ((hdr->discovered_blocks >= B) || (B <= occupied_slots_pre + 4u));
         const bool demote_shared = ((cfg.reserved & 4096u) != 0u) && (hdr->num_workers > 1u);
         const bool shared_gmm1_p1 = (!demote_shared) || slots_tight_pre;
         const bool shared_gmm2_p1 = (hdr->num_workers <= 1u) || slots_tight_pre;
@@ -1921,25 +1922,14 @@ public:
             }
 
             if (need_p4_sh2) {
-                const uint32_t shared_gmm2_wave =
-                    (O != 0u) ? ((hdr->num_workers + O - 1u) / O) : 1u;
-                const uint32_t sh2_gap_cap = (demote_shared && external_dispatcher)
-                    ? (shared_gmm2_wave < 2u ? shared_gmm2_wave : 2u)
-                    : shared_gmm2_wave;
-                const uint32_t shared_cap = all_routed_gmm2_dispatched
-                    ? B
-                    : (all_routed_gmm1_done ? shared_gmm2_wave : sh2_gap_cap);
-                const bool tail_only_shared = (wpool_ring_slots(cfg.reserved) != 0u);
-                const bool tail_fill_shared =
-                    all_routed_gmm1_done && (unclaimed_all < shared_gmm2_wave);
-                if (all_routed_gmm2_dispatched || tail_fill_shared ||
-                    (!tail_only_shared && routed_queued == 0u && unclaimed_all < shared_cap)) {
+                // Strictly defer SharedGMM2 until ALL Routed GMM2 blocks have been dispatched
+                // (small-B wraparound deadlock escape is handled by slots_tight_pre at P1).
+                if (all_routed_gmm2_dispatched) {
                     if (fast_mask) {
                         bool ok = true;
-                        for (uint32_t w = 0u; w < 2u && ok &&
-                                              (all_routed_gmm2_dispatched || unclaimed_all < shared_cap); ++w) {
+                        for (uint32_t w = 0u; w < 2u && ok; ++w) {
                             uint64_t rem = sh_g2_mask_[w];
-                            while (rem != 0ull && (all_routed_gmm2_dispatched || unclaimed_all < shared_cap)) {
+                            while (rem != 0ull) {
                                 const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(rem));
                                 rem &= (rem - 1ull);
                                 if (!try_stage_shared_gmm2((w << 6u) | bit)) {
@@ -1949,8 +1939,7 @@ public:
                             }
                         }
                     } else {
-                        for (uint32_t s = 0u; s < B && hdr->ready_gmm2_count != 0u &&
-                                              (all_routed_gmm2_dispatched || unclaimed_all < shared_cap); ++s) {
+                        for (uint32_t s = 0u; s < B && hdr->ready_gmm2_count != 0u; ++s) {
                             auto& bt = blocks[s];
                             if (bt.kind != static_cast<uint32_t>(BlockKind::kShared)) continue;
                             if (bt.phase != static_cast<uint32_t>(BlockTrackPhase::kReadyGmm2)) continue;
@@ -2688,24 +2677,21 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
                 staged = stage_job(mfirst128(sh_g1_mask), 1u);
             }
             if (!staged && (sh_g2_mask[0] | sh_g2_mask[1]) != 0ull) {
-                bool allow_sh2 = (w_ring == 0u);
-                if (!allow_sh2) {
-                    bool all_rt_g2_disp = (unknown_experts == 0u);
-                    if (all_rt_g2_disp) {
-                        for (uint32_t e = 0u; e < L; ++e) {
-                            if (exp_w2_disp[e] < exp_total_blks[e]) {
-                                all_rt_g2_disp = false;
-                                break;
-                            }
+                // Strictly defer SharedGMM2 until ALL Routed GMM2 blocks have been dispatched
+                // (preserving slots_tight deadlock escape only when B < total blocks).
+                const bool more_blocks = !(d_end_seen != 0u && discovered == nblocks);
+                const bool slots_tight =
+                    more_blocks && ((discovered >= B) || ((discovered - completed_blocks) + 1u >= B));
+                bool all_rt_g2_disp = (unknown_experts == 0u);
+                if (all_rt_g2_disp) {
+                    for (uint32_t e = 0u; e < L; ++e) {
+                        if (exp_w2_disp[e] < exp_total_blks[e]) {
+                            all_rt_g2_disp = false;
+                            break;
                         }
                     }
-                    const bool all_g1_done =
-                        (d_end_seen != 0u && discovered == nblocks &&
-                         (wait_x_mask[0] | wait_x_mask[1]) == 0ull &&
-                         rt_g1_exp_mask == 0u && (sh_g1_mask[0] | sh_g1_mask[1]) == 0ull);
-                    allow_sh2 = all_rt_g2_disp || all_g1_done;
                 }
-                if (allow_sh2) {
+                if (all_rt_g2_disp || slots_tight) {
                     staged = try_stage_from_mask_g2(sh_g2_mask);
                 }
             }

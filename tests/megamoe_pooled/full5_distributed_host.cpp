@@ -195,11 +195,38 @@ struct Full5Options {
     uint32_t clock_align_lead_us = 200000u;
     uint32_t cold_l2 = 0u;
     uint32_t profile = 0u;
-    uint32_t gmm_opt = 737u;
+    uint32_t gmm_opt = 1039896835u;   // default: 6-slot + bit22/24/26/27(1-word 64b SPSC d=3) + bit28(SwiGLU-HalfA) + bit29(AutoL2) + 16-AIV clean
+    uint32_t w_rotate = 0u;           // default: 0=16-AIV with sbsr+rd1K (4=4-AIV, 8=8-AIV baton-relay)
+    uint32_t w_rotate_gran = 2u;      // N512 columns per handoff [1..15]
+    uint32_t w_rotate_fast_e0 = 0u;   // 1=all W AIVs expand task 0 (W1[0]) before rotating
+    uint32_t w_rotate_strict = 0u;    // 1=drain_writes + publish before baton handoff
+    uint32_t w_rotate_backoff = 0u;   // 0=64, 1=256, 2=512, 3=1024 poll backoff cycles
+    uint32_t w_sbsr = 1u;             // default: 1=strictly-serial single-buffer Pool W (MTE2->V->MTE3)
+    uint32_t w_read_grain = 3u;       // default: 3=1KiB small-grain AIV W4 read (0=full, 1=4K, 2=2K, 3=1K)
+    uint32_t w_throttle_e1 = 0u;      // 1=apply w_sbsr/w_read_grain only for expert >= 1
+    uint32_t tail_sh2 = 2u;           // default: 2=strict tail SharedGMM2 overlap Combine (0=eager, 1=gap-fill+tail)
     uint32_t timeout = 300u;
     bool fp32 = false;
     bool rms = false;
     bool force_urma = false;
+
+    uint32_t encode_w_rotate_flags() const {
+        uint32_t f = 0u;
+        if (w_rotate != 0u) {
+            f |= w::kFlagWeightsRotateEnable |
+                 ((w_rotate_gran & w::kFlagWeightsRotateGranMask) << w::kFlagWeightsRotateGranShift) |
+                 ((w_rotate_backoff & w::kFlagWeightsRotateBackoffMask) << w::kFlagWeightsRotateBackoffShift);
+            if (w_rotate == 8u) f |= w::kFlagWeightsRotateActive8;
+            if (w_rotate_fast_e0 != 0u) f |= w::kFlagWeightsRotateFastE0;
+            if (w_rotate_strict != 0u) f |= w::kFlagWeightsRotateStrictHandoff;
+        }
+        if (w_sbsr != 0u) f |= w::kFlagWeightsSingleBufSerial;
+        if (w_throttle_e1 != 0u) f |= w::kFlagWeightsThrottleFromE1;
+        f |= (w_read_grain & w::kFlagWeightsReadGrainMask) << w::kFlagWeightsReadGrainShift;
+        if (tail_sh2 == 1u) f |= p::kFlagGmmTailSharedGmm2;
+        else if (tail_sh2 == 2u) f |= p::kFlagGmmTailSharedStrict;
+        return f;
+    }
 
     bool fused_dc32() const { return split32 != 0u || (nd == p::kFusedDispatchCombinePoolSize && nc == 0u); }
     std::string effective_combine_intra() const {
@@ -287,6 +314,19 @@ struct Full5Options {
         require(iterations >= 1u && warmup < iterations, "require 0 <= warmup < iterations");
         require(verify <= 1u && clock_align <= 1u && cold_l2 <= 1u && profile <= 1u,
                 "boolean flags must be 0 or 1");
+        require(w_rotate == 0u || w_rotate == 4u || w_rotate == 8u,
+                "--w-rotate must be 0, 4, or 8");
+        require(w_rotate_gran >= 1u && w_rotate_gran <= 15u,
+                "--w-rotate-gran must be in [1, 15]");
+        require(w_rotate_fast_e0 <= 1u && w_rotate_strict <= 1u,
+                "--w-rotate-fast-e0 and --w-rotate-strict must be 0 or 1");
+        require(w_rotate_backoff <= 3u,
+                "--w-rotate-backoff must be in [0, 3]");
+        require(w_sbsr <= 1u && w_throttle_e1 <= 1u,
+                "--w-sbsr and --w-throttle-e1 must be 0 or 1");
+        require(w_read_grain <= 3u,
+                "--w-read-grain must be in [0, 3] (0=full, 1=4KiB, 2=2KiB, 3=1KiB)");
+        require(tail_sh2 <= 2u, "--tail-sh2 must be 0, 1, or 2");
         require(clock_align_lead_us >= 1000u && clock_align_lead_us <= 9000000u,
                 "--clock-align-lead-us must be in [1000, 9000000]");
         require(timeout >= 1u && timeout <= UINT32_MAX / 1000u, "invalid --timeout");
@@ -344,6 +384,15 @@ Full5Options parse_args(int argc, char** argv) {
         else if (k == "--cold-l2") o.cold_l2 = parse_u32(v);
         else if (k == "--profile") o.profile = parse_u32(v);
         else if (k == "--gmm-opt") o.gmm_opt = parse_u32(v);
+        else if (k == "--w-rotate") o.w_rotate = parse_u32(v);
+        else if (k == "--w-rotate-gran") o.w_rotate_gran = parse_u32(v);
+        else if (k == "--w-rotate-fast-e0") o.w_rotate_fast_e0 = parse_u32(v);
+        else if (k == "--w-rotate-strict") o.w_rotate_strict = parse_u32(v);
+        else if (k == "--w-rotate-backoff") o.w_rotate_backoff = parse_u32(v);
+        else if (k == "--w-sbsr") o.w_sbsr = parse_u32(v);
+        else if (k == "--w-read-grain") o.w_read_grain = parse_u32(v);
+        else if (k == "--w-throttle-e1") o.w_throttle_e1 = parse_u32(v);
+        else if (k == "--tail-sh2") o.tail_sh2 = parse_u32(v);
         else if (k == "--timeout") o.timeout = parse_u32(v);
         else throw std::runtime_error("unknown option: " + k);
     }
@@ -361,7 +410,7 @@ Full5Options parse_args(int argc, char** argv) {
 //     Pool C = 0 dedicated AIVs.
 //   - Legacy 32G+16W+16D+16S+16C and arbitrary nw+nd+ns+nc <= 64 splits.
 p::PoolMap make_full5_pool_map(uint32_t ng, uint32_t nw, uint32_t nd, uint32_t ns, uint32_t nc,
-                               bool fused_dc32 = false) {
+                               bool fused_dc32 = false, bool balanced_dc32 = false) {
     p::PoolMap pm{};
     for (uint32_t i = 0u; i < p::kMaxAICores; ++i) { pm.aic_pool[i] = p::kNone; pm.aic_local_id[i] = p::kNone; }
     for (uint32_t i = 0u; i < p::kMaxAIVCores; ++i) { pm.aiv_pool[i] = p::kNone; pm.aiv_local_id[i] = p::kNone; }
@@ -373,6 +422,68 @@ p::PoolMap make_full5_pool_map(uint32_t ng, uint32_t nw, uint32_t nd, uint32_t n
     }
 
     if (fused_dc32) {
+        if (balanced_dc32) {
+            // Dual-half balanced 64-AIV placement (Ascend A5 64 MiB Half 0 [AIV 0..31] + 64 MiB Half 1 [AIV 32..63]):
+            //   - ALL 32 even AIVs [0, 2, ..., 62] -> Dispatch & Combine (Pool D, lid 0..31):
+            //       Half 0 gets 8 TX/Send (lid 0..7 on 0,4..28) + 8 RX/Reduce (lid 16..23 on 2,6..30)
+            //       Half 1 gets 8 TX/Send (lid 8..15 on 32,36..60) + 8 RX/Reduce (lid 24..31 on 34,38..62)
+            //   - 1st odd AIV [aiv = 1] -> AIC GmmDispatcher (Pool S, lid = ns - 1)
+            //   - Remaining 31 odd AIVs [3, 5, ..., 63] -> alternating W (3,7..63: 8 in Half 0 + 8 in Half 1)
+            //     and SwiGLU compute (5,9..61: 7 in Half 0 + 8 in Half 1).
+            pm.pool_size[static_cast<uint32_t>(p::PoolId::kD)] = nd;
+            if (nd == 32u) {
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    pm.aiv_pool[4u * k] = static_cast<uint32_t>(p::PoolId::kD);
+                    pm.aiv_local_id[4u * k] = k;                   // TX/Send 0..7 in Half 0
+                    pm.aiv_pool[32u + 4u * k] = static_cast<uint32_t>(p::PoolId::kD);
+                    pm.aiv_local_id[32u + 4u * k] = 8u + k;        // TX/Send 8..15 in Half 1
+                    pm.aiv_pool[4u * k + 2u] = static_cast<uint32_t>(p::PoolId::kD);
+                    pm.aiv_local_id[4u * k + 2u] = 16u + k;        // RX/Reduce 16..23 in Half 0
+                    pm.aiv_pool[32u + 4u * k + 2u] = static_cast<uint32_t>(p::PoolId::kD);
+                    pm.aiv_local_id[32u + 4u * k + 2u] = 24u + k;  // RX/Reduce 24..31 in Half 1
+                }
+            } else {
+                for (uint32_t i = 0u; i < nd && i < 32u; ++i) {
+                    pm.aiv_pool[2u * i] = static_cast<uint32_t>(p::PoolId::kD);
+                    pm.aiv_local_id[2u * i] = i;
+                }
+            }
+
+            pm.pool_size[static_cast<uint32_t>(p::PoolId::kW)] = nw;
+            pm.pool_size[static_cast<uint32_t>(p::PoolId::kS)] = ns;
+            uint32_t s_compute = (ns > 0u) ? (ns - 1u) : 0u;
+            if (ns > 0u) {
+                // Pin AIC dispatcher (Pool S lid = ns - 1) on the 1st odd AIV (aiv = 1)
+                pm.aiv_pool[1u] = static_cast<uint32_t>(p::PoolId::kS);
+                pm.aiv_local_id[1u] = ns - 1u;
+            }
+            // Assign W on 3, 7, 11, ..., 63 (8 Half 0 + 8 Half 1) and S compute on 5, 9, 13, ..., 61 (7 Half 0 + 8 Half 1)
+            uint32_t w_assigned = 0u;
+            for (uint32_t i = 0u; i < 16u && w_assigned < nw; ++i) {
+                const uint32_t aiv = 4u * i + 3u;
+                pm.aiv_pool[aiv] = static_cast<uint32_t>(p::PoolId::kW);
+                pm.aiv_local_id[aiv] = w_assigned++;
+            }
+            uint32_t s_assigned = 0u;
+            for (uint32_t i = 0u; i < 15u && s_assigned < s_compute; ++i) {
+                const uint32_t aiv = 4u * i + 5u;
+                pm.aiv_pool[aiv] = static_cast<uint32_t>(p::PoolId::kS);
+                pm.aiv_local_id[aiv] = s_assigned++;
+            }
+            // Fallback for asymmetric nw > 16 or s_compute > 15: fill remaining unused odd AIVs
+            for (uint32_t aiv = 3u; aiv < p::kMaxAIVCores && (w_assigned < nw || s_assigned < s_compute); aiv += 2u) {
+                if (pm.aiv_pool[aiv] != p::kNone) continue;
+                if (w_assigned < nw) {
+                    pm.aiv_pool[aiv] = static_cast<uint32_t>(p::PoolId::kW);
+                    pm.aiv_local_id[aiv] = w_assigned++;
+                } else if (s_assigned < s_compute) {
+                    pm.aiv_pool[aiv] = static_cast<uint32_t>(p::PoolId::kS);
+                    pm.aiv_local_id[aiv] = s_assigned++;
+                }
+            }
+            pm.pool_size[static_cast<uint32_t>(p::PoolId::kC)] = 0u;
+            return pm;
+        }
         pm.pool_size[static_cast<uint32_t>(p::PoolId::kW)] = nw;
         for (uint32_t i = 0u; i < nw; ++i) {
             pm.aiv_pool[2u * i] = static_cast<uint32_t>(p::PoolId::kW);
@@ -1925,8 +2036,10 @@ void execute(Runtime& rt, const Full5Options& o) {
     run.shape.intermediate_hidden = o.intermediate;
     run.shape.num_block_slots = B;
     const bool fused = o.fused_dc32();
-    run.pool_map = make_full5_pool_map(o.ng, o.nw, o.nd, o.ns, o.nc, fused);
+    const bool balanced_dc32 = fused && ((o.gmm_opt & 65536u) != 0u);
+    run.pool_map = make_full5_pool_map(o.ng, o.nw, o.nd, o.ns, o.nc, fused, balanced_dc32);
     if (fused) run.flags |= p::kFlagFusedDispatchCombine32;
+    run.flags |= o.encode_w_rotate_flags();
     run.output_is_fp32 = o.fp32 ? 1u : 0u;
     run.enable_rms_norm = o.rms ? 1u : 0u;
     run.rms_eps = 1e-5f;
@@ -2192,12 +2305,18 @@ void execute(Runtime& rt, const Full5Options& o) {
             acl_check(aclrtMemsetAsync(rt.profile_buf.data, rt.profile_buf.bytes, 0, rt.profile_buf.bytes, rt.stream),
                       "zero profile_buf");
         }
-        if (o.cold_l2 != 0u) {
+        using FlushL2Fn = aclError (*)(void*);
+        static const FlushL2Fn flush_l2_fn =
+            reinterpret_cast<FlushL2Fn>(::dlsym(RTLD_DEFAULT, "aclrtDeviceL2CacheFlush"));
+        if (o.cold_l2 != 0u && flush_l2_fn == nullptr) {
             acl_check(aclrtMemsetAsync(rt.cold_l2_buf.data, rt.cold_l2_buf.bytes, static_cast<int>(ep & 0xffu),
                                        rt.cold_l2_buf.bytes, rt.stream),
                       "cold L2 flush");
         }
         acl_check(aclrtSynchronizeStream(rt.stream), "sync before bench launch");
+        if (o.cold_l2 != 0u && flush_l2_fn != nullptr) {
+            acl_check(flush_l2_fn(nullptr), "aclrtDeviceL2CacheFlush");
+        }
         rt.barrier(0x20000ull + ep * 4u + 1u);
 
         const bool aligned = o.align_before(it);

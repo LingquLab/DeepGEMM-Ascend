@@ -136,12 +136,15 @@ struct CpuWeightsExpander {
         const uint32_t H = plan.hidden;
         const uint32_t I = plan.intermediate_hidden;
         const uint32_t N_blocks = plan.layer_n_blocks(layer_idx);
+        const uint32_t n_begin = range.n_begin;
+        const uint32_t n_end = (range.n_end > 0u && range.n_end <= N_blocks) ? range.n_end : N_blocks;
+        if (n_begin >= n_end) return true;
         const uint8_t* w4_base = reinterpret_cast<const uint8_t*>(
             static_cast<uintptr_t>(layer_idx == 0u ? plan.w4_l1 : plan.w4_l2));
         uint8_t* pool_base = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(
             plan.workspace_base + (layer_idx == 0u ? plan.w1_pool.offset : plan.w2_pool.offset)));
 
-        for (uint32_t n = 0u; n < N_blocks; ++n) {
+        for (uint32_t n = n_begin; n < n_end; ++n) {
             if (should_stop()) return false;
             for (uint32_t k32 = range.begin; k32 < range.end; ++k32) {
                 const uint64_t src_off = (layer_idx == 0u)
@@ -199,7 +202,8 @@ struct CpuGmmTileExecutor {
             wsf_base = reinterpret_cast<const uint16_t*>(
                 static_cast<uintptr_t>(is_linear1 ? cfg.shared_wsf1 : cfg.shared_wsf2));
         } else {
-            const uint32_t wslot = task.expert;
+            const uint32_t w_ring = wpool_ring_slots(cfg.reserved);
+            const uint32_t wslot = (w_ring != 0u) ? (task.expert % w_ring) : task.expert;
             w_base = region_ptr<const uint8_t>(
                 cfg.workspace_base, is_linear1 ? cfg.regions.w1_pool : cfg.regions.w2_pool,
                 wslot * (is_linear1 ? w1_slot_bytes(H, I) : w2_slot_bytes(H, I)));
@@ -456,7 +460,7 @@ struct WgsEnv {
         HostAtomicMemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.d_end, 0u), cfg.epoch);
     }
 
-    void run_wgs_threads(bool inject_abort = false) {
+    void run_wgs_threads(bool inject_abort = false, bool external_disp = false) {
         const uint32_t nw = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)];
         const uint32_t ng = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)];
         const uint32_t ns = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kS)];
@@ -468,7 +472,7 @@ struct WgsEnv {
         CpuSwigluTileEngine swiglu_engine{};
 
         std::vector<std::thread> threads;
-        threads.reserve(nw + ng + ns + (inject_abort ? 1u : 0u));
+        threads.reserve(nw + ng + ns + (external_disp ? 1u : 0u) + (inject_abort ? 1u : 0u));
 
         for (uint32_t i = 0u; i < nw; ++i) {
             threads.emplace_back([&, i]() {
@@ -476,10 +480,15 @@ struct WgsEnv {
                 weights::run_weights_worker<HostAtomicMemOps>(wplan, i, nw, exp);
             });
         }
+        if (external_disp) {
+            threads.emplace_back([&]() {
+                run_gmm_dispatcher_worker<HostAtomicMemOps>(cfg);
+            });
+        }
         for (uint32_t i = 0u; i < ng; ++i) {
             threads.emplace_back([&, i]() {
                 CpuGmmTileExecutor exec{};
-                run_gmm_worker<HostAtomicMemOps>(cfg, i, exec);
+                run_gmm_worker<HostAtomicMemOps>(cfg, i, exec, external_disp);
             });
         }
         for (uint32_t i = 0u; i < ns; ++i) {
@@ -647,12 +656,124 @@ void test_three_pool_abort() {
     std::printf("[PASS] test_wgs_three_pool_abort (clean drain, zero forged End signals)\n");
 }
 
+void test_ring2_ring3_and_halfdom_locality() {
+    const uint32_t H = 1024u, I = 1280u, L = 6u, F = 1u;  // A_routed = 5 (odd -> exercises 3:2 / 2:3 alt split)
+    struct Case {
+        uint32_t ring_bit;
+        bool use_bit27_rot8;
+    };
+    const Case cases[4] = {
+        {kGmmOptWPoolRing2, false},
+        {kGmmOptWPoolRing3, false},
+        {kGmmOptWPoolRing2, true},
+        {kGmmOptWPoolRing3, true},
+    };
+    for (const auto& c : cases) {
+        WgsEnv env;
+        env.init(L, F, 32u, 32u, H, I, 16u, 8u, 8u, 8u, 17u, 7.0f);
+        // Place half of W & S workers in Die 0 (AIV 0..31) and half in Die 1 (AIV 32..63)
+        for (uint32_t i = 0u; i < kMaxAIVCores; ++i) {
+            env.cfg.pool_map.aiv_pool[i] = kNone;
+            env.cfg.pool_map.aiv_local_id[i] = kNone;
+        }
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            env.cfg.pool_map.aiv_pool[2u * k] = static_cast<uint32_t>(PoolId::kW);
+            env.cfg.pool_map.aiv_local_id[2u * k] = k;
+            env.cfg.pool_map.aiv_pool[32u + 2u * k] = static_cast<uint32_t>(PoolId::kW);
+            env.cfg.pool_map.aiv_local_id[32u + 2u * k] = 4u + k;
+            env.cfg.pool_map.aiv_pool[2u * k + 1u] = static_cast<uint32_t>(PoolId::kS);
+            env.cfg.pool_map.aiv_local_id[2u * k + 1u] = k;
+            env.cfg.pool_map.aiv_pool[32u + 2u * k + 1u] = static_cast<uint32_t>(PoolId::kS);
+            env.cfg.pool_map.aiv_local_id[32u + 2u * k + 1u] = 4u + k;
+        }
+        // Place half of G AICs in Die 0 (AIC 0..15) and half in Die 1 (AIC 16..31)
+        for (uint32_t i = 0u; i < kMaxAICores; ++i) {
+            env.cfg.pool_map.aic_pool[i] = kNone;
+            env.cfg.pool_map.aic_local_id[i] = kNone;
+        }
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            env.cfg.pool_map.aic_pool[k] = static_cast<uint32_t>(PoolId::kG);
+            env.cfg.pool_map.aic_local_id[k] = k;
+            env.cfg.pool_map.aic_pool[16u + k] = static_cast<uint32_t>(PoolId::kG);
+            env.cfg.pool_map.aic_local_id[16u + k] = 4u + k;
+        }
+        env.cfg.reserved = c.ring_bit | 131072u | 524288u | 1048576u | 2097152u |
+                           4194304u | 67108864u | kGmmOptSwigluHalfDomA | kGmmOptAutoL2Cache;
+        if (c.use_bit27_rot8) {
+            env.cfg.reserved |= 134217728u;
+            env.cfg.flags |= weights::kFlagWeightsRotateEnable |
+                             weights::kFlagWeightsRotateActive8 |
+                             (2u << weights::kFlagWeightsRotateGranShift);
+        }
+
+        const uint32_t active_experts[] = {0u, 1u, 2u, 4u, 5u};  // expert 3 empty
+        for (uint32_t e : active_experts) {
+            uint8_t* w1e = env.w4_l1.data() + w4_l1_expert_byte_offset(e, H, I);
+            uint8_t* w2e = env.w4_l2.data() + w4_l2_expert_byte_offset(e, H, I);
+            set_w4_elem(w1e, H, 0u, 0u, 0x2u);
+            set_w4_elem(w1e, H, 0u, 256u, 0x2u);
+            set_w4_elem(w1e, H, 0u, 4u * kBlockN + 0u, 0x2u);
+            set_w4_elem(w1e, H, 0u, 4u * kBlockN + 256u, 0x2u);
+            set_w4_elem(w2e, I, 0u, e, 0x2u);
+            set_w4_elem(w2e, I, 4u * 256u, kBlockN + e, 0x2u);
+        }
+        env.shared_w1.data()[weight_tile_byte_offset(0u, 0u, H) + 0u * 32u + 0u] = 0x38u;
+        env.shared_w1.data()[weight_tile_byte_offset(0u, 0u, H) + 256u * 32u + 0u] = 0x38u;
+        env.shared_w2.data()[weight_tile_byte_offset(0u, 0u, F * I) + 12u * 32u + 0u] = 0x38u;
+        for (uint32_t t = 0u; t < 4u; ++t) {
+            env.input_x.data()[static_cast<size_t>(t) * H + 0u] = 0x38u;
+        }
+        std::memset(region_ptr<uint8_t>(env.cfg.workspace_base, env.cfg.regions.sf1, 0u),
+                    0x7f, env.cfg.regions.sf1.bytes);
+
+        std::vector<BlockSpec> blocks = {
+            {1u, kNone, 0u, 4u, {}},
+            {0u, 0u, 0u, 2u, {0.5f, 0.5f}},
+            {0u, 1u, 0u, 2u, {0.5f, 0.5f}},
+            {0u, 2u, 0u, 2u, {0.5f, 0.5f}},
+            {0u, 4u, 0u, 2u, {0.5f, 0.5f}},
+            {0u, 5u, 0u, 2u, {0.5f, 0.5f}},
+        };
+        for (uint32_t b = 1u; b < blocks.size(); ++b) {
+            for (uint32_t m = 0u; m < blocks[b].valid; ++m) {
+                *region_ptr<uint8_t>(env.cfg.workspace_base, env.cfg.regions.x1, x1_byte_offset(b, m, 0u, H)) = 0x38u;
+            }
+        }
+
+        env.publish_dispatch_snapshot(blocks);
+        env.run_wgs_threads(/*inject_abort=*/false, /*external_disp=*/c.use_bit27_rot8);
+
+        CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u) == 17u);
+        CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.s_end, 0u) == 17u);
+        CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u) == 17u);
+        for (uint32_t e = 0u; e < L; ++e) {
+            CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e) == 1u);
+            CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e) == 1u);
+            CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_free, e) == 17u);
+            CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_free, e) == 17u);
+        }
+        const uint16_t* z = region_ptr<const uint16_t>(env.cfg.workspace_base, env.cfg.regions.z, 0u);
+        for (uint32_t m = 0u; m < 4u; ++m) {
+            CHECK(std::fabs(bf16_to_f32(z[z_elem_offset(0u, m, 0u, 12u, H)]) - 0.75f) < 1e-4f);
+        }
+        for (uint32_t b = 1u; b < blocks.size(); ++b) {
+            const uint32_t e = blocks[b].expert;
+            for (uint32_t m = 0u; m < blocks[b].valid; ++m) {
+                CHECK(bf16_to_f32(z[z_elem_offset(b, m, 0u, e, H)]) == 0.375f);
+                CHECK(bf16_to_f32(z[z_elem_offset(b, m, 1u, e, H)]) == 0.375f);
+            }
+        }
+    }
+    std::printf("[PASS] test_wgs_ring2_ring3_and_halfdom_locality (OldRing & bit27+rot8 x Ring2/Ring3 + SwiGLU-HalfA + AutoL2)\n");
+}
+
 }  // namespace
 
 int main() {
     test_readme_examples();
     test_l7_rotation_empty_and_f2_shared_zerocopy();
     test_three_pool_abort();
+    test_ring2_ring3_and_halfdom_locality();
     std::printf("ALL Stage 2 W+G+S CPU 3-pool integration tests PASSED.\n");
     return 0;
 }

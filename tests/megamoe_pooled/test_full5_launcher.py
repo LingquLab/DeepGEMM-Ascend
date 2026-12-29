@@ -94,6 +94,55 @@ class Full5LauncherTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             launcher.parse_args(["--nnodes", "4", "--master-addr", "192.0.2.10", "--split32", "1"])
 
+    def test_w_rotate_and_spsc_1word_flags(self):
+        # Default enables 6-slot + bit 27 1-word 64b SPSC + bit 28 SwiGLU-HalfA + bit 29 AutoL2
+        # + 16-AIV Pool W sbsr + 1 KiB small-grain W4 read + strict tail SharedGMM2
+        args_def = launcher.parse_args(["--nnodes", "1", "--local-ranks", "1", "--dry-run"])
+        plan_def = launcher.launch_plan(args_def)
+        argv_def = plan_def["processes"][0]["argv"]
+        self.assertEqual(argv_def[argv_def.index("--gmm-opt") + 1], "1039896835")
+        self.assertEqual(argv_def[argv_def.index("--w-rotate") + 1], "0")
+        self.assertEqual(argv_def[argv_def.index("--w-sbsr") + 1], "1")
+        self.assertEqual(argv_def[argv_def.index("--w-read-grain") + 1], "3")
+        self.assertEqual(argv_def[argv_def.index("--w-throttle-e1") + 1], "0")
+        self.assertEqual(argv_def[argv_def.index("--tail-sh2") + 1], "2")
+        self.assertNotIn("--w-rotate-gran", argv_def)
+
+        # Explicit CLI override back to legacy defaults (--w-rotate 0, --w-sbsr 0, --tail-sh2 0)
+        args_ovr = launcher.parse_args([
+            "--nnodes", "1", "--local-ranks", "1",
+            "--gmm-opt", "31183331", "--w-rotate", "0",
+            "--w-sbsr", "0", "--w-read-grain", "0", "--tail-sh2", "0", "--dry-run",
+        ])
+        plan_ovr = launcher.launch_plan(args_ovr)
+        argv_ovr = plan_ovr["processes"][0]["argv"]
+        self.assertEqual(argv_ovr[argv_ovr.index("--gmm-opt") + 1], "31183331")
+        self.assertEqual(argv_ovr[argv_ovr.index("--w-rotate") + 1], "0")
+        self.assertEqual(argv_ovr[argv_ovr.index("--w-sbsr") + 1], "0")
+        self.assertEqual(argv_ovr[argv_ovr.index("--w-read-grain") + 1], "0")
+        self.assertEqual(argv_ovr[argv_ovr.index("--tail-sh2") + 1], "0")
+        self.assertNotIn("--w-rotate-gran", argv_ovr)
+
+        # Explicit custom Ring2 + KeepZ + w-rotate=4 + throttle-e1 tuning
+        args = launcher.parse_args([
+            "--nnodes", "1", "--local-ranks", "1",
+            "--gmm-opt", "2113655271", "--w-rotate", "4", "--w-rotate-gran", "3",
+            "--w-rotate-fast-e0", "1", "--w-rotate-backoff", "1",
+            "--w-sbsr", "0", "--w-read-grain", "2", "--w-throttle-e1", "1",
+            "--tail-sh2", "1", "--dry-run",
+        ])
+        plan = launcher.launch_plan(args)
+        argv0 = plan["processes"][0]["argv"]
+        self.assertEqual(argv0[argv0.index("--gmm-opt") + 1], "2113655271")
+        self.assertEqual(argv0[argv0.index("--w-rotate") + 1], "4")
+        self.assertEqual(argv0[argv0.index("--w-rotate-gran") + 1], "3")
+        self.assertEqual(argv0[argv0.index("--w-rotate-fast-e0") + 1], "1")
+        self.assertEqual(argv0[argv0.index("--w-rotate-backoff") + 1], "1")
+        self.assertEqual(argv0[argv0.index("--w-sbsr") + 1], "0")
+        self.assertEqual(argv0[argv0.index("--w-read-grain") + 1], "2")
+        self.assertEqual(argv0[argv0.index("--w-throttle-e1") + 1], "1")
+        self.assertEqual(argv0[argv0.index("--tail-sh2") + 1], "1")
+
 
 if __name__ == "__main__":
     unittest.main()

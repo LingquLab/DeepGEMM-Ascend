@@ -120,6 +120,18 @@ __aicore__ constexpr uint32_t block_gen_for_b(uint32_t b, uint32_t B) { return b
 __aicore__ constexpr uint32_t weight_slot_for_expert(uint32_t local_expert) { return weight_slot(local_expert); }
 __aicore__ constexpr uint32_t weight_round_for_expert(uint32_t local_expert) { return weight_round(local_expert); }
 
+// Half-domain N-tile split shared by Pool W (bit 17) and Pool G (claim_dom0 / claim_dom1):
+// Half 0 owns [0, split_n), Half 1 owns [split_n, num_tiles).
+// When parity_alt is true (bit 19) and num_tiles >= 2 is odd, odd parity_key flips ceil/floor
+// (e.g. A_routed=9: even experts 0,2,4 -> 5:4; odd experts 1,3,5 -> 4:5), achieving exact
+// 50:50 half-domain compute and L2 weight balance across every (2k, 2k+1) expert pair.
+__aicore__ constexpr uint32_t half_domain_split_n(
+    uint32_t num_tiles, uint32_t parity_key, bool parity_alt
+) {
+    if (num_tiles <= 1u) return num_tiles;
+    return (parity_alt && ((parity_key & 1u) != 0u)) ? (num_tiles / 2u) : ((num_tiles + 1u) / 2u);
+}
+
 // -----------------------------------------------------------------------------
 // 64-bit byte/element offset helpers (authoritative across all five pools)
 // -----------------------------------------------------------------------------

@@ -99,6 +99,11 @@ inline constexpr uint32_t kFlagFusedDispatchCombine32 = 1u << 7;
 // Combine Send workers 8..14) for intra-node Combine traffic instead of MTE
 // or shared CLOS QPs (zero IPC peerMems dependency, dedicated intra-node link).
 inline constexpr uint32_t kFlagCombineFullmesh7x1 = 1u << 12;
+// Optional RunConfig::flags[30..31] toggles for 6-slot SharedGMM2 tail-overlap with Combine:
+//   - bit 30: defer SharedGMM2 to tail (gap-fill 1 block only when AIC backlog <= 4 tiles)
+//   - bit 31: strict tail (hold all SharedGMM2 until all Routed GMM2 blocks are staged)
+inline constexpr uint32_t kFlagGmmTailSharedGmm2 = 1u << 30;
+inline constexpr uint32_t kFlagGmmTailSharedStrict = 1u << 31;
 inline constexpr uint32_t kFusedDispatchCombinePoolSize = 32u;
 #ifndef DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS
 #define DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS 16u
@@ -108,6 +113,25 @@ inline constexpr uint32_t kFusedCombineReduceWorkers =
     kFusedDispatchCombinePoolSize - kFusedCombineSendWorkers;
 static_assert(kFusedCombineSendWorkers >= 1u &&
               kFusedCombineSendWorkers < kFusedDispatchCombinePoolSize);
+
+// Optional RunConfig::reserved (--gmm-opt) bits ported from megamoe-ring2-halfdom
+// (assigned to unused bits 2 and 28..31 to avoid colliding with existing bits 0..27):
+//   bit 2  (4)          : Keep Z=NORMAL_FIRST_VICTIM when kGmmOptAutoL2Cache is set (5-pool A/B)
+//   bit 28 (268435456)  : SwiGLU half-domain a-split matching GMM1 split_n (local-Die GU Close Hit)
+//   bit 29 (536870912)  : Auto L2 policy (GMM2 Z=NOTALLOC_CLEAN unless bit 2 set; StealNAK=NOTALLOC_KEEP)
+//   bit 30 (1073741824) : Lock-free WPool 2-slot ring (67.5 MiB) + w1_free/w2_free backpressure + tail-only SharedGMM2
+//   bit 31 (2147483648) : Lock-free WPool 3-slot ring (101.25 MiB) + w1_free/w2_free backpressure + tail-only SharedGMM2
+inline constexpr uint32_t kGmmOptAutoL2KeepZ    = 1u << 2;
+inline constexpr uint32_t kGmmOptSwigluHalfDomA = 1u << 28;
+inline constexpr uint32_t kGmmOptAutoL2Cache    = 1u << 29;
+inline constexpr uint32_t kGmmOptWPoolRing2     = 1u << 30;
+inline constexpr uint32_t kGmmOptWPoolRing3     = 1u << 31;
+
+__aicore__ constexpr uint32_t wpool_ring_slots(uint32_t reserved) {
+    if ((reserved & kGmmOptWPoolRing2) != 0u) return 2u;
+    if ((reserved & kGmmOptWPoolRing3) != 0u) return 3u;
+    return 0u;
+}
 
 __aicore__ constexpr uint32_t compute_early_shared_blocks(
     uint32_t num_shared_experts, uint32_t num_tokens, uint32_t num_block_slots

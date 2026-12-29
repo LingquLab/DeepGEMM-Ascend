@@ -863,7 +863,7 @@ struct Engine {
                 // w_end != epoch, or dynamic 5-pool pool already exhausted),
                 // publish ReduceDone right alongside NotifyDone so S1..S(send-1)
                 // never straggle past C_data_done.
-                const bool collab_5pool = (io.load_relaxed(io.run.regions.w_end) == io.run.epoch);
+                const bool collab_5pool = sentinel_5pool_ready();
                 const bool dyn_5pool = collab_5pool && workers > 1u && g.reduce >= 16u;
                 const bool skip_collab_reduce = dyn_5pool
                     ? (io.run.shape.num_tokens == 0u ||
@@ -1078,6 +1078,10 @@ struct Engine {
 
     __aicore__ bool is_sentinel_reduce() const {
         return io.uses_sentinel_reduce();
+    }
+    __aicore__ bool sentinel_5pool_ready() const {
+        return (io.load_relaxed(io.run.regions.w_end) == io.run.epoch) ||
+               (is_fused_dc32(io.run) && io.load_relaxed(io.run.regions.d_end) == io.run.epoch);
     }
 
     __aicore__ bool is_reduce_pipeline() const {
@@ -1422,7 +1426,7 @@ struct Engine {
             // Pool W helpers join via atomic chunk stealing. Standalone (w_end !=
             // epoch) preserves static Stage 15E strided assignment.
             if (!sentinel_initialized) {
-                const bool w_done = (io.load_relaxed(run.regions.w_end) == run.epoch);
+                const bool w_done = sentinel_5pool_ready();
                 const bool g_done = (io.load_relaxed(run.regions.g_end) == run.epoch);
                 if ((!w_done && !g_done) ||
                     io.load_relaxed(run.regions.route_ready) != run.epoch) {
@@ -1734,7 +1738,7 @@ struct Engine {
                     if (!failed && id > 0u && !reduced) {
                         if (is_sentinel_reduce()) {
                             if (!sentinel_initialized &&
-                                io.load_relaxed(io.run.regions.w_end) == io.run.epoch &&
+                                sentinel_5pool_ready() &&
                                 io.load_relaxed(io.run.regions.route_ready) == io.run.epoch) {
                                 io.acquire_barrier();
                                 init_sentinel_state(true, true);

@@ -1,0 +1,260 @@
+{
+  "date_utc": "2026-12-30",
+  "pr_candidate_branch": "origin/codex/megamoe-pooled-wgs-v2-c1",
+  "pr_candidate_commit": "4ea561597d5367415b84d9e9283541ac9e6896f8",
+  "target_branch": "origin/codex/megamoe-pooled-dev",
+  "target_base_commit": "9b1b14e",
+  "parent_verified_commit": "d815f401975ec66fcf171aa517eb97bd112c318b",
+  "diff_vs_d815f40": {
+    "files_changed": 1,
+    "path": "tests/megamoe_pooled/full5_distributed_host.cpp",
+    "sha256": "ca7cc8c88ec38e25b8f34a9b4e1d2aadaa879b39ee0fadc6641f4ce37599332a",
+    "device_binary_delta_bytes": 0,
+    "change": "Set default --early-w-reduce=1 and --send-early-reduce=1"
+  },
+  "verdict": "GO",
+  "build": {
+    "full5_distributed.o_bytes": 1338472,
+    "full5_distributed_profiled.o_bytes": 1699832,
+    "full5_distributed_host_bytes": 225024,
+    "combine_plain_o_bytes": 227936,
+    "combine_plain_host_bytes": 150008,
+    "combine_light_o_bytes": 258408,
+    "combine_light_host_bytes": 150920
+  },
+  "gate1_full5_shared1": {
+    "flags": "0x25f9c4",
+    "default_b1_b2_confirmed": true,
+    "verify_epochs_pass": 2,
+    "verify_ranks": 64,
+    "verify_elems": 335544320,
+    "verify_max_abs": [
+      0.022949,
+      0.015259
+    ],
+    "verify_max_rel": [
+      1.0,
+      1.0
+    ],
+    "uncontested_d815f40_byte_identical_device_back8_20r": {
+      "all_ranks_mean_us": 686.64,
+      "slowest_p50_us": 694.1,
+      "slowest_mean_us": 693.8,
+      "slowest_p95_us": 696.47,
+      "iter_max_range_us": [
+        691.05,
+        696.47
+      ],
+      "ep10_c_end_minus_g_end_us": 47.24,
+      "ep10_rd_minus_dd_us": 14.75
+    },
+    "uncontested_d815f40_byte_identical_device_front8_20r": {
+      "all_ranks_mean_us": 686.59,
+      "slowest_p50_us": 693.49,
+      "slowest_mean_us": 693.6,
+      "slowest_p95_us": 697.26,
+      "iter_max_range_us": [
+        690.61,
+        697.26
+      ]
+    },
+    "pr_4ea5615_shared_chassis_runs": {
+      "run1_iter_max_min_us": 692.65,
+      "run1_iter_max_max_us": 1359.74,
+      "run2_iter_max_min_us": 694.61,
+      "run2_iter_max_max_us": 1384.91,
+      "note": "Concurrent external EP64 job on the paired 8-node half of the same dual-chassis pair caused ~2x step on colliding iterations; uncontested iterations matched 692.65-694.61 us."
+    }
+  },
+  "gate2_full5_shared0": {
+    "flags": "0x2599c4",
+    "verify_epochs_pass": 2,
+    "verify_ranks": 64,
+    "verify_elems": 335544320,
+    "verify_max_rel": [
+      0.003891,
+      0.003891
+    ],
+    "verify_max_abs": [
+      0.015137,
+      0.007812
+    ],
+    "cold_l2_20r": {
+      "all_ranks_mean_us": 671.98,
+      "slowest_p50_us": 679.22,
+      "slowest_mean_us": 679.46,
+      "slowest_p95_us": 683.08,
+      "iter_max_range_us": [
+        677.05,
+        683.08
+      ],
+      "glitches": 0
+    },
+    "profile_8r": {
+      "all_ranks_mean_us": 674.62,
+      "slowest_p50_us": 681.11,
+      "slowest_mean_us": 681.55,
+      "slowest_p95_us": 690.09,
+      "iter_max_range_us": [
+        678.18,
+        690.09
+      ],
+      "glitches": 0
+    },
+    "ep10_64r": {
+      "wall_us": {
+        "min": 670.08,
+        "p50": 680.5,
+        "mean": 680.37,
+        "p95": 685.73,
+        "max": 688.07
+      },
+      "d_end_us": {
+        "min": 167.03,
+        "p50": 168.45,
+        "mean": 168.74,
+        "p95": 170.54,
+        "max": 173.1
+      },
+      "w_end_us": {
+        "min": 451.1,
+        "p50": 463.37,
+        "mean": 465.14,
+        "p95": 481.73,
+        "max": 488.03
+      },
+      "s_end_us": {
+        "min": 593.71,
+        "p50": 598.33,
+        "mean": 598.39,
+        "p95": 603.94,
+        "max": 608.21
+      },
+      "g_end_us": {
+        "min": 594.17,
+        "p50": 598.79,
+        "mean": 598.84,
+        "p95": 604.46,
+        "max": 608.75
+      },
+      "c_first_reduce_us": {
+        "min": 590.12,
+        "p50": 601.4,
+        "mean": 601.19,
+        "p95": 608.67,
+        "max": 610.16
+      },
+      "dd_minus_g_us": {
+        "min": 58.39,
+        "p50": 67.86,
+        "mean": 67.47,
+        "p95": 74.06,
+        "max": 76.25
+      },
+      "rd_minus_dd_us": {
+        "min": 1.37,
+        "p50": 11.21,
+        "mean": 11.24,
+        "p95": 17.43,
+        "max": 17.76
+      },
+      "c_end_minus_rd_us": {
+        "min": 2.59,
+        "p50": 2.79,
+        "mean": 2.81,
+        "p95": 3.01,
+        "max": 3.26
+      },
+      "c_end_minus_g_us": {
+        "min": 71.93,
+        "p50": 81.55,
+        "mean": 81.53,
+        "p95": 86.89,
+        "max": 89.58
+      }
+    },
+    "trace_audit": {
+      "rank0": {
+        "c_tids": 48,
+        "max_ev": 48,
+        "ov_arg": 0,
+        "neg": 0,
+        "c_overlaps": 0,
+        "C_SendShared": 0,
+        "C_DrainMte_mean_us": 1.98,
+        "C_TailWait_p50_us": 0.82,
+        "C_ReduceHit_mean_us": 1.41,
+        "C_ReduceHit_p50_us": 1.05,
+        "C_ReduceMiss": 5,
+        "pre_dd_tokens": 1002,
+        "pre_dd_pct": 97.9
+      },
+      "slowest_rank21": {
+        "c_tids": 48,
+        "max_ev": 46,
+        "ov_arg": 0,
+        "neg": 0,
+        "c_overlaps": 0,
+        "C_SendShared": 0,
+        "C_DrainMte_mean_us": 1.81,
+        "C_TailWait_p50_us": 1.01,
+        "C_ReduceHit_mean_us": 1.45,
+        "C_ReduceHit_p50_us": 1.03,
+        "C_ReduceMiss": 5,
+        "pre_dd_tokens": 980,
+        "pre_dd_pct": 95.7
+      }
+    }
+  },
+  "gate3_standalone_combine_64p": {
+    "mte_plain": {
+      "ranks_pass": 64,
+      "round_pass": 320,
+      "status": "PASS"
+    },
+    "auto_plain_smoke": {
+      "ranks_pass": 64,
+      "round_pass": 192,
+      "status": "PASS"
+    },
+    "mte_light_run1": {
+      "ranks_pass": 64,
+      "round_pass": 1600,
+      "measured_epochs": 20,
+      "slowest_done_us": {
+        "min": 230.6,
+        "p50": 234.7,
+        "mean": 389.51,
+        "p95": 868.86,
+        "max": 2683.27
+      },
+      "slowest_exit_us": {
+        "min": 232.06,
+        "p50": 236.11,
+        "mean": 391.16,
+        "p95": 870.31,
+        "max": 2684.68
+      }
+    },
+    "mte_light_run2": {
+      "ranks_pass": 64,
+      "round_pass": 1600,
+      "measured_epochs": 20,
+      "slowest_done_us": {
+        "min": 230.78,
+        "p50": 233.16,
+        "mean": 362.24,
+        "p95": 877.15,
+        "max": 880.13
+      },
+      "slowest_exit_us": {
+        "min": 232.21,
+        "p50": 234.46,
+        "mean": 363.67,
+        "p95": 878.47,
+        "max": 881.46
+      }
+    },
+    "note": "64/64 bit-exact PASS across all 3 standalone suites; p50 (233.16-234.46 us) and min (230.60-232.21 us) confirm zero code regression; tail p95/mean spikes match the concurrent external cross-chassis workload on the paired 8-node half."
+  }
+}

@@ -282,8 +282,7 @@ struct Observer : c::DeviceIO {
             return false;
         const uint32_t rows_sent = urma_count + mte_count + mesh_count;
         send_rows += rows_sent;
-        if (urma_count) Base::flush_simt_urma(urma_count);
-        if (mesh_count) Base::flush_simt_mesh(mesh_count);
+        Base::flush_simt_pair(urma_count, mesh_count);
         if (mte_count && !did_defer) Base::submit_simt_mte(mte_count);
         if (wt != nullptr) {
             bool any_shared = false;
@@ -295,6 +294,19 @@ struct Observer : c::DeviceIO {
                        count ? batch[0].block : 0u, rows_sent);
         }
         return true;
+    }
+    __aicore__ void commit_prebuilt_block(bool sq_staged, uint32_t block_id,
+                                          uint32_t urma_count, uint32_t mesh_count,
+                                          uint32_t mte_count) {
+        flush_tail_wait();
+        const auto t0 = now();
+        if (!sending) { mark(first_send, t0); sending = true; }
+        const uint32_t rows_sent = urma_count + mte_count + mesh_count;
+        send_rows += rows_sent;
+        Base::commit_prebuilt_block(sq_staged, block_id, urma_count, mesh_count, mte_count);
+        if (wt != nullptr) {
+            emit_event(t0, now(), CombineTraceKind::kSendBatch, block_id, rows_sent);
+        }
     }
     __aicore__ void drain_mte(c::DrainReason why) {
         flush_tail_wait();
@@ -620,12 +632,11 @@ struct Observer : c::DeviceIO {
                                           &mesh_count, mesh_goals))
             return false;
         send_rows += urma_count + mte_count + mesh_count;
-        if (urma_count) {
+        {
             const uint32_t before = Base::data.committed;
-            Base::flush_simt_urma(urma_count);
-            record_commit(before);
+            Base::flush_simt_pair(urma_count, mesh_count);
+            if (urma_count) record_commit(before);
         }
-        if (mesh_count) Base::flush_simt_mesh(mesh_count);
         const auto after_urma = now();
         const auto urma_elapsed = after_urma - start;
         send_ticks += urma_elapsed;
@@ -637,6 +648,31 @@ struct Observer : c::DeviceIO {
             diagnostics[mte_send_ticks] += mte_elapsed;
         }
         return true;
+    }
+    __aicore__ void commit_prebuilt_block(bool sq_staged, uint32_t block_id,
+                                          uint32_t urma_count, uint32_t mesh_count,
+                                          uint32_t mte_count) {
+        const auto start = now();
+        if (!sent) { mark(first_send, start); sent = true; }
+        send_rows += urma_count + mte_count + mesh_count;
+        const uint32_t before = Base::data.committed;
+        if (sq_staged) {
+            Base::ring_staged_simt_pair(urma_count, mesh_count);
+        } else {
+            Base::flush_simt_pair(urma_count, mesh_count);
+        }
+        if (urma_count) record_commit(before);
+        const auto after_urma = now();
+        const auto urma_elapsed = after_urma - start;
+        send_ticks += urma_elapsed;
+        diagnostics[urma_send_ticks] += urma_elapsed;
+        if (mte_count) {
+            Base::submit_simt_mte(mte_count);
+            const auto mte_elapsed = now() - after_urma;
+            send_ticks += mte_elapsed;
+            diagnostics[mte_send_ticks] += mte_elapsed;
+        }
+        (void)block_id;
     }
     __aicore__ void count_polls(bool inner, uint32_t budget = c::kCqPollBudget) {
         const auto before = Base::data.cq_tail;

@@ -31,6 +31,18 @@ struct PendingCompletion {
     uint32_t mesh_goal;
     uint32_t block;
 };
+
+struct PrebuiltSlot {
+    PreparedBlock item{};
+    uint32_t gen = 0u;
+    uint32_t urma_count = 0u;
+    uint32_t mesh_count = 0u;
+    uint32_t mte_count = 0u;
+    uint32_t block_goal = 0u;
+    uint32_t mesh_goal = 0u;
+    bool sq_staged = false;
+    bool active = false;
+};
 inline constexpr uint32_t kLocalStopInterval = 16u;
 inline constexpr uint32_t kFullStopInterval = 128u;
 
@@ -44,6 +56,7 @@ struct Engine {
     ReduceRange tokens;
     uint32_t next_token, next_peer, abort_peer = 0;
     CombinePushState push{};
+    PrebuiltSlot prebuilt{};
     PendingCompletion pending[kPendingBlocks];
     uint32_t head = 0, pending_count = 0;
     uint32_t next_block = 0, high_water = 0, submitted = 0, probe_offset = 1;
@@ -498,6 +511,7 @@ struct Engine {
             }
         }
         if (!ready_count) return 0;
+        prebuilt.active = false;
         io.acquire_barrier();
         const bool fast_descs = io.prepare_blocks_list(ready_slots, ready_count);
         uint32_t count = 0u, ub_used = 0u;
@@ -715,6 +729,62 @@ struct Engine {
         if (all_seen) shared_pre_skipped = true;
     }
 
+    // Opt 3: While idle polling g_done, pre-load RowDesc and build CLOS+FullMesh
+    // WQEs into UB for the next unsent Routed block whose plan_ready is already
+    // visible. When it is the final unsent block (limit - submitted == 1), also
+    // stage the WQEs into GM SQ so g_done arrival rings the Doorbell in <0.3 us.
+    __aicore__ void try_prebuild_next_block(uint32_t slots, uint32_t limit) {
+        if constexpr (requires { io.supports_prebuild_wqe(); }) {
+            if (!io.supports_prebuild_wqe() || push.active || failed || submitted >= limit) return;
+            const bool is_final = (limit != kNone && (limit - submitted) == 1u);
+            if (prebuilt.active) {
+                if (!prebuilt.sq_staged && is_final) {
+                    io.stage_simt_pair_to_sq(prebuilt.urma_count, prebuilt.mesh_count);
+                    prebuilt.sq_staged = true;
+                }
+                return;
+            }
+            const auto& shape = io.run.shape;
+            uint32_t window = slots < kOooWindow ? slots : kOooWindow;
+            if (limit != kNone && limit - next_block < window) window = limit - next_block;
+            uint32_t scanned = 0u;
+            for (uint32_t off = 0u; off < window && scanned < 16u; ++off) {
+                const uint32_t b = next_block + off;
+                if (already_submitted(b)) continue;
+                ++scanned;
+                const uint32_t s = block_slot(b, slots);
+                const uint32_t gen = block_gen(b, slots);
+                const uint32_t ready = io.load_relaxed(io.run.regions.plan_ready, s);
+                if (ready != gen) continue;
+                if (io.load_relaxed(io.run.regions.g_done, s) >= gen) return;
+                io.acquire_barrier();
+                const auto block = io.block(s);
+                if (block.epoch != io.run.epoch || block.b != b || block.kind != 0u ||
+                    !block.valid || block.valid > kBlockM || block.expert >= shape.local_experts()) {
+                    continue;
+                }
+                const auto segment = partition_block(block.valid, block.b, block.kind,
+                                                     id, g.send, shape.num_ranks, io.run.flags);
+                const bool has_work = (segment.end > segment.begin) ||
+                                      (io.has_fullmesh() && block.valid > 0u);
+                if (!has_work) continue;
+                PreparedBlock cand{block.b, s, segment.begin, segment.end, block.kind, 0u, block.valid};
+                io.prepare_rows_batch(&cand, 1u);
+                uint32_t urma_count = 0u, mesh_count = 0u, mte_count = 0u;
+                uint32_t block_goal = 0u, mesh_goal = 0u;
+                if (io.prebuild_simt_block(&cand, is_final, urma_count, mesh_count,
+                                           mte_count, block_goal, mesh_goal)) {
+                    prebuilt = {cand, gen, urma_count, mesh_count, mte_count,
+                                block_goal, mesh_goal, is_final, true};
+                } else if (io.transport_error()) {
+                    fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0,
+                         io.transport_error());
+                }
+                return;
+            }
+        }
+    }
+
     __aicore__ DrainReason push_burst(uint32_t slots, uint32_t limit) {
         if (!shared_pre_skipped && can_skip_shared_before_g_done(slots)) {
             skip_early_shared_blocks(slots);
@@ -724,6 +794,76 @@ struct Engine {
         // or when the queue of outstanding completion goals is full.
         for (uint32_t i = 0; i < kPendingBlocks && pending_count < kPendingBlocks &&
              submitted < limit && !failed; ) {
+            if constexpr (requires { io.supports_prebuild_wqe(); }) {
+                if (!push.active && prebuilt.active) {
+                    const uint32_t gd = io.load_relaxed(io.run.regions.g_done, prebuilt.item.slot);
+                    if (gd > prebuilt.gen) {
+                        prebuilt.active = false;
+                        fail(ErrorCode::kGenerationError, ObjectKind::kLogicalBlock,
+                             prebuilt.item.slot, prebuilt.gen, gd);
+                        return interruption();
+                    }
+                    if (gd == prebuilt.gen) {
+                        io.acquire_barrier();
+                        if (rows_since_stop >= kFullStopInterval) {
+                            rows_since_stop = 0u;
+                            if (worker_stopped(StopSite::segment)) {
+                                prebuilt.active = false;
+                                return interruption();
+                            }
+                        } else if (io.local_stopped()) {
+                            prebuilt.active = false;
+                            return interruption();
+                        }
+                        io.begin_slot();
+                        io.commit_prebuilt_block(prebuilt.sq_staged, prebuilt.item.block,
+                                                 prebuilt.urma_count, prebuilt.mesh_count,
+                                                 prebuilt.mte_count);
+                        io.end_slot();
+                        if (io.transport_error()) {
+                            prebuilt.active = false;
+                            fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0,
+                                 io.transport_error());
+                            return interruption();
+                        }
+                        const uint32_t b = prebuilt.item.block;
+                        const uint32_t goal = prebuilt.block_goal;
+                        const uint32_t mgoal = prebuilt.mesh_goal;
+                        if (goal || mgoal) first_data_flushed = true;
+                        if (io.mte_idle() && io.completed(goal, mgoal)) {
+                            if (!acknowledge(b)) { prebuilt.active = false; return interruption(); }
+                        } else {
+                            pending[(head + pending_count) % kPendingBlocks] = {goal, mgoal, b};
+                            ++pending_count;
+                        }
+                        io.submitted_block(b != next_block, pending_count);
+                        mark_submitted(b);
+                        rows_since_stop += prebuilt.item.end - prebuilt.item.begin;
+                        prebuilt.active = false;
+                        const bool window = needs_window_drain();
+                        if (pending_count && (!window || submitted % kPollEveryBlocks == 0u)) {
+                            if (window && !io.mte_idle()) io.drain_mte(DrainReason::window);
+                            io.poll_data();
+                            if (io.transport_error()) {
+                                fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0,
+                                     io.transport_error());
+                                return interruption();
+                            }
+                            if (window && !retire()) return interruption();
+                        }
+                        ++i;
+                        probe_offset = 1u;
+                        continue;
+                    }
+                    if (prebuilt.sq_staged) {
+                        if (!io.mte_idle()) {
+                            io.drain_mte(DrainReason::wait);
+                            if (!retire()) return DrainReason::abort;
+                        }
+                        return DrainReason::wait;
+                    }
+                }
+            }
             const uint32_t before = next_block;
             if (!push.active && (next_block >= high_water || io.supports_simt_batch())) {
                 uint32_t budget = kPendingBlocks - i;
@@ -752,6 +892,7 @@ struct Engine {
                         io.load_relaxed(io.run.regions.g_done, block_slot(next_block, slots)) ==
                             block_gen(next_block, slots);
                     if (head_ready) {
+                        prebuilt.active = false;
                         count = probe_batch(slots, limit, budget, batch);
                     }
                 }
@@ -875,10 +1016,21 @@ struct Engine {
                             if (!retire()) return DrainReason::abort;
                         }
                         io.flush_data(4u);
-                        return DrainReason::wait;
+                        if (pending_count) {
+                            io.poll_data();
+                            if (io.transport_error()) {
+                                fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0,
+                                     io.transport_error());
+                                return DrainReason::abort;
+                            }
+                            if (!retire()) return DrainReason::abort;
+                        }
+                        try_prebuild_next_block(slots, limit);
+                        return failed ? DrainReason::abort : DrainReason::wait;
                     }
                 }
             } else {
+                prebuilt.active = false;
                 io.begin_slot();
                 if (!push.active) probe(block_slot(next_block, slots), true);
                 const bool proceed = !push.active || transfer(false);
@@ -1740,6 +1892,7 @@ struct Engine {
 
         if (sentinel_remaining == 0u) {
             prefetch_primed = false;
+            prebuilt.active = false;
             io.finish_reduce();
             sentinel_stage = 0u;
             sentinel_any_launched = false;
@@ -1797,6 +1950,7 @@ struct Engine {
         }
         if (next_token >= tokens.end) {
             prefetch_primed = false;
+            prebuilt.active = false;
             io.finish_reduce();
             if (worker_stopped(StopSite::reduce)) return;
             io.private_store(p.reduce_done + reduce_id, io.run.epoch);
@@ -1835,6 +1989,7 @@ struct Engine {
                 pool_stop_published = true;
             }
             prefetch_primed = false;
+            prebuilt.active = false;
             io.finish_reduce();
             if (!io.mte_idle()) io.drain_mte(DrainReason::abort);
             const bool ended = check_d_end();

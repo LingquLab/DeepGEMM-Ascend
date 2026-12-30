@@ -154,7 +154,7 @@ struct DeviceIO {
         any_bad = false;
         if (!async_mte || !mte_ops.ub.simt || !window || window > kOooWindow || window > slots) return false;
         auto* out = reinterpret_cast<__ubuf__ uint32_t*>(
-            static_cast<uintptr_t>(mte_ops.ub.simt + kSimtWqeOutOffset));
+            static_cast<uintptr_t>(kSimtReadyResultOffset));
         auto* pr_base = signal_ptr(run.workspace_base, run.regions.plan_ready, 0u);
         auto* gd_base = signal_ptr(run.workspace_base, run.regions.g_done, 0u);
         fence<PIPE_S, PIPE_V>(7u);
@@ -725,6 +725,64 @@ struct DeviceIO {
         }
     }
 
+    __aicore__ void stage_simt_pair_to_sq(uint32_t urma_count, uint32_t mesh_count) {
+        if (!urma_count && !mesh_count) return;
+        ensure_mte3_non_atomic();
+        if (urma_count) data.stage_external_mte3(simt_wqe_out(), urma_count, true);
+        if (mesh_count) mesh.stage_external_mte3(simt_mesh_wqe_out(), mesh_count, true);
+        fence<PIPE_MTE3, PIPE_S>(6u);
+        asc_sync_data_barrier(DSB_DDR);
+    }
+
+    __aicore__ void ring_staged_simt_pair(uint32_t urma_count, uint32_t mesh_count) {
+        if (urma_count) data.ring_staged_external(urma_count);
+        if (mesh_count) mesh.ring_staged_external(mesh_count);
+    }
+
+    __aicore__ void flush_simt_pair(uint32_t urma_count, uint32_t mesh_count) {
+        if (!urma_count && !mesh_count) return;
+        stage_simt_pair_to_sq(urma_count, mesh_count);
+        ring_staged_simt_pair(urma_count, mesh_count);
+    }
+
+    __aicore__ bool supports_prebuild_wqe() const {
+        return supports_simt_batch() && ((run.reserved & 1024u) != 0u);
+    }
+
+    __aicore__ bool prebuild_simt_block(const PreparedBlock* item, bool stage_to_sq,
+                                        uint32_t& urma_count, uint32_t& mesh_count,
+                                        uint32_t& mte_count, uint32_t& block_goal,
+                                        uint32_t& mesh_goal) {
+        uint32_t total_rows = 0u;
+        bool did_defer = false;
+        urma_count = 0u;
+        mesh_count = 0u;
+        mte_count = 0u;
+        block_goal = 0u;
+        mesh_goal = 0u;
+        if (!run_simt_prepare_batch(item, 1u, total_rows, urma_count, mte_count,
+                                    &block_goal, false, did_defer,
+                                    &mesh_count, &mesh_goal)) {
+            wait_rows_batch();
+            return false;
+        }
+        if (stage_to_sq && (urma_count || mesh_count)) {
+            stage_simt_pair_to_sq(urma_count, mesh_count);
+        }
+        return true;
+    }
+
+    __aicore__ void commit_prebuilt_block(bool sq_staged, uint32_t /*block_id*/,
+                                          uint32_t urma_count, uint32_t mesh_count,
+                                          uint32_t mte_count) {
+        if (sq_staged) {
+            ring_staged_simt_pair(urma_count, mesh_count);
+        } else {
+            flush_simt_pair(urma_count, mesh_count);
+        }
+        if (mte_count) submit_simt_mte(mte_count);
+    }
+
     __aicore__ bool send_prepared_batch(const PreparedBlock* batch, uint32_t count,
                                         uint32_t* block_goals, bool defer_mte = false,
                                         uint32_t* mesh_goals = nullptr) {
@@ -734,11 +792,9 @@ struct DeviceIO {
                                     block_goals, defer_mte, did_defer,
                                     &mesh_count, mesh_goals))
             return false;
-        // Flush URMA (CLOS + dedicated FullMesh) WQEs before emitting MTE3 data
-        // copies so Queue::flush_external never stalls behind in-flight 10 KB
-        // MTE3 writes and network TX overlaps with self MTE copies.
-        if (urma_count) flush_simt_urma(urma_count);
-        if (mesh_count) flush_simt_mesh(mesh_count);
+        // Opt 2: Flush CLOS + dedicated FullMesh WQEs via a single shared
+        // PIPE_MTE3 -> PIPE_S + DSB_DDR before emitting local MTE copies.
+        flush_simt_pair(urma_count, mesh_count);
         if (mte_count && !did_defer) submit_simt_mte(mte_count);
         return true;
     }

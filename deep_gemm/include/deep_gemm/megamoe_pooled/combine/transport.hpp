@@ -113,11 +113,10 @@ struct Queue {
                (posted_cq - cq_tail + batches) < TileXR::TILEXR_UDMA_CQ_DEPTH;
     }
 
-    // Publish an externally built UB WQE slice (from SIMT VF) directly to GM SQ.
-    // Caller must ensure staged == 0 and head == committed before calling.
-    // When pre_flagged is true, the VF already set ORDERED_COMPLETION and
-    // PIPE_V -> PIPE_MTE3 ordering was established, avoiding a PIPE_S stall.
-    __aicore__ void flush_external(__ubuf__ uint8_t* buf, uint32_t rows, bool pre_flagged = false) {
+    // Stage an externally built UB WQE slice into GM SQ via PIPE_MTE3 without
+    // fencing or ringing the Doorbell yet (enables merged dual-queue DSB_DDR
+    // and pre-g_done SQ staging with 0.2 us direct Doorbell on g_done arrival).
+    __aicore__ void stage_external_mte3(__ubuf__ uint8_t* buf, uint32_t rows, bool pre_flagged = false) {
         if (!rows || error) return;
         if (!pre_flagged) {
             auto* last = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(buf + (rows - 1u) * kWqeBytes);
@@ -135,8 +134,12 @@ struct Queue {
             asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq->bufAddr), buf + first * kWqeBytes,
                 1, bytes, static_cast<asc_store_l2_cache_mode>(12), bytes, bytes);
         }
-        fence<PIPE_MTE3, PIPE_S>(6u);
-        asc_sync_data_barrier(DSB_DDR);
+    }
+
+    // Ring Doorbell for an external WQE slice already staged into GM SQ and
+    // retired by PIPE_MTE3 -> PIPE_S + DSB_DDR.
+    __aicore__ void ring_staged_external(uint32_t rows) {
+        if (!rows || error) return;
         head += rows;
         issued += rows;
         TileXR::UDMADeviceQueueState mem;
@@ -144,6 +147,18 @@ struct Queue {
         mem.Store(sq->wqeCntAddr, ++posted_cq);
         TileXR::UDMARingDoorbell(head, sq);
         committed = head;
+    }
+
+    // Publish an externally built UB WQE slice (from SIMT VF) directly to GM SQ.
+    // Caller must ensure staged == 0 and head == committed before calling.
+    // When pre_flagged is true, the VF already set ORDERED_COMPLETION and
+    // PIPE_V -> PIPE_MTE3 ordering was established, avoiding a PIPE_S stall.
+    __aicore__ void flush_external(__ubuf__ uint8_t* buf, uint32_t rows, bool pre_flagged = false) {
+        if (!rows || error) return;
+        stage_external_mte3(buf, rows, pre_flagged);
+        fence<PIPE_MTE3, PIPE_S>(6u);
+        asc_sync_data_barrier(DSB_DDR);
+        ring_staged_external(rows);
     }
 
     // bind() has verified both fixed depths. Reserve room for the completion

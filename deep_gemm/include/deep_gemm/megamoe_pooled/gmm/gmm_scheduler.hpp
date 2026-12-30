@@ -3049,7 +3049,16 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_worker(
             MemOps::barrier_ddr();
             MemOps::store32(done_ptr, seq);
         } else {
-            const bool defer_ok = have_prefetched && (cur_task.layer != kSpsc1WLayerShutdown);
+            // Opt 1 (bit 9 = 512): immediately flush PIPE_FIX & publish done_seq on
+            // the final Routed GMM2 -> SharedGMM2 handoff so Combine sees g_done[s]
+            // ~4-6 us earlier without waiting for SharedGMM2's early_flush_k.
+            const bool flush_rt_g2_tail =
+                ((cfg.reserved & 512u) != 0u) &&
+                (task.layer == 2u) &&
+                (task.kind == static_cast<uint32_t>(BlockKind::kRouted)) &&
+                (cur_task.kind == static_cast<uint32_t>(BlockKind::kShared));
+            const bool defer_ok =
+                have_prefetched && !flush_rt_g2_tail && (cur_task.layer != kSpsc1WLayerShutdown);
             if (!defer_ok || !GmmExecutorDeferredDone<TileExecutor>::try_attach_store(executor, done_ptr, seq)) {
                 executor.flush_pending();
                 MemOps::store32(done_ptr, seq);

@@ -446,6 +446,9 @@ __aicore__ inline void run_weights_worker_rotate(
 
     const uint32_t L = plan.local_experts;
     const uint32_t total_tasks = kWeightLayers * L;
+    // bit 13 (8192): tail-pair 1-by-1 W1/W2 order (e0..e3 2-pair, last pair e4..e5 1-by-1;
+    // combined with bit 4 = 16: only first pair e0..e1 2-pair, e2..e5 1-by-1).
+    const bool alt_tail = (plan.reserved & 8192u) != 0u;
     const bool alt_single = (plan.reserved & 16u) != 0u;
     const bool strict_handoff = (plan.flags & kFlagWeightsRotateStrictHandoff) != 0u;
     const bool fast_e0 = (plan.flags & kFlagWeightsRotateFastE0) != 0u;
@@ -474,7 +477,7 @@ __aicore__ inline void run_weights_worker_rotate(
     };
 
     auto decode_task = [&](uint32_t idx, uint32_t& layer, uint32_t& expert) __aicore__ {
-        if (alt_single) {
+        if (alt_single && !alt_tail) {
             layer = idx & 1u;
             expert = idx >> 1u;
         } else {
@@ -482,8 +485,15 @@ __aicore__ inline void run_weights_worker_rotate(
             const uint32_t g_base = group << 1u;
             const uint32_t g_size = (g_base + 2u <= L) ? 2u : (L - g_base);
             const uint32_t rem = idx - (group << 2u);
-            layer = (rem < g_size) ? 0u : 1u;
-            expert = g_base + (rem < g_size ? rem : (rem - g_size));
+            const bool pair_alt =
+                alt_tail && (alt_single ? (g_base >= 2u) : (g_base + 2u >= L));
+            if (pair_alt) {
+                layer = rem & 1u;
+                expert = g_base + (rem >> 1u);
+            } else {
+                layer = (rem < g_size) ? 0u : 1u;
+                expert = g_base + (rem < g_size ? rem : (rem - g_size));
+            }
         }
     };
 

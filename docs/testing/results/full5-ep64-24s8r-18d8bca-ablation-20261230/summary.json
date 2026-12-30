@@ -1,0 +1,145 @@
+{
+  "date_utc": "2026-12-30",
+  "branch": "codex/megamoe-pooled-wgs-v2-c1",
+  "candidate_commit": "18d8bcace724c3adceaea9c8dda8a191bcf57bb1",
+  "baseline_commit": "d815f401975ec66fcf171aa517eb97bd112c318b",
+  "topology": "EP64 (8x8) symmetric cross-chassis 4+4, single SuperPod (size=1024)",
+  "common_flags": "--tokens 1024 --local-experts 6 --topk 6 --shared 1 --hidden 5120 --intermediate 2304 --split32 1 --gmm-opt 3187397091 --w-rotate 8 --send-order flat --cold-l2 1 --combine-intra mesh --clock-align 1",
+  "build_artifacts_bytes": {
+    "full5_distributed.o": 1338472,
+    "full5_distributed_profiled.o": 1699832,
+    "full5_distributed_host": 225024,
+    "delta_vs_d815f40": 0
+  },
+  "verify_64x2": {
+    "status": "PASS",
+    "ep1_max_abs": 0.022949,
+    "ep2_max_abs": 0.015259,
+    "max_rel": 1.0
+  },
+  "results": {
+    "d815f40_16s16r_auto": {
+      "cold_l2_20r": {
+        "all_ranks_mean_us": 686.59,
+        "slowest_p50_us": 693.49,
+        "slowest_mean_us": 693.6,
+        "slowest_p95_us": 697.26
+      },
+      "profile_8r_slowest_p50_us": 694.51,
+      "ep10_64r": {
+        "wall_mean": 693.83,
+        "wall_max": 704.35,
+        "g_end_mean": 646.59,
+        "dd_minus_g_mean": 29.69,
+        "dd_minus_g_p50": 29.99,
+        "rd_minus_dd_mean": 14.75,
+        "c_minus_rd_mean": 2.8,
+        "c_minus_g_mean": 47.24
+      }
+    },
+    "18d8bca_24s8r_auto": {
+      "cold_l2_20r": {
+        "all_ranks_mean_us": 686.84,
+        "slowest_p50_us": 693.28,
+        "slowest_mean_us": 693.37,
+        "slowest_p95_us": 696.83,
+        "iter_max_range_us": [
+          690.64,
+          696.83
+        ]
+      },
+      "profile_8r": {
+        "all_ranks_mean_us": 689.03,
+        "slowest_p50_us": 694.29,
+        "slowest_mean_us": 695.18,
+        "slowest_p95_us": 704.0
+      },
+      "ep10_64r": {
+        "wall_mean": 695.68,
+        "wall_p50": 695.91,
+        "wall_max": 702.1,
+        "d_end_mean": 171.0,
+        "w_end_mean": 478.53,
+        "g_end_mean": 644.08,
+        "c_first_mean": 614.05,
+        "dd_minus_g_mean": 34.03,
+        "dd_minus_g_p50": 35.05,
+        "dd_minus_g_max": 46.5,
+        "rd_minus_dd_mean": 14.62,
+        "rd_minus_dd_p50": 15.01,
+        "rd_minus_dd_max": 22.75,
+        "c_minus_rd_mean": 2.95,
+        "c_minus_rd_max": 3.58,
+        "c_minus_g_mean": 51.6,
+        "c_minus_g_p50": 52.62,
+        "c_minus_g_max": 61.29
+      },
+      "trace_audit": {
+        "c_tids": 48,
+        "ov_arg": 0,
+        "neg": 0,
+        "c_overlaps": 0,
+        "C_SendShared": 0,
+        "rank0": {
+          "C_ResetBank_n": 8,
+          "C_ResetBank_mean": 23.53,
+          "C_ResetBank_p50": 24.01,
+          "C_DrainMte_mean": 1.88,
+          "C_TailWait_p50": 1.08,
+          "C_ReduceHit_mean": 1.48,
+          "C_ReduceHit_p50": 1.04,
+          "S_rel_g_p50": 3.56,
+          "W_rel_g_p50": -19.36,
+          "pre_dd_tokens": 913
+        },
+        "slowest_rank48": {
+          "C_ResetBank_n": 8,
+          "C_ResetBank_mean": 24.44,
+          "C_ResetBank_p50": 24.92,
+          "C_DrainMte_mean": 1.7,
+          "C_TailWait_p50": 0.61,
+          "C_ReduceHit_mean": 1.48,
+          "C_ReduceHit_p50": 1.06,
+          "S_rel_g_p50": 2.54,
+          "W_rel_g_p50": -21.12,
+          "pre_dd_tokens": 997
+        }
+      }
+    },
+    "18d8bca_24s8r_six": {
+      "cold_l2_20r": {
+        "all_ranks_mean_us": 698.77,
+        "slowest_p50_us": 704.95,
+        "slowest_mean_us": 705.23,
+        "slowest_p95_us": 709.59,
+        "iter_max_range_us": [
+          702.48,
+          709.59
+        ]
+      },
+      "profile_8r": {
+        "all_ranks_mean_us": 700.2,
+        "slowest_p50_us": 708.67,
+        "slowest_mean_us": 708.16,
+        "slowest_p95_us": 717.06
+      },
+      "ep10_64r": {
+        "wall_mean": 705.26,
+        "wall_p50": 704.62,
+        "wall_max": 715.17,
+        "g_end_mean": 643.31,
+        "dd_minus_g_mean": 48.91,
+        "dd_minus_g_p50": 49.1,
+        "dd_minus_g_max": 58.05,
+        "rd_minus_dd_mean": 9.55,
+        "c_minus_rd_mean": 3.5,
+        "c_minus_g_mean": 61.95
+      }
+    }
+  },
+  "verdict": {
+    "24s8r_auto": "NO_GO_FLAT_END2END_WORSE_DD_TAIL",
+    "24s8r_six": "STRONG_NO_GO",
+    "recommended": "Keep 16S+16R (d815f40 + B1/B2 default ON, --qp-ports auto, --combine-intra mesh)"
+  }
+}

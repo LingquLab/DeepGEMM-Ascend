@@ -429,8 +429,11 @@ __attribute__((noinline)) __aicore__ void run_unified_wsg_dispatcher(
     //   - Fallback (rot8 / legacy): 8 balanced chains across K32 with w_gran = 32 (1 hop/expert).
     const bool w_flat_dom = ((cfg.w_pace_flags & 16u) != 0u) || (cfg.w_pace_period_cyc != 0u);
     const bool fast_sched = ((cfg.w_pace_flags & 64u) != 0u);
+    const bool tail_shared_g2 = ((cfg.w_pace_flags & 1024u) != 0u);
     const uint32_t g_depth = fast_sched ? 4u : kUnifiedGDepth;
     const uint32_t act_ring_slots = cfg.act_ring_slots;
+    const uint32_t early_sh_cnt = compute_early_shared_blocks(
+        cfg.shape.num_shared_experts, cfg.shape.num_tokens, cfg.shape.num_block_slots);
     const bool rot_en = (cfg.flags & (1u << 16u)) != 0u;
     const uint32_t raw_gran = (cfg.flags >> 17u) & 0xfu;
     const uint32_t w_gran = (rot_en && raw_gran >= 3u) ? raw_gran : 32u;
@@ -1216,9 +1219,9 @@ __attribute__((noinline)) __aicore__ void run_unified_wsg_dispatcher(
     auto admit_and_push_g = [&]() __aicore__ -> bool {
         constexpr uint32_t kMinHalfTiles = 32u;
         auto can_stage_g1 = [&](uint32_t s) __aicore__ -> bool {
-            if (act_ring_slots == 0u || blk_b[s] < act_ring_slots) return true;
-            const uint32_t prev_b = blk_b[s] - act_ring_slots;
-            if (prev_b >= 128u) return true;
+            const uint32_t prev_b = megamoe_act_ring_prev_block(
+                blk_b[s], act_ring_slots, early_sh_cnt, tail_shared_g2);
+            if (prev_b == kNone || prev_b >= 128u) return true;
             return ((blk_done_b[prev_b >> 6u] >> (prev_b & 63u)) & 1ull) != 0ull;
         };
         auto try_stage_mask_g1 = [&](const uint64_t m[2]) __aicore__ -> bool {
@@ -1258,7 +1261,7 @@ __attribute__((noinline)) __aicore__ void run_unified_wsg_dispatcher(
                 const uint32_t e = static_cast<uint32_t>(__builtin_ctz(g2_elig));
                 staged = stage_g_job(detail::u3_mfirst(rt_g2_exp[e]), 2u);
             }
-            if (!staged && act_ring_slots != 0u && (sh_g2_mask[0] | sh_g2_mask[1]) != 0ull) {
+            if (!staged && act_ring_slots != 0u && !tail_shared_g2 && (sh_g2_mask[0] | sh_g2_mask[1]) != 0ull) {
                 staged = stage_g_job(detail::u3_mfirst(sh_g2_mask), 2u);
             }
             if (!staged && g1_elig != 0u) {
@@ -1280,16 +1283,22 @@ __attribute__((noinline)) __aicore__ void run_unified_wsg_dispatcher(
                 const bool more_blocks = !(d_end_seen != 0u && discovered == nblocks);
                 const bool slots_tight =
                     more_blocks && ((discovered >= B) || ((discovered - completed_blocks) + 1u >= B));
-                bool all_rt_g2_disp = (ec_unk_mask == 0u);
-                if (all_rt_g2_disp) {
-                    for (uint32_t e = 0u; e < L; ++e) {
-                        if (exp_w2_disp[e] < exp_total_blks[e]) {
-                            all_rt_g2_disp = false;
-                            break;
+                bool sh_g2_release = false;
+                if (tail_shared_g2) {
+                    sh_g2_release = (d_end_seen != 0u && gmm1_staged_blocks >= nblocks) || slots_tight;
+                } else {
+                    bool all_rt_g2_disp = (ec_unk_mask == 0u);
+                    if (all_rt_g2_disp) {
+                        for (uint32_t e = 0u; e < L; ++e) {
+                            if (exp_w2_disp[e] < exp_total_blks[e]) {
+                                all_rt_g2_disp = false;
+                                break;
+                            }
                         }
                     }
+                    sh_g2_release = all_rt_g2_disp || slots_tight;
                 }
-                if (ng <= 1u || all_rt_g2_disp || slots_tight) {
+                if (ng <= 1u || sh_g2_release) {
                     staged = stage_g_job(detail::u3_mfirst(sh_g2_mask), 2u);
                 }
             }

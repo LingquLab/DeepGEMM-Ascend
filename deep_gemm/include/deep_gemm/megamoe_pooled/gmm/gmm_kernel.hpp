@@ -328,7 +328,11 @@ public:
         const __gm__ int16_t* x_sf_base = nullptr;
         uint32_t x_row_stride = 0u;
         uint32_t x_sf_stride = 0u;
-        const uint32_t act_s = (cfg.act_ring_slots != 0u) ? (task.b % cfg.act_ring_slots) : task.slot;
+        const uint32_t early_sh_cnt = compute_early_shared_blocks(
+            cfg.shape.num_shared_experts, cfg.shape.num_tokens, cfg.shape.num_block_slots);
+        const bool tail_shared_g2 = ((cfg.w_pace_flags & 1024u) != 0u);
+        const uint32_t act_s = megamoe_act_ring_slot(
+            task.b, task.slot, cfg.act_ring_slots, early_sh_cnt, tail_shared_g2);
         if (is_linear1) {
             if (is_shared) {
                 // MM-012: Shared GMM1 reads read-only Run.input_x / input_x_sf zero-copy
@@ -419,7 +423,7 @@ public:
         const bool auto_l2 = (cfg.reserved & kGmmOptAutoL2Cache) != 0u;
         const bool keep_z_fv = (cfg.reserved & kGmmOptAutoL2KeepZ) != 0u;
         const bool is_last_reader =
-            (!is_shared) &&
+            ((!is_shared) || tail_shared_g2) &&
             ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader)) != 0u);
         const bool is_cross_steal =
             ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kIsCrossDomainSteal)) != 0u);

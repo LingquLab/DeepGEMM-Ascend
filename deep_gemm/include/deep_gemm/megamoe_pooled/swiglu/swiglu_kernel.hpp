@@ -475,7 +475,11 @@ struct SwigluTileEngine {
             ((run.reserved & 4194304u) != 0u)
                 ? asc_load_l2_cache_mode::NOTALLOC_DROP
                 : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
-        const uint32_t act_s = (run.act_ring_slots != 0u) ? (b % run.act_ring_slots) : s;
+        const uint32_t early_sh_cnt = compute_early_shared_blocks(
+            run.shape.num_shared_experts, run.shape.num_tokens, run.shape.num_block_slots);
+        const bool tail_shared_g2 = ((run.w_pace_flags & 1024u) != 0u);
+        const uint32_t act_s = megamoe_act_ring_slot(
+            b, s, run.act_ring_slots, early_sh_cnt, tail_shared_g2);
         const uint64_t s_pace_period = static_cast<uint64_t>(run.s_pace_period_cyc);
         const bool fast_act_done = (override_sig_ptr == nullptr) && ((run.w_pace_flags & 32u) != 0u);
         const bool imm_sig_flush = ((run.w_pace_flags & 32u) != 0u);

@@ -793,8 +793,8 @@ void test_unified_wsg_simt_scheduler() {
         {kGmmOptWPoolRing3, 0u, 1u | 16u | 32u | 64u, true},
         // Non-unified SPSC-1W + run_weights_worker_flat_dom (bit 4 + bit 6 + bit 8 SIMT poll, single dispatcher)
         {kGmmOptWPoolRing3, 0u, 1u | 16u | 64u | 256u, false},
-        // Non-unified SPSC-1W Scheme B (kFlagSwigluEmitEarlyShared) + flat_dom + depth=4
-        {kGmmOptWPoolRing3, kFlagSwigluEmitEarlyShared, 1u | 16u | 64u, false},
+        // Non-unified SPSC-1W Scheme B (kFlagSwigluEmitEarlyShared) + flat_dom + depth=4 + TailSharedG2 + SharedSteal + SIMT push
+        {kGmmOptWPoolRing3, kFlagSwigluEmitEarlyShared, 1u | 16u | 64u | 256u | 1024u | 2048u | 4096u, false},
     };
     for (const auto& c : cases) {
         WgsEnv env;

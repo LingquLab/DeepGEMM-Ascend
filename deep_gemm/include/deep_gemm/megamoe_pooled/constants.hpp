@@ -146,6 +146,38 @@ __aicore__ constexpr uint32_t compute_early_shared_blocks(
     return half > 0u ? half : 1u;
 }
 
+// Activation ring slot mapping for GU / X2 / SF2:
+//   - act_ring_slots == 0: identity mapping (returns physical block slot s).
+//   - tail_shared_g2 (w_pace_flags bit 10 = 1024) with act_ring_slots > early_sh > 0:
+//       dedicated slots [0, early_sh) for early shared blocks + compact ring [early_sh, act_ring_slots)
+//       for routed blocks (e.g. 24A = 8 shared + 16 routed), keeping SharedGMM2 strictly at tail
+//       without colliding with routed L2 working set.
+//   - otherwise: flat b % act_ring_slots.
+__aicore__ constexpr uint32_t megamoe_act_ring_slot(
+    uint32_t b, uint32_t slot, uint32_t act_ring_slots, uint32_t early_sh, bool tail_shared_g2
+) {
+    if (act_ring_slots == 0u) return slot;
+    if (tail_shared_g2 && early_sh > 0u && act_ring_slots > early_sh) {
+        if (b < early_sh) return b;
+        const uint32_t rring = act_ring_slots - early_sh;
+        return early_sh + ((b - early_sh) % rring);
+    }
+    return b % act_ring_slots;
+}
+
+__aicore__ constexpr uint32_t megamoe_act_ring_prev_block(
+    uint32_t b, uint32_t act_ring_slots, uint32_t early_sh, bool tail_shared_g2
+) {
+    if (act_ring_slots == 0u) return kNone;
+    if (tail_shared_g2 && early_sh > 0u && act_ring_slots > early_sh) {
+        if (b < early_sh) return kNone;
+        const uint32_t rring = act_ring_slots - early_sh;
+        const uint32_t rb = b - early_sh;
+        return (rb >= rring) ? (b - rring) : kNone;
+    }
+    return (b >= act_ring_slots) ? (b - act_ring_slots) : kNone;
+}
+
 __aicore__ constexpr uint32_t pool_mask(PoolId pool) {
     return 1u << static_cast<uint32_t>(pool);
 }

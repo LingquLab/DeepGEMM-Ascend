@@ -50,11 +50,14 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_gmm_poll_spsc_status
 }
 
 struct alignas(64) Spsc1WSimtPollUb {
-    uint32_t prev_done[32];
-    uint32_t chg_mask;
+    uint32_t prev_done[32];  // 128 B
+    uint32_t push_lo[32];    // 128 B
+    uint32_t push_hi[32];    // 128 B
+    uint32_t push_idx[32];   // 128 B
+    uint32_t chg_mask;       // 4 B
     uint32_t pad[15];
 };
-static_assert(sizeof(Spsc1WSimtPollUb) == 192u);
+static_assert(sizeof(Spsc1WSimtPollUb) == 576u);
 
 __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_spsc1w_simt_poll_init(
     __ubuf__ Spsc1WSimtPollUb* ub
@@ -81,6 +84,20 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_spsc1w_simt_poll(
     }
     const uint32_t mask = asc_ballot(chg);
     if (lane == 0u) ub->chg_mask = mask;
+}
+
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_spsc1w_simt_push64(
+    __gm__ uint64_t* ring64_base, uint32_t push_mask, __ubuf__ Spsc1WSimtPollUb* ub
+) {
+    constexpr uint32_t kRingStrideU64 = static_cast<uint32_t>(kSignalStrideBytes / sizeof(uint64_t));
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    if (((push_mask >> lane) & 1u) != 0u) {
+        const uint64_t word = static_cast<uint64_t>(ub->push_lo[lane]) |
+                              (static_cast<uint64_t>(ub->push_hi[lane]) << 32u);
+        asc_stcg(reinterpret_cast<__gm__ unsigned long int*>(
+                     ring64_base + lane * kRingStrideU64 + ub->push_idx[lane]),
+                 static_cast<unsigned long int>(word));
+    }
 }
 #endif
 
@@ -2311,7 +2328,12 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
     const bool fast_act_done = ((cfg.w_pace_flags & 32u) != 0u);
     const bool fast_sched = ((cfg.w_pace_flags & 64u) != 0u);
     const bool use_simt_poll = ((cfg.w_pace_flags & 256u) != 0u);
+    const bool tail_shared_g2 = ((cfg.w_pace_flags & 1024u) != 0u);
+    const bool shared_steal = ((cfg.w_pace_flags & 2048u) != 0u);
+    const bool use_simt_push = ((cfg.w_pace_flags & 4096u) != 0u);
     const uint32_t act_ring_slots = cfg.act_ring_slots;
+    const uint32_t early_sh_cnt = compute_early_shared_blocks(
+        cfg.shape.num_shared_experts, cfg.shape.num_tokens, cfg.shape.num_block_slots);
     const uint32_t depth = fast_sched ? 4u : kSpsc1WMaxInflight;
 
     // Cache region base pointers in local scalar registers so MemOps::load32/store64 memory
@@ -2354,6 +2376,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
         w_dom[lid] = static_cast<uint8_t>(d < 2u ? d : 0u);
         ++dom_cnt[w_dom[lid]];
     }
+    uint32_t rr_rot = 0u;
     const bool dual_half = (dom_cnt[0] > 0u && dom_cnt[1] > 0u);
     const bool parity_alt = (cfg.reserved & 524288u) != 0u;
     const bool strict_all = dual_half && ((cfg.reserved & 262144u) != 0u);
@@ -2388,6 +2411,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
     uint64_t blk_done_b[2] = {0ull, 0ull};
     uint8_t exp_nt_iss[2][kNtExpCap][kMaxNTile];
     uint8_t exp_nt_ret[2][kNtExpCap][kMaxNTile];
+    uint8_t sh_nt_iss[2][kMaxNTile];
 
     uint64_t wait_x_mask[2] = {0ull, 0ull};
     uint64_t sh_g1_mask[2] = {0ull, 0ull};
@@ -2568,6 +2592,19 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
     }
     const uint32_t max_nt = (A_routed > O ? A_routed : O);
     const uint32_t nt_lim = (max_nt < kMaxNTile) ? max_nt : kMaxNTile;
+    if (tail_shared_g2) {
+        for (uint32_t nt = 0u; nt < kMaxNTile; ++nt) {
+            sh_nt_iss[0][nt] = 0u;
+            sh_nt_iss[1][nt] = 0u;
+        }
+        // Account for Wave-0 shared tiles already issued before bulk init.
+        for (uint32_t w = 0u; w < ng; ++w) {
+            if (aic_tail[w] > 0u) {
+                const uint32_t nt = aic_slot_ntile[w][0];
+                if (nt < kMaxNTile) ++sh_nt_iss[0][nt];
+            }
+        }
+    }
     for (uint32_t e = 0u; e < L; ++e) {
         rt_g1_exp[e][0] = 0ull; rt_g1_exp[e][1] = 0ull;
         rt_g2_exp[e][0] = 0ull; rt_g2_exp[e][1] = 0ull;
@@ -2670,7 +2707,8 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
         return true;
     };
 
-    auto push_one_to_aic = [&](uint32_t w, uint32_t chosen_q, uint32_t chosen_dom) __aicore__ {
+    auto prepare_push_word = [&](uint32_t w, uint32_t chosen_q, uint32_t chosen_dom,
+                                 uint32_t& out_ridx) __aicore__ -> uint64_t {
         const uint32_t jidx = chosen_q & kJobPoolMask;
         auto& jb = jobs[jidx];
         uint32_t n_tile = 0u;
@@ -2687,7 +2725,12 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
         t.valid = jb.valid; t.n_tile = n_tile;
         uint32_t push_flags = jb.flags |
             ((chosen_dom != w_dom[w]) ? static_cast<uint32_t>(GmmTaskFlags::kIsCrossDomainSteal) : 0u);
-        if (fast_sched && jb.kind == static_cast<uint8_t>(BlockKind::kRouted) &&
+        if (tail_shared_g2 && jb.kind == static_cast<uint8_t>(BlockKind::kShared) &&
+            early_sh_cnt > 0u && n_tile < kMaxNTile) {
+            if (++sh_nt_iss[jb.layer - 1u][n_tile] >= early_sh_cnt) {
+                push_flags |= static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader);
+            }
+        } else if (fast_sched && jb.kind == static_cast<uint8_t>(BlockKind::kRouted) &&
             jb.expert < kNtExpCap && n_tile < kMaxNTile && exp_count_known[jb.expert] != 0u) {
             const uint32_t ly = jb.layer - 1u;
             const uint32_t e = jb.expert;
@@ -2702,8 +2745,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
 
         const uint32_t seq = aic_tail[w] + 1u;  // 1-based monotonic seq matching done_seq
         const uint32_t ring_idx = (seq - 1u) & kSpsc1WQueueMask;
-        // ONE single store64 publishes payload + ready epoch atomically (zero DSB_DDR)!
-        MemOps::store64(&spsc_1w_ring_ptr(hdr, w)[ring_idx], pack_spsc_1w_u64(t, seq));
+        out_ridx = ring_idx;
         aic_slot_job[w][ring_idx] = static_cast<uint16_t>(jidx);
         aic_slot_ntile[w][ring_idx] = static_cast<uint8_t>(n_tile);
         aic_last_layer[w] = static_cast<uint8_t>(jb.layer);
@@ -2711,6 +2753,14 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
         aic_tail[w] = seq;
         aic_active_mask |= (1u << w);
         if (seq - aic_done[w] >= depth) aic_need_mask &= ~(1u << w);
+        return pack_spsc_1w_u64(t, seq);
+    };
+
+    auto push_one_to_aic = [&](uint32_t w, uint32_t chosen_q, uint32_t chosen_dom) __aicore__ {
+        uint32_t ring_idx = 0u;
+        const uint64_t word = prepare_push_word(w, chosen_q, chosen_dom, ring_idx);
+        // ONE single store64 publishes payload + ready epoch atomically (zero DSB_DDR)!
+        MemOps::store64(&spsc_1w_ring_ptr(hdr, w)[ring_idx], word);
     };
 
     auto poll_upstream = [&]() __aicore__ {
@@ -2933,9 +2983,9 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
         if (!need_d0 && !need_d1) return;
 
         auto can_stage_gmm1 = [&](uint32_t s) __aicore__ -> bool {
-            if (act_ring_slots == 0u || blk_b[s] < act_ring_slots) return true;
-            const uint32_t prev_b = blk_b[s] - act_ring_slots;
-            if (prev_b >= 128u) return true;
+            const uint32_t prev_b = megamoe_act_ring_prev_block(
+                blk_b[s], act_ring_slots, early_sh_cnt, tail_shared_g2);
+            if (prev_b == kNone || prev_b >= 128u) return true;
             return ((blk_done_b[prev_b >> 6u] >> (prev_b & 63u)) & 1ull) != 0ull;
         };
         auto try_stage_from_mask_g1 = [&](uint64_t m[2]) __aicore__ -> bool {
@@ -2997,7 +3047,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
                     staged = try_stage_from_mask_g2(rt_g2_exp[e]);
                 }
             }
-            if (!staged && act_ring_slots != 0u && (sh_g2_mask[0] | sh_g2_mask[1]) != 0ull) {
+            if (!staged && act_ring_slots != 0u && !tail_shared_g2 && (sh_g2_mask[0] | sh_g2_mask[1]) != 0ull) {
                 staged = try_stage_from_mask_g2(sh_g2_mask);
             }
             if (!staged && g1_elig != 0u) {
@@ -3020,21 +3070,29 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
                 staged = try_stage_from_mask_g1(sh_g1_mask);
             }
             if (!staged && (sh_g2_mask[0] | sh_g2_mask[1]) != 0ull) {
-                // Strictly defer SharedGMM2 until ALL Routed GMM2 blocks have been dispatched
-                // (preserving slots_tight deadlock escape only when B < total blocks).
+                // Tail-only SharedGMM2:
+                //   - tail_shared_g2 (bit 10 = 1024): release SharedGMM2 as soon as ALL GMM1 blocks
+                //     are staged (cur_g1 >= NB), hiding the final Routed GMM1+SwiGLU drain with 0 Wait(A)!
+                //   - legacy: defer until ALL Routed GMM2 blocks have been dispatched.
                 const bool more_blocks = !(d_end_seen != 0u && discovered == nblocks);
                 const bool slots_tight =
                     more_blocks && ((discovered >= B) || ((discovered - completed_blocks) + 1u >= B));
-                bool all_rt_g2_disp = (unknown_experts == 0u);
-                if (all_rt_g2_disp) {
-                    for (uint32_t e = 0u; e < L; ++e) {
-                        if (exp_w2_disp[e] < exp_total_blks[e]) {
-                            all_rt_g2_disp = false;
-                            break;
+                bool sh_g2_release = false;
+                if (tail_shared_g2) {
+                    sh_g2_release = (d_end_seen != 0u && gmm1_staged_blocks >= nblocks) || slots_tight;
+                } else {
+                    bool all_rt_g2_disp = (unknown_experts == 0u);
+                    if (all_rt_g2_disp) {
+                        for (uint32_t e = 0u; e < L; ++e) {
+                            if (exp_w2_disp[e] < exp_total_blks[e]) {
+                                all_rt_g2_disp = false;
+                                break;
+                            }
                         }
                     }
+                    sh_g2_release = all_rt_g2_disp || slots_tight;
                 }
-                if (all_rt_g2_disp || slots_tight) {
+                if (sh_g2_release) {
                     staged = try_stage_from_mask_g2(sh_g2_mask);
                 }
             }
@@ -3064,7 +3122,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
         const bool can_steal_shared = dual_half && strict_routed && !tail_open;
         bool any_pushed = false;
 
-        auto pick_from_dom = [&](uint32_t w, uint32_t dom, bool shared_only) __aicore__ -> uint32_t {
+        auto pick_from_dom = [&](uint32_t w, uint32_t dom, bool shared_only, bool g2_only) __aicore__ -> uint32_t {
             uint32_t& cq = (dom == 0u) ? cur_d0_q : cur_d1_q;
             while (cq < job_tail) {
                 const auto& jb = jobs[cq & kJobPoolMask];
@@ -3072,13 +3130,14 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
                 ++cq;
             }
             if (cq >= job_tail) return 0xffffffffu;
-            const uint32_t lim = (cq + 3u < job_tail) ? (cq + 3u) : job_tail;
+            const uint32_t lim = (cq + (g2_only ? 8u : 3u) < job_tail) ? (cq + (g2_only ? 8u : 3u)) : job_tail;
             uint32_t fallback = 0xffffffffu;
             for (uint32_t q = cq; q < lim; ++q) {
                 const auto& jb = jobs[q & kJobPoolMask];
                 const bool has = (dom == 0u) ? (jb.next_d0 < jb.split_n) : (jb.next_d1 < jb.num_tiles);
                 if (!has) continue;
                 if (shared_only && jb.kind != static_cast<uint32_t>(BlockKind::kShared)) continue;
+                if (g2_only && jb.layer != 2u) continue;
                 if (fallback == 0xffffffffu) fallback = q;
                 if (!(jb.layer == 2u && aic_last_layer[w] == 1u &&
                       aic_last_slot[w] == static_cast<uint16_t>(jb.slot))) {
@@ -3088,8 +3147,81 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
             return fallback;
         };
 
+        auto commit_pass_push = [&](uint32_t pass_mask, uint32_t last_w,
+                                    uint32_t last_ridx, uint64_t last_word) __aicore__ {
+            if (pass_mask == 0u) return;
+#ifdef __CCE__
+            if (use_simt_push) {
+                if ((pass_mask & (pass_mask - 1u)) == 0u) {
+                    MemOps::store64(&spsc_1w_ring_ptr(hdr, last_w)[last_ridx], last_word);
+                } else {
+                    asc_sync_data_barrier(DSB_UB);
+                    asc_sync_notify(PIPE_S, PIPE_V, EVENT_ID6);
+                    asc_sync_wait(PIPE_S, PIPE_V, EVENT_ID6);
+                    asc_vf_call<vf_spsc1w_simt_push64>(
+                        cce::dim3(32u), spsc_1w_ring_ptr(hdr, 0u), pass_mask, spsc_ub);
+                    asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID6);
+                    asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID6);
+                }
+                return;
+            }
+#endif
+            (void)last_w; (void)last_ridx; (void)last_word;
+        };
+
+        if (shared_steal && dual_half) {
+            // O(need) bitmask scan with RR rotation (kFlagSharedSteal):
+            //   - Distributes tiles evenly via 1-cycle bit rotation rr_rot with zero 32-core scan
+            //   - NEVER steals when cur_inf > 0 (target_lvl > 0) so home L2 affinity stays pure
+            //   - When cur_inf == 0 and home is empty, steals ready peer GMM2 (or peer GMM1 at tail)
+            for (uint32_t target_lvl = 0u; target_lvl < depth; ++target_lvl) {
+                if (cur_d0_q >= job_tail && cur_d1_q >= job_tail) break;
+                const uint32_t r = rr_rot & 31u;
+                uint32_t rot = (r == 0u) ? aic_need_mask
+                                         : ((aic_need_mask >> r) | (aic_need_mask << (32u - r)));
+                uint32_t pass_mask = 0u;
+                uint32_t last_w = 0u, last_ridx = 0u;
+                uint64_t last_word = 0ull;
+                while (rot != 0u) {
+                    const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(rot));
+                    rot &= (rot - 1u);
+                    const uint32_t w = (bit + r) & 31u;
+                    if (aic_tail[w] - aic_done[w] != target_lvl) continue;
+                    const uint32_t my_dom = w_dom[w];
+                    uint32_t chosen_dom = my_dom;
+                    uint32_t chosen_q = pick_from_dom(w, my_dom, false, false);
+                    if (chosen_q == 0xffffffffu && target_lvl == 0u) {
+                        chosen_dom = my_dom ^ 1u;
+                        chosen_q = pick_from_dom(w, chosen_dom, false, !tail_open);
+                    }
+                    if (chosen_q == 0xffffffffu) continue;
+                    rr_rot = (w + 1u) & 31u;
+                    uint32_t ridx = 0u;
+                    const uint64_t word = prepare_push_word(w, chosen_q, chosen_dom, ridx);
+#ifdef __CCE__
+                    if (use_simt_push) {
+                        spsc_ub->push_lo[w] = static_cast<uint32_t>(word);
+                        spsc_ub->push_hi[w] = static_cast<uint32_t>(word >> 32u);
+                        spsc_ub->push_idx[w] = ridx;
+                        pass_mask |= (1u << w);
+                        last_w = w; last_ridx = ridx; last_word = word;
+                    } else
+#endif
+                    {
+                        MemOps::store64(&spsc_1w_ring_ptr(hdr, w)[ridx], word);
+                    }
+                    any_pushed = true;
+                }
+                commit_pass_push(pass_mask, last_w, last_ridx, last_word);
+            }
+            return any_pushed;
+        }
+
         for (uint32_t target_lvl = 0u; target_lvl < depth; ++target_lvl) {
             if (cur_d0_q >= job_tail && cur_d1_q >= job_tail) break;
+            uint32_t pass_mask = 0u;
+            uint32_t last_w = 0u, last_ridx = 0u;
+            uint64_t last_word = 0ull;
             uint32_t nm = aic_need_mask;
             while (nm != 0u) {
                 const uint32_t w = static_cast<uint32_t>(__builtin_ctz(nm));
@@ -3097,15 +3229,29 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
                 if (aic_tail[w] - aic_done[w] != target_lvl) continue;
                 const uint32_t my_dom = w_dom[w];
                 uint32_t chosen_dom = my_dom;
-                uint32_t chosen_q = pick_from_dom(w, my_dom, false);
+                uint32_t chosen_q = pick_from_dom(w, my_dom, false, false);
                 if (chosen_q == 0xffffffffu && (can_steal_all || can_steal_shared)) {
                     chosen_dom = my_dom ^ 1u;
-                    chosen_q = pick_from_dom(w, chosen_dom, can_steal_shared);
+                    chosen_q = pick_from_dom(w, chosen_dom, can_steal_shared, false);
                 }
                 if (chosen_q == 0xffffffffu) continue;
-                push_one_to_aic(w, chosen_q, chosen_dom);
+                uint32_t ridx = 0u;
+                const uint64_t word = prepare_push_word(w, chosen_q, chosen_dom, ridx);
+#ifdef __CCE__
+                if (use_simt_push) {
+                    spsc_ub->push_lo[w] = static_cast<uint32_t>(word);
+                    spsc_ub->push_hi[w] = static_cast<uint32_t>(word >> 32u);
+                    spsc_ub->push_idx[w] = ridx;
+                    pass_mask |= (1u << w);
+                    last_w = w; last_ridx = ridx; last_word = word;
+                } else
+#endif
+                {
+                    MemOps::store64(&spsc_1w_ring_ptr(hdr, w)[ridx], word);
+                }
                 any_pushed = true;
             }
+            commit_pass_push(pass_mask, last_w, last_ridx, last_word);
         }
         return any_pushed;
     };
@@ -3153,6 +3299,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
                 aic_tail[w] = 1u;
                 aic_active_mask |= (1u << w);
                 if (1u >= depth) aic_need_mask &= ~(1u << w);
+                if (tail_shared_g2 && plan.n_tile[w] < kMaxNTile) ++sh_nt_iss[0][plan.n_tile[w]];
             }
         }
         admit_jobs();

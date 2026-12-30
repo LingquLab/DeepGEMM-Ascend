@@ -41,7 +41,7 @@ inline constexpr uint32_t kWqeBbBytes = 64u;
 inline constexpr uint32_t kUbWqeQueueSqes = 16u;
 inline constexpr uint32_t kUbWqeQueueBytes = kUbWqeQueueSqes * kWqeBbBytes;
 inline constexpr uint32_t kUbCopyScratchBytes = 4096u;
-inline constexpr uint32_t kPullMaxCoalesceRows = 4u;
+inline constexpr uint32_t kPullMaxCoalesceRows = (kBlockM > 128u ? 3u : 4u);
 inline constexpr uint32_t kPullRowBudgetBytes = 5120u;
 inline constexpr uint32_t kUbPullXStageBytes = kPullMaxCoalesceRows * kPullRowBudgetBytes;
 inline constexpr uint32_t kUbPullSfStageBytes = 4096u;
@@ -94,7 +94,8 @@ inline constexpr uint32_t kUbSrcPayloadBaseOff =
 // Stage 3 Emit & Copy scratch (disjoint from persistent tables)
 inline constexpr uint32_t kUbRowSrcOff =
     ub_align(kUbSrcPayloadBaseOff +
-             kMaxRanks * kFastWqeMaxLocalExperts * static_cast<uint32_t>(sizeof(uint32_t)));
+             kMaxRanks * kFastWqeMaxLocalExperts * static_cast<uint32_t>(sizeof(uint32_t)) +
+             (kBlockM > 128u ? (kBlockM - 128u) * kWeightPoolSlots * 16u : 0u));
 inline constexpr uint32_t kUbRowTokenOff =
     ub_align(kUbRowSrcOff + kBlockM * static_cast<uint32_t>(sizeof(uint32_t)));
 inline constexpr uint32_t kUbRowSeqOff =
@@ -167,7 +168,7 @@ inline constexpr uint32_t kUbS1End =
 inline constexpr uint32_t kUbDispatchWindowBytes =
     (kUbStage3End > kUbS1End ? (kUbStage3End > kUbS2End ? kUbStage3End : kUbS2End)
                              : (kUbS1End > kUbS2End ? kUbS1End : kUbS2End));
-inline constexpr uint32_t kRouteTileMult = 4u;
+inline constexpr uint32_t kRouteTileMult = (kBlockM > 128u ? 2u : 4u);
 inline constexpr uint32_t kRouteTileBytes = kRouteTileMult * kDispatchSimtMetaThreads * sizeof(uint64_t);
 inline constexpr uint32_t kRouteWgtTileBytes = kRouteTileMult * kDispatchSimtMetaThreads * sizeof(uint32_t);
 static_assert(kUbSimtMetaEnd + 2u * (kRouteTileBytes + kRouteWgtTileBytes) <= kUbStage3End);

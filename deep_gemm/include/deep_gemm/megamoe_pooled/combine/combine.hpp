@@ -1281,15 +1281,6 @@ struct DeviceIO {
             ? (run.workspace_base + run.regions.shared_out.offset +
                shared_out_bank_offset(run.shape, run.epoch) + tail_word_off)
             : 0u;
-        // Under RO (0x01) + ReduceSafeStream, probe head (+508B), middle, and tail
-        // 512B chunk sentinels per routed row to prevent out-of-order RDMA chunk
-        // arrival from triggering false-positive 60 KB C_ReduceMiss HBM reads.
-        const bool multi_probe = ro_unsignaled_mode() &&
-            ((run.flags & kFlagCombineReduceSafeStream) != 0u) &&
-            (row_bytes >= 1536u);
-        const uint32_t head_back_bytes = multi_probe ? (row_bytes - 512u) : 0u;
-        const uint32_t mid_chunk_tail = ((row_bytes >> 1u) & ~511u);
-        const uint32_t mid_back_bytes = multi_probe ? (row_bytes - mid_chunk_tail) : 0u;
         auto* out = reinterpret_cast<__ubuf__ uint32_t*>(uintptr_t{kSimtReadyResultOffset});
         asc_sync_data_barrier(DSB_UB);
         fence<PIPE_S, PIPE_V>(7u);
@@ -1298,7 +1289,7 @@ struct DeviceIO {
             static_cast<uint32_t>(pending_mask),
             static_cast<uint32_t>(pending_mask >> 32u),
             ret_tail_base, sh_tail_base, row_stride,
-            probe_sh ? 1u : 0u, head_back_bytes, mid_back_bytes, out);
+            probe_sh ? 1u : 0u, out);
         fence<PIPE_V, PIPE_S>(7u);
         asc_sync_data_barrier(DSB_UB);
         __asm__ __volatile__("" ::: "memory");

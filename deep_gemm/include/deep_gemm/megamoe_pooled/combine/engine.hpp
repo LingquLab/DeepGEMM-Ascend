@@ -1003,9 +1003,6 @@ struct Engine {
                     bool batched = false;
                     uint32_t block_goals[kRowBatchBlocks]{};
                     uint32_t mesh_goals[kRowBatchBlocks]{};
-                    const bool is_final_batch = fast_send_loop_enabled() && d_ended &&
-                                                (submitted + count == total_blocks);
-                    const bool defer_mte_flag = !window && !is_final_batch;
                     if constexpr (requires { io.supports_prebuild_cache(); }) {
                         if (prebuild_ready && !failed) {
                             bool all_prebuilt = true;
@@ -1018,7 +1015,7 @@ struct Engine {
                             if (all_prebuilt) {
                                 io.begin_slot();
                                 batched = io.send_prebuilt_batch(batch, count, prebuilt_meta,
-                                                                 block_goals, defer_mte_flag, mesh_goals);
+                                                                 block_goals, !window, mesh_goals);
                                 io.end_slot();
                             }
                         }
@@ -1027,7 +1024,7 @@ struct Engine {
                         io.prepare_rows_batch(batch, count);
                         if (io.supports_simt_batch() && !failed) {
                             io.begin_slot();
-                            batched = io.send_prepared_batch(batch, count, block_goals, defer_mte_flag, mesh_goals);
+                            batched = io.send_prepared_batch(batch, count, block_goals, !window, mesh_goals);
                             io.end_slot();
                         }
                     }
@@ -1950,12 +1947,9 @@ struct Engine {
             } else {
                 // Pre-data_done early streaming on R/W/S: keep <=24 tokens in bits 0..31
                 // (never hoard extra chunks). Under kFlagCombineReduceSafeStream, stay
-                // inside reduce_sentinel() across both back-to-back hit bursts and short
-                // empty probe+backoff waits (up to 8 spins) to avoid the ~3 us Engine::step()
-                // exit/re-entry tax after every C_SentinelWait.
-                const bool safe_pre = reduce_safe_stream_enabled();
-                const uint32_t max_pre_iters = safe_pre ? 16u : 1u;
-                uint32_t pre_empty_spins = 0u;
+                // inside reduce_sentinel() across back-to-back hit bursts (up to 8 iters)
+                // to avoid exiting to Engine::step() between consecutive C_ReduceHit bursts.
+                const uint32_t max_pre_iters = reduce_safe_stream_enabled() ? 8u : 1u;
                 for (uint32_t pre_it = 0u; pre_it < max_pre_iters; ++pre_it) {
                     if (sentinel_pending_count <= kSentinelDynMinTailChunk && !sentinel_dyn_exhausted) {
                         if (!claim_sentinel_dynamic_chunk(
@@ -1997,7 +1991,6 @@ struct Engine {
                         }
                     }
                     if (ready_mask != 0ull) {
-                        pre_empty_spins = 0u;
                         const bool was_first = !sentinel_ever_hit;
                         sentinel_ever_hit = true;
                         if (was_first && simt_ok && probe_mask != sentinel_pending_mask) {
@@ -2022,10 +2015,6 @@ struct Engine {
                     } else {
                         if (!sentinel_ever_hit && !g_ended) {
                             io.sentinel_pre_arrival_backoff();
-                            if (send_early_reduce_enabled() && (!data_done || !notified)) {
-                                poll_tail_send_finish();
-                            }
-                            return;
                         } else if (!g_ended && !(send_early_reduce_enabled() && !data_done)) {
                             io.sentinel_backoff();
                             io.sentinel_backoff();
@@ -2034,18 +2023,6 @@ struct Engine {
                         }
                         if (send_early_reduce_enabled() && (!data_done || !notified)) {
                             poll_tail_send_finish();
-                            if (failed || data_done) return;
-                        }
-                        if (safe_pre && ++pre_empty_spins < 8u && pre_it + 1u < max_pre_iters) {
-                            if (io.local_stopped(true)) return;
-                            if (!is_sender && id >= g.send) {
-                                const uint32_t s_peer = (id - g.send) % g.send;
-                                if (io.private_load_relaxed(p.data_done + s_peer) == run.epoch ||
-                                    io.private_load_relaxed(p.data_done) == run.epoch) {
-                                    return;
-                                }
-                            }
-                            continue;
                         }
                         return;
                     }

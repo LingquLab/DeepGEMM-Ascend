@@ -459,7 +459,6 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_sentinel_batch
     uint32_t mask_lo, uint32_t mask_hi,
     uint64_t ret_tail_base, uint64_t sh_tail_base,
     uint32_t row_stride, uint32_t has_shared,
-    uint32_t head_back_bytes, uint32_t mid_back_bytes,
     __ubuf__ uint32_t* out_ready) {
     const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
     uint32_t ready_lo = 0u, ready_hi = 0u;
@@ -478,23 +477,12 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_sentinel_batch
             }
             if (ok) {
                 for (uint32_t k = 0u; k < cnt; ++k) {
-                    const uint64_t tail_addr = ret_tail_base + uint64_t{item->ids[k]} * row_stride;
-                    auto* p = reinterpret_cast<__gm__ uint32_t*>(tail_addr);
+                    const uint32_t id = item->ids[k];
+                    auto* p = reinterpret_cast<__gm__ uint32_t*>(
+                        ret_tail_base + uint64_t{id} * row_stride);
                     if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(p) >> 16u) == kCombineSentinelBF16) {
                         ok = false;
                         break;
-                    }
-                    if (head_back_bytes != 0u) {
-                        auto* ph = reinterpret_cast<__gm__ uint32_t*>(tail_addr - head_back_bytes);
-                        if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(ph) >> 16u) == kCombineSentinelBF16) {
-                            ok = false;
-                            break;
-                        }
-                        auto* pm = reinterpret_cast<__gm__ uint32_t*>(tail_addr - mid_back_bytes);
-                        if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(pm) >> 16u) == kCombineSentinelBF16) {
-                            ok = false;
-                            break;
-                        }
                     }
                 }
             }
@@ -516,23 +504,12 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_sentinel_batch
             }
             if (ok) {
                 for (uint32_t k = 0u; k < cnt; ++k) {
-                    const uint64_t tail_addr = ret_tail_base + uint64_t{item->ids[k]} * row_stride;
-                    auto* p = reinterpret_cast<__gm__ uint32_t*>(tail_addr);
+                    const uint32_t id = item->ids[k];
+                    auto* p = reinterpret_cast<__gm__ uint32_t*>(
+                        ret_tail_base + uint64_t{id} * row_stride);
                     if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(p) >> 16u) == kCombineSentinelBF16) {
                         ok = false;
                         break;
-                    }
-                    if (head_back_bytes != 0u) {
-                        auto* ph = reinterpret_cast<__gm__ uint32_t*>(tail_addr - head_back_bytes);
-                        if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(ph) >> 16u) == kCombineSentinelBF16) {
-                            ok = false;
-                            break;
-                        }
-                        auto* pm = reinterpret_cast<__gm__ uint32_t*>(tail_addr - mid_back_bytes);
-                        if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(pm) >> 16u) == kCombineSentinelBF16) {
-                            ok = false;
-                            break;
-                        }
                     }
                 }
             }

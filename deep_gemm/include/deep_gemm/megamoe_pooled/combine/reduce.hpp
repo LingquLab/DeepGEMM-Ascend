@@ -233,6 +233,7 @@ struct Reducer {
 
     __aicore__ void reset_inactive_bank(uint32_t reduce_id, uint32_t num_reducers) {
         if (!ub.ok || !num_reducers || reduce_id >= num_reducers) return;
+        ensure_non_atomic();
         // Write 32B 0xFFFF sentinels to the TAIL (+480..511) of every physically
         // 512B-aligned GM chunk (4x fewer MTE3 transactions than 128B stride).
         constexpr uint32_t kChunkBytes = kCombineReturnRowAlignBytes;
@@ -285,7 +286,7 @@ struct Reducer {
                 for (uint32_t t = tok_begin; t < tok_end; ++t) {
                     copy_ub_to_gm(y_base + uint64_t{t} * run.shape.hidden, zero_row,
                                   1, run.shape.hidden, row_bytes,
-                                  asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                                  asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
                 }
             }
         } else if (run.shape.num_shared_experts && run.regions.shared_out.bytes > 0u) {
@@ -372,6 +373,14 @@ struct Reducer {
         if (!is_fp32 && has_rms) return reduce_impl<bfloat16_t, true>(t, ids, count);
         if (is_fp32 && !has_rms) return reduce_impl<float, false>(t, ids, count);
         return reduce_impl<float, true>(t, ids, count);
+    }
+
+    __aicore__ void ensure_non_atomic() {
+        if (!atomic_bf16_active) return;
+        asc_sync_pipe(PIPE_MTE3);
+        asc_set_atomic_none();
+        fence<PIPE_S, PIPE_MTE3>(4u);
+        atomic_bf16_active = false;
     }
 
     __aicore__ void finish() {
